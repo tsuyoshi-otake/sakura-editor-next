@@ -25,24 +25,25 @@
 #include "extmodule/CBregexp.h"
 #include "config/maxdata.h" //MAX_REGEX_KEYWORD
 
+#include <array>
+#include <memory>
+#include <optional>
+#include <type_traits>
+
 struct STypeConfig;
 
-//@@@ 2001.11.17 add start MIK
-struct RegexKeywordInfo {
-	int	m_nColorIndex;		//色指定番号
-};
-//@@@ 2001.11.17 add end MIK
+//! One color slot in the shared type profile. The wire layout is one int.
+class RegexKeywordInfo final {
+public:
+	RegexKeywordInfo() = default;
+	explicit constexpr RegexKeywordInfo(int colorIndex) noexcept : m_colorIndex(colorIndex) {}
+	[[nodiscard]] constexpr int ColorIndex() const noexcept { return m_colorIndex; }
 
-//!	正規表現キーワード検索情報構造体
-typedef struct RegexInfo_t {
-	BREGEXP_W	*pBregexp;	//BREGEXP_W構造体
-	int    nStatus;		//状態(EMPTY,CLOSE,OPEN,ACTIVE,ERROR)
-	int    nMatch;		//このキーワードのマッチ状態(EMPTY,MATCH,NOMATCH)
-	int    nOffset;		//マッチした位置
-	int    nLength;		//マッチした長さ
-	int    nHead;		//先頭のみチェックするか？
-	int    nFlag;           //色指定のチェックが入っているか？ YES=RK_EMPTY, NO=RK_NOMATCH
-} REGEX_INFO;
+private:
+	int m_colorIndex{};
+};
+static_assert(sizeof(RegexKeywordInfo) == sizeof(int) && alignof(RegexKeywordInfo) == alignof(int));
+static_assert(std::is_trivially_copyable_v<RegexKeywordInfo>);
 
 class CStringRef;
 
@@ -52,14 +53,15 @@ class CStringRef;
 */
 class CRegexKeyword : public CBregexp {
 public:
-	CRegexKeyword(LPCWSTR);
-	~CRegexKeyword();
+	explicit CRegexKeyword(LPCWSTR);
+	~CRegexKeyword() override = default;
 
 	//! 行検索開始
 	BOOL RegexKeyLineStart( void );
 	//! 行検索
 	BOOL RegexIsKeyword( const CStringRef& cStr, int nPos, int *nMatchLen, int *nMatchColor );
-	//! タイプ設定
+	//! TRUE accepts an enabled profile. RegexKeyLineStart separately reports
+	//! whether the module is available. No profile storage is borrowed.
 	BOOL RegexKeySetTypes( const STypeConfig *pTypesPtr );
 
 	//! 書式(囲み)チェック
@@ -67,23 +69,44 @@ public:
 
 	static DWORD GetNewMagicNumber();
 
-protected:
-	//! コンパイル
-	BOOL RegexKeyCompile(void);
-	//! 変数初期化
-	BOOL RegexKeyInit( void );
-
-public:
-	int				m_nTypeIndex = -1;			//!< 現在のタイプ設定番号
-	bool			m_bUseRegexKeyword;			//!< 正規表現キーワードを使用する・しない
-
 private:
-	const STypeConfig*	m_pTypes = nullptr;		//!< タイプ設定へのポインタ(呼び出し側が持っているもの)
-	int				m_nTypeId = -1;				//!< タイプ設定ID
-	DWORD			m_nCompiledMagicNumber;		//!< コンパイル済みか？
-	int				m_nRegexKeyCount;			//!< 現在のキーワード数
-	REGEX_INFO		m_sInfo[MAX_REGEX_KEYWORD];	//!< キーワード一覧(BREGEXPコンパイル対象)
-	wchar_t			m_szMsg[256];				//!< BREGEXP_Wからのメッセージを保持する
+	class ReleasePattern final {
+	public:
+		explicit ReleasePattern(CRegexKeyword& dll) noexcept : m_dll(dll) {}
+		void operator()(BREGEXP_W* expression) const noexcept;
+	private:
+		CRegexKeyword& m_dll;
+	};
+
+	class CompiledRule final {
+	public:
+		CompiledRule(CRegexKeyword& dll, const wchar_t* source, int color, bool enabled);
+		void StartLine() noexcept;
+		[[nodiscard]] bool Match(CRegexKeyword& dll, const CStringRef& line, int pos, int& length);
+		[[nodiscard]] int Color() const noexcept { return m_color; }
+
+	private:
+		std::unique_ptr<BREGEXP_W, ReleasePattern> m_pattern;
+		const int m_color;
+		bool m_enabled = false;
+		bool m_headOnly = false;
+		bool m_exhausted = true;
+		int m_offset = -1;
+		int m_length = 0;
+	};
+
+	struct ProfileKey final {
+		ProfileKey(int type, DWORD generation) noexcept : typeId(type), revision(generation) {}
+		const int typeId;
+		const DWORD revision;
+	};
+	void ClearRules() noexcept;
+	bool DeinitDllImp() override;
+
+	std::optional<ProfileKey> m_compiled;
+	std::array<std::optional<CompiledRule>, MAX_REGEX_KEYWORD> m_rules;
+	std::size_t m_ruleCount = 0;
+	wchar_t m_message[256]{};
 };
 
 //@@@ 2001.11.17 add end MIK

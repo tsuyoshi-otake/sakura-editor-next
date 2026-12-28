@@ -21,8 +21,13 @@
 #define SAKURA_CDIALOG_17C8C15C_881C_4C1F_B953_CB11FCC8B70B_H_
 #pragma once
 
-struct DLLSHAREDATA;
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include "env/CSakuraEnvironment.h"
+#include <string>
+
 class CRecent;
+class CFontAutoDeleter;
 
 enum EAnchorStyle
 {
@@ -60,7 +65,7 @@ struct SAnchorList
 
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
-class CDialog{
+class CDialog : protected env::ShareDataClient {
 
 	using Me = CDialog;
 
@@ -68,7 +73,7 @@ public:
 	/*
 	||  Constructors
 	*/
-	CDialog( bool bSizable = false, bool bCheckShareData = true );
+	explicit CDialog( bool bSizable = false, bool bCheckShareData = true );
 	CDialog(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CDialog(Me&&) noexcept = delete;
@@ -77,94 +82,135 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	virtual INT_PTR DispatchEvent( HWND, UINT, WPARAM, LPARAM );	/* ダイアログのメッセージ処理 */
-	INT_PTR DoModal(HINSTANCE hInstance, HWND hwndParent, int nDlgTemplete, LPARAM lParam);	/* モーダルダイアログの表示 */
-	HWND DoModeless(HINSTANCE hInstance, HWND hwndParent, int nDlgTemplete, LPARAM lParam, int nCmdShow);	/* モードレスダイアログの表示 */
-	HWND DoModeless(HINSTANCE hInstance, HWND hwndParent, LPCDLGTEMPLATE lpTemplate, LPARAM lParam, int nCmdShow);	/* モードレスダイアログの表示 */
+	// WM_INITDIALOG binds only this dialog. Derived dialogs own their typed inputs.
+	virtual INT_PTR DispatchEvent(cxx::WindowMessage::Handle dialog, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value);
+	INT_PTR DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, int resource);
+	cxx::WindowMessage::Handle DoModeless(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+		int resource, int show);
+	cxx::WindowMessage::Handle DoModeless(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+		LPCDLGTEMPLATE layout, int show);
 	void CloseDialog(INT_PTR nModalRetVal);
 
-	virtual BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam);
+	//! GetHwnd() is already bound. Call the base after preparing the controls.
+	virtual BOOL OnInitDialog();
 	virtual void SetDialogPosSize();
 	virtual BOOL OnDestroy( void );
 	virtual BOOL OnNotify([[maybe_unused]] NMHDR* pNMHDR) { return FALSE; }
-	BOOL OnSize();
-	virtual BOOL OnSize( WPARAM wParam, LPARAM lParam );
-	virtual BOOL OnMove( WPARAM wParam, LPARAM lParam );
-	virtual BOOL OnDrawItem( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam ) { return TRUE; }
-	virtual BOOL OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam ) { return TRUE; }
-	virtual BOOL OnKeyDown( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam ) { return TRUE; }
-	virtual BOOL OnDeviceChange( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam ) { return TRUE; }
+	virtual BOOL OnSize(bool maximized = false);
+	virtual BOOL OnMinMaxInfo(MINMAXINFO&) { return FALSE; }
+	virtual BOOL OnDrawItem(const DRAWITEMSTRUCT&) { return TRUE; }
+	virtual HBRUSH OnListBoxColor(cxx::WindowMessage::Handle, HDC) { return nullptr; }
+	virtual BOOL OnTimer(UINT_PTR) { return TRUE; }
 	virtual int GetData( void ){return 1;}/* ダイアログデータの取得 */
 	virtual void SetData( void ){return;}/* ダイアログデータの設定 */
 	virtual BOOL OnBnClicked(int wID);
 	virtual BOOL OnStnClicked( [[maybe_unused]] int wID ) { return FALSE; }
-	virtual BOOL OnEnChange( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID )     { return FALSE; }
-	virtual BOOL OnEnSetFocus( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID )   { return FALSE; }
-	virtual BOOL OnEnKillFocus( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID )  { return FALSE; }
-	virtual BOOL OnLbnSelChange( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID ) {  return FALSE; }
-	virtual BOOL OnLbnDblclk( [[maybe_unused]] int wID ) { return FALSE; }
-	virtual BOOL OnCbnSelChange( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID ) { return FALSE; }
-	virtual BOOL OnCbnEditChange( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID ) { return FALSE; } // @@2005.03.31 MIK タグジャンプDialog
-	virtual BOOL OnCbnDropDown( HWND hwndCtl, int wID );
-	static BOOL OnCbnDropDown( HWND hwndCtl, bool scrollBar );
-	virtual BOOL OnCbnSelEndOk( HWND hwndCtl, int wID );
+	//! WM_COMMAND identifies a control by both its actual source and its dialog ID.
+	struct ControlSource final {
+		constexpr ControlSource(cxx::WindowMessage::Handle source, int controlId) noexcept
+			: sender(source), id(controlId) {}
+		const cxx::WindowMessage::Handle sender;
+		const int id;
+	};
+	virtual BOOL OnEnChange(ControlSource) { return FALSE; }
+	virtual BOOL OnEnSetFocus(ControlSource) { return FALSE; }
+	virtual BOOL OnEnKillFocus(ControlSource) { return FALSE; }
+	virtual BOOL OnLbnSelChange(ControlSource) { return FALSE; }
+	virtual BOOL OnLbnDblclk(int) { return FALSE; }
+	virtual BOOL OnCbnSelChange(ControlSource) { return FALSE; }
+	virtual BOOL OnCbnEditChange(ControlSource) { return FALSE; }
+	virtual BOOL OnCbnDropDown(ControlSource control);
+	static BOOL OnCbnDropDown(cxx::WindowMessage::Handle combo, bool scrollBar);
+	virtual BOOL OnCbnSelEndOk(ControlSource control);
 
-	virtual BOOL OnKillFocus( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )  { return FALSE; }
-	virtual BOOL OnActivate( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )   { return FALSE; }	//@@@ 2003.04.08 MIK
-	virtual int OnVKeyToItem( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )     { return -1; }
-	virtual LRESULT OnCharToItem( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam ) { return -1; }
-	virtual BOOL OnPopupHelp(WPARAM wPara, LPARAM lParam);	//@@@ 2002.01.18 add
-	virtual BOOL OnContextMenu(WPARAM wPara, LPARAM lParam);	//@@@ 2002.01.18 add
+	virtual BOOL OnActivate(bool) { return FALSE; }
+	virtual BOOL OnContextMenu(cxx::WindowMessage::Handle source, POINT screen);
 	virtual LPVOID GetHelpIdTable(void);	//@@@ 2002.01.18 add
 
-	void ResizeItem( HWND hTarget, const POINT& ptDlgDefalut, const POINT& ptDlgNew, const RECT& rcItemDefault, EAnchorStyle anchor, bool bUpdate = true);
-	void GetItemClientRect( int wID, RECT& rc );
+	void ResizeItem(const SAnchorList& control, const POINT& original, const POINT& current,
+		const RECT& originalRect, bool update = true);
+	void GetItemClientRect(int id, RECT& rect);
 
-	static LRESULT CALLBACK SubEditProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 	//! @brief コンボボックスに履歴削除・単語削除の機能を追加する
 	//!
 	//! @param hwndCtl コンボボックスのハンドル。CBS_DROPDOWNLISTスタイルのコンボボックスには対応していません。
-	//! @param pRecent 紐づけるCRecentへのポインタ。nullptrは指定できません。
-	static void SetComboBoxDeleter( HWND hwndCtl, CRecent* pRecent );
+	//! @param recent 編集コントロールが破棄されるまで有効な履歴
+	static void SetComboBoxDeleter(cxx::WindowMessage::Handle combo, CRecent& recent);
 public:
 
 	static bool DirectoryUp(WCHAR* szDir);
 
 public:
-	HWND GetHwnd() const{ return m_hWnd; }
-	//特殊インターフェース (使用は好ましくない)
-	void _SetHwnd(HWND hwnd){ m_hWnd = hwnd; }
-
-public:
-	HINSTANCE		m_hInstance = nullptr;	/* アプリケーションインスタンスのハンドル */
-	HWND			m_hwndParent = nullptr;	/* オーナーウィンドウのハンドル */
-private:
-	HWND			m_hWnd = nullptr;			/* このダイアログのハンドル */
-	HFONT			m_hFontDialog;	// ダイアログに設定されているフォント(破棄禁止)
-public:
-	HWND			m_hwndSizeBox = nullptr;
-	LPARAM			m_lParam = (LPARAM)nullptr;
-	BOOL			m_bModal;		/* モーダル ダイアログか */
-	bool			m_bSizable;		// 可変ダイアログかどうか
-	int				m_nShowCmd = SW_SHOW;		//	最大化/最小化
-	DLLSHAREDATA*	m_pShareData;
-	BOOL			m_bInited;
-	HINSTANCE		m_hLangRsrcInstance;		// メッセージリソースDLLのインスタンスハンドル	// 2011.04.10 nasukoji
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_hWnd; }
 
 protected:
+	HINSTANCE		m_hInstance = nullptr;	/* アプリケーションインスタンスのハンドル */
+	cxx::WindowMessage::Handle m_hwndParent = nullptr;	/* オーナーウィンドウのハンドル */
+private:
+	static LRESULT CALLBACK SubEditProc(cxx::WindowMessage::Handle edit, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR subclass, DWORD_PTR context);
+	static INT_PTR CALLBACK DialogProc(cxx::WindowMessage::Handle dialog, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value);
+	void PrepareDialog(HINSTANCE instance, cxx::WindowMessage::Handle parent, bool modal) noexcept;
+	cxx::WindowMessage::Handle ShowModeless(cxx::WindowMessage::Handle created, int show);
+	BOOL OnCommand(int id, int notification, cxx::WindowMessage::Handle source);
+	BOOL OnPopupHelp(const HELPINFO& help);
+	cxx::WindowMessage::Handle m_hWnd = nullptr;
+	bool m_receiveNotifications = false;
+	HFONT			m_hFontDialog = nullptr;	// ダイアログに設定されているフォント(破棄禁止)
+	cxx::ResourceHolder<&::DestroyWindow> m_sizeBox;
+	const bool m_bSizable;		// 構築時に決まるサイズ変更の可否
+
+protected:
+	BOOL			m_bModal = FALSE;
+	int				m_nShowCmd = SW_SHOW;		//	最大化/最小化
 	int				m_nWidth = -1;
 	int				m_nHeight = -1;
 	int				m_xPos = -1;
 	int				m_yPos = -1;
-	void CreateSizeBox( void );
-	BOOL OnCommand(WPARAM wParam, LPARAM lParam);
+	//! Shared settings store screen bounds while the dialog keeps an origin and size.
+	void RestoreSavedBounds(RECT bounds) noexcept;
+	void SaveBounds(RECT& bounds) const noexcept;
+	//! WINDOWPLACEMENT はタスクバーの位置を除いたワークスペース座標を使う。
+	void FitToWorkspace(const RECT& monitor, const RECT& work) noexcept;
 
-	HWND GetItemHwnd(int nID){ return ::GetDlgItem( GetHwnd(), nID ); }
+	void CreateSizeBox( void );
+	//! Only dialogs which need callbacks during setup opt in before the base call.
+	void EnableDialogNotifications() noexcept { m_receiveNotifications = true; }
+	static BOOL LimitResize(MINMAXINFO& limits, POINT initial, POINT maxScale) noexcept;
+	static POINT MessagePoint(cxx::WindowMessage::Long packed) noexcept;
+
+	[[nodiscard]] cxx::WindowMessage::Handle GetItemHwnd(int id) const noexcept
+	{
+		return m_hWnd ? ::GetDlgItem(m_hWnd, id) : nullptr;
+	}
 
 	// コントロールに画面のフォントを設定	2012/11/27 Uchi
-	HFONT SetMainFont( HWND hTarget );
+	void SetMainFont(int id, CFontAutoDeleter& owner);
 	// このダイアログに設定されているフォントを取得
 	HFONT GetDialogFont() { return m_hFontDialog; }
+};
+
+class CEditDoc;
+class CEditView;
+
+//! The editor owns the document throughout the modeless session. Its panes can
+//! detach during callbacks, so only resolve a view through the owning document.
+class CModelessViewDialog : public CDialog
+{
+public:
+	void ChangeView(CEditView& source) noexcept;
+protected:
+	[[nodiscard]] CEditView* BoundView() const noexcept;
+	void RefreshHistoryCombo(int id, const std::wstring& text);
+	[[nodiscard]] cxx::WindowMessage::Handle ShowForView(HINSTANCE instance,
+		cxx::WindowMessage::Handle parent, int resource, int show);
+	BOOL OnDestroy() override;
+private:
+	void ClearView() noexcept;
+	CEditDoc* m_sourceDocument = nullptr;
+	const CEditView* m_sourceView = nullptr;
 };
 
 #endif /* SAKURA_CDIALOG_17C8C15C_881C_4C1F_B953_CB11FCC8B70B_H_ */

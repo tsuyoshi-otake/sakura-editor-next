@@ -6,7 +6,7 @@
  */
 #pragma once
 
-#include "terminal/runtime/TerminalRuntimeTypes.h"
+#include "terminal/contract/TerminalTargetTypes.h"
 
 #include <chrono>
 #include <cstddef>
@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace terminal::tmux {
@@ -48,38 +49,72 @@ enum class TmuxParseCode : std::uint8_t {
 };
 
 struct TmuxParseResult final {
-	TmuxParseCode code{ TmuxParseCode::InvalidUsage };
-	std::string diagnosticCode;
-	};
+	const TmuxParseCode code{ TmuxParseCode::InvalidUsage };
+	//! Parser diagnostics are literals, including on allocation failure.
+	const std::string_view diagnosticCode{};
+};
 
-struct TmuxCommand final {
-	TmuxCommandKind kind{ TmuxCommandKind::Version };
-	std::string canonicalName;
-	std::optional<std::string> target;
-	std::optional<std::string> format;
-	std::optional<std::string> filter;
-	std::optional<std::string> sessionName;
-	std::optional<std::string> windowName;
-	std::optional<std::string> directory;
-	std::optional<std::string> startLine;
-	std::optional<std::string> endLine;
-	std::optional<std::string> length;
-	std::optional<std::string> percentage;
-	std::optional<std::string> channel;
-	std::uint16_t repeatCount{ 1 };
-	bool print{};
-	bool literal{};
-	bool joinWrapped{};
-	bool horizontal{};
-	bool vertical{};
-	bool detached{};
-	bool printResult{};
-	bool all{};
-	bool sessionsOnly{};
-	bool signal{};
-	bool lock{};
-	bool unlock{};
-	std::vector<std::string> operands;
+//! Only a successful parse publishes its staged options to the dispatcher.
+class TmuxCommand final {
+public:
+	[[nodiscard]] TmuxCommandKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] const std::string& CanonicalName() const noexcept { return m_canonicalName; }
+	[[nodiscard]] const std::optional<std::string>& Target() const noexcept { return m_target; }
+	[[nodiscard]] const std::optional<std::string>& Format() const noexcept { return m_format; }
+	[[nodiscard]] const std::optional<std::string>& Filter() const noexcept { return m_filter; }
+	[[nodiscard]] const std::optional<std::string>& SessionName() const noexcept { return m_sessionName; }
+	[[nodiscard]] const std::optional<std::string>& WindowName() const noexcept { return m_windowName; }
+	[[nodiscard]] const std::optional<std::string>& Directory() const noexcept { return m_directory; }
+	[[nodiscard]] const std::optional<std::string>& StartLine() const noexcept { return m_startLine; }
+	[[nodiscard]] const std::optional<std::string>& EndLine() const noexcept { return m_endLine; }
+	[[nodiscard]] const std::optional<std::string>& Length() const noexcept { return m_length; }
+	[[nodiscard]] const std::optional<std::string>& Percentage() const noexcept { return m_percentage; }
+	[[nodiscard]] const std::optional<std::string>& Channel() const noexcept { return m_channel; }
+	[[nodiscard]] std::uint16_t RepeatCount() const noexcept { return m_repeatCount; }
+	[[nodiscard]] bool Literal() const noexcept { return m_literal; }
+	[[nodiscard]] bool JoinWrapped() const noexcept { return m_joinWrapped; }
+	[[nodiscard]] bool Vertical() const noexcept { return m_vertical; }
+	[[nodiscard]] bool Detached() const noexcept { return m_detached; }
+	[[nodiscard]] bool PrintResult() const noexcept { return m_printResult; }
+	[[nodiscard]] bool All() const noexcept { return m_all; }
+	[[nodiscard]] bool SessionsOnly() const noexcept { return m_sessionsOnly; }
+	[[nodiscard]] bool Signal() const noexcept { return m_signal; }
+	[[nodiscard]] bool Lock() const noexcept { return m_lock; }
+	[[nodiscard]] bool Unlock() const noexcept { return m_unlock; }
+	[[nodiscard]] const std::vector<std::string>& Operands() const noexcept { return m_operands; }
+
+private:
+	friend TmuxParseResult ParseTmuxArguments(const std::vector<std::string>&, TmuxCommand&) noexcept;
+	[[nodiscard]] bool SetClusterFlags(std::string_view token, std::string_view allowed) noexcept;
+	[[nodiscard]] TmuxParseResult ParseCommandOptions(const std::vector<std::string>& argv);
+
+	TmuxCommandKind m_kind{ TmuxCommandKind::Version };
+	std::string m_canonicalName;
+	std::optional<std::string> m_target;
+	std::optional<std::string> m_format;
+	std::optional<std::string> m_filter;
+	std::optional<std::string> m_sessionName;
+	std::optional<std::string> m_windowName;
+	std::optional<std::string> m_directory;
+	std::optional<std::string> m_startLine;
+	std::optional<std::string> m_endLine;
+	std::optional<std::string> m_length;
+	std::optional<std::string> m_percentage;
+	std::optional<std::string> m_channel;
+	std::uint16_t m_repeatCount{ 1 };
+	bool m_print{};
+	bool m_literal{};
+	bool m_joinWrapped{};
+	bool m_horizontal{};
+	bool m_vertical{};
+	bool m_detached{};
+	bool m_printResult{};
+	bool m_all{};
+	bool m_sessionsOnly{};
+	bool m_signal{};
+	bool m_lock{};
+	bool m_unlock{};
+	std::vector<std::string> m_operands;
 };
 
 [[nodiscard]] TmuxParseResult ParseTmuxArguments(
@@ -93,57 +128,68 @@ enum class TmuxTargetKind : std::uint8_t {
 };
 
 struct TmuxPaneView final {
-	TerminalPaneId id;
-	TerminalInstanceId instanceId;
-	TerminalTargetCoordinate coordinate;
-	std::string title;
-	std::string currentCommand;
-	std::optional<std::uint32_t> deadStatus;
-	std::size_t index{};
-	std::size_t width{};
-	std::size_t height{};
-	std::size_t historySize{};
-	std::size_t historyLimit{};
-	bool active{};
-	bool dead{};
+	const TerminalPaneId id{};
+	const TerminalInstanceId instanceId{};
+	const TerminalTargetCoordinate coordinate{};
+	const std::string title{};
+	const std::string currentCommand{};
+	const std::optional<std::uint32_t> deadStatus{};
+	const std::size_t index{};
+	const std::size_t width{};
+	const std::size_t height{};
+	const std::size_t historySize{};
+	const std::size_t historyLimit{};
+	const bool active{};
+	const bool dead{};
 };
 
 struct TmuxWindowView final {
-	TerminalWindowId id;
-	std::string name;
-	std::size_t index{};
-	std::size_t width{};
-	std::size_t height{};
-	std::string layout;
-	bool active{};
-	std::vector<TmuxPaneView> panes;
+	const TerminalWindowId id{};
+	const std::string name{};
+	const std::size_t index{};
+	const std::size_t width{};
+	const std::size_t height{};
+	const std::string layout{};
+	const bool active{};
+	const std::vector<TmuxPaneView> panes{};
 };
 
 struct TmuxSessionView final {
-	TerminalSessionId id;
-	std::string name;
-	std::size_t index{};
-	std::size_t createdSeconds{};
-	std::size_t activitySeconds{};
-	bool active{};
-	bool attached{};
-	std::vector<TmuxWindowView> windows;
+	const TerminalSessionId id{};
+	const std::string name{};
+	const std::size_t index{};
+	const std::size_t createdSeconds{};
+	const std::size_t activitySeconds{};
+	const bool active{};
+	const bool attached{};
+	const std::vector<TmuxWindowView> windows{};
 };
 
 struct TmuxRuntimeSnapshot final {
-	TerminalTopologyRevision revision;
-	std::optional<TerminalSessionId> activeSession;
-	std::vector<TmuxSessionView> sessions;
+	const TerminalTopologyRevision revision{};
+	const std::optional<TerminalSessionId> activeSession{};
+	const std::vector<TmuxSessionView> sessions{};
 };
 
-struct TmuxResolvedTarget final {
-	TmuxTargetKind kind{ TmuxTargetKind::Pane };
-	TerminalTopologyRevision revision;
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
-	TerminalPaneId paneId;
-	TerminalTargetCoordinate coordinate;
-	bool usedStableIdentity{};
+class TmuxResolvedTarget final {
+public:
+	TmuxResolvedTarget() noexcept = default;
+	TmuxResolvedTarget(TmuxTargetKind type, TerminalTopologyRevision topology, TerminalSessionId session,
+		TerminalWindowId window, TerminalPaneId pane, TerminalTargetCoordinate coordinate, bool stable) noexcept
+		: kind(type), revision(topology), sessionId(session), windowId(window), paneId(pane),
+		  usedStableIdentity(stable), m_coordinate(std::move(coordinate)) {}
+
+	[[nodiscard]] const TerminalTargetCoordinate& Coordinate() const noexcept { return m_coordinate; }
+
+	const TmuxTargetKind kind{ TmuxTargetKind::Pane };
+	const TerminalTopologyRevision revision{};
+	const TerminalSessionId sessionId{};
+	const TerminalWindowId windowId{};
+	const TerminalPaneId paneId{};
+	const bool usedStableIdentity{};
+
+private:
+	TerminalTargetCoordinate m_coordinate{};
 };
 
 enum class TmuxRuntimeCode : std::uint8_t {
@@ -163,48 +209,48 @@ enum class TmuxRuntimeCode : std::uint8_t {
 };
 
 struct TmuxRuntimeResult final {
-	TmuxRuntimeCode code{ TmuxRuntimeCode::Unavailable };
-	TerminalTopologyRevision revision;
-	std::optional<TerminalSessionId> sessionId;
-	std::optional<TerminalWindowId> windowId;
-	std::optional<TerminalPaneId> paneId;
+	const TmuxRuntimeCode code{ TmuxRuntimeCode::Unavailable };
+	const TerminalTopologyRevision revision{};
+	const std::optional<TerminalSessionId> sessionId{};
+	const std::optional<TerminalWindowId> windowId{};
+	const std::optional<TerminalPaneId> paneId{};
 
 	[[nodiscard]] bool Succeeded() const noexcept { return code == TmuxRuntimeCode::Succeeded; }
 };
 
 struct TmuxCreateSessionRequest final {
-	std::string name;
-	std::string directory;
-	bool detached{ true };
-	TerminalTopologyRevision expectedRevision;
+	const std::string name{};
+	const std::string directory{};
+	const bool detached{ true };
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 struct TmuxCreateWindowRequest final {
-	TerminalSessionId sessionId;
-	std::string name;
-	std::string directory;
-	bool detached{};
-	TerminalTopologyRevision expectedRevision;
+	const TerminalSessionId sessionId{};
+	const std::string name{};
+	const std::string directory{};
+	const bool detached{};
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 struct TmuxSplitWindowRequest final {
-	TmuxResolvedTarget target;
-	TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
-	std::optional<std::string> directory;
-	std::optional<std::string> length;
-	std::optional<std::string> percentage;
-	bool detached{};
-	TerminalTopologyRevision expectedRevision;
+	const TmuxResolvedTarget target{};
+	const TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
+	const std::optional<std::string> directory{};
+	const std::optional<std::string> length{};
+	const std::optional<std::string> percentage{};
+	const bool detached{};
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 struct TmuxSelectRequest final {
-	TmuxResolvedTarget target;
-	TerminalTopologyRevision expectedRevision;
+	const TmuxResolvedTarget target{};
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 struct TmuxCloseRequest final {
-	TmuxResolvedTarget target;
-	TerminalTopologyRevision expectedRevision;
+	const TmuxResolvedTarget target{};
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 enum class TmuxInputTokenKind : std::uint8_t {
@@ -213,39 +259,39 @@ enum class TmuxInputTokenKind : std::uint8_t {
 };
 
 struct TmuxInputToken final {
-	TmuxInputTokenKind kind{ TmuxInputTokenKind::LiteralText };
-	std::string text;
+	const TmuxInputTokenKind kind{ TmuxInputTokenKind::LiteralText };
+	const std::string text{};
 };
 
 struct TmuxInputBatch final {
-	TmuxResolvedTarget target;
-	std::vector<TmuxInputToken> tokens;
-	std::uint16_t repeatCount{ 1 };
-	TerminalTopologyRevision expectedRevision;
+	const TmuxResolvedTarget target{};
+	const std::vector<TmuxInputToken> tokens{};
+	const std::uint16_t repeatCount{ 1 };
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 struct TmuxCaptureRequest final {
-	TmuxResolvedTarget target;
-	std::optional<std::int64_t> startLine;
-	std::optional<std::int64_t> endLine;
-	bool startAtHistoryBeginning{};
-	bool endAtScreenEnd{};
-	bool joinWrapped{};
-	TerminalTopologyRevision expectedRevision;
+	const TmuxResolvedTarget target{};
+	const std::optional<std::int64_t> startLine{};
+	const std::optional<std::int64_t> endLine{};
+	const bool startAtHistoryBeginning{};
+	const bool endAtScreenEnd{};
+	const bool joinWrapped{};
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 struct TmuxCapturedLine final {
-	std::string text;
-	bool wrapped{};
-	bool joined{};
+	const std::string text{};
+	const bool wrapped{};
+	const bool joined{};
 };
 
 struct TmuxCaptureResult final {
-	TmuxRuntimeCode code{ TmuxRuntimeCode::Unavailable };
-	std::vector<TmuxCapturedLine> lines;
-	bool complete{};
-	bool gap{};
-	bool truncated{};
+	const TmuxRuntimeCode code{ TmuxRuntimeCode::Unavailable };
+	const std::vector<TmuxCapturedLine> lines{};
+	const bool complete{};
+	const bool gap{};
+	const bool truncated{};
 };
 
 enum class TmuxWaitOperation : std::uint8_t {
@@ -256,10 +302,10 @@ enum class TmuxWaitOperation : std::uint8_t {
 };
 
 struct TmuxWaitRequest final {
-	TmuxWaitOperation operation{ TmuxWaitOperation::Wait };
-	std::string channel;
-	std::chrono::steady_clock::time_point deadline{};
-	TerminalTopologyRevision expectedRevision;
+	const TmuxWaitOperation operation{ TmuxWaitOperation::Wait };
+	const std::string channel{};
+	const std::chrono::steady_clock::time_point deadline{};
+	const TerminalTopologyRevision expectedRevision{};
 };
 
 //! Runtime port injected by the CLI dispatcher. A production implementation
@@ -284,9 +330,9 @@ public:
 };
 
 struct TmuxFormatContext final {
-	const TmuxSessionView* session{};
-	const TmuxWindowView* window{};
-	const TmuxPaneView* pane{};
+	const TmuxSessionView* const session{};
+	const TmuxWindowView* const window{};
+	const TmuxPaneView* const pane{};
 };
 
 enum class TmuxFormatCode : std::uint8_t {
@@ -297,24 +343,24 @@ enum class TmuxFormatCode : std::uint8_t {
 };
 
 struct TmuxFormatResult final {
-	TmuxFormatCode code{ TmuxFormatCode::InvalidFormat };
-	std::string value;
+	const TmuxFormatCode code{ TmuxFormatCode::InvalidFormat };
+	const std::string value;
 
 	[[nodiscard]] bool Succeeded() const noexcept { return code == TmuxFormatCode::Succeeded; }
 };
 
 struct TmuxFilterResult final {
-	TmuxFormatCode code{ TmuxFormatCode::InvalidFormat };
-	bool value{};
+	const TmuxFormatCode code{ TmuxFormatCode::InvalidFormat };
+	const bool value{};
 
 	[[nodiscard]] bool Succeeded() const noexcept { return code == TmuxFormatCode::Succeeded; }
 };
 
 struct TmuxCompatibilityProfile final {
-	std::string listSessionsFormat{ "#{session_name}: #{session_windows} windows" };
-	std::string listWindowsFormat{ "#{window_index}: #{window_name} (#{window_panes} panes)" };
-	std::string listPanesFormat{ "#{pane_index}: #{pane_id} #{pane_current_command}" };
-	std::string displayFormat{ "#{pane_id}" };
+	const std::string listSessionsFormat{ "#{session_name}: #{session_windows} windows" };
+	const std::string listWindowsFormat{ "#{window_index}: #{window_name} (#{window_panes} panes)" };
+	const std::string listPanesFormat{ "#{pane_index}: #{pane_id} #{pane_current_command}" };
+	const std::string displayFormat{ "#{pane_id}" };
 };
 
 //! The pane a tmux command was run from: real tmux's $TMUX_PANE. It defines
@@ -325,7 +371,7 @@ struct TmuxCompatibilityProfile final {
 //! caller outside every pane, or a pane that has since closed) falls back to
 //! the runtime's active session.
 struct TmuxCallerContext final {
-	TerminalPaneId paneId;
+	const TerminalPaneId paneId{};
 };
 
 enum class TmuxCommandResultCode : std::uint8_t {
@@ -342,15 +388,27 @@ enum class TmuxCommandResultCode : std::uint8_t {
 	InternalError,
 };
 
-struct TmuxCommandResult final {
-	TmuxCommandResultCode code{ TmuxCommandResultCode::InternalError };
-	std::string stdoutText;
-	std::string diagnosticCode;
-	std::optional<TerminalSessionId> sessionId;
-	std::optional<TerminalWindowId> windowId;
-	std::optional<TerminalPaneId> paneId;
+class TmuxCommandResult final {
+public:
+	TmuxCommandResult() noexcept = default;
+	TmuxCommandResult(TmuxCommandResultCode status, std::string output, std::string_view diagnostic,
+		std::optional<TerminalSessionId> session, std::optional<TerminalWindowId> window,
+		std::optional<TerminalPaneId> pane) noexcept
+		: code(status), diagnosticCode(diagnostic), sessionId(session), windowId(window), paneId(pane),
+		  m_stdoutText(std::move(output)) {}
+
+	const TmuxCommandResultCode code{ TmuxCommandResultCode::InternalError };
+	const std::string_view diagnosticCode{};
+	const std::optional<TerminalSessionId> sessionId{};
+	const std::optional<TerminalWindowId> windowId{};
+	const std::optional<TerminalPaneId> paneId{};
 
 	[[nodiscard]] bool Succeeded() const noexcept { return code == TmuxCommandResultCode::Succeeded; }
+	[[nodiscard]] const std::string& StdoutText() const noexcept { return m_stdoutText; }
+	[[nodiscard]] std::string TakeStdout() && noexcept { return std::move(m_stdoutText); }
+
+private:
+	std::string m_stdoutText;
 };
 
 } // namespace terminal::tmux

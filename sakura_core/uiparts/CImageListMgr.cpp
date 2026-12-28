@@ -19,7 +19,9 @@
 #include "StdAfx.h"
 #include "CImageListMgr.h"
 
+#include <algorithm>
 #include <cstdint>
+#include "cxx/ResourceHolder.hpp"
 
 #include "env/CommonSetting.h"
 #include "util/module.h"
@@ -38,8 +40,8 @@ CImageListMgr::CImageListMgr()
 	: m_cx( 16 ), m_cy( 16 )
 	, m_cTrans( RGB( 0, 0, 0 ))
 	, m_hIconBitmap( nullptr )
-	, m_hDC( nullptr )
 	, m_nIconCount( MAX_TOOLBAR_ICON_COUNT )
+	, m_hDC( nullptr )
 {
 }
 
@@ -73,70 +75,55 @@ HBITMAP LoadMyToolFromModule( HINSTANCE hInstance )
 		LR_CREATEDIBSECTION
 	);
 
-	return (HBITMAP)hRscbmp;
+	return static_cast<HBITMAP>(hRscbmp);
 }
 
 //	Destructor
 CImageListMgr::~CImageListMgr()
 {
 	//	2003.07.21 Image Listの代わりに描画用bitmapを解放
-	if( m_hIconBitmap != nullptr ){
-		DeleteObject( m_hIconBitmap );
-	}
-	if (m_hDC != nullptr) {
-		::DeleteDC(m_hDC);
+	// A selected bitmap remains in use until its memory DC is gone.
+	if (m_hDC) ::DeleteDC(m_hDC);
+	if (m_hIconBitmap) ::DeleteObject(m_hIconBitmap);
+}
+
+namespace {
+
+using BitmapOwner = cxx::ResourceHolder<&::DeleteObject, HBITMAP>;
+using ImageDC = cxx::ResourceHolder<&::DeleteDC>;
+
+// Top-down rows are shared by GDI and DrawToolIcon's pixel-copy overload.
+// A bitmap and its borrowed buffer always come from the same allocation.
+BitmapOwner CreateIconBitmap(LONG width, LONG height, uint32_t*& pixels) noexcept
+{
+	BITMAPINFO info{};
+	info.bmiHeader.biSize = sizeof(info.bmiHeader);
+	info.bmiHeader.biWidth = width;
+	info.bmiHeader.biHeight = -height;
+	info.bmiHeader.biPlanes = 1;
+	info.bmiHeader.biBitCount = 32;
+	info.bmiHeader.biCompression = BI_RGB;
+	void* bits = nullptr;
+	BitmapOwner bitmap{ ::CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0) };
+	if (!bitmap || !bits) return BitmapOwner{ nullptr };
+	pixels = static_cast<uint32_t*>(bits);
+	return bitmap;
+}
+
+// The first pixel of both a sheet and a plugin icon is its transparent key.
+// Only RGB participates. GDI may leave a source bitmap's reserved byte intact.
+void SetIconAlpha(uint32_t* pixels, LONG stride, LONG width, LONG height) noexcept
+{
+	const auto key = pixels[0] & 0x00FFFFFFu;
+	for (LONG row = 0; row < height; ++row) {
+		auto* line = pixels + static_cast<size_t>(row) * stride;
+		std::transform(line, line + width, line, [key](uint32_t color) {
+			return (color & 0x00FFFFFFu) == key ? 0u : color | 0xFF000000u;
+		});
 	}
 }
 
-static
-HBITMAP ConvertTo32bppBMP(HBITMAP hbmpSrc, uint32_t*& pBits, LONG& bmpWidth, LONG& bmpHeight)
-{
-	BITMAP bmp;
-	if (0 == GetObject(hbmpSrc, sizeof(BITMAP), &bmp )) {
-		return hbmpSrc;
-	}
-	if (bmp.bmBitsPixel == 32) {
-		return hbmpSrc;
-	}
-	BITMAPINFO bmi;
-	bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
-	bmi.bmiHeader.biWidth = bmp.bmWidth;
-	bmi.bmiHeader.biHeight = -bmp.bmHeight;
-	bmi.bmiHeader.biPlanes = bmp.bmPlanes;
-	bmi.bmiHeader.biBitCount = 32;
-	bmi.bmiHeader.biCompression = BI_RGB;
-	bmi.bmiHeader.biSizeImage = 0;
-	bmi.bmiHeader.biXPelsPerMeter = 0;
-	bmi.bmiHeader.biYPelsPerMeter = 0;
-	bmi.bmiHeader.biClrUsed = 0;
-	bmi.bmiHeader.biClrImportant = 0;
-	HBITMAP hdib = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, (void**)&pBits, nullptr, 0);
-	if (hdib == nullptr) {
-		return hbmpSrc;
-	}
-	HDC hdcSrc = CreateCompatibleDC(nullptr);
-	if (!hdcSrc) {
-		DeleteObject(hdib);
-		return hbmpSrc;
-	}
-	HDC hdcDst = CreateCompatibleDC(nullptr);
-	if (!hdcDst) {
-		DeleteDC(hdcSrc);
-		DeleteObject(hdib);
-		return hbmpSrc;
-	}
-	HGDIOBJ hbmpSrcOld = SelectObject(hdcSrc, hbmpSrc);
-	HGDIOBJ hbmpDstOld = SelectObject(hdcDst, hdib);
-	BitBlt(hdcDst, 0, 0, bmp.bmWidth, bmp.bmHeight, hdcSrc, 0, 0, SRCCOPY);
-	SelectObject(hdcSrc, hbmpSrcOld);
-	SelectObject(hdcDst, hbmpDstOld);
-	DeleteDC(hdcSrc);
-	DeleteDC(hdcDst);
-	DeleteObject(hbmpSrc);
-	bmpWidth = bmp.bmWidth;
-	bmpHeight = bmp.bmHeight;
-	return hdib;
-}
+} // namespace
 
 
 /*
@@ -163,10 +150,11 @@ bool CImageListMgr::Create(HINSTANCE hInstance)
 	// 2007.05.19 ryoji 設定ファイル優先に変更
 	WCHAR szPath[_MAX_PATH];
 	GetInidirOrExedir( szPath, FN_TOOL_BMP );
-	hRscbmp = (HBITMAP)::LoadImage( nullptr, szPath, IMAGE_BITMAP, 0, 0,
-		LR_LOADFROMFILE | LR_CREATEDIBSECTION | LR_LOADMAP3DCOLORS );
+	hRscbmp = static_cast<HBITMAP>(::LoadImageW(nullptr, szPath, IMAGE_BITMAP, 0, 0,
+		LR_LOADFROMFILE | LR_CREATEDIBSECTION | LR_LOADMAP3DCOLORS));
 
-	if( hRscbmp == nullptr ) {	// ローカルファイルの読み込み失敗時はリソースから取得
+	const bool fromFile = hRscbmp != nullptr;
+	if (!fromFile) {	// ローカルファイルの読み込み失敗時はリソースから取得
 		//	リソースからBitmapを読み込む
 		//	2003.09.29 wmlhq 環境によってアイコンがつぶれる
 		hRscbmp = LoadMyToolFromModule( hInstance );
@@ -174,8 +162,6 @@ bool CImageListMgr::Create(HINSTANCE hInstance)
 			return false;
 		}
 	}
-
-	hRscbmp = ConvertTo32bppBMP(hRscbmp, m_pBits, m_bmpWidth, m_bmpHeight);
 
 	//	To Here 2001.7.1 GAE
 
@@ -199,30 +185,29 @@ bool CImageListMgr::Create(HINSTANCE hInstance)
 	m_cx = ::GetSystemMetrics( SM_CXSMICON );
 	m_cy = ::GetSystemMetrics( SM_CYSMICON );
 
-	// アイコンサイズが異なる場合、拡大縮小する
-	hRscbmp = ResizeToolIcons( hRscbmp, m_pBits, m_bmpWidth, m_bmpHeight, m_cTrans );
-	if( hRscbmp == nullptr ){
-		//	リソースからBitmapを読み込む
-		hRscbmp = LoadMyToolFromModule( hInstance );
-		if( hRscbmp == nullptr ){
-			return false;
-		}
-
-		hRscbmp = ConvertTo32bppBMP(hRscbmp, m_pBits, m_bmpWidth, m_bmpHeight);
-
-		// アイコンサイズが異なる場合、拡大縮小する
-		hRscbmp = ResizeToolIcons( hRscbmp, m_pBits, m_bmpWidth, m_bmpHeight, m_cTrans );
-		if( hRscbmp == nullptr ){
-			return false;
-		}
+	// アイコンサイズが異なる場合、拡大縮小する。等倍でも32bppのDIBに統一する。
+	uint32_t* pixels = nullptr;
+	LONG width = 0;
+	LONG height = 0;
+	COLORREF transparent = 0;
+	BitmapOwner bitmap{ ResizeToolIcons(hRscbmp, pixels, width, height, transparent) };
+	if (!bitmap) {
+		if (!fromFile) return false;
+		// ローカル画像を変換できない場合はリソースからBitmapを読み込む
+		bitmap.reset(ResizeToolIcons(LoadMyToolFromModule(hInstance), pixels, width, height, transparent));
+		if (!bitmap) return false;
 	}
 
+	ImageDC dc{ ::CreateCompatibleDC(nullptr) };
+	if (!dc || !::SelectObject(dc.get(), bitmap.get())) return false;
+
 	// クラスメンバに変更を保存する
-	m_hIconBitmap = hRscbmp;
-
-	m_hDC = ::CreateCompatibleDC(nullptr);
-
-	::SelectObject(m_hDC, m_hIconBitmap);
+	m_hDC = dc.release();
+	m_hIconBitmap = bitmap.release();
+	m_pBits = pixels;
+	m_bmpWidth = width;
+	m_bmpHeight = height;
+	m_cTrans = transparent;
 
 	return true;
 }
@@ -235,34 +220,33 @@ bool CImageListMgr::Create(HINSTANCE hInstance)
  * @date 2007.11.02 ryoji アイコン番号が負の場合は描画しない
  */
 bool CImageListMgr::DrawToolIcon( HDC drawdc, LONG x, LONG y,
-	int imageNo, bool enabled, LONG cx, LONG cy ) const
+	int imageNo, bool enabled, LONG width, LONG height ) const
 {
-	if ( m_hIconBitmap == nullptr )
+	if (!m_hIconBitmap || !drawdc || width <= 0 || height <= 0 || width > m_cx || height > m_cy)
 		return false;
-	if ( imageNo < 0 || m_nIconCount < imageNo )
+	if ( imageNo < 0 || imageNo >= m_nIconCount )
 		return false;
 
 	BLENDFUNCTION bf = { 0 };
 	bf.BlendOp = AC_SRC_OVER;
 	bf.SourceConstantAlpha = enabled ? 255 : 127;
 	bf.AlphaFormat = AC_SRC_ALPHA;
-	::AlphaBlend(drawdc, x, y, cx, cy, m_hDC, (imageNo % MAX_X) * m_cx, (imageNo / MAX_X) * m_cy, cx, cy, bf);
-	return true;
+	return ::AlphaBlend(drawdc, x, y, width, height, m_hDC, (imageNo % MAX_X) * m_cx, (imageNo / MAX_X) * m_cy, width, height, bf) != FALSE;
 }
 
-bool CImageListMgr::DrawToolIcon(uint32_t* pixels, int imageNo, bool enabled, LONG cx, LONG cy) const
+bool CImageListMgr::DrawToolIcon(uint32_t* pixels, int imageNo, bool enabled, LONG width, LONG height) const
 {
-	if (m_hIconBitmap == nullptr)
+	if (!m_hIconBitmap || !pixels || width <= 0 || height <= 0 || width > m_cx || height > m_cy)
 		return false;
-	if (imageNo < 0 || m_nIconCount < imageNo)
+	if (imageNo < 0 || imageNo >= m_nIconCount)
 		return false;
 
 	auto sy = (imageNo / MAX_X) * m_cy;
 	auto sx = (imageNo % MAX_X) * m_cx;
-	for (LONG y = 0; y < cy; ++y) {
+	for (LONG y = 0; y < height; ++y) {
 		const auto* srcLine = &m_pBits[m_bmpWidth * (sy + y) + sx];
-		auto* dstLine = &pixels[cx * y];
-		for (LONG x = 0; x < cx; ++x) {
+		auto* dstLine = &pixels[width * y];
+		for (LONG x = 0; x < width; ++x) {
 			auto srcPixel = srcLine[x];
 			if (!enabled && (srcPixel & 0xFF000000)) {
 				srcPixel = 0x80000000 | (0x00FFFFFF & srcPixel);
@@ -290,37 +274,23 @@ int CImageListMgr::Count() const
  */
 int CImageListMgr::Add( const WCHAR* szPath )
 {
-	if ( (m_nIconCount % MAX_X) == 0 ) {
-		Extend();
-	}
-
+	if (!m_hDC || !szPath) return -1;
 	//アイコンを読み込む
-	HBITMAP bmpSrc = (HBITMAP)::LoadImage( nullptr, szPath, IMAGE_BITMAP, 0, 0,
-		LR_LOADFROMFILE | LR_CREATEDIBSECTION );
-
-	if( bmpSrc == nullptr ) {
-		return -1;
-	}
-
-	int imageNo = m_nIconCount++;
+	BitmapOwner bmpSrc{ static_cast<HBITMAP>(::LoadImageW(nullptr, szPath, IMAGE_BITMAP, 0, 0,
+		LR_LOADFROMFILE | LR_CREATEDIBSECTION)) };
+	if (!bmpSrc) return -1;
 
 	// 仮想DCを生成して読込んだビットマップを展開する
-	HDC hdcSrc = ::CreateCompatibleDC( nullptr );
-	HGDIOBJ bmpSrcOld = ::SelectObject( hdcSrc, bmpSrc );
-
-	//取得した画像の(0,0)の色を背景色として使う
-	COLORREF cTransParent = ::GetPixel( hdcSrc, 0, 0 );
+	ImageDC hdcSrc{ ::CreateCompatibleDC(nullptr) };
+	if (!hdcSrc || !::SelectObject(hdcSrc.get(), bmpSrc.get())) return -1;
 
 	// DIBセクションからサイズを取得する
 	LONG nWidth, nHeight;
 	{
 		// DIBセクションを取得する
 		DIBSECTION di = {};
-		if ( !::GetObject( bmpSrc, sizeof( di ), &di ) ) {
+		if ( !::GetObject( bmpSrc.get(), sizeof( di ), &di ) ) {
 			DEBUG_TRACE( L"GetObject() failed." );
-			::SelectObject( hdcSrc, bmpSrcOld );
-			::DeleteDC( hdcSrc );
-			::DeleteObject( bmpSrc );
 			return -1;
 		}
 
@@ -328,27 +298,27 @@ int CImageListMgr::Add( const WCHAR* szPath )
 		nHeight = di.dsBm.bmHeight;
 		if ( nWidth != nHeight ) {
 			DEBUG_TRACE( L"tool bitmap size is unexpected." );
-			::SelectObject( hdcSrc, bmpSrcOld );
-			::DeleteDC( hdcSrc );
-			::DeleteObject( bmpSrc );
 			return -1;
 		}
 	}
 
-	// 作業DCの内容を出力DCに転送
-	HDC hdcDst = ::CreateCompatibleDC( nullptr );
-	HGDIOBJ hbmDstOld = ::SelectObject( hdcDst, m_hIconBitmap );
-	::TransparentBlt( hdcDst, (imageNo % MAX_X) * cx(), (imageNo / MAX_X) * cy(), cx(), cy(),
-		hdcSrc, 0, 0, nWidth, nHeight, cTransParent );
+	// 作業DCの内容を出力DCに転送する。出力ビットマップは既に m_hDC で選択済み。
+	const int imageNo = m_nIconCount;
+	const int row = imageNo / MAX_X;
+	if (row >= m_bmpHeight / m_cy) {
+		Extend();
+		if (row >= m_bmpHeight / m_cy) return -1;
+	}
 
-	// 後始末
-	::SelectObject( hdcDst, hbmDstOld );
-	::DeleteDC( hdcDst );
-	::SelectObject( hdcSrc, bmpSrcOld );
-	::DeleteDC( hdcSrc );
-
-	::DeleteObject( bmpSrc );
-
+	const int left = imageNo % MAX_X * m_cx;
+	const int top = row * m_cy;
+	if (!::StretchBlt(m_hDC, left, top, m_cx, m_cy,
+			hdcSrc.get(), 0, 0, nWidth, nHeight, SRCCOPY)) return -1;
+	::GdiFlush();
+	// 取得した画像の(0,0)の色を背景色として使う
+	SetIconAlpha(m_pBits + static_cast<size_t>(top) * m_bmpWidth + left, m_bmpWidth, m_cx, m_cy);
+	// 後始末はDC→ビットマップの順。登録数は転送完了後にのみ公開する。
+	++m_nIconCount;
 	return imageNo;
 }
 
@@ -361,185 +331,90 @@ HBITMAP CImageListMgr::ResizeToolIcons(
 	COLORREF&	clrTransparent		//!< [out] 透過色
 ) const noexcept
 {
-	// 引数チェック
-	if( bmpSrc == nullptr ){
-		DEBUG_TRACE( L"tool bitmap is required." );
+	// 変換前Bmpは成功・失敗のどちらでもこの関数が解放する。
+	BitmapOwner source{ bmpSrc };
+	if (!source || m_cx <= 0 || m_cy <= 0) return nullptr;
+
+	// DIBセクションを取得する。内部ビットマップの列数/段数は固定。
+	constexpr int sourceWidth = 16;
+	constexpr int sourceHeight = sourceWidth;
+	BITMAP original{};
+	if (!::GetObject(source.get(), sizeof(original), &original) ||
+		original.bmWidth < MAX_X * sourceWidth || original.bmHeight < MAX_Y * sourceHeight) {
+		DEBUG_TRACE(L"tool bitmap size is unexpected.");
 		return nullptr;
 	}
 
-	// DIBセクションを取得する
-	DIBSECTION di = {};
-	if ( !::GetObject( bmpSrc, sizeof( di ), &di ) ) {
-		DEBUG_TRACE( L"GetObject() failed." );
+	// まずbitmapを仮想DCにmapする。CreateCompatibleDC直後のモノクロBitmapは使わない。
+	ImageDC hdcSrc{ ::CreateCompatibleDC(nullptr) };
+	if (!hdcSrc || !::SelectObject(hdcSrc.get(), source.get())) return nullptr;
+	// 仮想DC(=変換前Bmp)の(0,0)の色を背景色として使う
+	const auto transparent = ::GetPixel(hdcSrc.get(), 0, 0);
+	if (transparent == CLR_INVALID) return nullptr;
 
-		// 変換前Bmpを削除する
-		::DeleteObject( bmpSrc );
+	// 等倍でも上から下へ並ぶ32bppに変換し、画素と寸法を必ず同時に取得する。
+	const LONG width = m_cx * MAX_X;
+	const LONG height = m_cy * MAX_Y;
+	uint32_t* pixels = nullptr;
+	auto result = CreateIconBitmap(width, height, pixels);
+	if (!result) return nullptr;
 
-		return nullptr;
-	}
-
-	// 内部ビットマップの列数/段数は固定。
-	const int cols = MAX_X;
-	const int rows = MAX_Y;
-
-	// アイコンサイズは固定。
-	const int cx = 16;
-	const int cy = cx;
-
-	// 仮想DCを作成
-	HDC hdcSrc = ::CreateCompatibleDC( nullptr );	//	転送元用
-	if( hdcSrc == nullptr ){
-
-		// 変換前Bmpを削除する
-		::DeleteObject( bmpSrc );
-
-		return nullptr;
-	}
-
-	//	まずbitmapをdcにmapする
-	//	こうすることでCreateCompatibleBitmapで
-	//	bmpSrcと同じ形式のbitmapを作れる．
-	//	単にCreateCompatibleDC(0)で取得したdcや
-	//	スクリーンのDCに対してCreateCompatibleBitmapを
-	//	使うとモノクロBitmapになる．
-	HGDIOBJ hFOldbmp = ::SelectObject( hdcSrc, bmpSrc );
-	if( hFOldbmp == nullptr ){
-		DEBUG_TRACE( L"SelectObject() failed." );
-
-		// 変換前Bmpを削除する
-		::DeleteObject( bmpSrc );
-
-		// 仮想DCを削除する
-		::DeleteDC( hdcSrc );
-
-		return nullptr;
-	}
-
-	//	仮想DC(=変換前Bmp)の(0,0)の色を背景色として使う
-	clrTransparent = ::GetPixel( hdcSrc, 0, 0 );
-		
-	const int cxSmIcon = m_cx;
-	const int cySmIcon = m_cy;
-	auto setAlpha = [&]() {
-		uint32_t* pixels = pBits;
-		auto clrTrans = pixels[0];
-		for (int j = 0; j < cxSmIcon * cols * cySmIcon * rows; ++j) {
-			uint32_t& pixel = pixels[j];
-			if (pixel == clrTrans) {
-				pixel = 0;
-			}
-			else {
-				pixel |= 0xFF000000;
+	// 作業DCを削除して変換後Bmpを解放してから画素を書き換える。
+	{
+		ImageDC work{ ::CreateCompatibleDC(hdcSrc.get()) };
+		if (!work || !::SelectObject(work.get(), result.get())) return nullptr;
+		if (sourceWidth == m_cx && sourceHeight == m_cy) {
+			if (!::BitBlt(work.get(), 0, 0, width, height, hdcSrc.get(), 0, 0, SRCCOPY)) return nullptr;
+		} else {
+			// 作業DCを透過色で塗りつぶす
+			FillSolidRect(work.get(), 0, 0, width, height, transparent);
+			// ざっくり拡大縮小すると位置がずれるので1個ずつ変換する
+			for (int row = 0; row < MAX_Y; ++row) {
+				for (int col = 0; col < MAX_X; ++col) {
+					if (!::StretchBlt(work.get(), col * m_cx, row * m_cy, m_cx, m_cy, hdcSrc.get(),
+							col * sourceWidth, row * sourceHeight, sourceWidth, sourceHeight, SRCCOPY)) return nullptr;
+				}
 			}
 		}
-	};
-
-	// アイコンサイズが異なる場合、拡大縮小する
-	if ( cx != cxSmIcon ) {
-		// 作業DCを作成する
-		HDC hdcWork = ::CreateCompatibleDC( hdcSrc );
-
-		BITMAPINFO bmi = {};
-		bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
-		bmi.bmiHeader.biWidth = cxSmIcon * cols;
-		bmi.bmiHeader.biHeight = -cySmIcon * rows;
-		bmi.bmiHeader.biPlanes = 1;
-		bmi.bmiHeader.biBitCount = 32;
-		bmi.bmiHeader.biCompression = BI_RGB;
-
-		bmpWidth = cxSmIcon * cols;
-		bmpHeight = cySmIcon * rows;
-		HBITMAP bmpWork = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, (void**)&pBits, nullptr, 0);
-		HGDIOBJ bmpWorkOld = ::SelectObject( hdcWork, bmpWork );
-
-		// 作業DCを透過色で塗りつぶす
-		{
-			HBRUSH hBrush = ::CreateSolidBrush( clrTransparent );
-			HGDIOBJ hBrushOld = ::SelectObject( hdcWork, hBrush );
-			::PatBlt( hdcWork, 0, 0, cxSmIcon * cols, cySmIcon * rows, PATCOPY );
-			::SelectObject( hdcWork, hBrushOld );
-			::DeleteObject( hBrush );
-		}
-
-		// ざっくり拡大縮小すると位置がずれるので1個ずつ変換する
-		for ( int row = 0; row < rows; ++row ) {
-			for ( int col = 0; col < cols; ++col ) {
-				// 拡大・縮小する
-				::StretchBlt(
-					hdcWork,
-					col * cxSmIcon,
-					row * cySmIcon,
-					cxSmIcon,
-					cySmIcon,
-					hdcSrc,
-					col * cx,
-					row * cy,
-					cx,
-					cy,
-					SRCCOPY
-				);
-			}
-		}
-
-		setAlpha();
-
-		// 作業DCで元Bmpを選択して変換後Bmpを解放する
-		::SelectObject( hdcWork, bmpWorkOld );
-
-		// 作業DCを削除する
-		::DeleteDC( hdcWork );
-
-		// 仮想DCで元Bmpを選択して変換前Bmpを解放する
-		::SelectObject( hdcSrc, hFOldbmp );
-
-		// 仮想DCを削除する
-		::DeleteDC( hdcSrc );
-
-		// 変換前Bmpを削除する
-		::DeleteObject( bmpSrc );
-
-		return bmpWork;
-	}
-	else {
-		setAlpha();
+		::GdiFlush();
 	}
 
-	// 仮想DCで元Bmpを選択して変換前Bmpを解放する
-	::SelectObject( hdcSrc, hFOldbmp );
-
-	// 仮想DCを削除する
-	::DeleteDC( hdcSrc );
-
-	return bmpSrc;
+	SetIconAlpha(pixels, width, width, height);
+	bmpWidth = width;
+	bmpHeight = height;
+	pBits = pixels;
+	clrTransparent = transparent;
+	return result.release();
 }
 
 // ビットマップを一行（MAX_X個）拡張する
 void CImageListMgr::Extend(bool bExtend)
 {
-	int curY = m_nIconCount / MAX_X;
-	if( curY < MAX_Y )
-		curY = MAX_Y;
+	if (!m_hDC || !m_pBits) return;
+	const int rows = std::max(MAX_Y, m_nIconCount / MAX_X);
+	const LONG copyHeight = rows * m_cy;
+	const LONG height = copyHeight + (bExtend ? m_cy : 0);
+	if (copyHeight > m_bmpHeight || height == m_bmpHeight) return;
 
-	::SelectObject( m_hDC, m_hIconBitmap );
+	// 1行拡張したビットマップを作成。元画像と同じ上から下への32bppを保つ。
+	uint32_t* pixels = nullptr;
+	auto bitmap = CreateIconBitmap(m_bmpWidth, height, pixels);
+	if (!bitmap) return;
+	ImageDC dc{ ::CreateCompatibleDC(nullptr) };
+	if (!dc || !::SelectObject(dc.get(), bitmap.get())) return;
+	::GdiFlush();
+	const auto copied = static_cast<size_t>(m_bmpWidth) * copyHeight;
+	std::copy_n(m_pBits, copied, pixels);
+	// 拡張した部分は透過色で塗る
+	if (bExtend) std::fill_n(pixels + copied, static_cast<size_t>(m_bmpWidth) * m_cy, 0u);
 
-	//1行拡張したビットマップを作成
-	HDC hDestDC = ::CreateCompatibleDC( nullptr );
-	HBITMAP hDestBmp = ::CreateCompatibleBitmap( hDestDC, MAX_X * cx(), (curY + (bExtend ? 1 : 0)) * cy() );
-	::SelectObject( hDestDC, hDestBmp );
-
-	::BitBlt( hDestDC, 0, 0, MAX_X * cx(), curY * cy(), m_hDC, 0, 0, SRCCOPY );
-
-	//拡張した部分は透過色で塗る
-	if( bExtend ){
-		FillSolidRect( hDestDC, 0, curY * cy(), MAX_X * cx(), cy(), m_cTrans );
-	}
-
-	::DeleteObject( m_hIconBitmap );
-	::DeleteDC( m_hDC );
-
-	//ビットマップの差し替え
-	m_hIconBitmap = hDestBmp;
-	m_hDC = hDestDC;
+	// ビットマップの差し替え。画素の借用先もここで交換する。
+	::DeleteDC(m_hDC);
+	::DeleteObject(m_hIconBitmap);
+	m_hDC = dc.release();
+	m_hIconBitmap = bitmap.release();
+	m_pBits = pixels;
+	m_bmpHeight = height;
 }
 
 void CImageListMgr::ResetExtend()

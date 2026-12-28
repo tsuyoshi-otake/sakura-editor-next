@@ -110,7 +110,7 @@ std::map<std::wstring, std::wstring>* CCookieManager::SelectCookieType(LPCWSTR s
 	return nullptr;
 }
 
-bool CCookieManager::ValidateCookieName(LPCWSTR cookieName) const
+bool CCookieManager::ValidateCookieName(LPCWSTR cookieName)
 {
 	for(int i = 0; cookieName[i] != L'\0'; i++){
 		if( (L'0' <= cookieName[i] && cookieName[i] <= L'9') ||

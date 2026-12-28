@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <semaphore>
 
 #include <sakura/harnessbridge/HarnessBridgeOperationDispatcher.h>
 
@@ -47,20 +48,9 @@ std::vector<std::uint8_t> RegistrationPayload(const HarnessOpaqueId& endpoint, c
 	return payload;
 }
 
-HarnessBridgeTargetDescriptor Target(const std::uint8_t value)
+HarnessBridgeTargetDescriptor Target(const std::uint8_t value, const std::uint64_t pane = 0)
 {
-	HarnessBridgeTargetDescriptor target;
-	target.profileId = "profile";
-	target.profileGeneration = 1;
-	target.editorId[0] = value;
-	target.bridgeEpoch = 1;
-	target.runtimeGeneration = 1;
-	target.instanceGeneration = 1;
-	target.sessionId = value;
-	target.windowId = value;
-	target.paneId = value;
-	target.instanceId = value;
-	return target;
+	return { "profile", 1, { value }, 1, 1, 1, value, value, pane ? pane : value, value };
 }
 
 class NoopTmuxRuntime : public terminal::tmux::ITmuxRuntimePort {
@@ -81,31 +71,21 @@ public:
 
 class BlockingTmuxRuntime final : public NoopTmuxRuntime {
 public:
+	BlockingTmuxRuntime(std::binary_semaphore& entered, std::binary_semaphore& resume)
+		: m_entered(entered), m_resume(resume) {}
+
 	[[nodiscard]] terminal::tmux::TmuxRuntimeSnapshot Snapshot() const override
 	{
-		std::unique_lock lock(m_mutex);
-		m_entered = true;
-		m_condition.notify_all();
-		m_condition.wait(lock, [this] { return m_release; });
+		m_entered.release();
+		if (!m_resume.try_acquire_for(std::chrono::seconds(3))) {
+			ADD_FAILURE() << "Cancellation did not release the runtime";
+		}
 		return {};
-	}
-	void WaitUntilEntered()
-	{
-		std::unique_lock lock(m_mutex);
-		m_condition.wait(lock, [this] { return m_entered; });
-	}
-	void Release()
-	{
-		std::lock_guard lock(m_mutex);
-		m_release = true;
-		m_condition.notify_all();
 	}
 
 private:
-	mutable std::mutex m_mutex;
-	mutable std::condition_variable m_condition;
-	mutable bool m_entered = false;
-	mutable bool m_release = false;
+	std::binary_semaphore& m_entered;
+	std::binary_semaphore& m_resume;
 };
 
 TEST(HarnessBridgeOperationDispatcher, TmuxArgvAndResponseCodecsAreBoundedAndRoundTrip)
@@ -125,117 +105,182 @@ TEST(HarnessBridgeOperationDispatcher, TmuxArgvAndResponseCodecsAreBoundedAndRou
 	ASSERT_TRUE(encodedResponse);
 	const auto decodedResponse = DecodeHarnessBridgeTmuxResponse(*encodedResponse);
 	ASSERT_TRUE(decodedResponse);
-	EXPECT_EQ(response.exitCode, decodedResponse->exitCode);
-	EXPECT_EQ(response.stdoutText, decodedResponse->stdoutText);
-	EXPECT_EQ(response.stderrText, decodedResponse->stderrText);
+	EXPECT_EQ(response.ExitCode(), decodedResponse->ExitCode());
+	EXPECT_EQ(response.StdoutText(), decodedResponse->StdoutText());
+	EXPECT_EQ(response.StderrText(), decodedResponse->StderrText());
+
+	const auto empty = EncodeHarnessBridgeTmuxResponse({ 0, {}, {} });
+	ASSERT_TRUE(empty);
+	const auto restored = DecodeHarnessBridgeTmuxResponse(*empty);
+	ASSERT_TRUE(restored);
+	EXPECT_TRUE(restored->StdoutText().empty());
+	EXPECT_TRUE(restored->StderrText().empty());
 }
 
 TEST(HarnessBridgeOperationDispatcher, ExecutesTmuxThroughInjectedRuntimeAndMapsUnknown)
 {
 	NoopTmuxRuntime runtime;
-	CHarnessBridgeOperationDispatcher dispatcher(nullptr, &runtime);
-	HarnessBridgeOperationRequestDto request;
-	request.operation = EHarnessOperationKind::ExecuteTmux;
-	request.operationId.value[0] = 1;
-	request.payload = *EncodeHarnessBridgeTmuxArgv({ "-V" });
-	request.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+	CHarnessBridgeOperationDispatcher dispatcher(nullptr, &runtime, {});
+	const HarnessBridgeOperationRequestDto request{ { { 1 } }, EHarnessOperationKind::ExecuteTmux,
+		{}, *EncodeHarnessBridgeTmuxArgv({ "-V" }), std::chrono::steady_clock::now() + std::chrono::seconds(1) };
 	const auto response = dispatcher.Dispatch({}, request);
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, response.status);
-	const auto decoded = DecodeHarnessBridgeTmuxResponse(response.payload);
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, response.Status());
+	const auto decoded = DecodeHarnessBridgeTmuxResponse(response.Payload());
 	ASSERT_TRUE(decoded);
-	EXPECT_EQ(0, decoded->exitCode);
+	EXPECT_EQ(0, decoded->ExitCode());
+	CHarnessBridgeOperationDispatcher limited(nullptr, &runtime, { .maximumResponseBytes = 1 });
+	EXPECT_EQ(EHarnessTerminalStatus::ResourceExhausted, limited.Dispatch({}, request).Status());
 
-	request.operation = static_cast<EHarnessOperationKind>(0x7fff);
-	request.payload.clear();
-	EXPECT_EQ(EHarnessTerminalStatus::OperationUnknown, dispatcher.Dispatch({}, request).status);
-	request.deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
-	EXPECT_EQ(EHarnessTerminalStatus::DeadlineExceeded, dispatcher.Dispatch({}, request).status);
+	const HarnessBridgeOperationRequestDto unknown{ request.operationId, static_cast<EHarnessOperationKind>(0x7fff),
+		{}, {}, request.deadline };
+	EXPECT_EQ(EHarnessTerminalStatus::OperationUnknown, dispatcher.Dispatch({}, unknown).Status());
+	const HarnessBridgeOperationRequestDto expired{ unknown.operationId, unknown.operation, {}, {},
+		std::chrono::steady_clock::now() - std::chrono::milliseconds(1) };
+	EXPECT_EQ(EHarnessTerminalStatus::DeadlineExceeded, dispatcher.Dispatch({}, expired).Status());
+
+	class FailingRuntime final : public NoopTmuxRuntime {
+	public:
+		terminal::tmux::TmuxRuntimeSnapshot Snapshot() const override { throw 17; }
+	} failing;
+	CHarnessBridgeOperationDispatcher faultBoundary(nullptr, &failing, {});
+	const HarnessBridgeOperationRequestDto failingRequest{ request.operationId, request.operation, {},
+		*EncodeHarnessBridgeTmuxArgv({ "list-sessions" }), std::chrono::steady_clock::now() + std::chrono::seconds(1) };
+	const auto failure = faultBoundary.Dispatch({}, failingRequest);
+	EXPECT_EQ(EHarnessTerminalStatus::InternalError, failure.Status());
+	// The CLI contains the runtime exception before it reaches the bridge.
+	// Verify its complete wire response, including the sanitized diagnostic.
+	const auto diagnostic = DecodeHarnessBridgeTmuxResponse(failure.Payload());
+	ASSERT_TRUE(diagnostic);
+	EXPECT_EQ(1, diagnostic->ExitCode());
+	EXPECT_TRUE(diagnostic->StdoutText().empty());
+	EXPECT_EQ("sakura-tmux: internal-error\n", diagnostic->StderrText());
+	const auto expected = EncodeHarnessBridgeTmuxResponse({ 1, {}, "sakura-tmux: internal-error\n" });
+	ASSERT_TRUE(expected);
+	EXPECT_EQ(*expected, failure.Payload());
 }
 
 TEST(HarnessBridgeOperationDispatcher, CancellationBecomesTerminalAfterRuntimeCallQuiesces)
 {
-	BlockingTmuxRuntime runtime;
-	CHarnessBridgeOperationDispatcher dispatcher(nullptr, &runtime);
-	HarnessBridgeOperationRequestDto request;
-	request.operation = EHarnessOperationKind::ExecuteTmux;
-	request.operationId.value[0] = 2;
-	request.payload = *EncodeHarnessBridgeTmuxArgv({ "list-sessions" });
-	request.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	std::binary_semaphore entered{ 0 }, resume{ 0 };
+	BlockingTmuxRuntime runtime(entered, resume);
+	CHarnessBridgeOperationDispatcher dispatcher(nullptr, &runtime, {});
+	const HarnessBridgeOperationRequestDto request{ { { 2 } }, EHarnessOperationKind::ExecuteTmux, {},
+		*EncodeHarnessBridgeTmuxArgv({ "list-sessions" }), std::chrono::steady_clock::now() + std::chrono::seconds(2) };
 	HarnessBridgeOperationResponseDto response;
 	std::thread worker([&] { response = dispatcher.Dispatch({}, request); });
-	runtime.WaitUntilEntered();
+	EXPECT_TRUE(entered.try_acquire_for(std::chrono::seconds(2)));
 	dispatcher.Cancel(request.operationId.value[0]);
-	runtime.Release();
+	resume.release();
 	worker.join();
-	EXPECT_EQ(EHarnessTerminalStatus::Cancelled, response.status);
+	EXPECT_EQ(EHarnessTerminalStatus::Cancelled, response.Status());
+	EXPECT_TRUE(response.Payload().empty());
+	const HarnessBridgeOperationRequestDto following{ request.operationId, request.operation, {},
+		*EncodeHarnessBridgeTmuxArgv({ "-V" }), std::chrono::steady_clock::now() + std::chrono::seconds(1) };
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, following).Status());
+}
+
+TEST(HarnessBridgeOperationDispatcher, DecodingCommitsOnlyCompleteMessagesAndPreservesSessionDeadline)
+{
+	const HarnessOpaqueId sender{ { 1 } }, recipient{ { 2 } }, id{ { 3 } };
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	const HarnessMessage input{ id, {}, sender, recipient, {}, 0, "new", { 4, 5 }, deadline };
+	auto bytes = EncodeHarnessBridgeMessage(input);
+	ASSERT_TRUE(bytes);
+	const auto sessionDeadline = deadline + std::chrono::seconds(5);
+	HarnessMessage decoded{ sender, {}, recipient, sender, {}, 1, "previous", { 6 }, sessionDeadline };
+	bytes->push_back(0);
+	EXPECT_FALSE(DecodeHarnessBridgeMessage(*bytes, decoded));
+	EXPECT_EQ("previous", decoded.Type());
+	EXPECT_EQ(sender, decoded.MessageId());
+	EXPECT_EQ(sessionDeadline, decoded.Deadline());
+	bytes->pop_back();
+	ASSERT_TRUE(DecodeHarnessBridgeMessage(*bytes, decoded));
+	EXPECT_EQ(id, decoded.MessageId());
+	EXPECT_EQ("new", decoded.Type());
+	EXPECT_EQ(input.Payload(), decoded.Payload());
+	EXPECT_EQ(sessionDeadline, decoded.Deadline());
 }
 
 TEST(HarnessBridgeOperationDispatcher, DispatchesTypedBrokerRegistrationAndListing)
 {
 	CHarnessBridgeBroker broker;
 	ASSERT_EQ(EHarnessBrokerStatus::Accepted, broker.Start());
-	CHarnessBridgeOperationDispatcher dispatcher(&broker, nullptr);
+	CHarnessBridgeOperationDispatcher dispatcher(&broker, nullptr, {});
 	HarnessOpaqueId endpoint;
 	endpoint.value[0] = 7;
-	HarnessBridgeOperationRequestDto registerRequest;
-	registerRequest.operation = EHarnessOperationKind::RegisterEndpoint;
-	registerRequest.operationId.value[0] = 1;
-	registerRequest.target = Target(1);
-	registerRequest.payload = RegistrationPayload(endpoint, "test");
-	registerRequest.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, registerRequest).status);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+	const HarnessBridgeOperationRequestDto registerRequest{ { { 1 } }, EHarnessOperationKind::RegisterEndpoint,
+		Target(1), RegistrationPayload(endpoint, "test"), deadline };
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, registerRequest).Status());
 	HarnessOpaqueId recipient;
 	recipient.value[0] = 8;
-	registerRequest.operationId.value[0] = 3;
-	registerRequest.target = Target(2);
-	registerRequest.payload = RegistrationPayload(recipient, "peer");
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, registerRequest).status);
+	const HarnessBridgeOperationRequestDto peerRequest{ { { 3 } }, EHarnessOperationKind::RegisterEndpoint,
+		Target(2), RegistrationPayload(recipient, "peer"), deadline };
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, peerRequest).Status());
 
-	HarnessBridgeOperationRequestDto listRequest = registerRequest;
-	listRequest.operation = EHarnessOperationKind::ListEndpoints;
-	listRequest.operationId.value[0] = 2;
-	listRequest.payload.clear();
+	const HarnessBridgeOperationRequestDto listRequest{ { { 2 } }, EHarnessOperationKind::ListEndpoints,
+		peerRequest.target, {}, deadline };
 	const auto listed = dispatcher.Dispatch({}, listRequest);
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, listed.status);
-	EXPECT_FALSE(listed.payload.empty());
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, listed.Status());
+	EXPECT_FALSE(listed.Payload().empty());
 
 	HarnessOpaqueId messageId;
 	messageId.value[0] = 9;
 	HarnessOpaqueId runId;
 	runId.value[0] = 10;
-	HarnessBridgeOperationRequestDto sendRequest;
-	sendRequest.operation = EHarnessOperationKind::SendEndpointMessage;
-	sendRequest.operationId.value[0] = 4;
-	sendRequest.target = Target(1);
-	sendRequest.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-	sendRequest.payload = { 1 };
-	PutId(sendRequest.payload, messageId);
-	PutId(sendRequest.payload, runId);
-	PutId(sendRequest.payload, endpoint);
-	PutId(sendRequest.payload, recipient);
-	PutId(sendRequest.payload, messageId);
-	sendRequest.payload.push_back(0);
-	PutU16(sendRequest.payload, 4);
-	sendRequest.payload.insert(sendRequest.payload.end(), { 't', 'e', 's', 't' });
-	PutU32(sendRequest.payload, 2);
-	sendRequest.payload.insert(sendRequest.payload.end(), { 1, 2 });
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, sendRequest).status);
+	// A malformed suffix must never publish a partially decoded identity.
+	auto malformed = EncodeHarnessBridgeReceiveRequest(recipient, 3);
+	ASSERT_TRUE(malformed);
+	malformed->push_back(0);
+	auto previous = endpoint;
+	std::uint16_t count = 2;
+	EXPECT_FALSE(DecodeHarnessBridgeReceiveRequest(*malformed, previous, count));
+	EXPECT_EQ(endpoint, previous);
+	EXPECT_EQ(2u, count);
+	auto registrationBytes = registerRequest.payload;
+	registrationBytes.pop_back();
+	HarnessEndpointRegistration registration{ endpoint, "original", "old", EHarnessGrant::Message, 3 };
+	EXPECT_FALSE(DecodeHarnessBridgeEndpointRegistration(registrationBytes, registration));
+	EXPECT_EQ(endpoint, registration.EndpointId());
+	EXPECT_EQ("original", registration.DisplayName());
+	EXPECT_EQ("old", registration.Scope());
+	const HarnessRunResult terminal{ runId, EHarnessRunTerminalStatus::Succeeded, 0, 19 };
+	auto beginBytes = EncodeHarnessBridgeRunPublish(true, terminal);
+	ASSERT_TRUE(beginBytes);
+	beginBytes->push_back(1);
+	bool begin = false;
+	HarnessRunResult previousRun{ endpoint, EHarnessRunTerminalStatus::Failed, 1, 17 };
+	EXPECT_FALSE(DecodeHarnessBridgeRunPublish(*beginBytes, begin, previousRun));
+	EXPECT_FALSE(begin);
+	EXPECT_EQ(endpoint, previousRun.RunId());
+	std::vector<std::uint8_t> sendBytes{ 1 };
+	PutId(sendBytes, messageId);
+	PutId(sendBytes, runId);
+	PutId(sendBytes, endpoint);
+	PutId(sendBytes, recipient);
+	PutId(sendBytes, messageId);
+	sendBytes.push_back(0);
+	PutU16(sendBytes, 4);
+	sendBytes.insert(sendBytes.end(), { 't', 'e', 's', 't' });
+	PutU32(sendBytes, 2);
+	sendBytes.insert(sendBytes.end(), { 1, 2 });
+	const HarnessBridgeOperationRequestDto sendRequest{ { { 4 } }, EHarnessOperationKind::SendEndpointMessage,
+		Target(1), std::move(sendBytes), std::chrono::steady_clock::now() + std::chrono::seconds(1) };
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, sendRequest).Status());
 
-	HarnessBridgeOperationRequestDto beginRequest;
-	beginRequest.operation = EHarnessOperationKind::PublishRun;
-	beginRequest.operationId.value[0] = 5;
-	beginRequest.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-	beginRequest.payload = { 1, 0 };
-	PutId(beginRequest.payload, runId);
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, beginRequest).status);
-	HarnessBridgeOperationRequestDto publishRequest = beginRequest;
-	publishRequest.operationId.value[0] = 6;
-	publishRequest.payload = { 1, 1 };
-	PutId(publishRequest.payload, runId);
-	publishRequest.payload.push_back(0);
-	PutU32(publishRequest.payload, 0);
-	PutU64(publishRequest.payload, 1);
-	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, publishRequest).status);
+	std::vector<std::uint8_t> startBytes{ 1, 0 };
+	PutId(startBytes, runId);
+	const HarnessBridgeOperationRequestDto beginRequest{ { { 5 } }, EHarnessOperationKind::PublishRun, {},
+		std::move(startBytes), std::chrono::steady_clock::now() + std::chrono::seconds(1) };
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, beginRequest).Status());
+	std::vector<std::uint8_t> publishBytes{ 1, 1 };
+	PutId(publishBytes, runId);
+	publishBytes.push_back(0);
+	PutU32(publishBytes, 0);
+	PutU64(publishBytes, 1);
+	const HarnessBridgeOperationRequestDto publishRequest{ { { 6 } }, EHarnessOperationKind::PublishRun, {},
+		std::move(publishBytes), beginRequest.deadline };
+	EXPECT_EQ(EHarnessTerminalStatus::Succeeded, dispatcher.Dispatch({}, publishRequest).Status());
 	broker.Stop();
 }
 
@@ -244,45 +289,29 @@ class TwoSessionTmuxRuntime final : public NoopTmuxRuntime {
 public:
 	[[nodiscard]] terminal::tmux::TmuxRuntimeSnapshot Snapshot() const override
 	{
-		terminal::tmux::TmuxRuntimeSnapshot snapshot;
-		snapshot.revision.value = 1;
-		snapshot.activeSession = terminal::TerminalSessionId{ 1 };
+		std::vector<terminal::tmux::TmuxSessionView> sessions;
 		for (const std::uint64_t id : { 1u, 2u }) {
-			terminal::tmux::TmuxSessionView session;
-			session.id.value = id;
-			session.name = id == 1 ? "user" : "agent";
-			session.active = id == 1;
-			terminal::tmux::TmuxWindowView window;
-			window.id.value = id * 10;
-			window.active = true;
-			terminal::tmux::TmuxPaneView pane;
-			pane.id.value = id * 100;
-			pane.instanceId.value = id * 100;
-			pane.active = true;
-			window.panes.push_back(pane);
-			session.windows.push_back(window);
-			snapshot.sessions.push_back(session);
+			const terminal::tmux::TmuxPaneView pane{
+				{ id * 100 }, { id * 100 }, {}, {}, {}, {}, 0, 0, 0, 0, 0, true, false };
+			const terminal::tmux::TmuxWindowView window{ { id * 10 }, {}, 0, 0, 0, {}, true, { pane } };
+			sessions.push_back({ { id }, id == 1 ? "user" : "agent", 0, 0, 0, id == 1, false, { window } });
 		}
-		return snapshot;
+		return { { 1 }, terminal::TerminalSessionId{ 1 }, std::move(sessions) };
 	}
 };
 
 TEST(HarnessBridgeOperationDispatcher, TmuxImplicitTargetIsTheAuthenticatedCallerPane)
 {
 	TwoSessionTmuxRuntime runtime;
-	CHarnessBridgeOperationDispatcher dispatcher(nullptr, &runtime);
-	HarnessBridgeOperationRequestDto request;
-	request.operation = EHarnessOperationKind::ExecuteTmux;
-	request.operationId.value[0] = 3;
-	request.target = Target(2);
-	request.target.paneId = 200;
-	request.payload = *EncodeHarnessBridgeTmuxArgv({ "display-message", "-p", "#{pane_id}" });
-	request.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+	CHarnessBridgeOperationDispatcher dispatcher(nullptr, &runtime, {});
+	const HarnessBridgeOperationRequestDto request{ { { 3 } }, EHarnessOperationKind::ExecuteTmux,
+		Target(2, 200), *EncodeHarnessBridgeTmuxArgv({ "display-message", "-p", "#{pane_id}" }),
+		std::chrono::steady_clock::now() + std::chrono::seconds(1) };
 	const auto response = dispatcher.Dispatch({}, request);
-	ASSERT_EQ(EHarnessTerminalStatus::Succeeded, response.status);
-	const auto decoded = DecodeHarnessBridgeTmuxResponse(response.payload);
+	ASSERT_EQ(EHarnessTerminalStatus::Succeeded, response.Status());
+	const auto decoded = DecodeHarnessBridgeTmuxResponse(response.Payload());
 	ASSERT_TRUE(decoded);
-	EXPECT_EQ("%200\n", decoded->stdoutText);
+	EXPECT_EQ("%200\n", decoded->StdoutText());
 }
 
 } // namespace

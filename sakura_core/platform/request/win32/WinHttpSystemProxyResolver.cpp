@@ -6,6 +6,7 @@
  */
 
 #include <sakura/request/win32/WinHttpSystemProxyResolver.h>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <windows.h>
 #include <winhttp.h>
@@ -16,7 +17,6 @@
 #include <cwctype>
 #include <limits>
 #include <mutex>
-#include <new>
 #include <string_view>
 #include <utility>
 
@@ -67,11 +67,10 @@ std::wstring_view TrimAsciiSpace(std::wstring_view value) noexcept
 
 std::wstring Lowered(std::wstring_view value)
 {
-	std::wstring result;
-	result.reserve(value.size());
-	for (const auto character : value) {
-		result.push_back(static_cast<wchar_t>(std::towlower(character)));
-	}
+	std::wstring result(value);
+	std::ranges::transform(result, result.begin(), [](wchar_t character) {
+		return static_cast<wchar_t>(std::towlower(character));
+	});
 	return result;
 }
 
@@ -113,10 +112,7 @@ bool ParsePort(std::wstring_view value, unsigned short& port) noexcept
 bool IsValidHost(std::wstring_view host) noexcept
 {
 	if (host.empty() || host.size() > 253 || host.find_first_of(L"@/?#\\;=\r\n") != std::wstring_view::npos) return false;
-	for (const auto character : host) {
-		if (IsAsciiSpace(character) || character < 0x21) return false;
-	}
-	return true;
+	return std::ranges::all_of(host, [](wchar_t character) { return character >= 0x21; });
 }
 
 bool ParseHttpProxyAuthority(std::wstring_view value, std::wstring& proxyUrl)
@@ -298,17 +294,12 @@ public:
 				if (value.lpszProxyBypass) ::GlobalFree(value.lpszProxyBypass);
 			}
 		} freeNative{ native };
-		try {
-			WinHttpCurrentUserProxyConfig next;
-			next.autoDetect = native.fAutoDetect != FALSE;
-			if (native.lpszAutoConfigUrl) next.autoConfigUrl = native.lpszAutoConfigUrl;
-			if (native.lpszProxy) next.proxy = native.lpszProxy;
-			if (native.lpszProxyBypass) next.proxyBypass = native.lpszProxyBypass;
-			config = std::move(next);
-			return true;
-		} catch (...) {
-			return false;
-		}
+		return foundation::CallbackBoundary::Try([&] {
+			config = WinHttpCurrentUserProxyConfig{ native.fAutoDetect != FALSE,
+				native.lpszAutoConfigUrl ? native.lpszAutoConfigUrl : L"",
+				native.lpszProxy ? native.lpszProxy : L"",
+				native.lpszProxyBypass ? native.lpszProxyBypass : L"" };
+		});
 	}
 
 	WinHttpSystemProxyHandle OpenAsyncSession() noexcept override
@@ -365,31 +356,34 @@ public:
 
 	bool GetProxyResult(WinHttpSystemProxyHandle resolver, WinHttpSystemProxyResult& result) noexcept override
 	{
-		auto* native = new (std::nothrow) WINHTTP_PROXY_RESULT{};
-		if (!native) return false;
-		result.nativeResult = native;
-		if (::WinHttpGetProxyResult(static_cast<HINTERNET>(resolver), native) != ERROR_SUCCESS) return false;
-		if (native->cEntries != 0 && native->pEntries == nullptr) return false;
-		try {
-			result.entries.reserve(native->cEntries);
-			for (DWORD index = 0; index < native->cEntries; ++index) {
-				const auto& entry = native->pEntries[index];
-				result.entries.push_back({ entry.fProxy != FALSE, entry.fBypass != FALSE,
-					static_cast<unsigned long>(entry.ProxyScheme), entry.pwszProxy ? entry.pwszProxy : L"", entry.ProxyPort });
+		// Every entry is copied. No WinHTTP-owned string escapes this call.
+		WINHTTP_PROXY_RESULT native{};
+		struct FreeNativeResult final {
+			WINHTTP_PROXY_RESULT& value;
+			~FreeNativeResult() { ::WinHttpFreeProxyResult(&value); }
+		} freeNative{ native };
+		if (::WinHttpGetProxyResult(static_cast<HINTERNET>(resolver), &native) != ERROR_SUCCESS) return false;
+		if (native.cEntries != 0 && native.pEntries == nullptr) return false;
+		// Publish a complete selection or none. A failed conversion must
+		// never leave a usable prefix or append to an earlier PAC result.
+		std::vector<WinHttpSystemProxyEntry> next;
+		if (!foundation::CallbackBoundary::Try([&] {
+			next.reserve(native.cEntries);
+			for (DWORD index = 0; index < native.cEntries; ++index) {
+				const auto& entry = native.pEntries[index];
+				next.emplace_back(entry.fProxy != FALSE, entry.fBypass != FALSE,
+					static_cast<unsigned long>(entry.ProxyScheme), entry.pwszProxy ? entry.pwszProxy : L"", entry.ProxyPort);
 			}
-			return true;
-		} catch (...) {
-			result.entries.clear();
+		})) {
+			result = {};
 			return false;
 		}
+		result = WinHttpSystemProxyResult(std::move(next));
+		return true;
 	}
 
 	void FreeProxyResult(WinHttpSystemProxyResult& result) noexcept override
 	{
-		if (auto* native = static_cast<WINHTTP_PROXY_RESULT*>(result.nativeResult)) {
-			::WinHttpFreeProxyResult(native);
-			delete native;
-		}
 		result = {};
 	}
 
@@ -423,13 +417,13 @@ class WinHttpSystemProxyResolver::CallbackState final : public IWinHttpSystemPro
 public:
 	enum class ECompletion : std::uint8_t { Pending, Complete, Failed, Cancelled, DeadlineExceeded };
 	struct WaitResult final {
-		ECompletion completion = ECompletion::Pending;
-		unsigned long error = ERROR_SUCCESS;
+		const ECompletion completion;
+		const unsigned long error;
 	};
 
 	static std::shared_ptr<CallbackState> Create()
 	{
-		auto state = std::shared_ptr<CallbackState>(new CallbackState());
+		auto state = std::make_shared<CallbackState>();
 		state->m_selfHold = state;
 		return state;
 	}
@@ -463,8 +457,6 @@ public:
 	}
 
 private:
-	CallbackState() = default;
-
 	void OnWinHttpSystemProxyCallback(EWinHttpSystemProxyCallbackStatus status, unsigned long error) noexcept override
 	{
 		std::shared_ptr<CallbackState> closingKeepAlive;
@@ -567,67 +559,63 @@ SystemProxyResolution WinHttpSystemProxyResolver::Resolve(
 	if (IsDeadlineExceeded(deadline)) return Resolution(ESystemProxyResolutionOutcome::DeadlineExceeded);
 
 	std::wstring staticProxy;
-	const auto staticProxyParse = SelectStaticProxy(config.proxy, targetScheme, staticProxy);
-	const bool hasAutoProxy = config.autoDetect || !config.autoConfigUrl.empty();
+	const auto staticProxyParse = SelectStaticProxy(config.Proxy(), targetScheme, staticProxy);
+	const bool hasAutoProxy = config.HasAutomaticProxy();
 	if (!hasAutoProxy) {
-		return ResolveStaticProxy(staticProxyParse, std::move(staticProxy), config.proxyBypass, targetHost, targetPort);
+		return ResolveStaticProxy(staticProxyParse, std::move(staticProxy), config.ProxyBypass(), targetHost, targetPort);
 	}
-	if (!config.autoConfigUrl.empty()) {
+	if (!config.AutoConfigUrl().empty()) {
 		std::wstring pacScheme;
 		std::wstring pacHost;
 		unsigned short pacPort = 0;
-		if (!ParseTarget(config.autoConfigUrl, pacScheme, pacHost, pacPort)) {
+		if (!ParseTarget(config.AutoConfigUrl(), pacScheme, pacHost, pacPort)) {
 			return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
 		}
 	}
 
-	auto session = m_facade->OpenAsyncSession();
+	const auto closeSession = [facade = m_facade](WinHttpSystemProxyHandle handle) noexcept {
+		(void)facade->CloseHandle(handle);
+	};
+	std::unique_ptr<void, decltype(closeSession)> session(m_facade->OpenAsyncSession(), closeSession);
 	if (!session) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-	struct CloseSession final {
-		IWinHttpSystemProxyFacade& facade;
-		WinHttpSystemProxyHandle handle;
-		~CloseSession() { (void)facade.CloseHandle(handle); }
-	} closeSession{ *m_facade, session };
-	if (!m_facade->SetHighAutoLogonPolicy(session)) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-	if (!m_facade->SetStatusCallback(session)) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
+	if (!m_facade->SetHighAutoLogonPolicy(session.get())) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
+	if (!m_facade->SetStatusCallback(session.get())) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
 
-	WinHttpSystemProxyHandle resolver = nullptr;
-	if (!m_facade->CreateProxyResolver(session, resolver) || !resolver) {
-		if (resolver) (void)m_facade->CloseHandle(resolver);
-		return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-	}
+	// Acquire the resolver before allocating its callback state. The guard also
+	// closes a partially returned handle or unwinds a failed result conversion.
+	std::shared_ptr<CallbackState> boundCallback;
+	const auto closeResolver = [this, &boundCallback](WinHttpSystemProxyHandle handle) noexcept {
+		if (!m_facade->CloseHandle(handle)) return false;
+		// Only a bound resolver delivers the final HANDLE_CLOSING notification.
+		if (boundCallback) boundCallback->WaitForHandleClosing();
+		return true;
+	};
+	WinHttpSystemProxyHandle handle = nullptr;
+	const bool created = m_facade->CreateProxyResolver(session.get(), handle);
+	std::unique_ptr<void, decltype(closeResolver)> resolver(handle, closeResolver);
+	if (!created || !resolver) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
+
 	auto callbackState = CallbackState::Create();
-	if (!m_facade->SetHandleContext(resolver, *callbackState)) {
-		(void)m_facade->CloseHandle(resolver);
+	if (!m_facade->SetHandleContext(resolver.get(), *callbackState)) {
+		resolver.reset();
 		callbackState->DisarmBeforeBinding();
 		return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
 	}
+	boundCallback = std::move(callbackState);
 
-	const auto closeResolver = [&]() noexcept {
-		if (resolver) {
-			const auto handle = resolver;
-			resolver = nullptr;
-			if (!m_facade->CloseHandle(handle)) return false;
-			// HANDLE_CLOSING is the documented final callback for this resolver.
-			// Waiting for it closes the late-callback window before state teardown.
-			callbackState->WaitForHandleClosing();
-		}
-		return true;
-	};
-
-	WinHttpAutoProxyOptions options{ config.autoDetect, config.autoConfigUrl, false };
-	const auto beginStatus = m_facade->BeginGetProxyForUrl(resolver, request.targetUrl, options, *callbackState);
+	WinHttpAutoProxyOptions options{ config.AutoDetect(), config.AutoConfigUrl(), false };
+	const auto beginStatus = m_facade->BeginGetProxyForUrl(resolver.get(), request.targetUrl, options, *boundCallback);
 	if (beginStatus != kErrorIoPending) {
 		auto outcome = MapAutoProxyFailure(beginStatus, deadline, cancellation);
-		if (!closeResolver()) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-		if (outcome.outcome == ESystemProxyResolutionOutcome::Unavailable) {
-			return ResolveStaticProxy(staticProxyParse, std::move(staticProxy), config.proxyBypass, targetHost, targetPort);
+		if (!closeResolver(resolver.release())) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
+		if (outcome.Outcome() == ESystemProxyResolutionOutcome::Unavailable) {
+			return ResolveStaticProxy(staticProxyParse, std::move(staticProxy), config.ProxyBypass(), targetHost, targetPort);
 		}
 		return outcome;
 	}
 
 	SystemProxyResolution outcome = Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-	const auto completion = callbackState->Wait(deadline, cancellation);
+	const auto completion = boundCallback->Wait(deadline, cancellation);
 	if (completion.completion == CallbackState::ECompletion::Cancelled || IsCancelled(cancellation)) {
 		outcome = Resolution(ESystemProxyResolutionOutcome::Cancelled);
 	} else if (completion.completion == CallbackState::ECompletion::DeadlineExceeded || IsDeadlineExceeded(deadline)) {
@@ -637,12 +625,12 @@ SystemProxyResolution WinHttpSystemProxyResolver::Resolve(
 	} else if (completion.completion == CallbackState::ECompletion::Complete) {
 		WinHttpSystemProxyResult result;
 		struct FreeResult final { IWinHttpSystemProxyFacade& facade; WinHttpSystemProxyResult& result; ~FreeResult() { facade.FreeProxyResult(result); } } freeResult{ *m_facade, result };
-		if (!m_facade->GetProxyResult(resolver, result)) {
+		if (!m_facade->GetProxyResult(resolver.get(), result)) {
 			outcome = Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-		} else if (result.entries.size() != 1) {
+		} else if (!result.SingleEntry()) {
 			outcome = Resolution(ESystemProxyResolutionOutcome::InvalidResult);
 		} else {
-			const auto& entry = result.entries.front();
+			const auto& entry = *result.SingleEntry();
 			if (!entry.isProxy) {
 				// ProxyScheme is meaningful only when fProxy is true. WinHTTP's
 				// public header does not define an "unknown" sentinel for DIRECT.
@@ -661,9 +649,9 @@ SystemProxyResolution WinHttpSystemProxyResolver::Resolve(
 			}
 		}
 	}
-	if (!closeResolver()) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
-	if (outcome.outcome == ESystemProxyResolutionOutcome::Unavailable) {
-		return ResolveStaticProxy(staticProxyParse, std::move(staticProxy), config.proxyBypass, targetHost, targetPort);
+	if (!closeResolver(resolver.release())) return Resolution(ESystemProxyResolutionOutcome::InvalidResult);
+	if (outcome.Outcome() == ESystemProxyResolutionOutcome::Unavailable) {
+		return ResolveStaticProxy(staticProxyParse, std::move(staticProxy), config.ProxyBypass(), targetHost, targetPort);
 	}
 	return outcome;
 }

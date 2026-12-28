@@ -10,7 +10,7 @@
 
 #include <gtest/gtest.h>
 
-#include "remote/window/RemoteConnectionDialog.h"
+#include "remote/presentation/RemoteConnectionDialog.h"
 
 #include <cstdint>
 #include <string>
@@ -25,12 +25,13 @@ using Value = platform::serialization::JsoncValue;
 
 Value Entry(std::wstring name, std::wstring type = L"directory")
 {
-	return RemoteObject{ { L"name", std::move(name) }, { L"type", std::move(type) } };
+	return Value(RemoteObject{ { L"name", Value(std::move(name)) }, { L"type", Value(std::move(type)) } });
 }
 
 RemoteObject Reply(Value::Array rows, Value next = nullptr, std::int64_t skipped = 0)
 {
-	return { { L"entries", std::move(rows) }, { L"nextCursor", std::move(next) }, { L"unsupportedNames", skipped } };
+	return { { L"entries", Value(std::move(rows)) }, { L"nextCursor", std::move(next) },
+		{ L"unsupportedNames", Value(skipped) } };
 }
 
 TEST(RemoteConnectionDialog, SelectsOnlyDirectoriesWithoutWindowsPathConversion)
@@ -38,7 +39,7 @@ TEST(RemoteConnectionDialog, SelectsOnlyDirectoriesWithoutWindowsPathConversion)
 	const auto page = RemoteDirectoryPage::Decode(L"/home/User", Reply({
 		Entry(L"lib"), Entry(L"Lib"), Entry(L"\u685C folder"), Entry(L"a:b\\c"),
 		Entry(L"file", L"file"), Entry(L"alias", L"symlink"), Entry(L"pipe", L"other"),
-	}, std::wstring(L"cursor1")));
+	}, Value(std::wstring(L"cursor1"))));
 	ASSERT_TRUE(page);
 	EXPECT_EQ(page->Folder(), L"/home/User");
 	EXPECT_EQ(page->NextCursor(), L"cursor1");
@@ -70,7 +71,7 @@ TEST(RemoteConnectionDialog, EmptyDirectoryPagesRetainTheirContinuationAndSkippe
 {
 	const auto page = RemoteDirectoryPage::Decode(L"/src", Reply({
 		Entry(L"readme", L"file"), Entry(L"bad\nname"),
-	}, std::wstring(L"more"), 1));
+	}, Value(std::wstring(L"more")), 1));
 	ASSERT_TRUE(page);
 	EXPECT_TRUE(page->Names().empty());
 	EXPECT_EQ(page->NextCursor(), L"more");
@@ -90,7 +91,7 @@ TEST(RemoteConnectionDialog, RejectsTraversalOrAmbiguousRowsBeforeSelectingAChil
 		EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ Entry(L"ok"), Entry(name) })));
 	}
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ nullptr })));
-	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ RemoteObject{} })));
+	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ Value(RemoteObject{}) })));
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ Entry(L"src", L"unknown") })));
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ Entry(L"src"), Entry(L"src") })));
 }
@@ -99,9 +100,9 @@ TEST(RemoteConnectionDialog, RejectsMalformedOrOversizeReplies)
 {
 	const auto over = static_cast<std::int64_t>(RemoteDirectoryPage::Limit) + 1;
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", {}));
-	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, true)));
-	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, std::wstring())));
-	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, std::wstring(257, L'a'))));
+	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, Value(true))));
+	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, Value(std::wstring()))));
+	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, Value(std::wstring(257, L'a')))));
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, nullptr, -1)));
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({}, nullptr, over)));
 	EXPECT_FALSE(RemoteDirectoryPage::Decode(L"/", Reply({ Entry(L"x") }, nullptr, over - 1)));

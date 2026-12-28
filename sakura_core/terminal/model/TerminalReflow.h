@@ -34,7 +34,7 @@ struct TerminalReflowLineMap final {
 	// covers through streamLen.  Offsets count stream cells, which is also
 	// the column the cell landed on (a wide cell's continuation occupies a
 	// stream cell and a column alike).
-	std::vector<std::size_t> newRowStreamBegin;
+	std::vector<std::size_t> newRowStreamBegin{};
 };
 
 // The product of reflowing one row region (history or screen) to a new
@@ -43,11 +43,11 @@ struct TerminalReflowRegionMap final {
 	std::size_t oldRowCount{};
 	// Coordinates count all output rows, even the prefix evicted during reflow.
 	std::size_t outputRowCount{};
-	std::vector<std::size_t> oldRowLine;         // per old row: its line index
-	std::vector<std::size_t> oldRowStreamBegin;  // per old row: first stream cell
-	std::vector<std::size_t> oldRowStreamLen;    // per old row: contributed cells
-	std::vector<TerminalReflowLineMap> lines;
-	std::deque<TerminalRow> newRows;
+	std::vector<std::size_t> oldRowLine{};         // per old row: its line index
+	std::vector<std::size_t> oldRowStreamBegin{};  // per old row: first stream cell
+	std::vector<std::size_t> oldRowStreamLen{};    // per old row: contributed cells
+	std::vector<TerminalReflowLineMap> lines{};
+	std::deque<TerminalRow> newRows{};
 };
 
 // Re-chunks every logical line of `rows` at `newColumns`.  When `openEnd`
@@ -84,8 +84,8 @@ struct TerminalReflowRegionMap final {
 // scrollback limit evicted).  Published on the scrollback change so the
 // pane and other coordinate-space owners can remap exactly.
 struct TerminalReflowLayout final {
-	TerminalReflowRegionMap history;
-	TerminalReflowRegionMap screen;
+	TerminalReflowRegionMap history{};
+	TerminalReflowRegionMap screen{};
 	// Each step owns its destination width, even if more resizes have
 	// happened by the time the pane consumes this layout.
 	std::size_t columns{};
@@ -105,7 +105,7 @@ struct TerminalReflowLayout final {
 		std::size_t column,
 		std::size_t& newGlobalRow,
 		std::size_t& newColumn,
-		bool boundary = false ) const noexcept;
+		const bool boundary = false ) const noexcept;
 };
 
 } // namespace terminal

@@ -82,12 +82,12 @@ RemoteSession::TransportFactory Wire(std::vector<std::string> bodies)
 workbench::search::SearchQuery Literal(std::wstring text)
 {
 	workbench::search::SearchQuery query;
-	query.text = std::move(text);
-	query.matchCase = true;
+	query.SetText(std::move(text));
+	query.SetMatchCase(true);
 	return query;
 }
 
-std::string Hit(std::string path, char token)
+std::string Hit(const std::string& path, char token)
 {
 	return R"({"path":")" + path + R"(","line":3,"column":3,"length":6,"preview":"\ud83d\ude00needle",)"
 		R"("previewOffset":2,"version":")" + std::string(64, token) + "\"}";
@@ -113,12 +113,12 @@ TEST(RemoteDevelopmentTest, LinuxPorcelainPreservesIndexWorktreeAndStagedDiff)
 	ASSERT_TRUE(Until(session, [&] { return status && diff; }));
 	ASSERT_TRUE(status->Succeeded());
 	EXPECT_EQ(kOptions.workspace, status->options.workspace);
-	EXPECT_EQ(L"main", status->state.branch);
-	ASSERT_EQ(2u, status->state.changes.size());
-	EXPECT_EQ(L'M', status->state.changes[0].indexStatus);
-	EXPECT_EQ(L'M', status->state.changes[0].worktreeStatus);
-	EXPECT_TRUE(status->state.changes[1].untracked);
-	EXPECT_EQ(L"src/Code.cpp", status->state.changes[1].path);
+	EXPECT_EQ(L"main", status->state.Branch());
+	ASSERT_EQ(2u, status->state.Changes().size());
+	EXPECT_EQ(L'M', status->state.Changes()[0].IndexStatus());
+	EXPECT_EQ(L'M', status->state.Changes()[0].WorktreeStatus());
+	EXPECT_TRUE(status->state.Changes()[1].Untracked());
+	EXPECT_EQ(L"src/Code.cpp", status->state.Changes()[1].Path());
 	ASSERT_TRUE(diff->Succeeded());
 	EXPECT_EQ(L"src/code.cpp", diff->path);
 	EXPECT_TRUE(diff->staged);
@@ -127,7 +127,7 @@ TEST(RemoteDevelopmentTest, LinuxPorcelainPreservesIndexWorktreeAndStagedDiff)
 	ASSERT_NE(0u, service.GitStatus([&](RemoteGitStatus value) { status = std::move(value); }));
 	ASSERT_TRUE(Until(session, [&] { return status.has_value(); }));
 	EXPECT_EQ(L"git_unavailable", status->errorCode);
-	EXPECT_FALSE(status->state.repository);
+	EXPECT_FALSE(status->state.IsRepository());
 }
 
 TEST(RemoteDevelopmentTest, SearchGroupsExactCasePathsAndBindsTheSelectedFileVersion)
@@ -144,19 +144,19 @@ TEST(RemoteDevelopmentTest, SearchGroupsExactCasePathsAndBindsTheSelectedFileVer
 	ASSERT_TRUE(Until(session, [&] { return found.has_value(); }));
 	ASSERT_TRUE(found->Succeeded());
 	EXPECT_EQ(2u, found->skipped);
-	EXPECT_EQ(3u, found->results.matchCount);
-	EXPECT_EQ(workbench::search::ESearchCompletion::LimitHit, found->results.completion);
+	EXPECT_EQ(3u, found->results.MatchCount());
+	EXPECT_EQ(workbench::search::ESearchCompletion::LimitHit, found->results.Completion());
 	ASSERT_EQ(2u, found->paths.size());
 	ASSERT_EQ(2u, found->versions.size());
-	ASSERT_EQ(2u, found->results.files.size());
-	const auto& file = found->results.files[0];
-	EXPECT_TRUE(file.fullPath.starts_with(L"vscode-remote://"));
-	EXPECT_EQ(L"src", file.folderLabel);
-	EXPECT_EQ(L"Test.txt", file.fileName);
-	ASSERT_EQ(2u, file.matches.size());
-	EXPECT_EQ(3, file.matches[0].column);
-	EXPECT_EQ(2, file.matches[0].previewOffset);
-	EXPECT_EQ(6, file.matches[0].previewLength);
+	ASSERT_EQ(2u, found->results.Files().size());
+	const auto& file = found->results.Files()[0];
+	EXPECT_TRUE(file.FullPath().starts_with(L"vscode-remote://"));
+	EXPECT_EQ(L"src", file.FolderLabel());
+	EXPECT_EQ(L"Test.txt", file.FileName());
+	ASSERT_EQ(2u, file.Matches().size());
+	EXPECT_EQ(3, file.Matches()[0].Column());
+	EXPECT_EQ(2, file.Matches()[0].PreviewOffset());
+	EXPECT_EQ(6, file.Matches()[0].PreviewLength());
 	EXPECT_TRUE(found->versions[0].Matches(session.Snapshot(), found->paths[0]));
 	EXPECT_FALSE(found->versions[0].Matches(session.Snapshot(), found->paths[1]));
 	session.Disconnect();
@@ -180,14 +180,14 @@ TEST(RemoteDevelopmentTest, InvalidScopeAndUnsupportedSearchNeverReachTheTranspo
 	EXPECT_EQ(0u, service.Search(Literal(L"two\nlines"), record));
 	EXPECT_EQ(0u, service.Search(Literal(std::wstring(129, L'x')), record));
 	auto query = Literal(L"needle");
-	query.useRegex = true;
+	query.SetUseRegex(true);
 	EXPECT_EQ(0u, service.Search(query, record));
-	query.useRegex = false;
-	query.wholeWord = true;
+	query.SetUseRegex(false);
+	query.SetWholeWord(true);
 	// There is no initialized native editor profile in this headless service.
 	EXPECT_EQ(0u, service.Search(query, record));
-	query.wholeWord = false;
-	query.replaceText = L"replacement";
+	query.SetWholeWord(false);
+	query.SetReplaceText(L"replacement");
 	EXPECT_EQ(0u, service.Search(query, record));
 	EXPECT_EQ((std::vector<std::wstring>{ L"disconnected", L"invalid_params", L"invalid_params",
 		L"invalid_params", L"unsupported", L"unsupported", L"unsupported" }), errors);
@@ -210,7 +210,7 @@ TEST(RemoteDevelopmentTest, MalformedResultsNeverPublishPartialRows)
 		ASSERT_NE(0u, service.Search(Literal(L"needle"), [&](RemoteSearchResults value) {
 			EXPECT_EQ(L"invalid_response", value.errorCode);
 			EXPECT_TRUE(value.paths.empty());
-			EXPECT_TRUE(value.results.files.empty());
+			EXPECT_TRUE(value.results.Files().empty());
 			EXPECT_TRUE(value.versions.empty());
 			++completed;
 		}));
@@ -273,8 +273,8 @@ void LiveDevelopment(RemoteKind kind)
 	ASSERT_NE(0u, service.GitStatus([&](RemoteGitStatus value) { status = std::move(value); }));
 	ASSERT_TRUE(Until(session, [&] { return status.has_value(); }, 35s));
 	ASSERT_TRUE(status->Succeeded()) << status->errorCode;
-	EXPECT_TRUE(std::ranges::any_of(status->state.changes, [&](const auto& change) {
-		return change.path == path && change.worktreeStatus == L'M';
+	EXPECT_TRUE(std::ranges::any_of(status->state.Changes(), [&](const auto& change) {
+		return change.Path() == path && change.WorktreeStatus() == L'M';
 	}));
 	ASSERT_NE(0u, service.GitDiff(path, false, [&](RemoteGitDiff value) { diff = std::move(value); }));
 	ASSERT_TRUE(Until(session, [&] { return diff.has_value(); }, 35s));
@@ -287,8 +287,8 @@ void LiveDevelopment(RemoteKind kind)
 	ASSERT_NE(found->paths.end(), it);
 	const auto index = static_cast<std::size_t>(it - found->paths.begin());
 	EXPECT_TRUE(found->versions.at(index).Matches(session.Snapshot(), path));
-	EXPECT_TRUE(std::ranges::any_of(found->results.files.at(index).matches, [&](const auto& match) {
-		return match.preview.substr(match.previewOffset, match.previewLength) == query;
+	EXPECT_TRUE(std::ranges::any_of(found->results.Files().at(index).Matches(), [&](const auto& match) {
+		return match.Preview().substr(match.PreviewOffset(), match.PreviewLength()) == query;
 	}));
 	service.Shutdown();
 	session.Disconnect();
@@ -328,14 +328,14 @@ void LiveGit(RemoteKind kind)
 	ASSERT_TRUE(initial.Succeeded()) << initial.errorCode;
 	ASSERT_FALSE(initial.native);
 	ASSERT_FALSE(initial.truncated);
-	ASSERT_EQ(L"06672d7c6859cae0fb2c6b18b08bbf7c83df0ba0", initial.state.commit);
-	ASSERT_EQ(L"main", initial.state.branch);
-	ASSERT_EQ(2u, initial.state.changes.size());
-	ASSERT_TRUE(std::ranges::any_of(initial.state.changes, [](const auto& file) {
-		return file.path == L"Hello.txt" && file.indexStatus == L'.' && file.worktreeStatus == L'M';
+	ASSERT_EQ(L"06672d7c6859cae0fb2c6b18b08bbf7c83df0ba0", initial.state.Commit());
+	ASSERT_EQ(L"main", initial.state.Branch());
+	ASSERT_EQ(2u, initial.state.Changes().size());
+	ASSERT_TRUE(std::ranges::any_of(initial.state.Changes(), [](const auto& file) {
+		return file.Path() == L"Hello.txt" && file.IndexStatus() == L'.' && file.WorktreeStatus() == L'M';
 	}));
-	ASSERT_TRUE(std::ranges::any_of(initial.state.changes, [](const auto& file) {
-		return file.path == L"to-stage.txt" && file.untracked;
+	ASSERT_TRUE(std::ranges::any_of(initial.state.Changes(), [](const auto& file) {
+		return file.Path() == L"to-stage.txt" && file.Untracked();
 	}));
 	std::optional<RemoteGitResult> authorization;
 	service.GitAuthorize(captured, true, [&](RemoteGitResult value) { authorization = std::move(value); });
@@ -344,7 +344,7 @@ void LiveGit(RemoteKind kind)
 	ASSERT_TRUE(service.GitAuthorized());
 	const auto trusted = status();
 	ASSERT_TRUE(trusted.Succeeded() && trusted.native && !trusted.truncated);
-	ASSERT_EQ(initial.state.changes, trusted.state.changes);
+	ASSERT_EQ(initial.state.Changes(), trusted.state.Changes());
 	using Action = RemoteGitAction;
 	const auto invoke = [&](Action action, std::wstring path = {}, std::wstring text = {}, bool reverse = false) {
 		std::optional<RemoteGitResult> result;
@@ -365,7 +365,7 @@ void LiveGit(RemoteKind kind)
 		if (!Until(session, [&] { return result.has_value(); }, 35s)) service.Shutdown();
 		return result.value_or(RemoteGitRevision{});
 	};
-	const auto committed = revision(L"Hello.txt", initial.state.commit);
+	const auto committed = revision(L"Hello.txt", initial.state.Commit());
 	ASSERT_TRUE(committed.Succeeded()) << committed.errorCode;
 	EXPECT_EQ(L"Tracked fixture\n", committed.text);
 	EXPECT_EQ(L"Lowercase fixture\n", revision(L"hello.txt", L"HEAD").text);
@@ -394,8 +394,8 @@ void LiveGit(RemoteKind kind)
 	const auto stage = invoke(Action::Stage, L"to-stage.txt");
 	ASSERT_TRUE(stage.Succeeded()) << stage.errorCode;
 	const auto added = status();
-	EXPECT_TRUE(std::ranges::any_of(added.state.changes, [](const auto& file) {
-		return file.path == L"to-stage.txt" && file.indexStatus == L'A' && !file.untracked;
+	EXPECT_TRUE(std::ranges::any_of(added.state.Changes(), [](const auto& file) {
+		return file.Path() == L"to-stage.txt" && file.IndexStatus() == L'A' && !file.Untracked();
 	}));
 	EXPECT_EQ(L"Stage this fixture\n", revision(L"to-stage.txt", L"").text);
 	EXPECT_EQ(L"not_found", revision(L"to-stage.txt", L"HEAD").errorCode);
@@ -453,10 +453,15 @@ Result AwaitLiveEdit(RemoteSession& session, Start start)
 // Only an exclusive create or a confirmed update of a fixture-owned version
 // can give this guard a deletion pin. Never recover missing evidence by stat.
 struct LiveSaveTarget {
+	LiveSaveTarget(RemoteSession& live, RemoteFiles& remoteFiles, std::wstring target,
+		std::optional<RemoteVersion> expected = {})
+		: session(live), files(remoteFiles), path(std::move(target)), pin(std::move(expected)) {}
+	LiveSaveTarget(const LiveSaveTarget&) = delete;
+	LiveSaveTarget& operator=(const LiveSaveTarget&) = delete;
 	RemoteSession& session;
 	RemoteFiles& files;
-	std::wstring path;
-	std::optional<RemoteVersion> pin;
+	const std::wstring path;
+	std::optional<RemoteVersion> pin{};
 
 	~LiveSaveTarget()
 	{
@@ -512,9 +517,9 @@ void ExerciseLiveReplaceAll(RemoteSession& session, RemoteFiles& files, RemoteDe
 	const auto input = prefix + "senext" + nonce + "\r\nSENEXT" + nonce + "\n";
 	const auto expected = prefix + "newword\r\nNEWWORD\n";
 	auto query = Literal(L"senext" + suffix);
-	query.matchCase = false;
-	query.preserveCase = true;
-	query.replaceText = L"newWord";
+	query.SetMatchCase(false);
+	query.SetPreserveCase(true);
+	query.SetReplaceText(L"newWord");
 	enum class Trial { All, Conflict, Cancel };
 	for (const auto trial : {Trial::All, Trial::Conflict, Trial::Cancel}) {
 		const bool conflict = trial == Trial::Conflict;
@@ -523,15 +528,15 @@ void ExerciseLiveReplaceAll(RemoteSession& session, RemoteFiles& files, RemoteDe
 		for (auto* file : order) {
 			ASSERT_NO_FATAL_FAILURE(file->Write(input));
 		}
-		auto request = Literal(query.text);
-		request.matchCase = false;
+		auto request = Literal(query.Text());
+		request.SetMatchCase(false);
 		const auto matches = AwaitLiveEdit<RemoteSearchResults>(session, [&](auto done) {
 			search.Search(request, std::move(done));
 		});
 		ASSERT_TRUE(matches.Succeeded()) << matches.errorCode;
 		ASSERT_EQ(order.size(), matches.paths.size());
 		ASSERT_EQ(order.size(), matches.versions.size());
-		ASSERT_EQ(6u, matches.results.matchCount);
+		ASSERT_EQ(6u, matches.results.MatchCount());
 		for (std::size_t i = 0; i < order.size(); ++i) {
 			auto found = std::find_if(order.begin() + i, order.end(), [&](const auto* item) {
 				return item->path == matches.paths[i];
@@ -611,37 +616,37 @@ void ExerciseLiveWordParity(RemoteSession& session, RemoteFiles& files, RemoteDe
 		ASSERT_TRUE(wanted);
 		{
 			std::ofstream output(local, std::ios::binary | std::ios::trunc);
-			output << sample.destination;
+			output << sample.Destination();
 			output.close();
 			ASSERT_FALSE(output.fail());
 		}
-		ASSERT_NO_FATAL_FAILURE(target.Write(sample.destination));
+		ASSERT_NO_FATAL_FAILURE(target.Write(sample.Destination()));
 		auto query = Literal(L"needle \u6771\u4eac \u30ab\u30ca");
-		query.matchCase = false;
-		query.wholeWord = true;
+		query.SetMatchCase(false);
+		query.SetWholeWord(true);
 		const auto native = workbench::search::RunWorkspaceSearch(root.wstring(), query, {});
-		ASSERT_EQ(workbench::search::ESearchCompletion::Complete, native.completion);
-		ASSERT_EQ(1u, native.files.size());
-		ASSERT_EQ(5u, native.matchCount);
+		ASSERT_EQ(workbench::search::ESearchCompletion::Complete, native.Completion());
+		ASSERT_EQ(1u, native.Files().size());
+		ASSERT_EQ(5u, native.MatchCount());
 		const auto remote = AwaitLiveEdit<RemoteSearchResults>(session, [&](auto done) {
 			search.Search(query, std::move(done));
 		});
 		ASSERT_TRUE(remote.Succeeded()) << remote.errorCode << remote.message;
-		ASSERT_EQ(workbench::search::ESearchCompletion::Complete, remote.results.completion);
+		ASSERT_EQ(workbench::search::ESearchCompletion::Complete, remote.results.Completion());
 		const auto found = std::ranges::find(remote.paths, target.path);
 		ASSERT_NE(remote.paths.end(), found);
 		const auto index = static_cast<std::size_t>(found - remote.paths.begin());
 		ASSERT_LT(index, remote.versions.size());
 		ASSERT_EQ(*target.pin, remote.versions[index]);
-		ASSERT_LT(index, remote.results.files.size());
-		ASSERT_EQ(native.files.front().matches, remote.results.files[index].matches);
-		query.replaceText = L"\u6b21\U0001f31f";
-		const auto localOutcome = workbench::search::ReplaceMatches(native.files, query, {});
-		ASSERT_TRUE(localOutcome.failedFiles.empty());
-		ASSERT_EQ(5u, localOutcome.replacedMatches);
+		ASSERT_LT(index, remote.results.Files().size());
+		ASSERT_EQ(native.Files().front().Matches(), remote.results.Files()[index].Matches());
+		query.SetReplaceText(L"\u6b21\U0001f31f");
+		const auto localOutcome = workbench::search::ReplaceMatches(native.Files(), query, {});
+		ASSERT_TRUE(localOutcome.FailedFiles().empty());
+		ASSERT_EQ(5u, localOutcome.ReplacedMatches());
 		std::ifstream input(local, std::ios::binary);
 		ASSERT_TRUE(input.is_open());
-		ASSERT_EQ(wanted.destination, std::string(std::istreambuf_iterator<char>(input), {}));
+		ASSERT_EQ(wanted.Destination(), std::string(std::istreambuf_iterator<char>(input), {}));
 		const auto saved = AwaitLiveEdit<RemoteReplaceResult>(session, [&](auto done) {
 			replace.Replace(remote, index, {}, query, true, std::move(done));
 		});
@@ -649,7 +654,7 @@ void ExerciseLiveWordParity(RemoteSession& session, RemoteFiles& files, RemoteDe
 		ASSERT_TRUE(saved.version.Matches(session.Snapshot(), target.path));
 		target.pin = saved.version;
 		EXPECT_EQ(5u, saved.replaced);
-		ASSERT_NO_FATAL_FAILURE(target.CheckBytes(wanted.destination));
+		ASSERT_NO_FATAL_FAILURE(target.CheckBytes(wanted.Destination()));
 	}
 }
 
@@ -662,7 +667,7 @@ void ExerciseLiveSaveAs(RemoteSession& session, RemoteFiles& files, const std::w
 	ASSERT_NE(nullptr, Native::pcEditDoc);
 	auto& document = *Native::pcEditDoc;
 	const auto& type = document.m_cDocType.GetDocumentAttribute();
-	document.m_cLayoutMgr.SetLayoutInfo(true, false, type, type.m_nTabSpace, type.m_nTsvMode,
+	document.m_cLayoutMgr.SetLayoutInfo(true, false, type, type.Layout().TabWidth(), type.Layout().TsvMode(),
 		CKetaXInt(80), CLayoutXInt(1), nullptr);
 	const auto stem = L"Save As \u540d-" + std::to_wstring(::GetCurrentProcessId()) + L"-"
 		+ std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -682,8 +687,8 @@ void ExerciseLiveSaveAs(RemoteSession& session, RemoteFiles& files, const std::w
 		EXPECT_EQ(uri->ToString(), editor.Uri());
 		EXPECT_EQ(uri->ToString(), document.GetRemoteResourceUri());
 		const auto current = adoption.TryGetCurrentDocument();
-		ASSERT_TRUE(current && current->identity.resource);
-		EXPECT_EQ(uri->ToString(), current->identity.resource->ToString());
+		ASSERT_TRUE(current && current->identity.Resource());
+		EXPECT_EQ(uri->ToString(), current->identity.Resource()->ToString());
 		EXPECT_FALSE(document.m_cDocFile.GetFilePathClass().IsValidPath());
 	};
 	const auto append = [&](std::wstring_view text) {
@@ -768,8 +773,8 @@ void ExerciseLiveSaveAs(RemoteSession& session, RemoteFiles& files, const std::w
 // Drop one successful Linux writeCommit reply at the transport boundary.
 // Keep the observer connection separate so cleanup cannot reuse stale pins.
 struct CommitProbe {
-	std::atomic_uint submitted = 0;
-	std::atomic_bool dropped = false;
+	std::atomic_uint submitted{};
+	std::atomic_bool dropped{};
 };
 
 class DropCommitReply final : public IRemoteTransport {
@@ -831,7 +836,7 @@ void ExerciseLiveLostSaveAs(RemoteSession& observer, RemoteFiles& observedFiles,
 	ASSERT_NE(nullptr, Native::pcEditDoc);
 	auto& document = *Native::pcEditDoc;
 	const auto& type = document.m_cDocType.GetDocumentAttribute();
-	document.m_cLayoutMgr.SetLayoutInfo(true, false, type, type.m_nTabSpace, type.m_nTsvMode,
+	document.m_cLayoutMgr.SetLayoutInfo(true, false, type, type.Layout().TabWidth(), type.Layout().TsvMode(),
 		CKetaXInt(80), CLayoutXInt(1), nullptr);
 	workbench::editor::CEditDocLegacyEditorBackend adoption(document);
 	const auto adopt = [&] { return adoption.PrepareFileInput(); };
@@ -879,6 +884,62 @@ void ExerciseLiveLostSaveAs(RemoteSession& observer, RemoteFiles& observedFiles,
 
 // Separate opt-in from the read-only search fixture. Never edit an existing
 // file: create exclusively and remove only by the acknowledged version.
+void LiveFileKinds(RemoteKind kind)
+{
+	const bool ssh = kind == RemoteKind::Ssh;
+	const auto folder = FixtureVariable(L"SAKURA_REMOTE_TEST_EDIT_FOLDER");
+	const auto configPath = ssh ? FixtureVariable(L"SAKURA_REMOTE_TEST_SSH_CONFIG") : std::wstring();
+	const auto target = FixtureVariable(ssh ? L"SAKURA_REMOTE_TEST_SSH_HOST" : L"SAKURA_REMOTE_TEST_WSL_DISTRO");
+	if (target.empty() || !folder.ends_with(L"/senext-edit-fixture") || (ssh && configPath.empty()))
+		GTEST_SKIP() << "Explicit disposable remote editing fixture required";
+	RemoteSession session([configPath] {
+		return configPath.empty() ? CreateRemoteProcess() : CreateRemoteTestProcess(configPath);
+	});
+	ASSERT_TRUE(session.Connect({ kind, target, folder + L"/file-kinds" }));
+	ASSERT_TRUE(Until(session, [&] {
+		return session.IsConnected() || session.Snapshot().state == RemoteSessionState::Failed;
+	}, 35s));
+	ASSERT_TRUE(session.IsConnected()) << session.Snapshot().errorCode;
+	RemoteFiles files(session);
+	const auto metadata = [&](const std::wstring& path) {
+		return AwaitLiveEdit<RemoteMetadata>(session, [&](auto done) { files.Stat(path, std::move(done)); });
+	};
+	const auto check = [&](const std::wstring& path, const wchar_t* type, unsigned mode,
+		unsigned links, const wchar_t* error) {
+		SCOPED_TRACE(::testing::Message() << path);
+		const auto before = metadata(path);
+		ASSERT_TRUE(before.Succeeded()) << before.errorCode;
+		ASSERT_EQ(type, before.entry.type);
+		EXPECT_EQ(mode, before.entry.mode);
+		ASSERT_EQ(links, before.entry.links);
+		const auto read = AwaitLiveEdit<RemoteContent>(session, [&](auto done) {
+			files.Read(path, before.entry.version, 4096, std::move(done));
+		});
+		EXPECT_EQ(error, read.errorCode);
+		EXPECT_TRUE(read.bytes.empty());
+		// Only this exclusively created file can acquire a deletion pin.
+		LiveSaveTarget source{ session, files, L"exclusive-" + path };
+		ASSERT_NO_FATAL_FAILURE(source.Write("preserve\r\n"));
+		const auto collision = AwaitLiveEdit<RemoteMetadata>(session, [&](auto done) {
+			files.Rename(source.path, path, *source.pin, std::move(done));
+		});
+		ASSERT_EQ(L"exists", collision.errorCode);
+		ASSERT_NO_FATAL_FAILURE(source.CheckBytes("preserve\r\n"));
+		const auto after = metadata(path);
+		ASSERT_TRUE(after.Succeeded()) << after.errorCode;
+		EXPECT_EQ(before.entry.version, after.entry.version);
+	};
+	ASSERT_NO_FATAL_FAILURE(check(L"target", L"file", 0640, 2, L"unsupported"));
+	ASSERT_NO_FATAL_FAILURE(check(L"alias", L"file", 0640, 2, L"unsupported"));
+	ASSERT_NO_FATAL_FAILURE(check(L"symlink", L"symlink", 0777, 1, L"outside_root"));
+	ASSERT_NO_FATAL_FAILURE(check(L"pipe", L"other", 0600, 1, L"not_file"));
+	session.Disconnect();
+	EXPECT_TRUE(WaitState(session, RemoteSessionState::Disconnected));
+}
+
+TEST(RemoteFileKindsLiveTest, Wsl) { LiveFileKinds(RemoteKind::Wsl); }
+TEST(RemoteFileKindsLiveTest, Ssh) { LiveFileKinds(RemoteKind::Ssh); }
+
 void LiveEdit(RemoteKind kind)
 {
 	const bool ssh = kind == RemoteKind::Ssh;
@@ -928,7 +989,7 @@ void LiveEdit(RemoteKind kind)
 	const auto found = std::ranges::find(results->paths, path);
 	ASSERT_NE(results->paths.end(), found);
 	const auto index = static_cast<std::size_t>(found - results->paths.begin());
-	query.replaceText = L"second_token";
+	query.SetReplaceText(L"second_token");
 	const auto id = replace.Replace(*results, index, 1, query, true,
 		[&](auto result) { replaced = std::move(result); });
 	ASSERT_TRUE(Until(session, [&] { return replaced.has_value(); }, 30s));
@@ -950,9 +1011,11 @@ void LiveEdit(RemoteKind kind)
 	session.Disconnect();
 	ASSERT_TRUE(WaitState(session, RemoteSessionState::Disconnected));
 	EXPECT_EQ(nullptr, settings.Target());
-	snapshot = settings.ReadSnapshot(keys);
-	ASSERT_TRUE(snapshot.snapshot);
-	for (const auto& option : snapshot.snapshot->values) EXPECT_TRUE(std::get<bool>(option.Value()));
+	const auto disconnected = settings.ReadSnapshot(keys);
+	ASSERT_TRUE(disconnected.snapshot);
+	ASSERT_EQ(2u, disconnected.snapshot->values.size());
+	for (const auto& option : disconnected.snapshot->values) EXPECT_TRUE(std::get<bool>(option.Value()));
+	for (const auto& option : snapshot.snapshot->values) EXPECT_FALSE(std::get<bool>(option.Value()));
 }
 
 TEST(RemoteEditLiveTest, Wsl) { LiveEdit(RemoteKind::Wsl); }

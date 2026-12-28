@@ -43,8 +43,8 @@ private:
 	struct RequestContext {
 		std::uint64_t epoch{};
 		std::uint64_t evaluation{};
-		std::wstring source;
-		std::wstring scope;
+		std::wstring source{};
+		std::wstring scope{};
 	};
 	bool Request(std::string command, std::string arguments, RequestContext context, std::uint64_t timeoutMs = 15'000);
 	void Notice(const dap::DapSessionNotification& notice);
@@ -63,6 +63,7 @@ private:
 	const DebugBreakpoints& m_breakpoints;
 	std::unique_ptr<dap::ILocalDebugAdapter> m_adapter;
 	dap::CDapSession m_protocol;
+	dap::DapSessionSubscription m_notices;
 	console::CDebugConsoleModel m_console;
 	std::map<std::uint64_t, RequestContext> m_requests;
 	std::map<std::wstring, std::uint64_t> m_pendingBreakpoints;

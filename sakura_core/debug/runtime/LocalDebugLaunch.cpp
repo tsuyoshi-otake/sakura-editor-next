@@ -9,6 +9,7 @@
 
 #include "util/string_ex.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <variant>
 
@@ -107,13 +108,13 @@ std::optional<LocalDebugLaunch> ResolveLocalDebugLaunch(const launch::LaunchConf
 	const std::wstring& folder, const std::wstring& file, std::wstring& error)
 {
 	error.clear();
-	if (input.request != L"launch" || (input.type != L"debugpy" && input.type != L"python")) {
+	if (input.Request() != L"launch" || (input.Type() != L"debugpy" && input.Type() != L"python")) {
 		error = L"Choose a local Python launch configuration (debugpy).";
 		return std::nullopt;
 	}
-	auto options = input.raw;
+	auto options = input.Raw();
 	if (options.contains(L"windows")) {
-		const auto* overrides = Field<Value::Object>(input.raw, L"windows");
+		const auto* overrides = Field<Value::Object>(input.Raw(), L"windows");
 		if (!overrides) {
 			error = L"Expected a Windows launch configuration object.";
 			return std::nullopt;
@@ -126,11 +127,12 @@ std::optional<LocalDebugLaunch> ResolveLocalDebugLaunch(const launch::LaunchConf
 			options.insert_or_assign(key, value);
 		}
 	}
-	for (const auto& option : options) {
-		if (!SupportedField(option.first)) {
-			error = L"Unsupported debugpy launch property: " + option.first;
-			return std::nullopt;
-		}
+	const auto unsupported = std::ranges::find_if_not(options, [](const auto& option) {
+		return SupportedField(option.first);
+	});
+	if (unsupported != options.end()) {
+		error = L"Unsupported debugpy launch property: " + unsupported->first;
+		return std::nullopt;
 	}
 	const auto* console = Field<std::wstring>(options, L"console");
 	const auto* redirect = Field<bool>(options, L"redirectOutput");
@@ -152,7 +154,7 @@ std::optional<LocalDebugLaunch> ResolveLocalDebugLaunch(const launch::LaunchConf
 		return std::nullopt;
 	}
 	std::string json = R"({"type":"debugpy","request":"launch","console":"internalConsole","redirectOutput":true,"subProcess":false)";
-	json += R"(,"name":)" + QuoteDapString(input.name) + R"(,"program":)" + QuoteDapString(*program)
+	json += R"(,"name":)" + QuoteDapString(input.Name()) + R"(,"program":)" + QuoteDapString(*program)
 		+ R"(,"cwd":)" + QuoteDapString(*cwd);
 	for (const auto* name : { L"stopOnEntry", L"justMyCode" }) {
 		if (!options.contains(name)) continue;
@@ -189,7 +191,7 @@ std::optional<LocalDebugLaunch> ResolveLocalDebugLaunch(const launch::LaunchConf
 		json += ']';
 	}
 	json += '}';
-	return LocalDebugLaunch{ input.name, std::move(json) };
+	return LocalDebugLaunch{ input.Name(), std::move(json) };
 }
 
 } // namespace debug::runtime

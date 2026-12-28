@@ -8,78 +8,179 @@
 
 #include "workbench/editor/EditorWorkingCopyCoordinator.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
+
 #include <algorithm>
-#include <limits>
+#include <deque>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 
 namespace workbench::editor {
 
 struct EditorWorkingCopyCoordinator::LocatedInput {
-	EditorInputSnapshot input;
-	EditorDocumentSnapshot document;
-	std::uint64_t coreRevision = 0;
+	LocatedInput(const std::string& id, const EditorDocumentSnapshot& snapshot, std::uint64_t revision)
+		: inputId(id), document(snapshot), coreRevision(revision) {}
+
+	// Only the input ID and the canonical document are needed to fence a
+	// completion. Never retain two independent copies of the same identity.
+	const std::string inputId;
+	const EditorDocumentSnapshot document;
+	const std::uint64_t coreRevision;
 };
+
+using platform::foundation::CallbackBoundary;
 
 namespace {
 
-EditorWorkingCopyOperationResult CoreResult(const EditorOperationResult& result)
+using Result = EditorWorkingCopyOperationResult;
+using Status = EEditorWorkingCopyOperationStatus;
+using Reason = EEditorWorkingCopyOperationReason;
+
+Result CoreResult(const EditorOperationResult& result)
 {
-	EditorWorkingCopyOperationResult converted{ .coreRevision = result.revision };
 	if (result.status == EEditorOperationStatus::Succeeded) {
-		converted.status = EEditorWorkingCopyOperationStatus::Succeeded;
-		return converted;
+		return { .status = Status::Succeeded, .coreRevision = result.revision };
 	}
 	if (result.status == EEditorOperationStatus::NotApplicable) {
-		converted.status = EEditorWorkingCopyOperationStatus::NotApplicable;
-		converted.reason = result.reason == EEditorOperationReason::InputNotFound
-			? EEditorWorkingCopyOperationReason::InputNotFound
-			: EEditorWorkingCopyOperationReason::CoreRejected;
-		return converted;
+		return { .status = Status::NotApplicable,
+			.reason = result.reason == EEditorOperationReason::InputNotFound ? Reason::InputNotFound : Reason::CoreRejected,
+			.coreRevision = result.revision };
 	}
-	converted.status = result.reason == EEditorOperationReason::RevisionConflict
-		|| result.reason == EEditorOperationReason::DocumentStateConflict
-		? EEditorWorkingCopyOperationStatus::Conflict
-		: EEditorWorkingCopyOperationStatus::Failed;
-	converted.reason = result.reason == EEditorOperationReason::RevisionConflict
-		? EEditorWorkingCopyOperationReason::RevisionConflict
-		: result.reason == EEditorOperationReason::DocumentStateConflict
-			? EEditorWorkingCopyOperationReason::DocumentStateConflict
-			: EEditorWorkingCopyOperationReason::CoreRejected;
-	return converted;
+	if (result.reason == EEditorOperationReason::RevisionConflict) {
+		return { Status::Conflict, Reason::RevisionConflict, result.revision };
+	}
+	if (result.reason == EEditorOperationReason::DocumentStateConflict) {
+		return { Status::Conflict, Reason::DocumentStateConflict, result.revision };
+	}
+	return { Status::Failed, Reason::CoreRejected, result.revision };
 }
 
 } // namespace
 
-EditorWorkingCopyCoordinator::InFlightEffect::InFlightEffect(EditorWorkingCopyCoordinator& owner, std::wstring documentKey,
-	std::string operationId) noexcept
-	: m_owner(&owner)
-	, m_documentKey(std::move(documentKey))
-	, m_operationId(std::move(operationId))
-{
-}
+// Only operation state is protected here. No call into Core or the backend may hold this lock.
+// Snapshot readers project pending/error state onto a detached Core snapshot under one lock.
+class EditorWorkingCopyCoordinator::OperationState final {
+public:
+	explicit OperationState(std::size_t maximum) : m_maxCompletedOperations(std::max<std::size_t>(1, maximum)) {}
 
-EditorWorkingCopyCoordinator::InFlightEffect::InFlightEffect(InFlightEffect&& other) noexcept
-	: m_owner(std::exchange(other.m_owner, nullptr))
-	, m_documentKey(std::move(other.m_documentKey))
-	, m_operationId(std::move(other.m_operationId))
-{
-}
-
-EditorWorkingCopyCoordinator::InFlightEffect& EditorWorkingCopyCoordinator::InFlightEffect::operator=(InFlightEffect&& other) noexcept
-{
-	if (this != &other) {
-		if (m_owner != nullptr) m_owner->EndEffect(m_documentKey, m_operationId);
-		m_owner = std::exchange(other.m_owner, nullptr);
-		m_documentKey = std::move(other.m_documentKey);
-		m_operationId = std::move(other.m_operationId);
+	[[nodiscard]] std::string NextCoreOperationId();
+	void Set(const std::wstring& documentKey, EEditorWorkingCopyState state);
+	void Clear(const std::wstring& documentKey)
+	{
+		std::scoped_lock lock(m_mutex);
+		m_transientStates.erase(documentKey);
 	}
-	return *this;
-}
+	void Project(std::vector<EEditorWorkingCopyState>& states,
+		const std::unordered_map<std::wstring_view, std::size_t>& byKey)
+	{
+		std::scoped_lock lock(m_mutex);
+		for (const auto& [key, state] : m_transientStates) {
+			if (const auto found = byKey.find(key); found != byKey.end()) states[found->second] = state;
+		}
+	}
+	[[nodiscard]] EEditorWorkingCopyState StateFor(const EditorDocumentSnapshot& document)
+	{
+		std::scoped_lock lock(m_mutex);
+		const auto found = m_transientStates.find(document.documentKey);
+		if (found != m_transientStates.end()) return found->second;
+		return document.dirty ? EEditorWorkingCopyState::Dirty : EEditorWorkingCopyState::Saved;
+	}
 
-EditorWorkingCopyCoordinator::InFlightEffect::~InFlightEffect()
-{
-	if (m_owner != nullptr) m_owner->EndEffect(m_documentKey, m_operationId);
-}
+private:
+	friend class InFlightOperation;
+	struct CompletedOperation {
+		const std::string fingerprint;
+		const EditorWorkingCopyOperationResult result;
+	};
+	void RememberCompleted(const std::string& operationId, std::string fingerprint,
+		const EditorWorkingCopyOperationResult& result);
+
+	const std::size_t m_maxCompletedOperations;
+	std::mutex m_mutex;
+	std::uint64_t m_nextCoreOperation = 1;
+	std::map<std::string, CompletedOperation> m_completedOperations;
+	std::deque<std::string> m_completedOperationOrder;
+	std::map<std::wstring, EEditorWorkingCopyState> m_transientStates;
+	std::set<std::wstring> m_inFlightDocumentOperations;
+	std::set<std::string> m_inFlightOperationIds;
+};
+
+// Core listeners can reenter before a mutation returns. Own the replay ID across
+// every callback, but exclude other operations on the document only for backend effects.
+// A distinct edit must remain possible while a save is pending.
+class EditorWorkingCopyCoordinator::InFlightOperation final {
+public:
+	InFlightOperation(EditorWorkingCopyCoordinator& owner, const EditorWorkingCopyOperationMetadata& operation,
+		std::string fingerprint)
+		: m_owner(owner), m_state(*owner.m_operations), m_operation(operation), m_fingerprint(std::move(fingerprint)) {}
+	InFlightOperation(const InFlightOperation&) = delete;
+	InFlightOperation& operator=(const InFlightOperation&) = delete;
+	~InFlightOperation()
+	{
+		if (!m_id) return;
+		std::scoped_lock lock(m_state.m_mutex);
+		if (m_document) {
+			// A failure while validating a completed write must never leave a pending marker behind.
+			const auto state = m_state.m_transientStates.find(**m_document);
+			if (state != m_state.m_transientStates.end() && state->second == EEditorWorkingCopyState::PendingSave) {
+				state->second = EEditorWorkingCopyState::Error;
+			}
+			m_state.m_inFlightDocumentOperations.erase(*m_document);
+		}
+		m_state.m_inFlightOperationIds.erase(*m_id);
+	}
+
+	using Start = std::variant<Result, LocatedInput>;
+	[[nodiscard]] Start Begin(const std::string& inputId);
+	[[nodiscard]] std::optional<Result> BeginEffect(const LocatedInput& located);
+	[[nodiscard]] EditorWorkingCopyOperationResult BackendFailure(const EditorWorkingCopyBackendResult& result,
+		std::uint64_t coreRevision)
+	{
+		if (result.status == EEditorWorkingCopyBackendStatus::Cancelled) {
+			m_state.Clear(**m_document);
+			return { .status = EEditorWorkingCopyOperationStatus::Cancelled,
+				.reason = EEditorWorkingCopyOperationReason::BackendCancelled, .coreRevision = coreRevision };
+		}
+		m_state.Set(**m_document, EEditorWorkingCopyState::Error);
+		if (result.status == EEditorWorkingCopyBackendStatus::Unsupported) {
+			return { .status = EEditorWorkingCopyOperationStatus::Unsupported,
+				.reason = EEditorWorkingCopyOperationReason::BackendUnsupported, .coreRevision = coreRevision };
+		}
+		return { .status = EEditorWorkingCopyOperationStatus::Failed,
+			.reason = EEditorWorkingCopyOperationReason::BackendFailed, .coreRevision = coreRevision };
+	}
+
+	template<class WriteFile>
+	[[nodiscard]] EditorWorkingCopyOperationResult Write(const LocatedInput& located,
+		const std::optional<EditorDocumentIdentity>& requiredIdentity, WriteFile&& writeFile)
+	{
+		m_state.Set(**m_document, EEditorWorkingCopyState::PendingSave);
+		const auto backend = CallbackBoundary::Invoke(writeFile, []() noexcept { return EditorWorkingCopyBackendResult{}; });
+		if (backend.status != EEditorWorkingCopyBackendStatus::Succeeded) return BackendFailure(backend, located.coreRevision);
+		return m_owner.CommitSuccessfulSave(located, located.inputId, backend, requiredIdentity);
+	}
+
+	[[nodiscard]] EditorWorkingCopyOperationResult Complete(const EditorWorkingCopyOperationResult& result)
+	{
+		std::scoped_lock lock(m_state.m_mutex);
+		m_state.RememberCompleted(**m_id, std::move(m_fingerprint), result);
+		return result;
+	}
+
+private:
+	EditorWorkingCopyCoordinator& m_owner;
+	OperationState& m_state;
+	const EditorWorkingCopyOperationMetadata& m_operation;
+	std::string m_fingerprint;
+	std::optional<std::set<std::string>::iterator> m_id;
+	std::optional<std::set<std::wstring>::iterator> m_document;
+};
 
 EditorWorkingCopyCoordinator::PreparedRevert::PreparedRevert(IEditorWorkingCopyBackend& backend,
 	EditorWorkingCopyRevertTransaction transaction) noexcept
@@ -95,87 +196,77 @@ EditorWorkingCopyCoordinator::PreparedRevert::~PreparedRevert()
 
 void EditorWorkingCopyCoordinator::PreparedRevert::Finalize() noexcept
 {
-	if (m_backend == nullptr) return;
-	m_backend->FinalizePreparedRevert(m_transaction);
-	m_backend = nullptr;
+	if (auto* backend = std::exchange(m_backend, nullptr)) backend->FinalizePreparedRevert(m_transaction);
 }
 
 void EditorWorkingCopyCoordinator::PreparedRevert::Rollback() noexcept
 {
-	if (m_backend == nullptr) return;
-	m_backend->RollbackPreparedRevert(m_transaction);
-	m_backend = nullptr;
+	if (auto* backend = std::exchange(m_backend, nullptr)) backend->RollbackPreparedRevert(m_transaction);
 }
+
+EditorWorkingCopyCoordinator::EditorWorkingCopyCoordinator(EditorCoreService& core, IEditorWorkingCopyBackend& backend)
+	: EditorWorkingCopyCoordinator(core, backend, kDefaultEditorReplayCapacity) {}
 
 EditorWorkingCopyCoordinator::EditorWorkingCopyCoordinator(EditorCoreService& core, IEditorWorkingCopyBackend& backend,
 	std::size_t maxCompletedOperations)
 	: m_core(core)
 	, m_backend(backend)
-	, m_maxCompletedOperations(std::max<std::size_t>(1, maxCompletedOperations))
+	, m_operations(std::make_unique<OperationState>(maxCompletedOperations))
 {
 }
+
+EditorWorkingCopyCoordinator::~EditorWorkingCopyCoordinator() = default;
 
 EditorWorkingCopyCoordinatorSnapshot EditorWorkingCopyCoordinator::Snapshot() const
 {
 	const auto coreSnapshot = m_core.Snapshot();
-	EditorWorkingCopyCoordinatorSnapshot result{ .coreRevision = coreSnapshot.revision };
-	std::map<std::wstring, std::vector<std::string>> inputIds;
-	for (const auto& input : coreSnapshot.group.inputs) inputIds[input.documentKey].push_back(input.descriptor.inputId);
-
-	std::scoped_lock lock(m_mutex);
-	result.workingCopies.reserve(coreSnapshot.documents.size() + coreSnapshot.group.inputs.size());
-	for (const auto& document : coreSnapshot.documents) {
-		EditorWorkingCopySnapshot copy{ .identity = document.identity, .version = document.documentRevision,
-			.state = document.dirty ? EEditorWorkingCopyState::Dirty : EEditorWorkingCopyState::Saved };
-		if (const auto inputs = inputIds.find(document.documentKey); inputs != inputIds.end()) copy.inputIds = inputs->second;
-		if (const auto transient = m_transientStates.find(document.documentKey); transient != m_transientStates.end()) {
-			copy.state = transient->second;
-		}
-		result.workingCopies.push_back(std::move(copy));
+	// Resolve input IDs by document once. Only detached construction buffers are
+	// mutable, never the authoritative state or a previously returned snapshot.
+	const auto& documents = coreSnapshot.documents;
+	std::unordered_map<std::wstring_view, std::size_t> byKey;
+	byKey.reserve(documents.size());
+	std::vector<std::vector<std::string>> inputs(documents.size());
+	std::vector<const EditorInputSnapshot*> orphans;
+	std::vector<EEditorWorkingCopyState> states;
+	states.reserve(documents.size());
+	for (const auto& document : documents) {
+		byKey.emplace(document.documentKey, states.size());
+		states.push_back(document.dirty ? EEditorWorkingCopyState::Dirty : EEditorWorkingCopyState::Saved);
 	}
-	// The pure core normally prevents this. Keep an explicit projection should a future backend observe a detached input.
 	for (const auto& input : coreSnapshot.group.inputs) {
-		const auto found = std::find_if(coreSnapshot.documents.begin(), coreSnapshot.documents.end(), [&input](const auto& document) {
-			return document.documentKey == input.documentKey;
-		});
-		if (found == coreSnapshot.documents.end()) {
-			result.workingCopies.push_back({ .identity = input.descriptor.documentIdentity, .state = EEditorWorkingCopyState::Orphaned,
-				.inputIds = { input.descriptor.inputId } });
+		if (const auto found = byKey.find(input.documentKey); found != byKey.end()) {
+			inputs[found->second].push_back(input.descriptor.inputId);
+		} else {
+			orphans.push_back(&input);
 		}
 	}
-	return result;
+	m_operations->Project(states, byKey);
+	std::vector<EditorWorkingCopySnapshot> copies;
+	copies.reserve(documents.size() + orphans.size());
+	for (std::size_t i = 0; i < documents.size(); ++i) {
+		copies.emplace_back(documents[i].identity, documents[i].documentRevision, states[i], std::move(inputs[i]));
+	}
+	for (const auto* orphan : orphans) {
+		copies.emplace_back(orphan->descriptor.documentIdentity, std::uint64_t{}, EEditorWorkingCopyState::Orphaned,
+			std::vector<std::string>{ orphan->descriptor.inputId });
+	}
+	return { .coreRevision = coreSnapshot.revision, .workingCopies = std::move(copies) };
 }
 
 EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::SetDirty(const SetWorkingCopyDirtyRequest& request)
 {
-	const auto fingerprint = Fingerprint("dirty", request.operation, request.inputId) + std::to_string(request.version);
-	std::optional<LocatedInput> located;
-	bool handled = false;
-	auto result = ValidateAndFind(request.operation, request.inputId, fingerprint, located, handled);
-	if (handled) return result;
-	if (!located) return result;
+	auto fingerprint = Fingerprint("dirty", request.operation, request.inputId) + std::to_string(request.version);
+	InFlightOperation pending(*this, request.operation, std::move(fingerprint));
+	const auto start = pending.Begin(request.inputId);
+	const auto* located = std::get_if<LocatedInput>(&start);
+	if (!located) return std::get<Result>(start);
 
-	const auto coreResult = m_core.SetDirty({ .operation = { .operationId = NextCoreOperationId(),
+	const auto coreResult = m_core.SetDirty({ .operation = { .operationId = m_operations->NextCoreOperationId(),
 		.expectedModelRevision = located->coreRevision }, .inputId = request.inputId, .dirty = true, .documentRevision = request.version });
-	result = CoreResult(coreResult);
-	if (result.status == EEditorWorkingCopyOperationStatus::Succeeded) {
-		{
-			std::scoped_lock lock(m_mutex);
-			m_transientStates.erase(located->input.documentKey);
-		}
-		const auto after = m_core.Snapshot();
-		if (const auto current = Locate(after, request.inputId)) result.workingCopy = ToWorkingCopySnapshot(current->document, after);
-	}
-	{
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-	}
-	return result;
-}
-
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Save(const SaveWorkingCopyRequest& request)
-{
-	return SaveOrRevert(request.operation, request.inputId, request.options);
+	const auto result = CoreResult(coreResult);
+	if (result.status != Status::Succeeded) return pending.Complete(result);
+	m_operations->Clear(located->document.documentKey);
+	return pending.Complete(WithUpdatedSnapshot(result, request.inputId));
 }
 
 EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::SaveAs(const SaveWorkingCopyAsRequest& request)
@@ -198,166 +289,86 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::SaveAs(const Save
 		return { .status = EEditorWorkingCopyOperationStatus::Failed,
 			.reason = EEditorWorkingCopyOperationReason::InvalidInput, .coreRevision = m_core.Snapshot().revision };
 	}
-	std::optional<LocatedInput> located;
-	bool handled = false;
-	auto result = ValidateAndFind(request.operation, request.inputId, fingerprint, located, handled);
-	if (handled) return result;
-	if (!located) return result;
-	const auto effect = BeginEffect(*located, request.operation);
-	if (!effect) return InFlightConflict(request.operation, fingerprint, *located);
+	InFlightOperation pending(*this, request.operation, std::move(fingerprint));
+	const auto start = pending.Begin(request.inputId);
+	const auto* located = std::get_if<LocatedInput>(&start);
+	if (!located) return std::get<Result>(start);
+	if (const auto rejected = pending.BeginEffect(*located)) return *rejected;
 	if (request.targetIdentity && !request.targetIdentity->IsValid()) {
-		result = { .status = EEditorWorkingCopyOperationStatus::Failed,
-			.reason = EEditorWorkingCopyOperationReason::InvalidInput, .coreRevision = located->coreRevision };
-	} else {
-		SetTransientState(located->input.documentKey, EEditorWorkingCopyState::PendingSave);
-		EditorWorkingCopyBackendResult backendResult;
-		try {
-			backendResult = m_backend.SaveAs({
-				.source = { .identity = located->document.identity, .version = located->document.documentRevision,
-					.dirty = located->document.dirty, .saveOptions = request.options },
-				.targetIdentity = request.targetIdentity,
-			});
-		} catch (...) {
-			backendResult.status = EEditorWorkingCopyBackendStatus::Failed;
-		}
-		if (backendResult.status != EEditorWorkingCopyBackendStatus::Succeeded) {
-			result = BackendTerminal(backendResult, located->coreRevision);
-			if (result.status == EEditorWorkingCopyOperationStatus::Failed
-				|| result.status == EEditorWorkingCopyOperationStatus::Unsupported) {
-				SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-			} else {
-				std::scoped_lock lock(m_mutex);
-				m_transientStates.erase(located->input.documentKey);
-			}
-		} else {
-			result = CommitSuccessfulSave(*located, request.inputId, backendResult, request.targetIdentity, true);
-		}
+		return pending.Complete({ Status::Failed, Reason::InvalidInput, located->coreRevision });
 	}
-	{
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(request.operation.operationId, std::move(fingerprint), result);
-	}
-	return result;
+	return pending.Complete(pending.Write(*located, request.targetIdentity, [&] {
+		return m_backend.SaveAs({
+			.source = { .identity = located->document.identity, .version = located->document.documentRevision,
+				.dirty = located->document.dirty, .saveOptions = request.options },
+			.targetIdentity = request.targetIdentity,
+		});
+	}));
 }
 
 EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Close(const CloseWorkingCopyRequest& request)
 {
-	const auto fingerprint = Fingerprint("close", request.operation, request.inputId)
+	auto fingerprint = Fingerprint("close", request.operation, request.inputId)
 		+ (request.suppressConfirmation ? "|suppress-confirmation" : "|confirm")
 		+ (request.disposition == EEditorWorkingCopyCloseDisposition::DisposeWindow ? "|dispose-window" : "|initialize-empty-document");
-	std::optional<LocatedInput> located;
-	bool handled = false;
-	auto result = ValidateAndFind(request.operation, request.inputId, fingerprint, located, handled);
-	if (handled) return result;
-	if (!located) return result;
-	const auto effect = BeginEffect(*located, request.operation);
-	if (!effect) return InFlightConflict(request.operation, fingerprint, *located);
+	InFlightOperation pending(*this, request.operation, std::move(fingerprint));
+	const auto start = pending.Begin(request.inputId);
+	const auto* located = std::get_if<LocatedInput>(&start);
+	if (!located) return std::get<Result>(start);
+	if (const auto rejected = pending.BeginEffect(*located)) return *rejected;
 	const EditorWorkingCopyBackendRequest backendRequest{ .identity = located->document.identity,
 		.version = located->document.documentRevision, .dirty = located->document.dirty,
 		.suppressCloseConfirmation = request.suppressConfirmation, .closeDisposition = request.disposition };
 
-	EditorWorkingCopyBackendResult backendResult;
-	try {
-		backendResult = m_backend.PrepareClose(backendRequest);
-	} catch (...) {
-		backendResult.status = EEditorWorkingCopyBackendStatus::Failed;
-	}
+	const auto backendResult = CallbackBoundary::Invoke([&] { return m_backend.PrepareClose(backendRequest); },
+		[]() noexcept { return EditorWorkingCopyBackendResult{}; });
 	if (backendResult.status != EEditorWorkingCopyBackendStatus::Succeeded) {
-		result = BackendTerminal(backendResult, located->coreRevision);
-		if (result.status == EEditorWorkingCopyOperationStatus::Failed || result.status == EEditorWorkingCopyOperationStatus::Unsupported) {
-			SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-		} else {
-			std::scoped_lock lock(m_mutex);
-			m_transientStates.erase(located->input.documentKey);
-		}
-	} else {
-		const auto currentSnapshot = m_core.Snapshot();
-		const auto current = Locate(currentSnapshot, request.inputId);
-		if (!current || !SameDocumentState(*located, *current)) {
-			result = { .status = EEditorWorkingCopyOperationStatus::Conflict,
-				.reason = EEditorWorkingCopyOperationReason::DocumentStateConflict, .coreRevision = currentSnapshot.revision };
-			SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Conflict);
-		} else {
-			result = CoreResult(m_core.CloseInput({ .operation = { .operationId = NextCoreOperationId(),
-				.expectedModelRevision = current->coreRevision }, .inputId = request.inputId }));
-			if (result.status == EEditorWorkingCopyOperationStatus::Succeeded) {
-				m_backend.CommitClose(backendRequest);
-				std::scoped_lock lock(m_mutex);
-				m_transientStates.erase(located->input.documentKey);
-			} else if (result.status == EEditorWorkingCopyOperationStatus::Conflict) {
-				SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Conflict);
-			}
-		}
+		return pending.Complete(pending.BackendFailure(backendResult, located->coreRevision));
 	}
-	{
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(request.operation.operationId, fingerprint, result);
+	const auto currentSnapshot = m_core.Snapshot();
+	const auto current = Locate(currentSnapshot, request.inputId);
+	if (!current || !SameDocumentState(*located, *current)) {
+		m_operations->Set(located->document.documentKey, EEditorWorkingCopyState::Conflict);
+		return pending.Complete({ Status::Conflict, Reason::DocumentStateConflict, currentSnapshot.revision });
 	}
-	return result;
+	const auto result = CoreResult(m_core.CloseInput({ .operation = { .operationId = m_operations->NextCoreOperationId(),
+		.expectedModelRevision = current->coreRevision }, .inputId = request.inputId }));
+	if (result.status == Status::Succeeded) {
+		m_backend.CommitClose(backendRequest);
+		m_operations->Clear(located->document.documentKey);
+	} else if (result.status == Status::Conflict) {
+		m_operations->Set(located->document.documentKey, EEditorWorkingCopyState::Conflict);
+	}
+	return pending.Complete(result);
 }
 
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::SaveOrRevert(const EditorWorkingCopyOperationMetadata& operation,
-	const std::string& inputId, const EditorWorkingCopySaveOptions& saveOptions)
+EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Save(const SaveWorkingCopyRequest& request)
 {
+	const auto& operation = request.operation;
+	const auto& inputId = request.inputId;
+	const auto& saveOptions = request.options;
 	auto fingerprint = Fingerprint("save", operation, inputId);
 	AppendSaveOptionsFingerprint(fingerprint, saveOptions);
 	if (!IsValidSaveOptions(saveOptions)) {
 		return { .status = EEditorWorkingCopyOperationStatus::Failed,
 			.reason = EEditorWorkingCopyOperationReason::InvalidInput, .coreRevision = m_core.Snapshot().revision };
 	}
-	std::optional<LocatedInput> located;
-	bool handled = false;
-	auto result = ValidateAndFind(operation, inputId, fingerprint, located, handled);
-	if (handled) return result;
-	if (!located) return result;
-	if (saveOptions.targetPolicy == EEditorWorkingCopySaveTargetPolicy::ExistingOnly
-		&& !located->document.identity.resource) {
-		result = { .status = EEditorWorkingCopyOperationStatus::NotApplicable,
+	InFlightOperation pending(*this, operation, std::move(fingerprint));
+	const auto start = pending.Begin(inputId);
+	const auto* located = std::get_if<LocatedInput>(&start);
+	if (!located) return std::get<Result>(start);
+	if ((saveOptions.targetPolicy == EEditorWorkingCopySaveTargetPolicy::ExistingOnly && !located->document.identity.Resource())
+		|| (!located->document.dirty && !saveOptions.forceWrite)) {
+		return pending.Complete({ .status = EEditorWorkingCopyOperationStatus::NotApplicable,
 			.reason = EEditorWorkingCopyOperationReason::NoWorkingCopyStateChange,
 			.coreRevision = located->coreRevision,
-			.workingCopy = ToWorkingCopySnapshot(located->document, m_core.Snapshot()) };
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(operation.operationId, std::move(fingerprint), result);
-		return result;
+			.workingCopy = ToWorkingCopySnapshot(located->document, m_core.Snapshot()) });
 	}
-	if (!located->document.dirty && !saveOptions.forceWrite) {
-		result = { .status = EEditorWorkingCopyOperationStatus::NotApplicable,
-			.reason = EEditorWorkingCopyOperationReason::NoWorkingCopyStateChange,
-			.coreRevision = located->coreRevision,
-			.workingCopy = ToWorkingCopySnapshot(located->document, m_core.Snapshot()) };
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(operation.operationId, fingerprint, result);
-		return result;
-	}
-	const auto effect = BeginEffect(*located, operation);
-	if (!effect) return InFlightConflict(operation, fingerprint, *located);
+	if (const auto rejected = pending.BeginEffect(*located)) return *rejected;
 	const EditorWorkingCopyBackendRequest backendRequest{ .identity = located->document.identity,
 		.version = located->document.documentRevision, .dirty = located->document.dirty,
 		.saveOptions = saveOptions };
-	SetTransientState(located->input.documentKey, EEditorWorkingCopyState::PendingSave);
-
-	EditorWorkingCopyBackendResult backendResult;
-	try {
-		backendResult = m_backend.Save(backendRequest);
-	} catch (...) {
-		backendResult.status = EEditorWorkingCopyBackendStatus::Failed;
-	}
-	if (backendResult.status != EEditorWorkingCopyBackendStatus::Succeeded) {
-		result = BackendTerminal(backendResult, located->coreRevision);
-		if (result.status == EEditorWorkingCopyOperationStatus::Failed || result.status == EEditorWorkingCopyOperationStatus::Unsupported) {
-			SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-		} else {
-			std::scoped_lock lock(m_mutex);
-			m_transientStates.erase(located->input.documentKey);
-		}
-	} else {
-		result = CommitSuccessfulSave(*located, inputId, backendResult, std::nullopt, true);
-	}
-	{
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(operation.operationId, fingerprint, result);
-	}
-	return result;
+	return pending.Complete(pending.Write(*located, std::nullopt, [&] { return m_backend.Save(backendRequest); }));
 }
 
 EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Revert(const RevertWorkingCopyRequest& request)
@@ -366,13 +377,11 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Revert(const Reve
 	const auto& inputId = request.inputId;
 	auto fingerprint = Fingerprint("revert", operation, inputId);
 	if (request.encodingId) fingerprint += "|encoding=" + *request.encodingId;
-	std::optional<LocatedInput> located;
-	bool handled = false;
-	auto result = ValidateAndFind(operation, inputId, fingerprint, located, handled);
-	if (handled) return result;
-	if (!located) return result;
-	const auto effect = BeginEffect(*located, operation);
-	if (!effect) return InFlightConflict(operation, fingerprint, *located);
+	InFlightOperation pending(*this, operation, std::move(fingerprint));
+	const auto start = pending.Begin(inputId);
+	const auto* located = std::get_if<LocatedInput>(&start);
+	if (!located) return std::get<Result>(start);
+	if (const auto rejected = pending.BeginEffect(*located)) return *rejected;
 
 	const EditorWorkingCopyBackendRequest backendRequest{
 		.identity = located->document.identity,
@@ -380,136 +389,95 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Revert(const Reve
 		.dirty = located->document.dirty,
 		.revertEncodingId = request.encodingId,
 	};
-	EditorWorkingCopyBackendRevertPrepareResult prepared;
-	try {
-		prepared = m_backend.PrepareRevert(backendRequest);
+	const auto prepared = CallbackBoundary::Invoke([&] { return m_backend.PrepareRevert(backendRequest); },
+		[]() noexcept { return EditorWorkingCopyBackendRevertPrepareResult{}; });
+
+	if (prepared.Result().status != EEditorWorkingCopyBackendStatus::Succeeded) {
+		// Failed preparations normally have no token. Discard a stage returned in violation of that contract too.
+		if (prepared.Transaction().IsValid()) m_backend.RollbackPreparedRevert(prepared.Transaction());
+		return pending.Complete(pending.BackendFailure(prepared.Result(), located->coreRevision));
 	}
-	catch (...) {
-		prepared.result.status = EEditorWorkingCopyBackendStatus::Failed;
+	if (!prepared.Transaction().IsValid()) {
+		m_operations->Set(located->document.documentKey, EEditorWorkingCopyState::Error);
+		return pending.Complete({ Status::Failed, Reason::BackendApplyFailed, located->coreRevision });
 	}
 
-	if (prepared.result.status != EEditorWorkingCopyBackendStatus::Succeeded) {
-		result = BackendTerminal(prepared.result, located->coreRevision);
-		if (result.status == EEditorWorkingCopyOperationStatus::Failed
-			|| result.status == EEditorWorkingCopyOperationStatus::Unsupported) {
-			SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-		} else {
-			std::scoped_lock lock(m_mutex);
-			m_transientStates.erase(located->input.documentKey);
+	// A valid token must be finalized or rolled back before publishing its result
+	// for replay. Every early return from this scope releases the native stage.
+	const auto commit = [&]() -> Result {
+		PreparedRevert transaction(m_backend, prepared.Transaction());
+		const auto reject = [&](Reason reason, std::uint64_t revision) {
+			m_operations->Set(located->document.documentKey, EEditorWorkingCopyState::Conflict);
+			return Result{ Status::Conflict, reason, revision };
+		};
+		if (prepared.Result().ResultingIdentity() && !SameIdentity(*prepared.Result().ResultingIdentity(), located->document.identity)) {
+			return reject(Reason::BackendIdentityMismatch, located->coreRevision);
 		}
-	} else if (!prepared.transaction.IsValid()) {
-		// A successful prepare without a token violates the backend contract.  There is no native apply to undo.
-		result = { .status = EEditorWorkingCopyOperationStatus::Failed,
-			.reason = EEditorWorkingCopyOperationReason::BackendApplyFailed, .coreRevision = located->coreRevision };
-		SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-	} else {
-		// From this point the guard has sole terminal ownership of the staged native state.  It rolls back on every
-		// validation failure, Core rejection, and stack unwind until Finalize transfers ownership back to the backend.
-		PreparedRevert transaction(m_backend, prepared.transaction);
-		if (prepared.result.resultingIdentity && !SameIdentity(*prepared.result.resultingIdentity, located->document.identity)) {
-			result = { .status = EEditorWorkingCopyOperationStatus::Conflict,
-				.reason = EEditorWorkingCopyOperationReason::BackendIdentityMismatch, .coreRevision = located->coreRevision };
-			SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Conflict);
-		} else if (prepared.result.successfulVersion <= located->document.documentRevision) {
-			// Revert replaces text from outside the Core model, so it must publish one strictly newer content generation.
-			// File timestamps and the pre-revert version are not valid content-version values.
-			result = { .status = EEditorWorkingCopyOperationStatus::Conflict,
-				.reason = EEditorWorkingCopyOperationReason::BackendVersionMismatch, .coreRevision = located->coreRevision };
-			SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Conflict);
-		} else {
-			const auto currentSnapshot = m_core.Snapshot();
-			const auto current = Locate(currentSnapshot, inputId);
-			if (!current || !SameDocumentState(*located, *current)) {
-				result = { .status = EEditorWorkingCopyOperationStatus::Conflict,
-					.reason = EEditorWorkingCopyOperationReason::DocumentStateConflict, .coreRevision = currentSnapshot.revision };
-				SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Conflict);
-			} else {
-				std::string coreOperationId;
-				try {
-					// Allocate the Core operation ID before the no-throw native swap, so allocation failure cannot leave
-					// native state applied without a rollback owner.
-					coreOperationId = NextCoreOperationId();
-				}
-				catch (...) {
-					result = { .status = EEditorWorkingCopyOperationStatus::Failed,
-						.reason = EEditorWorkingCopyOperationReason::CoreRejected, .coreRevision = currentSnapshot.revision };
-					SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-				}
-				if (coreOperationId.empty()) {
-					// The catch above supplied this operation's terminal result; transaction destruction discards the stage.
-				} else if (m_backend.ApplyPreparedRevert(prepared.transaction)
-					!= EEditorWorkingCopyBackendRevertApplyStatus::Applied) {
-					transaction.Rollback();
-					result = { .status = EEditorWorkingCopyOperationStatus::Failed,
-						.reason = EEditorWorkingCopyOperationReason::BackendApplyFailed, .coreRevision = currentSnapshot.revision };
-					SetTransientState(located->input.documentKey, EEditorWorkingCopyState::Error);
-				} else {
-					try {
-						result = CoreResult(m_core.SetDocumentState({
-							.operation = { .operationId = std::move(coreOperationId), .expectedModelRevision = current->coreRevision },
-							.inputId = inputId,
-							.dirty = false,
-							.documentRevision = prepared.result.successfulVersion,
-						}));
-					}
-					catch (...) {
-						result = { .status = EEditorWorkingCopyOperationStatus::Failed,
-							.reason = EEditorWorkingCopyOperationReason::CoreRejected, .coreRevision = m_core.Snapshot().revision };
-					}
-					if (result.status == EEditorWorkingCopyOperationStatus::Succeeded) {
-						// Finalize is noexcept by contract.  It only releases retained rollback state; all visible native state was
-						// already installed by the prevalidated Apply phase.
-						transaction.Finalize();
-						{
-							std::scoped_lock lock(m_mutex);
-							m_transientStates.erase(located->input.documentKey);
-						}
-						const auto after = m_core.Snapshot();
-						if (const auto changed = Locate(after, inputId)) result.workingCopy = ToWorkingCopySnapshot(changed->document, after);
-					} else {
-						// Core is authoritative for whether a staged native swap becomes visible.  Revert exact native state before
-						// publishing a conflict/error result to callers.
-						transaction.Rollback();
-						SetTransientState(located->input.documentKey,
-							result.status == EEditorWorkingCopyOperationStatus::Conflict
-								? EEditorWorkingCopyState::Conflict
-								: EEditorWorkingCopyState::Error);
-					}
-				}
-			}
+		// External text requires a strictly newer generation, independent of timestamps.
+		if (prepared.Result().successfulVersion <= located->document.documentRevision) {
+			return reject(Reason::BackendVersionMismatch, located->coreRevision);
 		}
-	}
-	{
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(operation.operationId, fingerprint, result);
-	}
-	return result;
+		const auto currentSnapshot = m_core.Snapshot();
+		const auto current = Locate(currentSnapshot, inputId);
+		if (!current || !SameDocumentState(*located, *current)) {
+			return reject(Reason::DocumentStateConflict, currentSnapshot.revision);
+		}
+
+		// Prepare every request-owned string before swapping live native state.
+		const auto rejected = [&]() noexcept {
+			return Result{ Status::Failed, Reason::CoreRejected, currentSnapshot.revision };
+		};
+		std::optional<SetDocumentStateRequest> update;
+		if (!CallbackBoundary::Try([&] {
+			update.emplace(EditorOperationMetadata{ m_operations->NextCoreOperationId(), current->coreRevision },
+				inputId, false, prepared.Result().successfulVersion);
+		})) {
+			m_operations->Set(located->document.documentKey, EEditorWorkingCopyState::Error);
+			return rejected();
+		}
+		if (m_backend.ApplyPreparedRevert(prepared.Transaction()) != EEditorWorkingCopyBackendRevertApplyStatus::Applied) {
+			transaction.Rollback();
+			m_operations->Set(located->document.documentKey, EEditorWorkingCopyState::Error);
+			return { Status::Failed, Reason::BackendApplyFailed, currentSnapshot.revision };
+		}
+		const auto result = CallbackBoundary::Invoke([&] { return CoreResult(m_core.SetDocumentState(*update)); }, rejected);
+		if (result.status != Status::Succeeded) {
+			// Restore the exact native state before the rejection is observable.
+			transaction.Rollback();
+			m_operations->Set(located->document.documentKey,
+				result.status == Status::Conflict ? EEditorWorkingCopyState::Conflict : EEditorWorkingCopyState::Error);
+			return result;
+		}
+		transaction.Finalize();
+		m_operations->Clear(located->document.documentKey);
+		return WithUpdatedSnapshot(result, inputId);
+	};
+	return pending.Complete(commit());
 }
 
 EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::CommitSuccessfulSave(const LocatedInput& located,
 	const std::string& inputId, const EditorWorkingCopyBackendResult& backendResult,
-	const std::optional<EditorDocumentIdentity>& requiredIdentity, bool allowIdentityReplacement)
+	const std::optional<EditorDocumentIdentity>& requiredIdentity)
 {
 	const auto currentSnapshot = m_core.Snapshot();
 	const auto current = Locate(currentSnapshot, inputId);
 	if (!current || !SameDocumentState(located, *current)) {
-		SetTransientState(located.input.documentKey, EEditorWorkingCopyState::Conflict);
+		m_operations->Set(located.document.documentKey, EEditorWorkingCopyState::Conflict);
 		return { .status = EEditorWorkingCopyOperationStatus::Conflict,
 			.reason = EEditorWorkingCopyOperationReason::DocumentStateConflict,
 			.coreRevision = currentSnapshot.revision };
 	}
 	if (backendResult.successfulVersion != located.document.documentRevision) {
-		SetTransientState(located.input.documentKey, EEditorWorkingCopyState::Conflict);
+		m_operations->Set(located.document.documentKey, EEditorWorkingCopyState::Conflict);
 		return { .status = EEditorWorkingCopyOperationStatus::Conflict,
 			.reason = EEditorWorkingCopyOperationReason::BackendVersionMismatch,
 			.coreRevision = currentSnapshot.revision };
 	}
 
-	const auto& resultingIdentity = backendResult.resultingIdentity.value_or(located.document.identity);
+	const auto& resultingIdentity = backendResult.ResultingIdentity() ? *backendResult.ResultingIdentity() : located.document.identity;
 	if (!resultingIdentity.IsValid()
-		|| (requiredIdentity && !SameIdentity(resultingIdentity, *requiredIdentity))
-		|| (!allowIdentityReplacement && !SameIdentity(resultingIdentity, located.document.identity))) {
-		SetTransientState(located.input.documentKey, EEditorWorkingCopyState::Conflict);
+		|| (requiredIdentity && !SameIdentity(resultingIdentity, *requiredIdentity))) {
+		m_operations->Set(located.document.documentKey, EEditorWorkingCopyState::Conflict);
 		return { .status = EEditorWorkingCopyOperationStatus::Conflict,
 			.reason = EEditorWorkingCopyOperationReason::BackendIdentityMismatch,
 			.coreRevision = currentSnapshot.revision };
@@ -517,45 +485,31 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::CommitSuccessfulS
 	if (!located.document.dirty && SameIdentity(resultingIdentity, located.document.identity)) {
 		// A forced physical write of a clean document is a successful backend effect but intentionally has no Core
 		// document-state transition.  The revalidation above still prevents a callback from hiding a newer edit.
-		{
-			std::scoped_lock lock(m_mutex);
-			m_transientStates.erase(located.input.documentKey);
-		}
+		m_operations->Clear(located.document.documentKey);
 		return { .status = EEditorWorkingCopyOperationStatus::Succeeded, .coreRevision = currentSnapshot.revision,
 			.workingCopy = ToWorkingCopySnapshot(current->document, currentSnapshot) };
 	}
 
-	EditorWorkingCopyOperationResult result;
-	if (SameIdentity(resultingIdentity, located.document.identity)) {
-		result = CoreResult(m_core.SetDocumentState({
-			.operation = { .operationId = NextCoreOperationId(), .expectedModelRevision = current->coreRevision },
+	const auto result = CoreResult(SameIdentity(resultingIdentity, located.document.identity)
+		? m_core.SetDocumentState({
+			.operation = { .operationId = m_operations->NextCoreOperationId(), .expectedModelRevision = current->coreRevision },
 			.inputId = inputId,
 			.dirty = false,
 			.documentRevision = backendResult.successfulVersion,
-		}));
-	} else {
-		result = CoreResult(m_core.ReplaceInputDocument({
-			.operation = { .operationId = NextCoreOperationId(), .expectedModelRevision = current->coreRevision },
+		})
+		: m_core.ReplaceInputDocument({
+			.operation = { .operationId = m_operations->NextCoreOperationId(), .expectedModelRevision = current->coreRevision },
 			.inputId = inputId,
 			.resolvedDocument = ResolvedEditorDocument{
-				.identity = resultingIdentity,
-				.documentRevision = backendResult.successfulVersion,
-				.dirty = false,
+				.identity = resultingIdentity, .documentRevision = backendResult.successfulVersion, .dirty = false,
 			},
 		}));
+	if (result.status == Status::Succeeded) {
+		m_operations->Clear(located.document.documentKey);
+		return WithUpdatedSnapshot(result, inputId);
 	}
-	if (result.status == EEditorWorkingCopyOperationStatus::Succeeded) {
-		{
-			std::scoped_lock lock(m_mutex);
-			m_transientStates.erase(located.input.documentKey);
-		}
-		const auto after = m_core.Snapshot();
-		if (const auto changed = Locate(after, inputId)) result.workingCopy = ToWorkingCopySnapshot(changed->document, after);
-	} else if (result.status == EEditorWorkingCopyOperationStatus::Conflict) {
-		SetTransientState(located.input.documentKey, EEditorWorkingCopyState::Conflict);
-	} else {
-		SetTransientState(located.input.documentKey, EEditorWorkingCopyState::Error);
-	}
+	m_operations->Set(located.document.documentKey,
+		result.status == Status::Conflict ? EEditorWorkingCopyState::Conflict : EEditorWorkingCopyState::Error);
 	return result;
 }
 
@@ -570,169 +524,104 @@ std::optional<EditorWorkingCopyCoordinator::LocatedInput> EditorWorkingCopyCoord
 		return candidate.documentKey == input->documentKey;
 	});
 	if (document == snapshot.documents.end()) return std::nullopt;
-	return LocatedInput{ .input = *input, .document = *document, .coreRevision = snapshot.revision };
+	return std::optional<LocatedInput>{ std::in_place, input->descriptor.inputId, *document, snapshot.revision };
 }
 
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::ValidateAndFind(const EditorWorkingCopyOperationMetadata& operation,
-	const std::string& inputId, const std::string& fingerprint, std::optional<LocatedInput>& located, bool& handled)
+EditorWorkingCopyCoordinator::InFlightOperation::Start EditorWorkingCopyCoordinator::InFlightOperation::Begin(
+	const std::string& inputId)
 {
-	const auto snapshot = m_core.Snapshot();
-	handled = false;
-	if (!IsValidOperation(operation)) {
-		handled = true;
-		return { .status = EEditorWorkingCopyOperationStatus::Failed, .reason = EEditorWorkingCopyOperationReason::InvalidOperationId,
-			.coreRevision = snapshot.revision };
-	}
-	if (!IsValidInputId(inputId)) {
-		handled = true;
-		return { .status = EEditorWorkingCopyOperationStatus::Failed, .reason = EEditorWorkingCopyOperationReason::InvalidInput,
-			.coreRevision = snapshot.revision };
-	}
-	{
-		std::scoped_lock lock(m_mutex);
-		auto replay = CheckCompletedOrConflict(operation, fingerprint, handled);
-		if (handled) return replay;
-	}
-	if (operation.expectedModelRevision && *operation.expectedModelRevision != snapshot.revision) {
-		handled = true;
-		const EditorWorkingCopyOperationResult result{ .status = EEditorWorkingCopyOperationStatus::Conflict,
-			.reason = EEditorWorkingCopyOperationReason::RevisionConflict, .coreRevision = snapshot.revision };
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(operation.operationId, fingerprint, result);
-		return result;
-	}
-	located = Locate(snapshot, inputId);
-	if (!located) {
-		handled = true;
-		const EditorWorkingCopyOperationResult result{ .status = EEditorWorkingCopyOperationStatus::NotApplicable,
-			.reason = EEditorWorkingCopyOperationReason::InputNotFound, .coreRevision = snapshot.revision };
-		std::scoped_lock lock(m_mutex);
-		RememberCompleted(operation.operationId, fingerprint, result);
-		return result;
-	}
-	return { .coreRevision = snapshot.revision };
-}
+	const auto snapshot = m_owner.m_core.Snapshot();
+	if (!IsValidOperation(m_operation)) return Result{ Status::Failed, Reason::InvalidOperationId, snapshot.revision };
+	if (!IsValidInputId(inputId)) return Result{ Status::Failed, Reason::InvalidInput, snapshot.revision };
 
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::CheckCompletedOrConflict(
-	const EditorWorkingCopyOperationMetadata& operation, const std::string& fingerprint, bool& handled) const
-{
-	handled = true;
-	if (const auto completed = m_completedOperations.find(operation.operationId); completed != m_completedOperations.end()) {
-		if (completed->second.fingerprint == fingerprint) {
-			auto replay = completed->second.result;
-			replay.replayed = true;
-			return replay;
+	const auto& id = m_operation.operationId;
+	const std::scoped_lock lock(m_state.m_mutex);
+	if (const auto completed = m_state.m_completedOperations.find(id); completed != m_state.m_completedOperations.end()) {
+		if (completed->second.fingerprint != m_fingerprint) {
+			return Result{ Status::Conflict, Reason::OperationIdConflict, snapshot.revision };
 		}
-		return { .status = EEditorWorkingCopyOperationStatus::Conflict,
-			.reason = EEditorWorkingCopyOperationReason::OperationIdConflict, .coreRevision = m_core.Snapshot().revision };
+		const auto& prior = completed->second.result;
+		return Result{ prior.status, prior.reason, prior.coreRevision, true, prior.workingCopy };
 	}
-	handled = false;
-	return {};
-}
-
-std::optional<EditorWorkingCopyCoordinator::InFlightEffect> EditorWorkingCopyCoordinator::BeginEffect(const LocatedInput& located,
-	const EditorWorkingCopyOperationMetadata& operation)
-{
-	std::wstring documentKey;
-	std::string operationId;
-	try {
-		documentKey = located.input.documentKey;
-		operationId = operation.operationId;
-	} catch (...) {
-		return std::nullopt;
+	const auto [entry, inserted] = m_state.m_inFlightOperationIds.insert(id);
+	if (!inserted) return Result{ Status::Conflict, Reason::OperationInProgress, snapshot.revision };
+	m_id = entry;
+	const bool stale = m_operation.expectedModelRevision && *m_operation.expectedModelRevision != snapshot.revision;
+	if (!stale) {
+		if (const auto located = m_owner.Locate(snapshot, inputId)) return *located;
 	}
-	std::scoped_lock lock(m_mutex);
-	if (m_inFlightDocumentOperations.contains(documentKey)
-		|| m_inFlightOperationIds.contains(operationId)) {
-		return std::nullopt;
-	}
-	const auto [documentIt, inserted] = m_inFlightDocumentOperations.emplace(documentKey, operationId);
-	if (!inserted) return std::nullopt;
-	try {
-		m_inFlightOperationIds.emplace(operationId, documentKey);
-	} catch (...) {
-		m_inFlightDocumentOperations.erase(documentIt);
-		return std::nullopt;
-	}
-	return InFlightEffect(*this, std::move(documentKey), std::move(operationId));
-}
-
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::InFlightConflict(const EditorWorkingCopyOperationMetadata& operation,
-	const std::string& fingerprint, const LocatedInput& located)
-{
-	const EditorWorkingCopyOperationResult result{ .status = EEditorWorkingCopyOperationStatus::Conflict,
-		.reason = EEditorWorkingCopyOperationReason::OperationInProgress, .coreRevision = located.coreRevision };
-	std::scoped_lock lock(m_mutex);
-	// The owner of an in-flight operation ID is solely responsible for its final replay entry.
-	if (!m_inFlightOperationIds.contains(operation.operationId)) RememberCompleted(operation.operationId, fingerprint, result);
+	const auto result = stale ? Result{ Status::Conflict, Reason::RevisionConflict, snapshot.revision }
+		: Result{ Status::NotApplicable, Reason::InputNotFound, snapshot.revision };
+	m_state.RememberCompleted(id, std::move(m_fingerprint), result);
 	return result;
 }
 
-void EditorWorkingCopyCoordinator::EndEffect(const std::wstring& documentKey, const std::string& operationId) noexcept
+std::optional<Result> EditorWorkingCopyCoordinator::InFlightOperation::BeginEffect(const LocatedInput& located)
 {
-	std::scoped_lock lock(m_mutex);
-	m_inFlightDocumentOperations.erase(documentKey);
-	m_inFlightOperationIds.erase(operationId);
+	std::scoped_lock lock(m_state.m_mutex);
+	const auto [entry, inserted] = m_state.m_inFlightDocumentOperations.insert(located.document.documentKey);
+	if (!inserted) {
+		const Result result{ Status::Conflict, Reason::OperationInProgress, located.coreRevision };
+		m_state.RememberCompleted(**m_id, std::move(m_fingerprint), result);
+		return result;
+	}
+	m_document = entry;
+	return std::nullopt;
 }
 
-void EditorWorkingCopyCoordinator::RememberCompleted(const std::string& operationId, std::string fingerprint,
+void EditorWorkingCopyCoordinator::OperationState::RememberCompleted(const std::string& operationId, std::string fingerprint,
 	const EditorWorkingCopyOperationResult& result)
 {
-	m_completedOperations.emplace(operationId, CompletedOperation{ .fingerprint = std::move(fingerprint), .result = result });
-	m_completedOperationOrder.push_back(operationId);
+	const auto [entry, inserted] = m_completedOperations.try_emplace(operationId, std::move(fingerprint), result);
+	if (!inserted) return;
+	try {
+		m_completedOperationOrder.push_back(operationId);
+	} catch (const std::exception&) {
+		m_completedOperations.erase(entry);
+		throw;
+	}
 	while (m_completedOperationOrder.size() > m_maxCompletedOperations) {
 		m_completedOperations.erase(m_completedOperationOrder.front());
 		m_completedOperationOrder.pop_front();
 	}
 }
 
-std::string EditorWorkingCopyCoordinator::NextCoreOperationId()
+std::string EditorWorkingCopyCoordinator::OperationState::NextCoreOperationId()
 {
 	std::scoped_lock lock(m_mutex);
 	return "working-copy:" + std::to_string(m_nextCoreOperation++);
 }
 
-void EditorWorkingCopyCoordinator::SetTransientState(const std::wstring& documentKey, EEditorWorkingCopyState state)
+void EditorWorkingCopyCoordinator::OperationState::Set(const std::wstring& documentKey, EEditorWorkingCopyState state)
 {
 	std::scoped_lock lock(m_mutex);
 	m_transientStates[documentKey] = state;
 }
 
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::BackendTerminal(const EditorWorkingCopyBackendResult& result,
-	std::uint64_t coreRevision) const
+std::shared_ptr<const EditorWorkingCopySnapshot> EditorWorkingCopyCoordinator::ToWorkingCopySnapshot(
+	const EditorDocumentSnapshot& document, const EditorCoreSnapshot& coreSnapshot) const
 {
-	switch (result.status) {
-	case EEditorWorkingCopyBackendStatus::Cancelled:
-		return { .status = EEditorWorkingCopyOperationStatus::Cancelled, .reason = EEditorWorkingCopyOperationReason::BackendCancelled,
-			.coreRevision = coreRevision };
-	case EEditorWorkingCopyBackendStatus::Unsupported:
-		return { .status = EEditorWorkingCopyOperationStatus::Unsupported, .reason = EEditorWorkingCopyOperationReason::BackendUnsupported,
-			.coreRevision = coreRevision };
-	case EEditorWorkingCopyBackendStatus::Failed:
-	default:
-		return { .status = EEditorWorkingCopyOperationStatus::Failed, .reason = EEditorWorkingCopyOperationReason::BackendFailed,
-			.coreRevision = coreRevision };
+	std::vector<std::string> inputIds;
+	for (const auto& input : coreSnapshot.group.inputs) {
+		if (input.documentKey == document.documentKey) inputIds.push_back(input.descriptor.inputId);
 	}
+	return std::make_shared<const EditorWorkingCopySnapshot>(document.identity, document.documentRevision,
+		m_operations->StateFor(document), std::move(inputIds));
 }
 
-EditorWorkingCopySnapshot EditorWorkingCopyCoordinator::ToWorkingCopySnapshot(const EditorDocumentSnapshot& document,
-	const EditorCoreSnapshot& coreSnapshot) const
+EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::WithUpdatedSnapshot(
+	const EditorWorkingCopyOperationResult& committed, const std::string& inputId) const
 {
-	EditorWorkingCopySnapshot result{ .identity = document.identity, .version = document.documentRevision,
-		.state = document.dirty ? EEditorWorkingCopyState::Dirty : EEditorWorkingCopyState::Saved };
-	for (const auto& input : coreSnapshot.group.inputs) {
-		if (input.documentKey == document.documentKey) result.inputIds.push_back(input.descriptor.inputId);
-	}
-	std::scoped_lock lock(m_mutex);
-	if (const auto transient = m_transientStates.find(document.documentKey); transient != m_transientStates.end()) {
-		result.state = transient->second;
-	}
-	return result;
+	const auto after = m_core.Snapshot();
+	const auto changed = Locate(after, inputId);
+	if (!changed) return committed;
+	return { committed.status, committed.reason, committed.coreRevision, committed.replayed,
+		ToWorkingCopySnapshot(changed->document, after) };
 }
 
 bool EditorWorkingCopyCoordinator::SameDocumentState(const LocatedInput& before, const LocatedInput& after) noexcept
 {
-	return before.input.documentKey == after.input.documentKey
+	return before.document.documentKey == after.document.documentKey
 		&& before.document.documentRevision == after.document.documentRevision
 		&& before.document.dirty == after.document.dirty;
 }
@@ -817,7 +706,7 @@ void EditorWorkingCopyCoordinator::AppendSaveOptionsFingerprint(std::string& fin
 std::string EditorWorkingCopyCoordinator::Fingerprint(const char* kind, const EditorWorkingCopyOperationMetadata& operation,
 	const std::string& inputId)
 {
-	return std::string(kind) + "|" + std::to_string(operation.expectedModelRevision.value_or(~std::uint64_t{ 0 }))
+	return std::string(kind) + "|" + (operation.expectedModelRevision ? std::to_string(*operation.expectedModelRevision) : "-")
 		+ "|" + std::to_string(inputId.size()) + ":" + inputId;
 }
 

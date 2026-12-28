@@ -17,7 +17,7 @@ class SakuraTerminalInputAdapter;
 class SakuraTerminalStateMachineEngine final : public Microsoft::Console::VirtualTerminal::IStateMachineEngine {
 public:
 	SakuraTerminalStateMachineEngine( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter,
-		TerminalDispatch::ResponseSink responseSink = {} ) noexcept;
+		TerminalDispatch::ResponseSink responseSink ) noexcept;
 	void Reset() noexcept;
 
 	void UnknownSequence() noexcept override;
@@ -29,20 +29,20 @@ public:
 	bool ActionPassThroughString( std::wstring_view value ) override;
 	bool ActionEscDispatch( Microsoft::Console::VirtualTerminal::VTID id ) override;
 	bool ActionVt52EscDispatch( Microsoft::Console::VirtualTerminal::VTID id,
-		Microsoft::Console::VirtualTerminal::VTParameters parameters ) override;
+		const Microsoft::Console::VirtualTerminal::VTParameters& parameters ) override;
 	bool ActionCsiDispatch( Microsoft::Console::VirtualTerminal::VTID id,
-		Microsoft::Console::VirtualTerminal::VTParameters parameters ) override;
+		const Microsoft::Console::VirtualTerminal::VTParameters& parameters ) override;
 	StringHandler ActionDcsDispatch( Microsoft::Console::VirtualTerminal::VTID id,
-		Microsoft::Console::VirtualTerminal::VTParameters parameters ) override;
+		const Microsoft::Console::VirtualTerminal::VTParameters& parameters ) override;
 	bool ActionOscDispatch( std::size_t parameter, std::wstring_view value ) override;
-	bool ActionSs3Dispatch( wchar_t value, Microsoft::Console::VirtualTerminal::VTParameters parameters ) override;
+	bool ActionSs3Dispatch( wchar_t value, const Microsoft::Console::VirtualTerminal::VTParameters& parameters ) override;
 
 private:
 	void FlushPendingSurrogate();
 	void PrintCodeUnit( wchar_t value );
 
 	TerminalDispatch m_dispatch;
-	SakuraTerminalInputAdapter* m_inputAdapter{};
+	SakuraTerminalInputAdapter* const m_inputAdapter;
 	wchar_t m_pendingHighSurrogate{};
 };
 

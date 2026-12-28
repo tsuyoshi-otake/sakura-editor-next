@@ -13,7 +13,7 @@
 //                     CDiffLineGetter                         //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-EDiffMark CDiffLineGetter::GetLineDiffMark() const{ return (EDiffMark)m_pcDocLine->m_sMark.m_cDiffmarked; }
+EDiffMark CDiffLineGetter::GetLineDiffMark() const{ return m_pcDocLine->GetMarks().Diff(); }
 
 /*! 行の差分マークに対応した色を返す -> pnColorIndex
 	
@@ -22,7 +22,7 @@ EDiffMark CDiffLineGetter::GetLineDiffMark() const{ return (EDiffMark)m_pcDocLin
 bool CDiffLineGetter::GetDiffColor(EColorIndexType* pnColorIndex) const
 {
 	EDiffMark type = GetLineDiffMark();
-	CEditView* pView = &CEditWnd::getInstance()->GetActiveView();
+	const CEditView* pView = &CEditWnd::getInstance()->GetActiveView();
 
 	//DIFF差分マーク表示	//@@@ 2002.05.25 MIK
 	if( type ){
@@ -115,7 +115,7 @@ bool CDiffLineGetter::DrawDiffMark(CGraphics& gr, int y, int nLineHeight, COLORR
 //                     CDiffLineSetter                         //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-void CDiffLineSetter::SetLineDiffMark(EDiffMark mark){ m_pcDocLine->m_sMark.m_cDiffmarked = mark; }
+void CDiffLineSetter::SetLineDiffMark(EDiffMark mark){ m_pcDocLine->SetDiffMark(mark); }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                       CDiffLineMgr                          //
@@ -130,7 +130,7 @@ void CDiffLineMgr::ResetAllDiffMark()
 	CDocLine* pDocLine = m_pcDocLineMgr->GetDocLineTop();
 	while( pDocLine )
 	{
-		pDocLine->m_sMark.m_cDiffmarked = MARK_DIFF_NONE;
+		CDiffLineSetter(pDocLine).SetLineDiffMark(MARK_DIFF_NONE);
 		pDocLine = pDocLine->GetNextLine();
 	}
 
@@ -152,7 +152,7 @@ bool CDiffLineMgr::SearchDiffMark(
 	// 後方検索
 	if( bPrevOrNext == SEARCH_BACKWARD )
 	{
-		nLinePos--;
+		--nLinePos;
 		const CDocLine*	pDocLine = m_pcDocLineMgr->GetLine( nLinePos );
 		while( pDocLine )
 		{
@@ -161,14 +161,14 @@ bool CDiffLineMgr::SearchDiffMark(
 				*pnLineNum = nLinePos;				/* マッチ行 */
 				return true;
 			}
-			nLinePos--;
+			--nLinePos;
 			pDocLine = pDocLine->GetPrevLine();
 		}
 	}
 	// 前方検索
 	else
 	{
-		nLinePos++;
+		++nLinePos;
 		const CDocLine*	pDocLine = m_pcDocLineMgr->GetLine( nLinePos );
 		while( pDocLine )
 		{
@@ -177,7 +177,7 @@ bool CDiffLineMgr::SearchDiffMark(
 				*pnLineNum = nLinePos;				/* マッチ行 */
 				return true;
 			}
-			nLinePos++;
+			++nLinePos;
 			pDocLine = pDocLine->GetNextLine();
 		}
 	}
@@ -204,7 +204,7 @@ void CDiffLineMgr::SetDiffMarkRange( EDiffMark nMode, CLogicInt nStartLine, CLog
 	}
 
 	//行範囲にマークをつける
-	for( CLogicInt i = nStartLine; i <= nEndLine; i++ )
+	for( CLogicInt i = nStartLine; i <= nEndLine; ++i )
 	{
 		CDocLine*	pCDocLine = m_pcDocLineMgr->GetLine( i );
 		if( pCDocLine ) CDiffLineSetter(pCDocLine).SetLineDiffMark(nMode);

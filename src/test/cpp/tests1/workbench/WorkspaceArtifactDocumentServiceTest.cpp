@@ -24,7 +24,7 @@ platform::uri::Uri ParseUri(const wchar_t* text)
 {
 	auto parsed = platform::uri::Uri::Parse(text);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 WorkspaceArtifactDocumentUpdate Update(
@@ -74,6 +74,30 @@ TEST(WorkspaceArtifactDocumentService, FolderDocumentWinsOverWorkspaceFileForOnl
 	EXPECT_TRUE(fallback.document->root.contains(L"settings"));
 	EXPECT_TRUE(fallback.document->root.contains(L"unrelated"));
 	EXPECT_NE(std::string::npos, fallback.document->rawJsonc.find("retain this whole"));
+
+	EXPECT_EQ(2U, service.Snapshot().acceptedDocuments);
+	const auto remove = [&](std::uint64_t revision) {
+		return service.Remove({ EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentSource::Folder,
+			folder, folderTasks, 1, revision });
+	};
+	ASSERT_EQ(EWorkspaceArtifactDocumentStatus::Cleared, remove(2).status);
+	ASSERT_EQ(EWorkspaceArtifactDocumentStatus::Cleared, remove(3).status);
+	EXPECT_EQ(1U, service.Snapshot().acceptedDocuments);
+	EXPECT_EQ(EWorkspaceArtifactDocumentStatus::StaleRevision, service.Apply(Update(
+		EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentSource::Folder,
+		folderTasks, 1, 3, R"({"tasks":[]})", folder)).status);
+	const auto restored = service.Tasks(folder);
+	ASSERT_TRUE(restored.document);
+	EXPECT_EQ(workspace.ToString(), restored.document->resource.ToString());
+	ASSERT_TRUE(service.Apply(Update(EWorkspaceArtifactDocumentKind::Tasks,
+		EWorkspaceArtifactDocumentSource::Folder, folderTasks, 1, 4, R"({"tasks":[]})", folder)).Succeeded());
+	EXPECT_EQ(2U, service.Snapshot().acceptedDocuments);
+	ASSERT_TRUE(service.BeginGeneration(2).Succeeded());
+	EXPECT_EQ(0U, service.Snapshot().acceptedDocuments);
+	// Both fallback selections pin the same previously accepted revision.
+	ASSERT_EQ(fallback.document, restored.document);
+	EXPECT_EQ(1U, restored.document->generation);
+	EXPECT_TRUE(restored.document->root.contains(L"settings"));
 }
 
 TEST(WorkspaceArtifactDocumentService, TasksBatchCopiesOrderedFolderSelectionsAndServiceStateAtomically)
@@ -228,16 +252,65 @@ TEST(WorkspaceArtifactDocumentService, RejectsDocumentLimitWithTypedTerminalStat
 		R"json({ "version": "2.0.0", "tasks": [] })json", overflowFolder)).status);
 }
 
+TEST(WorkspaceArtifactDocumentService, DisconnectDuringDeliveryReleasesOnlyFutureBatches)
+{
+	CWorkspaceArtifactDocumentService::Observation first;
+	int deliveries = 0;
+	{
+		CWorkspaceArtifactDocumentService service;
+		const auto workspace = ParseUri(L"file:///C:/Work/demo.code-workspace");
+		// A target can call back into the service and fail while the
+		// notification batch is being copied. Other targets must still run.
+		struct ThrowOnCopy final {
+			ThrowOnCopy(CWorkspaceArtifactDocumentService& owner, int& count)
+				: service(owner), copies(count) {}
+			ThrowOnCopy(ThrowOnCopy&&) noexcept = default;
+			ThrowOnCopy(const ThrowOnCopy& other) : service(other.service), copies(other.copies)
+			{
+				EXPECT_EQ(1U, service.Snapshot().acceptedDocuments);
+				++copies;
+				throw EWorkspaceArtifactDocumentStatus::InvalidSource;
+			}
+			void operator()(const workbench::workspace::WorkspaceArtifactDocumentServiceSnapshot&) const
+			{
+				ADD_FAILURE() << "a failed listener copy cannot be delivered";
+			}
+			CWorkspaceArtifactDocumentService& service;
+			int& copies;
+		};
+		int copies = 0;
+		auto failing = service.Observe(ThrowOnCopy(service, copies));
+		ASSERT_TRUE(failing);
+		CWorkspaceArtifactDocumentService::Observation second;
+		first = service.Observe([&](const auto&) { second.reset(); });
+		second = service.Observe([&](const auto&) { ++deliveries; });
+		ASSERT_TRUE(first);
+		ASSERT_TRUE(second);
+		for (std::uint64_t revision : { 1U, 2U }) {
+			ASSERT_TRUE(service.Apply(Update(EWorkspaceArtifactDocumentKind::Tasks,
+				EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 13, revision,
+				R"json({ "tasks": { "version": "2.0.0", "tasks": [] } })json")).Succeeded());
+			EXPECT_EQ(1, deliveries);
+			EXPECT_EQ(static_cast<int>(revision), copies);
+		}
+	}
+	first.reset();
+	EXPECT_EQ(1, deliveries);
+}
+
 TEST(WorkspaceArtifactDocumentService, StopClearsSubscribersAndRejectsLaterDelivery)
 {
 	CWorkspaceArtifactDocumentService service;
 	const auto workspace = ParseUri(L"file:///C:/Work/demo.code-workspace");
 	int deliveries = 0;
-	ASSERT_TRUE(service.Subscribe([&deliveries](const auto&) { ++deliveries; }));
+	auto observation = service.Observe([&deliveries](const auto&) { ++deliveries; });
+	ASSERT_TRUE(observation);
 	EXPECT_TRUE(service.Apply(Update(EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentSource::WorkspaceFile,
 		workspace, 13, 1, R"json({ "tasks": { "version": "2.0.0", "tasks": [] } })json")).Succeeded());
 	EXPECT_EQ(1, deliveries);
 	EXPECT_TRUE(service.Stop().Succeeded());
+	EXPECT_FALSE(service.Observe([](const auto&) {}));
+	observation.reset();
 	EXPECT_EQ(EWorkspaceArtifactDocumentStatus::Stopped, service.Apply(Update(
 		EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 13, 2,
 		R"json({ "tasks": { "version": "2.0.0", "tasks": [{ "label": "later" }] } })json")).status);

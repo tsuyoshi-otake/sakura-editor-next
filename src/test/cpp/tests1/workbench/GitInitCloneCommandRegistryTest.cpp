@@ -37,10 +37,7 @@ namespace {
 //! A local context without a repository still lets these two commands run.
 WorkbenchContextKeySnapshot WorkbenchReadyWithNoRepositoryContext()
 {
-	WorkbenchContextKeySnapshot context;
-	context.values.emplace("workbenchReady", true);
-	context.values.emplace("gitOpenRepositoryCount", std::int64_t{ 0 });
-	return context;
+	return { .values = { { "workbenchReady", true }, { "gitOpenRepositoryCount", std::int64_t{ 0 } } } };
 }
 
 WorkbenchContextKeySnapshot NotReadyContext()

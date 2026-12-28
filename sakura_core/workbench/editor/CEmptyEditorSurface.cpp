@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/editor/CEmptyEditorSurface.h"
 
@@ -95,18 +96,20 @@ CEmptyEditorSurface::~CEmptyEditorSurface()
 	Destroy();
 }
 
-bool CEmptyEditorSurface::Create(HWND parent, HINSTANCE instance)
+bool CEmptyEditorSurface::Create(cxx::WindowMessage::Handle parent, HINSTANCE instance)
 {
 	if (m_destroyed || m_window != nullptr || parent == nullptr || instance == nullptr || !EnsureWindowClass(instance)) return false;
-	m_window = ::CreateWindowExW(0, kEmptyEditorSurfaceClass, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
+	// WM_NCCREATE binds the instance. A synchronous destroy during creation must
+	// not put a stale handle back into the surface.
+	const auto created = ::CreateWindowExW(0, kEmptyEditorSurfaceClass, L"", WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
 		0, 0, 0, 0, parent, nullptr, instance, this);
-	if (m_window == nullptr) return false;
+	if (created == nullptr || m_window != created) return false;
 	m_instance = instance;
 	UpdateClientLayout(static_cast<unsigned int>(::GetDpiForWindow(m_window)));
 	return true;
 }
 
-bool CEmptyEditorSurface::Create(HWND parent, HINSTANCE instance, CommandCallback onCommand)
+bool CEmptyEditorSurface::Create(cxx::WindowMessage::Handle parent, HINSTANCE instance, CommandCallback onCommand)
 {
 	m_onCommand = std::move(onCommand);
 	return Create(parent, instance);
@@ -186,13 +189,16 @@ bool CEmptyEditorSurface::PreTranslateMessage(MSG& message) noexcept
 	return message.message == WM_CHAR && (message.wParam == VK_SPACE || message.wParam == VK_RETURN);
 }
 
-LRESULT CALLBACK CEmptyEditorSurface::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CEmptyEditorSurface::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* surface = static_cast<CEmptyEditorSurface*>(create->lpCreateParams);
-		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(surface));
-		if (surface != nullptr) surface->m_window = window;
+		auto* surface = create ? static_cast<CEmptyEditorSurface*>(create->lpCreateParams) : nullptr;
+		if (!surface || surface->m_destroyed || surface->m_window) return FALSE;
+		::SetLastError(ERROR_SUCCESS);
+		if (!::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(surface))
+			&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
+		surface->m_window = window;
 	}
 	auto* surface = reinterpret_cast<CEmptyEditorSurface*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if (surface == nullptr) return ::DefWindowProcW(window, message, wParam, lParam);
@@ -207,11 +213,12 @@ LRESULT CALLBACK CEmptyEditorSurface::WindowProc(HWND window, UINT message, WPAR
 	return surface->HandleMessage(message, wParam, lParam);
 }
 
-LRESULT CEmptyEditorSurface::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CEmptyEditorSurface::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_GETOBJECT:
-		if (lParam == static_cast<LPARAM>(UiaRootObjectId) || lParam == static_cast<LPARAM>(OBJID_CLIENT)) {
+		if (lParam == cxx::WindowMessage::ToLong(UiaRootObjectId)
+			|| lParam == cxx::WindowMessage::ToLong(OBJID_CLIENT)) {
 			return accessibility::HandleGetObject(*this, wParam, lParam);
 		}
 		break;
@@ -347,7 +354,7 @@ void CEmptyEditorSurface::Paint() noexcept
 		if (memory != nullptr) ::DeleteDC(memory);
 	};
 
-	const HBRUSH canvas = ::CreateSolidBrush(m_palette.canvas.ToColorRef());
+	const HBRUSH canvas = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::Canvas).ToColorRef());
 	::FillRect(surface, &client, canvas);
 	::DeleteObject(canvas);
 	if (width <= 0 || height <= 0) {
@@ -378,14 +385,14 @@ void CEmptyEditorSurface::PaintContent(HDC target) noexcept
 		if (action.bounds.Width() <= 0 || action.bounds.Height() <= 0) continue;
 		RECT bounds{ action.bounds.left, action.bounds.top, action.bounds.right, action.bounds.bottom };
 		if (action.pressed || action.hovered) {
-			const HBRUSH background = ::CreateSolidBrush((action.pressed ? m_palette.accent : m_palette.raised).ToColorRef());
+			const HBRUSH background = ::CreateSolidBrush((action.pressed ? m_palette.Color(theme::ColorRole::Accent) : m_palette.Color(theme::ColorRole::Raised)).ToColorRef());
 			::FillRect(target, &bounds, background);
 			::DeleteObject(background);
 		}
 		// VS Code colors the whole watermark definition list, both the label and its keybinding,
 		// with descriptionForeground. Only the pressed row inverts onto the accent fill.
-		const auto textColor = action.pressed ? m_palette.highlightText
-			: (action.enabled ? m_palette.descriptionText : m_palette.disabledText);
+		const auto textColor = action.pressed ? m_palette.Color(theme::ColorRole::HighlightText)
+			: (action.enabled ? m_palette.Color(theme::ColorRole::DescriptionText) : m_palette.Color(theme::ColorRole::DisabledText));
 		::SetTextColor(target, textColor.ToColorRef());
 		const int padding = ScaleDip(8, m_model.GetDpi());
 		RECT label{ bounds.left + padding, bounds.top, std::max(bounds.left + padding, bounds.right - padding), bounds.bottom };
@@ -396,7 +403,7 @@ void CEmptyEditorSurface::PaintContent(HDC target) noexcept
 			RECT focus = bounds;
 			const int inset = ScaleDip(kFocusInsetDip, m_model.GetDpi());
 			::InflateRect(&focus, -inset, -inset);
-			const HBRUSH focusBrush = ::CreateSolidBrush(m_palette.accent.ToColorRef());
+			const HBRUSH focusBrush = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::Accent).ToColorRef());
 			::FrameRect(target, &focus, focusBrush);
 			::DeleteObject(focusBrush);
 		}
@@ -412,15 +419,12 @@ void CEmptyEditorSurface::Invalidate() const noexcept
 bool CEmptyEditorSurface::InvokeRequest(std::optional<EmptyEditorSurfaceAction> action) noexcept
 {
 	if (!action || !m_onCommand) return false;
-	try {
+	return platform::foundation::CallbackBoundary::Try([&] {
 		m_onCommand(EmptyEditorSurfaceModel::CommandId(*action));
-		return true;
-	} catch (...) {
-		return false;
-	}
+	});
 }
 
-bool CEmptyEditorSurface::HandleNavigationKey(WPARAM key) noexcept
+bool CEmptyEditorSurface::HandleNavigationKey(cxx::WindowMessage::Word key) noexcept
 {
 	std::optional<EmptyEditorSurfaceAction> invoked;
 	bool focusChanged = false;

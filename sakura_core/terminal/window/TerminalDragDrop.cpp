@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "terminal/window/TerminalDragDrop.h"
+#include "terminal/presentation/TerminalDragDrop.h"
 
 #include <cstdlib>
 

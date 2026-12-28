@@ -6,6 +6,7 @@
 
 #include "pch.h"
 
+#include <iterator>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -19,6 +20,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -44,6 +46,32 @@ namespace {
 
 using namespace utf8_codec_corpus;
 namespace rust_candidate = document_codec::rust_candidate;
+
+static_assert(!std::is_default_constructible_v<rust_candidate::Utf8DecodeResult>);
+static_assert(!std::is_default_constructible_v<rust_candidate::Utf8EncodeResult>);
+
+TEST(DocumentCodecOutput, Utf8FailuresHaveNoPayloadAndOnlySuccessfulEncodesReportLoss)
+{
+	const rust_candidate::Utf8DecodeResult empty(std::wstring{});
+	ASSERT_TRUE(empty);
+	EXPECT_TRUE(empty.units->empty());
+	EXPECT_EQ(SakuraDocumentCodecStatus::Ok, empty.status);
+	const rust_candidate::Utf8EncodeResult replaced("?", true);
+	ASSERT_TRUE(replaced);
+	EXPECT_EQ("?", *replaced.bytes);
+	EXPECT_TRUE(replaced.lossy);
+	EXPECT_EQ(SakuraDocumentCodecStatus::Ok, replaced.status);
+	for (const auto status : { SakuraDocumentCodecStatus::InvalidArgument, SakuraDocumentCodecStatus::InvalidCapacity,
+			SakuraDocumentCodecStatus::InternalError, SakuraDocumentCodecStatus::Unsupported }) {
+		const rust_candidate::Utf8DecodeResult decode(status);
+		const rust_candidate::Utf8EncodeResult encode(status);
+		EXPECT_FALSE(decode);
+		EXPECT_FALSE(encode);
+		EXPECT_FALSE(encode.lossy);
+		EXPECT_EQ(status, decode.status);
+		EXPECT_EQ(status, encode.status);
+	}
+}
 
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 
@@ -107,9 +135,9 @@ struct DecodeSide {
 	static std::vector<Input> SampleInput() { return { 0x41, 0xE3, 0x81, 0x82 }; }
 	static std::vector<Output> SampleOutput() { return { 0x0041, 0x3042 }; }
 
-	static std::uint64_t& Length(Request& request) noexcept { return request.length_bytes; }
-	static std::uint64_t& Capacity(Buffer& buffer) noexcept { return buffer.capacity_units; }
-	static Output*& Array(Buffer& buffer) noexcept { return buffer.units; }
+	static void SetLength(Request& request, std::uint64_t value) noexcept { request.length_bytes = value; }
+	static void SetCapacity(Buffer& buffer, std::uint64_t value) noexcept { buffer.capacity_units = value; }
+	static void SetArray(Buffer& buffer, Output* value) noexcept { buffer.units = value; }
 
 	static CodecStatus Measure(const Request* request, ResultV1* output) noexcept
 	{
@@ -127,9 +155,8 @@ struct DecodeSide {
 	{
 		const auto decoded = loops.Decode(std::string_view(reinterpret_cast<const char*>(region), regionBytes), Mode::Utf8);
 		output.clear();
-		for (const wchar_t unit : decoded.units) {
-			output.push_back(static_cast<Output>(unit));
-		}
+		std::ranges::transform(decoded.units, std::back_inserter(output),
+			[](wchar_t unit) { return static_cast<Output>(unit); });
 		lossy = false;
 	}
 };
@@ -146,9 +173,9 @@ struct EncodeSide {
 	static std::vector<Input> SampleInput() { return { 0x0041, 0x3042 }; }
 	static std::vector<Output> SampleOutput() { return { 0x41, 0xE3, 0x81, 0x82 }; }
 
-	static std::uint64_t& Length(Request& request) noexcept { return request.length_units; }
-	static std::uint64_t& Capacity(Buffer& buffer) noexcept { return buffer.capacity_bytes; }
-	static Output*& Array(Buffer& buffer) noexcept { return buffer.bytes; }
+	static void SetLength(Request& request, std::uint64_t value) noexcept { request.length_units = value; }
+	static void SetCapacity(Buffer& buffer, std::uint64_t value) noexcept { buffer.capacity_bytes = value; }
+	static void SetArray(Buffer& buffer, Output* value) noexcept { buffer.bytes = value; }
 
 	static CodecStatus Measure(const Request* request, ResultV1* output) noexcept
 	{
@@ -167,9 +194,8 @@ struct EncodeSide {
 		std::memcpy(units.data(), region, units.size() * sizeof(wchar_t));
 		const auto encoded = loops.Encode(units, Mode::Utf8);
 		output.clear();
-		for (const char byte : encoded.bytes) {
-			output.push_back(static_cast<Output>(byte));
-		}
+		std::ranges::transform(encoded.bytes, std::back_inserter(output),
+			[](char byte) { return static_cast<Output>(byte); });
 		lossy = encoded.lossy;
 	}
 };
@@ -181,7 +207,7 @@ typename Side::Request RequestOver(const void* data, std::uint64_t length, std::
 	request.struct_size = sizeof(request);
 	request.abi_version = SAKURA_DOCUMENT_CODEC_ABI_VERSION_V1;
 	request.data = static_cast<const typename Side::Input*>(data);
-	Side::Length(request) = length;
+	Side::SetLength(request, length);
 	request.variant = variant;
 	return request;
 }
@@ -192,8 +218,8 @@ typename Side::Buffer BufferFor(typename Side::Output* array, std::uint64_t capa
 	typename Side::Buffer buffer{};
 	buffer.struct_size = sizeof(buffer);
 	buffer.abi_version = SAKURA_DOCUMENT_CODEC_ABI_VERSION_V1;
-	Side::Array(buffer) = array;
-	Side::Capacity(buffer) = capacity;
+	Side::SetArray(buffer, array);
+	Side::SetCapacity(buffer, capacity);
 	return buffer;
 }
 
@@ -320,13 +346,13 @@ class RawCandidate {
 public:
 	struct Decoded {
 		const std::wstring_view units;
-		const bool ok;
+		const bool ok{};
 	};
 
 	struct Encoded {
 		const std::string_view bytes;
-		const bool lossy;
-		const bool ok;
+		const bool lossy{};
+		const bool ok{};
 	};
 
 	Decoded Decode(std::string_view input, Mode mode)
@@ -399,7 +425,7 @@ class Differential {
 public:
 	struct Encoded {
 		const std::string_view bytes;
-		const bool lossy;
+		const bool lossy{};
 	};
 
 	std::wstring_view Decode(std::string_view input, Mode mode)
@@ -589,12 +615,11 @@ void AppendRandomUnits(std::wstring& units, Lcg& random)
 const codec_golden_corpus::Summary* RecordedSummary(
 	std::string_view codec, std::string_view direction, std::string_view group)
 {
-	for (const auto& row : codec_golden_corpus::kExpectedRows) {
-		if (row.codec == codec && row.direction == direction && row.group == group) {
-			return &row.summary;
-		}
-	}
-	return nullptr;
+	const auto& rows = codec_golden_corpus::kExpectedRows;
+	const auto match = std::ranges::find_if(rows, [codec, direction, group](const auto& row) {
+		return row.codec == codec && row.direction == direction && row.group == group;
+	});
+	return match == rows.end() ? nullptr : &match->summary;
 }
 
 void ExpectSummary(const char* who, const codec_golden_corpus::Summary& actual, const codec_golden_corpus::Summary& expected)
@@ -650,9 +675,9 @@ SummaryPair EncodeSummaries(Mode mode, const Inputs& inputs)
 // ---- ABI rules, run for both directions -----------------------------------------------------------------------------
 
 struct RequestHeader {
-	const std::uint32_t size;
-	const std::uint32_t version;
-	const std::uint32_t reserved0;
+	const std::uint32_t size{};
+	const std::uint32_t version{};
+	const std::uint32_t reserved0{};
 	const std::array<std::uint64_t, 2> reserved;
 };
 
@@ -664,8 +689,8 @@ struct ResultHeader {
 };
 
 struct BufferHeader {
-	const std::uint32_t size;
-	const std::uint32_t version;
+	const std::uint32_t size{};
+	const std::uint32_t version{};
 	const std::array<std::uint64_t, 2> reserved;
 };
 
@@ -754,7 +779,7 @@ void VariantsAndLengthBound()
 	phantom.data = reinterpret_cast<const typename Side::Input*>(std::uintptr_t{ 2 });
 	for (const std::uint64_t length : { kMaxInput + 1, std::uint64_t{ 1 } << 32, std::uint64_t{ 1 } << 63, kAll }) {
 		SCOPED_TRACE(testing::Message() << "length " << length);
-		Side::Length(phantom) = length;
+		Side::SetLength(phantom, length);
 		ExpectBothRejected<Side>(phantom, CodecStatus::InvalidArgument);
 	}
 }
@@ -832,7 +857,7 @@ void BadPointers()
 	for (const auto address : badArrays) {
 		SCOPED_TRACE(testing::Message() << "array address " << address);
 		ExpectWriteFailure<Side>(valid, 4, [address](typename Side::Buffer& buffer, auto&) {
-			Side::Array(buffer) = reinterpret_cast<Output*>(address);
+			Side::SetArray(buffer, reinterpret_cast<Output*>(address));
 		}, CodecStatus::InvalidArgument);
 	}
 }
@@ -862,7 +887,7 @@ void CapacityRules()
 		ExpectWriteFailure<Side>(request, capacity, [](auto&, auto&) {}, CodecStatus::InvalidCapacity);
 	}
 	ExpectWriteFailure<Side>(request, 0, [](typename Side::Buffer& buffer, auto&) {
-		Side::Array(buffer) = nullptr;
+		Side::SetArray(buffer, nullptr);
 	}, CodecStatus::InvalidCapacity);
 	ExpectSuccess<Side>(request, sample, false);
 
@@ -873,13 +898,13 @@ void CapacityRules()
 	for (const std::uint64_t capacity : { kAll, largest / outputSize + 1, (std::uint64_t{ 1 } << 63) + 1 }) {
 		SCOPED_TRACE(testing::Message() << "capacity " << capacity);
 		ExpectWriteFailure<Side>(request, 2, [capacity](typename Side::Buffer& buffer, auto&) {
-			Side::Capacity(buffer) = capacity;
-			Side::Array(buffer) = nullptr;
+			Side::SetCapacity(buffer, capacity);
+			Side::SetArray(buffer, nullptr);
 		}, CodecStatus::InvalidCapacity);
 	}
 	// A byte count that fits the address range but cannot start at a real address is a range failure.
 	ExpectWriteFailure<Side>(request, 4, [largest, outputSize](typename Side::Buffer& buffer, auto&) {
-		Side::Capacity(buffer) = largest / outputSize;
+		Side::SetCapacity(buffer, largest / outputSize);
 	}, CodecStatus::InvalidArgument);
 }
 
@@ -891,8 +916,8 @@ void FirstInvalidCheckDecides()
 	const auto input = Side::SampleInput();
 	const auto valid = RequestOver<Side>(input.data(), input.size());
 	const auto overflow = [](typename Side::Buffer& buffer) {
-		Side::Capacity(buffer) = kAll;
-		Side::Array(buffer) = nullptr;
+		Side::SetCapacity(buffer, kAll);
+		Side::SetArray(buffer, nullptr);
 	};
 
 	// The result header comes first.
@@ -905,7 +930,7 @@ void FirstInvalidCheckDecides()
 	auto badVariant = valid;
 	badVariant.variant = 5;
 	auto badLength = valid;
-	Side::Length(badLength) = kAll;
+	Side::SetLength(badLength, kAll);
 	auto badReserved = valid;
 	badReserved.reserved0 = 1;
 	for (const auto* bad : { &badVariant, &badLength, &badReserved }) {
@@ -926,7 +951,7 @@ void FirstInvalidCheckDecides()
 	// The ranges and overlaps come before the capacity refusal, and an empty array ignores its address.
 	ExpectWriteFailure<Side>(nullInput, 0, [](auto&, auto&) {}, CodecStatus::InvalidArgument);
 	ExpectWriteFailure<Side>(valid, 0, [](typename Side::Buffer& buffer, auto&) {
-		Side::Array(buffer) = reinterpret_cast<Output*>(std::uintptr_t{ 1 });
+		Side::SetArray(buffer, reinterpret_cast<Output*>(std::uintptr_t{ 1 }));
 	}, CodecStatus::InvalidCapacity);
 }
 
@@ -994,6 +1019,9 @@ struct Placed {
 	const CodecStatus status;
 	const std::vector<unsigned char> before;
 	const std::vector<unsigned char> after;
+
+	Placed(CodecStatus outcome, std::vector<unsigned char>&& original, std::vector<unsigned char>&& observed) noexcept
+		: status(outcome), before(std::move(original)), after(std::move(observed)) {}
 };
 
 // Runs one call over objects placed in a fresh arena whose input holds the letters A, B, ... repeating and whose other
@@ -1102,7 +1130,7 @@ void OverlapRules()
 	// refused.
 	const auto noInput = [](auto& request) {
 		request.data = nullptr;
-		Side::Length(request) = 0;
+		Side::SetLength(request, 0);
 	};
 	const Placement overTheResult = kApart.WithOutput(0).WithRequest(8);
 	CheckPlaced<Side>(overTheResult, false, true, [&noInput](auto& request, auto&) { noInput(request); });
@@ -1111,8 +1139,8 @@ void OverlapRules()
 	const Placement bufferOverTheResult = kApart.WithOutput(0).WithBuffer(8).WithRequest(64);
 	CheckPlaced<Side>(bufferOverTheResult, true, true, [&noInput](auto& request, auto& buffer) {
 		noInput(request);
-		Side::Array(buffer) = nullptr;
-		Side::Capacity(buffer) = 0;
+		Side::SetArray(buffer, nullptr);
+		Side::SetCapacity(buffer, 0);
 	});
 
 	// The array is written, so it may share bytes with nothing else.
@@ -1129,7 +1157,7 @@ void OverlapRules()
 	}
 
 	// An overlap is refused before a short capacity is, so the status stays InvalidArgument.
-	CheckPlaced<Side>(kApart.WithOutput(kApart.array), true, true, [](auto&, auto& buffer) { Side::Capacity(buffer) = 1; });
+	CheckPlaced<Side>(kApart.WithOutput(kApart.array), true, true, [](auto&, auto& buffer) { Side::SetCapacity(buffer, 1); });
 }
 
 // ---- Guard pages ----------------------------------------------------------------------------------------------------
@@ -1189,7 +1217,7 @@ public:
 			env::ShareDataTestSuite::SetUpShareData();
 		}
 		if (env::ShareDataTestSuite::pcShareData && env::ShareDataTestSuite::pcShareData->GetDllShareDataPtr()) {
-			m_policy = &env::ShareDataTestSuite::pcShareData->GetDllShareDataPtr()->m_Common.m_sEdit.m_bEnableExtEol;
+			m_policy = &env::ShareDataTestSuite::pcShareData->GetDllShareDataPtr()->EditCommonSettings().m_sEdit.m_bEnableExtEol;
 			m_originalPolicy = *m_policy;
 			*m_policy = false;
 		}
@@ -1263,6 +1291,9 @@ private:
 struct LineSegment {
 	const std::string_view bytes;
 	const EEolType eol;
+
+	constexpr LineSegment(std::string_view input, EEolType ending) noexcept
+		: bytes(input), eol(ending) {}
 };
 
 // The lines of a document as CFileLoad splits them without the extended EOLs: each segment keeps its end-of-line bytes,
@@ -1318,6 +1349,9 @@ std::string BuildDocument(const std::vector<DecodeCase>& rows, Mode mode)
 struct LoadedLine {
 	const std::wstring units;
 	const EEolType eol;
+
+	LoadedLine(std::wstring&& text, EEolType ending) noexcept
+		: units(std::move(text)), eol(ending) {}
 };
 
 // Reads a document through CFileLoad::ReadLine, the caller of the decode in production, with the code type of the mode.
@@ -1724,18 +1758,16 @@ TEST(Utf8CodecRustCandidate, InputsAndOutputArraysEndingAtAGuardPageAreNeverOver
 		const auto reference = production.Decode(testCase.input, mode);
 		ASSERT_TRUE(reference.contained);
 		std::vector<std::uint16_t> expected;
-		for (const wchar_t unit : reference.units) {
-			expected.push_back(static_cast<std::uint16_t>(unit));
-		}
+		std::ranges::transform(reference.units, std::back_inserter(expected),
+			[](wchar_t unit) { return static_cast<std::uint16_t>(unit); });
 		ConvertAtThePageEnds<DecodeSide>(inputRegion, arrayRegion, testCase.input, testCase.input.size(), mode, expected, false);
 	});
 	const size_t encoded = ForEachApplicable(corpus.encode, [&](const EncodeCase& testCase, Mode mode) {
 		const auto reference = production.Encode(testCase.input, mode);
 		ASSERT_TRUE(reference.contained);
 		std::vector<std::uint8_t> expected;
-		for (const char byte : reference.bytes) {
-			expected.push_back(static_cast<std::uint8_t>(byte));
-		}
+		std::ranges::transform(reference.bytes, std::back_inserter(expected),
+			[](char byte) { return static_cast<std::uint8_t>(byte); });
 		const std::string_view unitBytes(
 			reinterpret_cast<const char*>(testCase.input.data()), testCase.input.size() * sizeof(wchar_t));
 		ConvertAtThePageEnds<EncodeSide>(inputRegion, arrayRegion, unitBytes, testCase.input.size(), mode, expected, reference.lossy);

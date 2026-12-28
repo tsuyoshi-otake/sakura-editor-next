@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <string_view>
 
 namespace config {
@@ -39,12 +40,20 @@ enum class EConfigurationFileSourceControllerStatus : std::uint8_t {
 //! File-backed document result. Diagnostics are stable categories/messages only:
 //! they never echo a resource URI or local filesystem path.
 struct ConfigurationFileSourceControllerResult final {
-	EConfigurationFileSourceControllerStatus status = EConfigurationFileSourceControllerStatus::ReadFailed;
-	std::optional<platform::filesystem::EFileResultStatus> fileStatus;
-	std::optional<JsoncConfigurationDiagnostic> jsoncDiagnostic;
-	EConfigurationOutcome configurationOutcome = EConfigurationOutcome::Unsupported;
-	bool resourceWasMissing = false;
-	std::string diagnostic;
+	ConfigurationFileSourceControllerResult() = default;
+	ConfigurationFileSourceControllerResult(EConfigurationFileSourceControllerStatus outcome,
+		std::optional<platform::filesystem::EFileResultStatus> file, std::string diagnostic,
+		std::optional<JsoncConfigurationDiagnostic> jsonc = std::nullopt,
+		EConfigurationOutcome configuration = EConfigurationOutcome::Unsupported, bool missing = false) noexcept
+		: status(outcome), fileStatus(file), configurationOutcome(configuration), resourceWasMissing(missing),
+		  m_jsoncDiagnostic(std::move(jsonc)), m_diagnostic(std::move(diagnostic)) {}
+
+	const EConfigurationFileSourceControllerStatus status = EConfigurationFileSourceControllerStatus::ReadFailed;
+	const std::optional<platform::filesystem::EFileResultStatus> fileStatus;
+	const EConfigurationOutcome configurationOutcome = EConfigurationOutcome::Unsupported;
+	const bool resourceWasMissing = false;
+	[[nodiscard]] const std::optional<JsoncConfigurationDiagnostic>& JsoncDiagnostic() const noexcept { return m_jsoncDiagnostic; }
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -52,6 +61,10 @@ struct ConfigurationFileSourceControllerResult final {
 			|| status == EConfigurationFileSourceControllerStatus::NoChange
 			|| status == EConfigurationFileSourceControllerStatus::Replayed;
 	}
+
+private:
+	std::optional<JsoncConfigurationDiagnostic> m_jsoncDiagnostic;
+	std::string m_diagnostic;
 };
 
 //! Synchronous, bounded bridge from a single URI resource to one semantic
@@ -85,12 +98,12 @@ public:
 
 private:
 	struct TrackedDocument final {
-		ConfigurationSource source;
-		std::wstring resourceIdentity;
+		const ConfigurationSource source;
+		const std::wstring resourceIdentity;
 		JsoncConfigurationSourceRevisions revisions {};
 	};
 
-	[[nodiscard]] std::optional<std::string> NextOperationId();
+	[[nodiscard]] static std::optional<std::string> NextOperationId();
 	[[nodiscard]] ConfigurationFileSourceControllerResult ApplyDocument(
 		TrackedDocument& tracked,
 		std::string_view utf8,

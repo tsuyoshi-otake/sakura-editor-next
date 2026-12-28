@@ -95,7 +95,7 @@ try {
 	// state. The snapshot travels back whatever its terminal was: judging what
 	// it proves belongs to the authority, not to this source.
 	const auto result = created ? service->Start() : service->Refresh();
-	return result.snapshot;
+	return result.Snapshot();
 } catch (const std::exception&) {
 	return std::nullopt;
 }
@@ -557,11 +557,11 @@ void CControlSenpComposition::Refresh(const std::wstring& profileId)
 	}
 	const auto registry = m_profileRegistry ? m_profileRegistry->Snapshot()
 		: profiles::ControlUserDataProfileRegistryResult{};
-	if (!registry.snapshot) {
+	if (!registry.Snapshot()) {
 		Discard(profileId);
 		return;
 	}
-	const auto profileHome = ResolveProfileHome(profileId, *registry.snapshot);
+	const auto profileHome = ResolveProfileHome(profileId, *registry.Snapshot());
 	if (!profileHome) {
 		// The profile no longer resolves against control-owned state at all, so
 		// its connection is withdrawn together with its permissions.
@@ -593,24 +593,21 @@ std::optional<std::wstring> CControlSenpComposition::ResolveProfileHome(const st
 	const profiles::UserDataProfileRegistrySnapshot& registry) const
 {
 	profiles::UserDataProfileBootstrapRequest request{
-		.controlAuthority = { m_options.ControlAuthorityId(), m_options.ControlAuthorityGeneration() },
-		.controlProfileRoot = m_options.ControlProfileRoot(),
-		.resourceRootMode = profiles::UserDataProfileResourceRootMode::ProfileIdNamespace,
+		{ m_options.ControlAuthorityId(), m_options.ControlAuthorityGeneration() },
+		m_options.ControlProfileRoot(), profiles::UserDataProfileResolveRequest{ profileId },
 	};
-	request.selection.explicitProfileId = profileId;
 	auto resolved = profiles::ResolveUserDataProfileBootstrap(request, registry);
 	if (resolved.Resolved()
-		&& resolved.snapshot->SelectedProfile().kind == profiles::UserDataProfileKind::Default) {
+		&& resolved.Snapshot()->SelectedProfile().Kind() == profiles::UserDataProfileKind::Default) {
 		// The editor derives the default profile's resources through the same
 		// legacy bridge. Resolving it differently here would read the packages of
 		// a directory no editor ever loads extensions from.
-		request.resourceRootMode = profiles::UserDataProfileResourceRootMode::LegacyControlRootForDefault;
-		resolved = profiles::ResolveUserDataProfileBootstrap(request, registry);
+		resolved = profiles::ResolveUserDataProfileBootstrap(std::move(request).ForLegacyDefault(), registry);
 	}
-	if (!resolved.Resolved() || resolved.snapshot->SelectedProfileId() != profileId) return std::nullopt;
-	const auto profileHome = resolved.snapshot->Resources().ProfileHome().ToWindowsPath();
-	if (!profileHome.value || !::platform::IsAbsoluteWindowsPath(*profileHome.value)) return std::nullopt;
-	return *profileHome.value;
+	if (!resolved.Resolved() || resolved.Snapshot()->SelectedProfileId() != profileId) return std::nullopt;
+	const auto profileHome = resolved.Snapshot()->Resources().ProfileHome().ToWindowsPath();
+	if (!profileHome.Value() || !::platform::IsAbsoluteWindowsPath(*profileHome.Value())) return std::nullopt;
+	return *profileHome.Value();
 }
 
 void CControlSenpComposition::RefreshRepository(const std::wstring& profileId)
@@ -624,8 +621,8 @@ void CControlSenpComposition::RefreshRepository(const std::wstring& profileId)
 		m_profiles->PublishRepository(profileId, std::nullopt);
 		return;
 	}
-	config::WorkspaceContextSnapshot workspace;
-	workspace.folders.reserve(declared->Folders().size());
+	std::vector<config::WorkspaceFolderDescriptor> folders;
+	folders.reserve(declared->Folders().size());
 	for (const auto& folder : declared->Folders()) {
 		// The wire carries URI text, so an unparseable folder is a declaration
 		// the control side cannot act on. It takes the whole workspace with it:
@@ -639,17 +636,17 @@ void CControlSenpComposition::RefreshRepository(const std::wstring& profileId)
 		// The declaration named the folder and nothing else. Everything below
 		// this line is read from the folder itself, so the editor's claim is
 		// verified against the real remotes rather than trusted.
-		workspace.folders.push_back(config::WorkspaceFolderDescriptor{ std::move(*uri.value), {} });
+		folders.emplace_back(std::move(uri).TakeValue(), std::wstring{});
 	}
-	workspace.generation = declared->Generation();
-	workspace.revision = declared->Revision();
-	workspace.kind = workspace.folders.size() == 1 ? config::EWorkspaceKind::Folder
-		: config::EWorkspaceKind::Workspace;
+	const auto kind = folders.size() == 1 ? config::EWorkspaceKind::Folder : config::EWorkspaceKind::Workspace;
+	const config::WorkspaceContextSnapshot workspace{
+		static_cast<std::uint64_t>(declared->Generation()), static_cast<std::uint64_t>(declared->Revision()),
+		kind, std::nullopt, std::move(folders), {} };
 	const auto captured = m_repositories.Capture(workspace, m_stop);
 	// A stop observed mid-refresh publishes nothing: the profile keeps whatever
 	// it had rather than a repository derived from a cancelled inspect.
 	if (m_stop && ::WaitForSingleObject(m_stop, 0) == WAIT_OBJECT_0) return;
-	const auto selection = m_repositories.Select(captured, workspace.generation, workspace.revision);
+	const auto selection = m_repositories.Select(captured, workspace.Generation(), workspace.Revision());
 	// Anything other than one unambiguous GitHub remote publishes nothing, so
 	// the executor answers Unavailable instead of guessing an owner or repository.
 	m_profiles->PublishRepository(profileId,

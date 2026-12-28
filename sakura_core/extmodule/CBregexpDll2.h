@@ -34,12 +34,12 @@ using BREGEXP_W = BREGEXP;
 class CBregexpDll2 : public CDllImp{
 public:
 	CBregexpDll2();
-	virtual ~CBregexpDll2();
+	~CBregexpDll2() override;
 
 protected:
 	// CDllImpインターフェース
-	virtual LPCWSTR GetDllNameImp(int nIndex); // Jul. 5, 2001 genta インターフェース変更に伴う引数追加
-	virtual bool InitDllImp();
+	LPCWSTR GetDllNameImp(int nIndex) override; // Jul. 5, 2001 genta インターフェース変更に伴う引数追加
+	bool InitDllImp() override;
 
 protected:
 	// DLL関数の型
@@ -88,18 +88,18 @@ public:
 	}
 
 	// 関数があるかどうか
-	bool ExistBMatchEx() const{ return m_BMatchEx!=nullptr; }
-	bool ExistBSubstEx() const{ return m_BSubstEx!=nullptr; }
+	bool ExistBMatchEx() const { return IsAvailable() && m_BMatchEx != nullptr; }
+	bool ExistBSubstEx() const { return IsAvailable() && m_BSubstEx != nullptr; }
 
 private:
 	//DLL内関数ポインタ
-	BREGEXP_BMatchW2         m_BMatch;
-	BREGEXP_BSubstW2         m_BSubst;
-	BREGEXP_BTransW2         m_BTrans;
-	BREGEXP_BSplitW2         m_BSplit;
-	BREGEXP_BRegfreeW2       m_BRegfree;
-	BREGEXP_BRegexpVersionW2 m_BRegexpVersion;
-	BREGEXP_BMatchExW2       m_BMatchEx;
-	BREGEXP_BSubstExW2       m_BSubstEx;
+	BREGEXP_BMatchW2         m_BMatch = nullptr;
+	BREGEXP_BSubstW2         m_BSubst = nullptr;
+	BREGEXP_BTransW2         m_BTrans = nullptr;
+	BREGEXP_BSplitW2         m_BSplit = nullptr;
+	BREGEXP_BRegfreeW2       m_BRegfree = nullptr;
+	BREGEXP_BRegexpVersionW2 m_BRegexpVersion = nullptr;
+	BREGEXP_BMatchExW2       m_BMatchEx = nullptr;
+	BREGEXP_BSubstExW2       m_BSubstEx = nullptr;
 };
 #endif /* SAKURA_CBREGEXPDLL2_033C910A_6B78_47CB_9993_675C48A2AB64_H_ */

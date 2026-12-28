@@ -18,66 +18,19 @@
 #define SAKURA_CMACRO_E1ABA5D8_7ACF_417B_A668_A7AD9714118A_H_
 #pragma once
 
-#include <Windows.h>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+#include "cxx/WindowMessage.hpp"
 #include <ObjIdl.h>  // VARIANT等
+#include <oleauto.h>
 #include "func/Funccode.h"
 
 class CTextOutputStream;
 class CEditView;
 
-enum EMacroParamType{
-	EMacroParamTypeNull,
-	EMacroParamTypeInt,
-	EMacroParamTypeStr,
-};
-struct CMacroParam{
-	WCHAR*			m_pData;
-	CMacroParam*	m_pNext;
-	int				m_nDataLen;
-	EMacroParamType m_eType;
-
-	CMacroParam():m_pData(nullptr), m_pNext(nullptr), m_nDataLen(0), m_eType(EMacroParamTypeNull){}
-	CMacroParam( const CMacroParam& obj ){
-		if( obj.m_pData ){
-			m_pData = new WCHAR[obj.m_nDataLen + 1];
-		}else{
-			m_pData = nullptr;
-		}
-		m_pNext = nullptr;
-		m_nDataLen = obj.m_nDataLen;
-		m_eType = obj.m_eType;
-	}
-	CMacroParam& operator = (const CMacroParam&) = delete;
-	CMacroParam(CMacroParam&&) noexcept = delete;
-	CMacroParam& operator = (CMacroParam&&) noexcept = delete;
-	~CMacroParam(){
-		Clear();
-	}
-	void Clear(){
-		delete[] m_pData;
-		m_pData = nullptr;
-		m_nDataLen = 0;
-		m_eType = EMacroParamTypeNull;
-	}
-	void SetStringParam( const WCHAR* szParam, int nLength = -1 );
-	void SetIntParam( const int nParam );
-};
-
-/*! @brief キーボードマクロの1コマンド
-
-	引数をリスト構造にして、いくつでも持てるようにしてみました。
-	スタックにするのが通例なのかもしれません（よくわかりません）。
-	
-	今後、制御構造が入っても困らないようにしようと思ったのですが、挫折しました。
-	
-	さて、このクラスは次のような前提で動作している。
-
-	@li 引数のリストを、m_pParamTopからのリスト構造で保持。
-	@li 引数を新たに追加するには、AddParam()を使用する。
-	  AddParamにどんな値が渡されてもよいように準備するコト。
-	  渡された値が数値なのか、文字列へのポインタなのかは、m_nFuncID（機能 ID）によって、このクラス内で判別し、よろしくやること。
-	@li 引数は、CMacro内部ではすべて文字列で保持すること（数値97は、"97"として保持）（いまのところ）
-*/
+//! キーボードマクロの1コマンド。引数は記録時にコピーし、保存時に文字列だけを引用する。
 class CMacro
 {
 	using Me = CMacro;
@@ -86,41 +39,59 @@ public:
 	/*
 	||  Constructors
 	*/
-	CMacro( EFunctionCode nFuncID );	//	機能IDを指定して初期化
+	explicit CMacro( EFunctionCode nFuncID );	//	機能IDを指定して初期化
 	CMacro(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
-	CMacro(Me&&) noexcept = delete;
-	Me& operator = (Me&&) noexcept = delete;
-	~CMacro();
-	void ClearMacroParam();
-
-	void SetNext(CMacro* pNext){ m_pNext = pNext; }
-	CMacro* GetNext(){ return m_pNext; }
+	CMacro(Me&&) noexcept = default;
+	Me& operator = (Me&&) noexcept = default;
 	// 2007.07.20 genta : flags追加
 	bool Exec( CEditView* pcEditView, int flags ) const; //2007.09.30 kobake const追加
 	void Save( HINSTANCE hInstance, CTextOutputStream& out ) const; //2007.09.30 kobake const追加
 	
-	void AddLParam( const LPARAM* lParam, const CEditView* pcEditView  );	//@@@ 2002.2.2 YAZAKI pcEditViewも渡す
+	void AddLParam( const cxx::WindowMessage::Long* lParam, const CEditView* pcEditView  );	//@@@ 2002.2.2 YAZAKI pcEditViewも渡す
 	void AddStringParam( const WCHAR* szParam, int nLength = -1 );
-	void AddIntParam( const LPARAM nParam );
-	int GetParamCount() const;
+	void AddIntParam( const cxx::WindowMessage::Long nParam );
 
+	// 省略可能な引数にも固定の参照位置がある。未指定の位置は nullptr と長さ 0。
+	static constexpr int MaxArguments = 8;
 	static bool HandleCommand( CEditView *View, EFunctionCode ID, const WCHAR* Argument[], const int ArgLengths[], const int ArgSize );
+	// PPA と Python からの変換結果。COM が要求する連続配置を保ち、
+	// 引数の変換途中に失敗したときも BSTR を含む全要素を解放する。
+	class FunctionArguments final {
+	public:
+		FunctionArguments() noexcept
+		{
+			for (auto& value : m_values) ::VariantInit(&value);
+		}
+		~FunctionArguments()
+		{
+			for (auto& value : m_values) ::VariantClear(&value);
+		}
+		FunctionArguments(const FunctionArguments&) = delete;
+		FunctionArguments& operator=(const FunctionArguments&) = delete;
+		[[nodiscard]] std::span<VARIANT> Values() noexcept { return m_values; }
+	private:
+		VARIANT m_values[MaxArguments];
+	};
+
 	static bool HandleFunction( CEditView *View, EFunctionCode ID, VARIANT *Arguments, const int ArgSize, VARIANT &Result);
 	//2009.10.29 syat HandleCommandとHandleFunctionの引数を少しそろえた
 
-	/*
-	||  Attributes & Operations
-	*/
-protected:
-	static WCHAR* GetParamAt(CMacroParam*, int);
+private:
+	class Parameter {
+	public:
+		explicit Parameter(std::wstring value) : m_text(std::move(value)), m_quoted(true) {}
+		explicit Parameter(int value) : m_text(std::to_wstring(value)), m_quoted(false) {}
 
-	/*
-	||  実装ヘルパ関数
-	*/
-	EFunctionCode	m_nFuncID;		//	機能ID
-	CMacroParam*	m_pParamTop;	//	パラメータ
-	CMacroParam*	m_pParamBot;
-	CMacro*			m_pNext;		//	次のマクロへのポインタ
+		const std::wstring& Text() const noexcept { return m_text; }
+		bool Quoted() const noexcept { return m_quoted; }
+
+	private:
+		std::wstring m_text;
+		bool m_quoted;
+	};
+
+	EFunctionCode m_nFuncID;
+	std::vector<Parameter> m_params;
 };
 #endif /* SAKURA_CMACRO_E1ABA5D8_7ACF_417B_A668_A7AD9714118A_H_ */

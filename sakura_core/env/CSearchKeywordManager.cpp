@@ -20,15 +20,15 @@
 #include "recent/CRecentExcludeFile.h"
 #include "recent/CRecentExcludeFolder.h"
 
+// 履歴の借用は AppendItem の式の終了時に解放する。検索・置換は
+// 重複などで件数が変わらなくても操作ごとにシーケンスを更新する。
 /*!	m_aSearchKeysにpszSearchKeyを追加する。
 	YAZAKI
 */
 void CSearchKeywordManager::AddToSearchKeyArr( const wchar_t* pszSearchKey )
 {
-	CRecentSearch	cRecentSearchKey;
-	cRecentSearchKey.AppendItem( pszSearchKey );
-	cRecentSearchKey.Terminate();
-	GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence++;
+	(void)CRecentSearch{}.AppendItem(pszSearchKey);
+	++m_pShareData->EditCommonSettings().m_sSearch.m_nSearchKeySequence;
 }
 
 /*!	m_aReplaceKeysにpszReplaceKeyを追加する
@@ -36,12 +36,8 @@ void CSearchKeywordManager::AddToSearchKeyArr( const wchar_t* pszSearchKey )
 */
 void CSearchKeywordManager::AddToReplaceKeyArr( const wchar_t* pszReplaceKey )
 {
-	CRecentReplace	cRecentReplaceKey;
-	cRecentReplaceKey.AppendItem( pszReplaceKey );
-	cRecentReplaceKey.Terminate();
-	GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence++;
-
-	return;
+	(void)CRecentReplace{}.AppendItem(pszReplaceKey);
+	++m_pShareData->EditCommonSettings().m_sSearch.m_nReplaceKeySequence;
 }
 
 /*!	m_aGrepFilesにpszGrepFileを追加する
@@ -49,9 +45,7 @@ void CSearchKeywordManager::AddToReplaceKeyArr( const wchar_t* pszReplaceKey )
 */
 void CSearchKeywordManager::AddToGrepFileArr( const WCHAR* pszGrepFile )
 {
-	CRecentGrepFile	cRecentGrepFile;
-	cRecentGrepFile.AppendItem( pszGrepFile );
-	cRecentGrepFile.Terminate();
+	(void)CRecentGrepFile{}.AppendItem(pszGrepFile);
 }
 
 /*!	m_aGrepFolders にpszGrepFolder を追加する
@@ -59,25 +53,19 @@ void CSearchKeywordManager::AddToGrepFileArr( const WCHAR* pszGrepFile )
 */
 void CSearchKeywordManager::AddToGrepFolderArr( const WCHAR* pszGrepFolder )
 {
-	CRecentGrepFolder	cRecentGrepFolder;
-	cRecentGrepFolder.AppendItem( pszGrepFolder );
-	cRecentGrepFolder.Terminate();
+	(void)CRecentGrepFolder{}.AppendItem(pszGrepFolder);
 }
 
 /*!	m_aExcludeFilesにpszExcludeFileを追加する
 */
 void CSearchKeywordManager::AddToExcludeFileArr(const WCHAR* pszExcludeFile)
 {
-	CRecentExcludeFile	cRecentExcludeFile;
-	cRecentExcludeFile.AppendItem(pszExcludeFile);
-	cRecentExcludeFile.Terminate();
+	(void)CRecentExcludeFile{}.AppendItem(pszExcludeFile);
 }
 
 /*!	m_aExcludeFolders.size()にpszExcludeFolderを追加する
 */
 void CSearchKeywordManager::AddToExcludeFolderArr(const WCHAR* pszExcludeFolder)
 {
-	CRecentExcludeFolder	cRecentExcludeFolder;
-	cRecentExcludeFolder.AppendItem(pszExcludeFolder);
-	cRecentExcludeFolder.Terminate();
+	(void)CRecentExcludeFolder{}.AppendItem(pszExcludeFolder);
 }

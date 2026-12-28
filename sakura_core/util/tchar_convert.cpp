@@ -9,6 +9,8 @@
 #include "mem/CRecycledBuffer.h"
 #include "charset/charcode.h"
 
+#include <array>
+#include <bit>
 #include <cstdlib>
 
 static CRecycledBuffer        g_bufSmall;
@@ -30,7 +32,7 @@ int CountAsMultiByte(UINT codePage, std::wstring_view source, BOOL& bUsedDefault
 		0,
 		std::data(source),
 		int(std::size(source)),
-		LPSTR(nullptr),
+		nullptr,
 		0,
 		nullptr,
 		&bUsedDefaultChar
@@ -71,7 +73,7 @@ int CountAsWideChar(UINT codePage, std::string_view source) {
 		MB_ERR_INVALID_CHARS,
 		std::data(source),
 		int(std::size(source)),
-		LPWSTR(nullptr),
+		nullptr,
 		0
 	);
 }
@@ -208,6 +210,25 @@ const ACHAR* to_achar(std::wstring_view source)
 
 namespace cxx {
 
+namespace {
+
+UINT ThreadAnsiCodePage() noexcept
+{
+	wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
+	const auto lcid = MAKELCID(::GetThreadUILanguage(), SORT_DEFAULT);
+	if (!::LCIDToLocaleName(lcid, locale, LOCALE_NAME_MAX_LENGTH, 0)) return CP_SJIS;
+
+	// LOCALE_RETURN_NUMBER writes a DWORD but measures capacity in wchar_t.
+	constexpr int units = sizeof(DWORD) / sizeof(wchar_t);
+	alignas(DWORD) std::array<wchar_t, units> number{};
+	if (::GetLocaleInfoEx(locale, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, number.data(), units) != units) {
+		return CP_SJIS;
+	}
+	return std::bit_cast<DWORD>(number);
+}
+
+} // namespace
+
 /*!
  * ワイド文字列をナロー文字列に変換します。
  *
@@ -219,17 +240,7 @@ std::string to_string(std::wstring_view source, _In_opt_ UINT codePage) {
 		return "";
 	}
 
-	if (CP_ACP == codePage) {
-		const auto langId = ::GetThreadUILanguage();
-		const auto lcid = MAKELCID(langId, SORT_DEFAULT);
-
-		std::wstring localeName{ LOCALE_NAME_MAX_LENGTH, L'\0' };
-		LCIDToLocaleName(lcid, std::data(localeName), LOCALE_NAME_MAX_LENGTH, 0);
-
-		if (2 != ::GetLocaleInfoEx(localeName.c_str(), LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, LPWSTR(&codePage), 2)) {
-			codePage = CP_SJIS;
-		}
-	}
+	if (codePage == CP_ACP) codePage = ThreadAnsiCodePage();
 
 	// 変換エラーを受け取るフラグ
 	BOOL bUsedDefaultChar = FALSE;
@@ -264,17 +275,7 @@ std::wstring to_wstring(std::string_view source, _In_opt_ UINT codePage) {
 		return L"";
 	}
 
-	if (CP_ACP == codePage) {
-		const auto langId = ::GetThreadUILanguage();
-		const auto lcid = MAKELCID(langId, SORT_DEFAULT);
-
-		std::wstring localeName{ LOCALE_NAME_MAX_LENGTH, L'\0' };
-		LCIDToLocaleName(lcid, std::data(localeName), LOCALE_NAME_MAX_LENGTH, 0);
-
-		if (2 != ::GetLocaleInfoEx(localeName.c_str(), LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, LPWSTR(&codePage), 2)) {
-			codePage = CP_SJIS;
-		}
-	}
+	if (codePage == CP_ACP) codePage = ThreadAnsiCodePage();
 
 	// 変換に必要な出力バッファサイズを求める
 	const auto required = cxx::CountAsWideChar(codePage, source);

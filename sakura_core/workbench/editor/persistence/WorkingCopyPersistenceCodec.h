@@ -10,9 +10,11 @@
 
 #include "workbench/editor/persistence/WorkingCopyPersistenceTypes.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace workbench::editor::persistence {
 
@@ -27,41 +29,81 @@ enum class EWorkingCopyPersistenceCodecStatus : std::uint8_t {
 };
 
 struct WorkingCopyBackupEncodeResult final {
-	EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::InvalidRecord;
-	std::string payload;
-	std::string diagnostic;
+	WorkingCopyBackupEncodeResult() = default;
+	WorkingCopyBackupEncodeResult(EWorkingCopyPersistenceCodecStatus outcome,
+		std::string value, std::string detail) noexcept
+		: status(outcome), m_payload(std::move(value)), m_diagnostic(std::move(detail)) {}
+
+	const EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::InvalidRecord;
+	[[nodiscard]] const std::string& Payload() const & noexcept { return m_payload; }
+	[[nodiscard]] std::string Payload() && noexcept { return std::move(m_payload); }
+	[[nodiscard]] const std::string& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::string Diagnostic() && noexcept { return std::move(m_diagnostic); }
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EWorkingCopyPersistenceCodecStatus::Succeeded; }
+
+private:
+	std::string m_payload;
+	std::string m_diagnostic;
 };
 
 struct WorkingCopyBackupDecodeResult final {
-	EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::CorruptPayload;
-	std::optional<WorkingCopyBackup> backup;
-	std::string diagnostic;
+	WorkingCopyBackupDecodeResult() = default;
+	WorkingCopyBackupDecodeResult(EWorkingCopyPersistenceCodecStatus outcome,
+		std::shared_ptr<const WorkingCopyBackup> value, std::string detail) noexcept
+		: status(outcome), backup(std::move(value)), m_diagnostic(std::move(detail)) {}
+
+	const EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::CorruptPayload;
+	const std::shared_ptr<const WorkingCopyBackup> backup;
+	[[nodiscard]] const std::string& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::string Diagnostic() && noexcept { return std::move(m_diagnostic); }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EWorkingCopyPersistenceCodecStatus::Succeeded && backup.has_value();
+		return status == EWorkingCopyPersistenceCodecStatus::Succeeded && backup != nullptr;
 	}
+
+private:
+	std::string m_diagnostic;
 };
 
 struct EditorSessionManifestEncodeResult final {
-	EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::InvalidRecord;
-	std::string payload;
-	std::string diagnostic;
+	EditorSessionManifestEncodeResult() = default;
+	EditorSessionManifestEncodeResult(EWorkingCopyPersistenceCodecStatus outcome,
+		std::string value, std::string detail) noexcept
+		: status(outcome), m_payload(std::move(value)), m_diagnostic(std::move(detail)) {}
+
+	const EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::InvalidRecord;
+	[[nodiscard]] const std::string& Payload() const & noexcept { return m_payload; }
+	[[nodiscard]] std::string Payload() && noexcept { return std::move(m_payload); }
+	[[nodiscard]] const std::string& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::string Diagnostic() && noexcept { return std::move(m_diagnostic); }
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EWorkingCopyPersistenceCodecStatus::Succeeded; }
+
+private:
+	std::string m_payload;
+	std::string m_diagnostic;
 };
 
 struct EditorSessionManifestDecodeResult final {
-	EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::CorruptPayload;
-	std::optional<EditorSessionManifest> manifest;
-	std::string diagnostic;
+	EditorSessionManifestDecodeResult() = default;
+	EditorSessionManifestDecodeResult(EWorkingCopyPersistenceCodecStatus outcome,
+		std::shared_ptr<const EditorSessionManifest> value, std::string detail) noexcept
+		: status(outcome), manifest(std::move(value)), m_diagnostic(std::move(detail)) {}
+
+	const EWorkingCopyPersistenceCodecStatus status = EWorkingCopyPersistenceCodecStatus::CorruptPayload;
+	const std::shared_ptr<const EditorSessionManifest> manifest;
+	[[nodiscard]] const std::string& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::string Diagnostic() && noexcept { return std::move(m_diagnostic); }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EWorkingCopyPersistenceCodecStatus::Succeeded && manifest.has_value();
+		return status == EWorkingCopyPersistenceCodecStatus::Succeeded && manifest != nullptr;
 	}
+
+private:
+	std::string m_diagnostic;
 };
 
 /*! 
@@ -74,7 +116,6 @@ struct EditorSessionManifestDecodeResult final {
 */
 class CWorkingCopyPersistenceCodec final {
 public:
-	inline static constexpr std::string_view kTextInputTypeId = "workbench.editor.text";
 
 	//! Deterministic non-cryptographic FNV-1a 64 checksum, serialized as 16 lower-case hex digits.
 	[[nodiscard]] static std::string ComputeContentChecksum(std::string_view content) noexcept;

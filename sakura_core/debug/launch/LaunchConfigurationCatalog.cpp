@@ -12,7 +12,7 @@
 #include <sakura/uri/UriIdentity.h>
 
 #include <algorithm>
-#include <set>
+#include <unordered_set>
 #include <utility>
 
 namespace debug::launch {
@@ -56,17 +56,17 @@ bool IsBoundedObject(const JsoncValue::Object& object, std::size_t depth, std::s
 
 bool IsBoundedValue(const JsoncValue& value, std::size_t depth, std::size_t& nodes) noexcept
 {
+	if (const auto* object = std::get_if<JsoncValue::Object>(&value.Value())) {
+		return IsBoundedObject(*object, depth, nodes);
+	}
 	if (depth > platform::serialization::CJsoncDocument::kMaximumDepth || ++nodes > platform::serialization::CJsoncDocument::kMaximumNodes) return false;
 	if (const auto* string = std::get_if<std::wstring>(&value.Value())) {
 		return string->size() <= platform::serialization::CJsoncDocument::kMaximumStringLength;
 	}
 	if (const auto* array = std::get_if<JsoncValue::Array>(&value.Value())) {
-		for (const auto& member : *array) if (!IsBoundedValue(member, depth + 1U, nodes)) return false;
-	} else if (const auto* object = std::get_if<JsoncValue::Object>(&value.Value())) {
-		for (const auto& [key, member] : *object) {
-			if (key.size() > platform::serialization::CJsoncDocument::kMaximumObjectKeyLength
-				|| !IsBoundedValue(member, depth + 1U, nodes)) return false;
-		}
+		return std::all_of(array->begin(), array->end(), [depth, &nodes](const JsoncValue& member) {
+			return IsBoundedValue(member, depth + 1U, nodes);
+		});
 	}
 	return true;
 }
@@ -94,12 +94,16 @@ LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::BuildCatalog(
 	if (!IsValidResource(document.resource)) return Failure(ELaunchConfigurationCatalogStatus::InvalidResource, "launch document resource is invalid");
 	if (!IsBoundedObject(document.artifact)) return Failure(ELaunchConfigurationCatalogStatus::InvalidSchema, "launch document exceeds the JSONC bounds");
 
+	// These keys borrow the input JSON only during validation. The accepted
+	// entries own their strings and opaque fields independently of the source.
+	std::unordered_set<std::wstring_view> configurationNames;
 	const auto configurations = document.artifact.find(L"configurations");
 	if (configurations != document.artifact.end()) {
 		const auto* entries = std::get_if<JsoncValue::Array>(&configurations->second.Value());
 		if (!entries) return Failure(ELaunchConfigurationCatalogStatus::ConfigurationsMustBeArray, "launch configurations must be an array");
 		if (entries->size() > LaunchConfigurationCatalogLimits::kMaximumConfigurations) return Failure(ELaunchConfigurationCatalogStatus::MaximumConfigurationsExceeded, "launch configuration limit exceeded");
-		std::set<std::wstring, std::less<>> names;
+		catalog.m_configurations.reserve(entries->size());
+		configurationNames.reserve(entries->size());
 		for (const auto& entry : *entries) {
 			const auto* object = std::get_if<JsoncValue::Object>(&entry.Value());
 			if (!object) return Failure(ELaunchConfigurationCatalogStatus::InvalidConfiguration, "launch configuration must be an object");
@@ -107,8 +111,8 @@ LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::BuildCatalog(
 			const auto* type = RequiredIdentifier(*object, L"type");
 			const auto* request = RequiredIdentifier(*object, L"request");
 			if (!name || !type || !request) return Failure(ELaunchConfigurationCatalogStatus::InvalidConfiguration, "launch configuration requires bounded name, type, and request strings");
-			if (!names.emplace(*name).second) return Failure(ELaunchConfigurationCatalogStatus::DuplicateName, "duplicate launch configuration name");
-			catalog.configurations.push_back({ *name, *type, *request, *object });
+			if (!configurationNames.emplace(*name).second) return Failure(ELaunchConfigurationCatalogStatus::DuplicateName, "duplicate launch configuration name");
+			catalog.m_configurations.emplace_back(*name, *type, *request, *object);
 		}
 	}
 
@@ -117,12 +121,9 @@ LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::BuildCatalog(
 		const auto* compoundEntries = std::get_if<JsoncValue::Array>(&compounds->second.Value());
 		if (!compoundEntries) return Failure(ELaunchConfigurationCatalogStatus::CompoundsMustBeArray, "launch compounds must be an array");
 		if (compoundEntries->size() > LaunchConfigurationCatalogLimits::kMaximumCompounds) return Failure(ELaunchConfigurationCatalogStatus::MaximumCompoundsExceeded, "launch compound limit exceeded");
-		std::set<std::wstring, std::less<>> catalogNames;
-		std::set<std::wstring, std::less<>> configurationNames;
-		for (const auto& configuration : catalog.configurations) {
-			catalogNames.emplace(configuration.name);
-			configurationNames.emplace(configuration.name);
-		}
+		catalog.m_compounds.reserve(compoundEntries->size());
+		std::unordered_set<std::wstring_view> compoundNames;
+		compoundNames.reserve(compoundEntries->size());
 		for (const auto& entry : *compoundEntries) {
 			const auto* object = std::get_if<JsoncValue::Object>(&entry.Value());
 			if (!object) return Failure(ELaunchConfigurationCatalogStatus::InvalidCompound, "launch compound must be an object");
@@ -132,9 +133,11 @@ LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::BuildCatalog(
 			const auto* referenceEntries = std::get_if<JsoncValue::Array>(&references->second.Value());
 			if (!referenceEntries) return Failure(ELaunchConfigurationCatalogStatus::InvalidCompound, "launch compound configurations must be an array");
 			if (referenceEntries->size() > LaunchConfigurationCatalogLimits::kMaximumCompoundReferences) return Failure(ELaunchConfigurationCatalogStatus::MaximumCompoundReferencesExceeded, "launch compound reference limit exceeded");
-			if (!catalogNames.emplace(*name).second) return Failure(ELaunchConfigurationCatalogStatus::DuplicateName, "duplicate launch configuration or compound name");
-			LaunchCompound compound { .name = *name, .raw = *object };
-			std::set<std::wstring, std::less<>> referencesSeen;
+			if (configurationNames.contains(*name) || !compoundNames.emplace(*name).second) return Failure(ELaunchConfigurationCatalogStatus::DuplicateName, "duplicate launch configuration or compound name");
+			std::vector<std::wstring> targets;
+			targets.reserve(referenceEntries->size());
+			std::unordered_set<std::wstring_view> referencesSeen;
+			referencesSeen.reserve(referenceEntries->size());
 			for (const auto& reference : *referenceEntries) {
 				const auto* target = std::get_if<std::wstring>(&reference.Value());
 				if (!target || !IsValidIdentifier(*target)) return Failure(ELaunchConfigurationCatalogStatus::InvalidCompound, "launch compound reference must be a bounded string");
@@ -142,13 +145,27 @@ LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::BuildCatalog(
 				if (!configurationNames.contains(*target)) {
 					return Failure(ELaunchConfigurationCatalogStatus::UnknownCompoundReference, "launch compound references an unknown configuration");
 				}
-				compound.configurations.push_back(*target);
+				targets.push_back(*target);
 			}
-			catalog.compounds.push_back(std::move(compound));
+			catalog.m_compounds.emplace_back(*name, std::move(targets), *object);
 		}
 	}
 
 	return { ELaunchConfigurationCatalogStatus::Applied, "launch catalog applied" };
+}
+
+std::optional<LaunchConfigurationCatalogResult> CLaunchConfigurationCatalog::Publication::Rejection(
+	std::uint64_t proposedGeneration, std::uint64_t proposedRevision, bool clear) const
+{
+	if (snapshot.State() == ELaunchConfigurationCatalogState::Stopped)
+		return Failure(ELaunchConfigurationCatalogStatus::Stopped, "launch catalog is stopped");
+	if (proposedGeneration < generation)
+		return Failure(ELaunchConfigurationCatalogStatus::StaleGeneration,
+			clear ? "launch clear belongs to an older generation" : "launch document belongs to an older generation");
+	if (proposedGeneration == generation && proposedRevision <= revision)
+		return Failure(ELaunchConfigurationCatalogStatus::StaleRevision,
+			clear ? "launch clear revision is not newer" : "launch document revision is not newer");
+	return std::nullopt;
 }
 
 LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::Apply(
@@ -156,75 +173,70 @@ LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::Apply(
 {
 	if (!snapshot.document) return Failure(ELaunchConfigurationCatalogStatus::InvalidSnapshot, "launch document snapshot is empty; clear must be explicit");
 	const auto& document = *snapshot.document;
-	{
-		std::lock_guard lock(m_mutex);
-		if (m_state == ELaunchConfigurationCatalogState::Stopped) return Failure(ELaunchConfigurationCatalogStatus::Stopped, "launch catalog is stopped");
-		if (document.generation < m_generation) return Failure(ELaunchConfigurationCatalogStatus::StaleGeneration, "launch document belongs to an older generation");
-		if (document.generation == m_generation && document.revision <= m_revision) return Failure(ELaunchConfigurationCatalogStatus::StaleRevision, "launch document revision is not newer");
-	}
+	const auto check = [&](const Publication& current) {
+		return current.Rejection(document.generation, document.revision, false);
+	};
+	if (auto rejected = m_publication.Read(check)) return std::move(*rejected);
 
-	LaunchConfigurationCatalog candidate { document.resource, document.generation, document.revision };
-	const auto result = BuildCatalog(document, candidate);
+	LaunchConfigurationCatalog candidate{ document.resource, document.generation, document.revision };
+	auto result = BuildCatalog(document, candidate);
 	if (!result.Succeeded()) return result;
-
-	std::lock_guard lock(m_mutex);
-	if (m_state == ELaunchConfigurationCatalogState::Stopped) return Failure(ELaunchConfigurationCatalogStatus::Stopped, "launch catalog is stopped");
-	if (document.generation < m_generation) return Failure(ELaunchConfigurationCatalogStatus::StaleGeneration, "launch document belongs to an older generation");
-	if (document.generation == m_generation && document.revision <= m_revision) return Failure(ELaunchConfigurationCatalogStatus::StaleRevision, "launch document revision is not newer");
-	m_generation = document.generation;
-	m_revision = document.revision;
-	m_catalog = std::move(candidate);
-	m_state = ELaunchConfigurationCatalogState::Ready;
-	return result;
+	LaunchConfigurationCatalogSnapshot next(std::make_shared<const LaunchConfigurationCatalog>(std::move(candidate)));
+	return m_publication.Write([&](Publication& current) {
+		if (auto rejected = check(current)) return std::move(*rejected);
+		std::swap(current.snapshot, next);
+		current.generation = document.generation;
+		current.revision = document.revision;
+		return std::move(result);
+	});
 }
 
 LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::Clear(std::uint64_t generation, std::uint64_t revision) noexcept
 {
 	if (generation == 0 || revision == 0) return Failure(ELaunchConfigurationCatalogStatus::InvalidDocument, "launch clear generation and revision are required");
-	std::lock_guard lock(m_mutex);
-	if (m_state == ELaunchConfigurationCatalogState::Stopped) return Failure(ELaunchConfigurationCatalogStatus::Stopped, "launch catalog is stopped");
-	if (generation < m_generation) return Failure(ELaunchConfigurationCatalogStatus::StaleGeneration, "launch clear belongs to an older generation");
-	if (generation == m_generation && revision <= m_revision) return Failure(ELaunchConfigurationCatalogStatus::StaleRevision, "launch clear revision is not newer");
-	m_generation = generation;
-	m_revision = revision;
-	m_catalog.reset();
-	m_state = ELaunchConfigurationCatalogState::Empty;
-	return { ELaunchConfigurationCatalogStatus::Cleared, "launch catalog cleared" };
+	LaunchConfigurationCatalogSnapshot empty;
+	return m_publication.Write([&](Publication& current) -> LaunchConfigurationCatalogResult {
+		if (auto rejected = current.Rejection(generation, revision, true)) return std::move(*rejected);
+		std::swap(current.snapshot, empty);
+		current.generation = generation;
+		current.revision = revision;
+		return { ELaunchConfigurationCatalogStatus::Cleared, "launch catalog cleared" };
+	});
 }
 
 LaunchConfigurationCatalogResult CLaunchConfigurationCatalog::Stop() noexcept
 {
-	std::lock_guard lock(m_mutex);
-	if (m_state == ELaunchConfigurationCatalogState::Stopped) return Failure(ELaunchConfigurationCatalogStatus::Stopped, "launch catalog is stopped");
-	m_catalog.reset();
-	m_state = ELaunchConfigurationCatalogState::Stopped;
-	return { ELaunchConfigurationCatalogStatus::Cleared, "launch catalog stopped" };
+	LaunchConfigurationCatalogSnapshot stopped;
+	stopped.m_stopped = true;
+	return m_publication.Write([&](Publication& current) -> LaunchConfigurationCatalogResult {
+		if (current.snapshot.State() == ELaunchConfigurationCatalogState::Stopped)
+			return Failure(ELaunchConfigurationCatalogStatus::Stopped, "launch catalog is stopped");
+		std::swap(current.snapshot, stopped);
+		return { ELaunchConfigurationCatalogStatus::Cleared, "launch catalog stopped" };
+	});
 }
 
 LaunchConfigurationCatalogSnapshot CLaunchConfigurationCatalog::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	return { m_state, m_catalog };
+	return m_publication.Read([](const Publication& current) { return current.snapshot; });
 }
 
 std::optional<LaunchConfiguration> CLaunchConfigurationCatalog::FindConfiguration(std::wstring_view name) const
 {
-	std::lock_guard lock(m_mutex);
-	if (!m_catalog) return std::nullopt;
-	const auto found = std::find_if(m_catalog->configurations.begin(), m_catalog->configurations.end(), [name](const LaunchConfiguration& configuration) {
-		return configuration.name == name;
-	});
-	return found == m_catalog->configurations.end() ? std::nullopt : std::optional<LaunchConfiguration>(*found);
+	const auto catalog = Snapshot().Catalog();
+	if (!catalog) return std::nullopt;
+	const auto& entries = catalog->Configurations();
+	const auto found = std::ranges::find(entries, name, &LaunchConfiguration::Name);
+	return found == entries.end() ? std::nullopt : std::optional(*found);
 }
 
 std::optional<LaunchCompound> CLaunchConfigurationCatalog::FindCompound(std::wstring_view name) const
 {
-	std::lock_guard lock(m_mutex);
-	if (!m_catalog) return std::nullopt;
-	const auto found = std::find_if(m_catalog->compounds.begin(), m_catalog->compounds.end(), [name](const LaunchCompound& compound) {
-		return compound.name == name;
-	});
-	return found == m_catalog->compounds.end() ? std::nullopt : std::optional<LaunchCompound>(*found);
+	const auto catalog = Snapshot().Catalog();
+	if (!catalog) return std::nullopt;
+	const auto& entries = catalog->Compounds();
+	const auto found = std::ranges::find(entries, name, &LaunchCompound::Name);
+	return found == entries.end() ? std::nullopt : std::optional(*found);
 }
 
 } // namespace debug::launch

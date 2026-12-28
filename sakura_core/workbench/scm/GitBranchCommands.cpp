@@ -7,16 +7,20 @@
 #include "StdAfx.h"
 #include "workbench/scm/GitBranchCommands.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/scm/GitFailureText.h"
 
 #include <algorithm>
 #include <atomic>
 #include <memory>
 #include <utility>
+#include <variant>
 
 namespace workbench::scm {
 
 namespace {
+
+using platform::foundation::CallbackBoundary;
 
 //! Upstream's input box strings, from `promptForBranchName`.
 constexpr std::wstring_view kBranchNamePrompt = L"Please provide a new branch name";
@@ -76,18 +80,15 @@ void Notify(const GitBranchCommandContext& context, std::wstring_view message)
 
 //! Reads every ref once. Both commands need the full listing: `git.checkout` to
 //! populate its Quick Pick, `git.branch` to reject a name that already exists.
-[[nodiscard]] bool ListRefs(
-	const GitBranchCommandContext& context, std::vector<GitRef>& refs, GitBranchCommandResult& failure)
+[[nodiscard]] std::variant<std::vector<GitRef>, GitBranchCommandResult> ListRefs(
+	const GitBranchCommandContext& context)
 {
 	const auto result = context.run(BuildForEachRefArguments());
-	if (!result.Succeeded() || result.exitCode != 0) {
-		failure = Failed(DescribeFailure(result, context));
-		return false;
+	if (!result.ExitedWithZero()) {
+		return Failed(DescribeFailure(result, context));
 	}
-	const std::string_view bytes(
-		reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size());
-	refs = ParseForEachRef(bytes);
-	return true;
+	const std::string_view bytes(result.OutputBytes());
+	return ParseForEachRef(bytes);
 }
 
 //! `git rev-parse HEAD`, for the description upstream's `HEADItem` shows. A
@@ -96,11 +97,10 @@ void Notify(const GitBranchCommandContext& context, std::wstring_view message)
 [[nodiscard]] std::wstring ReadHeadCommit(const GitBranchCommandContext& context)
 {
 	const auto result = context.run({ L"rev-parse", L"HEAD" });
-	if (!result.Succeeded() || result.exitCode != 0) {
+	if (!result.ExitedWithZero()) {
 		return {};
 	}
-	const std::string_view bytes(
-		reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size());
+	const std::string_view bytes(result.OutputBytes());
 	auto commit = DecodeGitOutput(bytes);
 	while (!commit.empty() && (commit.back() == L'\n' || commit.back() == L'\r')) {
 		commit.pop_back();
@@ -109,16 +109,23 @@ void Notify(const GitBranchCommandContext& context, std::wstring_view message)
 }
 
 //! Runs one git command whose only interesting outcome is success or a reason.
-[[nodiscard]] GitBranchCommandResult RunAndReport(
+[[nodiscard]] GitBranchCommandResult RunAction(
 	const GitBranchCommandContext& context, const std::vector<std::wstring>& arguments)
 {
 	const auto result = context.run(arguments);
-	if (!result.Succeeded() || result.exitCode != 0) {
-		auto message = DescribeFailure(result, context);
-		Notify(context, message);
-		return Failed(std::move(message));
+	if (!result.ExitedWithZero()) {
+		return Failed(DescribeFailure(result, context));
 	}
 	return Succeeded();
+}
+
+//! Synchronous callers observe a failure directly from the presenter. The
+//! non-modal flow also has a terminal observer, even if presenting the reason fails.
+[[nodiscard]] GitBranchCommandResult Report(
+	const GitBranchCommandContext& context, GitBranchCommandResult result)
+{
+	if (result.Status() == EGitBranchCommandStatus::Failed) Notify(context, result.Message());
+	return result;
 }
 
 //! Reproduces `CheckoutRemoteHeadItem.run`: a local branch that already tracks
@@ -128,15 +135,14 @@ void Notify(const GitBranchCommandContext& context, std::wstring_view message)
 	const GitBranchCommandContext& context, std::wstring_view refName)
 {
 	const auto tracking = context.run(BuildTrackingBranchArguments());
-	if (tracking.Succeeded() && tracking.exitCode == 0) {
-		const std::string_view bytes(
-			reinterpret_cast<const char*>(tracking.standardOutput.data()), tracking.standardOutput.size());
+	if (tracking.ExitedWithZero()) {
+		const std::string_view bytes(tracking.OutputBytes());
 		const auto branches = ParseTrackingBranches(bytes, refName);
 		if (!branches.empty()) {
-			return RunAndReport(context, BuildCheckoutArguments(branches.front(), false));
+			return RunAction(context, BuildCheckoutArguments(branches.front(), false));
 		}
 	}
-	return RunAndReport(context, BuildCheckoutTrackingArguments(refName));
+	return RunAction(context, BuildCheckoutTrackingArguments(refName));
 }
 
 //! Reproduces `promptForBranchName`'s loop. Upstream validates while the user
@@ -195,18 +201,18 @@ void Notify(const GitBranchCommandContext& context, std::wstring_view message)
 			return Cancelled();
 		}
 		const auto& item = items[*chosen];
-		if (item.kind == EGitCheckoutItemKind::Separator) {
+		if (item.Kind() == EGitCheckoutItemKind::Separator) {
 			return Cancelled();
 		}
-		if (!item.refName.empty()) {
-			target = item.refName;
+		if (!item.RefName().empty()) {
+			target = item.RefName();
 		}
 	}
 	std::wstring branchName;
 	if (!PromptForBranchName(context, refs, branchName)) {
 		return Cancelled();
 	}
-	return RunAndReport(context, BuildCreateBranchArguments(branchName, target));
+	return Report(context, RunAction(context, BuildCreateBranchArguments(branchName, target)));
 }
 
 //! Continuation form of the branch commands.  The synchronous presenters stay
@@ -215,118 +221,177 @@ void Notify(const GitBranchCommandContext& context, std::wstring_view message)
 //! loop after each user decision.
 class AsyncBranchFlow final : public std::enable_shared_from_this<AsyncBranchFlow> {
 public:
-	static void StartCheckout(const GitBranchCommandContext& context, bool detached,
-		GitBranchCommandCompletion completion)
+	enum class Command { Checkout, CheckoutDetached, Branch, BranchFrom };
+
+	static void Start(const GitBranchCommandContext& context, Command command,
+		GitBranchCommandCompletion completion) noexcept
 	{
-		auto flow = std::shared_ptr<AsyncBranchFlow>(
-			new AsyncBranchFlow(context, std::move(completion)));
-		flow->BeginCheckout(detached);
+		// Copying an injected presenter can fail. Keep the terminal observer
+		// outside the flow until construction (including the context copy) succeeds.
+		std::shared_ptr<AsyncBranchFlow> flow;
+		if (!CallbackBoundary::Try([&] { flow = std::make_shared<AsyncBranchFlow>(context); })) {
+			Deliver(std::move(completion), Failure(L"The branch command could not be started."));
+			return;
+		}
+		flow->m_completion = std::move(completion);
+		flow->Begin(command);
 	}
 
-	static void StartCreateBranch(const GitBranchCommandContext& context, bool from,
-		GitBranchCommandCompletion completion)
-	{
-		auto flow = std::shared_ptr<AsyncBranchFlow>(
-			new AsyncBranchFlow(context, std::move(completion)));
-		flow->BeginCreateBranch(from);
-	}
+	explicit AsyncBranchFlow(const GitBranchCommandContext& context) : m_context(context) {}
 
 private:
-	AsyncBranchFlow(const GitBranchCommandContext& context, GitBranchCommandCompletion completion)
-		: m_context(context), m_completion(std::move(completion))
+	//! The presenter and its answer compete for one handoff. Consuming it
+	//! releases the flow from any stale callback copies.
+	class Decision final {
+	public:
+		explicit Decision(std::shared_ptr<AsyncBranchFlow> owner) : m_owner(std::move(owner)) {}
+
+		[[nodiscard]] auto Take() noexcept { return m_owner.exchange(nullptr); }
+		[[nodiscard]] bool SearchFailed() const noexcept { return m_searchFailed.load(); }
+
+		static constexpr std::wstring_view kSearchFailure = L"The branch list could not be filtered.";
+
+		template<class Build>
+		[[nodiscard]] std::vector<GitCheckoutItem> Search(Build build) noexcept
+		{
+			const auto flow = m_owner.load();
+			if (!flow) return {};
+			return CallbackBoundary::Invoke([&] {
+				auto items = build(flow->m_context);
+				m_searchFailed = false;
+				return items;
+			}, [&]() noexcept {
+				// Search is non-terminal: completion would clear the host's active
+				// search callback. A later successful query can restore the list.
+				if (m_owner.load() && !m_searchFailed.exchange(true)) {
+					(void)CallbackBoundary::Try([&] { Notify(flow->m_context, kSearchFailure); });
+				}
+				return std::vector<GitCheckoutItem>{};
+			});
+		}
+
+	private:
+		std::atomic<std::shared_ptr<AsyncBranchFlow>> m_owner;
+		std::atomic_bool m_searchFailed{ false };
+	};
+	using Pending = std::shared_ptr<Decision>;
+
+	[[nodiscard]] static GitBranchCommandResult Failure(std::wstring_view reason) noexcept
 	{
+		// Even an allocation failure while describing the error is terminal.
+		return CallbackBoundary::Invoke([&] { return Failed(std::wstring(reason)); },
+			[]() noexcept { return GitBranchCommandResult{}; });
 	}
 
-	[[nodiscard]] bool HasPresenters() const noexcept
+	static void Deliver(GitBranchCommandCompletion completion, GitBranchCommandResult result) noexcept
 	{
-		return static_cast<bool>(m_context.run)
-			&& static_cast<bool>(m_context.quickPickAsync)
-			&& static_cast<bool>(m_context.inputBoxAsync);
+		// Delivery consumes the observer. A throwing observer cannot replay a
+		// completed mutation or unwind through the native input callback.
+		if (completion) (void)CallbackBoundary::Try([&] { completion(std::move(result)); });
 	}
 
 	void Complete(GitBranchCommandResult result) noexcept
 	{
-		if (m_completed.exchange(true)) return;
-		auto callback = std::move(m_completion);
-		if (!callback) return;
-		try {
-			callback(std::move(result));
-		}
-		catch (...) {
-			// The completion belongs to the composition root. A throwing terminal
-			// observer must not make a UI callback unwind into USER32.
-		}
+		Deliver(std::exchange(m_completion, {}), std::move(result));
 	}
 
-	void BeginCheckout(bool detached)
+	void CompleteGit(GitBranchCommandResult result) noexcept
 	{
-		if (!HasPresenters()) {
-			Complete(Failed(ResolveText(m_context, "GitCheckoutNoPresenter",
-				L"The checkout command has no presenter.")));
+		if (result.Status() == EGitBranchCommandStatus::Failed) {
+			// The result still carries Git's reason if the message surface failed.
+			(void)CallbackBoundary::Try([&] { Notify(m_context, result.Message()); });
+		}
+		Complete(std::move(result));
+	}
+
+	template<class Open>
+	void Present(std::wstring_view failure, Open open) noexcept
+	{
+		Pending pending;
+		const bool opened = CallbackBoundary::Try([&] {
+			pending = std::make_shared<Decision>(shared_from_this());
+			open(pending);
+		});
+		// A presenter may answer synchronously, opening the next input before
+		// throwing. Only a still-unanswered presentation can fail this command.
+		if (!opened && (!pending || pending->Take())) Complete(Failure(failure));
+	}
+
+	template<class Answer, class Action>
+	static void Resume(const Pending& pending, std::optional<Answer>& answer,
+		std::wstring_view failure, Action action) noexcept
+	{
+		const auto flow = pending->Take();
+		if (!flow) return;
+		if (!answer) {
+			flow->Complete(Cancelled());
 			return;
 		}
-		std::vector<GitRef> refs;
-		GitBranchCommandResult failure;
-		try {
-			if (!ListRefs(m_context, refs, failure)) {
-				Notify(m_context, failure.message);
-				Complete(std::move(failure));
+		if (pending->SearchFailed()) {
+			flow->Complete(Failure(Decision::kSearchFailure));
+			return;
+		}
+		if (!CallbackBoundary::Try([&] { action(*flow, *answer); })) flow->Complete(Failure(failure));
+	}
+
+	void Begin(Command command) noexcept
+	{
+		const bool checkout = command == Command::Checkout || command == Command::CheckoutDetached;
+		if (!m_context.run || !m_context.quickPickAsync || !m_context.inputBoxAsync) {
+			const auto reason = checkout ? L"The checkout command has no presenter."
+				: L"The branch command has no presenter.";
+			Complete(CallbackBoundary::Invoke([&] {
+				return Failed(ResolveText(m_context, checkout ? "GitCheckoutNoPresenter" : "GitBranchNoPresenter",
+					reason));
+			}, [&]() noexcept { return Failure(reason); }));
+			return;
+		}
+		if (!CallbackBoundary::Try([&] {
+			auto listing = ListRefs(m_context);
+			if (auto* failure = std::get_if<GitBranchCommandResult>(&listing)) {
+				CompleteGit(std::move(*failure));
 				return;
 			}
-		}
-		catch (...) {
-			Complete(Failed(L"The branch references could not be read."));
-			return;
-		}
-		BeginCheckoutPicker(std::make_shared<std::vector<GitRef>>(std::move(refs)), detached);
-	}
-
-	void BeginCheckoutPicker(const std::shared_ptr<const std::vector<GitRef>>& refs, bool detached)
-	{
-		if (m_completed) return;
-		const auto items = BuildCheckoutItems(*refs, detached, true, m_context.text);
-		const auto search = [refs, detached, text = m_context.text](std::wstring_view query) {
-			// The overlay owns fuzzy/text matching. Rebuild the rows with the
-			// query's empty/non-empty ordering so commands move below refs as soon
-			// as the user types, exactly as upstream's Quick Pick does.
-			return BuildCheckoutItems(*refs, detached, query.empty(), text);
-		};
-		const auto self = shared_from_this();
-		auto delivered = std::make_shared<std::atomic_bool>(false);
-		auto completion = [self, refs, detached, delivered](std::optional<GitCheckoutItem> selected) {
-			if (delivered->exchange(true)) return;
-			self->OnCheckoutPicked(refs, detached, selected);
-		};
-		try {
-			m_context.quickPickAsync(items, CheckoutPlaceholder(detached, m_context.text),
-				search, std::move(completion));
-		}
-		catch (...) {
-			Complete(Failed(L"The checkout Quick Pick could not be opened."));
+			m_refs = std::make_shared<const std::vector<GitRef>>(std::get<std::vector<GitRef>>(std::move(listing)));
+			if (checkout) BeginCheckoutPicker(command == Command::CheckoutDetached);
+			else BeginCreateBranchFromRefs(command == Command::BranchFrom);
+		})) {
+			Complete(Failure(L"The branch references could not be read."));
 		}
 	}
 
-	void OnCheckoutPicked(const std::shared_ptr<const std::vector<GitRef>>& refs,
-		bool detached, std::optional<GitCheckoutItem> selected)
+	void BeginCheckoutPicker(bool detached) noexcept
 	{
-		if (m_completed) return;
-		if (!selected) {
-			Complete(Cancelled());
-			return;
-		}
-		const auto& item = *selected;
-		switch (item.kind) {
+		Present(L"The checkout Quick Pick could not be opened.", [&](const Pending& pending) {
+			const auto items = BuildCheckoutItems(*m_refs, detached, true, m_context.text);
+			const auto search = [weak = std::weak_ptr(pending), refs = m_refs, detached](std::wstring_view query) {
+				// The overlay owns text matching. Only row ordering depends on the query.
+				const auto decision = weak.lock();
+				if (!decision) return std::vector<GitCheckoutItem>{};
+				return decision->Search([refs, detached, query](const GitBranchCommandContext& context) {
+					return BuildCheckoutItems(*refs, detached, query.empty(), context.text);
+				});
+			};
+			m_context.quickPickAsync(items, CheckoutPlaceholder(detached, m_context.text), search,
+				[pending, detached](std::optional<GitCheckoutItem> selected) {
+					Resume(pending, selected, L"The checkout command could not be completed.",
+						[detached](auto& flow, const GitCheckoutItem& item) { flow.OnCheckoutPicked(detached, item); });
+				});
+		});
+	}
+
+	void OnCheckoutPicked(bool detached, const GitCheckoutItem& item)
+	{
+		switch (item.Kind()) {
 		case EGitCheckoutItemKind::CreateBranch:
-			BeginCreateBranchFromRefs(refs, false);
+			BeginCreateBranchFromRefs(false);
 			return;
 		case EGitCheckoutItemKind::CreateBranchFrom:
-			BeginCreateBranchFromRefs(refs, true);
+			BeginCreateBranchFromRefs(true);
 			return;
 		case EGitCheckoutItemKind::CheckoutDetached:
-			// The synchronous path re-reads refs when it reopens the detached
-			// picker. Keep that boundary so a long-lived overlay never acts on a
-			// stale branch list after the first picker closes.
-			BeginCheckout(detached = true);
+			// Like the synchronous flow, refresh refs when opening the detached picker.
+			Begin(Command::CheckoutDetached);
 			return;
 		case EGitCheckoutItemKind::Separator:
 			Complete(Cancelled());
@@ -335,136 +400,72 @@ private:
 		default:
 			break;
 		}
-		if (item.refName.empty()) {
+		if (item.RefName().empty()) {
 			Complete(Cancelled());
 			return;
 		}
-		try {
-			GitBranchCommandResult result;
-			if (item.refKind == EGitRefKind::RemoteHead && !detached) {
-				result = CheckoutRemoteHead(m_context, item.refName);
-			}
-			else {
-				result = RunAndReport(m_context, BuildCheckoutArguments(item.refName, detached));
-			}
-			Complete(std::move(result));
+		if (item.RefKind() == EGitRefKind::RemoteHead && !detached) {
+			CompleteGit(CheckoutRemoteHead(m_context, item.RefName()));
 		}
-		catch (...) {
-			Complete(Failed(L"The checkout command could not be completed."));
+		else {
+			CompleteGit(RunAction(m_context, BuildCheckoutArguments(item.RefName(), detached)));
 		}
 	}
 
-	void BeginCreateBranch(bool from)
+	void BeginCreateBranchFromRefs(bool from) noexcept
 	{
-		if (!HasPresenters()) {
-			Complete(Failed(ResolveText(m_context, "GitBranchNoPresenter",
-				L"The branch command has no presenter.")));
+		if (!from) {
+			BeginBranchNamePrompt({}, {});
 			return;
 		}
-		std::vector<GitRef> refs;
-		GitBranchCommandResult failure;
-		try {
-			if (!ListRefs(m_context, refs, failure)) {
-				Notify(m_context, failure.message);
-				Complete(std::move(failure));
-				return;
-			}
-		}
-		catch (...) {
-			Complete(Failed(L"The branch references could not be read."));
-			return;
-		}
-		BeginCreateBranchFromRefs(std::make_shared<std::vector<GitRef>>(std::move(refs)), from);
-	}
-
-	void BeginCreateBranchFromRefs(const std::shared_ptr<const std::vector<GitRef>>& refs, bool from)
-	{
-		if (m_completed) return;
-		if (from) {
-			std::wstring headCommit;
-			try {
-				headCommit = ReadHeadCommit(m_context);
-			}
-			catch (...) {
-				// A repository without HEAD is a valid source; only an exception from
-				// the invoker is exceptional, and an empty commit is still the useful
-				// Quick Pick description in that case.
-			}
-			const auto items = BuildBranchFromItems(*refs, headCommit, m_context.text);
-			const auto search = [items](std::wstring_view) { return items; };
-			const auto self = shared_from_this();
-			auto delivered = std::make_shared<std::atomic_bool>(false);
-			auto completion = [self, refs, delivered](std::optional<GitCheckoutItem> selected) {
-				if (delivered->exchange(true)) return;
-				self->OnBranchFromPicked(refs, selected);
+		Present(L"The branch-from Quick Pick could not be opened.", [&](const Pending& pending) {
+			// HEAD's description is optional, including when the probe throws.
+			const auto headCommit = CallbackBoundary::Invoke([&] { return ReadHeadCommit(m_context); },
+				[]() noexcept { return std::wstring{}; });
+			const auto items = BuildBranchFromItems(*m_refs, headCommit, m_context.text);
+			const auto search = [weak = std::weak_ptr(pending), items](std::wstring_view) {
+				const auto decision = weak.lock();
+				if (!decision) return std::vector<GitCheckoutItem>{};
+				return decision->Search([&](const GitBranchCommandContext&) { return items; });
 			};
-			try {
-				m_context.quickPickAsync(items,
-					ResolveText(m_context, "GitBranchFromPlaceholder",
-						L"Select a ref to create the branch from"), search, std::move(completion));
-			}
-			catch (...) {
-				Complete(Failed(L"The branch-from Quick Pick could not be opened."));
-			}
-			return;
-		}
-		BeginBranchNamePrompt(refs, L"HEAD", {},
-			ResolveText(m_context, "GitBranchNamePrompt", kBranchNamePrompt));
+			m_context.quickPickAsync(items, ResolveText(m_context, "GitBranchFromPlaceholder",
+				kBranchFromPlaceholder), search, [pending](std::optional<GitCheckoutItem> selected) {
+					Resume(pending, selected, L"The branch could not be created.",
+						[](auto& flow, const GitCheckoutItem& item) {
+							if (item.Kind() == EGitCheckoutItemKind::Separator) {
+								flow.Complete(Cancelled());
+								return;
+							}
+							if (!item.RefName().empty()) flow.m_target = item.RefName();
+							flow.BeginBranchNamePrompt({}, {});
+						});
+				});
+		});
 	}
 
-	void OnBranchFromPicked(const std::shared_ptr<const std::vector<GitRef>>& refs,
-		std::optional<GitCheckoutItem> selected)
+	void BeginBranchNamePrompt(std::wstring_view value, std::wstring_view collision) noexcept
 	{
-		if (m_completed) return;
-		if (!selected) {
-			Complete(Cancelled());
-			return;
-		}
-		if (selected->kind == EGitCheckoutItemKind::Separator) {
-			Complete(Cancelled());
-			return;
-		}
-		const std::wstring target = selected->refName.empty() ? L"HEAD" : selected->refName;
-		BeginBranchNamePrompt(refs, target, {},
-			ResolveText(m_context, "GitBranchNamePrompt", kBranchNamePrompt));
-	}
-
-	void BeginBranchNamePrompt(const std::shared_ptr<const std::vector<GitRef>>& refs,
-		std::wstring target, std::wstring value, std::wstring prompt)
-	{
-		if (m_completed) return;
-		const auto self = shared_from_this();
-		auto delivered = std::make_shared<std::atomic_bool>(false);
-		auto completion = [self, refs, target = std::move(target), delivered]
-			(std::optional<std::wstring> typed) mutable {
-			if (delivered->exchange(true)) return;
-			self->OnBranchNameTyped(refs, std::move(target), std::move(typed));
-		};
-		try {
+		Present(L"The branch name input could not be opened.", [&](const Pending& pending) {
+			const auto prompt = collision.empty() ? ResolveText(m_context, "GitBranchNamePrompt",
+				kBranchNamePrompt) : std::wstring(collision);
 			m_context.inputBoxAsync(prompt,
 				ResolveText(m_context, "GitBranchNamePlaceholder", kBranchNamePlaceholder),
-				value, std::move(completion));
-		}
-		catch (...) {
-			Complete(Failed(L"The branch name input could not be opened."));
-		}
+				value, [pending](std::optional<std::wstring> typed) {
+					Resume(pending, typed, L"The branch could not be created.",
+						[](auto& flow, const std::wstring& name) { flow.OnBranchNameTyped(name); });
+				});
+		});
 	}
 
-	void OnBranchNameTyped(const std::shared_ptr<const std::vector<GitRef>>& refs,
-		std::wstring target, std::optional<std::wstring> typed)
+	void OnBranchNameTyped(const std::wstring& typed)
 	{
-		if (m_completed) return;
-		if (!typed) {
-			Complete(Cancelled());
-			return;
-		}
-		const auto validation = ValidateBranchName(*typed, *refs, kGitBranchWhitespaceChar, m_context.text);
+		const auto validation = ValidateBranchName(typed, *m_refs, kGitBranchWhitespaceChar, m_context.text);
 		switch (validation.state) {
 		case EGitBranchNameValidation::Empty:
 			Complete(Cancelled());
 			return;
 		case EGitBranchNameValidation::AlreadyExists:
-			BeginBranchNamePrompt(refs, std::move(target), *typed, validation.message);
+			BeginBranchNamePrompt(typed, validation.message);
 			return;
 		case EGitBranchNameValidation::Sanitized:
 			Notify(m_context, validation.message);
@@ -473,18 +474,13 @@ private:
 		default:
 			break;
 		}
-		try {
-			Complete(RunAndReport(m_context,
-				BuildCreateBranchArguments(validation.sanitizedName, target)));
-		}
-		catch (...) {
-			Complete(Failed(L"The branch could not be created."));
-		}
+		CompleteGit(RunAction(m_context, BuildCreateBranchArguments(validation.sanitizedName, m_target)));
 	}
 
-	GitBranchCommandContext m_context;
+	const GitBranchCommandContext m_context;
 	GitBranchCommandCompletion m_completion;
-	std::atomic_bool m_completed{ false };
+	std::shared_ptr<const std::vector<GitRef>> m_refs;
+	std::wstring m_target = L"HEAD";
 };
 
 } // namespace
@@ -534,12 +530,11 @@ GitBranchCommandResult RunGitCheckout(const GitBranchCommandContext& context, bo
 	if (!HasPresenters(context)) {
 		return Failed(ResolveText(context, "GitCheckoutNoPresenter", L"The checkout command has no presenter."));
 	}
-	std::vector<GitRef> refs;
-	GitBranchCommandResult failure;
-	if (!ListRefs(context, refs, failure)) {
-		Notify(context, failure.message);
-		return failure;
+	auto listing = ListRefs(context);
+	if (auto* failure = std::get_if<GitBranchCommandResult>(&listing)) {
+		return Report(context, std::move(*failure));
 	}
+	const auto& refs = std::get<std::vector<GitRef>>(listing);
 
 	// The native Quick Pick has no filter box, so the filter is always empty and
 	// upstream's command-rows-first ordering is the one that applies.
@@ -549,7 +544,7 @@ GitBranchCommandResult RunGitCheckout(const GitBranchCommandContext& context, bo
 		return Cancelled();
 	}
 	const auto& item = items[*chosen];
-	switch (item.kind) {
+	switch (item.Kind()) {
 	case EGitCheckoutItemKind::CreateBranch:
 		return CreateBranch(context, refs, false);
 	case EGitCheckoutItemKind::CreateBranchFrom:
@@ -564,13 +559,13 @@ GitBranchCommandResult RunGitCheckout(const GitBranchCommandContext& context, bo
 	default:
 		break;
 	}
-	if (item.refName.empty()) {
+	if (item.RefName().empty()) {
 		return Cancelled();
 	}
-	if (item.refKind == EGitRefKind::RemoteHead && !detached) {
-		return CheckoutRemoteHead(context, item.refName);
+	if (item.RefKind() == EGitRefKind::RemoteHead && !detached) {
+		return Report(context, CheckoutRemoteHead(context, item.RefName()));
 	}
-	return RunAndReport(context, BuildCheckoutArguments(item.refName, detached));
+	return Report(context, RunAction(context, BuildCheckoutArguments(item.RefName(), detached)));
 }
 
 GitBranchCommandResult RunGitCreateBranch(const GitBranchCommandContext& context, bool from)
@@ -578,25 +573,26 @@ GitBranchCommandResult RunGitCreateBranch(const GitBranchCommandContext& context
 	if (!HasPresenters(context)) {
 		return Failed(ResolveText(context, "GitBranchNoPresenter", L"The branch command has no presenter."));
 	}
-	std::vector<GitRef> refs;
-	GitBranchCommandResult failure;
-	if (!ListRefs(context, refs, failure)) {
-		Notify(context, failure.message);
-		return failure;
+	auto listing = ListRefs(context);
+	if (auto* failure = std::get_if<GitBranchCommandResult>(&listing)) {
+		return Report(context, std::move(*failure));
 	}
+	const auto& refs = std::get<std::vector<GitRef>>(listing);
 	return CreateBranch(context, refs, from);
 }
 
 void RunGitCheckoutAsync(const GitBranchCommandContext& context, bool detached,
 	GitBranchCommandCompletion completion)
 {
-	AsyncBranchFlow::StartCheckout(context, detached, std::move(completion));
+	AsyncBranchFlow::Start(context, detached ? AsyncBranchFlow::Command::CheckoutDetached
+		: AsyncBranchFlow::Command::Checkout, std::move(completion));
 }
 
 void RunGitCreateBranchAsync(const GitBranchCommandContext& context, bool from,
 	GitBranchCommandCompletion completion)
 {
-	AsyncBranchFlow::StartCreateBranch(context, from, std::move(completion));
+	AsyncBranchFlow::Start(context, from ? AsyncBranchFlow::Command::BranchFrom
+		: AsyncBranchFlow::Command::Branch, std::move(completion));
 }
 
 } // namespace workbench::scm

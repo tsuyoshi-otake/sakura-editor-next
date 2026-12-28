@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "terminal/tmux/TmuxCommandDispatcher.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "terminal/tmux/TmuxTargetResolver.h"
 
@@ -12,40 +13,44 @@
 #include <charconv>
 #include <limits>
 #include <utility>
+#include <variant>
 
 namespace terminal::tmux {
 namespace {
 
-[[nodiscard]] TmuxCommandResult Result(TmuxCommandResultCode code, std::string_view diagnostic = {})
+[[nodiscard]] TmuxCommandResult Result(TmuxCommandResultCode code, std::string_view diagnostic = {}) noexcept
 {
-	TmuxCommandResult result;
-	result.code = code;
-	result.diagnosticCode.assign(diagnostic.data(), diagnostic.size());
-	return result;
+	return { code, {}, diagnostic, {}, {}, {} };
 }
 
-[[nodiscard]] TmuxCommandResult MapRuntime(const TmuxRuntimeResult& runtime)
+[[nodiscard]] TmuxCommandResult Output(std::string output)
 {
-	TmuxCommandResult result;
-	result.sessionId = runtime.sessionId;
-	result.windowId = runtime.windowId;
-	result.paneId = runtime.paneId;
+	return { TmuxCommandResultCode::Succeeded, std::move(output), {}, {}, {}, {} };
+}
+
+[[nodiscard]] TmuxCommandResultCode Status(const TmuxRuntimeResult& runtime) noexcept
+{
 	switch (runtime.code) {
-	case TmuxRuntimeCode::Succeeded: result.code = TmuxCommandResultCode::Succeeded; break;
-	case TmuxRuntimeCode::InvalidRequest: result.code = TmuxCommandResultCode::InvalidUsage; break;
-	case TmuxRuntimeCode::TargetMissing: result.code = TmuxCommandResultCode::TargetMissing; break;
-	case TmuxRuntimeCode::TopologyChanged: result.code = TmuxCommandResultCode::TopologyChanged; break;
-	case TmuxRuntimeCode::Denied: result.code = TmuxCommandResultCode::Denied; break;
+	case TmuxRuntimeCode::Succeeded: return TmuxCommandResultCode::Succeeded;
+	case TmuxRuntimeCode::InvalidRequest: return TmuxCommandResultCode::InvalidUsage;
+	case TmuxRuntimeCode::TargetMissing: return TmuxCommandResultCode::TargetMissing;
+	case TmuxRuntimeCode::TopologyChanged: return TmuxCommandResultCode::TopologyChanged;
+	case TmuxRuntimeCode::Denied: return TmuxCommandResultCode::Denied;
 	case TmuxRuntimeCode::ResourceExhausted:
-	case TmuxRuntimeCode::IdentityExhausted: result.code = TmuxCommandResultCode::ResourceExhausted; break;
-	case TmuxRuntimeCode::DeadlineExceeded: result.code = TmuxCommandResultCode::DeadlineExceeded; break;
-	case TmuxRuntimeCode::Ambiguous: result.code = TmuxCommandResultCode::Ambiguous; break;
+	case TmuxRuntimeCode::IdentityExhausted: return TmuxCommandResultCode::ResourceExhausted;
+	case TmuxRuntimeCode::DeadlineExceeded: return TmuxCommandResultCode::DeadlineExceeded;
+	case TmuxRuntimeCode::Ambiguous: return TmuxCommandResultCode::Ambiguous;
 	case TmuxRuntimeCode::NotRunning:
 	case TmuxRuntimeCode::Unavailable:
-	case TmuxRuntimeCode::Stopped: result.code = TmuxCommandResultCode::Unavailable; break;
-	case TmuxRuntimeCode::Unsupported: result.code = TmuxCommandResultCode::UnsupportedSurface; break;
+	case TmuxRuntimeCode::Stopped: return TmuxCommandResultCode::Unavailable;
+	case TmuxRuntimeCode::Unsupported: return TmuxCommandResultCode::UnsupportedSurface;
 	}
-	return result;
+	return TmuxCommandResultCode::InternalError;
+}
+
+[[nodiscard]] TmuxCommandResult MapRuntime(const TmuxRuntimeResult& runtime, std::string output = {})
+{
+	return { Status(runtime), std::move(output), {}, runtime.sessionId, runtime.windowId, runtime.paneId };
 }
 
 [[nodiscard]] TmuxCommandResult MapTarget(const TmuxTargetResult& target)
@@ -66,18 +71,11 @@ namespace {
 	return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size();
 }
 
-[[nodiscard]] bool ParseUnsigned(std::string_view value, std::uint64_t& output) noexcept
-{
-	if (value.empty()) return false;
-	for (const auto ch : value) if (ch < '0' || ch > '9') return false;
-	const auto parsed = std::from_chars(value.data(), value.data() + value.size(), output);
-	return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size();
-}
-
 [[nodiscard]] const TmuxSessionView* FindSession(const TmuxRuntimeSnapshot& snapshot, TerminalSessionId id) noexcept
 {
-	for (const auto& session : snapshot.sessions) if (session.id == id) return &session;
-	return nullptr;
+	const auto found = std::find_if(snapshot.sessions.begin(), snapshot.sessions.end(),
+		[id](const auto& session) { return session.id == id; });
+	return found == snapshot.sessions.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] const TmuxWindowView* FindWindow(const TmuxRuntimeSnapshot& snapshot,
@@ -85,8 +83,9 @@ namespace {
 {
 	const auto* session = FindSession(snapshot, sessionId);
 	if (!session) return nullptr;
-	for (const auto& window : session->windows) if (window.id == id) return &window;
-	return nullptr;
+	const auto found = std::find_if(session->windows.begin(), session->windows.end(),
+		[id](const auto& window) { return window.id == id; });
+	return found == session->windows.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] const TmuxPaneView* FindPane(const TmuxRuntimeSnapshot& snapshot,
@@ -94,21 +93,19 @@ namespace {
 {
 	const auto* window = FindWindow(snapshot, sessionId, windowId);
 	if (!window) return nullptr;
-	for (const auto& pane : window->panes) if (pane.id == id) return &pane;
-	return nullptr;
+	const auto found = std::find_if(window->panes.begin(), window->panes.end(),
+		[id](const auto& pane) { return pane.id == id; });
+	return found == window->panes.end() ? nullptr : &*found;
 }
 
 [[nodiscard]] TmuxFormatContext Context(const TmuxRuntimeSnapshot& snapshot,
 	TerminalSessionId sessionId, TerminalWindowId windowId, std::optional<TerminalPaneId> paneId = std::nullopt) noexcept
 {
-	TmuxFormatContext context;
-	context.session = FindSession(snapshot, sessionId);
-	context.window = FindWindow(snapshot, sessionId, windowId);
-	if (paneId) context.pane = FindPane(snapshot, sessionId, windowId, *paneId);
-	return context;
+	return { FindSession(snapshot, sessionId), FindWindow(snapshot, sessionId, windowId),
+		paneId ? FindPane(snapshot, sessionId, windowId, *paneId) : nullptr };
 }
 
-[[nodiscard]] bool AppendLine(std::string& output, std::string_view value, std::size_t maximum) noexcept
+[[nodiscard]] bool AppendLine(std::string& output, std::string_view value, std::size_t maximum)
 {
 	if (value.size() > maximum || output.size() > maximum - value.size()) return false;
 	output.append(value.data(), value.size());
@@ -119,7 +116,7 @@ namespace {
 	return true;
 }
 
-[[nodiscard]] bool AppendIdLine(std::string& output, char prefix, std::uint64_t value, std::size_t maximum) noexcept
+[[nodiscard]] bool AppendIdLine(std::string& output, char prefix, std::uint64_t value, std::size_t maximum)
 {
 	const auto text = std::string(1, prefix) + std::to_string(value);
 	return AppendLine(output, text, maximum);
@@ -140,40 +137,42 @@ namespace {
 	return left.sessionId == right.sessionId && left.windowId == right.windowId && left.paneId == right.paneId;
 }
 
-[[nodiscard]] TmuxCommandResult RevalidateTarget(ITmuxRuntimePort& runtime,
-	TmuxResolvedTarget& target, TmuxTargetKind kind, const std::optional<std::string>& selector,
-	const TmuxCallerContext& caller)
+//! A caller receives either a target from one validated revision or a final
+//! error. A changed topology never combines a stale coordinate with a new ID.
+[[nodiscard]] std::variant<TmuxResolvedTarget, TmuxCommandResult> ResolveForOperation(
+	ITmuxRuntimePort& runtime, const TmuxRuntimeSnapshot& snapshot, TmuxTargetKind kind,
+	const std::optional<std::string>& selector, const TmuxCallerContext& caller)
 {
+	const auto text = selector ? std::optional<std::string_view>(*selector) : std::nullopt;
+	auto first = TmuxTargetResolver::Resolve(snapshot, kind, text, caller);
+	if (!first.Succeeded()) return MapTarget(first);
 	const auto latest = runtime.Snapshot();
-	if (latest.revision == target.revision) return Result(TmuxCommandResultCode::Succeeded);
-	if (!target.usedStableIdentity) return Result(TmuxCommandResultCode::TopologyChanged, "topology-changed");
-	const auto resolved = TmuxTargetResolver::Resolve(latest, kind,
-		selector ? std::optional<std::string_view>(*selector) : std::nullopt, caller);
+	if (latest.revision == first.Target().revision) return std::move(first).TakeTarget();
+	if (!first.Target().usedStableIdentity) return Result(TmuxCommandResultCode::TopologyChanged, "topology-changed");
+	auto resolved = TmuxTargetResolver::Resolve(latest, kind, text, caller);
 	if (!resolved.Succeeded()) return MapTarget(resolved);
-	if (!SameTarget(target, resolved.target)) return Result(TmuxCommandResultCode::TargetMissing, "target-missing");
-	target = resolved.target;
-	return Result(TmuxCommandResultCode::Succeeded);
+	if (!SameTarget(first.Target(), resolved.Target())) return Result(TmuxCommandResultCode::TargetMissing, "target-missing");
+	return std::move(resolved).TakeTarget();
 }
 
 } // namespace
 
 TmuxCommandDispatcher::TmuxCommandDispatcher(ITmuxRuntimePort& runtime,
-	TmuxCompatibilityProfile profile, TmuxDispatcherLimits limits, TmuxCallerContext caller) noexcept
-	: m_runtime(runtime), m_profile(std::move(profile)), m_limits(std::move(limits)), m_caller(caller)
+	const TmuxCompatibilityProfile& profile, TmuxDispatcherLimits limits, TmuxCallerContext caller)
+	: m_runtime(runtime), m_profile(profile), m_limits(std::move(limits)), m_caller(caller)
 {
 }
 
 TmuxCommandResult TmuxCommandDispatcher::Dispatch(const TmuxCommand& command) noexcept
 {
-	try {
-		if (command.kind == TmuxCommandKind::Version) {
-			TmuxCommandResult result = Result(TmuxCommandResultCode::Succeeded);
-			result.stdoutText.assign(kTmuxCompatibilityVersion.data(), kTmuxCompatibilityVersion.size());
-			result.stdoutText.push_back('\n');
-			return result;
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> TmuxCommandResult {
+		if (command.Kind() == TmuxCommandKind::Version) {
+			std::string version(kTmuxCompatibilityVersion);
+			version.push_back('\n');
+			return Output(std::move(version));
 		}
 		const auto snapshot = m_runtime.Snapshot();
-		switch (command.kind) {
+		switch (command.Kind()) {
 		case TmuxCommandKind::ListPanes:
 		case TmuxCommandKind::ListSessions:
 		case TmuxCommandKind::ListWindows: return DispatchList(command, snapshot);
@@ -193,47 +192,47 @@ TmuxCommandResult TmuxCommandDispatcher::Dispatch(const TmuxCommand& command) no
 		case TmuxCommandKind::Version: break;
 		}
 		return Result(TmuxCommandResultCode::InternalError, "internal-error");
-	} catch (...) {
+	}, [&]() -> TmuxCommandResult {
 		return Result(TmuxCommandResultCode::InternalError, "internal-error");
-	}
+	});
 }
 
 TmuxCommandResult TmuxCommandDispatcher::DispatchList(const TmuxCommand& command,
 	const TmuxRuntimeSnapshot& snapshot)
 {
-	if (!command.operands.empty()) return Result(TmuxCommandResultCode::UnsupportedSurface, "command-tail-unsupported");
+	if (!command.Operands().empty()) return Result(TmuxCommandResultCode::UnsupportedSurface, "command-tail-unsupported");
 	std::string output;
-	const auto format = command.format ? *command.format
-		: command.kind == TmuxCommandKind::ListSessions ? m_profile.listSessionsFormat
-		: command.kind == TmuxCommandKind::ListWindows ? m_profile.listWindowsFormat : m_profile.listPanesFormat;
-	if (command.kind == TmuxCommandKind::ListSessions) {
+	const auto format = command.Format() ? *command.Format()
+		: command.Kind() == TmuxCommandKind::ListSessions ? m_profile.listSessionsFormat
+		: command.Kind() == TmuxCommandKind::ListWindows ? m_profile.listWindowsFormat : m_profile.listPanesFormat;
+	if (command.Kind() == TmuxCommandKind::ListSessions) {
 		for (const auto& session : snapshot.sessions) {
 			const TmuxFormatContext context{ &session, nullptr, nullptr };
-			if (command.filter) {
-				const auto filter = TmuxFormatEvaluator::EvaluateFilter(*command.filter, context, m_limits.formatLimits);
+			if (command.Filter()) {
+				const auto filter = TmuxFormatEvaluator::EvaluateFilter(*command.Filter(), context, m_limits.formatLimits);
 				if (!filter.Succeeded()) return Result(TmuxCommandResultCode::InvalidUsage, "filter-error");
 				if (!filter.value) continue;
 			}
 			const auto result = RenderFormat(output, format, context, m_limits.formatLimits, m_limits.maximumOutputBytes);
 			if (!result.Succeeded()) return result;
 		}
-	} else if (command.kind == TmuxCommandKind::ListWindows) {
+	} else if (command.Kind() == TmuxCommandKind::ListWindows) {
 		std::vector<std::pair<const TmuxSessionView*, const TmuxWindowView*>> windows;
-		if (command.all) {
+		if (command.All()) {
 			for (const auto& session : snapshot.sessions) for (const auto& window : session.windows) windows.emplace_back(&session, &window);
 		} else {
-			const auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Window, command.target
-				? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
+			const auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Window, command.Target()
+				? std::optional<std::string_view>(*command.Target()) : std::nullopt, m_caller);
 			if (!target.Succeeded()) return MapTarget(target);
-			const auto* session = FindSession(snapshot, target.target.sessionId);
+			const auto* session = FindSession(snapshot, target.Target().sessionId);
 			if (!session) return Result(TmuxCommandResultCode::TargetMissing, "target-missing");
-			if (command.target && command.target->find('.') != std::string::npos) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-target");
+			if (command.Target() && command.Target()->find('.') != std::string::npos) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-target");
 			for (const auto& window : session->windows) windows.emplace_back(session, &window);
 		}
 		for (const auto& [session, window] : windows) {
 			const TmuxFormatContext context{ session, window, nullptr };
-			if (command.filter) {
-				const auto filter = TmuxFormatEvaluator::EvaluateFilter(*command.filter, context, m_limits.formatLimits);
+			if (command.Filter()) {
+				const auto filter = TmuxFormatEvaluator::EvaluateFilter(*command.Filter(), context, m_limits.formatLimits);
 				if (!filter.Succeeded()) return Result(TmuxCommandResultCode::InvalidUsage, "filter-error");
 				if (!filter.value) continue;
 			}
@@ -242,21 +241,21 @@ TmuxCommandResult TmuxCommandDispatcher::DispatchList(const TmuxCommand& command
 		}
 	} else {
 		std::vector<std::pair<const TmuxSessionView*, const TmuxWindowView*>> windows;
-		if (command.all || command.sessionsOnly) {
+		if (command.All() || command.SessionsOnly()) {
 			for (const auto& session : snapshot.sessions) for (const auto& window : session.windows) windows.emplace_back(&session, &window);
 		} else {
-			const auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Window, command.target
-				? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
+			const auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Window, command.Target()
+				? std::optional<std::string_view>(*command.Target()) : std::nullopt, m_caller);
 			if (!target.Succeeded()) return MapTarget(target);
-			const auto* session = FindSession(snapshot, target.target.sessionId);
-			const auto* window = FindWindow(snapshot, target.target.sessionId, target.target.windowId);
+			const auto* session = FindSession(snapshot, target.Target().sessionId);
+			const auto* window = FindWindow(snapshot, target.Target().sessionId, target.Target().windowId);
 			if (!session || !window) return Result(TmuxCommandResultCode::TargetMissing, "target-missing");
 			windows.emplace_back(session, window);
 		}
 		for (const auto& [session, window] : windows) for (const auto& pane : window->panes) {
 			const TmuxFormatContext context{ session, window, &pane };
-			if (command.filter) {
-				const auto filter = TmuxFormatEvaluator::EvaluateFilter(*command.filter, context, m_limits.formatLimits);
+			if (command.Filter()) {
+				const auto filter = TmuxFormatEvaluator::EvaluateFilter(*command.Filter(), context, m_limits.formatLimits);
 				if (!filter.Succeeded()) return Result(TmuxCommandResultCode::InvalidUsage, "filter-error");
 				if (!filter.value) continue;
 			}
@@ -264,42 +263,34 @@ TmuxCommandResult TmuxCommandDispatcher::DispatchList(const TmuxCommand& command
 			if (!result.Succeeded()) return result;
 		}
 	}
-	TmuxCommandResult result = Result(TmuxCommandResultCode::Succeeded);
-	result.stdoutText = std::move(output);
-	return result;
+	return Output(std::move(output));
 }
 
 TmuxCommandResult TmuxCommandDispatcher::DispatchSend(const TmuxCommand& command,
 	const TmuxRuntimeSnapshot& snapshot)
 {
-	auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Pane, command.target
-		? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
-	if (!target.Succeeded()) return MapTarget(target);
-	auto resolvedTarget = target.target;
-	const auto revalidated = RevalidateTarget(m_runtime, resolvedTarget, TmuxTargetKind::Pane, command.target, m_caller);
-	if (!revalidated.Succeeded()) return revalidated;
-	std::uint64_t repeat = 1;
-	if (command.length && (!ParseUnsigned(*command.length, repeat) || repeat == 0 || repeat > 100)) {
+	const auto target = ResolveForOperation(m_runtime, snapshot, TmuxTargetKind::Pane, command.Target(), m_caller);
+	if (const auto* error = std::get_if<TmuxCommandResult>(&target)) return *error;
+	const auto& resolvedTarget = std::get<TmuxResolvedTarget>(target);
+	const auto repeat = command.RepeatCount();
+	if (repeat == 0 || repeat > 100) {
 		return Result(TmuxCommandResultCode::InvalidUsage, "invalid-repeat");
 	}
-	TmuxInputBatch batch;
-	batch.target = resolvedTarget;
-	batch.repeatCount = static_cast<std::uint16_t>(repeat);
-	batch.expectedRevision = resolvedTarget.revision;
+	std::vector<TmuxInputToken> tokens;
 	std::size_t inputBytes = 0;
-	for (const auto& operand : command.operands) {
+	for (const auto& operand : command.Operands()) {
 		if (operand.size() > m_limits.maximumInputBytes - std::min(inputBytes, m_limits.maximumInputBytes)) {
 			return Result(TmuxCommandResultCode::ResourceExhausted, "input-limit");
 		}
 		inputBytes += operand.size();
 	}
 	if (inputBytes > m_limits.maximumInputBytes / repeat) return Result(TmuxCommandResultCode::ResourceExhausted, "input-limit");
-	if (command.literal) {
+	if (command.Literal()) {
 		std::string literalText;
 		literalText.reserve(inputBytes);
-		for (const auto& operand : command.operands) literalText += operand;
-		if (!literalText.empty()) batch.tokens.push_back(TmuxInputToken{ TmuxInputTokenKind::LiteralText, std::move(literalText) });
-	} else for (const auto& operand : command.operands) {
+		for (const auto& operand : command.Operands()) literalText += operand;
+		if (!literalText.empty()) tokens.push_back(TmuxInputToken{ TmuxInputTokenKind::LiteralText, std::move(literalText) });
+	} else for (const auto& operand : command.Operands()) {
 		const bool named =
 			((operand == "Enter") || (operand == "Escape") || (operand == "Tab") || (operand == "BSpace") ||
 			(operand == "Space") || (operand == "Up") || (operand == "Down") || (operand == "Left") ||
@@ -310,140 +301,128 @@ TmuxCommandResult TmuxCommandDispatcher::DispatchSend(const TmuxCommand& command
 			(operand.size() == 3 && operand[0] == 'C' && operand[1] == '-' &&
 				((operand[2] >= 'a' && operand[2] <= 'z') || operand[2] == '@' || operand[2] == '[' ||
 					operand[2] == '\\' || operand[2] == ']' || operand[2] == '^' || operand[2] == '_' || operand[2] == '?')));
-		batch.tokens.push_back(TmuxInputToken{ named ? TmuxInputTokenKind::NamedKey : TmuxInputTokenKind::LiteralText, operand });
+		tokens.push_back(TmuxInputToken{ named ? TmuxInputTokenKind::NamedKey : TmuxInputTokenKind::LiteralText, operand });
 	}
-	return MapRuntime(m_runtime.SendKeys(batch));
+	return MapRuntime(m_runtime.SendKeys({ resolvedTarget, std::move(tokens), repeat, resolvedTarget.revision }));
 }
 
 TmuxCommandResult TmuxCommandDispatcher::DispatchCapture(const TmuxCommand& command,
 	const TmuxRuntimeSnapshot& snapshot)
 {
-	if (!command.operands.empty()) return Result(TmuxCommandResultCode::UnsupportedSurface, "command-tail-unsupported");
-	auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Pane, command.target
-		? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
-	if (!target.Succeeded()) return MapTarget(target);
-	auto resolvedTarget = target.target;
-	const auto revalidated = RevalidateTarget(m_runtime, resolvedTarget, TmuxTargetKind::Pane, command.target, m_caller);
-	if (!revalidated.Succeeded()) return revalidated;
-	TmuxCaptureRequest request;
-	request.target = resolvedTarget;
-	request.expectedRevision = resolvedTarget.revision;
-	request.joinWrapped = command.joinWrapped;
-	if (command.startLine) {
-		if (*command.startLine == "-") request.startAtHistoryBeginning = true;
-		else if (!ParseSigned(*command.startLine, request.startLine.emplace())) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-start");
+	if (!command.Operands().empty()) return Result(TmuxCommandResultCode::UnsupportedSurface, "command-tail-unsupported");
+	const auto target = ResolveForOperation(m_runtime, snapshot, TmuxTargetKind::Pane, command.Target(), m_caller);
+	if (const auto* error = std::get_if<TmuxCommandResult>(&target)) return *error;
+	const auto& resolvedTarget = std::get<TmuxResolvedTarget>(target);
+	std::optional<std::int64_t> startLine;
+	std::optional<std::int64_t> endLine;
+	const bool fromHistory = command.StartLine() && *command.StartLine() == "-";
+	const bool throughScreen = command.EndLine() && *command.EndLine() == "-";
+	if (command.StartLine() && !fromHistory && !ParseSigned(*command.StartLine(), startLine.emplace())) {
+		return Result(TmuxCommandResultCode::InvalidUsage, "invalid-start");
 	}
-	if (command.endLine) {
-		if (*command.endLine == "-") request.endAtScreenEnd = true;
-		else if (!ParseSigned(*command.endLine, request.endLine.emplace())) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-end");
+	if (command.EndLine() && !throughScreen && !ParseSigned(*command.EndLine(), endLine.emplace())) {
+		return Result(TmuxCommandResultCode::InvalidUsage, "invalid-end");
 	}
-	if (request.startLine && request.endLine && *request.startLine > *request.endLine) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-range");
-	const auto capture = m_runtime.CapturePane(request);
+	if (startLine && endLine && *startLine > *endLine) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-range");
+	const auto capture = m_runtime.CapturePane({ resolvedTarget, startLine, endLine,
+		fromHistory, throughScreen, command.JoinWrapped(), resolvedTarget.revision });
 	if (capture.code != TmuxRuntimeCode::Succeeded) return MapRuntime(TmuxRuntimeResult{ capture.code, snapshot.revision });
 	if (!capture.complete || capture.gap || capture.truncated) return Result(TmuxCommandResultCode::ResourceExhausted, capture.gap ? "capture-gap" : "capture-truncated");
-	TmuxCommandResult result = Result(TmuxCommandResultCode::Succeeded);
-	for (const auto& line : capture.lines) if (!AppendLine(result.stdoutText, line.text, m_limits.maximumOutputBytes)) {
-		return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
-	}
-	return result;
+	std::string output;
+	bool withinLimit = true;
+	std::for_each(capture.lines.begin(), capture.lines.end(), [&](const TmuxCapturedLine& line) {
+		if (withinLimit) withinLimit = AppendLine(output, line.text, m_limits.maximumOutputBytes);
+	});
+	if (!withinLimit) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
+	return Output(std::move(output));
 }
 
 TmuxCommandResult TmuxCommandDispatcher::DispatchDisplay(const TmuxCommand& command,
 	const TmuxRuntimeSnapshot& snapshot)
 {
-	if (command.operands.size() > 1) return Result(TmuxCommandResultCode::UnsupportedSurface, "unsupported-operand");
-	auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Pane, command.target
-		? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
+	if (command.Operands().size() > 1) return Result(TmuxCommandResultCode::UnsupportedSurface, "unsupported-operand");
+	auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Pane, command.Target()
+		? std::optional<std::string_view>(*command.Target()) : std::nullopt, m_caller);
 	if (!target.Succeeded()) return MapTarget(target);
-	const auto format = command.format ? *command.format : command.operands.empty() ? m_profile.displayFormat : command.operands.front();
-	const auto context = Context(snapshot, target.target.sessionId, target.target.windowId, target.target.paneId);
-	TmuxCommandResult result = Result(TmuxCommandResultCode::Succeeded);
+	const auto format = command.Format() ? *command.Format() : command.Operands().empty() ? m_profile.displayFormat : command.Operands().front();
+	const auto context = Context(snapshot, target.Target().sessionId, target.Target().windowId, target.Target().paneId);
+	std::string output;
 	const auto rendered = TmuxFormatEvaluator::Evaluate(format, context, m_limits.formatLimits);
 	if (!rendered.Succeeded()) return Result(rendered.code == TmuxFormatCode::ResourceExhausted
 		? TmuxCommandResultCode::ResourceExhausted : TmuxCommandResultCode::InvalidUsage, "format-error");
-	if (!AppendLine(result.stdoutText, rendered.value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
-	return result;
+	if (!AppendLine(output, rendered.value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
+	return Output(std::move(output));
 }
 
 TmuxCommandResult TmuxCommandDispatcher::DispatchTopology(const TmuxCommand& command,
 	const TmuxRuntimeSnapshot& snapshot)
 {
-	if (!command.operands.empty()) return Result(TmuxCommandResultCode::UnsupportedSurface, "command-tail-unsupported");
-	if (command.kind == TmuxCommandKind::HasSession && !command.target) return Result(TmuxCommandResultCode::InvalidUsage, "missing-target");
-	if (command.kind == TmuxCommandKind::NewSession) {
-		if (command.sessionName && command.sessionName->empty()) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-session-name");
+	if (!command.Operands().empty()) return Result(TmuxCommandResultCode::UnsupportedSurface, "command-tail-unsupported");
+	if (command.Kind() == TmuxCommandKind::HasSession && !command.Target()) return Result(TmuxCommandResultCode::InvalidUsage, "missing-target");
+	if (command.Kind() == TmuxCommandKind::NewSession) {
+		if (command.SessionName() && command.SessionName()->empty()) return Result(TmuxCommandResultCode::InvalidUsage, "invalid-session-name");
 		return MapRuntime(m_runtime.CreateSession(TmuxCreateSessionRequest{
-			command.sessionName.value_or(std::string{}), command.directory.value_or(std::string{}), true, snapshot.revision }));
+			command.SessionName().value_or(std::string{}), command.Directory().value_or(std::string{}), true, snapshot.revision }));
 	}
-	if (command.kind == TmuxCommandKind::NewWindow) {
-		auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Window, command.target
-			? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
-		if (!target.Succeeded()) return MapTarget(target);
-		auto resolvedTarget = target.target;
-		const auto revalidated = RevalidateTarget(m_runtime, resolvedTarget, TmuxTargetKind::Window, command.target, m_caller);
-		if (!revalidated.Succeeded()) return revalidated;
+	if (command.Kind() == TmuxCommandKind::NewWindow) {
+		const auto target = ResolveForOperation(m_runtime, snapshot, TmuxTargetKind::Window, command.Target(), m_caller);
+		if (const auto* error = std::get_if<TmuxCommandResult>(&target)) return *error;
+		const auto& resolvedTarget = std::get<TmuxResolvedTarget>(target);
 		const auto runtime = m_runtime.CreateTerminalWindow(TmuxCreateWindowRequest{
-			resolvedTarget.sessionId, command.windowName.value_or(std::string{}), command.directory.value_or(std::string{}), command.detached, resolvedTarget.revision });
-		auto result = MapRuntime(runtime);
-		if (result.Succeeded() && command.printResult && result.windowId) {
-			if (command.format) {
+			resolvedTarget.sessionId, command.WindowName().value_or(std::string{}), command.Directory().value_or(std::string{}), command.Detached(), resolvedTarget.revision });
+		std::string output;
+		if (runtime.Succeeded() && command.PrintResult() && runtime.windowId) {
+			if (command.Format()) {
 				const auto after = m_runtime.Snapshot();
-				const auto context = Context(after, resolvedTarget.sessionId, *result.windowId);
-				const auto rendered = TmuxFormatEvaluator::Evaluate(*command.format, context, m_limits.formatLimits);
-				if (!rendered.Succeeded() || !AppendLine(result.stdoutText, rendered.value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::InvalidUsage, "format-error");
-			} else if (!AppendIdLine(result.stdoutText, '@', result.windowId->value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
+				const auto context = Context(after, resolvedTarget.sessionId, *runtime.windowId);
+				const auto rendered = TmuxFormatEvaluator::Evaluate(*command.Format(), context, m_limits.formatLimits);
+				if (!rendered.Succeeded() || !AppendLine(output, rendered.value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::InvalidUsage, "format-error");
+			} else if (!AppendIdLine(output, '@', runtime.windowId->value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
 		}
-		return result;
+		return MapRuntime(runtime, std::move(output));
 	}
-	if (command.kind == TmuxCommandKind::SplitWindow) {
-		auto target = TmuxTargetResolver::Resolve(snapshot, TmuxTargetKind::Pane, command.target
-			? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
-		if (!target.Succeeded()) return MapTarget(target);
-		auto resolvedTarget = target.target;
-		const auto revalidated = RevalidateTarget(m_runtime, resolvedTarget, TmuxTargetKind::Pane, command.target, m_caller);
-		if (!revalidated.Succeeded()) return revalidated;
-		if (command.length && command.percentage) return Result(TmuxCommandResultCode::InvalidUsage, "conflicting-size");
+	if (command.Kind() == TmuxCommandKind::SplitWindow) {
+		const auto target = ResolveForOperation(m_runtime, snapshot, TmuxTargetKind::Pane, command.Target(), m_caller);
+		if (const auto* error = std::get_if<TmuxCommandResult>(&target)) return *error;
+		const auto& resolvedTarget = std::get<TmuxResolvedTarget>(target);
+		if (command.Length() && command.Percentage()) return Result(TmuxCommandResultCode::InvalidUsage, "conflicting-size");
 		TmuxSplitWindowRequest request{ resolvedTarget,
-			command.vertical ? TerminalPaneOrientation::Vertical : TerminalPaneOrientation::Horizontal,
-			command.directory, command.length, command.percentage, command.detached, resolvedTarget.revision };
-		auto result = MapRuntime(m_runtime.SplitWindow(request));
-		if (result.Succeeded() && command.printResult && result.paneId) {
-			if (command.format) {
+			command.Vertical() ? TerminalPaneOrientation::Vertical : TerminalPaneOrientation::Horizontal,
+			command.Directory(), command.Length(), command.Percentage(), command.Detached(), resolvedTarget.revision };
+		const auto runtime = m_runtime.SplitWindow(request);
+		std::string output;
+		if (runtime.Succeeded() && command.PrintResult() && runtime.paneId) {
+			if (command.Format()) {
 				const auto after = m_runtime.Snapshot();
-				const auto context = Context(after, resolvedTarget.sessionId, resolvedTarget.windowId, result.paneId);
-				const auto rendered = TmuxFormatEvaluator::Evaluate(*command.format, context, m_limits.formatLimits);
-				if (!rendered.Succeeded() || !AppendLine(result.stdoutText, rendered.value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::InvalidUsage, "format-error");
-			} else if (!AppendIdLine(result.stdoutText, '%', result.paneId->value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
+				const auto context = Context(after, resolvedTarget.sessionId, resolvedTarget.windowId, runtime.paneId);
+				const auto rendered = TmuxFormatEvaluator::Evaluate(*command.Format(), context, m_limits.formatLimits);
+				if (!rendered.Succeeded() || !AppendLine(output, rendered.value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::InvalidUsage, "format-error");
+			} else if (!AppendIdLine(output, '%', runtime.paneId->value, m_limits.maximumOutputBytes)) return Result(TmuxCommandResultCode::ResourceExhausted, "output-limit");
 		}
-		return result;
+		return MapRuntime(runtime, std::move(output));
 	}
 
-	const TmuxTargetKind targetKind = command.kind == TmuxCommandKind::SelectWindow || command.kind == TmuxCommandKind::KillWindow
-		? TmuxTargetKind::Window : command.kind == TmuxCommandKind::SelectPane || command.kind == TmuxCommandKind::KillPane
+	const TmuxTargetKind targetKind = command.Kind() == TmuxCommandKind::SelectWindow || command.Kind() == TmuxCommandKind::KillWindow
+		? TmuxTargetKind::Window : command.Kind() == TmuxCommandKind::SelectPane || command.Kind() == TmuxCommandKind::KillPane
 		? TmuxTargetKind::Pane : TmuxTargetKind::Session;
-	auto target = TmuxTargetResolver::Resolve(snapshot, targetKind, command.target
-		? std::optional<std::string_view>(*command.target) : std::nullopt, m_caller);
-	if (!target.Succeeded()) return MapTarget(target);
-	auto resolvedTarget = target.target;
-	const auto revalidated = RevalidateTarget(m_runtime, resolvedTarget, targetKind, command.target, m_caller);
-	if (!revalidated.Succeeded()) return revalidated;
-	TmuxRuntimeResult runtime;
-	if (command.kind == TmuxCommandKind::SelectWindow) runtime = m_runtime.SelectWindow(TmuxSelectRequest{ resolvedTarget, resolvedTarget.revision });
-	else if (command.kind == TmuxCommandKind::SelectPane) runtime = m_runtime.SelectPane(TmuxSelectRequest{ resolvedTarget, resolvedTarget.revision });
-	else if (command.kind == TmuxCommandKind::KillPane) runtime = m_runtime.ClosePane(TmuxCloseRequest{ resolvedTarget, resolvedTarget.revision });
-	else if (command.kind == TmuxCommandKind::KillWindow) runtime = m_runtime.CloseWindow(TmuxCloseRequest{ resolvedTarget, resolvedTarget.revision });
-	else if (command.kind == TmuxCommandKind::KillSession) runtime = m_runtime.CloseSession(TmuxCloseRequest{ resolvedTarget, resolvedTarget.revision });
-	else return Result(TmuxCommandResultCode::InternalError, "internal-error");
-	return MapRuntime(runtime);
+	const auto target = ResolveForOperation(m_runtime, snapshot, targetKind, command.Target(), m_caller);
+	if (const auto* error = std::get_if<TmuxCommandResult>(&target)) return *error;
+	const auto& resolvedTarget = std::get<TmuxResolvedTarget>(target);
+	if (command.Kind() == TmuxCommandKind::SelectWindow) return MapRuntime(m_runtime.SelectWindow(TmuxSelectRequest{ resolvedTarget, resolvedTarget.revision }));
+	if (command.Kind() == TmuxCommandKind::SelectPane) return MapRuntime(m_runtime.SelectPane(TmuxSelectRequest{ resolvedTarget, resolvedTarget.revision }));
+	if (command.Kind() == TmuxCommandKind::KillPane) return MapRuntime(m_runtime.ClosePane(TmuxCloseRequest{ resolvedTarget, resolvedTarget.revision }));
+	if (command.Kind() == TmuxCommandKind::KillWindow) return MapRuntime(m_runtime.CloseWindow(TmuxCloseRequest{ resolvedTarget, resolvedTarget.revision }));
+	if (command.Kind() == TmuxCommandKind::KillSession) return MapRuntime(m_runtime.CloseSession(TmuxCloseRequest{ resolvedTarget, resolvedTarget.revision }));
+	return Result(TmuxCommandResultCode::InternalError, "internal-error");
 }
 
 TmuxCommandResult TmuxCommandDispatcher::DispatchWait(const TmuxCommand& command,
 	const TmuxRuntimeSnapshot& snapshot)
 {
-	if (!command.channel || command.channel->empty()) return Result(TmuxCommandResultCode::InvalidUsage, "missing-channel");
-	const auto operation = command.signal ? TmuxWaitOperation::Signal : command.lock ? TmuxWaitOperation::Lock
-		: command.unlock ? TmuxWaitOperation::Unlock : TmuxWaitOperation::Wait;
-	TmuxWaitRequest request{ operation, *command.channel, std::chrono::steady_clock::now() + m_limits.maximumWait, snapshot.revision };
+	if (!command.Channel() || command.Channel()->empty()) return Result(TmuxCommandResultCode::InvalidUsage, "missing-channel");
+	const auto operation = command.Signal() ? TmuxWaitOperation::Signal : command.Lock() ? TmuxWaitOperation::Lock
+		: command.Unlock() ? TmuxWaitOperation::Unlock : TmuxWaitOperation::Wait;
+	TmuxWaitRequest request{ operation, *command.Channel(), std::chrono::steady_clock::now() + m_limits.maximumWait, snapshot.revision };
 	return MapRuntime(m_runtime.WaitFor(request));
 }
 

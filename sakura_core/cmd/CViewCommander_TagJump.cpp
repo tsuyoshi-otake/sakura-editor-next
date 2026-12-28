@@ -22,7 +22,9 @@
 */
 
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "CViewCommander.h"
+#include "cxx/WindowMessage.hpp"
 #include "CViewCommander_inline.h"
 #include <sakura/shareddata/SharedDataCapabilities.h>
 
@@ -30,13 +32,12 @@
 #include "dlg/CDlgCancel.h"// 2002/2/8 hor
 #include "dlg/CDlgTagJumpList.h"
 #include "dlg/CDlgTagsMake.h"	//@@@ 2003.05.12 MIK
-#include "CEditApp.h"
+#include "_main/CAppMode.h"
 #include "util/window.h"
 #include "util/module.h"
 #include "platform/process/InheritedHandleList.h"
 #include "util/string_ex2.h"
 #include "env/CSakuraEnvironment.h"
-#include "agent/CGrepAgent.h"
 #include "apiwrap/StdApi.h"
 #include "CSelectLang.h"
 #include "sakura_rc.h"
@@ -336,10 +337,10 @@ bool CViewCommander::Command_TagJumpNoMessage( bool bClose )
 		}else{
 			break;
 		}
-		ptXY.y--;
+		--ptXY.y;
 
-		for( ; 0 <= ptXY.y; ptXY.y-- ){
-			pLine = GetDocument()->m_cDocLineMgr.GetLine(ptXY.GetY2())->GetDocLineStrWithEOL(&nLineLen);
+		for( ; 0 <= ptXY.y; --ptXY.y ){
+			pLine = CDocLine::GetDocLineStrWithEOL_Safe(GetDocument()->m_cDocLineMgr.GetLine(ptXY.GetY2()), &nLineLen);
 			if( nullptr == pLine ){
 				break;
 			}
@@ -418,7 +419,7 @@ bool CViewCommander::Command_TagJumpNoMessage( bool bClose )
 	}while(0);
 
 	if (strJumpToFile.empty()) {
-		pLine = GetDocument()->m_cDocLineMgr.GetLine(ptXYOrg.GetY2())->GetDocLineStrWithEOL(&nLineLen);
+		pLine = CDocLine::GetDocLineStrWithEOL_Safe(GetDocument()->m_cDocLineMgr.GetLine(ptXYOrg.GetY2()), &nLineLen);
 		if( nullptr == pLine ){
 			return false;
 		}
@@ -479,25 +480,18 @@ bool CViewCommander::Command_TagJumpNoMessage( bool bClose )
 /* タグジャンプバック */
 void CViewCommander::Command_TAGJUMPBACK( void )
 {
-// 2004/06/21 novice タグジャンプ機能追加
-	TagJump tagJump;
-
-	/* タグジャンプ情報の参照 */
-	if( !CTagJumpManager().PopTagJump(&tagJump) || !IsSakuraMainWindow(tagJump.hwndReferer) ){
+	auto& mapping = *GetEditWindow()->GetShareData();
+	const auto jump = mapping.TagJumps().Pop();
+	if (!jump || !IsSakuraMainWindow(jump->Source())) {
+		// A closed source retires only that history entry.
 		m_pCommanderView->SendStatusMessage(LS(STR_ERR_TAGJMPBK1));
-		// 2004.07.10 Moca m_TagJumpNumを0にしなくてもいいと思う
-		// GetDllShareData().m_TagJumpNum = 0;
 		return;
 	}
 
-	/* アクティブにする */
-	ActivateFrameWindow( tagJump.hwndReferer );
-
-	/* カーソルを移動させる */
-	GetDllShareData().m_sWorkBuffer.m_LogicPoint = tagJump.point;
-	::SendMessageAny( tagJump.hwndReferer, MYWM_SETCARETPOS, 0, 0 );
-
-	return;
+	ActivateFrameWindow(jump->Source());
+	// Publish the logical position immediately before the synchronous read.
+	mapping.Exchange().Caret() = jump->Position();
+	cxx::WindowMessage::Send(jump->Source(), MYWM_SETCARETPOS);
 }
 
 /*
@@ -526,7 +520,7 @@ bool CViewCommander::Command_TagsMake( void )
 
 	//ダイアログを表示する
 	CDlgTagsMake	cDlgTagsMake;
-	if( !cDlgTagsMake.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), 0, szTargetPath ) ) return false;
+	if( !cDlgTagsMake.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd(), szTargetPath) ) return false;
 
 	WCHAR	cmdline[1024];
 	/* exeのあるフォルダー */
@@ -546,9 +540,6 @@ bool CViewCommander::Command_TagsMake( void )
 	CDlgCancel	cDlgCancel;
 	CWaitCursor	cWaitCursor( m_pCommanderView->GetHwnd() );
 
-	PROCESS_INFORMATION	pi;
-	ZeroMemory( &pi, sizeof(pi) );
-
 	//子プロセスの標準出力と接続するパイプを作成
 	SECURITY_ATTRIBUTES	sa;
 	ZeroMemory( &sa, sizeof(sa) );
@@ -562,10 +553,11 @@ bool CViewCommander::Command_TagsMake( void )
 		return false;
 	}
 
-	//継承不能にする
-	DuplicateHandle( GetCurrentProcess(), hStdOutRead,
-				GetCurrentProcess(), nullptr,
-				0, FALSE, DUPLICATE_SAME_ACCESS );
+	using Launch = platform::process::ChildProcessLaunch;
+	Launch::Handle outputRead{ hStdOutRead };
+	Launch::Handle outputWrite{ hStdOutWrite };
+	// 読み取り側は親だけが使用する。ハンドルを複製せずに継承を解除する。
+	if( !::SetHandleInformation(hStdOutRead, HANDLE_FLAG_INHERIT, 0) ) return false;
 
 	//CreateProcessに渡すSTARTUPINFOを作成
 	// 継承するハンドルをPROC_THREAD_ATTRIBUTE_HANDLE_LISTで明示し、
@@ -606,30 +598,31 @@ bool CViewCommander::Command_TagsMake( void )
 
 	//コマンドライン実行
 	// ハンドルリストの構築に失敗した場合も起動失敗として扱う
-	BOOL bProcessResult = cInheritHandles.Prepare()
-		&& CreateProcess(
-			nullptr, cmdline, nullptr, nullptr, cInheritHandles.InheritHandles(),
-			CREATE_NEW_CONSOLE | cInheritHandles.AdditionalCreationFlags(),
-			nullptr, cDlgTagsMake.m_szPath, cInheritHandles.LaunchStartupInfo(), &pi
-		);
-	if( !bProcessResult )
+	Launch child;
+	const auto closeBeforeMessage = [&] {
+		outputWrite.reset(nullptr);
+		outputRead.reset(nullptr);
+		child.Close();
+		cDlgCancel.CloseDialog( TRUE );
+	};
+	if( !cInheritHandles.Prepare() ||
+		child.Start(nullptr, cmdline, cInheritHandles, CREATE_NEW_CONSOLE, cDlgTagsMake.m_szPath) != ERROR_SUCCESS )
 	{
 		WarningMessage( m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD04), cmdline );
 		goto finish;
 	}
 
 	{
+		const auto& pi = child.Info();
 		DWORD	read_cnt;
 		DWORD	new_cnt;
 		char	work[1024];
 		bool	bLoopFlag = true;
 
 		//中断ダイアログ表示
-		HWND	hwndCancel;
-		HWND	hwndMsg;
-		hwndCancel = cDlgCancel.DoModeless( G_AppInstance(), m_pCommanderView->m_hwndParent, IDD_EXECRUNNING );
-		hwndMsg = ::GetDlgItem( hwndCancel, IDC_STATIC_CMD );
-		SetWindowText( hwndMsg, LS(STR_ERR_CEDITVIEW_CMD05) );
+		if (const auto progress = cDlgCancel.DoModeless(G_AppInstance(), m_pCommanderView->GetPaneWindow(), IDD_EXECRUNNING)) {
+			::SetDlgItemTextW(progress, IDC_STATIC_CMD, LS(STR_ERR_CEDITVIEW_CMD05));
+		}
 
 		//実行結果の取り込み
 		do {
@@ -679,12 +672,7 @@ bool CViewCommander::Command_TagsMake( void )
 					//	何か出力されたらエラーメッセージと見なす．
 					else {
 						//終了処理
-						CloseHandle( hStdOutWrite );
-						CloseHandle( hStdOutRead  );
-						if( pi.hProcess ) CloseHandle( pi.hProcess );
-						if( pi.hThread  ) CloseHandle( pi.hThread  );
-
-						cDlgCancel.CloseDialog( TRUE );
+						closeBeforeMessage();
 
 						work[ read_cnt ] = L'\0';	// Nov. 15, 2003 genta 表示用に0終端する
 						WarningMessage( m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD06), work ); // 2003.11.09 じゅうじ
@@ -699,12 +687,7 @@ bool CViewCommander::Command_TagsMake( void )
 
 finish:
 	//終了処理
-	CloseHandle( hStdOutWrite );
-	CloseHandle( hStdOutRead  );
-	if( pi.hProcess ) CloseHandle( pi.hProcess );
-	if( pi.hThread  ) CloseHandle( pi.hThread  );
-
-	cDlgCancel.CloseDialog( TRUE );
+	closeBeforeMessage();
 
 	InfoMessage(m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD07));
 
@@ -750,12 +733,11 @@ bool CViewCommander::Command_TagJumpByTagsFile( bool bClose )
 	cDlgTagJumpList.SetFileName( szDirFile );
 	cDlgTagJumpList.SetKeyword(cmemKeyW.GetStringPtr());
 
-	int nMatchAll = cDlgTagJumpList.FindDirectTagJump();
+	const int nMatchAll = cDlgTagJumpList.FindDirectTagJump();
 
 	//複数あれば選択してもらう。
 	if( 1 < nMatchAll ){
-		if( ! cDlgTagJumpList.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)0 ) ){
-			nMatchAll = 0;
+		if( ! cDlgTagJumpList.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd()) ){
 			return true;	//キャンセル
 		}
 	}
@@ -796,7 +778,7 @@ bool CViewCommander::Command_TagJumpByTagsFileKeyword( const wchar_t* keyword )
 	cDlgTagJumpList.SetFileName( szCurrentPath );
 	cDlgTagJumpList.SetKeyword( keyword );
 
-	if( ! cDlgTagJumpList.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), 0 ) )
+	if( ! cDlgTagJumpList.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd()) )
 	{
 		return true;	//キャンセル
 	}
@@ -816,13 +798,14 @@ bool CViewCommander::Command_TagJumpByTagsFileKeyword( const wchar_t* keyword )
 */
 bool CViewCommander::Sub_PreProcTagJumpByTagsFile( WCHAR* szCurrentPath, int count )
 {
-	if( count ) szCurrentPath[0] = L'\0';
+	if( count <= 0 ) return false;
+	szCurrentPath[0] = L'\0';
 
 	// 実行可能確認
 	if( ! GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
 		// 2010.04.02 (無題)でもタグジャンプできるように
 		// Grep、アウトプットは行番号タグジャンプがあるので無効にする(要検討)
-		if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode ||
+		if( GetDocument()->IsGrepMode() ||
 		    CAppMode::getInstance()->IsDebugMode() ){
 		    return false;
 		}
@@ -830,20 +813,22 @@ bool CViewCommander::Sub_PreProcTagJumpByTagsFile( WCHAR* szCurrentPath, int cou
 
 	// 基準ファイル名の設定
 	if( GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
-		wcscpy( szCurrentPath, GetDocument()->m_cDocFile.GetFilePath() );
+		return auto_strcpy_s(szCurrentPath, count, GetDocument()->m_cDocFile.GetFilePath()) == 0;
 	}else{
-		if( 0 == ::GetCurrentDirectory( count - int(std::size(L"\\dmy")) - MAX_TYPES_EXTS, szCurrentPath ) ){
+		const DWORD length = ::GetCurrentDirectory(count, szCurrentPath);
+		if( length == 0 || length >= static_cast<DWORD>(count) ){
 			return false;
 		}
 		// (無題)でもファイル名を要求してくるのでダミーをつける
 		// 現在のタイプ別の1番目の拡張子を拝借
 		WCHAR szExts[MAX_TYPES_EXTS];
-		CDocTypeManager::GetFirstExt(m_pCommanderView->m_pTypeData->m_szTypeExts, szExts, int(std::size(szExts)));
+		CDocTypeManager::GetFirstExt(m_pCommanderView->m_pTypeData->Extensions(), szExts, int(std::size(szExts)));
 		auto nExtLen = wcsnlen_s(szExts, std::size(szExts) );
-		wcscat( szCurrentPath, L"\\dmy" );
+		if( length + 4 + (nExtLen ? nExtLen + 1 : 0) >= static_cast<size_t>(count) ) return false;
+		wcscat_s( szCurrentPath, count, L"\\dmy" );
 		if( nExtLen ){
-			wcscat( szCurrentPath, L"." );
-			wcscat( szCurrentPath, szExts );
+			wcscat_s( szCurrentPath, count, L"." );
+			wcscat_s( szCurrentPath, count, szExts );
 		}
 	}
 	return true;

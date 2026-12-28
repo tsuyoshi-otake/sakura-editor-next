@@ -10,15 +10,15 @@
 #pragma once
 
 #include "config/WorkspaceContextTypes.h"
+#include "platform/foundation/LockedModel.h"
 #include "workbench/tasks/TaskConfigurationCatalog.h"
 
 #include <cstdint>
 #include <map>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::tasks {
@@ -26,14 +26,23 @@ namespace workbench::tasks {
 //! A copied folder-scoped value.  An empty catalog means that the folder is
 //! known but neither its `.vscode/tasks.json` nor the workspace fallback has
 //! an accepted Tasks document.  It is not a request to use another folder.
-struct FolderTaskCatalogSnapshot final {
-	platform::uri::Uri folderUri;
-	TaskConfigurationCatalogSnapshot catalog;
+class FolderTaskCatalogSnapshot final {
+public:
+	FolderTaskCatalogSnapshot(platform::uri::Uri folder, TaskConfigurationCatalogSnapshot selected)
+		: m_folderUri(std::move(folder)), m_catalog(std::move(selected)) {}
+
+	[[nodiscard]] const platform::uri::Uri& FolderUri() const noexcept { return m_folderUri; }
+	[[nodiscard]] const TaskConfigurationCatalogSnapshot& Catalog() const & noexcept { return m_catalog; }
+	[[nodiscard]] TaskConfigurationCatalogSnapshot Catalog() && { return std::move(m_catalog); }
+
+private:
+	platform::uri::Uri m_folderUri;
+	TaskConfigurationCatalogSnapshot m_catalog;
 };
 
 struct TaskCommandSelection final {
-	std::vector<TaskConfigurationDefinition> candidates;
-	bool runDirectly = false;
+	const std::vector<TaskConfigurationDefinition> candidates{};
+	const bool runDirectly{};
 };
 
 //! Empty group means Run Task. Build/test prefer the group's defaults across
@@ -43,12 +52,12 @@ struct TaskCommandSelection final {
 
 struct FolderTaskCatalogRegistrySnapshot final {
 	//! The maximum current workspace/artifact generation observed at reconcile.
-	std::uint64_t generation = 0;
+	const std::uint64_t generation = 0;
 	//! Advances only when a caller-visible slot, generation, or stopped state changes.
-	std::uint64_t revision = 0;
-	bool stopped = false;
+	const std::uint64_t revision = 0;
+	const bool stopped = false;
 	//! Sorted by canonical URI identity, never by workspace-folder input order.
-	std::vector<FolderTaskCatalogSnapshot> folders;
+	const std::vector<FolderTaskCatalogSnapshot> folders;
 };
 
 enum class EFolderTaskCatalogRegistryStatus : std::uint8_t {
@@ -63,14 +72,21 @@ enum class EFolderTaskCatalogRegistryStatus : std::uint8_t {
 };
 
 struct FolderTaskCatalogRegistryResult final {
-	EFolderTaskCatalogRegistryStatus status = EFolderTaskCatalogRegistryStatus::Exception;
-	std::string diagnostic;
+	FolderTaskCatalogRegistryResult() = default;
+	FolderTaskCatalogRegistryResult(EFolderTaskCatalogRegistryStatus outcome, std::string detail) noexcept
+		: status(outcome), m_diagnostic(std::move(detail)) {}
+
+	const EFolderTaskCatalogRegistryStatus status = EFolderTaskCatalogRegistryStatus::Exception;
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EFolderTaskCatalogRegistryStatus::Applied
 			|| status == EFolderTaskCatalogRegistryStatus::NoChange;
 	}
+
+private:
+	std::string m_diagnostic;
 };
 
 //! Owns one pure CTaskConfigurationCatalog per explicit semantic workspace
@@ -93,24 +109,35 @@ public:
 		const platform::uri::Uri& folderUri) const;
 
 private:
-	struct Slot final {
-		platform::uri::Uri folderUri;
-		std::wstring selectionIdentity;
-		std::uint64_t selectionGeneration = 0;
-		std::uint64_t selectionRevision = 0;
-		std::unique_ptr<CTaskConfigurationCatalog> catalog;
+	//! Construct in a fresh map. A rejected selection discards the whole map
+	//! before any reader can observe a catalog with a different source fence.
+	class Slot final {
+	public:
+		explicit Slot(const platform::uri::Uri& uri) : m_folderUri(uri) {}
+		[[nodiscard]] TaskConfigurationCatalogResult Load(const workspace::TasksDocumentSnapshot& selected);
+		[[nodiscard]] bool SameSelection(const Slot& other) const noexcept;
+		[[nodiscard]] FolderTaskCatalogSnapshot Snapshot() const { return { m_folderUri, m_catalog.Snapshot() }; }
+		void Stop() noexcept { static_cast<void>(m_catalog.Stop()); }
+
+	private:
+		const platform::uri::Uri m_folderUri;
+		std::wstring m_identity;
+		std::uint64_t m_generation{};
+		std::uint64_t m_revision{};
+		CTaskConfigurationCatalog m_catalog;
 	};
 
-	[[nodiscard]] static bool IsEquivalent(
-		const std::map<std::wstring, Slot, std::less<>>& left,
-		const std::map<std::wstring, Slot, std::less<>>& right) noexcept;
-	[[nodiscard]] FolderTaskCatalogRegistrySnapshot SnapshotLocked() const;
+	using Slots = std::map<std::wstring, Slot, std::less<>>;
+	[[nodiscard]] static bool IsEquivalent(const Slots& left, const Slots& right) noexcept;
 
-	mutable std::mutex m_mutex;
-	std::uint64_t m_generation = 0;
-	std::uint64_t m_revision = 0;
-	bool m_stopped = false;
-	std::map<std::wstring, Slot, std::less<>> m_slots;
+	class Registry final {
+		friend class CFolderTaskCatalogRegistry;
+		std::uint64_t generation = 0;
+		std::uint64_t revision = 0;
+		bool stopped = false;
+		Slots slots;
+	};
+	platform::foundation::LockedModel<Registry> m_registry;
 };
 
 } // namespace workbench::tasks

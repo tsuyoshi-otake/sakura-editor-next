@@ -63,12 +63,6 @@ CControlPlatformStatusbarVisibilityMementoStore::Address() const noexcept
 	return address.IsValid() ? std::optional(address) : std::nullopt;
 }
 
-bool CControlPlatformStatusbarVisibilityMementoStore::IsExpectedProfile(
-	const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept
-{
-	return coordinates.generation != 0 && coordinates.profileId == m_canonicalProfileId;
-}
-
 workbench::statusbar::StatusbarMementoLoadResult
 CControlPlatformStatusbarVisibilityMementoStore::Load()
 {
@@ -78,25 +72,23 @@ CControlPlatformStatusbarVisibilityMementoStore::Load()
 	const auto address = Address();
 	if (!address) return { LoadStatus::Failed, std::nullopt, L"invalid status bar storage address" };
 	const auto before = m_runtime.StorageCacheCoordinates();
-	if (before.code != platform::controlipc::EEditorControlStorageCacheCoordinateCode::Ready
-		|| !before.coordinates || !IsExpectedProfile(*before.coordinates)) {
+	if (!before.IsReady() || !before.Coordinates()->IsForProfile(m_canonicalProfileId)) {
 		return { LoadStatus::Unavailable, std::nullopt, L"status bar storage cache is unavailable" };
 	}
 	const auto entry = m_runtime.Find(*address);
 	const auto after = m_runtime.StorageCacheCoordinates();
-	if (after.code != platform::controlipc::EEditorControlStorageCacheCoordinateCode::Ready
-		|| !after.coordinates || !IsExpectedProfile(*after.coordinates)
-		|| *before.coordinates != *after.coordinates) {
+	if (!after.IsReady() || !after.Coordinates()->IsForProfile(m_canonicalProfileId)
+		|| *before.Coordinates() != *after.Coordinates()) {
 		return { LoadStatus::Unavailable, std::nullopt, L"status bar storage cache changed during load" };
 	}
-	m_coordinates = *after.coordinates;
+	m_coordinates = *after.Coordinates();
 	m_canonicalPayload.reset();
 	if (!entry) return { LoadStatus::NotFound, std::vector<std::string>{}, {} };
-	if (entry->address != *address || entry->target != platform::storage::EStorageTarget::User) {
+	if (entry->Address() != *address || entry->Target() != platform::storage::EStorageTarget::User) {
 		m_invalidStoredMemento = true;
 		return { LoadStatus::Invalid, std::nullopt, L"invalid status bar visibility storage target" };
 	}
-	auto decoded = workbench::statusbar::StatusbarVisibilityMementoCodec::Decode(entry->value);
+	auto decoded = workbench::statusbar::StatusbarVisibilityMementoCodec::Decode(entry->Value());
 	if (!decoded) {
 		m_invalidStoredMemento = true;
 		return { LoadStatus::Invalid, std::nullopt, L"invalid status bar visibility payload" };
@@ -120,20 +112,17 @@ CControlPlatformStatusbarVisibilityMementoStore::Save(const std::vector<std::str
 	const std::string operationId = GenerateOperationId();
 	if (operationId.empty()) return { SaveStatus::Failed, L"status bar visibility operation identity failed" };
 	const platform::storage::StorageMutationRequest request{
-		.operationId = operationId,
-		.expectedRevision = m_coordinates->storageRevision,
-		.mutations = { { *address, platform::storage::EStorageTarget::User, *payload } },
+		operationId,
+		m_coordinates->StorageRevision(),
+		{ { *address, platform::storage::EStorageTarget::User, *payload } },
 	};
 	auto result = m_runtime.Apply(request);
-	if (result.code == platform::controlipc::EEditorControlStorageApplyCode::RetryWithSameOperationId) {
+	if (result.Code() == platform::controlipc::EEditorControlStorageApplyCode::RetryWithSameOperationId) {
 		result = m_runtime.Apply(request);
 	}
-	if (result.code == platform::controlipc::EEditorControlStorageApplyCode::Succeeded
-		|| result.code == platform::controlipc::EEditorControlStorageApplyCode::NotApplicable) {
-		if (result.storageResult && result.storageResult->revision > m_coordinates->storageRevision) {
-			m_coordinates->storageRevision = result.storageResult->revision;
-		}
+	if (result.Succeeded()) {
+		m_coordinates->Observe(result);
 		m_canonicalPayload = *payload;
 	}
-	return SaveResultFor(result.code);
+	return SaveResultFor(result.Code());
 }

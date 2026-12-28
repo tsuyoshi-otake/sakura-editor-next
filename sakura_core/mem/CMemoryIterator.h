@@ -23,7 +23,7 @@
 #include "doc/layout/CLayout.h"
 #include "doc/layout/CTsvModeInfo.h"
 #include "doc/logic/CDocLine.h"
-#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "mem/CNativeW.h"
 
 /*-----------------------------------------------------------------------
@@ -36,12 +36,14 @@ class CMemoryIterator
 {
 public:
 	//CDocLine用コンストラクタ
-	CMemoryIterator( const CDocLine* pcT, CLayoutInt nTabSpace, const CTsvModeInfo& tsvInfo, CPixelXInt nCharDx, CPixelXInt nSpacing )
+	CMemoryIterator( const CDocLine* pcT, CLayoutInt nTabSpace, const CTsvModeInfo& tsvInfo, CPixelXInt nCharDx, CPixelXInt nSpacing,
+		bool enableExtendedEol = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol() )
 	: m_pLine( pcT ? pcT->GetPtr() : nullptr )
 	, m_nLineLen( pcT ? pcT->GetLengthWithEOL() : 0 )
 	, m_nTabSpace( nTabSpace )
 	, m_tsvInfo( tsvInfo )
 	, m_nIndent( CLayoutInt(0) )
+	, m_enableExtendedEol(enableExtendedEol)
 	, m_nSpacing(nSpacing)
 	, m_nTabPadding(nCharDx - 1)
 	, m_nTabSpaceDx((Int)nTabSpace + nCharDx - 1)
@@ -50,12 +52,14 @@ public:
 	}
 
 	//CLayout用コンストラクタ
-	CMemoryIterator( const CLayout* pcT, CLayoutInt nTabSpace, const CTsvModeInfo& tsvInfo, CPixelXInt nCharDx, CPixelXInt nSpacing )
+	CMemoryIterator( const CLayout* pcT, CLayoutInt nTabSpace, const CTsvModeInfo& tsvInfo, CPixelXInt nCharDx, CPixelXInt nSpacing,
+		bool enableExtendedEol = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol() )
 	: m_pLine( pcT ? pcT->GetPtr() : nullptr )
 	, m_nLineLen( pcT ? pcT->GetLengthWithEOL() : 0 )
 	, m_nTabSpace( nTabSpace )
 	, m_tsvInfo( tsvInfo )
 	, m_nIndent( pcT ? pcT->GetIndent() : CLayoutInt(0) )
+	, m_enableExtendedEol(enableExtendedEol)
 	, m_nSpacing(nSpacing)
 	, m_nTabPadding(nCharDx - 1)
 	, m_nTabSpaceDx((Int)nTabSpace + nCharDx - 1)
@@ -92,21 +96,16 @@ public:
 			m_nIndex_Delta = CLogicInt(1);
 
 		//桁増分を計算
-		if (m_pLine[m_nIndex] == WCODE::TAB){
-			if (m_tsvInfo.m_nTsvMode == TSV_MODE_TSV) {
-				m_nColumn_Delta = m_tsvInfo.GetActualTabLength(m_nColumn, m_tsvInfo.m_nMaxCharLayoutX);
-			}
-			else if (m_tsvInfo.m_nTsvMode == TSV_MODE_CSV) {
+		if (m_tsvInfo.IsSeparator(m_pLine[m_nIndex])) {
+			m_nColumn_Delta = m_tsvInfo.GetActualTabLength(m_nColumn);
+		} else if (m_pLine[m_nIndex] == WCODE::TAB) {
+			if (m_tsvInfo.Mode() == TSV_MODE_CSV) {
 				m_nColumn_Delta = m_nTabPadding;
-			}
-			else {
+			} else {
 				m_nColumn_Delta = m_nTabSpaceDx - (m_nColumn + m_nTabPadding) % m_nTabSpace;
 			}
-		} else if (m_pLine[m_nIndex] == L',' && m_tsvInfo.m_nTsvMode == TSV_MODE_CSV){
-			m_nColumn_Delta = m_tsvInfo.GetActualTabLength(m_nColumn, m_tsvInfo.m_nMaxCharLayoutX);
 		}else{
-			m_nColumn_Delta = CNativeW::GetColmOfChar( m_pLine, m_nLineLen, m_nIndex,
-				GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol );
+			m_nColumn_Delta = CNativeW::GetColmOfChar(m_pLine, m_nLineLen, m_nIndex, m_enableExtendedEol);
 			if( m_nSpacing ){
 				m_nColumn_Delta += CLayoutXInt(CNativeW::GetKetaOfChar(m_pLine, m_nLineLen, m_nIndex) * m_nSpacing);
 			}
@@ -139,6 +138,7 @@ private:
 	const CLayoutInt	m_nTabSpace;
 	const CTsvModeInfo&	m_tsvInfo;
 	const CLayoutInt	m_nIndent;
+	const bool			m_enableExtendedEol;
 
 	const CPixelXInt	m_nSpacing;		//文字隙間(px)
 	const CPixelXInt	m_nTabPadding;	//タブ幅最少値-1

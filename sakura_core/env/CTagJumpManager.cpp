@@ -10,56 +10,36 @@
 */
 
 #include "StdAfx.h"
-#include "env/DLLSHAREDATA.h"
+#include "env/CTagJumpManager.h"
 
-#include "CTagJumpManager.h"
-
-/*!
-	@brief タグジャンプ情報の保存
-
-	タグジャンプするときに、タグジャンプ先の情報を保存する。
-
-	@param[in] pTagJump 保存するタグジャンプ情報
-	@retval true	保存成功
-	@retval false	保存失敗
-
-	@date 2004/06/21 新規作成
-	@date 2004/06/22 Moca 一杯になったら一番古い情報を削除しそこに新しい情報を入れる
-*/
-void CTagJumpManager::PushTagJump(const TagJump *pTagJump)
+void SShare_TagJump::Reset() noexcept
 {
-	int i = m_pShareData->m_sTagJump.m_TagJumpTop + 1;
-	if( MAX_TAGJUMPNUM <= i ){
-		i = 0;
-	}
-	if( m_pShareData->m_sTagJump.m_TagJumpNum < MAX_TAGJUMPNUM ){
-		m_pShareData->m_sTagJump.m_TagJumpNum++;
-	}
-	m_pShareData->m_sTagJump.m_TagJump[i] = *pTagJump;
-	m_pShareData->m_sTagJump.m_TagJumpTop = i;
+	m_TagJumpNum = 0;
+	m_TagJumpTop = 0;
+	m_aTagJumpKeywords.clear();
+	SetMatchOptions(false, false);
 }
 
-/*!
-	@brief タグジャンプ情報の参照
-
-	タグジャンプバックするときに、タグジャンプ元の情報を参照する。
-
-	@param[out] pTagJump 参照するタグジャンプ情報
-	@retval true	参照成功
-	@retval false	参照失敗
-
-	@date 2004/06/21 新規作成
-	@date 2004/06/22 Moca SetTagJump変更による修正
-*/
-bool CTagJumpManager::PopTagJump(TagJump *pTagJump)
+void SShare_TagJump::SetMatchOptions(bool ignoreCase, bool partialMatch) noexcept
 {
-	if( 0 < m_pShareData->m_sTagJump.m_TagJumpNum ){
-		*pTagJump = m_pShareData->m_sTagJump.m_TagJump[m_pShareData->m_sTagJump.m_TagJumpTop--];
-		if( m_pShareData->m_sTagJump.m_TagJumpTop < 0 ){
-			m_pShareData->m_sTagJump.m_TagJumpTop = MAX_TAGJUMPNUM - 1;
-		}
-		m_pShareData->m_sTagJump.m_TagJumpNum--;
-		return true;
-	}
-	return false;
+	m_bTagJumpICase = ignoreCase;
+	m_bTagJumpPartialMatch = partialMatch;
+}
+
+// 2004.06.22 Moca 一杯になったら一番古い情報を削除しそこに新しい情報を入れる
+void SShare_TagJump::Push(TagJump item) noexcept
+{
+	const int next = (m_TagJumpTop + 1) % MAX_TAGJUMPNUM;
+	m_TagJump[next] = item;
+	m_TagJumpTop = next;
+	if (m_TagJumpNum < MAX_TAGJUMPNUM) ++m_TagJumpNum;
+}
+
+std::optional<TagJump> SShare_TagJump::Pop() noexcept
+{
+	if (m_TagJumpNum <= 0) return std::nullopt;
+	const auto item = m_TagJump[m_TagJumpTop];
+	m_TagJumpTop = (m_TagJumpTop + MAX_TAGJUMPNUM - 1) % MAX_TAGJUMPNUM;
+	--m_TagJumpNum;
+	return item;
 }

@@ -88,11 +88,29 @@ enum class BuildOutcome {
 };
 
 struct DiagramPoint {
-	int x = 0;
-	int y = 0;
+	const int x = 0;
+	const int y = 0;
 };
 
-struct DiagramNode {
+struct LayoutMetrics;
+struct BuildLimits;
+class Diagram;
+//! Returns the rendered width of a label, in device pixels.
+using MeasureText = std::function<int(std::wstring_view)>;
+
+class DiagramNode final {
+public:
+	[[nodiscard]] const std::wstring& Id() const noexcept { return id; }
+	[[nodiscard]] const std::wstring& Label() const noexcept { return label; }
+	[[nodiscard]] NodeShape Shape() const noexcept { return shape; }
+	[[nodiscard]] int X() const noexcept { return x; }
+	[[nodiscard]] int Y() const noexcept { return y; }
+	[[nodiscard]] int Width() const noexcept { return width; }
+	[[nodiscard]] int Height() const noexcept { return height; }
+
+private:
+	friend BuildOutcome BuildFlowchart(std::wstring_view, const LayoutMetrics&, const BuildLimits&,
+		const MeasureText&, Diagram*);
 	std::wstring id;
 	std::wstring label;
 	NodeShape shape = NodeShape::Rectangle;
@@ -103,7 +121,27 @@ struct DiagramNode {
 	int height = 0;
 };
 
-struct DiagramEdge {
+class DiagramEdge final {
+public:
+	[[nodiscard]] std::size_t From() const noexcept { return from; }
+	[[nodiscard]] std::size_t To() const noexcept { return to; }
+	[[nodiscard]] EdgeStyle Style() const noexcept { return style; }
+	[[nodiscard]] bool Arrow() const noexcept { return arrow; }
+	[[nodiscard]] const std::wstring& Label() const noexcept { return label; }
+	[[nodiscard]] const std::vector<DiagramPoint>& Points() const noexcept { return points; }
+	//! The label follows the middle segment of its completed route.
+	[[nodiscard]] DiagramPoint LabelCenter() const noexcept
+	{
+		if (points.size() < 2) return {};
+		const auto middle = points.size() / 2;
+		const auto& a = points[middle - 1];
+		const auto& b = points[middle];
+		return { (a.x + b.x) / 2, (a.y + b.y) / 2 };
+	}
+
+private:
+	friend BuildOutcome BuildFlowchart(std::wstring_view, const LayoutMetrics&, const BuildLimits&,
+		const MeasureText&, Diagram*);
 	std::size_t from = 0;
 	std::size_t to = 0;
 	EdgeStyle style = EdgeStyle::Solid;
@@ -112,11 +150,20 @@ struct DiagramEdge {
 	std::wstring label;
 	//! The routed polyline, always at least two points.
 	std::vector<DiagramPoint> points;
-	//! Centre of the edge label, meaningful only when `label` is non-empty.
-	DiagramPoint labelCenter;
+
 };
 
-struct Diagram {
+class Diagram final {
+public:
+	[[nodiscard]] Direction Flow() const noexcept { return direction; }
+	[[nodiscard]] const std::vector<DiagramNode>& Nodes() const noexcept { return nodes; }
+	[[nodiscard]] const std::vector<DiagramEdge>& Edges() const noexcept { return edges; }
+	[[nodiscard]] int Width() const noexcept { return width; }
+	[[nodiscard]] int Height() const noexcept { return height; }
+
+private:
+	friend BuildOutcome BuildFlowchart(std::wstring_view, const LayoutMetrics&, const BuildLimits&,
+		const MeasureText&, Diagram*);
 	Direction direction = Direction::TopDown;
 	std::vector<DiagramNode> nodes;
 	std::vector<DiagramEdge> edges;
@@ -126,15 +173,15 @@ struct Diagram {
 
 //! Spacing, in device pixels, that the caller has already scaled for its DPI.
 struct LayoutMetrics {
-	int nodePaddingX = 18;
-	int nodePaddingY = 10;
+	const int nodePaddingX = 18;
+	const int nodePaddingY = 10;
 	//! Gap between consecutive ranks, along the flow direction.
-	int rankSeparation = 44;
+	const int rankSeparation = 44;
 	//! Gap between siblings inside one rank.
-	int nodeSeparation = 26;
-	int minimumNodeWidth = 44;
-	int lineHeight = 20;
-	int edgeLabelPadding = 4;
+	const int nodeSeparation = 26;
+	const int minimumNodeWidth = 44;
+	const int lineHeight = 20;
+	const int edgeLabelPadding = 4;
 };
 
 /*!
@@ -144,13 +191,10 @@ struct LayoutMetrics {
 	so the caller shows the source instead of a diagram missing half its nodes.
 */
 struct BuildLimits {
-	std::size_t maximumNodes = 512;
-	std::size_t maximumEdges = 1024;
-	std::size_t maximumStatements = 4096;
+	const std::size_t maximumNodes = 512;
+	const std::size_t maximumEdges = 1024;
+	const std::size_t maximumStatements = 4096;
 };
-
-//! Returns the rendered width of a label, in device pixels.
-using MeasureText = std::function<int(std::wstring_view)>;
 
 /*!
 	@brief Parses and lays out a Mermaid flowchart

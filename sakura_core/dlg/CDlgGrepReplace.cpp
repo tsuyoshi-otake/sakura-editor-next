@@ -17,8 +17,9 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "dlg/CDlgGrepReplace.h"
-#include "view/CEditView.h"
+#include "_os/CClipboard.h"
 #include "func/Funccode.h"		// Stonee, 2001/03/12
 #include "util/module.h"
 #include "util/shell.h"
@@ -67,99 +68,52 @@ const DWORD p_helpids[] = {
 
 CDlgGrepReplace::CDlgGrepReplace()
 {
-	if( 0 < m_pShareData->m_sSearchKeywords.m_aReplaceKeys.size() ){
-		m_strText2 = m_pShareData->m_sSearchKeywords.m_aReplaceKeys[0];
+	if( 0 < m_pShareData->SearchHistory().m_aReplaceKeys.size() ){
+		m_strText2 = m_pShareData->SearchHistory().m_aReplaceKeys[0];
 	}
 	return;
 }
 
 /* モーダルダイアログの表示 */
-int CDlgGrepReplace::DoModal( HINSTANCE hInstance, HWND hwndParent, const WCHAR* pszCurrentFilePath, LPARAM lParam )
+bool CDlgGrepReplace::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, const WCHAR* currentFile)
 {
-	m_bSubFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSubFolder;			// Grep: サブフォルダーも検索
-	m_sSearchOption = m_pShareData->m_Common.m_sSearch.m_sSearchOption;		// 検索オプション
-	m_nGrepCharSet = m_pShareData->m_Common.m_sSearch.m_nGrepCharSet;			// 文字コードセット
-	m_nGrepOutputLineType = m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType;	// 行を出力するか該当部分だけ出力するか
-	m_nGrepOutputStyle = m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle;	// Grep: 出力形式
+	if (GetHwnd()) return false;
 	m_bPaste = false;
-	m_bBackup = m_pShareData->m_Common.m_sSearch.m_bGrepBackup;
-
-	if( m_szFile[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFiles.size() ){
-		wcscpy( m_szFile, m_pShareData->m_sSearchKeywords.m_aGrepFiles[0] );		/* 検索ファイル */
-	}
-	if( m_szFolder[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFolders.size() ){
-		wcscpy( m_szFolder, m_pShareData->m_sSearchKeywords.m_aGrepFolders[0] );	/* 検索フォルダー */
-	}
-	
-	/* 除外ファイル */
-	if (m_szExcludeFile[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-			wcscpy(m_szExcludeFile, m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0]);
-		}
-		else {
-			/* ユーザーの利便性向上のために除外ファイルに対して初期値を設定する */
-			wcscpy(m_szExcludeFile, DEFAULT_EXCLUDE_FILE_PATTERN);	/* 除外ファイル */
-
-			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFiles.push_back(DEFAULT_EXCLUDE_FILE_PATTERN);
-		}
-	}
-
-	/* 除外フォルダー */
-	if (m_szExcludeFolder[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-			wcscpy(m_szExcludeFolder, m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0]);
-		}
-		else {
-			/* ユーザーの利便性向上のために除外フォルダーに対して初期値を設定する */
-			wcscpy(m_szExcludeFolder, DEFAULT_EXCLUDE_FOLDER_PATTERN);	/* 除外フォルダー */
-			
-			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFolders.push_back(DEFAULT_EXCLUDE_FOLDER_PATTERN);
-		}
-	}
-
-	if( pszCurrentFilePath ){	// 2010.01.10 ryoji
-		wcscpy(m_szCurrentFilePath, pszCurrentFilePath);
-	}
-
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_GREP_REPLACE, lParam );
+	m_bBackup = m_pShareData->CommonSettings().m_sSearch.m_bGrepBackup;
+	PrepareSearch(currentFile);
+	return CDialog::DoModal(instance, parent, IDD_GREP_REPLACE) == TRUE;
 }
 
-BOOL CDlgGrepReplace::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgGrepReplace::OnInitDialog()
 {
-	_SetHwnd( hwndDlg );
-
 	/* コンボボックスのユーザー インターフェースを拡張インターフェースにする */
 	ApiWrap::Combo_SetExtendedUI( GetItemHwnd( IDC_COMBO_TEXT2 ), TRUE );
 
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT2), &m_cRecentReplace);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT2), m_cRecentReplace);
 
-	BOOL bRet = CDlgGrep::OnInitDialog( hwndDlg, wParam, lParam );
+	BOOL bRet = CDlgGrep::OnInitDialog();
 	if( !bRet ) return bRet;
 
-	HFONT hFontOld = (HFONT)::SendMessageAny( GetItemHwnd( IDC_COMBO_TEXT2 ), WM_GETFONT, 0, 0 );
-	HFONT hFont = SetMainFont( GetItemHwnd( IDC_COMBO_TEXT2 ) );
-	m_cFontText2.SetFont( hFontOld, hFont, GetItemHwnd( IDC_COMBO_TEXT2 ) );
+	SetMainFont(IDC_COMBO_TEXT2, m_cFontText2);
 
 	return bRet;
 }
 
-BOOL CDlgGrepReplace::OnCbnDropDown( HWND hwndCtl, int wID )
+BOOL CDlgGrepReplace::OnCbnDropDown(ControlSource control)
 {
-	switch( wID ){
+	switch( control.id ){
 	case IDC_COMBO_TEXT2:
-		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			const auto& keys = m_pShareData->m_sSearchKeywords.m_aReplaceKeys;
+		if ( ::SendMessage(control.sender, CB_GETCOUNT, 0L, 0L) == 0) {
+			const auto& keys = m_pShareData->SearchHistory().m_aReplaceKeys;
 			for( int i = 0; i < keys.size(); ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, keys[i] );
+				ApiWrap::Combo_AddString( control.sender, keys[i] );
 			}
 		}
 		break;
 	default:
 		break;
 	}
-	return CDlgGrep::OnCbnDropDown( hwndCtl, wID );
+	return CDlgGrep::OnCbnDropDown(control);
 }
 
 BOOL CDlgGrepReplace::OnDestroy()
@@ -178,9 +132,8 @@ BOOL CDlgGrepReplace::OnBnClicked( int wID )
 	case IDOK:
 		{
 			bool bStop = false;
-			CEditView* pcEditView = (CEditView*)m_lParam;
 			if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_PASTE ) &&
-				!pcEditView->m_pcEditDoc->m_cDocEditor.IsEnablePaste() ){
+				!CClipboard::HasValidData() ){
 				OkMessage( GetHwnd(), LS(STR_DLGREPLC_CLIPBOARD) );
 				::CheckDlgButton( GetHwnd(), IDC_CHK_PASTE, FALSE );
 				bStop = true;
@@ -227,7 +180,7 @@ int CDlgGrepReplace::GetData( void )
 	}
 
 	m_bBackup = IsDlgButtonCheckedBool( GetHwnd(), IDC_CHK_BACKUP );
-	m_pShareData->m_Common.m_sSearch.m_bGrepBackup = m_bBackup;
+	m_pShareData->EditCommonSettings().m_sSearch.m_bGrepBackup = m_bBackup;
 
 	if( !CDlgGrep::GetData() ){
 		return FALSE;
@@ -236,7 +189,7 @@ int CDlgGrepReplace::GetData( void )
 	if( m_strText2.size() < _MAX_PATH ){
 		CSearchKeywordManager().AddToReplaceKeyArr( m_strText2.c_str() );
 	}
-	m_nReplaceKeySequence = GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence;
+	m_nReplaceKeySequence = m_pShareData->CommonSettings().m_sSearch.m_nReplaceKeySequence;
 
 	return TRUE;
 }

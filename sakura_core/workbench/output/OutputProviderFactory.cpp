@@ -8,6 +8,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/output/OutputProviderFactory.h"
 
@@ -37,13 +38,7 @@ OutputProviderFactoryResult Failed(
 			|| health.lifecycle == EOutputProviderLifecycle::Ready)) {
 		health.lifecycle = EOutputProviderLifecycle::Unavailable;
 	}
-	return {
-		.status = status,
-		.kind = kind,
-		.provider = nullptr,
-		.diagnostic = std::move(diagnostic),
-		.health = health,
-	};
+	return { std::move(diagnostic), health };
 }
 
 [[nodiscard]] OutputProviderHealthSnapshot InitialHealth(
@@ -103,25 +98,17 @@ OutputProviderFactoryResult CreateOutputProvider(
 	const OutputProviderFactoryRequest& request,
 	const OutputProviderFactoryDependencies& dependencies)
 {
-	try {
-		OutputProviderCreator creator;
-		bool testOverrideActive{};
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> OutputProviderFactoryResult {
+		const auto* selected = dependencies.OverrideFor(request.kind);
+		const bool testOverrideActive = selected != nullptr;
 		switch (request.kind) {
 		case EOutputProviderKind::Cpp:
-			creator = dependencies.testCppCreator;
-			if (!creator) {
-				return {
-					.status = EOutputProviderFactoryStatus::Created,
-					.kind = request.kind,
-					.provider = std::make_unique<OutputService>(request.limits),
-					.diagnostic = {},
-					.health = ReadyHealth(request.kind, false),
-				};
+			if (!selected) {
+				return { std::make_unique<OutputService>(request.limits), ReadyHealth(request.kind, false) };
 			}
-			testOverrideActive = true;
 			break;
 		case EOutputProviderKind::Rust:
-			if (!dependencies.testRustCreator) {
+			if (!selected) {
 		#if defined(SAKURA_OUTPUT_BACKEND_RUST)
 			auto provider = std::make_unique<OutputServiceRustProvider>(request.limits);
 			auto health = provider->Health();
@@ -130,13 +117,7 @@ OutputProviderFactoryResult CreateOutputProvider(
 					"Rust Output provider is unavailable", health);
 			}
 			health.factoryStatus = EOutputProviderFactoryStatus::Created;
-			return {
-				.status = EOutputProviderFactoryStatus::Created,
-				.kind = request.kind,
-				.provider = std::move(provider),
-				.diagnostic = {},
-				.health = health,
-			};
+			return { std::move(provider), health };
 		#else
 			auto health = InitialHealth(request.kind);
 			health.lifecycle = EOutputProviderLifecycle::Unavailable;
@@ -148,8 +129,6 @@ OutputProviderFactoryResult CreateOutputProvider(
 					"Rust Output provider is unavailable", health);
 		#endif
 			}
-			creator = dependencies.testRustCreator;
-			testOverrideActive = true;
 			break;
 		default:
 		{
@@ -163,6 +142,8 @@ OutputProviderFactoryResult CreateOutputProvider(
 		}
 		}
 
+		// Keep an independent callable during reentrant test composition.
+		const auto creator = *selected;
 		auto provider = creator(request.limits);
 		if (!provider) {
 			return Failed(request.kind, EOutputProviderFactoryStatus::InitializationFailed,
@@ -206,37 +187,16 @@ OutputProviderFactoryResult CreateOutputProvider(
 			health.initializationStage = EOutputProviderInitializationStage::Ready;
 		}
 		if (health.counters.initializationAttempts == 0) health.counters.initializationAttempts = 1;
-		return {
-			.status = EOutputProviderFactoryStatus::Created,
-			.kind = request.kind,
-			.provider = std::move(provider),
-			.diagnostic = {},
-			.health = health,
-		};
-	}
-	catch (const std::exception&) {
-		// The exception payload is optional diagnostics. Do not copy exception.what()
-		// here: this catch is part of the typed fail-closed boundary and constructing
-		// a richer string could throw again while reporting the original failure.
+		return { std::move(provider), health };
+	}, [&] {
+		// Keep the diagnostic independent of the creator's exception object.
+		// Copying its payload could fail while handling the original failure.
 		return Failed(request.kind, EOutputProviderFactoryStatus::InitializationFailed,
 			request.kind == EOutputProviderKind::Rust
 				? "Rust Output provider initialization threw"
 				: "C++ Output provider initialization threw",
-			InitializationFailureHealth(request.kind,
-				request.kind == EOutputProviderKind::Rust
-					? static_cast<bool>(dependencies.testRustCreator)
-					: static_cast<bool>(dependencies.testCppCreator)));
-	}
-	catch (...) {
-		return Failed(request.kind, EOutputProviderFactoryStatus::InitializationFailed,
-			request.kind == EOutputProviderKind::Rust
-				? "Rust Output provider initialization threw"
-				: "C++ Output provider initialization threw",
-			InitializationFailureHealth(request.kind,
-				request.kind == EOutputProviderKind::Rust
-					? static_cast<bool>(dependencies.testRustCreator)
-					: static_cast<bool>(dependencies.testCppCreator)));
-	}
+			InitializationFailureHealth(request.kind, dependencies.OverrideFor(request.kind) != nullptr));
+	});
 }
 
 } // namespace workbench::output

@@ -7,6 +7,7 @@
 #include <sakura/controlipc/ControlIpcTransport.h>
 
 #include <sakura/controlipc/ControlIpcSecurity.h>
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/security/CurrentUserSecurityAttributes.h>
 
 #include <Windows.h>
@@ -15,8 +16,13 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <mutex>
+#include <new>
+#include <optional>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -82,17 +88,6 @@ DWORD RemainingMilliseconds(std::chrono::steady_clock::time_point deadline) noex
 	const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
 	if (remaining <= 0) return 0;
 	return static_cast<DWORD>((std::min)(remaining, static_cast<long long>((std::numeric_limits<DWORD>::max)() - 1)));
-}
-
-bool IsValidOptions(const ControlIpcNamedPipeOptions& options, std::wstring& diagnostic) noexcept
-{
-	if (!IsSafeControlPipeName(options.pipeName)) diagnostic = L"Control pipe name is not an accepted endpoint name";
-	else if (options.maximumSessions == 0 || options.maximumSessions > 63) diagnostic = L"maximumSessions must be between 1 and 63";
-	else if (options.maximumQueuedBytes == 0 || options.maximumQueuedBytes > kControlIpcMaximumFrameBytes) diagnostic = L"maximumQueuedBytes is out of range";
-	else if (options.readBufferBytes == 0 || options.readBufferBytes > options.maximumQueuedBytes) diagnostic = L"readBufferBytes is out of range";
-	else if (options.ioTimeout <= std::chrono::milliseconds::zero() || options.ioTimeout > kMaximumCallerTimeout) diagnostic = L"ioTimeout is out of range";
-	else return true;
-	return false;
 }
 
 enum class EWaitIoResult { Completed, Stopped, TimedOut, Failed };
@@ -193,24 +188,25 @@ ControlIpcTransportResult DecodeAndDispatch(CControlIpcFrameDecoder& decoder, st
 	}
 	for (const auto& frame : decoded.Frames()) {
 		ControlIpcFrameDispatchResult dispatch;
-		try {
-			dispatch = handler.HandleFrame(context, frame);
-		} catch (...) {
+		// A throwing handler terminates this connection. Do not partially
+		// enqueue its response or dispatch later frames from the same read.
+		if (!foundation::CallbackBoundary::Try([&] { dispatch = handler.HandleFrame(context, frame); })) {
 			return { false, EControlIpcTransportDisconnectReason::CallbackFailed, ERROR_UNHANDLED_EXCEPTION, L"Control IPC frame handler threw an exception" };
 		}
 		std::vector<std::uint8_t> output;
-		for (const auto& response : dispatch.responseFrames) {
+		for (const auto& response : dispatch.ResponseFrames()) {
 			auto encoded = EncodeControlIpcFrame(response);
-			if (encoded.outcome != EControlIpcEncodeOutcome::Encoded || encoded.bytes.size() > options.maximumQueuedBytes - output.size()) {
+			if (encoded.Outcome() != EControlIpcEncodeOutcome::Encoded || encoded.Bytes().size() > options.MaximumQueuedBytes() - output.size()) {
 				return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC response is malformed or exceeds the queued-byte limit" };
 			}
-			output.insert(output.end(), encoded.bytes.begin(), encoded.bytes.end());
+			if (output.empty()) output = std::move(encoded).TakeBytes();
+			else output.insert(output.end(), encoded.Bytes().begin(), encoded.Bytes().end());
 		}
 		if (!output.empty()) {
-			auto written = WriteAll(pipe, stopEvent, output, options.ioTimeout);
-			if (!written.success) return written;
+			auto written = WriteAll(pipe, stopEvent, output, options.IoTimeout());
+			if (!written.Succeeded()) return written;
 		}
-		if (dispatch.decision == EControlIpcSessionDecision::Close) shouldClose = true;
+		if (dispatch.Decision() == EControlIpcSessionDecision::Close) shouldClose = true;
 		if (shouldClose) break;
 	}
 	return { true, EControlIpcTransportDisconnectReason::None, ERROR_SUCCESS, {} };
@@ -218,29 +214,45 @@ ControlIpcTransportResult DecodeAndDispatch(CControlIpcFrameDecoder& decoder, st
 
 } // namespace
 
+std::wstring_view ControlIpcNamedPipeOptions::LimitError() const noexcept
+{
+	if (m_maximumSessions == 0 || m_maximumSessions > 63) return L"maximumSessions must be between 1 and 63";
+	if (m_maximumQueuedBytes == 0 || m_maximumQueuedBytes > kControlIpcMaximumFrameBytes) return L"maximumQueuedBytes is out of range";
+	if (m_readBufferBytes == 0 || m_readBufferBytes > m_maximumQueuedBytes) return L"readBufferBytes is out of range";
+	if (m_ioTimeout <= std::chrono::milliseconds::zero() || m_ioTimeout > kMaximumCallerTimeout) return L"ioTimeout is out of range";
+	return {};
+}
+
 class CControlIpcNamedPipeServer::Impl {
 public:
 	explicit Impl(std::shared_ptr<IControlIpcFrameHandler> value) : handler(std::move(value)) {}
-	struct Session final {
+
+private:
+	friend class CControlIpcNamedPipeServer;
+
+	// The registry owns each session until the accept loop or Stop takes it
+	// for joining. A worker borrows its session and never owns itself.
+	class Session final {
+		friend class Impl;
+		friend class CControlIpcNamedPipeServer;
 		std::uint64_t id = 0;
 		UniqueHandle pipe;
-		std::thread worker;
 		std::atomic<bool> finished = false;
+		std::optional<std::jthread> worker;
 	};
 
 	void ReapFinishedSessions()
 	{
-		std::vector<std::shared_ptr<Session>> finished;
+		std::vector<std::unique_ptr<Session>> finished;
 		{
 			std::lock_guard lock(mutex);
-			auto first = std::remove_if(sessions.begin(), sessions.end(), [&](const auto& session) {
-				if (!session->finished.load(std::memory_order_acquire)) return false;
-				finished.push_back(session);
-				return true;
+			const auto first = std::partition(sessions.begin(), sessions.end(), [](const auto& session) {
+				return !session->finished.load(std::memory_order_acquire);
 			});
+			finished.assign(std::make_move_iterator(first), std::make_move_iterator(sessions.end()));
 			sessions.erase(first, sessions.end());
 		}
-		for (const auto& session : finished) if (session->worker.joinable()) session->worker.join();
+		for (const auto& session : finished) session->worker.reset();
 	}
 
 	void Record(const ControlIpcTransportResult& result) noexcept
@@ -254,60 +266,62 @@ public:
 		}
 	}
 
-	void RunSession(std::shared_ptr<Session> session) noexcept
+	[[nodiscard]] ControlIpcTransportResult Serve(Session& session)
 	{
-		// Stop() transfers session ownership before it joins workers. A registry lookup can
-		// therefore no longer identify a callback thread during that join window; keep the
-		// execution identity on the worker itself so callback-initiated Stop() only cancels.
-		const ScopedSessionOwner sessionOwner(this);
 		ControlIpcTransportResult terminal;
-		terminal.reason = EControlIpcTransportDisconnectReason::IoError;
-		terminal.errorCode = ERROR_GEN_FAILURE;
-		try {
-			std::vector<std::uint8_t> buffer(options.readBufferBytes);
-			DWORD firstRead = 0;
-			terminal = ReadSome(session->pipe.Get(), stopEvent.Get(), buffer, options.ioTimeout, firstRead);
-			if (terminal.success) {
-				std::wstring diagnostic;
-				if (!VerifyNamedPipeClientCurrentUser(session->pipe.Get(), diagnostic)) {
-					terminal = { false, EControlIpcTransportDisconnectReason::AccessDenied, ERROR_ACCESS_DENIED, std::move(diagnostic) };
-				}
+		std::vector<std::uint8_t> buffer(options.ReadBufferBytes());
+		DWORD firstRead = 0;
+		terminal = ReadSome(session.pipe.Get(), stopEvent.Get(), buffer, options.IoTimeout(), firstRead);
+		if (terminal.Succeeded()) {
+			std::wstring diagnostic;
+			if (!VerifyNamedPipeClientCurrentUser(session.pipe.Get(), diagnostic)) {
+				terminal = { false, EControlIpcTransportDisconnectReason::AccessDenied, ERROR_ACCESS_DENIED, std::move(diagnostic) };
 			}
-			if (terminal.success) {
-				ULONG clientProcessId = 0;
-				if (!::GetNamedPipeClientProcessId(session->pipe.Get(), &clientProcessId)) {
-					terminal = Failure(EControlIpcTransportDisconnectReason::IoError, ::GetLastError(), L"Read named-pipe client process identity");
-				}
-				if (terminal.success) {
-					const ControlIpcSessionContext context{ session->id, clientProcessId };
-					auto sessionHandler = handler->CreateSession(context);
-					if (!sessionHandler) terminal = { false, EControlIpcTransportDisconnectReason::CallbackFailed, ERROR_INVALID_FUNCTION, L"Control IPC session factory returned no handler" };
-					if (terminal.success) {
-						CControlIpcFrameDecoder decoder(options.maximumQueuedBytes);
-						bool close = false;
-						terminal = DecodeAndDispatch(decoder, std::span(buffer).first(firstRead), context, *sessionHandler,
-							session->pipe.Get(), stopEvent.Get(), options, close);
-						while (terminal.success && !close && !stopping.load(std::memory_order_acquire)) {
-							DWORD read = 0;
-							terminal = ReadSome(session->pipe.Get(), stopEvent.Get(), buffer, options.ioTimeout, read);
-							if (terminal.success) terminal = DecodeAndDispatch(decoder, std::span(buffer).first(read), context, *sessionHandler,
-								session->pipe.Get(), stopEvent.Get(), options, close);
-						}
-						if (terminal.success && (close || stopping.load(std::memory_order_acquire))) {
-							terminal = { true, stopping.load(std::memory_order_acquire) ? EControlIpcTransportDisconnectReason::Stopped : EControlIpcTransportDisconnectReason::None,
-								ERROR_SUCCESS, close ? L"Session callback closed connection" : L"Server stopped" };
-						}
+		}
+		if (terminal.Succeeded()) {
+			ULONG clientProcessId = 0;
+			if (!::GetNamedPipeClientProcessId(session.pipe.Get(), &clientProcessId)) {
+				terminal = Failure(EControlIpcTransportDisconnectReason::IoError, ::GetLastError(), L"Read named-pipe client process identity");
+			}
+			if (terminal.Succeeded()) {
+				const ControlIpcSessionContext context{ session.id, clientProcessId };
+				auto sessionHandler = handler->CreateSession(context);
+				if (!sessionHandler) terminal = { false, EControlIpcTransportDisconnectReason::CallbackFailed, ERROR_INVALID_FUNCTION, L"Control IPC session factory returned no handler" };
+				if (terminal.Succeeded()) {
+					CControlIpcFrameDecoder decoder(options.MaximumQueuedBytes());
+					bool close = false;
+					terminal = DecodeAndDispatch(decoder, std::span(buffer).first(firstRead), context, *sessionHandler,
+						session.pipe.Get(), stopEvent.Get(), options, close);
+					while (terminal.Succeeded() && !close && !stopping.load(std::memory_order_acquire)) {
+						DWORD read = 0;
+						terminal = ReadSome(session.pipe.Get(), stopEvent.Get(), buffer, options.IoTimeout(), read);
+						if (terminal.Succeeded()) terminal = DecodeAndDispatch(decoder, std::span(buffer).first(read), context, *sessionHandler,
+							session.pipe.Get(), stopEvent.Get(), options, close);
+					}
+					if (terminal.Succeeded() && (close || stopping.load(std::memory_order_acquire))) {
+						terminal = { true, stopping.load(std::memory_order_acquire) ? EControlIpcTransportDisconnectReason::Stopped : EControlIpcTransportDisconnectReason::None,
+							ERROR_SUCCESS, close ? L"Session callback closed connection" : L"Server stopped" };
 					}
 				}
 			}
-		} catch (...) {
-			terminal = {};
-			terminal.reason = EControlIpcTransportDisconnectReason::CallbackFailed;
-			terminal.errorCode = ERROR_UNHANDLED_EXCEPTION;
 		}
+		return terminal;
+	}
+
+	void RunSession(Session& session) noexcept
+	{
+		// Teardown of a session handler can itself request Stop. Retain the
+		// worker identity through the unwind and publish completion only after
+		// the handler has released the connection.
+		const ScopedSessionOwner sessionOwner(this);
+		const auto terminal = foundation::CallbackBoundary::Invoke([&] { return Serve(session); },
+			[]() noexcept {
+				return ControlIpcTransportResult{ false, EControlIpcTransportDisconnectReason::CallbackFailed,
+					ERROR_UNHANDLED_EXCEPTION, {} };
+			});
 		Record(terminal);
 		activeSessions.fetch_sub(1, std::memory_order_acq_rel);
-		session->finished.store(true, std::memory_order_release);
+		session.finished.store(true, std::memory_order_release);
 	}
 
 	std::shared_ptr<IControlIpcFrameHandler> handler;
@@ -315,7 +329,6 @@ public:
 	ControlIpcNamedPipeOptions options;
 	UniqueHandle stopEvent;
 	UniqueHandle acceptPipe;
-	std::thread acceptThread;
 	std::atomic<bool> running = false;
 	std::atomic<bool> stopping = false;
 	std::atomic<std::size_t> activeSessions = 0;
@@ -323,9 +336,10 @@ public:
 	std::atomic<std::uint64_t> nextSessionId = 1;
 	std::mutex stopMutex;
 	std::mutex acceptMutex;
-	mutable std::mutex mutex;
-	std::vector<std::shared_ptr<Session>> sessions;
+	std::mutex mutex;
+	std::vector<std::unique_ptr<Session>> sessions;
 	std::vector<ControlIpcTransportResult> completed;
+	std::optional<std::jthread> acceptThread;
 
 	[[nodiscard]] bool IsCallingSessionWorker() noexcept
 	{
@@ -344,7 +358,7 @@ public:
 			}
 			std::lock_guard lock(mutex);
 			for (const auto& session : sessions) if (session->pipe) ::CancelIoEx(session->pipe.Get(), nullptr);
-		} catch (...) {
+		} catch (const std::system_error&) {
 			// The atomic stopping state remains observable even if a synchronization primitive fails.
 		}
 	}
@@ -362,11 +376,14 @@ ControlIpcTransportResult CControlIpcNamedPipeServer::Start(const ControlIpcName
 {
 	std::lock_guard stopLock(m_impl->stopMutex);
 	if (m_impl->running.load(std::memory_order_acquire)) return { false, EControlIpcTransportDisconnectReason::IoError, ERROR_ALREADY_EXISTS, L"Control IPC server is already running" };
-	if (m_impl->acceptThread.joinable() || !m_impl->sessions.empty()) return { false, EControlIpcTransportDisconnectReason::IoError, ERROR_BUSY, L"Control IPC server has not completed shutdown" };
+	if (m_impl->acceptThread || !m_impl->sessions.empty()) return { false, EControlIpcTransportDisconnectReason::IoError, ERROR_BUSY, L"Control IPC server has not completed shutdown" };
 	if (!m_impl->handler) return { false, EControlIpcTransportDisconnectReason::CallbackFailed, ERROR_INVALID_PARAMETER, L"Control IPC server requires a frame handler" };
-	std::wstring diagnostic;
-	if (!IsValidOptions(options, diagnostic)) return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_PARAMETER, std::move(diagnostic) };
 	try {
+		if (!IsSafeControlPipeName(options.PipeName())) return { false, EControlIpcTransportDisconnectReason::ProtocolError,
+			ERROR_INVALID_PARAMETER, L"Control pipe name is not an accepted endpoint name" };
+		if (const auto error = options.LimitError(); !error.empty()) return { false,
+			EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_PARAMETER, std::wstring(error) };
+		std::wstring diagnostic;
 		m_impl->security = std::make_shared<CurrentUserSecurityAttributes>();
 		if (!m_impl->security->Initialize(diagnostic)) {
 			m_impl->security.reset();
@@ -379,10 +396,10 @@ ControlIpcTransportResult CControlIpcNamedPipeServer::Start(const ControlIpcName
 			return failure;
 		}
 		m_impl->options = options;
-		m_impl->acceptPipe.Reset(::CreateNamedPipeW(options.pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+		m_impl->acceptPipe.Reset(::CreateNamedPipeW(options.PipeName().c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
 			PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-			static_cast<DWORD>(options.maximumSessions + 1), static_cast<DWORD>(options.maximumQueuedBytes),
-			static_cast<DWORD>(options.maximumQueuedBytes), 0, m_impl->security->Attributes()));
+			static_cast<DWORD>(options.MaximumSessions() + 1), static_cast<DWORD>(options.MaximumQueuedBytes()),
+			static_cast<DWORD>(options.MaximumQueuedBytes()), 0, m_impl->security->Attributes()));
 		if (!m_impl->acceptPipe) {
 			const auto failure = Failure(EControlIpcTransportDisconnectReason::IoError, ::GetLastError(), L"Create control pipe");
 			m_impl->stopEvent.Reset();
@@ -391,7 +408,7 @@ ControlIpcTransportResult CControlIpcNamedPipeServer::Start(const ControlIpcName
 		}
 		m_impl->stopping.store(false, std::memory_order_release);
 		m_impl->running.store(true, std::memory_order_release);
-		m_impl->acceptThread = std::thread([impl = m_impl.get()] {
+		m_impl->acceptThread.emplace([impl = m_impl.get()] {
 		try {
 		while (!impl->stopping.load(std::memory_order_acquire)) {
 			impl->ReapFinishedSessions();
@@ -399,10 +416,10 @@ ControlIpcTransportResult CControlIpcNamedPipeServer::Start(const ControlIpcName
 			{
 				std::lock_guard acceptLock(impl->acceptMutex);
 				if (!impl->acceptPipe) {
-					impl->acceptPipe.Reset(::CreateNamedPipeW(impl->options.pipeName.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+					impl->acceptPipe.Reset(::CreateNamedPipeW(impl->options.PipeName().c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 					PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-					static_cast<DWORD>(impl->options.maximumSessions + 1), static_cast<DWORD>(impl->options.maximumQueuedBytes),
-					static_cast<DWORD>(impl->options.maximumQueuedBytes), 0, impl->security->Attributes()));
+					static_cast<DWORD>(impl->options.MaximumSessions() + 1), static_cast<DWORD>(impl->options.MaximumQueuedBytes()),
+					static_cast<DWORD>(impl->options.MaximumQueuedBytes()), 0, impl->security->Attributes()));
 				}
 				acceptPipe = impl->acceptPipe.Get();
 			}
@@ -418,19 +435,19 @@ ControlIpcTransportResult CControlIpcNamedPipeServer::Start(const ControlIpcName
 				DWORD ignored = 0;
 				DWORD error = ERROR_SUCCESS;
 				const auto waited = WaitForOverlapped(acceptPipe, overlapped, impl->stopEvent.Get(),
-					std::chrono::steady_clock::now() + impl->options.ioTimeout, ignored, error);
+					std::chrono::steady_clock::now() + impl->options.IoTimeout(), ignored, error);
 				connected = waited == EWaitIoResult::Completed;
 				if (!connected && waited != EWaitIoResult::Stopped && waited != EWaitIoResult::TimedOut) impl->Record(Failure(EControlIpcTransportDisconnectReason::IoError, error, L"Complete control pipe accept"));
 			}
 			if (!connected) { std::lock_guard acceptLock(impl->acceptMutex); impl->acceptPipe.Reset(); continue; }
 			if (impl->stopping.load(std::memory_order_acquire)) break;
-			if (impl->activeSessions.load(std::memory_order_acquire) >= impl->options.maximumSessions) {
+			if (impl->activeSessions.load(std::memory_order_acquire) >= impl->options.MaximumSessions()) {
 				++impl->rejectedSessions;
 				std::lock_guard acceptLock(impl->acceptMutex);
 				impl->acceptPipe.Reset();
 				continue;
 			}
-			auto session = std::make_shared<Impl::Session>();
+			auto session = std::make_unique<Impl::Session>();
 			session->id = impl->nextSessionId.fetch_add(1, std::memory_order_relaxed);
 			{
 				std::lock_guard acceptLock(impl->acceptMutex);
@@ -439,37 +456,37 @@ ControlIpcTransportResult CControlIpcNamedPipeServer::Start(const ControlIpcName
 			bool sessionStarted = false;
 			{
 				std::lock_guard lock(impl->mutex);
+				const auto previousCount = impl->sessions.size();
 				impl->activeSessions.fetch_add(1, std::memory_order_acq_rel);
 				try {
 					// Publish before starting while the session mutex is held: Stop can see either no
 					// session or a fully owned joinable worker, never a transient worker.
-					impl->sessions.push_back(session);
-					session->worker = std::thread([impl, session] { impl->RunSession(session); });
+					impl->sessions.push_back(std::move(session));
+					auto& registered = *impl->sessions.back();
+					registered.worker.emplace(&Impl::RunSession, impl, std::ref(registered));
 					sessionStarted = true;
-				} catch (...) {
-					if (!impl->sessions.empty() && impl->sessions.back() == session) impl->sessions.pop_back();
+				} catch (const std::exception&) {
+					// Failure to grow the registry leaves the unique owner local.
+					// Failure to start the worker leaves a registered, idle session.
+					if (impl->sessions.size() > previousCount) impl->sessions.pop_back();
 					impl->activeSessions.fetch_sub(1, std::memory_order_acq_rel);
 				}
 			}
 			if (!sessionStarted) {
-				ControlIpcTransportResult failure;
-				failure.reason = EControlIpcTransportDisconnectReason::ResourceExhausted;
-				failure.errorCode = ERROR_NOT_ENOUGH_MEMORY;
-				impl->Record(failure);
+				impl->Record({ false, EControlIpcTransportDisconnectReason::ResourceExhausted, ERROR_NOT_ENOUGH_MEMORY, {} });
 				continue;
 			}
 		}
-		} catch (...) {
-			ControlIpcTransportResult failure;
-			failure.reason = EControlIpcTransportDisconnectReason::IoError;
-			failure.errorCode = ERROR_NOT_ENOUGH_MEMORY;
-			impl->Record(failure);
+		} catch (const std::exception&) {
+			// The acceptor acquires OS resources, container storage and workers.
+			// User callbacks run only in RunSession, with their own failure result.
+			impl->Record({ false, EControlIpcTransportDisconnectReason::IoError, ERROR_NOT_ENOUGH_MEMORY, {} });
 			impl->stopping.store(true, std::memory_order_release);
 		}
 		impl->running.store(false, std::memory_order_release);
 	});
 		return { true, EControlIpcTransportDisconnectReason::None, ERROR_SUCCESS, {} };
-	} catch (...) {
+	} catch (const std::exception&) {
 		m_impl->running.store(false, std::memory_order_release);
 		m_impl->stopping.store(true, std::memory_order_release);
 		m_impl->acceptPipe.Reset();
@@ -489,18 +506,17 @@ void CControlIpcNamedPipeServer::Stop() noexcept
 	}
 	std::lock_guard stopLock(m_impl->stopMutex);
 	m_impl->RequestCancellation();
-	if (m_impl->acceptThread.joinable() && m_impl->acceptThread.get_id() != std::this_thread::get_id()) m_impl->acceptThread.join();
-	std::vector<std::shared_ptr<Impl::Session>> sessions;
+	// The stop event cancels pending I/O. Destroying each jthread then
+	// joins it before its borrowed handles and synchronization state go away.
+	m_impl->acceptThread.reset();
+	std::vector<std::unique_ptr<Impl::Session>> sessions;
 	{
 		std::lock_guard lock(m_impl->mutex);
 		// The accept worker is joined, so no publisher remains. swap() transfers worker
 		// ownership without allocating while Stop() is still noexcept.
 		sessions.swap(m_impl->sessions);
 	}
-	for (const auto& session : sessions) {
-		if (!session->worker.joinable()) continue;
-		session->worker.join();
-	}
+	for (const auto& session : sessions) session->worker.reset();
 	{
 		std::lock_guard acceptLock(m_impl->acceptMutex);
 		m_impl->acceptPipe.Reset();
@@ -514,7 +530,21 @@ std::size_t CControlIpcNamedPipeServer::RejectedSessionCount() const noexcept { 
 std::vector<ControlIpcTransportResult> CControlIpcNamedPipeServer::CompletedSessions() const { std::lock_guard lock(m_impl->mutex); return m_impl->completed; }
 
 class CControlIpcNamedPipeClient::Impl {
-public:
+	friend class CControlIpcNamedPipeClient;
+
+	// Receive and Exchange are serialized by ioMutex. Allocate once on the
+	// first read and never retain a partially decoded frame across Close.
+	[[nodiscard]] bool PrepareReadBuffer() noexcept
+	{
+		if (!bytes.empty()) return true;
+		try {
+			bytes.resize(16 * 1024);
+			return true;
+		} catch (const std::bad_alloc&) {
+			return false;
+		}
+	}
+
 	void MarkDisconnected() noexcept
 	{
 		connected.store(false, std::memory_order_release);
@@ -524,6 +554,7 @@ public:
 	UniqueHandle pipe;
 	UniqueHandle stopEvent;
 	CControlIpcFrameDecoder decoder;
+	std::vector<std::uint8_t> bytes;
 	std::mutex stateMutex;
 	std::mutex ioMutex;
 	std::atomic<bool> connected = false;
@@ -573,11 +604,11 @@ ControlIpcTransportResult CControlIpcNamedPipeClient::Send(const ControlIpcFrame
 {
 	if (deadline <= std::chrono::milliseconds::zero() || deadline > kMaximumCallerTimeout) return { false, EControlIpcTransportDisconnectReason::DeadlineExceeded, ERROR_SEM_TIMEOUT, L"Send deadline is invalid" };
 	auto encoded = EncodeControlIpcFrame(frame);
-	if (encoded.outcome != EControlIpcEncodeOutcome::Encoded) return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC frame cannot be encoded" };
+	if (encoded.Outcome() != EControlIpcEncodeOutcome::Encoded) return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC frame cannot be encoded" };
 	std::lock_guard ioLock(m_impl->ioMutex);
 	if (!m_impl->connected.load(std::memory_order_acquire)) return { false, EControlIpcTransportDisconnectReason::ConnectFailed, ERROR_INVALID_HANDLE, L"Control IPC client is not connected" };
-	auto result = WriteAll(m_impl->pipe.Get(), m_impl->stopEvent.Get(), encoded.bytes, deadline);
-	if (!result.success) m_impl->MarkDisconnected();
+	auto result = WriteAll(m_impl->pipe.Get(), m_impl->stopEvent.Get(), encoded.Bytes(), deadline);
+	if (!result.Succeeded()) m_impl->MarkDisconnected();
 	return result;
 }
 
@@ -587,24 +618,22 @@ ControlIpcTransportResult CControlIpcNamedPipeClient::Receive(std::vector<Contro
 	if (deadline <= std::chrono::milliseconds::zero() || deadline > kMaximumCallerTimeout) return { false, EControlIpcTransportDisconnectReason::DeadlineExceeded, ERROR_SEM_TIMEOUT, L"Receive deadline is invalid" };
 	std::lock_guard ioLock(m_impl->ioMutex);
 	if (!m_impl->connected.load(std::memory_order_acquire)) return { false, EControlIpcTransportDisconnectReason::ConnectFailed, ERROR_INVALID_HANDLE, L"Control IPC client is not connected" };
-	std::vector<std::uint8_t> bytes;
-	try {
-		bytes.resize(16 * 1024);
-	} catch (...) {
+	if (!m_impl->PrepareReadBuffer()) {
 		return { false, EControlIpcTransportDisconnectReason::ResourceExhausted, ERROR_NOT_ENOUGH_MEMORY, {} };
 	}
+	auto& bytes = m_impl->bytes;
 	const auto end = std::chrono::steady_clock::now() + deadline;
 	for (;;) {
 		const DWORD remaining = RemainingMilliseconds(end);
 		if (remaining == 0) { m_impl->MarkDisconnected(); return { false, EControlIpcTransportDisconnectReason::DeadlineExceeded, ERROR_SEM_TIMEOUT, L"Receive deadline exceeded" }; }
 		DWORD read = 0;
 		auto result = ReadSome(m_impl->pipe.Get(), m_impl->stopEvent.Get(), bytes, std::chrono::milliseconds(remaining), read);
-		if (!result.success) { m_impl->MarkDisconnected(); return result; }
+		if (!result.Succeeded()) { m_impl->MarkDisconnected(); return result; }
 		try {
 			auto decoded = m_impl->decoder.Feed(std::span(bytes).first(read));
 			if (decoded.Outcome() != EControlIpcDecodeOutcome::NeedMoreData && decoded.Outcome() != EControlIpcDecodeOutcome::Decoded) { m_impl->MarkDisconnected(); return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC response frame is malformed" }; }
 			if (!decoded.Frames().empty()) { frames = decoded.TakeFrames(); return { true, EControlIpcTransportDisconnectReason::None, ERROR_SUCCESS, {} }; }
-		} catch (...) {
+		} catch (const std::exception&) {
 			m_impl->MarkDisconnected();
 			return { false, EControlIpcTransportDisconnectReason::IoError, ERROR_NOT_ENOUGH_MEMORY, {} };
 		}
@@ -615,33 +644,31 @@ ControlIpcTransportResult CControlIpcNamedPipeClient::Exchange(const ControlIpcF
 	std::vector<ControlIpcFrame>& responses, std::chrono::milliseconds deadline)
 {
 	if (deadline <= std::chrono::milliseconds::zero() || deadline > kMaximumCallerTimeout) return { false, EControlIpcTransportDisconnectReason::DeadlineExceeded, ERROR_SEM_TIMEOUT, L"Exchange deadline is invalid" };
-	if (!HasFlag(request.header.flags, EControlIpcFlags::Request) ||
-		HasFlag(request.header.flags, EControlIpcFlags::Response) || HasFlag(request.header.flags, EControlIpcFlags::Terminal)) {
+	if (!HasFlag(request.Header().Flags(), EControlIpcFlags::Request) ||
+		HasFlag(request.Header().Flags(), EControlIpcFlags::Response) || HasFlag(request.Header().Flags(), EControlIpcFlags::Terminal)) {
 		return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Exchange requires a non-terminal request frame" };
 	}
 	const auto end = std::chrono::steady_clock::now() + deadline;
 	auto encoded = EncodeControlIpcFrame(request);
-	if (encoded.outcome != EControlIpcEncodeOutcome::Encoded) return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC request cannot be encoded" };
+	if (encoded.Outcome() != EControlIpcEncodeOutcome::Encoded) return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC request cannot be encoded" };
 	responses.clear();
-	std::vector<std::uint8_t> bytes;
-	try {
-		bytes.resize(16 * 1024);
-	} catch (...) {
-		return { false, EControlIpcTransportDisconnectReason::ResourceExhausted, ERROR_NOT_ENOUGH_MEMORY, {} };
-	}
 	std::lock_guard ioLock(m_impl->ioMutex);
 	if (!m_impl->connected.load(std::memory_order_acquire)) return { false, EControlIpcTransportDisconnectReason::ConnectFailed, ERROR_INVALID_HANDLE, L"Control IPC client is not connected" };
+	if (!m_impl->PrepareReadBuffer()) {
+		return { false, EControlIpcTransportDisconnectReason::ResourceExhausted, ERROR_NOT_ENOUGH_MEMORY, {} };
+	}
+	auto& bytes = m_impl->bytes;
 	std::size_t responseBytes = 0;
 	const DWORD sendRemaining = RemainingMilliseconds(end);
 	if (sendRemaining == 0) { m_impl->MarkDisconnected(); responses.clear(); return { false, EControlIpcTransportDisconnectReason::DeadlineExceeded, ERROR_SEM_TIMEOUT, L"Exchange deadline exceeded before write" }; }
-	auto result = WriteAll(m_impl->pipe.Get(), m_impl->stopEvent.Get(), encoded.bytes, std::chrono::milliseconds(sendRemaining));
-	if (!result.success) { m_impl->MarkDisconnected(); responses.clear(); return result; }
+	auto result = WriteAll(m_impl->pipe.Get(), m_impl->stopEvent.Get(), encoded.Bytes(), std::chrono::milliseconds(sendRemaining));
+	if (!result.Succeeded()) { m_impl->MarkDisconnected(); responses.clear(); return result; }
 	for (;;) {
 		const DWORD remaining = RemainingMilliseconds(end);
 		if (remaining == 0) { m_impl->MarkDisconnected(); responses.clear(); return { false, EControlIpcTransportDisconnectReason::DeadlineExceeded, ERROR_SEM_TIMEOUT, L"Exchange deadline exceeded" }; }
 		DWORD read = 0;
 		result = ReadSome(m_impl->pipe.Get(), m_impl->stopEvent.Get(), bytes, std::chrono::milliseconds(remaining), read);
-		if (!result.success) { m_impl->MarkDisconnected(); responses.clear(); return result; }
+		if (!result.Succeeded()) { m_impl->MarkDisconnected(); responses.clear(); return result; }
 		try {
 			auto decoded = m_impl->decoder.Feed(std::span(bytes).first(read));
 			if (decoded.Outcome() != EControlIpcDecodeOutcome::NeedMoreData && decoded.Outcome() != EControlIpcDecodeOutcome::Decoded) { m_impl->MarkDisconnected(); responses.clear(); return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Control IPC exchange response is malformed" }; }
@@ -652,12 +679,12 @@ ControlIpcTransportResult CControlIpcNamedPipeClient::Exchange(const ControlIpcF
 					responses.clear();
 					return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Frames after a terminal P0 exchange response are unsupported" };
 				}
-				if (!HasFlag(frame.header.flags, EControlIpcFlags::Response) || frame.header.requestId != request.header.requestId) {
+				if (!HasFlag(frame.Header().Flags(), EControlIpcFlags::Response) || frame.Header().RequestId() != request.Header().RequestId()) {
 					m_impl->MarkDisconnected();
 					responses.clear();
 					return { false, EControlIpcTransportDisconnectReason::ProtocolError, ERROR_INVALID_DATA, L"Unsolicited or mis-correlated frame is unsupported by P0 exchange" };
 				}
-				const auto encodedFrameBytes = kControlIpcLengthPrefixBytes + kControlIpcHeaderBytes + frame.payload.size();
+				const auto encodedFrameBytes = kControlIpcLengthPrefixBytes + kControlIpcHeaderBytes + frame.Payload().size();
 				if (encodedFrameBytes > kControlIpcMaximumFrameBytes - responseBytes) {
 					m_impl->MarkDisconnected();
 					responses.clear();
@@ -665,12 +692,12 @@ ControlIpcTransportResult CControlIpcNamedPipeClient::Exchange(const ControlIpcF
 						L"Control IPC exchange responses exceed the cumulative byte limit" };
 				}
 				responseBytes += encodedFrameBytes;
-				const bool terminal = HasFlag(frame.header.flags, EControlIpcFlags::Terminal);
+				const bool terminal = HasFlag(frame.Header().Flags(), EControlIpcFlags::Terminal);
 				responses.push_back(std::move(frame));
 				sawTerminal = terminal;
 			}
 			if (sawTerminal) return { true, EControlIpcTransportDisconnectReason::None, ERROR_SUCCESS, {} };
-		} catch (...) {
+		} catch (const std::exception&) {
 			m_impl->MarkDisconnected();
 			responses.clear();
 			return { false, EControlIpcTransportDisconnectReason::IoError, ERROR_NOT_ENOUGH_MEMORY, {} };
@@ -682,15 +709,14 @@ void CControlIpcNamedPipeClient::Close() noexcept
 {
 	{
 		std::lock_guard lock(m_impl->stateMutex);
-		m_impl->connected.store(false, std::memory_order_release);
-		if (m_impl->stopEvent) ::SetEvent(m_impl->stopEvent.Get());
-		if (m_impl->pipe) ::CancelIoEx(m_impl->pipe.Get(), nullptr);
+		m_impl->MarkDisconnected();
 	}
 	std::lock_guard ioLock(m_impl->ioMutex);
 	std::lock_guard stateLock(m_impl->stateMutex);
 	m_impl->pipe.Reset();
 	m_impl->stopEvent.Reset();
 	m_impl->decoder.Reset();
+	m_impl->bytes.clear();
 }
 
 bool CControlIpcNamedPipeClient::IsConnected() const noexcept { return m_impl->connected.load(std::memory_order_acquire); }

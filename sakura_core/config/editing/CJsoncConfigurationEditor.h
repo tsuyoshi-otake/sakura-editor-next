@@ -8,6 +8,7 @@
 #pragma once
 
 #include "config/ConfigurationTypes.h"
+#include <algorithm>
 #include <sakura/filesystem/IFileService.h>
 #include <sakura/serialization/JsoncDocument.h>
 
@@ -39,18 +40,18 @@ enum class EConfigurationDocumentScope : std::uint8_t {
 };
 
 struct ConfigurationDocumentEditTarget final {
-	EConfigurationDocumentScope scope = EConfigurationDocumentScope::Profile;
-	ConfigurationTarget target;
-	std::optional<platform::uri::Uri> resource;
+	const EConfigurationDocumentScope scope = EConfigurationDocumentScope::Profile;
+	const ConfigurationTarget target;
+	const std::optional<platform::uri::Uri> resource;
 };
 
 //! An absent value removes the exact member.  A LanguageOverride request edits
 //! the requested member inside VS Code's top-level "[languageId]" object; it
 //! never rewrites the surrounding JSONC document.
 struct ConfigurationDocumentEditRequest final {
-	ConfigurationDocumentEditTarget target;
-	std::string key;
-	std::optional<ConfigurationValue> value;
+	const ConfigurationDocumentEditTarget target;
+	const std::string key;
+	const std::optional<ConfigurationValue> value;
 };
 
 enum class EConfigurationDocumentEditStatus : std::uint8_t {
@@ -69,26 +70,47 @@ enum class EConfigurationDocumentEditStatus : std::uint8_t {
 //! Diagnostics are category-only.  In particular, they deliberately never
 //! contain a resource URI, local path, setting key, or serialized value.
 struct ConfigurationDocumentEditResult final {
-	EConfigurationDocumentEditStatus status = EConfigurationDocumentEditStatus::Failed;
-	std::optional<platform::filesystem::EFileResultStatus> fileStatus;
-	std::optional<platform::serialization::EJsoncDiagnosticCode> jsoncDiagnostic;
-	std::string diagnostic;
+	ConfigurationDocumentEditResult() = default;
+	ConfigurationDocumentEditResult(EConfigurationDocumentEditStatus outcome,
+		std::optional<platform::filesystem::EFileResultStatus> file,
+		std::optional<platform::serialization::EJsoncDiagnosticCode> jsonc, std::string diagnostic) noexcept
+		: status(outcome), fileStatus(file), jsoncDiagnostic(jsonc), m_diagnostic(std::move(diagnostic)) {}
+
+	const EConfigurationDocumentEditStatus status = EConfigurationDocumentEditStatus::Failed;
+	const std::optional<platform::filesystem::EFileResultStatus> fileStatus;
+	const std::optional<platform::serialization::EJsoncDiagnosticCode> jsoncDiagnostic;
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EConfigurationDocumentEditStatus::Applied
 			|| status == EConfigurationDocumentEditStatus::NoChange;
 	}
+
+private:
+	std::string m_diagnostic;
 };
 
 //! Result of a byte-preserving top-level JSONC member replacement.  This
 //! intentionally exposes only category diagnostics; callers must not surface
 //! parser offsets or source text in UI diagnostics.
-struct JsoncTopLevelMemberReplacementResult final {
-	std::optional<std::string> document;
-	std::optional<platform::serialization::EJsoncDiagnosticCode> jsoncDiagnostic;
+class JsoncTopLevelMemberReplacementResult final {
+public:
+	JsoncTopLevelMemberReplacementResult() noexcept = default;
+	explicit JsoncTopLevelMemberReplacementResult(std::optional<std::string> document,
+		std::optional<platform::serialization::EJsoncDiagnosticCode> diagnostic = {}) noexcept
+		: jsoncDiagnostic(diagnostic), m_document(std::move(document)) {}
 
-	[[nodiscard]] bool Succeeded() const noexcept { return document.has_value(); }
+	const std::optional<platform::serialization::EJsoncDiagnosticCode> jsoncDiagnostic;
+
+	//! Transfer the validated bytes into the CAS plan, without another output-sized copy.
+	[[nodiscard]] std::optional<std::string> TakeDocument() && noexcept
+	{
+		return std::exchange(m_document, std::nullopt);
+	}
+
+private:
+	std::optional<std::string> m_document;
 };
 
 //! Bounded, synchronous, UI-independent JSONC preserving editor.  Each call
@@ -111,20 +133,20 @@ public:
 
 		auto read = m_fileService.ReadVersioned(*request.target.resource, { kMaximumInputBytes });
 		if (!read.Succeeded()) {
-			if (read.status == platform::filesystem::EFileResultStatus::NotFound) return EditMissing(request);
-			return FileReadFailure(read.status);
+			if (read.Status() == platform::filesystem::EFileResultStatus::NotFound) return EditMissing(request);
+			return FileReadFailure(read.Status());
 		}
-		if (!read.value) return Result(EConfigurationDocumentEditStatus::Failed, "versioned read returned no snapshot");
-		if (read.value->bytes.size() > kMaximumInputBytes) return Result(EConfigurationDocumentEditStatus::InputTooLarge, "configuration document input exceeds the byte limit");
+		if (!read.Value()) return Result(EConfigurationDocumentEditStatus::Failed, "versioned read returned no snapshot");
+		if (read.Value()->Bytes().size() > kMaximumInputBytes) return Result(EConfigurationDocumentEditStatus::InputTooLarge, "configuration document input exceeds the byte limit");
 
-		std::string document(read.value->bytes.begin(), read.value->bytes.end());
+		std::string document(read.Value()->Bytes().begin(), read.Value()->Bytes().end());
 		auto parsed = platform::serialization::CJsoncDocument::Parse(document);
-		if (!parsed.Succeeded()) return ParseFailure(parsed.diagnostic);
-		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(parsed.value->Value())) {
+		if (!parsed.Succeeded()) return ParseFailure(parsed.Diagnostic());
+		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(parsed.Document()->Value())) {
 			return Result(EConfigurationDocumentEditStatus::ParseFailed, "configuration document root is not an object");
 		}
 		if (request.target.scope == EConfigurationDocumentScope::LanguageOverride) {
-			return EditLanguageOverride(request, document, read.value->version);
+			return EditLanguageOverride(request, document, read.Value()->Version());
 		}
 
 		auto layout = ScanTopLevelObject(document);
@@ -146,12 +168,12 @@ public:
 		if (planned->size() > kMaximumOutputBytes) return Result(EConfigurationDocumentEditStatus::OutputTooLarge, "edited configuration document exceeds the byte limit");
 
 		auto validated = platform::serialization::CJsoncDocument::Parse(*planned);
-		if (!validated.Succeeded() || !std::holds_alternative<platform::serialization::JsoncValue::Object>(validated.value->Value())) {
-			return ParseFailure(validated.diagnostic);
+		if (!validated.Succeeded() || !std::holds_alternative<platform::serialization::JsoncValue::Object>(validated.Document()->Value())) {
+			return ParseFailure(validated.Diagnostic());
 		}
 		platform::filesystem::FileBytes bytes(planned->begin(), planned->end());
 		auto published = m_fileService.ConditionalAtomicReplace(
-			*request.target.resource, bytes, platform::filesystem::FileConditionalReplaceOptions::ForCurrent(read.value->version));
+			*request.target.resource, bytes, platform::filesystem::FileConditionalReplaceOptions::ForCurrent(read.Value()->Version()));
 		return PublishResult(published);
 	}
 
@@ -163,8 +185,11 @@ public:
 	{
 		if (key.empty() || replacement.size() > kMaximumOutputBytes) return {};
 		auto parsed = platform::serialization::CJsoncDocument::Parse(document);
-		if (!parsed.Succeeded()) return { std::nullopt, parsed.diagnostic ? std::optional(parsed.diagnostic->code) : std::nullopt };
-		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(parsed.value->Value())) return {};
+		if (!parsed.Succeeded()) {
+			return JsoncTopLevelMemberReplacementResult(std::nullopt,
+				parsed.Diagnostic() ? std::optional(parsed.Diagnostic()->code) : std::nullopt);
+		}
+		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(parsed.Document()->Value())) return {};
 		auto layout = ScanTopLevelObject(document);
 		if (!layout) return {};
 		const auto member = FindMember(*layout, key);
@@ -172,31 +197,47 @@ public:
 			: InsertMember(document, *layout, std::string(key), std::string(replacement));
 		if (!result || result->size() > kMaximumOutputBytes) return {};
 		auto validated = platform::serialization::CJsoncDocument::Parse(*result);
-		if (!validated.Succeeded()) return { std::nullopt, validated.diagnostic ? std::optional(validated.diagnostic->code) : std::nullopt };
-		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(validated.value->Value())) return {};
-		return { std::move(result), std::nullopt };
+		if (!validated.Succeeded()) {
+			return JsoncTopLevelMemberReplacementResult(std::nullopt,
+				validated.Diagnostic() ? std::optional(validated.Diagnostic()->code) : std::nullopt);
+		}
+		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(validated.Document()->Value())) return {};
+		return JsoncTopLevelMemberReplacementResult(std::move(result));
 	}
 
 	[[nodiscard]] static std::optional<std::string> ReplaceTopLevelObjectMember(
 		const std::string& document, std::string_view key, std::string_view replacement)
 	{
-		return ReplaceTopLevelObjectMemberWithDiagnostics(document, key, replacement).document;
+		return ReplaceTopLevelObjectMemberWithDiagnostics(document, key, replacement).TakeDocument();
 	}
 
 private:
-	struct Member final {
-		std::string key;
-		std::size_t keyBegin = 0;
-		std::size_t keyEnd = 0;
-		std::size_t valueBegin = 0;
-		std::size_t valueEnd = 0;
-		std::size_t comma = 0;
-		bool hasComma = false;
+	// The scanner publishes only complete spans. A comma has a single,
+	// optional location so removal and insertion cannot disagree on it.
+	class Member final {
+	public:
+		Member(std::string key, std::size_t begin, std::size_t end,
+			std::size_t first, std::size_t last, std::optional<std::size_t> separator) noexcept
+			: keyBegin(begin), keyEnd(end), valueBegin(first), valueEnd(last),
+			  comma(separator), m_key(std::move(key)) {}
+
+		[[nodiscard]] const auto& Key() const noexcept { return m_key; }
+		const std::size_t keyBegin;
+		const std::size_t keyEnd;
+		const std::size_t valueBegin;
+		const std::size_t valueEnd;
+		const std::optional<std::size_t> comma;
+
+	private:
+		std::string m_key;
 	};
 	struct ObjectLayout final {
-		std::size_t open = 0;
-		std::size_t close = 0;
-		std::vector<Member> members;
+		ObjectLayout(std::size_t opening, std::size_t closing, std::vector<Member> entries) noexcept
+			: open(opening), close(closing), members(std::move(entries)) {}
+
+		const std::size_t open;
+		const std::size_t close;
+		const std::vector<Member> members;
 	};
 
 	static ConfigurationDocumentEditResult Result(EConfigurationDocumentEditStatus status, const char* diagnostic)
@@ -239,29 +280,25 @@ private:
 	}
 	static bool IsCanonicalAsciiKey(std::string_view key) noexcept
 	{
-		if (key.empty()) return false;
-		for (const char character : key) {
-			const bool allowed = (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
+		return !key.empty() && std::ranges::all_of(key, [](char character) {
+			return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z')
 				|| (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-';
-			if (!allowed) return false;
-		}
-		return true;
+		});
 	}
 	static ConfigurationDocumentEditResult FileReadFailure(platform::filesystem::EFileResultStatus status)
 	{
 		if (status == platform::filesystem::EFileResultStatus::Unsupported) {
-			auto result = Result(EConfigurationDocumentEditStatus::Unsupported, "versioned read is unsupported"); result.fileStatus = status; return result;
+			return { EConfigurationDocumentEditStatus::Unsupported, status, std::nullopt, "versioned read is unsupported" };
 		}
 		if (status == platform::filesystem::EFileResultStatus::Failed) {
-			auto result = Result(EConfigurationDocumentEditStatus::Failed, "versioned read failed"); result.fileStatus = status; return result;
+			return { EConfigurationDocumentEditStatus::Failed, status, std::nullopt, "versioned read failed" };
 		}
-		auto result = Result(EConfigurationDocumentEditStatus::ReadFailed, "versioned read did not succeed"); result.fileStatus = status; return result;
+		return { EConfigurationDocumentEditStatus::ReadFailed, status, std::nullopt, "versioned read did not succeed" };
 	}
-	static ConfigurationDocumentEditResult ParseFailure(const std::optional<platform::serialization::JsoncDiagnostic>& diagnostic)
+	static ConfigurationDocumentEditResult ParseFailure(const platform::serialization::JsoncDiagnostic* diagnostic)
 	{
-		auto result = Result(EConfigurationDocumentEditStatus::ParseFailed, "configuration document JSONC parsing failed");
-		if (diagnostic) result.jsoncDiagnostic = diagnostic->code;
-		return result;
+		return { EConfigurationDocumentEditStatus::ParseFailed, std::nullopt,
+			diagnostic ? std::optional(diagnostic->code) : std::nullopt, "configuration document JSONC parsing failed" };
 	}
 	ConfigurationDocumentEditResult EditMissing(const ConfigurationDocumentEditRequest& request)
 	{
@@ -283,7 +320,7 @@ private:
 	}
 	static ConfigurationDocumentEditResult PublishResult(const platform::filesystem::FileConditionalReplaceResult& published)
 	{
-		switch (published.status) {
+		switch (published.Status()) {
 		case platform::filesystem::EFileConditionalReplaceStatus::Succeeded: return Result(EConfigurationDocumentEditStatus::Applied, "configuration document edit applied");
 		case platform::filesystem::EFileConditionalReplaceStatus::Conflict: return Result(EConfigurationDocumentEditStatus::Conflict, "configuration document changed before publish");
 		case platform::filesystem::EFileConditionalReplaceStatus::Unsupported: return Result(EConfigurationDocumentEditStatus::Unsupported, "conditional atomic replace is unsupported");
@@ -342,11 +379,11 @@ private:
 		auto root = ScanTopLevelObject(document);
 		if (!root) return Result(EConfigurationDocumentEditStatus::Unsupported, "cannot safely locate top-level configuration member");
 		const auto found = FindMember(*root, *selector);
-		for (const auto& member : root->members) {
-			if (member.key != *selector && SelectorContainsLanguage(member.key,
-				selector->substr(1, selector->size() - 2))) {
-				return Result(EConfigurationDocumentEditStatus::Unsupported, "language override is part of a combined selector");
-			}
+		const auto language = std::string_view(*selector).substr(1, selector->size() - 2);
+		if (std::ranges::any_of(root->members, [&](const Member& member) {
+			return member.Key() != *selector && SelectorContainsLanguage(member.Key(), language);
+		})) {
+			return Result(EConfigurationDocumentEditStatus::Unsupported, "language override is part of a combined selector");
 		}
 		std::optional<std::string> replacement;
 		if (request.value) {
@@ -378,8 +415,8 @@ private:
 		if (*planned == document) return Result(EConfigurationDocumentEditStatus::NoChange, "configuration document already has the requested edit");
 		if (planned->size() > kMaximumOutputBytes) return Result(EConfigurationDocumentEditStatus::OutputTooLarge, "edited configuration document exceeds the byte limit");
 		auto validated = platform::serialization::CJsoncDocument::Parse(*planned);
-		if (!validated.Succeeded() || !std::holds_alternative<platform::serialization::JsoncValue::Object>(validated.value->Value())) {
-			return ParseFailure(validated.diagnostic);
+		if (!validated.Succeeded() || !std::holds_alternative<platform::serialization::JsoncValue::Object>(validated.Document()->Value())) {
+			return ParseFailure(validated.Diagnostic());
 		}
 		platform::filesystem::FileBytes bytes(planned->begin(), planned->end());
 		return PublishResult(m_fileService.ConditionalAtomicReplace(
@@ -491,25 +528,29 @@ private:
 	static std::optional<ObjectLayout> ScanObjectAt(std::string_view text, std::size_t position)
 	{
 		if (position >= text.size() || text[position] != '{') return std::nullopt;
-		ObjectLayout layout; layout.open = position++;
+		const auto open = position++;
+		std::vector<Member> members;
 		if (!SkipTrivia(text, position)) return std::nullopt;
-		if (position < text.size() && text[position] == '}') { layout.close = position; return layout; }
 		while (position < text.size()) {
-			Member member; member.keyBegin = position;
+			if (text[position] == '}') {
+				return std::optional<ObjectLayout>(std::in_place, open, position, std::move(members));
+			}
+			const auto keyBegin = position;
 			if (!ScanString(text, position)) return std::nullopt;
-			member.keyEnd = position;
-			if (!DecodeJsonKey(text, member.keyBegin, member.keyEnd, member.key)) member.key.clear();
+			const auto keyEnd = position;
+			std::string key;
+			if (!DecodeJsonKey(text, keyBegin, keyEnd, key)) key.clear();
 			if (!SkipTrivia(text, position) || position >= text.size() || text[position++] != ':') return std::nullopt;
 			if (!SkipTrivia(text, position)) return std::nullopt;
-			member.valueBegin = position;
+			const auto valueBegin = position;
 			if (!ScanValue(text, position)) return std::nullopt;
-			member.valueEnd = position;
+			const auto valueEnd = position;
 			if (!SkipTrivia(text, position)) return std::nullopt;
-			if (position < text.size() && text[position] == ',') { member.hasComma = true; member.comma = position++; }
-			layout.members.push_back(std::move(member));
+			std::optional<std::size_t> comma;
+			if (position < text.size() && text[position] == ',') comma = position++;
 			if (!SkipTrivia(text, position)) return std::nullopt;
-			if (position < text.size() && text[position] == '}') { layout.close = position; return layout; }
-			if (!layout.members.back().hasComma) return std::nullopt;
+			if (!comma && (position == text.size() || text[position] != '}')) return std::nullopt;
+			members.emplace_back(std::move(key), keyBegin, keyEnd, valueBegin, valueEnd, comma);
 		}
 		return std::nullopt;
 	}
@@ -521,8 +562,8 @@ private:
 	}
 	static const Member* FindMember(const ObjectLayout& layout, std::string_view key) noexcept
 	{
-		for (const auto& member : layout.members) if (member.key == key) return &member;
-		return nullptr;
+		const auto found = std::ranges::find(layout.members, key, &Member::Key);
+		return found == layout.members.end() ? nullptr : &*found;
 	}
 	static bool HasOnlyWhitespace(std::string_view text, std::size_t begin, std::size_t end) noexcept
 	{
@@ -581,9 +622,9 @@ private:
 			return result;
 		}
 		const auto& last = layout.members.back();
-		if (!last.hasComma) result.insert(last.valueEnd, ",");
-		const auto shiftedClose = layout.close + (last.hasComma ? 0U : 1U);
-		const auto tail = std::string_view(result).substr(last.valueEnd + (last.hasComma ? 0U : 1U), shiftedClose - (last.valueEnd + (last.hasComma ? 0U : 1U)));
+		if (!last.comma) result.insert(last.valueEnd, ",");
+		const auto shiftedClose = layout.close + (last.comma ? 0U : 1U);
+		const auto tail = std::string_view(result).substr(last.valueEnd + (last.comma ? 0U : 1U), shiftedClose - (last.valueEnd + (last.comma ? 0U : 1U)));
 		result.insert(shiftedClose, (EndsInNewline(tail) ? IndentBefore(document, last.keyBegin) : " ") + member);
 		return result;
 	}
@@ -598,17 +639,17 @@ private:
 		++colon;
 		if (!HasOnlyWhitespace(document, colon, member.valueBegin)) return std::nullopt;
 		std::string result = document;
-		if (member.hasComma) {
-			if (!HasOnlyWhitespace(document, member.valueEnd, member.comma)) return std::nullopt;
-			result.erase(member.keyBegin, member.comma + 1 - member.keyBegin);
+		if (member.comma) {
+			if (!HasOnlyWhitespace(document, member.valueEnd, *member.comma)) return std::nullopt;
+			result.erase(member.keyBegin, *member.comma + 1 - member.keyBegin);
 			return result;
 		}
 		if (layout.members.size() == 1) { result.erase(member.keyBegin, member.valueEnd - member.keyBegin); return result; }
 		const Member* previous = nullptr;
 		for (const auto& candidate : layout.members) { if (&candidate == &member) break; previous = &candidate; }
-		if (!previous || !previous->hasComma) return std::nullopt;
+		if (!previous || !previous->comma) return std::nullopt;
 		result.erase(member.keyBegin, member.valueEnd - member.keyBegin);
-		result.erase(previous->comma, 1);
+		result.erase(*previous->comma, 1);
 		return result;
 	}
 	static bool Append(std::string& output, std::string_view text, std::size_t maximum)

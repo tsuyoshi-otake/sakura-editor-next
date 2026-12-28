@@ -5,6 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/activity/CActivityBar.h"
 #include "CSelectLang.h"
@@ -31,16 +33,10 @@ namespace workbench {
 namespace {
 
 constexpr wchar_t kActivityBarClass[] = L"SakuraWorkbenchActivityBar";
-constexpr int kDefaultDpi = 96;
 constexpr int kIndicatorWidthDip = 2;
 constexpr UINT kLocationDefaultCommand = 1;
 constexpr UINT kLocationTopCommand = 2;
 constexpr UINT kLocationBottomCommand = 3;
-
-[[nodiscard]] int ScaleDip(int dip, unsigned int dpi) noexcept
-{
-	return ::MulDiv(std::max(0, dip), static_cast<int>(dpi == 0 ? kDefaultDpi : dpi), kDefaultDpi);
-}
 
 [[nodiscard]] bool EnsureWindowClass(HINSTANCE instance)
 {
@@ -122,7 +118,7 @@ constexpr UINT kLocationBottomCommand = 3;
 {
 	if (dc == nullptr || label.empty() || box.Width() <= 0 || box.Height() <= 0) return false;
 	LOGFONTW description{};
-	description.lfHeight = -ScaleDip(14, dpi);
+	description.lfHeight = -ActivityBarModel::ScaleDip(14, dpi);
 	description.lfWeight = FW_SEMIBOLD;
 	description.lfCharSet = DEFAULT_CHARSET;
 	description.lfQuality = CLEARTYPE_QUALITY;
@@ -187,9 +183,53 @@ ActivityBarPalette ActivityBarPalette::HighContrast(COLORREF window, COLORREF wi
 	};
 }
 
+// Pin the selected callback across projection, self-replacement or destruction.
+// An in-progress gesture cannot dispatch recursively into the same registration.
+template<class Callback>
+class CActivityBar::Request final {
+public:
+	explicit Request(Callback callback) : m_callback(std::move(callback)) {}
+
+	template<class... Args>
+	[[nodiscard]] bool Invoke(Args&&... args) noexcept
+	{
+		if (m_running) return false;
+		m_running = true;
+		const bool delivered = platform::foundation::CallbackBoundary::Try([&] {
+			m_callback(std::forward<Args>(args)...);
+		});
+		m_running = false;
+		return delivered;
+	}
+
+private:
+	const Callback m_callback;
+	bool m_running = false;
+};
+
 CActivityBar::CActivityBar(ToggleRequestCallback onToggleRequest)
-	: m_onToggleRequest(std::move(onToggleRequest))
 {
+	SetToggleRequestCallback(std::move(onToggleRequest));
+}
+
+void CActivityBar::SetToggleRequestCallback(ToggleRequestCallback callback)
+{
+	m_onToggleRequest = callback ? std::make_shared<Request<ToggleRequestCallback>>(std::move(callback)) : nullptr;
+}
+
+void CActivityBar::SetGlobalActionCallback(GlobalActionCallback callback)
+{
+	m_onGlobalAction = callback ? std::make_shared<Request<GlobalActionCallback>>(std::move(callback)) : nullptr;
+}
+
+void CActivityBar::SetContainerDragCallback(ContainerDragCallback callback)
+{
+	m_onContainerDrag = callback ? std::make_shared<Request<ContainerDragCallback>>(std::move(callback)) : nullptr;
+}
+
+void CActivityBar::SetLocationRequestCallback(LocationRequestCallback callback)
+{
+	m_onLocationRequest = callback ? std::make_shared<Request<LocationRequestCallback>>(std::move(callback)) : nullptr;
 }
 
 CActivityBar::~CActivityBar()
@@ -200,7 +240,6 @@ CActivityBar::~CActivityBar()
 
 void CActivityBar::SetLocation(ActivityBarLocation location) noexcept
 {
-	const auto previousOrientation = m_model.GetOrientation();
 	switch (location) {
 	case ActivityBarLocation::Default:
 		m_location = location;
@@ -218,15 +257,11 @@ void CActivityBar::SetLocation(ActivityBarLocation location) noexcept
 		m_model.SetOrientation(ActivityBarOrientation::Vertical);
 		break;
 	}
-	if (previousOrientation != m_model.GetOrientation() && m_iconFont != nullptr) {
-		::DeleteObject(m_iconFont);
-		m_iconFont = nullptr;
-	}
 	UpdateTooltipRects();
 	Invalidate();
 }
 
-bool CActivityBar::Create(HWND parent, HINSTANCE instance)
+bool CActivityBar::Create(cxx::WindowMessage::Handle parent, HINSTANCE instance)
 {
 	if (m_destroyed || m_window != nullptr || parent == nullptr || instance == nullptr || !EnsureWindowClass(instance)) return false;
 	m_window = ::CreateWindowExW(0, kActivityBarClass, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
@@ -241,9 +276,9 @@ bool CActivityBar::Create(HWND parent, HINSTANCE instance)
 	return true;
 }
 
-bool CActivityBar::Create(HWND parent, HINSTANCE instance, ToggleRequestCallback onToggleRequest)
+bool CActivityBar::Create(cxx::WindowMessage::Handle parent, HINSTANCE instance, ToggleRequestCallback onToggleRequest)
 {
-	m_onToggleRequest = std::move(onToggleRequest);
+	SetToggleRequestCallback(std::move(onToggleRequest));
 	return Create(parent, instance);
 }
 
@@ -251,13 +286,11 @@ void CActivityBar::Destroy() noexcept
 {
 	if (m_destroyed || m_destroying) return;
 	m_destroying = true;
+	m_accessibilityLifetime->Invalidate();
 	m_captureItem.clear();
 	m_dragging = false;
 	m_dropInsertionIndex.reset();
-	if (m_iconFont != nullptr) {
-		::DeleteObject(m_iconFont);
-		m_iconFont = nullptr;
-	}
+	m_iconFont.reset(nullptr);
 	if (m_tooltip != nullptr && ::IsWindow(m_tooltip)) ::DestroyWindow(m_tooltip);
 	m_tooltip = nullptr;
 	if (m_window != nullptr && ::IsWindow(m_window)) ::DestroyWindow(m_window);
@@ -280,9 +313,9 @@ void CActivityBar::Layout(const RECT& bounds, unsigned int dpi)
 	Invalidate();
 }
 
-void CActivityBar::SetPalette(const ActivityBarPalette& palette) noexcept
+void CActivityBar::SetPalette(ActivityBarPalette palette) noexcept
 {
-	m_palette = palette;
+	m_palette.emplace(palette);
 	Invalidate();
 }
 
@@ -345,7 +378,10 @@ void CActivityBar::SetViewContainerBadge(std::string_view containerId, std::opti
 {
 	const auto previous = m_model.GetViewContainerBadge(containerId);
 	std::optional<activity::ActivityBarNumberBadge> badge;
-	if (count && *count > 0) badge = activity::ActivityBarNumberBadge{ *count };
+	if (count) {
+		const activity::ActivityBarNumberBadge candidate(*count);
+		if (candidate.IsDisplayed()) badge = candidate;
+	}
 	if (previous == badge) return;
 	m_model.SetViewContainerBadge(containerId, badge);
 	Invalidate();
@@ -353,13 +389,20 @@ void CActivityBar::SetViewContainerBadge(std::string_view containerId, std::opti
 
 bool CActivityBar::Invoke(std::string_view containerId) noexcept
 {
-	const auto requested = m_model.Invoke(containerId);
-	if (requested.empty()) return false;
-	const auto index = m_model.IndexOf(requested);
-	accessibility::RaiseInvoked(*this, static_cast<int>(index));
-	if (requested == activity::kOverflowActivityId) return ShowOverflowMenu();
-	if (m_model.GetButton(index).IsGlobalAction()) return InvokeGlobalAction(requested);
-	return InvokeRequest(requested);
+	if (m_destroyed || m_destroying) return false;
+	const auto lifetime = m_accessibilityLifetime;
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		// UI Automation may reenter and reproject the entry list. Own the ID
+		// before raising the event and resolve its position again afterwards.
+		const std::string requested(m_model.Invoke(containerId));
+		if (requested.empty()) return false;
+		accessibility::RaiseInvoked(*this, static_cast<int>(m_model.IndexOf(requested)));
+		if (!lifetime->IsAlive() || m_model.Invoke(requested) != requested) return false;
+		if (requested == activity::kOverflowActivityId) return ShowOverflowMenu();
+		if (m_model.GetButton(m_model.IndexOf(requested)).IsGlobalAction()) return InvokeGlobalAction(requested);
+		const auto toggle = m_onToggleRequest;
+		return toggle && toggle->Invoke(requested);
+	}, []() noexcept { return false; });
 }
 
 bool CActivityBar::PreTranslateMessage(MSG& message) noexcept
@@ -370,7 +413,7 @@ bool CActivityBar::PreTranslateMessage(MSG& message) noexcept
 	return false;
 }
 
-LRESULT CALLBACK CActivityBar::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CActivityBar::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
@@ -384,7 +427,9 @@ LRESULT CALLBACK CActivityBar::WindowProc(HWND window, UINT message, WPARAM wPar
 		activityBar->m_accessibilityLifetime->Invalidate();
 		activityBar->m_window = nullptr;
 		activityBar->m_tooltip = nullptr;
+		activityBar->m_iconFont.reset(nullptr);
 		activityBar->m_captureItem.clear();
+		activityBar->m_dragging = false;
 		activityBar->m_dropInsertionIndex.reset();
 		if (!activityBar->m_destroying) activityBar->m_destroyed = true;
 		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -393,11 +438,11 @@ LRESULT CALLBACK CActivityBar::WindowProc(HWND window, UINT message, WPARAM wPar
 	return activityBar->HandleMessage(message, wParam, lParam);
 }
 
-LRESULT CActivityBar::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CActivityBar::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_GETOBJECT:
-		if (lParam == static_cast<LPARAM>(UiaRootObjectId) || lParam == static_cast<LPARAM>(OBJID_CLIENT)) {
+		if (lParam == cxx::WindowMessage::ToLong(UiaRootObjectId) || lParam == cxx::WindowMessage::ToLong(OBJID_CLIENT)) {
 			return accessibility::HandleGetObject(*this, wParam, lParam);
 		}
 		break;
@@ -501,7 +546,9 @@ LRESULT CActivityBar::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 		m_dragging = false;
 		m_dropInsertionIndex.reset();
 		m_model.SetPressedItem({});
+		const auto lifetime = m_accessibilityLifetime;
 		if (::GetCapture() == m_window) ::ReleaseCapture();
+		if (!lifetime->IsAlive()) return 0;
 		if (dragged) {
 			// A completed drag is a move gesture, never the toggle it started as.
 			Invalidate();
@@ -533,10 +580,6 @@ void CActivityBar::UpdateClientLayout(unsigned int dpi) noexcept
 	RECT client{};
 	::GetClientRect(m_window, &client);
 	m_model.SetViewport(std::max(0L, client.right - client.left), std::max(0L, client.bottom - client.top), dpi);
-	if (m_iconFont != nullptr) {
-		::DeleteObject(m_iconFont);
-		m_iconFont = nullptr;
-	}
 	UpdateTooltipRects();
 	Invalidate();
 }
@@ -551,15 +594,15 @@ void CActivityBar::RebuildTooltips()
 		tool.cbSize = sizeof(tool);
 		tool.hwnd = m_window;
 		tool.uId = static_cast<UINT_PTR>(index + 1);
-		::SendMessageW(m_tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+		::SendMessageW(m_tooltip, TTM_DELTOOLW, 0, cxx::WindowMessage::ToLong(&tool));
 	}
 
 	m_tooltipLabels.clear();
 	// Keep the last tool registered with empty bounds while the menu is absent.
 	m_tooltipLabels.reserve(m_model.Entries().size() + 1);
-	for (const auto& entry : m_model.Entries()) m_tooltipLabels.push_back(entry.label);
+	for (const auto& entry : m_model.Entries()) m_tooltipLabels.push_back(entry.Label());
 	m_tooltipLabels.push_back(m_model.OverflowLabel());
-	::SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, ScaleDip(240, m_model.GetDpi()));
+	::SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, ActivityBarModel::ScaleDip(240, m_model.GetDpi()));
 	for (std::size_t index = 0; index < m_tooltipLabels.size(); ++index) {
 		TOOLINFOW tool{};
 		tool.cbSize = sizeof(tool);
@@ -567,7 +610,7 @@ void CActivityBar::RebuildTooltips()
 		tool.hwnd = m_window;
 		tool.uId = static_cast<UINT_PTR>(index + 1);
 		tool.lpszText = m_tooltipLabels[index].data();
-		::SendMessageW(m_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+		::SendMessageW(m_tooltip, TTM_ADDTOOLW, 0, cxx::WindowMessage::ToLong(&tool));
 	}
 	UpdateTooltipRects();
 }
@@ -575,25 +618,27 @@ void CActivityBar::RebuildTooltips()
 void CActivityBar::UpdateTooltipRects() noexcept
 {
 	if (m_tooltip == nullptr || !::IsWindow(m_tooltip)) return;
-	::SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, ScaleDip(240, m_model.GetDpi()));
+	::SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, ActivityBarModel::ScaleDip(240, m_model.GetDpi()));
 	for (std::size_t index = 0; index < m_tooltipLabels.size(); ++index) {
 		const auto bounds = m_model.GetButton(index).bounds;
 		TOOLINFOW tool{};
 		tool.cbSize = sizeof(tool);
 		tool.hwnd = m_window;
 		tool.uId = static_cast<UINT_PTR>(index + 1);
-		tool.rect = { bounds.left, bounds.top, bounds.right, bounds.bottom };
-		::SendMessageW(m_tooltip, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&tool));
+		tool.rect = { bounds.Left(), bounds.Top(), bounds.Right(), bounds.Bottom() };
+		::SendMessageW(m_tooltip, TTM_NEWTOOLRECTW, 0, cxx::WindowMessage::ToLong(&tool));
 	}
 }
 
 void CActivityBar::EnsureIconFont() noexcept
 {
-	if (m_iconFont != nullptr) return;
+	const int pixels = m_model.GetIconSizePixels();
+	if (m_iconFont && m_iconFontPixels == pixels) return;
+	m_iconFont.reset(nullptr);
 	const auto faceName = icons::CCodiconFont::Instance().FaceName();
 	if (faceName.empty() || faceName.size() >= LF_FACESIZE) return;
 	LOGFONTW font{};
-	font.lfHeight = -m_model.GetIconSizePixels();
+	font.lfHeight = -pixels;
 	font.lfWeight = FW_NORMAL;
 	font.lfCharSet = DEFAULT_CHARSET;
 	font.lfOutPrecision = OUT_TT_PRECIS;
@@ -602,25 +647,27 @@ void CActivityBar::EnsureIconFont() noexcept
 	font.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
 	std::copy(faceName.begin(), faceName.end(), font.lfFaceName);
 	font.lfFaceName[faceName.size()] = L'\0';
-	m_iconFont = ::CreateFontIndirectW(&font);
+	m_iconFont.reset(::CreateFontIndirectW(&font));
+	m_iconFontPixels = pixels;
 }
 
 //! paneCompositePart.css (compact) and activityaction.css (vertical).
 void CActivityBar::PaintBadge(HDC dc, const RECT& bounds, int number) noexcept
 {
-	if (!dc || number <= 0 || ::IsRectEmpty(&bounds)) return;
+	if (!dc || !activity::ActivityBarNumberBadge(number).IsDisplayed() || ::IsRectEmpty(&bounds)) return;
+	const auto& palette = GetPalette();
 	const auto text = activity::FormatActivityBarBadge(number);
 	const int length = static_cast<int>(text.size());
 	const auto dpi = m_model.GetDpi();
 	const bool compact = m_model.GetOrientation() == ActivityBarOrientation::Horizontal;
 	const bool smallText = compact && length >= 3;
-	const int height = ScaleDip(compact ? 13 : 16, dpi);
-	const int padding = ScaleDip(compact ? (smallText ? 3 : 2) : 4, dpi);
+	const int height = ActivityBarModel::ScaleDip(compact ? 13 : 16, dpi);
+	const int padding = ActivityBarModel::ScaleDip(compact ? (smallText ? 3 : 2) : 4, dpi);
 
 	// At 96 DPI a compact pill is only 13 pixels high. Rasterize just the badge
 	// at 4x so GDI rounds neither the corners nor each digit to whole pixels.
 	constexpr int scale = 4;
-	const HFONT font = ::CreateFontW(-ScaleDip((smallText ? 8 : 9) * scale, dpi), 0, 0, 0,
+	const HFONT font = ::CreateFontW(-ActivityBarModel::ScaleDip((smallText ? 8 : 9) * scale, dpi), 0, 0, 0,
 		FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
 		ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
 	const HDC layer = ::CreateCompatibleDC(dc);
@@ -631,8 +678,8 @@ void CActivityBar::PaintBadge(HDC dc, const RECT& bounds, int number) noexcept
 		const int width = std::max(height, ::MulDiv(size.cx, 1, scale) + 2 * padding);
 		// The compact action is inset 1 DIP from the strip. The vertical
 		// action uses the same centre-relative offsets as VS Code's 48 DIP slot.
-		const LONG top = bounds.top + (compact ? ScaleDip(18, dpi) : (bounds.bottom - bounds.top) / 2);
-		const LONG right = compact ? bounds.right : (bounds.left + bounds.right) / 2 + ScaleDip(16, dpi);
+		const LONG top = bounds.top + (compact ? ActivityBarModel::ScaleDip(18, dpi) : (bounds.bottom - bounds.top) / 2);
+		const LONG right = compact ? bounds.right : (bounds.left + bounds.right) / 2 + ActivityBarModel::ScaleDip(16, dpi);
 		const LONG left = std::max(bounds.left, right - width);
 		const int w = width * scale;
 		const int h = height * scale;
@@ -643,10 +690,10 @@ void CActivityBar::PaintBadge(HDC dc, const RECT& bounds, int number) noexcept
 			::StretchBlt(layer, 0, 0, w, h, dc, left, top, right - left, height, SRCCOPY);
 			::SelectObject(layer, ::GetStockObject(NULL_PEN));
 			::SelectObject(layer, ::GetStockObject(DC_BRUSH));
-			::SetDCBrushColor(layer, m_palette.badgeBackground);
+			::SetDCBrushColor(layer, palette.badgeBackground);
 			::RoundRect(layer, 0, 0, w + 1, h + 1, h, h);
 			::SetBkMode(layer, TRANSPARENT);
-			::SetTextColor(layer, m_palette.badgeForeground);
+			::SetTextColor(layer, palette.badgeForeground);
 			// Centre the digits on the pixel grid. Segoe UI's line box leaves
 			// the ink half a pixel low, and GDI rounds odd advances to the right.
 			RECT label{ 0, 0, w - 1, h - scale };
@@ -669,6 +716,7 @@ void CActivityBar::PaintBadge(HDC dc, const RECT& bounds, int number) noexcept
 
 void CActivityBar::Paint() noexcept
 {
+	const auto& palette = GetPalette();
 	PAINTSTRUCT paint{};
 	const HDC target = ::BeginPaint(m_window, &paint);
 	if (target == nullptr) return;
@@ -686,14 +734,14 @@ void CActivityBar::Paint() noexcept
 	if (buffer == nullptr || bitmap == nullptr) {
 		if (bitmap != nullptr) ::DeleteObject(bitmap);
 		if (buffer != nullptr) ::DeleteDC(buffer);
-		const HBRUSH fallbackBrush = ::CreateSolidBrush(m_palette.background);
+		const HBRUSH fallbackBrush = ::CreateSolidBrush(palette.background);
 		::FillRect(target, &client, fallbackBrush);
 		::DeleteObject(fallbackBrush);
 		::EndPaint(m_window, &paint);
 		return;
 	}
 	const auto previousBitmap = static_cast<HBITMAP>(::SelectObject(buffer, bitmap));
-	const HBRUSH background = ::CreateSolidBrush(m_palette.background);
+	const HBRUSH background = ::CreateSolidBrush(palette.background);
 	::FillRect(buffer, &client, background);
 	::DeleteObject(background);
 
@@ -701,30 +749,30 @@ void CActivityBar::Paint() noexcept
 	EnsureIconFont();
 	for (const auto index : m_model.RenderedIndices()) {
 		const auto button = m_model.GetButton(index);
-		RECT bounds{ button.bounds.left, button.bounds.top, button.bounds.right, button.bounds.bottom };
-		if (bounds.bottom <= bounds.top || bounds.right <= bounds.left) continue;
-		const COLORREF buttonColour = button.pressed ? m_palette.pressedBackground
-			: button.hovered ? m_palette.hoverBackground
-			: button.selected ? m_palette.selectedBackground : m_palette.background;
-		if (buttonColour != m_palette.background) {
+		if (button.bounds.Empty()) continue;
+		RECT bounds{ button.bounds.Left(), button.bounds.Top(), button.bounds.Right(), button.bounds.Bottom() };
+		const COLORREF buttonColour = button.pressed ? palette.pressedBackground
+			: button.hovered ? palette.hoverBackground
+			: button.selected ? palette.selectedBackground : palette.background;
+		if (buttonColour != palette.background) {
 			const HBRUSH brush = ::CreateSolidBrush(buttonColour);
 			::FillRect(buffer, &bounds, brush);
 			::DeleteObject(brush);
 		}
 		if (button.selected) {
 			RECT indicator = bounds;
-			const int indicatorExtent = std::max(1, ScaleDip(kIndicatorWidthDip, m_model.GetDpi()));
+			const int indicatorExtent = std::max(1, ActivityBarModel::ScaleDip(kIndicatorWidthDip, m_model.GetDpi()));
 			if (m_model.GetOrientation() == ActivityBarOrientation::Horizontal) {
 				indicator.top = std::max(indicator.top, indicator.bottom - indicatorExtent);
 			} else {
 				indicator.right = std::min(indicator.right, indicator.left + indicatorExtent);
 			}
-			const HBRUSH brush = ::CreateSolidBrush(m_palette.activeIndicator);
+			const HBRUSH brush = ::CreateSolidBrush(palette.activeIndicator);
 			::FillRect(buffer, &indicator, brush);
 			::DeleteObject(brush);
 		}
-		const COLORREF iconColor = !button.enabled ? m_palette.disabledIcon
-			: button.selected ? m_palette.activeIcon : m_palette.icon;
+		const COLORREF iconColor = !button.enabled ? palette.disabledIcon
+			: button.selected ? palette.activeIcon : palette.icon;
 		const auto iconBounds = icons::CenteredIconBounds(
 			{ bounds.left, bounds.top, bounds.right, bounds.bottom }, m_model.GetIconSizeDip(), m_model.GetDpi());
 		// VS Code renders all built-in Activity Bar glyphs from codicon.ttf. Mixing
@@ -738,7 +786,7 @@ void CActivityBar::Paint() noexcept
 		// other path takes the initial-tile fallback of an unknown codicon.
 		const bool painted = icons::github_actions::IsIconPath(button.codicon)
 			? icons::github_actions::DrawContainerIcon(buffer, iconBounds, button.codicon, iconColor)
-			: PaintFontGlyph(buffer, iconBounds, m_iconFont, CodiconGlyph(button.codicon), iconColor)
+			: PaintFontGlyph(buffer, iconBounds, m_iconFont.get(), CodiconGlyph(button.codicon), iconColor)
 				|| PaintBuiltinGlyph(buffer, iconBounds, button.id, iconColor);
 		if (!painted) {
 			static_cast<void>(PaintInitialTile(buffer, iconBounds, button.label, iconColor, m_model.GetDpi()));
@@ -747,7 +795,7 @@ void CActivityBar::Paint() noexcept
 		// `.badge-content` does, and under the focus ring drawn next.
 		if (button.badge) PaintBadge(buffer, bounds, button.badge->Number());
 		if (button.focused) {
-			const HPEN pen = ::CreatePen(PS_SOLID, 1, m_palette.focusBorder);
+			const HPEN pen = ::CreatePen(PS_SOLID, 1, palette.focusBorder);
 			const HGDIOBJ previousPen = ::SelectObject(buffer, pen);
 			const HGDIOBJ previousBrush = ::SelectObject(buffer, ::GetStockObject(HOLLOW_BRUSH));
 			RECT focus = bounds;
@@ -760,15 +808,15 @@ void CActivityBar::Paint() noexcept
 	}
 	if (m_dragging && m_dropInsertionIndex) {
 		if (const auto marker = m_model.ContainerInsertionMarker(*m_dropInsertionIndex)) {
-			RECT bounds{ marker->left, marker->top, marker->right, marker->bottom };
-			const HBRUSH brush = ::CreateSolidBrush(m_palette.activeIndicator);
+			RECT bounds{ marker->Left(), marker->Top(), marker->Right(), marker->Bottom() };
+			const HBRUSH brush = ::CreateSolidBrush(palette.activeIndicator);
 			::FillRect(buffer, &bounds, brush);
 			::DeleteObject(brush);
 		}
 	}
 	// Match VS Code's `activityBar.border`: a one-DIP Part edge against the
 	// Primary Side Bar (or the editor when that Side Bar is hidden).
-	const int borderWidth = std::max(1, ScaleDip(1, m_model.GetDpi()));
+	const int borderWidth = std::max(1, ActivityBarModel::ScaleDip(1, m_model.GetDpi()));
 	RECT borderRect{};
 	if (m_location == ActivityBarLocation::Top) {
 		borderRect = { client.left, std::max(client.top, client.bottom - borderWidth),
@@ -783,7 +831,7 @@ void CActivityBar::Paint() noexcept
 	// An empty pane keeps its horizontal drop target but has no tab divider.
 	const bool showBorder = m_location == ActivityBarLocation::Default || !m_model.Entries().empty();
 	if (showBorder && borderRect.right > borderRect.left && borderRect.bottom > borderRect.top) {
-		const HBRUSH borderBrush = ::CreateSolidBrush(m_palette.border);
+		const HBRUSH borderBrush = ::CreateSolidBrush(palette.border);
 		::FillRect(buffer, &borderRect, borderBrush);
 		::DeleteObject(borderBrush);
 	}
@@ -799,20 +847,6 @@ void CActivityBar::Invalidate() const noexcept
 	if (m_window != nullptr && ::IsWindow(m_window)) ::InvalidateRect(m_window, nullptr, FALSE);
 }
 
-bool CActivityBar::InvokeRequest(std::string_view containerId) noexcept
-{
-	if (containerId.empty() || !m_onToggleRequest) return false;
-	try {
-		// The owner answers a toggle by re-projecting the entry list, which replaces the
-		// storage `containerId` may point into. Hand the callback a copy it cannot outlive.
-		const std::string requested(containerId);
-		m_onToggleRequest(requested);
-		return true;
-	} catch (...) {
-		return false;
-	}
-}
-
 bool CActivityBar::InvokeGlobalAction(std::string_view actionId) noexcept
 {
 	if (actionId.empty() || !m_onGlobalAction || m_window == nullptr) return false;
@@ -821,15 +855,10 @@ bool CActivityBar::InvokeGlobalAction(std::string_view actionId) noexcept
 	const auto bounds = m_model.GetButton(index).bounds;
 	// Open to the right of the Activity Bar icon (vertical bar) and align the menu's
 	// bottom edge with the action's bottom edge, matching GlobalCompositeBar placement.
-	POINT screen{ bounds.right, bounds.bottom };
+	POINT screen{ bounds.Right(), bounds.Bottom() };
 	if (::ClientToScreen(m_window, &screen) == FALSE) return false;
-	try {
-		const std::string requested(actionId);
-		m_onGlobalAction(requested, screen);
-		return true;
-	} catch (...) {
-		return false;
-	}
+	const auto action = m_onGlobalAction;
+	return action && action->Invoke(actionId, screen);
 }
 
 bool CActivityBar::ShowOverflowMenu() noexcept
@@ -837,7 +866,7 @@ try {
 	if (!m_window || !m_model.HasOverflow()) return false;
 	const auto bounds = m_model.GetButton(m_model.Entries().size()).bounds;
 	const bool above = m_location == ActivityBarLocation::Bottom;
-	POINT anchor{ bounds.left, above ? bounds.top : bounds.bottom };
+	POINT anchor{ bounds.Left(), above ? bounds.Top() : bounds.Bottom() };
 	if (!::ClientToScreen(m_window, &anchor)) return false;
 
 	// The menu pumps messages. Preserve IDs rather than positions, and reject a
@@ -870,30 +899,32 @@ try {
 
 bool CActivityBar::ShowLocationContextMenu(POINT screenPoint) noexcept
 {
-	if (!m_onLocationRequest || m_window == nullptr) return false;
-	const HMENU root = ::CreatePopupMenu();
-	const HMENU location = ::CreatePopupMenu();
-	if (root == nullptr || location == nullptr) {
-		if (location != nullptr) ::DestroyMenu(location);
-		if (root != nullptr) ::DestroyMenu(root);
-		return false;
-	}
+	const auto select = m_onLocationRequest;
+	const auto lifetime = m_accessibilityLifetime;
+	const auto window = m_window;
+	if (!select || !window) return false;
+	using Menu = std::unique_ptr<std::remove_pointer_t<HMENU>, decltype(&::DestroyMenu)>;
+	const Menu root(::CreatePopupMenu(), ::DestroyMenu);
+	Menu location(::CreatePopupMenu(), ::DestroyMenu);
+	if (!root || !location) return false;
 	const auto checked = [this](ActivityBarLocation candidate) noexcept {
 		return candidate == m_location ? MF_CHECKED : MF_UNCHECKED;
 	};
-	::AppendMenuW(location, MF_STRING | checked(ActivityBarLocation::Default),
-		kLocationDefaultCommand, m_locationMenuLabels.defaultLocation.c_str());
-	::AppendMenuW(location, MF_STRING | checked(ActivityBarLocation::Top),
-		kLocationTopCommand, m_locationMenuLabels.top.c_str());
-	::AppendMenuW(location, MF_STRING | checked(ActivityBarLocation::Bottom),
-		kLocationBottomCommand, m_locationMenuLabels.bottom.c_str());
-	::AppendMenuW(root, MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(location),
-		m_locationMenuLabels.submenu.c_str());
-	::SetForegroundWindow(::GetAncestor(m_window, GA_ROOT));
-	const UINT command = ::TrackPopupMenuEx(root,
+	if (!::AppendMenuW(location.get(), MF_STRING | checked(ActivityBarLocation::Default),
+			kLocationDefaultCommand, m_locationMenuLabels.DefaultLocation().c_str())
+		|| !::AppendMenuW(location.get(), MF_STRING | checked(ActivityBarLocation::Top),
+			kLocationTopCommand, m_locationMenuLabels.Top().c_str())
+		|| !::AppendMenuW(location.get(), MF_STRING | checked(ActivityBarLocation::Bottom),
+			kLocationBottomCommand, m_locationMenuLabels.Bottom().c_str())
+		|| !::AppendMenuW(root.get(), MF_POPUP | MF_STRING, reinterpret_cast<UINT_PTR>(location.get()),
+			m_locationMenuLabels.Submenu().c_str())) return false;
+	(void)location.release(); // root now owns the submenu.
+	::SetForegroundWindow(::GetAncestor(window, GA_ROOT));
+	if (!lifetime->IsAlive() || m_onLocationRequest != select) return false;
+	const UINT command = ::TrackPopupMenuEx(root.get(),
 		TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-		screenPoint.x, screenPoint.y, m_window, nullptr);
-	::DestroyMenu(root); // recursively destroys the submenu
+		screenPoint.x, screenPoint.y, window, nullptr);
+	if (!lifetime->IsAlive() || m_onLocationRequest != select) return true;
 	if (command == 0) return true;
 	ActivityBarLocation requested = ActivityBarLocation::Default;
 	switch (command) {
@@ -902,15 +933,8 @@ bool CActivityBar::ShowLocationContextMenu(POINT screenPoint) noexcept
 	case kLocationBottomCommand: requested = ActivityBarLocation::Bottom; break;
 	default: return true;
 	}
-	try {
-		m_onLocationRequest(requested);
-	} catch (const std::exception&) {
-		// A menu gesture has no secondary owner. The callback reports failures on
-		// the workbench surface and the current location remains authoritative.
-		// The callback is always an in-process owner from this codebase, which
-		// throws only std::exception-derived types (if it throws at all); no
-		// out-of-process/plugin code runs on this call path.
-	}
+	// The menu consumed the gesture. Only an owner projection can change the location.
+	(void)select->Invoke(requested);
 	return true;
 }
 
@@ -931,15 +955,9 @@ bool CActivityBar::FinishDrag(std::string_view containerId, POINT clientPoint) n
 	if (containerId.empty() || !m_onContainerDrag || m_window == nullptr) return false;
 	POINT screenPoint = clientPoint;
 	if (::ClientToScreen(m_window, &screenPoint) == FALSE) return false;
-	try {
-		// Same lifetime rule as InvokeRequest: a drop can move the container to another
-		// part, and the resulting re-projection invalidates views into the entry list.
-		const std::string dragged(containerId);
-		m_onContainerDrag(dragged, screenPoint);
-		return true;
-	} catch (...) {
-		return false;
-	}
+	// WM_LBUTTONUP owns the captured ID until this synchronous call returns.
+	const auto drop = m_onContainerDrag;
+	return drop && drop->Invoke(containerId, screenPoint);
 }
 
 std::optional<std::size_t> CActivityBar::ContainerInsertionIndexAtScreenPoint(
@@ -953,7 +971,7 @@ std::optional<std::size_t> CActivityBar::ContainerInsertionIndexAtScreenPoint(
 	return m_model.ContainerInsertionIndexAt(screenPoint.x, screenPoint.y);
 }
 
-bool CActivityBar::HandleNavigationKey(WPARAM key) noexcept
+bool CActivityBar::HandleNavigationKey(cxx::WindowMessage::Word key) noexcept
 {
 	std::string invoked;
 	bool focusChanged = false;
@@ -1027,7 +1045,7 @@ accessibility::CustomUiAutomationNode CActivityBar::AccessibilityNode(int nodeId
 		// button because an extension inserted itself above Explorer.
 		std::wstring(L"Sakura.ActivityBar.") + u8stowcs(button.id),
 		UIA_ButtonControlTypeId,
-		{ button.bounds.left, button.bounds.top, button.bounds.right, button.bounds.bottom },
+		{ button.bounds.Left(), button.bounds.Top(), button.bounds.Right(), button.bounds.Bottom() },
 		button.enabled,
 		button.focused,
 		true,

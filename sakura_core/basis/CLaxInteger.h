@@ -19,7 +19,7 @@ public:
 	CLaxInteger() noexcept = default;
 
 	//! intから構築（変換は考慮しない）
-	CLaxInteger(int value) noexcept : m_value(value) {}
+	explicit CLaxInteger(int value) noexcept : m_value(value) {}
 
 	CLaxInteger(const Me&) = default;
 	Me& operator = (const Me&) = default;

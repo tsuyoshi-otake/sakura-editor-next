@@ -19,6 +19,7 @@
 #pragma once
 
 #include "workbench/controls/COverlayScrollbar.h"
+#include "cxx/WindowMessage.hpp"
 
 #include <Windows.h>
 
@@ -26,10 +27,10 @@ namespace workbench::controls {
 
 //! The list's overlay model in rows: item count, whole visible rows, and the
 //! top index. An empty or missing list yields an empty model.
-[[nodiscard]] OverlayScrollbarModel ListBoxOverlayScrollbarModel(HWND list) noexcept;
+[[nodiscard]] OverlayScrollbarModel ListBoxOverlayScrollbarModel(cxx::WindowMessage::Handle list) noexcept;
 
 //! Moves the list's top index by one WM_MOUSEWHEEL notch, honouring
 //! SPI_GETWHEELSCROLLLINES including WHEEL_PAGESCROLL (one visible page).
-void ScrollListBoxByWheel(HWND list, WPARAM wParam) noexcept;
+void ScrollListBoxByWheel(cxx::WindowMessage::Handle list, cxx::WindowMessage::Word wParam) noexcept;
 
 } // namespace workbench::controls

@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 #include "precomp.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "stateMachine.hpp"
 
@@ -15,7 +16,6 @@ StateMachine::StateMachine(std::unique_ptr<IStateMachineEngine> engine, const bo
     _engine(std::move(engine)),
     _isEngineForInput(isEngineForInput),
     _state(VTStates::Ground),
-    _trace(Microsoft::Console::VirtualTerminal::ParserTracing()),
     _parameters{},
     _subParameters{},
     _subParameterRanges{},
@@ -29,26 +29,6 @@ StateMachine::StateMachine(std::unique_ptr<IStateMachineEngine> engine, const bo
     // otherwise it won't work when the ConPTY terminal has S8C1T enabled.
     _parserMode.set(Mode::AcceptC1, _isEngineForInput);
     _ActionClear();
-}
-
-void StateMachine::SetParserMode(const Mode mode, const bool enabled) noexcept
-{
-    _parserMode.set(mode, enabled);
-}
-
-bool StateMachine::GetParserMode(const Mode mode) const noexcept
-{
-    return _parserMode.test(mode);
-}
-
-const IStateMachineEngine& StateMachine::Engine() const noexcept
-{
-    return *_engine;
-}
-
-IStateMachineEngine& StateMachine::Engine() noexcept
-{
-    return *_engine;
 }
 
 // Routine Description:
@@ -383,7 +363,7 @@ static constexpr bool _isApcIndicator(const wchar_t wch) noexcept
 void StateMachine::_ActionExecute(const wchar_t wch)
 {
     _trace.TraceOnExecute(wch);
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionExecute(wch);
     }));
 }
@@ -399,7 +379,7 @@ void StateMachine::_ActionExecute(const wchar_t wch)
 void StateMachine::_ActionExecuteFromEscape(const wchar_t wch)
 {
     _trace.TraceOnExecuteFromEscape(wch);
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionExecuteFromEscape(wch);
     }));
 }
@@ -413,7 +393,7 @@ void StateMachine::_ActionExecuteFromEscape(const wchar_t wch)
 void StateMachine::_ActionPrint(const wchar_t wch)
 {
     _trace.TraceOnAction(L"Print");
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionPrint(wch);
     }));
 }
@@ -426,7 +406,7 @@ void StateMachine::_ActionPrint(const wchar_t wch)
 // - <none>
 void StateMachine::_ActionPrintString(const std::wstring_view string)
 {
-    _SafeExecute([=]() {
+    _SafeExecute([=, this]() {
         return _engine->ActionPrintString(string);
     });
     _trace.DispatchPrintRunTrace(string);
@@ -442,7 +422,7 @@ void StateMachine::_ActionPrintString(const std::wstring_view string)
 void StateMachine::_ActionEscDispatch(const wchar_t wch)
 {
     _trace.TraceOnAction(L"EscDispatch");
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionEscDispatch(_identifier.Finalize(wch));
     }));
 }
@@ -457,7 +437,7 @@ void StateMachine::_ActionEscDispatch(const wchar_t wch)
 void StateMachine::_ActionVt52EscDispatch(const wchar_t wch)
 {
     _trace.TraceOnAction(L"Vt52EscDispatch");
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionVt52EscDispatch(_identifier.Finalize(wch), { _parameters.data(), _parameters.size() });
     }));
 }
@@ -472,7 +452,7 @@ void StateMachine::_ActionVt52EscDispatch(const wchar_t wch)
 void StateMachine::_ActionCsiDispatch(const wchar_t wch)
 {
     _trace.TraceOnAction(L"CsiDispatch");
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionCsiDispatch(_identifier.Finalize(wch),
                                           { _parameters, _subParameters, _subParameterRanges });
     }));
@@ -542,7 +522,7 @@ void StateMachine::_ActionParam(const wchar_t wch)
             // If the value hasn't been initialized yet, it'll start as 0.
             auto currentParameter = _parameters.back().value_or(0);
             _AccumulateTo(wch, currentParameter);
-            _parameters.back() = currentParameter;
+            _parameters.back() = VTParameter{ currentParameter };
         }
     }
 }
@@ -598,7 +578,7 @@ void StateMachine::_ActionSubParam(const wchar_t wch)
             // If the value hasn't been initialized yet, it'll start as 0.
             auto currentSubParameter = _subParameters.back().value_or(0);
             _AccumulateTo(wch, currentSubParameter);
-            _subParameters.back() = currentSubParameter;
+            _subParameters.back() = VTParameter{ currentSubParameter };
         }
     }
 }
@@ -696,7 +676,7 @@ void StateMachine::_ActionOscPut(const wchar_t wch)
 void StateMachine::_ActionOscDispatch()
 {
     _trace.TraceOnAction(L"OscDispatch");
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionOscDispatch(_oscParameter, _oscString);
     }));
 }
@@ -711,7 +691,7 @@ void StateMachine::_ActionOscDispatch()
 void StateMachine::_ActionSs3Dispatch(const wchar_t wch)
 {
     _trace.TraceOnAction(L"Ss3Dispatch");
-    _trace.DispatchSequenceTrace(_SafeExecute([=]() {
+    _trace.DispatchSequenceTrace(_SafeExecute([=, this]() {
         return _engine->ActionSs3Dispatch(wch, { _parameters.data(), _parameters.size() });
     }));
 }
@@ -727,7 +707,7 @@ void StateMachine::_ActionDcsDispatch(const wchar_t wch)
 {
     _trace.TraceOnAction(L"DcsDispatch");
 
-    const auto success = _SafeExecute([=]() {
+    const auto success = _SafeExecute([=, this]() {
         _dcsStringHandler = _engine->ActionDcsDispatch(_identifier.Finalize(wch), { _parameters.data(), _parameters.size() });
         return true;
     });
@@ -1252,7 +1232,6 @@ void StateMachine::_EventCsiEntry(const wchar_t wch)
     {
         _ActionCsiDispatch(wch);
         _EnterGround();
-        _ExecuteCsiCompleteCallback();
     }
 }
 
@@ -1291,7 +1270,6 @@ void StateMachine::_EventCsiIntermediate(const wchar_t wch)
     {
         _ActionCsiDispatch(wch);
         _EnterGround();
-        _ExecuteCsiCompleteCallback();
     }
 }
 
@@ -1379,7 +1357,6 @@ void StateMachine::_EventCsiParam(const wchar_t wch)
     {
         _ActionCsiDispatch(wch);
         _EnterGround();
-        _ExecuteCsiCompleteCallback();
     }
 }
 
@@ -1430,7 +1407,6 @@ void StateMachine::_EventCsiSubParam(const wchar_t wch)
     {
         _ActionCsiDispatch(wch);
         _EnterGround();
-        _ExecuteCsiCompleteCallback();
     }
 }
 
@@ -1638,7 +1614,7 @@ void StateMachine::_EventVt52Param(const wchar_t wch)
     }
     else
     {
-        _parameters.push_back(wch);
+        _parameters.emplace_back(wch);
         if (_parameters.size() == 2)
         {
             // The command character is processed before the parameter values,
@@ -1940,12 +1916,12 @@ bool StateMachine::FlushToTerminal()
 {
     auto success{ true };
 
-    if (success && _cachedSequence.has_value())
+    if (_cachedSequence.has_value())
     {
         // Flush the partial sequence to the terminal before we flush the rest of it.
         // We always want to clear the sequence, even if we failed, so we don't accumulate bad state
         // and dump it out elsewhere later.
-        success = _SafeExecute([=]() {
+        success = _SafeExecute([=, this]() {
             return _engine->ActionPassThroughString(*_cachedSequence);
         });
         _cachedSequence.reset();
@@ -1957,7 +1933,7 @@ bool StateMachine::FlushToTerminal()
         //      that pwchCurr was processed.
         // However, if we're here, then the processing of pwchChar triggered the
         //      engine to request the entire sequence get passed through, including pwchCurr.
-        success = _SafeExecute([=]() {
+        success = _SafeExecute([=, this]() {
             return _engine->ActionPassThroughString(_CurrentRun());
         });
     }
@@ -1980,7 +1956,6 @@ void StateMachine::ProcessString(const std::wstring_view string)
     _currentString = string;
     _runOffset = 0;
     _runSize = 0;
-    _injections.clear();
 
     if (_state != VTStates::Ground)
     {
@@ -2020,7 +1995,6 @@ void StateMachine::ProcessString(const std::wstring_view string)
         do
         {
             _runSize++;
-            _processingLastCharacter = i + 1 >= string.size();
             // If we're processing characters individually, send it to the state machine.
             ProcessCharacter(til::at(string, i));
             ++i;
@@ -2097,41 +2071,6 @@ void StateMachine::ProcessString(const std::wstring_view string)
 }
 
 // Routine Description:
-// - Determines whether the character being processed is the last in the
-//   current output fragment, or there are more still to come. Other parts
-//   of the framework can use this information to work more efficiently.
-// Arguments:
-// - <none>
-// Return Value:
-// - True if we're processing the last character. False if not.
-bool StateMachine::IsProcessingLastCharacter() const noexcept
-{
-    return _processingLastCharacter;
-}
-
-void StateMachine::InjectSequence(const InjectionType type)
-{
-    _injections.emplace_back(type, _runOffset + _runSize);
-}
-
-const til::small_vector<Injection, 8>& StateMachine::GetInjections() const noexcept
-{
-    return _injections;
-}
-
-// Routine Description:
-// - Registers a function that will be called once the current CSI action is
-//   complete and the state machine has returned to the ground state.
-// Arguments:
-// - callback - The function that will be called
-// Return Value:
-// - <none>
-void StateMachine::OnCsiComplete(const std::function<void()> callback)
-{
-    _onCsiCompleteCallback = callback;
-}
-
-// Routine Description:
 // - Wherever the state machine is, whatever it's going, go back to ground.
 //     This is used by conhost to "jiggle the handle" - when VT support is
 //     turned off, we don't want any bad state left over for the next input it's turned on for
@@ -2169,39 +2108,17 @@ void StateMachine::_AccumulateTo(const wchar_t wch, VTInt& value) noexcept
 
 template<typename TLambda>
 bool StateMachine::_SafeExecute(TLambda&& lambda)
-try
 {
-    const auto ok = lambda();
-    static_assert(std::is_same_v<decltype(ok), const bool>, "lambda must return bool");
-    if (!ok)
-    {
-        FlushToTerminal();
-    }
-    return ok;
-}
-catch (...)
-{
-    LOG_HR(wil::ResultFromCaughtException());
-    return false;
-}
-
-void StateMachine::_ExecuteCsiCompleteCallback()
-{
-    if (_onCsiCompleteCallback)
-    {
-        // We need to save the state of the string that we're currently
-        // processing in case the callback injects another string.
-        const auto savedCurrentString = _currentString;
-        const auto savedRunOffset = _runOffset;
-        const auto savedRunSize = _runSize;
-        // We also need to take ownership of the callback function before
-        // executing it so there's no risk of it being run more than once.
-        const auto callback = std::move(_onCsiCompleteCallback);
-        callback();
-        // Once the callback has returned, we can restore the original state
-        // and continue where we left off.
-        _currentString = savedCurrentString;
-        _runOffset = savedRunOffset;
-        _runSize = savedRunSize;
-    }
+    return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
+        const auto ok = lambda();
+        static_assert(std::is_same_v<decltype(ok), const bool>, "lambda must return bool");
+        if (!ok)
+        {
+            FlushToTerminal();
+        }
+        return ok;
+    }, []() noexcept {
+        LOG_HR(wil::ResultFromCaughtException());
+        return false;
+    });
 }

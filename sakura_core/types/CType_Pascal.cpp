@@ -12,20 +12,19 @@
 
 /* Pascal */
 //Mar. 10, 2001 JEPRO	半角数値を色分け表示
-void CType_Pascal::InitTypeConfigImp(STypeConfig* pType)
+void CType_Pascal::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"Pascal" );
-	wcscpy( pType->m_szTypeExts, L"dpr,pas" );
+	defaults.Identify(L"Pascal", L"dpr,pas");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"//", -1 );					/* 行コメントデリミタ */		//Nov. 5, 2000 JEPRO 追加
-	pType->m_cBlockComments[0].SetBlockCommentRule( L"{", L"}" );	/* ブロックコメントデリミタ */	//Nov. 5, 2000 JEPRO 追加
-	pType->m_cBlockComments[1].SetBlockCommentRule( L"(*", L"*)" );	/* ブロックコメントデリミタ2 */	//@@@ 2001.03.10 by MIK
-	pType->m_nStringType = 1;										/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */	//Nov. 5, 2000 JEPRO 追加
-	pType->m_nKeyWordSetIdx[0] = 8;									/* キーワードセット */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;			//@@@ 2001.11.11 upd MIK
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
+	defaults.LineComment( 0, L"//", -1 );					/* 行コメントデリミタ */		//Nov. 5, 2000 JEPRO 追加
+	defaults.BlockComment(0, L"{", L"}" );	/* ブロックコメントデリミタ */	//Nov. 5, 2000 JEPRO 追加
+	defaults.BlockComment(1, L"(*", L"*)" );	/* ブロックコメントデリミタ2 */	//@@@ 2001.03.10 by MIK
+	defaults.StringType(STRING_LITERAL_PLSQL);										/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */	//Nov. 5, 2000 JEPRO 追加
+	defaults.KeywordSet(0, 8);									/* キーワードセット */
+	defaults.ShowColor(COLORIDX_DIGIT, true);			//@@@ 2001.11.11 upd MIK
+	defaults.SingleLineStrings(); // 文字列は行内のみ
 }
 
 const wchar_t* g_ppszKeywordsPASCAL[] = {

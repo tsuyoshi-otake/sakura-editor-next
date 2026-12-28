@@ -12,6 +12,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 //!
 //! @brief Registry coverage for the Files Explorer's file-operation commands.
@@ -28,6 +29,7 @@
 //!
 
 using workbench::commands::BuildExplorerResourceArguments;
+using workbench::commands::EExplorerRemoval;
 using workbench::commands::EWorkbenchCommandExecutionStatus;
 using workbench::commands::EWorkbenchCommandRegistrationStatus;
 using workbench::commands::EWorkbenchCommandSurface;
@@ -46,9 +48,7 @@ namespace {
 
 WorkbenchContextKeySnapshot WorkbenchReadyContext()
 {
-	WorkbenchContextKeySnapshot context;
-	context.values.emplace("workbenchReady", true);
-	return context;
+	return { .values = { { "workbenchReady", true } } };
 }
 
 WorkbenchCommandExecutionResult Succeeded()
@@ -185,6 +185,37 @@ TEST(ExplorerCommandRegistry, BoundExecutorReceivesTheResourcePayloadVerbatim)
 	EXPECT_EQ(payload, received);
 }
 
+TEST(ExplorerCommandRegistry, RemovalIsBoundByCommandAndNeverFallsThrough)
+{
+	const auto payload = BuildExplorerResourceArguments({ L"file:///C:/work/a.txt" });
+	const auto context = WorkbenchReadyContext();
+	std::vector<EExplorerRemoval> operations;
+	const auto execute = [&](std::string_view arguments, EExplorerRemoval operation) {
+		EXPECT_EQ(payload, arguments);
+		operations.push_back(operation);
+		return WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Failed, "operation failed" };
+	};
+	WorkbenchCommandRegistry registry;
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterExplorerCommands({
+		.moveFileToTrash = execute,
+		.removePermanently = execute,
+	}).status);
+	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Failed, registry.Execute("moveFileToTrash", context, payload).status);
+	ASSERT_EQ(1u, operations.size());
+	EXPECT_EQ(EExplorerRemoval::RecycleBin, operations.front());
+	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Failed, registry.Execute("deleteFile", context, payload).status);
+	ASSERT_EQ(2u, operations.size());
+	EXPECT_EQ(EExplorerRemoval::Permanent, operations.back());
+
+	WorkbenchCommandRegistry permanentOnly;
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, permanentOnly.RegisterExplorerCommands({
+		.removePermanently = execute,
+	}).status);
+	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Unsupported,
+		permanentOnly.Execute("moveFileToTrash", context, payload).status);
+	EXPECT_EQ(2u, operations.size());
+}
+
 TEST(ExplorerCommandRegistry, UnboundCommandsAreUnsupportedRatherThanASilentNoOp)
 {
 	WorkbenchCommandRegistry registry;
@@ -202,7 +233,7 @@ TEST(ExplorerCommandRegistry, EveryCommandIsNotApplicableBeforeTheWorkbenchIsRea
 	WorkbenchCommandRegistry registry;
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterExplorerCommands({
 		.newFile = [](std::string_view) { return Succeeded(); },
-		.moveFileToTrash = [](std::string_view) { return Succeeded(); },
+		.moveFileToTrash = [](std::string_view, EExplorerRemoval) { return Succeeded(); },
 	}).status);
 
 	const WorkbenchContextKeySnapshot notReady;
@@ -255,6 +286,16 @@ TEST(ExplorerCommandArguments, ParserFailsClosedOnEverythingTheContractDoesNotDe
 	const std::string overlong =
 		"[\"" + std::string(kMaximumExplorerCommandStringLength + 1, 'a') + "\"]";
 	EXPECT_FALSE(ParseExplorerResourceArguments(overlong).has_value());
+}
+
+TEST(ExplorerCommandArguments, FullyEscapedOperandUsesTheDecodedUtf16Limit)
+{
+	std::string json = "[" + std::string(kMaximumExplorerCommandStringLength, ' ') + "\"";
+	for (std::size_t i = 0; i < kMaximumExplorerCommandStringLength; ++i) json += "\\u0061";
+	const auto parsed = ParseExplorerResourceArguments(json + "\"]");
+	ASSERT_TRUE(parsed);
+	EXPECT_EQ(std::wstring(kMaximumExplorerCommandStringLength, L'a'), parsed->resourceUri);
+	EXPECT_FALSE(ParseExplorerResourceArguments(json + "\\u0061\"]"));
 }
 
 TEST(ExplorerCommandArguments, WhitespaceInsideTheArrayIsJsonNotAnError)

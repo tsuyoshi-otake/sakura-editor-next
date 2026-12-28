@@ -21,7 +21,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace workbench::workspace {
@@ -33,28 +36,66 @@ enum class EWorkspaceEditingOutcome : std::uint8_t {
 };
 
 struct WorkspaceFolderEdit final {
-	platform::uri::Uri uri;
+	const platform::uri::Uri uri;
 	//! An omitted name stays omitted.  In particular, do not manufacture a
 	//! display name while copying a workspace document.
-	std::optional<std::wstring> label;
+	const std::optional<std::wstring> label;
 };
 
 struct WorkspaceFoldersEditRequest final {
-	platform::uri::Uri source;
-	platform::uri::Uri target;
-	std::vector<WorkspaceFolderEdit> folders;
+	const platform::uri::Uri source;
+	const platform::uri::Uri target;
+	const std::vector<WorkspaceFolderEdit> folders;
 };
 
-struct WorkspaceEditingResult final {
-	EWorkspaceEditingOutcome outcome = EWorkspaceEditingOutcome::Failed;
-	std::optional<platform::filesystem::EFileResultStatus> fileStatus;
-	std::optional<platform::serialization::EJsoncDiagnosticCode> jsoncDiagnostic;
-	//! Present only when Succeeded identifies the exact bytes and provider
-	//! version accepted by the CAS. Runtime callers use this pair to apply the
-	//! semantic workspace synchronously without racing an advisory file watch.
-	std::optional<platform::filesystem::FileVersionToken> committedVersion;
-	std::optional<std::string> committedDocument;
-	std::string diagnostic;
+class WorkspaceEditingResult final {
+	using FileStatusCode = platform::filesystem::EFileResultStatus;
+	using JsoncCode = platform::serialization::EJsoncDiagnosticCode;
+	using VersionToken = platform::filesystem::FileVersionToken;
+public:
+	//! Exact bytes and provider version accepted by the CAS (or read together
+	//! for a no-op). Runtime acceptance must use the pair without another read.
+	class Commit final {
+	public:
+		Commit(const VersionToken& version, std::string document) noexcept
+			: m_version(version), m_document(std::move(document)) {}
+		[[nodiscard]] const VersionToken& Version() const noexcept { return m_version; }
+		[[nodiscard]] const std::string& Document() const noexcept { return m_document; }
+	private:
+		VersionToken m_version;
+		std::string m_document;
+	};
+
+	[[nodiscard]] static WorkspaceEditingResult Succeeded(const VersionToken& version,
+		std::string document, std::string diagnostic) noexcept
+	{
+		return { Commit(version, std::move(document)), std::move(diagnostic), {}, {} };
+	}
+	[[nodiscard]] static WorkspaceEditingResult Failed(std::string diagnostic,
+		std::optional<FileStatusCode> fileStatus = {}, std::optional<JsoncCode> jsoncDiagnostic = {}) noexcept
+	{
+		return { {}, std::move(diagnostic), fileStatus, jsoncDiagnostic };
+	}
+
+	[[nodiscard]] EWorkspaceEditingOutcome Outcome() const noexcept
+	{
+		return m_committed ? EWorkspaceEditingOutcome::Succeeded : EWorkspaceEditingOutcome::Failed;
+	}
+	[[nodiscard]] const std::optional<Commit>& Committed() const noexcept { return m_committed; }
+	[[nodiscard]] std::optional<FileStatusCode> FileStatus() const noexcept { return m_fileStatus; }
+	[[nodiscard]] std::optional<JsoncCode> JsoncDiagnostic() const noexcept { return m_jsoncDiagnostic; }
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
+
+private:
+	WorkspaceEditingResult(std::optional<Commit> commit, std::string diagnostic,
+		std::optional<FileStatusCode> fileStatus, std::optional<JsoncCode> jsoncDiagnostic) noexcept
+		: m_committed(std::move(commit)), m_diagnostic(std::move(diagnostic)),
+		  m_fileStatus(fileStatus), m_jsoncDiagnostic(jsoncDiagnostic) {}
+
+	std::optional<Commit> m_committed;
+	std::string m_diagnostic;
+	std::optional<FileStatusCode> m_fileStatus;
+	std::optional<JsoncCode> m_jsoncDiagnostic;
 };
 
 class IWorkspaceEditingService {
@@ -73,51 +114,58 @@ public:
 	WorkspaceEditingResult ReplaceFolders(const WorkspaceFoldersEditRequest& request) override
 	{
 		if (!IsWorkspaceResource(request.source) || !IsWorkspaceResource(request.target)) {
-			return Failed("workspace resource is invalid");
+			return WorkspaceEditingResult::Failed("workspace resource is invalid");
 		}
 		bool invalidFolder = false;
 		auto folders = NormalizeFolders(request.folders, invalidFolder);
-		if (invalidFolder) return Failed("workspace folder URI or label is invalid");
-		if (folders.size() > kMaximumWorkspaceFolders) return Failed("workspace folder limit exceeded");
+		if (invalidFolder) return WorkspaceEditingResult::Failed("workspace folder URI or label is invalid");
+		if (folders.size() > kMaximumWorkspaceFolders) return WorkspaceEditingResult::Failed("workspace folder limit exceeded");
 
 		const bool writesSource = platform::uri::UriIdentityService::IsEqual(request.source, request.target);
 		const auto source = m_files.ReadVersioned(request.source, { kMaximumInputBytes });
-		const bool sourceMissing = source.status == platform::filesystem::EFileResultStatus::NotFound;
-		if ((!source.Succeeded() || !source.value) && !(sourceMissing && writesSource)) {
-			return Failed(source.status, "workspace source read failed");
+		const bool sourceMissing = source.Status() == platform::filesystem::EFileResultStatus::NotFound;
+		if ((!source.Succeeded() || !source.Value()) && !(sourceMissing && writesSource)) {
+			return WorkspaceEditingResult::Failed("workspace source read failed", source.Status());
 		}
-		if (!sourceMissing && source.value->bytes.size() > kMaximumInputBytes) {
-			return Failed("workspace source exceeds the byte limit");
+		if (!sourceMissing && source.Value()->Bytes().size() > kMaximumInputBytes) {
+			return WorkspaceEditingResult::Failed("workspace source exceeds the byte limit");
 		}
 
-		const std::string sourceDocument = sourceMissing ? "{}" : ToText(source.value->bytes);
+		const std::string sourceDocument = sourceMissing ? "{}" : ToText(source.Value()->Bytes());
 		const auto sourceMetadata = ReadSourceFolderMetadata(sourceDocument, request.source);
 		const auto replacement = RenderFolders(request.target, folders, sourceMetadata, DetectLineEnding(sourceDocument));
-		if (!replacement) return Failed("workspace folder serialization is invalid");
-		const auto planned = config::editing::CJsoncConfigurationEditor::ReplaceTopLevelObjectMemberWithDiagnostics(
+		if (!replacement) return WorkspaceEditingResult::Failed("workspace folder serialization is invalid");
+		auto planned = config::editing::CJsoncConfigurationEditor::ReplaceTopLevelObjectMemberWithDiagnostics(
 			sourceDocument, "folders", *replacement);
-		if (!planned.Succeeded()) return Failed(planned.jsoncDiagnostic, "workspace JSONC document is malformed or cannot preserve trivia");
-		if (planned.document->size() > kMaximumOutputBytes) return Failed("workspace output exceeds the byte limit");
-		if (writesSource && !sourceMissing && *planned.document == sourceDocument) {
-			return Succeeded(source.value->version, sourceDocument, "workspace folders already match");
+		const auto diagnostic = planned.jsoncDiagnostic;
+		auto document = std::move(planned).TakeDocument();
+		if (!document) {
+			return WorkspaceEditingResult::Failed("workspace JSONC document is malformed or cannot preserve trivia",
+				std::nullopt, diagnostic);
+		}
+		if (document->size() > kMaximumOutputBytes) return WorkspaceEditingResult::Failed("workspace output exceeds the byte limit");
+		if (writesSource && !sourceMissing && *document == sourceDocument) {
+			return WorkspaceEditingResult::Succeeded(source.Value()->Version(), std::move(*document), "workspace folders already match");
 		}
 
-		WorkspaceEditingResult expectationFailure;
-		const auto expectation = TargetExpectation(request.target, writesSource, sourceMissing, source, expectationFailure);
-		if (!expectation) return expectationFailure;
-		const auto published = m_files.ConditionalAtomicReplace(request.target, ToBytes(*planned.document), *expectation);
-		switch (published.status) {
+		auto expectation = TargetExpectation(request.target, writesSource, sourceMissing, source);
+		if (auto* failure = std::get_if<WorkspaceEditingResult>(&expectation)) return std::move(*failure);
+		// Prepare all storage for success before committing the bytes to the provider.
+		std::string successMessage = "workspace folders updated";
+		const auto published = m_files.ConditionalAtomicReplace(request.target, ToBytes(*document),
+			std::get<ReplaceOptions>(expectation));
+		switch (published.Status()) {
 		case platform::filesystem::EFileConditionalReplaceStatus::Succeeded:
-			if (!published.committedVersion) return Failed("workspace publish did not identify its committed version");
-			return Succeeded(*published.committedVersion, *planned.document, "workspace folders updated");
+			if (!published.CommittedVersion()) return WorkspaceEditingResult::Failed("workspace publish did not identify its committed version");
+			return WorkspaceEditingResult::Succeeded(*published.CommittedVersion(), std::move(*document), std::move(successMessage));
 		case platform::filesystem::EFileConditionalReplaceStatus::Conflict:
-			return Failed("workspace changed before publish");
+			return WorkspaceEditingResult::Failed("workspace changed before publish");
 		case platform::filesystem::EFileConditionalReplaceStatus::Unsupported:
-			return Failed("workspace conditional replace is unsupported");
+			return WorkspaceEditingResult::Failed("workspace conditional replace is unsupported");
 		case platform::filesystem::EFileConditionalReplaceStatus::Failed:
-			return Failed("workspace conditional replace failed");
+			return WorkspaceEditingResult::Failed("workspace conditional replace failed");
 		}
-		return Failed("workspace conditional replace failed");
+		return WorkspaceEditingResult::Failed("workspace conditional replace failed");
 	}
 
 private:
@@ -125,36 +173,17 @@ private:
 	using ReplaceOptions = platform::filesystem::FileConditionalReplaceOptions;
 	enum class ESourceFolderLocation : std::uint8_t { RelativePath, AbsolutePath, Uri };
 	struct SourceFolderMetadata final {
-		std::wstring identity;
-		ESourceFolderLocation location = ESourceFolderLocation::Uri;
-		std::optional<std::wstring> label;
+		SourceFolderMetadata(ESourceFolderLocation source, std::optional<std::wstring> name) noexcept
+			: location(source), label(std::move(name)) {}
+
+		const ESourceFolderLocation location;
+		const std::optional<std::wstring> label;
 	};
+	using SourceFolders = std::unordered_map<std::wstring, SourceFolderMetadata>;
 	static constexpr std::size_t kMaximumInputBytes = config::editing::CJsoncConfigurationEditor::kMaximumInputBytes;
 	static constexpr std::size_t kMaximumOutputBytes = config::editing::CJsoncConfigurationEditor::kMaximumOutputBytes;
 	platform::filesystem::IFileService& m_files;
 
-	static WorkspaceEditingResult Failed(std::string diagnostic)
-	{
-		return { EWorkspaceEditingOutcome::Failed, std::nullopt, std::nullopt,
-			std::nullopt, std::nullopt, std::move(diagnostic) };
-	}
-	static WorkspaceEditingResult Failed(platform::filesystem::EFileResultStatus status, std::string diagnostic)
-	{
-		return { EWorkspaceEditingOutcome::Failed, status, std::nullopt,
-			std::nullopt, std::nullopt, std::move(diagnostic) };
-	}
-	static WorkspaceEditingResult Failed(std::optional<platform::serialization::EJsoncDiagnosticCode> diagnosticCode,
-		std::string diagnostic)
-	{
-		return { EWorkspaceEditingOutcome::Failed, std::nullopt, diagnosticCode,
-			std::nullopt, std::nullopt, std::move(diagnostic) };
-	}
-	static WorkspaceEditingResult Succeeded(platform::filesystem::FileVersionToken version,
-		std::string document, std::string diagnostic)
-	{
-		return { EWorkspaceEditingOutcome::Succeeded, std::nullopt, std::nullopt,
-			std::move(version), std::move(document), std::move(diagnostic) };
-	}
 	static bool IsWorkspaceResource(const platform::uri::Uri& resource) noexcept
 	{
 		return !resource.Scheme().empty() && !resource.Path().empty()
@@ -165,9 +194,10 @@ private:
 	{
 		invalid = false;
 		std::vector<WorkspaceFolderEdit> result;
-		result.reserve(folders.size());
-		std::vector<std::wstring> identities;
-		identities.reserve(folders.size());
+		const auto capacity = (std::min)(folders.size(), kMaximumWorkspaceFolders + 1U);
+		result.reserve(capacity);
+		std::unordered_set<std::wstring> identities;
+		identities.reserve(capacity);
 		for (const auto& folder : folders) {
 			if (!IsWorkspaceResource(folder.uri)
 				|| (folder.label && !IsValidLabel(*folder.label))) {
@@ -179,8 +209,8 @@ private:
 				invalid = true;
 				return {};
 			}
-			if (std::ranges::find(identities, identity) != identities.end()) continue;
-			identities.push_back(std::move(identity));
+			// Keep validating after overflow so an invalid folder retains diagnostic precedence.
+			if (result.size() > kMaximumWorkspaceFolders || !identities.insert(std::move(identity)).second) continue;
 			result.push_back(folder);
 		}
 		return result;
@@ -218,13 +248,13 @@ private:
 		return (!path.empty() && (path.front() == L'/' || path.front() == L'\\'))
 			|| (path.size() >= 3U && path[1] == L':' && (path[2] == L'/' || path[2] == L'\\'));
 	}
-	static std::vector<SourceFolderMetadata> ReadSourceFolderMetadata(
+	static SourceFolders ReadSourceFolderMetadata(
 		std::string_view document, const platform::uri::Uri& workspaceConfigUri)
 	{
-		std::vector<SourceFolderMetadata> result;
+		SourceFolders result;
 		const auto parsed = platform::serialization::CJsoncDocument::Parse(document);
 		if (!parsed.Succeeded()) return result;
-		const auto* root = std::get_if<platform::serialization::JsoncValue::Object>(&parsed.value->Value());
+		const auto* root = std::get_if<platform::serialization::JsoncValue::Object>(&parsed.Document()->Value());
 		if (root == nullptr) return result;
 		const auto member = root->find(L"folders");
 		if (member == root->end()) return result;
@@ -248,16 +278,16 @@ private:
 				const auto* raw = std::get_if<std::wstring>(&uri->second.Value());
 				if (raw == nullptr) continue;
 				const auto resource = platform::uri::Uri::Parse(*raw);
-				if (resource) resolved = CWorkspaceConfigurationDocumentParser::NormalizeFolderUri(*resource.value);
+				if (resource) resolved = CWorkspaceConfigurationDocumentParser::NormalizeFolderUri(*resource.Value());
 			}
 			if (!resolved) continue;
 			auto identity = platform::uri::UriIdentityService::MakeComparisonKey(*resolved);
-			if (identity.empty() || std::ranges::any_of(result, [&](const auto& item) { return item.identity == identity; })) continue;
+			if (identity.empty() || result.contains(identity)) continue;
 			std::optional<std::wstring> label;
 			if (const auto name = object->find(L"name"); name != object->end()) {
 				if (const auto* raw = std::get_if<std::wstring>(&name->second.Value())) label = *raw;
 			}
-			result.push_back({ std::move(identity), location, std::move(label) });
+			result.try_emplace(std::move(identity), location, std::move(label));
 		}
 		return result;
 	}
@@ -303,25 +333,25 @@ private:
 		}
 		const auto targetPath = target.ToWindowsPath();
 		const auto folderPath = folder.ToWindowsPath();
-		if (!targetPath.value || !folderPath.value || IsUncPath(*folderPath.value)) return std::nullopt;
-		const auto directory = std::filesystem::path(*targetPath.value).parent_path();
+		if (!targetPath.Value() || !folderPath.Value() || IsUncPath(*folderPath.Value())) return std::nullopt;
+		const auto directory = std::filesystem::path(*targetPath.Value()).parent_path();
 		if (directory.empty()) return std::nullopt;
-		const auto folderFilesystemPath = std::filesystem::path(*folderPath.value);
+		const auto folderFilesystemPath = std::filesystem::path(*folderPath.Value());
 		if (_wcsicmp(folderFilesystemPath.root_name().c_str(), directory.root_name().c_str()) != 0) {
-			return NormalizeAbsoluteWindowsPath(*folderPath.value);
+			return NormalizeAbsoluteWindowsPath(*folderPath.Value());
 		}
 		const auto relative = folderFilesystemPath.lexically_relative(directory);
 		if (!relative.empty() && !relative.is_absolute() && !IsUncPath(relative.native())) {
 			return relative.generic_wstring();
 		}
-		return NormalizeAbsoluteWindowsPath(*folderPath.value);
+		return NormalizeAbsoluteWindowsPath(*folderPath.Value());
 	}
 	static std::optional<std::wstring> SerializeAbsolutePath(const platform::uri::Uri& folder)
 	{
 		if (_wcsicmp(folder.Scheme().c_str(), L"file") == 0) {
 			const auto path = folder.ToWindowsPath();
-			if (!path.value) return std::nullopt;
-			return NormalizeAbsoluteWindowsPath(*path.value);
+			if (!path.Value()) return std::nullopt;
+			return NormalizeAbsoluteWindowsPath(*path.Value());
 		}
 		if (!folder.Path().empty() && folder.Path().front() == L'/') return folder.Path();
 		return std::nullopt;
@@ -380,24 +410,23 @@ private:
 	}
 	static std::optional<std::string> RenderFolders(const platform::uri::Uri& target,
 		const std::vector<WorkspaceFolderEdit>& folders,
-		const std::vector<SourceFolderMetadata>& sourceMetadata, std::string_view eol)
+		const SourceFolders& sourceMetadata, std::string_view eol)
 	{
 		std::string result = "[";
 		if (folders.empty()) return result + "]";
 		result += eol;
 		for (std::size_t index = 0; index < folders.size(); ++index) {
 			const auto identity = platform::uri::UriIdentityService::MakeComparisonKey(folders[index].uri);
-			const auto metadata = std::ranges::find_if(sourceMetadata,
-				[&](const auto& candidate) { return candidate.identity == identity; });
+			const auto metadata = sourceMetadata.find(identity);
 			std::optional<std::wstring> location;
 			if (metadata == sourceMetadata.end()) {
 				location = SerializePath(target, folders[index].uri);
-			} else if (metadata->location == ESourceFolderLocation::RelativePath) {
+			} else if (metadata->second.location == ESourceFolderLocation::RelativePath) {
 				location = SerializePath(target, folders[index].uri);
 				if (!location && _wcsicmp(folders[index].uri.Scheme().c_str(), L"file") == 0) {
 					location = SerializeAbsolutePath(folders[index].uri);
 				}
-			} else if (metadata->location == ESourceFolderLocation::AbsolutePath
+			} else if (metadata->second.location == ESourceFolderLocation::AbsolutePath
 				&& (_wcsicmp(folders[index].uri.Scheme().c_str(), L"file") == 0
 					|| HasSameSchemeAndAuthority(target, folders[index].uri))) {
 				location = SerializeAbsolutePath(folders[index].uri);
@@ -408,7 +437,7 @@ private:
 			result += location ? "path" : "uri";
 			result += "\": ";
 			result += *serializedLocation;
-			const auto& labelValue = metadata != sourceMetadata.end() ? metadata->label : folders[index].label;
+			const auto& labelValue = metadata != sourceMetadata.end() ? metadata->second.label : folders[index].label;
 			if (labelValue) {
 				const auto label = QuoteJson(*labelValue);
 				if (!label) return std::nullopt;
@@ -421,26 +450,24 @@ private:
 		}
 		return result + "  ]";
 	}
-	std::optional<ReplaceOptions> TargetExpectation(const platform::uri::Uri& target, bool writesSource,
-		bool sourceMissing, const FileReadResult& source, WorkspaceEditingResult& failure)
+	std::variant<ReplaceOptions, WorkspaceEditingResult> TargetExpectation(const platform::uri::Uri& target, bool writesSource,
+		bool sourceMissing, const FileReadResult& source)
 	{
 		if (writesSource) {
 			if (sourceMissing) return ReplaceOptions::ForMissing();
-			return ReplaceOptions::ForCurrent(source.value->version);
+			return ReplaceOptions::ForCurrent(source.Value()->Version());
 		}
 		const auto targetRead = m_files.ReadVersioned(target, { kMaximumInputBytes });
-		if (targetRead.status == platform::filesystem::EFileResultStatus::NotFound) {
+		if (targetRead.Status() == platform::filesystem::EFileResultStatus::NotFound) {
 			return ReplaceOptions::ForMissing();
 		}
-		if (!targetRead.Succeeded() || !targetRead.value) {
-			failure = Failed(targetRead.status, "workspace target read failed");
-			return std::nullopt;
+		if (!targetRead.Succeeded() || !targetRead.Value()) {
+			return WorkspaceEditingResult::Failed("workspace target read failed", targetRead.Status());
 		}
-		if (targetRead.value->bytes.size() > kMaximumInputBytes) {
-			failure = Failed("workspace target exceeds the byte limit");
-			return std::nullopt;
+		if (targetRead.Value()->Bytes().size() > kMaximumInputBytes) {
+			return WorkspaceEditingResult::Failed("workspace target exceeds the byte limit");
 		}
-		return ReplaceOptions::ForCurrent(targetRead.value->version);
+		return ReplaceOptions::ForCurrent(targetRead.Value()->Version());
 	}
 };
 

@@ -8,6 +8,11 @@
 #include "agent/CSaveAgent.h"
 
 #include "agent/CSearchAgent.h"
+#include "charset/charcode.h"
+#include "env/CDicMgr.h"
+#include "mem/CNativeW.h"
+#include "util/file.h"
+#include <fstream>
 #include "cmd/COpeBlk.h"
 #include "cmd/COpeBuf.h"
 #include "util/CpuDispatch.h"
@@ -23,6 +28,7 @@
 #include <utility>
 #include <vector>
 #include "doc/logic/CDocLineMgr.h"
+#include "doc/layout/CTsvModeInfo.h"
 #include "textmate/TextMateLineCache.h"
 
 namespace {
@@ -31,8 +37,8 @@ template <typename T> void SetLines(CDocLineMgr& m, int seq, T begin, T end)
 {
 	for (auto it = begin; it != end; ++it) {
 		CDocLine* line = m.AddNewLine();
-		line->SetDocLineString(it->data(), it->length());
-		line->m_sMark.m_cModified = seq;
+		line->SetDocLineString(it->data(), static_cast<int>(it->length()), true);
+		CModifyVisitor().SetLineModified(line, seq);
 	}
 }
 
@@ -50,14 +56,80 @@ COpeLineData MakeOpeLineData(std::initializer_list<RawLineData> lines)
 {
 	COpeLineData data;
 	for (RawLineData rawLine : lines) {
-		CLineData line;
-		line.cmemLine = rawLine.line;
-		line.nSeq = rawLine.seq;
-		data.push_back(line);
+		data.emplace_back(rawLine.line, rawLine.seq);
 	}
 	return data;
 }
 
+}
+
+TEST(CSearchAgent, CompiledPatternKeepsItsCasePolicyUntilReset)
+{
+	SSearchOption options(false, false, false);
+	CSearchStringPattern pattern;
+	ASSERT_TRUE(pattern.SetPattern(nullptr, L"Ab", 2, options, nullptr));
+	options = SSearchOption(false, true, false);
+	EXPECT_TRUE(pattern.GetIgnoreCase());
+	constexpr auto& line = L"xAB";
+	EXPECT_EQ(line + 1, CSearchAgent::SearchString(line, 3, 0, pattern));
+	ASSERT_TRUE(pattern.SetPattern(nullptr, L"Ab", 2, options, nullptr));
+	ASSERT_TRUE(pattern.SetPattern(nullptr, L"Ab", 2, pattern.GetSearchOption(), nullptr));
+	EXPECT_FALSE(pattern.GetIgnoreCase());
+	EXPECT_EQ(nullptr, CSearchAgent::SearchString(line, 3, 0, pattern));
+	pattern.Reset();
+	EXPECT_EQ(0, pattern.GetLen());
+	EXPECT_EQ(nullptr, pattern.GetKey());
+}
+
+TEST(CTsvModeInfo, ReloadAndModeChangesReplaceStopsAndKeepTheMeasuredWidth)
+{
+	CDocLineMgr lines;
+	SetLines(lines, 1, { L"\t\t\n", L"\t\n" });
+	CTsvModeInfo stops;
+	stops.SetCharacterWidth(CLayoutInt(3), CLayoutInt(4));
+	stops.Rebuild(TSV_MODE_TSV, &lines);
+	EXPECT_TRUE(stops.IsSeparator(L'\t'));
+	EXPECT_FALSE(stops.IsSeparator(L','));
+	EXPECT_EQ(8, stops.GetActualTabLength(CLayoutInt(0)));
+	EXPECT_EQ(1, stops.GetActualTabLength(CLayoutInt(7)));
+	EXPECT_EQ(8, stops.GetActualTabLength(CLayoutInt(8)));
+	EXPECT_EQ(8, stops.GetActualTabLength(CLayoutInt(24)));
+	stops.SelectMode(TSV_MODE_CSV, &lines);
+	EXPECT_TRUE(stops.IsSeparator(L','));
+	EXPECT_FALSE(stops.IsSeparator(L'\t'));
+	EXPECT_EQ(16, stops.GetActualTabLength(CLayoutInt(0)));
+	CDocLineMgr replacement;
+	SetLines(replacement, 1, { L",\n" });
+	stops.Rebuild(TSV_MODE_CSV, &replacement);
+	EXPECT_EQ(8, stops.GetActualTabLength(CLayoutInt(0)));
+	stops.SelectMode(TSV_MODE_NONE, &replacement);
+	EXPECT_FALSE(stops.IsSeparator(L','));
+	EXPECT_FALSE(stops.IsSeparator(L'\t'));
+}
+
+TEST(CSearchAgent, WordListAndLineMatchingHonorTheSameExtendedEolPolicy)
+{
+	// U+2028/U+2029 are ordinary word characters when extended EOL is off.
+	// Their character class depends on the editor's measured font width.
+	LOGFONT font{};
+	font.lfCharSet = DEFAULT_CHARSET;
+	wcscpy_s(font.lfFaceName, L"MS Gothic");
+	SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_LOCAL);
+	InitCharWidthCache(font);
+
+	for (const auto* separator : { L"\x85", L"\u2028", L"\u2029" }) {
+		SCOPED_TRACE(static_cast<unsigned int>(*separator));
+		std::vector<std::pair<const wchar_t*, CLogicInt>> words;
+		CSearchAgent::CreateWordList(words, separator, 1, true);
+		EXPECT_TRUE(words.empty());
+		CSearchAgent::CreateWordList(words, separator, 1, false);
+		ASSERT_EQ(1u, words.size());
+		int length = -1;
+		EXPECT_EQ(separator, CSearchAgent::SearchStringWord(separator, 1, 0, words, true, &length, false));
+		EXPECT_EQ(1, length);
+		EXPECT_EQ(nullptr, CSearchAgent::SearchStringWord(separator, 1, 0, words, true, &length, true));
+		EXPECT_EQ(0, length);
+	}
 }
 
 TEST(CDeleteOpe, Dump001)
@@ -76,14 +148,60 @@ TEST(CInsertOpe, Dump001)
 	ope.DUMP();
 }
 
+TEST(CReplaceOpe, UndoAndRedoExchangeLinesAndSequenceEvenWithoutRedraw)
+{
+	CReplaceOpe operation;
+	operation.RecordReplacement(CLogicPoint(1, 0), CLogicPoint(4, 0), CLogicPoint(2, 0), 5,
+	                            MakeOpeLineData({{L"old", 3}}));
+	EXPECT_EQ(CLogicPoint(1, 0), operation.Before());
+	EXPECT_EQ(CLogicPoint(4, 0), operation.RemovalEnd());
+	EXPECT_EQ(CLogicPoint(2, 0), operation.After());
+
+	const auto undo = [](COpeLineData* out, COpeLineData* in, int sequence, int* prior) {
+		EXPECT_TRUE(out->empty());
+		EXPECT_EQ(5, sequence);
+		EXPECT_STREQ(L"old", in->at(0).Text().GetStringPtr());
+		EXPECT_EQ(3, in->at(0).Sequence());
+		out->emplace_back(L"x", 6);
+		*prior = 7;
+		return false;
+	};
+	EXPECT_FALSE(operation.Undo(undo));
+	EXPECT_TRUE(operation.Redo([](COpeLineData* out, COpeLineData* in, int sequence, int* prior) {
+		EXPECT_TRUE(out->empty());
+		EXPECT_EQ(7, sequence);
+		EXPECT_STREQ(L"x", in->at(0).Text().GetStringPtr());
+		EXPECT_EQ(6, in->at(0).Sequence());
+		out->emplace_back(L"old", 3);
+		*prior = 5;
+		return true;
+	}));
+	EXPECT_FALSE(operation.Undo(undo));
+}
+
+TEST(SSaveInfo, OnlyAPlainUnchangedOverwriteCanSkipTheWrite)
+{
+	const auto path = CFilePath(L"target.txt");
+	const SSaveInfo copy(SSaveInfo::Target::SaveAs, path, CODE_UTF8, false, false);
+	EXPECT_FALSE(copy.IsUnmodifiedOverwrite(false));
+	SSaveInfo overwrite(SSaveInfo::Target::Overwrite, path, CODE_UTF8, false, false);
+	EXPECT_TRUE(overwrite.IsUnmodifiedOverwrite(false));
+	EXPECT_FALSE(overwrite.IsUnmodifiedOverwrite(true));
+	overwrite.ConvertLineEndings(CEol(EEolType::cr_and_lf));
+	EXPECT_FALSE(overwrite.IsUnmodifiedOverwrite(false));
+	const SSaveInfo recode(SSaveInfo::Target::Overwrite, path, CODE_UTF16LE, true, true);
+	EXPECT_FALSE(recode.IsUnmodifiedOverwrite(false));
+	EXPECT_TRUE(recode.WriteBom());
+	EXPECT_EQ(CODE_UTF16LE, recode.Encoding());
+}
+
 TEST(COpeBlk, AppendOpe001)
 {
 	COpeBlk blk;
 
-	auto pOpe = new CReplaceOpe();
-	pOpe->m_ptCaretPos_PHY_Before = CLogicPoint(0, 1);
-	pOpe->m_ptCaretPos_PHY_After = CLogicPoint(0, 1);
-	blk.AppendOpe(pOpe);
+	auto pOpe = std::make_unique<CReplaceOpe>();
+	pOpe->RecordReplacement(CLogicPoint(0, 1), CLogicPoint(0, 1), CLogicPoint(0, 1), 0, {});
+	ASSERT_TRUE(blk.AppendOpe(std::move(pOpe)));
 
 	// 呼ぶだけ
 	blk.DUMP();
@@ -92,19 +210,19 @@ TEST(COpeBlk, AppendOpe001)
 TEST(COpeBlk, AppendOpe101)
 {
 	COpeBlk blk;
-	auto pOpe = new CMoveCaretOpe();
-	blk.AppendOpe(pOpe);
+	auto pOpe = std::make_unique<CMoveCaretOpe>();
+	ASSERT_TRUE(blk.AppendOpe(std::move(pOpe)));
 }
 
 TEST(COpeBuf, RevertRollbackRestoresUndoRedoAndSavePoint)
 {
 	COpeBuf live, staged;
 	auto block = std::make_unique<COpeBlk>();
-	ASSERT_TRUE(live.AppendOpeBlk(block.get()));
-	auto* first = block.release();
+	auto* first = block.get();
+	ASSERT_TRUE(live.AppendOpeBlk(std::move(block)));
 	block = std::make_unique<COpeBlk>();
-	ASSERT_TRUE(live.AppendOpeBlk(block.get()));
-	auto* second = block.release();
+	auto* second = block.get();
+	ASSERT_TRUE(live.AppendOpeBlk(std::move(block)));
 	live.SetNoModified();
 	bool modified = false;
 	ASSERT_EQ(live.DoUndo(&modified), second);
@@ -139,29 +257,51 @@ TEST(CSearchAgent, ReplaceData1)
 	COpeLineData insData = MakeOpeLineData({{L"DDD", 2}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(0, 1), CLogicPoint(3, 1));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(0, 1), CLogicPoint(3, 1)), &delData, &insData, 1 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 3);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"DDD\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(2))->GetPtr(), L"CCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(2))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(2))->GetMarks().Sequence(), 1);
 
 	EXPECT_EQ(arg.nInsSeq, 1);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"BBB");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
+	EXPECT_EQ(delData.size(), 1);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"BBB");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 0);
 	EXPECT_EQ(arg.nInsLineNum, 0);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(3, 1));
+}
+
+TEST(CSearchAgent, ReplacingOnlyTheEolRestoresTheFollowingLinesMarks)
+{
+	CDocLineMgr lines;
+	SetLines(lines, 1, { L"AAA\n", L"BBB\n", L"CCC\n" });
+	auto* following = lines.GetLine(CLogicInt(1));
+	ASSERT_NE(nullptr, following);
+	CModifyVisitor().SetLineModified(following, 8);
+	CBookmarkSetter(following).SetBookmark(true);
+	CFuncListManager().SetLineFuncList(following, true);
+	CDiffLineSetter(following).SetLineDiffMark(MARK_DIFF_CHANGE);
+
+	auto replacement = MakeOpeLineData({{ L"\r\n", 5 }});
+	(void)CSearchAgent(&lines).ReplaceData(
+		{ CLogicRange(CLogicPoint(3, 0), CLogicPoint(4, 0)), nullptr, &replacement, 5 }, false);
+
+	ASSERT_EQ(3, lines.GetLineCount());
+	EXPECT_STREQ(L"AAA\r\n", lines.GetLine(CLogicInt(0))->GetPtr());
+	const auto* restored = lines.GetLine(CLogicInt(1));
+	ASSERT_NE(nullptr, restored);
+	EXPECT_STREQ(L"BBB\n", restored->GetPtr());
+	EXPECT_EQ(8, CModifyVisitor().GetLineModifiedSeq(restored));
+	EXPECT_TRUE(CBookmarkGetter(restored).IsBookmarked());
+	EXPECT_TRUE(CFuncListManager().GetLineFuncList(restored));
+	EXPECT_EQ(MARK_DIFF_CHANGE, CDiffLineGetter(restored).GetLineDiffMark());
+	EXPECT_FALSE(CBookmarkGetter(lines.GetLine(CLogicInt(0))).IsBookmarked());
 }
 
 /*!
@@ -177,26 +317,21 @@ TEST(CSearchAgent, ReplaceData2)
 	COpeLineData insData = MakeOpeLineData({{L"DDD\n", 2}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(0, 1), CLogicPoint(4, 1));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(0, 1), CLogicPoint(4, 1)), &delData, &insData, 1 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 3);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"DDD\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(2))->GetPtr(), L"CCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(2))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(2))->GetMarks().Sequence(), 1);
 
 	EXPECT_EQ(arg.nInsSeq, 0);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"BBB\n");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
+	EXPECT_EQ(delData.size(), 1);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"BBB\n");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 1);
 	EXPECT_EQ(arg.nInsLineNum, 1);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(0, 2));
@@ -214,26 +349,21 @@ TEST(CSearchAgent, ReplaceData3)
 
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(3, 1), CLogicPoint(4, 1));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = nullptr;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(3, 1), CLogicPoint(4, 1)), &delData, nullptr, 1 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"BBBCCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 1);
 
 	EXPECT_EQ(arg.nInsSeq, 0);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 2);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"\n");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(1).cmemLine.GetStringPtr(), L"");
-	EXPECT_EQ(arg.pcmemDeleted->at(1).nSeq, 1);
+	EXPECT_EQ(delData.size(), 2);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"\n");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
+	EXPECT_STREQ(delData.at(1).Text().GetStringPtr(), L"");
+	EXPECT_EQ(delData.at(1).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 1);
 	EXPECT_EQ(arg.nInsLineNum, 0);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(3, 1));
@@ -251,26 +381,21 @@ TEST(CSearchAgent, ReplaceData4)
 
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(1, 1), CLogicPoint(4, 1));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = nullptr;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(1, 1), CLogicPoint(4, 1)), &delData, nullptr, 1 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"BCCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 1);
 
 	EXPECT_EQ(arg.nInsSeq, 0);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 2);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"BB\n");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(1).cmemLine.GetStringPtr(), L"");
-	EXPECT_EQ(arg.pcmemDeleted->at(1).nSeq, 1);
+	EXPECT_EQ(delData.size(), 2);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"BB\n");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
+	EXPECT_STREQ(delData.at(1).Text().GetStringPtr(), L"");
+	EXPECT_EQ(delData.at(1).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 1);
 	EXPECT_EQ(arg.nInsLineNum, 0);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(1, 1));
@@ -288,22 +413,17 @@ TEST(CSearchAgent, ReplaceData5)
 
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(3, 0), CLogicPoint(4, 0));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = nullptr;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(3, 0), CLogicPoint(4, 0)), &delData, nullptr, 1 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 
 	EXPECT_EQ(arg.nInsSeq, 0);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"\n");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
+	EXPECT_EQ(delData.size(), 1);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"\n");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 0);
 	EXPECT_EQ(arg.nInsLineNum, 0);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(3, 0));
@@ -322,26 +442,21 @@ TEST(CSearchAgent, ReplaceData6)
 	COpeLineData insData = MakeOpeLineData({{L" ", 2}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(2, 1), CLogicPoint(1, 2));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(2, 1), CLogicPoint(1, 2)), &delData, &insData, 1 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"BB CC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 2);
 
 	EXPECT_EQ(arg.nInsSeq, 1);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 2);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"B\n");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(1).cmemLine.GetStringPtr(), L"C");
-	EXPECT_EQ(arg.pcmemDeleted->at(1).nSeq, 1);
+	EXPECT_EQ(delData.size(), 2);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"B\n");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
+	EXPECT_STREQ(delData.at(1).Text().GetStringPtr(), L"C");
+	EXPECT_EQ(delData.at(1).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 1);
 	EXPECT_EQ(arg.nInsLineNum, 0);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(3, 1));
@@ -361,24 +476,19 @@ TEST(CSearchAgent, ReplaceData7)
 	COpeLineData insData = MakeOpeLineData({{L"CCC\n", 2}, {L"DDD", 3}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(0, 1), CLogicPoint(0, 1));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 0;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(0, 1), CLogicPoint(0, 1)), &delData, &insData, 0 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 3);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"CCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(2))->GetPtr(), L"DDDBBB\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(2))->m_sMark.m_cModified.GetSeq(), 3);
+	EXPECT_EQ(m.GetLine(CLogicInt(2))->GetMarks().Sequence(), 3);
 
 	EXPECT_EQ(arg.nInsSeq, 1);
-	EXPECT_TRUE(arg.pcmemDeleted->empty());
+	EXPECT_TRUE(delData.empty());
 	EXPECT_EQ(arg.nDeletedLineNum, 0);
 	EXPECT_EQ(arg.nInsLineNum, 1);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(3, 2));
@@ -398,26 +508,21 @@ TEST(CSearchAgent, ReplaceData8)
 	COpeLineData insData = MakeOpeLineData({{L"DDD\n", 2}, {L"EEE", 3}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(0, 1), CLogicPoint(0, 1));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 0;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(0, 1), CLogicPoint(0, 1)), &delData, &insData, 0 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 4);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"DDD\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 2);
 	EXPECT_STREQ(m.GetLine(CLogicInt(2))->GetPtr(), L"EEEBBB\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(2))->m_sMark.m_cModified.GetSeq(), 3);
+	EXPECT_EQ(m.GetLine(CLogicInt(2))->GetMarks().Sequence(), 3);
 	EXPECT_STREQ(m.GetLine(CLogicInt(3))->GetPtr(), L"CCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(3))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(3))->GetMarks().Sequence(), 1);
 
 	EXPECT_EQ(arg.nInsSeq, 1);
-	EXPECT_TRUE(arg.pcmemDeleted->empty());
+	EXPECT_TRUE(delData.empty());
 	EXPECT_EQ(arg.nDeletedLineNum, 0);
 	EXPECT_EQ(arg.nInsLineNum, 1);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(3, 2));
@@ -436,24 +541,19 @@ TEST(CSearchAgent, ReplaceData9)
 	COpeLineData insData = MakeOpeLineData({{L"CCC\n", 2}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(0, 2), CLogicPoint(0, 2));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 0;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(0, 2), CLogicPoint(0, 2)), &delData, &insData, 0 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 3);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"AAA\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(1))->GetPtr(), L"BBB\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(1))->m_sMark.m_cModified.GetSeq(), 1);
+	EXPECT_EQ(m.GetLine(CLogicInt(1))->GetMarks().Sequence(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(2))->GetPtr(), L"CCC\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(2))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(2))->GetMarks().Sequence(), 2);
 
 	EXPECT_EQ(arg.nInsSeq, 0);
-	EXPECT_TRUE(arg.pcmemDeleted->empty());
+	EXPECT_TRUE(delData.empty());
 	EXPECT_EQ(arg.nDeletedLineNum, 0);
 	EXPECT_EQ(arg.nInsLineNum, 1);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(0, 3));
@@ -473,22 +573,17 @@ TEST(CSearchAgent, ReplaceData10)
 	COpeLineData insData = MakeOpeLineData({{L"0123", 2}});
 	COpeLineData delData;
 
-	DocLineReplaceArg arg;
-	arg.sDelRange = CLogicRange(CLogicPoint(9, 0), CLogicPoint(10, 0));
-	arg.pcmemDeleted = &delData;
-	arg.pInsData = &insData;
-	arg.nDelSeq = 0;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	const auto arg = CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(CLogicPoint(9, 0), CLogicPoint(10, 0)), &delData, &insData, 0 }, false);
 
 	EXPECT_EQ(m.GetLineCount(), 1);
 	EXPECT_STREQ(m.GetLine(CLogicInt(0))->GetPtr(), L"0123456780123\n");
-	EXPECT_EQ(m.GetLine(CLogicInt(0))->m_sMark.m_cModified.GetSeq(), 2);
+	EXPECT_EQ(m.GetLine(CLogicInt(0))->GetMarks().Sequence(), 2);
 
 	EXPECT_EQ(arg.nInsSeq, 1);
-	EXPECT_EQ(arg.pcmemDeleted->size(), 1);
-	EXPECT_STREQ(arg.pcmemDeleted->at(0).cmemLine.GetStringPtr(), L"9");
-	EXPECT_EQ(arg.pcmemDeleted->at(0).nSeq, 1);
+	EXPECT_EQ(delData.size(), 1);
+	EXPECT_STREQ(delData.at(0).Text().GetStringPtr(), L"9");
+	EXPECT_EQ(delData.at(0).Sequence(), 1);
 	EXPECT_EQ(arg.nDeletedLineNum, 0);
 	EXPECT_EQ(arg.nInsLineNum, 0);
 	EXPECT_EQ(arg.ptNewPos, CLogicPoint(13, 0));
@@ -749,7 +844,7 @@ double MeasureSearchMilliseconds( int iterations, TBody&& body )
 TEST(CSearchAgent, DISABLED_SearchStringMicrobenchmark)
 {
 	struct Corpus {
-		const char* name;
+		const char* const name{};
 		const std::wstring text;
 	};
 	std::vector<Corpus> corpora;
@@ -842,13 +937,8 @@ std::vector<DocTextEdit> CollectTextEditsOrFail(CDocLineMgr& m, std::uint64_t si
 
 void DoReplaceData(CDocLineMgr& m, CLogicPoint from, CLogicPoint to, COpeLineData* pInsData)
 {
-	DocLineReplaceArg arg{};
-	arg.sDelRange = CLogicRange(from, to);
-	arg.pcmemDeleted = nullptr;
-	arg.pInsData = pInsData;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&m).ReplaceData(&arg, false);
+	(void)CSearchAgent(&m).ReplaceData(
+		{ CLogicRange(from, to), nullptr, pInsData, 1 }, false);
 }
 
 } // namespace
@@ -1107,9 +1197,9 @@ TEST(CDocLineMgrTextEditLog, RevertSwapsCursorsAndRestoresFullHistory)
 	EXPECT_TRUE(edits.front().full);
 	EXPECT_EQ(int(live.GetLineCount()), 2);
 	EXPECT_EQ(live.GetDocLineTop(), replacement);
-	EXPECT_EQ(live.m_pCodePrevRefer, replacement);
-	EXPECT_EQ(int(live.m_nPrevReferLine), 0);
-	EXPECT_EQ(live.m_pDocLineCurrent, live.GetDocLineBottom());
+	EXPECT_EQ(live.GetCachedLine(CLogicInt(0)), replacement);
+	EXPECT_EQ(live.ReadNextLine(), live.GetDocLineBottom());
+	EXPECT_EQ(live.ReadNextLine(), nullptr);
 	EXPECT_STREQ(live.GetLine(CLogicInt(1))->GetPtr(), L"text");
 
 	live.SwapRevertLines(staged);
@@ -1119,9 +1209,9 @@ TEST(CDocLineMgrTextEditLog, RevertSwapsCursorsAndRestoresFullHistory)
 	EXPECT_FALSE(restored.front().full);
 	EXPECT_EQ(restored.front().revision, beforeEdits + 1);
 	EXPECT_EQ(int(live.GetLineCount()), 3);
-	EXPECT_EQ(live.m_pCodePrevRefer, original);
-	EXPECT_EQ(int(live.m_nPrevReferLine), 1);
-	EXPECT_EQ(live.m_pDocLineCurrent, live.GetDocLineBottom());
+	EXPECT_EQ(live.GetCachedLine(CLogicInt(1)), original);
+	EXPECT_EQ(live.ReadNextLine(), live.GetDocLineBottom());
+	EXPECT_EQ(live.ReadNextLine(), nullptr);
 	EXPECT_EQ(live.GetLine(CLogicInt(1)), original);
 }
 
@@ -1131,8 +1221,7 @@ TEST(CDocLineMgrTextEditLog, RevertRejectsIncompatibleOrMutatingManagers)
 	EXPECT_FALSE(live.PrepareRevertLines(live));
 	EXPECT_FALSE(live.PrepareRevertLines(staged));
 	staged.SetMemoryResource(live.GetMemoryResource());
-	DocLineReplaceArg arg{};
-	arg.sDelRange = CLogicRange(CLogicPoint(0, 0), CLogicPoint(0, 0));
+	const DocLineReplaceArg arg{ CLogicRange(CLogicPoint(0, 0), CLogicPoint(0, 0)) };
 	{
 		CDocLineMgr::ScopedDocMutation mutation(live, arg);
 		EXPECT_FALSE(live.PrepareRevertLines(staged));
@@ -1155,7 +1244,7 @@ public:
 	explicit ThrowingAllocator( const std::shared_ptr<int>& failures ) noexcept
 		: m_failures( failures ) {}
 	template<typename U>
-	ThrowingAllocator( const ThrowingAllocator<U>& other ) noexcept
+	explicit ThrowingAllocator( const ThrowingAllocator<U>& other ) noexcept
 		: m_failures( other.m_failures ) {}
 	T* allocate( std::size_t n ) {
 		if( m_failures && *m_failures > 0 ) {
@@ -1164,7 +1253,7 @@ public:
 		}
 		return std::allocator<T>{}.allocate( n );
 	}
-	void deallocate( T* p, std::size_t n ) noexcept { std::allocator<T>{}.deallocate( p, n ); }
+	static void deallocate( T* p, std::size_t n ) noexcept { std::allocator<T>{}.deallocate( p, n ); }
 	template<typename U> bool operator==( const ThrowingAllocator<U>& other ) const noexcept {
 		return m_failures == other.m_failures;
 	}
@@ -1221,4 +1310,24 @@ TEST(CDocLineMgrTextEditLog, PushFailureClearsTheLogSoConsumersSeeAGap)
 	CDocLineMgr::AppendBoundedEditRecord( intact,
 		DocTextEdit{ 1, CLogicInt(0), CLogicInt(0), CLogicInt(1), false }, 64 );
 	EXPECT_FALSE( CDocLineMgr::EditRecordLogHasGap( intact, 0 ) );
+}
+
+TEST(CDicMgr, MatchOwnsTextAfterDictionaryIsClosedAndMissPreservesOutput)
+{
+	const auto path = GetTempFilePath(L"dic");
+	ASSERT_FALSE(path.empty());
+	{
+		std::ofstream file(path);
+		file << "; comment\n\nfirst,second /// example\n";
+		ASSERT_TRUE(file.good());
+	}
+	CNativeW key;
+	CNativeW meaning;
+	int line = 0;
+	EXPECT_TRUE(CDicMgr::Search(L"sec", 3, key, meaning, path.c_str(), line));
+	EXPECT_FALSE(CDicMgr::Search(L"absent", 6, key, meaning, path.c_str(), line));
+	EXPECT_TRUE(std::filesystem::remove(path));
+	EXPECT_STREQ(L"second", key.GetStringPtr());
+	EXPECT_STREQ(L"example", meaning.GetStringPtr());
+	EXPECT_EQ(3, line);
 }

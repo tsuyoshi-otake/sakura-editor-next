@@ -1,6 +1,9 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/SenpDeclaredTreeViews.h"
 #include "workbench/GitTroubleshootingGuide.h"
 #include "workbench/SenpExtensionActivation.h"
@@ -16,6 +19,8 @@
 #include <vector>
 
 namespace workbench {
+using cxx::WindowMessage;
+using platform::foundation::CallbackBoundary;
 namespace {
 constexpr wchar_t kClass[] = L"SakuraSenpDeclaredTreeView";
 constexpr UINT kActivate = WM_APP + 0x5eb;
@@ -156,25 +161,38 @@ void Fill(HDC dc, const RECT& bounds, COLORREF color) noexcept
 }
 }
 
-struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
-	struct Slot final {
-		std::weak_ptr<Impl> cohort;
-		std::wstring id, title;
-		std::wstring retryText, detailsText;
+struct CSenpDeclaredTreeViews::Impl final {
+private:
+	friend class CSenpDeclaredTreeViews;
+	friend class CSenpDeclaredTreeViews::Body;
+	friend class CSenpDeclaredTreeViews::Publication;
+	class Slot final {
+		friend struct Impl;
+		friend class CSenpDeclaredTreeViews;
+		friend class CSenpDeclaredTreeViews::Body;
+		friend class CSenpDeclaredTreeViews::Publication;
+		const std::weak_ptr<Impl> cohort;
+		const std::wstring id, title;
+		std::wstring statusText, retryText, detailsText;
 		viewcontainer::SenpViewBodyHost host;
-		HWND window{}, message{}, retry{}, details{};
+		cxx::ResourceHolder<&::DestroyWindow> window;
+		WindowMessage::Handle message{}, retry{}, details{};
 		std::unique_ptr<tree::CSenpTreeView> current, pending;
 		theme::CThemeFont font;
 		theme::ThemePalette palette{ theme::CThemeService::PaletteFor(theme::ThemeMode::Dark) };
 		layout::EViewContainerLocation location{ layout::EViewContainerLocation::Sidebar };
 		Activation rendered{ Activation::Stopped };
 		unsigned int dpi{ 96 };
-		bool mounted{}, closed{}, visible{}, posted{}, explicitRetry{}, hover{}, detailsHover{}, showingTree{};
+		bool mounted{}, closed{}, failed{}, visible{}, posted{}, explicitRetry{}, hover{}, detailsHover{}, showingTree{};
 		SenpGitHubCliDiagnostic githubDiagnostic{ SenpGitHubCliDiagnostic::None };
+	public:
+		Slot(const std::shared_ptr<Impl>& state, std::wstring viewId, std::wstring viewTitle)
+			: cohort(state), id(std::move(viewId)), title(std::move(viewTitle)) {}
 		~Slot() { Close(); }
+	private:
 		COLORREF Surface() const noexcept
-		{ return (location == layout::EViewContainerLocation::Panel ? palette.bottomPanel : palette.sideBar).ToColorRef(); }
-		bool Usable() const noexcept { return !closed && window && message && retry && details; }
+		{ return (location == layout::EViewContainerLocation::Panel ? palette.Color(theme::ColorRole::BottomPanel) : palette.Color(theme::ColorRole::SideBar)).ToColorRef(); }
+		bool Usable() const noexcept { return !closed && !failed && window && message && retry && details; }
 		bool HasGitHubGuide() const noexcept
 		{
 			const auto owner = cohort.lock();
@@ -185,18 +203,41 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 		{
 			const auto owner = cohort.lock();
 			if (!owner || !HasGitHubGuide() || !owner->githubCliDiagnostic) return SenpGitHubCliDiagnostic::None;
-			try { return owner->githubCliDiagnostic(); }
-			catch (...) { return SenpGitHubCliDiagnostic::None; }
+			return CallbackBoundary::Invoke([&] {
+				const auto query = owner->githubCliDiagnostic;
+				return query();
+			}, []() noexcept { return SenpGitHubCliDiagnostic::None; });
 		}
 		std::wstring MessageText() const
 		{
 			return githubDiagnostic == SenpGitHubCliDiagnostic::None
 				? StatusText(rendered) : GitHubDiagnosticText(githubDiagnostic);
 		}
+		void Interaction() const
+		{
+			if (Usable()) host.NotifyInteraction();
+		}
 		void Fault() noexcept
 		{
+			if (closed || failed) return;
+			failed = true;
+			posted = explicitRetry = false;
+			auto report = host.DetachNotifications();
 			if (auto owner = cohort.lock()) owner->failed = true;
-			if (auto report = std::exchange(host.projectionFailed, {})) report();
+			// A tree can report failure from its own window procedure. The
+			// declaration retains cleanup ownership until Close, outside that call.
+			if (report) report();
+		}
+		template<class Action>
+		LRESULT Dispatch(Action&& action) noexcept
+		{
+			return CallbackBoundary::Invoke(action, [this]() noexcept -> LRESULT { Fault(); return 0; });
+		}
+		bool UpdateMessage()
+		{
+			statusText = MessageText();
+			if (!::SetWindowTextW(message, statusText.c_str())) Fault();
+			return Usable();
 		}
 		void Close() noexcept
 		{
@@ -205,26 +246,26 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 			if (pending) pending->Close();
 			if (current) current->Close();
 			pending.reset(); current.reset();
-			if (window) ::DestroyWindow(window);
-			window = message = retry = details = nullptr; font.Reset();
+			window.reset(nullptr);
+			message = retry = details = nullptr; font.Reset();
 		}
 		bool Initialize(viewcontainer::SenpViewBodyHost value)
 		{
-			if (mounted || closed || !::IsWindow(value.parent)) return false;
+			if (mounted || closed || !::IsWindow(value.Parent())) return false;
 			mounted = true; host = std::move(value);
 			WNDCLASSEXW cls{ sizeof(cls) }; cls.lpfnWndProc = Procedure; cls.hInstance = ::GetModuleHandleW(nullptr);
 			cls.hCursor = ::LoadCursorW(nullptr, IDC_ARROW); cls.lpszClassName = kClass;
 			if (!::RegisterClassExW(&cls) && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-			window = ::CreateWindowExW(WS_EX_CONTROLPARENT, kClass, title.c_str(),
-				WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, host.parent, nullptr, cls.hInstance, this);
-			if (!window) return false;
-			message = ::CreateWindowExW(0, L"STATIC", StatusText(Activation::Dormant).c_str(),
-				WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, window, reinterpret_cast<HMENU>(1), cls.hInstance, nullptr);
+			if (!::CreateWindowExW(WS_EX_CONTROLPARENT, kClass, title.c_str(),
+				WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0, host.Parent(), nullptr, cls.hInstance, this) || !window) return false;
+			statusText = StatusText(Activation::Dormant);
+			message = ::CreateWindowExW(0, L"STATIC", statusText.c_str(),
+				WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, window, WindowMessage::ChildId(1), cls.hInstance, nullptr);
 			retryText = RetryText(); detailsText = DetailsText();
 			retry = ::CreateWindowExW(0, L"BUTTON", retryText.c_str(), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-				0, 0, 0, 0, window, reinterpret_cast<HMENU>(2), cls.hInstance, nullptr);
+				0, 0, 0, 0, window, WindowMessage::ChildId(2), cls.hInstance, nullptr);
 			details = ::CreateWindowExW(0, L"BUTTON", detailsText.c_str(), WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-				0, 0, 0, 0, window, reinterpret_cast<HMENU>(3), cls.hInstance, nullptr);
+				0, 0, 0, 0, window, WindowMessage::ChildId(3), cls.hInstance, nullptr);
 			return message && retry && details
 				&& ::SetWindowSubclass(message, RetryProcedure, kRetrySubclass, reinterpret_cast<DWORD_PTR>(this))
 				&& ::SetWindowSubclass(retry, RetryProcedure, kRetrySubclass, reinterpret_cast<DWORD_PTR>(this))
@@ -233,22 +274,24 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 		bool Metrics() noexcept
 		{
 			if (!font.Recreate(theme::ThemeFontKind::Chrome, dpi)) return false;
-			::SendMessageW(message, WM_SETFONT, reinterpret_cast<WPARAM>(font.Get()), FALSE);
-			::SendMessageW(retry, WM_SETFONT, reinterpret_cast<WPARAM>(font.Get()), FALSE);
-			::SendMessageW(details, WM_SETFONT, reinterpret_cast<WPARAM>(font.Get()), FALSE);
+			::SendMessageW(message, WM_SETFONT, WindowMessage::ToWord(font.Get()), FALSE);
+			::SendMessageW(retry, WM_SETFONT, WindowMessage::ToWord(font.Get()), FALSE);
+			::SendMessageW(details, WM_SETFONT, WindowMessage::ToWord(font.Get()), FALSE);
 			return true;
 		}
 		void LayoutChildren() noexcept
 		{
 			if (!Usable()) return;
-			RECT bounds{}; ::GetClientRect(window, &bounds);
+			RECT bounds{};
+			if (!::GetClientRect(window, &bounds)) { Fault(); return; }
 			if (current) current->Layout(bounds, dpi);
+			if (!Usable()) return;
 			const int inset = Dip(12, dpi), width = std::max(0L, bounds.right - inset * 2);
 			RECT text{ 0, 0, width, 0 };
 			if (const HDC dc = ::GetDC(window)) {
 				const auto old = ::SelectObject(dc, font.Get());
-				const auto status = MessageText();
-				::DrawTextW(dc, status.c_str(), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+				// Measure precisely the localized text already installed in the control.
+				::DrawTextW(dc, statusText.c_str(), -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
 				::SelectObject(dc, old); ::ReleaseDC(window, dc);
 			}
 			const int height = std::max<long>(Dip(22, dpi), text.bottom);
@@ -261,11 +304,13 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 		void RefreshStrings() noexcept
 		{
 			if (!Usable()) return;
-			try {
+			if (!CallbackBoundary::Try([&] {
 				retryText = RetryText(); detailsText = DetailsText();
-				::SetWindowTextW(message, MessageText().c_str());
-				::SetWindowTextW(retry, retryText.c_str());
-				::SetWindowTextW(details, detailsText.c_str());
+				if (!UpdateMessage()) return;
+				if (!::SetWindowTextW(retry, retryText.c_str()) || !::SetWindowTextW(details, detailsText.c_str())) {
+					Fault();
+					return;
+				}
 				if (current) {
 					current->SetLocalizedStatusText(
 						Localized(STR_WORKBENCH_TREE_LOADING, L"Loading..."),
@@ -277,8 +322,8 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 					current->SetLocalizedFailureText(std::move(failures.first), std::move(failures.second));
 				}
 				LayoutChildren();
-				::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-			} catch (...) { Fault(); }
+				if (Usable()) ::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+			})) Fault();
 		}
 		void Request(bool isRetry) noexcept
 		{
@@ -293,9 +338,15 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 		void OpenDetails()
 		{
 			if (!Usable() || !HasGitHubGuide() || rendered != Activation::Unsupported || showingTree) return;
-			OpenGitTroubleshootingGuide(window, title);
+			const auto parent = window.get();
+			const auto owner = ::GetWindowLongPtrW(parent, GWLP_USERDATA);
+			const auto caption = title;
+			if (const auto error = OpenGitTroubleshootingGuide()) {
+				const bool attached = owner && ::GetWindowLongPtrW(parent, GWLP_USERDATA) == owner;
+				::MessageBoxW(attached ? parent : nullptr, error->c_str(), caption.c_str(), MB_OK | MB_ICONWARNING);
+			}
 		}
-		bool Project(Activation state, bool bound) noexcept
+		bool Project(Activation state, bool bound)
 		{
 			if (!Usable()) return false;
 			if (!bound) {
@@ -306,46 +357,62 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 				if (current) current->Close();
 				current = std::move(pending);
 				current->SetPalette(palette, location);
-				RECT bounds{}; ::GetClientRect(window, &bounds); current->Layout(bounds, dpi);
+				RECT bounds{};
+				if (!Usable() || !::GetClientRect(window, &bounds)) return false;
+				current->Layout(bounds, dpi);
+				if (!Usable()) return false;
 				current->SetVisible(visible);
 			}
 			const bool treeVisible = current != nullptr;
 			const auto diagnostic = !treeVisible && state == Activation::Unsupported
 				? GitHubDiagnostic() : SenpGitHubCliDiagnostic::None;
+			if (!Usable()) return false;
 			const bool changed = rendered != state || showingTree != treeVisible || githubDiagnostic != diagnostic;
 			rendered = state; showingTree = treeVisible; githubDiagnostic = diagnostic;
 			if (changed) {
-				::SetWindowTextW(message, MessageText().c_str());
+				if (!UpdateMessage()) return false;
 				LayoutChildren();
+				if (!Usable()) return false;
 				::ShowWindow(message, treeVisible ? SW_HIDE : SW_SHOWNA);
 				::ShowWindow(retry, !treeVisible && CanRetry(state) ? SW_SHOWNA : SW_HIDE);
 				::ShowWindow(details, !treeVisible && state == Activation::Unsupported && HasGitHubGuide()
 					? SW_SHOWNA : SW_HIDE);
+				if (!Usable()) return false;
 				::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 			}
 			const bool enabled = !posted && CanRetry(state);
 			if ((::IsWindowEnabled(retry) != FALSE) != enabled) ::EnableWindow(retry, enabled);
-			return !current || current->IsUsable();
+			return Usable() && (!current || current->IsUsable());
 		}
 		void DrawAction(const DRAWITEMSTRUCT& draw, bool isDetails) noexcept
 		{
 			const bool enabled = !(draw.itemState & ODS_DISABLED), pressed = (draw.itemState & ODS_SELECTED) != 0;
-			Fill(draw.hDC, draw.rcItem, (enabled ? ((isDetails ? detailsHover : hover) || pressed ? palette.buttonHoverBackground
-				: palette.buttonBackground) : palette.sideBar).ToColorRef());
+			Fill(draw.hDC, draw.rcItem, (enabled ? ((isDetails ? detailsHover : hover) || pressed ? palette.Color(theme::ColorRole::ButtonHoverBackground)
+				: palette.Color(theme::ColorRole::ButtonBackground)) : palette.Color(theme::ColorRole::SideBar)).ToColorRef());
 			const auto old = ::SelectObject(draw.hDC, font.Get());
-			::SetBkMode(draw.hDC, TRANSPARENT); ::SetTextColor(draw.hDC, (enabled ? palette.buttonForeground : palette.secondaryText).ToColorRef());
+			::SetBkMode(draw.hDC, TRANSPARENT); ::SetTextColor(draw.hDC, (enabled ? palette.Color(theme::ColorRole::ButtonForeground) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef());
 			auto text = draw.rcItem; if (pressed) ::OffsetRect(&text, 0, 1);
 			::DrawTextW(draw.hDC, isDetails ? detailsText.c_str() : retryText.c_str(), -1,
 				&text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 			if (draw.itemState & ODS_FOCUS) { auto focus = draw.rcItem; ::InflateRect(&focus, -2, -2); ::DrawFocusRect(draw.hDC, &focus); }
 			::SelectObject(draw.hDC, old);
 		}
-		static LRESULT CALLBACK RetryProcedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) noexcept
+		static LRESULT CALLBACK RetryProcedure(WindowMessage::Handle window, UINT message, WindowMessage::Word w,
+			WindowMessage::Long l, UINT_PTR id, DWORD_PTR data) noexcept
 		{
 			auto& self = *reinterpret_cast<Slot*>(data);
+			if (message == WM_NCDESTROY) {
+				::RemoveWindowSubclass(window, RetryProcedure, id);
+				if (window == self.message) self.message = nullptr;
+				if (window == self.retry) self.retry = nullptr;
+				if (window == self.details) self.details = nullptr;
+				self.Fault();
+				return ::DefSubclassProc(window, message, w, l);
+			}
+			if (!self.Usable()) return ::DefSubclassProc(window, message, w, l);
 			// DrawAction fills each button; the show-time erase would paint btnface first.
 			if ((window == self.retry || window == self.details) && message == WM_ERASEBKGND) return 1;
-			try {
+			return self.Dispatch([&]() -> LRESULT {
 				if (message == WM_MOUSEMOVE) {
 					TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, window, 0 }; ::TrackMouseEvent(&track);
 					if (window == self.retry && !self.hover) { self.hover = true; ::InvalidateRect(window, nullptr, FALSE); }
@@ -353,29 +420,48 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 				} else if (window == self.retry && message == WM_MOUSELEAVE) { self.hover = false; ::InvalidateRect(window, nullptr, FALSE); }
 				else if (window == self.details && message == WM_MOUSELEAVE) { self.detailsHover = false; ::InvalidateRect(window, nullptr, FALSE); }
 				if (message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_MOUSEMOVE || message == WM_MOUSELEAVE)
-					if (self.host.interactionChanged) self.host.interactionChanged();
+					self.Interaction();
 				if (window == self.retry && message == WM_KEYDOWN && w == VK_RETURN) { self.Request(true); return 0; }
 				if (window == self.details && message == WM_KEYDOWN && w == VK_RETURN) { self.OpenDetails(); return 0; }
-			} catch (...) { self.Fault(); }
-			return ::DefSubclassProc(window, message, w, l);
+				return self.Usable() ? ::DefSubclassProc(window, message, w, l) : 0;
+			});
 		}
-		static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM w, LPARAM l) noexcept
+		static LRESULT CALLBACK Procedure(WindowMessage::Handle window, UINT message, WindowMessage::Word w, WindowMessage::Long l) noexcept
 		{
 			auto* self = reinterpret_cast<Slot*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 			if (message == WM_NCCREATE) {
 				self = static_cast<Slot*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
-				::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); self->window = window;
+				if (!self) return FALSE;
+				::SetLastError(ERROR_SUCCESS);
+				if (!::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self))
+					&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
+				self->window = window;
 			}
 			if (!self) return ::DefWindowProcW(window, message, w, l);
-			try {
+			if (message == WM_DESTROY || message == WM_NCDESTROY) {
+				(void)self->window.release();
+				if (message == WM_NCDESTROY) {
+					::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+					self->Fault();
+				}
+				return ::DefWindowProcW(window, message, w, l);
+			}
+			if (self->closed || self->failed) return ::DefWindowProcW(window, message, w, l);
+			return self->Dispatch([&]() -> LRESULT {
 				switch (message) {
 				case kActivate: {
 					if (!std::exchange(self->posted, false)) return 0;
 					const auto owner = self->cohort.lock();
 					if (!owner || owner->closed || owner->failed) return 0;
-					if (!self->visible || owner->bindingOwner) { (void)owner->Project(); return 0; }
-					owner->activation = owner->request(self->id, std::exchange(self->explicitRetry, false));
-					(void)owner->Project(); return 0;
+					const auto retry = std::exchange(self->explicitRetry, false);
+					if (!self->visible || owner->bindingOwner || (retry ? !CanRetry(owner->activation) : owner->activation != Activation::Dormant)) {
+						(void)owner->Project();
+						return 0;
+					}
+					const auto request = owner->request;
+					const auto next = request(self->id, retry);
+					if (!owner->bindingOwner) (void)owner->Project(next);
+					return 0;
 				}
 				case WM_COMMAND:
 					if (HIWORD(w) == BN_CLICKED && LOWORD(w) == 2) { self->Request(true); return 0; }
@@ -387,12 +473,12 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 				case WM_SIZE: self->LayoutChildren(); return 0;
 				case WM_MOUSEMOVE: {
 					TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, window, 0 }; ::TrackMouseEvent(&track);
-					if (self->host.interactionChanged) self->host.interactionChanged(); break;
+					self->Interaction(); break;
 				}
 				case WM_MOUSELEAVE: case WM_SETFOCUS: case WM_KILLFOCUS:
-					if (self->host.interactionChanged) self->host.interactionChanged(); break;
+					self->Interaction(); break;
 				case WM_CTLCOLORSTATIC: {
-					const auto dc = reinterpret_cast<HDC>(w); ::SetTextColor(dc, self->palette.primaryText.ToColorRef());
+					const auto dc = reinterpret_cast<HDC>(w); ::SetTextColor(dc, self->palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 					::SetBkColor(dc, self->Surface()); ::SetDCBrushColor(dc, self->Surface());
 					return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 				}
@@ -401,10 +487,9 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 					PAINTSTRUCT paint{}; const auto dc = ::BeginPaint(window, &paint); Fill(dc, paint.rcPaint, self->Surface()); ::EndPaint(window, &paint); return 0;
 				}
 				case WM_PRINTCLIENT: { RECT rect{}; ::GetClientRect(window, &rect); Fill(reinterpret_cast<HDC>(w), rect, self->Surface()); return 0; }
-				case WM_NCDESTROY: self->window = nullptr; ::SetWindowLongPtrW(window, GWLP_USERDATA, 0); if (!self->closed) self->Fault(); break;
 				}
-			} catch (...) { self->Fault(); }
-			return ::DefWindowProcW(window, message, w, l);
+				return ::DefWindowProcW(window, message, w, l);
+			});
 		}
 	};
 
@@ -412,22 +497,39 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 	std::map<std::wstring, std::shared_ptr<Slot>, std::less<>> slots;
 	SenpDeclaredViewActivation request;
 	SenpGitHubCliDiagnosticQuery githubCliDiagnostic;
-	std::optional<senp::ContributionOwnerIdentity> bindingOwner;
+	// Every prepared transaction has a distinct identity object. Callbacks
+	// from provisional and superseded trees cannot revoke the installed one.
+	using Binding = std::shared_ptr<const senp::ContributionOwnerIdentity>;
+	Binding bindingOwner;
 	Activation activation{ Activation::Dormant };
 	bool closed{}, failed{}, projecting{};
-	bool Project() noexcept
+	bool OwnsBinding(const Binding& expected) const noexcept {
+		return !closed && bindingOwner == expected;
+	}
+	bool Project(std::optional<Activation> requested = {}) noexcept
 	{
 		if (closed || failed || projecting) return false;
 		projecting = true;
+		struct Reset final { bool& flag; ~Reset() { flag = false; } } reset{ projecting };
+		if (requested) activation = *requested;
+		const auto binding = bindingOwner;
 		for (const auto& [id, slot] : slots) {
-			if (slot->mounted && !slot->Project(activation, bindingOwner.has_value())) { failed = true; break; }
+			if (!slot->mounted) continue;
+			const bool projected = CallbackBoundary::Invoke([&] { return slot->Project(activation, binding != nullptr); },
+				[]() noexcept { return false; });
+			if (!OwnsBinding(binding)) return false;
+			if (!projected) {
+				failed = true;
+				slot->Fault();
+				return false;
+			}
 		}
-		projecting = false; return !failed;
+		return !failed;
 	}
 	void Close() noexcept
 	{
 		if (closed) return;
-		closed = true; request = {}; bindingOwner.reset(); providers.clear();
+		closed = true; request = {}; githubCliDiagnostic = {}; bindingOwner.reset(); providers.clear();
 		for (const auto& [id, slot] : slots) slot->Close();
 	}
 	//! Swaps in the bound generation's providers (for title actions), releasing
@@ -438,7 +540,9 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 	bool ExecuteProviderCommand(const std::wstring& viewId, const std::wstring& commandId) const
 	{
 		const auto provider = providers.find(viewId);
-		return provider != providers.end() && provider->second->ExecuteViewCommand(commandId);
+		if (provider == providers.end()) return false;
+		const auto target = provider->second;
+		return target->ExecuteViewCommand(commandId);
 	}
 
 private:
@@ -449,14 +553,16 @@ private:
 class CSenpDeclaredTreeViews::Body final : public viewcontainer::ISenpViewBody {
 public:
 	explicit Body(std::shared_ptr<Impl::Slot> slot) noexcept : m_slot(std::move(slot)) {}
-	~Body() override { Close(); }
-	HWND Window() const noexcept override { return m_slot->window; }
+	~Body() override { m_slot->Close(); }
+	WindowMessage::Handle Window() const noexcept override { return m_slot->window.get(); }
 	void Layout(const RECT& bounds, unsigned int dpi) noexcept override
 	{
 		if (!m_slot->Usable()) return;
 		if (m_slot->dpi != dpi) { m_slot->dpi = dpi; if (!m_slot->Metrics()) { m_slot->Fault(); return; } }
-		if (!::SetWindowPos(Window(), nullptr, bounds.left, bounds.top, std::max(0L, bounds.right - bounds.left),
-			std::max(0L, bounds.bottom - bounds.top), SWP_NOACTIVATE | SWP_NOZORDER)) m_slot->Fault();
+		const auto width = std::max<std::int64_t>(0, bounds.right - static_cast<std::int64_t>(bounds.left));
+		const auto height = std::max<std::int64_t>(0, bounds.bottom - static_cast<std::int64_t>(bounds.top));
+		if (width > INT_MAX || height > INT_MAX || !::SetWindowPos(Window(), nullptr, bounds.left, bounds.top,
+			static_cast<int>(width), static_cast<int>(height), SWP_NOACTIVATE | SWP_NOZORDER)) m_slot->Fault();
 		m_slot->LayoutChildren();
 	}
 	void SetVisible(bool visible) noexcept override
@@ -464,7 +570,7 @@ public:
 		if (!m_slot->Usable()) return;
 		m_slot->visible = visible;
 		if (m_slot->current) m_slot->current->SetVisible(visible);
-		::ShowWindow(Window(), visible ? SW_SHOWNA : SW_HIDE);
+		if (m_slot->Usable()) ::ShowWindow(Window(), visible ? SW_SHOWNA : SW_HIDE);
 		if (visible) m_slot->Request(false);
 	}
 	void SetPalette(const theme::ThemePalette& palette, layout::EViewContainerLocation location) noexcept override
@@ -472,7 +578,7 @@ public:
 		if (!m_slot->Usable()) return;
 		m_slot->palette = palette; m_slot->location = location;
 		if (m_slot->current) m_slot->current->SetPalette(palette, location);
-		::RedrawWindow(Window(), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+		if (m_slot->Usable()) ::RedrawWindow(Window(), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 	}
 	bool Focus() noexcept override
 	{
@@ -492,9 +598,10 @@ private:
 class CSenpDeclaredTreeViews::Publication final : public ISenpDeclaredTreePublication {
 public:
 	Publication(std::shared_ptr<Impl> state, senp::ContributionOwnerIdentity owner)
-		: m_state(state), m_owner(std::move(owner)), m_expected(state->bindingOwner), m_commitOwner(m_owner) {}
-	~Publication() override { Close(); }
-	bool Prepare(std::vector<SenpOwnerBoundTree> trees)
+		: m_state(state), m_owner(std::make_shared<const senp::ContributionOwnerIdentity>(std::move(owner))),
+		  m_expected(state->bindingOwner) {}
+	~Publication() override { Retire(); }
+	bool Prepare(const std::vector<SenpOwnerBoundTree>& trees)
 	{
 		const auto state = m_state.lock();
 		if (!state || trees.size() != state->slots.size()) return false;
@@ -503,17 +610,21 @@ public:
 			if (slot == state->slots.end() || !slot->second->Usable() || !tree.Provider()
 				|| tree.Provider()->ViewId() != tree.ViewId() || m_bodies.contains(slot->first)) return false;
 			const std::weak_ptr<Impl::Slot> weak = slot->second;
-			tree::SenpTreeViewOptions options{{ slot->second->window,
-				[weak] { if (const auto value = weak.lock(); value && value->host.interactionChanged) value->host.interactionChanged(); },
-				[weak] { if (const auto value = weak.lock()) value->Fault(); } }, tree.Provider(), slot->second->title};
-			options.loadingText = Localized(STR_WORKBENCH_TREE_LOADING, L"Loading...");
-			options.loadMoreText = Localized(STR_WORKBENCH_TREE_LOAD_MORE, L"Load more...");
-			options.retryText = RetryText();
-			options.noItemsText = Localized(STR_WORKBENCH_TREE_NO_ITEMS, L"No items");
-			options.notLoadedText = Localized(STR_WORKBENCH_TREE_NOT_LOADED, L"Not loaded");
-			options.providerUnavailableText = Localized(STR_WORKBENCH_TREE_PROVIDER_UNAVAILABLE, L"Provider unavailable");
+			const auto activeSlot = [weak, binding = m_owner]() -> std::shared_ptr<Impl::Slot> {
+				const auto value = weak.lock();
+				const auto cohort = value ? value->cohort.lock() : nullptr;
+				return cohort && cohort->OwnsBinding(binding) ? value : nullptr;
+			};
+			tree::SenpTreeViewOptions options{{ slot->second->window.get(),
+				[activeSlot] { if (const auto value = activeSlot()) value->Interaction(); },
+				[activeSlot] { if (const auto value = activeSlot()) value->Fault(); } }, tree.Provider(), slot->second->title};
+			options.SetLocalizedStatusText(Localized(STR_WORKBENCH_TREE_LOADING, L"Loading..."),
+				Localized(STR_WORKBENCH_TREE_LOAD_MORE, L"Load more..."), RetryText(),
+				Localized(STR_WORKBENCH_TREE_NO_ITEMS, L"No items"),
+				Localized(STR_WORKBENCH_TREE_NOT_LOADED, L"Not loaded"),
+				Localized(STR_WORKBENCH_TREE_PROVIDER_UNAVAILABLE, L"Provider unavailable"));
 			auto failures = FailureTexts();
-			options.failureTexts = std::move(failures.first); options.tokenTexts = std::move(failures.second);
+			options.SetLocalizedFailureText(std::move(failures.first), std::move(failures.second));
 			auto body = tree::CSenpTreeView::Create(std::move(options));
 			if (!body) return false;
 			m_bodies.emplace(slot->first, std::move(body));
@@ -525,14 +636,16 @@ public:
 	{
 		const auto state = m_state.lock();
 		return !m_closed && !m_committed && state && !state->closed && !state->failed
-			&& state->bindingOwner == m_expected && m_bodies.size() == state->slots.size()
+			&& !state->projecting && state->bindingOwner == m_expected && m_bodies.size() == state->slots.size()
+			&& std::ranges::all_of(m_bodies, [](const auto& entry) { return entry.second && entry.second->IsUsable(); })
+			&& std::ranges::all_of(m_providers, [](const auto& entry) { return !entry.second->Model().IsClosed(); })
 			&& std::ranges::all_of(state->slots, [](const auto& entry) { return entry.second->Usable() && !entry.second->pending; });
 	}
 	bool Commit() noexcept override
 	{
 		if (!CanCommit()) return false;
 		const auto state = m_state.lock();
-		state->bindingOwner = std::move(m_commitOwner);
+		state->bindingOwner = m_owner;
 		for (auto& [id, body] : m_bodies) state->slots.find(id)->second->pending = std::move(body);
 		state->SwapProviders(m_providers);
 		m_committed = true; return true;
@@ -540,9 +653,12 @@ public:
 	bool Pump() noexcept override
 	{
 		const auto state = m_state.lock();
-		return m_committed && !m_closed && state && state->bindingOwner == m_owner && state->Project();
+		return m_committed && !m_closed && state && state->OwnsBinding(m_owner) && state->Project();
 	}
-	void Close() noexcept override
+	void Close() noexcept override { Retire(); }
+
+private:
+	void Retire() noexcept
 	{
 		if (m_closed) return;
 		m_closed = true;
@@ -550,10 +666,8 @@ public:
 		if (m_committed && state && state->bindingOwner == m_owner) { state->bindingOwner.reset(); state->ClearProviders(); }
 		m_bodies.clear(); m_providers.clear();
 	}
-private:
 	std::weak_ptr<Impl> m_state;
-	senp::ContributionOwnerIdentity m_owner;
-	std::optional<senp::ContributionOwnerIdentity> m_expected, m_commitOwner;
+	const Impl::Binding m_owner, m_expected;
 	std::map<std::wstring, std::unique_ptr<tree::CSenpTreeView>, std::less<>> m_bodies;
 	// After Commit this holds the predecessor's providers, released with it.
 	std::map<std::wstring, std::shared_ptr<tree::SenpTreeProvider>, std::less<>> m_providers;
@@ -573,10 +687,16 @@ std::shared_ptr<CSenpDeclaredTreeViews> CSenpDeclaredTreeViews::Create(std::wstr
 		for (const auto& view : views) {
 			const auto id = commands::json::ToWideStrict(view.id), title = commands::json::ToWideStrict(view.title);
 			if (!id || id->empty() || id->size() > 256 || !title || title->empty() || title->size() > 1024 || view.provider != "senp.tree") return {};
-			auto slot = std::make_shared<Impl::Slot>(); slot->cohort = state; slot->id = *id; slot->title = *title;
+			auto slot = std::make_shared<Impl::Slot>(state, *id, *title);
 			if (!state->slots.emplace(*id, std::move(slot)).second) return {};
 		}
-		return std::shared_ptr<CSenpDeclaredTreeViews>(new CSenpDeclaredTreeViews(std::move(state)));
+		// Only this factory can construct the declaration from validated slots.
+		// Copy elision places it directly in the shared allocation.
+		struct Construct final {
+			std::shared_ptr<Impl>& state;
+			operator CSenpDeclaredTreeViews() && noexcept { return CSenpDeclaredTreeViews(std::move(state)); }
+		};
+		return std::make_shared<CSenpDeclaredTreeViews>(Construct{ state });
 	} catch (const std::exception&) {
 		// Only std container/allocation work above can throw; no callback runs here.
 		return {};
@@ -585,27 +705,35 @@ std::shared_ptr<CSenpDeclaredTreeViews> CSenpDeclaredTreeViews::Create(std::wstr
 std::unique_ptr<viewcontainer::ISenpViewBody> CSenpDeclaredTreeViews::CreateBody(
 	std::wstring_view viewId, viewcontainer::SenpViewBodyHost host) noexcept
 {
-	try {
-		if (!IsUsable()) return {};
-		const auto slot = m_impl->slots.find(viewId);
-		if (slot == m_impl->slots.end() || slot->second->mounted) return {};
-		if (!slot->second->Initialize(std::move(host))) { slot->second->Close(); m_impl->failed = true; return {}; }
-		return std::make_unique<Body>(slot->second);
-	} catch (...) { m_impl->failed = true; return {}; }
+	if (!IsUsable()) return {};
+	const auto slot = m_impl->slots.find(viewId);
+	if (slot == m_impl->slots.end() || slot->second->mounted) return {};
+	return CallbackBoundary::Invoke([&]() -> std::unique_ptr<viewcontainer::ISenpViewBody> {
+		// The body owns rollback even if native initialization throws midway.
+		auto body = std::make_unique<Body>(slot->second);
+		if (!slot->second->Initialize(std::move(host))) {
+			m_impl->failed = true;
+			return {};
+		}
+		return body;
+	}, [&]() noexcept {
+		m_impl->failed = true;
+		return std::unique_ptr<viewcontainer::ISenpViewBody>{};
+	});
 }
 std::unique_ptr<ISenpDeclaredTreePublication> CSenpDeclaredTreeViews::PrepareBinding(
 	const senp::ContributionOwnerIdentity& owner, std::vector<SenpOwnerBoundTree> trees) noexcept
 {
-	try {
-		if (!IsUsable() || owner.extensionId != m_impl->extensionId || owner.generation <= 0
-			|| owner.workspaceRevision <= 0 || owner.accountGeneration <= 0
-			|| (m_impl->bindingOwner && owner.generation <= m_impl->bindingOwner->generation)) return {};
+	return CallbackBoundary::Invoke([&]() -> std::unique_ptr<ISenpDeclaredTreePublication> {
+		if (!IsUsable() || m_impl->projecting || owner.ExtensionId() != m_impl->extensionId || owner.Generation() <= 0
+			|| owner.WorkspaceRevision() <= 0 || owner.AccountGeneration() <= 0
+			|| (m_impl->bindingOwner && owner.Generation() <= m_impl->bindingOwner->Generation())) return {};
 		auto publication = std::make_unique<Publication>(m_impl, owner);
-		return publication->Prepare(std::move(trees)) ? std::unique_ptr<ISenpDeclaredTreePublication>(std::move(publication)) : nullptr;
-	} catch (...) { return {}; }
+		return publication->Prepare(trees) ? std::unique_ptr<ISenpDeclaredTreePublication>(std::move(publication)) : nullptr;
+	}, []() noexcept { return std::unique_ptr<ISenpDeclaredTreePublication>{}; });
 }
 bool CSenpDeclaredTreeViews::Pump(SenpExtensionActivationState state) noexcept
-{ m_impl->activation = state; return m_impl->Project(); }
+{ return m_impl->Project(state); }
 void CSenpDeclaredTreeViews::RefreshStrings() noexcept
 {
 	if (!IsUsable()) return;

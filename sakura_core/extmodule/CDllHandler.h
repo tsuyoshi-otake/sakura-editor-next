@@ -20,35 +20,6 @@
 #include <string>
 #include "_main/global.h"
 
-/*! CDllImp をラップ
-	CDllImp::DeinitDll を呼び忘れないためのヘルパ的クラス。
-	今のところDeinitDllが使われている箇所が無いので、このクラスの出番はありませんが。
-	2008.05.10 kobake 作成
-*/
-template <class DLLIMP> class CDllHandler{
-public:
-	//コンストラクタ・デストラクタ
-	CDllHandler()
-	{
-		m_pcDllImp = new DLLIMP();
-		m_pcDllImp->InitDll();
-	}
-	~CDllHandler()
-	{
-		m_pcDllImp->DeinitDll(true); //※終了処理に失敗しても強制的にDLL解放
-		delete m_pcDllImp;
-	}
-
-	//アクセサ
-	DLLIMP* operator->(){ return m_pcDllImp; }
-
-	//! 利用状態のチェック（operator版）
-	bool operator!() const { return m_pcDllImp->IsAvailable(); }
-
-private:
-	DLLIMP*	m_pcDllImp;
-};
-
 //!結果定数
 enum EDllResult{
 	DLL_SUCCESS,		//成功
@@ -152,17 +123,11 @@ protected:
 
 		@note falseを返したときはDLLのUnloadは行われない．
 		@par 注意
-		デストラクタからDeinitDll及びDeinitDllImpが呼び出されたときは
-		ポリモーフィズムが行われないためにサブクラスのDeinitDllImpが呼び出されない。
-		そのため、サブクラスのデストラクタではDeinitDllImpを明示的に呼び出す必要がある。
-		
-		DeinitDllがデストラクタ以外から呼び出される場合はDeinitDllImpは仮想関数として
-		サブクラスのものが呼び出され、デストラクタは当然呼び出されないので
-		DeinitDllImpそのものは必要である。
-		
-		デストラクタからDeinitDllImpを呼ぶときは、初期化されているという保証がないので
-		呼び出し前にIsAvailableによる確認を必ず行うこと。
-		
+		派生クラス固有の終了処理は、派生クラスのデストラクタで DLL の
+		有効性を確認してから行うこと。基底クラスのデストラクタは残った
+		モジュールだけを解放する。明示的な DeinitDll は従来どおり
+		仮想関数 DeinitDllImp を通じて終了処理の成否を確認する。
+
 		@date 2002.04.15 genta 注意書き追加
 	*/
 	virtual bool DeinitDllImp();
@@ -193,6 +158,7 @@ protected:
 	//                        メンバ変数                           //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 private:
+	void ReleaseModule() noexcept;
 	HINSTANCE		m_hInstance;
 	std::wstring	m_strLoadedDllName;
 };

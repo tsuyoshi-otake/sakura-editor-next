@@ -32,10 +32,10 @@ std::wstring Digest()
 	return std::wstring(64, L'a');
 }
 
-ControlPlatformEndpointSnapshot Endpoint(std::uint64_t generation = kGeneration)
+ControlPlatformEndpointSnapshot Endpoint(std::uint64_t generation = kGeneration, std::string authority = kAuthorityId)
 {
 	return { ::GetCurrentProcessId(), generation, ControlPlatformEndpointLifecycle::Accepting,
-		kProfileHash, BuildControlPipeName(kProfileHash), kAuthorityId };
+		kProfileHash, BuildControlPipeName(kProfileHash), std::move(authority) };
 }
 
 ControlSenpRpcOwner Owner()
@@ -139,7 +139,7 @@ public:
 		responses = std::move(m_responses.front());
 		m_responses.pop_front();
 		if (m_honorRequestId) {
-			for (auto& response : responses) response.header.requestId = request.header.requestId;
+			for (auto& response : responses) response = std::move(response).ForRequest(request.Header().RequestId());
 		}
 		return { true, EControlIpcTransportDisconnectReason::None, 0, L"" };
 	}
@@ -167,7 +167,7 @@ public:
 		const ControlPlatformEndpointReadRequirements& requirements) override
 	{
 		++m_readCalls;
-		m_lastRequirements = requirements;
+		m_minimumGeneration = requirements.minimumGeneration;
 		return m_endpoint;
 	}
 
@@ -176,15 +176,12 @@ public:
 	{
 		return m_endpoint;
 	}
-	[[nodiscard]] const ControlPlatformEndpointReadRequirements& LastRequirements() const noexcept
-	{
-		return m_lastRequirements;
-	}
+	[[nodiscard]] std::uint64_t LastMinimumGeneration() const noexcept { return m_minimumGeneration; }
 	[[nodiscard]] int ReadCalls() const noexcept { return m_readCalls; }
 
 private:
 	std::optional<ControlPlatformEndpointSnapshot> m_endpoint = Endpoint();
-	ControlPlatformEndpointReadRequirements m_lastRequirements;
+	std::uint64_t m_minimumGeneration = 0;
 	int m_readCalls = 0;
 };
 
@@ -224,12 +221,12 @@ ControlSenpClientOptions Options(std::shared_ptr<Script> script)
 //! The decoded SENP request the client actually put on the wire.
 std::optional<ControlSenpRpcRequest> SentRequest(const ControlIpcFrame& frame)
 {
-	auto fields = DecodeControlIpcFields(frame.payload);
-	if (fields.outcome != EControlIpcFieldDecodeOutcome::Decoded || fields.fields.size() != 1
-		|| fields.fields.front().tag != static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload)) {
+	auto fields = DecodeControlIpcFields(frame.Payload());
+	if (fields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded || fields.Fields().size() != 1
+		|| fields.Fields().front().Tag() != static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload)) {
 		return std::nullopt;
 	}
-	return DecodeControlSenpRpcRequest(fields.fields.front().value);
+	return DecodeControlSenpRpcRequest(fields.Fields().front().Value());
 }
 
 } // namespace
@@ -270,16 +267,16 @@ TEST(ControlSenpClient, KeepsOneAuthenticatedConnectionForEverySenpOperation)
 	EXPECT_EQ(0, script->CloseCalls());
 	EXPECT_EQ(3, script->ExchangeCalls());
 	ASSERT_EQ(3u, script->Requests().size());
-	EXPECT_EQ(EControlIpcKind::Hello, script->Requests()[0].header.kind);
-	EXPECT_EQ(0u, script->Requests()[0].header.generation);
+	EXPECT_EQ(EControlIpcKind::Hello, script->Requests()[0].Header().Kind());
+	EXPECT_EQ(0u, script->Requests()[0].Header().Generation());
 	for (std::size_t index = 1; index < script->Requests().size(); ++index) {
 		const auto& frame = script->Requests()[index];
-		EXPECT_EQ(EControlIpcKind::SenpRequest, frame.header.kind);
-		EXPECT_EQ(EControlIpcFlags::Request, frame.header.flags);
-		EXPECT_EQ(kGeneration, frame.header.generation);
-		EXPECT_NE(0u, frame.header.requestId);
+		EXPECT_EQ(EControlIpcKind::SenpRequest, frame.Header().Kind());
+		EXPECT_EQ(EControlIpcFlags::Request, frame.Header().Flags());
+		EXPECT_EQ(kGeneration, frame.Header().Generation());
+		EXPECT_NE(0u, frame.Header().RequestId());
 	}
-	EXPECT_NE(script->Requests()[1].header.requestId, script->Requests()[2].header.requestId);
+	EXPECT_NE(script->Requests()[1].Header().RequestId(), script->Requests()[2].Header().RequestId());
 
 	const auto sent = SentRequest(script->Requests()[2]);
 	ASSERT_TRUE(sent);
@@ -416,7 +413,7 @@ TEST(ControlSenpClient, RefusesAnAnswerThatDoesNotCorrelateWithTheRequestItSent)
 	auto script = std::make_shared<Script>();
 	script->SetHonorRequestId(false);
 	auto uncorrelated = HelloAck();
-	uncorrelated.header.requestId = 99;
+	uncorrelated = std::move(uncorrelated).ForRequest(99);
 	script->QueueResponse({ std::move(uncorrelated) });
 	CScriptedEndpointReader reader;
 	CControlSenpClient client(Options(script), reader);
@@ -461,14 +458,14 @@ TEST(ControlSenpClient, NeverPinsAGenerationOlderThanTheOneItAlreadyAuthenticate
 	CScriptedEndpointReader reader;
 	CControlSenpClient client(Options(script), reader);
 	ASSERT_TRUE(client.Connect().IsConnected());
-	EXPECT_EQ(0u, reader.LastRequirements().minimumGeneration);
+	EXPECT_EQ(0u, reader.LastMinimumGeneration());
 	client.Disconnect();
 
 	// A rolled-back control process may not reclaim this client's grants.
 	reader.SetEndpoint(Endpoint(kGeneration - 1));
 	const auto rolledBack = client.Connect();
 	EXPECT_EQ(EControlSenpClientOutcome::GenerationChanged, rolledBack.Outcome());
-	EXPECT_EQ(kGeneration, reader.LastRequirements().minimumGeneration);
+	EXPECT_EQ(kGeneration, reader.LastMinimumGeneration());
 	EXPECT_EQ(EControlSenpClientState::Disconnected, client.State());
 	EXPECT_EQ(1u, client.ConnectionEpoch());
 	EXPECT_EQ(1, script->ConnectCalls());
@@ -497,6 +494,7 @@ TEST(ControlSenpClient, ReportsAnUnavailableEndpointWithoutCreatingAChannel)
 	auto script = std::make_shared<Script>();
 	CScriptedEndpointReader reader;
 	reader.SetEndpoint(std::nullopt);
+	ASSERT_FALSE(reader.CurrentEndpoint());
 	CControlSenpClient client(Options(script), reader);
 
 	const auto unavailable = client.Connect();
@@ -505,13 +503,23 @@ TEST(ControlSenpClient, ReportsAnUnavailableEndpointWithoutCreatingAChannel)
 	EXPECT_EQ(0, script->ConnectCalls());
 	EXPECT_EQ(EControlSenpClientState::Disconnected, client.State());
 
-	auto mismatchedEndpoint = Endpoint();
-	mismatchedEndpoint.profileId = kOtherAuthorityId;
-	reader.SetEndpoint(mismatchedEndpoint);
+	reader.SetEndpoint(Endpoint(kGeneration, kOtherAuthorityId));
 	const auto mismatched = client.Connect();
 	EXPECT_EQ(EControlSenpClientOutcome::EndpointUnavailable, mismatched.Outcome());
 	EXPECT_EQ(EControlIpcTerminalStatus::ProfileMismatch, mismatched.TerminalStatus());
 	EXPECT_EQ(0, script->ConnectCalls());
+	EXPECT_EQ(0u, client.ConnectionEpoch());
+
+	// A published, matching endpoint may still fail before Hello.
+	reader.SetEndpoint(Endpoint());
+	ASSERT_TRUE(reader.CurrentEndpoint());
+	script->SetConnectResult({ false, EControlIpcTransportDisconnectReason::IoError, 0, L"test transport" });
+	const auto failed = client.Connect();
+	EXPECT_EQ(EControlSenpClientOutcome::ConnectionLost, failed.Outcome());
+	EXPECT_EQ(EControlIpcTransportDisconnectReason::IoError, failed.TransportReason());
+	EXPECT_EQ(EControlSenpClientState::Disconnected, client.State());
+	EXPECT_EQ(1, script->ConnectCalls());
+	EXPECT_EQ(0, script->ExchangeCalls());
 	EXPECT_EQ(0u, client.ConnectionEpoch());
 }
 

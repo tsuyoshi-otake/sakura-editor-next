@@ -14,7 +14,7 @@
 
 class CJis : public CCodeBase{
 public:
-	CJis(bool base64decode = true) : m_base64decode(base64decode) { }
+	explicit CJis(bool base64decode = true) : m_base64decode(base64decode) { }
 public:
 	//CCodeBaseインターフェース
 	EConvertResult CodeToUnicode(const CMemory& cSrc, CNativeW* pDst) override{ return JISToUnicode(cSrc, pDst, m_base64decode); }	//!< 特定コード → UNICODE    変換

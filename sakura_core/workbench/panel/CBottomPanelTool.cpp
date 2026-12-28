@@ -5,9 +5,11 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/panel/CBottomPanelTool.h"
 #include "CSelectLang.h"
-#include "debug/window/DebugWorkbenchTool.h"
+#include "debug/presentation/DebugWorkbenchTool.h"
 #include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/explorer/ExplorerFileIcon.h"
@@ -26,13 +28,21 @@
 #include <algorithm>
 #include <array>
 #include <cwctype>
-#include <exception>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <utility>
 
 namespace workbench::panel {
 namespace {
+
+using platform::foundation::CallbackBoundary;
+
+template<class Callback>
+std::shared_ptr<const Callback> RetainCallback(Callback callback)
+{
+	return callback ? std::make_shared<const Callback>(std::move(callback)) : nullptr;
+}
 
 constexpr wchar_t kWindowClass[] = L"SakuraBottomPanel";
 constexpr UINT_PTR kTerminalButton = 100;
@@ -200,12 +210,12 @@ struct ProblemsRowRef {
 	const win32::EProblemsPanelSeverity severity) noexcept
 {
 	switch (severity) {
-	case win32::EProblemsPanelSeverity::Error: return palette.danger.ToColorRef();
-	case win32::EProblemsPanelSeverity::Warning: return palette.warning.ToColorRef();
-	case win32::EProblemsPanelSeverity::Information: return palette.accent.ToColorRef();
-	case win32::EProblemsPanelSeverity::Hint: return palette.secondaryText.ToColorRef();
+	case win32::EProblemsPanelSeverity::Error: return palette.Color(theme::ColorRole::Danger).ToColorRef();
+	case win32::EProblemsPanelSeverity::Warning: return palette.Color(theme::ColorRole::Warning).ToColorRef();
+	case win32::EProblemsPanelSeverity::Information: return palette.Color(theme::ColorRole::Accent).ToColorRef();
+	case win32::EProblemsPanelSeverity::Hint: return palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 	}
-	return palette.secondaryText.ToColorRef();
+	return palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 }
 
 [[nodiscard]] std::wstring_view SeverityCodicon(const win32::EProblemsPanelSeverity severity) noexcept
@@ -221,8 +231,8 @@ struct ProblemsRowRef {
 
 [[nodiscard]] std::wstring MarkerLocationText(const win32::ProblemsPanelRange& range)
 {
-	return L"[Ln " + std::to_wstring(static_cast<std::uint64_t>(range.startLine) + 1)
-		+ L", Col " + std::to_wstring(static_cast<std::uint64_t>(range.startColumn) + 1) + L"]";
+	return L"[Ln " + std::to_wstring(static_cast<std::uint64_t>(range.StartLine()) + 1)
+		+ L", Col " + std::to_wstring(static_cast<std::uint64_t>(range.StartColumn()) + 1) + L"]";
 }
 
 void DrawTextRuns(HDC dc, RECT bounds, const std::wstring& primary, COLORREF primaryColor,
@@ -278,13 +288,13 @@ int DrawCountBadge(HDC dc, int left, int top, int rowHeight, const std::wstring&
 	const int height = std::max(1, rowHeight - 6);
 	const int width = std::max(height, static_cast<int>(size.cx) + 12);
 	RECT pill{ left, top + (rowHeight - height) / 2, left + width, top + (rowHeight + height) / 2 };
-	const HBRUSH brush = ::CreateSolidBrush(palette.raised.ToColorRef());
+	const HBRUSH brush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Raised).ToColorRef());
 	const HBRUSH previousBrush = brush ? static_cast<HBRUSH>(::SelectObject(dc, brush)) : nullptr;
-	const HPEN pen = ::CreatePen(PS_SOLID, 1, palette.border.ToColorRef());
+	const HPEN pen = ::CreatePen(PS_SOLID, 1, palette.Color(theme::ColorRole::Border).ToColorRef());
 	const HPEN previousPen = pen ? static_cast<HPEN>(::SelectObject(dc, pen)) : nullptr;
 	::RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, height, height);
 	::SetBkMode(dc, TRANSPARENT);
-	::SetTextColor(dc, palette.primaryText.ToColorRef());
+	::SetTextColor(dc, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 	::DrawTextW(dc, text.data(), static_cast<int>(text.size()), &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 	if (previousPen) ::SelectObject(dc, previousPen);
 	if (pen) ::DeleteObject(pen);
@@ -293,6 +303,50 @@ int DrawCountBadge(HDC dc, int left, int top, int rowHeight, const std::wstring&
 	if (previousFont) ::SelectObject(dc, previousFont);
 	return pill.right;
 }
+
+//! Own the final visibility and geometry for one resize. A failed deferred
+//! batch is replayed in full, with identical flags and one caller invalidation.
+class PanelPlacementBatch final {
+public:
+	void Add(cxx::WindowMessage::Handle child, int left, int top, int width, int height, bool visible = true)
+	{
+		if (!child || m_count >= m_items.size()) return;
+		m_items[m_count++].emplace(child, left, top, width, height, visible);
+	}
+
+	void Apply() const noexcept
+	{
+		if (m_count == 0) return;
+		auto positions = ::BeginDeferWindowPos(static_cast<int>(m_count));
+		for (std::size_t i = 0; positions && i < m_count; ++i) {
+			const auto& item = *m_items[i];
+			positions = ::DeferWindowPos(positions, item.child, nullptr, item.left, item.top,
+				item.width, item.height, item.flags);
+		}
+		if (positions && ::EndDeferWindowPos(positions)) return;
+		for (std::size_t i = 0; i < m_count; ++i) {
+			const auto& item = *m_items[i];
+			::SetWindowPos(item.child, nullptr, item.left, item.top, item.width, item.height, item.flags);
+		}
+	}
+
+private:
+	struct Placement final {
+		Placement(cxx::WindowMessage::Handle window, int x, int y, int cx, int cy, bool visible) noexcept
+			: child(window), left(x), top(y), width(std::max(0, cx)), height(std::max(0, cy)),
+			  flags(SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS
+				  | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW)) {}
+
+		const cxx::WindowMessage::Handle child;
+		const int left;
+		const int top;
+		const int width;
+		const int height;
+		const UINT flags;
+	};
+	std::array<std::optional<Placement>, 28> m_items;
+	std::size_t m_count = 0;
+};
 
 } // namespace
 
@@ -304,35 +358,37 @@ struct CBottomPanelTool::Impl {
 	{
 	}
 
+private:
+	friend class CBottomPanelTool;
 	std::unique_ptr<terminal::CTerminalTool> terminal;
 	debug::window::DebugWorkbenchTool* console = nullptr;
 	ports::CPortsTool* portsTool = nullptr;
 	bool portsAvailable = false;
 	std::shared_ptr<viewcontainer::IViewContainerPageHostService> sharedPages;
-	HWND window = nullptr;
-	HWND terminalButton = nullptr;
-	HWND problemsButton = nullptr;
-	HWND outputButton = nullptr;
-	HWND debugConsoleButton = nullptr;
-	HWND portsButton = nullptr;
-	HWND problemsTree = nullptr;
-	HWND problemsFilterEdit = nullptr;
-	HWND problemsFilterBadge = nullptr;
-	HWND problemsFilterButton = nullptr;
-	HWND problemsCollapseAllButton = nullptr;
-	HWND problemsEmptyMessage = nullptr;
-	HWND problemsClearFilters = nullptr;
-	HWND problemsTooltip = nullptr;
-	HWND outputSelector = nullptr;
-	HWND outputText = nullptr;
-	HWND outputFilterEdit = nullptr;
-	HWND outputClearButton = nullptr;
-	HWND outputScrollLockButton = nullptr;
-	HWND outputMoreActionsButton = nullptr;
-	HWND outputFindEdit = nullptr;
-	HWND outputFindCount = nullptr;
-	HWND maximizeButton = nullptr;
-	HWND closeButton = nullptr;
+	cxx::WindowMessage::Handle window = nullptr;
+	cxx::WindowMessage::Handle terminalButton = nullptr;
+	cxx::WindowMessage::Handle problemsButton = nullptr;
+	cxx::WindowMessage::Handle outputButton = nullptr;
+	cxx::WindowMessage::Handle debugConsoleButton = nullptr;
+	cxx::WindowMessage::Handle portsButton = nullptr;
+	cxx::WindowMessage::Handle problemsTree = nullptr;
+	cxx::WindowMessage::Handle problemsFilterEdit = nullptr;
+	cxx::WindowMessage::Handle problemsFilterBadge = nullptr;
+	cxx::WindowMessage::Handle problemsFilterButton = nullptr;
+	cxx::WindowMessage::Handle problemsCollapseAllButton = nullptr;
+	cxx::WindowMessage::Handle problemsEmptyMessage = nullptr;
+	cxx::WindowMessage::Handle problemsClearFilters = nullptr;
+	cxx::WindowMessage::Handle problemsTooltip = nullptr;
+	cxx::WindowMessage::Handle outputSelector = nullptr;
+	cxx::WindowMessage::Handle outputText = nullptr;
+	cxx::WindowMessage::Handle outputFilterEdit = nullptr;
+	cxx::WindowMessage::Handle outputClearButton = nullptr;
+	cxx::WindowMessage::Handle outputScrollLockButton = nullptr;
+	cxx::WindowMessage::Handle outputMoreActionsButton = nullptr;
+	cxx::WindowMessage::Handle outputFindEdit = nullptr;
+	cxx::WindowMessage::Handle outputFindCount = nullptr;
+	cxx::WindowMessage::Handle maximizeButton = nullptr;
+	cxx::WindowMessage::Handle closeButton = nullptr;
 	//! Msftedit.dll provides the Output text surface (plain-text Rich Edit).
 	//! A null module means the OS component could not be loaded; the plain EDIT
 	//! fallback then keeps text/copy/scroll working but loses caret tracking
@@ -355,8 +411,8 @@ struct CBottomPanelTool::Impl {
 	std::string activeContainerId{ containerIds::Terminal };
 	std::optional<std::string> attachedContainerId;
 	ProblemActivationCallback problemActivation;
-	OutputChannelSelectionCallback outputChannelSelection;
-	ContainerSelectionCallback containerSelection;
+	std::shared_ptr<const OutputChannelSelectionCallback> outputChannelSelection;
+	std::shared_ptr<const ContainerSelectionCallback> containerSelection;
 	win32::ProblemsPanelSnapshot problems;
 	win32::ProblemsViewTree problemsView;
 	win32::ProblemsViewFilterState problemsFilter;
@@ -379,7 +435,7 @@ struct CBottomPanelTool::Impl {
 	//! appends and the logical-line math the smart-scroll rule needs.
 	std::wstring outputDisplayText;
 	std::wstring outputFilterText;
-	OutputViewCommandCallback outputViewCommand;
+	std::shared_ptr<const OutputViewCommandCallback> outputViewCommand;
 	bool outputScrollLock = false;
 	bool outputSmartScroll = true;
 	bool outputFindVisible = false;
@@ -392,10 +448,34 @@ struct CBottomPanelTool::Impl {
 	bool outputTextUpdating = false;
 	CBottomPanelTool::PanelActions panelActions;
 	bool closed = false;
+	bool projecting = false;
+	bool closePending = false;
+	bool requestingContainer = false;
+	bool requestingChannel = false;
 
-	void ApplyFont(HWND control) const
+	// Page callbacks may pump messages. Defer Close until attachment has a
+	// physical owner again, and never let a second page transition overtake it.
+	class PageTransition final {
+	public:
+		explicit PageTransition(Impl& panel) noexcept : m_panel(panel) { m_panel.projecting = true; }
+		PageTransition(const PageTransition&) = delete;
+		PageTransition& operator=(const PageTransition&) = delete;
+		~PageTransition()
+		{
+			m_panel.projecting = false;
+			if (m_panel.closePending) m_panel.Close();
+		}
+	private:
+		Impl& m_panel;
+	};
+
+	void Close();
+
+public:
+
+	void ApplyFont(cxx::WindowMessage::Handle control) const
 	{
-		if (control && font.Get()) ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font.Get()), FALSE);
+		if (control && font.Get()) cxx::WindowMessage::Send(control, WM_SETFONT, font.Get(), FALSE);
 	}
 
 	void DestroyBrushes() noexcept
@@ -409,22 +489,22 @@ struct CBottomPanelTool::Impl {
 	void RecreateBrushes()
 	{
 		DestroyBrushes();
-		panelBrush = ::CreateSolidBrush(palette.bottomPanel.ToColorRef());
-		raisedBrush = ::CreateSolidBrush(palette.raised.ToColorRef());
+		panelBrush = ::CreateSolidBrush(palette.Color(theme::ColorRole::BottomPanel).ToColorRef());
+		raisedBrush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Raised).ToColorRef());
 	}
 
 	void ApplyControlPalette()
 	{
 		if (problemsTree) {
-			TreeView_SetBkColor(problemsTree, palette.bottomPanel.ToColorRef());
-			TreeView_SetTextColor(problemsTree, palette.primaryText.ToColorRef());
+			TreeView_SetBkColor(problemsTree, palette.Color(theme::ColorRole::BottomPanel).ToColorRef());
+			TreeView_SetTextColor(problemsTree, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 			problemsScrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette,
-				palette.bottomPanel));
+				palette.Color(theme::ColorRole::BottomPanel)));
 			problemsScrollbar.SetDpi(dpi);
 			problemsScrollbar.Update();
 			::InvalidateRect(problemsTree, nullptr, FALSE);
 		}
-		for (const HWND control : { problemsFilterEdit, problemsFilterBadge, problemsFilterButton,
+		for (const cxx::WindowMessage::Handle control : { problemsFilterEdit, problemsFilterBadge, problemsFilterButton,
 			problemsCollapseAllButton, problemsEmptyMessage, problemsClearFilters,
 			outputFilterEdit, outputClearButton, outputScrollLockButton,
 			outputMoreActionsButton, outputFindEdit, outputFindCount }) {
@@ -435,7 +515,7 @@ struct CBottomPanelTool::Impl {
 			// makes the control paint COLOR_WINDOW and ignore lParam entirely.
 			// Passing 0 applies the panel role as a plain COLORREF, the same way
 			// SenpTextResourceView themes its own Rich Edit surface.
-			::SendMessageW(outputText, EM_SETBKGNDCOLOR, 0, palette.bottomPanel.ToColorRef());
+			cxx::WindowMessage::Send<void>(outputText, EM_SETBKGNDCOLOR, 0, palette.Color(theme::ColorRole::BottomPanel).ToColorRef());
 			// The Rich Edit surface keeps its own character colors; reapplying
 			// the current text re-renders them against the new palette.
 			outputTextUpdating = true;
@@ -462,14 +542,14 @@ struct CBottomPanelTool::Impl {
 		// The filter action follows its edit into the body on narrow panels.
 		if (id != kProblemsFilterButton || filterFrame.top < Scale(kPanelHeaderHeightDip, dpi)) {
 			FillHeaderRule(item.hDC, item.rcItem, item.rcItem.bottom - item.rcItem.top, dpi,
-				palette.border.ToColorRef());
+				palette.Color(theme::ColorRole::Border).ToColorRef());
 		}
 
 		if (action) {
 			const int centerX = (item.rcItem.left + item.rcItem.right) / 2;
 			const int centerY = (item.rcItem.top + item.rcItem.bottom) / 2;
 			const int half = Scale(5, dpi);
-			const COLORREF iconColor = palette.secondaryText.ToColorRef();
+			const COLORREF iconColor = palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 			const HPEN pen = ::CreatePen(PS_SOLID, std::max(1, Scale(1, dpi)), iconColor);
 			const HGDIOBJ previousPen = pen ? ::SelectObject(item.hDC, pen) : nullptr;
 			if (id == kPanelCloseButton) {
@@ -512,7 +592,7 @@ struct CBottomPanelTool::Impl {
 			}
 			viewcontainer::PaintViewPaneIcon(item.hDC,
 				{ centerX - side / 2, centerY - side / 2, centerX + (side + 1) / 2, centerY + (side + 1) / 2 },
-				glyph, disabled ? palette.disabledText.ToColorRef() : palette.secondaryText.ToColorRef());
+				glyph, disabled ? palette.Color(theme::ColorRole::DisabledText).ToColorRef() : palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 			return;
 		}
 
@@ -523,18 +603,18 @@ struct CBottomPanelTool::Impl {
 		::GetWindowTextW(item.hwndItem, fallback, static_cast<int>(std::size(fallback)));
 		const std::wstring label = fallback;
 		::SetBkMode(item.hDC, TRANSPARENT);
-		::SetTextColor(item.hDC, disabled ? palette.disabledText.ToColorRef()
-			: activeTab ? palette.primaryText.ToColorRef() : palette.secondaryText.ToColorRef());
+		::SetTextColor(item.hDC, disabled ? palette.Color(theme::ColorRole::DisabledText).ToColorRef()
+			: activeTab ? palette.Color(theme::ColorRole::PrimaryText).ToColorRef() : palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 		RECT text = item.rcItem;
 		text.left += Scale(12, dpi);
 		text.right -= Scale(8, dpi);
 		::DrawTextW(item.hDC, label.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 		// VS Code activityBadge = NumberBadge(errors + warnings + infos), absent at
 		// zero. The badge sits right after the "Problems" label.
-		if (id == kProblemsButton && problemsView.totalMarkers > 0) {
+		if (id == kProblemsButton && problemsView.TotalMarkers() > 0) {
 			SIZE labelSize{};
 			::GetTextExtentPoint32W(item.hDC, label.c_str(), -1, &labelSize);
-			const auto countText = std::to_wstring(problemsView.totalMarkers);
+			const auto countText = std::to_wstring(problemsView.TotalMarkers());
 			DrawCountBadge(item.hDC, text.left + std::min<int>(labelSize.cx, text.right - text.left)
 				+ Scale(6, dpi), item.rcItem.top, item.rcItem.bottom - item.rcItem.top,
 				countText, palette, font.Get());
@@ -544,7 +624,7 @@ struct CBottomPanelTool::Impl {
 			underline.left += Scale(8, dpi);
 			underline.right -= Scale(8, dpi);
 			underline.top = std::max(underline.top, underline.bottom - Scale(2, dpi));
-			const HBRUSH accentBrush = ::CreateSolidBrush(palette.accent.ToColorRef());
+			const HBRUSH accentBrush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Accent).ToColorRef());
 			if (accentBrush) {
 				::FillRect(item.hDC, &underline, accentBrush);
 				::DeleteObject(accentBrush);
@@ -565,7 +645,7 @@ struct CBottomPanelTool::Impl {
 		if (background) ::FillRect(item.hDC, &item.rcItem, background);
 		wchar_t label[256]{};
 		int itemIndex = item.itemID == static_cast<UINT>(-1)
-			? static_cast<int>(::SendMessageW(outputSelector, CB_GETCURSEL, 0, 0))
+			? static_cast<int>(cxx::WindowMessage::Send(outputSelector, CB_GETCURSEL, 0, 0))
 			: static_cast<int>(item.itemID);
 		// The Output/Log group separator row has no channel id; it paints as a
 		// rule, like upstream's separator entry in the channel dropdown.
@@ -574,7 +654,7 @@ struct CBottomPanelTool::Impl {
 			const int centerY = (item.rcItem.top + item.rcItem.bottom) / 2;
 			RECT rule{ item.rcItem.left + Scale(8, dpi), centerY,
 				item.rcItem.right - Scale(8, dpi), centerY + std::max(1, Scale(1, dpi)) };
-			const HBRUSH ruleBrush = ::CreateSolidBrush(palette.border.ToColorRef());
+			const HBRUSH ruleBrush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Border).ToColorRef());
 			if (ruleBrush) {
 				::FillRect(item.hDC, &rule, ruleBrush);
 				::DeleteObject(ruleBrush);
@@ -582,10 +662,10 @@ struct CBottomPanelTool::Impl {
 			return;
 		}
 		if (itemIndex >= 0) {
-			::SendMessageW(outputSelector, CB_GETLBTEXT, itemIndex, reinterpret_cast<LPARAM>(label));
+			cxx::WindowMessage::Send<void>(outputSelector, CB_GETLBTEXT, itemIndex, label);
 		}
 		::SetBkMode(item.hDC, TRANSPARENT);
-		::SetTextColor(item.hDC, palette.primaryText.ToColorRef());
+		::SetTextColor(item.hDC, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		RECT text = item.rcItem;
 		text.left += Scale(8, dpi);
 		text.right -= Scale(24, dpi);
@@ -628,7 +708,7 @@ struct CBottomPanelTool::Impl {
 
 	[[nodiscard]] bool PrepareAuxiliaryPage() noexcept
 	{
-		try {
+		return CallbackBoundary::Invoke([this] {
 			if (activeContainerId == containerIds::DebugConsole) {
 				return console && window && (console->GetHwnd() || console->Create(window));
 			}
@@ -636,9 +716,7 @@ struct CBottomPanelTool::Impl {
 				return HasPorts() && window && (portsTool->GetHwnd() || portsTool->Create(window));
 			}
 			return true;
-		} catch (const std::exception&) {
-			return false;
-		}
+		}, []() noexcept { return false; });
 	}
 
 	[[nodiscard]] bool OwnsSharedPage(const std::string_view containerId) const noexcept
@@ -647,102 +725,136 @@ struct CBottomPanelTool::Impl {
 			&& sharedPages->AttachedHost(containerId) == window;
 	}
 
-	[[nodiscard]] std::optional<viewcontainer::ViewContainerPageHost> SharedPageHost() const noexcept
+	[[nodiscard]] bool OwnsFinalState(const std::string_view id,
+		const std::optional<viewcontainer::ViewContainerPageState>& state) const noexcept
 	{
-		if (window == nullptr || !::IsWindow(window)) return std::nullopt;
-		try {
-			return viewcontainer::ViewContainerPageHost{
-				std::string(layout::ids::part::Panel),
-				layout::EViewContainerLocation::Panel,
-				reinterpret_cast<viewcontainer::ViewContainerNativeHandle>(window),
-			};
-		} catch (...) {
-			return std::nullopt;
-		}
+		if (!state) return OwnsSharedPage(id);
+		return window && state->IsAttachedTo(reinterpret_cast<viewcontainer::ViewContainerNativeHandle>(window));
 	}
 
-	[[nodiscard]] bool AttachSharedPage(const std::string_view containerId) noexcept
+	[[nodiscard]] bool TryLayoutChildren() noexcept
 	{
-		const auto host = SharedPageHost();
-		if (!host || !IsSharedPage(containerId)) return false;
-		const auto result = sharedPages->Attach(containerId, *host);
-		return result.Succeeded() && OwnsSharedPage(containerId);
+		return CallbackBoundary::Try([this] { LayoutChildren(); });
 	}
 
-	[[nodiscard]] bool DetachSharedPage(const std::string_view containerId) noexcept
+	bool ProjectSelection() noexcept
 	{
-		if (!OwnsSharedPage(containerId)) return true;
-		(void)sharedPages->Detach(containerId);
-		return !OwnsSharedPage(containerId);
-	}
-
-	bool ApplyActiveContainer(const std::string_view requestedContainerId)
-	{
-		if (closed) return false;
-		if (!SupportsContainer(requestedContainerId)) return false;
-		if (activeContainerId != requestedContainerId) activeContainerId = requestedContainerId;
 		const bool showTerminal = activeContainerId == containerIds::Terminal;
-		::SendMessageW(terminalButton, BM_SETSTATE, showTerminal, 0);
-		::SendMessageW(problemsButton, BM_SETSTATE,
+		cxx::WindowMessage::Send<void>(terminalButton, BM_SETSTATE, showTerminal, 0);
+		cxx::WindowMessage::Send<void>(problemsButton, BM_SETSTATE,
 			activeContainerId == containerIds::Problems, 0);
-		::SendMessageW(outputButton, BM_SETSTATE,
+		cxx::WindowMessage::Send<void>(outputButton, BM_SETSTATE,
 			activeContainerId == containerIds::Output, 0);
-		if (debugConsoleButton) ::SendMessageW(debugConsoleButton, BM_SETSTATE,
+		if (debugConsoleButton) cxx::WindowMessage::Send(debugConsoleButton, BM_SETSTATE,
 			activeContainerId == containerIds::DebugConsole, 0);
-		if (portsButton) ::SendMessageW(portsButton, BM_SETSTATE,
+		if (portsButton) cxx::WindowMessage::Send(portsButton, BM_SETSTATE,
 			activeContainerId == containerIds::Ports, 0);
-		LayoutChildren();
+		const bool projected = TryLayoutChildren();
 		if (window) ::InvalidateRect(window, nullptr, FALSE);
+		return projected && !closePending;
+	}
+
+	bool ApplyActiveContainer(const std::string_view requestedContainerId) noexcept
+	{
+		if (closed || projecting || !SupportsContainer(requestedContainerId)) return false;
+		const PageTransition transition(*this);
+		if (activeContainerId == requestedContainerId) return ProjectSelection();
+		std::string replacement;
+		if (!CallbackBoundary::Try([&] { replacement.assign(requestedContainerId); })) return false;
+		activeContainerId.swap(replacement);
+		if (ProjectSelection()) return true;
+		activeContainerId.swap(replacement);
+		if (!closePending) (void)ProjectSelection();
+		return false;
+	}
+
+	// Publish only a page that physically belongs to this host. A failed focus
+	// restoration can leave it attached, even though the transition failed.
+	[[nodiscard]] bool Mount(std::string& id, const viewcontainer::ViewContainerPageHost& host) noexcept
+	{
+		bool applied = true;
+		if (IsSharedPage(id)) {
+			if (!window || !::IsWindow(window)) return false;
+			const auto result = sharedPages->Attach(id, host);
+			if (!OwnsFinalState(id, result.FinalState())) return false;
+			applied = result.Succeeded();
+		} else if (!SupportsContainer(id)) {
+			return false;
+		}
+		attachedContainerId.emplace(std::move(id));
+		return applied;
+	}
+
+	[[nodiscard]] bool Unmount() noexcept
+	{
+		if (!attachedContainerId) return true;
+		if (IsSharedPage(*attachedContainerId) && !OwnsSharedPage(*attachedContainerId)) {
+			// A different Part has already taken this page. Do not deactivate it.
+			attachedContainerId.reset();
+			return true;
+		}
+		DeactivatePage(*attachedContainerId);
+		if (OwnsSharedPage(*attachedContainerId)) {
+			const auto result = sharedPages->Detach(*attachedContainerId);
+			if (OwnsFinalState(*attachedContainerId, result.FinalState())) return false;
+			attachedContainerId.reset();
+			return result.Succeeded();
+		}
+		attachedContainerId.reset();
 		return true;
 	}
 
 	EBottomPanelPageAttachStatus AttachActivePage() noexcept
 	{
-		if (closed) return EBottomPanelPageAttachStatus::Closed;
-		if (IsActivePageAttached()) return EBottomPanelPageAttachStatus::AlreadyAttached;
-		if (!PrepareAuxiliaryPage()) return EBottomPanelPageAttachStatus::Failed;
+		using Status = EBottomPanelPageAttachStatus;
+		if (closed || closePending) return Status::Closed;
+		if (projecting) return Status::Failed;
+		const PageTransition transition(*this);
+		if (IsActivePageAttached()) return Status::AlreadyAttached;
+
+		// Allocate both ids and the rollback host before native work. No string
+		// copy is needed after the pool has moved a retained window.
+		std::string desired;
 		std::optional<std::string> previous;
-		try {
+		std::optional<viewcontainer::ViewContainerPageHost> host;
+		if (!CallbackBoundary::Try([&] {
+			desired = activeContainerId;
 			previous = attachedContainerId;
-		} catch (...) {
-			return EBottomPanelPageAttachStatus::Failed;
+			host.emplace(std::string(layout::ids::part::Panel), layout::EViewContainerLocation::Panel,
+				reinterpret_cast<viewcontainer::ViewContainerNativeHandle>(window));
+		})) return Status::Failed;
+		if (!PrepareAuxiliaryPage()) return Status::Failed;
+		if (closePending) return Status::Closed;
+		if (previous && IsSharedPage(*previous) && !OwnsSharedPage(*previous)) previous.reset();
+		if (!Unmount()) {
+			(void)TryLayoutChildren();
+			return Status::Failed;
 		}
-		if (previous) {
-			DeactivatePage(*previous);
-			if (IsSharedPage(*previous) && !DetachSharedPage(*previous)) {
-				return EBottomPanelPageAttachStatus::Failed;
-			}
-			attachedContainerId.reset();
+		if (closePending) return Status::Closed;
+		if (Mount(desired, *host) && TryLayoutChildren()) {
+			return closePending ? Status::Closed : Status::Attached;
 		}
-		if (IsSharedPage(activeContainerId) && !AttachSharedPage(activeContainerId)) {
-			if (previous) {
-				const bool restored = !IsSharedPage(*previous) || AttachSharedPage(*previous);
-				if (restored) attachedContainerId = std::move(*previous);
-			}
-			LayoutChildren();
-			return EBottomPanelPageAttachStatus::Failed;
-		}
-		try {
-			attachedContainerId = activeContainerId;
-		} catch (...) {
-			if (IsSharedPage(activeContainerId)) (void)DetachSharedPage(activeContainerId);
-			return EBottomPanelPageAttachStatus::Failed;
-		}
-		LayoutChildren();
-		return EBottomPanelPageAttachStatus::Attached;
+
+		if (closePending) return Status::Closed;
+		// A failed layout is a failed attachment. If cleanup cannot detach the
+		// destination, keep its id and never add a second page beside it.
+		(void)Unmount();
+		if (!attachedContainerId && previous && !closePending) (void)Mount(*previous, *host);
+		if (!closePending) (void)TryLayoutChildren();
+		return closePending ? Status::Closed : Status::Failed;
 	}
 
 	EBottomPanelPageDetachStatus DetachActivePage() noexcept
 	{
-		if (closed) return EBottomPanelPageDetachStatus::Closed;
-		if (!attachedContainerId) return EBottomPanelPageDetachStatus::AlreadyDetached;
-		DeactivatePage(*attachedContainerId);
-		if (IsSharedPage(*attachedContainerId) && !DetachSharedPage(*attachedContainerId)) {
-			return EBottomPanelPageDetachStatus::Failed;
-		}
-		attachedContainerId.reset();
-		LayoutChildren();
-		return EBottomPanelPageDetachStatus::Detached;
+		using Status = EBottomPanelPageDetachStatus;
+		if (closed || closePending) return Status::Closed;
+		if (projecting) return Status::Failed;
+		if (!attachedContainerId) return Status::AlreadyDetached;
+		const PageTransition transition(*this);
+		const bool detached = Unmount();
+		const bool projected = !closePending && TryLayoutChildren();
+		if (closePending) return Status::Closed;
+		return detached && projected ? Status::Detached : Status::Failed;
 	}
 
 	[[nodiscard]] OutputViewTitleMetrics OutputTitleMetrics() const noexcept
@@ -770,39 +882,24 @@ struct CBottomPanelTool::Impl {
 		const int actionWidth = Scale(30, dpi);
 		::SetWindowPos(window, nullptr, bounds.left, bounds.top, width, height,
 			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS);
-		struct Placement {
-			HWND child{};
-			int left{};
-			int top{};
-			int width{};
-			int height{};
-			bool visible = true;
-		};
-		std::array<Placement, 28> placements{};
-		std::size_t placementCount = 0;
-		const auto place = [&placements, &placementCount](HWND child, int left, int top, int childWidth,
-			int childHeight, bool visible = true) {
-			if (child == nullptr || placementCount >= placements.size()) return;
-			placements[placementCount++] = {
-				child, left, top, std::max(0, childWidth), std::max(0, childHeight), visible };
-		};
+		PanelPlacementBatch placements;
 
 		filterFrame = findFrame = {};
-		const auto placeInput = [&](HWND edit, int left, int top, int w, int h) {
+		const auto placeInput = [&](cxx::WindowMessage::Handle edit, int left, int top, int w, int h) {
 			auto& frame = edit == outputFindEdit ? findFrame : filterFrame;
 			frame = { left, top, left + w, top + h };
 			const auto line = controls::CenterSingleLineEditor(frame, inputLineHeight, Scale(5, dpi), Scale(16, dpi));
-			place(edit, line.left, line.top, line.right - line.left, line.bottom - line.top);
+			placements.Add(edit, line.left, line.top, line.right - line.left, line.bottom - line.top);
 		};
 		int commonActionLeft = width;
-		const auto placeAction = [&](HWND button, bool visible) {
+		const auto placeAction = [&](cxx::WindowMessage::Handle button, bool visible) {
 			if (!button) return;
 			if (visible) {
 				commonActionLeft = std::max(0, commonActionLeft - actionWidth);
-				place(button, commonActionLeft, 0,
+				placements.Add(button, commonActionLeft, 0,
 					std::min(actionWidth, std::max(0, width - commonActionLeft)), headerHeight, true);
 			} else {
-				place(button, 0, 0, 0, 0, false);
+				placements.Add(button, 0, 0, 0, 0, false);
 			}
 		};
 		placeAction(closeButton, static_cast<bool>(panelActions.closePanel));
@@ -832,7 +929,7 @@ struct CBottomPanelTool::Impl {
 			&& height - headerHeight > Scale(kProblemsFilterHeightDipThreshold, dpi));
 		const auto metrics = OutputTitleMetrics();
 		const int viewActionWidth = Scale(28, dpi);
-		const int filterBadgeWidth = problemsView.visibleMarkers != problemsView.totalMarkers
+		const int filterBadgeWidth = problemsView.VisibleMarkers() != problemsView.TotalMarkers()
 			? Scale(110, dpi) : 0;
 		const int problemsExtras = viewActionWidth * 2 + filterBadgeWidth + Scale(8, dpi);
 		const bool problemsFilterInHeader = preferHeader && room >= problemsExtras + metrics.filterMinimumWidth;
@@ -861,14 +958,14 @@ struct CBottomPanelTool::Impl {
 		int tabLeft = 0;
 		for (std::size_t index = 0; index < tabButtons.size(); ++index) {
 			if (!desiredTabWidthsDip[index]) {
-				place(tabButtons[index], 0, 0, 0, 0, false);
+				placements.Add(tabButtons[index], 0, 0, 0, 0, false);
 				continue;
 			}
 			const int desired = Scale(desiredTabWidthsDip[index], dpi);
 			const int tabWidth = toolbarLeft >= desiredTabWidthTotal
 				? desired
 				: remainingTabs > 0 ? remainingWidth / remainingTabs : 0;
-			place(tabButtons[index], tabLeft, 0, std::max(0, tabWidth), headerHeight);
+			placements.Add(tabButtons[index], tabLeft, 0, std::max(0, tabWidth), headerHeight);
 			tabLeft += tabWidth;
 			remainingWidth = std::max(0, remainingWidth - tabWidth);
 			--remainingTabs;
@@ -879,7 +976,7 @@ struct CBottomPanelTool::Impl {
 		const bool showConsole = IsActivePageAttached() && activeContainerId == containerIds::DebugConsole;
 		const bool showPorts = IsActivePageAttached() && activeContainerId == containerIds::Ports;
 		if (console && !showConsole) console->SetVisible(false);
-		if (portsTool && !showPorts) place(portsTool->GetHwnd(), 0, vertical.contentTop, width, vertical.contentHeight, false);
+		if (portsTool && !showPorts) placements.Add(portsTool->GetHwnd(), 0, vertical.contentTop, width, vertical.contentHeight, false);
 		if (sharedPages && sharedPages->IsUsable()) {
 			for (const auto& containerId : sharedPages->PageIds()) {
 				if (sharedPages->AttachedHost(containerId) != window) continue;
@@ -893,50 +990,50 @@ struct CBottomPanelTool::Impl {
 		const int treeTop = vertical.contentTop + (problemsFilterInHeader ? 0 : bodyFilterHeight);
 		const int treeHeight = vertical.contentTop + vertical.contentHeight - treeTop;
 		const bool problemsEmpty = problemsActive
-			&& problemsView.emptyState != win32::EProblemsViewEmptyState::None;
+			&& problemsView.EmptyState() != win32::EProblemsViewEmptyState::None;
 		if (problemsActive) {
 			const int collapseLeft = std::max(toolbarLeft, commonActionLeft - viewActionWidth);
-			place(problemsCollapseAllButton, collapseLeft, 0, commonActionLeft - collapseLeft, headerHeight);
+			placements.Add(problemsCollapseAllButton, collapseLeft, 0, commonActionLeft - collapseLeft, headerHeight);
 			const int rowTop = problemsFilterInHeader ? 0 : vertical.contentTop;
 			const int rowHeight = problemsFilterInHeader ? headerHeight : bodyFilterHeight;
 			const int left = problemsFilterInHeader ? toolbarLeft + Scale(4, dpi) : Scale(8, dpi);
 			const int right = problemsFilterInHeader ? collapseLeft : width;
 			const int buttonLeft = std::max(0, right - viewActionWidth);
-			place(problemsFilterButton, buttonLeft, rowTop, right - buttonLeft, rowHeight);
+			placements.Add(problemsFilterButton, buttonLeft, rowTop, right - buttonLeft, rowHeight);
 			const int badgeRight = std::max(0, buttonLeft - (problemsFilterInHeader ? 0 : Scale(4, dpi)));
 			const int badgeWidth = std::min(filterBadgeWidth, std::max(0, badgeRight - left - metrics.filterMinimumWidth));
-			place(problemsFilterBadge, badgeRight - badgeWidth, rowTop, badgeWidth, rowHeight, badgeWidth > 0);
+			placements.Add(problemsFilterBadge, badgeRight - badgeWidth, rowTop, badgeWidth, rowHeight, badgeWidth > 0);
 			const int editHeight = std::min(Scale(24, dpi), rowHeight);
 			const int padding = problemsFilterInHeader ? Scale(4, dpi) : 0;
 			placeInput(problemsFilterEdit, left, rowTop + (rowHeight - editHeight) / 2,
 				std::max(0, badgeRight - badgeWidth - padding - left), editHeight);
 		} else {
-			place(problemsCollapseAllButton, 0, 0, 0, 0, false);
-			place(problemsFilterEdit, 0, 0, 0, 0, false);
-			place(problemsFilterBadge, 0, 0, 0, 0, false);
-			place(problemsFilterButton, 0, 0, 0, 0, false);
+			placements.Add(problemsCollapseAllButton, 0, 0, 0, 0, false);
+			placements.Add(problemsFilterEdit, 0, 0, 0, 0, false);
+			placements.Add(problemsFilterBadge, 0, 0, 0, 0, false);
+			placements.Add(problemsFilterButton, 0, 0, 0, 0, false);
 		}
-		place(problemsTree, 0, treeTop, width, treeHeight, problemsActive && !problemsEmpty);
+		placements.Add(problemsTree, 0, treeTop, width, treeHeight, problemsActive && !problemsEmpty);
 		if (problemsActive) {
 			// Empty-state message centered in the content region, with the
 			// "Clear Filters" action under the filtered-variant text.
 			const int messageHeight = Scale(24, dpi);
 			const int centerY = treeTop + treeHeight / 2;
-			place(problemsEmptyMessage, 0, std::max(treeTop, centerY - messageHeight), width, messageHeight, problemsEmpty);
-			place(problemsClearFilters,
+			placements.Add(problemsEmptyMessage, 0, std::max(treeTop, centerY - messageHeight), width, messageHeight, problemsEmpty);
+			placements.Add(problemsClearFilters,
 				std::max(0, width / 2 - Scale(60, dpi)), centerY + Scale(4, dpi), Scale(120, dpi),
-				Scale(26, dpi), problemsEmpty && problemsView.emptyState == win32::EProblemsViewEmptyState::Filtered);
+				Scale(26, dpi), problemsEmpty && problemsView.EmptyState() == win32::EProblemsViewEmptyState::Filtered);
 		} else {
-			place(problemsEmptyMessage, 0, 0, 0, 0, false);
-			place(problemsClearFilters, 0, 0, 0, 0, false);
+			placements.Add(problemsEmptyMessage, 0, 0, 0, 0, false);
+			placements.Add(problemsClearFilters, 0, 0, 0, 0, false);
 		}
 		// Output title order: filter (when it fits), selector, then actions.
 		const auto title = CalculateOutputViewTitleLayout(toolbarLeft, commonActionLeft, metrics, outputFilterInHeader);
 		if (outputActivePage && toolbarWidth > 0 && headerHeight > 0) {
 			int actionRight = commonActionLeft;
-			const auto placeViewAction = [&](HWND button) {
+			const auto placeViewAction = [&](cxx::WindowMessage::Handle button) {
 				const int left = std::max(toolbarLeft, actionRight - metrics.actionWidth);
-				place(button, left, 0, actionRight - left, headerHeight, actionRight > left);
+				placements.Add(button, left, 0, actionRight - left, headerHeight, actionRight > left);
 				actionRight = left;
 			};
 			placeViewAction(outputMoreActionsButton);
@@ -947,14 +1044,14 @@ struct CBottomPanelTool::Impl {
 			const int selectorEditHeight = selector.bottom - selector.top;
 			// A dropdown combo's window height bounds its dropped list, not the
 			// edit field; the field top-aligns inside the rect.
-			place(outputSelector, title.selectorLeft,
+			placements.Add(outputSelector, title.selectorLeft,
 				std::max(0, (headerHeight - selectorEditHeight) / 2), title.selectorWidth,
 				std::max(selectorEditHeight, Scale(240, dpi)), title.selectorWidth > 0);
 		} else {
-			place(outputSelector, 0, 0, 0, 0, false);
-			place(outputClearButton, 0, 0, 0, 0, false);
-			place(outputScrollLockButton, 0, 0, 0, 0, false);
-			place(outputMoreActionsButton, 0, 0, 0, 0, false);
+			placements.Add(outputSelector, 0, 0, 0, 0, false);
+			placements.Add(outputClearButton, 0, 0, 0, 0, false);
+			placements.Add(outputScrollLockButton, 0, 0, 0, 0, false);
+			placements.Add(outputMoreActionsButton, 0, 0, 0, 0, false);
 		}
 		// Body rows beneath the header: the filter widget when it dropped out
 		// of the title, then the find widget while it is open.
@@ -970,7 +1067,7 @@ struct CBottomPanelTool::Impl {
 				std::max(0, width - Scale(16, dpi)), editHeight);
 			outputBodyTop += bodyFilterHeight;
 		} else {
-			place(outputFilterEdit, 0, 0, 0, 0, false);
+			placements.Add(outputFilterEdit, 0, 0, 0, 0, false);
 		}
 		if (outputActivePage && outputFindVisible
 			&& vertical.outputSelectorHeight - (outputBodyTop - vertical.contentTop) > 0) {
@@ -981,50 +1078,23 @@ struct CBottomPanelTool::Impl {
 			const int countWidth = Scale(96, dpi);
 			placeInput(outputFindEdit, Scale(8, dpi), editTop,
 				std::max(0, width - countWidth - Scale(20, dpi)), editHeight);
-			place(outputFindCount, std::max(0, width - countWidth - Scale(8, dpi)),
+			placements.Add(outputFindCount, std::max(0, width - countWidth - Scale(8, dpi)),
 				outputBodyTop, countWidth, rowHeight, true);
 			outputBodyTop += rowHeight;
 		} else {
-			place(outputFindEdit, 0, 0, 0, 0, false);
-			place(outputFindCount, 0, 0, 0, 0, false);
+			placements.Add(outputFindEdit, 0, 0, 0, 0, false);
+			placements.Add(outputFindCount, 0, 0, 0, 0, false);
 		}
-		place(outputText, 0, outputBodyTop, width,
+		placements.Add(outputText, 0, outputBodyTop, width,
 			std::max(0, vertical.contentTop + vertical.contentHeight - outputBodyTop),
 			outputActivePage);
 		// CTerminalTool::Layout uses SWP_SHOWWINDOW for its own root. Keep an
 		// inactive terminal hidden in this transaction and only invoke that layout
 		// after the chrome transaction when Terminal is the committed tab.
 		if (!IsActivePageAttached() || activeContainerId != containerIds::Terminal) {
-			place(terminal->GetHwnd(), 0, vertical.contentTop, width, vertical.contentHeight, false);
+			placements.Add(terminal->GetHwnd(), 0, vertical.contentTop, width, vertical.contentHeight, false);
 		}
-		const UINT positionFlags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS;
-		HDWP positions = ::BeginDeferWindowPos(static_cast<int>(placementCount));
-		bool committed = false;
-		if (positions != nullptr) {
-			bool buildSucceeded = true;
-			for (std::size_t index = 0; index < placementCount; ++index) {
-				const auto& item = placements[index];
-				const UINT visibility = item.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-				positions = ::DeferWindowPos(positions, item.child, nullptr, item.left, item.top,
-					item.width, item.height, positionFlags | visibility);
-				if (positions == nullptr) {
-					buildSucceeded = false;
-					break;
-				}
-			}
-			if (buildSucceeded) committed = ::EndDeferWindowPos(positions) != FALSE;
-		}
-		if (!committed) {
-			// A failed HDWP is not a partially committed layout. Reapply every
-			// final geometry/visibility with redraw suppressed, then publish one
-			// invalidation below. This keeps the fallback out of the paint path.
-			for (std::size_t index = 0; index < placementCount; ++index) {
-				const auto& item = placements[index];
-				const UINT visibility = item.visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
-				::SetWindowPos(item.child, nullptr, item.left, item.top, item.width, item.height,
-					positionFlags | visibility);
-			}
-		}
+		placements.Apply();
 		if (IsActivePageAttached() && activeContainerId == containerIds::Terminal) {
 			terminal->Layout(content, dpi);
 		} else if (showConsole) {
@@ -1058,10 +1128,10 @@ struct CBottomPanelTool::Impl {
 		if (index >= problemsRows.size()) return nullptr;
 		const auto& row = problemsRows[index];
 		if (row.kind != ProblemsRowKind::Marker) return nullptr;
-		if (row.resource >= problemsView.resources.size()) return nullptr;
-		const auto& markers = problemsView.resources[row.resource].markers;
+		if (row.resource >= problemsView.Resources().size()) return nullptr;
+		const auto& markers = problemsView.Resources()[row.resource].Markers();
 		if (row.marker >= markers.size()) return nullptr;
-		return &markers[row.marker].entry;
+		return &markers[row.marker].Entry();
 	}
 
 	void ActivateSelectedProblem()
@@ -1082,16 +1152,17 @@ struct CBottomPanelTool::Impl {
 		const auto index = static_cast<std::size_t>(query.lParam);
 		if (index >= problemsRows.size()) return;
 		const auto& row = problemsRows[index];
-		if (row.resource >= problemsView.resources.size()) return;
-		const auto& resource = problemsView.resources[row.resource];
+		if (row.resource >= problemsView.Resources().size()) return;
+		const auto& resource = problemsView.Resources()[row.resource];
 		if (row.kind == ProblemsRowKind::Resource) {
-			for (const auto& marker : resource.markers) entries.push_back(&marker.entry);
-		} else if (row.kind == ProblemsRowKind::Marker && row.marker < resource.markers.size()) {
-			entries.push_back(&resource.markers[row.marker].entry);
-		} else if (row.kind == ProblemsRowKind::RelatedInformation && row.marker < resource.markers.size()) {
-			const auto& related = resource.markers[row.marker].entry.relatedInformation;
+			std::ranges::transform(resource.Markers(), std::back_inserter(entries),
+				[](const auto& marker) { return &marker.Entry(); });
+		} else if (row.kind == ProblemsRowKind::Marker && row.marker < resource.Markers().size()) {
+			entries.push_back(&resource.Markers()[row.marker].Entry());
+		} else if (row.kind == ProblemsRowKind::RelatedInformation && row.marker < resource.Markers().size()) {
+			const auto& related = resource.Markers()[row.marker].Entry().RelatedInformation();
 			if (row.related < related.size()) {
-				const auto text = related[row.related].message;
+				const auto text = related[row.related].Message();
 				SetClipboardText(text);
 			}
 			return;
@@ -1101,7 +1172,7 @@ struct CBottomPanelTool::Impl {
 		if (messageOnly) {
 			for (std::size_t index2 = 0; index2 < entries.size(); ++index2) {
 				if (index2) text += L'\n';
-				text += entries[index2]->message;
+				text += entries[index2]->Message();
 			}
 		} else {
 			text = win32::BuildProblemsViewCopyText(entries);
@@ -1157,11 +1228,11 @@ struct CBottomPanelTool::Impl {
 			itemInfo.fState = checked ? MFS_CHECKED : 0;
 			::InsertMenuItemW(menu, static_cast<UINT>(-1), TRUE, &itemInfo);
 		};
-		checkItem(1, STR_WORKBENCH_PANEL_PROBLEMS_SHOW_ERRORS, problemsFilter.showErrors);
-		checkItem(2, STR_WORKBENCH_PANEL_PROBLEMS_SHOW_WARNINGS, problemsFilter.showWarnings);
-		checkItem(3, STR_WORKBENCH_PANEL_PROBLEMS_SHOW_INFOS, problemsFilter.showInfos);
+		checkItem(1, STR_WORKBENCH_PANEL_PROBLEMS_SHOW_ERRORS, problemsFilter.ShowErrors());
+		checkItem(2, STR_WORKBENCH_PANEL_PROBLEMS_SHOW_WARNINGS, problemsFilter.ShowWarnings());
+		checkItem(3, STR_WORKBENCH_PANEL_PROBLEMS_SHOW_INFOS, problemsFilter.ShowInfos());
 		::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-		checkItem(4, STR_WORKBENCH_PANEL_PROBLEMS_ACTIVE_FILE_ONLY, problemsFilter.activeFileOnly);
+		checkItem(4, STR_WORKBENCH_PANEL_PROBLEMS_ACTIVE_FILE_ONLY, problemsFilter.ActiveFileOnly());
 		RECT buttonRect{};
 		::GetWindowRect(problemsFilterButton, &buttonRect);
 		const UINT flags = TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON;
@@ -1170,10 +1241,10 @@ struct CBottomPanelTool::Impl {
 		::DestroyMenu(menu);
 		bool changed = true;
 		switch (selected) {
-		case 1: problemsFilter.showErrors = !problemsFilter.showErrors; break;
-		case 2: problemsFilter.showWarnings = !problemsFilter.showWarnings; break;
-		case 3: problemsFilter.showInfos = !problemsFilter.showInfos; break;
-		case 4: problemsFilter.activeFileOnly = !problemsFilter.activeFileOnly; break;
+		case 1: problemsFilter.Flip(win32::ProblemsViewFilterState::Toggle::Errors); break;
+		case 2: problemsFilter.Flip(win32::ProblemsViewFilterState::Toggle::Warnings); break;
+		case 3: problemsFilter.Flip(win32::ProblemsViewFilterState::Toggle::Infos); break;
+		case 4: problemsFilter.Flip(win32::ProblemsViewFilterState::Toggle::ActiveFile); break;
 		default: changed = false; break;
 		}
 		if (changed) RebuildProblemsView();
@@ -1181,11 +1252,7 @@ struct CBottomPanelTool::Impl {
 
 	void ClearProblemsFilters()
 	{
-		problemsFilter.text.clear();
-		problemsFilter.showErrors = true;
-		problemsFilter.showWarnings = true;
-		problemsFilter.showInfos = true;
-		problemsFilter.activeFileOnly = false;
+		problemsFilter.Clear();
 		if (problemsFilterEdit) {
 			problemsFilterUpdating = true;
 			::SetWindowTextW(problemsFilterEdit, L"");
@@ -1199,8 +1266,8 @@ struct CBottomPanelTool::Impl {
 	//! More Filters toggles keep their state, matching upstream's command.
 	void ClearProblemsFilterText()
 	{
-		if (problemsFilter.text.empty()) return;
-		problemsFilter.text.clear();
+		if (problemsFilter.Text().empty()) return;
+		problemsFilter.SetText({});
 		if (problemsFilterEdit) {
 			problemsFilterUpdating = true;
 			::SetWindowTextW(problemsFilterEdit, L"");
@@ -1219,13 +1286,13 @@ struct CBottomPanelTool::Impl {
 		insert.hParent = parent;
 		insert.hInsertAfter = TVI_LAST;
 		insert.item.mask = TVIF_PARAM;
-		insert.item.lParam = static_cast<LPARAM>(rowIndex);
+		insert.item.lParam = cxx::WindowMessage::ToLong(rowIndex);
 		const HTREEITEM item = TreeView_InsertItem(problemsTree, &insert);
 		problemsRows.back().item = item;
 		if (item && heightLines > 1) {
 			// TVS_NONEVENHEIGHT: a per-item height is a multiple of the base row.
-			::SendMessageW(problemsTree, TVM_SETITEMHEIGHT, heightLines,
-				reinterpret_cast<LPARAM>(item));
+			cxx::WindowMessage::Send<void>(problemsTree, TVM_SETITEMHEIGHT, heightLines,
+				item);
 		}
 		return item;
 	}
@@ -1234,20 +1301,20 @@ struct CBottomPanelTool::Impl {
 	{
 		problemsView = win32::ProjectProblemsViewTree(problems, problemsFilter, problemsActiveResource);
 		if (problemsTree) {
-			::SendMessageW(problemsTree, WM_SETREDRAW, FALSE, 0);
+			cxx::WindowMessage::Send<void>(problemsTree, WM_SETREDRAW, FALSE, 0);
 			TreeView_DeleteAllItems(problemsTree);
 			problemsRows.clear();
-			for (std::size_t r = 0; r < problemsView.resources.size(); ++r) {
-				const auto& resource = problemsView.resources[r];
+			for (std::size_t r = 0; r < problemsView.Resources().size(); ++r) {
+				const auto& resource = problemsView.Resources()[r];
 				const HTREEITEM resourceItem = InsertProblemsRow(TVI_ROOT, r, 0, 0,
 					ProblemsRowKind::Resource, 1);
-				for (std::size_t m = 0; m < resource.markers.size(); ++m) {
-					const auto& marker = resource.markers[m];
+				for (std::size_t m = 0; m < resource.Markers().size(); ++m) {
+					const auto& marker = resource.Markers()[m];
 					const HTREEITEM markerItem = InsertProblemsRow(resourceItem, r, m, 0,
 						ProblemsRowKind::Marker,
 						problemsMultiline
-							? static_cast<int>(std::max<std::size_t>(1, marker.lines.size())) : 1);
-					for (std::size_t n = 0; n < marker.entry.relatedInformation.size(); ++n) {
+							? static_cast<int>(std::max<std::size_t>(1, marker.Lines().size())) : 1);
+					for (std::size_t n = 0; n < marker.Entry().RelatedInformation().size(); ++n) {
 						InsertProblemsRow(markerItem, r, m, n,
 							ProblemsRowKind::RelatedInformation, 1);
 					}
@@ -1255,7 +1322,7 @@ struct CBottomPanelTool::Impl {
 				}
 				TreeView_Expand(problemsTree, resourceItem, TVE_EXPAND);
 			}
-			::SendMessageW(problemsTree, WM_SETREDRAW, TRUE, 0);
+			cxx::WindowMessage::Send<void>(problemsTree, WM_SETREDRAW, TRUE, 0);
 			problemsScrollbar.Update();
 			::InvalidateRect(problemsTree, nullptr, FALSE);
 		}
@@ -1267,16 +1334,16 @@ struct CBottomPanelTool::Impl {
 			// Upstream's filtered-count badge: "Showing {0} of {1}", hidden while
 			// the filter changes nothing (the widget's badge only appears when
 			// filtered != total).
-			const std::wstring badge = problemsView.visibleMarkers != problemsView.totalMarkers
+			const std::wstring badge = problemsView.VisibleMarkers() != problemsView.TotalMarkers()
 				? FormatProblemsMessage(LS(STR_WORKBENCH_PANEL_PROBLEMS_FILTER_BADGE),
-					std::to_wstring(problemsView.visibleMarkers),
-					std::to_wstring(problemsView.totalMarkers))
+					std::to_wstring(problemsView.VisibleMarkers()),
+					std::to_wstring(problemsView.TotalMarkers()))
 				: std::wstring{};
 			::SetWindowTextW(problemsFilterBadge, badge.c_str());
 		}
 		if (problemsEmptyMessage) {
 			UINT textId = 0;
-			switch (problemsView.emptyState) {
+			switch (problemsView.EmptyState()) {
 			case win32::EProblemsViewEmptyState::Workspace:
 				textId = STR_WORKBENCH_PANEL_PROBLEMS_EMPTY_WORKSPACE; break;
 			case win32::EProblemsViewEmptyState::ActiveFile:
@@ -1304,25 +1371,42 @@ struct CBottomPanelTool::Impl {
 		if (item != nullptr) (void)TreeView_SelectSetFirstVisible(problemsTree, item);
 	}
 
+	[[nodiscard]] TOOLINFOW TooltipInfo(cxx::WindowMessage::Handle control) const noexcept
+	{
+		TOOLINFOW tool{};
+		tool.cbSize = sizeof(tool);
+		tool.uFlags = TTF_IDISHWND;
+		tool.hwnd = window;
+		tool.uId = reinterpret_cast<UINT_PTR>(control);
+		return tool;
+	}
+
+	void RegisterTooltip(cxx::WindowMessage::Handle control) const
+	{
+		if (!control || !problemsTooltip) return;
+		auto tool = TooltipInfo(control);
+		tool.uFlags |= TTF_SUBCLASS;
+		tool.lpszText = LPSTR_TEXTCALLBACKW;
+		cxx::WindowMessage::Send<void>(problemsTooltip, TTM_ADDTOOLW, 0, &tool);
+	}
+
+	void SetTooltip(cxx::WindowMessage::Handle control, std::wstring text) const
+	{
+		if (!control || !problemsTooltip) return;
+		auto tool = TooltipInfo(control);
+		tool.lpszText = text.data();
+		cxx::WindowMessage::Send<void>(problemsTooltip, TTM_UPDATETIPTEXTW, 0, &tool);
+	}
+
 	//! The Problems tab's `title` is upstream's `Total {0} Problems`; the two
 	//! view-title actions carry their command titles as tooltips.
 	void UpdateProblemsTooltips()
 	{
 		if (problemsTooltip == nullptr) return;
-		const auto setTip = [this](HWND control, std::wstring text) {
-			if (control == nullptr) return;
-			TOOLINFOW tool{};
-			tool.cbSize = sizeof(tool);
-			tool.uFlags = TTF_IDISHWND;
-			tool.hwnd = window;
-			tool.uId = reinterpret_cast<UINT_PTR>(control);
-			tool.lpszText = text.data();
-			::SendMessageW(problemsTooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
-		};
-		setTip(problemsButton, FormatProblemsMessage(LS(STR_WORKBENCH_PANEL_PROBLEMS_TAB_TOOLTIP),
-			std::to_wstring(problemsView.totalMarkers), {}));
-		setTip(problemsCollapseAllButton, LS(STR_WORKBENCH_PANEL_PROBLEMS_COLLAPSE_ALL));
-		setTip(problemsFilterButton, LS(STR_WORKBENCH_PANEL_PROBLEMS_MORE_FILTERS));
+		SetTooltip(problemsButton, FormatProblemsMessage(LS(STR_WORKBENCH_PANEL_PROBLEMS_TAB_TOOLTIP),
+			std::to_wstring(problemsView.TotalMarkers()), {}));
+		SetTooltip(problemsCollapseAllButton, LS(STR_WORKBENCH_PANEL_PROBLEMS_COLLAPSE_ALL));
+		SetTooltip(problemsFilterButton, LS(STR_WORKBENCH_PANEL_PROBLEMS_MORE_FILTERS));
 	}
 
 	//! `problems.action.open` / `problems.action.openToSide`. This fork has no
@@ -1349,12 +1433,12 @@ struct CBottomPanelTool::Impl {
 
 	void RevealProblemsForActiveDocument()
 	{
-		if (!problemsAutoReveal || problemsFilter.activeFileOnly || !problemsActiveResource
+		if (!problemsAutoReveal || problemsFilter.ActiveFileOnly() || !problemsActiveResource
 			|| !problemsTree) return;
 		for (const auto& row : problemsRows) {
 			if (row.kind != ProblemsRowKind::Resource) continue;
-			const auto& resource = problemsView.resources[row.resource];
-			if (resource.resourceUri == *problemsActiveResource) {
+			const auto& resource = problemsView.Resources()[row.resource];
+			if (resource.ResourceUri() == *problemsActiveResource) {
 				TreeView_Expand(problemsTree, row.item, TVE_EXPAND);
 				TreeView_EnsureVisible(problemsTree, row.item);
 				return;
@@ -1376,7 +1460,11 @@ struct CBottomPanelTool::Impl {
 			"workbench.actions.treeView.workbench.panel.markers.view.";
 		static constexpr std::string_view kMarkersTableView =
 			"workbench.actions.table.workbench.panel.markers.view.";
-		const auto toggle = [this](bool& flag) { flag = !flag; RebuildProblemsView(); return true; };
+		const auto toggle = [this](win32::ProblemsViewFilterState::Toggle flag) {
+			problemsFilter.Flip(flag);
+			RebuildProblemsView();
+			return true;
+		};
 		if (commandId == "problems.action.open") { OpenSelectedProblemsRow(); return true; }
 		// "Open to the Side" needs a split editor group, which does not exist here.
 		if (commandId == "problems.action.openToSide") return false;
@@ -1409,10 +1497,10 @@ struct CBottomPanelTool::Impl {
 		if (commandId == "problems.action.showQuickFixes") return false;
 		if (commandId.size() > kMarkersView.size() && commandId.starts_with(kMarkersView)) {
 			const std::string_view name = commandId.substr(kMarkersView.size());
-			if (name == "toggleErrors") return toggle(problemsFilter.showErrors);
-			if (name == "toggleWarnings") return toggle(problemsFilter.showWarnings);
-			if (name == "toggleInfos") return toggle(problemsFilter.showInfos);
-			if (name == "toggleActiveFile") return toggle(problemsFilter.activeFileOnly);
+			if (name == "toggleErrors") return toggle(win32::ProblemsViewFilterState::Toggle::Errors);
+			if (name == "toggleWarnings") return toggle(win32::ProblemsViewFilterState::Toggle::Warnings);
+			if (name == "toggleInfos") return toggle(win32::ProblemsViewFilterState::Toggle::Infos);
+			if (name == "toggleActiveFile") return toggle(win32::ProblemsViewFilterState::Toggle::ActiveFile);
 			// Hiding excluded files needs a files-exclude configuration store.
 			if (name == "toggleExcludedFiles") return false;
 		}
@@ -1442,8 +1530,8 @@ struct CBottomPanelTool::Impl {
 		const auto index = static_cast<std::size_t>(query.lParam);
 		if (index >= problemsRows.size()) return;
 		const auto& row = problemsRows[index];
-		if (row.resource >= problemsView.resources.size()) return;
-		const auto& resource = problemsView.resources[row.resource];
+		if (row.resource >= problemsView.Resources().size()) return;
+		const auto& resource = problemsView.Resources()[row.resource];
 
 		RECT line{};
 		if (!TreeView_GetItemRect(problemsTree, item, &line, FALSE)) return;
@@ -1456,18 +1544,18 @@ struct CBottomPanelTool::Impl {
 		const bool selected = (draw.nmcd.uItemState & CDIS_SELECTED) != 0;
 		const bool focused = ::GetFocus() == problemsTree;
 		const HBRUSH background = ::CreateSolidBrush(
-			(selected ? focused ? palette.listActiveSelectionBackground : palette.raised
-				: palette.bottomPanel).ToColorRef());
+			(selected ? focused ? palette.Color(theme::ColorRole::ListActiveSelectionBackground) : palette.Color(theme::ColorRole::Raised)
+				: palette.Color(theme::ColorRole::BottomPanel)).ToColorRef());
 		if (background) {
 			::FillRect(draw.nmcd.hdc, &line, background);
 			::DeleteObject(background);
 		}
 		const auto previousFont = ::SelectObject(draw.nmcd.hdc, font.Get());
 		::SetBkMode(draw.nmcd.hdc, TRANSPARENT);
-		const auto mainColor = selected && focused ? palette.listActiveSelectionForeground
-			: palette.primaryText;
-		const auto secondaryColor = selected && focused ? palette.listActiveSelectionForeground
-			: palette.descriptionText;
+		const auto mainColor = selected && focused ? palette.Color(theme::ColorRole::ListActiveSelectionForeground)
+			: palette.Color(theme::ColorRole::PrimaryText);
+		const auto secondaryColor = selected && focused ? palette.Color(theme::ColorRole::ListActiveSelectionForeground)
+			: palette.Color(theme::ColorRole::DescriptionText);
 		const int rowHeight = Scale(kProblemsRowHeightDip, dpi);
 		const int iconSide = Scale(16, dpi);
 		const int iconTop = line.top + std::max(0, (rowHeight - iconSide) / 2);
@@ -1487,7 +1575,7 @@ struct CBottomPanelTool::Impl {
 			if (icons::CSetiFont::Instance().IsAvailable()) {
 				// The bundled `vs-seti` theme is VS Code's default file icon theme;
 				// its `light` section applies to ColorThemeKind.Light alone.
-				const auto icon = icons::seti::ResolveSetiFileIcon(resource.name, false,
+				const auto icon = icons::seti::ResolveSetiFileIcon(resource.Name(), false,
 					theme::CThemeService::IsActiveColorThemeLightKind()
 						? icons::seti::EIconVariant::Light : icons::seti::EIconVariant::Dark);
 				if (icon) {
@@ -1500,42 +1588,42 @@ struct CBottomPanelTool::Impl {
 				// seti.ttf could not be registered: fall back to the first-party
 				// Codicon association table rather than paint unrelated glyphs.
 				viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, iconBox,
-					explorer::ResolveExplorerFileIconCodicon(resource.name, false, expanded, false),
+					explorer::ResolveExplorerFileIconCodicon(resource.Name(), false, expanded, false),
 					mainColor.ToColorRef());
 				text.left += iconSide + Scale(6, dpi);
 			}
 			const int textEnd = text.right;
 			SIZE nameSize{}, descriptionSize{};
 			::SetTextColor(draw.nmcd.hdc, mainColor.ToColorRef());
-			::GetTextExtentPoint32W(draw.nmcd.hdc, resource.name.data(),
-				static_cast<int>(resource.name.size()), &nameSize);
-			::GetTextExtentPoint32W(draw.nmcd.hdc, resource.description.data(),
-				static_cast<int>(resource.description.size()), &descriptionSize);
+			::GetTextExtentPoint32W(draw.nmcd.hdc, resource.Name().data(),
+				static_cast<int>(resource.Name().size()), &nameSize);
+			::GetTextExtentPoint32W(draw.nmcd.hdc, resource.Description().data(),
+				static_cast<int>(resource.Description().size()), &descriptionSize);
 			const int available = textEnd - text.left;
 			const int nameWidth = std::max(0, std::min(static_cast<int>(nameSize.cx),
 				available - std::min(static_cast<int>(descriptionSize.cx) + Scale(6, dpi), available / 3)));
 			RECT name = text;
 			name.right = name.left + nameWidth;
-			::DrawTextW(draw.nmcd.hdc, resource.name.data(), static_cast<int>(resource.name.size()),
+			::DrawTextW(draw.nmcd.hdc, resource.Name().data(), static_cast<int>(resource.Name().size()),
 				&name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 			int cursor = std::min(textEnd, static_cast<int>(name.right) + Scale(6, dpi));
-			if (!resource.description.empty() && cursor < textEnd) {
+			if (!resource.Description().empty() && cursor < textEnd) {
 				::SetTextColor(draw.nmcd.hdc, secondaryColor.ToColorRef());
 				RECT descriptionRect{ cursor, text.top, textEnd, text.bottom };
-				::DrawTextW(draw.nmcd.hdc, resource.description.data(),
-					static_cast<int>(resource.description.size()), &descriptionRect,
+				::DrawTextW(draw.nmcd.hdc, resource.Description().data(),
+					static_cast<int>(resource.Description().size()), &descriptionRect,
 					DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 				cursor += static_cast<int>(descriptionSize.cx);
 			}
 			// CountBadge = the number of *visible* markers under this resource.
-			const auto count = std::to_wstring(resource.markers.size());
+			const auto count = std::to_wstring(resource.Markers().size());
 			DrawCountBadge(draw.nmcd.hdc, cursor + Scale(8, dpi), line.top, rowHeight,
 				count, palette, font.Get());
 		} else if (row.kind == ProblemsRowKind::Marker) {
-			if (row.marker >= resource.markers.size()) return;
-			const auto& marker = resource.markers[row.marker];
+			if (row.marker >= resource.Markers().size()) return;
+			const auto& marker = resource.Markers()[row.marker];
 			// Twistie only when the marker owns related-information children.
-			if (!marker.entry.relatedInformation.empty()) {
+			if (!marker.Entry().RelatedInformation().empty()) {
 				TVITEMW itemState{};
 				itemState.mask = TVIF_STATE;
 				itemState.hItem = item;
@@ -1548,43 +1636,43 @@ struct CBottomPanelTool::Impl {
 			}
 			viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc,
 				{ text.left, iconTop, text.left + iconSide, iconTop + iconSide },
-				SeverityCodicon(marker.entry.severity),
-				SeverityIconColor(palette, marker.entry.severity));
+				SeverityCodicon(marker.Entry().Severity()),
+				SeverityIconColor(palette, marker.Entry().Severity()));
 			text.left += iconSide + Scale(6, dpi);
 			const int firstLineHeight = rowHeight;
 			// Line 1 carries message + details ([Ln X, Col Y] + source + code).
 			std::wstring details;
-			if (!marker.entry.source.empty()) details += marker.entry.source;
-			if (!marker.entry.code.empty()) {
+			if (!marker.Entry().Source().empty()) details += marker.Entry().Source();
+			if (!marker.Entry().Code().empty()) {
 				if (!details.empty()) details += L' ';
-				details += marker.entry.code;
+				details += marker.Entry().Code();
 			}
 			if (!details.empty()) details += L' ';
-			details += MarkerLocationText(marker.entry.range);
+			details += MarkerLocationText(marker.Entry().Range());
 			RECT firstLine{ text.left, line.top, text.right, line.top + firstLineHeight };
 			DrawTextRuns(draw.nmcd.hdc, firstLine,
-				marker.lines.empty() ? std::wstring{} : marker.lines[0],
+				marker.Lines().empty() ? std::wstring{} : marker.Lines()[0],
 				mainColor.ToColorRef(), details, secondaryColor.ToColorRef(), Scale(6, dpi));
 			::SetTextColor(draw.nmcd.hdc, mainColor.ToColorRef());
-			const std::size_t lineCount = problemsMultiline ? marker.lines.size() : 1;
+			const std::size_t lineCount = problemsMultiline ? marker.Lines().size() : 1;
 			for (std::size_t index2 = 1; index2 < lineCount; ++index2) {
 				RECT lineRect{ text.left, line.top + static_cast<int>(index2) * rowHeight,
 					text.right, line.top + static_cast<int>(index2 + 1) * rowHeight };
-				::DrawTextW(draw.nmcd.hdc, marker.lines[index2].data(),
-					static_cast<int>(marker.lines[index2].size()), &lineRect,
+				::DrawTextW(draw.nmcd.hdc, marker.Lines()[index2].data(),
+					static_cast<int>(marker.Lines()[index2].size()), &lineRect,
 					DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 			}
 		} else {
 			// RelatedInformation: file basename + [Ln X, Col Y] + ':' + message.
-			if (row.marker >= resource.markers.size()) return;
-			const auto& related = resource.markers[row.marker].entry.relatedInformation;
+			if (row.marker >= resource.Markers().size()) return;
+			const auto& related = resource.Markers()[row.marker].Entry().RelatedInformation();
 			if (row.related >= related.size()) return;
 			const auto& item2 = related[row.related];
-			const auto separator = item2.resourceUri.find_last_of(L"/\\");
-			std::wstring name = separator == std::wstring::npos ? item2.resourceUri
-				: item2.resourceUri.substr(separator + 1);
+			const auto separator = item2.ResourceUri().find_last_of(L"/\\");
+			std::wstring name = separator == std::wstring::npos ? item2.ResourceUri()
+				: item2.ResourceUri().substr(separator + 1);
 			name += L' ';
-			name += MarkerLocationText(item2.range);
+			name += MarkerLocationText(item2.Range());
 			::SetTextColor(draw.nmcd.hdc, mainColor.ToColorRef());
 			RECT nameRect = text;
 			SIZE nameSize{};
@@ -1597,7 +1685,7 @@ struct CBottomPanelTool::Impl {
 			::DrawTextW(draw.nmcd.hdc, L":", 1, &sep, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
 			::SetTextColor(draw.nmcd.hdc, mainColor.ToColorRef());
 			RECT message{ sep.right, text.top, text.right, text.bottom };
-			::DrawTextW(draw.nmcd.hdc, item2.message.data(), static_cast<int>(item2.message.size()),
+			::DrawTextW(draw.nmcd.hdc, item2.Message().data(), static_cast<int>(item2.Message().size()),
 				&message, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 		}
 		::SelectObject(draw.nmcd.hdc, previousFont);
@@ -1606,9 +1694,7 @@ struct CBottomPanelTool::Impl {
 	[[nodiscard]] const win32::OutputPanelChannel* SelectedOutputChannel() const noexcept
 	{
 		if (!selectedOutputChannelId) return nullptr;
-		const auto channel = std::ranges::find(outputs.channels, *selectedOutputChannelId,
-			&win32::OutputPanelChannel::channelId);
-		return channel != outputs.channels.end() ? &*channel : nullptr;
+		return outputs.Find(*selectedOutputChannelId);
 	}
 
 	//! Marks programmatic Output body changes so the selection notifications they
@@ -1637,22 +1723,22 @@ struct CBottomPanelTool::Impl {
 			&& filtered.text.compare(0, outputDisplayText.size(), outputDisplayText) == 0;
 		if (append && !outputDisplayText.empty()) {
 			const int length = static_cast<int>(outputDisplayText.size());
-			::SendMessageW(outputText, EM_SETSEL, length, length);
-			::SendMessageW(outputText, EM_REPLACESEL, FALSE,
-				reinterpret_cast<LPARAM>(filtered.text.data() + length));
+			cxx::WindowMessage::Send<void>(outputText, EM_SETSEL, length, length);
+			cxx::WindowMessage::Send<void>(outputText, EM_REPLACESEL, FALSE,
+				filtered.text.data() + length);
 		} else if (outputRichEditModule != nullptr) {
 			SETTEXTEX replace{ ST_DEFAULT, 1200 };
-			::SendMessageW(outputText, EM_SETTEXTEX,
-				reinterpret_cast<WPARAM>(&replace),
-				reinterpret_cast<LPARAM>(filtered.text.c_str()));
+			cxx::WindowMessage::Send<void>(outputText, EM_SETTEXTEX,
+				&replace,
+				filtered.text.c_str());
 		} else {
 			::SetWindowTextW(outputText, filtered.text.c_str());
 		}
 		outputDisplayText = filtered.text;
 		if (outputRichEditModule == nullptr) return;
-		ApplyOutputTextFormat(filtered);
+		ApplyOutputTextFormat(filtered.matchRanges);
 		if (!filtered.matchRanges.empty()) {
-			::SendMessageW(outputText, EM_SETSEL, outputDisplayText.size(), outputDisplayText.size());
+			cxx::WindowMessage::Send<void>(outputText, EM_SETSEL, outputDisplayText.size(), outputDisplayText.size());
 		}
 	}
 
@@ -1660,30 +1746,30 @@ struct CBottomPanelTool::Impl {
 	//! first, then the include-pattern match ranges as upstream's find-match
 	//! highlight decorations. It changes the selection and leaves restoring it
 	//! to the caller.
-	void ApplyOutputTextFormat(const win32::OutputViewFilteredText& filtered)
+	void ApplyOutputTextFormat(std::span<const win32::OutputViewTextRange> matches)
 	{
 		CHARFORMAT2W base{};
 		base.cbSize = sizeof(base);
 		base.dwMask = CFM_COLOR | CFM_BACKCOLOR;
-		base.crTextColor = palette.primaryText.ToColorRef();
-		base.crBackColor = palette.bottomPanel.ToColorRef();
+		base.crTextColor = palette.Color(theme::ColorRole::PrimaryText).ToColorRef();
+		base.crBackColor = palette.Color(theme::ColorRole::BottomPanel).ToColorRef();
 		// SCF_DEFAULT too, so the empty body's caret and the next insertion start
 		// in the palette color rather than the automatic system text color.
-		::SendMessageW(outputText, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&base));
-		::SendMessageW(outputText, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&base));
-		if (!filtered.matchRanges.empty()) {
+		cxx::WindowMessage::Send<void>(outputText, EM_SETCHARFORMAT, SCF_DEFAULT, &base);
+		cxx::WindowMessage::Send<void>(outputText, EM_SETCHARFORMAT, SCF_ALL, &base);
+		if (!matches.empty()) {
 			CHARFORMAT2W match{};
 			match.cbSize = sizeof(match);
 			match.dwMask = CFM_BACKCOLOR;
-			match.crBackColor = palette.searchMatchHighlightBackground.ToColorRef();
-			for (const auto& range : filtered.matchRanges) {
+			match.crBackColor = palette.Color(theme::ColorRole::SearchMatchHighlightBackground).ToColorRef();
+			for (const auto& range : matches) {
 				CHARRANGE matchRange{
 					static_cast<LONG>(range.offset),
 					static_cast<LONG>(range.offset + range.length) };
-				::SendMessageW(outputText, EM_EXSETSEL, 0,
-					reinterpret_cast<LPARAM>(&matchRange));
-				::SendMessageW(outputText, EM_SETCHARFORMAT, SCF_SELECTION,
-					reinterpret_cast<LPARAM>(&match));
+				cxx::WindowMessage::Send<void>(outputText, EM_EXSETSEL, 0,
+					&matchRange);
+				cxx::WindowMessage::Send<void>(outputText, EM_SETCHARFORMAT, SCF_SELECTION,
+					&match);
 			}
 		}
 	}
@@ -1693,7 +1779,7 @@ struct CBottomPanelTool::Impl {
 	void ApplyOutputTextMargins() const noexcept
 	{
 		if (outputText == nullptr) return;
-		::SendMessageW(outputText, EM_SETMARGINS, EC_LEFTMARGIN,
+		cxx::WindowMessage::Send<void>(outputText, EM_SETMARGINS, EC_LEFTMARGIN,
 			MAKELPARAM(Scale(kOutputTextLeftMarginDip, dpi), 0));
 	}
 
@@ -1709,21 +1795,20 @@ struct CBottomPanelTool::Impl {
 		if (closed || outputText == nullptr || outputRichEditModule == nullptr) return;
 		const OutputTextUpdatingScope updating{ *this };
 		CHARRANGE selection{};
-		::SendMessageW(outputText, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
-		const auto firstVisibleLine = ::SendMessageW(outputText, EM_GETFIRSTVISIBLELINE, 0, 0);
+		cxx::WindowMessage::Send<void>(outputText, EM_EXGETSEL, 0, &selection);
+		const auto firstVisibleLine = cxx::WindowMessage::Send(outputText, EM_GETFIRSTVISIBLELINE, 0, 0);
 		// The match ranges index the text on screen; if the channel has moved on
 		// since the last render, repaint the base colors only and let the next
 		// render bring the highlights.
-		auto filtered = FilteredOutputText();
-		if (filtered.text != outputDisplayText) filtered.matchRanges.clear();
-		ApplyOutputTextFormat(filtered);
-		::SendMessageW(outputText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
-		const auto delta = firstVisibleLine - ::SendMessageW(outputText, EM_GETFIRSTVISIBLELINE, 0, 0);
-		if (delta != 0) ::SendMessageW(outputText, EM_LINESCROLL, 0, delta);
+		const auto filtered = FilteredOutputText();
+		ApplyOutputTextFormat(filtered.MatchesFor(outputDisplayText));
+		cxx::WindowMessage::Send<void>(outputText, EM_EXSETSEL, 0, &selection);
+		const auto delta = firstVisibleLine - cxx::WindowMessage::Send(outputText, EM_GETFIRSTVISIBLELINE, 0, 0);
+		if (delta != 0) cxx::WindowMessage::Send(outputText, EM_LINESCROLL, 0, delta);
 	}
 
-	static LRESULT CALLBACK OutputTextSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR subclassId, DWORD_PTR data)
+	static LRESULT CALLBACK OutputTextSubclassProc(cxx::WindowMessage::Handle hwnd, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR subclassId, DWORD_PTR data)
 	{
 		if (message == WM_NCDESTROY) {
 			::RemoveWindowSubclass(hwnd, OutputTextSubclassProc, subclassId);
@@ -1733,15 +1818,15 @@ struct CBottomPanelTool::Impl {
 			// DarkMode::setDarkRichEdit reapplies native edges on theme changes.
 			// The panel owns the separator. Keep scrolling and other style changes.
 			auto& style = *reinterpret_cast<STYLESTRUCT*>(lParam);
-			if (wParam == static_cast<WPARAM>(GWL_STYLE)) style.styleNew &= ~WS_BORDER;
-			if (wParam == static_cast<WPARAM>(GWL_EXSTYLE)) style.styleNew &= ~WS_EX_CLIENTEDGE;
+			if (wParam == cxx::WindowMessage::ToWord(GWL_STYLE)) style.styleNew &= ~WS_BORDER;
+			if (wParam == cxx::WindowMessage::ToWord(GWL_EXSTYLE)) style.styleNew &= ~WS_EX_CLIENTEDGE;
 		}
 		if (message == WM_SETFONT) {
 			// The body is an editor surface: whatever font a sender passes (the
 			// panel host sends its chrome font to every descendant before each
 			// layout), it keeps the editor font (#422).
 			auto& impl = *reinterpret_cast<Impl*>(data);
-			if (const HFONT editor = impl.editorFont.Get()) wParam = reinterpret_cast<WPARAM>(editor);
+			if (const HFONT editor = impl.editorFont.Get()) wParam = cxx::WindowMessage::ToWord(editor);
 			const LRESULT result = ::DefSubclassProc(hwnd, message, wParam, lParam);
 			impl.ApplyOutputTextMargins();
 			impl.RestoreOutputTextFormat();
@@ -1770,8 +1855,8 @@ struct CBottomPanelTool::Impl {
 			// Upstream reveals the last line on every content change unless the
 			// scroll lock is set; EM_SCROLLCARET after a caret-at-end write lands
 			// on the last wrapped line.
-			::SendMessageW(outputText, EM_SETSEL, outputDisplayText.size(), outputDisplayText.size());
-			::SendMessageW(outputText, EM_SCROLLCARET, 0, 0);
+			cxx::WindowMessage::Send<void>(outputText, EM_SETSEL, outputDisplayText.size(), outputDisplayText.size());
+			cxx::WindowMessage::Send<void>(outputText, EM_SCROLLCARET, 0, 0);
 		}
 	}
 
@@ -1781,7 +1866,7 @@ struct CBottomPanelTool::Impl {
 	{
 		if (!outputSmartScroll || outputTextUpdating || outputRichEditModule == nullptr) return;
 		CHARRANGE selection{};
-		::SendMessageW(outputText, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+		cxx::WindowMessage::Send<void>(outputText, EM_EXGETSEL, 0, &selection);
 		const auto caret = static_cast<std::size_t>(std::max<LONG>(0, selection.cpMin));
 		const auto clamped = std::min(caret, outputDisplayText.size());
 		const std::size_t caretLine = static_cast<std::size_t>(std::count(
@@ -1801,8 +1886,8 @@ struct CBottomPanelTool::Impl {
 			// Unlocking means auto-scrolling is on again; upstream's next content
 			// change reveals the end, and doing it immediately matches the
 			// "Turn Auto Scrolling On" affordance the user just picked.
-			::SendMessageW(outputText, EM_SETSEL, outputDisplayText.size(), outputDisplayText.size());
-			::SendMessageW(outputText, EM_SCROLLCARET, 0, 0);
+			cxx::WindowMessage::Send<void>(outputText, EM_SETSEL, outputDisplayText.size(), outputDisplayText.size());
+			cxx::WindowMessage::Send<void>(outputText, EM_SCROLLCARET, 0, 0);
 		}
 	}
 
@@ -1829,7 +1914,7 @@ struct CBottomPanelTool::Impl {
 		if (show) {
 			if (outputFindEdit) {
 				::SetFocus(outputFindEdit);
-				::SendMessageW(outputFindEdit, EM_SETSEL, 0, -1);
+				cxx::WindowMessage::Send<void>(outputFindEdit, EM_SETSEL, 0, -1);
 			}
 		} else {
 			if (outputFindEdit) ::SetWindowTextW(outputFindEdit, L"");
@@ -1849,7 +1934,8 @@ struct CBottomPanelTool::Impl {
 			static_cast<int>(query.size() + 1));
 		const auto lower = [](const std::wstring& value) {
 			std::wstring lowered = value;
-			for (auto& character : lowered) character = static_cast<wchar_t>(std::towlower(character));
+			std::ranges::transform(lowered, lowered.begin(),
+				[](wchar_t character) { return static_cast<wchar_t>(std::towlower(character)); });
 			return lowered;
 		};
 		const std::wstring loweredText = lower(outputDisplayText);
@@ -1865,8 +1951,8 @@ struct CBottomPanelTool::Impl {
 		std::size_t current = matches.size();
 		if (!matches.empty()) {
 			DWORD start = 0, end = 0;
-			::SendMessageW(outputText, EM_GETSEL,
-				reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+			cxx::WindowMessage::Send<void>(outputText, EM_GETSEL,
+				&start, &end);
 			if (previous) {
 				const auto above = std::lower_bound(matches.begin(), matches.end(),
 					static_cast<std::size_t>(start));
@@ -1879,8 +1965,8 @@ struct CBottomPanelTool::Impl {
 					: static_cast<std::size_t>(next - matches.begin());
 			}
 			const auto begin = static_cast<int>(matches[current]);
-			::SendMessageW(outputText, EM_SETSEL, begin, begin + static_cast<int>(query.size()));
-			::SendMessageW(outputText, EM_SCROLLCARET, 0, 0);
+			cxx::WindowMessage::Send<void>(outputText, EM_SETSEL, begin, begin + static_cast<int>(query.size()));
+			cxx::WindowMessage::Send<void>(outputText, EM_SCROLLCARET, 0, 0);
 		}
 		if (outputFindCount) {
 			std::wstring count;
@@ -1929,13 +2015,10 @@ struct CBottomPanelTool::Impl {
 	//! stable command so enablement and terminal status stay the registry's.
 	bool RunOutputCommand(std::string_view commandId) noexcept
 	{
-		if (!outputViewCommand) return false;
-		try {
-			return outputViewCommand(commandId);
-		}
-		catch (...) {
-			return false;
-		}
+		const auto callback = outputViewCommand;
+		if (closed || !callback) return false;
+		return CallbackBoundary::Invoke([&] { return (*callback)(commandId); },
+			[]() noexcept { return false; });
 	}
 
 	//! Executes one registered Output-view command. Only commands whose state is
@@ -1959,52 +2042,33 @@ struct CBottomPanelTool::Impl {
 	void UpdateOutputTooltips()
 	{
 		if (problemsTooltip == nullptr) return;
-		const auto setTip = [this](HWND control, std::wstring text) {
-			if (control == nullptr) return;
-			TOOLINFOW tool{};
-			tool.cbSize = sizeof(tool);
-			tool.uFlags = TTF_IDISHWND;
-			tool.hwnd = window;
-			tool.uId = reinterpret_cast<UINT_PTR>(control);
-			tool.lpszText = text.data();
-			::SendMessageW(problemsTooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
-		};
-		setTip(outputClearButton, LS(STR_WORKBENCH_PANEL_OUTPUT_CLEAR));
-		setTip(outputScrollLockButton, LS(outputScrollLock
+		SetTooltip(outputClearButton, LS(STR_WORKBENCH_PANEL_OUTPUT_CLEAR));
+		SetTooltip(outputScrollLockButton, LS(outputScrollLock
 			? STR_WORKBENCH_PANEL_OUTPUT_AUTO_SCROLL_ON : STR_WORKBENCH_PANEL_OUTPUT_AUTO_SCROLL_OFF));
-		setTip(outputMoreActionsButton, LS(STR_WORKBENCH_PANEL_MORE_ACTIONS));
+		SetTooltip(outputMoreActionsButton, LS(STR_WORKBENCH_PANEL_MORE_ACTIONS));
 	}
 
 	void SelectOutput(int index)
 	{
-		if (index < 0 || static_cast<std::size_t>(index) >= outputs.channels.size()) {
+		if (index < 0 || static_cast<std::size_t>(index) >= outputs.Channels().size()) {
 			selectedOutputChannelId.reset();
 			RenderOutputText();
 			return;
 		}
-		selectedOutputChannelId = outputs.channels[static_cast<std::size_t>(index)].channelId;
-		const auto selectedId = *selectedOutputChannelId;
-		const auto comboIndex = std::ranges::find(outputSelectorIds, selectedId);
-		::SendMessageW(outputSelector, CB_SETCURSEL,
-			comboIndex != outputSelectorIds.end()
-				? static_cast<WPARAM>(comboIndex - outputSelectorIds.begin()) : static_cast<WPARAM>(-1), 0);
+		selectedOutputChannelId = outputs.Channels()[static_cast<std::size_t>(index)].channelId;
+		RestoreOutputSelection();
 		RenderOutputText();
 	}
 
 	void SelectOutputForSnapshot()
 	{
-		const auto findChannel = [this](const std::string& channelId) {
-			return std::find_if(outputs.channels.begin(), outputs.channels.end(), [&](const auto& channel) {
-				return channel.channelId == channelId;
-			});
-		};
-		if (outputs.activeChannelId && findChannel(*outputs.activeChannelId) != outputs.channels.end()) {
-			selectedOutputChannelId = outputs.activeChannelId;
+		if (const auto* active = outputs.Active()) {
+			selectedOutputChannelId = active->channelId;
 			return;
 		}
-		if (selectedOutputChannelId && findChannel(*selectedOutputChannelId) != outputs.channels.end()) return;
-		if (!outputs.channels.empty()) {
-			selectedOutputChannelId = outputs.channels.front().channelId;
+		if (selectedOutputChannelId && outputs.Find(*selectedOutputChannelId)) return;
+		if (!outputs.Channels().empty()) {
+			selectedOutputChannelId = outputs.Channels().front().channelId;
 		} else {
 			selectedOutputChannelId.reset();
 		}
@@ -2012,22 +2076,22 @@ struct CBottomPanelTool::Impl {
 
 	void RefreshOutputs()
 	{
-		::SendMessageW(outputSelector, CB_RESETCONTENT, 0, 0);
+		cxx::WindowMessage::Send<void>(outputSelector, CB_RESETCONTENT, 0, 0);
 		// Upstream's `workbench.output.menu.switchOutput` selector lists the
 		// `0_ext_outputchannels` group, then `1_core_outputchannels`, with a
 		// separator row between the non-empty groups and each group ordered by
 		// label. The parallel channel ids resolve a selection back to the
 		// model's identity; an empty id marks the separator row, which cannot
 		// be selected.
-		const auto groups = win32::GroupOutputViewChannels(outputs.channels);
+		const auto groups = win32::GroupOutputViewChannels(outputs.Channels());
 		outputSelectorIds.clear();
-		outputSelectorIds.reserve(outputs.channels.size() + 1);
+		outputSelectorIds.reserve(outputs.Channels().size() + 1);
 		int selected = -1;
 		const auto appendGroup = [&](const std::vector<std::size_t>& indexes) {
 			for (const std::size_t channelIndex : indexes) {
-				const auto& channel = outputs.channels[channelIndex];
-				::SendMessageW(outputSelector, CB_ADDSTRING, 0,
-					reinterpret_cast<LPARAM>(channel.label.c_str()));
+				const auto& channel = outputs.Channels()[channelIndex];
+				cxx::WindowMessage::Send<void>(outputSelector, CB_ADDSTRING, 0,
+					channel.label.c_str());
 				outputSelectorIds.push_back(channel.channelId);
 				if (selectedOutputChannelId && channel.channelId == *selectedOutputChannelId) {
 					selected = static_cast<int>(channelIndex);
@@ -2036,24 +2100,29 @@ struct CBottomPanelTool::Impl {
 		};
 		appendGroup(groups.extensionChannels);
 		if (groups.HasSeparator()) {
-			::SendMessageW(outputSelector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
+			cxx::WindowMessage::Send<void>(outputSelector, CB_ADDSTRING, 0, L"");
 			outputSelectorIds.emplace_back();
 		}
 		appendGroup(groups.coreChannels);
 		SelectOutput(selected);
 	}
 
-	void RestoreOutputSelection()
+	void RestoreOutputSelection() noexcept
 	{
-		if (window && !closed) RefreshOutputs();
+		if (!outputSelector || closed) return;
+		const auto selected = selectedOutputChannelId
+			? std::ranges::find(outputSelectorIds, *selectedOutputChannelId) : outputSelectorIds.end();
+		cxx::WindowMessage::Send<void>(outputSelector, CB_SETCURSEL, selected == outputSelectorIds.end()
+			? -1 : selected - outputSelectorIds.begin(), 0);
 	}
 
 	bool RequestOutputSelection(const std::string& channelId) noexcept
 	{
-		const auto selected = std::find_if(outputs.channels.begin(), outputs.channels.end(), [&](const auto& channel) {
+		if (requestingChannel || closed) return false;
+		const auto selected = std::find_if(outputs.Channels().begin(), outputs.Channels().end(), [&](const auto& channel) {
 			return channel.channelId == channelId;
 		});
-		if (selected == outputs.channels.end()) {
+		if (selected == outputs.Channels().end()) {
 			RestoreOutputSelection();
 			return false;
 		}
@@ -2061,25 +2130,22 @@ struct CBottomPanelTool::Impl {
 			RestoreOutputSelection();
 			return true;
 		}
-		if (outputChannelSelection) {
-			try {
-				if (!outputChannelSelection(channelId)) {
-					RestoreOutputSelection();
-					return false;
-				}
+		const auto callback = outputChannelSelection;
+		requestingChannel = true;
+		const bool accepted = CallbackBoundary::Invoke([&] {
+			if (callback) {
+				// SetOutputSnapshot can replace the entire combo and its backing ids.
+				const std::string request(channelId);
+				return (*callback)(request);
 			}
-			catch (...) {
-				RestoreOutputSelection();
-				return false;
-			}
-		}
-		// The callback is the model owner. Its accepted request is projected back
-		// through SetOutputSnapshot; applying here would create a second, optimistic
-		// authority and could briefly display a value the model rejected later.
-		if (!outputChannelSelection) {
-			SelectOutput(static_cast<int>(std::distance(outputs.channels.begin(), selected)));
-		}
-		return true;
+			SelectOutput(static_cast<int>(std::distance(outputs.Channels().begin(), selected)));
+			return true;
+		}, []() noexcept { return false; });
+		requestingChannel = false;
+		// An owner that committed a snapshot during delivery remains authoritative,
+		// even if it removed its callback before returning or reporting failure.
+		if (callback || !accepted) RestoreOutputSelection();
+		return !closed && accepted;
 	}
 
 	void Refresh()
@@ -2090,12 +2156,15 @@ struct CBottomPanelTool::Impl {
 	}
 };
 
+CBottomPanelTool::CBottomPanelTool(terminal::TerminalTabManagerDependencies terminalDependencies)
+	: CBottomPanelTool(std::move(terminalDependencies), {}) {}
+
 CBottomPanelTool::CBottomPanelTool(terminal::TerminalTabManagerDependencies terminalDependencies,
 	std::shared_ptr<viewcontainer::IViewContainerPageHostService> sharedPages)
 	: m_impl(std::make_unique<Impl>(std::move(terminalDependencies), std::move(sharedPages))) {}
 CBottomPanelTool::~CBottomPanelTool() { Close(); }
 
-bool CBottomPanelTool::Create(HWND parent)
+bool CBottomPanelTool::Create(cxx::WindowMessage::Handle parent)
 {
 	if (!m_impl || m_impl->closed || m_impl->window || !parent) return false;
 	const auto instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
@@ -2133,8 +2202,8 @@ void CBottomPanelTool::Layout(const RECT& contentRect, unsigned int dpi)
 		m_impl->ApplyFont(m_impl->outputSelector);
 		m_impl->inputLineHeight = controls::MeasureTextLineHeight(m_impl->window, m_impl->font.Get());
 		// The closed selection and the rows in the popup have separate heights.
-		::SendMessageW(m_impl->outputSelector, CB_SETITEMHEIGHT, 0, Scale(26, m_impl->dpi));
-		::SendMessageW(m_impl->outputSelector, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1),
+		cxx::WindowMessage::Send<void>(m_impl->outputSelector, CB_SETITEMHEIGHT, 0, Scale(26, m_impl->dpi));
+		cxx::WindowMessage::Send<void>(m_impl->outputSelector, CB_SETITEMHEIGHT, -1,
 			std::max(m_impl->inputLineHeight, Scale(18, m_impl->dpi)));
 		m_impl->ApplyFont(m_impl->outputFilterEdit);
 		m_impl->ApplyFont(m_impl->outputFindEdit);
@@ -2145,7 +2214,7 @@ void CBottomPanelTool::Layout(const RECT& contentRect, unsigned int dpi)
 	if (m_impl->editorFont.Dpi() != m_impl->dpi) {
 		(void)m_impl->editorFont.Recreate(theme::ThemeFontKind::Editor, m_impl->dpi);
 		if (m_impl->outputText && m_impl->editorFont.Get()) {
-			::SendMessageW(m_impl->outputText, WM_SETFONT, reinterpret_cast<WPARAM>(m_impl->editorFont.Get()), FALSE);
+			cxx::WindowMessage::Send<void>(m_impl->outputText, WM_SETFONT, m_impl->editorFont.Get(), FALSE);
 		}
 		m_impl->ApplyOutputTextMargins();
 	}
@@ -2182,13 +2251,13 @@ bool CBottomPanelTool::PreTranslateMessage(MSG& message)
 	if (m_impl->activeContainerId == containerIds::Ports) return m_impl->portsTool->PreTranslateMessage(message);
 	if (m_impl->activeContainerId == containerIds::Problems
 		&& message.message == WM_KEYDOWN) {
-		const HWND focus = ::GetFocus();
+		const cxx::WindowMessage::Handle focus = ::GetFocus();
 		const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
 		// problems.action.focusFilter: Ctrl+F while the view owns focus.
 		if (ctrl && message.wParam == 'F'
 			&& (focus == m_impl->problemsTree || focus == m_impl->problemsFilterEdit)) {
 			::SetFocus(m_impl->problemsFilterEdit);
-			::SendMessageW(m_impl->problemsFilterEdit, EM_SETSEL, 0, -1);
+			cxx::WindowMessage::Send<void>(m_impl->problemsFilterEdit, EM_SETSEL, 0, -1);
 			return true;
 		}
 		// problems.action.clearFilterText: Esc in the filter input. The tree's
@@ -2206,7 +2275,7 @@ bool CBottomPanelTool::PreTranslateMessage(MSG& message)
 	}
 	if (m_impl->activeContainerId == containerIds::Output
 		&& message.message == WM_KEYDOWN) {
-		const HWND focus = ::GetFocus();
+		const cxx::WindowMessage::Handle focus = ::GetFocus();
 		const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
 		// actions.find: Ctrl+F opens the find widget while the view owns focus.
 		if (ctrl && message.wParam == 'F'
@@ -2239,41 +2308,46 @@ bool CBottomPanelTool::PreTranslateMessage(MSG& message)
 
 void CBottomPanelTool::Close()
 {
-	if (!m_impl || m_impl->closed) return;
-	if (m_impl->attachedContainerId) {
-		m_impl->DeactivatePage(*m_impl->attachedContainerId);
-		if (m_impl->IsSharedPage(*m_impl->attachedContainerId)) {
-			(void)m_impl->DetachSharedPage(*m_impl->attachedContainerId);
-		}
+	if (m_impl) m_impl->Close();
+}
+
+void CBottomPanelTool::Impl::Close()
+{
+	if (closed) return;
+	if (projecting) {
+		closePending = true;
+		return;
 	}
-	m_impl->attachedContainerId.reset();
-	m_impl->closed = true;
-	m_impl->problemActivation = {};
-	m_impl->outputChannelSelection = {};
-	m_impl->containerSelection = {};
-	m_impl->problems = {};
-	m_impl->outputs = {};
-	m_impl->selectedOutputChannelId.reset();
-	m_impl->outputSelectorIds.clear();
-	m_impl->outputDisplayText.clear();
-	m_impl->outputFilterText.clear();
-	m_impl->outputViewCommand = {};
-	m_impl->outputScrollLock = false;
-	m_impl->outputFindVisible = false;
-	m_impl->panelActions = {};
-	m_impl->terminal->SetPanelHeaderHost(nullptr);
-	m_impl->terminal->Close();
-	if (m_impl->console && m_impl->console->GetHwnd()) m_impl->console->Close();
-	if (m_impl->portsTool && m_impl->portsTool->GetHwnd()) m_impl->portsTool->Close();
-	m_impl->console = nullptr;
-	m_impl->portsTool = nullptr;
-	m_impl->problemsScrollbar.Destroy();
-	if (m_impl->window) ::DestroyWindow(m_impl->window);
-	m_impl->window = nullptr;
-	if (m_impl->outputRichEditModule) ::FreeLibrary(m_impl->outputRichEditModule);
-	m_impl->outputRichEditModule = nullptr;
-	m_impl->backBuffer.Reset();
-	m_impl->DestroyBrushes();
+	closePending = false;
+	closed = true;
+	(void)Unmount();
+	attachedContainerId.reset();
+	problemActivation = {};
+	outputChannelSelection = {};
+	containerSelection = {};
+	problems = {};
+	outputs = {};
+	selectedOutputChannelId.reset();
+	outputSelectorIds.clear();
+	outputDisplayText.clear();
+	outputFilterText.clear();
+	outputViewCommand = {};
+	outputScrollLock = false;
+	outputFindVisible = false;
+	panelActions = {};
+	terminal->SetPanelHeaderHost(nullptr);
+	terminal->Close();
+	if (console && console->GetHwnd()) console->Close();
+	if (portsTool && portsTool->GetHwnd()) portsTool->Close();
+	console = nullptr;
+	portsTool = nullptr;
+	problemsScrollbar.Destroy();
+	if (window) ::DestroyWindow(window);
+	window = nullptr;
+	if (outputRichEditModule) ::FreeLibrary(outputRichEditModule);
+	outputRichEditModule = nullptr;
+	backBuffer.Reset();
+	DestroyBrushes();
 }
 
 terminal::CTerminalTool* CBottomPanelTool::Terminal() noexcept
@@ -2369,17 +2443,17 @@ void CBottomPanelTool::SetProblemActivationCallback(ProblemActivationCallback ca
 
 void CBottomPanelTool::SetOutputChannelSelectionCallback(OutputChannelSelectionCallback callback)
 {
-	if (m_impl && !m_impl->closed) m_impl->outputChannelSelection = std::move(callback);
+	if (m_impl && !m_impl->closed) m_impl->outputChannelSelection = RetainCallback(std::move(callback));
 }
 
 void CBottomPanelTool::SetOutputViewCommandCallback(OutputViewCommandCallback callback)
 {
-	if (m_impl && !m_impl->closed) m_impl->outputViewCommand = std::move(callback);
+	if (m_impl && !m_impl->closed) m_impl->outputViewCommand = RetainCallback(std::move(callback));
 }
 
 void CBottomPanelTool::SetContainerSelectionCallback(ContainerSelectionCallback callback)
 {
-	if (m_impl && !m_impl->closed) m_impl->containerSelection = std::move(callback);
+	if (m_impl && !m_impl->closed) m_impl->containerSelection = RetainCallback(std::move(callback));
 }
 
 void CBottomPanelTool::SetTabSelectionCallback(TabSelectionCallback callback)
@@ -2389,11 +2463,10 @@ void CBottomPanelTool::SetTabSelectionCallback(TabSelectionCallback callback)
 		m_impl->containerSelection = {};
 		return;
 	}
-	m_impl->containerSelection = [callback = std::move(callback)](
-		const std::string_view containerId) {
+	SetContainerSelectionCallback([callback = std::move(callback)](const std::string_view containerId) {
 		const auto tab = TabForContainerId(containerId);
 		return tab && callback(*tab);
-	};
+	});
 }
 
 void CBottomPanelTool::SetPanelActions(PanelActions actions)
@@ -2414,19 +2487,19 @@ void CBottomPanelTool::RefreshStrings()
 	if (m_impl->portsButton) ::SetWindowTextW(m_impl->portsButton, LS(STR_WORKBENCH_PANEL_PORTS));
 	if (m_impl->console) m_impl->console->RefreshStrings();
 	if (m_impl->problemsFilterEdit) {
-		::SendMessageW(m_impl->problemsFilterEdit, EM_SETCUEBANNER, TRUE,
-			reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_PROBLEMS_FILTER_PLACEHOLDER)));
+		cxx::WindowMessage::Send<void>(m_impl->problemsFilterEdit, EM_SETCUEBANNER, TRUE,
+			LS(STR_WORKBENCH_PANEL_PROBLEMS_FILTER_PLACEHOLDER));
 	}
 	if (m_impl->problemsClearFilters) {
 		::SetWindowTextW(m_impl->problemsClearFilters, LS(STR_WORKBENCH_PANEL_PROBLEMS_CLEAR_FILTERS));
 	}
 	if (m_impl->outputFilterEdit) {
-		::SendMessageW(m_impl->outputFilterEdit, EM_SETCUEBANNER, TRUE,
-			reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_OUTPUT_FILTER_PLACEHOLDER)));
+		cxx::WindowMessage::Send<void>(m_impl->outputFilterEdit, EM_SETCUEBANNER, TRUE,
+			LS(STR_WORKBENCH_PANEL_OUTPUT_FILTER_PLACEHOLDER));
 	}
 	if (m_impl->outputFindEdit) {
-		::SendMessageW(m_impl->outputFindEdit, EM_SETCUEBANNER, TRUE,
-			reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_OUTPUT_FIND_PLACEHOLDER)));
+		cxx::WindowMessage::Send<void>(m_impl->outputFindEdit, EM_SETCUEBANNER, TRUE,
+			LS(STR_WORKBENCH_PANEL_OUTPUT_FIND_PLACEHOLDER));
 	}
 	m_impl->Refresh();
 	m_impl->UpdateProblemsTooltips();
@@ -2445,24 +2518,18 @@ bool CBottomPanelTool::SupportsContainer(const std::string_view containerId) con
 
 bool CBottomPanelTool::RequestContainerSelection(const std::string_view containerId) noexcept
 {
-	if (!m_impl || m_impl->closed) return false;
+	if (!m_impl || m_impl->closed || m_impl->requestingContainer || m_impl->projecting) return false;
 	if (!m_impl->SupportsContainer(containerId)) return false;
-	if (m_impl->containerSelection) {
-		try {
-			// A valid user request is delivered exactly once. Selection, attachment,
-			// activation, and focus wait for their distinct committed paths.
-			return m_impl->containerSelection(containerId);
-		}
-		catch (...) {
-			return false;
-		}
-	}
-	try {
-		return m_impl->ApplyActiveContainer(containerId);
-	}
-	catch (...) {
-		return false;
-	}
+	const auto callback = m_impl->containerSelection;
+	if (!callback) return m_impl->ApplyActiveContainer(containerId);
+	m_impl->requestingContainer = true;
+	const bool accepted = CallbackBoundary::Invoke([&] {
+		// The id may point at ActiveContainerId(), which a commit can replace.
+		const std::string requested(containerId);
+		return (*callback)(requested);
+	}, []() noexcept { return false; });
+	m_impl->requestingContainer = false;
+	return !m_impl->closed && accepted;
 }
 
 std::string_view CBottomPanelTool::ActiveContainerId() const noexcept
@@ -2518,7 +2585,7 @@ std::optional<std::string> CBottomPanelTool::SelectedOutputChannelId() const
 	return m_impl ? m_impl->selectedOutputChannelId : std::nullopt;
 }
 
-LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CBottomPanelTool::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	auto* self = reinterpret_cast<CBottomPanelTool*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if (message == WM_NCCREATE) {
@@ -2570,7 +2637,7 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 				| TVS_FULLROWSELECT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NONEVENHEIGHT,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kProblemsTree), instance, nullptr);
 		if (impl.problemsTree) {
-			::SendMessageW(impl.problemsTree, TVM_SETEXTENDEDSTYLE,
+			cxx::WindowMessage::Send<void>(impl.problemsTree, TVM_SETEXTENDEDSTYLE,
 				TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
 			// VS Code's Problems rows are 22 DIP; a multiline marker is that many
 			// lines tall (markersTreeViewer's renderElement count).
@@ -2578,14 +2645,14 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 				static_cast<short>(std::max(1, Scale(kProblemsRowHeightDip, impl.dpi))));
 			Impl* const owner = &impl;
 			(void)impl.problemsScrollbar.Create(window, impl.problemsTree,
-				[owner](int topRow) { owner->SetProblemsFirstVisibleRow(topRow); });
+				[owner](int topRow) { owner->SetProblemsFirstVisibleRow(topRow); }, controls::OverlayScrollbarSource::TargetWindowBar);
 		}
 		impl.problemsFilterEdit = ::CreateWindowExW(0, L"EDIT", L"",
 			WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kProblemsFilterEdit), instance, nullptr);
 		if (impl.problemsFilterEdit) {
-			::SendMessageW(impl.problemsFilterEdit, EM_SETCUEBANNER, TRUE,
-				reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_PROBLEMS_FILTER_PLACEHOLDER)));
+			cxx::WindowMessage::Send<void>(impl.problemsFilterEdit, EM_SETCUEBANNER, TRUE,
+				LS(STR_WORKBENCH_PANEL_PROBLEMS_FILTER_PLACEHOLDER));
 		}
 		impl.problemsFilterBadge = ::CreateWindowExW(0, L"STATIC", L"",
 			WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
@@ -2604,16 +2671,9 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
 			CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, instance, nullptr);
 		if (impl.problemsTooltip) {
-			for (const HWND control : { impl.problemsButton, impl.problemsFilterButton,
+			for (const cxx::WindowMessage::Handle control : { impl.problemsButton, impl.problemsFilterButton,
 				impl.problemsCollapseAllButton }) {
-				if (control == nullptr) continue;
-				TOOLINFOW tool{};
-				tool.cbSize = sizeof(tool);
-				tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-				tool.hwnd = window;
-				tool.uId = reinterpret_cast<UINT_PTR>(control);
-				tool.lpszText = LPSTR_TEXTCALLBACKW;
-				::SendMessageW(impl.problemsTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+				impl.RegisterTooltip(control);
 			}
 			impl.UpdateProblemsTooltips();
 		}
@@ -2632,12 +2692,12 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 				0, 0, 0, 0, window, reinterpret_cast<HMENU>(kOutputText), instance, nullptr);
 		}
 		if (impl.outputText != nullptr && impl.outputRichEditModule != nullptr) {
-			::SendMessageW(impl.outputText, EM_SETTEXTMODE, TM_PLAINTEXT | TM_SINGLELEVELUNDO, 0);
-			::SendMessageW(impl.outputText, EM_SETEVENTMASK, 0, ENM_SELCHANGE);
+			cxx::WindowMessage::Send<void>(impl.outputText, EM_SETTEXTMODE, TM_PLAINTEXT | TM_SINGLELEVELUNDO, 0);
+			cxx::WindowMessage::Send<void>(impl.outputText, EM_SETEVENTMASK, 0, ENM_SELCHANGE);
 			// A null device with a zero line width wraps at the window edge, as
 			// upstream's output editors do (`wordWrap: 'on'`); 1 would turn
 			// wrapping off.
-			::SendMessageW(impl.outputText, EM_SETTARGETDEVICE, 0, 0);
+			cxx::WindowMessage::Send<void>(impl.outputText, EM_SETTARGETDEVICE, 0, 0);
 			// Any WM_SETFONT resets the body to the automatic text color; the
 			// subclass repaints the palette colors after each one (#420).
 			::SetWindowSubclass(impl.outputText, Impl::OutputTextSubclassProc,
@@ -2653,8 +2713,8 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kOutputFilterEdit), instance, nullptr);
 		if (impl.outputFilterEdit) {
-			::SendMessageW(impl.outputFilterEdit, EM_SETCUEBANNER, TRUE,
-				reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_OUTPUT_FILTER_PLACEHOLDER)));
+			cxx::WindowMessage::Send<void>(impl.outputFilterEdit, EM_SETCUEBANNER, TRUE,
+				LS(STR_WORKBENCH_PANEL_OUTPUT_FILTER_PLACEHOLDER));
 		}
 		impl.outputClearButton = ::CreateWindowExW(0, L"BUTTON", L"", actionStyle,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kOutputClearButton), instance, nullptr);
@@ -2666,23 +2726,16 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kOutputFindEdit), instance, nullptr);
 		if (impl.outputFindEdit) {
-			::SendMessageW(impl.outputFindEdit, EM_SETCUEBANNER, TRUE,
-				reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_OUTPUT_FIND_PLACEHOLDER)));
+			cxx::WindowMessage::Send<void>(impl.outputFindEdit, EM_SETCUEBANNER, TRUE,
+				LS(STR_WORKBENCH_PANEL_OUTPUT_FIND_PLACEHOLDER));
 		}
 		impl.outputFindCount = ::CreateWindowExW(0, L"STATIC", L"",
 			WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kOutputFindCount), instance, nullptr);
 		if (impl.problemsTooltip) {
-			for (const HWND control : { impl.outputClearButton, impl.outputScrollLockButton,
+			for (const cxx::WindowMessage::Handle control : { impl.outputClearButton, impl.outputScrollLockButton,
 				impl.outputMoreActionsButton }) {
-				if (control == nullptr) continue;
-				TOOLINFOW tool{};
-				tool.cbSize = sizeof(tool);
-				tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-				tool.hwnd = window;
-				tool.uId = reinterpret_cast<UINT_PTR>(control);
-				tool.lpszText = LPSTR_TEXTCALLBACKW;
-				::SendMessageW(impl.problemsTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+				impl.RegisterTooltip(control);
 			}
 			impl.UpdateOutputTooltips();
 		}
@@ -2692,7 +2745,7 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 	}
 	case WM_COMMAND:
 		if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS) {
-			const auto edit = reinterpret_cast<HWND>(lParam);
+			const auto edit = cxx::WindowMessage::Sender(lParam);
 			if (edit == impl.outputFindEdit) ::InvalidateRect(window, &impl.findFrame, FALSE);
 			if (edit == impl.outputFilterEdit || edit == impl.problemsFilterEdit)
 				::InvalidateRect(window, &impl.filterFrame, FALSE);
@@ -2719,7 +2772,7 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 				std::wstring text(static_cast<std::size_t>(std::max(0, length)), L'\0');
 				if (!text.empty()) ::GetWindowTextW(impl.problemsFilterEdit, text.data(),
 					static_cast<int>(text.size() + 1));
-				impl.problemsFilter.text = text;
+				impl.problemsFilter.SetText(std::move(text));
 				impl.RebuildProblemsView();
 			}
 			return 0;
@@ -2734,14 +2787,14 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			return 0;
 		case kOutputSelector:
 			if (HIWORD(wParam) == CBN_SELCHANGE) {
-				const auto selected = static_cast<int>(::SendMessageW(impl.outputSelector, CB_GETCURSEL, 0, 0));
+				const auto selected = static_cast<int>(cxx::WindowMessage::Send(impl.outputSelector, CB_GETCURSEL, 0, 0));
 				if (selected >= 0 && static_cast<std::size_t>(selected) < impl.outputSelectorIds.size()
 					&& !impl.outputSelectorIds[static_cast<std::size_t>(selected)].empty()) {
 					(void)self->RequestOutputChannelSelection(
 						impl.outputSelectorIds[static_cast<std::size_t>(selected)]);
 				} else {
 					// The separator row is not selectable; restore the committed selection.
-					impl.RefreshOutputs();
+					impl.RestoreOutputSelection();
 				}
 			}
 			return 0;
@@ -2812,15 +2865,15 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 	case WM_CTLCOLOREDIT:
 	case WM_CTLCOLORSTATIC: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
-		const auto control = reinterpret_cast<HWND>(lParam);
+		const auto control = cxx::WindowMessage::Sender(lParam);
 		if (control == impl.problemsFilterEdit || control == impl.outputFilterEdit || control == impl.outputFindEdit) {
-			::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
-			::SetBkColor(dc, impl.palette.inputBackground.ToColorRef());
-			::SetDCBrushColor(dc, impl.palette.inputBackground.ToColorRef());
+			::SetTextColor(dc, impl.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+			::SetBkColor(dc, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
+			::SetDCBrushColor(dc, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 			return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 		}
-		::SetBkColor(dc, impl.palette.bottomPanel.ToColorRef());
-		::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
+		::SetBkColor(dc, impl.palette.Color(theme::ColorRole::BottomPanel).ToColorRef());
+		::SetTextColor(dc, impl.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		return reinterpret_cast<LRESULT>(impl.panelBrush);
 	}
 	case WM_NOTIFY: {
@@ -2857,7 +2910,7 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 				}
 				if (ctrl && key.wVKey == 'F') {
 					::SetFocus(impl.problemsFilterEdit);
-					::SendMessageW(impl.problemsFilterEdit, EM_SETSEL, 0, -1);
+					cxx::WindowMessage::Send<void>(impl.problemsFilterEdit, EM_SETSEL, 0, -1);
 					return 0;
 				}
 				if (key.wVKey == VK_ESCAPE) {
@@ -2893,7 +2946,7 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 		const auto paintSurface = [&](HDC surface, const RECT& fillRegion) {
 			if (surface == nullptr) return;
 			const int saved = ::SaveDC(surface);
-			const HBRUSH brush = ::CreateSolidBrush(impl.palette.bottomPanel.ToColorRef());
+			const HBRUSH brush = ::CreateSolidBrush(impl.palette.Color(theme::ColorRole::BottomPanel).ToColorRef());
 			if (brush != nullptr) {
 				::FillRect(surface, &fillRegion, brush);
 				::DeleteObject(brush);
@@ -2910,13 +2963,13 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			// The host only reaches the gaps between children; each child fills the
 			// rest of the rule from its own owner-draw pass.
 			const RECT headerRow{ client.left, client.top, client.right, client.top + headerHeight };
-			FillHeaderRule(surface, headerRow, headerHeight, impl.dpi, impl.palette.border.ToColorRef());
+			FillHeaderRule(surface, headerRow, headerHeight, impl.dpi, impl.palette.Color(theme::ColorRole::Border).ToColorRef());
 			const auto paintInput = [&](const RECT& frame, bool focused) {
 				if (::IsRectEmpty(&frame)) return;
 				const auto fill = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
-				::SetDCBrushColor(surface, impl.palette.inputBackground.ToColorRef());
+				::SetDCBrushColor(surface, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 				::FillRect(surface, &frame, fill);
-				::SetDCBrushColor(surface, (focused ? impl.palette.accent : impl.palette.inputBorder).ToColorRef());
+				::SetDCBrushColor(surface, (focused ? impl.palette.Color(theme::ColorRole::Accent) : impl.palette.Color(theme::ColorRole::InputBorder)).ToColorRef());
 				::FrameRect(surface, &frame, fill);
 			};
 			const auto focus = ::GetFocus();

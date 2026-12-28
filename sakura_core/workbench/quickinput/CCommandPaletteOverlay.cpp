@@ -6,6 +6,7 @@
 */
 #include "StdAfx.h"
 #include "workbench/quickinput/CCommandPaletteOverlay.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/CodiconGlyphTable.h"
 #include "workbench/icons/CodiconsActivityIcons.h"
@@ -20,6 +21,16 @@
 
 namespace workbench::quickinput {
 namespace {
+
+using platform::foundation::CallbackBoundary;
+
+// Keep the exact registration alive through nested calls, including Destroy.
+// Copying std::function itself in a noexcept window procedure can allocate.
+template<class Callback>
+std::shared_ptr<const Callback> RetainCallback(Callback callback)
+{
+	return callback ? std::make_shared<const Callback>(std::move(callback)) : nullptr;
+}
 
 constexpr wchar_t kWindowClassName[] = L"SakuraEditor.Next.CommandPaletteOverlay";
 
@@ -50,10 +61,10 @@ constexpr int kRowCornerRadiusDip = 3;
 	return fallback != nullptr ? std::wstring(fallback) : std::wstring();
 }
 
-void SetControlFont(HWND control, HFONT font) noexcept
+void SetControlFont(cxx::WindowMessage::Handle control, HFONT font) noexcept
 {
 	if (control != nullptr && font != nullptr) {
-		::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+		::SendMessageW(control, WM_SETFONT, cxx::WindowMessage::ToWord(font), TRUE);
 	}
 }
 
@@ -97,7 +108,7 @@ void FillWithColor(HDC dc, const RECT& bounds, COLORREF color) noexcept
 //! Queue a repaint without asking USER to erase the class background first.
 //! The overlay and all of its children paint their complete surfaces, so an
 //! erase pass only exposes a blank intermediate frame while the layout moves.
-void QueueNoEraseInvalidate(HWND window) noexcept
+void QueueNoEraseInvalidate(cxx::WindowMessage::Handle window) noexcept
 {
 	if (window != nullptr) ::InvalidateRect(window, nullptr, FALSE);
 }
@@ -106,7 +117,7 @@ void QueueNoEraseInvalidate(HWND window) noexcept
 //! invalidation is insufficient here because the editor, preview, and workbench
 //! siblings can repaint after the command handler and temporarily cover a newly
 //! shown child. Visibility therefore includes a fully painted overlay subtree.
-void PaintOverlayNow(HWND window) noexcept
+void PaintOverlayNow(cxx::WindowMessage::Handle window) noexcept
 {
 	if (window == nullptr) return;
 	(void)::RedrawWindow(window, nullptr, nullptr,
@@ -116,7 +127,7 @@ void PaintOverlayNow(HWND window) noexcept
 //! A child overlay moving, shrinking, or hiding exposes sibling surfaces in
 //! its old rectangle. SWP_NOREDRAW/SWP_NOCOPYBITS deliberately avoid copying
 //! stale pixels, so the parent owns one synchronous repaint of that rectangle.
-void PaintParentRegionNow(HWND parent, const RECT& bounds) noexcept
+void PaintParentRegionNow(cxx::WindowMessage::Handle parent, const RECT& bounds) noexcept
 {
 	if (parent == nullptr || ::IsRectEmpty(&bounds) != FALSE) return;
 	RECT dirty = bounds;
@@ -192,7 +203,7 @@ ATOM CCommandPaletteOverlay::RegisterWindowClass() noexcept
 	return atom;
 }
 
-bool CCommandPaletteOverlay::Create(HWND parent) noexcept
+bool CCommandPaletteOverlay::Create(cxx::WindowMessage::Handle parent) noexcept
 {
 	if (m_window != nullptr) return m_parent == parent;
 	if (parent == nullptr || ::IsWindow(parent) == FALSE || RegisterWindowClass() == 0) return false;
@@ -220,6 +231,8 @@ bool CCommandPaletteOverlay::Create(HWND parent) noexcept
 
 void CCommandPaletteOverlay::Destroy() noexcept
 {
+	m_sessionOpen = false;
+	++m_contentRevision;
 	if (m_list != nullptr && ::IsWindow(m_list)) {
 		(void)::RemoveWindowSubclass(m_list, &CCommandPaletteOverlay::ListSubclassProc,
 			static_cast<UINT_PTR>(kListControl));
@@ -252,7 +265,6 @@ void CCommandPaletteOverlay::Destroy() noexcept
 	m_wheelDeltaRemainder = 0;
 	m_lastSelectableIndex = -1;
 	m_repairingSelection = false;
-	m_terminalCallbackInProgress = false;
 	m_items.clear();
 	m_lastNotifiedSelectionId.clear();
 	m_selectionNotificationsEnabled = true;
@@ -271,7 +283,9 @@ bool CCommandPaletteOverlay::Show(
 	std::wstring_view initiallySelectedId)
 {
 	if (m_window == nullptr || !::IsWindow(m_window) || items.empty()) return false;
-
+	m_rowPixelOffsets.reserve(items.size() + 1);
+	const auto revision = ++m_contentRevision;
+	m_sessionOpen = true;
 	if (!IsVisible()) {
 		m_previousFocus = ::GetFocus();
 		if (IsPaletteTarget(m_window, m_previousFocus)) m_previousFocus = m_parent;
@@ -295,6 +309,7 @@ bool CCommandPaletteOverlay::Show(
 	}
 	m_suppressInputChange = false;
 	RefreshStrings();
+	if (revision != m_contentRevision) return false;
 	if (m_list != nullptr) ::ShowWindow(m_list, SW_SHOW);
 	if (m_empty != nullptr) ::ShowWindow(m_empty, SW_HIDE);
 	PopulateList(initiallySelectedId);
@@ -314,15 +329,20 @@ bool CCommandPaletteOverlay::ShowInput(
 	std::wstring_view prompt, std::wstring_view placeholder, std::wstring_view value)
 {
 	if (m_window == nullptr || !::IsWindow(m_window)) return false;
-
+	// Allocate before changing mode or suppressing edit notifications.
+	std::wstring nextPrompt(prompt);
+	std::wstring nextPlaceholder(placeholder);
+	const std::wstring initialValue(value);
+	const auto revision = ++m_contentRevision;
+	m_sessionOpen = true;
 	if (!IsVisible()) {
 		m_previousFocus = ::GetFocus();
 		if (IsPaletteTarget(m_window, m_previousFocus)) m_previousFocus = m_parent;
 	}
 	m_inputMode = true;
 	m_suppressInputChange = true;
-	m_inputPrompt.assign(prompt);
-	m_inputPlaceholder.assign(placeholder);
+	m_inputPrompt.swap(nextPrompt);
+	m_inputPlaceholder.swap(nextPlaceholder);
 	m_items.clear();
 	m_lastSelectableIndex = -1;
 	m_lastNotifiedSelectionId.clear();
@@ -331,8 +351,8 @@ bool CCommandPaletteOverlay::ShowInput(
 		::SetWindowTextW(m_prompt, m_inputPrompt.empty() ? L">" : m_inputPrompt.c_str());
 	}
 	if (m_input != nullptr) {
-		::SetWindowTextW(m_input, std::wstring(value).c_str());
-		::SendMessageW(m_input, EM_SETSEL, static_cast<WPARAM>(-1), static_cast<LPARAM>(-1));
+		::SetWindowTextW(m_input, initialValue.c_str());
+		::SendMessageW(m_input, EM_SETSEL, cxx::WindowMessage::ToWord(-1), cxx::WindowMessage::ToLong(-1));
 	}
 	m_suppressInputChange = false;
 	if (m_prompt != nullptr) ::ShowWindow(m_prompt, SW_SHOW);
@@ -340,6 +360,7 @@ bool CCommandPaletteOverlay::ShowInput(
 	if (m_list != nullptr) ::ShowWindow(m_list, SW_HIDE);
 	if (m_empty != nullptr) ::ShowWindow(m_empty, SW_HIDE);
 	RefreshStrings();
+	if (revision != m_contentRevision) return false;
 	Layout();
 	::SetWindowPos(m_window, HWND_TOP, 0, 0, 0, 0,
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
@@ -352,6 +373,8 @@ bool CCommandPaletteOverlay::ShowInput(
 
 void CCommandPaletteOverlay::Hide() noexcept
 {
+	m_sessionOpen = false;
+	const auto revision = ++m_contentRevision;
 	if (m_window == nullptr || !::IsWindow(m_window)) return;
 	RECT previousBounds{};
 	const bool repaintParent = IsVisible()
@@ -362,7 +385,7 @@ void CCommandPaletteOverlay::Hide() noexcept
 	}
 	::ShowWindow(m_window, SW_HIDE);
 	if (repaintParent) PaintParentRegionNow(m_parent, previousBounds);
-	RestoreFocus();
+	if (revision == m_contentRevision) RestoreFocus();
 }
 
 bool CCommandPaletteOverlay::IsVisible() const noexcept
@@ -468,28 +491,39 @@ void CCommandPaletteOverlay::Layout() noexcept
 void CCommandPaletteOverlay::RefreshStrings() noexcept
 {
 	if (m_window == nullptr || !::IsWindow(m_window)) return;
-	QuickInputStrings strings {
-		LocalizedString(STR_WORKBENCH_COMMAND_PALETTE_SEARCH_PLACEHOLDER, L"Type to search commands"),
-		LocalizedString(STR_WORKBENCH_COMMAND_PALETTE_NO_RESULTS, L"No matching commands"),
-	};
-	if (m_stringsCallback) {
-		try {
-			const auto localized = m_stringsCallback();
-			if (localized.allowEmptyPlaceholder || !localized.placeholder.empty()) strings.placeholder = localized.placeholder;
-			if (!localized.noResults.empty()) strings.noResults = localized.noResults;
+	const auto revision = m_contentRevision;
+	const auto callback = m_stringsCallback;
+	const bool resolve = callback && !m_resolvingStrings;
+	if (resolve) m_resolvingStrings = true;
+	const auto strings = resolve
+		? CallbackBoundary::Invoke(*callback, []() noexcept { return QuickInputStrings{}; })
+		: QuickInputStrings{};
+	if (resolve) m_resolvingStrings = false;
+	// A nested Show/Hide owns the text and controls of the next session.
+	if (revision != m_contentRevision || callback != m_stringsCallback) return;
+
+	// Resolve both fallbacks before changing either control. The callback's
+	// snapshot remains intact even when its intentionally empty text is used.
+	std::wstring defaultPlaceholder;
+	std::wstring defaultNoResults;
+	if (!CallbackBoundary::Try([&] {
+		if (m_inputPlaceholder.empty() && !strings.AllowsEmptyPlaceholder() && strings.Placeholder().empty()) {
+			defaultPlaceholder = LocalizedString(STR_WORKBENCH_COMMAND_PALETTE_SEARCH_PLACEHOLDER,
+				L"Type to search commands");
 		}
-		catch (...) {
-			// Keep the command-palette defaults when a caller cannot resolve text.
+		if (strings.NoResults().empty()) {
+			defaultNoResults = LocalizedString(STR_WORKBENCH_COMMAND_PALETTE_NO_RESULTS, L"No matching commands");
 		}
-	}
+	})) return;
 	if (m_empty != nullptr) {
-		::SetWindowTextW(m_empty, strings.noResults.c_str());
+		::SetWindowTextW(m_empty, strings.NoResults().empty() ? defaultNoResults.c_str() : strings.NoResults().c_str());
+		if (revision != m_contentRevision || callback != m_stringsCallback) return;
 	}
 	if (m_input != nullptr) {
-		const std::wstring_view placeholder = !m_inputPlaceholder.empty()
-			? std::wstring_view(m_inputPlaceholder) : std::wstring_view(strings.placeholder);
-		::SendMessageW(m_input, EM_SETCUEBANNER, FALSE,
-			reinterpret_cast<LPARAM>(placeholder.data()));
+		const auto& placeholder = !m_inputPlaceholder.empty() ? m_inputPlaceholder
+			: strings.Placeholder().empty() ? defaultPlaceholder : strings.Placeholder();
+		cxx::WindowMessage::Send<void>(m_input, EM_SETCUEBANNER, FALSE, placeholder.c_str());
+		if (revision != m_contentRevision || callback != m_stringsCallback) return;
 	}
 	if (m_inputMode && m_prompt != nullptr) {
 		::SetWindowTextW(m_prompt, m_inputPrompt.empty() ? L">" : m_inputPrompt.c_str());
@@ -515,32 +549,32 @@ void CCommandPaletteOverlay::SetPalette(const theme::ThemePalette& palette) noex
 
 void CCommandPaletteOverlay::SetStringsCallback(StringsCallback callback)
 {
-	m_stringsCallback = std::move(callback);
+	m_stringsCallback = RetainCallback(std::move(callback));
 	RefreshStrings();
 }
 
 void CCommandPaletteOverlay::SetSearchCallback(SearchCallback callback)
 {
-	m_searchCallback = std::move(callback);
+	m_searchCallback = RetainCallback(std::move(callback));
 }
 
 void CCommandPaletteOverlay::SetSelectionCallback(SelectionCallback callback)
 {
-	m_selectionCallback = std::move(callback);
+	m_selectionCallback = RetainCallback(std::move(callback));
 }
 
 void CCommandPaletteOverlay::SetAcceptCallback(AcceptCallback callback)
 {
-	m_acceptCallback = std::move(callback);
+	m_acceptCallback = RetainCallback(std::move(callback));
 }
 
 void CCommandPaletteOverlay::SetCancelCallback(CancelCallback callback)
 {
-	m_cancelCallback = std::move(callback);
+	m_cancelCallback = RetainCallback(std::move(callback));
 }
 
 LRESULT CALLBACK CCommandPaletteOverlay::WindowProc(
-	HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept
+	cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept
 {
 	auto* self = reinterpret_cast<CCommandPaletteOverlay*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if (message == WM_NCCREATE) {
@@ -554,10 +588,10 @@ LRESULT CALLBACK CCommandPaletteOverlay::WindowProc(
 }
 
 LRESULT CALLBACK CCommandPaletteOverlay::InputSubclassProc(
-	HWND window,
+	cxx::WindowMessage::Handle window,
 	UINT message,
-	WPARAM wParam,
-	LPARAM lParam,
+	cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam,
 	UINT_PTR id,
 	DWORD_PTR data) noexcept
 {
@@ -595,7 +629,7 @@ LRESULT CALLBACK CCommandPaletteOverlay::InputSubclassProc(
 }
 
 LRESULT CALLBACK CCommandPaletteOverlay::ListSubclassProc(
-	HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id,
+	cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR id,
 	DWORD_PTR data) noexcept
 {
 	auto* const self = reinterpret_cast<CCommandPaletteOverlay*>(data);
@@ -637,12 +671,10 @@ LRESULT CALLBACK CCommandPaletteOverlay::ListSubclassProc(
 		// The native LISTBOX has already committed its selection above, so use the
 		// same terminal path as Enter without requiring a second click.
 		const LRESULT hit = ::SendMessageW(window, LB_ITEMFROMPOINT, 0, lParam);
-		const int index = static_cast<int>(LOWORD(hit));
+		const auto index = static_cast<std::size_t>(LOWORD(hit));
 		const bool outside = HIWORD(hit) != 0;
-		if (!outside && index >= 0 && static_cast<std::size_t>(index) < self->m_items.size()
-			&& self->m_items[static_cast<std::size_t>(index)].enabled
-			&& !self->m_items[static_cast<std::size_t>(index)].separator) {
-			(void)::SendMessageW(window, LB_SETCURSEL, static_cast<WPARAM>(index), 0);
+		if (!outside && index < self->m_items.size() && self->m_items[index].Selectable()) {
+			(void)::SendMessageW(window, LB_SETCURSEL, cxx::WindowMessage::ToWord(index), 0);
 			self->EnsureSelectableSelection();
 			self->NotifySelectionChanged();
 			self->Accept();
@@ -663,7 +695,7 @@ LRESULT CALLBACK CCommandPaletteOverlay::ListSubclassProc(
 	return result;
 }
 
-LRESULT CCommandPaletteOverlay::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) noexcept
+LRESULT CCommandPaletteOverlay::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept
 {
 	switch (message) {
 	case WM_CREATE: {
@@ -763,23 +795,23 @@ LRESULT CCommandPaletteOverlay::HandleMessage(UINT message, WPARAM wParam, LPARA
 	case WM_CTLCOLORSTATIC: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
 		::SetBkMode(dc, TRANSPARENT);
-		::SetTextColor(dc, m_palette.secondaryText.ToColorRef());
+		::SetTextColor(dc, m_palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 		return reinterpret_cast<LRESULT>(m_panelBrush != nullptr
 			? m_panelBrush : ::GetSysColorBrush(COLOR_WINDOW));
 	}
 	case WM_CTLCOLOREDIT: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
 		::SetBkMode(dc, OPAQUE);
-		::SetBkColor(dc, m_palette.inputBackground.ToColorRef());
-		::SetTextColor(dc, m_palette.primaryText.ToColorRef());
+		::SetBkColor(dc, m_palette.Color(theme::ColorRole::InputBackground).ToColorRef());
+		::SetTextColor(dc, m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		return reinterpret_cast<LRESULT>(m_inputBrush != nullptr
 			? m_inputBrush : ::GetSysColorBrush(COLOR_WINDOW));
 	}
 	case WM_CTLCOLORLISTBOX: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
 		::SetBkMode(dc, OPAQUE);
-		::SetBkColor(dc, m_palette.quickInputBackground.ToColorRef());
-		::SetTextColor(dc, m_palette.primaryText.ToColorRef());
+		::SetBkColor(dc, m_palette.Color(theme::ColorRole::QuickInputBackground).ToColorRef());
+		::SetTextColor(dc, m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		return reinterpret_cast<LRESULT>(m_panelBrush != nullptr
 			? m_panelBrush : ::GetSysColorBrush(COLOR_WINDOW));
 	}
@@ -812,6 +844,8 @@ LRESULT CCommandPaletteOverlay::HandleMessage(UINT message, WPARAM wParam, LPARA
 		Cancel();
 		return 0;
 	case WM_DESTROY:
+		m_sessionOpen = false;
+		++m_contentRevision;
 		m_overlayScrollbar.Destroy();
 		m_prompt = nullptr;
 		m_input = nullptr;
@@ -849,14 +883,15 @@ void CCommandPaletteOverlay::Layout(int width, int height) noexcept
 		promptWidth = 0;
 	}
 	if (m_inputMode && m_prompt != nullptr) {
-		const std::wstring prompt = ReadWindowText(m_prompt);
+		const std::wstring_view prompt = m_inputPrompt.empty()
+			? std::wstring_view(L">") : std::wstring_view(m_inputPrompt);
 		if (!prompt.empty()) {
 			HDC dc = ::GetDC(m_window);
 			if (dc != nullptr) {
 				const HFONT font = ControlFont(m_font.Get());
 				const HGDIOBJ previous = font != nullptr ? ::SelectObject(dc, font) : nullptr;
 				SIZE extent{};
-				if (::GetTextExtentPoint32W(dc, prompt.c_str(), static_cast<int>(prompt.size()), &extent)) {
+				if (::GetTextExtentPoint32W(dc, prompt.data(), static_cast<int>(prompt.size()), &extent)) {
 					const int topWidth = (std::max)(0,
 						width - horizontalMargin * 2 - closeWidth - gap * 2);
 					const int minimumInputWidth = Scale(120);
@@ -891,36 +926,31 @@ void CCommandPaletteOverlay::Layout(int width, int height) noexcept
 	const int editorHeight = inputGeometry.editor.bottom - inputGeometry.editor.top;
 
 	const UINT commonFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
-	struct Placement {
-		HWND window;
-		int x;
-		int y;
-		int width;
-		int height;
+	struct Placement final {
+		explicit Placement(cxx::WindowMessage::Handle child) noexcept : Placement(child, 0, 0, 0, 0) {}
+		Placement(cxx::WindowMessage::Handle child, int left, int top, int cx, int cy) noexcept
+			: window(child), x(left), y(top), width(cx), height(cy) {}
+
+		const cxx::WindowMessage::Handle window;
+		const int x;
+		const int y;
+		const int width;
+		const int height;
 	};
-	std::array<Placement, 5> placements{};
-	if (m_inputMode) {
-		placements = {{
-			{ m_prompt, horizontalMargin, topInset, promptWidth, rowHeight },
-			{ m_input, inputGeometry.editor.left, inputGeometry.editor.top,
-				editorWidth, editorHeight },
-			{ m_close, (std::max)(horizontalMargin,
-				width - horizontalMargin - closeWidth), topInset, closeWidth, rowHeight },
-			{ m_list, horizontalMargin, listTop, listWidth, 0 },
-			{ m_empty, horizontalMargin, listTop, listWidth, 0 },
-		}};
-	} else {
-		placements = {{
-			{ m_prompt, 0, 0, 0, 0 },
-			{ m_input, inputGeometry.editor.left, inputGeometry.editor.top,
-				editorWidth, editorHeight },
-			{ m_close, 0, 0, 0, 0 },
-			{ m_list, listScrollablePadding, listTop, listWidth,
-				(std::max)(0, listBottom - listTop) },
-			{ m_empty, listScrollablePadding, listTop, listWidth,
-				(std::max)(0, listBottom - listTop) },
-		}};
-	}
+	// Both the deferred pass and its fallback consume the same immutable
+	// rectangle for each control. Hidden list controls still receive zero height.
+	const int listX = m_inputMode ? horizontalMargin : listScrollablePadding;
+	const int listHeight = m_inputMode ? 0 : (std::max)(0, listBottom - listTop);
+	const std::array placements{
+		m_inputMode ? Placement{ m_prompt, horizontalMargin, topInset, promptWidth, rowHeight }
+			: Placement{ m_prompt },
+		Placement{ m_input, static_cast<int>(inputGeometry.editor.left),
+			static_cast<int>(inputGeometry.editor.top), editorWidth, editorHeight },
+		m_inputMode ? Placement{ m_close, (std::max)(horizontalMargin, width - horizontalMargin - closeWidth),
+			topInset, closeWidth, rowHeight } : Placement{ m_close },
+		Placement{ m_list, listX, listTop, listWidth, listHeight },
+		Placement{ m_empty, listX, listTop, listWidth, listHeight },
+	};
 	if (width > 0 && height > 0) {
 		const int radius = (std::min)(Scale(kWidgetCornerRadiusDip),
 			(std::min)(width / 2, height / 2));
@@ -969,8 +999,15 @@ void CCommandPaletteOverlay::PopulateList(std::wstring_view preferredSelectionId
 	// redraw transaction for its result list.
 	::SendMessageW(m_list, WM_SETREDRAW, FALSE, 0);
 	::SendMessageW(m_list, LB_RESETCONTENT, 0, 0);
-	for (const auto& item : m_items) {
-		::SendMessageW(m_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.label.c_str()));
+	for (std::size_t index = 0; index < m_items.size(); ++index) {
+		const auto inserted = ::SendMessageW(m_list, LB_ADDSTRING, 0,
+			cxx::WindowMessage::ToLong(m_items[index].label.c_str()));
+		if (inserted < 0 || static_cast<std::size_t>(inserted) != index) {
+			// A partial owner-drawn list would accept a different command by index.
+			::SendMessageW(m_list, LB_RESETCONTENT, 0, 0);
+			m_items.clear();
+			break;
+		}
 	}
 	RebuildRowPixelOffsets();
 	m_wheelDeltaRemainder = 0;
@@ -978,7 +1015,7 @@ void CCommandPaletteOverlay::PopulateList(std::wstring_view preferredSelectionId
 	int selected = -1;
 	if (!preferredSelectionId.empty()) {
 		for (std::size_t index = 0; index < m_items.size(); ++index) {
-			if (m_items[index].enabled && !m_items[index].separator
+			if (m_items[index].Selectable()
 				&& m_items[index].id == preferredSelectionId) {
 				selected = static_cast<int>(index);
 				break;
@@ -986,7 +1023,7 @@ void CCommandPaletteOverlay::PopulateList(std::wstring_view preferredSelectionId
 		}
 	}
 	for (std::size_t index = 0; index < m_items.size(); ++index) {
-		if (selected < 0 && m_items[index].enabled && !m_items[index].separator) {
+		if (selected < 0 && m_items[index].Selectable()) {
 			selected = static_cast<int>(index);
 			break;
 		}
@@ -1003,22 +1040,27 @@ void CCommandPaletteOverlay::PopulateList(std::wstring_view preferredSelectionId
 void CCommandPaletteOverlay::UpdateSearch() noexcept
 {
 	if (m_input == nullptr || m_inputMode || m_suppressInputChange) return;
-	const auto previousSelectionId = SelectedItemId();
-	NormalizeCommandPaletteInput();
-	const std::wstring value = ReadWindowText(m_input);
-	const std::wstring query(StripCommandPaletteProviderPrefix(value));
-	if (!m_searchCallback) {
-		PopulateList(previousSelectionId);
-		Layout();
-		if (IsVisible()) PaintOverlayNow(m_window);
-		NotifySelectionChanged();
-		return;
-	}
-	try {
-		m_items = m_searchCallback(query);
-	}
-	catch (...) {
-		m_items.clear();
+	if (!m_sessionOpen) return;
+	const auto revision = ++m_contentRevision;
+	const auto callback = m_searchCallback;
+	std::wstring previousSelectionId;
+	std::vector<CommandPaletteItem> results;
+	const bool loaded = CallbackBoundary::Try([&] {
+		previousSelectionId = SelectedItemId();
+		NormalizeCommandPaletteInput();
+		if (!callback || revision != m_contentRevision) return;
+		const auto value = ReadWindowText(m_input);
+		results = (*callback)(StripCommandPaletteProviderPrefix(value));
+	});
+	// Filtering can start a new query or show a different picker synchronously.
+	// Neither a stale answer nor a stale exception can replace its rows.
+	if (revision != m_contentRevision || callback != m_searchCallback) return;
+	if (callback) {
+		if (loaded && CallbackBoundary::Try([&] { m_rowPixelOffsets.reserve(results.size() + 1); })) {
+			m_items = std::move(results);
+		} else {
+			m_items.clear();
+		}
 	}
 	PopulateList(previousSelectionId);
 	Layout();
@@ -1026,7 +1068,7 @@ void CCommandPaletteOverlay::UpdateSearch() noexcept
 	NotifySelectionChanged();
 }
 
-void CCommandPaletteOverlay::NormalizeCommandPaletteInput() noexcept
+void CCommandPaletteOverlay::NormalizeCommandPaletteInput()
 {
 	if (m_input == nullptr || m_inputMode || m_suppressInputChange) return;
 	const std::wstring value = ReadWindowText(m_input);
@@ -1035,7 +1077,7 @@ void CCommandPaletteOverlay::NormalizeCommandPaletteInput() noexcept
 	DWORD selectionStart = 0;
 	DWORD selectionEnd = 0;
 	(void)::SendMessageW(m_input, EM_GETSEL,
-		reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
+		cxx::WindowMessage::ToWord(&selectionStart), cxx::WindowMessage::ToLong(&selectionEnd));
 	std::wstring normalized;
 	normalized.reserve(value.size() + 1);
 	normalized.push_back(L'>');
@@ -1044,7 +1086,7 @@ void CCommandPaletteOverlay::NormalizeCommandPaletteInput() noexcept
 	::SetWindowTextW(m_input, normalized.c_str());
 	m_suppressInputChange = false;
 	const auto clampSelection = [size = normalized.size()](DWORD position) {
-		return static_cast<WPARAM>((std::min)(static_cast<std::size_t>(position + 1), size));
+		return cxx::WindowMessage::ToWord((std::min)(static_cast<std::size_t>(position + 1), size));
 	};
 	(void)::SendMessageW(m_input, EM_SETSEL,
 		clampSelection(selectionStart), clampSelection(selectionEnd));
@@ -1063,11 +1105,11 @@ void CCommandPaletteOverlay::PinCommandPaletteCaret() noexcept
 	DWORD selectionStart = 0;
 	DWORD selectionEnd = 0;
 	(void)::SendMessageW(m_input, EM_GETSEL,
-		reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
+		cxx::WindowMessage::ToWord(&selectionStart), cxx::WindowMessage::ToLong(&selectionEnd));
 	if (selectionStart >= kMarkerLength && selectionEnd >= kMarkerLength) return;
 	(void)::SendMessageW(m_input, EM_SETSEL,
-		static_cast<WPARAM>((std::max)(selectionStart, kMarkerLength)),
-		static_cast<LPARAM>((std::max)(selectionEnd, kMarkerLength)));
+		cxx::WindowMessage::ToWord((std::max)(selectionStart, kMarkerLength)),
+		cxx::WindowMessage::ToLong((std::max)(selectionEnd, kMarkerLength)));
 }
 
 void CCommandPaletteOverlay::MeasureInputLineHeight() noexcept
@@ -1092,8 +1134,7 @@ void CCommandPaletteOverlay::MoveSelection(int direction) noexcept
 		current += direction;
 		if (current < 0) current = count - 1;
 		if (current >= count) current = 0;
-		if (m_items[static_cast<std::size_t>(current)].enabled
-			&& !m_items[static_cast<std::size_t>(current)].separator) {
+		if (m_items[static_cast<std::size_t>(current)].Selectable()) {
 			::SendMessageW(m_list, LB_SETCURSEL, current, 0);
 			m_lastSelectableIndex = current;
 			::InvalidateRect(m_list, nullptr, FALSE);
@@ -1106,17 +1147,16 @@ void CCommandPaletteOverlay::MoveSelection(int direction) noexcept
 
 void CCommandPaletteOverlay::NotifySelectionChanged() noexcept
 {
-	if (!m_selectionNotificationsEnabled || !m_selectionCallback) return;
-	auto selected = SelectedItemId();
-	if (selected.empty() || selected == m_lastNotifiedSelectionId) return;
-	m_lastNotifiedSelectionId = selected;
-	try {
-		m_selectionCallback(std::move(selected));
-	}
-	catch (...) {
-		// Selection previews are advisory. Keep the Quick Pick usable if a
-		// presentation owner cannot render one item.
-	}
+	if (!m_sessionOpen || !m_selectionNotificationsEnabled || !m_selectionCallback) return;
+	const auto callback = m_selectionCallback;
+	// Preview is advisory. Record the id before delivery so a synchronous
+	// repaint cannot send the same preview twice, even if delivery fails.
+	(void)CallbackBoundary::Try([&] {
+		auto selected = SelectedItemId();
+		if (selected.empty() || selected == m_lastNotifiedSelectionId) return;
+		m_lastNotifiedSelectionId = selected;
+		(*callback)(std::move(selected));
+	});
 }
 
 std::wstring CCommandPaletteOverlay::SelectedItemId() const
@@ -1124,8 +1164,7 @@ std::wstring CCommandPaletteOverlay::SelectedItemId() const
 	if (m_list == nullptr) return {};
 	const int selected = static_cast<int>(::SendMessageW(m_list, LB_GETCURSEL, 0, 0));
 	if (selected < 0 || static_cast<std::size_t>(selected) >= m_items.size()
-		|| !m_items[static_cast<std::size_t>(selected)].enabled
-		|| m_items[static_cast<std::size_t>(selected)].separator) {
+		|| !m_items[static_cast<std::size_t>(selected)].Selectable()) {
 		return {};
 	}
 	return m_items[static_cast<std::size_t>(selected)].id;
@@ -1136,19 +1175,17 @@ void CCommandPaletteOverlay::EnsureSelectableSelection() noexcept
 	if (m_list == nullptr || m_repairingSelection || m_items.empty()) return;
 	const int selected = static_cast<int>(::SendMessageW(m_list, LB_GETCURSEL, 0, 0));
 	if (selected >= 0 && static_cast<std::size_t>(selected) < m_items.size()
-		&& m_items[static_cast<std::size_t>(selected)].enabled
-		&& !m_items[static_cast<std::size_t>(selected)].separator) {
+		&& m_items[static_cast<std::size_t>(selected)].Selectable()) {
 		m_lastSelectableIndex = selected;
 		return;
 	}
 
 	int replacement = m_lastSelectableIndex;
 	if (replacement < 0 || static_cast<std::size_t>(replacement) >= m_items.size()
-		|| !m_items[static_cast<std::size_t>(replacement)].enabled
-		|| m_items[static_cast<std::size_t>(replacement)].separator) {
+		|| !m_items[static_cast<std::size_t>(replacement)].Selectable()) {
 		replacement = -1;
 		for (std::size_t index = 0; index < m_items.size(); ++index) {
-			if (m_items[index].enabled && !m_items[index].separator) {
+			if (m_items[index].Selectable()) {
 				replacement = static_cast<int>(index);
 				break;
 			}
@@ -1163,59 +1200,36 @@ void CCommandPaletteOverlay::EnsureSelectableSelection() noexcept
 
 void CCommandPaletteOverlay::Accept() noexcept
 {
-	if (!IsVisible() || m_terminalCallbackInProgress) return;
+	if (!m_sessionOpen || !IsVisible()) return;
+	const auto revision = m_contentRevision;
+	std::wstring answer;
 	if (m_inputMode) {
-		const std::wstring value = ReadWindowText(m_input);
-		const auto callback = m_acceptCallback;
-		m_terminalCallbackInProgress = true;
-		Hide();
-		try {
-			if (callback) callback(value);
-		}
-		catch (...) {
-			// A terminal owner callback must never terminate the editor's UI loop.
-		}
-		m_terminalCallbackInProgress = false;
-		return;
+		if (!CallbackBoundary::Try([&] { answer = ReadWindowText(m_input); })) return;
+	} else {
+		if (!m_list) return;
+		const auto selected = static_cast<std::size_t>(::SendMessageW(m_list, LB_GETCURSEL, 0, 0));
+		if (selected >= m_items.size() || !m_items[selected].Selectable()) return;
+		if (!CallbackBoundary::Try([&] { answer = m_items[selected].id; })) return;
 	}
-	if (m_list == nullptr) return;
-	const int selected = static_cast<int>(::SendMessageW(m_list, LB_GETCURSEL, 0, 0));
-	if (selected < 0 || static_cast<std::size_t>(selected) >= m_items.size()
-		|| !m_items[static_cast<std::size_t>(selected)].enabled
-		|| m_items[static_cast<std::size_t>(selected)].separator) {
-		return;
-	}
-	std::wstring commandId = m_items[static_cast<std::size_t>(selected)].id;
+	if (revision != m_contentRevision) return;
 	const auto callback = m_acceptCallback;
-	m_terminalCallbackInProgress = true;
 	Hide();
-	try {
-		if (callback) callback(std::move(commandId));
-	}
-	catch (...) {
-		// A terminal owner callback must never terminate the editor's UI loop.
-	}
-	m_terminalCallbackInProgress = false;
+	// The old session is terminal. Its owner may open a new picker, replace
+	// the registration or destroy the overlay. Do not write through this after delivery.
+	if (callback) (void)CallbackBoundary::Try([&] { (*callback)(std::move(answer)); });
 }
 
 void CCommandPaletteOverlay::Cancel() noexcept
 {
-	if (!IsVisible() || m_terminalCallbackInProgress) return;
+	if (!m_sessionOpen || !IsVisible()) return;
 	const auto callback = m_cancelCallback;
-	m_terminalCallbackInProgress = true;
 	Hide();
-	try {
-		if (callback) callback();
-	}
-	catch (...) {
-		// See Accept: cancellation is a terminal UI event, not an exception path.
-	}
-	m_terminalCallbackInProgress = false;
+	if (callback) (void)CallbackBoundary::Try(*callback);
 }
 
 void CCommandPaletteOverlay::RestoreFocus() noexcept
 {
-	const HWND restore = m_previousFocus;
+	const auto restore = m_previousFocus;
 	m_previousFocus = nullptr;
 	if (restore != nullptr && ::IsWindow(restore) && !IsPaletteTarget(m_window, restore)) {
 		::SetFocus(restore);
@@ -1226,7 +1240,7 @@ void CCommandPaletteOverlay::RestoreFocus() noexcept
 
 void CCommandPaletteOverlay::Paint(HDC dc, const RECT&) noexcept
 {
-	const COLORREF panelColor = m_palette.quickInputBackground.ToColorRef();
+	const COLORREF panelColor = m_palette.Color(theme::ColorRole::QuickInputBackground).ToColorRef();
 	RECT frame{};
 	::GetClientRect(m_window, &frame);
 	const COLORREF surface = panelColor == 0 ? kFallbackPanel : panelColor;
@@ -1248,18 +1262,18 @@ void CCommandPaletteOverlay::Paint(HDC dc, const RECT&) noexcept
 	::InflateRect(&surfaceFrame, -shadowWidth, -shadowWidth);
 	const int surfaceRadius = (std::max)(0, frameRadius - shadowWidth);
 	FillRoundedRect(dc, surfaceFrame, surfaceRadius * 2, surface);
-	FrameRoundedRect(dc, frame, frameRadius * 2, m_palette.border.ToColorRef());
+	FrameRoundedRect(dc, frame, frameRadius * 2, m_palette.Color(theme::ColorRole::Border).ToColorRef());
 	if (m_input != nullptr && ::IsWindowVisible(m_input) != FALSE) {
 		const RECT inputFrame = m_inputFrame;
 		if (inputFrame.right > inputFrame.left && inputFrame.bottom > inputFrame.top) {
 			const int inputRadius = Scale(kInputCornerRadiusDip);
 			FillRoundedRect(dc, inputFrame, inputRadius * 2,
-				m_palette.inputBackground.ToColorRef());
+				m_palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 			// Command Palette keeps the provider marker inside the focused input
 			// control.  VS Code exposes that focus with the blue focusBorder; the
 			// generic ShowInput contract retains its neutral input.border frame.
 			const COLORREF inputBorder = m_inputMode
-				? m_palette.inputBorder.ToColorRef() : m_palette.accent.ToColorRef();
+				? m_palette.Color(theme::ColorRole::InputBorder).ToColorRef() : m_palette.Color(theme::ColorRole::Accent).ToColorRef();
 			FrameRoundedRect(dc, inputFrame, inputRadius * 2,
 				inputBorder);
 		}
@@ -1272,17 +1286,17 @@ void CCommandPaletteOverlay::DrawItem(const DRAWITEMSTRUCT& draw) noexcept
 	const bool valid = draw.itemID < m_items.size();
 	const bool separator = valid && m_items[draw.itemID].separator;
 	const bool selected = !separator && (draw.itemState & ODS_SELECTED) != 0;
-	const bool enabled = valid && m_items[draw.itemID].enabled && !separator;
+	const bool enabled = valid && m_items[draw.itemID].Selectable();
 	// Selection is a quiet list-surface elevation. The accent is reserved for
 	// focus/action affordances; using it as a full row fill makes the light
 	// Sakura palette look like a banner instead of a Quick Pick selection.
 	const COLORREF background = selected
-		? m_palette.listActiveSelectionBackground.ToColorRef()
-		: m_palette.quickInputBackground.ToColorRef();
+		? m_palette.Color(theme::ColorRole::ListActiveSelectionBackground).ToColorRef()
+		: m_palette.Color(theme::ColorRole::QuickInputBackground).ToColorRef();
 	// LISTBOX gives owner-draw rows a square band.  Clear that band first, then
 	// paint the actual row with VS Code's 3-DIP radius so the list's six-DIP
 	// scrollable side padding remains visible at both corners.
-	FillWithColor(draw.hDC, bounds, m_palette.quickInputBackground.ToColorRef());
+	FillWithColor(draw.hDC, bounds, m_palette.Color(theme::ColorRole::QuickInputBackground).ToColorRef());
 	if (selected) {
 		const int rowHalfWidth = static_cast<int>((bounds.right - bounds.left) / 2);
 		const int rowHalfHeight = static_cast<int>((bounds.bottom - bounds.top) / 2);
@@ -1305,7 +1319,7 @@ void CCommandPaletteOverlay::DrawItem(const DRAWITEMSTRUCT& draw) noexcept
 		heading.top += Scale(3);
 		heading.bottom = heading.top + lineHeight;
 		::SetBkMode(draw.hDC, TRANSPARENT);
-		::SetTextColor(draw.hDC, m_palette.secondaryText.ToColorRef());
+		::SetTextColor(draw.hDC, m_palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 		const HFONT oldFont = reinterpret_cast<HFONT>(::SelectObject(
 			draw.hDC, ControlFont(m_font.Get())));
 		::DrawTextW(draw.hDC, item.label.c_str(), -1, &heading,
@@ -1325,11 +1339,11 @@ void CCommandPaletteOverlay::DrawItem(const DRAWITEMSTRUCT& draw) noexcept
 	detail.top = label.top + lineHeight;
 	detail.bottom = detail.top + lineHeight;
 	const COLORREF labelColor = selected
-		? m_palette.listActiveSelectionForeground.ToColorRef()
-		: (enabled ? m_palette.primaryText.ToColorRef() : m_palette.disabledText.ToColorRef());
+		? m_palette.Color(theme::ColorRole::ListActiveSelectionForeground).ToColorRef()
+		: (enabled ? m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef() : m_palette.Color(theme::ColorRole::DisabledText).ToColorRef());
 	const COLORREF detailColor = selected
-		? m_palette.listActiveSelectionForeground.ToColorRef()
-		: (enabled ? m_palette.descriptionText.ToColorRef() : m_palette.disabledText.ToColorRef());
+		? m_palette.Color(theme::ColorRole::ListActiveSelectionForeground).ToColorRef()
+		: (enabled ? m_palette.Color(theme::ColorRole::DescriptionText).ToColorRef() : m_palette.Color(theme::ColorRole::DisabledText).ToColorRef());
 	::SetBkMode(draw.hDC, TRANSPARENT);
 	::SetTextColor(draw.hDC, labelColor);
 	const HFONT oldFont = reinterpret_cast<HFONT>(::SelectObject(draw.hDC, ControlFont(m_font.Get())));
@@ -1370,8 +1384,8 @@ void CCommandPaletteOverlay::DrawCloseButton(const DRAWITEMSTRUCT& draw) noexcep
 {
 	const bool selected = (draw.itemState & (ODS_SELECTED | ODS_HOTLIGHT)) != 0;
 	FillWithColor(draw.hDC, draw.rcItem,
-		selected ? m_palette.listHoverBackground.ToColorRef()
-			: m_palette.quickInputBackground.ToColorRef());
+		selected ? m_palette.Color(theme::ColorRole::ListHoverBackground).ToColorRef()
+			: m_palette.Color(theme::ColorRole::QuickInputBackground).ToColorRef());
 	const int width = static_cast<int>(draw.rcItem.right - draw.rcItem.left);
 	const int height = static_cast<int>(draw.rcItem.bottom - draw.rcItem.top);
 	const int side = (std::min)(Scale(18), (std::min)(width, height));
@@ -1381,14 +1395,14 @@ void CCommandPaletteOverlay::DrawCloseButton(const DRAWITEMSTRUCT& draw) noexcep
 		draw.rcItem.left + (draw.rcItem.right - draw.rcItem.left - side) / 2 + side,
 		draw.rcItem.top + (draw.rcItem.bottom - draw.rcItem.top - side) / 2 + side };
 	const auto glyph = workbench::icons::FindCodiconGlyph(L"close");
-	const COLORREF color = m_palette.secondaryText.ToColorRef();
+	const COLORREF color = m_palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 	if (!PaintFontGlyph(draw.hDC, iconBox, AcquireCodiconFont(side), glyph.value_or(L'\0'), color)) {
 		workbench::icons::codicons::Draw(draw.hDC, iconBox,
 			workbench::icons::codicons::Icon::Close, color);
 	}
 }
 
-void CCommandPaletteOverlay::ScrollListByWheel(WPARAM wParam) noexcept
+void CCommandPaletteOverlay::ScrollListByWheel(cxx::WindowMessage::Word wParam) noexcept
 {
 	if (m_list == nullptr) return;
 	const int count = static_cast<int>(::SendMessageW(m_list, LB_GETCOUNT, 0, 0));
@@ -1428,7 +1442,7 @@ void CCommandPaletteOverlay::ScrollListByWheel(WPARAM wParam) noexcept
 	const int next = static_cast<int>((std::clamp)(
 		static_cast<long long>(top) + rowDelta, 0LL, static_cast<long long>(count - 1)));
 	if (next == top) return;
-	(void)::SendMessageW(m_list, LB_SETTOPINDEX, static_cast<WPARAM>(next), 0);
+	(void)::SendMessageW(m_list, LB_SETTOPINDEX, cxx::WindowMessage::ToWord(next), 0);
 	(void)::RedrawWindow(m_list, nullptr, nullptr,
 		RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
 	UpdateOverlayScrollbar();
@@ -1453,7 +1467,7 @@ void CCommandPaletteOverlay::ScrollListToPixelOffset(int pixelOffset) noexcept
 		const auto nearest = requested - *lower <= *upper - requested ? lower : upper;
 		row = static_cast<std::size_t>(nearest - m_rowPixelOffsets.begin());
 	}
-	(void)::SendMessageW(m_list, LB_SETTOPINDEX, static_cast<WPARAM>(row), 0);
+	(void)::SendMessageW(m_list, LB_SETTOPINDEX, cxx::WindowMessage::ToWord(row), 0);
 	(void)::RedrawWindow(m_list, nullptr, nullptr,
 		RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
 	// ScrollToPosition refreshes the overlay after this callback. Publish the
@@ -1507,7 +1521,7 @@ void CCommandPaletteOverlay::UpdateOverlayScrollbar() noexcept
 	const UINT dpi = m_window != nullptr ? ::GetDpiForWindow(m_window) : USER_DEFAULT_SCREEN_DPI;
 	m_overlayScrollbar.SetDpi(dpi == 0 ? USER_DEFAULT_SCREEN_DPI : dpi);
 	m_overlayScrollbar.SetColors(workbench::controls::ResolveOverlayScrollbarColors(
-		m_palette, m_palette.quickInputBackground));
+		m_palette, m_palette.Color(theme::ColorRole::QuickInputBackground)));
 	m_overlayScrollbar.SetScrollModel(ListScrollModel());
 	m_overlayScrollbar.Update();
 }
@@ -1548,8 +1562,8 @@ void CCommandPaletteOverlay::ReleaseCodiconFont() noexcept
 void CCommandPaletteOverlay::RebuildBrushes() noexcept
 {
 	ResetBrushes();
-	m_panelBrush = ::CreateSolidBrush(m_palette.quickInputBackground.ToColorRef());
-	m_inputBrush = ::CreateSolidBrush(m_palette.inputBackground.ToColorRef());
+	m_panelBrush = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::QuickInputBackground).ToColorRef());
+	m_inputBrush = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 }
 
 void CCommandPaletteOverlay::ResetBrushes() noexcept
@@ -1570,13 +1584,13 @@ int CCommandPaletteOverlay::Scale(int value) const noexcept
 	return ::MulDiv(value, static_cast<int>(dpi != 0 ? dpi : USER_DEFAULT_SCREEN_DPI), USER_DEFAULT_SCREEN_DPI);
 }
 
-bool CCommandPaletteOverlay::IsPaletteTarget(HWND palette, HWND target) noexcept
+bool CCommandPaletteOverlay::IsPaletteTarget(cxx::WindowMessage::Handle palette, cxx::WindowMessage::Handle target) noexcept
 {
 	return palette != nullptr && target != nullptr
 		&& (target == palette || ::IsChild(palette, target) != FALSE);
 }
 
-std::wstring CCommandPaletteOverlay::ReadWindowText(HWND window)
+std::wstring CCommandPaletteOverlay::ReadWindowText(cxx::WindowMessage::Handle window)
 {
 	if (window == nullptr) return {};
 	const int length = ::GetWindowTextLengthW(window);

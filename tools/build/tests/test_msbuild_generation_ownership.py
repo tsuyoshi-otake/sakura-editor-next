@@ -20,6 +20,52 @@ MSBUILD_NS = "{http://schemas.microsoft.com/developer/msbuild/2003}"
 
 
 class MsbuildGenerationOwnershipTests(unittest.TestCase):
+    def test_native_include_roots_are_relative_to_the_project(self) -> None:
+        # Cppcheck's VCXPROJ importer otherwise resolves a relative directory
+        # from the translation unit, losing headers for nested sources.
+        for name in ("sakura", "tests1"):
+            project = ET.parse(REPO_ROOT / "sakura_core" / f"{name}.vcxproj")
+            for tool in ("ClCompile", "ResourceCompile"):
+                with self.subTest(project=name, tool=tool):
+                    nodes = project.findall(
+                        f".//{MSBUILD_NS}{tool}/{MSBUILD_NS}AdditionalIncludeDirectories"
+                    )
+                    self.assertTrue(nodes)
+                    for node in nodes:
+                        directories = (node.text or "").split(";")
+                        self.assertEqual(directories[-1], "%(AdditionalIncludeDirectories)")
+                        self.assertIn("$(ProjectDir)include", directories)
+                        self.assertIn("$(ProjectDir).", directories)
+                        for directory in directories[:-1]:
+                            self.assertTrue(directory.startswith("$(ProjectDir)"), directory)
+
+    def test_generated_headers_are_imported_as_a_property_sheet(self) -> None:
+        # Cppcheck only follows imports in a PropertySheets group. MSBuild
+        # also accepts a direct Import, so a successful compile alone can miss this.
+        for name in ("sakura", "tests1"):
+            with self.subTest(project=name):
+                project = ET.parse(REPO_ROOT / "sakura_core" / f"{name}.vcxproj")
+                sheets = project.findall(
+                    f"{MSBUILD_NS}ImportGroup[@Label='PropertySheets']/{MSBUILD_NS}Import"
+                )
+                self.assertEqual(
+                    1,
+                    sum(item.get("Project") == r"..\src\main\msbuild\cmake.props" for item in sheets),
+                )
+
+    def test_generated_objects_carry_their_own_codeview_records(self) -> None:
+        # Consumers link these objects from a different output directory. /Zi
+        # would require the original compiler PDB at each link (LNK4099).
+        projects = REPO_ROOT / "src/main/modules/generated/msbuild/projects"
+        for component in ("sakura_uri", "sakura_terminal_tools", "sakura_uri_tests"):
+            with self.subTest(component=component):
+                root = ET.parse(projects / f"{component}.vcxproj").getroot()
+                options = root.findall(f"{MSBUILD_NS}ItemDefinitionGroup/{MSBUILD_NS}ClCompile")
+                self.assertTrue(options)
+                for item in options:
+                    self.assertEqual(item.findtext(f"{MSBUILD_NS}DebugInformationFormat"), "OldStyle")
+                    self.assertIsNone(item.find(f"{MSBUILD_NS}ProgramDataBaseFileName"))
+
     def test_uri_tests_are_owned_only_by_the_split_runner(self) -> None:
         removed_source = "UriIdentityTest.cpp"
         self.assertFalse(REPO_ROOT.joinpath("src/test/cpp/tests1/platform", removed_source).exists())

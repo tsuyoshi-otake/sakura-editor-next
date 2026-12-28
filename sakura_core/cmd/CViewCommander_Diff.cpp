@@ -28,6 +28,7 @@
 #include "charset/CCodeMediator.h"
 #include "charset/CCodePage.h"
 #include "env/CShareData.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "util/window.h"
 #include "util/os.h"
 #include "_main/CMutex.h"
@@ -37,26 +38,26 @@
 /*!
 	@return true:正常終了 / false:エラー終了
 */
-static bool Commander_COMPARE_core(CViewCommander& commander, bool& bDifferent, HWND hwnd, CLogicPoint& poSrc, CLogicPoint& poDes)
+static bool Commander_COMPARE_core(CViewCommander& commander, bool& bDifferent, cxx::WindowMessage::Handle hwnd, CLogicPoint& poSrc, CLogicPoint& poDes)
 {
-	const wchar_t*	pLineSrc;
-	CLogicInt		nLineLenSrc;
-	const wchar_t*	pLineDes;
-	int			nLineLenDes;
-	int max_size = (int)GetDllShareData().m_sWorkBuffer.GetWorkBufferCount<EDIT_CHAR>();
+	auto& workBuffer = commander.GetEditWindow()->GetShareData()->Exchange();
+	const int max_size = static_cast<int>(workBuffer.GetWorkBufferCount<EDIT_CHAR>());
 	const CDocLineMgr& docMgr = commander.GetDocument()->m_cDocLineMgr;
 
 	bDifferent = true;
 	{
-		pLineDes = GetDllShareData().m_sWorkBuffer.GetWorkBuffer<const EDIT_CHAR>();
+		const auto* pLineDes = workBuffer.GetWorkBuffer<const EDIT_CHAR>();
 		int nLineOffset = 0;
 		for(;;){
-			pLineSrc = docMgr.GetLine(poSrc.y)->GetDocLineStrWithEOL(&nLineLenSrc);
+			int nLineLenDes;
+			CLogicInt nLineLenSrc;
+			const auto* pLineSrc = CDocLine::GetDocLineStrWithEOL_Safe(docMgr.GetLine(poSrc.y), &nLineLenSrc);
 			do{
 				// m_sWorkBuffer#m_Workの排他制御。外部コマンド出力/TraceOut/Diffが対象
 				LockGuard<CMutex> guard( CShareData::GetMutexShareWork() );
 				// 行(改行単位)データの要求
-				nLineLenDes = (int)::SendMessageW( hwnd, MYWM_GETLINEDATA, poDes.y, nLineOffset );
+				nLineLenDes = cxx::WindowMessage::Send<int>(
+					hwnd, MYWM_GETLINEDATA, static_cast<int>(poDes.y), nLineOffset);
 				if( nLineLenDes < 0 ){
 					return false;
 				}
@@ -86,8 +87,8 @@ static bool Commander_COMPARE_core(CViewCommander& commander, bool& bDifferent, 
 						if( pLineSrc[poSrc.x] != pLineDes[poDes.x - nLineOffset] ){
 							return true;
 						}
-						poSrc.x++;
-						poDes.x++;
+						++poSrc.x;
+						++poDes.x;
 					}
 				}
 				nLineOffset += max_size;
@@ -97,9 +98,9 @@ static bool Commander_COMPARE_core(CViewCommander& commander, bool& bDifferent, 
 				return true;
 			}
 			poSrc.x = 0;
-			poSrc.y++;
+			++poSrc.y;
 			poDes.x = 0;
-			poDes.y++;
+			++poDes.y;
 			nLineOffset = 0;
 		}
 	}
@@ -108,36 +109,24 @@ static bool Commander_COMPARE_core(CViewCommander& commander, bool& bDifferent, 
 /* ファイル内容比較 */
 void CViewCommander::Command_COMPARE( void )
 {
-	HWND		hwndCompareWnd = nullptr;
-	CDlgCompare	cDlgCompare;
-	HWND		hwndMsgBox;	//@@@ 2003.06.12 MIK
+	cxx::WindowMessage::Handle hwndCompareWnd = nullptr;
 
 	/* 比較後、左右に並べて表示 */
-	cDlgCompare.m_bCompareAndTileHorz = GetDllShareData().m_Common.m_sCompare.m_bCompareAndTileHorz;
+	CDlgCompare cDlgCompare(m_pCommanderView->ViewSettings().m_sCompare.m_bCompareAndTileHorz != FALSE);
 	BOOL bDlgCompareResult = cDlgCompare.DoModal(
 		G_AppInstance(),
 		m_pCommanderView->GetHwnd(),
-		(LPARAM)GetDocument(),
 		GetDocument()->m_cDocFile.GetFilePath(),
-		&hwndCompareWnd
+		hwndCompareWnd
 	);
-	if( !bDlgCompareResult ){
+	if (bDlgCompareResult != TRUE || !hwndCompareWnd) {
 		return;
 	}
 	/* 比較後、左右に並べて表示 */
-	GetDllShareData().m_Common.m_sCompare.m_bCompareAndTileHorz = cDlgCompare.m_bCompareAndTileHorz;
-
-	//タブウインドウ時は禁止	//@@@ 2003.06.12 MIK
-	if( FALSE != GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd
-	 && !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin )
-	{
-		hwndMsgBox = m_pCommanderView->GetHwnd();
-		GetDllShareData().m_Common.m_sCompare.m_bCompareAndTileHorz = FALSE;
-	}
-	else
-	{
-		hwndMsgBox = hwndCompareWnd;
-	}
+	auto& shared = *GetEditWindow()->GetShareData();
+	const bool grouped = legacy::shareddata::OpenSharedDataCapabilities(shared).Settings().GroupsTabsInOneWindow();
+	shared.EditCommonSettings().m_sCompare.m_bCompareAndTileHorz = !grouped && cDlgCompare.TileHorizontally();
+	const auto hwndMsgBox = grouped ? m_pCommanderView->GetHwnd() : hwndCompareWnd;
 
 	/*
 	  カーソル位置変換
@@ -155,7 +144,7 @@ void CViewCommander::Command_COMPARE( void )
 	CLogicPoint	poDes;
 	{
 		::SendMessageAny( hwndCompareWnd, MYWM_GETCARETPOS, 0, 0 );
-		CLogicPoint* ppoCaretDes = &(GetDllShareData().m_sWorkBuffer.m_LogicPoint);
+		const CLogicPoint* ppoCaretDes = &(GetEditWindow()->GetShareData()->Exchange().Caret());
 		poDes.x = ppoCaretDes->x;
 		poDes.y = ppoCaretDes->y;
 	}
@@ -166,10 +155,8 @@ void CViewCommander::Command_COMPARE( void )
 	/* 比較後、左右に並べて表示 */
 //From Here Oct. 10, 2000 JEPRO	チェックボックスをボタン化すれば以下の行(To Here まで)は不要のはずだが
 //	うまくいかなかったので元に戻してある…
-	if( GetDllShareData().m_Common.m_sCompare.m_bCompareAndTileHorz ){
-		HWND* phwndArr = new HWND[2];
-		phwndArr[0] = GetMainWindow();
-		phwndArr[1] = hwndCompareWnd;
+	if( m_pCommanderView->ViewSettings().m_sCompare.m_bCompareAndTileHorz ){
+		const cxx::WindowMessage::Handle phwndArr[]{GetMainWindow(), hwndCompareWnd};
 		
 		int i;	// Jan. 28, 2002 genta ループ変数 intの宣言を前に出した．
 				// 互換性対策．forの()内で宣言すると古い規格と新しい規格で矛盾するので．
@@ -192,7 +179,6 @@ void CViewCommander::Command_COMPARE( void )
 			);
 		}
 //		::TileWindows( NULL, MDITILE_VERTICAL, NULL, 2, phwndArr );
-		delete [] phwndArr;
 	}
 //To Here Oct. 10, 2000
 
@@ -205,11 +191,11 @@ void CViewCommander::Command_COMPARE( void )
 		/* カーソルを移動させる
 			比較相手は、別プロセスなのでメッセージを飛ばす。
 		*/
-		GetDllShareData().m_sWorkBuffer.m_LogicPoint = poDes;
+		GetEditWindow()->GetShareData()->Exchange().Caret() = poDes;
 		::SendMessageAny( hwndCompareWnd, MYWM_SETCARETPOS, 0, 0 );
 
 		/* カーソルを移動させる */
-		GetDllShareData().m_sWorkBuffer.m_LogicPoint = poSrc;
+		GetEditWindow()->GetShareData()->Exchange().Caret() = poSrc;
 		::PostMessageAny( GetMainWindow(), MYWM_SETCARETPOS, 0, 0 );
 		TopWarningMessage( hwndMsgBox, LS(STR_ERR_CEDITVIEW_CMD23) );	// 位置を変更してからメッセージ	2008/4/27 Uchi
 	}
@@ -226,7 +212,7 @@ static ECodeType GetFileCharCode( LPCWSTR pszFile )
 	if( !CDocTypeManager().GetTypeConfigMini( CDocTypeManager().GetDocumentTypeOfPath( pszFile ), &typeMini ) ){
 		return CODE_ERROR;
 	}
-	return CCodeMediator(typeMini->m_encoding).CheckKanjiCodeOfFile( pszFile );
+	return CCodeMediator(typeMini->Encoding()).CheckKanjiCodeOfFile( pszFile );
 }
 
 static ECodeType GetDiffCreateTempFileCode(ECodeType code)
@@ -324,10 +310,9 @@ void CViewCommander::Command_Diff_Dialog( void )
 	int nDiffDlgResult = cDlgDiff.DoModal(
 		G_AppInstance(),
 		m_pCommanderView->GetHwnd(),
-		(LPARAM)GetDocument(),
 		GetDocument()->m_cDocFile.GetFilePath()
 	);
-	if( !nDiffDlgResult ){
+	if (nDiffDlgResult != TRUE) {
 		return;
 	}
 	
@@ -335,11 +320,12 @@ void CViewCommander::Command_Diff_Dialog( void )
 	WCHAR	szTmpFile1[_MAX_PATH * 2];
 	ECodeType code = GetDocument()->GetDocumentEncoding();
 	ECodeType saveCode = GetDiffCreateTempFileCode(code);
-	ECodeType code2 = cDlgDiff.m_nCodeTypeDst;
+	const auto& destination = cDlgDiff.Destination();
+	ECodeType code2 = destination.Encoding();
 	if( CODE_ERROR == code2 ){
-		if( cDlgDiff.m_szFile2[0] != L'\0' ){
+		if( destination.Path()[0] != L'\0' ){
 			// ファイル名指定
-			code2 = GetFileCharCode(cDlgDiff.m_szFile2);
+			code2 = GetFileCharCode(destination.Path());
 		}
 	}
 	ECodeType saveCode2 = GetDiffCreateTempFileCode(code2);
@@ -362,13 +348,13 @@ void CViewCommander::Command_Diff_Dialog( void )
 	// UNICODE,UNICODEBEの場合は常に一時ファイルでUTF-8にする
 	WCHAR	szTmpFile2[_MAX_PATH * 2];
 	// 2014.06.25 ファイル名がない(=無題,Grep,アウトプット)もTmpFileModeにする
-	bool bTmpFileMode = cDlgDiff.m_bIsModifiedDst || code2 != saveCode2 || cDlgDiff.m_szFile2[0] == L'\0';
+	bool bTmpFileMode = destination.IsModified() || code2 != saveCode2 || destination.Path()[0] == L'\0';
 	if( !bTmpFileMode ){
 		// 未変更でファイルありでASCII系コードの場合のみ,そのままファイルを利用する
-		wcscpy( szTmpFile2, cDlgDiff.m_szFile2 );
-	}else if( cDlgDiff.m_hWnd_Dst ){
+		wcscpy( szTmpFile2, destination.Path() );
+	}else if( cDlgDiff.DestinationWindow() ){
 		// ファイル一覧から選択
-		if( m_pCommanderView->MakeDiffTmpFile( szTmpFile2, cDlgDiff.m_hWnd_Dst, saveCode2, cDlgDiff.m_bBomDst ) ){
+		if( m_pCommanderView->MakeDiffTmpFile( szTmpFile2, cDlgDiff.DestinationWindow(), saveCode2, destination.HasBom() ) ){
 			bTmpFile2 = true;
 		}else {
 			if( bTmpFile1 ) _wunlink( szTmpFile1 );
@@ -376,7 +362,7 @@ void CViewCommander::Command_Diff_Dialog( void )
 		}
 	}else{
 		// ファイル名指定で非ASCII系だった場合
-		if( m_pCommanderView->MakeDiffTmpFile2( szTmpFile2, cDlgDiff.m_szFile2, code2, saveCode2 ) ){
+		if( m_pCommanderView->MakeDiffTmpFile2( szTmpFile2, destination.Path(), code2, saveCode2 ) ){
 			bTmpFile2 = true;
 		}else{
 			// Error
@@ -391,7 +377,7 @@ void CViewCommander::Command_Diff_Dialog( void )
 	}
 
 	//差分表示
-	m_pCommanderView->ViewDiffInfo(szTmpFile1, szTmpFile2, cDlgDiff.m_nDiffFlgOpt, bUTF8io);
+	m_pCommanderView->ViewDiffInfo(szTmpFile1, szTmpFile2, cDlgDiff.Options(), bUTF8io);
 	
 	//一時ファイルを削除する
 	if( bTmpFile1 ) _wunlink( szTmpFile1 );
@@ -430,7 +416,7 @@ re_do:;
 		GetCaret().MoveCursor( ptXY_Layout, true );
 	}
 
-	if( GetDllShareData().m_Common.m_sSearch.m_bSearchAll ){
+	if( m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll ){
 		// 見つからなかった。かつ、最初の検索
 		if( !bFound	&& bRedo ){
 			ptXY.y = 0 - 1;	// 1個手前を指定
@@ -480,7 +466,7 @@ re_do:;
 		GetCaret().MoveCursor( ptXY_Layout, true );
 	}
 
-	if( GetDllShareData().m_Common.m_sSearch.m_bSearchAll ){
+	if( m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll ){
 		// 見つからなかった、かつ、最初の検索
 		if( !bFound	&& bRedo ){
 			// 2011.02.02 m_cLayoutMgr→m_cDocLineMgr

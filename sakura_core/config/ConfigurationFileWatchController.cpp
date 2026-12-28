@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "config/ConfigurationFileWatchController.h"
 
@@ -21,6 +22,7 @@
 namespace config {
 namespace {
 
+using platform::foundation::CallbackBoundary;
 using platform::filesystem::EFileWatchEventType;
 using platform::filesystem::FileWatchEvent;
 using platform::filesystem::FileWatchOptions;
@@ -33,7 +35,7 @@ std::optional<Uri> ParentDirectory(const Uri& resource)
 	const auto separator = resource.Path().find_last_of(L'/');
 	if (separator == std::wstring::npos || separator == 0) return std::nullopt;
 	return Uri::FromComponents(resource.Scheme(), resource.Authority(), resource.Path().substr(0, separator),
-		std::nullopt, std::nullopt, resource.HasAuthority()).value;
+		std::nullopt, std::nullopt, resource.HasAuthority()).ToOptional();
 }
 
 std::optional<Uri> VscodeDirectory(const Uri& folder)
@@ -43,7 +45,7 @@ std::optional<Uri> VscodeDirectory(const Uri& folder)
 	if (path.back() != L'/') path.push_back(L'/');
 	path += L".vscode";
 	return Uri::FromComponents(folder.Scheme(), folder.Authority(), std::move(path),
-		std::nullopt, std::nullopt, folder.HasAuthority()).value;
+		std::nullopt, std::nullopt, folder.HasAuthority()).ToOptional();
 }
 
 std::optional<Uri> SettingsInVscode(const Uri& folder)
@@ -51,7 +53,7 @@ std::optional<Uri> SettingsInVscode(const Uri& folder)
 	auto directory = VscodeDirectory(folder);
 	if (!directory) return std::nullopt;
 	return Uri::FromComponents(directory->Scheme(), directory->Authority(), directory->Path() + L"/settings.json",
-		std::nullopt, std::nullopt, directory->HasAuthority()).value;
+		std::nullopt, std::nullopt, directory->HasAuthority()).ToOptional();
 }
 
 bool IsUsableResource(const Uri& resource) noexcept
@@ -134,9 +136,18 @@ private:
 
 struct CConfigurationFileWatchController::WatchSlot final {
 	struct Target final {
-		EConfigurationFileWatchChange change = EConfigurationFileWatchChange::FullRescan;
-		std::optional<Uri> member;
-		bool rebuildOnRelevantChange = false;
+		Target(EConfigurationFileWatchChange eventType, std::optional<Uri>&& resource, bool rebuild)
+			: change(eventType), member(std::move(resource)), rebuildOnRelevantChange(rebuild) {}
+
+		const EConfigurationFileWatchChange change;
+		const std::optional<Uri> member;
+		const bool rebuildOnRelevantChange;
+
+		[[nodiscard]] bool IsRelevant(const FileWatchEvent& event) const
+		{
+			return !member || UriIdentityService::IsEqual(event.Resource(), *member)
+				|| (event.PreviousUri() && UriIdentityService::IsEqual(*event.PreviousUri(), *member));
+		}
 	};
 
 	explicit WatchSlot(Uri rootValue)
@@ -144,10 +155,73 @@ struct CConfigurationFileWatchController::WatchSlot final {
 	{
 	}
 
-	Uri root;
-	std::vector<Target> targets;
+	~WatchSlot() noexcept { Cancel(); }
+
+	const Uri root;
+
+	void AddTarget(EConfigurationFileWatchChange change, std::optional<Uri> member, bool rebuild)
+	{
+		const auto duplicate = std::any_of(m_targets.begin(), m_targets.end(), [&](const Target& target) {
+			return target.change == change && target.rebuildOnRelevantChange == rebuild
+				&& target.member.has_value() == member.has_value()
+				&& (!target.member || UriIdentityService::IsEqual(*target.member, *member));
+		});
+		if (!duplicate) m_targets.emplace_back(change, std::move(member), rebuild);
+	}
+
+	[[nodiscard]] bool Open(platform::filesystem::IFileService& service)
+	{
+		auto watched = service.Watch(root, FileWatchOptions { .recursive = false });
+		if (!watched.Succeeded() || !watched.Value() || !*watched.Value()) return false;
+		watch = std::move(watched).TakeValue();
+		return true;
+	}
+
+	void Run(CConfigurationFileWatchController& owner)
+	{
+		for (;;) {
+			const auto event = watch->Next();
+			if (!event.Succeeded() || !event.Value()) {
+				owner.Queue(EConfigurationFileWatchChange::FullRescan, !event.Succeeded());
+				return;
+			}
+			const auto type = event.Value()->Type();
+			if (type == EFileWatchEventType::Overflow || type == EFileWatchEventType::RescanRequired
+				|| type == EFileWatchEventType::Disposed) {
+				owner.Queue(EConfigurationFileWatchChange::FullRescan, true);
+				return;
+			}
+			for (const auto& target : m_targets) {
+				if (target.IsRelevant(*event.Value())) owner.Queue(target.change, target.rebuildOnRelevantChange);
+			}
+		}
+	}
+
+	void Start(CConfigurationFileWatchController& owner, WorkerBody body)
+	{
+		if (!body) throw std::bad_function_call();
+		m_worker.emplace([&owner, worker = std::move(body)] {
+			// A throwing provider, URI comparison or worker decorator invalidates
+			// this watch. Only the dispatcher may replace the topology.
+			if (!CallbackBoundary::Try(worker)) owner.Queue(EConfigurationFileWatchChange::FullRescan, true);
+		});
+	}
+
+	void Cancel() noexcept
+	{
+		if (!watch || m_cancelled) return;
+		// A failed cancellation gets one final opportunity before the slot
+		// joins its worker. A successful one already owns the terminal event.
+		m_cancelled = CallbackBoundary::Invoke([&] { return watch->Cancel().Succeeded(); },
+			[]() noexcept { return false; });
+	}
+
+private:
+	std::vector<Target> m_targets;
 	std::unique_ptr<platform::filesystem::IFileWatch> watch;
-	std::thread worker;
+	bool m_cancelled = false;
+	// Declared last so join precedes destruction of the watched source.
+	std::optional<std::jthread> m_worker;
 };
 
 CConfigurationFileWatchController::CConfigurationFileWatchController(platform::filesystem::IFileService& fileService) noexcept
@@ -156,9 +230,9 @@ CConfigurationFileWatchController::CConfigurationFileWatchController(platform::f
 }
 
 CConfigurationFileWatchController::CConfigurationFileWatchController(
-	platform::filesystem::IFileService& fileService, WorkerStarter startWorker) noexcept
+	platform::filesystem::IFileService& fileService, PrepareWorker prepareWorker) noexcept
 	: m_fileService(fileService)
-	, m_startWorker(std::move(startWorker))
+	, m_prepareWorker(std::move(prepareWorker))
 {
 }
 
@@ -174,13 +248,14 @@ EConfigurationFileWatchStatus CConfigurationFileWatchController::ValidateRequest
 	if (request.workspaceConfiguration && !IsUsableResource(*request.workspaceConfiguration)) {
 		return EConfigurationFileWatchStatus::InvalidRequest;
 	}
-	for (const auto& folder : request.workspaceFolders) {
-		if (!IsUsableResource(folder)) return EConfigurationFileWatchStatus::InvalidRequest;
+	if (!std::all_of(request.workspaceFolders.begin(), request.workspaceFolders.end(),
+		[](const auto& folder) { return IsUsableResource(folder); })) {
+		return EConfigurationFileWatchStatus::InvalidRequest;
 	}
 	return EConfigurationFileWatchStatus::Started;
 }
 
-ConfigurationFileWatchResult CConfigurationFileWatchController::Start(ConfigurationFileWatchRequest request, ChangeCallback callback) noexcept
+ConfigurationFileWatchResult CConfigurationFileWatchController::Start(const ConfigurationFileWatchRequest& request, ChangeCallback callback) noexcept
 {
 	const auto validity = ValidateRequest(request);
 	if (validity != EConfigurationFileWatchStatus::Started) return { validity };
@@ -188,33 +263,31 @@ ConfigurationFileWatchResult CConfigurationFileWatchController::Start(Configurat
 	// Check before taking the lifecycle lock so an external Stop that is joining
 	// this dispatcher cannot deadlock with a reentrant Start.
 	if (IsDispatcherThread()) return { EConfigurationFileWatchStatus::ReentrantStopDenied };
+	ChangeCallback retired;
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
-	const auto stopped = StopLocked();
+	const auto stopped = StopLocked(retired);
 	if (!stopped.Succeeded() && stopped.status != EConfigurationFileWatchStatus::NotStarted) return stopped;
-	try {
-		bool workersStarted = false;
+	const bool started = CallbackBoundary::Invoke([&] {
 		{
 			std::lock_guard lock(m_mutex);
-			m_request = std::move(request);
-			m_callback = std::move(callback);
+			m_request = std::make_unique<const ConfigurationFileWatchRequest>(request);
+			m_callback.swap(callback);
 			m_stopping = false;
 			m_started = true;
-			workersStarted = StartWorkersLocked();
+			if (!StartWorkersLocked()) return false;
 		}
-		// StopLocked joins the workers that did start before Start reports.
-		if (!workersStarted) {
-			(void)StopLocked();
-			return { EConfigurationFileWatchStatus::StartFailed };
-		}
-		m_dispatcher = std::thread(&CConfigurationFileWatchController::DispatchMain, this);
-		return { EConfigurationFileWatchStatus::Started };
-	} catch (...) {
-		(void)StopLocked();
-		return { EConfigurationFileWatchStatus::StartFailed };
-	}
+		m_dispatcher.emplace(&CConfigurationFileWatchController::DispatchMain, this);
+		return true;
+	}, []() noexcept { return false; });
+	if (started) return { EConfigurationFileWatchStatus::Started };
+
+	// Both worker and dispatcher admission failures have the same join owner.
+	// Release callbacks after the lifecycle lock, including the failed start's.
+	(void)StopLocked(callback);
+	return { EConfigurationFileWatchStatus::StartFailed };
 }
 
-ConfigurationFileWatchResult CConfigurationFileWatchController::Update(ConfigurationFileWatchRequest request) noexcept
+ConfigurationFileWatchResult CConfigurationFileWatchController::Update(const ConfigurationFileWatchRequest& request) noexcept
 {
 	const auto validity = ValidateRequest(request);
 	if (validity != EConfigurationFileWatchStatus::Started) return { validity };
@@ -232,7 +305,10 @@ ConfigurationFileWatchResult CConfigurationFileWatchController::Update(Configura
 		unchanged = false;
 	}
 	if (unchanged) return { EConfigurationFileWatchStatus::Updated };
-	m_request = std::move(request);
+	// Keep the working topology intact if copying its replacement fails.
+	if (!CallbackBoundary::Try([&] { m_request = std::make_unique<const ConfigurationFileWatchRequest>(request); })) {
+		return { EConfigurationFileWatchStatus::StartFailed };
+	}
 	m_rebuildRequested = true;
 	m_pending.notify_one();
 	return { EConfigurationFileWatchStatus::Updated };
@@ -241,26 +317,20 @@ ConfigurationFileWatchResult CConfigurationFileWatchController::Update(Configura
 bool CConfigurationFileWatchController::StartWorkersLocked() noexcept
 {
 	if (!m_request) return true;
-	try {
+	return CallbackBoundary::Invoke([&]() -> bool {
 		const auto& request = *m_request;
+		m_slots.reserve(std::min(kMaximumWatchTargets, 2 + 2 * request.workspaceFolders.size()));
 		auto add = [this](EConfigurationFileWatchChange change, const Uri& root, std::optional<Uri> member, bool rebuildOnRelevantChange = false) {
 			for (const auto& existing : m_slots) {
 				if (!UriIdentityService::IsEqual(existing->root, root)) continue;
-				const auto duplicate = std::any_of(existing->targets.begin(), existing->targets.end(),
-					[change, &member, rebuildOnRelevantChange](const WatchSlot::Target& target) {
-						return target.change == change && target.rebuildOnRelevantChange == rebuildOnRelevantChange
-							&& target.member.has_value() == member.has_value()
-							&& (!target.member || UriIdentityService::IsEqual(*target.member, *member));
-					});
-				if (!duplicate) existing->targets.push_back({ change, std::move(member), rebuildOnRelevantChange });
+				existing->AddTarget(change, std::move(member), rebuildOnRelevantChange);
 				return;
 			}
-			auto watched = m_fileService.Watch(root, FileWatchOptions { .recursive = false });
-			if (!watched.Succeeded() || !watched.value) return;
+			// Prepare all storage before acquiring the watch, so cancellation
+			// ownership can transfer to the reserved slot without allocating.
 			auto slot = std::make_unique<WatchSlot>(root);
-			slot->targets.push_back({ change, std::move(member), rebuildOnRelevantChange });
-			slot->watch = std::move(*watched.value);
-			m_slots.push_back(std::move(slot));
+			slot->AddTarget(change, std::move(member), rebuildOnRelevantChange);
+			if (slot->Open(m_fileService)) m_slots.push_back(std::move(slot));
 		};
 
 		if (auto profileParent = ParentDirectory(request.profileSettings)) {
@@ -279,23 +349,19 @@ bool CConfigurationFileWatchController::StartWorkersLocked() noexcept
 		}
 		for (const auto& slot : m_slots) {
 			WatchSlot* const watched = slot.get();
-			std::function<void()> body = [this, watched] { WorkerMain(watched); };
-			slot->worker = m_startWorker ? m_startWorker(std::move(body)) : std::thread(std::move(body));
+			WorkerBody body = [this, watched] { watched->Run(*this); };
+			if (m_prepareWorker) body = m_prepareWorker(std::move(body));
+			slot->Start(*this, std::move(body));
 		}
 		return true;
-	} catch (...) {
+	}, [&]() noexcept {
 		// Thread creation (std::system_error), a watch provider, or an
 		// allocation failed. A worker that did start must not keep a watch the
 		// controller no longer stands behind (#397): cancel them all here, and
-		// let the caller join outside m_mutex, which WorkerMain's Queue takes.
-		for (const auto& slot : m_slots) {
-			if (slot->watch) {
-				try { (void)slot->watch->Cancel(); }
-				catch (...) { }
-			}
-		}
+		// let the caller join outside m_mutex, which the worker takes in Queue.
+		for (const auto& slot : m_slots) slot->Cancel();
 		return false;
-	}
+	});
 }
 
 void CConfigurationFileWatchController::CancelAndJoinWorkers() noexcept
@@ -303,17 +369,11 @@ void CConfigurationFileWatchController::CancelAndJoinWorkers() noexcept
 	std::vector<std::unique_ptr<WatchSlot>> slots;
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& slot : m_slots) {
-			if (slot->watch) {
-				try { (void)slot->watch->Cancel(); }
-				catch (...) { }
-			}
-		}
 		slots.swap(m_slots);
 	}
-	for (const auto& slot : slots) {
-		if (slot->worker.joinable()) slot->worker.join();
-	}
+	// Cancel the full batch before joining any one worker. A provider can
+	// unblock WorkerMain, whose last Queue must be able to acquire m_mutex.
+	for (const auto& slot : slots) slot->Cancel();
 }
 
 ConfigurationFileWatchResult CConfigurationFileWatchController::Stop() noexcept
@@ -321,53 +381,48 @@ ConfigurationFileWatchResult CConfigurationFileWatchController::Stop() noexcept
 	// Perform the self-join check before waiting for the lifecycle owner. An
 	// external Stop may hold that lock while joining this callback thread.
 	if (IsDispatcherThread()) return { EConfigurationFileWatchStatus::ReentrantStopDenied };
+	ChangeCallback retired;
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
-	return StopLocked();
+	return StopLocked(retired);
 }
 
-ConfigurationFileWatchResult CConfigurationFileWatchController::StopLocked() noexcept
+ConfigurationFileWatchResult CConfigurationFileWatchController::StopLocked(ChangeCallback& retired) noexcept
 {
+	std::vector<std::unique_ptr<WatchSlot>> slots;
 	{
 		std::lock_guard lock(m_mutex);
 		if (!m_started) return { EConfigurationFileWatchStatus::NotStarted };
 		m_stopping = true;
-		for (const auto& slot : m_slots) {
-			if (slot->watch) {
-				try { (void)slot->watch->Cancel(); }
-				catch (...) { }
-			}
-		}
+		slots.swap(m_slots);
 		m_pending.notify_all();
 	}
-	if (m_dispatcher.joinable()) m_dispatcher.join();
-	CancelAndJoinWorkers();
+	for (const auto& slot : slots) slot->Cancel();
+	m_dispatcher.reset();
+	slots.clear();
 	std::lock_guard lock(m_mutex);
 	m_started = false;
-	m_callback = {};
+	m_callback.swap(retired);
+	m_request.reset();
 	m_dispatcherThreadId = {};
 	m_profilePending = m_folderPending = m_workspacePending = m_rebuildRequested = m_rebuilding = false;
 	return { EConfigurationFileWatchStatus::Stopped };
 }
 
-bool CConfigurationFileWatchController::CanDispatch() const noexcept
+void CConfigurationFileWatchController::Dispatch(EConfigurationFileWatchChange change) noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_started && !m_stopping;
+	{
+		std::lock_guard lock(m_mutex);
+		if (!m_started || m_stopping || !m_callback) return;
+	}
+	// The dispatcher has exclusive use until joined. Never copy arbitrary
+	// callback state under a lock, and isolate each resource's notification.
+	(void)CallbackBoundary::Try([&] { m_callback(change); });
 }
 
-bool CConfigurationFileWatchController::IsDispatcherThread() const noexcept
+bool CConfigurationFileWatchController::IsDispatcherThread() noexcept
 {
 	std::lock_guard lock(m_mutex);
 	return m_dispatcherThreadId == std::this_thread::get_id();
-}
-
-bool CConfigurationFileWatchController::IsRelevant(
-	const WatchSlot& slot, std::size_t targetIndex, const FileWatchEvent& event) const noexcept
-{
-	const auto& target = slot.targets[targetIndex];
-	if (!target.member) return true;
-	return UriIdentityService::IsEqual(event.uri, *target.member)
-		|| (event.previousUri && UriIdentityService::IsEqual(*event.previousUri, *target.member));
 }
 
 void CConfigurationFileWatchController::Queue(EConfigurationFileWatchChange change, bool rebuild) noexcept
@@ -384,35 +439,6 @@ void CConfigurationFileWatchController::Queue(EConfigurationFileWatchChange chan
 	}
 	m_rebuildRequested = m_rebuildRequested || rebuild;
 	m_pending.notify_one();
-}
-
-void CConfigurationFileWatchController::WorkerMain(WatchSlot* slot) noexcept
-{
-	for (;;) {
-		platform::filesystem::FileResult<FileWatchEvent> event;
-		try {
-			event = slot->watch->Next();
-		} catch (...) {
-			Queue(EConfigurationFileWatchChange::FullRescan, true);
-			return;
-		}
-		if (!event.Succeeded() || !event.value) {
-			Queue(EConfigurationFileWatchChange::FullRescan, !event.Succeeded());
-			return;
-		}
-		const bool topologyInvalid = event.value->type == EFileWatchEventType::Overflow
-			|| event.value->type == EFileWatchEventType::RescanRequired
-			|| event.value->type == EFileWatchEventType::Disposed;
-		if (topologyInvalid) {
-			Queue(EConfigurationFileWatchChange::FullRescan, true);
-			return;
-		}
-		for (std::size_t index = 0; index < slot->targets.size(); ++index) {
-			if (IsRelevant(*slot, index, *event.value)) {
-				Queue(slot->targets[index].change, slot->targets[index].rebuildOnRelevantChange);
-			}
-		}
-	}
 }
 
 bool CConfigurationFileWatchController::RebuildTopology() noexcept
@@ -455,7 +481,6 @@ void CConfigurationFileWatchController::DispatchMain() noexcept
 		bool folders = false;
 		bool workspace = false;
 		bool rebuild = false;
-		ChangeCallback callback;
 		{
 			std::unique_lock lock(m_mutex);
 			m_pending.wait(lock, [this] {
@@ -465,48 +490,30 @@ void CConfigurationFileWatchController::DispatchMain() noexcept
 			const auto observed = std::chrono::steady_clock::now();
 			// A short bounded debounce collapses atomic-save event bursts without
 			// creating an unbounded refresh queue.
-			(void)m_pending.wait_for(lock, std::chrono::milliseconds(25), [this] { return m_stopping; });
-			if (m_stopping) return;
+			const auto stopping = [this] { return m_stopping; };
+			if (m_pending.wait_for(lock, std::chrono::milliseconds(25), stopping)) return;
 			if (m_rebuildRequested) {
 				// Requests arriving during the backoff coalesce into this rebuild,
 				// whose FullRescan also covers any per-resource change held here.
 				const auto delay = rebuildBackoff.DelayBefore(observed);
-				if (delay > std::chrono::milliseconds::zero()) {
-					(void)m_pending.wait_for(lock, delay, [this] { return m_stopping; });
-					if (m_stopping) return;
-				}
+				if (delay > std::chrono::milliseconds::zero() && m_pending.wait_for(lock, delay, stopping)) return;
 			}
 			profile = m_profilePending;
 			folders = m_folderPending;
 			workspace = m_workspacePending;
 			rebuild = m_rebuildRequested;
 			m_profilePending = m_folderPending = m_workspacePending = m_rebuildRequested = false;
-			callback = m_callback;
 		}
 		if (rebuild) {
 			const bool watching = RebuildTopology();
 			rebuildBackoff.Completed(std::chrono::steady_clock::now());
-			if (callback && CanDispatch()) {
-				try {
-					callback(watching
-						? EConfigurationFileWatchChange::FullRescan
-						: EConfigurationFileWatchChange::WatchUnavailable);
-				} catch (...) { }
-			}
+			Dispatch(watching ? EConfigurationFileWatchChange::FullRescan
+				: EConfigurationFileWatchChange::WatchUnavailable);
 			continue;
 		}
-		if (callback && profile && CanDispatch()) {
-			try { callback(EConfigurationFileWatchChange::ProfileSettings); }
-			catch (...) { }
-		}
-		if (callback && folders && CanDispatch()) {
-			try { callback(EConfigurationFileWatchChange::WorkspaceFolderSettings); }
-			catch (...) { }
-		}
-		if (callback && workspace && CanDispatch()) {
-			try { callback(EConfigurationFileWatchChange::WorkspaceConfiguration); }
-			catch (...) { }
-		}
+		if (profile) Dispatch(EConfigurationFileWatchChange::ProfileSettings);
+		if (folders) Dispatch(EConfigurationFileWatchChange::WorkspaceFolderSettings);
+		if (workspace) Dispatch(EConfigurationFileWatchChange::WorkspaceConfiguration);
 	}
 }
 

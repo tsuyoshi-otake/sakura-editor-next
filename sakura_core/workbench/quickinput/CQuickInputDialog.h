@@ -8,29 +8,32 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "workbench/quickinput/QuickInputTypes.h"
 
 #include <Windows.h>
 
 class CQuickInputDialog final {
 public:
-	explicit CQuickInputDialog(const SQuickInputRequest& request);
-	[[nodiscard]] SQuickInputCompletion DoModal(HWND parent) noexcept;
-	static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept;
+	explicit CQuickInputDialog(SQuickInputRequest request) noexcept;
+	CQuickInputDialog(const CQuickInputDialog&) = delete;
+	CQuickInputDialog& operator=(const CQuickInputDialog&) = delete;
+	[[nodiscard]] SQuickInputCompletion DoModal(cxx::WindowMessage::Handle parent) noexcept;
+	static LRESULT CALLBACK WindowProcedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept;
 
 private:
-	LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) noexcept;
-	bool Create(HWND parent) noexcept;
+	LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	bool Create(cxx::WindowMessage::Handle parent) noexcept;
 	void Layout(int width, int height) noexcept;
-	void Accept() noexcept;
-	void Cancel() noexcept;
+	[[nodiscard]] std::optional<SQuickInputCompletion> ReadAnswer() const;
+	void Complete(SQuickInputCompletion result) noexcept;
 
-	const SQuickInputRequest& m_request;
-	SQuickInputCompletion m_completion;
-	HWND m_parent = nullptr;
-	HWND m_window = nullptr;
-	HWND m_prompt = nullptr;
-	HWND m_input = nullptr;
-	HWND m_ok = nullptr;
-	HWND m_cancel = nullptr;
+	const SQuickInputRequest m_request;
+	std::optional<SQuickInputCompletion> m_completion;
+	bool m_running = false;
+	cxx::WindowMessage::Handle m_window = nullptr;
+	cxx::WindowMessage::Handle m_prompt = nullptr;
+	cxx::WindowMessage::Handle m_input = nullptr;
+	cxx::WindowMessage::Handle m_ok = nullptr;
+	cxx::WindowMessage::Handle m_cancel = nullptr;
 };

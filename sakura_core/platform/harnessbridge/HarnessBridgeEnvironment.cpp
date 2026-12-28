@@ -3,6 +3,7 @@
 
 #include <sakura/harnessbridge/HarnessBridgeProtocol.h>
 #include <sakura/harnessbridge/HarnessBridgeSecurity.h>
+#include "platform/harnessbridge/HarnessBridgeAuthenticationHash.h"
 
 #include <algorithm>
 #include <limits>
@@ -173,21 +174,25 @@ std::optional<HarnessBridgeTargetDescriptor> DecodeHarnessTargetEnvironment(
 	if (!ReadInteger<std::uint16_t>(*payload, offset, profileBytes)
 		|| profileBytes == 0 || profileBytes > kMaximumProfileIdBytes
 		|| profileBytes > payload->size() - offset) return std::nullopt;
-	HarnessBridgeTargetDescriptor result;
-	result.profileId.assign(reinterpret_cast<const char*>(payload->data() + offset), profileBytes);
+	std::string profileId(reinterpret_cast<const char*>(payload->data() + offset), profileBytes);
 	offset += profileBytes;
-	if (result.editorId.size() > payload->size() - offset) return std::nullopt;
-	std::copy_n(payload->begin() + static_cast<std::ptrdiff_t>(offset), result.editorId.size(), result.editorId.begin());
-	offset += result.editorId.size();
-	if (!ReadInteger<std::uint64_t>(*payload, offset, result.profileGeneration)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.bridgeEpoch)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.runtimeGeneration)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.instanceGeneration)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.sessionId)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.windowId)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.paneId)
-		|| !ReadInteger<std::uint64_t>(*payload, offset, result.instanceId)
-		|| offset != payload->size() || !ValidTarget(result)) return std::nullopt;
+	std::array<std::uint8_t, 16> editorId{};
+	if (editorId.size() > payload->size() - offset) return std::nullopt;
+	std::copy_n(payload->begin() + static_cast<std::ptrdiff_t>(offset), editorId.size(), editorId.begin());
+	offset += editorId.size();
+	std::uint64_t profile{}, epoch{}, runtime{}, generation{}, session{}, window{}, pane{}, instance{};
+	if (!ReadInteger<std::uint64_t>(*payload, offset, profile)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, epoch)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, runtime)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, generation)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, session)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, window)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, pane)
+		|| !ReadInteger<std::uint64_t>(*payload, offset, instance)
+		|| offset != payload->size()) return std::nullopt;
+	HarnessBridgeTargetDescriptor result{ std::move(profileId), profile, editorId, epoch, runtime, generation,
+		session, window, pane, instance };
+	if (!ValidTarget(result)) return std::nullopt;
 	return result;
 }
 
@@ -195,13 +200,14 @@ std::optional<std::wstring> EncodeHarnessCapabilityEnvironment(
 	const HarnessCapabilityCredential& credential)
 {
 	if (!credential.id.IsValid() || credential.grants == EHarnessGrant::None
-		|| !HasNonzero(credential.secret)) return std::nullopt;
+		|| !HasNonzero(credential.Secret())) return std::nullopt;
 	std::vector<std::uint8_t> payload;
-	payload.reserve(1 + credential.id.value.size() + credential.secret.size() + 4);
+	payload.reserve(1 + credential.id.value.size() + credential.Secret().size() + 4);
 	payload.push_back(1);
 	payload.insert(payload.end(), credential.id.value.begin(), credential.id.value.end());
-	payload.insert(payload.end(), credential.secret.begin(), credential.secret.end());
+	payload.insert(payload.end(), credential.Secret().begin(), credential.Secret().end());
 	AppendU32(payload, static_cast<std::uint32_t>(credential.grants));
+	detail::SecretGuard clearPayload{ payload };
 	return std::wstring(kCapabilityPrefix) + Base64UrlEncode(payload);
 }
 
@@ -209,26 +215,29 @@ std::optional<HarnessCapabilityCredential> DecodeHarnessCapabilityEnvironment(
 	const std::wstring_view encoded)
 {
 	if (!encoded.starts_with(kCapabilityPrefix)) return std::nullopt;
-	const auto payload = Base64UrlDecode(encoded.substr(kCapabilityPrefix.size()));
+	auto payload = Base64UrlDecode(encoded.substr(kCapabilityPrefix.size()));
+	if (!payload) return std::nullopt;
+	detail::SecretGuard clearPayload{ *payload };
 	constexpr std::size_t expectedBytes = 1 + 16 + 32 + 4;
-	if (!payload || payload->size() != expectedBytes || payload->front() != 1) return std::nullopt;
-	HarnessCapabilityCredential result;
+	if (payload->size() != expectedBytes || payload->front() != 1) return std::nullopt;
+	HarnessOpaqueId id;
+	std::array<std::uint8_t, 32> secret{};
+	detail::SecretGuard clearSecret{ secret };
 	std::size_t offset = 1;
-	std::copy_n(payload->begin() + static_cast<std::ptrdiff_t>(offset), result.id.value.size(), result.id.value.begin());
-	offset += result.id.value.size();
-	std::copy_n(payload->begin() + static_cast<std::ptrdiff_t>(offset), result.secret.size(), result.secret.begin());
-	offset += result.secret.size();
+	std::copy_n(payload->begin() + static_cast<std::ptrdiff_t>(offset), id.value.size(), id.value.begin());
+	offset += id.value.size();
+	std::copy_n(payload->begin() + static_cast<std::ptrdiff_t>(offset), secret.size(), secret.begin());
+	offset += secret.size();
 	std::uint32_t grants = 0;
 	if (!ReadInteger<std::uint32_t>(*payload, offset, grants) || offset != payload->size()) return std::nullopt;
 	const auto known = static_cast<std::uint32_t>(EHarnessGrant::Message)
 		| static_cast<std::uint32_t>(EHarnessGrant::ConsoleRead)
 		| static_cast<std::uint32_t>(EHarnessGrant::SendInput)
 		| static_cast<std::uint32_t>(EHarnessGrant::ManageTerminal);
-	if (grants == 0 || (grants & ~known) != 0 || !result.id.IsValid() || !HasNonzero(result.secret)) {
+	if (grants == 0 || (grants & ~known) != 0 || !id.IsValid() || !HasNonzero(secret)) {
 		return std::nullopt;
 	}
-	result.grants = static_cast<EHarnessGrant>(grants);
-	return result;
+	return HarnessCapabilityCredential{ id, secret, static_cast<EHarnessGrant>(grants) };
 }
 
 } // namespace platform::harnessbridge

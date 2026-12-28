@@ -1,4 +1,4 @@
-# P0 Platform Test Guidance
+# Platform tests
 
 Keep platform-contract tests deterministic, UI-free, and network-free. Prefer
 fake providers, clocks, writers, and temporary directories owned by the test.
@@ -10,7 +10,7 @@ replay, batch visibility, flush/recovery, corruption fallback, and
 snapshot-before-subscription resync. Every branch must assert an explicit
 terminal result and the final durable/in-memory state.
 
-## Phase 3 Selected-Profile Gates
+## Profile selection
 
 - Decode only a bounded, valid registry document received through the Profile
   RPC facade. Corrupt/unsupported bytes must remain a typed failure and must not
@@ -24,6 +24,3 @@ terminal result and the final durable/in-memory state.
   exactly one terminal response, generation mismatch, Stop/resnapshot channel
   cancellation, conflict-triggered resnapshot, and same-operation-ID ambiguous
   mutation replay.
-
-The 2026-07-31 bootstrap suite passes 7/7, the Profile client/runtime suite
-passes 35/35, and the integrated profile/runtime/command cohort passes 79/79.

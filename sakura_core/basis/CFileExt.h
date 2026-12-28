@@ -15,6 +15,9 @@
 #define SAKURA_CFILEEXT_DEFC4B1D_6DA5_4C83_AA7E_198C3E0BC50F_H_
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "_main/global.h"
 #include "config/maxdata.h"
 #include "util/design_template.h"
@@ -42,9 +45,16 @@ protected:
 private:
 	void CreateExtFilter(std::vector<WCHAR>& output) const;
 
-	struct SFileExtInfo {
-		std::wstring	m_sTypeName;	//名前
-		std::wstring	m_sExt;			//拡張子
+	class SFileExtInfo final {
+	public:
+		SFileExtInfo(const WCHAR* name, const WCHAR* pattern) : m_name(name), m_pattern(pattern) {}
+		[[nodiscard]] const WCHAR* Name() const noexcept { return m_name.c_str(); }
+		[[nodiscard]] const WCHAR* Pattern() const noexcept { return m_pattern.c_str(); }
+		void AppendFilterPair(std::vector<WCHAR>& output) const;
+
+	private:
+		std::wstring m_name;
+		std::wstring m_pattern;
 	};
 
 	std::vector<SFileExtInfo>	m_vFileExtInfo;

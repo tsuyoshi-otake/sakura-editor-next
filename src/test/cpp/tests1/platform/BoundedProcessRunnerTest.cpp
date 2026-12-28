@@ -10,8 +10,8 @@
 #include "platform/process/BoundedProcessRunner.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,10 +39,8 @@ std::wstring CurrentDirectory()
 
 BoundedProcessRequest ChildRequest(std::wstring role)
 {
-	BoundedProcessRequest request(CurrentExecutable(), CurrentDirectory(), {
-		L"--gtest_filter=BoundedProcessRunnerChild.ExercisesRequestedBoundary",
-		L"--gtest_color=no",
-	});
+	const auto executable = std::filesystem::path(CurrentExecutable()).replace_filename(L"bounded-process-test-child.exe");
+	BoundedProcessRequest request(executable.wstring(), CurrentDirectory(), { L"--boundary" });
 	request.SetEnvironmentOverrides({ { kChildRoleName, std::move(role) } });
 	request.SetTimeoutMilliseconds(3000);
 	return request;
@@ -52,13 +50,6 @@ std::string Bytes(const std::vector<std::uint8_t>& value)
 {
 	if (value.empty()) return {};
 	return std::string(reinterpret_cast<const char*>(value.data()), value.size());
-}
-
-void WriteAll(HANDLE handle, std::string_view value)
-{
-	DWORD written{};
-	ASSERT_TRUE(::WriteFile(handle, value.data(), static_cast<DWORD>(value.size()), &written, nullptr));
-	ASSERT_EQ(value.size(), written);
 }
 
 class RecordingObserver final : public IBoundedProcessOutputObserver {
@@ -81,52 +72,17 @@ private:
 
 TEST(BoundedProcessRunnerChild, ExercisesRequestedBoundary)
 {
-	std::array<wchar_t, 32> role{};
-	const DWORD length = ::GetEnvironmentVariableW(kChildRoleName, role.data(), static_cast<DWORD>(role.size()));
-	if (length == 0) return;
-	const std::wstring_view selected(role.data(), length);
-	if (selected == L"echo") {
-		std::array<char, 64> input{};
-		DWORD read{};
-		ASSERT_TRUE(::ReadFile(::GetStdHandle(STD_INPUT_HANDLE), input.data(), static_cast<DWORD>(input.size()), &read, nullptr));
-		WriteAll(::GetStdHandle(STD_OUTPUT_HANDLE), "stdout:" + std::string(input.data(), read));
-		WriteAll(::GetStdHandle(STD_ERROR_HANDLE), "stderr:owned-environment");
-		return;
-	}
-	if (selected == L"pump") {
-		std::array<char, 16384> input{};
-		for (;;) {
-			DWORD read{};
-			if (!::ReadFile(::GetStdHandle(STD_INPUT_HANDLE), input.data(),
-				static_cast<DWORD>(input.size()), &read, nullptr) || read == 0) break;
-			WriteAll(::GetStdHandle(STD_OUTPUT_HANDLE), std::string_view(input.data(), read));
-		}
-		return;
-	}
-	if (selected == L"stdout-limit") {
-		WriteAll(::GetStdHandle(STD_OUTPUT_HANDLE), std::string(65536, 'o'));
-		return;
-	}
-	if (selected == L"stderr-limit") {
-		WriteAll(::GetStdHandle(STD_ERROR_HANDLE), std::string(65536, 'e'));
-		return;
-	}
-	if (selected == L"failed") ::ExitProcess(7);
-	if (selected == L"spawn") {
-		ASSERT_TRUE(::SetEnvironmentVariableW(kChildRoleName, L"sleep"));
-		STARTUPINFOW startup{ sizeof(startup) };
-		PROCESS_INFORMATION process{};
-		auto executable = CurrentExecutable();
-		auto commandLine = BuildWindowsCommandLine(executable, {
-			L"--gtest_filter=BoundedProcessRunnerChild.ExercisesRequestedBoundary", L"--gtest_color=no" });
-		ASSERT_TRUE(::CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
-			CREATE_NO_WINDOW, nullptr, CurrentDirectory().c_str(), &startup, &process));
-		const std::string marker = "grandchild-pid=" + std::to_string(process.dwProcessId) + "\n";
-		WriteAll(::GetStdHandle(STD_OUTPUT_HANDLE), marker);
-		::CloseHandle(process.hThread);
-		::CloseHandle(process.hProcess);
-	}
-	::Sleep(10000);
+	// A valid role must run in the standalone child. A misspelled one must
+	// fail immediately, never pass by doing nothing or entering the sleep role.
+	auto request = ChildRequest(L"echo");
+	request.SetStandardInput("probe");
+	const auto echo = RunBoundedProcess(request, nullptr);
+	ASSERT_EQ(EBoundedProcessStatus::Succeeded, echo.Status());
+	EXPECT_EQ("stdout:probe", Bytes(echo.StandardOutput()));
+	EXPECT_EQ("stderr:owned-environment", Bytes(echo.StandardError()));
+	const auto invalid = RunBoundedProcess(ChildRequest(L"unknown"), nullptr);
+	EXPECT_EQ(EBoundedProcessStatus::Failed, invalid.Status());
+	EXPECT_EQ(4, invalid.ExitCode());
 }
 
 TEST(BoundedProcessRunner, QuotesArgumentsForCommandLineToArgvW)
@@ -184,6 +140,49 @@ private:
 	HANDLE m_closeEvent{};
 	std::string m_marker;
 	std::string m_output;
+};
+
+class GrandchildObserver final : public IBoundedProcessOutputObserver {
+public:
+	GrandchildObserver() = default;
+	GrandchildObserver(const GrandchildObserver&) = delete;
+	GrandchildObserver& operator=(const GrandchildObserver&) = delete;
+	~GrandchildObserver() override
+	{
+		if (m_process == nullptr) return;
+		// Clean up even if the runner regresses and leaves a descendant alive.
+		if (::WaitForSingleObject(m_process, 0) == WAIT_TIMEOUT) {
+			(void)::TerminateProcess(m_process, ERROR_CANCELLED);
+			(void)::WaitForSingleObject(m_process, 1000);
+		}
+		::CloseHandle(m_process);
+	}
+
+	bool OnOutput(EBoundedProcessStream stream, std::span<const std::uint8_t> bytes) override
+	{
+		if (stream != EBoundedProcessStream::StandardOutput || m_process != nullptr) return true;
+		m_output.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+		const auto end = m_output.find('\n');
+		if (end == std::string::npos) return true;
+
+		constexpr std::string_view marker = "grandchild-pid=";
+		if (!m_output.starts_with(marker)) return false;
+		DWORD processId{};
+		const auto conversion = std::from_chars(m_output.data() + marker.size(), m_output.data() + end, processId);
+		if (conversion.ec != std::errc{} || conversion.ptr != m_output.data() + end || processId == 0) {
+			return false;
+		}
+		// Open the process while it is alive, so the final wait identifies the
+		// same descendant even after it exits.
+		m_process = ::OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, processId);
+		return m_process != nullptr && ::WaitForSingleObject(m_process, 0) == WAIT_TIMEOUT;
+	}
+
+	[[nodiscard]] HANDLE Process() const noexcept { return m_process; }
+
+private:
+	std::string m_output;
+	HANDLE m_process{};
 };
 
 } // namespace
@@ -278,22 +277,15 @@ TEST(BoundedProcessRunner, DistinguishesTimeoutAndCancellation)
 TEST(BoundedProcessRunner, TimeoutOwnsAndTerminatesTheChildProcessTree)
 {
 	auto request = ChildRequest(L"spawn");
+	auto observer = std::make_shared<GrandchildObserver>();
+	request.SetOutputObserver(observer);
 	request.SetTimeoutMilliseconds(1800);
 	const auto result = RunBoundedProcess(request, nullptr);
-	ASSERT_EQ(EBoundedProcessStatus::TimedOut, result.Status());
-
-	const auto output = Bytes(result.StandardOutput());
-	const auto marker = output.find("grandchild-pid=");
-	ASSERT_NE(std::string::npos, marker) << output;
-	const auto begin = marker + std::string("grandchild-pid=").size();
-	DWORD processId{};
-	const auto conversion = std::from_chars(output.data() + begin, output.data() + output.size(), processId);
-	ASSERT_EQ(std::errc{}, conversion.ec);
-	HANDLE process = ::OpenProcess(SYNCHRONIZE, FALSE, processId);
-	if (process != nullptr) {
-		EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(process, 1000));
-		::CloseHandle(process);
-	}
+	ASSERT_EQ(EBoundedProcessStatus::TimedOut, result.Status())
+		<< "exit code=" << result.ExitCode() << " stdout=" << Bytes(result.StandardOutput())
+		<< " stderr=" << Bytes(result.StandardError());
+	ASSERT_NE(nullptr, observer->Process()) << Bytes(result.StandardOutput());
+	EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(observer->Process(), 1000));
 }
 
 TEST(BoundedProcessRunner, BuildsTheEnvironmentBlockInASingleAllocation)

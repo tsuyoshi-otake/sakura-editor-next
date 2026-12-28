@@ -1,4 +1,4 @@
-# Phase 1 Workbench Layout Guidance
+# Workbench layout
 
 ## Pure Layout Boundary
 
@@ -34,9 +34,9 @@ durable I/O.
   relocation before widening this boundary. This restriction does not apply to
   normal user movement of an already supported View/Part in the layout model.
 
-## Phase 1 Layout-Memento Persistence Checkpoint (2026-07-31)
+## Layout persistence
 
-- The adapter persists one profile-scoped `workbench.layout` key at `Machine`
+- `CControlPlatformWorkbenchLayoutMementoStore` persists one profile-scoped `workbench.layout` key at `Machine`
   target. Process PID and native-window identity are transient and are never a
   durable key or serialized memento field.
 - It loads before native-window creation and exposes typed `Loaded`, `NotFound`,
@@ -55,13 +55,7 @@ durable I/O.
   nonconflicting orderly closer wins. Stable logical window/workspace identities
   remain deferred.
 
-`CControlPlatformWorkbenchLayoutMementoStore` is the production composition
-adapter. Its focused adapter/runtime/state/codec run passes 42/42 tests, and the
-broader platform/configuration/workbench run passes 214/214. These results prove
-this profile-shared Phase 1 boundary only; stable logical window/workspace
-identity remains deferred.
-
-## Phase 5 Live-State Projection Contract (2026-07-31)
+## Live projection
 
 - Built-in defaults follow the pinned VS Code layout: Sidebar visible, Panel and
   Auxiliary Bar hidden. Defaults are model state, not Win32 constructor policy.

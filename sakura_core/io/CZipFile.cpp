@@ -68,6 +68,7 @@ bool CZipFile::ChkPluginDef(std::wstring_view sDefFile, std::wstring& sFolderNam
 		_bstr_t buffer;
 		VARIANT_BOOL isFolder;
 		cxx::com_pointer<FolderItems> pFileItems2 = nullptr;
+		cxx::com_pointer<IDispatch> folderDispatch;
 		cxx::com_pointer<Folder> pFile = nullptr;
 		long lCount2 = 0;
 
@@ -75,7 +76,8 @@ bool CZipFile::ChkPluginDef(std::wstring_view sDefFile, std::wstring& sFolderNam
 			FAILED(pFileItem->get_Name(buffer.GetAddress())) ||
 			FAILED(pFileItem->get_IsFolder(&isFolder)) ||
 			!isFolder ||
-			FAILED(pFileItem->get_GetFolder((IDispatch**)&pFile)) ||
+			FAILED(pFileItem->get_GetFolder(&folderDispatch)) || !folderDispatch ||
+			FAILED(folderDispatch->QueryInterface(IID_PPV_ARGS(&pFile))) || !pFile ||
 			FAILED(pFile->Items(&pFileItems2)) ||
 			FAILED(pFileItems2->get_Count(&lCount2)))
 		{

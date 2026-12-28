@@ -9,6 +9,10 @@
 #define SAKURA_CCOLORSTRATEGY_96B6EB56_C928_4B89_8841_166AAAB8D760_H_
 #pragma once
 
+#include <memory>
+#include "charset/charcode.h"
+#include "doc/layout/CLayoutExInfo.h"
+
 #include "env/CSakuraEnvironment.h"	//env::ShareDataClient
 
 // 要先行定義
@@ -70,63 +74,90 @@ const WCHAR* GetColorNameByIndex( int index );
 //                           基底                              //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-//! 色設定
+//! 一回の色切り替えで確定した、選択色・選択を除く色・背景色の組。
 struct CColor3Setting {
-	EColorIndexType eColorIndex;    //!< 選択を含む現在の色
-	EColorIndexType eColorIndex2;   //!< 選択以外の現在の色
-	EColorIndexType eColorIndexBg;  //!< 背景色
-};
-
-struct SColorStrategyInfo{
-	explicit SColorStrategyInfo(HDC hDC = nullptr)
-		: m_gr(hDC)
+	CColor3Setting() = default;
+	CColor3Setting(EColorIndexType foreground, EColorIndexType withoutSelection, EColorIndexType background) noexcept
+		: m_foreground(foreground)
+		, m_withoutSelection(withoutSelection)
+		, m_background(background)
 	{
 	}
 
-	//参照
-	CEditView*	m_pcView = nullptr;
-	CGraphics	m_gr = nullptr;	//(SColorInfoでは未使用)
-	bool		m_collectStartupPaintMetrics = false;
+	EColorIndexType Foreground() const noexcept { return m_foreground; }
+	EColorIndexType WithoutSelection() const noexcept { return m_withoutSelection; }
+	EColorIndexType Background() const noexcept { return m_background; }
 
-	//スキャン位置
-	LPCWSTR			m_pLineOfLogic;
-	CLogicInt		m_nPosInLogic;
+private:
+	EColorIndexType m_foreground = COLORIDX_TEXT;
+	EColorIndexType m_withoutSelection = COLORIDX_TEXT;
+	EColorIndexType m_background = COLORIDX_TEXT;
+};
 
-	//描画位置
-	DispPos*		m_pDispPos = nullptr;
-	DispPos			m_sDispPosBegin{ 0, 0 };
+//! 一回の描画または色照会の間だけ、呼び出し元のビューと描画位置を借りる。
+struct SColorStrategyInfo {
+	SColorStrategyInfo(CEditView& view, DispPos& position, HDC hDC = nullptr,
+		bool collectStartupPaintMetrics = false)
+		: m_view(view)
+		, m_position(position)
+		, m_gr(hDC)
+		, m_collectStartupPaintMetrics(collectStartupPaintMetrics)
+	{
+	}
+	SColorStrategyInfo(const SColorStrategyInfo&) = delete;
+	SColorStrategyInfo& operator=(const SColorStrategyInfo&) = delete;
 
-	//色変え
-	CColorStrategy*		m_pStrategy = nullptr;
-	CColor_Found*		m_pStrategyFound = nullptr;
-	CColor_Select*		m_pStrategySelect = nullptr;
-	EColorIndexType		m_colorIdxBackLine = COLORIDX_TEXT;
-	CColor3Setting		m_cIndex = { COLORIDX_TEXT, COLORIDX_TEXT, COLORIDX_TEXT };
+	CEditView& View() const noexcept { return m_view; }
+	DispPos& Position() const noexcept { return m_position; }
+	CGraphics& Graphics() noexcept { return m_gr; }
+	bool CollectStartupPaintMetrics() const noexcept { return m_collectStartupPaintMetrics; }
 
-	//! 色の切り替え
+	// A resumed row carries its saved draw column, but the selection starts
+	// at column zero. Reset only the snapshot, never the live position.
+	void SaveLineStart()
+	{
+		m_sDispPosBegin = m_position;
+		m_sDispPosBegin.ResetDrawCol();
+	}
+	int LineStartX() const { return m_sDispPosBegin.GetDrawPos().x; }
+
+	//! 前行からの色の復元と、スキャン中の色の切り替え
+	void RestoreStrategy(EColorIndexType color, const CLayoutColorInfo* info);
 	bool CheckChangeColor(const CStringRef& cLineStr);
 	void DoChangeColor(CColor3Setting *pcColor);
 
-	EColorIndexType GetCurrentColor()   const noexcept { return m_cIndex.eColorIndex; }
-	EColorIndexType GetCurrentColor2()  const noexcept { return m_cIndex.eColorIndex2; }
-	EColorIndexType GetCurrentColorBg() const noexcept { return m_cIndex.eColorIndexBg; }
+	EColorIndexType GetCurrentColor()   const noexcept { return m_cIndex.Foreground(); }
+	EColorIndexType GetCurrentColor2()  const noexcept { return m_cIndex.WithoutSelection(); }
+	EColorIndexType GetCurrentColorBg() const noexcept { return m_cIndex.Background(); }
 
 	//! 現在のスキャン位置
-	CLogicInt GetPosInLogic() const noexcept
-	{
-		return m_nPosInLogic;
-	}
+	CLogicInt GetPosInLogic() const noexcept { return m_nPosInLogic; }
+	void SetPosInLogic(CLogicInt pos) noexcept { m_nPosInLogic = pos; }
+	void AdvanceInLogic(CLogicInt length) noexcept { m_nPosInLogic += length; }
+
 	const CDocLine* GetDocLine() const noexcept
 	{
-		if (const auto layout = m_pDispPos->GetLayoutRef()) {
+		if (const auto layout = GetLayout()) {
 			return layout->GetDocLineRef();
 		}
 		return nullptr;
 	}
-	const CLayout* GetLayout() const noexcept
-	{
-		return m_pDispPos->GetLayoutRef();
-	}
+	const CLayout* GetLayout() const noexcept { return m_position.GetLayoutRef(); }
+
+private:
+	CEditView& m_view;
+	DispPos& m_position;
+	CGraphics m_gr;
+	const bool m_collectStartupPaintMetrics;
+	CLogicInt m_nPosInLogic{ 0 };
+	DispPos m_sDispPosBegin{ 0, 0 };
+
+	// The pool owns the strategies. A null slot means that range is inactive.
+	CColorStrategy* m_pStrategy = nullptr;
+	CColor_Found* m_pStrategyFound = nullptr;
+	CColor_Select* m_pStrategySelect = nullptr;
+	EColorIndexType m_colorIdxBackLine = COLORIDX_TEXT;
+	CColor3Setting m_cIndex;
 };
 
 class CColorStrategy{
@@ -135,7 +166,7 @@ public:
 
 	//! 色定義
 	virtual EColorIndexType GetStrategyColor() const = 0;
-	virtual CLayoutColorInfo* GetStrategyColorInfo() const{
+	virtual std::unique_ptr<CLayoutColorInfo> GetStrategyColorInfo() const{
 		return nullptr;
 	}
 	//! 色切り替え開始を検出したら、その直前までの描画を行い、さらに色設定を行う。
@@ -147,11 +178,12 @@ public:
 	//イベント
 	virtual void OnStartScanLogic(){}
 
-	//! 設定更新
-	virtual void Update(void)
+	//! Layout and paint share the document type and line-end policy for this settings revision.
+	void Update(const STypeConfig& type, bool extendedEol)
 	{
-		const CEditDoc* pCEditDoc = CEditDoc::GetInstance(0);
-		m_pTypeData = &pCEditDoc->m_cDocType.GetDocumentAttribute();
+		m_pTypeData = &type;
+		m_extendedEol = extendedEol;
+		OnTypeChanged();
 	}
 
 	//#######ラップ
@@ -161,7 +193,7 @@ public:
 		}
 		return COLORIDX_TEXT;
 	}
-	static CLayoutColorInfo* GetStrategyColorInfoSafe(const CColorStrategy *strategy) {
+	static std::unique_ptr<CLayoutColorInfo> GetStrategyColorInfoSafe(const CColorStrategy *strategy) {
 		if (strategy) {
 			return strategy->GetStrategyColorInfo();
 		}
@@ -169,7 +201,12 @@ public:
 	}
 
 protected:
+	virtual void OnTypeChanged() {}
+	bool IsLineDelimiter(wchar_t ch) const noexcept { return WCODE::IsLineDelimiter(ch, m_extendedEol); }
 	const STypeConfig* m_pTypeData = nullptr;
+
+private:
+	bool m_extendedEol = false;
 };
 
 class CColorStrategyPool final : public TSakuraSingleton<CColorStrategyPool>, private env::ShareDataClient {
@@ -183,8 +220,8 @@ public:
 	CColorStrategy*	GetStrategyByColor(EColorIndexType eColor) const;
 
 	//特定取得
-	CColor_Found*   GetFoundStrategy()  const noexcept { return m_pcFoundStrategy; }
-	CColor_Select*  GetSelectStrategy() const noexcept { return m_pcSelectStrategy; }
+	CColor_Found*   GetFoundStrategy()  const noexcept { return m_pcFoundStrategy.get(); }
+	CColor_Select*  GetSelectStrategy() const noexcept { return m_pcSelectStrategy.get(); }
 
 	//イベント
 	void NotifyOnStartScanLogic();
@@ -208,10 +245,10 @@ public:
 	bool HasRangeBasedColorStrategies() const noexcept;
 
 private:
-	std::vector<CColorStrategy*>	m_vStrategies;
+	std::vector<std::unique_ptr<CColorStrategy>>	m_vStrategies;
 	std::vector<CColorStrategy*>	m_vStrategiesDisp;	//!< 色分け表示対象
-	CColor_Found*					m_pcFoundStrategy = nullptr;
-	CColor_Select*					m_pcSelectStrategy = nullptr;
+	std::unique_ptr<CColor_Found> m_pcFoundStrategy;
+	std::unique_ptr<CColor_Select> m_pcSelectStrategy;
 
 	// 範囲を持つ色分け
 	// 追加/削除した時はHasRangeBasedColorStrategiesをメンテして下さい

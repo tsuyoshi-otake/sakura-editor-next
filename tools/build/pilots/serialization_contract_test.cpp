@@ -28,7 +28,7 @@ bool AcceptsCommentsTrailingCommasAndTypedValues()
 		/* JSONC block comment */
 	})json");
 	if (!result.Succeeded()) return false;
-	const auto* object = std::get_if<JsoncValue::Object>(&result.value->Value());
+	const auto* object = std::get_if<JsoncValue::Object>(&result.Document()->Value());
 	if (!object) return false;
 	const auto enabled = object->find(L"enabled");
 	const auto items = object->find(L"items");
@@ -44,17 +44,22 @@ bool AcceptsCommentsTrailingCommasAndTypedValues()
 bool ReportsDiagnosticsAgainstOriginalBomPrefixedInput()
 {
 	const std::string input("\xef\xbb\xbf{\"key\": }");
+	const std::string unterminated("\xef\xbb\xbf{}/*");
+	const auto missingEnd = CJsoncDocument::Parse(unterminated);
+	if (missingEnd.Document() || !missingEnd.Diagnostic()
+		|| missingEnd.Diagnostic()->code != EJsoncDiagnosticCode::UnexpectedEndOfInput
+		|| missingEnd.Diagnostic()->byteOffset != unterminated.size()) return false;
 	const auto result = CJsoncDocument::Parse(input);
-	return !result.Succeeded() && result.diagnostic
-		&& result.diagnostic->code == EJsoncDiagnosticCode::UnexpectedToken
-		&& result.diagnostic->byteOffset == input.find('}');
+	return !result.Succeeded() && result.Diagnostic()
+		&& result.Diagnostic()->code == EJsoncDiagnosticCode::UnexpectedToken
+		&& result.Diagnostic()->byteOffset == input.find('}');
 }
 
 bool RejectsDuplicateKeysWithoutReturningAPartialDocument()
 {
 	const auto result = CJsoncDocument::Parse(R"json({ "same": 1, "same": 2 })json");
-	return !result.value && result.diagnostic
-		&& result.diagnostic->code == EJsoncDiagnosticCode::DuplicateKey;
+	return !result.Document() && result.Diagnostic()
+		&& result.Diagnostic()->code == EJsoncDiagnosticCode::DuplicateKey;
 }
 
 bool RejectsInvalidUtf8AtTheOriginalByteOffset()
@@ -62,14 +67,14 @@ bool RejectsInvalidUtf8AtTheOriginalByteOffset()
 	const std::string prefix("{\"key\":\"");
 	const std::string invalid = prefix + static_cast<char>(0xff) + "\"}";
 	const auto result = CJsoncDocument::Parse(invalid);
-	return !result.Succeeded() && result.diagnostic
-		&& result.diagnostic->code == EJsoncDiagnosticCode::InvalidUtf8
-		&& result.diagnostic->byteOffset == prefix.size();
+	return !result.Succeeded() && result.Diagnostic()
+		&& result.Diagnostic()->code == EJsoncDiagnosticCode::InvalidUtf8
+		&& result.Diagnostic()->byteOffset == prefix.size();
 }
 
 struct TestCase {
-	std::string_view name;
-	bool (*run)();
+	const std::string_view name;
+	bool (*const run)();
 };
 
 constexpr std::array kTests{

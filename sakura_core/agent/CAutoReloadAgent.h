@@ -22,28 +22,29 @@ enum WatchUpdate {
 class CAutoReloadAgent : public CDocListenerEx{
 public:
 	CAutoReloadAgent();
-	void OnBeforeSave(const SSaveInfo& sSaveInfo) override;
 	void OnAfterSave(const SSaveInfo& sSaveInfo) override;
-	void OnAfterLoad(const SLoadInfo& sLoadInfo) override;
 
-	//監視の一時停止
-	void PauseWatching(){ m_nPauseCount++; }
-	void ResumeWatching()
-	{
-		m_nPauseCount--;
-		assert(m_nPauseCount>=0);
-	}
-	bool IsPausing() const{ return m_nPauseCount>=1; }
+	// A modal reload and each nested save own one pause. Unwinding one of
+	// those operations must never lift another operation's pause.
+	class WatchPause final {
+	public:
+		explicit WatchPause(CAutoReloadAgent& watcher) noexcept : m_watcher(watcher) { ++m_watcher.m_nPauseCount; }
+		WatchPause(const WatchPause&) = delete;
+		WatchPause& operator=(const WatchPause&) = delete;
+		~WatchPause() { --m_watcher.m_nPauseCount; }
+	private:
+		CAutoReloadAgent& m_watcher;
+	};
+	[[nodiscard]] bool IsPausing() const noexcept { return m_nPauseCount > 0; }
 
-public://#####仮
-	bool _ToDoChecking() const;
-	bool _IsFileUpdatedByOther(FILETIME* pNewFileTime) const;
+	void ResetWatchMode() noexcept { m_eWatchUpdate = WU_QUERY; m_nDelayCount = 0; }
 	void CheckFileTimeStamp();	// ファイルのタイムスタンプのチェック処理
 
-public:
-	WatchUpdate		m_eWatchUpdate;	//!< 更新監視方法
-
 private:
+	bool CanCheckActiveDocument() const;
+	bool _IsFileUpdatedByOther(FILETIME* pNewFileTime) const;
+
+	WatchUpdate m_eWatchUpdate;	//!< 更新監視方法
 	int m_nPauseCount;	//これが1以上の場合は監視をしない
 	int m_nDelayCount;	//未編集で再ロード時の遅延カウンタ
 };

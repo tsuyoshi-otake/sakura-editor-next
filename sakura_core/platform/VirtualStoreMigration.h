@@ -20,12 +20,12 @@ enum class VirtualStoreMigrationResult {
 	Failed,
 };
 
-//! 移行で扱う三つのパス。いずれも null 終端の Windows path とする。
+//! 移行で扱う四つのパス。いずれも null 終端の Windows path とする。
 struct VirtualStoreMigrationRequest {
-	std::wstring legacyIniPath;
-	std::wstring destinationIniPath;
-	std::wstring backupIniPath;
-	std::wstring migrationRecordPath;
+	const std::wstring legacyIniPath;
+	const std::wstring destinationIniPath;
+	const std::wstring backupIniPath;
+	const std::wstring migrationRecordPath;
 };
 
 //! legacy executable のインストール先に対応する VirtualStore\sakura.ini を組み立てる。

@@ -6,17 +6,22 @@
 */
 #include "StdAfx.h"
 #include "workbench/viewcontainer/CViewContainerHost.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 #include "workbench/viewcontainer/ViewPaneChrome.h"
 
 #include <algorithm>
+#include <new>
+#include <stdexcept>
 #include <string_view>
 #include <windowsx.h>
 
 namespace workbench::viewcontainer {
 namespace {
+
+using platform::foundation::CallbackBoundary;
 
 constexpr wchar_t kWindowClass[] = L"SakuraViewContainerHost";
 constexpr int kDefaultDpi = 96;
@@ -72,7 +77,7 @@ CViewContainerHost::~CViewContainerHost()
 	Close();
 }
 
-bool CViewContainerHost::Create(HWND parent)
+bool CViewContainerHost::Create(cxx::WindowMessage::Handle parent)
 {
 	if (m_closed || m_window != nullptr || parent == nullptr) return false;
 	m_instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
@@ -119,36 +124,41 @@ bool CViewContainerHost::PreTranslateMessage(MSG& message)
 void CViewContainerHost::Close()
 {
 	if (m_closed) return;
+	if (m_changingPage) {
+		m_closePending = true;
+		return;
+	}
+	m_closed = true;
+	m_page.clear();
 	// The pages are shared with the other side bar and are owned elsewhere. Detaching
 	// them before this window dies keeps their HWNDs valid for the surviving host.
 	bool attachedPagePreserved = false;
-	if (m_pages && m_pages->IsUsable()) {
-		for (const auto& id : m_pages->PageIds()) {
-			if (m_pages->AttachedHost(id) == m_window) {
+	if (m_window && m_pages && m_pages->IsUsable()) {
+		const bool enumerated = CallbackBoundary::Try([&] {
+			for (const auto& id : m_pages->PageIds()) {
+				if (!OwnsPage(id)) continue;
 				const auto detached = m_pages->Detach(id);
-				const bool stillAttached = detached.finalState
-					? FinalStateOwnsHost(detached.finalState)
-					: m_pages->AttachedHost(id) == m_window;
-				if (!detached.Succeeded() && stillAttached) {
-					attachedPagePreserved = true;
-				}
+				const bool stillAttached = detached.FinalState()
+					? FinalStateOwnsHost(detached.FinalState()) : OwnsPage(id);
+				if (stillAttached) attachedPagePreserved = true;
 			}
-		}
+		});
+		// If enumeration itself failed, destroying this host cannot be proven safe.
+		if (!enumerated) attachedPagePreserved = true;
 	}
 	if (attachedPagePreserved) {
 		// Destroying this HWND would recursively destroy the pool-owned wrapper. Leave
 		// an inert child for the page owner to detach or close. Park it outside the
 		// enclosing Panel host so that parent's teardown cannot destroy the wrapper.
-		m_closed = true;
 		bool preservedOutsideOwner = false;
 		if (m_window != nullptr && ::IsWindow(m_window)) {
-			const HWND parkingParent = m_pages ? m_pages->ParkingParent() : nullptr;
+			const auto parkingParent = m_pages ? m_pages->ParkingParent() : nullptr;
 			if (parkingParent != nullptr && ::IsWindow(parkingParent)) {
 				if (::GetParent(m_window) == parkingParent) {
 					preservedOutsideOwner = true;
 				} else {
 					::SetLastError(ERROR_SUCCESS);
-					const HWND previousParent = ::SetParent(m_window, parkingParent);
+					const cxx::WindowMessage::Handle previousParent = ::SetParent(m_window, parkingParent);
 					preservedOutsideOwner = (previousParent != nullptr
 						|| ::GetLastError() == ERROR_SUCCESS)
 						&& ::GetParent(m_window) == parkingParent;
@@ -168,7 +178,6 @@ void CViewContainerHost::Close()
 	m_window = nullptr;
 	m_backBuffer.Reset();
 	m_closeStatus = EViewContainerHostCloseStatus::Closed;
-	m_closed = true;
 }
 
 void CViewContainerHost::SetPalette(const theme::ThemePalette& palette)
@@ -185,24 +194,34 @@ bool CViewContainerHost::IsOutlineExpanded() const noexcept
 
 void CViewContainerHost::SetOutlineExpanded(bool expanded)
 {
-	if (!m_pages || m_pages->IsOutlineExpanded() == expanded) return;
+	(void)ApplyOutlineExpansion(expanded);
+}
+
+bool CViewContainerHost::ApplyOutlineExpansion(const bool expanded) noexcept
+{
+	if (m_closed || !m_pages) return false;
+	if (m_pages->IsOutlineExpanded() == expanded) return true;
 	m_pages->SetOutlineExpanded(expanded);
 
 	// Retain the child/model across collapse.  On reopen, keep both the host and the
 	// cached child non-painting until the child has its final bounds and visibility; this
 	// prevents the old/zero rectangle from producing an intermediate empty frame.
 	auto* outline = m_pages->Outline();
-	const HWND outlineWindow = outline != nullptr ? outline->GetHwnd() : nullptr;
+	const cxx::WindowMessage::Handle outlineWindow = outline != nullptr ? outline->GetHwnd() : nullptr;
 	if (m_window != nullptr) ::SendMessageW(m_window, WM_SETREDRAW, FALSE, 0);
 	if (outlineWindow != nullptr) ::SendMessageW(outlineWindow, WM_SETREDRAW, FALSE, 0);
-	LayoutChildren();
-	if (outlineWindow != nullptr) ::SendMessageW(outlineWindow, WM_SETREDRAW, TRUE, 0);
+	const bool laidOut = CallbackBoundary::Try([this] { LayoutChildren(); });
+	if (outlineWindow != nullptr && ::IsWindow(outlineWindow)) {
+		::SendMessageW(outlineWindow, WM_SETREDRAW, TRUE, 0);
+	}
 	if (m_window != nullptr) {
 		::SendMessageW(m_window, WM_SETREDRAW, TRUE, 0);
 		::RedrawWindow(m_window, nullptr, nullptr,
 			RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE | RDW_NOINTERNALPAINT);
 	}
+	if (!laidOut || m_closed) return false;
 	if (expanded) NotifyOutlineRevealed();
+	return !m_closed && IsOutlineExpanded() == expanded;
 }
 
 void CViewContainerHost::NotifyOutlineRevealed() noexcept
@@ -212,28 +231,22 @@ void CViewContainerHost::NotifyOutlineRevealed() noexcept
 		|| !OwnsPage(pageIds::Explorer)) {
 		return;
 	}
-	try {
-		m_outlineRevealCallback();
-	}
-	catch (...) {
-		// A projection callback cannot unwind through the native window procedure. The
-		// retained cached model remains the explicit visible terminal state.
-	}
+	// A refresh failure leaves the already projected cached outline visible.
+	(void)CallbackBoundary::Try(m_outlineRevealCallback);
 }
 
 bool CViewContainerHost::RequestOutlineExpanded(bool expanded) noexcept
 {
-	if (m_closed || !m_pages) return false;
+	if (m_closed || !m_pages || m_requestingOutline) return false;
 	if (m_pages->IsOutlineExpanded() == expanded) return true;
-	if (m_outlineExpandedCallback) {
-		try {
-			if (!m_outlineExpandedCallback(expanded)) return false;
-		}
-		catch (...) {
-			return false;
-		}
-	}
-	SetOutlineExpanded(expanded);
+	const bool ownedExplorer = OwnsPage(pageIds::Explorer);
+	m_requestingOutline = true;
+	const bool accepted = !m_outlineExpandedCallback || CallbackBoundary::Invoke(
+		[&] { return m_outlineExpandedCallback(expanded); }, []() noexcept { return false; });
+	const bool applied = accepted && !m_closed && (!ownedExplorer || OwnsPage(pageIds::Explorer))
+		&& ApplyOutlineExpansion(expanded);
+	m_requestingOutline = false;
+	if (!applied) return false;
 	// The header click owns this frame. Publish the final host and child geometry
 	// before returning to the input loop; a queued paint leaves the old Outline
 	// rows visible in the space vacated by the collapsed child.
@@ -263,119 +276,105 @@ void CViewContainerHost::FocusOutline()
 EViewContainerHostPageStatus CViewContainerHost::ShowPage(
 	const std::string_view containerId)
 {
-	if (m_closed || !m_pages || !m_pages->IsUsable()) {
+	if (m_closed || m_changingPage || !m_pages || !m_pages->IsUsable()) {
 		return EViewContainerHostPageStatus::InvalidHost;
 	}
+	m_changingPage = true;
+	const auto status = ChangePage(containerId);
+	m_changingPage = false;
+	if (m_closePending) {
+		m_closePending = false;
+		Close();
+		return EViewContainerHostPageStatus::InvalidHost;
+	}
+	return status;
+}
+
+EViewContainerHostPageStatus CViewContainerHost::ChangePage(
+	const std::string_view containerId) noexcept
+{
+	using Status = EViewContainerHostPageStatus;
+	if (!containerId.empty() && !m_pages->Contains(containerId)) return Status::UnknownContainer;
+	if (!containerId.empty() && m_page == containerId && OwnsPage(containerId)) {
+		return RefreshPageProjection() ? Status::AlreadyApplied : Status::AttachFailed;
+	}
+	const auto host = PageHost();
+	if (!containerId.empty() && !host) return Status::InvalidHost;
+
+	// The caller can pass a view of ActivePage(). Own the requested id before
+	// the first callback and keep the previous one available for rollback.
 	std::string desired;
 	try {
 		desired.assign(containerId);
-	} catch (...) {
-		return EViewContainerHostPageStatus::AttachFailed;
+	} catch (const std::bad_alloc&) {
+		return Status::AttachFailed;
+	} catch (const std::length_error&) {
+		return Status::AttachFailed;
 	}
-	if (!desired.empty() && !m_pages->Contains(desired)) {
-		return EViewContainerHostPageStatus::UnknownContainer;
-	}
-	const auto host = PageHost();
-	if (!desired.empty() && !host) return EViewContainerHostPageStatus::InvalidHost;
-
-	if (desired.empty()) {
-		std::string previous;
-		try {
-			previous = m_page;
-		} catch (...) {
-			return EViewContainerHostPageStatus::DetachFailed;
-		}
-		if (!previous.empty() && OwnsPage(previous)) {
-			const auto detached = m_pages->Detach(previous);
-			if (!detached.Succeeded()) {
-				const bool previousAttached = detached.finalState
-					? FinalStateOwnsHost(detached.finalState) : OwnsPage(previous);
-				ProjectActualPage(desired, previous, false, previousAttached);
-				return EViewContainerHostPageStatus::DetachFailed;
-			}
-		}
-		m_page.clear();
-		LayoutChildren();
-		if (m_window) ::InvalidateRect(m_window, nullptr, FALSE);
-		return EViewContainerHostPageStatus::Cleared;
-	}
-	if (m_page == desired && OwnsPage(desired)) {
-		LayoutChildren();
-		return EViewContainerHostPageStatus::AlreadyApplied;
-	}
-
-	std::string previous;
-	try {
-		previous = m_page;
-	} catch (...) {
-		return EViewContainerHostPageStatus::AttachFailed;
-	}
-	const bool detachedPrevious = !previous.empty() && previous != desired && OwnsPage(previous);
-	if (detachedPrevious) {
-		const auto detached = m_pages->Detach(previous);
+	const bool ownedPrevious = OwnsPage(m_page);
+	if (ownedPrevious) {
+		const auto detached = m_pages->Detach(m_page);
 		if (!detached.Succeeded()) {
-			const bool previousAttached = detached.finalState
-				? FinalStateOwnsHost(detached.finalState) : OwnsPage(previous);
-			ProjectActualPage(desired, previous, false, previousAttached);
-			return EViewContainerHostPageStatus::DetachFailed;
+			const bool stillAttached = detached.FinalState()
+				? FinalStateOwnsHost(detached.FinalState()) : OwnsPage(m_page);
+			if (!stillAttached) m_page.clear();
+			return RefreshPageProjection() ? Status::DetachFailed : Status::CompensationFailed;
 		}
 	}
-	const auto attached = m_pages->Attach(desired, *host);
-	if (!attached.Succeeded()) {
-		// A failed pool transition can still terminate with the destination attached
-		// when rollback detachment fails. Never attach the previous page beside it.
-		bool desiredAttached = attached.finalState
-			? FinalStateOwnsHost(attached.finalState) : OwnsPage(desired);
-		if (desiredAttached) {
-			const auto detachedDesired = m_pages->Detach(desired);
-			desiredAttached = detachedDesired.finalState
-				? FinalStateOwnsHost(detachedDesired.finalState) : OwnsPage(desired);
-			if (desiredAttached) {
-				ProjectActualPage(desired, previous, true, false);
-				return EViewContainerHostPageStatus::CompensationFailed;
-			}
+
+	bool desiredAttached = false;
+	if (desired.empty()) {
+		m_page.swap(desired);
+		if (RefreshPageProjection()) return Status::Cleared;
+		m_page.swap(desired);
+	} else {
+		const auto attached = m_pages->Attach(desired, *host);
+		desiredAttached = attached.FinalState()
+			? FinalStateOwnsHost(attached.FinalState()) : OwnsPage(desired);
+		if (attached.Succeeded() && desiredAttached) {
+			m_page.swap(desired);
+			if (RefreshPageProjection()) return Status::Applied;
+			m_page.swap(desired);
 		}
-		if (detachedPrevious) {
-			const auto compensation = m_pages->Attach(previous, *host);
-			if (!compensation.Succeeded()) {
-				const bool previousAttached = compensation.finalState
-					? FinalStateOwnsHost(compensation.finalState) : OwnsPage(previous);
-				ProjectActualPage(desired, previous, false, previousAttached);
-				return EViewContainerHostPageStatus::CompensationFailed;
-			}
-			ProjectActualPage(desired, previous, false, true);
-			return EViewContainerHostPageStatus::AttachFailed;
-		}
-		ProjectActualPage(desired, previous, false, false);
-		return EViewContainerHostPageStatus::AttachFailed;
 	}
-	m_page = std::move(desired);
-	LayoutChildren();
-	if (m_window) ::InvalidateRect(m_window, nullptr, FALSE);
-	return EViewContainerHostPageStatus::Applied;
+
+	// Even a failed attach can leave the destination physically attached.
+	// Remove it before compensating so two pages never share this host.
+	if (desiredAttached) {
+		const auto detached = m_pages->Detach(desired);
+		const bool retained = detached.FinalState()
+			? FinalStateOwnsHost(detached.FinalState()) : OwnsPage(desired);
+		if (retained) {
+			m_page.swap(desired);
+			(void)RefreshPageProjection();
+			return Status::CompensationFailed;
+		}
+	}
+	bool restored = !ownedPrevious;
+	if (ownedPrevious && host) {
+		const auto compensation = m_pages->Attach(m_page, *host);
+		const bool previousAttached = compensation.FinalState()
+			? FinalStateOwnsHost(compensation.FinalState()) : OwnsPage(m_page);
+		restored = compensation.Succeeded() && previousAttached;
+		if (!previousAttached) m_page.clear();
+	} else {
+		m_page.clear();
+	}
+	if (!RefreshPageProjection() || !restored) return Status::CompensationFailed;
+	return desired.empty() ? Status::DetachFailed : Status::AttachFailed;
 }
 
 bool CViewContainerHost::FinalStateOwnsHost(
 	const std::optional<ViewContainerPageState>& state) const noexcept
 {
-	return state && state->state == EViewContainerPageStableState::Attached
-		&& state->host && state->host->nativeParent
-		== reinterpret_cast<ViewContainerNativeHandle>(m_window);
+	return state && state->IsAttachedTo(reinterpret_cast<ViewContainerNativeHandle>(m_window));
 }
 
-void CViewContainerHost::ProjectActualPage(
-	std::string& desired, std::string& previous,
-	const bool desiredAttached, const bool previousAttached) noexcept
+bool CViewContainerHost::RefreshPageProjection() noexcept
 {
-	if (desiredAttached && !desired.empty()) {
-		m_page.swap(desired);
-	} else if (previousAttached && !previous.empty()) {
-		m_page.swap(previous);
-	} else {
-		m_page.clear();
-	}
-	LayoutChildren();
+	const bool laidOut = CallbackBoundary::Try([this] { LayoutChildren(); });
 	if (m_window) ::InvalidateRect(m_window, nullptr, FALSE);
+	return laidOut;
 }
 
 bool CViewContainerHost::OwnsPage(const std::string_view containerId) const noexcept
@@ -398,7 +397,7 @@ std::optional<ViewContainerPageHost> CViewContainerHost::PageHost() const noexce
 	try {
 		return ViewContainerPageHost{ m_logicalHostId, location,
 			reinterpret_cast<ViewContainerNativeHandle>(m_window) };
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
 		return std::nullopt;
 	}
 }
@@ -408,7 +407,7 @@ int CViewContainerHost::OutlineHeaderHeightPixels(unsigned int dpi) noexcept
 	return ScaleDip(kViewPaneHeaderDip, dpi);
 }
 
-LRESULT CALLBACK CViewContainerHost::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CViewContainerHost::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		auto* self = static_cast<CViewContainerHost*>(
@@ -426,7 +425,7 @@ LRESULT CALLBACK CViewContainerHost::WindowProc(HWND window, UINT message, WPARA
 	return self->HandleMessage(message, wParam, lParam);
 }
 
-LRESULT CViewContainerHost::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CViewContainerHost::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_PAINT:
@@ -562,7 +561,7 @@ void CViewContainerHost::Paint()
 	const int height = std::max(0L, client.bottom - client.top);
 	const bool buffered = width > 0 && height > 0 && m_backBuffer.Ensure(target, width, height);
 	const HDC dc = buffered ? m_backBuffer.Dc() : target;
-	const HBRUSH background = ::CreateSolidBrush(m_palette.sideBar.ToColorRef());
+	const HBRUSH background = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::SideBar).ToColorRef());
 	::FillRect(dc, &client, background);
 	::DeleteObject(background);
 	if (m_font.Get()) ::SelectObject(dc, m_font.Get());
@@ -597,7 +596,7 @@ void CViewContainerHost::DrawCenteredMessage(HDC dc, std::wstring_view message) 
 	const int inset = ScaleDip(kEmptyTextInsetDip, m_dpi);
 	RECT text{ client.left + inset, client.top + inset, client.right - inset, client.bottom - inset };
 	if (::IsRectEmpty(&text)) return;
-	::SetTextColor(dc, m_palette.secondaryText.ToColorRef());
+	::SetTextColor(dc, m_palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 	RECT measured = text;
 	::DrawTextW(dc, message.data(), static_cast<int>(message.size()), &measured,
 		DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);

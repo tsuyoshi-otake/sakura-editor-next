@@ -1,6 +1,8 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 #include "senp/SenpManagementService.h"
 
@@ -8,6 +10,7 @@
 #include <fstream>
 #include <memory>
 #include <set>
+#include <stdexcept>
 
 // Every embedded built-in is installed by default (#337), so startup brings a
 // built-in the profile lacks into a fresh profile and into one an update
@@ -78,64 +81,61 @@ std::wstring StagedId(const std::wstring& path)
 {
 	const auto name = path.substr(path.find_last_of(L"\\/") + 1);
 	const auto first = name.find(L'.');
-	return name.substr(0, first == std::wstring::npos ? first : first);
+	return name.substr(0, first);
 }
 
-struct FakeTool final {
+class FakeTool final {
+public:
+	void FailInstall(std::wstring id) { failId = std::move(id); }
+	void AllowInstall() { failId.clear(); }
+	void FailMutations() { failMutators = true; }
+	void SeedInstalled(std::string id) { installedIds.insert(std::move(id)); }
+	void AddListingRow(std::string row) { extraRows.push_back(std::move(row)); }
+	void ClearInstallHistory() { installCalls.clear(); }
+	[[nodiscard]] auto InstalledCount() const { return installedIds.size(); }
+	[[nodiscard]] const auto& InstallCalls() const { return installCalls; }
+	[[nodiscard]] const auto& SetEnabledCalls() const { return setEnabledCalls; }
+	[[nodiscard]] const auto& UninstallCalls() const { return uninstallCalls; }
+
 	senp::detail::ToolResult operator()(const std::vector<std::wstring>& arguments)
 	{
-		senp::detail::ToolResult result;
-		result.launched = true;
-		result.exitCode = 0;
 		const auto& verb = arguments.at(0);
 		if (verb == L"inspect-builtin") {
-			result.output = CatalogJson(WideToUtf8(StagedId(arguments.at(1))));
-			return result;
+			return { 0, CatalogJson(WideToUtf8(StagedId(arguments.at(1)))) };
 		}
 		if (verb == L"install-builtin") {
 			const auto id = StagedId(arguments.at(1));
 			installCalls.push_back(id);
-			if (id == failId) {
-				result.exitCode = 1;
-				result.error = "install failed";
-				return result;
-			}
+			if (id == failId) return { 1, {}, "install failed" };
 			installedIds.insert(WideToUtf8(id));
-			return result;
+			return { 0, {} };
 		}
 		if (verb == L"set-enabled") {
 			setEnabledCalls.push_back(arguments.at(2) + L"=" + arguments.at(3));
-			if (failMutators) {
-				result.exitCode = 1;
-				result.error = "Busy: another mutator holds the install root lock";
-			}
-			return result;
+			if (failMutators) return { 1, {}, "Busy: another mutator holds the install root lock" };
+			return { 0, {} };
 		}
 		if (verb == L"uninstall") {
 			uninstallCalls.push_back(arguments.at(2));
-			if (failMutators) {
-				result.exitCode = 1;
-				result.error = "Busy: another mutator holds the install root lock";
-			}
-			return result;
+			if (failMutators) return { 1, {}, "Busy: another mutator holds the install root lock" };
+			return { 0, {} };
 		}
 		if (verb == L"list") {
-			for (const auto& id : installedIds) result.output += InstalledLine(id);
-			for (const auto& line : extraRows) result.output += line;
-			return result;
+			std::string output;
+			for (const auto& id : installedIds) output += InstalledLine(id);
+			for (const auto& line : extraRows) output += line;
+			return { 0, std::move(output) };
 		}
-		if (verb == L"list-uninstalled") {
-			result.output = "[]";
-			return result;
-		}
-		result.exitCode = 2;
-		return result;
+		if (verb == L"list-uninstalled") return { 0, "[]" };
+		return { 2, {} };
 	}
 
+private:
 	static std::string WideToUtf8(std::wstring_view value)
 	{
 		std::string text;
-		for (const wchar_t ch : value) text.push_back(static_cast<char>(ch));
+		std::ranges::transform(value, std::back_inserter(text),
+			[](const auto& item) { return static_cast<char>(item); });
 		return text;
 	}
 
@@ -151,7 +151,7 @@ struct FakeTool final {
 TEST(SenpBuiltInStartup, OneFailedInstallStopsNoOtherAndTheNextStartRetriesOnlyIt)
 {
 	auto fake = std::make_shared<FakeTool>();
-	fake->failId = L"sakura-shell-language-basics";
+	fake->FailInstall(L"sakura-shell-language-basics");
 	senp::CWin32SenpManagementService service(L"C:\\senp-test-profile", {
 		.runTool = [fake](const auto& args) { return (*fake)(args); },
 		.embeddedResource = [](int id) {
@@ -166,34 +166,34 @@ TEST(SenpBuiltInStartup, OneFailedInstallStopsNoOtherAndTheNextStartRetriesOnlyI
 	});
 	const auto first = service.Start();
 	EXPECT_TRUE(first.Succeeded());
-	EXPECT_EQ(senp::EManagementState::ReadyWithDiagnostics, first.snapshot.state);
+	EXPECT_EQ(senp::EManagementState::ReadyWithDiagnostics, first.Snapshot().State());
 	EXPECT_NE(std::wstring::npos,
-		first.snapshot.diagnostic.find(L"sakura-shell-language-basics"));
+		first.Snapshot().Diagnostic().find(L"sakura-shell-language-basics"));
 	// Every other built-in was still attempted and installed.
 	const auto builtInCount = senp::EmbeddedBuiltInExtensionIds().size();
-	EXPECT_EQ(builtInCount, fake->installCalls.size());
-	EXPECT_EQ(builtInCount - 1, fake->installedIds.size());
-	EXPECT_TRUE(std::ranges::none_of(first.snapshot.extensions,
-		[](const auto& extension) { return extension.id == L"sakura-shell-language-basics"
-			&& extension.installed; }));
+	EXPECT_EQ(builtInCount, fake->InstallCalls().size());
+	EXPECT_EQ(builtInCount - 1, fake->InstalledCount());
+	EXPECT_TRUE(std::ranges::none_of(first.Snapshot().Extensions(),
+		[](const auto& extension) { return extension.Id() == L"sakura-shell-language-basics"
+			&& extension.Installed(); }));
 
 	// A later Start retries exactly the failed id, never answering AlreadyReady.
-	fake->installCalls.clear();
+	fake->ClearInstallHistory();
 	const auto second = service.Start();
-	EXPECT_EQ(senp::EManagementOperationStatus::Succeeded, second.status);
-	ASSERT_EQ(1U, fake->installCalls.size());
-	EXPECT_EQ(L"sakura-shell-language-basics", fake->installCalls.front());
-	EXPECT_EQ(senp::EManagementState::ReadyWithDiagnostics, second.snapshot.state);
+	EXPECT_EQ(senp::EManagementOperationStatus::Succeeded, second.Status());
+	ASSERT_EQ(1U, fake->InstallCalls().size());
+	EXPECT_EQ(L"sakura-shell-language-basics", fake->InstallCalls().front());
+	EXPECT_EQ(senp::EManagementState::ReadyWithDiagnostics, second.Snapshot().State());
 
 	// Once the failure clears, reconciliation completes and Start settles.
-	fake->failId.clear();
-	fake->installCalls.clear();
+	fake->AllowInstall();
+	fake->ClearInstallHistory();
 	const auto third = service.Start();
-	EXPECT_EQ(senp::EManagementOperationStatus::Succeeded, third.status);
-	EXPECT_EQ(senp::EManagementState::Ready, third.snapshot.state);
-	EXPECT_EQ(1U, fake->installCalls.size());
+	EXPECT_EQ(senp::EManagementOperationStatus::Succeeded, third.Status());
+	EXPECT_EQ(senp::EManagementState::Ready, third.Snapshot().State());
+	EXPECT_EQ(1U, fake->InstallCalls().size());
 	const auto fourth = service.Start();
-	EXPECT_EQ(senp::EManagementOperationStatus::AlreadyReady, fourth.status);
+	EXPECT_EQ(senp::EManagementOperationStatus::AlreadyReady, fourth.Status());
 }
 
 TEST(SenpBuiltInStartup, ATruncatedListingIsATypedFailureThatKeepsTheSnapshot)
@@ -203,25 +203,27 @@ TEST(SenpBuiltInStartup, ATruncatedListingIsATypedFailureThatKeepsTheSnapshot)
 	senp::CWin32SenpManagementService service(L"C:\\senp-test-profile", {
 		.runTool = [fake, &truncate](const auto& args) {
 			auto result = (*fake)(args);
-			if (truncate && args.at(0) == L"list") result.outputTruncated = true;
+			if (truncate && args.at(0) == L"list")
+				return senp::detail::ToolResult{ result.ExitCode(), result.Output(), result.Error(),
+					result.TimedOut(), true, result.ErrorTruncated() };
 			return result;
 		},
 		.embeddedResource = [](int) { return std::optional<std::vector<std::byte>>{}; },
 	});
 	// Establish a previous snapshot through the public refresh path.
-	fake->installedIds.insert("sakura-indent-rainbow");
+	fake->SeedInstalled("sakura-indent-rainbow");
 	const auto ready = service.Refresh();
 	ASSERT_TRUE(ready.Succeeded());
-	ASSERT_EQ(1U, ready.snapshot.extensions.size());
+	ASSERT_EQ(1U, ready.Snapshot().Extensions().size());
 
 	truncate = true;
 	const auto truncated = service.Refresh();
-	EXPECT_EQ(senp::EManagementOperationStatus::Failed, truncated.status);
-	EXPECT_EQ(senp::EManagementState::ReadyWithDiagnostics, truncated.snapshot.state);
-	EXPECT_NE(std::wstring::npos, truncated.snapshot.diagnostic.find(L"4 MiB"));
+	EXPECT_EQ(senp::EManagementOperationStatus::Failed, truncated.Status());
+	EXPECT_EQ(senp::EManagementState::ReadyWithDiagnostics, truncated.Snapshot().State());
+	EXPECT_NE(std::wstring::npos, truncated.Snapshot().Diagnostic().find(L"4 MiB"));
 	// The previous snapshot survives; no cut stream was parsed.
-	ASSERT_EQ(1U, truncated.snapshot.extensions.size());
-	EXPECT_EQ(L"sakura-indent-rainbow", truncated.snapshot.extensions.front().id);
+	ASSERT_EQ(1U, truncated.Snapshot().Extensions().size());
+	EXPECT_EQ(L"sakura-indent-rainbow", truncated.Snapshot().Extensions().front().Id());
 }
 
 // A same-id developer or publisher copy of a default-installed built-in is a
@@ -232,7 +234,7 @@ TEST(SenpBuiltInStartup, ADeveloperCopyOfABuiltInIsReplacedAtStart)
 	auto fake = std::make_shared<FakeTool>();
 	// A developer-trust row already holds identical archive bytes of a
 	// default-installed built-in. Same sha, different trust class.
-	fake->extraRows.push_back(InstalledLine("sakura-indent-rainbow", "developer"));
+	fake->AddListingRow(InstalledLine("sakura-indent-rainbow", "developer"));
 	senp::CWin32SenpManagementService service(L"C:\\senp-test-profile", {
 		.runTool = [fake](const auto& args) { return (*fake)(args); },
 		.embeddedResource = [](int id) {
@@ -247,8 +249,8 @@ TEST(SenpBuiltInStartup, ADeveloperCopyOfABuiltInIsReplacedAtStart)
 	EXPECT_TRUE(started.Succeeded());
 	// The developer copy must have been refreshed with the embedded built-in -
 	// not accepted as current and left in the wrong trust class.
-	EXPECT_TRUE(std::ranges::find(fake->installCalls, L"sakura-indent-rainbow")
-		!= fake->installCalls.end());
+	EXPECT_TRUE(std::ranges::find(fake->InstallCalls(), L"sakura-indent-rainbow")
+		!= fake->InstallCalls().end());
 }
 
 // The row-level Install over that same developer copy is not "already
@@ -256,10 +258,10 @@ TEST(SenpBuiltInStartup, ADeveloperCopyOfABuiltInIsReplacedAtStart)
 TEST(SenpBuiltInStartup, InstallingABuiltInOverADeveloperCopyIsNotAlreadyReady)
 {
 	auto fake = std::make_shared<FakeTool>();
-	fake->extraRows.push_back(InstalledLine("sakura-indent-rainbow", "developer"));
+	fake->AddListingRow(InstalledLine("sakura-indent-rainbow", "developer"));
 	// The startup replacement fails, so the developer copy is still the
 	// listed row when the explicit install arrives; the catalog is loaded.
-	fake->failId = L"sakura-indent-rainbow";
+	fake->FailInstall(L"sakura-indent-rainbow");
 	senp::CWin32SenpManagementService service(L"C:\\senp-test-profile", {
 		.runTool = [fake](const auto& args) { return (*fake)(args); },
 		.embeddedResource = [](int id) {
@@ -271,18 +273,18 @@ TEST(SenpBuiltInStartup, InstallingABuiltInOverADeveloperCopyIsNotAlreadyReady)
 		},
 	});
 	(void)service.Start();
-	const auto startupInstalls = std::ranges::count(fake->installCalls, L"sakura-indent-rainbow");
+	const auto startupInstalls = std::ranges::count(fake->InstallCalls(), L"sakura-indent-rainbow");
 	ASSERT_GE(startupInstalls, 1);
 	const auto snapshot = service.Snapshot();
-	const auto listed = std::ranges::find(snapshot.extensions,
-		L"sakura-indent-rainbow", &senp::ExtensionDescriptor::id);
-	ASSERT_NE(snapshot.extensions.end(), listed);
-	ASSERT_FALSE(listed->builtIn);
+	const auto listed = std::ranges::find(snapshot.Extensions(),
+		L"sakura-indent-rainbow", &senp::ExtensionDescriptor::Id);
+	ASSERT_NE(snapshot.Extensions().end(), listed);
+	ASSERT_FALSE(listed->BuiltIn());
 
-	fake->failId.clear();
+	fake->AllowInstall();
 	const auto installed = service.InstallBuiltInPackage(L"sakura-indent-rainbow");
-	EXPECT_EQ(senp::EManagementOperationStatus::Succeeded, installed.status);
-	EXPECT_EQ(startupInstalls + 1, std::ranges::count(fake->installCalls, L"sakura-indent-rainbow"));
+	EXPECT_EQ(senp::EManagementOperationStatus::Succeeded, installed.Status());
+	EXPECT_EQ(startupInstalls + 1, std::ranges::count(fake->InstallCalls(), L"sakura-indent-rainbow"));
 }
 
 namespace {
@@ -298,51 +300,95 @@ std::unique_ptr<senp::CWin32SenpManagementService> ServiceWithRows(std::shared_p
 
 } // namespace
 
+TEST(SenpBuiltInStartup, InspectionExceptionRetiresTheStagedArchive)
+{
+	std::filesystem::path staged;
+	senp::CWin32SenpManagementService service(L"C:\\senp-test-profile", {
+		.runTool = [&](const auto& args) -> senp::detail::ToolResult {
+			staged = args.at(1);
+			EXPECT_TRUE(std::filesystem::is_regular_file(staged));
+			throw std::runtime_error("interrupted inspection");
+		},
+		.embeddedResource = [](int id) {
+			return std::optional(std::vector<std::byte>(id % 2 == 1 ? 64 : 1, std::byte{ 'a' }));
+		},
+	});
+	EXPECT_THROW(static_cast<void>(service.Start()), std::runtime_error);
+	ASSERT_FALSE(staged.empty());
+	EXPECT_FALSE(std::filesystem::exists(staged));
+	EXPECT_TRUE(service.Snapshot().Extensions().empty());
+}
+
+TEST(SenpBuiltInStartup, StopDuringBuiltInInspectionRejectsTheLateFailure)
+{
+	int calls = 0;
+	senp::CWin32SenpManagementService service(L"C:\\senp-test-profile", {
+		.runTool = [&](const auto&) {
+			++calls;
+			service.Stop();
+			return senp::detail::ToolResult{};
+		},
+		.embeddedResource = [](int id) {
+			return std::optional(std::vector<std::byte>(id % 2 == 1 ? 64 : 1, std::byte{ 'a' }));
+		},
+	});
+	const auto result = service.Start();
+	EXPECT_EQ(1, calls);
+	EXPECT_EQ(senp::EManagementOperationStatus::Stopped, result.Status());
+	EXPECT_EQ(senp::EManagementState::Stopped, result.Snapshot().State());
+	EXPECT_TRUE(result.Snapshot().Diagnostic().empty());
+	const auto revision = service.Revision();
+	service.Stop();
+	EXPECT_EQ(revision, service.Revision());
+	EXPECT_EQ(senp::EManagementOperationStatus::Stopped, service.Start().Status());
+	EXPECT_EQ(1, calls);
+}
+
 TEST(SenpBuiltInStartup, SetEnabledRunsTheToolAndAFailedRunKeepsTheSnapshot)
 {
 	auto fake = std::make_shared<FakeTool>();
-	fake->extraRows.push_back(InstalledLine("dev-pkg", "developer"));
+	fake->AddListingRow(InstalledLine("dev-pkg", "developer"));
 	auto service = ServiceWithRows(fake);
 	ASSERT_TRUE(service->Refresh().Succeeded());
-	ASSERT_EQ(1U, service->Snapshot().extensions.size());
+	ASSERT_EQ(1U, service->Snapshot().Extensions().size());
 
 	const auto disabled = service->SetExtensionEnabled(L"dev-pkg", false);
 	EXPECT_TRUE(disabled.Succeeded());
-	ASSERT_EQ(1U, fake->setEnabledCalls.size());
-	EXPECT_EQ(L"dev-pkg=false", fake->setEnabledCalls.front());
+	ASSERT_EQ(1U, fake->SetEnabledCalls().size());
+	EXPECT_EQ(L"dev-pkg=false", fake->SetEnabledCalls().front());
 
-	fake->failMutators = true;
+	fake->FailMutations();
 	const auto failed = service->SetExtensionEnabled(L"dev-pkg", true);
-	EXPECT_EQ(senp::EManagementOperationStatus::Failed, failed.status);
-	EXPECT_FALSE(failed.snapshot.diagnostic.empty());
+	EXPECT_EQ(senp::EManagementOperationStatus::Failed, failed.Status());
+	EXPECT_FALSE(failed.Snapshot().Diagnostic().empty());
 	// The snapshot keeps its previous rows on a failed operation.
-	ASSERT_EQ(1U, failed.snapshot.extensions.size());
-	EXPECT_EQ(L"dev-pkg", failed.snapshot.extensions.front().id);
+	ASSERT_EQ(1U, failed.Snapshot().Extensions().size());
+	EXPECT_EQ(L"dev-pkg", failed.Snapshot().Extensions().front().Id());
 
 	// A built-in or unknown id is refused before any tool call: only the two
 	// real calls above reached the tool.
 	EXPECT_EQ(senp::EManagementOperationStatus::InvalidRequest,
-		service->SetExtensionEnabled(L"sakura-indent-rainbow", false).status);
-	EXPECT_EQ(2U, fake->setEnabledCalls.size());
+		service->SetExtensionEnabled(L"sakura-indent-rainbow", false).Status());
+	EXPECT_EQ(2U, fake->SetEnabledCalls().size());
 }
 
 TEST(SenpBuiltInStartup, UninstallPackageRunsTheToolByStateNameAndFailsWithADiagnostic)
 {
 	auto fake = std::make_shared<FakeTool>();
-	fake->extraRows.push_back(InstalledLine("dev-pkg", "developer"));
+	fake->AddListingRow(InstalledLine("dev-pkg", "developer"));
 	auto service = ServiceWithRows(fake);
 	ASSERT_TRUE(service->Refresh().Succeeded());
 
 	const auto removed = service->UninstallPackage(L"dev-pkg.json");
 	EXPECT_TRUE(removed.Succeeded());
-	ASSERT_EQ(1U, fake->uninstallCalls.size());
-	EXPECT_EQ(L"dev-pkg.json", fake->uninstallCalls.front());
+	ASSERT_EQ(1U, fake->UninstallCalls().size());
+	EXPECT_EQ(L"dev-pkg.json", fake->UninstallCalls().front());
 
-	fake->failMutators = true;
+	fake->FailMutations();
 	const auto failed = service->UninstallPackage(L"corrupt.json");
-	EXPECT_EQ(senp::EManagementOperationStatus::Failed, failed.status);
-	EXPECT_FALSE(failed.snapshot.diagnostic.empty());
-	ASSERT_EQ(1U, failed.snapshot.extensions.size());
+	EXPECT_EQ(senp::EManagementOperationStatus::Failed, failed.Status());
+	EXPECT_FALSE(failed.Snapshot().Diagnostic().empty());
+	ASSERT_EQ(1U, failed.Snapshot().Extensions().size());
 }
 
 } // namespace

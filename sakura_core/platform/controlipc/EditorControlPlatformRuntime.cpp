@@ -7,13 +7,20 @@
 #include "StdAfx.h"
 
 #include "platform/controlipc/EditorControlPlatformRuntime.h"
+#include "platform/controlipc/ControlPlatformEndpointDiscoveryReader.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/controlipc/ControlIpcSecurity.h>
 #include <sakura/controlipc/ProfileAuthorityIdentity.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 #include <utility>
 
 namespace platform::controlipc {
+
+using foundation::CallbackBoundary;
+
 namespace {
 
 constexpr auto kMaximumStartupBudget = std::chrono::seconds(60);
@@ -24,10 +31,9 @@ bool IsResolvedPath(const std::filesystem::path& path)
 	if (path.empty() || !path.is_absolute()) return false;
 	const auto& native = path.native();
 	if (native.find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) return false;
-	for (const auto& part : path) {
-		if (part == std::filesystem::path(".") || part == std::filesystem::path("..")) return false;
-	}
-	return true;
+	return std::none_of(path.begin(), path.end(), [](const auto& part) {
+		return part == std::filesystem::path(".") || part == std::filesystem::path("..");
+	});
 }
 
 bool IsHardDiscoveryFailure(EControlPlatformEndpointDiscoveryDisposition disposition) noexcept
@@ -50,19 +56,85 @@ bool IsHardDiscoveryFailure(EControlPlatformEndpointDiscoveryDisposition disposi
 	return true;
 }
 
-std::chrono::milliseconds DiscoveryRetryDelay(const ControlPlatformClientOptions& options, std::uint32_t attempt) noexcept
+ControlPlatformClientResult ClientCallFailure(std::wstring diagnostic)
 {
-	std::uint64_t delay = static_cast<std::uint64_t>(options.retryBaseDelay.count());
-	const auto maximum = static_cast<std::uint64_t>(options.retryMaximumDelay.count());
-	for (std::uint32_t index = 1; index < attempt && delay < maximum; ++index) {
-		delay = std::min(maximum, delay > maximum / 2 ? maximum : delay * 2);
-	}
-	const auto jitterBound = std::max<std::uint64_t>(1, delay / 4);
-	const auto jitter = (static_cast<std::uint64_t>(options.retryJitterSalt) + attempt * 1103515245ULL) % jitterBound;
-	return std::chrono::milliseconds(std::min(maximum, delay > maximum - jitter ? maximum : delay + jitter));
+	return { EControlPlatformClientOutcome::Unavailable, EControlPlatformRetryClass::None,
+		EControlIpcTerminalStatus::InternalError, EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
+		EControlIpcTransportDisconnectReason::None, std::move(diagnostic) };
 }
 
 } // namespace
+
+std::unique_ptr<IControlPlatformEndpointReader> EditorControlPlatformRuntimeDependencies::CreateReader(
+	const std::filesystem::path& profile, const std::wstring& profileHash) const
+{
+	if (m_readerFactory) return m_readerFactory(profile, profileHash);
+	return std::make_unique<CControlPlatformEndpointDiscoveryReader>(profile, profileHash);
+}
+
+// The retry worker and public operations borrow a reader or client under
+// this lock. Shutdown can withdraw both once every borrower has returned.
+// Cancellation callbacks retain only the wait state, never a runtime pointer.
+class CEditorControlPlatformRuntime::Activity final {
+	friend class CEditorControlPlatformRuntime;
+
+	// Stop can reenter from discovery, an admitted operation or channel
+	// withdrawal. A thread can also be nested in a different runtime.
+	class Call final {
+	public:
+		explicit Call(Activity& activity) noexcept
+			: m_activity(activity), m_previous(std::exchange(s_current, this)) {}
+		Call(const Call&) = delete;
+		Call& operator=(const Call&) = delete;
+		~Call()
+		{
+			if (m_borrowed) {
+				std::lock_guard lock(m_activity.mutex);
+				EndLocked();
+			}
+			s_current = m_previous;
+		}
+
+		void BeginLocked() noexcept
+		{
+			++m_activity.borrowers;
+			m_borrowed = true;
+		}
+
+		void EndLocked() noexcept
+		{
+			if (!std::exchange(m_borrowed, false)) return;
+			--m_activity.borrowers;
+			m_activity.condition.notify_all();
+		}
+
+		[[nodiscard]] static bool OnThisThread(const Activity& activity) noexcept
+		{
+			for (const auto* call = s_current; call; call = call->m_previous) {
+				if (&call->m_activity == &activity) return true;
+			}
+			return false;
+		}
+
+	private:
+		inline static thread_local const Call* s_current = nullptr;
+		Activity& m_activity;
+		const Call* const m_previous;
+		bool m_borrowed = false;
+	};
+
+	void WakeCancelledWait() noexcept
+	{
+		// Serialize with the predicate check and entry into wait_until.
+		std::lock_guard lock(mutex);
+		condition.notify_all();
+	}
+
+	std::mutex mutex;
+	std::condition_variable condition;
+	std::size_t borrowers = 0;
+	bool externalStopInProgress = false;
+};
 
 CEditorControlPlatformRuntime::CEditorControlPlatformRuntime(EditorControlPlatformRuntimeOptions options) :
 	CEditorControlPlatformRuntime(std::move(options), {})
@@ -72,29 +144,23 @@ CEditorControlPlatformRuntime::CEditorControlPlatformRuntime(EditorControlPlatfo
 CEditorControlPlatformRuntime::CEditorControlPlatformRuntime(EditorControlPlatformRuntimeOptions options,
 	EditorControlPlatformRuntimeDependencies dependencies) :
 	m_options(std::move(options)),
-	m_dependencies(std::move(dependencies))
+	m_dependencies(std::move(dependencies)),
+	m_activity(std::make_shared<Activity>())
 {
 }
 
 CEditorControlPlatformRuntime::~CEditorControlPlatformRuntime()
 {
-	try {
-		(void)Stop();
-	}
-	catch (...) {
-		// Destruction cannot surface a shutdown exception.
-	}
+	(void)CallbackBoundary::Try([this] { (void)Stop(); });
 }
 
 bool CEditorControlPlatformRuntime::HasValidOptions(std::wstring& diagnostic) const
 {
-	if (!IsResolvedPath(m_options.profileDirectory)) diagnostic = L"profileDirectory must be an absolute resolved path";
-	else if (m_options.startupBudget <= std::chrono::milliseconds::zero() || m_options.startupBudget > kMaximumStartupBudget) {
+	if (!IsResolvedPath(m_options.ProfileDirectory())) diagnostic = L"profileDirectory must be an absolute resolved path";
+	else if (m_options.StartupBudget() <= std::chrono::milliseconds::zero() || m_options.StartupBudget() > kMaximumStartupBudget) {
 		diagnostic = L"startupBudget is out of range";
 	}
-	else if (m_options.clientOptions.exchangeDeadline <= std::chrono::milliseconds::zero() ||
-		m_options.clientOptions.retryBaseDelay <= std::chrono::milliseconds::zero() ||
-		m_options.clientOptions.retryMaximumDelay < m_options.clientOptions.retryBaseDelay) {
+	else if (!m_options.Connection().IsValid()) {
 		diagnostic = L"control-platform client retry limits are invalid";
 	}
 	else {
@@ -106,14 +172,9 @@ bool CEditorControlPlatformRuntime::HasValidOptions(std::wstring& diagnostic) co
 EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::ResultLocked(
 	EEditorControlPlatformRuntimeResultCode code, std::wstring diagnostic) const
 {
-	return {
-		.code = code,
-		.state = m_state,
-		.identity = m_state == EEditorControlPlatformRuntimeState::Ready ||
-			m_state == EEditorControlPlatformRuntimeState::DegradedUnavailable ? m_identity : std::nullopt,
-		.clientResult = m_lastClientResult,
-		.diagnostic = std::move(diagnostic),
-	};
+	const bool hasIdentity = m_state == EEditorControlPlatformRuntimeState::Ready ||
+		m_state == EEditorControlPlatformRuntimeState::DegradedUnavailable;
+	return { code, m_state, hasIdentity ? m_identity : std::nullopt, m_lastClientResult, std::move(diagnostic) };
 }
 
 EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::StartupTerminalResultLocked() const
@@ -176,7 +237,7 @@ EditorControlStorageCacheCoordinateResult CEditorControlPlatformRuntime::Storage
 		const auto storageRevision = m_cache->GetRevision();
 		if (cacheGeneration == pinnedGeneration && m_cache->Matches(cacheGeneration, storageRevision)) {
 			return { EEditorControlStorageCacheCoordinateCode::Ready, m_state,
-				EditorControlStorageCacheCoordinates{ m_identity->profileId, cacheGeneration, storageRevision }, {} };
+				EditorControlStorageCacheCoordinates{ m_identity->ProfileId(), cacheGeneration, storageRevision }, {} };
 		}
 	}
 	return unavailable(EEditorControlStorageCacheCoordinateCode::Resynchronizing,
@@ -185,115 +246,99 @@ EditorControlStorageCacheCoordinateResult CEditorControlPlatformRuntime::Storage
 
 bool CEditorControlPlatformRuntime::FreezeFirstIdentity()
 {
+	Activity::Call call(*m_activity);
 	IControlPlatformEndpointReader* reader = nullptr;
 	{
-		std::scoped_lock lock(m_mutex);
+		std::scoped_lock lock(m_activity->mutex);
 		if ((m_state != EEditorControlPlatformRuntimeState::Starting &&
 			m_state != EEditorControlPlatformRuntimeState::DegradedUnavailable) || !m_endpointReader) return false;
-		BeginReaderCallLocked();
+		call.BeginLocked();
 		reader = m_endpointReader.get();
 	}
 	ControlPlatformEndpointDiscoveryResult discovery;
-	try {
+	if (!CallbackBoundary::Try([&] {
 		discovery = reader->ReadDetailed({ .minimumGeneration = 0, .requireLiveControlProcess = true });
-	}
-	catch (...) {
-		std::scoped_lock lock(m_mutex);
-		EndReaderCallLocked();
+	})) {
+		std::scoped_lock lock(m_activity->mutex);
+		call.EndLocked();
+		if (m_state == EEditorControlPlatformRuntimeState::Stopping) return false;
 		m_state = EEditorControlPlatformRuntimeState::Failed;
 		m_lastClientResult = ControlPlatformClientResult{ EControlPlatformClientOutcome::Unavailable,
 			EControlPlatformRetryClass::None, EControlIpcTerminalStatus::InternalError,
 			EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
 			EControlIpcTransportDisconnectReason::None, L"endpoint discovery raised an exception" };
-		m_condition.notify_all();
+		m_activity->condition.notify_all();
 		return false;
 	}
 
 	if (!discovery.IsDiscovered()) {
-		std::scoped_lock lock(m_mutex);
-		EndReaderCallLocked();
+		std::scoped_lock lock(m_activity->mutex);
+		call.EndLocked();
+		if (m_state == EEditorControlPlatformRuntimeState::Stopping) return false;
 		m_lastClientResult = ControlPlatformClientResult{ EControlPlatformClientOutcome::RetryScheduled,
 			EControlPlatformRetryClass::ReadOnlyRetry, EControlIpcTerminalStatus::ServerStopping,
-			discovery.disposition, EControlIpcTransportDisconnectReason::None, discovery.diagnostic };
-		if (IsHardDiscoveryFailure(discovery.disposition)) m_state = EEditorControlPlatformRuntimeState::Failed;
-		m_condition.notify_all();
+			discovery.Disposition(), EControlIpcTransportDisconnectReason::None, discovery.Diagnostic() };
+		if (IsHardDiscoveryFailure(discovery.Disposition())) m_state = EEditorControlPlatformRuntimeState::Failed;
+		m_activity->condition.notify_all();
 		return false;
 	}
 
-	const auto& endpoint = *discovery.snapshot;
-	const auto profileHash = ComputeCanonicalProfileHash(m_options.profileDirectory);
-	const auto disposition = CControlPlatformEndpoint::ClassifySnapshot(endpoint, profileHash,
-		{ .minimumGeneration = 0, .requireLiveControlProcess = true });
-	if (disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered || endpoint.generation == 0 ||
-		!profiles::IsCanonicalProfileAuthorityId(endpoint.profileId)) {
-		std::scoped_lock lock(m_mutex);
-		EndReaderCallLocked();
-		m_state = EEditorControlPlatformRuntimeState::Failed;
-		m_lastClientResult = ControlPlatformClientResult{ EControlPlatformClientOutcome::Unavailable,
-			EControlPlatformRetryClass::None, EControlIpcTerminalStatus::InvalidRequest, disposition,
-			EControlIpcTransportDisconnectReason::None, L"first control endpoint identity was invalid" };
-		m_condition.notify_all();
-		return false;
-	}
-
-	try {
-		ControlPlatformClientOptions clientOptions = m_options.clientOptions;
-		clientOptions.profileId = endpoint.profileId;
-		clientOptions.profileHash = profileHash;
-		clientOptions.minimumGeneration = endpoint.generation;
-		auto cache = std::make_unique<storage::CStorageSnapshotCache>();
-		auto client = std::make_unique<CControlPlatformClient>(std::move(clientOptions), *reader, *cache);
-		std::scoped_lock lock(m_mutex);
-		if (m_state != EEditorControlPlatformRuntimeState::Starting &&
-			m_state != EEditorControlPlatformRuntimeState::DegradedUnavailable) {
-			EndReaderCallLocked();
+	return CallbackBoundary::Invoke([&] {
+		const auto& endpoint = *discovery.Snapshot();
+		const auto profileHash = ComputeCanonicalProfileHash(m_options.ProfileDirectory());
+		const auto disposition = CControlPlatformEndpoint::ClassifySnapshot(endpoint, profileHash,
+			{ .minimumGeneration = 0, .requireLiveControlProcess = true });
+		if (disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered || endpoint.Generation() == 0 ||
+			!profiles::IsCanonicalProfileAuthorityId(endpoint.ProfileId())) {
+			std::scoped_lock lock(m_activity->mutex);
+			call.EndLocked();
+			if (m_state == EEditorControlPlatformRuntimeState::Stopping) return false;
+			m_state = EEditorControlPlatformRuntimeState::Failed;
+			m_lastClientResult = ControlPlatformClientResult{ EControlPlatformClientOutcome::Unavailable,
+				EControlPlatformRetryClass::None, EControlIpcTerminalStatus::InvalidRequest, disposition,
+				EControlIpcTransportDisconnectReason::None, L"first control endpoint identity was invalid" };
+			m_activity->condition.notify_all();
 			return false;
 		}
-		m_identity = EditorControlPlatformRuntimeIdentity{ endpoint.profileId, profileHash, endpoint.generation };
-		m_requestedResnapshotGeneration = endpoint.generation;
+
+		ControlPlatformClientOptions clientOptions{
+			endpoint.ProfileId(), profileHash, endpoint.Generation(), m_options.Connection() };
+		auto cache = std::make_unique<storage::CStorageSnapshotCache>();
+		auto client = std::make_unique<CControlPlatformClient>(std::move(clientOptions), *reader, *cache);
+		std::scoped_lock lock(m_activity->mutex);
+		if (m_state != EEditorControlPlatformRuntimeState::Starting &&
+			m_state != EEditorControlPlatformRuntimeState::DegradedUnavailable) {
+			call.EndLocked();
+			return false;
+		}
+		m_identity = EditorControlPlatformRuntimeIdentity{ endpoint.ProfileId(), profileHash, endpoint.Generation() };
+		m_requestedResnapshotGeneration = endpoint.Generation();
 		m_cache = std::move(cache);
 		m_client = std::move(client);
-		EndReaderCallLocked();
+		call.EndLocked();
 		return true;
-	}
-	catch (...) {
-		std::scoped_lock lock(m_mutex);
-		EndReaderCallLocked();
+	}, [&] {
+		std::scoped_lock lock(m_activity->mutex);
+		call.EndLocked();
+		if (m_state == EEditorControlPlatformRuntimeState::Stopping) return false;
 		m_state = EEditorControlPlatformRuntimeState::Failed;
 		m_lastClientResult = ControlPlatformClientResult{ EControlPlatformClientOutcome::Unavailable,
 			EControlPlatformRetryClass::None, EControlIpcTerminalStatus::InternalError,
 			EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
 			EControlIpcTransportDisconnectReason::None, L"control-platform client creation failed" };
-		m_condition.notify_all();
+		m_activity->condition.notify_all();
 		return false;
-	}
-}
-
-void CEditorControlPlatformRuntime::BeginReaderCallLocked()
-{
-	++m_activeReaderCalls;
-}
-
-void CEditorControlPlatformRuntime::EndReaderCallLocked() noexcept
-{
-	if (m_activeReaderCalls != 0) --m_activeReaderCalls;
-	m_condition.notify_all();
-}
-
-void CEditorControlPlatformRuntime::BeginClientCallLocked()
-{
-	++m_activeClientCalls;
-}
-
-void CEditorControlPlatformRuntime::EndClientCallLocked() noexcept
-{
-	if (m_activeClientCalls != 0) --m_activeClientCalls;
-	m_condition.notify_all();
+	});
 }
 
 EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::Start()
 {
-	std::unique_lock lock(m_mutex);
+	std::unique_lock lock(m_activity->mutex);
+	// The reader factory and the timed wait both release the activity lock.
+	// Always observe the current startup state after reacquiring it.
+	const auto startupFinishedLocked = [this]() noexcept {
+		return m_state != EEditorControlPlatformRuntimeState::Starting;
+	};
 	if (m_state == EEditorControlPlatformRuntimeState::Ready) return ResultLocked(EEditorControlPlatformRuntimeResultCode::AlreadyReady);
 	if (m_state == EEditorControlPlatformRuntimeState::DegradedUnavailable) return ResultLocked(EEditorControlPlatformRuntimeResultCode::DegradedUnavailable);
 	if (m_state == EEditorControlPlatformRuntimeState::Failed) return ResultLocked(EEditorControlPlatformRuntimeResultCode::HardFailure);
@@ -302,103 +347,93 @@ EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::Start()
 		if (!HasValidOptions(diagnostic)) return ResultLocked(EEditorControlPlatformRuntimeResultCode::InvalidOptions, std::move(diagnostic));
 		m_state = EEditorControlPlatformRuntimeState::Starting;
 		m_lastClientResult.reset();
-		m_startupDeadline = std::chrono::steady_clock::now() + m_options.startupBudget;
+		m_startupDeadline = std::chrono::steady_clock::now() + m_options.StartupBudget();
 		lock.unlock();
 
-		const auto profileHash = ComputeCanonicalProfileHash(m_options.profileDirectory);
-		try {
-			auto reader = m_dependencies.endpointReaderFactory
-				? m_dependencies.endpointReaderFactory(m_options.profileDirectory, profileHash)
-				: std::make_unique<CControlPlatformEndpointDiscoveryReader>(m_options.profileDirectory, profileHash);
-			lock.lock();
-			if (!reader || m_state != EEditorControlPlatformRuntimeState::Starting) {
-				if (m_state != EEditorControlPlatformRuntimeState::Starting) return StartupTerminalResultLocked();
-				m_state = EEditorControlPlatformRuntimeState::Failed;
-				m_condition.notify_all();
-				return ResultLocked(EEditorControlPlatformRuntimeResultCode::HardFailure, L"control-platform endpoint reader creation failed");
-			}
-			m_endpointReader = std::move(reader);
-			m_worker = std::thread(&CEditorControlPlatformRuntime::RetryWorker, this);
+		std::unique_ptr<IControlPlatformEndpointReader> reader;
+		const bool created = CallbackBoundary::Try([&] {
+			const auto hash = ComputeCanonicalProfileHash(m_options.ProfileDirectory());
+			reader = m_dependencies.CreateReader(m_options.ProfileDirectory(), hash);
+		});
+		lock.lock();
+		if (startupFinishedLocked()) return StartupTerminalResultLocked();
+		const auto fail = [&](const wchar_t* reason) {
+			m_state = EEditorControlPlatformRuntimeState::Failed;
+			m_activity->condition.notify_all();
+			return ResultLocked(EEditorControlPlatformRuntimeResultCode::HardFailure, reason);
+		};
+		if (!created) return fail(L"control-platform startup initialization failed");
+		if (!reader) return fail(L"control-platform endpoint reader creation failed");
+
+		// The worker first takes the activity lock. Publish the reader before
+		// releasing it, and let local ownership unwind a failed launch.
+		if (!CallbackBoundary::Try([this] {
+			m_worker = foundation::CNativeWorkerThread::Start<CEditorControlPlatformRuntime,
+				&CEditorControlPlatformRuntime::RetryWorker>(this);
+		})) {
+			return fail(L"control-platform startup initialization failed");
 		}
-		catch (...) {
-			if (!lock.owns_lock()) lock.lock();
-			if (m_state == EEditorControlPlatformRuntimeState::Starting) {
-				m_state = EEditorControlPlatformRuntimeState::Failed;
-				m_condition.notify_all();
-			}
-			return ResultLocked(EEditorControlPlatformRuntimeResultCode::HardFailure, L"control-platform startup initialization failed");
-		}
+		m_endpointReader = std::move(reader);
 	}
 
 	const auto deadline = m_startupDeadline.value_or(std::chrono::steady_clock::now());
-	while (m_state == EEditorControlPlatformRuntimeState::Starting) {
-		if (m_condition.wait_until(lock, deadline) == std::cv_status::timeout &&
-			m_state == EEditorControlPlatformRuntimeState::Starting) {
-			if (m_options.allowDegradedUnavailable) m_state = EEditorControlPlatformRuntimeState::DegradedUnavailable;
-			else m_state = EEditorControlPlatformRuntimeState::Failed;
-			m_condition.notify_all();
-			break;
-		}
+	if (!m_activity->condition.wait_until(lock, deadline, startupFinishedLocked)) {
+		if (m_options.AllowsDegradedStartup()) m_state = EEditorControlPlatformRuntimeState::DegradedUnavailable;
+		else m_state = EEditorControlPlatformRuntimeState::Failed;
+		m_activity->condition.notify_all();
 	}
 	return StartupTerminalResultLocked();
 }
 
 void CEditorControlPlatformRuntime::RetryWorker() noexcept
 {
+	// The activity lock protects this predicate. A wake-up or a call into
+	// the client can change the result, even within one worker iteration.
+	const auto retryFinishedLocked = [this]() noexcept {
+		return m_state == EEditorControlPlatformRuntimeState::Stopping ||
+			m_state == EEditorControlPlatformRuntimeState::Stopped ||
+			m_state == EEditorControlPlatformRuntimeState::Failed;
+	};
 	for (;;) {
+		Activity::Call call(*m_activity);
 		CControlPlatformClient* client = nullptr;
 		{
-			std::unique_lock lock(m_mutex);
-			if (m_state == EEditorControlPlatformRuntimeState::Stopping || m_state == EEditorControlPlatformRuntimeState::Stopped ||
-				m_state == EEditorControlPlatformRuntimeState::Failed) return;
+			std::unique_lock lock(m_activity->mutex);
+			if (retryFinishedLocked()) return;
 			if (!m_client) {
 				lock.unlock();
 				if (FreezeFirstIdentity()) {
-					std::scoped_lock resetLock(m_mutex);
+					std::scoped_lock resetLock(m_activity->mutex);
 					m_initialDiscoveryAttempts = 0;
 					continue;
 				}
 				lock.lock();
-				if (m_state == EEditorControlPlatformRuntimeState::Stopping || m_state == EEditorControlPlatformRuntimeState::Stopped ||
-					m_state == EEditorControlPlatformRuntimeState::Failed) return;
-				if (m_initialDiscoveryAttempts >= m_options.clientOptions.maximumRetryAttempts) {
+				if (retryFinishedLocked()) return;
+				if (m_options.Connection().Retry().Exhausted(m_initialDiscoveryAttempts)) {
 					m_state = EEditorControlPlatformRuntimeState::Failed;
 					m_lastClientResult = { EControlPlatformClientOutcome::Unavailable, EControlPlatformRetryClass::None,
 						EControlIpcTerminalStatus::ResourceExhausted,
 						EControlPlatformEndpointDiscoveryDisposition::NotPublished,
 						EControlIpcTransportDisconnectReason::None, L"control-platform endpoint discovery retry budget exhausted" };
-					m_condition.notify_all();
+					m_activity->condition.notify_all();
 					return;
 				}
-				const auto retryAt = std::chrono::steady_clock::now() + DiscoveryRetryDelay(
-					m_options.clientOptions, ++m_initialDiscoveryAttempts);
-				m_condition.notify_all();
-				m_condition.wait_until(lock, retryAt, [this] {
-					return m_state == EEditorControlPlatformRuntimeState::Stopping ||
-						m_state == EEditorControlPlatformRuntimeState::Stopped ||
-						m_state == EEditorControlPlatformRuntimeState::Failed;
-				});
+				const auto retryAt = std::chrono::steady_clock::now() + m_options.Connection().Retry().DelayFor(++m_initialDiscoveryAttempts);
+				m_activity->condition.notify_all();
+				m_activity->condition.wait_until(lock, retryAt, retryFinishedLocked);
 				continue;
 			}
-			BeginClientCallLocked();
+			call.BeginLocked();
 			client = m_client.get();
 		}
 
-		ControlPlatformClientResult result;
-		try {
-			result = client->EnsureReady();
-		}
-		catch (...) {
-			result = { EControlPlatformClientOutcome::Unavailable, EControlPlatformRetryClass::None,
-				EControlIpcTerminalStatus::InternalError, EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
-				EControlIpcTransportDisconnectReason::None, L"control-platform retry worker caught an exception" };
-		}
+		const auto result = CallbackBoundary::Invoke([&] { return client->EnsureReady(); }, [] {
+			return ClientCallFailure(L"control-platform retry worker caught an exception");
+		});
 
-		std::unique_lock lock(m_mutex);
-		EndClientCallLocked();
-		if (m_state == EEditorControlPlatformRuntimeState::Stopping ||
-			m_state == EEditorControlPlatformRuntimeState::Stopped ||
-			m_state == EEditorControlPlatformRuntimeState::Failed) return;
+		std::unique_lock lock(m_activity->mutex);
+		call.EndLocked();
+		if (retryFinishedLocked()) return;
 		m_lastClientResult = result;
 		if (result.IsReady()) {
 			const auto generation = client->GetPinnedGeneration();
@@ -406,56 +441,48 @@ void CEditorControlPlatformRuntime::RetryWorker() noexcept
 			if (generation != 0 && m_cache->Matches(generation, revision)) {
 				m_requestedResnapshotGeneration = std::max(m_requestedResnapshotGeneration, generation);
 				m_state = EEditorControlPlatformRuntimeState::Ready;
-				m_condition.notify_all();
-				m_condition.wait(lock, [this] {
+				m_activity->condition.notify_all();
+				m_activity->condition.wait(lock, [this] {
 					return m_state != EEditorControlPlatformRuntimeState::Ready;
 				});
-				if (m_state == EEditorControlPlatformRuntimeState::Stopping ||
-					m_state == EEditorControlPlatformRuntimeState::Stopped || m_state == EEditorControlPlatformRuntimeState::Failed) return;
+				if (retryFinishedLocked()) return;
 				continue;
 			}
 			m_state = EEditorControlPlatformRuntimeState::Failed;
-			m_condition.notify_all();
+			m_activity->condition.notify_all();
 			return;
 		}
-		if (result.outcome == EControlPlatformClientOutcome::Unavailable ||
-			IsHardDiscoveryFailure(result.discoveryDisposition) ||
-			result.terminalStatus == EControlIpcTerminalStatus::InternalError) {
+		if (result.Outcome() == EControlPlatformClientOutcome::Unavailable ||
+			IsHardDiscoveryFailure(result.DiscoveryDisposition()) ||
+			result.TerminalStatus() == EControlIpcTerminalStatus::InternalError) {
 			m_state = EEditorControlPlatformRuntimeState::Failed;
-			m_condition.notify_all();
+			m_activity->condition.notify_all();
 			return;
 		}
-		if (result.outcome == EControlPlatformClientOutcome::Stopped) return;
+		if (result.Outcome() == EControlPlatformClientOutcome::Stopped) return;
 
 		const auto nextRetry = client->GetNextRetryTime();
 		const auto retryWakeRevision = m_retryWakeRevision;
-		m_condition.notify_all();
+		const auto retryInterruptedLocked = [this, retryWakeRevision, retryFinishedLocked]() noexcept {
+			return retryFinishedLocked() || m_retryWakeRevision != retryWakeRevision;
+		};
+		m_activity->condition.notify_all();
 		if (nextRetry) {
-			m_condition.wait_until(lock, *nextRetry, [this, retryWakeRevision] {
-				return m_state == EEditorControlPlatformRuntimeState::Stopping ||
-					m_state == EEditorControlPlatformRuntimeState::Stopped ||
-					m_state == EEditorControlPlatformRuntimeState::Failed ||
-					m_retryWakeRevision != retryWakeRevision;
-			});
+			m_activity->condition.wait_until(lock, *nextRetry, retryInterruptedLocked);
 		}
 		else {
-			m_condition.wait(lock, [this, retryWakeRevision] {
-				return m_state == EEditorControlPlatformRuntimeState::Stopping ||
-					m_state == EEditorControlPlatformRuntimeState::Stopped ||
-					m_state == EEditorControlPlatformRuntimeState::Failed ||
-					m_retryWakeRevision != retryWakeRevision;
-			});
+			m_activity->condition.wait(lock, retryInterruptedLocked);
 		}
-		if (m_state == EEditorControlPlatformRuntimeState::Stopping || m_state == EEditorControlPlatformRuntimeState::Stopped ||
-			m_state == EEditorControlPlatformRuntimeState::Failed) return;
+		if (retryFinishedLocked()) return;
 	}
 }
 
 EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::RequestResnapshot(std::uint64_t observedGeneration)
 {
+	Activity::Call call(*m_activity);
 	CControlPlatformClient* client = nullptr;
 	{
-		std::scoped_lock lock(m_mutex);
+		std::scoped_lock lock(m_activity->mutex);
 		if (m_state == EEditorControlPlatformRuntimeState::Stopped || m_state == EEditorControlPlatformRuntimeState::Stopping) {
 			return ResultLocked(EEditorControlPlatformRuntimeResultCode::Stopped);
 		}
@@ -469,33 +496,27 @@ EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::RequestResnaps
 		}
 		m_requestedResnapshotGeneration = observedGeneration;
 		++m_retryWakeRevision;
-		BeginClientCallLocked();
+		call.BeginLocked();
 		client = m_client.get();
 	}
 
-	ControlPlatformClientResult result;
-	try {
-		// Stop is intentionally not under m_mutex; RequireResnapshot has the same cancellation boundary.
-		result = client->RequireResnapshot(observedGeneration);
-	}
-	catch (...) {
-		result = { EControlPlatformClientOutcome::Unavailable, EControlPlatformRetryClass::None,
-			EControlIpcTerminalStatus::InternalError, EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
-			EControlIpcTransportDisconnectReason::None, L"control-platform resnapshot raised an exception" };
-	}
+	// Cancellation is permitted while the client owns the active call.
+	const auto result = CallbackBoundary::Invoke([&] { return client->RequireResnapshot(observedGeneration); }, [] {
+		return ClientCallFailure(L"control-platform resnapshot raised an exception");
+	});
 
-	std::scoped_lock lock(m_mutex);
-	EndClientCallLocked();
+	std::scoped_lock lock(m_activity->mutex);
+	call.EndLocked();
 	if (m_state == EEditorControlPlatformRuntimeState::Stopping || m_state == EEditorControlPlatformRuntimeState::Stopped) {
 		return ResultLocked(EEditorControlPlatformRuntimeResultCode::Stopped);
 	}
 	m_lastClientResult = result;
-	if (result.outcome == EControlPlatformClientOutcome::Unavailable) m_state = EEditorControlPlatformRuntimeState::Failed;
+	if (result.Outcome() == EControlPlatformClientOutcome::Unavailable) m_state = EEditorControlPlatformRuntimeState::Failed;
 	else if (m_state == EEditorControlPlatformRuntimeState::Ready) {
 		m_state = EEditorControlPlatformRuntimeState::Starting;
-		m_startupDeadline = std::chrono::steady_clock::now() + m_options.startupBudget;
+		m_startupDeadline = std::chrono::steady_clock::now() + m_options.StartupBudget();
 	}
-	m_condition.notify_all();
+	m_activity->condition.notify_all();
 	return m_state == EEditorControlPlatformRuntimeState::Failed
 		? StartupTerminalResultLocked()
 		: ResultLocked(EEditorControlPlatformRuntimeResultCode::ResnapshotScheduled);
@@ -532,59 +553,77 @@ void CEditorControlPlatformRuntime::DestroyStoppedResourcesLocked() noexcept
 EditorControlPlatformRuntimeResult CEditorControlPlatformRuntime::Stop()
 {
 	CControlPlatformClient* client = nullptr;
-	IControlPlatformEndpointReader* reader = nullptr;
-	std::thread worker;
+	foundation::CNativeWorkerThread worker;
 	{
-		std::unique_lock lock(m_mutex);
+		std::unique_lock lock(m_activity->mutex);
 		if (m_state == EEditorControlPlatformRuntimeState::Stopped) return ResultLocked(EEditorControlPlatformRuntimeResultCode::Stopped);
-		if (m_state == EEditorControlPlatformRuntimeState::Stopping) {
-			m_condition.wait(lock, [this] { return m_state != EEditorControlPlatformRuntimeState::Stopping; });
+		if (m_state != EEditorControlPlatformRuntimeState::Stopping) {
+			m_state = EEditorControlPlatformRuntimeState::Stopping;
+			++m_retryWakeRevision;
+			m_activity->condition.notify_all();
+		}
+		// A reader/channel callback still owns an active call. Waiting here
+		// would block both its own completion and the external owner's Join.
+		if (Activity::Call::OnThisThread(*m_activity)) {
+			return ResultLocked(EEditorControlPlatformRuntimeResultCode::StopRequested);
+		}
+		if (m_activity->externalStopInProgress) {
+			m_activity->condition.wait(lock, [this] { return !m_activity->externalStopInProgress; });
 			return ResultLocked(EEditorControlPlatformRuntimeResultCode::Stopped);
 		}
-		m_state = EEditorControlPlatformRuntimeState::Stopping;
-		++m_retryWakeRevision;
+		m_activity->externalStopInProgress = true;
 		client = m_client.get();
-		m_condition.notify_all();
 	}
-	// This cancellation must not wait for the owner mutex held by an I/O completion.
+	// Close callbacks run without the owner mutex. A nested Stop must not
+	// wait for the current withdrawal to finish.
+	Activity::Call withdrawal(*m_activity);
 	if (client) client->Stop();
 	{
-		std::scoped_lock lock(m_mutex);
+		std::scoped_lock lock(m_activity->mutex);
 		worker = std::move(m_worker);
-		m_condition.notify_all();
+		m_activity->condition.notify_all();
 	}
-	if (worker.joinable()) worker.join();
+	bool workerCompleted = true;
+	if (worker.Started()) {
+		const auto joined = worker.Join();
+		workerCompleted = joined.status == SakuraWorkerThreadStatus::Ok &&
+			joined.outcome == SakuraWorkerBodyOutcome::Completed;
+	}
 	{
-		std::unique_lock lock(m_mutex);
-		m_condition.wait(lock, [this] { return m_activeReaderCalls == 0 && m_activeClientCalls == 0; });
-		reader = m_endpointReader.get();
+		std::unique_lock lock(m_activity->mutex);
+		m_activity->condition.wait(lock, [this] { return m_activity->borrowers == 0; });
+		auto* const reader = m_endpointReader.get();
 		lock.unlock();
 		if (reader) reader->Close();
 		lock.lock();
 		DestroyStoppedResourcesLocked();
+		m_activity->externalStopInProgress = false;
 		m_state = EEditorControlPlatformRuntimeState::Stopped;
-		m_condition.notify_all();
+		m_activity->condition.notify_all();
+		if (!workerCompleted) {
+			return ResultLocked(EEditorControlPlatformRuntimeResultCode::HardFailure, L"control-platform retry worker failed during shutdown");
+		}
 		return ResultLocked(EEditorControlPlatformRuntimeResultCode::Stopped);
 	}
 }
 
 std::optional<EditorControlPlatformRuntimeIdentity> CEditorControlPlatformRuntime::Identity() const
 {
-	std::scoped_lock lock(m_mutex);
+	std::scoped_lock lock(m_activity->mutex);
 	return m_state == EEditorControlPlatformRuntimeState::Ready || m_state == EEditorControlPlatformRuntimeState::DegradedUnavailable
 		? m_identity : std::nullopt;
 }
 
 std::optional<storage::StorageEntry> CEditorControlPlatformRuntime::Find(const storage::StorageAddress& address) const
 {
-	std::scoped_lock lock(m_mutex);
+	std::scoped_lock lock(m_activity->mutex);
 	if (m_state != EEditorControlPlatformRuntimeState::Ready || !m_cache) return std::nullopt;
 	return m_cache->Find(address);
 }
 
 EditorControlStorageCacheCoordinateResult CEditorControlPlatformRuntime::StorageCacheCoordinates() const
 {
-	std::scoped_lock lock(m_mutex);
+	std::scoped_lock lock(m_activity->mutex);
 	return StorageCacheCoordinatesLocked();
 }
 
@@ -597,25 +636,25 @@ EditorControlStorageCacheWaitResult CEditorControlPlatformRuntime::WaitForStorag
 	// A stop request can arrive while the condition variable has no runtime state
 	// transition to observe. The callback only wakes this read-only wait; it never
 	// requests a resnapshot or touches the transport/client.
-	std::stop_callback cancelled(cancellation, [this] { m_condition.notify_all(); });
+	std::stop_callback cancelled(cancellation, [activity = m_activity] { activity->WakeCancelledWait(); });
 
-	std::unique_lock lock(m_mutex);
+	std::unique_lock lock(m_activity->mutex);
 	for (;;) {
-		const auto coordinates = StorageCacheCoordinatesLocked();
-		switch (coordinates.code) {
+		auto coordinates = StorageCacheCoordinatesLocked();
+		switch (coordinates.Code()) {
 		case EEditorControlStorageCacheCoordinateCode::Ready:
-			return { EEditorControlStorageCacheWaitCode::Ready, coordinates.state,
-				coordinates.coordinates, std::move(coordinates.diagnostic) };
+			return { EEditorControlStorageCacheWaitCode::Ready, coordinates.State(),
+				std::move(coordinates).TakeCoordinates(), std::move(coordinates).TakeDiagnostic() };
 		case EEditorControlStorageCacheCoordinateCode::DegradedUnavailable:
-			return { EEditorControlStorageCacheWaitCode::DegradedUnavailable, coordinates.state,
-				std::nullopt, std::move(coordinates.diagnostic) };
+			return { EEditorControlStorageCacheWaitCode::DegradedUnavailable, coordinates.State(),
+				std::nullopt, std::move(coordinates).TakeDiagnostic() };
 		case EEditorControlStorageCacheCoordinateCode::Failed:
-			return { EEditorControlStorageCacheWaitCode::Failed, coordinates.state,
-				std::nullopt, std::move(coordinates.diagnostic) };
+			return { EEditorControlStorageCacheWaitCode::Failed, coordinates.State(),
+				std::nullopt, std::move(coordinates).TakeDiagnostic() };
 		case EEditorControlStorageCacheCoordinateCode::Stopping:
 		case EEditorControlStorageCacheCoordinateCode::Stopped:
-			return { EEditorControlStorageCacheWaitCode::Stopped, coordinates.state,
-				std::nullopt, std::move(coordinates.diagnostic) };
+			return { EEditorControlStorageCacheWaitCode::Stopped, coordinates.State(),
+				std::nullopt, std::move(coordinates).TakeDiagnostic() };
 		case EEditorControlStorageCacheCoordinateCode::Resynchronizing:
 			break;
 		}
@@ -628,111 +667,134 @@ EditorControlStorageCacheWaitResult CEditorControlPlatformRuntime::WaitForStorag
 			return { EEditorControlStorageCacheWaitCode::TimedOut, m_state, std::nullopt,
 				L"control-platform cache readiness wait timed out" };
 		}
-		m_condition.wait_until(lock, deadline, [&] {
+		m_activity->condition.wait_until(lock, deadline, [&] {
 			return cancellation.stop_requested() ||
-				StorageCacheCoordinatesLocked().code != EEditorControlStorageCacheCoordinateCode::Resynchronizing;
+				StorageCacheCoordinatesLocked().Code() != EEditorControlStorageCacheCoordinateCode::Resynchronizing;
 		});
 	}
 }
 
 EditorControlStorageApplyResult CEditorControlPlatformRuntime::Apply(const storage::StorageMutationRequest& request)
 {
+	Activity::Call call(*m_activity);
 	CControlPlatformClient* client = nullptr;
 	{
-		std::scoped_lock lock(m_mutex);
+		std::scoped_lock lock(m_activity->mutex);
 		if (m_state == EEditorControlPlatformRuntimeState::Stopped || m_state == EEditorControlPlatformRuntimeState::Stopping) {
 			return { EEditorControlStorageApplyCode::Stopped, std::nullopt, L"control-platform runtime is stopped" };
 		}
 		if (m_state != EEditorControlPlatformRuntimeState::Ready || !m_client || !m_cache) {
 			return { EEditorControlStorageApplyCode::NotReady, std::nullopt, L"control-platform runtime is not ready" };
 		}
-		BeginClientCallLocked();
+		call.BeginLocked();
 		client = m_client.get();
 	}
 
-	ControlPlatformMutationResult mutation;
-	try {
-		mutation = client->Apply(request);
-	}
-	catch (...) {
-		mutation = { EControlPlatformMutationOutcome::Failed, {}, EControlIpcTerminalStatus::InternalError,
+	auto mutation = CallbackBoundary::Invoke([&] { return client->Apply(request); }, [] {
+		return ControlPlatformMutationResult{ EControlPlatformMutationOutcome::Failed, {}, EControlIpcTerminalStatus::InternalError,
 			EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
 			EControlIpcTransportDisconnectReason::None, L"control-platform storage mutation raised an exception" };
-	}
+	});
 
-	const bool requiresResnapshot = mutation.outcome == EControlPlatformMutationOutcome::Conflict ||
-		mutation.outcome == EControlPlatformMutationOutcome::ResnapshotRequired;
+	const bool requiresResnapshot = mutation.Outcome() == EControlPlatformMutationOutcome::Conflict ||
+		mutation.Outcome() == EControlPlatformMutationOutcome::ResnapshotRequired;
 	std::optional<ControlPlatformClientResult> resnapshot;
-	if (requiresResnapshot && mutation.outcome != EControlPlatformMutationOutcome::Stopped) {
-		try {
-			resnapshot = ForceResnapshotAfterMutation(*client);
-		}
-		catch (...) {
-			resnapshot = ControlPlatformClientResult{ EControlPlatformClientOutcome::Unavailable,
-				EControlPlatformRetryClass::None, EControlIpcTerminalStatus::InternalError,
-				EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
-				EControlIpcTransportDisconnectReason::None, L"control-platform mutation resnapshot raised an exception" };
-		}
+	if (requiresResnapshot && mutation.Outcome() != EControlPlatformMutationOutcome::Stopped) {
+		resnapshot = CallbackBoundary::Invoke([&] { return ForceResnapshotAfterMutation(*client); }, [] {
+			return ClientCallFailure(L"control-platform mutation resnapshot raised an exception");
+		});
 	}
 
-	std::scoped_lock lock(m_mutex);
-	EndClientCallLocked();
+	std::scoped_lock lock(m_activity->mutex);
+	call.EndLocked();
 	if (m_state == EEditorControlPlatformRuntimeState::Stopped || m_state == EEditorControlPlatformRuntimeState::Stopping) {
 		return { EEditorControlStorageApplyCode::Stopped, std::nullopt, L"control-platform runtime stopped during mutation" };
 	}
 	if (resnapshot) {
 		m_lastClientResult = *resnapshot;
-		if (resnapshot->outcome == EControlPlatformClientOutcome::Unavailable ||
-			resnapshot->outcome == EControlPlatformClientOutcome::Stopped) {
+		if (resnapshot->Outcome() == EControlPlatformClientOutcome::Unavailable ||
+			resnapshot->Outcome() == EControlPlatformClientOutcome::Stopped) {
 			// Stop() owns the Stopping -> Stopped transition. If the client reports
 			// Stopped without a concurrent runtime Stop (handled above), publish a
 			// terminal failure instead of stranding this owner in Stopping.
 			m_state = EEditorControlPlatformRuntimeState::Failed;
-			m_condition.notify_all();
-			return { resnapshot->outcome == EControlPlatformClientOutcome::Stopped
+			m_activity->condition.notify_all();
+			return { resnapshot->Outcome() == EControlPlatformClientOutcome::Stopped
 				? EEditorControlStorageApplyCode::Stopped : EEditorControlStorageApplyCode::Failed,
-				mutation.storageResult.status == storage::EStorageMutationStatus::Failed ? std::nullopt :
-					std::optional<storage::StorageMutationResult>(mutation.storageResult),
-				resnapshot->diagnostic };
+				mutation.Received().Status() == storage::EStorageMutationStatus::Failed ? std::nullopt :
+					std::optional<storage::StorageMutationResult>(std::move(mutation).TakeReceipt()),
+				resnapshot->Diagnostic() };
 		}
 		if (m_state == EEditorControlPlatformRuntimeState::Ready) {
 			m_state = EEditorControlPlatformRuntimeState::Starting;
-			m_startupDeadline = std::chrono::steady_clock::now() + m_options.startupBudget;
+			m_startupDeadline = std::chrono::steady_clock::now() + m_options.StartupBudget();
 		}
 		++m_retryWakeRevision;
-		m_condition.notify_all();
-		return { mutation.outcome == EControlPlatformMutationOutcome::Conflict
+		m_activity->condition.notify_all();
+		return { mutation.Outcome() == EControlPlatformMutationOutcome::Conflict
 			? EEditorControlStorageApplyCode::ConflictResnapshotScheduled : EEditorControlStorageApplyCode::ResnapshotScheduled,
-			mutation.storageResult.status == storage::EStorageMutationStatus::Failed ? std::nullopt :
-				std::optional<storage::StorageMutationResult>(mutation.storageResult), mutation.diagnostic };
+			mutation.Received().Status() == storage::EStorageMutationStatus::Failed ? std::nullopt :
+				std::optional<storage::StorageMutationResult>(std::move(mutation).TakeReceipt()), std::move(mutation).TakeDiagnostic() };
 	}
 
-	switch (mutation.outcome) {
+	switch (mutation.Outcome()) {
 	case EControlPlatformMutationOutcome::Succeeded:
-		return { EEditorControlStorageApplyCode::Succeeded, mutation.storageResult, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::Succeeded, std::move(mutation).TakeReceipt(), std::move(mutation).TakeDiagnostic() };
 	case EControlPlatformMutationOutcome::NotApplicable:
-		return { EEditorControlStorageApplyCode::NotApplicable, mutation.storageResult, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::NotApplicable, std::move(mutation).TakeReceipt(), std::move(mutation).TakeDiagnostic() };
 	case EControlPlatformMutationOutcome::RetryWithSameOperationId:
-		return { EEditorControlStorageApplyCode::RetryWithSameOperationId, std::nullopt, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::RetryWithSameOperationId, std::nullopt, std::move(mutation).TakeDiagnostic() };
 	case EControlPlatformMutationOutcome::NotReady:
-		return { EEditorControlStorageApplyCode::NotReady, std::nullopt, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::NotReady, std::nullopt, std::move(mutation).TakeDiagnostic() };
 	case EControlPlatformMutationOutcome::OperationInFlight:
-		return { EEditorControlStorageApplyCode::OperationInFlight, std::nullopt, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::OperationInFlight, std::nullopt, std::move(mutation).TakeDiagnostic() };
 	case EControlPlatformMutationOutcome::Stopped:
-		return { EEditorControlStorageApplyCode::Stopped, std::nullopt, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::Stopped, std::nullopt, std::move(mutation).TakeDiagnostic() };
 	case EControlPlatformMutationOutcome::Conflict:
 	case EControlPlatformMutationOutcome::ResnapshotRequired:
 	case EControlPlatformMutationOutcome::Failed:
-		return { EEditorControlStorageApplyCode::Failed, std::nullopt, mutation.diagnostic };
+		return { EEditorControlStorageApplyCode::Failed, std::nullopt, std::move(mutation).TakeDiagnostic() };
 	}
 	return { EEditorControlStorageApplyCode::Failed, std::nullopt, L"unknown control-platform mutation outcome" };
 }
 
+std::optional<ProjectLaunchResponse> CEditorControlPlatformRuntime::ExecuteProjectLaunch(
+	const ProjectLaunchRequest& request, ProjectLaunchPublication* publication)
+{
+	Activity::Call call(*m_activity);
+	CControlPlatformClient* client = nullptr;
+	std::uint64_t revision = 0;
+	{
+		std::scoped_lock lock(m_activity->mutex);
+		if (m_state != EEditorControlPlatformRuntimeState::Ready || !m_client || !m_cache || !m_identity) {
+			return std::nullopt;
+		}
+		call.BeginLocked();
+		client = m_client.get();
+		revision = m_retryWakeRevision;
+	}
+
+	// A launch consumes no storage revision and is never queued on the retry
+	// worker. A lost Take response cannot safely be requested a second time.
+	auto response = CallbackBoundary::Invoke([&] { return client->ExecuteProjectLaunch(request, publication); },
+		[] { return std::optional<ProjectLaunchResponse>{}; });
+	{
+		std::scoped_lock lock(m_activity->mutex);
+		if (m_state == EEditorControlPlatformRuntimeState::Ready && revision == m_retryWakeRevision) return response;
+	}
+	// A reentrant Stop callback can fence the runtime before external Stop
+	// drains the client. Drop only this call's newly accepted reservation.
+	// Activity::Call keeps the borrow alive across the unlocked Close.
+	if (publication && response && response->Status() == EControlIpcTerminalStatus::Succeeded) publication->Release();
+	return std::nullopt;
+}
+
 EditorControlProfileExecuteResult CEditorControlPlatformRuntime::ExecuteProfile(const ControlProfileRpcRequest& request)
 {
+	Activity::Call call(*m_activity);
 	CControlPlatformClient* client = nullptr;
 	{
-		std::scoped_lock lock(m_mutex);
+		std::scoped_lock lock(m_activity->mutex);
 		if (m_state == EEditorControlPlatformRuntimeState::Stopped || m_state == EEditorControlPlatformRuntimeState::Stopping) {
 			return { EEditorControlProfileExecuteCode::Stopped, std::nullopt, EControlIpcTerminalStatus::Cancelled,
 				EControlPlatformEndpointDiscoveryDisposition::Discovered, EControlIpcTransportDisconnectReason::Stopped,
@@ -743,45 +805,35 @@ EditorControlProfileExecuteResult CEditorControlPlatformRuntime::ExecuteProfile(
 				EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure, EControlIpcTransportDisconnectReason::None,
 				L"control-platform runtime is not ready" };
 		}
-		BeginClientCallLocked();
+		call.BeginLocked();
 		client = m_client.get();
 	}
 
-	ControlPlatformProfileResult profile;
-	try {
-		profile = client->ExecuteProfile(request);
-	}
-	catch (...) {
-		profile = { EControlPlatformProfileOutcome::Failed, std::nullopt, EControlIpcTerminalStatus::InternalError,
+	auto profile = CallbackBoundary::Invoke([&] { return client->ExecuteProfile(request); }, [] {
+		return ControlPlatformProfileResult{ EControlPlatformProfileOutcome::Failed, std::nullopt, EControlIpcTerminalStatus::InternalError,
 			EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
 			EControlIpcTransportDisconnectReason::None, L"control-platform profile operation raised an exception" };
-	}
+	});
 
 	// Profile mutations are control-owned storage mutations too. The profile
 	// response remains the operation result; cache resynchronization is a separate
 	// lifecycle effect which cannot overwrite its decoded response or operation ID.
-	const bool mutation = request.operation >= EControlProfileRpcOperation::CreateNamed &&
-		request.operation <= EControlProfileRpcOperation::Import;
-	const bool requiresResnapshot = profile.outcome == EControlPlatformProfileOutcome::Conflict ||
-		profile.outcome == EControlPlatformProfileOutcome::ResnapshotRequired ||
-		(mutation && profile.outcome == EControlPlatformProfileOutcome::Succeeded && profile.response &&
-			(profile.response->result.status == profiles::ControlUserDataProfileRegistryStatus::Applied ||
-				profile.response->result.status == profiles::ControlUserDataProfileRegistryStatus::Imported));
+	const bool mutation = request.Operation() >= EControlProfileRpcOperation::CreateNamed &&
+		request.Operation() <= EControlProfileRpcOperation::Import;
+	const bool requiresResnapshot = profile.Outcome() == EControlPlatformProfileOutcome::Conflict ||
+		profile.Outcome() == EControlPlatformProfileOutcome::ResnapshotRequired ||
+		(mutation && profile.Outcome() == EControlPlatformProfileOutcome::Succeeded && profile.Received() &&
+			(profile.Received()->Result().Status() == profiles::ControlUserDataProfileRegistryStatus::Applied ||
+				profile.Received()->Result().Status() == profiles::ControlUserDataProfileRegistryStatus::Imported));
 	std::optional<ControlPlatformClientResult> resnapshot;
-	if (requiresResnapshot && profile.outcome != EControlPlatformProfileOutcome::Stopped) {
-		try {
-			resnapshot = ForceResnapshotAfterMutation(*client);
-		}
-		catch (...) {
-			resnapshot = ControlPlatformClientResult{ EControlPlatformClientOutcome::Unavailable,
-				EControlPlatformRetryClass::None, EControlIpcTerminalStatus::InternalError,
-				EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
-				EControlIpcTransportDisconnectReason::None, L"control-platform profile resnapshot raised an exception" };
-		}
+	if (requiresResnapshot && profile.Outcome() != EControlPlatformProfileOutcome::Stopped) {
+		resnapshot = CallbackBoundary::Invoke([&] { return ForceResnapshotAfterMutation(*client); }, [] {
+			return ClientCallFailure(L"control-platform profile resnapshot raised an exception");
+		});
 	}
 
-	std::scoped_lock lock(m_mutex);
-	EndClientCallLocked();
+	std::scoped_lock lock(m_activity->mutex);
+	call.EndLocked();
 	if (m_state == EEditorControlPlatformRuntimeState::Stopped || m_state == EEditorControlPlatformRuntimeState::Stopping) {
 		return { EEditorControlProfileExecuteCode::Stopped, std::nullopt, EControlIpcTerminalStatus::Cancelled,
 			EControlPlatformEndpointDiscoveryDisposition::Discovered, EControlIpcTransportDisconnectReason::Stopped,
@@ -789,48 +841,48 @@ EditorControlProfileExecuteResult CEditorControlPlatformRuntime::ExecuteProfile(
 	}
 	if (resnapshot) {
 		m_lastClientResult = *resnapshot;
-		if (resnapshot->outcome == EControlPlatformClientOutcome::Unavailable ||
-			resnapshot->outcome == EControlPlatformClientOutcome::Stopped) {
+		if (resnapshot->Outcome() == EControlPlatformClientOutcome::Unavailable ||
+			resnapshot->Outcome() == EControlPlatformClientOutcome::Stopped) {
 			m_state = EEditorControlPlatformRuntimeState::Failed;
-			m_condition.notify_all();
-			return { resnapshot->outcome == EControlPlatformClientOutcome::Stopped
+			m_activity->condition.notify_all();
+			return { resnapshot->Outcome() == EControlPlatformClientOutcome::Stopped
 				? EEditorControlProfileExecuteCode::Stopped : EEditorControlProfileExecuteCode::Failed,
-				std::move(profile.response), profile.terminalStatus, profile.discoveryDisposition,
-				profile.transportReason, resnapshot->diagnostic };
+				std::move(profile).TakeReceipt(), profile.TerminalStatus(), profile.DiscoveryDisposition(),
+				profile.TransportReason(), resnapshot->Diagnostic() };
 		}
 		if (m_state == EEditorControlPlatformRuntimeState::Ready) {
 			m_state = EEditorControlPlatformRuntimeState::Starting;
-			m_startupDeadline = std::chrono::steady_clock::now() + m_options.startupBudget;
+			m_startupDeadline = std::chrono::steady_clock::now() + m_options.StartupBudget();
 		}
 		++m_retryWakeRevision;
-		m_condition.notify_all();
-		return { profile.outcome == EControlPlatformProfileOutcome::Conflict
+		m_activity->condition.notify_all();
+		return { profile.Outcome() == EControlPlatformProfileOutcome::Conflict
 			? EEditorControlProfileExecuteCode::ConflictResnapshotScheduled : EEditorControlProfileExecuteCode::ResnapshotScheduled,
-			std::move(profile.response), profile.terminalStatus, profile.discoveryDisposition,
-			profile.transportReason, profile.diagnostic };
+			std::move(profile).TakeReceipt(), profile.TerminalStatus(), profile.DiscoveryDisposition(),
+			profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	}
 
-	switch (profile.outcome) {
+	switch (profile.Outcome()) {
 	case EControlPlatformProfileOutcome::Succeeded:
-		return { EEditorControlProfileExecuteCode::Succeeded, std::move(profile.response), profile.terminalStatus,
-			profile.discoveryDisposition, profile.transportReason, profile.diagnostic };
+		return { EEditorControlProfileExecuteCode::Succeeded, std::move(profile).TakeReceipt(), profile.TerminalStatus(),
+			profile.DiscoveryDisposition(), profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	case EControlPlatformProfileOutcome::RetryWithSameOperationId:
-		return { EEditorControlProfileExecuteCode::RetryWithSameOperationId, std::nullopt, profile.terminalStatus,
-			profile.discoveryDisposition, profile.transportReason, profile.diagnostic };
+		return { EEditorControlProfileExecuteCode::RetryWithSameOperationId, std::nullopt, profile.TerminalStatus(),
+			profile.DiscoveryDisposition(), profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	case EControlPlatformProfileOutcome::NotReady:
-		return { EEditorControlProfileExecuteCode::NotReady, std::nullopt, profile.terminalStatus,
-			profile.discoveryDisposition, profile.transportReason, profile.diagnostic };
+		return { EEditorControlProfileExecuteCode::NotReady, std::nullopt, profile.TerminalStatus(),
+			profile.DiscoveryDisposition(), profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	case EControlPlatformProfileOutcome::OperationInFlight:
-		return { EEditorControlProfileExecuteCode::OperationInFlight, std::nullopt, profile.terminalStatus,
-			profile.discoveryDisposition, profile.transportReason, profile.diagnostic };
+		return { EEditorControlProfileExecuteCode::OperationInFlight, std::nullopt, profile.TerminalStatus(),
+			profile.DiscoveryDisposition(), profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	case EControlPlatformProfileOutcome::Stopped:
-		return { EEditorControlProfileExecuteCode::Stopped, std::nullopt, profile.terminalStatus,
-			profile.discoveryDisposition, profile.transportReason, profile.diagnostic };
+		return { EEditorControlProfileExecuteCode::Stopped, std::nullopt, profile.TerminalStatus(),
+			profile.DiscoveryDisposition(), profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	case EControlPlatformProfileOutcome::Conflict:
 	case EControlPlatformProfileOutcome::ResnapshotRequired:
 	case EControlPlatformProfileOutcome::Failed:
-		return { EEditorControlProfileExecuteCode::Failed, std::move(profile.response), profile.terminalStatus,
-			profile.discoveryDisposition, profile.transportReason, profile.diagnostic };
+		return { EEditorControlProfileExecuteCode::Failed, std::move(profile).TakeReceipt(), profile.TerminalStatus(),
+			profile.DiscoveryDisposition(), profile.TransportReason(), std::move(profile).TakeDiagnostic() };
 	}
 	return { EEditorControlProfileExecuteCode::Failed, std::nullopt, EControlIpcTerminalStatus::InternalError,
 		EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure, EControlIpcTransportDisconnectReason::None,

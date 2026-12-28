@@ -5,7 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/TerminalBuiltinGlyphRenderer.h"
+#include "terminal/presentation/TerminalBuiltinGlyphRenderer.h"
+#include "terminal/presentation/TerminalRenderPlan.h"
 
 #include <algorithm>
 #include <array>
@@ -612,9 +613,10 @@ void DrawGlyph(RasterSink& sink, char32_t glyph, const RECT& rect) noexcept
 }
 
 template<typename AppendRectangle>
-struct BatchRasterSink final {
-	AppendRectangle& appendRectangle;
-	bool overflow{};
+class BatchRasterSink final {
+public:
+	explicit BatchRasterSink(AppendRectangle& append) noexcept : appendRectangle(append) {}
+	[[nodiscard]] bool Overflowed() const noexcept { return overflow; }
 
 	void Fill(RECT rect) noexcept
 	{
@@ -630,6 +632,10 @@ struct BatchRasterSink final {
 		}
 		Fill({ x, y, x + 1, y + 1 });
 	}
+
+private:
+	AppendRectangle& appendRectangle;
+	bool overflow{};
 };
 
 void DrawGlyphImmediately(HDC dc, char32_t glyph, const RECT& cellRect, COLORREF foreground) noexcept
@@ -684,12 +690,10 @@ bool TerminalBuiltinGlyphRenderer::DrawBatch(const TerminalBuiltinGlyphPixelSurf
 	if( commands.empty() ) return true;
 	PixelRasterSink sink{};
 	if( !InitializePixelRasterSink(surface, sink) ) return false;
-	for( const auto& command : commands ) {
-		if( !Handles(command.glyph) || !HasSafeRasterExtent(command.rect) ||
-			ExceedsDirectPixelWorkLimit(command.rect) ) {
-			return false;
-		}
-	}
+	if( !std::ranges::all_of(commands, [](const auto& command) {
+		return Handles(command.glyph) && HasSafeRasterExtent(command.rect)
+			&& !ExceedsDirectPixelWorkLimit(command.rect);
+	}) ) return false;
 
 	for( const auto& command : commands ) {
 		sink.color = ColorRefToBgrx(command.style.foreground);
@@ -782,7 +786,7 @@ void TerminalBuiltinGlyphRenderer::DrawBatch(HDC dc,
 		BatchRasterSink<decltype(appendRectangle)> sink{ appendRectangle };
 		DrawGlyph(sink, command.glyph, command.rect);
 		if( command.style.underline ) sink.Fill(UnderlineRect(command.rect));
-		if( sink.overflow ) {
+		if( sink.Overflowed() ) {
 			// A conservative estimator should make this unreachable.  The partial
 			// same-color batch is safe to replay before the exact scalar fallback.
 			flush();

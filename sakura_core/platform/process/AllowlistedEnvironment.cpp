@@ -7,6 +7,7 @@
 #include "StdAfx.h"
 #include "platform/process/AllowlistedEnvironment.h"
 
+#include <numeric>
 #include <algorithm>
 #include <cwctype>
 #include <string>
@@ -35,8 +36,9 @@ std::vector<wchar_t> detail::FlattenEnvironmentEntries(const std::vector<std::ws
 {
 	// An empty block still needs both terminators: CreateProcessW reads the
 	// environment up to the first double NUL.
-	std::size_t length = entries.empty() ? 2 : 1;
-	for (const auto& entry : entries) length += entry.size() + 1;
+	const std::size_t length = std::accumulate(entries.begin(), entries.end(),
+		std::size_t{1} + static_cast<std::size_t>(entries.empty()),
+		[](std::size_t size, const auto& entry) { return size + entry.size() + 1; });
 	std::vector<wchar_t> block;
 	block.reserve(length);
 	for (const auto& entry : entries) {

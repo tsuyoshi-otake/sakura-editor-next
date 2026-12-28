@@ -28,10 +28,10 @@ enum class EmptyEditorSurfaceAction : std::uint8_t {
 
 //! A platform-neutral pixel rectangle used by the pure welcome-surface model.
 struct EmptyEditorSurfaceRect {
-	int left = 0;
-	int top = 0;
-	int right = 0;
-	int bottom = 0;
+	const int left = 0;
+	const int top = 0;
+	const int right = 0;
+	const int bottom = 0;
 
 	[[nodiscard]] constexpr int Width() const noexcept { return right - left; }
 	[[nodiscard]] constexpr int Height() const noexcept { return bottom - top; }
@@ -39,20 +39,23 @@ struct EmptyEditorSurfaceRect {
 	{
 		return x >= left && x < right && y >= top && y < bottom;
 	}
-	[[nodiscard]] constexpr bool operator==(const EmptyEditorSurfaceRect&) const noexcept = default;
+	[[nodiscard]] constexpr bool operator==(const EmptyEditorSurfaceRect& other) const noexcept
+	{
+		return left == other.left && right == other.right && top == other.top && bottom == other.bottom;
+	}
 };
 
-//! The immutable presentation metadata and mutable interaction state of one action.
+//! One read of an action, including the interaction state at the time of the read.
 struct EmptyEditorSurfaceActionInfo {
-	EmptyEditorSurfaceAction action = EmptyEditorSurfaceAction::NewFile;
-	std::string_view commandId;
-	const wchar_t* label = L"";
-	const wchar_t* shortcut = L"";
-	EmptyEditorSurfaceRect bounds{};
-	bool enabled = true;
-	bool hovered = false;
-	bool pressed = false;
-	bool focused = false;
+	const EmptyEditorSurfaceAction action = EmptyEditorSurfaceAction::NewFile;
+	const std::string_view commandId;
+	const wchar_t* const label = L"";
+	const wchar_t* const shortcut = L"";
+	const EmptyEditorSurfaceRect bounds{};
+	const bool enabled = true;
+	const bool hovered = false;
+	const bool pressed = false;
+	const bool focused = false;
 };
 
 //! HWND-free geometry and interaction state for CEmptyEditorSurface.
@@ -98,11 +101,17 @@ private:
 	[[nodiscard]] static int ScaleDip(int dip, unsigned int dpi) noexcept;
 	[[nodiscard]] bool IsValid(EmptyEditorSurfaceAction action) const noexcept;
 	void Reflow() noexcept;
+	[[nodiscard]] EmptyEditorSurfaceRect Bounds(std::size_t index) const noexcept;
 
 	int m_widthPixels = 0;
 	int m_heightPixels = 0;
 	unsigned int m_dpi = 96;
-	std::array<EmptyEditorSurfaceRect, kActionCount> m_bounds{};
+	// One centered column determines the complete geometry of every row.
+	int m_left = 0;
+	int m_right = 0;
+	int m_top = 0;
+	int m_rowHeight = 0;
+	int m_rowStride = 0;
 	std::array<bool, kActionCount> m_enabled{ true, true, true, true, true };
 	std::optional<EmptyEditorSurfaceAction> m_hovered;
 	std::optional<EmptyEditorSurfaceAction> m_pressed;

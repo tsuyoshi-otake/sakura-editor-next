@@ -22,6 +22,8 @@
 #include "StdAfx.h"
 #include "view/CEditView.h"
 #include "agent/CSearchAgent.h"
+#include <numeric>
+#include <optional>
 #include "uiparts/CWaitCursor.h"
 #include "charset/charcode.h"
 #include "cmd/COpe.h" ///	2002/2/3 aroka from here
@@ -36,26 +38,22 @@
 #include "dlg/CDlgFavorite.h"	//履歴の管理	//@@@ 2003.04.08 MIK
 #include "debug/CRunningTimer.h"
 
-static void StringToOpeLineData(const wchar_t* pLineData, int nLineDataLen, COpeLineData& lineData, int opeSeq)
+static void StringToOpeLineData(const wchar_t* pLineData, int nLineDataLen,
+	COpeLineData& lineData, int opeSeq, bool bExtEol)
 {
 	int nBegin = 0;
 	int i;
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
 	for(i = 0; i < nLineDataLen; i++){
 		if( WCODE::IsLineDelimiter(pLineData[i], bExtEol) ){
 			if( i + 1 < nLineDataLen && WCODE::CR == pLineData[i] && WCODE::LF == pLineData[i + 1] ){
 				i++;
 			}
-			CLineData& insertLine = lineData.emplace_back(CLineData());
-			insertLine.cmemLine.SetString(&pLineData[nBegin], i - nBegin + 1);
-			insertLine.nSeq = opeSeq;
+			lineData.emplace_back(&pLineData[nBegin], i - nBegin + 1, opeSeq);
 			nBegin = i + 1;
 		}
 	}
 	if( nBegin < i ){
-		CLineData& insertLine = lineData.emplace_back(CLineData());
-		insertLine.cmemLine.SetString(&pLineData[nBegin], nLineDataLen - nBegin);
-		insertLine.nSeq = opeSeq;
+		lineData.emplace_back(&pLineData[nBegin], nLineDataLen - nBegin, opeSeq);
 	}
 }
 
@@ -76,15 +74,12 @@ void CEditView::InsertData_CEditView(
 #endif
 
 	//2007.10.18 kobake COpe処理をここにまとめる
-	CInsertOpe* pcOpe = nullptr;
+	std::unique_ptr<CInsertOpe> pcOpe;
+	CLogicPoint insertionStart;
 	int opeSeq;
 	if( !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
-		pcOpe = new CInsertOpe();
-		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
-			ptInsertPos,
-			&pcOpe->m_ptCaretPos_PHY_Before
-		);
-		opeSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNextSeq();
+		pcOpe = std::make_unique<CInsertOpe>();
+		opeSeq = GetDocument()->m_cDocEditor.History().GetNextSeq();
 	}else{
 		opeSeq = 0;
 	}
@@ -107,18 +102,14 @@ void CEditView::InsertData_CEditView(
 	const wchar_t*	pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( ptInsertPos.GetY2(), &nLineLen, &pcLayout );
 
 	//禁則がある場合は1行前から再描画を行う	@@@ 2002.04.19 MIK
-	bKinsoku = ( m_pTypeData->m_bWordWrap
-			 || m_pTypeData->m_bKinsokuHead	//@@@ 2002.04.19 MIK
-			 || m_pTypeData->m_bKinsokuTail	//@@@ 2002.04.19 MIK
-			 || m_pTypeData->m_bKinsokuRet	//@@@ 2002.04.19 MIK
-			 || m_pTypeData->m_bKinsokuKuto );	//@@@ 2002.04.19 MIK
+	bKinsoku = m_pTypeData->Wrapping().HasLineBreakingRules();	//@@@ 2002.04.19 MIK
 
 	CLayoutInt	nLineAllColLen;
 	CLayoutInt	nColumnFrom = ptInsertPos.GetX2();
 	CNativeW	cMem(L"");
 	COpeLineData insData;
+	const bool extendedEol = ViewSettings().m_sEdit.m_bEnableExtEol;
 	if( pLine ){
-		CLogicInt	nIdxFrom = CLogicInt(0);
 		// 更新が前行からになる可能性を調べる	// 2009.02.17 ryoji
 		// ※折り返し行頭への句読点入力で前の行だけが更新される場合もある
 		// ※挿入位置は行途中でも句読点入力＋ワードラップで前の文字列から続けて前行に回り込む場合もある
@@ -128,16 +119,17 @@ void CEditView::InsertData_CEditView(
 
 		// 更新が次行からになる可能性を調べる	// 2009.02.17 ryoji
 		// ※折り返し行末への文字入力や文字列貼り付けで現在行は更新されず次行以後が更新される場合もある
-		// 指定された桁に対応する行のデータ内の位置を調べる
-		nIdxFrom = LineColumnToIndex2( pcLayout, ptInsertPos.GetX2(), &nLineAllColLen );
+		// 仮想空白へ挿入するときに必要な行の桁数を調べる
+		LineColumnToIndex2( pcLayout, ptInsertPos.GetX2(), &nLineAllColLen );
 
 		// 行終端より右に挿入しようとした
 		if( nLineAllColLen > 0 ){
 			int nSpWidth = GetTextMetrics().CalcTextWidth3(L" ", 1);
 			// 終端直前から挿入位置まで空白を埋める為の処理
 			// 行終端が何らかの改行コードか?
-			if( pcLayout->GetLayoutEol().IsValid() ){
-				nIdxFrom = nLineLen - CLogicInt(1);
+			const bool hasEol = pcLayout->GetLayoutEol().IsValid();
+			const auto nIdxFrom = hasEol ? nLineLen - CLogicInt(1) : nLineLen;
+			if( hasEol ){
 				cMem.AllocStringBuffer( (Int)(ptInsertPos.GetX2() - nLineAllColLen + 1)/ nSpWidth + nDataLen );
 				for( int i = 0; i < ptInsertPos.GetX2() - nLineAllColLen + 1; i += nSpWidth ){
 					cMem += L' ';
@@ -145,7 +137,6 @@ void CEditView::InsertData_CEditView(
 				cMem.AppendString( pData, nDataLen );
 			}
 			else{
-				nIdxFrom = nLineLen;
 				cMem.AllocStringBuffer( (Int)(ptInsertPos.GetX2() - nLineAllColLen) / nSpWidth + nDataLen );
 				for( int i = 0; i < ptInsertPos.GetX2() - nLineAllColLen; i += nSpWidth ){
 					cMem += L' ';
@@ -154,12 +145,12 @@ void CEditView::InsertData_CEditView(
 				// 1行多く更新する必要がある可能性がある
 				bHintNext = true;
 			}
-			StringToOpeLineData( cMem.GetStringPtr(), cMem.GetStringLength(), insData, opeSeq );
+			StringToOpeLineData( cMem.GetStringPtr(), cMem.GetStringLength(), insData, opeSeq, extendedEol );
 			cMem.Clear();
 			nColumnFrom = LineIndexToColumn( pcLayout, nIdxFrom );
 		}
 		else{
-			StringToOpeLineData( pData, nDataLen, insData, opeSeq );
+			StringToOpeLineData( pData, nDataLen, insData, opeSeq, extendedEol );
 		}
 	}
 	else{
@@ -175,10 +166,10 @@ void CEditView::InsertData_CEditView(
 				cMem += L' ';
 			}
 			cMem.AppendString( pData, nDataLen );
-			StringToOpeLineData( cMem.GetStringPtr(), cMem.GetStringLength(), insData, opeSeq );
+			StringToOpeLineData( cMem.GetStringPtr(), cMem.GetStringLength(), insData, opeSeq, extendedEol );
 			cMem.Clear();
 		}else{
-			StringToOpeLineData( pData, nDataLen, insData, opeSeq );
+			StringToOpeLineData( pData, nDataLen, insData, opeSeq, extendedEol );
 		}
 		nColumnFrom = 0;
 	}
@@ -186,7 +177,7 @@ void CEditView::InsertData_CEditView(
 	if( !m_bDoing_UndoRedo && pcOpe ){	// アンドゥ・リドゥの実行中か
 		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
 			CLayoutPoint(nColumnFrom, ptInsertPos.y),
-			&pcOpe->m_ptCaretPos_PHY_Before
+			&insertionStart
 		);
 	}
 
@@ -195,12 +186,10 @@ void CEditView::InsertData_CEditView(
 	CLayoutInt	nInsLineNum;		/* 挿入によって増えたレイアウト行の数 */
 	int	nInsSeq;
 	{
-		LayoutReplaceArg arg;
-		arg.sDelRange.Set(CLayoutPoint(nColumnFrom, ptInsertPos.y));
-		arg.pcmemDeleted = nullptr;
-		arg.pInsData = &insData;
-		arg.nDelSeq = opeSeq;
-		m_pcEditDoc->m_cLayoutMgr.ReplaceData_CLayoutMgr( &arg );
+		CLayoutRange insertion;
+		insertion.Set(CLayoutPoint(nColumnFrom, ptInsertPos.y));
+		const auto arg = m_pcEditDoc->m_cLayoutMgr.ReplaceData_CLayoutMgr(
+			{ insertion, nullptr, &insData, opeSeq });
 		nInsLineNum = arg.nAddLineNum;
 		nModifyLayoutLinesOld = arg.nModLineTo - arg.nModLineFrom + 1;
 		*pptNewPos = arg.ptLayoutNew;
@@ -218,20 +207,20 @@ void CEditView::InsertData_CEditView(
 
 	//	Aug. 14, 2005 genta 折り返し幅をLayoutMgrから取得するように
 	if( pptNewPos->x >= m_pcEditDoc->m_cLayoutMgr.GetMaxLineLayout() ){
-		if( m_pTypeData->m_bKinsokuRet
-		 || m_pTypeData->m_bKinsokuKuto )	//@@@ 2002.04.16 MIK
+		if( m_pTypeData->Wrapping().HangNewline()
+		 || m_pTypeData->Wrapping().HangPunctuation() )	//@@@ 2002.04.16 MIK
 		{
 			if( m_pcEditDoc->m_cLayoutMgr.IsEndOfLine( *pptNewPos ) )	//@@@ 2002.04.18
 			{
 				pptNewPos->x = 0;
-				pptNewPos->y++;
+				++pptNewPos->y;
 			}
 		}
 		else
 		{
 			// Oct. 7, 2002 YAZAKI
 			pptNewPos->x = pcLayout->GetNextLayout() ? pcLayout->GetNextLayout()->GetIndent() : CLayoutInt(0);
-			pptNewPos->y++;
+			++pptNewPos->y;
 		}
 	}
 
@@ -242,7 +231,7 @@ void CEditView::InsertData_CEditView(
 
 	// 再描画
 	// 行番号表示に必要な幅を設定
-	if( GetEditWnd().DetectWidthOfLineNumberAreaAllPane( bRedraw ) ){
+	if( Frame().DetectWidthOfLineNumberAreaAllPane( bRedraw ) ){
 		// キャレットの表示・更新
 		GetCaret().ShowEditCaret();
 	}
@@ -260,11 +249,9 @@ void CEditView::InsertData_CEditView(
 				const CLayout* pcLayoutLineFirst = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY( ptInsertPos.GetY2() );
 				while( pcLayoutLineFirst && 0 != pcLayoutLineFirst->GetLogicOffset() ){
 					pcLayoutLineFirst = pcLayoutLineFirst->GetPrevLayout();
-					if( bHintPrev ){
-						bHintPrev = false;
-					}
-					nStartLine--;
-					nModifyLayoutLinesOld++;
+					bHintPrev = false;
+					--nStartLine;
+					++nModifyLayoutLinesOld;
 				}
 			}
 			CLayoutYInt nLayoutTop;
@@ -275,7 +262,7 @@ void CEditView::InsertData_CEditView(
 
 				// 描画開始行位置を調整する	// 2009.02.17 ryoji
 				if( bHintPrev ){	// 更新が前行からになる可能性がある
-					nStartLine--;
+					--nStartLine;
 				}
 
 				ps.rcPaint.left = 0;
@@ -288,11 +275,11 @@ void CEditView::InsertData_CEditView(
 			else{
 				// 描画開始行位置と描画行数を調整する	// 2009.02.17 ryoji
 				if( bHintPrev ){	// 更新が前行からになる可能性がある
-					nStartLine--;
-					nModifyLayoutLinesOld++;
+					--nStartLine;
+					++nModifyLayoutLinesOld;
 				}
 				if( bHintNext ){	// 更新が次行からになる可能性がある
-					nModifyLayoutLinesOld++;
+					++nModifyLayoutLinesOld;
 				}
 
 	//			ps.rcPaint.left = GetTextArea().GetAreaLeft();
@@ -312,16 +299,16 @@ void CEditView::InsertData_CEditView(
 			this->CommitGdiPaintBoundary();
 			// 2014.07.16 他のビュー(ミニマップ)の再描画を抑制する
 			if( 0 == nInsLineNum ){
-				for(int i = 0; i < GetEditWnd().GetAllViewCount(); i++ ){
-					CEditView* pcView = &GetEditWnd().GetView(i);
+				for(int i = 0; i < Frame().GetAllViewCount(); i++ ){
+					CEditView* pcView = &Frame().GetView(i);
 					if( pcView == this ){
 						continue;
 					}
 					pcView->RedrawLines(nLayoutTop, nLayoutBottom);
 				}
-				GetEditWnd().GetMiniMap().RedrawLines(nLayoutTop, nLayoutBottom);
+				Frame().GetMiniMap().RedrawLines(nLayoutTop, nLayoutBottom);
 				if( !m_bDoing_UndoRedo && pcOpe ){
-					GetDocument()->m_cDocEditor.m_nOpeBlkRedawCount++;
+					GetDocument()->m_cDocEditor.ExcludeOperationFromRedraw();
 				}
 			}
 		}
@@ -329,14 +316,12 @@ void CEditView::InsertData_CEditView(
 
 	//2007.10.18 kobake ここでCOpe処理をまとめる
 	if( !m_bDoing_UndoRedo ){
-		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
-			*pptNewPos,
-			&pcOpe->m_ptCaretPos_PHY_After
-		);
-		pcOpe->m_nOrgSeq = nInsSeq;
+		CLogicPoint after;
+		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(*pptNewPos, &after);
+		pcOpe->RecordInsertion(insertionStart, after, nInsSeq);
 
 		// 操作の追加
-		m_cCommander.GetOpeBlk()->AppendOpe( pcOpe );
+		m_cCommander.GetOpeBlk()->AppendOpe(std::move(pcOpe));
 	}
 }
 
@@ -372,18 +357,19 @@ void CEditView::DeleteData2(
 	nIdxFrom = LineColumnToIndex( pcLayout, _ptCaretPos.GetX2() );
 
 	//2007.10.18 kobake COpeの生成をここにまとめる
-	CDeleteOpe*	pcOpe = nullptr;
+	std::unique_ptr<CDeleteOpe> pcOpe;
+	CLogicPoint removalStart, removalEnd;
 	CLayoutInt columnFrom = LineIndexToColumn( pcLayout, nIdxFrom );
 	CLayoutInt columnTo = LineIndexToColumn( pcLayout, nIdxFrom + nDelLen );
 	if( !m_bDoing_UndoRedo ){
-		pcOpe = new CDeleteOpe();
+		pcOpe = std::make_unique<CDeleteOpe>();
 		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
 			CLayoutPoint( columnFrom, _ptCaretPos.GetY2() ),
-			&pcOpe->m_ptCaretPos_PHY_Before
+			&removalStart
 		);
 		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
 			CLayoutPoint( columnTo, _ptCaretPos.GetY2() ),
-			&pcOpe->m_ptCaretPos_PHY_To
+			&removalEnd
 		);
 	}
 	COpeLineData memDeleted;
@@ -394,40 +380,33 @@ void CEditView::DeleteData2(
 
 	/* データ削除 */
 	{
-		LayoutReplaceArg arg;
-		arg.sDelRange.SetFrom(_ptCaretPos);
-		arg.sDelRange.SetTo(CLayoutPoint(columnTo, _ptCaretPos.GetY2()));
-		arg.pcmemDeleted = pmemDeleted;
-		arg.pInsData = nullptr;
-		arg.nDelSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNextSeq();
-		m_pcEditDoc->m_cLayoutMgr.ReplaceData_CLayoutMgr( &arg );
+		const CLayoutRange removal(_ptCaretPos, CLayoutPoint(columnTo, _ptCaretPos.GetY2()));
+		(void)m_pcEditDoc->m_cLayoutMgr.ReplaceData_CLayoutMgr(
+			{ removal, pmemDeleted, nullptr, GetDocument()->m_cDocEditor.History().GetNextSeq() });
 	}
 
 	/* 選択エリアの先頭へカーソルを移動 */
 	GetCaret().MoveCursor( _ptCaretPos, false );
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX();
+	GetCaret().RememberCurrentColumn();
 
 	if( pcMem ){
-		int size = (int)memDeleted.size();
-		size_t bufSize = 0;
-		for(int i = 0; i < size; i++){
-			bufSize += memDeleted[i].cmemLine.GetStringLength();
-		}
+		const auto bufSize = std::accumulate(memDeleted.begin(), memDeleted.end(), std::size_t{0},
+			[](std::size_t length, const CLineData& line) {
+				return length + static_cast<std::size_t>(line.Text().GetStringLength());
+			});
 		pcMem->SetString(L"");
 		pcMem->AllocStringBuffer( bufSize );
-		for(int i = 0; i < size; i++){
-			pcMem->AppendNativeData(memDeleted[i].cmemLine);
+		for (const auto& line : memDeleted) {
+			pcMem->AppendNativeData(line.Text());
 		}
 	}
 	//2007.10.18 kobake COpeの追加をここにまとめる
 	if( pcOpe ){
-		pcOpe->m_cOpeLineData.swap(memDeleted);
-		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
-			_ptCaretPos,
-			&pcOpe->m_ptCaretPos_PHY_After
-		);
+		CLogicPoint after;
+		m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(_ptCaretPos, &after);
+		pcOpe->RecordDeletion(removalStart, removalEnd, after, std::move(memDeleted));
 		// 操作の追加
-		m_cCommander.GetOpeBlk()->AppendOpe( pcOpe );
+		m_cCommander.GetOpeBlk()->AppendOpe(std::move(pcOpe));
 	}
 }
 
@@ -451,7 +430,6 @@ void CEditView::DeleteData(
 	CLogicInt	nIdxTo;
 	CLogicInt	nDelLen;
 	CLogicInt	nDelLenNext;
-	CLayoutRect		rcSel;
 	const CLayout*	pcLayout;
 
 	// テキストの存在しないエリアの削除は、選択範囲のキャンセルとカーソル移動のみとする	// 2008.08.05 ryoji
@@ -464,7 +442,7 @@ void CEditView::DeleteData(
 					GetSelectionInfo().GetSelectionRange().GetFrom().GetY2() < GetSelectionInfo().GetSelectionRange().GetTo().GetY2() ? GetSelectionInfo().GetSelectionRange().GetFrom().GetY2() : GetSelectionInfo().GetSelectionRange().GetTo().GetY2()
 				), bRedraw
 			);
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 			GetSelectionInfo().DisableSelectArea( bRedraw );
 			return;
 		}
@@ -482,7 +460,7 @@ void CEditView::DeleteData(
 		if( !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			/* 操作の追加 */
 			m_cCommander.GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -496,8 +474,7 @@ void CEditView::DeleteData(
 			/* 選択範囲のデータを取得 */
 			/* 正常時はTRUE,範囲未選択の場合はFALSEを返す */
 			/* ２点を対角とする矩形を求める */
-			TwoPointToRect(
-				&rcSel,
+			const auto rcSel = CLayoutRect::FromCorners(
 				GetSelectionInfo().GetSelectionRange().GetFrom(),	// 範囲選択開始
 				GetSelectionInfo().GetSelectionRange().GetTo()		// 範囲選択終了
 			);
@@ -506,7 +483,7 @@ void CEditView::DeleteData(
 
 			nIdxFrom = CLogicInt(0);
 			nIdxTo = CLogicInt(0);
-			for( nLineNum = rcSel.bottom; nLineNum >= rcSel.top - 1; nLineNum-- ){
+			for( nLineNum = rcSel.bottom; nLineNum >= rcSel.top - 1; --nLineNum ){
 				nDelLenNext	= nIdxTo - nIdxFrom;
 				pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( nLineNum, &nLineLen, &pcLayout );
 				if( pLine ){
@@ -516,7 +493,7 @@ void CEditView::DeleteData(
 					nIdxFrom = LineColumnToIndex( pcLayout, rcSel.left  );
 					nIdxTo	 = LineColumnToIndex( pcLayout, rcSel.right );
 
-					bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+					bool bExtEol = ViewSettings().m_sEdit.m_bEnableExtEol;
 					for( CLogicInt i = nIdxFrom; i <= nIdxTo; ++i ){
 						if( WCODE::IsLineDelimiter(pLine[i], bExtEol) ){
 							nIdxTo = i;
@@ -540,7 +517,7 @@ void CEditView::DeleteData(
 			SetDrawSwitch(true);	// 2002.01.25 hor
 
 			/* 行番号表示に必要な幅を設定 */
-			if ( GetEditWnd().DetectWidthOfLineNumberAreaAllPane( true ) ){
+			if ( Frame().DetectWidthOfLineNumberAreaAllPane( true ) ){
 				/* キャレットの表示・更新 */
 				GetCaret().ShowEditCaret();
 			}
@@ -560,17 +537,13 @@ void CEditView::DeleteData(
 				caretOld.SetX( LineIndexToColumn( pcLayout, nIdxCaret ) );
 			}
 			GetCaret().MoveCursor( caretOld, bRedraw );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX();
+			GetCaret().RememberCurrentColumn();
 			if( !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
-				CMoveCaretOpe*		pcOpe = new CMoveCaretOpe();
-				m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(
-					ptCaretPosOld,
-					&pcOpe->m_ptCaretPos_PHY_Before
-				);
-
-				pcOpe->m_ptCaretPos_PHY_After = GetCaret().GetCaretLogicPos();	// 操作後のキャレット位置
+				CLogicPoint before;
+				m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(ptCaretPosOld, &before);
+				auto pcOpe = std::make_unique<CMoveCaretOpe>(before, GetCaret().GetCaretLogicPos());
 				/* 操作の追加 */
-				m_cCommander.GetOpeBlk()->AppendOpe( pcOpe );
+				m_cCommander.GetOpeBlk()->AppendOpe(std::move(pcOpe));
 			}
 		}else{
 			/* データ置換 削除&挿入にも使える */
@@ -603,7 +576,7 @@ void CEditView::DeleteData(
 		/* 指定された桁の文字のバイト数を調べる */
 		CLogicInt	nNxtIdx;
 		CLayoutInt	nNxtPos;
-		bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+		bool bExtEol = ViewSettings().m_sEdit.m_bEnableExtEol;
 		if( WCODE::IsLineDelimiter(pLine[nCurIdx], bExtEol) ){
 			/* 改行 */
 			nNxtIdx = pcLayout->GetLengthWithoutEOL() + pcLayout->GetLayoutEol().GetLen();
@@ -668,15 +641,15 @@ void CEditView::ReplaceData_CEditView(
 {
 	int opeSeq;
 	if( !m_bDoing_UndoRedo ){
-		opeSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNextSeq();
+		opeSeq = GetDocument()->m_cDocEditor.History().GetNextSeq();
 	}else{
-		opeSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer();
+		opeSeq = GetDocument()->m_cDocEditor.History().GetCurrentPointer();
 	}
 	if( 0 == nInsDataLen ){
 		ReplaceData_CEditView3(sDelRange, nullptr, nullptr, bRedraw, pcOpeBlk, opeSeq, nullptr, bFastMode, psDelRangeLogicFast);
 	}else{
 		COpeLineData insData;
-		StringToOpeLineData(pInsData, nInsDataLen, insData, opeSeq);
+		StringToOpeLineData(pInsData, nInsDataLen, insData, opeSeq, ViewSettings().m_sEdit.m_bEnableExtEol);
 		ReplaceData_CEditView3(sDelRange, nullptr, &insData, bRedraw, pcOpeBlk, opeSeq, nullptr, bFastMode, psDelRangeLogicFast);
 	}
 }
@@ -740,12 +713,12 @@ bool CEditView::ReplaceData_CEditView3(
 					if( sDelRange.GetFrom().y == sDelRange.GetTo().y  ){
 						//	GetSelectionInfo().GetSelectionRange().GetFrom().y <= GetSelectionInfo().GetSelectionRange().GetTo().y はチェックしない
 						CLayoutPoint tmp = sDelRange.GetFrom();
-						tmp.y++;
+						++tmp.y;
 						tmp.x = CLayoutInt(0);
 						sDelRange.Set(tmp);
 					}
 					else {
-						sDelRange.GetFromPointer()->y++;
+						++sDelRange.GetFromPointer()->y;
 						sDelRange.SetFromX(CLayoutInt(0));
 					}
 					bDelRangeUpdate = true;
@@ -784,19 +757,16 @@ bool CEditView::ReplaceData_CEditView3(
 		/* 操作の追加 */
 		if( sDelRangeLogic.GetFrom() != GetCaret().GetCaretLogicPos() ){
 			pcOpeBlk->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
 		}
 	}
 
-	CReplaceOpe* pcReplaceOpe = nullptr;	// 編集操作要素 COpe
+	std::unique_ptr<CReplaceOpe> pcReplaceOpe;	// 編集操作要素 COpe
 	if( pcOpeBlk ){
-		pcReplaceOpe = new CReplaceOpe();
-		pcReplaceOpe->m_ptCaretPos_PHY_Before = sDelRangeLogic.GetFrom();
-		pcReplaceOpe->m_ptCaretPos_PHY_To = sDelRangeLogic.GetTo();
-		pcReplaceOpe->m_ptCaretPos_PHY_After = pcReplaceOpe->m_ptCaretPos_PHY_Before;	// 操作後のキャレット位置
+		pcReplaceOpe = std::make_unique<CReplaceOpe>();
 	}
 
 	COpeLineData* pcMemDeleted = nullptr;
@@ -810,23 +780,13 @@ bool CEditView::ReplaceData_CEditView3(
 	GetSelectionInfo().DisableSelectArea( bRedraw );
 
 	/* 文字列置換 */
-	LayoutReplaceArg LRArg;
-	DocLineReplaceArg DLRArg;
-	if( bFastMode ){
-		DLRArg.sDelRange = sDelRangeLogic;
-		DLRArg.pcmemDeleted = pcMemDeleted;
-		DLRArg.pInsData = pInsData;
-		DLRArg.nDelSeq = nDelSeq;
-		// DLRArg.ptNewPos;
-		CSearchAgent(&GetDocument()->m_cDocLineMgr).ReplaceData(
-			&DLRArg, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol);
-	}else{
-		LRArg.sDelRange    = sDelRange;		//!< 削除範囲レイアウト
-		LRArg.pcmemDeleted = pcMemDeleted;	//!< [out] 削除されたデータ
-		LRArg.pInsData     = pInsData;		//!< 挿入するデータ
-		LRArg.nDelSeq      = nDelSeq;	//!< 挿入するデータの長さ
-		m_pcEditDoc->m_cLayoutMgr.ReplaceData_CLayoutMgr( &LRArg );
-	}
+	const auto fastEdit = bFastMode
+		? std::optional{ CSearchAgent(&GetDocument()->m_cDocLineMgr).ReplaceData(
+			{ sDelRangeLogic, pcMemDeleted, pInsData, nDelSeq }, ViewSettings().m_sEdit.m_bEnableExtEol) }
+		: std::nullopt;
+	const auto layoutEdit = fastEdit ? std::nullopt
+		: std::optional{m_pcEditDoc->m_cLayoutMgr.ReplaceData_CLayoutMgr(
+			{ sDelRange, pcMemDeleted, pInsData, nDelSeq })};
 
 	//	Jan. 30, 2001 genta
 	//	再描画の時点でファイル更新フラグが適切になっていないといけないので
@@ -837,23 +797,23 @@ bool CEditView::ReplaceData_CEditView3(
 	}
 
 	/* 行番号表示に必要な幅を設定 */
-	if( GetEditWnd().DetectWidthOfLineNumberAreaAllPane( bRedraw ) ){
+	if( Frame().DetectWidthOfLineNumberAreaAllPane( bRedraw ) ){
 		/* キャレットの表示・更新 */
 		GetCaret().ShowEditCaret();
 	}
 	else{
 		/* 再描画 */
-		if( bRedraw ){
+		if (bRedraw && layoutEdit) {
 			/* 再描画ヒント レイアウト行の増減 */
 			//	Jan. 30, 2001 genta	貼り付けで行数が減る場合の考慮が抜けていた
-			if( 0 != LRArg.nAddLineNum ){
+			if( 0 != layoutEdit->nAddLineNum ){
 				Call_OnPaint( PAINT_LINENUMBER | PAINT_BODY, false);
 			}
 			else{
 				// 文書末が改行なし→ありに変化したら				// 2009.11.11 ryoji
 				// EOFのみ行が追加になるので、1行余分に描画する。
 				// （文書末が改行あり→なしに変化する場合の末尾EOF消去は描画関数側で行われる）
-				int nAddLine = ( LRArg.ptLayoutNew.GetY2() > LRArg.sDelRange.GetTo().GetY2() )? 1: 0;
+				const int nAddLine = layoutEdit->repaintFollowingLine ? 1 : 0;
 
 				PAINTSTRUCT ps;
 
@@ -861,10 +821,10 @@ bool CEditView::ReplaceData_CEditView3(
 				ps.rcPaint.right = GetTextArea().GetAreaRight();
 
 				/* 再描画ヒント 変更されたレイアウト行From(レイアウト行の増減が0のとき使う) */
-				ps.rcPaint.top = GetTextArea().GenerateYPx(LRArg.nModLineFrom);
+				ps.rcPaint.top = GetTextArea().GenerateYPx(layoutEdit->nModLineFrom);
 				// 2011.12.26 正規表現キーワード・検索文字列などは、ロジック行頭までさかのぼって更新する必要がある
 				{
-					const CLayout* pcLayoutLineFirst = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY( LRArg.nModLineFrom );
+					const CLayout* pcLayoutLineFirst = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY( layoutEdit->nModLineFrom );
 					while( pcLayoutLineFirst && 0 != pcLayoutLineFirst->GetLogicOffset() ){
 						pcLayoutLineFirst = pcLayoutLineFirst->GetPrevLayout();
 						ps.rcPaint.top -= GetTextMetrics().GetHankakuDy();
@@ -876,7 +836,7 @@ bool CEditView::ReplaceData_CEditView3(
 				if( ps.rcPaint.top < 0 ){
 					ps.rcPaint.top = 0;
 				}
-				ps.rcPaint.bottom = GetTextArea().GenerateYPx(LRArg.nModLineTo + 1 + nAddLine);
+				ps.rcPaint.bottom = GetTextArea().GenerateYPx(layoutEdit->nModLineTo + 1 + nAddLine);
 				if( GetTextArea().GetAreaBottom() < ps.rcPaint.bottom ){
 					ps.rcPaint.bottom = GetTextArea().GetAreaBottom();
 				}
@@ -886,65 +846,63 @@ bool CEditView::ReplaceData_CEditView3(
 				this->ReleaseDC( hdc );
 				this->CommitGdiPaintBoundary();
 
-				CLayoutYInt nLayoutTop = LRArg.nModLineFrom;
-				CLayoutYInt nLayoutBottom = LRArg.nModLineTo + 1 + nAddLine;
-				for(int i = 0; i < GetEditWnd().GetAllViewCount(); i++ ){
-					CEditView* pcView = &GetEditWnd().GetView(i);
+				CLayoutYInt nLayoutTop = layoutEdit->nModLineFrom;
+				CLayoutYInt nLayoutBottom = layoutEdit->nModLineTo + 1 + nAddLine;
+				for(int i = 0; i < Frame().GetAllViewCount(); i++ ){
+					CEditView* pcView = &Frame().GetView(i);
 					if( pcView == this ){
 						continue;
 					}
 					pcView->RedrawLines(nLayoutTop, nLayoutBottom);
 				}
-				GetEditWnd().GetMiniMap().RedrawLines(nLayoutTop, nLayoutBottom);
+				Frame().GetMiniMap().RedrawLines(nLayoutTop, nLayoutBottom);
 				if( !m_bDoing_UndoRedo && pcOpeBlk ){
-					GetDocument()->m_cDocEditor.m_nOpeBlkRedawCount++;
+					GetDocument()->m_cDocEditor.ExcludeOperationFromRedraw();
 				}
 				bUpdateAll = false;
 			}
 		}
 	}
 
-	// 削除されたデータのコピー(NULL可能)
-	if( pcMemDeleted && 0 < pcMemDeleted->size() ){
-		if( pcmemCopyOfDeleted ){
-			if( pcOpeBlk ){
-				pcReplaceOpe->m_pcmemDataDel = *pcMemDeleted;
-			}
-			pcmemCopyOfDeleted->swap(*pcMemDeleted);
-		}else if( pcOpeBlk ){
-			pcReplaceOpe->m_pcmemDataDel.swap(*pcMemDeleted);
+	// 呼び出し元と履歴の双方が削除行を保持するときだけ複製する。
+	if (pcmemCopyOfDeleted && !opeData.empty()) {
+		if (pcOpeBlk) {
+			*pcmemCopyOfDeleted = opeData;
+		} else {
+			pcmemCopyOfDeleted->swap(opeData);
 		}
 	}
 
 	if( pcOpeBlk ){
-		if( bFastMode ){
-			pcReplaceOpe->m_ptCaretPos_PHY_After = DLRArg.ptNewPos;
-			pcReplaceOpe->m_nOrgInsSeq = DLRArg.nInsSeq;
-		}else{
-			m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(LRArg.ptLayoutNew,   &pcReplaceOpe->m_ptCaretPos_PHY_After);
-			pcReplaceOpe->m_nOrgInsSeq = LRArg.nInsSeq;
+		CLogicPoint after;
+		if (fastEdit) {
+			after = fastEdit->ptNewPos;
+		} else {
+			m_pcEditDoc->m_cLayoutMgr.LayoutToLogic(layoutEdit->ptLayoutNew, &after);
 		}
+		pcReplaceOpe->RecordReplacement(sDelRangeLogic.GetFrom(), sDelRangeLogic.GetTo(), after,
+			fastEdit ? fastEdit->nInsSeq : layoutEdit->nInsSeq, std::move(opeData));
 		/* 操作の追加 */
-		pcOpeBlk->AppendOpe( pcReplaceOpe );
+		pcOpeBlk->AppendOpe(std::move(pcReplaceOpe));
 	}
 
 	// 挿入直後位置へカーソルを移動
-	if( bFastMode ){
-		GetCaret().MoveCursorFastMode(DLRArg.ptNewPos);
+	if (fastEdit) {
+		GetCaret().MoveCursorFastMode(fastEdit->ptNewPos);
 	}else{
 		GetCaret().MoveCursor(
-			LRArg.ptLayoutNew,	// 挿入された部分の次の位置
+			layoutEdit->ptLayoutNew,	// 挿入された部分の次の位置
 			bRedraw
 		);
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX();
+		GetCaret().RememberCurrentColumn();
 	}
 
 // 2013.06.29 CMoveCaretOpeは不要。ReplaceOpeのみにする
 	if( pnInsSeq ){
-		if( bFastMode ){
-			*pnInsSeq = DLRArg.nInsSeq;
+		if (fastEdit) {
+			*pnInsSeq = fastEdit->nInsSeq;
 		}else{
-			*pnInsSeq = LRArg.nInsSeq;
+			*pnInsSeq = layoutEdit->nInsSeq;
 		}
 	}
 
@@ -957,8 +915,6 @@ bool CEditView::ReplaceData_CEditView3(
 // 2005.10.11 ryoji 前の行にある末尾の空白を削除
 void CEditView::RTrimPrevLine( void )
 {
-	int			nCharChars;
-
 	CLogicPoint ptCaretPos_PHY = GetCaret().GetCaretLogicPos();
 
 	if( GetCaret().GetCaretLogicPos().y > 0 ){
@@ -968,7 +924,7 @@ void CEditView::RTrimPrevLine( void )
 			int i=0;
 			int j=0;
 			while( i < nLineLen ){
-				nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
+				const int nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
 				if( !WCODE::IsBlank(pLine[i]) ){
 					j = i + nCharChars;
 				}
@@ -993,7 +949,7 @@ void CEditView::RTrimPrevLine( void )
 					if( !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 						/* 操作の追加 */
 						m_cCommander.GetOpeBlk()->AppendOpe(
-							new CMoveCaretOpe(
+							std::make_unique<CMoveCaretOpe>(
 								GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 							)
 						);

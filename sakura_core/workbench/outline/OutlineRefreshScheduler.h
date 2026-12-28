@@ -7,6 +7,7 @@
 #pragma once
 
 #include "workbench/outline/OutlineViewLifecycle.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <cstdint>
 #include <limits>
@@ -52,13 +53,7 @@ public:
 		ImmediateRefresh&& immediateRefresh,
 		ClosedTerminal&& closedTerminal )
 	{
-		if( m_timerArmed ) {
-			// Replacing a quiet-period timer never creates a second callback.
-			killTimer(m_timerToken);
-		}
-		m_timerArmed = false;
-		m_timerToken = 0;
-		m_timerVersion = {};
+		Disarm(killTimer);
 		if( !enabled ) {
 			return OutlineRefreshScheduleResult::Ignored;
 		}
@@ -72,21 +67,28 @@ public:
 			immediateRefresh();
 			return OutlineRefreshScheduleResult::ImmediateFallback;
 		}
-		m_timerVersion = timerVersion;
-		m_timerToken = ++m_nextTimerToken;
-		bool armed = false;
-		try {
-			armed = armTimer(m_timerToken);
-		}catch( ... ) {
-			armed = false;
+		const auto token = ++m_nextTimerToken;
+		m_timerToken = token;
+		const bool armed = platform::foundation::CallbackBoundary::Invoke([&] {
+			return static_cast<bool>(armTimer(token));
+		}, [&] {
+			// A callback can throw after installing the timer. Its unique
+			// token must be retired before falling back to an immediate job.
+			if (m_timerToken == token) m_timerToken = 0;
+			killTimer(token);
+			return false;
+		});
+		if (m_nextTimerToken != token || (armed && m_timerToken != token)) {
+			if (armed) killTimer(token);
+			return OutlineRefreshScheduleResult::Ignored;
 		}
-		if( armed ) {
+		if (armed) {
+			m_timerVersion = timerVersion;
 			m_timerArmed = true;
 			return OutlineRefreshScheduleResult::Armed;
 		}
 
 		m_timerToken = 0;
-		m_timerVersion = {};
 		immediateRefresh();
 		return OutlineRefreshScheduleResult::ImmediateFallback;
 	}
@@ -104,11 +106,8 @@ public:
 		// A WM_TIMER already queued before KillTimer may arrive after a document
 		// switch or re-arm.  Its unique token must not consume the new timer.
 		if( firedTimerToken == 0 || firedTimerToken != m_timerToken ) return false;
-		killTimer(m_timerToken);
 		const auto timerVersion = m_timerVersion;
-		m_timerArmed = false;
-		m_timerToken = 0;
-		m_timerVersion = {};
+		Disarm(killTimer);
 		if( !enabled || !hasWindow || !timerVersion.IsValid()
 			|| timerVersion != currentVersion ) return false;
 		refresh();
@@ -118,19 +117,18 @@ public:
 	template <class KillTimer>
 	void Stop( KillTimer&& killTimer )
 	{
-		if( m_timerArmed ) killTimer(m_timerToken);
-		m_timerArmed = false;
-		m_timerToken = 0;
-		m_timerVersion = {};
+		Disarm(killTimer);
 	}
 
 	template <class KillTimer>
-	void Disarm( KillTimer&& killTimer )
+	void Disarm(KillTimer&& killTimer)
 	{
-		if( m_timerArmed ) killTimer(m_timerToken);
+		const auto token = m_timerArmed ? m_timerToken : 0;
 		m_timerArmed = false;
 		m_timerToken = 0;
 		m_timerVersion = {};
+		// A synchronous cancellation callback must observe no active token.
+		if (token) killTimer(token);
 	}
 
 	[[nodiscard]] bool IsTimerArmed() const noexcept { return m_timerArmed; }

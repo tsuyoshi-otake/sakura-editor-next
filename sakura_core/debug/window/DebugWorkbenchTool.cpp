@@ -7,7 +7,9 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "debug/window/DebugWorkbenchTool.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "debug/presentation/DebugWorkbenchTool.h"
 
 #include "CSelectLang.h"
 #include "debug/runtime/LocalDebugService.h"
@@ -20,6 +22,8 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
+#include <numeric>
 #include <optional>
 #include <utility>
 
@@ -54,7 +58,7 @@ std::wstring StateLabel(State state)
 	}
 }
 
-std::wstring ReadText(HWND control)
+std::wstring ReadText(cxx::WindowMessage::Handle control)
 {
 	const int length = ::GetWindowTextLengthW(control);
 	std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
@@ -84,7 +88,7 @@ std::wstring EditLines(std::wstring_view text)
 	return result;
 }
 
-void SetItems(HWND control, const std::vector<std::wstring>& items, int selected, bool combo)
+void SetItems(cxx::WindowMessage::Handle control, const std::vector<std::wstring>& items, int selected, bool combo)
 {
 	const UINT reset = combo ? CB_RESETCONTENT : LB_RESETCONTENT;
 	const UINT append = combo ? CB_ADDSTRING : LB_ADDSTRING;
@@ -92,13 +96,13 @@ void SetItems(HWND control, const std::vector<std::wstring>& items, int selected
 	const bool shown = (::GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
 	if (shown) ::SendMessageW(control, WM_SETREDRAW, FALSE, 0);
 	::SendMessageW(control, reset, 0, 0);
-	for (const auto& item : items) {
-		// Never act on a shifted model index following a failed insertion.
-		if (::SendMessageW(control, append, 0, reinterpret_cast<LPARAM>(item.c_str())) < 0) {
-			::SendMessageW(control, reset, 0, 0);
-			break;
-		}
-	}
+	// The control must receive items in model order. Stop sending at the
+	// first failure and never act on a shifted model index.
+	const bool inserted = std::accumulate(items.begin(), items.end(), true,
+		[control, append](bool ok, const std::wstring& item) {
+			return ok && ::SendMessageW(control, append, 0, cxx::WindowMessage::ToLong(item.c_str())) >= 0;
+		});
+	if (!inserted) ::SendMessageW(control, reset, 0, 0);
 	::SendMessageW(control, select, selected, 0);
 	if (!combo) {
 		const auto dc = ::GetDC(control);
@@ -125,6 +129,9 @@ void SetItems(HWND control, const std::vector<std::wstring>& items, int selected
 struct DebugWorkbenchTool::Impl final {
 	Impl(runtime::LocalDebugService& service, DebugSurface surface) : service(service), surface(surface) {}
 
+	Impl(const Impl&) = delete;
+	Impl& operator=(const Impl&) = delete;
+
 	~Impl()
 	{
 		if (background) ::DeleteObject(background);
@@ -137,8 +144,8 @@ private:
 	const DebugSurface surface;
 	LaunchSource launchSource;
 	OpenLocation openLocation;
-	HWND window{};
-	std::array<HWND, Count> controls{};
+	cxx::WindowMessage::Handle window{};
+	std::array<cxx::WindowMessage::Handle, Count> controls{};
 	theme::ThemePalette palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont chrome;
 	theme::CThemeFont text;
@@ -167,7 +174,7 @@ private:
 
 	COLORREF Background() const noexcept
 	{
-		return (IsConsole() ? palette.bottomPanel : palette.sideBar).ToColorRef();
+		return (IsConsole() ? palette.Color(theme::ColorRole::BottomPanel) : palette.Color(theme::ColorRole::SideBar)).ToColorRef();
 	}
 
 	void ApplyColors()
@@ -323,16 +330,16 @@ private:
 		}};
 		const auto stack = panes::BuildViewPaneStackLayout(std::span(sizes).subspan(first),
 			(std::max)(0, height - top), header);
-		for (std::size_t i = first; i < lists.size() && stack.valid; ++i) {
-			const auto& frame = stack.panes[i - first];
-			place(headings[i], 0, top + frame.top, width, header);
+		for (std::size_t i = first; i < lists.size() && stack.Valid(); ++i) {
+			const auto& frame = stack.Panes()[i - first];
+			place(headings[i], 0, top + frame.Top(), width, header);
 			if (!expanded[i]) continue;
-			int bodyTop = frame.headerBottom;
+			int bodyTop = frame.HeaderBottom();
 			if (lists[i] == Breakpoints) {
 				place(ToggleBreakpoint, inset, top + bodyTop + gap, innerWidth, row);
 				bodyTop += actionHeight;
 			}
-			place(lists[i], 0, top + bodyTop, width, frame.bottom - bodyTop);
+			place(lists[i], 0, top + bodyTop, width, frame.Bottom() - bodyTop);
 		}
 
 		// Position and show style commit together. Repaint the parent and all
@@ -368,7 +375,7 @@ private:
 		::SetWindowTextW(window, LS(IsConsole() ? STR_WORKBENCH_PANEL_DEBUG_CONSOLE : STR_WORKBENCH_DEBUG_TITLE));
 		if (IsConsole()) {
 			::SendMessageW(controls[Expression], EM_SETCUEBANNER, FALSE,
-				reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_DEBUG_EVALUATE)));
+				cxx::WindowMessage::ToLong(LS(STR_WORKBENCH_DEBUG_EVALUATE)));
 			return;
 		}
 		::SetWindowTextW(controls[Start], LS(STR_WORKBENCH_DEBUG_START));
@@ -389,10 +396,10 @@ private:
 		const auto label = ReadText(item.hwndItem);
 		const bool primary = !heading && (item.itemState & ODS_DISABLED) == 0
 			&& (item.CtlID == Start || item.CtlID == Continue);
-		const auto color = heading ? palette.sideBar : primary
-			? ((item.itemState & ODS_SELECTED) ? palette.buttonHoverBackground : palette.buttonBackground) : palette.raised;
-		const auto foreground = (item.itemState & ODS_DISABLED) ? palette.disabledText
-			: (primary ? palette.buttonForeground : palette.primaryText);
+		const auto color = heading ? palette.Color(theme::ColorRole::SideBar) : primary
+			? ((item.itemState & ODS_SELECTED) ? palette.Color(theme::ColorRole::ButtonHoverBackground) : palette.Color(theme::ColorRole::ButtonBackground)) : palette.Color(theme::ColorRole::Raised);
+		const auto foreground = (item.itemState & ODS_DISABLED) ? palette.Color(theme::ColorRole::DisabledText)
+			: (primary ? palette.Color(theme::ColorRole::ButtonForeground) : palette.Color(theme::ColorRole::PrimaryText));
 		const auto brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
 		::SetDCBrushColor(item.hDC, color.ToColorRef());
 		::FillRect(item.hDC, &item.rcItem, brush);
@@ -407,7 +414,7 @@ private:
 				DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_CENTER);
 		}
 		if (::GetFocus() == item.hwndItem && !(item.itemState & ODS_NOFOCUSRECT)) {
-			::SetDCBrushColor(item.hDC, palette.accent.ToColorRef());
+			::SetDCBrushColor(item.hDC, palette.Color(theme::ColorRole::Accent).ToColorRef());
 			::FrameRect(item.hDC, &item.rcItem, brush);
 		}
 		if (previousFont) ::SelectObject(item.hDC, previousFont);
@@ -417,7 +424,7 @@ private:
 	{
 		const auto font = ::SelectObject(item.hDC, chrome.Get());
 		::FillRect(item.hDC, &item.rcItem, background);
-		::SetTextColor(item.hDC, palette.primaryText.ToColorRef());
+		::SetTextColor(item.hDC, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		::SetBkMode(item.hDC, TRANSPARENT);
 		auto bounds = item.rcItem;
 		const auto label = ReadText(item.hwndItem);
@@ -430,7 +437,7 @@ private:
 		const auto previous = selectedName;
 		std::vector<std::wstring> names;
 		names.reserve(source.configurations.size());
-		for (const auto& config : source.configurations) names.push_back(config.name);
+		std::ranges::transform(source.configurations, std::back_inserter(names), &launch::LaunchConfiguration::Name);
 		const bool sameFolder = folder == source.workspaceFolder;
 		const auto found = std::find(names.begin(), names.end(), selectedName);
 		const auto index = sameFolder && found != names.end() ? static_cast<int>(found - names.begin()) : 0;
@@ -466,7 +473,7 @@ private:
 			return false;
 		}
 		const auto choice = std::find_if(source.configurations.begin(), source.configurations.end(),
-			[&](const auto& config) { return config.name == selectedName; });
+			[&](const auto& config) { return config.Name() == selectedName; });
 		if (choice == source.configurations.end()) {
 			Render();
 			return false;
@@ -570,9 +577,10 @@ private:
 		if (!std::equal(next.variables.begin(), next.variables.end(), displayed.variables.begin(), displayed.variables.end(),
 			[](const auto& a, const auto& b) { return a.name == b.name && a.value == b.value && a.scope == b.scope; })) {
 			rows.clear();
-			for (const auto& variable : next.variables) {
-				rows.push_back(variable.scope + L"   " + variable.name + L" = " + variable.value);
-			}
+			rows.reserve(next.variables.size());
+			std::ranges::transform(next.variables, std::back_inserter(rows), [](const auto& variable) {
+				return variable.scope + L"   " + variable.name + L" = " + variable.value;
+			});
 			SetItems(controls[Variables], rows, -1, false);
 		}
 	}
@@ -594,7 +602,7 @@ private:
 		if (!switched && next.transcript == displayed.transcript) return;
 
 		DWORD begin = 0, end = 0;
-		::SendMessageW(output, EM_GETSEL, reinterpret_cast<WPARAM>(&begin), reinterpret_cast<LPARAM>(&end));
+		::SendMessageW(output, EM_GETSEL, cxx::WindowMessage::ToWord(&begin), cxx::WindowMessage::ToLong(&end));
 		const auto first = ::SendMessageW(output, EM_GETFIRSTVISIBLELINE, 0, 0);
 		SCROLLINFO scroll{ sizeof(scroll), SIF_POS | SIF_PAGE | SIF_RANGE };
 		const bool bottom = switched || (begin == end && (!::GetScrollInfo(output, SB_VERT, &scroll)
@@ -605,7 +613,7 @@ private:
 		if (append) {
 			const auto oldLength = ::GetWindowTextLengthW(output);
 			::SendMessageW(output, EM_SETSEL, oldLength, oldLength);
-			::SendMessageW(output, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(update.c_str()));
+			::SendMessageW(output, EM_REPLACESEL, FALSE, cxx::WindowMessage::ToLong(update.c_str()));
 			if (::GetWindowTextLengthW(output) != oldLength + static_cast<int>(update.size())) {
 				::SetWindowTextW(output, EditLines(next.transcript).c_str());
 			}
@@ -685,7 +693,7 @@ private:
 		}
 	}
 
-	bool InputKey(WPARAM key)
+	bool InputKey(cxx::WindowMessage::Word key)
 	{
 		if (key != VK_RETURN && key != VK_UP && key != VK_DOWN) return false;
 		if (!IsCurrent() || displayed.state != State::Paused) {
@@ -758,7 +766,7 @@ private:
 		}
 	}
 
-	static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 	{
 		auto* self = reinterpret_cast<Impl*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 		if (msg == WM_NCCREATE) {
@@ -767,7 +775,7 @@ private:
 			::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 		}
 		if (!self) return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> LRESULT {
 			switch (msg) {
 			case WM_NCDESTROY:
 				::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -804,10 +812,10 @@ private:
 					if (self->IsConsole()) {
 						const auto dc = reinterpret_cast<HDC>(wParam);
 						const auto brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
-						const auto previous = ::SetDCBrushColor(dc, self->palette.inputBackground.ToColorRef());
+						const auto previous = ::SetDCBrushColor(dc, self->palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 						::FillRect(dc, &self->expressionFrame, brush);
 						const bool focused = ::GetFocus() == self->controls[Expression];
-						::SetDCBrushColor(dc, (focused ? self->palette.accent : self->palette.inputBorder).ToColorRef());
+						::SetDCBrushColor(dc, (focused ? self->palette.Color(theme::ColorRole::Accent) : self->palette.Color(theme::ColorRole::InputBorder)).ToColorRef());
 						::FrameRect(dc, &self->expressionFrame, brush);
 						::SetDCBrushColor(dc, previous);
 					}
@@ -821,10 +829,10 @@ private:
 			case WM_CTLCOLORSTATIC:
 				if (self->background) {
 					const auto dc = reinterpret_cast<HDC>(wParam);
-					::SetTextColor(dc, self->palette.primaryText.ToColorRef());
-					if (self->IsConsole() && reinterpret_cast<HWND>(lParam) == self->controls[Expression]) {
-						::SetBkColor(dc, self->palette.inputBackground.ToColorRef());
-						::SetDCBrushColor(dc, self->palette.inputBackground.ToColorRef());
+					::SetTextColor(dc, self->palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+					if (self->IsConsole() && cxx::WindowMessage::Sender(lParam) == self->controls[Expression]) {
+						::SetBkColor(dc, self->palette.Color(theme::ColorRole::InputBackground).ToColorRef());
+						::SetDCBrushColor(dc, self->palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 						return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 					}
 					::SetBkColor(dc, self->Background());
@@ -832,12 +840,12 @@ private:
 				}
 				break;
 			}
-		} catch (...) {
+			return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+		}, [&]() -> LRESULT {
 			// A workbench callback must not unwind through USER32.
 			if (self->controls[Status]) ::SetWindowTextW(self->controls[Status], LS(STR_WORKBENCH_DEBUG_REJECTED));
 			return 0;
-		}
-		return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+		});
 	}
 };
 
@@ -848,7 +856,7 @@ DebugWorkbenchTool::DebugWorkbenchTool(runtime::LocalDebugService& service, Debu
 
 DebugWorkbenchTool::~DebugWorkbenchTool() { Close(); }
 
-bool DebugWorkbenchTool::Create(HWND parent)
+bool DebugWorkbenchTool::Create(cxx::WindowMessage::Handle parent)
 {
 	auto& view = *m_impl;
 	if (!::IsWindow(parent) || view.closed || view.window) return false;
@@ -934,13 +942,11 @@ bool DebugWorkbenchTool::PreTranslateMessage(MSG& message)
 		view.VisitSelection(id, false);
 		return true;
 	}
-	for (const auto id : { Start, Continue, Stop, Restart, ToggleBreakpoint,
-		VariablesHeading, StackHeading, BreakpointsHeading }) {
-		if (message.hwnd != view.controls[id]) continue;
-		::SendMessageW(message.hwnd, BM_CLICK, 0, 0);
-		return true;
-	}
-	return false;
+	constexpr Control buttons[] = { Start, Continue, Stop, Restart, ToggleBreakpoint,
+		VariablesHeading, StackHeading, BreakpointsHeading };
+	if (!std::ranges::any_of(buttons, [&](Control id) { return message.hwnd == view.controls[id]; })) return false;
+	::SendMessageW(message.hwnd, BM_CLICK, 0, 0);
+	return true;
 }
 
 void DebugWorkbenchTool::Close()
@@ -1002,9 +1008,9 @@ bool DebugWorkbenchTool::StartSelected() { return m_impl->Launch(); }
 
 bool DebugWorkbenchTool::ToggleBreakpointAtCursor() { return m_impl->Toggle(); }
 
-HWND DebugWorkbenchTool::GetHwnd() const noexcept { return m_impl->window; }
+cxx::WindowMessage::Handle DebugWorkbenchTool::GetHwnd() const noexcept { return m_impl->window; }
 
-HWND DebugWorkbenchTool::GetViewHwnd(std::string_view viewId) const noexcept
+cxx::WindowMessage::Handle DebugWorkbenchTool::GetViewHwnd(std::string_view viewId) const noexcept
 {
 	namespace ids = workbench::layout::ids::view;
 	if (m_impl->IsConsole()) return viewId == ids::DebugConsole ? m_impl->window : nullptr;
@@ -1014,7 +1020,7 @@ HWND DebugWorkbenchTool::GetViewHwnd(std::string_view viewId) const noexcept
 	return nullptr;
 }
 
-bool DebugWorkbenchTool::OwnsFocus(HWND focus) const noexcept
+bool DebugWorkbenchTool::OwnsFocus(cxx::WindowMessage::Handle focus) const noexcept
 {
 	return focus && m_impl->window && (m_impl->window == focus || ::IsChild(m_impl->window, focus));
 }

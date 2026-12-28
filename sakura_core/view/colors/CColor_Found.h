@@ -26,9 +26,9 @@ public:
 	void OnStartScanLogic() override;
 
 private:
-	CLayoutInt		m_nSelectLine;
-	CLogicInt		m_nSelectStart;
-	CLogicInt		m_nSelectEnd;
+	CLayoutInt		m_nSelectLine{ -1 };
+	CLogicInt		m_nSelectStart{ -1 };
+	CLogicInt		m_nSelectEnd{ -1 };
 };
 
 class CColor_Found final : public CColorStrategy{
@@ -45,9 +45,9 @@ public:
 	void OnStartScanLogic() override;
 
 private:
-	int				m_nSearchResult;
-	CLogicInt		m_nSearchStart;
-	CLogicInt		m_nSearchEnd;
+	int				m_nSearchResult = 1;
+	CLogicInt		m_nSearchStart{ -1 };
+	CLogicInt		m_nSearchEnd{ -1 };
 	EColorIndexType highlightColors[ COLORIDX_SEARCHTAIL - COLORIDX_SEARCH + 1 ]; ///< チェックが付いている検索文字列色の配列。
 	unsigned validColorNum; ///< highlightColorsの何番目の要素までが有効か。
 };

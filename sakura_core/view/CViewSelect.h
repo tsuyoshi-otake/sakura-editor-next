@@ -21,7 +21,7 @@ public:
 	const CEditView* GetEditView() const{ return m_pcEditView; }
 
 public:
-	CViewSelect(CEditView* pcEditView);
+	explicit CViewSelect(CEditView* pcEditView);
 	void CopySelectStatus(CViewSelect* pSelect) const;
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -189,7 +189,7 @@ public:
 		return ret;
 	}
 	//! 選択情報データの作成	2005.07.09 genta
-	void PrintSelectionInfoMsg() const;
+	void PrintSelectionInfoMsg();
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         状態取得                            //
@@ -246,10 +246,14 @@ private:
 	editor::selection::SelectionSession m_selectionSession;
 
 public:
-
-	bool	m_bDrawSelectArea;		// 選択範囲を描画したか	// 02/12/13 ai
+	bool HasDrawnSelection() const noexcept { return m_bDrawSelectArea; }
+	void ResetSelectionPainting() noexcept { m_bDrawSelectArea = false; }
+	[[nodiscard]] CMyPoint LastMousePosition() const noexcept { return m_ptMouseRollPosOld; }
+	void RememberMousePosition(CMyPoint point) noexcept { m_ptMouseRollPosOld = point; }
+	[[nodiscard]] bool IsNearPreviousClick(CMyPoint point, int toleranceX, int toleranceY) const noexcept;
 
 private:
+	bool	m_bDrawSelectArea = false;		// 選択範囲を描画したか	// 02/12/13 ai
 	bool	m_bSelectAreaChanging;	// 選択範囲変更中
 	int		m_nLastSelectedByteLen;	// 前回選択時の選択バイト数
 
@@ -260,7 +264,6 @@ private:
 	CLayoutRange m_sSelect;    //範囲選択
 	CLayoutRange m_sSelectOld; //範囲選択Old。描画差分は CViewSelect だけが所有する。
 
-public:
 	CMyPoint	m_ptMouseRollPosOld;	// マウス範囲選択前回位置(XY座標)
 };
 

@@ -5,6 +5,7 @@ import binascii
 import ctypes
 import errno
 import hashlib
+import fnmatch
 import hmac
 import json
 import os
@@ -812,7 +813,7 @@ class WorkspaceScan:
         except FileNotFoundError:
             return None
 
-    def walk(self, visit, directory="", *, search=False, depth=0):
+    def walk(self, visit, directory="", *, search=False, depth=0, scope=None):
         if depth > 64:
             raise Failure("too_large", "Directory nesting limit exceeded")
         expected = self.workspace.absolute(directory)
@@ -846,7 +847,10 @@ class WorkspaceScan:
                     try:
                         info = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
                         if stat.S_ISDIR(info.st_mode):
-                            self.walk(visit, path, search=search, depth=depth + 1)
+                            if scope is None or scope.descend(item.name):
+                                self.walk(visit, path, search=search, depth=depth + 1, scope=scope)
+                        elif scope is not None and not scope.include(item.name):
+                            continue
                         elif search and (not stat.S_ISREG(info.st_mode) or
                                          info.st_nlink != 1 or info.st_size > 2 << 20):
                             self.skipped += 1
@@ -929,6 +933,73 @@ class WordCandidates:
             if end < len(line) and word_join(line, end):
                 continue
             yield start, end
+
+
+class NativeSearchCandidates:
+    """Bounded metadata only. Windows owns expression syntax, ranges and substitution."""
+
+    def __init__(self, workspace, params):
+        require(set(params) == {"mode", "folder", "recursive", "include", "exclude",
+                                "excludeFolders", "encoding"})
+        self.folder = checked_path(params["folder"], allow_root=True)
+        require(".git" not in self.folder.split("/"))
+        self.recursive = params["recursive"]
+        require(type(self.recursive) is bool)
+        self.encoding = params["encoding"]
+        require(self.encoding in ("auto", "utf8", "utf16le", "utf16be", "cp932"))
+        self.includes = self.masks(params["include"])
+        self.excludes = self.masks(params["exclude"])
+        self.excluded_directories = self.masks(params["excludeFolders"])
+        self.scan = WorkspaceScan(workspace)
+        self.room = MAX_FRAME - 1024
+        self.files = []
+
+    @staticmethod
+    def masks(items):
+        require(isinstance(items, str))
+        items = items.split("\n") if items else []
+        require(len(items) <= 32)
+        for mask in items:
+            require(isinstance(mask, str) and 0 < utf16_length(mask) <= 255
+                    and not any(c in mask for c in "\0\r\n/\\"))
+        # Grep treats [ literally. Only * and ? have special meanings here.
+        return tuple(mask.replace("[", "[[]") for mask in items)
+
+    def descend(self, name):
+        return self.recursive and not any(fnmatch.fnmatchcase(name, mask) for mask in self.excluded_directories)
+
+    def include(self, name):
+        return ((not self.includes or any(fnmatch.fnmatchcase(name, mask) for mask in self.includes))
+                and not any(fnmatch.fnmatchcase(name, mask) for mask in self.excludes))
+
+    def inspect(self, parent, path, info):
+        data, version = self.scan.contents(parent, path, info, 2 << 20)
+        kind = ("utf16le" if data.startswith(b"\xff\xfe") else
+                "utf16be" if data.startswith(b"\xfe\xff") else "utf8")
+        if self.encoding == "cp932":
+            # Only Windows can decide whether a candidate round-trips through
+            # its CP932 tables. Do not reinterpret BOM-marked Unicode as CP932.
+            allowed = kind == "utf8" and not data.startswith(b"\xef\xbb\xbf") and b"\0" not in data
+        else:
+            allowed = self.encoding in ("auto", kind) and search_text(data) is not None
+        if not allowed:
+            self.scan.skipped += 1
+            return
+        candidate = {"path": path, "version": version, "size": len(data)}
+        self.room -= len(encode(candidate))
+        if self.room < 0:
+            raise Failure("too_large", "Search candidate frame limit exceeded")
+        self.files.append(candidate)
+
+    def run(self):
+        truncated = False
+        try:
+            self.scan.walk(self.inspect, self.folder, search=True, scope=self)
+        except Failure as exc:
+            if exc.code != "too_large":
+                raise
+            truncated = True
+        return {"files": self.files, "truncated": truncated, "skipped": self.scan.skipped}
 
 
 class SearchResults:
@@ -1647,6 +1718,8 @@ class DevelopmentService:
         self.workspace = None
 
     def search(self, params):
+        if params.get("mode") == "nativeCandidates":
+            return NativeSearchCandidates(self.workspace, params).run()
         return SearchResults(self.workspace, params).run()
 
     def git_authorize(self, params):

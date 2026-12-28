@@ -37,7 +37,7 @@ CTextInputStream::CTextInputStream(const WCHAR* pszPath)
 
 		//UTF-8じゃなければ、ファイルポインタを元に戻す
 		if(!m_bIsUtf8){
-			fseek(GetFp(),0,SEEK_SET);
+			SeekSet(0);
 		}
 	}
 }
@@ -117,8 +117,8 @@ std::wstring CTextInputStream::ReadLineW()
 
 CTextOutputStream::CTextOutputStream(const WCHAR* pszPath, ECodeType eCodeType, bool bExceptionMode, bool bBom)
 : COutputStream(pszPath,L"wb",bExceptionMode)
+, m_pcCodeBase(CCodeFactory::CreateCodeBase(eCodeType,0))
 {
-	m_pcCodeBase = CCodeFactory::CreateCodeBase(eCodeType,0);
 	if(Good() && bBom){
 		//BOM付加
 		CMemory cmemBom;
@@ -129,10 +129,7 @@ CTextOutputStream::CTextOutputStream(const WCHAR* pszPath, ECodeType eCodeType, 
 	}
 }
 
-CTextOutputStream::~CTextOutputStream()
-{
-	delete m_pcCodeBase;
-}
+CTextOutputStream::~CTextOutputStream() = default;
 
 void CTextOutputStream::WriteString(
 	const wchar_t*	szData,	//!< 書き込む文字列

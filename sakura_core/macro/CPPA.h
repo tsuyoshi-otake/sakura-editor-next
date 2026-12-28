@@ -117,53 +117,52 @@ private:
 	typedef void (WINAPI *PPA_SetFinishProc)(void* p);	//	2003.06.01 Moca
 	#endif // PPADLL_VER >= 123
 
-	PPA_Execute    m_fnExecute;
-	PPA_SetSource  m_fnSetSource;
-	PPA_SetDeclare m_fnSetDeclare;
-	PPA_SetDefProc m_fnSetDefProc;
-	PPA_SetDefine  m_fnSetDefine;
-	PPA_AddIntVar  m_fnAddIntVar;
-	PPA_AddStrVar  m_fnAddStrVar;
-	PPA_SetIntFunc m_fnSetIntFunc;
-	PPA_SetStrFunc m_fnSetStrFunc;
-	PPA_SetProc    m_fnSetProc;
-	PPA_SetErrProc m_fnSetErrProc;
-	PPA_Abort      m_fnAbort;
-	PPA_GetVersion m_fnGetVersion;
-	PPA_DeleteVar  m_fnDeleteVar;
-	PPA_GetArgInt  m_fnGetArgInt;
-	PPA_GetArgStr  m_fnGetArgStr;
-	PPA_GetArgBStr m_fnGetArgBStr;
-	PPA_SetStrObj  m_fnSetStrObj;
-	PPA_SetIntObj  m_fnSetIntObj;
-	PPA_AddIntObj  m_fnAddIntObj;
-	PPA_AddStrObj  m_fnAddStrObj;
-	PPA_GetIntVar  m_fnGetIntVar;
-	PPA_GetStrVar  m_fnGetStrVar;
-	PPA_GetBStrVar m_fnGetBStrVar;
-	PPA_SetIntVar  m_fnSetIntVar;
-	PPA_SetStrVar  m_fnSetStrVar;
+	PPA_Execute    m_fnExecute = nullptr;
+	PPA_SetSource  m_fnSetSource = nullptr;
+	PPA_SetDeclare m_fnSetDeclare = nullptr;	// DLL の必須エクスポート。宣言の登録には SetDefProc を使う。
+	PPA_SetDefProc m_fnSetDefProc = nullptr;
+	PPA_SetDefine  m_fnSetDefine = nullptr;
+	PPA_AddIntVar  m_fnAddIntVar = nullptr;
+	PPA_AddStrVar  m_fnAddStrVar = nullptr;
+	PPA_SetIntFunc m_fnSetIntFunc = nullptr;
+	PPA_SetStrFunc m_fnSetStrFunc = nullptr;
+	PPA_SetProc    m_fnSetProc = nullptr;
+	PPA_SetErrProc m_fnSetErrProc = nullptr;
+	PPA_Abort      m_fnAbort = nullptr;
+	PPA_GetVersion m_fnGetVersion = nullptr;
+	PPA_DeleteVar  m_fnDeleteVar = nullptr;
+	PPA_GetArgInt  m_fnGetArgInt = nullptr;
+	PPA_GetArgStr  m_fnGetArgStr = nullptr;
+	PPA_GetArgBStr m_fnGetArgBStr = nullptr;
+	PPA_SetStrObj  m_fnSetStrObj = nullptr;
+	PPA_SetIntObj  m_fnSetIntObj = nullptr;
+	PPA_AddIntObj  m_fnAddIntObj = nullptr;
+	PPA_AddStrObj  m_fnAddStrObj = nullptr;
+	PPA_GetIntVar  m_fnGetIntVar = nullptr;
+	PPA_GetStrVar  m_fnGetStrVar = nullptr;
+	PPA_GetBStrVar m_fnGetBStrVar = nullptr;
+	PPA_SetIntVar  m_fnSetIntVar = nullptr;
+	PPA_SetStrVar  m_fnSetStrVar = nullptr;
 
 #if PPADLL_VER >= 120
-	PPA_AddRealVar  m_fnAddRealVar;
-	PPA_SetRealObj  m_fnSetRealObj;
-	PPA_AddRealObj  m_fnAddRealObj;
-	PPA_GetRealVar  m_fnGetRealVar;
-	PPA_SetRealVar  m_fnSetRealVar;
-	PPA_SetRealFunc m_fnSetRealFunc;
-	PPA_GetArgReal  m_fnGetArgReal;
+	PPA_AddRealVar  m_fnAddRealVar = nullptr;
+	PPA_SetRealObj  m_fnSetRealObj = nullptr;
+	PPA_AddRealObj  m_fnAddRealObj = nullptr;
+	PPA_GetRealVar  m_fnGetRealVar = nullptr;
+	PPA_SetRealVar  m_fnSetRealVar = nullptr;
+	PPA_SetRealFunc m_fnSetRealFunc = nullptr;
+	PPA_GetArgReal  m_fnGetArgReal = nullptr;
 #endif
 
 #if PPADLL_VER >= 123
-	PPA_IsRunning m_fnIsRunning;
-	PPA_SetFinishProc m_fnSetFinishProc;	//	2003.06.01 Moca
+	PPA_IsRunning m_fnIsRunning = nullptr;
+	PPA_SetFinishProc m_fnSetFinishProc = nullptr;	//	2003.06.01 Moca
 #endif
 
 public:
 	bool	Execute(CEditView* pcEditView, int flags) const;
 
 	void SetSource(const char* ss) const { m_fnSetSource(ss); }
-	void SetDeclare(const char* ss) const { m_fnSetDeclare(ss); }
 	void SetDefProc(const char* ss) const { m_fnSetDefProc(ss); }
 	void SetDefine(const char* ss) const { m_fnSetDefine(ss); }
 
@@ -174,10 +173,6 @@ public:
 		{ m_fnAddStrVar(lpszDef, lpszVal, nCnst); }
 #endif
 
-	template <class T> void SetIntFunc(T proc) const { m_fnSetIntFunc((void*)proc); }
-	template <class T> void SetStrFunc(T proc) const { m_fnSetStrFunc((void*)proc); }
-	template <class T> void SetProc(T proc) const { m_fnSetProc((void*)proc); }
-	template <class T> void SetErrProc(T proc) const { m_fnSetErrProc((void*)proc); }
 
 #if 0
 	void Abort()
@@ -194,7 +189,6 @@ public:
 		{ return m_fnGetArgBStr(index); }
 #endif
 
-	template <class T> void SetStrObj(T proc) const { m_fnSetStrObj((void*)proc); }
 
 #if 0
 	void SetIntObj(void* proc)
@@ -241,7 +235,6 @@ public:
 		{ return (BOOL)m_fnIsRunning(); }
 #endif
 
-	template <class T> void SetFinishProc(T proc) const { m_fnSetFinishProc((void*)proc); }
 #endif
 
 private:
@@ -252,33 +245,71 @@ private:
 	static void __stdcall stdIntFunc( const char* FuncName, const int Index,
 		const char* Argument[], const int ArgSize, int* Err_CD, int* ResultValue); // 2002.02.24 Moca
 	static void __stdcall stdStrFunc( const char* FuncName, const int Index, const char* Argument[], const int ArgSize, int* Err_CD, char** ResultValue);
-	static bool CallHandleFunction( const int Index, const char* Arg[], int ArgSize, VARIANT* Result ); // 2002.02.24 Moca
 
 	static void __stdcall stdError( int Err_CD, const char* Err_Mes );	//	2003.06.01 Moca
 	static void __stdcall stdFinishProc();	//	2003.06.01 Moca
 
 	//	メンバ変数
-	char		m_szMsg[80];		//!< CPPAからのメッセージを保持する
+	char		m_szMsg[80]{};		//!< CPPAからのメッセージを保持する
 
 public:
 	//	2007.07.26 genta : PPAのネストを許容するために，別データ構造とする．
 	
 	struct PpaExecInfo final : public env::ShareDataClient {
-		CNativeA		m_cMemRet = "";			//!< コールバックからDLLに渡す文字列を保持
-		CEditView*		m_pcEditView = nullptr;	//	2003.06.01 Moca
+		explicit PpaExecInfo(CEditView& view, int flags = 0) : m_view(view), m_commandflags(flags) {}
+		bool HasError() const noexcept { return m_bError; }
+
+	private:
+		friend class CPPA;
+		CEditView& m_view;
+		CNativeA		m_cMemRet{ "" };			//!< コールバックからDLLに渡す文字列を保持
 		bool			m_bError = false;		//!< エラーが2回表示されるのを防ぐ	2003.06.01 Moca
-		CNativeA		m_cMemDebug = "";		//!< デバッグ用変数UserErrorMes 2003.06.01 Moca
+		CNativeA		m_cMemDebug{ "" };		//!< デバッグ用変数UserErrorMes 2003.06.01 Moca
 		/** オプションフラグ
 		
 			CEditView::HandleCommand()にコマンドと一緒に渡すことで
 			コマンドの素性を教える．
 		*/
-		int				m_commandflags = 0;
+		const int m_commandflags;
 	};
 
 private:
 	//	2007.07.26 genta : 現在実行中のインスタンス
 	static PpaExecInfo* m_CurInstance;
+	static bool CallHandleFunction(PpaExecInfo& info, EFunctionCode command,
+		std::span<LPCSTR> arguments, VARIANT& result);
+
+	// DLL のコールバック境界で実行元と引数の長さを検査する。
+	template<class Callback, class... Outputs>
+	static void DispatchCallback(int index, LPCSTR* args, int count, int* error, Callback callback, Outputs... outputs)
+	{
+		if (!error) return;
+		if (!m_CurInstance || count < 0 || (count > 0 && !args)) {
+			*error = index + 1;
+			return;
+		}
+		*error = callback(*m_CurInstance, static_cast<EFunctionCode>(index),
+			std::span<LPCSTR>(args, static_cast<size_t>(count)), outputs...);
+	}
+
+	class ActiveExecution final {
+	public:
+		explicit ActiveExecution(PpaExecInfo& info)
+			: previous(m_CurInstance), wasRunning(m_bIsRunning)
+		{
+			m_CurInstance = &info;
+			m_bIsRunning = true;
+		}
+		ActiveExecution(const ActiveExecution&) = delete;
+		ActiveExecution& operator=(const ActiveExecution&) = delete;
+		~ActiveExecution() {
+			m_CurInstance = previous;
+			m_bIsRunning = wasRunning;
+		}
+	private:
+		PpaExecInfo* const previous;
+		const bool wasRunning;
+	};
 	//PPAの多重起動禁止 2008.10.22 syat
 	static bool				m_bIsRunning;	//!< PPAが同時実行されるのを防ぐ
 

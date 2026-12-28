@@ -29,7 +29,7 @@ public:
 
 private:
 	std::map<std::wstring, std::wstring>* SelectCookieType(LPCWSTR scope) const;
-	bool ValidateCookieName(LPCWSTR cookieName) const;
+	static bool ValidateCookieName(LPCWSTR cookieName);
 
 	std::map<std::wstring, std::wstring> m_cookieWindow;
 	std::map<std::wstring, std::wstring> m_cookieDocument;

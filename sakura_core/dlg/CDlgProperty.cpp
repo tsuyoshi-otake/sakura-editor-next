@@ -16,6 +16,7 @@
 */
 #include "StdAfx.h"
 #include "dlg/CDlgProperty.h"
+#include <array>
 #include "doc/CEditDoc.h"
 #include "func/Funccode.h"		// Stonee, 2001/03/12
 #include "_main/global.h"		// Moca, 2002/05/26
@@ -42,9 +43,9 @@ const DWORD p_helpids[] = {	//12600
 };	//@@@ 2002.01.07 add end MIK
 
 /* モーダルダイアログの表示 */
-int CDlgProperty::DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam )
+int CDlgProperty::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_PROPERTY_FILE, lParam );
+	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_PROPERTY_FILE );
 }
 
 BOOL CDlgProperty::OnBnClicked( int wID )
@@ -75,7 +76,6 @@ BOOL CDlgProperty::OnBnClicked( int wID )
 */
 void CDlgProperty::SetData( void )
 {
-	CEditDoc*		pCEditDoc = (CEditDoc*)m_lParam;
 	CNativeW		cmemProp;
 	WCHAR			szWork[500];
 
@@ -84,53 +84,53 @@ void CDlgProperty::SetData( void )
 
 	//	Aug. 16, 2000 genta	全角化
 	cmemProp.AppendString( LS(STR_DLGFLPROP_FILENAME) );
-	cmemProp.AppendString( pCEditDoc->m_cDocFile.GetFilePath() );
+	cmemProp.AppendString( m_document.m_cDocFile.GetFilePath() );
 	cmemProp.AppendString( L"\r\n" );
 
 	cmemProp.AppendString( LS(STR_DLGFLPROP_FILETYPE) );
-	cmemProp.AppendString( pCEditDoc->m_cDocType.GetDocumentAttribute().m_szTypeName );
+	cmemProp.AppendString( m_document.m_cDocType.GetDocumentAttribute().Name() );
 	cmemProp.AppendString( L"\r\n" );
 
 	cmemProp.AppendString( LS(STR_DLGFLPROP_ENCODING) );
 	{
 		WCHAR szCpName[100];
-		CCodePage::GetNameNormal(szCpName, pCEditDoc->GetDocumentEncoding());
+		CCodePage::GetNameNormal(szCpName, m_document.GetDocumentEncoding());
 		cmemProp.AppendString( szCpName );
 	}
 	//	From Here  2008/4/27 Uchi
-	if (pCEditDoc->GetDocumentBomExist()) {
+	if (m_document.GetDocumentBomExist()) {
 		cmemProp.AppendString( LS(STR_DLGFLPROP_WITH_BOM) );
 	}
 	//	To Here  2008/4/27 Uchi
 	cmemProp.AppendString( L"\r\n" );
 
-	auto_sprintf( szWork, LS(STR_DLGFLPROP_LINE_COUNT), int(pCEditDoc->m_cDocLineMgr.GetLineCount()) );
+	auto_sprintf( szWork, LS(STR_DLGFLPROP_LINE_COUNT), int(m_document.m_cDocLineMgr.GetLineCount()) );
 	cmemProp.AppendString( szWork );
 
-	auto_sprintf( szWork, LS(STR_DLGFLPROP_LAYOUT_LINE), int(pCEditDoc->m_cLayoutMgr.GetLineCount()) );
+	auto_sprintf( szWork, LS(STR_DLGFLPROP_LAYOUT_LINE), int(m_document.m_cLayoutMgr.GetLineCount()) );
 	cmemProp.AppendString( szWork );
 
 	if( CAppMode::getInstance()->IsViewMode() ){
 		cmemProp.AppendString( LS(STR_DLGFLPROP_VIEW_MODE) );	// 2009.04.11 ryoji 「上書き禁止モード」→「ビューモード」
 	}
-	if( pCEditDoc->m_cDocEditor.IsModified() ){
+	if( m_document.m_cDocEditor.IsModified() ){
 		cmemProp.AppendString( LS(STR_DLGFLPROP_MODIFIED) );
 	}else{
 		cmemProp.AppendString( LS(STR_DLGFLPROP_NOT_MODIFIED) );
 	}
 
-	auto_sprintf( szWork, LS(STR_DLGFLPROP_CMD_COUNT), pCEditDoc->m_nCommandExecNum );
+	auto_sprintf( szWork, LS(STR_DLGFLPROP_CMD_COUNT), m_document.m_nCommandExecNum );
 	cmemProp.AppendString( szWork );
 
-	auto_sprintf( szWork, LS(STR_DLGFLPROP_FILE_INFO), int(pCEditDoc->m_cDocLineMgr.GetLineCount()) );
+	auto_sprintf( szWork, LS(STR_DLGFLPROP_FILE_INFO), int(m_document.m_cDocLineMgr.GetLineCount()) );
 	cmemProp.AppendString( szWork );
 
-	if( INVALID_HANDLE_VALUE != ( nFind = ::FindFirstFile( pCEditDoc->m_cDocFile.GetFilePath(), &wfd ) ) ){
-		if( pCEditDoc->m_cDocFile.IsFileLocking() ){
-			if( m_pShareData->m_Common.m_sFile.m_nFileShareMode == SHAREMODE_DENY_WRITE ){
+	if( INVALID_HANDLE_VALUE != ( nFind = ::FindFirstFile( m_document.m_cDocFile.GetFilePath(), &wfd ) ) ){
+		if( m_document.m_cDocFile.IsFileLocking() ){
+			if( m_pShareData->CommonSettings().m_sFile.m_nFileShareMode == SHAREMODE_DENY_WRITE ){
 				wcsncpy_s( szWork, LS(STR_DLGFLPROP_W_LOCK), _TRUNCATE );
 			}
-			else if( m_pShareData->m_Common.m_sFile.m_nFileShareMode == SHAREMODE_DENY_READWRITE ){
+			else if( m_pShareData->CommonSettings().m_sFile.m_nFileShareMode == SHAREMODE_DENY_READWRITE ){
 				wcsncpy_s( szWork, LS(STR_DLGFLPROP_RW_LOCK), _TRUNCATE );
 			}
 			else{
@@ -143,7 +143,7 @@ void CDlgProperty::SetData( void )
 			cmemProp.AppendString( szWork );
 		}
 
-		auto_sprintf( szWork, LS(STR_DLGFLPROP_ATTRIBUTES), pCEditDoc->m_cDocLineMgr.GetLineCount() );
+		auto_sprintf( szWork, LS(STR_DLGFLPROP_ATTRIBUTES), m_document.m_cDocLineMgr.GetLineCount() );
 		cmemProp.AppendString( szWork );
 		if( wfd.dwFileAttributes & FILE_ATTRIBUTE_ARCHIVE ){
 			cmemProp.AppendString( LS(STR_DLGFLPROP_AT_ARCHIVE) );
@@ -174,44 +174,18 @@ void CDlgProperty::SetData( void )
 		}
 		cmemProp.AppendString( L"\r\n" );
 
-		cmemProp.AppendString( LS(STR_DLGFLPROP_CREATE_DT) );
-		CFileTime ctimeCreation = wfd.ftCreationTime;
-		auto_sprintf( szWork, LS(STR_DLGFLPROP_YMDHMS),
-			ctimeCreation->wYear,
-			ctimeCreation->wMonth,
-			ctimeCreation->wDay,
-			ctimeCreation->wHour,
-			ctimeCreation->wMinute,
-			ctimeCreation->wSecond
-		);
-		cmemProp.AppendString( szWork );
-		cmemProp.AppendString( L"\r\n" );
-
-		cmemProp.AppendString( LS(STR_DLGFLPROP_UPDATE_DT) );
-		CFileTime ctimeLastWrite = wfd.ftLastWriteTime;
-		auto_sprintf( szWork, LS(STR_DLGFLPROP_YMDHMS),
-			ctimeLastWrite->wYear,
-			ctimeLastWrite->wMonth,
-			ctimeLastWrite->wDay,
-			ctimeLastWrite->wHour,
-			ctimeLastWrite->wMinute,
-			ctimeLastWrite->wSecond
-		);
-		cmemProp.AppendString( szWork );
-		cmemProp.AppendString( L"\r\n" );
-
-		cmemProp.AppendString( LS(STR_DLGFLPROP_ACCESS_DT) );
-		CFileTime ctimeLastAccess = wfd.ftLastAccessTime;
-		auto_sprintf( szWork, LS(STR_DLGFLPROP_YMDHMS),
-			ctimeLastAccess->wYear,
-			ctimeLastAccess->wMonth,
-			ctimeLastAccess->wDay,
-			ctimeLastAccess->wHour,
-			ctimeLastAccess->wMinute,
-			ctimeLastAccess->wSecond
-		);
-		cmemProp.AppendString( szWork );
-		cmemProp.AppendString( L"\r\n" );
+		const auto appendTimestamp = [&](UINT label, const FILETIME& timestamp) {
+			const auto localTime = CFileTime(timestamp).GetSYSTEMTIME();
+			cmemProp.AppendString(LS(label));
+			auto_sprintf(szWork, LS(STR_DLGFLPROP_YMDHMS),
+				localTime.wYear, localTime.wMonth, localTime.wDay,
+				localTime.wHour, localTime.wMinute, localTime.wSecond);
+			cmemProp.AppendString(szWork);
+			cmemProp.AppendString(L"\r\n");
+		};
+		appendTimestamp(STR_DLGFLPROP_CREATE_DT, wfd.ftCreationTime);
+		appendTimestamp(STR_DLGFLPROP_UPDATE_DT, wfd.ftLastWriteTime);
+		appendTimestamp(STR_DLGFLPROP_ACCESS_DT, wfd.ftLastAccessTime);
 
 		auto_sprintf( szWork, LS(STR_DLGFLPROP_DOS_NAME), wfd.cAlternateFileName );
 		cmemProp.AppendString( szWork );
@@ -223,39 +197,15 @@ void CDlgProperty::SetData( void )
 	}
 
 #ifdef _DEBUG/////////////////////////////////////////////////////
-	HGLOBAL					hgData;
-	char*					pBuf;
-	int						nBufLen;
-	CNativeW				ctext;
-	/* メモリ確保 & ファイル読み込み */
-	hgData = nullptr;
-	CBinaryInputStream in(pCEditDoc->m_cDocFile.GetFilePath());
-	if(!in){
-		goto end_of_CodeTest;
-	}
-	nBufLen = in.GetLength();
-	if( nBufLen > CheckKanjiCode_MAXREADLENGTH ){
-		nBufLen = CheckKanjiCode_MAXREADLENGTH;
-	}
-	hgData = ::GlobalAlloc( GHND, nBufLen + 1 );
-	if( nullptr == hgData ){
+	// 文字コード診断は実際に読み取った先頭部分だけを対象にする。
+	if (CBinaryInputStream in(m_document.m_cDocFile.GetFilePath()); in) {
+		std::array<char, CheckKanjiCode_MAXREADLENGTH + 1> sample{};
+		const int count = in.Read(sample.data(), sample.size() - 1);
 		in.Close();
-		goto end_of_CodeTest;
+		CNativeW diagnostic;
+		CESI::GetDebugInfo(sample.data(), count, &diagnostic);
+		cmemProp.AppendNativeData(diagnostic);
 	}
-	pBuf = static_cast<char*>(::GlobalLock(hgData));
-	in.Read( pBuf, nBufLen );
-	in.Close();
-
-	//CESIのデバッグ情報
-	CESI::GetDebugInfo(pBuf,nBufLen,&ctext);
-	cmemProp.AppendNativeData(ctext);
-
-	if( nullptr != hgData ){
-		::GlobalUnlock( hgData );
-		::GlobalFree( hgData );
-		hgData = nullptr;
-	}
-end_of_CodeTest:;
 #endif //ifdef _DEBUG/////////////////////////////////////////////////////
 	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PROPERTY, cmemProp.GetStringPtr() );
 

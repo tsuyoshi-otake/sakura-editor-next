@@ -12,7 +12,8 @@
 
 class CLayoutColorHeredocInfo : public CLayoutColorInfo{
 public:
-	std::wstring m_id;
+	explicit CLayoutColorHeredocInfo(const std::wstring& id) : m_id(id) {}
+	const std::wstring m_id;
 	bool IsEqual(const CLayoutColorInfo* p) const override{
 		if( !p ){
 			return false;
@@ -32,16 +33,14 @@ void CColor_Heredoc::SetStrategyColorInfo(const CLayoutColorInfo* colorInfo)
 		if( info == nullptr ){
 			return;
 		}
-		m_pszId = info->m_id.c_str();
-		m_nSize = info->m_id.size();
+		m_id = info->m_id;
+		m_nSize = m_id.size();
 	}
 }
 
-CLayoutColorInfo* CColor_Heredoc::GetStrategyColorInfo() const
+std::unique_ptr<CLayoutColorInfo> CColor_Heredoc::GetStrategyColorInfo() const
 {
-	CLayoutColorHeredocInfo* info = new CLayoutColorHeredocInfo();
-	info->m_id.assign(m_pszId, m_nSize);
-	return info;
+	return std::make_unique<CLayoutColorHeredocInfo>(m_id);
 }
 
 bool CColor_Heredoc::BeginColor(const CStringRef& cStr, int nPos)
@@ -52,7 +51,7 @@ bool CColor_Heredoc::BeginColor(const CStringRef& cStr, int nPos)
 	// <<<HEREDOC_ID
 	// ...
 	// HEREDOC_ID
-	if( m_pTypeData->m_nHeredocType == HEREDOC_PHP
+	if( m_pTypeData->Syntax().HeredocType() == HEREDOC_PHP
 	 && cStr.At(nPos) == '<' && nPos + 3 < cStr.GetLength()
 	 && wmemcmp(cStr.GetPtr() + nPos + 1, L"<<", 2) == 0
 	){
@@ -89,9 +88,8 @@ bool CColor_Heredoc::BeginColor(const CStringRef& cStr, int nPos)
 				return false;
 			}
 		}
-		if( i < length && WCODE::IsLineDelimiter(cStr[i], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+		if( i < length && IsLineDelimiter(cStr[i]) ){
 			m_id = std::wstring(cStr.GetPtr()+nPosIdStart, k - nPosIdStart);
-			m_pszId = m_id.c_str();
 			m_nSize = m_id.size();
 			this->m_nCOMMENTEND = length;
 			return true;
@@ -103,28 +101,19 @@ bool CColor_Heredoc::BeginColor(const CStringRef& cStr, int nPos)
 bool CColor_Heredoc::EndColor(const CStringRef& cStr, int nPos)
 {
 	if (!m_nCOMMENTEND) {
-		if( m_pTypeData->m_nHeredocType == HEREDOC_PHP
-		 && nPos == 0 && m_nSize <= cStr.GetLength()
-		 && wmemcmp(cStr.GetPtr(), m_pszId, m_nSize) == 0 ){
-			if( m_nSize== cStr.GetLength() ){
+		const auto length = static_cast<size_t>(cStr.GetLength());
+		if( m_pTypeData->Syntax().HeredocType() == HEREDOC_PHP
+		 && nPos == 0 && m_nSize <= length
+		 && wmemcmp(cStr.GetPtr(), m_id.data(), m_nSize) == 0 ){
+			const auto remaining = length - m_nSize;
+			if (remaining == 0  // ID at EOF
+				|| (remaining >= 2 && cStr[m_nSize] == L';' && IsLineDelimiter(cStr[m_nSize + 1]))  // ID;
+				|| IsLineDelimiter(cStr[m_nSize])) {  // ID
 				m_nCOMMENTEND = m_nSize;
 				return false;
-			}else{
-				size_t i = m_nSize;
-				if( i + 1 < cStr.GetLength() && cStr[i] == L';' && WCODE::IsLineDelimiter(cStr[i+1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
-					// ID;
-					m_nCOMMENTEND = i;
-					return false;
-				}else if( m_nSize < cStr.GetLength() && WCODE::IsLineDelimiter(cStr[m_nSize], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
-					// ID
-					m_nCOMMENTEND = m_nSize;
-					return false;
-				}
 			}
-			m_nCOMMENTEND = cStr.GetLength();
-		}else{
-			m_nCOMMENTEND = cStr.GetLength();
 		}
+		m_nCOMMENTEND = length;
 	}
 	else if (nPos == m_nCOMMENTEND) {
 		return true;

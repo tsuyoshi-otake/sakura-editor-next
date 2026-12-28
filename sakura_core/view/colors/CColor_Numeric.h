@@ -18,7 +18,7 @@ public:
 	void InitStrategyStatus() override{ m_nCOMMENTEND = 0; }
 	bool BeginColor(const CStringRef& cStr, int nPos) override;
 	bool EndColor(const CStringRef& cStr, int nPos) override;
-	bool Disp() const override{ return m_pTypeData->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp; }
+	bool Disp() const override{ return m_pTypeData->Syntax().Colors()[COLORIDX_DIGIT].Visible(); }
 private:
 	int m_nCOMMENTEND;
 };

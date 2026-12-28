@@ -1,5 +1,6 @@
 #include "StdAfx.h"
 #include "workbench/rendering/FrameRuntimeTelemetry.h"
+#include "workbench/rendering/FramePresentationSurfaceRegistry.h"
 
 #include <algorithm>
 #include <array>
@@ -19,10 +20,9 @@ constexpr std::array<std::uint64_t, kFrameTelemetryHistogramBinCount - 1>
 
 [[nodiscard]] std::size_t HistogramBin(const std::uint64_t value) noexcept
 {
-	for (std::size_t index = 0; index < kHistogramUpperBounds.size(); ++index) {
-		if (value <= kHistogramUpperBounds[index]) return index;
-	}
-	return kFrameTelemetryHistogramBinCount - 1;
+	// end() is the overflow bin, one past the last finite upper bound.
+	const auto bound = std::ranges::lower_bound(kHistogramUpperBounds, value);
+	return static_cast<std::size_t>(bound - kHistogramUpperBounds.begin());
 }
 
 [[nodiscard]] std::uint64_t HistogramUpperBound(const std::size_t index,
@@ -268,13 +268,17 @@ void FrameRuntimeTelemetry::RecordNativePresent(
 	}
 }
 
+bool FrameReadbackObservation::IsValid() const noexcept
+{
+	const FramePresentationSurfaceSpec surface{
+		surfaceId, surfaceLifetimeEpoch, deviceEpoch, layoutEpoch, width, height };
+	return surface.IsValidPublication(displayEpoch, requestId);
+}
+
 void FrameRuntimeTelemetry::RecordReadbackObservation(
 	const FrameReadbackObservation& observation) noexcept
 {
-	if (observation.surfaceId == 0 || observation.surfaceLifetimeEpoch == 0
-		|| observation.deviceEpoch == 0 || observation.displayEpoch == 0
-		|| observation.layoutEpoch == 0 || observation.requestId == 0
-		|| observation.width == 0 || observation.height == 0) {
+	if (!observation.IsValid()) {
 		return;
 	}
 	readbackObservations.fetch_add(1, std::memory_order_relaxed);
@@ -293,96 +297,109 @@ void FrameRuntimeTelemetry::RecordReadbackObservation(
 }
 
 void FrameRuntimeTelemetry::ConfigureCadence(
-	const std::uint32_t effectiveRefreshRateHz,
-	const std::uint64_t refreshIntervalMicroseconds,
-	const std::uint64_t displayEpoch) noexcept
+	const std::uint32_t newEffectiveRefreshRateHz,
+	const std::uint64_t newRefreshIntervalMicroseconds,
+	const std::uint64_t newDisplayEpoch) noexcept
 {
-	this->effectiveRefreshRateHz.store(
-		effectiveRefreshRateHz, std::memory_order_relaxed);
-	this->refreshIntervalMicroseconds.store(
-		refreshIntervalMicroseconds, std::memory_order_relaxed);
-	this->displayEpoch.store(displayEpoch, std::memory_order_release);
+	effectiveRefreshRateHz.store(
+		newEffectiveRefreshRateHz, std::memory_order_relaxed);
+	refreshIntervalMicroseconds.store(
+		newRefreshIntervalMicroseconds, std::memory_order_relaxed);
+	displayEpoch.store(newDisplayEpoch, std::memory_order_release);
 }
 
 FrameRuntimeTelemetrySnapshot FrameRuntimeTelemetry::Snapshot() const noexcept
 {
-	FrameRuntimeTelemetrySnapshot snapshot;
-	snapshot.requestCount = Read(requestCount);
-	snapshot.publicationCount = Read(publicationCount);
-	snapshot.skippedPresentations = Read(skippedPresentations);
-	snapshot.backpressureEvents = Read(backpressureEvents);
-	snapshot.mailboxSaturationEvents = Read(mailboxSaturationEvents);
-	snapshot.surfaceSlotSaturationEvents = Read(surfaceSlotSaturationEvents);
-	snapshot.displayEpoch = Read(displayEpoch);
-	snapshot.effectiveRefreshRateHz = effectiveRefreshRateHz.load(
-		std::memory_order_relaxed);
-	snapshot.refreshIntervalMicroseconds = Read(refreshIntervalMicroseconds);
-	snapshot.nativePresentAttempts = Read(nativePresentAttempts);
-	snapshot.nativePresentSuccesses = Read(nativePresentSuccesses);
-	snapshot.nativePresentBackpressureSkips = Read(nativePresentBackpressureSkips);
-	snapshot.nativePresentNotReadySkips = Read(nativePresentNotReadySkips);
-	snapshot.nativePresentDeviceLosses = Read(nativePresentDeviceLosses);
-	snapshot.nativePresentFailures = Read(nativePresentFailures);
-	snapshot.nativePresentLastResult = nativePresentLastResult.load(
-		std::memory_order_acquire);
-	snapshot.nativePresentLastDurationMicroseconds = Read(
-		nativePresentLastDurationMicroseconds);
-	snapshot.nativePresentMaximumDurationMicroseconds = Read(
-		nativePresentMaximumDurationMicroseconds);
-	snapshot.readbackObservations = Read(readbackObservations);
-	snapshot.readbackCompletions = Read(readbackCompletions);
-	snapshot.readbackBytes = Read(readbackBytes);
-	snapshot.lastReadbackRequestId = Read(lastReadbackRequestId);
-	const auto copyHistogram = [](const AtomicHistogram& source,
-		FrameTelemetryHistogramSnapshot& target) {
-		for (std::size_t index = 0; index < target.bins.size(); ++index) {
-			target.bins[index] = source.bins[index].load(std::memory_order_relaxed);
+	const auto histogram = [](const AtomicHistogram& source) noexcept {
+		std::array<std::uint64_t, kFrameTelemetryHistogramBinCount> bins{};
+		for (std::size_t index = 0; index < bins.size(); ++index) {
+			bins[index] = Read(source.bins[index]);
 		}
-		target.samples = source.samples.load(std::memory_order_relaxed);
-		target.totalMicroseconds = source.totalMicroseconds.load(std::memory_order_relaxed);
-		target.maximumMicroseconds = source.maximumMicroseconds.load(std::memory_order_relaxed);
+		return FrameTelemetryHistogramSnapshot{
+			.bins = bins,
+			.samples = Read(source.samples),
+			.totalMicroseconds = Read(source.totalMicroseconds),
+			.maximumMicroseconds = Read(source.maximumMicroseconds),
+		};
 	};
-	copyHistogram(requestToPublicationLatency, snapshot.requestToPublicationLatency);
-	copyHistogram(uiHandlerDuration, snapshot.uiHandlerDuration);
-	copyHistogram(lockWaitDuration, snapshot.lockWaitDuration);
-	copyHistogram(nativePresentDuration, snapshot.nativePresentDuration);
-	for (std::size_t index = 0; index < mailboxes.size(); ++index) {
-		const auto& source = mailboxes[index];
-		auto& target = snapshot.mailboxes[index];
-		target.accepted = Read(source.accepted);
-		target.replaced = Read(source.replaced);
-		target.saturationEvents = Read(source.saturationEvents);
-		target.maximumDepth = Read(source.maximumDepth);
-		target.capacity = Read(source.capacity);
-	}
-	for (std::size_t index = 0; index < surfaces.size(); ++index) {
-		const auto& source = surfaces[index];
+	const auto mailbox = [this](EFrameTelemetryMailbox kind) noexcept {
+		const auto& source = mailboxes[MailboxIndex(kind)];
+		return FrameMailboxTelemetrySnapshot{
+			.accepted = Read(source.accepted),
+			.replaced = Read(source.replaced),
+			.saturationEvents = Read(source.saturationEvents),
+			.maximumDepth = Read(source.maximumDepth),
+			.capacity = Read(source.capacity),
+		};
+	};
+	const auto observeSurface = [](const AtomicSurface& source) noexcept
+		-> std::optional<FrameSurfaceTelemetrySnapshot> {
 		const auto id = source.surfaceId.load(std::memory_order_acquire);
-		if (id == 0) continue;
-		auto& target = snapshot.surfaces[snapshot.surfaceCount++];
-		target.surfaceId = id;
-		target.acceptedRequests = Read(source.acceptedRequests);
-		target.publishedFrames = Read(source.publishedFrames);
-		target.skippedPresentations = Read(source.skippedPresentations);
-		target.backpressureEvents = Read(source.backpressureEvents);
-		target.latestRequestId = Read(source.latestRequestId);
-		target.latestPublishedRequestId = Read(source.latestPublishedRequestId);
-		target.latestRequestTimestampMicroseconds = Read(
-			source.latestRequestTimestampMicroseconds);
-		target.latestPublicationTimestampMicroseconds = Read(
-			source.latestPublicationTimestampMicroseconds);
-		target.nativePresentCount = Read(source.nativePresentCount);
-		target.nativePresentBackpressureEvents = Read(
-			source.nativePresentBackpressureEvents);
-		target.latestNativePresentRequestId = Read(
-			source.latestNativePresentRequestId);
-		target.latestNativePresentDurationMicroseconds = Read(
-			source.latestNativePresentDurationMicroseconds);
-		target.readbackObservations = Read(source.readbackObservations);
-		target.readbackCompletions = Read(source.readbackCompletions);
-		target.latestReadbackRequestId = Read(source.latestReadbackRequestId);
-	}
-	return snapshot;
+		if (id == 0) return std::nullopt;
+		return FrameSurfaceTelemetrySnapshot{
+			.surfaceId = id,
+			.acceptedRequests = Read(source.acceptedRequests),
+			.publishedFrames = Read(source.publishedFrames),
+			.skippedPresentations = Read(source.skippedPresentations),
+			.backpressureEvents = Read(source.backpressureEvents),
+			.latestRequestId = Read(source.latestRequestId),
+			.latestPublishedRequestId = Read(source.latestPublishedRequestId),
+			.latestRequestTimestampMicroseconds = Read(
+				source.latestRequestTimestampMicroseconds),
+			.latestPublicationTimestampMicroseconds = Read(
+				source.latestPublicationTimestampMicroseconds),
+			.nativePresentCount = Read(source.nativePresentCount),
+			.nativePresentBackpressureEvents = Read(
+				source.nativePresentBackpressureEvents),
+			.latestNativePresentRequestId = Read(
+				source.latestNativePresentRequestId),
+			.latestNativePresentDurationMicroseconds = Read(
+				source.latestNativePresentDurationMicroseconds),
+			.readbackObservations = Read(source.readbackObservations),
+			.readbackCompletions = Read(source.readbackCompletions),
+			.latestReadbackRequestId = Read(source.latestReadbackRequestId),
+		};
+	};
+	static_assert(static_cast<std::size_t>(EFrameTelemetryMailbox::Count) == 4);
+	return {
+		.requestCount = Read(requestCount),
+		.publicationCount = Read(publicationCount),
+		.skippedPresentations = Read(skippedPresentations),
+		.backpressureEvents = Read(backpressureEvents),
+		.mailboxSaturationEvents = Read(mailboxSaturationEvents),
+		.surfaceSlotSaturationEvents = Read(surfaceSlotSaturationEvents),
+		.displayEpoch = Read(displayEpoch),
+		.effectiveRefreshRateHz = effectiveRefreshRateHz.load(
+			std::memory_order_relaxed),
+		.refreshIntervalMicroseconds = Read(refreshIntervalMicroseconds),
+		.nativePresentAttempts = Read(nativePresentAttempts),
+		.nativePresentSuccesses = Read(nativePresentSuccesses),
+		.nativePresentBackpressureSkips = Read(nativePresentBackpressureSkips),
+		.nativePresentNotReadySkips = Read(nativePresentNotReadySkips),
+		.nativePresentDeviceLosses = Read(nativePresentDeviceLosses),
+		.nativePresentFailures = Read(nativePresentFailures),
+		.nativePresentLastResult = nativePresentLastResult.load(
+			std::memory_order_acquire),
+		.nativePresentLastDurationMicroseconds = Read(
+			nativePresentLastDurationMicroseconds),
+		.nativePresentMaximumDurationMicroseconds = Read(
+			nativePresentMaximumDurationMicroseconds),
+		.readbackObservations = Read(readbackObservations),
+		.readbackCompletions = Read(readbackCompletions),
+		.readbackBytes = Read(readbackBytes),
+		.lastReadbackRequestId = Read(lastReadbackRequestId),
+		.requestToPublicationLatency = histogram(requestToPublicationLatency),
+		.uiHandlerDuration = histogram(uiHandlerDuration),
+		.lockWaitDuration = histogram(lockWaitDuration),
+		.nativePresentDuration = histogram(nativePresentDuration),
+		.mailboxes = {
+			mailbox(EFrameTelemetryMailbox::Control),
+			mailbox(EFrameTelemetryMailbox::CpuWork),
+			mailbox(EFrameTelemetryMailbox::Publication),
+			mailbox(EFrameTelemetryMailbox::Surface),
+		},
+		.surfaces = { surfaces, observeSurface },
+	};
 }
 
 FrameUiHandlerTimingScope::FrameUiHandlerTimingScope(

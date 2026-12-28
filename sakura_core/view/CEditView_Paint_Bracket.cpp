@@ -29,7 +29,7 @@ void CEditView::SetBracketPairPos( bool flag )
 		return;
 	}
 
-	if( !m_pTypeData->m_ColorInfoArr[COLORIDX_BRACKET_PAIR].m_bDisp ){
+	if( !m_pTypeData->Syntax().Colors()[COLORIDX_BRACKET_PAIR].Visible() ){
 		return;
 	}
 
@@ -43,7 +43,7 @@ void CEditView::SetBracketPairPos( bool flag )
 
 	CLayoutPoint ptColLine;
 
-	if( flag && !GetSelectionInfo().IsTextSelected() && !GetSelectionInfo().m_bDrawSelectArea
+	if( flag && !GetSelectionInfo().IsTextSelected() && !GetSelectionInfo().HasDrawnSelection()
 		&& SearchBracket( GetCaret().GetCaretLayoutPos(), &ptColLine, &mode ) )
 	{
 		// 登録指定(flag=true)			&&
@@ -88,7 +88,7 @@ void CEditView::DrawBracketPair( bool bDraw )
 		return;
 	}
 
-	if( !m_pTypeData->m_ColorInfoArr[COLORIDX_BRACKET_PAIR].m_bDisp ){
+	if( !m_pTypeData->Syntax().Colors()[COLORIDX_BRACKET_PAIR].Visible() ){
 		return;
 	}
 
@@ -103,8 +103,8 @@ void CEditView::DrawBracketPair( bool bDraw )
 	//   フォーカスを持っていない		又は
 	//   アクティブなペインではない )	場合は終了
 	if( bDraw
-	 &&( GetSelectionInfo().IsTextSelected() || GetSelectionInfo().m_bDrawSelectArea || !m_bDrawBracketPairFlag
-	 || ( GetEditWnd().GetActivePane() != m_nMyIndex ) ) ){
+	 &&( GetSelectionInfo().IsTextSelected() || GetSelectionInfo().HasDrawnSelection() || !m_bDrawBracketPairFlag
+	 || ( GetDocument()->RequireEditorWindow().GetActivePane() != m_nMyIndex ) ) ){
 		return;
 	}
 
@@ -130,7 +130,7 @@ void CEditView::DrawBracketPair( bool bDraw )
 		if ( ( ptColLine.x >= GetTextArea().GetViewLeftCol() ) && ( ptColLine.x <= GetTextArea().GetRightCol() )
 			&& ( ptColLine.y >= GetTextArea().GetViewTopLine() ) && ( ptColLine.y <= GetTextArea().GetBottomLine() ) )
 		{	// 表示領域内の場合
-			if( !bDraw && GetSelectionInfo().m_bDrawSelectArea && ( 0 == IsCurrentPositionSelected( ptColLine ) ) )
+			if( !bDraw && GetSelectionInfo().HasDrawnSelection() && ( 0 == IsCurrentPositionSelected( ptColLine ) ) )
 			{	// 選択範囲描画済みで消去対象の括弧が選択範囲内の場合
 				continue;
 			}
@@ -147,15 +147,12 @@ void CEditView::DrawBracketPair( bool bDraw )
 				else{
 					if( IsBracket( pLine, OutputX, CLogicInt(1) ) ){
 						DispPos _sPos(0,0); // 注意：この値はダミー。CheckChangeColorでの参照位置は不正確
-						SColorStrategyInfo _sInfo;
-						SColorStrategyInfo* pInfo = &_sInfo;
-						pInfo->m_pDispPos = &_sPos;
-						pInfo->m_pcView = this;
+						SColorStrategyInfo info(*this, _sPos);
 
 						// 03/10/24 ai 折り返し行のColorIndexが正しく取得できない問題に対応
 						// 2009.02.07 ryoji GetColorIndex に渡すインデックスの仕様変更（元はこっちの仕様だった模様）
-						CColor3Setting cColor = GetColorIndex( pcLayout, ptColLine.GetY2(), OutputX, pInfo );
-						nColorIndex = cColor.eColorIndex2;
+						const CColor3Setting cColor = GetColorIndex( pcLayout, ptColLine.GetY2(), OutputX, &info );
+						nColorIndex = cColor.WithoutSelection();
 					}
 					else{
 						SetBracketPairPos( false );
@@ -174,7 +171,7 @@ void CEditView::DrawBracketPair( bool bDraw )
 				bool bCaretHide = (!bCaretChange && (ptColLine.x == caretX || ptColLine.x + 1 == caretX) && GetCaret().GetCaretShowFlag());
 				if( bCaretHide ){
 					bCaretChange = true;
-					GetCaret().HideCaret_( GetHwnd() );	// キャレットが一瞬消えるのを防止
+					GetCaret().HideNativeCaret();	// キャレットが一瞬消えるのを防止
 				}
 				{
 					int nWidth  = GetTextMetrics().GetHankakuDx();
@@ -189,16 +186,15 @@ void CEditView::DrawBracketPair( bool bDraw )
 					// 2013.05.24 背景色がテキストの背景色と同じならカーソル行の背景色を適用
 					CTypeSupport cColorIndexType(this,nColorIndex);
 					CTypeSupport cColorIndexBgType(this,nColorIndexBg);
-					CTypeSupport* pcColorBack = &cColorIndexType;
-					if( cColorIndexType.GetBackColor() == cTextType.GetBackColor() && nColorIndexBg != COLORIDX_TEXT ){
-						pcColorBack = &cColorIndexBgType;
-					}
+					const CTypeSupport& colorBack =
+						cColorIndexType.GetBackColor() == cTextType.GetBackColor() && nColorIndexBg != COLORIDX_TEXT
+						? cColorIndexBgType : cColorIndexType;
 
 					SetCurrentColor( gr, nColorIndex, nColorIndex, nColorIndexBg );
 					bool bTrans = false;
 					// DEBUG_TRACE( L"DrawBracket %d %d " , ptColLine.y, ptColLine.x );
 					if( IsBkBitmap() &&
-							cTextType.GetBackColor() == pcColorBack->GetBackColor() ){
+							cTextType.GetBackColor() == colorBack.GetBackColor() ){
 						bTrans = true;
 						RECT rcChar;
 						rcChar.left  = nLeft;
@@ -214,22 +210,22 @@ void CEditView::DrawBracketPair( bool bDraw )
 					}
 					DispPos sPos(nWidth, nHeight);
 					sPos.InitDrawPos(CMyPoint(nLeft, nTop));
-					GetTextDrawer().DispText(gr, &sPos, 0, &pLine[OutputX], 1, bTrans);
+					GetTextDrawer().DispText(gr, &sPos, 0, &pLine[OutputX], 1, bTrans, false);
 					GetTextDrawer().DispNoteLine(gr, nTop, nTop + nHeight, nLeft, nLeft + (Int)charsWidth * nWidth);
 					// 2006.04.30 Moca 対括弧の縦線対応
 					GetTextDrawer().DispVerticalLines(gr, nTop, nTop + nHeight, ptColLine.x, ptColLine.x + charsWidth); //※括弧が全角幅である場合を考慮
 					cTextType.RewindGraphicsState(gr);
 				}
 
-				if( ( GetEditWnd().GetActivePane() == m_nMyIndex )
+				if( ( GetDocument()->RequireEditorWindow().GetActivePane() == m_nMyIndex )
 					&& ( ( ptColLine.y == GetCaret().GetCaretLayoutPos().GetY() ) || ( ptColLine.y - 1 == GetCaret().GetCaretLayoutPos().GetY() ) ) ){	// 03/02/27 ai 行の間隔が"0"の時にアンダーラインが欠ける事がある為修正
-					GetCaret().m_cUnderLine.CaretUnderLineON( true, false );
+					GetCaret().DrawHighlight(false);
 				}
 			}
 		}
 	}
 	if( bCaretChange ){
-		GetCaret().ShowCaret_( GetHwnd() );	// キャレットが一瞬消えるのを防止
+		GetCaret().ShowNativeCaret();	// キャレットが一瞬消えるのを防止
 	}
 
 	::ReleaseDC( GetHwnd(), gr );
@@ -345,7 +341,7 @@ bool CEditView::SearchBracket(
 	// 括弧処理 2007.10.16 kobake
 	if(nCharSize==1){
 		const KAKKO_T* p;
-		ptPos.x = bPos - cline;
+		ptPos.x = static_cast<int>(bPos - cline);
 		for( p = g_aKakkos; p->sStr != nullptr; p++ )
 		{
 			if( *(p->sStr) == cline[ptPos.x] )
@@ -372,7 +368,7 @@ bool CEditView::SearchBracket(
 	@param dnChar [in] 括弧を閉じる文字列
 	@param mode   [in] bit0(in)  : 表示領域外を調べるか？ 0:調べない  1:調べる (このbitを参照)
 					 bit1(in)  : 前方文字を調べるか？   0:調べない  1:調べる
-					 bit2(out) : 見つかった位置         0:後ろ      1:前
+					 bit2(SearchBracket が更新) : 見つかった位置         0:後ろ      1:前
 
 	@retval true 成功
 	@retval false 失敗
@@ -383,7 +379,7 @@ bool CEditView::SearchBracketForward(
 	CLayoutPoint*	pptLayoutNew,
 	const wchar_t*	upChar,
 	const wchar_t*	dnChar,
-	int*			mode
+	const int*		mode
 )
 {
 	const CDocLine* ci;
@@ -403,6 +399,7 @@ bool CEditView::SearchBracketForward(
 	m_pcEditDoc->m_cLayoutMgr.LogicToLayout( ptPos, &ptColLine );	// 02/09/19 ai
 	nSearchNum = ( GetTextArea().GetBottomLine() ) - ptColLine.y;					// 02/09/19 ai
 	ci = m_pcEditDoc->m_cDocLineMgr.GetLine( ptPos.GetY2() );
+	if (!ci) return false;
 	cline = ci->GetDocLineStrWithEOL( &len );
 	lineend = cline + len;
 	cPos = cline + ptPos.x;
@@ -424,7 +421,7 @@ bool CEditView::SearchBracketForward(
 			}// 03/01/08 ai End
 
 			if( level == 0 ){	//	見つかった！
-				ptPos.x = cPos - cline;
+				ptPos.x = static_cast<int>(cPos - cline);
 				m_pcEditDoc->m_cLayoutMgr.LogicToLayout( ptPos, pptLayoutNew );
 				return true;
 				//	Happy Ending
@@ -433,7 +430,7 @@ bool CEditView::SearchBracketForward(
 		}
 
 		// 02/09/19 ai Start
-		nSearchNum--;
+		--nSearchNum;
 		if( ( 0 > nSearchNum ) && ( 0 == (*mode & 1 ) ) )
 		{	// 表示領域外を調べないモードで表示領域の終端の場合
 			//SendStatusMessage( "対括弧の検索を中断しました" );
@@ -442,7 +439,7 @@ bool CEditView::SearchBracketForward(
 		// 02/09/19 ai End
 
 		//	次の行へ
-		ptPos.y++;
+		++ptPos.y;
 		ci = ci->GetNextLine();	//	次のアイテム
 		if( ci == nullptr )
 			break;	//	終わりに達した
@@ -466,7 +463,7 @@ bool CEditView::SearchBracketForward(
 	@param dnChar [in] 括弧を閉じる文字列
 	@param mode [in] bit0(in)  : 表示領域外を調べるか？ 0:調べない  1:調べる (このbitを参照)
 					 bit1(in)  : 前方文字を調べるか？   0:調べない  1:調べる
-					 bit2(out) : 見つかった位置         0:後ろ      1:前
+					 bit2(SearchBracket が更新) : 見つかった位置         0:後ろ      1:前
 
 	@retval true 成功
 	@retval false 失敗
@@ -476,7 +473,7 @@ bool CEditView::SearchBracketBackward(
 	CLayoutPoint*	pptLayoutNew,
 	const wchar_t*	dnChar,
 	const wchar_t*	upChar,
-	int*			mode
+	const int*		mode
 )
 {
 	const CDocLine* ci;
@@ -495,6 +492,7 @@ bool CEditView::SearchBracketBackward(
 	m_pcEditDoc->m_cLayoutMgr.LogicToLayout( ptPos, &ptColLine );	// 02/09/19 ai
 	nSearchNum = ptColLine.y - GetTextArea().GetViewTopLine();										// 02/09/19 ai
 	ci = m_pcEditDoc->m_cDocLineMgr.GetLine( ptPos.GetY2() );
+	if (!ci) return false;
 	cline = ci->GetDocLineStrWithEOL( &len );
 	cPos = cline + ptPos.x;
 
@@ -515,7 +513,7 @@ bool CEditView::SearchBracketBackward(
 			}// 03/01/08 ai End
 
 			if( level == 0 ){	//	見つかった！
-				ptPos.x = pPos - cline;
+				ptPos.x = static_cast<int>(pPos - cline);
 				m_pcEditDoc->m_cLayoutMgr.LogicToLayout( ptPos, pptLayoutNew );
 				return true;
 				//	Happy Ending
@@ -524,7 +522,7 @@ bool CEditView::SearchBracketBackward(
 		}
 
 		// 02/09/19 ai Start
-		nSearchNum--;
+		--nSearchNum;
 		if( ( 0 > nSearchNum ) && ( 0 == (*mode & 1 ) ) )
 		{	// 表示領域外を調べないモードで表示領域の先頭の場合
 			//SendStatusMessage( "対括弧の検索を中断しました" );
@@ -533,7 +531,7 @@ bool CEditView::SearchBracketBackward(
 		// 02/09/19 ai End
 
 		//	次の行へ
-		ptPos.y--;
+		--ptPos.y;
 		ci = ci->GetPrevLine();	//	次のアイテム
 		if( ci == nullptr )
 			break;	//	終わりに達した

@@ -90,10 +90,10 @@ BOOL CPPAMacroMgr::LoadKeyMacroStr( [[maybe_unused]] HINSTANCE hInstance, const 
 		そのため，過ったオブジェクト生成を行わないために拡張子チェックは必須．
 
 */
-CMacroManagerBase* CPPAMacroMgr::Creator(const WCHAR* ext)
+std::unique_ptr<CMacroManagerBase> CPPAMacroMgr::Creator(const WCHAR* ext)
 {
 	if( wcscmp( ext, L"ppa" ) == 0 ){
-		return new CPPAMacroMgr;
+		return std::make_unique<CPPAMacroMgr>();
 	}
 	return nullptr;
 }

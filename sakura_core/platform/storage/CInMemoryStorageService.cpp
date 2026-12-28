@@ -9,7 +9,12 @@
 #include "platform/storage/CInMemoryStorageService.h"
 
 #include <algorithm>
-#include <atomic>
+#include <sakura/foundation/CallbackBoundary.h>
+
+#include <deque>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <limits>
 #include <set>
 #include <utility>
@@ -34,432 +39,315 @@ constexpr std::size_t kEncodedMutationFixedBytes = kEncodedAddressFixedBytes + s
 
 [[nodiscard]] std::size_t EncodedEntryBytes(const StorageEntry& entry) noexcept
 {
-	return kEncodedEntryFixedBytes + entry.address.scopeId.size() + entry.address.owner.size()
-		+ entry.address.key.size() + entry.value.size();
+	return kEncodedEntryFixedBytes + entry.Address().PartBytes() + entry.Value().size();
 }
 
-struct StorageSubscriptionSlot {
-	explicit StorageSubscriptionSlot(StorageChangeCallback listener)
-		: callback(std::move(listener))
-	{
-	}
+} // namespace
 
-	std::atomic_bool active = true;
-	StorageChangeCallback callback;
-};
+// Reads share the committed view. A writer alone owns the revision, replay
+// window and encoded-size accounting until all three have been updated.
+class CInMemoryStorageService::State final {
+	friend class CInMemoryStorageService;
 
-class CStorageChangeSubscription final : public IStorageChangeSubscription {
+	struct CompletedOperation {
+		CompletedOperation(const StorageMutationRequest& input, const StorageMutationResult& receipt)
+			: request(input), result(receipt) {}
+		const StorageMutationRequest request;
+		const StorageMutationResult result;
+	};
+
+	std::shared_mutex mutex;
+	bool open = true;
+	std::uint64_t generation;
+	std::uint64_t revision;
+	std::size_t snapshotPayloadBytes = kEncodedSnapshotHeaderBytes;
+	const std::size_t maxCompletedOperations;
+	std::map<StorageAddress, StorageEntry> entries;
+	using CompletedIndex = std::map<std::string, CompletedOperation>;
+	CompletedIndex completed;
+	// Insertions preserve map iterators. Retire the oldest receipt without a
+	// second copy of its operation ID or a second tree lookup.
+	std::deque<CompletedIndex::iterator> order;
+
+	class PendingReceipt final {
+	public:
+		PendingReceipt(CompletedIndex& index, CompletedIndex::iterator receipt) noexcept
+			: m_index(index), m_receipt(receipt) {}
+		PendingReceipt(const PendingReceipt&) = delete;
+		PendingReceipt& operator=(const PendingReceipt&) = delete;
+		~PendingReceipt() noexcept
+		{
+			if (!m_published) m_index.erase(m_receipt);
+		}
+
+		void Publish(std::deque<CompletedIndex::iterator>& fifo)
+		{
+			fifo.push_back(m_receipt);
+			m_published = true;
+		}
+
+	private:
+		CompletedIndex& m_index;
+		const CompletedIndex::iterator m_receipt;
+		bool m_published{};
+	};
+
 public:
-	CStorageChangeSubscription(std::weak_ptr<StorageSubscriptionState> state, std::uint64_t subscriptionId) noexcept
-		: m_state(std::move(state))
-		, m_subscriptionId(subscriptionId)
-	{
-	}
-
-	~CStorageChangeSubscription() override { Unsubscribe(); }
-	void Unsubscribe() noexcept override;
-	[[nodiscard]] bool IsSubscribed() const noexcept override;
-
-private:
-	std::weak_ptr<StorageSubscriptionState> m_state;
-	std::uint64_t m_subscriptionId = 0;
+	State(std::uint64_t initialGeneration, std::uint64_t initialRevision, std::size_t limit)
+		: generation(initialGeneration == 0 ? 1 : initialGeneration), revision(initialRevision)
+		, maxCompletedOperations(std::max<std::size_t>(1, limit)) {}
 };
-
-} // namespace
-
-struct StorageSubscriptionState {
-	std::mutex mutex;
-	bool closed = false;
-	std::uint64_t nextSubscriptionId = 1;
-	std::map<std::uint64_t, std::shared_ptr<StorageSubscriptionSlot>> slots;
-};
-
-namespace {
-
-void CStorageChangeSubscription::Unsubscribe() noexcept
-{
-	try {
-		const auto state = m_state.lock();
-		if (!state || m_subscriptionId == 0) {
-			m_subscriptionId = 0;
-			return;
-		}
-		std::scoped_lock lock(state->mutex);
-		if (const auto subscription = state->slots.find(m_subscriptionId);
-			subscription != state->slots.end()) {
-			subscription->second->active.store(false, std::memory_order_release);
-			state->slots.erase(subscription);
-		}
-		m_subscriptionId = 0;
-	} catch (...) {
-		m_subscriptionId = 0;
-	}
-}
-
-bool CStorageChangeSubscription::IsSubscribed() const noexcept
-{
-	try {
-		const auto state = m_state.lock();
-		if (!state || m_subscriptionId == 0) {
-			return false;
-		}
-		std::scoped_lock lock(state->mutex);
-		if (state->closed) {
-			return false;
-		}
-		const auto subscription = state->slots.find(m_subscriptionId);
-		return subscription != state->slots.end()
-			&& subscription->second->active.load(std::memory_order_acquire);
-	} catch (...) {
-		return false;
-	}
-}
-
-void DeliverNotification(const std::shared_ptr<StorageSubscriptionState>& state,
-	const StorageChangeBatch& batch)
-{
-	std::vector<std::shared_ptr<StorageSubscriptionSlot>> listeners;
-	{
-		std::scoped_lock lock(state->mutex);
-		if (state->closed) {
-			return;
-		}
-		listeners.reserve(state->slots.size());
-		for (const auto& [subscriptionId, slot] : state->slots) {
-			(void)subscriptionId;
-			listeners.push_back(slot);
-		}
-	}
-
-	for (const auto& listener : listeners) {
-		if (!listener->active.load(std::memory_order_acquire)) {
-			continue;
-		}
-		try {
-			listener->callback(batch);
-		} catch (...) {
-			// One client callback cannot block the remaining listeners.
-		}
-	}
-}
-
-} // namespace
 
 CInMemoryStorageService::CInMemoryStorageService(
 	std::uint64_t generation,
 	std::size_t maxCompletedOperations,
-	std::uint64_t initialRevision) noexcept
-	: m_generation(generation == 0 ? 1 : generation)
-	, m_revision(initialRevision)
-	, m_snapshotPayloadBytes(kEncodedSnapshotHeaderBytes)
-	, m_maxCompletedOperations(std::max<std::size_t>(1, maxCompletedOperations))
-	, m_subscriptionState(std::make_shared<StorageSubscriptionState>())
+	std::uint64_t initialRevision)
+	: m_state(std::make_unique<State>(generation, initialRevision, maxCompletedOperations))
 {
 }
 
 CInMemoryStorageService::~CInMemoryStorageService()
 {
-	{
-		std::scoped_lock lock(m_subscriptionState->mutex);
-		m_subscriptionState->closed = true;
-		for (const auto& [subscriptionId, slot] : m_subscriptionState->slots) {
-			(void)subscriptionId;
-			slot->active.store(false, std::memory_order_release);
-		}
-		m_subscriptionState->slots.clear();
-	}
-	std::scoped_lock notificationLock(m_notificationMutex);
-	m_notificationQueue.clear();
+	m_changes.Stop();
 }
 
 StorageAuthorityOpenResult CInMemoryStorageService::Open()
 {
-	std::lock_guard lock(m_mutex);
-	if (m_open) return { EStorageAuthorityOpenStatus::AlreadyOpen, "in-memory storage is already open" };
-	m_open = true;
+	std::lock_guard lock(m_state->mutex);
+	if (m_state->open) return { EStorageAuthorityOpenStatus::AlreadyOpen, "in-memory storage is already open" };
+	m_state->open = true;
 	return { EStorageAuthorityOpenStatus::Opened, {} };
 }
 
 void CInMemoryStorageService::Close() noexcept
 {
-	std::lock_guard lock(m_mutex);
-	m_open = false;
+	std::lock_guard lock(m_state->mutex);
+	m_state->open = false;
 }
 
 bool CInMemoryStorageService::IsOpen() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_open;
+	std::shared_lock lock(m_state->mutex);
+	return m_state->open;
 }
 
 StorageMutationResult CInMemoryStorageService::ValidateRequest(const StorageMutationRequest& request) const
 {
-	if (request.operationId.empty() || request.operationId.size() > kMaximumStorageOperationIdBytes
-		|| !IsValidStorageUtf8(request.operationId, false)) {
-		return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-			.diagnostic = "storage operationId is invalid" };
+	if (request.OperationId().empty() || request.OperationId().size() > kMaximumStorageOperationIdBytes
+		|| !IsValidStorageUtf8(request.OperationId(), false)) {
+		return { EStorageMutationStatus::Failed, m_state->revision,
+			false, "storage operationId is invalid" };
 	}
-	if (request.mutations.empty()) {
-		return { .status = EStorageMutationStatus::NotApplicable, .revision = m_revision,
-			.diagnostic = "storage mutation batch is empty" };
+	if (request.Mutations().empty()) {
+		return { EStorageMutationStatus::NotApplicable, m_state->revision,
+			false, "storage mutation batch is empty" };
 	}
-	if (request.mutations.size() > kMaximumStorageItems) {
-		return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-			.diagnostic = "storage mutation batch exceeds the item limit" };
+	if (request.Mutations().size() > kMaximumStorageItems) {
+		return { EStorageMutationStatus::Failed, m_state->revision,
+			false, "storage mutation batch exceeds the item limit" };
 	}
 
 	std::set<StorageAddress> addresses;
-	std::size_t encodedBytes = sizeof(std::uint32_t) + sizeof(std::uint32_t) + request.operationId.size()
-		+ (request.expectedRevision ? sizeof(std::uint64_t) : 0);
-	for (const auto& mutation : request.mutations) {
-		if (!mutation.address.IsValid()) {
-			return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage address is invalid" };
+	std::size_t encodedBytes = sizeof(std::uint32_t) + sizeof(std::uint32_t) + request.OperationId().size()
+		+ (request.ExpectedRevision() ? sizeof(std::uint64_t) : 0);
+	for (const auto& mutation : request.Mutations()) {
+		if (!mutation.Address().IsValid()) {
+			return { EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage address is invalid" };
 		}
-		if (!addresses.emplace(mutation.address).second) {
-			return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage batch contains a duplicate address" };
+		if (!addresses.emplace(mutation.Address()).second) {
+			return { EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage batch contains a duplicate address" };
 		}
-		if (!IsValidStorageTarget(mutation.target)) {
-			return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage target is invalid" };
+		if (!IsValidStorageTarget(mutation.Target())) {
+			return { EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage target is invalid" };
 		}
-		if (mutation.value && (mutation.value->size() > kMaximumStorageStringBytes
-			|| !IsValidStorageUtf8(*mutation.value))) {
-			return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage value is invalid" };
+		if (mutation.Value() && (mutation.Value()->size() > kMaximumStorageStringBytes
+			|| !IsValidStorageUtf8(*mutation.Value()))) {
+			return { EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage value is invalid" };
 		}
-		const std::size_t stringBytes = mutation.address.scopeId.size() + mutation.address.owner.size()
-			+ mutation.address.key.size() + (mutation.value ? mutation.value->size() : 0);
+		const std::size_t stringBytes = mutation.Address().PartBytes() + (mutation.Value() ? mutation.Value()->size() : 0);
 		if (!CheckedAdd(encodedBytes, kEncodedMutationFixedBytes, kMaximumStorageMutationPayloadBytes)
 			|| !CheckedAdd(encodedBytes, stringBytes, kMaximumStorageMutationPayloadBytes)) {
-			return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage mutation batch exceeds the byte limit" };
+			return { EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage mutation batch exceeds the byte limit" };
 		}
 	}
 
-	return { .status = EStorageMutationStatus::Succeeded, .revision = m_revision };
+	return { EStorageMutationStatus::Succeeded, m_state->revision };
 }
 
 StorageMutationResult CInMemoryStorageService::Apply(const StorageMutationRequest& request)
 {
-	std::unique_lock lock(m_mutex);
+	std::unique_lock lock(m_state->mutex);
+	auto commit = foundation::CallbackBoundary::Invoke(
+		[&] { return ApplyLocked(request); },
+		[this]() noexcept {
+			return Commit{ StorageMutationResult{ EStorageMutationStatus::Failed, m_state->revision }, false };
+		});
+	lock.unlock();
+	if (commit.second) m_changes.Drain();
+	return std::move(commit.first);
+}
 
-	if (const auto completed = m_completedOperations.find(request.operationId);
-		completed != m_completedOperations.end()) {
+CInMemoryStorageService::Commit CInMemoryStorageService::ApplyLocked(const StorageMutationRequest& request)
+{
+	if (const auto completed = m_state->completed.find(request.OperationId());
+		completed != m_state->completed.end()) {
 		if (!(completed->second.request == request)) {
-			return { .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage operationId was reused with a different request" };
+			return { StorageMutationResult{ EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage operationId was reused with a different request" }, false };
 		}
-		auto replay = completed->second.result;
-		replay.replayed = true;
-		return replay;
+		return { completed->second.result.Replay(), false };
 	}
 
 	auto validation = ValidateRequest(request);
-	if (validation.status != EStorageMutationStatus::Succeeded) {
-		if (validation.status == EStorageMutationStatus::NotApplicable) {
+	if (validation.Status() != EStorageMutationStatus::Succeeded) {
+		if (validation.Status() == EStorageMutationStatus::NotApplicable) {
 			RememberCompleted(request, validation);
 		}
-		return validation;
+		return { std::move(validation), false };
 	}
 
-	if (request.expectedRevision && *request.expectedRevision != m_revision) {
-		StorageMutationResult conflict{ .status = EStorageMutationStatus::Conflict, .revision = m_revision,
-			.diagnostic = "storage revision conflict" };
+	if (request.ExpectedRevision() && *request.ExpectedRevision() != m_state->revision) {
+		StorageMutationResult conflict{ EStorageMutationStatus::Conflict, m_state->revision,
+			false, "storage revision conflict" };
 		RememberCompleted(request, conflict);
-		return conflict;
+		return { std::move(conflict), false };
 	}
 
+	// A no-op at the last revision still returns NotApplicable. A genuine
+	// change must pass the exhaustion check below before publication.
+	const auto nextRevision = m_state->revision == std::numeric_limits<std::uint64_t>::max()
+		? m_state->revision : m_state->revision + 1;
 	std::vector<StorageChange> changes;
-	changes.reserve(request.mutations.size());
-	for (const auto& mutation : request.mutations) {
-		const auto existing = m_entries.find(mutation.address);
-		if (!mutation.value) {
-			if (existing != m_entries.end()) {
-				changes.push_back({ .address = mutation.address,
-					.target = existing->second.target, .entry = std::nullopt });
-			}
-			continue;
-		}
-
-		if (existing != m_entries.end()
-			&& existing->second.target == mutation.target
-			&& existing->second.value == *mutation.value) {
-			continue;
-		}
-		changes.push_back({ .address = mutation.address, .target = mutation.target,
-			.entry = StorageEntry{ .address = mutation.address, .target = mutation.target,
-				.value = *mutation.value } });
+	changes.reserve(request.Mutations().size());
+	for (const auto& mutation : request.Mutations()) {
+		const auto existing = m_state->entries.find(mutation.Address());
+		auto change = mutation.ChangeFrom(existing == m_state->entries.end() ? nullptr : &existing->second, nextRevision);
+		if (change) changes.emplace_back(std::move(*change));
 	}
-
 	if (changes.empty()) {
-		StorageMutationResult noChange{ .status = EStorageMutationStatus::NotApplicable, .revision = m_revision,
-			.diagnostic = "storage mutation does not change state" };
+		StorageMutationResult noChange{ EStorageMutationStatus::NotApplicable, m_state->revision,
+			false, "storage mutation does not change state" };
 		RememberCompleted(request, noChange);
-		return noChange;
+		return { std::move(noChange), false };
 	}
-	if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-		StorageMutationResult exhausted{ .status = EStorageMutationStatus::Failed, .revision = m_revision,
-			.diagnostic = "storage revision is exhausted" };
+	if (m_state->revision == std::numeric_limits<std::uint64_t>::max()) {
+		StorageMutationResult exhausted{ EStorageMutationStatus::Failed, m_state->revision,
+			false, "storage revision is exhausted" };
 		RememberCompleted(request, exhausted);
-		return exhausted;
+		return { std::move(exhausted), false };
 	}
 
-	std::size_t projectedEntryCount = m_entries.size();
-	std::size_t projectedPayloadBytes = m_snapshotPayloadBytes;
+	std::size_t projectedEntryCount = m_state->entries.size();
+	std::size_t projectedPayloadBytes = m_state->snapshotPayloadBytes;
 	for (const auto& change : changes) {
-		const auto existing = m_entries.find(change.address);
-		if (existing != m_entries.end()) {
+		const auto existing = m_state->entries.find(change.Address());
+		if (existing != m_state->entries.end()) {
 			const auto oldBytes = EncodedEntryBytes(existing->second);
 			if (oldBytes > projectedPayloadBytes) {
-				StorageMutationResult invalidState{ .status = EStorageMutationStatus::Failed, .revision = m_revision,
-					.diagnostic = "storage state accounting is invalid" };
+				StorageMutationResult invalidState{ EStorageMutationStatus::Failed, m_state->revision,
+					false, "storage state accounting is invalid" };
 				RememberCompleted(request, invalidState);
-				return invalidState;
+				return { std::move(invalidState), false };
 			}
 			projectedPayloadBytes -= oldBytes;
-		} else if (change.entry) {
+		} else if (change.Entry()) {
 			++projectedEntryCount;
 		}
-		if (!change.entry) {
-			if (existing != m_entries.end()) {
+		if (!change.Entry()) {
+			if (existing != m_state->entries.end()) {
 				--projectedEntryCount;
 			}
 			continue;
 		}
-		if (!CheckedAdd(projectedPayloadBytes, EncodedEntryBytes(*change.entry),
+		if (!CheckedAdd(projectedPayloadBytes, EncodedEntryBytes(*change.Entry()),
 			kMaximumStorageSnapshotPayloadBytes)) {
-			StorageMutationResult capacity{ .status = EStorageMutationStatus::Failed, .revision = m_revision,
-				.diagnostic = "storage snapshot exceeds the byte limit" };
+			StorageMutationResult capacity{ EStorageMutationStatus::Failed, m_state->revision,
+				false, "storage snapshot exceeds the byte limit" };
 			RememberCompleted(request, capacity);
-			return capacity;
+			return { std::move(capacity), false };
 		}
 	}
 	if (projectedEntryCount > kMaximumStorageItems) {
-		StorageMutationResult capacity{ .status = EStorageMutationStatus::Failed, .revision = m_revision,
-			.diagnostic = "storage snapshot exceeds the item limit" };
+		StorageMutationResult capacity{ EStorageMutationStatus::Failed, m_state->revision,
+			false, "storage snapshot exceeds the item limit" };
 		RememberCompleted(request, capacity);
-		return capacity;
+		return { std::move(capacity), false };
 	}
 
-	const std::uint64_t baseRevision = m_revision;
-	++m_revision;
-	m_snapshotPayloadBytes = projectedPayloadBytes;
-	for (auto& change : changes) {
-		if (!change.entry) {
-			m_entries.erase(change.address);
-			continue;
-		}
-		change.entry->revision = m_revision;
-		m_entries.insert_or_assign(change.address, *change.entry);
+	// Stage only the touched values, the replay receipt and the queued
+	// notice before publishing. Node transfer uses the same allocator and
+	// StorageAddress comparisons are noexcept. No partial batch can escape.
+	std::map<StorageAddress, StorageEntry> replacements;
+	for (const auto& change : changes) {
+		if (!change.Entry()) continue;
+		replacements.emplace(change.Address(), *change.Entry());
 	}
-
-	StorageChangeBatch batch{ .generation = m_generation, .baseRevision = baseRevision,
-		.revision = m_revision, .changes = std::move(changes) };
-	StorageMutationResult success{ .status = EStorageMutationStatus::Succeeded, .revision = m_revision,
-		.changeBatch = std::move(batch) };
+	StorageChangeBatch batch{ m_state->generation, m_state->revision,
+		nextRevision, std::move(changes) };
+	StorageMutationResult success{ EStorageMutationStatus::Succeeded, nextRevision,
+		false, {}, std::move(batch) };
+	ChangePublisher::Pending pending(*success.ChangeBatch());
 	RememberCompleted(request, success);
-	const bool startsNotificationDrain = EnqueueNotification(*success.changeBatch);
-	lock.unlock();
-	if (startsNotificationDrain) {
-		DrainNotifications();
-	}
-	return success;
+	for (const auto& change : success.ChangeBatch()->Changes()) m_state->entries.erase(change.Address());
+	m_state->entries.merge(replacements);
+	m_state->revision = nextRevision;
+	m_state->snapshotPayloadBytes = projectedPayloadBytes;
+	return { std::move(success), m_changes.Enqueue(std::move(pending)) };
 }
 
-std::unique_ptr<IStorageChangeSubscription> CInMemoryStorageService::Subscribe(
-	StorageChangeCallback callback)
+StorageChangeWatch CInMemoryStorageService::WatchChanges(StorageChangeCallback callback)
 {
-	if (!callback) {
-		return nullptr;
-	}
-
-	std::scoped_lock lock(m_subscriptionState->mutex);
-	if (m_subscriptionState->closed) {
-		return nullptr;
-	}
-	if (m_subscriptionState->nextSubscriptionId == 0) {
-		return nullptr;
-	}
-	const std::uint64_t subscriptionId = m_subscriptionState->nextSubscriptionId++;
-	m_subscriptionState->slots.emplace(subscriptionId,
-		std::make_shared<StorageSubscriptionSlot>(std::move(callback)));
-	return std::make_unique<CStorageChangeSubscription>(m_subscriptionState, subscriptionId);
-}
-
-bool CInMemoryStorageService::EnqueueNotification(const StorageChangeBatch& batch)
-{
-	std::scoped_lock lock(m_notificationMutex);
-	m_notificationQueue.push_back(batch);
-	if (m_dispatchingNotifications) {
-		return false;
-	}
-	m_dispatchingNotifications = true;
-	return true;
-}
-
-void CInMemoryStorageService::DrainNotifications()
-{
-	for (;;) {
-		StorageChangeBatch batch;
-		{
-			std::scoped_lock lock(m_notificationMutex);
-			if (m_notificationQueue.empty()) {
-				m_dispatchingNotifications = false;
-				return;
-			}
-			batch = std::move(m_notificationQueue.front());
-			m_notificationQueue.pop_front();
-		}
-		DeliverNotification(m_subscriptionState, batch);
-	}
+	return m_changes.Watch(std::move(callback));
 }
 
 void CInMemoryStorageService::RememberCompleted(
 	const StorageMutationRequest& request,
 	const StorageMutationResult& result)
 {
-	const auto [entry, inserted] = m_completedOperations.emplace(
-		request.operationId, CompletedOperation{ request, result });
-	(void)entry;
-	if (!inserted) {
-		return;
-	}
-
-	m_completedOperationOrder.push_back(request.operationId);
-	while (m_completedOperationOrder.size() > m_maxCompletedOperations) {
-		m_completedOperations.erase(m_completedOperationOrder.front());
-		m_completedOperationOrder.pop_front();
+	const auto [entry, inserted] = m_state->completed.try_emplace(
+		request.OperationId(), request, result);
+	if (!inserted) return;
+	// If growing the FIFO throws, withdraw the entry before Apply observes failure.
+	State::PendingReceipt pending(m_state->completed, entry);
+	pending.Publish(m_state->order);
+	while (m_state->order.size() > m_state->maxCompletedOperations) {
+		const auto oldest = m_state->order.front();
+		m_state->order.pop_front();
+		m_state->completed.erase(oldest);
 	}
 }
 
 StorageSnapshot CInMemoryStorageService::Snapshot() const
 {
-	std::scoped_lock lock(m_mutex);
-	StorageSnapshot snapshot{ .generation = m_generation, .revision = m_revision };
-	snapshot.entries.reserve(m_entries.size());
-	for (const auto& [address, entry] : m_entries) {
+	std::shared_lock lock(m_state->mutex);
+	std::vector<StorageEntry> entries;
+	entries.reserve(m_state->entries.size());
+	for (const auto& [address, entry] : m_state->entries) {
 		(void)address;
-		snapshot.entries.push_back(entry);
+		entries.push_back(entry);
 	}
-	return snapshot;
+	return { m_state->generation, m_state->revision, std::move(entries) };
 }
 
 std::optional<StorageEntry> CInMemoryStorageService::Find(const StorageAddress& address) const
 {
-	std::scoped_lock lock(m_mutex);
-	const auto entry = m_entries.find(address);
-	return entry == m_entries.end() ? std::nullopt : std::optional<StorageEntry>{ entry->second };
+	std::shared_lock lock(m_state->mutex);
+	const auto entry = m_state->entries.find(address);
+	return entry == m_state->entries.end() ? std::nullopt : std::optional<StorageEntry>{ entry->second };
 }
 
 std::uint64_t CInMemoryStorageService::RestartGeneration() noexcept
 {
-	std::scoped_lock lock(m_mutex);
-	if (m_generation == std::numeric_limits<std::uint64_t>::max()) {
+	std::unique_lock lock(m_state->mutex);
+	if (m_state->generation == std::numeric_limits<std::uint64_t>::max()) {
 		return 0;
 	}
-	return ++m_generation;
+	return ++m_state->generation;
 }
 
 } // namespace platform::storage

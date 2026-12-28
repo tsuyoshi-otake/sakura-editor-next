@@ -9,6 +9,7 @@
 
 #include "config/JsoncConfigurationSource.h"
 
+#include <iterator>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -39,16 +40,12 @@ EJsoncConfigurationDiagnosticCode MapDiagnostic(platform::serialization::EJsoncD
 
 JsoncConfigurationParseResult Failure(EJsoncConfigurationDiagnosticCode code, std::string message)
 {
-	JsoncConfigurationParseResult result;
-	result.diagnostic = JsoncConfigurationDiagnostic { code, 0, std::move(message) };
-	return result;
+	return { {}, JsoncConfigurationDiagnostic { code, 0, std::move(message) } };
 }
 
 JsoncConfigurationParseResult Failure(const platform::serialization::JsoncDiagnostic& diagnostic)
 {
-	JsoncConfigurationParseResult result;
-	result.diagnostic = JsoncConfigurationDiagnostic { MapDiagnostic(diagnostic.code), diagnostic.byteOffset, diagnostic.message };
-	return result;
+	return { {}, JsoncConfigurationDiagnostic { MapDiagnostic(diagnostic.code), diagnostic.byteOffset, diagnostic.Message() } };
 }
 
 ConfigurationValue ToConfigurationValue(const platform::serialization::JsoncValue& value)
@@ -114,7 +111,8 @@ std::string NarrowAscii(const std::wstring& value)
 {
 	std::string narrowed;
 	narrowed.reserve(value.size());
-	for (const auto character : value) narrowed.push_back(static_cast<char>(character));
+	std::transform(value.begin(), value.end(), std::back_inserter(narrowed),
+		[](wchar_t character) { return static_cast<char>(character); });
 	return narrowed;
 }
 
@@ -125,9 +123,9 @@ JsoncConfigurationParseResult CJsoncConfigurationSource::Parse(
 	std::optional<JsoncConfigurationSourceRevisions> revisions)
 {
 	auto parsed = platform::serialization::CJsoncDocument::Parse(utf8);
-	if (!parsed.Succeeded()) return parsed.diagnostic ? Failure(*parsed.diagnostic)
+	if (!parsed.Succeeded()) return parsed.Diagnostic() ? Failure(*parsed.Diagnostic())
 		: Failure(EJsoncConfigurationDiagnosticCode::UnexpectedToken, "JSONC parsing failed");
-	const auto* object = std::get_if<platform::serialization::JsoncValue::Object>(&parsed.value->Value());
+	const auto* object = std::get_if<platform::serialization::JsoncValue::Object>(&parsed.Document()->Value());
 	if (!object) return Failure(EJsoncConfigurationDiagnosticCode::RootMustBeObject, "configuration document root must be an object");
 	return ParseObject(*object, source, std::move(operationId), std::move(revisions));
 }
@@ -136,47 +134,48 @@ JsoncConfigurationParseResult CJsoncConfigurationSource::ParseObject(
 	const platform::serialization::JsoncValue::Object& object, const ConfigurationSource& source, std::string operationId,
 	std::optional<JsoncConfigurationSourceRevisions> revisions)
 {
-	JsoncConfigurationParseResult result;
-	ConfigurationSourceReplacement base { source, {}, revisions ? std::optional<std::uint64_t>(revisions->baseRevision) : std::nullopt };
+	std::vector<ConfigurationEntry> base;
+	std::vector<ConfigurationSourceReplacement> overrides;
+	const auto languageSource = [&](const std::wstring& id) {
+		const auto& target = source.target;
+		return ConfigurationSource{ EConfigurationScope::LanguageOverride,
+			{ target.profileId, target.workspaceUri, target.folderUri, id },
+			LanguageSourceId(source.sourceId, id), source.priority };
+	};
 	std::map<std::wstring, bool, std::less<>> languageReplacement;
 	for (const auto& [key, value] : object) {
 		std::vector<std::wstring> languageIds;
 		if (!ParseLanguageOverrideKey(key, languageIds)) {
 			if (!key.empty() && key.front() == L'[') return Failure(EJsoncConfigurationDiagnosticCode::InvalidLanguageOverride, "invalid combined language override selector");
 			if (!IsAsciiConfigurationKey(key)) return Failure(EJsoncConfigurationDiagnosticCode::UnexpectedToken, "configuration keys must be canonical ASCII identifiers");
-			base.entries.push_back({ NarrowAscii(key), ToConfigurationValue(value) });
+			base.emplace_back(NarrowAscii(key), ToConfigurationValue(value));
 			continue;
 		}
 		const auto* overrideObject = std::get_if<platform::serialization::JsoncValue::Object>(&value.Value());
 		if (!overrideObject) return Failure(EJsoncConfigurationDiagnosticCode::InvalidLanguageOverride, "language override value must be an object");
 		if (source.target.profileId.empty()) return Failure(EJsoncConfigurationDiagnosticCode::InvalidLanguageOverride, "language overrides require a profile-scoped source target");
 		std::vector<ConfigurationEntry> entries;
+		entries.reserve(overrideObject->size());
 		for (const auto& [overrideKey, overrideValue] : *overrideObject) {
 			if (!IsAsciiConfigurationKey(overrideKey)) return Failure(EJsoncConfigurationDiagnosticCode::UnexpectedToken, "configuration keys must be canonical ASCII identifiers");
-			entries.push_back({ NarrowAscii(overrideKey), ToConfigurationValue(overrideValue) });
+			entries.emplace_back(NarrowAscii(overrideKey), ToConfigurationValue(overrideValue));
 		}
 		for (const auto& languageId : languageIds) {
 			if (!languageReplacement.emplace(languageId, true).second) return Failure(EJsoncConfigurationDiagnosticCode::DuplicateKey, "language override has overlapping contributions");
-			ConfigurationSource overrideSource = source;
-			overrideSource.scope = EConfigurationScope::LanguageOverride;
-			overrideSource.target.languageId = languageId;
-			overrideSource.sourceId = LanguageSourceId(source.sourceId, languageId);
-			const auto expected = revisions ? std::optional<std::uint64_t>([&]() { const auto found = revisions->languageRevisions.find(languageId); return found == revisions->languageRevisions.end() ? std::uint64_t {} : found->second; }()) : std::nullopt;
-			result.replacements.push_back({ std::move(overrideSource), entries, expected });
+			const auto expected = revisions ? std::optional(revisions->ForLanguage(languageId)) : std::nullopt;
+			overrides.emplace_back(languageSource(languageId), entries, expected);
 		}
 	}
-	if (revisions) for (const auto& [languageId, revision] : revisions->languageRevisions) {
+	if (revisions) for (const auto& [languageId, revision] : revisions->Overrides()) {
 		if (languageReplacement.find(languageId) != languageReplacement.end()) continue;
 		if (source.target.profileId.empty()) return Failure(EJsoncConfigurationDiagnosticCode::InvalidLanguageOverride, "tracked language overrides require a profile-scoped source target");
-		ConfigurationSource overrideSource = source;
-		overrideSource.scope = EConfigurationScope::LanguageOverride;
-		overrideSource.target.languageId = languageId;
-		overrideSource.sourceId = LanguageSourceId(source.sourceId, languageId);
-		result.replacements.push_back({ std::move(overrideSource), {}, revision });
+		overrides.emplace_back(languageSource(languageId), std::vector<ConfigurationEntry>{}, revision);
 	}
-	result.replacements.insert(result.replacements.begin(), std::move(base));
-	result.operationId = std::move(operationId);
-	return result;
+	std::vector<ConfigurationSourceReplacement> replacements;
+	replacements.reserve(1 + overrides.size());
+	replacements.emplace_back(source, std::move(base), revisions ? std::optional(revisions->Base()) : std::nullopt);
+	std::move(overrides.begin(), overrides.end(), std::back_inserter(replacements));
+	return { { std::move(replacements), std::move(operationId) }, std::nullopt };
 }
 
 JsoncConfigurationApplyResult CJsoncConfigurationSource::Apply(
@@ -185,7 +184,7 @@ JsoncConfigurationApplyResult CJsoncConfigurationSource::Apply(
 {
 	auto parsed = Parse(utf8, source, std::move(operationId), std::move(revisions));
 	if (!parsed.Succeeded()) return { std::move(parsed.diagnostic), {} };
-	return { std::nullopt, service.ReplaceSources({ std::move(parsed.replacements), std::move(parsed.operationId) }) };
+	return { std::nullopt, service.ReplaceSources(parsed.request) };
 }
 
 JsoncConfigurationApplyResult CJsoncConfigurationSource::ApplyObject(
@@ -195,7 +194,7 @@ JsoncConfigurationApplyResult CJsoncConfigurationSource::ApplyObject(
 {
 	auto parsed = ParseObject(object, source, std::move(operationId), std::move(revisions));
 	if (!parsed.Succeeded()) return { std::move(parsed.diagnostic), {} };
-	return { std::nullopt, service.ReplaceSources({ std::move(parsed.replacements), std::move(parsed.operationId) }) };
+	return { std::nullopt, service.ReplaceSources(parsed.request) };
 }
 
 } // namespace config

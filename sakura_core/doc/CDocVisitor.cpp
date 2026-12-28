@@ -20,7 +20,7 @@ void CDocVisitor::SetAllEol(CEol cEol)
 	//アンドゥ記録開始
 	if(!pcView->m_bDoing_UndoRedo){
 		if(pcView->m_cCommander.GetOpeBlk() == nullptr){
-			pcView->m_cCommander.SetOpeBlk(new COpeBlk());
+			pcView->m_cCommander.EnsureOpeBlk();
 		}
 		pcView->m_cCommander.GetOpeBlk()->AddRef();
 	}
@@ -29,7 +29,7 @@ void CDocVisitor::SetAllEol(CEol cEol)
 	CLayoutInt		nViewTopLine = pcView->GetTextArea().GetViewTopLine();
 	CLayoutInt		nViewLeftCol = pcView->GetTextArea().GetViewLeftCol();
 	CLayoutPoint	ptCaretPosXY = pcView->GetCaret().GetCaretLayoutPos();
-	CLayoutInt		nCaretPosX_Prev = pcView->GetCaret().m_nCaretPosX_Prev;
+	CLayoutInt		nCaretPosX_Prev = pcView->GetCaret().PreferredColumn();
 
 	bool bReplace = false;
 
@@ -38,7 +38,7 @@ void CDocVisitor::SetAllEol(CEol cEol)
 		CLogicInt	nLine = CLogicInt(0);
 		COpeBlk* pcOpeBlk = pcView->m_bDoing_UndoRedo ? nullptr : pcView->m_cCommander.GetOpeBlk();
 		for (;;) {
-			CDocLine* pcDocLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLine); //#######非効率
+			const CDocLine* pcDocLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLine); //#######非効率
 			if(!pcDocLine)break;
 			//改行を置換
 			if( pcDocLine->GetEol().IsValid() && pcDocLine->GetEol() != cEol ){
@@ -55,7 +55,7 @@ void CDocVisitor::SetAllEol(CEol cEol)
 				);
 				bReplace = true;
 			}
-			nLine++;
+			++nLine;
 		}
 		//編集時入力改行コード
 		CEditDoc::GetInstance(0)->m_cDocEditor.SetNewLineCode(cEol);
@@ -63,7 +63,7 @@ void CDocVisitor::SetAllEol(CEol cEol)
 
 	if( bReplace ){
 		m_pcDocRef->m_cLayoutMgr._DoLayout(false);
-		GetEditWnd().ClearViewCaretPosInfo();
+		m_pcDocRef->RequireEditorWindow().ClearViewCaretPosInfo();
 		if( m_pcDocRef->m_nTextWrapMethodCur == WRAP_NO_TEXT_WRAP ){
 			// CLayoutMgr::_DoLayoutにて長さ算出済みなのでbCalLineLen=FALSE指定
 			m_pcDocRef->m_cLayoutMgr.CalculateTextWidth(FALSE);
@@ -78,9 +78,9 @@ void CDocVisitor::SetAllEol(CEol cEol)
 			pcView->GetTextArea().SetViewTopLine(nViewTopLine);
 			pcView->GetTextArea().SetViewLeftCol(nViewLeftCol);
 			pcView->GetCaret().MoveCursor( ptCaretPosXY, true );
-			pcView->GetCaret().m_nCaretPosX_Prev = nCaretPosX_Prev;
+			pcView->GetCaret().RememberColumn(nCaretPosX_Prev);
 			pcView->m_cCommander.GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					pcView->GetCaret().GetCaretLogicPos()
 				)
 			);

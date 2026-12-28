@@ -5,20 +5,29 @@ Copyright (C) 2026, Sakura Editor Organization
 SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "../senp/TestExtensionPackages.h"
+#include "cxx/WindowMessage.hpp"
 
+#include <numeric>
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <shellapi.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "dlg/ModalDialogCloser.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 #include "senp/SenpManagementService.h"
@@ -27,20 +36,13 @@ SPDX-License-Identifier: Zlib
 #include "workbench/extensions/CExtensionsWorkbenchTool.h"
 
 namespace {
+using cxx::WindowMessage;
 
-class WindowGuard final {
-public:
-	explicit WindowGuard(HWND window) noexcept : m_window(window) {}
-	~WindowGuard()
-	{
-		if (m_window != nullptr) ::DestroyWindow(m_window);
-	}
-	WindowGuard(const WindowGuard&) = delete;
-	WindowGuard& operator=(const WindowGuard&) = delete;
-
-private:
-	HWND m_window = nullptr;
-};
+[[nodiscard]] cxx::ResourceHolder<&::DestroyWindow> CreateExtensionsParent(const wchar_t* title)
+{
+	return cxx::ResourceHolder<&::DestroyWindow>(::CreateWindowExW(0, L"STATIC", title, WS_POPUP,
+		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr));
+}
 
 class MemorySurface final {
 public:
@@ -73,9 +75,9 @@ public:
 		return m_dc != nullptr && m_bitmap != nullptr && m_previous != nullptr;
 	}
 	[[nodiscard]] HDC Dc() const noexcept { return m_dc; }
-	[[nodiscard]] LRESULT PrintClient(HWND window) const noexcept
+	[[nodiscard]] LRESULT PrintClient(cxx::WindowMessage::Handle window) const noexcept
 	{
-		return ::SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(m_dc), 0);
+		return ::SendMessageW(window, WM_PRINTCLIENT, cxx::WindowMessage::ToWord(m_dc), 0);
 	}
 	[[nodiscard]] COLORREF Pixel(int x, int y) const noexcept { return ::GetPixel(m_dc, x, y); }
 
@@ -85,7 +87,7 @@ private:
 	HGDIOBJ m_previous = nullptr;
 };
 
-int MeasureActionButtonWidth(HWND view, HWND button, std::wstring_view label)
+int MeasureActionButtonWidth(WindowMessage::Handle view, WindowMessage::Handle button, std::wstring_view label)
 {
 	HDC dc = ::GetDC(view);
 	if (dc == nullptr) return 0;
@@ -160,8 +162,8 @@ class DropFilesPayload final {
 public:
 	explicit DropFilesPayload(const std::vector<std::wstring>& paths)
 	{
-		std::size_t characterCount = 1;
-		for (const auto& path : paths) characterCount += path.size() + 1;
+		const auto characterCount = std::accumulate(paths.begin(), paths.end(), std::size_t{ 1 },
+			[](std::size_t count, const auto& path) { return count + path.size() + 1; });
 		const SIZE_T bytes = sizeof(DROPFILES) + characterCount * sizeof(wchar_t);
 		m_global = ::GlobalAlloc(GHND, bytes);
 		if (m_global == nullptr) return;
@@ -201,12 +203,13 @@ private:
 	HGLOBAL m_global = nullptr;
 };
 
-bool SendDrop(HWND view, const std::vector<std::wstring>& paths)
+bool SendDrop(WindowMessage::Handle view, const std::vector<std::wstring>& paths)
 {
+	if (!::IsWindow(view)) return false;
 	DropFilesPayload payload(paths);
 	if (!payload.IsValid()) return false;
 	(void)::SendMessageW(view, WM_DROPFILES,
-		reinterpret_cast<WPARAM>(payload.Release()), 0);
+		WindowMessage::ToWord(payload.Release()), 0);
 	return true;
 }
 
@@ -214,48 +217,46 @@ class FakeManagementService final : public senp::ISenpManagementService {
 public:
 	[[nodiscard]] senp::ManagementOperationResult Start() override
 	{
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	[[nodiscard]] senp::ManagementOperationResult InstallDeveloperPackage(
 		std::wstring_view packagePath, bool enable) override
 	{
 		developerInstallPaths.emplace_back(packagePath);
 		developerInstallEnabled.push_back(enable);
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	[[nodiscard]] senp::ManagementOperationResult InstallBuiltInPackage(
 		std::wstring_view extensionId) override
 	{
 		lastBuiltInInstall = std::wstring(extensionId);
-		for (auto& extension : snapshot.extensions) {
-			if (extension.id != extensionId) continue;
-			extension.installed = true;
-			extension.enabled = true;
+		for (auto& extension : entries) {
+			if (extension.Id() != extensionId) continue;
+			senp::test::Revise(extension, { .installed = true, .enabled = true });
 		}
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	[[nodiscard]] senp::ManagementOperationResult UninstallBuiltInPackage(
 		std::wstring_view extensionId) override
 	{
 		lastBuiltInUninstall = std::wstring(extensionId);
 		if (failUninstall) return Failure();
-		for (auto& extension : snapshot.extensions) {
-			if (extension.id != extensionId) continue;
-			extension.installed = false;
-			extension.enabled = false;
+		for (auto& extension : entries) {
+			if (extension.Id() != extensionId) continue;
+			senp::test::Revise(extension, { .installed = false, .enabled = false });
 		}
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	[[nodiscard]] senp::ManagementOperationResult SetExtensionEnabled(
 		std::wstring_view extensionId, bool enabled) override
 	{
 		lastEnabledId = std::wstring(extensionId);
 		lastEnabledValue = enabled;
-		for (auto& extension : snapshot.extensions) {
-			if (extension.id != extensionId) continue;
-			extension.enabled = enabled;
+		for (auto& extension : entries) {
+			if (extension.Id() != extensionId) continue;
+			senp::test::Revise(extension, { .enabled = enabled });
 		}
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	[[nodiscard]] senp::ManagementOperationResult UninstallPackage(
 		std::wstring_view stateName) override
@@ -264,29 +265,49 @@ public:
 		if (failUninstall) return Failure();
 		const auto stem = std::wstring_view(stateName).substr(
 			0, stateName.size() > 5 ? stateName.size() - 5 : 0);
-		std::erase_if(snapshot.extensions, [&](const auto& extension) {
-			return extension.id == stem || extension.stateName == stateName;
+		std::erase_if(entries, [&](const auto& extension) {
+			return extension.Id() == stem || extension.StateName() == stateName;
 		});
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	[[nodiscard]] senp::ManagementOperationResult Refresh() override
 	{
-		return { senp::EManagementOperationStatus::Succeeded, snapshot };
+		return { senp::EManagementOperationStatus::Succeeded, Snapshot() };
 	}
 	void Stop() noexcept override {}
-	[[nodiscard]] senp::ManagementSnapshot Snapshot() const override { return snapshot; }
-	[[nodiscard]] std::uint64_t Revision() const override { return snapshot.revision; }
+	[[nodiscard]] senp::ManagementSnapshot Snapshot() const override
+	{
+		return { state, Revision(), entries };
+	}
+	[[nodiscard]] std::uint64_t Revision() const override { return revision.load(); }
+
+	void SetReady() { state = senp::EManagementState::Ready; }
+	void SetRevision(std::uint64_t value) noexcept { revision.store(value); }
+	void AddExtension(const senp::ExtensionListing& listing) { entries.emplace_back(listing); }
+	void AddExtension(senp::ExtensionDescriptor extension) { entries.push_back(std::move(extension)); }
+	void FailUninstall() noexcept { failUninstall = true; }
+	[[nodiscard]] const auto& LastBuiltInInstall() const noexcept { return lastBuiltInInstall; }
+	[[nodiscard]] const auto& LastBuiltInUninstall() const noexcept { return lastBuiltInUninstall; }
+	[[nodiscard]] const auto& LastEnabledId() const noexcept { return lastEnabledId; }
+	[[nodiscard]] const auto& LastPackageUninstall() const noexcept { return lastPackageUninstall; }
+	[[nodiscard]] bool LastEnabledValue() const noexcept { return lastEnabledValue; }
+	[[nodiscard]] const auto& DeveloperInstallPaths() const noexcept { return developerInstallPaths; }
+	[[nodiscard]] const auto& DeveloperInstallEnabled() const noexcept { return developerInstallEnabled; }
+
+private:
 
 	// A failed operation keeps the previous snapshot and carries the tool's
 	// diagnostic, as the real service does.
 	[[nodiscard]] senp::ManagementOperationResult Failure() const
 	{
-		auto failed = snapshot;
-		failed.diagnostic = L"package store busy";
-		return { senp::EManagementOperationStatus::Failed, std::move(failed) };
+		return { senp::EManagementOperationStatus::Failed, { state, Revision(), entries, L"package store busy" } };
 	}
 
-	senp::ManagementSnapshot snapshot;
+	// Runtime workers read revisions concurrently with UI invalidation. The
+	// descriptor cohort itself is populated before the runtime starts.
+	std::atomic<std::uint64_t> revision{};
+	senp::EManagementState state{ senp::EManagementState::Created };
+	std::vector<senp::ExtensionDescriptor> entries;
 	bool failUninstall = false;
 	std::wstring lastBuiltInInstall;
 	std::wstring lastBuiltInUninstall;
@@ -303,24 +324,27 @@ public:
 	~DropViewFixture()
 	{
 		tool.Close();
-		if (parent != nullptr) ::DestroyWindow(parent);
 	}
 	DropViewFixture(const DropViewFixture&) = delete;
 	DropViewFixture& operator=(const DropViewFixture&) = delete;
 
 	bool Initialize()
 	{
-		parent = ::CreateWindowExW(0, L"STATIC", L"Extensions drop test parent", WS_POPUP,
-			0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		if (parent == nullptr || !tool.Create(parent)) return false;
+		parent = CreateExtensionsParent(L"Extensions drop test parent");
+		if (!parent || !tool.Create(parent.get())) return false;
 		tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
-		service.snapshot.state = senp::EManagementState::Ready;
+		service.SetReady();
 		tool.SetManagementService(&service);
 		tool.SetExtensionsChangedCallback([this] { ++extensionsChanged; });
 		return true;
 	}
 
-	HWND parent = nullptr;
+	[[nodiscard]] auto& Tool() noexcept { return tool; }
+	[[nodiscard]] const auto& Service() const noexcept { return service; }
+	[[nodiscard]] int ExtensionsChanged() const noexcept { return extensionsChanged; }
+
+private:
+	cxx::ResourceHolder<&::DestroyWindow> parent;
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	FakeManagementService service;
 	int extensionsChanged = 0;
@@ -328,10 +352,8 @@ public:
 
 TEST(ExtensionsWorkbenchTool, CreatesNativeViewDuringSynchronousWindowMessages)
 {
-	const auto parent = ::CreateWindowExW(0, L"STATIC", L"Extensions test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions test parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	const bool created = tool.Create(parent);
@@ -341,7 +363,7 @@ TEST(ExtensionsWorkbenchTool, CreatesNativeViewDuringSynchronousWindowMessages)
 	const auto view = tool.GetHwnd();
 	ASSERT_NE(nullptr, view);
 	EXPECT_TRUE(::IsWindow(view));
-	EXPECT_EQ(parent, ::GetParent(view));
+	EXPECT_EQ(parent.get(), ::GetParent(view));
 	wchar_t className[64]{};
 	ASSERT_GT(::GetClassNameW(view, className, static_cast<int>(std::size(className))), 0);
 	EXPECT_STREQ(L"SakuraSenpExtensionsView", className);
@@ -357,12 +379,26 @@ TEST(ExtensionsWorkbenchTool, CreatesNativeViewDuringSynchronousWindowMessages)
 	EXPECT_FALSE(::IsWindow(view));
 }
 
+TEST(ExtensionsWorkbenchTool, NativeParentDestructionReleasesTheViewBeforeClose)
+{
+	auto parent = CreateExtensionsParent(L"Extensions teardown test parent");
+	ASSERT_NE(nullptr, parent.get());
+	workbench::extensions::CExtensionsWorkbenchTool tool;
+	ASSERT_TRUE(tool.Create(parent));
+	const auto view = tool.GetHwnd();
+	ASSERT_TRUE(::IsWindow(view));
+	parent.reset(nullptr);
+	EXPECT_FALSE(::IsWindow(view));
+	EXPECT_EQ(nullptr, tool.GetHwnd());
+	EXPECT_FALSE(SendDrop(view, { L"closed.senp" }));
+	tool.Close();
+	tool.Close();
+}
+
 TEST(ExtensionsWorkbenchTool, UsesOneCompactListWithoutSearchOrSectionHeaders)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions theme test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions theme test parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
@@ -374,8 +410,8 @@ TEST(ExtensionsWorkbenchTool, UsesOneCompactListWithoutSearchOrSectionHeaders)
 	EXPECT_EQ(nullptr, ::FindWindowExW(view, nullptr, L"EDIT", nullptr));
 
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"sakura.indent-rainbow",
 		.displayName = L"Indent Rainbow",
 		.version = L"0.1.0",
@@ -388,12 +424,14 @@ TEST(ExtensionsWorkbenchTool, UsesOneCompactListWithoutSearchOrSectionHeaders)
 	tool.SetManagementService(&service);
 
 	auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
-	palette.sideBar = { 0x10, 0x11, 0x12 };
-	palette.raised = { 0x20, 0x21, 0x22 };
-	palette.primaryText = { 0xD0, 0xD1, 0xD2 };
-	palette.disabledText = { 0x70, 0x71, 0x72 };
-	palette.accent = { 0x30, 0x90, 0xD0 };
-	palette.border = { 0x61, 0x62, 0x63 };
+	palette = palette.WithColors({
+		{ theme::ColorRole::SideBar, { 0x10, 0x11, 0x12 } },
+		{ theme::ColorRole::Raised, { 0x20, 0x21, 0x22 } },
+		{ theme::ColorRole::PrimaryText, { 0xD0, 0xD1, 0xD2 } },
+		{ theme::ColorRole::DisabledText, { 0x70, 0x71, 0x72 } },
+		{ theme::ColorRole::Accent, { 0x30, 0x90, 0xD0 } },
+		{ theme::ColorRole::Border, { 0x61, 0x62, 0x63 } },
+	});
 	tool.SetPalette(palette);
 
 	MemorySurface surface(480, 320);
@@ -401,23 +439,21 @@ TEST(ExtensionsWorkbenchTool, UsesOneCompactListWithoutSearchOrSectionHeaders)
 	ASSERT_EQ(0, surface.PrintClient(view));
 	// The first extension starts at the top of the ViewContainer body. There is
 	// no search header, Built-in section, Installed section, or README card.
-	EXPECT_EQ(palette.sideBar.ToColorRef(), surface.Pixel(2, 0));
-	EXPECT_EQ(palette.sideBar.ToColorRef(), surface.Pixel(2, 71));
+	EXPECT_EQ(palette.Color(theme::ColorRole::SideBar).ToColorRef(), surface.Pixel(2, 0));
+	EXPECT_EQ(palette.Color(theme::ColorRole::SideBar).ToColorRef(), surface.Pixel(2, 71));
 }
 
 TEST(ExtensionsWorkbenchTool, RuntimeDiagnosticJoinsTheBannerStrip)
 {
-	const auto parent = ::CreateWindowExW(0, L"STATIC", L"Extensions diagnostic parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions diagnostic parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"sakura.indent-rainbow",
 		.displayName = L"Indent Rainbow",
 		.installed = true,
@@ -448,17 +484,15 @@ TEST(ExtensionsWorkbenchTool, RuntimeDiagnosticJoinsTheBannerStrip)
 
 TEST(ExtensionsWorkbenchTool, AnInvalidListingRowGetsNoRowAction)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions invalid row parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions invalid row parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"pkg-broken",
 		.displayName = L"pkg-broken",
 		.installed = true,
@@ -473,17 +507,15 @@ TEST(ExtensionsWorkbenchTool, AnInvalidListingRowGetsNoRowAction)
 
 TEST(ExtensionsWorkbenchTool, AnInvalidListingRowShowsOnlyUninstall)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions invalid row parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions invalid row parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"pkg-broken",
 		.displayName = L"pkg-broken",
 		.installed = true,
@@ -504,17 +536,15 @@ TEST(ExtensionsWorkbenchTool, AnInvalidListingRowShowsOnlyUninstall)
 
 TEST(ExtensionsWorkbenchTool, UninstallsAnInvalidRowByItsStateFileName)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions invalid uninstall parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions invalid uninstall parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"pkg-broken",
 		.displayName = L"pkg-broken",
 		.installed = true,
@@ -523,35 +553,33 @@ TEST(ExtensionsWorkbenchTool, UninstallsAnInvalidRowByItsStateFileName)
 	});
 	tool.SetManagementService(&service);
 	int modals = 0;
-	tool.SetMessageBoxHook([&modals](HWND, const std::wstring&, const std::wstring&, UINT) {
+	tool.SetMessageBoxHook([&modals](WindowMessage::Handle, const std::wstring&, const std::wstring&, UINT) {
 		++modals;
 		return IDOK;
 	});
 
 	const auto uninstall = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL));
-	const HWND button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
+	const auto button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
 	ASSERT_NE(nullptr, button);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
 	// VS Code uninstalls on the click: no confirmation. The service is invoked
 	// with the state file name, never the manifest id of a corrupt state row.
 	EXPECT_EQ(0, modals);
-	EXPECT_EQ(L"pkg-broken.json", service.lastPackageUninstall);
+	EXPECT_EQ(L"pkg-broken.json", service.LastPackageUninstall());
 	EXPECT_EQ(nullptr, ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", nullptr));
 }
 
 TEST(ExtensionsWorkbenchTool, AnInstalledDeveloperRowShowsDisableAndUninstall)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions dev row parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions dev row parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"dev-pkg",
 		.displayName = L"Dev Package",
 		.installed = true,
@@ -570,17 +598,15 @@ TEST(ExtensionsWorkbenchTool, AnInstalledDeveloperRowShowsDisableAndUninstall)
 
 TEST(ExtensionsWorkbenchTool, TogglesADeveloperPackageEnabledStateFromItsRowButton)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions dev toggle parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions dev toggle parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"dev-pkg",
 		.displayName = L"Dev Package",
 		.installed = true,
@@ -590,11 +616,11 @@ TEST(ExtensionsWorkbenchTool, TogglesADeveloperPackageEnabledStateFromItsRowButt
 	tool.SetManagementService(&service);
 
 	const auto disable = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_DISABLE));
-	const HWND button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", disable.c_str());
+	const auto button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", disable.c_str());
 	ASSERT_NE(nullptr, button);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
-	EXPECT_EQ(L"dev-pkg", service.lastEnabledId);
-	EXPECT_FALSE(service.lastEnabledValue);
+	EXPECT_EQ(L"dev-pkg", service.LastEnabledId());
+	EXPECT_FALSE(service.LastEnabledValue());
 	// After disabling, the same slot flips to Enable.
 	const auto enable = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_ENABLE));
 	EXPECT_NE(nullptr, ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", enable.c_str()));
@@ -602,17 +628,15 @@ TEST(ExtensionsWorkbenchTool, TogglesADeveloperPackageEnabledStateFromItsRowButt
 
 TEST(ExtensionsWorkbenchTool, UninstallsADeveloperPackageWithTheStableIdStateName)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions dev uninstall parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions dev uninstall parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"dev-pkg",
 		.displayName = L"Dev Package",
 		.installed = true,
@@ -621,56 +645,54 @@ TEST(ExtensionsWorkbenchTool, UninstallsADeveloperPackageWithTheStableIdStateNam
 	});
 	tool.SetManagementService(&service);
 	int modals = 0;
-	tool.SetMessageBoxHook([&modals](HWND, const std::wstring&, const std::wstring&, UINT) {
+	tool.SetMessageBoxHook([&modals](WindowMessage::Handle, const std::wstring&, const std::wstring&, UINT) {
 		++modals;
 		return IDOK;
 	});
 
 	const auto uninstall = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL));
-	const HWND button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
+	const auto button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
 	ASSERT_NE(nullptr, button);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
 	EXPECT_EQ(0, modals);
 	// Uninstall for an installed package uses `<id>.json` as the state name.
-	EXPECT_EQ(L"dev-pkg.json", service.lastPackageUninstall);
+	EXPECT_EQ(L"dev-pkg.json", service.LastPackageUninstall());
 	EXPECT_EQ(nullptr, ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", nullptr));
 }
 
 TEST(ExtensionsWorkbenchTool, AFailedUninstallKeepsTheRowAndReportsTheDiagnostic)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions modal close parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions modal close parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	auto tool = std::make_unique<workbench::extensions::CExtensionsWorkbenchTool>();
 	ASSERT_TRUE(tool->Create(parent));
 	tool->Layout(RECT{ 0, 0, 480, 320 }, 96);
 	auto service = std::make_unique<FakeManagementService>();
-	service->snapshot.state = senp::EManagementState::Ready;
-	service->snapshot.extensions.push_back({
+	service->SetReady();
+	service->AddExtension({
 		.id = L"dev-pkg",
 		.displayName = L"Dev Package",
 		.installed = true,
 		.enabled = true,
 		.trust = L"developer",
 	});
-	service->failUninstall = true;
+	service->FailUninstall();
 	auto* toolPtr = tool.get();
 	tool->SetManagementService(service.get());
 	int changed = 0;
 	tool->SetExtensionsChangedCallback([&changed] { ++changed; });
 	std::vector<std::pair<std::wstring, std::wstring>> modals;
-	tool->SetMessageBoxHook([&modals](HWND, const std::wstring& message, const std::wstring& title, UINT) {
+	tool->SetMessageBoxHook([&modals](WindowMessage::Handle, const std::wstring& message, const std::wstring& title, UINT) {
 		modals.emplace_back(message, title);
 		return IDOK;
 	});
 
 	const auto uninstall = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL));
-	const HWND button = ::FindWindowExW(toolPtr->GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
+	const auto button = ::FindWindowExW(toolPtr->GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
 	ASSERT_NE(nullptr, button);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
-	EXPECT_EQ(L"dev-pkg.json", service->lastPackageUninstall);
+	EXPECT_EQ(L"dev-pkg.json", service->LastPackageUninstall());
 	ASSERT_EQ(1u, modals.size());
 	EXPECT_EQ(L"package store busy", modals[0].first);
 	EXPECT_EQ(std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL_FAILED)),
@@ -682,24 +704,22 @@ TEST(ExtensionsWorkbenchTool, AFailedUninstallKeepsTheRowAndReportsTheDiagnostic
 
 TEST(ExtensionsWorkbenchTool, AFailureModalThatClosesTheToolEndsTheUninstall)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions modal close parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions modal close parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	auto tool = std::make_unique<workbench::extensions::CExtensionsWorkbenchTool>();
 	ASSERT_TRUE(tool->Create(parent));
 	tool->Layout(RECT{ 0, 0, 480, 320 }, 96);
 	auto service = std::make_unique<FakeManagementService>();
-	service->snapshot.state = senp::EManagementState::Ready;
-	service->snapshot.extensions.push_back({
+	service->SetReady();
+	service->AddExtension({
 		.id = L"dev-pkg",
 		.displayName = L"Dev Package",
 		.installed = true,
 		.enabled = true,
 		.trust = L"developer",
 	});
-	service->failUninstall = true;
+	service->FailUninstall();
 	auto* toolPtr = tool.get();
 	tool->SetManagementService(service.get());
 	int changed = 0;
@@ -707,61 +727,96 @@ TEST(ExtensionsWorkbenchTool, AFailureModalThatClosesTheToolEndsTheUninstall)
 	// The failure report pumps messages: a Close() arriving there nulls the
 	// service and destroys the window. Nothing after the modal may use either.
 	int modals = 0;
-	tool->SetMessageBoxHook([toolPtr, &modals](HWND, const std::wstring&, const std::wstring&, UINT) {
+	tool->SetMessageBoxHook([toolPtr, &modals](WindowMessage::Handle, const std::wstring&, const std::wstring&, UINT) {
 		++modals;
 		toolPtr->Close();
 		return IDOK;
 	});
 
 	const auto uninstall = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL));
-	const HWND button = ::FindWindowExW(toolPtr->GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
+	const auto button = ::FindWindowExW(toolPtr->GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
 	ASSERT_NE(nullptr, button);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
 	EXPECT_EQ(1, modals);
-	EXPECT_EQ(L"dev-pkg.json", service->lastPackageUninstall);
+	EXPECT_EQ(L"dev-pkg.json", service->LastPackageUninstall());
 	EXPECT_EQ(0, changed);
 	EXPECT_EQ(nullptr, toolPtr->GetHwnd());
 }
 
 TEST(ExtensionsWorkbenchTool, AFailedBuiltInUninstallReportsThroughTheModalSeam)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions built-in failure parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions built-in failure parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"sakura-indent-rainbow",
 		.displayName = L"Indent Rainbow",
 		.installed = true,
 		.builtIn = true,
 		.enabled = true,
 	});
-	service.failUninstall = true;
+	service.FailUninstall();
 	tool.SetManagementService(&service);
 	int changed = 0;
 	tool.SetExtensionsChangedCallback([&changed] { ++changed; });
 	// Built-in failures use the same seam as every other modal, so a Close()
 	// during them falls under the same post-modal rule.
 	std::vector<std::wstring> titles;
-	tool.SetMessageBoxHook([&titles](HWND, const std::wstring&, const std::wstring& title, UINT) {
+	tool.SetMessageBoxHook([&titles](WindowMessage::Handle, const std::wstring&, const std::wstring& title, UINT) {
 		titles.push_back(title);
 		return IDOK;
 	});
 
 	const auto uninstall = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL));
-	const HWND button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
+	const auto button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstall.c_str());
 	ASSERT_NE(nullptr, button);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
-	EXPECT_EQ(L"sakura-indent-rainbow", service.lastBuiltInUninstall);
+	EXPECT_EQ(L"sakura-indent-rainbow", service.LastBuiltInUninstall());
 	ASSERT_EQ(1u, titles.size());
 	EXPECT_EQ(std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_UNINSTALL_FAILED)), titles[0]);
 	EXPECT_EQ(0, changed);
+}
+
+TEST(ExtensionsWorkbenchTool, FailedTrustPromptNeverInstallsThePackage)
+{
+	DropViewFixture fixture;
+	ASSERT_TRUE(fixture.Initialize());
+	TemporaryPackageFile package(L".senp");
+	ASSERT_TRUE(package.IsValid());
+	for (const bool throws : { false, true }) {
+		int calls = 0;
+		fixture.Tool().SetMessageBoxHook([&](auto, const std::wstring&, const std::wstring&, UINT) {
+			++calls;
+			if (throws) throw std::runtime_error("prompt failed");
+			return 0;
+		});
+		ASSERT_TRUE(SendDrop(fixture.Tool().GetHwnd(), { package.Path().wstring() }));
+		EXPECT_EQ(1, calls);
+		EXPECT_TRUE(fixture.Service().DeveloperInstallPaths().empty());
+		EXPECT_EQ(0, fixture.ExtensionsChanged());
+	}
+}
+
+TEST(ExtensionsWorkbenchTool, ReplacingTheServiceDuringThePromptDiscardsTheTrustChoice)
+{
+	FakeManagementService replacement;
+	DropViewFixture fixture;
+	ASSERT_TRUE(fixture.Initialize());
+	TemporaryPackageFile package(L".senp");
+	ASSERT_TRUE(package.IsValid());
+	fixture.Tool().SetMessageBoxHook([&](auto, const std::wstring&, const std::wstring&, UINT) {
+		fixture.Tool().SetManagementService(&replacement);
+		return IDYES;
+	});
+	ASSERT_TRUE(SendDrop(fixture.Tool().GetHwnd(), { package.Path().wstring() }));
+	EXPECT_TRUE(fixture.Service().DeveloperInstallPaths().empty());
+	EXPECT_TRUE(replacement.DeveloperInstallPaths().empty());
+	EXPECT_EQ(0, fixture.ExtensionsChanged());
 }
 
 TEST(ExtensionsWorkbenchTool, AModalDuringDeveloperInstallRunsNoServiceCall)
@@ -770,19 +825,19 @@ TEST(ExtensionsWorkbenchTool, AModalDuringDeveloperInstallRunsNoServiceCall)
 	ASSERT_TRUE(fixture.Initialize());
 	TemporaryPackageFile package(L".senp");
 	ASSERT_TRUE(package.IsValid());
-	auto* toolPtr = &fixture.tool;
-	fixture.tool.SetMessageBoxHook([toolPtr](HWND, const std::wstring&, const std::wstring&, UINT) {
+	auto* toolPtr = &fixture.Tool();
+	fixture.Tool().SetMessageBoxHook([toolPtr](WindowMessage::Handle, const std::wstring&, const std::wstring&, UINT) {
 		// A Close() arriving while the confirmation modal pumps messages must
 		// not let the handler reach the nulled service afterwards.
 		toolPtr->Close();
 		return IDYES;
 	});
 	// The drop path drives InstallDeveloperPackagePath's modal per package.
-	const HWND view = toolPtr->GetHwnd();
+	const auto view = toolPtr->GetHwnd();
 	ASSERT_NE(nullptr, view);
 	(void)SendDrop(view, { package.Path().wstring() });
-	EXPECT_TRUE(fixture.service.developerInstallPaths.empty());
-	EXPECT_TRUE(fixture.service.developerInstallEnabled.empty());
+	EXPECT_TRUE(fixture.Service().DeveloperInstallPaths().empty());
+	EXPECT_TRUE(fixture.Service().DeveloperInstallEnabled().empty());
 	EXPECT_EQ(nullptr, toolPtr->GetHwnd());
 }
 
@@ -793,21 +848,17 @@ TEST(ExtensionsWorkbenchTool, RowStatusPaintsTheWindowExclusionBeforeThePackageS
 	using Kind = workbench::SenpWindowExtensionExclusionKind;
 	const auto label = [](UINT id) { return std::wstring(CSelectLang::LoadStringW(id)); };
 
-	senp::ExtensionDescriptor extension;
-	extension.id = L"dev.extension";
-	extension.installed = true;
-	extension.enabled = true;
-	extension.runtime.schemaVersion = 2;
+	senp::ExtensionDescriptor extension({ .id = L"dev.extension", .installed = true, .enabled = true });
 
 	// No exclusion: the row reports the runtime compatibility a package listed
 	// for another ABI carries, then the plain enable state.
-	extension.runtime.compatible = false;
+	senp::test::Revise(extension, { .runtime = senp::RuntimeContribution{ 2, {}, {}, {}, false } });
 	EXPECT_EQ(label(STR_WORKBENCH_EXTENSIONS_STATUS_INCOMPATIBLE),
 		Tool::ComposeExtensionRowStatus(extension, nullptr));
-	extension.runtime.compatible = true;
+	senp::test::Revise(extension, { .runtime = senp::RuntimeContribution{ 2, {} } });
 	EXPECT_EQ(label(STR_WORKBENCH_EXTENSIONS_STATUS_ENABLED),
 		Tool::ComposeExtensionRowStatus(extension, nullptr));
-	extension.builtIn = true;
+	senp::test::Revise(extension, { .builtIn = true });
 	EXPECT_EQ(label(STR_WORKBENCH_EXTENSIONS_STATUS_BUILT_IN),
 		Tool::ComposeExtensionRowStatus(extension, nullptr));
 
@@ -824,21 +875,19 @@ TEST(ExtensionsWorkbenchTool, RowStatusPaintsTheWindowExclusionBeforeThePackageS
 		Tool::ComposeExtensionRowStatus(extension, &unsupported));
 
 	// An invalid listing row still wins over every other status.
-	extension.invalidCode = L"checksumMismatch";
+	senp::test::Revise(extension, { .invalidCode = L"checksumMismatch" });
 	EXPECT_TRUE(Tool::ComposeExtensionRowStatus(extension, &conflict)
 		.starts_with(label(STR_WORKBENCH_EXTENSIONS_STATUS_INVALID)));
 
 	// The painted row consumes the query the window hands it.
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions status test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions status test parent");
+	ASSERT_NE(nullptr, parent.get());
 	Tool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back(extension);
+	service.SetReady();
+	service.AddExtension(extension);
 	tool.SetManagementService(&service);
 	int queries = 0;
 	tool.SetExtensionExclusionQuery([&](std::wstring_view id) {
@@ -855,17 +904,15 @@ TEST(ExtensionsWorkbenchTool, RowStatusPaintsTheWindowExclusionBeforeThePackageS
 
 TEST(ExtensionsWorkbenchTool, InstallsAnAvailableBuiltInFromItsRowButton)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions install test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions install test parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"sakura-indent-rainbow",
 		.displayName = L"Indent Rainbow",
 		.version = L"0.1.0",
@@ -879,11 +926,11 @@ TEST(ExtensionsWorkbenchTool, InstallsAnAvailableBuiltInFromItsRowButton)
 	tool.SetExtensionsChangedCallback([&extensionsChanged] { ++extensionsChanged; });
 
 	auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
-	palette.buttonBackground = { 0x11, 0x82, 0xC4 };
+	palette = palette.WithColors({ { theme::ColorRole::ButtonBackground, { 0x11, 0x82, 0xC4 } } });
 	tool.SetPalette(palette);
 	const auto installLabel = ExtensionActionLabel(false);
 	const auto uninstallLabel = ExtensionActionLabel(true);
-	const HWND button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", installLabel.c_str());
+	const auto button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", installLabel.c_str());
 	ASSERT_NE(nullptr, button);
 	EXPECT_NE(0L, ::GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE);
 	EXPECT_NE(0L, ::GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP);
@@ -904,25 +951,25 @@ TEST(ExtensionsWorkbenchTool, InstallsAnAvailableBuiltInFromItsRowButton)
 	constexpr COLORREF sentinel = RGB(0x64, 0x24, 0x13);
 	ASSERT_TRUE(::SetPixelV(surface.Dc(), 2, 2, sentinel));
 	ASSERT_EQ(1, ::SendMessageW(button, WM_ERASEBKGND,
-		reinterpret_cast<WPARAM>(surface.Dc()), 0));
+		WindowMessage::ToWord(surface.Dc()), 0));
 	EXPECT_EQ(sentinel, surface.Pixel(2, 2));
 	const DRAWITEMSTRUCT draw{ ODT_BUTTON, static_cast<UINT>(::GetDlgCtrlID(button)), 0,
 		ODA_DRAWENTIRE, 0, button, surface.Dc(), RECT{ 0, 0, expectedInstallWidth, 16 }, 0 };
 	ASSERT_EQ(TRUE, ::SendMessageW(tool.GetHwnd(), WM_DRAWITEM, draw.CtlID,
-		reinterpret_cast<LPARAM>(&draw)));
+		WindowMessage::ToLong(&draw)));
 	EXPECT_EQ(sentinel, surface.Pixel(2, 2));
 	ASSERT_EQ(0, surface.PrintClient(button));
 	EXPECT_EQ(sentinel, surface.Pixel(2, 2));
 	MemorySurface viewport(480, 320);
 	ASSERT_TRUE(viewport.IsValid());
 	ASSERT_EQ(0, viewport.PrintClient(tool.GetHwnd()));
-	EXPECT_EQ(palette.buttonBackground.ToColorRef(), viewport.Pixel(bounds.left + 2, bounds.top + 2));
+	EXPECT_EQ(palette.Color(theme::ColorRole::ButtonBackground).ToColorRef(), viewport.Pixel(bounds.left + 2, bounds.top + 2));
 
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
-	EXPECT_EQ(L"sakura-indent-rainbow", service.lastBuiltInInstall);
+	EXPECT_EQ(L"sakura-indent-rainbow", service.LastBuiltInInstall());
 	EXPECT_EQ(1, extensionsChanged);
 	EXPECT_EQ(nullptr, ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", installLabel.c_str()));
-	const HWND uninstall = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstallLabel.c_str());
+	const auto uninstall = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstallLabel.c_str());
 	ASSERT_NE(nullptr, uninstall);
 	RECT uninstallBounds{};
 	ASSERT_TRUE(::GetWindowRect(uninstall, &uninstallBounds));
@@ -939,17 +986,15 @@ TEST(ExtensionsWorkbenchTool, InstallsAnAvailableBuiltInFromItsRowButton)
 
 TEST(ExtensionsWorkbenchTool, UninstallsAnInstalledBuiltInFromItsRowButton)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions uninstall test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions uninstall test parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"sakura-indent-rainbow",
 		.displayName = L"Indent Rainbow",
 		.version = L"0.1.0",
@@ -965,7 +1010,7 @@ TEST(ExtensionsWorkbenchTool, UninstallsAnInstalledBuiltInFromItsRowButton)
 
 	const auto installLabel = ExtensionActionLabel(false);
 	const auto uninstallLabel = ExtensionActionLabel(true);
-	const HWND button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstallLabel.c_str());
+	const auto button = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstallLabel.c_str());
 	ASSERT_NE(nullptr, button);
 	RECT bounds{};
 	ASSERT_TRUE(::GetWindowRect(button, &bounds));
@@ -979,10 +1024,10 @@ TEST(ExtensionsWorkbenchTool, UninstallsAnInstalledBuiltInFromItsRowButton)
 	EXPECT_EQ(66, bounds.bottom);
 	EXPECT_EQ(expectedUninstallWidth, bounds.right - bounds.left);
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
-	EXPECT_EQ(L"sakura-indent-rainbow", service.lastBuiltInUninstall);
+	EXPECT_EQ(L"sakura-indent-rainbow", service.LastBuiltInUninstall());
 	EXPECT_EQ(1, extensionsChanged);
 	EXPECT_EQ(nullptr, ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", uninstallLabel.c_str()));
-	const HWND install = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", installLabel.c_str());
+	const auto install = ::FindWindowExW(tool.GetHwnd(), nullptr, L"BUTTON", installLabel.c_str());
 	ASSERT_NE(nullptr, install);
 	RECT installBounds{};
 	ASSERT_TRUE(::GetWindowRect(install, &installBounds));
@@ -998,16 +1043,14 @@ TEST(ExtensionsWorkbenchTool, UninstallsAnInstalledBuiltInFromItsRowButton)
 
 TEST(ExtensionsWorkbenchTool, ComposesRowStatusAndSecondaryActionAcrossWidthsAndThemes)
 {
-	const auto parent = ::CreateWindowExW(0, L"STATIC", L"Extensions viewport test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions viewport test parent");
+	ASSERT_NE(nullptr, parent.get());
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 400, 320 }, 96);
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.extensions.push_back({
+	service.SetReady();
+	service.AddExtension({
 		.id = L"sakura-viewport-fixture",
 		.displayName = L"Extension fixture",
 		.version = L"0.1.0",
@@ -1039,7 +1082,7 @@ TEST(ExtensionsWorkbenchTool, ComposesRowStatusAndSecondaryActionAcrossWidthsAnd
 	for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
 		const auto palette = theme::CThemeService::PaletteFor(mode);
 		tool.SetPalette(palette);
-		const COLORREF background = palette.sideBar.ToColorRef();
+		const COLORREF background = palette.Color(theme::ColorRole::SideBar).ToColorRef();
 		for (const int width : { 400, 280, 218, 400 }) {
 			SCOPED_TRACE(width);
 			tool.Layout(RECT{ 0, 0, width, 320 }, 96);
@@ -1058,7 +1101,7 @@ TEST(ExtensionsWorkbenchTool, ComposesRowStatusAndSecondaryActionAcrossWidthsAnd
 
 			::SendMessageW(button, WM_MOUSEMOVE, 0, MAKELPARAM(1, 1));
 			ASSERT_EQ(0, surface.PrintClient(view));
-			EXPECT_EQ(palette.listHoverBackground.ToColorRef(), surface.Pixel(action.left + 1, action.top + 1));
+			EXPECT_EQ(palette.Color(theme::ColorRole::ListHoverBackground).ToColorRef(), surface.Pixel(action.left + 1, action.top + 1));
 			::SendMessageW(button, WM_MOUSELEAVE, 0, 0);
 		}
 	}
@@ -1073,17 +1116,17 @@ TEST(ExtensionsWorkbenchTool, InstallsOneDroppedSenpPackageAfterDeveloperConfirm
 
 	const std::wstring path = package.Path().wstring();
 	{
-		dialog::ModalDialogCloser closer([](HWND dialog) {
+		dialog::ModalDialogCloser closer([](WindowMessage::Handle dialog) {
 			::SendMessageW(dialog, WM_COMMAND, MAKELONG(IDYES, BN_CLICKED), 0);
 		});
-		ASSERT_TRUE(SendDrop(fixture.tool.GetHwnd(), { path }));
+		ASSERT_TRUE(SendDrop(fixture.Tool().GetHwnd(), { path }));
 	}
 
-	ASSERT_EQ(1u, fixture.service.developerInstallPaths.size());
-	EXPECT_EQ(path, fixture.service.developerInstallPaths.front());
-	ASSERT_EQ(1u, fixture.service.developerInstallEnabled.size());
-	EXPECT_TRUE(fixture.service.developerInstallEnabled.front());
-	EXPECT_EQ(1, fixture.extensionsChanged);
+	ASSERT_EQ(1u, fixture.Service().DeveloperInstallPaths().size());
+	EXPECT_EQ(path, fixture.Service().DeveloperInstallPaths().front());
+	ASSERT_EQ(1u, fixture.Service().DeveloperInstallEnabled().size());
+	EXPECT_TRUE(fixture.Service().DeveloperInstallEnabled().front());
+	EXPECT_EQ(1, fixture.ExtensionsChanged());
 }
 
 TEST(ExtensionsWorkbenchTool, InstallsMultipleDroppedSenpPackagesInOrder)
@@ -1097,17 +1140,17 @@ TEST(ExtensionsWorkbenchTool, InstallsMultipleDroppedSenpPackagesInOrder)
 	const std::vector<std::wstring> paths{ first.Path().wstring(), second.Path().wstring() };
 
 	{
-		dialog::ModalDialogCloser closer([](HWND dialog) {
+		dialog::ModalDialogCloser closer([](WindowMessage::Handle dialog) {
 			::SendMessageW(dialog, WM_COMMAND, MAKELONG(IDYES, BN_CLICKED), 0);
 		});
-		ASSERT_TRUE(SendDrop(fixture.tool.GetHwnd(), paths));
+		ASSERT_TRUE(SendDrop(fixture.Tool().GetHwnd(), paths));
 	}
 
-	EXPECT_EQ(paths, fixture.service.developerInstallPaths);
-	ASSERT_EQ(2u, fixture.service.developerInstallEnabled.size());
-	EXPECT_TRUE(fixture.service.developerInstallEnabled[0]);
-	EXPECT_TRUE(fixture.service.developerInstallEnabled[1]);
-	EXPECT_EQ(2, fixture.extensionsChanged);
+	EXPECT_EQ(paths, fixture.Service().DeveloperInstallPaths());
+	ASSERT_EQ(2u, fixture.Service().DeveloperInstallEnabled().size());
+	EXPECT_TRUE(fixture.Service().DeveloperInstallEnabled()[0]);
+	EXPECT_TRUE(fixture.Service().DeveloperInstallEnabled()[1]);
+	EXPECT_EQ(2, fixture.ExtensionsChanged());
 }
 
 TEST(ExtensionsWorkbenchTool, RejectsDroppedBatchAtomicallyWhenAnyPathIsNotSenp)
@@ -1121,15 +1164,15 @@ TEST(ExtensionsWorkbenchTool, RejectsDroppedBatchAtomicallyWhenAnyPathIsNotSenp)
 	const std::vector<std::wstring> paths{ valid.Path().wstring(), invalid.Path().wstring() };
 
 	{
-		dialog::ModalDialogCloser closer([](HWND dialog) {
+		dialog::ModalDialogCloser closer([](WindowMessage::Handle dialog) {
 			::SendMessageW(dialog, WM_COMMAND, MAKELONG(IDOK, BN_CLICKED), 0);
 		});
-		ASSERT_TRUE(SendDrop(fixture.tool.GetHwnd(), paths));
+		ASSERT_TRUE(SendDrop(fixture.Tool().GetHwnd(), paths));
 	}
 
-	EXPECT_TRUE(fixture.service.developerInstallPaths.empty());
-	EXPECT_TRUE(fixture.service.developerInstallEnabled.empty());
-	EXPECT_EQ(0, fixture.extensionsChanged);
+	EXPECT_TRUE(fixture.Service().DeveloperInstallPaths().empty());
+	EXPECT_TRUE(fixture.Service().DeveloperInstallEnabled().empty());
+	EXPECT_EQ(0, fixture.ExtensionsChanged());
 }
 
 TEST(ExtensionsWorkbenchTool, RejectsDroppedBatchAtomicallyWhenOverPackageLimit)
@@ -1145,25 +1188,26 @@ TEST(ExtensionsWorkbenchTool, RejectsDroppedBatchAtomicallyWhenOverPackageLimit)
 	}
 	std::vector<std::wstring> paths;
 	paths.reserve(packages.size());
-	for (const auto& package : packages) paths.push_back(package.Path().wstring());
+	std::ranges::transform(packages, std::back_inserter(paths),
+		[](const auto& package) { return package.Path().wstring(); });
 
 	{
-		dialog::ModalDialogCloser closer([](HWND dialog) {
+		dialog::ModalDialogCloser closer([](WindowMessage::Handle dialog) {
 			::SendMessageW(dialog, WM_COMMAND, MAKELONG(IDOK, BN_CLICKED), 0);
 		});
-		ASSERT_TRUE(SendDrop(fixture.tool.GetHwnd(), paths));
+		ASSERT_TRUE(SendDrop(fixture.Tool().GetHwnd(), paths));
 	}
 
-	EXPECT_TRUE(fixture.service.developerInstallPaths.empty());
-	EXPECT_TRUE(fixture.service.developerInstallEnabled.empty());
-	EXPECT_EQ(0, fixture.extensionsChanged);
+	EXPECT_TRUE(fixture.Service().DeveloperInstallPaths().empty());
+	EXPECT_TRUE(fixture.Service().DeveloperInstallEnabled().empty());
+	EXPECT_EQ(0, fixture.ExtensionsChanged());
 }
 
 TEST(ExtensionsWorkbenchTool, RuntimeInvalidationRequeuesLinesCachedBeforeInstall)
 {
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
-	service.snapshot.revision = 1;
+	service.SetReady();
+	service.SetRevision(1);
 	auto runtime = senp::CreateWin32SenpRuntimeService(service);
 	ASSERT_TRUE(runtime->Start());
 
@@ -1178,7 +1222,7 @@ TEST(ExtensionsWorkbenchTool, RuntimeInvalidationRequeuesLinesCachedBeforeInstal
 	ASSERT_TRUE(completed.has_value());
 	EXPECT_TRUE(completed->empty());
 
-	service.snapshot.revision = 2;
+	service.SetRevision(2);
 	runtime->NotifyExtensionsChanged();
 	// The pre-install empty result cannot satisfy the first post-install paint.
 	EXPECT_FALSE(runtime->RequestIndentDecorations(line, 4, 0).has_value());
@@ -1193,10 +1237,8 @@ TEST(ExtensionsWorkbenchTool, RuntimeInvalidationRequeuesLinesCachedBeforeInstal
 
 TEST(ExtensionsWorkbenchTool, UsesSharedOverlayScrollbarForOverflowingViews)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Extensions scroll test parent", WS_POPUP,
-		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
-	WindowGuard parentGuard(parent);
+	auto parent = CreateExtensionsParent(L"Extensions scroll test parent");
+	ASSERT_NE(nullptr, parent.get());
 
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
@@ -1206,9 +1248,9 @@ TEST(ExtensionsWorkbenchTool, UsesSharedOverlayScrollbarForOverflowingViews)
 	EXPECT_EQ(0, ::GetWindowLongPtrW(view, GWL_STYLE) & WS_VSCROLL);
 
 	FakeManagementService service;
-	service.snapshot.state = senp::EManagementState::Ready;
+	service.SetReady();
 	for (int index = 0; index < 8; ++index) {
-		service.snapshot.extensions.push_back({
+		service.AddExtension({
 			.id = L"sakura.builtin-" + std::to_wstring(index),
 			.displayName = L"Built-in Extension",
 			.version = L"0.1.0",
@@ -1220,7 +1262,7 @@ TEST(ExtensionsWorkbenchTool, UsesSharedOverlayScrollbarForOverflowingViews)
 	}
 	tool.SetManagementService(&service);
 
-	const HWND scrollbar = ::FindWindowExW(
+	const auto scrollbar = ::FindWindowExW(
 		view, nullptr, L"SakuraWorkbenchOverlayScrollbar", nullptr);
 	ASSERT_NE(nullptr, scrollbar);
 	EXPECT_NE(0L, ::GetWindowLongPtrW(scrollbar, GWL_STYLE) & WS_VISIBLE);

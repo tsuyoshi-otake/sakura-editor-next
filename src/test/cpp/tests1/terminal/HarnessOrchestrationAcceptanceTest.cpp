@@ -13,6 +13,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <string_view>
 #include <thread>
@@ -68,14 +69,12 @@ terminal::TerminalLaunchOptions CmdLaunch()
 	wchar_t systemDirectory[MAX_PATH]{};
 	const auto length = ::GetSystemDirectoryW(systemDirectory,
 		static_cast<UINT>(std::size(systemDirectory)));
-	terminal::TerminalLaunchOptions launch;
+	std::wstring executable;
 	if (length != 0 && length < std::size(systemDirectory)) {
-		launch.executablePath.assign(systemDirectory, length);
-		launch.executablePath += L"\\cmd.exe";
+		executable.assign(systemDirectory, length);
+		executable += L"\\cmd.exe";
 	}
-	launch.arguments = { L"/d", L"/q" };
-	launch.initialSize = { 80, 24 };
-	return launch;
+	return { std::move(executable), { L"/d", L"/q" }, {}, { 80, 24 } };
 }
 
 terminal::TerminalTargetCoordinate CoordinateBase()
@@ -91,68 +90,51 @@ terminal::TerminalTargetCoordinate CoordinateBase()
 
 HarnessBridgeTargetDescriptor Authority(const terminal::TerminalTargetCoordinate& coordinate)
 {
-	HarnessBridgeTargetDescriptor authority;
-	authority.profileId = coordinate.profileId;
-	authority.profileGeneration = coordinate.profileGeneration.value;
-	authority.editorId = coordinate.editorId.value;
-	authority.bridgeEpoch = coordinate.bridgeEpoch.value;
-	authority.runtimeGeneration = coordinate.runtimeGeneration.value;
-	authority.instanceGeneration = coordinate.instanceGeneration;
-	authority.sessionId = coordinate.sessionId.value;
-	authority.windowId = coordinate.windowId.value;
-	authority.paneId = coordinate.paneId.value;
-	authority.instanceId = coordinate.instanceId.value;
-	return authority;
+	return {
+		.profileId = coordinate.profileId, .profileGeneration = coordinate.profileGeneration.value,
+		.editorId = coordinate.editorId.value, .bridgeEpoch = coordinate.bridgeEpoch.value,
+		.runtimeGeneration = coordinate.runtimeGeneration.value, .instanceGeneration = coordinate.instanceGeneration,
+		.sessionId = coordinate.sessionId.value, .windowId = coordinate.windowId.value,
+		.paneId = coordinate.paneId.value, .instanceId = coordinate.instanceId.value,
+	};
 }
 
 terminal::TerminalInputBatch EchoBatch(const std::uint8_t operation,
 	const terminal::TerminalTargetCoordinate& target, const std::u16string_view marker)
 {
-	terminal::TerminalInputBatch batch;
-	batch.operationId = Operation(operation);
-	batch.target = target;
-	batch.actions.push_back({ terminal::TerminalInputActionKind::LiteralText,
-		u"echo " + std::u16string(marker), {} });
-	batch.actions.push_back({ terminal::TerminalInputActionKind::NamedKey,
-		{}, terminal::TerminalNamedKey::Enter });
-	batch.deadline = std::chrono::steady_clock::now() + 2s;
-	return batch;
+	return { Operation(operation), target, {
+		{ terminal::TerminalInputActionKind::LiteralText, u"echo " + std::u16string(marker), {} },
+		{ terminal::TerminalInputActionKind::NamedKey, {}, terminal::TerminalNamedKey::Enter } },
+		1, std::chrono::steady_clock::now() + 2s };
 }
 
 bool Contains(const terminal::TerminalCaptureResult& capture, const std::u16string_view marker)
 {
-	for (const auto& line : capture.lines) {
-		if (line.text.find(marker) != std::u16string::npos) return true;
-	}
-	return false;
+	return std::ranges::any_of(capture.lines, [marker](const auto& line) {
+		return line.Text().find(marker) != std::u16string::npos;
+	});
 }
 
 terminal::TerminalCaptureResult Capture(terminal::CTerminalRuntimeService& runtime,
 	const std::uint8_t operation, const terminal::TerminalTargetCoordinate& target,
 	const std::optional<terminal::TerminalCaptureCursor>& since = std::nullopt)
 {
-	terminal::TerminalCaptureRequest request;
-	request.operationId = Operation(operation);
-	request.target = target;
-	request.startLine = -1000;
-	request.endLine = 1000;
-	request.since = since;
-	request.deadline = std::chrono::steady_clock::now() + 1s;
-	return runtime.Capture(request);
+	return runtime.Capture({ Operation(operation), target, -1000, 1000, false, since, {},
+		std::chrono::steady_clock::now() + 1s });
 }
 
 bool WaitForMarker(terminal::CTerminalRuntimeService& runtime,
 	const terminal::TerminalInstanceId instance,
 	const terminal::TerminalTargetCoordinate& target,
 	const std::u16string_view marker,
-	terminal::TerminalCaptureResult& capture)
+	std::optional<terminal::TerminalCaptureResult>& capture)
 {
 	const auto deadline = std::chrono::steady_clock::now() + 5s;
 	while (std::chrono::steady_clock::now() < deadline) {
 		static_cast<void>(runtime.DrainOutput(instance));
-		capture = Capture(runtime, 90, target);
-		if (capture.code == terminal::TerminalCaptureResultCode::Succeeded
-			&& Contains(capture, marker)) return true;
+		capture.emplace(Capture(runtime, 90, target));
+		if (capture->code == terminal::TerminalCaptureResultCode::Succeeded
+			&& Contains(*capture, marker)) return true;
 		std::this_thread::sleep_for(10ms);
 	}
 	return false;
@@ -169,37 +151,36 @@ TEST(HarnessOrchestrationAcceptance, TwoHiddenConPtyHarnessesReceiveBoundedWorkA
 		GTEST_SKIP() << "ConPTY orchestration acceptance requires Windows 11.";
 	}
 	const auto launch = CmdLaunch();
-	if (launch.executablePath.empty()) GTEST_SKIP() << "cmd.exe is unavailable.";
+	if (launch.ExecutablePath().empty()) GTEST_SKIP() << "cmd.exe is unavailable.";
 
-	terminal::TerminalRuntimeServiceDependencies dependencies;
-	dependencies.createSession = [](terminal::TerminalSessionCallbacks callbacks) {
+	auto boundCreateSession = [](terminal::TerminalSessionCallbacks callbacks) {
 		return std::make_unique<terminal::CTerminalSession>(
 			terminal::CreateConPtyTerminalBackend(), std::move(callbacks));
 	};
-	dependencies.coordinateBase = CoordinateBase();
+	auto boundCoordinateBase = CoordinateBase();
+	terminal::TerminalRuntimeServiceDependencies dependencies{
+		std::move(boundCreateSession), {}, {},
+		{}, std::move(boundCoordinateBase), {}, { 80, 24 } };
 	terminal::CTerminalRuntimeService runtime(std::move(dependencies));
 
-	terminal::TerminalSessionCreateRequest create;
-	create.operationId = Operation(1);
-	create.name = "acceptance";
-	create.launch = launch;
+	const terminal::TerminalSessionCreateRequest create{ .operationId = Operation(1), .name = "acceptance", .launch = launch };
 	const auto first = runtime.CreateSession(create);
 	if (first.code == terminal::TerminalRuntimeOperationCode::InternalError
 		&& first.instanceId) {
 		const auto* failed = runtime.Instance(*first.instanceId);
-		if (failed && failed->Snapshot().errorCode != 0
-			&& IsConPtyUnavailableError(failed->Snapshot().errorCode)) {
+		if (failed && failed->Snapshot().activity.errorCode != 0
+			&& IsConPtyUnavailableError(failed->Snapshot().activity.errorCode)) {
 			GTEST_SKIP() << "ConPTY is unavailable.";
 		}
 	}
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, first.code);
 	ASSERT_TRUE(first.sessionId && first.paneId && first.instanceId);
 
-	terminal::TerminalPaneSplitRequest split;
-	split.operationId = Operation(2);
-	split.paneId = *first.paneId;
-	split.orientation = terminal::TerminalPaneOrientation::Vertical;
-	split.launch = launch;
+	const terminal::TerminalPaneSplitRequest split{
+		.operationId = Operation(2),
+		.paneId = *first.paneId,
+		.orientation = terminal::TerminalPaneOrientation::Vertical,
+		.launch = launch };
 	const auto second = runtime.SplitPane(split);
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, second.code);
 	ASSERT_TRUE(second.paneId && second.instanceId);
@@ -208,8 +189,8 @@ TEST(HarnessOrchestrationAcceptance, TwoHiddenConPtyHarnessesReceiveBoundedWorkA
 	const auto* secondInstance = runtime.Instance(*second.instanceId);
 	ASSERT_NE(nullptr, firstInstance);
 	ASSERT_NE(nullptr, secondInstance);
-	const auto firstTarget = firstInstance->Snapshot().coordinate;
-	const auto secondTarget = secondInstance->Snapshot().coordinate;
+	const auto firstTarget = firstInstance->Snapshot().Coordinate();
+	const auto secondTarget = secondInstance->Snapshot().Coordinate();
 	const auto firstIdentity = runtime.GetProcessIdentity(firstTarget);
 	const auto secondIdentity = runtime.GetProcessIdentity(secondTarget);
 	ASSERT_TRUE(firstIdentity && secondIdentity);
@@ -218,47 +199,46 @@ TEST(HarnessOrchestrationAcceptance, TwoHiddenConPtyHarnessesReceiveBoundedWorkA
 	ASSERT_TRUE(firstProcess);
 	ASSERT_TRUE(secondProcess);
 
-	terminal::TerminalPaneSelectRequest select;
-	select.operationId = Operation(3);
-	select.paneId = *first.paneId;
+	const terminal::TerminalPaneSelectRequest select{ .operationId = Operation(3), .paneId = *first.paneId };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime.SelectPane(select).code);
 
 	const auto firstBatch = EchoBatch(4, firstTarget, u"SAKURA_ACCEPTANCE_FIRST");
 	const auto secondBatch = EchoBatch(5, secondTarget, u"SAKURA_ACCEPTANCE_SECOND");
-	terminal::TerminalInputResult firstInput;
-	terminal::TerminalInputResult secondInput;
-	std::thread firstWriter([&] { firstInput = runtime.QueueInputBatch(firstBatch); });
-	std::thread secondWriter([&] { secondInput = runtime.QueueInputBatch(secondBatch); });
+	std::optional<terminal::TerminalInputResult> firstInput;
+	std::optional<terminal::TerminalInputResult> secondInput;
+	std::thread firstWriter([&] { firstInput.emplace(runtime.QueueInputBatch(firstBatch)); });
+	std::thread secondWriter([&] { secondInput.emplace(runtime.QueueInputBatch(secondBatch)); });
 	firstWriter.join();
 	secondWriter.join();
-	ASSERT_EQ(terminal::TerminalInputResultCode::Accepted, firstInput.code);
-	ASSERT_EQ(terminal::TerminalInputResultCode::Accepted, secondInput.code);
+	ASSERT_EQ(terminal::TerminalInputResultCode::Accepted, firstInput.value().code);
+	ASSERT_EQ(terminal::TerminalInputResultCode::Accepted, secondInput.value().code);
 
-	terminal::TerminalCaptureResult firstCapture;
-	terminal::TerminalCaptureResult secondCapture;
+	std::optional<terminal::TerminalCaptureResult> firstCapture;
+	std::optional<terminal::TerminalCaptureResult> secondCapture;
 	ASSERT_TRUE(WaitForMarker(runtime, *first.instanceId, firstTarget,
 		u"SAKURA_ACCEPTANCE_FIRST", firstCapture));
 	ASSERT_TRUE(WaitForMarker(runtime, *second.instanceId, secondTarget,
 		u"SAKURA_ACCEPTANCE_SECOND", secondCapture));
-	EXPECT_FALSE(Contains(firstCapture, u"SAKURA_ACCEPTANCE_SECOND"));
-	EXPECT_FALSE(Contains(secondCapture, u"SAKURA_ACCEPTANCE_FIRST"));
+	EXPECT_FALSE(Contains(*firstCapture, u"SAKURA_ACCEPTANCE_SECOND"));
+	EXPECT_FALSE(Contains(*secondCapture, u"SAKURA_ACCEPTANCE_FIRST"));
 
-	const auto deltaCursor = firstCapture.nextCursor;
+	const auto deltaCursor = firstCapture->nextCursor;
 	ASSERT_EQ(terminal::TerminalInputResultCode::Accepted,
 		runtime.QueueInputBatch(EchoBatch(6, firstTarget, u"SAKURA_DELTA_ONLY")).code);
-	terminal::TerminalCaptureResult deltaCapture;
+	std::optional<terminal::TerminalCaptureResult> deltaCapture;
 	const auto deltaDeadline = std::chrono::steady_clock::now() + 5s;
 	while (std::chrono::steady_clock::now() < deltaDeadline) {
 		static_cast<void>(runtime.DrainOutput(*first.instanceId));
-		deltaCapture = Capture(runtime, 91, firstTarget, deltaCursor);
-		if (deltaCapture.code == terminal::TerminalCaptureResultCode::Succeeded
-			&& Contains(deltaCapture, u"SAKURA_DELTA_ONLY")) break;
+		deltaCapture.emplace(Capture(runtime, 91, firstTarget, deltaCursor));
+		if (deltaCapture->code == terminal::TerminalCaptureResultCode::Succeeded
+			&& Contains(*deltaCapture, u"SAKURA_DELTA_ONLY")) break;
 		std::this_thread::sleep_for(10ms);
 	}
-	ASSERT_EQ(terminal::TerminalCaptureResultCode::Succeeded, deltaCapture.code);
-	ASSERT_TRUE(Contains(deltaCapture, u"SAKURA_DELTA_ONLY"));
-	EXPECT_FALSE(Contains(deltaCapture, u"SAKURA_ACCEPTANCE_SECOND"));
-	const auto upToDate = Capture(runtime, 92, firstTarget, deltaCapture.nextCursor);
+	ASSERT_TRUE(deltaCapture);
+	ASSERT_EQ(terminal::TerminalCaptureResultCode::Succeeded, deltaCapture->code);
+	ASSERT_TRUE(Contains(*deltaCapture, u"SAKURA_DELTA_ONLY"));
+	EXPECT_FALSE(Contains(*deltaCapture, u"SAKURA_ACCEPTANCE_SECOND"));
+	const auto upToDate = Capture(runtime, 92, firstTarget, deltaCapture->nextCursor);
 	EXPECT_EQ(terminal::TerminalCaptureResultCode::Succeeded, upToDate.code);
 	EXPECT_TRUE(upToDate.lines.empty());
 
@@ -273,19 +253,9 @@ TEST(HarnessOrchestrationAcceptance, TwoHiddenConPtyHarnessesReceiveBoundedWorkA
 	ASSERT_EQ(EHarnessBrokerStatus::Accepted,
 		broker.RegisterEndpoint(Endpoint(12, "second"), secondAuthority).status);
 
-	HarnessMessage firstMessage;
-	firstMessage.messageId = Id(20);
-	firstMessage.runId = Id(30);
-	firstMessage.sender = Id(10);
-	firstMessage.recipient = Id(11);
-	firstMessage.type = "work";
-	firstMessage.payload = { 1, 2, 3 };
-	firstMessage.deadline = std::chrono::steady_clock::now() + 2s;
-	auto secondMessage = firstMessage;
-	secondMessage.messageId = Id(21);
-	secondMessage.runId = Id(31);
-	secondMessage.recipient = Id(12);
-	secondMessage.payload = { 4, 5, 6 };
+	const auto messageDeadline = std::chrono::steady_clock::now() + 2s;
+	const HarnessMessage firstMessage{ Id(20), Id(30), Id(10), Id(11), {}, 0, "work", { 1, 2, 3 }, messageDeadline };
+	const HarnessMessage secondMessage{ Id(21), Id(31), Id(10), Id(12), {}, 0, "work", { 4, 5, 6 }, messageDeadline };
 	EHarnessBrokerStatus firstSend{};
 	EHarnessBrokerStatus secondSend{};
 	std::thread firstMessageWriter([&] {
@@ -305,25 +275,23 @@ TEST(HarnessOrchestrationAcceptance, TwoHiddenConPtyHarnessesReceiveBoundedWorkA
 		std::chrono::steady_clock::now() + 1s, firstAuthority);
 	ASSERT_EQ(EHarnessBrokerStatus::Succeeded, firstDelivery.status);
 	ASSERT_EQ(1u, firstDelivery.messages.size());
-	EXPECT_EQ(1u, firstDelivery.messages.front().deliveryAttempt);
+	EXPECT_EQ(1u, firstDelivery.messages.front().DeliveryAttempt());
 	const auto firstRedelivery = broker.ReceiveMessages(Id(11), 1,
 		std::chrono::steady_clock::now() + 1s, firstAuthority);
 	ASSERT_EQ(1u, firstRedelivery.messages.size());
-	EXPECT_EQ(2u, firstRedelivery.messages.front().deliveryAttempt);
+	EXPECT_EQ(2u, firstRedelivery.messages.front().DeliveryAttempt());
 	EXPECT_EQ(EHarnessBrokerStatus::Succeeded,
-		broker.AcknowledgeMessage(Id(11), firstMessage.messageId, firstAuthority).status);
+		broker.AcknowledgeMessage(Id(11), firstMessage.MessageId(), firstAuthority).status);
 	const auto secondDelivery = broker.ReceiveMessages(Id(12), 1,
 		std::chrono::steady_clock::now() + 1s, secondAuthority);
 	ASSERT_EQ(1u, secondDelivery.messages.size());
 	EXPECT_EQ(EHarnessBrokerStatus::Succeeded,
-		broker.AcknowledgeMessage(Id(12), secondMessage.messageId, secondAuthority).status);
+		broker.AcknowledgeMessage(Id(12), secondMessage.MessageId(), secondAuthority).status);
 
 	for (const auto run : { Id(30), Id(31), Id(32), Id(33) }) {
 		ASSERT_EQ(EHarnessBrokerStatus::Accepted, broker.BeginRun(run).status);
 	}
-	terminal::TerminalPaneCloseRequest closeSecond;
-	closeSecond.operationId = Operation(7);
-	closeSecond.paneId = *second.paneId;
+	const terminal::TerminalPaneCloseRequest closeSecond{ .operationId = Operation(7), .paneId = *second.paneId };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime.ClosePane(closeSecond).code);
 	const auto secondClosed = runtime.WaitForInstanceClose(*second.instanceId,
 		std::chrono::steady_clock::now() + 5s);
@@ -354,19 +322,17 @@ TEST(HarnessOrchestrationAcceptance, TwoHiddenConPtyHarnessesReceiveBoundedWorkA
 		HarnessRunResult{ Id(31), EHarnessRunTerminalStatus::HarnessExited, 1, 2 },
 		HarnessRunResult{ Id(32), EHarnessRunTerminalStatus::Cancelled, 0, 3 },
 		HarnessRunResult{ Id(33), EHarnessRunTerminalStatus::TimedOut, 0, 4 } }) {
-		const auto waited = broker.WaitRun(expected.runId,
+		const auto waited = broker.WaitRun(expected.RunId(),
 			std::chrono::steady_clock::now() + 1s);
 		ASSERT_EQ(EHarnessBrokerStatus::Succeeded, waited.status);
 		ASSERT_TRUE(waited.run);
-		EXPECT_EQ(expected.status, waited.run->status);
+		EXPECT_EQ(expected.Status(), waited.run->Status());
 	}
 	EXPECT_EQ(EHarnessBrokerStatus::AlreadyTerminal, broker.PublishRunResult({
 		Id(30), EHarnessRunTerminalStatus::Failed, 1, 5 }).status);
 	broker.Stop();
 
-	terminal::TerminalSessionCloseRequest closeFirst;
-	closeFirst.operationId = Operation(8);
-	closeFirst.sessionId = *first.sessionId;
+	const terminal::TerminalSessionCloseRequest closeFirst{ .operationId = Operation(8), .sessionId = *first.sessionId };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime.CloseSession(closeFirst).code);
 	const auto firstClosed = runtime.WaitForInstanceClose(*first.instanceId,
 		std::chrono::steady_clock::now() + 5s);

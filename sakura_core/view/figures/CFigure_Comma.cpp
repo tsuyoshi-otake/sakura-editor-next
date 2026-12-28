@@ -24,7 +24,7 @@ bool CFigure_Comma::Match(const wchar_t* pText, [[maybe_unused]] int nTextLen) c
 
 bool CFigure_Comma::Disp(void) const
 {
-	return m_pTypeData->m_nTsvMode == TSV_MODE_CSV;
+	return m_pTypeData->Layout().TsvMode() == TSV_MODE_CSV;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //

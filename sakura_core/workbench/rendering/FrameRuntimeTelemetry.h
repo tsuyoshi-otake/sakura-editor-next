@@ -46,87 +46,88 @@ enum class EFrameNativePresentOutcome : std::uint8_t {
 //! boundary) through this value, which keeps readback evidence epoch-fenced
 //! without adding a wait to the presentation owner.
 struct FrameReadbackObservation final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t displayEpoch = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t requestId = 0;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	std::uint64_t byteCount = 0;
-	bool completed = false;
-	bool matchedLastGood = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t displayEpoch = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t requestId = 0;
+	const std::uint32_t width = 0;
+	const std::uint32_t height = 0;
+	const std::uint64_t byteCount = 0;
+	const bool completed = false;
+	const bool matchedLastGood = false;
+
+	[[nodiscard]] bool IsValid() const noexcept;
 };
 
 struct FrameTelemetryHistogramSnapshot final {
-	std::array<std::uint64_t, kFrameTelemetryHistogramBinCount> bins{};
-	std::uint64_t samples = 0;
-	std::uint64_t totalMicroseconds = 0;
-	std::uint64_t maximumMicroseconds = 0;
+	const std::array<std::uint64_t, kFrameTelemetryHistogramBinCount> bins{};
+	const std::uint64_t samples = 0;
+	const std::uint64_t totalMicroseconds = 0;
+	const std::uint64_t maximumMicroseconds = 0;
 
 	[[nodiscard]] std::uint64_t PercentileUpperBound(
 		std::uint32_t percentile) const noexcept;
 };
 
 struct FrameMailboxTelemetrySnapshot final {
-	std::uint64_t accepted = 0;
-	std::uint64_t replaced = 0;
-	std::uint64_t saturationEvents = 0;
-	std::uint64_t maximumDepth = 0;
-	std::uint64_t capacity = 0;
+	const std::uint64_t accepted = 0;
+	const std::uint64_t replaced = 0;
+	const std::uint64_t saturationEvents = 0;
+	const std::uint64_t maximumDepth = 0;
+	const std::uint64_t capacity = 0;
 };
 
 struct FrameSurfaceTelemetrySnapshot final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t acceptedRequests = 0;
-	std::uint64_t publishedFrames = 0;
-	std::uint64_t skippedPresentations = 0;
-	std::uint64_t backpressureEvents = 0;
-	std::uint64_t latestRequestId = 0;
-	std::uint64_t latestPublishedRequestId = 0;
-	std::uint64_t latestRequestTimestampMicroseconds = 0;
-	std::uint64_t latestPublicationTimestampMicroseconds = 0;
-	std::uint64_t nativePresentCount = 0;
-	std::uint64_t nativePresentBackpressureEvents = 0;
-	std::uint64_t latestNativePresentRequestId = 0;
-	std::uint64_t latestNativePresentDurationMicroseconds = 0;
-	std::uint64_t readbackObservations = 0;
-	std::uint64_t readbackCompletions = 0;
-	std::uint64_t latestReadbackRequestId = 0;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t acceptedRequests = 0;
+	const std::uint64_t publishedFrames = 0;
+	const std::uint64_t skippedPresentations = 0;
+	const std::uint64_t backpressureEvents = 0;
+	const std::uint64_t latestRequestId = 0;
+	const std::uint64_t latestPublishedRequestId = 0;
+	const std::uint64_t latestRequestTimestampMicroseconds = 0;
+	const std::uint64_t latestPublicationTimestampMicroseconds = 0;
+	const std::uint64_t nativePresentCount = 0;
+	const std::uint64_t nativePresentBackpressureEvents = 0;
+	const std::uint64_t latestNativePresentRequestId = 0;
+	const std::uint64_t latestNativePresentDurationMicroseconds = 0;
+	const std::uint64_t readbackObservations = 0;
+	const std::uint64_t readbackCompletions = 0;
+	const std::uint64_t latestReadbackRequestId = 0;
 };
 
 struct FrameRuntimeTelemetrySnapshot final {
-	std::uint64_t requestCount = 0;
-	std::uint64_t publicationCount = 0;
-	std::uint64_t skippedPresentations = 0;
-	std::uint64_t backpressureEvents = 0;
-	std::uint64_t mailboxSaturationEvents = 0;
-	std::uint64_t surfaceSlotSaturationEvents = 0;
-	std::uint64_t displayEpoch = 0;
-	std::uint32_t effectiveRefreshRateHz = 0;
-	std::uint64_t refreshIntervalMicroseconds = 0;
-	std::uint64_t nativePresentAttempts = 0;
-	std::uint64_t nativePresentSuccesses = 0;
-	std::uint64_t nativePresentBackpressureSkips = 0;
-	std::uint64_t nativePresentNotReadySkips = 0;
-	std::uint64_t nativePresentDeviceLosses = 0;
-	std::uint64_t nativePresentFailures = 0;
-	std::int64_t nativePresentLastResult = 0;
-	std::uint64_t nativePresentLastDurationMicroseconds = 0;
-	std::uint64_t nativePresentMaximumDurationMicroseconds = 0;
-	std::uint64_t readbackObservations = 0;
-	std::uint64_t readbackCompletions = 0;
-	std::uint64_t readbackBytes = 0;
-	std::uint64_t lastReadbackRequestId = 0;
-	FrameTelemetryHistogramSnapshot requestToPublicationLatency;
-	FrameTelemetryHistogramSnapshot uiHandlerDuration;
-	FrameTelemetryHistogramSnapshot lockWaitDuration;
-	FrameTelemetryHistogramSnapshot nativePresentDuration;
-	std::array<FrameMailboxTelemetrySnapshot,
+	const std::uint64_t requestCount = 0;
+	const std::uint64_t publicationCount = 0;
+	const std::uint64_t skippedPresentations = 0;
+	const std::uint64_t backpressureEvents = 0;
+	const std::uint64_t mailboxSaturationEvents = 0;
+	const std::uint64_t surfaceSlotSaturationEvents = 0;
+	const std::uint64_t displayEpoch = 0;
+	const std::uint32_t effectiveRefreshRateHz = 0;
+	const std::uint64_t refreshIntervalMicroseconds = 0;
+	const std::uint64_t nativePresentAttempts = 0;
+	const std::uint64_t nativePresentSuccesses = 0;
+	const std::uint64_t nativePresentBackpressureSkips = 0;
+	const std::uint64_t nativePresentNotReadySkips = 0;
+	const std::uint64_t nativePresentDeviceLosses = 0;
+	const std::uint64_t nativePresentFailures = 0;
+	const std::int64_t nativePresentLastResult = 0;
+	const std::uint64_t nativePresentLastDurationMicroseconds = 0;
+	const std::uint64_t nativePresentMaximumDurationMicroseconds = 0;
+	const std::uint64_t readbackObservations = 0;
+	const std::uint64_t readbackCompletions = 0;
+	const std::uint64_t readbackBytes = 0;
+	const std::uint64_t lastReadbackRequestId = 0;
+	const FrameTelemetryHistogramSnapshot requestToPublicationLatency{};
+	const FrameTelemetryHistogramSnapshot uiHandlerDuration{};
+	const FrameTelemetryHistogramSnapshot lockWaitDuration{};
+	const FrameTelemetryHistogramSnapshot nativePresentDuration{};
+	const std::array<FrameMailboxTelemetrySnapshot,
 		static_cast<std::size_t>(EFrameTelemetryMailbox::Count)> mailboxes{};
-	std::array<FrameSurfaceTelemetrySnapshot, kFrameTelemetrySurfaceSlotCount> surfaces{};
-	std::size_t surfaceCount = 0;
+	const FrameSurfaceSamples<FrameSurfaceTelemetrySnapshot, kFrameTelemetrySurfaceSlotCount> surfaces{};
 };
 
 //! Lock-free, fixed-capacity observations for the frame owner boundary.
@@ -144,15 +145,17 @@ public:
 
 	static std::uint64_t NowMicroseconds() noexcept;
 
+	//! Producers identify the actual request and timestamp at the event
+	//! boundary. Zero timestamps still request a local clock reading.
 	void RecordRequest(FrameSurfaceId surfaceId, std::uint64_t requestId,
-		std::uint64_t timestampMicroseconds = 0) noexcept;
+		std::uint64_t timestampMicroseconds) noexcept;
 	void RecordPublication(FrameSurfaceId surfaceId, std::uint64_t requestId,
-		std::uint64_t timestampMicroseconds = 0) noexcept;
-	void RecordSkippedPresentation(FrameSurfaceId surfaceId = 0,
-		bool backpressured = false) noexcept;
+		std::uint64_t timestampMicroseconds) noexcept;
+	void RecordSkippedPresentation(FrameSurfaceId surfaceId,
+		bool backpressured) noexcept;
 	void RecordMailboxAccepted(EFrameTelemetryMailbox mailbox,
 		std::uint64_t depth, std::uint64_t capacity,
-		bool replaced = false) noexcept;
+		bool replaced) noexcept;
 	void RecordMailboxSaturation(EFrameTelemetryMailbox mailbox,
 		std::uint64_t depth, std::uint64_t capacity) noexcept;
 	void RecordUiHandlerDuration(std::uint64_t durationMicroseconds) noexcept;
@@ -162,7 +165,7 @@ public:
 	//! backpressure telemetry.
 	void RecordNativePresent(EFrameNativePresentOutcome outcome,
 		std::int64_t resultCode, std::uint64_t durationMicroseconds,
-		FrameSurfaceId surfaceId = 0, std::uint64_t requestId = 0) noexcept;
+		FrameSurfaceId surfaceId, std::uint64_t requestId) noexcept;
 	//! Records a completed nonblocking readback/software observation. No GPU
 	//! wait or copy is performed by this method.
 	void RecordReadbackObservation(
@@ -171,7 +174,7 @@ public:
 	//! configuration observation only; it never creates a timer or waits.
 	void ConfigureCadence(std::uint32_t effectiveRefreshRateHz,
 		std::uint64_t refreshIntervalMicroseconds,
-		std::uint64_t displayEpoch = 0) noexcept;
+		std::uint64_t displayEpoch) noexcept;
 
 	[[nodiscard]] FrameRuntimeTelemetrySnapshot Snapshot() const noexcept;
 

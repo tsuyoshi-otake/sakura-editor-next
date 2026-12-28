@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/editor/SenpReadonlyWorkbench.h"
 #include "workbench/editor/EditorCommandIds.h"
 
@@ -35,24 +36,24 @@ bool ValidText(std::wstring_view value, std::size_t maximum)
 }
 bool ValidScope(const SenpReadonlyScope& scope)
 {
-	return !scope.extensionId.empty() && scope.extensionId.size() <= 128
-		&& std::ranges::all_of(scope.extensionId, [](char c) {
+	return !scope.ExtensionId().empty() && scope.ExtensionId().size() <= 128
+		&& std::ranges::all_of(scope.ExtensionId(), [](char c) {
 			return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
-		}) && scope.ownerGeneration > 0 && scope.workspaceRevision >= 0 && scope.accountGeneration >= 0;
+		}) && scope.OwnerGeneration() > 0 && scope.WorkspaceRevision() >= 0 && scope.AccountGeneration() >= 0;
 }
 EditorDocumentIdentity Identity(const SenpReadonlyScope& scope, std::wstring_view resource)
 {
 	// An injective ASCII path encoding, not a native file path or a display title.
 	// Generation fences keep documents from another account/cohort out of the cache.
-	std::wstring uri = L"senp://" + std::wstring(scope.extensionId.begin(), scope.extensionId.end())
-		+ L"/" + std::to_wstring(scope.ownerGeneration) + L"/" + std::to_wstring(scope.workspaceRevision)
-		+ L"/" + std::to_wstring(scope.accountGeneration) + L"/";
+	std::wstring uri = L"senp://" + std::wstring(scope.ExtensionId().begin(), scope.ExtensionId().end())
+		+ L"/" + std::to_wstring(scope.OwnerGeneration()) + L"/" + std::to_wstring(scope.WorkspaceRevision())
+		+ L"/" + std::to_wstring(scope.AccountGeneration()) + L"/";
 	constexpr wchar_t hex[] = L"0123456789abcdef";
 	for (const wchar_t c : resource) {
 		for (int shift = 12; shift >= 0; shift -= 4) uri.push_back(hex[(c >> shift) & 15]);
 	}
 	const auto parsed = platform::uri::Uri::Parse(uri);
-	return parsed ? EditorDocumentIdentity{ .resource = *parsed.value } : EditorDocumentIdentity{};
+	return parsed ? EditorDocumentIdentity::FromResource(*parsed.Value()) : EditorDocumentIdentity{};
 }
 bool Success(const EditorOperationResult& result)
 {
@@ -61,13 +62,15 @@ bool Success(const EditorOperationResult& result)
 }
 }
 
-struct SenpReadonlyWorkbench::Impl final {
+class SenpReadonlyWorkbench::Impl final {
+	friend class SenpReadonlyWorkbench;
 	EditorCoreService& core;
 	std::map<std::string, SenpReadonlyInput, std::less<>> inputs;
-	std::uint64_t instance{ NextInstance() };
+	const std::uint64_t instance{ NextInstance() };
 	std::uint64_t sequence{};
 	bool closed{};
 	bool busy{};
+public:
 	explicit Impl(EditorCoreService& value) : core(value), closed(instance == 0) {}
 	std::string Next(std::string_view kind) {
 		if (sequence == (std::numeric_limits<std::uint64_t>::max)()) return {};
@@ -87,7 +90,8 @@ SenpReadonlyWorkbench::~SenpReadonlyWorkbench()
 {
 	// The composition owner calls Shutdown while observers and native surfaces still
 	// exist, and observes a failed terminal. Destruction is a final bounded best effort.
-	try { (void)Shutdown(); } catch (...) { /* Core lifetime still owns any surviving input. */ }
+	/* Core lifetime still owns any surviving input. */
+	(void)platform::foundation::CallbackBoundary::Try([&] { (void)Shutdown(); });
 }
 
 SenpReadonlyOpenResult SenpReadonlyWorkbench::Open(SenpReadonlyScope scope,
@@ -95,19 +99,20 @@ SenpReadonlyOpenResult SenpReadonlyWorkbench::Open(SenpReadonlyScope scope,
 {
 	if (!ValidScope(scope) || !ValidText(resourceId, 512) || !ValidText(title, 256)) return { SenpReadonlyStatus::Invalid };
 	auto identity = Identity(scope, resourceId);
-	return Register({ {}, std::move(scope), std::move(resourceId), std::move(title) }, std::move(identity));
+	return Register(std::move(scope), std::move(resourceId), std::move(title), ReadonlyInputSource::Senp, std::move(identity));
 }
 
 SenpReadonlyOpenResult SenpReadonlyWorkbench::OpenGit(std::wstring resourceUri, std::wstring title)
 {
 	const auto uri = platform::uri::Uri::Parse(resourceUri);
-	if (!uri || uri.value->Scheme() != L"git" || !uri.value->Query() || uri.value->Query()->empty()
-		|| uri.value->Path().empty() || !ValidText(title, 512)) return { SenpReadonlyStatus::Invalid };
-	return Register({ {}, {}, std::move(resourceUri), std::move(title), ReadonlyInputSource::Git },
-		{ .resource = *uri.value });
+	if (!uri || uri.Value()->Scheme() != L"git" || !uri.Value()->Query() || uri.Value()->Query()->empty()
+		|| uri.Value()->Path().empty() || !ValidText(title, 512)) return { SenpReadonlyStatus::Invalid };
+	return Register({}, std::move(resourceUri), std::move(title), ReadonlyInputSource::Git,
+		EditorDocumentIdentity::FromResource(*uri.Value()));
 }
 
-SenpReadonlyOpenResult SenpReadonlyWorkbench::Register(SenpReadonlyInput input, EditorDocumentIdentity identity)
+SenpReadonlyOpenResult SenpReadonlyWorkbench::Register(SenpReadonlyScope scope, std::wstring resourceId,
+	std::wstring title, ReadonlyInputSource source, EditorDocumentIdentity identity)
 {
 	auto& state = *m_impl;
 	if (state.closed) return { SenpReadonlyStatus::Closed };
@@ -121,7 +126,7 @@ SenpReadonlyOpenResult SenpReadonlyWorkbench::Register(SenpReadonlyInput input, 
 		});
 		if (!exists) it = state.inputs.erase(it);
 		else {
-			if (it->second.source == input.source && it->second.scope == input.scope && it->second.resourceId == input.resourceId) {
+			if (it->second.source == source && it->second.scope == scope && it->second.resourceId == resourceId) {
 				return { SenpReadonlyStatus::Reused, it->first };
 			}
 			++it;
@@ -137,28 +142,31 @@ SenpReadonlyOpenResult SenpReadonlyWorkbench::Register(SenpReadonlyInput input, 
 	if (operationId.empty()) return { SenpReadonlyStatus::LimitReached };
 	// Prepare our ownership before publishing the core input. Callbacks may inspect it
 	// but cannot reenter a mutation while the core emits its post-commit notification.
-	input.inputId = id;
-	state.inputs.emplace(id, std::move(input));
 	const OpenResolvedInputRequest request{
 		.operation = { operationId, snapshot.revision },
 		.input = { id, identity },
 		.resolvedDocument = ResolvedEditorDocument{ identity, 0, false },
 		.activate = false,
 	};
-	try {
-		const auto result = state.core.OpenResolvedInput(request);
-		if (!Success(result)) {
-			state.inputs.erase(id);
-			return { SenpReadonlyStatus::Conflict };
-		}
-	} catch (...) {
-		// A core notification/allocation may fail after commit. Retain ownership when
-		// that exact input exists; the caller can bind it or explicitly close it.
+	// Copy the entire request before registering the provisional input.
+	// Notifications can see it only once both sides are ready to commit.
+	const auto [entry, inserted] = state.inputs.try_emplace(id, id, std::move(scope),
+		std::move(resourceId), std::move(title), source);
+	if (!inserted) return { SenpReadonlyStatus::Conflict };
+	const auto status = platform::foundation::CallbackBoundary::Invoke([&] {
+		return Success(state.core.OpenResolvedInput(request))
+			? SenpReadonlyStatus::Succeeded : SenpReadonlyStatus::Conflict;
+	}, [&] {
+		// A notification can fail after commit. The core owns the truth about
+		// whether this input exists and still needs a native binding.
 		const auto after = state.core.Snapshot();
-		if (!std::ranges::any_of(after.group.inputs, [&](const auto& input) { return input.descriptor.inputId == id; })) {
-			state.inputs.erase(id);
-			return { SenpReadonlyStatus::Failed };
-		}
+		return std::ranges::any_of(after.group.inputs, [&](const auto& item) {
+			return item.descriptor.inputId == id;
+		}) ? SenpReadonlyStatus::Succeeded : SenpReadonlyStatus::Failed;
+	});
+	if (status != SenpReadonlyStatus::Succeeded) {
+		state.inputs.erase(entry);
+		return { status };
 	}
 	return { SenpReadonlyStatus::Succeeded, std::move(id) };
 }

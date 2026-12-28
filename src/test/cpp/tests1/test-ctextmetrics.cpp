@@ -8,6 +8,8 @@
 #include "view/CEditView_Paint.h"
 #include "view/CTextMetrics.h"
 #include "view/figures/CFigureStrategy.h"
+#include <algorithm>
+#include <numeric>
 #include <vector>
 #include <Windows.h>
 
@@ -39,6 +41,8 @@ TEST(IndentGuideLayout, MeasuresLeadingSpacesAndTabsInVisualColumns)
 
 class GdiTextSurface final {
 public:
+	GdiTextSurface(const GdiTextSurface&) = delete;
+	GdiTextSurface& operator=(const GdiTextSurface&) = delete;
 	GdiTextSurface(HDC referenceDc, HFONT font, int width, int height)
 	{
 		m_dc = CreateCompatibleDC(referenceDc);
@@ -117,7 +121,7 @@ protected:
 
 		dc = GetDC(nullptr);
 		font = CreateFontIndirect(&lf1);
-		oldFont = (HFONT)SelectObject(dc, font);
+		oldFont = static_cast<HFONT>(SelectObject(dc, font));
 
 		GetTextExtentPoint32(dc, L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 52, &size);
 		GetTextMetrics(dc, &tm);
@@ -160,6 +164,28 @@ TEST(CFigureText, BlockRenderableCodeUnit)
 	EXPECT_FALSE(CFigure_Text::IsBlockRenderableCodeUnit(0xd83c)); // high surrogate
 }
 
+TEST(CTextMetrics, SaveNotificationsBeforeFontMeasurementHaveValidDivisors)
+{
+	CTextMetrics metrics;
+	EXPECT_EQ(1, static_cast<Int>(metrics.GetLayoutXDefault()));
+	EXPECT_EQ(1, metrics.GetHankakuDy());
+	EXPECT_EQ(1, metrics.GetDxArray_AllHankaku()[63]);
+}
+
+TEST_F(CTextMetricsWithGDI, FailedMeasurementKeepsTheLastCellAndZeroAdvanceIsSafe)
+{
+	CTextMetrics metrics;
+	metrics.Update(dc, font, 3, 2);
+	const int dx = metrics.GetHankakuDx();
+	const int dy = metrics.GetHankakuDy();
+	metrics.Update(nullptr, font, 0, 0);
+	EXPECT_EQ(dx, metrics.GetHankakuDx());
+	EXPECT_EQ(dy, metrics.GetHankakuDy());
+	metrics.Update(dc, font, 0, -metrics.GetHankakuWidth());
+	EXPECT_EQ(1, static_cast<Int>(metrics.GetLayoutXDefault()));
+	EXPECT_EQ(1, metrics.GetDxArray_AllHankaku()[0]);
+}
+
 TEST_F(CTextMetricsWithGDI, Update1)
 {
 	// 引数に0を設定
@@ -189,7 +215,7 @@ TEST_F(CTextMetricsWithGDI, Update1)
 
 	class FakeCache : public CCharWidthCache {
 	public:
-		int CalcPxWidthByFont(wchar_t ch) override { return 1; }
+		int CalcPxWidthByFont(wchar_t) override { return 1; }
 	} cache;
 	EXPECT_EQ(metrics.CalcTextWidth3(L"a", 1, cache), 1);
 	std::vector<int> v;
@@ -225,10 +251,7 @@ TEST_F(CTextMetricsWithGDI, BlockRenderingMatchesFragmentedJapanesePunctuation)
 				++end;
 			}
 		}
-		int segmentWidth = 0;
-		for (int index = start; index < end; ++index) {
-			segmentWidth += dx[index];
-		}
+		const auto segmentWidth = std::accumulate(dx.begin() + start, dx.begin() + end, 0);
 		RECT segmentClip{ drawX, 0, drawX + segmentWidth, surfaceHeight };
 		ASSERT_TRUE(ExtTextOutW(
 			fragmented.Get(), drawX, 0, ETO_CLIPPED | ETO_OPAQUE,
@@ -304,10 +327,10 @@ TEST_F(CTextMetricsWithGDI, Update5)
 class FakeCache1 : public CCharWidthCache {
 	int i = 0;
 public:
-	int CalcPxWidthByFont(wchar_t ch) override {
+	int CalcPxWidthByFont(wchar_t) override {
 		return ++i;
 	}
-	int CalcPxWidthByFont2(const wchar_t* p) const override {
+	int CalcPxWidthByFont2(const wchar_t*) const override {
 		return 10000;
 	}
 };
@@ -396,7 +419,7 @@ TEST(CTextMetrics, GenerateDxArray8)
 
 TEST(CTextMetrics, CalcTextWidth)
 {
-	int dx[] = {1, 2, 3};
+	const int dx[] = {1, 2, 3};
 	EXPECT_EQ(CTextMetrics::CalcTextWidth(nullptr, 3, dx), 6);
 }
 
@@ -405,7 +428,7 @@ TEST(CTextMetrics, CalcTextWidth2)
 	class FakeCache : public CCharWidthCache {
 		int i = 0;
 	public:
-		int CalcPxWidthByFont(wchar_t ch) override {
+		int CalcPxWidthByFont(wchar_t) override {
 			return ++i;
 		}
 	};

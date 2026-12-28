@@ -60,19 +60,19 @@ constexpr int kCoordinateScale = 2000;
 constexpr int kLogicalExtent = kSvgUnits * kCoordinateScale;
 
 struct SvgIconData {
-	int viewBox = 16;
-	bool evenOdd = false;
-	std::string_view path;
+	const int viewBox = 16;
+	const bool evenOdd = false;
+	const std::string_view path{};
+
+	[[nodiscard]] constexpr bool Drawable() const noexcept { return viewBox > 0 && !path.empty(); }
+	[[nodiscard]] constexpr int LogicalExtent() const noexcept { return viewBox * kCoordinateScale; }
 };
 
 //! Returns the largest square viewport contained by a caller-owned icon box.
 //! Rendering SVG coordinates into this viewport preserves the source aspect ratio.
 [[nodiscard]] constexpr IconRect SvgIconLetterboxBounds(IconRect box) noexcept
 {
-	const int side = std::min(std::max(0, box.Width()), std::max(0, box.Height()));
-	const int left = box.left + (box.Width() - side) / 2;
-	const int top = box.top + (box.Height() - side) / 2;
-	return { left, top, left + side, top + side };
+	return box.CenteredSquare(box.Width());
 }
 
 [[nodiscard]] constexpr SvgIconData DataFor(Icon icon) noexcept;
@@ -262,7 +262,7 @@ inline void SkipSeparators(const char*& cursor, const char* end) noexcept
 {
 	if (dc == nullptr || box.Width() <= 0 || box.Height() <= 0) return false;
 	const SvgIconData data = DataFor(icon);
-	if (data.path.empty() || data.viewBox <= 0) return false;
+	if (!data.Drawable()) return false;
 	const int saved = ::SaveDC(dc);
 	if (saved == 0) return false;
 	if (::SetGraphicsMode(dc, GM_ADVANCED) == 0) {
@@ -270,7 +270,7 @@ inline void SkipSeparators(const char*& cursor, const char* end) noexcept
 		return false;
 	}
 	::SetPolyFillMode(dc, data.evenOdd ? ALTERNATE : WINDING);
-	const int logicalExtent = data.viewBox * kCoordinateScale;
+	const int logicalExtent = data.LogicalExtent();
 	const IconRect viewport = SvgIconLetterboxBounds(box);
 	const XFORM transform{
 		static_cast<float>(viewport.Width()) / logicalExtent, 0.0F,

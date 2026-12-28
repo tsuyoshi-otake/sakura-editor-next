@@ -88,9 +88,9 @@ TEST(DebugAdapterProcess, DebugpyRespondsOverPrivateStdioAcrossRestarts)
 			ASSERT_TRUE(codec.Feed(bytes, messages).Succeeded());
 			for (const auto& message : messages) {
 				if (const auto* response = std::get_if<DapResponse>(&message)) {
-					EXPECT_EQ(generation, response->requestSeq);
-					EXPECT_EQ("initialize", response->command);
-					EXPECT_TRUE(response->success);
+					EXPECT_EQ(generation, response->RequestSequence());
+					EXPECT_EQ("initialize", response->Command());
+					EXPECT_TRUE(response->Success());
 					initialized = true;
 				}
 			}

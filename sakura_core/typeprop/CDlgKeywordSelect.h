@@ -18,7 +18,8 @@
 #include "dlg/CDialog.h"
 #include "config/maxdata.h" // MAX_KEYWORDSET_PER_TYPE
  
-class CKeyWordSetMgr;
+#include <array>
+#include <span>
 
 /*
 	強調キーワード選択可能数
@@ -32,19 +33,15 @@ const int KEYWORD_SELECT_NUM = MAX_KEYWORDSET_PER_TYPE;
 class CDlgKeywordSelect final : public CDialog
 {
 public:
-	CDlgKeywordSelect();
-	~CDlgKeywordSelect();
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, int* pnSet );
+	bool DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+		std::span<int, KEYWORD_SELECT_NUM> sets);
 
-protected:
-
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+private:
 	BOOL OnBnClicked(int wID) override;
-	int  GetData( void ) override;
-	void SetData( void ) override;
-	LPVOID GetHelpIdTable( void ) override;
+	int GetData() override;
+	void SetData() override;
+	LPVOID GetHelpIdTable() override;
 
-	int m_nSet[ KEYWORD_SELECT_NUM ];
-	CKeyWordSetMgr*	m_pCKeyWordSetMgr;
+	std::array<int, KEYWORD_SELECT_NUM> m_sets{};
 };
 #endif /* SAKURA_CDLGKEYWORDSELECT_3430FB9A_96EE_492E_A8FD_FEB4CDB553AA_H_ */

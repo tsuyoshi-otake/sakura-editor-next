@@ -13,6 +13,8 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
+#include <utility>
 #include "macro/CWSHIfObj.h"
 #include "env/CDataProfile.h"
 #include "util/string_ex.h"
@@ -66,9 +68,9 @@ public:
 public:
 	CPlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel )
 		: m_id( id )
-		, m_sJack( sJack )
-		, m_sHandler( sHandler )
-		, m_sLabel( sLabel )
+		, m_sJack( std::move(sJack) )
+		, m_sHandler( std::move(sHandler) )
+		, m_sLabel( std::move(sLabel) )
 		, m_cPlugin( plugin )
 	{
 	}
@@ -157,44 +159,43 @@ class CPluginOption
 {
 	//型定義
 public:
-	typedef std::vector<CPluginOption*> Array;	// オプションのリスト
+	typedef std::vector<std::unique_ptr<CPluginOption>> Array;	// オプションのリスト
 	typedef Array::const_iterator ArrayIter;	// そのイテレータ
 
 	//コンストラクタ
 public:
-	CPluginOption( CPlugin* parent, std::wstring sLabel, std::wstring sSection, std::wstring sKey, std::wstring sType, std::wstring sSelects, std::wstring sDefaultVal, int index) 
-		: m_sLabel(sLabel), m_sSection(sSection), m_sKey(sKey)
+	CPluginOption(std::wstring sLabel, std::wstring sSection, std::wstring sKey,
+		std::wstring sType, std::wstring sSelects, std::wstring sDefaultVal, int index)
+		: m_sLabel(std::move(sLabel))
+		, m_sSection(std::move(sSection))
+		, m_sKey(std::move(sKey))
+		, m_sType(std::move(sType))
+		, m_sSelects(std::move(sSelects))
+		, m_sDefaultVal(std::move(sDefaultVal))
+		, m_index(index)
 	{
-		m_parent	= parent;
-		// 小文字変換
-		std::transform( sType.begin (), sType.end (), sType.begin (), my_towlower2 );
-		m_sType		= std::move(sType);
-		m_sSelects	= std::move(sSelects);
-		m_sDefaultVal = std::move(sDefaultVal);
-		m_index		= index;
+		std::transform(m_sType.begin(), m_sType.end(), m_sType.begin(), my_towlower2);
 	}
-
 	//デストラクタ
 public:
 	~CPluginOption() = default;
 
 	//操作
 public:
-	std::wstring	GetLabel( void ) const  { return m_sLabel; }
+	const std::wstring& GetLabel() const noexcept  { return m_sLabel; }
 	void	GetKey( std::wstring* sectin, std::wstring* key ) const {
 		*sectin = m_sSection; 
 		*key = m_sKey;
 	}
-	std::wstring	GetType( void ) const	{ return m_sType; }
+	const std::wstring& GetType() const noexcept	{ return m_sType; }
 	int 	GetIndex( void ) const	{ return m_index; }
 	std::vector<std::wstring>	GetSelects() const
 	{
 		return (wstring_split(m_sSelects, L'|'));
 	}
-	std::wstring	GetDefaultVal() const { return m_sDefaultVal; }
+	const std::wstring& GetDefaultVal() const noexcept { return m_sDefaultVal; }
 
-protected:
-	CPlugin*	m_parent;
+private:
 	std::wstring		m_sLabel;
 	std::wstring		m_sSection;
 	std::wstring		m_sKey;
@@ -212,8 +213,7 @@ class CPlugin
 
 	//型定義
 public:
-	typedef std::list<CPlugin*> List;		//プラグインのリスト
-	typedef List::const_iterator ListIter;	//そのイテレータ
+	typedef std::list<std::unique_ptr<CPlugin>> List;		//プラグインのリスト
 
 	//コンストラクタ
 public:
@@ -240,9 +240,9 @@ protected:
 	bool ReadPluginDefString( CDataProfile *cProfile, CDataProfile *cProfileMlang );					//プラグイン定義ファイルのStringセクションを読み込む
 
 	//CPlugインスタンスの作成。ReadPluginDefPlug/Command から呼ばれる。
-	virtual CPlug* CreatePlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel )
+	virtual std::unique_ptr<CPlug> CreatePlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel )
 	{
-		return new CPlug( plugin, id, sJack, sHandler, sLabel );
+		return std::make_unique<CPlug>( plugin, id, std::move(sJack), std::move(sHandler), std::move(sLabel) );
 	}
 
 //	void NormalizeExtList( const wstring& sExtList, wstring& sOut );	//カンマ区切り拡張子リストを正規化する
@@ -253,11 +253,11 @@ public:
 	std::wstring GetPluginDefPath() const{ return GetFilePath( PII_FILENAME ); }	//プラグイン定義ファイルのパス
 	std::wstring GetOptionPath() const{ return m_sOptionDir + PII_OPTFILEEXT; }	//オプションファイルのパス
 	std::wstring GetFolderName() const;	//プラグインのフォルダー名を取得
-	virtual CPlug::Array GetPlugs() const = 0;								//プラグの一覧
+	const auto& GetPlugs() const noexcept { return m_plugs; }								//プラグの一覧
 
 	//メンバ変数
 public:
-	PluginId m_id;					//!< プラグイン番号（エディタがふる0～MAX_PLUGIN-1の番号）
+	PluginId m_id = -1;					//!< プラグイン番号（エディタがふる0～MAX_PLUGIN-1の番号）
 	std::wstring m_sId;				//!< プラグインID
 	std::wstring m_sName;			//!< プラグイン和名
 	std::wstring m_sDescription;	//!< プラグインについての簡単な記述
@@ -270,7 +270,7 @@ public:
 	CPluginOption::Array m_options;	// オプション	// 2010/3/24 Uchi
 	std::vector<std::wstring> m_aStrings;	// 文字列
 protected:
-	CPlug::Array m_plugs;
+	std::vector<std::unique_ptr<CPlug>> m_plugs;
 	int m_nCommandCount = 0;
 
 	//非実装提供

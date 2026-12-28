@@ -6,6 +6,7 @@
 */
 #include "pch.h"
 #include "CSelectLang.h"
+#include "util/module.h"
 #include "ScopedLanguageSelection.h"
 #include "func/CFuncLookup.h"
 #include "senp/SenpManagementService.h"
@@ -23,6 +24,31 @@
 #include <vector>
 
 namespace {
+
+TEST(ModuleVersion, ResourceLookupIsScopedToTheSelectedModuleAndId)
+{
+	DWORD appMS = 0;
+	DWORD appLS = 0;
+	GetAppVersionInfo(nullptr, VS_VERSION_INFO, &appMS, &appLS);
+	const auto system = ::GetModuleHandleW(L"kernel32.dll");
+	ASSERT_NE(nullptr, system);
+	DWORD ms = 0;
+	DWORD ls = 0;
+	GetAppVersionInfo(system, VS_VERSION_INFO, &ms, &ls);
+	EXPECT_NE(0u, ms);
+	for (const auto module : { system, ::GetModuleHandleW(nullptr) }) {
+		ms = ls = 1;
+		GetAppVersionInfo(module, 0xffff, &ms, &ls);
+		EXPECT_EQ(0u, ms);
+		EXPECT_EQ(0u, ls);
+	}
+	GetAppVersionInfo(nullptr, 0xffff, &ms, &ls);
+	EXPECT_EQ(0u, ms);
+	EXPECT_EQ(0u, ls);
+	GetAppVersionInfo(nullptr, VS_VERSION_INFO, &ms, &ls);
+	EXPECT_EQ(appMS, ms);
+	EXPECT_EQ(appLS, ls);
+}
 
 constexpr std::size_t kLanguageDllNtOffset = 0x80;
 
@@ -104,12 +130,12 @@ struct FileMenuLocaleExpectation {
 };
 
 struct WorkbenchScmLocaleExpectation {
-	const wchar_t* dllName;
+	const wchar_t* const dllName{};
 	std::array<const wchar_t*, 5> strings;
 };
 
 struct WorkbenchExtensionsLocaleExpectation {
-	const wchar_t* dllName;
+	const wchar_t* const dllName{};
 	std::array<const wchar_t*, 46> strings;
 };
 
@@ -228,12 +254,24 @@ std::wstring ResolveFileMenuFunctionName(const CFuncLookup& lookup, int function
 TEST(CSelectLang, test001)
 {
 	// 強制的に初期化前状態にする
-	CSelectLang::gm_Langs.clear();
+	CSelectLang::ResetLanguageEnvironment();
 
 	EXPECT_THAT(CSelectLang::getLangRsrcInstance(), NotNull());
 	EXPECT_THAT(CSelectLang::getDefaultLangId(), 0x0411);
 	EXPECT_THAT(CSelectLang::getDefaultLangString(), StrEq(L"Japanese"));
 	EXPECT_THAT(CSelectLang::GetLangInfo(), IsEmpty());
+}
+
+TEST(CSelectLang, ReinitializingReleasesTheSelectedLanguage)
+{
+	tests1::ScopedLanguageSelection restore;
+	CSelectLang::InitializeLanguageEnvironment();
+	CSelectLang::ChangeLang(L"sakura_lang_en_US.dll");
+	ASSERT_EQ(0x0409, CSelectLang::getDefaultLangId());
+	EXPECT_EQ(::GetModuleHandleW(nullptr), CSelectLang::InitializeLanguageEnvironment());
+	EXPECT_EQ(0u, CSelectLang::SelectedIndex());
+	EXPECT_EQ(0x0411, CSelectLang::getDefaultLangId());
+	EXPECT_THROW(CSelectLang::GetLangInfo(CSelectLang::GetLangInfo().size()), std::out_of_range);
 }
 
 TEST(CSelectLang, test002)
@@ -260,7 +298,7 @@ TEST(CSelectLang, test002)
 	EXPECT_THAT(CSelectLang::GetLangInfo(0).GetLangName(), StrEq(L"Japanese"));
 
 	// 強制的に初期化前状態にする
-	CSelectLang::gm_Langs.clear();
+	CSelectLang::ResetLanguageEnvironment();
 }
 
 TEST(CSelectLang, RejectsI386ResourceDllBeforeLoad)
@@ -287,11 +325,11 @@ TEST(CSelectLang, RejectedLanguageIdReleasesResourceMapping)
 	TemporaryLanguageDllFile file(IMAGE_FILE_MACHINE_AMD64);
 	const auto source = GetExeFileName().replace_filename(L"sakura_lang_en_US.dll");
 	ASSERT_TRUE(::CopyFileW(source.c_str(), file.path().c_str(), FALSE));
-	CSelectLang::SSelLangInfo language(file.path());
-	language.m_LangId = 0; // The copied resource declares 0x0409.
+	CSelectLang::SSelLangInfo language(file.path(), 0); // The copied resource declares 0x0409.
 	for (int iteration = 0; iteration < 32; ++iteration) {
 		EXPECT_THROW(language.Load(), std::out_of_range);
-		EXPECT_EQ(nullptr, language.m_Module.get());
+		EXPECT_STREQ(L"", language.GetLangName());
+		EXPECT_EQ(nullptr, language.Module());
 	}
 	// A data-file resource mapping keeps an exclusive writer from opening it.
 	const HANDLE writer = ::CreateFileW(file.path().c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -305,14 +343,13 @@ TEST(CSelectLang, RepeatedLoadAndUnloadReleaseResourceMapping)
 	TemporaryLanguageDllFile file(IMAGE_FILE_MACHINE_AMD64);
 	const auto source = GetExeFileName().replace_filename(L"sakura_lang_en_US.dll");
 	ASSERT_TRUE(::CopyFileW(source.c_str(), file.path().c_str(), FALSE));
-	CSelectLang::SSelLangInfo language(file.path());
-	language.m_LangId = 0x0409;
+	CSelectLang::SSelLangInfo language(file.path(), 0x0409);
 	for (int iteration = 0; iteration < 32; ++iteration) {
 		ASSERT_TRUE(language.Load());
-		ASSERT_NE(nullptr, language.m_Module.get());
+		ASSERT_NE(nullptr, language.Module());
 		ASSERT_TRUE(language.Load()); // Replacing a loaded module releases its old reference.
 		language.Unload();
-		EXPECT_EQ(nullptr, language.m_Module.get());
+		EXPECT_EQ(nullptr, language.Module());
 	}
 	const HANDLE writer = ::CreateFileW(file.path().c_str(), GENERIC_READ | GENERIC_WRITE,
 		0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -578,7 +615,7 @@ TEST(WorkbenchExtensionsLocalization, EveryEmbeddedBuiltInIsLocalizedInEachSelec
 		// ChangeLang ignores a DLL that failed to load, which would leave Japanese
 		// selected and test it again under this language's name.
 		ASSERT_EQ(std::wstring(dllName),
-			std::wstring(CSelectLang::GetLangInfo(CSelectLang::gm_Selected).GetDllName()));
+			std::wstring(CSelectLang::GetLangInfo(CSelectLang::SelectedIndex()).GetDllName()));
 		for (const auto extensionId : extensionIds) {
 			const std::wstring id(extensionId);
 			SCOPED_TRACE(id);
@@ -617,7 +654,7 @@ TEST(FileMenuLocalization, LegacyMissingFunctionUsesTheSelectedLocaleUndefinedRe
 		std::array<wchar_t, 256> name{};
 		EXPECT_FALSE(lookup.Funccode2Name(F_EXPANDPARAMETER, name.data(), name.size()));
 		EXPECT_EQ(expectedUndefinedName, name.data());
-		EXPECT_NE(L"-- undefined name --", name.data());
+		EXPECT_STRNE(L"-- undefined name --", name.data());
 	}
 }
 

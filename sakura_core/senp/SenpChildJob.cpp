@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "senp/SenpChildJob.h"
 
 #include "platform/process/AllowlistedEnvironment.h"
@@ -161,15 +162,16 @@ std::optional<PROCESS_INFORMATION> detail::LaunchSenpChildProcess(
 		startup.StartupInfo.hStdOutput = stdHandles.output;
 		startup.StartupInfo.hStdError = stdHandles.error;
 		startup.lpAttributeList = attributes;
-		const DWORD flags = creationFlags | config.environmentFlags
-			| (attributes != nullptr ? DWORD{ EXTENDED_STARTUPINFO_PRESENT } : 0u);
-		PROCESS_INFORMATION process{};
-		if (!::CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr,
-				listed.empty() ? FALSE : TRUE, flags, config.environment.data(),
-				config.workingDirectory.c_str(), &startup.StartupInfo, &process)) {
+		auto environment = config.TakeEnvironment();
+		platform::process::ChildProcessLaunch child;
+		if (child.Start(executable.c_str(), commandLine.data(), startup,
+				creationFlags | config.environmentFlags, listed.empty() ? FALSE : TRUE,
+				config.workingDirectory.c_str(), environment.data()) != ERROR_SUCCESS) {
 			return std::nullopt;
 		}
-		return process;
+		// The host owns both handles, including the primary thread when it
+		// requested CREATE_SUSPENDED to finish its own startup handshake.
+		return child.Release();
 	} catch (const std::exception&) {
 		// Only allocation inside this body can throw; the handle-list launch
 		// itself fails via return values, so a narrowed catch is sufficient.

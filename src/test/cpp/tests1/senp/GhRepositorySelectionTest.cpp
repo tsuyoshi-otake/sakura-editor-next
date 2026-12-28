@@ -2,6 +2,9 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
 #include "senp/github/GhRepositorySelection.h"
+#include <algorithm>
+#include <iterator>
+#include <stdexcept>
 
 #include <map>
 #include <tuple>
@@ -18,18 +21,18 @@ platform::uri::Uri FileUri(std::wstring_view path)
 {
 	auto parsed = platform::uri::Uri::FromWindowsPath(path);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 config::WorkspaceContextSnapshot Workspace(
 	std::initializer_list<std::wstring_view> paths, std::uint64_t generation = 3, std::uint64_t revision = 7)
 {
-	config::WorkspaceContextSnapshot result;
-	result.kind = paths.size() == 1 ? config::EWorkspaceKind::Folder : config::EWorkspaceKind::Workspace;
-	result.generation = generation;
-	result.revision = revision;
-	for (const auto path : paths) result.folders.push_back({ FileUri(path), std::wstring(path) });
-	return result;
+	std::vector<config::WorkspaceFolderDescriptor> folders;
+	folders.reserve(paths.size());
+	std::ranges::transform(paths, std::back_inserter(folders),
+		[](const auto& path) { return config::WorkspaceFolderDescriptor(FileUri(path), std::wstring(path)); });
+	const auto kind = paths.size() == 1 ? config::EWorkspaceKind::Folder : config::EWorkspaceKind::Workspace;
+	return { generation, revision, kind, std::nullopt, std::move(folders), {} };
 }
 
 class Platform final : public IGhLocalRepositoryPlatform {
@@ -46,12 +49,15 @@ public:
 	}
 	GhLocalRepositoryRead Inspect(std::wstring_view root, HANDLE) const override
 	{
+		if (m_throwAt == root) throw std::runtime_error("inspection failed");
 		const auto found = m_entries.find(std::wstring(root));
 		if (found == m_entries.end()) return { GhLocalRepositoryStatus::NotRepository, {}, {}, {} };
 		return { std::get<0>(found->second), std::get<1>(found->second), std::get<2>(found->second),
 			Bytes(std::get<3>(found->second)) };
 	}
+	void ThrowAt(std::wstring root) { m_throwAt = std::move(root); }
 private:
+	std::wstring m_throwAt;
 	std::map<std::wstring, std::tuple<GhLocalRepositoryStatus, std::wstring, std::wstring, std::string>> m_entries;
 };
 
@@ -65,6 +71,19 @@ std::shared_ptr<Platform> StandardPlatform()
 }
 
 } // namespace
+
+TEST(GhRepositorySelection, ThrowingInspectionDoesNotPublishAPartialCandidate)
+{
+	auto platform = StandardPlatform();
+	platform->ThrowAt(L"C:\\Work\\Unavailable");
+	CGhRepositorySelection service(platform);
+	const auto snapshot = service.Capture(Workspace({ L"C:\\Work\\Fork", L"C:\\Work\\Unavailable" }), nullptr);
+	EXPECT_EQ(GhRepositorySnapshotStatus::Failed, snapshot.Status());
+	EXPECT_EQ(2u, snapshot.FailedRoots());
+	EXPECT_TRUE(snapshot.Repositories().empty());
+	EXPECT_EQ(3u, snapshot.WorkspaceGeneration());
+	EXPECT_EQ(7u, snapshot.WorkspaceRevision());
+}
 
 TEST(GhRepositorySelection, CapturesSingleRootAndSelectsItsOnlyGitHubRepository)
 {
@@ -179,8 +198,8 @@ TEST(GhRepositorySelection, KeepsUnsupportedFailureAndNoRepositoryStatesDistinct
 		service.Capture(Workspace({ L"D:\\Failed" }), nullptr).Status());
 	auto remote = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+host/work");
 	ASSERT_TRUE(remote);
-	auto unsupported = Workspace({ L"C:\\Plain" });
-	unsupported.folders = { { std::move(*remote.value), L"remote" } };
+	const config::WorkspaceContextSnapshot unsupported{ 3, 7, config::EWorkspaceKind::Folder,
+		std::nullopt, { { std::move(remote).TakeValue(), L"remote" } }, {} };
 	EXPECT_EQ(GhRepositorySnapshotStatus::NoFileRoots, service.Capture(unsupported, nullptr).Status());
 }
 

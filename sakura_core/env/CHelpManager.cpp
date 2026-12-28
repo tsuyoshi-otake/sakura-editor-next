@@ -19,10 +19,10 @@
 */
 bool CHelpManager::ExtWinHelpIsSet( const STypeConfig* type )
 {
-	if (m_pShareData->m_Common.m_sHelper.m_szExtHelp[0] != L'\0'){
+	if (m_pShareData->CommonSettings().m_sHelper.m_szExtHelp[0] != L'\0'){
 		return true;	//	共通設定に設定されている
 	}
-	if (type && type->m_szExtHelp[0] != L'\0'){
+	if (type && type->Help().ExternalFile()[0] != L'\0'){
 		return true;	//	タイプ別設定に設定されている。
 	}
 	return false;
@@ -34,21 +34,21 @@ bool CHelpManager::ExtWinHelpIsSet( const STypeConfig* type )
 */
 const WCHAR* CHelpManager::GetExtWinHelp( const STypeConfig* type )
 {
-	if (type && type->m_szExtHelp[0] != L'\0'){
-		return type->m_szExtHelp;
+	if (type && type->Help().ExternalFile()[0] != L'\0'){
+		return type->Help().ExternalFile();
 	}
 	
-	return m_pShareData->m_Common.m_sHelper.m_szExtHelp;
+	return m_pShareData->CommonSettings().m_sHelper.m_szExtHelp;
 }
 
 /*!	外部HTMLヘルプが設定されているか確認。
 */
 bool CHelpManager::ExtHTMLHelpIsSet( const STypeConfig* type )
 {
-	if (m_pShareData->m_Common.m_sHelper.m_szExtHtmlHelp[0] != L'\0'){
+	if (m_pShareData->CommonSettings().m_sHelper.m_szExtHtmlHelp[0] != L'\0'){
 		return true;	//	共通設定に設定されている
 	}
-	if (type && type->m_szExtHtmlHelp[0] != L'\0'){
+	if (type && type->Help().HtmlFile()[0] != L'\0'){
 		return true;	//	タイプ別設定に設定されている。
 	}
 	return false;
@@ -60,20 +60,20 @@ bool CHelpManager::ExtHTMLHelpIsSet( const STypeConfig* type )
 */
 const WCHAR* CHelpManager::GetExtHTMLHelp( const STypeConfig* type )
 {
-	if (type && type->m_szExtHtmlHelp[0] != L'\0'){
-		return type->m_szExtHtmlHelp;
+	if (type && type->Help().HtmlFile()[0] != L'\0'){
+		return type->Help().HtmlFile();
 	}
 	
-	return m_pShareData->m_Common.m_sHelper.m_szExtHtmlHelp;
+	return m_pShareData->CommonSettings().m_sHelper.m_szExtHtmlHelp;
 }
 
 /*!	ビューアを複数起動しないがONかを返す。
 */
 bool CHelpManager::HTMLHelpIsSingle( const STypeConfig* type )
 {
-	if (type && type->m_szExtHtmlHelp[0] != L'\0'){
-		return type->m_bHtmlHelpIsSingle;
+	if (type && type->Help().HtmlFile()[0] != L'\0'){
+		return type->Help().SingleHtmlViewer();
 	}
 
-	return m_pShareData->m_Common.m_sHelper.m_bHtmlHelpIsSingle;
+	return m_pShareData->CommonSettings().m_sHelper.m_bHtmlHelpIsSingle;
 }

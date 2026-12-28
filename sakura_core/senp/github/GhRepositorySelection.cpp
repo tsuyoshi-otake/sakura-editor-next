@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "senp/github/GhRepositorySelection.h"
 #include "senp/github/GhText.h"
 #include "workbench/worktree/GitWorktreePorcelainParser.h"
@@ -176,35 +177,37 @@ GhLocalRepositoryRead::GhLocalRepositoryRead(GhLocalRepositoryStatus status, std
 GhLocalRepositoryRead CWindowsGhLocalRepositoryPlatform::Inspect(
 	std::wstring_view workspaceRoot, HANDLE stop) const
 {
-	workbench::scm::GitExecutionRequest root;
-	root.workingDirectory = std::wstring(workspaceRoot);
-	root.arguments = { L"rev-parse", L"--path-format=absolute", L"--show-toplevel" };
-	root.policy = workbench::scm::EGitRequestPolicy::PassiveRepositoryRead;
-	root.timeoutMilliseconds = 15000;
-	root.maximumOutputBytes = 64u * 1024u;
+	const workbench::scm::GitExecutionRequest root{
+		.workingDirectory = std::wstring(workspaceRoot),
+		.arguments = { L"rev-parse", L"--path-format=absolute", L"--show-toplevel" },
+		.policy = workbench::scm::EGitRequestPolicy::PassiveRepositoryRead,
+		.timeoutMilliseconds = 15000,
+		.maximumOutputBytes = 64u * 1024u,
+	};
 	const auto rootResult = workbench::scm::RunGit(root, stop);
 	if (!rootResult.Succeeded()) {
-		const auto status = rootResult.status == workbench::scm::EGitExecutionStatus::Failed
-			? GhLocalRepositoryStatus::NotRepository : Map(rootResult.status);
+		const auto status = rootResult.Status() == workbench::scm::EGitExecutionStatus::Failed
+			? GhLocalRepositoryStatus::NotRepository : Map(rootResult.Status());
 		return { status, {}, {}, {} };
 	}
-	auto pathBytes = rootResult.standardOutput;
-	while (!pathBytes.empty() && (pathBytes.back() == '\n' || pathBytes.back() == '\r')) pathBytes.pop_back();
-	const auto path = Utf8(std::string_view(reinterpret_cast<const char*>(pathBytes.data()), pathBytes.size()));
+	auto pathBytes = rootResult.OutputBytes();
+	while (!pathBytes.empty() && (pathBytes.back() == '\n' || pathBytes.back() == '\r')) pathBytes.remove_suffix(1);
+	const auto path = Utf8(pathBytes);
 	if (!path) return { GhLocalRepositoryStatus::InvalidOutput, {}, {}, {} };
 	const auto normalized = workbench::worktree::NormalizeWindowsWorktreePath(*path);
 	if (!normalized) return { GhLocalRepositoryStatus::InvalidOutput, {}, {}, {} };
 
-	workbench::scm::GitExecutionRequest remotes;
-	remotes.workingDirectory = normalized->first;
-	remotes.arguments = { L"remote", L"--verbose" };
-	remotes.policy = workbench::scm::EGitRequestPolicy::PassiveRepositoryRead;
-	remotes.timeoutMilliseconds = 15000;
-	remotes.maximumOutputBytes = kMaximumGitOutput;
-	const auto remoteResult = workbench::scm::RunGit(remotes, stop);
-	if (!remoteResult.Succeeded()) return { Map(remoteResult.status), {}, {}, {} };
+	const workbench::scm::GitExecutionRequest remotes{
+		.workingDirectory = normalized->first,
+		.arguments = { L"remote", L"--verbose" },
+		.policy = workbench::scm::EGitRequestPolicy::PassiveRepositoryRead,
+		.timeoutMilliseconds = 15000,
+		.maximumOutputBytes = kMaximumGitOutput,
+	};
+	auto remoteResult = workbench::scm::RunGit(remotes, stop);
+	if (!remoteResult.Succeeded()) return { Map(remoteResult.Status()), {}, {}, {} };
 	return { GhLocalRepositoryStatus::Succeeded, normalized->first, normalized->second,
-		remoteResult.standardOutput };
+		remoteResult.TakeStandardOutput() };
 }
 
 GhRemoteCandidate::GhRemoteCandidate(std::wstring name, std::wstring fetchUrl, GhRemoteKind kind,
@@ -256,115 +259,119 @@ GhRepositorySelection CGhRepositorySelection::Select(const GhRepositorySnapshot&
 
 GhRepositorySnapshot CGhRepositorySelection::Capture(
 	const config::WorkspaceContextSnapshot& workspace, HANDLE stop) const
-try {
-	if (workspace.kind == config::EWorkspaceKind::Empty || workspace.folders.empty()) {
-		return { GhRepositorySnapshotStatus::EmptyWorkspace, workspace.generation, workspace.revision, {}, 0, 0 };
+{
+	if (workspace.Kind() == config::EWorkspaceKind::Empty || workspace.Folders().empty()) {
+		return { GhRepositorySnapshotStatus::EmptyWorkspace, workspace.Generation(), workspace.Revision(), {}, 0, 0 };
 	}
-	if (!m_platform || workspace.folders.size() > kMaximumRoots) {
-		return { GhRepositorySnapshotStatus::Failed, workspace.generation, workspace.revision, {}, 0, workspace.folders.size() };
+	const auto provider = m_platform;
+	if (!provider || workspace.Folders().size() > kMaximumRoots) {
+		return { GhRepositorySnapshotStatus::Failed, workspace.Generation(), workspace.Revision(), {}, 0, workspace.Folders().size() };
 	}
-	std::vector<GhWorkspaceRepository> repositories;
-	std::vector<std::wstring> inspectedRoots;
-	std::size_t unsupported{}, failed{};
-	for (const auto& folder : workspace.folders) {
-		const auto windows = folder.uri.ToWindowsPath();
-		if (!windows.value) { ++unsupported; continue; }
-		const auto normalizedRoot = workbench::worktree::NormalizeWindowsWorktreePath(*windows.value);
-		if (!normalizedRoot) { ++unsupported; continue; }
-		if (std::ranges::find(inspectedRoots, normalizedRoot->second) != inspectedRoots.end()) continue;
-		inspectedRoots.push_back(normalizedRoot->second);
-		const auto inspected = m_platform->Inspect(normalizedRoot->first, stop);
-		if (inspected.Status() == GhLocalRepositoryStatus::Cancelled) {
-			return { GhRepositorySnapshotStatus::Cancelled, workspace.generation, workspace.revision, {}, unsupported, failed };
+	// Keep all candidates provisional until every root has been visited.
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> GhRepositorySnapshot {
+		std::vector<GhWorkspaceRepository> repositories;
+		std::vector<std::wstring> inspectedRoots;
+		std::size_t unsupported{}, failed{};
+		for (const auto& folder : workspace.Folders()) {
+			const auto windows = folder.uri.ToWindowsPath();
+			if (!windows.Value()) { ++unsupported; continue; }
+			const auto normalizedRoot = workbench::worktree::NormalizeWindowsWorktreePath(*windows.Value());
+			if (!normalizedRoot) { ++unsupported; continue; }
+			if (std::ranges::find(inspectedRoots, normalizedRoot->second) != inspectedRoots.end()) continue;
+			inspectedRoots.push_back(normalizedRoot->second);
+			const auto inspected = provider->Inspect(normalizedRoot->first, stop);
+			if (inspected.Status() == GhLocalRepositoryStatus::Cancelled) {
+				return { GhRepositorySnapshotStatus::Cancelled, workspace.Generation(), workspace.Revision(), {}, unsupported, failed };
+			}
+			if (inspected.Status() == GhLocalRepositoryStatus::NotRepository) continue;
+			if (inspected.Status() != GhLocalRepositoryStatus::Succeeded) { ++failed; continue; }
+			const auto normalizedRepository = workbench::worktree::NormalizeWindowsWorktreePath(
+				inspected.RepositoryPath());
+			if (!normalizedRepository || normalizedRepository->second != inspected.RepositoryIdentity()) {
+				++failed;
+				continue;
+			}
+			auto remotes = ParseRemotes(inspected.RemoteOutput());
+			if (!remotes) { ++failed; continue; }
+			auto existing = std::ranges::find_if(repositories, [&inspected](const GhWorkspaceRepository& item) {
+				return item.RepositoryIdentity() == inspected.RepositoryIdentity();
+			});
+			if (existing == repositories.end()) {
+				repositories.emplace_back(normalizedRepository->first, normalizedRepository->second,
+					std::vector<std::wstring>{ normalizedRoot->second }, std::move(*remotes));
+			} else {
+				auto roots = existing->WorkspaceRootIdentities();
+				roots.push_back(normalizedRoot->second);
+				*existing = GhWorkspaceRepository(existing->RepositoryPath(), existing->RepositoryIdentity(),
+					std::move(roots), existing->Remotes());
+			}
 		}
-		if (inspected.Status() == GhLocalRepositoryStatus::NotRepository) continue;
-		if (inspected.Status() != GhLocalRepositoryStatus::Succeeded) { ++failed; continue; }
-		const auto normalizedRepository = workbench::worktree::NormalizeWindowsWorktreePath(
-			inspected.RepositoryPath());
-		if (!normalizedRepository || normalizedRepository->second != inspected.RepositoryIdentity()) {
-			++failed;
-			continue;
-		}
-		const auto remotes = ParseRemotes(inspected.RemoteOutput());
-		if (!remotes) { ++failed; continue; }
-		auto existing = std::ranges::find_if(repositories, [&inspected](const GhWorkspaceRepository& item) {
-			return item.RepositoryIdentity() == inspected.RepositoryIdentity();
-		});
-		if (existing == repositories.end()) {
-			repositories.emplace_back(normalizedRepository->first, normalizedRepository->second,
-				std::vector<std::wstring>{ normalizedRoot->second }, std::move(*remotes));
-		} else {
-			auto roots = existing->WorkspaceRootIdentities();
-			roots.push_back(normalizedRoot->second);
-			*existing = GhWorkspaceRepository(existing->RepositoryPath(), existing->RepositoryIdentity(),
-				std::move(roots), existing->Remotes());
-		}
-	}
-	GhRepositorySnapshotStatus status = GhRepositorySnapshotStatus::Succeeded;
-	if (repositories.empty()) status = failed != 0 ? GhRepositorySnapshotStatus::Failed
-		: unsupported == workspace.folders.size() ? GhRepositorySnapshotStatus::NoFileRoots
-		: GhRepositorySnapshotStatus::NoRepository;
-	else if (failed != 0 || unsupported != 0) status = GhRepositorySnapshotStatus::PartialFailure;
-	return { status, workspace.generation, workspace.revision, std::move(repositories), unsupported, failed };
-} catch (...) {
-	return { GhRepositorySnapshotStatus::Failed, workspace.generation, workspace.revision, {}, 0, workspace.folders.size() };
+		GhRepositorySnapshotStatus status = GhRepositorySnapshotStatus::Succeeded;
+		if (repositories.empty()) status = failed != 0 ? GhRepositorySnapshotStatus::Failed
+			: unsupported == workspace.Folders().size() ? GhRepositorySnapshotStatus::NoFileRoots
+			: GhRepositorySnapshotStatus::NoRepository;
+		else if (failed != 0 || unsupported != 0) status = GhRepositorySnapshotStatus::PartialFailure;
+		return { status, workspace.Generation(), workspace.Revision(), std::move(repositories), unsupported, failed };
+	}, [&] {
+		return GhRepositorySnapshot{ GhRepositorySnapshotStatus::Failed, workspace.Generation(), workspace.Revision(),
+			{}, 0, workspace.Folders().size() };
+	});
 }
 
 GhRepositorySelection CGhRepositorySelection::Select(const GhRepositorySnapshot& snapshot,
 	std::uint64_t expectedWorkspaceGeneration, std::uint64_t expectedWorkspaceRevision,
 	std::optional<std::wstring_view> repositoryIdentity, std::optional<std::wstring_view> remoteName) const
-try {
+{
 	if (expectedWorkspaceGeneration == 0 || expectedWorkspaceGeneration != snapshot.WorkspaceGeneration()
 		|| expectedWorkspaceRevision != snapshot.WorkspaceRevision()) {
-		return { GhRepositorySelectionStatus::StaleSnapshot };
+		return GhRepositorySelection{ GhRepositorySelectionStatus::StaleSnapshot };
 	}
 	if (snapshot.Status() == GhRepositorySnapshotStatus::EmptyWorkspace
 		|| snapshot.Status() == GhRepositorySnapshotStatus::NoFileRoots) {
-		return { GhRepositorySelectionStatus::EmptyWorkspace };
+		return GhRepositorySelection{ GhRepositorySelectionStatus::EmptyWorkspace };
 	}
-	if (snapshot.Repositories().empty()) return { GhRepositorySelectionStatus::NoRepository };
+	if (snapshot.Repositories().empty()) return GhRepositorySelection{ GhRepositorySelectionStatus::NoRepository };
 	const GhWorkspaceRepository* repository{};
 	if (repositoryIdentity) {
 		const auto found = std::ranges::find_if(snapshot.Repositories(), [repositoryIdentity](const auto& item) {
 			return item.RepositoryIdentity() == *repositoryIdentity || ContainsRoot(item, *repositoryIdentity);
 		});
-		if (found == snapshot.Repositories().end()) return { GhRepositorySelectionStatus::SelectedRootRemoved };
+		if (found == snapshot.Repositories().end()) return GhRepositorySelection{ GhRepositorySelectionStatus::SelectedRootRemoved };
 		repository = &*found;
 	} else if (snapshot.Repositories().size() != 1) {
-		return { GhRepositorySelectionStatus::MultipleRoots };
+		return GhRepositorySelection{ GhRepositorySelectionStatus::MultipleRoots };
 	} else repository = &snapshot.Repositories().front();
-	if (repository->Remotes().empty()) return { GhRepositorySelectionStatus::NoRemotes };
+	if (repository->Remotes().empty()) return GhRepositorySelection{ GhRepositorySelectionStatus::NoRemotes };
 	const GhRemoteCandidate* remote{};
 	if (remoteName) {
 		const auto found = std::ranges::find_if(repository->Remotes(), [remoteName](const auto& item) {
 			return item.Name() == *remoteName;
 		});
-		if (found == repository->Remotes().end()) return { GhRepositorySelectionStatus::SelectedRemoteRemoved };
+		if (found == repository->Remotes().end()) return GhRepositorySelection{ GhRepositorySelectionStatus::SelectedRemoteRemoved };
 		remote = &*found;
 		if (remote->Kind() == GhRemoteKind::UnresolvedSshAlias) {
-			return { GhRepositorySelectionStatus::RequiresSshAliasResolution };
+			return GhRepositorySelection{ GhRepositorySelectionStatus::RequiresSshAliasResolution };
 		}
-		if (remote->Kind() != GhRemoteKind::GitHub) return { GhRepositorySelectionStatus::NoGitHubRemote };
+		if (remote->Kind() != GhRemoteKind::GitHub) return GhRepositorySelection{ GhRepositorySelectionStatus::NoGitHubRemote };
 	} else {
-		const auto unresolved = std::ranges::count_if(repository->Remotes(), [](const auto& item) {
-			return item.Kind() == GhRemoteKind::UnresolvedSshAlias;
-		});
-		std::vector<const GhRemoteCandidate*> github;
-		for (const auto& item : repository->Remotes()) if (item.Kind() == GhRemoteKind::GitHub) github.push_back(&item);
-		if (unresolved != 0) return { GhRepositorySelectionStatus::RequiresSshAliasResolution };
-		if (github.empty()) return { GhRepositorySelectionStatus::NoGitHubRemote };
-		const auto first = github.front();
-		const bool distinct = std::ranges::any_of(github, [first](const auto* item) {
-			return !EqualsInsensitive(item->Hostname(), first->Hostname())
-				|| item->Owner() != first->Owner() || item->Repository() != first->Repository();
-		});
-		if (distinct) return { GhRepositorySelectionStatus::MultipleRepositories };
-		remote = first;
+		bool distinct = false;
+		for (const auto& item : repository->Remotes()) {
+			if (item.Kind() == GhRemoteKind::UnresolvedSshAlias) {
+				return GhRepositorySelection{ GhRepositorySelectionStatus::RequiresSshAliasResolution };
+			}
+			if (item.Kind() != GhRemoteKind::GitHub) continue;
+			if (!remote) remote = &item;
+			else if (!EqualsInsensitive(item.Hostname(), remote->Hostname())
+				|| item.Owner() != remote->Owner() || item.Repository() != remote->Repository()) distinct = true;
+		}
+		if (!remote) return GhRepositorySelection{ GhRepositorySelectionStatus::NoGitHubRemote };
+		if (distinct) return GhRepositorySelection{ GhRepositorySelectionStatus::MultipleRepositories };
 	}
-	return { GhRepositorySelectionStatus::Selected, GhSelectedRepository(repository->RepositoryIdentity(),
-		remote->Name(), remote->Hostname(), remote->Owner(), remote->Repository()) };
-} catch (...) {
-	return { GhRepositorySelectionStatus::InvalidRequest };
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		return GhRepositorySelection{ GhRepositorySelectionStatus::Selected,
+			GhSelectedRepository(repository->RepositoryIdentity(), remote->Name(), remote->Hostname(),
+				remote->Owner(), remote->Repository()) };
+	}, [] { return GhRepositorySelection{ GhRepositorySelectionStatus::InvalidRequest }; });
 }
 
 } // namespace senp::github

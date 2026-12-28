@@ -32,10 +32,13 @@ TEST(WorkbenchLayout, ScalesStandardChromeAtExplicitDpi)
 
 TEST(WorkbenchLayout, HiddenPanesConsumeNoSpaceAndDragResizingRemainsLaidOut)
 {
-	auto request = WorkbenchLayoutRequest{ .clientWidth = 1600, .clientHeight = 1000 };
-	request.leftPane = WorkbenchPaneState::Hidden;
-	request.rightPane = WorkbenchPaneState::DragResizing;
-	request.bottomPane = WorkbenchPaneState::Hidden;
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1600,
+		.clientHeight = 1000,
+		.leftPane = WorkbenchPaneState::Hidden,
+		.rightPane = WorkbenchPaneState::DragResizing,
+		.bottomPane = WorkbenchPaneState::Hidden,
+	};
 	const auto layout = CalculateWorkbenchLayout(request);
 
 	EXPECT_EQ(0, layout.leftPane.Width());
@@ -48,13 +51,16 @@ TEST(WorkbenchLayout, HiddenPanesConsumeNoSpaceAndDragResizingRemainsLaidOut)
 
 TEST(WorkbenchLayout, UsesMeasuredLegacyChromeWithoutDoubleReservingBodySpace)
 {
-	WorkbenchLayoutRequest request{ .clientWidth = 1200, .clientHeight = 900, .dpi = 192 };
-	request.titleBarHeightPixels = 68;
-	request.topAccessoryHeightPixels = 51;
-	request.documentTabsHeightPixels = 37;
-	request.bottomAccessoryHeightPixels = 29;
-	request.statusBarHeightPixels = 25;
-	const auto layout = CalculateWorkbenchLayout(request);
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1200,
+		.clientHeight = 900,
+		.dpi = 192,
+		.titleBarHeightPixels = 68,
+		.topAccessoryHeightPixels = 51,
+		.statusBarHeightPixels = 25,
+	};
+	const auto layout = CalculateWorkbenchLayout(request, {
+		.documentTabsHeightPixels = 37, .bottomAccessoryHeightPixels = 29 });
 
 	EXPECT_EQ(68, layout.titleBar.Height());
 	EXPECT_EQ(51, layout.topAccessory.Height());
@@ -91,9 +97,12 @@ TEST(WorkbenchLayout, BottomPaneSpansOnlyCentralEditorColumn)
 
 TEST(WorkbenchLayout, MaximizedBottomPaneReplacesCompleteEditorPart)
 {
-	auto request = WorkbenchLayoutRequest{ .clientWidth = 1600, .clientHeight = 1000 };
-	request.bottomPaneMaximized = true;
-	request.showMinimap = true;
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1600,
+		.clientHeight = 1000,
+		.showMinimap = true,
+		.bottomPaneMaximized = true,
+	};
 	const auto layout = CalculateWorkbenchLayout(request);
 
 	EXPECT_EQ(0, layout.documentTabs.Height());
@@ -112,16 +121,16 @@ TEST(WorkbenchLayout, MaximizedPanelIgnoresMeasuredTabAndBreadcrumbHeightsUntilR
 {
 	for (const unsigned int dpi : { 96U, 144U, 192U }) {
 		for (const int tabHeight : { 0, 32, 54, 108 }) {
-			auto request = WorkbenchLayoutRequest{ .clientWidth = 1600, .clientHeight = 1000, .dpi = dpi };
-			request.documentTabsHeightPixels = tabHeight;
-			const auto original = CalculateWorkbenchLayout(request);
-			request.bottomPaneMaximized = true;
-			const auto maximized = CalculateWorkbenchLayout(request);
+			const auto calculate = [dpi, tabHeight](bool maximized) {
+				return CalculateWorkbenchLayout({ .clientWidth = 1600, .clientHeight = 1000, .dpi = dpi,
+					.bottomPaneMaximized = maximized }, { .documentTabsHeightPixels = tabHeight });
+			};
+			const auto original = calculate(false);
+			const auto maximized = calculate(true);
 			EXPECT_EQ(maximized.topAccessory.bottom, maximized.bottomPane.top);
 			EXPECT_EQ(0, maximized.documentTabs.Height());
 			EXPECT_GT(maximized.bottomPaneHeader.Height(), 0);
-			request.bottomPaneMaximized = false;
-			const auto restored = CalculateWorkbenchLayout(request);
+			const auto restored = calculate(false);
 			EXPECT_EQ(tabHeight, restored.documentTabs.Height());
 			EXPECT_EQ(original.bottomPane.top, restored.bottomPane.top);
 			EXPECT_EQ(original.bottomPane.Height(), restored.bottomPane.Height());
@@ -131,11 +140,13 @@ TEST(WorkbenchLayout, MaximizedPanelIgnoresMeasuredTabAndBreadcrumbHeightsUntilR
 
 TEST(WorkbenchLayout, HiddenPanelCannotHideEditorChromeThroughStaleMaximizedState)
 {
-	auto request = WorkbenchLayoutRequest{ .clientWidth = 1600, .clientHeight = 1000 };
-	request.bottomPaneMaximized = true;
-	request.bottomPane = WorkbenchPanelState::Hidden;
-	request.documentTabsHeightPixels = 54;
-	const auto layout = CalculateWorkbenchLayout(request);
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1600,
+		.clientHeight = 1000,
+		.bottomPane = WorkbenchPanelState::Hidden,
+		.bottomPaneMaximized = true,
+	};
+	const auto layout = CalculateWorkbenchLayout(request, { .documentTabsHeightPixels = 54 });
 	EXPECT_EQ(54, layout.documentTabs.Height());
 	EXPECT_GT(layout.editor.Height(), 0);
 	EXPECT_EQ(0, layout.bottomPane.Height());
@@ -143,8 +154,11 @@ TEST(WorkbenchLayout, HiddenPanelCannotHideEditorChromeThroughStaleMaximizedStat
 
 TEST(WorkbenchLayout, MinimapIsInsideEditorAtTheRightEdge)
 {
-	auto request = WorkbenchLayoutRequest{ .clientWidth = 1800, .clientHeight = 1000 };
-	request.showMinimap = true;
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1800,
+		.clientHeight = 1000,
+		.showMinimap = true,
+	};
 	const auto layout = CalculateWorkbenchLayout(request);
 
 	EXPECT_GT(layout.minimap.Width(), 0);
@@ -156,9 +170,12 @@ TEST(WorkbenchLayout, MinimapIsInsideEditorAtTheRightEdge)
 
 TEST(WorkbenchLayout, MinimapCanOwnTheLeftEdgeOfTheEditorGroup)
 {
-	auto request = WorkbenchLayoutRequest{ .clientWidth = 1800, .clientHeight = 1000 };
-	request.showMinimap = true;
-	request.minimapOnLeft = true;
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1800,
+		.clientHeight = 1000,
+		.showMinimap = true,
+		.minimapOnLeft = true,
+	};
 	const auto layout = CalculateWorkbenchLayout(request);
 
 	EXPECT_GT(layout.minimap.Width(), 0);
@@ -180,6 +197,34 @@ TEST(WorkbenchLayout, UndersizedClientsRemainClampedAndNonNegative)
 		EXPECT_GE(rect.top, 0);
 		EXPECT_GE(rect.right, rect.left);
 		EXPECT_GE(rect.bottom, rect.top);
+	}
+}
+
+TEST(WorkbenchLayout, EveryBandFitsTheSameClientAcrossDpiAndActivityBarPositions)
+{
+	for (const auto dpi : { 0u, 96u, 120u, 144u, 192u, 288u }) {
+		for (const auto location : { ActivityBarLocation::Default, ActivityBarLocation::Top, ActivityBarLocation::Bottom }) {
+			for (const int width : { 0, 1, 80, 500, 1201 }) {
+				for (const int height : { 0, 1, 57, 780 }) {
+					const auto layout = CalculateWorkbenchLayout({
+						.clientWidth = width, .clientHeight = height, .dpi = dpi, .activityBarLocation = location,
+						.showMinimap = true,
+					}, { .bottomAccessoryHeightPixels = 21 });
+					const auto bounds = layout.Rectangles();
+					ASSERT_EQ(19u, bounds.size());
+					for (const auto& rect : bounds) {
+						EXPECT_GE(rect.left, 0);
+						EXPECT_GE(rect.top, 0);
+						EXPECT_LE(rect.left, rect.right);
+						EXPECT_LE(rect.top, rect.bottom);
+						EXPECT_LE(rect.right, width);
+						EXPECT_LE(rect.bottom, height);
+					}
+					EXPECT_EQ(layout.bottomAccessory.bottom, layout.statusBar.top);
+					EXPECT_EQ(layout.statusBar.bottom, height);
+				}
+			}
+		}
 	}
 }
 
@@ -205,8 +250,12 @@ TEST(WorkbenchLayout, DefaultActivityBarRemainsVerticalAndExposesPrimaryAlias)
 TEST(WorkbenchLayout, TopActivityBarsReserveBandsInBothVisibleSidebars)
 {
 	for (const unsigned int dpi : { 96U, 144U, 192U }) {
-		WorkbenchLayoutRequest request{ .clientWidth = 1600, .clientHeight = 1000, .dpi = dpi };
-		request.activityBarLocation = ActivityBarLocation::Top;
+		const WorkbenchLayoutRequest request{
+			.clientWidth = 1600,
+			.clientHeight = 1000,
+			.dpi = dpi,
+			.activityBarLocation = ActivityBarLocation::Top,
+		};
 		const auto layout = CalculateWorkbenchLayout(request);
 		const int expectedBarHeight = ::MulDiv(35, static_cast<int>(dpi), 96);
 
@@ -235,9 +284,13 @@ TEST(WorkbenchLayout, TopActivityBarsReserveBandsInBothVisibleSidebars)
 TEST(WorkbenchLayout, BottomActivityBarReservesOnlyVisibleSidebars)
 {
 	for (const unsigned int dpi : { 96U, 144U, 192U }) {
-		WorkbenchLayoutRequest request{ .clientWidth = 1600, .clientHeight = 1000, .dpi = dpi };
-		request.activityBarLocation = ActivityBarLocation::Bottom;
-		request.rightPane = WorkbenchPaneState::Hidden;
+		const WorkbenchLayoutRequest request{
+			.clientWidth = 1600,
+			.clientHeight = 1000,
+			.dpi = dpi,
+			.activityBarLocation = ActivityBarLocation::Bottom,
+			.rightPane = WorkbenchPaneState::Hidden,
+		};
 		const auto layout = CalculateWorkbenchLayout(request);
 		const int expectedBarHeight = ::MulDiv(35, static_cast<int>(dpi), 96);
 
@@ -257,11 +310,13 @@ TEST(WorkbenchLayout, BottomActivityBarReservesOnlyVisibleSidebars)
 
 TEST(WorkbenchLayout, UnsupportedActivityBarLocationFallsBackToVerticalDefault)
 {
-	WorkbenchLayoutRequest request{ .clientWidth = 1000, .clientHeight = 700 };
-	request.activityBarLocation = static_cast<ActivityBarLocation>(255);
+	const WorkbenchLayoutRequest request{
+		.clientWidth = 1000,
+		.clientHeight = 700,
+		.activityBarLocation = static_cast<ActivityBarLocation>(255),
+	};
 	const auto fallback = CalculateWorkbenchLayout(request);
-	request.activityBarLocation = ActivityBarLocation::Default;
-	EXPECT_EQ(fallback, CalculateWorkbenchLayout(request));
+	EXPECT_EQ(fallback, CalculateWorkbenchLayout({ .clientWidth = 1000, .clientHeight = 700 }));
 }
 
 } // namespace

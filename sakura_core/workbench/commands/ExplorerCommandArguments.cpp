@@ -29,13 +29,16 @@ std::optional<ExplorerResourceArguments> ParseExplorerResourceArguments(std::str
 		return std::nullopt;
 	}
 
-	ExplorerResourceArguments arguments;
+	// Even fully escaped JSON needs at most six bytes per UTF-16 unit,
+	// plus two quotes. Bound the decoder before allocating the operand,
+	// without counting whitespace outside the string against its size.
 	json::SkipWhitespace(argumentsJson, index);
-	if (!json::ReadWideString(argumentsJson, index, arguments.resourceUri)) {
-		return std::nullopt;
-	}
-	if (arguments.resourceUri.empty() ||
-		arguments.resourceUri.size() > kMaximumExplorerCommandStringLength) {
+	const auto encoded = argumentsJson.substr(index, 6 * kMaximumExplorerCommandStringLength + 2);
+	std::wstring resourceUri;
+	std::size_t consumed = 0;
+	if (!json::ReadWideString(encoded, consumed, resourceUri)) return std::nullopt;
+	index += consumed;
+	if (resourceUri.empty() || resourceUri.size() > kMaximumExplorerCommandStringLength) {
 		// An empty resource is a command with no operand, which is not a
 		// shorter request - it is no request at all.
 		return std::nullopt;
@@ -47,7 +50,8 @@ std::optional<ExplorerResourceArguments> ParseExplorerResourceArguments(std::str
 		return std::nullopt;
 	}
 	++index;
-	return json::AtEnd(argumentsJson, index) ? std::optional{ std::move(arguments) } : std::nullopt;
+	if (!json::AtEnd(argumentsJson, index)) return std::nullopt;
+	return std::optional<ExplorerResourceArguments>(std::in_place, std::move(resourceUri));
 }
 
 } // namespace workbench::commands

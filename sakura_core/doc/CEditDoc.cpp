@@ -24,6 +24,9 @@
 */
 
 #include "StdAfx.h"
+#include "env/SharedDataWin32Adapter.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include <wincodec.h>
 #include "doc/CEditDoc.h"
 
@@ -51,10 +54,10 @@
 #include "func/Funccode.h"
 #include "outline/CFuncInfoArr.h" /// 2002/2/3 aroka
 #include "macro/CSMacroMgr.h"
-#include "recent/CMRUFolder.h"
 #include "util/file.h"
 #include "util/format.h"
 #include "util/module.h"
+#include "util/string_ex.h"
 #include "util/string_ex2.h"
 #include "util/window.h"
 #include "sakura_rc.h"
@@ -139,20 +142,6 @@ CEditDoc* GetDocument() noexcept
 	return CEditDoc::getInstance();
 }
 
-/*!
- * ドキュメントの参照を取得する
- *
- * @throws CEditDocが生成されていない
- */
-CEditDoc& GetEditDoc()
-{
-	auto doc = GetDocument();
-	if (!doc) {
-		throw std::domain_error("CEditDoc is not initialized");
-	}
-	return *doc;
-}
-
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                        生成と破棄                           //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -165,12 +154,13 @@ CEditDoc& GetEditDoc()
 	@date 2002.01.14 YAZAKI 印刷プレビューをCPrintPreviewに独立させたことによる変更
 	@date 2004.06.21 novice タグジャンプ機能追加
 */
-CEditDoc::CEditDoc([[maybe_unused]] CEditApp* pcApp)
+CEditDoc::CEditDoc(CEditApp* pcApp)
 : m_cDocFile(this)					// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
 , m_cDocFileOperation(this)			// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
-, m_cDocEditor(this)				// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
+, m_cDocEditor(*this)				// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
 , m_cDocType(this)					// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
 , m_cDocOutline(this)				// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
+, m_editorApp(pcApp)
 {
 	MY_RUNNINGTIMER( cRunningTimer, L"CEditDoc::CEditDoc" );
 
@@ -182,11 +172,11 @@ CEditDoc::CEditDoc([[maybe_unused]] CEditApp* pcApp)
 	// 「指定桁で折り返す」以外の時は折り返し幅をMAXLINEKETASで初期化する
 	// 「右端で折り返す」は、この後のOnSize()で再設定される
 	const STypeConfig& ref = m_cDocType.GetDocumentAttribute();
-	CKetaXInt nMaxLineKetas = ref.m_nMaxLineKetas;
-	if( ref.m_nTextWrapMethod != WRAP_SETTING_WIDTH ){
+	CKetaXInt nMaxLineKetas = ref.Layout().WrapWidth();
+	if( ref.Layout().WrapMethod() != WRAP_SETTING_WIDTH ){
 		nMaxLineKetas = CKetaXInt(MAXLINEKETAS);
 	}
-	m_cLayoutMgr.SetLayoutInfo( true, false, ref, ref.m_nTabSpace, ref.m_nTsvMode, nMaxLineKetas, CLayoutXInt(1), nullptr );
+	m_cLayoutMgr.SetLayoutInfo( true, false, ref, ref.Layout().TabWidth(), ref.Layout().TsvMode(), nMaxLineKetas, CLayoutXInt(1), nullptr );
 
 	//	自動保存の設定	//	Aug, 21, 2000 genta
 	m_cAutoSaveAgent.ReloadAutoSaveParam();
@@ -195,17 +185,17 @@ CEditDoc::CEditDoc([[maybe_unused]] CEditApp* pcApp)
 	CModifyManager::getInstance();
 
 	//$$ CCodeChecker インスタンスを生成
-	CCodeChecker::getInstance();
+	m_codeChecker = std::make_unique<CCodeChecker>(*this);
 
 	// 2008.06.07 nasukoji	テキストの折り返し方法を初期化
-	m_nTextWrapMethodCur = m_cDocType.GetDocumentAttribute().m_nTextWrapMethod;	// 折り返し方法
+	m_nTextWrapMethodCur = m_cDocType.GetDocumentAttribute().Layout().WrapMethod();	// 折り返し方法
 
 	// 文字コード種別を初期化
-	m_cDocFile.SetCodeSet( ref.m_encoding.m_eDefaultCodetype, ref.m_encoding.m_bDefaultBom );
-	m_cDocEditor.m_cNewLineCode = ref.m_encoding.m_eDefaultEoltype;
+	m_cDocFile.SetCodeSet( ref.Encoding().DefaultCode(), ref.Encoding().DefaultBom() );
+	m_cDocEditor.SetNewLineCode(ref.Encoding().DefaultEol());
 
 	// 排他制御オプションを初期化
-	m_cDocFile.SetShareMode( GetDllShareData().m_Common.m_sFile.m_nFileShareMode );
+	m_cDocFile.SetShareMode( legacy::shareddata::win32::RequiredFileShareMode() );
 
 #ifdef _DEBUG
 	{
@@ -220,7 +210,7 @@ CEditDoc::CEditDoc([[maybe_unused]] CEditApp* pcApp)
 CEditDoc::~CEditDoc()
 {
 	CModifyManager::resetInstance();
-	CCodeChecker::resetInstance();
+	m_codeChecker.reset();
 	CAppMode::resetInstance();
 
 	if( m_hBackImg ){
@@ -241,7 +231,7 @@ void CEditDoc::Clear()
 	m_cDocLocker.Clear();
 
 	// アンドゥ・リドゥバッファのクリア
-	m_cDocEditor.m_cOpeBuf.ClearAll();
+	m_cDocEditor.ResetHistory();
 
 	// テキストデータのクリア
 	m_cDocLineMgr.DeleteAllLine();
@@ -257,7 +247,7 @@ void CEditDoc::Clear()
 	// 「基本」のタイプ別設定を適用
 	m_cDocType.SetDocumentType( CDocTypeManager().GetDocumentTypeOfPath( m_cDocFile.GetFilePath() ), true );
 	m_blfCurTemp = false;
-	auto& editWnd = *CEditWnd::getInstance();
+	auto& editWnd = RequireEditorWindow();
 	editWnd.m_pcViewFontMiniMap->UpdateFont(&editWnd.GetLogfont());
 	InitCharWidthCache( editWnd.m_pcViewFontMiniMap->GetLogfont(), CWM_FONT_MINIMAP );
 	SelectCharWidthCache( CWM_FONT_EDIT, editWnd.GetLogfontCacheMode() );
@@ -266,11 +256,11 @@ void CEditDoc::Clear()
 
 	// 2008.06.07 nasukoji	折り返し方法の追加に対応
 	const STypeConfig& ref = m_cDocType.GetDocumentAttribute();
-	CKetaXInt nMaxLineKetas = ref.m_nMaxLineKetas;
-	if( ref.m_nTextWrapMethod != WRAP_SETTING_WIDTH ){
+	CKetaXInt nMaxLineKetas = ref.Layout().WrapWidth();
+	if( ref.Layout().WrapMethod() != WRAP_SETTING_WIDTH ){
 		nMaxLineKetas = CKetaXInt(MAXLINEKETAS);
 	}
-	m_cLayoutMgr.SetLayoutInfo( true, false, ref, ref.m_nTabSpace, ref.m_nTsvMode, nMaxLineKetas, CLayoutXInt(-1), &editWnd.GetLogfont() );
+	m_cLayoutMgr.SetLayoutInfo( true, false, ref, ref.Layout().TabWidth(), ref.Layout().TsvMode(), nMaxLineKetas, CLayoutXInt(-1), &editWnd.GetLogfont() );
 	editWnd.ClearViewCaretPosInfo();
 }
 
@@ -278,10 +268,10 @@ void CEditDoc::Clear()
 void CEditDoc::InitDoc()
 {
 	CAppMode::getInstance()->SetViewMode(false);	// ビューモード $$ 今後OnClearDocを用意したい
-	CAppMode::getInstance()->m_szGrepKey[0] = L'\0';	//$$
+	CAppMode::getInstance()->SetGrepKey(L"");	//$$
 
-	CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode = false;	/* Grepモード */	//$$同上
-	m_cAutoReloadAgent.m_eWatchUpdate = WU_QUERY; // Dec. 4, 2002 genta 更新監視方法 $$
+	if (m_editorApp && m_editorApp->GetGrepAgent()) m_editorApp->GetGrepAgent()->ResetGrepMode();	/* Grepモード */	//$$同上
+	m_cAutoReloadAgent.ResetWatchMode(); // Dec. 4, 2002 genta 更新監視方法 $$
 
 	// 2005.06.24 Moca バグ修正
 	//	アウトプットウィンドウで「閉じて(無題)」を行ってもアウトプットウィンドウのまま
@@ -299,18 +289,18 @@ void CEditDoc::InitDoc()
 
 	/* 文字コード種別 */
 	const STypeConfig& ref = m_cDocType.GetDocumentAttribute();
-	m_cDocFile.SetCodeSet( ref.m_encoding.m_eDefaultCodetype, ref.m_encoding.m_bDefaultBom );
-	m_cDocEditor.m_cNewLineCode = ref.m_encoding.m_eDefaultEoltype;
+	m_cDocFile.SetCodeSet( ref.Encoding().DefaultCode(), ref.Encoding().DefaultBom() );
+	m_cDocEditor.SetNewLineCode(ref.Encoding().DefaultEol());
 
 	//	Oct. 2, 2005 genta 挿入モード
-	m_cDocEditor.SetInsMode( GetDllShareData().m_Common.m_sGeneral.m_bIsINSMode );
+	m_cDocEditor.SetInsMode( legacy::shareddata::RequireSharedDataCapabilities().Settings().StartInInsertMode() );
 
 	m_cCookie.DeleteAll(L"document");
 }
 
 void CEditDoc::SetBackgroundImage()
 {
-	CFilePath path = m_cDocType.GetDocumentAttribute().m_szBackImgPath.c_str();
+	CFilePath path(m_cDocType.GetDocumentAttribute().Background().Path().c_str());
 	if( m_hBackImg ){
 		::DeleteObject( m_hBackImg );
 		m_hBackImg = nullptr;
@@ -379,7 +369,7 @@ void CEditDoc::SetBackgroundImage()
 		nullptr,
 		lineStride,
 		lineStride * height, 
-		(BYTE*)pvImageBits);
+		static_cast<BYTE*>(pvImageBits));
 	if( FAILED(hr) ){
 		::DeleteObject(m_hBackImg);
 		m_hBackImg = nullptr;
@@ -394,7 +384,7 @@ void CEditDoc::InitAllView( void )
 	m_nCommandExecNum = 0;	/* コマンド実行回数 */
 
 	// 2008.05.30 nasukoji	テキストの折り返し方法を初期化
-	m_nTextWrapMethodCur = m_cDocType.GetDocumentAttribute().m_nTextWrapMethod;	// 折り返し方法
+	m_nTextWrapMethodCur = m_cDocType.GetDocumentAttribute().Layout().WrapMethod();	// 折り返し方法
 	m_bTextWrapMethodCurTemp = false;									// 一時設定適用中を解除
 	m_blfCurTemp = false;
 	m_bTabSpaceCurTemp = false;
@@ -406,7 +396,7 @@ void CEditDoc::InitAllView( void )
 		m_cLayoutMgr.ClearLayoutLineWidth();	// 各行のレイアウト行長の記憶をクリアする
 
 	// CEditWndに引越し
-	GetEditWnd().InitAllViews();
+	RequireEditorWindow().InitAllViews();
 
 	return;
 }
@@ -421,7 +411,7 @@ BOOL CEditDoc::Create( void )
 	MY_RUNNINGTIMER( cRunningTimer, L"CEditDoc::Create" );
 
 	//	Oct. 2, 2001 genta
-	m_cFuncLookup.Init( GetDllShareData().m_Common.m_sMacro.m_MacroTable, &GetDllShareData().m_Common );
+	legacy::shareddata::win32::BindDocumentFunctions(m_cFuncLookup);
 
 	SetBackgroundImage();
 
@@ -478,13 +468,11 @@ void CEditDoc::SetDocumentEncoding(ECodeType eCharCode, bool bBom)
 	m_cDocFile.SetCodeSet( eCharCode, bBom );
 }
 
-void CEditDoc::GetSaveInfo(SSaveInfo* pSaveInfo) const
+SSaveInfo CEditDoc::SaveRequest(SSaveInfo::Target target) const
 {
-	pSaveInfo->cFilePath   = m_cDocFile.GetFilePath();
-	pSaveInfo->eCharCode   = m_cDocFile.GetCodeSet();
-	pSaveInfo->bBomExist   = m_cDocFile.IsBomExist();
-	pSaveInfo->bChgCodeSet = m_cDocFile.IsChgCodeSet();
-	pSaveInfo->cEol        = m_cDocEditor.m_cNewLineCode; //編集時改行コードを保存時改行コードとして設定
+	// Both overwrite and Save As keep existing line endings by default.
+	return { target, m_cDocFile.GetFilePathClass(), m_cDocFile.GetCodeSet(),
+	         m_cDocFile.IsBomExist(), m_cDocFile.IsChgCodeSet() };
 }
 
 /* 編集ファイル情報を格納 */
@@ -492,28 +480,22 @@ void CEditDoc::GetEditInfo(
 	EditInfo* pfi	//!< [out]
 ) const
 {
-	//ファイルパス
-	wcscpy(pfi->m_szPath, m_cDocFile.GetFilePath());
-
-	//表示域
-	pfi->m_nViewTopLine = GetEditWnd().GetActiveView().GetTextArea().GetViewTopLine();	/* 表示域の一番上の行(0開始) */
-	pfi->m_nViewLeftCol = GetEditWnd().GetActiveView().GetTextArea().GetViewLeftCol();	/* 表示域の一番左の桁(0開始) */
-
-	//キャレット位置
-	pfi->m_ptCursor.Set(GetEditWnd().GetActiveView().GetCaret().GetCaretLogicPos());
-
-	//各種状態
-	pfi->m_bIsModified = m_cDocEditor.IsModified();			/* 変更フラグ */
-	pfi->m_nCharCode = m_cDocFile.GetCodeSet();				/* 文字コード種別 */
-	pfi->m_bBom = GetDocumentBomExist();
-	pfi->m_nTypeId = m_cDocType.GetDocumentAttribute().m_id;
-
-	//GREPモード
-	pfi->m_bIsGrep = CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode;
-	wcscpy( pfi->m_szGrepKey, CAppMode::getInstance()->m_szGrepKey );
-
-	//デバッグモニタ (アウトプットウインドウ) モード
-	pfi->m_bIsDebug = CAppMode::getInstance()->IsDebugMode();
+	// Build the reply locally. Looking up the view can dispatch nested requests
+	// that use the same inter-process exchange buffer.
+	EditInfo reply;
+	if (!reply.TrySetPath(m_cDocFile.GetFilePath())) {
+		*pfi = {};
+		return;
+	}
+	auto& view = RequireEditorWindow().GetActiveView();
+	reply.SetViewOrigin({ view.GetTextArea().GetViewLeftCol(), view.GetTextArea().GetViewTopLine() });
+	reply.SetCaret(view.GetCaret().GetCaretLogicPos());
+	reply.SetModified(m_cDocEditor.IsModified());
+	reply.SetEncoding(m_cDocFile.GetCodeSet(), GetDocumentBomExist());
+	reply.SetTypeId(m_cDocType.GetDocumentAttribute().Id());
+	const auto* const mode = CAppMode::getInstance();
+	reply.SetWindowMode(IsGrepMode(), mode->GetGrepKey(), mode->IsDebugMode());
+	*pfi = reply;
 }
 
 /*! @brief 指定コマンドによる書き換えが禁止されているかどうか
@@ -569,7 +551,7 @@ bool CEditDoc::IsAcceptLoad() const
 	if (IsRemoteDocument()) return false;
 	if(m_cDocEditor.IsModified())return false;
 	if(m_cDocFile.GetFilePathClass().IsValidPath())return false;
-	if(CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode)return false;
+	if(IsGrepMode())return false;
 	if(CAppMode::getInstance()->IsDebugMode())return false;
 	return true;
 }
@@ -592,31 +574,103 @@ BOOL CEditDoc::HandleCommand(EFunctionCode nCommand) const
 	switch( LOWORD( nCommand )){
 	case F_PREVWINDOW:	//前のウィンドウ
 		{
-			int nPane = GetEditWnd().m_cSplitterWnd.GetPrevPane();
+			int nPane = RequireEditorWindow().m_cSplitterWnd.GetPrevPane();
 			if( -1 != nPane ){
-				GetEditWnd().SetActivePane( nPane );
+				RequireEditorWindow().SetActivePane( nPane );
 			}else{
-				CControlTray::ActiveNextWindow( GetEditWnd().GetHwnd() );
+				CControlTray::ActiveNextWindow( RequireEditorWindow().GetHwnd() );
 			}
 		}
 		return TRUE;
 	case F_NEXTWINDOW:	//次のウィンドウ
 		{
-			int nPane = GetEditWnd().m_cSplitterWnd.GetNextPane();
+			int nPane = RequireEditorWindow().m_cSplitterWnd.GetNextPane();
 			if( -1 != nPane ){
-				GetEditWnd().SetActivePane( nPane );
+				RequireEditorWindow().SetActivePane( nPane );
 			}
 			else{
-				CControlTray::ActivePrevWindow( GetEditWnd().GetHwnd() );
+				CControlTray::ActivePrevWindow( RequireEditorWindow().GetHwnd() );
 			}
 		}
 		return TRUE;
 	case F_CHG_CHARSET:
-		return GetEditWnd().GetActiveView().GetCommander().HandleCommand( nCommand, true, (LPARAM)CODE_NONE, 0, 0, 0 );
+		return RequireEditorWindow().GetActiveView().GetCommander().HandleCommand( nCommand, true, CODE_NONE, 0, 0, 0 );
 
 	default:
-		return GetEditWnd().GetActiveView().GetCommander().HandleCommand( nCommand, true, 0, 0, 0, 0 );
+		return RequireEditorWindow().GetActiveView().GetCommander().HandleCommand( nCommand, true, 0, 0, 0, 0 );
 	}
+}
+
+CEditWnd* CEditDoc::FindEditorWindow() const noexcept
+{
+	auto* const window = m_editorApp ? m_editorApp->GetEditWindow() : nullptr;
+	return window && window->GetDocument() == this ? window : nullptr;
+}
+
+CEditWnd& CEditDoc::RequireEditorWindow() const
+{
+	auto* const window = FindEditorWindow();
+	if (!window) {
+		throw std::domain_error("Document has no editor window");
+	}
+	return *window;
+}
+
+CEditView* CEditDoc::FindAttachedView(const CEditView* source) const noexcept
+{
+	auto* const window = FindEditorWindow();
+	if (!window || !source) return nullptr;
+
+	// A split can close while the dialog is open. Do not dereference the borrowed address.
+	for (int pane = 0; pane < window->GetAllViewCount(); ++pane) {
+		auto& view = window->GetView(pane);
+		if (&view == source && view.GetDocument() == this) return &view;
+	}
+	return nullptr;
+}
+
+bool CEditDoc::IsGrepMode() const noexcept
+{
+	const auto* const grep = m_editorApp ? m_editorApp->GetGrepAgent() : nullptr;
+	return grep && grep->IsGrepMode();
+}
+
+void CEditDoc::RunWithProgress(CProgressSubject& subject, const std::function<void()>& operation) const
+{
+	auto* const progress = m_editorApp ? m_editorApp->GetVisualProgress() : nullptr;
+	if (!progress) throw std::domain_error("Document has no progress listener");
+	// Read and layout callbacks can nest. Borrow the previous subject only for
+	// this synchronous call, and detach before the stack-owned reader expires.
+	class Subscription final {
+	public:
+		explicit Subscription(CProgressListener& listener)
+			: m_listener(listener), m_previous(listener.GetListeningSubject()) {}
+		Subscription(const Subscription&) = delete;
+		Subscription& operator=(const Subscription&) = delete;
+		~Subscription() noexcept
+		{
+			if (m_pending) (void)platform::foundation::CallbackBoundary::Try([this] { Restore(); });
+		}
+		void Restore()
+		{
+			m_pending = false;
+			m_listener.Listen(m_previous);
+		}
+	private:
+		CProgressListener& m_listener;
+		CProgressSubject* const m_previous;
+		bool m_pending = true;
+	} subscription(*progress);
+
+	progress->CProgressListener::Listen(&subject);
+	operation();
+	subscription.Restore();
+}
+
+bool CEditDoc::IsEditable() const
+{
+	return !CAppMode::getInstance()->IsViewMode() && (m_cDocLocker.IsDocWritable() ||
+		!legacy::shareddata::RequireSharedDataCapabilities().Settings().RequireWritableForEditing());
 }
 
 /*!	タイプ別設定の適用を変更
@@ -635,13 +689,13 @@ void CEditDoc::OnChangeType()
 		!m_cDocEditor.IsModified() &&
 		0 == m_cDocLineMgr.GetLineCount()) {
 			const STypeConfig& types = m_cDocType.GetDocumentAttribute();
-			m_cDocFile.SetCodeSet( types.m_encoding.m_eDefaultCodetype, types.m_encoding.m_bDefaultBom );
-			m_cDocEditor.m_cNewLineCode = types.m_encoding.m_eDefaultEoltype;
-			GetEditWnd().GetActiveView().GetCaret().ShowCaretPosInfo();
+			m_cDocFile.SetCodeSet( types.Encoding().DefaultCode(), types.Encoding().DefaultBom() );
+			m_cDocEditor.SetNewLineCode(types.Encoding().DefaultEol());
+			RequireEditorWindow().GetActiveView().GetCaret().ShowCaretPosInfo();
 	}
 
 	// 2006.09.01 ryoji タイプ変更後自動実行マクロを実行する
-	RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnTypeChanged );
+	RunAutoMacro( legacy::shareddata::RequireSharedDataCapabilities().Macro().OnTypeChanged() );
 }
 
 /*! ビューに設定変更を反映させる
@@ -660,33 +714,30 @@ void CEditDoc::OnChangeSetting(
 )
 {
 	int			i;
-	HWND		hwndProgress = nullptr;
-
-	CEditWnd*	pCEditWnd = &GetEditWnd();	//	Sep. 10, 2002 genta
-
-	if( nullptr != pCEditWnd ){
-		hwndProgress = pCEditWnd->m_cStatusBar.GetProgressHwnd();
-		//	Status Barが表示されていないときはm_hwndProgressBar == NULL
-	}
-
+	auto& frame = RequireEditorWindow();
+	// ステータスバー非表示時はプログレスバーも存在しない。
+	const auto hwndProgress = frame.m_cStatusBar.GetProgressHwnd();
 	if( hwndProgress ){
 		::ShowWindow( hwndProgress, SW_SHOW );
 	}
 
 	/* ファイルの排他モード変更 */
-	if( !IsRemoteDocument() && m_cDocFile.GetShareMode() != GetDllShareData().m_Common.m_sFile.m_nFileShareMode ){
-		m_cDocFile.SetShareMode( GetDllShareData().m_Common.m_sFile.m_nFileShareMode );
+	if (!IsRemoteDocument()) {
+		const auto mode = legacy::shareddata::win32::RequiredFileShareMode();
+		if (m_cDocFile.GetShareMode() != mode) {
+			m_cDocFile.SetShareMode(mode);
 
-		/* ファイルの排他ロック解除 */
-		m_cDocFileOperation.DoFileUnlock();
+			/* ファイルの排他ロック解除 */
+			m_cDocFileOperation.DoFileUnlock();
 
-		// ファイル書込可能のチェック処理
-		bool bOld = m_cDocLocker.IsDocWritable();
-		m_cDocLocker.CheckWritable(bOld && !CAppMode::getInstance()->IsViewMode());	// 書込可から不可に遷移したときだけメッセージを出す（出過ぎると鬱陶しいよね？）
+			// ファイル書込可能のチェック処理
+			bool bOld = m_cDocLocker.IsDocWritable();
+			m_cDocLocker.CheckWritable(bOld && !CAppMode::getInstance()->IsViewMode());	// 書込可から不可に遷移したときだけメッセージを出す（出過ぎると鬱陶しいよね？）
 
-		/* ファイルの排他ロック */
-		if( m_cDocLocker.IsDocWritable() ){
-			m_cDocFileOperation.DoFileLock();
+			/* ファイルの排他ロック */
+			if( m_cDocLocker.IsDocWritable() ){
+				m_cDocFileOperation.DoFileLock();
+			}
 		}
 	}
 
@@ -695,31 +746,30 @@ void CEditDoc::OnChangeSetting(
 		CFileNameManager::getInstance()->TransformFileName_MakeCache();
 	}
 
-	CLogicPointEx* posSaveAry = nullptr;
+	CEditWnd::ViewPositions posSaveAry;
 
-	if( GetEditWnd().m_posSaveAry ){
+	if( RequireEditorWindow().HasSavedFontPositions() ){
 		if( bDoLayout ){
-			posSaveAry = GetEditWnd().m_posSaveAry;
-			GetEditWnd().m_posSaveAry = nullptr;
+			posSaveAry = RequireEditorWindow().TakeSavedFontPositions();
 		}
 	}else{
-		if( GetEditWnd().m_pPrintPreview ){
+		if( RequireEditorWindow().m_pPrintPreview ){
 			// 一時的に設定を戻す
 			SelectCharWidthCache( CWM_FONT_EDIT, CWM_CACHE_NEUTRAL );
 		}
 		if( bDoLayout ){
-			posSaveAry = GetEditWnd().SavePhysPosOfAllView();
+			posSaveAry = RequireEditorWindow().SavePhysPosOfAllView();
 		}
 	}
 
 	// 旧情報の保持
-	const int nTypeId = m_cDocType.GetDocumentAttribute().m_id;
-	const bool bFontTypeOld = m_cDocType.GetDocumentAttribute().m_bUseTypeFont;
+	const int nTypeId = m_cDocType.GetDocumentAttribute().Id();
+	const bool bFontTypeOld = m_cDocType.GetDocumentAttribute().Layout().UsesTypeFont();
 	int nFontPointSizeOld = m_nPointSizeOrg;
 	if( bFontTypeOld ){
-		nFontPointSizeOld = m_cDocType.GetDocumentAttribute().m_nPointSize;
+		nFontPointSizeOld = m_cDocType.GetDocumentAttribute().Layout().PointSize();
 	}
-	const CKetaXInt nTabSpaceOld = m_cDocType.GetDocumentAttribute().m_nTabSpace;
+	const CKetaXInt nTabSpaceOld = m_cDocType.GetDocumentAttribute().Layout().TabWidth();
 
 	if (!bFromSetFontSize) {
 		// 文書種別
@@ -729,7 +779,7 @@ void CEditDoc::OnChangeSetting(
 	const STypeConfig& ref = m_cDocType.GetDocumentAttribute();
 
 	// タイプ別設定の種類が変更されたら、一時適用を元に戻す
-	if( nTypeId != ref.m_id ){
+	if( nTypeId != ref.Id() ){
 		m_blfCurTemp = false;
 		if( bDoLayout ){
 			m_bTextWrapMethodCurTemp = false;
@@ -739,43 +789,43 @@ void CEditDoc::OnChangeSetting(
 
 	// フォントサイズの一時設定
 	if( m_blfCurTemp ){
-		if( bFontTypeOld != ref.m_bUseTypeFont ){
+		if( bFontTypeOld != ref.Layout().UsesTypeFont() ){
 			m_blfCurTemp = false;
-		}else if( nFontPointSizeOld != pCEditWnd->GetFontPointSize(false) ){
+		}else if( nFontPointSizeOld != frame.GetFontPointSize(false) ){
 			m_blfCurTemp = false; // フォント設定が変更された。元に戻す
 		}else{
 			// フォントの種類の変更に追随する
 			int lfHeight = m_lfCur.lfHeight;
-			m_lfCur = pCEditWnd->GetLogfont(false);
+			m_lfCur = frame.GetLogfont(false);
 			m_lfCur.lfHeight = lfHeight;
 		}
 	}
 
 	// フォント更新
-	GetEditWnd().m_pcViewFont->UpdateFont(&GetEditWnd().GetLogfont());
-	GetEditWnd().m_pcViewFontMiniMap->UpdateFont(&GetEditWnd().GetLogfont());
+	RequireEditorWindow().m_pcViewFont->UpdateFont(&RequireEditorWindow().GetLogfont());
+	RequireEditorWindow().m_pcViewFontMiniMap->UpdateFont(&RequireEditorWindow().GetLogfont());
 
-	InitCharWidthCache( GetEditWnd().m_pcViewFontMiniMap->GetLogfont(), CWM_FONT_MINIMAP );
-	SelectCharWidthCache( CWM_FONT_EDIT, GetEditWnd().GetLogfontCacheMode() );
-	InitCharWidthCache( GetEditWnd().GetLogfont() );
+	InitCharWidthCache( RequireEditorWindow().m_pcViewFontMiniMap->GetLogfont(), CWM_FONT_MINIMAP );
+	SelectCharWidthCache( CWM_FONT_EDIT, RequireEditorWindow().GetLogfontCacheMode() );
+	InitCharWidthCache( RequireEditorWindow().GetLogfont() );
 
-	CKetaXInt nMaxLineKetas = ref.m_nMaxLineKetas;
-	CKetaXInt nTabSpace = ref.m_nTabSpace;
-	int nTsvMode = ref.m_nTsvMode;
+	CKetaXInt nMaxLineKetas = ref.Layout().WrapWidth();
+	CKetaXInt nTabSpace = ref.Layout().TabWidth();
+	int nTsvMode = ref.Layout().TsvMode();
 	if( bDoLayout ){
 		// 2008.06.07 nasukoji	折り返し方法の追加に対応
 		// 折り返し方法の一時設定とタイプ別設定が一致したら一時設定適用中は解除
-		if( m_nTextWrapMethodCur == ref.m_nTextWrapMethod ){
+		if( m_nTextWrapMethodCur == ref.Layout().WrapMethod() ){
 			if( m_nTextWrapMethodCur == WRAP_SETTING_WIDTH
-				&& m_cLayoutMgr.GetMaxLineKetas() != ref.m_nMaxLineKetas ){
+				&& m_cLayoutMgr.GetMaxLineKetas() != ref.Layout().WrapWidth() ){
 				// 2013.05.29 折り返し幅が違うのでそのままにする
-			}else if( bDoLayout ){
+			}else{
 				m_bTextWrapMethodCurTemp = false;		// 一時設定適用中を解除
 			}
 		}
 		// 一時設定適用中でなければ折り返し方法変更
 		if( !m_bTextWrapMethodCurTemp )
-			m_nTextWrapMethodCur = ref.m_nTextWrapMethod;	// 折り返し方法
+			m_nTextWrapMethodCur = ref.Layout().WrapMethod();	// 折り返し方法
 
 		// 指定桁で折り返す：タイプ別設定を使用
 		// 右端で折り返す：仮に現在の折り返し幅を使用
@@ -798,7 +848,7 @@ void CEditDoc::OnChangeSetting(
 		}
 
 		if( m_bTabSpaceCurTemp ){
-			if( nTabSpaceOld != ref.m_nTabSpace ){
+			if( nTabSpaceOld != ref.Layout().TabWidth() ){
 				// タイプ別設定が変更されたので一時適用解除
 				m_bTabSpaceCurTemp = false;
 			}else{
@@ -811,10 +861,10 @@ void CEditDoc::OnChangeSetting(
 		nMaxLineKetas = m_cLayoutMgr.GetMaxLineKetas();	// 現在の折り返し幅
 		nTabSpace = m_cLayoutMgr.GetTabSpaceKetas();	// 現在のタブ幅
 	}
-	CProgressSubject* pOld = CEditApp::getInstance()->GetVisualProgress()->CProgressListener::Listen(&m_cLayoutMgr);
-	m_cLayoutMgr.SetLayoutInfo( bDoLayout, bBlockingHook, ref, nTabSpace, nTsvMode, nMaxLineKetas, CLayoutXInt(-1), &GetEditWnd().GetLogfont() );
-	CEditApp::getInstance()->GetVisualProgress()->CProgressListener::Listen(pOld);
-	GetEditWnd().ClearViewCaretPosInfo();
+	RunWithProgress(m_cLayoutMgr, [&] {
+		m_cLayoutMgr.SetLayoutInfo( bDoLayout, bBlockingHook, ref, nTabSpace, nTsvMode, nMaxLineKetas, CLayoutXInt(-1), &RequireEditorWindow().GetLogfont() );
+	});
+	RequireEditorWindow().ClearViewCaretPosInfo();
 
 	// 2009.08.28 nasukoji	「折り返さない」ならテキスト最大幅を算出、それ以外は変数をクリア
 	if( m_nTextWrapMethodCur == WRAP_NO_TEXT_WRAP )
@@ -825,30 +875,41 @@ void CEditDoc::OnChangeSetting(
 		m_cLayoutMgr.ClearLayoutLineWidth();	// 各行のレイアウト行長の記憶をクリアする
 
 	/* ビューに設定変更を反映させる */
-	int viewCount = GetEditWnd().GetAllViewCount();
+	int viewCount = RequireEditorWindow().GetAllViewCount();
 	for( i = 0; i < viewCount; ++i ){
-		GetEditWnd().GetView(i).OnChangeSetting();
+		RequireEditorWindow().GetView(i).OnChangeSetting();
 	}
-	GetEditWnd().GetMiniMap().OnChangeSetting();
-	if( posSaveAry ){
-		GetEditWnd().RestorePhysPosOfAllView( posSaveAry );
+	RequireEditorWindow().GetMiniMap().OnChangeSetting();
+	if( !posSaveAry.empty() ){
+		RequireEditorWindow().RestorePhysPosOfAllView( posSaveAry );
 	}
 	for( i = 0; i < viewCount; i++ ){
-		GetEditWnd().GetView(i).AdjustScrollBars();	// 2008.06.18 ryoji
+		RequireEditorWindow().GetView(i).AdjustScrollBars();	// 2008.06.18 ryoji
 	}
-	GetEditWnd().GetMiniMap().AdjustScrollBars();
+	RequireEditorWindow().GetMiniMap().AdjustScrollBars();
 	if( hwndProgress ){
 		::ShowWindow( hwndProgress, SW_HIDE );
 	}
-	if( GetEditWnd().m_pPrintPreview ){
+	if( RequireEditorWindow().m_pPrintPreview ){
 		// 設定を戻す
 		SelectCharWidthCache( CWM_FONT_PRINT, CWM_CACHE_LOCAL );
 	}
 
 	if(!bFromSetFontSize ){
 		// 親ウィンドウのタイトルを更新
-		GetEditWnd().UpdateCaption();
+		RequireEditorWindow().UpdateCaption();
 	}
+}
+
+namespace
+{
+[[nodiscard]] bool ActivateClosePromptOwner(const CEditDoc& document, cxx::WindowMessage::Handle frame)
+{
+	// Activation can dispatch a command and replace the frame. A stale prompt
+	// must not authorize saving or closing a different document.
+	ActivateFrameWindow(frame);
+	return frame == document.RequireEditorWindow().GetHwnd();
+}
 }
 
 /*! ファイルを閉じるときのMRU登録 & 保存確認 ＆ 保存実行
@@ -869,13 +930,14 @@ BOOL CEditDoc::OnFileClose(bool bGrepNoConfirm)
 	// デバッグモニタモードのときは保存確認しない
 	if(CAppMode::getInstance()->IsDebugMode())return TRUE;
 
+	const bool grepMode = IsGrepMode();
 	//GREPモードで、かつ、「GREPモードで保存確認するか」がOFFだったら、保存確認しない
 	// 2011.11.13 GrepモードでGrep直後は"未編集"状態になっているが保存確認が必要
-	if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode ){
+	if( grepMode ){
 		if( bGrepNoConfirm ){ // Grepで保存確認しないモード
 			return TRUE;
 		}
-		if( !GetDllShareData().m_Common.m_sSearch.m_bGrepExitConfirm ){
+		if( !legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().ConfirmGrepExit() ){
 			return TRUE;
 		}
 	}else{
@@ -888,9 +950,9 @@ BOOL CEditDoc::OnFileClose(bool bGrepNoConfirm)
 	// -- -- 保存確認 -- -- //
 	WCHAR szGrepTitle[90];
 	LPCWSTR pszTitle = m_cDocFile.GetFilePathClass().IsValidPath() ? m_cDocFile.GetFilePath() : nullptr;
-	if (IsRemoteDocument()) return GetEditWnd().ConfirmRemoteClose() ? TRUE : FALSE;
-	if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode ){
-		LPCWSTR		pszGrepKey = CAppMode::getInstance()->m_szGrepKey;
+	if (IsRemoteDocument()) return RequireEditorWindow().ConfirmRemoteClose() ? TRUE : FALSE;
+	if( grepMode ){
+		const auto* pszGrepKey = CAppMode::getInstance()->GetGrepKey();
 		int			nLen = (int)wcslen( pszGrepKey );
 		CNativeW	cmemDes;
 		LimitStringLengthW( pszGrepKey , nLen, 64, cmemDes );
@@ -900,14 +962,16 @@ BOOL CEditDoc::OnFileClose(bool bGrepNoConfirm)
 		);
 		pszTitle = szGrepTitle;
 	}
+	const auto hwndMainFrame = RequireEditorWindow().GetHwnd();
 	if( nullptr == pszTitle ){
-		const EditNode* node = CAppNodeManager::getInstance()->GetEditNode( CEditWnd::getInstance()->GetHwnd() );
-		::wcsncpy_s( szGrepTitle, GetUntitledDocumentName( EditNode::GetSafeId( node ) ).c_str(), _TRUNCATE );
+		const EditNode* node = CAppNodeManager::getInstance()->GetEditNode( hwndMainFrame );
+		auto_strcpy_s( szGrepTitle, GetUntitledDocumentName( EditNode::GetSafeId( node ) ) );
 		pszTitle = szGrepTitle;
 	}
 	/* ウィンドウをアクティブにする */
-	HWND	hwndMainFrame = CEditWnd::getInstance()->GetHwnd();
-	ActivateFrameWindow( hwndMainFrame );
+	const std::wstring promptTitle(pszTitle);
+	pszTitle = promptTitle.c_str();
+	if (!ActivateClosePromptOwner(*this, hwndMainFrame)) return FALSE;
 	if( CAppMode::getInstance()->IsViewMode() ){	/* ビューモード */
 		ConfirmBeep();
 		nRet = ::MYMESSAGEBOX(
@@ -962,7 +1026,7 @@ BOOL CEditDoc::OnFileClose(bool bGrepNoConfirm)
 		default:
 			if (m_cDocFile.IsChgCodeSet()) {
 				m_cDocFile.CancelChgCodeSet();	// 文字コードセットの変更をキャンセルする
-				GetEditWnd().GetActiveView().GetCaret().ShowCaretPosInfo();	// ステータス表示
+				RequireEditorWindow().GetActiveView().GetCaret().ShowCaretPosInfo();	// ステータス表示
 			}
 			return FALSE;
 		}
@@ -983,23 +1047,32 @@ void CEditDoc::RunAutoMacro( int idx, LPCWSTR pszSaveFilePath )
 {
 	// 開ファイル／タイプ変更時はアウトラインを再解析する
 	if( pszSaveFilePath == nullptr ){
-		GetEditWnd().m_cDlgFuncList.Refresh();
+		RequireEditorWindow().m_cDlgFuncList.Refresh();
 	}
 
-	static bool bRunning = false;
-	if( bRunning )
-		return;	// 再入り実行はしない
+	static bool running = false;
+	if (running) return;
+	const auto* const macros = m_editorApp ? m_editorApp->GetMacroManager() : nullptr;
+	if (!macros || !macros->IsEnabled(idx) || (::GetAsyncKeyState(VK_SHIFT) & 0x8000)) return;
 
-	bRunning = true;
-	if (CEditApp::getInstance()->GetMacroManager()->IsEnabled(idx) &&
-		!(::GetAsyncKeyState(VK_SHIFT) & 0x8000)) {	// Shift キーが押されていなければ実行
-			if( nullptr != pszSaveFilePath )
-				m_cDocFile.SetSaveFilePath(pszSaveFilePath);
-			//	2007.07.20 genta 自動実行マクロで発行したコマンドはキーマクロに保存しない
-			HandleCommand((EFunctionCode)(( F_USERMACRO_0 + idx ) | FA_NONRECORD) );
-			m_cDocFile.SetSaveFilePath(L"");
-	}
-	bRunning = false;
+	// Command dispatch may throw or synchronously start another file operation.
+	class AutoMacroRun final {
+	public:
+		AutoMacroRun(bool& active, CDocFile& file) noexcept : m_active(active), m_file(file) { m_active = true; }
+		AutoMacroRun(const AutoMacroRun&) = delete;
+		AutoMacroRun& operator=(const AutoMacroRun&) = delete;
+		~AutoMacroRun()
+		{
+			m_file.SetSaveFilePath(L"");
+			m_active = false;
+		}
+	private:
+		bool& m_active;
+		CDocFile& m_file;
+	} run(running, m_cDocFile);
+	if (pszSaveFilePath) m_cDocFile.SetSaveFilePath(pszSaveFilePath);
+	// 2007.07.20 genta 自動実行マクロで発行したコマンドはキーマクロに保存しない
+	HandleCommand(static_cast<EFunctionCode>((F_USERMACRO_0 + idx) | FA_NONRECORD));
 }
 
 /*! (無題)の時のカレントディレクトリを設定する
@@ -1009,26 +1082,8 @@ void CEditDoc::SetCurDirNotitle() const
 	if( m_cDocFile.GetFilePathClass().IsValidPath() ){
 		return; // ファイルがあるときは何もしない
 	}
-	EOpenDialogDir eOpenDialogDir = GetDllShareData().m_Common.m_sEdit.m_eOpenDialogDir;
-	WCHAR szSelDir[_MAX_PATH];
-	const WCHAR* pszDir = nullptr;
-	if( eOpenDialogDir == OPENDIALOGDIR_MRU ){
-		const CMRUFolder cMRU;
-		std::vector<LPCWSTR> vMRU = cMRU.GetPathList();
-		int nCount = cMRU.Length();
-		for( int i = 0; i < nCount ; i++ ){
-			DWORD attr = ::GetFileAttributes( vMRU[i] );
-			if( ( attr != -1 ) && ( attr & FILE_ATTRIBUTE_DIRECTORY ) != 0 ){
-				pszDir = vMRU[i];
-				break;
-			}
-		}
-	}else if( eOpenDialogDir == OPENDIALOGDIR_SEL ){
-		CFileNameManager::ExpandMetaToFolder( GetDllShareData().m_Common.m_sEdit.m_OpenDialogSelDir, szSelDir, int(std::size(szSelDir)) );
-		pszDir = szSelDir;
-	}
-	if( pszDir != nullptr ){
-		::SetCurrentDirectory( pszDir );
+	if (const auto folder = CSakuraEnvironment::GetUntitledDirectory()) {
+		::SetCurrentDirectoryW(folder->c_str());
 	}
 }
 
@@ -1068,7 +1123,7 @@ HRESULT MakeDataObject(_Outptr_ LPDATAOBJECT *ppDataObject, const std::filesyste
 	};
 
 	// ここで IDataObject を取得する
-	if (const auto hr = pFolder->GetUIObjectOf(nullptr, UINT(std::size(idList)), std::data(idList), IID_IDataObject, nullptr, (void**)ppDataObject); FAILED(hr)) return hr;
+	if (const auto hr = pFolder->GetUIObjectOf(nullptr, UINT(std::size(idList)), std::data(idList), IID_IDataObject, nullptr, reinterpret_cast<void**>(ppDataObject)); FAILED(hr)) return hr;
 	::CoTaskMemFree(ItemID);
 
 	return S_OK;

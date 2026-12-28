@@ -28,8 +28,8 @@
 #include <string.h>
 #include "CBregexp.h"
 #include "charset/charcode.h"
-#include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include "CSelectLang.h"
 #include "apiwrap/StdControl.h"
 
 namespace {
@@ -46,6 +46,7 @@ const wchar_t CBregexp::m_tmpBuf[2] = L"\0";
 CBregexp::CBregexp()
 : m_pRegExp( nullptr )
 , m_ePatType( PAT_NORMAL )	//	Jul, 25, 2002 genta
+, m_szTarget( nullptr )
 {
 	m_szMsg[0] = L'\0';
 }
@@ -122,12 +123,11 @@ int CBregexp::CheckPattern(const wchar_t* szPattern)
 **
 ** @note szPattern2: == NULL:検索 != NULL:置換
 **
-** @retval ライブラリに渡す検索パターンへのポインタを返す
-** @note 返すポインタは、呼び出し側で delete すること
+** @retval ライブラリに渡す検索パターン文字列
 ** 
 ** @date 2003.05.03 かろと 関数に切り出し
 */
-wchar_t* CBregexp::MakePatternSub(
+std::wstring CBregexp::MakePatternSub(
 	const wchar_t*	szPattern,	//!< 検索パターン
 	const wchar_t*	szPattern2,	//!< 置換パターン(NULLなら検索)
 	const wchar_t*	szAdd2,		//!< 置換パターンの後ろに付け加えるパターン($1など) 
@@ -135,66 +135,44 @@ wchar_t* CBregexp::MakePatternSub(
 ) 
 {
 	static const wchar_t DELIMITER = WCODE::BREGEXP_DELIMITER;	//!< デリミタ
-	int nLen;									//!< szPatternの長さ
-	int nLen2;									//!< szPattern2 + szAdd2 の長さ
-
-	// 検索パターン作成
-	wchar_t *szNPattern;		//!< ライブラリ渡し用の検索パターン文字列
-	wchar_t *pPat;				//!< パターン文字列操作用のポインタ
-
-	nLen = (int)wcslen(szPattern);
-	if (szPattern2 == nullptr) {
-		// 検索(BMatch)時
-		szNPattern = new wchar_t[ nLen + 15 ];	//	15：「s///option」が余裕ではいるように。
-		pPat = szNPattern;
-		*pPat++ = L'm';
+	std::wstring pattern = szPattern2 ? L"s" : L"m";
+	pattern += DELIMITER;
+	pattern += szPattern;
+	pattern += DELIMITER;
+	if (szPattern2) {
+		pattern += szPattern2;
+		pattern += szAdd2;
+		pattern += DELIMITER;
 	}
-	else {
-		// 置換(BSubst)時
-		nLen2 = int(wcslen(szPattern2) + wcslen(szAdd2));
-		szNPattern = new wchar_t[ nLen + nLen2 + 15 ];
-		pPat = szNPattern;
-		*pPat++ = L's';
-	}
-	*pPat++ = DELIMITER;
-	while (*szPattern != L'\0') { *pPat++ = *szPattern++; }
-	*pPat++ = DELIMITER;
-	if (szPattern2 != nullptr) {
-		while (*szPattern2 != L'\0') { *pPat++ = *szPattern2++; }
-		while (*szAdd2 != L'\0') { *pPat++ = *szAdd2++; }
-		*pPat++ = DELIMITER;
-	}
-	*pPat++ = L'k';			// 漢字対応
-	*pPat++ = L'm';			// 複数行対応(但し、呼び出し側が複数行対応でない)
+	pattern += L"km"; // 漢字・複数行対応
 	// 2006.01.22 かろと 論理逆なので bIgnoreCase -> optCaseSensitiveに変更
 	if( !(nOption & optCaseSensitive) ) {		// 2002/2/1 hor IgnoreCase オプション追加 マージ：aroka
-		*pPat++ = L'i';		// 大文字小文字を同一視(無視)する
+		pattern += L'i';		// 大文字小文字を同一視(無視)する
 	}
 	// 2006.01.22 かろと 行単位置換のために、全域オプション追加
 	if( (nOption & optGlobal) ) {
-		*pPat++ = L'g';			// 全域(global)オプション、行単位の置換をする時に使用する
+		pattern += L'g';			// 全域(global)オプション、行単位の置換をする時に使用する
 	}
 	if( (nOption & optExtend) ) {
-		*pPat++ = L'x';
+		pattern += L'x';
 	}
 	if( (nOption & optASCII ) ){
-		*pPat++ = L'a';
+		pattern += L'a';
 	}
 	if( (nOption & optUnicode ) ){
-		*pPat++ = L'u';
+		pattern += L'u';
 	}
 	if( (nOption & optDefault ) ){
-		*pPat++ = L'd';
+		pattern += L'd';
 	}
 	if( (nOption & optLocale ) ){
-		*pPat++ = L'l';
+		pattern += L'l';
 	}
 	if( (nOption & optR ) ){
-		*pPat++ = L'R';
+		pattern += L'R';
 	}
 
-	*pPat = L'\0';
-	return szNPattern;
+	return pattern;
 }
 
 /*!
@@ -206,7 +184,7 @@ wchar_t* CBregexp::MakePatternSub(
 	正規表現DLLに与えられる文字列の末尾は文書末とはいえず、$ がマッチする必要はないだろう。
 	$ が行文字列末尾にマッチしないことは、一括置換での期待しない置換を防ぐために必要である。
 */
-wchar_t* CBregexp::MakePatternAlternate( const wchar_t* const szSearch, const wchar_t* const szReplace, int nOption )
+std::wstring CBregexp::MakePatternAlternate( const wchar_t* const szSearch, const wchar_t* const szReplace, int nOption )
 {
 	this->CheckPattern( szSearch );
 
@@ -311,7 +289,7 @@ wchar_t* CBregexp::MakePatternAlternate( const wchar_t* const szSearch, const wc
 	}
 	strModifiedSearch.append( left, right + 1 ); // right + 1 は '\0' の次を指す(明示的に '\0' をコピー)。
 
-	return this->MakePatternSub( strModifiedSearch.data(), szReplace, L"", nOption );
+	return MakePatternSub( strModifiedSearch.data(), szReplace, L"", nOption );
 }
 
 /*!
@@ -336,13 +314,13 @@ bool CBregexp::Compile( const wchar_t *szPattern0, const wchar_t *szPattern1, in
 
 	// ライブラリに渡す検索パターンを作成
 	// 別関数で共通処理に変更 2003.05.03 by かろと
-	wchar_t *szNPattern = nullptr;
+	std::wstring szNPattern;
 	const wchar_t *pszNPattern = nullptr;
 	if( bKakomi ){
 		pszNPattern = szPattern0;
 	}else{
 		szNPattern = MakePatternAlternate( szPattern0, szPattern1, nOption );
-		pszNPattern = szNPattern;
+		pszNPattern = szNPattern.c_str();
 	}
 	m_szMsg[0] = L'\0';		//!< エラー解除
 	if (szPattern1 == nullptr) {
@@ -352,7 +330,6 @@ bool CBregexp::Compile( const wchar_t *szPattern0, const wchar_t *szPattern1, in
 		// 置換実行
 		BSubst( pszNPattern, m_tmpBuf, m_tmpBuf+1, &m_pRegExp, m_szMsg );
 	}
-	delete [] szNPattern;
 
 	//	メッセージが空文字列でなければ何らかのエラー発生。
 	//	サンプルソース参照
@@ -492,39 +469,31 @@ const WCHAR* CBregexp::GetLastMessage() const
 	@date 2007.08.12 genta 共通設定からDLL名を取得する
 */
 bool InitRegexp(
-	HWND		hWnd,			//!< [in] ダイアログボックスのウィンドウハンドル。バージョン番号の設定が不要であればNULL。
+	RegexpMessageWindowHandle hWnd,			//!< [in] ダイアログボックスのウィンドウハンドル。バージョン番号の設定が不要であればNULL。
 	CBregexp&	rRegexp,		//!< [in] チェックに利用するCBregexpクラスへの参照
 	bool		bShowMessage	//!< [in] 初期化失敗時にエラーメッセージを出すフラグ
 )
 {
-	//	From Here 2007.08.12 genta
-	DLLSHAREDATA* pShareData = &GetDllShareData();
+	// The module loader borrows its candidate through the search and can
+	// invoke module code. Keep that path stable if settings change meanwhile.
+	const auto library = legacy::shareddata::RequireSharedDataCapabilities()
+		.SearchSettings().RegexpLibraryPath();
+	const auto result = rRegexp.InitDll(library.c_str());
+	if (result == DLL_SUCCESS) return true;
+	if (!bShowMessage) return false;
 
-	LPCWSTR RegexpDll = pShareData->m_Common.m_sSearch.m_szRegexpLib;
-	//	To Here 2007.08.12 genta
-
-	EDllResult eDllResult = rRegexp.InitDll(RegexpDll);
-	if( DLL_SUCCESS != eDllResult ){
-		if( bShowMessage ){
-			LPCWSTR pszMsg = L"";
-			if(eDllResult==DLL_MACHINE_MISMATCH){
-				pszMsg = kX86ModuleUnsupportedMessage;
-			}
-			else if(eDllResult==DLL_LOADFAILURE){
-				pszMsg = LS(STR_BREGONIG_LOAD);
-			}
-			else if(eDllResult==DLL_INITFAILURE){
-				pszMsg = LS(STR_BREGONIG_INIT);
-			}
-			else{
-				pszMsg = LS(STR_BREGONIG_ERROR);
-				assert(0);
-			}
-			::MessageBox( hWnd, pszMsg, LS(STR_BREGONIG_TITLE), MB_OK | MB_ICONEXCLAMATION );
-		}
-		return false;
+	const wchar_t* message;
+	switch (result) {
+	case DLL_MACHINE_MISMATCH: message = kX86ModuleUnsupportedMessage; break;
+	case DLL_LOADFAILURE: message = LS(STR_BREGONIG_LOAD); break;
+	case DLL_INITFAILURE: message = LS(STR_BREGONIG_INIT); break;
+	default:
+		assert(false);
+		message = LS(STR_BREGONIG_ERROR);
+		break;
 	}
-	return true;
+	::MessageBox(hWnd, message, LS(STR_BREGONIG_TITLE), MB_OK | MB_ICONEXCLAMATION);
+	return false;
 }
 
 /*!
@@ -535,7 +504,7 @@ bool InitRegexp(
 	@retval false 正規表現ライブラリの初期化に失敗
 */
 bool CheckRegexpVersion(
-	HWND	hWnd,			//!< [in] ダイアログボックスのウィンドウハンドル。バージョン番号の設定が不要であればNULL。
+	RegexpMessageWindowHandle hWnd,			//!< [in] ダイアログボックスのウィンドウハンドル。バージョン番号の設定が不要であればNULL。
 	int		nCmpId,			//!< [in] バージョン文字列を設定するコンポーネントID
 	bool	bShowMessage	//!< [in] 初期化失敗時にエラーメッセージを出すフラグ
 )
@@ -567,7 +536,7 @@ bool CheckRegexpVersion(
 */
 bool CheckRegexpSyntax(
 	const wchar_t*	szPattern,
-	HWND			hWnd,
+	RegexpMessageWindowHandle hWnd,
 	bool			bShowMessage,
 	int				nOption,
 	bool			bKakomi

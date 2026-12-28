@@ -8,6 +8,7 @@
 #pragma once
 
 #include "config/WorkspaceContextTypes.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/projects/AgentSessionManagement.h"
 #include "workbench/projects/AgentSessionViewStateService.h"
 #include "workbench/projects/ProjectCatalogService.h"
@@ -77,9 +78,9 @@ using ProjectAgentsChangedRegistrar =
 //! #408: what one discovery must find: enough unmarked sessions to fill the
 //! view, plus every pinned or archived session however old it is.
 struct ProjectAgentSessionsQuery final {
-	std::wstring folder;
-	std::size_t displayCount = kDefaultAgentSessionDisplayCount;
-	std::vector<std::wstring> markedIdentities;	//! pinned and archived
+	std::wstring folder{};
+	std::size_t displayCount{ kDefaultAgentSessionDisplayCount };
+	std::vector<std::wstring> markedIdentities{};	//! pinned and archived
 };
 //! #406: called on a page-owned worker thread for the current folder. It
 //! must return promptly once `stop` (a manual-reset event) is signalled and
@@ -120,37 +121,44 @@ struct ProjectAgentSessionManagement final {
 };
 
 struct ProjectsPageOptions final {
-	ProjectsSnapshotProvider projects;
-	ProjectsWorkspaceSnapshotProvider workspace;
-	ProjectsWorkspaceRootProvider workspaceRoot;
-	ProjectRepositoryRootsProvider repositoryRoots;
-	ProjectActivationCallback activateProject;
-	ProjectNewWindowActivationCallback activateProjectInNewWindow;
-	ProjectWorktreeActivationCallback activateWorktree;
-	ProjectRemovalCallback removeProject;
+	const ProjectsSnapshotProvider projects{};
+	const ProjectsWorkspaceSnapshotProvider workspace;
+	const ProjectsWorkspaceRootProvider workspaceRoot;
+	const ProjectRepositoryRootsProvider repositoryRoots;
+	const ProjectActivationCallback activateProject;
+	const ProjectNewWindowActivationCallback activateProjectInNewWindow;
+	const ProjectWorktreeActivationCallback activateWorktree;
+	const ProjectRemovalCallback removeProject;
 	//! Optional #416 seam. Absent = the Catalog offers no reordering: no drag,
 	//! no Move Up / Move Down.
-	ProjectMoveCallback moveProject;
+	const ProjectMoveCallback moveProject{};
 	//! Optional test/composition seam. Production constructs the hardened
 	//! passive Git source when this factory is absent.
-	ProjectGitDiscoveryFactory gitDiscoveryFactory;
+	const ProjectGitDiscoveryFactory gitDiscoveryFactory;
 	//! Optional #402 Phase A seams. Absent = no agent rows; never required
 	//! for Create to succeed.
-	ProjectAgentsProvider agents;
-	ProjectAgentActivationCallback activateAgent;
-	ProjectAgentsChangedRegistrar agentsChanged;
+	const ProjectAgentsProvider agents{};
+	const ProjectAgentActivationCallback activateAgent{};
+	const ProjectAgentsChangedRegistrar agentsChanged{};
 	//! Optional #406 seams. Absent agentSessions = no Sessions group.
-	ProjectAgentSessionsProvider agentSessions;
-	ProjectAgentSessionResumeCallback resumeAgentSession;
-	ProjectAgentSessionManagement sessionManagement;
+	const ProjectAgentSessionsProvider agentSessions{};
+	const ProjectAgentSessionResumeCallback resumeAgentSession{};
+	const ProjectAgentSessionManagement sessionManagement{};
 	//! Unix seconds for the age column; absent = the system clock.
-	ProjectsClock nowUnixSeconds;
+	const ProjectsClock nowUnixSeconds{};
 	//! Read the committed Ready binding only. Must not start a connection.
-	std::function<std::optional<remote::RemoteProjectIdentity>()> connectedRemote;
+	const std::function<std::optional<remote::RemoteProjectIdentity>()> connectedRemote;
+
+	//! Only the catalog and local activation callbacks are required.
+	[[nodiscard]] bool CanCreate() const noexcept
+	{
+		return projects && workspace && workspaceRoot && repositoryRoots
+			&& activateProject && activateWorktree && removeProject;
+	}
 };
 
 [[nodiscard]] std::unique_ptr<viewcontainer::IViewContainerPage>
-CreateProjectsPage(HWND parkingParent, ProjectsPageOptions options) noexcept;
+CreateProjectsPage(cxx::WindowMessage::Handle parkingParent, const ProjectsPageOptions& options) noexcept;
 
 //! A Sessions row already belongs to the active folder. Paint its title
 //! without an exact "[folder] " prefix when a nonempty title follows it.
@@ -161,7 +169,8 @@ struct ProjectsRowTextSplit final {
 	int labelWidth{};
 	int trailingWidth{};
 
-	[[nodiscard]] bool operator==(const ProjectsRowTextSplit&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const ProjectsRowTextSplit&, const ProjectsRowTextSplit&) noexcept = default;
 };
 
 //! Shares one row's text width between the label (project name, session title)

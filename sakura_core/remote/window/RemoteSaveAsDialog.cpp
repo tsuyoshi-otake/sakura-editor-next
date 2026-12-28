@@ -5,7 +5,10 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "remote/window/RemoteSaveAsDialog.h"
+#include "cxx/WindowMessage.hpp"
+#include "remote/presentation/RemotePickerDialog.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "remote/presentation/RemoteSaveAsDialog.h"
 
 #include "CSelectLang.h"
 #include "apiwrap/DarkMode.h"
@@ -48,8 +51,8 @@ bool IsLinuxName(std::wstring_view name)
 // on its existing timer. A posted completion unwinds Poll before a prompt can
 // start another modal message loop.
 struct Pending {
-	HWND window{};
-	std::variant<std::monostate, RemotePage, RemoteMetadata> result;
+	cxx::WindowMessage::Handle window{};
+	std::variant<std::monostate, RemotePage, RemoteMetadata> result{};
 };
 
 enum class Purpose { Open, SaveAs };
@@ -61,21 +64,11 @@ public:
 		  m_epoch(session.Snapshot().epoch), m_folder(Parent(current)), m_open(purpose == Purpose::Open),
 		  m_initialName(m_open ? std::wstring_view{} : current.substr(current.rfind(L'/') + 1)) {}
 
-	std::optional<RemoteSaveAsTarget> Show(HWND owner)
+	std::optional<RemoteSaveAsTarget> Show(cxx::WindowMessage::Handle owner)
 	{
 		if (!Current() || !m_epoch || !m_session.CanSend(L"list") || !m_session.CanSend(L"stat")
 			|| (m_open && !m_session.CanSend(L"read"))) return std::nullopt;
-		struct alignas(DWORD) Template {
-			DLGTEMPLATE main{};
-			WORD menu = 0;
-			WORD windowClass = 0;
-			WORD title = 0;
-		} dialog;
-		dialog.main.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
-		dialog.main.cx = 350;
-		dialog.main.cy = 242;
-		const auto result = ::DialogBoxIndirectParamW(::GetModuleHandleW(nullptr), &dialog.main,
-			owner, &Procedure, reinterpret_cast<LPARAM>(this));
+		const auto result = RemotePickerDialog::Show(owner, 350, &Procedure, *this);
 		m_pending.reset();
 		if (m_operation) (void)m_files.Cancel(m_operation);
 		if (result != IDOK || !Current()) return std::nullopt;
@@ -83,7 +76,7 @@ public:
 	}
 
 private:
-	static INT_PTR CALLBACK Procedure(HWND window, UINT message, WPARAM wp, LPARAM lp)
+	static INT_PTR CALLBACK Procedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp)
 	{
 		auto* self = reinterpret_cast<FilePicker*>(::GetWindowLongPtrW(window, DWLP_USER));
 		if (message == WM_INITDIALOG) {
@@ -92,7 +85,7 @@ private:
 			::SetWindowLongPtrW(window, DWLP_USER, lp);
 		}
 		if (!self) return FALSE;
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> INT_PTR {
 			switch (message) {
 			case WM_INITDIALOG:
 				if (!self->Create()) ::EndDialog(window, IDCANCEL);
@@ -112,11 +105,11 @@ private:
 				::SetWindowLongPtrW(window, DWLP_USER, 0);
 				break;
 			}
-		} catch (...) {
+			return FALSE;
+		}, [&]() -> INT_PTR {
 			::EndDialog(window, IDCANCEL);
 			return TRUE;
-		}
-		return FALSE;
+		});
 	}
 
 	bool Current() const
@@ -127,7 +120,7 @@ private:
 			&& state.canonicalPath == m_options.workspace;
 	}
 
-	HWND Item(int id) const { return ::GetDlgItem(m_window, id); }
+	cxx::WindowMessage::Handle Item(int id) const { return ::GetDlgItem(m_window, id); }
 
 	bool Create()
 	{
@@ -144,7 +137,7 @@ private:
 				rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, m_window,
 				reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), ::GetModuleHandleW(nullptr), nullptr);
 			if (!control) return false;
-			::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(m_font.Get()), TRUE);
+			::SendMessageW(control, WM_SETFONT, cxx::WindowMessage::ToWord(m_font.Get()), TRUE);
 			return true;
 		};
 		constexpr DWORD edit = WS_TABSTOP | ES_AUTOHSCROLL;
@@ -248,12 +241,12 @@ private:
 			const bool folder = a.type == L"directory";
 			return folder != (b.type == L"directory") ? folder : a.name < b.name;
 		});
-		const HWND list = Item(Entries);
+		const auto list = Item(Entries);
 		for (std::size_t i = 0; i < m_page.entries.size(); ++i) {
 			const auto& entry = m_page.entries[i];
 			if (!Supported(entry)) continue;
 			const auto label = entry.type == L"directory" ? entry.name + L"/" : entry.name;
-			if (::SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str())) < 0) {
+			if (::SendMessageW(list, LB_ADDSTRING, 0, cxx::WindowMessage::ToLong(label.c_str())) < 0) {
 				::EndDialog(m_window, IDCANCEL);
 				return;
 			}
@@ -381,9 +374,9 @@ private:
 		// Preserve the selected version across pagination. A later Stat must
 		// never silently upgrade the version the user chose to replace.
 		if (m_selected && m_selected->path == path) return Choose(*m_selected, directoryOnly);
-		for (const auto& entry : m_page.entries) {
-			if (entry.path == path) return Choose(entry, directoryOnly);
-		}
+		const auto selected = std::find_if(m_page.entries.begin(), m_page.entries.end(),
+			[&path](const auto& entry) { return entry.path == path; });
+		if (selected != m_page.entries.end()) return Choose(*selected, directoryOnly);
 		// A typed name may exist on another page. Only an explicit not_found
 		// permits exclusive creation, never a denied or failed lookup.
 		m_restoreListFocus = false;
@@ -407,7 +400,7 @@ private:
 		else if (id == Next && m_page.nextCursor) List(m_folder, std::move(m_page.nextCursor));
 		else if (id == Name && code == EN_CHANGE) {
 			m_selected.reset();
-			::SendMessageW(Item(Entries), LB_SETCURSEL, static_cast<WPARAM>(-1), 0);
+			::SendMessageW(Item(Entries), LB_SETCURSEL, cxx::WindowMessage::ToWord(-1), 0);
 		} else if (id == Entries && (code == LBN_SELCHANGE || code == LBN_DBLCLK)) {
 			const auto index = static_cast<std::size_t>(::SendMessageW(Item(Entries), LB_GETCURSEL, 0, 0));
 			if (index >= m_visible.size()) return;
@@ -433,7 +426,7 @@ private:
 	std::wstring m_folder;
 	const bool m_open;
 	std::wstring m_initialName;
-	HWND m_window{};
+	cxx::WindowMessage::Handle m_window{};
 	theme::CThemeFont m_font;
 	bool m_initialized{};
 	bool m_confirming{};

@@ -71,20 +71,6 @@ static const DWORD p_helpids[] = {	//10900
 };
 //@@@ 2001.02.04 End
 
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropGeneral::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropGeneral::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -101,27 +87,21 @@ static bool isImeUndesirable(int id)
 }
 
 /* General メッセージ処理 */
-INT_PTR CPropGeneral::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+INT_PTR CPropGeneral::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	const auto hWndDlg = hwndDlg;
 
 	WORD		wNotifyCode;
 	WORD		wID;
-	HWND		hwndCtl;
-	NMHDR*		pNMHDR;
+	cxx::WindowMessage::Handle		hwndCtl;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 General */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 
@@ -133,7 +113,7 @@ INT_PTR CPropGeneral::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode	= HIWORD(wParam);	/* 通知コード */
 		wID			= LOWORD(wParam);	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 		switch( wNotifyCode ){
 		/* ボタン／チェックボックスがクリックされた */
 		case BN_CLICKED:
@@ -161,7 +141,7 @@ INT_PTR CPropGeneral::DispatchEvent(
 					return TRUE;
 				}
 //@@@ 2001.12.26 YAZAKI MRUリストは、CMRUに依頼する
-//				m_pShareData->m_sHistory.m_nMRUArrNum = 0;
+//				m_pShareData->History().m_nMRUArrNum = 0;
 				{
 					CMRUFile cMRU;
 					cMRU.ClearAll();
@@ -175,7 +155,7 @@ INT_PTR CPropGeneral::DispatchEvent(
 					return TRUE;
 				}
 //@@@ 2001.12.26 YAZAKI OPENFOLDERリストは、CMRUFolderにすべて依頼する
-//				m_pShareData->m_sHistory.m_nOPENFOLDERArrNum = 0;
+//				m_pShareData->History().m_nOPENFOLDERArrNum = 0;
 				{
 					CMRUFolder cMRUFolder;	//	MRUリストの初期化。ラベル内だと問題あり？
 					cMRUFolder.ClearAll();
@@ -188,7 +168,7 @@ INT_PTR CPropGeneral::DispatchEvent(
 			break;	/* BN_CLICKED */
 		// 2009.01.12 nasukoji	コンボボックスのリストの項目が選択された
 		case CBN_SELENDOK:
-			HWND	hwndCombo;
+			cxx::WindowMessage::Handle	hwndCombo;
 			int		nSelPos;
 
 			switch( wID ){
@@ -216,18 +196,17 @@ INT_PTR CPropGeneral::DispatchEvent(
 			break;	// CBN_SELENDOK
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+				ImeSetOpen(hwndCtl, m_wasImeOpen, nullptr);
 			break;
 		default:
 			break;
 		}
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 			switch( pNMHDR->code ){
 			case PSN_HELP:
@@ -240,7 +219,7 @@ INT_PTR CPropGeneral::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_GENERAL;	//Oct. 25, 2000 JEPRO ZENPAN1→ZENPAN に変更(参照しているのはCPropCommon.cppのみの1箇所)
+				ActivatePage(ID_PROPCOM_PAGENUM_GENERAL);	//Oct. 25, 2000 JEPRO ZENPAN1→ZENPAN に変更(参照しているのはCPropCommon.cppのみの1箇所)
 				return TRUE;
 			default:
 				break;
@@ -255,20 +234,8 @@ INT_PTR CPropGeneral::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-//		break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -277,7 +244,7 @@ INT_PTR CPropGeneral::DispatchEvent(
 }
 
 /* ダイアログデータの設定 General */
-void CPropGeneral::SetData( HWND hwndDlg )
+void CPropGeneral::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* カーソルのタイプ 0=win 1=dos  */
 	if( 0 == m_Common.m_sGeneral.GetCaretType() ){
@@ -313,7 +280,7 @@ void CPropGeneral::SetData( HWND hwndDlg )
 	::CheckDlgButton( hwndDlg, IDC_CHECK_REPEATEDSCROLLSMOOTH, m_Common.m_sGeneral.m_nRepeatedScroll_Smooth );
 
 	// 2009.01.17 nasukoji	組み合わせてホイール操作した時ページスクロールする
-	HWND	hwndCombo;
+	cxx::WindowMessage::Handle	hwndCombo;
 	int		nSelPos;
 	int		i;
 
@@ -370,7 +337,7 @@ void CPropGeneral::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 General */
-int CPropGeneral::GetData( HWND hwndDlg )
+void CPropGeneral::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* カーソルのタイプ 0=win 1=dos  */
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_RADIO_CARETTYPE0 ) ){
@@ -410,7 +377,7 @@ int CPropGeneral::GetData( HWND hwndDlg )
 	m_Common.m_sGeneral.m_nRepeatedScroll_Smooth = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_REPEATEDSCROLLSMOOTH );
 
 	// 2009.01.17 nasukoji	組み合わせてホイール操作した時ページスクロールする
-	HWND	hwndCombo;
+	cxx::WindowMessage::Handle	hwndCombo;
 	int		nSelPos;
 
 	// 2007.09.09 Moca 画面キャッシュ設定追加
@@ -472,6 +439,4 @@ int CPropGeneral::GetData( HWND hwndDlg )
 	lResult = ApiWrap::HotKey_GetHotKey( ::GetDlgItem( hwndDlg, IDC_HOTKEY_TRAYMENU ) );
 	m_Common.m_sGeneral.m_wTrayMenuHotKeyCode = LOBYTE( lResult );
 	m_Common.m_sGeneral.m_wTrayMenuHotKeyMods = HIBYTE( lResult );
-
-	return TRUE;
 }

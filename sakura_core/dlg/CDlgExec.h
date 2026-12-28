@@ -33,7 +33,7 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);	/* モーダルダイアログの表示 */
 
 	WCHAR	m_szCommand[MAX_CMDLEN];	/* コマンドライン */
 	SFilePath	m_szCurDir;	/* カレントディレクトリ */
@@ -45,7 +45,7 @@ protected:
 
 	int GetData( void ) override;	/* ダイアログデータの取得 */
 	void SetData( void ) override;	/* ダイアログデータの設定 */
-	BOOL OnInitDialog(HWND hwnd, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnBnClicked(int wID) override;
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
 };

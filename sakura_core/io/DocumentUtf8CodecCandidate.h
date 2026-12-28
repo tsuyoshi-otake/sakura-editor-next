@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include "charset/charset.h"
 #include "io/DocumentCodecAbi.h"
@@ -164,6 +165,11 @@ namespace document_codec::rust_candidate {
 
 //! Copied candidate output of one decode: the UTF-16 units. A test/shadow value, not a production conversion result.
 struct Utf8DecodeResult final {
+	explicit Utf8DecodeResult(std::wstring decoded) noexcept
+		: units(std::move(decoded)), status(SakuraDocumentCodecStatus::Ok) {}
+	explicit Utf8DecodeResult(SakuraDocumentCodecStatus error) noexcept
+		: units(std::nullopt), status(error) {}
+
 	const std::optional<std::wstring> units;
 	const SakuraDocumentCodecStatus status;
 
@@ -172,6 +178,11 @@ struct Utf8DecodeResult final {
 
 //! Copied candidate output of one encode: the bytes and the loss flag (RESULT_LOSESOME in the converters).
 struct Utf8EncodeResult final {
+	Utf8EncodeResult(std::string encoded, bool lostUnits) noexcept
+		: bytes(std::move(encoded)), lossy(lostUnits), status(SakuraDocumentCodecStatus::Ok) {}
+	explicit Utf8EncodeResult(SakuraDocumentCodecStatus error) noexcept
+		: bytes(std::nullopt), lossy(false), status(error) {}
+
 	const std::optional<std::string> bytes;
 	const bool lossy;
 	const SakuraDocumentCodecStatus status;

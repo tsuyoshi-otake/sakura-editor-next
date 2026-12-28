@@ -7,8 +7,14 @@
 #pragma once
 
 #include "cxx/com_pointer.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "dlg/ModalDialogCloser.hpp"
 #include "util/tchar_convert.h"
+
+#include <functional>
+#include <future>
+#include <optional>
+#include <thread>
 
 // UI Automation経由でGUI操作を行う
 #include <UIAutomation.h>
@@ -20,39 +26,21 @@ namespace cxx {
  */
 class COleInit final
 {
-private:
-	/*!
-	 * @brief COMライブラリのクリーンアップ
-	 */
-	static void Cleanup([[maybe_unused]] const COleInit*)
-	{
-		// OLEをシャットダウンする
-		::OleUninitialize();
-	}
-
-	using CleanupHolder = cxx::ResourceHolder<&COleInit::Cleanup>;
-
-	using Me = COleInit;
-
-	/*!
-	 * @brief COMライブラリの初期化状態
-	 * 
-	 * クラスの生成と同時にSTAモードでCOMライブラリを初期化する。
-	 * 初期化に成功した場合、クリーンアップ用のリソースホルダーを生成する。
-	 * 初期化失敗した場合、リソースホルダーはnullptrとなり、クリーンアップは行われない。
-	 */
-	CleanupHolder m_Initialized = SUCCEEDED(::OleInitialize(nullptr)) ? this : nullptr;
-
 public:
 	COleInit() = default;
-	~COleInit() noexcept = default;
-
-	COleInit(const Me&) = delete;
-	Me& operator=(const Me&) = delete;
-
-	explicit operator bool() const noexcept {
-		return m_Initialized;
+	~COleInit() noexcept
+	{
+		// S_FALSE も初期化回数に含まれる。RPC_E_CHANGED_MODE は含まれない。
+		if (SUCCEEDED(m_result)) ::OleUninitialize();
 	}
+
+	COleInit(const COleInit&) = delete;
+	COleInit& operator=(const COleInit&) = delete;
+
+	[[nodiscard]] HRESULT Result() const noexcept { return m_result; }
+
+private:
+	const HRESULT m_result = ::OleInitialize(nullptr);
 };
 
 } // namespace cxx
@@ -62,18 +50,18 @@ namespace window {
 //! デフォルトの待機時間
 static constexpr auto defaultTimeoutMillis = 5000;
 
-HWND WaitForDialog(
+cxx::WindowMessage::Handle WaitForDialog(
 	const std::wstring& title,
 	std::stop_token st = {},
 	ULONGLONG timeoutMillis = defaultTimeoutMillis
 );
 
-HWND WaitForPopupMenu(
+cxx::WindowMessage::Handle WaitForPopupMenu(
 	std::stop_token st,
 	ULONGLONG timeoutMillis = defaultTimeoutMillis
 );
 
-HWND WaitForWindow(
+cxx::WindowMessage::Handle WaitForWindow(
 	LPCWSTR targetClass,
 	const std::optional<std::wstring>& optTitle = std::nullopt,
 	std::stop_token st = {},
@@ -82,6 +70,8 @@ HWND WaitForWindow(
 
 struct UiaTestSuite
 {
+	using WindowAction = std::function<void(IUIAutomation*, cxx::WindowMessage::Handle, std::stop_token)>;
+	using AutomationAction = std::function<void(IUIAutomation*, std::stop_token)>;
 	using IUIAutomationPtr = cxx::com_pointer<IUIAutomation>;
 	using IUIAutomationConditionPtr = cxx::com_pointer<IUIAutomationCondition>;
 	using IUIAutomationElementPtr = cxx::com_pointer<IUIAutomationElement>;
@@ -89,33 +79,43 @@ struct UiaTestSuite
 	using IUIAutomationInvokePatternPtr = cxx::com_pointer<IUIAutomationInvokePattern>;
 	using IUIAutomationValuePatternPtr = cxx::com_pointer<IUIAutomationValuePattern>;
 
-	//! デフォルトの待機時間
-	static constexpr auto defaultTimeoutMillis = 5000;
+	//! アクションと COM 初期化を同じスレッドに所有させる。
+	//! join は完了を待つ。スコープを抜けた場合は待機を中止してから合流する。
+	class UiaWorker final
+	{
+	public:
+		UiaWorker(UiaWorker&&) noexcept = default;
+		void join() { m_worker.join(); }
 
-	static inline std::unique_ptr<cxx::COleInit> pcOleInit = nullptr;
+	private:
+		friend struct UiaTestSuite;
+		UiaWorker(AutomationAction action, std::promise<HRESULT> ready);
+		static void Run(std::stop_token st, AutomationAction action, std::promise<HRESULT> ready);
+		std::jthread m_worker;
+	};
 
 	static void EmulateInvokeButton(
 		IUIAutomation* pAutomation,
-		_In_ HWND hWndDlg,
+		_In_ cxx::WindowMessage::Handle hWndDlg,
 		std::wstring_view caption,
 		std::stop_token st
 	);
 
 	static void EmulateInvokeButton(
 		IUIAutomation* pAutomation,
-		_In_ HWND hWndDlg,
+		_In_ cxx::WindowMessage::Handle hWndDlg,
 		int nIDDlgItem,
 		std::stop_token st
 	);
 
 	static void EmulateInvokeMenuItem(
 		IUIAutomation* pAutomation,
-		_In_ HWND hWndPopupMenu,
+		_In_ cxx::WindowMessage::Handle hWndPopupMenu,
 		std::wstring_view caption,
 		std::stop_token st
 	);
 
-	static std::function<void(IUIAutomation*, HWND, std::stop_token)> EmulateEnterFileName(
+	static WindowAction EmulateEnterFileName(
 		const std::filesystem::path& path
 	);
 
@@ -151,15 +151,7 @@ struct UiaTestSuite
 	}
 
 	//! UI Automationで値設定
-	static void EmulateSetValue(
-		const IUIAutomationElementPtr& pElement,
-		std::wstring_view val
-	)
-	{
-		IUIAutomationValuePatternPtr pValuePattern;
-		ASSERT_HRESULT_SUCCEEDED(pElement->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&pValuePattern)));
-		ASSERT_HRESULT_SUCCEEDED(pValuePattern->SetValue(_bstr_t{ ::SysAllocStringLen(std::data(val), UINT(std::size(val))) }));
-	}
+	static void EmulateSetValue(const IUIAutomationElementPtr& pElement, std::wstring_view val);
 
 	static INPUT MakeMouseInputMove(LONG x, LONG y)
 	{
@@ -202,25 +194,6 @@ struct UiaTestSuite
 		return input;
 	}
 
-	template <typename Func>
-	static void RunGuiTest(Func&& f)
-	{
-		try {
-			std::forward<Func>(f)();
-		}
-		catch (const std::exception& e) {
-			FAIL() << "std::exception: " << typeid(e).name()
-				<< ": " << e.what();
-		}
-		catch (const _com_error& e) {
-			FAIL() << "_com_error: "
-				<< ": " << cxx::to_string(e.ErrorMessage());
-		}
-		catch (...) {
-			FAIL() << "unknown non-std exception";
-		}
-	}
-
 	template<std::ranges::range T>
 	static UINT SendInput(T& inputs)
 	{
@@ -244,9 +217,9 @@ struct UiaTestSuite
 	 * @param action 閉じるアクション
 	 * @return ダイアログを閉じるためのスレッド
 	 */
-	std::jthread StartDialogCloser(
+	[[nodiscard]] UiaWorker StartDialogCloser(
 		std::wstring_view title,
-		const std::function<void(IUIAutomation*, HWND, std::stop_token)>& action,
+		const WindowAction& action,
 		ULONGLONG timeoutMillis = defaultTimeoutMillis
 	) const;
 
@@ -256,7 +229,7 @@ struct UiaTestSuite
 	 * @param path ファイルパス
 	 * @return ファイルを開くダイアログを閉じるためのスレッド
 	 */
-	std::jthread StartEnterOpenFileName(
+	[[nodiscard]] UiaWorker StartEnterOpenFileName(
 		const std::filesystem::path& path
 	) const;
 
@@ -266,7 +239,7 @@ struct UiaTestSuite
 	 * @param menuLabel メニューラベル
 	 * @return ポップアップメニューを選択するためのスレッド
 	 */
-	std::jthread StartPopupMenuSelector(
+	[[nodiscard]] UiaWorker StartPopupMenuSelector(
 		std::wstring_view menuLabel,
 		ULONGLONG timeoutMillis = defaultTimeoutMillis
 	) const;
@@ -277,9 +250,7 @@ struct UiaTestSuite
 	 * @param action 実行するアクション
 	 * @return スレッド
 	 */
-	std::jthread StartUiaThread(
-		const std::function<void(IUIAutomation*, std::stop_token)>& action
-	) const;
+	[[nodiscard]] UiaWorker StartUiaThread(AutomationAction action) const;
 
 	/*!
 	 * ウィンドウを閉じるスレッドを開始する
@@ -289,10 +260,10 @@ struct UiaTestSuite
 	 * @param action 閉じるアクション
 	 * @return ウィンドウを閉じるためのスレッド
 	 */
-	std::jthread StartWindowCloser(
+	[[nodiscard]] UiaWorker StartWindowCloser(
 		LPCWSTR targetClass,
 		const std::optional<std::wstring>& optTitle,
-		const std::function<void(IUIAutomation*, HWND, std::stop_token)>& action,
+		const WindowAction& action,
 		ULONGLONG timeoutMillis = defaultTimeoutMillis
 	) const;
 
@@ -302,10 +273,13 @@ struct UiaTestSuite
 	 * @param dialogTitle タイトル
 	 * @return ダイアログを閉じるためのスレッド
 	 */
-	std::jthread StartDialogCloser(
+	[[nodiscard]] UiaWorker StartDialogCloser(
 		std::wstring_view dialogTitle,
 		ULONGLONG timeoutMillis = defaultTimeoutMillis
 	) const;
+
+private:
+	static thread_local std::optional<cxx::COleInit> s_apartment;
 };
 
-} // namespace env
+} // namespace window

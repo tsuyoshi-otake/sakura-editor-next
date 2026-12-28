@@ -19,45 +19,40 @@
 #pragma once
 
 #include "dlg/CDialog.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include <string>
-
-class CUrlWnd
-{
-public:
-	CUrlWnd() {}
-	BOOL SetSubclassWindow( HWND hWnd );
-	HWND GetHwnd() const{ return m_hWnd; }
-protected:
-	HFONT GetFont() const { return m_hFont; }
-protected:
-	static LRESULT CALLBACK UrlWndProc( HWND hWnd, UINT msg, WPARAM wp, LPARAM lp );
-protected:
-	bool OnSetText( _In_opt_z_ LPCWSTR pchText, _In_opt_ size_t cchText = 0 ) const;
-protected:
-	HWND m_hWnd = nullptr;
-	HFONT m_hFont = nullptr;
-	BOOL m_bHilighted = FALSE;
-	WNDPROC m_pOldProc = nullptr;
-};
 
 class CDlgAbout final : public CDialog
 {
 public:
-	~CDlgAbout() override;
-	int DoModal(HINSTANCE hInstance, HWND hwndParent);	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent);	/* モーダルダイアログの表示 */
 protected:
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnBnClicked(int wID) override;
 	BOOL OnStnClicked(int wID) override;
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
 private:
+	// The modal dialog outlives its static controls. Each link owns its
+	// underline font and uses the subclass API's per-control context slot.
+	class Link final {
+	public:
+		void Attach(const CDlgAbout& dialog, int id);
+	private:
+		static LRESULT CALLBACK Proc(cxx::WindowMessage::Handle control, UINT message,
+			cxx::WindowMessage::Word word, cxx::WindowMessage::Long param, UINT_PTR id, DWORD_PTR context);
+		static void SizeToText(cxx::WindowMessage::Handle control, const wchar_t* text);
+		cxx::ResourceHolder<&::DeleteObject, HFONT> m_font;
+		bool m_highlighted = false;
+	};
+
 	std::wstring m_fullVersionInfo;
-	HFONT m_headingFont = nullptr;
-	HFONT m_sectionFont = nullptr;
-	CUrlWnd m_UrlUrWnd;
-	CUrlWnd m_UrlGitWnd;
-	CUrlWnd m_UrlBuildLinkWnd;
-	CUrlWnd m_UrlGitHubCommitWnd;
-	CUrlWnd m_UrlGitHubPRWnd;
+	cxx::ResourceHolder<&::DeleteObject, HFONT> m_headingFont;
+	cxx::ResourceHolder<&::DeleteObject, HFONT> m_sectionFont;
+	Link m_UrlUrWnd;
+	Link m_UrlGitWnd;
+	Link m_UrlBuildLinkWnd;
+	Link m_UrlGitHubCommitWnd;
+	Link m_UrlGitHubPRWnd;
 };
 #endif /* SAKURA_CDLGABOUT_7F887984_7DEB_42C7_AB87_7CE7D9801700_H_ */

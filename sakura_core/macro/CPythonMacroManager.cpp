@@ -8,6 +8,14 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include <algorithm>
+#include <bit>
+#include <iterator>
+#include <memory>
+#include <span>
+#include <type_traits>
+#include "cxx/ResourceHolder.hpp"
 #include <vector>
 #include <string>
 #include <io.h>
@@ -36,28 +44,36 @@ using Py_hash_t = Py_ssize_t;
 
 struct PyTypeObject;
 
-struct PyObject
-{
+// CPython が書き込むモジュール定義は C ABI の配置を保つ。
+// タプルの中身や参照カウントには触れず、取得と解放には DLL の API を使う。
+class PyObject final {
+public:
+	constexpr PyObject() noexcept : ob_refcnt(1), ob_type(nullptr) {}
+private:
 	Py_ssize_t ob_refcnt;
 	PyTypeObject* ob_type;
 };
 
-#define PyObject_HEAD                   PyObject ob_base;
+using PyCFunction = PyObject* (*)(PyObject*, PyObject*);
 
-using PyCFunction = PyObject * (*)(PyObject*, PyObject*);
-
-struct PyMethodDef
-{
+class PyMethodDef final {
+public:
+	constexpr PyMethodDef(const char* name, PyCFunction function, int flags) noexcept
+		: ml_name(name), ml_meth(function), ml_flags(flags), ml_doc(nullptr) {}
+	const char* Name() const noexcept { return ml_name; }
+private:
 	const char* ml_name;
 	PyCFunction ml_meth;
 	int ml_flags;
 	const char* ml_doc;
 };
 
-struct PyModuleDef_Base
-{
-	PyObject_HEAD
-		PyObject* (*m_init)(void);
+class PyModuleDef_Base final {
+public:
+	constexpr PyModuleDef_Base() noexcept : ob_base(), m_init(nullptr), m_index(0), m_copy(nullptr) {}
+private:
+	PyObject ob_base;
+	PyObject* (*m_init)(void);
 	Py_ssize_t m_index;
 	PyObject* m_copy;
 };
@@ -67,65 +83,28 @@ using traverseproc = int (*)(PyObject*, visitproc, void*);
 using freefunc = void (*)(void*);
 using inquiry = int (*)(PyObject*);
 
-struct PyModuleDef
-{
+struct PyModuleDef_Slot;
+struct PyModuleDef final {
+	constexpr PyModuleDef(const char* name, PyMethodDef* methods) noexcept
+		: m_base(), m_name(name), m_doc(""), m_size(-1), m_methods(methods),
+		  m_slots(nullptr), m_traverse(nullptr), m_clear(nullptr), m_free(nullptr) {}
+private:
 	PyModuleDef_Base m_base;
 	const char* m_name;
 	const char* m_doc;
-	Py_ssize_t m_size;
+	Py_ssize_t m_size; // -1 はモジュールの状態をグローバルに保持する。
 	PyMethodDef* m_methods;
-	struct PyModuleDef_Slot* m_slots;
+	PyModuleDef_Slot* m_slots;
 	traverseproc m_traverse;
 	inquiry m_clear;
 	freefunc m_free;
 };
 
-struct PyVarObject
-{
-	PyObject ob_base;
-	Py_ssize_t ob_size;
-};
-
-#define PyObject_VAR_HEAD      PyVarObject ob_base;
-
-struct PyTupleObject
-{
-	PyObject_VAR_HEAD
-		PyObject* ob_item[1];
-};
-
-#if 0
-#define _PyObject_EXTRA_INIT 0, 0,
-#else
-#define _PyObject_EXTRA_INIT
-#endif
-
-#define PyObject_HEAD_INIT(type)        \
-    { _PyObject_EXTRA_INIT              \
-    1, type },
-
-#define PyModuleDef_HEAD_INIT { \
-    PyObject_HEAD_INIT(NULL)    \
-    NULL, /* m_init */          \
-    0,    /* m_index */         \
-    NULL, /* m_copy */          \
-  }
-
-inline Py_ssize_t Py_REFCNT(const void* ob) {
-	return reinterpret_cast<const PyObject*>(ob)->ob_refcnt;
-}
-
-inline PyTypeObject* Py_TYPE(const void* ob) {
-	return reinterpret_cast<const PyObject*>(ob)->ob_type;
-}
-
-inline Py_ssize_t Py_SIZE(const void* ob) {
-	return reinterpret_cast<const PyVarObject*>(ob)->ob_size;
-}
-
-inline Py_ssize_t PyTuple_GET_SIZE(const void* op) {
-	return Py_SIZE(op);
-}
+static_assert(std::is_standard_layout_v<PyMethodDef> && std::is_trivially_copyable_v<PyMethodDef>);
+static_assert(std::is_standard_layout_v<PyModuleDef> && std::is_trivially_copyable_v<PyModuleDef>);
+static_assert(sizeof(PyMethodDef) == 4 * sizeof(void*));
+static_assert(sizeof(PyModuleDef_Base) == 5 * sizeof(void*));
+static_assert(sizeof(PyModuleDef) == 13 * sizeof(void*));
 
 #define EXTERN
 
@@ -428,11 +407,7 @@ EXTERN int (*Py_Main)(int argc, wchar_t** argv);
 EXTERN int (*Py_BytesMain)(int argc, char** argv);
 EXTERN int (**PyOS_InputHook)(void);
 EXTERN PyObject* (*Py_CompileString)(const char* str, const char* filename, int start);
-struct PyCompilerFlags
-{
-	int cf_flags;
-	int cf_feature_version;
-};
+struct PyCompilerFlags;
 EXTERN int (*PyRun_SimpleStringFlags)(const char*, PyCompilerFlags*);
 #define PyRun_SimpleString(s) PyRun_SimpleStringFlags(s, NULL)
 EXTERN PyObject* (*PyEval_EvalCode)(PyObject* co, PyObject* globals, PyObject* locals);
@@ -440,16 +415,17 @@ EXTERN PyObject* (*PyEval_EvalCodeEx)(PyObject* co, PyObject* globals, PyObject*
 EXTERN PyObject* (*PyEval_EvalFrame)(PyFrameObject* f);
 EXTERN PyObject* (*PyEval_EvalFrameEx)(PyFrameObject* f, int throwflag);
 
-inline void Py_XINCREF(PyObject* op) {
-	if (op != nullptr) {
-		Py_IncRef(op);
-	}
+// Only references returned as owned by CPython enter this type. The DLL
+// remains loaded through the enclosing interpreter's Py_FinalizeEx call.
+[[nodiscard]] auto OwnPythonReference(PyObject* object) noexcept
+{
+	return std::unique_ptr<PyObject, decltype(Py_DecRef)>(object, Py_DecRef);
 }
 
-inline void Py_XDECREF(PyObject* op) {
-	if (op != nullptr) {
-		Py_DecRef(op);
-	}
+[[nodiscard]] auto PythonWideText(PyObject* value, Py_ssize_t& length)
+{
+	return std::unique_ptr<wchar_t, decltype(PyMem_Free)>(
+		PyUnicode_AsWideCharString(value, &length), PyMem_Free);
 }
 
 #define METH_VARARGS  0x0001
@@ -459,11 +435,19 @@ inline void Py_XDECREF(PyObject* op) {
 #define Py_eval_input 258
 #define Py_func_type_input 345
 
+// GetProcAddress の結果を各エクスポートの宣言型に戻す。
+// 関数ポインタの格納先を void** として書き換えない。
+template<auto& Target>
+void BindSymbol(FARPROC address) noexcept
+{
+	Target = std::bit_cast<std::remove_reference_t<decltype(Target)>>(address);
+}
+
 struct Symbol {
-	void* ptr;
-	const char* name;
+	const char* const name;
+	void (*const bind)(FARPROC) noexcept;
 };
-#define X(name) {&name, #name,}
+#define X(name) {#name, &BindSymbol<name>}
 constexpr Symbol symbols[] = {
 	X(Py_Initialize),
 	X(Py_InitializeEx),
@@ -738,17 +722,8 @@ constexpr Symbol symbols[] = {
 };
 #undef X
 
-PyMethodDef g_moduleMethods[] = {
-	{nullptr, nullptr, 0, nullptr}
-};
-
-PyModuleDef g_moduleDef = {
-	PyModuleDef_HEAD_INIT,
-	"SakuraEditor",		// name of module
-	"",					// module documentation, may be NULL
-	-1,					// size of per-interpreter state of the module, or -1 if the module keeps state in global variables.
-	g_moduleMethods,
-};
+PyMethodDef g_moduleMethods[] = { {nullptr, nullptr, 0} };
+PyModuleDef g_moduleDef{ "SakuraEditor", g_moduleMethods };
 
 PyObject* PyInit_SakuraEditor(void)
 {
@@ -756,36 +731,57 @@ PyObject* PyInit_SakuraEditor(void)
 	return module;
 }
 
-std::vector<std::string> g_commandNames;
-std::vector<PyMethodDef> g_commandDescs;
-std::vector<std::string> g_functionNames;
-std::vector<PyMethodDef> g_functionDescs;
+// CPython は名前と PyMethodDef の両方を借用する。名前をすべて確定した後に
+// 定義を組み立て、インタープリタ終了まで再配置されないようにする。
+class PythonMethodCatalog final {
+public:
+	PythonMethodCatalog(std::span<const MacroFuncInfo> methods, PyCFunction callback)
+		: m_methods(methods)
+	{
+		m_names.reserve(methods.size());
+		std::ranges::transform(methods, std::back_inserter(m_names), [](const MacroFuncInfo& method) {
+			return cxx::to_string(method.m_pszFuncName);
+		});
+		m_definitions.reserve(m_names.size());
+		std::ranges::transform(m_names, std::back_inserter(m_definitions), [callback](const auto& name) {
+			return PyMethodDef(name.c_str(), callback, METH_VARARGS);
+		});
+	}
+	PythonMethodCatalog(const PythonMethodCatalog&) = delete;
+	PythonMethodCatalog& operator=(const PythonMethodCatalog&) = delete;
+	std::span<PyMethodDef> Definitions() noexcept { return m_definitions; }
+	const MacroFuncInfo& Signature(size_t index) const noexcept { return m_methods[index]; }
+
+private:
+	std::span<const MacroFuncInfo> m_methods;
+	std::vector<std::string> m_names;
+	std::vector<PyMethodDef> m_definitions;
+};
+
+// 実行を開始したフレームで、呼び出し時のアクティブビューを使う。
+struct MacroBinding {
+	CEditWnd& frame;
+	const MacroFuncInfo& info;
+};
 
 PyObject* handleCommand(PyObject* self, PyObject* args)
 {
-	const PyMethodDef* pDesc = (const PyMethodDef*) PyCapsule_GetPointer(self, nullptr);
-	ptrdiff_t idx = pDesc - &g_commandDescs[0];
-	assert(idx >= 0);
-	assert((size_t)idx < g_commandNames.size());
-	const MacroFuncInfo* info = &CSMacroMgr::GetCommandInfo()[idx];
+	const auto* binding = static_cast<const MacroBinding*>(PyCapsule_GetPointer(self, nullptr));
+	if (!binding) return nullptr;
+	const auto* info = &binding->info;
 
-	size_t nArgs = PyTuple_Size(args);
+	const auto count = PyTuple_Size(args);
+	if (count < 0) return nullptr;
+	if (count > CMacro::MaxArguments) {
+		PyErr_BadArgument();
+		return nullptr;
+	}
+	const auto nArgs = static_cast<size_t>(count);
 	std::vector<std::wstring> strArguments(nArgs);
 	for (size_t i=0; i<nArgs; ++i) {
 		PyObject* arg = PyTuple_GetItem(args, i);
-		if (!arg) {
-			break;
-		}
-		VARTYPE varType;
-		if (i < 4) {
-			varType = info->m_varArguments[i];
-		}else {
-			if (!info->m_pData || info->m_pData->m_nArgMaxSize >= (int)i) {
-				varType = VT_EMPTY;
-			}else {
-				varType = info->m_pData->m_pVarArgEx[i - 4];
-			}
-		}
+		if (!arg) return nullptr;
+		const auto varType = info->ArgumentType(i);
 		if (varType == VT_EMPTY) {
 			PyErr_BadArgument();
 			return nullptr;
@@ -793,189 +789,137 @@ PyObject* handleCommand(PyObject* self, PyObject* args)
 
 		if (varType == VT_BSTR) {
 			Py_ssize_t sz = 0;
-			wchar_t* str = PyUnicode_AsWideCharString(arg, &sz);
-			strArguments[i].assign(str, sz);
-			PyMem_Free(str);
+			const auto str = PythonWideText(arg, sz);
+			if (!str) return nullptr;
+			strArguments[i].assign(str.get(), static_cast<size_t>(sz));
 		}else if (varType == VT_I4) {
 			long value = PyLong_AsLong(arg);
+			if (PyErr_Occurred()) return nullptr;
 			strArguments[i] = std::to_wstring(value);
 		}else {
 			assert(false);
 		}
 	}
 
-	const wchar_t* arguments[8]{};
-	int argLengths[8]{};
+	const wchar_t* arguments[CMacro::MaxArguments]{};
+	int argLengths[CMacro::MaxArguments]{};
 	for (size_t i=0; i<nArgs; ++i) {
 		arguments[i] = strArguments[i].c_str();
 		argLengths[i] = (int)strArguments[i].size();
 	}
 
-	bool ret = CMacro::HandleCommand(
-		&GetEditWnd().GetActiveView(),
-		(EFunctionCode)info->m_nFuncID, arguments, argLengths, (int)nArgs);
+	bool ret = CMacro::HandleCommand(&binding->frame.GetActiveView(),
+		static_cast<EFunctionCode>(info->m_nFuncID), arguments, argLengths, (int)nArgs);
 	if (!ret) {
 		DEBUG_TRACE(L"CMacro::HandleCommand failed, EFunctionCode: %d\n", info->m_nFuncID);
 	}
-	PyObject* none = Py_BuildValue("");
-	Py_IncRef(none);
-	return none;
+	return Py_BuildValue("");
 }
+
+// Python のタプルから CMacro の連続引数配列へ変換する。
+class FunctionArguments final {
+public:
+	[[nodiscard]] bool Read(PyObject* args, const MacroFuncInfo& info)
+	{
+		const auto count = PyTuple_Size(args);
+		if (count < 0) return false;
+		const auto values = m_arguments.Values();
+		if (static_cast<size_t>(count) > values.size()) {
+			PyErr_BadArgument();
+			return false;
+		}
+		for (Py_ssize_t index = 0; index < count; ++index) {
+			auto* arg = PyTuple_GetItem(args, index); // borrowed
+			if (!arg) return false;
+			auto& value = values[index];
+			switch (info.ArgumentType(static_cast<size_t>(index))) {
+			case VT_BSTR: {
+				Py_ssize_t length = 0;
+				const auto text = PythonWideText(arg, length);
+				if (!text) return false;
+				SysString copy(text.get(), static_cast<size_t>(length));
+				Wrap(&value)->Receive(copy);
+				break;
+			}
+			case VT_I4:
+				value.vt = VT_I4;
+				value.lVal = PyLong_AsLong(arg);
+				if (PyErr_Occurred()) return false;
+				break;
+			default:
+				PyErr_BadArgument();
+				return false;
+			}
+		}
+		m_count = static_cast<int>(count);
+		return true;
+	}
+
+	[[nodiscard]] VARIANT* Data() noexcept { return m_arguments.Values().data(); }
+	[[nodiscard]] int Count() const noexcept { return m_count; }
+
+private:
+	CMacro::FunctionArguments m_arguments;
+	int m_count = 0;
+};
 
 PyObject* handleFunction(PyObject* self, PyObject* args)
 {
-	const PyMethodDef* pDesc = (const PyMethodDef*) PyCapsule_GetPointer(self, nullptr);
-	ptrdiff_t idx = pDesc - &g_functionDescs[0];
-	assert(idx >= 0);
-	assert((size_t)idx < g_functionNames.size());
-	const MacroFuncInfo* info = &CSMacroMgr::GetFuncInfo()[idx];
+	const auto* binding = static_cast<const MacroBinding*>(PyCapsule_GetPointer(self, nullptr));
+	if (!binding) return nullptr;
+	FunctionArguments arguments;
+	if (!arguments.Read(args, binding->info)) return nullptr;
 
-	VARIANT vtArgs[8];
-	size_t nArgs = PyTuple_Size(args);
-	size_t i;
-	for (i=0; i<nArgs; ++i) {
-		PyObject* arg = PyTuple_GetItem(args, i);
-		if (!arg)
-			break;
-		VARTYPE varType;
-		if (i < 4) {
-			varType = info->m_varArguments[i];
-		}else {
-			if (!info->m_pData || info->m_pData->m_nArgMaxSize >= (int)i) {
-				varType = VT_EMPTY;
-			}else {
-				varType = info->m_pData->m_pVarArgEx[i - 4];
-			}
-		}
-		if (varType == VT_EMPTY) {
-			PyErr_BadArgument();
-			break;
-		}
-
-		::VariantInit(&vtArgs[i]);
-		if (varType == VT_BSTR) {
-			Py_ssize_t sz = 0;
-			wchar_t* str = PyUnicode_AsWideCharString(arg, &sz);
-			assert(str);
-			SysString S(str, (int)sz);
-			Wrap(&vtArgs[i])->Receive(S);
-			PyMem_Free(str);
-		}else if (varType == VT_I4) {
-			vtArgs[i].vt = VT_I4;
-			vtArgs[i].lVal = PyLong_AsLong(arg);
-		}else {
-			assert(false);
-		}
+	Variant result;
+	const auto functionId = binding->info.m_nFuncID;
+	if (!CMacro::HandleFunction(&binding->frame.GetActiveView(),
+		static_cast<EFunctionCode>(functionId), arguments.Data(), arguments.Count(), result.Data)) {
+		DEBUG_TRACE(L"CMacro::HandleFunction failed, EFunctionCode: %d\n", functionId);
 	}
 
-	PyObject* retObj = nullptr;
-	if (i == nArgs) {
-		VARIANT vtResult;
-		::VariantInit(&vtResult);
-		bool ret = CMacro::HandleFunction(
-			&GetEditWnd().GetActiveView(),
-			(EFunctionCode)info->m_nFuncID, vtArgs, (int)nArgs, vtResult);
-		if (!ret) {
-			DEBUG_TRACE(L"CMacro::HandleFunction failed, EFunctionCode: %d\n", info->m_nFuncID);
-		}
-		std::wstring str;
-		switch (vtResult.vt) {
-		case VT_I4:
-			retObj = PyLong_FromLong(vtResult.lVal);
-			break;
-		case VT_BSTR:
-			Wrap(&vtResult.bstrVal)->GetW(&str);
-			retObj = PyUnicode_FromWideChar(str.c_str(), str.size());
-			break;
-		default:
-			assert(false);
-			break;
-		}
-		::VariantClear(&vtResult);
+	// Both APIs return an owned Python reference (or null with an error).
+	// The Unicode constructor copies the BSTR before result is cleared. Its
+	// explicit length preserves embedded NULs, and a null BSTR means empty.
+	switch (result.Data.vt) {
+	case VT_I4:
+		return PyLong_FromLong(result.Data.lVal);
+	case VT_BSTR:
+		return PyUnicode_FromWideChar(result.StringValue(),
+			static_cast<Py_ssize_t>(::SysStringLen(result.Data.bstrVal)));
+	default:
+		assert(false);
+		return nullptr;
 	}
-	for (size_t j = 0; j < i; ++j) {
-		::VariantClear(&vtArgs[j]);
-	}
-
-	return retObj;
 }
 
 } // namespace
 
-CPythonMacroManager::CPythonMacroManager()
-{
-	static bool s_initialized = false;
-	if (s_initialized)
-		return;
-
-	for (const auto info : CSMacroMgr::GetCommandInfo()) {
-		if (info.m_nFuncID == F_INVALID) {
-			break;
-		}
-		g_commandNames.push_back(to_achar(info.m_pszFuncName));
-	}
-	for (const auto info : CSMacroMgr::GetFuncInfo()) {
-		if (info.m_nFuncID == F_INVALID) {
-			break;
-		}
-		g_functionNames.push_back(to_achar(info.m_pszFuncName));
-	}
-	for (auto& name : g_commandNames) {
-		g_commandDescs.push_back({&name[0], (PyCFunction)handleCommand, METH_VARARGS, nullptr});
-	}
-	for (auto& name : g_functionNames) {
-		g_functionDescs.push_back({&name[0], (PyCFunction)handleFunction, METH_VARARGS, nullptr});
-	}
-
-	s_initialized = true;
-}
+CPythonMacroManager::CPythonMacroManager() = default;
 
 static
-void ShowError(CEditView* pView, LPCWSTR lpCaption)
+void ShowError(const CEditView* pView, LPCWSTR lpCaption)
 {
 	PyObject* ptype, * pvalue, * ptraceback;
 	PyErr_Fetch(&ptype, &pvalue, &ptraceback);
 	PyErr_NormalizeException(&ptype, &pvalue, &ptraceback);
 	if (pvalue) {
-		PyObject* str = PyObject_Str(pvalue);
+		const auto str = OwnPythonReference(PyObject_Str(pvalue));
 		if (str) {
 			Py_ssize_t sz = 0;
-			wchar_t* pMsg = PyUnicode_AsWideCharString(str, &sz);
-			if (pMsg) {
-				MessageBox(pView->GetHwnd(), pMsg, lpCaption, MB_ICONERROR);
-				PyMem_Free(pMsg);
-			}
-			Py_DecRef(str);
+			const auto message = PythonWideText(str.get(), sz);
+			if (message) MessageBox(pView->GetHwnd(), message.get(), lpCaption, MB_ICONERROR);
 		}
 	}
 	PyErr_Restore(ptype, pvalue, ptraceback);
 }
 
-struct PyObjectPtr final {
-	PyObjectPtr(PyObject* op) : op(op) {}
-	~PyObjectPtr() {
-		Py_XDECREF(op);
-	}
-
-	PyObjectPtr(const PyObjectPtr&) = delete;
-	PyObjectPtr& operator = (const PyObjectPtr&) = delete;
-
-	PyObject* operator = (PyObject* param_op) {
-		this->op = param_op;
-		return this->op;
-	}
-	operator PyObject* () {
-		return op;
-	}
-	PyObject* op;
-};
-
 bool CPythonMacroManager::ExecKeyMacro(CEditView *EditView, int flags [[maybe_unused]] ) const
 {
+	if (!EditView) return false;
 	if (!s_hModule) {
 		const wchar_t* dllname = L"python3.dll";
 		std::wstring path = dllname;
-		auto dir = GetDllShareData().m_Common.m_sMacro.m_szPythonDirectory.c_str();
+		auto dir = legacy::shareddata::RequireSharedDataCapabilities().Macro().PythonDirectory();
 		if (::PathIsDirectoryW(dir)) {
 			std::wstring path2 = std::format(L"{}/{}", dir, dllname);
 			if (IsFileExists(path2.c_str())) {
@@ -995,35 +939,36 @@ bool CPythonMacroManager::ExecKeyMacro(CEditView *EditView, int flags [[maybe_un
 
 		s_hModule = LoadLibraryExedir(path.c_str());
 		if (!s_hModule) {
-			WCHAR* pMsg;
-			::FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-				FORMAT_MESSAGE_IGNORE_INSERTS |
-				FORMAT_MESSAGE_FROM_SYSTEM,
-				nullptr,
-				::GetLastError(),
-				MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-				(LPWSTR)&pMsg,
-				0,
-				nullptr
-			);
-			CNativeW str(pMsg);
-			::LocalFree((HLOCAL)pMsg);
+			const DWORD error = ::GetLastError();
+			WCHAR* message = nullptr;
+			const DWORD length = ::FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
+				FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_FROM_SYSTEM, nullptr, error,
+				MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), reinterpret_cast<LPWSTR>(&message), 0, nullptr);
+			const cxx::ResourceHolder<&::LocalFree> releaseMessage{ reinterpret_cast<HLOCAL>(message) };
+			if (!length || !message) {
+				ErrorMessage(nullptr, L"%s (Win32 error %lu)", dllname, error);
+				return false;
+			}
+			CNativeW str(message);
 			str.Replace(L"%1", dllname);
 			ErrorMessage(nullptr, L"%s", str.GetStringPtr());
 			return false;
 		}
-		for (size_t i = 0; i < _countof(symbols); ++i) {
-			auto& s = symbols[i];
-			auto sym = ::GetProcAddress(s_hModule, s.name);
-			*(void**)s.ptr = (void*)sym;
+		for (const auto& symbol : symbols) {
+			symbol.bind(::GetProcAddress(s_hModule, symbol.name));
 		}
 	}
 
+	static PythonMethodCatalog commands(CSMacroMgr::GetCommandInfo(), handleCommand);
+	static PythonMethodCatalog functions(CSMacroMgr::GetFuncInfo(), handleFunction);
 	if (PyImport_AppendInittab("SakuraEditor", PyInit_SakuraEditor) == -1) {
 		fprintf(stderr, "Error: could not extend in-built modules SakuraEditor\n");
 		return false;
 	}
 
+	// カプセルが借用するアドレスは Py_FinalizeEx が終わるまで固定する。
+	std::vector<MacroBinding> bindings;
+	bindings.reserve(commands.Definitions().size() + functions.Definitions().size());
 	Py_InitializeEx(0);
 
 	if (!Py_IsInitialized()) {
@@ -1034,35 +979,34 @@ bool CPythonMacroManager::ExecKeyMacro(CEditView *EditView, int flags [[maybe_un
 	do {
 		//const char* version = Py_GetVersion();
 		//const char* compiler = Py_GetCompiler();
-		PyObjectPtr module = PyImport_ImportModule("SakuraEditor");
+		const auto module = OwnPythonReference(PyImport_ImportModule("SakuraEditor"));
 		if (!module) {
 			break;
 		}
 
-		for (auto& desc : g_commandDescs) {
-			auto cap = PyCapsule_New(&desc, nullptr, nullptr);
-			auto fn = PyCFunction_New(&desc, cap);
-			if (0 < PyModule_AddObject(module, desc.ml_name, fn)) {
-				Py_XDECREF(fn);
-				Py_XDECREF(cap);
+		const auto registerMethods = [&](PythonMethodCatalog& catalog) {
+			const auto descriptors = catalog.Definitions();
+			for (size_t i = 0; i < descriptors.size(); ++i) {
+				auto& desc = descriptors[i];
+				auto& binding = bindings.emplace_back(MacroBinding{ EditView->Frame(), catalog.Signature(i) });
+				const auto cap = OwnPythonReference(PyCapsule_New(&binding, nullptr, nullptr));
+				if (!cap) return false;
+				auto fn = OwnPythonReference(PyCFunction_New(&desc, cap.get()));
+				if (!fn) return false;
+				if (PyModule_AddObject(module.get(), desc.Name(), fn.get()) < 0) return false;
+				(void)fn.release(); // PyModule_AddObject steals only on success.
 			}
-		}
-		for (auto& desc : g_functionDescs) {
-			auto cap = PyCapsule_New(&desc, nullptr, nullptr);
-			auto fn = PyCFunction_New(&desc, cap);
-			if (0 < PyModule_AddObject(module, desc.ml_name, fn)) {
-				Py_XDECREF(fn);
-				Py_XDECREF(cap);
-			}
-		}
+			return true;
+		};
+		if (!registerMethods(commands) || !registerMethods(functions)) break;
 
-		PyObjectPtr pCode = Py_CompileString(m_strMacro.c_str(), m_strPath.c_str(), Py_file_input);
+		const auto pCode = OwnPythonReference(Py_CompileString(m_strMacro.c_str(), m_strPath.c_str(), Py_file_input));
 		if (!pCode) {
 			ShowError(EditView, m_wstrPath.c_str());
 			break;
 		}
 
-		PyObjectPtr pMain = PyImport_AddModule("__main__");
+		auto* pMain = PyImport_AddModule("__main__"); // borrowed reference
 		if (!pMain) {
 			break;
 		}
@@ -1072,12 +1016,12 @@ bool CPythonMacroManager::ExecKeyMacro(CEditView *EditView, int flags [[maybe_un
 			break;
 		}
 
-		PyObjectPtr pLocals = PyDict_New();
+		const auto pLocals = OwnPythonReference(PyDict_New());
 		if (!pLocals) {
 			break;
 		}
 
-		PyObjectPtr pObj = PyEval_EvalCode(pCode, pGlobals, pLocals);
+		const auto pObj = OwnPythonReference(PyEval_EvalCode(pCode.get(), pGlobals, pLocals.get()));
 		if (!pObj) {
 			ShowError(EditView, m_wstrPath.c_str());
 			break;
@@ -1106,7 +1050,8 @@ bool wide2utf8(std::string& utf8, const WCHAR* psz)
 
 BOOL CPythonMacroManager::LoadKeyMacro(HINSTANCE hInstance [[maybe_unused]], const WCHAR* pszPath)
 {
-	FILE* f = _wfopen(pszPath, L"rb");
+	FILE* f = nullptr;
+	_wfopen_s(&f, pszPath, L"rb");
 	if (!f) {
 		return FALSE;
 	}
@@ -1132,10 +1077,10 @@ BOOL CPythonMacroManager::LoadKeyMacroStr(HINSTANCE hInstance [[maybe_unused]], 
 }
 
 // static
-CMacroManagerBase* CPythonMacroManager::Creator(const WCHAR* FileExt)
+std::unique_ptr<CMacroManagerBase> CPythonMacroManager::Creator(const WCHAR* FileExt)
 {
 	if (_wcsicmp( FileExt, L"py" ) == 0) {
-		return new CPythonMacroManager;
+		return std::make_unique<CPythonMacroManager>();
 	}
 	return nullptr;
 }

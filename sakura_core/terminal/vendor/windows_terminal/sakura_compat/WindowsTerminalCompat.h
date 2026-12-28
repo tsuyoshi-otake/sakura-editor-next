@@ -32,9 +32,15 @@
 #include <utility>
 #include <vector>
 
-#include <fmt/compile.h>
 #include <fmt/format.h>
 #include <fmt/xchar.h>
+#if defined(_MSC_VER) && defined(_DEBUG) && FMT_VERSION / 100 == 1001
+// fmt 10.1's compiled string-view field instantiates an unreachable second
+// return under MSVC /Od. Use fmt's checked-string fallback for these debug TUs.
+#define FMT_COMPILE(s) FMT_STRING(s)
+#else
+#include <fmt/compile.h>
+#endif
 #include <gsl/gsl>
 #if !defined(__MINGW32__) && !defined(__MINGW64__)
 #include <wil/resource.h>
@@ -129,15 +135,32 @@ constexpr Target saturated_cast( Source value ) noexcept
 
 namespace Microsoft::Console::VirtualTerminal {
 class TerminalInput;
+
+// Both input encoders consume the Win32 key-state masks. Neither synthesizes
+// INPUT_RECORDs, so keep only these combinations from IInputEvent.hpp.
+inline constexpr auto ALT_PRESSED = RIGHT_ALT_PRESSED | LEFT_ALT_PRESSED;
+inline constexpr auto CTRL_PRESSED = RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED;
+
+// ETW tracing is intentionally omitted. TraceLogging's execution-character-set
+// pragmas conflict with Sakura's Shift-JIS execution charset. Keep real calls
+// so DispatchSequenceTrace still evaluates the engine action exactly once.
+struct NoOpParserTracing final {
+	static void TraceStateChange( const wchar_t* ) noexcept {}
+	static void TraceOnAction( const wchar_t* ) noexcept {}
+	static void TraceOnExecute( wchar_t ) noexcept {}
+	static void TraceOnExecuteFromEscape( wchar_t ) noexcept {}
+	static void TraceOnEvent( const wchar_t* ) noexcept {}
+	static void TraceCharInput( wchar_t ) noexcept {}
+	static void DispatchSequenceTrace( bool ) noexcept {}
+	static void ClearSequenceTrace() noexcept {}
+	static void DispatchPrintRunTrace( const std::wstring_view& ) noexcept {}
+};
 }
 
 namespace til {
 class point;
-class size;
 }
 
-constexpr INPUT_RECORD SynthesizeMouseEvent(til::point, std::uint32_t, std::uint32_t, std::uint32_t);
-constexpr INPUT_RECORD SynthesizeWindowBufferSizeEvent(til::size);
 static constexpr til::point _winToVTCoord(til::point) noexcept;
 
 namespace til {
@@ -170,25 +193,9 @@ public:
 
 private:
 	friend class ::Microsoft::Console::VirtualTerminal::TerminalInput;
-	friend constexpr auto ::SynthesizeMouseEvent(point, std::uint32_t, std::uint32_t, std::uint32_t) -> INPUT_RECORD;
 	friend constexpr auto ::_winToVTCoord(point) noexcept -> point;
 	CoordType x{};
 	CoordType y{};
-};
-
-class size {
-public:
-	constexpr size() noexcept = default;
-	constexpr size( const CoordType width, const CoordType height ) noexcept : width(width), height(height) {}
-	constexpr bool operator==( const size& other ) const noexcept
-	{
-		return width == other.width && height == other.height;
-	}
-
-private:
-	friend constexpr auto ::SynthesizeWindowBufferSizeEvent(size) -> INPUT_RECORD;
-	CoordType width{};
-	CoordType height{};
 };
 
 // Only declarations from the upstream utility header instantiate this type in

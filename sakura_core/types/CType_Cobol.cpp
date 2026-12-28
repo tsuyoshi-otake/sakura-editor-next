@@ -8,32 +8,27 @@
 
 #include "StdAfx.h"
 #include "types/CType.h"
-#include "doc/CEditDoc.h"
+#include "util/string_ex.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
 #include "outline/CFuncInfoArr.h"
 #include "view/colors/EColorIndexType.h"
 
 /* COBOL */
-void CType_Cobol::InitTypeConfigImp(STypeConfig* pType)
+void CType_Cobol::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"COBOL" );
-	wcscpy( pType->m_szTypeExts, L"cbl,cpy,pco,cob" );	//Jun. 04, 2001 JEPRO KENCH氏の助言に従い追加
+	defaults.Identify(L"COBOL", L"cbl,cpy,pco,cob");	//Jun. 04, 2001 JEPRO KENCH氏の助言に従い追加
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"*", 6 );			//Jun. 02, 2001 JEPRO 修正
-	pType->m_cLineComment.CopyTo( 1, L"D", 6 );			//Jun. 04, 2001 JEPRO 追加
-	pType->m_nStringType = STRING_LITERAL_PLSQL;							/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
-	wcscpy( pType->m_szIndentChars, L"*" );				/* その他のインデント対象文字 */
-	pType->m_nKeyWordSetIdx[0] = 3;						/* キーワードセット */		//Jul. 10, 2001 JEPRO
-	pType->m_eDefaultOutline = OUTLINE_COBOL;			/* アウトライン解析方法 */
+	defaults.LineComment( 0, L"*", 6 );			//Jun. 02, 2001 JEPRO 修正
+	defaults.LineComment( 1, L"D", 6 );			//Jun. 04, 2001 JEPRO 追加
+	defaults.StringType(STRING_LITERAL_PLSQL);							/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
+	defaults.IndentationCharacters(L"*");				/* その他のインデント対象文字 */
+	defaults.KeywordSet(0, 3);						/* キーワードセット */		//Jul. 10, 2001 JEPRO
+	defaults.OutlineParser(OUTLINE_COBOL);			/* アウトライン解析方法 */
 	// 指定桁縦線	//2005.11.08 Moca
-	pType->m_ColorInfoArr[COLORIDX_VERTLINE].m_bDisp = true;
-	pType->m_nVertLineIdx[0] = CKetaXInt(7);
-	pType->m_nVertLineIdx[1] = CKetaXInt(8);
-	pType->m_nVertLineIdx[2] = CKetaXInt(12);
-	pType->m_nVertLineIdx[3] = CKetaXInt(73);
+	defaults.ShowColor(COLORIDX_VERTLINE, true);
+	defaults.VerticalGuides({ CKetaXInt(7), CKetaXInt(8), CKetaXInt(12), CKetaXInt(73) });
 }
 
 /*! COBOL アウトライン解析 */
@@ -48,14 +43,14 @@ void CDocOutline::MakeTopicList_cobol( CFuncInfoArr* pcFuncInfoArr )
 	const wchar_t*	pszKeyWord;
 	int				nKeyWordLen;
 	BOOL			bDivision;
-	bool			bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool bExtEol = IsExtEolEnabled();
 
 	szDivision[0] = L'\0';
 	szLabel[0] =  L'\0';
 
 	CLogicInt	nLineCount;
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+	for( nLineCount = CLogicInt(0); nLineCount <  GetLineCount(); ++nLineCount ){
+		pLine = GetLine(nLineCount, &nLineLen);
 		if( nullptr == pLine ){
 			break;
 		}
@@ -109,10 +104,7 @@ void CDocOutline::MakeTopicList_cobol( CFuncInfoArr* pcFuncInfoArr )
 
 			CLayoutPoint ptPos;
 			wchar_t	szWork[1024];
-			m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-				CLogicPoint(0, nLineCount),
-				&ptPos
-			);
+			if (!TryLogicToLayout(CLogicPoint(0, nLineCount), &ptPos)) return;
 			auto_sprintf( szWork, L"%ls::%ls", szDivision, szLabel );
 			pcFuncInfoArr->AppendData( nLineCount + CLogicInt(1), ptPos.GetY2() + CLayoutInt(1) , szWork, 0 );
 		}

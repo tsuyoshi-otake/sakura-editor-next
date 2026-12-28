@@ -18,6 +18,8 @@
 */
 #include "StdAfx.h"
 #include "macro/CIfObj.h"
+#include <cwchar>
+#include <stdexcept>
 
 #include "debug/Debug1.h"
 #include "debug/Debug2.h"
@@ -35,7 +37,8 @@ private:
 	using Base = cxx::TComImpl<ITypeInfo>;
 	using Me = CIfObjTypeInfo;
 
-	const CIfObj::CMethodInfoList& m_MethodsRef;
+	// ITypeInfo は IDispatch の解放後も参照される。構築後は配列を移動しない。
+	CIfObj::CMethodInfoList m_Methods;
 	std::wstring m_sName;
 	TYPEATTR m_TypeAttr{};
 
@@ -56,6 +59,7 @@ public:
 #ifdef TEST
 		DEBUG_TRACE( L"GetTypeAttr\n" );
 #endif
+		if (!ppTypeAttr) return E_POINTER;
 		*ppTypeAttr = &m_TypeAttr;
 		return S_OK;
 	}
@@ -134,9 +138,9 @@ public:
 			if( pBstrName ){
 				*pBstrName = SysAllocString( m_sName.c_str() );
 			}
-		}else if( 0 <= memid && memid < (int)m_MethodsRef.size() ){
+		}else if( 0 <= memid && memid < (int)m_Methods.size() ){
 			if( pBstrName ){
-				*pBstrName = SysAllocString( m_MethodsRef[memid].Name );
+				*pBstrName = SysAllocString( m_Methods[memid].Name );
 			}
 		}else{
 			return TYPE_E_ELEMENTNOTFOUND;
@@ -217,11 +221,14 @@ public:
 };
 
 CIfObjTypeInfo::CIfObjTypeInfo(const CIfObj::CMethodInfoList& methods, std::wstring_view sName)
-	: m_MethodsRef(methods)
+	: m_Methods(methods)
 	, m_sName(sName)
 {
+	for (auto& entry : m_Methods) {
+		entry.Desc.lprgelemdescParam = entry.Arguments;
+	}
 	m_TypeAttr.cImplTypes = 0; //親クラスのITypeInfoの数
-	m_TypeAttr.cFuncs = (WORD)m_MethodsRef.size();
+	m_TypeAttr.cFuncs = (WORD)m_Methods.size();
 }
 
 HRESULT STDMETHODCALLTYPE CIfObjTypeInfo::GetFuncDesc( 
@@ -231,7 +238,10 @@ HRESULT STDMETHODCALLTYPE CIfObjTypeInfo::GetFuncDesc(
 #ifdef TEST
 	DEBUG_TRACE( L"GetFuncDesc\n" );
 #endif
-	*ppFuncDesc = const_cast<FUNCDESC __RPC_FAR *>(&(m_MethodsRef[index].Desc));
+	if (!ppFuncDesc) return E_POINTER;
+	*ppFuncDesc = nullptr;
+	if (index >= m_Methods.size()) return TYPE_E_ELEMENTNOTFOUND;
+	*ppFuncDesc = &m_Methods[index].Desc;
 	return S_OK;
 }
 
@@ -244,9 +254,14 @@ HRESULT STDMETHODCALLTYPE CIfObjTypeInfo::GetNames(
 #ifdef TEST
 		DEBUG_TRACE( L"GetNames\n" );
 #endif
+	if (!pcNames) return E_POINTER;
+	*pcNames = 0;
+	if (memid < 0 || static_cast<size_t>(memid) >= m_Methods.size()) return TYPE_E_ELEMENTNOTFOUND;
+	if (!cMaxNames) return S_OK;
+	if (!rgBstrNames) return E_POINTER;
+	*rgBstrNames = SysAllocString(m_Methods[memid].Name);
+	if (!*rgBstrNames) return E_OUTOFMEMORY;
 	*pcNames = 1;
-	if(cMaxNames > 0)
-		*rgBstrNames = SysAllocString(m_MethodsRef[memid].Name);
 	return S_OK;
 }
 
@@ -274,19 +289,26 @@ HRESULT STDMETHODCALLTYPE CIfObj::Invoke(
 				[[maybe_unused]] EXCEPINFO FAR* pexcepinfo,
 				[[maybe_unused]] UINT FAR* puArgErr)
 {
-	if((unsigned)dispidMember < m_Methods.size())
-		return (this->* (m_Methods[dispidMember].Method))( m_Methods[dispidMember].ID, pdispparams, pvarResult, m_Owner->GetData() );
-	else
-		return E_UNEXPECTED;
+	if (static_cast<unsigned>(dispidMember) >= m_Methods.size()) return E_UNEXPECTED;
+	if (!m_Owner) return CO_E_OBJNOTCONNECTED;
+	const auto& method = m_Methods[dispidMember];
+	return (this->*method.Method)(method.ID, pdispparams, pvarResult, m_Owner->View());
 }
 
 HRESULT STDMETHODCALLTYPE CIfObj::GetTypeInfo( 
-				/* [in] */ [[maybe_unused]] UINT iTInfo,
+				/* [in] */ UINT iTInfo,
 				/* [in] */ [[maybe_unused]] LCID lcid,
 				/* [out] */ ITypeInfo __RPC_FAR *__RPC_FAR *ppTInfo)
 {
+	if (!ppTInfo) return E_POINTER;
+	*ppTInfo = nullptr;
+	if (iTInfo != 0) return DISP_E_BADINDEX;
 	if (!m_TypeInfo) {
-		m_TypeInfo = CIfObjTypeInfo::make_instance(m_Methods, m_sName);
+		try {
+			m_TypeInfo = CIfObjTypeInfo::make_instance(m_Methods, m_sName);
+		} catch (const std::bad_alloc&) {
+			return E_OUTOFMEMORY;
+		}
 	}
 		
 	(*ppTInfo) = m_TypeInfo;
@@ -297,6 +319,7 @@ HRESULT STDMETHODCALLTYPE CIfObj::GetTypeInfo(
 HRESULT STDMETHODCALLTYPE CIfObj::GetTypeInfoCount( 
 				/* [out] */ UINT __RPC_FAR *pctinfo)
 {
+	if (!pctinfo) return E_POINTER;
 	*pctinfo = 1;
 	return S_OK;
 }
@@ -335,34 +358,23 @@ HRESULT STDMETHODCALLTYPE CIfObj::GetIDsOfNames(
 }
 
 //型情報にメソッドを追加する
-void CIfObj::AddMethod(
-	const wchar_t*	Name,
-	int				ID,
-	VARTYPE*		ArgumentTypes,
-	int				ArgumentCount,
-	VARTYPE			ResultType,
-	CIfObjMethod	Method
-)
+void CIfObj::AddMethod(const wchar_t* name, int id, std::span<const VARTYPE> argumentTypes,
+	VARTYPE resultType, CIfObjMethod method)
 {
-	/*
-		this->m_TypeInfoが NULLでなければ AddMethod()は反映されない。
-	*/
-	m_Methods.push_back(CMethodInfo());
-	CMethodInfo *Info = &m_Methods[m_Methods.size() - 1];
-	ZeroMemory(Info, sizeof(CMethodInfo));
-	Info->Desc.invkind = INVOKE_FUNC;
-	Info->Desc.cParams = (SHORT)ArgumentCount + 1; //戻り値の分
-	Info->Desc.lprgelemdescParam = Info->Arguments;
-	//	Nov. 10, 2003 FILE Win9Xでは、[lstrcpyW]が無効のため、[wcscpy]に修正
-	assert( wcslen(Name)<int(std::size(Info->Name)) );
-	wcscpy(Info->Name, Name);
-	Info->Method = Method;
-	Info->ID = ID;
-	for(int i = 0; i < ArgumentCount; ++i)
-	{
-		Info->Arguments[i].tdesc.vt = ArgumentTypes[ArgumentCount - i - 1];
-		Info->Arguments[i].paramdesc.wParamFlags = PARAMFLAG_FIN;
+	CMethodInfo entry{ method, id };
+	if (argumentTypes.size() >= std::size(entry.Arguments) || std::wcslen(name) >= std::size(entry.Name)) {
+		throw std::invalid_argument("invalid macro method signature");
 	}
-	Info->Arguments[ArgumentCount].tdesc.vt = ResultType;
-	Info->Arguments[ArgumentCount].paramdesc.wParamFlags = PARAMFLAG_FRETVAL;
+	entry.Desc.invkind = INVOKE_FUNC;
+	entry.Desc.cParams = static_cast<SHORT>(argumentTypes.size() + 1); // 戻り値を含む
+	wcscpy_s(entry.Name, std::size(entry.Name), name);
+	for (size_t i = 0; i < argumentTypes.size(); ++i) {
+		entry.Arguments[i].tdesc.vt = argumentTypes[argumentTypes.size() - i - 1];
+		entry.Arguments[i].paramdesc.wParamFlags = PARAMFLAG_FIN;
+	}
+	entry.Arguments[argumentTypes.size()].tdesc.vt = resultType;
+	entry.Arguments[argumentTypes.size()].paramdesc.wParamFlags = PARAMFLAG_FRETVAL;
+	// 公開済みの型情報は保持者に残し、次回要求時に新しい一覧を作る。
+	m_Methods.push_back(entry);
+	m_TypeInfo = nullptr;
 }

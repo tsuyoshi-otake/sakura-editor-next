@@ -7,6 +7,8 @@
 
 #include "workbench/projects/AgentSessionManagement.h"
 
+#include <span>
+#include <iterator>
 #include <sakura/serialization/JsoncDocument.h>
 
 #include <algorithm>
@@ -51,9 +53,8 @@ bool IsValidList(const std::vector<std::wstring>& list) noexcept
 	if (list.size() > kMaximumAgentSessionMarks) return false;
 	for (std::size_t index = 0; index < list.size(); ++index) {
 		if (!IsValidAgentSessionIdentity(list[index])) return false;
-		for (std::size_t earlier = 0; earlier < index; ++earlier) {
-			if (list[earlier] == list[index]) return false;
-		}
+		const auto prior = std::span(list).first(index);
+		if (std::ranges::find(prior, list[index]) != prior.end()) return false;
 	}
 	return true;
 }
@@ -75,7 +76,8 @@ void AppendList(std::string& out, const std::vector<std::wstring>& list)
 	for (std::size_t index = 0; index < list.size(); ++index) {
 		if (index != 0) out.push_back(',');
 		out.push_back('"');
-		for (const wchar_t character : list[index]) out.push_back(static_cast<char>(character));
+		std::ranges::transform(list[index], std::back_inserter(out),
+			[](wchar_t character) { return static_cast<char>(character); });
 		out.push_back('"');
 	}
 	out.push_back(']');
@@ -190,7 +192,7 @@ std::optional<AgentSessionViewState> DecodeAgentSessionViewState(const std::stri
 	if (payload.empty() || payload.size() > kMaximumViewStatePayloadBytes) return std::nullopt;
 	const auto parsed = platform::serialization::CJsoncDocument::Parse(payload);
 	if (!parsed.Succeeded()) return std::nullopt;
-	const auto* root = std::get_if<JsoncValue::Object>(&parsed.value->Value());
+	const auto* root = std::get_if<JsoncValue::Object>(&parsed.Document()->Value());
 	if (root == nullptr) return std::nullopt;
 	const auto version = root->find(L"version");
 	const auto count = root->find(L"displayCount");

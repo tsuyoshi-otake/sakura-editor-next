@@ -20,49 +20,51 @@ namespace workbench::workspace {
 //! planner has no native-dialog, window, process, or persistence dependency so
 //! the Empty/Folder/Workspace cases remain directly testable.
 class CWorkspaceWindowTransitionPlanner final {
+	using Window = WorkspaceWindowTransitionRequest::Window;
+	using TargetOwner = WorkspaceWindowTransitionRequest::TargetOwner;
+
 public:
 	[[nodiscard]] static WorkspaceFoldersEditRequest BuildWorkspaceDocumentEdit(
 		const config::WorkspaceContextSnapshot& current,
 		platform::uri::Uri target,
 		std::vector<WorkspaceFolderEdit> additionalFolders = {})
 	{
-		WorkspaceFoldersEditRequest request{
-			.source = current.workspaceConfigUri ? *current.workspaceConfigUri : target,
-			.target = std::move(target),
-		};
-		request.folders.reserve(current.folders.size() + additionalFolders.size());
-		for (const auto& folder : current.folders) {
+		std::vector<WorkspaceFolderEdit> folders;
+		folders.reserve(current.Folders().size() + additionalFolders.size());
+		for (const auto& folder : current.Folders()) {
 			// displayName may have been derived by the parser.  The editing service
 			// recovers an explicitly stored `name` from the source document; omitting
 			// it here prevents a derived label from becoming persistent metadata.
-			request.folders.push_back({ folder.uri, std::nullopt });
+			folders.emplace_back(folder.uri, std::nullopt);
 		}
-		for (auto& folder : additionalFolders) {
-			request.folders.push_back(std::move(folder));
-		}
-		return request;
+		for (const auto& folder : additionalFolders) folders.push_back(folder);
+		return {
+			.source = current.WorkspaceConfigUri() ? *current.WorkspaceConfigUri() : target,
+			.target = std::move(target),
+			.folders = std::move(folders),
+		};
 	}
 
 	[[nodiscard]] static constexpr WorkspaceWindowTransitionRequest ManagedReplacement() noexcept
 	{
-		return { .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true };
+		return { Window::ReplaceCurrent, TargetOwner::Transition };
 	}
 
 	[[nodiscard]] static constexpr WorkspaceWindowTransitionRequest SaveAsReplacement() noexcept
 	{
 		// A user-selected target remains available for recovery if successor
 		// launch fails; the previous window remains the active owner.
-		return { .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = false };
+		return { Window::ReplaceCurrent, TargetOwner::Caller };
 	}
 
 	[[nodiscard]] static constexpr WorkspaceWindowTransitionRequest ManagedDuplicate() noexcept
 	{
-		return { .replaceCurrentWindow = false, .deleteStagedTargetOnFailure = true };
+		return { Window::KeepCurrent, TargetOwner::Transition };
 	}
 
 	[[nodiscard]] static constexpr WorkspaceWindowTransitionRequest CloseToEmpty() noexcept
 	{
-		return { .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = false };
+		return { Window::ReplaceCurrent, TargetOwner::Caller };
 	}
 };
 

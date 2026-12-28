@@ -5,6 +5,7 @@
 #pragma once
 
 #include "theme/CThemeService.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/ports/PortForwardingController.h"
 
@@ -16,14 +17,14 @@ class CPortsTool final : public IWorkbenchTool {
 public:
 	explicit CPortsTool(PortForwardingController::Factory factory = StartPortTunnel);
 	~CPortsTool() override;
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
 	bool PreTranslateMessage(MSG& message) override;
 	void Close() override;
 	void SetPalette(const theme::ThemePalette& palette);
-	[[nodiscard]] HWND GetHwnd() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept;
 	[[nodiscard]] bool SetConnection(PortConnection connection);
 	void Disconnect();
 	[[nodiscard]] bool IsConnected() const noexcept;

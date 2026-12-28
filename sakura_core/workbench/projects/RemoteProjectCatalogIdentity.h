@@ -8,23 +8,61 @@
 #pragma once
 
 #include "remote/identity/RemoteIdentity.h"
+#include <sakura/uri/UriIdentity.h>
 
 #include <limits>
+#include <optional>
+#include <string>
+#include <utility>
 #include <variant>
 
 namespace workbench::project_catalog {
+
+//! A catalog and its MRU both store this navigation value. Their kind types
+//! stay distinct and neither service can edit the URI, label or remote proof
+//! inside another owner's snapshot. Local entries have no remote proof.
+template<class TKind>
+class SavedWorkspaceEntry final {
+public:
+	SavedWorkspaceEntry(TKind kind, platform::uri::Uri uri, std::optional<std::wstring> label = {},
+		std::optional<remote::RemoteProjectIdentity> binding = {})
+		: m_kind(kind), m_uri(std::move(uri)), m_label(std::move(label)), m_remoteIdentity(std::move(binding)) {}
+
+	[[nodiscard]] TKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] const platform::uri::Uri& Uri() const noexcept { return m_uri; }
+	[[nodiscard]] const std::optional<std::wstring>& Label() const noexcept { return m_label; }
+	[[nodiscard]] const std::optional<remote::RemoteProjectIdentity>& RemoteIdentity() const noexcept { return m_remoteIdentity; }
+
+	//! Consume an input only after the service has validated its canonical path.
+	[[nodiscard]] SavedWorkspaceEntry WithCanonicalUri(platform::uri::Uri uri) &&
+	{
+		return { m_kind, std::move(uri), std::move(m_label), std::move(m_remoteIdentity) };
+	}
+
+	//! A successful reopen with no new label retains the existing display name.
+	[[nodiscard]] SavedWorkspaceEntry WithFallbackLabel(const std::optional<std::wstring>& fallback) const
+	{
+		return { m_kind, m_uri, m_label ? m_label : fallback, m_remoteIdentity };
+	}
+
+private:
+	TKind m_kind;
+	platform::uri::Uri m_uri;
+	std::optional<std::wstring> m_label;
+	std::optional<remote::RemoteProjectIdentity> m_remoteIdentity;
+};
 
 //! Different users may share an authority. A replacement machine, UID or
 //! folder for the same user requires explicit removal of the old binding.
 template<class Entry>
 bool SameAccount(const Entry& left, const Entry& right)
 {
-	if (left.remoteIdentity || right.remoteIdentity) {
-		return left.remoteIdentity && right.remoteIdentity
-			&& left.remoteIdentity->uri == right.remoteIdentity->uri
-			&& left.remoteIdentity->user == right.remoteIdentity->user;
+	if (left.RemoteIdentity() || right.RemoteIdentity()) {
+		return left.RemoteIdentity() && right.RemoteIdentity()
+			&& left.RemoteIdentity()->uri == right.RemoteIdentity()->uri
+			&& left.RemoteIdentity()->user == right.RemoteIdentity()->user;
 	}
-	return platform::uri::UriIdentityService::IsEqual(left.uri, right.uri);
+	return platform::uri::UriIdentityService::IsEqual(left.Uri(), right.Uri());
 }
 
 inline bool ValidBinding(const platform::uri::Uri& uri,

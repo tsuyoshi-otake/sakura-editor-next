@@ -7,8 +7,11 @@
 */
 #include "StdAfx.h"
 #include "env/CReadManager.h"
+#include "doc/CDocFile.h"
 #include "CEditApp.h"	// CAppExitException
 #include "window/CEditWnd.h"
+#include "env/DLLSHAREDATA.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "charset/CCodeMediator.h"
 #include "io/CFileLoad.h"
 #include "util/window.h"
@@ -18,6 +21,7 @@
 #include <algorithm>
 #include <exception>
 #include <future>
+#include <utility>
 
 namespace {
 
@@ -82,6 +86,46 @@ private:
 
 }
 
+EConvertResult CReadManager::PartitionBatch::Run(
+	std::span<const int> ranges, const Launcher& launch, const MainReader& main)
+{
+	m_started = 0;
+	m_collected = 0;
+	if (ranges.empty()) return RESULT_COMPLETE;
+
+	// The futures are also destroyed before the flag if setup itself fails.
+	std::atomic<bool> canceled = false;
+	std::vector<std::future<EConvertResult>> workers;
+	workers.reserve(ranges.size() - 1);
+	std::exception_ptr failure;
+	const auto onFailure = [&]() noexcept {
+		canceled.store(true);
+		if (!failure) failure = std::current_exception();
+	};
+	EConvertResult result = RESULT_COMPLETE;
+	const auto collect = [&](EConvertResult status) {
+		if (status == RESULT_FAILURE) canceled.store(true);
+		if (status != RESULT_COMPLETE) result = status;
+	};
+
+	// A partial launch failure skips the main partition, but not collection.
+	platform::foundation::CallbackBoundary::Invoke([&] {
+		for (const int range : ranges.first(ranges.size() - 1)) {
+			auto worker = launch(range, canceled);
+			if (!worker.valid()) throw std::future_error(std::future_errc::no_state);
+			workers.push_back(std::move(worker));
+			++m_started;
+		}
+		collect(main(ranges.back(), canceled));
+	}, onFailure);
+	for (auto& worker : workers) {
+		platform::foundation::CallbackBoundary::Invoke([&] { collect(worker.get()); }, onFailure);
+		++m_collected;
+	}
+	if (failure) std::rethrow_exception(failure);
+	return canceled.load() ? RESULT_FAILURE : result;
+}
+
 int CReadManager::SelectReadThreadCount(
 	std::size_t fileSize, unsigned int hardwareConcurrency) noexcept
 {
@@ -100,63 +144,69 @@ int CReadManager::SelectReadThreadCount(
 	ファイルを読み込んで格納する（分割読み込みテスト版）
 	@version	2.0
 	@note	Windows用にコーディングしてある
-	@retval	TRUE	正常読み込み
-	@retval	FALSE	エラー(またはユーザーによるキャンセル?)
+	@retval	RESULT_COMPLETE	正常読み込み
+	@retval	RESULT_LOSESOME	一部文字の変換に失敗
+	@retval	RESULT_FAILURE	読み込み失敗またはキャンセル
 	@date	2002/08/30 Moca 旧ReadFileを元に作成 ファイルアクセスに関する部分をCFileLoadで行う
 	@date	2003/07/26 ryoji BOMの状態の取得を追加
 */
 EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
-	CDocLineMgr*		pcDocLineMgr,	//!< [out]
-	const SLoadInfo&	sLoadInfo,		//!< [in]
-	SFileInfo*			pFileInfo		//!< [out]
-)
+	const CEditWnd& owner, CDocLineMgr& lines, const SLoadInfo& load, CDocFile& file)
+{
+	PartitionBatch batch;
+	const auto record = [&](EConvertResult result) noexcept {
+		CStartupTrace::SetStartupReadWorkerLifecycle(batch.Started(), batch.Collected());
+		CStartupTrace::SetStartupReadResult(
+			static_cast<std::int64_t>(lines.GetLineCount()), static_cast<std::int64_t>(result));
+	};
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		const auto result = ReadDocument(owner, lines, load, file, batch);
+		record(result);
+		return result;
+	}, [&]() -> EConvertResult {
+		// A failure during worker setup, joining or the final append must not
+		// leave a partly published document or fabricate collection counts.
+		const auto failure = std::current_exception();
+		lines.DeleteAllLine();
+		record(RESULT_FAILURE);
+		std::rethrow_exception(failure);
+	});
+}
+
+EConvertResult CReadManager::ReadDocument(const CEditWnd& owner, CDocLineMgr& lines,
+	const SLoadInfo& sLoadInfo, CDocFile& file, PartitionBatch& batch)
 {
 	LPCWSTR pszPath = sLoadInfo.cFilePath.c_str();
-	std::int64_t readWorkersStarted = 0;
-	std::int64_t readWorkersCollected = 0;
-	const auto recordReadResult = [&](EConvertResult result) noexcept {
-		CStartupTrace::SetStartupReadWorkerLifecycle(readWorkersStarted, readWorkersCollected);
-		CStartupTrace::SetStartupReadResult(
-			static_cast<std::int64_t>(pcDocLineMgr->GetLineCount()),
-			static_cast<std::int64_t>(result));
-	};
 
 	// 文字コード種別
 	const STypeConfigMini* type = nullptr;
 	if( !CDocTypeManager().GetTypeConfigMini( sLoadInfo.nType, &type ) ){
-		recordReadResult(RESULT_FAILURE);
 		return RESULT_FAILURE;
 	}
 	ECodeType	eCharCode = sLoadInfo.eCharCode;
 	if (CODE_AUTODETECT == eCharCode) {
-		CCodeMediator cmediator( type->m_encoding );
+		CCodeMediator cmediator( type->Encoding() );
 		eCharCode = cmediator.CheckKanjiCodeOfFile( pszPath );
 	}
 	if (!IsValidCodeOrCPType( eCharCode )) {
-		eCharCode = type->m_encoding.m_eDefaultCodetype;	// 2011.01.24 ryoji デフォルト文字コード
+		eCharCode = type->Encoding().DefaultCode();	// 2011.01.24 ryoji デフォルト文字コード
 	}
-	bool	bBom;
-	if (eCharCode == type->m_encoding.m_eDefaultCodetype) {
-		bBom = type->m_encoding.m_bDefaultBom;	// 2011.01.24 ryoji デフォルトBOM
-	}
-	else{
-		bBom = CCodeTypeName( eCharCode ).IsBomDefOn();
-	}
-	pFileInfo->SetCodeSet( eCharCode, bBom );
+	// FileOpen replaces the type default with the marker detected on disk.
+	bool bBom = type->Encoding().BomFor(eCharCode);
+	file.SetCodeSet(eCharCode, bBom);
 
 	/* 既存データのクリア */
-	pcDocLineMgr->DeleteAllLine();
+	lines.DeleteAllLine();
 
 	/* 処理中のユーザー操作を可能にする */
 	if( !::BlockingHook( nullptr ) ){
-		recordReadResult(RESULT_FAILURE);
 		return RESULT_FAILURE; //######INTERRUPT
 	}
 
 	EConvertResult eRet = RESULT_COMPLETE;
 
 	try{
-		CFileLoad cfl( type->m_encoding );
+		CFileLoad cfl( type->Encoding() );
 
 		bool bBigFile;
 #ifdef _WIN64
@@ -167,13 +217,13 @@ EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
 		// ファイルを開く
 		// ファイルを閉じるにはFileCloseメンバ又はデストラクタのどちらかで処理できます
 		//	Jul. 28, 2003 ryoji BOMパラメータ追加
-		cfl.FileOpen( pszPath, bBigFile, eCharCode, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode(), &bBom );
-		pFileInfo->SetBomExist( bBom );
+		cfl.FileOpen( pszPath, bBigFile, eCharCode, owner.GetShareData()->CommonSettings().m_sFile.GetAutoMIMEdecode(), &bBom );
+		file.SetLoadedBom( bBom );
 
 		/* ファイル時刻の取得 */
 		FILETIME	FileTime;
 		if( cfl.GetFileTime( nullptr, nullptr, &FileTime ) ){
-			pFileInfo->SetFileTime( FileTime );
+			file.SetFileTime( FileTime );
 		}
 
 		// File size constrains parallelism before allocating per-partition state.
@@ -183,9 +233,7 @@ EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
 
 		std::vector<CFileLoad> vecThreadFileLoads( nThreadCount );
 		std::vector<CDocLineMgr> vecThreadDocLineMgrs( nThreadCount );
-		std::vector<std::future<EConvertResult>> vecWorkerFutures;
 		std::vector<int> activePartitions;
-		std::atomic<bool> bCanceled = false;
 
 		size_t nOffsetBegin = cfl.GetNextLineOffset( (size_t)cfl.GetFileSize() );
 		for( int i = nThreadCount - 1; 0 <= i; i-- ){
@@ -198,87 +246,45 @@ EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
 			}
 
 			vecThreadFileLoads[i].Prepare( cfl, nOffsetBegin, nOffsetEnd );
-			vecThreadDocLineMgrs[i].SetMemoryResource(pcDocLineMgr->GetMemoryResource());
+			vecThreadDocLineMgrs[i].SetMemoryResource(lines.GetMemoryResource());
 			activePartitions.push_back(i);
 		}
 
 		// The lowest non-empty range remains on the calling thread. Every other
 		// partition is a real line-aligned range and may run concurrently.
-		const int mainPartition = activePartitions.empty() ? -1 : activePartitions.back();
 		const auto launchedWorkers = activePartitions.empty() ? 0 : activePartitions.size() - 1;
 		CStartupTrace::SetStartupReadDecision(
 			static_cast<std::int64_t>(cfl.GetFileSize()),
 			static_cast<std::int64_t>(activePartitions.size()),
 			static_cast<std::int64_t>(launchedWorkers));
-		vecWorkerFutures.reserve(launchedWorkers);
-		for (const int partition : activePartitions) {
-			if (partition == mainPartition) continue;
-			vecWorkerFutures.push_back(std::async(
-				std::launch::async,
-				&CReadManager::ReadLines,
-				this,
-				false,
-				std::ref(vecThreadFileLoads[partition]),
-				std::ref(vecThreadDocLineMgrs[partition]),
-				std::ref(bCanceled)));
-			++readWorkersStarted;
-		}
+		eRet = batch.Run(activePartitions,
+			[&](int range, std::atomic<bool>& canceled) {
+				return std::async(std::launch::async, &CReadManager::ReadLines, this, false,
+					std::ref(vecThreadFileLoads[range]), std::ref(vecThreadDocLineMgrs[range]), std::ref(canceled));
+			},
+			[&](int range, std::atomic<bool>& canceled) {
+				return ReadLines(true, vecThreadFileLoads[range], vecThreadDocLineMgrs[range], canceled);
+			});
+		if (eRet == RESULT_FAILURE) throw CAppExitException();
 
-		std::exception_ptr readException;
-		if (mainPartition >= 0) {
-			try {
-				eRet = ReadLines(true, vecThreadFileLoads[mainPartition], vecThreadDocLineMgrs[mainPartition], bCanceled);
-			}
-			catch (...) {
-				bCanceled.store(true);
-				readException = std::current_exception();
-			}
-		}
-
-		// Always observe every worker, even after a peer fails, before propagating
-		// an exception or cancellation. Partial partition output is never appended.
-		for( auto&& future : vecWorkerFutures ){
-			try {
-				EConvertResult eRetSub = future.get();
-				if( eRetSub != RESULT_COMPLETE ){
-					eRet = eRetSub;
-					if (eRetSub == RESULT_FAILURE) bCanceled.store(true);
-				}
-			}
-			catch (...) {
-				bCanceled.store(true);
-				if (!readException) readException = std::current_exception();
-			}
-			++readWorkersCollected;
-		}
-		CStartupTrace::SetStartupReadWorkerLifecycle(readWorkersStarted, readWorkersCollected);
-		if (readException) std::rethrow_exception(readException);
-
-		if( bCanceled.load() ){
-			// 中断
-			throw CAppExitException();
-		}
-
-		// 各スレッドの処理結果をpcDocLineMgrに集約
+		// 各スレッドの処理結果を読み込み順に集約
 		for( int i = 0; i < nThreadCount; i++ ){
-			pcDocLineMgr->AppendAsMove( vecThreadDocLineMgrs[i] );
+			lines.AppendAsMove( vecThreadDocLineMgrs[i] );
 		}
 
 		cfl.FileClose();
 	}
 	catch(const CAppExitException&){
 		//WM_QUITが発生した
-		pcDocLineMgr->DeleteAllLine();
-		recordReadResult(RESULT_FAILURE);
+		lines.DeleteAllLine();
 		return RESULT_FAILURE;
 	}
 	catch( const CError_FileOpen& ex ){
 		eRet = RESULT_FAILURE;
-		recordReadResult(eRet);
 		if (ex.Reason() == CError_FileOpen::TOO_BIG) {
 			// ファイルサイズが大きすぎる (32bit 版の場合は 2GB あたりが上限)
 			ErrorMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				owner.GetHwnd(),
 				LS(STR_ERR_DLGDOCLM_TOOBIG),
 				pszPath
 			);
@@ -286,7 +292,7 @@ EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
 		else if( !fexist( pszPath )){
 			// ファイルがない
 			ErrorMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				owner.GetHwnd(),
 				LS(STR_ERR_DLGDOCLM1),	//Mar. 24, 2001 jepro 若干修正
 				pszPath
 			);
@@ -294,14 +300,14 @@ EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
 		else if( -1 == _waccess( pszPath, 4 )){
 			// 読み込みアクセス権がない
 			ErrorMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				owner.GetHwnd(),
 				LS(STR_ERR_DLGDOCLM2),
 				pszPath
 			 );
 		}
 		else{
 			ErrorMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				owner.GetHwnd(),
 				LS(STR_ERR_DLGDOCLM3),
 				pszPath
 			 );
@@ -310,35 +316,21 @@ EConvertResult CReadManager::ReadFile_To_CDocLineMgr(
 	catch( const CError_FileRead& ){
 		eRet = RESULT_FAILURE;
 		ErrorMessage(
-			CEditWnd::getInstance()->GetHwnd(),
+			owner.GetHwnd(),
 			LS(STR_ERR_DLGDOCLM4),
 			pszPath
 		 );
 		/* 既存データのクリア */
-		pcDocLineMgr->DeleteAllLine();
-		recordReadResult(eRet);
+		lines.DeleteAllLine();
 	}
-	catch (...) {
-		// No worker-local line manager is ever published before every worker has
-		// completed. Keep the externally visible document empty on any remaining
-		// failure as well.
-		pcDocLineMgr->DeleteAllLine();
-		readWorkersCollected = readWorkersStarted;
-		recordReadResult(RESULT_FAILURE);
-		throw;
-	} // 例外処理終わり
 
 	NotifyProgress(0);
 	/* 処理中のユーザー操作を可能にする */
 	if( !::BlockingHook( nullptr ) ){
-		pcDocLineMgr->DeleteAllLine();
-		recordReadResult(RESULT_FAILURE);
+		lines.DeleteAllLine();
 		return RESULT_FAILURE; //####INTERRUPT
 	}
 
-	/* 行変更状態をすべてリセット */
-//	CModifyVisitor().ResetAllModifyFlag(pcDocLineMgr, 0);
-	recordReadResult(eRet);
 	return eRet;
 }
 
@@ -359,7 +351,6 @@ EConvertResult CReadManager::ReadLines(
 {
 	CEol			cEol;
 	CNativeW		cUnicodeBuffer;
-	EConvertResult	eRead;
 	constexpr DWORD timeInterval = 33;
 	auto			nextTime = GetTickCount64() + timeInterval;
 	EConvertResult	eRet = RESULT_COMPLETE;
@@ -370,7 +361,7 @@ EConvertResult CReadManager::ReadLines(
 		if (startupMetrics.IsEnabled()) {
 			::QueryPerformanceCounter(&decodeStart);
 		}
-		eRead = cFileLoad.ReadLine(&cUnicodeBuffer, &cEol);
+		const EConvertResult eRead = cFileLoad.ReadLine(&cUnicodeBuffer, &cEol);
 		if (startupMetrics.IsEnabled()) {
 			LARGE_INTEGER decodeEnd{};
 			::QueryPerformanceCounter(&decodeEnd);

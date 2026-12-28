@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "agent/CGrepAgent.h"
 #include "grep/CGrepEnumKeys.h"
 #include "grep/CGrepEnumFilterFiles.h"
@@ -12,8 +13,9 @@
 #include "agent/CSearchAgent.h"
 #include "dlg/CDlgCancel.h"
 #include "_main/CAppMode.h"
-#include "_main/CMutex.h"
-#include "env/CShareData.h"
+#include "env/SharedDataWin32Adapter.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include <optional>
 #include "env/CSakuraEnvironment.h"
 #include "cmd/COpeBlk.h"
 #include "window/CEditWnd.h"
@@ -44,15 +46,15 @@
 inline CNativeW EscapeStringLiteral( const STypeConfig& type, const CNativeW& cmemString )
 {
 	CNativeW cmemWork2( cmemString );
-	if( FALSE == type.m_ColorInfoArr[COLORIDX_WSTRING].m_bDisp ){
+	if( FALSE == type.Syntax().Colors()[COLORIDX_WSTRING].Visible() ){
 		// 2011.11.28 色指定が無効ならエスケープしない
 	}else
-	if( type.m_nStringType == STRING_LITERAL_CPP || type.m_nStringType == STRING_LITERAL_CSHARP
-		|| type.m_nStringType == STRING_LITERAL_PYTHON ){	/* 文字列区切り記号エスケープ方法 */
+	if( type.Syntax().StringType() == STRING_LITERAL_CPP || type.Syntax().StringType() == STRING_LITERAL_CSHARP
+		|| type.Syntax().StringType() == STRING_LITERAL_PYTHON ){	/* 文字列区切り記号エスケープ方法 */
 		cmemWork2.Replace( L"\\", L"\\\\" );
 		cmemWork2.Replace( L"\'", L"\\\'" );
 		cmemWork2.Replace( L"\"", L"\\\"" );
-	}else if( type.m_nStringType == STRING_LITERAL_PLSQL ){
+	}else if( type.Syntax().StringType() == STRING_LITERAL_PLSQL ){
 		cmemWork2.Replace( L"\'", L"\'\'" );
 		cmemWork2.Replace( L"\"", L"\"\"" );
 	}
@@ -87,13 +89,114 @@ std::wstring FormatPathList( const ContainerType& containter )
 	return strPatterns;
 }
 
+struct SGrepOption final {
+
+	// The path printed on each row depends on which parent headings are shown.
+	struct PathHeadings final {
+		constexpr PathHeadings(bool base, bool folder) noexcept
+			: showBase(base), showFolder(folder) {}
+
+		const bool showBase;		//!< ベースフォルダー表示
+		const bool showFolder;		//!< フォルダー毎に表示
+
+		[[nodiscard]] constexpr bool UsesRelativeFilePath() const noexcept
+		{
+			return showBase || showFolder;
+		}
+		[[nodiscard]] constexpr bool UsesRelativeFolderPath() const noexcept
+		{
+			return showBase && showFolder;
+		}
+	};
+
+	const bool		bGrepReplace = false;			//!< Grep置換
+	const bool		bGrepSubFolder = false;			//!< サブフォルダーからも検索する
+	const bool		bGrepStdout = false;			//!< 標準出力モード
+	const bool		bGrepHeader = false;			//!< ヘッダー・フッター表示
+	const ECodeType	nGrepCharSet = CODE_AUTODETECT;			//!< 文字コードセット選択
+	const int			nGrepOutputLineType = 0;	//!< 0:ヒット部分を出力, 1: ヒット行を出力, 2: 否ヒット行を出力
+	const int			nGrepOutputStyle = 1;		//!< 出力形式 1: Normal, 2: WZ風(ファイル単位) 3: 結果のみ
+	const bool		bGrepOutputFileOnly = false;	//!< ファイル毎最初のみ検索
+	const PathHeadings headings;
+	const bool		bGrepPaste = false;				//!< Grep置換：クリップボードから貼り付ける
+	const bool		bGrepBackup = false;			//!< Grep置換：バックアップ
+	const bool extendedEol = false;
+	const bool autoMimeDecode = false;
+
+};
+
+namespace {
+[[nodiscard]] bool ContinueGrepAfterDispatch(const CDlgCancel& dialog)
+{
+	// 処理中のユーザー操作を可能にする。メッセージ配送中に中断ボタンが
+	// 押されることがあるため、配送のたびに最新の状態を確認する。
+	return ::BlockingHook(dialog.GetHwnd()) && !dialog.IsCanceled();
+}
+
+class GrepRun final {
+public:
+	GrepRun(bool& running, CEditView& view)
+		: m_running(running), m_view(view), m_previousUndoRedo(view.m_bDoing_UndoRedo)
+	{
+		m_view.GetDocument()->m_cDocEditor.EnsureOperation().AddRef();
+		m_running = true;
+		m_view.m_bDoing_UndoRedo = true;
+	}
+	GrepRun(const GrepRun&) = delete;
+	GrepRun& operator=(const GrepRun&) = delete;
+	~GrepRun() noexcept
+	{
+		if (!m_active) return;
+		// While unwinding, preserve the original failure even if repainting fails.
+		using platform::foundation::CallbackBoundary;
+		(void)CallbackBoundary::Try([this] { FinishUndo(); });
+		(void)CallbackBoundary::Try([this] { RestoreView(); });
+	}
+
+	void StartDrawing(bool live)
+	{
+		m_previousDraw = m_view.SetDrawSwitch(live);
+	}
+
+	void Finish(bool completed)
+	{
+		FinishUndo();
+		if (completed) m_view.GetDocument()->m_cDocEditor.SetModified(false, false);
+		RestoreView();
+	}
+
+private:
+	void FinishUndo()
+	{
+		if (!m_undoPending) return;
+		m_undoPending = false;
+		m_view.SetUndoBuffer();
+	}
+
+	void RestoreView()
+	{
+		m_active = false;
+		m_view.m_bDoing_UndoRedo = m_previousUndoRedo;
+		m_running = false;
+		if (m_previousDraw) m_view.Frame().SetDrawSwitchOfAllViews(*m_previousDraw);
+	}
+
+	bool& m_running;
+	CEditView& m_view;
+	const bool m_previousUndoRedo;
+	std::optional<bool> m_previousDraw;
+	bool m_undoPending = true;
+	bool m_active = true;
+};
+} // namespace
+
 class CFileLoadOrWnd{
 	CFileLoad m_cfl;
-	HWND m_hWnd;
+	cxx::WindowMessage::Handle m_hWnd;
 	int m_nLineCurrent;
 	int m_nLineNum;
 public:
-	CFileLoadOrWnd(const SEncodingConfig& encode, HWND hWnd)
+	CFileLoadOrWnd(const SEncodingConfig& encode, cxx::WindowMessage::Handle hWnd)
 		: m_cfl(encode)
 		, m_hWnd(hWnd)
 		, m_nLineCurrent(0)
@@ -111,41 +214,18 @@ public:
 			}
 			m_nLineCurrent = 0;
 			m_nLineNum = (int)dwMsgResult;
-			::SendMessageAny(m_hWnd, MYWM_GETFILEINFO, 0, 0);
-			const EditInfo* editInfo = &GetDllShareData().m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-			return editInfo->m_nCharCode;
+			return legacy::shareddata::win32::ReadWindowEditInfo(m_hWnd).Encoding();
 		}
 		return m_cfl.FileOpen(pszFile, bBigFile, charCode, nFlag);
 	}
 	EConvertResult ReadLine(CNativeW* buffer, CEol* pcEol){
 		if( m_hWnd ){
-			const int max_size = (int)GetDllShareData().m_sWorkBuffer.GetWorkBufferCount<const WCHAR>();
-			const WCHAR* pLineData = GetDllShareData().m_sWorkBuffer.GetWorkBuffer<const WCHAR>();
-			buffer->SetStringHoldBuffer(L"", 0);
-			if( m_nLineNum <= m_nLineCurrent ){
+			if (m_nLineNum <= m_nLineCurrent) {
+				buffer->SetStringHoldBuffer(L"", 0);
 				return RESULT_FAILURE;
 			}
-			int nLineOffset = 0;
-			int nLineLen = 0; //初回用仮値
-			do{
-				// m_sWorkBuffer#m_Workの排他制御。外部コマンド出力/TraceOut/Diffが対象
-				LockGuard<CMutex> guard( CShareData::GetMutexShareWork() );
-				{
-					nLineLen = (int)::SendMessageAny(m_hWnd, MYWM_GETLINEDATA, m_nLineCurrent, nLineOffset);
-					if( nLineLen == 0 ){ return RESULT_FAILURE; } // EOF => 正常終了
-					if( nLineLen < 0 ){ return RESULT_FAILURE; } // 何かエラー
-					buffer->AllocStringBuffer(max_size);
-					buffer->AppendString(pLineData, t_min(nLineLen, max_size));
-				}
-				nLineOffset += max_size;
-			}while(max_size < nLineLen);
-			if( 0 < nLineLen ){
-				if( 1 < nLineLen && (*buffer)[nLineLen - 2] == WCODE::CR &&
-						(*buffer)[nLineLen - 1] == WCODE::LF){
-					pcEol->SetType(EEolType::cr_and_lf);
-				}else{
-					pcEol->SetTypeByString(buffer->GetStringPtr() + nLineLen - 1, 1);
-				}
+			if (!legacy::shareddata::win32::ReadWindowLine(m_hWnd, m_nLineCurrent, *buffer, *pcEol)) {
+				return RESULT_FAILURE;
 			}
 			m_nLineCurrent++;
 			return RESULT_COMPLETE;
@@ -182,11 +262,13 @@ ECallbackResult CGrepAgent::OnBeforeClose()
 	//GREP処理中は終了できない
 	if( m_bGrepRunning ){
 		// アクティブにする
-		ActivateFrameWindow( CEditWnd::getInstance()->GetHwnd() );	//@@@ 2003.06.25 MIK
-		TopInfoMessage(
-			CEditWnd::getInstance()->GetHwnd(),
-			LS(STR_GREP_RUNNINNG)
-		);
+		const auto* const document = GetListeningDoc();
+		if (const auto* const frame = document ? document->FindEditorWindow() : nullptr) {
+			ActivateFrameWindow(frame->GetHwnd());
+			if (const auto* const current = document->FindEditorWindow()) {
+				TopInfoMessage(current->GetHwnd(), LS(STR_GREP_RUNNINNG));
+			}
+		}
 		return CALLBACK_INTERRUPT;
 	}
 	return CALLBACK_CONTINUE;
@@ -195,8 +277,8 @@ ECallbackResult CGrepAgent::OnBeforeClose()
 void CGrepAgent::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 {
 	// 名前を付けて保存から再ロードが除去された分の不足処理を追加（ANSI版との差異）	// 2009.08.12 ryoji
-	m_bGrepMode = false;	// grepウィンドウは通常ウィンドウ化
-	CAppMode::getInstance()->m_szGrepKey[0] = L'\0';
+	ResetGrepMode();	// grepウィンドウは通常ウィンドウ化
+	CAppMode::getInstance()->SetGrepKey(L"");
 }
 
 /*!
@@ -259,12 +341,12 @@ void CGrepAgent::AddTail( CEditView* pcEditView, const CNativeW& cmem, bool bAdd
 	}else{
 		pcEditView->GetCommander().Command_ADDTAIL( cmem.GetStringPtr(), cmem.GetStringLength() );
 		pcEditView->GetCommander().Command_GOFILEEND( FALSE );
-		if( !CEditWnd::getInstance()->UpdateTextWrap() )	// 折り返し方法関連の更新	// 2008.06.10 ryoji
-			CEditWnd::getInstance()->RedrawAllViews( pcEditView );	//	他のペインの表示を更新
+		if( !pcEditView->Frame().UpdateTextWrap() )	// 折り返し方法関連の更新	// 2008.06.10 ryoji
+			pcEditView->Frame().RedrawAllViews( pcEditView );	//	他のペインの表示を更新
 	}
 }
 
-int GetHwndTitle(HWND& hWndTarget, CNativeW* pmemTitle, WCHAR* pszWindowName, WCHAR* pszWindowPath, const WCHAR* pszFile)
+static int GetHwndTitle(cxx::WindowMessage::Handle& hWndTarget, CNativeW* pmemTitle, WCHAR* pszWindowName, WCHAR* pszWindowPath, const WCHAR* pszFile)
 {
 	hWndTarget = nullptr;	//out引数をクリアする
 
@@ -273,39 +355,41 @@ int GetHwndTitle(HWND& hWndTarget, CNativeW* pmemTitle, WCHAR* pszWindowName, WC
 	if( 0 != wcsncmp(pszFile, szTargetPrefix, cchTargetPrefix) ){
 		return 0; // ハンドルGrepではない
 	}
-	if( 0 >= ::swscanf_s(pszFile + cchTargetPrefix, L"%zx", (size_t*)&hWndTarget) || !IsSakuraMainWindow(hWndTarget) ){
+	std::size_t address = 0;
+	if (1 != ::swscanf_s(pszFile + cchTargetPrefix, L"%zx", &address)) return -1;
+	hWndTarget = cxx::WindowMessage::Sender(address);
+	if( !IsSakuraMainWindow(hWndTarget) ){
 		return -1; // ハンドルを読み取れなかった、または、対象ウインドウハンドルが存在しない
 	}
 	if( pmemTitle ){
 		const wchar_t* p = L"Window:[";
 		pmemTitle->SetStringHoldBuffer(p, 8);
 	}
-	::SendMessageAny(hWndTarget, MYWM_GETFILEINFO, 0, 0);
-	EditInfo* editInfo = &(GetDllShareData().m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO);
-	if( '\0' == editInfo->m_szPath[0] ){
+	auto editInfo = legacy::shareddata::win32::ReadWindowEditInfo(hWndTarget);
+	if( '\0' == editInfo.Path()[0] ){
 		// Grepかアウトプットか無題
 		WCHAR szTitle[_MAX_PATH];
 		WCHAR szGrep[100];
-		editInfo->m_bIsModified = false;
+		editInfo.SetModified(false);
 		const EditNode* node = CAppNodeManager::getInstance()->GetEditNode(hWndTarget);
 		WCHAR* pszTagName = szTitle;
-		if( editInfo->m_bIsGrep ){
+		if( editInfo.IsGrep() ){
 			// Grepは検索キーとタグがぶつかることがあるので単に(Grep)と表示
 			pszTagName = szGrep;
 			wcsncpy_s(pszTagName, std::size(szGrep), L"(Grep)", _TRUNCATE);
 		}
-		CFileNameManager::getInstance()->GetMenuFullLabel_WinListNoEscape(szTitle, int(std::size(szTitle)), editInfo, node->m_nId, -1, nullptr );
+		CFileNameManager::getInstance()->GetMenuFullLabel_WinListNoEscape(szTitle, int(std::size(szTitle)), &editInfo, EditNode::GetSafeId(node), -1, nullptr );
 #ifdef _WIN64
-		auto_sprintf(pszWindowName, L":HWND:[%016I64x]%s", hWndTarget, pszTagName);
+		auto_sprintf(pszWindowName, L":HWND:[%016I64x]%s", address, pszTagName);
 #else
-		auto_sprintf(pszWindowName, L":HWND:[%08x]%s", hWndTarget, pszTagName);
+		auto_sprintf(pszWindowName, L":HWND:[%08x]%s", address, pszTagName);
 #endif
 		if( pmemTitle ){
 			pmemTitle->AppendString(szTitle);
 		}
 		pszWindowPath[0] = L'\0';
 	}else{
-		SplitPath_FolderAndFile(editInfo->m_szPath, pszWindowPath, pszWindowName);
+		SplitPath_FolderAndFile(editInfo.Path(), pszWindowPath, pszWindowName);
 		if( pmemTitle ){
 			pmemTitle->AppendString(pszWindowName);
 		}
@@ -338,7 +422,7 @@ DWORD CGrepAgent::DoGrep(
 	BOOL					bGrepSubFolder,
 	bool					bGrepStdout,
 	bool					bGrepHeader,
-	const SSearchOption&	sSearchOption,
+	const SSearchOption&	searchOptions,
 	ECodeType				nGrepCharSet,	// 2002/09/21 Moca 文字コードセット選択
 	int						nGrepOutputLineType,
 	int						nGrepOutputStyle,
@@ -357,17 +441,40 @@ DWORD CGrepAgent::DoGrep(
 		return 0xffffffff;
 	}
 
-	this->m_bGrepRunning = true;
+	GrepRun run(m_bGrepRunning, *pcViewDst);
+
+	// Dialogs can pump messages. Keep all parsing and formatting decisions for
+	// this invocation tied to the destination view, even if settings change.
+	const auto& settings = pcViewDst->ViewSettings();
+	const SGrepOption sGrepOption{
+		.bGrepReplace = bGrepReplace,
+		.bGrepSubFolder = bGrepSubFolder != FALSE,
+		.bGrepStdout = bGrepStdout,
+		.bGrepHeader = bGrepHeader,
+		.nGrepCharSet = nGrepCharSet,
+		// Negated output is unsupported when replacing.
+		.nGrepOutputLineType = bGrepReplace && nGrepOutputLineType == 2 ? 1 : nGrepOutputLineType,
+		.nGrepOutputStyle = nGrepOutputStyle,
+		.bGrepOutputFileOnly = bGrepOutputFileOnly,
+		.headings = { bGrepOutputBaseFolder, bGrepSeparateFolder },
+		.bGrepPaste = bGrepPaste,
+		.bGrepBackup = bGrepBackup,
+		.extendedEol = settings.m_sEdit.m_bEnableExtEol != FALSE,
+		.autoMimeDecode = settings.m_sFile.GetAutoMIMEdecode(),
+	};
+	const bool lineModePaste = settings.m_sEdit.m_bEnableLineModePaste != FALSE;
+	const bool convertEolPaste = settings.m_sEdit.m_bConvertEOLPaste != FALSE;
+	const bool liveResults = settings.m_sSearch.m_bGrepRealTimeView != FALSE;
+	const auto keySequence = settings.m_sSearch.m_nSearchKeySequence;
+	const auto sSearchOption = searchOptions;
 
 	int			nHitCount = 0;
 	CDlgCancel	cDlgCancel;
-	HWND		hwndCancel;
 	//	Jun. 27, 2001 genta	正規表現ライブラリの差し替え
 	CBregexp	cRegexp;
 	CNativeW	cmemMessage;
 	CNativeW	cUnicodeBuffer;
 	int			nWork;
-	SGrepOption	sGrepOption;
 
 	/*
 	|| バッファサイズの調整
@@ -375,25 +482,10 @@ DWORD CGrepAgent::DoGrep(
 	cmemMessage.AllocStringBuffer( 4000 );
 	cUnicodeBuffer.AllocStringBuffer( 4000 );
 
-	pcViewDst->m_bDoing_UndoRedo		= true;
-
-	/* アンドゥバッファの処理 */
-	if( nullptr != pcViewDst->GetDocument()->m_cDocEditor.m_pcOpeBlk ){	/* 操作ブロック */
-//@@@2002.2.2 YAZAKI NULLじゃないと進まないので、とりあえずコメント。＆NULLのときは、new COpeBlkする。
-//		while( NULL != m_pcOpeBlk ){}
-//		delete m_pcOpeBlk;
-//		m_pcOpeBlk = NULL;
-	}
-	else {
-		pcViewDst->GetDocument()->m_cDocEditor.m_pcOpeBlk = new COpeBlk;
-		pcViewDst->GetDocument()->m_cDocEditor.m_nOpeBlkRedawCount = 0;
-	}
-	pcViewDst->GetDocument()->m_cDocEditor.m_pcOpeBlk->AddRef();
-
 	pcViewDst->m_bCurSrchKeyMark = true;								/* 検索文字列のマーク */
 	pcViewDst->m_strCurSearchKey = pcmGrepKey->GetStringPtr();				/* 検索文字列 */
 	pcViewDst->m_sCurSearchOption = sSearchOption;						// 検索オプション
-	pcViewDst->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+	pcViewDst->m_nCurSearchKeySequence = keySequence;
 
 	// 置換後文字列の準備
 	CNativeW cmemReplace;
@@ -402,24 +494,22 @@ DWORD CGrepAgent::DoGrep(
 			// 矩形・ラインモード貼り付けは未サポート
 			bool bColmnSelect;
 			bool bLineSelect = false;
-			if( !pcViewDst->MyGetClipboardData( cmemReplace, &bColmnSelect, GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste? &bLineSelect: nullptr ) ){
-				this->m_bGrepRunning = false;
-				pcViewDst->m_bDoing_UndoRedo = false;
-				ErrorMessage( pcViewDst->m_hwndParent, LS(STR_DLGREPLC_CLIPBOARD) );
+			if( !pcViewDst->MyGetClipboardData( cmemReplace, &bColmnSelect, lineModePaste? &bLineSelect: nullptr ) ){
+				run.Finish(false);
+				ErrorMessage( pcViewDst->GetPaneWindow(), LS(STR_DLGREPLC_CLIPBOARD) );
 				return 0;
 			}
-			if( bLineSelect ){
+			if( bLineSelect && cmemReplace.GetStringLength() > 0 ){
 				int len = cmemReplace.GetStringLength();
 				if( cmemReplace[len - 1] != WCODE::CR && cmemReplace[len - 1] != WCODE::LF ){
 					cmemReplace.AppendString(pcViewDst->GetDocument()->m_cDocEditor.GetNewLineCode().GetValue2());
 				}
 			}
-			if( GetDllShareData().m_Common.m_sEdit.m_bConvertEOLPaste ){
+			if( convertEolPaste ){
 				CLogicInt len = cmemReplace.GetStringLength();
-				wchar_t	*pszConvertedText = new wchar_t[len * 2]; // 全文字\n→\r\n変換で最大の２倍になる
-				auto nConvertedTextLen = pcViewDst->m_cCommander.ConvertEol(cmemReplace.GetStringPtr(), len, pszConvertedText);
-				cmemReplace.SetString(pszConvertedText, nConvertedTextLen);
-				delete [] pszConvertedText;
+				auto pszConvertedText = std::make_unique_for_overwrite<wchar_t[]>(len * 2); // 全文字\n→\r\n変換で最大の２倍になる
+				auto nConvertedTextLen = pcViewDst->m_cCommander.ConvertEol(cmemReplace.GetStringPtr(), len, pszConvertedText.get());
+				cmemReplace.SetString(pszConvertedText.get(), nConvertedTextLen);
 			}
 		}else{
 			cmemReplace = *pcmGrepReplace;
@@ -435,32 +525,29 @@ DWORD CGrepAgent::DoGrep(
 		Note: ここで強調するのは最後の検索文字列であって
 		Grep対象パターンではないことに注意
 	*/
-	if( !pcViewDst->m_sSearchPattern.SetPattern(pcViewDst->GetHwnd(), pcViewDst->m_strCurSearchKey.c_str(), pcViewDst->m_strCurSearchKey.size(),
-			pcViewDst->m_sCurSearchOption, &pcViewDst->m_CurRegexp) ){
-		this->m_bGrepRunning = false;
-		pcViewDst->m_bDoing_UndoRedo = false;
-		pcViewDst->SetUndoBuffer();
+	if (!pcViewDst->CompileCurrentSearchPattern()) {
+		run.Finish(false);
 		return 0;
 	}
 
 	//2014.06.13 別ウィンドウで検索したとき用にGrepダイアログの検索キーを設定
-	GetEditWnd().m_cDlgGrep.m_strText = pcmGrepKey->GetStringPtr();
-	GetEditWnd().m_cDlgGrep.m_bSetText = true;
-	GetEditWnd().m_cDlgGrepReplace.m_strText = pcmGrepKey->GetStringPtr();
+	pcViewDst->Frame().m_cDlgGrep.m_strText = pcmGrepKey->GetStringPtr();
+	pcViewDst->Frame().m_cDlgGrep.m_bSetText = true;
+	pcViewDst->Frame().m_cDlgGrepReplace.m_strText = pcmGrepKey->GetStringPtr();
 	if( bGrepReplace ){
-		GetEditWnd().m_cDlgGrepReplace.m_strText2 = pcmGrepReplace->GetStringPtr();
+		pcViewDst->Frame().m_cDlgGrepReplace.m_strText2 = pcmGrepReplace->GetStringPtr();
 	}
-	GetEditWnd().m_cDlgGrepReplace.m_bSetText = true;
-	hwndCancel = cDlgCancel.DoModeless( G_AppInstance(), pcViewDst->m_hwndParent, IDD_GREPRUNNING );
+	pcViewDst->Frame().m_cDlgGrepReplace.m_bSetText = true;
+	const auto hwndCancel = cDlgCancel.DoModeless( G_AppInstance(), pcViewDst->GetPaneWindow(), IDD_GREPRUNNING );
 
 	::SetDlgItemInt( hwndCancel, IDC_STATIC_HITCOUNT, 0, FALSE );
 	ApiWrap::DlgItem_SetText( hwndCancel, IDC_STATIC_CURFILE, L" " );	// 2002/09/09 Moca add
-	::CheckDlgButton( hwndCancel, IDC_CHECK_REALTIMEVIEW, GetDllShareData().m_Common.m_sSearch.m_bGrepRealTimeView );	// 2003.06.23 Moca
+	::CheckDlgButton( hwndCancel, IDC_CHECK_REALTIMEVIEW, liveResults );	// 2003.06.23 Moca
 
 	//	2008.12.13 genta パターンが長すぎる場合は登録しない
 	//	(正規表現が途中で途切れると困るので)
 	//	2011.12.10 Moca 表示の際に...に切り捨てられるので登録するように
-	wcsncpy_s( CAppMode::getInstance()->m_szGrepKey, int(std::size(CAppMode::getInstance()->m_szGrepKey)), pcmGrepKey->GetStringPtr(), _TRUNCATE );
+	CAppMode::getInstance()->SetGrepKey(pcmGrepKey->GetStringPtr());
 	this->m_bGrepMode = true;
 
 	//	2007.07.22 genta
@@ -479,33 +566,11 @@ DWORD CGrepAgent::DoGrep(
 				sSearchOption, &cRegexp);
 		}
 		if( bError ){
-			this->m_bGrepRunning = false;
-			pcViewDst->m_bDoing_UndoRedo = false;
-			pcViewDst->SetUndoBuffer();
+			run.Finish(false);
 			return 0;
 		}
 	}
 	
-	// Grepオプションまとめ
-	sGrepOption.bGrepSubFolder = FALSE != bGrepSubFolder;
-	sGrepOption.bGrepStdout = bGrepStdout;
-	sGrepOption.bGrepHeader = bGrepHeader;
-	sGrepOption.nGrepCharSet = nGrepCharSet;
-	sGrepOption.nGrepOutputLineType = nGrepOutputLineType;
-	sGrepOption.nGrepOutputStyle = nGrepOutputStyle;
-	sGrepOption.bGrepOutputFileOnly = bGrepOutputFileOnly;
-	sGrepOption.bGrepOutputBaseFolder = bGrepOutputBaseFolder;
-	sGrepOption.bGrepSeparateFolder = bGrepSeparateFolder;
-	sGrepOption.bGrepReplace = bGrepReplace;
-	sGrepOption.bGrepPaste = bGrepPaste;
-	sGrepOption.bGrepBackup = bGrepBackup;
-	if( sGrepOption.bGrepReplace ){
-		// Grep否定行はGrep置換では無効
-		if( sGrepOption.nGrepOutputLineType == 2 ){
-			sGrepOption.nGrepOutputLineType = 1; // 行単位
-		}
-	}
-
 //2002.02.08 Grepアイコンも大きいアイコンと小さいアイコンを別々にする。
 	HICON	hIconBig, hIconSmall;
 	//	Dec, 2, 2002 genta アイコン読み込み方法変更
@@ -514,17 +579,14 @@ DWORD CGrepAgent::DoGrep(
 
 	//	Sep. 10, 2002 genta
 	//	CEditWndに新設した関数を使うように
-	CEditWnd*	pCEditWnd = CEditWnd::getInstance();	//	Sep. 10, 2002 genta
-	pCEditWnd->SetWindowIcon( hIconSmall, ICON_SMALL );
-	pCEditWnd->SetWindowIcon( hIconBig, ICON_BIG );
+	pcViewDst->Frame().SetWindowIcon( hIconSmall, ICON_SMALL );
+	pcViewDst->Frame().SetWindowIcon( hIconBig, ICON_BIG );
 
 	CGrepEnumKeys cGrepEnumKeys;
 	{
 		int nErrorNo = cGrepEnumKeys.SetFileKeys( pcmGrepFile->GetStringPtr() );
 		if( nErrorNo != 0 ){
-			this->m_bGrepRunning = false;
-			pcViewDst->m_bDoing_UndoRedo = false;
-			pcViewDst->SetUndoBuffer();
+			run.Finish(false);
 
 			const WCHAR* pszErrorMessage = LS(STR_GREP_ERR_ENUMKEYS0);
 			if( nErrorNo == 1 ){
@@ -533,7 +595,7 @@ DWORD CGrepAgent::DoGrep(
 			else if( nErrorNo == 2 ){
 				pszErrorMessage = LS(STR_GREP_ERR_ENUMKEYS2);
 			}
-			ErrorMessage( pcViewDst->m_hwndParent, L"%s", pszErrorMessage );
+			ErrorMessage( pcViewDst->GetPaneWindow(), L"%s", pszErrorMessage );
 			return 0;
 		}
 	}
@@ -568,7 +630,7 @@ DWORD CGrepAgent::DoGrep(
 		}
 	}
 
-	HWND hWndTarget = nullptr;
+	cxx::WindowMessage::Handle hWndTarget = nullptr;
 	WCHAR szWindowName[_MAX_PATH];
 	WCHAR szWindowPath[_MAX_PATH];
 	{
@@ -578,11 +640,12 @@ DWORD CGrepAgent::DoGrep(
 			if( sGrepOption.bGrepHeader ){
 				AddTail(pcViewDst, cmemMessage, sGrepOption.bGrepStdout);
 			}
+			run.Finish(false);
 			return 0;
 		}else if( 0 == nHwndRet ){
 			{
 				// 解析済みのファイルパターン配列を取得する
-				const auto& vecSearchFileKeys = cGrepEnumKeys.m_vecSearchFileKeys;
+				const auto& vecSearchFileKeys = cGrepEnumKeys.SearchFileKeys();
 				std::wstring strPatterns = FormatPathList( vecSearchFileKeys );
 				cmemWork.SetString( strPatterns.c_str(), strPatterns.length() );
 			}
@@ -629,19 +692,19 @@ DWORD CGrepAgent::DoGrep(
 	cmemMessage.AppendString( pszWork );
 
 	if( 0 < nWork ){ // 2003.06.10 Moca ファイル検索の場合は表示しない // 2004.09.26 条件誤り修正
-		if( sSearchOption.bWordOnly ){
+		if( sSearchOption.WholeWords() ){
 		/* 単語単位で探す */
 			cmemMessage.AppendString( LS( STR_GREP_COMPLETE_WORD ) );	//L"    (単語単位で探す)\r\n"
 		}
 
-		if( sSearchOption.bLoHiCase ){
+		if( sSearchOption.MatchCase() ){
 			pszWork = LS( STR_GREP_CASE_SENSITIVE );	//L"    (英大文字小文字を区別する)\r\n"
 		}else{
 			pszWork = LS( STR_GREP_IGNORE_CASE );	//L"    (英大文字小文字を区別しない)\r\n"
 		}
 		cmemMessage.AppendString( pszWork );
 
-		if( sSearchOption.bRegularExp ){
+		if( sSearchOption.UsesRegex() ){
 			//	2007.07.22 genta : 正規表現ライブラリのバージョンも出力する
 			cmemMessage.AppendString( LS( STR_GREP_REGEX_DLL ) );	//L"    (正規表現:"
 			cmemMessage.AppendString( cRegexp.GetVersionW() );
@@ -667,7 +730,7 @@ DWORD CGrepAgent::DoGrep(
 			// 否該当行
 			pszWork = LS( STR_GREP_SHOW_MATCH_NOHITLINE );	//L"    (一致しなかった行を出力)\r\n"
 		}else{
-			if( bGrepReplace && sSearchOption.bRegularExp && !bGrepPaste ){
+			if( bGrepReplace && sSearchOption.UsesRegex() && !bGrepPaste ){
 				pszWork = LS(STR_GREP_SHOW_FIRST_LINE);
 			}else{
 				pszWork = LS( STR_GREP_SHOW_MATCH_AREA );
@@ -699,62 +762,59 @@ DWORD CGrepAgent::DoGrep(
 	// 2003.06.23 Moca 共通設定で変更できるように
 	// 2008.06.08 ryoji 全ビューの表示ON/OFFを同期させる
 //	SetDrawSwitch(false);
-	if( !CEditWnd::getInstance()->UpdateTextWrap() )	// 折り返し方法関連の更新
-		CEditWnd::getInstance()->RedrawAllViews( pcViewDst );	//	他のペインの表示を更新
-	const bool bDrawSwitchOld = pcViewDst->SetDrawSwitch(0 != GetDllShareData().m_Common.m_sSearch.m_bGrepRealTimeView);
+	if( !pcViewDst->Frame().UpdateTextWrap() )	// 折り返し方法関連の更新
+		pcViewDst->Frame().RedrawAllViews( pcViewDst );	//	他のペインの表示を更新
+	run.StartDrawing(liveResults);
 
 	CGrepEnumOptions cGrepEnumOptions;
 	CGrepEnumFiles cGrepExceptAbsFiles;
-	cGrepExceptAbsFiles.Enumerates(L"", cGrepEnumKeys.m_vecExceptAbsFileKeys, cGrepEnumOptions);
+	cGrepExceptAbsFiles.Enumerates(L"", cGrepEnumKeys.ExceptAbsFileKeys(), cGrepEnumOptions);
 	CGrepEnumFolders cGrepExceptAbsFolders;
-	cGrepExceptAbsFolders.Enumerates(L"", cGrepEnumKeys.m_vecExceptAbsFolderKeys, cGrepEnumOptions);
+	cGrepExceptAbsFolders.Enumerates(L"", cGrepEnumKeys.ExceptAbsFolderKeys(), cGrepEnumOptions);
 
 	int nGrepTreeResult = 0;
 
 	if( hWndTarget ){
-		for( HWND hwnd = hWndTarget; nullptr != hwnd; hwnd = nullptr ){
-			bool bOutputBaseFolder = false;
-			bool bOutputFolderName = false;
-			// 複数ウィンドウループ予約
-			auto nPathLen = wcsnlen_s(szWindowPath, std::size(szWindowPath));
-			std::wstring currentFile = szWindowPath;
-			if( currentFile.size() ){
-				currentFile += L'\\';
-				nPathLen += 1;
-			}
-			currentFile += szWindowName;
-			nHitCount = nGrepTreeResult;
-			int nTreeRet = DoGrepFile(
-				pcViewDst,
-				&cDlgCancel,
-				hwnd,
-				pcmGrepKey->GetStringPtr(),
-				szWindowName,
-				sSearchOption,
-				sGrepOption,
-				pattern,
-				&cRegexp,
-				&nHitCount,
-				currentFile.c_str(),
-				szWindowPath,
-				(sGrepOption.bGrepSeparateFolder && sGrepOption.bGrepOutputBaseFolder ? L"" : szWindowPath),
-				(sGrepOption.bGrepSeparateFolder ? szWindowName : currentFile.c_str() + nPathLen),
-				bOutputBaseFolder,
-				bOutputFolderName,
-				cmemMessage,
-				cUnicodeBuffer
-			);
-			if( nTreeRet == -1 ){
-				nGrepTreeResult = -1;
-				break;
-			}
+		bool bOutputBaseFolder = false;
+		bool bOutputFolderName = false;
+		auto nPathLen = wcsnlen_s(szWindowPath, std::size(szWindowPath));
+		std::wstring currentFile = szWindowPath;
+		if( currentFile.size() ){
+			currentFile += L'\\';
+			nPathLen += 1;
+		}
+		currentFile += szWindowName;
+		nHitCount = nGrepTreeResult;
+		int nTreeRet = DoGrepFile(
+			pcViewDst,
+			cDlgCancel,
+			hWndTarget,
+			pcmGrepKey->GetStringPtr(),
+			szWindowName,
+			sSearchOption,
+			sGrepOption,
+			pattern,
+			&cRegexp,
+			&nHitCount,
+			currentFile.c_str(),
+			szWindowPath,
+			(sGrepOption.headings.UsesRelativeFolderPath() ? L"" : szWindowPath),
+			(sGrepOption.headings.showFolder ? szWindowName : currentFile.c_str() + nPathLen),
+			bOutputBaseFolder,
+			bOutputFolderName,
+			cmemMessage,
+			cUnicodeBuffer
+		);
+		if (nTreeRet == -1) {
+			nGrepTreeResult = -1;
+		} else {
 			nGrepTreeResult += nTreeRet;
 		}
 		if( 0 < cmemMessage.GetStringLength() ){
 			AddTail( pcViewDst, cmemMessage, sGrepOption.bGrepStdout );
 			pcViewDst->GetCommander().Command_GOFILEEND( false );
-			if( !CEditWnd::getInstance()->UpdateTextWrap() )
-				CEditWnd::getInstance()->RedrawAllViews( pcViewDst );
+			if( !pcViewDst->Frame().UpdateTextWrap() )
+				pcViewDst->Frame().RedrawAllViews( pcViewDst );
 			cmemMessage.Clear();
 		}
 		nHitCount = nGrepTreeResult;
@@ -764,7 +824,7 @@ DWORD CGrepAgent::DoGrep(
 			std::wstring sPath = ChopYen( vPaths[nPath] );
 			int nTreeRet = DoGrepTree(
 				pcViewDst,
-				&cDlgCancel,
+				cDlgCancel,
 				pcmGrepKey->GetStringPtr(),
 				cmemReplace,
 				cGrepEnumKeys,
@@ -820,24 +880,13 @@ DWORD CGrepAgent::DoGrep(
 	cDlgCancel.CloseDialog( 0 );
 
 	/* アクティブにする */
-	ActivateFrameWindow( CEditWnd::getInstance()->GetHwnd() );
+	ActivateFrameWindow( pcViewDst->Frame().GetHwnd() );
 
-	/* アンドゥバッファの処理 */
-	pcViewDst->SetUndoBuffer();
-
-	//	Apr. 13, 2001 genta
-	//	Grep実行後はファイルを変更無しの状態にする．
-	pcViewDst->m_pcEditDoc->m_cDocEditor.SetModified(false,false);
-
-	this->m_bGrepRunning = false;
-	pcViewDst->m_bDoing_UndoRedo = false;
-
-	/* 表示処理ON/OFF */
-	pCEditWnd->SetDrawSwitchOfAllViews( bDrawSwitchOld );
+	run.Finish(true);
 
 	/* 再描画 */
-	if( !pCEditWnd->UpdateTextWrap() )	// 折り返し方法関連の更新	// 2008.06.10 ryoji
-		pCEditWnd->RedrawAllViews( nullptr );
+	if( !pcViewDst->Frame().UpdateTextWrap() )	// 折り返し方法関連の更新	// 2008.06.10 ryoji
+		pcViewDst->Frame().RedrawAllViews( nullptr );
 
 	if( !bGrepCurFolder ){
 		// 現行フォルダーを検索したフォルダーに変更
@@ -859,7 +908,7 @@ DWORD CGrepAgent::DoGrep(
 */
 int CGrepAgent::DoGrepTree(
 	CEditView*				pcViewDst,
-	CDlgCancel*				pcDlgCancel,		//!< [in] Cancelダイアログへのポインタ
+	const CDlgCancel&		cancelDialog,		//!< [in] Cancelダイアログへの参照
 	const wchar_t*			pszKey,				//!< [in] 検索キー
 	const CNativeW&			cmGrepReplace,
 	CGrepEnumKeys&			cGrepEnumKeys,		//!< [in] 検索対象ファイルパターン
@@ -900,24 +949,20 @@ int CGrepAgent::DoGrepTree(
 		if( dwNow - m_dwTickUICheck > UICHECK_INTERVAL_MILLISEC ){
 			m_dwTickUICheck = dwNow;
 			/* 処理中のユーザー操作を可能にする */
-			if( !::BlockingHook( pcDlgCancel->GetHwnd() ) ){
-				goto cancel_return;
-			}
-			/* 中断ボタン押下チェック */
-			if( pcDlgCancel->IsCanceled() ){
+			if (!ContinueGrepAfterDispatch(cancelDialog)) {
 				goto cancel_return;
 			}
 
 			/* 表示設定をチェック */
-			CEditWnd::getInstance()->SetDrawSwitchOfAllViews(
-				0 != ::IsDlgButtonChecked( pcDlgCancel->GetHwnd(), IDC_CHECK_REALTIMEVIEW )
+			pcViewDst->Frame().SetDrawSwitchOfAllViews(
+				0 != ::IsDlgButtonChecked( cancelDialog.GetHwnd(), IDC_CHECK_REALTIMEVIEW )
 			);
 		}
 
 		// 定期的に grep 中のファイル名表示を更新
 		if( dwNow - m_dwTickUIFileName > UIFILENAME_INTERVAL_MILLISEC ){
 			m_dwTickUIFileName = dwNow;
-			ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURFILE, lpFileName );
+			ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURFILE, lpFileName );
 		}
 
 		std::wstring currentFile = pszPath;
@@ -933,7 +978,7 @@ int CGrepAgent::DoGrepTree(
 		if( sGrepOption.bGrepReplace ){
 			nRet = DoGrepReplaceFile(
 				pcViewDst,
-				pcDlgCancel,
+				cancelDialog,
 				pszKey,
 				cmGrepReplace,
 				lpFileName,
@@ -944,8 +989,8 @@ int CGrepAgent::DoGrepTree(
 				pnHitCount,
 				currentFile.c_str(),
 				pszBasePath,
-				(sGrepOption.bGrepSeparateFolder && sGrepOption.bGrepOutputBaseFolder ? pszPath + nBasePathLen2 : pszPath),
-				(sGrepOption.bGrepSeparateFolder ? lpFileName : currentFile.c_str() + nBasePathLen + 1),
+				(sGrepOption.headings.UsesRelativeFolderPath() ? pszPath + nBasePathLen2 : pszPath),
+				(sGrepOption.headings.showFolder ? lpFileName : currentFile.c_str() + nBasePathLen + 1),
 				bOutputBaseFolder,
 				bOutputFolderName,
 				cmemMessage,
@@ -954,7 +999,7 @@ int CGrepAgent::DoGrepTree(
 		}else{
 			nRet = DoGrepFile(
 				pcViewDst,
-				pcDlgCancel,
+				cancelDialog,
 				nullptr,
 				pszKey,
 				lpFileName,
@@ -965,8 +1010,8 @@ int CGrepAgent::DoGrepTree(
 				pnHitCount,
 				currentFile.c_str(),
 				pszBasePath,
-				(sGrepOption.bGrepSeparateFolder && sGrepOption.bGrepOutputBaseFolder ? pszPath + nBasePathLen2 : pszPath),
-				(sGrepOption.bGrepSeparateFolder ? lpFileName : currentFile.c_str() + nBasePathLen + 1),
+				(sGrepOption.headings.UsesRelativeFolderPath() ? pszPath + nBasePathLen2 : pszPath),
+				(sGrepOption.headings.showFolder ? lpFileName : currentFile.c_str() + nBasePathLen + 1),
 				bOutputBaseFolder,
 				bOutputFolderName,
 				cmemMessage,
@@ -1016,16 +1061,12 @@ int CGrepAgent::DoGrepTree(
 				m_dwTickUICheck = dwNow;
 				//サブフォルダーの探索を再帰呼び出し。
 				/* 処理中のユーザー操作を可能にする */
-				if( !::BlockingHook( pcDlgCancel->GetHwnd() ) ){
-					goto cancel_return;
-				}
-				/* 中断ボタン押下チェック */
-				if( pcDlgCancel->IsCanceled() ){
+				if (!ContinueGrepAfterDispatch(cancelDialog)) {
 					goto cancel_return;
 				}
 				/* 表示設定をチェック */
-				CEditWnd::getInstance()->SetDrawSwitchOfAllViews(
-					0 != ::IsDlgButtonChecked( pcDlgCancel->GetHwnd(), IDC_CHECK_REALTIMEVIEW )
+				pcViewDst->Frame().SetDrawSwitchOfAllViews(
+					0 != ::IsDlgButtonChecked( cancelDialog.GetHwnd(), IDC_CHECK_REALTIMEVIEW )
 				);
 			}
 
@@ -1037,7 +1078,7 @@ int CGrepAgent::DoGrepTree(
 
 			int nGrepTreeResult = DoGrepTree(
 				pcViewDst,
-				pcDlgCancel,
+				cancelDialog,
 				pszKey,
 				cmGrepReplace,
 				cGrepEnumKeys,
@@ -1058,11 +1099,11 @@ int CGrepAgent::DoGrepTree(
 			if( -1 == nGrepTreeResult ){
 				goto cancel_return;
 			}
-			ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURPATH, pszPath );	//@@@ 2002.01.10 add サブフォルダーから戻ってきたら...
+			ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURPATH, pszPath );	//@@@ 2002.01.10 add サブフォルダーから戻ってきたら...
 		}
 	}
 
-	ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURFILE, L" " );	// 2002/09/09 Moca add
+	ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURFILE, L" " );	// 2002/09/09 Moca add
 
 	return 0;
 
@@ -1109,7 +1150,7 @@ wchar_t* lineColumnToString(
 	*p = '\0';
 #ifdef _DEBUG
 	// Debug 版に限って両方実行して、両者が一致することを確認
-	wchar_t strWork2[requiredMinimumCapacity];
+	wchar_t strWork2[requiredMinimumCapacity]{};
 	::auto_sprintf( strWork2, L"(%I64d,%d)", nLine, nColumn );
 	assert(wcscmp(strWork, strWork2) == 0);
 #endif
@@ -1142,7 +1183,7 @@ void CGrepAgent::SetGrepResult(
 )
 {
 	CNativeW cmemBuf(L"");
-	wchar_t strWork[64];
+	wchar_t strWork[64]{};
 	const wchar_t * pDispData;
 	int k;
 	bool bEOL = true;
@@ -1150,7 +1191,7 @@ void CGrepAgent::SetGrepResult(
 
 	/* ノーマル */
 	if( 1 == sGrepOption.nGrepOutputStyle ){
-		if( sGrepOption.bGrepOutputBaseFolder || sGrepOption.bGrepSeparateFolder ){
+		if( sGrepOption.headings.UsesRelativeFilePath() ){
 			cmemBuf.AppendString( L"・" );
 		}
 		cmemBuf.AppendString( pszFilePath );
@@ -1187,7 +1228,7 @@ void CGrepAgent::SetGrepResult(
 		}
 		// 該当部分に改行を含む場合はその改行コードをそのまま利用する(次の行に空行を作らない)
 		// 2003.06.10 Moca k==0のときにバッファアンダーランしないように
-		if( 0 < k && WCODE::IsLineDelimiter(pMatchData[ k - 1 ], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+		if( 0 < k && WCODE::IsLineDelimiter(pMatchData[ k - 1 ], sGrepOption.extendedEol) ){
 			bEOL = false;
 		}
 	}
@@ -1202,7 +1243,7 @@ void CGrepAgent::SetGrepResult(
 
 static void OutputPathInfo(
 	CNativeW&		cmemMessage,
-	SGrepOption		sGrepOption,
+	const SGrepOption& sGrepOption,
 	const WCHAR*	pszFullPath,
 	const WCHAR*	pszBaseFolder,
 	const WCHAR*	pszFolder,
@@ -1226,8 +1267,8 @@ static void OutputPathInfo(
 		return;
 	}
 
-	if( !bOutputBaseFolder && sGrepOption.bGrepOutputBaseFolder ){
-		if( !sGrepOption.bGrepSeparateFolder && 1 == sGrepOption.nGrepOutputStyle ){
+	if( !bOutputBaseFolder && sGrepOption.headings.showBase ){
+		if( !sGrepOption.headings.showFolder && 1 == sGrepOption.nGrepOutputStyle ){
 			cmemMessage.AppendString( L"■\"" );
 		}else{
 			cmemMessage.AppendString( L"◎\"" );
@@ -1236,7 +1277,7 @@ static void OutputPathInfo(
 		cmemMessage.AppendString( L"\"\r\n" );
 		bOutputBaseFolder = true;
 	}
-	if( !bOutputFolderName && sGrepOption.bGrepSeparateFolder ){
+	if( !bOutputFolderName && sGrepOption.headings.showFolder ){
 		if( pszFolder[0] ){
 			cmemMessage.AppendString( L"■\"" );
 			cmemMessage.AppendString( pszFolder );
@@ -1248,8 +1289,8 @@ static void OutputPathInfo(
 	}
 	if( 2 == sGrepOption.nGrepOutputStyle ){
 		if( !bOutFileName ){
-			const WCHAR* pszDispFilePath = ( sGrepOption.bGrepSeparateFolder || sGrepOption.bGrepOutputBaseFolder ) ? pszRelPath : pszFullPath;
-			if( sGrepOption.bGrepSeparateFolder ){
+			const WCHAR* pszDispFilePath = sGrepOption.headings.UsesRelativeFilePath() ? pszRelPath : pszFullPath;
+			if( sGrepOption.headings.showFolder ){
 				cmemMessage.AppendString( L"◆\"" );
 			}else{
 				cmemMessage.AppendString( L"■\"" );
@@ -1275,8 +1316,8 @@ static void OutputPathInfo(
 */
 int CGrepAgent::DoGrepFile(
 	CEditView*				pcViewDst,			//!< 
-	CDlgCancel*				pcDlgCancel,		//!< [in] Cancelダイアログへのポインタ
-	HWND					hWndTarget,			//!< [in] 対象Windows(NULLでファイル)
+	const CDlgCancel&		cancelDialog,		//!< [in] Cancelダイアログへの参照
+	cxx::WindowMessage::Handle hWndTarget,			//!< [in] 対象Windows(NULLでファイル)
 	const wchar_t*			pszKey,				//!< [in] 検索パターン
 	const WCHAR*			pszFile,			//!< [in] 処理対象ファイル名(表示用)
 	const SSearchOption&	sSearchOption,		//!< [in] 検索オプション
@@ -1308,12 +1349,12 @@ int CGrepAgent::DoGrepFile(
 	if( !CDocTypeManager().GetTypeConfigMini( CDocTypeManager().GetDocumentTypeOfPath( pszFile ), &type ) ){
 		return -1;
 	}
-	CFileLoadOrWnd	cfl( type->m_encoding, hWndTarget );	// 2012/12/18 Uchi 検査するファイルのデフォルトの文字コードを取得する様に
+	CFileLoadOrWnd	cfl( type->Encoding(), hWndTarget );	// 2012/12/18 Uchi 検査するファイルのデフォルトの文字コードを取得する様に
 	int		nOldPercent = 0;
 
 	auto nKeyLen = int(wcslen(pszKey));
 	// ファイル名表示
-	const WCHAR* pszDispFilePath = ( sGrepOption.bGrepSeparateFolder || sGrepOption.bGrepOutputBaseFolder ) ? pszRelPath : pszFullPath;
+	const WCHAR* pszDispFilePath = sGrepOption.headings.UsesRelativeFilePath() ? pszRelPath : pszFullPath;
 
 	//	ここでは正規表現コンパイルデータの初期化は不要
 
@@ -1331,7 +1372,7 @@ int CGrepAgent::DoGrepFile(
 			// 判別エラーでもファイル数にカウントするため
 			// ファイルの日本語コードセット判別
 			// 2014.06.19 Moca ファイル名のタイプ別のm_encodingに変更
-			CCodeMediator cmediator( type->m_encoding );
+			CCodeMediator cmediator( type->Encoding() );
 			nCharCode = cmediator.CheckKanjiCodeOfFile( pszFullPath );
 			if( !IsValidCodeOrCPType(nCharCode) ){
 				pszCodeName = L"  [(DetectError)]";
@@ -1373,41 +1414,42 @@ int CGrepAgent::DoGrepFile(
 			X / O  :                  (D)Folder(Abs) -> (G)RelPath(File)
 			X / X  : (H)FullPath
 */
-			auto pszWork = std::make_unique<wchar_t[]>(wcslen(pszFullPath) + wcslen(pszCodeName) + 10);
+			const size_t workSize = wcslen(pszFullPath) + wcslen(pszCodeName) + 10;
+			auto pszWork = std::make_unique<wchar_t[]>(workSize);
 			wchar_t* szWork0 = &pszWork[0];
-			if( sGrepOption.bGrepOutputBaseFolder || sGrepOption.bGrepSeparateFolder ){
-				if( !bOutputBaseFolder && sGrepOption.bGrepOutputBaseFolder ){
+			if( sGrepOption.headings.UsesRelativeFilePath() ){
+				if( !bOutputBaseFolder && sGrepOption.headings.showBase ){
 					const wchar_t* pszFormatBasePath = L"";
-					if( sGrepOption.bGrepSeparateFolder ){
+					if( sGrepOption.headings.showFolder ){
 						pszFormatBasePath = L"◎\"%s\"\r\n";	// (A)
 					}else{
 						pszFormatBasePath = pszFormatBasePath2;	// (B)
 					}
-					auto_sprintf( szWork0, pszFormatBasePath, pszBaseFolder );
+					auto_sprintf_s( szWork0, workSize, pszFormatBasePath, pszBaseFolder );
 					cmemMessage.AppendString( szWork0 );
 					bOutputBaseFolder = true;
 				}
-				if( !bOutputFolderName && sGrepOption.bGrepSeparateFolder ){
+				if( !bOutputFolderName && sGrepOption.headings.showFolder ){
 					if( pszFolder[0] ){
-						auto_sprintf( szWork0, L"■\"%s\"\r\n", pszFolder );	// (C), (D)
+						auto_sprintf_s( szWork0, workSize, L"■\"%s\"\r\n", pszFolder );	// (C), (D)
 					}else{
-						wcscpy( szWork0, L"■\r\n" );
+						auto_strcpy_s( szWork0, workSize, L"■\r\n" );
 					}
 					cmemMessage.AppendString( szWork0 );
 					bOutputFolderName = true;
 				}
-				auto_sprintf( szWork0,
-					(sGrepOption.bGrepSeparateFolder ? pszFormatFilePath // (E)
+				auto_sprintf_s( szWork0, workSize,
+					(sGrepOption.headings.showFolder ? pszFormatFilePath // (E)
 						: pszFormatFilePath2),	// (F), (G)
 					pszDispFilePath, pszCodeName );
 				cmemMessage.AppendString( szWork0 );
 			}else{
-				auto_sprintf( szWork0, pszFormatFullPath, pszFullPath, pszCodeName );	// (H)
+				auto_sprintf_s( szWork0, workSize, pszFormatFullPath, pszFullPath, pszCodeName );	// (H)
 				cmemMessage.AppendString( szWork0 );
 			}
 		}
 		++(*pnHitCount);
-		::SetDlgItemInt( pcDlgCancel->GetHwnd(), IDC_STATIC_HITCOUNT, *pnHitCount, FALSE );
+		::SetDlgItemInt( cancelDialog.GetHwnd(), IDC_STATIC_HITCOUNT, *pnHitCount, FALSE );
 		return 1;
 	}
 
@@ -1415,7 +1457,7 @@ int CGrepAgent::DoGrepFile(
 		// ファイルを開く
 		// FileCloseで明示的に閉じるが、閉じていないときはデストラクタで閉じる
 		// 2003.06.10 Moca 文字コード判定処理もFileOpenで行う
-		nCharCode = cfl.FileOpen( pszFullPath, true, sGrepOption.nGrepCharSet, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode() );
+		nCharCode = cfl.FileOpen( pszFullPath, true, sGrepOption.nGrepCharSet, sGrepOption.autoMimeDecode );
 		WCHAR szCpName[100];
 		{
 			if( CODE_AUTODETECT == sGrepOption.nGrepCharSet ){
@@ -1433,11 +1475,7 @@ int CGrepAgent::DoGrepFile(
 		if ( dwNow - m_dwTickUICheck > UICHECK_INTERVAL_MILLISEC ) {
 			m_dwTickUICheck = dwNow;
 			/* 処理中のユーザー操作を可能にする */
-			if( !::BlockingHook( pcDlgCancel->GetHwnd() ) ){
-				return -1;
-			}
-			/* 中断ボタン押下チェック */
-			if( pcDlgCancel->IsCanceled() ){
+			if (!ContinueGrepAfterDispatch(cancelDialog)) {
 				return -1;
 			}
 		}
@@ -1447,8 +1485,8 @@ int CGrepAgent::DoGrepFile(
 		// 2002/08/29 ファイルオープンの手前へ移動
 	
 		std::vector<std::pair<const wchar_t*, CLogicInt> > searchWords;
-		if( sSearchOption.bWordOnly ){
-			CSearchAgent::CreateWordList( searchWords, pszKey, nKeyLen );
+		if( sSearchOption.WholeWords() ){
+			CSearchAgent::CreateWordList( searchWords, pszKey, nKeyLen, sGrepOption.extendedEol );
 		}
 
 		// 注意 : cfl.ReadLine が throw する可能性がある
@@ -1467,16 +1505,12 @@ int CGrepAgent::DoGrepFile(
 				dwNow = ::GetTickCount();
 				if ( dwNow - m_dwTickUICheck > UICHECK_INTERVAL_MILLISEC ) {
 					m_dwTickUICheck = dwNow;
-					if (!::BlockingHook( pcDlgCancel->GetHwnd() )) {
-						return -1;
-					}
-					/* 中断ボタン押下チェック */
-					if( pcDlgCancel->IsCanceled() ){
+					if (!ContinueGrepAfterDispatch(cancelDialog)) {
 						return -1;
 					}
 					//	2003.06.23 Moca 表示設定をチェック
-					CEditWnd::getInstance()->SetDrawSwitchOfAllViews(
-						0 != ::IsDlgButtonChecked( pcDlgCancel->GetHwnd(), IDC_CHECK_REALTIMEVIEW )
+					pcViewDst->Frame().SetDrawSwitchOfAllViews(
+						0 != ::IsDlgButtonChecked( cancelDialog.GetHwnd(), IDC_CHECK_REALTIMEVIEW )
 					);
 					// 2002/08/30 Moca 進行状態を表示する(5MB以上)
 					if( 5000000 < cfl.GetFileSize() ){
@@ -1487,20 +1521,20 @@ int CGrepAgent::DoGrepFile(
 							::auto_sprintf( szWork, L" (%3d%%)", nPercent );
 							std::wstring str;
 							str = str + pszFile + szWork;
-							ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURFILE, str.c_str() );
+							ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURFILE, str.c_str() );
 						}
 					}else{
-						ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURFILE, pszFile );
+						ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURFILE, pszFile );
 					}
-					::SetDlgItemInt( pcDlgCancel->GetHwnd(), IDC_STATIC_HITCOUNT, *pnHitCount, FALSE );
-					ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURPATH, pszFolder );
+					::SetDlgItemInt( cancelDialog.GetHwnd(), IDC_STATIC_HITCOUNT, *pnHitCount, FALSE );
+					ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURPATH, pszFolder );
 				}
 			}
 			int nHitOldLine = nHitCount;
 			int nHitCountOldLine = *pnHitCount;
 
 			/* 正規表現検索 */
-			if( sSearchOption.bRegularExp ){
+			if( sSearchOption.UsesRegex() ){
 				int nIndex = 0;
 #ifdef _DEBUG
 				int nIndexPrev = -1;
@@ -1556,7 +1590,7 @@ int CGrepAgent::DoGrepFile(
 				}
 			}
 			/* 単語のみ検索 */
-			else if( sSearchOption.bWordOnly ){
+			else if( sSearchOption.WholeWords() ){
 				/*
 					2002/02/23 Norio Nakatani
 					単語単位のGrepを試験的に実装。単語はWhereCurrentWord()で判別してますので、
@@ -1569,7 +1603,7 @@ int CGrepAgent::DoGrepFile(
 				int nMatchLen;
 				int nIdx = 0;
 				// Jun. 26, 2003 genta 無駄なwhileは削除
-				while( ( pszRes = CSearchAgent::SearchStringWord(pLine, nLineLen, nIdx, searchWords, sSearchOption.bLoHiCase, &nMatchLen) ) != nullptr ){
+				while( ( pszRes = CSearchAgent::SearchStringWord(pLine, nLineLen, nIdx, searchWords, sSearchOption.MatchCase(), &nMatchLen, sGrepOption.extendedEol) ) != nullptr ){
 					nIdx = int(pszRes - pLine + nMatchLen);
 					++nHitCount;
 					++(*pnHitCount);
@@ -1711,7 +1745,6 @@ public:
 		,bBom(bBom_)
 		,bOldSave(bOldSave_)
 		,bufferSize(0)
-		,out(nullptr)
 		,pcCodeBase(CCodeFactory::CreateCodeBase(code_,0))
 		,memMessage(message)
 	{
@@ -1734,7 +1767,7 @@ public:
 	{
 		if( !out ){
 			try{
-				out = new CBinaryOutputStream(name.c_str(), true);
+				out = std::make_unique<CBinaryOutputStream>(name.c_str(), true);
 			}catch( const CError_FileOpen& ){
 				throw CError_WriteFileOpen();
 			}
@@ -1760,9 +1793,7 @@ public:
 	void Close()
 	{
 		if( nHitCount && out ){
-			out->Close();
-			delete out;
-			out = nullptr;
+			out.reset();
 			if( bOldSave ){
 				std::wstring oldFile = fileName;
 				oldFile += L".skrold";
@@ -1796,9 +1827,7 @@ public:
 	~CWriteData()
 	{
 		if( out ){
-			out->Close();
-			delete out;
-			out = nullptr;
+			out.reset();
 			::DeleteFile( name.c_str() );
 		}
 	}
@@ -1810,7 +1839,7 @@ private:
 	bool bOldSave;
 	size_t bufferSize;
 	std::deque<CNativeW> buffer;
-	CBinaryOutputStream* out;
+	std::unique_ptr<CBinaryOutputStream> out;
 	std::unique_ptr<CCodeBase> pcCodeBase;
 	CNativeW&	memMessage;
 };
@@ -1821,7 +1850,7 @@ private:
 */
 int CGrepAgent::DoGrepReplaceFile(
 	CEditView*				pcViewDst,
-	CDlgCancel*				pcDlgCancel,
+	const CDlgCancel&		cancelDialog,
 	const wchar_t*			pszKey,
 	const CNativeW&			cmGrepReplace,
 	const WCHAR*			pszFile,
@@ -1840,82 +1869,66 @@ int CGrepAgent::DoGrepReplaceFile(
 	CNativeW&				cUnicodeBuffer
 )
 {
-	LONGLONG	nLine = 0;
 	int		nHitCount = 0;
-	ECodeType	nCharCode;
 	BOOL	bOutFileName = FALSE;
 	CEol	cEol;
-	int		nEolCodeLen;
-	int		nOldPercent = 0;
 	auto nKeyLen = int(wcslen(pszKey));
-	const WCHAR*	pszCodeName = L"";
 
 	const STypeConfigMini* type = nullptr;
 	if( !CDocTypeManager().GetTypeConfigMini( CDocTypeManager().GetDocumentTypeOfPath( pszFile ), &type ) ){
 		return -1;
 	}
-	CFileLoad	cfl( type->m_encoding );	// 2012/12/18 Uchi 検査するファイルのデフォルトの文字コードを取得する様に
-	bool bBom;
+	CFileLoad	cfl( type->Encoding() );	// 2012/12/18 Uchi 検査するファイルのデフォルトの文字コードを取得する様に
 	// ファイル名表示
-	const WCHAR* pszDispFilePath = ( sGrepOption.bGrepSeparateFolder || sGrepOption.bGrepOutputBaseFolder ) ? pszRelPath : pszFullPath;
+	const WCHAR* pszDispFilePath = sGrepOption.headings.UsesRelativeFilePath() ? pszRelPath : pszFullPath;
 
 	try{
 		// ファイルを開く
 		// FileCloseで明示的に閉じるが、閉じていないときはデストラクタで閉じる
 		// 2003.06.10 Moca 文字コード判定処理もFileOpenで行う
-		nCharCode = cfl.FileOpen( pszFullPath, true, sGrepOption.nGrepCharSet, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode(), &bBom );
+		bool bBom = false;
+		const ECodeType nCharCode = cfl.FileOpen( pszFullPath, true, sGrepOption.nGrepCharSet, sGrepOption.autoMimeDecode, &bBom );
 		CWriteData output(nHitCount, pszFullPath, nCharCode, bBom, sGrepOption.bGrepBackup, cmemMessage );
-		WCHAR szCpName[100];
-		{
-			if( CODE_AUTODETECT == sGrepOption.nGrepCharSet ){
-				if( IsValidCodeType(nCharCode) ){
-					wcscpy( szCpName, CCodeTypeName(nCharCode).Bracket() );
-					pszCodeName = szCpName;
-				}else{
-					CCodePage::GetNameBracket(szCpName, nCharCode);
-					pszCodeName = szCpName;
-				}
+		WCHAR szCpName[100]{};
+		if( CODE_AUTODETECT == sGrepOption.nGrepCharSet ){
+			if( IsValidCodeType(nCharCode) ){
+				wcscpy( szCpName, CCodeTypeName(nCharCode).Bracket() );
+			}else{
+				CCodePage::GetNameBracket(szCpName, nCharCode);
 			}
 		}
 		/* 処理中のユーザー操作を可能にする */
-		if( !::BlockingHook( pcDlgCancel->GetHwnd() ) ){
+		if (!ContinueGrepAfterDispatch(cancelDialog)) {
 			return -1;
 		}
-		/* 中断ボタン押下チェック */
-		if( pcDlgCancel->IsCanceled() ){
-			return -1;
-		}
-		int nOutputHitCount = 0;
 
 		std::vector<std::pair<const wchar_t*, CLogicInt> > searchWords;
-		if( sSearchOption.bWordOnly ){
-			CSearchAgent::CreateWordList( searchWords, pszKey, nKeyLen );
+		if( sSearchOption.WholeWords() ){
+			CSearchAgent::CreateWordList( searchWords, pszKey, nKeyLen, sGrepOption.extendedEol );
 		}
 
 		CNativeW cOutBuffer;
+		LONGLONG nLine = 0;
+		int nOldPercent = 0;
 		// 注意 : cfl.ReadLine が throw する可能性がある
 		while( RESULT_FAILURE != cfl.ReadLine( &cUnicodeBuffer, &cEol ) )
 		{
 			const wchar_t*	pLine = cUnicodeBuffer.GetStringPtr();
 			int		nLineLen = cUnicodeBuffer.GetStringLength();
 
-			nEolCodeLen = cEol.GetLen();
+			const int nEolCodeLen = cEol.GetLen();
 			++nLine;
 
 			DWORD dwNow = ::GetTickCount();
 			if( dwNow - m_dwTickUICheck > UICHECK_INTERVAL_MILLISEC ){
 				m_dwTickUICheck = dwNow;
 				/* 処理中のユーザー操作を可能にする */
-				if( !::BlockingHook( pcDlgCancel->GetHwnd() ) ){
-					return -1;
-				}
-				/* 中断ボタン押下チェック */
-				if( pcDlgCancel->IsCanceled() ){
+				if (!ContinueGrepAfterDispatch(cancelDialog)) {
 					return -1;
 				}
 				//	2003.06.23 Moca 表示設定をチェック
-				CEditWnd::getInstance()->SetDrawSwitchOfAllViews(
-					0 != ::IsDlgButtonChecked( pcDlgCancel->GetHwnd(), IDC_CHECK_REALTIMEVIEW )
+				pcViewDst->Frame().SetDrawSwitchOfAllViews(
+					0 != ::IsDlgButtonChecked( cancelDialog.GetHwnd(), IDC_CHECK_REALTIMEVIEW )
 				);
 				// 2002/08/30 Moca 進行状態を表示する(5MB以上)
 				if( 5000000 < cfl.GetFileSize() ){
@@ -1926,7 +1939,7 @@ int CGrepAgent::DoGrepReplaceFile(
 						::auto_sprintf( szWork, L" (%3d%%)", nPercent );
 						std::wstring str;
 						str = str + pszFile + szWork;
-						ApiWrap::DlgItem_SetText( pcDlgCancel->GetHwnd(), IDC_STATIC_CURFILE, str.c_str() );
+						ApiWrap::DlgItem_SetText( cancelDialog.GetHwnd(), IDC_STATIC_CURFILE, str.c_str() );
 					}
 				}
 			}
@@ -1937,7 +1950,7 @@ int CGrepAgent::DoGrepReplaceFile(
 			}
 
 			/* 正規表現検索 */
-			if( sSearchOption.bRegularExp ){
+			if( sSearchOption.UsesRegex() ){
 				int nIndex = 0;
 				int nIndexOld = nIndex;
 				int nMatchNum = 0;
@@ -1957,12 +1970,12 @@ int CGrepAgent::DoGrepReplaceFile(
 					if( bOutput ){
 						OutputPathInfo(
 							cmemMessage, sGrepOption,
-							pszFullPath, pszBaseFolder, pszFolder, pszRelPath, pszCodeName,
+							pszFullPath, pszBaseFolder, pszFolder, pszRelPath, szCpName,
 							bOutputBaseFolder, bOutputFolderName, bOutFileName
 						);
 						/* Grep結果を、cmemMessageに格納する */
 						SetGrepResult(
-							cmemMessage, pszDispFilePath, pszCodeName,
+							cmemMessage, pszDispFilePath, szCpName,
 							nLine, nIndex + 1,
 							pLine, nLineLen, nEolCodeLen,
 							pLine + nIndex, matchlen,
@@ -2004,7 +2017,7 @@ int CGrepAgent::DoGrepReplaceFile(
 				}
 			}
 			/* 単語のみ検索 */
-			else if( sSearchOption.bWordOnly ){
+			else if( sSearchOption.WholeWords() ){
 				/*
 					2002/02/23 Norio Nakatani
 					単語単位のGrepを試験的に実装。単語はWhereCurrentWord()で判別してますので、
@@ -2019,17 +2032,17 @@ int CGrepAgent::DoGrepReplaceFile(
 				int nIdx = 0;
 				int nOutputPos = 0;
 				// Jun. 26, 2003 genta 無駄なwhileは削除
-				while ((pszRes = CSearchAgent::SearchStringWord(pLine, nLineLen, nIdx, searchWords, sSearchOption.bLoHiCase, &nMatchLen))) {
+				while ((pszRes = CSearchAgent::SearchStringWord(pLine, nLineLen, nIdx, searchWords, sSearchOption.MatchCase(), &nMatchLen, sGrepOption.extendedEol))) {
 					nIdx = int(pszRes - pLine + nMatchLen);
 					if( bOutput ){
 						OutputPathInfo(
 							cmemMessage, sGrepOption,
-							pszFullPath, pszBaseFolder, pszFolder, pszRelPath, pszCodeName,
+							pszFullPath, pszBaseFolder, pszFolder, pszRelPath, szCpName,
 							bOutputBaseFolder, bOutputFolderName, bOutFileName
 						);
 						/* Grep結果を、cmemMessageに格納する */
 						SetGrepResult(
-							cmemMessage, pszDispFilePath, pszCodeName,
+							cmemMessage, pszDispFilePath, szCpName,
 							//	Jun. 25, 2002 genta
 							//	桁位置は1始まりなので1を足す必要がある
 							nLine, int(pszRes - pLine + 1), pLine, nLineLen, nEolCodeLen,
@@ -2068,12 +2081,12 @@ int CGrepAgent::DoGrepReplaceFile(
 					if( bOutput ){
 						OutputPathInfo(
 							cmemMessage, sGrepOption,
-							pszFullPath, pszBaseFolder, pszFolder, pszRelPath, pszCodeName,
+							pszFullPath, pszBaseFolder, pszFolder, pszRelPath, szCpName,
 							bOutputBaseFolder, bOutputFolderName, bOutFileName
 						);
 						/* Grep結果を、cmemMessageに格納する */
 						SetGrepResult(
-							cmemMessage, pszDispFilePath, pszCodeName,
+							cmemMessage, pszDispFilePath, szCpName,
 							nLine, nColumn + nColumnPrev + 1, pLine, nLineLen, nEolCodeLen,
 							pszRes, nKeyLen,
 							sGrepOption
@@ -2105,7 +2118,6 @@ int CGrepAgent::DoGrepReplaceFile(
 			if( 0 < cmemMessage.GetStringLength() &&
 				(::GetTickCount() - m_dwTickAddTail > ADDTAIL_INTERVAL_MILLISEC)
 			){
-				nOutputHitCount = nHitCount;
 				AddTail( pcViewDst, cmemMessage, sGrepOption.bGrepStdout );
 				cmemMessage._SetStringLength(0);
 			}

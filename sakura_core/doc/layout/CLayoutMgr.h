@@ -26,6 +26,7 @@
 
 #include <Windows.h>// 2002/2/10 aroka
 #include <vector>
+#include <memory>
 #include <memory_resource>
 #include <atomic>
 #include <cstdint>
@@ -41,7 +42,7 @@
 #include "util/container.h"
 #include "util/design_template.h"
 #include "charset/charcode.h"
-#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 
 class CBregexp;// 2002/2/10 aroka
 class CLayout;// 2002/2/10 aroka
@@ -61,30 +62,50 @@ enum EKinsokuType {
 	KINSOKU_TYPE_KINSOKU_KUTO,		//!< 句読点ぶら下げ中
 };
 
-struct LayoutReplaceArg {
-	CLayoutRange	sDelRange;		//!< [in]削除範囲。レイアウト単位。
-	COpeLineData*	pcmemDeleted;	//!< [out]削除されたデータ
-	COpeLineData*	pInsData;		//!< [in,out]挿入するデータ
-	CLayoutInt		nAddLineNum;	//!< [out] 再描画ヒント レイアウト行の増減
-	CLayoutInt		nModLineFrom;	//!< [out] 再描画ヒント 変更されたレイアウト行From(レイアウト行の増減が0のとき使う)
-	CLayoutInt		nModLineTo;		//!< [out] 再描画ヒント 変更されたレイアウト行To(レイアウト行の増減が0のとき使う)
-	CLayoutPoint	ptLayoutNew;	//!< [out]挿入された部分の次の位置の位置(レイアウト桁位置, レイアウト行)
-	int				nDelSeq;		//!< [in]削除行のOpeシーケンス
-	int				nInsSeq;		//!< [out]挿入行の元のシーケンス
+//! The text owner may consume inserted data and populate the caller's undo buffer.
+struct LayoutReplaceArg final {
+	const CLayoutRange sDelRange;
+	COpeLineData* const pcmemDeleted{};
+	COpeLineData* const pInsData{};
+	const int nDelSeq{};
+};
+
+//! Publish position, undo sequence and repaint hints only after relayout.
+struct LayoutReplaceResult final {
+	const CLayoutInt nAddLineNum{};
+	const CLayoutInt nModLineFrom{};
+	const CLayoutInt nModLineTo{};
+	const CLayoutPoint ptLayoutNew;
+	const int nInsSeq{};
+	const bool repaintFollowingLine{};
 };
 
 // 編集時のテキスト最大幅算出用		// 2009.08.28 nasukoji
-struct CalTextWidthArg {
-	CLayoutPoint	ptLayout;		//!< 編集開始位置
-	CLayoutInt		nDelLines;		//!< 削除に関係する行数 - 1（負数の時削除なし）
-	CLayoutInt		nAllLinesOld;	//!< 編集前のテキスト行数
-	BOOL			bInsData;		//!< 追加文字列あり
+struct CalTextWidthArg final {
+	const CLayoutPoint ptLayout;    //!< 編集開始位置
+	const CLayoutInt nDelLines{};     //!< 削除に関係する行数 - 1（負数の時削除なし）
+	const CLayoutInt nAllLinesOld{};  //!< 編集前のテキスト行数
+	const bool bInsData{};            //!< 追加文字列あり
 };
 
-class CLogicPointEx: public CLogicPoint{
+class CLogicPointEx final : public CLogicPoint {
 public:
-	CLayoutInt ext;	//!< ピクセル幅
-	CLayoutXInt haba;	//!< ext設定時の１文字の幅
+	void ClearPixelOffset() noexcept { m_offset = CLayoutInt(0); }
+	void SetPixelOffset(CLayoutInt offset, CLayoutXInt width) noexcept
+	{
+		m_offset = offset;
+		m_characterWidth = width;
+	}
+	[[nodiscard]] int ScaledPixelOffset(CLayoutXInt width) const noexcept
+	{
+		if (m_offset <= 0 || m_characterWidth <= 0) return 0;
+		return std::max(0, ::MulDiv(static_cast<Int>(m_offset), static_cast<Int>(width),
+			static_cast<Int>(m_characterWidth)));
+	}
+
+private:
+	CLayoutInt m_offset{0};
+	CLayoutXInt m_characterWidth{0};
 };
 
 /*-----------------------------------------------------------------------
@@ -98,12 +119,12 @@ public:
 class CLayoutMgr : public CProgressSubject
 {
 private:
-	typedef CLayoutInt (CLayoutMgr::*CalcIndentProc)( CLayout* );
+	typedef CLayoutInt (CLayoutMgr::*CalcIndentProc)( const CLayout* ) const;
 
 public:
 	//生成と破棄
 	CLayoutMgr();
-	~CLayoutMgr();
+	~CLayoutMgr() override;
 	void Create( CEditDoc*, CDocLineMgr* );
 	void Init();
 	void _Empty();
@@ -165,7 +186,8 @@ public:
 	CKetaXInt  GetActualTabSpaceKetas(CKetaXInt pos) const { return GetTabSpaceKetas() - pos % GetTabSpaceKetas(); }
 
 	CMemoryIterator CreateCMemoryIterator(const CLayout* pcLayout) const {
-		return CMemoryIterator(pcLayout, this->GetTabSpace(), this->m_tsvInfo, this->GetWidthPerKeta(), this->GetCharSpacing());
+		return CMemoryIterator(pcLayout, this->GetTabSpace(), this->m_tsvInfo, this->GetWidthPerKeta(),
+			this->GetCharSpacing(), m_enableExtendedEol);
 	}
 
 	/*! 次のTABまたはカンマ位置までの幅
@@ -174,20 +196,12 @@ public:
 		@return 次のTAB位置までの文字数．1～TAB幅
 	 */
 	CLayoutInt GetActualTsvSpace(CLayoutInt pos, wchar_t ch) const {
-		CLayoutInt tabPadding = m_nCharLayoutXPerKeta - 1;
-		if (m_tsvInfo.m_nTsvMode == TSV_MODE_NONE && ch == WCODE::TAB) {
+		if (m_tsvInfo.IsSeparator(ch)) return m_tsvInfo.GetActualTabLength(pos);
+		const CLayoutInt tabPadding = m_nCharLayoutXPerKeta - 1;
+		if (m_tsvInfo.Mode() == TSV_MODE_NONE && ch == WCODE::TAB) {
 			return GetTabSpace() + tabPadding - ((pos + tabPadding) % GetTabSpace());
 		}
-		else if (m_tsvInfo.m_nTsvMode == TSV_MODE_CSV && ch == WCODE::TAB) {
-			return tabPadding;
-		}
-		else if ((m_tsvInfo.m_nTsvMode == TSV_MODE_TSV && ch == WCODE::TAB)
-			|| (m_tsvInfo.m_nTsvMode == TSV_MODE_CSV && ch == L',')) {
-			return CLayoutInt(m_tsvInfo.GetActualTabLength(pos, m_tsvInfo.m_nMaxCharLayoutX));
-		}
-		else {
-			return tabPadding;
-		}
+		return tabPadding;
 	}
 
 	//	Aug. 14, 2005 genta
@@ -222,11 +236,7 @@ public:
 	void LogicToLayoutEx( const CLogicPointEx& ptLogicEx, CLayoutPoint* pptLayout, CLayoutInt nLineHint = CLayoutInt(0) )
 	{
 		LogicToLayout( ptLogicEx, pptLayout, nLineHint );
-		if( 0 < ptLogicEx.ext ){
-			// 文字幅換算をする
-			int ext = std::max(0, ::MulDiv((Int)ptLogicEx.ext, (Int)m_nCharLayoutXPerKeta, (Int)ptLogicEx.haba));
-			pptLayout->x += ext;
-		}
+		pptLayout->x += ptLogicEx.ScaledPixelOffset(m_nCharLayoutXPerKeta);
 	}
 	void LogicToLayout( const CLogicPoint& ptLogic, CLayoutPoint* pptLayout, CLayoutInt nLineHint = CLayoutInt(0) );
 	void LogicToLayout( const CLogicRange& rangeLogic, CLayoutRange* prangeLayout )
@@ -275,9 +285,7 @@ public:
 	);
 
 	/* 文字列置換 */
-	void ReplaceData_CLayoutMgr(
-		LayoutReplaceArg*	pArg
-	);
+	[[nodiscard]] LayoutReplaceResult ReplaceData_CLayoutMgr(const LayoutReplaceArg& edit);
 
 	BOOL CalculateTextWidth( BOOL bCalLineLen = TRUE, CLayoutInt nStart = CLayoutInt(-1), CLayoutInt nEnd = CLayoutInt(-1) );	/* テキスト最大幅を算出する */		// 2009.08.28 nasukoji
 	void ClearLayoutLineWidth( void );				/* 各行のレイアウト行長の記憶をクリアする */		// 2009.08.28 nasukoji
@@ -293,8 +301,7 @@ public:
 		return CNativeW::GetColmOfChar( pData, nDataLen, i, bEnableExtEol ) + nSpace;
 	}
 	CLayoutXInt GetLayoutXOfChar( const wchar_t* pData, int nDataLen, int i ) const {
-		return GetLayoutXOfChar( pData, nDataLen, i,
-			GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol );
+		return GetLayoutXOfChar(pData, nDataLen, i, m_enableExtendedEol);
 	}
 	CLayoutXInt GetLayoutXOfChar( const CStringRef& str, int i ) const {
 		return GetLayoutXOfChar(str.GetPtr(), str.GetLength(), i);
@@ -318,36 +325,41 @@ protected:
 	void ShiftLogicalLineNum( CLayout* , CLogicInt );	/* 指定行より後の行のレイアウト情報について、論理行番号を指定行数だけシフトする */
 
 	//部品
-	struct SLayoutWork{
+private:
+	// One pass owns the wrapping cursor. Only its layout callbacks may modify
+	// the cursor while per-line state is reset together in BeginLine.
+	class SLayoutWork final {
+		friend class CLayoutMgr;
+		void BeginLine();
 		//毎ループ初期化
-		EKinsokuType	eKinsokuType;
-		CLogicInt		nPos;
-		CLogicInt		nBgn;
+		EKinsokuType	eKinsokuType{};
+		CLogicInt		nPos{};
+		CLogicInt		nBgn{};
 		CStringRef		cLineStr;
-		CLogicInt		nWordBgn;
-		CLogicInt		nWordLen;
-		CLayoutInt		nPosX;
-		CLayoutInt		nIndent;
-		CLayout*		pLayoutCalculated;
+		CLogicInt		nWordBgn{};
+		CLogicInt		nWordLen{};
+		CLayoutInt		nPosX{};
+		CLayoutInt		nIndent{};
+		CLayout*		pLayoutCalculated{};
 
 		//ループ外
-		CDocLine*		pcDocLine;
-		CLayout*		pLayout;
-		CColorStrategy*	pcColorStrategy;
-		EColorIndexType	colorPrev;
+		CDocLine*		pcDocLine{};
+		CLayout*		pLayout{};
+		CColorStrategy*	pcColorStrategy{};
+		EColorIndexType	colorPrev{ COLORIDX_DEFAULT };
 		CLayoutExInfo	exInfoPrev;
-		CLogicInt		nCurLine;
-		bool			bTraceStartupCost;
+		CLogicInt		nCurLine{};
+		bool			bTraceStartupCost{};
 
 		//ループ外 (DoLayoutのみ)
 //		CLogicInt		nLineNum;
 
 		//ループ外 (DoLayout_Rangeのみ)
-		bool			bNeedChangeCOMMENTMODE;
-		CLayoutInt		nModifyLayoutLinesNew;
+		bool			bNeedChangeCOMMENTMODE{};
+		CLayoutInt		nModifyLayoutLinesNew{};
 		
 		//ループ外 (DoLayout_Range引数)
-		CLayoutInt*		pnExtInsLineNum;
+		CLayoutInt*		pnExtInsLineNum{};
 		CLogicPoint		ptDelLogicalFrom;
 
 		//関数
@@ -373,9 +385,9 @@ private:
 	bool IsKinsokuTail( wchar_t wc ) const;	// 行末禁則文字をチェックする
 	bool IsKinsokuKuto( wchar_t wc ) const;	// 句読点文字をチェックする
 	//	Oct. 1, 2002 genta インデント幅計算関数群
-	CLayoutInt getIndentOffset_Normal( CLayout* pLayoutPrev );
-	CLayoutInt getIndentOffset_Tx2x( CLayout* pLayoutPrev );
-	CLayoutInt getIndentOffset_LeftSpace( CLayout* pLayoutPrev );
+	CLayoutInt ContinuationIndent( const CLayout* pLayoutPrev ) const;
+	CLayoutInt getIndentOffset_Tx2x( const CLayout* pLayoutPrev ) const;
+	CLayoutInt getIndentOffset_LeftSpace( const CLayout* pLayoutPrev ) const;
 	void _Prepare( const CLayoutMgr& other, CDocLineMgr* lines );
 	void _AppendAsMove( CLayoutMgr& other );
 
@@ -385,7 +397,7 @@ protected:
 	*/
 	//@@@ 2002.09.23 YAZAKI
 	// 2009.08.28 nasukoji	nPosX引数追加
-	CLayout* CreateLayout( CDocLine* pCDocLine, CLogicPoint ptLogicPos, CLogicInt nLength, EColorIndexType nTypePrev, CLayoutInt nIndent, CLayoutInt nPosX, CLayoutExInfo& );
+	CLayout* CreateLayout( const CDocLine* pCDocLine, CLogicPoint ptLogicPos, CLogicInt nLength, EColorIndexType nTypePrev, CLayoutInt nIndent, CLayoutInt nPosX, CLayoutExInfo& );
 	CLayout* InsertLineNext( CLayout*, CLayout* );
 	void AddLineBottom( CLayout* );
 
@@ -394,7 +406,11 @@ protected:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 public:
 	CDocLineMgr*			m_pcDocLineMgr;	/* 行バッファ管理マネージャ */
-	CTsvModeInfo			m_tsvInfo;
+	[[nodiscard]] const CTsvModeInfo& TabStops() const noexcept { return m_tsvInfo; }
+	void RebuildTabStops(int mode) { m_tsvInfo.Rebuild(mode, m_pcDocLineMgr); }
+
+private:
+	CTsvModeInfo m_tsvInfo;
 
 protected:
 	// 2002.10.07 YAZAKI add m_nLineTypeBot
@@ -428,8 +444,27 @@ protected:
 	bool					m_lastFullLayoutCompleted = false;
 	bool					m_freshLoadLayoutComplete = false;
 
-	mutable CLayoutInt		m_nPrevReferLine;
-	mutable CLayout*		m_pLayoutPrevRefer;
+	// A worker owns its chain and cursor, even when several workers share the
+	// allocation pool. A lookup only changes the cursor, never the chain.
+	class LineCursor final {
+	public:
+		void Reset() noexcept { Anchor(CLayoutInt(0), nullptr); }
+		void Anchor(CLayoutInt index, const CLayout* line) noexcept
+		{
+			m_index = index;
+			m_line = line;
+		}
+		[[nodiscard]] const CLayout* Find(CLayoutInt index, CLayoutInt count,
+			const CLayout* top, const CLayout* bottom) noexcept;
+		[[nodiscard]] CLayoutInt HintFor(CLogicInt logical, CLayoutInt hint) const noexcept;
+	private:
+		CLayoutInt m_index{ 0 };
+		const CLayout* m_line = nullptr;
+	};
+	std::unique_ptr<LineCursor> m_cursor = std::make_unique<LineCursor>();
+
+	// A full layout or edit resolves the setting once for all columns and workers.
+	bool m_enableExtendedEol = false;
 	
 	// EOFカーソル位置を記憶する(_DoLayout/DoLayout_Rangeで無効にする)	//2006.10.01 Moca
 	CLayoutInt				m_nEOFLine; //!< EOF行数

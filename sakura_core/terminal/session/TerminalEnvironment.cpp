@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "terminal/session/TerminalEnvironment.h"
 
 #include <algorithm>
@@ -106,10 +107,9 @@ bool ContainsOverrideName(
 	std::size_t before,
 	std::wstring_view name ) noexcept
 {
-	for( std::size_t index = 0; index < before; ++index ) {
-		if( EqualName(overrides[index].name, name) ) return true;
-	}
-	return false;
+	return std::ranges::any_of(overrides.first(before), [name](const auto& mutation) {
+		return EqualName(mutation.Name(), name);
+	});
 }
 
 bool IsValidPathDirectory( std::wstring_view value )
@@ -153,15 +153,15 @@ TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 	const TerminalLaunchOptions& options,
 	std::span<const std::wstring> inheritedEntries )
 {
-	if( options.environmentOverrides.size() > kMaximumOverrides ) {
+	if( options.EnvironmentOverrides().size() > kMaximumOverrides ) {
 		return Failure(TerminalEnvironmentBuildStatus::InvalidOverride);
 	}
-	if( options.prependPathDirectories.size() > kMaximumPathDirectories ) {
+	if( options.PrependPathDirectories().size() > kMaximumPathDirectories ) {
 		return Failure(TerminalEnvironmentBuildStatus::InvalidPathDirectory);
 	}
 
 	std::vector<std::wstring> entries;
-	entries.reserve(inheritedEntries.size() + options.environmentOverrides.size() + 3);
+	entries.reserve(inheritedEntries.size() + options.EnvironmentOverrides().size() + 3);
 	for( const auto& entry : inheritedEntries ) {
 		if( entry.empty() || ContainsNul(entry) || entry.find(L'=') == std::wstring::npos ) continue;
 		const auto name = EntryName(entry);
@@ -180,23 +180,23 @@ TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 	if( colorTerm == entries.end() || colorTerm->size() <= 10 ) SetEntry(entries, L"COLORTERM", L"truecolor");
 	if( FindEntry(entries, L"TERM_PROGRAM") == entries.end() ) SetEntry(entries, L"TERM_PROGRAM", L"sakura-editor");
 
-	for( std::size_t index = 0; index < options.environmentOverrides.size(); ++index ) {
-		const auto& mutation = options.environmentOverrides[index];
-		if( !IsValidVariableName(mutation.name)
-			|| (mutation.value && !IsValidVariableValue(*mutation.value))
-			|| ContainsOverrideName(options.environmentOverrides, index, mutation.name) ) {
+	for( std::size_t index = 0; index < options.EnvironmentOverrides().size(); ++index ) {
+		const auto& mutation = options.EnvironmentOverrides()[index];
+		if( !IsValidVariableName(mutation.Name())
+			|| (mutation.Value() && !IsValidVariableValue(*mutation.Value()))
+			|| ContainsOverrideName(options.EnvironmentOverrides(), index, mutation.Name()) ) {
 			return Failure(TerminalEnvironmentBuildStatus::InvalidOverride);
 		}
-		if( mutation.value ) SetEntry(entries, mutation.name, *mutation.value);
-		else RemoveEntry(entries, mutation.name);
+		if( mutation.Value() ) SetEntry(entries, mutation.Name(), *mutation.Value());
+		else RemoveEntry(entries, mutation.Name());
 	}
 
-	if( !options.prependPathDirectories.empty() ) {
+	if( !options.PrependPathDirectories().empty() ) {
 		std::wstring prefix;
 		const auto path = FindEntry(entries, L"PATH");
 		const auto inheritedPath = path != entries.end() && path->size() > 5
 			? std::wstring_view(*path).substr(5) : std::wstring_view{};
-		for( const auto& directory : options.prependPathDirectories ) {
+		for( const auto& directory : options.PrependPathDirectories() ) {
 			if( !IsValidPathDirectory(directory) ) {
 				return Failure(TerminalEnvironmentBuildStatus::InvalidPathDirectory);
 			}
@@ -223,15 +223,14 @@ TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 		characterCount += entry.size() + 1;
 	}
 
-	TerminalEnvironmentBuildResult result;
-	result.status = TerminalEnvironmentBuildStatus::Succeeded;
-	result.block.reserve(characterCount);
+	std::vector<wchar_t> block;
+	block.reserve(characterCount);
 	for( const auto& entry : entries ) {
-		result.block.insert(result.block.end(), entry.begin(), entry.end());
-		result.block.push_back(L'\0');
+		block.insert(block.end(), entry.begin(), entry.end());
+		block.push_back(L'\0');
 	}
-	result.block.push_back(L'\0');
-	return result;
+	block.push_back(L'\0');
+	return { TerminalEnvironmentBuildStatus::Succeeded, std::move(block) };
 }
 
 TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
@@ -240,15 +239,15 @@ TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 	const std::unique_ptr<wchar_t, decltype(&::FreeEnvironmentStringsW)> raw(
 		::GetEnvironmentStringsW(), &::FreeEnvironmentStringsW);
 	if( raw == nullptr ) return Failure(TerminalEnvironmentBuildStatus::ReadFailed);
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> TerminalEnvironmentBuildResult {
 		std::vector<std::wstring> entries;
 		for( const wchar_t* entry = raw.get(); *entry != L'\0'; entry += std::wcslen(entry) + 1 ) {
 			entries.emplace_back(entry);
 		}
 		return BuildTerminalEnvironmentBlock(options, entries);
-	} catch( ... ) {
+	}, [&]() -> TerminalEnvironmentBuildResult {
 		return Failure(TerminalEnvironmentBuildStatus::TooLarge);
-	}
+	});
 }
 
 } // namespace terminal

@@ -58,9 +58,21 @@ bool IsValidMetadataValue(const std::optional<std::string>& value) noexcept
 		&& IsValidUtf8(*value, false));
 }
 
-struct SnapshotReader final {
+class SnapshotReader final {
 	const std::vector<std::uint8_t>& bytes;
 	std::size_t offset{};
+
+public:
+	explicit SnapshotReader(const std::vector<std::uint8_t>& source) noexcept : bytes(source) {}
+
+	[[nodiscard]] bool ReadHeader() noexcept
+	{
+		const auto& magic = kOutputServiceRustSnapshotMagicV1;
+		if (offset != 0 || Remaining() < magic.size()
+			|| !std::equal(magic.begin(), magic.end(), bytes.begin())) return false;
+		offset = magic.size();
+		return true;
+	}
 
 	[[nodiscard]] std::size_t Remaining() const noexcept
 	{
@@ -125,70 +137,69 @@ std::optional<OutputServiceSnapshot> DecodeOutputServiceRustSnapshotV1(
 	const std::vector<std::uint8_t>& bytes)
 {
 	SnapshotReader reader{ bytes };
-	if (reader.Remaining() < kOutputServiceRustSnapshotMagicV1.size()
-		|| !std::equal(kOutputServiceRustSnapshotMagicV1.begin(),
-			kOutputServiceRustSnapshotMagicV1.end(), bytes.begin())) return std::nullopt;
-	reader.offset = kOutputServiceRustSnapshotMagicV1.size();
+	if (!reader.ReadHeader()) return std::nullopt;
 
-	OutputServiceSnapshot snapshot;
-	if (!reader.ReadU64(snapshot.revision)) return std::nullopt;
+	std::uint64_t revision{};
 	std::uint8_t stopped{};
-	if (!reader.ReadByte(stopped) || stopped > 1) return std::nullopt;
-	snapshot.stopped = stopped != 0;
-	if (!reader.ReadU64(snapshot.droppedNotificationCount)) return std::nullopt;
+	std::uint64_t dropped{};
+	if (!reader.ReadU64(revision) || !reader.ReadByte(stopped) || stopped > 1 || !reader.ReadU64(dropped)) {
+		return std::nullopt;
+	}
 
+	std::optional<std::string> active;
 	std::uint8_t activePresent{};
 	if (!reader.ReadByte(activePresent) || activePresent > 1) return std::nullopt;
 	if (activePresent != 0) {
-		std::string active;
-		if (!reader.ReadBytes(active) || !IsValidOutputStableId(active)) return std::nullopt;
-		snapshot.activeChannelId = std::move(active);
+		if (!reader.ReadBytes(active.emplace()) || !IsValidOutputStableId(*active)) return std::nullopt;
 	}
 
 	std::uint64_t channelCount{};
 	if (!reader.ReadU64(channelCount) || channelCount > reader.Remaining()
 		|| channelCount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) return std::nullopt;
-	snapshot.channels.reserve(static_cast<std::size_t>(channelCount));
+	std::vector<OutputChannelSnapshot> channels;
+	channels.reserve(static_cast<std::size_t>(channelCount));
 	for (std::uint64_t index = 0; index < channelCount; ++index) {
-		OutputChannelSnapshot channel;
-		if (!reader.ReadBytes(channel.channelId) || !reader.ReadBytes(channel.label)
-			|| !reader.ReadBytes(channel.owner.ownerId) || !reader.ReadU64(channel.owner.generation)) return std::nullopt;
-		if (!IsValidOutputStableId(channel.channelId) || !IsValidOutputStableId(channel.owner.ownerId)
-			|| channel.owner.generation == 0 || channel.label.empty()
-			|| channel.label.size() > kMaximumLabelBytes || !IsValidUtf8(channel.label, false)) return std::nullopt;
+		std::string id, label, ownerId;
+		std::uint64_t generation{};
+		if (!reader.ReadBytes(id) || !reader.ReadBytes(label)
+			|| !reader.ReadBytes(ownerId) || !reader.ReadU64(generation)) return std::nullopt;
+		OutputOwner owner{ std::move(ownerId), generation };
+		if (!IsValidOutputStableId(id) || !owner.IsValid() || label.empty()
+			|| label.size() > kMaximumLabelBytes || !IsValidUtf8(label, false)) return std::nullopt;
 		std::uint8_t kind{};
 		if (!reader.ReadByte(kind) || kind > SAKURA_OUTPUT_PROVIDER_CHANNEL_LOG) return std::nullopt;
-		channel.kind = static_cast<EOutputChannelKind>(kind);
-		if (!reader.ReadOptionalBytes(channel.metadata.languageId)
-			|| !reader.ReadOptionalBytes(channel.metadata.source)
-			|| !IsValidMetadataValue(channel.metadata.languageId)
-			|| !IsValidMetadataValue(channel.metadata.source)) return std::nullopt;
-		std::uint8_t visible{};
-		std::uint8_t preservedFocus{};
+		std::optional<std::string> language, source;
+		if (!reader.ReadOptionalBytes(language) || !reader.ReadOptionalBytes(source)
+			|| !IsValidMetadataValue(language) || !IsValidMetadataValue(source)) return std::nullopt;
+		std::uint8_t visible{}, preservedFocus{};
+		std::uint64_t droppedCharacters{};
+		std::string text;
 		if (!reader.ReadByte(visible) || visible > 1 || !reader.ReadByte(preservedFocus) || preservedFocus > 1
-			|| !reader.ReadU64(channel.droppedCharacterCount) || !reader.ReadBytes(channel.text)) return std::nullopt;
-		channel.visible = visible != 0;
-		channel.lastShowPreservedFocus = preservedFocus != 0;
+			|| !reader.ReadU64(droppedCharacters) || !reader.ReadBytes(text)) return std::nullopt;
 
 		std::uint64_t logCount{};
 		if (!reader.ReadU64(logCount) || logCount > reader.Remaining()
 			|| logCount > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) return std::nullopt;
-		channel.logEntries.reserve(static_cast<std::size_t>(logCount));
+		std::vector<OutputLogEntry> entries;
+		entries.reserve(static_cast<std::size_t>(logCount));
 		for (std::uint64_t logIndex = 0; logIndex < logCount; ++logIndex) {
 			std::uint32_t level{};
-			OutputLogEntry entry;
+			std::string message;
+			std::optional<std::string> entrySource;
 			if (!reader.ReadU32(level) || level > static_cast<std::uint32_t>(EOutputLogLevel::Error)
-				|| !reader.ReadBytes(entry.message) || entry.message.empty()
-				|| !IsValidUtf8(entry.message, true) || !reader.ReadOptionalBytes(entry.source)
-				|| !IsValidMetadataValue(entry.source)) return std::nullopt;
-			entry.level = static_cast<EOutputLogLevel>(level);
-			channel.logEntries.push_back(std::move(entry));
+				|| !reader.ReadBytes(message) || message.empty()
+				|| !IsValidUtf8(message, true) || !reader.ReadOptionalBytes(entrySource)
+				|| !IsValidMetadataValue(entrySource)) return std::nullopt;
+			entries.emplace_back(static_cast<EOutputLogLevel>(level), std::move(message), std::move(entrySource));
 		}
-		if (!reader.ReadBytes(channel.projectedText)) return std::nullopt;
-		snapshot.channels.push_back(std::move(channel));
+		std::string projectedText;
+		if (!reader.ReadBytes(projectedText)) return std::nullopt;
+		channels.emplace_back(std::move(id), std::move(label), std::move(owner), static_cast<EOutputChannelKind>(kind),
+			OutputChannelMetadata{ std::move(language), std::move(source) }, visible != 0, preservedFocus != 0,
+			droppedCharacters, std::move(text), std::move(entries), std::move(projectedText));
 	}
 	if (reader.Remaining() != 0) return std::nullopt;
-	return snapshot;
+	return OutputServiceSnapshot{ revision, stopped != 0, dropped, std::move(active), std::move(channels) };
 }
 
 } // namespace workbench::output

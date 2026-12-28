@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace platform::profiles {
 
@@ -33,7 +34,7 @@ enum class ProfileBootstrapSnapshotStatus : unsigned char {
 	InvalidResourceIdentity,
 };
 
-struct ProfileBootstrapSnapshotResult;
+class ProfileBootstrapSnapshotResult;
 
 //! Creates URI-only resource identities from a control-owned authority identity
 //! and its already-resolved legacy directory. This performs neither I/O nor
@@ -83,8 +84,8 @@ class ProfileBootstrapSnapshot final {
 public:
 	[[nodiscard]] const std::string& ProfileId() const noexcept { return m_profileId; }
 	[[nodiscard]] std::uint64_t AuthorityGeneration() const noexcept { return m_authorityGeneration; }
-	[[nodiscard]] ProfileBootstrapSnapshotSource Source() const noexcept { return ProfileBootstrapSnapshotSource::LegacyDirectoryBridge; }
-	[[nodiscard]] std::uint64_t RegistryRevision() const noexcept { return 0; }
+	[[nodiscard]] static constexpr ProfileBootstrapSnapshotSource Source() noexcept { return ProfileBootstrapSnapshotSource::LegacyDirectoryBridge; }
+	[[nodiscard]] static constexpr std::uint64_t RegistryRevision() noexcept { return 0; }
 	[[nodiscard]] const ProfileBootstrapResourceUris& Resources() const noexcept { return m_resources; }
 
 private:
@@ -104,14 +105,27 @@ private:
 };
 
 //! A snapshot is present if and only if status is Resolved.
-struct ProfileBootstrapSnapshotResult {
-	ProfileBootstrapSnapshotStatus status = ProfileBootstrapSnapshotStatus::InvalidProfileDirectory;
-	std::optional<ProfileBootstrapSnapshot> snapshot;
-
-	[[nodiscard]] bool Resolved() const noexcept
+class ProfileBootstrapSnapshotResult final {
+public:
+	[[nodiscard]] ProfileBootstrapSnapshotStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] bool Resolved() const noexcept { return m_snapshot.has_value(); }
+	[[nodiscard]] const auto& Snapshot() const & noexcept { return m_snapshot; }
+	[[nodiscard]] ProfileBootstrapSnapshot TakeSnapshot() &&
 	{
-		return status == ProfileBootstrapSnapshotStatus::Resolved && snapshot.has_value();
+		auto snapshot = std::move(m_snapshot).value();
+		m_snapshot.reset();
+		m_status = ProfileBootstrapSnapshotStatus::InvalidProfileDirectory;
+		return snapshot;
 	}
+
+private:
+	friend ProfileBootstrapSnapshotResult ResolveProfileBootstrapSnapshot(std::string, std::uint64_t, std::wstring_view);
+	explicit ProfileBootstrapSnapshotResult(ProfileBootstrapSnapshotStatus failure) : m_status(failure) {}
+	explicit ProfileBootstrapSnapshotResult(ProfileBootstrapSnapshot snapshot)
+		: m_status(ProfileBootstrapSnapshotStatus::Resolved), m_snapshot(std::move(snapshot)) {}
+
+	ProfileBootstrapSnapshotStatus m_status;
+	std::optional<ProfileBootstrapSnapshot> m_snapshot;
 };
 
 } // namespace platform::profiles

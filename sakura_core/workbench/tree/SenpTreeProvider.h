@@ -4,6 +4,7 @@
 
 #include "senp/SenpRuntimeSession.h"
 #include "workbench/tree/TreeViewModel.h"
+#include <utility>
 
 namespace workbench::tree {
 
@@ -66,12 +67,25 @@ private:
 	std::wstring m_commandId, m_title, m_icon;
 	std::vector<std::wstring> m_contains, m_equals;
 };
-struct SenpTreeProviderOptions final {
-	std::wstring viewId;
-	SenpTreeScope scope;
-	std::vector<std::wstring> commands;
-	std::shared_ptr<ISenpTreeRuntime> runtime;
-	std::vector<SenpTreeItemAction> itemActions{};
+//! Registration is a single grant. A subscriber cannot substitute the runtime,
+//! scope or command declarations after they have been checked.
+class SenpTreeProviderOptions final {
+public:
+	SenpTreeProviderOptions(std::wstring view, SenpTreeScope scope, std::vector<std::wstring> commands,
+		std::shared_ptr<ISenpTreeRuntime> runtime, std::vector<SenpTreeItemAction> actions = {})
+		: m_viewId(std::move(view)), m_scope(scope), m_commands(std::move(commands)),
+		m_runtime(std::move(runtime)), m_itemActions(std::move(actions)) {}
+	[[nodiscard]] const std::wstring& ViewId() const noexcept { return m_viewId; }
+	[[nodiscard]] const SenpTreeScope& Scope() const noexcept { return m_scope; }
+	[[nodiscard]] const auto& Commands() const noexcept { return m_commands; }
+	[[nodiscard]] const auto& Runtime() const noexcept { return m_runtime; }
+	[[nodiscard]] const auto& ItemActions() const noexcept { return m_itemActions; }
+private:
+	std::wstring m_viewId;
+	SenpTreeScope m_scope;
+	std::vector<std::wstring> m_commands;
+	std::shared_ptr<ISenpTreeRuntime> m_runtime;
+	std::vector<SenpTreeItemAction> m_itemActions;
 };
 
 //! One visible Tree View subscriber, serialized on its native composition thread.

@@ -15,6 +15,7 @@
 #include <list>
 #include <string>
 
+#include "cxx/WindowMessage.hpp"
 #include "env/CSakuraEnvironment.h"	//env::ShareDataClient
 #include "plugin/CPlugin.h"
 #include "util/design_template.h"
@@ -26,25 +27,26 @@ public:
 	// 操作
 	bool LoadAllPlugin(CommonSetting* common = nullptr);				//全プラグインを読み込む
 	void UnloadAllPlugin();				//全プラグインを解放する
-	bool SearchNewPlugin( CommonSetting& common, HWND hWndOwner );		//新規プラグインを導入する
-	int InstallPlugin( CommonSetting& common, const WCHAR* pszPluginName, HWND hWndOwner, std::wstring& errorMsg, bool bUpdate = false );	//プラグインの初期導入をする
-	bool InstZipPlugin( CommonSetting& common, HWND hWndOwner, const std::wstring& sZipName, bool bInSearch=false );		//Zipプラグインを追加する
+	//! One invocation borrows the draft settings and its owner page. A false
+	//! result for an archive also includes updating an already installed plugin.
+	bool SearchNewPlugin(CommonSetting& common, cxx::WindowMessage::Handle owner);
+	bool InstZipPlugin(CommonSetting& common, cxx::WindowMessage::Handle owner, const std::wstring& archive);
 	CPlugin* GetPlugin( int id );		//プラグインを取得する
-	void UninstallPlugin( CommonSetting& common, int id );		//プラグインを削除する
+	static void UninstallPlugin( CommonSetting& common, int id );		//プラグインを削除する
 
 private:
-	CPlugin* LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* pszPluginName, const WCHAR* pszLangName );	//プラグインを読み込む
-	bool RegisterPlugin( CPlugin* plugin );	//プラグインをCJackManagerに登録する
-	bool UnRegisterPlugin( CPlugin* plugin );	//プラグインのCJackManagerの登録を解除する
+	std::unique_ptr<CPlugin> LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* pszPluginName, const WCHAR* pszLangName );	//プラグインを読み込む
+	static bool RegisterPlugin( const CPlugin* plugin );	//プラグインをCJackManagerに登録する
+	static bool UnRegisterPlugin( const CPlugin* plugin );	//プラグインのCJackManagerの登録を解除する
 
 	//属性
 public:
 	//pluginsフォルダーのパス
-	const std::wstring GetBaseDir() { return m_sBaseDir; }
-	const std::wstring GetExePluginDir() { return m_sExePluginDir; }
-	bool SearchNewPluginDir( CommonSetting& common, HWND hWndOwner, const std::wstring& sSearchDir, bool& bCancel );		//新規プラグインを追加する(下請け)
-	bool SearchNewPluginZip( CommonSetting& common, HWND hWndOwner, const std::wstring& sSearchDir, bool& bCancel );		//新規プラグインを追加する(下請け)Zip File
-	bool InstZipPluginSub( CommonSetting& common, HWND hWndOwner, const std::wstring& sZipName, const std::wstring& sDispName, bool bInSearch, bool& bCancel );		//Zipプラグインを導入する(下請け)
+	// Roots are fixed at construction. Borrow only while the manager lives.
+	[[nodiscard]] const std::wstring& GetBaseDir() const & noexcept { return m_sBaseDir; }
+	[[nodiscard]] const std::wstring& GetExePluginDir() const & noexcept { return m_sExePluginDir; }
+	const std::wstring& GetBaseDir() const && = delete;
+	const std::wstring& GetExePluginDir() const && = delete;
 
 	// メンバ変数
 private:

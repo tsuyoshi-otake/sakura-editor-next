@@ -101,24 +101,24 @@ std::vector<ActivityBarEntry> ProjectActivityBarEntries(
 	}
 	struct RenderedContainer {
 		const layout::RegisteredWorkbenchViewContainer* contribution = nullptr;
-		std::int32_t order = 0;
+		std::int32_t order{};
 	};
 	std::vector<RenderedContainer> rendered;
-	rendered.reserve(snapshot.viewContainers.size());
-	for (const auto& container : snapshot.viewContainers) {
-		auto location = container.descriptor.location;
-		auto order = container.descriptor.order;
+	rendered.reserve(snapshot.ViewContainers().size());
+	for (const auto& container : snapshot.ViewContainers()) {
+		auto location = container.Descriptor().location;
+		auto order = container.Descriptor().order;
 		if (options.layoutState != nullptr) {
-			const auto state = std::ranges::find(options.layoutState->containers,
-				container.descriptor.id,
-				&layout::WorkbenchViewContainerState::containerId);
-			if (state != options.layoutState->containers.end()) {
-				location = ContributionLocation(state->location);
-				order = state->order;
+			const auto state = std::ranges::find(options.layoutState->Containers(),
+				container.Descriptor().id,
+				&layout::WorkbenchViewContainerState::ContainerId);
+			if (state != options.layoutState->Containers().end()) {
+				location = ContributionLocation(state->Location());
+				order = state->Order();
 			}
 		}
 		if (location != requestedLocation) continue;
-		if (std::ranges::find(options.renderableBuiltins, container.descriptor.id)
+		if (std::ranges::find(options.renderableBuiltins, container.Descriptor().id)
 				== options.renderableBuiltins.end()) {
 			continue;
 		}
@@ -129,23 +129,17 @@ std::vector<ActivityBarEntry> ProjectActivityBarEntries(
 		if (left.order != right.order) {
 			return left.order < right.order;
 		}
-		return left.contribution->descriptor.id < right.contribution->descriptor.id;
+		return left.contribution->Descriptor().id < right.contribution->Descriptor().id;
 	});
 
 	std::vector<ActivityBarEntry> entries;
 	entries.reserve(rendered.size());
 	for (const auto& container : rendered) {
-		const auto& descriptor = container.contribution->descriptor;
-		const auto fallback = u8stowcs(descriptor.title.empty() ? descriptor.id : descriptor.title);
-		const auto label = options.titleResolver
-			? options.titleResolver(descriptor.id, fallback)
-			: fallback;
-		entries.push_back({
-			.id = descriptor.id,
-			.label = label.empty() ? fallback : label,
-			.codicon = descriptor.icon.empty()
-				? std::wstring(BuiltinContainerCodicon(descriptor.id)) : u8stowcs(descriptor.icon),
-		});
+		const auto& descriptor = container.contribution->Descriptor();
+		auto fallback = u8stowcs(descriptor.title.empty() ? descriptor.id : descriptor.title);
+		auto label = options.titleResolver ? options.titleResolver(descriptor.id, fallback) : std::wstring{};
+		entries.emplace_back(descriptor.id, label.empty() ? std::move(fallback) : std::move(label),
+			descriptor.icon.empty() ? std::wstring(BuiltinContainerCodicon(descriptor.id)) : u8stowcs(descriptor.icon));
 	}
 	return entries;
 }
@@ -159,7 +153,7 @@ std::optional<std::vector<std::string>> ReorderActivityBarContainers(
 	std::vector<std::string> ordered;
 	ordered.reserve(entries.size());
 	for (const auto& entry : entries) {
-		if (entry.visible && !entry.IsGlobalAction()) ordered.push_back(entry.id);
+		if (entry.Visible() && !entry.IsGlobalAction()) ordered.push_back(entry.Id());
 	}
 	const auto source = std::ranges::find(ordered, draggedContainerId);
 	if (source == ordered.end()) return std::nullopt;
@@ -195,23 +189,15 @@ void AppendGlobalActivityActions(std::vector<ActivityBarEntry>& entries,
 		return std::wstring(fallback);
 	};
 	const auto alreadyPresent = [&entries](std::string_view id) {
-		return std::ranges::find(entries, id, &ActivityBarEntry::id) != entries.end();
+		return std::ranges::find(entries, id, &ActivityBarEntry::Id) != entries.end();
 	};
 	if (!alreadyPresent(kAccountsActivityId)) {
-		entries.push_back({
-			.id = std::string(kAccountsActivityId),
-			.label = resolveLabel(kAccountsActivityId, L"Accounts"),
-			.codicon = L"account",
-			.kind = ActivityBarEntryKind::GlobalAction,
-		});
+		entries.emplace_back(std::string(kAccountsActivityId),
+			resolveLabel(kAccountsActivityId, L"Accounts"), L"account", ActivityBarEntryKind::GlobalAction);
 	}
 	if (!alreadyPresent(kManageActivityId)) {
-		entries.push_back({
-			.id = std::string(kManageActivityId),
-			.label = resolveLabel(kManageActivityId, L"Manage"),
-			.codicon = L"settings-gear",
-			.kind = ActivityBarEntryKind::GlobalAction,
-		});
+		entries.emplace_back(std::string(kManageActivityId),
+			resolveLabel(kManageActivityId, L"Manage"), L"settings-gear", ActivityBarEntryKind::GlobalAction);
 	}
 }
 

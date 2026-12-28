@@ -7,6 +7,21 @@
 #include "pch.h"
 #include "charset/codechecker.h"
 
+TEST(JapaneseTrailBytes, ShiftJisAndEucRangesRemainDistinctForEveryByte)
+{
+	for (int byte = 0; byte <= 0xff; ++byte) {
+		SCOPED_TRACE(byte);
+		const bool sjis = (byte >= 0x40 && byte <= 0x7e) || (byte >= 0x80 && byte <= 0xfc);
+		EXPECT_EQ(sjis, my_iskanji2(0x8100 | byte) != 0);
+		const char supplemental[] = { static_cast<char>(0x8f), static_cast<char>(0xa1), static_cast<char>(byte) };
+		const char halfWidth[] = { static_cast<char>(0x8e), static_cast<char>(byte) };
+		const bool full = byte >= 0xa1 && byte <= 0xfe;
+		EXPECT_EQ(full, IsEucjpZen(supplemental + 1));
+		EXPECT_EQ(full, IsEucjpSupplemtal(supplemental));
+		EXPECT_EQ(byte >= 0xa1 && byte <= 0xdf, IsEucjpHankata(halfWidth));
+	}
+}
+
 TEST(ConvertToUtf32, SurrogatePair)
 {
 	// 絵文字　男性のシンボル

@@ -7,14 +7,20 @@
 #include "StdAfx.h"
 
 #include "platform/controlipc/ControlPlatformClient.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/controlipc/ProfileAuthorityIdentity.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <utility>
 
 namespace platform::controlipc {
+
+using foundation::CallbackBoundary;
+
 namespace {
 
 constexpr auto kNoRetry = EControlPlatformRetryClass::None;
@@ -76,15 +82,15 @@ bool IsProfileMutation(EControlProfileRpcOperation operation) noexcept
 
 bool IsValidProfileMutationId(const ControlProfileRpcRequest& request) noexcept
 {
-	return !IsProfileMutation(request.operation) ||
-		(!request.mutation.operationId.empty()
-			&& request.mutation.operationId.size() <= storage::kMaximumStorageOperationIdBytes
-			&& storage::IsValidStorageUtf8(request.mutation.operationId, false));
+	return !IsProfileMutation(request.Operation()) ||
+		(!request.Mutation().OperationId().empty()
+			&& request.Mutation().OperationId().size() <= storage::kMaximumStorageOperationIdBytes
+			&& storage::IsValidStorageUtf8(request.Mutation().OperationId(), false));
 }
 
 bool IsExactTerminalResponse(const ControlIpcFrame& frame) noexcept
 {
-	return frame.header.flags == (EControlIpcFlags::Response | EControlIpcFlags::Terminal);
+	return frame.Header().Flags() == (EControlIpcFlags::Response | EControlIpcFlags::Terminal);
 }
 
 bool CheckedAdd(std::size_t& value, std::size_t addend, std::size_t maximum) noexcept
@@ -96,20 +102,19 @@ bool CheckedAdd(std::size_t& value, std::size_t addend, std::size_t maximum) noe
 
 bool IsUsableSnapshot(const storage::StorageSnapshot& snapshot, std::uint64_t expectedGeneration) noexcept
 {
-	if (snapshot.generation == 0 || snapshot.generation != expectedGeneration ||
-		snapshot.entries.size() > kControlStorageRpcMaximumItems) return false;
+	if (snapshot.Generation() == 0 || snapshot.Generation() != expectedGeneration ||
+		snapshot.Entries().size() > kControlStorageRpcMaximumItems) return false;
 	std::set<storage::StorageAddress> addresses;
 	std::size_t encodedBytes = kEncodedSnapshotHeaderBytes;
-	for (const auto& entry : snapshot.entries) {
-		const std::size_t stringBytes = entry.address.scopeId.size() + entry.address.owner.size()
-			+ entry.address.key.size() + entry.value.size();
-		if (!entry.address.IsValid() || !storage::IsValidStorageTarget(entry.target)
-			|| entry.value.size() > storage::kMaximumStorageStringBytes
-			|| !storage::IsValidStorageUtf8(entry.value) || entry.revision == 0
-			|| entry.revision > snapshot.revision
+	for (const auto& entry : snapshot.Entries()) {
+		const std::size_t stringBytes = entry.Address().PartBytes() + entry.Value().size();
+		if (!entry.Address().IsValid() || !storage::IsValidStorageTarget(entry.Target())
+			|| entry.Value().size() > storage::kMaximumStorageStringBytes
+			|| !storage::IsValidStorageUtf8(entry.Value()) || entry.Revision() == 0
+			|| entry.Revision() > snapshot.Revision()
 			|| !CheckedAdd(encodedBytes, kEncodedEntryFixedBytes, storage::kMaximumStorageSnapshotPayloadBytes)
 			|| !CheckedAdd(encodedBytes, stringBytes, storage::kMaximumStorageSnapshotPayloadBytes) ||
-			!addresses.insert(entry.address).second) return false;
+			!addresses.insert(entry.Address()).second) return false;
 	}
 	return true;
 }
@@ -131,11 +136,11 @@ ControlPlatformEndpointDiscoveryResult CControlPlatformEndpointReader::ReadDetai
 ControlIpcTransportResult CControlPlatformNamedPipeChannel::Connect(const ControlPlatformEndpointSnapshot& endpoint,
 	std::chrono::milliseconds deadline)
 {
-	if (endpoint.lifecycle != ControlPlatformEndpointLifecycle::Accepting) {
+	if (endpoint.Lifecycle() != ControlPlatformEndpointLifecycle::Accepting) {
 		return { false, EControlIpcTransportDisconnectReason::ConnectFailed, ERROR_INVALID_STATE,
 			L"Control endpoint is not accepting connections" };
 	}
-	return m_client.Connect(endpoint.pipeName, endpoint.controlProcessId, deadline);
+	return m_client.Connect(endpoint.PipeName(), endpoint.ControlProcessId(), deadline);
 }
 
 ControlIpcTransportResult CControlPlatformNamedPipeChannel::Exchange(const ControlIpcFrame& request,
@@ -149,20 +154,145 @@ void CControlPlatformNamedPipeChannel::Close() noexcept
 	m_client.Close();
 }
 
+namespace {
+
+// A Stop or resnapshot can race the publisher's completion or scope exit.
+// Forward cancellation at most once, and never hold an owner mutex over I/O.
+class PublicationChannel final : public IControlPlatformClientChannel {
+public:
+	explicit PublicationChannel(std::unique_ptr<IControlPlatformClientChannel> transport) noexcept
+		: m_transport(std::move(transport)) {}
+
+	ControlIpcTransportResult Connect(const ControlPlatformEndpointSnapshot& endpoint,
+		std::chrono::milliseconds deadline) override
+	{
+		if (m_closed.test()) return { false, EControlIpcTransportDisconnectReason::Stopped, ERROR_OPERATION_ABORTED, {} };
+		return m_transport->Connect(endpoint, deadline);
+	}
+
+	ControlIpcTransportResult Exchange(const ControlIpcFrame& request, std::vector<ControlIpcFrame>& responses,
+		std::chrono::milliseconds deadline) override
+	{
+		if (m_closed.test()) return { false, EControlIpcTransportDisconnectReason::Stopped, ERROR_OPERATION_ABORTED, {} };
+		return m_transport->Exchange(request, responses, deadline);
+	}
+
+	void Close() noexcept override
+	{
+		if (!m_closed.test_and_set()) m_transport->Close();
+	}
+
+private:
+	const std::unique_ptr<IControlPlatformClientChannel> m_transport;
+	std::atomic_flag m_closed{};
+};
+
+} // namespace
+
+ProjectLaunchPublication::~ProjectLaunchPublication() noexcept
+{
+	Release();
+}
+
+bool ProjectLaunchPublication::Retain(const std::shared_ptr<IControlPlatformClientChannel>& channel) noexcept
+{
+	std::shared_ptr<IControlPlatformClientChannel> empty;
+	return m_channel.compare_exchange_strong(empty, channel);
+}
+
+void ProjectLaunchPublication::Release() noexcept
+{
+	if (auto channel = m_channel.exchange(nullptr)) channel->Close();
+}
+
+// Discovery, profile operations and mutations share one admission gate and
+// one cancellation target. Remove the target under the lock, then close the
+// borrowed channel outside it so cancellation can reenter a client query.
+class CControlPlatformClient::Session final {
+	friend class CControlPlatformClient;
+public:
+	explicit Session(std::uint64_t floor) noexcept : minimumGeneration(floor) {}
+
+private:
+	enum class Completion { Current, Resnapshot, Stopped, NotRetained };
+
+	// Each retained pipe occupies one endpoint session. Only the caller owns
+	// it after completion. The client keeps a bounded set of cancellation links.
+	using Publications = std::array<std::weak_ptr<IControlPlatformClientChannel>, MAXIMUM_WAIT_OBJECTS>;
+
+	[[nodiscard]] auto AvailablePublicationLocked() noexcept
+	{
+		return std::find_if(publications.begin(), publications.end(), [](const auto& link) { return link.expired(); });
+	}
+
+	static void Withdraw(const Publications& detached) noexcept
+	{
+		for (const auto& link : detached) {
+			if (auto channel = link.lock()) channel->Close();
+		}
+	}
+
+	[[nodiscard]] Completion FinishOperation(const std::shared_ptr<IControlPlatformClientChannel>& channel,
+		ProjectLaunchPublication* publication = nullptr)
+	{
+		Completion completion = Completion::Current;
+		{
+			std::scoped_lock lock(mutex);
+			if (stopping || state == EControlPlatformClientState::Stopped || state == EControlPlatformClientState::Stopping) {
+				completion = Completion::Stopped;
+			} else if (resnapshotRequested || state != EControlPlatformClientState::Ready || pinnedGeneration == 0) {
+				completion = Completion::Resnapshot;
+			} else if (publication) {
+				// Install the cancellation link before releasing the operation
+				// gate. Stop cannot miss a channel moving to its new owner.
+				const auto slot = AvailablePublicationLocked();
+				if (!channel || activeChannel != channel || slot == publications.end() || !publication->Retain(channel)) {
+					completion = Completion::NotRetained;
+				} else {
+					*slot = channel;
+				}
+			}
+			if (activeChannel == channel) activeChannel.reset();
+			mutationInFlight = false;
+		}
+		if (channel && (!publication || completion != Completion::Current)) channel->Close();
+		return completion;
+	}
+
+	Publications publications{};
+
+	std::mutex mutex;
+	EControlPlatformClientState state = EControlPlatformClientState::ReconnectRequired;
+	bool stopping = false;
+	bool attemptInFlight = false;
+	//! Shares activeChannel with bootstrap/profile/storage work so
+	//! Stop/RequireResnapshot can cancel exactly one in-flight external operation.
+	bool mutationInFlight = false;
+	bool resnapshotRequested = false;
+	std::uint64_t pinnedGeneration = 0;
+	std::uint64_t minimumGeneration = 0;
+	std::uint64_t nextRequestId = 1;
+	std::uint32_t retryAttempts = 0;
+	std::optional<std::chrono::steady_clock::time_point> nextRetry;
+	std::shared_ptr<IControlPlatformClientChannel> activeChannel;
+};
+
+std::unique_ptr<IControlPlatformClientChannel> ControlPlatformConnectionPolicy::CreateChannel() const
+{
+	if (m_channelFactory) return m_channelFactory();
+	return std::make_unique<CControlPlatformNamedPipeChannel>();
+}
+
 CControlPlatformClient::CControlPlatformClient(ControlPlatformClientOptions options,
 	IControlPlatformEndpointReader& endpointReader, storage::CStorageSnapshotCache& cache)
 	: m_options(std::move(options))
 	, m_endpointReader(endpointReader)
 	, m_cache(cache)
-	, m_minimumGeneration(m_options.minimumGeneration)
+	, m_session(std::make_unique<Session>(m_options.MinimumGeneration()))
 {
-	if (!m_options.now) m_options.now = [] { return std::chrono::steady_clock::now(); };
-	if (!m_options.channelFactory) {
-		m_options.channelFactory = [] { return std::make_unique<CControlPlatformNamedPipeChannel>(); };
-	}
 	// A copied cache is never authoritative until this client completes Hello and
 	// one full generation-pinned snapshot.
-	InvalidateCache();
+	m_cache.Replace({});
 }
 
 CControlPlatformClient::~CControlPlatformClient()
@@ -174,59 +304,55 @@ ControlPlatformClientResult CControlPlatformClient::EnsureReady()
 {
 	std::shared_ptr<IControlPlatformClientChannel> channel;
 	{
-		std::scoped_lock lock(m_mutex);
-		if (m_stopping || m_state == EControlPlatformClientState::Stopped || m_state == EControlPlatformClientState::Stopping) {
+		std::scoped_lock lock(m_session->mutex);
+		if (m_session->stopping || m_session->state == EControlPlatformClientState::Stopped || m_session->state == EControlPlatformClientState::Stopping) {
 			return Result(EControlPlatformClientOutcome::Stopped, kNoRetry, EControlIpcTerminalStatus::Cancelled);
 		}
-		if (m_state == EControlPlatformClientState::Ready) {
+		if (m_session->state == EControlPlatformClientState::Ready) {
 			return Result(EControlPlatformClientOutcome::AlreadyReady, kNoRetry, EControlIpcTerminalStatus::Succeeded);
 		}
-		if (m_attemptInFlight || m_mutationInFlight) {
+		if (m_session->attemptInFlight || m_session->mutationInFlight) {
 			return Result(EControlPlatformClientOutcome::ConnectionInFlight, EControlPlatformRetryClass::ReadOnlyRetry,
 				EControlIpcTerminalStatus::DeadlineExceeded);
 		}
-		if (m_state == EControlPlatformClientState::Unavailable) {
+		if (m_session->state == EControlPlatformClientState::Unavailable) {
 			return Result(EControlPlatformClientOutcome::Unavailable, kNoRetry, EControlIpcTerminalStatus::InternalError);
 		}
-		if (!profiles::IsCanonicalProfileAuthorityId(m_options.profileId) || m_options.profileHash.empty() || m_options.exchangeDeadline.count() <= 0 ||
-			m_options.retryBaseDelay.count() <= 0 || m_options.retryMaximumDelay < m_options.retryBaseDelay) {
-			m_state = EControlPlatformClientState::Unavailable;
+		if (!profiles::IsCanonicalProfileAuthorityId(m_options.ProfileId()) || m_options.ProfileHash().empty() || !m_options.Connection().IsValid()) {
+			m_session->state = EControlPlatformClientState::Unavailable;
 			return Result(EControlPlatformClientOutcome::Unavailable, kNoRetry, EControlIpcTerminalStatus::InvalidRequest,
 				L"invalid control-platform client options");
 		}
-		m_attemptInFlight = true;
+		m_session->attemptInFlight = true;
 	}
-	std::chrono::steady_clock::time_point now;
-	try {
-		now = Now();
-	}
-	catch (...) {
+	const auto now = ReadClock();
+	if (!now) {
 		return FinishUnavailable(EControlIpcTerminalStatus::InternalError, L"control-platform clock failed");
 	}
 	bool interruptedBeforeDiscovery = false;
 	{
-		std::scoped_lock lock(m_mutex);
-		interruptedBeforeDiscovery = m_stopping || m_resnapshotRequested;
-		if (!interruptedBeforeDiscovery && m_nextRetry && now < *m_nextRetry) {
-			m_attemptInFlight = false;
+		std::scoped_lock lock(m_session->mutex);
+		interruptedBeforeDiscovery = m_session->stopping || m_session->resnapshotRequested;
+		if (!interruptedBeforeDiscovery && m_session->nextRetry && *now < *m_session->nextRetry) {
+			m_session->attemptInFlight = false;
 			return Result(EControlPlatformClientOutcome::RetryScheduled, EControlPlatformRetryClass::ReadOnlyRetry,
 				EControlIpcTerminalStatus::DeadlineExceeded);
 		}
-		if (!interruptedBeforeDiscovery) m_state = EControlPlatformClientState::Discovering;
+		if (!interruptedBeforeDiscovery) m_session->state = EControlPlatformClientState::Discovering;
 	}
 	if (interruptedBeforeDiscovery) {
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch,
 			L"control-platform bootstrap was cancelled before discovery", 0);
 	}
-	try {
-		auto created = m_options.channelFactory();
+	return CallbackBoundary::Invoke([&] {
+		auto created = m_options.Connection().CreateChannel();
 		if (!created) return FinishUnavailable(EControlIpcTerminalStatus::InternalError, L"control-platform channel factory returned null");
 		channel = std::shared_ptr<IControlPlatformClientChannel>(std::move(created));
 		bool interrupted = false;
 		{
-			std::scoped_lock lock(m_mutex);
-			interrupted = m_stopping || m_resnapshotRequested;
-			if (!interrupted) m_activeChannel = channel;
+			std::scoped_lock lock(m_session->mutex);
+			interrupted = m_session->stopping || m_session->resnapshotRequested;
+			if (!interrupted) m_session->activeChannel = channel;
 		}
 		if (interrupted) {
 			channel->Close();
@@ -234,91 +360,85 @@ ControlPlatformClientResult CControlPlatformClient::EnsureReady()
 				L"control-platform bootstrap was cancelled before channel activation", 0);
 		}
 		return RunAttempt(std::move(channel));
-	}
-	catch (...) {
+	}, [&] {
 		return FinishUnavailable(EControlIpcTerminalStatus::InternalError,
 			L"control-platform bootstrap raised an unexpected exception");
-	}
+	});
 }
 
 void CControlPlatformClient::Stop() noexcept
 {
 	std::shared_ptr<IControlPlatformClientChannel> channel;
+	Session::Publications detached{};
 	{
-		std::scoped_lock lock(m_mutex);
-		if (m_stopping || m_state == EControlPlatformClientState::Stopped) return;
-		m_stopping = true;
-		m_state = EControlPlatformClientState::Stopping;
-		m_resnapshotRequested = false;
-		m_nextRetry.reset();
-		channel = m_activeChannel;
+		std::scoped_lock lock(m_session->mutex);
+		if (m_session->stopping || m_session->state == EControlPlatformClientState::Stopped) return;
+		detached.swap(m_session->publications);
+		m_session->stopping = true;
+		m_session->state = EControlPlatformClientState::Stopping;
+		m_session->resnapshotRequested = false;
+		m_session->nextRetry.reset();
+		channel = m_session->activeChannel;
 	}
+	Session::Withdraw(detached);
 	if (channel) channel->Close();
 	{
-		std::scoped_lock lock(m_mutex);
-		m_activeChannel.reset();
-		m_attemptInFlight = false;
-		m_pinnedGeneration = 0;
-		try {
-			InvalidateCache();
-		}
-		catch (...) {
-			// Stop is noexcept and remains the terminal ownership boundary even
-			// when the cache lock cannot be acquired.
-		}
-		m_state = EControlPlatformClientState::Stopped;
+		std::scoped_lock lock(m_session->mutex);
+		m_session->activeChannel.reset();
+		m_session->attemptInFlight = false;
+		m_session->pinnedGeneration = 0;
+		// Stop already fenced the channel. A failed cache lock cannot reopen it.
+		(void)TryInvalidateCache();
+		m_session->state = EControlPlatformClientState::Stopped;
 	}
 }
 
 ControlPlatformClientResult CControlPlatformClient::RequireResnapshot(std::uint64_t observedGeneration)
 {
 	std::shared_ptr<IControlPlatformClientChannel> channel;
-	std::chrono::steady_clock::time_point now;
-	try {
-		now = Now();
-	}
-	catch (...) {
+	Session::Publications detached{};
+	const auto now = ReadClock();
+	if (!now) {
 		return FinishUnavailable(EControlIpcTerminalStatus::InternalError, L"control-platform clock failed");
 	}
 	EControlPlatformClientOutcome outcome = EControlPlatformClientOutcome::ReconnectRequired;
 	EControlPlatformRetryClass retryClass = EControlPlatformRetryClass::ReadOnlyRetry;
 	bool cacheInvalidationFailed = false;
 	{
-		std::scoped_lock lock(m_mutex);
-		if (m_stopping || m_state == EControlPlatformClientState::Stopped || m_state == EControlPlatformClientState::Stopping) {
+		std::scoped_lock lock(m_session->mutex);
+		if (m_session->stopping || m_session->state == EControlPlatformClientState::Stopped || m_session->state == EControlPlatformClientState::Stopping) {
 			return Result(EControlPlatformClientOutcome::Stopped, kNoRetry, EControlIpcTerminalStatus::Cancelled);
 		}
-		try {
-			InvalidateCache();
-		}
-		catch (...) {
-			m_resnapshotRequested = false;
-			m_attemptInFlight = false;
-			m_pinnedGeneration = 0;
-			m_state = EControlPlatformClientState::Unavailable;
-			m_nextRetry.reset();
+		detached.swap(m_session->publications);
+		if (!TryInvalidateCache()) {
+			m_session->resnapshotRequested = false;
+			m_session->attemptInFlight = false;
+			m_session->pinnedGeneration = 0;
+			m_session->state = EControlPlatformClientState::Unavailable;
+			m_session->nextRetry.reset();
 			outcome = EControlPlatformClientOutcome::Unavailable;
 			retryClass = kNoRetry;
-			channel = std::move(m_activeChannel);
+			channel = std::move(m_session->activeChannel);
 			cacheInvalidationFailed = true;
 		}
 		if (!cacheInvalidationFailed) {
-			m_pinnedGeneration = 0;
-			m_minimumGeneration = std::max(m_minimumGeneration, observedGeneration);
-			m_resnapshotRequested = m_attemptInFlight || m_mutationInFlight;
-			channel = m_activeChannel;
-			if (m_retryAttempts >= m_options.maximumRetryAttempts) {
-				m_nextRetry.reset();
-				m_state = EControlPlatformClientState::Unavailable;
+			m_session->pinnedGeneration = 0;
+			m_session->minimumGeneration = std::max(m_session->minimumGeneration, observedGeneration);
+			m_session->resnapshotRequested = m_session->attemptInFlight || m_session->mutationInFlight;
+			channel = m_session->activeChannel;
+			if (m_options.Connection().Retry().Exhausted(m_session->retryAttempts)) {
+				m_session->nextRetry.reset();
+				m_session->state = EControlPlatformClientState::Unavailable;
 				outcome = EControlPlatformClientOutcome::Unavailable;
 				retryClass = kNoRetry;
 			} else {
-				++m_retryAttempts;
-				m_nextRetry = now + RetryDelayFor(m_retryAttempts);
-				m_state = EControlPlatformClientState::ReconnectRequired;
+				++m_session->retryAttempts;
+				m_session->nextRetry = *now + m_options.Connection().Retry().DelayFor(m_session->retryAttempts);
+				m_session->state = EControlPlatformClientState::ReconnectRequired;
 			}
 		}
 	}
+	Session::Withdraw(detached);
 	if (channel) channel->Close();
 	return Result(outcome, retryClass, cacheInvalidationFailed ? EControlIpcTerminalStatus::InternalError
 		: EControlIpcTerminalStatus::GenerationMismatch,
@@ -334,71 +454,55 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 
 	std::uint64_t generation = 0;
 	{
-		std::scoped_lock lock(m_mutex);
-		if (m_stopping || m_state == EControlPlatformClientState::Stopped || m_state == EControlPlatformClientState::Stopping) {
+		std::scoped_lock lock(m_session->mutex);
+		if (m_session->stopping || m_session->state == EControlPlatformClientState::Stopped || m_session->state == EControlPlatformClientState::Stopping) {
 			return MutationResult(EControlPlatformMutationOutcome::Stopped, EControlIpcTerminalStatus::Cancelled);
 		}
-		if (m_attemptInFlight || m_mutationInFlight) {
+		if (m_session->attemptInFlight || m_session->mutationInFlight) {
 			return MutationResult(EControlPlatformMutationOutcome::OperationInFlight, EControlIpcTerminalStatus::DeadlineExceeded,
 				L"another control-platform operation is in flight");
 		}
-		if (m_state != EControlPlatformClientState::Ready || m_pinnedGeneration == 0 ||
-			m_cache.GetGeneration() != m_pinnedGeneration) {
+		if (m_session->state != EControlPlatformClientState::Ready || m_session->pinnedGeneration == 0 ||
+			m_cache.GetGeneration() != m_session->pinnedGeneration) {
 			return MutationResult(EControlPlatformMutationOutcome::NotReady, EControlIpcTerminalStatus::ServerStopping,
 				L"control-platform cache is not ready");
 		}
-		generation = m_pinnedGeneration;
-		m_mutationInFlight = true;
+		generation = m_session->pinnedGeneration;
+		m_session->mutationInFlight = true;
 	}
 
 	std::shared_ptr<IControlPlatformClientChannel> channel;
 	const auto finish = [this, &channel](ControlPlatformMutationResult result) {
-		bool stopped = false;
-		bool resnapshotRequested = false;
-		{
-			std::scoped_lock lock(m_mutex);
-			stopped = m_stopping || m_state == EControlPlatformClientState::Stopped ||
-				m_state == EControlPlatformClientState::Stopping;
-			resnapshotRequested = !stopped && (m_resnapshotRequested ||
-				m_state != EControlPlatformClientState::Ready || m_pinnedGeneration == 0);
-			if (m_activeChannel == channel) m_activeChannel.reset();
-			m_mutationInFlight = false;
-		}
-		if (channel) channel->Close();
-		if (stopped) return MutationResult(EControlPlatformMutationOutcome::Stopped,
+		const auto completion = m_session->FinishOperation(channel);
+		if (completion == Session::Completion::Stopped) return MutationResult(EControlPlatformMutationOutcome::Stopped,
 			EControlIpcTerminalStatus::Cancelled);
-		if (resnapshotRequested && result.outcome != EControlPlatformMutationOutcome::Stopped &&
-			result.outcome != EControlPlatformMutationOutcome::Failed &&
-			result.outcome != EControlPlatformMutationOutcome::RetryWithSameOperationId) {
-			result.outcome = EControlPlatformMutationOutcome::ResnapshotRequired;
-		}
+		if (completion == Session::Completion::Resnapshot) return std::move(result).AfterResnapshot();
 		return result;
 	};
 
-	try {
-		ControlPlatformEndpointReadRequirements requirements;
-		requirements.minimumGeneration = generation;
+	return CallbackBoundary::Invoke([&] {
+		const ControlPlatformEndpointReadRequirements requirements{ .minimumGeneration = generation };
 		const auto discovered = m_endpointReader.ReadDetailed(requirements);
 		if (!discovered.IsDiscovered()) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ServerStopping,
-				discovered.diagnostic, discovered.disposition));
+				discovered.Diagnostic(), discovered.Disposition()));
 		}
-		const auto& endpoint = *discovered.snapshot;
-		if (!profiles::IsCanonicalProfileAuthorityId(endpoint.profileId) || endpoint.profileId != m_options.profileId) {
+		const auto& endpoint = *discovered.Snapshot();
+		if (!endpoint.MatchesAuthority(m_options.ProfileId())) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ProfileMismatch,
 				L"control-platform endpoint profile mismatch"));
 		}
-		const auto disposition = CControlPlatformEndpoint::ClassifySnapshot(endpoint, m_options.profileHash, requirements);
+		const auto disposition = CControlPlatformEndpoint::ClassifySnapshot(endpoint, m_options.ProfileHash(), requirements);
 		if (disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::InvalidRequest,
 				L"control-platform endpoint snapshot is not usable", disposition));
 		}
-		if (endpoint.generation != generation) {
+		if (endpoint.Generation() != generation) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::ResnapshotRequired,
 				EControlIpcTerminalStatus::GenerationMismatch, L"control-platform generation changed before mutation"));
 		}
 
-		auto created = m_options.channelFactory();
+		auto created = m_options.Connection().CreateChannel();
 		if (!created) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::InternalError,
 				L"control-platform channel factory returned null"));
@@ -407,11 +511,11 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 		bool interruptedBeforeConnect = false;
 		bool stoppingBeforeConnect = false;
 		{
-			std::scoped_lock lock(m_mutex);
-			interruptedBeforeConnect = m_stopping || m_resnapshotRequested || m_state != EControlPlatformClientState::Ready ||
-				m_pinnedGeneration != generation;
-			stoppingBeforeConnect = m_stopping;
-			if (!interruptedBeforeConnect) m_activeChannel = channel;
+			std::scoped_lock lock(m_session->mutex);
+			interruptedBeforeConnect = m_session->stopping || m_session->resnapshotRequested || m_session->state != EControlPlatformClientState::Ready ||
+				m_session->pinnedGeneration != generation;
+			stoppingBeforeConnect = m_session->stopping;
+			if (!interruptedBeforeConnect) m_session->activeChannel = channel;
 		}
 		if (interruptedBeforeConnect) {
 			return finish(MutationResult(stoppingBeforeConnect ? EControlPlatformMutationOutcome::Stopped :
@@ -419,10 +523,10 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 				stoppingBeforeConnect ? EControlIpcTerminalStatus::Cancelled : EControlIpcTerminalStatus::GenerationMismatch));
 		}
 
-		const auto connected = channel->Connect(endpoint, m_options.exchangeDeadline);
-		if (!connected.success) {
+		const auto connected = channel->Connect(endpoint, m_options.Connection().ExchangeDeadline());
+		if (!connected.Succeeded()) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::DeadlineExceeded,
-				connected.diagnostic, EControlPlatformEndpointDiscoveryDisposition::Discovered, connected.reason));
+				connected.Diagnostic(), EControlPlatformEndpointDiscoveryDisposition::Discovered, connected.Reason()));
 		}
 
 		const auto validateResponse = [&finish](const ControlIpcFrame& requestFrame,
@@ -433,26 +537,26 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 					L"control-platform exchange returned other than one terminal response"));
 			}
 			const auto& candidate = responses.front();
-			if (!IsExactTerminalResponse(candidate) || candidate.header.requestId != requestFrame.header.requestId ||
-				candidate.header.majorVersion != kControlIpcMajorVersion || candidate.header.generation == 0) {
+			if (!IsExactTerminalResponse(candidate) || candidate.Header().RequestId() != requestFrame.Header().RequestId() ||
+				candidate.Header().MajorVersion() != kControlIpcMajorVersion || candidate.Header().Generation() == 0) {
 				return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 					L"malformed control-platform terminal response"));
 			}
-			if (candidate.header.kind == EControlIpcKind::Error) {
-				const auto error = DecodeControlIpcError(candidate.payload);
+			if (candidate.Header().Kind() == EControlIpcKind::Error) {
+				const auto error = DecodeControlIpcError(candidate.Payload());
 				if (!error) {
 					return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 						L"malformed control-platform error response"));
 				}
-				const auto outcome = error->status == EControlIpcTerminalStatus::GenerationMismatch
+				const auto outcome = error->Status() == EControlIpcTerminalStatus::GenerationMismatch
 					? EControlPlatformMutationOutcome::ResnapshotRequired : EControlPlatformMutationOutcome::Failed;
-				return finish(MutationResult(outcome, error->status, L"control-platform returned terminal error"));
+				return finish(MutationResult(outcome, error->Status(), L"control-platform returned terminal error"));
 			}
-			if (candidate.header.kind != expectedKind) {
+			if (candidate.Header().Kind() != expectedKind) {
 				return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 					L"unexpected control-platform response"));
 			}
-			if (candidate.header.generation != expectedGeneration) {
+			if (candidate.Header().Generation() != expectedGeneration) {
 				return finish(MutationResult(EControlPlatformMutationOutcome::ResnapshotRequired,
 					EControlIpcTerminalStatus::GenerationMismatch, L"control-platform response generation mismatch"));
 			}
@@ -460,7 +564,7 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 			return std::nullopt;
 		};
 
-		const auto helloPayload = EncodeControlStorageHello(m_options.profileId);
+		const auto helloPayload = EncodeControlStorageHello(m_options.ProfileId());
 		const auto helloId = NextRequestId();
 		if (!helloPayload || !helloId) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::InvalidRequest,
@@ -469,15 +573,15 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 		const ControlIpcFrame hello{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Hello,
 			EControlIpcFlags::Request, *helloId, 0 }, *helloPayload };
 		std::vector<ControlIpcFrame> helloResponses;
-		const auto helloExchange = channel->Exchange(hello, helloResponses, m_options.exchangeDeadline);
-		if (!helloExchange.success) {
+		const auto helloExchange = channel->Exchange(hello, helloResponses, m_options.Connection().ExchangeDeadline());
+		if (!helloExchange.Succeeded()) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::DeadlineExceeded,
-				helloExchange.diagnostic, EControlPlatformEndpointDiscoveryDisposition::Discovered, helloExchange.reason));
+				helloExchange.Diagnostic(), EControlPlatformEndpointDiscoveryDisposition::Discovered, helloExchange.Reason()));
 		}
 		ControlIpcFrame helloAck;
 		if (const auto invalid = validateResponse(hello, helloResponses, EControlIpcKind::HelloAck, generation, helloAck)) return *invalid;
-		const auto acknowledgedProfile = DecodeControlStorageHello(helloAck.payload);
-		if (!acknowledgedProfile || *acknowledgedProfile != m_options.profileId) {
+		const auto acknowledgedProfile = DecodeControlStorageHello(helloAck.Payload());
+		if (!acknowledgedProfile || *acknowledgedProfile != m_options.ProfileId()) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ProfileMismatch,
 				L"control-platform mutation hello profile mismatch"));
 		}
@@ -491,51 +595,51 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 		const ControlIpcFrame apply{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::StorageApplyRequest,
 			EControlIpcFlags::Request, *applyId, generation }, *applyPayload };
 		std::vector<ControlIpcFrame> applyResponses;
-		const auto applyExchange = channel->Exchange(apply, applyResponses, m_options.exchangeDeadline);
-		if (!applyExchange.success) {
+		const auto applyExchange = channel->Exchange(apply, applyResponses, m_options.Connection().ExchangeDeadline());
+		if (!applyExchange.Succeeded()) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::RetryWithSameOperationId,
-				EControlIpcTerminalStatus::DeadlineExceeded, applyExchange.diagnostic,
-				EControlPlatformEndpointDiscoveryDisposition::Discovered, applyExchange.reason));
+				EControlIpcTerminalStatus::DeadlineExceeded, applyExchange.Diagnostic(),
+				EControlPlatformEndpointDiscoveryDisposition::Discovered, applyExchange.Reason()));
 		}
 		ControlIpcFrame applyResponse;
 		if (const auto invalid = validateResponse(apply, applyResponses, EControlIpcKind::StorageApplyResponse, generation, applyResponse)) return *invalid;
-		const auto storageResult = DecodeControlStorageApplyResponse(applyResponse.payload);
+		auto storageResult = DecodeControlStorageApplyResponse(applyResponse.Payload());
 		if (!storageResult) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 				L"malformed storage apply response"));
 		}
 
-		if (storageResult->status == storage::EStorageMutationStatus::Conflict) {
+		if (storageResult->Status() == storage::EStorageMutationStatus::Conflict) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Conflict, EControlIpcTerminalStatus::Succeeded,
 				L"control-platform storage revision conflict", EControlPlatformEndpointDiscoveryDisposition::Discovered,
-				EControlIpcTransportDisconnectReason::None, *storageResult));
+				EControlIpcTransportDisconnectReason::None, std::move(*storageResult)));
 		}
-		if (storageResult->status == storage::EStorageMutationStatus::Failed) {
+		if (storageResult->Status() == storage::EStorageMutationStatus::Failed) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::Succeeded,
 				L"control-platform storage mutation failed", EControlPlatformEndpointDiscoveryDisposition::Discovered,
-				EControlIpcTransportDisconnectReason::None, *storageResult));
+				EControlIpcTransportDisconnectReason::None, std::move(*storageResult)));
 		}
 
 		bool cacheGap = false;
 		bool fencedBeforePublication = false;
 		bool stoppedBeforePublication = false;
 		{
-			std::scoped_lock lock(m_mutex);
-			if (m_stopping || m_resnapshotRequested || m_state != EControlPlatformClientState::Ready ||
-				m_pinnedGeneration != generation) {
+			std::scoped_lock lock(m_session->mutex);
+			if (m_session->stopping || m_session->resnapshotRequested || m_session->state != EControlPlatformClientState::Ready ||
+				m_session->pinnedGeneration != generation) {
 				fencedBeforePublication = true;
-				stoppedBeforePublication = m_stopping;
+				stoppedBeforePublication = m_session->stopping;
 			}
-			else if (storageResult->status == storage::EStorageMutationStatus::Succeeded) {
-				if (!storageResult->changeBatch) cacheGap = true;
+			else if (storageResult->Status() == storage::EStorageMutationStatus::Succeeded) {
+				if (!storageResult->ChangeBatch()) cacheGap = true;
 				else {
-					const auto cacheResult = m_cache.Apply(*storageResult->changeBatch);
+					const auto cacheResult = m_cache.Apply(*storageResult->ChangeBatch());
 					cacheGap = cacheResult == storage::EStorageChangeApplyStatus::ResyncRequired ||
 						(cacheResult == storage::EStorageChangeApplyStatus::IgnoredStale &&
-							!m_cache.Matches(generation, storageResult->revision));
+							!m_cache.Matches(generation, storageResult->Revision()));
 				}
 			}
-			else if (!m_cache.Matches(generation, storageResult->revision)) {
+			else if (!m_cache.Matches(generation, storageResult->Revision())) {
 				cacheGap = true;
 			}
 		}
@@ -545,27 +649,26 @@ ControlPlatformMutationResult CControlPlatformClient::Apply(const storage::Stora
 				stoppedBeforePublication ? EControlIpcTerminalStatus::Cancelled : EControlIpcTerminalStatus::GenerationMismatch,
 				L"control-platform mutation was fenced before cache publication",
 				EControlPlatformEndpointDiscoveryDisposition::Discovered,
-				EControlIpcTransportDisconnectReason::None, *storageResult));
+				EControlIpcTransportDisconnectReason::None, std::move(*storageResult)));
 		}
 		if (cacheGap) {
 			return finish(MutationResult(EControlPlatformMutationOutcome::ResnapshotRequired,
 				EControlIpcTerminalStatus::Succeeded, L"storage mutation committed but cache requires a full snapshot",
-				EControlPlatformEndpointDiscoveryDisposition::Discovered, EControlIpcTransportDisconnectReason::None, *storageResult));
+				EControlPlatformEndpointDiscoveryDisposition::Discovered, EControlIpcTransportDisconnectReason::None, std::move(*storageResult)));
 		}
-		return finish(MutationResult(storageResult->status == storage::EStorageMutationStatus::Succeeded
+		return finish(MutationResult(storageResult->Status() == storage::EStorageMutationStatus::Succeeded
 			? EControlPlatformMutationOutcome::Succeeded : EControlPlatformMutationOutcome::NotApplicable,
 			EControlIpcTerminalStatus::Succeeded, {}, EControlPlatformEndpointDiscoveryDisposition::Discovered,
-			EControlIpcTransportDisconnectReason::None, *storageResult));
-	}
-	catch (...) {
+			EControlIpcTransportDisconnectReason::None, std::move(*storageResult)));
+	}, [&] {
 		return finish(MutationResult(EControlPlatformMutationOutcome::Failed, EControlIpcTerminalStatus::InternalError,
 			L"control-platform storage mutation raised an unexpected exception"));
-	}
+	});
 }
 
 ControlPlatformProfileResult CControlPlatformClient::ExecuteProfile(const ControlProfileRpcRequest& request)
 {
-	const bool mutation = IsProfileMutation(request.operation);
+	const bool mutation = IsProfileMutation(request.Operation());
 	if (!IsValidProfileMutationId(request)) {
 		return ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::InvalidRequest,
 			L"invalid control-platform profile mutation request");
@@ -573,42 +676,28 @@ ControlPlatformProfileResult CControlPlatformClient::ExecuteProfile(const Contro
 
 	std::uint64_t generation = 0;
 	{
-		std::scoped_lock lock(m_mutex);
-		if (m_stopping || m_state == EControlPlatformClientState::Stopped || m_state == EControlPlatformClientState::Stopping) {
+		std::scoped_lock lock(m_session->mutex);
+		if (m_session->stopping || m_session->state == EControlPlatformClientState::Stopped || m_session->state == EControlPlatformClientState::Stopping) {
 			return ProfileResult(EControlPlatformProfileOutcome::Stopped, EControlIpcTerminalStatus::Cancelled);
 		}
-		if (m_attemptInFlight || m_mutationInFlight) {
+		if (m_session->attemptInFlight || m_session->mutationInFlight) {
 			return ProfileResult(EControlPlatformProfileOutcome::OperationInFlight, EControlIpcTerminalStatus::DeadlineExceeded,
 				L"another control-platform operation is in flight");
 		}
-		if (m_state != EControlPlatformClientState::Ready || m_pinnedGeneration == 0 ||
-			m_cache.GetGeneration() != m_pinnedGeneration) {
+		if (m_session->state != EControlPlatformClientState::Ready || m_session->pinnedGeneration == 0 ||
+			m_cache.GetGeneration() != m_session->pinnedGeneration) {
 			return ProfileResult(EControlPlatformProfileOutcome::NotReady, EControlIpcTerminalStatus::ServerStopping,
 				L"control-platform cache is not ready");
 		}
-		generation = m_pinnedGeneration;
-		m_mutationInFlight = true;
+		generation = m_session->pinnedGeneration;
+		m_session->mutationInFlight = true;
 	}
 
 	std::shared_ptr<IControlPlatformClientChannel> channel;
 	const auto finish = [this, &channel](ControlPlatformProfileResult result) {
-		bool stopped = false;
-		bool resnapshotRequested = false;
-		{
-			std::scoped_lock lock(m_mutex);
-			stopped = m_stopping || m_state == EControlPlatformClientState::Stopped ||
-				m_state == EControlPlatformClientState::Stopping;
-			resnapshotRequested = !stopped && (m_resnapshotRequested || m_state != EControlPlatformClientState::Ready ||
-				m_pinnedGeneration == 0);
-			if (m_activeChannel == channel) m_activeChannel.reset();
-			m_mutationInFlight = false;
-		}
-		if (channel) channel->Close();
-		if (stopped) return ProfileResult(EControlPlatformProfileOutcome::Stopped, EControlIpcTerminalStatus::Cancelled);
-		if (resnapshotRequested && result.outcome != EControlPlatformProfileOutcome::RetryWithSameOperationId &&
-			result.outcome != EControlPlatformProfileOutcome::Failed && result.outcome != EControlPlatformProfileOutcome::Stopped) {
-			result.outcome = EControlPlatformProfileOutcome::ResnapshotRequired;
-		}
+		const auto completion = m_session->FinishOperation(channel);
+		if (completion == Session::Completion::Stopped) return ProfileResult(EControlPlatformProfileOutcome::Stopped, EControlIpcTerminalStatus::Cancelled);
+		if (completion == Session::Completion::Resnapshot) return std::move(result).AfterResnapshot();
 		return result;
 	};
 
@@ -621,57 +710,56 @@ ControlPlatformProfileResult CControlPlatformClient::ExecuteProfile(const Contro
 			std::move(diagnostic), EControlPlatformEndpointDiscoveryDisposition::Discovered, reason));
 	};
 
-	try {
-		ControlPlatformEndpointReadRequirements requirements;
-		requirements.minimumGeneration = generation;
+	return CallbackBoundary::Invoke([&] {
+		const ControlPlatformEndpointReadRequirements requirements{ .minimumGeneration = generation };
 		const auto discovered = m_endpointReader.ReadDetailed(requirements);
 		if (!discovered.IsDiscovered()) {
 			return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ServerStopping,
-				L"control-platform endpoint is not available", discovered.disposition));
+				L"control-platform endpoint is not available", discovered.Disposition()));
 		}
-		const auto& endpoint = *discovered.snapshot;
-		if (!profiles::IsCanonicalProfileAuthorityId(endpoint.profileId) || endpoint.profileId != m_options.profileId) {
+		const auto& endpoint = *discovered.Snapshot();
+		if (!endpoint.MatchesAuthority(m_options.ProfileId())) {
 			return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ProfileMismatch,
 				L"control-platform endpoint profile mismatch"));
 		}
-		const auto disposition = CControlPlatformEndpoint::ClassifySnapshot(endpoint, m_options.profileHash, requirements);
+		const auto disposition = CControlPlatformEndpoint::ClassifySnapshot(endpoint, m_options.ProfileHash(), requirements);
 		if (disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 			return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::InvalidRequest,
 				L"control-platform endpoint snapshot is not usable", disposition));
 		}
-		if (endpoint.generation != generation) {
+		if (endpoint.Generation() != generation) {
 			return finish(ProfileResult(EControlPlatformProfileOutcome::ResnapshotRequired,
 				EControlIpcTerminalStatus::GenerationMismatch, L"control-platform generation changed before profile request"));
 		}
 
-		auto created = m_options.channelFactory();
+		auto created = m_options.Connection().CreateChannel();
 		if (!created) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::InternalError,
 			L"control-platform channel factory returned null"));
 		channel = std::shared_ptr<IControlPlatformClientChannel>(std::move(created));
 		bool interrupted = false;
 		bool stopping = false;
 		{
-			std::scoped_lock lock(m_mutex);
-			interrupted = m_stopping || m_resnapshotRequested || m_state != EControlPlatformClientState::Ready ||
-				m_pinnedGeneration != generation;
-			stopping = m_stopping;
-			if (!interrupted) m_activeChannel = channel;
+			std::scoped_lock lock(m_session->mutex);
+			interrupted = m_session->stopping || m_session->resnapshotRequested || m_session->state != EControlPlatformClientState::Ready ||
+				m_session->pinnedGeneration != generation;
+			stopping = m_session->stopping;
+			if (!interrupted) m_session->activeChannel = channel;
 		}
 		if (interrupted) return finish(ProfileResult(stopping ? EControlPlatformProfileOutcome::Stopped :
 			EControlPlatformProfileOutcome::ResnapshotRequired,
 			stopping ? EControlIpcTerminalStatus::Cancelled : EControlIpcTerminalStatus::GenerationMismatch));
 
-		const auto connected = channel->Connect(endpoint, m_options.exchangeDeadline);
-		if (!connected.success) return failureForTransport(connected.reason, L"control-platform profile connection failed", false);
+		const auto connected = channel->Connect(endpoint, m_options.Connection().ExchangeDeadline());
+		if (!connected.Succeeded()) return failureForTransport(connected.Reason(), L"control-platform profile connection failed", false);
 		const auto checkInterrupted = [this, generation, &finish]() -> std::optional<ControlPlatformProfileResult> {
 			bool stopping = false;
 			bool cancelled = false;
 			{
-				std::scoped_lock lock(m_mutex);
-				stopping = m_stopping || m_state == EControlPlatformClientState::Stopped ||
-					m_state == EControlPlatformClientState::Stopping;
-				cancelled = stopping || m_resnapshotRequested || m_state != EControlPlatformClientState::Ready ||
-					m_pinnedGeneration != generation;
+				std::scoped_lock lock(m_session->mutex);
+				stopping = m_session->stopping || m_session->state == EControlPlatformClientState::Stopped ||
+					m_session->state == EControlPlatformClientState::Stopping;
+				cancelled = stopping || m_session->resnapshotRequested || m_session->state != EControlPlatformClientState::Ready ||
+					m_session->pinnedGeneration != generation;
 			}
 			if (!cancelled) return std::nullopt;
 			return finish(ProfileResult(stopping ? EControlPlatformProfileOutcome::Stopped :
@@ -685,41 +773,41 @@ ControlPlatformProfileResult CControlPlatformClient::ExecuteProfile(const Contro
 			if (responses.size() != 1) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed,
 				EControlIpcTerminalStatus::ProtocolError, L"control-platform exchange returned other than one terminal response"));
 			const auto& candidate = responses.front();
-			if (!IsExactTerminalResponse(candidate) || candidate.header.requestId != sent.header.requestId ||
-				candidate.header.majorVersion != kControlIpcMajorVersion || candidate.header.minorVersion > kControlIpcMinorVersion ||
-				candidate.header.generation == 0) {
+			if (!IsExactTerminalResponse(candidate) || candidate.Header().RequestId() != sent.Header().RequestId() ||
+				candidate.Header().MajorVersion() != kControlIpcMajorVersion || candidate.Header().MinorVersion() > kControlIpcMinorVersion ||
+				candidate.Header().Generation() == 0) {
 				return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 					L"malformed control-platform terminal response"));
 			}
-			if (candidate.header.kind == EControlIpcKind::Error) {
-				auto error = DecodeControlIpcError(candidate.payload);
+			if (candidate.Header().Kind() == EControlIpcKind::Error) {
+				auto error = DecodeControlIpcError(candidate.Payload());
 				if (!error) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 					L"malformed control-platform error response"));
-				return finish(ProfileResult(error->status == EControlIpcTerminalStatus::GenerationMismatch
+				return finish(ProfileResult(error->Status() == EControlIpcTerminalStatus::GenerationMismatch
 					? EControlPlatformProfileOutcome::ResnapshotRequired : EControlPlatformProfileOutcome::Failed,
-					error->status, L"control-platform returned terminal error"));
+					error->Status(), L"control-platform returned terminal error"));
 			}
-			if (candidate.header.kind != expected) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed,
+			if (candidate.Header().Kind() != expected) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed,
 				EControlIpcTerminalStatus::ProtocolError, L"unexpected control-platform response"));
-			if (candidate.header.generation != generation) return finish(ProfileResult(EControlPlatformProfileOutcome::ResnapshotRequired,
+			if (candidate.Header().Generation() != generation) return finish(ProfileResult(EControlPlatformProfileOutcome::ResnapshotRequired,
 				EControlIpcTerminalStatus::GenerationMismatch, L"control-platform response generation mismatch"));
 			response = candidate;
 			return std::nullopt;
 		};
 
-		const auto helloPayload = EncodeControlStorageHello(m_options.profileId);
+		const auto helloPayload = EncodeControlStorageHello(m_options.ProfileId());
 		const auto helloId = NextRequestId();
 		if (!helloPayload || !helloId) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed,
 			EControlIpcTerminalStatus::InvalidRequest, L"invalid profile hello request"));
 		const ControlIpcFrame hello{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Hello,
 			EControlIpcFlags::Request, *helloId, 0 }, *helloPayload };
 		std::vector<ControlIpcFrame> helloResponses;
-		const auto helloExchange = channel->Exchange(hello, helloResponses, m_options.exchangeDeadline);
-		if (!helloExchange.success) return failureForTransport(helloExchange.reason, L"control-platform profile hello failed", false);
+		const auto helloExchange = channel->Exchange(hello, helloResponses, m_options.Connection().ExchangeDeadline());
+		if (!helloExchange.Succeeded()) return failureForTransport(helloExchange.Reason(), L"control-platform profile hello failed", false);
 		ControlIpcFrame helloAck;
 		if (const auto invalid = validate(hello, helloResponses, EControlIpcKind::HelloAck, helloAck)) return *invalid;
-		const auto acknowledgedProfile = DecodeControlStorageHello(helloAck.payload);
-		if (!acknowledgedProfile || *acknowledgedProfile != m_options.profileId) {
+		const auto acknowledgedProfile = DecodeControlStorageHello(helloAck.Payload());
+		if (!acknowledgedProfile || *acknowledgedProfile != m_options.ProfileId()) {
 			return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ProfileMismatch,
 				L"control-platform profile hello mismatch"));
 		}
@@ -734,70 +822,175 @@ ControlPlatformProfileResult CControlPlatformClient::ExecuteProfile(const Contro
 		const ControlIpcFrame profileRequest{ { kControlIpcMajorVersion, kControlIpcMinorVersion,
 			EControlIpcKind::ProfileRequest, EControlIpcFlags::Request, *requestId, generation }, std::move(*fields) };
 		std::vector<ControlIpcFrame> profileResponses;
-		const auto exchange = channel->Exchange(profileRequest, profileResponses, m_options.exchangeDeadline);
-		if (!exchange.success) return failureForTransport(exchange.reason, L"control-platform profile request transport loss", true);
+		const auto exchange = channel->Exchange(profileRequest, profileResponses, m_options.Connection().ExchangeDeadline());
+		if (!exchange.Succeeded()) return failureForTransport(exchange.Reason(), L"control-platform profile request transport loss", true);
 		ControlIpcFrame profileResponse;
 		if (const auto invalid = validate(profileRequest, profileResponses, EControlIpcKind::ProfileResponse, profileResponse)) return *invalid;
-		auto decodedFields = DecodeControlIpcFields(profileResponse.payload);
-		if (decodedFields.outcome != EControlIpcFieldDecodeOutcome::Decoded || decodedFields.fields.size() != 1 ||
-			decodedFields.fields.front().tag != static_cast<std::uint16_t>(EControlIpcFieldTag::ProfilePayload)) {
+		auto decodedFields = DecodeControlIpcFields(profileResponse.Payload());
+		if (decodedFields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded || decodedFields.Fields().size() != 1 ||
+			decodedFields.Fields().front().Tag() != static_cast<std::uint16_t>(EControlIpcFieldTag::ProfilePayload)) {
 			return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 				L"malformed control-platform profile response"));
 		}
-		auto decoded = DecodeControlProfileRpcResponse(decodedFields.fields.front().value);
+		auto decoded = DecodeControlProfileRpcResponse(decodedFields.Fields().front().Value());
 		if (!decoded) return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::ProtocolError,
 			L"malformed control-platform profile payload"));
-		if (decoded->terminalStatus == EControlIpcTerminalStatus::GenerationMismatch) {
-			return finish(ProfileResult(EControlPlatformProfileOutcome::ResnapshotRequired, decoded->terminalStatus,
+		const auto terminal = decoded->TerminalStatus();
+		if (terminal == EControlIpcTerminalStatus::GenerationMismatch) {
+			return finish(ProfileResult(EControlPlatformProfileOutcome::ResnapshotRequired, terminal,
 				L"control-platform profile generation mismatch", EControlPlatformEndpointDiscoveryDisposition::Discovered,
 				EControlIpcTransportDisconnectReason::None, std::move(decoded)));
 		}
-		if (decoded->result.status == profiles::ControlUserDataProfileRegistryStatus::PersistConflict) {
-			return finish(ProfileResult(EControlPlatformProfileOutcome::Conflict, decoded->terminalStatus,
+		if (decoded->Result().Status() == profiles::ControlUserDataProfileRegistryStatus::PersistConflict) {
+			return finish(ProfileResult(EControlPlatformProfileOutcome::Conflict, terminal,
 				L"control-platform profile revision conflict", EControlPlatformEndpointDiscoveryDisposition::Discovered,
 				EControlIpcTransportDisconnectReason::None, std::move(decoded)));
 		}
-		const auto outcome = decoded->terminalStatus == EControlIpcTerminalStatus::Succeeded && decoded->result.Succeeded()
+		const auto outcome = terminal == EControlIpcTerminalStatus::Succeeded && decoded->Result().Succeeded()
 			? EControlPlatformProfileOutcome::Succeeded : EControlPlatformProfileOutcome::Failed;
-		return finish(ProfileResult(outcome, decoded->terminalStatus,
+		return finish(ProfileResult(outcome, terminal,
 			outcome == EControlPlatformProfileOutcome::Succeeded ? L"" : L"control-platform profile operation failed",
 			EControlPlatformEndpointDiscoveryDisposition::Discovered, EControlIpcTransportDisconnectReason::None, std::move(decoded)));
-	}
-	catch (...) {
+	}, [&] {
 		return finish(ProfileResult(EControlPlatformProfileOutcome::Failed, EControlIpcTerminalStatus::InternalError,
 			L"control-platform profile operation raised an unexpected exception"));
+	});
+}
+
+std::optional<ProjectLaunchResponse> CControlPlatformClient::ExecuteProjectLaunch(
+	const ProjectLaunchRequest& request, ProjectLaunchPublication* publication)
+{
+	const auto operation = request.Operation();
+	const bool publishing = operation == EProjectLaunchOperation::Publish;
+	if (publishing != (publication != nullptr) || (publication && publication->m_channel.load())) return std::nullopt;
+	// All accesses in this predicate require the session lock. The selected
+	// profile in a transfer must never substitute for the Hello authority.
+	const auto readyLocked = [this](std::uint64_t generation) {
+		return generation != 0 && !m_session->stopping && !m_session->resnapshotRequested &&
+			m_session->state == EControlPlatformClientState::Ready && m_session->pinnedGeneration == generation &&
+			m_cache.GetGeneration() == generation;
+	};
+	std::uint64_t generation = 0;
+	{
+		std::scoped_lock lock(m_session->mutex);
+		generation = m_session->pinnedGeneration;
+		if (m_session->attemptInFlight || m_session->mutationInFlight || !readyLocked(generation)) return std::nullopt;
+		if (publishing && m_session->AvailablePublicationLocked() == m_session->publications.end()) return std::nullopt;
+		m_session->mutationInFlight = true;
 	}
+
+	std::shared_ptr<IControlPlatformClientChannel> channel;
+	// FinishOperation is the sole completion path after admission, including
+	// exceptions in the injected reader, clock, channel factory and transport.
+	auto response = CallbackBoundary::Invoke([&]() -> std::optional<ProjectLaunchResponse> {
+		const auto start = ReadClock();
+		if (!start) return std::nullopt;
+		const auto remaining = [&]() -> std::optional<std::chrono::milliseconds> {
+			const auto now = ReadClock();
+			if (!now || *now < *start) return std::nullopt;
+			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(*now - *start);
+			const auto budget = m_options.Connection().ExchangeDeadline();
+			if (elapsed >= budget) return std::nullopt;
+			std::scoped_lock lock(m_session->mutex);
+			if (!readyLocked(generation) || m_session->activeChannel != channel) return std::nullopt;
+			return budget - elapsed;
+		};
+
+		const auto helloId = NextRequestId();
+		const auto launchId = NextRequestId();
+		if (!helloId || !launchId) return std::nullopt;
+		auto helloPayload = EncodeControlStorageHello(m_options.ProfileId());
+		auto launch = EncodeProjectLaunchRequest(request, *launchId, generation);
+		if (!helloPayload || !launch) return std::nullopt;
+		const ControlIpcFrame hello{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Hello,
+			EControlIpcFlags::Request, *helloId, 0 }, std::move(*helloPayload) };
+
+		const ControlPlatformEndpointReadRequirements requirements{ .minimumGeneration = generation };
+		const auto discovered = m_endpointReader.ReadDetailed(requirements);
+		if (!discovered.IsDiscovered()) return std::nullopt;
+		const auto& endpoint = *discovered.Snapshot();
+		if (!endpoint.MatchesAuthority(m_options.ProfileId()) || endpoint.Generation() != generation ||
+			CControlPlatformEndpoint::ClassifySnapshot(endpoint, m_options.ProfileHash(), requirements) !=
+				EControlPlatformEndpointDiscoveryDisposition::Discovered) return std::nullopt;
+
+		auto transport = m_options.Connection().CreateChannel();
+		if (!transport) return std::nullopt;
+		if (publishing) channel = std::make_shared<PublicationChannel>(std::move(transport));
+		else channel = std::move(transport);
+		{
+			std::scoped_lock lock(m_session->mutex);
+			if (!readyLocked(generation)) return std::nullopt;
+			m_session->activeChannel = channel;
+		}
+		const auto connectBudget = remaining();
+		if (!connectBudget || !channel->Connect(endpoint, *connectBudget).Succeeded()) return std::nullopt;
+
+		// A fresh Hello and exactly one launch request use the same authenticated
+		// channel and the same time budget. A missing terminal reply is final.
+		const auto exchange = [&](const ControlIpcFrame& sent, EControlIpcKind kind) -> std::optional<ControlIpcFrame> {
+			const auto budget = remaining();
+			std::vector<ControlIpcFrame> responses;
+			if (!budget || !channel->Exchange(sent, responses, *budget).Succeeded() || responses.size() != 1) {
+				return std::nullopt;
+			}
+			const auto& header = responses.front().Header();
+			if (!IsExactTerminalResponse(responses.front()) || header.Kind() != kind ||
+				header.RequestId() != sent.Header().RequestId() || header.Generation() != generation ||
+				header.MajorVersion() != kControlIpcMajorVersion || header.MinorVersion() != kControlIpcMinorVersion) {
+				return std::nullopt;
+			}
+			return std::move(responses.front());
+		};
+		const auto ack = exchange(hello, EControlIpcKind::HelloAck);
+		if (!ack) return std::nullopt;
+		const auto authority = DecodeControlStorageHello(ack->Payload());
+		if (!authority || *authority != m_options.ProfileId()) return std::nullopt;
+		const auto reply = exchange(*launch, EControlIpcKind::ProjectLaunchResponse);
+		if (!reply) return std::nullopt;
+		auto decoded = DecodeProjectLaunchResponse(*reply);
+		if (!decoded || !remaining()) return std::nullopt;
+		const bool requiresTarget = operation == EProjectLaunchOperation::Take &&
+			decoded->Status() == EControlIpcTerminalStatus::Succeeded;
+		if (decoded->Target().has_value() != requiresTarget) return std::nullopt;
+		return decoded;
+	}, [] { return std::optional<ProjectLaunchResponse>{}; });
+
+	const bool accepted = publishing && response && response->Status() == EControlIpcTerminalStatus::Succeeded;
+	if (m_session->FinishOperation(channel, accepted ? publication : nullptr) != Session::Completion::Current) {
+		return std::nullopt;
+	}
+	return response;
 }
 
 EControlPlatformClientState CControlPlatformClient::GetState() const noexcept
 {
-	std::scoped_lock lock(m_mutex);
-	return m_state;
+	std::scoped_lock lock(m_session->mutex);
+	return m_session->state;
 }
 
 std::uint64_t CControlPlatformClient::GetPinnedGeneration() const noexcept
 {
-	std::scoped_lock lock(m_mutex);
-	return m_pinnedGeneration;
+	std::scoped_lock lock(m_session->mutex);
+	return m_session->pinnedGeneration;
 }
 
 std::uint32_t CControlPlatformClient::GetRetryAttemptCount() const noexcept
 {
-	std::scoped_lock lock(m_mutex);
-	return m_retryAttempts;
+	std::scoped_lock lock(m_session->mutex);
+	return m_session->retryAttempts;
 }
 
 std::optional<std::chrono::steady_clock::time_point> CControlPlatformClient::GetNextRetryTime() const noexcept
 {
-	std::scoped_lock lock(m_mutex);
-	return m_nextRetry;
+	std::scoped_lock lock(m_session->mutex);
+	return m_session->nextRetry;
 }
 
 EControlPlatformRetryClass CControlPlatformClient::ClassifyMutationResult(
 	const storage::StorageMutationRequest& request, const storage::StorageMutationResult& result) noexcept
 {
 	if (!IsMutationRequestReplaySafe(request)) return kNoRetry;
-	if (result.status == storage::EStorageMutationStatus::Conflict) return EControlPlatformRetryClass::MutationConflictDoNotRetry;
+	if (result.Status() == storage::EStorageMutationStatus::Conflict) return EControlPlatformRetryClass::MutationConflictDoNotRetry;
 	return kNoRetry;
 }
 
@@ -811,23 +1004,22 @@ EControlPlatformRetryClass CControlPlatformClient::ClassifyAmbiguousMutationTran
 
 bool CControlPlatformClient::IsMutationRequestReplaySafe(const storage::StorageMutationRequest& request) noexcept
 {
-	if (request.operationId.empty() || request.operationId.size() > storage::kMaximumStorageOperationIdBytes
-		|| !storage::IsValidStorageUtf8(request.operationId, false) || request.mutations.empty()
-		|| request.mutations.size() > storage::kMaximumStorageItems) {
+	if (request.OperationId().empty() || request.OperationId().size() > storage::kMaximumStorageOperationIdBytes
+		|| !storage::IsValidStorageUtf8(request.OperationId(), false) || request.Mutations().empty()
+		|| request.Mutations().size() > storage::kMaximumStorageItems) {
 		return false;
 	}
 	std::set<storage::StorageAddress> addresses;
-	std::size_t encodedBytes = sizeof(std::uint32_t) * 2 + request.operationId.size()
-		+ (request.expectedRevision ? sizeof(std::uint64_t) : 0);
-	for (const auto& mutation : request.mutations) {
-		if (!mutation.address.IsValid() || !storage::IsValidStorageTarget(mutation.target)
-			|| !addresses.emplace(mutation.address).second
-			|| (mutation.value && (mutation.value->size() > storage::kMaximumStorageStringBytes
-				|| !storage::IsValidStorageUtf8(*mutation.value)))) {
+	std::size_t encodedBytes = sizeof(std::uint32_t) * 2 + request.OperationId().size()
+		+ (request.ExpectedRevision() ? sizeof(std::uint64_t) : 0);
+	for (const auto& mutation : request.Mutations()) {
+		if (!mutation.Address().IsValid() || !storage::IsValidStorageTarget(mutation.Target())
+			|| !addresses.emplace(mutation.Address()).second
+			|| (mutation.Value() && (mutation.Value()->size() > storage::kMaximumStorageStringBytes
+				|| !storage::IsValidStorageUtf8(*mutation.Value())))) {
 			return false;
 		}
-		const std::size_t stringBytes = mutation.address.scopeId.size() + mutation.address.owner.size()
-			+ mutation.address.key.size() + (mutation.value ? mutation.value->size() : 0);
+		const std::size_t stringBytes = mutation.Address().PartBytes() + (mutation.Value() ? mutation.Value()->size() : 0);
 		if (!CheckedAdd(encodedBytes, kEncodedMutationFixedBytes, storage::kMaximumStorageMutationPayloadBytes)
 			|| !CheckedAdd(encodedBytes, stringBytes, storage::kMaximumStorageMutationPayloadBytes)) {
 			return false;
@@ -842,37 +1034,36 @@ ControlPlatformClientResult CControlPlatformClient::RunAttempt(std::shared_ptr<I
 		std::uint64_t minimumGeneration = 0) -> std::optional<ControlPlatformClientResult> {
 		bool interrupted = false;
 		{
-			std::scoped_lock lock(m_mutex);
-			interrupted = m_stopping || m_resnapshotRequested;
-			if (!interrupted) m_state = state;
+			std::scoped_lock lock(m_session->mutex);
+			interrupted = m_session->stopping || m_session->resnapshotRequested;
+			if (!interrupted) m_session->state = state;
 		}
 		if (!interrupted) return std::nullopt;
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch,
 			L"control-platform bootstrap was cancelled by shutdown or resynchronization", minimumGeneration);
 	};
 
-	ControlPlatformEndpointReadRequirements requirements;
-	{
-		std::scoped_lock lock(m_mutex);
-		requirements.minimumGeneration = m_minimumGeneration;
-	}
+	const auto requirements = [&] {
+		std::scoped_lock lock(m_session->mutex);
+		return ControlPlatformEndpointReadRequirements{ .minimumGeneration = m_session->minimumGeneration };
+	}();
 	const auto discovered = m_endpointReader.ReadDetailed(requirements);
 	if (!discovered.IsDiscovered()) {
-		if (IsTransientDiscoveryDisposition(discovered.disposition)) {
-			return FinishTransientFailure(EControlIpcTerminalStatus::ServerStopping, discovered.diagnostic,
-				discovered.disposition);
+		if (IsTransientDiscoveryDisposition(discovered.Disposition())) {
+			return FinishTransientFailure(EControlIpcTerminalStatus::ServerStopping, discovered.Diagnostic(),
+				discovered.Disposition());
 		}
-		return FinishUnavailable(EControlIpcTerminalStatus::InvalidRequest, discovered.diagnostic,
-			discovered.disposition);
+		return FinishUnavailable(EControlIpcTerminalStatus::InvalidRequest, discovered.Diagnostic(),
+			discovered.Disposition());
 	}
-	const auto& endpoint = discovered.snapshot;
+	const auto& endpoint = discovered.Snapshot();
 	//! Do not connect to an endpoint that advertises another immutable profile,
 	//! even if a caller accidentally supplied a matching pipe hash.
-	if (!profiles::IsCanonicalProfileAuthorityId(endpoint->profileId) || endpoint->profileId != m_options.profileId) {
+	if (!endpoint->MatchesAuthority(m_options.ProfileId())) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProfileMismatch,
 			L"control-platform endpoint profile mismatch");
 	}
-	const auto endpointDisposition = CControlPlatformEndpoint::ClassifySnapshot(*endpoint, m_options.profileHash, requirements);
+	const auto endpointDisposition = CControlPlatformEndpoint::ClassifySnapshot(*endpoint, m_options.ProfileHash(), requirements);
 	if (endpointDisposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 		if (IsTransientDiscoveryDisposition(endpointDisposition)) {
 			return FinishTransientFailure(EControlIpcTerminalStatus::ServerStopping, L"Control IPC endpoint snapshot is not usable",
@@ -881,108 +1072,108 @@ ControlPlatformClientResult CControlPlatformClient::RunAttempt(std::shared_ptr<I
 		return FinishUnavailable(EControlIpcTerminalStatus::InvalidRequest, L"Control IPC endpoint snapshot is malformed",
 			endpointDisposition);
 	}
-	if (auto interrupted = transitionOrAbort(EControlPlatformClientState::Connecting, endpoint->generation)) return *interrupted;
-	const auto connected = channel->Connect(*endpoint, m_options.exchangeDeadline);
-	if (!connected.success) {
-		if (IsTransientTransportReason(connected.reason)) return FinishTransientFailure(EControlIpcTerminalStatus::DeadlineExceeded,
-			connected.diagnostic.empty() ? L"control-platform connection failed" : connected.diagnostic,
-			EControlPlatformEndpointDiscoveryDisposition::Discovered, connected.reason);
+	if (auto interrupted = transitionOrAbort(EControlPlatformClientState::Connecting, endpoint->Generation())) return *interrupted;
+	const auto connected = channel->Connect(*endpoint, m_options.Connection().ExchangeDeadline());
+	if (!connected.Succeeded()) {
+		if (IsTransientTransportReason(connected.Reason())) return FinishTransientFailure(EControlIpcTerminalStatus::DeadlineExceeded,
+			connected.Diagnostic().empty() ? L"control-platform connection failed" : connected.Diagnostic(),
+			EControlPlatformEndpointDiscoveryDisposition::Discovered, connected.Reason());
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
-			connected.diagnostic.empty() ? L"control-platform connection was rejected" : connected.diagnostic,
-			EControlPlatformEndpointDiscoveryDisposition::Discovered, connected.reason);
+			connected.Diagnostic().empty() ? L"control-platform connection was rejected" : connected.Diagnostic(),
+			EControlPlatformEndpointDiscoveryDisposition::Discovered, connected.Reason());
 	}
-	if (auto interrupted = transitionOrAbort(EControlPlatformClientState::Hello, endpoint->generation)) return *interrupted;
+	if (auto interrupted = transitionOrAbort(EControlPlatformClientState::Hello, endpoint->Generation())) return *interrupted;
 
-	const auto helloPayload = EncodeControlStorageHello(m_options.profileId);
+	const auto helloPayload = EncodeControlStorageHello(m_options.ProfileId());
 	const auto helloId = NextRequestId();
 	if (!helloPayload || !helloId) return FinishUnavailable(EControlIpcTerminalStatus::InvalidRequest, L"invalid hello request identity");
 	const ControlIpcFrame hello{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Hello,
 		EControlIpcFlags::Request, *helloId, 0 }, *helloPayload };
 	std::vector<ControlIpcFrame> helloResponses;
-	const auto helloExchange = channel->Exchange(hello, helloResponses, m_options.exchangeDeadline);
-	if (!helloExchange.success) {
-		if (IsTransientTransportReason(helloExchange.reason)) return FinishTransientFailure(EControlIpcTerminalStatus::DeadlineExceeded,
-			helloExchange.diagnostic.empty() ? L"control-platform hello failed" : helloExchange.diagnostic,
-			EControlPlatformEndpointDiscoveryDisposition::Discovered, helloExchange.reason);
+	const auto helloExchange = channel->Exchange(hello, helloResponses, m_options.Connection().ExchangeDeadline());
+	if (!helloExchange.Succeeded()) {
+		if (IsTransientTransportReason(helloExchange.Reason())) return FinishTransientFailure(EControlIpcTerminalStatus::DeadlineExceeded,
+			helloExchange.Diagnostic().empty() ? L"control-platform hello failed" : helloExchange.Diagnostic(),
+			EControlPlatformEndpointDiscoveryDisposition::Discovered, helloExchange.Reason());
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
-			helloExchange.diagnostic.empty() ? L"control-platform hello exchange was rejected" : helloExchange.diagnostic,
-			EControlPlatformEndpointDiscoveryDisposition::Discovered, helloExchange.reason);
+			helloExchange.Diagnostic().empty() ? L"control-platform hello exchange was rejected" : helloExchange.Diagnostic(),
+			EControlPlatformEndpointDiscoveryDisposition::Discovered, helloExchange.Reason());
 	}
 	ControlIpcFrame helloAck;
 	auto validated = ValidateSingleTerminalResponse(hello, helloResponses, EControlIpcKind::HelloAck, helloAck);
-	if (validated.outcome != EControlPlatformClientOutcome::Ready) return validated;
-	const auto acknowledgedProfile = DecodeControlStorageHello(helloAck.payload);
-	if (!acknowledgedProfile || *acknowledgedProfile != m_options.profileId) {
+	if (validated.Outcome() != EControlPlatformClientOutcome::Ready) return validated;
+	const auto acknowledgedProfile = DecodeControlStorageHello(helloAck.Payload());
+	if (!acknowledgedProfile || *acknowledgedProfile != m_options.ProfileId()) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProfileMismatch, L"control-platform hello profile mismatch");
 	}
-	if (helloAck.header.generation == 0 || helloAck.header.generation != endpoint->generation) {
+	if (helloAck.Header().Generation() == 0 || helloAck.Header().Generation() != endpoint->Generation()) {
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch, L"control-platform generation changed during hello",
-			std::max(helloAck.header.generation, endpoint->generation));
+			std::max(helloAck.Header().Generation(), endpoint->Generation()));
 	}
 	bool helloInterrupted = false;
 	{
-		std::scoped_lock lock(m_mutex);
-		helloInterrupted = m_stopping || m_resnapshotRequested;
+		std::scoped_lock lock(m_session->mutex);
+		helloInterrupted = m_session->stopping || m_session->resnapshotRequested;
 		if (!helloInterrupted) {
-			m_pinnedGeneration = helloAck.header.generation;
-			m_state = EControlPlatformClientState::Snapshotting;
+			m_session->pinnedGeneration = helloAck.Header().Generation();
+			m_session->state = EControlPlatformClientState::Snapshotting;
 		}
 	}
 	if (helloInterrupted) {
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch,
-			L"control-platform bootstrap was cancelled after hello", helloAck.header.generation);
+			L"control-platform bootstrap was cancelled after hello", helloAck.Header().Generation());
 	}
 	const auto snapshotId = NextRequestId();
 	if (!snapshotId) return FinishUnavailable(EControlIpcTerminalStatus::InvalidRequest, L"control-platform request id overflow");
 	const ControlIpcFrame snapshotRequest{ { kControlIpcMajorVersion, kControlIpcMinorVersion,
-		EControlIpcKind::StorageSnapshotRequest, EControlIpcFlags::Request, *snapshotId, helloAck.header.generation }, {} };
+		EControlIpcKind::StorageSnapshotRequest, EControlIpcFlags::Request, *snapshotId, helloAck.Header().Generation() }, {} };
 	std::vector<ControlIpcFrame> snapshotResponses;
-	const auto snapshotExchange = channel->Exchange(snapshotRequest, snapshotResponses, m_options.exchangeDeadline);
-	if (!snapshotExchange.success) {
-		if (IsTransientTransportReason(snapshotExchange.reason)) return FinishTransientFailure(EControlIpcTerminalStatus::DeadlineExceeded,
-			snapshotExchange.diagnostic.empty() ? L"control-platform snapshot failed" : snapshotExchange.diagnostic,
-			EControlPlatformEndpointDiscoveryDisposition::Discovered, snapshotExchange.reason);
+	const auto snapshotExchange = channel->Exchange(snapshotRequest, snapshotResponses, m_options.Connection().ExchangeDeadline());
+	if (!snapshotExchange.Succeeded()) {
+		if (IsTransientTransportReason(snapshotExchange.Reason())) return FinishTransientFailure(EControlIpcTerminalStatus::DeadlineExceeded,
+			snapshotExchange.Diagnostic().empty() ? L"control-platform snapshot failed" : snapshotExchange.Diagnostic(),
+			EControlPlatformEndpointDiscoveryDisposition::Discovered, snapshotExchange.Reason());
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
-			snapshotExchange.diagnostic.empty() ? L"control-platform snapshot exchange was rejected" : snapshotExchange.diagnostic,
-			EControlPlatformEndpointDiscoveryDisposition::Discovered, snapshotExchange.reason);
+			snapshotExchange.Diagnostic().empty() ? L"control-platform snapshot exchange was rejected" : snapshotExchange.Diagnostic(),
+			EControlPlatformEndpointDiscoveryDisposition::Discovered, snapshotExchange.Reason());
 	}
 	ControlIpcFrame snapshotResponse;
 	validated = ValidateSingleTerminalResponse(snapshotRequest, snapshotResponses, EControlIpcKind::StorageSnapshotResponse, snapshotResponse);
-	if (validated.outcome != EControlPlatformClientOutcome::Ready) return validated;
-	const auto snapshot = DecodeControlStorageSnapshotResponse(snapshotResponse.payload);
+	if (validated.Outcome() != EControlPlatformClientOutcome::Ready) return validated;
+	const auto snapshot = DecodeControlStorageSnapshotResponse(snapshotResponse.Payload());
 	if (!snapshot) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
 			L"control-platform snapshot payload is malformed");
 	}
-	if (snapshot->generation != helloAck.header.generation) {
+	if (snapshot->Generation() != helloAck.Header().Generation()) {
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch, L"control-platform snapshot generation mismatch",
-			std::max(snapshot->generation, helloAck.header.generation));
+			std::max(snapshot->Generation(), helloAck.Header().Generation()));
 	}
-	if (!IsUsableSnapshot(*snapshot, helloAck.header.generation)) {
+	if (!IsUsableSnapshot(*snapshot, helloAck.Header().Generation())) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
 			L"control-platform snapshot violates storage invariants");
 	}
 	bool snapshotInterrupted = false;
 	bool cacheAccepted = false;
 	{
-		std::scoped_lock lock(m_mutex);
-		snapshotInterrupted = m_stopping || m_resnapshotRequested;
+		std::scoped_lock lock(m_session->mutex);
+		snapshotInterrupted = m_session->stopping || m_session->resnapshotRequested;
 		if (!snapshotInterrupted) {
 			m_cache.Replace(*snapshot);
-			cacheAccepted = m_cache.Matches(snapshot->generation, snapshot->revision);
+			cacheAccepted = m_cache.Matches(snapshot->Generation(), snapshot->Revision());
 			if (cacheAccepted) {
-				m_retryAttempts = 0;
-				m_nextRetry.reset();
-				m_minimumGeneration = std::max(m_minimumGeneration, snapshot->generation);
-				m_state = EControlPlatformClientState::Ready;
-				m_attemptInFlight = false;
-				m_activeChannel.reset();
+				m_session->retryAttempts = 0;
+				m_session->nextRetry.reset();
+				m_session->minimumGeneration = std::max(m_session->minimumGeneration, snapshot->Generation());
+				m_session->state = EControlPlatformClientState::Ready;
+				m_session->attemptInFlight = false;
+				m_session->activeChannel.reset();
 			}
 		}
 	}
 	if (snapshotInterrupted) {
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch,
-			L"control-platform bootstrap was cancelled before snapshot publication", helloAck.header.generation);
+			L"control-platform bootstrap was cancelled before snapshot publication", helloAck.Header().Generation());
 	}
 	if (!cacheAccepted) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
@@ -999,60 +1190,47 @@ ControlPlatformClientResult CControlPlatformClient::FinishTransientFailure(ECont
 	EControlPlatformClientOutcome outcome = EControlPlatformClientOutcome::RetryScheduled;
 	EControlPlatformRetryClass retryClass = EControlPlatformRetryClass::ReadOnlyRetry;
 	EControlIpcTerminalStatus resultStatus = status;
-	std::chrono::steady_clock::time_point now;
-	bool clockAvailable = true;
-	try {
-		now = Now();
-	}
-	catch (...) {
-		clockAvailable = false;
-	}
+	const auto now = ReadClock();
 	{
-		std::scoped_lock lock(m_mutex);
-		channel = std::move(m_activeChannel);
-		m_attemptInFlight = false;
-		m_pinnedGeneration = 0;
-		bool cacheInvalidated = true;
-		try {
-			InvalidateCache();
-		}
-		catch (...) {
-			cacheInvalidated = false;
-		}
+		std::scoped_lock lock(m_session->mutex);
+		channel = std::move(m_session->activeChannel);
+		m_session->attemptInFlight = false;
+		m_session->pinnedGeneration = 0;
+		const bool cacheInvalidated = TryInvalidateCache();
 		if (!cacheInvalidated) {
-			m_resnapshotRequested = false;
-			m_state = EControlPlatformClientState::Unavailable;
-			m_nextRetry.reset();
+			m_session->resnapshotRequested = false;
+			m_session->state = EControlPlatformClientState::Unavailable;
+			m_session->nextRetry.reset();
 			outcome = EControlPlatformClientOutcome::Unavailable;
 			retryClass = kNoRetry;
 			resultStatus = EControlIpcTerminalStatus::InternalError;
-		} else if (m_stopping) {
-			m_state = EControlPlatformClientState::Stopped;
-			m_resnapshotRequested = false;
-			m_nextRetry.reset();
+		} else if (m_session->stopping) {
+			m_session->state = EControlPlatformClientState::Stopped;
+			m_session->resnapshotRequested = false;
+			m_session->nextRetry.reset();
 			outcome = EControlPlatformClientOutcome::Stopped;
 			retryClass = kNoRetry;
 			resultStatus = EControlIpcTerminalStatus::Cancelled;
-		} else if (m_resnapshotRequested) {
-			m_resnapshotRequested = false;
-			m_state = EControlPlatformClientState::ReconnectRequired;
+		} else if (m_session->resnapshotRequested) {
+			m_session->resnapshotRequested = false;
+			m_session->state = EControlPlatformClientState::ReconnectRequired;
 			outcome = EControlPlatformClientOutcome::ReconnectRequired;
 			resultStatus = EControlIpcTerminalStatus::GenerationMismatch;
-		} else if (!clockAvailable) {
-			m_state = EControlPlatformClientState::Unavailable;
-			m_nextRetry.reset();
+		} else if (!now) {
+			m_session->state = EControlPlatformClientState::Unavailable;
+			m_session->nextRetry.reset();
 			outcome = EControlPlatformClientOutcome::Unavailable;
 			retryClass = kNoRetry;
 			resultStatus = EControlIpcTerminalStatus::InternalError;
-		} else if (m_retryAttempts >= m_options.maximumRetryAttempts) {
-			m_state = EControlPlatformClientState::Unavailable;
-			m_nextRetry.reset();
+		} else if (m_options.Connection().Retry().Exhausted(m_session->retryAttempts)) {
+			m_session->state = EControlPlatformClientState::Unavailable;
+			m_session->nextRetry.reset();
 			outcome = EControlPlatformClientOutcome::Unavailable;
 			retryClass = kNoRetry;
 		} else {
-			++m_retryAttempts;
-			m_nextRetry = now + RetryDelayFor(m_retryAttempts);
-			m_state = EControlPlatformClientState::RetryScheduled;
+			++m_session->retryAttempts;
+			m_session->nextRetry = *now + m_options.Connection().Retry().DelayFor(m_session->retryAttempts);
+			m_session->state = EControlPlatformClientState::RetryScheduled;
 		}
 	}
 	if (channel) channel->Close();
@@ -1063,23 +1241,22 @@ ControlPlatformClientResult CControlPlatformClient::FinishUnavailable(EControlIp
 	EControlPlatformEndpointDiscoveryDisposition discoveryDisposition, EControlIpcTransportDisconnectReason transportReason)
 {
 	std::shared_ptr<IControlPlatformClientChannel> channel;
+	Session::Publications detached{};
 	bool stopped = false;
 	{
-		std::scoped_lock lock(m_mutex);
-		channel = std::move(m_activeChannel);
-		m_attemptInFlight = false;
-		m_resnapshotRequested = false;
-		m_nextRetry.reset();
-		m_pinnedGeneration = 0;
-		try {
-			InvalidateCache();
-		}
-		catch (...) {
-			// The transport has already been fenced; preserve a terminal state.
-		}
-		m_state = m_stopping ? EControlPlatformClientState::Stopped : EControlPlatformClientState::Unavailable;
-		stopped = m_stopping;
+		std::scoped_lock lock(m_session->mutex);
+		detached.swap(m_session->publications);
+		channel = std::move(m_session->activeChannel);
+		m_session->attemptInFlight = false;
+		m_session->resnapshotRequested = false;
+		m_session->nextRetry.reset();
+		m_session->pinnedGeneration = 0;
+		// No subsequent read is admitted while stopped or unavailable.
+		(void)TryInvalidateCache();
+		m_session->state = m_session->stopping ? EControlPlatformClientState::Stopped : EControlPlatformClientState::Unavailable;
+		stopped = m_session->stopping;
 	}
+	Session::Withdraw(detached);
 	if (channel) channel->Close();
 	return Result(stopped ? EControlPlatformClientOutcome::Stopped : EControlPlatformClientOutcome::Unavailable, kNoRetry,
 		stopped ? EControlIpcTerminalStatus::Cancelled : status, std::move(diagnostic), discoveryDisposition, transportReason);
@@ -1091,55 +1268,42 @@ ControlPlatformClientResult CControlPlatformClient::FinishReconnectRequired(ECon
 {
 	std::shared_ptr<IControlPlatformClientChannel> channel;
 	bool stopped = false;
-	bool clockAvailable = true;
-	std::chrono::steady_clock::time_point now;
-	try {
-		now = Now();
-	}
-	catch (...) {
-		clockAvailable = false;
-	}
+	const auto now = ReadClock();
 	EControlPlatformClientOutcome outcome = EControlPlatformClientOutcome::ReconnectRequired;
 	EControlPlatformRetryClass retryClass = EControlPlatformRetryClass::ReadOnlyRetry;
 	EControlIpcTerminalStatus resultStatus = status;
 	{
-		std::scoped_lock lock(m_mutex);
-		channel = std::move(m_activeChannel);
-		m_attemptInFlight = false;
-		if (m_stopping) {
-			m_state = EControlPlatformClientState::Stopped;
-			m_nextRetry.reset();
+		std::scoped_lock lock(m_session->mutex);
+		channel = std::move(m_session->activeChannel);
+		m_session->attemptInFlight = false;
+		if (m_session->stopping) {
+			m_session->state = EControlPlatformClientState::Stopped;
+			m_session->nextRetry.reset();
 			stopped = true;
 		} else {
-			bool cacheInvalidated = true;
-			try {
-				InvalidateCache();
-			}
-			catch (...) {
-				cacheInvalidated = false;
-			}
-			m_pinnedGeneration = 0;
-			m_minimumGeneration = std::max(m_minimumGeneration, minimumGeneration);
-			const bool retryAlreadyScheduled = m_resnapshotRequested && m_nextRetry.has_value();
-			m_resnapshotRequested = false;
+			const bool cacheInvalidated = TryInvalidateCache();
+			m_session->pinnedGeneration = 0;
+			m_session->minimumGeneration = std::max(m_session->minimumGeneration, minimumGeneration);
+			const bool retryAlreadyScheduled = m_session->resnapshotRequested && m_session->nextRetry.has_value();
+			m_session->resnapshotRequested = false;
 			if (!cacheInvalidated) {
-				m_nextRetry.reset();
-				m_state = EControlPlatformClientState::Unavailable;
+				m_session->nextRetry.reset();
+				m_session->state = EControlPlatformClientState::Unavailable;
 				outcome = EControlPlatformClientOutcome::Unavailable;
 				retryClass = kNoRetry;
 				resultStatus = EControlIpcTerminalStatus::InternalError;
 			} else if (retryAlreadyScheduled) {
-				m_state = EControlPlatformClientState::ReconnectRequired;
-			} else if (!clockAvailable || m_retryAttempts >= m_options.maximumRetryAttempts) {
-				m_nextRetry.reset();
-				m_state = EControlPlatformClientState::Unavailable;
+				m_session->state = EControlPlatformClientState::ReconnectRequired;
+			} else if (!now || m_options.Connection().Retry().Exhausted(m_session->retryAttempts)) {
+				m_session->nextRetry.reset();
+				m_session->state = EControlPlatformClientState::Unavailable;
 				outcome = EControlPlatformClientOutcome::Unavailable;
 				retryClass = kNoRetry;
-				if (!clockAvailable) resultStatus = EControlIpcTerminalStatus::InternalError;
+				if (!now) resultStatus = EControlIpcTerminalStatus::InternalError;
 			} else {
-				++m_retryAttempts;
-				m_nextRetry = now + RetryDelayFor(m_retryAttempts);
-				m_state = EControlPlatformClientState::ReconnectRequired;
+				++m_session->retryAttempts;
+				m_session->nextRetry = *now + m_options.Connection().Retry().DelayFor(m_session->retryAttempts);
+				m_session->state = EControlPlatformClientState::ReconnectRequired;
 			}
 		}
 	}
@@ -1155,31 +1319,31 @@ ControlPlatformClientResult CControlPlatformClient::ValidateSingleTerminalRespon
 	if (responses.size() != 1) return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError,
 		L"control-platform exchange returned other than one terminal response");
 	const auto& candidate = responses.front();
-	if (!IsExactTerminalResponse(candidate) || candidate.header.requestId != request.header.requestId ||
-		candidate.header.majorVersion != kControlIpcMajorVersion || candidate.header.generation == 0) {
+	if (!IsExactTerminalResponse(candidate) || candidate.Header().RequestId() != request.Header().RequestId() ||
+		candidate.Header().MajorVersion() != kControlIpcMajorVersion || candidate.Header().Generation() == 0) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError, L"malformed control-platform terminal response");
 	}
-	if (candidate.header.kind == EControlIpcKind::Error) {
-		const auto error = DecodeControlIpcError(candidate.payload);
+	if (candidate.Header().Kind() == EControlIpcKind::Error) {
+		const auto error = DecodeControlIpcError(candidate.Payload());
 		if (!error) return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError, L"malformed control-platform error response");
-		if (error->status == EControlIpcTerminalStatus::ProfileMismatch ||
-			error->status == EControlIpcTerminalStatus::AccessDenied ||
-			error->status == EControlIpcTerminalStatus::UnsupportedVersion ||
-			error->status == EControlIpcTerminalStatus::InvalidRequest ||
-			error->status == EControlIpcTerminalStatus::ProtocolError) {
-			return FinishUnavailable(error->status, L"control-platform rejected immutable profile identity");
+		if (error->Status() == EControlIpcTerminalStatus::ProfileMismatch ||
+			error->Status() == EControlIpcTerminalStatus::AccessDenied ||
+			error->Status() == EControlIpcTerminalStatus::UnsupportedVersion ||
+			error->Status() == EControlIpcTerminalStatus::InvalidRequest ||
+			error->Status() == EControlIpcTerminalStatus::ProtocolError) {
+			return FinishUnavailable(error->Status(), L"control-platform rejected immutable profile identity");
 		}
-		if (error->status == EControlIpcTerminalStatus::GenerationMismatch) {
-			return FinishReconnectRequired(error->status, L"control-platform generation mismatch", candidate.header.generation);
+		if (error->Status() == EControlIpcTerminalStatus::GenerationMismatch) {
+			return FinishReconnectRequired(error->Status(), L"control-platform generation mismatch", candidate.Header().Generation());
 		}
-		return FinishTransientFailure(error->status, L"control-platform returned terminal error");
+		return FinishTransientFailure(error->Status(), L"control-platform returned terminal error");
 	}
-	if (candidate.header.kind != expectedKind) {
+	if (candidate.Header().Kind() != expectedKind) {
 		return FinishUnavailable(EControlIpcTerminalStatus::ProtocolError, L"unexpected control-platform response");
 	}
-	if (request.header.kind != EControlIpcKind::Hello && candidate.header.generation != request.header.generation) {
+	if (request.Header().Kind() != EControlIpcKind::Hello && candidate.Header().Generation() != request.Header().Generation()) {
 		return FinishReconnectRequired(EControlIpcTerminalStatus::GenerationMismatch,
-			L"control-platform response generation mismatch", std::max(candidate.header.generation, request.header.generation));
+			L"control-platform response generation mismatch", std::max(candidate.Header().Generation(), request.Header().Generation()));
 	}
 	response = candidate;
 	return Result(EControlPlatformClientOutcome::Ready, kNoRetry, EControlIpcTerminalStatus::Succeeded);
@@ -1227,34 +1391,36 @@ bool CControlPlatformClient::IsTransientTransportReason(EControlIpcTransportDisc
 
 std::optional<std::uint64_t> CControlPlatformClient::NextRequestId() noexcept
 {
-	std::scoped_lock lock(m_mutex);
-	if (m_nextRequestId == 0) return std::nullopt;
-	const auto id = m_nextRequestId;
-	if (id == std::numeric_limits<std::uint64_t>::max()) m_nextRequestId = 0;
-	else ++m_nextRequestId;
+	std::scoped_lock lock(m_session->mutex);
+	if (m_session->nextRequestId == 0) return std::nullopt;
+	const auto id = m_session->nextRequestId;
+	if (id == std::numeric_limits<std::uint64_t>::max()) m_session->nextRequestId = 0;
+	else ++m_session->nextRequestId;
 	return id;
 }
 
-std::chrono::steady_clock::time_point CControlPlatformClient::Now() const
+std::optional<std::chrono::steady_clock::time_point> CControlPlatformClient::ReadClock() const noexcept
 {
-	return m_options.now();
+	std::optional<std::chrono::steady_clock::time_point> now;
+	if (!CallbackBoundary::Try([&] { now = m_options.Connection().Now(); })) return std::nullopt;
+	return now;
 }
 
-std::chrono::milliseconds CControlPlatformClient::RetryDelayFor(std::uint32_t attempt) const noexcept
+std::chrono::milliseconds ControlPlatformRetryPolicy::DelayFor(std::uint32_t attempt) const noexcept
 {
-	std::uint64_t delay = static_cast<std::uint64_t>(m_options.retryBaseDelay.count());
-	const auto maximum = static_cast<std::uint64_t>(m_options.retryMaximumDelay.count());
+	std::uint64_t delay = static_cast<std::uint64_t>(m_baseDelay.count());
+	const auto maximum = static_cast<std::uint64_t>(m_maximumDelay.count());
 	for (std::uint32_t index = 1; index < attempt && delay < maximum; ++index) {
 		delay = std::min(maximum, delay > maximum / 2 ? maximum : delay * 2);
 	}
 	const auto jitterBound = std::max<std::uint64_t>(1, delay / 4);
-	const auto jitter = (static_cast<std::uint64_t>(m_options.retryJitterSalt) + attempt * 1103515245ULL) % jitterBound;
+	const auto jitter = (static_cast<std::uint64_t>(m_jitterSalt) + attempt * 1103515245ULL) % jitterBound;
 	return std::chrono::milliseconds(std::min(maximum, delay > maximum - jitter ? maximum : delay + jitter));
 }
 
-void CControlPlatformClient::InvalidateCache()
+bool CControlPlatformClient::TryInvalidateCache() noexcept
 {
-	m_cache.Replace({});
+	return CallbackBoundary::Try([this] { m_cache.Replace({}); });
 }
 
 } // namespace platform::controlipc

@@ -16,13 +16,14 @@
 
 CRecentFolder::CRecentFolder()
 {
+	auto& history = GetShareData()->History();
 	Create(
-		&GetShareData()->m_sHistory.m_szOPENFOLDERArr[0],
-		GetShareData()->m_sHistory.m_szOPENFOLDERArr[0].GetBufferCount(),
-		&GetShareData()->m_sHistory.m_nOPENFOLDERArrNum,
-		GetShareData()->m_sHistory.m_bOPENFOLDERArrFavorite,
+		&history.m_szOPENFOLDERArr[0],
+		history.m_szOPENFOLDERArr[0].GetBufferCount(),
+		&history.m_nOPENFOLDERArrNum,
+		history.m_bOPENFOLDERArrFavorite,
 		MAX_OPENFOLDER,
-		&(GetShareData()->m_Common.m_sGeneral.m_nOPENFOLDERArrNum_MAX)
+		&(GetShareData()->EditCommonSettings().m_sGeneral.m_nOPENFOLDERArrNum_MAX)
 	);
 }
 
@@ -62,7 +63,7 @@ int CRecentFolder::CompareItem( const CPathString* p1, LPCWSTR p2 ) const
 
 void CRecentFolder::CopyItem( CPathString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentFolder::ValidateReceiveType( LPCWSTR p ) const

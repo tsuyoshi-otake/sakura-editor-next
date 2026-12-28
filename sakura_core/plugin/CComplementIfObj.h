@@ -14,6 +14,7 @@
 #pragma once
 
 #include "macro/CWSHIfObj.h"
+#include "util/container.h"
 #include "util/ole_convert.h"
 
 class CComplementIfObj : public CWSHIfObj {
@@ -28,24 +29,24 @@ class CComplementIfObj : public CWSHIfObj {
 
 	// コンストラクタ
 public:
-	CComplementIfObj( std::wstring& curWord, CHokanMgr* pMgr, int option )
+	CComplementIfObj(const wchar_t* curWord, vector_ex<std::wstring> candidates, int option)
 		: CWSHIfObj( L"Complement", false )
 		, m_sCurrentWord( curWord )
-		, m_pHokanMgr( pMgr )
+		, m_candidates(std::move(candidates))
 		, m_nOption( option )
 	{
 	}
 
-	// デストラクタ
-public:
-	~CComplementIfObj(){}
+	// The plug-in can retain its COM object but has no reference back to the
+	// dialog or another invocation's candidates after this call.
+	[[nodiscard]] vector_ex<std::wstring> TakeCandidates() { return std::move(m_candidates); }
 
 	// 実装
 public:
 	//コマンド情報を取得する
-	MacroFuncInfoArray GetMacroCommandInfo() const{ return m_MacroFuncInfoCommandArr; }
+	MacroFuncInfoArray GetMacroCommandInfo() const override { return m_MacroFuncInfoCommandArr; }
 	//関数情報を取得する
-	MacroFuncInfoArray GetMacroFuncInfo() const{ return m_MacroFuncInfoArr; };
+	MacroFuncInfoArray GetMacroFuncInfo() const override { return m_MacroFuncInfoArr; }
 
 	//関数を処理する
 	bool HandleFunction(CEditView* View, EFunctionCode ID, VARIANT *Arguments, const int ArgSize, VARIANT &Result) override
@@ -70,12 +71,9 @@ public:
 			{
 				std::wstring keyword;
 				if( variant_to_wstr( Arguments[0], keyword ) != true) return false;
-				const wchar_t* word = keyword.c_str();
-				const auto nWordLen = keyword.length();
-				if( nWordLen <= 0 ) return false;
-				std::wstring strWord(word, nWordLen);
-				if( CHokanMgr::AddKouhoUnique( m_pHokanMgr->m_vKouho, strWord ) ){
-					Wrap( &Result )->Receive( (int)m_pHokanMgr->m_vKouho.size() );
+				if (keyword.empty()) return false;
+				if (m_candidates.push_back_unique(keyword)) {
+					Wrap(&Result)->Receive(static_cast<int>(m_candidates.size()));
 				}else{
 					Wrap( &Result )->Receive( -1 );
 				}
@@ -91,7 +89,7 @@ public:
 	// メンバ変数
 private:
 	std::wstring m_sCurrentWord;
-	CHokanMgr* m_pHokanMgr;
+	vector_ex<std::wstring> m_candidates;
 	int m_nOption; // 0x01 == IgnoreCase
 
 private:

@@ -7,6 +7,7 @@
 #include "StdAfx.h"
 #include "platform/profiles/UserDataProfileRegistryCodec.h"
 
+#include <numeric>
 #include <array>
 #include <limits>
 
@@ -31,18 +32,20 @@ void PutU64(std::string& out, std::uint64_t value)
 {
 	for (int shift = 0; shift != 64; shift += 8) out.push_back(static_cast<char>((value >> shift) & 0xff));
 }
-bool GetU32(std::string_view input, std::size_t& offset, std::uint32_t& value)
+// The view always denotes the remaining bytes. No cursor can advance past
+// the end, and a truncated field is rejected before reading any of its bytes.
+template<class UInt>
+bool ReadLittleEndian(std::string_view& input, UInt& value)
 {
-	if (offset > input.size() || input.size() - offset < 4) return false;
-	value = 0;
-	for (int shift = 0; shift != 32; shift += 8) value |= static_cast<std::uint32_t>(static_cast<unsigned char>(input[offset++])) << shift;
-	return true;
-}
-bool GetU64(std::string_view input, std::size_t& offset, std::uint64_t& value)
-{
-	if (offset > input.size() || input.size() - offset < 8) return false;
-	value = 0;
-	for (int shift = 0; shift != 64; shift += 8) value |= static_cast<std::uint64_t>(static_cast<unsigned char>(input[offset++])) << shift;
+	if (input.size() < sizeof(UInt)) return false;
+	UInt decoded = 0;
+	unsigned int shift = 0;
+	for (const unsigned char byte : input.substr(0, sizeof(UInt))) {
+		decoded |= static_cast<UInt>(byte) << shift;
+		shift += 8;
+	}
+	input.remove_prefix(sizeof(UInt));
+	value = decoded;
 	return true;
 }
 bool ToUtf8(std::wstring_view value, std::string& output)
@@ -120,41 +123,40 @@ bool PutString(std::string& output, std::wstring_view value)
 	output.append(utf8);
 	return output.size() <= kMaximumDocumentBytes;
 }
-bool GetString(std::string_view input, std::size_t& offset, std::wstring& value)
+bool GetString(std::string_view& input, std::wstring& value)
 {
 	std::uint32_t bytes = 0;
-	if (!GetU32(input, offset, bytes) || bytes > kMaximumStringBytes || offset > input.size() || input.size() - offset < bytes) return false;
-	const auto encoded = input.substr(offset, bytes);
-	offset += bytes;
-	return FromUtf8(encoded, value);
+	if (!ReadLittleEndian(input, bytes) || bytes > kMaximumStringBytes || input.size() < bytes) return false;
+	if (!FromUtf8(input.substr(0, bytes), value)) return false;
+	input.remove_prefix(bytes);
+	return true;
 }
 bool PutProfile(std::string& output, const UserDataProfileDescriptor& profile)
 {
-	if (!PutString(output, profile.profileId) || !PutString(output, profile.displayName)) return false;
-	output.push_back(static_cast<char>(profile.kind));
-	unsigned char inheritance = (profile.resourceInheritance.settings ? 1 : 0) | (profile.resourceInheritance.keybindings ? 2 : 0)
-		| (profile.resourceInheritance.tasks ? 4 : 0) | (profile.resourceInheritance.snippets ? 8 : 0)
-		| (profile.resourceInheritance.globalState ? 32 : 0);
-	output.push_back(static_cast<char>(inheritance));
-	if (profile.legacyAliases.size() > kMaximumAssociations) return false;
-	PutU32(output, static_cast<std::uint32_t>(profile.legacyAliases.size()));
-	for (const auto& alias : profile.legacyAliases) if (!PutString(output, alias)) return false;
-	return true;
+	if (!PutString(output, profile.ProfileId()) || !PutString(output, profile.DisplayName())) return false;
+	output.push_back(static_cast<char>(profile.Kind()));
+	output.push_back(static_cast<char>(profile.ResourceInheritance().Flags()));
+	if (profile.LegacyAliases().size() > kMaximumAssociations) return false;
+	PutU32(output, static_cast<std::uint32_t>(profile.LegacyAliases().size()));
+	const auto& aliases = profile.LegacyAliases();
+	return std::accumulate(aliases.begin(), aliases.end(), true,
+		[&output](bool ok, const auto& alias) { return ok && PutString(output, alias); });
 }
-bool GetProfile(std::string_view input, std::size_t& offset, UserDataProfileDescriptor& profile)
+bool GetProfile(std::string_view& input, UserDataProfileDescriptor& profile)
 {
-	if (!GetString(input, offset, profile.profileId) || !GetString(input, offset, profile.displayName)
-		|| offset > input.size() || input.size() - offset < 2) return false;
-	const auto kind = static_cast<unsigned char>(input[offset++]);
-	const auto inheritance = static_cast<unsigned char>(input[offset++]);
+	UserDataProfileId id;
+	std::wstring name;
+	if (!GetString(input, id) || !GetString(input, name) || input.size() < 2) return false;
+	const auto kind = static_cast<unsigned char>(input[0]);
+	const auto inheritance = static_cast<unsigned char>(input[1]);
+	input.remove_prefix(2);
 	if (kind > static_cast<unsigned char>(UserDataProfileKind::Transient) || (inheritance & ~0x3f) != 0) return false;
-	profile.kind = static_cast<UserDataProfileKind>(kind);
-	profile.resourceInheritance = { (inheritance & 1) != 0, (inheritance & 2) != 0, (inheritance & 4) != 0,
-		(inheritance & 8) != 0, (inheritance & 32) != 0 };
-	std::uint32_t aliases = 0;
-	if (!GetU32(input, offset, aliases) || aliases > kMaximumAssociations) return false;
-	profile.legacyAliases.resize(aliases);
-	for (auto& alias : profile.legacyAliases) if (!GetString(input, offset, alias)) return false;
+	std::uint32_t aliases{};
+	if (!ReadLittleEndian(input, aliases) || aliases > kMaximumAssociations) return false;
+	std::vector<std::wstring> names(aliases);
+	for (auto& alias : names) if (!GetString(input, alias)) return false;
+	profile = { std::move(id), std::move(name), static_cast<UserDataProfileKind>(kind),
+		std::move(names), UserDataProfileResourceInheritance::FromFlags(inheritance) };
 	return true;
 }
 
@@ -162,20 +164,24 @@ bool GetProfile(std::string_view input, std::size_t& offset, UserDataProfileDesc
 
 std::string EncodeUserDataProfileRegistryDocument(const UserDataProfileRegistrySnapshot& snapshot)
 {
-	if (snapshot.profiles.size() > kMaximumProfiles || snapshot.workspaceAssociations.size() > kMaximumAssociations
-		|| snapshot.emptyWindowAssociations.size() > kMaximumAssociations) return {};
+	if (snapshot.Profiles().size() > kMaximumProfiles || snapshot.WorkspaceAssociations().size() > kMaximumAssociations
+		|| snapshot.EmptyWindowAssociations().size() > kMaximumAssociations) return {};
 	std::string output(kMagic);
 	PutU32(output, kVersion);
-	PutU64(output, snapshot.revision);
-	if (!PutString(output, snapshot.defaultProfileId)) return {};
-	PutU32(output, static_cast<std::uint32_t>(snapshot.profiles.size()));
-	for (const auto& profile : snapshot.profiles) if (!PutProfile(output, profile)) return {};
-	PutU32(output, static_cast<std::uint32_t>(snapshot.workspaceAssociations.size()));
-	for (const auto& [uri, profileId] : snapshot.workspaceAssociations) {
+	PutU64(output, snapshot.Revision());
+	if (!PutString(output, snapshot.DefaultProfileId())) return {};
+	PutU32(output, static_cast<std::uint32_t>(snapshot.Profiles().size()));
+	// The binary format requires left-to-right writes in snapshot order.
+	const auto& profiles = snapshot.Profiles();
+	const bool profilesEncoded = std::accumulate(profiles.begin(), profiles.end(), true,
+		[&output](bool ok, const auto& profile) { return ok && PutProfile(output, profile); });
+	if (!profilesEncoded) return {};
+	PutU32(output, static_cast<std::uint32_t>(snapshot.WorkspaceAssociations().size()));
+	for (const auto& [uri, profileId] : snapshot.WorkspaceAssociations()) {
 		if (!PutString(output, uri.ToString()) || !PutString(output, profileId)) return {};
 	}
-	PutU32(output, static_cast<std::uint32_t>(snapshot.emptyWindowAssociations.size()));
-	for (const auto& [windowId, profileId] : snapshot.emptyWindowAssociations) {
+	PutU32(output, static_cast<std::uint32_t>(snapshot.EmptyWindowAssociations().size()));
+	for (const auto& [windowId, profileId] : snapshot.EmptyWindowAssociations()) {
 		if (!PutString(output, windowId) || !PutString(output, profileId)) return {};
 	}
 	if (output.size() > kMaximumDocumentBytes) return {};
@@ -190,33 +196,40 @@ UserDataProfileRegistryDecodeResult DecodeUserDataProfileRegistryDocument(std::s
 	if (!DecodeBase64(input, decodedInput)) return {};
 	input = decodedInput;
 	if (!input.starts_with(kMagic)) return {};
-	std::size_t offset = kMagic.size();
+	input.remove_prefix(kMagic.size());
 	std::uint32_t version = 0;
-	if (!GetU32(input, offset, version)) return {};
+	if (!ReadLittleEndian(input, version)) return {};
 	if (version != kVersion) return { UserDataProfileRegistryCodecStatus::UnsupportedVersion, {} };
-	UserDataProfileRegistrySnapshot snapshot;
-	if (!GetU64(input, offset, snapshot.revision) || !GetString(input, offset, snapshot.defaultProfileId)) return {};
-	std::uint32_t profiles = 0;
-	if (!GetU32(input, offset, profiles) || profiles == 0 || profiles > kMaximumProfiles) return {};
-	snapshot.profiles.resize(profiles);
-	for (auto& profile : snapshot.profiles) if (!GetProfile(input, offset, profile)) return {};
+	std::uint64_t revision{};
+	UserDataProfileId defaultProfileId;
+	if (!ReadLittleEndian(input, revision) || !GetString(input, defaultProfileId)) return {};
+	std::uint32_t profileCount{};
+	if (!ReadLittleEndian(input, profileCount) || profileCount == 0 || profileCount > kMaximumProfiles) return {};
+	std::vector<UserDataProfileDescriptor> profiles(profileCount);
+	for (auto& profile : profiles) if (!GetProfile(input, profile)) return {};
 	std::uint32_t workspaces = 0;
-	if (!GetU32(input, offset, workspaces) || workspaces > kMaximumAssociations) return {};
+	if (!ReadLittleEndian(input, workspaces) || workspaces > kMaximumAssociations) return {};
+	std::vector<std::pair<WorkspaceUri, UserDataProfileId>> workspaceAssociations;
+	workspaceAssociations.reserve(workspaces);
 	for (std::uint32_t index = 0; index < workspaces; ++index) {
 		std::wstring uri; UserDataProfileId profileId;
-		if (!GetString(input, offset, uri) || !GetString(input, offset, profileId)) return {};
+		if (!GetString(input, uri) || !GetString(input, profileId)) return {};
 		auto parsed = ::platform::uri::Uri::Parse(uri);
 		if (!parsed) return {};
-		snapshot.workspaceAssociations.emplace_back(std::move(*parsed.value), std::move(profileId));
+		workspaceAssociations.emplace_back(std::move(parsed).TakeValue(), std::move(profileId));
 	}
 	std::uint32_t emptyWindows = 0;
-	if (!GetU32(input, offset, emptyWindows) || emptyWindows > kMaximumAssociations) return {};
+	if (!ReadLittleEndian(input, emptyWindows) || emptyWindows > kMaximumAssociations) return {};
+	std::vector<std::pair<EmptyWindowId, UserDataProfileId>> emptyWindowAssociations;
+	emptyWindowAssociations.reserve(emptyWindows);
 	for (std::uint32_t index = 0; index < emptyWindows; ++index) {
 		EmptyWindowId windowId; UserDataProfileId profileId;
-		if (!GetString(input, offset, windowId) || !GetString(input, offset, profileId)) return {};
-		snapshot.emptyWindowAssociations.emplace_back(std::move(windowId), std::move(profileId));
+		if (!GetString(input, windowId) || !GetString(input, profileId)) return {};
+		emptyWindowAssociations.emplace_back(std::move(windowId), std::move(profileId));
 	}
-	if (offset != input.size()) return {};
+	if (!input.empty()) return {};
+	UserDataProfileRegistrySnapshot snapshot{ revision, std::move(defaultProfileId), std::move(profiles),
+		std::move(workspaceAssociations), std::move(emptyWindowAssociations) };
 	UserDataProfileRegistry validator;
 	if (validator.ReplaceSnapshot(snapshot) != UserDataProfileSnapshotStatus::Applied) return {};
 	return { UserDataProfileRegistryCodecStatus::Decoded, std::move(snapshot) };

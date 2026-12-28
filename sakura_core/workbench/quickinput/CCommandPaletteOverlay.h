@@ -8,51 +8,71 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "theme/CThemeService.h"
 
+#include <type_traits>
 #include <Windows.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::quickinput {
 
 //! Presentation data for one item shown by a workbench-local Quick Input surface.
 struct CommandPaletteItem {
-	std::wstring id;
-	std::wstring label;
-	std::wstring description;
-	std::wstring detail;
-	bool enabled = true;
+	const std::wstring id{};
+	const std::wstring label;
+	const std::wstring description;
+	const std::wstring detail;
+	const bool enabled = true;
 	//! A visible group heading, never a legal answer.
-	bool separator = false;
+	const bool separator = false;
+
+	[[nodiscard]] bool Selectable() const noexcept { return enabled && !separator; }
 };
 
 //! Localized strings supplied by the currently active Quick Input surface.
-struct QuickInputStrings {
-	std::wstring placeholder;
-	std::wstring noResults;
+class QuickInputStrings final {
+public:
+	QuickInputStrings() = default;
+	QuickInputStrings(std::wstring placeholder, std::wstring noResults, bool allowEmptyPlaceholder = false) noexcept
+		: m_placeholder(std::move(placeholder)), m_noResults(std::move(noResults)),
+		  m_allowEmptyPlaceholder(allowEmptyPlaceholder) {}
+
+	[[nodiscard]] const auto& Placeholder() const noexcept { return m_placeholder; }
+	[[nodiscard]] const auto& NoResults() const noexcept { return m_noResults; }
 	//! Distinguishes a deliberately empty placeholder from an unavailable string.
-	bool allowEmptyPlaceholder = false;
+	[[nodiscard]] bool AllowsEmptyPlaceholder() const noexcept { return m_allowEmptyPlaceholder; }
+
+private:
+	std::wstring m_placeholder;
+	std::wstring m_noResults;
+	bool m_allowEmptyPlaceholder{};
 };
+
+static_assert(std::is_nothrow_move_constructible_v<QuickInputStrings>);
 
 //! The pixel geometry contract shared by the native Quick Input projection and
 //! its pure tests.  `listContentHeight` is already DPI-scaled because variable
 //! owner-draw rows are measured by USER in physical pixels.
 struct QuickInputLayoutMetrics {
-	int x = 0;
-	int y = 0;
-	int width = 0;
-	int height = 0;
-	int headerHeight = 0;
-	int listTop = 0;
-	int listHeight = 0;
+	const int x = 0;
+	const int y = 0;
+	const int width = 0;
+	const int height = 0;
+	const int headerHeight = 0;
+	const int listTop = 0;
+	const int listHeight = 0;
 };
 
 //! The painted input frame and the native single-line EDIT hosted inside it.
@@ -60,8 +80,8 @@ struct QuickInputLayoutMetrics {
 //! stretched to the full chrome row, so the two rectangles are deliberately
 //! separate just like VS Code's input widget and its editor content.
 struct QuickInputRowGeometry {
-	RECT frame{};
-	RECT editor{};
+	const RECT frame{};
+	const RECT editor{};
 };
 
 //! Converts a positive DIP token using the same nearest-pixel rule as
@@ -176,20 +196,24 @@ public:
 	CCommandPaletteOverlay(const CCommandPaletteOverlay&) = delete;
 	CCommandPaletteOverlay& operator=(const CCommandPaletteOverlay&) = delete;
 
-	[[nodiscard]] bool Create(HWND parent) noexcept;
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent) noexcept;
 	void Destroy() noexcept;
 
 	//! Shows the palette without disabling or entering a nested message loop for the owner.
-	[[nodiscard]] bool Show(
-		std::vector<CommandPaletteItem> items,
-		std::wstring_view initiallySelectedId = {});
+	[[nodiscard]] bool Show(std::vector<CommandPaletteItem> items)
+	{
+		return Show(std::move(items), {});
+	}
+	[[nodiscard]] bool Show(std::vector<CommandPaletteItem> items, std::wstring_view initiallySelectedId);
 	//! Shows the same chromeless surface as an input box. Enter accepts the
 	//! current text and Escape/close cancels it; no modal caption or dialog
 	//! buttons are created.
+	[[nodiscard]] bool ShowInput(std::wstring_view prompt, std::wstring_view placeholder)
+	{
+		return ShowInput(prompt, placeholder, {});
+	}
 	[[nodiscard]] bool ShowInput(
-		std::wstring_view prompt,
-		std::wstring_view placeholder,
-		std::wstring_view value = {});
+		std::wstring_view prompt, std::wstring_view placeholder, std::wstring_view value);
 	void Hide() noexcept;
 	//! Closes the palette through its cancel terminal, if it is visible.
 	void Cancel() noexcept;
@@ -215,17 +239,17 @@ private:
 	static constexpr int kEmptyControl = 103;
 
 	static ATOM RegisterWindowClass() noexcept;
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept;
-	static LRESULT CALLBACK ListSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data) noexcept;
-	static LRESULT CALLBACK InputSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data) noexcept;
-	LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) noexcept;
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept;
+	static LRESULT CALLBACK ListSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data) noexcept;
+	static LRESULT CALLBACK InputSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data) noexcept;
+	LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept;
 
 	void Layout(int width, int height) noexcept;
 	void PopulateList(std::wstring_view preferredSelectionId = {}) noexcept;
 	void UpdateSearch() noexcept;
-	void NormalizeCommandPaletteInput() noexcept;
+	void NormalizeCommandPaletteInput();
 	void PinCommandPaletteCaret() noexcept;
 	void MeasureInputLineHeight() noexcept;
 	void MoveSelection(int direction) noexcept;
@@ -237,7 +261,7 @@ private:
 	void Paint(HDC dc, const RECT& bounds) noexcept;
 	void DrawItem(const DRAWITEMSTRUCT& draw) noexcept;
 	void DrawCloseButton(const DRAWITEMSTRUCT& draw) noexcept;
-	void ScrollListByWheel(WPARAM wParam) noexcept;
+	void ScrollListByWheel(cxx::WindowMessage::Word wParam) noexcept;
 	void ScrollListToPixelOffset(int pixelOffset) noexcept;
 	void RebuildRowPixelOffsets() noexcept;
 	void EnsureRowPixelOffsets() noexcept;
@@ -249,18 +273,18 @@ private:
 	void ReleaseCodiconFont() noexcept;
 
 	[[nodiscard]] int Scale(int value) const noexcept;
-	[[nodiscard]] static bool IsPaletteTarget(HWND palette, HWND target) noexcept;
-	[[nodiscard]] static std::wstring ReadWindowText(HWND window);
+	[[nodiscard]] static bool IsPaletteTarget(cxx::WindowMessage::Handle palette, cxx::WindowMessage::Handle target) noexcept;
+	[[nodiscard]] static std::wstring ReadWindowText(cxx::WindowMessage::Handle window);
 	[[nodiscard]] static HFONT ControlFont(HFONT fallback) noexcept;
 
-	HWND m_parent = nullptr;
-	HWND m_window = nullptr;
-	HWND m_prompt = nullptr;
-	HWND m_input = nullptr;
-	HWND m_list = nullptr;
-	HWND m_close = nullptr;
-	HWND m_empty = nullptr;
-	HWND m_previousFocus = nullptr;
+	cxx::WindowMessage::Handle m_parent = nullptr;
+	cxx::WindowMessage::Handle m_window = nullptr;
+	cxx::WindowMessage::Handle m_prompt = nullptr;
+	cxx::WindowMessage::Handle m_input = nullptr;
+	cxx::WindowMessage::Handle m_list = nullptr;
+	cxx::WindowMessage::Handle m_close = nullptr;
+	cxx::WindowMessage::Handle m_empty = nullptr;
+	cxx::WindowMessage::Handle m_previousFocus = nullptr;
 	RECT m_inputFrame{};
 	//! Measured TEXTMETRICW::tmHeight of the input font, cached per DPI.
 	int m_inputLineHeight = 0;
@@ -275,7 +299,10 @@ private:
 	std::wstring m_inputPlaceholder;
 	int m_lastSelectableIndex = -1;
 	bool m_repairingSelection = false;
-	bool m_terminalCallbackInProgress = false;
+	// Hide consumes the current session before focus restoration can reenter.
+	bool m_sessionOpen = false;
+	std::uint64_t m_contentRevision{};
+	bool m_resolvingStrings = false;
 
 	theme::ThemePalette m_palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont m_font;
@@ -287,11 +314,11 @@ private:
 	std::vector<CommandPaletteItem> m_items;
 	std::wstring m_lastNotifiedSelectionId;
 	bool m_selectionNotificationsEnabled = true;
-	StringsCallback m_stringsCallback;
-	SearchCallback m_searchCallback;
-	SelectionCallback m_selectionCallback;
-	AcceptCallback m_acceptCallback;
-	CancelCallback m_cancelCallback;
+	std::shared_ptr<const StringsCallback> m_stringsCallback;
+	std::shared_ptr<const SearchCallback> m_searchCallback;
+	std::shared_ptr<const SelectionCallback> m_selectionCallback;
+	std::shared_ptr<const AcceptCallback> m_acceptCallback;
+	std::shared_ptr<const CancelCallback> m_cancelCallback;
 };
 
 } // namespace workbench::quickinput

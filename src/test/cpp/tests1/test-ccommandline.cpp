@@ -10,16 +10,14 @@
 
 #include "_main/CCommandLine.h"
 #include "env/CSakuraEnvironment.h"
-#include "util/string_ex.h"
 
 #include <cstdlib>
 #include <fstream>
+#include <stdexcept>
+#include <cwchar>
 
 bool operator == (const EditInfo& lhs, const EditInfo& rhs) noexcept;
 bool operator != (const EditInfo& lhs, const EditInfo& rhs) noexcept;
-
-bool operator == (const GrepInfo& lhs, const GrepInfo& rhs) noexcept;
-bool operator != (const GrepInfo& lhs, const GrepInfo& rhs) noexcept;
 
 /*!
  * ローカルパスをフルパスに変換する
@@ -30,13 +28,12 @@ bool operator != (const GrepInfo& lhs, const GrepInfo& rhs) noexcept;
 std::wstring GetLocalPath(const std::wstring_view& filename)
 {
 	constexpr size_t cchBufSize = 4096;
-	auto pathBuf = std::make_unique<WCHAR[]>(cchBufSize);
-	if (!pathBuf) throw std::bad_alloc();
-
-	LPWSTR pszResolvedPath = pathBuf.get();
-	::wcscpy_s(pszResolvedPath, cchBufSize, filename.data());
-	CSakuraEnvironment::ResolvePath(pszResolvedPath);
-	return pszResolvedPath;
+	if (filename.size() >= cchBufSize) throw std::length_error("test path exceeds ResolvePath capacity");
+	std::wstring pathBuf(filename);
+	pathBuf.resize(cchBufSize, L'\0');
+	CSakuraEnvironment::ResolvePath(pathBuf.data());
+	pathBuf.resize(std::wcslen(pathBuf.c_str()));
+	return pathBuf;
 }
 
 /*!
@@ -252,6 +249,18 @@ TEST(CCommandLine, ParseWorkspaceConfig)
 #undef TESTLOCAL_WORKSPACE_CONFIG
 }
 
+TEST(CCommandLine, OptionNamesUseExactCaseInsensitiveMatchAndFirstSeparator)
+{
+	CCommandLine command;
+	command.ParseCommandLine(LR"(-pRoF:"" -WoRkSpAcE:"C:\work\A=B.code-workspace" -gRePr= -folder=)", false);
+	EXPECT_TRUE(command.IsSetProfile());
+	EXPECT_STREQ(L"", command.GetProfileName());
+	EXPECT_STREQ(LR"(C:\work\A=B.code-workspace)", command.GetWorkspaceConfig());
+	ASSERT_TRUE(command.GetGrepInfoRef().Replacement());
+	EXPECT_EQ(0, command.GetGrepInfoRef().Replacement()->GetStringLength());
+	EXPECT_FALSE(command.IsSetWorkspaceFolder());
+}
+
 TEST(CCommandLine, ExplicitNewTextFileIsDistinctFromOrdinaryEmptyStartup)
 {
 	{
@@ -437,8 +446,8 @@ TEST(CCommandLine, ParseDocCode)
 	EXPECT_EQ(CODE_UTF8, cCommandLine.GetDocCode());
 
 	// 実行ファイル名に1(=JIS)を含む場合の例
-	wchar_t szExeFileName[MAX_PATH] = L"sakura1.exe";
-	const int cchExeFileName = ::wcsnlen(szExeFileName, int(std::size(szExeFileName)));
+	wchar_t szExeFileName[] = L"sakura1.exe";
+	constexpr int cchExeFileName = static_cast<int>(std::size(szExeFileName) - 1);
 	cCommandLine.ParseKanjiCodeFromFileName(szExeFileName, cchExeFileName);
 	cCommandLine.ParseCommandLine(L"", false);
 	EXPECT_EQ(CODE_JIS, cCommandLine.GetDocCode());
@@ -469,10 +478,10 @@ TEST(CCommandLine, ParseGrepKey)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().cmGrepKey.GetStringPtr());
+	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().Key().GetStringPtr());
 #define TESTLOCAL_GREP_KEY L"\\w+"
 	cCommandLine.ParseCommandLine(L"-GKEY=" TESTLOCAL_GREP_KEY, false);
-	ASSERT_STREQ(TESTLOCAL_GREP_KEY, cCommandLine.GetGrepInfoRef().cmGrepKey.GetStringPtr());
+	ASSERT_STREQ(TESTLOCAL_GREP_KEY, cCommandLine.GetGrepInfoRef().Key().GetStringPtr());
 #undef TESTLOCAL_GREP_KEY
 }
 
@@ -485,12 +494,33 @@ TEST(CCommandLine, ParseGrepReplaceKey)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().cmGrepRep.GetStringPtr());
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().Replacement());
 #define TESTLOCAL_GREP_REPR L"$1。"
 	cCommandLine.ParseCommandLine(L"-GREPR=" TESTLOCAL_GREP_REPR, false);
-	ASSERT_STREQ(TESTLOCAL_GREP_REPR, cCommandLine.GetGrepInfoRef().cmGrepRep.GetStringPtr());
+	ASSERT_TRUE(cCommandLine.GetGrepInfoRef().Replacement());
+	ASSERT_STREQ(TESTLOCAL_GREP_REPR, cCommandLine.GetGrepInfoRef().Replacement()->GetStringPtr());
 #undef TESTLOCAL_GREP_REPR
 }
+
+TEST(CCommandLine, ParseGrepEmptyReplacementAndOrderedOptions)
+{
+	CCommandLine command;
+	command.ParseCommandLine(L"-GREPR=\"\" -GOPT=SP2K -GCODE=1 -GOPT=N3?", false);
+	const auto before = command.GetGrepInfoRef();
+	ASSERT_TRUE(before.Replacement());
+	EXPECT_EQ(0, before.Replacement()->GetStringLength());
+	EXPECT_TRUE(before.IncludeSubfolders());
+	EXPECT_EQ(2, before.OutputLineType());
+	EXPECT_EQ(3, before.OutputStyle());
+	EXPECT_EQ(static_cast<ECodeType>(1), before.Encoding());
+
+	command.ParseCommandLine(L"-GREPR=text -GOPT=K", false);
+	ASSERT_TRUE(command.GetGrepInfoRef().Replacement());
+	EXPECT_STREQ(L"text", command.GetGrepInfoRef().Replacement()->GetStringPtr());
+	EXPECT_EQ(CODE_AUTODETECT, command.GetGrepInfoRef().Encoding());
+	EXPECT_EQ(0, before.Replacement()->GetStringLength());
+}
+
 
 /*!
  * @brief パラメータ解析(-GFILE)の仕様
@@ -501,10 +531,10 @@ TEST(CCommandLine, ParseGrepFile)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().cmGrepFile.GetStringPtr());
+	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().Files().GetStringPtr());
 #define TESTLOCAL_GREP_FILE L"#.git"
 	cCommandLine.ParseCommandLine(L"-GFILE=" TESTLOCAL_GREP_FILE, false);
-	ASSERT_STREQ(TESTLOCAL_GREP_FILE, cCommandLine.GetGrepInfoRef().cmGrepFile.GetStringPtr());
+	ASSERT_STREQ(TESTLOCAL_GREP_FILE, cCommandLine.GetGrepInfoRef().Files().GetStringPtr());
 #undef TESTLOCAL_GREP_FILE
 }
 
@@ -517,10 +547,10 @@ TEST(CCommandLine, ParseGrepFolder)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().cmGrepFolder.GetStringPtr());
+	EXPECT_EQ(NULL, cCommandLine.GetGrepInfoRef().Folder().GetStringPtr());
 #define TESTLOCAL_GREP_FOLDER L"C:\\work\\sakura"
 	cCommandLine.ParseCommandLine(L"-GFOLDER=" TESTLOCAL_GREP_FOLDER, false);
-	ASSERT_STREQ(TESTLOCAL_GREP_FOLDER, cCommandLine.GetGrepInfoRef().cmGrepFolder.GetStringPtr());
+	ASSERT_STREQ(TESTLOCAL_GREP_FOLDER, cCommandLine.GetGrepInfoRef().Folder().GetStringPtr());
 #undef TESTLOCAL_GREP_FOLDER
 }
 
@@ -533,9 +563,9 @@ TEST(CCommandLine, ParseGrepCurFolder)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepCurFolder);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().KeepCurrentFolder());
 	cCommandLine.ParseCommandLine(L"-GOPT=X", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepCurFolder);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().KeepCurrentFolder());
 }
 
 /*!
@@ -547,9 +577,9 @@ TEST(CCommandLine, ParseGrepStdout)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepStdout);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().UseStdout());
 	cCommandLine.ParseCommandLine(L"-GOPT=U", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepStdout);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().UseStdout());
 }
 
 /*!
@@ -561,9 +591,9 @@ TEST(CCommandLine, ParseGrepHeader)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(!cCommandLine.GetGrepInfoRef().bGrepHeader);
+	EXPECT_FALSE(!cCommandLine.GetGrepInfoRef().ShowHeader());
 	cCommandLine.ParseCommandLine(L"-GOPT=H", false);
-	EXPECT_TRUE(!cCommandLine.GetGrepInfoRef().bGrepHeader);
+	EXPECT_TRUE(!cCommandLine.GetGrepInfoRef().ShowHeader());
 }
 
 /*!
@@ -575,9 +605,9 @@ TEST(CCommandLine, ParseGrepSubFolder)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepSubFolder);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().IncludeSubfolders());
 	cCommandLine.ParseCommandLine(L"-GOPT=S", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepSubFolder);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().IncludeSubfolders());
 }
 
 /*!
@@ -589,9 +619,9 @@ TEST(CCommandLine, ParseGrepCaseSensitive)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().sGrepSearchOption.bLoHiCase);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().SearchOptions().MatchCase());
 	cCommandLine.ParseCommandLine(L"-GOPT=L", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().sGrepSearchOption.bLoHiCase);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().SearchOptions().MatchCase());
 }
 
 /*!
@@ -603,9 +633,9 @@ TEST(CCommandLine, ParseGrepUseRegularExpressions)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().sGrepSearchOption.bRegularExp);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().SearchOptions().UsesRegex());
 	cCommandLine.ParseCommandLine(L"-GOPT=R", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().sGrepSearchOption.bRegularExp);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().SearchOptions().UsesRegex());
 }
 
 /*!
@@ -618,9 +648,9 @@ TEST(CCommandLine, ParseGrepCodeAutoDetect)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(CODE_SJIS, cCommandLine.GetGrepInfoRef().nGrepCharSet);
+	EXPECT_EQ(CODE_SJIS, cCommandLine.GetGrepInfoRef().Encoding());
 	cCommandLine.ParseCommandLine(L"-GOPT=K", false);
-	EXPECT_EQ(CODE_AUTODETECT, cCommandLine.GetGrepInfoRef().nGrepCharSet);
+	EXPECT_EQ(CODE_AUTODETECT, cCommandLine.GetGrepInfoRef().Encoding());
 }
 
 /*!
@@ -631,11 +661,11 @@ TEST(CCommandLine, ParseGrepOutputLineType)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(0, cCommandLine.GetGrepInfoRef().nGrepOutputLineType);
+	EXPECT_EQ(0, cCommandLine.GetGrepInfoRef().OutputLineType());
 	cCommandLine.ParseCommandLine(L"-GOPT=P", false); //Positive?
-	EXPECT_EQ(1, cCommandLine.GetGrepInfoRef().nGrepOutputLineType);
+	EXPECT_EQ(1, cCommandLine.GetGrepInfoRef().OutputLineType());
 	cCommandLine.ParseCommandLine(L"-GOPT=N", false); //Negative?
-	EXPECT_EQ(2, cCommandLine.GetGrepInfoRef().nGrepOutputLineType);
+	EXPECT_EQ(2, cCommandLine.GetGrepInfoRef().OutputLineType());
 }
 
 /*!
@@ -647,9 +677,9 @@ TEST(CCommandLine, ParseGrepUseWordParse)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().sGrepSearchOption.bWordOnly);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().SearchOptions().WholeWords());
 	cCommandLine.ParseCommandLine(L"-GOPT=W", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().sGrepSearchOption.bWordOnly);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().SearchOptions().WholeWords());
 }
 
 /*!
@@ -660,13 +690,13 @@ TEST(CCommandLine, ParseGrepOutputStyle)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(1, cCommandLine.GetGrepInfoRef().nGrepOutputStyle);
+	EXPECT_EQ(1, cCommandLine.GetGrepInfoRef().OutputStyle());
 	cCommandLine.ParseCommandLine(L"-GOPT=1", false);
-	EXPECT_EQ(1, cCommandLine.GetGrepInfoRef().nGrepOutputStyle);
+	EXPECT_EQ(1, cCommandLine.GetGrepInfoRef().OutputStyle());
 	cCommandLine.ParseCommandLine(L"-GOPT=2", false);
-	EXPECT_EQ(2, cCommandLine.GetGrepInfoRef().nGrepOutputStyle);
+	EXPECT_EQ(2, cCommandLine.GetGrepInfoRef().OutputStyle());
 	cCommandLine.ParseCommandLine(L"-GOPT=3", false);
-	EXPECT_EQ(3, cCommandLine.GetGrepInfoRef().nGrepOutputStyle);
+	EXPECT_EQ(3, cCommandLine.GetGrepInfoRef().OutputStyle());
 }
 
 /*!
@@ -678,9 +708,9 @@ TEST(CCommandLine, ParseGrepListFileNameOnly)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepOutputFileOnly);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().FirstMatchOnly());
 	cCommandLine.ParseCommandLine(L"-GOPT=F", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepOutputFileOnly);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().FirstMatchOnly());
 }
 
 /*!
@@ -692,9 +722,9 @@ TEST(CCommandLine, ParseGrepDisplayRoot)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepOutputBaseFolder);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().ShowBaseFolder());
 	cCommandLine.ParseCommandLine(L"-GOPT=B", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepOutputBaseFolder);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().ShowBaseFolder());
 }
 
 /*!
@@ -706,9 +736,9 @@ TEST(CCommandLine, ParseGrepSplitResultPerFolder)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepSeparateFolder);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().SeparateFolders());
 	cCommandLine.ParseCommandLine(L"-GOPT=D", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepSeparateFolder);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().SeparateFolders());
 }
 
 /*!
@@ -720,9 +750,9 @@ TEST(CCommandLine, ParseGrepReplacePasteFromClipBoard)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepPaste);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().PasteFromClipboard());
 	cCommandLine.ParseCommandLine(L"-GOPT=C", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepPaste);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().PasteFromClipboard());
 }
 
 /*!
@@ -734,9 +764,9 @@ TEST(CCommandLine, ParseGrepReplaceCreateBackupFiles)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().bGrepBackup);
+	EXPECT_FALSE(cCommandLine.GetGrepInfoRef().Backup());
 	cCommandLine.ParseCommandLine(L"-GOPT=O", false);
-	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().bGrepBackup);
+	EXPECT_TRUE(cCommandLine.GetGrepInfoRef().Backup());
 }
 
 /*!
@@ -748,9 +778,9 @@ TEST(CCommandLine, ParseGrepCode)
 {
 	CCommandLine cCommandLine;
 	cCommandLine.ParseCommandLine(L"", false);
-	EXPECT_EQ(CODE_SJIS, cCommandLine.GetGrepInfoRef().nGrepCharSet);
+	EXPECT_EQ(CODE_SJIS, cCommandLine.GetGrepInfoRef().Encoding());
 	cCommandLine.ParseCommandLine(L"-GCODE=99", false);
-	EXPECT_EQ(CODE_AUTODETECT, cCommandLine.GetGrepInfoRef().nGrepCharSet);
+	EXPECT_EQ(CODE_AUTODETECT, cCommandLine.GetGrepInfoRef().Encoding());
 }
 
 /*!
@@ -966,18 +996,12 @@ TEST(CCommandLine, ParseTooLongFilePath)
 {
 	// _MAX_PATH - 1を超えるパスは無視される
 	CCommandLine cCommandLine;
-	std::wstring strCmdLine;
-	std::wstring strPath(_MAX_PATH, L'a');
-	strprintf(strCmdLine, L"%s test.txt", strPath.c_str());
+	std::wstring strCmdLine = std::wstring(_MAX_PATH, L'a') + L" test.txt";
 	cCommandLine.ParseCommandLine(strCmdLine.data(), false);
-	// 以下のチェックはMinGWで動作しないため、コメントアウトしておく
-	//EXPECT_STREQ(GetLocalPath(L"test.txt").data(), cCommandLine.GetOpenFile());
+	EXPECT_STREQ(GetLocalPath(L"test.txt").data(), cCommandLine.GetOpenFile());
 	EXPECT_EQ(NULL, cCommandLine.GetFileName(0));
 	EXPECT_EQ(0, cCommandLine.GetFileNum());
 }
-
-// 以下のチェックはMinGWで動作しないため、コメントアウトしておく
-#ifndef __MINGW32__
 
 /*!
  * @brief ファイルパスに指定できる上限文字列長に関する仕様
@@ -991,8 +1015,7 @@ TEST(CCommandLine, ParseMaxFilePath)
 
 	// _MAX_PATH - 1までのパスは受け付けられる
 	CCommandLine cCommandLine;
-	std::wstring strCmdLine;
-	strprintf(strCmdLine, L"%s test.txt", strPath.c_str());
+	std::wstring strCmdLine = L'"' + strPath + L'"' + L" test.txt";
 	cCommandLine.ParseCommandLine(strCmdLine.data(), false);
 	EXPECT_STREQ(strPath.data(), cCommandLine.GetOpenFile());
 	EXPECT_STREQ(GetLocalPath(L"test.txt").data(), cCommandLine.GetFileName(0));
@@ -1000,4 +1023,22 @@ TEST(CCommandLine, ParseMaxFilePath)
 	EXPECT_EQ(1, cCommandLine.GetFileNum());
 }
 
-#endif //ifndef __MINGW32__
+TEST(CCommandLine, ProjectWindowRequiresAnExplicitStartupWithNoOtherDocumentTarget)
+{
+	CCommandLine launch;
+	EXPECT_FALSE(launch.CanReceiveProject());
+	launch.ParseCommandLine(L"-GROUP=2 -PROF=\"fixture\" -PROJECTWINDOW", false);
+	EXPECT_TRUE(launch.IsProjectWindow());
+	EXPECT_TRUE(launch.CanReceiveProject());
+	EXPECT_EQ(2, launch.GetGroupId());
+	EXPECT_STREQ(L"fixture", launch.GetProfileName());
+	for (const auto* option : { L"-NOWIN", L"-GREPMODE", L"-NEWUNTITLED", L"-R",
+			L"-FOLDER=C:\\work", L"-WORKSPACE=C:\\work\\a.code-workspace", L"document.txt" }) {
+		SCOPED_TRACE(::testing::PrintToString(option));
+		CCommandLine rejected;
+		const auto command = std::wstring(L"-PROJECTWINDOW ") + option;
+		rejected.ParseCommandLine(command.c_str(), false);
+		EXPECT_TRUE(rejected.IsProjectWindow());
+		EXPECT_FALSE(rejected.CanReceiveProject());
+	}
+}

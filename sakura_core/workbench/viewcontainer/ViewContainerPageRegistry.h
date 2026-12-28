@@ -17,27 +17,48 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::viewcontainer {
 
 using ViewContainerPageFactory = std::function<std::unique_ptr<IViewContainerPage>()>;
 
-struct ViewContainerPageDescriptor final {
-	std::string containerId;
-	layout::SupportedViewContainerLocations supportedLocations;
-	ViewContainerPageFactory factory;
+class ViewContainerPageDescriptor final {
+public:
+	ViewContainerPageDescriptor(std::string id, layout::SupportedViewContainerLocations locations,
+		ViewContainerPageFactory factory) noexcept
+		: m_containerId(std::move(id)), m_supportedLocations(locations), m_factory(std::move(factory)) {}
+
+	[[nodiscard]] const std::string& ContainerId() const noexcept { return m_containerId; }
+	[[nodiscard]] bool Supports(layout::EViewContainerLocation location) const noexcept
+	{
+		return m_supportedLocations.Contains(location);
+	}
+	[[nodiscard]] bool IsValid() const noexcept
+	{
+		return layout::WorkbenchContributionRegistry::IsValidStableId(m_containerId)
+			&& m_supportedLocations.IsValid() && m_factory;
+	}
+	//! A throwing provider and an unavailable provider both produce no page.
+	//! The pool still checks registration identity before publishing a product.
+	[[nodiscard]] std::unique_ptr<IViewContainerPage> Create() const noexcept;
+
+private:
+	std::string m_containerId;
+	layout::SupportedViewContainerLocations m_supportedLocations;
+	ViewContainerPageFactory m_factory;
 };
 
 //! Product-owned implementation of one declarative host View provider. The
 //! provider id is package-visible; the factory remains process-local authority.
 struct HostViewProviderDescriptor final {
-	std::string id;
+	const std::string id;
 	//! Singleton providers use factory. A provider that projects a real
 	//! ViewContainer with multiple Views supplies factoryForContainer instead;
 	//! it is called once for each matching container before registry publication.
-	ViewContainerPageFactory factory;
-	std::function<ViewContainerPageFactory(std::string_view containerId)> factoryForContainer;
+	const ViewContainerPageFactory factory{};
+	const std::function<ViewContainerPageFactory(std::string_view containerId)> factoryForContainer{};
 };
 
 enum class EHostViewPageProjectionStatus : std::uint8_t {
@@ -89,8 +110,8 @@ enum class EViewContainerPageRegistrationStatus : std::uint8_t {
 };
 
 struct ViewContainerPageRegistrationResult final {
-	EViewContainerPageRegistrationStatus status{ EViewContainerPageRegistrationStatus::Failed };
-	std::size_t registeredCount{};
+	const EViewContainerPageRegistrationStatus status{ EViewContainerPageRegistrationStatus::Failed };
+	const std::size_t registeredCount{};
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -102,6 +123,11 @@ struct ViewContainerPageRegistrationResult final {
 //! Native page factories are kept beside the native page contract, not in the
 //! HWND-independent WorkbenchContributionRegistry.
 class ViewContainerPageRegistry final {
+	// A retained descriptor can finish an in-flight factory call after removal.
+	// Only the current registration can publish its product into the pool.
+	using Registration = std::shared_ptr<const ViewContainerPageDescriptor>;
+	using DescriptorMap = std::map<std::string, Registration, std::less<>>;
+
 public:
 	class PreparedBatch final {
 	public:
@@ -123,7 +149,6 @@ public:
 
 	private:
 		friend class ViewContainerPageRegistry;
-		using DescriptorMap = std::map<std::string, ViewContainerPageDescriptor, std::less<>>;
 		PreparedBatch(ViewContainerPageRegistry* registry, std::uint64_t baseRevision,
 			EViewContainerPageRegistrationStatus status, std::size_t preparedCount,
 			DescriptorMap descriptors) noexcept;
@@ -142,7 +167,9 @@ public:
 	[[nodiscard]] PreparedBatch PrepareBatch(
 		std::vector<ViewContainerPageDescriptor> descriptors) noexcept;
 	[[nodiscard]] bool CanCommit(const PreparedBatch& prepared) const noexcept;
-	[[nodiscard]] ViewContainerPageRegistrationResult Commit(PreparedBatch&& prepared) noexcept;
+	//! The caller retains the candidate. A failed CanCommit leaves it intact.
+	//! An accepted commit marks it consumed in place, including an empty batch.
+	[[nodiscard]] ViewContainerPageRegistrationResult Commit(PreparedBatch& prepared) noexcept;
 	//! Validates and copies the complete candidate registry before publishing it.
 	[[nodiscard]] ViewContainerPageRegistrationResult RegisterBatch(
 		std::vector<ViewContainerPageDescriptor> descriptors) noexcept;
@@ -153,7 +180,10 @@ public:
 	[[nodiscard]] std::size_t Size() const noexcept { return m_descriptors.size(); }
 
 private:
-	using DescriptorMap = std::map<std::string, ViewContainerPageDescriptor, std::less<>>;
+	friend class ViewContainerPagePool;
+	[[nodiscard]] Registration RetainFactory(std::string_view containerId) const noexcept;
+	[[nodiscard]] bool StillRegistered(const Registration& factory, std::uint64_t revision) const noexcept;
+
 	DescriptorMap m_descriptors;
 	std::uint64_t m_revision{};
 };

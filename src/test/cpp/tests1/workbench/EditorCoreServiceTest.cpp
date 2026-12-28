@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "TestSubscription.h"
 
 #include <gtest/gtest.h>
 
@@ -25,8 +26,11 @@ namespace {
 EditorDocumentIdentity ResourceIdentity(const wchar_t* value)
 {
 	auto uri = platform::uri::Uri::Parse(value);
-	EXPECT_TRUE(uri);
-	return { .resource = std::move(*uri.value) };
+	if (!uri) {
+		ADD_FAILURE() << "Invalid editor-core test URI";
+		return {};
+	}
+	return EditorDocumentIdentity::FromResource(std::move(uri).TakeValue());
 }
 
 OpenResolvedInputRequest OpenRequest(std::string operationId, std::string inputId,
@@ -212,10 +216,10 @@ TEST(EditorCoreService, ResolvesDocumentsWithoutInputsAndDisposesOnlyAfterResolv
 
 	ASSERT_EQ(EEditorOperationStatus::Succeeded,
 		service.CloseInput({ .operation = { .operationId = "close" }, .inputId = "input" }).status);
-	snapshot = service.Snapshot();
-	ASSERT_EQ(1U, snapshot.documents.size());
-	EXPECT_EQ(0U, snapshot.documents[0].inputReferenceCount);
-	EXPECT_EQ(1U, snapshot.documents[0].resolverReferenceCount);
+	const auto afterClose = service.Snapshot();
+	ASSERT_EQ(1U, afterClose.documents.size());
+	EXPECT_EQ(0U, afterClose.documents[0].inputReferenceCount);
+	EXPECT_EQ(1U, afterClose.documents[0].resolverReferenceCount);
 
 	const auto release = service.ReleaseDocument({ .operation = { .operationId = "release" }, .identity = identity });
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, release.status);
@@ -275,10 +279,10 @@ TEST(EditorCoreService, SharesOneResolvedDocumentForEquivalentUrisUntilLastInput
 	EXPECT_EQ("two", *snapshot.group.activeInputId);
 
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.CloseInput({ .operation = { .operationId = "close-2" }, .inputId = "two" }).status);
-	snapshot = service.Snapshot();
-	ASSERT_EQ(1U, snapshot.documents.size());
-	EXPECT_EQ(1U, snapshot.documents[0].inputReferenceCount);
-	EXPECT_EQ("one", *snapshot.group.activeInputId);
+	const auto afterClose = service.Snapshot();
+	ASSERT_EQ(1U, afterClose.documents.size());
+	EXPECT_EQ(1U, afterClose.documents[0].inputReferenceCount);
+	EXPECT_EQ("one", *afterClose.group.activeInputId);
 
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.CloseInput({ .operation = { .operationId = "close-1" }, .inputId = "one" }).status);
 	EXPECT_TRUE(service.Snapshot().documents.empty());
@@ -288,7 +292,7 @@ TEST(EditorCoreService, KeepsVisibleInputsActiveSelectionAndDocumentsSeparate)
 {
 	EditorCoreService service;
 	const auto first = ResourceIdentity(L"file:///C:/workspace/one.txt");
-	const auto second = EditorDocumentIdentity{ .opaqueId = "untitled-42" };
+	const auto second = EditorDocumentIdentity::FromOpaque("untitled-42");
 
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open-one", "one", first)).status);
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open-two", "two", second)).status);
@@ -299,23 +303,23 @@ TEST(EditorCoreService, KeepsVisibleInputsActiveSelectionAndDocumentsSeparate)
 
 	const auto show = service.ShowInput({ .operation = { .operationId = "show-one" }, .inputId = "one" });
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, show.status);
-	snapshot = service.Snapshot();
-	EXPECT_EQ("one", *snapshot.group.activeInputId);
-	EXPECT_EQ(2U, snapshot.group.inputs.size());
-	EXPECT_EQ(2U, snapshot.documents.size());
-	const auto untitled = std::find_if(snapshot.documents.begin(), snapshot.documents.end(), [](const EditorDocumentSnapshot& document) {
-		return document.identity.opaqueId == "untitled-42";
+	const auto afterShow = service.Snapshot();
+	EXPECT_EQ("one", *afterShow.group.activeInputId);
+	EXPECT_EQ(2U, afterShow.group.inputs.size());
+	EXPECT_EQ(2U, afterShow.documents.size());
+	const auto untitled = std::find_if(afterShow.documents.begin(), afterShow.documents.end(), [](const EditorDocumentSnapshot& document) {
+		return document.identity.OpaqueId() == "untitled-42";
 	});
-	ASSERT_NE(snapshot.documents.end(), untitled);
+	ASSERT_NE(afterShow.documents.end(), untitled);
 	EXPECT_EQ(L"opaque:untitled-42", untitled->documentKey);
 }
 
 TEST(EditorCoreService, ChoosesTheNextActiveNeighborThenThePreviousAtTheEnd)
 {
 	EditorCoreService service;
-	const auto first = EditorDocumentIdentity{ .opaqueId = "untitled-one" };
-	const auto second = EditorDocumentIdentity{ .opaqueId = "untitled-two" };
-	const auto third = EditorDocumentIdentity{ .opaqueId = "untitled-three" };
+	const auto first = EditorDocumentIdentity::FromOpaque("untitled-one");
+	const auto second = EditorDocumentIdentity::FromOpaque("untitled-two");
+	const auto third = EditorDocumentIdentity::FromOpaque("untitled-three");
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open-1", "one", first)).status);
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open-2", "two", second)).status);
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open-3", "three", third)).status);
@@ -352,6 +356,7 @@ TEST(EditorCoreService, RejectsStaleRevisionsAndReplaysOnlyTheSameOperationReque
 	EXPECT_FALSE(first.replayed);
 	EXPECT_TRUE(replay.replayed);
 	ASSERT_TRUE(replay.changeBatch);
+	EXPECT_EQ(first.changeBatch, replay.changeBatch);
 	EXPECT_EQ(1U, replay.changeBatch->revision);
 	EXPECT_EQ(1U, service.Snapshot().revision);
 
@@ -369,6 +374,34 @@ TEST(EditorCoreService, RejectsStaleRevisionsAndReplaysOnlyTheSameOperationReque
 	EXPECT_EQ("one", snapshot.group.inputs[0].descriptor.inputId);
 }
 
+TEST(EditorCoreService, RetainedChangeAndSelectionSurviveRetargetAndReplayEviction)
+{
+	EditorCoreService service(19, 1);
+	const auto original = EditorDocumentIdentity::FromOpaque("untitled.previous");
+	const auto opened = service.OpenResolvedInput(OpenRequest("open", "one", original));
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, opened.status);
+	const auto before = service.Snapshot();
+	const auto replacement = ResourceIdentity(L"file:///C:/workspace/new.txt");
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.ReplaceInputDocument({
+		.operation = { .operationId = "replace" }, .inputId = "one",
+		.resolvedDocument = ResolvedEditorDocument{ .identity = replacement },
+	}).status);
+	const auto after = service.Snapshot();
+	ASSERT_EQ(1U, before.group.inputs.size());
+	ASSERT_EQ(1U, after.group.inputs.size());
+	EXPECT_EQ(before.group.activeInputId, after.group.activeInputId);
+	EXPECT_EQ(original.OpaqueId(), before.group.inputs.front().descriptor.documentIdentity.OpaqueId());
+	EXPECT_TRUE(after.group.inputs.front().descriptor.documentIdentity.Resource());
+	ASSERT_EQ(1U, before.documents.size());
+	ASSERT_EQ(1U, after.documents.size());
+	EXPECT_NE(before.documents.front().documentKey, after.documents.front().documentKey);
+	ASSERT_TRUE(opened.changeBatch);
+	ASSERT_EQ(3U, opened.changeBatch->changes.size());
+	EXPECT_EQ(before.revision, opened.changeBatch->revision);
+	EXPECT_EQ(before.documents.front().documentKey, opened.changeBatch->changes.front().documentKey);
+	EXPECT_EQ(1U, after.documents.front().inputReferenceCount);
+}
+
 TEST(EditorCoreService, RejectsInvalidIdentifiersAndDivergentResolvedDocumentStateWithoutMutation)
 {
 	EditorCoreService service;
@@ -382,7 +415,7 @@ TEST(EditorCoreService, RejectsInvalidIdentifiersAndDivergentResolvedDocumentSta
 	const auto embeddedNul = service.ShowInput({ .operation = { .operationId = std::string("bad\0operation", 13) }, .inputId = "missing" });
 	EXPECT_EQ(EEditorOperationStatus::Failed, embeddedNul.status);
 	EXPECT_EQ(EEditorOperationReason::InvalidOperationId, embeddedNul.reason);
-	const auto oversizedOpaque = EditorDocumentIdentity{ .opaqueId = std::string(kMaxEditorOpaqueDocumentIdLength + 1, 'x') };
+	const auto oversizedOpaque = EditorDocumentIdentity::FromOpaque(std::string(kMaxEditorOpaqueDocumentIdLength + 1, 'x'));
 	const auto invalidOpaque = service.ResolveDocument(ResolveRequest("invalid-opaque", oversizedOpaque));
 	EXPECT_EQ(EEditorOperationStatus::Failed, invalidOpaque.status);
 	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, invalidOpaque.reason);
@@ -411,7 +444,7 @@ TEST(EditorCoreService, RejectsVeryLargeExternalIdentifiersBeforeFingerprintingO
 
 	EditorCoreService opaqueService;
 	const auto initialOpaqueSnapshot = opaqueService.Snapshot();
-	const auto oversizedOpaque = EditorDocumentIdentity{ .opaqueId = std::string(kMaxEditorOpaqueDocumentIdLength * 1024U, 'o') };
+	const auto oversizedOpaque = EditorDocumentIdentity::FromOpaque(std::string(kMaxEditorOpaqueDocumentIdLength * 1024U, 'o'));
 	const auto invalidOpaque = opaqueService.ResolveDocument(ResolveRequest("large-opaque-operation", oversizedOpaque));
 	EXPECT_EQ(EEditorOperationStatus::Failed, invalidOpaque.status);
 	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, invalidOpaque.reason);
@@ -426,9 +459,9 @@ TEST(EditorCoreService, RejectsParsedResourceWhoseCanonicalComparisonKeyExceedsT
 {
 	std::wstring oversizedUri = L"file:///C:/workspace/";
 	oversizedUri.append(kMaxEditorResourceComparisonKeyLength, L'x');
-	const auto parsed = platform::uri::Uri::Parse(oversizedUri);
+	auto parsed = platform::uri::Uri::Parse(oversizedUri);
 	ASSERT_TRUE(parsed);
-	const EditorDocumentIdentity oversizedIdentity{ .resource = std::move(*parsed.value) };
+	const auto oversizedIdentity = EditorDocumentIdentity::FromResource(std::move(parsed).TakeValue());
 
 	EditorCoreService service;
 	const auto rejected = service.ResolveDocument(ResolveRequest("large-resource-operation", oversizedIdentity));
@@ -451,12 +484,12 @@ TEST(EditorCoreService, RemoteSaveAsDistinguishesDriveLikePosixNamesAndReplaysOn
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, replaced.status);
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(1U, snapshot.documents.size());
-	EXPECT_EQ(L"resource:" + lower.resource->ToString(), snapshot.documents.front().documentKey);
+	EXPECT_EQ(L"resource:" + lower.Resource()->ToString(), snapshot.documents.front().documentKey);
 	EXPECT_TRUE(snapshot.documents.front().dirty);
 	EXPECT_EQ(7U, snapshot.documents.front().documentRevision);
 	ASSERT_EQ(1U, snapshot.group.inputs.size());
-	ASSERT_TRUE(snapshot.group.inputs.front().descriptor.documentIdentity.resource);
-	EXPECT_EQ(L"/a:/doc", snapshot.group.inputs.front().descriptor.documentIdentity.resource->Path());
+	ASSERT_TRUE(snapshot.group.inputs.front().descriptor.documentIdentity.Resource());
+	EXPECT_EQ(L"/a:/doc", snapshot.group.inputs.front().descriptor.documentIdentity.Resource()->Path());
 
 	const auto equivalent = ResourceIdentity(L"VSCODE-REMOTE://wsl+Ubuntu/%61%3A/doc");
 	const auto replay = service.ReplaceInputDocument(ReplaceRequest("save-as", "input", equivalent, 7, true, 1));
@@ -525,15 +558,15 @@ TEST(EditorCoreService, ReplacesOneInputDocumentAtomicallyWithoutChangingItsOrde
 	EXPECT_EQ("neighbor", snapshot.group.inputs[1].descriptor.inputId);
 	ASSERT_TRUE(snapshot.group.activeInputId);
 	EXPECT_EQ("source", *snapshot.group.activeInputId);
-	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.resource);
-	EXPECT_EQ(L"file:///C:/workspace/saved-as.txt", snapshot.group.inputs[0].descriptor.documentIdentity.resource->ToString());
+	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.Resource());
+	EXPECT_EQ(L"file:///C:/workspace/saved-as.txt", snapshot.group.inputs[0].descriptor.documentIdentity.Resource()->ToString());
 	ASSERT_EQ(2U, snapshot.documents.size());
 	const auto source = std::find_if(snapshot.documents.begin(), snapshot.documents.end(), [](const EditorDocumentSnapshot& document) {
-		return document.identity.resource && document.identity.resource->ToString() == L"file:///C:/workspace/untitled-source.txt";
+		return document.identity.Resource() && document.identity.Resource()->ToString() == L"file:///C:/workspace/untitled-source.txt";
 	});
 	EXPECT_EQ(snapshot.documents.end(), source);
 	const auto saved = std::find_if(snapshot.documents.begin(), snapshot.documents.end(), [](const EditorDocumentSnapshot& document) {
-		return document.identity.resource && document.identity.resource->ToString() == L"file:///C:/workspace/saved-as.txt";
+		return document.identity.Resource() && document.identity.Resource()->ToString() == L"file:///C:/workspace/saved-as.txt";
 	});
 	ASSERT_NE(snapshot.documents.end(), saved);
 	EXPECT_EQ(1U, saved->inputReferenceCount);
@@ -569,12 +602,12 @@ TEST(EditorCoreService, ReplacesIntoExistingCanonicalDocumentAndRetainsTheOldDoc
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(2U, snapshot.documents.size());
 	const auto old = std::find_if(snapshot.documents.begin(), snapshot.documents.end(), [](const EditorDocumentSnapshot& document) {
-		return document.identity.resource && document.identity.resource->ToString() == L"file:///C:/workspace/shared-old.txt";
+		return document.identity.Resource() && document.identity.Resource()->ToString() == L"file:///C:/workspace/shared-old.txt";
 	});
 	ASSERT_NE(snapshot.documents.end(), old);
 	EXPECT_EQ(1U, old->inputReferenceCount);
 	const auto target = std::find_if(snapshot.documents.begin(), snapshot.documents.end(), [](const EditorDocumentSnapshot& document) {
-		return document.identity.resource && document.identity.resource->ToString() == L"file:///C:/workspace/already-saved.txt";
+		return document.identity.Resource() && document.identity.Resource()->ToString() == L"file:///C:/workspace/already-saved.txt";
 	});
 	ASSERT_NE(snapshot.documents.end(), target);
 	EXPECT_EQ(2U, target->inputReferenceCount);
@@ -623,7 +656,7 @@ TEST(EditorCoreService, PublishesReplaceAsOneDeterministicallyOrderedBatch)
 	const auto targetIdentity = ResourceIdentity(L"file:///C:/workspace/replace-events-target.txt");
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open", "source", sourceIdentity)).status);
 	std::vector<EditorCoreChangeBatch> batches;
-	auto subscription = service.Subscribe([&batches](const EditorCoreChangeBatch& batch) { batches.push_back(batch); });
+	auto subscription = test_support::Observe(service, [&batches](const EditorCoreChangeBatch& batch) { batches.push_back(batch); });
 	ASSERT_TRUE(subscription);
 
 	const auto replaced = service.ReplaceInputDocument(ReplaceRequest("replace", "source", targetIdentity, 2, true));
@@ -636,21 +669,63 @@ TEST(EditorCoreService, PublishesReplaceAsOneDeterministicallyOrderedBatch)
 	EXPECT_EQ(EEditorCoreChangeKind::DocumentReleased, batches[0].changes[2].kind);
 }
 
+TEST(EditorCoreService, RejectsNoChangeWithoutPublishingOrReplayingTheStagedSuccess)
+{
+	EditorCoreService service(7, 2);
+	const auto identity = ResourceIdentity(L"file:///C:/workspace/staged-change.txt");
+	const auto open = OpenRequest("open", "one", identity);
+	std::vector<std::uint64_t> delivered;
+	auto listener = test_support::Observe(service, [&](const EditorCoreChangeBatch& batch) {
+		delivered.push_back(batch.revision);
+		if (batch.revision == 1) {
+			const auto replay = service.OpenResolvedInput(open);
+			ASSERT_TRUE(replay.replayed);
+			ASSERT_TRUE(replay.changeBatch);
+			EXPECT_EQ(1U, replay.changeBatch->revision);
+			EXPECT_EQ(7U, replay.changeBatch->generation);
+		}
+	});
+	ASSERT_TRUE(listener);
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(open).status);
+	const SetDocumentStateRequest unchanged{ .operation = { .operationId = "clean" }, .inputId = "one" };
+	const auto rejected = service.SetDocumentState(unchanged);
+	EXPECT_EQ(EEditorOperationStatus::NotApplicable, rejected.status);
+	EXPECT_EQ(EEditorOperationReason::NoDocumentStateChange, rejected.reason);
+	EXPECT_FALSE(rejected.changeBatch);
+	EXPECT_EQ(1U, rejected.revision);
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), delivered);
+
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.SetDirty({ .operation = { .operationId = "edit" },
+		.inputId = "one", .dirty = true, .documentRevision = 9 }).status);
+	const auto replay = service.SetDocumentState(unchanged);
+	ASSERT_TRUE(replay.replayed);
+	EXPECT_EQ(rejected.status, replay.status);
+	EXPECT_EQ(rejected.reason, replay.reason);
+	EXPECT_EQ(rejected.revision, replay.revision);
+	EXPECT_FALSE(replay.changeBatch);
+	const auto after = service.Snapshot();
+	ASSERT_EQ(1U, after.documents.size());
+	EXPECT_TRUE(after.documents.front().dirty);
+	EXPECT_EQ(9U, after.documents.front().documentRevision);
+	EXPECT_EQ(1U, after.documents.front().inputReferenceCount);
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 2 }), delivered);
+}
+
 TEST(EditorCoreService, DeliversOrderedPostUnlockEventsDespiteThrowingAndReentrantListenersAndUnsubscribesByRaii)
 {
 	EditorCoreService service;
 	const auto identity = ResourceIdentity(L"file:///C:/workspace/listeners.txt");
 	std::vector<std::uint64_t> received;
 
-	auto throwing = service.Subscribe([](const EditorCoreChangeBatch&) { throw 1; });
-	auto reentrant = service.Subscribe([&service](const EditorCoreChangeBatch& batch) {
+	auto throwing = test_support::Observe(service, [](const EditorCoreChangeBatch&) { throw 1; });
+	auto reentrant = test_support::Observe(service, [&service](const EditorCoreChangeBatch& batch) {
 		if (batch.revision == 1) {
 			const auto changed = service.SetDirty({ .operation = { .operationId = "reentrant-state" }, .inputId = "one",
 				.dirty = true, .documentRevision = 7 });
 			EXPECT_EQ(EEditorOperationStatus::Succeeded, changed.status);
 		}
 	});
-	auto recorder = service.Subscribe([&received](const EditorCoreChangeBatch& batch) { received.push_back(batch.revision); });
+	auto recorder = test_support::Observe(service, [&received](const EditorCoreChangeBatch& batch) { received.push_back(batch.revision); });
 	ASSERT_TRUE(throwing && reentrant && recorder);
 
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open", "one", identity)).status);
@@ -660,7 +735,8 @@ TEST(EditorCoreService, DeliversOrderedPostUnlockEventsDespiteThrowingAndReentra
 
 	std::size_t shortLivedCalls = 0;
 	{
-		auto shortLived = service.Subscribe([&shortLivedCalls](const EditorCoreChangeBatch&) { ++shortLivedCalls; });
+		auto shortLived = test_support::Observe(service, [&shortLivedCalls](const EditorCoreChangeBatch&) { ++shortLivedCalls; });
+		ASSERT_TRUE(shortLived);
 		ASSERT_TRUE(shortLived->IsSubscribed());
 	}
 	ASSERT_EQ(EEditorOperationStatus::Succeeded,
@@ -686,7 +762,7 @@ TEST(EditorCoreService, CompletesEveryEarlierRevisionForAllListenersBeforeDelive
 	bool releaseFirstRevision = false;
 	std::vector<std::pair<std::uint64_t, int>> deliveries;
 
-	auto blockingListener = service.Subscribe([&](const EditorCoreChangeBatch& batch) {
+	auto blockingListener = test_support::Observe(service, [&](const EditorCoreChangeBatch& batch) {
 		std::unique_lock lock(listenerMutex);
 		deliveries.emplace_back(batch.revision, 1);
 		if (batch.revision == 3) {
@@ -695,7 +771,7 @@ TEST(EditorCoreService, CompletesEveryEarlierRevisionForAllListenersBeforeDelive
 			listenerCondition.wait(lock, [&] { return releaseFirstRevision; });
 		}
 	});
-	auto followingListener = service.Subscribe([&](const EditorCoreChangeBatch& batch) {
+	auto followingListener = test_support::Observe(service, [&](const EditorCoreChangeBatch& batch) {
 		std::scoped_lock lock(listenerMutex);
 		deliveries.emplace_back(batch.revision, 2);
 	});
@@ -703,7 +779,7 @@ TEST(EditorCoreService, CompletesEveryEarlierRevisionForAllListenersBeforeDelive
 
 	std::optional<EditorOperationResult> firstResult;
 	std::thread firstMutation([&] {
-		firstResult = service.ShowInput({ .operation = { .operationId = "concurrent-show" }, .inputId = "one" });
+		firstResult.emplace(service.ShowInput({ .operation = { .operationId = "concurrent-show" }, .inputId = "one" }));
 	});
 
 	bool listenerEntered = false;
@@ -720,8 +796,8 @@ TEST(EditorCoreService, CompletesEveryEarlierRevisionForAllListenersBeforeDelive
 
 	std::optional<EditorOperationResult> secondResult;
 	std::thread secondMutation([&] {
-		secondResult = service.SetDirty({ .operation = { .operationId = "concurrent-state" }, .inputId = "two",
-			.dirty = true, .documentRevision = 1 });
+		secondResult.emplace(service.SetDirty({ .operation = { .operationId = "concurrent-state" }, .inputId = "two",
+			.dirty = true, .documentRevision = 1 }));
 	});
 	secondMutation.join();
 	EXPECT_TRUE(secondResult);

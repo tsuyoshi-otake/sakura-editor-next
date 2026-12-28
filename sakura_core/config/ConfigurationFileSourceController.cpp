@@ -41,11 +41,7 @@ ConfigurationFileSourceControllerResult Failure(
 	std::string diagnostic,
 	std::optional<EFileResultStatus> fileStatus = std::nullopt)
 {
-	ConfigurationFileSourceControllerResult result;
-	result.status = status;
-	result.fileStatus = fileStatus;
-	result.diagnostic = std::move(diagnostic);
-	return result;
+	return { status, fileStatus, std::move(diagnostic) };
 }
 
 EStatus StatusFor(EConfigurationOutcome outcome) noexcept
@@ -109,18 +105,10 @@ void CConfigurationFileSourceController::RememberAcceptedRevisions(
 	TrackedDocument& tracked,
 	const ConfigurationBatchResult& result)
 {
-	JsoncConfigurationSourceRevisions revisions;
-	for (const auto& sourceRevision : result.revisions) {
-		if (sourceRevision.source.scope == EConfigurationScope::LanguageOverride
-			&& sourceRevision.source.target.languageId) {
-			revisions.languageRevisions[*sourceRevision.source.target.languageId] = sourceRevision.revision;
-		} else if (sourceRevision.source.scope == tracked.source.scope
-			&& sourceRevision.source.sourceId == tracked.source.sourceId
-			&& IsSameTarget(sourceRevision.source.target, tracked.source.target)) {
-			revisions.baseRevision = sourceRevision.revision;
-		}
-	}
-	tracked.revisions = std::move(revisions);
+	tracked.revisions = JsoncConfigurationSourceRevisions::FromAccepted(result, [&](const auto& source) {
+		return source.scope == tracked.source.scope && source.sourceId == tracked.source.sourceId
+			&& IsSameTarget(source.target, tracked.source.target);
+	});
 }
 
 ConfigurationFileSourceControllerResult CConfigurationFileSourceController::ApplyDocument(
@@ -128,34 +116,26 @@ ConfigurationFileSourceControllerResult CConfigurationFileSourceController::Appl
 	std::string_view utf8,
 	bool resourceWasMissing)
 {
+	const auto fileStatus = resourceWasMissing ? std::optional(EFileResultStatus::NotFound) : std::nullopt;
 	auto operationId = NextOperationId();
 	if (!operationId) {
-		return Failure(EStatus::OperationIdExhausted, "configuration file operation identifier space is exhausted");
+		return Failure(EStatus::OperationIdExhausted, "configuration file operation identifier space is exhausted", fileStatus);
 	}
 
 	auto applied = CJsoncConfigurationSource::Apply(
 		m_configurationService, utf8, tracked.source, std::move(*operationId), tracked.revisions);
 	if (!applied.Parsed()) {
-		ConfigurationFileSourceControllerResult result = Failure(EStatus::ParseFailed, "configuration document could not be parsed");
-		result.jsoncDiagnostic = std::move(applied.diagnostic);
-		return result;
+		return { EStatus::ParseFailed, fileStatus, "configuration document could not be parsed", applied.diagnostic };
 	}
 
-	ConfigurationFileSourceControllerResult result;
-	result.status = StatusFor(applied.result.outcome);
-	result.configurationOutcome = applied.result.outcome;
-	result.resourceWasMissing = resourceWasMissing;
-	if (result.Succeeded()) {
-		RememberAcceptedRevisions(tracked, applied.result);
-		return result;
-	}
-	if (result.status == EStatus::Conflict) {
-		result.diagnostic = "configuration document changed concurrently";
-	} else if (result.status == EStatus::OperationIdConflict) {
-		result.diagnostic = "configuration operation identifier was reused for a different request";
-	} else {
-		result.diagnostic = "configuration service rejected the document replacement";
-	}
+	const auto status = StatusFor(applied.result.outcome);
+	const auto message = status == EStatus::Conflict ? "configuration document changed concurrently"
+		: status == EStatus::OperationIdConflict ? "configuration operation identifier was reused for a different request"
+		: status == EStatus::ConfigurationRejected ? "configuration service rejected the document replacement" : "";
+	ConfigurationFileSourceControllerResult result{
+		status, fileStatus, message, std::nullopt, applied.result.outcome, resourceWasMissing
+	};
+	if (result.Succeeded()) RememberAcceptedRevisions(tracked, applied.result);
 	return result;
 }
 
@@ -176,38 +156,31 @@ ConfigurationFileSourceControllerResult CConfigurationFileSourceController::Relo
 	}
 
 	const auto read = m_fileService.Read(resource, { .maximumBytes = CJsoncConfigurationSource::kMaximumInputBytes });
-	if (!read.Succeeded() && read.status != EFileResultStatus::NotFound) {
-		return Failure(EStatus::ReadFailed, "configuration document could not be read", read.status);
+	if (!read.Succeeded() && read.Status() != EFileResultStatus::NotFound) {
+		return Failure(EStatus::ReadFailed, "configuration document could not be read", read.Status());
 	}
-	if (read.Succeeded() && !read.value) {
-		return Failure(EStatus::ReadFailed, "configuration document read returned no bytes", read.status);
+	if (read.Succeeded() && !read.Value()) {
+		return Failure(EStatus::ReadFailed, "configuration document read returned no bytes", read.Status());
 	}
 
 	const bool isNew = found == m_documents.end();
-	TrackedDocument candidate;
-	TrackedDocument* tracked = nullptr;
-	if (isNew) {
-		candidate.source = source;
-		candidate.resourceIdentity = platform::uri::UriIdentityService::MakeComparisonKey(resource);
-		tracked = &candidate;
-	} else {
-		tracked = &found->second;
-	}
+	std::optional<TrackedDocument> candidate;
+	if (isNew) candidate.emplace(source, platform::uri::UriIdentityService::MakeComparisonKey(resource));
+	auto* tracked = isNew ? &*candidate : &found->second;
 
-	if (read.status == EFileResultStatus::NotFound) {
+	if (read.Status() == EFileResultStatus::NotFound) {
 		auto result = ApplyDocument(*tracked, "{}", true);
-		result.fileStatus = EFileResultStatus::NotFound;
 		if (result.Succeeded() && isNew) {
-			m_documents.emplace(key, std::move(candidate));
+			m_documents.emplace(key, std::move(*candidate));
 		}
 		return result;
 	}
 
-	const auto* bytes = &*read.value;
+	const auto* bytes = &*read.Value();
 	const std::string utf8(bytes->begin(), bytes->end());
 	auto result = ApplyDocument(*tracked, utf8, false);
 	if (result.Succeeded() && isNew) {
-		m_documents.emplace(key, std::move(candidate));
+		m_documents.emplace(key, std::move(*candidate));
 	}
 	return result;
 }

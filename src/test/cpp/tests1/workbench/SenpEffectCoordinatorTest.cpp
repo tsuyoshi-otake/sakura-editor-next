@@ -136,12 +136,12 @@ public:
 			std::wstring(64, L'b'), [this](const auto&, const auto*) {
 				return std::make_unique<Publication>(m_publication);
 			}, Clock::now());
-		EXPECT_EQ(senp::OwnerChangeStatus::Accepted, result.status);
+		EXPECT_EQ(senp::OwnerChangeStatus::Accepted, result.Status());
 		m_owners.Poll(Clock::now());
 		auto terminal = m_owners.TakeTransition();
 		EXPECT_TRUE(terminal);
-		if (terminal) EXPECT_EQ(senp::OwnerChangeStatus::Activated, terminal->status);
-		return result.owner;
+		if (terminal) EXPECT_EQ(senp::OwnerChangeStatus::Activated, terminal->Status());
+		return result.Owner();
 	}
 	[[nodiscard]] ImmediateRuntime& Process() noexcept { return *m_process; }
 	[[nodiscard]] PublicationPort& PublicationChannel() noexcept { return *m_publication; }
@@ -236,7 +236,7 @@ TEST(SenpEffectCoordinator, RoutesFailureAndMakesRejectedTargetTerminal)
 	EXPECT_FALSE(coordinator.IsCurrent());
 	EXPECT_EQ(senp::AdmissionStatus::Unavailable,
 		coordinator.SubmitDocument(L"sample:later", Clock::now() + 1s).Status());
-	EXPECT_TRUE(fixture.Owners().Revoke(owner.extensionId, senp::effect::StopReason::ProtocolError));
+	EXPECT_TRUE(fixture.Owners().Revoke(owner.ExtensionId(), senp::effect::StopReason::ProtocolError));
 }
 
 TEST(SenpEffectCoordinator, SubmitsWorkspaceSnapshotsAsCompleteRepositoryLists)

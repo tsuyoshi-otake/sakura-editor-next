@@ -56,7 +56,7 @@ TEST_F(RemoteTaskCatalogTest, ExplicitPinnedJsoncReadCarriesLinuxUrisEpochAndMat
 {
 	ASSERT_TRUE(Connect());
 	EXPECT_FALSE(catalog.Busy());
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 	const std::string text = "\xef\xbb\xbf" R"json({
 		// Commands are declarative until the explicit selection is verified.
 		"version":"2.0.0", "tasks":[{
@@ -79,24 +79,24 @@ TEST_F(RemoteTaskCatalogTest, ExplicitPinnedJsoncReadCarriesLinuxUrisEpochAndMat
 	ASSERT_TRUE(loaded.Get().empty()) << loaded.Get();
 	EXPECT_FALSE(catalog.Busy());
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(1u, snapshot.definitions.size());
-	const auto& task = snapshot.definitions[0];
-	ASSERT_TRUE(task.sourceUri && task.folderUri && task.group && snapshot.sourceUri);
+	ASSERT_EQ(1u, snapshot.Definitions().size());
+	const auto& task = snapshot.Definitions()[0];
+	ASSERT_TRUE(task.SourceUri() && task.FolderUri() && task.Group() && snapshot.SourceUri());
 	const auto& scope = session.Snapshot();
-	EXPECT_EQ(scope.epoch, snapshot.generation);
-	EXPECT_EQ(scope.epoch, task.generation);
-	EXPECT_EQ(1u, task.revision);
-	EXPECT_EQ(task.revision, snapshot.revision);
-	EXPECT_EQ(RemoteFileUri(scope.options)->ToString(), task.folderUri->ToString());
-	EXPECT_EQ(RemoteFileUri(scope.options, L".vscode/tasks.json")->ToString(), task.sourceUri->ToString());
-	EXPECT_EQ(task.sourceUri->ToString(), snapshot.sourceUri->ToString());
+	EXPECT_EQ(scope.epoch, snapshot.Generation());
+	EXPECT_EQ(scope.epoch, task.Generation());
+	EXPECT_EQ(1u, task.Revision());
+	EXPECT_EQ(task.Revision(), snapshot.Revision());
+	EXPECT_EQ(RemoteFileUri(scope.options)->ToString(), task.FolderUri()->ToString());
+	EXPECT_EQ(RemoteFileUri(scope.options, L".vscode/tasks.json")->ToString(), task.SourceUri()->ToString());
+	EXPECT_EQ(task.SourceUri()->ToString(), snapshot.SourceUri()->ToString());
 	EXPECT_TRUE(task.IsRunnable());
-	EXPECT_TRUE(task.group->isDefault);
-	EXPECT_EQ(L"/usr/bin/python3", task.command);
-	EXPECT_EQ(L"${workspaceFolder}", task.workingDirectory.value_or(L""));
-	EXPECT_EQ(L"linux", task.environment.at(L"PATH"));
-	EXPECT_EQ(L"mixed", task.environment.at(L"Path"));
-	EXPECT_EQ((std::vector<std::wstring>{ L"$gcc" }), task.problemMatchers);
+	EXPECT_TRUE(task.Group()->IsDefault());
+	EXPECT_EQ(L"/usr/bin/python3", task.Command());
+	EXPECT_EQ(L"${workspaceFolder}", task.WorkingDirectory().value_or(L""));
+	EXPECT_EQ(L"linux", task.Environment().at(L"PATH"));
+	EXPECT_EQ(L"mixed", task.Environment().at(L"Path"));
+	EXPECT_EQ((std::vector<std::wstring>{ L"$gcc" }), task.ProblemMatchers());
 	script->Expect("stat", Entry("tasks.json", "file", static_cast<int>(text.size())), kTasksPath);
 	Capture<int> valid;
 	catalog.Validate(task, valid);
@@ -113,22 +113,23 @@ TEST_F(RemoteTaskCatalogTest, PromptSelectionCannotCrossReloadReplacementOrChang
 	catalog.Load(first);
 	ASSERT_TRUE(Complete(first));
 	ASSERT_TRUE(first.Get().empty());
-	const auto before = catalog.Snapshot().definitions.at(0);
+	const auto before = catalog.Snapshot().Definitions().at(0);
 	Source(kDocument);
 	Capture<std::wstring> second;
 	catalog.Load(second);
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 	ASSERT_TRUE(Complete(second));
 	ASSERT_TRUE(second.Get().empty());
-	auto selected = catalog.Snapshot().definitions.at(0);
-	EXPECT_EQ(before.generation, selected.generation);
-	EXPECT_GT(selected.revision, before.revision);
+	auto selected = catalog.Snapshot().Definitions().at(0);
+	EXPECT_EQ(before.Generation(), selected.Generation());
+	EXPECT_GT(selected.Revision(), before.Revision());
 	Capture<int> stale;
 	catalog.Validate(before, stale);
 	ASSERT_EQ(1u, stale.calls->size());
 	EXPECT_EQ(0, stale.Get());
-	auto changed = selected;
-	changed.command = L"substituted";
+	workbench::tasks::TaskConfigurationDefinition::Builder alternate(selected);
+	alternate.Command(selected.ExecutionKind(), L"substituted", selected.Arguments());
+	const auto changed = std::move(alternate).Build();
 	Capture<int> forged;
 	catalog.Validate(changed, forged);
 	ASSERT_EQ(1u, forged.calls->size());
@@ -140,7 +141,7 @@ TEST_F(RemoteTaskCatalogTest, PromptSelectionCannotCrossReloadReplacementOrChang
 	catalog.Validate(selected, replaced);
 	ASSERT_TRUE(Complete(replaced));
 	EXPECT_EQ(0, replaced.Get());
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 }
 
 TEST_F(RemoteTaskCatalogTest, InvalidOrMissingSourceCannotReusePreviousCommands)
@@ -163,7 +164,7 @@ TEST_F(RemoteTaskCatalogTest, InvalidOrMissingSourceCannotReusePreviousCommands)
 		catalog.Load(result);
 		ASSERT_TRUE(Complete(result));
 		EXPECT_EQ(error, result.Get());
-		EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+		EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 	}
 	script->Expect("stat", {}, kTasksPath, "not_found");
 	Capture<std::wstring> absent;
@@ -186,7 +187,7 @@ TEST_F(RemoteTaskCatalogTest, InvalidOrMissingSourceCannotReusePreviousCommands)
 	catalog.Load(conflict);
 	ASSERT_TRUE(Complete(conflict));
 	EXPECT_EQ(L"conflict", conflict.Get());
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 }
 
 TEST_F(RemoteTaskCatalogTest, NoBrowseOrOfflineFallbackAndNoReplayAfterDisconnect)
@@ -208,16 +209,16 @@ TEST_F(RemoteTaskCatalogTest, NoBrowseOrOfflineFallbackAndNoReplayAfterDisconnec
 	catalog.Load(loaded);
 	ASSERT_TRUE(Complete(loaded));
 	ASSERT_TRUE(loaded.Get().empty());
-	const auto selected = catalog.Snapshot().definitions.at(0);
+	const auto selected = catalog.Snapshot().Definitions().at(0);
 	session.Disconnect();
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 	ASSERT_TRUE(Until([&] { return session.Snapshot().state == RemoteSessionState::Disconnected; }));
 	ASSERT_TRUE(Connect());
 	Capture<int> invalid;
 	catalog.Validate(selected, invalid);
 	ASSERT_EQ(1u, invalid.calls->size());
 	EXPECT_EQ(0, invalid.Get());
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 }
 
 TEST_F(RemoteTaskCatalogTest, ResetCancelsPendingReadAndValidationExactlyOnce)
@@ -237,7 +238,7 @@ TEST_F(RemoteTaskCatalogTest, ResetCancelsPendingReadAndValidationExactlyOnce)
 	ASSERT_TRUE(Complete(ready));
 	ASSERT_TRUE(ready.Get().empty());
 	EXPECT_EQ(1u, cancelled.calls->size());
-	const auto selected = catalog.Snapshot().definitions.at(0);
+	const auto selected = catalog.Snapshot().Definitions().at(0);
 	script->Expect("stat", Entry("tasks.json", "file", 1), kTasksPath);
 	Capture<int> invalid;
 	catalog.Validate(selected, invalid);
@@ -249,7 +250,7 @@ TEST_F(RemoteTaskCatalogTest, ResetCancelsPendingReadAndValidationExactlyOnce)
 	catalog.Load(reloaded);
 	ASSERT_TRUE(Complete(reloaded));
 	ASSERT_TRUE(reloaded.Get().empty());
-	EXPECT_GT(catalog.Snapshot().revision, selected.revision);
+	EXPECT_GT(catalog.Snapshot().Revision(), selected.Revision());
 	EXPECT_EQ(1u, invalid.calls->size());
 }
 

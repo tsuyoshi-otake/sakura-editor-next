@@ -43,27 +43,15 @@ static const DWORD p_helpids[] = {	//10500
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropGrep::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropGrep::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 /* メッセージ処理 */
-INT_PTR CPropGrep::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CPropGrep::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 //	WORD		wNotifyCode;
 //	WORD		wID;
 //	HWND		hwndCtl;
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 //	int			nVal;
 //    LPDRAWITEMSTRUCT pDis;
 
@@ -72,14 +60,11 @@ INT_PTR CPropGrep::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Grep */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 
 		return TRUE;
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 //		switch( idCtrl ){
 //		default:
 			switch( pNMHDR->code ){
@@ -92,7 +77,7 @@ INT_PTR CPropGrep::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_GREP;
+				ActivatePage(ID_PROPCOM_PAGENUM_GREP);
 				return TRUE;
 			default:
 				break;
@@ -109,20 +94,8 @@ INT_PTR CPropGrep::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -131,12 +104,12 @@ INT_PTR CPropGrep::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 }
 
 struct tagTagJumpMode{
-	DWORD	m_nMethod;
-	DWORD	m_nNameID;
+	const DWORD m_nMethod;
+	const DWORD m_nNameID;
 };
 
 /* ダイアログデータの設定 */
-void CPropGrep::SetData( HWND hwndDlg )
+void CPropGrep::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 2006.08.23 ryoji カーソル位置の文字列をデフォルトの検索文字列にする */
 	::CheckDlgButton( hwndDlg, IDC_CHECK_bCaretTextForSearch, m_Common.m_sSearch.m_bCaretTextForSearch );
@@ -160,13 +133,13 @@ void CPropGrep::SetData( HWND hwndDlg )
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_REGEXPLIB, m_Common.m_sSearch.m_szRegexpLib);
 	SetRegexpVersion( hwndDlg );
 
-	struct tagTagJumpMode TagJumpMode1Arr[] ={
+	static constexpr tagTagJumpMode TagJumpMode1Arr[] ={
 		{ 0, STR_TAGJUMP_0 },
 		{ 1, STR_TAGJUMP_1 },
 		//{ 2, STR_TAGJUMP_2 },
 		{ 3, STR_TAGJUMP_3 }
 	};
-	HWND hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_TAGJUMP);
+	auto hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_TAGJUMP);
 	ApiWrap::Combo_ResetContent(hwndCombo);
 	int nSelPos = 0;
 	for(int i = 0; i < int(std::size(TagJumpMode1Arr)); ++i){
@@ -178,7 +151,7 @@ void CPropGrep::SetData( HWND hwndDlg )
 	}
 	ApiWrap::Combo_SetCurSel(hwndCombo, nSelPos);
 
-	struct tagTagJumpMode TagJumpMode2Arr[] ={
+	static constexpr tagTagJumpMode TagJumpMode2Arr[] ={
 		{ 0, STR_TAGJUMP_0 },
 		{ 1, STR_TAGJUMP_1 },
 		{ 2, STR_TAGJUMP_2 },
@@ -200,7 +173,7 @@ void CPropGrep::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 */
-int CPropGrep::GetData( HWND hwndDlg )
+int CPropGrep::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 2006.08.23 ryoji カーソル位置の文字列をデフォルトの検索文字列にする */
 	m_Common.m_sSearch.m_bCaretTextForSearch = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_bCaretTextForSearch );
@@ -222,7 +195,7 @@ int CPropGrep::GetData( HWND hwndDlg )
 	//	2007.08.12 genta 正規表現DLL
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_REGEXPLIB, m_Common.m_sSearch.m_szRegexpLib, int(std::size(m_Common.m_sSearch.m_szRegexpLib)));
 
-	HWND hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_TAGJUMP);
+	auto hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_TAGJUMP);
 	int nSelPos = ApiWrap::Combo_GetCurSel(hwndCombo);
 	m_Common.m_sSearch.m_nTagJumpMode = (int)ApiWrap::Combo_GetItemData(hwndCombo, nSelPos);
 	
@@ -233,7 +206,7 @@ int CPropGrep::GetData( HWND hwndDlg )
 	return TRUE;
 }
 
-void CPropGrep::SetRegexpVersion( HWND hwndDlg )
+void CPropGrep::SetRegexpVersion( cxx::WindowMessage::Handle hwndDlg )
 {
 	WCHAR regexp_dll[_MAX_PATH];
 	

@@ -10,6 +10,8 @@
 #include "workbench/commands/CommandArgumentsJson.h"
 #include "workbench/scm/GitFailureText.h"
 
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace workbench::scm {
@@ -56,63 +58,44 @@ std::wstring Text(const ScmTextResolver& resolver, EScmTextKey key,
 	return std::wstring(fallback);
 }
 
-//! `!result.Succeeded() || result.exitCode != 0`: the compound condition every
+//! `!result.ExitedWithZero()`: the compound condition every
 //! call site in this directory uses, because a process that ran and refused
 //! reports `status == Succeeded` with a non-zero exit code — see
 //! `GitCommandRunner.h`'s own doc comment and `GitSyncCommandsTest.cpp`'s
 //! `Failure()` builder.
 [[nodiscard]] bool GitCommandFailed(const GitExecutionResult& result) noexcept
 {
-	return !result.Succeeded() || result.exitCode != 0;
+	return !result.ExitedWithZero();
 }
 
 [[nodiscard]] GitInitCommandResult MakeInitFailed(std::wstring message)
 {
-	GitInitCommandResult result;
-	result.status = EGitInitCommandStatus::Failed;
-	result.message = std::move(message);
-	return result;
+	return { .status = EGitInitCommandStatus::Failed, .message = std::move(message) };
 }
 
 [[nodiscard]] GitInitCommandResult MakeInitCancelled(std::wstring message = {})
 {
-	GitInitCommandResult result;
-	result.status = EGitInitCommandStatus::Cancelled;
-	result.message = std::move(message);
-	return result;
+	return { .status = EGitInitCommandStatus::Cancelled, .message = std::move(message) };
 }
 
 [[nodiscard]] GitInitCommandResult MakeInitSucceeded(std::wstring repositoryPath, EGitInitPostAction postAction)
 {
-	GitInitCommandResult result;
-	result.status = EGitInitCommandStatus::Succeeded;
-	result.repositoryPath = std::move(repositoryPath);
-	result.postAction = postAction;
-	return result;
+	return { .status = EGitInitCommandStatus::Succeeded, .repositoryPath = std::move(repositoryPath), .postAction = postAction };
 }
 
 [[nodiscard]] GitCloneCommandResult MakeCloneFailed(std::wstring message)
 {
-	GitCloneCommandResult result;
-	result.status = EGitCloneCommandStatus::Failed;
-	result.message = std::move(message);
-	return result;
+	return { .status = EGitCloneCommandStatus::Failed, .message = std::move(message) };
 }
 
 [[nodiscard]] GitCloneCommandResult MakeCloneCancelled(std::wstring message = {})
 {
-	GitCloneCommandResult result;
-	result.status = EGitCloneCommandStatus::Cancelled;
-	result.message = std::move(message);
-	return result;
+	return { .status = EGitCloneCommandStatus::Cancelled, .message = std::move(message) };
 }
 
 [[nodiscard]] GitCloneCommandResult MakeCloneSucceeded(std::wstring repositoryPath)
 {
-	GitCloneCommandResult result;
-	result.status = EGitCloneCommandStatus::Succeeded;
-	result.repositoryPath = std::move(repositoryPath);
-	return result;
+	return { .status = EGitCloneCommandStatus::Succeeded, .repositoryPath = std::move(repositoryPath) };
 }
 
 } // namespace
@@ -126,9 +109,9 @@ std::vector<GitInitFolderPickItem> BuildGitInitFolderPickItems(
 {
 	std::vector<GitInitFolderPickItem> items;
 	items.reserve(openFolders.size() + 1);
-	for (const GitInitWorkspaceFolder& folder : openFolders) {
-		items.push_back(GitInitFolderPickItem{ folder.name, folder.path, folder.path });
-	}
+	std::ranges::transform(openFolders, std::back_inserter(items), [](const GitInitWorkspaceFolder& folder) {
+		return GitInitFolderPickItem{ folder.name, folder.path, folder.path };
+	});
 	// Upstream always appends this row after the real folders; an empty
 	// `path` is what the caller uses to recognize it and fall through to the
 	// folder browser.
@@ -146,43 +129,29 @@ bool IsGitInitHomeDirectoryGuardTriggered(std::wstring_view homeDirectory, std::
 
 GitPrompt BuildGitInitHomeDirectoryPrompt(std::wstring_view chosenPath, const ScmTextResolver& text)
 {
-	GitPrompt prompt;
 	if (text) {
-		prompt.message = Text(text, EScmTextKey::GitInitHomeWarning,
+		std::wstring message = Text(text, EScmTextKey::GitInitHomeWarning,
 			L"This will create a Git repository in \"{0}\". Are you sure you want to initialize a Git repository in your home directory?", chosenPath);
 		const std::wstring marker = L"{0}";
-		if (const std::size_t at = prompt.message.find(marker); at != std::wstring::npos) {
-			prompt.message.replace(at, marker.size(), chosenPath);
+		if (const std::size_t at = message.find(marker); at != std::wstring::npos) {
+			message.replace(at, marker.size(), chosenPath);
 		}
-		prompt.choices = { Text(text, EScmTextKey::GitInitializeRepository, kInitializeRepositoryLabel) };
-		prompt.warning = true;
-		prompt.modal = true;
-		return prompt;
+		return { std::move(message), {}, { Text(text, EScmTextKey::GitInitializeRepository, kInitializeRepositoryLabel) }, true, true };
 	}
-	prompt.message = L"\u300c" + std::wstring(chosenPath) +
+	std::wstring message = L"\u300c" + std::wstring(chosenPath) +
 		L"\u300d\u306b Git \u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u4f5c\u6210\u3057\u307e\u3059\u3002\u30db\u30fc\u30e0\u30c7\u30a3\u30ec\u30af\u30c8\u30ea\u306b Git \u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u521d\u671f\u5316\u3057\u3066\u3082\u3088\u308d\u3057\u3044\u3067\u3059\u304b\uff1f";
-	prompt.choices = { std::wstring(kInitializeRepositoryLabel) };
-	prompt.warning = true;
-	prompt.modal = true;
-	return prompt;
+	return { std::move(message), {}, { std::wstring(kInitializeRepositoryLabel) }, true, true };
 }
 
 GitPrompt BuildGitInitOpenPrompt(const ScmTextResolver& text)
 {
-	GitPrompt prompt;
 	if (text) {
-		prompt.message = Text(text, EScmTextKey::GitInitOpenPrompt,
+		std::wstring message = Text(text, EScmTextKey::GitInitOpenPrompt,
 			L"Would you like to open the initialized repository?");
-		prompt.choices = { Text(text, EScmTextKey::GitOpen, kOpenLabel) };
-		prompt.warning = false;
-		prompt.modal = false;
-		return prompt;
+		return { std::move(message), {}, { Text(text, EScmTextKey::GitOpen, kOpenLabel) }, false, false };
 	}
-	prompt.message = L"\u521d\u671f\u5316\u3057\u305f\u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u958b\u304d\u307e\u3059\u304b\uff1f";
-	prompt.choices = { std::wstring(kOpenLabel) };
-	prompt.warning = false;
-	prompt.modal = false;
-	return prompt;
+	std::wstring message = L"\u521d\u671f\u5316\u3057\u305f\u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u958b\u304d\u307e\u3059\u304b\uff1f";
+	return { std::move(message), {}, { std::wstring(kOpenLabel) }, false, false };
 }
 
 std::vector<std::wstring> BuildGitInitArguments()
@@ -218,18 +187,16 @@ bool ParseGitInitSkipFolderPromptArgument(std::string_view argumentsJson)
 GitInitCommandResult RunGitInit(const GitInitCommandContext& context, bool skipFolderPrompt)
 {
 	std::wstring chosenPath;
-	EGitInitPostAction postAction = EGitInitPostAction::OfferToOpen;
 	// The home-directory guard only applies to a path the user picked through
 	// the folder browser. A folder that is already open was necessarily
 	// created/opened some other way already, so re-guarding it here would ask
 	// the user to bless a state that already exists.
-	bool applyHomeGuard = false;
+	auto postAction = EGitInitPostAction::AlreadyOpen;
 
 	if (skipFolderPrompt && context.openFolders.size() == 1) {
 		// Upstream's fast path for `git.init?[true]`: a single open folder
 		// resolves with no prompt at all.
 		chosenPath = context.openFolders.front().path;
-		postAction = EGitInitPostAction::AlreadyOpen;
 	} else {
 		if (!context.folderPick) {
 			return MakeInitFailed(L"\u30ea\u30dd\u30b8\u30c8\u30ea\u306e\u521d\u671f\u5316\u5148\u3092\u9078\u629e\u3059\u308b\u30d5\u30a9\u30eb\u30c0\u30fc\u30d4\u30c3\u30ab\u30fc\u3092\u5229\u7528\u3067\u304d\u307e\u305b\u3093\u3002");
@@ -245,7 +212,6 @@ GitInitCommandResult RunGitInit(const GitInitCommandContext& context, bool skipF
 		const GitInitFolderPickItem& item = items[*picked];
 		if (!item.path.empty()) {
 			chosenPath = item.path;
-			postAction = EGitInitPostAction::AlreadyOpen;
 		} else {
 			if (!context.browseForFolder) {
 				return MakeInitFailed(L"\u30ea\u30dd\u30b8\u30c8\u30ea\u306e\u521d\u671f\u5316\u5148\u3092\u9078\u629e\u3059\u308b\u30d5\u30a9\u30eb\u30c0\u30fc\u30d6\u30e9\u30a6\u30b6\u30fc\u3092\u5229\u7528\u3067\u304d\u307e\u305b\u3093\u3002");
@@ -257,11 +223,11 @@ GitInitCommandResult RunGitInit(const GitInitCommandContext& context, bool skipF
 			}
 			chosenPath = *browsed;
 			postAction = EGitInitPostAction::OfferToOpen;
-			applyHomeGuard = true;
 		}
 	}
 
-	if (applyHomeGuard && IsGitInitHomeDirectoryGuardTriggered(context.homeDirectory, chosenPath)) {
+	if (postAction == EGitInitPostAction::OfferToOpen
+		&& IsGitInitHomeDirectoryGuardTriggered(context.homeDirectory, chosenPath)) {
 		if (!context.confirm) {
 			return MakeInitFailed(
 				L"\u30db\u30fc\u30e0\u30c7\u30a3\u30ec\u30af\u30c8\u30ea\u3078\u306e\u30ea\u30dd\u30b8\u30c8\u30ea\u521d\u671f\u5316\u3092\u78ba\u8a8d\u3059\u308b\u30c0\u30a4\u30a2\u30ed\u30b0\u3092\u5229\u7528\u3067\u304d\u307e\u305b\u3093\u3002");
@@ -331,25 +297,18 @@ std::wstring DeriveGitCloneFolderName(std::wstring_view url)
 
 GitPrompt BuildGitCloneOverwritePrompt(std::wstring_view folderName, const ScmTextResolver& text)
 {
-	GitPrompt prompt;
 	if (text) {
-		prompt.message = Text(text, EScmTextKey::GitCloneOverwriteWarning,
+		std::wstring message = Text(text, EScmTextKey::GitCloneOverwriteWarning,
 			L"A folder for the repository \"{0}\" already exists and is not empty. Do you want to overwrite it?", folderName);
 		const std::wstring marker = L"{0}";
-		if (const std::size_t at = prompt.message.find(marker); at != std::wstring::npos) {
-			prompt.message.replace(at, marker.size(), folderName);
+		if (const std::size_t at = message.find(marker); at != std::wstring::npos) {
+			message.replace(at, marker.size(), folderName);
 		}
-		prompt.choices = { Text(text, EScmTextKey::GitOverwrite, L"Overwrite") };
-		prompt.warning = true;
-		prompt.modal = true;
-		return prompt;
+		return { std::move(message), {}, { Text(text, EScmTextKey::GitOverwrite, L"Overwrite") }, true, true };
 	}
-	prompt.message = L"\u30ea\u30dd\u30b8\u30c8\u30ea\u7528\u306e\u30d5\u30a9\u30eb\u30c0\u30fc\u300c" + std::wstring(folderName) +
+	std::wstring message = L"\u30ea\u30dd\u30b8\u30c8\u30ea\u7528\u306e\u30d5\u30a9\u30eb\u30c0\u30fc\u300c" + std::wstring(folderName) +
 		L"\u300d\u306f\u3059\u3067\u306b\u5b58\u5728\u3057\u3001\u7a7a\u3067\u306f\u3042\u308a\u307e\u305b\u3093\u3002\u4e0a\u66f8\u304d\u3057\u307e\u3059\u304b\uff1f";
-	prompt.choices = { std::wstring(L"\u4e0a\u66f8\u304d") };
-	prompt.warning = true;
-	prompt.modal = true;
-	return prompt;
+	return { std::move(message), {}, { std::wstring(L"\u4e0a\u66f8\u304d") }, true, true };
 }
 
 std::vector<std::wstring> BuildGitCloneArguments(
@@ -420,9 +379,7 @@ GitExecutionResult RunGitCloneExecute(
 	const GitCloneRequest& request, const GitCloneOptions& options, const GitCloneInvoker& invoker, HANDLE stop)
 {
 	if (!invoker) {
-		GitExecutionResult result;
-		result.status = EGitExecutionStatus::InvalidRequest;
-		return result;
+		return {};
 	}
 	return invoker(BuildGitCloneArguments(request.url, request.destinationPath, options), stop);
 }
@@ -430,7 +387,7 @@ GitExecutionResult RunGitCloneExecute(
 GitCloneCommandResult RunGitCloneComplete(const GitCloneRequest& request,
 	const GitExecutionResult& result, const ScmTextResolver& text)
 {
-	if (result.status == EGitExecutionStatus::Cancelled) {
+	if (result.Status() == EGitExecutionStatus::Cancelled) {
 		return MakeCloneCancelled(L"\u30af\u30ed\u30fc\u30f3\u306f\u30ad\u30e3\u30f3\u30bb\u30eb\u3055\u308c\u307e\u3057\u305f\u3002");
 	}
 	if (GitCommandFailed(result)) {
@@ -451,55 +408,42 @@ GitScmWelcomeModel BuildGitScmWelcomeModel(
 	EGitScmWelcomeWorkspaceState workspaceState, bool hasRepository, const ScmTextResolver& text,
 	EGitExecutionStatus gitStatus)
 {
-	GitScmWelcomeModel model;
-
-	if (hasRepository) {
-		model.content = EGitScmWelcomeContent::None;
-		return model;
-	}
+	if (hasRepository) return {};
 	if (gitStatus == EGitExecutionStatus::GitUnavailable) {
-		model.content = EGitScmWelcomeContent::MissingGit;
-		model.message = Text(text, EScmTextKey::GitUnavailable, kGitUnavailableFallback);
-		model.actions.push_back(GitScmWelcomeAction{
-			Text(text, EScmTextKey::GitTroubleshootingDetails, kTroubleshootingDetailsLabel),
-			{}, {}, EGitScmWelcomeActionKind::OpenTroubleshootingGuide });
-		return model;
+		return { EGitScmWelcomeContent::MissingGit,
+			Text(text, EScmTextKey::GitUnavailable, kGitUnavailableFallback),
+			{ { Text(text, EScmTextKey::GitTroubleshootingDetails, kTroubleshootingDetailsLabel),
+			{}, {}, EGitScmWelcomeActionKind::OpenTroubleshootingGuide } } };
 	}
 
 	switch (workspaceState) {
 	case EGitScmWelcomeWorkspaceState::Folder:
-		model.content = EGitScmWelcomeContent::FolderNoRepository;
-		model.message = Text(text, EScmTextKey::GitFolderNoRepository, kFolderNoRepositoryMessage);
 		// `git.init?[true]`: upstream's `skipFolderPrompt` argument, decoded
 		// from its `%5Btrue%5D`-encoded link target.
-		model.actions.push_back(GitScmWelcomeAction{ Text(text, EScmTextKey::GitInitializeRepository, kInitializeRepositoryLabel), "git.init", "[true]" });
-		return model;
+		return { EGitScmWelcomeContent::FolderNoRepository,
+			Text(text, EScmTextKey::GitFolderNoRepository, kFolderNoRepositoryMessage),
+			{ { Text(text, EScmTextKey::GitInitializeRepository, kInitializeRepositoryLabel), "git.init", "[true]" } } };
 	case EGitScmWelcomeWorkspaceState::WorkspaceWithFolders:
-		model.content = EGitScmWelcomeContent::WorkspaceNoRepository;
-		model.message = Text(text, EScmTextKey::GitWorkspaceNoRepository, kWorkspaceNoRepositoryMessage);
 		// Unlike the single-folder welcome link, the user must choose one of the
 		// workspace folders, so upstream passes no `skipFolderPrompt` argument.
-		model.actions.push_back(GitScmWelcomeAction{ Text(text, EScmTextKey::GitInitializeRepository, kInitializeRepositoryLabel), "git.init", "" });
-		return model;
+		return { EGitScmWelcomeContent::WorkspaceNoRepository,
+			Text(text, EScmTextKey::GitWorkspaceNoRepository, kWorkspaceNoRepositoryMessage),
+			{ { Text(text, EScmTextKey::GitInitializeRepository, kInitializeRepositoryLabel), "git.init", "" } } };
 	case EGitScmWelcomeWorkspaceState::WorkspaceWithoutFolders:
-		model.content = EGitScmWelcomeContent::EmptyWorkspace;
-		model.message = Text(text, EScmTextKey::GitEmptyWorkspace, kEmptyWorkspaceMessage);
-		model.actions.push_back(GitScmWelcomeAction{
-			Text(text, EScmTextKey::GitAddFolderToWorkspace, kAddFolderToWorkspaceLabel), "workbench.action.addRootFolder", "" });
-		return model;
+		return { EGitScmWelcomeContent::EmptyWorkspace,
+			Text(text, EScmTextKey::GitEmptyWorkspace, kEmptyWorkspaceMessage),
+			{ { Text(text, EScmTextKey::GitAddFolderToWorkspace, kAddFolderToWorkspaceLabel), "workbench.action.addRootFolder", "" } } };
 	case EGitScmWelcomeWorkspaceState::Empty:
 		break;
 	}
 
-	model.content = EGitScmWelcomeContent::EmptyWorkbench;
-	model.message = Text(text, EScmTextKey::GitEmptyWorkbench, kEmptyWorkbenchMessage);
 	// Keep the source order from the Git extension's viewsWelcome contribution.
 	// These are API command ids, not local aliases: the command registry owns
 	// their runtime routing.
-	model.actions.push_back(GitScmWelcomeAction{
-		Text(text, EScmTextKey::GitOpenFolder, kOpenFolderLabel), "vscode.openFolder", "" });
-	model.actions.push_back(GitScmWelcomeAction{ Text(text, EScmTextKey::GitCloneRepository, kCloneRepositoryLabel), "git.cloneRecursive", "" });
-	return model;
+	return { EGitScmWelcomeContent::EmptyWorkbench,
+		Text(text, EScmTextKey::GitEmptyWorkbench, kEmptyWorkbenchMessage),
+		{ { Text(text, EScmTextKey::GitOpenFolder, kOpenFolderLabel), "vscode.openFolder", "" },
+		  { Text(text, EScmTextKey::GitCloneRepository, kCloneRepositoryLabel), "git.cloneRecursive", "" } } };
 }
 
 } // namespace workbench::scm

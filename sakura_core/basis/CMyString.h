@@ -9,6 +9,7 @@
 #define SAKURA_CMYSTRING_009A2525_6B06_4C1B_B089_C1B8A424A565_H_
 #pragma once
 
+#include <span>
 #include <string>
 #include "util/string_ex.h"
 #include "util/StaticType.h"
@@ -17,14 +18,35 @@
 //共通型
 using SFilePath = StaticString<_MAX_PATH>;
 using SFilePathLong = StaticString<MAX_GREP_PATH>;
-class CFilePath : public StaticString<_MAX_PATH>{
-private:
-	using Super = StaticString<_MAX_PATH>;
+//! A path owns its fixed buffer. Unlike a general StaticString, path
+//! assignment replaces the entire value, including the unused tail.
+class CFilePath final {
+	SFilePath m_path;
 public:
-	CFilePath() = default;
-	CFilePath(const WCHAR* rhs) : Super(std::wstring_view{ rhs ? rhs : L"" }) {}
+	static constexpr auto BUFFER_COUNT = SFilePath::BUFFER_COUNT;
 
-	[[nodiscard]] bool IsValidPath() const noexcept { return !empty(); }
+	CFilePath() = default;
+	explicit CFilePath(const WCHAR* rhs) noexcept { Assign(rhs); }
+
+	//! Snapshot first. The incoming path may point into this object's storage.
+	CFilePath& operator=(const WCHAR* rhs) noexcept
+	{
+		return *this = CFilePath(rhs);
+	}
+
+	void Assign(const WCHAR* src) noexcept { m_path.Assign(src); }
+	[[nodiscard]] static constexpr size_t GetBufferCount() noexcept { return SFilePath::GetBufferCount(); }
+	[[nodiscard]] const WCHAR* c_str() const noexcept { return m_path.c_str(); }
+	[[nodiscard]] const WCHAR* GetBufferPointer() const noexcept { return c_str(); }
+	[[nodiscard]] int Length() const noexcept { return m_path.Length(); }
+	[[nodiscard]] bool IsValidPath() const noexcept { return !m_path.empty(); }
+
+	operator std::span<WCHAR>() & noexcept { return { m_path.data(), BUFFER_COUNT }; }
+	operator WCHAR*() & noexcept { return m_path.data(); }
+	operator const WCHAR*() const & noexcept { return c_str(); }
+	operator std::wstring_view() const & noexcept { return m_path; }
+	explicit operator std::filesystem::path() const & { return static_cast<std::wstring_view>(m_path); }
+
 	[[nodiscard]] std::wstring GetDirPath() const
 	{
 		std::filesystem::path path{ *this };

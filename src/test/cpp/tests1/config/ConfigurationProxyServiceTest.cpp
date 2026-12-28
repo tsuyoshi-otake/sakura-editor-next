@@ -58,8 +58,12 @@ public:
 		return result;
 	}
 
-	int calls = 0;
+	[[nodiscard]] int Calls() const noexcept { return calls; }
+	void RespondWith(SystemProxyResolution response) { result = std::move(response); }
+
+private:
 	SystemProxyResolution result { ESystemProxyResolutionOutcome::Unavailable, {} };
+	int calls = 0;
 };
 
 class Cancelled final : public IRequestCancellation {
@@ -67,7 +71,8 @@ public:
 	bool IsCancellationRequested() const noexcept override { return true; }
 };
 
-struct Fixture {
+class Fixture final {
+public:
 	Fixture()
 		: policy(service, std::wstring(kProfileId))
 		, proxy(policy, resolver)
@@ -84,6 +89,11 @@ struct Fixture {
 		++sourceRevision;
 	}
 
+	[[nodiscard]] int ResolverCalls() const noexcept { return resolver.Calls(); }
+	void RespondWith(SystemProxyResolution response) { resolver.RespondWith(std::move(response)); }
+	[[nodiscard]] auto& Proxy() noexcept { return proxy; }
+
+private:
 	CConfigurationService service { BuiltinConfigurationDescriptors() };
 	CConfigurationNetworkPolicy policy;
 	FakeResolver resolver;
@@ -102,11 +112,7 @@ ConfigurationNetworkPolicySnapshot Snapshot(
 	std::vector<std::wstring> noProxy = {}
 )
 {
-	ConfigurationNetworkPolicySnapshot snapshot;
-	snapshot.proxySupport = support;
-	snapshot.proxyUrl = std::move(proxyUrl);
-	snapshot.noProxy = std::move(noProxy);
-	return snapshot;
+	return { support, std::move(proxyUrl), std::move(noProxy) };
 }
 
 } // namespace
@@ -116,11 +122,11 @@ TEST(ConfigurationProxyService, OffIsDirectAndDoesNotCallSystemResolver)
 	Fixture fixture;
 	fixture.Configure(L"off", L"http://manual.example.test:8080");
 
-	const auto selected = fixture.proxy.SelectProxy(Request(EProxySupport::Off), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Direct, selected.mode);
-	EXPECT_FALSE(selected.bypassed);
-	EXPECT_EQ(0, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(EProxySupport::Off), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+	EXPECT_FALSE(selected.Bypassed());
+	EXPECT_EQ(0, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, ExplicitOffDoesNotRequireNetworkPolicyDescriptors)
@@ -132,9 +138,9 @@ TEST(ConfigurationProxyService, ExplicitOffDoesNotRequireNetworkPolicyDescriptor
 
 	const auto selected = proxy.SelectProxy(Request(EProxySupport::Off), std::nullopt, nullptr);
 
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Direct, selected.mode);
-	EXPECT_EQ(0, resolver.calls);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+	EXPECT_EQ(0, resolver.Calls());
 }
 
 TEST(ConfigurationProxyService, OnAndOverrideUseManualBeforeSystem)
@@ -142,15 +148,15 @@ TEST(ConfigurationProxyService, OnAndOverrideUseManualBeforeSystem)
 	for (const auto support : { EProxySupport::On, EProxySupport::Override }) {
 		Fixture fixture;
 		fixture.Configure(L"fallback", L"http://manual.example.test:8080");
-		fixture.resolver.result = { ESystemProxyResolutionOutcome::Selected,
-			{ EProxyMode::Direct, std::nullopt, false, EProxySelectionOutcome::Selected } };
+		fixture.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+			{ EProxyMode::Direct, std::nullopt, false, EProxySelectionOutcome::Selected } });
 
-		const auto selected = fixture.proxy.SelectProxy(Request(support), std::nullopt, nullptr);
-		EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-		EXPECT_EQ(EProxyMode::Manual, selected.mode);
-		ASSERT_TRUE(selected.proxyUrl.has_value());
-		EXPECT_EQ(L"http://manual.example.test:8080", *selected.proxyUrl);
-		EXPECT_EQ(0, fixture.resolver.calls);
+		const auto selected = fixture.Proxy().SelectProxy(Request(support), std::nullopt, nullptr);
+		EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+		EXPECT_EQ(EProxyMode::Manual, selected.Mode());
+		ASSERT_TRUE(selected.ProxyUrl().has_value());
+		EXPECT_EQ(L"http://manual.example.test:8080", *selected.ProxyUrl());
+		EXPECT_EQ(0, fixture.ResolverCalls());
 	}
 }
 
@@ -158,40 +164,40 @@ TEST(ConfigurationProxyService, FallbackUsesSystemThenManualOnlyWhenUnavailable)
 {
 	Fixture fixture;
 	fixture.Configure(L"fallback", L"http://manual.example.test:8080");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Selected,
-		{ EProxyMode::Direct, std::nullopt, false, EProxySelectionOutcome::Selected } };
-	EXPECT_EQ(EProxyMode::Direct, fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr).mode);
-	EXPECT_EQ(1, fixture.resolver.calls);
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+		{ EProxyMode::Direct, std::nullopt, false, EProxySelectionOutcome::Selected } });
+	EXPECT_EQ(EProxyMode::Direct, fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr).Mode());
+	EXPECT_EQ(1, fixture.ResolverCalls());
 
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Unavailable, {} };
-	const auto fallback = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxyMode::Manual, fallback.mode);
-	EXPECT_EQ(2, fixture.resolver.calls);
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Unavailable, {} });
+	const auto fallback = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxyMode::Manual, fallback.Mode());
+	EXPECT_EQ(2, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, AmbientFallbackInheritsTheProfileProxySupportMode)
 {
 	Fixture fixture;
 	fixture.Configure(L"override", L"http://manual.example.test:8080");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Selected,
-		{ EProxyMode::Direct, std::nullopt, false, EProxySelectionOutcome::Selected } };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+		{ EProxyMode::Direct, std::nullopt, false, EProxySelectionOutcome::Selected } });
 
-	const auto selected = fixture.proxy.SelectProxy(Request(EProxySupport::Fallback), std::nullopt, nullptr);
-	EXPECT_EQ(EProxyMode::Manual, selected.mode);
-	EXPECT_EQ(0, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(EProxySupport::Fallback), std::nullopt, nullptr);
+	EXPECT_EQ(EProxyMode::Manual, selected.Mode());
+	EXPECT_EQ(0, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, RequiresSystemWhenNoManualPolicyExists)
 {
 	Fixture fixture;
 	fixture.Configure(L"on");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Unavailable, {} };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Unavailable, {} });
 
 	for (const auto support : { EProxySupport::On, EProxySupport::Override, EProxySupport::Fallback }) {
-		const auto selected = fixture.proxy.SelectProxy(Request(support), std::nullopt, nullptr);
-		EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, selected.outcome);
+		const auto selected = fixture.Proxy().SelectProxy(Request(support), std::nullopt, nullptr);
+		EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, selected.Outcome());
 	}
-	EXPECT_EQ(3, fixture.resolver.calls);
+	EXPECT_EQ(3, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, FallbackAcceptsSystemNoProxyRequiredAsSelectedDirect)
@@ -202,13 +208,13 @@ TEST(ConfigurationProxyService, FallbackAcceptsSystemNoProxyRequiredAsSelectedDi
 	// answer Unavailable here, which SelectProxy turned into UnsupportedPolicy.
 	Fixture fixture;
 	fixture.Configure(L"fallback");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::NoProxyRequired, {} };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::NoProxyRequired, {} });
 
-	const auto selected = fixture.proxy.SelectProxy(Request(EProxySupport::Fallback), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Direct, selected.mode);
-	EXPECT_FALSE(selected.bypassed);
-	EXPECT_EQ(1, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(EProxySupport::Fallback), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+	EXPECT_FALSE(selected.Bypassed());
+	EXPECT_EQ(1, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, OnAndOverrideAcceptSystemNoProxyRequiredAsSelectedDirectWhenNoManualProxyConfigured)
@@ -219,12 +225,12 @@ TEST(ConfigurationProxyService, OnAndOverrideAcceptSystemNoProxyRequiredAsSelect
 	for (const auto support : { EProxySupport::On, EProxySupport::Override }) {
 		Fixture fixture;
 		fixture.Configure(L"fallback");
-		fixture.resolver.result = { ESystemProxyResolutionOutcome::NoProxyRequired, {} };
+		fixture.RespondWith({ ESystemProxyResolutionOutcome::NoProxyRequired, {} });
 
-		const auto selected = fixture.proxy.SelectProxy(Request(support), std::nullopt, nullptr);
-		EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-		EXPECT_EQ(EProxyMode::Direct, selected.mode);
-		EXPECT_EQ(1, fixture.resolver.calls);
+		const auto selected = fixture.Proxy().SelectProxy(Request(support), std::nullopt, nullptr);
+		EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+		EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+		EXPECT_EQ(1, fixture.ResolverCalls());
 	}
 }
 
@@ -235,14 +241,14 @@ TEST(ConfigurationProxyService, FallbackSystemNoProxyRequiredStillUsesConfigured
 	// manual proxy under Fallback, exactly as an Unavailable answer already did.
 	Fixture fixture;
 	fixture.Configure(L"fallback", L"http://manual.example.test:8080");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::NoProxyRequired, {} };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::NoProxyRequired, {} });
 
-	const auto selected = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Manual, selected.mode);
-	ASSERT_TRUE(selected.proxyUrl.has_value());
-	EXPECT_EQ(L"http://manual.example.test:8080", *selected.proxyUrl);
-	EXPECT_EQ(1, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Manual, selected.Mode());
+	ASSERT_TRUE(selected.ProxyUrl().has_value());
+	EXPECT_EQ(L"http://manual.example.test:8080", *selected.ProxyUrl());
+	EXPECT_EQ(1, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, FallbackSystemUnavailableWithNoConfiguredProxyStaysUnsupported)
@@ -253,11 +259,11 @@ TEST(ConfigurationProxyService, FallbackSystemUnavailableWithNoConfiguredProxySt
 	// either direction.
 	Fixture fixture;
 	fixture.Configure(L"fallback");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Unavailable, {} };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Unavailable, {} });
 
-	const auto selected = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, selected.outcome);
-	EXPECT_EQ(1, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, selected.Outcome());
+	EXPECT_EQ(1, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, AcceptsSystemDirectSelectionThatIsAlsoMarkedBypassed)
@@ -268,14 +274,14 @@ TEST(ConfigurationProxyService, AcceptsSystemDirectSelectionThatIsAlsoMarkedBypa
 	// any machine whose proxy bypass list covered the target failed here.
 	Fixture fixture;
 	fixture.Configure(L"fallback");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Selected,
-		{ EProxyMode::Direct, std::nullopt, true, EProxySelectionOutcome::Selected } };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+		{ EProxyMode::Direct, std::nullopt, true, EProxySelectionOutcome::Selected } });
 
-	const auto selected = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Direct, selected.mode);
-	EXPECT_TRUE(selected.bypassed);
-	EXPECT_EQ(1, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+	EXPECT_TRUE(selected.Bypassed());
+	EXPECT_EQ(1, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, RejectsSystemManualSelectionThatIsAlsoMarkedBypassed)
@@ -285,12 +291,12 @@ TEST(ConfigurationProxyService, RejectsSystemManualSelectionThatIsAlsoMarkedBypa
 	// unlike the Direct+bypassed case accepted above.
 	Fixture fixture;
 	fixture.Configure(L"fallback");
-	fixture.resolver.result = { ESystemProxyResolutionOutcome::Selected,
-		{ EProxyMode::Manual, L"http://system.example.test:8080", true, EProxySelectionOutcome::Selected } };
+	fixture.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+		{ EProxyMode::Manual, L"http://system.example.test:8080", true, EProxySelectionOutcome::Selected } });
 
-	const auto selected = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, selected.outcome);
-	EXPECT_EQ(1, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, selected.Outcome());
+	EXPECT_EQ(1, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, MatchesNoProxyVariantsBeforeAnyResolver)
@@ -306,21 +312,21 @@ TEST(ConfigurationProxyService, MatchesNoProxyVariantsBeforeAnyResolver)
 
 	for (const auto& url : { L"https://localhost/", L"https://example.test/", L"https://child.example.test/",
 		L"https://a.wild.test/", L"https://api.port.test:8443/", L"http://127.0.0.1/", L"http://[::1]/" }) {
-		const auto selected = fixture.proxy.SelectProxy(Request(EProxySupport::Fallback, url), std::nullopt, nullptr);
-		EXPECT_EQ(EProxyMode::Direct, selected.mode);
-		EXPECT_TRUE(selected.bypassed);
+		const auto selected = fixture.Proxy().SelectProxy(Request(EProxySupport::Fallback, url), std::nullopt, nullptr);
+		EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+		EXPECT_TRUE(selected.Bypassed());
 	}
-	EXPECT_EQ(0, fixture.resolver.calls);
+	EXPECT_EQ(0, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, GlobalNoProxyBypassesEverything)
 {
 	Fixture fixture;
 	fixture.Configure(L"fallback", L"http://manual.example.test:8080", { ConfigurationValue(L"*") });
-	const auto selected = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxyMode::Direct, selected.mode);
-	EXPECT_TRUE(selected.bypassed);
-	EXPECT_EQ(0, fixture.resolver.calls);
+	const auto selected = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+	EXPECT_TRUE(selected.Bypassed());
+	EXPECT_EQ(0, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, CancellationDeadlineAndInvalidPatternsReturnOneUnsupportedTerminalResult)
@@ -329,28 +335,28 @@ TEST(ConfigurationProxyService, CancellationDeadlineAndInvalidPatternsReturnOneU
 	fixture.Configure(L"fallback", L"http://manual.example.test:8080");
 	Cancelled cancelled;
 	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy,
-		fixture.proxy.SelectProxy(Request(), std::nullopt, &cancelled).outcome);
+		fixture.Proxy().SelectProxy(Request(), std::nullopt, &cancelled).Outcome());
 	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy,
-		fixture.proxy.SelectProxy(Request(), std::chrono::steady_clock::now() - std::chrono::milliseconds(1), nullptr).outcome);
-	EXPECT_EQ(0, fixture.resolver.calls);
+		fixture.Proxy().SelectProxy(Request(), std::chrono::steady_clock::now() - std::chrono::milliseconds(1), nullptr).Outcome());
+	EXPECT_EQ(0, fixture.ResolverCalls());
 
 	fixture.Configure(L"fallback", L"http://manual.example.test:8080", { ConfigurationValue(L"private.example.test/path") });
-	const auto malformed = fixture.proxy.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, malformed.outcome);
-	EXPECT_FALSE(malformed.proxyUrl.has_value());
-	EXPECT_EQ(0, fixture.resolver.calls);
+	const auto malformed = fixture.Proxy().SelectProxy(Request(), std::nullopt, nullptr);
+	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, malformed.Outcome());
+	EXPECT_FALSE(malformed.ProxyUrl().has_value());
+	EXPECT_EQ(0, fixture.ResolverCalls());
 }
 
 TEST(ConfigurationProxyService, DoesNotExposeEndpointValuesInTerminalResult)
 {
 	Fixture fixture;
 	fixture.Configure(L"fallback", L"http://manual.example.test:8080", { ConfigurationValue(L"bad.example.test/path") });
-	const auto result = fixture.proxy.SelectProxy(
+	const auto result = fixture.Proxy().SelectProxy(
 		Request(EProxySupport::Fallback, L"https://secret.example.test/path"), std::nullopt, nullptr);
 
-	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, result.outcome);
-	EXPECT_FALSE(result.proxyUrl.has_value());
-	EXPECT_FALSE(result.bypassed);
+	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy, result.Outcome());
+	EXPECT_FALSE(result.ProxyUrl().has_value());
+	EXPECT_FALSE(result.Bypassed());
 }
 
 TEST(ConfigurationProxyService, DetachedSnapshotRemainsUsableAfterConfigurationPolicyIsReleased)
@@ -372,47 +378,47 @@ TEST(ConfigurationProxyService, DetachedSnapshotRemainsUsableAfterConfigurationP
 	}
 
 	const auto selected = detached->SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Manual, selected.mode);
-	ASSERT_TRUE(selected.proxyUrl.has_value());
-	EXPECT_EQ(L"http://manual.example.test:8080", *selected.proxyUrl);
-	EXPECT_EQ(0, resolver.calls);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Manual, selected.Mode());
+	ASSERT_TRUE(selected.ProxyUrl().has_value());
+	EXPECT_EQ(L"http://manual.example.test:8080", *selected.ProxyUrl());
+	EXPECT_EQ(0, resolver.Calls());
 }
 
 TEST(ConfigurationProxyService, DetachedSnapshotHonorsNoProxyBeforeManualOrSystemResolution)
 {
 	FakeResolver resolver;
-	resolver.result = { ESystemProxyResolutionOutcome::Selected,
-		{ EProxyMode::Manual, L"http://system.example.test:8080", false, EProxySelectionOutcome::Selected } };
+	resolver.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+		{ EProxyMode::Manual, L"http://system.example.test:8080", false, EProxySelectionOutcome::Selected } });
 	CConfigurationProxyService proxy(Snapshot(EProxySupport::Fallback,
 		L"http://manual.example.test:8080", { L".example.test" }), resolver);
 
 	const auto selected = proxy.SelectProxy(Request(EProxySupport::Fallback, L"https://internal.example.test/path"), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.outcome);
-	EXPECT_EQ(EProxyMode::Direct, selected.mode);
-	EXPECT_TRUE(selected.bypassed);
-	EXPECT_EQ(0, resolver.calls);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, selected.Outcome());
+	EXPECT_EQ(EProxyMode::Direct, selected.Mode());
+	EXPECT_TRUE(selected.Bypassed());
+	EXPECT_EQ(0, resolver.Calls());
 }
 
 TEST(ConfigurationProxyService, DetachedSnapshotSelectsManualOrSystemUsingTheExistingModeRules)
 {
 	FakeResolver resolver;
-	resolver.result = { ESystemProxyResolutionOutcome::Selected,
-		{ EProxyMode::Manual, L"http://system.example.test:8080", false, EProxySelectionOutcome::Selected } };
+	resolver.RespondWith({ ESystemProxyResolutionOutcome::Selected,
+		{ EProxyMode::Manual, L"http://system.example.test:8080", false, EProxySelectionOutcome::Selected } });
 	CConfigurationProxyService manual(Snapshot(EProxySupport::On, L"http://manual.example.test:8080"), resolver);
 	const auto manualSelected = manual.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxyMode::Manual, manualSelected.mode);
-	ASSERT_TRUE(manualSelected.proxyUrl.has_value());
-	EXPECT_EQ(L"http://manual.example.test:8080", *manualSelected.proxyUrl);
-	EXPECT_EQ(0, resolver.calls);
+	EXPECT_EQ(EProxyMode::Manual, manualSelected.Mode());
+	ASSERT_TRUE(manualSelected.ProxyUrl().has_value());
+	EXPECT_EQ(L"http://manual.example.test:8080", *manualSelected.ProxyUrl());
+	EXPECT_EQ(0, resolver.Calls());
 
 	CConfigurationProxyService system(Snapshot(EProxySupport::Fallback), resolver);
 	const auto systemSelected = system.SelectProxy(Request(), std::nullopt, nullptr);
-	EXPECT_EQ(EProxySelectionOutcome::Selected, systemSelected.outcome);
-	EXPECT_EQ(EProxyMode::Manual, systemSelected.mode);
-	ASSERT_TRUE(systemSelected.proxyUrl.has_value());
-	EXPECT_EQ(L"http://system.example.test:8080", *systemSelected.proxyUrl);
-	EXPECT_EQ(1, resolver.calls);
+	EXPECT_EQ(EProxySelectionOutcome::Selected, systemSelected.Outcome());
+	EXPECT_EQ(EProxyMode::Manual, systemSelected.Mode());
+	ASSERT_TRUE(systemSelected.ProxyUrl().has_value());
+	EXPECT_EQ(L"http://system.example.test:8080", *systemSelected.ProxyUrl());
+	EXPECT_EQ(1, resolver.Calls());
 }
 
 TEST(ConfigurationProxyService, DetachedSnapshotPreservesOffCancellationAndDeadlineTerminalBehavior)
@@ -423,13 +429,13 @@ TEST(ConfigurationProxyService, DetachedSnapshotPreservesOffCancellationAndDeadl
 	Cancelled cancelled;
 
 	EXPECT_EQ(EProxySelectionOutcome::Selected,
-		proxy.SelectProxy(Request(EProxySupport::Off), std::nullopt, &cancelled).outcome);
+		proxy.SelectProxy(Request(EProxySupport::Off), std::nullopt, &cancelled).Outcome());
 	EXPECT_EQ(EProxyMode::Direct,
-		proxy.SelectProxy(Request(EProxySupport::Off), std::chrono::steady_clock::now() - std::chrono::milliseconds(1), nullptr).mode);
-	EXPECT_EQ(EProxyMode::Direct, policyOff.SelectProxy(Request(), std::nullopt, nullptr).mode);
+		proxy.SelectProxy(Request(EProxySupport::Off), std::chrono::steady_clock::now() - std::chrono::milliseconds(1), nullptr).Mode());
+	EXPECT_EQ(EProxyMode::Direct, policyOff.SelectProxy(Request(), std::nullopt, nullptr).Mode());
 	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy,
-		proxy.SelectProxy(Request(), std::nullopt, &cancelled).outcome);
+		proxy.SelectProxy(Request(), std::nullopt, &cancelled).Outcome());
 	EXPECT_EQ(EProxySelectionOutcome::UnsupportedPolicy,
-		proxy.SelectProxy(Request(), std::chrono::steady_clock::now() - std::chrono::milliseconds(1), nullptr).outcome);
-	EXPECT_EQ(0, resolver.calls);
+		proxy.SelectProxy(Request(), std::chrono::steady_clock::now() - std::chrono::milliseconds(1), nullptr).Outcome());
+	EXPECT_EQ(0, resolver.Calls());
 }

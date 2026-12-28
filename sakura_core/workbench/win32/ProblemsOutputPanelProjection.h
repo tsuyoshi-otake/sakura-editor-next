@@ -8,31 +8,38 @@
 */
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string_view>
+#include <utility>
 #include <string>
 #include <vector>
 
 #include "workbench/output/OutputServiceTypes.h"
 
 namespace workbench::problems {
-struct ProblemsSnapshot;
-}
-
-namespace workbench::output {
-struct OutputServiceSnapshot;
+class ProblemsSnapshot;
 }
 
 namespace workbench::win32 {
 
 //! The native panel preserves the complete zero-based half-open marker range.
-struct ProblemsPanelRange final {
-	std::uint32_t startLine{};
-	std::uint32_t startColumn{};
-	std::uint32_t endLine{};
-	std::uint32_t endColumn{};
+class ProblemsPanelRange final {
+public:
+	constexpr ProblemsPanelRange(std::uint32_t firstLine, std::uint32_t firstColumn,
+		std::uint32_t lastLine, std::uint32_t lastColumn) noexcept
+		: m_coordinates{ firstLine, firstColumn, lastLine, lastColumn } {}
+	[[nodiscard]] constexpr std::uint32_t StartLine() const noexcept { return m_coordinates[0]; }
+	[[nodiscard]] constexpr std::uint32_t StartColumn() const noexcept { return m_coordinates[1]; }
+	[[nodiscard]] constexpr std::uint32_t EndLine() const noexcept { return m_coordinates[2]; }
+	[[nodiscard]] constexpr std::uint32_t EndColumn() const noexcept { return m_coordinates[3]; }
+	//! Sorting, deduplication and display comparisons use the same half-open range.
+	[[nodiscard]] constexpr const auto& Coordinates() const noexcept { return m_coordinates; }
 
-	[[nodiscard]] constexpr bool operator==(const ProblemsPanelRange&) const noexcept = default;
+private:
+	std::array<std::uint32_t, 4> m_coordinates;
 };
 
 enum class EProblemsPanelSeverity : std::uint8_t {
@@ -43,35 +50,70 @@ enum class EProblemsPanelSeverity : std::uint8_t {
 };
 
 //! VS Code's IRelatedInformation projected for the native Problems view.
-struct ProblemsPanelRelatedInformation final {
-	std::wstring resourceUri;
-	ProblemsPanelRange range;
-	std::wstring message;
+class ProblemsPanelRelatedInformation final {
+public:
+	ProblemsPanelRelatedInformation(std::wstring uri, ProblemsPanelRange location, std::wstring message)
+		: m_resourceUri(std::move(uri)), m_range(location), m_message(std::move(message)) {}
+	[[nodiscard]] const std::wstring& ResourceUri() const noexcept { return m_resourceUri; }
+	[[nodiscard]] const ProblemsPanelRange& Range() const noexcept { return m_range; }
+	[[nodiscard]] const std::wstring& Message() const noexcept { return m_message; }
+	[[nodiscard]] bool SameContent(const ProblemsPanelRelatedInformation& other) const noexcept
+	{
+		return m_resourceUri == other.m_resourceUri && m_range.Coordinates() == other.m_range.Coordinates()
+			&& m_message == other.m_message;
+	}
 
-	[[nodiscard]] constexpr bool operator==(const ProblemsPanelRelatedInformation&) const noexcept = default;
+private:
+	std::wstring m_resourceUri;
+	ProblemsPanelRange m_range;
+	std::wstring m_message;
 };
 
 //! A value-only native panel entry. resourceUri is a full canonical URI, never a truncated file path.
-struct ProblemsPanelEntry final {
-	std::wstring resourceUri;
-	ProblemsPanelRange range;
-	EProblemsPanelSeverity severity{ EProblemsPanelSeverity::Error };
-	std::wstring message;
-	std::wstring source;
-	std::wstring code;
-	//! The marker-collection owner identifier; empty when the service has none.
-	std::wstring owner;
-	std::vector<ProblemsPanelRelatedInformation> relatedInformation;
+class ProblemsPanelEntry final {
+public:
+	ProblemsPanelEntry(std::wstring uri, ProblemsPanelRange location, EProblemsPanelSeverity severity,
+		std::wstring message, std::wstring source, std::wstring code, std::wstring owner,
+		std::vector<ProblemsPanelRelatedInformation> related)
+		: m_resourceUri(std::move(uri)), m_range(location), m_severity(severity), m_message(std::move(message)),
+		  m_source(std::move(source)), m_code(std::move(code)), m_owner(std::move(owner)), m_related(std::move(related)) {}
+	[[nodiscard]] const std::wstring& ResourceUri() const noexcept { return m_resourceUri; }
+	[[nodiscard]] const ProblemsPanelRange& Range() const noexcept { return m_range; }
+	[[nodiscard]] EProblemsPanelSeverity Severity() const noexcept { return m_severity; }
+	[[nodiscard]] const std::wstring& Message() const noexcept { return m_message; }
+	[[nodiscard]] const std::wstring& Source() const noexcept { return m_source; }
+	[[nodiscard]] const std::wstring& Code() const noexcept { return m_code; }
+	[[nodiscard]] const std::wstring& Owner() const noexcept { return m_owner; }
+	[[nodiscard]] const auto& RelatedInformation() const noexcept { return m_related; }
+	//! Includes copied owner, code and secondary locations, unlike the tree's dedup key.
+	[[nodiscard]] bool SameContent(const ProblemsPanelEntry& other) const noexcept;
+	void FilterRelated(std::wstring_view text, bool negate, bool parentVisible);
 
-	[[nodiscard]] constexpr bool operator==(const ProblemsPanelEntry&) const noexcept = default;
+private:
+	std::wstring m_resourceUri;
+	ProblemsPanelRange m_range;
+	EProblemsPanelSeverity m_severity;
+	std::wstring m_message;
+	std::wstring m_source;
+	std::wstring m_code;
+	std::wstring m_owner;
+	std::vector<ProblemsPanelRelatedInformation> m_related;
 };
 
-struct ProblemsPanelSnapshot final {
-	std::uint64_t revision{};
-	bool stopped{};
-	std::vector<ProblemsPanelEntry> entries;
+class ProblemsPanelSnapshot final {
+public:
+	ProblemsPanelSnapshot() = default;
+	ProblemsPanelSnapshot(std::uint64_t revision, bool stopped, std::vector<ProblemsPanelEntry> entries)
+		: m_revision(revision), m_stopped(stopped), m_entries(std::move(entries)) {}
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+	[[nodiscard]] bool Stopped() const noexcept { return m_stopped; }
+	[[nodiscard]] const std::vector<ProblemsPanelEntry>& Entries() const noexcept { return m_entries; }
+	[[nodiscard]] bool SameProjection(const ProblemsPanelSnapshot& other) const noexcept;
 
-	[[nodiscard]] constexpr bool operator==(const ProblemsPanelSnapshot&) const noexcept = default;
+private:
+	std::uint64_t m_revision{};
+	bool m_stopped{};
+	std::vector<ProblemsPanelEntry> m_entries;
 };
 
 // ---------------------------------------------------------------------------
@@ -81,28 +123,44 @@ struct ProblemsPanelSnapshot final {
 
 //! The Problems view's filter state. The text box is parsed separately through
 //! ParseProblemsViewFilterText; the toggles mirror upstream's More Filters menu.
-struct ProblemsViewFilterState final {
-	std::wstring text;
-	bool showErrors{ true };
-	bool showWarnings{ true };
-	bool showInfos{ true };
-	bool activeFileOnly{};
+class ProblemsViewFilterState final {
+public:
+	enum class Toggle { Errors, Warnings, Infos, ActiveFile };
+	void Flip(Toggle flag) noexcept
+	{
+		switch (flag) {
+		case Toggle::Errors: m_showErrors = !m_showErrors; break;
+		case Toggle::Warnings: m_showWarnings = !m_showWarnings; break;
+		case Toggle::Infos: m_showInfos = !m_showInfos; break;
+		case Toggle::ActiveFile: m_activeFileOnly = !m_activeFileOnly; break;
+		}
+	}
+	void Clear() noexcept { *this = {}; }
+	void SetText(std::wstring text) { m_text = std::move(text); }
+	[[nodiscard]] const std::wstring& Text() const noexcept { return m_text; }
+	[[nodiscard]] bool ShowErrors() const noexcept { return m_showErrors; }
+	[[nodiscard]] bool ShowWarnings() const noexcept { return m_showWarnings; }
+	[[nodiscard]] bool ShowInfos() const noexcept { return m_showInfos; }
+	[[nodiscard]] bool ActiveFileOnly() const noexcept { return m_activeFileOnly; }
 
-	[[nodiscard]] constexpr bool operator==(const ProblemsViewFilterState&) const noexcept = default;
+private:
+	std::wstring m_text;
+	bool m_showErrors = true;
+	bool m_showWarnings = true;
+	bool m_showInfos = true;
+	bool m_activeFileOnly = false;
 };
 
 //! Parsed `markers.action.filter` text: `@source:` filters, `!` negation, and
 //! comma-separated glob patterns, exactly as upstream's FilterOptions builds it.
 struct ProblemsViewFilterOptions final {
-	std::wstring text;
-	bool negate{};
+	const std::wstring text;
+	const bool negate{};
 
-	std::vector<std::wstring> includePatterns;
-	std::vector<std::wstring> excludePatterns;
-	std::vector<std::wstring> includeSources;
-	std::vector<std::wstring> excludeSources;
-
-	[[nodiscard]] constexpr bool operator==(const ProblemsViewFilterOptions&) const noexcept = default;
+	const std::vector<std::wstring> includePatterns;
+	const std::vector<std::wstring> excludePatterns;
+	const std::vector<std::wstring> includeSources;
+	const std::vector<std::wstring> excludeSources;
 };
 
 [[nodiscard]] ProblemsViewFilterOptions ParseProblemsViewFilterText(std::wstring_view filterText);
@@ -118,24 +176,39 @@ struct ProblemsViewFilterOptions final {
 //! any number of segments. Matching is case-sensitive, like upstream's glob.
 [[nodiscard]] bool ProblemsViewGlobMatches(std::wstring_view pattern, std::wstring_view resourcePath);
 
-struct ProblemsViewMarker final {
-	ProblemsPanelEntry entry;
-	//! VS Code Marker.lines: the message split on \r\n, \r, or \n; at least one.
-	std::vector<std::wstring> lines;
+class ProblemsViewTree;
 
-	[[nodiscard]] bool operator==(const ProblemsViewMarker&) const noexcept = default;
+class ProblemsViewMarker final {
+public:
+	explicit ProblemsViewMarker(const ProblemsPanelEntry& projected);
+	[[nodiscard]] const ProblemsPanelEntry& Entry() const noexcept { return entry; }
+	[[nodiscard]] const std::vector<std::wstring>& Lines() const noexcept { return lines; }
+
+private:
+	friend ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot&,
+		const ProblemsViewFilterState&, const std::optional<std::wstring>&);
+	ProblemsPanelEntry entry;
+	std::vector<std::wstring> lines;
 };
 
 //! VS Code ResourceMarkers: one file and its sorted, filter-visible markers.
-struct ProblemsViewResource final {
+class ProblemsViewResource final {
+public:
+	explicit ProblemsViewResource(std::wstring uri);
+	[[nodiscard]] const std::wstring& ResourceUri() const noexcept { return resourceUri; }
+	[[nodiscard]] const std::wstring& Path() const noexcept { return path; }
+	[[nodiscard]] const std::wstring& Name() const noexcept { return name; }
+	[[nodiscard]] const std::wstring& Description() const noexcept { return description; }
+	[[nodiscard]] const std::vector<ProblemsViewMarker>& Markers() const noexcept { return markers; }
+
+private:
+	friend ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot&,
+		const ProblemsViewFilterState&, const std::optional<std::wstring>&);
 	std::wstring resourceUri;
-	//! The label path (Windows path for file URIs); also the sort key upstream calls `path`.
 	std::wstring path;
 	std::wstring name;
 	std::wstring description;
 	std::vector<ProblemsViewMarker> markers;
-
-	[[nodiscard]] bool operator==(const ProblemsViewResource&) const noexcept = default;
 };
 
 enum class EProblemsViewEmptyState : std::uint8_t {
@@ -150,7 +223,22 @@ enum class EProblemsViewEmptyState : std::uint8_t {
 
 //! The fully projected view: grouped, sorted, filtered rows plus the counts the
 //! tab badge and the `Showing X of Y` filter badge need.
-struct ProblemsViewTree final {
+class ProblemsViewTree final {
+public:
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return revision; }
+	[[nodiscard]] bool Stopped() const noexcept { return stopped; }
+	[[nodiscard]] const std::vector<ProblemsViewResource>& Resources() const noexcept { return resources; }
+	[[nodiscard]] std::uint32_t TotalMarkers() const noexcept { return totalMarkers; }
+	[[nodiscard]] std::uint32_t VisibleMarkers() const noexcept { return visibleMarkers; }
+	[[nodiscard]] std::uint32_t Errors() const noexcept { return errors; }
+	[[nodiscard]] std::uint32_t Warnings() const noexcept { return warnings; }
+	[[nodiscard]] std::uint32_t Infos() const noexcept { return infos; }
+	[[nodiscard]] EProblemsViewEmptyState EmptyState() const noexcept { return emptyState; }
+
+private:
+	friend ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot&,
+		const ProblemsViewFilterState&, const std::optional<std::wstring>&);
+	void Count(EProblemsPanelSeverity severity) noexcept;
 	std::uint64_t revision{};
 	bool stopped{};
 	std::vector<ProblemsViewResource> resources;
@@ -162,8 +250,6 @@ struct ProblemsViewTree final {
 	std::uint32_t warnings{};
 	std::uint32_t infos{};
 	EProblemsViewEmptyState emptyState{ EProblemsViewEmptyState::None };
-
-	[[nodiscard]] bool operator==(const ProblemsViewTree&) const noexcept = default;
 };
 
 //! Groups, sorts, and filters the flat panel projection exactly as VS Code's
@@ -183,27 +269,36 @@ struct ProblemsViewTree final {
 
 //! A value-only channel presentation. projectedText covers both Output and structured Log channels.
 struct OutputPanelChannel final {
-	std::string channelId;
-	std::wstring label;
-	std::wstring projectedText;
+	const std::string channelId;
+	const std::wstring label;
+	const std::wstring projectedText;
 	//! Output/Log channel classification from the service model.
-	workbench::output::EOutputChannelKind kind{ workbench::output::EOutputChannelKind::Output };
+	const workbench::output::EOutputChannelKind kind{ workbench::output::EOutputChannelKind::Output };
 	//! The channel owner's stable id (for example "core.tasks"); extension-versus-core
 	//! grouping in `workbench.action.showOutputChannels` reads this, never the label.
-	std::string ownerId;
-	bool visible{};
-	bool lastShowPreservedFocus{};
-
-	[[nodiscard]] constexpr bool operator==(const OutputPanelChannel&) const noexcept = default;
+	const std::string ownerId;
+	const bool visible{};
+	const bool lastShowPreservedFocus{};
 };
 
-struct OutputPanelSnapshot final {
-	std::uint64_t revision{};
-	bool stopped{};
-	std::optional<std::string> activeChannelId;
-	std::vector<OutputPanelChannel> channels;
+class OutputPanelSnapshot final {
+public:
+	OutputPanelSnapshot() = default;
+	OutputPanelSnapshot(std::uint64_t revision, bool stopped, std::optional<std::string> activeId,
+		std::vector<OutputPanelChannel> channels)
+		: m_revision(revision), m_stopped(stopped), m_activeId(std::move(activeId)), m_channels(std::move(channels)) {}
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+	[[nodiscard]] bool Stopped() const noexcept { return m_stopped; }
+	[[nodiscard]] const std::optional<std::string>& ActiveChannelId() const noexcept { return m_activeId; }
+	[[nodiscard]] const std::vector<OutputPanelChannel>& Channels() const noexcept { return m_channels; }
+	[[nodiscard]] const OutputPanelChannel* Find(std::string_view id) const noexcept;
+	[[nodiscard]] const OutputPanelChannel* Active() const noexcept { return m_activeId ? Find(*m_activeId) : nullptr; }
 
-	[[nodiscard]] constexpr bool operator==(const OutputPanelSnapshot&) const noexcept = default;
+private:
+	std::uint64_t m_revision{};
+	bool m_stopped{};
+	std::optional<std::string> m_activeId;
+	std::vector<OutputPanelChannel> m_channels;
 };
 
 //! Projects a copied MarkerService snapshot into a deterministic native presentation value.
@@ -222,10 +317,8 @@ struct OutputPanelSnapshot final {
 //! literal), trims each piece, and treats `!`-prefixed pieces as exclusion
 //! patterns. Surrounding double quotes are stripped from each pattern.
 struct OutputViewFilterOptions final {
-	std::vector<std::wstring> includePatterns;
-	std::vector<std::wstring> excludePatterns;
-
-	[[nodiscard]] bool operator==(const OutputViewFilterOptions&) const noexcept = default;
+	const std::vector<std::wstring> includePatterns;
+	const std::vector<std::wstring> excludePatterns;
 };
 
 [[nodiscard]] OutputViewFilterOptions ParseOutputViewFilterText(std::wstring_view filterText);
@@ -234,21 +327,23 @@ struct OutputViewFilterOptions final {
 //! an include pattern matched. The native view paints these as upstream's
 //! find-match highlight decorations.
 struct OutputViewTextRange final {
-	std::uint32_t offset{};
-	std::uint32_t length{};
-
-	[[nodiscard]] constexpr bool operator==(const OutputViewTextRange&) const noexcept = default;
+	const std::uint32_t offset{};
+	const std::uint32_t length{};
 };
 
 //! The filtered display text for one channel. `text` joins the visible lines
 //! with \r\n, the native control's line ending; `hiddenLineCount` feeds no
 //! badge upstream but keeps the projection's loss explicit.
 struct OutputViewFilteredText final {
-	std::wstring text;
-	std::vector<OutputViewTextRange> matchRanges;
-	std::uint32_t hiddenLineCount{};
-
-	[[nodiscard]] bool operator==(const OutputViewFilteredText&) const noexcept = default;
+	const std::wstring text;
+	const std::vector<OutputViewTextRange> matchRanges;
+	const std::uint32_t hiddenLineCount{};
+	//! Highlight offsets belong to exactly the text on which filtering ran.
+	[[nodiscard]] std::span<const OutputViewTextRange> MatchesFor(std::wstring_view displayed) const noexcept
+	{
+		if (displayed != text) return {};
+		return matchRanges;
+	}
 };
 
 //! Upstream's per-line filter: a line is visible when no exclude pattern is a
@@ -265,16 +360,14 @@ struct OutputViewFilteredText final {
 //! user-channel kind, so the projection carries the two groups it can prove.
 //! Each group is ordered by label.
 struct OutputViewChannelGroups final {
-	std::vector<std::size_t> extensionChannels;
-	std::vector<std::size_t> coreChannels;
+	const std::vector<std::size_t> extensionChannels;
+	const std::vector<std::size_t> coreChannels;
 
 	//! Upstream inserts one separator only when both groups are non-empty.
 	[[nodiscard]] bool HasSeparator() const noexcept
 	{
 		return !extensionChannels.empty() && !coreChannels.empty();
 	}
-
-	[[nodiscard]] bool operator==(const OutputViewChannelGroups&) const noexcept = default;
 };
 
 [[nodiscard]] OutputViewChannelGroups GroupOutputViewChannels(

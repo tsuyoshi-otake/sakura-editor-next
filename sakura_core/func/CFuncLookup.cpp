@@ -16,10 +16,21 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "func/CFuncLookup.h"
+#include "env/CommonSetting.h"
 #include "plugin/CJackManager.h"
 #include "apiwrap/StdControl.h"
 #include "CSelectLang.h"
+
+MacroRec MacroRec::From(std::wstring_view name, std::wstring_view file, bool reload) noexcept
+{
+	MacroRec record{};
+	name.copy(record.m_szName, std::size(record.m_szName) - 1);
+	file.copy(record.m_szFile, std::size(record.m_szFile) - 1);
+	record.m_bReloadWhenExecute = reload;
+	return record;
+}
 
 //	オフセット値
 const int LUOFFSET_MACRO = 0;
@@ -48,7 +59,7 @@ EFunctionCode CFuncLookup::Pos2FuncCode( int category, int position, bool bGetUn
 	else if( category == nsFuncCode::nFuncKindNum + LUOFFSET_MACRO ){
 		//	キー割り当てマクロ
 		if( position < MAX_CUSTMACRO ){
-			if( bGetUnavailable || m_pMacroRec[position].IsEnabled() )
+			if( bGetUnavailable || (m_settings && m_settings->get().m_sMacro.m_MacroTable[position].IsEnabled()) )
 				return (EFunctionCode)(F_USERMACRO_0 + position);
 		}
 	}
@@ -108,8 +119,8 @@ bool CFuncLookup::Funccode2Name( int funccode, WCHAR* ptr, size_t size ) const
 
 	if( F_USERMACRO_0 <= funccode && funccode < F_USERMACRO_0 + (int)MAX_CUSTMACRO ){
 		int position = funccode - F_USERMACRO_0;
-		if( m_pMacroRec[position].IsEnabled() ){
-			const WCHAR *p = m_pMacroRec[position].GetTitle();
+		if( m_settings && m_settings->get().m_sMacro.m_MacroTable[position].IsEnabled() ){
+			const WCHAR *p = m_settings->get().m_sMacro.m_MacroTable[position].GetTitle();
 			wcsncpy_s( ptr, bufsize, p, _TRUNCATE );
 		}else{
 			_snwprintf_s( ptr, bufsize, _TRUNCATE, LS(STR_ERR_DLGFUNCLKUP03), position );
@@ -128,8 +139,7 @@ bool CFuncLookup::Funccode2Name( int funccode, WCHAR* ptr, size_t size ) const
 	}
 	else if( F_MENU_FIRST <= funccode && funccode < F_MENU_NOT_USED_FIRST ){
 		if( ( pszStr = LS( funccode ) )[0] != L'\0' ){
-			wcsncpy( ptr, pszStr, bufsize );
-			ptr[bufsize-1] = L'\0';
+			auto_strcpy_s(ptr, bufsize, pszStr);
 			return true;	// 定義されたコマンド
 		}
 	}
@@ -141,20 +151,17 @@ bool CFuncLookup::Funccode2Name( int funccode, WCHAR* ptr, size_t size ) const
 
 	// 未定義コマンド(または現在のプロセスではロードされていないプラグインなど)
 	if( ( pszStr = LS( funccode ) )[0] != L'\0' ){
-		wcsncpy( ptr, pszStr, bufsize );
-		ptr[bufsize-1] = L'\0';
+		auto_strcpy_s(ptr, bufsize, pszStr);
 		return false;
 	}
 
 	// なにかコピーしないとループ処理などで一つ前の名前になることがあるので(-- 不明 --)をコピーしておく
 	if( ( pszStr = LS( F_DISABLE ) )[0] != L'\0' ){
-		wcsncpy( ptr, pszStr, bufsize );
-		ptr[bufsize-1] = L'\0';
+		auto_strcpy_s(ptr, bufsize, pszStr);
 		return false;
 	}
 	// リソース全死亡ガード
-	wcsncpy( ptr, L"unknown", bufsize );
-	ptr[bufsize-1] = L'\0';
+	auto_strcpy_s(ptr, bufsize, L"unknown");
 
 	return false;
 }
@@ -165,7 +172,7 @@ bool CFuncLookup::Funccode2Name( int funccode, WCHAR* ptr, size_t size ) const
 	
 	@return NULL 分類名称．取得に失敗したらNULL．
 */
-const WCHAR* CFuncLookup::Category2Name( int category ) const
+const WCHAR* CFuncLookup::Category2Name( int category )
 {
 	if( category < 0 )
 		return nullptr;
@@ -185,52 +192,26 @@ const WCHAR* CFuncLookup::Category2Name( int category ) const
 	return nullptr;
 }
 
-/*!	@brief ComboBoxに利用可能な機能分類一覧を登録する
-
-	@param hComboBox [in(out)] データを設定するコンボボックス
-*/
-void CFuncLookup::SetCategory2Combo( HWND hComboBox ) const
+void CFuncLookup::SetCategory2Combo(cxx::WindowMessage::Handle combo)
 {
-	int i;
-
-	//	コンボボックスを初期化する
-	ApiWrap::Combo_ResetContent( hComboBox );
-
-	//	固定機能リスト
-	for( i = 0; i < nsFuncCode::nFuncKindNum; ++i ){
-		ApiWrap::Combo_AddString( hComboBox, LS( nsFuncCode::ppszFuncKind[i] ) );
+	if (!combo) return;
+	ApiWrap::Combo_ResetContent(combo);
+	for (int category = 0; category < GetCategoryCount(); ++category) {
+		ApiWrap::Combo_AddString(combo, Category2Name(category));
 	}
-
-	//	ユーザーマクロ
-	ApiWrap::Combo_AddString( hComboBox, LS( STR_ERR_DLGFUNCLKUP01 ) );
-	//	カスタムメニュー
-	ApiWrap::	Combo_AddString( hComboBox, LS( STR_ERR_DLGFUNCLKUP02 ) );
-	//	プラグイン
-	ApiWrap::Combo_AddString( hComboBox, LS( STR_ERR_DLGFUNCLKUP19 ) );
 }
 
-/*!	@brief 指定された分類に属する機能リストをListBoxに登録する．
-	
-	@param hListBox [in(out)] 値を設定するリストボックス
-	@param category [in] 機能分類番号
-
-	@date 2007.11.02 ryoji 未定義コマンドは除外．処理も簡素化．
-*/
-void CFuncLookup::SetListItem( HWND hListBox, int category ) const
+void CFuncLookup::SetListItem(cxx::WindowMessage::Handle list, int category) const
 {
-	WCHAR pszLabel[256];
-	int n;
-	int i;
-
-	//	リストを初期化する
-	ApiWrap::List_ResetContent( hListBox );
-
-	n = GetItemCount( category );
-	for( i = 0; i < n; i++ ){
-		if( Pos2FuncCode( category, i ) == F_DISABLE )
-			continue;
-		Pos2FuncName( category, i, pszLabel, int(std::size(pszLabel)) );
-		ApiWrap::List_AddString( hListBox, pszLabel );
+	if (!list) return;
+	ApiWrap::List_ResetContent(list);
+	const int count = GetItemCount(category);
+	for (int position = 0; position < count; ++position) {
+		const auto code = Pos2FuncCode(category, position);
+		if (code == F_DISABLE) continue;
+		WCHAR label[256]{};
+		Funccode2Name(code, label, std::size(label));
+		ApiWrap::List_AddString(list, label);
 	}
 }
 
@@ -239,7 +220,7 @@ void CFuncLookup::SetListItem( HWND hListBox, int category ) const
 	
 	@param category [in] 機能分類番号
 */
-int CFuncLookup::GetItemCount(int category) const
+int CFuncLookup::GetItemCount(int category)
 {
 	if( category < 0 )
 		return 0;
@@ -270,15 +251,17 @@ int CFuncLookup::GetItemCount(int category) const
 */
 const WCHAR* CFuncLookup::Custmenu2Name( int index, LPWSTR buf, size_t size ) const
 {
-	const auto bufSize = int(size);
 
 	if( index < 0 || CUSTMENU_INDEX_FOR_TABWND < index )
 		return nullptr;
 
 	// 共通設定で名称を設定していればそれを返す
-	if ( m_pCommon->m_sCustomMenu.m_szCustMenuNameArr[ index ][0] != '\0' ) {
-		::wcsncpy_s(buf, size, m_pCommon->m_sCustomMenu.m_szCustMenuNameArr[ index ], _TRUNCATE);
-		return m_pCommon->m_sCustomMenu.m_szCustMenuNameArr[ index ];
+	if (m_settings) {
+		const auto& name = m_settings->get().m_sCustomMenu.m_szCustMenuNameArr[index];
+		if (*name) {
+			::wcsncpy_s(buf, size, name, _TRUNCATE);
+			return name;
+		}
 	}
 
 	// 共通設定で未設定の場合、リソースのデフォルト名を返す

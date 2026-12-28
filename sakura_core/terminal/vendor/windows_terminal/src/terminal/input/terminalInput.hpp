@@ -70,16 +70,12 @@ namespace Microsoft::Console::VirtualTerminal
         void UseAlternateScreenBuffer() noexcept;
         void UseMainScreenBuffer() noexcept;
         void SetInputMode(Mode mode, bool enabled) noexcept;
-        bool GetInputMode(Mode mode) const noexcept;
         void ResetInputModes() noexcept;
         void ForceDisableWin32InputMode(bool win32InputMode) noexcept;
         void ForceDisableKittyKeyboardProtocol(bool disable) noexcept;
 
         // Kitty keyboard protocol methods
         void SetKittyKeyboardProtocol(uint8_t flags, KittyKeyboardProtocolMode mode) noexcept;
-        uint8_t GetKittyFlags() const noexcept;
-        void PushKittyFlags(uint8_t flags);
-        void PopKittyFlags(size_t count);
         void ResetKittyKeyboardProtocols() noexcept;
 
 #pragma region MouseInput
@@ -92,14 +88,13 @@ namespace Microsoft::Console::VirtualTerminal
     private:
         struct CodepointBuffer
         {
-#pragma warning(suppress : 26495) // Variable '...' is uninitialized. Always initialize a member variable (type.6).
             explicit CodepointBuffer() noexcept = default;
             explicit CodepointBuffer(uint32_t cp) noexcept;
 
             void convertLowercase() noexcept;
             uint32_t asSingleCodepoint() const noexcept;
 
-            wchar_t buf[4];
+            wchar_t buf[4]{};
             int len = 0;
         };
 
@@ -122,7 +117,6 @@ namespace Microsoft::Console::VirtualTerminal
 
         struct KeyboardHelper
         {
-#pragma warning(suppress : 26495) // Variable '...' is uninitialized. Always initialize a member variable (type.6).
             explicit KeyboardHelper() noexcept = default;
 
             uint32_t getUnmodifiedKeyboardKey(const SanitizedKeyEvent& key) noexcept; // Without Ctrl/Alt
@@ -132,14 +126,9 @@ namespace Microsoft::Console::VirtualTerminal
 
         private:
             uint32_t getKeyboardKey(UINT vkey, DWORD controlKeyState, HKL hkl) noexcept;
-            void init() noexcept;
-            void initSlow() noexcept;
-
-            bool _initialized = false;
-
-            // Intentionally uninitialized until first use.
-            HKL _keyboardLayout;
-            uint8_t _keyboardState[256];
+            HKL _keyboardLayout{};
+            // Only keys requiring translation need the 256-byte state.
+            std::optional<std::array<uint8_t, 256>> _keyboardState;
         };
 
         struct EncodingHelper
@@ -188,11 +177,8 @@ namespace Microsoft::Console::VirtualTerminal
         bool _inAlternateBuffer{ false };
 
         // Kitty keyboard protocol state
-        static constexpr size_t KittyStackMaxSize = 8;
         bool _forceDisableKittyKeyboardProtocol = false;
-        uint8_t _kittyFlags = 0;
-        std::vector<uint8_t> _kittyMainStack;
-        std::vector<uint8_t> _kittyAltStack;
+        uint8_t _kittyFlags = KittyKeyboardProtocolFlags::None;
 
         std::wstring_view _csi;
         std::wstring_view _ss3;

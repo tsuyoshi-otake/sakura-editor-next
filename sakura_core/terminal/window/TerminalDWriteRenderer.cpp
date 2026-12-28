@@ -5,13 +5,14 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/TerminalDWriteRenderer.h"
+#include "terminal/presentation/TerminalDWriteRenderer.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <new>
+#include <numeric>
 
 #include <d2d1helper.h>
 
@@ -176,31 +177,39 @@ private:
 
 } // namespace
 
-void TerminalDWriteRenderer::ResetCacheEntry(CacheEntry& entry) noexcept
+void TerminalDWriteRenderer::CacheEntry::Reset() noexcept
 {
-	entry.text.clear();
-	entry.glyphIndices.clear();
-	entry.advances.clear();
-	entry.offsets.clear();
-	entry.runs.clear();
-	entry.style = {};
-	entry.generation = 0;
-	entry.hash = 0;
-	entry.lastUse = 0;
-	entry.byteSize = 0;
+	text.clear();
+	glyphIndices.clear();
+	advances.clear();
+	offsets.clear();
+	runs.clear();
+	style = {};
+	generation = 0;
+	hash = 0;
+	lastUse = 0;
+	byteSize = 0;
 }
 
-std::size_t TerminalDWriteRenderer::CacheEntryBytes(const CacheEntry& entry) noexcept
+std::size_t TerminalDWriteRenderer::CacheEntry::StorageBytes() const noexcept
 {
-	return sizeof(entry) + entry.text.capacity() * sizeof(wchar_t) +
-		entry.glyphIndices.capacity() * sizeof(std::uint16_t) + entry.advances.capacity() * sizeof(FLOAT) +
-		entry.offsets.capacity() * sizeof(DWRITE_GLYPH_OFFSET) + entry.runs.capacity() * sizeof(CachedGlyphRun);
+	return sizeof(*this) + text.capacity() * sizeof(wchar_t) +
+		glyphIndices.capacity() * sizeof(std::uint16_t) + advances.capacity() * sizeof(FLOAT) +
+		offsets.capacity() * sizeof(DWRITE_GLYPH_OFFSET) + runs.capacity() * sizeof(CachedGlyphRun);
+}
+
+bool TerminalDWriteRenderer::CacheEntry::Matches(std::wstring_view requestedText,
+	const TerminalRenderStyle& requestedStyle, std::uint64_t requestedHash,
+	std::uint64_t requestedGeneration) const noexcept
+{
+	return hash == requestedHash && generation == requestedGeneration
+		&& style == requestedStyle && text == requestedText;
 }
 
 float TerminalDWriteRenderer::BaselineFor(const CachedGlyphRun& run, const RECT& rect) noexcept
 {
 	DWRITE_FONT_METRICS metrics{};
-	run.fontFace->GetMetrics(&metrics);
+	run.Face()->GetMetrics(&metrics);
 	const float height = static_cast<float>(std::max<LONG>(1, rect.bottom - rect.top));
 	if( metrics.designUnitsPerEm == 0 ) return static_cast<float>(rect.top) + height * 0.8f;
 	const float scale = run.fontEmSize / static_cast<float>(metrics.designUnitsPerEm);
@@ -302,11 +311,6 @@ const TerminalDWriteRendererCounters& TerminalDWriteRenderer::Counters() const n
 	return m_counters;
 }
 
-TerminalDWriteCacheInformation TerminalDWriteRenderer::CacheInformation() const noexcept
-{
-	return m_counters.cache;
-}
-
 std::uint16_t TerminalDWriteRenderer::CachedFirstGlyphIndex(std::wstring_view text,
 	const TerminalRenderStyle& style) const noexcept
 {
@@ -315,7 +319,7 @@ std::uint16_t TerminalDWriteRenderer::CachedFirstGlyphIndex(std::wstring_view te
 	for( auto index = range.first; index != range.second; ++index ) {
 		if( index->second >= m_cache.size() ) continue;
 		const auto& entry = m_cache[index->second];
-		if( entry.hash == hash && entry.generation == m_generation && entry.style == style && entry.text == text &&
+		if( entry.Matches(text, style, hash, m_generation) &&
 			!entry.glyphIndices.empty() ) return entry.glyphIndices.front();
 	}
 	return 0;
@@ -475,7 +479,7 @@ TerminalDWriteRenderer::CacheEntry* TerminalDWriteRenderer::FindCache(std::wstri
 	for( auto index = range.first; index != range.second; ++index ) {
 		if( index->second >= m_cache.size() ) continue;
 		auto& entry = m_cache[index->second];
-		if( entry.hash == hash && entry.generation == m_generation && entry.style == style && entry.text == text ) {
+		if( entry.Matches(text, style, hash, m_generation) ) {
 			entry.lastUse = ++m_cacheClock;
 			++m_counters.cache.hits;
 			return &entry;
@@ -490,7 +494,7 @@ bool TerminalDWriteRenderer::ShapeCluster(std::wstring_view text, const Terminal
 	if( text.empty() || text.size() > TerminalCell::kMaxCodeUnits || !m_textAnalyzer || !m_fontFallback ||
 		!m_fontCollection ) return false;
 	try {
-		ResetCacheEntry(entry);
+		entry.Reset();
 		entry.text.assign(text);
 		entry.style = style;
 		entry.generation = m_generation;
@@ -504,12 +508,12 @@ bool TerminalDWriteRenderer::ShapeCluster(std::wstring_view text, const Terminal
 		TextAnalysisSink analysis(static_cast<UINT32>(text.size()));
 		++m_counters.scriptAnalysisCalls;
 		if( FAILED(m_textAnalyzer->AnalyzeScript(&source, 0, static_cast<UINT32>(text.size()), &analysis)) ) {
-			ResetCacheEntry(entry);
+			entry.Reset();
 			return false;
 		}
 		++m_counters.bidiAnalysisCalls;
 		if( FAILED(m_textAnalyzer->AnalyzeBidi(&source, 0, static_cast<UINT32>(text.size()), &analysis)) ) {
-			ResetCacheEntry(entry);
+			entry.Reset();
 			return false;
 		}
 
@@ -528,12 +532,12 @@ bool TerminalDWriteRenderer::ShapeCluster(std::wstring_view text, const Terminal
 				m_fontCollection.Get(), m_primaryFamily.c_str(), effectiveWeight,
 				DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, &mappedLength,
 				mappedFont.GetAddressOf(), &scale)) || mappedLength == 0 || !mappedFont ) {
-				ResetCacheEntry(entry);
+				entry.Reset();
 				return false;
 			}
 			Microsoft::WRL::ComPtr<IDWriteFontFace> fontFace;
 			if( FAILED(mappedFont->CreateFontFace(fontFace.GetAddressOf())) || !fontFace ) {
-				ResetCacheEntry(entry);
+				entry.Reset();
 				return false;
 			}
 			UINT32 mappedEnd = std::min(totalLength, position + mappedLength);
@@ -559,7 +563,7 @@ bool TerminalDWriteRenderer::ShapeCluster(std::wstring_view text, const Terminal
 					static_cast<UINT32>(glyphCapacity), m_clusterMap.data(), m_textProperties.data(),
 					m_glyphIndices.data(), m_glyphProperties.data(), &actualGlyphCount)) || actualGlyphCount == 0 ||
 					actualGlyphCount > glyphCapacity ) {
-					ResetCacheEntry(entry);
+					entry.Reset();
 					return false;
 				}
 				++m_counters.placementCalls;
@@ -568,7 +572,7 @@ bool TerminalDWriteRenderer::ShapeCluster(std::wstring_view text, const Terminal
 					m_textProperties.data(), length, m_glyphIndices.data(), m_glyphProperties.data(), actualGlyphCount,
 					fontFace.Get(), fontEmSize, FALSE, (bidiLevel & 1U) != 0, &script, m_locale.c_str(), nullptr, nullptr, 0,
 					m_glyphAdvances.data(), m_glyphOffsets.data())) ) {
-					ResetCacheEntry(entry);
+					entry.Reset();
 					return false;
 				}
 				const auto glyphOffset = entry.glyphIndices.size();
@@ -578,17 +582,14 @@ bool TerminalDWriteRenderer::ShapeCluster(std::wstring_view text, const Terminal
 					m_glyphAdvances.begin() + actualGlyphCount);
 				entry.offsets.insert(entry.offsets.end(), m_glyphOffsets.begin(),
 					m_glyphOffsets.begin() + actualGlyphCount);
-				// A single MapCharacters range may contain several script/bidi runs.
-				// Each cached run owns a ComPtr reference to the mapped face; moving it
-				// here would leave later iterations of this inner loop with no face.
-				entry.runs.push_back({ fontFace, glyphOffset, actualGlyphCount, fontEmSize, bidiLevel });
+				entry.runs.emplace_back(fontFace, glyphOffset, actualGlyphCount, fontEmSize, bidiLevel);
 				position += length;
 			}
 		}
-		entry.byteSize = CacheEntryBytes(entry);
+		entry.byteSize = entry.StorageBytes();
 		return !entry.glyphIndices.empty();
 	} catch( const std::bad_alloc& ) {
-		ResetCacheEntry(entry);
+		entry.Reset();
 		return false;
 	}
 }
@@ -618,15 +619,15 @@ bool TerminalDWriteRenderer::DrawCachedCluster(const TerminalShapedClusterComman
 	const CacheEntry& entry) noexcept
 {
 	if( !CreateBrush(command.style.foreground) || entry.glyphIndices.empty() ) return false;
-	float naturalAdvance{};
-	for( const auto advance : entry.advances ) naturalAdvance += std::max(0.0f, advance);
+	const auto naturalAdvance = std::accumulate(entry.advances.begin(), entry.advances.end(), 0.0f,
+		[](float total, float advance) { return total + std::max(0.0f, advance); });
 	const float targetAdvance = static_cast<float>(std::max<LONG>(1, command.rect.right - command.rect.left));
 	const float normalization = naturalAdvance > 0.0f ? targetAdvance / naturalAdvance : 0.0f;
 	std::size_t completedGlyphs{};
 	const auto totalGlyphs = entry.glyphIndices.size();
 	float cursor = static_cast<float>(command.rect.left);
 	for( const auto& run : entry.runs ) {
-		if( !run.fontFace || run.glyphCount == 0 || run.glyphOffset + run.glyphCount > entry.glyphIndices.size() ) return false;
+		if( !run.Face() || run.glyphCount == 0 || run.glyphOffset + run.glyphCount > entry.glyphIndices.size() ) return false;
 		m_drawAdvances.resize(run.glyphCount);
 		m_drawOffsets.resize(run.glyphCount);
 		float runAdvance{};
@@ -642,7 +643,7 @@ bool TerminalDWriteRenderer::DrawCachedCluster(const TerminalShapedClusterComman
 			runAdvance += advance;
 		}
 		DWRITE_GLYPH_RUN glyphRun{};
-		glyphRun.fontFace = run.fontFace.Get();
+		glyphRun.fontFace = run.Face();
 		glyphRun.fontEmSize = run.fontEmSize;
 		glyphRun.glyphCount = static_cast<UINT32>(run.glyphCount);
 		glyphRun.glyphIndices = entry.glyphIndices.data() + run.glyphOffset;
@@ -719,7 +720,7 @@ void TerminalDWriteRenderer::ClearCache() noexcept
 	m_cache.clear();
 	m_cacheIndex.clear();
 	m_cacheBytes = 0;
-	ResetCacheEntry(m_transientEntry);
+	m_transientEntry.Reset();
 	UpdateCacheCounters();
 }
 

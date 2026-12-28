@@ -8,6 +8,9 @@
 
 #include "terminal/runtime/TerminalRuntimeTypes.h"
 
+#include <exception>
+#include <type_traits>
+
 namespace terminal {
 
 //! HWND-free authority boundary for interactive and task terminal instances.
@@ -67,10 +70,37 @@ public:
 	//! runtime executor. A renderer is not required for this operation.
 	virtual TerminalInstanceDrainResult DrainOutput(TerminalInstanceId) = 0;
 
-	virtual TerminalSubscription Subscribe(TerminalRuntimeEventCallback) = 0;
+	//! A registration never owns its receiver. Pin it only for admitted calls.
+	//! The empty token means registration failed and no notification can arrive.
+	//! Reset is nonblocking, including inside a handler. Calls already admitted
+	//! can finish, even when that handler resets its own token.
+	template<class Receiver>
+	[[nodiscard]] TerminalSubscription ObserveEvents(const std::shared_ptr<Receiver>& receiver,
+		std::type_identity_t<void (Receiver::*)(const TerminalInstanceEvent&)> handler) noexcept
+	{
+		if (!receiver || !handler) return {};
+		try {
+			auto listener = std::make_shared<TerminalSubscription::Listener>(
+				[weak = std::weak_ptr<Receiver>(receiver), handler](const TerminalInstanceEvent& event) {
+					if (const auto owner = weak.lock()) ((*owner).*handler)(event);
+				});
+			if (!RegisterListener(listener)) return {};
+			return TerminalSubscription(std::move(listener));
+		} catch (const std::exception&) {
+			return {};
+		}
+	}
 	virtual void BeginClose() noexcept = 0;
 	virtual TerminalRuntimeCloseResult WaitForClose(
 		std::chrono::steady_clock::time_point absoluteDeadline) noexcept = 0;
+
+protected:
+	using EventRoute = std::weak_ptr<const TerminalSubscription::Listener>;
+
+private:
+	//! Only publish the weak route after admission. Registration itself does
+	//! not invoke user code or replay prior events.
+	virtual bool RegisterListener(EventRoute) = 0;
 };
 
 } // namespace terminal

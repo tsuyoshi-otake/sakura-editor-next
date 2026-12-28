@@ -6,10 +6,19 @@
 */
 #pragma once
 
+#include <memory>
 #include "workbench/output/OutputProviderTypes.h"
 #include "workbench/output/OutputServiceTypes.h"
 
 namespace workbench::output {
+
+//! A connection can outlive its provider. Destroying it cancels future
+//! deliveries without waiting for a callback that has already been acquired.
+class IOutputSubscription {
+public:
+	virtual ~IOutputSubscription() = default;
+};
+using OutputSubscription = std::unique_ptr<IOutputSubscription>;
 
 /*!
 	@brief Provider-neutral authority boundary for Output and structured Log channels.
@@ -19,7 +28,7 @@ namespace workbench::output {
 	authority consumers use only the mutation, snapshot, and advisory notification
 	contract below. Implementations are thread-safe, return snapshots by value,
 	and deliver advisory listeners outside their model lock while containing
-	listener exceptions. `Unsubscribe` is non-draining; an external `Stop` is the
+	listener exceptions. Disconnecting is non-draining; an external `Stop` is the
 	callback lifetime fence, while callback-originated `Stop` reports deferred
 	drain. A listener may reenter this interface but must not destroy the provider
 	from inside its callback.
@@ -45,8 +54,8 @@ public:
 	[[nodiscard]] virtual OutputProviderHealthSnapshot Health() const noexcept = 0;
 
 	[[nodiscard]] virtual OutputServiceSnapshot Snapshot() const = 0;
-	[[nodiscard]] virtual std::optional<OutputServiceSubscriptionId> Subscribe(OutputServiceListener listener) = 0;
-	virtual void Unsubscribe(OutputServiceSubscriptionId subscriptionId) noexcept = 0;
+	//! Returns an owning connection, or null on refusal. Keep it while listening.
+	[[nodiscard]] virtual OutputSubscription Observe(OutputServiceListener listener) = 0;
 };
 
 } // namespace workbench::output

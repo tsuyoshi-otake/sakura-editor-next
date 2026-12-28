@@ -13,6 +13,11 @@
 #define SAKURA_CRECYCLEDBUFFER_874E819F_4E31_4431_B5A6_F4BA89FB963E_H_
 #pragma once
 
+#include <array>
+#include <limits>
+#include <memory>
+#include <new>
+
 class CRecycledBuffer{
 //コンフィグ
 private:
@@ -21,10 +26,7 @@ private:
 
 //コンストラクタ・デストラクタ
 public:
-	CRecycledBuffer()
-	{
-		m_current=0;
-	}
+	CRecycledBuffer() = default;
 
 //インターフェース
 public:
@@ -34,22 +36,22 @@ public:
 		size_t* nCount //!< [out] 領域の要素数を受け取る。T単位。
 	)
 	{
-		if(nCount)*nCount=BLOCK_SIZE/sizeof(T);
+		if (nCount) *nCount = GetMaxCount<T>();
 		m_current = (m_current+1) % CHAIN_COUNT;
 		return reinterpret_cast<T*>(m_buf[m_current]);
 	}
 
 	//!領域の要素数を取得。T単位
 	template <class T>
-	size_t GetMaxCount() const
+	static constexpr size_t GetMaxCount() noexcept
 	{
 		return BLOCK_SIZE/sizeof(T);
 	}
 
 //メンバ変数
 private:
-	BYTE m_buf[CHAIN_COUNT][BLOCK_SIZE];
-	int  m_current;
+	BYTE m_buf[CHAIN_COUNT][BLOCK_SIZE]{};
+	int  m_current = 0;
 };
 
 class CRecycledBufferDynamic{
@@ -59,23 +61,11 @@ class CRecycledBufferDynamic{
 
 //コンストラクタ・デストラクタ
 public:
-	CRecycledBufferDynamic()
-	{
-		m_current=0;
-		for(int i=0;i<int(std::size(m_buf));i++){
-			m_buf[i]=nullptr;
-		}
-	}
+	CRecycledBufferDynamic() = default;
 	CRecycledBufferDynamic(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CRecycledBufferDynamic(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	~CRecycledBufferDynamic()
-	{
-		for(int i=0;i<int(std::size(m_buf));i++){
-			if(m_buf[i])delete[] m_buf[i];
-		}
-	}
 
 //インターフェース
 public:
@@ -85,18 +75,19 @@ public:
 		size_t nCount //!< [in] 確保する要素数。T単位。
 	)
 	{
-		m_current = (m_current+1) % CHAIN_COUNT;
+		if (nCount > (std::numeric_limits<size_t>::max)() / sizeof(T)) {
+			throw std::bad_array_new_length{};
+		}
 
-		//メモリ確保
-		if(m_buf[m_current])delete[] m_buf[m_current];
-		m_buf[m_current]=new BYTE[nCount*sizeof(T)];
-
-		return reinterpret_cast<T*>(m_buf[m_current]);
+		// 確保に成功した場合だけ次のブロックを置き換える。
+		auto buffer = std::make_unique_for_overwrite<BYTE[]>(nCount * sizeof(T));
+		m_current = (m_current + 1) % CHAIN_COUNT;
+		m_buf[m_current] = std::move(buffer);
+		return reinterpret_cast<T*>(m_buf[m_current].get());
 	}
 
-//メンバ変数
 private:
-	BYTE* m_buf[CHAIN_COUNT];
-	int   m_current;
+	std::array<std::unique_ptr<BYTE[]>, CHAIN_COUNT> m_buf;
+	size_t m_current = 0;
 };
 #endif /* SAKURA_CRECYCLEDBUFFER_874E819F_4E31_4431_B5A6_F4BA89FB963E_H_ */

@@ -52,19 +52,6 @@ static const DWORD p_helpids[] = {	//11000
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropToolbar::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropToolbar::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 //	From Here Apr. 13, 2002 genta
 /*!
@@ -82,7 +69,7 @@ INT_PTR CALLBACK CPropToolbar::DlgProc_page(
 	@date 2002.04.13 genta 
 */
 int Listbox_INSERTDATA(
-	HWND hWnd,              //!< handle to destination window 
+	cxx::WindowMessage::Handle hWnd,              //!< handle to destination window
 	int index,          //!< item index
 	int value
 )
@@ -115,8 +102,8 @@ int Listbox_INSERTDATA(
 	@date 2002.04.13 genta 
 */
 int Listbox_ADDDATA(
-	HWND hWnd,              //!< handle to destination window 
-	LPARAM lParam
+	cxx::WindowMessage::Handle hWnd,              //!< handle to destination window
+	cxx::WindowMessage::Long lParam
 )
 {
 	auto value = int(lParam);
@@ -135,9 +122,9 @@ int Listbox_ADDDATA(
 
 
 static void SetDlgItemsEnableState(
-	HWND	hwndDlg,
-	HWND	hwndResList,
-	HWND	hwndFuncList
+	cxx::WindowMessage::Handle	hwndDlg,
+	cxx::WindowMessage::Handle	hwndResList,
+	cxx::WindowMessage::Handle	hwndFuncList
 )
 {
 	int nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
@@ -173,38 +160,21 @@ static void SetDlgItemsEnableState(
 }
 
 /* Toolbar メッセージ処理 */
-INT_PTR CPropToolbar::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+INT_PTR CPropToolbar::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD				wNotifyCode;
 	WORD				wID;
-	HWND				hwndCtl;
-	NMHDR*				pNMHDR;
+	cxx::WindowMessage::Handle				hwndCtl;
+	const auto* pNMHDR = event.Notification();
 	int					idCtrl;
-	static HWND			hwndCombo;
-	static HWND			hwndFuncList;
-	static HWND			hwndResList;
+	const auto hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_FUNCKIND);
+	const auto hwndFuncList = ::GetDlgItem(hwndDlg, IDC_LIST_FUNC);
+	const auto hwndResList = ::GetDlgItem(hwndDlg, IDC_LIST_RES);
 	LPDRAWITEMSTRUCT	pDis;
-	int					nIndex1;
-	int					nIndex2;
-//	int					nIndex3;
-	int					nNum;
-	int					i;
-	int					j;
-	static int			nListItemHeight;
-	LRESULT				lResult;
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
-		/* コントロールのハンドルを取得 */
-		hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FUNCKIND );
-		hwndFuncList = ::GetDlgItem( hwndDlg, IDC_LIST_FUNC );
-		hwndResList = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
-
 		{
 			// pixel数をベタ書きするとHighDPI環境でずれるのでシステム値を取得して使う
 			const int cyEdge = ::GetSystemMetrics(SM_CYEDGE);
@@ -212,19 +182,17 @@ INT_PTR CPropToolbar::DispatchEvent(
 			// 2014.11.25 フォントの高さが正しくなかったバグを修正
 			CTextWidthCalc calc(hwndResList);
 			int nFontHeight = calc.GetTextHeight();
-			nListItemHeight = std::max(nFontHeight, GetSystemMetrics(SM_CYSMICON)) + cyEdge;
+			m_listItemHeight = std::max(nFontHeight, GetSystemMetrics(SM_CYSMICON)) + cyEdge;
 		}
 		/* ダイアログデータの設定 Toolbar */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 //	From Here Oct.14, 2000 JEPRO added	(Ref. CPropComCustmenu.cpp 内のWM_INITDIALOGを参考にした)
 		/* キー選択時の処理 */
-		::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), (LPARAM)hwndCombo );
+		::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndCombo) );
 //	To Here Oct. 14, 2000
 
-		::SetTimer( hwndDlg, 1, 300, nullptr );
+		StartPageRefresh(hwndDlg, m_toolbarRefresh);
 		SetDlgItemsEnableState( hwndDlg, hwndResList, hwndFuncList );
 
 		return TRUE;
@@ -244,7 +212,6 @@ INT_PTR CPropToolbar::DispatchEvent(
 
 	case WM_NOTIFY:
 		idCtrl = (int)wParam;
-		pNMHDR = (NMHDR*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:
 			OnHelp( hwndDlg, IDD_PROP_TOOLBAR );
@@ -256,7 +223,7 @@ INT_PTR CPropToolbar::DispatchEvent(
 			return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPCOM_PAGENUM_TOOLBAR;
+			ActivatePage(ID_PROPCOM_PAGENUM_TOOLBAR);
 			return TRUE;
 		default:
 			break;
@@ -266,7 +233,7 @@ INT_PTR CPropToolbar::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode = HIWORD( wParam );	/* 通知コード */
 		wID = LOWORD( wParam );			/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl = (HWND) lParam;		/* コントロールのハンドル */
+		hwndCtl = cxx::WindowMessage::Sender(lParam);		/* コントロールのハンドル */
 
 		if( hwndResList == hwndCtl ){
 			switch( wNotifyCode ){
@@ -278,30 +245,31 @@ INT_PTR CPropToolbar::DispatchEvent(
 		}else
 		if( hwndCombo == hwndCtl ){
 			switch( wNotifyCode ){
-			case CBN_SELCHANGE:
-				nIndex2 = ApiWrap::Combo_GetCurSel( hwndCombo );
+			case CBN_SELCHANGE: {
+				const int category = ApiWrap::Combo_GetCurSel(hwndCombo);
 
 				::SendMessage( hwndFuncList, WM_SETREDRAW, FALSE, 0 );
 				ApiWrap::List_ResetContent( hwndFuncList );
 
 				/* 機能一覧に文字列をセット (リストボックス) */
 				//	From Here Oct. 15, 2001 genta Lookupを使うように変更
-				nNum = m_cLookup.GetItemCount( nIndex2 );
-				for( i = 0; i < nNum; ++i ){
-					nIndex1 = m_cLookup.Pos2FuncCode( nIndex2, i );
-					int nbarNo = m_pcMenuDrawer->FindToolbarNoFromCommandId( nIndex1 );
+				const int count = Lookup().GetItemCount(category);
+				for (int i = 0; i < count; ++i) {
+					const int command = Lookup().Pos2FuncCode(category, i);
+					const int nbarNo = m_sheet.m_pcMenuDrawer->FindToolbarNoFromCommandId(command);
 
 					if( nbarNo >= 0 ){
 						/* ツールバーボタンの情報をセット (リストボックス) */
-						lResult = ::Listbox_ADDDATA( hwndFuncList, (LPARAM)nbarNo );
+						const int lResult = ::Listbox_ADDDATA( hwndFuncList, cxx::WindowMessage::ToLong(nbarNo) );
 						if( lResult == LB_ERR || lResult == LB_ERRSPACE ){
 							break;
 						}
-						lResult = ApiWrap::List_SetItemHeight( hwndFuncList, lResult, nListItemHeight );
+						ApiWrap::List_SetItemHeight( hwndFuncList, lResult, m_listItemHeight );
 					}
 				}
 				::SendMessage( hwndFuncList, WM_SETREDRAW, TRUE, 0 );
 				return TRUE;
+			}
 			default:
 				break;
 			}
@@ -311,143 +279,58 @@ INT_PTR CPropToolbar::DispatchEvent(
 			case BN_CLICKED:
 				switch( wID ){
 				case IDC_BUTTON_INSERTSEPARATOR:
-					nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
-					if( LB_ERR == nIndex1 ){
-//						break;
-						nIndex1 = 0;
-					}
-					//	From Here Apr. 13, 2002 genta
-					nIndex1 = ::Listbox_INSERTDATA( hwndResList, nIndex1, 0 );
-					if( nIndex1 == LB_ERR || nIndex1 == LB_ERRSPACE ){
-						break;
-					}
-					//	To Here Apr. 13, 2002 genta
-					ApiWrap::List_SetCurSel( hwndResList, nIndex1 );
+				case IDC_BUTTON_INSERTWRAP: {
+					// 2005/8/9 aroka 折返ボタンが押されたら、右のリストに「ツールバー折返」を追加する。
+					// 2010.06.25 Moca 折り返しは末尾の位置に依存しない固定の番号を使う。
+					const int selection = ApiWrap::List_GetCurSel(hwndResList);
+					const int value = wID == IDC_BUTTON_INSERTWRAP ? CMenuDrawer::TOOLBAR_BUTTON_F_TOOLBARWRAP : 0;
+					const int inserted = ::Listbox_INSERTDATA(hwndResList, selection == LB_ERR ? 0 : selection, value);
+					if (inserted >= 0) ApiWrap::List_SetCurSel(hwndResList, inserted);
 					break;
-
-// 2005/8/9 aroka 折返ボタンが押されたら、右のリストに「ツールバー折返」を追加する。
-				case IDC_BUTTON_INSERTWRAP:
-					nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
-					if( LB_ERR == nIndex1 ){
-//						break;
-						nIndex1 = 0;
-					}
-					//	From Here Apr. 13, 2002 genta
-					//	2010.06.25 Moca 折り返しのツールバーのボタン番号定数名を変更。最後ではなく固定値にする
-					nIndex1 = ::Listbox_INSERTDATA( hwndResList, nIndex1, CMenuDrawer::TOOLBAR_BUTTON_F_TOOLBARWRAP );
-					if( nIndex1 == LB_ERR || nIndex1 == LB_ERRSPACE ){
-						break;
-					}
-					//	To Here Apr. 13, 2002 genta
-					ApiWrap::List_SetCurSel( hwndResList, nIndex1 );
+				}
+				case IDC_BUTTON_DELETE: {
+					const int selection = ApiWrap::List_GetCurSel(hwndResList);
+					if (selection == LB_ERR) break;
+					const int remaining = ApiWrap::List_DeleteString(hwndResList, selection);
+					if (remaining == LB_ERR) break;
+					ApiWrap::List_SetCurSel(hwndResList, remaining == 0 ? 0 : std::min(selection, remaining - 1));
 					break;
-
-				case IDC_BUTTON_DELETE:
-					nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
-					if( LB_ERR == nIndex1 ){
-						break;
-					}
-					i = ApiWrap::List_DeleteString( hwndResList, nIndex1 );
-					if( i == LB_ERR ){
-						break;
-					}
-					if( nIndex1 >= i ){
-						if( i == 0 ){
-							i = ApiWrap::List_SetCurSel( hwndResList, 0 );
-						}else{
-							i = ApiWrap::List_SetCurSel( hwndResList, i - 1 );
-						}
-					}else{
-						i = ApiWrap::List_SetCurSel( hwndResList, nIndex1 );
-					}
-					break;
-
+				}
 				case IDC_BUTTON_INSERT:
-					nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
-					if( LB_ERR == nIndex1 ){
-//						break;
-						nIndex1 = 0;
-					}
-					nIndex2 = ApiWrap::List_GetCurSel( hwndFuncList );
-					if( LB_ERR == nIndex2 ){
+				case IDC_BUTTON_ADD: {
+					const bool append = wID == IDC_BUTTON_ADD;
+					const int selection = append ? ApiWrap::List_GetCount(hwndResList) : ApiWrap::List_GetCurSel(hwndResList);
+					const int from = ApiWrap::List_GetCurSel(hwndFuncList);
+					if (from == LB_ERR) break;
+					const int button = static_cast<int>(ApiWrap::List_GetItemData(hwndFuncList, from));
+					// Apr. 13, 2002 genta 値が 0 でも登録できるリスト操作を使う。
+					const int where = !append && selection == LB_ERR ? 0 : selection;
+					const int inserted = ::Listbox_INSERTDATA(hwndResList, where, button);
+					if (inserted < 0) {
+						if (append) TopErrorMessage(nullptr, LS(STR_PROPCOMTOOL_ERR05), inserted);
 						break;
 					}
-					i = (int)ApiWrap::List_GetItemData( hwndFuncList, nIndex2 );
-					//	From Here Apr. 13, 2002 genta
-					nIndex1 = ::Listbox_INSERTDATA( hwndResList, nIndex1, i );
-					if( nIndex1 == LB_ERR || nIndex1 == LB_ERRSPACE ){
-						break;
-					}
-					//	To Here Apr. 13, 2002 genta
-					ApiWrap::List_SetCurSel( hwndResList, nIndex1 + 1 );
-
-					// 機能リストを1つ進める
-					ApiWrap::List_SetCurSel( hwndFuncList, nIndex2 + 1 );
+					// 末尾への追加は追加行、挿入はその次の行を選択し、機能リストも一つ進める。
+					ApiWrap::List_SetCurSel(hwndResList, append ? inserted : inserted + 1);
+					ApiWrap::List_SetCurSel(hwndFuncList, from + 1);
 					break;
-
-				case IDC_BUTTON_ADD:
-					nIndex1 = ApiWrap::List_GetCount( hwndResList );
-					nIndex2 = ApiWrap::List_GetCurSel( hwndFuncList );
-					if( LB_ERR == nIndex2 ){
-						break;
-					}
-					i = (int)ApiWrap::List_GetItemData( hwndFuncList, nIndex2 );
-					//	From Here Apr. 13, 2002 genta
-					//	ここでは i != 0 だとは思うけど、一応保険です。
-					nIndex1 = ::Listbox_INSERTDATA( hwndResList, nIndex1, i );
-					if( nIndex1 == LB_ERR || nIndex1 == LB_ERRSPACE ){
-						TopErrorMessage( nullptr, LS(STR_PROPCOMTOOL_ERR05), nIndex1 );
-						break;
-					}
-					//	To Here Apr. 13, 2002 genta
-					ApiWrap::List_SetCurSel( hwndResList, nIndex1 );
-
-					// 機能リストを1つ進める
-					ApiWrap::List_SetCurSel( hwndFuncList, nIndex2 + 1 );
-					break;
-
+				}
 				case IDC_BUTTON_UP:
-					nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
-					if( LB_ERR == nIndex1 || 0 >= nIndex1 ){
+				case IDC_BUTTON_DOWN: {
+					const int selection = ApiWrap::List_GetCurSel(hwndResList);
+					if (selection == LB_ERR) break;
+					const int target = selection + (wID == IDC_BUTTON_UP ? -1 : 1);
+					if (target < 0 || target >= ApiWrap::List_GetCount(hwndResList)) break;
+					const int button = static_cast<int>(ApiWrap::List_GetItemData(hwndResList, selection));
+					if (ApiWrap::List_DeleteString(hwndResList, selection) == LB_ERR) break;
+					const int inserted = ::Listbox_INSERTDATA(hwndResList, target, button);
+					if (inserted < 0) {
+						TopErrorMessage(nullptr, LS(STR_PROPCOMTOOL_ERR05), inserted);
 						break;
 					}
-					i = (int)ApiWrap::List_GetItemData( hwndResList, nIndex1 );
-
-					j = ApiWrap::List_DeleteString( hwndResList, nIndex1 );
-					if( j == LB_ERR ){
-						break;
-					}
-					//	From Here Apr. 13, 2002 genta
-					nIndex1 = ::Listbox_INSERTDATA( hwndResList, nIndex1 - 1, i );
-					if( nIndex1 == LB_ERR || nIndex1 == LB_ERRSPACE ){
-						TopErrorMessage( nullptr, LS(STR_PROPCOMTOOL_ERR05), nIndex1 );
-						break;
-					}
-					//	To Here Apr. 13, 2002 genta
-					ApiWrap::List_SetCurSel( hwndResList, nIndex1 );
+					ApiWrap::List_SetCurSel(hwndResList, inserted);
 					break;
-
-				case IDC_BUTTON_DOWN:
-					i = ApiWrap::List_GetCount( hwndResList );
-					nIndex1 = ApiWrap::List_GetCurSel( hwndResList );
-					if( LB_ERR == nIndex1 || nIndex1 + 1 >= i ){
-						break;
-					}
-					i = (int)ApiWrap::List_GetItemData( hwndResList, nIndex1 );
-
-					j = ApiWrap::List_DeleteString( hwndResList, nIndex1 );
-					if( j == LB_ERR ){
-						break;
-					}
-					//	From Here Apr. 13, 2002 genta
-					nIndex1 = ::Listbox_INSERTDATA( hwndResList, nIndex1 + 1, i );
-					if( nIndex1 == LB_ERR || nIndex1 == LB_ERRSPACE ){
-						TopErrorMessage( nullptr, LS(STR_PROPCOMTOOL_ERR05), nIndex1 );
-						break;
-					}
-					ApiWrap::List_SetCurSel( hwndResList, nIndex1 );
-					//	To Here Apr. 13, 2002 genta
-					break;
+				}
 				default:
 					break;
 				}
@@ -464,25 +347,13 @@ INT_PTR CPropToolbar::DispatchEvent(
 		break;
 
 	case WM_DESTROY:
-		::KillTimer( hwndDlg, 1 );
+		m_toolbarRefresh.Stop();
 		break;
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -491,24 +362,23 @@ INT_PTR CPropToolbar::DispatchEvent(
 }
 
 /* ダイアログデータの設定 Toolbar */
-void CPropToolbar::SetData( HWND hwndDlg )
+void CPropToolbar::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	// pixel数をベタ書きするとHighDPI環境でずれるのでシステム値を取得して使う
 	const int cyEdge = ::GetSystemMetrics(SM_CYEDGE);
 
-	HWND		hwndCombo;
-	HWND		hwndResList;
+	cxx::WindowMessage::Handle		hwndCombo;
+	cxx::WindowMessage::Handle		hwndResList;
 	int			i;
 	int			nListItemHeight;
-	LRESULT		lResult;
 
 	/* 機能種別一覧に文字列をセット(コンボボックス) */
 	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FUNCKIND );
-	m_cLookup.SetCategory2Combo( hwndCombo );	//	Oct. 15, 2001 genta
+	Lookup().SetCategory2Combo( hwndCombo );	//	Oct. 15, 2001 genta
 	
 	/* 種別の先頭の項目を選択(コンボボックス) */
 	ApiWrap::Combo_SetCurSel( hwndCombo, 0 );	//Oct. 14, 2000 JEPRO JEPRO 「--未定義--」を表示させないように大元 Funcode.cpp で変更してある
-	::PostMessageCmd( hwndCombo, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), (LPARAM)hwndCombo );
+	::PostMessageCmd( hwndCombo, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndCombo) );
 
 	/* コントロールのハンドルを取得 */
 	hwndResList = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
@@ -521,12 +391,12 @@ void CPropToolbar::SetData( HWND hwndDlg )
 	/* ツールバーボタンの情報をセット(リストボックス)*/
 	for( i = 0; i < m_Common.m_sToolBar.m_nToolBarButtonNum; ++i ){
 		//	From Here Apr. 13, 2002 genta
-		lResult = ::Listbox_ADDDATA( hwndResList, (LPARAM)m_Common.m_sToolBar.m_nToolBarButtonIdxArr[i] );
+		const int lResult = ::Listbox_ADDDATA( hwndResList, cxx::WindowMessage::ToLong(m_Common.m_sToolBar.m_nToolBarButtonIdxArr[i]) );
 		if( lResult == LB_ERR || lResult == LB_ERRSPACE ){
 			break;
 		}
 		//	To Here Apr. 13, 2002 genta
-		lResult = ApiWrap::List_SetItemHeight( hwndResList, lResult, nListItemHeight );
+		ApiWrap::List_SetItemHeight( hwndResList, lResult, nListItemHeight );
 	}
 	/* ツールバーの先頭の項目を選択(リストボックス)*/
 	ApiWrap::List_SetCurSel( hwndResList, 0 );	//Oct. 14, 2000 JEPRO ここをコメントアウトすると先頭項目が選択されなくなる
@@ -537,11 +407,10 @@ void CPropToolbar::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 Toolbar */
-int CPropToolbar::GetData( HWND hwndDlg )
+void CPropToolbar::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND	hwndResList;
+	cxx::WindowMessage::Handle	hwndResList;
 	int		i;
-	int		j;
 	int		k;
 
 	hwndResList = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
@@ -552,7 +421,7 @@ int CPropToolbar::GetData( HWND hwndDlg )
 	/* ツールバーボタンの情報を取得 */
 	k = 0;
 	for( i = 0; i < m_Common.m_sToolBar.m_nToolBarButtonNum; ++i ){
-		j = (int)ApiWrap::List_GetItemData( hwndResList, i );
+		const int j = static_cast<int>(ApiWrap::List_GetItemData(hwndResList, i));
 		if( LB_ERR != j ){
 			m_Common.m_sToolBar.m_nToolBarButtonIdxArr[k] = j;
 			k++;
@@ -562,8 +431,6 @@ int CPropToolbar::GetData( HWND hwndDlg )
 
 	/* フラットツールバーにする／しない  */
 	m_Common.m_sToolBar.m_bToolBarIsFlat = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_TOOLBARISFLAT );
-
-	return TRUE;
 }
 
 /* ツールバーボタンリストのアイテム描画
@@ -609,7 +476,7 @@ void CPropToolbar::DrawToolBarItemList( DRAWITEMSTRUCT* pDis )
 	COLORREF textColorOld = ::SetTextColor( pDis->hDC, textColor );
 
 	// itemDataに紐づくボタン情報を取得する
-	TBBUTTON tbb = m_pcMenuDrawer->getButton((int)pDis->itemData);
+	TBBUTTON tbb = m_sheet.m_pcMenuDrawer->getButton((int)pDis->itemData);
 
 	// ボタンとセパレータとで処理を分ける	2007.11.02 ryoji
 	WCHAR	szLabel[256];
@@ -625,7 +492,7 @@ void CPropToolbar::DrawToolBarItemList( DRAWITEMSTRUCT* pDis )
 		}
 	}else{
 		// アイコンとテキストを表示する
-		m_pcIcons->DrawToolIcon(
+		m_sheet.m_pcIcons->DrawToolIcon(
 			pDis->hDC,
 			rcItem.left + cxEdge,
 			rcItem.top + cyEdge + (rcItem.bottom - rcItem.top - cySmIcon) / 2,
@@ -634,7 +501,7 @@ void CPropToolbar::DrawToolBarItemList( DRAWITEMSTRUCT* pDis )
 			cxSmIcon,
 			cySmIcon
 		);
-		m_cLookup.Funccode2Name( tbb.idCommand, szLabel, int(std::size(szLabel)) );
+		Lookup().Funccode2Name( tbb.idCommand, szLabel, int(std::size(szLabel)) );
 	}
 
 	// 微調整 フォーカス枠の分へこませる

@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/logs/OutputLogFiles.h"
 
@@ -136,30 +137,30 @@ COutputLogFileWriter::~COutputLogFileWriter()
 bool COutputLogFileWriter::Start(BeforeFirstWrite beforeFirstWrite) noexcept
 {
 	std::lock_guard lock(m_mutex);
-	if (m_started || m_stopping || !m_files) return m_started;
-	try {
-		m_worker = std::thread([this, beforeFirstWrite = std::move(beforeFirstWrite)] {
+	if (m_stopping || !m_files) return false;
+	if (m_worker) return true;
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
+		m_worker.emplace([this, beforeFirstWrite = std::move(beforeFirstWrite)](std::stop_token stop) {
 			if (beforeFirstWrite) {
-				try {
-					beforeFirstWrite([this] { return m_stopRequested.load(); });
-				} catch (...) {
-				}
+				(void)platform::foundation::CallbackBoundary::Try([&] {
+					beforeFirstWrite([stop] { return stop.stop_requested(); });
+				});
 			}
 			WorkerMain();
 		});
-		m_started = true;
-	} catch (...) {
-		m_started = false;
-	}
-	return m_started;
+		return true;
+	}, [&]() -> bool {
+		return false;
+	});
 }
 
 void COutputLogFileWriter::Append(const std::filesystem::path& relativePath, std::string bytes) noexcept
 {
 	if (bytes.empty()) return;
-	try {
+	bool enqueued = false;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		std::lock_guard lock(m_mutex);
-		if (!m_started || m_stopping) return;
+		if (!m_worker || m_stopping) return;
 		if (bytes.size() > m_limits.maximumPendingBytes - (std::min)(m_pendingBytes, m_limits.maximumPendingBytes)) {
 			if (m_diagnostics.droppedBytes < std::numeric_limits<std::uint64_t>::max() - bytes.size()) {
 				m_diagnostics.droppedBytes += bytes.size();
@@ -168,26 +169,28 @@ void COutputLogFileWriter::Append(const std::filesystem::path& relativePath, std
 			}
 			return;
 		}
-		m_pendingBytes += bytes.size();
-		m_pending.push_back({ relativePath, std::move(bytes) });
-	} catch (...) {
+		m_pending.emplace_back(relativePath, std::move(bytes));
+		m_pendingBytes += m_pending.back().bytes.size();
+		enqueued = true;
+	})) {
 		return;
 	}
+	if (!enqueued) return;
 	m_wake.notify_one();
 }
 
 void COutputLogFileWriter::Stop() noexcept
 {
-	m_stopRequested = true;
 	{
 		std::lock_guard lock(m_mutex);
 		m_stopping = true;
+		if (m_worker) m_worker->request_stop();
 	}
 	m_wake.notify_all();
-	if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id()) m_worker.join();
+	if (m_worker && m_worker->joinable() && m_worker->get_id() != std::this_thread::get_id()) m_worker->join();
 }
 
-OutputLogFileWriterDiagnostics COutputLogFileWriter::Diagnostics() const noexcept
+OutputLogFileWriterDiagnostics COutputLogFileWriter::Diagnostics() noexcept
 {
 	std::lock_guard lock(m_mutex);
 	return m_diagnostics;
@@ -206,7 +209,7 @@ void COutputLogFileWriter::WorkerMain() noexcept
 		// One append per file keeps the order of every file's lines.
 		std::vector<std::pair<std::filesystem::path, std::string>> files;
 		bool grouped = true;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			for (auto& write : batch) {
 				auto found = std::ranges::find(files, write.relativePath,
 					&std::pair<std::filesystem::path, std::string>::first);
@@ -216,7 +219,7 @@ void COutputLogFileWriter::WorkerMain() noexcept
 					found->second += write.bytes;
 				}
 			}
-		} catch (...) {
+		})) {
 			files.clear();
 			grouped = false;
 		}
@@ -240,7 +243,7 @@ void COutputLogFileWriter::WorkerMain() noexcept
 COutputLogFileWriter::WriteOutcome COutputLogFileWriter::WriteFile(
 	const std::filesystem::path& relativePath, const std::string& bytes) noexcept
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> WriteOutcome {
 		const auto file = m_windowFolder / relativePath;
 		const auto directory = file.parent_path();
 		const auto cached = std::ranges::find(m_createdDirectories, directory);
@@ -263,9 +266,9 @@ COutputLogFileWriter::WriteOutcome COutputLogFileWriter::WriteFile(
 			std::erase(m_createdDirectories, directory);
 		}
 		return outcome;
-	} catch (...) {
+	}, [&]() -> WriteOutcome {
 		return {};
-	}
+	});
 }
 
 void COutputLogFileWriter::RecordBatch(bool succeeded, std::uint64_t writtenBytes, std::uint64_t failedWrites,
@@ -285,10 +288,9 @@ void COutputLogFileWriter::RecordBatch(bool succeeded, std::uint64_t writtenByte
 		m_diagnostics.failing = !succeeded;
 	}
 	if (changed && m_onFailingChanged) {
-		try {
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			m_onFailingChanged(!succeeded);
-		} catch (...) {
-		}
+		});
 	}
 }
 
@@ -305,8 +307,8 @@ output::OutputOperationResult CFileBackedOutputService::CreateChannel(const outp
 	std::lock_guard lock(m_mutex);
 	const auto result = m_provider.CreateChannel(request);
 	if (result.status == output::EOutputOperationStatus::Succeeded && request.kind == output::EOutputChannelKind::Log) {
-		m_logChannels.insert_or_assign(ChannelKey{ request.owner.ownerId, request.channelId },
-			OutputLogRelativePath(request.owner.ownerId, request.label));
+		m_logChannels.insert_or_assign(ChannelKey{ request.owner.Id(), request.channelId },
+			OutputLogRelativePath(request.owner.Id(), request.label));
 	}
 	return result;
 }
@@ -328,16 +330,15 @@ output::OutputOperationResult CFileBackedOutputService::AppendLog(const output::
 	const auto result = m_provider.AppendLog(request);
 	if (result.status != output::EOutputOperationStatus::Succeeded) return result;
 	if (m_quiesced) return result;
-	const auto found = m_logChannels.find(ChannelKey{ request.owner.ownerId, request.channelId });
+	const auto found = m_logChannels.find(ChannelKey{ request.owner.Id(), request.channelId });
 	if (found == m_logChannels.end()) return result;
-	try {
+	// The channel already holds the entries; a lost file copy is the
+	// writer's dropped-bytes case, not a failed append.
+	(void)platform::foundation::CallbackBoundary::Try([&] {
 		std::string bytes;
 		for (const auto& entry : request.entries) bytes += FormatOutputLogLine(timestamp, entry.level, entry.message);
 		m_writer.Append(found->second, std::move(bytes));
-	} catch (...) {
-		// The channel already holds the entries; a lost file copy is the
-		// writer's dropped-bytes case, not a failed append.
-	}
+	});
 	return result;
 }
 
@@ -362,7 +363,7 @@ output::OutputOperationResult CFileBackedOutputService::Dispose(const output::Ou
 	std::lock_guard lock(m_mutex);
 	const auto result = m_provider.Dispose(request);
 	if (result.status == output::EOutputOperationStatus::Succeeded) {
-		m_logChannels.erase(ChannelKey{ request.owner.ownerId, request.channelId });
+		m_logChannels.erase(ChannelKey{ request.owner.Id(), request.channelId });
 	}
 	return result;
 }
@@ -372,7 +373,7 @@ output::OutputOperationResult CFileBackedOutputService::DisposeOwner(const outpu
 	std::lock_guard lock(m_mutex);
 	const auto result = m_provider.DisposeOwner(request);
 	if (result.status == output::EOutputOperationStatus::Succeeded) {
-		std::erase_if(m_logChannels, [&](const auto& channel) { return channel.first.first == request.owner.ownerId; });
+		std::erase_if(m_logChannels, [&](const auto& channel) { return channel.first.first == request.owner.Id(); });
 	}
 	return result;
 }
@@ -392,15 +393,10 @@ output::OutputServiceSnapshot CFileBackedOutputService::Snapshot() const
 	return m_provider.Snapshot();
 }
 
-std::optional<output::OutputServiceSubscriptionId> CFileBackedOutputService::Subscribe(
+output::OutputSubscription CFileBackedOutputService::Observe(
 	output::OutputServiceListener listener)
 {
-	return m_provider.Subscribe(std::move(listener));
-}
-
-void CFileBackedOutputService::Unsubscribe(output::OutputServiceSubscriptionId subscriptionId) noexcept
-{
-	m_provider.Unsubscribe(subscriptionId);
+	return m_provider.Observe(std::move(listener));
 }
 
 void CFileBackedOutputService::Quiesce() noexcept
@@ -410,7 +406,7 @@ void CFileBackedOutputService::Quiesce() noexcept
 }
 
 std::optional<std::filesystem::path> CFileBackedOutputService::LogFileFor(
-	std::string_view ownerId, std::string_view channelId) const
+	std::string_view ownerId, std::string_view channelId)
 {
 	std::lock_guard lock(m_mutex);
 	const auto found = m_logChannels.find(ChannelKey{ std::string(ownerId), std::string(channelId) });

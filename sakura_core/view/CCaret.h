@@ -10,6 +10,8 @@
 #pragma once
 
 #include "basis/SakuraBasis.h"
+#include <array>
+#include <utility>
 #include "basis/CMySize.h"
 
 #define _CARETMARGINRATE 20
@@ -20,53 +22,24 @@ class CTextMetrics;
 class CCaret;
 class CEditWnd;
 
-class CCaretUnderLine
-{
+//! Erasing a highlight is a single paint request. Nested painting cannot
+//! overwrite another cursor move's choice of which guides to keep.
+struct CaretHighlightErase final {
+	const bool draw = true;
+	const bool repaint = true;
+	const bool reset = false;
+	const bool keepRow = false;
+	const bool keepColumn = false;
+};
+
+//! Short mouse-scroll requests are paced independently for each view.
+class CaretScrollHistory final {
 public:
-	CCaretUnderLine(CEditView* pcEditView)
-	: m_pcEditView(pcEditView)
-	{
-		m_nLockCounter = 0;
-		m_nUnderLineLockCounter = 0;
-	}
-	// 表示非表示を切り替えられないようにする
-	void Lock()
-	{
-		m_nLockCounter++;
-	}
-	// 表示非表示を切り替えられるようにする
-	void UnLock()
-	{
-		m_nLockCounter--;
-		if (m_nLockCounter < 0){
-			m_nLockCounter = 0;
-		}
-	}
-	void UnderLineLock()
-	{
-		m_nUnderLineLockCounter++;
-	}
-	// 表示非表示を切り替えられるようにする
-	void UnderLineUnLock()
-	{
-		m_nUnderLineLockCounter--;
-		if (m_nUnderLineLockCounter < 0){
-			m_nUnderLineLockCounter = 0;
-		}
-	}
-	void CaretUnderLineON(bool bDraw, bool bPaintDraw);	// カーソル行アンダーラインのON
-	void CaretUnderLineOFF(bool bDraw, bool bDrawPaint = true, bool bResetFlag = false );	// カーソル行アンダーラインのOFF
-	void SetUnderLineDoNotOFF( bool flag ){ if( !m_nLockCounter )m_bUnderLineDoNotOFF = flag; }
-	void SetVertLineDoNotOFF( bool flag ){ if( !m_nLockCounter )m_bVertLineDoNotOFF = flag; }
-	inline bool GetUnderLineDoNotOFF( )const { return m_bUnderLineDoNotOFF; }
-	inline bool GetVertLineDoNotOFF( )const { return m_bVertLineDoNotOFF; }
+	[[nodiscard]] CLayoutInt Admit(CLayoutInt rows, bool dragging, DWORD now) noexcept;
+
 private:
-	/* ロックカウンタ。0のときは、ロックされていない。UnLockが呼ばれすぎても負にはならない */
-	int m_nLockCounter;
-	int m_nUnderLineLockCounter;
-	CEditView* m_pcEditView;
-	bool m_bUnderLineDoNotOFF;
-	bool m_bVertLineDoNotOFF;
+	std::array<std::pair<DWORD, Int>, 512> m_events{};
+	std::size_t m_next = 0;
 };
 
 class CCaret{
@@ -152,7 +125,7 @@ public:
 	//計算
 	BOOL GetAdjustCursorPos( CLayoutPoint* pptPosXY ); //!< 正しいカーソル位置を算出する
 
-	void ClearCaretPosInfoCache();
+	static void ClearCaretPosInfoCache();
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                           表示                              //
@@ -163,8 +136,34 @@ public:
 	void ShowCaretPosInfo(); //!< キャレットの行桁位置を表示する
 
 	//API呼び出し
-	void ShowCaret_( HWND hwnd );
-	void HideCaret_( HWND hwnd );
+	void ShowNativeCaret();
+	void HideNativeCaret();
+
+	//! A vertical move must keep its preferred column even when the destination line is shorter.
+	void RememberCurrentColumn() noexcept { m_preferredColumn = m_ptCaretPos_Layout.GetX2(); }
+	void RememberColumn(CLayoutInt column) noexcept { m_preferredColumn = column; }
+	[[nodiscard]] CLayoutInt PreferredColumn() const noexcept { return m_preferredColumn; }
+
+	void BeginCommandStatus() noexcept { m_bClearStatus = true; }
+	void KeepSelectionStatus() noexcept { m_bClearStatus = false; }
+
+	//! Temporarily block recursive guide drawing while the owner repaints text.
+	class HighlightPause final {
+	public:
+		HighlightPause(const HighlightPause&) = delete;
+		HighlightPause& operator=(const HighlightPause&) = delete;
+		~HighlightPause() { --m_depth; }
+	private:
+		friend class CCaret;
+		explicit HighlightPause(unsigned& depth) noexcept : m_depth(depth) { ++m_depth; }
+		unsigned& m_depth;
+	};
+	[[nodiscard]] HighlightPause PauseHighlights() noexcept { return HighlightPause(m_highlightPauseDepth); }
+	//! A mouse selection spans separate message deliveries.
+	void BeginMouseSelection() noexcept { ++m_mouseSelectionDepth; }
+	void EndMouseSelection() noexcept { if (m_mouseSelectionDepth) --m_mouseSelectionDepth; }
+	void DrawHighlight(bool repaint) const;
+	void EraseHighlight(CaretHighlightErase options = {}) const;
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                           取得                              //
@@ -192,24 +191,20 @@ private:
 	CLayoutPoint	m_ptCaretPos_Layout = {0, 0};	// ビュー左上端からのカーソル位置。レイアウト単位。
 	CLogicPoint		m_ptCaretPos_Logic = {0, 0};	// カーソル位置。ロジック単位。データ内文字単位。
 
-public:
-	CLayoutInt		m_nCaretPosX_Prev = CLayoutInt(0);	// 直前のX座標記憶用。レイアウト単位。このソースの下部に詳細説明があります。
+	CLayoutInt m_preferredColumn = CLayoutInt(0);
 
 	//キャレット見た目
-private:
 	CMySize			m_sizeCaret = {0, 0};		// キャレットのサイズ。ピクセル単位。
 	COLORREF		m_crCaret = COLORREF(-1);	// キャレットの色				// 2006.12.07 ryoji
 	HBITMAP			m_hbmpCaret = nullptr;		// キャレットのビットマップ		// 2006.11.28 ryoji
-	bool			m_bCaretShowFlag;
-
-	//アンダーライン
-public:
-	mutable CCaretUnderLine m_cUnderLine;
-	
-	bool			m_bClearStatus = true;
+	bool m_bCaretShowFlag = false;
+	bool m_bClearStatus = true;
+	unsigned m_highlightPauseDepth = 0;
+	unsigned m_mouseSelectionDepth = 0;
+	CaretScrollHistory m_scrollHistory;
 };
 
-/*!	@brief CCaret::m_nCaretPosX_Prev
+/*!	@brief CCaret::m_preferredColumn
 	直前のX座標記憶用
 
 	フリーカーソルモードでない場合にカーソルを上下に移動させた場合
@@ -218,9 +213,9 @@ public:
 	するための変数．
 	
 	@par 使い方
-	読み出しはCEditView::Cursor_UPDOWN()のみで行う．
+	CCaret::Cursor_UPDOWN() が移動先の桁を決めるために使う．
 	カーソル上下移動以外でカーソル移動を行った場合には
-	直ちにm_nCaretPosXの値を設定する．そうしないと
+	直ちに RememberCurrentColumn() を呼ぶ．そうしないと
 	その直後のカーソル上下移動で移動前のX座標に戻ってしまう．
 
 	ビュー左端からのカーソル桁位置(０開始)

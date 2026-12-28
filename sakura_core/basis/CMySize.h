@@ -16,7 +16,7 @@ public:
 	//コンストラクタ・デストラクタ
 	CMySize() : CMySize(0, 0) {}
 	CMySize(int _cx,int _cy){ cx=_cx; cy=_cy; }
-	CMySize(const SIZE& rhs){ cx=rhs.cx; cy=rhs.cy; }
+	explicit CMySize(const SIZE& rhs) noexcept : SIZE(rhs) {}
 
 	//関数
 	void Set(int _cx,int _cy){ cx=_cx; cy=_cy; }

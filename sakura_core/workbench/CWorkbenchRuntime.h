@@ -45,10 +45,10 @@
 #include <mutex>
 #include <optional>
 #include <atomic>
-#include <condition_variable>
 #include <functional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace config {
@@ -72,7 +72,58 @@ struct WorkspaceArtifactDocumentSourceResult;
 //! Tests may supply a scheme-aware file service. Production creates the Win32
 //! `file:` provider when no service is injected.
 struct WorkbenchRuntimeDependencies final {
-	std::unique_ptr<platform::filesystem::IFileService> fileService;
+	//! #421: the session logs folder. Production names the logs root; without
+	//! it (tests), no Log channel is file-backed and no problems.json exists.
+	struct SessionLogs final {
+		const std::filesystem::path root{};
+		const std::shared_ptr<logs::ILogFileSystem> files{};
+		const std::uint32_t processId{};
+	};
+
+	WorkbenchRuntimeDependencies() = default;
+	explicit WorkbenchRuntimeDependencies(std::unique_ptr<platform::filesystem::IFileService> files) noexcept
+		: fileService(std::move(files)) {}
+
+	void BindWindowPersistence(std::unique_ptr<layout::IWorkbenchLayoutMementoStore> layoutStore,
+		std::unique_ptr<statusbar::IStatusbarVisibilityMementoStore> visibilityStore) noexcept
+	{
+		layoutMementoStore = std::move(layoutStore);
+		statusbarVisibilityMementoStore = std::move(visibilityStore);
+	}
+
+	void BindProfileStores(std::unique_ptr<recent::IRecentlyOpenedWorkspaceStore> recentStore,
+		std::unique_ptr<projects::IProjectCatalogStore> catalog,
+		std::unique_ptr<projects::IProjectCatalogStore> viewState,
+		std::unique_ptr<projects::IProjectCatalogStore> restore) noexcept
+	{
+		recentlyOpenedWorkspaceStore = std::move(recentStore);
+		projectCatalogStore = std::move(catalog);
+		agentSessionViewStateStore = std::move(viewState);
+		agentSessionRestoreStore = std::move(restore);
+	}
+
+	void BindExecutionServices(std::shared_ptr<tasks::ITaskExecutionSessionFactory> sessions,
+		std::unique_ptr<senp::ISenpManagementService> management) noexcept
+	{
+		taskExecutionSessionFactory = std::move(sessions);
+		senpManagementService = std::move(management);
+	}
+
+	void SelectOutputProvider(output::EOutputProviderKind kind, output::OutputProviderFactoryDependencies factory) noexcept
+	{
+		outputProviderKind = kind;
+		outputProviderFactory = std::move(factory);
+	}
+
+	void ConfigureSessionLogs(std::filesystem::path root, std::shared_ptr<logs::ILogFileSystem> files,
+		std::uint32_t processId)
+	{
+		sessionLogs.emplace(std::move(root), std::move(files), processId);
+	}
+
+private:
+	friend class CWorkbenchRuntime;
+	std::unique_ptr<platform::filesystem::IFileService> fileService{};
 	//! Optional production composition seam. The pure layout model never sees
 	//! control IPC or a durable writer through this interface.
 	std::unique_ptr<layout::IWorkbenchLayoutMementoStore> layoutMementoStore;
@@ -88,10 +139,10 @@ struct WorkbenchRuntimeDependencies final {
 	std::unique_ptr<projects::IProjectCatalogStore> projectCatalogStore;
 	//! #408: the Sessions view state (pins, archive marks, display count), a
 	//! second profile record with the same store contract as the catalog.
-	std::unique_ptr<projects::IProjectCatalogStore> agentSessionViewStateStore;
+	std::unique_ptr<projects::IProjectCatalogStore> agentSessionViewStateStore{};
 	//! #406 Phase 2: the per-Project record of live agent sessions, a third
 	//! profile record with the same store contract.
-	std::unique_ptr<projects::IProjectCatalogStore> agentSessionRestoreStore;
+	std::unique_ptr<projects::IProjectCatalogStore> agentSessionRestoreStore{};
 	//! Profile-scoped package authority. The runtime composes the separate
 	//! process host only when this dependency is present.
 	std::unique_ptr<senp::ISenpManagementService> senpManagementService;
@@ -100,14 +151,7 @@ struct WorkbenchRuntimeDependencies final {
 	//! falls back to C++ when its creator is unavailable or fails.
 	output::EOutputProviderKind outputProviderKind{ output::DefaultOutputProviderKind() };
 	output::OutputProviderFactoryDependencies outputProviderFactory;
-	//! #421: the session logs folder. Production names the logs root; without
-	//! it (tests), no Log channel is file-backed and no problems.json exists.
-	struct SessionLogs final {
-		std::filesystem::path root;
-		std::shared_ptr<logs::ILogFileSystem> files;
-		std::uint32_t processId{};
-	};
-	std::optional<SessionLogs> sessionLogs;
+	std::optional<SessionLogs> sessionLogs{};
 };
 
 class CWorkbenchRuntime final : public IWorkbenchRuntime {
@@ -197,13 +241,8 @@ public:
 	[[nodiscard]] WorkbenchRuntimeSnapshot Snapshot() const override;
 
 private:
-	struct ListenerGate final {
-		std::mutex mutex;
-		std::condition_variable drained;
-		CWorkbenchRuntime* owner = nullptr;
-		std::size_t activeCallbacks = 0;
-		bool stopRequested = false;
-	};
+	friend struct WorkbenchRuntimeTestAccess;
+	class ListenerGate;
 
 	[[nodiscard]] WorkbenchRuntimeResult CurrentResult(EWorkbenchRuntimeResultCode code) const;
 	[[nodiscard]] WorkbenchRuntimeResult FailStart(
@@ -249,7 +288,7 @@ private:
 	[[nodiscard]] bool RegisterExtensionWorkbenchContributions(
 		const senp::ManagementSnapshot& snapshot);
 	static void DispatchListener(
-		const std::shared_ptr<ListenerGate>& gate,
+		std::shared_ptr<ListenerGate> gate,
 		const std::function<void(CWorkbenchRuntime&)>& callback) noexcept;
 	[[nodiscard]] bool IsExecutingListener() const noexcept;
 	[[nodiscard]] std::optional<std::string> NextWorkspaceOperationId();
@@ -261,7 +300,9 @@ private:
 		const config::WorkspaceContextSnapshot& snapshot,
 		const std::optional<platform::serialization::JsoncValue::Object>& settings);
 	void ClearWorkspaceSettings();
-	void SetWorkspaceConfigurationSnapshot(workspace::WorkspaceConfigurationRuntimeSnapshot snapshot);
+	void SetWorkspaceConfigurationSnapshot(std::optional<platform::uri::Uri> resource,
+		std::shared_ptr<const workspace::WorkspaceConfigurationDocument> document,
+		std::vector<workspace::WorkspaceFolderResourceSnapshot> resources);
 	void OnWorkspaceContextChanged(const config::WorkspaceContextChange& change) noexcept;
 	void RecordFileSourceResult(
 		std::string diagnosticKey,
@@ -272,6 +313,8 @@ private:
 	[[nodiscard]] bool HasTerminalState() const;
 	[[nodiscard]] std::optional<std::string> NextWorkspaceDocumentKey();
 
+	// Keep the gate alive until every service and its callbacks are gone.
+	const std::shared_ptr<ListenerGate> m_listenerGate;
 	const WorkbenchBootstrapContext m_bootstrap;
 	config::CConfigurationService m_configuration;
 	config::CWorkspaceContextService m_workspaceContext;
@@ -311,7 +354,7 @@ private:
 	//! Tasks -> Problems run observers the execution service creates.
 	std::shared_ptr<tasks::CTaskMarkerGenerationBook> m_taskMarkerGenerations;
 	tasks::TaskExecutionService m_taskExecution;
-	std::optional<std::uint64_t> m_workspaceArtifactSubscription;
+	workspace::CWorkspaceArtifactDocumentService::Observation m_workspaceArtifactSubscription;
 	//! These HWND-free authorities remain internal until Start reaches a ready
 	//! terminal state. Their limits are explicit runtime composition policy.
 	problems::MarkerService m_markers;
@@ -332,10 +375,10 @@ private:
 	scm::SourceControlService m_scm;
 	std::optional<config::WorkspaceContextSnapshot> m_workspaceArtifactTopology;
 	std::shared_ptr<std::atomic_bool> m_stopRequested;
-	mutable std::recursive_mutex m_lifecycleMutex;
-	mutable std::mutex m_stateMutex;
+	// Lifecycle changes can synchronously re-enter Stop. Snapshot reads and
+	// service admission use the independent publication lock on ListenerGate.
+	std::recursive_mutex m_lifecycleMutex;
 	std::mutex m_sourceMutex;
-	std::shared_ptr<ListenerGate> m_listenerGate;
 	config::WorkspaceContextSubscription m_workspaceSubscription;
 	std::map<std::wstring, std::string, std::less<>> m_activeWorkspaceDocuments;
 	std::set<std::string, std::less<>> m_workspaceDiagnosticKeys;
@@ -345,7 +388,7 @@ private:
 	config::JsoncConfigurationSourceRevisions m_workspaceSettingsRevisions {};
 	bool m_workspaceSettingsActive = false;
 	std::optional<platform::uri::Uri> m_workspaceSettingsResource;
-	workspace::WorkspaceConfigurationRuntimeSnapshot m_workspaceConfiguration;
+	std::shared_ptr<const workspace::WorkspaceConfigurationRuntimeSnapshot> m_workspaceConfiguration;
 	std::optional<std::uint64_t> m_loadedWorkspaceRevision;
 	//! Suppresses the ordinary context-listener reload while a CAS result is
 	//! being accepted from its exact committed bytes. The accepting operation

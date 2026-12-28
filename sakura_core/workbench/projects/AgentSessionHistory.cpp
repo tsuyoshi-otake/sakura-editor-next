@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <iterator>
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/projects/AgentSessionHistory.h"
 
@@ -61,7 +64,7 @@ constexpr bool IsJsonWhitespace(const char character) noexcept
 //! is not content.
 std::optional<JsonValue> ParseJson(std::string_view text) noexcept
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<JsonValue> {
 		while (!text.empty() && IsJsonWhitespace(text.back())) text.remove_suffix(1);
 		if (text.empty() || !HasBoundedJsonNesting(text)) return std::nullopt;
 		JsonValue value;
@@ -69,9 +72,9 @@ std::optional<JsonValue> ParseJson(std::string_view text) noexcept
 		auto position = picojson::parse(value, text.begin(), text.end(), &error);
 		if (!error.empty() || position != text.end()) return std::nullopt;
 		return value;
-	} catch (...) {
+	}, [&]() -> std::optional<JsonValue> {
 		return std::nullopt;
-	}
+	});
 }
 
 template <typename Visitor>
@@ -242,9 +245,7 @@ bool IsSameAgentSessionFolder(const std::wstring_view left, const std::wstring_v
 std::wstring ClaudeCodeProjectDirectoryName(const std::wstring_view folder)
 {
 	std::wstring result(TrimFolder(folder));
-	for (auto& character : result) {
-		if (!IsAsciiAlphanumeric(character)) character = L'-';
-	}
+	std::ranges::replace_if(result, [](wchar_t character) { return !IsAsciiAlphanumeric(character); }, L'-');
 	return result;
 }
 
@@ -253,9 +254,9 @@ std::wstring PiSessionDirectoryName(const std::wstring_view folder)
 	std::wstring_view trimmed = TrimFolder(folder);
 	if (!trimmed.empty() && (trimmed.front() == L'\\' || trimmed.front() == L'/')) trimmed.remove_prefix(1);
 	std::wstring result(trimmed);
-	for (auto& character : result) {
-		if (character == L'\\' || character == L'/' || character == L':') character = L'-';
-	}
+	std::ranges::replace_if(result, [](wchar_t character) {
+		return character == L'\\' || character == L'/' || character == L':';
+	}, L'-');
 	return L"--" + result + L"--";
 }
 
@@ -491,7 +492,7 @@ std::vector<AgentSessionRecord> ParseDevinSessionList(
 		session.id = std::move(id);
 		session.title = NormalizeAgentSessionTitle(StringField(entry, "title"));
 		if (const auto* activity = Find(entry, "last_activity_at")) {
-			try {
+			if (!platform::foundation::CallbackBoundary::Try([&] {
 				if (activity->is<std::string>()) {
 					const auto& text = activity->get<std::string>();
 					std::size_t used = 0;
@@ -501,7 +502,7 @@ std::vector<AgentSessionRecord> ParseDevinSessionList(
 					&& activity->get<double>() < 9.0e15) {
 					session.lastActivityUnixSeconds = static_cast<std::int64_t>(activity->get<double>());
 				}
-			} catch (...) {
+			})) {
 				session.lastActivityUnixSeconds = 0;
 			}
 		}
@@ -567,7 +568,8 @@ std::optional<std::string> QuoteJsonId(const std::wstring_view id)
 	if (!IsValidAgentSessionId(id)) return std::nullopt;
 	std::string ascii;
 	ascii.reserve(id.size());
-	for (const wchar_t character : id) ascii.push_back(static_cast<char>(character));
+	std::ranges::transform(id, std::back_inserter(ascii),
+		[](wchar_t character) { return static_cast<char>(character); });
 	return QuoteJsonUtf8(ascii);
 }
 
@@ -631,9 +633,8 @@ std::optional<ClaudeCodeLiveSession> ParseClaudeCodeLiveSession(const std::strin
 	// At most 19 digits, which cannot overflow; a FILETIME has 18.
 	if (!start.empty() && start.size() <= 19
 		&& std::ranges::all_of(start, [](const wchar_t digit) { return digit >= L'0' && digit <= L'9'; })) {
-		std::uint64_t ticks = 0;
-		for (const wchar_t digit : start) ticks = ticks * 10 + static_cast<std::uint64_t>(digit - L'0');
-		processStart = ticks;
+		processStart = std::accumulate(start.begin(), start.end(), std::uint64_t{},
+			[](std::uint64_t ticks, wchar_t digit) { return ticks * 10 + static_cast<std::uint64_t>(digit - L'0'); });
 	}
 	return ClaudeCodeLiveSession{ std::move(sessionId), static_cast<std::uint32_t>(number), processStart };
 }

@@ -5,8 +5,10 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
 #include "CSelectLang.h"
 #include "sakura_rc.h"
+#include "cxx/FileHandle.hpp"
 #include "cxx/ResourceHolder.hpp"
 
 #include <gtest/gtest.h>
@@ -16,6 +18,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -41,18 +44,42 @@ using workbench::explorer::ExplorerWelcomeState;
 using workbench::explorer::BuildExplorerWelcomeBlocks;
 using workbench::explorer::PlanExplorerEditorActivation;
 
-struct JunctionReparseData {
-	DWORD reparseTag;
-	USHORT reparseDataLength;
-	USHORT reserved;
-	USHORT substituteNameOffset;
-	USHORT substituteNameLength;
-	USHORT printNameOffset;
-	USHORT printNameLength;
-	wchar_t pathBuffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE / sizeof(wchar_t)];
-};
+class JunctionReparseData final {
+public:
+	[[nodiscard]] static bool Set(HANDLE directory, const std::wstring& target)
+	{
+		static_assert(offsetof(JunctionReparseData, m_pathBuffer) == 16);
+		const std::wstring substituteName = L"\\??\\" + target;
+		const auto substituteBytes = substituteName.size() * sizeof(wchar_t);
+		const auto printBytes = target.size() * sizeof(wchar_t);
+		const auto payloadBytes = substituteBytes + printBytes + 2 * sizeof(wchar_t);
+		if (payloadBytes > sizeof(m_pathBuffer)) return false;
 
-static_assert(offsetof(JunctionReparseData, pathBuffer) == 16);
+		static_assert(offsetof(JunctionReparseData, m_reserved) == sizeof(DWORD) + sizeof(USHORT));
+		JunctionReparseData data;
+		data.m_substituteNameLength = static_cast<USHORT>(substituteBytes);
+		data.m_printNameOffset = static_cast<USHORT>(substituteBytes + sizeof(wchar_t));
+		data.m_printNameLength = static_cast<USHORT>(printBytes);
+		const DWORD size = static_cast<DWORD>(offsetof(JunctionReparseData, m_pathBuffer) + payloadBytes);
+		data.m_reparseDataLength = static_cast<USHORT>(size - offsetof(JunctionReparseData, m_substituteNameOffset));
+		std::memcpy(data.m_pathBuffer, substituteName.c_str(), data.m_printNameOffset);
+		std::memcpy(data.m_pathBuffer + data.m_printNameOffset, target.c_str(), printBytes + sizeof(wchar_t));
+
+		DWORD ignored{};
+		return ::DeviceIoControl(directory, FSCTL_SET_REPARSE_POINT, &data, size,
+			nullptr, 0, &ignored, nullptr) != FALSE;
+	}
+
+private:
+	DWORD m_reparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+	USHORT m_reparseDataLength{};
+	USHORT m_reserved{};
+	USHORT m_substituteNameOffset{};
+	USHORT m_substituteNameLength{};
+	USHORT m_printNameOffset{};
+	USHORT m_printNameLength{};
+	std::byte m_pathBuffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE - 16]{};
+};
 
 class TemporaryDirectory final {
 public:
@@ -81,38 +108,19 @@ private:
 
 void CreateEmptyFile(const std::filesystem::path& path)
 {
-	const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-		nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	ASSERT_NE(INVALID_HANDLE_VALUE, file);
-	::CloseHandle(file);
+	const auto file = cxx::AdoptFileHandle(::CreateFileW(path.c_str(), GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+	ASSERT_TRUE(file) << ::GetLastError();
 }
 
 bool CreateDirectoryJunction(const std::filesystem::path& junction, const std::filesystem::path& target)
 {
 	if (!::CreateDirectoryW(junction.c_str(), nullptr)) return false;
-	const HANDLE directory = ::CreateFileW(junction.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-		FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-	if (directory == INVALID_HANDLE_VALUE) return false;
+	const auto directory = cxx::AdoptFileHandle(::CreateFileW(junction.c_str(), GENERIC_WRITE, 0, nullptr,
+		OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+	if (!directory) return false;
 
-	const std::wstring substituteName = L"\\??\\" + target.wstring();
-	const std::wstring printName = target.wstring();
-	JunctionReparseData data{};
-	data.reparseTag = IO_REPARSE_TAG_MOUNT_POINT;
-	data.substituteNameOffset = 0;
-	data.substituteNameLength = static_cast<USHORT>(substituteName.size() * sizeof(wchar_t));
-	data.printNameOffset = data.substituteNameLength + sizeof(wchar_t);
-	data.printNameLength = static_cast<USHORT>(printName.size() * sizeof(wchar_t));
-	data.reparseDataLength = static_cast<USHORT>(data.substituteNameLength + data.printNameLength + 12);
-	std::memcpy(data.pathBuffer, substituteName.c_str(),
-		(substituteName.size() + 1) * sizeof(wchar_t));
-	std::memcpy(reinterpret_cast<std::byte*>(data.pathBuffer) + data.printNameOffset,
-		printName.c_str(), (printName.size() + 1) * sizeof(wchar_t));
-
-	DWORD ignored{};
-	const bool created = ::DeviceIoControl(directory, FSCTL_SET_REPARSE_POINT, &data,
-		static_cast<DWORD>(sizeof(DWORD) + sizeof(USHORT) * 2 + data.reparseDataLength), nullptr, 0, &ignored, nullptr) != FALSE;
-	::CloseHandle(directory);
-	return created;
+	return JunctionReparseData::Set(directory.get(), target.wstring());
 }
 
 bool PumpMessagesUntil(const std::function<bool()>& predicate, std::chrono::milliseconds timeout)
@@ -130,7 +138,7 @@ bool PumpMessagesUntil(const std::function<bool()>& predicate, std::chrono::mill
 	return predicate();
 }
 
-std::wstring ItemText(HWND tree, HTREEITEM item)
+std::wstring ItemText(cxx::WindowMessage::Handle tree, HTREEITEM item)
 {
 	wchar_t text[1024]{};
 	TVITEMW value{};
@@ -145,7 +153,7 @@ std::wstring ItemText(HWND tree, HTREEITEM item)
 // contribute one named row per configured folder here.
 constexpr HTREEITEM kWorkspaceLevel = nullptr;
 
-HTREEITEM FindDirectChild(HWND tree, HTREEITEM parent, std::wstring_view text)
+HTREEITEM FindDirectChild(cxx::WindowMessage::Handle tree, HTREEITEM parent, std::wstring_view text)
 {
 	for (auto item = TreeView_GetChild(tree, parent); item != nullptr; item = TreeView_GetNextSibling(tree, item)) {
 		if (ItemText(tree, item) == text) return item;
@@ -153,24 +161,23 @@ HTREEITEM FindDirectChild(HWND tree, HTREEITEM parent, std::wstring_view text)
 	return nullptr;
 }
 
-bool IsExpanded(HWND tree, HTREEITEM item)
+bool IsExpanded(cxx::WindowMessage::Handle tree, HTREEITEM item)
 {
 	return item != nullptr &&
 		(TreeView_GetItemState(tree, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
 }
 
-void SendTreeMouseClickAt(HWND tree, int x, int y)
+void SendTreeMouseClickAt(cxx::WindowMessage::Handle tree, int x, int y)
 {
 	(void)::SendMessageW(tree, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
 	NMHDR notification{};
 	notification.hwndFrom = tree;
 	notification.idFrom = static_cast<UINT_PTR>(::GetDlgCtrlID(tree));
 	notification.code = NM_CLICK;
-	(void)::SendMessageW(::GetParent(tree), WM_NOTIFY, notification.idFrom,
-		reinterpret_cast<LPARAM>(&notification));
+	cxx::WindowMessage::Send<void>(::GetParent(tree), WM_NOTIFY, notification.idFrom, &notification);
 }
 
-void SendTreeMouseClick(HWND tree, HTREEITEM item)
+void SendTreeMouseClick(cxx::WindowMessage::Handle tree, HTREEITEM item)
 {
 	RECT label{};
 	ASSERT_TRUE(TreeView_GetItemRect(tree, item, &label, TRUE));
@@ -179,7 +186,7 @@ void SendTreeMouseClick(HWND tree, HTREEITEM item)
 	SendTreeMouseClickAt(tree, x, y);
 }
 
-void SendTreeMouseDoubleClick(HWND tree, HTREEITEM item)
+void SendTreeMouseDoubleClick(cxx::WindowMessage::Handle tree, HTREEITEM item)
 {
 	RECT label{};
 	ASSERT_TRUE(TreeView_GetItemRect(tree, item, &label, TRUE));
@@ -190,7 +197,7 @@ void SendTreeMouseDoubleClick(HWND tree, HTREEITEM item)
 	(void)::SendMessageW(tree, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
 }
 
-HWND CreateHiddenParentWindow()
+cxx::WindowMessage::Handle CreateHiddenParentWindow()
 {
 	return ::CreateWindowExW(0, L"STATIC", L"Explorer test parent", WS_OVERLAPPED,
 		CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
@@ -207,10 +214,10 @@ TEST(ExplorerTool, SortsDirectoriesFirstThenNamesCaseInsensitively)
 
 	const auto sorted = CExplorerTool::SortEntries(std::move(entries));
 	ASSERT_EQ(4u, sorted.size());
-	EXPECT_EQ(L"Alpha", sorted[0].name);
-	EXPECT_EQ(L"beta", sorted[1].name);
-	EXPECT_EQ(L"apple.txt", sorted[2].name);
-	EXPECT_EQ(L"zebra.txt", sorted[3].name);
+	EXPECT_EQ(L"Alpha", sorted[0].Name());
+	EXPECT_EQ(L"beta", sorted[1].Name());
+	EXPECT_EQ(L"apple.txt", sorted[2].Name());
+	EXPECT_EQ(L"zebra.txt", sorted[3].Name());
 }
 
 TEST(ExplorerTool, PreservesWorkspaceFolderDisplayCasingInsteadOfCanonicalPath)
@@ -259,13 +266,13 @@ TEST(ExplorerTool, ProjectRevealSurvivesTheProjectsActivationMouseUp)
 {
 	TemporaryDirectory root;
 	CreateEmptyFile(root.Path() / L"visible.txt");
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
+	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 300, 240 }, 96);
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	EXPECT_TRUE(tool.IsFilesPaneExpanded());
 	EXPECT_NE(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
@@ -295,7 +302,6 @@ TEST(ExplorerTool, ProjectRevealSurvivesTheProjectsActivationMouseUp)
 	EXPECT_NE(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, TracksEachUpstreamEmptyExplorerWelcomeVariant)
@@ -338,18 +344,18 @@ TEST(ExplorerTool, ExistingWelcomeVariantsKeepTheirActionSets)
 class RemoteListings final {
 public:
 	struct Request {
-		std::wstring path;
+		std::wstring path{};
 		bool continued{};
-		remote::RemoteFiles::PageCallback reply;
+		remote::RemoteFiles::PageCallback reply{};
 	};
-	std::vector<Request> requests;
-	std::vector<std::uint64_t> cancelled;
+	std::vector<Request> requests{};
+	std::vector<std::uint64_t> cancelled{};
 	struct Creation {
-		std::wstring path;
-		bool directory;
-		remote::RemoteFiles::MetadataCallback reply;
+		std::wstring path{};
+		bool directory{};
+		remote::RemoteFiles::MetadataCallback reply{};
 	};
-	std::vector<Creation> creations;
+	std::vector<Creation> creations{};
 
 	workbench::explorer::ExplorerRemoteOperations Operations()
 	{
@@ -428,7 +434,7 @@ protected:
 	int confirmations{};
 	int submissions{};
 	std::wstring source, destination;
-	HWND tree{};
+	cxx::WindowMessage::Handle tree{};
 	CExplorerTool tool;
 
 	void SetUp() override
@@ -489,7 +495,7 @@ protected:
 		RemoteFileFixture::TearDown();
 	}
 
-	void Key(UINT key, bool shift = false, LPARAM flags = 0)
+	void Key(UINT key, bool shift = false, cxx::WindowMessage::Long flags = 0)
 	{
 		// SetKeyboardState changes only this thread's message-queue state.
 		BYTE original[256]{};
@@ -667,7 +673,7 @@ TEST(ExplorerTool, RemoteCreatesUseSelectedLinuxParentAndReconcileWithoutAWatche
 	tool.Layout({ 0, 0, 400, 300 }, 96);
 	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
 	tool.Activate();
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	remote::RemotePage root;
 	root.epoch = 42;
@@ -793,7 +799,7 @@ TEST(ExplorerTool, RemotePagesPreserveCaseAndSelectOnlyRemoteRegularFiles)
 	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout({ 0, 0, 400, 300 }, 96);
 	tool.Activate();
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(tool.IsRemote());
 	ASSERT_EQ(1u, listings.requests.size());
@@ -863,6 +869,53 @@ TEST(ExplorerTool, RemotePagesPreserveCaseAndSelectOnlyRemoteRegularFiles)
 	EXPECT_EQ(L"src/\u540d:?. ", tool.RelativePathLabel(L"src/\u540d:?. "));
 }
 
+TEST(ExplorerTool, SwitchingRemoteFoldersKeepsTheTreeAndRejectsLateRepliesAtTheSameEpoch)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings first, second;
+	CExplorerTool tool;
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	EXPECT_EQ(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
+
+	tool.SetRemoteRoot(L"/first", 1, first.Operations(), {});
+	ASSERT_EQ(1u, first.requests.size());
+	EXPECT_NE(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
+
+	// During a folder change the old provider is revoked before the next
+	// one is published. No local root should appear in that interval.
+	tool.SetRemoteRoot(L"Linux", 0, {}, {});
+	EXPECT_TRUE(tool.IsRemote());
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), first.cancelled);
+	EXPECT_NE(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
+	EXPECT_FALSE(tool.BeginCreateEntry(L"", false));
+
+	// A different connection can have the same epoch and operation number.
+	tool.SetRemoteRoot(L"/second", 1, second.Operations(), {});
+	ASSERT_EQ(1u, second.requests.size());
+	remote::RemotePage current;
+	current.epoch = 1;
+	current.entries = { { .path = L"second.txt", .name = L"second.txt", .type = L"file", .links = 1 } };
+	second.Complete(0, std::move(current));
+	remote::RemotePage late;
+	late.epoch = 1;
+	late.entries = { { .path = L"first.txt", .name = L"first.txt", .type = L"file", .links = 1 } };
+	first.Complete(0, std::move(late));
+	EXPECT_EQ(tree, ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr));
+	EXPECT_NE(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
+	EXPECT_EQ(1u, TreeView_GetCount(tree));
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, L"second.txt"));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"first.txt"));
+
+	tool.ClearRemoteRoot();
+	EXPECT_FALSE(tool.IsRemote());
+	EXPECT_EQ(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
+}
+
 TEST(ExplorerTool, RemoteRefreshDisconnectAndCloseFencePendingReadsAndActivations)
 {
 	TemporaryDirectory local;
@@ -875,7 +928,7 @@ TEST(ExplorerTool, RemoteRefreshDisconnectAndCloseFencePendingReadsAndActivation
 	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout({ 0, 0, 400, 300 }, 96);
 	tool.Activate();
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	tool.SetRemoteRoot(L"Linux", 1, listings.Operations(), [](std::wstring_view, ExplorerFileActivationKind) {
 		ADD_FAILURE() << "stale activation";
@@ -922,7 +975,7 @@ TEST(ExplorerTool, RemoteRefreshDisconnectAndCloseFencePendingReadsAndActivation
 	tool.SetRemoteRoot(L"Linux", 1, listings.Operations(), {});
 	tool.Close();
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 6 }), listings.cancelled);
-	listings.Complete(5, std::move(stale)); // A late completion owns no HWND.
+	listings.Complete(5, std::move(stale)); // A late completion owns no cxx::WindowMessage::Handle.
 }
 
 TEST(ExplorerTool, RemoteRevealFollowsOnlyExactAncestorsWithoutReopeningOrTakingFocus)
@@ -1044,7 +1097,7 @@ TEST(ExplorerTool, RemoteWatchReconcilesOnlyExpandedListingsAndRetainsRowsOnFail
 	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout({ 0, 0, 400, 300 }, 96);
 	tool.Activate();
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	remote::RemotePage root;
 	root.epoch = 41;
@@ -1128,7 +1181,7 @@ TEST(ExplorerTool, RemoteWatchStagesTheDisclosedPagesBeforeReplacingTheSnapshot)
 	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout({ 0, 0, 400, 300 }, 96);
 	tool.Activate();
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	remote::RemotePage first;
 	first.epoch = 7;
@@ -1197,7 +1250,7 @@ TEST(ExplorerTool, WorkspaceFoldersKeepOrderAndSelectionByPathAndDiscardRemovedR
 	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
 	tool.Activate();
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	const auto zulu = TreeView_GetRoot(tree);
 	ASSERT_NE(nullptr, zulu);
@@ -1270,7 +1323,7 @@ TEST(ExplorerTool, WorkspaceWatchesEachRootAndCreatesUnderTheSelectedFolderOnly)
 		targets.emplace_back(path);
 	});
 	tool.SetWorkspaceFolders({ { a, L"First" }, { b, L"Second" } });
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	const auto firstRow = FindDirectChild(tree, kWorkspaceLevel, L"First");
 	const auto secondRow = FindDirectChild(tree, kWorkspaceLevel, L"Second");
@@ -1319,12 +1372,12 @@ TEST(ExplorerTool, ProductionWorkerEnumeratesOnlyExpandedDirectoriesAndStopsOnCl
 	CreateEmptyFile(childDirectory / L"nested.txt");
 	CreateEmptyFile(root.Path() / L"root.txt");
 
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_TRUE(tool.Create(parent.get()));
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	EXPECT_EQ(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_BORDER);
 	EXPECT_EQ(0, ::GetWindowLongPtrW(tree, GWL_EXSTYLE) &
@@ -1354,7 +1407,6 @@ TEST(ExplorerTool, ProductionWorkerEnumeratesOnlyExpandedDirectoriesAndStopsOnCl
 		return tool.GetWorkerState() == workbench::explorer::ExplorerWorkerState::Stopped;
 	}, std::chrono::seconds(2)));
 	EXPECT_EQ(workbench::explorer::ExplorerWorkerState::Stopped, tool.GetWorkerState());
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, PreviewReusesOneEditorUntilDoubleClickOrEditPinsIt)
@@ -1387,16 +1439,16 @@ TEST(ExplorerTool, UsesOverlayVerticalScrollbarWithoutHorizontalScrollbar)
 		CreateEmptyFile(root.Path() / (L"file-with-a-long-name-" + std::to_wstring(index) + L".txt"));
 	}
 
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
+	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 180, 100 }, 96);
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] { return TreeView_GetCount(tree) >= 40; }, std::chrono::seconds(2)));
-	const HWND overlay = ::FindWindowExW(
+	const cxx::WindowMessage::Handle overlay = ::FindWindowExW(
 		tool.GetHwnd(), nullptr, L"SakuraWorkbenchOverlayScrollbar", nullptr);
 	ASSERT_NE(nullptr, overlay);
 	EXPECT_NE(0, ::GetWindowLongPtrW(overlay, GWL_STYLE) & WS_VISIBLE);
@@ -1435,7 +1487,6 @@ TEST(ExplorerTool, UsesOverlayVerticalScrollbarWithoutHorizontalScrollbar)
 	EXPECT_NE(overlay, ::GetCapture());
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, SingleClickActivatesHitFileFromNativeClickNotification)
@@ -1447,8 +1498,8 @@ TEST(ExplorerTool, SingleClickActivatesHitFileFromNativeClickNotification)
 	CreateEmptyFile(firstFilePath);
 	CreateEmptyFile(secondFilePath);
 
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	std::wstring activatedPath;
 	ExplorerFileActivationKind activatedKind = ExplorerFileActivationKind::Pinned;
@@ -1459,11 +1510,11 @@ TEST(ExplorerTool, SingleClickActivatesHitFileFromNativeClickNotification)
 		++activationCount;
 	});
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
+	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
-	::ShowWindow(parent, SW_SHOWNOACTIVATE);
-	::UpdateWindow(parent);
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	::UpdateWindow(parent.get());
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] {
 		return FindDirectChild(tree, kWorkspaceLevel, L"child") != nullptr &&
@@ -1514,7 +1565,6 @@ TEST(ExplorerTool, SingleClickActivatesHitFileFromNativeClickNotification)
 	EXPECT_EQ(3, activationCount);
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, MouseWheelScrollsTheTreeWithHiddenNativeScrollbars)
@@ -1524,15 +1574,15 @@ TEST(ExplorerTool, MouseWheelScrollsTheTreeWithHiddenNativeScrollbars)
 		CreateEmptyFile(root.Path() / (L"file-" + std::to_wstring(index) + L".txt"));
 	}
 
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
+	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 240, 100 }, 96);
-	::ShowWindow(parent, SW_SHOWNOACTIVATE);
-	::UpdateWindow(parent);
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	::UpdateWindow(parent.get());
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] { return TreeView_GetCount(tree) >= 40; }, std::chrono::seconds(2)));
 	const auto firstBefore = TreeView_GetFirstVisible(tree);
@@ -1546,7 +1596,6 @@ TEST(ExplorerTool, MouseWheelScrollsTheTreeWithHiddenNativeScrollbars)
 	EXPECT_NE(firstBefore, TreeView_GetFirstVisible(tree));
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, RefreshRestoresExpandedDescendantsByFilesystemPath)
@@ -1557,12 +1606,12 @@ TEST(ExplorerTool, RefreshRestoresExpandedDescendantsByFilesystemPath)
 	ASSERT_TRUE(std::filesystem::create_directories(grandchildDirectory));
 	CreateEmptyFile(grandchildDirectory / L"nested.txt");
 
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_TRUE(tool.Create(parent.get()));
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] {
 		return FindDirectChild(tree, kWorkspaceLevel, L"child") != nullptr;
@@ -1606,26 +1655,24 @@ TEST(ExplorerTool, RefreshRestoresExpandedDescendantsByFilesystemPath)
 	EXPECT_TRUE(IsExpanded(tree, grandchildItem));
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, CreatesVisibleContainerAndTreeForVisibleParent)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"Visible Explorer test parent",
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ ::CreateWindowExW(0, L"STATIC", L"Visible Explorer test parent",
 		WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 800, 600,
-		nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-	ASSERT_NE(nullptr, parent);
+		nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+	ASSERT_NE(nullptr, parent.get());
 
 	CExplorerTool tool;
 	tool.SetRoot(L"C:\\");
-	ASSERT_TRUE(tool.Create(parent));
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_TRUE(tool.Create(parent.get()));
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	EXPECT_TRUE(::IsWindowVisible(tool.GetHwnd()));
 	EXPECT_TRUE(::IsWindowVisible(tree));
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 TEST(ExplorerTool, ProductionWorkerDisplaysJunctionsAsLeaves)
@@ -1642,7 +1689,7 @@ TEST(ExplorerTool, ProductionWorkerDisplaysJunctionsAsLeaves)
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
 	ASSERT_TRUE(tool.Create(parent.get()));
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] {
 		return FindDirectChild(tree, kWorkspaceLevel, L"junction") != nullptr;
@@ -1667,11 +1714,11 @@ TEST(ExplorerTool, ProductionWorkerRejectsOldRootsAndDebouncesDirectoryChanges)
 	CreateEmptyFile(firstRoot.Path() / L"old.txt");
 	CreateEmptyFile(secondRoot.Path() / L"current.txt");
 
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
-	ASSERT_TRUE(tool.Create(parent));
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_TRUE(tool.Create(parent.get()));
+	const cxx::WindowMessage::Handle tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	tool.SetRoot(firstRoot.Path().wstring());
 	tool.SetRoot(secondRoot.Path().wstring());
@@ -1705,11 +1752,10 @@ TEST(ExplorerTool, ProductionWorkerRejectsOldRootsAndDebouncesDirectoryChanges)
 		return tool.GetWorkerState() == workbench::explorer::ExplorerWorkerState::Stopped;
 	}, std::chrono::seconds(2)));
 	EXPECT_EQ(workbench::explorer::ExplorerWorkerState::Stopped, tool.GetWorkerState());
-	::DestroyWindow(parent);
 }
 
-//! Request a fresh client paint for row tests. PrintWindow includes the child rename box.
-std::vector<std::uint32_t> CaptureClient(HWND window, int& width, int& height, bool includeChildren = true)
+//! Request a fresh client paint for row tests. The tree must paint its child rename box.
+std::vector<std::uint32_t> CaptureClient(cxx::WindowMessage::Handle window, int& width, int& height, bool includeChildren = true)
 {
 	RECT client{};
 	if (!::GetClientRect(window, &client)) return {};
@@ -1729,9 +1775,13 @@ std::vector<std::uint32_t> CaptureClient(HWND window, int& width, int& height, b
 	if (bitmap != nullptr && bits != nullptr) {
 		const auto previous = ::SelectObject(memory, bitmap);
 		if (includeChildren) {
-			(void)::PrintWindow(window, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+			// Direct the same synchronous paint to the parent including all
+			// real child windows, or to the edit alone. PrintWindow can
+			// return a blank or a previous row even for an unobscured edit.
+			::SendMessageW(window, WM_PRINT, cxx::WindowMessage::ToWord(memory),
+				PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
 		} else {
-			::SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
+			::SendMessageW(window, WM_PRINTCLIENT, cxx::WindowMessage::ToWord(memory), PRF_CLIENT);
 		}
 		::GdiFlush();
 		const auto* first = static_cast<const std::uint32_t*>(bits);
@@ -1779,13 +1829,14 @@ TEST(ExplorerTool, ResourceRowsPaintFullWidthSelectionAndHover)
 	EXPECT_GE(nestedText.left - fileText.left, 12);
 	EXPECT_LE(nestedText.left - fileText.left, 16);
 
-	ExplorerPalette palette;
-	palette.background = RGB(248, 248, 248);
-	palette.text = RGB(59, 59, 59);
-	palette.focus = RGB(232, 232, 232);
-	palette.selectionText = RGB(200, 0, 0);
-	palette.inactiveSelection = RGB(228, 230, 241);
-	palette.hover = RGB(242, 242, 242);
+	const ExplorerPalette palette{
+		.background = RGB(248, 248, 248),
+		.text = RGB(59, 59, 59),
+		.focus = RGB(232, 232, 232),
+		.inactiveSelection = RGB(228, 230, 241),
+		.hover = RGB(242, 242, 242),
+		.selectionText = RGB(200, 0, 0),
+	};
 	tool.SetPalette(palette);
 
 	// A 32-bit DIB stores B, G, R in increasing byte order.
@@ -1844,15 +1895,15 @@ TEST(ExplorerTool, FolderRenameBoxCoversThePaintedLabelLikeAFileRow)
 	TemporaryDirectory root;
 	ASSERT_TRUE(std::filesystem::create_directory(root.Path() / L"child"));
 	CreateEmptyFile(root.Path() / L"first.txt");
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
+	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
-	::ShowWindow(parent, SW_SHOWNOACTIVATE);
-	::UpdateWindow(parent);
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	::UpdateWindow(parent.get());
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] {
 		return FindDirectChild(tree, kWorkspaceLevel, L"child") != nullptr
@@ -1860,13 +1911,13 @@ TEST(ExplorerTool, FolderRenameBoxCoversThePaintedLabelLikeAFileRow)
 	}, std::chrono::seconds(2)));
 
 	struct Placement { long textLeft = 0; long editLeft = 0; };
-	auto beginRename = [&](const wchar_t* name, Placement& placement) -> HWND {
+	auto beginRename = [&](const wchar_t* name, Placement& placement) -> cxx::WindowMessage::Handle {
 		const auto item = FindDirectChild(tree, kWorkspaceLevel, name);
 		RECT text{};
 		EXPECT_TRUE(TreeView_GetItemRect(tree, item, &text, TRUE));
 		EXPECT_TRUE(tool.BeginRenameEntry((root.Path() / name).wstring()));
 		(void)PumpMessagesUntil([] { return false; }, std::chrono::milliseconds(200));
-		const HWND edit = TreeView_GetEditControl(tree);
+		const auto edit = TreeView_GetEditControl(tree);
 		if (edit == nullptr) return nullptr;
 		RECT bounds{};
 		::GetWindowRect(edit, &bounds);
@@ -1884,7 +1935,7 @@ TEST(ExplorerTool, FolderRenameBoxCoversThePaintedLabelLikeAFileRow)
 	endRename();
 
 	Placement folder;
-	const HWND edit = beginRename(L"child", folder);
+	const auto edit = beginRename(L"child", folder);
 	ASSERT_NE(nullptr, edit);
 	// A file's box starts at its label; a folder's label is drawn one 16 DIP
 	// icon slot further left (96 DPI here), and its box starts the same way.
@@ -1892,9 +1943,8 @@ TEST(ExplorerTool, FolderRenameBoxCoversThePaintedLabelLikeAFileRow)
 	EXPECT_EQ(file.editLeft - file.textLeft, folder.editLeft - (folder.textLeft - kIconSlot));
 
 	// The box is drawn on top: the tree's capture over the box equals the
-	// box's own rendering, so the row paint did not cover it. PrintWindow now
-	// and then returns a blank frame, so a mismatch is captured again; a
-	// covered box never matches however often it is captured.
+	// box's own rendering, so the row paint did not cover it. Both surfaces
+	// must be nonblank and agree, including after the text has grown.
 	auto matchingPercent = [&]() -> std::size_t {
 		int treeWidth = 0;
 		int treeHeight = 0;
@@ -1911,20 +1961,24 @@ TEST(ExplorerTool, FolderRenameBoxCoversThePaintedLabelLikeAFileRow)
 		}
 		POINT origin{ 0, 0 };
 		::MapWindowPoints(edit, tree, &origin, 1);
+		if (origin.x < 0 || origin.y < 0
+			|| origin.x + editWidth > treeWidth || origin.y + editHeight > treeHeight) return 0;
+		const auto firstTreeColor = treePixels[static_cast<std::size_t>(origin.y) * treeWidth + origin.x] & 0x00FFFFFFu;
+		bool treeHasContent = false;
 		std::size_t matching = 0;
 		std::size_t total = 0;
 		for (int y = 0; y < editHeight; ++y) {
 			for (int x = 0; x < editWidth; ++x) {
 				const int tx = origin.x + x;
 				const int ty = origin.y + y;
-				if (tx < 0 || ty < 0 || tx >= treeWidth || ty >= treeHeight) continue;
 				++total;
 				const auto treePixel = treePixels[static_cast<std::size_t>(ty) * treeWidth + tx] & 0x00FFFFFFu;
 				const auto editPixel = editPixels[static_cast<std::size_t>(y) * editWidth + x] & 0x00FFFFFFu;
+				if (treePixel != firstTreeColor) treeHasContent = true;
 				if (treePixel == editPixel) ++matching;
 			}
 		}
-		return total == 0 ? 0 : matching * 100 / total;
+		return !treeHasContent || total == 0 ? 0 : matching * 100 / total;
 	};
 	auto expectBoxVisible = [&](const char* when) {
 		std::size_t percent = 0;
@@ -1958,7 +2012,6 @@ TEST(ExplorerTool, FolderRenameBoxCoversThePaintedLabelLikeAFileRow)
 	endRename();
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 // #205: scrolling moves the box vertically only. The shift that aligns it
@@ -1973,15 +2026,15 @@ TEST(ExplorerTool, FolderRenameBoxKeepsItsColumnWhileTheTreeScrolls)
 	for (int index = 0; index < 40; ++index) {
 		CreateEmptyFile(root.Path() / (L"f" + std::to_wstring(100 + index) + L".txt"));
 	}
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
 	CExplorerTool tool;
 	tool.SetRoot(root.Path().wstring());
-	ASSERT_TRUE(tool.Create(parent));
+	ASSERT_TRUE(tool.Create(parent.get()));
 	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
-	::ShowWindow(parent, SW_SHOWNOACTIVATE);
-	::UpdateWindow(parent);
-	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	::UpdateWindow(parent.get());
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_TRUE(PumpMessagesUntil([&] {
 		return FindDirectChild(tree, kWorkspaceLevel, L"child") != nullptr
@@ -2000,7 +2053,7 @@ TEST(ExplorerTool, FolderRenameBoxKeepsItsColumnWhileTheTreeScrolls)
 		(void)TreeView_SelectSetFirstVisible(tree, TreeView_GetRoot(tree));
 		ASSERT_TRUE(tool.BeginRenameEntry((root.Path() / L"child").wstring())) << name;
 		(void)PumpMessagesUntil([] { return false; }, std::chrono::milliseconds(200));
-		const HWND edit = TreeView_GetEditControl(tree);
+		const auto edit = TreeView_GetEditControl(tree);
 		ASSERT_NE(nullptr, edit) << name;
 		auto editLeft = [&] {
 			RECT bounds{};
@@ -2032,7 +2085,6 @@ TEST(ExplorerTool, FolderRenameBoxKeepsItsColumnWhileTheTreeScrolls)
 	}
 
 	tool.Close();
-	::DestroyWindow(parent);
 }
 
 } // namespace

@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::activity {
@@ -48,26 +49,38 @@ inline constexpr std::string_view kOverflowActivityId = "additionalComposites.ac
 	upstream activity ids (`workbench.actions.accounts` /
 	`workbench.actions.manage`) and must not be treated as Side Bar containers.
 */
-struct ActivityBarEntry {
-	//! `workbench.view.explorer`, `workbench.actions.accounts`, etc. Empty ids are rejected.
-	std::string id;
+class ActivityBarEntry {
+public:
+	ActivityBarEntry(std::string id, std::wstring label, std::wstring codicon = {},
+		ActivityBarEntryKind kind = ActivityBarEntryKind::ViewContainer, bool enabled = true, bool visible = true)
+		: m_id(std::move(id)), m_label(std::move(label)), m_codicon(std::move(codicon)),
+		  m_kind(kind), m_enabled(enabled), m_visible(visible) {}
+
+	//! The container or global action identity. The model rejects empty and reserved ids.
+	[[nodiscard]] const std::string& Id() const noexcept { return m_id; }
 	//! Tooltip and accessible name, already localized by whoever produced the entry.
-	std::wstring label;
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
 	//! Bundled codicon name, or an extension container's package-relative image
 	//! path (it contains '/'), which draws only from the compiled-in vocabulary.
 	//! Empty or unknown names fall back to the first letter of the label.
-	std::wstring codicon;
-	ActivityBarEntryKind kind = ActivityBarEntryKind::ViewContainer;
-	bool enabled = true;
+	[[nodiscard]] const std::wstring& Codicon() const noexcept { return m_codicon; }
+	[[nodiscard]] ActivityBarEntryKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] bool Enabled() const noexcept { return m_enabled; }
 	//! False when the ViewContainer no longer lives in the Primary Side Bar. VS Code
 	//! removes the Activity Bar entry outright rather than greying it out.
-	bool visible = true;
+	[[nodiscard]] bool Visible() const noexcept { return m_visible; }
+	[[nodiscard]] bool IsGlobalAction() const noexcept { return m_kind == ActivityBarEntryKind::GlobalAction; }
+	friend bool operator==(const ActivityBarEntry&, const ActivityBarEntry&) = default;
 
-	[[nodiscard]] bool operator==(const ActivityBarEntry&) const = default;
-	[[nodiscard]] constexpr bool IsGlobalAction() const noexcept
-	{
-		return kind == ActivityBarEntryKind::GlobalAction;
-	}
+private:
+	// Only the model can change availability, together with focus, press and geometry.
+	friend class ActivityBarModel;
+	std::string m_id;
+	std::wstring m_label;
+	std::wstring m_codicon;
+	ActivityBarEntryKind m_kind;
+	bool m_enabled;
+	bool m_visible;
 };
 
 /*!
@@ -91,7 +104,8 @@ public:
 	constexpr explicit ActivityBarNumberBadge(int number) noexcept : number_(number) {}
 
 	[[nodiscard]] constexpr int Number() const noexcept { return number_; }
-	[[nodiscard]] constexpr bool operator==(const ActivityBarNumberBadge&) const noexcept = default;
+	[[nodiscard]] constexpr bool IsDisplayed() const noexcept { return number_ > 0; }
+	friend constexpr bool operator==(const ActivityBarNumberBadge&, const ActivityBarNumberBadge&) noexcept = default;
 
 private:
 	int number_ = 0;
@@ -106,19 +120,30 @@ private:
 [[nodiscard]] std::wstring FormatActivityBarBadge(int number);
 
 //! A physical-pixel rectangle with no dependency on Win32 types.
-struct ActivityBarRect {
-	int left = 0;
-	int top = 0;
-	int right = 0;
-	int bottom = 0;
+class ActivityBarRect {
+public:
+	constexpr ActivityBarRect() noexcept = default;
+	constexpr ActivityBarRect(int left, int top, int right, int bottom) noexcept
+		: m_left(left), m_top(top), m_right(right), m_bottom(bottom) {}
 
-	[[nodiscard]] constexpr int Width() const noexcept { return right - left; }
-	[[nodiscard]] constexpr int Height() const noexcept { return bottom - top; }
+	[[nodiscard]] constexpr int Left() const noexcept { return m_left; }
+	[[nodiscard]] constexpr int Top() const noexcept { return m_top; }
+	[[nodiscard]] constexpr int Right() const noexcept { return m_right; }
+	[[nodiscard]] constexpr int Bottom() const noexcept { return m_bottom; }
+	[[nodiscard]] constexpr int Width() const noexcept { return m_right - m_left; }
+	[[nodiscard]] constexpr int Height() const noexcept { return m_bottom - m_top; }
+	[[nodiscard]] constexpr bool Empty() const noexcept { return m_right <= m_left || m_bottom <= m_top; }
 	[[nodiscard]] constexpr bool Contains(int x, int y) const noexcept
 	{
-		return x >= left && x < right && y >= top && y < bottom;
+		return x >= m_left && x < m_right && y >= m_top && y < m_bottom;
 	}
-	[[nodiscard]] constexpr bool operator==(const ActivityBarRect&) const noexcept = default;
+	friend constexpr bool operator==(const ActivityBarRect&, const ActivityBarRect&) noexcept = default;
+
+private:
+	int m_left = 0;
+	int m_top = 0;
+	int m_right = 0;
+	int m_bottom = 0;
 };
 
 /*!
@@ -128,25 +153,25 @@ struct ActivityBarRect {
 	stay `noexcept`. They are valid until the entry list is replaced.
 */
 struct ActivityBarButtonInfo {
-	std::string_view id;
-	std::wstring_view label;
-	std::wstring_view codicon;
-	ActivityBarRect bounds{};
+	const std::string_view id;
+	const std::wstring_view label;
+	const std::wstring_view codicon;
+	const ActivityBarRect bounds{};
 	//! Absent unless a producer published one through SetViewContainerBadge.
-	std::optional<ActivityBarNumberBadge> badge;
-	ActivityBarEntryKind kind = ActivityBarEntryKind::ViewContainer;
-	bool selected = false;
-	bool hovered = false;
-	bool pressed = false;
-	bool focused = false;
-	bool enabled = true;
-	bool visible = true;
+	const std::optional<ActivityBarNumberBadge> badge;
+	const ActivityBarEntryKind kind = ActivityBarEntryKind::ViewContainer;
+	const bool selected = false;
+	const bool hovered = false;
+	const bool pressed = false;
+	const bool focused = false;
+	const bool enabled = true;
+	const bool visible = true;
 
 	[[nodiscard]] constexpr bool IsGlobalAction() const noexcept
 	{
 		return kind == ActivityBarEntryKind::GlobalAction;
 	}
-	[[nodiscard]] constexpr bool operator==(const ActivityBarButtonInfo&) const noexcept = default;
+	friend constexpr bool operator==(const ActivityBarButtonInfo&, const ActivityBarButtonInfo&) noexcept = default;
 };
 
 /*!
@@ -158,6 +183,7 @@ struct ActivityBarButtonInfo {
 */
 class ActivityBarModel final {
 public:
+	static constexpr unsigned int kDefaultDpi = 96;
 	static constexpr int kWidthDip = 42;
 	//! The vertical Activity Bar keeps the existing 42-DIP square affordance.
 	static constexpr int kButtonExtentDip = 42;
@@ -191,10 +217,12 @@ public:
 	[[nodiscard]] const std::vector<ActivityBarEntry>& Entries() const noexcept { return m_entries; }
 
 	//! Sets physical client dimensions and reflows the button strip in its current orientation.
-	void SetViewport(int widthPixels, int heightPixels, unsigned int dpi = 96) noexcept;
+	void SetViewport(int widthPixels, int heightPixels, unsigned int dpi = kDefaultDpi) noexcept
+	{
+		SetViewport(widthPixels, heightPixels, m_orientation, dpi);
+	}
 	//! Convenience overload for callers that set orientation and viewport as one layout commit.
-	void SetViewport(int widthPixels, int heightPixels, ActivityBarOrientation orientation,
-		unsigned int dpi = 96) noexcept;
+	void SetViewport(int width, int height, ActivityBarOrientation orientation, unsigned int dpi = kDefaultDpi) noexcept;
 	//! Lets the owner reflect the currently visible workbench tool. An empty id means none.
 	//! Global actions are never selected: they open menus, they do not own a ViewContainer.
 	void SetSelectedItem(std::string_view id) noexcept;
@@ -277,8 +305,10 @@ public:
 	//! Returns the preferred cross-axis extent of the bar.
 	[[nodiscard]] int GetPreferredExtentPixels() const noexcept;
 
-private:
+//! Shared client-pixel rounding for model geometry and native painting.
 	[[nodiscard]] static int ScaleDip(int dip, unsigned int dpi) noexcept;
+
+private:
 	//! An entry only participates in hit testing, focus, and invocation when it is both
 	//! present in the Activity Bar and enabled.
 	[[nodiscard]] bool IsInteractive(std::size_t index) const noexcept;
@@ -299,7 +329,7 @@ private:
 	ActivityBarOrientation m_orientation = ActivityBarOrientation::Vertical;
 	int m_widthPixels = kWidthDip;
 	int m_heightPixels = 0;
-	unsigned int m_dpi = 96;
+	unsigned int m_dpi = kDefaultDpi;
 	std::size_t m_selected = kNoIndex;
 	std::size_t m_hovered = kNoIndex;
 	std::size_t m_pressed = kNoIndex;

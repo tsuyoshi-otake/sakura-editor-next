@@ -18,6 +18,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -76,37 +77,37 @@ std::wstring ExpectedKey(std::initializer_list<std::wstring_view> fields)
 bool ConvertsDrivePathToCanonicalFileUriAndBackWithoutFilesystemResolution()
 {
 	auto uri = Uri::FromWindowsPath(L"C:\\Work Files\\\u65e5\u672c\u8a9e.txt");
-	if (!uri || uri.value->ToString() != L"file:///C:/Work%20Files/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt") return false;
-	auto path = uri.value->ToWindowsPath();
-	return path && *path.value == L"C:\\Work Files\\\u65e5\u672c\u8a9e.txt";
+	if (!uri || uri.Value()->ToString() != L"file:///C:/Work%20Files/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt") return false;
+	auto path = uri.Value()->ToWindowsPath();
+	return path && *path.Value() == L"C:\\Work Files\\\u65e5\u672c\u8a9e.txt";
 }
 
 bool ConvertsUncPathToFileUriAndBack()
 {
 	auto uri = Uri::FromWindowsPath(L"\\\\server\\share\\folder\\note.txt");
-	if (!uri || uri.value->ToString() != L"file://server/share/folder/note.txt") return false;
-	auto path = uri.value->ToWindowsPath();
-	return path && *path.value == L"\\\\server\\share\\folder\\note.txt";
+	if (!uri || uri.Value()->ToString() != L"file://server/share/folder/note.txt") return false;
+	auto path = uri.Value()->ToWindowsPath();
+	return path && *path.Value() == L"\\\\server\\share\\folder\\note.txt";
 }
 
 bool ConvertsExtendedWindowsPathsToCanonicalFileUrisAndBack()
 {
 	auto driveUri = Uri::FromWindowsPath(L"\\\\?\\C:\\workspace\\file.txt");
-	if (!driveUri || driveUri.value->ToString() != L"file:///C:/workspace/file.txt") return false;
-	auto drivePath = driveUri.value->ToWindowsPath();
-	if (!drivePath || *drivePath.value != L"C:\\workspace\\file.txt") return false;
+	if (!driveUri || driveUri.Value()->ToString() != L"file:///C:/workspace/file.txt") return false;
+	auto drivePath = driveUri.Value()->ToWindowsPath();
+	if (!drivePath || *drivePath.Value() != L"C:\\workspace\\file.txt") return false;
 
 	auto uncUri = Uri::FromWindowsPath(L"\\\\?\\UNC\\server\\share\\file.txt");
-	if (!uncUri || uncUri.value->ToString() != L"file://server/share/file.txt") return false;
-	auto uncPath = uncUri.value->ToWindowsPath();
-	return uncPath && *uncPath.value == L"\\\\server\\share\\file.txt";
+	if (!uncUri || uncUri.Value()->ToString() != L"file://server/share/file.txt") return false;
+	auto uncPath = uncUri.Value()->ToWindowsPath();
+	return uncPath && *uncPath.Value() == L"\\\\server\\share\\file.txt";
 }
 
 bool ParsesAndSerializesEncodedSpaceAndUnicode()
 {
 	auto uri = Uri::Parse(L"file:///C:/Work%20Files/%E6%97%A5%E6%9C%AC.txt");
-	return uri && uri.value->Path() == L"/C:/Work Files/\u65e5\u672c.txt"
-		&& uri.value->ToString() == L"file:///C:/Work%20Files/%E6%97%A5%E6%9C%AC.txt";
+	return uri && uri.Value()->Path() == L"/C:/Work Files/\u65e5\u672c.txt"
+		&& uri.Value()->ToString() == L"file:///C:/Work%20Files/%E6%97%A5%E6%9C%AC.txt";
 }
 
 bool ParsesComponentsAndPreservesDecodedFields()
@@ -114,14 +115,14 @@ bool ParsesComponentsAndPreservesDecodedFields()
 	const auto astral = CodeUnits({0xd801, 0xdc00});
 	auto uri = Uri::Parse(L"DeMo://Example.Test/a%20b/%C3%A9?x=%2F#%F0%90%90%80");
 	const auto expectedPath = std::wstring{L"/a b/"} + CodeUnits({0x00e9});
-	if (!uri || uri.value->Path() != expectedPath || !uri.value->Fragment() || *uri.value->Fragment() != astral) return false;
-	return uri && uri.value->Scheme() == L"demo"
-		&& uri.value->Authority() == L"Example.Test"
-		&& uri.value->HasAuthority()
-		&& uri.value->Path() == expectedPath
-		&& uri.value->Query() && *uri.value->Query() == L"x=/"
-		&& uri.value->Fragment() && *uri.value->Fragment() == astral
-		&& uri.value->ToString() == L"demo://Example.Test/a%20b/%C3%A9?x=/#%F0%90%90%80";
+	if (!uri || uri.Value()->Path() != expectedPath || !uri.Value()->Fragment() || *uri.Value()->Fragment() != astral) return false;
+	return uri && uri.Value()->Scheme() == L"demo"
+		&& uri.Value()->Authority() == L"Example.Test"
+		&& uri.Value()->HasAuthority()
+		&& uri.Value()->Path() == expectedPath
+		&& uri.Value()->Query() && *uri.Value()->Query() == L"x=/"
+		&& uri.Value()->Fragment() && *uri.Value()->Fragment() == astral
+		&& uri.Value()->ToString() == L"demo://Example.Test/a%20b/%C3%A9?x=/#%F0%90%90%80";
 }
 
 bool EncodesComponentsWithComponentSpecificPercentRules()
@@ -131,24 +132,24 @@ bool EncodesComponentsWithComponentSpecificPercentRules()
 	const auto query = std::wstring{L"q= ?"};
 	const auto fragment = std::wstring{L"f# "} + CodeUnits({0x00e9});
 	auto uri = Uri::FromComponents(L"demo", authority, path, query, fragment, true);
-	return uri && uri.value->ToString() == L"demo://%C4%B0/a%20%C3%A9%3F%23?q=%20?#f%23%20%C3%A9";
+	return uri && uri.Value()->ToString() == L"demo://%C4%B0/a%20%C3%A9%3F%23?q=%20?#f%23%20%C3%A9";
 }
 
 bool SupportsUntitledAndArbitrarySchemes()
 {
 	auto untitled = Uri::Parse(L"untitled:Untitled-1");
 	auto extension = Uri::Parse(L"git+demo://Example.Test/repository/item");
-	return untitled && untitled.value->Scheme() == L"untitled" && untitled.value->Path() == L"Untitled-1"
-		&& untitled.value->ToString() == L"untitled:Untitled-1" && extension
-		&& extension.value->Scheme() == L"git+demo" && extension.value->Authority() == L"Example.Test"
-		&& extension.value->Path() == L"/repository/item";
+	return untitled && untitled.Value()->Scheme() == L"untitled" && untitled.Value()->Path() == L"Untitled-1"
+		&& untitled.Value()->ToString() == L"untitled:Untitled-1" && extension
+		&& extension.Value()->Scheme() == L"git+demo" && extension.Value()->Authority() == L"Example.Test"
+		&& extension.Value()->Path() == L"/repository/item";
 }
 
 bool RejectsMalformedUtf8AndCesu8PercentRuns()
 {
 	struct InvalidUri {
 		const wchar_t* text;
-		EUriParseError error;
+		const EUriParseError error;
 	};
 	const std::array cases{
 		InvalidUri{L"demo://host/%C0%AF", EUriParseError::InvalidUtf8},
@@ -166,7 +167,7 @@ bool RejectsMalformedUtf8AndCesu8PercentRuns()
 	};
 	for (const auto& item : cases) {
 		auto uri = Uri::Parse(item.text);
-		if (uri || uri.error != item.error) return false;
+		if (uri || uri.Error() != item.error) return false;
 	}
 	return true;
 }
@@ -174,9 +175,9 @@ bool RejectsMalformedUtf8AndCesu8PercentRuns()
 bool PreservesQueryAndFragmentAsDistinctComponents()
 {
 	auto uri = Uri::Parse(L"demo://host/path?line=3%20and%204#section%202");
-	return uri && uri.value->Query() && uri.value->Fragment()
-		&& *uri.value->Query() == L"line=3 and 4" && *uri.value->Fragment() == L"section 2"
-		&& uri.value->ToString() == L"demo://host/path?line=3%20and%204#section%202";
+	return uri && uri.Value()->Query() && uri.Value()->Fragment()
+		&& *uri.Value()->Query() == L"line=3 and 4" && *uri.Value()->Fragment() == L"section 2"
+		&& uri.Value()->ToString() == L"demo://host/path?line=3%20and%204#section%202";
 }
 
 bool PreservesAbsentAndEmptyQueryAndFragmentValues()
@@ -186,15 +187,15 @@ bool PreservesAbsentAndEmptyQueryAndFragmentValues()
 	auto emptyFragment = Uri::Parse(L"demo://host/path#");
 	auto emptyBoth = Uri::Parse(L"demo://host/path?#");
 	return absent && emptyQuery && emptyFragment && emptyBoth
-		&& !absent.value->Query() && !absent.value->Fragment()
-		&& emptyQuery.value->Query() && emptyQuery.value->Query()->empty() && !emptyQuery.value->Fragment()
-		&& !emptyFragment.value->Query() && emptyFragment.value->Fragment() && emptyFragment.value->Fragment()->empty()
-		&& emptyBoth.value->Query() && emptyBoth.value->Query()->empty()
-		&& emptyBoth.value->Fragment() && emptyBoth.value->Fragment()->empty()
-		&& absent.value->ToString() == L"demo://host/path"
-		&& emptyQuery.value->ToString() == L"demo://host/path?"
-		&& emptyFragment.value->ToString() == L"demo://host/path#"
-		&& emptyBoth.value->ToString() == L"demo://host/path?#";
+		&& !absent.Value()->Query() && !absent.Value()->Fragment()
+		&& emptyQuery.Value()->Query() && emptyQuery.Value()->Query()->empty() && !emptyQuery.Value()->Fragment()
+		&& !emptyFragment.Value()->Query() && emptyFragment.Value()->Fragment() && emptyFragment.Value()->Fragment()->empty()
+		&& emptyBoth.Value()->Query() && emptyBoth.Value()->Query()->empty()
+		&& emptyBoth.Value()->Fragment() && emptyBoth.Value()->Fragment()->empty()
+		&& absent.Value()->ToString() == L"demo://host/path"
+		&& emptyQuery.Value()->ToString() == L"demo://host/path?"
+		&& emptyFragment.Value()->ToString() == L"demo://host/path#"
+		&& emptyBoth.Value()->ToString() == L"demo://host/path?#";
 }
 
 bool FileIdentityIsCaseInsensitiveWithoutRealPathResolution()
@@ -202,8 +203,8 @@ bool FileIdentityIsCaseInsensitiveWithoutRealPathResolution()
 	auto first = Uri::Parse(L"file:///C:/Workspace/ReadMe.md");
 	auto second = Uri::Parse(L"FILE:///c:/workspace/readme.md");
 	auto changedQuery = Uri::Parse(L"file:///c:/workspace/readme.md?view=Preview");
-	return first && second && changedQuery && UriIdentityService::IsEqual(*first.value, *second.value)
-		&& !UriIdentityService::IsEqual(*first.value, *changedQuery.value);
+	return first && second && changedQuery && UriIdentityService::IsEqual(*first.Value(), *second.Value())
+		&& !UriIdentityService::IsEqual(*first.Value(), *changedQuery.Value());
 }
 
 bool LocalhostAndAuthoritySyntaxShareLocalFileIdentity()
@@ -212,8 +213,8 @@ bool LocalhostAndAuthoritySyntaxShareLocalFileIdentity()
 	auto localhost = Uri::Parse(L"file://localhost/c:/workspace/readme.md");
 	auto authorityLess = Uri::Parse(L"file:/c:/workspace/readme.md");
 	return canonical && localhost && authorityLess
-		&& UriIdentityService::IsEqual(*canonical.value, *localhost.value)
-		&& UriIdentityService::IsEqual(*canonical.value, *authorityLess.value);
+		&& UriIdentityService::IsEqual(*canonical.Value(), *localhost.Value())
+		&& UriIdentityService::IsEqual(*canonical.Value(), *authorityLess.Value());
 }
 
 bool ComparisonKeyIsByteExactAndTracksComponentPresence()
@@ -239,10 +240,10 @@ bool ComparisonKeyIsByteExactAndTracksComponentPresence()
 	expected.push_back(kComparisonKeySeparator);
 	expected.append(L"0:");
 	expected.push_back(kComparisonKeySeparator);
-	return UriIdentityService::MakeComparisonKey(*canonical.value) == expected
-		&& UriIdentityService::MakeComparisonKey(*alias.value) == expected
-		&& UriIdentityService::IsEqual(*canonical.value, *alias.value)
-		&& !UriIdentityService::IsEqual(*canonical.value, *emptyQuery.value);
+	return UriIdentityService::MakeComparisonKey(*canonical.Value()) == expected
+		&& UriIdentityService::MakeComparisonKey(*alias.Value()) == expected
+		&& UriIdentityService::IsEqual(*canonical.Value(), *alias.Value())
+		&& !UriIdentityService::IsEqual(*canonical.Value(), *emptyQuery.Value());
 }
 
 bool NonFileCasePolicyIsExplicit()
@@ -255,12 +256,12 @@ bool NonFileCasePolicyIsExplicit()
 	if (!original || !lowerHost || !lowerPath || !lowerQuery || !lowerFragment) return false;
 
 	for (const auto policy : {ENonFileUriCasePolicy::CaseSensitive, ENonFileUriCasePolicy::CaseInsensitive}) {
-		if (!UriIdentityService::IsEqual(*original.value, *lowerHost.value, policy)
-			|| UriIdentityService::IsEqual(*original.value, *lowerQuery.value, policy)
-			|| UriIdentityService::IsEqual(*original.value, *lowerFragment.value, policy)) return false;
+		if (!UriIdentityService::IsEqual(*original.Value(), *lowerHost.Value(), policy)
+			|| UriIdentityService::IsEqual(*original.Value(), *lowerQuery.Value(), policy)
+			|| UriIdentityService::IsEqual(*original.Value(), *lowerFragment.Value(), policy)) return false;
 	}
-	return !UriIdentityService::IsEqual(*original.value, *lowerPath.value, ENonFileUriCasePolicy::CaseSensitive)
-		&& UriIdentityService::IsEqual(*original.value, *lowerPath.value, ENonFileUriCasePolicy::CaseInsensitive);
+	return !UriIdentityService::IsEqual(*original.Value(), *lowerPath.Value(), ENonFileUriCasePolicy::CaseSensitive)
+		&& UriIdentityService::IsEqual(*original.Value(), *lowerPath.Value(), ENonFileUriCasePolicy::CaseInsensitive);
 }
 
 bool FreezesUnicodeLowercaseSentinels()
@@ -278,12 +279,12 @@ bool FreezesUnicodeLowercaseSentinels()
 
 	constexpr auto policy = ENonFileUriCasePolicy::CaseInsensitive;
 	const bool passed = dotted && dottedLower && asciiI && deseretUpper && deseretLower
-		&& UriIdentityService::IsEqual(*dotted.value, *dottedLower.value, policy)
-		&& !UriIdentityService::IsEqual(*dotted.value, *asciiI.value, policy)
-		&& UriIdentityService::IsEqual(*deseretUpper.value, *deseretLower.value, policy)
-		&& UriIdentityService::MakeComparisonKey(*dotted.value, policy) == ExpectedKey({
+		&& UriIdentityService::IsEqual(*dotted.Value(), *dottedLower.Value(), policy)
+		&& !UriIdentityService::IsEqual(*dotted.Value(), *asciiI.Value(), policy)
+		&& UriIdentityService::IsEqual(*deseretUpper.Value(), *deseretLower.Value(), policy)
+		&& UriIdentityService::MakeComparisonKey(*dotted.Value(), policy) == ExpectedKey({
 			L"4:demo", L"1", L"2:i\u0307", L"5:/path", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*deseretUpper.value, policy) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*deseretUpper.Value(), policy) == ExpectedKey({
 			L"4:demo", L"1", L"4:host", std::wstring{L"3:/"} + deseretSmall, L"0", L"0:", L"0", L"0:"});
 
 	const bool restored = locale.Restore();
@@ -299,24 +300,24 @@ bool FreezesFileAndNonFileKeyFields()
 	const auto unc = Uri::Parse(L"file://Server/Share/ReadMe.TXT");
 	const auto nonFile = Uri::Parse(L"DeMo://Host/Path?Query#Frag");
 	bool passed = local && unc && nonFile
-		&& UriIdentityService::MakeComparisonKey(*local.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*local.Value()) == ExpectedKey({
 			L"4:file", L"1", L"0:", L"14:/c:/readme.txt", L"1", L"5:Query", L"1", L"4:Frag"})
-		&& UriIdentityService::MakeComparisonKey(*unc.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*unc.Value()) == ExpectedKey({
 			L"4:file", L"1", L"6:server", L"17:/share/readme.txt", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*nonFile.value, ENonFileUriCasePolicy::CaseSensitive) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*nonFile.Value(), ENonFileUriCasePolicy::CaseSensitive) == ExpectedKey({
 			L"4:demo", L"1", L"4:host", L"5:/Path", L"1", L"5:Query", L"1", L"4:Frag"})
-		&& UriIdentityService::MakeComparisonKey(*nonFile.value, ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*nonFile.Value(), ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
 			L"4:demo", L"1", L"4:host", L"5:/path", L"1", L"5:Query", L"1", L"4:Frag"});
 
 	const auto cyrillic = Uri::Parse(L"file:///C:/\u0414.txt");
 	const auto latinCapital = Uri::Parse(L"file:///C:/\u00c9.txt");
 	const auto latinSmall = Uri::Parse(L"file:///C:/\u00e9.txt");
 	passed = passed && cyrillic && latinCapital && latinSmall
-		&& UriIdentityService::MakeComparisonKey(*cyrillic.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*cyrillic.Value()) == ExpectedKey({
 			L"4:file", L"1", L"0:", L"9:/c:/\u0434.txt", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*latinCapital.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*latinCapital.Value()) == ExpectedKey({
 			L"4:file", L"1", L"0:", L"9:/c:/\u00e9.txt", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::IsEqual(*latinCapital.value, *latinSmall.value);
+		&& UriIdentityService::IsEqual(*latinCapital.Value(), *latinSmall.Value());
 
 	const bool restored = locale.Restore();
 	return passed && restored;
@@ -326,7 +327,7 @@ bool CheckNonFilePathFold(std::wstring_view input, std::wstring_view expectedFol
 {
 	const auto uri = Uri::Parse(std::wstring{L"demo://host/"}.append(input));
 	if (!uri) return false;
-	const auto key = UriIdentityService::MakeComparisonKey(*uri.value, ENonFileUriCasePolicy::CaseInsensitive);
+	const auto key = UriIdentityService::MakeComparisonKey(*uri.Value(), ENonFileUriCasePolicy::CaseInsensitive);
 	const auto pathField = (std::to_wstring(1 + expectedFold.size()) + L":/").append(expectedFold);
 	return key == ExpectedKey({L"4:demo", L"1", L"4:host", pathField, L"0", L"0:", L"0", L"0:"});
 }
@@ -416,12 +417,12 @@ bool AppliesFinalSigmaContextLikeVsCode()
 		const auto uri = Uri::FromComponents(L"demo", L"host", std::wstring{path}, std::nullopt, std::nullopt, true);
 		if (!uri) return false;
 		const auto pathField = (std::to_wstring(expected.size()) + L":").append(expected);
-		const auto key = UriIdentityService::MakeComparisonKey(*uri.value, ENonFileUriCasePolicy::CaseInsensitive);
+		const auto key = UriIdentityService::MakeComparisonKey(*uri.Value(), ENonFileUriCasePolicy::CaseInsensitive);
 		if (key != ExpectedKey({L"4:demo", L"1", L"4:host", pathField, L"0", L"0:", L"0", L"0:"})) return false;
 	}
 
 	const auto file = Uri::Parse(L"file:///C:/\u0391\u03a3.txt");
-	return file && UriIdentityService::MakeComparisonKey(*file.value) == ExpectedKey({
+	return file && UriIdentityService::MakeComparisonKey(*file.Value()) == ExpectedKey({
 		L"4:file", L"1", L"0:", L"10:/c:/\u03b1\u03c3.txt", L"0", L"0:", L"0", L"0:"});
 }
 
@@ -444,7 +445,7 @@ bool FileIdentityFoldsLatin1AndSupplementaryCapitals()
 	for (const auto& [input, expected] : folds) {
 		const auto upper = parseFile(input);
 		const auto lower = parseFile(expected);
-		if (!upper || !lower || !UriIdentityService::IsEqual(*upper.value, *lower.value)) return false;
+		if (!upper || !lower || !UriIdentityService::IsEqual(*upper.Value(), *lower.Value())) return false;
 	}
 
 	const auto dotted = parseFile(L"\u0130");
@@ -452,8 +453,8 @@ bool FileIdentityFoldsLatin1AndSupplementaryCapitals()
 	const auto capitalSharpS = parseFile(L"\u1e9e");
 	const auto doubleS = parseFile(L"ss");
 	return dotted && asciiI && capitalSharpS && doubleS
-		&& !UriIdentityService::IsEqual(*dotted.value, *asciiI.value)
-		&& !UriIdentityService::IsEqual(*capitalSharpS.value, *doubleS.value);
+		&& !UriIdentityService::IsEqual(*dotted.Value(), *asciiI.Value())
+		&& !UriIdentityService::IsEqual(*capitalSharpS.Value(), *doubleS.Value());
 }
 
 bool NonFileHostIsLowercasedUnderEveryPathPolicy()
@@ -465,10 +466,10 @@ bool NonFileHostIsLowercasedUnderEveryPathPolicy()
 
 	const auto sensitiveKey = ExpectedKey({
 		L"4:demo", L"1", L"9:host:8042", L"5:/Path", L"0", L"0:", L"0", L"0:"});
-	return UriIdentityService::MakeComparisonKey(*upperHost.value) == sensitiveKey
-		&& UriIdentityService::MakeComparisonKey(*mixedHost.value) == sensitiveKey
-		&& !UriIdentityService::IsEqual(*upperHost.value, *lowerPath.value)
-		&& UriIdentityService::MakeComparisonKey(*upperHost.value, ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
+	return UriIdentityService::MakeComparisonKey(*upperHost.Value()) == sensitiveKey
+		&& UriIdentityService::MakeComparisonKey(*mixedHost.Value()) == sensitiveKey
+		&& !UriIdentityService::IsEqual(*upperHost.Value(), *lowerPath.Value())
+		&& UriIdentityService::MakeComparisonKey(*upperHost.Value(), ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
 			L"4:demo", L"1", L"9:host:8042", L"5:/path", L"0", L"0:", L"0", L"0:"});
 }
 
@@ -479,14 +480,14 @@ bool UserinfoKeepsItsCaseWhileTheHostFolds()
 	const auto userOnly = Uri::Parse(L"demo://User@Host/Path");
 	const auto decodedAt = Uri::Parse(L"demo://User:p%40Ss@Host/Path");
 	return upperUserinfo && lowerUserinfo && userOnly && decodedAt
-		&& UriIdentityService::MakeComparisonKey(*upperUserinfo.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*upperUserinfo.Value()) == ExpectedKey({
 			L"4:file", L"1", L"16:User:Pass@server", L"5:/c:/x", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*lowerUserinfo.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*lowerUserinfo.Value()) == ExpectedKey({
 			L"4:file", L"1", L"16:user:pass@server", L"5:/c:/x", L"0", L"0:", L"0", L"0:"})
-		&& !UriIdentityService::IsEqual(*upperUserinfo.value, *lowerUserinfo.value)
-		&& UriIdentityService::MakeComparisonKey(*userOnly.value, ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
+		&& !UriIdentityService::IsEqual(*upperUserinfo.Value(), *lowerUserinfo.Value())
+		&& UriIdentityService::MakeComparisonKey(*userOnly.Value(), ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
 			L"4:demo", L"1", L"9:User@host", L"5:/path", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*decodedAt.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*decodedAt.Value()) == ExpectedKey({
 			L"4:demo", L"1", L"14:User:p@ss@host", L"5:/Path", L"0", L"0:", L"0", L"0:"});
 }
 
@@ -499,12 +500,12 @@ bool QueryAndFragmentCaseSurvivesEveryPathPolicy()
 	if (!original || !lowerQuery || !lowerFragment || !file) return false;
 
 	for (const auto policy : {ENonFileUriCasePolicy::CaseSensitive, ENonFileUriCasePolicy::CaseInsensitive}) {
-		if (UriIdentityService::IsEqual(*original.value, *lowerQuery.value, policy)
-			|| UriIdentityService::IsEqual(*original.value, *lowerFragment.value, policy)) return false;
+		if (UriIdentityService::IsEqual(*original.Value(), *lowerQuery.Value(), policy)
+			|| UriIdentityService::IsEqual(*original.Value(), *lowerFragment.Value(), policy)) return false;
 	}
-	return UriIdentityService::MakeComparisonKey(*original.value, ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
+	return UriIdentityService::MakeComparisonKey(*original.Value(), ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
 		L"4:demo", L"1", L"4:host", L"5:/path", L"1", L"10:Name=Value", L"1", L"6:Anchor"})
-		&& UriIdentityService::MakeComparisonKey(*file.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*file.Value()) == ExpectedKey({
 			L"4:file", L"1", L"0:", L"5:/c:/x", L"1", L"1:Q", L"1", L"1:F"});
 }
 
@@ -512,25 +513,25 @@ bool DriveLetterPrefixFoldsForNonHttpSchemesLikeVsCode()
 {
 	const auto matches = [](std::wstring_view input, std::initializer_list<std::wstring_view> fields) {
 		const auto uri = Uri::Parse(input);
-		return uri && UriIdentityService::MakeComparisonKey(*uri.value) == ExpectedKey(fields);
+		return uri && UriIdentityService::MakeComparisonKey(*uri.Value()) == ExpectedKey(fields);
 	};
 	const auto upperDrive = Uri::Parse(L"demo://host/C:/Path");
 	const auto lowerDrive = Uri::Parse(L"demo://host/c:/Path");
 	const auto lowerPath = Uri::Parse(L"demo://host/c:/path");
 	const auto https = Uri::Parse(L"https://host/C:/Path");
 	return upperDrive && lowerDrive && lowerPath && https
-		&& UriIdentityService::MakeComparisonKey(*upperDrive.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*upperDrive.Value()) == ExpectedKey({
 			L"4:demo", L"1", L"4:host", L"8:/c:/Path", L"0", L"0:", L"0", L"0:"})
 		&& matches(L"demo:C:Path", {L"4:demo", L"0", L"0:", L"6:c:Path", L"0", L"0:", L"0", L"0:"})
 		&& matches(L"demo:/C:", {L"4:demo", L"0", L"0:", L"3:/c:", L"0", L"0:", L"0", L"0:"})
 		&& matches(L"demo:/a/C:/Path", {L"4:demo", L"0", L"0:", L"10:/a/C:/Path", L"0", L"0:", L"0", L"0:"})
 		&& matches(L"http://host/C:/Path", {L"4:http", L"1", L"4:host", L"8:/C:/Path", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*https.value) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*https.Value()) == ExpectedKey({
 			L"5:https", L"1", L"4:host", L"8:/C:/Path", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::MakeComparisonKey(*https.value, ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
+		&& UriIdentityService::MakeComparisonKey(*https.Value(), ENonFileUriCasePolicy::CaseInsensitive) == ExpectedKey({
 			L"5:https", L"1", L"4:host", L"8:/c:/path", L"0", L"0:", L"0", L"0:"})
-		&& UriIdentityService::IsEqual(*upperDrive.value, *lowerDrive.value)
-		&& !UriIdentityService::IsEqual(*upperDrive.value, *lowerPath.value);
+		&& UriIdentityService::IsEqual(*upperDrive.Value(), *lowerDrive.Value())
+		&& !UriIdentityService::IsEqual(*upperDrive.Value(), *lowerPath.Value());
 }
 
 bool RejectsInvalidComponentConstructionExplicitly()
@@ -540,11 +541,11 @@ bool RejectsInvalidComponentConstructionExplicitly()
 	auto pathWithoutLeadingSlash = Uri::FromComponents(L"demo", L"host", L"path", std::nullopt, std::nullopt, true);
 	auto invalidQuery = Uri::FromComponents(L"demo", L"", L"/path", CodeUnits({0x1f}), std::nullopt, true);
 	auto invalidFragment = Uri::FromComponents(L"demo", L"", L"/path", std::nullopt, CodeUnits({0xd800}), true);
-	return !invalidScheme && invalidScheme.error == EUriParseError::InvalidScheme
-		&& !authorityWithoutMarker && authorityWithoutMarker.error == EUriParseError::InvalidAuthority
-		&& !pathWithoutLeadingSlash && pathWithoutLeadingSlash.error == EUriParseError::InvalidPath
-		&& !invalidQuery && invalidQuery.error == EUriParseError::InvalidQuery
-		&& !invalidFragment && invalidFragment.error == EUriParseError::InvalidFragment;
+	return !invalidScheme && invalidScheme.Error() == EUriParseError::InvalidScheme
+		&& !authorityWithoutMarker && authorityWithoutMarker.Error() == EUriParseError::InvalidAuthority
+		&& !pathWithoutLeadingSlash && pathWithoutLeadingSlash.Error() == EUriParseError::InvalidPath
+		&& !invalidQuery && invalidQuery.Error() == EUriParseError::InvalidQuery
+		&& !invalidFragment && invalidFragment.Error() == EUriParseError::InvalidFragment;
 }
 
 bool RejectsInvalidUriAndWindowsPathInputsExplicitly()
@@ -555,20 +556,42 @@ bool RejectsInvalidUriAndWindowsPathInputsExplicitly()
 	auto relativePath = Uri::FromWindowsPath(L"relative\\file.txt");
 	auto devicePath = Uri::FromWindowsPath(L"\\\\.\\pipe\\sakura");
 	auto emptyUncShare = Uri::FromWindowsPath(L"\\\\server\\\\file.txt");
-	return !noScheme && noScheme.error == EUriParseError::InvalidPath
-		&& !malformedPercent && malformedPercent.error == EUriParseError::InvalidPercentEncoding
-		&& !malformedUtf8 && malformedUtf8.error == EUriParseError::InvalidUtf8
-		&& !relativePath && relativePath.error == EUriParseError::InvalidWindowsPath
-		&& !devicePath && devicePath.error == EUriParseError::InvalidWindowsPath
-		&& !emptyUncShare && emptyUncShare.error == EUriParseError::InvalidWindowsPath;
+	return !noScheme && noScheme.Error() == EUriParseError::InvalidPath
+		&& !malformedPercent && malformedPercent.Error() == EUriParseError::InvalidPercentEncoding
+		&& !malformedUtf8 && malformedUtf8.Error() == EUriParseError::InvalidUtf8
+		&& !relativePath && relativePath.Error() == EUriParseError::InvalidWindowsPath
+		&& !devicePath && devicePath.Error() == EUriParseError::InvalidWindowsPath
+		&& !emptyUncShare && emptyUncShare.Error() == EUriParseError::InvalidWindowsPath;
+}
+
+bool TransfersOnlySuccessfulConversionsAndPreservesTypedErrors()
+{
+	auto uri = Uri::FromWindowsPath(L"C:\\Work\\a file.txt");
+	if (!uri || uri.Error() != EUriParseError::None) return false;
+	auto path = std::move(uri).TakeValue().ToWindowsPath();
+	if (!path || path.Error() != EUriWindowsPathError::None
+		|| std::move(path).TakeValue() != L"C:\\Work\\a file.txt") return false;
+
+	auto nonFile = Uri::Parse(L"untitled:note");
+	if (!nonFile) return false;
+	auto unsupported = nonFile.Value()->ToWindowsPath();
+	if (unsupported || unsupported.Error() != EUriWindowsPathError::NotFileUri
+		|| std::move(unsupported).ToOptional()) return false;
+
+	auto invalid = Uri::Parse(L"file:///no-drive");
+	if (!invalid) return false;
+	auto invalidPath = invalid.Value()->ToWindowsPath();
+	return !invalidPath && !invalidPath.Value() && invalidPath.Error() == EUriWindowsPathError::InvalidFileUri
+		&& !Uri::Parse(L"bad%").ToOptional();
 }
 
 struct TestCase {
-	std::string_view name;
-	bool (*run)();
+	const std::string_view name;
+	bool (*const run)();
 };
 
 constexpr std::array kTests{
+	TestCase{"TransfersOnlySuccessfulConversionsAndPreservesTypedErrors", TransfersOnlySuccessfulConversionsAndPreservesTypedErrors},
 	TestCase{"ConvertsDrivePathToCanonicalFileUriAndBackWithoutFilesystemResolution", ConvertsDrivePathToCanonicalFileUriAndBackWithoutFilesystemResolution},
 	TestCase{"ConvertsUncPathToFileUriAndBack", ConvertsUncPathToFileUriAndBack},
 	TestCase{"ConvertsExtendedWindowsPathsToCanonicalFileUrisAndBack", ConvertsExtendedWindowsPathsToCanonicalFileUrisAndBack},

@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace platform::harnessbridge {
@@ -17,16 +18,16 @@ namespace platform::harnessbridge {
 //! Protocol-leaf copy of a terminal coordinate. The terminal adapter performs
 //! the conversion so this type never depends on a model, session, or HWND.
 struct HarnessBridgeTargetDescriptor final {
-	std::string profileId;
-	std::uint64_t profileGeneration{};
-	std::array<std::uint8_t, 16> editorId{};
-	std::uint64_t bridgeEpoch{};
-	std::uint64_t runtimeGeneration{};
-	std::uint64_t instanceGeneration{};
-	std::uint64_t sessionId{};
-	std::uint64_t windowId{};
-	std::uint64_t paneId{};
-	std::uint64_t instanceId{};
+	const std::string profileId;
+	const std::uint64_t profileGeneration{};
+	const std::array<std::uint8_t, 16> editorId{};
+	const std::uint64_t bridgeEpoch{};
+	const std::uint64_t runtimeGeneration{};
+	const std::uint64_t instanceGeneration{};
+	const std::uint64_t sessionId{};
+	const std::uint64_t windowId{};
+	const std::uint64_t paneId{};
+	const std::uint64_t instanceId{};
 
 	friend bool operator==(const HarnessBridgeTargetDescriptor&,
 		const HarnessBridgeTargetDescriptor&) = default;
@@ -158,18 +159,42 @@ constexpr bool HasGrant(EHarnessGrant grants, EHarnessGrant grant) noexcept
 	return (grants & grant) == grant;
 }
 
-struct HarnessBridgeFrameHeader final {
-	std::uint16_t majorVersion = kHarnessBridgeMajorVersion;
-	std::uint16_t minorVersion = kHarnessBridgeMinorVersion;
-	EHarnessBridgeFrameKind kind = EHarnessBridgeFrameKind::Error;
-	EHarnessBridgeFrameFlags flags = EHarnessBridgeFrameFlags::None;
-	std::uint64_t requestId = 0;
-	std::uint64_t bridgeEpoch = 0;
+class HarnessBridgeFrameHeader final {
+public:
+	HarnessBridgeFrameHeader() = default;
+	constexpr HarnessBridgeFrameHeader(std::uint16_t major, std::uint16_t minor, EHarnessBridgeFrameKind kind,
+		EHarnessBridgeFrameFlags flags, std::uint64_t requestId, std::uint64_t epoch) noexcept
+		: m_major(major), m_minor(minor), m_kind(kind), m_flags(flags), m_requestId(requestId), m_epoch(epoch) {}
+	[[nodiscard]] std::uint16_t MajorVersion() const noexcept { return m_major; }
+	[[nodiscard]] std::uint16_t MinorVersion() const noexcept { return m_minor; }
+	[[nodiscard]] EHarnessBridgeFrameKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] EHarnessBridgeFrameFlags Flags() const noexcept { return m_flags; }
+	[[nodiscard]] std::uint64_t RequestId() const noexcept { return m_requestId; }
+	[[nodiscard]] std::uint64_t BridgeEpoch() const noexcept { return m_epoch; }
+private:
+	std::uint16_t m_major{ kHarnessBridgeMajorVersion }, m_minor{ kHarnessBridgeMinorVersion };
+	EHarnessBridgeFrameKind m_kind{ EHarnessBridgeFrameKind::Error };
+	EHarnessBridgeFrameFlags m_flags{ EHarnessBridgeFrameFlags::None };
+	std::uint64_t m_requestId{}, m_epoch{};
 };
 
-struct HarnessBridgeFrame final {
-	HarnessBridgeFrameHeader header;
-	std::vector<std::uint8_t> payload;
+//! A frame is replaced as a unit. The correlation, direction and epoch
+//! cannot be changed independently of the payload accepted by the decoder.
+class HarnessBridgeFrame final {
+public:
+	HarnessBridgeFrame() = default;
+	HarnessBridgeFrame(HarnessBridgeFrameHeader header, std::vector<std::uint8_t> payload) noexcept
+		: m_header(header), m_payload(std::move(payload)) {}
+	[[nodiscard]] static HarnessBridgeFrame Request(EHarnessBridgeFrameKind kind, std::uint64_t requestId,
+		std::uint64_t epoch, std::vector<std::uint8_t> payload) noexcept {
+		return { { kHarnessBridgeMajorVersion, kHarnessBridgeMinorVersion, kind, EHarnessBridgeFrameFlags::Request,
+			requestId, epoch }, std::move(payload) };
+	}
+	[[nodiscard]] const HarnessBridgeFrameHeader& Header() const noexcept { return m_header; }
+	[[nodiscard]] const auto& Payload() const noexcept { return m_payload; }
+private:
+	HarnessBridgeFrameHeader m_header;
+	std::vector<std::uint8_t> m_payload;
 };
 
 enum class EHarnessBridgeEncodeOutcome : std::uint8_t {
@@ -179,8 +204,8 @@ enum class EHarnessBridgeEncodeOutcome : std::uint8_t {
 	PayloadTooLarge,
 };
 struct HarnessBridgeEncodeResult final {
-	EHarnessBridgeEncodeOutcome outcome = EHarnessBridgeEncodeOutcome::InvalidHeader;
-	std::vector<std::uint8_t> bytes;
+	const EHarnessBridgeEncodeOutcome outcome = EHarnessBridgeEncodeOutcome::InvalidHeader;
+	const std::vector<std::uint8_t> bytes;
 };
 
 enum class EHarnessBridgeDecodeOutcome : std::uint8_t {
@@ -197,8 +222,19 @@ enum class EHarnessBridgeDecodeOutcome : std::uint8_t {
 	InvalidDirection,
 };
 struct HarnessBridgeDecodeResult final {
-	EHarnessBridgeDecodeOutcome outcome = EHarnessBridgeDecodeOutcome::NeedMoreData;
-	std::vector<HarnessBridgeFrame> frames;
+	HarnessBridgeDecodeResult(EHarnessBridgeDecodeOutcome state, std::vector<HarnessBridgeFrame> frames) noexcept
+		: outcome(state), m_frames(std::move(frames)) {}
+	const EHarnessBridgeDecodeOutcome outcome;
+	[[nodiscard]] const auto& Frames() const noexcept { return m_frames; }
+	//! The named pipe path expects exactly one complete frame per transfer.
+	[[nodiscard]] bool TakeSingle(HarnessBridgeFrame& frame) && noexcept {
+		if (outcome != EHarnessBridgeDecodeOutcome::Decoded || m_frames.size() != 1) return false;
+		frame = std::move(m_frames.front());
+		m_frames.clear();
+		return true;
+	}
+private:
+	std::vector<HarnessBridgeFrame> m_frames;
 };
 
 HarnessBridgeEncodeResult EncodeHarnessBridgeFrame(const HarnessBridgeFrame& frame);
@@ -236,9 +272,15 @@ enum class EHarnessBridgeFieldTag : std::uint16_t {
 	HopCount = 17,
 };
 
-struct HarnessBridgeField final {
-	std::uint16_t tag = 0;
-	std::vector<std::uint8_t> value;
+class HarnessBridgeField final {
+public:
+	HarnessBridgeField(std::uint16_t tag, std::vector<std::uint8_t> bytes) noexcept
+		: m_tag(tag), m_value(std::move(bytes)) {}
+	[[nodiscard]] std::uint16_t Tag() const noexcept { return m_tag; }
+	[[nodiscard]] const auto& Value() const noexcept { return m_value; }
+private:
+	std::uint16_t m_tag;
+	std::vector<std::uint8_t> m_value;
 };
 using HarnessBridgeFields = std::vector<HarnessBridgeField>;
 
@@ -252,8 +294,16 @@ enum class EHarnessBridgeFieldDecodeOutcome : std::uint8_t {
 	FieldTooLarge,
 };
 struct HarnessBridgeFieldDecodeResult final {
-	EHarnessBridgeFieldDecodeOutcome outcome = EHarnessBridgeFieldDecodeOutcome::Decoded;
-	HarnessBridgeFields fields;
+	HarnessBridgeFieldDecodeResult(EHarnessBridgeFieldDecodeOutcome state, HarnessBridgeFields fields) noexcept
+		: outcome(state), m_fields(std::move(fields)) {}
+	const EHarnessBridgeFieldDecodeOutcome outcome;
+	[[nodiscard]] const HarnessBridgeFields& Fields() const noexcept { return m_fields; }
+	[[nodiscard]] std::optional<HarnessBridgeFields> TakeDecoded() && noexcept {
+		if (outcome != EHarnessBridgeFieldDecodeOutcome::Decoded) return std::nullopt;
+		return std::move(m_fields);
+	}
+private:
+	HarnessBridgeFields m_fields;
 };
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeFields(const HarnessBridgeFields& fields);

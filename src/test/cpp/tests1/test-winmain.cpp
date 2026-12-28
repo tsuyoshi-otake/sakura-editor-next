@@ -5,6 +5,9 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "platform/process/ChildProcessLaunch.h"
+#include "cxx/WindowMessage.hpp"
+#include <bit>
 
 #include <atomic>
 #include <condition_variable>
@@ -23,11 +26,18 @@
 #include "basis/CMyString.h"
 #include "mem/CNativeW.h"
 #include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataAbiContract.h>
+#include <cstring>
+#include <span>
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "env/CSakuraEnvironment.h"
 #include "util/file.h"
 #include "config/system_constants.h"
 #include "_main/CCommandLine.h"
 #include "_main/CControlProcess.h"
+#include "_main/CControlTray.h"
+#include "env/CShareData.h"
+#include <stdexcept>
 
 #include "testing/StartEditorProcess.hpp"
 #include "dlg/ModalDialogCloser.hpp"
@@ -42,7 +52,7 @@ void extract_zip_resource(WORD id, const std::optional<std::filesystem::path>& o
 
 namespace cxx {
 
-HWND	FindWindowW(std::wstring_view className, const std::optional<std::wstring>& optWindowName = std::nullopt);
+WindowMessage::Handle FindWindowW(std::wstring_view className, const std::optional<std::wstring>& optWindowName = std::nullopt);
 
 /*!
  * @brief システムエラーを例外として発生させる
@@ -94,7 +104,7 @@ void writeTextFile(
 	// 各行を書き込む
 	for (const auto& line : lines) {
 		if (!line.empty()) {
-			fs.write(LPCSTR(std::data(line)), std::size(line));
+			fs.write(reinterpret_cast<const char*>(line.data()), std::size(line));
 		}
 		fs << "\r\n";
 	}
@@ -207,10 +217,10 @@ public:
 		HANDLE hProcess,
 		DWORD dwProcessId,
 		DWORD dwThreadId,
-		HWND hWnd
+		WindowMessage::Handle window
 	)
 		: Base(hProcess, dwProcessId, dwThreadId)
-		, hWnd(hWnd)
+		, m_window(window)
 	{
 	}
 
@@ -220,7 +230,10 @@ public:
 	EditorProcessHolder(Me&& other) noexcept = default;
 	Me& operator=(Me&& rhs) noexcept = default;
 
-	HWND hWnd;
+	[[nodiscard]] WindowMessage::Handle Window() const noexcept { return m_window; }
+
+private:
+	WindowMessage::Handle m_window;
 };
 
 } // namespace cxx
@@ -292,30 +305,15 @@ cxx::ProcessHolder CreateSakuraProcess(
 		}
 	}
 
-	// プロセス情報（出力用構造体なので値は入れない）
-	PROCESS_INFORMATION pi{};
-
 	// コントロールプロセスを起動する
-	if (!::CreateProcessW(
-		exePath.c_str(),	// 実行可能モジュールパス
-		lpszCommandLine,	// コマンドラインバッファ
-		nullptr,			// プロセスのセキュリティ記述子
-		nullptr,			// スレッドのセキュリティ記述子
-		FALSE,				// ハンドルの継承オプション(継承させない)
-		dwCreationFlag,		// 作成のフラグ
-		nullptr,			// 環境変数(変更しない)
-		lpszWorkingDir,		// カレントディレクトリ(変更しない)
-		&si,				// スタートアップ情報
-		&pi					// プロセス情報(作成されたプロセス情報を格納する構造体)
-	))
-	{
-		cxx::raise_system_error("create process failed.");
+	platform::process::ChildProcessLaunch child;
+	const auto error = child.Start(exePath.c_str(), lpszCommandLine, si, dwCreationFlag, lpszWorkingDir);
+	if (error != ERROR_SUCCESS) {
+		throw std::system_error(int(error), std::system_category(), "create process failed.");
 	}
 
-	// 開いたハンドルは使わないので閉じておく
-	::CloseHandle(pi.hThread);
-
-	return cxx::ProcessHolder{ pi.hProcess, pi.dwProcessId, pi.dwThreadId };
+	const auto& pi = child.Info();
+	return cxx::ProcessHolder{ child.ReleaseProcess(), pi.dwProcessId, pi.dwThreadId };
 }
 
 /*!
@@ -332,7 +330,7 @@ cxx::ProcessHolder CreateControlProcess(std::wstring_view profileName)
 	initEventName += profileName;
 
 	// プロセス起動前に初期化完了イベントを作成する
-	cxx::HandleHolder hEvent = ::CreateEventW(nullptr, TRUE, FALSE, initEventName);
+	cxx::HandleHolder hEvent{ ::CreateEventW(nullptr, TRUE, FALSE, initEventName) };
 	if (!hEvent || ERROR_ALREADY_EXISTS == ::GetLastError()) {
 		cxx::raise_system_error("create event failed.");
 	}
@@ -392,26 +390,22 @@ cxx::ProcessHolder CreateSakuraProcess(
 	return cxx::ProcessHolder{ ep.release(), ep.dwProcessId, ep.dwThreadId };
 }
 
-/*!
- * @brief 編集ウィンドウを列挙するコールバック関数
- *
- * @param hWnd 列挙されたウィンドウのハンドル
- * @param lParam 列挙の呼び出し元から渡されたパラメータ（HWND* を期待）
- * @retval TRUE 列挙続行（編集ウィンドウではなかった。）
- * @retval FALSE 列挙停止（編集ウィンドウが見付かった。）
- */
-BOOL CALLBACK EnumEditorWindowProc(
-	_In_ HWND   hWnd,
-	_In_ LPARAM lParam
-)
+//! EnumThreadWindows borrows the output slot for this synchronous search.
+static cxx::WindowMessage::Handle FindEditorWindow(DWORD thread)
 {
-	if (!hWnd || !lParam || !IsSakuraMainWindow(hWnd)) return TRUE;	// 検索続行
+	using Message = cxx::WindowMessage;
+	struct Search final {
+		static BOOL CALLBACK Visit(Message::Handle window, Message::Long context)
+		{
+			if (!window || !context || !IsSakuraMainWindow(window)) return TRUE;
+			*std::bit_cast<Message::Handle*>(context) = window;
+			return FALSE;
+		}
+	};
 
-	auto phWndFound = std::bit_cast<HWND*>(lParam);
-
-	*phWndFound = hWnd;
-
-	return FALSE;
+	Message::Handle found = nullptr;
+	::EnumThreadWindows(thread, Search::Visit, Message::ToLong(&found));
+	return found;
 }
 
 /*!
@@ -451,7 +445,7 @@ cxx::EditorProcessHolder CreateEditorProcess(
 	auto ep = CreateSakuraProcess(si, commandArgs, std::nullopt, profileName, dwCreationFlag);
 	EXPECT_THAT(ep, NotNull());
 
-	if (!sync) return cxx::EditorProcessHolder{ ep.release(), ep.dwProcessId, ep.dwThreadId, HWND(nullptr) };
+	if (!sync) return cxx::EditorProcessHolder{ ep.release(), ep.dwProcessId, ep.dwThreadId, nullptr };
 
 	// エディターのメインスレッドを開く
 	cxx::HandleHolder hThread{ ::OpenThread(THREAD_SUSPEND_RESUME, FALSE, ep.dwThreadId) };
@@ -470,11 +464,7 @@ cxx::EditorProcessHolder CreateEditorProcess(
 	}
 
 	// メインウインドウを取得する
-	HWND hWndFound = nullptr;
-
-	// スレッドに含まれるウインドウを列挙する
-	::EnumThreadWindows(ep.dwThreadId, EnumEditorWindowProc, LPARAM(&hWndFound));
-
+	const auto hWndFound = FindEditorWindow(ep.dwThreadId);
 	EXPECT_THAT(hWndFound, NotNull());
 
 	// プロセスオブジェクトを返す
@@ -482,14 +472,21 @@ cxx::EditorProcessHolder CreateEditorProcess(
 }
 
 //! 外部ウインドウにクローズを要求する
-void RequestForeignWindowClose(HWND hWnd)
+void RequestForeignWindowClose(cxx::WindowMessage::Handle window, DWORD expectedProcess)
 {
-	// ウインドウが閉じられるまで繰り返す
-	while (::IsWindow(hWnd)) {
-		// プロセス間通信なのでポストする
-		::PostMessageW(hWnd, WM_CLOSE, 0, 0);
-
-		// 少し待つ
+	// A delayed reply can race window destruction and handle recycling.
+	// Only address the same process and stop if the original window is gone.
+	const auto deadline = ::GetTickCount64() + 30000;
+	for (;;) {
+		DWORD actualProcess{};
+		if (!::GetWindowThreadProcessId(window, &actualProcess)) return;
+		if (actualProcess != expectedProcess) return;
+		if (::GetTickCount64() >= deadline) {
+			throw std::runtime_error("test window did not close within 30 seconds");
+		}
+		if (!::PostMessageW(window, WM_CLOSE, 0, 0) && ::GetLastError() != ERROR_INVALID_WINDOW_HANDLE) {
+			cxx::raise_system_error("could not request test window close");
+		}
 		::Sleep(100);
 	}
 }
@@ -517,7 +514,7 @@ void TerminateControlProcess(
 		}
 
 		// トレイウインドウにクローズを要求する
-		RequestForeignWindowClose(hTrayWnd);
+		RequestForeignWindowClose(hTrayWnd, dwControlProcessId);
 	}
 
 	// プロセス情報の問い合せを行うためのハンドルを開く
@@ -546,9 +543,7 @@ namespace winmain {
  * 始動前に設定ファイルを削除するようにしている。
  * テスト実行後に設定ファイルを残しておく意味はないので終了後も削除している。
  */
-template<class T>
-struct TWinMainTest : public T, public window::UiaTestSuite {
-	using Base = T;
+struct WinMainTestBase : public ::testing::Test, public window::UiaTestSuite {
 
 	/*!
 	 * テスト用ファイルのパス
@@ -594,9 +589,9 @@ struct TWinMainTest : public T, public window::UiaTestSuite {
 	 *
 	 * GetIniFileNameを使ってtests1.iniのパスを取得する。
 	 */
-	std::filesystem::path iniPath;
+	std::filesystem::path iniPath{};
 
-	virtual ~TWinMainTest() = default;
+	~WinMainTestBase() override = default;
 
 	virtual std::wstring_view GetProfileName() const = 0;
 
@@ -681,7 +676,7 @@ struct TWinMainTest : public T, public window::UiaTestSuite {
  * 始動前に設定ファイルを削除するようにしている。
  * テスト実行後に設定ファイルを残しておく意味はないので終了後も削除している。
  */
-struct WinMainTest : public TWinMainTest<::testing::TestWithParam<std::wstring_view>> {
+struct WinMainTest : public WinMainTestBase, public ::testing::WithParamInterface<std::wstring_view> {
 	std::wstring_view GetProfileName() const override {
 		return GetParam();
 	}
@@ -978,7 +973,7 @@ INSTANTIATE_TEST_SUITE_P(WinMain
  * 始動前に設定ファイルを削除するようにしている。
  * テスト実行後に設定ファイルを残しておく意味はないので終了後も削除している。
  */
-struct WinMainFuncTest : public TWinMainTest<::testing::Test> {
+struct WinMainFuncTest : public WinMainTestBase {
 	std::wstring_view GetProfileName() const override {
 		return L"";
 	}
@@ -1037,13 +1032,13 @@ TEST_F(WinMainFuncTest, CreateControlProcess102)
 
 	// ファイルマッピングオブジェクトをマップする
 	using MappedDataHolder = cxx::ResourceHolder<&::UnmapViewOfFile, DLLSHAREDATA*>;
-	MappedDataHolder mappedData = (DLLSHAREDATA*)::MapViewOfFile(
+	MappedDataHolder mappedData{ static_cast<DLLSHAREDATA*>(::MapViewOfFile(
 		hFileMap,
 		FILE_MAP_ALL_ACCESS,
 		0,
 		0,
 		0
-	);
+	)) };
 
 	ASSERT_THAT(mappedData, NotNull());
 
@@ -1051,7 +1046,11 @@ TEST_F(WinMainFuncTest, CreateControlProcess102)
 
 	ASSERT_THAT(pShareData, NotNull());
 
-	pShareData->m_nSize = sizeof(DLLSHAREDATA) + 1;
+	// Simulate a foreign producer using the frozen wire format.
+	constexpr auto layout = legacy::shareddata::abi::FrozenSharedDataAbiLayout();
+	const unsigned int incompatibleSize = sizeof(DLLSHAREDATA) + 1;
+	const auto bytes = std::as_writable_bytes(std::span(pShareData, 1));
+	std::memcpy(bytes.data() + layout.MappingSize(), &incompatibleSize, sizeof(incompatibleSize));
 
 	// コントロールプロセスを起動する
 	ASSERT_EXIT({ StartEditorProcess(std::format(LR"(-NOWIN -PROF="{:s}")", profileName)); }, ::testing::ExitedWithCode(ERROR_PROCESS_ABORTED), ".*");
@@ -1082,17 +1081,43 @@ TEST_F(WinMainFuncTest, CreateControlProcess104)
 	ASSERT_THAT(fileMapHolder, NotNull());
 
 	using MappedDataHolder = cxx::ResourceHolder<&::UnmapViewOfFile, DLLSHAREDATA*>;
-	MappedDataHolder mappedData = static_cast<DLLSHAREDATA*>(::MapViewOfFile(
-		fileMapHolder.get(), FILE_MAP_ALL_ACCESS, 0, 0, 0));
+	MappedDataHolder mappedData{ static_cast<DLLSHAREDATA*>(::MapViewOfFile(
+		fileMapHolder.get(), FILE_MAP_ALL_ACCESS, 0, 0, 0)) };
 	ASSERT_THAT(mappedData, NotNull());
 
 	auto pShareData = static_cast<DLLSHAREDATA*>(mappedData);
-	pShareData->m_vStructureVersion = N_SHAREDATA_VERSION;
-	pShareData->m_nSize = sizeof(DLLSHAREDATA);
+	constexpr auto layout = legacy::shareddata::abi::FrozenSharedDataAbiLayout();
+	const unsigned int version = N_SHAREDATA_VERSION;
+	const unsigned int size = sizeof(DLLSHAREDATA);
+	const auto bytes = std::as_writable_bytes(std::span(pShareData, 1));
+	std::memcpy(bytes.data() + layout.StructureVersion(), &version, sizeof(version));
+	std::memcpy(bytes.data() + layout.MappingSize(), &size, sizeof(size));
+	ASSERT_TRUE(pShareData->HasLayout(version));
+	const auto previous = legacy::shareddata::OpenSharedDataCapabilities(*pShareData);
+	constexpr std::uintptr_t previousTray = 0x12345678u;
+	previous.WindowEndpointWriter().SetTrayWindow(previousTray);
 
 	ASSERT_EXIT({ StartEditorProcess(std::format(LR"(-NOWIN -PROF="{:s}")", profileName)); },
 		::testing::ExitedWithCode(static_cast<int>(EControlProcessStartupExitCode::ControlSharedDataStillInUse)),
 		".*");
+	// The rejected contender must neither publish nor withdraw another tray.
+	EXPECT_EQ(previousTray, previous.WindowEndpoints().Snapshot().TrayWindow());
+
+	// The tray itself must also reject a plain attachment. Keep the test's
+	// process-local shared font cache isolated from subsequent tests.
+	ASSERT_EXIT({
+		CShareData attached;
+		if (!attached.InitShareData() || attached.CreatedSharedMemory()) {
+			std::_Exit(1);
+		}
+		try {
+			(void)std::make_unique<CControlTray>(attached);
+		} catch (const std::domain_error&) {
+			std::_Exit(0);
+		}
+		std::_Exit(2);
+	}, ::testing::ExitedWithCode(0), ".*");
+	EXPECT_EQ(previousTray, previous.WindowEndpoints().Snapshot().TrayWindow());
 }
 
 /*!
@@ -1108,7 +1133,9 @@ TEST_F(WinMainFuncTest, CreateControlProcess103)
 	initEventName += profileName;
 
 	// プロセス起動前に初期化完了イベントを作成する
-	cxx::HandleHolder hEvent = ::CreateEventW(nullptr, TRUE, FALSE, initEventName);
+	cxx::HandleHolder hEvent{ ::CreateEventW(nullptr, TRUE, FALSE, initEventName) };
+	ASSERT_TRUE(hEvent);
+	ASSERT_FALSE(hEvent.try_lock_for(std::chrono::milliseconds::zero()));
 
 	// エディタープロセスを起動する
 	std::array<std::wstring, 0> args{};
@@ -1139,10 +1166,10 @@ TEST_F(WinMainFuncTest, CreateEditorProcess001)
 	// エディタープロセスを起動する
 	auto ep = testing::CreateEditorProcess(args, profileName);
 	ASSERT_THAT(ep, NotNull());
-	ASSERT_THAT(ep.hWnd, NotNull());
+	ASSERT_THAT(ep.Window(), NotNull());
 
 	// 編集ウインドウにクローズを要求する
-	testing::RequestForeignWindowClose(ep.hWnd);
+	testing::RequestForeignWindowClose(ep.Window(), ep.dwProcessId);
 
 	// 編集ウインドウが閉じられた後、プロセスが完全に終了するまで待つ
 	ep.lock();
@@ -1216,10 +1243,10 @@ TEST_F(WinMainFuncTest, DoGrep001)
 	// エディタープロセスを起動する
 	auto ep = testing::CreateEditorProcess(args, profileName);
 	ASSERT_THAT(ep, NotNull());
-	ASSERT_THAT(ep.hWnd, NotNull());
+	ASSERT_THAT(ep.Window(), NotNull());
 
 	// 編集ウインドウにクローズを要求する
-	testing::RequestForeignWindowClose(ep.hWnd);
+	testing::RequestForeignWindowClose(ep.Window(), ep.dwProcessId);
 
 	// 編集ウインドウが閉じられた後、プロセスが完全に終了するまで待つ
 	ep.lock();
@@ -1241,10 +1268,10 @@ TEST_F(WinMainFuncTest, OpenDebugWindow001)
 	// エディタープロセスを起動する
 	auto ep = testing::CreateEditorProcess(std::array{ LR"(-DEBUGMODE)" }, profileName);
 	ASSERT_THAT(ep, NotNull());
-	ASSERT_THAT(ep.hWnd, NotNull());
+	ASSERT_THAT(ep.Window(), NotNull());
 
 	// 編集ウインドウにクローズを要求する
-	testing::RequestForeignWindowClose(ep.hWnd);
+	testing::RequestForeignWindowClose(ep.Window(), ep.dwProcessId);
 
 	// 編集ウインドウが閉じられた後、プロセスが完全に終了するまで待つ
 	ep.lock();
@@ -1264,20 +1291,20 @@ TEST_F(WinMainFuncTest, ShowDlgGrep101)
 	const auto profileName{ GetProfileName() };
 
 	// 表示されたGrepダイアログを閉じるためのスレッドを起動する
-	auto t = StartDialogCloser(L"Grep", [] (IUIAutomation* pUIAutomation, HWND hWndDlg, std::stop_token st) {
+	auto t = StartDialogCloser(L"Grep", [] (IUIAutomation* pUIAutomation, cxx::WindowMessage::Handle hWndDlg, std::stop_token st) {
 		EmulateInvokeButton(pUIAutomation, hWndDlg, IDCANCEL, st);
 	}, 15000);
 
 	// エディタープロセスを起動する
 	auto ep = testing::CreateEditorProcess(std::array{ LR"(-GREPDLG)", LR"(-GREPMODE)" }, profileName);
 	ASSERT_THAT(ep, NotNull());
-	ASSERT_THAT(ep.hWnd, NotNull());
+	ASSERT_THAT(ep.Window(), NotNull());
 
 	// Grepダイアログが表示されるのを待って閉じる
 	t.join();
 
 	// 編集ウインドウにクローズを要求する
-	testing::RequestForeignWindowClose(ep.hWnd);
+	testing::RequestForeignWindowClose(ep.Window(), ep.dwProcessId);
 
 	// 編集ウインドウが閉じられた後、プロセスが完全に終了するまで待つ
 	ep.lock();
@@ -1297,7 +1324,7 @@ TEST_F(WinMainFuncTest, ShowDlgProfileMgr101)
 	const auto profileName{ GetProfileName() };
 
 	// 表示されたプロファイルマネージャを閉じるためのスレッドを起動する
-	auto t = StartDialogCloser(L"プロファイルマネージャ", [] (IUIAutomation* pUIAutomation, HWND hWndDlg, std::stop_token st) {
+	auto t = StartDialogCloser(L"プロファイルマネージャ", [] (IUIAutomation* pUIAutomation, cxx::WindowMessage::Handle hWndDlg, std::stop_token st) {
 		// プロファイルマネージャを閉じる
 		EmulateInvokeButton(pUIAutomation, hWndDlg, IDCANCEL, st);
 	}, 15000);

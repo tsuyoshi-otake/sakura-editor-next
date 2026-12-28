@@ -8,124 +8,108 @@
 
 #include "workbench/editor/DocumentRegistry.h"
 
+#include <utility>
+
 namespace workbench::editor {
+
+DocumentRegistry::Entry::Entry(const ResolvedEditorDocument& source)
+	: m_identity(source.identity), m_revision(source.documentRevision), m_dirty(source.dirty) {}
+
+bool DocumentRegistry::Entry::Matches(const ResolvedEditorDocument& source) const noexcept
+{
+	return m_revision == source.documentRevision && m_dirty == source.dirty;
+}
+
+DocumentRegistry::AcquireResult DocumentRegistry::Entry::Acquire(Reference owner, bool added) noexcept
+{
+	auto& count = owner == Reference::Input ? m_inputs : m_resolvers;
+	++count;
+	return { .added = added, .documentRevision = m_revision, .dirty = m_dirty };
+}
+
+bool DocumentRegistry::Entry::Release(Reference owner) noexcept
+{
+	auto& count = owner == Reference::Input ? m_inputs : m_resolvers;
+	if (count == 0) return false;
+	--count;
+	return true;
+}
+
+bool DocumentRegistry::Entry::Unreferenced() const noexcept
+{
+	return m_inputs == 0 && m_resolvers == 0;
+}
+
+bool DocumentRegistry::Entry::SetState(bool dirty, std::uint64_t revision) noexcept
+{
+	if (m_dirty == dirty && m_revision == revision) return false;
+	m_dirty = dirty;
+	m_revision = revision;
+	return true;
+}
+
+EditorDocumentSnapshot DocumentRegistry::Entry::Snapshot(const std::wstring& key) const
+{
+	return { key, m_identity, m_revision, m_dirty, m_inputs, m_resolvers };
+}
 
 DocumentRegistry::AcquireResult DocumentRegistry::AcquireResolver(const ResolvedEditorDocument& document)
 {
-	return Acquire(document, true);
+	return Acquire(document, Reference::Resolver);
 }
 
 DocumentRegistry::AcquireResult DocumentRegistry::AcquireInput(const ResolvedEditorDocument& document)
 {
-	return Acquire(document, false);
+	return Acquire(document, Reference::Input);
 }
 
 std::optional<DocumentRegistry::AcquireResult> DocumentRegistry::AcquireExistingInput(const std::wstring& documentKey)
 {
 	const auto found = m_entries.find(documentKey);
 	if (found == m_entries.end()) return std::nullopt;
-	// Copy the public result before mutating the reference count so a failed snapshot
-	// allocation cannot leave an unpaired acquired reference behind.
-	auto document = ToSnapshot(found->first, found->second);
-	++found->second.inputReferenceCount;
-	++document.inputReferenceCount;
-	return AcquireResult{ .document = std::move(document) };
+	return found->second.Acquire(Reference::Input);
 }
 
-DocumentRegistry::AcquireResult DocumentRegistry::Acquire(const ResolvedEditorDocument& document, bool resolverReference)
+DocumentRegistry::AcquireResult DocumentRegistry::Acquire(const ResolvedEditorDocument& document, Reference owner)
 {
 	std::wstring key;
-	if (!document.identity.TryComparisonKey(key)) {
-		return { .authoritativeStateConflict = true };
-	}
-	if (const auto found = m_entries.find(key); found != m_entries.end()) {
-		auto snapshot = ToSnapshot(found->first, found->second);
-		if (found->second.documentRevision != document.documentRevision || found->second.dirty != document.dirty) {
-			return { .document = std::move(snapshot), .authoritativeStateConflict = true };
-		}
-		if (resolverReference) {
-			++found->second.resolverReferenceCount;
-			++snapshot.resolverReferenceCount;
-		} else {
-			++found->second.inputReferenceCount;
-			++snapshot.inputReferenceCount;
-		}
-		return { .document = std::move(snapshot), .added = false };
-	}
-
-	Entry entry{
-		.identity = document.identity,
-		.documentRevision = document.documentRevision,
-		.dirty = document.dirty,
-		.inputReferenceCount = resolverReference ? std::size_t{ 0 } : std::size_t{ 1 },
-		.resolverReferenceCount = resolverReference ? std::size_t{ 1 } : std::size_t{ 0 },
-	};
-	// Materialize the result before insertion. This makes a failed snapshot copy
-	// leave the registry unchanged, matching the service's acquire/open rollback.
-	auto snapshot = ToSnapshot(key, entry);
-	const auto [inserted, wasInserted] = m_entries.emplace(key, std::move(entry));
-	(void)wasInserted;
-	(void)inserted;
-	return { .document = std::move(snapshot), .added = true };
+	if (!document.identity.TryComparisonKey(key)) return { .authoritativeStateConflict = true };
+	// Only first insertion copies the identity. There is no allocation after
+	// acquiring the reference, including while returning the public receipt.
+	const auto [found, added] = m_entries.try_emplace(std::move(key), document);
+	if (!found->second.Matches(document)) return { .authoritativeStateConflict = true };
+	return found->second.Acquire(owner, added);
 }
 
-std::optional<DocumentRegistry::ReleaseResult> DocumentRegistry::ReleaseResolver(const std::wstring& documentKey)
+bool DocumentRegistry::ReleaseResolver(const std::wstring& documentKey) noexcept
 {
-	return Release(documentKey, true);
+	return Release(documentKey, Reference::Resolver);
 }
 
-std::optional<DocumentRegistry::ReleaseResult> DocumentRegistry::ReleaseInput(const std::wstring& documentKey)
+bool DocumentRegistry::ReleaseInput(const std::wstring& documentKey) noexcept
 {
-	return Release(documentKey, false);
+	return Release(documentKey, Reference::Input);
 }
 
-bool DocumentRegistry::ReleaseInputReferenceWithoutSnapshot(const std::wstring& documentKey) noexcept
+bool DocumentRegistry::Release(const std::wstring& documentKey, Reference owner) noexcept
 {
 	const auto found = m_entries.find(documentKey);
-	if (found == m_entries.end() || found->second.inputReferenceCount == 0) return false;
-	--found->second.inputReferenceCount;
-	if (found->second.inputReferenceCount == 0 && found->second.resolverReferenceCount == 0) {
-		m_entries.erase(found);
-	}
+	if (found == m_entries.end() || !found->second.Release(owner)) return false;
+	if (found->second.Unreferenced()) m_entries.erase(found);
 	return true;
-}
-
-std::optional<DocumentRegistry::ReleaseResult> DocumentRegistry::Release(const std::wstring& documentKey, bool resolverReference)
-{
-	const auto found = m_entries.find(documentKey);
-	if (found == m_entries.end()) return std::nullopt;
-	auto snapshot = ToSnapshot(found->first, found->second);
-	if (resolverReference) {
-		if (found->second.resolverReferenceCount == 0) return std::nullopt;
-		--found->second.resolverReferenceCount;
-		--snapshot.resolverReferenceCount;
-	} else {
-		if (found->second.inputReferenceCount == 0) return std::nullopt;
-		--found->second.inputReferenceCount;
-		--snapshot.inputReferenceCount;
-	}
-
-	const bool disposed = snapshot.inputReferenceCount == 0 && snapshot.resolverReferenceCount == 0;
-	if (disposed) m_entries.erase(found);
-	return ReleaseResult{ .document = std::move(snapshot), .disposed = disposed };
 }
 
 std::optional<EditorDocumentSnapshot> DocumentRegistry::Find(const std::wstring& documentKey) const
 {
-	if (const auto found = m_entries.find(documentKey); found != m_entries.end()) {
-		return ToSnapshot(found->first, found->second);
-	}
-	return std::nullopt;
+	const auto found = m_entries.find(documentKey);
+	if (found == m_entries.end()) return std::nullopt;
+	return found->second.Snapshot(found->first);
 }
 
 bool DocumentRegistry::SetState(const std::wstring& documentKey, bool dirty, std::uint64_t documentRevision)
 {
 	const auto found = m_entries.find(documentKey);
-	if (found == m_entries.end()) return false;
-	if (found->second.dirty == dirty && found->second.documentRevision == documentRevision) return false;
-	found->second.dirty = dirty;
-	found->second.documentRevision = documentRevision;
-	return true;
+	return found != m_entries.end() && found->second.SetState(dirty, documentRevision);
 }
 
 std::vector<EditorDocumentSnapshot> DocumentRegistry::Snapshot() const
@@ -133,21 +117,9 @@ std::vector<EditorDocumentSnapshot> DocumentRegistry::Snapshot() const
 	std::vector<EditorDocumentSnapshot> snapshot;
 	snapshot.reserve(m_entries.size());
 	for (const auto& [key, entry] : m_entries) {
-		snapshot.push_back(ToSnapshot(key, entry));
+		snapshot.push_back(entry.Snapshot(key));
 	}
 	return snapshot;
-}
-
-EditorDocumentSnapshot DocumentRegistry::ToSnapshot(const std::wstring& key, const Entry& entry)
-{
-	return {
-		.documentKey = key,
-		.identity = entry.identity,
-		.documentRevision = entry.documentRevision,
-		.dirty = entry.dirty,
-		.inputReferenceCount = entry.inputReferenceCount,
-		.resolverReferenceCount = entry.resolverReferenceCount,
-	};
 }
 
 } // namespace workbench::editor

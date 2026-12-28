@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "platform/foundation/LockedModel.h"
 #include "workbench/output/IOutputService.h"
 #include "workbench/problems/MarkerService.h"
 #include "workbench/tasks/TaskExecutionService.h"
@@ -19,7 +20,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -70,13 +70,24 @@ public:
 		std::vector<platform::uri::Uri> resources);
 
 private:
-	struct OwnerBook final {
-		std::uint64_t generation = 0;
-		std::vector<platform::uri::Uri> resources;
+	class OwnerBook final {
+	public:
+		[[nodiscard]] std::uint64_t Next() noexcept;
+		[[nodiscard]] bool IsCurrent(std::uint64_t generation) const noexcept { return m_generation == generation; }
+		[[nodiscard]] std::vector<platform::uri::Uri> Resources() const { return m_resources; }
+		//! Exchange only the current run's ledger. The caller releases the old ledger after unlocking.
+		void Commit(std::uint64_t generation, std::vector<platform::uri::Uri>& delivered) noexcept
+		{
+			if (IsCurrent(generation)) m_resources.swap(delivered);
+		}
+
+	private:
+		std::uint64_t m_generation{};
+		std::vector<platform::uri::Uri> m_resources;
 	};
 
-	mutable std::mutex m_mutex;
-	std::map<std::string, OwnerBook, std::less<>> m_owners;
+	using Owners = std::map<std::string, OwnerBook, std::less<>>;
+	platform::foundation::LockedModel<Owners> m_owners;
 };
 
 //! Resolves the workspace root a `Relative` matcher file location resolves
@@ -89,8 +100,8 @@ private:
 //! Create new services and a generation book per verified connection. This
 //! binding fences observations, not execution or workspace authorization.
 struct RemoteTaskObservation final {
-	platform::uri::Uri folderUri;
-	std::uint64_t epoch = 0;
+	const platform::uri::Uri folderUri;
+	const std::uint64_t epoch{};
 };
 
 /*!

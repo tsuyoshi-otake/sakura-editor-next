@@ -38,7 +38,7 @@ public:
 #ifdef USE_STRICT_INT
 	CStrictPoint(IntType _x,IntType _y){ x=SuperIntType(_x); y=SuperIntType(_y); }
 #endif
-	CStrictPoint(const SUPER& rhs){ x=rhs.x; y=rhs.y; }
+	explicit CStrictPoint(const SUPER& rhs) : SUPER(rhs) {}
 
 	//他の型からも、「明示的に指定すれば」変換が可能
 	template <class SRC>

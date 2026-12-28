@@ -16,7 +16,7 @@
 #define SAKURA_CWAITCURSOR_6EAC4CB5_4D04_4501_B076_85C8A0395785_H_
 #pragma once
 
-#include <Windows.h>
+#include "cxx/WindowMessage.hpp"
 
 /*-----------------------------------------------------------------------
 クラスの宣言
@@ -34,17 +34,18 @@ public:
 	/*
 	||  Constructors
 	*/
-	CWaitCursor( HWND, bool bEnable = true );
+	explicit CWaitCursor(cxx::WindowMessage::Handle owner, bool enable = true);
 	CWaitCursor(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CWaitCursor(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
 	~CWaitCursor();
 
-	bool IsEnable(){ return m_bEnable; }
-private: // 2002/2/10 aroka
-	HCURSOR	m_hCursor;
-	HCURSOR	m_hCursorOld;
-	bool	m_bEnable;
+	bool IsEnable() const noexcept { return m_bEnable; }
+private:
+	cxx::WindowMessage::Handle m_capture = nullptr;
+	HCURSOR m_hCursor = nullptr;
+	HCURSOR m_hCursorOld = nullptr;
+	const bool m_bEnable;
 };
 #endif /* SAKURA_CWAITCURSOR_6EAC4CB5_4D04_4501_B076_85C8A0395785_H_ */

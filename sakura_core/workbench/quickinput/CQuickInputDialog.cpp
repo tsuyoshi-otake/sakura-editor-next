@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/quickinput/CQuickInputDialog.h"
 #include "CSelectLang.h"
 #include "sakura_rc.h"
@@ -13,20 +14,22 @@
 #include <string>
 #include <vector>
 
+using platform::foundation::CallbackBoundary;
+
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"SakuraQuickInput";
 constexpr int kInputControl = 100;
 
-int Scale(HWND window, int value) noexcept
+int Scale(cxx::WindowMessage::Handle window, int value) noexcept
 {
 	const UINT dpi = window ? ::GetDpiForWindow(window) : USER_DEFAULT_SCREEN_DPI;
 	return ::MulDiv(value, static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI), USER_DEFAULT_SCREEN_DPI);
 }
 
-void SetControlFont(HWND control) noexcept
+void SetControlFont(cxx::WindowMessage::Handle control) noexcept
 {
-	if (control) ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(::GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+	if (control) cxx::WindowMessage::Send<void>(control, WM_SETFONT, ::GetStockObject(DEFAULT_GUI_FONT), TRUE);
 }
 
 bool EnsureWindowClass(HINSTANCE instance) noexcept
@@ -47,20 +50,20 @@ bool EnsureWindowClass(HINSTANCE instance) noexcept
 
 } // namespace
 
-CQuickInputDialog::CQuickInputDialog(const SQuickInputRequest& request)
-	: m_request(request)
+CQuickInputDialog::CQuickInputDialog(SQuickInputRequest request) noexcept
+	: m_request(std::move(request))
 {
 }
 
-SQuickInputCompletion CQuickInputDialog::DoModal(HWND parent) noexcept
+SQuickInputCompletion CQuickInputDialog::DoModal(cxx::WindowMessage::Handle parent) noexcept
 {
-	if (!parent || !::IsWindow(parent)) {
-		m_completion.state = EQuickInputState::HostLost;
-		return m_completion;
-	}
+	if (!parent || !::IsWindow(parent)) return SQuickInputCompletion::HostLost();
+	if (m_running) return SQuickInputCompletion::Overloaded();
+	m_running = true;
+	m_completion.reset();
 	if (!Create(parent)) {
-		m_completion.state = EQuickInputState::Overloaded;
-		return m_completion;
+		m_running = false;
+		return SQuickInputCompletion::Overloaded();
 	}
 	const BOOL parentWasEnabled = ::IsWindowEnabled(parent);
 	if (parentWasEnabled) ::EnableWindow(parent, FALSE);
@@ -73,90 +76,114 @@ SQuickInputCompletion CQuickInputDialog::DoModal(HWND parent) noexcept
 			sawQuit = read == 0;
 			break;
 		}
-		if (!::IsDialogMessageW(m_window, &message)) {
+		if (!m_window || !::IsDialogMessageW(m_window, &message)) {
 			::TranslateMessage(&message);
 			::DispatchMessageW(&message);
 		}
 	}
+	// WM_QUIT and GetMessage errors also leave the modal loop. No HWND may
+	// retain a pointer to this stack-owned dialog once DoModal returns.
+	if (m_window) Complete(SQuickInputCompletion::Cancelled());
 	if (parentWasEnabled && ::IsWindow(parent)) {
 		::EnableWindow(parent, TRUE);
 		::SetActiveWindow(parent);
 	}
 	if (sawQuit) ::PostQuitMessage(static_cast<int>(message.wParam));
-	return m_completion;
+	m_running = false;
+	return m_completion ? std::move(*m_completion) : SQuickInputCompletion::Cancelled();
 }
 
-bool CQuickInputDialog::Create(HWND parent) noexcept
+bool CQuickInputDialog::Create(cxx::WindowMessage::Handle parent) noexcept
 {
-	m_parent = parent;
 	const auto instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
 	if (!EnsureWindowClass(instance)) return false;
 	RECT parentRect{};
 	::GetWindowRect(parent, &parentRect);
 	const int width = Scale(parent, 560);
-	const int height = Scale(parent, m_request.kind == EQuickInputKind::QuickPick ? 410 : 190);
+	const int height = Scale(parent, m_request.IsPicker() ? 410 : 190);
 	const int x = parentRect.left + std::max(0L, (parentRect.right - parentRect.left - width) / 2);
 	const int y = parentRect.top + std::max(0L, (parentRect.bottom - parentRect.top - height) / 3);
-	const wchar_t* title = m_request.title.empty() ? L"Sakura Editor NEXT" : m_request.title.c_str();
-	m_window = ::CreateWindowExW(
+	const wchar_t* title = m_request.Title().empty() ? L"Sakura Editor NEXT" : m_request.Title().c_str();
+	const auto created = ::CreateWindowExW(
 		WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
 		kWindowClass, title, WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
 		x, y, width, height, parent, nullptr, instance, this);
-	return m_window != nullptr;
+	return created && created == m_window;
 }
 
-LRESULT CALLBACK CQuickInputDialog::WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept
+LRESULT CALLBACK CQuickInputDialog::WindowProcedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept
 {
 	auto* self = reinterpret_cast<CQuickInputDialog*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		self = static_cast<CQuickInputDialog*>(create->lpCreateParams);
+		self = create ? static_cast<CQuickInputDialog*>(create->lpCreateParams) : nullptr;
+		if (!self || !self->m_running || self->m_window) return FALSE;
+		::SetLastError(ERROR_SUCCESS);
+		if (!::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self))
+			&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
 		self->m_window = window;
-		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 	}
-	return self ? self->HandleMessage(message, wParam, lParam) : ::DefWindowProcW(window, message, wParam, lParam);
+	if (!self) return ::DefWindowProcW(window, message, wParam, lParam);
+	if (message == WM_NCDESTROY) {
+		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		self->m_window = self->m_prompt = self->m_input = self->m_ok = self->m_cancel = nullptr;
+		return ::DefWindowProcW(window, message, wParam, lParam);
+	}
+	return CallbackBoundary::Invoke(
+		[&] { return self->HandleMessage(message, wParam, lParam); },
+		[&]() noexcept -> LRESULT {
+			if (message == WM_CREATE) return -1;
+			self->Complete(SQuickInputCompletion::Overloaded());
+			return 0;
+		});
 }
 
-LRESULT CQuickInputDialog::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam) noexcept
+LRESULT CQuickInputDialog::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_CREATE: {
 		const auto instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(m_window, GWLP_HINSTANCE));
-		m_prompt = ::CreateWindowExW(0, L"STATIC", m_request.placeholder.c_str(), WS_CHILD | WS_VISIBLE,
+		m_prompt = ::CreateWindowExW(0, L"STATIC", m_request.Placeholder().c_str(), WS_CHILD | WS_VISIBLE,
 			0, 0, 0, 0, m_window, nullptr, instance, nullptr);
-		if (m_request.kind == EQuickInputKind::QuickPick) {
+		if (m_request.IsPicker()) {
 			DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY;
-			if (m_request.canPickMany) style |= LBS_EXTENDEDSEL;
+			if (m_request.CanPickMany()) style |= LBS_EXTENDEDSEL;
 			m_input = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", style,
-				0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(kInputControl), instance, nullptr);
-			for (std::size_t index = 0; index < m_request.items.size(); ++index) {
-				const auto& item = m_request.items[index];
+				0, 0, 0, 0, m_window, cxx::WindowMessage::ChildId(kInputControl), instance, nullptr);
+			if (!m_input) return -1;
+			for (std::size_t index = 0; index < m_request.Items().size(); ++index) {
+				const auto& item = m_request.Items()[index];
 				std::wstring text = item.label;
 				if (!item.description.empty()) text += L"  —  " + item.description;
-				::SendMessageW(m_input, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+				const auto added = cxx::WindowMessage::Send(m_input, LB_ADDSTRING, 0, text.c_str());
+				// Row positions are the answer. A partial list could select another item.
+				if (added < 0 || static_cast<std::size_t>(added) != index) return -1;
 				if (item.picked) {
-					::SendMessageW(m_input, m_request.canPickMany ? LB_SETSEL : LB_SETCURSEL,
-						m_request.canPickMany ? TRUE : static_cast<WPARAM>(index),
-						m_request.canPickMany ? static_cast<LPARAM>(index) : 0);
+					const auto selected = m_request.CanPickMany()
+						? cxx::WindowMessage::Send(m_input, LB_SETSEL, TRUE, index)
+						: cxx::WindowMessage::Send(m_input, LB_SETCURSEL, index);
+					if (selected == LB_ERR) return -1;
 				}
 			}
-			if (!m_request.items.empty() && ::SendMessageW(m_input, LB_GETCURSEL, 0, 0) == LB_ERR) {
-				::SendMessageW(m_input, LB_SETCURSEL, 0, 0);
-			}
+			if (!m_request.CanPickMany() && !m_request.Items().empty()
+				&& cxx::WindowMessage::Send(m_input, LB_GETCURSEL) == LB_ERR
+				&& cxx::WindowMessage::Send(m_input, LB_SETCURSEL, 0) == LB_ERR) return -1;
 		} else {
 			DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
-			if (m_request.password) style |= ES_PASSWORD;
-			m_input = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", m_request.value.c_str(), style,
-				0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(kInputControl), instance, nullptr);
-			::SendMessageW(m_input, EM_SETLIMITTEXT, 1024 * 1024, 0);
-			::SendMessageW(m_input, EM_SETSEL, 0, -1);
+			if (m_request.Password()) style |= ES_PASSWORD;
+			m_input = ::CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", m_request.Value().c_str(), style,
+				0, 0, 0, 0, m_window, cxx::WindowMessage::ChildId(kInputControl), instance, nullptr);
+			if (!m_input) return -1;
+			cxx::WindowMessage::Send<void>(m_input, EM_SETLIMITTEXT, 1024 * 1024);
+			cxx::WindowMessage::Send<void>(m_input, EM_SETSEL, 0, -1);
 		}
 		const auto okText = CSelectLang::LoadStringW(STR_WORKBENCH_QUICK_INPUT_OK);
 		const auto cancelText = CSelectLang::LoadStringW(STR_WORKBENCH_QUICK_INPUT_CANCEL);
 		m_ok = ::CreateWindowExW(0, L"BUTTON", okText.empty() ? L"OK" : okText.data(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(IDOK), instance, nullptr);
+			0, 0, 0, 0, m_window, cxx::WindowMessage::ChildId(IDOK), instance, nullptr);
 		m_cancel = ::CreateWindowExW(0, L"BUTTON", cancelText.empty() ? L"Cancel" : cancelText.data(), WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			0, 0, 0, 0, m_window, reinterpret_cast<HMENU>(IDCANCEL), instance, nullptr);
+			0, 0, 0, 0, m_window, cxx::WindowMessage::ChildId(IDCANCEL), instance, nullptr);
+		if (!m_prompt || !m_ok || !m_cancel) return -1;
 		SetControlFont(m_prompt);
 		SetControlFont(m_input);
 		SetControlFont(m_ok);
@@ -172,20 +199,18 @@ LRESULT CQuickInputDialog::HandleMessage(UINT message, WPARAM wParam, LPARAM lPa
 		return 0;
 	case WM_COMMAND:
 		if (LOWORD(wParam) == IDOK ||
-			(LOWORD(wParam) == kInputControl && HIWORD(wParam) == LBN_DBLCLK && !m_request.canPickMany)) {
-			Accept();
+			(LOWORD(wParam) == kInputControl && HIWORD(wParam) == LBN_DBLCLK
+				&& cxx::WindowMessage::Sender(lParam) == m_input && !m_request.CanPickMany())) {
+			if (auto answer = ReadAnswer()) Complete(std::move(*answer));
 			return 0;
 		}
 		if (LOWORD(wParam) == IDCANCEL) {
-			Cancel();
+			Complete(SQuickInputCompletion::Cancelled());
 			return 0;
 		}
 		break;
 	case WM_CLOSE:
-		Cancel();
-		return 0;
-	case WM_DESTROY:
-		m_window = nullptr;
+		Complete(SQuickInputCompletion::Cancelled());
 		return 0;
 	}
 	return ::DefWindowProcW(m_window, message, wParam, lParam);
@@ -200,11 +225,11 @@ void CQuickInputDialog::Layout(int width, int height) noexcept
 	const int buttonHeight = Scale(m_window, 28);
 	const int gap = Scale(m_window, 8);
 	struct Placement {
-		HWND window{};
-		int left{};
-		int top{};
-		int width{};
-		int height{};
+		const cxx::WindowMessage::Handle window{};
+		const int left{};
+		const int top{};
+		const int width{};
+		const int height{};
 	};
 	const int inputTop = margin + promptHeight;
 	const int inputBottom = height - margin - buttonHeight - gap;
@@ -248,40 +273,45 @@ void CQuickInputDialog::Layout(int width, int height) noexcept
 		RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
 }
 
-void CQuickInputDialog::Accept() noexcept
+std::optional<SQuickInputCompletion> CQuickInputDialog::ReadAnswer() const
 {
-	if (!m_window || !m_input) return;
-	m_completion.selectedIndices.clear();
-	m_completion.value.reset();
-	if (m_request.kind == EQuickInputKind::QuickPick) {
-		if (m_request.canPickMany) {
-			const auto count = static_cast<int>(::SendMessageW(m_input, LB_GETSELCOUNT, 0, 0));
-			if (count > 0) {
-				std::vector<int> selected(static_cast<std::size_t>(count));
-				const auto copied = static_cast<int>(::SendMessageW(m_input, LB_GETSELITEMS,
-					static_cast<WPARAM>(selected.size()), reinterpret_cast<LPARAM>(selected.data())));
-				for (int index = 0; index < copied; ++index) {
-					if (selected[index] >= 0) m_completion.selectedIndices.push_back(static_cast<std::size_t>(selected[index]));
-				}
-			}
-		} else {
-			const auto selected = static_cast<int>(::SendMessageW(m_input, LB_GETCURSEL, 0, 0));
-			if (selected == LB_ERR) return;
-			m_completion.selectedIndices.push_back(static_cast<std::size_t>(selected));
+	if (!m_window || !m_input || m_completion) return std::nullopt;
+	if (m_request.IsPicker()) {
+		if (!m_request.CanPickMany()) {
+			const auto selected = cxx::WindowMessage::Send(m_input, LB_GETCURSEL);
+			if (selected == LB_ERR) return std::nullopt;
+			const auto index = static_cast<std::size_t>(selected);
+			if (index >= m_request.Items().size()) return SQuickInputCompletion::Overloaded();
+			return SQuickInputCompletion::Picked({ index });
 		}
-	} else {
-		const int length = ::GetWindowTextLengthW(m_input);
-		std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1, L'\0');
-		const int copied = ::GetWindowTextW(m_input, value.data(), static_cast<int>(value.size()));
-		value.resize(static_cast<std::size_t>(std::max(0, copied)));
-		m_completion.value = std::move(value);
+		const int count = cxx::WindowMessage::Send<int>(m_input, LB_GETSELCOUNT);
+		if (count < 0 || static_cast<std::size_t>(count) > m_request.Items().size()) {
+			return SQuickInputCompletion::Overloaded();
+		}
+		std::vector<int> selected(static_cast<std::size_t>(count));
+		if (count && cxx::WindowMessage::Send<int>(m_input, LB_GETSELITEMS, count, selected.data()) != count) {
+			return SQuickInputCompletion::Overloaded();
+		}
+		std::vector<std::size_t> indices;
+		indices.reserve(selected.size());
+		for (const auto index : selected) {
+			if (index < 0 || static_cast<std::size_t>(index) >= m_request.Items().size()) {
+				return SQuickInputCompletion::Overloaded();
+			}
+			indices.push_back(static_cast<std::size_t>(index));
+		}
+		return SQuickInputCompletion::Picked(std::move(indices));
 	}
-	m_completion.state = EQuickInputState::Accepted;
-	::DestroyWindow(m_window);
+	const int length = ::GetWindowTextLengthW(m_input);
+	std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1, L'\0');
+	const int copied = ::GetWindowTextW(m_input, value.data(), static_cast<int>(value.size()));
+	value.resize(static_cast<std::size_t>(std::max(0, copied)));
+	return SQuickInputCompletion::Entered(std::move(value));
 }
 
-void CQuickInputDialog::Cancel() noexcept
+void CQuickInputDialog::Complete(SQuickInputCompletion result) noexcept
 {
-	m_completion.state = EQuickInputState::Cancelled;
+	if (m_completion) return;
+	m_completion.emplace(std::move(result));
 	if (m_window) ::DestroyWindow(m_window);
 }

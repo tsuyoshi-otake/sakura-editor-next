@@ -69,6 +69,16 @@ const IncludeReference* PatternInclude(const std::vector<PatternRef>& patterns, 
 	return std::get_if<IncludeReference>(&patterns.at(index));
 }
 
+TEST(TextMateGrammarCompilerTest, Compile_ExplicitNullScopeIsPresentButInvalid)
+{
+	const auto root = Obj({ { L"scopeName", TextMateGrammarValue(nullptr) } });
+	const auto* name = root.Find(L"scopeName");
+	ASSERT_NE(nullptr, name);
+	EXPECT_TRUE(name->IsNull());
+	EXPECT_EQ(nullptr, name->AsString());
+	EXPECT_FALSE(TextMateGrammarCompiler::Compile(root).Succeeded());
+}
+
 TEST(TextMateGrammarCompilerTest, Compile_MissingScopeName_Fails)
 {
 	const TextMateGrammarValue root = Obj({});
@@ -84,11 +94,11 @@ TEST(TextMateGrammarCompilerTest, Compile_MinimalGrammar_ProducesEmptyRootRule)
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	EXPECT_EQ(L"source.test", result.grammar->scopeName);
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
+	EXPECT_EQ(L"source.test", result.grammar->ScopeName());
+	const TextMateRule* rootRule = result.grammar->RootRule();
 	ASSERT_NE(nullptr, rootRule);
 	EXPECT_EQ(ERuleKind::IncludeOnly, rootRule->kind);
-	EXPECT_TRUE(rootRule->patterns.empty());
+	EXPECT_TRUE(rootRule->Patterns().empty());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_MatchRule_SetsNameAndSource)
@@ -100,13 +110,13 @@ TEST(TextMateGrammarCompilerTest, Compile_MatchRule_SetsNameAndSource)
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
-	ASSERT_EQ(1u, rootRule->patterns.size());
-	const TextMateRule* matchRule = PatternRule(*result.grammar, rootRule->patterns, 0);
+	const TextMateRule* rootRule = result.grammar->RootRule();
+	ASSERT_EQ(1u, rootRule->Patterns().size());
+	const TextMateRule* matchRule = PatternRule(*result.grammar, rootRule->Patterns(), 0);
 	ASSERT_NE(nullptr, matchRule);
 	EXPECT_EQ(ERuleKind::Match, matchRule->kind);
-	EXPECT_EQ(L"foo", matchRule->matchSource);
-	EXPECT_EQ(L"keyword.foo", matchRule->name);
+	EXPECT_EQ(L"foo", matchRule->MatchSource());
+	EXPECT_EQ(L"keyword.foo", matchRule->Name());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_BeginEndRule_WithExplicitBeginCaptures)
@@ -123,19 +133,19 @@ TEST(TextMateGrammarCompilerTest, Compile_BeginEndRule_WithExplicitBeginCaptures
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
-	const TextMateRule* rule = PatternRule(*result.grammar, rootRule->patterns, 0);
+	const TextMateRule* rootRule = result.grammar->RootRule();
+	const TextMateRule* rule = PatternRule(*result.grammar, rootRule->Patterns(), 0);
 	ASSERT_NE(nullptr, rule);
 	EXPECT_EQ(ERuleKind::BeginEnd, rule->kind);
-	EXPECT_EQ(L"\"", rule->beginSource);
-	EXPECT_EQ(L"\"", rule->endSource);
-	EXPECT_EQ(L"string.quoted.double", rule->name);
-	ASSERT_EQ(1u, rule->beginCaptures.size());
-	EXPECT_EQ(0, rule->beginCaptures[0].groupIndex);
-	EXPECT_EQ(L"punctuation.definition.string.begin", rule->beginCaptures[0].name);
+	EXPECT_EQ(L"\"", rule->BeginSource());
+	EXPECT_EQ(L"\"", rule->EndSource());
+	EXPECT_EQ(L"string.quoted.double", rule->Name());
+	ASSERT_EQ(1u, rule->BeginCaptures().size());
+	EXPECT_EQ(0, rule->BeginCaptures()[0].groupIndex);
+	EXPECT_EQ(L"punctuation.definition.string.begin", rule->BeginCaptures()[0].name);
 	// No explicit `endCaptures` and no shared `captures` fallback: end side
 	// stays empty rather than inheriting `beginCaptures`.
-	EXPECT_TRUE(rule->endCaptures.empty());
+	EXPECT_TRUE(rule->EndCaptures().empty());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_SharedCaptures_AppliesToBothBeginAndEnd)
@@ -151,12 +161,12 @@ TEST(TextMateGrammarCompilerTest, Compile_SharedCaptures_AppliesToBothBeginAndEn
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rule = PatternRule(*result.grammar, result.grammar->Rule(result.grammar->rootRuleId)->patterns, 0);
+	const TextMateRule* rule = PatternRule(*result.grammar, result.grammar->RootRule()->Patterns(), 0);
 	ASSERT_NE(nullptr, rule);
-	ASSERT_EQ(1u, rule->beginCaptures.size());
-	ASSERT_EQ(1u, rule->endCaptures.size());
-	EXPECT_EQ(L"punctuation.bracket", rule->beginCaptures[0].name);
-	EXPECT_EQ(L"punctuation.bracket", rule->endCaptures[0].name);
+	ASSERT_EQ(1u, rule->BeginCaptures().size());
+	ASSERT_EQ(1u, rule->EndCaptures().size());
+	EXPECT_EQ(L"punctuation.bracket", rule->BeginCaptures()[0].name);
+	EXPECT_EQ(L"punctuation.bracket", rule->EndCaptures()[0].name);
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_BeginWhileRule_SetsWhileSourceNotEnd)
@@ -172,11 +182,11 @@ TEST(TextMateGrammarCompilerTest, Compile_BeginWhileRule_SetsWhileSourceNotEnd)
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rule = PatternRule(*result.grammar, result.grammar->Rule(result.grammar->rootRuleId)->patterns, 0);
+	const TextMateRule* rule = PatternRule(*result.grammar, result.grammar->RootRule()->Patterns(), 0);
 	ASSERT_NE(nullptr, rule);
 	EXPECT_EQ(ERuleKind::BeginWhile, rule->kind);
-	EXPECT_EQ(L"^\\s*#", rule->whileSource);
-	EXPECT_TRUE(rule->endSource.empty());
+	EXPECT_EQ(L"^\\s*#", rule->WhileSource());
+	EXPECT_TRUE(rule->EndSource().empty());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_ApplyEndPatternLast_DefaultsFalse)
@@ -187,7 +197,7 @@ TEST(TextMateGrammarCompilerTest, Compile_ApplyEndPatternLast_DefaultsFalse)
 	});
 	const GrammarCompileResult withoutResult = TextMateGrammarCompiler::Compile(withoutFlag);
 	ASSERT_TRUE(withoutResult.Succeeded());
-	EXPECT_FALSE(PatternRule(*withoutResult.grammar, withoutResult.grammar->Rule(withoutResult.grammar->rootRuleId)->patterns, 0)->applyEndPatternLast);
+	EXPECT_FALSE(PatternRule(*withoutResult.grammar, withoutResult.grammar->RootRule()->Patterns(), 0)->AppliesEndLast());
 
 	const TextMateGrammarValue withFlag = Obj({
 		{L"scopeName", Str(L"source.test")},
@@ -195,7 +205,7 @@ TEST(TextMateGrammarCompilerTest, Compile_ApplyEndPatternLast_DefaultsFalse)
 	});
 	const GrammarCompileResult withResult = TextMateGrammarCompiler::Compile(withFlag);
 	ASSERT_TRUE(withResult.Succeeded());
-	EXPECT_TRUE(PatternRule(*withResult.grammar, withResult.grammar->Rule(withResult.grammar->rootRuleId)->patterns, 0)->applyEndPatternLast);
+	EXPECT_TRUE(PatternRule(*withResult.grammar, withResult.grammar->RootRule()->Patterns(), 0)->AppliesEndLast());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_DisabledPattern_IsSkippedEntirely)
@@ -210,9 +220,9 @@ TEST(TextMateGrammarCompilerTest, Compile_DisabledPattern_IsSkippedEntirely)
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
-	ASSERT_EQ(1u, rootRule->patterns.size());
-	EXPECT_EQ(L"y", PatternRule(*result.grammar, rootRule->patterns, 0)->matchSource);
+	const TextMateRule* rootRule = result.grammar->RootRule();
+	ASSERT_EQ(1u, rootRule->Patterns().size());
+	EXPECT_EQ(L"y", PatternRule(*result.grammar, rootRule->Patterns(), 0)->MatchSource());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_Include_RepositoryEntry_ResolvesThroughRepository)
@@ -225,16 +235,16 @@ TEST(TextMateGrammarCompilerTest, Compile_Include_RepositoryEntry_ResolvesThroug
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
-	ASSERT_EQ(1u, rootRule->patterns.size());
-	const IncludeReference* include = PatternInclude(rootRule->patterns, 0);
+	const TextMateRule* rootRule = result.grammar->RootRule();
+	ASSERT_EQ(1u, rootRule->Patterns().size());
+	const IncludeReference* include = PatternInclude(rootRule->Patterns(), 0);
 	ASSERT_NE(nullptr, include);
 	EXPECT_EQ(EIncludeKind::RepositoryEntry, include->kind);
 	EXPECT_EQ(L"foo", include->primaryName);
 
 	const TextMateRule* resolved = ResolveInclude(*result.grammar, *include, nullptr);
 	ASSERT_NE(nullptr, resolved);
-	EXPECT_EQ(L"x", resolved->matchSource);
+	EXPECT_EQ(L"x", resolved->MatchSource());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_Include_UnknownRepositoryEntry_ResolvesToNull)
@@ -246,7 +256,7 @@ TEST(TextMateGrammarCompilerTest, Compile_Include_UnknownRepositoryEntry_Resolve
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const IncludeReference* include = PatternInclude(result.grammar->Rule(result.grammar->rootRuleId)->patterns, 0);
+	const IncludeReference* include = PatternInclude(result.grammar->RootRule()->Patterns(), 0);
 	ASSERT_NE(nullptr, include);
 	EXPECT_EQ(nullptr, ResolveInclude(*result.grammar, *include, nullptr));
 }
@@ -263,9 +273,9 @@ TEST(TextMateGrammarCompilerTest, Compile_Include_SelfAndBase_BothResolveToRootR
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
-	const IncludeReference* selfRef = PatternInclude(rootRule->patterns, 0);
-	const IncludeReference* baseRef = PatternInclude(rootRule->patterns, 1);
+	const TextMateRule* rootRule = result.grammar->RootRule();
+	const IncludeReference* selfRef = PatternInclude(rootRule->Patterns(), 0);
+	const IncludeReference* baseRef = PatternInclude(rootRule->Patterns(), 1);
 	ASSERT_NE(nullptr, selfRef);
 	ASSERT_NE(nullptr, baseRef);
 	EXPECT_EQ(EIncludeKind::Self, selfRef->kind);
@@ -291,17 +301,17 @@ TEST(TextMateGrammarCompilerTest, Compile_CaptureWithNestedPatterns_AllocatesRec
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	const TextMateRule* matchRule = PatternRule(*result.grammar, result.grammar->Rule(result.grammar->rootRuleId)->patterns, 0);
+	const TextMateRule* matchRule = PatternRule(*result.grammar, result.grammar->RootRule()->Patterns(), 0);
 	ASSERT_NE(nullptr, matchRule);
-	ASSERT_EQ(1u, matchRule->captures.size());
-	const CaptureRule& capture = matchRule->captures[0];
+	ASSERT_EQ(1u, matchRule->Captures().size());
+	const CaptureRule& capture = matchRule->Captures()[0];
 	EXPECT_EQ(1, capture.groupIndex);
 	EXPECT_NE(kInvalidRuleId, capture.nestedPatternsRuleId);
 
 	const TextMateRule* nested = result.grammar->Rule(capture.nestedPatternsRuleId);
 	ASSERT_NE(nullptr, nested);
-	ASSERT_EQ(1u, nested->patterns.size());
-	EXPECT_EQ(L"z", PatternRule(*result.grammar, nested->patterns, 0)->matchSource);
+	ASSERT_EQ(1u, nested->Patterns().size());
+	EXPECT_EQ(L"z", PatternRule(*result.grammar, nested->Patterns(), 0)->MatchSource());
 }
 
 TEST(TextMateGrammarCompilerTest, Compile_NonNumericCaptureKey_SkippedWithDiagnostic)
@@ -316,7 +326,7 @@ TEST(TextMateGrammarCompilerTest, Compile_NonNumericCaptureKey_SkippedWithDiagno
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	EXPECT_TRUE(PatternRule(*result.grammar, result.grammar->Rule(result.grammar->rootRuleId)->patterns, 0)->captures.empty());
+	EXPECT_TRUE(PatternRule(*result.grammar, result.grammar->RootRule()->Patterns(), 0)->Captures().empty());
 	EXPECT_FALSE(result.diagnostics.empty());
 }
 
@@ -336,7 +346,7 @@ TEST(TextMateGrammarCompilerTest, Compile_RepositoryNestedInsidePatternRule_IsNo
 	const GrammarCompileResult result = TextMateGrammarCompiler::Compile(root);
 
 	ASSERT_TRUE(result.Succeeded());
-	EXPECT_EQ(0u, result.grammar->repository.count(L"nested"));
+	EXPECT_EQ(nullptr, result.grammar->NamedRule(L"nested"));
 }
 
 } // namespace

@@ -36,9 +36,8 @@
 /* キーマクロの記録開始／終了 */
 void CViewCommander::Command_RECKEYMACRO( void )
 {
-	if( GetDllShareData().m_sFlags.m_bRecordingKeyMacro ){									/* キーボードマクロの記録中 */
-		GetDllShareData().m_sFlags.m_bRecordingKeyMacro = FALSE;
-		GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = nullptr;							/* キーボードマクロを記録中のウィンドウ */
+	if( GetEditWindow()->GetShareData()->MacroState().IsRecording() ){									/* キーボードマクロの記録中 */
+		GetEditWindow()->GetShareData()->MacroState().StopRecording();
 		//@@@ 2002.1.24 YAZAKI キーマクロをマクロ用フォルダーに「RecKey.mac」という名で保存
 		WCHAR szInitDir[MAX_PATH];
 		int nRet;
@@ -48,20 +47,19 @@ void CViewCommander::Command_RECKEYMACRO( void )
 			ErrorMessage( m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD24), nRet );
 			return;
 		}else{
-			wcscpy( GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName, szInitDir );
+			wcscpy_s(GetEditWindow()->GetShareData()->EditCommonSettings().m_sMacro.m_szKeyMacroFileName, szInitDir);
 		}
 		//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
 		int nSaveResult = m_pcSMacroMgr->Save(
 			STAND_KEYMACRO,
 			G_AppInstance(),
-			GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName
+			m_pCommanderView->ViewSettings().m_sMacro.m_szKeyMacroFileName
 		);
 		if ( !nSaveResult ){
-			ErrorMessage(	m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD25), GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName );
+			ErrorMessage(	m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD25), m_pCommanderView->ViewSettings().m_sMacro.m_szKeyMacroFileName );
 		}
 	}else{
-		GetDllShareData().m_sFlags.m_bRecordingKeyMacro = TRUE;
-		GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = GetMainWindow();	/* キーボードマクロを記録中のウィンドウ */
+		GetEditWindow()->GetShareData()->MacroState().StartRecording(GetMainWindow());
 		/* キーマクロのバッファをクリアする */
 		//@@@ 2002.1.24 m_CKeyMacroMgrをCEditDocへ移動
 		//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
@@ -79,8 +77,7 @@ void CViewCommander::Command_RECKEYMACRO( void )
 /* キーマクロの保存 */
 void CViewCommander::Command_SAVEKEYMACRO( void )
 {
-	GetDllShareData().m_sFlags.m_bRecordingKeyMacro = FALSE;
-	GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = nullptr;	/* キーボードマクロを記録中のウィンドウ */
+	GetEditWindow()->GetShareData()->MacroState().StopRecording();
 
 	//	Jun. 16, 2002 genta
 	if( !m_pcSMacroMgr->IsSaveOk() ){
@@ -94,14 +91,13 @@ void CViewCommander::Command_SAVEKEYMACRO( void )
 	szPath[0] = L'\0';
 	// 2003.06.23 Moca 相対パスは実行ファイルからのパス
 	// 2007.05.19 ryoji 相対パスは設定ファイルからのパスを優先
-	if( _IS_REL_PATH( GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER ) ){
-		GetInidirOrExedir( szInitDir, GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER );
+	if( _IS_REL_PATH( m_pCommanderView->ViewSettings().m_sMacro.m_szMACROFOLDER ) ){
+		GetInidirOrExedir( szInitDir, m_pCommanderView->ViewSettings().m_sMacro.m_szMACROFOLDER );
 	}else{
-		wcscpy( szInitDir, GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER );	/* マクロ用フォルダー */
+		wcscpy( szInitDir, m_pCommanderView->ViewSettings().m_sMacro.m_szMACROFOLDER );	/* マクロ用フォルダー */
 	}
 	/* ファイルオープンダイアログの初期化 */
 	cDlgOpenFile.Create(
-		G_AppInstance(),
 		m_pCommanderView->GetHwnd(),
 		L"*.mac",
 		szInitDir
@@ -111,8 +107,8 @@ void CViewCommander::Command_SAVEKEYMACRO( void )
 	}
 	/* ファイルのフルパスを、フォルダーとファイル名に分割 */
 	/* [c:\work\test\aaa.txt] → [c:\work\test] + [aaa.txt] */
-//	::SplitPath_FolderAndFile( szPath, GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER, NULL );
-//	wcscat( GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER, L"\\" );
+//	::SplitPath_FolderAndFile( szPath, GetDllShareData().CommonSettings().m_sMacro.m_szMACROFOLDER, NULL );
+//	wcscat( GetDllShareData().CommonSettings().m_sMacro.m_szMACROFOLDER, L"\\" );
 
 	/* キーボードマクロの保存 */
 	//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
@@ -128,15 +124,14 @@ void CViewCommander::Command_SAVEKEYMACRO( void )
  */
 void CViewCommander::Command_LOADKEYMACRO( void )
 {
-	GetDllShareData().m_sFlags.m_bRecordingKeyMacro = FALSE;
-	GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = nullptr;	/* キーボードマクロを記録中のウィンドウ */
+	GetEditWindow()->GetShareData()->MacroState().StopRecording();
 
 	CDlgOpenFile	cDlgOpenFile;
 	WCHAR			szPath[_MAX_PATH + 1];
 	WCHAR			szInitDir[_MAX_PATH + 1];
 	const WCHAR*		pszFolder;
 	szPath[0] = L'\0';
-	pszFolder = GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER;
+	pszFolder = m_pCommanderView->ViewSettings().m_sMacro.m_szMACROFOLDER;
 	// 2003.06.23 Moca 相対パスは実行ファイルからのパス
 	// 2007.05.19 ryoji 相対パスは設定ファイルからのパスを優先
 	if( _IS_REL_PATH( pszFolder ) ){
@@ -146,7 +141,6 @@ void CViewCommander::Command_LOADKEYMACRO( void )
 	}
 	/* ファイルオープンダイアログの初期化 */
 	cDlgOpenFile.Create(
-		G_AppInstance(),
 		m_pCommanderView->GetHwnd(),
 // 2005/02/20 novice デフォルトの拡張子変更
 // 2005/07/13 novice 多様なマクロをサポートしているのでデフォルトは全て表示にする
@@ -159,7 +153,7 @@ void CViewCommander::Command_LOADKEYMACRO( void )
 
 	/* キーボードマクロの読み込み */
 	//@@@ 2002.1.24 YAZAKI 読み込みといいつつも、ファイル名をコピーするだけ。実行直前に読み込む
-	wcscpy(GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName, szPath);
+	wcscpy_s(GetEditWindow()->GetShareData()->EditCommonSettings().m_sMacro.m_szKeyMacroFileName, szPath);
 //	GetDllShareData().m_CKeyMacroMgr.LoadKeyMacro( G_AppInstance(), m_pCommanderView->GetHwnd(), szPath );
 	return;
 }
@@ -168,25 +162,24 @@ void CViewCommander::Command_LOADKEYMACRO( void )
 void CViewCommander::Command_EXECKEYMACRO( void )
 {
 	//@@@ 2002.1.24 YAZAKI 記録中は終了してから実行
-	if (GetDllShareData().m_sFlags.m_bRecordingKeyMacro){
+	if (GetEditWindow()->GetShareData()->MacroState().IsRecording()){
 		Command_RECKEYMACRO();
 	}
-	GetDllShareData().m_sFlags.m_bRecordingKeyMacro = FALSE;
-	GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = nullptr;	/* キーボードマクロを記録中のウィンドウ */
+	GetEditWindow()->GetShareData()->MacroState().StopRecording();
 
 	/* キーボードマクロの実行 */
 	//@@@ 2002.1.24 YAZAKI
-	if ( GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName[0] ){
+	if ( m_pCommanderView->ViewSettings().m_sMacro.m_szKeyMacroFileName[0] ){
 		//	ファイルが保存されていたら
 		//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
 		BOOL bLoadResult = m_pcSMacroMgr->Load(
 			STAND_KEYMACRO,
 			G_AppInstance(),
-			GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName,
+			m_pCommanderView->ViewSettings().m_sMacro.m_szKeyMacroFileName,
 			nullptr
 		);
 		if ( !bLoadResult ){
-			ErrorMessage( m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD28), GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName );
+			ErrorMessage( m_pCommanderView->GetHwnd(), LS(STR_ERR_CEDITVIEW_CMD28), m_pCommanderView->ViewSettings().m_sMacro.m_szKeyMacroFileName );
 		}
 		else {
 			//	2007.07.20 genta : flagsオプション追加
@@ -207,13 +200,12 @@ void CViewCommander::Command_EXECEXTMACRO( const WCHAR* pszPath, const WCHAR* ps
 {
 	CDlgOpenFile	cDlgOpenFile;
 	WCHAR			szPath[_MAX_PATH + 1];
-	WCHAR			szInitDir[_MAX_PATH + 1];	//ファイル選択ダイアログの初期フォルダー
-	const WCHAR*	pszFolder;					//マクロフォルダー
-	HWND			hwndRecordingKeyMacro = nullptr;
+	cxx::WindowMessage::Handle hwndRecordingKeyMacro = nullptr;
 
 	if ( !pszPath ) {
 		// ファイルが指定されていない場合、ダイアログを表示する
-		pszFolder = GetDllShareData().m_Common.m_sMacro.m_szMACROFOLDER;
+		WCHAR			szInitDir[_MAX_PATH + 1];	//ファイル選択ダイアログの初期フォルダー
+		const wchar_t* const pszFolder = m_pCommanderView->ViewSettings().m_sMacro.m_szMACROFOLDER;	//マクロフォルダー
 
 		if( _IS_REL_PATH( pszFolder ) ){
 			GetInidirOrExedir( szInitDir, pszFolder );
@@ -222,7 +214,6 @@ void CViewCommander::Command_EXECEXTMACRO( const WCHAR* pszPath, const WCHAR* ps
 		}
 		/* ファイルオープンダイアログの初期化 */
 		cDlgOpenFile.Create(
-			G_AppInstance(),
 			m_pCommanderView->GetHwnd(),
 			L"*.*",
 			szInitDir
@@ -236,20 +227,18 @@ void CViewCommander::Command_EXECEXTMACRO( const WCHAR* pszPath, const WCHAR* ps
 	}
 
 	//キーマクロ記録中の場合、追加する
-	if( GetDllShareData().m_sFlags.m_bRecordingKeyMacro &&									/* キーボードマクロの記録中 */
-		GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro == GetMainWindow()	/* キーボードマクロを記録中のウィンドウ */
+	if( GetEditWindow()->GetShareData()->MacroState().IsRecordingOwnedBy(GetMainWindow())	/* キーボードマクロを記録中のウィンドウ */
 	){
-		LPARAM lparams[] = {(LPARAM)pszPath, 0, 0, 0};
+		const cxx::WindowMessage::Long lparams[] = {cxx::WindowMessage::ToLong(pszPath), 0, 0, 0};
 		m_pcSMacroMgr->Append( STAND_KEYMACRO, F_EXECEXTMACRO, lparams, m_pCommanderView );
 
 		//キーマクロの記録を一時停止する
-		GetDllShareData().m_sFlags.m_bRecordingKeyMacro = FALSE;
-		hwndRecordingKeyMacro = GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro;
-		GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = nullptr;	/* キーボードマクロを記録中のウィンドウ */
+		hwndRecordingKeyMacro = GetEditWindow()->GetShareData()->MacroState().RecordingWindow();
+		GetEditWindow()->GetShareData()->MacroState().StopRecording();
 	}
 
 	//古い一時マクロの退避
-	CMacroManagerBase* oldMacro = m_pcSMacroMgr->SetTempMacro( nullptr );
+	auto oldMacro = m_pcSMacroMgr->SetTempMacro(nullptr);
 
 	BOOL bLoadResult = m_pcSMacroMgr->Load(
 		TEMP_KEYMACRO,
@@ -267,13 +256,12 @@ void CViewCommander::Command_EXECEXTMACRO( const WCHAR* pszPath, const WCHAR* ps
 	// 終わったら解放
 	m_pcSMacroMgr->Clear( TEMP_KEYMACRO );
 	if ( oldMacro != nullptr ) {
-		m_pcSMacroMgr->SetTempMacro( oldMacro );
+		m_pcSMacroMgr->SetTempMacro(std::move(oldMacro));
 	}
 
 	// キーマクロ記録中だった場合は再開する
 	if ( hwndRecordingKeyMacro != nullptr ) {
-		GetDllShareData().m_sFlags.m_bRecordingKeyMacro = TRUE;
-		GetDllShareData().m_sFlags.m_hwndRecordingKeyMacro = hwndRecordingKeyMacro;	/* キーボードマクロを記録中のウィンドウ */
+		GetEditWindow()->GetShareData()->MacroState().StartRecording(hwndRecordingKeyMacro);
 	}
 	return;
 }
@@ -286,7 +274,7 @@ void CViewCommander::Command_EXECCOMMAND_DIALOG( void )
 	CDlgExec cDlgExec;
 
 	/* モードレスダイアログの表示 */
-	if( !cDlgExec.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), 0 ) ){
+	if( !cDlgExec.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd()) ){
 		return;
 	}
 
@@ -303,7 +291,7 @@ void CViewCommander::Command_EXECCOMMAND_DIALOG( void )
 	}
 
 	//HandleCommand( F_EXECMD, true, (LPARAM)cmd_string, 0, 0, 0);	//	外部コマンド実行コマンドの発行
-	HandleCommand( F_EXECMD, true, (LPARAM)cmd_string, (LPARAM)(GetDllShareData().m_nExecFlgOpt), (LPARAM)pszDir, 0);	//	外部コマンド実行コマンドの発行
+	HandleCommand( F_EXECMD, true, cxx::WindowMessage::ToLong(cmd_string), GetEditWindow()->GetShareData()->ExecutionOptions(), cxx::WindowMessage::ToLong(pszDir), 0);	//	外部コマンド実行コマンドの発行
 }
 
 //外部コマンド実行

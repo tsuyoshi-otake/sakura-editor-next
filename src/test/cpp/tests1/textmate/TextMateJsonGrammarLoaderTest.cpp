@@ -51,26 +51,44 @@ TEST(TextMateJsonGrammarLoaderTest, Load_ValidGrammar_ProducesScopeNameAndRootPa
 	const GrammarCompileResult result = TextMateJsonGrammarLoader::Load(source);
 
 	ASSERT_TRUE(result.Succeeded());
-	EXPECT_EQ(L"source.demo", result.grammar->scopeName);
-	ASSERT_EQ(1u, result.grammar->fileTypes.size());
-	EXPECT_EQ(L"demo", result.grammar->fileTypes[0]);
+	EXPECT_EQ(L"source.demo", result.grammar->ScopeName());
+	ASSERT_EQ(1u, result.grammar->FileTypes().size());
+	EXPECT_EQ(L"demo", result.grammar->FileTypes()[0]);
 
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
+	const TextMateRule* rootRule = result.grammar->RootRule();
 	ASSERT_NE(nullptr, rootRule);
-	ASSERT_EQ(2u, rootRule->patterns.size());
+	ASSERT_EQ(2u, rootRule->Patterns().size());
 
-	const TextMateRule* keywordRule = PatternRule(*result.grammar, rootRule->patterns, 0);
+	const TextMateRule* keywordRule = PatternRule(*result.grammar, rootRule->Patterns(), 0);
 	ASSERT_NE(nullptr, keywordRule);
 	EXPECT_EQ(ERuleKind::Match, keywordRule->kind);
-	EXPECT_EQ(L"\\bif\\b", keywordRule->matchSource);
+	EXPECT_EQ(L"\\bif\\b", keywordRule->MatchSource());
 
-	ASSERT_EQ(1u, result.grammar->repository.count(L"string"));
-	const TextMateRule* stringRule = result.grammar->Rule(result.grammar->repository.at(L"string"));
+	ASSERT_NE(nullptr, result.grammar->NamedRule(L"string"));
+	const TextMateRule* stringRule = result.grammar->NamedRule(L"string");
 	ASSERT_NE(nullptr, stringRule);
 	EXPECT_EQ(ERuleKind::BeginEnd, stringRule->kind);
-	EXPECT_EQ(L"string.quoted.double.demo", stringRule->name);
-	ASSERT_EQ(1u, stringRule->beginCaptures.size());
-	EXPECT_EQ(L"punctuation.definition.string.begin.demo", stringRule->beginCaptures[0].name);
+	EXPECT_EQ(L"string.quoted.double.demo", stringRule->Name());
+	ASSERT_EQ(1u, stringRule->BeginCaptures().size());
+	EXPECT_EQ(L"punctuation.definition.string.begin.demo", stringRule->BeginCaptures()[0].name);
+}
+
+TEST(TextMateJsonGrammarLoaderTest, Load_PreservesOnlyStringFirstLineMatches)
+{
+	const auto declared = TextMateJsonGrammarLoader::Load(
+		R"JSON({"scopeName":"source.demo","firstLineMatch":"^#!\\s*demo$"})JSON");
+	ASSERT_TRUE(declared.Succeeded());
+	ASSERT_TRUE(declared.grammar->FirstLineMatchSource().has_value());
+	EXPECT_EQ(L"^#!\\s*demo$", *declared.grammar->FirstLineMatchSource());
+
+	const auto absent = TextMateJsonGrammarLoader::Load(R"JSON({"scopeName":"source.demo"})JSON");
+	ASSERT_TRUE(absent.Succeeded());
+	EXPECT_FALSE(absent.grammar->FirstLineMatchSource());
+
+	const auto wrongType = TextMateJsonGrammarLoader::Load(
+		R"JSON({"scopeName":"source.demo","firstLineMatch":true})JSON");
+	ASSERT_TRUE(wrongType.Succeeded());
+	EXPECT_FALSE(wrongType.grammar->FirstLineMatchSource());
 }
 
 TEST(TextMateJsonGrammarLoaderTest, Load_PreservesPatternsArrayOrder)
@@ -89,11 +107,11 @@ TEST(TextMateJsonGrammarLoaderTest, Load_PreservesPatternsArrayOrder)
 	const GrammarCompileResult result = TextMateJsonGrammarLoader::Load(source);
 
 	ASSERT_TRUE(result.Succeeded());
-	const auto& patterns = result.grammar->Rule(result.grammar->rootRuleId)->patterns;
+	const auto& patterns = result.grammar->RootRule()->Patterns();
 	ASSERT_EQ(3u, patterns.size());
-	EXPECT_EQ(L"third", PatternRule(*result.grammar, patterns, 0)->matchSource);
-	EXPECT_EQ(L"first", PatternRule(*result.grammar, patterns, 1)->matchSource);
-	EXPECT_EQ(L"second", PatternRule(*result.grammar, patterns, 2)->matchSource);
+	EXPECT_EQ(L"third", PatternRule(*result.grammar, patterns, 0)->MatchSource());
+	EXPECT_EQ(L"first", PatternRule(*result.grammar, patterns, 1)->MatchSource());
+	EXPECT_EQ(L"second", PatternRule(*result.grammar, patterns, 2)->MatchSource());
 }
 
 TEST(TextMateJsonGrammarLoaderTest, Load_ApplyEndPatternLastAsJsonBoolean)
@@ -110,9 +128,9 @@ TEST(TextMateJsonGrammarLoaderTest, Load_ApplyEndPatternLastAsJsonBoolean)
 	const GrammarCompileResult result = TextMateJsonGrammarLoader::Load(source);
 
 	ASSERT_TRUE(result.Succeeded());
-	const auto& patterns = result.grammar->Rule(result.grammar->rootRuleId)->patterns;
+	const auto& patterns = result.grammar->RootRule()->Patterns();
 	ASSERT_EQ(1u, patterns.size());
-	EXPECT_TRUE(PatternRule(*result.grammar, patterns, 0)->applyEndPatternLast);
+	EXPECT_TRUE(PatternRule(*result.grammar, patterns, 0)->AppliesEndLast());
 }
 
 TEST(TextMateJsonGrammarLoaderTest, Load_MalformedJson_FailsWithDiagnostic)

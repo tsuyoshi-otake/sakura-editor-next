@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include <algorithm>
 #include <gtest/gtest.h>
 #include <sakura/security/AuthenticodeSignatureVerifier.h>
 
@@ -12,7 +13,16 @@
 
 namespace {
 
-constexpr wchar_t kOtherVendorBinary[] = L"C:\\Program Files\\Git\\mingw64\\bin\\git.exe";
+const wchar_t* FindOtherVendorBinary()
+{
+	constexpr const wchar_t* candidates[] = {
+		L"C:\\Program Files\\Git\\mingw64\\bin\\git.exe",
+		L"C:\\Program Files\\Git\\ucrt64\\bin\\git.exe",
+	};
+	const auto found = std::ranges::find_if(candidates,
+		[](const auto* path) { return ::GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; });
+	return found == std::end(candidates) ? nullptr : *found;
+}
 
 std::wstring CurrentExecutable()
 {
@@ -25,11 +35,11 @@ std::wstring CurrentExecutable()
 //! A test-owned copy of a file, removed with its directory on every exit path.
 struct ScopedCopy final {
 	explicit ScopedCopy(const std::filesystem::path& source)
+		: directory(std::filesystem::temp_directory_path()
+			/ (L"sakura-authenticode-" + std::to_wstring(::GetCurrentProcessId())))
+		, path(directory / source.filename())
 	{
-		directory = std::filesystem::temp_directory_path()
-			/ (L"sakura-authenticode-" + std::to_wstring(::GetCurrentProcessId()));
 		std::filesystem::create_directories(directory);
-		path = directory / source.filename();
 		std::filesystem::copy_file(source, path, std::filesystem::copy_options::overwrite_existing);
 	}
 	~ScopedCopy()
@@ -37,8 +47,8 @@ struct ScopedCopy final {
 		std::error_code ignored;
 		std::filesystem::remove_all(directory, ignored);
 	}
-	std::filesystem::path directory;
-	std::filesystem::path path;
+	const std::filesystem::path directory;
+	const std::filesystem::path path;
 };
 
 } // namespace
@@ -65,20 +75,22 @@ TEST(AuthenticodeSignatureVerifier, ReportsTheGitHubOrganizationForTheVendorCli)
 
 TEST(AuthenticodeSignatureVerifier, ReportsADifferentOrganizationForAnotherSignedBinary)
 {
-	if (::GetFileAttributesW(kOtherVendorBinary) == INVALID_FILE_ATTRIBUTES) {
-		GTEST_SKIP() << "requires another vendor's embedded-signed binary";
+	const auto* binary = FindOtherVendorBinary();
+	if (!binary) {
+		GTEST_SKIP() << "requires a Git for Windows install under Program Files";
 	}
-	const auto organization = platform::security::VerifiedSignerOrganization(kOtherVendorBinary);
+	const auto organization = platform::security::VerifiedSignerOrganization(binary);
 	ASSERT_TRUE(organization) << L"another vendor's embedded signature must verify, only the publisher differs";
 	EXPECT_NE(L"GitHub, Inc.", *organization);
 }
 
 TEST(AuthenticodeSignatureVerifier, RejectsASignedFileWhoseContentNoLongerMatchesItsSignature)
 {
-	if (::GetFileAttributesW(kOtherVendorBinary) == INVALID_FILE_ATTRIBUTES) {
-		GTEST_SKIP() << "requires another vendor's embedded-signed binary";
+	const auto* binary = FindOtherVendorBinary();
+	if (!binary) {
+		GTEST_SKIP() << "requires a Git for Windows install under Program Files";
 	}
-	const ScopedCopy copy(kOtherVendorBinary);
+	const ScopedCopy copy(binary);
 	ASSERT_TRUE(platform::security::VerifiedSignerOrganization(copy.path.wstring()))
 		<< L"the unmodified copy must verify, or the tampered case below proves nothing";
 

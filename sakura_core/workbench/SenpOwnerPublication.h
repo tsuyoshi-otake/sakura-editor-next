@@ -67,7 +67,7 @@ public:
 		SenpDeclaredTreeFactory bindDeclaredTrees) noexcept
 		: m_trees(std::move(trees)), m_target(std::move(target)),
 		m_bindDeclaredTrees(std::move(bindDeclaredTrees)) {}
-	SenpOwnerPublicationOptions(HWND parkingParent,
+	SenpOwnerPublicationOptions(cxx::WindowMessage::Handle parkingParent,
 		std::vector<layout::WorkbenchViewContainerDescriptor> containers,
 		std::vector<SenpOwnerTreeContribution> trees,
 		std::unique_ptr<ISenpOwnerProjectionTarget> target,
@@ -79,7 +79,7 @@ public:
 	[[nodiscard]] const SenpDeclaredTreeFactory& DeclaredTreeFactory() const noexcept { return m_bindDeclaredTrees; }
 	//! True when the parking parent is a live window. The declared-tree
 	//! construction path never sets one and always reports false.
-	[[nodiscard]] bool HasValidParkingParent() const noexcept { return ::IsWindow(m_parkingParent) != FALSE; }
+	[[nodiscard]] bool HasValidParkingParent() const noexcept { return m_parkingParent.Window() != nullptr; }
 	//! Assembles the native container construction options. Keeping this here
 	//! instead of exposing a raw parking-parent accessor keeps the Win32 handle
 	//! out of this options object's public surface; only its own constructor and
@@ -87,9 +87,9 @@ public:
 	[[nodiscard]] viewcontainer::SenpViewContainerOptions BuildContainerOptions(
 		layout::WorkbenchContributionOwner owner,
 		std::vector<viewcontainer::SenpNativeViewDefinition> views,
-		std::function<bool(std::string_view, std::string_view)> execute) noexcept
+		std::function<bool(std::string_view, std::string_view)> execute)
 	{
-		return viewcontainer::SenpViewContainerOptions{ m_parkingParent, std::move(owner), m_containers,
+		return viewcontainer::SenpViewContainerOptions{ m_parkingParent.Window(), std::move(owner), m_containers,
 			std::move(views), std::move(m_requestFocus), std::move(execute) };
 	}
 	[[nodiscard]] const std::vector<layout::WorkbenchViewContainerDescriptor>& Containers() const noexcept { return m_containers; }
@@ -97,7 +97,7 @@ public:
 	[[nodiscard]] std::unique_ptr<ISenpOwnerProjectionTarget> TakeTarget() noexcept { return std::move(m_target); }
 	[[nodiscard]] const SenpTreeBodyFactory& TreeBodyFactory() const noexcept { return m_createTreeBody; }
 private:
-	HWND m_parkingParent{};
+	viewcontainer::SenpParkingParent m_parkingParent;
 	std::vector<layout::WorkbenchViewContainerDescriptor> m_containers;
 	std::vector<SenpOwnerTreeContribution> m_trees;
 	std::unique_ptr<ISenpOwnerProjectionTarget> m_target;

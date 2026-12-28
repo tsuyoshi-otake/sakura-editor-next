@@ -9,7 +9,6 @@
 #include "workbench/editor/EditorCoreService.h"
 #include "workbench/editor/ILegacyEditorBackend.h"
 
-#include <memory>
 #include <string>
 
 namespace workbench::editor {
@@ -42,7 +41,6 @@ public:
 	[[nodiscard]] EditorOperationResult ShowInput(const ShowInputRequest& request);
 	[[nodiscard]] EditorOperationResult SetDocumentState(const SetDocumentStateRequest& request);
 	[[nodiscard]] EditorOperationResult CloseInput(const CloseInputRequest& request);
-	[[nodiscard]] std::unique_ptr<IEditorCoreSubscription> Subscribe(EditorCoreChangeCallback callback);
 
 private:
 	EditorCoreService& m_core;

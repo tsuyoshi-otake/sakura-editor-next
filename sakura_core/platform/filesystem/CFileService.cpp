@@ -7,6 +7,7 @@
 
 #include "CFileService.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace platform::filesystem {
@@ -22,25 +23,18 @@ namespace {
 	if (scheme.empty() || !IsAsciiAlpha(scheme.front())) {
 		return false;
 	}
-	for (const wchar_t character : scheme) {
-		if (!IsAsciiAlpha(character)
-			&& !(character >= L'0' && character <= L'9')
-			&& character != L'+' && character != L'-' && character != L'.') {
-			return false;
-		}
-	}
-	return true;
+	return std::all_of(scheme.begin(), scheme.end(), [](wchar_t character) {
+		return IsAsciiAlpha(character) || (character >= L'0' && character <= L'9')
+			|| character == L'+' || character == L'-' || character == L'.';
+	});
 }
 
 [[nodiscard]] std::wstring NormalizeScheme(std::wstring_view scheme)
 {
-	std::wstring normalized;
-	normalized.reserve(scheme.size());
-	for (const wchar_t character : scheme) {
-		normalized.push_back(character >= L'A' && character <= L'Z'
-			? static_cast<wchar_t>(character - L'A' + L'a')
-			: character);
-	}
+	std::wstring normalized(scheme);
+	std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](wchar_t character) {
+		return character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character;
+	});
 	return normalized;
 }
 
@@ -57,12 +51,17 @@ FileResult<void> CFileSystemProviderRegistry::RegisterProvider(
 		return FileResult<void>::Failure(EFileResultStatus::Failed, L"filesystem provider is required");
 	}
 
-	std::scoped_lock lock(m_mutex);
-	const auto [entry, inserted] = m_providers.emplace(NormalizeScheme(scheme), std::move(provider));
-	(void)entry;
-	if (!inserted) {
+	auto key = NormalizeScheme(scheme);
+	std::scoped_lock lock(m_registration);
+	const auto previous = m_providers.load();
+	if (previous && previous->contains(key)) {
+		// The rejected provider's last reference must be released after
+		// unlocking: its destructor may use this service.
 		return FileResult<void>::Failure(EFileResultStatus::Failed, L"filesystem provider scheme is already registered");
 	}
+	auto next = previous ? std::make_shared<Table>(*previous) : std::make_shared<Table>();
+	next->emplace(std::move(key), provider);
+	m_providers.store(std::move(next));
 	return FileResult<void>::Success();
 }
 
@@ -72,9 +71,10 @@ std::shared_ptr<IFileSystemProvider> CFileSystemProviderRegistry::FindProvider(s
 		return {};
 	}
 
-	std::scoped_lock lock(m_mutex);
-	const auto entry = m_providers.find(NormalizeScheme(scheme));
-	return entry == m_providers.end() ? std::shared_ptr<IFileSystemProvider>{} : entry->second;
+	const auto table = m_providers.load();
+	if (!table) return {};
+	const auto entry = table->find(NormalizeScheme(scheme));
+	return entry == table->end() ? std::shared_ptr<IFileSystemProvider>{} : entry->second;
 }
 
 FileResult<void> CFileService::RegisterProvider(
@@ -151,8 +151,8 @@ FileConditionalReplaceResult CFileService::ConditionalAtomicReplace(
 	const FileBytes& bytes,
 	const FileConditionalReplaceOptions& options)
 {
-	if (options.expectation == EFileConditionalReplaceExpectation::Current
-		&& options.expectedVersion.Empty()) {
+	if (options.Expectation() == EFileConditionalReplaceExpectation::Current
+		&& options.ExpectedVersion().Empty()) {
 		return FileConditionalReplaceResult::Failure(
 			L"expected-current conditional replace requires a nonempty version token");
 	}
@@ -227,76 +227,6 @@ FileResult<void> CFileService::Delete(
 		return FileResult<void>::Failure(EFileResultStatus::Unsupported, L"filesystem provider does not support delete");
 	}
 	return provider->Delete(resource, options);
-}
-
-FileResult<FileStat> CFileService::Stat(const platform::uri::UriParseResult& resource)
-{
-	return resource ? Stat(*resource.value)
-		: FileResult<FileStat>::Failure(EFileResultStatus::InvalidUri, L"filesystem stat received an invalid URI");
-}
-
-FileResult<std::vector<DirectoryEntry>> CFileService::Enumerate(const platform::uri::UriParseResult& directory)
-{
-	return directory ? Enumerate(*directory.value)
-		: FileResult<std::vector<DirectoryEntry>>::Failure(EFileResultStatus::InvalidUri, L"filesystem enumerate received an invalid URI");
-}
-
-FileResult<FileBytes> CFileService::Read(
-	const platform::uri::UriParseResult& resource,
-	const FileReadOptions& options)
-{
-	return resource ? Read(*resource.value, options)
-		: FileResult<FileBytes>::Failure(EFileResultStatus::InvalidUri, L"filesystem read received an invalid URI");
-}
-
-FileResult<FileContentSnapshot> CFileService::ReadVersioned(
-	const platform::uri::UriParseResult& resource,
-	const FileReadOptions& options)
-{
-	return resource ? ReadVersioned(*resource.value, options)
-		: FileResult<FileContentSnapshot>::Failure(
-			EFileResultStatus::InvalidUri, L"filesystem versioned read received an invalid URI");
-}
-
-FileConditionalReplaceResult CFileService::ConditionalAtomicReplace(
-	const platform::uri::UriParseResult& resource,
-	const FileBytes& bytes,
-	const FileConditionalReplaceOptions& options)
-{
-	return resource ? ConditionalAtomicReplace(*resource.value, bytes, options)
-		: FileConditionalReplaceResult::Failure(
-			L"filesystem conditional atomic replace received an invalid URI");
-}
-
-FileResult<std::unique_ptr<IFileWatch>> CFileService::Watch(
-	const platform::uri::UriParseResult& resource,
-	const FileWatchOptions& options)
-{
-	return resource ? Watch(*resource.value, options)
-		: FileResult<std::unique_ptr<IFileWatch>>::Failure(EFileResultStatus::InvalidUri, L"filesystem watch received an invalid URI");
-}
-
-FileResult<void> CFileService::MakeDirectory(const platform::uri::UriParseResult& directory)
-{
-	return directory ? MakeDirectory(*directory.value)
-		: FileResult<void>::Failure(EFileResultStatus::InvalidUri, L"filesystem directory creation received an invalid URI");
-}
-
-FileResult<void> CFileService::Rename(
-	const platform::uri::UriParseResult& source,
-	const platform::uri::UriParseResult& target,
-	const FileRenameOptions& options)
-{
-	return source && target ? Rename(*source.value, *target.value, options)
-		: FileResult<void>::Failure(EFileResultStatus::InvalidUri, L"filesystem rename received an invalid URI");
-}
-
-FileResult<void> CFileService::Delete(
-	const platform::uri::UriParseResult& resource,
-	const FileDeleteOptions& options)
-{
-	return resource ? Delete(*resource.value, options)
-		: FileResult<void>::Failure(EFileResultStatus::InvalidUri, L"filesystem delete received an invalid URI");
 }
 
 } // namespace platform::filesystem

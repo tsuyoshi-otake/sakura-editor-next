@@ -20,6 +20,10 @@
 
 class CTextMetrics{
 public:
+	// The first document notification may precede window and font creation.
+	// A unit cell provides valid layout divisors until the first measurement.
+	CTextMetrics() noexcept { m_anHankakuDx.fill(m_nDxBasis); }
+
 	void CopyTextMetricsStatus(CTextMetrics* pDst) const;
 	void Update(HDC hdc, HFONT hFont, int nLineSpace, int nColmSpace);
 
@@ -36,11 +40,11 @@ public:
 		return GetHankakuDx() - GetHankakuWidth();
 	}
 	// レイアウト幅分のピクセル幅を取得する
-	[[nodiscard]] int GetCharPxWidth(CLayoutXInt col) const {
+	[[nodiscard]] static int GetCharPxWidth(CLayoutXInt col) noexcept {
 		return static_cast<Int>(col);
 	}
-	[[nodiscard]] int GetCharPxWidth() const { return 1; }
-	[[nodiscard]] int GetCharHeightMarginByFontNo(int) const { return 0; }
+	[[nodiscard]] static constexpr int GetCharPxWidth() noexcept { return 1; }
+	[[nodiscard]] static constexpr int GetCharHeightMarginByFontNo(int) noexcept { return 0; }
 
 	// 固定文字x桁のレイアウト幅を取得する
 	[[nodiscard]] CLayoutXInt GetLayoutXDefault(CKetaXInt chars) const {
@@ -98,10 +102,10 @@ public:
 	) const;
 
 private:
-	int	m_nCharWidth;      //!< 半角文字の横幅
-	int m_nCharHeight;     //!< 半角文字の縦幅
-	int m_nDxBasis;        //!< 半角文字の文字間隔 (横幅+α)
-	int m_nDyBasis;        //!< 半角文字の行間隔 (縦幅+α)
-	std::array<int, 64> m_anHankakuDx; //!< 半角用文字間隔配列
+	int	m_nCharWidth{1};      //!< 半角文字の横幅
+	int m_nCharHeight{1};     //!< 半角文字の縦幅
+	int m_nDxBasis{1};        //!< 半角文字の文字間隔 (横幅+α)
+	int m_nDyBasis{1};        //!< 半角文字の行間隔 (縦幅+α)
+	std::array<int, 64> m_anHankakuDx{}; //!< 半角用文字間隔配列
 };
 #endif /* SAKURA_CTEXTMETRICS_7972A864_FDFF_4852_9EA5_A91D39657A7F_H_ */

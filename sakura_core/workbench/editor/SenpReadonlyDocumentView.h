@@ -2,6 +2,8 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
+
 #include <windows.h>
 #include "workbench/editor/SenpReadonlyDocument.h"
 #include "workbench/rendering/FrameSurfaceAdapter.h"
@@ -24,7 +26,7 @@ public:
 	~SenpReadonlyDocumentView();
 	SenpReadonlyDocumentView(const SenpReadonlyDocumentView&) = delete;
 	SenpReadonlyDocumentView& operator=(const SenpReadonlyDocumentView&) = delete;
-	[[nodiscard]] bool Create(HWND parent);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent);
 	[[nodiscard]] bool Sync();
 	//! Reprojects host-owned strings without changing the retained input/model.
 	void RefreshStrings() noexcept;
@@ -38,8 +40,8 @@ public:
 	void SetCopySink(std::function<bool(std::wstring_view)> sink);
 	void ShowFind(bool visible);
 	[[nodiscard]] markdown::PreviewFindResult Find(std::wstring_view query, bool previous = false, bool matchCase = false);
-	[[nodiscard]] HWND Window() const noexcept;
-	[[nodiscard]] HWND FocusWindow() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle FocusWindow() const noexcept;
 	[[nodiscard]] SenpDocumentViewState State() const noexcept;
 	[[nodiscard]] std::uint64_t PreparedGeneration() const noexcept;
 	[[nodiscard]] markdown::PreviewViewportSnapshot ViewportSnapshot() const noexcept;

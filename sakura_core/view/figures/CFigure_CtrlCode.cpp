@@ -28,17 +28,16 @@ bool CFigure_CtrlCode::Match(const wchar_t* pText, [[maybe_unused]] int nTextLen
 bool CFigure_CtrlCode::DrawImp(SColorStrategyInfo* pInfo)
 {
 	bool bTrans = DrawImp_StyleSelect(pInfo);
-	DispPos sPos(*pInfo->m_pDispPos);	// 現在位置を覚えておく
-	int width = pInfo->m_pcView->GetTextMetrics().CalcTextWidth3(&pInfo->m_pLineOfLogic[pInfo->GetPosInLogic()], 1);
-	DispSpaceEx(pInfo->m_gr, pInfo->m_pDispPos,pInfo->m_pcView, bTrans, width);	// 空白描画
+	DispPos sPos(pInfo->Position());	// 現在位置を覚えておく
+	int width = pInfo->View().GetTextMetrics().CalcTextWidth3(pInfo->GetDocLine()->GetPtr() + pInfo->GetPosInLogic(), 1);
+	DispSpaceEx(pInfo->Graphics(), &pInfo->Position(), &pInfo->View(), bTrans, width);	// 空白描画
 	DrawImp_StylePop(pInfo);
 	DrawImp_DrawUnderline(pInfo, sPos);
 	// 1文字前提
-	pInfo->m_nPosInLogic += CNativeW::GetSizeOfChar(	// 行末以外はここでスキャン位置を１字進める
-		pInfo->m_pLineOfLogic,
-		pInfo->GetDocLine()->GetLengthWithoutEOL(),
-		pInfo->GetPosInLogic()
-		);
+	// 行末以外はここでスキャン位置を１字進める
+	const auto* line = pInfo->GetDocLine();
+	pInfo->AdvanceInLogic(CNativeW::GetSizeOfChar(
+		line->GetPtr(), line->GetLengthWithoutEOL(), pInfo->GetPosInLogic()));
 	return true;
 }
 
@@ -54,9 +53,7 @@ void CFigure_CtrlCode::DispSpaceEx(CGraphics& gr, DispPos* pDispPos, CEditView* 
 		//描画
 		int fontNo = WCODE::GetFontNo(GetAlternateChar());
 		if( fontNo ){
-			SFONT sFont;
-			sFont.m_sFontAttr = gr.GetCurrentMyFontAttr();
-			sFont.m_hFont = pcView->GetFontset().ChooseFontHandle(fontNo, sFont.m_sFontAttr);
+			const auto sFont = pcView->GetFontset().ChooseFont(fontNo, gr.GetCurrentMyFontAttr());
 			gr.PushMyFont(sFont);
 		}
 		int nHeightMargin = pcView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);

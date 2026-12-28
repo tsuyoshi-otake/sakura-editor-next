@@ -51,7 +51,7 @@ bool IsDigest(const std::wstring_view value) noexcept
 SenpToolCapability Capabilities(const ExtensionDescriptor& extension) noexcept
 {
 	auto granted = SenpToolCapability::None;
-	for (const auto& declared : extension.runtime.capabilities) {
+	for (const auto& declared : extension.Runtime().Capabilities()) {
 		for (const auto& [name, capability] : kCapabilityNames) {
 			if (declared == name) granted = granted | capability;
 		}
@@ -61,9 +61,9 @@ SenpToolCapability Capabilities(const ExtensionDescriptor& extension) noexcept
 
 bool IsActivatable(const ExtensionDescriptor& extension) noexcept
 {
-	return extension.installed && extension.enabled && extension.invalidCode.empty()
-		&& extension.runtime.schemaVersion == kRuntimeSchemaVersion
-		&& extension.runtime.compatible;
+	return extension.Installed() && extension.Enabled() && extension.InvalidCode().empty()
+		&& extension.Runtime().SchemaVersion() == kRuntimeSchemaVersion
+		&& extension.Runtime().Compatible();
 }
 
 //! A snapshot proves the current enablement state only in Ready. After a failed
@@ -71,7 +71,7 @@ bool IsActivatable(const ExtensionDescriptor& extension) noexcept
 //! ReadyWithDiagnostics, which is exactly the state that must not mint grants.
 bool ProvesEnablement(const ManagementSnapshot& snapshot) noexcept
 {
-	return snapshot.state == EManagementState::Ready && snapshot.revision != 0;
+	return snapshot.State() == EManagementState::Ready && snapshot.Revision() != 0;
 }
 
 } // namespace
@@ -79,43 +79,43 @@ bool ProvesEnablement(const ManagementSnapshot& snapshot) noexcept
 SenpPackageAuthorityPublishResult CSenpControlPackageAuthority::Publish(
 	const std::wstring_view profileId, const ManagementSnapshot& snapshot)
 {
-	if (!platform::profiles::IsOpaqueUserDataProfileId(profileId)) return { Status::InvalidRequest };
+	if (!platform::profiles::IsOpaqueUserDataProfileId(profileId)) return SenpPackageAuthorityPublishResult{ Status::InvalidRequest };
 	std::lock_guard lock(*m_mutex);
-	if (m_closed) return { Status::Closed };
+	if (m_closed) return SenpPackageAuthorityPublishResult{ Status::Closed };
 	const auto published = m_profiles.find(profileId);
-	if (published != m_profiles.end() && snapshot.revision < published->second.Revision()) {
+	if (published != m_profiles.end() && snapshot.Revision() < published->second.Revision()) {
 		return { Status::Stale, published->second.Revision(), published->second.OwnerCount() };
 	}
 	if (!ProvesEnablement(snapshot)) {
 		if (published != m_profiles.end()) m_profiles.erase(published);
-		return { Status::Unverified };
+		return SenpPackageAuthorityPublishResult{ Status::Unverified };
 	}
 
-	Profile next(snapshot.revision);
-	for (const auto& extension : snapshot.extensions) {
+	Profile next(snapshot.Revision());
+	for (const auto& extension : snapshot.Extensions()) {
 		if (!IsActivatable(extension)) continue;
 		const auto capabilities = Capabilities(extension);
 		if (capabilities == SenpToolCapability::None) continue;
-		if (!IsExtensionId(extension.id) || !IsDigest(extension.archiveSha256)) continue;
+		if (!IsExtensionId(extension.Id()) || !IsDigest(extension.ArchiveSha256())) continue;
 		if (next.OwnerCount() >= MaximumOwners()) {
 			if (published != m_profiles.end()) m_profiles.erase(published);
-			return { Status::ResourceExhausted };
+			return SenpPackageAuthorityPublishResult{ Status::ResourceExhausted };
 		}
 		// Two records for one identity make the permission ambiguous. Resolving
 		// the ambiguity by insertion order would let a second package inherit the
 		// first one's authority, so the whole publish is refused instead.
-		if (!next.AddOwner(extension.id, Owner(extension.archiveSha256, capabilities))) {
+		if (!next.AddOwner(extension.Id(), Owner(extension.ArchiveSha256(), capabilities))) {
 			if (published != m_profiles.end()) m_profiles.erase(published);
-			return { Status::Unverified };
+			return SenpPackageAuthorityPublishResult{ Status::Unverified };
 		}
 	}
 	if (published == m_profiles.end() && m_profiles.size() >= MaximumProfiles()) {
-		return { Status::ResourceExhausted };
+		return SenpPackageAuthorityPublishResult{ Status::ResourceExhausted };
 	}
 	const auto approved = next.OwnerCount();
 	if (published != m_profiles.end()) published->second = std::move(next);
 	else m_profiles.emplace(std::wstring(profileId), std::move(next));
-	return { Status::Published, snapshot.revision, approved };
+	return { Status::Published, snapshot.Revision(), approved };
 }
 
 void CSenpControlPackageAuthority::Withdraw(const std::wstring_view profileId) noexcept

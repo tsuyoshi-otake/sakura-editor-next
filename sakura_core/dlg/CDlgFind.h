@@ -18,13 +18,14 @@
 #pragma once
 
 #include "dlg/CDialog.h"
+
 #include "recent/CRecentSearch.h"
 #include "util/window.h"
 
 /*-----------------------------------------------------------------------
 クラスの宣言
 -----------------------------------------------------------------------*/
-class CDlgFind final : public CDialog
+class CDlgFind final : public CModelessViewDialog
 {
 public:
 	/*
@@ -35,9 +36,8 @@ public:
 	||  Attributes & Operations
 	*/
 //	int DoModal( HINSTANCE, HWND, LPARAM );	/* モーダルダイアログの表示 */
-	HWND DoModeless(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モードレスダイアログの表示 */
+	cxx::WindowMessage::Handle DoModeless(HINSTANCE hInstance, cxx::WindowMessage::Handle parent, CEditView& source);	/* モードレスダイアログの表示 */
 
-	void ChangeView(LPARAM pcEditView);
 
 	SSearchOption m_sSearchOption;	// 検索オプション
 	int		m_bNOTIFYNOTFOUND;	// 検索／置換  見つからないときメッセージを表示
@@ -51,14 +51,14 @@ public:
 protected:
 //@@@ 2002.2.2 YAZAKI CShareDataに移動
 //	void AddToSearchKeyArr( const char* );
-	BOOL OnCbnDropDown( HWND hwndCtl, int wID ) override;
+	BOOL OnCbnDropDown(ControlSource control) override;
 	int GetData( void ) override;		/* ダイアログデータの取得 */
 	void SetCombosList( void );	/* 検索文字列/置換後文字列リストの設定 */
 	void SetData( void ) override;		/* ダイアログデータの設定 */
-	BOOL OnInitDialog(HWND hwnd, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnDestroy() override;
 	BOOL OnBnClicked(int wID) override;
-	BOOL OnActivate( WPARAM wParam, LPARAM lParam ) override;	// 2009.11.29 ryoji
+	BOOL OnActivate(bool active) override;	// 2009.11.29 ryoji
 
 	// BOOL OnKeyDown( WPARAM wParam, LPARAM lParam ) override;
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add

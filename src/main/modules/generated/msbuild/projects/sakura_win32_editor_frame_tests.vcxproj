@@ -62,8 +62,7 @@
       <ForcedIncludeFiles>$(SakuraRepoRoot)\src\main\modules\generated\abi\msvc-x64-debug\sakura_win32_editor_frame_tests.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 /showIncludes %(AdditionalOptions)</AdditionalOptions>
       <ObjectFileName>$(IntDir)%(Filename).obj</ObjectFileName>
-      <ProgramDataBaseFileName>$(IntDir)$(ProjectName).compile.pdb</ProgramDataBaseFileName>
-      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <SupportJustMyCode>false</SupportJustMyCode>
       <WarningLevel>Level4</WarningLevel>
     </ClCompile>
@@ -96,8 +95,7 @@
       <ForcedIncludeFiles>$(SakuraRepoRoot)\src\main\modules\generated\abi\msvc-x64-release\sakura_win32_editor_frame_tests.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 /showIncludes %(AdditionalOptions)</AdditionalOptions>
       <ObjectFileName>$(IntDir)%(Filename).obj</ObjectFileName>
-      <ProgramDataBaseFileName>$(IntDir)$(ProjectName).compile.pdb</ProgramDataBaseFileName>
-      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <SupportJustMyCode>false</SupportJustMyCode>
       <WarningLevel>Level4</WarningLevel>
     </ClCompile>

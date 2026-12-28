@@ -8,17 +8,18 @@
  */
 #pragma once
 
+#include "platform/foundation/NotificationDispatch.h"
+
 #include <cstddef>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
-#include <mutex>
+#include <memory>
 #include <limits>
 #include <optional>
 #include <string>
-#include <thread>
+#include <string_view>
 #include <vector>
 
 namespace debug::console {
@@ -65,32 +66,32 @@ enum class EDebugConsoleModelStatus : std::uint8_t {
 };
 
 struct DebugConsoleOutput final {
-	std::uint64_t sequence{};
-	DebugConsoleSessionGeneration sessionGeneration{};
-	EDebugConsoleOutputCategory category{ EDebugConsoleOutputCategory::Console };
-	std::string text;
+	const std::uint64_t sequence{};
+	const DebugConsoleSessionGeneration sessionGeneration{};
+	const EDebugConsoleOutputCategory category{ EDebugConsoleOutputCategory::Console };
+	const std::string text;
 };
 
 struct DebugConsoleReplHistoryEntry final {
-	std::uint64_t sequence{};
-	DebugConsoleSessionGeneration sessionGeneration{};
-	std::string expression;
+	const std::uint64_t sequence{};
+	const DebugConsoleSessionGeneration sessionGeneration{};
+	const std::string expression;
 };
 
 struct DebugConsolePendingEvaluation final {
-	DebugConsoleEvaluationRequestId requestId{};
-	std::string operationId;
-	std::string expression;
-	std::optional<std::uint64_t> deadline;
+	const DebugConsoleEvaluationRequestId requestId{};
+	const std::string operationId;
+	const std::string expression;
+	const std::optional<std::uint64_t> deadline;
 };
 
 struct DebugConsoleCompletedEvaluation final {
-	DebugConsoleSessionGeneration sessionGeneration{};
-	DebugConsoleEvaluationRequestId requestId{};
-	std::string operationId;
-	std::string expression;
-	EDebugConsoleEvaluationTerminal terminal{ EDebugConsoleEvaluationTerminal::Cancelled };
-	std::string detail;
+	const DebugConsoleSessionGeneration sessionGeneration{};
+	const DebugConsoleEvaluationRequestId requestId{};
+	const std::string operationId;
+	const std::string expression;
+	const EDebugConsoleEvaluationTerminal terminal{ EDebugConsoleEvaluationTerminal::Cancelled };
+	const std::string detail;
 };
 
 enum class EDebugConsoleNotificationKind : std::uint8_t {
@@ -107,66 +108,91 @@ enum class EDebugConsoleNotificationKind : std::uint8_t {
 
 //! Values are copied before delivery and callbacks run outside the model mutex.
 struct DebugConsoleNotification final {
-	EDebugConsoleNotificationKind kind{ EDebugConsoleNotificationKind::SessionStarted };
-	DebugConsoleSessionGeneration sessionGeneration{};
-	std::optional<DebugConsoleEvaluationRequestId> requestId;
-	std::optional<std::uint64_t> transcriptSequence;
-	std::optional<EDebugConsoleEvaluationTerminal> terminal;
+	const EDebugConsoleNotificationKind kind{ EDebugConsoleNotificationKind::SessionStarted };
+	const DebugConsoleSessionGeneration sessionGeneration{};
+	const std::optional<DebugConsoleEvaluationRequestId> requestId;
+	const std::optional<std::uint64_t> transcriptSequence;
+	const std::optional<EDebugConsoleEvaluationTerminal> terminal;
 };
 
 using DebugConsoleListener = std::function<void(const DebugConsoleNotification&)>;
 
+//! A registration may outlive its provider. Release prevents future snapshots
+//! without revoking the delivery already committed to a notification batch.
+class IDebugConsoleSubscription {
+public:
+	virtual ~IDebugConsoleSubscription() = default;
+};
+using DebugConsoleSubscription = std::unique_ptr<IDebugConsoleSubscription>;
+
 struct DebugConsoleLimits final {
-	std::size_t maximumTranscriptEntries{ 2'048 };
-	std::size_t maximumHistoryEntries{ 512 };
-	std::size_t maximumPendingEvaluations{ 256 };
-	std::size_t maximumCompletedEvaluations{ 1'024 };
-	std::size_t maximumPendingNotifications{ 1'024 };
-	std::size_t maximumSubscriptions{ 128 };
-	std::size_t maximumOperationIdLength{ 256 };
-	std::size_t maximumExpressionLength{ 16'384 };
-	std::size_t maximumOutputTextLength{ 65'536 };
-	std::size_t maximumCompletionDetailLength{ 16'384 };
+	const std::size_t maximumTranscriptEntries{ 2'048 };
+	const std::size_t maximumHistoryEntries{ 512 };
+	const std::size_t maximumPendingEvaluations{ 256 };
+	const std::size_t maximumCompletedEvaluations{ 1'024 };
+	const std::size_t maximumPendingNotifications{ 1'024 };
+	const std::size_t maximumSubscriptions{ 128 };
+	const std::size_t maximumOperationIdLength{ 256 };
+	const std::size_t maximumExpressionLength{ 16'384 };
+	const std::size_t maximumOutputTextLength{ 65'536 };
+	const std::size_t maximumCompletionDetailLength{ 16'384 };
 	//! Testable ceilings for monotonic identifiers.  A value of zero is normalized to one.
-	std::uint64_t maximumEvaluationRequestId{ (std::numeric_limits<std::uint64_t>::max)() };
-	std::uint64_t maximumTranscriptSequence{ (std::numeric_limits<std::uint64_t>::max)() };
-	std::uint64_t maximumHistorySequence{ (std::numeric_limits<std::uint64_t>::max)() };
+	const std::uint64_t maximumEvaluationRequestId{ (std::numeric_limits<std::uint64_t>::max)() };
+	const std::uint64_t maximumTranscriptSequence{ (std::numeric_limits<std::uint64_t>::max)() };
+	const std::uint64_t maximumHistorySequence{ (std::numeric_limits<std::uint64_t>::max)() };
+
+	[[nodiscard]] DebugConsoleLimits Normalized() const noexcept;
 };
 
-struct DebugConsoleModelResult final {
-	EDebugConsoleModelStatus status{ EDebugConsoleModelStatus::InvalidArgument };
-	std::optional<DebugConsoleEvaluationRequestId> requestId;
+class DebugConsoleModelResult final {
+public:
+	DebugConsoleModelResult(EDebugConsoleModelStatus status = EDebugConsoleModelStatus::InvalidArgument,
+		std::optional<DebugConsoleEvaluationRequestId> request = std::nullopt) noexcept
+		: m_status(status), m_requestId(request) {}
 
+	[[nodiscard]] EDebugConsoleModelStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] std::optional<DebugConsoleEvaluationRequestId> RequestId() const noexcept { return m_requestId; }
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EDebugConsoleModelStatus::SessionStarted || status == EDebugConsoleModelStatus::Accepted
-			|| status == EDebugConsoleModelStatus::Replayed || status == EDebugConsoleModelStatus::SessionDisposed
-			|| status == EDebugConsoleModelStatus::Stopped || status == EDebugConsoleModelStatus::StopNotificationDrainDeferred
-			|| status == EDebugConsoleModelStatus::StoppedWithDroppedState;
+		return m_status == EDebugConsoleModelStatus::SessionStarted || m_status == EDebugConsoleModelStatus::Accepted
+			|| m_status == EDebugConsoleModelStatus::Replayed || m_status == EDebugConsoleModelStatus::SessionDisposed
+			|| m_status == EDebugConsoleModelStatus::Stopped || m_status == EDebugConsoleModelStatus::StopNotificationDrainDeferred
+			|| m_status == EDebugConsoleModelStatus::StoppedWithDroppedState;
 	}
+
+private:
+	EDebugConsoleModelStatus m_status;
+	std::optional<DebugConsoleEvaluationRequestId> m_requestId;
 };
 
 //! Expiry can make bounded partial progress; the snapshot exposes every evaluation still pending after a failure.
-struct DebugConsoleExpiryResult final {
-	EDebugConsoleModelStatus status{ EDebugConsoleModelStatus::InvalidArgument };
-	std::size_t expiredCount{};
+class DebugConsoleExpiryResult final {
+public:
+	DebugConsoleExpiryResult(EDebugConsoleModelStatus status, std::size_t expired = 0) noexcept
+		: m_status(status), m_expired(expired) {}
+	[[nodiscard]] EDebugConsoleModelStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] std::size_t ExpiredCount() const noexcept { return m_expired; }
+
+private:
+	EDebugConsoleModelStatus m_status;
+	std::size_t m_expired;
 };
 
 struct DebugConsoleSnapshot final {
-	bool stopped{};
-	std::optional<DebugConsoleSessionGeneration> activeSessionGeneration;
-	DebugConsoleSessionGeneration newestSessionGeneration{};
-	DebugConsoleEvaluationRequestId nextEvaluationRequestId{ 1 };
-	std::uint64_t nextTranscriptSequence{ 1 };
-	std::uint64_t nextHistorySequence{ 1 };
-	std::size_t droppedTranscriptEntryCount{};
-	std::size_t droppedHistoryEntryCount{};
-	std::size_t droppedCompletedEvaluationCount{};
-	std::size_t droppedNotificationCount{};
-	std::vector<DebugConsoleOutput> transcript;
-	std::vector<DebugConsoleReplHistoryEntry> history;
-	std::vector<DebugConsolePendingEvaluation> pendingEvaluations;
-	std::vector<DebugConsoleCompletedEvaluation> completedEvaluations;
+	const bool stopped{};
+	const std::optional<DebugConsoleSessionGeneration> activeSessionGeneration;
+	const DebugConsoleSessionGeneration newestSessionGeneration{};
+	const DebugConsoleEvaluationRequestId nextEvaluationRequestId{ 1 };
+	const std::uint64_t nextTranscriptSequence{ 1 };
+	const std::uint64_t nextHistorySequence{ 1 };
+	const std::size_t droppedTranscriptEntryCount{};
+	const std::size_t droppedHistoryEntryCount{};
+	const std::size_t droppedCompletedEvaluationCount{};
+	const std::size_t droppedNotificationCount{};
+	const std::vector<DebugConsoleOutput> transcript;
+	const std::vector<DebugConsoleReplHistoryEntry> history;
+	const std::vector<DebugConsolePendingEvaluation> pendingEvaluations;
+	const std::vector<DebugConsoleCompletedEvaluation> completedEvaluations;
 };
 
 /*! 
@@ -186,18 +212,21 @@ public:
 	[[nodiscard]] DebugConsoleModelResult StartSession(DebugConsoleSessionGeneration generation);
 	[[nodiscard]] DebugConsoleModelResult AppendOutput(DebugConsoleSessionGeneration generation, EDebugConsoleOutputCategory category,
 		std::string text);
-	//! Reusing an operation id is accepted only when its session and expression match exactly.
-	[[nodiscard]] DebugConsoleModelResult SubmitReplInput(DebugConsoleSessionGeneration generation, std::string operationId,
-		std::string expression, std::optional<std::uint64_t> deadline = std::nullopt);
+	//! Input and terminal text is borrowed only for this call. Validation and
+	//! replay detection precede storage allocation. Accepted requests retain
+	//! owned strings. Replay requires an identical session, input and deadline.
+	[[nodiscard]] DebugConsoleModelResult SubmitReplInput(DebugConsoleSessionGeneration generation,
+		const std::string_view operationId, const std::string_view expression,
+		const std::optional<std::uint64_t> deadline = std::nullopt);
 	[[nodiscard]] DebugConsoleModelResult CompleteEvaluation(DebugConsoleSessionGeneration generation, DebugConsoleEvaluationRequestId requestId,
-		std::string detail = {});
+		const std::string_view detail = {});
 	[[nodiscard]] DebugConsoleModelResult FailEvaluation(DebugConsoleSessionGeneration generation, DebugConsoleEvaluationRequestId requestId,
-		std::string detail);
+		const std::string_view detail);
 	[[nodiscard]] DebugConsoleModelResult CancelEvaluation(DebugConsoleSessionGeneration generation, DebugConsoleEvaluationRequestId requestId,
-		std::string detail = {});
+		const std::string_view detail = {});
 	//! Finalizes pending evaluations whose deadline is no later than callerSuppliedTime, reporting partial resource failure explicitly.
 	[[nodiscard]] DebugConsoleExpiryResult ExpireEvaluations(DebugConsoleSessionGeneration generation, std::uint64_t callerSuppliedTime,
-		std::string detail = "expired");
+		const std::string_view detail = "expired");
 	//! Cancels every pending evaluation in the supplied generation and releases the active session.
 	[[nodiscard]] DebugConsoleModelResult DisposeSession(DebugConsoleSessionGeneration generation);
 	/*! @brief Globally finalizes the model.
@@ -214,60 +243,60 @@ public:
 	[[nodiscard]] DebugConsoleModelResult Stop();
 
 	[[nodiscard]] DebugConsoleSnapshot Snapshot() const;
-	[[nodiscard]] std::optional<DebugConsoleSubscriptionId> Subscribe(DebugConsoleListener listener);
-	void Unsubscribe(DebugConsoleSubscriptionId subscriptionId) noexcept;
+	//! Keep the returned registration for as long as notifications are wanted.
+	[[nodiscard]] DebugConsoleSubscription Observe(DebugConsoleListener listener);
 
 private:
-	struct PendingEvaluation final {
-		std::string operationId;
-		std::string expression;
-		std::optional<std::uint64_t> deadline;
-	};
 	struct OperationRecord final {
-		DebugConsoleSessionGeneration generation{};
-		DebugConsoleEvaluationRequestId requestId{};
-		std::string expression;
-		std::optional<std::uint64_t> deadline;
+		OperationRecord(DebugConsoleSessionGeneration session, DebugConsoleEvaluationRequestId request,
+			std::string_view input, std::optional<std::uint64_t> expires)
+			: generation(session), requestId(request), expression(input), deadline(expires) {}
+
+		const DebugConsoleSessionGeneration generation;
+		const DebugConsoleEvaluationRequestId requestId;
+		const std::string expression;
+		const std::optional<std::uint64_t> deadline;
+
+		[[nodiscard]] bool Matches(DebugConsoleSessionGeneration candidate, std::string_view input,
+			std::optional<std::uint64_t> expires) const noexcept
+		{
+			return generation == candidate && expression == input && deadline == expires;
+		}
 	};
+	using Operations = std::map<std::string, OperationRecord, std::less<>>;
+	// The replay ledger owns each submitted expression. Pending requests retain
+	// stable iterators until completion commits. Only completed entries can be
+	// evicted, and a terminal clear releases the pending index first.
+	using PendingEvaluations = std::map<DebugConsoleEvaluationRequestId, Operations::const_iterator>;
 
 	[[nodiscard]] DebugConsoleModelResult SessionStatusLocked(DebugConsoleSessionGeneration generation) const noexcept;
-	[[nodiscard]] bool IsValidOperationLocked(const std::string& operationId, const std::string& expression) const noexcept;
+	[[nodiscard]] bool IsValidOperationLocked(std::string_view operationId, std::string_view expression) const noexcept;
 	void EnqueueLocked(DebugConsoleNotification notification) noexcept;
-	void RecordCompletionLocked(DebugConsoleEvaluationRequestId requestId, const PendingEvaluation& evaluation,
-		EDebugConsoleEvaluationTerminal terminal, std::string detail);
+	//! Consume a pending entry only after its durable completion can be retained.
+	[[nodiscard]] bool TryFinalizeLocked(PendingEvaluations::iterator pending,
+		EDebugConsoleEvaluationTerminal terminal, std::string_view detail) noexcept;
 	[[nodiscard]] DebugConsoleModelResult FinalizeEvaluation(DebugConsoleSessionGeneration generation,
-		DebugConsoleEvaluationRequestId requestId, EDebugConsoleEvaluationTerminal terminal, std::string detail);
-	void FinalizeAllPendingLocked(EDebugConsoleEvaluationTerminal terminal, const std::string& detail);
-	void DrainNotifications();
-	void CompleteStopFinalizationLocked() noexcept;
+		DebugConsoleEvaluationRequestId requestId, EDebugConsoleEvaluationTerminal terminal, const std::string_view detail);
+	[[nodiscard]] bool TryCancelPendingLocked(std::string_view detail) noexcept;
 
-	DebugConsoleLimits m_limits;
-	mutable std::mutex m_mutex;
-	std::condition_variable m_stopCompletionCondition;
+	const DebugConsoleLimits m_limits;
+	platform::foundation::NotificationDispatch<DebugConsoleSubscriptionId, DebugConsoleNotification,
+		DebugConsoleListener, IDebugConsoleSubscription> m_delivery;
 	bool m_stopped{};
 	std::optional<DebugConsoleSessionGeneration> m_activeSessionGeneration;
 	DebugConsoleSessionGeneration m_newestSessionGeneration{};
 	DebugConsoleEvaluationRequestId m_nextEvaluationRequestId{ 1 };
 	std::uint64_t m_nextTranscriptSequence{ 1 };
 	std::uint64_t m_nextHistorySequence{ 1 };
-	std::map<DebugConsoleEvaluationRequestId, PendingEvaluation> m_pendingEvaluations;
+	Operations m_operations;
+	PendingEvaluations m_pendingEvaluations;
 	std::deque<DebugConsoleCompletedEvaluation> m_completedEvaluations;
-	std::map<std::string, OperationRecord> m_operations;
 	std::deque<DebugConsoleOutput> m_transcript;
 	std::deque<DebugConsoleReplHistoryEntry> m_history;
-	std::map<DebugConsoleSubscriptionId, DebugConsoleListener> m_listeners;
-	DebugConsoleSubscriptionId m_nextSubscriptionId{ 1 };
-	std::deque<DebugConsoleNotification> m_notifications;
-	bool m_dispatchingNotifications{};
-	std::thread::id m_dispatchThreadId;
-	bool m_clearListenersAfterDispatch{};
-	bool m_stopFinalizationInProgress{};
-	bool m_stopFinalizationCompleted{};
 	DebugConsoleModelResult m_finalStopResult{ EDebugConsoleModelStatus::Stopped };
 	std::size_t m_droppedTranscriptEntryCount{};
 	std::size_t m_droppedHistoryEntryCount{};
 	std::size_t m_droppedCompletedEvaluationCount{};
-	std::size_t m_droppedNotificationCount{};
 };
 
 } // namespace debug::console

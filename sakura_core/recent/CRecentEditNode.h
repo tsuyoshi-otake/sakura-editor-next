@@ -10,6 +10,7 @@
 #pragma once
 
 #include "CRecentImp.h"
+#include "cxx/WindowMessage.hpp"
 struct EditNode;
 
 //! EditNode(ウィンドウリスト)の履歴を管理 (RECENT_FOR_EDITNODE)
@@ -27,7 +28,7 @@ public:
 	bool			ValidateReceiveType( const EditNode* ) const override;
 	size_t			GetTextMaxLength() const override;
 	//固有インターフェース
-	int FindItemByHwnd(HWND hwnd) const;
-	void DeleteItemByHwnd(HWND hwnd);
+	int FindItemByHwnd(cxx::WindowMessage::Handle hwnd) const;
+	void DeleteItemByHwnd(cxx::WindowMessage::Handle hwnd);
 };
 #endif /* SAKURA_CRECENTEDITNODE_51FF7E34_DFF5_45BA_AB77_7845F21F7A85_H_ */

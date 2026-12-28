@@ -14,7 +14,13 @@
 
 #include "StdAfx.h"
 #include "cmd/COpe.h"
+#include "doc/logic/CDocLine.h"
 #include "mem/CMemory.h"// 2002/2/10 aroka
+
+void CLineData::RestoreTo(CDocLine& line, bool enableExtEol)
+{
+	line.SetDocLineStringMove(&m_text, enableExtEol);
+}
 
 // COpeクラス構築
 COpe::COpe(EOpeCode eCode)
@@ -47,8 +53,8 @@ void CDeleteOpe::DUMP( void )
 	DEBUG_TRACE( L"\t\tm_ptCaretPos_PHY_To     = [%d,%d]\n", int(m_ptCaretPos_PHY_To.x), int(m_ptCaretPos_PHY_To.y) );
 	DEBUG_TRACE( L"\t\tm_cOpeLineData.size         = [%d]\n", m_cOpeLineData.size() );
 	for( size_t i = 0; i < m_cOpeLineData.size(); i++ ){
-		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].nSeq         = [%d]\n", m_cOpeLineData[i].nSeq );
-		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].cmemLine     = [%ls]\n", m_cOpeLineData[i].cmemLine.GetStringPtr() );		
+		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].nSeq         = [%d]\n", m_cOpeLineData[i].Sequence() );
+		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].cmemLine     = [%ls]\n", m_cOpeLineData[i].Text().GetStringPtr() );
 	}
 	return;
 }
@@ -59,8 +65,8 @@ void CInsertOpe::DUMP( void )
 	COpe::DUMP();
 	DEBUG_TRACE( L"\t\tm_cOpeLineData.size         = [%d]\n", m_cOpeLineData.size() );
 	for( size_t i = 0; i < m_cOpeLineData.size(); i++ ){
-		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].nSeq         = [%d]\n", m_cOpeLineData[i].nSeq );
-		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].cmemLine     = [%ls]\n", m_cOpeLineData[i].cmemLine.GetStringPtr() );		
+		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].nSeq         = [%d]\n", m_cOpeLineData[i].Sequence() );
+		DEBUG_TRACE( L"\t\tm_cOpeLineData[%d].cmemLine     = [%ls]\n", m_cOpeLineData[i].Text().GetStringPtr() );
 	}
 	return;
 }

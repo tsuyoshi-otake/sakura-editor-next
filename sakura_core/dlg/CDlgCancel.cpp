@@ -16,96 +16,56 @@
 
 #include "apiwrap/StdApi.h"
 
-CDlgCancel::CDlgCancel()
+INT_PTR CDlgCancel::DispatchEvent(cxx::WindowMessage::Handle hWnd, UINT wMsg,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
-	m_bCANCEL = FALSE;	/* IDCANCELボタンが押された */
-	m_bAutoCleanup = false;
-}
-
-/** 標準以外のメッセージを捕捉する
-	@date 2008.05.28 ryoji 新規作成
-*/
-INT_PTR CDlgCancel::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
-{
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-	switch( wMsg ){
-	case WM_CLOSE:
-		if( m_bAutoCleanup ){
-			::DestroyWindow( GetHwnd() );
-			return TRUE;
-		}
-		break;
-	case WM_NCDESTROY:
-		if( m_bAutoCleanup ){
-			delete this;
-			return TRUE;
-		}
-		break;
-	default:
-		break;
-	}
-	return result;
-}
-
-/** 自動破棄を遅延実行する
-	@date 2008.05.28 ryoji 新規作成
-*/
-void CDlgCancel::DeleteAsync( void )
-{
-	m_bAutoCleanup = true;
-	::PostMessageAny( GetHwnd(), WM_CLOSE, 0, 0 );
-}
-
-/* モーダルダイアログの表示 */
-int CDlgCancel::DoModal( HINSTANCE hInstance, HWND hwndParent, int nDlgTemplete )
-{
-	m_bCANCEL = FALSE;	/* IDCANCELボタンが押された */
-	return (int)CDialog::DoModal( hInstance, hwndParent, nDlgTemplete, (LPARAM)nullptr );
-}
-/* モードレスダイアログの表示 */
-HWND CDlgCancel::DoModeless( HINSTANCE hInstance, HWND hwndParent, int nDlgTemplete )
-{
-	m_bCANCEL = FALSE;	/* IDCANCELボタンが押された */
-	return CDialog::DoModeless( hInstance, hwndParent, nDlgTemplete, (LPARAM)nullptr, SW_SHOW );
-}
-
-BOOL CDlgCancel::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
-{
-	_SetHwnd( hwndDlg );
-	HICON	hIcon;
-	hIcon = ::LoadIcon( nullptr, IDI_ASTERISK );
-//	hIcon = ::LoadIcon( m_hInstance, MAKEINTRESOURCE( IDI_ICON_GREP ) );
-	::SendMessageAny( GetHwnd(), WM_SETICON, ICON_SMALL, (LPARAM)nullptr );
-	::SendMessageAny( GetHwnd(), WM_SETICON, ICON_SMALL, (LPARAM)hIcon );
-	::SendMessageAny( GetHwnd(), WM_SETICON, ICON_BIG, (LPARAM)nullptr );
-	::SendMessageAny( GetHwnd(), WM_SETICON, ICON_BIG, (LPARAM)hIcon );
-
-	/* 基底クラスメンバ */
-//	CreateSizeBox();
-	return CDialog::OnInitDialog( hwndDlg, wParam, lParam );
-}
-
-BOOL CDlgCancel::OnBnClicked( int wID )
-{
-	switch( wID ){
-	case IDCANCEL:
-		m_bCANCEL = TRUE;	/* IDCANCELボタンが押された */
-//		CloseDialog( 0 );
+	if (m_deferredClose && (wMsg == WM_CLOSE || (m_closeOnPaint && wMsg == WM_PAINT))) {
+		// DestroyWindow が同期的に WM_NCDESTROY を送るので、以降は this に触れない。
+		::DestroyWindow(hWnd);
 		return TRUE;
-	default:
-		break;
 	}
-	return FALSE;
+	if (wMsg == WM_NCDESTROY && m_deferredClose) {
+		auto owner = std::move(m_deferredClose);
+		CDialog::DispatchEvent(hWnd, wMsg, wParam, lParam);
+		return TRUE;
+	}
+	return CDialog::DispatchEvent(hWnd, wMsg, wParam, lParam);
 }
 
-//@@@ 2002.01.18 add start
-const DWORD p_helpids[] = {
-	0, 0
-};
-
-LPVOID CDlgCancel::GetHelpIdTable(void)
+// 生成失敗または既に閉じた場合はここで解放する。表示中なら終端通知まで所有する。
+void CDlgCancel::CloseAfterEdit(std::unique_ptr<CDlgCancel> dialog) noexcept
 {
-	return (LPVOID)p_helpids;
+	if (!dialog || !dialog->GetHwnd()) return;
+	const auto hwnd = dialog->GetHwnd();
+	auto* target = dialog.get();
+	target->m_deferredClose = std::move(dialog);
+	if (!::PostMessageAny(hwnd, WM_CLOSE, 0, 0)) {
+		// キューに空きがない場合も、編集が戻った後の再描画で閉じる。
+		target->m_closeOnPaint = true;
+		::InvalidateRect(hwnd, nullptr, FALSE);
+	}
 }
-//@@@ 2002.01.18 add end
+
+cxx::WindowMessage::Handle CDlgCancel::DoModeless(HINSTANCE instance,
+	cxx::WindowMessage::Handle parent, int resource)
+{
+	if (GetHwnd() || m_deferredClose) return nullptr;
+	m_cancelRequested = false;
+	m_closeOnPaint = false;
+	return CDialog::DoModeless(instance, parent, resource, SW_SHOW);
+}
+
+BOOL CDlgCancel::OnInitDialog()
+{
+	const auto icon = ::LoadIconW(nullptr, IDI_ASTERISK);
+	cxx::WindowMessage::Send(GetHwnd(), WM_SETICON, ICON_SMALL, icon);
+	cxx::WindowMessage::Send(GetHwnd(), WM_SETICON, ICON_BIG, icon);
+	return CDialog::OnInitDialog();
+}
+
+BOOL CDlgCancel::OnBnClicked(int id)
+{
+	if (id != IDCANCEL) return FALSE;
+	m_cancelRequested = true;
+	return TRUE;
+}

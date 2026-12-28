@@ -10,6 +10,7 @@
 #pragma once
 
 #include "doc/CDocListener.h"
+#include "cxx/WindowMessage.hpp"
 class CDlgCancel;
 class CEditView;
 class CSearchStringPattern;
@@ -17,41 +18,16 @@ class CGrepEnumKeys;
 class CGrepEnumFiles;
 class CGrepEnumFolders;
 
-struct SGrepOption{
-	bool		bGrepReplace;			//!< Grep置換
-	bool		bGrepSubFolder;			//!< サブフォルダーからも検索する
-	bool		bGrepStdout;			//!< 標準出力モード
-	bool		bGrepHeader;			//!< ヘッダー・フッター表示
-	ECodeType	nGrepCharSet;			//!< 文字コードセット選択
-	int			nGrepOutputLineType;	//!< 0:ヒット部分を出力, 1: ヒット行を出力, 2: 否ヒット行を出力
-	int			nGrepOutputStyle;		//!< 出力形式 1: Normal, 2: WZ風(ファイル単位) 3: 結果のみ
-	bool		bGrepOutputFileOnly;	//!< ファイル毎最初のみ検索
-	bool		bGrepOutputBaseFolder;	//!< ベースフォルダー表示
-	bool		bGrepSeparateFolder;	//!< フォルダー毎に表示
-	bool		bGrepPaste;				//!< Grep置換：クリップボードから貼り付ける
-	bool		bGrepBackup;			//!< Grep置換：バックアップ
-
-	SGrepOption() :
-		 bGrepReplace(false)
-		,bGrepSubFolder(true)
-		,bGrepStdout(false)
-		,bGrepHeader(true)
-		,nGrepCharSet(CODE_AUTODETECT)
-		,nGrepOutputLineType(1)
-		,nGrepOutputStyle(1)
-		,bGrepOutputFileOnly(false)
-		,bGrepOutputBaseFolder(false)
-		,bGrepSeparateFolder(false)
-		,bGrepPaste(false)
-		,bGrepBackup(false)
-	{}
-};
+struct SGrepOption;
 
 //	Jun. 26, 2001 genta	正規表現ライブラリの差し替え
 //	Mar. 28, 2004 genta DoGrepFileから不要な引数を削除
 class CGrepAgent : public CDocListenerEx{
 public:
 	CGrepAgent();
+	[[nodiscard]] bool IsGrepMode() const noexcept { return m_bGrepMode; }
+	[[nodiscard]] bool IsRunning() const noexcept { return m_bGrepRunning; }
+	void ResetGrepMode() noexcept { m_bGrepMode = false; }
 
 	// イベント
 	ECallbackResult OnBeforeClose() override;
@@ -88,7 +64,7 @@ private:
 	// Grep実行
 	int DoGrepTree(
 		CEditView*				pcViewDst,
-		CDlgCancel*				pcDlgCancel,		//!< [in] Cancelダイアログへのポインタ
+		const CDlgCancel&		cancelDialog,		//!< [in] Cancelダイアログへの参照
 		const wchar_t*			pszKey,				//!< [in] 検索パターン
 		const CNativeW&			cmGrepReplace,
 		CGrepEnumKeys&			cGrepEnumKeys,		//!< [in] 検索対象ファイルパターン(!で除外指定)
@@ -110,8 +86,8 @@ private:
 	// Grep実行
 	int DoGrepFile(
 		CEditView*				pcViewDst,
-		CDlgCancel*				pcDlgCancel,
-		HWND					hWndTarget,
+		const CDlgCancel&		cancelDialog,
+		cxx::WindowMessage::Handle hWndTarget,
 		const wchar_t*			pszKey,
 		const WCHAR*			pszFile,
 		const SSearchOption&	sSearchOption,
@@ -131,7 +107,7 @@ private:
 
 	int DoGrepReplaceFile(
 		CEditView*				pcViewDst,
-		CDlgCancel*				pcDlgCancel,
+		const CDlgCancel&		cancelDialog,
 		const wchar_t*			pszKey,
 		const CNativeW&			cmGrepReplace,
 		const WCHAR*			pszFile,
@@ -151,7 +127,7 @@ private:
 	);
 
 	// Grep結果をpszWorkに格納
-	void SetGrepResult(
+	static void SetGrepResult(
 		// データ格納先
 		CNativeW&		cmemMessage,
 		// マッチしたファイルの情報
@@ -174,7 +150,6 @@ private:
 	DWORD m_dwTickUICheck = 0;	// 処理中にユーザーによるUI操作が行われていないか確認した時間
 	DWORD m_dwTickUIFileName = 0;	// Cancelダイアログのファイル名表示更新を行った時間
 
-public: //$$ 仮
 	bool	m_bGrepMode = false;		//!< Grepモードか
 	bool	m_bGrepRunning = false;		//!< Grep処理中
 };

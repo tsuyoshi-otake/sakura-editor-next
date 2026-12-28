@@ -30,7 +30,7 @@ class CControlPlatformEndpointDiscoveryReader final : public IControlPlatformEnd
 public:
 	CControlPlatformEndpointDiscoveryReader(
 		std::filesystem::path profileDirectory, std::wstring expectedProfileHash);
-	~CControlPlatformEndpointDiscoveryReader();
+	~CControlPlatformEndpointDiscoveryReader() override;
 	CControlPlatformEndpointDiscoveryReader(const CControlPlatformEndpointDiscoveryReader&) = delete;
 	CControlPlatformEndpointDiscoveryReader& operator=(const CControlPlatformEndpointDiscoveryReader&) = delete;
 

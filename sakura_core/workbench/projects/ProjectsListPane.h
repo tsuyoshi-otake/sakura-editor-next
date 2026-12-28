@@ -17,6 +17,9 @@
 */
 #pragma once
 
+#include "util/WindowTimer.h"
+#include "cxx/WindowMessage.hpp"
+
 #include "theme/CThemeService.h"
 #include "workbench/controls/COverlayScrollbar.h"
 
@@ -37,9 +40,9 @@ struct ProjectsListPaneCallbacks final {
 	//! A release on the row the press began on, once the list selected it.
 	std::function<void(std::size_t row)> clicked;
 	//! WM_CONTEXTMENU, with its screen position or -1 for the keyboard.
-	std::function<void(LPARAM position)> contextMenu;
+	std::function<void(cxx::WindowMessage::Long position)> contextMenu;
 	//! A key the page handles itself; true keeps it from the list.
-	std::function<bool(WPARAM key)> keyDown;
+	std::function<bool(cxx::WindowMessage::Word key)> keyDown;
 
 	//! #416 row drag. Without canDrag, dropRowAt and dragStarted the list never
 	//! drags. canDrag says whether a press on `row` may become a drag.
@@ -66,12 +69,12 @@ public:
 	//! Creates the hidden LISTBOX child of `parent` with `controlId`, its
 	//! overlay scrollbar, and one TTF_IDISHWND tool on `tooltip`. A null
 	//! tooltip or a failed overlay leaves a list without that feature.
-	[[nodiscard]] bool Create(HWND parent, int controlId, HINSTANCE instance, HWND tooltip,
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, int controlId, HINSTANCE instance, cxx::WindowMessage::Handle tooltip,
 		ProjectsListPaneCallbacks callbacks) noexcept;
 	//! Removes the tooltip tool, the overlay, and the list. Safe to repeat.
 	void Destroy() noexcept;
 
-	[[nodiscard]] HWND Handle() const noexcept { return m_list; }
+	[[nodiscard]] cxx::WindowMessage::Handle Handle() const noexcept { return m_list; }
 
 	//! Replaces every row with its accessible label and selects `selected`.
 	//! A press in progress is dropped, because its row index may now name
@@ -100,8 +103,8 @@ public:
 	void CancelDrag() noexcept;
 
 private:
-	static LRESULT CALLBACK SubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
+	static LRESULT CALLBACK SubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
 	[[nodiscard]] TOOLINFOW Tool() const noexcept;
 	//! The row whose painted rectangle contains `point`, in list coordinates.
 	//! LB_ITEMFROMPOINT alone answers the nearest row below the last one.
@@ -139,10 +142,10 @@ private:
 	//! Set while the pane itself moves or releases the capture, so the
 	//! WM_CAPTURECHANGED it causes is not read as a cancel.
 	bool m_changingCapture = false;
-	bool m_autoScrollTimer = false;
-	HWND m_parent = nullptr;
-	HWND m_list = nullptr;
-	HWND m_tooltip = nullptr;
+	sakura::win32::WindowTimer m_autoScrollTimer;
+	cxx::WindowMessage::Handle m_parent = nullptr;
+	cxx::WindowMessage::Handle m_list = nullptr;
+	cxx::WindowMessage::Handle m_tooltip = nullptr;
 	HFONT m_font = nullptr;
 	unsigned int m_dpi = 96;
 	bool m_toolAdded = false;

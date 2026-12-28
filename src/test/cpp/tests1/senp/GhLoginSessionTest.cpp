@@ -2,8 +2,11 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
 #include "senp/github/GhLoginSession.h"
+#include <stdexcept>
 
+#include <functional>
 #include <memory>
+#include <utility>
 
 namespace {
 using namespace senp;
@@ -80,6 +83,7 @@ public:
 		if (invocation.Arguments() == std::vector<std::wstring>{ L"--version" }) {
 			return { EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 2.93.0 (2026-05-27)\n"), {} };
 		}
+		if (auto callback = std::exchange(m_state->duringLogin, {})) callback();
 		if (invocation.OutputObserver() && !m_state->output.empty()) {
 			if (!invocation.OutputObserver()->OnOutput(EBoundedProcessStream::StandardError, m_state->output)) {
 				return { EBoundedProcessStatus::ObserverRejected, -1, {}, {} };
@@ -87,7 +91,8 @@ public:
 		}
 		return { m_state->status, m_state->status == EBoundedProcessStatus::Succeeded ? 0 : -1, {}, {} };
 	}
-	void Set(EBoundedProcessStatus status, std::string output)
+	void DuringLogin(std::function<void()> callback) { m_state->duringLogin = std::move(callback); }
+	void Set(EBoundedProcessStatus status, const std::string& output)
 	{
 		m_state->status = status;
 		m_state->output = Bytes(output);
@@ -96,6 +101,7 @@ public:
 private:
 	class State final {
 	private:
+		std::function<void()> duringLogin;
 		std::vector<GhProcessInvocation> invocations;
 		EBoundedProcessStatus status{ EBoundedProcessStatus::Succeeded };
 		std::vector<std::uint8_t> output;
@@ -190,6 +196,12 @@ TEST(GhLoginSession, MapsCancellationTimeoutAndOutputLimitToDistinctTerminals)
 		EXPECT_EQ(terminal, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
 		EXPECT_TRUE(fixture.Login().Snapshot().Terminal());
 	}
+	// The second phase can time out even after the login command succeeded.
+	Fixture verifying;
+	verifying.Connection().SetTerminal(GhConnectionTerminal::TimedOut);
+	EXPECT_EQ(GhLoginTerminal::TimedOut, verifying.Login().Run(verifying.Probe(), L"github.com", nullptr));
+	EXPECT_EQ(1U, verifying.Connection().Calls());
+	EXPECT_FALSE(verifying.Lifecycle().Acquire(1));
 }
 
 TEST(GhLoginSession, FailedCandidatePreservesAnExistingVerifiedAccount)
@@ -200,6 +212,15 @@ TEST(GhLoginSession, FailedCandidatePreservesAnExistingVerifiedAccount)
 	fixture.Tool().Set(EBoundedProcessStatus::Failed, "login failed\n");
 	EXPECT_EQ(GhLoginTerminal::Failed, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
 	EXPECT_TRUE(fixture.Lifecycle().Acquire(1));
+
+	// Success from the tool is provisional until the account is verified.
+	fixture.Tool().Set(EBoundedProcessStatus::Succeeded, {});
+	fixture.Connection().SetTerminal(GhConnectionTerminal::TimedOut);
+	EXPECT_EQ(GhLoginTerminal::TimedOut, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
+	EXPECT_EQ(GhLoginTerminal::TimedOut, fixture.Login().Snapshot().Terminal());
+	EXPECT_TRUE(fixture.Login().Snapshot().StorageNotice().empty());
+	EXPECT_TRUE(fixture.Lifecycle().Acquire(1));
+	EXPECT_FALSE(fixture.Connection().CredentialValue()->Revoked());
 }
 
 TEST(GhLoginSession, DisconnectRevokesOnlyTheLocalLeaseAndExplainsSharedAuthentication)
@@ -215,6 +236,29 @@ TEST(GhLoginSession, DisconnectRevokesOnlyTheLocalLeaseAndExplainsSharedAuthenti
 	for (const auto& invocation : fixture.Tool().Invocations()) {
 		EXPECT_NE((std::vector<std::wstring>{ L"auth", L"logout" }), invocation.Arguments());
 	}
+}
+
+TEST(GhLoginSession, LateFailureDoesNotOverwriteANewerLogin)
+{
+	Fixture fixture;
+	fixture.Tool().DuringLogin([&] {
+		fixture.Login().Disconnect();
+		EXPECT_EQ(GhLoginTerminal::Succeeded, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
+		throw std::runtime_error("late provider failure");
+	});
+	EXPECT_EQ(GhLoginTerminal::Stale, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
+	const auto snapshot = fixture.Login().Snapshot();
+	EXPECT_EQ(GhLoginPhase::Succeeded, snapshot.Phase());
+	EXPECT_EQ(GhLoginTerminal::Succeeded, snapshot.Terminal());
+}
+
+TEST(GhLoginSession, ThrowingProviderReleasesTheActiveAttempt)
+{
+	Fixture fixture;
+	fixture.Tool().DuringLogin([] { throw std::runtime_error("provider failure"); });
+	EXPECT_EQ(GhLoginTerminal::Failed, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
+	EXPECT_EQ(GhLoginPhase::Failed, fixture.Login().Snapshot().Phase());
+	EXPECT_EQ(GhLoginTerminal::Succeeded, fixture.Login().Run(fixture.Probe(), L"github.com", nullptr));
 }
 
 TEST(GhLoginSession, InvalidBusyAndClosedCallsReachExplicitTerminals)

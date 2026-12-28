@@ -44,11 +44,6 @@ std::optional<EEolType> ToEolType(std::uint32_t kind) noexcept
 	}
 }
 
-EolResult Failure(SakuraDocumentCodecStatus status) noexcept
-{
-	return { std::nullopt, status };
-}
-
 EolResult ScanImpl(
 	EEncodingTrait format,
 	bool extendedEol,
@@ -67,9 +62,9 @@ EolResult ScanImpl(
 
 	SakuraDocumentCodecEolMeasureV1 measure = EmptyMeasure();
 	const auto measured = sakura_document_codec_scan_eol_measure_v1(&request, &measure);
-	if (measured != SakuraDocumentCodecStatus::Ok) return Failure(measured);
+	if (measured != SakuraDocumentCodecStatus::Ok) return EolResult(measured);
 	if (!IsValidMeasure(measure) || measure.finish_byte_offset != request.length_bytes) {
-		return Failure(SakuraDocumentCodecStatus::InternalError);
+		return EolResult(SakuraDocumentCodecStatus::InternalError);
 	}
 
 	std::vector<SakuraDocumentCodecEolRecordV1> wire(static_cast<std::size_t>(measure.record_count));
@@ -81,21 +76,21 @@ EolResult ScanImpl(
 
 	SakuraDocumentCodecEolMeasureV1 output = EmptyMeasure();
 	const auto status = sakura_document_codec_scan_eol_write_v1(&request, &buffer, &output);
-	if (status != SakuraDocumentCodecStatus::Ok) return Failure(status);
+	if (status != SakuraDocumentCodecStatus::Ok) return EolResult(status);
 	if (!IsValidMeasure(output)
 		|| output.record_count != measure.record_count
 		|| output.finish_byte_offset != measure.finish_byte_offset) {
-		return Failure(SakuraDocumentCodecStatus::InternalError);
+		return EolResult(SakuraDocumentCodecStatus::InternalError);
 	}
 
 	std::vector<EolRecord> records;
 	records.reserve(wire.size());
 	for (const auto& record : wire) {
 		const auto kind = ToEolType(record.kind);
-		if (!kind) return Failure(SakuraDocumentCodecStatus::InternalError);
-		records.push_back({ record.delimiter_byte_offset, record.byte_width, *kind });
+		if (!kind) return EolResult(SakuraDocumentCodecStatus::InternalError);
+		records.emplace_back(record.delimiter_byte_offset, record.byte_width, *kind);
 	}
-	return { EolScan{ std::move(records), output.finish_byte_offset }, SakuraDocumentCodecStatus::Ok };
+	return { std::move(records), output.finish_byte_offset };
 }
 
 } // namespace
@@ -112,7 +107,7 @@ EolResult ScanEncodedEol(
 	try {
 		return ScanImpl(format, extendedEol, data, lengthBytes, startByteOffset);
 	} catch (const std::exception&) {
-		return { std::nullopt, SakuraDocumentCodecStatus::InternalError };
+		return EolResult(SakuraDocumentCodecStatus::InternalError);
 	}
 #else
 	(void)format;
@@ -120,7 +115,7 @@ EolResult ScanEncodedEol(
 	(void)data;
 	(void)lengthBytes;
 	(void)startByteOffset;
-	return { std::nullopt, SakuraDocumentCodecStatus::Unsupported };
+	return EolResult(SakuraDocumentCodecStatus::Unsupported);
 #endif
 }
 

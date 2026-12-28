@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace platform::controlipc {
@@ -34,24 +35,79 @@ enum class EControlIpcTransportDisconnectReason : std::uint8_t {
 	IoError,
 };
 
-struct ControlIpcNamedPipeOptions {
-	std::wstring pipeName;
-	std::size_t maximumSessions = 4;
-	std::size_t maximumQueuedBytes = kControlIpcMaximumFrameBytes;
-	std::size_t readBufferBytes = 16 * 1024;
-	std::chrono::milliseconds ioTimeout = std::chrono::seconds(5);
+class ControlIpcNamedPipeOptions final {
+public:
+	ControlIpcNamedPipeOptions() : ControlIpcNamedPipeOptions(std::wstring{}) {}
+	explicit ControlIpcNamedPipeOptions(std::wstring pipeName)
+		: ControlIpcNamedPipeOptions(std::move(pipeName), 4) {}
+	ControlIpcNamedPipeOptions(std::wstring pipeName, std::size_t maximumSessions,
+		std::size_t maximumQueuedBytes = kControlIpcMaximumFrameBytes, std::size_t readBufferBytes = 16 * 1024,
+		std::chrono::milliseconds ioTimeout = std::chrono::seconds(5))
+		: m_pipeName(std::move(pipeName)), m_maximumSessions(maximumSessions),
+		  m_maximumQueuedBytes(maximumQueuedBytes), m_readBufferBytes(readBufferBytes), m_ioTimeout(ioTimeout) {}
+
+	[[nodiscard]] const std::wstring& PipeName() const noexcept { return m_pipeName; }
+	[[nodiscard]] std::size_t MaximumSessions() const noexcept { return m_maximumSessions; }
+	[[nodiscard]] std::size_t MaximumQueuedBytes() const noexcept { return m_maximumQueuedBytes; }
+	[[nodiscard]] std::size_t ReadBufferBytes() const noexcept { return m_readBufferBytes; }
+	[[nodiscard]] std::chrono::milliseconds IoTimeout() const noexcept { return m_ioTimeout; }
+
+	//! Host preflight and transport admission apply the same bounds. The final pipe name
+	//! is bound only after the control endpoint has been published.
+	[[nodiscard]] std::wstring_view LimitError() const noexcept;
+	[[nodiscard]] ControlIpcNamedPipeOptions ForEndpoint(std::wstring pipeName) const
+	{
+		return { std::move(pipeName), m_maximumSessions, m_maximumQueuedBytes, m_readBufferBytes, m_ioTimeout };
+	}
+
+private:
+	std::wstring m_pipeName;
+	std::size_t m_maximumSessions;
+	std::size_t m_maximumQueuedBytes;
+	std::size_t m_readBufferBytes;
+	std::chrono::milliseconds m_ioTimeout;
 };
 
-struct ControlIpcTransportResult {
-	bool success = false;
-	EControlIpcTransportDisconnectReason reason = EControlIpcTransportDisconnectReason::None;
-	std::uint32_t errorCode = 0;
-	std::wstring diagnostic;
+class ControlIpcTransportResult final {
+public:
+	ControlIpcTransportResult() : ControlIpcTransportResult(false) {}
+	explicit ControlIpcTransportResult(bool success)
+		: ControlIpcTransportResult(success, EControlIpcTransportDisconnectReason::None) {}
+	ControlIpcTransportResult(bool success,
+		EControlIpcTransportDisconnectReason reason,
+		std::uint32_t errorCode = 0, std::wstring diagnostic = {})
+		: m_success(success), m_reason(reason), m_errorCode(errorCode), m_diagnostic(std::move(diagnostic)) {}
+
+	[[nodiscard]] bool Succeeded() const noexcept { return m_success; }
+	[[nodiscard]] EControlIpcTransportDisconnectReason Reason() const noexcept { return m_reason; }
+	[[nodiscard]] std::uint32_t ErrorCode() const noexcept { return m_errorCode; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
+
+private:
+	bool m_success;
+	EControlIpcTransportDisconnectReason m_reason;
+	std::uint32_t m_errorCode;
+	std::wstring m_diagnostic;
 };
 
-struct ControlIpcSessionContext {
-	std::uint64_t sessionId = 0;
-	std::uint32_t clientProcessId = 0;
+//! Identity captured by the transport. A zero component cannot authenticate a peer.
+class ControlIpcSessionContext final {
+public:
+	constexpr ControlIpcSessionContext() noexcept : ControlIpcSessionContext(0) {}
+	explicit constexpr ControlIpcSessionContext(std::uint64_t sessionId) noexcept
+		: ControlIpcSessionContext(sessionId, 0) {}
+	constexpr ControlIpcSessionContext(std::uint64_t sessionId, std::uint32_t clientProcessId) noexcept
+		: m_sessionId(sessionId), m_clientProcessId(clientProcessId) {}
+
+	[[nodiscard]] constexpr std::uint64_t SessionId() const noexcept { return m_sessionId; }
+	[[nodiscard]] constexpr std::uint32_t ClientProcessId() const noexcept { return m_clientProcessId; }
+	[[nodiscard]] constexpr bool IsObserved() const noexcept { return m_sessionId != 0 && m_clientProcessId != 0; }
+	friend constexpr bool operator==(const ControlIpcSessionContext&, const ControlIpcSessionContext&) = default;
+
+private:
+	std::uint64_t m_sessionId;
+	std::uint32_t m_clientProcessId;
 };
 
 enum class EControlIpcSessionDecision : std::uint8_t {
@@ -60,9 +116,31 @@ enum class EControlIpcSessionDecision : std::uint8_t {
 };
 
 //! Responses are sent synchronously and their total encoded size is bounded by the server options.
-struct ControlIpcFrameDispatchResult {
-	std::vector<ControlIpcFrame> responseFrames;
-	EControlIpcSessionDecision decision = EControlIpcSessionDecision::KeepOpen;
+class ControlIpcFrameDispatchResult final {
+public:
+	ControlIpcFrameDispatchResult() : ControlIpcFrameDispatchResult(std::vector<ControlIpcFrame>{}) {}
+	explicit ControlIpcFrameDispatchResult(std::vector<ControlIpcFrame> responseFrames)
+		: ControlIpcFrameDispatchResult(std::move(responseFrames), EControlIpcSessionDecision::KeepOpen) {}
+	ControlIpcFrameDispatchResult(std::vector<ControlIpcFrame> responseFrames,
+		EControlIpcSessionDecision decision)
+		: m_responseFrames(std::move(responseFrames)), m_decision(decision) {}
+
+	[[nodiscard]] const std::vector<ControlIpcFrame>& ResponseFrames() const noexcept { return m_responseFrames; }
+	[[nodiscard]] EControlIpcSessionDecision Decision() const noexcept { return m_decision; }
+
+	[[nodiscard]] std::vector<ControlIpcFrame> TakeResponseFrames() && noexcept { return std::move(m_responseFrames); }
+
+	//! A single reply is the common RPC path. Transfer its payload directly into the response batch.
+	[[nodiscard]] static ControlIpcFrameDispatchResult Reply(ControlIpcFrame frame, EControlIpcSessionDecision decision)
+	{
+		std::vector<ControlIpcFrame> frames;
+		frames.push_back(std::move(frame));
+		return { std::move(frames), decision };
+	}
+
+private:
+	std::vector<ControlIpcFrame> m_responseFrames;
+	EControlIpcSessionDecision m_decision;
 };
 
 //! A per-connection callback object. Calls are serial for this instance; separate sessions may run concurrently.

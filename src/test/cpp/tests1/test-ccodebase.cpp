@@ -6,6 +6,7 @@
 
 #include "pch.h"
 #include "charset/CCodeFactory.h"
+#include "charset/CCodePage.h"
 
 #include "window/CMainStatusBar.h"
 
@@ -126,12 +127,13 @@ TEST_P(MIMEHeaderDecodeTest, DoDecode)
 	const auto& optExpected = std::get<2>(GetParam());
 
 	CMemory m;
-	const auto result = CCodeBase::MIMEHeaderDecode(std::data(input), std::size(input), &m, eCodeType);
+	ASSERT_TRUE(std::in_range<int>(input.size()));
+	const auto result = CCodeBase::MIMEHeaderDecode(input.data(), static_cast<int>(input.size()), &m, eCodeType);
 
 	EXPECT_THAT((bool)result, optExpected.has_value());
 
 	if (optExpected.has_value()) {
-		const std::string_view decoded{ LPCSTR(m.GetRawPtr()), size_t(m.GetRawLength()) };
+		const std::string_view decoded{ reinterpret_cast<const char*>(m.GetRawPtr()), size_t(m.GetRawLength()) };
 		EXPECT_THAT(decoded, StrEq(*optExpected));
 	}
 }
@@ -162,11 +164,11 @@ TEST(CCodeBase, codeSJis)
 	constexpr const auto& wcsAscii = L"\x01\x02\x03\x04\x05\x06\a\b\t\n\v\f\r\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F";
 
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(mbsAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(mbsAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（Shift-JIS仕様）
@@ -174,11 +176,11 @@ TEST(CCodeBase, codeSJis)
 	constexpr const auto& mbsKanaKanji = "\xB6\xC5\x82\xA9\x82\xC8\x83\x4A\x83\x69\x8A\xBF\x8E\x9A";
 
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, mbsKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(mbsKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(mbsKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 
 	// Unicodeから変換できない文字（Shift-JIS仕様）
@@ -202,7 +204,7 @@ TEST(CCodeBase, codeSJis)
 		;
 
 	auto result3 = CCodeFactory::LoadFromCode(eCodeType, mbsCantConvSJis);
-	EXPECT_THAT(result3.destination, StrEq(wcsCantConvSJis));
+	EXPECT_THAT(result3.Destination(), StrEq(wcsCantConvSJis));
 	EXPECT_THAT(result3, IsTrue());	//👈 仕様バグ。変換できないので true が返るべき。
 
 	// Unicodeから変換できない文字（Shift-JIS仕様）
@@ -210,7 +212,7 @@ TEST(CCodeBase, codeSJis)
 	constexpr const auto& mbsOGuy = "\x90\x58\x3F\x8A\x4F"; //森?外
 
 	const auto cresult4 = CCodeFactory::ConvertToCode(eCodeType, wcsOGuy);
-	EXPECT_THAT(cresult4.destination, StrEq(mbsOGuy));
+	EXPECT_THAT(cresult4.Destination(), StrEq(mbsOGuy));
 	EXPECT_THAT(cresult4, IsFalse());
 }
 
@@ -228,14 +230,12 @@ TEST(CCodeBase, codeJis)
 	// 不具合1: 不正なエスケープシーケンスをエラーバイナリに格納してない
 	// 不具合2: C0領域の文字 DEL(0x7F) を取り込めてない
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(L"\x1\x2\x3\x4\x5\x6\a\b\t\n\v\f\r\xE\xF\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A???!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~?"));
+	EXPECT_THAT(result1.Destination(), StrEq(L"\x1\x2\x3\x4\x5\x6\a\b\t\n\v\f\r\xE\xF\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A???!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~?"));
 	EXPECT_THAT(result1, IsFalse());	// 👈 不正なエスケープシーケンスを検出してるので戻り値は false で正しい。
 
-	result1.destination = wcsAscii;
-
 	// 不具合3: エラーバイナリを復元してない
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq("\x1\x2\x3\x4\x5\x6\a\b\t\n\v\f\r\xE\xF\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A??????!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F"));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, wcsAscii);
+	EXPECT_THAT(cresult1.Destination(), StrEq("\x1\x2\x3\x4\x5\x6\a\b\t\n\v\f\r\xE\xF\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A??????!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F"));
 	EXPECT_THAT(cresult1, IsFalse());	// 👈 エラーバイナリの復元はエラーではないので true を返すべき。
 
 	// かな漢字の変換（ISO-2022-JP仕様）
@@ -243,11 +243,11 @@ TEST(CCodeBase, codeJis)
 	constexpr const auto& mbsKanaKanji = "\x1B(I6E\x1B$B$+$J%+%J4A;z\x1B(B";
 
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, mbsKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(mbsKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(mbsKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 
 	// JIS範囲外（ありえない値を使う。Windows拡張があるため境界テスト不可。）
@@ -273,11 +273,11 @@ TEST(CCodeBase, codeEucJp)
 	constexpr const auto& wcsAscii = L"\x01\x02\x03\x04\x05\x06\a\b\t\n\v\f\r\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F";
 
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(mbsAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(mbsAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（EUC-JP仕様）
@@ -285,11 +285,11 @@ TEST(CCodeBase, codeEucJp)
 	constexpr const auto& mbsKanaKanji = "\x8E\xB6\x8E\xC5\xA4\xAB\xA4\xCA\xA5\xAB\xA5\xCA\xB4\xC1\xBB\xFA";
 
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, mbsKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(mbsKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(mbsKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 
 	// Unicodeから変換できない文字（EUC-JP仕様）
@@ -303,9 +303,11 @@ TEST(CCodeBase, codeEucJp)
 		L""
 		;
 
-	auto result3 = CCodeFactory::LoadFromCode(eCodeType, mbsCantConvEucJp);
-	//ASSERT_THAT(result3.destination, StrEq(wcsCantConvEucJp));
-	//ASSERT_THAT(result3.losesome, IsFalse());
+	// 不正バイトの例は保留中。現在の入力は空なので、損失なく空文字列に変換できる。
+	const auto result3 = CCodeFactory::LoadFromCode(eCodeType, mbsCantConvEucJp);
+	EXPECT_EQ(RESULT_COMPLETE, result3.result);
+	EXPECT_EQ(0u, result3.consumed);
+	EXPECT_THAT(result3.Destination(), StrEq(wcsCantConvEucJp));
 
 	// Unicodeから変換できない文字（EUC-JP仕様）
 	constexpr const auto& wcsOGuy = L"森鷗外";
@@ -316,7 +318,7 @@ TEST(CCodeBase, codeEucJp)
 	//constexpr const auto& mbsOGuy = "\xBF\xB9\x8F\xEC\x3F\xB3\xB0";
 
 	const auto cresult4 = CCodeFactory::ConvertToCode(eCodeType, wcsOGuy);
-	EXPECT_THAT(cresult4.destination, StrEq(mbsOGuy));
+	EXPECT_THAT(cresult4.Destination(), StrEq(mbsOGuy));
 	EXPECT_THAT(cresult4, IsFalse());
 }
 
@@ -332,11 +334,11 @@ TEST(CCodeBase, codeLatin1)
 	constexpr const auto& wcsAscii = L"\x01\x02\x03\x04\x05\x06\a\b\t\n\v\f\r\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F";
 
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(mbsAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(mbsAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// Latin1はかな漢字変換非サポートなので、0x80以上の変換できる文字をチェックする
@@ -363,11 +365,11 @@ TEST(CCodeBase, codeLatin1)
 		;
 
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, mbsLatin1ExtChars);
-	EXPECT_THAT(result2.destination, StrEq(wcsLatin1ExtChars));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsLatin1ExtChars));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(mbsLatin1ExtChars));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(mbsLatin1ExtChars));
 	EXPECT_THAT(cresult2, IsTrue());
 
 	// Unicodeに変換できない文字はない（Latin1仕様）
@@ -377,7 +379,7 @@ TEST(CCodeBase, codeLatin1)
 	constexpr const auto& mbsKanaKanji = "????????";
 
 	const auto cresult4 = CCodeFactory::ConvertToCode(eCodeType, wcsKanaKanji);
-	EXPECT_THAT(cresult4.destination, StrEq(mbsKanaKanji));
+	EXPECT_THAT(cresult4.Destination(), StrEq(mbsKanaKanji));
 	EXPECT_THAT(cresult4, IsFalse());
 }
 
@@ -394,23 +396,23 @@ TEST(CCodeBase, codeUtf8)
 	constexpr const auto& wcsAscii = L"\x01\x02\x03\x04\x05\x06\a\b\t\n\v\f\r\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F";
 
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(mbsAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(mbsAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-8仕様）
 	constexpr const auto& mbsKanaKanji = u8"ｶﾅかなカナ漢字";
 	constexpr const auto& wcsKanaKanji = L"ｶﾅかなカナ漢字";
 
-	auto result2 = CCodeFactory::LoadFromCode(eCodeType, (LPCSTR)mbsKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	auto result2 = CCodeFactory::LoadFromCode(eCodeType, reinterpret_cast<const char*>(mbsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq((LPCSTR)mbsKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(reinterpret_cast<const char*>(mbsKanaKanji)));
 	EXPECT_THAT(cresult2, IsTrue());
 }
 
@@ -427,23 +429,23 @@ TEST(CCodeBase, codeUtf8_OracleImplementation)
 	constexpr const auto& wcsAscii = L"\x01\x02\x03\x04\x05\x06\a\b\t\n\v\f\r\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F";
 
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(mbsAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(mbsAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-8仕様）
 	constexpr const auto& mbsKanaKanji = u8"ｶﾅかなカナ漢字";
 	constexpr const auto& wcsKanaKanji = L"ｶﾅかなカナ漢字";
 
-	auto result2 = CCodeFactory::LoadFromCode(eCodeType, (LPCSTR)mbsKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	auto result2 = CCodeFactory::LoadFromCode(eCodeType, reinterpret_cast<const char*>(mbsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq((LPCSTR)mbsKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(reinterpret_cast<const char*>(mbsKanaKanji)));
 	EXPECT_THAT(cresult2, IsTrue());
 }
 
@@ -459,11 +461,11 @@ TEST(CCodeBase, codeUtf7)
 	constexpr const auto& wcsAscii = L"\x01\x02\x03\x04\x05\x06\a\b\t\n\v\f\r\x0E\x0F\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1A\x1B\x1C\x1D\x1E\x1F !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7F";
 
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, mbsAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(mbsAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(mbsAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-7仕様）
@@ -471,11 +473,11 @@ TEST(CCodeBase, codeUtf7)
 	constexpr const auto& mbsKanaKanji = "+/3b/hTBLMGowqzDKbyJbVw-";
 
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, mbsKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(mbsKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(mbsKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 
 	// UTF-7仕様
@@ -483,11 +485,11 @@ TEST(CCodeBase, codeUtf7)
 	constexpr const auto& mbsPlusPlus = "C+-+-";
 
 	auto result5 = CCodeFactory::LoadFromCode(eCodeType, mbsPlusPlus);
-	EXPECT_THAT(result5.destination, StrEq(wcsPlusPlus));
+	EXPECT_THAT(result5.Destination(), StrEq(wcsPlusPlus));
 	EXPECT_THAT(result5, IsTrue());
 
-	auto cresult5 = CCodeFactory::ConvertToCode(eCodeType, result5.destination);
-	EXPECT_THAT(cresult5.destination, StrEq(mbsPlusPlus));
+	auto cresult5 = CCodeFactory::ConvertToCode(eCodeType, result5.Destination());
+	EXPECT_THAT(cresult5.Destination(), StrEq(mbsPlusPlus));
 	EXPECT_THAT(cresult5, IsTrue());
 }
 
@@ -504,11 +506,11 @@ TEST(CCodeBase, codeUtf16Le)
 
 	const auto bytesAscii = ToUtf16LeBytes(mbsAscii);
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, bytesAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(bytesAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(bytesAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-16LE仕様）
@@ -516,11 +518,11 @@ TEST(CCodeBase, codeUtf16Le)
 
 	const auto bytesKanaKanji = ToUtf16LeBytes(wcsKanaKanji);
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, bytesKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(bytesKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(bytesKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 }
 
@@ -537,11 +539,11 @@ TEST(CCodeBase, codeUtf16Be)
 
 	const auto bytesAscii = ToUtf16BeBytes(mbsAscii);
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, bytesAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(bytesAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(bytesAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-16BE仕様）
@@ -549,11 +551,11 @@ TEST(CCodeBase, codeUtf16Be)
 
 	const auto bytesKanaKanji = ToUtf16BeBytes(wcsKanaKanji);
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, bytesKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(bytesKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(bytesKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 }
 
@@ -570,11 +572,11 @@ TEST(CCodeBase, codeUtf32Le)
 
 	const auto bytesAscii = ToUtf32LeBytes(mbsAscii);
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, bytesAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(bytesAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(bytesAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-32LE仕様）
@@ -582,11 +584,11 @@ TEST(CCodeBase, codeUtf32Le)
 
 	const auto bytesKanaKanji = ToUtf32LeBytes(wcsKanaKanji);
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, bytesKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(bytesKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(bytesKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 }
 
@@ -603,11 +605,11 @@ TEST(CCodeBase, codeUtf32Be)
 
 	const auto bytesAscii = ToUtf32BeBytes(mbsAscii);
 	auto result1 = CCodeFactory::LoadFromCode(eCodeType, bytesAscii);
-	EXPECT_THAT(result1.destination, StrEq(wcsAscii));
+	EXPECT_THAT(result1.Destination(), StrEq(wcsAscii));
 	EXPECT_THAT(result1, IsTrue());
 
-	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.destination);
-	EXPECT_THAT(cresult1.destination, StrEq(bytesAscii));
+	auto cresult1 = CCodeFactory::ConvertToCode(eCodeType, result1.Destination());
+	EXPECT_THAT(cresult1.Destination(), StrEq(bytesAscii));
 	EXPECT_THAT(cresult1, IsTrue());
 
 	// かな漢字の変換（UTF-32BE仕様）
@@ -615,11 +617,11 @@ TEST(CCodeBase, codeUtf32Be)
 
 	const auto bytesKanaKanji = ToUtf32BeBytes(wcsKanaKanji);
 	auto result2 = CCodeFactory::LoadFromCode(eCodeType, bytesKanaKanji);
-	EXPECT_THAT(result2.destination, StrEq(wcsKanaKanji));
+	EXPECT_THAT(result2.Destination(), StrEq(wcsKanaKanji));
 	EXPECT_THAT(result2, IsTrue());
 
-	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.destination);
-	EXPECT_THAT(cresult2.destination, StrEq(bytesKanaKanji));
+	auto cresult2 = CCodeFactory::ConvertToCode(eCodeType, result2.Destination());
+	EXPECT_THAT(cresult2.Destination(), StrEq(bytesKanaKanji));
 	EXPECT_THAT(cresult2, IsTrue());
 }
 
@@ -647,10 +649,10 @@ TEST_P(GetBomTest, test) {
 	pCodeBase->GetBom(&m);
 
 	if (optExpected.has_value()) {
-		const std::string_view bom{ LPCSTR(m.GetRawPtr()), size_t(m.GetRawLength()) };
+		const std::string_view bom{ reinterpret_cast<const char*>(m.GetRawPtr()), size_t(m.GetRawLength()) };
 		EXPECT_THAT(bom, StrEq(*optExpected));
 	} else {
-		EXPECT_THAT(LPCSTR(m.GetRawPtr()), IsNull());
+		EXPECT_THAT(reinterpret_cast<const char*>(m.GetRawPtr()), IsNull());
 	}
 }
 
@@ -701,10 +703,10 @@ TEST_P(GetEolTest, test)
 	pCodeBase->GetEol(&m, eEolType);
 
 	if (optExpected.has_value()) {
-		const std::string_view eol{ LPCSTR(m.GetRawPtr()), size_t(m.GetRawLength()) };
+		const std::string_view eol{ reinterpret_cast<const char*>(m.GetRawPtr()), size_t(m.GetRawLength()) };
 		EXPECT_THAT(eol, StrEq(*optExpected));
 	} else {
-		EXPECT_THAT(LPCSTR(m.GetRawPtr()), IsNull());
+		EXPECT_THAT(reinterpret_cast<const char*>(m.GetRawPtr()), IsNull());
 	}
 }
 
@@ -837,6 +839,20 @@ void PrintTo(ESettingType eSettingType, std::ostream* os)
  * @param expected 期待される表示用16進変換の結果
  */
 using UnicoceToHexTestParam = std::tuple<ESettingType, ECodeType, std::wstring, std::wstring>;
+
+TEST(CCodePage, StatusHexUsesUnicodeEvenForUnrepresentableCharacters)
+{
+	CCodePage page(1252);
+	CCodeBase& converter = page;
+	CommonSetting_Statusbar status{};
+	wchar_t out[32]{};
+	constexpr wchar_t pair[] = L"\U0001F600";
+	ASSERT_EQ(RESULT_COMPLETE, converter.UnicodeToHex(pair, 2, out, &status));
+	EXPECT_STREQ(L"D83DDE00", out);
+	status.m_bDispSPCodepoint = true;
+	ASSERT_EQ(RESULT_COMPLETE, converter.UnicodeToHex(pair, 2, out, &status));
+	EXPECT_STREQ(L"U+1F600", out);
+}
 
 //! 表示用16進変換テストのためのフィクスチャクラス
 struct UnicodeToHexTest : public ::testing::TestWithParam<UnicoceToHexTestParam> {

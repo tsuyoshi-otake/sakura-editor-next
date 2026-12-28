@@ -28,11 +28,12 @@ bool StatusbarViewModel::SetEntries(std::vector<StatusbarEntry> entries)
 	if (entries.size() > kMaximumStatusbarEntries) return false;
 	std::set<std::string, std::less<>> unique;
 	for (const auto& entry : entries) {
-		if (!IsValidId(entry.id) || entry.name.empty() || entry.name.size() > 4096
-			|| entry.name.find(L'\0') != std::wstring::npos || !unique.emplace(entry.id).second) return false;
+		if (!IsValidId(entry.Id()) || entry.Name().empty() || entry.Name().size() > 4096
+			|| entry.Name().find(L'\0') != std::wstring::npos || !unique.emplace(entry.Id()).second) return false;
 	}
-	std::lock_guard lock(m_mutex);
-	m_entries = std::move(entries);
+	m_state.Write([&](State& state) {
+		if (state.entries != entries) state.entries.swap(entries);
+	});
 	return true;
 }
 
@@ -43,43 +44,53 @@ bool StatusbarViewModel::RestoreHiddenIds(std::vector<std::string> hiddenIds)
 	for (auto& id : hiddenIds) {
 		if (!IsValidId(id) || !next.emplace(std::move(id)).second) return false;
 	}
-	std::lock_guard lock(m_mutex);
-	m_hiddenIds = std::move(next);
+	m_state.Write([&](State& state) { state.hiddenIds.swap(next); });
 	return true;
 }
 
 bool StatusbarViewModel::SetHidden(std::string_view id, bool hidden)
 {
 	if (!IsValidId(id)) return false;
-	std::lock_guard lock(m_mutex);
-	if (hidden) return m_hiddenIds.emplace(id).second;
-	return m_hiddenIds.erase(std::string(id)) != 0;
+	return m_state.Write([=](State& state) {
+		if (hidden) return state.hiddenIds.emplace(id).second;
+		const auto found = state.hiddenIds.find(id);
+		if (found == state.hiddenIds.end()) return false;
+		state.hiddenIds.erase(found);
+		return true;
+	});
 }
 
 bool StatusbarViewModel::Toggle(std::string_view id)
 {
 	if (!IsValidId(id)) return false;
-	std::lock_guard lock(m_mutex);
-	const auto found = m_hiddenIds.find(id);
-	if (found == m_hiddenIds.end()) m_hiddenIds.emplace(id);
-	else m_hiddenIds.erase(found);
+	m_state.Write([=](State& state) {
+		const auto found = state.hiddenIds.find(id);
+		if (found == state.hiddenIds.end()) state.hiddenIds.emplace(id);
+		else state.hiddenIds.erase(found);
+	});
 	return true;
 }
 
 bool StatusbarViewModel::IsVisible(std::string_view id, bool providerVisible) const noexcept
 {
 	if (!providerVisible || !IsValidId(id)) return false;
-	std::lock_guard lock(m_mutex);
-	return !m_hiddenIds.contains(id);
+	return m_state.Read([=](const State& state) { return !state.hiddenIds.contains(id); });
 }
 
 StatusbarViewSnapshot StatusbarViewModel::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	StatusbarViewSnapshot snapshot;
-	snapshot.entries = m_entries;
-	snapshot.hiddenIds.assign(m_hiddenIds.begin(), m_hiddenIds.end());
-	return snapshot;
+	return m_state.Read([](const State& state) {
+		StatusbarViewSnapshot snapshot;
+		snapshot.m_entries = state.entries;
+		snapshot.m_hiddenIds.assign(state.hiddenIds.begin(), state.hiddenIds.end());
+		return snapshot;
+	});
+}
+
+bool StatusbarViewSnapshot::IsVisible(std::string_view id, bool providerVisible) const noexcept
+{
+	return providerVisible && StatusbarViewModel::IsValidId(id)
+		&& !std::binary_search(m_hiddenIds.begin(), m_hiddenIds.end(), id);
 }
 
 } // namespace workbench::statusbar

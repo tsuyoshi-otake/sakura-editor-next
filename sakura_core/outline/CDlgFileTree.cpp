@@ -68,36 +68,25 @@ const DWORD p_helpids[] = {	//13300
 	0, 0
 };
 
-CDlgFileTree::CDlgFileTree()
-{
-	m_bInMove = false;
-}
-
-/*! モーダルダイアログの表示
-	lParam は CDlgFuncList*
-	入力はlParam経由で取得。
-	結果の設定はCDlgFileTreeが直接共通設定・タイプ別・設定ファイルに書き込みをして
-	呼び出し元は、再表示で設定される
+/*! 設定は表示時に読み込み、確定時に共通設定・タイプ別・設定ファイルへ書き込む。
+	呼び出し元は再表示で変更を反映する。
 */
-int CDlgFileTree::DoModal(
-	HINSTANCE	hInstance,
-	HWND		hwndParent,
-	LPARAM		lParam
-)
+int CDlgFileTree::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, CDlgFuncList& source)
 {
-	m_pcDlgFuncList = reinterpret_cast<CDlgFuncList*>(lParam);
-	m_nDocType = m_pcDlgFuncList->m_nDocType;
-	return (int)CDialog::DoModal(hInstance, hwndParent, IDD_FILETREE, lParam);
+	if (GetHwnd()) return FALSE;
+	SFilePath path;
+	source.LoadFileTreeSetting(m_fileTreeSetting, path);
+	return static_cast<int>(CDialog::DoModal(instance, parent, IDD_FILETREE));
 }
 
 // LS()を使用しているのですぐ使うこと
 static WCHAR* GetFileTreeLabel( const SFileTreeItem& item )
 {
 	const WCHAR* pszLabel;
-	if( item.m_eFileTreeItemType != EFileTreeItemType_Folder ){
-		pszLabel = item.m_szLabelName;
-		if( item.m_szLabelName[0] == L'\0' ){
-			pszLabel = item.m_szTargetPath;
+	if( item.Type() != EFileTreeItemType_Folder ){
+		pszLabel = item.Label();
+		if( item.Label()[0] == L'\0' ){
+			pszLabel = item.Target();
 			if( 0 == wcscmp(pszLabel, L".")
 			  || 0 == wcscmp(pszLabel, L".\\") 
 			  || 0 == wcscmp(pszLabel, L"./") ){
@@ -105,7 +94,7 @@ static WCHAR* GetFileTreeLabel( const SFileTreeItem& item )
 			}
 		}
 	}else{
-		pszLabel = item.m_szLabelName;
+		pszLabel = item.Label();
 		if( pszLabel[0] == L'\0' ){
 			pszLabel = L"Folder";
 		}
@@ -116,30 +105,34 @@ static WCHAR* GetFileTreeLabel( const SFileTreeItem& item )
 /* ダイアログデータの設定 */
 void CDlgFileTree::SetData()
 {
-	HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
 	std::vector<HTREEITEM> hParentTree;
 	hParentTree.push_back(TVI_ROOT);
 	HTREEITEM hSelect = nullptr;
 	m_aItemRemoveList.clear();
+	// Previous nodes refer to the old settings, never to the freshly loaded ones.
+	m_rebuildingTree = true;
 	TreeView_DeleteAllItems(hwndTree);
+	m_rebuildingTree = false;
 	bool bSaveShareData = (m_fileTreeSetting.m_szLoadProjectIni[0] == L'\0');
 	for( int i = 0; i < (int)m_fileTreeSetting.m_aItems.size(); i++ ){
-		const auto nMaxCount = int(std::size(GetDllShareData().m_Common.m_sOutline.m_sFileTree.m_aItems));
+		const auto nMaxCount = SFileTree::MaxItems;
 		if( bSaveShareData && nMaxCount < i + 1 ){
 			::InfoMessage(GetHwnd(), LS(STR_FILETREE_MAXCOUNT), nMaxCount);
 		}
 		const SFileTreeItem& item = m_fileTreeSetting.m_aItems[i];
-		while( item.m_nDepth < (int)hParentTree.size() - 1 ){
+		while( hParentTree.size() > 1 && item.Depth() < (int)hParentTree.size() - 1 ){
 			hParentTree.resize(hParentTree.size() - 1);
 		}
-		TVINSERTSTRUCT tvis;
+		TVINSERTSTRUCT tvis{};
+		tvis.hInsertAfter = TVI_LAST;
 		tvis.hParent      = hParentTree.back();
 		tvis.item.mask    = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
 		tvis.item.lParam  = i;
 		tvis.item.pszText = GetFileTreeLabel(item);
-		tvis.item.cChildren = (item.m_eFileTreeItemType == EFileTreeItemType_Folder) ? 1 : 0;
+		tvis.item.cChildren = (item.Type() == EFileTreeItemType_Folder) ? 1 : 0;
 		HTREEITEM hParent = TreeView_InsertItem(hwndTree, &tvis);
-		if( item.m_eFileTreeItemType == EFileTreeItemType_Folder ){
+		if( item.Type() == EFileTreeItemType_Folder ){
 			hParentTree.push_back(hParent);
 		}
 		if( hSelect == nullptr ){
@@ -149,27 +142,35 @@ void CDlgFileTree::SetData()
 	if( hSelect != nullptr ){
 		TreeView_SelectItem(hwndTree, hSelect);
 	}
-	int nIndex = (m_fileTreeSetting.m_aItems.size() == 0 ? -1: 0);
-	SetDataItem(nIndex);
+	SetDataItem(hSelect);
 	ChangeEnableAddInsert();
 	return;
 }
 
-void CDlgFileTree::SetDataItem(LPARAM nItemIndex)
+std::optional<std::size_t> CDlgFileTree::TreeItemIndex(HTREEITEM node) const
 {
-	HWND hwndDlg = GetHwnd();
-	bool bDummy = false;
-	if (nItemIndex < 0 || std::ssize(m_fileTreeSetting.m_aItems) <= nItemIndex) {
-		bDummy = true;
+	if (!node) return std::nullopt;
+	TVITEMW item{};
+	item.hItem = node;
+	item.mask = TVIF_PARAM;
+	if (!TreeView_GetItem(GetItemHwnd(IDC_TREE_FL), &item)
+		|| item.lParam < 0 || item.lParam >= std::ssize(m_fileTreeSetting.m_aItems)) {
+		return std::nullopt;
 	}
-	SFileTreeItem itemDummy;
-	const SFileTreeItem& item = (bDummy ? itemDummy : m_fileTreeSetting.m_aItems[nItemIndex]);
-	itemDummy.m_szTargetFile = L"*.*";
+	return static_cast<std::size_t>(item.lParam);
+}
+
+void CDlgFileTree::SetDataItem(HTREEITEM node)
+{
+	const auto hwndDlg = GetHwnd();
+	const auto index = TreeItemIndex(node);
+	const auto itemDummy = SFileTreeItem::Grep(L"", L"", L"*.*");
+	const auto& item = index ? m_fileTreeSetting.m_aItems[*index] : itemDummy;
 	int nIDs[] ={IDC_RADIO_GREP, IDC_RADIO_FILE, IDC_RADIO_FOLDER};
 	int nID1 = 0;
 	int nID2 = 0;
 	int nID3 = 0;
-	switch( item.m_eFileTreeItemType ){
+	switch( item.Type() ){
 	case EFileTreeItemType_Grep:   nID1 = 0; nID2 = 1; nID3 = 2; break;
 	case EFileTreeItemType_File:   nID1 = 1; nID2 = 0; nID3 = 2; break;
 	case EFileTreeItemType_Folder: nID1 = 2; nID2 = 0; nID3 = 1; break;
@@ -177,19 +178,19 @@ void CDlgFileTree::SetDataItem(LPARAM nItemIndex)
 	::CheckDlgButton(hwndDlg, nIDs[nID1], TRUE);
 	::CheckDlgButton(hwndDlg, nIDs[nID2], FALSE);
 	::CheckDlgButton(hwndDlg, nIDs[nID3], FALSE);
-	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_PATH, item.m_szTargetPath);
-	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_LABEL, item.m_szLabelName);
-	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_FILE, item.m_szTargetFile);
-	::CheckDlgButtonBool(hwndDlg, IDC_CHECK_HIDDEN, item.m_bIgnoreHidden);
-	::CheckDlgButtonBool(hwndDlg, IDC_CHECK_READONLY, item.m_bIgnoreReadOnly);
-	::CheckDlgButtonBool(hwndDlg, IDC_CHECK_SYSTEM, item.m_bIgnoreSystem);
+	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_PATH, item.Target());
+	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_LABEL, item.Label());
+	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_FILE, item.Pattern());
+	::CheckDlgButtonBool(hwndDlg, IDC_CHECK_HIDDEN, item.IgnoreHidden());
+	::CheckDlgButtonBool(hwndDlg, IDC_CHECK_READONLY, item.IgnoreReadOnly());
+	::CheckDlgButtonBool(hwndDlg, IDC_CHECK_SYSTEM, item.IgnoreSystem());
 	ChangeEnableItemType();
 	return;
 }
 
 void CDlgFileTree::ChangeEnableItemType()
 {
-	HWND hwndDlg = GetHwnd();
+	const auto hwndDlg = GetHwnd();
 	BOOL bGrepEnable = FALSE;
 	BOOL bPathEnable = FALSE;
 	if( IsDlgButtonCheckedBool(hwndDlg, IDC_RADIO_GREP) ){ 
@@ -215,7 +216,7 @@ void CDlgFileTree::ChangeEnableAddInsert()
 	if( bSaveShareData ){
 		int nCount = TreeView_GetCount(GetItemHwnd(IDC_TREE_FL));
 		bool bEnable = true;
-		const auto nMaxCount = int(std::size(GetDllShareData().m_Common.m_sOutline.m_sFileTree.m_aItems));
+		const auto nMaxCount = SFileTree::MaxItems;
 		if( nMaxCount < nCount ){
 			bEnable = false;
 		}
@@ -229,43 +230,34 @@ void CDlgFileTree::ChangeEnableAddInsert()
 /* TRUE==正常  FALSE==入力エラー */
 int CDlgFileTree::GetData()
 {
-	HWND hwndDlg = GetHwnd();
-	SFileTree* pFileTree;
+	const auto hwndDlg = GetHwnd();
 	STypeConfig type;
-	bool bTypeError = false;
-	if( m_fileTreeSetting.m_eFileTreeSettingOrgType == EFileTreeSettingFrom_Common ){
-		pFileTree = &GetDllShareData().m_Common.m_sOutline.m_sFileTree;
-	}else{
-		if( false == CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), type) ){
-			bTypeError = true;
-			pFileTree = nullptr;
-		}else{
-			pFileTree = &type.m_sFileTree;
-		}
+	SFileTree* pFileTree = nullptr;
+	if (m_fileTreeSetting.m_eFileTreeSettingOrgType == EFileTreeSettingFrom_Common) {
+		pFileTree = &m_pShareData->EditCommonSettings().m_sOutline.EditFileTree();
+	} else if (CDocTypeManager().GetTypeConfig(CTypeConfig(m_fileTreeSetting.m_docType), type)) {
+		pFileTree = &type.EditFileTree();
 	}
 	bool bSaveShareData = (m_fileTreeSetting.m_szLoadProjectIni[0] == L'\0');
 	std::vector<SFileTreeItem> items;
-	if( !GetDataTree(items, TreeView_GetRoot(GetItemHwnd(IDC_TREE_FL)), 0, (bSaveShareData ? int(std::size(pFileTree->m_aItems)) : 0) ) ){
-		InfoMessage(GetHwnd(), LS(STR_FILETREE_MAXCOUNT));
+	if (!GetDataTree(items, TreeView_GetRoot(GetItemHwnd(IDC_TREE_FL)), 0)) return FALSE;
+	if (bSaveShareData && std::ssize(items) > SFileTree::MaxItems) {
+		items.resize(SFileTree::MaxItems);
+		InfoMessage(GetHwnd(), LS(STR_FILETREE_MAXCOUNT), SFileTree::MaxItems);
 	}
 	if( pFileTree ){
-		pFileTree->m_bProject = IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_LOADINI);
-		ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_DEFINI, pFileTree->m_szProjectIni, pFileTree->m_szProjectIni.GetBufferCount());
-		if( bSaveShareData ){
-			pFileTree->m_nItemCount = (int)items.size();
-			assert(pFileTree->m_nItemCount <= int(std::size(pFileTree->m_aItems)));
-			for( int i = 0; i < pFileTree->m_nItemCount; i++ ){
-				pFileTree->m_aItems[i] = items[i];
-			}
-		}
+		SFilePath ini;
+		ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_DEFINI, ini, ini.GetBufferCount());
+		pFileTree->ConfigureProject(IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_LOADINI), ini);
+		if (bSaveShareData && !pFileTree->ReplaceItems(items)) return FALSE;
 		if( m_fileTreeSetting.m_eFileTreeSettingOrgType == EFileTreeSettingFrom_Type ){
-			CDocTypeManager().SetTypeConfig(CTypeConfig(m_nDocType), type);
+			CDocTypeManager().SetTypeConfig(CTypeConfig(m_fileTreeSetting.m_docType), type);
 		}
 	}
 	if( false == bSaveShareData ){
 		// 元のiniに保存
 		CImpExpFileTree cImpExp(items);
-		std::wstring strIni = LPCWSTR(m_fileTreeSetting.m_szLoadProjectIni);
+		std::wstring strIni = m_fileTreeSetting.m_szLoadProjectIni.c_str();
 		std::wstring strError;
 		if( false == cImpExp.Export(strIni, strError) ){
 			ErrorMessage(hwndDlg, L"%ls", strError.c_str());
@@ -274,83 +266,56 @@ int CDlgFileTree::GetData()
 	return TRUE;
 }
 
-bool CDlgFileTree::GetDataTree(std::vector<SFileTreeItem>& data, HTREEITEM hItem, int nLevel, int nMaxCount)
+bool CDlgFileTree::GetDataTree(std::vector<SFileTreeItem>& data, HTREEITEM hItem, int nLevel)
 {
-	HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-	for( HTREEITEM s = hItem; s != nullptr; s = TreeView_GetNextSibling(hwndTree, s) ){
-		TV_ITEM	tvi;
-		tvi.mask = TVIF_HANDLE | TVIF_PARAM | TVIF_CHILDREN;
-		tvi.hItem = s;
-		if( !TreeView_GetItem(hwndTree, &tvi) ){
-			return false;
-		}
-		if( 0 < nMaxCount && nMaxCount <= (int)data.size() ){
-			return false;
-		}
-		data.push_back(m_fileTreeSetting.m_aItems[tvi.lParam]);
-		data.back().m_nDepth = nLevel;
-		if( 0 < tvi.cChildren ){
-			HTREEITEM ts = TreeView_GetChild(hwndTree, s);
-			if( ts != nullptr ){
-				if( !GetDataTree(data, ts, nLevel+1, nMaxCount) ){
-					return false;
-				}
-			}
+	const auto tree = GetItemHwnd(IDC_TREE_FL);
+	if (!tree) return false;
+	for (auto node = hItem; node; node = TreeView_GetNextSibling(tree, node)) {
+		const auto index = TreeItemIndex(node);
+		if (!index) return false;
+		data.push_back(m_fileTreeSetting.m_aItems[*index].AtDepth(nLevel));
+		if (const auto child = TreeView_GetChild(tree, node)) {
+			if (!GetDataTree(data, child, nLevel + 1)) return false;
 		}
 	}
 	return true;
 }
 
-int CDlgFileTree::GetDataItem( SFileTreeItem& item )
+SFileTreeItem CDlgFileTree::GetDataItem() const
 {
-	HWND hwndDlg = GetHwnd();
-	item = SFileTreeItem(); // 初期化
-	BOOL bGrepEnable = FALSE;
-	BOOL bPathEnable = FALSE;
-	if( IsDlgButtonCheckedBool(hwndDlg, IDC_RADIO_GREP) ){
-		bGrepEnable = TRUE;
-		bPathEnable = TRUE;
-		item.m_eFileTreeItemType = EFileTreeItemType_Grep;
-	}else if( IsDlgButtonCheckedBool(hwndDlg, IDC_RADIO_FILE) ){ 
-		bPathEnable = TRUE;
-		item.m_eFileTreeItemType = EFileTreeItemType_File;
-	}else{
-		item.m_eFileTreeItemType = EFileTreeItemType_Folder;
-	}
-	if( bPathEnable ){
-		ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_PATH, item.m_szTargetPath, item.m_szTargetPath.GetBufferCount());
-	}
-	ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_LABEL, item.m_szLabelName, item.m_szLabelName.GetBufferCount());
-	if( bGrepEnable ){
-		ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_FILE, item.m_szTargetFile, item.m_szTargetFile.GetBufferCount());
-		item.m_bIgnoreHidden = IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_HIDDEN);
-		item.m_bIgnoreReadOnly = IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_READONLY);
-		item.m_bIgnoreSystem = IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_SYSTEM);	
-	}
-	return TRUE;
+	const auto hwndDlg = GetHwnd();
+	SFilePath label{};
+	ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_LABEL, label, label.GetBufferCount());
+	const bool grep = IsDlgButtonCheckedBool(hwndDlg, IDC_RADIO_GREP);
+	if (!grep && !IsDlgButtonCheckedBool(hwndDlg, IDC_RADIO_FILE)) return SFileTreeItem::Folder(label);
+	SFilePath path{};
+	ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_PATH, path, path.GetBufferCount());
+	if (!grep) return SFileTreeItem::File(path, label);
+
+	SFilePath pattern{};
+	ApiWrap::DlgItem_GetText(hwndDlg, IDC_EDIT_FILE, pattern, pattern.GetBufferCount());
+	return SFileTreeItem::Grep(path, label, pattern,
+		IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_HIDDEN),
+		IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_READONLY),
+		IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_SYSTEM));
 }
 
-BOOL CDlgFileTree::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgFileTree::OnInitDialog()
 {
-	_SetHwnd(hwndDlg);
-	SFileTreeItem item;
-
 	ApiWrap::EditCtl_LimitText(GetItemHwnd(IDC_EDIT_DEFINI), m_fileTreeSetting.m_szDefaultProjectIni.GetBufferCount() -1);
-	ApiWrap::EditCtl_LimitText(GetItemHwnd(IDC_EDIT_PATH), item.m_szTargetPath.GetBufferCount() -1);
-	ApiWrap::EditCtl_LimitText(GetItemHwnd(IDC_EDIT_LABEL), item.m_szLabelName.GetBufferCount() -1);
-	ApiWrap::EditCtl_LimitText(GetItemHwnd(IDC_EDIT_FILE), item.m_szTargetFile.GetBufferCount() -1);
+	for (const auto id : {IDC_EDIT_PATH, IDC_EDIT_LABEL, IDC_EDIT_FILE}) {
+		ApiWrap::EditCtl_LimitText(GetItemHwnd(id), SFileTreeItem::TextCapacity - 1);
+	}
 
-	CFilePath path;
-	m_pcDlgFuncList->LoadFileTreeSetting(m_fileTreeSetting, path);
 	SetDataInit();
 
 	/* 基底クラスメンバ */
-	return CDialog::OnInitDialog(GetHwnd(), wParam, lParam);
+	return CDialog::OnInitDialog();
 }
 
 void CDlgFileTree::SetDataInit()
 {
-	HWND hwndDlg = GetHwnd();
+	const auto hwndDlg = GetHwnd();
 	BOOL bEnableDefIni = TRUE;
 	if( m_fileTreeSetting.m_eFileTreeSettingLoadType != EFileTreeSettingFrom_File ){
 		int id;
@@ -385,80 +350,67 @@ void CDlgFileTree::SetDataInit()
 	ApiWrap::DlgItem_SetText(hwndDlg, IDC_EDIT_DEFINI, m_fileTreeSetting.m_szDefaultProjectIni); 
 }
 
-HTREEITEM CDlgFileTree::InsertTreeItem(SFileTreeItem& item, HTREEITEM htiParent, HTREEITEM htiInsert )
+HTREEITEM CDlgFileTree::InsertTreeItem(const SFileTreeItem& item, HTREEITEM htiParent, HTREEITEM htiInsert )
 {
-	int nlParam;
-	if( m_aItemRemoveList.empty() ){
-		nlParam = (int)m_fileTreeSetting.m_aItems.size();
-		m_fileTreeSetting.m_aItems.push_back(item);
-	}else{
-		// 削除リストから復活させる
-		nlParam = m_aItemRemoveList.back();
-		m_aItemRemoveList.pop_back();
-		m_fileTreeSetting.m_aItems[nlParam] = item;
-	}
-	TV_INSERTSTRUCT	tvis;
+	const auto index = m_aItemRemoveList.empty()
+		? m_fileTreeSetting.m_aItems.size() : m_aItemRemoveList.back();
+	TV_INSERTSTRUCT tvis{};
 	tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
 	tvis.hParent = htiParent;
 	tvis.hInsertAfter = htiInsert;
 	tvis.item.pszText = GetFileTreeLabel(item);
-	tvis.item.lParam = nlParam;
-	tvis.item.cChildren = (item.m_eFileTreeItemType == EFileTreeItemType_Folder) ? 1 : 0;
-	return TreeView_InsertItem(GetItemHwnd(IDC_TREE_FL), &tvis);
+	tvis.item.lParam = cxx::WindowMessage::ToLong(index);
+	tvis.item.cChildren = (item.Type() == EFileTreeItemType_Folder) ? 1 : 0;
+	const bool append = m_aItemRemoveList.empty();
+	if (append) m_fileTreeSetting.m_aItems.push_back(item);
+	else m_fileTreeSetting.m_aItems[index] = item;
+	const auto node = TreeView_InsertItem(GetItemHwnd(IDC_TREE_FL), &tvis);
+	if (node && !append) m_aItemRemoveList.pop_back();
+	if (!node && append) m_fileTreeSetting.m_aItems.pop_back();
+	return node;
 }
 
-// ツリーのコピー
-//		fChildがtrueの時はdstの子としてコピー, そうでなければdstの兄弟としてdstの後ろにコピー
-//		fOnryOneがtrueの時は1つだけコピー（子があったらコピー）
-static HTREEITEM FileTreeCopy( HWND hwndTree, HTREEITEM dst, HTREEITEM src, bool fChild, bool fOnryOne )
+// Moving a node is a copy/delete operation in a Win32 tree. Keep the source
+// until all descendants have been inserted, and discard a partial copy.
+HTREEITEM CDlgFileTree::CopySubtree(HTREEITEM node, HTREEITEM parent, HTREEITEM after)
 {
-	HTREEITEM		s;
-	HTREEITEM		ts;
-	HTREEITEM		td = nullptr;
-	TV_INSERTSTRUCT	tvis;		// 挿入用
-	TV_ITEM			tvi;		// 取得用
-	int				n = 0;
-	WCHAR			szLabel[_MAX_PATH];
-
-	for (s = src; s != nullptr; s = fOnryOne ? nullptr:TreeView_GetNextSibling( hwndTree, s )) {
-		tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-		tvi.hItem = s;
-		tvi.pszText = szLabel;
-		tvi.cchTextMax = int(std::size(szLabel));
-		if (!TreeView_GetItem( hwndTree, &tvi )) {
-			// Error
-			break;
+	const auto tree = GetItemHwnd(IDC_TREE_FL);
+	if (!TreeItemIndex(node)) return nullptr;
+	WCHAR label[_MAX_PATH]{};
+	TVINSERTSTRUCTW copy{};
+	copy.hParent = parent;
+	copy.hInsertAfter = after;
+	auto& item = copy.item;
+	item.hItem = node;
+	item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_STATE;
+	item.stateMask = TVIS_EXPANDEDONCE;
+	item.pszText = label;
+	item.cchTextMax = static_cast<int>(std::size(label));
+	if (!TreeView_GetItem(tree, &item)) return nullptr;
+	const bool expand = (item.state & TVIS_EXPANDEDONCE) != 0;
+	item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+	const auto inserted = TreeView_InsertItem(tree, &copy);
+	if (!inserted) return nullptr;
+	for (auto child = TreeView_GetChild(tree, node); child; child = TreeView_GetNextSibling(tree, child)) {
+		if (!CopySubtree(child, inserted, TVI_LAST)) {
+			TreeView_DeleteItem(tree, inserted);
+			return nullptr;
 		}
-		tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-		if (fChild || n != 0) {
-			// dstの子供として作成
-			tvis.hParent = dst;
-			tvis.hInsertAfter = TVI_LAST;
-		}
-		else {
-			//	dstの兄弟として作成
-			tvis.hParent = TreeView_GetParent( hwndTree, dst );
-			tvis.hInsertAfter = dst;
-		}
-		tvis.item.pszText = szLabel;
-		tvis.item.lParam = tvi.lParam;
-		tvis.item.cChildren = tvi.cChildren;
-		td = TreeView_InsertItem( hwndTree, &tvis );	//	Itemの作成
-
-		if (tvi.cChildren) {
-			ts = TreeView_GetChild( hwndTree, s );	//	子の取得
-			if (ts != nullptr) {
-				FileTreeCopy( hwndTree, td, ts, true, false );
-			}
-			// 展開
-			if (tvi.state & TVIS_EXPANDEDONCE) {
-				TreeView_Expand( hwndTree, td, TVE_EXPAND );
-			}
-		}
-		n++;
 	}
+	if (expand) TreeView_Expand(tree, inserted, TVE_EXPAND);
+	return inserted;
+}
 
-	return td;
+void CDlgFileTree::MoveSubtree(HTREEITEM node, HTREEITEM parent, HTREEITEM after, bool select)
+{
+	if (m_rebuildingTree || !node || !after) return;
+	const auto tree = GetItemHwnd(IDC_TREE_FL);
+	m_rebuildingTree = true;
+	const auto copy = CopySubtree(node, parent, after);
+	const bool moved = copy && TreeView_DeleteItem(tree, node);
+	if (copy && !moved) TreeView_DeleteItem(tree, copy);
+	m_rebuildingTree = false;
+	if (moved && select) TreeView_SelectItem(tree, copy);
 }
 
 BOOL CDlgFileTree::OnBnClicked( int wID )
@@ -499,15 +451,12 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 	case IDC_RADIO_FOLDER:
 		{
 			ChangeEnableItemType();
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
+			const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
 			HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
 			BOOL bEnableUpdate = TRUE;
 			if( htiItem != nullptr && !IsDlgButtonCheckedBool(GetHwnd(), IDC_RADIO_FOLDER) ){
-				TV_ITEM tvi;
-				tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-				tvi.hItem = htiItem;
-				if( TreeView_GetItem(hwndTree, &tvi)
-				  && m_fileTreeSetting.m_aItems[tvi.lParam].m_eFileTreeItemType ==  EFileTreeItemType_Folder
+				const auto index = TreeItemIndex(htiItem);
+				if( index && m_fileTreeSetting.m_aItems[*index].Type() == EFileTreeItemType_Folder
 				  && nullptr != TreeView_GetChild(hwndTree, htiItem) ){
 					// [Folder]以外を子がいるFolderに上書きするの禁止
 					bEnableUpdate = FALSE;
@@ -518,7 +467,7 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 		return TRUE;
 	case IDC_BUTTON_REF2:
 		{
-			HWND hwndDlg = GetHwnd();
+			const auto hwndDlg = GetHwnd();
 			if( IsDlgButtonCheckedBool(hwndDlg, IDC_RADIO_GREP) ){
 				// RADIO_GREP == folder
 				WCHAR szDir[MAX_PATH];
@@ -531,11 +480,10 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 				CDlgOpenFile dlg;
 				WCHAR szDir[_MAX_PATH];
 				GetInidir(szDir);
-				dlg.Create( G_AppInstance(), hwndDlg, L"*.*", szDir,
-					std::vector<LPCWSTR>(), std::vector<LPCWSTR>() );
-				WCHAR szFile[_MAX_PATH];
+				dlg.Create(hwndDlg, L"*.*", szDir);
+				WCHAR szFile[_MAX_PATH]{};
 				if( dlg.DoModal_GetOpenFileName(szFile) ){
-					CNativeW cmemFile = szFile;
+					CNativeW cmemFile{ szFile };
 					cmemFile.Replace(L"%", L"%%");
 					ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PATH, cmemFile.GetStringPtr() );
 				}
@@ -584,7 +532,7 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 		return TRUE;
 	case IDC_BUTTON_DELETE:
 		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
+			const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
 			HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
 			if( htiItem != nullptr ){
 				if( TreeView_GetChild(hwndTree, htiItem) != nullptr
@@ -609,43 +557,18 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 	case IDC_BUTTON_INSERT_A:
 	case IDC_BUTTON_ADD:
 		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
+			const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
 			HTREEITEM htiInsert = nullptr;
 			HTREEITEM htiParent = nullptr;
 			// 挿入位置検索
 			HTREEITEM htiTemp = TreeView_GetSelection(hwndTree);
-			TV_ITEM tvi;
-			if( htiTemp == nullptr ){
-			}else if( wID == IDC_BUTTON_ADD ){
-				// 追加
-				tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-				tvi.hItem = htiTemp;
-				if( TreeView_GetItem(hwndTree, &tvi) ){
-					if( m_fileTreeSetting.m_aItems[tvi.lParam].m_eFileTreeItemType ==  EFileTreeItemType_Folder ){
-						// ノード
-						htiParent = htiTemp;
-					}else{
-						// 子を付けられないので親に付ける（選択アイテムの下に付く）
-						htiParent = TreeView_GetParent(hwndTree, htiTemp);
-					}
-				}
-			}else if( wID == IDC_BUTTON_INSERT_A ){
-				// ノード挿入、挿入(下)
-				// 追加先を探る
-				tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-				tvi.hItem = htiTemp;
-				if( TreeView_GetItem(hwndTree, &tvi) ){
-					if( m_fileTreeSetting.m_aItems[tvi.lParam].m_eFileTreeItemType ==  EFileTreeItemType_Folder ){
-						// ノード
-						htiParent = htiTemp;
-						htiInsert = TVI_FIRST;
-					}else{
-						// 子を付けられないので親に付ける（選択アイテムの下に付く）
-						htiParent = TreeView_GetParent(hwndTree, htiTemp);
-						htiInsert = htiTemp;
-					}
-				}
-			}else{
+			if (htiTemp && wID != IDC_BUTTON_INSERT) {
+				const auto index = TreeItemIndex(htiTemp);
+				if (!index) return TRUE;
+				const bool folder = m_fileTreeSetting.m_aItems[*index].Type() == EFileTreeItemType_Folder;
+				htiParent = folder ? htiTemp : TreeView_GetParent(hwndTree, htiTemp);
+				if (wID == IDC_BUTTON_INSERT_A) htiInsert = folder ? TVI_FIRST : htiTemp;
+			} else if (htiTemp) {
 				assert(wID == IDC_BUTTON_INSERT);
 				// 挿入(上)
 				// 挿入先を探る
@@ -665,9 +588,9 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 			if( htiInsert == nullptr ){
 				htiInsert = TVI_LAST;
 			}
-			SFileTreeItem item;
-			GetDataItem(item);
+			const auto item = GetDataItem();
 			HTREEITEM htiItem = InsertTreeItem(item, htiParent, htiInsert);
+			if (!htiItem) return TRUE;
 			// 展開
 			if( htiParent != TVI_ROOT ){
 				TreeView_Expand(hwndTree, htiParent, TVE_EXPAND);
@@ -678,16 +601,12 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 		return TRUE;
 	case IDC_BUTTON_UPDATE:
 		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
+			const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
 			HTREEITEM htiSelect = TreeView_GetSelection(hwndTree);
-			TV_ITEM tvi;
-			tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-			tvi.hItem = htiSelect;
-			if( TreeView_GetItem(hwndTree, &tvi) ){
-				SFileTreeItem item;
-				GetDataItem(item);
-				m_fileTreeSetting.m_aItems[tvi.lParam] = item;
-				
+			if (const auto index = TreeItemIndex(htiSelect)) {
+				const auto item = GetDataItem();
+				m_fileTreeSetting.m_aItems[*index] = item;
+				TVITEMW tvi{};
 				tvi.mask = TVIF_HANDLE | TVIF_TEXT;
 				tvi.hItem = htiSelect;
 				tvi.pszText = GetFileTreeLabel(item);
@@ -700,31 +619,22 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 			CDlgOpenFile dlg;
 			SLoadInfo sLoadInfo;
 			std::vector<std::wstring> aFileNames;
-			dlg.Create( G_AppInstance(), GetHwnd(), L"*.*", L".",
-				std::vector<LPCWSTR>(), std::vector<LPCWSTR>() );
+			dlg.Create(GetHwnd(), L"*.*", L".");
 			if( dlg.DoModalOpenDlg(&sLoadInfo, &aFileNames, false) ){
 				if( 0 < aFileNames.size() ){
-					HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
+					const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
 					HTREEITEM htiInsert = nullptr;
 					HTREEITEM htiParent = nullptr;
 					// 挿入位置検索
 					HTREEITEM htiTemp = TreeView_GetSelection(hwndTree);
-					TV_ITEM tvi;
-					if( htiTemp == nullptr ){
-					}else{
-						// ノード挿入、挿入(下)
-						// 追加先を探る
-						tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-						tvi.hItem = htiTemp;
-						if( TreeView_GetItem(hwndTree, &tvi) ){
-							if( m_fileTreeSetting.m_aItems[tvi.lParam].m_eFileTreeItemType ==  EFileTreeItemType_Folder ){
-								// ノード
-								htiParent = htiTemp;
-								htiInsert = TVI_FIRST;
-							}else{
-								// 子を付けられないので親に付ける（選択アイテムの下に付く）
-								htiParent = TreeView_GetParent(hwndTree, htiTemp);
-							}
+					if (htiTemp) {
+						const auto index = TreeItemIndex(htiTemp);
+						if (!index) return TRUE;
+						if (m_fileTreeSetting.m_aItems[*index].Type() == EFileTreeItemType_Folder) {
+							htiParent = htiTemp;
+							htiInsert = TVI_FIRST;
+						} else {
+							htiParent = TreeView_GetParent(hwndTree, htiTemp);
 						}
 					}
 					if( htiParent == nullptr ){
@@ -735,13 +645,11 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 					}
 					HTREEITEM htiItemFirst = nullptr;
 					for( int i = 0; i < (int)aFileNames.size(); i++ ){
-						CNativeW cmemFile = aFileNames[i].c_str();
+						CNativeW cmemFile{ aFileNames[i].c_str() };
 						cmemFile.Replace(L"%", L"%%");
-						SFileTreeItem item;
-						item.m_eFileTreeItemType = EFileTreeItemType_File;
-						item.m_szTargetPath = cmemFile.GetStringPtr();
-						item.m_szLabelName = GetFileTitlePointer(aFileNames[i].c_str());
+						const auto item = SFileTreeItem::File(cmemFile.GetStringPtr(), GetFileTitlePointer(aFileNames[i].c_str()));
 						htiInsert = InsertTreeItem(item, htiParent, htiInsert);
+						if (!htiInsert) break;
 						if( htiItemFirst == nullptr ){
 							htiItemFirst = htiInsert;
 						}
@@ -770,124 +678,44 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 					int nItemsCount = (int)m_fileTreeSetting.m_aItems.size();
 					for( int i = 0; i < nItemsCount; i++ ){
 						SFileTreeItem& item =  m_fileTreeSetting.m_aItems[i];
-						CNativeW str(item.m_szTargetPath);
+						CNativeW str(item.Target());
 						str.Replace(szPathFrom, szPathTo);
-						if( str.GetStringLength() < (int)item.m_szTargetPath.GetBufferCount() ){
-							item.m_szTargetPath = str.GetStringPtr();
-						}
+						if (const auto* text = str.GetStringPtr()) item.ReplacePath(text);
 					}
 				}
-				HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-				HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
-				if( htiItem != nullptr ){
-					TV_ITEM tvi;
-					tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-					tvi.hItem = htiItem;
-					if( TreeView_GetItem( hwndTree, &tvi) ){
-						SetDataItem(tvi.lParam);
-					}
+				if (const auto selected = TreeView_GetSelection(GetItemHwnd(IDC_TREE_FL))) {
+					SetDataItem(selected);
 				}
 			}
 		}
 		return TRUE;
 	case IDC_BUTTON_UP:
-		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-			HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
-			if(htiItem == nullptr ){
-				break;
-			}
-			HTREEITEM htiTemp = TreeView_GetPrevSibling(hwndTree, htiItem);
-			if( htiTemp == nullptr ){
-				// そのエリアで最初
-				break;
-			}
-			// コピー
-			m_bInMove = true;
-			FileTreeCopy(hwndTree, htiItem, htiTemp, false, true);
-			// 削除
-			TreeView_DeleteItem(hwndTree, htiTemp);
-			m_bInMove = false;
-		}
-		return TRUE;
 	case IDC_BUTTON_DOWN:
-		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-			HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
-			if( htiItem == nullptr ){
-				break;
-			}
-			HTREEITEM htiTemp = TreeView_GetNextSibling(hwndTree, htiItem);
-			if( htiTemp == nullptr ){
-				// そのエリアで最後
-				break;
-			}
-			// コピー
-			m_bInMove = true;
-			FileTreeCopy(hwndTree, htiTemp, htiItem, false, true);
-			// 削除
-			TreeView_DeleteItem(hwndTree, htiItem);
-			m_bInMove = false;
-			// 選択
-			htiItem = TreeView_GetNextSibling(hwndTree, htiTemp);
-			if( htiItem != nullptr ){
-				TreeView_SelectItem(hwndTree, htiItem);
-			}
-		}
-		return TRUE;
 	case IDC_BUTTON_RIGHT:
-		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-			HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
-			if( htiItem == nullptr ){
-				break;
-			}
-			HTREEITEM htiTemp = TreeView_GetPrevSibling(hwndTree, htiItem);
-			if( htiTemp == nullptr ){
-				// そのエリアで最初
-				break;
-			}
-			// ノード確認
-			TV_ITEM tvi;
-			tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-			tvi.hItem = htiTemp;
-			if( !TreeView_GetItem(hwndTree, &tvi) ){
-				// エラー
-				break;
-			}
-			if( m_fileTreeSetting.m_aItems[tvi.lParam].m_eFileTreeItemType == EFileTreeItemType_Folder ){
-				// 直前がノード
-				// コピー
-				m_bInMove = true;
-				HTREEITEM htiTemp2 = FileTreeCopy(hwndTree, htiTemp, htiItem, true, true);
-				// 削除
-				TreeView_DeleteItem(hwndTree, htiItem);
-				m_bInMove = false;
-				// 選択
-				TreeView_SelectItem(hwndTree, htiTemp2);
-			}
-		}
-		return TRUE;
 	case IDC_BUTTON_LEFT:
 		{
-			HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-			HTREEITEM htiItem = TreeView_GetSelection(hwndTree);
-			if( htiItem == nullptr ){
-				break;
+			const auto tree = GetItemHwnd(IDC_TREE_FL);
+			const auto selected = TreeView_GetSelection(tree);
+			if (!selected) break;
+			const auto parent = TreeView_GetParent(tree, selected);
+			if (wID == IDC_BUTTON_LEFT) {
+				if (!parent) break;
+				MoveSubtree(selected, TreeView_GetParent(tree, parent), parent, true);
+			} else if (wID == IDC_BUTTON_DOWN) {
+				const auto next = TreeView_GetNextSibling(tree, selected);
+				if (!next) break;
+				MoveSubtree(selected, parent, next, true);
+			} else {
+				const auto previous = TreeView_GetPrevSibling(tree, selected);
+				if (!previous) break;
+				if (wID == IDC_BUTTON_UP) {
+					MoveSubtree(previous, parent, selected, false);
+				} else if (const auto index = TreeItemIndex(previous)) {
+					if (m_fileTreeSetting.m_aItems[*index].Type() == EFileTreeItemType_Folder) {
+						MoveSubtree(selected, previous, TVI_LAST, true);
+					}
+				}
 			}
-			HTREEITEM htiParent = TreeView_GetParent(hwndTree, htiItem);
-			if(htiParent == nullptr ){
-				// Root
-				break;
-			}
-			// コピー
-			m_bInMove = true;
-			HTREEITEM htiTemp2 = FileTreeCopy(hwndTree, htiParent, htiItem, false, true);
-			// 削除
-			TreeView_DeleteItem(hwndTree, htiItem);
-			m_bInMove = false;
-			// 選択
-			TreeView_SelectItem(hwndTree, htiTemp2);
 		}
 		return TRUE;
 	case IDC_BUTTON_IMPORT:
@@ -900,7 +728,7 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 	case IDC_BUTTON_EXPORT:
 		{
 			std::vector<SFileTreeItem> items;
-			GetDataTree(items, TreeView_GetRoot(GetItemHwnd(IDC_TREE_FL)), 0, 0);
+			if (!GetDataTree(items, TreeView_GetRoot(GetItemHwnd(IDC_TREE_FL)), 0)) return TRUE;
 			CImpExpFileTree cImpExp(items);
 			cImpExp.ExportUI(G_AppInstance(), GetHwnd());
 		}
@@ -926,46 +754,22 @@ BOOL CDlgFileTree::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-BOOL CDlgFileTree::OnNotify(NMHDR* pNMHDR)
+BOOL CDlgFileTree::OnNotify(NMHDR* notice)
 {
-	HWND hwndTree = GetItemHwnd(IDC_TREE_FL);
-	HTREEITEM htiItem;
-
-	switch( pNMHDR->code ){
-	case TVN_DELETEITEM:
-		if( !m_bInMove
-		  && pNMHDR->hwndFrom == hwndTree
-		  && (htiItem = TreeView_GetSelection( hwndTree )) != nullptr ){
-			//付属情報を削除
-			TV_ITEM tvi;
-			tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-			tvi.hItem = htiItem;
-			if( TreeView_GetItem( hwndTree, &tvi) ){
-				// リストから削除する代わりに番号を覚えて後で再利用
-				m_aItemRemoveList.push_back((int)tvi.lParam);
+	const auto tree = GetItemHwnd(IDC_TREE_FL);
+	if (tree && !m_rebuildingTree && notice->hwndFrom == tree && notice->idFrom == IDC_TREE_FL) {
+		if (notice->code == TVN_DELETEITEM) {
+			// Selection may already have advanced. Only the deleted node's old
+			// parameter identifies a slot which can safely be reused.
+			const auto index = reinterpret_cast<const NMTREEVIEWW*>(notice)->itemOld.lParam;
+			if (index >= 0 && index < std::ssize(m_fileTreeSetting.m_aItems)) {
+				m_aItemRemoveList.push_back(static_cast<std::size_t>(index));
 			}
+		} else if (notice->code == TVN_SELCHANGED) {
+			SetDataItem(TreeView_GetSelection(tree));
 		}
-		break;
-	case TVN_SELCHANGED:
-		if( !m_bInMove
-			&& pNMHDR->hwndFrom == hwndTree ){
-			htiItem = TreeView_GetSelection( hwndTree );
-			if( htiItem != nullptr ){
-				TV_ITEM tvi;
-				tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-				tvi.hItem = htiItem;
-				if( TreeView_GetItem( hwndTree, &tvi) ){
-					SetDataItem(tvi.lParam);
-				}
-			}else{
-				SetDataItem(-1);
-			}
-		}
-	default:
-		break;
 	}
-	/* 基底クラスメンバ */
-	return CDialog::OnNotify(pNMHDR);
+	return CDialog::OnNotify(notice);
 }
 
 LPVOID CDlgFileTree::GetHelpIdTable( void )

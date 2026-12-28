@@ -24,7 +24,7 @@ public:
 
 class CBinaryOutputStream final : public COutputStream{
 public:
-	CBinaryOutputStream(LPCWSTR pszFilePath, bool bExceptionMode = false);
+	explicit CBinaryOutputStream(LPCWSTR pszFilePath, bool bExceptionMode = false);
 };
 
 #endif /* SAKURA_CBINARYSTREAM_856F71C1_27E0_4075_BA32_245D18E142BA_H_ */

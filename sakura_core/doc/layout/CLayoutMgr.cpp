@@ -16,6 +16,7 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "doc/layout/CLayoutMgr.h"
 #include "doc/layout/CLayout.h"/// 2002/2/10 aroka
 #include "doc/CEditDoc.h"
@@ -41,15 +42,16 @@
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 CLayoutMgr::CLayoutMgr()
-: m_getIndentOffset( &CLayoutMgr::getIndentOffset_Normal )	//	Oct. 1, 2002 genta	//	Nov. 16, 2002 メンバー関数ポインタにはクラス名が必要
-  , m_layoutMemRes(new CPoolResource<CLayout>())
+: m_layoutMemRes(std::make_shared<CPoolResource<CLayout>>())
+  , m_nCharLayoutXPerKeta(0)
+  , m_nSpacing(0)
+  , m_getIndentOffset(nullptr)	//	Oct. 1, 2002 genta	//	Nov. 16, 2002 メンバー関数ポインタにはクラス名が必要
   //, m_layoutMemRes(new std::pmr::unsynchronized_pool_resource()) // メモリ使用量が大きい為に使用しない
 {
 	m_pcDocLineMgr = nullptr;
 	m_pTypeConfig = nullptr;
 	m_nMaxLineKetas = CKetaXInt(MAXLINEKETAS);
 	m_nTabSpace = CKetaXInt(4);
-	m_tsvInfo.m_nTsvMode = TSV_MODE_NONE;
 	m_pszKinsokuHead_1.clear();						/* 行頭禁則 */	//@@@ 2002.04.08 MIK
 	m_pszKinsokuTail_1.clear();						/* 行末禁則 */	//@@@ 2002.04.08 MIK
 	m_pszKinsokuKuto_1.clear();						/* 句読点ぶらさげ */	//@@@ 2002.04.17 MIK
@@ -87,8 +89,7 @@ void CLayoutMgr::Init()
 {
 	m_pLayoutTop = nullptr;
 	m_pLayoutBot = nullptr;
-	m_nPrevReferLine = CLayoutInt(0);
-	m_pLayoutPrevRefer = nullptr;
+	m_cursor->Reset();
 	m_nLines = CLayoutInt(0);			/* 全物理行数 */
 	m_nLineTypeBot = COLORIDX_DEFAULT;
 	m_lastFullLayoutCompleted = false;
@@ -101,6 +102,7 @@ void CLayoutMgr::Init()
 
 void CLayoutMgr::_Empty()
 {
+	m_cursor->Reset();
 	CLayout* pLayout = m_pLayoutTop;
 	while( pLayout ){
 		CLayout* pLayoutNext = pLayout->GetNextLayout();
@@ -134,40 +136,33 @@ void CLayoutMgr::SetLayoutInfo(
 	MY_RUNNINGTIMER( cRunningTimer, L"CLayoutMgr::SetLayoutInfo" );
 
 	assert_warning( (!bDoLayout && m_nMaxLineKetas == nMaxLineKetas) || bDoLayout );
-	assert_warning( (!bDoLayout && m_nTabSpace == refType.m_nTabSpace) || bDoLayout );
+	assert_warning( (!bDoLayout && m_nTabSpace == refType.Layout().TabWidth()) || bDoLayout );
 
 	//タイプ別設定
 	m_pTypeConfig = &refType;
 	m_nMaxLineKetas = nMaxLineKetas;
 	m_nTabSpace = nTabSpace;
-	int nTsvModeOld = m_tsvInfo.m_nTsvMode;
-	m_tsvInfo.m_nTsvMode = nTsvMode;
-	if (nTsvModeOld != nTsvMode && nTsvMode != TSV_MODE_NONE) {
-		m_tsvInfo.CalcTabLength(this->m_pcDocLineMgr);
-	}
-	m_nSpacing = DpiScaleX(refType.m_nColumnSpace);
+	m_tsvInfo.SelectMode(nTsvMode, m_pcDocLineMgr);
+	m_nSpacing = DpiScaleX(refType.Layout().ColumnSpace());
 	if( nCharLayoutXPerKeta == -1 )
 	{
 		// Viewが持ってるフォント情報は古い、しょうがないので自分で作る
-		HWND hwnd = nullptr;
+		cxx::WindowMessage::Handle hwnd = nullptr;
 		HDC hdc = ::GetDC(hwnd);
 		CViewFont viewFont(pLogfont);
 		CTextMetrics temp;
-		temp.Update(hdc, viewFont.GetFontHan(), DpiScaleY(refType.m_nLineSpace), DpiScaleX(refType.m_nColumnSpace));
-		m_nCharLayoutXPerKeta = temp.GetHankakuWidth() + DpiScaleX(m_pTypeConfig->m_nColumnSpace);
+		temp.Update(hdc, viewFont.GetFontHan(), DpiScaleY(refType.Layout().LineSpace()), DpiScaleX(refType.Layout().ColumnSpace()));
+		m_nCharLayoutXPerKeta = temp.GetHankakuWidth() + DpiScaleX(m_pTypeConfig->Layout().ColumnSpace());
 		::ReleaseDC(hwnd, hdc);
 	}else{
 		m_nCharLayoutXPerKeta = nCharLayoutXPerKeta;
 	}
 	// 最大文字幅の計算
-	m_tsvInfo.m_nMaxCharLayoutX = cache.CalcPxWidthByFont(L'W');
-	if (m_tsvInfo.m_nMaxCharLayoutX < m_nCharLayoutXPerKeta) {
-		m_tsvInfo.m_nMaxCharLayoutX = m_nCharLayoutXPerKeta;
-	}
+	m_tsvInfo.SetCharacterWidth(CLayoutInt(cache.CalcPxWidthByFont(L'W')), m_nCharLayoutXPerKeta);
 
 	//	Oct. 1, 2002 genta タイプによって処理関数を変更する
 	//	数が増えてきたらテーブルにすべき
-	switch ( refType.m_nIndentLayout ){	/* 折り返しは2行目以降を字下げ表示 */	//@@@ 2002.09.29 YAZAKI
+	switch ( refType.Indentation().ContinuationIndent() ){	/* 折り返しは2行目以降を字下げ表示 */	//@@@ 2002.09.29 YAZAKI
 	case 1:
 		//	Nov. 16, 2002 メンバー関数ポインタにはクラス名が必要
 		m_getIndentOffset = &CLayoutMgr::getIndentOffset_Tx2x;
@@ -176,23 +171,23 @@ void CLayoutMgr::SetLayoutInfo(
 		m_getIndentOffset = &CLayoutMgr::getIndentOffset_LeftSpace;
 		break;
 	default:
-		m_getIndentOffset = &CLayoutMgr::getIndentOffset_Normal;
+		m_getIndentOffset = nullptr;	// 字下げなし
 		break;
 	}
 
 	//句読点ぶら下げ文字	// 2009.08.07 ryoji
-	//refType.m_szKinsokuKuto → m_pszKinsokuKuto_1
+	//refType.Wrapping().HangingPunctuation() → m_pszKinsokuKuto_1
 	m_pszKinsokuKuto_1.clear();
-	if(refType.m_bKinsokuKuto){	// 2009.08.06 ryoji m_bKinsokuKutoで振り分ける(Fix)
-		for( const wchar_t* p = refType.m_szKinsokuKuto; *p; p++ ){
+	if(refType.Wrapping().HangPunctuation()){	// 2009.08.06 ryoji m_bKinsokuKutoで振り分ける(Fix)
+		for( const wchar_t* p = refType.Wrapping().HangingPunctuation(); *p; p++ ){
 			m_pszKinsokuKuto_1.push_back_unique(*p);
 		}
 	}
 
 	//行頭禁則文字
-	//refType.m_szKinsokuHead → (句読点以外) m_pszKinsokuHead_1
+	//refType.Wrapping().LineStartExclusions() → (句読点以外) m_pszKinsokuHead_1
 	m_pszKinsokuHead_1.clear();
-	for( const wchar_t* p = refType.m_szKinsokuHead; *p; p++ ){
+	for( const wchar_t* p = refType.Wrapping().LineStartExclusions(); *p; p++ ){
 		if(m_pszKinsokuKuto_1.exist(*p)){
 			continue;
 		}
@@ -202,9 +197,9 @@ void CLayoutMgr::SetLayoutInfo(
 	}
 
 	//行末禁則文字
-	//refType.m_szKinsokuTail → m_pszKinsokuTail_1
+	//refType.Wrapping().LineEndExclusions() → m_pszKinsokuTail_1
 	m_pszKinsokuTail_1.clear();
-	for( const wchar_t* p = refType.m_szKinsokuTail; *p; p++ ){
+	for( const wchar_t* p = refType.Wrapping().LineEndExclusions(); *p; p++ ){
 		m_pszKinsokuTail_1.push_back_unique(*p);
 	}
 
@@ -212,174 +207,80 @@ void CLayoutMgr::SetLayoutInfo(
 	if( bDoLayout ){
 		_DoLayout(bBlockingHook);
 	}
+	else {
+		m_enableExtendedEol = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol();
+	}
 }
 
 /*!
 	@brief 指定された物理行のレイアウト情報を取得
 
-	@param nLineNum [in] 物理行番号 (0～)
+	@param nLineLayout [in] 物理行番号 (0～)
 */
-const CLayout* CLayoutMgr::SearchLineByLayoutY(
-	CLayoutInt nLineLayout
-) const
+const CLayout* CLayoutMgr::SearchLineByLayoutY(CLayoutInt nLineLayout) const
 {
-	CLayoutInt nLineNum = nLineLayout;
-
-	CLayout*	pLayout;
-	CLayoutInt	nCount;
-	if( CLayoutInt(0) == m_nLines ){
-		return nullptr;
-	}
-
-	//	Mar. 19, 2003 Moca nLineNumが負の場合のチェックを追加
-	if( CLayoutInt(0) > nLineNum || nLineNum >= m_nLines ){
-		if( CLayoutInt(0) > nLineNum ){
-			DEBUG_TRACE( L"CLayoutMgr::SearchLineByLayoutY() nLineNum = %d\n", nLineNum );
+	if (nLineLayout < 0 || nLineLayout >= m_nLines) {
+		if (nLineLayout < 0) {
+			DEBUG_TRACE(L"CLayoutMgr::SearchLineByLayoutY() nLineNum = %d\n", nLineLayout);
 		}
 		return nullptr;
 	}
-//	/*+++++++ 低速版 +++++++++*/
-//	if( nLineNum < (m_nLines / 2) ){
-//		nCount = 0;
-//		pLayout = m_pLayoutTop;
-//		while( NULL != pLayout ){
-//			if( nLineNum == nCount ){
-//				m_pLayoutPrevRefer = pLayout;
-//				m_nPrevReferLine = nLineNum;
-//				return pLayout;
-//			}
-//			pLayout = pLayout->GetNextLayout();
-//			nCount++;
-//		}
-//	}else{
-//		nCount = m_nLines - 1;
-//		pLayout = m_pLayoutBot;
-//		while( NULL != pLayout ){
-//			if( nLineNum == nCount ){
-//				m_pLayoutPrevRefer = pLayout;
-//				m_nPrevReferLine = nLineNum;
-//				return pLayout;
-//			}
-//			pLayout = pLayout->GetPrevLayout();
-//			nCount--;
-//		}
-//	}
+	return m_cursor->Find(nLineLayout, m_nLines, m_pLayoutTop, m_pLayoutBot);
+}
 
-	/*+++++++わずかに高速版+++++++*/
-	// 2004.03.28 Moca m_pLayoutPrevReferより、Top,Botのほうが近い場合は、そちらを利用する
-	CLayoutInt nPrevToLineNumDiff = t_abs( m_nPrevReferLine - nLineNum );
-	if( m_pLayoutPrevRefer == nullptr
-	  || nLineNum < nPrevToLineNumDiff
-	  || m_nLines - nLineNum < nPrevToLineNumDiff
-	){
-		if( nLineNum < (m_nLines / 2) ){
-			nCount = CLayoutInt(0);
-			pLayout = m_pLayoutTop;
-			while( nullptr != pLayout ){
-				if( nLineNum == nCount ){
-					m_pLayoutPrevRefer = pLayout;
-					m_nPrevReferLine = nLineNum;
-					return pLayout;
-				}
-				pLayout = pLayout->GetNextLayout();
-				nCount++;
-			}
-		}else{
-			nCount = m_nLines - CLayoutInt(1);
-			pLayout = m_pLayoutBot;
-			while( nullptr != pLayout ){
-				if( nLineNum == nCount ){
-					m_pLayoutPrevRefer = pLayout;
-					m_nPrevReferLine = nLineNum;
-					return pLayout;
-				}
-				pLayout = pLayout->GetPrevLayout();
-				nCount--;
-			}
-		}
-	}else{
-		if( nLineNum == m_nPrevReferLine ){
-			return m_pLayoutPrevRefer;
-		}
-		else if( nLineNum > m_nPrevReferLine ){
-			nCount = m_nPrevReferLine + CLayoutInt(1);
-			pLayout = m_pLayoutPrevRefer->GetNextLayout();
-			while( nullptr != pLayout ){
-				if( nLineNum == nCount ){
-					m_pLayoutPrevRefer = pLayout;
-					m_nPrevReferLine = nLineNum;
-					return pLayout;
-				}
-				pLayout = pLayout->GetNextLayout();
-				nCount++;
-			}
-		}
-		else{
-			nCount = m_nPrevReferLine - CLayoutInt(1);
-			pLayout = m_pLayoutPrevRefer->GetPrevLayout();
-			while( nullptr != pLayout ){
-				if( nLineNum == nCount ){
-					m_pLayoutPrevRefer = pLayout;
-					m_nPrevReferLine = nLineNum;
-					return pLayout;
-				}
-				pLayout = pLayout->GetPrevLayout();
-				nCount--;
-			}
-		}
+const CLayout* CLayoutMgr::LineCursor::Find(CLayoutInt index, CLayoutInt count,
+	const CLayout* top, const CLayout* bottom) noexcept
+{
+	if (m_line && m_index == index) return m_line;
+
+	// 2004.03.28 Moca 直前の参照位置と両端のうち最も近い行からたどる。
+	const CLayoutInt last = count - CLayoutInt(1);
+	CLayoutInt current = m_index;
+	const CLayout* line = m_line;
+	if (!line || t_abs(index - current) > t_min(index, last - index)) {
+		current = index <= last - index ? CLayoutInt(0) : last;
+		line = current == 0 ? top : bottom;
 	}
-	return nullptr;
+	while (line && current < index) {
+		line = line->GetNextLayout();
+		++current;
+	}
+	while (line && current > index) {
+		line = line->GetPrevLayout();
+		--current;
+	}
+	if (line) Anchor(index, line);
+	return line;
+}
+
+CLayoutInt CLayoutMgr::LineCursor::HintFor(CLogicInt logical, CLayoutInt hint) const noexcept
+{
+	if (m_line && hint <= m_index && m_line->GetLogicLineNo() <= logical) {
+		return CLayoutInt(logical - m_line->GetLogicLineNo()) + m_index;
+	}
+	return hint;
 }
 
 //@@@ 2002.09.23 YAZAKI CLayout*を作成するところは分離して、InsertLineNext()と共通化
 void CLayoutMgr::AddLineBottom( CLayout* pLayout )
 {
-	if(	CLayoutInt(0) == m_nLines ){
-		m_pLayoutBot = m_pLayoutTop = pLayout;
-		m_pLayoutTop->m_pPrev = nullptr;
-	}else{
-		m_pLayoutBot->m_pNext = pLayout;
-		pLayout->m_pPrev = m_pLayoutBot;
-		m_pLayoutBot = pLayout;
-	}
-	pLayout->m_pNext = nullptr;
-	m_nLines++;
-	return;
+	InsertLineNext(m_pLayoutBot, pLayout);
 }
 
 //@@@ 2002.09.23 YAZAKI CLayout*を作成するところは分離して、AddLineBottom()と共通化
 CLayout* CLayoutMgr::InsertLineNext( CLayout* pLayoutPrev, CLayout* pLayout )
 {
-	CLayout* pLayoutNext;
-
-	if(	CLayoutInt(0) == m_nLines ){
-		/* 初 */
-		m_pLayoutBot = m_pLayoutTop = pLayout;
-		m_pLayoutTop->m_pPrev = nullptr;
-		m_pLayoutTop->m_pNext = nullptr;
-	}
-	else if( nullptr == pLayoutPrev ){
-		/* 先頭に挿入 */
-		m_pLayoutTop->m_pPrev = pLayout;
-		pLayout->m_pPrev = nullptr;
-		pLayout->m_pNext = m_pLayoutTop;
-		m_pLayoutTop = pLayout;
-	}else
-	if( nullptr == pLayoutPrev->GetNextLayout() ){
-		/* 最後に挿入 */
-		m_pLayoutBot->m_pNext = pLayout;
-		pLayout->m_pPrev = m_pLayoutBot;
-		pLayout->m_pNext = nullptr;
-		m_pLayoutBot = pLayout;
-	}else{
-		/* 途中に挿入 */
-		pLayoutNext = pLayoutPrev->GetNextLayout();
-		pLayoutPrev->m_pNext = pLayout;
-		pLayoutNext->m_pPrev = pLayout;
-		pLayout->m_pPrev = pLayoutPrev;
-		pLayout->m_pNext = pLayoutNext;
-	}
-	m_nLines++;
+	// A missing neighbor denotes the head or tail, including an empty list.
+	CLayout* const previous = m_nLines == CLayoutInt(0) ? nullptr : pLayoutPrev;
+	CLayout* const next = previous ? previous->GetNextLayout()
+		: (m_nLines == CLayoutInt(0) ? nullptr : m_pLayoutTop);
+	pLayout->_SetPrevLayout(previous);
+	pLayout->_SetNextLayout(next);
+	if (previous) previous->_SetNextLayout(pLayout);
+	else m_pLayoutTop = pLayout;
+	if (next) next->_SetPrevLayout(pLayout);
+	else m_pLayoutBot = pLayout;
+	++m_nLines;
 	return pLayout;
 }
 
@@ -388,7 +289,7 @@ CLayout* CLayoutMgr::InsertLineNext( CLayout* pLayoutPrev, CLayout* pLayout )
 	@date 2009.08.28 nasukoji	レイアウト長を引数に追加
 */
 CLayout* CLayoutMgr::CreateLayout(
-	CDocLine*		pCDocLine,
+	const CDocLine*		pCDocLine,
 	CLogicPoint		ptLogicPos,
 	CLogicInt		nLength,
 	EColorIndexType	nTypePrev,
@@ -436,12 +337,8 @@ CLayout* CLayoutMgr::CreateLayout(
 */
 const wchar_t* CLayoutMgr::GetLineStr( CLayoutInt nLine, CLogicInt* pnLineLen ) const //#####いらんやろ
 {
-	const CLayout* pLayout;
-	if( nullptr == ( pLayout = SearchLineByLayoutY( nLine )	) ){
-		return nullptr;
-	}
-	*pnLineLen = CLogicInt(pLayout->GetLengthWithEOL());
-	return pLayout->GetDocLineRef()->GetPtr() + pLayout->GetLogicOffset();
+	const CLayout* layout = nullptr;
+	return GetLineStr(nLine, pnLineLen, &layout);
 }
 
 /*!	指定された物理行のデータへのポインタとその長さを返す Ver1
@@ -452,8 +349,9 @@ const wchar_t* CLayoutMgr::GetLineStr( CLayoutInt nLine, CLogicInt* pnLineLen, c
 	if( nullptr == ( (*ppcLayoutDes) = SearchLineByLayoutY( nLine )	) ){
 		return nullptr;
 	}
-	*pnLineLen = (*ppcLayoutDes)->GetLengthWithEOL();
-	return (*ppcLayoutDes)->m_pCDocLine->GetPtr() + (*ppcLayoutDes)->GetLogicOffset();
+	const auto line = (*ppcLayoutDes)->GetStringRef();
+	*pnLineLen = CLogicInt(line.GetLength());
+	return line.GetPtr();
 }
 
 /*
@@ -510,7 +408,7 @@ void CLayoutMgr::GetEndLayoutPos(
 		return;
 	}
 
-	CLayout *btm = m_pLayoutBot;
+	const CLayout* btm = m_pLayoutBot;
 	if( btm->m_cEol.IsValid() ){
 		//	末尾に改行がある
 		ptLayoutEnd->Set(CLayoutInt(0), GetLineCount());
@@ -557,15 +455,15 @@ CLayout* CLayoutMgr::DeleteLayoutAsLogical(
 		return nullptr;
 	}
 
-	// 1999.11.22
-	m_pLayoutPrevRefer = pLayoutInThisArea->GetPrevLayout();
-	m_nPrevReferLine = nLineOf_pLayoutInThisArea - CLayoutInt(1);
-
-	/* 範囲内先頭に該当するレイアウト情報をサーチ */
+	// Anchor only to the last surviving row. A wrapped logical line can
+	// start before the row originally supplied by the caller.
+	CLayoutInt preceding = nLineOf_pLayoutInThisArea - CLayoutInt(1);
 	pLayoutWork = pLayoutInThisArea->GetPrevLayout();
-	while( nullptr != pLayoutWork && nLineFrom <= pLayoutWork->GetLogicLineNo()){
+	while (pLayoutWork && nLineFrom <= pLayoutWork->GetLogicLineNo()) {
 		pLayoutWork = pLayoutWork->GetPrevLayout();
+		--preceding;
 	}
+	m_cursor->Anchor(preceding, pLayoutWork);
 
 	if( nullptr == pLayoutWork ){
 		pLayout	= m_pLayoutTop;
@@ -589,12 +487,6 @@ CLayout* CLayoutMgr::DeleteLayoutAsLogical(
 				pLayout->m_pNext->m_pPrev = pLayoutWork;
 			}
 		}
-//		if( m_pLayoutPrevRefer == pLayout ){
-//			// 1999.12.22 前にずらすだけでよいのでは
-//			m_pLayoutPrevRefer = pLayout->GetPrevLayout();
-//			--m_nPrevReferLine;
-//		}
-
 		if( ( ptDelLogicalFrom.GetY2() == pLayout->GetLogicLineNo() &&
 			  ptDelLogicalFrom.GetX2() < pLayout->GetLogicOffset() + pLayout->GetLengthWithEOL() ) ||
 			( ptDelLogicalFrom.GetY2() < pLayout->GetLogicLineNo() )
@@ -602,14 +494,10 @@ CLayout* CLayoutMgr::DeleteLayoutAsLogical(
 			(*pnDeleteLines)++;
 		}
 
-		if( m_pLayoutPrevRefer == pLayout ){
-			DEBUG_TRACE( L"バグバグ\n" );
-		}
-
 		pLayout->~CLayout();
 		m_layoutMemRes->deallocate(pLayout, sizeof(CLayout), alignof(CLayout));
 
-		m_nLines--;	/* 全物理行数 */
+		--m_nLines;	/* 全物理行数 */
 		if( nullptr == pLayoutNext ){
 			m_pLayoutBot = pLayoutWork;
 		}
@@ -654,11 +542,7 @@ bool CLayoutMgr::ChangeLayoutParam(
 	if( nMaxLineKetas < MINLINEKETAS || nMaxLineKetas > MAXLINEKETAS ){ return false; }
 
 	m_nTabSpace = nTabSize;
-	int nTsvModeOld = m_tsvInfo.m_nTsvMode;
-	m_tsvInfo.m_nTsvMode = nTsvMode;
-	if (nTsvModeOld != nTsvMode) {
-		m_tsvInfo.CalcTabLength(this->m_pcDocLineMgr);
-	}
+	m_tsvInfo.SelectMode(nTsvMode, m_pcDocLineMgr);
 	m_nMaxLineKetas = nMaxLineKetas;
 
 	_DoLayout(true);
@@ -815,32 +699,25 @@ void CLayoutMgr::LogicToLayout(
 		nLineHint = t_min(GetLineCount() - 1, nLineHint);
 		nCaretPosY = t_max(CLayoutInt(ptLogic.y), nLineHint);
 
-		// 2013.05.12 m_pLayoutPrevReferを見る
-		if( nCaretPosY <= m_nPrevReferLine && m_pLayoutPrevRefer
-			&& m_pLayoutPrevRefer->GetLogicLineNo() <= ptLogic.y ){
-			// ヒントより現在位置のほうが後ろか同じぐらいで近い
-			nCaretPosY = CLayoutInt(ptLogic.y - m_pLayoutPrevRefer->GetLogicLineNo()) + m_nPrevReferLine;
-			pLayout = SearchLineByLayoutY(nCaretPosY);
-		}else{
-			pLayout = SearchLineByLayoutY(nCaretPosY);
-		}
+		nCaretPosY = m_cursor->HintFor(ptLogic.GetY2(), nCaretPosY);
+		pLayout = SearchLineByLayoutY(nCaretPosY);
 		if( !pLayout ){
 			pptLayout->SetY( m_nLines );
 			return;
 		}
 
 		//ロジックYがでかすぎる場合は、一致するまでデクリメント (
-		while(pLayout->GetLogicLineNo() > ptLogic.GetY2()){
+		while(pLayout && pLayout->GetLogicLineNo() > ptLogic.GetY2()){
 			pLayout = pLayout->GetPrevLayout();
-			nCaretPosY--;
+			--nCaretPosY;
 		}
 
 		//ロジックYが同じでOffsetが行き過ぎている場合は戻る
-		if(pLayout->GetLogicLineNo() == ptLogic.GetY2()){
-			while( pLayout && pLayout->GetPrevLayout() && pLayout->GetPrevLayout()->GetLogicLineNo() == ptLogic.GetY2()
+		if(pLayout && pLayout->GetLogicLineNo() == ptLogic.GetY2()){
+			while( pLayout->GetPrevLayout() && pLayout->GetPrevLayout()->GetLogicLineNo() == ptLogic.GetY2()
 				&& ptLogic.x < pLayout->GetLogicOffset() ){
 				pLayout = pLayout->GetPrevLayout();
-				nCaretPosY--;
+				--nCaretPosY;
 			}
 		}
 	}
@@ -852,7 +729,7 @@ void CLayoutMgr::LogicToLayout(
 			const CLayout* pLayoutNext = pLayout->GetNextLayout();
 			if( pLayoutNext && ptLogic.GetY2() ==pLayoutNext->GetLogicLineNo()
 					&& pLayoutNext->GetLogicOffset() <= ptLogic.x ){
-				nCaretPosY++;
+				++nCaretPosY;
 				pLayout = pLayout->GetNextLayout();
 				continue;
 			}
@@ -876,7 +753,7 @@ void CLayoutMgr::LogicToLayout(
 
 				//文字レイアウト幅 -> nCharKetas
 				CLayoutInt nCharKetas;
-				if( pData[i] ==	WCODE::TAB || ( pData[i] == L',' && m_tsvInfo.m_nTsvMode == TSV_MODE_CSV) ){
+				if( pData[i] ==	WCODE::TAB || ( pData[i] == L',' && m_tsvInfo.Mode() == TSV_MODE_CSV) ){
 					nCharKetas = GetActualTsvSpace( nCaretPosX, pData[i] );
 				}
 				else{
@@ -916,7 +793,7 @@ void CLayoutMgr::LogicToLayout(
 		}
 
 		//	次の行へ進む
-		nCaretPosY++;
+		++nCaretPosY;
 		pLayout = pLayout->GetNextLayout();
 	}
 
@@ -941,8 +818,7 @@ void CLayoutMgr::LayoutToLogicEx(
 ) const
 {
 	pptLogic->Set(CLogicInt(0), CLogicInt(0));
-	pptLogic->ext = 0;
-	pptLogic->haba = m_nCharLayoutXPerKeta;
+	pptLogic->ClearPixelOffset();
 	if( ptLayout.GetY2() > m_nLines ){
 		//2007.10.11 kobake Y値が間違っていたので修正
 		//pptLogic->Set(0, m_nLines);
@@ -968,7 +844,7 @@ void CLayoutMgr::LayoutToLogicEx(
 			}
 			else{
 				pData = GetLineStr( ptLayout.GetY2() - CLayoutInt(1), &nDataLen );
-				if( WCODE::IsLineDelimiter(pData[nDataLen - 1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+				if (nDataLen > 0 && WCODE::IsLineDelimiter(pData[nDataLen - 1], m_enableExtendedEol)) {
 					pptLogic->Set(CLogicInt(0), m_pcDocLineMgr->GetLineCount());
 					return;
 				}
@@ -1008,7 +884,7 @@ checkloop:;
 		
 		//文字レイアウト幅 -> nCharKetas
 		CLayoutInt	nCharKetas;
-		if( pData[i] == WCODE::TAB || (pData[i] == L',' && m_tsvInfo.m_nTsvMode == TSV_MODE_CSV ) ){
+		if( pData[i] == WCODE::TAB || (pData[i] == L',' && m_tsvInfo.Mode() == TSV_MODE_CSV ) ){
 			nCharKetas = GetActualTsvSpace( nX, pData[i] );
 		}
 		else{
@@ -1029,7 +905,7 @@ checkloop:;
 	}
 	i += pcLayout->GetLogicOffset();
 	pptLogic->x = i;
-	pptLogic->ext = ptLayout.GetX2() - nX;
+	pptLogic->SetPixelOffset(ptLayout.GetX2() - nX, m_nCharLayoutXPerKeta);
 	return;
 }
 
@@ -1048,8 +924,6 @@ void CLayoutMgr::LayoutToLogic( const CLayoutPoint& ptLayout, CLogicPoint* pptLo
 void CLayoutMgr::DUMP()
 {
 #ifdef _DEBUG
-	const wchar_t* pData;
-	CLogicInt nDataLen;
 	MYTRACE( L"------------------------\n" );
 	MYTRACE( L"m_nLines=%d\n", m_nLines );
 	MYTRACE( L"m_pLayoutTop=%08lxh\n", m_pLayoutTop );
@@ -1072,7 +946,8 @@ void CLayoutMgr::DUMP()
 		MYTRACE( L"\tm_enumEOLType =%ls\n",	pLayout->GetLayoutEol().GetName() );
 		MYTRACE( L"\tm_nEOLLen =%d\n",		pLayout->GetLayoutEol().GetLen() );
 		MYTRACE( L"\tm_nTypePrev=%d\n",		pLayout->GetColorTypePrev() );
-		pData = CDocReader(*m_pcDocLineMgr).GetLineStr( pLayout->GetLogicLineNo(), &nDataLen );
+		CLogicInt nDataLen;
+		const auto* pData = CDocReader(*m_pcDocLineMgr).GetLineStr( pLayout->GetLogicLineNo(), &nDataLen );
 		MYTRACE( L"\t[%ls]\n", pData );
 		pLayout = pLayoutNext;
 	}

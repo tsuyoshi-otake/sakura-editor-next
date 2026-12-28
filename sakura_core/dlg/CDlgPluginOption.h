@@ -17,6 +17,7 @@
 #include "dlg/CDialog.h"
 #include "plugin/CPluginManager.h"
 
+class CDataProfile;
 class CPropPlugin;
 
 /*!	@brief 「プラグイン設定」ダイアログ
@@ -25,39 +26,27 @@ class CPropPlugin;
 	使用されるダイアログボックス
 */
 
-// 編集最大長
-#define MAX_LENGTH_VALUE	1024
-
-// 型 
-static const std::wstring	OPTION_TYPE_BOOL = std::wstring( L"bool" );
-static const std::wstring	OPTION_TYPE_INT  = std::wstring( L"int" );
-static const std::wstring	OPTION_TYPE_SEL  = std::wstring( L"sel" );
-static const std::wstring	OPTION_TYPE_DIR  = std::wstring( L"dir" );
-
 class CDlgPluginOption final : public CDialog
 {
 public:
-	/*
-	||  Constructors
-	*/
-	CDlgPluginOption();
-	~CDlgPluginOption();
+	//! The property page outlives the modal dialog. The plugin itself may be
+	//! unloaded while processing window messages, so option definitions are copied.
+	explicit CDlgPluginOption(CPropPlugin& owner) noexcept : m_owner(owner) {}
+	bool EditPluginOptions(HINSTANCE instance, cxx::WindowMessage::Handle parent, int pluginId);
 
-	/*
-	||  Attributes & Operations
-	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, CPropPlugin* cPropPlugin, int ID );	/* モーダルダイアログの表示 */
-
-protected:
-	/*
-	||  実装ヘルパ関数
-	*/
-	BOOL	OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam ) override;
+private:
+	using CDialog::DoModal;
+	bool CanSave() const;
+	bool WriteOptionsIfCurrent(CDataProfile& profile) const;
+	bool HasRow(int row) const noexcept;
+	void ShowEditor(int id, bool show);
+	[[nodiscard]] int EditorFor(int row) const;
+	BOOL	OnInitDialog() override;
 	BOOL	OnBnClicked(int wID) override;
 	BOOL	OnNotify(NMHDR* pNMHDR) override;
-	BOOL	OnCbnSelChange( HWND hwndCtl, int wID ) override;
-	BOOL	OnEnChange( HWND hwndCtl, int wID ) override;
-	BOOL	OnActivate( WPARAM wParam, LPARAM lParam ) override;
+	BOOL	OnCbnSelChange(ControlSource control) override;
+	BOOL	OnEnChange(ControlSource control) override;
+	BOOL	OnActivate(bool active) override;
 	LPVOID	GetHelpIdTable( void ) override;
 
 	void	SetData( void ) override;	/* ダイアログデータの設定 */
@@ -68,14 +57,16 @@ protected:
 	void	SetToEdit(int iLine);
 	void	SetFromEdit(int iLine);
 	void	SelectEdit(int IDCenable);							// 編集領域の切り替え
-	void	SepSelect(std::wstring sTrg, std::wstring* spView, std::wstring* spValue);	// 選択用文字列分解
+	static void SepSelect(const std::wstring& sTrg, std::wstring* spView, std::wstring* spValue);	// 選択用文字列分解
 	void	SelectDirectory( int iLine );				// ディレクトリを選択する
 
-private:
-	CPlugin*		m_cPlugin;
-	CPropPlugin*	m_cPropPlugin;
-	int 			m_ID;			// プラグイン番号（エディタがふる番号）
-	int				m_Line;			// 現在編集中のオプション行番号
-	std::wstring	m_sReadMeName;	// ReadMe ファイル名
+	CPropPlugin& m_owner;
+	std::vector<CPluginOption> m_options;
+	std::wstring m_pluginName;
+	std::wstring m_pluginKey;
+	std::wstring m_optionPath;
+	std::wstring m_sReadMeName;
+	int m_pluginId = -1;
+	int m_Line = -1;
 };
 #endif /* SAKURA_CDLGPLUGINOPTION_AF75E03E_99DB_4AEF_93AF_BFF669310DE6_H_ */

@@ -13,13 +13,14 @@
 #include "io/CFile.h"
 #include "util/file.h"
 #include "charset/charset.h"
+#include <utility>
 
 class CEditDoc;
 
 //####本来はここにあるべきでは無い
 struct SFileInfo{
 	friend class CDocFile;
-protected:
+private:
 	ECodeType	eCharCode;
 	bool		bBomExist;
 	ECodeType	eCharCodeLoad;
@@ -28,14 +29,12 @@ protected:
 
 public:
 	SFileInfo()
+		: eCharCode(CODE_DEFAULT), bBomExist(false), eCharCodeLoad(CODE_DEFAULT), bBomExistLoad(false)
 	{
-		eCharCode = eCharCodeLoad = CODE_DEFAULT;
-		bBomExist = bBomExistLoad = false;
 		cFileTime.ClearFILETIME();
 	}
 	void	SetCodeSet(ECodeType eSet, bool bBom)	{ eCharCode = eCharCodeLoad = eSet; bBomExist = bBomExistLoad = bBom; }	//!< 文字コードセットを設定
-	void	SetBomExist(bool bBom)					{ bBomExist = bBomExistLoad = bBom; }	//!< BOM付加を設定
-	void	SetFileTime( FILETIME& Time )			{ cFileTime.SetFILETIME( Time ); }
+	void	SetFileTime( const FILETIME& Time )			{ cFileTime.SetFILETIME( Time ); }
 	bool Matches(const SFileInfo& other) const noexcept
 	{
 		return eCharCode == other.eCharCode && bBomExist == other.bBomExist &&
@@ -46,7 +45,7 @@ public:
 
 class CDocFile : public CFile{
 public:
-	CDocFile(CEditDoc* pcDoc) : m_pcDocRef(pcDoc) {}
+	explicit CDocFile(CEditDoc* pcDoc) : m_pcDocRef(pcDoc) {}
 	ECodeType GetLoadedCodeSet() const noexcept { return m_sFileInfo.eCharCodeLoad; }
 
 	void			SetCodeSet(ECodeType eCodeSet , bool bBomExist)	{ m_sFileInfo.SetCodeSet(eCodeSet, bBomExist); }	//!< 文字コードセットを設定
@@ -57,17 +56,23 @@ public:
 	bool			IsBomExist() const			{ return m_sFileInfo.bBomExist; }		//!< 保存時にBOMを付加するかどうかを取得
 	bool			IsChgCodeSet() const;		//!< 文字コードセットが変更されたか？
 
-	CFileTime&		GetFileTime()				{ return m_sFileInfo.cFileTime; }
+	[[nodiscard]] const CFileTime& GetFileTime() const noexcept { return m_sFileInfo.cFileTime; }
+	void RefreshFileTime() { GetLastWriteTimestamp(GetFilePath(), &m_sFileInfo.cFileTime); }
+	// Detection while opening a file establishes the baseline as well as the
+	// current BOM. Changing the save encoding must keep that baseline intact.
+	void SetLoadedBom(bool bom) noexcept { m_sFileInfo.bBomExist = m_sFileInfo.bBomExistLoad = bom; }
+	[[nodiscard]] SFileInfo CaptureFileInfo() const noexcept { return m_sFileInfo; }
+	void SwapRevertFileInfo(SFileInfo& staged) noexcept { std::swap(m_sFileInfo, staged); }
 	void			ClearFileTime()				{ m_sFileInfo.cFileTime.ClearFILETIME(); }
 	bool			IsFileTimeZero() const		{ return m_sFileInfo.cFileTime.IsZero(); }	// 新規ファイル？
 	const SYSTEMTIME	GetFileSysTime() const	{ return m_sFileInfo.cFileTime.GetSYSTEMTIME(); }
-	void			SetFileTime( FILETIME& Time )	{ m_sFileInfo.cFileTime.SetFILETIME( Time ); }
+	void			SetFileTime( const FILETIME& Time )	{ m_sFileInfo.cFileTime.SetFILETIME( Time ); }
 
 	const WCHAR*	GetFileName() const{ return GetFileTitlePointer(GetFilePath()); }	//!< ファイル名(パスなし)を取得
 	const WCHAR*	GetSaveFilePath(void) const;
 	void			SetSaveFilePath(LPCWSTR pszPath){ m_szSaveFilePath.Assign(pszPath); }
-public: //####
-	CEditDoc*	m_pcDocRef;
+private:
+	CEditDoc* const m_pcDocRef;
 	SFileInfo	m_sFileInfo;
 	CFilePath	m_szSaveFilePath;	/* 保存時のファイルのパス（マクロ用） */	// 2006.09.04 ryoji
 };

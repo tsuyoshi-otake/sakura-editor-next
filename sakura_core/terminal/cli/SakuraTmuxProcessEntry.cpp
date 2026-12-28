@@ -24,7 +24,7 @@ public:
 	[[nodiscard]] platform::harnessbridge::HarnessBridgeClientConnectResult Connect(
 		const SakuraTmuxEnvironment& environment) override
 	{
-		return m_session.Connect(environment.endpoint, environment.target, environment.capability);
+		return m_session.Connect(environment.Endpoint(), environment.Target(), environment.Capability());
 	}
 
 	[[nodiscard]] platform::harnessbridge::HarnessBridgeClientOperationResult ExecuteTmux(
@@ -68,12 +68,6 @@ private:
 		return true;
 	}
 };
-
-[[nodiscard]] bool IsVersionInvocation(const int argc, wchar_t* const* argv) noexcept
-{
-	return argc == 2 && argv != nullptr && argv[1] != nullptr
-		&& argv[1][0] == L'-' && argv[1][1] == L'V' && argv[1][2] == L'\0';
-}
 
 [[nodiscard]] bool StartsWithVersionOption(const int argc, wchar_t* const* argv) noexcept
 {
@@ -119,19 +113,16 @@ std::optional<SakuraTmuxEnvironment> ReadSakuraTmuxEnvironment() noexcept
 int SakuraTmuxCliMain(const int argc, wchar_t* const* argv) noexcept
 {
 	CProductionTmuxBridgeClient bridge;
-	SakuraTmuxEnvironment environment;
-	if (!StartsWithVersionOption(argc, argv) && !IsNoArgumentInvocation(argc)) {
-		const auto parsed = ReadSakuraTmuxEnvironment();
-		if (!parsed) {
-			SakuraCliProcessResult result{ 1, {}, "sakura-tmux: invalid-environment\n" };
-			CWindowsCliOutput output;
-			return WriteSakuraCliResult(result, output) ? result.exitCode : 1;
-		}
-		environment = *parsed;
+	const auto environment = !StartsWithVersionOption(argc, argv) && !IsNoArgumentInvocation(argc)
+		? ReadSakuraTmuxEnvironment() : std::optional<SakuraTmuxEnvironment>{ std::in_place };
+	if (!environment) {
+		const SakuraCliProcessResult result{ 1, {}, "sakura-tmux: invalid-environment\n" };
+		CWindowsCliOutput output;
+		return WriteSakuraCliResult(result, output) ? result.ExitCode() : 1;
 	}
-	const auto result = RunSakuraTmuxCli(argc, argv, environment, bridge);
+	const auto result = RunSakuraTmuxCli(argc, argv, *environment, bridge);
 	CWindowsCliOutput output;
-	return WriteSakuraCliResult(result, output) ? result.exitCode : 1;
+	return WriteSakuraCliResult(result, output) ? result.ExitCode() : 1;
 }
 
 } // namespace terminal::cli

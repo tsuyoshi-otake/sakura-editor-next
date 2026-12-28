@@ -8,7 +8,6 @@
 #include <sakura/harnessbridge/HarnessBridgeTransport.h>
 
 #include <memory>
-#include <mutex>
 #include <string>
 
 namespace platform::harnessbridge {
@@ -39,19 +38,18 @@ public:
 	CHarnessBridgeServiceHost& operator=(const CHarnessBridgeServiceHost&) = delete;
 
 	[[nodiscard]] EHarnessBridgeHostStartResult Start(
-		HarnessEditorEndpointDescriptor descriptor, std::wstring& diagnostic);
+		const HarnessEditorEndpointDescriptor& descriptor, std::wstring& diagnostic);
+	//! A session callback requests cancellation and returns to its worker.
+	//! The external host owner calls Stop to join before restart or destruction.
 	void Stop() noexcept;
 	[[nodiscard]] EHarnessBridgeHostState State() const noexcept;
 	[[nodiscard]] CHarnessBridgeBroker& Broker() noexcept { return *m_broker; }
 	[[nodiscard]] const CHarnessBridgeBroker& Broker() const noexcept { return *m_broker; }
 
 private:
-	mutable std::mutex m_mutex;
-	std::unique_ptr<CHarnessBridgeBroker> m_broker;
-	std::shared_ptr<IHarnessBridgeSessionFactory> m_factory;
-	std::unique_ptr<CHarnessBridgeNamedPipeServer> m_pipe;
-	CHarnessBridgeEndpointPublisher m_endpoint;
-	EHarnessBridgeHostState m_state = EHarnessBridgeHostState::Stopped;
+	class Session;
+	const std::unique_ptr<CHarnessBridgeBroker> m_broker;
+	const std::unique_ptr<Session> m_session;
 };
 
 } // namespace platform::harnessbridge

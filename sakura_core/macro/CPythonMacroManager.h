@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "cxx/ResourceHolder.hpp"
 #include "macro/CMacroManagerBase.h"
 
@@ -17,10 +19,10 @@ private:
 	using DllHolder = cxx::ResourceHolder<&::FreeLibrary>;
 
 public:
-	static CMacroManagerBase* Creator(const WCHAR* FileExt);
+	static std::unique_ptr<CMacroManagerBase> Creator(const WCHAR* FileExt);
 	static void declare();
 
-	static inline DllHolder s_hModule = nullptr;
+	static inline DllHolder s_hModule{ nullptr };
 
 	CPythonMacroManager();
 	~CPythonMacroManager() override = default;

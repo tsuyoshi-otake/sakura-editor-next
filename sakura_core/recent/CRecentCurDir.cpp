@@ -16,10 +16,11 @@
 
 CRecentCurDir::CRecentCurDir()
 {
+	auto& history = GetShareData()->History();
 	Create(
-		GetShareData()->m_sHistory.m_aCurDirs.dataPtr(),
-		GetShareData()->m_sHistory.m_aCurDirs.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sHistory.m_aCurDirs._GetSizeRef(),
+		history.m_aCurDirs.dataPtr(),
+		history.m_aCurDirs.dataPtr()->GetBufferCount(),
+		&history.m_aCurDirs._GetSizeRef(),
 		nullptr,
 		MAX_CMDARR,
 		nullptr
@@ -62,7 +63,7 @@ int CRecentCurDir::CompareItem( const CCurDirString* p1, LPCWSTR p2 ) const
 
 void CRecentCurDir::CopyItem( CCurDirString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentCurDir::ValidateReceiveType( LPCWSTR p ) const

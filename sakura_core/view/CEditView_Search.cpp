@@ -7,9 +7,10 @@
 */
 
 #include "StdAfx.h"
+#include "env/CDicMgr.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include <limits.h>
 #include "CEditView.h"
-#include "view/MiniMapOverview.h"
 #include "window/CEditWnd.h"
 #include "parse/CWordParse.h"
 #include "util/string_ex2.h"
@@ -30,7 +31,7 @@ BOOL CEditView::KeyWordHelpSearchDict( LID_SKH nID, POINT* po, RECT* rc )
 	CNativeW	cmemCurText;
 
 	/* キーワードヘルプを使用するか？ */
-	if( !m_pTypeData->m_bUseKeyWordHelp )	/* キーワードヘルプ機能を使用する */	// 2006.04.10 fon
+	if( !m_pTypeData->Help().UsesKeywordHelp() )	/* キーワードヘルプ機能を使用する */	// 2006.04.10 fon
 		goto end_of_search;
 	/* フォーカスがあるか？ */
 	if( !GetCaret().ExistCaretFocus() ) 
@@ -61,7 +62,7 @@ BOOL CEditView::KeyWordHelpSearchDict( LID_SKH nID, POINT* po, RECT* rc )
 	if( GetSelectedDataOne( cmemCurText, STRNCMP_MAX + 1 ) ){
 	}
 	/* キャレット位置の単語を取得する処理 */	// 2006.03.24 fon
-	else if(GetDllShareData().m_Common.m_sSearch.m_bUseCaretKeyWord){
+	else if(legacy::shareddata::OpenSharedDataCapabilities(*Frame().GetShareData()).SearchSettings().Snapshot().UsesCaretKeyword()){
 		if(!GetParser().GetCurrentWord(&cmemCurText))
 			goto end_of_search;
 	}
@@ -69,7 +70,7 @@ BOOL CEditView::KeyWordHelpSearchDict( LID_SKH nID, POINT* po, RECT* rc )
 		goto end_of_search;
 
 	if( CNativeW::IsEqual( cmemCurText, m_cTipWnd.m_cKey ) &&	/* 既に検索済みか */
-		(!m_cTipWnd.m_KeyWasHit) )								/* 該当するキーがなかった */
+		(!m_cTipWnd.HasDictionaryHit()) )								/* 該当するキーがなかった */
 		goto end_of_search;
 	m_cTipWnd.m_cKey = cmemCurText;
 
@@ -91,37 +92,28 @@ BOOL CEditView::KeyWordHelpSearchDict( LID_SKH nID, POINT* po, RECT* rc )
 */
 BOOL CEditView::KeySearchCore( const CNativeW* pcmemCurText )
 {
-	CNativeW*	pcmemRefKey;
 	int			nCmpLen = STRNCMP_MAX; // 2006.04.10 fon
-	int			nLine; // 2006.04.10 fon
 
 	m_cTipWnd.m_cInfo.SetString( L"" );	/* tooltipバッファ初期化 */
 	/* 1行目にキーワード表示の場合 */
-	if(m_pTypeData->m_bUseKeyHelpKeyDisp){	/* キーワードも表示する */	// 2006.04.10 fon
+	if(m_pTypeData->Help().ShowsKeyword()){	/* キーワードも表示する */	// 2006.04.10 fon
 		m_cTipWnd.m_cInfo.AppendString( L"[ " );
 		m_cTipWnd.m_cInfo.AppendString( pcmemCurText->GetStringPtr() );
 		m_cTipWnd.m_cInfo.AppendString( L" ]" );
 	}
 	/* 途中まで一致を使う場合 */
-	if(m_pTypeData->m_bUseKeyHelpPrefix)
+	if(m_pTypeData->Help().PrefixMatch())
 		nCmpLen = (int)wcslen( pcmemCurText->GetStringPtr() );	// 2006.04.10 fon
-	m_cTipWnd.m_KeyWasHit = FALSE;
-	for(int i =0 ; i < m_pTypeData->m_nKeyHelpNum; i++){	//最大数：MAX_KEYHELP_FILE
-		if( m_pTypeData->m_KeyHelpArr[i].m_bUse ){
-			// 2006.04.10 fon (nCmpLen,pcmemRefKey,nSearchLine)引数を追加
-			CNativeW*	pcmemRefText;
-			int nSearchResult=m_cDicMgr.CDicMgr::Search(
-				pcmemCurText->GetStringPtr(),
-				nCmpLen,
-				&pcmemRefKey,
-				&pcmemRefText,
-				m_pTypeData->m_KeyHelpArr[i].m_szPath,
-				&nLine
-			);
-			/* 該当するキーがある */
-			if( nSearchResult ){
+	m_cTipWnd.ClearSearch();
+	for(int i =0 ; i < m_pTypeData->Help().DictionaryCount(); i++){	//最大数：MAX_KEYHELP_FILE
+		if( m_pTypeData->Help().Dictionaries()[i].Enabled() ){
+			CNativeW matchedKey;
+			CNativeW meaning;
+			int nLine = 0;
+			if (CDicMgr::Search(pcmemCurText->GetStringPtr(), nCmpLen, matchedKey, meaning,
+				m_pTypeData->Help().Dictionaries()[i].Path(), nLine)) {
 				/* 有効になっている辞書を全部なめて、ヒットの都度説明の継ぎ増し */
-				if(m_pTypeData->m_bUseKeyHelpAllSearch){	/* ヒットした次の辞書も検索 */	// 2006.04.10 fon
+				if(m_pTypeData->Help().SearchAll()){	/* ヒットした次の辞書も検索 */	// 2006.04.10 fon
 					/* バッファに前のデータが詰まっていたらseparator挿入 */
 					if(m_cTipWnd.m_cInfo.GetStringLength() != 0)
 						m_cTipWnd.m_cInfo.AppendString( LS(STR_ERR_DLGEDITVW5) );
@@ -131,26 +123,22 @@ BOOL CEditView::KeySearchCore( const CNativeW* pcmemCurText )
 					{
 						WCHAR szFile[MAX_PATH];
 						// 2013.05.08 表示するのはファイル名(拡張子なし)のみにする
-						_wsplitpath_s( m_pTypeData->m_KeyHelpArr[i].m_szPath, nullptr, 0, nullptr, 0, szFile, std::size(szFile), nullptr, 0 );
+						_wsplitpath_s( m_pTypeData->Help().Dictionaries()[i].Path(), nullptr, 0, nullptr, 0, szFile, std::size(szFile), nullptr, 0 );
 						m_cTipWnd.m_cInfo.AppendString( szFile );
 					}
 					m_cTipWnd.m_cInfo.AppendString( L"\n" );
 					/* 前方一致でヒットした単語を挿入 */
-					if(m_pTypeData->m_bUseKeyHelpPrefix){	/* 選択範囲で前方一致検索 */
-						m_cTipWnd.m_cInfo.AppendString( pcmemRefKey->GetStringPtr() );
+					if(m_pTypeData->Help().PrefixMatch()){	/* 選択範囲で前方一致検索 */
+						m_cTipWnd.m_cInfo.AppendString( matchedKey.GetStringPtr() );
 						m_cTipWnd.m_cInfo.AppendString( L" >>\n" );
 					}
 
 					/* 調査した「意味」を挿入 */
-					m_cTipWnd.m_cInfo.AppendString( UnEscapeInfoText( *pcmemRefText ) );
+					m_cTipWnd.m_cInfo.AppendString( UnEscapeInfoText( meaning ) );
 
-					delete pcmemRefText;
-					delete pcmemRefKey;	// 2006.07.02 genta
 					/* タグジャンプ用の情報を残す */
-					if(!m_cTipWnd.m_KeyWasHit){
-						m_cTipWnd.m_nSearchDict=i;	/* 辞書を開くとき最初にヒットした辞書を開く */
-						m_cTipWnd.m_nSearchLine=nLine;
-						m_cTipWnd.m_KeyWasHit = TRUE;
+					if(!m_cTipWnd.HasDictionaryHit()){
+						m_cTipWnd.RememberDictionaryHit(i, nLine);	/* 辞書を開くとき最初にヒットした辞書を開く */
 					}
 				}
 				else{	/* 最初のヒット項目のみ返す場合 */
@@ -159,130 +147,33 @@ BOOL CEditView::KeySearchCore( const CNativeW* pcmemCurText )
 						m_cTipWnd.m_cInfo.AppendString( L"\n--------------------\n" );
 					
 					/* 前方一致でヒットした単語を挿入 */
-					if(m_pTypeData->m_bUseKeyHelpPrefix){	/* 選択範囲で前方一致検索 */
-						m_cTipWnd.m_cInfo.AppendString( pcmemRefKey->GetStringPtr() );
+					if(m_pTypeData->Help().PrefixMatch()){	/* 選択範囲で前方一致検索 */
+						m_cTipWnd.m_cInfo.AppendString( matchedKey.GetStringPtr() );
 						m_cTipWnd.m_cInfo.AppendString( L" >>\n" );
 					}
 					
 					/* 調査した「意味」を挿入 */
-					m_cTipWnd.m_cInfo.AppendString( UnEscapeInfoText( *pcmemRefText ) );
+					m_cTipWnd.m_cInfo.AppendString( UnEscapeInfoText( meaning ) );
 
-					delete pcmemRefText;
-					delete pcmemRefKey;	// 2006.07.02 genta
 					/* タグジャンプ用の情報を残す */
-					m_cTipWnd.m_nSearchDict=i;
-					m_cTipWnd.m_nSearchLine=nLine;
-					m_cTipWnd.m_KeyWasHit = TRUE;
+					m_cTipWnd.RememberDictionaryHit(i, nLine);
 					return TRUE;
 				}
 			}
 		}
 	}
-	if( m_cTipWnd.m_KeyWasHit != FALSE ){
+	if( m_cTipWnd.HasDictionaryHit() ){
 			return TRUE;
 	}
 	/* 該当するキーがなかった場合 */
 	return FALSE;
 }
 
-bool CEditView::MiniMapCursorLineTip( POINT* po, RECT* rc, bool* pbHide )
-{
-	*pbHide = true;
-	if( !m_bMiniMap ){
-		return false;
-	}
-	// ウィンドウ内にマウスカーソルがあるか？
-	GetCursorPos( po );
-	GetWindowRect( GetHwnd(), rc );
-	if( !PtInRect( rc, *po ) ){
-		return false;
-	}
-	if(!( m_bInMenuLoop == FALSE	&&			/* １．メニュー モーダル ループに入っていない */
-		300 < ::GetTickCount() - m_dwTipTimer	/* ２．一定時間以上、マウスが固定されている */
-	) ){
-		return false;
-	}
-	if( WindowFromPoint( *po ) != GetHwnd() ){
-		return false;
-	}
-
-	CMyPoint ptClient(*po);
-	ScreenToClient( GetHwnd(), &ptClient );
-	CLayoutPoint ptNew;
-	const auto lineCount = static_cast<std::int64_t>(GetDocument()->m_cLayoutMgr.GetLineCount());
-	ptNew.x = 0;
-	const auto mappedLine = minimap::PixelToLine(ptClient.y, lineCount, rc->bottom - rc->top);
-	ptNew.y = CLayoutYInt(static_cast<int>(std::min<std::int64_t>(mappedLine, INT_MAX)));
-	// 同じ行ならなにもしない
-	if( 0 == m_dwTipTimer && m_cTipWnd.m_nSearchLine == (Int)ptNew.y ){
-		*pbHide = false; // 表示継続
-		return false;
-	}
-	CNativeW cmemCurText;
-	CLayoutYInt nTipBeginLine = ptNew.y;
-	CLayoutYInt nTipEndLine = ptNew.y + CLayoutYInt(4);
-	for( CLayoutYInt nCurLine = nTipBeginLine; nCurLine < nTipEndLine; nCurLine++ ){
-		const CLayout* pcLayout = nullptr;
-		if( 0 <= nCurLine ){
-			pcLayout = GetDocument()->m_cLayoutMgr.SearchLineByLayoutY( nCurLine );
-		}
-		if( pcLayout ){
-			CNativeW cmemCurLine;
-			{
-				CLogicInt nLineLen = pcLayout->GetLengthWithoutEOL();
-				const wchar_t* pszData = pcLayout->GetPtr();
-				int nLimitLength = 80;
-				int pre = 0;
-				int i = 0;
-				int k = 0;
-				int charSize = CNativeW::GetSizeOfChar( pszData, nLineLen, i );
-				int charWidth = t_max(1, (int)(Int)CNativeW::GetKetaOfChar( pszData, nLineLen, i ));
-				int charType = 0;
-				// 連続する"\t" " " を " "1つにする
-				// 左からnLimitLengthまでの幅を切り取り
-				while( i + charSize <= (Int)nLineLen && k + charWidth <= nLimitLength ){
-					if( pszData[i] == L'\t' || pszData[i] == L' ' ){
-						if( charType == 0 ){
-							cmemCurLine.AppendString( pszData + pre , i - pre );
-							cmemCurLine.AppendString( L" " );
-							charType = 1;
-						}
-						pre = i + charSize;
-						k++;
-					}else{
-						k += charWidth;
-						charType = 0;
-					}
-					i += charSize;
-					charSize = CNativeW::GetSizeOfChar( pszData, nLineLen, i );
-					charWidth = t_max(1, (int)(Int)CNativeW::GetKetaOfChar( pszData, nLineLen, i ));
-				}
-				cmemCurLine.AppendString( pszData + pre , i - pre );
-			}
-			if( nTipBeginLine != nCurLine ){
-				cmemCurText.AppendString( L"\n" );
-			}
-			cmemCurLine.Replace( L"\\", L"\\\\" );
-			cmemCurText.AppendNativeData( cmemCurLine );
-		}
-	}
-	if( cmemCurText.GetStringLength() <= 0 ){
-		return false;
-	}
-	m_cTipWnd.m_cKey = cmemCurText;
-	m_cTipWnd.m_cInfo = cmemCurText.GetStringPtr();
-	m_cTipWnd.m_nSearchLine = (Int)ptNew.y;
-	m_dwTipTimer = 0;		// 辞書Tipを表示している */
-	m_poTipCurPos = *po;	// 現在のマウスカーソル位置 */
-	return true;			// ここまで来ていればヒット・ワード
-}
-
 /* 現在カーソル位置単語または選択範囲より検索等のキーを取得 */
 void CEditView::GetCurrentTextForSearch( CNativeW& cmemCurText, bool bStripMaxPath /* = true */, bool bTrimSpaceTab /* = false */ )
 {
 	int				i;
-	CNativeW		cmemTopic = L"";
-	const wchar_t*	pLine;
+	CNativeW		cmemTopic{ L"" };
 	CLogicInt		nLineLen;
 	CLogicInt		nIdx;
 	CLayoutRange	sRange;
@@ -300,7 +191,7 @@ void CEditView::GetCurrentTextForSearch( CNativeW& cmemCurText, bool bStripMaxPa
 		}
 	}else{
 		const CLayout*	pcLayout;
-		pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( GetCaret().GetCaretLayoutPos().GetY2(), &nLineLen, &pcLayout );
+		const auto* pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( GetCaret().GetCaretLayoutPos().GetY2(), &nLineLen, &pcLayout );
 		if( nullptr != pLine ){
 			/* 指定された桁に対応する行のデータ内の位置を調べる */
 			nIdx = LineColumnToIndex( pcLayout, GetCaret().GetCaretLayoutPos().GetX2() );
@@ -333,7 +224,7 @@ void CEditView::GetCurrentTextForSearch( CNativeW& cmemCurText, bool bStripMaxPa
 		}
 	}
 
-	wchar_t *pTopic2 = cmemTopic.GetStringPtr();
+	const wchar_t* pTopic2 = cmemTopic.GetStringPtr();
 	if( bTrimSpaceTab ){
 		// 前のスペース・タブを取り除く
 		while( L'\0' != *pTopic2 && ( ' ' == *pTopic2 || '\t' == *pTopic2 ) ){
@@ -342,7 +233,7 @@ void CEditView::GetCurrentTextForSearch( CNativeW& cmemCurText, bool bStripMaxPa
 	}
 	int nTopic2Len = (int)wcslen( pTopic2 );
 	/* 検索文字列は改行まで */
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool bExtEol = legacy::shareddata::OpenSharedDataCapabilities(*Frame().GetShareData()).SearchSettings().Snapshot().EnablesExtendedEol();
 	for( i = 0; i < nTopic2Len; ++i ){
 		if( WCODE::IsLineDelimiter(pTopic2[i], bExtEol) ){
 			break;
@@ -378,7 +269,7 @@ bool CEditView::GetCurrentTextForSearchDlg( CNativeW& cmemCurText, bool bGetHist
 	}
 	else{	// テキストが選択されていない
 		bool bGet = false;
-		if( GetDllShareData().m_Common.m_sSearch.m_bCaretTextForSearch ){
+		if( ViewSettings().m_sSearch.m_bCaretTextForSearch ){
 			GetCurrentTextForSearch( cmemCurText, bStripMaxPath );	// カーソル位置単語を取得
 			if( cmemCurText.GetStringLength() == 0 && bGetHistory ){
 				bGet = true;
@@ -387,9 +278,10 @@ bool CEditView::GetCurrentTextForSearchDlg( CNativeW& cmemCurText, bool bGetHist
 			bGet = true;
 		}
 		if( bGet ){
-			if( 0 < GetDllShareData().m_sSearchKeywords.m_aSearchKeys.size()
-					&& m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence ){
-				cmemCurText.SetString( GetDllShareData().m_sSearchKeywords.m_aSearchKeys[0] );	// 履歴からとってくる
+			const auto& history = Frame().GetShareData()->SearchHistory().m_aSearchKeys;
+			if( 0 < history.size()
+					&& m_nCurSearchKeySequence < ViewSettings().m_sSearch.m_nSearchKeySequence ){
+				cmemCurText.SetString( history[0] );	// 履歴からとってくる
 				return true; // ""でもtrue
 			}else{
 				cmemCurText.SetString( m_strCurSearchKey.c_str() );
@@ -404,6 +296,25 @@ bool CEditView::GetCurrentTextForSearchDlg( CNativeW& cmemCurText, bool bGetHist
 //                        描画用判定                           //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
+bool CEditView::CompileCurrentSearchPattern()
+{
+	return CompileSearchPattern(m_strCurSearchKey);
+}
+
+bool CEditView::CompileSearchPattern(const std::wstring& key)
+{
+	// SetPattern retains the text. Both the editable search box and the
+	// temporary MIGEMO expansion can change before the next paint.
+	m_compiledSearchKey = key;
+	if (m_sSearchPattern.SetPattern(GetHwnd(), m_compiledSearchKey.c_str(),
+			m_compiledSearchKey.size(), m_sCurSearchOption, &m_CurRegexp)) {
+		return true;
+	}
+	// Do not expose a partially bound pattern after a load or syntax error.
+	m_sSearchPattern.Reset();
+	return false;
+}
+
 /* 現在位置が検索文字列に該当するか */
 //2002.02.08 hor
 //正規表現で検索したときの速度改善のため、マッチ先頭位置を引数に追加
@@ -417,20 +328,18 @@ bool CEditView::GetCurrentTextForSearchDlg( CNativeW& cmemCurText, bool bGetHist
 		(単語検索時) 指定位置が検索文字列に含まれる何番目の単語の始まりであるか。
 		(それ以外) 指定位置が検索文字列の始まりだった。
 */
-int CEditView::IsSearchString(
-	const CStringRef&	cStr,
-	/*
-	const wchar_t*	pszData,
-	CLogicInt		nDataLen,
-	*/
-	CLogicInt		nPos,
-	CLogicInt*		pnSearchStart,
-	CLogicInt*		pnSearchEnd
-) const
+int CEditView::MatchSearchHighlight(
+	const CStringRef& cStr,
+	CLogicInt nPos,
+	CLogicInt& start,
+	CLogicInt& endPos
+)
 {
-	*pnSearchStart = nPos;	// 2002.02.08 hor
+	start = nPos;	// 2002.02.08 hor
 
-	if( m_sCurSearchOption.bRegularExp ){
+	if (!m_sSearchPattern.GetKey()) return 0;
+	const auto& options = m_sSearchPattern.GetSearchOption();
+	if( options.UsesRegex() ){
 		/* 行頭ではない? */
 		/* 行頭検索チェックは、CBregexpクラス内部で実施するので不要 2003.11.01 かろと */
 
@@ -439,19 +348,17 @@ int CEditView::IsSearchString(
 		** 対策として、行頭を MacthInfoに教えないといけないので、文字列の長さ・位置情報を与える形に変更
 		** 2003.05.04 かろと
 		*/
-		if( m_CurRegexp.Match( cStr.GetPtr(), cStr.GetLength(), nPos ) ){
-			*pnSearchStart = m_CurRegexp.GetIndex();	// 2002.02.08 hor
-			*pnSearchEnd = m_CurRegexp.GetLastIndex();
-			return 1;
-		}
-		else{
-			return 0;
-		}
+		if (!m_CurRegexp.Match(cStr.GetPtr(), cStr.GetLength(), nPos)) return 0;
+		start = m_CurRegexp.GetIndex();
+		endPos = m_CurRegexp.GetLastIndex();
+		return 1;
 	}
-	else if( m_sCurSearchOption.bWordOnly ) { // 単語検索
+	else if( options.WholeWords() ) { // 単語検索
 		/* 指定位置の単語の範囲を調べる */
+		const bool extendedEol = legacy::shareddata::OpenSharedDataCapabilities(*Frame().GetShareData())
+			.SearchSettings().Snapshot().EnablesExtendedEol();
 		CLogicInt posWordHead, posWordEnd;
-		if( ! CWordParse::WhereCurrentWord_2( cStr.GetPtr(), CLogicInt(cStr.GetLength()), nPos, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, &posWordHead, &posWordEnd, nullptr, nullptr ) ) {
+		if( ! CWordParse::WhereCurrentWord_2( cStr.GetPtr(), CLogicInt(cStr.GetLength()), nPos, extendedEol, &posWordHead, &posWordEnd, nullptr, nullptr ) ) {
 			return 0; // 指定位置に単語が見つからなかった。
  		}
 		if( nPos != posWordHead ) {
@@ -461,22 +368,22 @@ int CEditView::IsSearchString(
 		const wchar_t *const pWordHead = cStr.GetPtr() + posWordHead;
 
 		// 比較関数
-		auto fcmp = m_sCurSearchOption.bLoHiCase ? wcsncmp : _wcsnicmp;
+		auto fcmp = options.MatchCase() ? wcsncmp : _wcsnicmp;
 
 		// 検索語を単語に分割しながら指定位置の単語と照合する。
 		int wordIndex = 0;
-		const wchar_t* const searchKeyEnd = m_strCurSearchKey.data() + m_strCurSearchKey.size();
-		for( const wchar_t* p = m_strCurSearchKey.data(); p < searchKeyEnd; ) {
+		const wchar_t* const searchKeyEnd = m_compiledSearchKey.data() + m_compiledSearchKey.size();
+		for( const wchar_t* p = m_compiledSearchKey.data(); p < searchKeyEnd; ) {
 			CLogicInt begin, end; // 検索語に含まれる単語?の位置。WhereCurrentWord_2()の仕様では空白文字列も単語に含まれる。
-			if( CWordParse::WhereCurrentWord_2( p, CLogicInt(searchKeyEnd - p), CLogicInt(0), GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, &begin, &end, nullptr, nullptr )
+			if( CWordParse::WhereCurrentWord_2( p, CLogicInt(searchKeyEnd - p), CLogicInt(0), extendedEol, &begin, &end, nullptr, nullptr )
 				&& begin == 0 && begin < end
 			) {
 				if( ! WCODE::IsWordDelimiter( *p ) ) {
 					++wordIndex;
 					// p...(p + end) が検索語に含まれる wordIndex番目の単語。(wordIndexの最初は 1)
 					if( wordLength == end && 0 == fcmp( p, pWordHead, wordLength ) ) {
-						*pnSearchStart = posWordHead;
-						*pnSearchEnd = posWordEnd;
+						start = posWordHead;
+						endPos = posWordEnd;
 						return wordIndex;
 					}
 				}
@@ -490,8 +397,8 @@ int CEditView::IsSearchString(
 	else {
 		const wchar_t* pHit = CSearchAgent::SearchString(cStr.GetPtr(), cStr.GetLength(), nPos, m_sSearchPattern);
 		if( pHit ){
-			*pnSearchStart = pHit - cStr.GetPtr();
-			*pnSearchEnd = *pnSearchStart + m_sSearchPattern.GetLen();
+			start = static_cast<int>(pHit - cStr.GetPtr());
+			endPos = start + m_sSearchPattern.GetLen();
 			return 1;
 		}
 		return 0; // この行はヒットしなかった

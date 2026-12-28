@@ -29,26 +29,34 @@ enum class EFramePresentationSurfaceState : std::uint8_t {
 };
 
 struct FramePresentationSurfaceSpec final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t layoutEpoch = 1;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	bool visible = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t layoutEpoch = 1;
+	const std::uint32_t width = 0;
+	const std::uint32_t height = 0;
+	const bool visible = false;
+
+	//! A hidden target can have no extent. Registration also needs a
+	//! non-empty surface, independently of the native owner's size limit.
+	[[nodiscard]] bool HasIdentity() const noexcept;
+	[[nodiscard]] bool IsValid() const noexcept;
+	//! Both submission and readback belong to a specific display and request.
+	[[nodiscard]] bool IsValidPublication(std::uint64_t displayEpoch, std::uint64_t requestId) const noexcept;
+	[[nodiscard]] bool SameGeometry(const FramePresentationSurfaceSpec& other) const noexcept;
 };
 
 struct FramePresentationSurfaceSnapshot final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t layoutEpoch = 1;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	EFramePresentationSurfaceState state = EFramePresentationSurfaceState::Closed;
-	std::uint64_t lastPresentedRequestId = 0;
-	bool visible = false;
-	bool hasLastGoodContent = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t layoutEpoch = 1;
+	const std::uint32_t width = 0;
+	const std::uint32_t height = 0;
+	const EFramePresentationSurfaceState state = EFramePresentationSurfaceState::Closed;
+	const std::uint64_t lastPresentedRequestId = 0;
+	const bool visible = false;
+	const bool hasLastGoodContent = false;
 };
 
 enum class EFramePresentationSurfaceStatus : std::uint8_t {
@@ -63,8 +71,8 @@ enum class EFramePresentationSurfaceStatus : std::uint8_t {
 };
 
 struct FramePresentationSurfaceResult final {
-	EFramePresentationSurfaceStatus status = EFramePresentationSurfaceStatus::Invalid;
-	EFramePresentationSurfaceState state = EFramePresentationSurfaceState::Closed;
+	const EFramePresentationSurfaceStatus status = EFramePresentationSurfaceStatus::Invalid;
+	const EFramePresentationSurfaceState state = EFramePresentationSurfaceState::Closed;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -134,17 +142,39 @@ public:
 	}
 
 private:
+	//! The map key owns the stable identity. Reopening a lifetime replaces
+	//! the entire entry, including the presentation fence and last-good bit.
+	class Surface final {
+		friend class FramePresentationSurfaceRegistry;
+	public:
+		explicit Surface(const FramePresentationSurfaceSpec& spec) noexcept;
+
+	private:
+		[[nodiscard]] FramePresentationSurfaceSnapshot Snapshot(FrameSurfaceId id) const noexcept;
+		[[nodiscard]] FramePresentationSurfaceResult Present(
+			std::uint64_t device, std::uint64_t layout, std::uint64_t request,
+			std::optional<bool> gdiVisibility) noexcept;
+
+		std::uint64_t surfaceLifetimeEpoch;
+		std::uint64_t deviceEpoch;
+		std::uint64_t layoutEpoch;
+		std::uint32_t width;
+		std::uint32_t height;
+		EFramePresentationSurfaceState state = EFramePresentationSurfaceState::Ready;
+		std::uint64_t lastPresentedRequestId = 0;
+		bool visible;
+		bool hasLastGoodContent = false;
+	};
+
 	[[nodiscard]] FramePresentationSurfaceResult Result(
 		EFramePresentationSurfaceStatus status,
 		EFramePresentationSurfaceState state) const noexcept;
 	[[nodiscard]] FramePresentationSurfaceResult FindCurrent(
 		FrameSurfaceId surfaceId, std::uint64_t surfaceLifetimeEpoch,
-		FramePresentationSurfaceSnapshot*& snapshot) noexcept;
-	[[nodiscard]] static bool IsValidSpec(
-		const FramePresentationSurfaceSpec& spec) noexcept;
+		Surface*& snapshot) noexcept;
 
 	std::size_t m_maximumSurfaceCount = 1;
-	std::unordered_map<FrameSurfaceId, FramePresentationSurfaceSnapshot> m_surfaces;
+	std::unordered_map<FrameSurfaceId, Surface> m_surfaces;
 };
 
 } // namespace workbench::rendering

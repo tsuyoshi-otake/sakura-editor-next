@@ -6,6 +6,8 @@
 */
 #pragma once
 
+#include <memory>
+
 #include "workbench/output/IOutputService.h"
 
 namespace workbench::output {
@@ -39,8 +41,7 @@ public:
 
 	[[nodiscard]] OutputProviderHealthSnapshot Health() const noexcept override;
 	[[nodiscard]] OutputServiceSnapshot Snapshot() const override;
-	[[nodiscard]] std::optional<OutputServiceSubscriptionId> Subscribe(OutputServiceListener listener) override;
-	void Unsubscribe(OutputServiceSubscriptionId subscriptionId) noexcept override;
+	[[nodiscard]] OutputSubscription Observe(OutputServiceListener listener) override;
 
 	//! Atomically captures a service snapshot, current feed cursor, and a future-only feed subscription.
 	//! A returned Live subscription starts after the returned cursor. A Gap event is terminal and requires
@@ -52,7 +53,7 @@ public:
 
 private:
 	struct Impl;
-	Impl* m_impl;
+	std::unique_ptr<Impl> m_impl;
 };
 
 } // namespace workbench::output

@@ -57,7 +57,7 @@ const std::wstring&	SEolDefinition::GetVal() const noexcept
 std::string SEolDefinition::GetVal(ECodeType eCodeType) const
 {
 	auto result = CCodeFactory::ConvertToCode(eCodeType, m_Data);
-	return std::move(result.destination);
+	return std::move(result).TakeDestination();
 }
 
 bool SEolDefinition::StartsWith(LPCWSTR pData, size_t nLen) const noexcept
@@ -99,50 +99,34 @@ const SEolDefinition& CEol::GetData() const noexcept
 	return *std::ranges::find_if(g_EolDefinitions, [this] (const SEolDefinition& eolDef) { return m_eEolType == eolDef.m_eEolType; });
 }
 
+namespace {
+template<class Character, class... Encoding>
+EEolType DetectEolPrefix(const Character* data, size_t length, Encoding... encoding)
+{
+	// Keep definition order so CRLF wins over CR.
+	const auto match = std::ranges::find_if(g_EolDefinitions, [=](const SEolDefinition& candidate) {
+		return candidate.StartsWith(data, length, encoding...);
+	});
+	return match == g_EolDefinitions.end() ? EEolType::none : match->m_eEolType;
+}
+} // namespace
+
 void CEol::SetTypeByString( const wchar_t* pszData, size_t nDataLen )
 {
-	auto eEolType = EEolType::none;
-	for (const auto& eolDef : g_EolDefinitions) {
-		if (eolDef.StartsWith(pszData, nDataLen)) {
-			eEolType = eolDef.m_eEolType;
-			break;
-		}
-	}
-	SetType(eEolType);
+	SetType(DetectEolPrefix(pszData, nDataLen));
 }
 
 void CEol::SetTypeByString( const char* pszData, size_t nDataLen)
 {
-	auto eEolType = EEolType::none;
-	for (const auto& eolDef : g_EolDefinitions) {
-		if (eolDef.StartsWith(pszData, nDataLen, CODE_SJIS)) {
-			eEolType = eolDef.m_eEolType;
-			break;
-		}
-	}
-	SetType(eEolType);
+	SetType(DetectEolPrefix(pszData, nDataLen, CODE_SJIS));
 }
 
 void CEol::SetTypeByStringForFile_uni( const char* pszData, size_t nDataLen )
 {
-	auto eEolType = EEolType::none;
-	for (const auto& eolDef : g_EolDefinitions) {
-		if (eolDef.StartsWith(pszData, nDataLen, CODE_UTF16LE)) {
-			eEolType = eolDef.m_eEolType;
-			break;
-		}
-	}
-	SetType(eEolType);
+	SetType(DetectEolPrefix(pszData, nDataLen, CODE_UTF16LE));
 }
 
 void CEol::SetTypeByStringForFile_unibe( const char* pszData, size_t nDataLen )
 {
-	auto eEolType = EEolType::none;
-	for (const auto& eolDef : g_EolDefinitions) {
-		if (eolDef.StartsWith(pszData, nDataLen, CODE_UTF16BE)) {
-			eEolType = eolDef.m_eEolType;
-			break;
-		}
-	}
-	SetType(eEolType);
+	SetType(DetectEolPrefix(pszData, nDataLen, CODE_UTF16BE));
 }

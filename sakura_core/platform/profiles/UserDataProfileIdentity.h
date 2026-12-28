@@ -8,6 +8,7 @@
 */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 
@@ -22,11 +23,10 @@ inline constexpr std::size_t kMaximumUserDataProfileIdCharacters = 128;
 [[nodiscard]] constexpr bool IsOpaqueUserDataProfileId(std::wstring_view value) noexcept
 {
 	if (value.empty() || value.size() > kMaximumUserDataProfileIdCharacters) return false;
-	for (const wchar_t character : value) {
-		if (!((character >= L'a' && character <= L'z') || (character >= L'A' && character <= L'Z')
-			|| (character >= L'0' && character <= L'9') || character == L'-' || character == L'_')) return false;
-	}
-	return true;
+	return std::ranges::all_of(value, [](wchar_t character) {
+		return (character >= L'a' && character <= L'z') || (character >= L'A' && character <= L'Z')
+			|| (character >= L'0' && character <= L'9') || character == L'-' || character == L'_';
+	});
 }
 
 } // namespace platform::profiles

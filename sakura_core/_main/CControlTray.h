@@ -30,14 +30,18 @@
 #include <Windows.h>
 #include <cstdint>
 #include <memory>
+#include "cxx/WindowMessage.hpp"
 #include "uiparts/CMenuDrawer.h"
+#include "util/WindowTimer.h"
 #include "uiparts/CImageListMgr.h" // 2002/2/10 aroka
 #include "dlg/CDlgGrep.h" // 2002/2/10 aroka
 
 struct SLoadInfo;
 struct EditInfo;
 struct DLLSHAREDATA;
+class CProjectWindowLaunch;
 class CPropertyManager;
+class CShareData;
 
 enum class EOpenNewEditorOutcome : std::uint8_t {
 	Succeeded,
@@ -46,11 +50,23 @@ enum class EOpenNewEditorOutcome : std::uint8_t {
 	FailedChildOwnershipTransferred,
 };
 
-struct OpenNewEditorResult final {
-	EOpenNewEditorOutcome outcome = EOpenNewEditorOutcome::Failed;
-	HANDLE transferredProcessHandle = nullptr;
+//! A failed handshake can leave a live successor using the staged workspace.
+//! Its sole observation handle follows the result through modal reentry, then
+//! passes to the process-lifetime owner, including during stack unwinding.
+class OpenNewEditorResult final {
+public:
+	OpenNewEditorResult() = default;
+	[[nodiscard]] bool Succeeded() const noexcept { return m_outcome == EOpenNewEditorOutcome::Succeeded; }
+	[[nodiscard]] bool ChildUnresolved() const noexcept { return static_cast<bool>(m_unresolved); }
 
-	[[nodiscard]] bool Succeeded() const noexcept { return outcome == EOpenNewEditorOutcome::Succeeded; }
+private:
+	friend class CControlTray;
+
+	struct RetainOnExit {
+		void operator()(HANDLE process) const noexcept;
+	};
+	EOpenNewEditorOutcome m_outcome = EOpenNewEditorOutcome::Failed;
+	std::unique_ptr<void, RetainOnExit> m_unresolved;
 };
 
 //!	常駐部の管理
@@ -80,17 +96,18 @@ public:
 	/*
 	||  Constructors
 	*/
-	CControlTray();
+	//! The control process initializes the mapping before creation and owns it through tray destruction.
+	explicit CControlTray(CShareData& owner);
 	~CControlTray();
 
 	/*
 	|| メンバ関数
 	*/
-	HWND Create(HINSTANCE hInstance);	/* 作成 */
-	bool CreateTrayIcon(HWND hWnd);	// 20010412 by aroka
-	LRESULT DispatchEvent(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);	/* メッセージ処理 */
+	cxx::WindowMessage::Handle Create(HINSTANCE hInstance);	/* 作成 */
+	bool CreateTrayIcon();	// 20010412 by aroka
+	LRESULT DispatchEvent(cxx::WindowMessage::Handle hWnd, UINT Msg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);	/* メッセージ処理 */
 
-	void	ExecCommand(HWND hWnd, EFunctionCode funcCode);
+	void	ExecCommand(cxx::WindowMessage::Handle hWnd, EFunctionCode funcCode);
 
 	void	MessageLoop() const;	/* メッセージループ */
 	void OnDestroy( void );		/* WM_DESTROY 処理 */	// 2006.07.09 ryoji
@@ -100,7 +117,7 @@ public:
 	//ウィンドウ管理
 	static bool OpenNewEditor(							//!< 新規編集ウィンドウの追加 ver 0
 		HINSTANCE			hInstance,					//!< [in] インスタンスID (実は未使用)
-		HWND				hWndParent,					//!< [in] 親ウィンドウハンドル．エラーメッセージ表示用
+		cxx::WindowMessage::Handle				hWndParent,					//!< [in] 親ウィンドウハンドル．エラーメッセージ表示用
 		const SLoadInfo&	sLoadInfo,					//!< [in]
 		const WCHAR*		szCmdLineOption	= nullptr,		//!< [in] 追加のコマンドラインオプション
 		bool				sync			= false,	//!< [in] trueなら新規エディタの起動まで待機する
@@ -109,52 +126,53 @@ public:
 		bool				terminateOnSyncFailure = false
 	);
 	//! Typed Workspace transition path.  When child quiescence cannot be proven,
-	//! ownership of transferredProcessHandle passes to the caller.
+	//! the caller retains its staged file while the result keeps the process alive.
 	static OpenNewEditorResult OpenNewEditorWithResult(
 		HINSTANCE hInstance,
-		HWND hWndParent,
+		cxx::WindowMessage::Handle hWndParent,
 		const SLoadInfo& sLoadInfo,
 		const WCHAR* szCmdLineOption = nullptr,
 		bool sync = false,
 		const WCHAR* pszCurDir = nullptr,
 		bool bNewWindow = false,
-		bool terminateOnSyncFailure = false
+		bool terminateOnSyncFailure = false,
+		CProjectWindowLaunch* project = nullptr
 	);
 	static bool OpenNewEditor2(						//!< 新規編集ウィンドウの追加 ver 1
 		HINSTANCE		hInstance,
-		HWND			hWndParent,
+		cxx::WindowMessage::Handle			hWndParent,
 		const EditInfo*	pfi,
 		bool			bViewMode,
 		bool			sync		= false,
 		bool			bNewWindow	= false
 	);
-	static void ActiveNextWindow(HWND hwndParent);
-	static void ActivePrevWindow(HWND hwndParent);
+	static void ActiveNextWindow(cxx::WindowMessage::Handle hwndParent);
+	static void ActivePrevWindow(cxx::WindowMessage::Handle hwndParent);
 
-	static BOOL CloseAllEditor( BOOL bCheckConfirm, HWND hWndFrom, BOOL bExit, int nGroup );	/* すべてのウィンドウを閉じる */	//Oct. 7, 2000 jepro 「編集ウィンドウの全終了」という説明を左記のように変更	// 2006.12.25, 2007.02.13 ryoji 引数追加
-	static void TerminateApplication( HWND hWndFrom );	/* サクラエディタの全終了 */	// 2006.12.25 ryoji 引数追加
+	static BOOL CloseAllEditor( BOOL bCheckConfirm, cxx::WindowMessage::Handle hWndFrom, BOOL bExit, int nGroup );	/* すべてのウィンドウを閉じる */	//Oct. 7, 2000 jepro 「編集ウィンドウの全終了」という説明を左記のように変更	// 2006.12.25, 2007.02.13 ryoji 引数追加
+	static void TerminateApplication( cxx::WindowMessage::Handle hWndFrom );	/* サクラエディタの全終了 */	// 2006.12.25 ryoji 引数追加
 
 public:
-	HWND GetTrayHwnd() const{ return m_hWnd; }
+	cxx::WindowMessage::Handle GetTrayHwnd() const{ return m_hWnd; }
 
 	/*
 	|| 実装ヘルパ系
 	*/
-	static void DoGrepCreateWindow(HINSTANCE hinst, HWND, CDlgGrep& cDlgGrep);
+	static void DoGrepCreateWindow(HINSTANCE hinst, cxx::WindowMessage::Handle, CDlgGrep& cDlgGrep);
 protected:
 	void	DoGrep();	//Stonee, 2001/03/21
-	BOOL	TrayMessage(HWND hDlg, DWORD dwMessage, UINT uID, HICON hIcon, const WCHAR* pszTip) const;	/*!< タスクトレイのアイコンに関する処理 */
-	void	OnCommand(WORD wNotifyCode, WORD wID, HWND hwndCtl) const;	/*!< WM_COMMANDメッセージ処理 */
+	BOOL TrayMessage(DWORD message, HICON icon, const WCHAR* tip) const;
+	void RegisterTrayHotKey();
 	void OnNewEditor(bool bNewWindow); //!< 2003.05.30 genta 新規ウィンドウ作成処理を切り出し
 
-	static INT_PTR CALLBACK ExitingDlgProc(	/*!< 終了ダイアログ用プロシージャ */	// 2006.07.02 ryoji CControlProcess から移動
-		HWND	hwndDlg,	// handle to dialog box
-		UINT	uMsg,		// message
-		WPARAM	wParam,		// first message parameter
-		LPARAM	lParam		// second message parameter
-	);
 
 private:
+	CShareData& m_owner;
+	DLLSHAREDATA* const m_pShareData;
+	sakura::win32::WindowTimer m_editCheckTimer;
+	WORD m_hotKeyMods{};
+	WORD m_hotKeyCode{};
+	bool m_leftDoubleClick{};
 	int CleanupInvalidEditWindows(bool requestShutdownWhenEmpty);
 	bool	OnSetTypeSetting(size_t index);
 	bool	OnGetTypeSetting(size_t index);
@@ -166,13 +184,12 @@ public:	// テストできないのでアクセス権変更
 	|| メンバ変数
 	*/
 	CMenuDrawer		m_cMenuDrawer;
-	CPropertyManager*	m_pcPropertyManager = nullptr;
+	std::unique_ptr<CPropertyManager> m_pcPropertyManager;
 	bool			m_bUseTrayMenu = false;			//トレイメニュー表示中
 	HINSTANCE		m_hInstance = nullptr;
-	HWND			m_hWnd = nullptr;
+	cxx::WindowMessage::Handle			m_hWnd = nullptr;
 	BOOL			m_bCreatedTrayIcon = FALSE;		//!< トレイにアイコンを作った
 
-	DLLSHAREDATA*	m_pShareData;
 	CDlgGrep		m_cDlgGrep;				// Jul. 2, 2001 genta
 	int				m_nCurSearchKeySequence = -1;
 

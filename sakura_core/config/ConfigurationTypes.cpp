@@ -8,6 +8,8 @@
 #include "StdAfx.h"
 
 #include "config/ConfigurationTypes.h"
+#include <algorithm>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <cstddef>
 #include <utility>
@@ -50,11 +52,9 @@ bool IsValidStorage(
 		return string->size() <= kMaximumConfigurationStringLength && IsValidUtf16(*string);
 	}
 	if (const auto* array = std::get_if<ConfigurationValue::Array>(&storage)) {
-		for (const auto& item : *array) {
-			if (!IsValidStorage(item.Value(), depth + 1, nodes)) {
-				return false;
-			}
-		}
+		return std::all_of(array->begin(), array->end(), [depth, &nodes](const auto& item) {
+			return IsValidStorage(item.Value(), depth + 1, nodes);
+		});
 	}
 	if (const auto* object = std::get_if<ConfigurationValue::Object>(&storage)) {
 		for (const auto& [key, item] : *object) {
@@ -81,7 +81,7 @@ bool operator==(const ConfigurationValue& left, const ConfigurationValue& right)
 }
 
 ConfigurationSubscription::ConfigurationSubscription(ConfigurationSubscription&& other) noexcept
-	: m_unsubscribe(std::move(other.m_unsubscribe))
+	: m_unsubscribe(std::exchange(other.m_unsubscribe, nullptr))
 {
 }
 
@@ -89,20 +89,16 @@ ConfigurationSubscription& ConfigurationSubscription::operator=(ConfigurationSub
 {
 	if (this != &other) {
 		Reset();
-		m_unsubscribe = std::move(other.m_unsubscribe);
+		m_unsubscribe = std::exchange(other.m_unsubscribe, nullptr);
 	}
 	return *this;
 }
 
 void ConfigurationSubscription::Reset() noexcept
 {
-	if (m_unsubscribe) {
-		auto unsubscribe = std::move(m_unsubscribe);
-		try {
-			unsubscribe();
-		} catch (...) {
-			// Destruction and explicit reset are terminal cleanup boundaries.
-		}
+	// Disarm first, even if cleanup reenters Reset or throws.
+	if (auto unsubscribe = std::exchange(m_unsubscribe, nullptr)) {
+		(void)platform::foundation::CallbackBoundary::Try(unsubscribe);
 	}
 }
 

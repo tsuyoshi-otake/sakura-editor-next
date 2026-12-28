@@ -27,19 +27,19 @@ bool CDecode_Base64Decode::DoDecode( const CNativeW& pcSrc, CMemory* pcDst )
 
 	const wchar_t *pSrc;
 	int nSrcLen;
-	char *pw, *pw_base;
 	wchar_t buffer[_BUFSIZE];
-	int i, j;
+	int i;
 	wchar_t c = 0;
 
 	pSrc = pcSrc.GetStringPtr();
 	nSrcLen = pcSrc.GetStringLength();
 	pcDst->AllocBuffer( nSrcLen );  // 書き込みバッファを確保
-	pw_base = pw = reinterpret_cast<char *>(pcDst->GetRawPtr());
+	auto* pw = reinterpret_cast<char*>(pcDst->GetRawPtr());
+	const char* const pw_base = pw;
 
 	i = 0;  // pcSrc の添え字
 	do{
-		j = 0;
+		int j = 0;
 		for( ; i < nSrcLen; ++i ){
 		// バッファに文字をためるループ
 			c = pSrc[i];

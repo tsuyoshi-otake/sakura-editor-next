@@ -6,12 +6,15 @@
  */
 #include "StdAfx.h"
 #include "terminal/tmux/TmuxRuntimeAdapter.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -182,23 +185,23 @@ void AppendUtf8(std::string& output, Scalar scalar)
 
 [[nodiscard]] bool IsDead(const TerminalInstanceSnapshot& snapshot) noexcept
 {
-	return snapshot.state == TerminalInstanceState::Terminalized
-		|| snapshot.state == TerminalInstanceState::Retired
-		|| snapshot.state == TerminalInstanceState::Closing;
+	return snapshot.activity.state == TerminalInstanceState::Terminalized
+		|| snapshot.activity.state == TerminalInstanceState::Retired
+		|| snapshot.activity.state == TerminalInstanceState::Closing;
 }
 
 void AppendLayout(const runtime::topology::TerminalLayoutNode& node, std::string& output)
 {
 	if (node.IsLeaf()) {
 		output.push_back('%');
-		output += std::to_string(node.pane.paneId.value);
+		output += std::to_string(node.PaneId().value);
 		return;
 	}
 	output.push_back('(');
-	const auto separator = node.orientation == TerminalPaneOrientation::Horizontal ? '|' : '-';
-	for (std::size_t index = 0; index < node.children.size(); ++index) {
+	const auto separator = node.Orientation() == TerminalPaneOrientation::Horizontal ? '|' : '-';
+	for (std::size_t index = 0; index < node.Children().size(); ++index) {
 		if (index != 0) output.push_back(separator);
-		AppendLayout(node.children[index], output);
+		AppendLayout(node.Children()[index], output);
 	}
 	output.push_back(')');
 }
@@ -206,10 +209,7 @@ void AppendLayout(const runtime::topology::TerminalLayoutNode& node, std::string
 [[nodiscard]] TmuxRuntimeResult Result(const TmuxRuntimeCode code,
 	const TerminalTopologyRevision revision = {}) noexcept
 {
-	TmuxRuntimeResult result;
-	result.code = code;
-	result.revision = revision;
-	return result;
+	return { code, revision, {}, {}, {} };
 }
 
 [[nodiscard]] TmuxRuntimeCode MapOperationCode(const TerminalRuntimeOperationCode code) noexcept
@@ -236,7 +236,7 @@ void AppendLayout(const runtime::topology::TerminalLayoutNode& node, std::string
 
 } // namespace
 
-std::optional<HarnessOperationId> TmuxOperationIdAllocator::Allocate() noexcept
+std::optional<HarnessOperationId> TmuxRuntimeAdapter::OperationId() noexcept
 {
 	for (;;) {
 		auto current = g_nextOperationId.load(std::memory_order_relaxed);
@@ -252,16 +252,15 @@ TmuxRuntimeAdapter::TmuxRuntimeAdapter(
 	TmuxCollectionSnapshotProvider collectionSnapshot,
 	TmuxInstanceSnapshotProvider instanceSnapshot,
 	TmuxWaitChannelService& waitChannels,
-	TmuxRuntimeAdapterLimits limits)
+	const TmuxRuntimeAdapterLimits& limits)
 	: m_runtime(runtime)
 	, m_collectionSnapshot(std::move(collectionSnapshot))
 	, m_instanceSnapshot(std::move(instanceSnapshot))
 	, m_waitChannels(waitChannels)
-	, m_limits(std::move(limits))
+	, m_limits{ (std::max)(std::size_t{ 1 }, limits.maximumInputBytes), limits.captureLimits,
+		(std::max)(std::chrono::seconds{ 1 }, limits.captureTimeout),
+		(std::max)(std::chrono::seconds{ 1 }, limits.maximumWait) }
 {
-	if (m_limits.maximumInputBytes == 0) m_limits.maximumInputBytes = 1;
-	if (m_limits.captureTimeout <= std::chrono::seconds::zero()) m_limits.captureTimeout = std::chrono::seconds{ 1 };
-	if (m_limits.maximumWait <= std::chrono::seconds::zero()) m_limits.maximumWait = std::chrono::seconds{ 1 };
 }
 
 TmuxRuntimeAdapter::~TmuxRuntimeAdapter()
@@ -272,107 +271,84 @@ TmuxRuntimeAdapter::~TmuxRuntimeAdapter()
 std::optional<runtime::topology::TerminalCollectionSnapshot> TmuxRuntimeAdapter::CollectionSnapshot() const
 {
 	if (!m_collectionSnapshot) return std::nullopt;
-	try {
-		return m_collectionSnapshot();
-	} catch (...) {
-		return std::nullopt;
-	}
+	return platform::foundation::CallbackBoundary::Invoke(
+		[&] { return m_collectionSnapshot(); },
+		[]() noexcept { return std::optional<runtime::topology::TerminalCollectionSnapshot>{}; });
 }
 
 std::optional<TerminalInstanceSnapshot> TmuxRuntimeAdapter::InstanceSnapshot(const TerminalInstanceId id) const
 {
 	if (!m_instanceSnapshot || !id.IsValid()) return std::nullopt;
-	try {
-		return m_instanceSnapshot(id);
-	} catch (...) {
-		return std::nullopt;
-	}
+	auto snapshot = platform::foundation::CallbackBoundary::Invoke(
+		[&] { return m_instanceSnapshot(id); },
+		[]() noexcept { return std::optional<TerminalInstanceSnapshot>{}; });
+	// A late observation of a different pane must never donate its generation
+	// or its contents to a coordinate supplied by the collection.
+	if (snapshot && snapshot->Coordinate().instanceId != id) return std::nullopt;
+	return snapshot;
 }
 
 TmuxRuntimeSnapshot TmuxRuntimeAdapter::Snapshot() const
 {
-	TmuxRuntimeSnapshot result;
 	try {
 		const auto collection = CollectionSnapshot();
-		if (!collection) return result;
-		result.revision = collection->revision;
-		result.activeSession = collection->activeSession;
-		result.sessions.reserve(collection->sessions.size());
-		for (std::size_t sessionIndex = 0; sessionIndex < collection->sessions.size(); ++sessionIndex) {
-			const auto& sourceSession = collection->sessions[sessionIndex];
-			TmuxSessionView session;
-			session.id = sourceSession.id;
-			session.name = sourceSession.name;
-			session.index = sessionIndex;
-			session.active = collection->activeSession && *collection->activeSession == sourceSession.id;
-			session.attached = false;
-			session.windows.reserve(sourceSession.windows.size());
-			for (std::size_t windowIndex = 0; windowIndex < sourceSession.windows.size(); ++windowIndex) {
-				const auto& sourceWindow = sourceSession.windows[windowIndex];
-				TmuxWindowView window;
-				window.id = sourceWindow.id;
-				window.name = sourceWindow.name;
-				window.index = windowIndex;
-				window.active = sourceSession.activeWindow == sourceWindow.id;
-				window.panes.reserve(sourceWindow.panes.size());
-				for (std::size_t paneIndex = 0; paneIndex < sourceWindow.panes.size(); ++paneIndex) {
-					const auto& sourcePane = sourceWindow.panes[paneIndex];
-					TmuxPaneView pane;
-					pane.id = sourcePane.id;
-					pane.instanceId = sourcePane.instanceId;
-					pane.index = paneIndex;
-					pane.active = sourceWindow.activePane == sourcePane.id;
-					pane.coordinate.sessionId = sourceSession.id;
-					pane.coordinate.windowId = sourceWindow.id;
-					pane.coordinate.paneId = sourcePane.id;
-					pane.coordinate.instanceId = sourcePane.instanceId;
-					if (const auto instance = InstanceSnapshot(sourcePane.instanceId)) {
-						pane.coordinate = instance->coordinate;
-						pane.coordinate.sessionId = sourceSession.id;
-						pane.coordinate.windowId = sourceWindow.id;
-						pane.coordinate.paneId = sourcePane.id;
-						pane.coordinate.instanceId = sourcePane.instanceId;
-						pane.width = instance->columns;
-						pane.height = instance->rows;
-						pane.historySize = instance->scrollbackSize;
-						pane.historyLimit = instance->scrollbackLimit;
-						pane.title = WideToUtf8(instance->sequenceTitle);
-						pane.currentCommand = WideToUtf8(instance->processName);
-						pane.dead = IsDead(*instance);
-						if (instance->outcome && instance->outcome->processExitCode) pane.deadStatus = *instance->outcome->processExitCode;
-					}
-					window.width = (std::max)(window.width, pane.width);
-					window.height = (std::max)(window.height, pane.height);
-					window.panes.push_back(std::move(pane));
+		if (!collection) return {};
+		std::vector<TmuxSessionView> sessions;
+		sessions.reserve(collection->Sessions().size());
+		for (const auto& session : collection->Sessions()) {
+			std::vector<TmuxWindowView> windows;
+			windows.reserve(session.Windows().size());
+			for (const auto& window : session.Windows()) {
+				std::vector<TmuxPaneView> panes;
+				panes.reserve(window.Panes().size());
+				std::size_t width{};
+				std::size_t height{};
+				for (const auto& pane : window.Panes()) {
+					const auto instance = InstanceSnapshot(pane.instanceId);
+					auto coordinate = instance ? instance->Coordinate() : TerminalTargetCoordinate{};
+					coordinate.sessionId = session.Id();
+					coordinate.windowId = window.Id();
+					coordinate.paneId = pane.id;
+					coordinate.instanceId = pane.instanceId;
+					const auto exitCode = instance && instance->activity.outcome
+						? instance->activity.outcome->ProcessExitCode() : std::nullopt;
+					panes.emplace_back(pane.id, pane.instanceId, std::move(coordinate),
+						instance ? WideToUtf8(instance->SequenceTitle()) : std::string{},
+						instance ? WideToUtf8(instance->ProcessName()) : std::string{},
+						exitCode, panes.size(), instance ? instance->grid.columns : 0u, instance ? instance->grid.rows : 0u,
+						instance ? instance->grid.scrollbackSize : 0u, instance ? instance->grid.scrollbackLimit : 0u,
+						window.ActivePane() == pane.id, instance && IsDead(*instance));
+					width = (std::max)(width, panes.back().width);
+					height = (std::max)(height, panes.back().height);
 				}
-				AppendLayout(sourceWindow.root, window.layout);
-				session.windows.push_back(std::move(window));
+				std::string layout;
+				AppendLayout(window.Root(), layout);
+				windows.emplace_back(window.Id(), window.Name(), windows.size(), width, height,
+					std::move(layout), session.ActiveWindow() == window.Id(), std::move(panes));
 			}
-			result.sessions.push_back(std::move(session));
+			sessions.emplace_back(session.Id(), session.Name(), sessions.size(), std::size_t{}, std::size_t{},
+				collection->ActiveSession() == session.Id(), false, std::move(windows));
 		}
-	} catch (...) {
+		return { collection->Revision(), collection->ActiveSession(), std::move(sessions) };
+	} catch (const std::bad_alloc&) {
+		return {};
+	} catch (const std::length_error&) {
 		return {};
 	}
-	return result;
 }
 
 TmuxRuntimeResult TmuxRuntimeAdapter::CheckRevision(const TerminalTopologyRevision expected) const
 {
 	const auto snapshot = CollectionSnapshot();
 	if (!snapshot) return Result(TmuxRuntimeCode::Unavailable);
-	if (!expected.IsValid()) return Result(TmuxRuntimeCode::InvalidRequest, snapshot->revision);
-	if (snapshot->revision != expected) return Result(TmuxRuntimeCode::TopologyChanged, snapshot->revision);
-	return Result(TmuxRuntimeCode::Succeeded, snapshot->revision);
-}
-
-std::optional<HarnessOperationId> TmuxRuntimeAdapter::OperationId() noexcept
-{
-	return m_operationIds.Allocate();
+	if (!expected.IsValid()) return Result(TmuxRuntimeCode::InvalidRequest, snapshot->Revision());
+	if (snapshot->Revision() != expected) return Result(TmuxRuntimeCode::TopologyChanged, snapshot->Revision());
+	return Result(TmuxRuntimeCode::Succeeded, snapshot->Revision());
 }
 
 TerminalTargetCoordinate TmuxRuntimeAdapter::TargetCoordinate(const TmuxResolvedTarget& target)
 {
-	auto coordinate = target.coordinate;
+	auto coordinate = target.Coordinate();
 	coordinate.sessionId = target.sessionId;
 	coordinate.windowId = target.windowId;
 	if (target.paneId.IsValid()) coordinate.paneId = target.paneId;
@@ -381,61 +357,58 @@ TerminalTargetCoordinate TmuxRuntimeAdapter::TargetCoordinate(const TmuxResolved
 
 TmuxRuntimeResult TmuxRuntimeAdapter::MapTopology(const TerminalTopologyResult& source)
 {
-	TmuxRuntimeResult result = Result(MapOperationCode(source.code), source.revision);
-	result.sessionId = source.sessionId;
-	result.windowId = source.windowId;
-	result.paneId = source.paneId;
-	return result;
+	return { MapOperationCode(source.code), source.revision, source.sessionId, source.windowId, source.paneId };
 }
 
 TmuxRuntimeResult TmuxRuntimeAdapter::MapInput(const TerminalInputResult& source)
 {
-	TmuxRuntimeResult result;
 	switch (source.code) {
-	case TerminalInputResultCode::Accepted: result.code = TmuxRuntimeCode::Succeeded; break;
-	case TerminalInputResultCode::InvalidInput: result.code = TmuxRuntimeCode::InvalidRequest; break;
-	case TerminalInputResultCode::UnsupportedKey: result.code = TmuxRuntimeCode::Unsupported; break;
-	case TerminalInputResultCode::TargetMissing: result.code = TmuxRuntimeCode::TargetMissing; break;
-	case TerminalInputResultCode::StaleGeneration: result.code = TmuxRuntimeCode::TopologyChanged; break;
-	case TerminalInputResultCode::NotRunning: result.code = TmuxRuntimeCode::NotRunning; break;
-	case TerminalInputResultCode::QueueFull: result.code = TmuxRuntimeCode::ResourceExhausted; break;
-	case TerminalInputResultCode::Denied: result.code = TmuxRuntimeCode::Denied; break;
-	case TerminalInputResultCode::DeadlineExceeded: result.code = TmuxRuntimeCode::DeadlineExceeded; break;
-	case TerminalInputResultCode::BrokerStopping: result.code = TmuxRuntimeCode::Stopped; break;
-	case TerminalInputResultCode::Ambiguous: result.code = TmuxRuntimeCode::Ambiguous; break;
+	case TerminalInputResultCode::Accepted: return Result(TmuxRuntimeCode::Succeeded);
+	case TerminalInputResultCode::InvalidInput: return Result(TmuxRuntimeCode::InvalidRequest);
+	case TerminalInputResultCode::UnsupportedKey: return Result(TmuxRuntimeCode::Unsupported);
+	case TerminalInputResultCode::TargetMissing: return Result(TmuxRuntimeCode::TargetMissing);
+	case TerminalInputResultCode::StaleGeneration: return Result(TmuxRuntimeCode::TopologyChanged);
+	case TerminalInputResultCode::NotRunning: return Result(TmuxRuntimeCode::NotRunning);
+	case TerminalInputResultCode::QueueFull: return Result(TmuxRuntimeCode::ResourceExhausted);
+	case TerminalInputResultCode::Denied: return Result(TmuxRuntimeCode::Denied);
+	case TerminalInputResultCode::DeadlineExceeded: return Result(TmuxRuntimeCode::DeadlineExceeded);
+	case TerminalInputResultCode::BrokerStopping: return Result(TmuxRuntimeCode::Stopped);
+	case TerminalInputResultCode::Ambiguous: return Result(TmuxRuntimeCode::Ambiguous);
 	}
-	return result;
+	return Result(TmuxRuntimeCode::Unavailable);
 }
 
 TmuxCaptureResult TmuxRuntimeAdapter::MapCapture(
 	const TerminalCaptureResult& source, const TmuxRuntimeAdapterLimits& limits)
 {
-	TmuxCaptureResult result;
+	auto code = TmuxRuntimeCode::Unavailable;
+	bool gap = source.gap || source.resyncSnapshot;
+	bool truncated = source.truncated;
 	switch (source.code) {
-	case TerminalCaptureResultCode::Succeeded: result.code = TmuxRuntimeCode::Succeeded; break;
-	case TerminalCaptureResultCode::TargetMissing: result.code = TmuxRuntimeCode::TargetMissing; break;
-	case TerminalCaptureResultCode::StaleCursor: result.code = TmuxRuntimeCode::TopologyChanged; result.gap = true; break;
-	case TerminalCaptureResultCode::InvalidRequest: result.code = TmuxRuntimeCode::InvalidRequest; break;
-	case TerminalCaptureResultCode::NotRunning: result.code = TmuxRuntimeCode::NotRunning; break;
-	case TerminalCaptureResultCode::DeadlineExceeded: result.code = TmuxRuntimeCode::DeadlineExceeded; break;
-	case TerminalCaptureResultCode::ResourceExhausted: result.code = TmuxRuntimeCode::ResourceExhausted; result.truncated = true; break;
-	case TerminalCaptureResultCode::Denied: result.code = TmuxRuntimeCode::Denied; break;
+	case TerminalCaptureResultCode::Succeeded: code = TmuxRuntimeCode::Succeeded; break;
+	case TerminalCaptureResultCode::TargetMissing: code = TmuxRuntimeCode::TargetMissing; break;
+	case TerminalCaptureResultCode::StaleCursor: code = TmuxRuntimeCode::TopologyChanged; gap = true; break;
+	case TerminalCaptureResultCode::InvalidRequest: code = TmuxRuntimeCode::InvalidRequest; break;
+	case TerminalCaptureResultCode::NotRunning: code = TmuxRuntimeCode::NotRunning; break;
+	case TerminalCaptureResultCode::DeadlineExceeded: code = TmuxRuntimeCode::DeadlineExceeded; break;
+	case TerminalCaptureResultCode::ResourceExhausted: code = TmuxRuntimeCode::ResourceExhausted; truncated = true; break;
+	case TerminalCaptureResultCode::Denied: code = TmuxRuntimeCode::Denied; break;
 	}
-	result.gap = result.gap || source.gap || source.resyncSnapshot;
-	result.truncated = result.truncated || source.truncated;
+	std::vector<TmuxCapturedLine> lines;
+	lines.reserve(source.lines.size());
 	std::size_t bytes{};
 	for (const auto& line : source.lines) {
-		const auto text = Utf16ToUtf8(line.text);
+		auto text = Utf16ToUtf8(line.Text());
 		if (text.size() > limits.captureLimits.maximumUtf8Bytes
 			|| bytes > limits.captureLimits.maximumUtf8Bytes - text.size()) {
-			result.truncated = true;
+			truncated = true;
 			break;
 		}
 		bytes += text.size();
-		result.lines.push_back({ text, line.wrapped, line.joined });
+		lines.emplace_back(std::move(text), line.Wrapped(), line.Joined());
 	}
-	result.complete = result.code == TmuxRuntimeCode::Succeeded && !result.gap && !result.truncated;
-	return result;
+	const bool complete = code == TmuxRuntimeCode::Succeeded && !gap && !truncated;
+	return { code, std::move(lines), complete, gap, truncated };
 }
 
 TmuxRuntimeResult TmuxRuntimeAdapter::CreateSession(const TmuxCreateSessionRequest& request)
@@ -445,10 +418,7 @@ TmuxRuntimeResult TmuxRuntimeAdapter::CreateSession(const TmuxCreateSessionReque
 	if (!revision.Succeeded()) return revision;
 	const auto operation = OperationId();
 	if (!operation) return Result(TmuxRuntimeCode::IdentityExhausted, revision.revision);
-	TerminalSessionCreateRequest common;
-	common.operationId = *operation;
-	common.name = request.name;
-	common.detached = request.detached;
+	const TerminalSessionCreateRequest common{ .operationId = *operation, .name = request.name, .detached = request.detached };
 	return MapTopology(m_runtime.CreateSession(common));
 }
 
@@ -460,11 +430,11 @@ TmuxRuntimeResult TmuxRuntimeAdapter::CreateTerminalWindow(const TmuxCreateWindo
 	if (!revision.Succeeded()) return revision;
 	const auto operation = OperationId();
 	if (!operation) return Result(TmuxRuntimeCode::IdentityExhausted, revision.revision);
-	TerminalWindowCreateRequest common;
-	common.operationId = *operation;
-	common.sessionId = request.sessionId;
-	common.name = request.name;
-	common.detached = request.detached;
+	const TerminalWindowCreateRequest common{
+		.operationId = *operation,
+		.sessionId = request.sessionId,
+		.name = request.name,
+		.detached = request.detached };
 	return MapTopology(m_runtime.CreateTerminalWindow(common));
 }
 
@@ -476,11 +446,11 @@ TmuxRuntimeResult TmuxRuntimeAdapter::SplitWindow(const TmuxSplitWindowRequest& 
 	if (!revision.Succeeded()) return revision;
 	const auto operation = OperationId();
 	if (!operation) return Result(TmuxRuntimeCode::IdentityExhausted, revision.revision);
-	TerminalPaneSplitRequest common;
-	common.operationId = *operation;
-	common.paneId = request.target.paneId;
-	common.orientation = request.orientation;
-	common.detached = request.detached;
+	const TerminalPaneSplitRequest common{
+		.operationId = *operation,
+		.paneId = request.target.paneId,
+		.orientation = request.orientation,
+		.detached = request.detached };
 	return MapTopology(m_runtime.SplitPane(common));
 }
 
@@ -536,7 +506,7 @@ TmuxRuntimeResult TmuxRuntimeAdapter::CloseSession(const TmuxCloseRequest& reque
 
 TmuxRuntimeResult TmuxRuntimeAdapter::SendKeys(const TmuxInputBatch& request)
 {
-	if (!request.target.paneId.IsValid() || !request.target.coordinate.instanceId.IsValid()) {
+	if (!request.target.paneId.IsValid() || !request.target.Coordinate().instanceId.IsValid()) {
 		return Result(TmuxRuntimeCode::TargetMissing);
 	}
 	const auto revision = CheckRevision(request.expectedRevision);
@@ -544,12 +514,10 @@ TmuxRuntimeResult TmuxRuntimeAdapter::SendKeys(const TmuxInputBatch& request)
 	if (request.repeatCount == 0 || request.repeatCount > 1000) return Result(TmuxRuntimeCode::InvalidRequest, revision.revision);
 	const auto operation = OperationId();
 	if (!operation) return Result(TmuxRuntimeCode::IdentityExhausted, revision.revision);
-	TerminalInputBatch common;
-	common.operationId = *operation;
-	common.target = TargetCoordinate(request.target);
-	common.repeatCount = request.repeatCount;
+	std::vector<TerminalInputAction> actions;
+	actions.reserve(request.tokens.size());
 	std::size_t inputBytes{};
-	if (request.tokens.empty()) common.actions.push_back({ TerminalInputActionKind::LiteralText, {}, TerminalNamedKey::Enter });
+	if (request.tokens.empty()) actions.push_back({ TerminalInputActionKind::LiteralText, {}, TerminalNamedKey::Enter });
 	for (const auto& token : request.tokens) {
 		if (token.text.size() > m_limits.maximumInputBytes
 			|| inputBytes > m_limits.maximumInputBytes - token.text.size()) return Result(TmuxRuntimeCode::ResourceExhausted, revision.revision);
@@ -557,52 +525,43 @@ TmuxRuntimeResult TmuxRuntimeAdapter::SendKeys(const TmuxInputBatch& request)
 		if (token.kind == TmuxInputTokenKind::LiteralText) {
 			const auto text = Utf8ToUtf16(token.text);
 			if (!text) return Result(TmuxRuntimeCode::InvalidRequest, revision.revision);
-			common.actions.push_back({ TerminalInputActionKind::LiteralText, *text, TerminalNamedKey::Enter });
+			actions.push_back({ TerminalInputActionKind::LiteralText, *text, TerminalNamedKey::Enter });
 		} else {
 			if (const auto named = ToNamedKey(token.text)) {
-				common.actions.push_back({ TerminalInputActionKind::NamedKey, {}, *named });
+				actions.push_back({ TerminalInputActionKind::NamedKey, {}, *named });
 			} else if (const auto control = ToControlKey(token.text)) {
 				// The common DTO has no modifier-bearing NamedKey variant. A
 				// control byte is the existing TerminalInputAdapter key-path's
 				// wire result, not a printable "^C" string.
-				common.actions.push_back({ TerminalInputActionKind::LiteralText, *control, TerminalNamedKey::Enter });
+				actions.push_back({ TerminalInputActionKind::LiteralText, *control, TerminalNamedKey::Enter });
 			} else {
 				return Result(TmuxRuntimeCode::Unsupported, revision.revision);
 			}
 		}
 	}
 	if (inputBytes > m_limits.maximumInputBytes / request.repeatCount) return Result(TmuxRuntimeCode::ResourceExhausted, revision.revision);
-	return MapInput(m_runtime.QueueInputBatch(common));
+	return MapInput(m_runtime.QueueInputBatch(
+		{ *operation, TargetCoordinate(request.target), std::move(actions), request.repeatCount, {} }));
 }
 
 TmuxCaptureResult TmuxRuntimeAdapter::CapturePane(const TmuxCaptureRequest& request)
 {
-	if (!request.target.paneId.IsValid() || !request.target.coordinate.instanceId.IsValid()) {
-		TmuxCaptureResult result;
-		result.code = TmuxRuntimeCode::TargetMissing;
-		return result;
+	if (!request.target.paneId.IsValid() || !request.target.Coordinate().instanceId.IsValid()) {
+		return { TmuxRuntimeCode::TargetMissing, {}, false, false, false };
 	}
 	const auto revision = CheckRevision(request.expectedRevision);
 	if (!revision.Succeeded()) {
-		TmuxCaptureResult result;
-		result.code = revision.code;
-		return result;
+		return { revision.code, {}, false, false, false };
 	}
 	const auto operation = OperationId();
 	if (!operation) {
-		TmuxCaptureResult result;
-		result.code = TmuxRuntimeCode::IdentityExhausted;
-		return result;
+		return { TmuxRuntimeCode::IdentityExhausted, {}, false, false, false };
 	}
-	TerminalCaptureRequest common;
-	common.operationId = *operation;
-	common.target = TargetCoordinate(request.target);
-	common.startLine = request.startAtHistoryBeginning
+	const auto start = request.startAtHistoryBeginning
 		? std::optional<std::int64_t>((std::numeric_limits<std::int64_t>::min)()) : request.startLine;
-	common.endLine = request.endAtScreenEnd ? std::nullopt : request.endLine;
-	common.joinWrappedLines = request.joinWrapped;
-	common.limits = m_limits.captureLimits;
-	common.deadline = std::chrono::steady_clock::now() + m_limits.captureTimeout;
+	const TerminalCaptureRequest common{ *operation, TargetCoordinate(request.target), start,
+		request.endAtScreenEnd ? std::nullopt : request.endLine, request.joinWrapped,
+		{}, m_limits.captureLimits, std::chrono::steady_clock::now() + m_limits.captureTimeout };
 	return MapCapture(m_runtime.Capture(common), m_limits);
 }
 
@@ -623,15 +582,14 @@ TmuxRuntimeResult TmuxRuntimeAdapter::WaitFor(const TmuxWaitRequest& request)
 	case TmuxWaitOperation::Lock: result = m_waitChannels.Lock(request.channel, deadline); break;
 	case TmuxWaitOperation::Unlock: result = m_waitChannels.Unlock(request.channel); break;
 	}
-	TmuxRuntimeResult mapped;
 	switch (result.code) {
-	case TmuxWaitCode::Succeeded: mapped.code = TmuxRuntimeCode::Succeeded; break;
-	case TmuxWaitCode::InvalidRequest: mapped.code = TmuxRuntimeCode::InvalidRequest; break;
-	case TmuxWaitCode::ResourceExhausted: mapped.code = TmuxRuntimeCode::ResourceExhausted; break;
-	case TmuxWaitCode::DeadlineExceeded: mapped.code = TmuxRuntimeCode::DeadlineExceeded; break;
-	case TmuxWaitCode::Stopped: mapped.code = TmuxRuntimeCode::Stopped; break;
+	case TmuxWaitCode::Succeeded: return Result(TmuxRuntimeCode::Succeeded);
+	case TmuxWaitCode::InvalidRequest: return Result(TmuxRuntimeCode::InvalidRequest);
+	case TmuxWaitCode::ResourceExhausted: return Result(TmuxRuntimeCode::ResourceExhausted);
+	case TmuxWaitCode::DeadlineExceeded: return Result(TmuxRuntimeCode::DeadlineExceeded);
+	case TmuxWaitCode::Stopped: return Result(TmuxRuntimeCode::Stopped);
 	}
-	return mapped;
+	return Result(TmuxRuntimeCode::Unavailable);
 }
 
 void TmuxRuntimeAdapter::BeginShutdown() noexcept

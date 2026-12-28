@@ -15,9 +15,9 @@
 CRecentExcludeFile::CRecentExcludeFile()
 {
 	Create(
-		GetShareData()->m_sSearchKeywords.m_aExcludeFiles.dataPtr(),
-		GetShareData()->m_sSearchKeywords.m_aExcludeFiles.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sSearchKeywords.m_aExcludeFiles._GetSizeRef(),
+		GetShareData()->SearchHistory().m_aExcludeFiles.dataPtr(),
+		GetShareData()->SearchHistory().m_aExcludeFiles.dataPtr()->GetBufferCount(),
+		&GetShareData()->SearchHistory().m_aExcludeFiles._GetSizeRef(),
 		nullptr,
 		MAX_EXCLUDEFILE,
 		nullptr
@@ -60,7 +60,7 @@ int CRecentExcludeFile::CompareItem( const CExcludeFileString* p1, LPCWSTR p2 ) 
 
 void CRecentExcludeFile::CopyItem( CExcludeFileString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentExcludeFile::ValidateReceiveType( LPCWSTR p ) const

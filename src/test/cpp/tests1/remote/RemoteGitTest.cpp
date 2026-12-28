@@ -528,10 +528,7 @@ TEST_F(RemoteGitTest, DisconnectBeforeTransmissionDoesNotClaimAnUnknownPublicati
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 	bool read = false;
 	while (!read && std::chrono::steady_clock::now() < deadline) {
-		{
-			std::lock_guard lock(script->mutex);
-			read = script->steps.empty();
-		}
+		read = script->Drained();
 		if (!read) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	ASSERT_TRUE(read);
@@ -617,9 +614,9 @@ void LiveSync(RemoteKind kind)
 		ASSERT_TRUE(passive.Get().Succeeded()) << passive.Get().errorCode;
 		ASSERT_FALSE(passive.Get().native || passive.Get().truncated);
 		ASSERT_EQ(pull ? L"ed085699baf5dc2e0f6c1fbda671e1765c883afe" : L"12dd8842c9c62860c4013488884f6debf9c4c974",
-			passive.Get().state.commit);
-		ASSERT_EQ(1u, passive.Get().state.changes.size());
-		ASSERT_EQ(L"Hello.txt", passive.Get().state.changes.front().path);
+			passive.Get().state.Commit());
+		ASSERT_EQ(1u, passive.Get().state.Changes().size());
+		ASSERT_EQ(L"Hello.txt", passive.Get().state.Changes().front().Path());
 
 		config::CConfigurationService profiles(config::BuiltinConfigurationDescriptors());
 		RemoteFiles files(session);
@@ -634,15 +631,15 @@ void LiveSync(RemoteKind kind)
 		ASSERT_NE(0u, git.GitStatus(before));
 		ASSERT_TRUE(received(before) && before.Get().Succeeded() && before.Get().native);
 		const auto& initial = before.Get().state;
-		ASSERT_EQ(L"main", initial.branch);
-		ASSERT_EQ(L"origin/main", initial.upstream);
-		ASSERT_EQ(passive.Get().state.commit, initial.commit);
-		ASSERT_EQ(pull ? 0 : 1, initial.ahead);
-		ASSERT_EQ(1, initial.behind);
+		ASSERT_EQ(L"main", initial.Branch());
+		ASSERT_EQ(L"origin/main", initial.Upstream());
+		ASSERT_EQ(passive.Get().state.Commit(), initial.Commit());
+		ASSERT_EQ(pull ? 0 : 1, initial.Ahead());
+		ASSERT_EQ(1, initial.Behind());
 
 		const RemoteGitRequest request{
 			.action = pull ? Action::Pull : Action::SyncRebase, .epoch = captured.epoch,
-			.pull = RemoteGitPull{ initial.branch, initial.upstream, settings.GitAutoStash().value() },
+			.pull = RemoteGitPull{ initial.Branch(), initial.Upstream(), settings.GitAutoStash().value() },
 		};
 		Capture<RemoteGitResult> outcome;
 		ASSERT_NE(0u, git.GitCommand(request, outcome));
@@ -653,10 +650,10 @@ void LiveSync(RemoteKind kind)
 		ASSERT_NE(0u, git.GitStatus(refreshed));
 		ASSERT_TRUE(received(refreshed) && refreshed.Get().Succeeded() && refreshed.Get().native);
 		const auto& after = refreshed.Get().state;
-		EXPECT_EQ(conflict ? 1 : 0, after.ahead);
-		EXPECT_EQ(0, after.behind);
-		ASSERT_EQ(1u, after.changes.size());
-		EXPECT_EQ(conflict, after.changes.front().conflicted);
+		EXPECT_EQ(conflict ? 1 : 0, after.Ahead());
+		EXPECT_EQ(0, after.Behind());
+		ASSERT_EQ(1u, after.Changes().size());
+		EXPECT_EQ(conflict, after.Changes().front().Conflicted());
 		Capture<RemoteContent> contents;
 		ASSERT_NE(0u, files.Read(L"Hello.txt", std::nullopt, 4096, contents));
 		ASSERT_TRUE(received(contents) && contents.Get().Succeeded());

@@ -22,13 +22,16 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include <process.h> // _beginthreadex
 #include <limits.h>
 #include "CEditView.h"
 #include "view/MiniMapOverview.h"
 #include "_main/CAppMode.h"
-#include "CEditApp.h"
-#include "agent/CGrepAgent.h" // use CEditApp.h
+#include "cxx/ResourceHolder.hpp"
+#include <bit>
+#include <cstdint>
+#include <optional>
 #include "window/CEditWnd.h"
 #include "_os/CDropTarget.h" // CDataObject
 #include "_os/CClipboard.h"
@@ -50,6 +53,33 @@
 #include "config/system_constants.h"
 
 namespace {
+
+enum class MouseDelivery { Immediate, Queued };
+
+// Preserve the source flag and the legacy synchronous click / queued wheel
+// ordering. Posting to a missing parent would post to this thread instead.
+void DispatchMouseCommand(cxx::WindowMessage::Handle pane, int command, MouseDelivery delivery)
+{
+	const auto target = ::GetParent(pane);
+	if (!target) return;
+	const auto parameter = MAKEWPARAM(command, CMD_FROM_MOUSE);
+	if (delivery == MouseDelivery::Immediate) {
+		::SendMessageCmd(target, WM_COMMAND, parameter, 0);
+	} else {
+		::PostMessageCmd(target, WM_COMMAND, parameter, 0);
+	}
+}
+
+constexpr UINT_PTR AutoScrollTimerId = 2;
+
+[[nodiscard]] constexpr std::optional<int> MiniMapDragOffset(
+	const minimap::ViewportPixels& viewport, int y) noexcept
+{
+	// A zero offset grabs the top edge. The bottom edge is outside the slider.
+	const auto offset = static_cast<std::int64_t>(y) - viewport.top;
+	if (offset < 0 || offset >= viewport.Height()) return std::nullopt;
+	return static_cast<int>(offset);
+}
 
 struct MiniMapMenuLabels {
 	const wchar_t* minimap;
@@ -97,14 +127,11 @@ struct MiniMapMenuLabels {
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /* マウス左ボタン押下 */
-void CEditView::OnLBUTTONDOWN( WPARAM fwKeys, int _xPos , int _yPos )
+void CEditView::OnLBUTTONDOWN( cxx::WindowMessage::Word fwKeys, int _xPos , int _yPos )
 {
 	CMyPoint ptMouse(_xPos,_yPos);
 
-	if( m_bHokan ){
-		GetEditWnd().m_cHokanMgr.Hide();
-		m_bHokan = FALSE;
-	}
+	HideActiveCompletion();
 
 	//isearch 2004.10.22 isearchをキャンセルする
 	if (m_nISearchMode > SEARCH_NONE ){
@@ -114,14 +141,14 @@ void CEditView::OnLBUTTONDOWN( WPARAM fwKeys, int _xPos , int _yPos )
 		AutoScrollExit();
 	}
 	if( m_bMiniMap ){
-		CEditView& activeView = GetEditWnd().GetActiveView();
+		const CEditView& activeView = Frame().GetActiveView();
 		if( activeView.GetHwnd() != nullptr ) ::SetFocus(activeView.GetHwnd());
 		::SetCapture( GetHwnd() );
 		m_bMiniMapMouseDown = true;
 		m_bMiniMapMouseOver = true;
 		const auto geometry = CalculateMiniMapLayout();
-		if( _yPos >= geometry.viewport.top && _yPos < geometry.viewport.bottom ) {
-			m_nMiniMapDragOffsetY = _yPos - geometry.viewport.top;
+		if (const auto offset = MiniMapDragOffset(geometry.viewport, _yPos)) {
+			m_nMiniMapDragOffsetY = *offset;
 		} else {
 			m_nMiniMapDragOffsetY = geometry.viewport.Height() / 2;
 			NavigateMiniMapToPointer(_yPos, true);
@@ -159,7 +186,7 @@ void CEditView::OnLBUTTONDOWN( WPARAM fwKeys, int _xPos , int _yPos )
 
 	if(tripleClickMode){
 		// マウス左トリプルクリックに対応する機能コードはm_Common.m_pKeyNameArr[5]に入っている
-		nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_TRIPLECLICK].m_nFuncCodeArr[getCtrlKeyState()];
+		nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_TRIPLECLICK].Function(getCtrlKeyState());
 		if( 0 == nFuncID ){
 			tripleClickMode = 0;	// 割り当て機能無しの時はトリプルクリック OFF
 		}
@@ -176,8 +203,8 @@ void CEditView::OnLBUTTONDOWN( WPARAM fwKeys, int _xPos , int _yPos )
 
 	// OLEによるドラッグ & ドロップを使う
 	// 2007.12.02 nasukoji	トリプルクリック時はドラッグを開始しない
-	if( !tripleClickMode && GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DragDrop ){
-		if( GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DropSource ){		/* OLEによるドラッグ元にするか */
+	if( !tripleClickMode && ViewSettings().m_sEdit.m_bUseOLE_DragDrop ){
+		if( ViewSettings().m_sEdit.m_bUseOLE_DropSource ){		/* OLEによるドラッグ元にするか */
 			/* 行選択エリアをドラッグした */
 			if( ptMouse.x < GetTextArea().GetAreaLeft() - GetTextMetrics().GetHankakuDx() ){
 				goto normal_action;
@@ -230,17 +257,17 @@ normal_action:;
 				return;
 			}
 		}
-		GetSelectionInfo().m_ptMouseRollPosOld = ptMouse;	// マウス範囲選択前回位置(XY座標)
+		GetSelectionInfo().RememberMousePosition(ptMouse);	// マウス範囲選択前回位置(XY座標)
 
 		/* 範囲選択開始 & マウスキャプチャ */
 		GetSelectionInfo().SelectBeginBox();
 
 		::SetCapture( GetHwnd() );
-		GetCaret().HideCaret_( GetHwnd() ); // 2002/07/22 novice
+		GetCaret().HideNativeCaret(); // 2002/07/22 novice
 		/* 現在のカーソル位置から選択を開始する */
 		GetSelectionInfo().BeginSelectArea( );
-		GetCaret().m_cUnderLine.CaretUnderLineOFF( true );
-		GetCaret().m_cUnderLine.UnderLineLock();
+		GetCaret().EraseHighlight();
+		GetCaret().BeginMouseSelection();
 		if( ptMouse.x < GetTextArea().GetAreaLeft() ){
 			/* カーソル下移動 */
 			GetCommander().Command_DOWN( true, false );
@@ -266,15 +293,15 @@ normal_action:;
 		}
 
 		/* マウスのキャプチャなど */
-		GetSelectionInfo().m_ptMouseRollPosOld = ptMouse;	// マウス範囲選択前回位置(XY座標)
+		GetSelectionInfo().RememberMousePosition(ptMouse);	// マウス範囲選択前回位置(XY座標)
 		
 		/* 範囲選択開始 & マウスキャプチャ */
 		GetSelectionInfo().SelectBeginNazo();
 		::SetCapture( GetHwnd() );
-		GetCaret().HideCaret_( GetHwnd() ); // 2002/07/22 novice
+		GetCaret().HideNativeCaret(); // 2002/07/22 novice
 
 		CLayoutPoint ptNewCaret = GetCaret().GetCaretLayoutPos();
-		bool bSetPtNewCaret = false;
+		bool bSetPtNewCaret = tripleClickMode;
 		if(tripleClickMode){		// 2007.11.15 nasukoji	トリプルクリックを処理する
 			// 1行選択でない場合は選択文字列を解除
 			// トリプルクリックが1行選択でなくてもクアドラプルクリックを有効とする
@@ -283,19 +310,16 @@ normal_action:;
 
 				if( GetSelectionInfo().IsTextSelected() )		// テキストが選択されているか
 					GetSelectionInfo().DisableSelectArea( true );	// 現在の選択範囲を非選択状態に戻す
-			}
 
-			// 単語の途中で折り返されていると下の行が選択されてしまうことへの対処
-			if(F_SELECTLINE != nFuncID){
 				GetCaret().MoveCursorToClientPoint( ptMouse );	// カーソル移動
 			}else{
+				// 単語の途中で折り返されていると下の行が選択されてしまうことへの対処
 				GetCaret().MoveCursorToClientPoint( ptMouse, true, &ptNewCaret );	// カーソル移動
-				bSetPtNewCaret = true;
 			}
 
 			// コマンドコードによる処理振り分け
 			// マウスからのメッセージはCMD_FROM_MOUSEを上位ビットに入れて送る
-			::SendMessage( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ), (LPARAM)nullptr );
+			DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Immediate);
 
 			// 1行選択でない場合はここで抜ける（他の選択コマンドの時問題となるかも）
 			if(F_SELECTLINE != nFuncID)
@@ -376,7 +400,7 @@ normal_action:;
 
 		bool bSelectWord = false;
 		// CTRLキーが押されている、かつトリプルクリックでない		// 2007.11.15 nasukoji	トリプルクリック対応
-		if( ApiWrap::GetKeyState_Control() &&( ! tripleClickMode)){
+		if (ApiWrap::GetKeyState_Control()) {
 			GetSelectionInfo().SetWordSelecting(true);		/* 単語単位選択中 */
 			if( !GetSelectionInfo().IsTextSelected() ){
 				/* 現在位置の単語選択 */
@@ -482,13 +506,13 @@ normal_action:;
 				GetCaret().GetAdjustCursorPos( &ptCaret );
 				GetSelectionInfo().ChangeSelectAreaByCurrentCursor( ptCaret );
 				GetCaret().MoveCursor( ptCaret, true );
-				GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+				GetCaret().RememberCurrentColumn();
 			}else{
 				/* 現在のカーソル位置によって選択範囲を変更 */
 				if( bSetPtNewCaret ){
 					GetSelectionInfo().ChangeSelectAreaByCurrentCursor( ptNewCaret );
 					GetCaret().MoveCursor( ptNewCaret, true, 1000 );
-					GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+					GetCaret().RememberCurrentColumn();
 				}
 			}
 
@@ -507,7 +531,7 @@ normal_action:;
 		}
 		else{
 			/* URLがクリックされたら選択するか */
-			if( FALSE != GetDllShareData().m_Common.m_sEdit.m_bSelectClickedURL ){
+			if( FALSE != ViewSettings().m_sEdit.m_bSelectClickedURL ){
 
 				CLogicRange cUrlRange;	//URL範囲
 				// カーソル位置にURLが有る場合のその範囲を調べる
@@ -543,7 +567,7 @@ normal_action:;
 			if( bSetPtNewCaret && !bSelectWord ){
 				/* 現在のカーソル位置によって選択範囲を変更 */
 				GetCaret().MoveCursor( ptNewCaret, true, 1000 );
-				GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+				GetCaret().RememberCurrentColumn();
 			}
 		}
 	}
@@ -576,23 +600,13 @@ BOOL CEditView::CheckTripleClick( CMyPoint ptMouse )
 
 	BOOL result = FALSE;
 
-	// 前回クリックとのクリック位置のずれを算出
-	CMyPoint dpos( GetSelectionInfo().m_ptMouseRollPosOld.x - ptMouse.x,
-				   GetSelectionInfo().m_ptMouseRollPosOld.y - ptMouse.y );
-
-	if(dpos.x < 0)
-		dpos.x = -dpos.x;	// 絶対値化
-
-	if(dpos.y < 0)
-		dpos.y = -dpos.y;	// 絶対値化
-
 	// 行番号表示エリアでない、かつクリックプレスからダブルクリック時間以内、
 	// かつダブルクリックの許容ずれピクセル以下のずれの時トリプルクリックとする
 	//	2007.10.12 genta/dskoba システムのダブルクリック速度，ずれ許容量を取得
 	if( (ptMouse.x >= GetTextArea().GetAreaLeft())&&
 		(::GetTickCount() - m_dwTripleClickCheck <= GetDoubleClickTime() )&&
-		(dpos.x <= GetSystemMetrics(SM_CXDOUBLECLK) ) &&
-		(dpos.y <= GetSystemMetrics(SM_CYDOUBLECLK)))
+		GetSelectionInfo().IsNearPreviousClick(ptMouse,
+			GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)))
 	{
 		result = TRUE;
 	}else{
@@ -600,34 +614,6 @@ BOOL CEditView::CheckTripleClick( CMyPoint ptMouse )
 	}
 	
 	return result;
-}
-
-/* マウス右ボタン押下 */
-void CEditView::OnRBUTTONDOWN( WPARAM fwKeys, int xPos , int yPos )
-{
-	if( m_nAutoScrollMode ){
-		AutoScrollExit();
-	}
-	if( m_bMiniMap ){
-		return;
-	}
-	/* 現在のマウスカーソル位置→レイアウト位置 */
-
-	CLayoutPoint ptNew;
-	GetTextArea().ClientToLayout(CMyPoint(xPos,yPos), &ptNew);
-	/*
-	ptNew.x = GetTextArea().GetViewLeftCol() + (xPos - GetTextArea().GetAreaLeft()) / GetTextMetrics().GetHankakuDx();
-	ptNew.y = GetTextArea().GetViewTopLine() + (yPos - GetTextArea().GetAreaTop()) / GetTextMetrics().GetHankakuDy();
-	*/
-	/* 指定カーソル位置が選択エリア内にあるか */
-	if( 0 == IsCurrentPositionSelected(
-		ptNew		// カーソル位置
-		)
-	){
-		return;
-	}
-	OnLBUTTONDOWN( fwKeys, xPos , yPos );
-	return;
 }
 
 void CEditView::ShowMiniMapContextMenu(int xPos, int yPos)
@@ -652,28 +638,28 @@ void CEditView::ShowMiniMapContextMenu(int xPos, int yPos)
 			MiniMapMenuCommandId(command), label) != FALSE;
 	};
 	bool complete = appendCommand(menu, minimap::ContextCommand::ToggleEnabled,
-		labels.minimap, options.enabled);
+		labels.minimap, options.Enabled());
 	complete = complete && ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr) != FALSE;
 	complete = complete && appendCommand(menu,
 		minimap::ContextCommand::ToggleRenderCharacters,
-		labels.renderCharacters, options.renderCharacters);
+		labels.renderCharacters, options.RenderCharacters());
 	complete = complete && appendCommand(sizeMenu,
 		minimap::ContextCommand::SizeProportional,
-		labels.proportional, options.size == minimap::Size::Proportional);
+		labels.proportional, options.Sizing() == minimap::Size::Proportional);
 	complete = complete && appendCommand(sizeMenu, minimap::ContextCommand::SizeFill,
-		labels.fill, options.size == minimap::Size::Fill);
+		labels.fill, options.Sizing() == minimap::Size::Fill);
 	complete = complete && appendCommand(sizeMenu, minimap::ContextCommand::SizeFit,
-		labels.fit, options.size == minimap::Size::Fit);
+		labels.fit, options.Sizing() == minimap::Size::Fit);
 	complete = complete && appendCommand(sliderMenu,
 		minimap::ContextCommand::SliderMouseOver,
-		labels.mouseOver, options.showSlider == minimap::ShowSlider::MouseOver);
+		labels.mouseOver, options.SliderVisibility() == minimap::ShowSlider::MouseOver);
 	complete = complete && appendCommand(sliderMenu,
 		minimap::ContextCommand::SliderAlways,
-		labels.always, options.showSlider == minimap::ShowSlider::Always);
+		labels.always, options.SliderVisibility() == minimap::ShowSlider::Always);
 	complete = complete && appendCommand(sideMenu, minimap::ContextCommand::SideRight,
-		labels.right, options.side == minimap::Side::Right);
+		labels.right, options.Placement() == minimap::Side::Right);
 	complete = complete && appendCommand(sideMenu, minimap::ContextCommand::SideLeft,
-		labels.left, options.side == minimap::Side::Left);
+		labels.left, options.Placement() == minimap::Side::Left);
 	bool sizeAttached = false;
 	bool sliderAttached = false;
 	bool sideAttached = false;
@@ -704,11 +690,11 @@ void CEditView::ShowMiniMapContextMenu(int xPos, int yPos)
 	const UINT last = MiniMapMenuCommandId(minimap::ContextCommand::SideLeft);
 	if( selected < first || selected > last ) return;
 	const auto command = static_cast<minimap::ContextCommand>(selected - 1U);
-	(void)GetEditWnd().ApplyMiniMapContextCommand(command);
+	(void)Frame().ApplyMiniMapContextCommand(command);
 }
 
 /* マウス右ボタン開放 */
-void CEditView::OnRBUTTONUP( WPARAM fwKeys, int xPos , int yPos )
+void CEditView::OnRBUTTONUP( cxx::WindowMessage::Word fwKeys, int xPos , int yPos )
 {
 	if( m_bMiniMap ) {
 		ShowMiniMapContextMenu(xPos, yPos);
@@ -725,11 +711,11 @@ void CEditView::OnRBUTTONUP( WPARAM fwKeys, int xPos , int yPos )
 	/* Shift,Ctrl,Altキーが押されていたか */
 	nIdx = getCtrlKeyState();
 	/* マウス右クリックに対応する機能コードはm_Common.m_pKeyNameArr[1]に入っている */
-	nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_RIGHT].m_nFuncCodeArr[nIdx];
+	nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_RIGHT].Function(nIdx);
 	if( nFuncID != 0 ){
 		/* コマンドコードによる処理振り分け */
 		//	May 19, 2006 genta マウスからのメッセージはCMD_FROM_MOUSEを上位ビットに入れて送る
-		::PostMessageCmd( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ),  (LPARAM)nullptr );
+		DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Queued);
 	}
 //	/* 右クリックメニュー */
 //	GetCommander().Command_MENU_RBUTTON();
@@ -747,10 +733,10 @@ void CEditView::OnRBUTTONUP( WPARAM fwKeys, int xPos , int yPos )
 	@date 2008.10.06 nasukoji	マウス中ボタン押下中のホイール操作対応
 	@date 2009.01.17 nasukoji	ボタンUPでコマンドを起動するように変更
 */
-void CEditView::OnMBUTTONDOWN( [[maybe_unused]] WPARAM fwKeys, int xPos , int yPos )
+void CEditView::OnMBUTTONDOWN( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, int xPos , int yPos )
 {
 	int nIdx = getCtrlKeyState();
-	if( F_AUTOSCROLL == GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_CENTER].m_nFuncCodeArr[nIdx] ){
+	if( F_AUTOSCROLL == ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_CENTER].Function(nIdx) ){
 		if( m_nAutoScrollMode ){
 			AutoScrollExit();
 			return;
@@ -771,31 +757,31 @@ void CEditView::OnMBUTTONDOWN( [[maybe_unused]] WPARAM fwKeys, int xPos , int yP
 	
 	@date 2009.01.17 nasukoji	新規作成（ボタンUPでコマンドを起動するように変更）
 */
-void CEditView::OnMBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
+void CEditView::OnMBUTTONUP( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
 {
 	int		nIdx;
 	int		nFuncID;
 
 	// ホイール操作によるページスクロールあり
-	if( GetDllShareData().m_Common.m_sGeneral.m_nPageScrollByWheel == MOUSEFUNCTION_CENTER &&
-	    GetEditWnd().IsPageScrollByWheel() )
+	if( ViewSettings().m_sGeneral.m_nPageScrollByWheel == MOUSEFUNCTION_CENTER &&
+	    Frame().IsPageScrollByWheel() )
 	{
-		GetEditWnd().SetPageScrollByWheel( FALSE );
+		Frame().SetPageScrollByWheel( FALSE );
 		return;
 	}
 
 	// ホイール操作によるページスクロールあり
-	if( GetDllShareData().m_Common.m_sGeneral.m_nHorizontalScrollByWheel == MOUSEFUNCTION_CENTER &&
-	    GetEditWnd().IsHScrollByWheel() )
+	if( ViewSettings().m_sGeneral.m_nHorizontalScrollByWheel == MOUSEFUNCTION_CENTER &&
+	    Frame().IsHScrollByWheel() )
 	{
-		GetEditWnd().SetHScrollByWheel( FALSE );
+		Frame().SetHScrollByWheel( FALSE );
 		return;
 	}
 
 	/* Shift,Ctrl,Altキーが押されていたか */
 	nIdx = getCtrlKeyState();
 	/* マウス左サイドボタンに対応する機能コードはm_Common.m_pKeyNameArr[2]に入っている */
-	nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_CENTER].m_nFuncCodeArr[nIdx];
+	nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_CENTER].Function(nIdx);
 	if( nFuncID == F_AUTOSCROLL ){
 		if( 1 == m_nAutoScrollMode ){
 			m_bAutoScrollDragMode = false;
@@ -809,26 +795,24 @@ void CEditView::OnMBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] in
 	if( nFuncID != 0 ){
 		/* コマンドコードによる処理振り分け */
 		//	May 19, 2006 genta マウスからのメッセージはCMD_FROM_MOUSEを上位ビットに入れて送る
-		::PostMessageCmd( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ),  (LPARAM)nullptr );
+		DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Queued);
 	}
 	if( m_nAutoScrollMode ){
 		AutoScrollExit();
 	}
 }
 
-void CALLBACK AutoScrollTimerProc( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] UINT_PTR idEvent, [[maybe_unused]] DWORD dwTime )
+static void CALLBACK AutoScrollTimerProc(cxx::WindowMessage::Handle window, UINT, UINT_PTR id, DWORD)
 {
-	CEditView*	pCEditView;
-	pCEditView = ( CEditView* )::GetWindowLongPtr( hwnd, GWLP_USERDATA );
-	if( nullptr != pCEditView ){
-		pCEditView->AutoScrollOnTimer();
-	}
+	if (id != AutoScrollTimerId) return;
+	auto* const view = std::bit_cast<CEditView*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (view && view->GetHwnd() == window) view->AutoScrollOnTimer();
 }
 
 void CEditView::AutoScrollEnter()
 {
-	m_bAutoScrollVertical = GetTextArea().m_nViewRowNum < m_pcEditDoc->m_cLayoutMgr.GetLineCount() + 2;
-	m_bAutoScrollHorizontal = GetTextArea().m_nViewColNum < GetRightEdgeForScrollBar();
+	m_bAutoScrollVertical = GetTextArea().VisibleRows() < m_pcEditDoc->m_cLayoutMgr.GetLineCount() + 2;
+	m_bAutoScrollHorizontal = GetTextArea().VisibleColumns() < GetRightEdgeForScrollBar();
 	if( m_bMiniMap ){
 		m_bAutoScrollHorizontal = false;
 	}
@@ -838,8 +822,11 @@ void CEditView::AutoScrollEnter()
 		return;
 	}
 	m_nAutoScrollMode = 2;
-	m_cAutoScrollWnd.Create(G_AppInstance(), GetHwnd(), m_bAutoScrollVertical, m_bAutoScrollHorizontal, m_cAutoScrollMousePos, this);
-	::SetTimer(GetHwnd(), 2, 200, AutoScrollTimerProc);
+	m_cAutoScrollWnd.Create(G_AppInstance(), *this, m_bAutoScrollVertical, m_bAutoScrollHorizontal, m_cAutoScrollMousePos);
+	if( !m_autoScrollTimer.Arm(GetHwnd(), AutoScrollTimerId, 200, AutoScrollTimerProc) ){
+		AutoScrollExit();
+		return;
+	}
 	HCURSOR hCursor;
 	hCursor = ::LoadCursor(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDC_CURSOR_AUTOSCROLL_CENTER));
 	::SetCursor(hCursor);
@@ -851,7 +838,7 @@ void CEditView::AutoScrollExit()
 		::ReleaseCapture();
 	}
 	if( 2 == m_nAutoScrollMode ){
-		KillTimer(GetHwnd(), 2);
+		m_autoScrollTimer.Stop();
 		m_cAutoScrollWnd.Close();
 	}
 	m_nAutoScrollMode = 0;
@@ -893,6 +880,7 @@ void CEditView::AutoScrollMove( CMyPoint& point )
 
 void CEditView::AutoScrollOnTimer()
 {
+	if( !m_autoScrollTimer.Matches(AutoScrollTimerId) ) return;
 	CMyPoint cursorPos;
 	::GetCursorPos(&cursorPos);
 	::ScreenToClient(GetHwnd(), &cursorPos);
@@ -928,7 +916,7 @@ void CEditView::AutoScrollOnTimer()
 	@date 2004.10.11 novice マウス中ボタン対応のため変更
 	@date 2009.01.17 nasukoji	ボタンUPでコマンドを起動するように変更
 */
-void CEditView::OnXLBUTTONDOWN( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
+void CEditView::OnXLBUTTONDOWN( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
 {
 	if( m_nAutoScrollMode ){
 		AutoScrollExit();
@@ -944,35 +932,35 @@ void CEditView::OnXLBUTTONDOWN( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]]
 
 	@date 2009.01.17 nasukoji	新規作成（ボタンUPでコマンドを起動するように変更）
 */
-void CEditView::OnXLBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
+void CEditView::OnXLBUTTONUP( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
 {
 	int		nIdx;
 	int		nFuncID;
 
 	// ホイール操作によるページスクロールあり
-	if( GetDllShareData().m_Common.m_sGeneral.m_nPageScrollByWheel == MOUSEFUNCTION_LEFTSIDE &&
-	    GetEditWnd().IsPageScrollByWheel() )
+	if( ViewSettings().m_sGeneral.m_nPageScrollByWheel == MOUSEFUNCTION_LEFTSIDE &&
+	    Frame().IsPageScrollByWheel() )
 	{
-		GetEditWnd().SetPageScrollByWheel( FALSE );
+		Frame().SetPageScrollByWheel( FALSE );
 		return;
 	}
 
 	// ホイール操作によるページスクロールあり
-	if( GetDllShareData().m_Common.m_sGeneral.m_nHorizontalScrollByWheel == MOUSEFUNCTION_LEFTSIDE &&
-	    GetEditWnd().IsHScrollByWheel() )
+	if( ViewSettings().m_sGeneral.m_nHorizontalScrollByWheel == MOUSEFUNCTION_LEFTSIDE &&
+	    Frame().IsHScrollByWheel() )
 	{
-		GetEditWnd().SetHScrollByWheel( FALSE );
+		Frame().SetHScrollByWheel( FALSE );
 		return;
 	}
 
 	/* Shift,Ctrl,Altキーが押されていたか */
 	nIdx = getCtrlKeyState();
 	/* マウスサイドボタン1に対応する機能コードはm_Common.m_pKeyNameArr[3]に入っている */
-	nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_LEFTSIDE].m_nFuncCodeArr[nIdx];
+	nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_LEFTSIDE].Function(nIdx);
 	if( nFuncID != 0 ){
 		/* コマンドコードによる処理振り分け */
 		//	May 19, 2006 genta マウスからのメッセージはCMD_FROM_MOUSEを上位ビットに入れて送る
-		::PostMessageCmd( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ),  (LPARAM)nullptr );
+		DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Queued);
 	}
 
 	return;
@@ -988,7 +976,7 @@ void CEditView::OnXLBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] i
 	@date 2004.10.11 novice マウス中ボタン対応のため変更
 	@date 2009.01.17 nasukoji	ボタンUPでコマンドを起動するように変更
 */
-void CEditView::OnXRBUTTONDOWN( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
+void CEditView::OnXRBUTTONDOWN( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
 {
 	if( m_nAutoScrollMode ){
 		AutoScrollExit();
@@ -1004,44 +992,44 @@ void CEditView::OnXRBUTTONDOWN( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]]
 
 	@date 2009.01.17 nasukoji	新規作成（ボタンUPでコマンドを起動するように変更）
 */
-void CEditView::OnXRBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
+void CEditView::OnXRBUTTONUP( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, [[maybe_unused]] int xPos , [[maybe_unused]] int yPos )
 {
 	int		nIdx;
 	int		nFuncID;
 
 	// ホイール操作によるページスクロールあり
-	if( GetDllShareData().m_Common.m_sGeneral.m_nPageScrollByWheel == MOUSEFUNCTION_RIGHTSIDE &&
-	    GetEditWnd().IsPageScrollByWheel() )
+	if( ViewSettings().m_sGeneral.m_nPageScrollByWheel == MOUSEFUNCTION_RIGHTSIDE &&
+	    Frame().IsPageScrollByWheel() )
 	{
 		// ホイール操作によるページスクロールありをOFF
-		GetEditWnd().SetPageScrollByWheel( FALSE );
+		Frame().SetPageScrollByWheel( FALSE );
 		return;
 	}
 
 	// ホイール操作によるページスクロールあり
-	if( GetDllShareData().m_Common.m_sGeneral.m_nHorizontalScrollByWheel == MOUSEFUNCTION_RIGHTSIDE &&
-	    GetEditWnd().IsHScrollByWheel() )
+	if( ViewSettings().m_sGeneral.m_nHorizontalScrollByWheel == MOUSEFUNCTION_RIGHTSIDE &&
+	    Frame().IsHScrollByWheel() )
 	{
 		// ホイール操作による横スクロールありをOFF
-		GetEditWnd().SetHScrollByWheel( FALSE );
+		Frame().SetHScrollByWheel( FALSE );
 		return;
 	}
 
 	/* Shift,Ctrl,Altキーが押されていたか */
 	nIdx = getCtrlKeyState();
 	/* マウスサイドボタン2に対応する機能コードはm_Common.m_pKeyNameArr[4]に入っている */
-	nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_RIGHTSIDE].m_nFuncCodeArr[nIdx];
+	nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_RIGHTSIDE].Function(nIdx);
 	if( nFuncID != 0 ){
 		/* コマンドコードによる処理振り分け */
 		//	May 19, 2006 genta マウスからのメッセージはCMD_FROM_MOUSEを上位ビットに入れて送る
-		::PostMessageCmd( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ),  (LPARAM)nullptr );
+		DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Queued);
 	}
 
 	return;
 }
 
 /* マウス移動のメッセージ処理 */
-void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos_ )
+void CEditView::OnMOUSEMOVE( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, int xPos_, int yPos_ )
 {
 	CMyPoint ptMouse(xPos_, yPos_);
 
@@ -1080,7 +1068,7 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 			NavigateMiniMapToPointer(ptMouse.y, false);
 		}
 		::SetCursor( ::LoadCursor( nullptr, IDC_ARROW ) );
-		GetSelectionInfo().m_ptMouseRollPosOld = ptMouse; // マウス範囲選択前回位置(XY座標)
+		GetSelectionInfo().RememberMousePosition(ptMouse); // マウス範囲選択前回位置(XY座標)
 		return;
 	}
 
@@ -1109,7 +1097,7 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 
 		/* 選択テキストのドラッグ中か */
 		if( m_bDragMode ){
-			if( GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DragDrop ){	/* OLEによるドラッグ & ドロップを使う */
+			if( ViewSettings().m_sEdit.m_bUseOLE_DragDrop ){	/* OLEによるドラッグ & ドロップを使う */
 				/* 座標指定によるカーソル移動 */
 				GetCaret().MoveCursorToClientPoint( ptMouse );
 			}
@@ -1123,8 +1111,8 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 				else
 					::SetCursor( ::LoadCursor( nullptr, IDC_ARROW ) );
 			}
-			else if( GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DragDrop	/* OLEによるドラッグ & ドロップを使う */
-			 && GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DropSource /* OLEによるドラッグ元にするか */
+			else if( ViewSettings().m_sEdit.m_bUseOLE_DragDrop	/* OLEによるドラッグ & ドロップを使う */
+			 && ViewSettings().m_sEdit.m_bUseOLE_DropSource /* OLEによるドラッグ元にするか */
 			 && 0 == IsCurrentPositionSelected(						/* 指定カーソル位置が選択エリア内にあるか */
 				ptNew	// カーソル位置
 				)
@@ -1181,7 +1169,7 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 		GetSelectionInfo().ChangeSelectAreaByCurrentCursor( ptNewCursor );
 		GetCaret().MoveCursorToClientPoint( ptMouse );
 		/* 現在のカーソル位置によって選択範囲を変更 */
-		GetSelectionInfo().m_ptMouseRollPosOld = ptMouse; // マウス範囲選択前回位置(XY座標)
+		GetSelectionInfo().RememberMousePosition(ptMouse); // マウス範囲選択前回位置(XY座標)
 	}
 	else{
 		/* 座標指定によるカーソル移動 */
@@ -1211,7 +1199,7 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 					ptNewCursor.x = CLayoutInt(0);
 					if( pLine ){
 						while( pcLayout->GetLogicOffset() ){
-							ptNewCursor.y--;
+							--ptNewCursor.y;
 							pcLayout = pcLayout->GetPrevLayout();
 						}
 					}
@@ -1242,7 +1230,7 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 		}else{
 			GetCaret().MoveCursorToClientPoint( ptMouse, false, &ptNewCursor );
 		}
-		GetSelectionInfo().m_ptMouseRollPosOld = ptMouse; // マウス範囲選択前回位置(XY座標)
+		GetSelectionInfo().RememberMousePosition(ptMouse); // マウス範囲選択前回位置(XY座標)
 
 		if (ptOldCursor == ptNewCursor) {
 			// キャレットの(実際の)移動と、それに応じた選択範囲の更新を、サボる。
@@ -1294,26 +1282,31 @@ void CEditView::OnMOUSEMOVE( [[maybe_unused]] WPARAM fwKeys, int xPos_, int yPos
 
 //m_dwTipTimerm_dwTipTimerm_dwTipTimer
 
+CEditView::WheelInput CEditView::WheelInput::FromCommand(
+	EFunctionCode action, cxx::WindowMessage::Long distance) noexcept
+{
+	const bool sideways = action == F_WHEELLEFT || action == F_WHEELRIGHT
+		|| action == F_WHEELPAGELEFT || action == F_WHEELPAGERIGHT;
+	const bool reverse = action == F_WHEELDOWN || action == F_WHEELLEFT
+		|| action == F_WHEELPAGEDOWN || action == F_WHEELPAGELEFT;
+	// Only a literal zero means one detent. Otherwise preserve the signed
+	// 16-bit distance of the original wheel message, including negative values.
+	const short units = static_cast<short>(distance == 0 ? WHEEL_DELTA : distance);
+	return {static_cast<short>(reverse ? -units : units), sideways, action};
+}
+
 /* マウスホイールのメッセージ処理
 	2009.01.17 nasukoji	ホイールスクロールを利用したページスクロール・横スクロール対応
 	2011.11.16 Moca スクロール変化量への対応
 	2013.09.10 Moca スペシャルスクロールの不具合の修正
 */
-LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam, bool bHorizontalMsg, EFunctionCode nCmdFuncID )
+// WM_MOUSEHWHEEL must return TRUE when handled, WM_MOUSEWHEEL returns zero.
+LRESULT CEditView::ApplyWheelDelta(WheelInput input)
 {
-//	WORD	fwKeys;
-	short	zDelta;
-//	short	xPos;
-//	short	yPos;
-	int		i;
+	short zDelta = input.delta;
+	const bool bHorizontalMsg = input.horizontal;
+	const auto nCmdFuncID = input.command;
 	int		nScrollCode;
-	int		nRollLineNum;
-
-//	fwKeys = LOWORD(wParam);			// key flags
-	zDelta = (short) HIWORD(wParam);	// wheel rotation
-//	xPos = (short) LOWORD(lParam);		// horizontal position of pointer
-//	yPos = (short) HIWORD(lParam);		// vertical position of pointer
-//	MYTRACE( L"CEditView::DispatchEvent() WM_MOUSEWHEEL fwKeys=%xh zDelta=%d xPos=%d yPos=%d \n", fwKeys, zDelta, xPos, yPos );
 
 	if( bHorizontalMsg ){
 		if( 0 < zDelta ){
@@ -1336,8 +1329,8 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 		bool bKeyPageScroll = false;
 		if( nCmdFuncID == F_0 ){
 			// 通常スクロールの時だけ適用
-			bHorizontal = IsSpecialScrollMode( GetDllShareData().m_Common.m_sGeneral.m_nHorizontalScrollByWheel );
-			bKeyPageScroll = IsSpecialScrollMode( GetDllShareData().m_Common.m_sGeneral.m_nPageScrollByWheel );
+			bHorizontal = IsSpecialScrollMode( ViewSettings().m_sGeneral.m_nHorizontalScrollByWheel );
+			bKeyPageScroll = IsSpecialScrollMode( ViewSettings().m_sGeneral.m_nPageScrollByWheel );
 		}
 
 		// 2013.05.30 Moca ホイールスクロールにキー割り当て
@@ -1346,15 +1339,15 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 		if( nFuncID != F_0 ){
 		}else if( bHorizontalMsg ){
 			if( nScrollCode == SB_LINEUP ){
-				nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELLEFT].m_nFuncCodeArr[nIdx];
+				nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELLEFT].Function(nIdx);
 			}else{
-				nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELRIGHT].m_nFuncCodeArr[nIdx];
+				nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELRIGHT].Function(nIdx);
 			}
 		}else{
 			if( nScrollCode == SB_LINEUP ){
-				nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELUP].m_nFuncCodeArr[nIdx];
+				nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELUP].Function(nIdx);
 			}else{
-				nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELDOWN].m_nFuncCodeArr[nIdx];
+				nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_WHEELDOWN].Function(nIdx);
 			}
 		}
 		bool bExecCmd = false;
@@ -1386,7 +1379,7 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 		}
 
 		/* マウスホイールによるスクロール行数をレジストリから取得 */
-		nRollLineNum = 3;
+		int nRollLineNum = 3;
 
 		/* レジストリの存在チェック */
 		// 2006.06.03 Moca ReadRegistry に書き換え
@@ -1418,9 +1411,9 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 		if( -1 == nRollLineNum || bKeyPageScroll ){
 			/* 「1画面分スクロールする」 */
 			if( bHorizontal ){
-				nRollLineNum = (Int)GetTextArea().m_nViewColNum - 1;	// 表示域の桁数
+				nRollLineNum = (Int)GetTextArea().VisibleColumns() - 1;	// 表示域の桁数
 			}else{
-				nRollLineNum = (Int)GetTextArea().m_nViewRowNum - 1;	// 表示域の行数
+				nRollLineNum = (Int)GetTextArea().VisibleRows() - 1;	// 表示域の行数
 			}
 		}
 		else{
@@ -1436,14 +1429,14 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 		if( bKeyPageScroll ){
 			if( bHorizontal ){
 				// ホイール操作による横スクロールあり
-				GetEditWnd().SetHScrollByWheel( TRUE );
+				Frame().SetHScrollByWheel( TRUE );
 			}
 			// ホイール操作によるページスクロールあり
-			GetEditWnd().SetPageScrollByWheel( TRUE );
+			Frame().SetPageScrollByWheel( TRUE );
 		}else{
 			if( bHorizontal ){
 				// ホイール操作による横スクロールあり
-				GetEditWnd().SetHScrollByWheel( TRUE );
+				Frame().SetHScrollByWheel( TRUE );
 			}
 		}
 
@@ -1464,17 +1457,17 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 			if( nFuncID != F_0 ){
 				// スクロール変化量分コマンド実行(zDeltaが120あたりで1回)
 				for( int i2 = 0; i2 < nRollNum; i2++ ){
-					::PostMessageCmd( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ),  (LPARAM)nullptr );
+					DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Queued);
 				}
 			}
 			return bHorizontalMsg ? TRUE: 0;
 		}
 
-		const bool bSmooth = !! GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScroll_Smooth;
+		const bool bSmooth = !! ViewSettings().m_sGeneral.m_nRepeatedScroll_Smooth;
 		const int nRollActions = bSmooth ? nRollNum : 1;
 		int nCount = ((nScrollCode == SB_LINEUP) ? -1 : 1) * (bSmooth ? 1 : nRollNum);		// 1回あたりのスクロール数(縦横混在)
 
-		for( i = 0; i < nRollActions; ++i ){
+		for( int i = 0; i < nRollActions; ++i ){
 			//	Sep. 11, 2004 genta 同期スクロール行数
 			if( bHorizontal ){
 				const CLayoutXInt layoutCount = nCount * GetTextMetrics().GetLayoutXDefault();
@@ -1485,24 +1478,6 @@ LRESULT CEditView::OnMOUSEWHEEL2( WPARAM wParam, [[maybe_unused]] LPARAM lParam,
 		}
 	}
 	return bHorizontalMsg ? TRUE: 0;
-}
-
-/*! 垂直マウススクロール
-*/
-LRESULT CEditView::OnMOUSEWHEEL( WPARAM wParam, LPARAM lParam )
-{
-	return OnMOUSEWHEEL2( wParam, lParam, false, F_0 );
-}
-
-/*! 水平マウススクロール
-	@note http://msdn.microsoft.com/en-us/library/ms997498.aspx
-	Best Practices for Supporting Microsoft Mouse and Keyboard Devices
-	によると、WM_MOUSEHWHEELを処理した場合はTRUEを返す必要があるそうです。
-	MSDNのWM_MOUSEHWHEEL Messageのページは間違っているので注意。
-*/
-LRESULT CEditView::OnMOUSEHWHEEL( WPARAM wParam, LPARAM lParam )
-{
-	return OnMOUSEWHEEL2( wParam, lParam, true, F_0 );
 }
 
 /*!
@@ -1558,7 +1533,7 @@ bool CEditView::IsSpecialScrollMode( int nSelect )
 }
 
 /* マウス左ボタン開放のメッセージ処理 */
-void CEditView::OnLBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] int xPos, [[maybe_unused]] int yPos )
+void CEditView::OnLBUTTONUP( [[maybe_unused]] cxx::WindowMessage::Word fwKeys, [[maybe_unused]] int xPos, [[maybe_unused]] int yPos )
 {
 //	MYTRACE( L"OnLBUTTONUP()\n" );
 
@@ -1566,14 +1541,14 @@ void CEditView::OnLBUTTONUP( [[maybe_unused]] WPARAM fwKeys, [[maybe_unused]] in
 	if( GetSelectionInfo().IsMouseSelecting() ){	/* 範囲選択中 */
 		/* マウス キャプチャを解放 */
 		::ReleaseCapture();
-		GetCaret().ShowCaret_( GetHwnd() ); // 2002/07/22 novice
+		GetCaret().ShowNativeCaret(); // 2002/07/22 novice
 
 		GetSelectionInfo().SelectEnd();
 
 		// 20100715 Moca マウスクリック座標をリセット
 		m_cMouseDownPos.Set(-INT_MAX, -INT_MAX);
 
-		GetCaret().m_cUnderLine.UnderLineUnLock();
+		GetCaret().EndMouseSelection();
 		if( GetSelectionInfo().GetSelectionRange().IsOne() ){
 			/* 現在の選択範囲を非選択状態に戻す */
 			GetSelectionInfo().DisableSelectArea( true );
@@ -1599,7 +1574,7 @@ void CEditView::NavigateMiniMapToPointer(int y, bool centerViewport)
 	const auto target = centerViewport
 		? geometry.CenteredEditorTopForY(mappedY)
 		: geometry.YToLine(mappedY);
-	CEditView& activeView = GetEditWnd().GetActiveView();
+	CEditView& activeView = Frame().GetActiveView();
 	const auto boundedTarget = CLayoutInt(static_cast<int>((std::min)(target,
 		static_cast<std::int64_t>(INT_MAX))));
 	activeView.SyncScrollV(activeView.ScrollAtV(boundedTarget));
@@ -1619,15 +1594,14 @@ void CEditView::OnMiniMapMouseLeave()
 /* ShellExecuteを呼び出すプロシージャ */
 static unsigned __stdcall ShellExecuteProc( LPVOID lpParameter )
 {
-	LPWSTR pszFile = (LPWSTR)lpParameter;
-	::ShellExecute( nullptr, L"open", pszFile, nullptr, nullptr, SW_SHOW );
-	free( pszFile );
+	std::unique_ptr<wchar_t, decltype(&std::free)> file(static_cast<LPWSTR>(lpParameter), &std::free);
+	::ShellExecute( nullptr, L"open", file.get(), nullptr, nullptr, SW_SHOW );
 	return 0;
 }
 
 // マウス左ボタンダブルクリック
 // 2007.01.18 kobake IsCurrentPositionURL仕様変更に伴い、処理の書き換え
-void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
+void CEditView::OnLBUTTONDBLCLK( cxx::WindowMessage::Word fwKeys, int _xPos , int _yPos )
 {
 	CMyPoint ptMouse(_xPos,_yPos);
 
@@ -1671,8 +1645,10 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 				unsigned int nThreadId;
 				LPCWSTR szUrl = strOPEN.c_str();
 				LPWSTR szUrlDup = _wcsdup( szUrl );
-				HANDLE hThread = (HANDLE)_beginthreadex( nullptr, 0, ShellExecuteProc, (LPVOID)szUrlDup, 0, &nThreadId );
-				if( hThread != INVALID_HANDLE_VALUE ){
+				if (!szUrlDup) return;
+				const auto hThread = reinterpret_cast<HANDLE>(
+					_beginthreadex(nullptr, 0, ShellExecuteProc, szUrlDup, 0, &nThreadId));
+				if (hThread) {
 					// ユーザーのURL起動指示に反応した目印としてちょっとの時間だけ砂時計カーソルを表示しておく
 					// ShellExecute は即座にエラー終了することがちょくちょくあるので WaitForSingleObject ではなく Sleep を使用（ex.存在しないパスの起動）
 					// 【補足】いずれの API でも待ちを長め（2～3秒）にするとなぜか Web ブラウザ未起動からの起動が重くなる模様（PCタイプ, XP/Vista, IE/FireFox に関係なく）
@@ -1688,8 +1664,8 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 
 		/* GREP出力モードまたはデバッグモード かつ マウス左ボタンダブルクリックでタグジャンプ の場合 */
 		//	2004.09.20 naoh 外部コマンドの出力からTagjumpできるように
-		const auto searchSettings = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot();
-		if( (CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode || CAppMode::getInstance()->IsDebugMode()) && searchSettings.TagJumpOnDoubleClick() ){
+		const auto searchSettings = legacy::shareddata::OpenSharedDataCapabilities(*Frame().GetShareData()).SearchSettings().Snapshot();
+		if( (GetDocument()->IsGrepMode() || CAppMode::getInstance()->IsDebugMode()) && searchSettings.TagJumpOnDoubleClick() ){
 			/* タグジャンプ機能 */
 			if( GetCommander().Command_TAGJUMP() ){
 				// 2013.05.27 タグジャンプ失敗時は通常の処理を実行する
@@ -1703,9 +1679,9 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 	int	nIdx = getCtrlKeyState();
 
 	/* マウス左クリックに対応する機能コードはm_Common.m_pKeyNameArr[?]に入っている 2007.11.15 nasukoji */
-	EFunctionCode	nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[
+	EFunctionCode	nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[
 		m_dwTripleClickCheck ? MOUSEFUNCTION_QUADCLICK : MOUSEFUNCTION_DOUBLECLICK
-	].m_nFuncCodeArr[nIdx];
+	].Function(nIdx);
 	if(m_dwTripleClickCheck){
 		// 非選択状態にした後左クリックしたことにする
 		// すべて選択の場合は、3.5クリック時の選択状態保持とドラッグ開始時の
@@ -1717,7 +1693,7 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 
 		if(! nFuncID){
 			m_dwTripleClickCheck = 0;	// トリプルクリックチェック OFF
-			nFuncID = GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_DOUBLECLICK].m_nFuncCodeArr[nIdx];
+			nFuncID = ViewSettings().m_sKeyBind.m_pKeyNameArr[MOUSEFUNCTION_DOUBLECLICK].Function(nIdx);
 			OnLBUTTONDOWN( fwKeys, ptMouse.x , ptMouse.y );	// カーソルをクリック位置へ移動する
 		}
 	}
@@ -1725,7 +1701,7 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 	if( nFuncID != 0 ){
 		/* コマンドコードによる処理振り分け */
 		//	May 19, 2006 genta マウスからのメッセージはCMD_FROM_MOUSEを上位ビットに入れて送る
-		::SendMessageCmd( ::GetParent( m_hwndParent ), WM_COMMAND, MAKELONG( nFuncID, CMD_FROM_MOUSE ),  (LPARAM)nullptr );
+		DispatchMouseCommand(m_hwndParent, nFuncID, MouseDelivery::Immediate);
 	}
 
 	// 2007.10.06 nasukoji	クアドラプルクリック時もここで抜ける
@@ -1739,7 +1715,7 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 	m_dwTripleClickCheck = ::GetTickCount();
 
 	// ダブルクリック位置として記憶
-	GetSelectionInfo().m_ptMouseRollPosOld = ptMouse;	// マウス範囲選択前回位置(XY座標)
+	GetSelectionInfo().RememberMousePosition(ptMouse);	// マウス範囲選択前回位置(XY座標)
 
 	/*	2007.07.09 maru 機能コードの判定を追加
 		ダブルクリックからのドラッグでは単語単位の範囲選択(エディタの一般的動作)になるが
@@ -1752,14 +1728,14 @@ void CEditView::OnLBUTTONDBLCLK( WPARAM fwKeys, int _xPos , int _yPos )
 	/* 範囲選択開始 & マウスキャプチャ */
 	GetSelectionInfo().SelectBeginWord();
 
-	if( GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
+	if( ViewSettings().m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
 		/* ALTキーが押されていたか */
 		if( ApiWrap::GetKeyState_Alt() ){
 			GetSelectionInfo().SetBoxSelect(true);	/* 矩形範囲選択中 */
 		}
 	}
 	::SetCapture( GetHwnd() );
-	GetCaret().HideCaret_( GetHwnd() ); // 2002/07/22 novice
+	GetCaret().HideNativeCaret(); // 2002/07/22 novice
 	if( GetSelectionInfo().IsTextSelected() ){
 		/* 常時選択範囲の範囲 */
 		GetSelectionInfo().SetSelectionAnchorTo( GetSelectionInfo().GetSelectionRange().GetTo() );
@@ -1780,7 +1756,7 @@ STDMETHODIMP CEditView::DragEnter( LPDATAOBJECT pDataObject, DWORD dwKeyState, P
 {
 	DEBUG_TRACE( L"CEditView::DragEnter()\n" );
 	//「OLEによるドラッグ & ドロップを使う」オプションが無効の場合にはドロップを受け付けない
-	if(!GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DragDrop)return E_UNEXPECTED;
+	if(!ViewSettings().m_sEdit.m_bUseOLE_DragDrop)return E_UNEXPECTED;
 
 	//編集禁止の場合はドロップを受け付けない
 	if(!m_pcEditDoc->IsEditable())return E_UNEXPECTED;
@@ -1798,11 +1774,11 @@ STDMETHODIMP CEditView::DragEnter( LPDATAOBJECT pDataObject, DWORD dwKeyState, P
 	}
 
 	/* 自分をアクティブペインにする */
-	GetEditWnd().SetActivePane( m_nMyIndex );
+	Frame().SetActivePane( m_nMyIndex );
 
 	// 現在のカーソル位置を記憶する	// 2007.12.09 ryoji
 	m_ptCaretPos_DragEnter = GetCaret().GetCaretLayoutPos();
-	m_nCaretPosX_Prev_DragEnter = GetCaret().m_nCaretPosX_Prev;
+	m_nCaretPosX_Prev_DragEnter = GetCaret().PreferredColumn();
 
 	// ドラッグデータは矩形か
 	m_bDragBoxData = IsDataAvailable( pDataObject, (CLIPFORMAT)::RegisterClipboardFormat( L"MSDEVColumnSelect" ) );
@@ -1827,7 +1803,7 @@ STDMETHODIMP CEditView::DragOver( DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect
 
 	*pdwEffect = TranslateDropEffect( m_cfDragData, dwKeyState, pt, *pdwEffect );
 
-	CEditView* pcDragSourceView = GetEditWnd().GetDragSourceView();
+	CEditView* pcDragSourceView = Frame().GetDragSourceView();
 
 	// ドラッグ元が他ビューで、このビューのカーソルがドラッグ元の選択範囲内の場合は禁止マークにする
 	// ※自ビューのときは禁止マークにしない（他アプリでも多くはそうなっている模様）	// 2009.06.09 ryoji
@@ -1849,7 +1825,7 @@ STDMETHODIMP CEditView::DragLeave( void )
 	// DragEnter時のカーソル位置を復元	// 2007.12.09 ryoji
 	// ※範囲選択中のときに選択範囲とカーソルが分離すると変だから
 	GetCaret().MoveCursor( m_ptCaretPos_DragEnter, false );
-	GetCaret().m_nCaretPosX_Prev = m_nCaretPosX_Prev_DragEnter;
+	GetCaret().RememberColumn(m_nCaretPosX_Prev_DragEnter);
 	RedrawAll();	// ルーラー、アンダーライン、カーソル位置表示更新
 
 	// 非アクティブ時は表示状態を非アクティブに戻す	// 2007.12.09 ryoji
@@ -1899,7 +1875,7 @@ STDMETHODIMP CEditView::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL
 	}
 
 	// 外部からのドロップは以後の処理ではコピーと同様に扱う
-	CEditView* pcDragSourceView = GetEditWnd().GetDragSourceView();
+	CEditView* pcDragSourceView = Frame().GetDragSourceView();
 	bMove = (*pdwEffect == DROPEFFECT_MOVE) && pcDragSourceView;
 	bBoxData = m_bDragBoxData;
 
@@ -1911,7 +1887,7 @@ STDMETHODIMP CEditView::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL
 		// Note. ドラッグ元が他ビューでもマウス移動が速いと稀にここにくる可能性がありそう
 		*pdwEffect = DROPEFFECT_NONE;
 		GetCaret().MoveCursor( m_ptCaretPos_DragEnter, false );
-		GetCaret().m_nCaretPosX_Prev = m_nCaretPosX_Prev_DragEnter;
+		GetCaret().RememberColumn(m_nCaretPosX_Prev_DragEnter);
 		if( !IsDragSource() )	// ドラッグ元の場合はここでは再描画不要（DragDrop後処理のSetActivePaneで再描画される）
 			RedrawAll();	// ←主に以後の非アクティブ化に伴うアンダーライン消しのために一度更新して整合をとる
 		return S_OK;
@@ -1940,17 +1916,18 @@ STDMETHODIMP CEditView::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL
 		}
 		cmemBuf.SetString(text.data(), text.size()); // Preserve embedded NULs.
 	}else if( cf == CF_UNICODETEXT ){
-		cmemBuf.SetString( (wchar_t*)pData, wcsnlen( (wchar_t*)pData, nSize / sizeof(wchar_t) ) );
+		const auto* text = static_cast<const wchar_t*>(pData);
+		cmemBuf.SetString(text, wcsnlen(text, nSize / sizeof(wchar_t)));
 	}else{
 		CNativeA binary;
-		binary.SetString((char*)pData, nSize / sizeof(char));
-		auto pcCodeBase = std::unique_ptr<CCodeBase>(CCodeFactory::CreateCodeBase(ECodeType::CODE_SJIS, 0));
+		binary.SetString(static_cast<const char*>(pData), nSize);
+		auto pcCodeBase = CCodeFactory::CreateCodeBase(ECodeType::CODE_SJIS, 0);
 		pcCodeBase->CodeToUnicode(*binary._GetMemory(), &cmemBuf);
 	}
 
 	// アンドゥバッファの準備
 	if( nullptr == m_cCommander.GetOpeBlk() ){
-		m_cCommander.SetOpeBlk(new COpeBlk);
+		m_cCommander.EnsureOpeBlk();
 	}
 	m_cCommander.GetOpeBlk()->AddRef();
 
@@ -2039,7 +2016,7 @@ STDMETHODIMP CEditView::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL
 			}
 		}
 
-		GetCommander().Command_INSTEXT( true, cmemBuf.GetStringPtr(), cmemBuf.GetStringLength(), FALSE );
+		GetCommander().Command_INSTEXT(true, { cmemBuf.GetStringPtr(), cmemBuf.GetStringLength() });
 
 		// 挿入前のキャレット位置から挿入後のキャレット位置までを選択範囲にする
 		CLayoutPoint ptSelectFrom;
@@ -2122,7 +2099,7 @@ STDMETHODIMP CEditView::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL
 
 			// キャレットを移動する
 			GetCaret().MoveCursor( ptCaretPos_Old, true );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 
 			// 削除位置から移動先へのカーソル移動をアンドゥ操作に追加する	// 2008.03.26 ryoji
 			CLogicPoint ptBefore;
@@ -2131,7 +2108,7 @@ STDMETHODIMP CEditView::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL
 				&ptBefore
 			);
 			m_cCommander.GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					sDelLogic.GetFrom(),
 					GetCaret().GetCaretLogicPos()
 				)
@@ -2179,7 +2156,7 @@ STDMETHODIMP CEditView::PostMyDropFiles( LPDATAOBJECT pDataObject )
 		auto [pending, inserted] = m_pendingDropFiles.try_emplace(hDrop, static_cast<HGLOBAL>(nullptr));
 		if( !inserted ) return E_FAIL;
 		pending->second.reset(drop.release());
-		if( !::PostMessageAny(GetHwnd(), MYWM_DROPFILES, (WPARAM)hDrop, 0) ){
+		if( !::PostMessageAny(GetHwnd(), MYWM_DROPFILES, cxx::WindowMessage::ToWord(hDrop), 0) ){
 			m_pendingDropFiles.erase(pending);
 			return E_FAIL;
 		}
@@ -2189,45 +2166,60 @@ STDMETHODIMP CEditView::PostMyDropFiles( LPDATAOBJECT pDataObject )
 	return S_OK;
 }
 
+namespace {
+class ForegroundInput final {
+public:
+	ForegroundInput() noexcept
+		: m_current(::GetCurrentThreadId()),
+		  m_foreground(::GetWindowThreadProcessId(::GetForegroundWindow(), nullptr)),
+		  m_attached(m_foreground && m_current != m_foreground && ::AttachThreadInput(m_current, m_foreground, TRUE)) {}
+	ForegroundInput(const ForegroundInput&) = delete;
+	ForegroundInput& operator=(const ForegroundInput&) = delete;
+	~ForegroundInput()
+	{
+		if (m_attached) ::AttachThreadInput(m_current, m_foreground, FALSE);
+	}
+private:
+	const DWORD m_current;
+	const DWORD m_foreground;
+	const bool m_attached;
+};
+
+// Keep the editor out of the foreground. Release the temporary focus window
+// and input attachment before dispatching any command that may re-enter.
+int SelectFileDropAction()
+{
+	const ForegroundInput attachment;
+	cxx::ResourceHolder<&::DestroyWindow> focus{
+		::CreateWindowW(WC_STATIC, L"", 0, 0, 0, 0, 0, nullptr, nullptr, G_AppInstance(), nullptr) };
+	if (!focus) return IDCANCEL;
+	::SetFocus(focus.get());
+
+	POINT point{};
+	RECT area{};
+	if (!::GetCursorPos(&point) || !GetMonitorWorkRect(point, &area)) return IDCANCEL;
+	cxx::ResourceHolder<&::DestroyMenu> menu{ ::CreatePopupMenu() };
+	if (!menu) return IDCANCEL;
+	::InsertMenu(menu.get(), 0, MF_BYPOSITION | MF_STRING, 100, LS(STR_VIEW_MOUSE_MENU_PATH));
+	::InsertMenu(menu.get(), 1, MF_BYPOSITION | MF_STRING, 101, LS(STR_VIEW_MOUSE_MENU_FILE));
+	::InsertMenu(menu.get(), 2, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+	::InsertMenu(menu.get(), 3, MF_BYPOSITION | MF_STRING, 110, LS(STR_VIEW_MOUSE_MENU_OPEN));
+	::InsertMenu(menu.get(), 4, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+	::InsertMenu(menu.get(), 5, MF_BYPOSITION | MF_STRING, IDCANCEL, LS(STR_VIEW_MOUSE_MENU_CANCEL));
+	return ::TrackPopupMenu(menu.get(), TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD,
+		(point.x > area.left) ? point.x : area.left,
+		(point.y < area.bottom) ? point.y : area.bottom, 0, focus.get(), nullptr);
+}
+} // namespace
+
 /** 独自ドロップファイルメッセージ処理
 	@date 2008.06.20 ryoji 新規作成
 */
 void CEditView::OnMyDropFiles( HDROP hDrop )
 {
 	cxx::GlobalMemory ownedDrop(static_cast<HGLOBAL>(hDrop));
-	// 普通にメニュー操作ができるように入力状態をフォアグランドウィンドウにアタッチする
-	int nTid2 = ::GetWindowThreadProcessId( ::GetForegroundWindow(), nullptr );
-	int nTid1 = ::GetCurrentThreadId();
-	if( nTid1 != nTid2 ) ::AttachThreadInput( nTid1, nTid2, TRUE );
-
-	// ダミーの STATIC を作ってフォーカスを当てる（エディタが前面に出ないように）
-	HWND hwnd = ::CreateWindow(WC_STATIC, L"", 0, 0, 0, 0, 0, nullptr, nullptr, G_AppInstance(), nullptr );
-	::SetFocus(hwnd);
-
-	// メニューを作成する
-	POINT pt;
-	::GetCursorPos( &pt );
-	RECT rcWork;
-	GetMonitorWorkRect( pt, &rcWork );	// モニタのワークエリア
-	HMENU hMenu = ::CreatePopupMenu();
-	::InsertMenu( hMenu, 0, MF_BYPOSITION | MF_STRING, 100, LS(STR_VIEW_MOUSE_MENU_PATH) );
-	::InsertMenu( hMenu, 1, MF_BYPOSITION | MF_STRING, 101, LS(STR_VIEW_MOUSE_MENU_FILE) );
-	::InsertMenu( hMenu, 2, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);	// セパレータ
-	::InsertMenu( hMenu, 3, MF_BYPOSITION | MF_STRING, 110, LS(STR_VIEW_MOUSE_MENU_OPEN) );
-	::InsertMenu( hMenu, 4, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);	// セパレータ
-	::InsertMenu( hMenu, 5, MF_BYPOSITION | MF_STRING, IDCANCEL, LS(STR_VIEW_MOUSE_MENU_CANCEL) );
-	int nId = ::TrackPopupMenu( hMenu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD,
-									( pt.x > rcWork.left )? pt.x: rcWork.left,
-									( pt.y < rcWork.bottom )? pt.y: rcWork.bottom,
-								0, hwnd, nullptr);
-	::DestroyMenu( hMenu );
-
-	::DestroyWindow( hwnd );
-
-	// 入力状態をデタッチする
-	if( nTid1 != nTid2 ) ::AttachThreadInput( nTid1, nTid2, FALSE );
-
-	ExecuteFileDropMenuAction(static_cast<HDROP>(ownedDrop.release()), nId);
+	const int action = SelectFileDropAction();
+	ExecuteFileDropMenuAction(static_cast<HDROP>(ownedDrop.release()), action);
 }
 
 void CEditView::ExecuteFileDropMenuAction(HDROP hDrop, int nId)
@@ -2236,9 +2228,9 @@ void CEditView::ExecuteFileDropMenuAction(HDROP hDrop, int nId)
 	// Execute the selected action while retaining or transferring drop ownership.
 	switch( nId ){
 	case 110: // The receiving edit window owns and releases WM_DROPFILES data.
-		if( const auto hwnd = GetEditWnd().GetHwnd(); ::IsWindow(hwnd) ){
+		if( const auto hwnd = GetDocument()->RequireEditorWindow().GetHwnd(); ::IsWindow(hwnd) ){
 			(void)ownedDrop.release();
-			::SendMessageAny(hwnd, WM_DROPFILES, (WPARAM)hDrop, 0);
+			::SendMessageAny(hwnd, WM_DROPFILES, cxx::WindowMessage::ToWord(hDrop), 0);
 		}
 		break;
 
@@ -2290,7 +2282,7 @@ void CEditView::ExecuteFileDropMenuAction(HDROP hDrop, int nId)
 		}
 
 		// テキスト挿入
-		GetCommander().HandleCommand( F_INSTEXT_W, true, (LPARAM)cmemBuf.GetStringPtr(), cmemBuf.GetStringLength(), TRUE, 0 );
+		GetCommander().HandleCommand( F_INSTEXT_W, true, cxx::WindowMessage::ToLong(cmemBuf.GetStringPtr()), cmemBuf.GetStringLength(), TRUE, 0 );
 
 		// 挿入前のキャレット位置から挿入後のキャレット位置までを選択範囲にする
 		CLayoutPoint ptSelectFrom;
@@ -2330,7 +2322,7 @@ DWORD CEditView::TranslateDropEffect( CLIPFORMAT cf, DWORD dwKeyState, [[maybe_u
 	if( cf == CF_HDROP )	// 2008.06.20 ryoji
 		return DROPEFFECT_LINK;
 
-	CEditView* pcDragSourceView = GetEditWnd().GetDragSourceView();
+	const CEditView* pcDragSourceView = Frame().GetDragSourceView();
 
 	// 2008.06.21 ryoji
 	// Win 98/Me 環境では外部からのドラッグ時に GetKeyState() ではキー状態を正しく取得できないため、
@@ -2353,7 +2345,7 @@ DWORD CEditView::TranslateDropEffect( CLIPFORMAT cf, DWORD dwKeyState, [[maybe_u
 
 bool CEditView::IsDragSource( void )
 {
-	return ( this == GetEditWnd().GetDragSourceView() );
+	return ( this == Frame().GetDragSourceView() );
 }
 
 /*!
@@ -2366,18 +2358,18 @@ void CEditView::DragSelection()
 {
 	/* 選択範囲のデータを取得 */
 	CNativeW cmemCurText;
-	if (GetSelectedData(&cmemCurText, FALSE, nullptr, FALSE, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy)) return;
+	if (GetSelectedData(&cmemCurText, FALSE, nullptr, FALSE, ViewSettings().m_sEdit.m_bAddCRLFWhenCopy)) return;
 
 	// 選択範囲からクリップボードデータを作成する
 	const auto data = std::make_unique<CDataObject>(cmemCurText.GetStringPtr(), cmemCurText.GetStringLength(), GetSelectionInfo().IsBoxSelecting());
 
 	// ドラッグ開始前のドキュメント操作番号を記憶する
-	const auto nOpe = GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer();
+	const auto nOpe = GetDocument()->m_cDocEditor.History().GetCurrentPointer();
 
 	CDropSource drop(true);
 
 	// ドラッグ元ビューを設定する
-	GetEditWnd().SetDragSourceView(this);
+	Frame().SetDragSourceView(this);
 
 	// ドロップ効果を定義する
 	DWORD desiredEffects = DROPEFFECT_COPY;	//コピー可能
@@ -2389,17 +2381,17 @@ void CEditView::DragSelection()
 	const auto actualEffects = drop.DoDragDrop(data.get(), desiredEffects);
 
 	// ドラッグ元ビューの設定を解除する
-	GetEditWnd().SetDragSourceView(nullptr);
+	Frame().SetDragSourceView(nullptr);
 
 	// 切り取りされた場合、元の選択範囲を削除する。（別のエディタに移動したときなど。）
-	if (actualEffects & DROPEFFECT_MOVE && nOpe == GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer()) {
-		GetEditWnd().SetActivePane(m_nMyIndex);
+	if (actualEffects & DROPEFFECT_MOVE && nOpe == GetDocument()->m_cDocEditor.History().GetCurrentPointer()) {
+		Frame().SetActivePane(m_nMyIndex);
 
 		// 移動範囲を削除する
 		// ドロップ先が移動を処理したが自ドキュメントにここまで変更が無い
 		// →ドロップ先は外部のウィンドウである
 		if (!GetCommander().GetOpeBlk()) {
-			GetCommander().SetOpeBlk(new COpeBlk);
+			GetCommander().EnsureOpeBlk();
 		}
 		GetCommander().GetOpeBlk()->AddRef();
 

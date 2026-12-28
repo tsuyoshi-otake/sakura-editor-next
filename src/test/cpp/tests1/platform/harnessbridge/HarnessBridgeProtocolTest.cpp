@@ -27,9 +27,37 @@ TEST(HarnessBridgeProtocol, EncodesAndDecodesFragmentedAndCoalescedFrames)
 	EXPECT_EQ(EHarnessBridgeDecodeOutcome::NeedMoreData, decoder.Feed(std::span(bytes).first(3)).outcome);
 	const auto result = decoder.Feed(std::span(bytes).subspan(3));
 	ASSERT_EQ(EHarnessBridgeDecodeOutcome::Decoded, result.outcome);
-	ASSERT_EQ(2u, result.frames.size());
-	EXPECT_EQ(EHarnessBridgeFrameKind::Hello, result.frames[0].header.kind);
-	EXPECT_EQ(7u, result.frames[1].header.requestId);
+	ASSERT_EQ(2u, result.Frames().size());
+	EXPECT_EQ(EHarnessBridgeFrameKind::Hello, result.Frames()[0].Header().Kind());
+	EXPECT_EQ(7u, result.Frames()[1].Header().RequestId());
+}
+
+TEST(HarnessBridgeProtocol, PreservesCompleteFramesAcrossASplitPrefixAndMalformedSuffix)
+{
+	const auto encoded = EncodeHarnessBridgeFrame(Frame(EHarnessBridgeFrameKind::OperationResponse,
+		EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Terminal));
+	ASSERT_EQ(EHarnessBridgeEncodeOutcome::Encoded, encoded.outcome);
+	std::vector<std::uint8_t> bytes;
+	for (int index = 0; index < 32; ++index)
+		bytes.insert(bytes.end(), encoded.bytes.begin(), encoded.bytes.end());
+	bytes.insert(bytes.end(), encoded.bytes.begin(), encoded.bytes.begin() + 2);
+	CHarnessBridgeFrameDecoder decoder;
+	const auto first = decoder.Feed(bytes);
+	ASSERT_EQ(EHarnessBridgeDecodeOutcome::Decoded, first.outcome);
+	ASSERT_EQ(32u, first.Frames().size());
+	for (const auto& frame : first.Frames()) EXPECT_EQ(7u, frame.Header().RequestId());
+
+	bytes.assign(encoded.bytes.begin() + 2, encoded.bytes.end());
+	bytes.insert(bytes.end(), 4, 0);
+	const auto second = decoder.Feed(bytes);
+	ASSERT_EQ(EHarnessBridgeDecodeOutcome::ZeroLengthFrame, second.outcome);
+	ASSERT_EQ(1u, second.Frames().size());
+	EXPECT_TRUE(decoder.IsFailed());
+	EXPECT_EQ(EHarnessBridgeDecodeOutcome::MalformedFrame, decoder.Feed(encoded.bytes).outcome);
+	decoder.Reset();
+	HarnessBridgeFrame single;
+	EXPECT_TRUE(decoder.Feed(encoded.bytes).TakeSingle(single));
+	EXPECT_EQ(7u, single.Header().RequestId());
 }
 
 TEST(HarnessBridgeProtocol, RejectsOversizeAndStickyInvalidFrames)
@@ -52,7 +80,7 @@ TEST(HarnessBridgeProtocol, BoundsFieldsAndRejectsInvalidUtf8AndDuplicateTags)
 	ASSERT_TRUE(wire);
 	const auto decoded = DecodeHarnessBridgeFields(*wire);
 	ASSERT_EQ(EHarnessBridgeFieldDecodeOutcome::Decoded, decoded.outcome);
-	EXPECT_EQ("safe", *GetHarnessBridgeUtf8Field(decoded.fields, EHarnessBridgeFieldTag::Diagnostic));
+	EXPECT_EQ("safe", *GetHarnessBridgeUtf8Field(decoded.Fields(), EHarnessBridgeFieldTag::Diagnostic));
 	HarnessBridgeFields invalid{ { static_cast<std::uint16_t>(EHarnessBridgeFieldTag::Payload), { 0xc0, 0xaf } } };
 	EHarnessBridgeFieldDecodeOutcome failure = EHarnessBridgeFieldDecodeOutcome::Decoded;
 	EXPECT_FALSE(GetHarnessBridgeUtf8Field(invalid, EHarnessBridgeFieldTag::Payload, &failure));

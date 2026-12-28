@@ -19,6 +19,7 @@
 class CDlgCompare;
 
 #include "dlg/CDialog.h"
+#include "dlg/ComparisonTargets.h"
 /*!
 	@brief ファイル比較ダイアログボックス
 */
@@ -28,17 +29,15 @@ public:
 	/*
 	||  Constructors
 	*/
-	CDlgCompare();
+	explicit CDlgCompare(bool tile = true);
 
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam,
-				 const WCHAR* pszPath, HWND* phwndCompareWnd );	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const WCHAR* pszPath,
+		cxx::WindowMessage::Handle& selected);	/* モーダルダイアログの表示 */
 
-	const WCHAR*	m_pszPath;
-	HWND*			m_phwndCompareWnd;
-	BOOL			m_bCompareAndTileHorz;/* 左右に並べて表示 */
+	[[nodiscard]] bool TileHorizontally() const noexcept { return m_bCompareAndTileHorz; }
 
 protected:
 	/*
@@ -47,16 +46,19 @@ protected:
 	BOOL OnBnClicked(int wID) override;
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
 
-	INT_PTR DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;	// 標準以外のメッセージを捕捉する
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnDestroy( void ) override;
-	BOOL OnSize( WPARAM wParam, LPARAM lParam ) override;
-	BOOL OnMinMaxInfo( LPARAM lParam );
+	BOOL OnSize(bool maximized) override;
+	BOOL OnMinMaxInfo(MINMAXINFO& limits) override;
 
 	void SetData( void ) override;	/* ダイアログデータの設定 */
 	int GetData( void ) override;	/* ダイアログデータの取得 */
 
 private:
+	dialog::ComparisonTargets m_targets;
+	std::wstring m_sourcePath;
+	cxx::WindowMessage::Handle m_selectedWindow = nullptr;
+	bool m_bCompareAndTileHorz;
 	POINT			m_ptDefaultSize;
 	RECT			m_rcItems[6];
 };

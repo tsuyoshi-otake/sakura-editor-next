@@ -41,14 +41,16 @@ inline constexpr char kAgentSessionRestoreStorageKey[] = "agentSessionRestore";
 
 class CControlPlatformProjectCatalogStore final : public workbench::projects::IProjectCatalogStore {
 public:
+	//! Require the caller to select a record. A missing key must never
+	//! route session or restore data into the project catalog.
 	CControlPlatformProjectCatalogStore(
 		platform::controlipc::CEditorControlPlatformRuntime& runtime,
 		std::string canonicalProfileId,
-		std::string key = kProjectCatalogStorageKey);
+		std::string key);
 	CControlPlatformProjectCatalogStore(
 		std::string canonicalProfileId,
 		workbench::projects::ControlPlatformProjectCatalogStoreDependencies dependencies,
-		std::string key = kProjectCatalogStorageKey);
+		std::string key);
 
 	workbench::projects::ProjectCatalogStoreLoadResult Load() override;
 	workbench::projects::ProjectCatalogStoreSaveResult Save(std::string payload) override;
@@ -56,12 +58,10 @@ public:
 private:
 	[[nodiscard]] std::optional<platform::storage::StorageAddress> Address() const noexcept;
 	[[nodiscard]] bool HasUsableDependencies() const noexcept;
-	[[nodiscard]] bool IsExpectedProfile(
-		const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept;
 
 	const std::string m_canonicalProfileId;
 	const std::string m_key;
 	const workbench::projects::ControlPlatformProjectCatalogStoreDependencies m_dependencies;
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::optional<platform::controlipc::EditorControlStorageCacheCoordinates> m_coordinates;
 };

@@ -19,30 +19,59 @@ FrameWindowTransaction::FrameWindowTransaction(
 {
 }
 
+FrameWindowTransactionTelemetry FrameWindowTransaction::Telemetry() const noexcept
+{
+	return {
+		.layoutTransactions = m_layoutTransactions,
+		.contentRequests = m_contentRequests,
+		.deviceTransactions = m_deviceTransactions,
+		.committedSurfaces = m_committedSurfaces,
+		.partialTransactions = m_partialTransactions,
+		.rejectedSurfaceOperations = m_rejectedSurfaceOperations,
+	};
+}
+
+template<typename Operation>
+FrameWindowTransactionResult FrameWindowTransaction::ApplyToOpenSurfaces(Operation operation) noexcept
+{
+	std::size_t accepted = 0;
+	std::size_t rejected = 0;
+	for (auto& surface : m_surfaces) {
+		if (!surface->IsOpen()) continue;
+		if (operation(*surface).Accepted()) ++accepted;
+		else ++rejected;
+	}
+	if (rejected != 0) {
+		m_rejectedSurfaceOperations += rejected;
+		++m_partialTransactions;
+		return { EFrameWindowTransactionStatus::Partial, accepted, rejected };
+	}
+	return { EFrameWindowTransactionStatus::Succeeded, accepted, 0 };
+}
+
 FrameWindowTransactionResult FrameWindowTransaction::OpenSurface(
-	const FrameWindowSurfaceSpec& spec,
-	const std::uint64_t surfaceLifetimeEpoch)
+	const FrameWindowSurfaceSpec& spec)
 {
 	if (m_closed) return {EFrameWindowTransactionStatus::Closed};
 	if (spec.surfaceId == 0 || spec.hostId.empty()
-		|| surfaceLifetimeEpoch == 0) {
+		|| spec.surfaceLifetimeEpoch == 0) {
 		return {EFrameWindowTransactionStatus::Invalid};
 	}
 	if (auto* existing = Find(spec.surfaceId); existing != nullptr) {
-		if (existing->state.IsOpen()) {
+		if (existing->IsOpen()) {
 			return {EFrameWindowTransactionStatus::Invalid};
 		}
-		const auto reopened = existing->state.Open(spec.hostId, spec.visible,
-			surfaceLifetimeEpoch, m_layoutEpoch, m_deviceEpoch, 1);
+		const auto reopened = existing->Open(spec.hostId, spec.visible,
+			spec.surfaceLifetimeEpoch, m_layoutEpoch, m_deviceEpoch, 1);
 		return SingleResult(reopened);
 	}
 	if (m_surfaces.size() >= m_maximumSurfaceCount) {
 		return {EFrameWindowTransactionStatus::Full};
 	}
 
-	auto entry = std::make_unique<Entry>(spec.surfaceId);
-	const auto opened = entry->state.Open(spec.hostId, spec.visible,
-		surfaceLifetimeEpoch, m_layoutEpoch, m_deviceEpoch, 1);
+	auto entry = std::make_unique<FrameSurfaceCommitState>(spec.surfaceId);
+	const auto opened = entry->Open(spec.hostId, spec.visible,
+		spec.surfaceLifetimeEpoch, m_layoutEpoch, m_deviceEpoch, 1);
 	if (!opened.Accepted()) return SingleResult(opened);
 	m_surfaces.push_back(std::move(entry));
 	return {EFrameWindowTransactionStatus::Succeeded, 1, 0};
@@ -54,29 +83,16 @@ FrameWindowTransactionResult FrameWindowTransaction::CloseSurface(
 	if (m_closed) return {EFrameWindowTransactionStatus::Closed};
 	auto* entry = Find(surfaceId);
 	if (entry == nullptr) return {EFrameWindowTransactionStatus::UnknownSurface};
-	return SingleResult(entry->state.Close());
+	return SingleResult(entry->Close());
 }
 
 FrameWindowTransactionResult FrameWindowTransaction::Close() noexcept
 {
 	if (m_closed) return {EFrameWindowTransactionStatus::Closed};
-	FrameWindowTransactionResult result{
-		EFrameWindowTransactionStatus::Succeeded, 0, 0};
-	for (auto& entry : m_surfaces) {
-		if (!entry->state.IsOpen()) continue;
-		if (entry->state.Close().Accepted()) {
-			++result.acceptedSurfaceCount;
-		} else {
-			++result.rejectedSurfaceCount;
-			++m_telemetry.rejectedSurfaceOperations;
-		}
-	}
 	m_closed = true;
-	if (result.rejectedSurfaceCount != 0) {
-		result.status = EFrameWindowTransactionStatus::Partial;
-		++m_telemetry.partialTransactions;
-	}
-	return result;
+	return ApplyToOpenSurfaces([](FrameSurfaceCommitState& surface) noexcept {
+		return surface.Close();
+	});
 }
 
 FrameWindowTransactionResult FrameWindowTransaction::SetProjection(
@@ -86,17 +102,17 @@ FrameWindowTransactionResult FrameWindowTransaction::SetProjection(
 	if (m_closed) return {EFrameWindowTransactionStatus::Closed};
 	auto* entry = Find(surfaceId);
 	if (entry == nullptr) return {EFrameWindowTransactionStatus::UnknownSurface};
-	const auto before = entry->state.Snapshot();
-	const auto hostResult = entry->state.SetHost(hostId);
+	const auto before = entry->Snapshot();
+	const auto hostResult = entry->SetHost(hostId);
 	if (!hostResult.Accepted()) return SingleResult(hostResult);
-	const auto visibilityResult = entry->state.SetVisible(visible);
+	const auto visibilityResult = entry->SetVisible(visible);
 	if (!visibilityResult.Accepted()) return SingleResult(visibilityResult);
-	const auto after = entry->state.Snapshot();
+	const auto after = entry->Snapshot();
 	if (after.hostEpoch == before.hostEpoch
 		&& after.visibilityEpoch == before.visibilityEpoch) {
 		return {EFrameWindowTransactionStatus::Succeeded, 1, 0};
 	}
-	return SingleResult(entry->state.RequestCurrent());
+	return SingleResult(entry->RequestCurrent());
 }
 
 FrameWindowTransactionResult FrameWindowTransaction::BeginLayout() noexcept
@@ -106,24 +122,10 @@ FrameWindowTransactionResult FrameWindowTransaction::BeginLayout() noexcept
 		return {EFrameWindowTransactionStatus::Exhausted};
 	}
 	++m_layoutEpoch;
-	++m_telemetry.layoutTransactions;
-	FrameWindowTransactionResult result{
-		EFrameWindowTransactionStatus::Succeeded, 0, 0};
-	for (auto& entry : m_surfaces) {
-		if (!entry->state.IsOpen()) continue;
-		const auto requested = entry->state.NotifyLayoutEpoch(m_layoutEpoch);
-		if (requested.Accepted()) {
-			++result.acceptedSurfaceCount;
-		} else {
-			++result.rejectedSurfaceCount;
-			++m_telemetry.rejectedSurfaceOperations;
-		}
-	}
-	if (result.rejectedSurfaceCount != 0) {
-		result.status = EFrameWindowTransactionStatus::Partial;
-		++m_telemetry.partialTransactions;
-	}
-	return result;
+	++m_layoutTransactions;
+	return ApplyToOpenSurfaces([this](FrameSurfaceCommitState& surface) noexcept {
+		return surface.NotifyLayoutEpoch(m_layoutEpoch);
+	});
 }
 
 FrameWindowTransactionResult FrameWindowTransaction::NotifyContent(
@@ -132,8 +134,8 @@ FrameWindowTransactionResult FrameWindowTransaction::NotifyContent(
 	if (m_closed) return {EFrameWindowTransactionStatus::Closed};
 	auto* entry = Find(surfaceId);
 	if (entry == nullptr) return {EFrameWindowTransactionStatus::UnknownSurface};
-	++m_telemetry.contentRequests;
-	return SingleResult(entry->state.NotifyContent());
+	++m_contentRequests;
+	return SingleResult(entry->NotifyContent());
 }
 
 FrameWindowTransactionResult FrameWindowTransaction::SetDeviceEpoch(
@@ -143,24 +145,10 @@ FrameWindowTransactionResult FrameWindowTransaction::SetDeviceEpoch(
 	if (deviceEpoch == 0) return {EFrameWindowTransactionStatus::Invalid};
 	if (deviceEpoch < m_deviceEpoch) return {EFrameWindowTransactionStatus::Invalid};
 	m_deviceEpoch = deviceEpoch;
-	++m_telemetry.deviceTransactions;
-	FrameWindowTransactionResult result{
-		EFrameWindowTransactionStatus::Succeeded, 0, 0};
-	for (auto& entry : m_surfaces) {
-		if (!entry->state.IsOpen()) continue;
-		const auto requested = entry->state.NotifyDeviceEpoch(deviceEpoch);
-		if (requested.Accepted()) {
-			++result.acceptedSurfaceCount;
-		} else {
-			++result.rejectedSurfaceCount;
-			++m_telemetry.rejectedSurfaceOperations;
-		}
-	}
-	if (result.rejectedSurfaceCount != 0) {
-		result.status = EFrameWindowTransactionStatus::Partial;
-		++m_telemetry.partialTransactions;
-	}
-	return result;
+	++m_deviceTransactions;
+	return ApplyToOpenSurfaces([this](FrameSurfaceCommitState& surface) noexcept {
+		return surface.NotifyDeviceEpoch(m_deviceEpoch);
+	});
 }
 
 std::optional<FrameSurfaceAdapterSnapshot>
@@ -169,8 +157,8 @@ FrameWindowTransaction::CommitSurfaceGdi(
 {
 	auto* entry = Find(surfaceId);
 	if (m_closed || entry == nullptr) return std::nullopt;
-	auto committed = entry->state.CommitGdiFrame();
-	if (committed.has_value()) ++m_telemetry.committedSurfaces;
+	auto committed = entry->CommitGdiFrame();
+	if (committed.has_value()) ++m_committedSurfaces;
 	return committed;
 }
 
@@ -181,10 +169,10 @@ FrameWindowTransaction::CommitGdiBoundary()
 	if (m_closed) return committed;
 	committed.reserve(m_surfaces.size());
 	for (auto& entry : m_surfaces) {
-		auto snapshot = entry->state.CommitGdiFrame();
+		auto snapshot = entry->CommitGdiFrame();
 		if (!snapshot.has_value()) continue;
 		committed.push_back(std::move(*snapshot));
-		++m_telemetry.committedSurfaces;
+		++m_committedSurfaces;
 	}
 	return committed;
 }
@@ -194,7 +182,7 @@ FrameWindowTransaction::SurfaceSnapshot(const FrameSurfaceId surfaceId) const
 {
 	const auto* entry = Find(surfaceId);
 	if (entry == nullptr) return std::nullopt;
-	return entry->state.Snapshot();
+	return entry->Snapshot();
 }
 
 std::vector<FrameSurfaceAdapterSnapshot>
@@ -203,27 +191,27 @@ FrameWindowTransaction::Snapshots() const
 	std::vector<FrameSurfaceAdapterSnapshot> snapshots;
 	snapshots.reserve(m_surfaces.size());
 	for (const auto& entry : m_surfaces) {
-		snapshots.push_back(entry->state.Snapshot());
+		snapshots.push_back(entry->Snapshot());
 	}
 	return snapshots;
 }
 
-FrameWindowTransaction::Entry* FrameWindowTransaction::Find(
+FrameSurfaceCommitState* FrameWindowTransaction::Find(
 	const FrameSurfaceId surfaceId) noexcept
 {
-	for (const auto& entry : m_surfaces) {
-		if (entry->state.SurfaceId() == surfaceId) return entry.get();
-	}
-	return nullptr;
+	const auto match = std::ranges::find_if(m_surfaces, [surfaceId](const auto& entry) {
+		return entry->SurfaceId() == surfaceId;
+	});
+	return match != m_surfaces.end() ? match->get() : nullptr;
 }
 
-const FrameWindowTransaction::Entry* FrameWindowTransaction::Find(
+const FrameSurfaceCommitState* FrameWindowTransaction::Find(
 	const FrameSurfaceId surfaceId) const noexcept
 {
-	for (const auto& entry : m_surfaces) {
-		if (entry->state.SurfaceId() == surfaceId) return entry.get();
-	}
-	return nullptr;
+	const auto match = std::ranges::find_if(m_surfaces, [surfaceId](const auto& entry) {
+		return entry->SurfaceId() == surfaceId;
+	});
+	return match != m_surfaces.end() ? match->get() : nullptr;
 }
 
 FrameWindowTransactionResult FrameWindowTransaction::SingleResult(
@@ -232,7 +220,7 @@ FrameWindowTransactionResult FrameWindowTransaction::SingleResult(
 	if (result.Accepted()) {
 		return {EFrameWindowTransactionStatus::Succeeded, 1, 0};
 	}
-	++m_telemetry.rejectedSurfaceOperations;
+	++m_rejectedSurfaceOperations;
 	switch (result.status) {
 	case EFrameSurfaceAdapterStatus::Closed:
 		return {EFrameWindowTransactionStatus::Closed, 0, 1};

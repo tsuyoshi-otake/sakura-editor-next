@@ -1,6 +1,8 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "MessageDeadline.h"
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include "cxx/ResourceHolder.hpp"
@@ -129,9 +131,8 @@ std::string Narrow(std::wstring_view text)
 {
 	std::string narrow;
 	narrow.reserve(text.size());
-	for (const auto character : text) {
-		narrow.push_back(character < 0x80 ? static_cast<char>(character) : '?');
-	}
+	std::ranges::transform(text, std::back_inserter(narrow),
+		[](wchar_t character) { return character < 0x80 ? static_cast<char>(character) : '?'; });
 	return narrow;
 }
 
@@ -154,19 +155,12 @@ std::filesystem::path LiveCheckout()
 */
 class LivePackages final : public ipc::IControlSenpPackageSource {
 public:
-	LivePackages(std::wstring extensionId, std::wstring digest)
+	LivePackages(const std::wstring& extensionId, const std::wstring& digest)
 	{
-		senp::ExtensionDescriptor extension;
-		extension.id = std::move(extensionId);
-		extension.archiveSha256 = std::move(digest);
-		extension.installed = true;
-		extension.enabled = true;
-		extension.runtime.schemaVersion = 2;
-		extension.runtime.abi = L"sakura:senp/extension@3.0.0";
-		extension.runtime.capabilities = { L"workbench.views.tree", L"tools.github.repository.read" };
-		m_snapshot.state = senp::EManagementState::Ready;
-		m_snapshot.revision = 1;
-		m_snapshot.extensions = { std::move(extension) };
+		senp::ExtensionDescriptor extension({ .id = extensionId, .archiveSha256 = digest,
+		.installed = true, .enabled = true }, {}, {}, {}, {},
+		{ 2, L"sakura:senp/extension@3.0.0", {}, { L"workbench.views.tree", L"tools.github.repository.read" } });
+		m_snapshot = { senp::EManagementState::Ready, 1, { std::move(extension) } };
 	}
 	std::optional<senp::ManagementSnapshot> Refresh(const std::wstring&) override
 	{
@@ -202,17 +196,17 @@ public:
 		std::vector<ipc::ControlIpcFrame>& responses, std::chrono::milliseconds) override
 	{
 		if (!m_session) return Lost();
-		if (request.header.kind == ipc::EControlIpcKind::Hello) {
+		if (request.Header().Kind() == ipc::EControlIpcKind::Hello) {
 			auto hello = ipc::EncodeControlStorageHello(kAuthorityId);
 			if (!hello) return Lost();
 			responses.push_back({ { ipc::kControlIpcMajorVersion, ipc::kControlIpcMinorVersion,
 				ipc::EControlIpcKind::HelloAck,
 				ipc::EControlIpcFlags::Response | ipc::EControlIpcFlags::Terminal,
-				request.header.requestId, kEndpointGeneration }, std::move(*hello) });
+				request.Header().RequestId(), kEndpointGeneration }, std::move(*hello) });
 			return Ok();
 		}
 		auto dispatched = m_session->HandleFrame(kConnection, request);
-		responses = std::move(dispatched.responseFrames);
+		responses = std::move(dispatched).TakeResponseFrames();
 		return Ok();
 	}
 
@@ -267,7 +261,7 @@ protected:
 		ASSERT_TRUE(SUCCEEDED(m_apartment) || m_apartment == RPC_E_CHANGED_MODE);
 		INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_STANDARD_CLASSES };
 		ASSERT_TRUE(::InitCommonControlsEx(&controls));
-		const EditorDocumentIdentity identity{ .opaqueId = "senp-live-github-legacy" };
+		const auto identity = EditorDocumentIdentity::FromOpaque("senp-live-github-legacy");
 		ASSERT_EQ(EEditorOperationStatus::Succeeded, m_core.OpenResolvedInput({
 			.operation = { "senp-live-github.fixture.open" }, .input = { "legacy", identity },
 			.resolvedDocument = ResolvedEditorDocument{ identity, 7, true },
@@ -360,7 +354,7 @@ protected:
 
 		const auto folder = ::platform::uri::Uri::FromWindowsPath(checkout.native());
 		ASSERT_TRUE(folder) << "live checkout is not a path a workspace folder can name";
-		m_reads->DeclareWorkspace(1, 1, { folder.value->ToString() });
+		m_reads->DeclareWorkspace(1, 1, { folder.Value()->ToString() });
 
 		ASSERT_TRUE(m_control->RequestRefresh(kProfile));
 		ASSERT_TRUE(WaitFor([this] {
@@ -428,9 +422,10 @@ protected:
 	template<class Predicate>
 	bool Await(CSenpOwnerComposition& composition, Predicate predicate) const
 	{
-		const auto deadline = Clock::now() + kLiveDeadline;
+		::tests1::MessageDeadline deadline(static_cast<DWORD>(
+			std::chrono::duration_cast<std::chrono::milliseconds>(kLiveDeadline).count()));
 		bool wasLive = false;
-		while (Clock::now() < deadline) {
+		while (deadline.Pending()) {
 			if (!composition.Poll(Clock::now())) return false;
 			// An owner that retires mid-wait destroys its publication, and with
 			// it the target, the surfaces and the text pump the caller holds.
@@ -443,10 +438,27 @@ protected:
 			if (m_pump) m_pump();
 			Dispatch();
 			if (predicate()) return true;
-			(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 5, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+			if (!deadline.Wait(5)) break;
 		}
+		if (!deadline.Valid()) return false;
 		Dispatch();
 		return predicate();
+	}
+
+	// A failed or empty root cannot become populated without another request.
+	// Report the terminal immediately instead of obscuring it behind a 90 s timeout.
+	void ExpectPopulatedRoot(CSenpOwnerComposition& composition, tree::SenpTreeProvider& provider) const
+	{
+		provider.SetVisible(true, Clock::now());
+		ASSERT_TRUE(Await(composition, [&] {
+			const auto root = provider.Model().Node(L"");
+			return root && root->State() != tree::TreeChildrenState::Unrequested
+				&& root->State() != tree::TreeChildrenState::Loading;
+		})) << "root load did not finish";
+		const auto root = provider.Model().Node(L"");
+		ASSERT_TRUE(root);
+		ASSERT_FALSE(root->Children().empty()) << "root state=" << static_cast<int>(root->State())
+			<< " reason=" << static_cast<int>(root->Reason());
 	}
 
 	//! The publication a live owner is given: the production readonly target,
@@ -574,30 +586,28 @@ TEST_F(SenpLiveGitHub, RealIssuesAndPullRequestsReachTheTreeAndAnEditorSurface)
 		"$(github)", false, { layout::EViewContainerLocation::Sidebar } } },
 		std::move(trees), providers, target);
 	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, composition.Activate(Launch(extension),
-		extension.Digest(), std::move(publication), Clock::now()).status);
+		extension.Digest(), std::move(publication), Clock::now()).Status());
 	std::optional<senp::OwnerChangeResult> transition;
 	ASSERT_TRUE(Await(composition, [&] {
 		transition = composition.TakeTransition();
 		return transition.has_value();
 	}));
-	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->Status());
 	ASSERT_EQ(2U, providers.size());
 	ASSERT_NE(nullptr, target);
 
 	// Issues. The page is whatever the repository actually has open, so the test
 	// reads the ids back out of the tree rather than naming any of them.
 	const auto issues = providers.at(L"issues:github");
-	issues->SetVisible(true, Clock::now());
-	ASSERT_TRUE(Await(composition, [&] { return issues->Model().ItemCount() >= 1; }))
-		<< "no open issue reached the tree from the live repository";
+	ASSERT_NO_FATAL_FAILURE(ExpectPopulatedRoot(composition, *issues));
 	const auto issueRoot = issues->Model().Node(L"");
 	ASSERT_TRUE(issueRoot);
-	ASSERT_FALSE(issueRoot->children.empty());
-	const auto issueId = issueRoot->children.front();
+	ASSERT_FALSE(issueRoot->Children().empty());
+	const auto issueId = issueRoot->Children().front();
 	EXPECT_TRUE(issueId.starts_with(L"issue:")) << Narrow(issueId);
 	const auto issue = issues->Model().Node(issueId);
 	ASSERT_TRUE(issue);
-	EXPECT_FALSE(issue->item.label.empty());
+	EXPECT_FALSE(issue->Item().Label().empty());
 	const auto issueNumber = Suffix(issueId, 1);
 	ASSERT_FALSE(issueNumber.empty());
 
@@ -610,13 +620,11 @@ TEST_F(SenpLiveGitHub, RealIssuesAndPullRequestsReachTheTreeAndAnEditorSurface)
 	// Pull requests travel a different list and a different detail shape, and
 	// they are the half of this extension the issues path never exercises.
 	const auto pulls = providers.at(L"pr:github");
-	pulls->SetVisible(true, Clock::now());
-	ASSERT_TRUE(Await(composition, [&] { return pulls->Model().ItemCount() >= 1; }))
-		<< "no open pull request reached the tree from the live repository";
+	ASSERT_NO_FATAL_FAILURE(ExpectPopulatedRoot(composition, *pulls));
 	const auto pullRoot = pulls->Model().Node(L"");
 	ASSERT_TRUE(pullRoot);
-	ASSERT_FALSE(pullRoot->children.empty());
-	const auto pullId = pullRoot->children.front();
+	ASSERT_FALSE(pullRoot->Children().empty());
+	const auto pullId = pullRoot->Children().front();
 	EXPECT_TRUE(pullId.starts_with(L"pull:")) << Narrow(pullId);
 	const auto pullNumber = Suffix(pullId, 1);
 	ASSERT_FALSE(pullNumber.empty());
@@ -664,30 +672,28 @@ TEST_F(SenpLiveGitHub, RealWorkflowRunsAndOneRealJobLogReachTheTreeAndAnEditorSu
 		"$(play-circle)", false, { layout::EViewContainerLocation::Sidebar } } },
 		std::move(trees), providers, target);
 	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, composition.Activate(Launch(extension),
-		extension.Digest(), std::move(publication), Clock::now()).status);
+		extension.Digest(), std::move(publication), Clock::now()).Status());
 	std::optional<senp::OwnerChangeResult> transition;
 	ASSERT_TRUE(Await(composition, [&] {
 		transition = composition.TakeTransition();
 		return transition.has_value();
 	}));
-	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->Status());
 	ASSERT_EQ(2U, providers.size());
 	ASSERT_NE(nullptr, target);
 
 	const auto workflows = providers.at(L"github-actions.workflows");
-	workflows->SetVisible(true, Clock::now());
-	ASSERT_TRUE(Await(composition, [&] { return workflows->Model().ItemCount() >= 1; }))
-		<< "no workflow reached the tree from the live repository";
+	ASSERT_NO_FATAL_FAILURE(ExpectPopulatedRoot(composition, *workflows));
 	const auto workflowRoot = workflows->Model().Node(L"");
 	ASSERT_TRUE(workflowRoot);
-	ASSERT_FALSE(workflowRoot->children.empty());
+	ASSERT_FALSE(workflowRoot->Children().empty());
 
 	const auto expand = [&](const std::wstring& id) {
 		if (workflows->SetExpanded(id, true, Clock::now()) != tree::TreeResult::Applied) return false;
 		return Await(composition, [&] {
 			const auto node = workflows->Model().Node(id);
-			return node && node->state != tree::TreeChildrenState::Unrequested
-				&& node->state != tree::TreeChildrenState::Loading;
+			return node && node->State() != tree::TreeChildrenState::Unrequested
+				&& node->State() != tree::TreeChildrenState::Loading;
 		});
 	};
 	// A workflow that has never run has nothing below it, and a run still in
@@ -696,16 +702,24 @@ TEST_F(SenpLiveGitHub, RealWorkflowRunsAndOneRealJobLogReachTheTreeAndAnEditorSu
 	// attempt's jobs, and the log action is drawn only on a completed one. The
 	// walk fails only if no run in the repository has a completed job at all.
 	std::wstring jobId;
-	for (const auto& workflowId : workflowRoot->children) {
+	for (const auto& workflowId : workflowRoot->Children()) {
 		if (!workflowId.starts_with(L"workflow:")) continue;
 		ASSERT_TRUE(expand(workflowId)) << "expanding a workflow never settled";
-		const auto runs = workflows->Model().Node(workflowId)->children;
-		for (const auto& runId : runs) {
+		const auto workflow = workflows->Model().Node(workflowId);
+		ASSERT_TRUE(workflow);
+		ASSERT_NE(tree::TreeChildrenState::Failed, workflow->State()) << static_cast<int>(workflow->Reason());
+		for (const auto& runId : workflow->Children()) {
 			if (!runId.starts_with(L"run:")) continue;
 			ASSERT_TRUE(expand(runId)) << "expanding a run never settled";
-			for (const auto& id : workflows->Model().Node(runId)->children) {
-				if (id.starts_with(L"job:") && !workflows->ItemActions(id).empty()) { jobId = id; break; }
-			}
+			// Node returns an optional snapshot by value. Keep it alive for the
+			// entire loop, including the item-action lookup.
+			const auto run = workflows->Model().Node(runId);
+			ASSERT_TRUE(run);
+			ASSERT_NE(tree::TreeChildrenState::Failed, run->State()) << static_cast<int>(run->Reason());
+			const auto match = std::ranges::find_if(run->Children(), [&workflows](const auto& id) {
+				return id.starts_with(L"job:") && !workflows->ItemActions(id).empty();
+			});
+			if (match != run->Children().end()) jobId = *match;
 			if (!jobId.empty()) break;
 		}
 		if (!jobId.empty()) break;

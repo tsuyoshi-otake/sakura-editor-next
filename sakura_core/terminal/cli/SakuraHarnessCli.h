@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace terminal::cli {
@@ -33,19 +34,30 @@ inline constexpr std::chrono::milliseconds kSakuraHarnessMaximumOperationTimeout
 inline constexpr std::chrono::milliseconds kSakuraHarnessMaximumWait =
 	std::chrono::minutes(5);
 
-struct SakuraHarnessEnvironment final {
-	std::wstring endpoint;
-	std::wstring target;
-	std::wstring capability;
-	// The current bridge protocol has no authenticated endpoint-id field yet.
-	// Integrators may provide the broker identity here; message receive/ack and
-	// send fail closed when it is absent.
-	std::optional<platform::harnessbridge::HarnessEndpointId> endpointId;
+class SakuraHarnessEnvironment final {
+public:
+	SakuraHarnessEnvironment() = default;
+	SakuraHarnessEnvironment(std::wstring endpoint, std::wstring target, std::wstring capability,
+		std::optional<platform::harnessbridge::HarnessEndpointId> endpointId) noexcept
+		: m_endpoint(std::move(endpoint)), m_target(std::move(target)), m_capability(std::move(capability)),
+		  m_endpointId(std::move(endpointId)) {}
 
 	[[nodiscard]] bool IsComplete() const noexcept
 	{
-		return !endpoint.empty() && !target.empty() && !capability.empty();
+		return !m_endpoint.empty() && !m_target.empty() && !m_capability.empty();
 	}
+	[[nodiscard]] const std::wstring& Endpoint() const noexcept { return m_endpoint; }
+	[[nodiscard]] const std::wstring& Target() const noexcept { return m_target; }
+	[[nodiscard]] const std::wstring& Capability() const noexcept { return m_capability; }
+	// The bridge protocol has no authenticated endpoint-id field. Message
+	// operations require the broker identity to be provided separately.
+	[[nodiscard]] const auto& EndpointId() const noexcept { return m_endpointId; }
+
+private:
+	std::wstring m_endpoint;
+	std::wstring m_target;
+	std::wstring m_capability;
+	std::optional<platform::harnessbridge::HarnessEndpointId> m_endpointId;
 };
 
 enum class SakuraHarnessCommandKind : std::uint8_t {
@@ -59,23 +71,40 @@ enum class SakuraHarnessCommandKind : std::uint8_t {
 	RunWait,
 };
 
-struct SakuraHarnessCommand final {
-	SakuraHarnessCommandKind kind = SakuraHarnessCommandKind::Version;
-	std::string endpointName;
-	std::string capabilities;
-	platform::harnessbridge::EHarnessGrant grants = platform::harnessbridge::EHarnessGrant::None;
-	std::optional<platform::harnessbridge::HarnessEndpointId> endpoint;
-	std::optional<platform::harnessbridge::HarnessEndpointId> localEndpoint;
-	std::optional<platform::harnessbridge::HarnessMessageId> message;
-	std::optional<platform::harnessbridge::HarnessMessageId> replyTo;
-	std::optional<platform::harnessbridge::HarnessRunId> run;
-	std::string messageType;
-	std::size_t maximumMessages = 128;
-	std::chrono::milliseconds wait{};
-	bool waitSpecified = false;
-	bool timeoutSpecified = false;
-	std::optional<platform::harnessbridge::EHarnessRunTerminalStatus> runStatus;
-	bool payloadFromStdin = false;
+class SakuraHarnessParseResult;
+
+//! Only the parser assembles a command. In particular a missing wait differs
+//! from a requested zero delay, and grants come only from a validated list.
+class SakuraHarnessCommand final {
+public:
+	static constexpr std::size_t kMaximumMessages = 128;
+	[[nodiscard]] SakuraHarnessCommandKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] const auto& EndpointName() const noexcept { return m_endpointName; }
+	[[nodiscard]] auto Grants() const noexcept { return m_grants; }
+	[[nodiscard]] const auto& Endpoint() const noexcept { return m_endpoint; }
+	[[nodiscard]] const auto& LocalEndpoint() const noexcept { return m_localEndpoint; }
+	[[nodiscard]] const auto& Message() const noexcept { return m_message; }
+	[[nodiscard]] const auto& ReplyTo() const noexcept { return m_replyTo; }
+	[[nodiscard]] const auto& Run() const noexcept { return m_run; }
+	[[nodiscard]] const auto& MessageType() const noexcept { return m_messageType; }
+	[[nodiscard]] auto RequestedWait() const noexcept { return m_wait; }
+	[[nodiscard]] auto RunStatus() const noexcept { return m_runStatus; }
+	[[nodiscard]] bool PayloadFromStdin() const noexcept { return m_payloadFromStdin; }
+
+private:
+	friend SakuraHarnessParseResult ParseSakuraHarnessArguments(std::span<const std::wstring_view>) noexcept;
+	static SakuraHarnessParseResult ParseNarrowArguments(std::vector<std::string> arguments);
+
+	SakuraHarnessCommandKind m_kind{ SakuraHarnessCommandKind::Version };
+	std::string m_endpointName;
+	platform::harnessbridge::EHarnessGrant m_grants{ platform::harnessbridge::EHarnessGrant::None };
+	std::optional<platform::harnessbridge::HarnessEndpointId> m_endpoint, m_localEndpoint;
+	std::optional<platform::harnessbridge::HarnessMessageId> m_message, m_replyTo;
+	std::optional<platform::harnessbridge::HarnessRunId> m_run;
+	std::string m_messageType;
+	std::optional<std::chrono::milliseconds> m_wait;
+	std::optional<platform::harnessbridge::EHarnessRunTerminalStatus> m_runStatus;
+	bool m_payloadFromStdin{};
 };
 
 enum class SakuraHarnessParseOutcome : std::uint8_t {
@@ -85,9 +114,17 @@ enum class SakuraHarnessParseOutcome : std::uint8_t {
 	ResourceExhausted,
 };
 
-struct SakuraHarnessParseResult final {
-	SakuraHarnessParseOutcome outcome = SakuraHarnessParseOutcome::InvalidUsage;
-	SakuraHarnessCommand command;
+class SakuraHarnessParseResult final {
+public:
+	SakuraHarnessParseResult() = default;
+	SakuraHarnessParseResult(SakuraHarnessParseOutcome status, SakuraHarnessCommand command) noexcept
+		: outcome(status), m_command(std::move(command)) {}
+
+	const SakuraHarnessParseOutcome outcome = SakuraHarnessParseOutcome::InvalidUsage;
+	[[nodiscard]] const SakuraHarnessCommand& Command() const noexcept { return m_command; }
+
+private:
+	SakuraHarnessCommand m_command;
 };
 
 //! Narrow bridge seam used by the pure CLI and by standalone tests.

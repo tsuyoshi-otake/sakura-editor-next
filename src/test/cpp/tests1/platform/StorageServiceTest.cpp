@@ -8,6 +8,8 @@
 
 #include "platform/storage/CInMemoryStorageService.h"
 
+#include <algorithm>
+#include <iterator>
 #include <atomic>
 #include <memory>
 #include <limits>
@@ -22,16 +24,16 @@ namespace {
 
 StorageAddress ProfileAddress(std::string profileId, std::string key)
 {
-	return { .scope = EStorageScope::Profile, .scopeId = std::move(profileId),
-		.owner = "workbench.layout", .key = std::move(key) };
+	return { EStorageScope::Profile, std::move(profileId),
+		"workbench.layout", std::move(key) };
 }
 
 StorageMutationRequest Put(std::string operationId, StorageAddress address, std::string value,
 	std::optional<std::uint64_t> expectedRevision = std::nullopt)
 {
-	return { .operationId = std::move(operationId), .expectedRevision = expectedRevision,
-		.mutations = { StorageMutation{ .address = std::move(address),
-			.target = EStorageTarget::Machine, .value = std::move(value) } } };
+	return { std::move(operationId), expectedRevision,
+		{ StorageMutation{ std::move(address),
+			EStorageTarget::Machine, std::move(value) } } };
 }
 
 TEST(StorageService, CompareAndSetPreventsLostUpdate)
@@ -42,13 +44,13 @@ TEST(StorageService, CompareAndSetPreventsLostUpdate)
 	const auto first = storage.Apply(Put("writer-a", address, "bottom", 0));
 	const auto stale = storage.Apply(Put("writer-b", address, "right", 0));
 
-	EXPECT_EQ(EStorageMutationStatus::Succeeded, first.status);
-	EXPECT_EQ(1u, first.revision);
-	EXPECT_EQ(EStorageMutationStatus::Conflict, stale.status);
-	EXPECT_EQ(1u, stale.revision);
+	EXPECT_EQ(EStorageMutationStatus::Succeeded, first.Status());
+	EXPECT_EQ(1u, first.Revision());
+	EXPECT_EQ(EStorageMutationStatus::Conflict, stale.Status());
+	EXPECT_EQ(1u, stale.Revision());
 	const auto stored = storage.Find(address);
 	ASSERT_TRUE(stored);
-	EXPECT_EQ("bottom", stored->value);
+	EXPECT_EQ("bottom", stored->Value());
 }
 
 TEST(StorageService, ReplayedOperationIsIdempotentAndMismatchedReuseFails)
@@ -61,13 +63,38 @@ TEST(StorageService, ReplayedOperationIsIdempotentAndMismatchedReuseFails)
 	const auto replay = storage.Apply(request);
 	const auto mismatch = storage.Apply(Put("operation-1", address, "false", 1));
 
-	EXPECT_EQ(EStorageMutationStatus::Succeeded, first.status);
-	EXPECT_FALSE(first.replayed);
-	EXPECT_EQ(EStorageMutationStatus::Succeeded, replay.status);
-	EXPECT_TRUE(replay.replayed);
-	EXPECT_EQ(first.revision, replay.revision);
-	EXPECT_EQ(EStorageMutationStatus::Failed, mismatch.status);
-	EXPECT_EQ(1u, storage.Snapshot().revision);
+	EXPECT_EQ(EStorageMutationStatus::Succeeded, first.Status());
+	EXPECT_FALSE(first.Replayed());
+	EXPECT_EQ(EStorageMutationStatus::Succeeded, replay.Status());
+	EXPECT_TRUE(replay.Replayed());
+	EXPECT_EQ(first.Revision(), replay.Revision());
+	EXPECT_EQ(EStorageMutationStatus::Failed, mismatch.Status());
+	EXPECT_EQ(1u, storage.Snapshot().Revision());
+}
+
+TEST(StorageService, ReplayDoesNotExtendTheFifoWindowOrInvalidateYoungerReceipts)
+{
+	CInMemoryStorageService storage(1, 2);
+	const auto address = ProfileAddress("profile-a", "sidebar.visible");
+	const auto first = Put("operation-1", address, "first", 0);
+	const auto second = Put("operation-2", address, "second", 1);
+	const auto third = Put("operation-3", address, "third", 2);
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply(first).Status());
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply(second).Status());
+	ASSERT_TRUE(storage.Apply(first).Replayed());
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply(third).Status());
+
+	const auto younger = storage.Apply(second);
+	EXPECT_TRUE(younger.Replayed());
+	EXPECT_EQ(2u, younger.Revision());
+	const auto evicted = storage.Apply(first);
+	EXPECT_FALSE(evicted.Replayed());
+	EXPECT_EQ(EStorageMutationStatus::Conflict, evicted.Status());
+	EXPECT_TRUE(storage.Apply(third).Replayed());
+	const auto stored = storage.Find(address);
+	ASSERT_TRUE(stored);
+	EXPECT_EQ("third", stored->Value());
+	EXPECT_EQ(3u, storage.Snapshot().Revision());
 }
 
 TEST(StorageService, BatchIsAtomicAndPublishesOneRevision)
@@ -75,41 +102,40 @@ TEST(StorageService, BatchIsAtomicAndPublishesOneRevision)
 	CInMemoryStorageService storage(7);
 	const auto first = ProfileAddress("profile-a", "one");
 	const auto second = ProfileAddress("profile-a", "two");
-	StorageMutationRequest batch{ .operationId = "batch", .expectedRevision = 0,
-		.mutations = {
-			{ .address = first, .target = EStorageTarget::User, .value = "1" },
-			{ .address = second, .target = EStorageTarget::Machine, .value = "2" },
+	StorageMutationRequest batch{ "batch", 0,
+		{
+			{ first, EStorageTarget::User, "1" },
+			{ second, EStorageTarget::Machine, "2" },
 		} };
 
 	const auto result = storage.Apply(batch);
-	ASSERT_EQ(EStorageMutationStatus::Succeeded, result.status);
-	ASSERT_TRUE(result.changeBatch);
-	EXPECT_EQ(0u, result.changeBatch->baseRevision);
-	EXPECT_EQ(1u, result.changeBatch->revision);
-	EXPECT_EQ(7u, result.changeBatch->generation);
-	EXPECT_EQ(2u, result.changeBatch->changes.size());
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, result.Status());
+	ASSERT_TRUE(result.ChangeBatch());
+	EXPECT_EQ(0u, result.ChangeBatch()->BaseRevision());
+	EXPECT_EQ(1u, result.ChangeBatch()->Revision());
+	EXPECT_EQ(7u, result.ChangeBatch()->Generation());
+	EXPECT_EQ(2u, result.ChangeBatch()->Changes().size());
 	const auto firstEntry = storage.Find(first);
 	const auto secondEntry = storage.Find(second);
 	ASSERT_TRUE(firstEntry);
 	ASSERT_TRUE(secondEntry);
-	EXPECT_EQ(1u, firstEntry->revision);
-	EXPECT_EQ(EStorageTarget::User, firstEntry->target);
-	EXPECT_EQ(1u, secondEntry->revision);
+	EXPECT_EQ(1u, firstEntry->Revision());
+	EXPECT_EQ(EStorageTarget::User, firstEntry->Target());
+	EXPECT_EQ(1u, secondEntry->Revision());
 }
 
 TEST(StorageService, InvalidMutationLeavesWholeBatchUnchanged)
 {
 	CInMemoryStorageService storage;
-	StorageMutationRequest batch{ .operationId = "invalid-batch",
-		.mutations = {
-			{ .address = ProfileAddress("profile-a", "valid"), .value = "1" },
-			{ .address = StorageAddress{ EStorageScope::Workspace, {}, "owner", "invalid" }, .value = "2" },
+	StorageMutationRequest batch{ "invalid-batch", std::nullopt, {
+			{ ProfileAddress("profile-a", "valid"), EStorageTarget::Machine, "1" },
+			{ StorageAddress{ EStorageScope::Workspace, {}, "owner", "invalid" }, EStorageTarget::Machine, "2" },
 		} };
 
 	const auto result = storage.Apply(batch);
-	EXPECT_EQ(EStorageMutationStatus::Failed, result.status);
-	EXPECT_EQ(0u, storage.Snapshot().revision);
-	EXPECT_TRUE(storage.Snapshot().entries.empty());
+	EXPECT_EQ(EStorageMutationStatus::Failed, result.Status());
+	EXPECT_EQ(0u, storage.Snapshot().Revision());
+	EXPECT_TRUE(storage.Snapshot().Entries().empty());
 }
 
 TEST(StorageService, RejectsUnserializableRequestsBeforeChangingState)
@@ -118,41 +144,65 @@ TEST(StorageService, RejectsUnserializableRequestsBeforeChangingState)
 	const auto address = ProfileAddress("profile-a", "bounded");
 
 	auto badOperation = Put(std::string(kMaximumStorageOperationIdBytes + 1, 'o'), address, "value");
-	auto badTarget = Put("bad-target", address, "value");
-	badTarget.mutations.front().target = static_cast<EStorageTarget>(0xff);
+	const StorageMutationRequest badTarget{ "bad-target", std::nullopt,
+		{ { address, static_cast<EStorageTarget>(0xff), "value" } } };
 	auto badValue = Put("bad-value", address, std::string("\xc0\xaf", 2));
-	auto tooMany = Put("too-many", address, "value");
-	tooMany.mutations.assign(kMaximumStorageItems + 1,
-		StorageMutation{ .address = address, .target = EStorageTarget::Machine, .value = "value" });
+	const StorageMutationRequest tooMany{ "too-many", std::nullopt,
+		std::vector<StorageMutation>(kMaximumStorageItems + 1, { address, EStorageTarget::Machine, "value" }) };
 
-	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(badOperation).status);
-	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(badTarget).status);
-	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(badValue).status);
-	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(tooMany).status);
-	EXPECT_EQ(0U, storage.Snapshot().revision);
-	EXPECT_TRUE(storage.Snapshot().entries.empty());
+	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(badOperation).Status());
+	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(badTarget).Status());
+	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(badValue).Status());
+	EXPECT_EQ(EStorageMutationStatus::Failed, storage.Apply(tooMany).Status());
+	EXPECT_EQ(0U, storage.Snapshot().Revision());
+	EXPECT_TRUE(storage.Snapshot().Entries().empty());
+}
+
+TEST(StorageService, RemovalAndReplayRetainTheOriginalTargetAndReceipt)
+{
+	CInMemoryStorageService storage;
+	const auto address = ProfileAddress("profile-a", "sidebar");
+	const StorageMutationRequest create{ "create", 0, { { address, EStorageTarget::User, "left" } } };
+	const StorageMutationRequest remove{ "remove", 1, { { address, EStorageTarget::Machine, std::nullopt } } };
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply(create).Status());
+	const auto removed = storage.Apply(remove);
+	ASSERT_TRUE(removed.ChangeBatch());
+	ASSERT_EQ(1U, removed.ChangeBatch()->Changes().size());
+	const auto& deletion = removed.ChangeBatch()->Changes().front();
+	EXPECT_EQ(EStorageTarget::User, deletion.Target());
+	EXPECT_FALSE(deletion.Entry());
+	EXPECT_FALSE(storage.Find(address));
+
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply(Put("later", address, "new", 2)).Status());
+	const auto replay = storage.Apply(remove);
+	EXPECT_TRUE(replay.Replayed());
+	EXPECT_EQ(removed.Revision(), replay.Revision());
+	EXPECT_EQ(removed.ChangeBatch(), replay.ChangeBatch());
+	EXPECT_EQ(3U, storage.Snapshot().Revision());
+	ASSERT_TRUE(storage.Find(address));
+	EXPECT_EQ("new", storage.Find(address)->Value());
 }
 
 TEST(StorageService, EnforcesSnapshotCapacityBeforeCommit)
 {
 	CInMemoryStorageService storage;
-	StorageMutationRequest fill{ .operationId = "fill", .expectedRevision = 0 };
-	fill.mutations.reserve(kMaximumStorageItems);
+	std::vector<StorageMutation> mutations;
+	mutations.reserve(kMaximumStorageItems);
 	for (std::size_t index = 0; index < kMaximumStorageItems; ++index) {
-		fill.mutations.push_back({
-			.address = ProfileAddress("profile-a", "key-" + std::to_string(index)),
-			.target = EStorageTarget::Machine,
-			.value = "value",
+		mutations.push_back({
+			ProfileAddress("profile-a", "key-" + std::to_string(index)),
+			EStorageTarget::Machine,
+			"value",
 		});
 	}
-	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply(fill).status);
-	ASSERT_EQ(kMaximumStorageItems, storage.Snapshot().entries.size());
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, storage.Apply({ "fill", 0, std::move(mutations) }).Status());
+	ASSERT_EQ(kMaximumStorageItems, storage.Snapshot().Entries().size());
 
 	const auto overflow = storage.Apply(Put(
 		"overflow", ProfileAddress("profile-a", "one-more"), "value", 1));
-	EXPECT_EQ(EStorageMutationStatus::Failed, overflow.status);
-	EXPECT_EQ(1U, overflow.revision);
-	EXPECT_EQ(kMaximumStorageItems, storage.Snapshot().entries.size());
+	EXPECT_EQ(EStorageMutationStatus::Failed, overflow.Status());
+	EXPECT_EQ(1U, overflow.Revision());
+	EXPECT_EQ(kMaximumStorageItems, storage.Snapshot().Entries().size());
 	EXPECT_FALSE(storage.Find(ProfileAddress("profile-a", "one-more")));
 }
 
@@ -164,58 +214,64 @@ TEST(StorageService, RevisionAndGenerationExhaustionAreExplicitAndDoNotWrap)
 	const auto failed = revisionExhausted.Apply(request);
 	const auto replay = revisionExhausted.Apply(request);
 
-	EXPECT_EQ(EStorageMutationStatus::Failed, failed.status);
-	EXPECT_EQ(maximum, failed.revision);
-	EXPECT_FALSE(failed.replayed);
-	EXPECT_TRUE(replay.replayed);
-	EXPECT_TRUE(revisionExhausted.Snapshot().entries.empty());
+	EXPECT_EQ(EStorageMutationStatus::Failed, failed.Status());
+	EXPECT_EQ(maximum, failed.Revision());
+	EXPECT_FALSE(failed.Replayed());
+	EXPECT_TRUE(replay.Replayed());
+	EXPECT_TRUE(revisionExhausted.Snapshot().Entries().empty());
 
 	CInMemoryStorageService generationExhausted(maximum);
 	EXPECT_EQ(0U, generationExhausted.RestartGeneration());
-	EXPECT_EQ(maximum, generationExhausted.Snapshot().generation);
+	EXPECT_EQ(maximum, generationExhausted.Snapshot().Generation());
 }
 
 TEST(StorageService, ChangeSubscriptionsPublishOnlyCommittedBatchesInRegistrationAndMutationOrder)
 {
 	CInMemoryStorageService storage(9);
+	const auto empty = storage.WatchChanges({});
+	EXPECT_EQ(EStorageWatchRejection::EmptyCallback, empty.Rejection());
+	EXPECT_FALSE(empty.IsSubscribed());
+	empty.Unsubscribe();
+
 	std::vector<std::string> firstListener;
 	std::vector<std::string> secondListener;
-	const auto first = storage.Subscribe([&firstListener](const StorageChangeBatch& batch) {
-		for (const auto& change : batch.changes) {
-			firstListener.push_back(change.address.key + ":"
-				+ (change.target == EStorageTarget::User ? "user" : "machine"));
-		}
+	const auto first = storage.WatchChanges([&firstListener](const StorageChangeBatch& batch) {
+		std::ranges::transform(batch.Changes(), std::back_inserter(firstListener), [](const auto& change) {
+			return change.Address().Key() + ":" + (change.Target() == EStorageTarget::User ? "user" : "machine");
+		});
 	});
-	const auto second = storage.Subscribe([&secondListener](const StorageChangeBatch& batch) {
-		secondListener.push_back(std::to_string(batch.generation) + ":"
-			+ std::to_string(batch.baseRevision) + ":" + std::to_string(batch.revision));
+	auto second = storage.WatchChanges([&secondListener](const StorageChangeBatch& batch) {
+		secondListener.push_back(std::to_string(batch.Generation()) + ":"
+			+ std::to_string(batch.BaseRevision()) + ":" + std::to_string(batch.Revision()));
 	});
-	ASSERT_TRUE(first);
-	ASSERT_TRUE(second);
-	EXPECT_TRUE(first->IsSubscribed());
-	EXPECT_TRUE(second->IsSubscribed());
+	const auto owner = std::move(second);
+	ASSERT_FALSE(first.Rejection());
+	ASSERT_FALSE(owner.Rejection());
+	EXPECT_TRUE(first.IsSubscribed());
+	EXPECT_FALSE(second.IsSubscribed());
+	EXPECT_TRUE(owner.IsSubscribed());
 
-	StorageMutationRequest batch{ .operationId = "subscribed-batch", .expectedRevision = 0,
-		.mutations = {
-			{ .address = ProfileAddress("profile-a", "first"), .target = EStorageTarget::User, .value = "1" },
-			{ .address = ProfileAddress("profile-a", "second"), .target = EStorageTarget::Machine, .value = "2" },
+	StorageMutationRequest batch{ "subscribed-batch", 0,
+		{
+			{ ProfileAddress("profile-a", "first"), EStorageTarget::User, "1" },
+			{ ProfileAddress("profile-a", "second"), EStorageTarget::Machine, "2" },
 		} };
 	const auto committed = storage.Apply(batch);
 	const auto replay = storage.Apply(batch);
-	StorageMutationRequest sameValue{ .operationId = "same-value", .expectedRevision = 1,
-		.mutations = { { .address = ProfileAddress("profile-a", "first"),
-			.target = EStorageTarget::User, .value = "1" } } };
+	StorageMutationRequest sameValue{ "same-value", 1,
+		{ { ProfileAddress("profile-a", "first"),
+			EStorageTarget::User, "1" } } };
 	const auto noChange = storage.Apply(sameValue);
 	const auto conflict = storage.Apply(Put("stale", ProfileAddress("profile-a", "first"), "3", 0));
-	StorageMutationRequest invalid{ .operationId = "invalid", .mutations = {
-		{ .address = StorageAddress{ EStorageScope::Workspace, {}, "owner", "bad" }, .value = "no" } } };
+	StorageMutationRequest invalid{ "invalid", std::nullopt, {
+		{ StorageAddress{ EStorageScope::Workspace, {}, "owner", "bad" }, EStorageTarget::Machine, "no" } } };
 	const auto failed = storage.Apply(invalid);
 
-	ASSERT_EQ(EStorageMutationStatus::Succeeded, committed.status);
-	EXPECT_TRUE(replay.replayed);
-	EXPECT_EQ(EStorageMutationStatus::NotApplicable, noChange.status);
-	EXPECT_EQ(EStorageMutationStatus::Conflict, conflict.status);
-	EXPECT_EQ(EStorageMutationStatus::Failed, failed.status);
+	ASSERT_EQ(EStorageMutationStatus::Succeeded, committed.Status());
+	EXPECT_TRUE(replay.Replayed());
+	EXPECT_EQ(EStorageMutationStatus::NotApplicable, noChange.Status());
+	EXPECT_EQ(EStorageMutationStatus::Conflict, conflict.Status());
+	EXPECT_EQ(EStorageMutationStatus::Failed, failed.Status());
 	EXPECT_EQ((std::vector<std::string>{ "first:user", "second:machine" }), firstListener);
 	EXPECT_EQ((std::vector<std::string>{ "9:0:1" }), secondListener);
 }
@@ -224,61 +280,100 @@ TEST(StorageService, ChangeSubscriptionSupportsReentrantMutationAndSelfUnsubscri
 {
 	CInMemoryStorageService storage;
 	std::vector<std::string> deliveryOrder;
-	std::unique_ptr<IStorageChangeSubscription> first;
-	first = storage.Subscribe([&](const StorageChangeBatch& batch) {
-		deliveryOrder.push_back("first:" + std::to_string(batch.revision));
-		if (batch.revision == 1) {
-			first->Unsubscribe();
+	StorageChangeWatch first;
+	StorageChangeWatch revoked;
+	StorageChangeWatch late;
+	first = storage.WatchChanges([&](const StorageChangeBatch& batch) {
+		deliveryOrder.push_back("first:" + std::to_string(batch.Revision()));
+		if (batch.Revision() == 1) {
+			first.Unsubscribe();
 			const auto nested = storage.Apply(Put("nested", ProfileAddress("profile-a", "nested"), "yes", 1));
-			EXPECT_EQ(EStorageMutationStatus::Succeeded, nested.status);
+			EXPECT_EQ(EStorageMutationStatus::Succeeded, nested.Status());
+			// The nested batch is queued. Drop a listener before its turn in
+			// either batch, then register one for the next delivery snapshot.
+			revoked = StorageChangeWatch{};
+			late = storage.WatchChanges([&](const StorageChangeBatch& change) {
+				deliveryOrder.push_back("late:" + std::to_string(change.Revision()));
+			});
 		}
 	});
-	const auto second = storage.Subscribe([&](const StorageChangeBatch& batch) {
-		deliveryOrder.push_back("second:" + std::to_string(batch.revision));
+	const auto second = storage.WatchChanges([&](const StorageChangeBatch& batch) {
+		deliveryOrder.push_back("second:" + std::to_string(batch.Revision()));
 	});
-	ASSERT_TRUE(first);
-	ASSERT_TRUE(second);
+	revoked = storage.WatchChanges([&](const StorageChangeBatch&) { deliveryOrder.push_back("revoked"); });
+	ASSERT_TRUE(first.IsSubscribed());
+	ASSERT_TRUE(second.IsSubscribed());
+	ASSERT_TRUE(revoked.IsSubscribed());
 
 	const auto outer = storage.Apply(Put("outer", ProfileAddress("profile-a", "outer"), "yes", 0));
 
-	EXPECT_EQ(EStorageMutationStatus::Succeeded, outer.status);
-	EXPECT_FALSE(first->IsSubscribed());
-	EXPECT_EQ((std::vector<std::string>{ "first:1", "second:1", "second:2" }), deliveryOrder);
-	EXPECT_EQ("yes", storage.Find(ProfileAddress("profile-a", "nested"))->value);
+	EXPECT_EQ(EStorageMutationStatus::Succeeded, outer.Status());
+	EXPECT_FALSE(first.IsSubscribed());
+	EXPECT_TRUE(late.IsSubscribed());
+	EXPECT_EQ((std::vector<std::string>{ "first:1", "second:1", "second:2", "late:2" }), deliveryOrder);
+	EXPECT_EQ("yes", storage.Find(ProfileAddress("profile-a", "nested"))->Value());
 }
 
 TEST(StorageService, SubscriptionHandleCanOutliveServiceAndUnsubscribeTerminally)
 {
-	std::unique_ptr<IStorageChangeSubscription> subscription;
+	struct ReleaseObserver {
+		IStorageService& service;
+		const StorageChangeWatch& sibling;
+		StorageChangeWatch& probe;
+		~ReleaseObserver()
+		{
+			sibling.Unsubscribe();
+			probe = service.WatchChanges([](const StorageChangeBatch&) {});
+		}
+	};
+
+	StorageChangeWatch sibling;
+	StorageChangeWatch probe;
+	StorageChangeWatch subscription;
 	{
 		auto storage = std::make_unique<CInMemoryStorageService>();
-		subscription = storage->Subscribe([](const StorageChangeBatch&) {});
-		ASSERT_TRUE(subscription);
-		EXPECT_TRUE(subscription->IsSubscribed());
+		const auto attach = [&] {
+			return storage->WatchChanges(
+				[observer = std::make_shared<ReleaseObserver>(*storage, sibling, probe)](const StorageChangeBatch&) {});
+		};
+		sibling = storage->WatchChanges([](const StorageChangeBatch&) {});
+		subscription = attach();
+		ASSERT_TRUE(subscription.IsSubscribed());
+		subscription.Unsubscribe();
+		subscription.Unsubscribe();
+		EXPECT_FALSE(sibling.IsSubscribed());
+		EXPECT_TRUE(probe.IsSubscribed());
+
+		sibling = std::move(probe);
+		subscription = attach();
+		ASSERT_TRUE(subscription.IsSubscribed());
 	}
 
-	EXPECT_FALSE(subscription->IsSubscribed());
-	subscription->Unsubscribe();
-	EXPECT_FALSE(subscription->IsSubscribed());
+	EXPECT_FALSE(sibling.IsSubscribed());
+	EXPECT_EQ(EStorageWatchRejection::ServiceStopped, probe.Rejection());
+	EXPECT_FALSE(subscription.IsSubscribed());
+	subscription.Unsubscribe();
+	EXPECT_FALSE(subscription.IsSubscribed());
+	EXPECT_FALSE(subscription.Rejection());
 }
 
 TEST(StorageService, ThrowingListenerDoesNotSuppressLaterListenersOrCommitResult)
 {
 	CInMemoryStorageService storage;
-	const auto throwing = storage.Subscribe([](const StorageChangeBatch&) {
+	const auto throwing = storage.WatchChanges([](const StorageChangeBatch&) {
 		throw std::runtime_error("test listener failure");
 	});
 	std::uint64_t deliveredRevision = 0;
-	const auto later = storage.Subscribe([&deliveredRevision](const StorageChangeBatch& batch) {
-		deliveredRevision = batch.revision;
+	const auto later = storage.WatchChanges([&deliveredRevision](const StorageChangeBatch& batch) {
+		deliveredRevision = batch.Revision();
 	});
-	ASSERT_TRUE(throwing);
-	ASSERT_TRUE(later);
+	ASSERT_TRUE(throwing.IsSubscribed());
+	ASSERT_TRUE(later.IsSubscribed());
 
 	const auto result = storage.Apply(Put("listener-fault", ProfileAddress("profile-a", "value"), "yes", 0));
 
-	EXPECT_EQ(EStorageMutationStatus::Succeeded, result.status);
-	EXPECT_EQ(result.revision, deliveredRevision);
+	EXPECT_EQ(EStorageMutationStatus::Succeeded, result.Status());
+	EXPECT_EQ(result.Revision(), deliveredRevision);
 }
 
 } // namespace

@@ -3,12 +3,13 @@
 #include "StdAfx.h"
 #include "senp/SenpEffectRuntime.h"
 #include "senp/SenpChildJob.h"
+#include "platform/foundation/NativeWorkerThread.h"
 #include <sakura/security/CurrentUserSecurityAttributes.h>
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <mutex>
-#include <thread>
 #include <utility>
 
 namespace senp {
@@ -21,6 +22,10 @@ class Handle final {
 public:
 	Handle() = default;
 	explicit Handle(HANDLE value) : m_value(value) {}
+	[[nodiscard]] static Handle ManualResetEvent() noexcept
+	{
+		return Handle(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+	}
 	~Handle() { Reset(); }
 	Handle(const Handle&) = delete;
 	Handle& operator=(const Handle&) = delete;
@@ -78,7 +83,7 @@ bool PipePair(std::wstring_view suffix, bool parentWrites, Handle& parent, Handl
 	child.Reset(::CreateFileW(name.c_str(), parentWrites ? GENERIC_READ : GENERIC_WRITE,
 		0, &childSide, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
 	if (!child.Valid()) return false;
-	Handle connected(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+	const auto connected = Handle::ManualResetEvent();
 	if (!connected.Valid()) return false;
 	OVERLAPPED connection{};
 	connection.hEvent = connected.Get();
@@ -166,7 +171,7 @@ public:
 private:
 	bool Transfer(HANDLE pipe, bool writing, void* buffer, std::size_t length, HANDLE cancel, Time deadline)
 	{
-		Handle event(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+		const auto event = Handle::ManualResetEvent();
 		if (!event.Valid()) return false;
 		auto cursor = static_cast<std::byte*>(buffer);
 		while (length > 0) {
@@ -212,14 +217,13 @@ private:
 } // namespace
 
 struct CSenpEffectRuntime::Impl final {
-	explicit Impl(EffectRuntimeLaunch value) : launch(std::move(value)), session(launch.generation),
-		changed(::CreateEventW(nullptr, TRUE, FALSE, nullptr)), cancelIo(::CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+	explicit Impl(EffectRuntimeLaunch value) : launch(std::move(value)), session(launch.generation) {}
 
 	void Worker()
 	{
 		const auto waitSlice = static_cast<DWORD>(std::clamp<std::int64_t>(launch.waitSlice.count(), 1, 60000));
 		HostConnection process;
-		try {
+		const bool completed = platform::foundation::CallbackBoundary::Try([&] {
 			if (process.Open(launch)) {
 				{
 					std::lock_guard lock(mutex);
@@ -253,32 +257,32 @@ struct CSenpEffectRuntime::Impl final {
 							idleWait = Remaining(*expires, waitSlice);
 						}
 						if (stopDeadline) deadline = (std::min)(deadline, *stopDeadline);
-						::ResetEvent(changed.Get());
-						::ResetEvent(cancelIo.Get());
+						signals.PrepareWait();
 						frame = session.TakeOutgoing();
 					}
 					if (frame) {
 						std::string response;
-						const auto exchanged = process.Exchange(*frame, cancelIo.Get(), deadline, response);
+						const auto exchanged = process.Exchange(*frame, signals.CancelIo(), deadline, response);
 						std::lock_guard lock(mutex);
 						session.Expire(Clock::now());
 						if (!exchanged) { session.TransportFailed(); break; }
 						if (frame->expectsReply) session.Receive(response);
 					} else {
-						const std::array<HANDLE, 2> waits{ changed.Get(), process.Process() };
+						const std::array<HANDLE, 2> waits{ signals.Changed(), process.Process() };
 						const auto result = ::WaitForMultipleObjects(2, waits.data(), FALSE, idleWait);
 						if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT) break;
 					}
 				}
 			}
-		} catch (...) {
-			// This single owner also finalizes launch, allocation and I/O failures.
-		}
+		});
+		// Close the process before releasing capacity. Publish the actual exit
+		// observation even if constructing a pending terminal fails and Join
+		// must finish that work via the worker ABI's failure outcome.
 		const auto exited = process.Close();
 		std::lock_guard lock(mutex);
-		session.TransportFailed();
 		processExitConfirmed = exited;
 		workerExited = true;
+		if (!completed || session.Phase() != RuntimePhase::Stopped) session.TransportFailed();
 	}
 
 private:
@@ -296,8 +300,30 @@ private:
 	std::mutex mutex;
 	std::mutex joinMutex;
 	CSenpRuntimeSession session;
-	Handle changed, cancelIo;
-	std::thread worker;
+	// Reset both events while the session mutex is held. A concurrent Stop
+	// then wakes the worker whether it is idle or in an overlapped exchange.
+	class WorkerSignals final {
+	public:
+		[[nodiscard]] bool Valid() const noexcept { return changed.Valid() && cancelIo.Valid(); }
+		[[nodiscard]] HANDLE Changed() const noexcept { return changed.Get(); }
+		[[nodiscard]] HANDLE CancelIo() const noexcept { return cancelIo.Get(); }
+		void PrepareWait() const noexcept
+		{
+			::ResetEvent(changed.Get());
+			::ResetEvent(cancelIo.Get());
+		}
+		void Notify() const noexcept { ::SetEvent(changed.Get()); }
+		void Interrupt() const noexcept
+		{
+			Notify();
+			::SetEvent(cancelIo.Get());
+		}
+	private:
+		const Handle changed = Handle::ManualResetEvent();
+		const Handle cancelIo = Handle::ManualResetEvent();
+	};
+	const WorkerSignals signals{};
+	platform::foundation::CNativeWorkerThread worker;
 	DWORD pid{};
 	bool workerExited{ true };
 	bool processExitConfirmed{ true };
@@ -312,7 +338,7 @@ InvocationAdmission CSenpEffectRuntime::Start()
 	auto& s = *m_impl;
 	std::lock_guard lifecycle(s.joinMutex);
 	std::lock_guard lock(s.mutex);
-	if (!s.changed.Valid() || !s.cancelIo.Valid()) return { AdmissionStatus::Unavailable };
+	if (!s.signals.Valid()) return { AdmissionStatus::Unavailable };
 	const auto now = Clock::now();
 	// The activation may spend the launch's cold-start budget (default
 	// kMaximumColdStart): it covers the whole handshake, not one invocation.
@@ -320,10 +346,12 @@ InvocationAdmission CSenpEffectRuntime::Start()
 	if (result.status != AdmissionStatus::Accepted) return result;
 	try {
 		s.workerExited = false;
-		s.worker = std::thread([&s] { s.Worker(); });
-	} catch (...) {
-		s.session.TransportFailed();
+		s.worker = platform::foundation::CNativeWorkerThread::Start<Impl, &Impl::Worker>(&s);
+	} catch (const std::exception&) {
+		// Begin reserved the activation terminal even if the thread could
+		// not start. Complete that admission through the normal result path.
 		s.workerExited = true;
+		s.session.TransportFailed();
 	}
 	return result;
 }
@@ -332,7 +360,7 @@ InvocationAdmission CSenpEffectRuntime::Submit(effect::OperationContext context,
 {
 	std::lock_guard lock(m_impl->mutex);
 	auto result = m_impl->session.Submit(std::move(context), std::move(event), deadline, Clock::now());
-	if (result.status == AdmissionStatus::Accepted) ::SetEvent(m_impl->changed.Get());
+	if (result.status == AdmissionStatus::Accepted) m_impl->signals.Notify();
 	return result;
 }
 
@@ -340,7 +368,7 @@ bool CSenpEffectRuntime::Cancel(std::wstring_view operationId)
 {
 	std::lock_guard lock(m_impl->mutex);
 	const auto result = m_impl->session.Cancel(operationId);
-	::SetEvent(m_impl->changed.Get());
+	m_impl->signals.Notify();
 	return result;
 }
 
@@ -349,15 +377,21 @@ void CSenpEffectRuntime::Stop(effect::StopReason reason)
 	std::lock_guard lock(m_impl->mutex);
 	m_impl->session.Stop(reason);
 	if (!m_impl->stopDeadline) m_impl->stopDeadline = Clock::now() + 250ms;
-	::SetEvent(m_impl->changed.Get());
-	::SetEvent(m_impl->cancelIo.Get());
+	m_impl->signals.Interrupt();
 }
 
 void CSenpEffectRuntime::Join()
 {
 	Stop(effect::StopReason::Shutdown);
 	std::lock_guard lifecycle(m_impl->joinMutex);
-	if (m_impl->worker.joinable()) m_impl->worker.join();
+	if (!m_impl->worker.Started()) return;
+	const auto joined = m_impl->worker.Join();
+	if (joined.status != SakuraWorkerThreadStatus::Ok || joined.outcome != SakuraWorkerBodyOutcome::Completed) {
+		std::lock_guard lock(m_impl->mutex);
+		m_impl->workerExited = joined.status == SakuraWorkerThreadStatus::Ok;
+		if (!m_impl->workerExited) m_impl->processExitConfirmed = false;
+		m_impl->session.TransportFailed();
+	}
 }
 
 std::optional<InvocationResult> CSenpEffectRuntime::TakeCompleted()

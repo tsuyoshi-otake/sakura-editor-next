@@ -22,7 +22,10 @@
 #include "util/window.h"
 #include "CSelectLang.h"
 
+#include <algorithm>
 #include <format>
+#include <iterator>
+#include <string_view>
 
 std::wstring GetUntitledDocumentName(int nUntitledNumber)
 {
@@ -44,17 +47,14 @@ std::wstring GetUntitledDocumentName(int nUntitledNumber)
 */
 LPWSTR CFileNameManager::GetTransformFileNameFast( LPCWSTR pszSrc, LPWSTR pszDest, int nDestLen, HDC hDC, bool bFitMode, int cchMaxWidth )
 {
-	int i;
-	WCHAR szBuf[_MAX_PATH + 1];
-
 	if( -1 == m_nTransformFileNameCount ){
 		TransformFileName_MakeCache();
 	}
 
 	int nPxWidth = -1;
-	if( m_pShareData->m_Common.m_sFileName.m_bTransformShortPath && cchMaxWidth != -1 ){
+	if( m_pShareData->CommonSettings().m_sFileName.m_bTransformShortPath && cchMaxWidth != -1 ){
 		if( cchMaxWidth == 0 ){
-			cchMaxWidth = m_pShareData->m_Common.m_sFileName.m_nTransformShortMaxWidth;
+			cchMaxWidth = m_pShareData->CommonSettings().m_sFileName.m_nTransformShortMaxWidth;
 		}
 		CTextWidthCalc calc(hDC);
 		nPxWidth = calc.GetTextWidth(L"x") * cchMaxWidth;
@@ -63,13 +63,14 @@ LPWSTR CFileNameManager::GetTransformFileNameFast( LPCWSTR pszSrc, LPWSTR pszDes
 	if( 0 < m_nTransformFileNameCount ){
 		GetFilePathFormat( pszSrc, pszDest, nDestLen,
 			m_szTransformFileNameFromExp[0],
-			m_pShareData->m_Common.m_sFileName.m_szTransformFileNameTo[m_nTransformFileNameOrgId[0]]
+			m_pShareData->CommonSettings().m_sFileName.m_szTransformFileNameTo[m_nTransformFileNameOrgId[0]]
 		);
-		for( i = 1; i < m_nTransformFileNameCount; i++ ){
+		WCHAR szBuf[_MAX_PATH + 1];
+		for( int i = 1; i < m_nTransformFileNameCount; i++ ){
 			wcscpy( szBuf, pszDest );
 			GetFilePathFormat( szBuf, pszDest, nDestLen,
 				m_szTransformFileNameFromExp[i],
-				m_pShareData->m_Common.m_sFileName.m_szTransformFileNameTo[m_nTransformFileNameOrgId[i]] );
+				m_pShareData->CommonSettings().m_sFileName.m_szTransformFileNameTo[m_nTransformFileNameOrgId[i]] );
 		}
 		if( nPxWidth != -1 ){
 			wcscpy( szBuf, pszDest );
@@ -79,8 +80,7 @@ LPWSTR CFileNameManager::GetTransformFileNameFast( LPCWSTR pszSrc, LPWSTR pszDes
 		GetShortViewPath( pszDest, nDestLen, pszSrc, hDC, nPxWidth, bFitMode );
 	}else{
 		// 変換する必要がない コピーだけする
-		wcsncpy( pszDest, pszSrc, nDestLen - 1 );
-		pszDest[nDestLen - 1] = '\0';
+		if( nDestLen > 0 ) auto_strcpy_s(pszDest, nDestLen, pszSrc);
 	}
 	return pszDest;
 }
@@ -93,9 +93,9 @@ LPWSTR CFileNameManager::GetTransformFileNameFast( LPCWSTR pszSrc, LPWSTR pszDes
 int CFileNameManager::TransformFileName_MakeCache( void ){
 	int i;
 	int nCount = 0;
-	for( i = 0; i < m_pShareData->m_Common.m_sFileName.m_nTransformFileNameArrNum; i++ ){
-		if( L'\0' != m_pShareData->m_Common.m_sFileName.m_szTransformFileNameFrom[i][0] ){
-			if( ExpandMetaToFolder( m_pShareData->m_Common.m_sFileName.m_szTransformFileNameFrom[i],
+	for( i = 0; i < m_pShareData->CommonSettings().m_sFileName.m_nTransformFileNameArrNum; i++ ){
+		if( L'\0' != m_pShareData->CommonSettings().m_sFileName.m_szTransformFileNameFrom[i][0] ){
+			if( ExpandMetaToFolder( m_pShareData->CommonSettings().m_sFileName.m_szTransformFileNameFrom[i],
 			 m_szTransformFileNameFromExp[nCount], _MAX_PATH ) ){
 				// m_szTransformFileNameToとm_szTransformFileNameFromExpの番号がずれることがあるので記録しておく
 				m_nTransformFileNameOrgId[nCount] = i;
@@ -149,26 +149,25 @@ bool CFileNameManager::ExpandMetaToFolder( LPCWSTR pszSrc, LPWSTR pszDes, int nD
 	LPCWSTR ps;
 	LPWSTR  pd, pd_end;
 
-#define _USE_META_ALIAS
-#ifdef _USE_META_ALIAS
-	struct MetaAlias{
-		LPCWSTR szAlias;
-		int nLenth;
-		LPCWSTR szOrig;
+	if (!pszSrc || !pszDes || nDesLen <= 0) {
+		return false;
+	}
+	struct MetaAlias {
+		constexpr MetaAlias(std::wstring_view key, const wchar_t* value) noexcept : name(key), folder(value) {}
+		const std::wstring_view name;
+		const wchar_t* const folder;
 	};
-	static const MetaAlias AliasList[] = {
-		{  L"COMDESKTOP", 10, L"Common Desktop" },
-		{  L"COMMUSIC", 8, L"CommonMusic" },
-		{  L"COMVIDEO", 8, L"CommonVideo" },
-		{  L"MYMUSIC",  7, L"My Music" },
-		{  L"MYVIDEO",  7, L"Video" },
-		{  L"COMPICT",  7, L"CommonPictures" },
-		{  L"MYPICT",   6, L"My Pictures" },
-		{  L"COMDOC",   6, L"Common Documents" },
-		{  L"MYDOC",    5, L"Personal" },
-		{ nullptr, 0 , nullptr }
+	static constexpr MetaAlias aliases[] = {
+		{ L"COMDESKTOP", L"Common Desktop" },
+		{ L"COMMUSIC", L"CommonMusic" },
+		{ L"COMVIDEO", L"CommonVideo" },
+		{ L"MYMUSIC", L"My Music" },
+		{ L"MYVIDEO", L"Video" },
+		{ L"COMPICT", L"CommonPictures" },
+		{ L"MYPICT", L"My Pictures" },
+		{ L"COMDOC", L"Common Documents" },
+		{ L"MYDOC", L"Personal" },
 	};
-#endif
 
 	pd_end = pszDes + ( nDesLen - 1 );
 	for( ps = pszSrc, pd = pszDes; L'\0' != *ps; ps++ ){
@@ -198,7 +197,6 @@ bool CFileNameManager::ExpandMetaToFolder( LPCWSTR pszSrc, LPWSTR pszDes, int nD
 			WCHAR szPath[_MAX_PATH + 1];
 			int   nMetaLen;
 			int   nPathLen;
-			bool  bFolderPath;
 			LPCWSTR  pStr;
 			ps++;
 			// %SAKURA%
@@ -224,21 +222,15 @@ bool CFileNameManager::ExpandMetaToFolder( LPCWSTR pszSrc, LPWSTR pszDes, int nD
 					*pd = L'\0';
 					return false;
 				}
-#ifdef _USE_META_ALIAS
-				// メタ文字列がエイリアス名なら書き換える
-				const MetaAlias* pAlias;
-				for( pAlias = &AliasList[0]; nMetaLen < pAlias->nLenth; pAlias++ )
-					; // 読み飛ばす
-				for( ; nMetaLen == pAlias->nLenth; pAlias++ ){
-					if( 0 == wmemicmp( pAlias->szAlias, szMeta ) ){
-						wcscpy( szMeta, pAlias->szOrig );
-						break;
-					}
-				}
-#endif
+				// 置換後も入力側の消費文字数には元のエイリアス長を使う。
+				const auto alias = std::ranges::find_if(aliases, [&](const MetaAlias& item) {
+					return item.name.size() == static_cast<size_t>(nMetaLen) &&
+						wmemicmp(item.name.data(), szMeta, item.name.size()) == 0;
+				});
+				if (alias != std::end(aliases)) wcscpy_s(szMeta, std::size(szMeta), alias->folder);
 				// 直接レジストリで調べる
 				szPath[0] = L'\0';
-				bFolderPath = ReadRegistry( HKEY_CURRENT_USER,
+				bool bFolderPath = ReadRegistry( HKEY_CURRENT_USER,
 					L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
 					szMeta, szPath, int(std::size(szPath)) );
 				if( false == bFolderPath || L'\0' == szPath[0] ){
@@ -247,28 +239,23 @@ bool CFileNameManager::ExpandMetaToFolder( LPCWSTR pszSrc, LPWSTR pszDes, int nD
 						szMeta, szPath, int(std::size(szPath)) );
 				}
 				if( false == bFolderPath || L'\0' == szPath[0] ){
-					pStr = _wgetenv( szMeta );
-					// 環境変数
-					if( nullptr != pStr ){
-						nPathLen = (int)wcslen( pStr );
-						if( nPathLen < _MAX_PATH ){
-							wcscpy( szPath, pStr );
-						}else{
+					size_t required = 0;
+					if( _wgetenv_s(&required, szPath, _MAX_PATH, szMeta) != 0 ){
+						*pd = L'\0';
+						return false;
+					}
+					if( required == 0 ){
+						// Unknown variables retain their original percent delimiters.
+						if( pd_end - pd <= nMetaLen + 2 ){
 							*pd = L'\0';
 							return false;
 						}
-					}
-					// 未定義のメタ文字列は 入力された%...%を，そのまま文字として処理する
-					else if(  pd + ( nMetaLen + 2 ) < pd_end ){
 						*pd = L'%';
-						wmemcpy( &pd[1], ps, nMetaLen );
+						wmemcpy(&pd[1], ps, nMetaLen);
 						pd[nMetaLen + 1] = L'%';
 						pd += nMetaLen + 2;
 						ps += nMetaLen;
 						continue;
-					}else{
-						*pd = L'\0';
-						return false;
 					}
 				}
 			}else{
@@ -359,16 +346,16 @@ bool CFileNameManager::GetMenuFullLabel(
 		GetAccessKeyLabelByIndex( szAccKey, bEspaceAmp, index, bAccKeyZeroOrigin );
 		ret = auto_snprintf_s( pszOutput, nBuffSize, LS(STR_MENU_UNKOWN), szAccKey );
 		return 0 < ret;
-	}else if( pfi->m_bIsGrep ){
+	}else if( pfi->IsGrep() ){
 		
 		GetAccessKeyLabelByIndex( szAccKey, bEspaceAmp, index, bAccKeyZeroOrigin );
 		//pfi->m_szGrepKeyShort → cmemDes
 		CNativeW	cmemDes;
-		auto nGrepKeyLen = int(wcslen(pfi->m_szGrepKey));
+		auto nGrepKeyLen = int(wcslen(pfi->GrepKey()));
 		const int GREPKEY_LIMIT_LEN = 64;
 		// CSakuraEnvironment::ExpandParameter では 32文字制限
 		// メニューは 64文字制限
-		LimitStringLengthW( pfi->m_szGrepKey, nGrepKeyLen, GREPKEY_LIMIT_LEN, cmemDes );
+		LimitStringLengthW( pfi->GrepKey(), nGrepKeyLen, GREPKEY_LIMIT_LEN, cmemDes );
 		
 		const WCHAR* pszKey;
 		WCHAR szMenu2[GREPKEY_LIMIT_LEN*2*2+1]; // WCHAR=>ACHARで2倍、&で2倍
@@ -387,11 +374,11 @@ bool CFileNameManager::GetMenuFullLabel(
 			szAccKey, pszKey,
 			( nGrepKeyLen > cmemDes.GetStringLength() ) ? L"...":L""
 		);
-	}else if( pfi->m_bIsDebug ){
+	}else if( pfi->IsDebug() ){
 		GetAccessKeyLabelByIndex( szAccKey, bEspaceAmp, index, bAccKeyZeroOrigin );
 		ret = auto_snprintf_s( pszOutput, nBuffSize, LS(STR_MENU_OUTPUT), szAccKey );
 	}else{
-		return GetMenuFullLabel(pszOutput, nBuffSize, bEspaceAmp, pfi->m_szPath, nId, pfi->m_bIsModified, pfi->m_nCharCode, bFavorite,
+		return GetMenuFullLabel(pszOutput, nBuffSize, bEspaceAmp, pfi->Path(), nId, pfi->IsModified(), pfi->Encoding(), bFavorite,
 			 index, bAccKeyZeroOrigin, hDC);
 	}
 	return 0 < ret;
@@ -421,7 +408,8 @@ bool CFileNameManager::GetMenuFullLabel(
 			pszName = szFileName;
 		}
 	}else{
-		::wcsncpy_s(szFileName, GetUntitledDocumentName(nId).c_str(), _TRUNCATE);
+		const auto copied = GetUntitledDocumentName(nId).copy(szFileName, std::size(szFileName) - 1);
+		szFileName[copied] = L'\0';
 		pszName = szFileName;
 	}
 	const WCHAR* pszCharset = L"";

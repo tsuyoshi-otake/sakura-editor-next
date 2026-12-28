@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "debug/runtime/LocalDebugSession.h"
 
 #include "util/string_ex.h"
@@ -60,7 +61,7 @@ std::optional<Object> DecodeBody(const std::optional<std::string>& json)
 	if (!json) return Object{};
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(*json);
 	if (!parsed.Succeeded()) return std::nullopt;
-	const auto* object = std::get_if<Object>(&parsed.value->Value());
+	const auto* object = std::get_if<Object>(&parsed.Document()->Value());
 	return object ? std::optional<Object>(*object) : std::nullopt;
 }
 
@@ -100,10 +101,9 @@ bool LocalDebugSession::Terminal() const noexcept
 void LocalDebugSession::Shutdown() noexcept
 {
 	if (Terminal()) return;
-	try {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		Finish(State::Ended, L"Debug session stopped.");
-	}
-	catch (...) {
+	})) {
 		m_info.state = State::Failed;
 		m_adapter->Close();
 	}
@@ -144,6 +144,7 @@ void LocalDebugSession::Finish(State state, std::wstring reason)
 	if (Terminal()) return;
 	m_info.state = state;
 	// Set the terminal state before Stop drains rejected-request callbacks.
+	m_notices.reset();
 	(void)m_protocol.Stop();
 	m_requests.clear();
 	m_verified.clear();
@@ -166,14 +167,18 @@ bool LocalDebugSession::Start()
 		Finish(State::Failed, error.empty() ? L"Cannot start the Python debug adapter." : error);
 		return false;
 	}
-	if (!m_protocol.Start().Succeeded() || !m_protocol.Subscribe([this](const auto& notice) {
-		try {
+	const auto deliver = [this](const auto& notice) {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			Notice(notice);
-		}
-		catch (...) {
+		})) {
 			Finish(State::Failed, L"Unable to process the debug adapter response.");
 		}
-	})) {
+	};
+	// Registration can fail while constructing the callback or its handle.
+	// The protocol already owns a live adapter, so Finish must close it.
+	if (!m_protocol.Start().Succeeded() || !platform::foundation::CallbackBoundary::Try([&] {
+		m_notices = m_protocol.Observe(deliver);
+	}) || !m_notices) {
 		Finish(State::Failed, L"Cannot initialize the debug session.");
 		return false;
 	}
@@ -185,18 +190,18 @@ bool LocalDebugSession::Request(std::string command, std::string arguments, Requ
 {
 	if (Terminal()) return false;
 	const auto result = m_protocol.SendRequest({ std::move(command), std::move(arguments), Now() + timeoutMs });
-	if (!result.Succeeded() || !result.requestSequence) {
+	if (!result.Succeeded() || !result.RequestSequence()) {
 		Finish(State::Failed, L"Could not send a request to the debug adapter.");
 		return false;
 	}
-	m_requests.emplace(*result.requestSequence, std::move(context));
+	m_requests.emplace(*result.RequestSequence(), std::move(context));
 	return true;
 }
 
 bool LocalDebugSession::Poll()
 {
 	if (!Terminal()) {
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			// One bounded transport turn per session. Slice into small batches so
 			// many complete stdout events cannot saturate a single codec Feed.
 			std::string bytes;
@@ -218,8 +223,7 @@ bool LocalDebugSession::Poll()
 			if (!Terminal()) (void)m_protocol.Expire(now);
 			if (m_exitDeadline && now >= m_exitDeadline) Finish(State::Ended, L"Debug session ended.");
 			if (m_startDeadline && now >= m_startDeadline) Finish(State::Failed, L"Debug adapter startup timed out.");
-		}
-		catch (...) {
+		})) {
 			Finish(State::Failed, L"Debug adapter processing failed.");
 		}
 	}
@@ -230,14 +234,16 @@ void LocalDebugSession::Notice(const dap::DapSessionNotification& notice)
 {
 	using Kind = dap::EDapSessionNotificationKind;
 	if (Terminal()) return;
-	if (notice.kind == Kind::ResponseReceived && notice.response) {
-		auto node = m_requests.extract(notice.response->requestSeq);
-		if (!node.empty()) Response(*notice.response, std::move(node.mapped()));
+	if (notice.Kind() == Kind::ResponseReceived) {
+		if (const auto* response = notice.Response()) {
+			auto node = m_requests.extract(response->RequestSequence());
+			if (!node.empty()) Response(*response, std::move(node.mapped()));
+		}
 	}
-	else if (notice.kind == Kind::EventReceived && notice.event) Event(*notice.event);
-	else if (notice.kind == Kind::RequestTimedOut && notice.requestSequence) Expire(*notice.requestSequence);
-	else if (notice.kind == Kind::ServerRequestReceived) Finish(State::Failed, L"Unsupported reverse debug adapter request.");
-	else if (notice.kind == Kind::Failed) Finish(State::Failed, L"Debug adapter communication failed.");
+	else if (const auto* event = notice.Event()) Event(*event);
+	else if (notice.Kind() == Kind::RequestTimedOut && notice.RequestSequence()) Expire(*notice.RequestSequence());
+	else if (notice.ServerRequest()) Finish(State::Failed, L"Unsupported reverse debug adapter request.");
+	else if (notice.Kind() == Kind::Failed) Finish(State::Failed, L"Debug adapter communication failed.");
 }
 
 void LocalDebugSession::Expire(std::uint64_t sequence)
@@ -318,13 +324,13 @@ bool LocalDebugSession::Evaluate(std::wstring expression)
 	if (m_info.state != State::Paused || m_continuing || m_frame < 0 || expression.empty()) return false;
 	const auto utf8 = wcstou8s(expression);
 	const auto evaluation = m_console.SubmitReplInput(m_info.id, std::to_string(++m_nextEvaluation), utf8, Now() + 15'000);
-	if (!evaluation.requestId) {
+	if (!evaluation.RequestId()) {
 		Report(L"Cannot submit the evaluation. Check its length and the number of pending requests.");
 		return false;
 	}
 	Output("> " + utf8 + "\n", Category::Console);
 	return Request("evaluate", R"({"context":"repl","frameId":)" + std::to_string(m_frame)
-		+ R"(,"expression":)" + QuoteDapString(expression) + "}", { .evaluation = *evaluation.requestId });
+		+ R"(,"expression":)" + QuoteDapString(expression) + "}", { .evaluation = *evaluation.RequestId() });
 }
 
 void LocalDebugSession::CompleteEvaluation(std::uint64_t id, bool success, std::wstring result)
@@ -338,47 +344,47 @@ void LocalDebugSession::CompleteEvaluation(std::uint64_t id, bool success, std::
 
 void LocalDebugSession::Event(const dap::DapEvent& event)
 {
-	const auto body = DecodeBody(event.bodyJson);
+	const auto body = DecodeBody(event.BodyJson());
 	if (!body) {
 		Finish(State::Failed, L"Invalid debug event.");
 		return;
 	}
-	if (event.event == "output") {
+	if (event.Name() == "output") {
 		const auto category = Text(*body, L"category");
 		if (category == L"telemetry") return;
 		Output(wcstou8s(Text(*body, L"output")), category == L"stdout" ? Category::Stdout
 			: category == L"stderr" ? Category::Stderr : category == L"important" ? Category::Important : Category::Console);
 		return;
 	}
-	if (event.event == "terminated") {
+	if (event.Name() == "terminated") {
 		if (!m_launchSent) Finish(State::Failed, L"Debug adapter terminated during initialization.");
 		else Finish(State::Ended, L"Debug session ended.");
 		return;
 	}
-	if (event.event == "exited") {
+	if (event.Name() == "exited") {
 		m_info.state = State::Stopping;
 		m_exitDeadline = Now() + 2'000;
 		Output("Process exited with code " + std::to_string(Number(*body, L"exitCode")) + ".\n", Category::Console);
 		return;
 	}
 	if (m_info.state == State::Stopping) return;
-	if ((!m_launchSent && event.event == "initialized") ||
-		(!m_configureSent && (event.event == "continued" || event.event == "stopped"))) {
+	if ((!m_launchSent && event.Name() == "initialized") ||
+		(!m_configureSent && (event.Name() == "continued" || event.Name() == "stopped"))) {
 		Finish(State::Failed, L"Unexpected debugger state during startup.");
 		return;
 	}
-	if (event.event == "initialized") {
+	if (event.Name() == "initialized") {
 		if (m_initialized) return;
 		m_initialized = true;
 		for (const auto& point : m_breakpoints) UpdateBreakpoints(point.first);
 		ConfigureIfReady();
 	}
-	else if (event.event == "continued") {
+	else if (event.Name() == "continued") {
 		ResetFrames();
 		m_info.state = State::Running;
 		m_diagnostic.clear();
 	}
-	else if (event.event == "stopped") {
+	else if (event.Name() == "stopped") {
 		ResetFrames();
 		m_info.state = State::Paused;
 		m_diagnostic = Text(*body, L"reason");
@@ -390,7 +396,7 @@ void LocalDebugSession::Event(const dap::DapEvent& event)
 
 void LocalDebugSession::Response(const dap::DapResponse& response, RequestContext context)
 {
-	const auto& command = response.command;
+	const auto& command = response.Command();
 	if (!context.source.empty()) {
 		const auto latest = m_pendingBreakpoints.find(context.source);
 		if (latest == m_pendingBreakpoints.end() || latest->second != context.epoch) return;
@@ -398,8 +404,8 @@ void LocalDebugSession::Response(const dap::DapResponse& response, RequestContex
 	}
 	else if (context.epoch && context.epoch != m_frameEpoch) return;
 	if (m_info.state == State::Stopping && command != "disconnect" && !context.evaluation) return;
-	if (!response.success) {
-		const auto message = u8stowcs(response.message.value_or(command + " failed"));
+	if (!response.Success()) {
+		const auto message = u8stowcs(response.Message().value_or(command + " failed"));
 		if (context.evaluation) CompleteEvaluation(context.evaluation, false, message);
 		else if (command == "initialize" || command == "launch" || command == "configurationDone" || command == "disconnect") {
 			Finish(State::Failed, message);
@@ -411,7 +417,7 @@ void LocalDebugSession::Response(const dap::DapResponse& response, RequestContex
 		}
 		return;
 	}
-	const auto body = DecodeBody(response.bodyJson);
+	const auto body = DecodeBody(response.BodyJson());
 	if (!body) {
 		Finish(State::Failed, L"Invalid debug adapter response body.");
 		return;
@@ -474,15 +480,14 @@ void LocalDebugSession::Response(const dap::DapResponse& response, RequestContex
 	}
 	else if (command == "scopes") {
 		const auto* scopes = Field<Array>(*body, L"scopes");
-		unsigned count = 0;
-		if (scopes) for (const auto& item : *scopes) {
+		if (scopes) for (unsigned requested = 0; const auto& item : *scopes) {
 			const auto* scope = std::get_if<Object>(&item.Value());
 			if (!scope || Flag(*scope, L"expensive")) continue;
 			const auto reference = Number(*scope, L"variablesReference");
 			if (reference <= 0) continue;
 			if (!Request("variables", R"({"variablesReference":)" + std::to_string(reference) + "}",
 				{ .epoch = m_frameEpoch, .scope = Text(*scope, L"name") })) break;
-			if (++count == 8) break;
+			if (++requested == 8) break;
 		}
 	}
 	else if (command == "variables") {

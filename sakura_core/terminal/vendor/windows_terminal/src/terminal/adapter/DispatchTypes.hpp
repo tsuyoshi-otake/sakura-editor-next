@@ -112,7 +112,7 @@ namespace Microsoft::Console::VirtualTerminal
         {
         }
 
-        constexpr VTParameter(const VTInt rhs) noexcept :
+        explicit constexpr VTParameter(const VTInt rhs) noexcept :
             _value{ rhs }
         {
         }
@@ -159,7 +159,7 @@ namespace Microsoft::Console::VirtualTerminal
         {
         }
 
-        constexpr VTSubParameters(const std::span<const VTParameter> subParams) noexcept :
+        explicit constexpr VTSubParameters(const std::span<const VTParameter> subParams) noexcept :
             _subParams{ subParams }
         {
         }
@@ -173,7 +173,7 @@ namespace Microsoft::Console::VirtualTerminal
         VTSubParameters subspan(const size_t offset, const size_t count) const noexcept
         {
             const auto subParamsSpan = _subParams.subspan(offset, count);
-            return { subParamsSpan };
+            return VTSubParameters{ subParamsSpan };
         }
 
         bool empty() const noexcept
@@ -324,12 +324,12 @@ namespace Microsoft::Console::VirtualTerminal
     public:
         static constexpr VTInt mask{ Flag };
 
-        constexpr FlaggedEnumValue(const VTInt value) :
+        explicit constexpr FlaggedEnumValue(const VTInt value) :
             _value{ value }
         {
         }
 
-        constexpr FlaggedEnumValue(const VTParameter& value) :
+        explicit constexpr FlaggedEnumValue(const VTParameter& value) :
             _value{ value }
         {
         }
@@ -700,12 +700,12 @@ namespace Microsoft::Console::VirtualTerminal::DispatchTypes
 template<typename Char>
 struct fmt::formatter<Microsoft::Console::VirtualTerminal::VTID, Char>
 {
-    constexpr auto parse(auto& ctx)
+    static constexpr auto parse(auto& ctx)
     {
         return ctx.begin();
     }
 
-    constexpr auto format(const Microsoft::Console::VirtualTerminal::VTID& p, auto& ctx) const
+    static constexpr auto format(const Microsoft::Console::VirtualTerminal::VTID& p, auto& ctx)
     {
         auto in = p.ToString();
         auto out = ctx.out();

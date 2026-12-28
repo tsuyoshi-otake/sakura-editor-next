@@ -99,19 +99,19 @@ std::optional<platform::uri::Uri> CanonicalizeUri(const platform::uri::Uri& uri)
 {
 	if (_wcsicmp(uri.Scheme().c_str(), L"file") == 0) {
 		const auto windowsPath = uri.ToWindowsPath();
-		if (!windowsPath.value) return std::nullopt;
-		auto path = *windowsPath.value;
+		if (!windowsPath.Value()) return std::nullopt;
+		auto path = *windowsPath.Value();
 		std::ranges::replace(path, L'/', L'\\');
 		if (path.size() >= 2U && path[1] == L':' && path[0] >= L'a' && path[0] <= L'z') {
 			path[0] = static_cast<wchar_t>(path[0] - L'a' + L'A');
 		}
 		auto reparsed = platform::uri::Uri::FromWindowsPath(path);
 		if (!reparsed) return std::nullopt;
-		return std::move(*reparsed.value);
+		return std::move(reparsed).TakeValue();
 	}
 	auto reparsed = platform::uri::Uri::Parse(uri.ToString());
 	if (!reparsed) return std::nullopt;
-	return std::move(*reparsed.value);
+	return std::move(reparsed).TakeValue();
 }
 
 bool IsWorkspaceUri(const platform::uri::Uri& uri) noexcept
@@ -147,7 +147,7 @@ std::optional<ProjectEntry> BeforeTarget(const std::optional<platform::uri::Uri>
 
 bool IsTarget(const ProjectEntry& current, const ProjectEntry& target)
 {
-	return current.remoteIdentity == target.remoteIdentity
+	return current.RemoteIdentity() == target.RemoteIdentity()
 		&& project_catalog::SameAccount(current, target);
 }
 
@@ -155,8 +155,8 @@ bool IsTarget(const ProjectEntry& current, const ProjectEntry& target)
 
 std::wstring ProjectComparisonKey(const ProjectEntry& project)
 {
-	if (!project.remoteIdentity) return platform::uri::UriIdentityService::MakeComparisonKey(project.uri);
-	const auto& saved = *project.remoteIdentity;
+	if (!project.RemoteIdentity()) return platform::uri::UriIdentityService::MakeComparisonKey(project.Uri());
+	const auto& saved = *project.RemoteIdentity();
 	return saved.uri + L'\0' + saved.user + L'\0' + std::to_wstring(saved.uid) + L':'
 		+ saved.machineId + L':' + std::to_wstring(saved.device) + L':' + std::to_wstring(saved.inode);
 }
@@ -217,9 +217,9 @@ ProjectCatalogResult CProjectCatalogService::Load()
 			loaded.diagnostic.empty() ? "project catalog store read failed" : loaded.diagnostic };
 	}
 	std::string diagnostic;
-	const auto decoded = Decode(*loaded.payload, diagnostic);
+	auto decoded = Decode(*loaded.payload, diagnostic);
 	if (!decoded) return { EProjectCatalogOutcome::Failed, std::move(diagnostic) };
-	m_entries = *decoded;
+	m_entries = std::move(*decoded);
 	m_state = EProjectCatalogState::Ready;
 	return { EProjectCatalogOutcome::Succeeded, {} };
 }
@@ -247,12 +247,10 @@ ProjectCatalogResult CProjectCatalogService::RecordSuccessfulOpen(ProjectEntry e
 				return { EProjectCatalogOutcome::Failed, "project catalog capacity was reached" };
 			}
 			next.push_back(*normalized);
-		} else if (found->remoteIdentity != normalized->remoteIdentity) {
+		} else if (found->RemoteIdentity() != normalized->RemoteIdentity()) {
 			return { EProjectCatalogOutcome::Failed, "project binding changed" };
 		} else {
-			auto updated = *normalized;
-			if (!updated.label) updated.label = found->label;
-			*found = std::move(updated);
+			*found = normalized->WithFallbackLabel(found->Label());
 		}
 		const auto saved = SaveEntries(next);
 		if (saved.status == EProjectCatalogStoreSaveStatus::Succeeded) {
@@ -288,7 +286,7 @@ ProjectCatalogResult CProjectCatalogService::Remove(const ProjectEntry& project)
 			return project_catalog::SameAccount(current, *canonical);
 		});
 		if (found == next.end()) return { EProjectCatalogOutcome::Succeeded, {} };
-		if (found->remoteIdentity != canonical->remoteIdentity) {
+		if (found->RemoteIdentity() != canonical->RemoteIdentity()) {
 			return { EProjectCatalogOutcome::Failed, "project binding changed" };
 		}
 		next.erase(found);
@@ -356,16 +354,15 @@ ProjectCatalogResult CProjectCatalogService::Move(const ProjectEntry& project,
 
 std::optional<ProjectEntry> CProjectCatalogService::Normalize(ProjectEntry entry)
 {
-	if (entry.label && (entry.label->empty() || entry.label->size() > kMaximumLabelCharacters
-		|| !IsWellFormedUtf16(*entry.label))) return std::nullopt;
-	const auto uri = CanonicalizeUri(entry.uri);
+	if (entry.Label() && (entry.Label()->empty() || entry.Label()->size() > kMaximumLabelCharacters
+		|| !IsWellFormedUtf16(*entry.Label()))) return std::nullopt;
+	auto uri = CanonicalizeUri(entry.Uri());
 	if (!uri || uri->Path().empty() || uri->Query() || uri->Fragment()) return std::nullopt;
-	if (!project_catalog::ValidBinding(*uri, entry.remoteIdentity, entry.kind == EProjectKind::Workspace)) {
+	if (!project_catalog::ValidBinding(*uri, entry.RemoteIdentity(), entry.Kind() == EProjectKind::Workspace)) {
 		return std::nullopt;
 	}
-	if (entry.kind == EProjectKind::Workspace && !IsWorkspaceUri(*uri)) return std::nullopt;
-	entry.uri = *uri;
-	return entry;
+	if (entry.Kind() == EProjectKind::Workspace && !IsWorkspaceUri(*uri)) return std::nullopt;
+	return std::move(entry).WithCanonicalUri(std::move(*uri));
 }
 
 std::optional<std::vector<ProjectEntry>> CProjectCatalogService::Decode(
@@ -380,7 +377,7 @@ std::optional<std::vector<ProjectEntry>> CProjectCatalogService::Decode(
 		diagnostic = "project catalog payload is malformed";
 		return std::nullopt;
 	}
-	const auto* root = std::get_if<JsoncValue::Object>(&parsed.value->Value());
+	const auto* root = std::get_if<JsoncValue::Object>(&parsed.Document()->Value());
 	if (!root) { diagnostic = "project catalog root is not an object"; return std::nullopt; }
 	const auto version = root->find(L"version");
 	const auto entries = root->find(L"entries");
@@ -404,7 +401,7 @@ std::optional<std::vector<ProjectEntry>> CProjectCatalogService::Decode(
 		const auto uriText = StringMember(*object, L"uri");
 		if (!kind || !uriText) { diagnostic = "project catalog entry is incomplete"; return std::nullopt; }
 		const auto parsedKind = ParseKind(*kind);
-		const auto parsedUri = platform::uri::Uri::Parse(*uriText);
+		auto parsedUri = platform::uri::Uri::Parse(*uriText);
 		std::optional<std::wstring> label;
 		if (object->contains(L"label")) label = StringMember(*object, L"label");
 		if (!parsedKind || !parsedUri || (object->contains(L"label") && !label)) {
@@ -412,11 +409,11 @@ std::optional<std::vector<ProjectEntry>> CProjectCatalogService::Decode(
 			return std::nullopt;
 		}
 		std::optional<remote::RemoteProjectIdentity> binding;
-		if (!project_catalog::DecodeBinding(*versionValue, *object, *parsedUri.value, *uriText, binding)) {
+		if (!project_catalog::DecodeBinding(*versionValue, *object, *parsedUri.Value(), *uriText, binding)) {
 			diagnostic = "project catalog binding is invalid";
 			return std::nullopt;
 		}
-		auto entry = Normalize({ *parsedKind, std::move(*parsedUri.value), std::move(label), std::move(binding) });
+		auto entry = Normalize({ *parsedKind, std::move(parsedUri).TakeValue(), std::move(label), std::move(binding) });
 		if (!entry || std::ranges::any_of(result, [&entry](const auto& existing) {
 			return project_catalog::SameAccount(existing, *entry);
 		})) {
@@ -428,30 +425,59 @@ std::optional<std::vector<ProjectEntry>> CProjectCatalogService::Decode(
 	return result;
 }
 
+std::optional<std::string> CProjectCatalogService::RemoteLaunchEvidence(const ProjectEntry& entry)
+{
+	if (entry.Kind() != EProjectKind::Folder || !entry.RemoteIdentity()
+		|| entry.Uri().Scheme() != L"vscode-remote") return std::nullopt;
+	return Encode({ entry });
+}
+
+std::optional<remote::RemoteProjectIdentity> CProjectCatalogService::ResolveRemoteLaunch(
+	const std::vector<ProjectEntry>& registered, std::string_view evidence)
+{
+	if (evidence.empty() || registered.size() > kMaximumProjects) return std::nullopt;
+	std::string diagnostic;
+	const auto decoded = Decode(evidence, diagnostic);
+	if (!decoded || decoded->size() != 1) return std::nullopt;
+	const auto& wanted = decoded->front();
+	if (!wanted.RemoteIdentity() || wanted.Kind() != EProjectKind::Folder) return std::nullopt;
+	const ProjectEntry* selected = nullptr;
+	for (const auto& item : registered) {
+		if (!project_catalog::SameAccount(item, wanted)) continue;
+		if (selected || item.RemoteIdentity() != wanted.RemoteIdentity()
+			|| item.Label() != wanted.Label()) return std::nullopt;
+		selected = &item;
+	}
+	// Reject extra data, alternate encodings and catalog entries that can
+	// no longer pass the exact same validation used by the publisher.
+	if (!selected || RemoteLaunchEvidence(*selected) != evidence) return std::nullopt;
+	return selected->RemoteIdentity();
+}
+
 std::optional<std::string> CProjectCatalogService::Encode(
 	const std::vector<ProjectEntry>& entries)
 {
 	if (entries.size() > kMaximumProjects) return std::nullopt;
 	const bool hasRemote = std::ranges::any_of(entries, [](const auto& entry) {
-		return entry.remoteIdentity.has_value();
+		return entry.RemoteIdentity().has_value();
 	});
 	std::string result = hasRemote ? "{\"version\":2,\"entries\":[" : "{\"version\":1,\"entries\":[";
 	for (std::size_t index = 0; index < entries.size(); ++index) {
 		const auto normalized = Normalize(entries[index]);
 		if (!normalized) return std::nullopt;
-		const auto uri = QuoteJson(normalized->uri.ToString());
+		const auto uri = QuoteJson(normalized->Uri().ToString());
 		if (!uri) return std::nullopt;
 		if (index != 0) result.push_back(',');
 		result += "{\"kind\":\"";
-		result += KindText(normalized->kind);
+		result += KindText(normalized->Kind());
 		result += "\",\"uri\":" + *uri;
-		if (normalized->label) {
-			const auto label = QuoteJson(*normalized->label);
+		if (normalized->Label()) {
+			const auto label = QuoteJson(*normalized->Label());
 			if (!label) return std::nullopt;
 			result += ",\"label\":" + *label;
 		}
-		if (normalized->remoteIdentity
-			&& !project_catalog::AppendBinding(result, *normalized->remoteIdentity, QuoteJson)) return std::nullopt;
+		if (normalized->RemoteIdentity()
+			&& !project_catalog::AppendBinding(result, *normalized->RemoteIdentity(), QuoteJson)) return std::nullopt;
 		result.push_back('}');
 		if (result.size() > kMaximumPayloadBytes) return std::nullopt;
 	}

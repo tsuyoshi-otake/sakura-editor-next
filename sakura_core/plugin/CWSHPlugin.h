@@ -25,21 +25,15 @@ class CWSHPlug final :
 
 public:
 	CWSHPlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel ) :
-		CPlug( plugin, id, sJack, sHandler, sLabel )
+		CPlug( plugin, id, std::move(sJack), std::move(sHandler), std::move(sLabel) )
 	{
-		m_Wsh = nullptr;
 	}
 	CWSHPlug(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CWSHPlug(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	virtual ~CWSHPlug() {
-		if( m_Wsh ){
-			delete m_Wsh;
-			m_Wsh = nullptr;
-		}
-	}
-	CWSHMacroManager* m_Wsh;
+	~CWSHPlug() override = default;
+	std::unique_ptr<CWSHMacroManager> m_Wsh;
 };
 
 class CWSHPlugin final :
@@ -49,7 +43,7 @@ class CWSHPlugin final :
 
 	//コンストラクタ
 public:
-	CWSHPlugin( const std::wstring& sBaseDir ) : CPlugin( sBaseDir ) {
+	explicit CWSHPlugin( const std::wstring& sBaseDir ) : CPlugin( sBaseDir ) {
 		m_bUseCache = false;
 	}
 	CWSHPlugin(const Me&) = delete;
@@ -59,22 +53,19 @@ public:
 
 	//デストラクタ
 public:
-	~CWSHPlugin(void);
+	~CWSHPlugin(void) override;
 
 	//操作
 	//CPlugインスタンスの作成。ReadPluginDefPlug/Command から呼ばれる。
-	CPlug* CreatePlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel ) override
+	std::unique_ptr<CPlug> CreatePlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel ) override
 	{
-		return new CWSHPlug( plugin, id, sJack, sHandler, sLabel );
+		return std::make_unique<CWSHPlug>(plugin, id, std::move(sJack), std::move(sHandler), std::move(sLabel));
 	}
 
 	//実装
 public:
 	bool ReadPluginDef( CDataProfile *cProfile, CDataProfile *cProfileMlang ) override;
 	bool ReadPluginOption( CDataProfile *cProfile ) override;
-	CPlug::Array GetPlugs() const override{
-		return m_plugs;
-	}
 	bool InvokePlug( CEditView* view, CPlug& plug, CWSHIfObj::List& params ) override;
 
 	//メンバ変数

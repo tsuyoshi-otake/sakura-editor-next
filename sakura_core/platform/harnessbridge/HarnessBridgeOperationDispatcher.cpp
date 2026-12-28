@@ -1,8 +1,11 @@
 /*! @file */
 #include <sakura/harnessbridge/HarnessBridgeOperationDispatcher.h>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace platform::harnessbridge {
@@ -10,6 +13,21 @@ namespace {
 
 constexpr std::uint8_t kCodecVersion = 1;
 constexpr std::size_t kMaximumCodecBytes = kHarnessBridgeMaximumPayloadBytes;
+
+// Only owned strings and vectors can fail during conversion. Keep storage
+// failure local to the codec's existing empty/false/malformed result. The
+// dispatcher separately owns failures from the injected runtime.
+template<class Convert>
+auto WithCodecStorage(Convert convert) noexcept -> decltype(convert())
+{
+	try {
+		return convert();
+	} catch (const std::bad_alloc&) {
+		return {};
+	} catch (const std::length_error&) {
+		return {};
+	}
+}
 
 void AppendU8(std::vector<std::uint8_t>& out, const std::uint8_t value) { out.push_back(value); }
 void AppendU16(std::vector<std::uint8_t>& out, const std::uint16_t value)
@@ -36,7 +54,7 @@ void AppendId(std::vector<std::uint8_t>& out, const HarnessOpaqueId& id)
 
 class Cursor final {
 public:
-	explicit Cursor(const std::span<const std::uint8_t> bytes) : m_bytes(bytes) {}
+	explicit Cursor(const std::span<const std::uint8_t> bytes) noexcept : m_bytes(bytes) {}
 	bool ReadU8(std::uint8_t& value) noexcept
 	{
 		if (m_offset >= m_bytes.size()) return false;
@@ -140,64 +158,79 @@ void AppendBytes32(std::vector<std::uint8_t>& out, const std::vector<std::uint8_
 
 bool DecodeEndpointRegistrationImpl(std::span<const std::uint8_t> bytes, HarnessEndpointRegistration& result) noexcept
 {
-	try {
+	return WithCodecStorage([&] {
+		HarnessEndpointId id;
+		std::string name, scope;
 		Cursor cursor(bytes);
 		std::uint8_t version = 0;
 		std::uint32_t grants = 0;
 		std::uint32_t maximumQueue = 0;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !ReadId(cursor, result.endpointId)
-			|| !ReadString(cursor, result.displayName, kHarnessBridgeMaximumEndpointNameBytes)
-			|| !ReadString(cursor, result.scope, kHarnessBridgeMaximumEndpointScopeBytes)
+		if (!cursor.ReadU8(version) || version != kCodecVersion || !ReadId(cursor, id)
+			|| !ReadString(cursor, name, kHarnessBridgeMaximumEndpointNameBytes)
+			|| !ReadString(cursor, scope, kHarnessBridgeMaximumEndpointScopeBytes)
 			|| !cursor.ReadU32(grants) || !cursor.ReadU32(maximumQueue) || !cursor.AtEnd()) return false;
-		result.grants = static_cast<EHarnessGrant>(grants);
-		result.maximumQueue = maximumQueue;
+		result = { id, std::move(name), std::move(scope), static_cast<EHarnessGrant>(grants), maximumQueue };
 		return true;
-	} catch (...) {
-		return false;
-	}
+	});
 }
 
-bool DecodeMessageImpl(std::span<const std::uint8_t> bytes, HarnessMessage& result) noexcept
+// The delivery frame includes a broker-owned attempt between the route and
+// the body. A sender cannot inject that count or a deadline into a request.
+std::optional<HarnessMessage> ReadMessage(Cursor& cursor, std::chrono::steady_clock::time_point deadline,
+	std::uint64_t* deliveryAttempt)
 {
-	try {
+	HarnessMessageId id, replyTo;
+	HarnessRunId run;
+	HarnessEndpointId sender, recipient;
+	std::uint8_t hops{};
+	std::string type;
+	std::vector<std::uint8_t> payload;
+	if (!ReadId(cursor, id) || !ReadOptionalId(cursor, run)
+		|| !ReadId(cursor, sender) || !ReadId(cursor, recipient)
+		|| !ReadOptionalId(cursor, replyTo) || !cursor.ReadU8(hops)
+		|| (deliveryAttempt && !cursor.ReadU64(*deliveryAttempt))
+		|| !ReadString(cursor, type, kHarnessBridgeMaximumMessageTypeBytes)
+		|| !ReadBytes32(cursor, payload, kMaximumCodecBytes)) return std::nullopt;
+	return HarnessMessage{ id, run, sender, recipient, replyTo, hops, std::move(type), std::move(payload), deadline };
+}
+
+bool DecodeMessageImpl(std::span<const std::uint8_t> bytes, std::chrono::steady_clock::time_point deadline,
+	HarnessMessage& result) noexcept
+{
+	return WithCodecStorage([&] {
 		Cursor cursor(bytes);
 		std::uint8_t version = 0;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !ReadId(cursor, result.messageId)
-			|| !ReadOptionalId(cursor, result.runId) || !ReadId(cursor, result.sender) || !ReadId(cursor, result.recipient)
-			|| !ReadOptionalId(cursor, result.replyTo) || !cursor.ReadU8(result.hopCount)
-			|| !ReadString(cursor, result.type, kHarnessBridgeMaximumMessageTypeBytes)
-			|| !ReadBytes32(cursor, result.payload, kMaximumCodecBytes)
-			|| !cursor.AtEnd()) return false;
+		if (!cursor.ReadU8(version) || version != kCodecVersion) return false;
+		auto decoded = ReadMessage(cursor, deadline, nullptr);
+		if (!decoded || !cursor.AtEnd()) return false;
+		result = std::move(*decoded);
 		return true;
-	} catch (...) {
-		return false;
-	}
+	});
 }
 
 bool DecodeRunPublishImpl(std::span<const std::uint8_t> bytes, bool& begin, HarnessRunResult& result) noexcept
 {
-	try {
-		Cursor cursor(bytes);
-		std::uint8_t version = 0;
-		std::uint8_t action = 0;
-		std::uint8_t status = 0;
-		std::uint32_t exitCode = 0;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !cursor.ReadU8(action)
-			|| !ReadId(cursor, result.runId)) return false;
-		if (action == 0) {
-			begin = true;
-			return cursor.AtEnd();
-		}
-		if (action != 1 || !cursor.ReadU8(status) || !cursor.ReadU32(exitCode)
-			|| !cursor.ReadU64(result.completedAtTick) || !cursor.AtEnd()
-			|| status > static_cast<std::uint8_t>(EHarnessRunTerminalStatus::HarnessExited)) return false;
-		begin = false;
-		result.status = static_cast<EHarnessRunTerminalStatus>(status);
-		result.exitCode = static_cast<std::int32_t>(exitCode);
+	Cursor cursor(bytes);
+	std::uint8_t version = 0;
+	std::uint8_t action = 0;
+	HarnessRunId id;
+	std::uint64_t tick{};
+	if (!cursor.ReadU8(version) || version != kCodecVersion || !cursor.ReadU8(action)
+		|| !ReadId(cursor, id)) return false;
+	if (action == 0) {
+		if (!cursor.AtEnd()) return false;
+		result = { id, result.Status(), result.ExitCode(), result.CompletedAtTick() };
+		begin = true;
 		return true;
-	} catch (...) {
-		return false;
 	}
+	std::uint8_t status = 0;
+	std::uint32_t exitCode = 0;
+	if (action != 1 || !cursor.ReadU8(status) || !cursor.ReadU32(exitCode)
+		|| !cursor.ReadU64(tick) || !cursor.AtEnd()
+		|| status > static_cast<std::uint8_t>(EHarnessRunTerminalStatus::HarnessExited)) return false;
+	result = { id, static_cast<EHarnessRunTerminalStatus>(status), static_cast<std::int32_t>(exitCode), tick };
+	begin = false;
+	return true;
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeEndpoints(const std::vector<HarnessEndpointInfo>& endpoints)
@@ -221,17 +254,17 @@ std::optional<std::vector<std::uint8_t>> EncodeDeliveries(const std::vector<Harn
 	std::vector<std::uint8_t> result{ kCodecVersion };
 	AppendU16(result, static_cast<std::uint16_t>(deliveries.size()));
 	for (const auto& delivery : deliveries) {
-		const auto& message = delivery.message;
-		AppendId(result, message.messageId);
-		AppendId(result, message.runId);
-		AppendId(result, message.sender);
-		AppendId(result, message.recipient);
-		AppendId(result, message.replyTo);
-		AppendU8(result, message.hopCount);
-		AppendU64(result, delivery.deliveryAttempt);
-		if (!AppendString(result, message.type, kHarnessBridgeMaximumMessageTypeBytes)) return std::nullopt;
-		if (message.payload.size() > kMaximumCodecBytes) return std::nullopt;
-		AppendBytes32(result, message.payload);
+		const auto& message = delivery.Message();
+		AppendId(result, message.MessageId());
+		AppendId(result, message.RunId());
+		AppendId(result, message.Sender());
+		AppendId(result, message.Recipient());
+		AppendId(result, message.ReplyTo());
+		AppendU8(result, message.HopCount());
+		AppendU64(result, delivery.DeliveryAttempt());
+		if (!AppendString(result, message.Type(), kHarnessBridgeMaximumMessageTypeBytes)) return std::nullopt;
+		if (message.Payload().size() > kMaximumCodecBytes) return std::nullopt;
+		AppendBytes32(result, message.Payload());
 		if (result.size() > kMaximumCodecBytes) return std::nullopt;
 	}
 	return result;
@@ -241,10 +274,10 @@ std::optional<std::vector<std::uint8_t>> EncodeRun(const std::optional<HarnessRu
 {
 	std::vector<std::uint8_t> result{ kCodecVersion, static_cast<std::uint8_t>(run.has_value()) };
 	if (run) {
-		AppendId(result, run->runId);
-		AppendU8(result, static_cast<std::uint8_t>(run->status));
-		AppendI32(result, run->exitCode);
-		AppendU64(result, run->completedAtTick);
+		AppendId(result, run->RunId());
+		AppendU8(result, static_cast<std::uint8_t>(run->Status()));
+		AppendI32(result, run->ExitCode());
+		AppendU64(result, run->CompletedAtTick());
 	}
 	return result.size() <= kMaximumCodecBytes ? std::optional{ std::move(result) } : std::nullopt;
 }
@@ -254,23 +287,21 @@ std::optional<std::vector<std::uint8_t>> EncodeRun(const std::optional<HarnessRu
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeEndpointRegistration(
 	const HarnessEndpointRegistration& registration)
 {
-	try {
-		if (!registration.endpointId.IsValid() || registration.displayName.empty()
-			|| registration.displayName.size() > kHarnessBridgeMaximumEndpointNameBytes
-			|| registration.scope.empty() || registration.scope.size() > kHarnessBridgeMaximumEndpointScopeBytes
-			|| registration.grants == EHarnessGrant::None
-			|| registration.maximumQueue == 0
-			|| registration.maximumQueue > (std::numeric_limits<std::uint32_t>::max)()) return std::nullopt;
+	return WithCodecStorage([&]() -> std::optional<std::vector<std::uint8_t>> {
+		if (!registration.EndpointId().IsValid() || registration.DisplayName().empty()
+			|| registration.DisplayName().size() > kHarnessBridgeMaximumEndpointNameBytes
+			|| registration.Scope().empty() || registration.Scope().size() > kHarnessBridgeMaximumEndpointScopeBytes
+			|| registration.Grants() == EHarnessGrant::None
+			|| registration.MaximumQueue() == 0
+			|| registration.MaximumQueue() > (std::numeric_limits<std::uint32_t>::max)()) return std::nullopt;
 		std::vector<std::uint8_t> result{ kHarnessBridgeBrokerCodecVersion };
-		AppendId(result, registration.endpointId);
-		if (!AppendString(result, registration.displayName, kHarnessBridgeMaximumEndpointNameBytes)
-			|| !AppendString(result, registration.scope, kHarnessBridgeMaximumEndpointScopeBytes)) return std::nullopt;
-		AppendU32(result, static_cast<std::uint32_t>(registration.grants));
-		AppendU32(result, static_cast<std::uint32_t>(registration.maximumQueue));
+		AppendId(result, registration.EndpointId());
+		if (!AppendString(result, registration.DisplayName(), kHarnessBridgeMaximumEndpointNameBytes)
+			|| !AppendString(result, registration.Scope(), kHarnessBridgeMaximumEndpointScopeBytes)) return std::nullopt;
+		AppendU32(result, static_cast<std::uint32_t>(registration.Grants()));
+		AppendU32(result, static_cast<std::uint32_t>(registration.MaximumQueue()));
 		return result.size() <= kMaximumCodecBytes ? std::optional{ std::move(result) } : std::nullopt;
-	} catch (...) {
-		return std::nullopt;
-	}
+	});
 }
 
 bool DecodeHarnessBridgeEndpointRegistration(
@@ -281,34 +312,32 @@ bool DecodeHarnessBridgeEndpointRegistration(
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeMessage(const HarnessMessage& message)
 {
-	try {
-		if (!message.messageId.IsValid() || !message.sender.IsValid() || !message.recipient.IsValid()
-			|| (!message.runId.IsValid() && !std::all_of(message.runId.value.begin(), message.runId.value.end(),
+	return WithCodecStorage([&]() -> std::optional<std::vector<std::uint8_t>> {
+		if (!message.MessageId().IsValid() || !message.Sender().IsValid() || !message.Recipient().IsValid()
+			|| (!message.RunId().IsValid() && !std::all_of(message.RunId().value.begin(), message.RunId().value.end(),
 				[](const auto byte) { return byte == 0; }))
-			|| (!message.replyTo.IsValid() && !std::all_of(message.replyTo.value.begin(), message.replyTo.value.end(),
+			|| (!message.ReplyTo().IsValid() && !std::all_of(message.ReplyTo().value.begin(), message.ReplyTo().value.end(),
 				[](const auto byte) { return byte == 0; }))
-			|| message.type.empty() || message.type.size() > kHarnessBridgeMaximumMessageTypeBytes
-			|| message.payload.size() > kMaximumCodecBytes
-			|| message.payload.size() > (std::numeric_limits<std::uint32_t>::max)()) return std::nullopt;
+			|| message.Type().empty() || message.Type().size() > kHarnessBridgeMaximumMessageTypeBytes
+			|| message.Payload().size() > kMaximumCodecBytes
+			|| message.Payload().size() > (std::numeric_limits<std::uint32_t>::max)()) return std::nullopt;
 		std::vector<std::uint8_t> result{ kHarnessBridgeBrokerCodecVersion };
-		AppendId(result, message.messageId);
-		AppendId(result, message.runId);
-		AppendId(result, message.sender);
-		AppendId(result, message.recipient);
-		AppendId(result, message.replyTo);
-		AppendU8(result, message.hopCount);
-		if (!AppendString(result, message.type, kHarnessBridgeMaximumMessageTypeBytes)) return std::nullopt;
-		AppendBytes32(result, message.payload);
+		AppendId(result, message.MessageId());
+		AppendId(result, message.RunId());
+		AppendId(result, message.Sender());
+		AppendId(result, message.Recipient());
+		AppendId(result, message.ReplyTo());
+		AppendU8(result, message.HopCount());
+		if (!AppendString(result, message.Type(), kHarnessBridgeMaximumMessageTypeBytes)) return std::nullopt;
+		AppendBytes32(result, message.Payload());
 		return result.size() <= kMaximumCodecBytes ? std::optional{ std::move(result) } : std::nullopt;
-	} catch (...) {
-		return std::nullopt;
-	}
+	});
 }
 
 bool DecodeHarnessBridgeMessage(
 	const std::span<const std::uint8_t> bytes, HarnessMessage& message) noexcept
 {
-	return DecodeMessageImpl(bytes, message);
+	return DecodeMessageImpl(bytes, message.Deadline(), message);
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeReceiveRequest(
@@ -326,15 +355,16 @@ bool DecodeHarnessBridgeReceiveRequest(
 	const std::span<const std::uint8_t> bytes, HarnessEndpointId& endpoint,
 	std::uint16_t& maximumMessages) noexcept
 {
-	try {
-		Cursor cursor(bytes);
-		std::uint8_t version = 0;
-		return cursor.ReadU8(version) && version == kHarnessBridgeBrokerCodecVersion
-			&& ReadId(cursor, endpoint) && cursor.ReadU16(maximumMessages)
-			&& maximumMessages != 0 && cursor.AtEnd();
-	} catch (...) {
-		return false;
-	}
+	Cursor cursor(bytes);
+	std::uint8_t version = 0;
+	HarnessEndpointId recipient;
+	std::uint16_t count = 0;
+	if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion
+		|| !ReadId(cursor, recipient) || !cursor.ReadU16(count)
+		|| count == 0 || !cursor.AtEnd()) return false;
+	endpoint = recipient;
+	maximumMessages = count;
+	return true;
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeAcknowledgeRequest(
@@ -351,28 +381,29 @@ bool DecodeHarnessBridgeAcknowledgeRequest(
 	const std::span<const std::uint8_t> bytes, HarnessEndpointId& endpoint,
 	HarnessMessageId& message) noexcept
 {
-	try {
-		Cursor cursor(bytes);
-		std::uint8_t version = 0;
-		return cursor.ReadU8(version) && version == kHarnessBridgeBrokerCodecVersion
-			&& ReadId(cursor, endpoint) && ReadId(cursor, message) && cursor.AtEnd();
-	} catch (...) {
-		return false;
-	}
+	Cursor cursor(bytes);
+	std::uint8_t version = 0;
+	HarnessEndpointId recipient;
+	HarnessMessageId acknowledged;
+	if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion
+		|| !ReadId(cursor, recipient) || !ReadId(cursor, acknowledged) || !cursor.AtEnd()) return false;
+	endpoint = recipient;
+	message = acknowledged;
+	return true;
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeRunPublish(
 	const bool begin, const HarnessRunResult& result)
 {
-	if (!result.runId.IsValid()) return std::nullopt;
-	if (!begin && static_cast<std::uint8_t>(result.status)
+	if (!result.RunId().IsValid()) return std::nullopt;
+	if (!begin && static_cast<std::uint8_t>(result.Status())
 		> static_cast<std::uint8_t>(EHarnessRunTerminalStatus::HarnessExited)) return std::nullopt;
 	std::vector<std::uint8_t> bytes{ kHarnessBridgeBrokerCodecVersion, static_cast<std::uint8_t>(begin ? 0 : 1) };
-	AppendId(bytes, result.runId);
+	AppendId(bytes, result.RunId());
 	if (!begin) {
-		AppendU8(bytes, static_cast<std::uint8_t>(result.status));
-		AppendI32(bytes, result.exitCode);
-		AppendU64(bytes, result.completedAtTick);
+		AppendU8(bytes, static_cast<std::uint8_t>(result.Status()));
+		AppendI32(bytes, result.ExitCode());
+		AppendU64(bytes, result.CompletedAtTick());
 	}
 	return bytes;
 }
@@ -394,14 +425,13 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeRunRequest(const Har
 bool DecodeHarnessBridgeRunRequest(
 	const std::span<const std::uint8_t> bytes, HarnessRunId& run) noexcept
 {
-	try {
-		Cursor cursor(bytes);
-		std::uint8_t version = 0;
-		return cursor.ReadU8(version) && version == kHarnessBridgeBrokerCodecVersion
-			&& ReadId(cursor, run) && cursor.AtEnd();
-	} catch (...) {
-		return false;
-	}
+	Cursor cursor(bytes);
+	std::uint8_t version = 0;
+	HarnessRunId decoded;
+	if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion
+		|| !ReadId(cursor, decoded) || !cursor.AtEnd()) return false;
+	run = decoded;
+	return true;
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeEndpointList(
@@ -413,30 +443,31 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeEndpointList(
 bool DecodeHarnessBridgeEndpointList(
 	const std::span<const std::uint8_t> bytes, std::vector<HarnessEndpointInfo>& endpoints) noexcept
 {
-	try {
+	return WithCodecStorage([&] {
 		if (bytes.size() > kMaximumCodecBytes) return false;
 		Cursor cursor(bytes);
 		std::uint8_t version = 0;
 		std::uint16_t count = 0;
 		if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion || !cursor.ReadU16(count)) return false;
 		std::vector<HarnessEndpointInfo> decoded;
+		// An ID, two nonempty length-prefixed strings and the grants.
+		constexpr auto minimumBytes = HarnessOpaqueId{}.value.size() + 2 * (2 + 1) + 4;
+		if (count > bytes.size() / minimumBytes) return false;
 		decoded.reserve(count);
 		for (std::uint16_t index = 0; index < count; ++index) {
-			HarnessEndpointInfo endpoint;
-			if (!ReadId(cursor, endpoint.endpointId)
-				|| !ReadString(cursor, endpoint.displayName, kHarnessBridgeMaximumEndpointNameBytes)
-				|| !ReadString(cursor, endpoint.scope, kHarnessBridgeMaximumEndpointScopeBytes)) return false;
+			HarnessEndpointId id;
+			std::string name, scope;
+			if (!ReadId(cursor, id)
+				|| !ReadString(cursor, name, kHarnessBridgeMaximumEndpointNameBytes)
+				|| !ReadString(cursor, scope, kHarnessBridgeMaximumEndpointScopeBytes)) return false;
 			std::uint32_t grants = 0;
 			if (!cursor.ReadU32(grants)) return false;
-			endpoint.grants = static_cast<EHarnessGrant>(grants);
-			decoded.push_back(std::move(endpoint));
+			decoded.emplace_back(id, std::move(name), std::move(scope), static_cast<EHarnessGrant>(grants));
 		}
 		if (!cursor.AtEnd()) return false;
 		endpoints = std::move(decoded);
 		return true;
-	} catch (...) {
-		return false;
-	}
+	});
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeDeliveries(
@@ -448,30 +479,27 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeDeliveries(
 bool DecodeHarnessBridgeDeliveries(
 	const std::span<const std::uint8_t> bytes, std::vector<HarnessMessageDelivery>& deliveries) noexcept
 {
-	try {
+	return WithCodecStorage([&] {
 		if (bytes.size() > kMaximumCodecBytes) return false;
 		Cursor cursor(bytes);
 		std::uint8_t version = 0;
 		std::uint16_t count = 0;
 		if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion || !cursor.ReadU16(count)) return false;
 		std::vector<HarnessMessageDelivery> decoded;
+		// Five IDs, hop count, delivery attempt, nonempty type and payload length.
+		constexpr auto minimumBytes = 5 * HarnessOpaqueId{}.value.size() + 1 + 8 + (2 + 1) + 4;
+		if (count > bytes.size() / minimumBytes) return false;
 		decoded.reserve(count);
 		for (std::uint16_t index = 0; index < count; ++index) {
-			HarnessMessageDelivery delivery;
-			if (!ReadId(cursor, delivery.message.messageId) || !ReadOptionalId(cursor, delivery.message.runId)
-				|| !ReadId(cursor, delivery.message.sender) || !ReadId(cursor, delivery.message.recipient)
-				|| !ReadOptionalId(cursor, delivery.message.replyTo) || !cursor.ReadU8(delivery.message.hopCount)
-				|| !cursor.ReadU64(delivery.deliveryAttempt)
-				|| !ReadString(cursor, delivery.message.type, kHarnessBridgeMaximumMessageTypeBytes)
-				|| !ReadBytes32(cursor, delivery.message.payload, kMaximumCodecBytes)) return false;
-			decoded.push_back(std::move(delivery));
+			std::uint64_t attempt{};
+			auto message = ReadMessage(cursor, {}, &attempt);
+			if (!message) return false;
+			decoded.emplace_back(std::move(*message), attempt);
 		}
 		if (!cursor.AtEnd()) return false;
 		deliveries = std::move(decoded);
 		return true;
-	} catch (...) {
-		return false;
-	}
+	});
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeRun(
@@ -483,35 +511,30 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeRun(
 bool DecodeHarnessBridgeRun(
 	const std::span<const std::uint8_t> bytes, std::optional<HarnessRunResult>& run) noexcept
 {
-	try {
-		if (bytes.size() > kMaximumCodecBytes) return false;
-		Cursor cursor(bytes);
-		std::uint8_t version = 0;
-		std::uint8_t present = 0;
-		if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion || !cursor.ReadU8(present)
-			|| present > 1) return false;
-		if (present == 0) {
-			if (!cursor.AtEnd()) return false;
-			run.reset();
-			return true;
-		}
-		HarnessRunResult decoded;
-		std::uint8_t status = 0;
-		std::uint32_t exitCode = 0;
-		if (!ReadId(cursor, decoded.runId) || !cursor.ReadU8(status) || status > static_cast<std::uint8_t>(EHarnessRunTerminalStatus::HarnessExited)
-			|| !cursor.ReadU32(exitCode) || !cursor.ReadU64(decoded.completedAtTick) || !cursor.AtEnd()) return false;
-		decoded.status = static_cast<EHarnessRunTerminalStatus>(status);
-		decoded.exitCode = static_cast<std::int32_t>(exitCode);
-		run = decoded;
+	if (bytes.size() > kMaximumCodecBytes) return false;
+	Cursor cursor(bytes);
+	std::uint8_t version = 0;
+	std::uint8_t present = 0;
+	if (!cursor.ReadU8(version) || version != kHarnessBridgeBrokerCodecVersion || !cursor.ReadU8(present)
+		|| present > 1) return false;
+	if (present == 0) {
+		if (!cursor.AtEnd()) return false;
+		run.reset();
 		return true;
-	} catch (...) {
-		return false;
 	}
+	HarnessRunId id;
+	std::uint64_t tick{};
+	std::uint8_t status = 0;
+	std::uint32_t exitCode = 0;
+	if (!ReadId(cursor, id) || !cursor.ReadU8(status) || status > static_cast<std::uint8_t>(EHarnessRunTerminalStatus::HarnessExited)
+		|| !cursor.ReadU32(exitCode) || !cursor.ReadU64(tick) || !cursor.AtEnd()) return false;
+	run.emplace(id, static_cast<EHarnessRunTerminalStatus>(status), static_cast<std::int32_t>(exitCode), tick);
+	return true;
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeTmuxArgv(const std::vector<std::string>& argv)
 {
-	try {
+	return WithCodecStorage([&]() -> std::optional<std::vector<std::uint8_t>> {
 		if (argv.empty() || argv.size() > kHarnessBridgeMaximumTmuxArgc) return std::nullopt;
 		std::vector<std::uint8_t> result{ kCodecVersion };
 		AppendU16(result, static_cast<std::uint16_t>(argv.size()));
@@ -520,143 +543,133 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeTmuxArgv(const std::
 			if (result.size() > kMaximumCodecBytes) return std::nullopt;
 		}
 		return result;
-	} catch (...) {
-		return std::nullopt;
-	}
+	});
 }
 
 HarnessBridgePayloadDecodeResult DecodeHarnessBridgeTmuxArgv(const std::span<const std::uint8_t> bytes)
 {
-	HarnessBridgePayloadDecodeResult result;
-	try {
-		if (bytes.size() > kMaximumCodecBytes) return result;
+	return WithCodecStorage([&]() -> HarnessBridgePayloadDecodeResult {
+		using Outcome = EHarnessBridgePayloadDecodeOutcome;
+		if (bytes.size() > kMaximumCodecBytes) return {};
 		Cursor cursor(bytes);
 		std::uint8_t version = 0;
 		std::uint16_t count = 0;
-		if (!cursor.ReadU8(version)) return result;
-		if (version != kCodecVersion) { result.outcome = EHarnessBridgePayloadDecodeOutcome::UnsupportedVersion; return result; }
-		if (!cursor.ReadU16(count)) return result;
-		if (count == 0 || count > kHarnessBridgeMaximumTmuxArgc) {
-			result.outcome = EHarnessBridgePayloadDecodeOutcome::TooManyArguments;
-			return result;
-		}
-		result.argv.reserve(count);
+		if (!cursor.ReadU8(version)) return {};
+		if (version != kCodecVersion) return { Outcome::UnsupportedVersion, {} };
+		if (!cursor.ReadU16(count)) return {};
+		if (count == 0 || count > kHarnessBridgeMaximumTmuxArgc) return { Outcome::TooManyArguments, {} };
+		std::vector<std::string> arguments;
+		arguments.reserve(count);
 		for (std::uint16_t index = 0; index < count; ++index) {
 			std::string argument;
-			if (!ReadString(cursor, argument, kHarnessBridgeMaximumTmuxArgBytes)) {
-				result.outcome = EHarnessBridgePayloadDecodeOutcome::FieldTooLarge;
-				return result;
-			}
-			result.argv.push_back(std::move(argument));
+			if (!ReadString(cursor, argument, kHarnessBridgeMaximumTmuxArgBytes))
+				return { Outcome::FieldTooLarge, std::move(arguments) };
+			arguments.push_back(std::move(argument));
 		}
-		if (!cursor.AtEnd()) { result.outcome = EHarnessBridgePayloadDecodeOutcome::TrailingBytes; return result; }
-		result.outcome = EHarnessBridgePayloadDecodeOutcome::Decoded;
-		return result;
-	} catch (...) {
-		result.argv.clear();
-		return result;
-	}
+		return { cursor.AtEnd() ? Outcome::Decoded : Outcome::TrailingBytes, std::move(arguments) };
+	});
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeTmuxResponse(
 	const HarnessBridgeTmuxResponse& response)
 {
-	try {
+	return WithCodecStorage([&]() -> std::optional<std::vector<std::uint8_t>> {
 		const auto valid = [](const std::string& value) {
 			return ValidText(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(value.data()), value.size()),
 				kMaximumCodecBytes);
 		};
-		if ((!response.stdoutText.empty() && !valid(response.stdoutText))
-			|| (!response.stderrText.empty() && !valid(response.stderrText))
-			|| response.stdoutText.size() > kMaximumCodecBytes || response.stderrText.size() > kMaximumCodecBytes) return std::nullopt;
+		if ((!response.StdoutText().empty() && !valid(response.StdoutText()))
+			|| (!response.StderrText().empty() && !valid(response.StderrText()))
+			|| response.StdoutText().size() > kMaximumCodecBytes || response.StderrText().size() > kMaximumCodecBytes) return std::nullopt;
 		std::vector<std::uint8_t> result{ kCodecVersion };
-		AppendI32(result, response.exitCode);
-		AppendU32(result, static_cast<std::uint32_t>(response.stdoutText.size()));
-		result.insert(result.end(), response.stdoutText.begin(), response.stdoutText.end());
-		AppendU32(result, static_cast<std::uint32_t>(response.stderrText.size()));
-		result.insert(result.end(), response.stderrText.begin(), response.stderrText.end());
+		AppendI32(result, response.ExitCode());
+		AppendU32(result, static_cast<std::uint32_t>(response.StdoutText().size()));
+		result.insert(result.end(), response.StdoutText().begin(), response.StdoutText().end());
+		AppendU32(result, static_cast<std::uint32_t>(response.StderrText().size()));
+		result.insert(result.end(), response.StderrText().begin(), response.StderrText().end());
 		return result.size() <= kMaximumCodecBytes ? std::optional{ std::move(result) } : std::nullopt;
-	} catch (...) {
-		return std::nullopt;
-	}
+	});
 }
 
 std::optional<HarnessBridgeTmuxResponse> DecodeHarnessBridgeTmuxResponse(
 	const std::span<const std::uint8_t> bytes)
 {
-	try {
+	return WithCodecStorage([&]() -> std::optional<HarnessBridgeTmuxResponse> {
 		Cursor cursor(bytes);
 		std::uint8_t version = 0;
-		std::uint32_t ignored = 0;
-		HarnessBridgeTmuxResponse result;
-		std::vector<std::uint8_t> output;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !cursor.ReadU32(ignored)
-			|| !ReadBytes32(cursor, output, kMaximumCodecBytes)) return std::nullopt;
-		if (!output.empty() && !ValidText(output, kMaximumCodecBytes)) return std::nullopt;
-		result.exitCode = static_cast<std::int32_t>(ignored);
-		result.stdoutText.assign(reinterpret_cast<const char*>(output.data()), output.size());
-		if (!ReadBytes32(cursor, output, kMaximumCodecBytes) || !cursor.AtEnd()) return std::nullopt;
-		if (!output.empty() && !ValidText(output, kMaximumCodecBytes)) return std::nullopt;
-		result.stderrText.assign(reinterpret_cast<const char*>(output.data()), output.size());
-		return result;
-	} catch (...) {
-		return std::nullopt;
-	}
+		std::uint32_t exitCode = 0;
+		if (!cursor.ReadU8(version) || version != kCodecVersion || !cursor.ReadU32(exitCode)) return std::nullopt;
+		const auto readStream = [&](std::string& text) {
+			std::vector<std::uint8_t> data;
+			if (!ReadBytes32(cursor, data, kMaximumCodecBytes)) return false;
+			if (data.empty()) return true;
+			if (!ValidText(data, kMaximumCodecBytes)) return false;
+			text.assign(reinterpret_cast<const char*>(data.data()), data.size());
+			return true;
+		};
+		std::string output, diagnostic;
+		if (!readStream(output) || !readStream(diagnostic) || !cursor.AtEnd()) return std::nullopt;
+		return std::optional<HarnessBridgeTmuxResponse>(std::in_place,
+			static_cast<std::int32_t>(exitCode), std::move(output), std::move(diagnostic));
+	});
 }
+
+namespace {
+HarnessBridgeOperationDispatcherOptions EffectiveOptions(const HarnessBridgeOperationDispatcherOptions& requested)
+{
+	const auto maximum = requested.maximumResponseBytes == 0
+		? kHarnessBridgeMaximumPayloadBytes : (std::min)(requested.maximumResponseBytes, kHarnessBridgeMaximumPayloadBytes);
+	const auto& limits = requested.tmuxLimits;
+	return { maximum, requested.tmuxProfile, { limits.maximumWait, limits.maximumInputBytes,
+		(std::min)(limits.maximumOutputBytes, maximum), limits.formatLimits } };
+}
+} // namespace
 
 CHarnessBridgeOperationDispatcher::CHarnessBridgeOperationDispatcher(
 	CHarnessBridgeBroker* broker, terminal::tmux::ITmuxRuntimePort* tmuxRuntime,
-	HarnessBridgeOperationDispatcherOptions options)
-	: m_broker(broker), m_tmuxRuntime(tmuxRuntime), m_options(std::move(options))
+	const HarnessBridgeOperationDispatcherOptions& options)
+	: m_broker(broker), m_tmuxRuntime(tmuxRuntime), m_options(EffectiveOptions(options))
 {
-	if (m_options.maximumResponseBytes == 0 || m_options.maximumResponseBytes > kHarnessBridgeMaximumPayloadBytes) {
-		m_options.maximumResponseBytes = kHarnessBridgeMaximumPayloadBytes;
-	}
-	if (m_options.tmuxLimits.maximumOutputBytes > m_options.maximumResponseBytes) {
-		m_options.tmuxLimits.maximumOutputBytes = m_options.maximumResponseBytes;
-	}
 }
 
 HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::Dispatch(
 	const HarnessBridgeSessionContext&, const HarnessBridgeOperationRequestDto& request)
 {
-	std::uint64_t generation = 0;
-	{
-		std::lock_guard lock(m_mutex);
-		generation = m_cancelGeneration;
-	}
+	// Admission precedes validation and dispatch. A concurrent Cancel is
+	// observed after the injected runtime has quiesced, as before.
+	const auto generation = m_cancelGeneration.load();
 	if (request.payload.size() > kHarnessBridgeMaximumPayloadBytes
 		|| (request.deadline != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= request.deadline)) {
 		return { request.payload.size() > kHarnessBridgeMaximumPayloadBytes
 			? EHarnessTerminalStatus::ResourceExhausted : EHarnessTerminalStatus::DeadlineExceeded, {} };
 	}
-	try {
-		HarnessBridgeOperationResponseDto result;
+	auto result = foundation::CallbackBoundary::Invoke([&]() -> HarnessBridgeOperationResponseDto {
 		switch (request.operation) {
-		case EHarnessOperationKind::ExecuteTmux: result = DispatchTmux(request); break;
+		case EHarnessOperationKind::ExecuteTmux: return DispatchTmux(request);
 		case EHarnessOperationKind::RegisterEndpoint:
 		case EHarnessOperationKind::ListEndpoints:
 		case EHarnessOperationKind::SendEndpointMessage:
 		case EHarnessOperationKind::ReceiveMessages:
 		case EHarnessOperationKind::AcknowledgeMessage:
 		case EHarnessOperationKind::PublishRun:
-		case EHarnessOperationKind::WaitRun: result = DispatchBroker(request.target, request); break;
-		default: result = { EHarnessTerminalStatus::OperationUnknown, {} }; break;
+		case EHarnessOperationKind::WaitRun: return DispatchBroker(request.target, request);
+		default: return { EHarnessTerminalStatus::OperationUnknown, {} };
 		}
-		if (Cancelled(generation)) return { EHarnessTerminalStatus::Cancelled, {} };
-		if (request.deadline != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= request.deadline) {
-			return { EHarnessTerminalStatus::DeadlineExceeded, {} };
-		}
-		return result;
-	} catch (...) {
-		return { EHarnessTerminalStatus::InternalError, {} };
+	}, []() noexcept {
+		return HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::InternalError, {} };
+	});
+	// A throwing runtime has quiesced too. Finalize the same admission under
+	// the cancellation/deadline policy before exposing any response bytes.
+	if (m_cancelGeneration.load() != generation) return { EHarnessTerminalStatus::Cancelled, {} };
+	if (request.deadline != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= request.deadline) {
+		return { EHarnessTerminalStatus::DeadlineExceeded, {} };
 	}
+	return result;
 }
 
 void CHarnessBridgeOperationDispatcher::Cancel(std::uint64_t) noexcept
 {
-	std::lock_guard lock(m_mutex);
-	++m_cancelGeneration;
+	m_cancelGeneration.fetch_add(1);
 }
 
 HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::DispatchTmux(
@@ -665,23 +678,25 @@ HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::DispatchTmu
 	if (m_tmuxRuntime == nullptr) return { EHarnessTerminalStatus::UnsupportedCapability, {} };
 	const auto decoded = DecodeHarnessBridgeTmuxArgv(request.payload);
 	if (decoded.outcome != EHarnessBridgePayloadDecodeOutcome::Decoded) return { EHarnessTerminalStatus::InvalidRequest, {} };
-	auto tmuxLimits = m_options.tmuxLimits;
+	const auto& limits = m_options.tmuxLimits;
+	auto wait = limits.maximumWait;
 	if (request.deadline != std::chrono::steady_clock::time_point{}) {
 		const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(
 			request.deadline - std::chrono::steady_clock::now());
-		tmuxLimits.maximumWait = (std::min)(tmuxLimits.maximumWait, (std::max)(std::chrono::seconds::zero(), remaining));
+		wait = (std::min)(wait, (std::max)(std::chrono::seconds::zero(), remaining));
 	}
 	// request.target is the pane the authenticated session proved the client
 	// runs in (job membership), so it is tmux's $TMUX_PANE for this command.
-	terminal::tmux::TmuxCallerContext caller;
-	caller.paneId.value = request.target.paneId;
+	const terminal::tmux::TmuxCallerContext caller{ terminal::TerminalPaneId{ request.target.paneId } };
+	const terminal::tmux::TmuxDispatcherLimits tmuxLimits{
+		wait, limits.maximumInputBytes, limits.maximumOutputBytes, limits.formatLimits };
 	const auto response = terminal::tmux::TmuxCli::Run(decoded.argv, *m_tmuxRuntime,
 		m_options.tmuxProfile, tmuxLimits, caller);
-	HarnessBridgeTmuxResponse encodedResponse{ response.exitCode, response.stdoutText, response.stderrText };
+	HarnessBridgeTmuxResponse encodedResponse{ response.ExitCode(), response.StdoutText(), response.StderrText() };
 	const auto payload = EncodeHarnessBridgeTmuxResponse(encodedResponse);
 	if (!payload) return { EHarnessTerminalStatus::ResourceExhausted, {} };
 	if (payload->size() > m_options.maximumResponseBytes) return { EHarnessTerminalStatus::ResourceExhausted, {} };
-	return { response.Succeeded() ? EHarnessTerminalStatus::Succeeded : MapTmuxFailure(response.stderrText), *payload };
+	return { response.Succeeded() ? EHarnessTerminalStatus::Succeeded : MapTmuxFailure(response.StderrText()), *payload };
 }
 
 HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::DispatchBroker(
@@ -689,13 +704,11 @@ HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::DispatchBro
 	const HarnessBridgeOperationRequestDto& request)
 {
 	if (m_broker == nullptr || m_broker->State() != EHarnessBrokerState::Running) return { EHarnessTerminalStatus::ServerStopping, {} };
-	HarnessBrokerResult result;
 	switch (request.operation) {
 	case EHarnessOperationKind::RegisterEndpoint: {
 		HarnessEndpointRegistration registration;
 		if (!DecodeEndpointRegistrationImpl(request.payload, registration)) return { EHarnessTerminalStatus::InvalidRequest, {} };
-		result = m_broker->RegisterEndpoint(registration, authority);
-		break;
+		return BrokerFailure(m_broker->RegisterEndpoint(registration, authority).status);
 	}
 	case EHarnessOperationKind::ListEndpoints: {
 		if (!request.payload.empty()) return { EHarnessTerminalStatus::InvalidRequest, {} };
@@ -705,60 +718,51 @@ HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::DispatchBro
 	}
 	case EHarnessOperationKind::SendEndpointMessage: {
 		HarnessMessage message;
-		if (!DecodeMessageImpl(request.payload, message)) return { EHarnessTerminalStatus::InvalidRequest, {} };
-		message.deadline = request.deadline;
-		result = m_broker->SendEndpointMessage(message, authority);
-		break;
+		if (!DecodeMessageImpl(request.payload, request.deadline, message)) return { EHarnessTerminalStatus::InvalidRequest, {} };
+		return BrokerFailure(m_broker->SendEndpointMessage(message, authority).status);
 	}
 	case EHarnessOperationKind::ReceiveMessages: {
-		Cursor cursor(request.payload);
-		std::uint8_t version = 0;
 		std::uint16_t maximum = 0;
 		HarnessEndpointId endpoint;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !ReadId(cursor, endpoint)
-			|| !cursor.ReadU16(maximum) || maximum == 0 || !cursor.AtEnd()) return { EHarnessTerminalStatus::InvalidRequest, {} };
-		result = m_broker->ReceiveMessages(endpoint, maximum, request.deadline, authority);
+		if (!DecodeHarnessBridgeReceiveRequest(request.payload, endpoint, maximum)) {
+			return { EHarnessTerminalStatus::InvalidRequest, {} };
+		}
+		const auto result = m_broker->ReceiveMessages(endpoint, maximum, request.deadline, authority);
 		if (result.status == EHarnessBrokerStatus::Succeeded) {
 			const auto payload = EncodeDeliveries(result.messages);
 			return payload ? HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::Succeeded, *payload }
 				: HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::ResourceExhausted, {} };
 		}
-		break;
+		return BrokerFailure(result.status);
 	}
 	case EHarnessOperationKind::AcknowledgeMessage: {
-		Cursor cursor(request.payload);
-		std::uint8_t version = 0;
 		HarnessEndpointId endpoint;
 		HarnessMessageId message;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !ReadId(cursor, endpoint)
-			|| !ReadId(cursor, message) || !cursor.AtEnd()) return { EHarnessTerminalStatus::InvalidRequest, {} };
-		result = m_broker->AcknowledgeMessage(endpoint, message, authority);
-		break;
+		if (!DecodeHarnessBridgeAcknowledgeRequest(request.payload, endpoint, message)) {
+			return { EHarnessTerminalStatus::InvalidRequest, {} };
+		}
+		return BrokerFailure(m_broker->AcknowledgeMessage(endpoint, message, authority).status);
 	}
 	case EHarnessOperationKind::PublishRun: {
 		bool begin = false;
 		HarnessRunResult run;
 		if (!DecodeRunPublishImpl(request.payload, begin, run)) return { EHarnessTerminalStatus::InvalidRequest, {} };
-		result = begin ? HarnessBrokerResult{ m_broker->BeginRun(run.runId) } : m_broker->PublishRunResult(run);
-		break;
+		return BrokerFailure(begin ? m_broker->BeginRun(run.RunId()).status : m_broker->PublishRunResult(run).status);
 	}
 	case EHarnessOperationKind::WaitRun: {
-		Cursor cursor(request.payload);
-		std::uint8_t version = 0;
 		HarnessRunId run;
-		if (!cursor.ReadU8(version) || version != kCodecVersion || !ReadId(cursor, run) || !cursor.AtEnd()) return { EHarnessTerminalStatus::InvalidRequest, {} };
-		result = m_broker->WaitRun(run, request.deadline);
+		if (!DecodeHarnessBridgeRunRequest(request.payload, run)) return { EHarnessTerminalStatus::InvalidRequest, {} };
+		const auto result = m_broker->WaitRun(run, request.deadline);
 		if (result.status == EHarnessBrokerStatus::Succeeded) {
 			const auto payload = EncodeRun(result.run);
 			return payload ? HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::Succeeded, *payload }
 				: HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::ResourceExhausted, {} };
 		}
-		break;
+		return BrokerFailure(result.status);
 	}
 	default:
 		return { EHarnessTerminalStatus::OperationUnknown, {} };
 	}
-	return BrokerFailure(result.status);
 }
 
 HarnessBridgeOperationResponseDto CHarnessBridgeOperationDispatcher::BrokerFailure(const EHarnessBrokerStatus status) noexcept
@@ -798,12 +802,6 @@ EHarnessTerminalStatus CHarnessBridgeOperationDispatcher::MapBrokerStatus(const 
 	case EHarnessBrokerStatus::Conflict: return EHarnessTerminalStatus::Conflict;
 	}
 	return EHarnessTerminalStatus::InternalError;
-}
-
-bool CHarnessBridgeOperationDispatcher::Cancelled(const std::uint64_t generation) const noexcept
-{
-	std::lock_guard lock(m_mutex);
-	return m_cancelGeneration != generation;
 }
 
 } // namespace platform::harnessbridge

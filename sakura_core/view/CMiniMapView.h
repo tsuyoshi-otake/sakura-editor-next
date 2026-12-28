@@ -17,5 +17,6 @@
 class CMiniMapView : public CEditView
 {
 public:
-	BOOL Create( HWND hWndParent );
+	using CEditView::CEditView;
+	BOOL Create();
 };

@@ -6,6 +6,7 @@
 #include "StdAfx.h"
 
 #include "workbench/output/OutputServiceRustProvider.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/output/OutputServiceNotificationDispatcher.h"
 #include "workbench/output/OutputServiceRustSnapshotCodec.h"
 
@@ -18,11 +19,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace workbench::output {
 namespace {
+
+using platform::foundation::CallbackBoundary;
 
 // The provider archive and its fixed-width descriptors are an x64-only ABI.
 // Keep this assertion close to the conversions so an accidental Win32 build
@@ -159,70 +163,85 @@ OutputServiceLimits NormalizeLimits(OutputServiceLimits limits) noexcept
 	return span;
 }
 
-struct PendingRequest final {
-	SakuraOutputProviderRequestV1 raw{};
-	std::vector<SakuraOutputProviderLogEntryV1> logEntries;
+// The ABI borrows the caller's strings and this request's converted log
+// array only for Apply. Never copy a descriptor separately from its backing
+// entries, or expose a writable pointer/count pair to the caller.
+class PendingRequest final {
+public:
+	PendingRequest() = default;
+	PendingRequest(const PendingRequest&) = delete;
+	PendingRequest& operator=(const PendingRequest&) = delete;
+
+	[[nodiscard]] const SakuraOutputProviderRequestV1& Raw() const noexcept { return m_raw; }
+	void FillCreate(const OutputCreateChannelRequest& request);
+	void FillText(std::uint32_t operationKind, const OutputTextMutationRequest& request);
+	void FillLog(const OutputLogMutationRequest& request);
+	void FillChannel(std::uint32_t operationKind, const OutputChannelMutationRequest& request);
+	void FillShow(const OutputShowChannelRequest& request);
+	void FillDisposeOwner(const OutputDisposeOwnerRequest& request);
+
+private:
+	void FillCommon(std::uint32_t operationKind, const OutputOperation& operation,
+		const OutputOwner& owner, std::string_view channelId);
+	SakuraOutputProviderRequestV1 m_raw{};
+	std::vector<SakuraOutputProviderLogEntryV1> m_logEntries;
 };
 
-void FillCommon(
-	PendingRequest& pending,
-	const std::uint32_t operationKind,
+void PendingRequest::FillCommon(const std::uint32_t operationKind,
 	const OutputOperation& operation,
 	const OutputOwner& owner,
 	const std::string_view channelId)
 {
-	pending.raw = {};
-	pending.raw.struct_size = sizeof(pending.raw);
-	pending.raw.abi_version = SAKURA_OUTPUT_PROVIDER_ABI_VERSION_V1;
+	m_raw = {};
+	m_raw.struct_size = sizeof(m_raw);
+	m_raw.abi_version = SAKURA_OUTPUT_PROVIDER_ABI_VERSION_V1;
 	const auto emptySpan = Span(std::string_view{});
-	pending.raw.operation_id = emptySpan;
-	pending.raw.owner_id = emptySpan;
-	pending.raw.channel_id = emptySpan;
-	pending.raw.label = emptySpan;
-	pending.raw.metadata_language_id = emptySpan;
-	pending.raw.metadata_source = emptySpan;
-	pending.raw.payload = emptySpan;
-	pending.raw.operation_kind = operationKind;
-	pending.raw.operation_id = Span(operation.operationId);
-	pending.raw.owner_id = Span(owner.ownerId);
-	pending.raw.owner_generation = owner.generation;
-	pending.raw.channel_id = Span(channelId);
+	m_raw.operation_id = emptySpan;
+	m_raw.owner_id = emptySpan;
+	m_raw.channel_id = emptySpan;
+	m_raw.label = emptySpan;
+	m_raw.metadata_language_id = emptySpan;
+	m_raw.metadata_source = emptySpan;
+	m_raw.payload = emptySpan;
+	m_raw.operation_kind = operationKind;
+	m_raw.operation_id = Span(operation.operationId);
+	m_raw.owner_id = Span(owner.Id());
+	m_raw.owner_generation = owner.Generation();
+	m_raw.channel_id = Span(channelId);
 	if (operation.expectedRevision) {
-		pending.raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_HAS_EXPECTED_REVISION;
-		pending.raw.expected_revision = *operation.expectedRevision;
+		m_raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_HAS_EXPECTED_REVISION;
+		m_raw.expected_revision = *operation.expectedRevision;
 	}
 }
 
-void FillCreate(PendingRequest& pending, const OutputCreateChannelRequest& request)
+void PendingRequest::FillCreate(const OutputCreateChannelRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_PROVIDER_OP_CREATE_CHANNEL, request.operation,
+	FillCommon(SAKURA_OUTPUT_PROVIDER_OP_CREATE_CHANNEL, request.operation,
 		request.owner, request.channelId);
-	pending.raw.channel_kind = static_cast<std::uint32_t>(request.kind);
-	pending.raw.label = Span(request.label);
+	m_raw.channel_kind = static_cast<std::uint32_t>(request.kind);
+	m_raw.label = Span(request.label);
 	if (request.metadata.languageId) {
-		pending.raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_LANGUAGE_PRESENT;
-		pending.raw.metadata_language_id = Span(*request.metadata.languageId);
+		m_raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_LANGUAGE_PRESENT;
+		m_raw.metadata_language_id = Span(*request.metadata.languageId);
 	}
 	if (request.metadata.source) {
-		pending.raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_SOURCE_PRESENT;
-		pending.raw.metadata_source = Span(*request.metadata.source);
+		m_raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_SOURCE_PRESENT;
+		m_raw.metadata_source = Span(*request.metadata.source);
 	}
 }
 
-void FillText(
-	PendingRequest& pending,
-	const std::uint32_t operationKind,
+void PendingRequest::FillText(const std::uint32_t operationKind,
 	const OutputTextMutationRequest& request)
 {
-	FillCommon(pending, operationKind, request.operation, request.owner, request.channelId);
-	pending.raw.payload = Span(request.text);
+	FillCommon(operationKind, request.operation, request.owner, request.channelId);
+	m_raw.payload = Span(request.text);
 }
 
-void FillLog(PendingRequest& pending, const OutputLogMutationRequest& request)
+void PendingRequest::FillLog(const OutputLogMutationRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_PROVIDER_OP_APPEND_LOG, request.operation,
+	FillCommon(SAKURA_OUTPUT_PROVIDER_OP_APPEND_LOG, request.operation,
 		request.owner, request.channelId);
-	pending.logEntries.reserve(request.entries.size());
+	m_logEntries.reserve(request.entries.size());
 	for (const auto& entry : request.entries) {
 		SakuraOutputProviderLogEntryV1 raw{};
 		raw.struct_size = sizeof(raw);
@@ -234,30 +253,28 @@ void FillLog(PendingRequest& pending, const OutputLogMutationRequest& request)
 			raw.flags = SAKURA_OUTPUT_PROVIDER_LOG_SOURCE_PRESENT;
 			raw.source = Span(*entry.source);
 		}
-		pending.logEntries.push_back(raw);
+		m_logEntries.push_back(raw);
 	}
-	pending.raw.log_entries = pending.logEntries.empty() ? nullptr : pending.logEntries.data();
-	pending.raw.log_entry_count = static_cast<std::uint64_t>(pending.logEntries.size());
+	m_raw.log_entries = m_logEntries.empty() ? nullptr : m_logEntries.data();
+	m_raw.log_entry_count = static_cast<std::uint64_t>(m_logEntries.size());
 }
 
-void FillChannel(
-	PendingRequest& pending,
-	const std::uint32_t operationKind,
+void PendingRequest::FillChannel(const std::uint32_t operationKind,
 	const OutputChannelMutationRequest& request)
 {
-	FillCommon(pending, operationKind, request.operation, request.owner, request.channelId);
+	FillCommon(operationKind, request.operation, request.owner, request.channelId);
 }
 
-void FillShow(PendingRequest& pending, const OutputShowChannelRequest& request)
+void PendingRequest::FillShow(const OutputShowChannelRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_PROVIDER_OP_SHOW, request.operation,
+	FillCommon(SAKURA_OUTPUT_PROVIDER_OP_SHOW, request.operation,
 		request.owner, request.channelId);
-	if (request.preserveFocus) pending.raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_PRESERVE_FOCUS;
+	if (request.preserveFocus) m_raw.flags |= SAKURA_OUTPUT_PROVIDER_REQUEST_PRESERVE_FOCUS;
 }
 
-void FillDisposeOwner(PendingRequest& pending, const OutputDisposeOwnerRequest& request)
+void PendingRequest::FillDisposeOwner(const OutputDisposeOwnerRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_PROVIDER_OP_DISPOSE_OWNER, request.operation,
+	FillCommon(SAKURA_OUTPUT_PROVIDER_OP_DISPOSE_OWNER, request.operation,
 		request.owner, {});
 }
 
@@ -360,42 +377,164 @@ void InitializeAbiHeader(SakuraOutputProviderSnapshotBufferV1& buffer) noexcept
 	buffer.abi_version = SAKURA_OUTPUT_PROVIDER_ABI_VERSION_V1;
 }
 
+// The advisory selection has three states: unknown, known empty and known
+// id. IDs accepted by Rust fit the stable-id contract, so remembering a commit
+// never needs a fallible string allocation after the authority has accepted it.
+class ActiveChannel final {
+public:
+	[[nodiscard]] bool Known() const noexcept { return m_length.has_value(); }
+
+	[[nodiscard]] std::optional<std::string_view> Value() const noexcept
+	{
+		if (!m_length || *m_length == 0) return std::nullopt;
+		return std::string_view(m_bytes.data(), *m_length);
+	}
+
+	void Forget() noexcept { m_length.reset(); }
+
+	void Remember(const std::optional<std::string_view> id) noexcept
+	{
+		if (!id) {
+			m_length = 0;
+		} else if (IsValidOutputStableId(*id)) {
+			std::copy(id->begin(), id->end(), m_bytes.begin());
+			m_length = id->size();
+		} else {
+			Forget();
+		}
+	}
+
+	void AfterCommit(const EOutputChangeKind kind, const std::optional<std::string_view> id) noexcept
+	{
+		switch (kind) {
+		case EOutputChangeKind::ContentAppended:
+		case EOutputChangeKind::ContentReplaced:
+		case EOutputChangeKind::ContentCleared:
+			// Content-only commits never change Rust's selection.
+			return;
+		case EOutputChangeKind::ChannelShown:
+			if (id) {
+				Remember(id);
+				return;
+			}
+			break;
+		case EOutputChangeKind::ChannelHidden:
+		case EOutputChangeKind::ChannelDisposed:
+			if (Known() && (!Value() || (id && Value() != id))) return;
+			break;
+		case EOutputChangeKind::ChannelCreated:
+			// Rust selects no channel iff there are none. Only a create
+			// from that state has a predictable fallback across generations.
+			if (Known() && !Value() && id) {
+				Remember(id);
+				return;
+			}
+			break;
+		case EOutputChangeKind::OwnerDisposed:
+			break;
+		}
+		// Only Rust can resolve the new fallback. A later listener or
+		// snapshot will fetch it if observation becomes necessary.
+		Forget();
+	}
+
+private:
+	std::array<char, kMaximumOutputStableIdBytes> m_bytes{};
+	std::optional<std::size_t> m_length{ 0 };
+};
+
 } // namespace
 
 struct OutputServiceRustProvider::Control final {
 	explicit Control(OutputServiceLimits initialLimits)
 		: limits(NormalizeLimits(std::move(initialLimits)))
-		, notificationDispatcher(modelMutex, drainCondition,
+		, notificationDispatcher(m_modelMutex, m_drainCondition,
 			OutputServiceNotificationDispatcher::Limits{
 				.maximumSubscriptions = limits.maximumSubscriptions,
 				.maximumPendingNotifications = limits.maximumPendingNotifications })
 	{
 	}
 
-	OutputServiceLimits limits;
-	mutable std::mutex modelMutex;
-	std::condition_variable drainCondition;
-	OutputServiceNotificationDispatcher notificationDispatcher;
-	std::mutex mutationMutex;
+	const OutputServiceLimits limits;
+
+	// Serialize authority transactions, including the commitment of the
+	// corresponding local observation. Only that outer lock may be released
+	// explicitly for delivery. No foreign call runs inside the model lock.
+	[[nodiscard]] std::unique_lock<std::mutex> BeginTransaction()
+	{
+		return std::unique_lock(m_mutationMutex);
+	}
+
+	[[nodiscard]] std::lock_guard<std::mutex> LockModel()
+	{
+		return std::lock_guard(m_modelMutex);
+	}
+
+	[[nodiscard]] bool ObservationMatchesLocked() const noexcept
+	{
+		return snapshotCache && !snapshotCache->Stopped()
+			&& snapshotCache->Revision() == lastRevision
+			&& snapshotCache->DroppedNotificationCount() == notificationDispatcher.DroppedNotificationCountLocked();
+	}
+
+	[[nodiscard]] bool BeginMutationLocked() noexcept
+	{
+		// Invalidate before crossing the authority boundary. Only a validated
+		// non-commit can restore this particular observation, including when
+		// the revision counter is saturated.
+		return std::exchange(snapshotCacheValid, false) && ObservationMatchesLocked();
+	}
+
+	void InvalidateObservationLocked() noexcept
+	{
+		snapshotCacheValid = false;
+		m_active.Forget();
+	}
+
+	[[nodiscard]] OutputServiceSnapshot ObserveSnapshotLocked(OutputServiceSnapshot snapshot) noexcept
+	{
+		m_active.Remember(snapshot.ActiveChannelId());
+		lastRevision = snapshot.Revision();
+		return std::move(snapshot).WithDroppedNotifications(notificationDispatcher.DroppedNotificationCountLocked());
+	}
+
+	[[nodiscard]] std::shared_ptr<const OutputServiceSnapshot> CacheTerminalSnapshotLocked(
+		const std::uint64_t revision) noexcept
+	{
+		snapshotCacheValid = false;
+		terminalSnapshot = { revision, true, notificationDispatcher.DroppedNotificationCountLocked(), {}, {} };
+		terminalSnapshotAvailable = true;
+		m_active.Remember(std::nullopt);
+		lastRevision = revision;
+		// The caller releases the old live observation outside the model lock.
+		return std::move(snapshotCache);
+	}
+
+#if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
+	[[nodiscard]] OutputOperationResult ApplyPending(
+		const PendingRequest& pending, EOutputChangeKind changeKind,
+		std::optional<std::string_view> channelId, std::unique_lock<std::mutex>& mutationLock,
+		bool previousObservationValid);
+#endif
+
 	std::uint64_t token{};
 	std::uint64_t lastRevision{ 1 };
-	// Rust's active channel is observable only through this adapter. Keep a
-	// small provider-local fact so content-only commits do not cross the FFI
-	// boundary just to reproduce an unchanged advisory field. An operation
-	// whose fallback selection is not knowable marks this fact unknown until a
-	// listener requires a fresh query (or Snapshot() refreshes it).
-	std::optional<std::string> knownActiveChannelId;
-	bool activeChannelKnown{ true };
-	// This is a bounded, immutable observation cache only. The valid bit is
-	// cleared before every fallible authority mutation, so a saturated revision
-	// or partial mutation can never make an old observation look current.
-	std::shared_ptr<const OutputServiceSnapshot> snapshotCache;
-	bool snapshotCacheValid{};
 	bool authorityStopped{};
 	bool pendingDestroy{};
+	OutputServiceRustProviderDiagnostics diagnostics{};
+
+private:
+	friend class OutputServiceRustProvider;
+
+	std::mutex m_mutationMutex;
+	std::mutex m_modelMutex;
+	std::condition_variable m_drainCondition;
+	OutputServiceNotificationDispatcher notificationDispatcher;
+	ActiveChannel m_active;
+	std::shared_ptr<const OutputServiceSnapshot> snapshotCache;
+	bool snapshotCacheValid{};
 	bool terminalSnapshotAvailable{};
 	OutputServiceSnapshot terminalSnapshot;
-	OutputServiceRustProviderDiagnostics diagnostics{};
 };
 
 namespace {
@@ -426,11 +565,11 @@ template <typename Control, typename Invoke>
 	Invoke&& invoke) noexcept
 {
 	// The native provider exports are callback-free and do not call back into
-	// Control. Keep modelMutex out of the FFI call; the diagnostic update is a
+	// Control. Keep the model lock out of the FFI call; the diagnostic update is a
 	// single short critical section after the boundary returns.
 	const auto status = invoke();
 	{
-		std::lock_guard lock(control.modelMutex);
+		const auto lock = control.LockModel();
 		RecordBoundaryLocked(control, boundary, counter, status);
 	}
 	return status;
@@ -443,68 +582,17 @@ void SetFault(
 	const EOutputProviderBoundary boundary,
 	const SakuraOutputProviderStatus ffiStatus) noexcept
 {
-	std::lock_guard lock(control.modelMutex);
+	const auto lock = control.LockModel();
 	control.diagnostics.availability =
 		control.token == 0 || control.authorityStopped ? EOutputServiceRustProviderAvailability::Unavailable
 			: EOutputServiceRustProviderAvailability::Available;
 	if (!control.authorityStopped) control.diagnostics.state = EOutputServiceRustProviderState::Faulted;
 	control.diagnostics.fault = fault;
-	control.snapshotCacheValid = false;
-	control.knownActiveChannelId.reset();
-	control.activeChannelKnown = false;
+	control.InvalidateObservationLocked();
 	control.diagnostics.lastBoundary = boundary;
 	control.diagnostics.failureBoundary = boundary;
 	control.diagnostics.lastFfiStatus = ffiStatus;
 	SaturatingIncrement(control.diagnostics.counters.boundaryFailures);
-}
-
-//! Updates the adapter's advisory active-channel fact after an accepted commit.
-//! Returns true when the post-commit value is known without an ABI query.
-template <typename Control>
-[[nodiscard]] bool UpdateKnownActiveChannelAfterAcceptedLocked(
-	Control& control,
-	const EOutputChangeKind changeKind,
-	const std::optional<std::string_view> channelId)
-{
-	switch (changeKind) {
-	case EOutputChangeKind::ContentAppended:
-	case EOutputChangeKind::ContentReplaced:
-	case EOutputChangeKind::ContentCleared:
-		// These commits never alter Rust's active-channel selection.
-		return control.activeChannelKnown;
-	case EOutputChangeKind::ChannelShown:
-		if (!channelId) break;
-		control.knownActiveChannelId = *channelId;
-		control.activeChannelKnown = true;
-		return true;
-	case EOutputChangeKind::ChannelHidden:
-	case EOutputChangeKind::ChannelDisposed:
-		// Hiding or disposing a non-active channel leaves selection unchanged;
-		// removing the active channel may select a fallback that only Rust knows.
-		if (control.activeChannelKnown
-			&& (!control.knownActiveChannelId
-				|| (channelId && *control.knownActiveChannelId != *channelId))) {
-			return true;
-		}
-		break;
-	case EOutputChangeKind::ChannelCreated:
-		// Rust's fallback invariant is active == none iff there are no
-		// channels. A successful create from that observed empty state leaves
-		// exactly the submitted channel, even when adopting a new generation.
-		// This is an advisory fact from an accepted transition, not C++ channel
-		// authority; nonempty/unknown states still query Rust's fallback.
-		if (control.activeChannelKnown && !control.knownActiveChannelId && channelId) {
-			control.knownActiveChannelId = *channelId;
-			return true;
-		}
-		break;
-	case EOutputChangeKind::OwnerDisposed:
-		// Owner disposal always runs Rust's fallback selector.
-		break;
-	}
-	control.knownActiveChannelId.reset();
-	control.activeChannelKnown = false;
-	return false;
 }
 
 template <typename Control>
@@ -541,7 +629,7 @@ template <typename Control>
 	Control& control,
 	const bool countMutation = false) noexcept
 {
-	std::lock_guard lock(control.modelMutex);
+	const auto lock = control.LockModel();
 	OutputOperationResult result;
 	if (control.authorityStopped) {
 		result = { EOutputOperationStatus::Stopped, EOutputOperationReason::None, control.lastRevision };
@@ -649,30 +737,24 @@ template <typename Control>
 	}
 	auto snapshot = DecodeOutputServiceRustSnapshotV1(bytes);
 	if (!snapshot
-		|| snapshot->revision != info.revision
-		|| snapshot->stopped != (info.stopped != 0)
-		|| snapshot->droppedNotificationCount != info.dropped_notification_count
-		|| snapshot->channels.size() != static_cast<std::size_t>(info.channel_count)
-		|| snapshot->activeChannelId.has_value() != (info.active_channel_present != 0)) {
+		|| snapshot->Revision() != info.revision
+		|| snapshot->Stopped() != (info.stopped != 0)
+		|| snapshot->DroppedNotificationCount() != info.dropped_notification_count
+		|| snapshot->Channels().size() != static_cast<std::size_t>(info.channel_count)
+		|| snapshot->ActiveChannelId().has_value() != (info.active_channel_present != 0)) {
 		SetFault(control, EOutputServiceRustProviderFault::SnapshotFailure,
 			EOutputProviderBoundary::SnapshotDecode, SakuraOutputProviderStatus::InternalError);
 		return std::nullopt;
 	}
-	{
-		std::lock_guard lock(control.modelMutex);
-		snapshot->droppedNotificationCount = control.notificationDispatcher.DroppedNotificationCountLocked();
-		control.knownActiveChannelId = snapshot->activeChannelId;
-		control.activeChannelKnown = true;
-		control.lastRevision = snapshot->revision;
-	}
-	return snapshot;
+	const auto lock = control.LockModel();
+	return control.ObserveSnapshotLocked(std::move(*snapshot));
 }
 
 template <typename Control>
 [[nodiscard]] bool ReadActiveChannel(
 	Control& control,
 	const std::uint64_t expectedRevision,
-	std::optional<std::string>& activeChannelId)
+	ActiveChannel& selection) noexcept
 {
 	SakuraOutputProviderActiveChannelV1 active{};
 	active.struct_size = sizeof(active);
@@ -684,211 +766,140 @@ template <typename Control>
 		&OutputProviderHealthCounters::activeChannelCalls, [&]() noexcept {
 			return sakura_output_provider_active_channel_v1(control.token, &active);
 		});
-	if (measured == SakuraOutputProviderStatus::Ok) {
-		if (!IsValidActiveChannelHeader(active)
-			|| active.data != inlineStorage.data()
-			|| active.capacity != static_cast<std::uint64_t>(inlineStorage.size())
-			|| active.revision != expectedRevision
-			|| active.length > static_cast<std::uint64_t>(inlineStorage.size())) {
-			SetFault(control, EOutputServiceRustProviderFault::AbiFailure,
-				EOutputProviderBoundary::ActiveChannelQuery, measured);
-			return false;
-		}
-		if (active.present == 0) {
-			if (active.length != 0) {
-				SetFault(control, EOutputServiceRustProviderFault::AbiFailure,
-					EOutputProviderBoundary::ActiveChannelQuery, measured);
-				return false;
-			}
-			activeChannelId.reset();
-			return true;
-		}
-		const auto length = static_cast<std::size_t>(active.length);
-		const std::string_view value(
-			reinterpret_cast<const char*>(inlineStorage.data()), length);
-		if (!IsValidOutputStableId(value)) {
-			SetFault(control, EOutputServiceRustProviderFault::AbiFailure,
-				EOutputProviderBoundary::ActiveChannelQuery, measured);
-			return false;
-		}
-		activeChannelId = std::string(value);
-		return true;
-	}
-	if (measured != SakuraOutputProviderStatus::InsufficientCapacity
-		|| !IsValidActiveChannelHeader(active)
-		|| active.present != 1
-		|| active.data != inlineStorage.data()
-		|| active.capacity != static_cast<std::uint64_t>(inlineStorage.size())
-		|| active.revision != expectedRevision
-		|| active.length > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-		SetFault(control, measured == SakuraOutputProviderStatus::Ok
+	if (measured != SakuraOutputProviderStatus::Ok) {
+		// A valid id must fit this ABI buffer. Never allocate an unchecked
+		// length or retry a malformed response after accepting a commit.
+		SetFault(control, measured == SakuraOutputProviderStatus::InsufficientCapacity
 			? EOutputServiceRustProviderFault::AbiFailure
 			: EOutputServiceRustProviderFault::FfiFailure,
 			EOutputProviderBoundary::ActiveChannelQuery, measured);
 		return false;
 	}
-	const auto length = static_cast<std::size_t>(active.length);
-	std::string value(length, '\0');
-	const auto expectedData = value.empty()
-		? nullptr
-		: reinterpret_cast<std::uint8_t*>(value.data());
-	active.data = expectedData;
-	active.capacity = static_cast<std::uint64_t>(value.size());
-	const auto written = InvokeBoundary(control, EOutputProviderBoundary::ActiveChannelQuery,
-		&OutputProviderHealthCounters::activeChannelCalls, [&]() noexcept {
-			return sakura_output_provider_active_channel_v1(control.token, &active);
-		});
-	if (written != SakuraOutputProviderStatus::Ok
-		|| !IsValidActiveChannelHeader(active)
-		|| active.data != expectedData
-		|| active.capacity != static_cast<std::uint64_t>(value.size())
+	if (!IsValidActiveChannelHeader(active)
+		|| active.data != inlineStorage.data()
+		|| active.capacity != static_cast<std::uint64_t>(inlineStorage.size())
 		|| active.revision != expectedRevision
-		|| active.length != static_cast<std::uint64_t>(value.size())) {
-		SetFault(control, written == SakuraOutputProviderStatus::Ok
-			? EOutputServiceRustProviderFault::AbiFailure
-			: EOutputServiceRustProviderFault::FfiFailure,
-			EOutputProviderBoundary::ActiveChannelQuery, written);
+		|| active.length > static_cast<std::uint64_t>(inlineStorage.size())
+		|| (active.present == 0 && active.length != 0)) {
+		SetFault(control, EOutputServiceRustProviderFault::AbiFailure,
+			EOutputProviderBoundary::ActiveChannelQuery, measured);
 		return false;
 	}
 	if (active.present == 0) {
-		if (!value.empty()) {
+		selection.Remember(std::nullopt);
+	} else {
+		selection.Remember(std::string_view(
+			reinterpret_cast<const char*>(inlineStorage.data()), static_cast<std::size_t>(active.length)));
+		if (!selection.Known()) {
 			SetFault(control, EOutputServiceRustProviderFault::AbiFailure,
-				EOutputProviderBoundary::ActiveChannelQuery, SakuraOutputProviderStatus::InternalError);
+				EOutputProviderBoundary::ActiveChannelQuery, measured);
 			return false;
 		}
-		activeChannelId.reset();
-		return true;
 	}
-	if (!IsValidOutputStableId(value)) {
-		SetFault(control, EOutputServiceRustProviderFault::AbiFailure,
-			EOutputProviderBoundary::ActiveChannelQuery, SakuraOutputProviderStatus::InternalError);
-		return false;
-	}
-	activeChannelId = std::move(value);
 	return true;
 }
 
-template <typename Control>
-[[nodiscard]] OutputOperationResult ApplyPending(
-	Control& control,
-	PendingRequest& pending,
+} // namespace
+
+OutputOperationResult OutputServiceRustProvider::Control::ApplyPending(
+	const PendingRequest& pending,
 	const EOutputChangeKind changeKind,
 	const std::optional<std::string_view> channelId,
-	std::unique_lock<std::mutex>& mutationLock)
+	std::unique_lock<std::mutex>& mutationLock,
+	const bool previousObservationValid)
 {
 	SakuraOutputProviderApplyResultV1 raw{};
 	InitializeAbiHeader(raw);
-	// Apply is callback-free, but keep the foreign boundary outside modelMutex.
+	// Apply is callback-free, but keep the foreign boundary outside the model lock.
 	// The complete diagnostic/result update is published in one post-call
 	// critical section below.
-	const auto ffiStatus = sakura_output_provider_apply_v1(control.token, &pending.raw, &raw);
+	const auto ffiStatus = sakura_output_provider_apply_v1(token, &pending.Raw(), &raw);
 	const auto operationStatus = static_cast<SakuraOutputProviderOperationStatus>(raw.status);
 	if (ffiStatus != SakuraOutputProviderStatus::Ok
 		&& !(ffiStatus == SakuraOutputProviderStatus::Stopped
 			&& operationStatus == SakuraOutputProviderOperationStatus::Stopped)) {
 		{
-			std::lock_guard lock(control.modelMutex);
-			RecordBoundaryLocked(control, EOutputProviderBoundary::Apply, nullptr, ffiStatus);
+			const auto lock = LockModel();
+			RecordBoundaryLocked(*this, EOutputProviderBoundary::Apply, nullptr, ffiStatus);
 		}
-		SetFault(control, EOutputServiceRustProviderFault::FfiFailure,
+		SetFault(*this, EOutputServiceRustProviderFault::FfiFailure,
 			EOutputProviderBoundary::Apply, ffiStatus);
-		return ProviderUnavailable(control, true);
+		return ProviderUnavailable(*this, true);
 	}
 	if (!IsValidApplyResult(raw)) {
 		{
-			std::lock_guard lock(control.modelMutex);
-			RecordBoundaryLocked(control, EOutputProviderBoundary::Apply, nullptr, ffiStatus);
+			const auto lock = LockModel();
+			RecordBoundaryLocked(*this, EOutputProviderBoundary::Apply, nullptr, ffiStatus);
 		}
-		SetFault(control, ffiStatus == SakuraOutputProviderStatus::Ok
+		SetFault(*this, ffiStatus == SakuraOutputProviderStatus::Ok
 			? EOutputServiceRustProviderFault::AbiFailure
 			: EOutputServiceRustProviderFault::FfiFailure,
 			EOutputProviderBoundary::Apply, ffiStatus);
-		return ProviderUnavailable(control, true);
+		return ProviderUnavailable(*this, true);
 	}
 	OutputOperationResult result{
 		static_cast<EOutputOperationStatus>(raw.status),
 		static_cast<EOutputOperationReason>(raw.reason),
 		raw.revision,
 		raw.callback_drain_deferred != 0 };
-	bool activeQueryNeeded{};
-	bool lateSubscriptionCheckNeeded{};
+	OutputServiceNotificationDispatcher::RetiredListeners retired;
+	bool querySelection{};
 	bool drain{};
 	{
-		std::lock_guard lock(control.modelMutex);
-		RecordBoundaryLocked(control, EOutputProviderBoundary::Apply, nullptr, ffiStatus);
-		RecordPublicResultLocked(control, result, true);
-		if (operationStatus != SakuraOutputProviderOperationStatus::Succeeded
-			&& operationStatus != SakuraOutputProviderOperationStatus::Stopped) {
-			// The validated non-accepted result does not change Rust state. Keep
-			// the decoded observation allocated and publish it again only after
-			// this boundary established that no accepted mutation occurred.
-			if (!control.authorityStopped
-				&& control.diagnostics.state == EOutputServiceRustProviderState::Ready
-				&& control.snapshotCache) {
-				control.snapshotCacheValid = true;
-				if (!control.activeChannelKnown) {
-					control.knownActiveChannelId = control.snapshotCache->activeChannelId;
-					control.activeChannelKnown = true;
-				}
-			}
-		}
+		const auto lock = LockModel();
+		RecordBoundaryLocked(*this, EOutputProviderBoundary::Apply, nullptr, ffiStatus);
+		RecordPublicResultLocked(*this, result, true);
 		if (operationStatus == SakuraOutputProviderOperationStatus::Stopped) {
-			control.authorityStopped = true;
-			control.diagnostics.state = EOutputServiceRustProviderState::Stopped;
-			control.knownActiveChannelId.reset();
-			control.activeChannelKnown = true;
-			control.notificationDispatcher.StopLocked();
-		}
-		if (operationStatus == SakuraOutputProviderOperationStatus::Succeeded) {
-			const auto activeKnown = UpdateKnownActiveChannelAfterAcceptedLocked(
-				control, changeKind, channelId);
-			const auto hasSubscriptions = control.notificationDispatcher.HasSubscriptionsLocked();
-			activeQueryNeeded = hasSubscriptions && !activeKnown;
-			lateSubscriptionCheckNeeded = !hasSubscriptions && !activeKnown;
-			if (hasSubscriptions && activeKnown) {
-				drain = control.notificationDispatcher.QueueLocked(
-					result.revision, changeKind, channelId, control.knownActiveChannelId);
-			}
-		}
-	}
-	if (operationStatus == SakuraOutputProviderOperationStatus::Succeeded) {
-		bool activeQuerySucceeded = true;
-		while (activeQueryNeeded || lateSubscriptionCheckNeeded) {
-			if (activeQueryNeeded) {
-				std::optional<std::string> queriedActiveChannelId;
-				activeQuerySucceeded = ReadActiveChannel(
-					control, result.revision, queriedActiveChannelId);
-				if (!activeQuerySucceeded) break;
-				{
-					std::lock_guard lock(control.modelMutex);
-					control.knownActiveChannelId = std::move(queriedActiveChannelId);
-					control.activeChannelKnown = true;
+			authorityStopped = true;
+			diagnostics.state = EOutputServiceRustProviderState::Stopped;
+			m_active.Remember(std::nullopt);
+			retired = notificationDispatcher.StopLocked();
+		} else if (operationStatus == SakuraOutputProviderOperationStatus::Succeeded) {
+			m_active.AfterCommit(changeKind, channelId);
+			if (m_active.Known()) {
+				if (notificationDispatcher.HasSubscriptionsLocked()) {
+					drain = notificationDispatcher.QueueLocked(
+						result.revision, changeKind, channelId, m_active.Value());
 				}
-				activeQueryNeeded = false;
+			} else {
+				querySelection = true;
 			}
-			if (!activeQuerySucceeded) break;
-			std::lock_guard lock(control.modelMutex);
-			lateSubscriptionCheckNeeded = false;
-			if (!control.notificationDispatcher.HasSubscriptionsLocked()
-				|| control.diagnostics.state != EOutputServiceRustProviderState::Ready) {
-				break;
-			}
-			if (!control.activeChannelKnown) {
-				// A listener may have registered after the first check. Re-query
-				// before queueing so that this accepted commit retains advisory
-				// snapshot parity even in that registration race.
-				activeQueryNeeded = true;
-				continue;
-			}
-			drain = control.notificationDispatcher.QueueLocked(
-				result.revision, changeKind, channelId, control.knownActiveChannelId);
-			break;
+		} else {
+			// A replay, conflict or rejection did not change Rust state. Never
+			// revive an older selection invalidated by an intervening commit.
+			snapshotCacheValid = previousObservationValid && ObservationMatchesLocked()
+				&& !authorityStopped && diagnostics.state == EOutputServiceRustProviderState::Ready;
 		}
-		mutationLock.unlock();
-		if (drain) control.notificationDispatcher.Drain();
 	}
+	if (querySelection) {
+		// A subscription may arrive after the commit. Check once more before
+		// skipping the query, and keep the FFI call outside the model lock.
+		{
+			const auto lock = LockModel();
+			querySelection = notificationDispatcher.HasSubscriptionsLocked()
+				&& diagnostics.state == EOutputServiceRustProviderState::Ready;
+		}
+		ActiveChannel selection;
+		if (querySelection && ReadActiveChannel(*this, result.revision, selection)) {
+			const auto lock = LockModel();
+			if (diagnostics.state == EOutputServiceRustProviderState::Ready) {
+				m_active = selection;
+				if (notificationDispatcher.HasSubscriptionsLocked()) {
+					drain = notificationDispatcher.QueueLocked(
+						result.revision, changeKind, channelId, m_active.Value());
+				}
+			}
+		}
+	}
+	// QueueLocked owns allocation failures and ReadActiveChannel reports
+	// observation faults. Neither can replace the recorded Apply receipt.
+	mutationLock.unlock();
+	if (drain) notificationDispatcher.Drain();
+	retired.reset();
 	return result;
 }
+
+namespace {
 
 #endif
 
@@ -900,31 +911,30 @@ template <typename Control, typename FillRequest>
 	FillRequest&& fillRequest)
 {
 	// One transaction owns admission, conversion, the authority call and any
-	// terminal fault. Do not reacquire modelMutex just to count the same entry.
-	std::unique_lock mutationLock(control.mutationMutex);
+	// terminal fault. Do not reacquire the model lock just to count the same entry.
+	auto mutationLock = control.BeginTransaction();
 	bool ready{};
+	bool previousObservationValid{};
 	{
-		std::lock_guard lock(control.modelMutex);
+		const auto lock = control.LockModel();
 		SaturatingIncrement(control.diagnostics.counters.mutationCalls);
 		ready = !control.authorityStopped
 			&& control.diagnostics.state == EOutputServiceRustProviderState::Ready;
-		if (ready) control.snapshotCacheValid = false;
+		if (ready) previousObservationValid = control.BeginMutationLocked();
 	}
 	if (!ready) return ProviderUnavailable(control, true);
 #if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
-	try {
-		PendingRequest pending;
-		fillRequest(pending);
-		return ApplyPending(control, pending, changeKind, channelId, mutationLock);
-	} catch (...) {
-		// Conversion or post-commit observation failure is finalized before
-		// another mutation can enter; no failed intermediate state is published
-		// as a ready authority. Advisory callbacks remain outside both locks.
+	// DTO conversion owns the only allocation before Apply. On failure the
+	// transaction still fences the authority and records a single rejection.
+	PendingRequest pending;
+	if (!CallbackBoundary::Try([&] { fillRequest(pending); })) {
 		SetFault(control, EOutputServiceRustProviderFault::FfiFailure,
 			EOutputProviderBoundary::Apply, SakuraOutputProviderStatus::InternalError);
 		return ProviderUnavailable(control, true);
 	}
+	return control.ApplyPending(pending, changeKind, channelId, mutationLock, previousObservationValid);
 #else
+	(void)previousObservationValid;
 	(void)changeKind;
 	(void)channelId;
 	(void)fillRequest;
@@ -933,49 +943,27 @@ template <typename Control, typename FillRequest>
 }
 
 template <typename Control>
-std::shared_ptr<const OutputServiceSnapshot> CacheTerminalSnapshotLocked(
-	Control& control,
-	const std::uint64_t revision) noexcept
-{
-	control.snapshotCacheValid = false;
-	// Keep the old live observation out of the terminal transition while the
-	// lock is held, but release its potentially large allocation afterward.
-	auto previousSnapshot = std::move(control.snapshotCache);
-	control.terminalSnapshot.channels.clear();
-	control.terminalSnapshot.activeChannelId.reset();
-	control.terminalSnapshot.revision = revision;
-	control.terminalSnapshot.stopped = true;
-	control.terminalSnapshot.droppedNotificationCount =
-		control.notificationDispatcher.DroppedNotificationCountLocked();
-	control.terminalSnapshotAvailable = true;
-	control.knownActiveChannelId.reset();
-	control.activeChannelKnown = true;
-	control.lastRevision = revision;
-	return previousSnapshot;
-}
-
-template <typename Control>
-[[nodiscard]] bool DestroyToken(Control& control) noexcept
+void DestroyToken(Control& control, OutputOperationResult& result) noexcept
 {
 	std::uint64_t token{};
 	{
-		std::lock_guard lock(control.modelMutex);
+		const auto lock = control.LockModel();
 		token = control.token;
 		if (token == 0) {
 			control.pendingDestroy = false;
-			return true;
+			return;
 		}
 		control.pendingDestroy = true;
 	}
 #if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
 	// Keep the ABI's writable token slot private to this serialized call. The
-	// control token is also observed under modelMutex by health/fault paths, so
+	// control token is also observed under the model lock by health/fault paths, so
 	// passing its address directly would race with those observers while Rust
 	// consumes the slot on success.
 	std::uint64_t destroyToken = token;
 	const auto status = sakura_output_provider_destroy_v1(&destroyToken);
 	{
-		std::lock_guard lock(control.modelMutex);
+		const auto lock = control.LockModel();
 		RecordBoundaryLocked(control, EOutputProviderBoundary::Destroy,
 			&OutputProviderHealthCounters::destroyCalls, status);
 		if (status == SakuraOutputProviderStatus::Ok) {
@@ -986,96 +974,78 @@ template <typename Control>
 	if (status != SakuraOutputProviderStatus::Ok) {
 		SetFault(control, EOutputServiceRustProviderFault::DestroyFailure,
 			EOutputProviderBoundary::Destroy, status);
-		return false;
+		result = { EOutputOperationStatus::Rejected, EOutputOperationReason::None, result.revision };
 	}
 #else
-	(void)token;
+	(void)result;
 	{
-		std::lock_guard lock(control.modelMutex);
+		const auto lock = control.LockModel();
 		control.token = 0;
 		control.pendingDestroy = false;
 	}
 #endif
-	return true;
 }
 
 } // namespace
 
 OutputServiceRustProvider::OutputServiceRustProvider(OutputServiceLimits limits) noexcept
 {
-	try {
+	// The dispatcher and its listener registry are constructed before a
+	// native token is acquired. A failed allocation leaves no authority and
+	// needs no further allocation to report the construction failure.
+	if (!CallbackBoundary::Try([&] {
 		m_control = std::make_unique<Control>(std::move(limits));
-		auto& control = *m_control;
-		control.diagnostics.initializationStage =
-			EOutputProviderInitializationStage::ProviderConstruction;
-		control.diagnostics.counters.initializationAttempts = 1;
+	})) return;
+	auto& control = *m_control;
+	control.diagnostics.initializationStage =
+		EOutputProviderInitializationStage::ProviderConstruction;
+	control.diagnostics.counters.initializationAttempts = 1;
 #if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
-		SakuraOutputProviderLimitsV1 rawLimits{};
-		rawLimits.struct_size = sizeof(rawLimits);
-		rawLimits.abi_version = SAKURA_OUTPUT_PROVIDER_ABI_VERSION_V1;
-		rawLimits.maximum_owners = static_cast<std::uint64_t>(control.limits.maximumOwners);
-		rawLimits.maximum_channels = static_cast<std::uint64_t>(control.limits.maximumChannels);
-		rawLimits.maximum_text_bytes_per_channel = static_cast<std::uint64_t>(control.limits.maximumTextBytesPerChannel);
-		rawLimits.maximum_payload_bytes = static_cast<std::uint64_t>(control.limits.maximumPayloadBytes);
-		rawLimits.maximum_log_entries_per_channel = static_cast<std::uint64_t>(control.limits.maximumLogEntriesPerChannel);
-		rawLimits.maximum_remembered_operations = static_cast<std::uint64_t>(control.limits.maximumRememberedOperations);
-		control.diagnostics.initializationStage = EOutputProviderInitializationStage::AbiCreate;
-		const auto status = InvokeBoundary(control, EOutputProviderBoundary::Create,
-			nullptr, [&]() noexcept {
-				return sakura_output_provider_create_v1(&rawLimits, &control.token);
-			});
-		if (status != SakuraOutputProviderStatus::Ok || control.token == 0) {
-			control.token = 0;
-			control.diagnostics.availability = EOutputServiceRustProviderAvailability::Unavailable;
-			control.diagnostics.state = EOutputServiceRustProviderState::Unavailable;
-			control.diagnostics.fault = status == SakuraOutputProviderStatus::Ok
-				? EOutputServiceRustProviderFault::AbiFailure
-				: EOutputServiceRustProviderFault::Unavailable;
-			control.diagnostics.failureBoundary = EOutputProviderBoundary::Create;
-			SaturatingIncrement(control.diagnostics.counters.boundaryFailures);
-			return;
-		}
-		control.diagnostics.availability = EOutputServiceRustProviderAvailability::Available;
-		control.diagnostics.state = EOutputServiceRustProviderState::Ready;
-		control.diagnostics.fault = EOutputServiceRustProviderFault::None;
-		control.diagnostics.initializationStage = EOutputProviderInitializationStage::Ready;
-#else
-		control.diagnostics.availability = EOutputServiceRustProviderAvailability::Unavailable;
-		control.diagnostics.state = EOutputServiceRustProviderState::Unavailable;
-		control.diagnostics.fault = EOutputServiceRustProviderFault::Unavailable;
-		control.diagnostics.lastFfiStatus = SakuraOutputProviderStatus::InternalError;
-		control.diagnostics.failureBoundary = EOutputProviderBoundary::Factory;
-		SaturatingIncrement(control.diagnostics.counters.boundaryFailures);
-#endif
-	}
-	catch (...) {
-		if (!m_control) {
-			try {
-				m_control = std::make_unique<Control>(OutputServiceLimits{});
-			} catch (...) {
-				return;
-			}
-		}
-		auto& control = *m_control;
-		control.diagnostics.initializationStage =
-			EOutputProviderInitializationStage::ProviderConstruction;
-		control.diagnostics.counters.initializationAttempts = 1;
+	SakuraOutputProviderLimitsV1 rawLimits{};
+	rawLimits.struct_size = sizeof(rawLimits);
+	rawLimits.abi_version = SAKURA_OUTPUT_PROVIDER_ABI_VERSION_V1;
+	rawLimits.maximum_owners = static_cast<std::uint64_t>(control.limits.maximumOwners);
+	rawLimits.maximum_channels = static_cast<std::uint64_t>(control.limits.maximumChannels);
+	rawLimits.maximum_text_bytes_per_channel = static_cast<std::uint64_t>(control.limits.maximumTextBytesPerChannel);
+	rawLimits.maximum_payload_bytes = static_cast<std::uint64_t>(control.limits.maximumPayloadBytes);
+	rawLimits.maximum_log_entries_per_channel = static_cast<std::uint64_t>(control.limits.maximumLogEntriesPerChannel);
+	rawLimits.maximum_remembered_operations = static_cast<std::uint64_t>(control.limits.maximumRememberedOperations);
+	control.diagnostics.initializationStage = EOutputProviderInitializationStage::AbiCreate;
+	const auto status = InvokeBoundary(control, EOutputProviderBoundary::Create,
+		nullptr, [&]() noexcept {
+			return sakura_output_provider_create_v1(&rawLimits, &control.token);
+		});
+	if (status != SakuraOutputProviderStatus::Ok || control.token == 0) {
 		control.token = 0;
 		control.diagnostics.availability = EOutputServiceRustProviderAvailability::Unavailable;
 		control.diagnostics.state = EOutputServiceRustProviderState::Unavailable;
-		control.diagnostics.fault = EOutputServiceRustProviderFault::Unavailable;
-		control.diagnostics.lastFfiStatus = SakuraOutputProviderStatus::InternalError;
-		control.diagnostics.failureBoundary = EOutputProviderBoundary::Factory;
+		control.diagnostics.fault = status == SakuraOutputProviderStatus::Ok
+			? EOutputServiceRustProviderFault::AbiFailure
+			: EOutputServiceRustProviderFault::Unavailable;
+		control.diagnostics.failureBoundary = EOutputProviderBoundary::Create;
 		SaturatingIncrement(control.diagnostics.counters.boundaryFailures);
+		return;
 	}
+	control.diagnostics.availability = EOutputServiceRustProviderAvailability::Available;
+	control.diagnostics.state = EOutputServiceRustProviderState::Ready;
+	control.diagnostics.fault = EOutputServiceRustProviderFault::None;
+	control.diagnostics.initializationStage = EOutputProviderInitializationStage::Ready;
+#else
+	control.diagnostics.availability = EOutputServiceRustProviderAvailability::Unavailable;
+	control.diagnostics.state = EOutputServiceRustProviderState::Unavailable;
+	control.diagnostics.fault = EOutputServiceRustProviderFault::Unavailable;
+	control.diagnostics.lastFfiStatus = SakuraOutputProviderStatus::InternalError;
+	control.diagnostics.failureBoundary = EOutputProviderBoundary::Factory;
+	SaturatingIncrement(control.diagnostics.counters.boundaryFailures);
+#endif
 }
 
 OutputServiceRustProvider::~OutputServiceRustProvider()
 {
 	if (!m_control) return;
-	(void)Stop();
-	std::unique_lock mutationLock(m_control->mutationMutex);
-	(void)DestroyToken(*m_control);
+	auto result = Stop();
+	auto mutationLock = m_control->BeginTransaction();
+	DestroyToken(*m_control, result);
 }
 
 bool OutputServiceRustProvider::IsAvailable() const noexcept
@@ -1088,8 +1058,15 @@ bool OutputServiceRustProvider::IsAvailable() const noexcept
 
 OutputServiceRustProviderDiagnostics OutputServiceRustProvider::Diagnostics() const noexcept
 {
-	if (!m_control) return {};
-	std::lock_guard lock(m_control->modelMutex);
+	if (!m_control) {
+		OutputServiceRustProviderDiagnostics unavailable;
+		unavailable.initializationStage = EOutputProviderInitializationStage::ProviderConstruction;
+		unavailable.failureBoundary = EOutputProviderBoundary::Factory;
+		unavailable.counters.initializationAttempts = 1;
+		unavailable.counters.boundaryFailures = 1;
+		return unavailable;
+	}
+	const auto lock = m_control->LockModel();
 	auto diagnostics = m_control->diagnostics;
 	diagnostics.counters.advisoryDroppedNotifications =
 		m_control->notificationDispatcher.DroppedNotificationCountLocked();
@@ -1107,13 +1084,14 @@ OutputProviderHealthSnapshot OutputServiceRustProvider::Health() const noexcept
 	if (!m_control) {
 		health.factoryStatus = EOutputProviderFactoryStatus::Unavailable;
 		health.lifecycle = EOutputProviderLifecycle::Unavailable;
+		health.initializationStage = EOutputProviderInitializationStage::ProviderConstruction;
 		health.fault = EOutputProviderFault::Initialization;
 		health.failureBoundary = EOutputProviderBoundary::Factory;
 		health.counters.initializationAttempts = 1;
 		health.counters.boundaryFailures = 1;
 		return health;
 	}
-	std::lock_guard lock(m_control->modelMutex);
+	const auto lock = m_control->LockModel();
 	const auto& diagnostics = m_control->diagnostics;
 	health.factoryStatus = diagnostics.initializationStage == EOutputProviderInitializationStage::Ready
 		? EOutputProviderFactoryStatus::Created
@@ -1146,7 +1124,7 @@ OutputOperationResult OutputServiceRustProvider::CreateChannel(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ChannelCreated, request.channelId,
-		[&request](PendingRequest& pending) { FillCreate(pending, request); });
+		[&request](PendingRequest& pending) { pending.FillCreate(request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::AppendOutput(
@@ -1154,7 +1132,7 @@ OutputOperationResult OutputServiceRustProvider::AppendOutput(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ContentAppended, request.channelId,
-		[&request](PendingRequest& pending) { FillText(pending, SAKURA_OUTPUT_PROVIDER_OP_APPEND_OUTPUT, request); });
+		[&request](PendingRequest& pending) { pending.FillText(SAKURA_OUTPUT_PROVIDER_OP_APPEND_OUTPUT, request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::ReplaceOutput(
@@ -1162,7 +1140,7 @@ OutputOperationResult OutputServiceRustProvider::ReplaceOutput(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ContentReplaced, request.channelId,
-		[&request](PendingRequest& pending) { FillText(pending, SAKURA_OUTPUT_PROVIDER_OP_REPLACE_OUTPUT, request); });
+		[&request](PendingRequest& pending) { pending.FillText(SAKURA_OUTPUT_PROVIDER_OP_REPLACE_OUTPUT, request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::AppendLog(
@@ -1170,7 +1148,7 @@ OutputOperationResult OutputServiceRustProvider::AppendLog(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ContentAppended, request.channelId,
-		[&request](PendingRequest& pending) { FillLog(pending, request); });
+		[&request](PendingRequest& pending) { pending.FillLog(request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::Clear(
@@ -1178,7 +1156,7 @@ OutputOperationResult OutputServiceRustProvider::Clear(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ContentCleared, request.channelId,
-		[&request](PendingRequest& pending) { FillChannel(pending, SAKURA_OUTPUT_PROVIDER_OP_CLEAR, request); });
+		[&request](PendingRequest& pending) { pending.FillChannel(SAKURA_OUTPUT_PROVIDER_OP_CLEAR, request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::Show(
@@ -1186,7 +1164,7 @@ OutputOperationResult OutputServiceRustProvider::Show(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ChannelShown, request.channelId,
-		[&request](PendingRequest& pending) { FillShow(pending, request); });
+		[&request](PendingRequest& pending) { pending.FillShow(request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::Hide(
@@ -1194,7 +1172,7 @@ OutputOperationResult OutputServiceRustProvider::Hide(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ChannelHidden, request.channelId,
-		[&request](PendingRequest& pending) { FillChannel(pending, SAKURA_OUTPUT_PROVIDER_OP_HIDE, request); });
+		[&request](PendingRequest& pending) { pending.FillChannel(SAKURA_OUTPUT_PROVIDER_OP_HIDE, request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::Dispose(
@@ -1202,7 +1180,7 @@ OutputOperationResult OutputServiceRustProvider::Dispose(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::ChannelDisposed, request.channelId,
-		[&request](PendingRequest& pending) { FillChannel(pending, SAKURA_OUTPUT_PROVIDER_OP_DISPOSE, request); });
+		[&request](PendingRequest& pending) { pending.FillChannel(SAKURA_OUTPUT_PROVIDER_OP_DISPOSE, request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::DisposeOwner(
@@ -1210,20 +1188,20 @@ OutputOperationResult OutputServiceRustProvider::DisposeOwner(
 {
 	if (!m_control) return { EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload, 0 };
 	return ExecuteMutation(*m_control, EOutputChangeKind::OwnerDisposed, std::nullopt,
-		[&request](PendingRequest& pending) { FillDisposeOwner(pending, request); });
+		[&request](PendingRequest& pending) { pending.FillDisposeOwner(request); });
 }
 
 OutputOperationResult OutputServiceRustProvider::Stop() noexcept
 {
+	OutputServiceNotificationDispatcher::RetiredListeners retired;
 	if (!m_control) return { EOutputOperationStatus::Succeeded, EOutputOperationReason::None, 0 };
 	OutputOperationResult result{ EOutputOperationStatus::Succeeded, EOutputOperationReason::None, 1 };
 	{
-		std::unique_lock mutationLock(m_control->mutationMutex);
+		auto mutationLock = m_control->BeginTransaction();
 		bool alreadyStopped{};
 		bool pendingDestroy{};
-		bool stopSucceeded = true;
 		{
-			std::lock_guard lock(m_control->modelMutex);
+			const auto lock = m_control->LockModel();
 			SaturatingIncrement(m_control->diagnostics.counters.stopCalls);
 			alreadyStopped = m_control->authorityStopped;
 			pendingDestroy = m_control->pendingDestroy;
@@ -1238,10 +1216,8 @@ OutputOperationResult OutputServiceRustProvider::Stop() noexcept
 
 		if (alreadyStopped) {
 			if (pendingDestroy) {
-				if (!DestroyToken(*m_control)) {
-					result = { EOutputOperationStatus::Rejected, EOutputOperationReason::None, result.revision };
-				}
-				std::lock_guard lock(m_control->modelMutex);
+				DestroyToken(*m_control, result);
+				const auto lock = m_control->LockModel();
 				result.revision = m_control->lastRevision;
 				RecordPublicResultLocked(*m_control, result, false);
 			}
@@ -1256,7 +1232,7 @@ OutputOperationResult OutputServiceRustProvider::Stop() noexcept
 					|| !IsValidApplyResult(raw)
 					|| raw.status != static_cast<std::uint32_t>(SakuraOutputProviderOperationStatus::Succeeded)) {
 					{
-						std::lock_guard lock(m_control->modelMutex);
+						const auto lock = m_control->LockModel();
 						RecordBoundaryLocked(*m_control, EOutputProviderBoundary::Stop, nullptr, status);
 					}
 					SetFault(*m_control, status == SakuraOutputProviderStatus::Ok
@@ -1264,7 +1240,6 @@ OutputOperationResult OutputServiceRustProvider::Stop() noexcept
 						: EOutputServiceRustProviderFault::FfiFailure,
 						EOutputProviderBoundary::Stop, status);
 					result = ProviderUnavailable(*m_control);
-					stopSucceeded = false;
 				} else {
 					publishSuccessfulStopBoundary = true;
 					result = { static_cast<EOutputOperationStatus>(raw.status),
@@ -1280,36 +1255,35 @@ OutputOperationResult OutputServiceRustProvider::Stop() noexcept
 #endif
 			std::shared_ptr<const OutputServiceSnapshot> previousSnapshot;
 			{
-				std::lock_guard lock(m_control->modelMutex);
+				const auto lock = m_control->LockModel();
 #if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
 				if (publishSuccessfulStopBoundary) {
 					RecordBoundaryLocked(*m_control, EOutputProviderBoundary::Stop,
 						nullptr, SakuraOutputProviderStatus::Ok);
 				}
 #endif
-				if (stopSucceeded) {
-					previousSnapshot = CacheTerminalSnapshotLocked(*m_control, result.revision);
+				if (result.Succeeded()) {
+					previousSnapshot = m_control->CacheTerminalSnapshotLocked(result.revision);
 				}
-				m_control->notificationDispatcher.StopLocked();
-				if (stopSucceeded) {
+				retired = m_control->notificationDispatcher.StopLocked();
+				if (result.Succeeded()) {
 					m_control->authorityStopped = true;
 					m_control->diagnostics.availability =
 						EOutputServiceRustProviderAvailability::Unavailable;
 					m_control->diagnostics.state = EOutputServiceRustProviderState::Stopped;
 				}
 			}
-			// Retire the potentially large live observation outside modelMutex.
+			// Retire the potentially large live observation outside the model lock.
 			previousSnapshot.reset();
-			if (stopSucceeded && !DestroyToken(*m_control)) {
-				result = { EOutputOperationStatus::Rejected, EOutputOperationReason::None, result.revision };
-			}
+			if (result.Succeeded()) DestroyToken(*m_control, result);
 			{
-				std::lock_guard lock(m_control->modelMutex);
+				const auto lock = m_control->LockModel();
 				result.revision = m_control->lastRevision;
 				RecordPublicResultLocked(*m_control, result, false);
 			}
 		}
 	}
+	retired.reset();
 	result.callbackDrainDeferred = m_control->notificationDispatcher.WaitForDrain();
 	return result;
 }
@@ -1317,11 +1291,16 @@ OutputOperationResult OutputServiceRustProvider::Stop() noexcept
 OutputServiceSnapshot OutputServiceRustProvider::Snapshot() const
 {
 	if (!m_control) return {};
-	try {
-		std::unique_lock mutationLock(m_control->mutationMutex);
-		std::shared_ptr<const OutputServiceSnapshot> cachedObservation;
+	// Retain admission until a failed decode/allocation is published. A
+	// successful read pins the immutable result and releases admission before
+	// either retiring the previous observation or copying for the caller.
+	std::unique_lock<std::mutex> mutationLock;
+	return CallbackBoundary::Invoke([&]() -> OutputServiceSnapshot {
+		mutationLock = m_control->BeginTransaction();
+		std::shared_ptr<const OutputServiceSnapshot> observation;
+		std::shared_ptr<const OutputServiceSnapshot> previousSnapshot;
 		{
-			std::lock_guard lock(m_control->modelMutex);
+			const auto lock = m_control->LockModel();
 			SaturatingIncrement(m_control->diagnostics.counters.snapshotCalls);
 			if (m_control->authorityStopped && m_control->terminalSnapshotAvailable) {
 				return m_control->terminalSnapshot;
@@ -1331,84 +1310,55 @@ OutputServiceSnapshot OutputServiceRustProvider::Snapshot() const
 				|| m_control->diagnostics.state == EOutputServiceRustProviderState::Faulted) {
 				return {};
 			}
-			const auto droppedNotificationCount =
-				m_control->notificationDispatcher.DroppedNotificationCountLocked();
-			if (m_control->snapshotCacheValid && m_control->snapshotCache) {
-				if (!m_control->snapshotCache->stopped
-					&& m_control->snapshotCache->revision == m_control->lastRevision
-					&& m_control->snapshotCache->droppedNotificationCount == droppedNotificationCount) {
-					cachedObservation = m_control->snapshotCache;
+			if (m_control->snapshotCacheValid) {
+				if (m_control->ObservationMatchesLocked()) {
+					observation = m_control->snapshotCache;
+				} else {
+					m_control->snapshotCacheValid = false;
 				}
-				// A revision or dispatcher drop-count change makes the old
-				// observation permanently stale, even if the next call races with
-				// no further mutation.
-				if (!cachedObservation) m_control->snapshotCacheValid = false;
 			}
-		}
-		if (cachedObservation) {
-			// Validation above is the read's linearization point. Shared ownership
-			// pins that immutable revision even if a mutation or Stop retires the
-			// cache. Do not serialize the O(N) caller-owned copy (or its retained
-			// observation's eventual destruction) with other reads or mutations.
-			mutationLock.unlock();
-			return *cachedObservation;
 		}
 #if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
-		if (auto snapshot = ReadSnapshot(*m_control)) {
-			const auto observation = std::make_shared<const OutputServiceSnapshot>(std::move(*snapshot));
-			std::shared_ptr<const OutputServiceSnapshot> previousSnapshot;
-			{
-				std::lock_guard lock(m_control->modelMutex);
-				if (!m_control->authorityStopped
-					&& m_control->token != 0
-					&& m_control->diagnostics.state == EOutputServiceRustProviderState::Ready
-					&& !observation->stopped) {
-					previousSnapshot = std::move(m_control->snapshotCache);
-					m_control->snapshotCache = observation;
-					m_control->snapshotCacheValid = true;
-				}
+		if (!observation) {
+			auto snapshot = ReadSnapshot(*m_control);
+			if (!snapshot) return {};
+			observation = std::make_shared<const OutputServiceSnapshot>(std::move(*snapshot));
+			const auto lock = m_control->LockModel();
+			if (!m_control->authorityStopped
+				&& m_control->token != 0
+				&& m_control->diagnostics.state == EOutputServiceRustProviderState::Ready
+				&& !observation->Stopped()) {
+				previousSnapshot = std::exchange(m_control->snapshotCache, observation);
+				m_control->snapshotCacheValid = true;
 			}
-			mutationLock.unlock();
-			previousSnapshot.reset();
-			return *observation;
 		}
 #endif
-	} catch (...) {
+		mutationLock.unlock();
+		previousSnapshot.reset();
+		if (!observation) return {};
+		return *observation;
+	}, [&]() noexcept {
 		SetFault(*m_control, EOutputServiceRustProviderFault::SnapshotFailure,
 			EOutputProviderBoundary::SnapshotDecode, SakuraOutputProviderStatus::InternalError);
-	}
-	return {};
+		return OutputServiceSnapshot{};
+	});
 }
 
-std::optional<OutputServiceSubscriptionId> OutputServiceRustProvider::Subscribe(
+OutputSubscription OutputServiceRustProvider::Observe(
 	OutputServiceListener listener)
 {
-	if (!m_control || !listener) return std::nullopt;
+	if (!m_control || !listener) return {};
 	try {
-		std::lock_guard lock(m_control->modelMutex);
-		if (m_control->diagnostics.state != EOutputServiceRustProviderState::Ready) return std::nullopt;
-	} catch (...) {
-		return std::nullopt;
+		const auto lock = m_control->LockModel();
+		if (m_control->diagnostics.state != EOutputServiceRustProviderState::Ready) return {};
+	} catch (const std::system_error&) {
+		return {};
 	}
 #if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
-	return m_control->notificationDispatcher.Subscribe(std::move(listener));
+	return m_control->notificationDispatcher.Observe(std::move(listener));
 #else
-	return std::nullopt;
+	return {};
 #endif
-}
-
-void OutputServiceRustProvider::Unsubscribe(
-	const OutputServiceSubscriptionId subscriptionId) noexcept
-{
-	if (!m_control) return;
-	try {
-#if defined(SAKURA_OUTPUT_RUST_PROVIDER_COMPILED)
-		m_control->notificationDispatcher.Unsubscribe(subscriptionId);
-#else
-		(void)subscriptionId;
-#endif
-	} catch (...) {
-	}
 }
 
 } // namespace workbench::output

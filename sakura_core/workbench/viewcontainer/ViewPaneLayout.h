@@ -25,22 +25,75 @@ inline constexpr int kViewPaneActionGapDip = 4;
 inline constexpr int kViewPaneActionTrailingDip = 8;
 inline constexpr std::size_t kMaximumViewPanes = 64;
 
-struct ViewPaneSize final {
-	bool collapsed{};
-	int preferredBody{};
-	int minimumBody{};
+class ViewPaneSize final {
+public:
+	constexpr ViewPaneSize() noexcept = default;
+	constexpr ViewPaneSize(bool collapsed, int preferredBody, int minimumBody) noexcept
+		: m_collapsed(collapsed), m_preferredBody(preferredBody), m_minimumBody(minimumBody) {}
+
+	[[nodiscard]] constexpr bool Valid() const noexcept
+	{
+		return m_preferredBody >= 0 && m_preferredBody <= 1000000
+			&& m_minimumBody >= 0 && m_minimumBody <= 1000000;
+	}
+	[[nodiscard]] constexpr int MinimumBody() const noexcept { return m_collapsed ? 0 : m_minimumBody; }
+	[[nodiscard]] constexpr int GrowthWeight() const noexcept
+	{
+		return m_collapsed ? 0 : (std::max)(1, m_preferredBody - m_minimumBody);
+	}
+
+private:
+	bool m_collapsed{};
+	int m_preferredBody{};
+	int m_minimumBody{};
 };
-struct ViewPaneBounds final {
-	int top{};
-	int headerBottom{};
-	int bottom{};
-	[[nodiscard]] constexpr bool operator==(const ViewPaneBounds&) const = default;
+
+class ViewPaneBounds final {
+public:
+	constexpr ViewPaneBounds() noexcept = default;
+	[[nodiscard]] constexpr int Top() const noexcept { return m_top; }
+	[[nodiscard]] constexpr int HeaderBottom() const noexcept { return m_headerBottom; }
+	[[nodiscard]] constexpr int Bottom() const noexcept { return m_bottom; }
+	[[nodiscard]] constexpr int Height() const noexcept { return m_bottom - m_top; }
+	[[nodiscard]] constexpr int BodyHeight() const noexcept { return m_bottom - m_headerBottom; }
+
+private:
+	friend class ViewPaneStackLayout;
+	friend constexpr bool operator==(const ViewPaneBounds&, const ViewPaneBounds&) noexcept = default;
+	constexpr ViewPaneBounds(int top, int headerHeight, int bodyHeight) noexcept
+		: m_top(top), m_headerBottom(top + headerHeight), m_bottom(m_headerBottom + bodyHeight) {}
+
+	int m_top{};
+	int m_headerBottom{};
+	int m_bottom{};
 };
-struct ViewPaneStackLayout final {
-	std::array<ViewPaneBounds, kMaximumViewPanes> panes{};
-	std::size_t count{};
-	int contentHeight{};
-	bool valid{};
+
+class ViewPaneStackLayout final {
+public:
+	[[nodiscard]] constexpr bool Valid() const noexcept { return m_valid; }
+	[[nodiscard]] constexpr int ContentHeight() const noexcept { return m_contentHeight; }
+	[[nodiscard]] constexpr std::span<const ViewPaneBounds> Panes() const noexcept
+	{
+		return { m_panes.data(), m_count };
+	}
+
+private:
+	friend constexpr ViewPaneStackLayout BuildViewPaneStackLayout(
+		std::span<const ViewPaneSize>, int, int) noexcept;
+
+	// Only validated sizes reach this point. Consecutive bounds share an edge,
+	// and unused array slots are never exposed to callers.
+	constexpr void Append(int headerHeight, int bodyHeight) noexcept
+	{
+		auto& pane = m_panes[m_count++];
+		pane = ViewPaneBounds(m_contentHeight, headerHeight, bodyHeight);
+		m_contentHeight = pane.Bottom();
+	}
+
+	std::array<ViewPaneBounds, kMaximumViewPanes> m_panes{};
+	std::size_t m_count{};
+	int m_contentHeight{};
+	bool m_valid{};
 };
 
 //! O(N), allocation-free vertical SplitView projection in physical pixels.
@@ -55,31 +108,19 @@ struct ViewPaneStackLayout final {
 	std::int64_t minimum = static_cast<std::int64_t>(sizes.size()) * headerHeight;
 	std::int64_t weight{};
 	for (const auto& size : sizes) {
-		if (size.preferredBody < 0 || size.preferredBody > 1000000
-			|| size.minimumBody < 0 || size.minimumBody > 1000000) return result;
-		if (!size.collapsed) {
-			minimum += size.minimumBody;
-			weight += std::max(1, size.preferredBody - size.minimumBody);
-		}
+		if (!size.Valid()) return result;
+		minimum += size.MinimumBody();
+		weight += size.GrowthWeight();
 	}
 	const auto extra = std::max<std::int64_t>(0, viewportHeight - minimum);
 	std::int64_t accumulatedWeight{}, assignedExtra{};
-	int cursor{};
 	for (const auto& size : sizes) {
-		auto& pane = result.panes[result.count++];
-		pane.top = cursor;
-		cursor += headerHeight;
-		pane.headerBottom = cursor;
-		if (!size.collapsed) {
-			accumulatedWeight += std::max(1, size.preferredBody - size.minimumBody);
-			const auto cumulative = extra * accumulatedWeight / weight;
-			cursor += size.minimumBody + static_cast<int>(cumulative - assignedExtra);
-			assignedExtra = cumulative;
-		}
-		pane.bottom = cursor;
+		accumulatedWeight += size.GrowthWeight();
+		const auto cumulative = weight == 0 ? 0 : extra * accumulatedWeight / weight;
+		result.Append(headerHeight, size.MinimumBody() + static_cast<int>(cumulative - assignedExtra));
+		assignedExtra = cumulative;
 	}
-	result.contentHeight = cursor;
-	result.valid = true;
+	result.m_valid = true;
 	return result;
 }
 

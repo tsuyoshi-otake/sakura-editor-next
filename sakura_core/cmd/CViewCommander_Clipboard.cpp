@@ -25,7 +25,6 @@
 #include "view/colors/CColor_Found.h"
 #include "uiparts/CWaitCursor.h"
 #include "util/os.h"
-#include "apiwrap/CommonControl.h"
 #include "_os/CClipboard.h"
 
 /** 切り取り(選択範囲をクリップボードにコピーして削除)
@@ -43,7 +42,7 @@ void CViewCommander::Command_CUT( void )
 	/* 範囲選択がされていない */
 	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
 		/* 非選択時は、カーソル行を切り取り */
-		if( !GetDllShareData().m_Common.m_sEdit.m_bEnableNoSelectCopy ){	// 2007.11.18 ryoji
+		if( !m_pCommanderView->ViewSettings().m_sEdit.m_bEnableNoSelectCopy ){	// 2007.11.18 ryoji
 			return;	// 何もしない（音も鳴らさない）
 		}
 		//行切り取り(折り返し単位)
@@ -59,7 +58,7 @@ void CViewCommander::Command_CUT( void )
 	/* 選択範囲のデータを取得 */
 	/* 正常時はTRUE,範囲未選択の場合はFALSEを返す */
 	std::wstring wstr;
-	if( !m_pCommanderView->GetSelectedData( &wstr, FALSE, nullptr, FALSE, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy ) ){
+	if( !m_pCommanderView->GetSelectedData( &wstr, FALSE, nullptr, FALSE, m_pCommanderView->ViewSettings().m_sEdit.m_bAddCRLFWhenCopy ) ){
 		ErrorBeep();
 		return;
 	}
@@ -85,27 +84,24 @@ void CViewCommander::Command_COPY(
 	EEolType	neweol					//!< [in] コピーするときのEOL。
 )
 {
-	bool		bBeginBoxSelect = false;
 
 	/* クリップボードに入れるべきテキストデータを、cmemBufに格納する */
 	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
 		/* 非選択時は、カーソル行をコピーする */
-		if( !GetDllShareData().m_Common.m_sEdit.m_bEnableNoSelectCopy ){	// 2007.11.18 ryoji
+		if( !m_pCommanderView->ViewSettings().m_sEdit.m_bEnableNoSelectCopy ){	// 2007.11.18 ryoji
 			return;	// 何もしない（音も鳴らさない）
 		}
 		m_pCommanderView->CopyCurLine(
 			bAddCRLFWhenCopy,
 			neweol,
-			GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste
+			m_pCommanderView->ViewSettings().m_sEdit.m_bEnableLineModePaste
 		);
 	}
 	else{
 		/* テキストが選択されているときは、選択範囲のデータを取得 */
 
 		std::wstring wstr;
-		if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ){
-			bBeginBoxSelect = TRUE;
-		}
+		const bool bBeginBoxSelect = m_pCommanderView->GetSelectionInfo().IsBoxSelecting();
 		/* 選択範囲のデータを取得 */
 		/* 正常時はTRUE,範囲未選択の場合はFALSEを返す */
 		if( !m_pCommanderView->GetSelectedData( &wstr, FALSE, nullptr, FALSE, bAddCRLFWhenCopy, neweol ) ){
@@ -127,11 +123,11 @@ void CViewCommander::Command_COPY(
 			m_pCommanderView->GetSelectionInfo().SetSelectionLocked(false);
 			m_pCommanderView->GetSelectionInfo().PrintSelectionInfoMsg();
 			if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
-				GetCaret().m_cUnderLine.CaretUnderLineON(true, false);
+				GetCaret().DrawHighlight(false);
 			}
 		}
 	}
-	if( GetDllShareData().m_Common.m_sEdit.m_bCopyAndDisablSelection ){	/* コピーしたら選択解除 */
+	if( m_pCommanderView->ViewSettings().m_sEdit.m_bCopyAndDisablSelection ){	/* コピーしたら選択解除 */
 		/* テキストが選択されているか */
 		if( m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
 			/* 現在の選択範囲を非選択状態に戻す */
@@ -166,7 +162,7 @@ void CViewCommander::Command_PASTE( int option )
 	bool		bLineSelectOption = 
 		((option & 0x04) == 0x04) ? true :
 		((option & 0x08) == 0x08) ? false :
-		GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste;
+		m_pCommanderView->ViewSettings().m_sEdit.m_bEnableLineModePaste;
 
 	if( !m_pCommanderView->MyGetClipboardData( clipData, &bColumnSelect, bLineSelectOption ? &bLineSelect: nullptr ) ){
 		ErrorBeep();
@@ -180,12 +176,12 @@ void CViewCommander::Command_PASTE( int option )
 	bool bConvertEol = 
 		((option & 0x01) == 0x01) ? true :
 		((option & 0x02) == 0x02) ? false :
-		GetDllShareData().m_Common.m_sEdit.m_bConvertEOLPaste;
+		m_pCommanderView->ViewSettings().m_sEdit.m_bConvertEOLPaste;
 
 	bool bAutoColumnPaste = 
 		((option & 0x10) == 0x10) ? true :
 		((option & 0x20) == 0x20) ? false :
-		GetDllShareData().m_Common.m_sEdit.m_bAutoColumnPaste != FALSE;
+		m_pCommanderView->ViewSettings().m_sEdit.m_bAutoColumnPaste != FALSE;
 
 	// 矩形コピーのテキストは常に矩形貼り付け
 	if( bAutoColumnPaste ){
@@ -195,7 +191,7 @@ void CViewCommander::Command_PASTE( int option )
 				ErrorBeep();
 				return;
 			}
-			if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH ){
+			if( !m_pCommanderView->ViewSettings().m_sView.m_bFontIs_FIXED_PITCH ){
 				return;
 			}
 			Command_PASTEBOX(pszText, nTextLen);
@@ -209,7 +205,7 @@ void CViewCommander::Command_PASTE( int option )
 	// 行コピー（MSDEVLineSelect形式）のテキストで末尾が改行になっていなければ改行を追加する
 	// ※レイアウト折り返しの行コピーだった場合は末尾が改行になっていない
 	if( bLineSelect ){
-		if( !WCODE::IsLineDelimiter(pszText[nTextLen - 1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+		if( !WCODE::IsLineDelimiter(pszText[nTextLen - 1], m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol) ){
 			clipData.append(GetDocument()->m_cDocEditor.GetNewLineCode().GetValue2());
 			nTextLen = clipData.size();
 			pszText = clipData.data();
@@ -218,14 +214,13 @@ void CViewCommander::Command_PASTE( int option )
 
 	if( bConvertEol ){
 		auto nConvertedTextLen = ConvertEol( pszText, (ptrdiff_t)nTextLen, nullptr );
-		wchar_t	*pszConvertedText = new wchar_t[nConvertedTextLen];
-		ConvertEol( pszText, nTextLen, pszConvertedText );
+		auto pszConvertedText = std::make_unique_for_overwrite<wchar_t[]>(nConvertedTextLen);
+		ConvertEol( pszText, nTextLen, pszConvertedText.get() );
 		// テキストを貼り付け
-		Command_INSTEXT( true, pszConvertedText, nConvertedTextLen, true, bLineSelect );	// 2010.09.17 ryoji
-		delete [] pszConvertedText;
+		Command_INSTEXT(true, { pszConvertedText.get(), static_cast<ptrdiff_t>(nConvertedTextLen), bLineSelect });	// 2010.09.17 ryoji
 	}else{
 		// テキストを貼り付け
-		Command_INSTEXT( true, pszText, nTextLen, true, bLineSelect );	// 2010.09.17 ryoji
+		Command_INSTEXT(true, { pszText, static_cast<ptrdiff_t>(nTextLen), bLineSelect });	// 2010.09.17 ryoji
 	}
 
 	return;
@@ -260,7 +255,7 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 		ErrorBeep();
 		return;
 	}
-	if( !GetDllShareData().m_Common.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
+	if( !m_pCommanderView->ViewSettings().m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
 	{
 		return;
 	}
@@ -269,7 +264,6 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 	int				nBgn;
 	int				nPos;
 	CLayoutPoint	ptLayoutNew;	//挿入された部分の次の位置
-	BOOL			bAddLastCR;
 	CLayoutInt		nInsPosX;
 
 	GetDocument()->m_cDocEditor.SetModified(true,true);	//	Jan. 22, 2002 genta
@@ -283,16 +277,12 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 	}
 
 	CWaitCursor cWaitCursor( m_pCommanderView->GetHwnd(), 10000 < nPasteSize );
-	HWND hwndProgress = nullptr;
-	int nProgressPos = 0;
-	if( cWaitCursor.IsEnable() ){
-		hwndProgress = m_pCommanderView->StartProgress();
-	}
+	CEditView::EditProgress progress(*m_pCommanderView, cWaitCursor.IsEnable());
 
 	CLayoutPoint ptCurOld = GetCaret().GetCaretLayoutPos();
 
 	CLayoutYInt	nCount = CLayoutInt(0); // カーソル位置からのオフセット行数
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	bool bExtEol = m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol;
 
 	// Jul. 10, 2005 genta 貼り付けデータの最後にCR/LFが無い場合の対策
 	//	データの最後まで処理 i.e. nBgnがnPasteSizeを超えたら終了
@@ -317,9 +307,9 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 
 			/* この行の挿入位置へカーソルを移動 */
 			GetCaret().MoveCursor( ptCurOld + CLayoutPoint(CLayoutInt(0), nCount), false );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 			/* カーソル行が最後の行かつ行末に改行が無く、挿入すべきデータがまだある場合 */
-			bAddLastCR = FALSE;
+			bool bAddLastCR = false;
 			const CLayout*	pcLayout;
 			CLogicInt		nLineLen = CLogicInt(0);
 			const wchar_t*	pLine = GetDocument()->m_cLayoutMgr.GetLineStr( GetCaret().GetCaretLayoutPos().GetY2(), &nLineLen, &pcLayout );
@@ -331,12 +321,12 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 				}
 				else
 				{
-					bAddLastCR = TRUE;
+					bAddLastCR = true;
 				}
 			}
 			else
 			{ // 2001/10/02 novice
-				bAddLastCR = TRUE;
+				bAddLastCR = true;
 			}
 
 			if( bAddLastCR )
@@ -372,29 +362,20 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 		{
 			++nPos;
 		}
-		if( (nPos % 100) == 0 && hwndProgress ){
-			int newPos = ::MulDiv(nPos, 100, nPasteSize);
-			if( newPos != nProgressPos ){
-				nProgressPos = newPos;
-				ApiWrap::Progress_SetPos( hwndProgress, newPos + 1 );
-				ApiWrap::Progress_SetPos( hwndProgress, newPos );
-			}
-		}
+		if ((nPos % 100) == 0) progress.Update(nPos, nPasteSize);
 	}
 
-	if( hwndProgress ){
-		::ShowWindow( hwndProgress, SW_HIDE );
-	}
+	progress.Finish();
 
 	/* 挿入データの先頭位置へカーソルを移動 */
 	GetCaret().MoveCursor( ptCurOld, true );
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	GetCaret().RememberCurrentColumn();
 
 	if( !m_pCommanderView->m_bDoing_UndoRedo )	/* アンドゥ・リドゥの実行中か */
 	{
 		/* 操作の追加 */
 		GetOpeBlk()->AppendOpe( 
-			new CMoveCaretOpe(
+			std::make_unique<CMoveCaretOpe>(
 				GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 			)
 		);
@@ -410,7 +391,7 @@ void CViewCommander::Command_PASTEBOX( const wchar_t *szPaste, size_t cchPaste )
 	@date 2004.06.29 Moca 未使用だったものを有効にする
 	オリジナルのCommand_PASTEBOX(void)はばっさり削除 (genta)
 */
-void CViewCommander::Command_PASTEBOX( [[maybe_unused]] LPARAM option )
+void CViewCommander::Command_PASTEBOX()
 {
 	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() )	// マウスによる範囲選択中
 	{
@@ -418,7 +399,7 @@ void CViewCommander::Command_PASTEBOX( [[maybe_unused]] LPARAM option )
 		return;
 	}
 
-	if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
+	if( !m_pCommanderView->ViewSettings().m_sView.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
 	{
 		return;
 	}
@@ -448,7 +429,7 @@ void CViewCommander::Command_INSBOXTEXT( const wchar_t *pszPaste, int nPasteSize
 		return;
 	}
 
-	if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
+	if( !m_pCommanderView->ViewSettings().m_sView.m_bFontIs_FIXED_PITCH )	// 現在のフォントは固定幅フォントである
 	{
 		return;
 	}
@@ -463,16 +444,13 @@ void CViewCommander::Command_INSBOXTEXT( const wchar_t *pszPaste, int nPasteSize
 	@date 2010.09.17 ryoji ラインモード貼り付けオプションを追加して以前の Command_PASTE() との重複部を整理・統合
 	@date 2013.05.10 Moca 高速モード
 */
-void CViewCommander::Command_INSTEXT(
-	bool			bRedraw,		//!< 
-	const wchar_t*	pszText,		//!< [in] 貼り付ける文字列。
-	ptrdiff_t		nTextLen,		//!< [in] pszTextの長さ。-1を指定すると、pszTextをNUL終端文字列とみなして長さを自動計算する
-	[[maybe_unused]] bool			bNoWaitCursor,	//!< 
-	bool			bLinePaste,		//!< [in] ラインモード貼り付け
-	bool			bFastMode,		//!< [in] 高速モード(レイアウト座標は無視する)
-	const CLogicRange*	pcSelectLogic	//!< [in] オプション。高速モードのときの削除範囲ロジック単位
-)
+void CViewCommander::Command_INSTEXT(bool bRedraw, const TextInsertion& input)
 {
+	const wchar_t* pszText = input.text;
+	ptrdiff_t nTextLen = input.length;
+	const bool bLinePaste = input.linePaste;
+	const auto* pcSelectLogic = input.fastSelection;
+	const bool bFastMode = pcSelectLogic != nullptr;
 	if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() ){	/* マウスによる範囲選択中 */
 		ErrorBeep();
 		return;
@@ -493,7 +471,7 @@ void CViewCommander::Command_INSTEXT(
 		if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ){
 			//改行までを抜き出す
 			ptrdiff_t i;
-			bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+			bool bExtEol = m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol;
 			for( i = 0; i < nTextLen; i++ ){
 				if( WCODE::IsLineDelimiter(pszText[i], bExtEol) ){
 					break;
@@ -554,7 +532,7 @@ void CViewCommander::Command_INSTEXT(
 			//UNDO用記録
 			if( !m_pCommanderView->m_bDoing_UndoRedo ){
 				GetOpeBlk()->AppendOpe(
-					new CMoveCaretOpe(
+					std::make_unique<CMoveCaretOpe>(
 						ptCaretBefore,	/* 操作前のキャレット位置 */
 						ptCaretAfter	/* 操作後のキャレット位置 */
 					)
@@ -574,7 +552,7 @@ void CViewCommander::Command_INSTEXT(
 
 		// 挿入データの最後へカーソルを移動
 		GetCaret().MoveCursor( ptLayoutNew, bRedraw );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 
 		if( bLinePaste ){	// 2007.10.04 ryoji
 			/* 元の位置へカーソルを移動 */
@@ -586,12 +564,12 @@ void CViewCommander::Command_INSTEXT(
 			);
 			GetCaret().MoveCursor( ptLayout, bRedraw );					//カーソル移動
 			CLogicPoint ptCaretAfter = GetCaret().GetCaretLogicPos();	//操作後のキャレット位置
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().x;
+			GetCaret().RememberCurrentColumn();
 
 			//UNDO用記録
 			if( !m_pCommanderView->m_bDoing_UndoRedo ){
 				GetOpeBlk()->AppendOpe(
-					new CMoveCaretOpe(
+					std::make_unique<CMoveCaretOpe>(
 						ptCaretBefore,	/* 操作前のキャレット位置Ｘ */
 						ptCaretAfter	/* 操作後のキャレット位置Ｘ */
 					)
@@ -632,7 +610,7 @@ void CViewCommander::Command_ADDTAIL(
 	/* 挿入データの最後へカーソルを移動 */
 	// Sep. 2, 2002 すなふき アンダーラインの表示が残ってしまう問題を修正
 	GetCaret().MoveCursor( ptLayoutNew, true );
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	GetCaret().RememberCurrentColumn();
 }
 
 //選択範囲内全行コピー
@@ -651,7 +629,7 @@ void CViewCommander::Command_COPYLINESASPASSAGE( void )
 {
 	/* 選択範囲内の全行をクリップボードにコピーする */
 	m_pCommanderView->CopySelectedAllLines(
-		GetDllShareData().m_Common.m_sFormat.m_szInyouKigou,	/* 引用符 */
+		m_pCommanderView->ViewSettings().m_sFormat.m_szInyouKigou,	/* 引用符 */
 		FALSE 									/* 行番号を付与する */
 	);
 	return;
@@ -671,41 +649,30 @@ void CViewCommander::Command_COPYLINESWITHLINENUMBER( void )
 static bool AppendHTMLColor(
 	const SColorAttr& sColorAttrLast, SColorAttr& sColorAttrLast2,
 	const SFontAttr& sFontAttrLast, SFontAttr& sFontAttrLast2,
-	const WCHAR* pAppendStr, int nLen,
+	const WCHAR* pAppendStr, int nLen, bool enableExtendedEol,
 	CNativeW& cmemClip)
 {
-	if( sFontAttrLast.m_bBoldFont != sFontAttrLast2.m_bBoldFont || sFontAttrLast.m_bUnderLine != sFontAttrLast2.m_bUnderLine
-	  || sColorAttrLast.m_cTEXT != sColorAttrLast2.m_cTEXT || sColorAttrLast.m_cBACK != sColorAttrLast2.m_cBACK ){
-		if( sFontAttrLast2.m_bBoldFont ){
-			cmemClip.AppendString( L"</b>", 4 );
-		}
-		if( sFontAttrLast2.m_bUnderLine ){
-			if( sColorAttrLast.m_cTEXT != sColorAttrLast2.m_cTEXT || sColorAttrLast.m_cBACK != sColorAttrLast2.m_cBACK || sFontAttrLast.m_bUnderLine != sFontAttrLast2.m_bUnderLine ){
-				cmemClip.AppendString( L"</u>", 4 );
+	const bool colorsChanged = sColorAttrLast != sColorAttrLast2;
+	if( colorsChanged || sFontAttrLast != sFontAttrLast2 ){
+		// Keep the nesting order span > u > b. A bold-only change can
+		// keep the underline open, whereas replacing a span closes both.
+		const bool updateUnderline = colorsChanged || sFontAttrLast.Underline() != sFontAttrLast2.Underline();
+		if( sFontAttrLast2.Bold() ) cmemClip.AppendString(L"</b>", 4);
+		if( updateUnderline && sFontAttrLast2.Underline() ) cmemClip.AppendString(L"</u>", 4);
+		if( colorsChanged ){
+			if( sColorAttrLast2.Text() != CLR_INVALID ) cmemClip.AppendString(L"</span>", 7);
+			if( sColorAttrLast.Text() != CLR_INVALID ){
+				const auto htmlColor = [](COLORREF color) -> DWORD {
+					return (GetRValue(color) << 16) + (GetGValue(color) << 8) + GetBValue(color);
+				};
+				WCHAR szColor[60];
+				_swprintf(szColor, L"<span style=\"color:#%06x;background-color:#%06x\">",
+					htmlColor(sColorAttrLast.Text()), htmlColor(sColorAttrLast.Background()));
+				cmemClip.AppendString(szColor);
 			}
 		}
-		if( sColorAttrLast.m_cTEXT != sColorAttrLast2.m_cTEXT || sColorAttrLast.m_cBACK != sColorAttrLast2.m_cBACK ){
-			if( sColorAttrLast2.m_cTEXT != (COLORREF)-1 ){
-					cmemClip.AppendString( L"</span>", 7 );
-				}
-			if( sColorAttrLast.m_cTEXT != (COLORREF)-1 ){
-				if( sColorAttrLast.m_cTEXT != sColorAttrLast2.m_cTEXT || sColorAttrLast.m_cBACK != sColorAttrLast2.m_cBACK ){
-					WCHAR szColor[60];
-					DWORD dwTEXTColor = (GetRValue(sColorAttrLast.m_cTEXT) << 16) + (GetGValue(sColorAttrLast.m_cTEXT) << 8) + GetBValue(sColorAttrLast.m_cTEXT);
-					DWORD dwBACKColor = (GetRValue(sColorAttrLast.m_cBACK) << 16) + (GetGValue(sColorAttrLast.m_cBACK) << 8) + GetBValue(sColorAttrLast.m_cBACK);
-					_swprintf( szColor, L"<span style=\"color:#%06x;background-color:#%06x\">", dwTEXTColor, dwBACKColor);
-					cmemClip.AppendString( szColor );
-				}
-			}
-		}
-		if( sFontAttrLast.m_bUnderLine ){
-			if( sColorAttrLast.m_cTEXT != sColorAttrLast2.m_cTEXT || sColorAttrLast.m_cBACK != sColorAttrLast2.m_cBACK || sFontAttrLast.m_bUnderLine != sFontAttrLast2.m_bUnderLine ){
-				cmemClip.AppendString( L"<u>", 3 );
-			}
-		}
-		if( sFontAttrLast.m_bBoldFont ){
-			cmemClip.AppendString( L"<b>", 3 );
-		}
+		if( updateUnderline && sFontAttrLast.Underline() ) cmemClip.AppendString(L"<u>", 3);
+		if( sFontAttrLast.Bold() ) cmemClip.AppendString(L"<b>", 3);
 		sColorAttrLast2 = sColorAttrLast;
 		sFontAttrLast2  = sFontAttrLast;
 	}
@@ -715,7 +682,7 @@ static bool AppendHTMLColor(
 	cmemBuf.Replace(L">", L"&gt;");
 	cmemClip.AppendNativeData(cmemBuf);
 	if( 0 < nLen ){
-		return WCODE::IsLineDelimiter(pAppendStr[nLen-1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol);
+		return WCODE::IsLineDelimiter(pAppendStr[nLen-1], enableExtendedEol);
 	}
 	return false;
 }
@@ -728,11 +695,11 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 		return;
 	}
 	const STypeConfig& type = GetDocument()->m_cDocType.GetDocumentAttribute();
-	bool bLineNumLayout = GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy
+	const auto& edit = m_pCommanderView->ViewSettings().m_sEdit;
+	const bool enableExtendedEol = edit.m_bEnableExtEol;
+	const bool bLineNumLayout = edit.m_bAddCRLFWhenCopy
 		|| m_pCommanderView->GetSelectionInfo().IsBoxSelecting();
-	CLayoutRect rcSel;
-	TwoPointToRect(
-		&rcSel,
+	const auto rcSel = CLayoutRect::FromCorners(
 		GetSelect().GetFrom(),	// 範囲選択開始
 		GetSelect().GetTo()		// 範囲選択終了
 	);
@@ -749,7 +716,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 		}
 		pcLayoutTop = pcLayout;
 		CLayoutInt i = rcSel.top;
-		for(; pcLayout != nullptr && i <= rcSel.bottom; i++, pcLayout = pcLayout->GetNextLayout())
+		for(; pcLayout != nullptr && i <= rcSel.bottom; ++i, pcLayout = pcLayout->GetNextLayout())
 		{
 			/* 指定された桁に対応する行のデータ内の位置を調べる */
 			CLogicInt nIdxFrom;
@@ -807,7 +774,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 	CNativeW cmemNullLine;
 	if( bLineNumber ){
 		int nLineNumberMax;
-		if( type.m_bLineNumIsCRLF ){
+		if( type.Layout().UsesLogicalLineNumbers() ){
 			nLineNumberMax = sSelectLogic.GetTo().GetY();
 		}else{
 			nLineNumberMax = (Int)rcSel.bottom;
@@ -834,7 +801,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 	CNativeW cmemClip;
 	cmemClip.AllocStringBuffer(nBuffSize + 11);
 	{
-		COLORREF cBACK = type.m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cBACK;
+		COLORREF cBACK = type.Syntax().Colors()[COLORIDX_TEXT].Colors().Background();
 		DWORD dwBACKColor = (GetRValue(cBACK) << 16) + (GetGValue(cBACK) << 8) + GetBValue(cBACK);
 		WCHAR szBuf[50];
 		_swprintf(szBuf, L"<pre style=\"background-color:#%06x\">", dwBACKColor);
@@ -842,7 +809,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 	}
 	CLayoutInt nLayoutLineNum = rcSel.top;
 	const CLogicInt nLineNumLast = sSelectLogic.GetTo().y;
-	const CDocLine* pcDocLine = pcLayoutTop->GetDocLineRef();
+	const CDocLine* pcDocLine = pcLayoutTop ? pcLayoutTop->GetDocLineRef() : nullptr;
 	const CLayout* pcLayout = pcLayoutTop;
 	while( pcLayout && pcLayout->GetLogicOffset() ){
 		pcLayout = pcLayout->GetPrevLayout();
@@ -857,7 +824,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 	SFontAttr sFontAttrLast2 = { false, false };
 	CColorStrategyPool* pool = CColorStrategyPool::getInstance();
 	pool->SetCurrentView(m_pCommanderView);
-	for(CLogicInt nLineNum = sSelectLogic.GetFrom().y; nLineNum <= nLineNumLast; nLineNum++, pcDocLine = pcDocLine->GetNextLine()){
+	for(CLogicInt nLineNum = sSelectLogic.GetFrom().y; nLineNum <= nLineNumLast; ++nLineNum, pcDocLine = pcDocLine->GetNextLine()){
 		if( pcDocLine == nullptr ){
 			break;
 		}
@@ -874,13 +841,13 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 			}
 			int nColorIdx = ToColorInfoArrIndex(pcLayout->GetColorTypePrev());
 			if (-1 != nColorIdx) {
-				const ColorInfo& info = type.m_ColorInfoArr[nColorIdx];
-				sFontAttr = info.m_sFontAttr;
-				sColorAttr = info.m_sColorAttr;
+				const ColorInfo& info = type.Syntax().Colors()[nColorIdx];
+				sFontAttr = info.Font();
+				sColorAttr = info.Colors();
 			}
 		}
 		const WCHAR* pLine = pcDocLine->GetPtr();
-		for(;pcLayout->GetLogicLineNo() == nLineNum; nLayoutLineNum++, pcLayout = pcLayout->GetNextLayout() )
+		for(; pcLayout && pcLayout->GetLogicLineNo() == nLineNum; ++nLayoutLineNum, pcLayout = pcLayout->GetNextLayout() )
 		{
 			CLogicInt nIdxFrom;
 			CLogicInt nIdxTo;
@@ -917,7 +884,7 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 			}
 			if( bLineNumber ){
 				WCHAR szLineNum[14];
-				if( type.m_bLineNumIsCRLF ){
+				if( type.Layout().UsesLogicalLineNumbers() ){
 					if( pcLayout->GetLogicOffset() != 0 ){
 						if( bLineNumLayout ){
 							cmemClip.AppendNativeData(cmemNullLine);
@@ -943,26 +910,24 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 				if( bChange ){
 					int nColorIdx = ToColorInfoArrIndex( pStrategy ? pStrategy->GetStrategyColor() : COLORIDX_TEXT );
 					if (-1 != nColorIdx) {
-						const ColorInfo& info = type.m_ColorInfoArr[nColorIdx];
-						sColorAttrNext = info.m_sColorAttr;
-						sFontAttrNext  = info.m_sFontAttr;
+						const ColorInfo& info = type.Syntax().Colors()[nColorIdx];
+						sColorAttrNext = info.Colors();
+						sFontAttrNext  = info.Font();
 					}
 				}
 				if( nIdxFrom != -1 && nIdxFrom + nLineStart <= iLogic && iLogic <= nIdxTo + nLineStart ){
 					if( nIdxFrom + nLineStart == iLogic ){
 						sColorAttrLast = sColorAttrNext;
 						sFontAttrLast  = sFontAttrNext;
-					}else if( nIdxFrom + nLineStart < iLogic
-					  && (sFontAttr.m_bBoldFont != sFontAttrNext.m_bBoldFont || sFontAttr.m_bUnderLine != sFontAttrNext.m_bUnderLine
-					  || sColorAttr.m_cTEXT != sColorAttrNext.m_cTEXT || sColorAttr.m_cBACK != sColorAttrNext.m_cBACK) ){
+					}else if( sFontAttr != sFontAttrNext || sColorAttr != sColorAttrNext ){
 						bAddCRLF = AppendHTMLColor(sColorAttrLast, sColorAttrLast2,
-							sFontAttrLast, sFontAttrLast2, pLine + nBgnLogic, iLogic - nBgnLogic, cmemClip);
+							sFontAttrLast, sFontAttrLast2, pLine + nBgnLogic, iLogic - nBgnLogic, enableExtendedEol, cmemClip);
 						sColorAttrLast = sColorAttrNext;
 						sFontAttrLast  = sFontAttrNext;
 						nBgnLogic = iLogic;
 					}else if( nIdxTo + nLineStart == iLogic ){
 						bAddCRLF = AppendHTMLColor(sColorAttrLast, sColorAttrLast2,
-							sFontAttrLast, sFontAttrLast2, pLine + nBgnLogic, iLogic - nBgnLogic, cmemClip);
+							sFontAttrLast, sFontAttrLast2, pLine + nBgnLogic, iLogic - nBgnLogic, enableExtendedEol, cmemClip);
 						nBgnLogic = iLogic;
 					}
 				}
@@ -971,28 +936,26 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 			}
 			if( nIdxFrom != -1 && nIdxTo + nLineStart == iLogic ){
 				bAddCRLF = AppendHTMLColor(sColorAttrLast, sColorAttrLast2,
-					sFontAttrLast, sFontAttrLast2, pLine + nBgnLogic, iLogic - nBgnLogic, cmemClip);
+					sFontAttrLast, sFontAttrLast2, pLine + nBgnLogic, iLogic - nBgnLogic, enableExtendedEol, cmemClip);
 			}
 			if( bLineNumber ){
 				bool bAddLineNum = true;
 				const CLayout* pcLayoutNext = pcLayout->GetNextLayout();
 				if( pcLayoutNext ){
-					bAddLineNum = type.m_bLineNumIsCRLF || bLineNumLayout || pcLayoutNext->GetLogicOffset() == 0;
+					bAddLineNum = type.Layout().UsesLogicalLineNumbers() || bLineNumLayout || pcLayoutNext->GetLogicOffset() == 0;
 				}
 				if( bAddLineNum ){
-					if( sFontAttrLast2.m_bBoldFont ){
+					if( sFontAttrLast2.Bold() ){
 						cmemClip.AppendString(L"</b>", 4);
 					}
-					if( sFontAttrLast2.m_bUnderLine ){
+					if( sFontAttrLast2.Underline() ){
 						cmemClip.AppendString(L"</u>", 4);
 					}
-					if( sColorAttrLast2.m_cTEXT != (COLORREF)-1 ){
+					if( sColorAttrLast2.Text() != (COLORREF)-1 ){
 						cmemClip.AppendString(L"</span>", 7);
 					}
-					sFontAttrLast.m_bBoldFont = sFontAttrLast2.m_bBoldFont = false;
-					sFontAttrLast.m_bUnderLine = sFontAttrLast2.m_bUnderLine = false;
-					sColorAttrLast.m_cTEXT = sColorAttrLast2.m_cTEXT = (COLORREF)-1;
-					sColorAttrLast.m_cBACK = sColorAttrLast2.m_cBACK = (COLORREF)-1;
+					sFontAttrLast = sFontAttrLast2 = SFontAttr{false, false};
+					sColorAttrLast = sColorAttrLast2 = SColorAttr{CLR_INVALID, CLR_INVALID};
 				}
 			}
 			if( bLineNumLayout && !bAddCRLF ){
@@ -1004,13 +967,13 @@ void CViewCommander::Command_COPY_COLOR_HTML(bool bLineNumber)
 			}
 		}
 	}
-	if( sFontAttrLast2.m_bBoldFont ){
+	if( sFontAttrLast2.Bold() ){
 		cmemClip.AppendString(L"</b>", 4);
 	}
-	if( sFontAttrLast2.m_bUnderLine ){
+	if( sFontAttrLast2.Underline() ){
 		cmemClip.AppendString(L"</u>", 4);
 	}
-	if( sColorAttrLast2.m_cTEXT != (COLORREF)-1 ){
+	if( sColorAttrLast2.Text() != (COLORREF)-1 ){
 		cmemClip.AppendString(L"</span>", 7);
 	}
 	cmemClip.AppendString(L"</pre>", 6);
@@ -1160,8 +1123,8 @@ void CViewCommander::Command_CREATEKEYBINDLIST( void )
 
 	CKeyBind::CreateKeyBindList(
 		G_AppInstance(),
-		GetDllShareData().m_Common.m_sKeyBind.m_nKeyNameArrNum,
-		GetDllShareData().m_Common.m_sKeyBind.m_pKeyNameArr,
+		m_pCommanderView->ViewSettings().m_sKeyBind.m_nKeyNameArrNum,
+		m_pCommanderView->ViewSettings().m_sKeyBind.m_pKeyNameArr,
 		cMemKeyList,
 		&GetDocument()->m_cFuncLookup,	//	Oct. 31, 2001 genta 追加
 		FALSE	// 2007.02.22 ryoji 追加
@@ -1169,5 +1132,5 @@ void CViewCommander::Command_CREATEKEYBINDLIST( void )
 
 	// Windowsクリップボードにコピー
 	//2004.02.17 Moca 関数化
-	SetClipboardText( CEditWnd::getInstance()->m_cSplitterWnd.GetHwnd(), cMemKeyList.GetStringPtr(), cMemKeyList.GetStringLength() );
+	SetClipboardText( GetEditWindow()->m_cSplitterWnd.GetHwnd(), cMemKeyList.GetStringPtr(), cMemKeyList.GetStringLength() );
 }

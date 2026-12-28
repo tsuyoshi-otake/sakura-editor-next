@@ -32,6 +32,11 @@
     <OutDir>..\$(Platform)\$(Configuration)\</OutDir>
     <SakuraTestSupportLibrary>..\build\$(Platform)\$(Configuration)\sakura_core\sakura-test-support.lib</SakuraTestSupportLibrary>
     <SakuraTestSupportResource>..\build\$(Platform)\$(Configuration)\sakura_core\sakura_rc.res</SakuraTestSupportResource>
+    <BoundedProcessTestChildSource>..\src\test\cpp\fixtures\bounded-process-test-child.cpp</BoundedProcessTestChildSource>
+    <BoundedProcessTestChildObject>$(IntDir)bounded-process-fixture\bounded-process-test-child.obj</BoundedProcessTestChildObject>
+    <BoundedProcessTestChildExe>$(OutDir)bounded-process-test-child.exe</BoundedProcessTestChildExe>
+    <BoundedProcessTestChildRuntime Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</BoundedProcessTestChildRuntime>
+    <BoundedProcessTestChildRuntime Condition="'$(Configuration)'=='Release'">MultiThreaded</BoundedProcessTestChildRuntime>
   </PropertyGroup>
   <PropertyGroup>
     <LinkIncremental>false</LinkIncremental>
@@ -48,7 +53,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup Label="tests1.common">
     <ClCompile>
-      <AdditionalIncludeDirectories>..\src\test\cpp\tests1\;..\src\test\resources\;..\src\main\cpp;..\src\main\resources;..\sakura_core\include;..\sakura_core;..\externals;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\src\test\cpp\tests1\;$(ProjectDir)..\src\test\resources\;$(ProjectDir)..\src\main\cpp;$(ProjectDir)..\src\main\resources;$(ProjectDir)include;$(ProjectDir).;$(ProjectDir)..\externals;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_CONSOLE;NOMINMAX;_WIN32_WINNT=0x0A00;NTDDI_VERSION=NTDDI_WIN10_CO;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
@@ -58,7 +63,7 @@
       <AdditionalOptions>/FS /source-charset:utf-8 /execution-charset:shift_jis /w34996 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ResourceCompile>
-      <AdditionalIncludeDirectories>..\src\test\resources\;..\src\main\resources;..\sakura_core\include;..\sakura_core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\src\test\resources\;$(ProjectDir)..\src\main\resources;$(ProjectDir)include;$(ProjectDir).;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <Culture>0x0411</Culture>
     </ResourceCompile>
     <Link>
@@ -112,7 +117,9 @@
       <PreprocessorDefinitions>X64;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
-  <Import Project="..\src\main\msbuild\cmake.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="..\src\main\msbuild\cmake.props" />
+  </ImportGroup>
   <Import Project="..\src\main\msbuild\sakura-rust-core.targets" />
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
   </ItemDefinitionGroup>
@@ -156,6 +163,8 @@
     <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlPlatformEndpointTest.cpp" />
     <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlPlatformEndpointDiscoveryReaderTest.cpp" />
     <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlPlatformClientTest.cpp" />
+    <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlProjectLaunchRpcTest.cpp" />
+    <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlProjectLaunchBrokerTest.cpp" />
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\EditorControlPlatformRuntimeTest.cpp" />
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlPlatformRuntimeTest.cpp" />
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlPlatformSenpRpcTest.cpp" />
@@ -163,6 +172,8 @@
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlSenpBrokerTest.cpp" />
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlSenpCompositionTest.cpp" />
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlSenpClientTest.cpp" />
+	<ClCompile Include="..\src\test\cpp\tests1\platform\foundation\ListenerRegistryTest.cpp" />
+	<ClCompile Include="..\src\test\cpp\tests1\platform\foundation\CallbackBoundaryTest.cpp" />
 	<ClCompile Include="..\src\test\cpp\tests1\platform\foundation\NativeWorkerThreadTest.cpp" />
     <ClCompile Include="..\src\test\cpp\tests1\platform\UserDataProfileRegistryTest.cpp" />
     <ClCompile Include="..\src\test\cpp\tests1\platform\UserDataProfileBootstrapTest.cpp" />
@@ -497,10 +508,13 @@
     <ClInclude Include="..\src\test\resources\testing\HResultEq.hpp" />
     <ClInclude Include="..\src\test\resources\testing\StartEditorProcess.hpp" />
     <ClInclude Include="..\src\test\cpp\tests1\dlg\ModalDialogCloser.hpp" />
+    <ClInclude Include="..\src\test\cpp\tests1\env\EditNodeFixture.h" />
     <ClInclude Include="..\src\test\cpp\tests1\env\ShareDataTestSuite.hpp" />
     <ClInclude Include="..\src\test\cpp\tests1\window\EditorTestSuite.hpp" />
     <ClInclude Include="..\src\test\cpp\tests1\window\UiaTestSuite.hpp" />
-    <ClInclude Include="..\src\test\cpp\tests1\terminal\window\TerminalLegacyRendererBaseline.h" />
+    <ClInclude Include="..\src\test\cpp\tests1\terminal\support\TerminalLegacyRendererBaseline.h" />
+    <ClInclude Include="..\src\test\cpp\tests1\senp\TestExtensionPackages.h" />
+    <ClInclude Include="..\src\test\cpp\tests1\workbench\MessageDeadline.h" />
     <ClInclude Include="..\src\test\cpp\tests1\workbench\OutputServiceRustShadowAbi.h" />
     <ClInclude Include="..\src\test\resources\eval_outputs.hpp" />
     <ClInclude Include="..\src\test\resources\rt_zipres.h" />
@@ -512,6 +526,7 @@
   </ItemGroup>
   <ItemGroup>
     <Text Include="..\src\test\cmake\tests1.cmake" />
+    <None Include="$(BoundedProcessTestChildSource)" />
   </ItemGroup>
   <ItemGroup Condition="Exists('$(VCInstallDir)\Auxiliary\VS\include\CodeCoverage\CodeCoverage.h')">
     <ClCompile Include="..\src\test\resources\coverage.cpp">
@@ -566,10 +581,36 @@
   <Target Name="RemoveTests1Exe" Condition="Exists('$(TargetPath)')" DependsOnTargets="CollectTests1LinkInputs;GenerateTests1ExeManifest" BeforeTargets="Link" Inputs="@(_Tests1LinkInput);$(SakuraTestSupportLibrary);$(SakuraTestSupportResource);$(CMakeToolsBuildDir)tests1.exe.manifest;$(MSBuildAllProjects)" Outputs="$(TargetPath)">
     <Exec Command="pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File &quot;$(MSBuildProjectDirectory)\..\tools\Remove-FileWithRetry.ps1&quot; -LiteralPath &quot;$(TargetPath)&quot;" StdOutEncoding="UTF-8" ConsoleToMSBuild="true" />
   </Target>
+  <Target Name="BuildBoundedProcessTestChild" BeforeTargets="Link"
+          DependsOnTargets="SetBuildDefaultEnvironmentVariables"
+          Condition="'$(DesignTimeBuild)' != 'true'"
+          Inputs="$(BoundedProcessTestChildSource);$(MSBuildAllProjects)"
+          Outputs="$(BoundedProcessTestChildObject);$(BoundedProcessTestChildExe)">
+    <PropertyGroup>
+      <CLToolArchitecture Condition="'$(CLToolArchitecture)'==''">$(VCToolArchitecture)</CLToolArchitecture>
+      <LinkToolArchitecture Condition="'$(LinkToolArchitecture)'==''">$(VCToolArchitecture)</LinkToolArchitecture>
+    </PropertyGroup>
+    <MakeDir Directories="$(IntDir)bounded-process-fixture;$(OutDir)" />
+    <CL Sources="$(BoundedProcessTestChildSource)"
+        ObjectFileName="$(BoundedProcessTestChildObject)" LanguageStandard="stdcpp17"
+        RuntimeLibrary="$(BoundedProcessTestChildRuntime)" ExceptionHandling="Sync"
+        ToolExe="$(CLToolExe)" ToolPath="$(CLToolPath)" ToolArchitecture="$(CLToolArchitecture)"
+        TrackerLogDirectory="$(IntDir)bounded-process-fixture\"
+        TrackerFrameworkPath="$(CLTrackerFrameworkPath)" TrackerSdkPath="$(CLTrackerSdkPath)"
+        TrackFileAccess="$(TrackFileAccess)" MinimalRebuildFromTracking="false" />
+    <Link Sources="$(BoundedProcessTestChildObject)" AdditionalDependencies="kernel32.lib"
+          OutputFile="$(BoundedProcessTestChildExe)" SubSystem="Console" TargetMachine="MachineX64"
+          LinkIncremental="false" GenerateManifest="true" ManifestEmbed="true"
+          ToolExe="$(LinkToolExe)" ToolPath="$(LinkToolPath)" ToolArchitecture="$(LinkToolArchitecture)"
+          TrackerLogDirectory="$(IntDir)bounded-process-fixture\"
+          TrackerFrameworkPath="$(LinkTrackerFrameworkPath)" TrackerSdkPath="$(LinkTrackerSdkPath)"
+          TrackFileAccess="$(TrackFileAccess)" MinimalRebuildFromTracking="false" />
+  </Target>
   <Target Name="AppendCleanTargets" BeforeTargets="CoreClean">
     <!-- Add files to @Clean just before running CoreClean. -->
     <ItemGroup>
       <Clean Include="$(IntDir)..\..\CMakeTools\resources.ja-JP.zip" />
+      <Clean Include="$(BoundedProcessTestChildExe);$(IntDir)bounded-process-fixture\**\*" />
     </ItemGroup>
   </Target>
   <Target Name="ValidateX64Platform" Condition="'$(DesignTimeBuild)' != 'true' and '$(Platform)' != 'x64'">

@@ -49,14 +49,13 @@ public:
 		CLayoutInt		nTypeIndent,
 		CLayoutColorInfo*		pColorInfo
 	)
+		: m_pPrev(nullptr), m_pNext(nullptr), m_pCDocLine(pcDocLine)
+		, m_ptLogicPos(ptLogicPos) // 実データ参照位置
+		, m_nLength(nLength)       // 実データ内データ長
+		, m_nIndent(nTypeIndent)   // このレイアウト行のインデント数 @@@ 2002.09.23 YAZAKI
+		, m_nLayoutWidth(0)
+		, m_nTypePrev(static_cast<uint16_t>(nTypePrev)) // タイプ 0=通常 1=行コメント 2=ブロックコメント 3=シングルクォーテーション文字列 4=ダブルクォーテーション文字列
 	{
-		m_pPrev			= nullptr;
-		m_pNext			= nullptr;
-		m_pCDocLine		= pcDocLine;
-		m_ptLogicPos	= ptLogicPos;	// 実データ参照位置
-		m_nLength		= nLength;		// 実データ内データ長
-		m_nTypePrev		= static_cast<uint16_t>(nTypePrev);	// タイプ 0=通常 1=行コメント 2=ブロックコメント 3=シングルクォーテーション文字列 4=ダブルクォーテーション文字列
-		m_nIndent		= nTypeIndent;	// このレイアウト行のインデント数 @@@ 2002.09.23 YAZAKI
 		m_cExInfo.SetColorInfo(pColorInfo);
 	}
 	~CLayout();
@@ -70,11 +69,9 @@ public:
 	CLayoutInt GetIndent() const {	return m_nIndent;	}	//!< このレイアウト行のインデントサイズを取得。単位は半角文字。	CMemoryIterator用
 
 	//取得インターフェース
-	CLogicInt GetLogicLineNo() const{ if(this)return m_ptLogicPos.GetY2(); else return CLogicInt(-1); } //$$$高速化 // TODO: Remove "this" check
+	CLogicInt GetLogicLineNo() const { return m_ptLogicPos.GetY2(); }
 	static CLogicInt GetLogicLineNo_Safe(const CLayout* layout) {
-		if (layout)
-			return layout->m_ptLogicPos.GetY2();
-		return CLogicInt(-1);
+		return layout ? layout->GetLogicLineNo() : CLogicInt(-1);
 	}
 	CLogicInt GetLogicOffset() const{ return m_ptLogicPos.GetX2(); }
 	CLogicPoint GetLogicPos() const{ return m_ptLogicPos; }
@@ -103,11 +100,9 @@ public:
 	const CLayout* GetPrevLayout() const{ return m_pPrev; }
 	CLayout* GetNextLayout(){ return m_pNext; }
 	const CLayout* GetNextLayout() const{ return m_pNext; }
-	void _SetPrevLayout(CLayout* pcLayout){ m_pPrev = pcLayout; }
-	void _SetNextLayout(CLayout* pcLayout){ m_pNext = pcLayout; }
 
 	//実データ参照
-	const CDocLine* GetDocLineRef() const{ if(this)return m_pCDocLine; else return nullptr; } //$$note:高速化 // TODO: Remove "this" check
+	const CDocLine* GetDocLineRef() const { return m_pCDocLine; }
 
 	//その他属性参照
 	const CEol& GetLayoutEol() const{ return m_cEol; }
@@ -117,6 +112,10 @@ public:
 	}
 
 private:
+	// Only the layout manager rewires both directions of the chain.
+	void _SetPrevLayout(CLayout* previous) noexcept { m_pPrev = previous; }
+	void _SetNextLayout(CLayout* next) noexcept { m_pNext = next; }
+
 	// レイアウト行数に比例してメモリを消費するため、パディングが生じない並び順を維持する
 	CLayout*			m_pPrev;
 	CLayout*			m_pNext;

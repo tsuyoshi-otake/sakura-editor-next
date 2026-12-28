@@ -160,10 +160,7 @@ private:
 
 	bool Fail(EPlistDiagnosticCode code, std::wstring message)
 	{
-		if (!m_failed) {
-			m_failed = true;
-			m_diagnostic = PlistParseDiagnostic{code, m_pos, std::move(message)};
-		}
+		if (!m_diagnostic) m_diagnostic.emplace(code, m_pos, std::move(message));
 		return false;
 	}
 
@@ -352,9 +349,10 @@ private:
 
 		if (!body.empty() && body[0] == '#') {
 			char32_t codepoint = 0;
-			const bool ok = (body.size() > 1 && (body[1] == 'x' || body[1] == 'X'))
-				? ParseHexDigits(body.substr(2), codepoint)
-				: (body.size() > 1 && ParseDecimalDigits(body.substr(1), codepoint));
+			const auto digits = body.substr(1);
+			const bool ok = digits.starts_with('x') || digits.starts_with('X')
+				? ParseHexDigits(digits.substr(1), codepoint)
+				: ParseDecimalDigits(digits, codepoint);
 			const bool inSurrogateRange = codepoint >= 0xD800u && codepoint <= 0xDFFFu;
 			if (!ok || codepoint == 0 || codepoint > 0x10FFFFu || inSurrogateRange) {
 				m_pos = ampPos;
@@ -527,8 +525,7 @@ private:
 	std::string_view m_input;
 	std::size_t m_pos = 0;
 	std::size_t m_nodeCount = 0;
-	bool m_failed = false;
-	PlistParseDiagnostic m_diagnostic;
+	std::optional<PlistParseDiagnostic> m_diagnostic;
 };
 
 } // namespace
@@ -543,16 +540,11 @@ GrammarCompileResult TextMatePlistGrammarLoader::Load(std::string_view utf8Sourc
 {
 	const ParseResult parseResult = Parse(utf8Source);
 	if (!parseResult.Succeeded()) {
-		GrammarCompileResult result;
-		GrammarCompileDiagnostic diagnostic;
-		if (parseResult.diagnostic.has_value()) {
-			diagnostic.message = L"Plist parse failed at byte offset " + std::to_wstring(parseResult.diagnostic->byteOffset) + L": " +
-				parseResult.diagnostic->message;
-		} else {
-			diagnostic.message = L"Plist parse failed with no diagnostic detail (unexpected).";
+		if (!parseResult.diagnostic) {
+			return GrammarCompileResult::Failure(L"Plist parse failed with no diagnostic detail (unexpected).");
 		}
-		result.diagnostics.push_back(std::move(diagnostic));
-		return result;
+		return GrammarCompileResult::Failure(L"Plist parse failed at byte offset " +
+			std::to_wstring(parseResult.diagnostic->byteOffset) + L": " + parseResult.diagnostic->message);
 	}
 	return TextMateGrammarCompiler::Compile(*parseResult.value);
 }

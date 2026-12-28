@@ -10,6 +10,7 @@
 */
 #include "StdAfx.h"
 #include "window/CMainToolBar.h"
+#include "cxx/ResourceHolder.hpp"
 #include "window/CEditWnd.h"
 #include "CEditApp.h"
 #include "util/os.h"
@@ -76,7 +77,9 @@ void CMainToolBar::ProcSearchBox( MSG *msg )
 	@author ryoji
 	@date 2006.09.06 ryoji
 */
-LRESULT CALLBACK CMainToolBar::ToolBarWndProc( HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, [[maybe_unused]] DWORD_PTR dwRefData )
+static LRESULT CALLBACK ToolBarWndProc(
+	cxx::WindowMessage::Handle hWnd, UINT msg, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR uIdSubclass, DWORD_PTR)
 {
 	switch( msg )
 	{
@@ -105,14 +108,7 @@ void CMainToolBar::CreateToolBar( void )
 {
 	if( m_hwndToolBar )return;
 
-	REBARINFO		rbi;
-	REBARBANDINFO	rbBand;
-	int				nFlag;
-	TBBUTTON		tbb;
-	int				i;
-	int				nIdx;
-	LONG_PTR		lToolType;
-	nFlag = 0;
+	int nFlag = 0;
 
 	// 2006.06.17 ryoji
 	// Rebar ウィンドウの作成
@@ -129,23 +125,22 @@ void CMainToolBar::CreateToolBar( void )
 			CEditApp::getInstance()->GetAppInstance(),
 			nullptr
 		);
-		if (IsDarkModeActive()) {
-			SetWindowTheme(m_hwndReBar, L"", L"");
-			SendMessage(m_hwndReBar, RB_SETBKCOLOR, 0, DarkMode::getBackgroundColor());
-		}
-
 		if( nullptr == m_hwndReBar ){
 			TopWarningMessage( m_pOwner->GetHwnd(), LS(STR_ERR_DLGEDITWND04) );
 			return;
 		}
+		if (IsDarkModeActive()) {
+			SetWindowTheme(m_hwndReBar, L"", L"");
+			cxx::WindowMessage::Send<void>(m_hwndReBar, RB_SETBKCOLOR, 0, DarkMode::getBackgroundColor());
+		}
 
-		if( GetDllShareData().m_Common.m_sToolBar.m_bToolBarIsFlat ){	/* フラットツールバーにする／しない */
+		if( m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_bToolBarIsFlat ){	/* フラットツールバーにする／しない */
 			PreventVisualStyle( m_hwndReBar );	// ビジュアルスタイル非適用のフラットな Rebar にする
 		}
 
-		::ZeroMemory(&rbi, sizeof(rbi));
+		REBARINFO rbi{};
 		rbi.cbSize = sizeof(rbi);
-		ApiWrap::Rebar_SetbarInfo(m_hwndReBar, &rbi);
+		ApiWrap::Rebar_SetbarInfo(m_hwndReBar, rbi);
 
 		nFlag = CCS_NORESIZE | CCS_NODIVIDER | CCS_NOPARENTALIGN | TBSTYLE_FLAT;	// ツールバーへの追加スタイル
 	}
@@ -165,13 +160,13 @@ void CMainToolBar::CreateToolBar( void )
 		0, 0,
 		0, 0,
 		m_pOwner->GetHwnd(),
-		(HMENU)ID_TOOLBAR,
+		cxx::WindowMessage::ChildId(ID_TOOLBAR),
 		CEditApp::getInstance()->GetAppInstance(),
 		nullptr
 	);
 	if( nullptr == m_hwndToolBar ){
-		if( GetDllShareData().m_Common.m_sToolBar.m_bToolBarIsFlat ){	/* フラットツールバーにする／しない */
-			GetDllShareData().m_Common.m_sToolBar.m_bToolBarIsFlat = FALSE;
+		if( m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_bToolBarIsFlat ){	/* フラットツールバーにする／しない */
+			m_pOwner->GetShareData()->EditCommonSettings().m_sToolBar.m_bToolBarIsFlat = FALSE;
 		}
 		TopWarningMessage( m_pOwner->GetHwnd(), LS(STR_ERR_DLGEDITWND05) );
 		DestroyToolBar();	// 2006.06.17 ryoji
@@ -190,17 +185,17 @@ void CMainToolBar::CreateToolBar( void )
 		const int cxToolButton = cxBorder + cxEdge + cxSmIcon + cxEdge + cxBorder;	//22
 		const int cyToolButton = cyBorder + cyEdge + cySmIcon + cyEdge + cyBorder;	//22
 		ApiWrap::Toolbar_SetButtonSize( m_hwndToolBar, cxToolButton, cyToolButton );	// 2009.10.01 ryoji 高DPI対応スケーリング
-		ApiWrap::Toolbar_ButtonStructSize( m_hwndToolBar, sizeof(TBBUTTON) );
+		ApiWrap::Toolbar_ButtonStructSize(m_hwndToolBar);
 		/* ツールバーにボタンを追加 */
 		int count = 0;	//@@@ 2002.06.15 MIK
 		int nToolBarButtonNum = 0;// 2005/8/29 aroka
 		//	From Here 2005.08.29 aroka
 		// はじめにツールバー構造体の配列を作っておく
-		const auto nButtons = GetDllShareData().m_Common.m_sToolBar.m_nToolBarButtonNum;
+		const auto nButtons = m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_nToolBarButtonNum;
 
-		TBBUTTON* pTbbArr = new TBBUTTON[nButtons];
-		for (i = 0; i < nButtons; ++i) {
-			nIdx = GetDllShareData().m_Common.m_sToolBar.m_nToolBarButtonIdxArr[i];
+		std::vector<TBBUTTON> pTbbArr(nButtons);
+		for (int i = 0; i < nButtons; ++i) {
+			const int nIdx = m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_nToolBarButtonIdxArr[i];
 			pTbbArr[nToolBarButtonNum] = m_pOwner->GetMenuDrawer().getButton(nIdx);
 			// セパレータが続くときはひとつにまとめる
 			// 折り返しボタンもTBSTYLE_SEP属性を持っているので
@@ -225,41 +220,47 @@ void CMainToolBar::CreateToolBar( void )
 		BITMAPINFO bminfo = {};
 		BITMAPINFOHEADER& bmih = bminfo.bmiHeader;
 		bmih.biSize = sizeof(BITMAPINFOHEADER);
-		bmih.biWidth = (LONG)cxSmIcon;
-		bmih.biHeight = -(LONG)cySmIcon;
+		bmih.biWidth = cxSmIcon;
+		bmih.biHeight = -cySmIcon;
 		bmih.biPlanes = 1;
 		bmih.biBitCount = 32;
 		bmih.biCompression = BI_RGB;
-		HDC hdc = CreateCompatibleDC(nullptr);
 		m_hImageList = ImageList_Create(cxSmIcon, cySmIcon, ILC_COLOR32, nButtons, 0);
 		m_hDisabledImageList = ImageList_Create(cxSmIcon, cySmIcon, ILC_COLOR32, nButtons, 0);
-		for (int j = 0; j < nToolBarButtonNum; ++j) {
-			TBBUTTON& tbbItem = pTbbArr[j];
-			if (tbbItem.fsStyle == TBSTYLE_BUTTON || tbbItem.fsStyle == TBSTYLE_DROPDOWN) {
-				uint32_t* pBits;
-				HBITMAP hBMP;
-				{
-					hBMP = ::CreateDIBSection(hdc, &bminfo, DIB_RGB_COLORS, (void**)&pBits, nullptr, 0);
-					m_pcIcons->DrawToolIcon(pBits, tbbItem.iBitmap, true, cxSmIcon, cySmIcon);
-					ImageList_Add(m_hImageList, hBMP, nullptr);
-					::DeleteObject(hBMP);
-				}
-				{
-					hBMP = ::CreateDIBSection(hdc, &bminfo, DIB_RGB_COLORS, (void**)&pBits, nullptr, 0);
-					m_pcIcons->DrawToolIcon(pBits, tbbItem.iBitmap, false, cxSmIcon, cySmIcon);
-					auto ret = ImageList_Add(m_hDisabledImageList, hBMP, nullptr);
-					tbbItem.iBitmap = ret;
-					::DeleteObject(hBMP);
+		{
+			cxx::ResourceHolder<&::DeleteDC> hdc(::CreateCompatibleDC(nullptr));
+			const auto addIcon = [&](int source, bool enabled) {
+				const auto list = enabled ? m_hImageList : m_hDisabledImageList;
+				if (!hdc || !list || !m_pcIcons) return -1;
+				void* bits = nullptr;
+				cxx::ResourceHolder<&::DeleteObject, HBITMAP> image(
+					::CreateDIBSection(hdc, &bminfo, DIB_RGB_COLORS, &bits, nullptr, 0));
+				if (!image || !m_pcIcons->DrawToolIcon(static_cast<uint32_t*>(bits),
+					source, enabled, cxSmIcon, cySmIcon)) return -1;
+				return ImageList_Add(list, image.get(), nullptr);
+			};
+			for (int j = 0; j < nToolBarButtonNum; ++j) {
+				auto& button = pTbbArr[j];
+				if (button.fsStyle != TBSTYLE_BUTTON && button.fsStyle != TBSTYLE_DROPDOWN) continue;
+				// Both image lists share one index. Roll back a partial pair so
+				// a later button cannot show the preceding command's image.
+				const int normal = addIcon(button.iBitmap, true);
+				const int disabled = normal < 0 ? -1 : addIcon(button.iBitmap, false);
+				if (normal < 0 || normal != disabled) {
+					if (normal >= 0) ImageList_Remove(m_hImageList, normal);
+					if (disabled >= 0) ImageList_Remove(m_hDisabledImageList, disabled);
+					button.iBitmap = I_IMAGENONE;
+				} else {
+					button.iBitmap = normal;
 				}
 			}
 		}
-		::DeleteDC(hdc);
 
 		ApiWrap::Toolbar_SetImageList(m_hwndToolBar, 0, m_hImageList);
 		ApiWrap::Toolbar_SetDisabledImageList(m_hwndToolBar, 0, m_hDisabledImageList);
 
-		for( i = 0; i < nToolBarButtonNum; ++i ){
-			tbb = pTbbArr[i];
+		for( int i = 0; i < nToolBarButtonNum; ++i ){
+			const auto& tbb = pTbbArr[i];
 
 			//@@@ 2002.06.15 MIK start
 			switch( tbb.fsStyle )
@@ -267,7 +268,7 @@ void CMainToolBar::CreateToolBar( void )
 			case TBSTYLE_DROPDOWN:	//ドロップダウン
 				//拡張スタイルに設定
 				ApiWrap::Toolbar_SetExtendedStyle( m_hwndToolBar, TBSTYLE_EX_DRAWDDARROWS );
-				ApiWrap::Toolbar_AddButtons( m_hwndToolBar, 1, &tbb );
+				ApiWrap::Toolbar_AddButton(m_hwndToolBar, tbb);
 				count++;
 				break;
 
@@ -293,7 +294,7 @@ void CMainToolBar::CreateToolBar( void )
 						if( tbb.fsState & TBSTATE_WRAP ){   //折り返し 2005/8/29 aroka
 							my_tbb.fsState |=  TBSTATE_WRAP;
 						}
-						ApiWrap::Toolbar_AddButtons( m_hwndToolBar, 1, &my_tbb );
+						ApiWrap::Toolbar_AddButton(m_hwndToolBar, my_tbb);
 						count++;
 
 						//サイズを設定する
@@ -314,7 +315,7 @@ void CMainToolBar::CreateToolBar( void )
 								WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN
 								/*| CBS_SORT*/ | CBS_AUTOHSCROLL /*| CBS_DISABLENOSCROLL*/,
 								rc.left, rc.top, rc.right - rc.left, (rc.bottom - rc.top) * 10,
-								m_hwndToolBar, (HMENU)(INT_PTR)tbb.idCommand, CEditApp::getInstance()->GetAppInstance(), nullptr );
+								m_hwndToolBar, cxx::WindowMessage::ChildId(tbb.idCommand), CEditApp::getInstance()->GetAppInstance(), nullptr );
 						if( m_hwndSearchBox )
 						{
 							m_pOwner->SetCurrentFocus(0);
@@ -329,16 +330,16 @@ void CMainToolBar::CreateToolBar( void )
 							lf.lfItalic			= FALSE;
 							lf.lfUnderline		= FALSE;
 							lf.lfStrikeOut		= FALSE;
-							//lf.lfCharSet		= GetDllShareData().m_Common.m_sView.m_lf.lfCharSet;
+							//lf.lfCharSet		= GetDllShareData().CommonSettings().m_sView.m_lf.lfCharSet;
 							lf.lfOutPrecision	= OUT_TT_ONLY_PRECIS;		// Raster Font を使わないように
-							//lf.lfClipPrecision	= GetDllShareData().m_Common.m_sView.m_lf.lfClipPrecision;
-							//lf.lfQuality		= GetDllShareData().m_Common.m_sView.m_lf.lfQuality;
-							//lf.lfPitchAndFamily	= GetDllShareData().m_Common.m_sView.m_lf.lfPitchAndFamily;
-							//wcsncpy( lf.lfFaceName, GetDllShareData().m_Common.m_sView.m_lf.lfFaceName, int(std::size(lf.lfFaceName)));	// 画面のフォントに設定	2012/11/27 Uchi
+							//lf.lfClipPrecision	= GetDllShareData().CommonSettings().m_sView.m_lf.lfClipPrecision;
+							//lf.lfQuality		= GetDllShareData().CommonSettings().m_sView.m_lf.lfQuality;
+							//lf.lfPitchAndFamily	= GetDllShareData().CommonSettings().m_sView.m_lf.lfPitchAndFamily;
+							//wcsncpy( lf.lfFaceName, GetDllShareData().CommonSettings().m_sView.m_lf.lfFaceName, int(std::size(lf.lfFaceName)));	// 画面のフォントに設定	2012/11/27 Uchi
 							m_hFontSearchBox = ::CreateFontIndirect( &lf );
 							if( m_hFontSearchBox )
 							{
-								::SendMessage( m_hwndSearchBox, WM_SETFONT, (WPARAM)m_hFontSearchBox, MAKELONG (TRUE, 0) );
+								cxx::WindowMessage::Send<void>(m_hwndSearchBox, WM_SETFONT, m_hFontSearchBox, TRUE);
 							}
 
 							// //入力長制限
@@ -347,7 +348,7 @@ void CMainToolBar::CreateToolBar( void )
 							//検索ボックスを更新	// 関数化 2010/6/6 Uchi
 							AcceptSharedSearchKey();
 
-							CDialog::SetComboBoxDeleter(m_hwndSearchBox, &m_cRecentSearch);
+							CDialog::SetComboBoxDeleter(m_hwndSearchBox, m_cRecentSearch);
 
 							// コンボボックスの垂直位置を調整する
 							CMyRect rcCombo;
@@ -370,20 +371,18 @@ void CMainToolBar::CreateToolBar( void )
 			case TBSTYLE_BUTTON:	//ボタン
 			case TBSTYLE_SEP:		//セパレータ
 			default:
-				ApiWrap::Toolbar_AddButtons( m_hwndToolBar, 1, &tbb );
+				ApiWrap::Toolbar_AddButton(m_hwndToolBar, tbb);
 				count++;
 				break;
 			}
 			//@@@ 2002.06.15 MIK end
 		}
 		ApiWrap::Toolbar_SetBitmapSize(m_hwndToolBar, cxSmIcon, cySmIcon);
-		if( GetDllShareData().m_Common.m_sToolBar.m_bToolBarIsFlat ){	/* フラットツールバーにする／しない */
-			lToolType = ::GetWindowLongPtr(m_hwndToolBar, GWL_STYLE);
-			lToolType |= (TBSTYLE_FLAT);
-			::SetWindowLongPtr(m_hwndToolBar, GWL_STYLE, lToolType);
+		if( m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_bToolBarIsFlat ){	/* フラットツールバーにする／しない */
+			const auto style = ::GetWindowLongPtr(m_hwndToolBar, GWL_STYLE);
+			::SetWindowLongPtr(m_hwndToolBar, GWL_STYLE, style | TBSTYLE_FLAT);
 			::InvalidateRect(m_hwndToolBar, nullptr, FALSE);
 		}
-		delete []pTbbArr;// 2005/8/29 aroka
 	}
 
 	// 2006.06.17 ryoji
@@ -395,6 +394,7 @@ void CMainToolBar::CreateToolBar( void )
 
 		// バンド情報を設定する
 		// 以前のプラットフォームに _WIN32_WINNT >= 0x0600 で定義される構造体のフルサイズを渡すと失敗する	// 2007.12.21 ryoji
+		REBARBANDINFO rbBand{};
 		rbBand.cbSize = CCSIZEOF_STRUCT( REBARBANDINFO, wID );
 		rbBand.fMask  = RBBIM_STYLE | RBBIM_CHILD | RBBIM_CHILDSIZE | RBBIM_SIZE;
 		rbBand.fStyle = RBBS_CHILDEDGE;
@@ -404,7 +404,7 @@ void CMainToolBar::CreateToolBar( void )
 		rbBand.cx         = 250;
 
 		// バンドを追加する
-		ApiWrap::Rebar_InsertBand( m_hwndReBar, -1, &rbBand );
+		ApiWrap::Rebar_InsertBand(m_hwndReBar, -1, rbBand);
 		::ShowWindow( m_hwndToolBar, SW_SHOW );
 		DarkMode::setDarkWndSafe(m_hwndReBar);
 	}
@@ -418,14 +418,14 @@ void CMainToolBar::DestroyToolBar( void )
 	{
 		if( m_hwndSearchBox )
 		{
+			// WM_SETFONT lends the font to the combo for its entire lifetime.
+			::DestroyWindow( m_hwndSearchBox );
+			m_hwndSearchBox = nullptr;
 			if( m_hFontSearchBox )
 			{
 				::DeleteObject( m_hFontSearchBox );
 				m_hFontSearchBox = nullptr;
 			}
-
-			::DestroyWindow( m_hwndSearchBox );
-			m_hwndSearchBox = nullptr;
 
 			m_pOwner->SetCurrentFocus(0);
 		}
@@ -497,22 +497,22 @@ void CMainToolBar::UpdateToolbar( void )
 	// ツールバーの状態更新
 	if( m_hwndToolBar )
 	{
-		for( int i = 0; i < GetDllShareData().m_Common.m_sToolBar.m_nToolBarButtonNum; ++i )
+		for( int i = 0; i < m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_nToolBarButtonNum; ++i )
 		{
 			TBBUTTON tbb = m_pOwner->GetMenuDrawer().getButton(
-				GetDllShareData().m_Common.m_sToolBar.m_nToolBarButtonIdxArr[i]
+				m_pOwner->GetShareData()->CommonSettings().m_sToolBar.m_nToolBarButtonIdxArr[i]
 			);
 			int state = ApiWrap::Toolbar_GetState( m_hwndToolBar, tbb.idCommand );
 			if( state != -1 )
 			{
 				WORD stateToSet = state & ~(TBSTATE_ENABLED | TBSTATE_CHECKED);
 				// 機能が利用可能か調べる
-				if( IsFuncEnable( m_pOwner->GetDocument(), &GetDllShareData(), (EFunctionCode)tbb.idCommand ) )
+				if( IsFuncEnable( m_pOwner->GetDocument(), m_pOwner->GetShareData(), (EFunctionCode)tbb.idCommand ) )
 				{
 					stateToSet |= TBSTATE_ENABLED;
 				}
 				// 機能がチェック状態か調べる
-				if( IsFuncChecked( m_pOwner->GetDocument(), &GetDllShareData(), (EFunctionCode)tbb.idCommand ) )
+				if( IsFuncChecked( m_pOwner->GetDocument(), m_pOwner->GetShareData(), (EFunctionCode)tbb.idCommand ) )
 				{
 					stateToSet |= TBSTATE_CHECKED;
 				}
@@ -535,17 +535,17 @@ void CMainToolBar::AcceptSharedSearchKey()
 		while (ApiWrap::Combo_GetCount(m_hwndSearchBox) > 0) {
 			ApiWrap::Combo_DeleteString(m_hwndSearchBox, 0);
 		}
-		int nSize = GetDllShareData().m_sSearchKeywords.m_aSearchKeys.size();
+		int nSize = m_pOwner->GetShareData()->SearchHistory().m_aSearchKeys.size();
 		for( i = 0; i < nSize; i++ )
 		{
-			ApiWrap::Combo_AddString( m_hwndSearchBox, GetDllShareData().m_sSearchKeywords.m_aSearchKeys[i] );
+			ApiWrap::Combo_AddString( m_hwndSearchBox, m_pOwner->GetShareData()->SearchHistory().m_aSearchKeys[i] );
 		}
 		const wchar_t* pszText;
-		if( (GetDllShareData().m_Common.m_sSearch.m_bInheritKeyOtherView
-			&& m_pOwner->GetActiveView().m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence)
+		if( (m_pOwner->GetShareData()->CommonSettings().m_sSearch.m_bInheritKeyOtherView
+			&& m_pOwner->GetActiveView().m_nCurSearchKeySequence < m_pOwner->GetShareData()->CommonSettings().m_sSearch.m_nSearchKeySequence)
 				|| 0 == m_pOwner->GetActiveView().m_strCurSearchKey.size() ){
 			if( 0 < nSize ){
-				pszText = GetDllShareData().m_sSearchKeywords.m_aSearchKeys[0];
+				pszText = m_pOwner->GetShareData()->SearchHistory().m_aSearchKeys[0];
 			}else{
 				pszText = L"";
 			}

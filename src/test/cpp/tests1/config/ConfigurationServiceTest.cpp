@@ -6,15 +6,19 @@
  */
 
 #include "pch.h"
+#include "TestSubscription.h"
 
 #include "config/BuiltinConfigurationDescriptors.h"
 #include "config/CConfigurationService.h"
 
+#include <iterator>
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -37,22 +41,14 @@ using config::EConfigurationScope;
 
 ConfigurationTarget Target(std::wstring profile = L"default", const wchar_t* workspace = nullptr, const wchar_t* folder = nullptr, const wchar_t* language = nullptr)
 {
-	ConfigurationTarget target;
-	target.profileId = std::move(profile);
-	if (workspace) {
-		auto uri = platform::uri::Uri::Parse(workspace);
-		EXPECT_TRUE(uri);
-		target.workspaceUri = std::move(*uri.value);
-	}
-	if (folder) {
-		auto uri = platform::uri::Uri::Parse(folder);
-		EXPECT_TRUE(uri);
-		target.folderUri = std::move(*uri.value);
-	}
-	if (language) {
-		target.languageId = language;
-	}
-	return target;
+	const auto parse = [](const wchar_t* text) -> std::optional<platform::uri::Uri> {
+		if (!text) return std::nullopt;
+		auto parsed = platform::uri::Uri::Parse(text);
+		EXPECT_TRUE(parsed);
+		return std::move(parsed).ToOptional();
+	};
+	return { std::move(profile), parse(workspace), parse(folder),
+		language ? std::optional<std::wstring>(language) : std::nullopt };
 }
 ConfigurationSource Source(EConfigurationScope scope, const ConfigurationTarget& target = {}, std::string id = "test", std::int32_t priority = 0)
 {
@@ -136,7 +132,7 @@ TEST(ConfigurationService, BuiltinTerminalTabSettingsReadAsOneCoherentSnapshot)
 	};
 	const auto read = service.ReadSnapshot(keys, Target());
 	ASSERT_EQ(EConfigurationOutcome::Applied, read.outcome);
-	ASSERT_TRUE(read.snapshot.has_value());
+	ASSERT_TRUE(read.snapshot);
 	ASSERT_EQ(keys.size(), read.snapshot->values.size());
 	EXPECT_EQ(L"${process}", std::get<std::wstring>(read.snapshot->values[0].Value()));
 	EXPECT_EQ(L"${task}${separator}${local}${separator}${cwdFolder}",
@@ -166,7 +162,7 @@ TEST(ConfigurationService, BuiltinMinimapSettingsMatchUpstreamDefaultsAndBounds)
 	const auto profile = Target();
 	const auto read = service.ReadSnapshot(keys, profile);
 	ASSERT_EQ(EConfigurationOutcome::Applied, read.outcome);
-	ASSERT_TRUE(read.snapshot.has_value());
+	ASSERT_TRUE(read.snapshot);
 	ASSERT_EQ(keys.size(), read.snapshot->values.size());
 	EXPECT_TRUE(std::get<bool>(read.snapshot->values[0].Value()));
 	EXPECT_EQ(L"none", std::get<std::wstring>(read.snapshot->values[1].Value()));
@@ -339,7 +335,7 @@ TEST(ConfigurationService, ReadSnapshotPreservesRequestOrderAndUsesEffectivePrec
 
 	const auto read = service.ReadSnapshot({ "editor.tabSize", "editor.lineHeight", "editor.tabSize" }, target);
 	ASSERT_EQ(EConfigurationOutcome::Applied, read.outcome);
-	ASSERT_TRUE(read.snapshot.has_value());
+	ASSERT_TRUE(read.snapshot);
 	EXPECT_EQ(5U, read.snapshot->revision);
 	ASSERT_EQ(3U, read.snapshot->values.size());
 	EXPECT_EQ(8, std::get<std::int64_t>(read.snapshot->values[0].Value()));
@@ -353,16 +349,14 @@ TEST(ConfigurationService, ReadSnapshotRejectsUnknownKeysAndInvalidTargetsWithou
 
 	const auto unknown = service.ReadSnapshot({ "editor.tabSize", "provider.futureSetting" }, Target());
 	EXPECT_EQ(EConfigurationOutcome::InvalidKey, unknown.outcome);
-	EXPECT_FALSE(unknown.snapshot.has_value());
+	EXPECT_FALSE(unknown.snapshot);
 
-	ConfigurationTarget invalid;
-	invalid.profileId = L"default";
 	auto folder = platform::uri::Uri::Parse(L"file:///C:/work/folder");
-	ASSERT_TRUE(folder.value.has_value());
-	invalid.folderUri = std::move(*folder.value);
+	ASSERT_TRUE(folder.Value().has_value());
+	const ConfigurationTarget invalid{ L"default", {}, std::move(folder).TakeValue() };
 	const auto invalidTarget = service.ReadSnapshot({ "editor.tabSize" }, invalid);
 	EXPECT_EQ(EConfigurationOutcome::InvalidScope, invalidTarget.outcome);
-	EXPECT_FALSE(invalidTarget.snapshot.has_value());
+	EXPECT_FALSE(invalidTarget.snapshot);
 }
 
 TEST(ConfigurationService, ReadSnapshotRevisionAdvancesOnlyForCommittedStateChanges)
@@ -373,14 +367,20 @@ TEST(ConfigurationService, ReadSnapshotRevisionAdvancesOnlyForCommittedStateChan
 	const auto readRevision = [&](const ConfigurationTarget& target = Target()) {
 		const auto read = service.ReadSnapshot({ "editor.tabSize" }, target);
 		EXPECT_EQ(EConfigurationOutcome::Applied, read.outcome);
-		EXPECT_TRUE(read.snapshot.has_value());
+		EXPECT_TRUE(read.snapshot);
 		return read.snapshot ? read.snapshot->revision : 0U;
 	};
 
 	EXPECT_EQ(0U, readRevision());
+	const auto retained = service.ReadSnapshot({ "editor.tabSize" }, profile);
+	ASSERT_TRUE(retained.snapshot);
+	ASSERT_EQ(1u, retained.snapshot->values.size());
+	const auto initial = retained.snapshot->values.front();
 	const ConfigurationUpdate update { Source(EConfigurationScope::Profile, profile), "editor.tabSize", ConfigurationValue(8), "snapshot-update", 0 };
 	EXPECT_EQ(EConfigurationOutcome::Applied, service.Update(update).outcome);
 	EXPECT_EQ(1U, readRevision());
+	EXPECT_EQ(0u, retained.snapshot->revision);
+	EXPECT_EQ(initial, retained.snapshot->values.front());
 	EXPECT_EQ(EConfigurationOutcome::NoChange,
 		service.Update({ Source(EConfigurationScope::Profile, profile), "editor.tabSize", ConfigurationValue(8), "snapshot-nochange", 1 }).outcome);
 	EXPECT_EQ(1U, readRevision());
@@ -556,7 +556,7 @@ TEST(ConfigurationService, SuppressesEventsForShadowedSourceUpdates)
 		service.Update({ Source(EConfigurationScope::Profile, profile, "high", 2),
 			"editor.tabSize", ConfigurationValue(7), "high" }).outcome);
 	int callbackCount = 0;
-	auto subscription = service.Subscribe([&callbackCount](const auto&) { ++callbackCount; });
+	auto subscription = test_support::Observe(service, [&callbackCount](const auto&) { ++callbackCount; });
 
 	EXPECT_EQ(EConfigurationOutcome::Applied,
 		service.Update({ Source(EConfigurationScope::Profile, profile, "low", 1),
@@ -627,7 +627,7 @@ TEST(ConfigurationService, AtomicallyReplacesBaseAndLanguageOverrideSources)
 	const auto languageSource = Source(EConfigurationScope::LanguageOverride, cpp, "settings-json");
 	int notificationCount = 0;
 	std::size_t deliveredChanges = 0;
-	auto subscription = service.Subscribe([&](const auto& changes) {
+	auto subscription = test_support::Observe(service, [&](const auto& changes) {
 		++notificationCount;
 		deliveredChanges = changes.size();
 	});
@@ -656,8 +656,11 @@ TEST(ConfigurationService, AtomicallyReplacesBaseAndLanguageOverrideSources)
 	EXPECT_EQ(1U, replayed.revisions[1].revision);
 	EXPECT_EQ(1, notificationCount);
 
-	request.replacements[0].entries[0].value = ConfigurationValue(9);
-	const auto reused = service.ReplaceSources(request);
+	const ConfigurationReplaceSources changed{
+		{ { profileSource, { { "editor.tabSize", ConfigurationValue(9) } }, 0 }, request.replacements[1] },
+		request.operationId };
+	const auto reused = service.ReplaceSources(changed);
+	EXPECT_EQ(EConfigurationOutcome::Replayed, service.ReplaceSources(request).outcome);
 	EXPECT_EQ(EConfigurationOutcome::OperationIdConflict, reused.outcome);
 	EXPECT_EQ(8, Integer(service, profile));
 	EXPECT_EQ(2, Integer(service, cpp));
@@ -693,17 +696,18 @@ TEST(ConfigurationService, RejectsWholeBatchBeforeMutatingAnySource)
 	EXPECT_EQ(6, Integer(service, profile));
 	EXPECT_EQ(6, Integer(service, cpp));
 
-	invalid.replacements[1].entries = { { "editor.tabSize", ConfigurationValue(2) } };
-	invalid.replacements[1].expectedRevision = 1;
-	invalid.operationId = "conflicting-batch";
-	const auto conflict = service.ReplaceSources(invalid);
+	const ConfigurationReplaceSources stale{
+		{ invalid.replacements[0],
+			{ invalid.replacements[1].source, { { "editor.tabSize", ConfigurationValue(2) } }, 1 } },
+		"conflicting-batch" };
+	const auto conflict = service.ReplaceSources(stale);
 	EXPECT_EQ(EConfigurationOutcome::Conflict, conflict.outcome);
 	ASSERT_EQ(2U, conflict.revisions.size());
 	EXPECT_EQ(1U, conflict.revisions[0].revision);
 	EXPECT_EQ(0U, conflict.revisions[1].revision);
 	EXPECT_EQ(6, Integer(service, profile));
 	EXPECT_EQ(6, Integer(service, cpp));
-	EXPECT_EQ(EConfigurationOutcome::Replayed, service.ReplaceSources(invalid).outcome);
+	EXPECT_EQ(EConfigurationOutcome::Replayed, service.ReplaceSources(stale).outcome);
 }
 
 TEST(ConfigurationService, FileSourceKeepsLatentEntriesButOnlyKnownKeysParticipateInConfiguration)
@@ -713,9 +717,9 @@ TEST(ConfigurationService, FileSourceKeepsLatentEntriesButOnlyKnownKeysParticipa
 	const auto source = Source(EConfigurationScope::Profile, profile, "settings-json");
 	int notificationCount = 0;
 	std::vector<config::ConfigurationChange> delivered;
-	auto subscription = service.Subscribe([&](const auto& changes) {
+	auto subscription = test_support::Observe(service, [&](const auto& changes) {
 		++notificationCount;
-		delivered = changes;
+		delivered = std::vector<config::ConfigurationChange>(changes);
 	});
 
 	const auto applied = service.ReplaceSources({
@@ -764,7 +768,7 @@ TEST(ConfigurationService, EnforcesDeclarativeConstraintsBeforeChangingStateOrNo
 	});
 	const auto profile = Target();
 	int callbackCount = 0;
-	auto subscription = service.Subscribe([&](const auto&) { ++callbackCount; });
+	auto subscription = test_support::Observe(service, [&](const auto&) { ++callbackCount; });
 
 	EXPECT_EQ(EConfigurationOutcome::InvalidValue, service.Update({
 		Source(EConfigurationScope::Profile, profile), "network.mode", ConfigurationValue(true), "wrong-kind" }).outcome);
@@ -804,7 +808,7 @@ TEST(ConfigurationService, RejectsInvalidConstrainedReplacementWithoutChangingLa
 		{ { "network.timeout", ConfigurationValue(2500) }, { "network.mode", ConfigurationValue(L"off") } },
 		"initial", 0 }).outcome);
 	int callbackCount = 0;
-	auto subscription = service.Subscribe([&](const auto&) { ++callbackCount; });
+	auto subscription = test_support::Observe(service, [&](const auto&) { ++callbackCount; });
 
 	EXPECT_EQ(EConfigurationOutcome::InvalidValue, service.ReplaceSource({ source,
 		{ { "network.timeout", ConfigurationValue(7500) }, { "network.mode", ConfigurationValue(L"fallback") } },
@@ -942,8 +946,8 @@ TEST(ConfigurationService, ListenerExceptionsDoNotSuppressLaterListenersOrUpdate
 	auto service = Service();
 	const auto target = Target();
 	int successfulListenerCalls = 0;
-	auto throwingListener = service.Subscribe([](const auto&) { throw std::runtime_error("expected listener failure"); });
-	auto successfulListener = service.Subscribe([&successfulListenerCalls](const auto&) { ++successfulListenerCalls; });
+	auto throwingListener = test_support::Observe(service, [](const auto&) { throw std::runtime_error("expected listener failure"); });
+	auto successfulListener = test_support::Observe(service, [&successfulListenerCalls](const auto&) { ++successfulListenerCalls; });
 
 	auto result = Apply(service, EConfigurationScope::Profile, target, 8, "listener-isolation");
 	EXPECT_EQ(EConfigurationOutcome::Applied, result.outcome);
@@ -957,8 +961,9 @@ TEST(ConfigurationService, PermitsListenerReentryAndUnsubscriptionDuringDelivery
 	const auto target = Target();
 	int firstCount = 0;
 	int secondCount = 0;
+	std::vector<std::string> delivered;
 	config::ConfigurationSubscription second;
-	auto first = service.Subscribe([&](const auto&) {
+	auto first = test_support::Observe(service, [&](const auto&) {
 		++firstCount;
 		second.Reset();
 		if (firstCount == 1) {
@@ -966,11 +971,64 @@ TEST(ConfigurationService, PermitsListenerReentryAndUnsubscriptionDuringDelivery
 			EXPECT_EQ(EConfigurationOutcome::Applied, result.outcome);
 		}
 	});
-	second = service.Subscribe([&](const auto&) { ++secondCount; });
+	second = test_support::Observe(service, [&](const auto&) { ++secondCount; });
+	auto last = test_support::Observe(service, [&](const auto& changes) {
+		std::ranges::transform(changes, std::back_inserter(delivered),
+			[](const auto& change) { return change.key; });
+	});
 
 	EXPECT_EQ(EConfigurationOutcome::Applied, Apply(service, EConfigurationScope::Profile, target, 8, "outer").outcome);
 	EXPECT_EQ(2, firstCount);
 	EXPECT_EQ(0, secondCount);
+	EXPECT_EQ((std::vector<std::string>{ "editor.tabSize", "editor.lineHeight" }), delivered);
+}
+
+TEST(ConfigurationService, RegistrationRejectsEmptyListenersAndAllowsCaptureDestructorsToDisconnect)
+{
+	auto service = Service();
+	EXPECT_FALSE(service.ObserveChanges({}).IsActive());
+	const auto target = Target();
+	int calls = 0;
+	auto second = test_support::Observe(service, [&](const auto&) { ++calls; });
+	std::int64_t observed = 0;
+	auto cleanup = std::make_shared<config::ConfigurationSubscription>([&] {
+		second.Reset();
+		observed = Integer(service, target);
+	});
+	auto first = test_support::Observe(service, [cleanup](const auto&) {});
+	cleanup.reset();
+	auto moved = std::move(first);
+	EXPECT_FALSE(first.IsActive());
+	first.Reset();
+	EXPECT_EQ(0, observed);
+	moved.Reset();
+	EXPECT_EQ(4, observed);
+	EXPECT_FALSE(second.IsActive());
+	EXPECT_EQ(EConfigurationOutcome::Applied, Apply(service, EConfigurationScope::Profile, target, 8, "after-reset").outcome);
+	EXPECT_EQ(0, calls);
+}
+
+TEST(ConfigurationService, DestroyingProviderDuringDeliveryCancelsLaterAndQueuedCalls)
+{
+	auto service = std::make_unique<CConfigurationService>(std::vector<ConfigurationDescriptor>{
+		{ "editor.tabSize", ConfigurationValue(4), { EConfigurationScope::Profile } },
+	});
+	const auto target = Target();
+	int calls = 0;
+	auto first = test_support::Observe(*service, [&](const auto&) {
+		++calls;
+		EXPECT_EQ(EConfigurationOutcome::Applied, Apply(*service, EConfigurationScope::Profile, target, 9, "queued").outcome);
+		service.reset();
+	});
+	auto last = test_support::Observe(*service, [&](const auto&) { ++calls; });
+
+	EXPECT_EQ(EConfigurationOutcome::Applied, Apply(*service, EConfigurationScope::Profile, target, 8, "outer").outcome);
+	EXPECT_FALSE(service);
+	EXPECT_EQ(1, calls);
+	first.Reset();
+	last.Reset();
+	EXPECT_FALSE(first.IsActive());
+	EXPECT_FALSE(last.IsActive());
 }
 
 TEST(ConfigurationService, RejectsInvalidReplacementWithoutDiscardingLastValidSource)
@@ -1010,6 +1068,18 @@ TEST(ConfigurationService, RejectsIrrelevantTargetFieldsThatWouldAliasAConfigura
 		Apply(service, EConfigurationScope::LanguageOverride, language, 5, "valid-language").outcome);
 }
 
+TEST(ConfigurationService, ExplicitJsonScalarsKeepTheirDistinctTypes)
+{
+	static_assert(!std::is_convertible_v<bool, ConfigurationValue>);
+	static_assert(!std::is_convertible_v<int, ConfigurationValue>);
+	static_assert(!std::is_convertible_v<const wchar_t*, ConfigurationValue>);
+	EXPECT_TRUE(std::holds_alternative<std::monostate>(ConfigurationValue(nullptr).Value()));
+	EXPECT_TRUE(std::holds_alternative<bool>(ConfigurationValue(false).Value()));
+	EXPECT_TRUE(std::holds_alternative<std::int64_t>(ConfigurationValue(0).Value()));
+	EXPECT_TRUE(std::holds_alternative<double>(ConfigurationValue(0.0).Value()));
+	EXPECT_TRUE(std::holds_alternative<std::wstring>(ConfigurationValue(L"false").Value()));
+}
+
 TEST(ConfigurationService, RejectsConfigurationValuesBeyondTheSemanticDepthLimit)
 {
 	auto service = Service();
@@ -1041,8 +1111,11 @@ TEST(ConfigurationService, RejectsUnpairedUtf16SurrogatesInValuesAndObjectKeys)
 TEST(ConfigurationService, SubscriptionCleanupContainsUnsubscribeFailures)
 {
 	int calls = 0;
-	config::ConfigurationSubscription subscription([&calls]() {
+	config::ConfigurationSubscription subscription;
+	subscription = config::ConfigurationSubscription([&]() {
 		++calls;
+		EXPECT_FALSE(subscription.IsActive());
+		if (calls == 1) subscription.Reset();
 		throw std::runtime_error("expected cleanup failure");
 	});
 

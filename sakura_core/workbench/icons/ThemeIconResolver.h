@@ -22,22 +22,34 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace workbench::icons {
 
-struct SFontIcon {
-	std::wstring faceName;
-	std::wstring glyph;
+class SFontIcon final {
+public:
+	SFontIcon(std::wstring_view name, wchar_t glyph) : m_faceName(name), m_glyph(glyph) {}
+	[[nodiscard]] std::wstring_view FaceName() const noexcept { return m_faceName; }
+	[[nodiscard]] std::wstring_view Glyph() const noexcept { return { &m_glyph, 1 }; }
+
+private:
+	std::wstring m_faceName;
+	wchar_t m_glyph;
 };
 
-//! `$(icon-id)` 1 個の解決結果。3 つの描き方のいずれか 1 つだけが有効になる。
-struct SResolvedThemeIcon {
-	//! フォントのグリフとして描くアイコン。真なら fontIcon を使う。
-	bool font = false;
-	SFontIcon fontIcon;
-	//! 取り込み済みベクター codicon。同梱フォントが使えないときの最後の砦。
-	codicons::Icon builtin = codicons::Icon::RecordSmall;
+//! A resolved icon is either one glyph in an owned face or one bundled vector.
+class SResolvedThemeIcon final {
+public:
+	SResolvedThemeIcon(std::wstring_view name, wchar_t glyph)
+		: m_icon(std::in_place_type<SFontIcon>, name, glyph) {}
+	explicit SResolvedThemeIcon(codicons::Icon builtin) noexcept : m_icon(builtin) {}
+	[[nodiscard]] const SFontIcon* Font() const noexcept { return std::get_if<SFontIcon>(&m_icon); }
+	[[nodiscard]] codicons::Icon Builtin() const { return std::get<codicons::Icon>(m_icon); }
+
+private:
+	std::variant<SFontIcon, codicons::Icon> m_icon;
 };
 
 /*!
@@ -89,31 +101,31 @@ struct SResolvedThemeIcon {
 	std::wstring_view iconId,
 	std::wstring_view builtinFontFaceName = {})
 {
-	SResolvedThemeIcon resolved;
 	// 実 VS Code と同じく、組み込みアイコンは codicon.ttf の 1 グリフとして描く。
 	// 取り込み済みベクターの有無で名前ごとに描き方が変わってはならない。
 	if (!builtinFontFaceName.empty()) {
 		if (const auto glyph = FindCodiconGlyph(iconId); glyph.has_value()) {
-			resolved.fontIcon.faceName.assign(builtinFontFaceName);
-			resolved.fontIcon.glyph.assign(1, *glyph);
-			resolved.font = true;
-			return resolved;
+			return { builtinFontFaceName, *glyph };
 		}
 	}
-	resolved.builtin = BuiltinCodiconFor(iconId);
-	return resolved;
+	return SResolvedThemeIcon(BuiltinCodiconFor(iconId));
 }
 
-//! `renderLabelWithIcons` が返す 1 断片。icon が真ならアイコン、偽ならテキスト。
-struct SLabelRun {
-	//! 真なら resolved を描く。偽なら text を描く。
-	bool icon = false;
-	//! アイコン断片では空。テキスト断片では描画する文字列。
-	std::wstring text;
-	//! テキスト断片では未使用。
-	SResolvedThemeIcon resolved;
-	//! `$(loading~spin)` の `spin` 等。modifier が無ければ空。
-	std::wstring modifier;
+//! Literal text and icon runs cannot accidentally share a rendering mode.
+class SLabelRun final {
+public:
+	explicit SLabelRun(std::wstring literal) : m_content(std::move(literal)) {}
+	SLabelRun(SResolvedThemeIcon icon, std::wstring_view modifier)
+		: m_content(std::move(icon)), m_modifier(modifier) {}
+
+	[[nodiscard]] bool IsIcon() const noexcept { return std::holds_alternative<SResolvedThemeIcon>(m_content); }
+	[[nodiscard]] const SResolvedThemeIcon& Icon() const { return std::get<SResolvedThemeIcon>(m_content); }
+	[[nodiscard]] const std::wstring& Text() const { return std::get<std::wstring>(m_content); }
+	[[nodiscard]] std::wstring_view Modifier() const noexcept { return m_modifier; }
+
+private:
+	std::variant<std::wstring, SResolvedThemeIcon> m_content;
+	std::wstring m_modifier;
 };
 
 //! VS Code の `ThemeIcon.iconNameExpression`（`[A-Za-z0-9-]+`）。
@@ -152,7 +164,7 @@ struct SLabelRun {
 	std::wstring literal;
 	const auto flushLiteral = [&runs, &literal]() {
 		if (literal.empty()) return;
-		runs.push_back(SLabelRun{ .icon = false, .text = std::move(literal) });
+		runs.emplace_back(std::move(literal));
 		literal.clear();
 	};
 
@@ -192,11 +204,7 @@ struct SLabelRun {
 			literal.append(label.substr(tokenStart, scan + 1 - tokenStart));
 		} else {
 			flushLiteral();
-			SLabelRun run;
-			run.icon = true;
-			run.resolved = ResolveThemeIcon(name, builtinFontFaceName);
-			run.modifier.assign(modifier);
-			runs.push_back(std::move(run));
+			runs.emplace_back(ResolveThemeIcon(name, builtinFontFaceName), modifier);
 		}
 		cursor = scan + 1;
 	}

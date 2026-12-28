@@ -18,6 +18,7 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
 #include "prop/CPropCommon.h"
 #include "dlg/CDlgInput1.h"
 #include "env/CShareData.h"
@@ -29,7 +30,6 @@
 #include "sakura_rc.h"
 #include "sakura.hh"
 
-static	int 	nSpecialFuncsNum;		// 特別機能のコンボボックス内での番号
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 static const DWORD p_helpids[] = {	//10100
@@ -58,28 +58,16 @@ static const DWORD p_helpids[] = {	//10100
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropCustmenu::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropCustmenu::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 static void SetDlgItemsEnableState(
-	HWND hwndDlg,
-	HWND hwndCOMBO_MENU,
-	HWND hwndLIST_RES,
-	HWND hwndCOMBO_FUNCKIND,
-	HWND hwndLIST_FUNC,
+	cxx::WindowMessage::Handle hwndDlg,
+	cxx::WindowMessage::Handle hwndCOMBO_MENU,
+	cxx::WindowMessage::Handle hwndLIST_RES,
+	cxx::WindowMessage::Handle hwndCOMBO_FUNCKIND,
+	cxx::WindowMessage::Handle hwndLIST_FUNC,
 	const CFuncLookup& cLookup,
-	const CommonSetting& common
+	const CommonSetting& common,
+	int nSpecialFuncsNum
 )
 {
 	int nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
@@ -129,31 +117,20 @@ static void SetDlgItemsEnableState(
 }
 
 /* Custom menu メッセージ処理 */
-INT_PTR CPropCustmenu::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+INT_PTR CPropCustmenu::DispatchEvent(const Event& event)
 {
-	WORD		wNotifyCode;
-	WORD		wID;
-	HWND		hwndCtl;
-	NMHDR*		pNMHDR;
-	static HWND	hwndCOMBO_FUNCKIND;
-	static HWND	hwndLIST_FUNC;
-	static HWND	hwndCOMBO_MENU;
-	static HWND	hwndLIST_RES;
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
+	const auto* pNMHDR = event.Notification();
+	const auto hwndCOMBO_FUNCKIND = ::GetDlgItem(hwndDlg, IDC_COMBO_FUNCKIND);
+	const auto hwndLIST_FUNC = ::GetDlgItem(hwndDlg, IDC_LIST_FUNC);
+	const auto hwndCOMBO_MENU = ::GetDlgItem(hwndDlg, IDC_COMBO_MENU);
+	const auto hwndLIST_RES = ::GetDlgItem(hwndDlg, IDC_LIST_RES);
 
-	int			i;
 
 	int			nIdx1;
 	int			nIdx2;
-	int			nNum2;
 	int			nIdx3;
 	int			nIdx4;
-	WCHAR		szLabel[300];
-	WCHAR		szLabel2[300+4];
 
 	CDlgInput1	cDlgInput1;
 
@@ -161,37 +138,27 @@ INT_PTR CPropCustmenu::DispatchEvent(
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Custom menu */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
-
-		/* コントロールのハンドルを取得 */
-		hwndCOMBO_FUNCKIND = ::GetDlgItem( hwndDlg, IDC_COMBO_FUNCKIND );
-		hwndLIST_FUNC = ::GetDlgItem( hwndDlg, IDC_LIST_FUNC );
-		hwndCOMBO_MENU = ::GetDlgItem( hwndDlg, IDC_COMBO_MENU );
-		hwndLIST_RES = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
 
 		/* キー選択時の処理 */
-		::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), (LPARAM)hwndCOMBO_FUNCKIND );
+		::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndCOMBO_FUNCKIND) );
 
-		::SetTimer( hwndDlg, 1, 300, nullptr );
-		SetDlgItemsEnableState( hwndDlg, hwndCOMBO_MENU, hwndLIST_RES, hwndCOMBO_FUNCKIND, hwndLIST_FUNC, m_cLookup, m_Common );
+		StartPageRefresh(hwndDlg, m_customMenuRefresh);
+		SetDlgItemsEnableState( hwndDlg, hwndCOMBO_MENU, hwndLIST_RES, hwndCOMBO_FUNCKIND, hwndLIST_FUNC, Lookup(), m_Common, m_specialFuncsNum );
 
 		return TRUE;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:
 			OnHelp( hwndDlg, IDD_PROP_CUSTMENU );
 			return TRUE;
 		case PSN_KILLACTIVE:
 //			MYTRACE( L"Custom menu PSN_KILLACTIVE\n" );
-			/* ダイアログデータの取得 Custom menu */
-			GetData( hwndDlg );
+			// 各操作が編集用の設定へ即時反映するため、離脱時の転記は不要。
 			return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPCOM_PAGENUM_CUSTMENU;
+			ActivatePage(ID_PROPCOM_PAGENUM_CUSTMENU);
 
 			// 表示を更新する（マクロ設定画面でのマクロ名変更を反映）	// 2007.11.02 ryoji
 			nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
@@ -199,13 +166,13 @@ INT_PTR CPropCustmenu::DispatchEvent(
 			nIdx3 = ApiWrap::Combo_GetCurSel( hwndCOMBO_FUNCKIND );
 			nIdx4 = ApiWrap::List_GetCurSel( hwndLIST_FUNC );
 			if( nIdx1 != CB_ERR ){
-				::SendMessage( hwndDlg, WM_COMMAND, MAKEWPARAM( IDC_COMBO_MENU, CBN_SELCHANGE ), (LPARAM)hwndCOMBO_MENU );
+				::SendMessage( hwndDlg, WM_COMMAND, MAKEWPARAM( IDC_COMBO_MENU, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndCOMBO_MENU) );
 				if( nIdx2 != LB_ERR ){
 					ApiWrap::List_SetCurSel( hwndLIST_RES, nIdx2 );
 				}
 			}
 			if( nIdx3 != CB_ERR ){
-				::SendMessage( hwndDlg, WM_COMMAND, MAKEWPARAM( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), (LPARAM)hwndCOMBO_FUNCKIND );
+				::SendMessage( hwndDlg, WM_COMMAND, MAKEWPARAM( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndCOMBO_FUNCKIND) );
 				if( nIdx4 != LB_ERR ){
 					ApiWrap::List_SetCurSel( hwndLIST_FUNC, nIdx4 );
 				}
@@ -216,10 +183,11 @@ INT_PTR CPropCustmenu::DispatchEvent(
 		}
 		break;
 
-	case WM_COMMAND:
-		wNotifyCode = HIWORD(wParam);	/* 通知コード */
-		wID = LOWORD(wParam);			/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl = (HWND) lParam;		/* コントロールのハンドル */
+	case WM_COMMAND: {
+		WCHAR szLabel[300]{};
+		const WORD wNotifyCode = HIWORD(wParam);	/* 通知コード */
+		const WORD wID = LOWORD(wParam);			/* 項目ID､ コントロールID､ またはアクセラレータID */
+		const auto hwndCtl = cxx::WindowMessage::Sender(lParam);		/* コントロールのハンドル */
 
 		switch( wNotifyCode ){
 		/* ボタン／チェックボックスがクリックされた */
@@ -245,7 +213,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 				//	Combo Boxも変更 削除＆再登録
 				ApiWrap::Combo_DeleteString( hwndCOMBO_MENU, nIdx1 );
 				ApiWrap::Combo_InsertString( hwndCOMBO_MENU, nIdx1,
-					m_cLookup.Custmenu2Name( nIdx1, buf, int(std::size(buf)) ) );
+					Lookup().Custmenu2Name( nIdx1, buf, int(std::size(buf)) ) );
 				// 削除すると選択が解除されるので，元に戻す
 				ApiWrap::Combo_SetCurSel( hwndCOMBO_MENU, nIdx1 );
 				return TRUE;
@@ -272,7 +240,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 		}else
 		if( hwndLIST_RES == hwndCtl ){
 			switch( wNotifyCode ){
-			case LBN_DBLCLK:
+			case LBN_DBLCLK: {
 				nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 				if( CB_ERR == nIdx1 ){
 					break;
@@ -287,7 +255,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 				}
 
 //			idListBox = (int) LOWORD(wParam);	// identifier of list box
-//			hwndListBox = (HWND) lParam;		// handle of list box
+//			hwndListBox = cxx::WindowMessage::Sender(lParam);		// handle of list box
 				WCHAR		szKey[2];
 				auto_sprintf( szKey, L"%hc", m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][nIdx2] );
 				{
@@ -304,13 +272,16 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					}
 				}
 				//	Oct. 3, 2001 genta
-				m_cLookup.Funccode2Name( m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][nIdx2], szLabel, 255 );
+				Lookup().Funccode2Name( m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][nIdx2], szLabel, 255 );
 
 				{
-					KEYCODE keycode[3]={0}; wctomb(keycode, szKey[0]);
+					KEYCODE keycode[MB_LEN_MAX]{};
+					int bytes = 0;
+					wctomb_s(&bytes, keycode, std::size(keycode), szKey[0]);
 					m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][nIdx2] = keycode[0];
 				}
 //@@@ 2002.01.08 YAZAKI カスタムメニューでアクセスキーを消した時、左カッコ ( がメニュー項目に一回残るバグ修正
+				WCHAR szLabel2[304]{};
 				if (m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][nIdx2]){
 					auto_sprintf( szLabel2, L"%s(%hc)",
 						szLabel,
@@ -323,8 +294,8 @@ INT_PTR CPropCustmenu::DispatchEvent(
 
 				ApiWrap::List_InsertString( hwndLIST_RES, nIdx2, szLabel2 );
 				ApiWrap::List_DeleteString( hwndLIST_RES, nIdx2 + 1 );
-
 				break;
+			}
 			case LBN_SELCHANGE:
 				nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 				if( CB_ERR == nIdx1 ){
@@ -355,17 +326,17 @@ INT_PTR CPropCustmenu::DispatchEvent(
 			case CBN_SELCHANGE:
 				nIdx3 = ApiWrap::Combo_GetCurSel( hwndCOMBO_FUNCKIND );
 
-				if (nIdx3 == nSpecialFuncsNum) {
+				if (nIdx3 == m_specialFuncsNum) {
 					// 機能一覧に特殊機能をセット
 					ApiWrap::List_ResetContent( hwndLIST_FUNC );
-					for (i = 0; i < nsFuncCode::nFuncList_Special_Num; i++) {
+					for (int i = 0; i < nsFuncCode::nFuncList_Special_Num; i++) {
 						ApiWrap::List_AddString( hwndLIST_FUNC, LS( nsFuncCode::pnFuncList_Special[i] ) );
 					}
 				}
 				else {
 					// Oct. 3, 2001 genta
 					// 専用ルーチンに置き換え
-					m_cLookup.SetListItem( hwndLIST_FUNC, nIdx3 );
+					Lookup().SetListItem( hwndLIST_FUNC, nIdx3 );
 				}
 				return TRUE;
 			default:
@@ -397,7 +368,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					}
 					ApiWrap::List_SetCurSel( hwndLIST_RES, nIdx2 );
 
-					for( i = m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]; i > nIdx2; i--){
+					for( int i = m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]; i > nIdx2; i--){
 						m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][i] = m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][i - 1];
 						m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][i] = m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][i - 1];
 					}
@@ -407,7 +378,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 
 //					::SetWindowText( hwndEDIT_KEY, L"" );
 					break;
-				case IDC_BUTTON_DELETE:
+				case IDC_BUTTON_DELETE: {
 					nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 					if( CB_ERR == nIdx1 ){
 						break;
@@ -421,27 +392,23 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					if( LB_ERR == nIdx2 ){
 						break;
 					}
-					nNum2 = ApiWrap::List_DeleteString( hwndLIST_RES, nIdx2 );
+					const int nNum2 = ApiWrap::List_DeleteString( hwndLIST_RES, nIdx2 );
 					if( nNum2 == LB_ERR ){
 						break;
 					}
 
-					for( i = nIdx2; i < m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]; ++i ){
+					for( int i = nIdx2; i + 1 < m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]; ++i ){
 						m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][i] = m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][i + 1];
 						m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][i] = m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][i + 1];
 					}
 					m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]--;
 
-					if( nNum2 > 0 ){
-						if( nNum2 <= nIdx2 ){
-							nIdx2 = nNum2 - 1;
-						}
-						nIdx2 = ApiWrap::List_SetCurSel( hwndLIST_RES, nIdx2 );
-
-					}else{
+					if (nNum2 > 0) {
+						ApiWrap::List_SetCurSel(hwndLIST_RES, std::min(nIdx2, nNum2 - 1));
 					}
 					break;
 
+				}
 				case IDC_BUTTON_INSERT:
 					nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 					if( CB_ERR == nIdx1 ){
@@ -466,16 +433,16 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					}
 					ApiWrap::List_GetText( hwndLIST_FUNC, nIdx4, szLabel );
 
-					for( i = m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]; i > nIdx2; i-- ){
+					for( int i = m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx1]; i > nIdx2; i-- ){
 						m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][i] = m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][i - 1];
 						m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][i] = m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][i - 1];
 					}
 					//	Oct. 3, 2001 genta
-					if (nIdx3 == nSpecialFuncsNum) {
+					if (nIdx3 == m_specialFuncsNum) {
 						// 特殊機能
 						eFuncCode = nsFuncCode::pnFuncList_Special[nIdx4];
 					}else{
-						eFuncCode = m_cLookup.Pos2FuncCode( nIdx3, nIdx4 );
+						eFuncCode = Lookup().Pos2FuncCode( nIdx3, nIdx4 );
 					}
 					m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx1][nIdx2] = eFuncCode;
 					m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx1][nIdx2] = '\0';
@@ -491,7 +458,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					ApiWrap::List_SetCurSel( hwndLIST_FUNC, nIdx4 + 1 );
 					break;
 
-				case IDC_BUTTON_ADD:
+				case IDC_BUTTON_ADD: {
 					nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 					if( CB_ERR == nIdx1 ){
 						break;
@@ -505,7 +472,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					if( LB_ERR == nIdx2 ){
 						nIdx2 = 0;
 					}
-					nNum2 = ApiWrap::List_GetCount( hwndLIST_RES );
+					int nNum2 = ApiWrap::List_GetCount( hwndLIST_RES );
 					if( LB_ERR == nNum2 ){
 						nNum2 = 0;
 					}
@@ -520,13 +487,13 @@ INT_PTR CPropCustmenu::DispatchEvent(
 
 					ApiWrap::List_GetText( hwndLIST_FUNC, nIdx4, szLabel );
 					eFuncCode = F_DISABLE;
-					if (nIdx3 == nSpecialFuncsNum) {
+					if (nIdx3 == m_specialFuncsNum) {
 						// 特殊機能
 						if( 0 <= nIdx4 && nIdx4 < nsFuncCode::nFuncList_Special_Num ){
 							eFuncCode = nsFuncCode::pnFuncList_Special[nIdx4];
 						}
 					}else{
-						eFuncCode = m_cLookup.Pos2FuncCode( nIdx3, nIdx4 );
+						eFuncCode = Lookup().Pos2FuncCode( nIdx3, nIdx4 );
 					}
 					//	Oct. 3, 2001 genta
 					if( eFuncCode == F_DISABLE )
@@ -545,6 +512,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					ApiWrap::List_SetCurSel( hwndLIST_FUNC, nIdx4 + 1 );
 					break;
 
+				}
 				case IDC_BUTTON_UP:
 					nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 					if( CB_ERR == nIdx1 ){
@@ -573,7 +541,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					ApiWrap::List_SetCurSel( hwndLIST_RES, nIdx2 - 1 );
 					break;
 
-				case IDC_BUTTON_DOWN:
+				case IDC_BUTTON_DOWN: {
 					nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 					if( CB_ERR == nIdx1 ){
 						break;
@@ -582,7 +550,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					if( LB_ERR == nIdx2 ){
 						break;
 					}
-					nNum2 = ApiWrap::List_GetCount( hwndLIST_RES );
+					const int nNum2 = ApiWrap::List_GetCount( hwndLIST_RES );
 					if( LB_ERR == nNum2 ){
 						break;
 					}
@@ -603,6 +571,7 @@ INT_PTR CPropCustmenu::DispatchEvent(
 					ApiWrap::List_InsertString( hwndLIST_RES, nIdx2 + 1, szLabel );
 					ApiWrap::List_SetCurSel( hwndLIST_RES, nIdx2 + 1 );
 					break;
+				}
 				case IDC_CHECK_SUBMENU:
 					nIdx1 = ApiWrap::Combo_GetCurSel( hwndCOMBO_MENU );
 					if( CB_ERR == nIdx1 ){
@@ -621,29 +590,18 @@ INT_PTR CPropCustmenu::DispatchEvent(
 		}
 		break;
 
+	}
 	case WM_TIMER:
-		SetDlgItemsEnableState( hwndDlg, hwndCOMBO_MENU, hwndLIST_RES, hwndCOMBO_FUNCKIND, hwndLIST_FUNC, m_cLookup, m_Common );
+		SetDlgItemsEnableState( hwndDlg, hwndCOMBO_MENU, hwndLIST_RES, hwndCOMBO_FUNCKIND, hwndLIST_FUNC, Lookup(), m_Common, m_specialFuncsNum );
 		break;
 	case WM_DESTROY:
-		::KillTimer( hwndDlg, 1 );
+		m_customMenuRefresh.Stop();
 		break;
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -652,18 +610,18 @@ INT_PTR CPropCustmenu::DispatchEvent(
 }
 
 /* ダイアログデータの設定 Custom menu */
-void CPropCustmenu::SetData( HWND hwndDlg )
+void CPropCustmenu::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND		hwndCOMBO_MENU;
-	HWND		hwndCombo;
+	cxx::WindowMessage::Handle		hwndCOMBO_MENU;
+	cxx::WindowMessage::Handle		hwndCombo;
 	int			i;
 	WCHAR		buf[ MAX_CUSTOM_MENU_NAME_LEN + 1 ];
 
 	/* 機能種別一覧に文字列をセット（コンボボックス） */
 	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FUNCKIND );
-	m_cLookup.SetCategory2Combo( hwndCombo );	//	Oct. 3, 2001 genta
+	Lookup().SetCategory2Combo( hwndCombo );	//	Oct. 3, 2001 genta
 	// 特別機能追加
-	nSpecialFuncsNum = ApiWrap::Combo_AddString( hwndCombo, LS( STR_SPECIAL_FUNC ) );
+	m_specialFuncsNum = ApiWrap::Combo_AddString( hwndCombo, LS( STR_SPECIAL_FUNC ) );
 
 	/* 種別の先頭の項目を選択（コンボボックス）*/
 	ApiWrap::Combo_SetCurSel( hwndCombo, 0 );	//Oct. 14, 2000 JEPRO 「--未定義--」を表示させないように大元 Funcode.cpp で変更してある
@@ -671,18 +629,18 @@ void CPropCustmenu::SetData( HWND hwndDlg )
 	/* メニュー一覧に文字列をセット（コンボボックス）*/
 	hwndCOMBO_MENU = ::GetDlgItem( hwndDlg, IDC_COMBO_MENU );
 	for( i = 0; i < MAX_CUSTOM_MENU; ++i ){
-		ApiWrap::Combo_AddString( hwndCOMBO_MENU, m_cLookup.Custmenu2Name( i, buf, int(std::size(buf)) ) );
+		ApiWrap::Combo_AddString( hwndCOMBO_MENU, Lookup().Custmenu2Name( i, buf, int(std::size(buf)) ) );
 	}
 	/* メニュー一覧の先頭の項目を選択（コンボボックス）*/
 	ApiWrap::Combo_SetCurSel( hwndCOMBO_MENU, 0 );
 	SetDataMenuList( hwndDlg, 0 );
 
 //	/* カスタムメニューの先頭の項目を選択（リストボックス）*/	//Oct. 8, 2000 JEPRO ここをコメントアウトすると先頭項目が選択されなくなる
-	HWND hwndLIST_RES = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
+	auto hwndLIST_RES = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
 	ApiWrap::List_SetCurSel( hwndLIST_RES, 0 );
 }
 
-void CPropCustmenu::SetDataMenuList(HWND hwndDlg, int nIdx)
+void CPropCustmenu::SetDataMenuList(cxx::WindowMessage::Handle hwndDlg, int nIdx)
 {
 	int			i;
 	WCHAR		szLabel[300];
@@ -690,17 +648,17 @@ void CPropCustmenu::SetDataMenuList(HWND hwndDlg, int nIdx)
 
 	::SendMessage( hwndDlg, WM_SETREDRAW, FALSE, 0 );
 	/* メニュー項目一覧に文字列をセット（リストボックス）*/
-	HWND hwndLIST_RES = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
+	auto hwndLIST_RES = ::GetDlgItem( hwndDlg, IDC_LIST_RES );
 //	hwndEDIT_KEY = ::GetDlgItem( hwndDlg, IDC_EDIT_KEY );
 	ApiWrap::List_ResetContent( hwndLIST_RES );
 	for( i = 0; i < m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nIdx]; ++i ){
 		if( 0 == m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx][i] ){
-			wcsncpy( szLabel, LS(STR_PROPCOMCUSTMENU_SEP), int(std::size(szLabel)) - 1 );	//Oct. 18, 2000 JEPRO 「ツールバー」タブで使っているセパレータと同じ線種に統一した
+			auto_strcpy_s(szLabel, LS(STR_PROPCOMCUSTMENU_SEP));	//Oct. 18, 2000 JEPRO 「ツールバー」タブで使っているセパレータと同じ線種に統一した
 			szLabel[std::size(szLabel) - 1] = L'\0';
 		}else{
 			EFunctionCode code = m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nIdx][i];
 			//	Oct. 3, 2001 genta
-			m_cLookup.Funccode2Name( code, szLabel, 256 );
+			Lookup().Funccode2Name( code, szLabel, 256 );
 		}
 		/* キー */
 		if( '\0' == m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nIdx][i] ){
@@ -723,14 +681,9 @@ void CPropCustmenu::SetDataMenuList(HWND hwndDlg, int nIdx)
 	return;
 }
 
-/* ダイアログデータの取得 Custom menu */
-int CPropCustmenu::GetData( [[maybe_unused]] HWND hwndDlg )
-{
-	return TRUE;
-}
 
 /* カスタムメニュー設定をインポートする */
-void CPropCustmenu::Import( HWND hwndDlg )
+void CPropCustmenu::Import( cxx::WindowMessage::Handle hwndDlg )
 {
 	CImpExpCustMenu	cImpExpCustMenu( m_Common );
 
@@ -741,12 +694,12 @@ void CPropCustmenu::Import( HWND hwndDlg )
 	}
 	
 	// 画面更新
-	HWND	hwndCtrl = ::GetDlgItem( hwndDlg, IDC_COMBO_MENU );
-	::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_MENU, CBN_SELCHANGE ), (LPARAM)hwndCtrl );
+	auto hwndCtrl = ::GetDlgItem( hwndDlg, IDC_COMBO_MENU );
+	::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_MENU, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndCtrl) );
 }
 
 /* カスタムメニュー設定をエクスポートする */
-void CPropCustmenu::Export( HWND hwndDlg )
+void CPropCustmenu::Export( cxx::WindowMessage::Handle hwndDlg )
 {
 	CImpExpCustMenu	cImpExpCustMenu( m_Common );
 

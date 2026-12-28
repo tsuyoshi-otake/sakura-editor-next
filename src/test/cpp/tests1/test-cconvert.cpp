@@ -25,6 +25,7 @@
 #include "convert/CConvert_ZenkataToHankata.h"
 
 #include "util/tchar_convert.h"
+#include "mem/CRecycledBuffer.h"
 
 TEST(CConvert, ZenkataToHankata)
 {
@@ -95,6 +96,21 @@ TEST(CConvert, ZeneisuToHaneisu)
 	CNativeW expected(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ,.+-*/%=|&^\\@;:\"`'<>(){}[]!?#$~_");
 	EXPECT_TRUE(CConvert_ZeneisuToHaneisu().DoConvert(&actual));
 	EXPECT_EQ(actual, expected);
+}
+
+TEST(CConvert, CaseConversionUsesTheCountAcrossNullsAndPreservesSurrogateUnits)
+{
+	constexpr wchar_t text[] = L"A\0b\U00020000\u2028Z";
+	constexpr wchar_t lower[] = L"a\0b\U00020000\u2028z";
+	constexpr wchar_t upper[] = L"A\0B\U00020000\u2028Z";
+	constexpr size_t count = std::size(text) - 1;
+	CNativeW data(text, count);
+	ASSERT_TRUE(CConvert_ToLower().DoConvert(&data));
+	ASSERT_EQ(static_cast<int>(count), data.GetStringLength());
+	EXPECT_EQ(std::wstring_view(lower, count), std::wstring_view(data.GetStringPtr(), count));
+	ASSERT_TRUE(CConvert_ToUpper().DoConvert(&data));
+	ASSERT_EQ(static_cast<int>(count), data.GetStringLength());
+	EXPECT_EQ(std::wstring_view(upper, count), std::wstring_view(data.GetStringPtr(), count));
 }
 
 TEST(CConvert, ToLower)
@@ -352,6 +368,25 @@ TEST(CConvert, SpaceToTab)
 	expected.SetString(L" aあ\t b ");
 	EXPECT_TRUE(CConvert_SpaceToTab(8, 0, false, cache).DoConvert(&actual));
 	EXPECT_EQ(actual, expected);
+
+	// Start column applies to the first line only. Flush pending spaces before each delimiter.
+	actual.SetString(L"  \u2028  \r\n \n\t ");
+	expected.SetString(L"\t\u2028  \r\n \n\t ");
+	EXPECT_TRUE(CConvert_SpaceToTab(4, 2, true, cache).DoConvert(&actual));
+	EXPECT_EQ(actual, expected);
+}
+
+TEST(CConvert, TrimStaysWithinEachLineAndPreservesSurrogatesAndVariationSelectors)
+{
+	CNativeW data(L"   \r\n\t A\U00020000  \u2028   \t\u2029    B\U000E0100\t  ");
+	ASSERT_TRUE(CConvert_Trim(true, true).DoConvert(&data));
+	EXPECT_STREQ(L"\r\nA\U00020000  \u2028\u2029B\U000E0100\t  ", data.GetStringPtr());
+	ASSERT_TRUE(CConvert_Trim(false, true).DoConvert(&data));
+	EXPECT_STREQ(L"\r\nA\U00020000\u2028\u2029B\U000E0100", data.GetStringPtr());
+
+	data.SetString(L"  a\u2028  b\r\n              c");
+	ASSERT_TRUE(CConvert_Trim(true, false).DoConvert(&data));
+	EXPECT_STREQ(L"a\u2028  b\r\nc", data.GetStringPtr());
 }
 
 TEST(CConvert, Trim)
@@ -389,7 +424,7 @@ TEST_P(ConvTest, test)
 	const auto eFuncCode = std::get<0>(GetParam());
 	std::wstring_view source = std::get<1>(GetParam());
 	std::wstring_view expected = std::get<2>(GetParam());
-	SEncodingConfig sEncodingConfig;
+	SEncodingConfig sEncodingConfig{};
 	CCharWidthCache cCharWidthCache;
 	CNativeW cmemBuf(source.data(), source.length());
 	CConversionFacade(
@@ -463,6 +498,14 @@ TEST(to_achar, test103)
 	EXPECT_THAT(to_achar(L"", 0), IsNull());
 }
 
+TEST(to_string, ThreadAnsiConversionPreservesExplicitLengthAndEmbeddedNul)
+{
+	const std::wstring_view source(L"ABC\0xyz", 7);
+	const auto bytes = cxx::to_string(source, CP_ACP);
+	EXPECT_EQ(std::string("ABC\0xyz", 7), bytes);
+	EXPECT_EQ(source, cxx::to_wstring(bytes, CP_ACP));
+}
+
 TEST(to_string, test001)
 {
 	// 空文字列
@@ -482,13 +525,13 @@ TEST(to_string, test002)
 TEST(to_string, test003)
 {
 	// 日本語を含む文字列をUTF8に変換
-	EXPECT_THAT(cxx::to_string(L"ABCabc123あいう愛生", CP_UTF8), StrEq((LPCSTR)u8"ABCabc123あいう愛生"));
+	EXPECT_THAT(cxx::to_string(L"ABCabc123あいう愛生", CP_UTF8), StrEq(reinterpret_cast<const char*>(u8"ABCabc123あいう愛生")));
 }
 
 TEST(to_string, test004)
 {
 	// カラー絵文字「男性のシンボル」をUTF8に変換
-	EXPECT_THAT(cxx::to_string(L"\U0001F6B9", CP_UTF8), StrEq((LPCSTR)u8"\U0001F6B9"));
+	EXPECT_THAT(cxx::to_string(L"\U0001F6B9", CP_UTF8), StrEq(reinterpret_cast<const char*>(u8"\U0001F6B9")));
 }
 
 TEST(to_string, test101)
@@ -540,13 +583,13 @@ TEST(to_wstring, test002)
 TEST(to_wstring, test003)
 {
 	// 日本語を含む文字列をUTF8に変換
-	EXPECT_THAT(cxx::to_wstring((LPCSTR)u8"ABCabc123あいう愛生", CP_UTF8), StrEq(L"ABCabc123あいう愛生"));
+	EXPECT_THAT(cxx::to_wstring(reinterpret_cast<const char*>(u8"ABCabc123あいう愛生"), CP_UTF8), StrEq(L"ABCabc123あいう愛生"));
 }
 
 TEST(to_wstring, test004)
 {
 	// カラー絵文字「男性のシンボル」をUTF8に変換
-	EXPECT_THAT(cxx::to_wstring((LPCSTR)u8"\U0001F6B9", CP_UTF8), StrEq(L"\U0001F6B9"));
+	EXPECT_THAT(cxx::to_wstring(reinterpret_cast<const char*>(u8"\U0001F6B9"), CP_UTF8), StrEq(L"\U0001F6B9"));
 }
 
 TEST(to_wstring, test101)
@@ -568,3 +611,35 @@ TEST(to_wstring, test101)
 }
 
 } // namespace cxx
+
+TEST(CRecycledBuffer, InitiallyEmptySlotsRotateWithoutClearingLiveData)
+{
+	CRecycledBuffer buffers;
+	size_t count = 0;
+	auto* first = buffers.GetBuffer<BYTE>(&count);
+	ASSERT_EQ(CRecycledBuffer::GetMaxCount<BYTE>(), count);
+	ASSERT_EQ(1024U, count);
+	EXPECT_EQ(0, first[0]);
+	first[0] = 42;
+	for (int i = 1; i < 64; ++i) {
+		const auto* slot = buffers.GetBuffer<wchar_t>(&count);
+		EXPECT_EQ(CRecycledBuffer::GetMaxCount<wchar_t>(), count);
+		ASSERT_NE(static_cast<const void*>(first), static_cast<const void*>(slot));
+	}
+	EXPECT_EQ(42, first[0]);
+	EXPECT_EQ(first, buffers.GetBuffer<BYTE>(nullptr));
+}
+
+TEST(CRecycledBufferDynamic, OverflowDoesNotInvalidateLiveBlocks)
+{
+	CRecycledBufferDynamic buffers;
+	auto* first = buffers.GetBuffer<wchar_t>(1);
+	*first = L'あ';
+	for (int i = 1; i < 64; ++i) {
+		*buffers.GetBuffer<wchar_t>(1) = L'b';
+	}
+	const auto tooMany = (std::numeric_limits<size_t>::max)() / sizeof(wchar_t) + 1;
+	EXPECT_THROW(buffers.GetBuffer<wchar_t>(tooMany), std::bad_array_new_length);
+	EXPECT_EQ(L'あ', *first);
+	EXPECT_NE(nullptr, buffers.GetBuffer<wchar_t>(1));
+}

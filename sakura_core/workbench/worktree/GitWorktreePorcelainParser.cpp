@@ -26,11 +26,7 @@ namespace {
 GitWorktreeParseResult Failure(EGitWorktreeParseStatus status, std::size_t offset,
 	std::string diagnostic)
 {
-	GitWorktreeParseResult result;
-	result.status = status;
-	result.byteOffset = offset;
-	result.diagnostic = std::move(diagnostic);
-	return result;
+	return { status, offset, std::move(diagnostic) };
 }
 
 std::optional<std::wstring> StrictUtf8ToWide(std::string_view value)
@@ -167,30 +163,150 @@ bool IsValidLocalBranchRef(std::string_view branch)
 	return componentStart < tail.size() && tail[componentStart] != '.';
 }
 
-bool SameRecord(const GitWorktreeRecord& left, const GitWorktreeRecord& right) noexcept
-{
-	return left.head == right.head
-		&& left.branch == right.branch
-		&& left.detached == right.detached
-		&& left.bare == right.bare
-		&& left.locked == right.locked
-		&& left.prunable == right.prunable
-		&& left.lockReason == right.lockReason
-		&& left.pruneReason == right.pruneReason;
-}
+//! Only one record is mutable. No partially parsed field can reach a caller
+//! or the index of normalized identities.
+class PendingRecord final {
+public:
+	[[nodiscard]] bool Empty() const noexcept { return m_fields == 0; }
 
-struct PendingRecord final {
-	std::optional<std::string> path;
-	std::optional<std::string> head;
-	std::optional<std::string> branch;
-	bool detached = false;
-	bool bare = false;
-	bool locked = false;
-	bool prunable = false;
-	std::string lockReason;
-	std::string pruneReason;
-	std::size_t fields = 0;
-	std::size_t bytes = 0;
+	[[nodiscard]] std::optional<GitWorktreeParseResult> Append(std::string_view field,
+		std::size_t fieldOffset, const GitWorktreeParserLimits& limits)
+	{
+		const auto fieldBytes = field.size();
+		if (fieldBytes > limits.maximumFieldBytes) {
+			return Failure(EGitWorktreeParseStatus::FieldLimitExceeded, fieldOffset,
+				"porcelain field exceeds the budget");
+		}
+		if (++m_fields > limits.maximumFieldsPerRecord) {
+			return Failure(EGitWorktreeParseStatus::FieldCountLimitExceeded, fieldOffset,
+				"porcelain record has too many fields");
+		}
+		if (fieldBytes + 1 > limits.maximumRecordBytes - m_bytes) {
+			return Failure(EGitWorktreeParseStatus::RecordLimitExceeded, fieldOffset,
+				"porcelain record exceeds the byte budget");
+		}
+		m_bytes += fieldBytes + 1;
+		if (m_fields == 1 && !field.starts_with("worktree ")) {
+			return Failure(EGitWorktreeParseStatus::MalformedRecord, fieldOffset,
+				"worktree must be the first field in a record");
+		}
+
+		auto duplicate = [&](bool present, const char* name) -> std::optional<GitWorktreeParseResult> {
+			if (!present) return std::nullopt;
+			return Failure(EGitWorktreeParseStatus::DuplicateField, fieldOffset,
+				std::string("duplicate ") + name + " field");
+		};
+		if (field.starts_with("worktree ")) {
+			if (auto failure = duplicate(m_path.has_value(), "worktree")) return std::move(*failure);
+			m_path = std::string(field.substr(9));
+			if (m_path->empty() || !IsValidUtf8(*m_path)) {
+				return Failure(EGitWorktreeParseStatus::InvalidUtf8, fieldOffset,
+					"worktree path is empty or invalid UTF-8");
+			}
+		} else if (field.starts_with("HEAD ")) {
+			if (auto failure = duplicate(m_head.has_value(), "HEAD")) return std::move(*failure);
+			m_head = std::string(field.substr(5));
+			std::transform(m_head->begin(), m_head->end(), m_head->begin(),
+				[](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+		} else if (field.starts_with("branch ")) {
+			if (auto failure = duplicate(m_branch.has_value(), "branch")) return std::move(*failure);
+			m_branch = std::string(field.substr(7));
+			if (!IsValidLocalBranchRef(*m_branch)) {
+				return Failure(EGitWorktreeParseStatus::MalformedRecord, fieldOffset,
+					"branch is not a valid local branch ref");
+			}
+		} else if (field == "detached") {
+			if (auto failure = duplicate(m_detached, "detached")) return std::move(*failure);
+			m_detached = true;
+		} else if (field == "bare") {
+			if (auto failure = duplicate(m_bare, "bare")) return std::move(*failure);
+			m_bare = true;
+		} else if (field == "locked" || field.starts_with("locked ")) {
+			if (auto failure = duplicate(m_lockReason.has_value(), "locked")) return std::move(*failure);
+			m_lockReason = field.size() == 6 ? std::string{} : std::string(field.substr(7));
+			if (!IsValidUtf8(*m_lockReason)) {
+				return Failure(EGitWorktreeParseStatus::InvalidUtf8, fieldOffset, "lock reason is invalid UTF-8");
+			}
+		} else if (field == "prunable" || field.starts_with("prunable ")) {
+			if (auto failure = duplicate(m_pruneReason.has_value(), "prunable")) return std::move(*failure);
+			m_pruneReason = field.size() == 8 ? std::string{} : std::string(field.substr(9));
+			if (!IsValidUtf8(*m_pruneReason)) {
+				return Failure(EGitWorktreeParseStatus::InvalidUtf8, fieldOffset, "prune reason is invalid UTF-8");
+			}
+		} else {
+			return Failure(EGitWorktreeParseStatus::UnknownField, fieldOffset,
+				"porcelain record contains an unsupported field");
+		}
+		return std::nullopt;
+	}
+
+	[[nodiscard]] std::optional<GitWorktreeParseResult> Finish(std::size_t recordOffset,
+		const GitWorktreeParserLimits& limits, std::size_t& recordCount,
+		std::vector<GitWorktreeRecord>& records, std::unordered_map<std::wstring, std::size_t>& identities)
+	{
+		if (m_fields == 0) {
+			return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
+				"unexpected empty record");
+		}
+		if (!m_path) {
+			return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
+				"record has no worktree path");
+		}
+		if (++recordCount > limits.maximumRecords) {
+			return Failure(EGitWorktreeParseStatus::RecordLimitExceeded, recordOffset,
+				"porcelain record count exceeds the budget");
+		}
+		if (m_bare) {
+			if (m_head || m_branch || m_detached) {
+				return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
+					"bare record has checkout-only fields");
+			}
+		} else {
+			if (!m_head) {
+				return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
+					"record has no HEAD");
+			}
+			if (!IsValidHead(*m_head)) {
+				return Failure(EGitWorktreeParseStatus::InvalidHead, recordOffset,
+					"HEAD is not a supported object identity");
+			}
+			if (m_detached == m_branch.has_value()) {
+				return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
+					"record must name exactly one branch or detached state");
+			}
+		}
+
+		auto path = NormalizeWindowsWorktreePath(*m_path);
+		if (!path) {
+			return Failure(EGitWorktreeParseStatus::InvalidPath, recordOffset,
+				"worktree path is not an unambiguous absolute Windows path");
+		}
+		GitWorktreeRecord record(std::move(*path), std::move(m_head).value_or(std::string{}),
+			std::move(m_branch), std::move(m_lockReason), std::move(m_pruneReason));
+		const auto existing = identities.find(record.Identity());
+		if (existing != identities.end()) {
+			if (!record.SameMetadata(records[existing->second])) {
+				return Failure(EGitWorktreeParseStatus::AmbiguousIdentity, recordOffset,
+					"case-aliased worktree identity has conflicting metadata");
+			}
+		} else {
+			identities.emplace(record.Identity(), records.size());
+			records.push_back(std::move(record));
+		}
+		*this = PendingRecord{};
+		return std::nullopt;
+	}
+
+private:
+	std::optional<std::string> m_path;
+	std::optional<std::string> m_head;
+	std::optional<std::string> m_branch;
+	bool m_detached{};
+	bool m_bare{};
+	std::optional<std::string> m_lockReason;
+	std::optional<std::string> m_pruneReason;
+	std::size_t m_fields{};
+	std::size_t m_bytes{};
 };
 
 } // namespace
@@ -254,70 +370,6 @@ GitWorktreeParseResult ParseGitWorktreePorcelainZ(std::span<const std::uint8_t> 
 	std::size_t recordCount = 0;
 	bool sawSeparator = false;
 
-	auto finishRecord = [&](std::size_t recordOffset) -> std::optional<GitWorktreeParseResult> {
-		if (pending.fields == 0) {
-			return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
-				"unexpected empty record");
-		}
-		if (!pending.path) {
-			return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
-				"record has no worktree path");
-		}
-		if (++recordCount > limits.maximumRecords) {
-			return Failure(EGitWorktreeParseStatus::RecordLimitExceeded, recordOffset,
-				"porcelain record count exceeds the budget");
-		}
-		if (pending.bare) {
-			if (pending.head || pending.branch || pending.detached) {
-				return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
-					"bare record has checkout-only fields");
-			}
-		} else {
-			if (!pending.head) {
-				return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
-					"record has no HEAD");
-			}
-			if (!IsValidHead(*pending.head)) {
-				return Failure(EGitWorktreeParseStatus::InvalidHead, recordOffset,
-					"HEAD is not a supported object identity");
-			}
-			if (pending.detached == pending.branch.has_value()) {
-				return Failure(EGitWorktreeParseStatus::MalformedRecord, recordOffset,
-					"record must name exactly one branch or detached state");
-			}
-		}
-
-		auto path = NormalizeWindowsWorktreePath(*pending.path);
-		if (!path) {
-			return Failure(EGitWorktreeParseStatus::InvalidPath, recordOffset,
-				"worktree path is not an unambiguous absolute Windows path");
-		}
-		GitWorktreeRecord record;
-		record.path = std::move(path->first);
-		record.identity = std::move(path->second);
-		record.head = pending.head.value_or(std::string{});
-		record.branch = std::move(pending.branch);
-		record.detached = pending.detached;
-		record.bare = pending.bare;
-		record.locked = pending.locked;
-		record.prunable = pending.prunable;
-		record.lockReason = std::move(pending.lockReason);
-		record.pruneReason = std::move(pending.pruneReason);
-
-		const auto existing = identities.find(record.identity);
-		if (existing != identities.end()) {
-			if (!SameRecord(records[existing->second], record)) {
-				return Failure(EGitWorktreeParseStatus::AmbiguousIdentity, recordOffset,
-					"case-aliased worktree identity has conflicting metadata");
-			}
-		} else {
-			identities.emplace(record.identity, records.size());
-			records.push_back(std::move(record));
-		}
-		pending = PendingRecord{};
-		return std::nullopt;
-	};
-
 	while (offset < input.size()) {
 		const auto* begin = reinterpret_cast<const char*>(input.data() + offset);
 		const auto remaining = input.size() - offset;
@@ -330,89 +382,22 @@ GitWorktreeParseResult ParseGitWorktreePorcelainZ(std::span<const std::uint8_t> 
 		const std::size_t fieldOffset = offset;
 		offset += fieldBytes + 1;
 		if (fieldBytes == 0) {
-			auto failure = finishRecord(fieldOffset);
+			auto failure = pending.Finish(fieldOffset, limits, recordCount, records, identities);
 			if (failure) return std::move(*failure);
 			sawSeparator = true;
 			continue;
 		}
-		if (sawSeparator && pending.fields == 0) sawSeparator = false;
-		if (fieldBytes > limits.maximumFieldBytes) {
-			return Failure(EGitWorktreeParseStatus::FieldLimitExceeded, fieldOffset,
-				"porcelain field exceeds the budget");
-		}
-		if (++pending.fields > limits.maximumFieldsPerRecord) {
-			return Failure(EGitWorktreeParseStatus::FieldCountLimitExceeded, fieldOffset,
-				"porcelain record has too many fields");
-		}
-		if (fieldBytes + 1 > limits.maximumRecordBytes - pending.bytes) {
-			return Failure(EGitWorktreeParseStatus::RecordLimitExceeded, fieldOffset,
-				"porcelain record exceeds the byte budget");
-		}
-		pending.bytes += fieldBytes + 1;
-		const std::string_view field(begin, fieldBytes);
-		if (pending.fields == 1 && !field.starts_with("worktree ")) {
-			return Failure(EGitWorktreeParseStatus::MalformedRecord, fieldOffset,
-				"worktree must be the first field in a record");
-		}
-
-		auto duplicate = [&](bool present, const char* name) -> std::optional<GitWorktreeParseResult> {
-			if (!present) return std::nullopt;
-			return Failure(EGitWorktreeParseStatus::DuplicateField, fieldOffset,
-				std::string("duplicate ") + name + " field");
-		};
-		if (field.starts_with("worktree ")) {
-			if (auto failure = duplicate(pending.path.has_value(), "worktree")) return std::move(*failure);
-			pending.path = std::string(field.substr(9));
-			if (pending.path->empty() || !IsValidUtf8(*pending.path)) {
-				return Failure(EGitWorktreeParseStatus::InvalidUtf8, fieldOffset,
-					"worktree path is empty or invalid UTF-8");
-			}
-		} else if (field.starts_with("HEAD ")) {
-			if (auto failure = duplicate(pending.head.has_value(), "HEAD")) return std::move(*failure);
-			pending.head = std::string(field.substr(5));
-			std::transform(pending.head->begin(), pending.head->end(), pending.head->begin(),
-				[](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-		} else if (field.starts_with("branch ")) {
-			if (auto failure = duplicate(pending.branch.has_value(), "branch")) return std::move(*failure);
-			pending.branch = std::string(field.substr(7));
-			if (!IsValidLocalBranchRef(*pending.branch)) {
-				return Failure(EGitWorktreeParseStatus::MalformedRecord, fieldOffset,
-					"branch is not a valid local branch ref");
-			}
-		} else if (field == "detached") {
-			if (auto failure = duplicate(pending.detached, "detached")) return std::move(*failure);
-			pending.detached = true;
-		} else if (field == "bare") {
-			if (auto failure = duplicate(pending.bare, "bare")) return std::move(*failure);
-			pending.bare = true;
-		} else if (field == "locked" || field.starts_with("locked ")) {
-			if (auto failure = duplicate(pending.locked, "locked")) return std::move(*failure);
-			pending.locked = true;
-			pending.lockReason = field.size() == 6 ? std::string{} : std::string(field.substr(7));
-			if (!IsValidUtf8(pending.lockReason)) {
-				return Failure(EGitWorktreeParseStatus::InvalidUtf8, fieldOffset, "lock reason is invalid UTF-8");
-			}
-		} else if (field == "prunable" || field.starts_with("prunable ")) {
-			if (auto failure = duplicate(pending.prunable, "prunable")) return std::move(*failure);
-			pending.prunable = true;
-			pending.pruneReason = field.size() == 8 ? std::string{} : std::string(field.substr(9));
-			if (!IsValidUtf8(pending.pruneReason)) {
-				return Failure(EGitWorktreeParseStatus::InvalidUtf8, fieldOffset, "prune reason is invalid UTF-8");
-			}
-		} else {
-			return Failure(EGitWorktreeParseStatus::UnknownField, fieldOffset,
-				"porcelain record contains an unsupported field");
+		sawSeparator = false;
+		if (auto failure = pending.Append({ begin, fieldBytes }, fieldOffset, limits)) {
+			return std::move(*failure);
 		}
 	}
 
-	if (pending.fields != 0 || !sawSeparator) {
+	if (!pending.Empty() || !sawSeparator) {
 		return Failure(EGitWorktreeParseStatus::MalformedRecord, input.size(),
 			"porcelain record is missing its empty NUL terminator");
 	}
-	GitWorktreeParseResult result;
-	result.status = EGitWorktreeParseStatus::Succeeded;
-	result.records = std::move(records);
-	return result;
+	return GitWorktreeParseResult(std::move(records));
 }
 
 } // namespace workbench::worktree

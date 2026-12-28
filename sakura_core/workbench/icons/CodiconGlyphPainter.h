@@ -86,7 +86,9 @@ private:
 	COLORREF color
 ) noexcept
 {
-	if (dc == nullptr || font == nullptr || glyph == L'\0' || box.Width() <= 0 || box.Height() <= 0) {
+	// Use the native rectangle test before saving or changing any DC state.
+	RECT glyphRect{ box.left, box.top, box.right, box.bottom };
+	if (dc == nullptr || font == nullptr || glyph == L'\0' || ::IsRectEmpty(&glyphRect)) {
 		return false;
 	}
 	const int saved = ::SaveDC(dc);
@@ -98,7 +100,6 @@ private:
 	}
 	::SetBkMode(dc, TRANSPARENT);
 	::SetTextColor(dc, color);
-	RECT glyphRect{ box.left, box.top, box.right, box.bottom };
 	const wchar_t text[] = { glyph, L'\0' };
 	const int drawn = ::DrawTextW(dc, text, 1, &glyphRect,
 		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);

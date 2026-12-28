@@ -15,17 +15,21 @@ namespace workbench::win32 {
 
 //! HWND-free state for one of the currently materialized native workbench parts.
 struct BuiltinPartProjectionState {
-	bool visible = true;
-	std::optional<std::uint32_t> committedExtentDip;
-	[[nodiscard]] constexpr bool operator==(const BuiltinPartProjectionState&) const noexcept = default;
+	const bool visible = true;
+	const std::optional<std::uint32_t> committedExtentDip;
+
+private:
+	[[nodiscard]] friend constexpr bool operator==(const BuiltinPartProjectionState&, const BuiltinPartProjectionState&) noexcept = default;
 };
 
 //! The built-in physical surfaces supported by the current native shell.
 struct BuiltinPartProjection {
-	BuiltinPartProjectionState left;
-	BuiltinPartProjectionState bottom;
-	BuiltinPartProjectionState right;
-	[[nodiscard]] constexpr bool operator==(const BuiltinPartProjection&) const noexcept = default;
+	const BuiltinPartProjectionState left;
+	const BuiltinPartProjectionState bottom;
+	const BuiltinPartProjectionState right;
+
+private:
+	[[nodiscard]] friend constexpr bool operator==(const BuiltinPartProjection&, const BuiltinPartProjection&) noexcept = default;
 };
 
 //! Every projection attempt reaches exactly one terminal status.
@@ -40,8 +44,8 @@ enum class EBuiltinPartProjectionStatus : std::uint8_t {
 
 //! A failed result never exposes a partial native projection.
 struct BuiltinPartProjectionResult {
-	EBuiltinPartProjectionStatus status = EBuiltinPartProjectionStatus::UnsupportedSchema;
-	std::optional<BuiltinPartProjection> projection;
+	const EBuiltinPartProjectionStatus status = EBuiltinPartProjectionStatus::UnsupportedSchema;
+	const std::optional<BuiltinPartProjection> projection;
 
 	[[nodiscard]] constexpr bool Succeeded() const noexcept
 	{
@@ -68,12 +72,14 @@ enum class BuiltinActiveSurface : std::uint8_t {
 
 //! HWND-free active logical surfaces for the native shell.
 struct BuiltinActiveSurfaceProjection {
-	std::optional<BuiltinActiveSurface> sidebar;
-	std::optional<BuiltinActiveSurface> panel;
-	std::optional<BuiltinActiveSurface> auxiliaryBar;
+	const std::optional<BuiltinActiveSurface> sidebar;
+	const std::optional<BuiltinActiveSurface> panel;
+	const std::optional<BuiltinActiveSurface> auxiliaryBar;
 	//! Keyboard focus is independent from activation and is absent unless explicitly projected.
-	std::optional<BuiltinActiveSurface> focus;
-	[[nodiscard]] constexpr bool operator==(const BuiltinActiveSurfaceProjection&) const noexcept = default;
+	const std::optional<BuiltinActiveSurface> focus;
+
+private:
+	[[nodiscard]] friend constexpr bool operator==(const BuiltinActiveSurfaceProjection&, const BuiltinActiveSurfaceProjection&) noexcept = default;
 };
 
 //! Every native ViewContainer/View projection attempt reaches exactly one terminal status.
@@ -91,8 +97,8 @@ enum class EBuiltinActiveSurfaceProjectionStatus : std::uint8_t {
 
 //! A failed result never exposes a partial logical native-surface projection.
 struct BuiltinActiveSurfaceProjectionResult {
-	EBuiltinActiveSurfaceProjectionStatus status = EBuiltinActiveSurfaceProjectionStatus::UnsupportedSchema;
-	std::optional<BuiltinActiveSurfaceProjection> projection;
+	const EBuiltinActiveSurfaceProjectionStatus status = EBuiltinActiveSurfaceProjectionStatus::UnsupportedSchema;
+	const std::optional<BuiltinActiveSurfaceProjection> projection;
 
 	[[nodiscard]] constexpr bool Succeeded() const noexcept
 	{
@@ -107,9 +113,11 @@ struct BuiltinActiveSurfaceProjectionResult {
 //! committed snapshot.  This value is the boundary between those two model
 //! concerns and HWND-bearing controls.
 struct BuiltinWorkbenchProjection {
-	BuiltinPartProjection parts;
-	BuiltinActiveSurfaceProjection surfaces;
-	[[nodiscard]] constexpr bool operator==(const BuiltinWorkbenchProjection&) const noexcept = default;
+	const BuiltinPartProjection parts;
+	const BuiltinActiveSurfaceProjection surfaces;
+
+private:
+	[[nodiscard]] friend constexpr bool operator==(const BuiltinWorkbenchProjection&, const BuiltinWorkbenchProjection&) noexcept = default;
 };
 
 //! A failed composite projection never exposes a half-applicable native state.
@@ -120,8 +128,8 @@ enum class EBuiltinWorkbenchProjectionStatus : std::uint8_t {
 };
 
 struct BuiltinWorkbenchProjectionResult {
-	EBuiltinWorkbenchProjectionStatus status = EBuiltinWorkbenchProjectionStatus::PartProjectionFailed;
-	std::optional<BuiltinWorkbenchProjection> projection;
+	const EBuiltinWorkbenchProjectionStatus status = EBuiltinWorkbenchProjectionStatus::PartProjectionFailed;
+	const std::optional<BuiltinWorkbenchProjection> projection;
 
 	[[nodiscard]] constexpr bool Succeeded() const noexcept
 	{

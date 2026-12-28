@@ -98,14 +98,14 @@ bool CMacroFactory::Unregister( Creator f )
 	@pararm ext [in] 拡張子
 	@return Macroオブジェクト。適切なものが見つからなければNULL。
 */
-CMacroManagerBase* CMacroFactory::Create(const WCHAR* ext)
+std::unique_ptr<CMacroManagerBase> CMacroFactory::Create(const WCHAR* ext)
 {
 	std::wstring key = Ext2Key( ext );
 
 	//	Creatorを順に試す
 	for( auto c_it = m_mMacroCreators.begin();
 		c_it != m_mMacroCreators.end(); ++ c_it ){
-		CMacroManagerBase* pobj = (*c_it)(key.c_str());
+		auto pobj = (*c_it)(key.c_str());
 		if( pobj != nullptr ){
 			DEBUG_TRACE( L"CMacroFactory::Create/ Answered for (%s)\n", key.c_str() );
 			return pobj;

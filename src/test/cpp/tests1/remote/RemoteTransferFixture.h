@@ -29,10 +29,11 @@ inline RemoteSessionSnapshot BoundTransferProject()
 	snapshot.sessionId = L"workspace";
 	snapshot.options = { RemoteKind::Wsl, L"Ubuntu", L"/work" };
 	snapshot.canonicalPath = snapshot.options.workspace;
-	snapshot.hello = { { L"user", std::wstring(L"account") }, { L"uid", std::int64_t{ 1000 } },
-		{ L"machineId", std::wstring(64, L'a') } };
-	snapshot.folder = { { L"path", snapshot.canonicalPath }, { L"device", std::int64_t{ 1 } },
-		{ L"inode", std::int64_t{ 12 } } };
+	using Json = remote::RemoteObject::mapped_type;
+	snapshot.hello = { { L"user", Json(std::wstring(L"account")) }, { L"uid", Json(std::int64_t{ 1000 }) },
+		{ L"machineId", Json(std::wstring(64, L'a')) } };
+	snapshot.folder = { { L"path", Json(snapshot.canonicalPath) }, { L"device", Json(std::int64_t{ 1 }) },
+		{ L"inode", Json(std::int64_t{ 12 }) } };
 	return snapshot;
 }
 
@@ -67,16 +68,16 @@ public:
 		const auto lost = [] { return RemoteTransportResult{ L"disconnected", {}, {} }; };
 		auto parsed = platform::serialization::CJsoncDocument::ParseStrict(frame);
 		if (!parsed.Succeeded()) return lost();
-		const auto& request = std::get<RemoteObject>(parsed.value->Value());
+		const auto& request = std::get<RemoteObject>(parsed.Document()->Value());
 		const auto& method = std::get<std::wstring>(request.at(L"method").Value());
 		const auto& params = std::get<RemoteObject>(request.at(L"params").Value());
 		const auto sequence = std::get<std::int64_t>(request.at(L"id").Value());
 		if (sequence != ++m_id) return lost();
-		const auto success = [&](std::string result) {
+		const auto success = [&](const std::string& result) {
 			return RemoteTransportResult{ {}, {}, R"({"v":1,"id":)" + std::to_string(sequence)
 				+ R"(,"ok":true,"result":)" + result + "}\n" };
 		};
-		const auto failure = [&](std::string code) {
+		const auto failure = [&](const std::string& code) {
 			return RemoteTransportResult{ {}, {}, R"({"v":1,"id":)" + std::to_string(sequence)
 				+ R"(,"ok":false,"error":{"code":")" + code + R"(","message":"Rejected."}})" + "\n" };
 		};
@@ -114,7 +115,7 @@ public:
 			const auto manifest = Utf8(std::get<std::wstring>(params.at(L"manifest").Value()));
 			auto files = platform::serialization::CJsoncDocument::ParseStrict(manifest);
 			if (!files.Succeeded()) return lost();
-			for (const auto& file : std::get<Json::Array>(files.value->Value())) {
+			for (const auto& file : std::get<Json::Array>(files.Document()->Value())) {
 				const auto& info = std::get<RemoteObject>(file.Value());
 				m_names.push_back(Utf8(std::get<std::wstring>(info.at(L"name").Value())));
 			}

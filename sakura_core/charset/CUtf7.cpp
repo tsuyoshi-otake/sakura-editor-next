@@ -7,6 +7,7 @@
 // 2008.11.10 変換ロジックを書き直す
 
 #include "StdAfx.h"
+#include <memory>
 #include "CUtf7.h"
 
 #include <string_view>
@@ -39,7 +40,8 @@ int CUtf7::_Utf7SetDToUni_block( const char* pSrc, const int nSrcLen, wchar_t* p
 */
 int CUtf7::_Utf7SetBToUni_block( const char* pSrc, const int nSrcLen, wchar_t* pDst, bool* pbError )
 {
-	char* pbuf = new (std::nothrow) char[nSrcLen];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[nSrcLen] };
+	auto* const pbuf = buffer.get();
 	if (pbuf == nullptr) {
 		if( pbError ){
 			*pbError = true;
@@ -58,7 +60,6 @@ int CUtf7::_Utf7SetBToUni_block( const char* pSrc, const int nSrcLen, wchar_t* p
 			*pbError = true;
 		}
 	}
-	delete [] pbuf;
 	return ndecoded_len / sizeof(wchar_t);
 }
 
@@ -132,7 +133,8 @@ EConvertResult CUtf7::UTF7ToUnicode( const CMemory& cSrc, CNativeW* pDstMem )
 	const char* pData = reinterpret_cast<const char*>( cSrc.GetRawPtr() );
 
 	// 必要なバッファサイズを調べて確保
-	wchar_t* pDst = new (std::nothrow) wchar_t[nDataLen + 1];
+	std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nDataLen + 1] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -142,8 +144,6 @@ EConvertResult CUtf7::UTF7ToUnicode( const CMemory& cSrc, CNativeW* pDstMem )
 
 	// pDstMem を設定
 	pDstMem->_GetMemory()->SetRawDataHoldBuffer( pDst, nDstLen*sizeof(wchar_t) );
-
-	delete [] pDst;
 
 	if( bError == false ){
 		return RESULT_COMPLETE;
@@ -175,13 +175,14 @@ int CUtf7::_UniToUtf7SetB_block( const wchar_t* pSrc, const int nSrcLen, char* p
 		return 0;
 	}
 
-	wchar_t* psrc = new (std::nothrow) wchar_t[nSrcLen];
+	std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nSrcLen] };
+	auto* const psrc = buffer.get();
 	if( psrc == nullptr ){
 		return 0;
 	}
 
 	// // UTF-16 LE → UTF-16 BE
-	wcsncpy( &psrc[0], pSrc, nSrcLen );
+	wmemcpy(psrc, pSrc, nSrcLen);
 	CMemory::SwapHLByte( reinterpret_cast<char*>(psrc), nSrcLen*sizeof(wchar_t) );
 
 	// 書き込み
@@ -191,8 +192,6 @@ int CUtf7::_UniToUtf7SetB_block( const wchar_t* pSrc, const int nSrcLen, char* p
 	pw += _EncodeBase64( reinterpret_cast<char*>(psrc), nSrcLen*sizeof(wchar_t), pw );
 	pw[0] = '-';
 	++pw;
-
-	delete [] psrc;
 
 	return int(pw - pDst);
 }

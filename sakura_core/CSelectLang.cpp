@@ -19,8 +19,15 @@
 #include "platform/Windows11Platform.h"
 
 //! メッセージリソース用コンストラクタ
-CSelectLang::SSelLangInfo::SSelLangInfo(const std::filesystem::path& path)
+CSelectLang::SSelLangInfo::SSelLangInfo()
+	: m_LangId(MAKELANGID(LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN))
+	, m_LangName(cxx::load_string(STR_SELLANG_NAME))
+{
+}
+
+CSelectLang::SSelLangInfo::SSelLangInfo(const std::filesystem::path& path, WORD expectedLanguage)
 	: m_Path(path)
+	, m_LangId(expectedLanguage)
 {
 }
 
@@ -54,16 +61,16 @@ bool CSelectLang::SSelLangInfo::Load()
 		return false;
 	}
 
-	ResourceDllHolder loadedModule = ::LoadLibraryExW(resourceDllPath.c_str(), nullptr,
-		LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+	ResourceDllHolder loadedModule{ ::LoadLibraryExW(resourceDllPath.c_str(), nullptr,
+		LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
 	const HMODULE hModule = loadedModule.get();
 	if( !hModule ){
 		return false;
 	}
 
 	// 言語名を取得
-	m_LangName = cxx::load_string(STR_SELLANG_NAME, hModule);
-	if (m_LangName.empty()) {
+	std::wstring languageName{ cxx::load_string(STR_SELLANG_NAME, hModule) };
+	if (languageName.empty()) {
 		throw std::out_of_range("missing language name!");
 	}
 
@@ -77,6 +84,7 @@ bool CSelectLang::SSelLangInfo::Load()
 		throw std::out_of_range(std::format("unexpected language id: {}, expected: {}", langId, m_LangId));
 	}
 
+	m_LangName = std::move(languageName);
 	m_Module = std::move(loadedModule);
 
 	return true;
@@ -85,6 +93,15 @@ bool CSelectLang::SSelLangInfo::Load()
 void CSelectLang::SSelLangInfo::Unload() noexcept
 {
 	m_Module = nullptr;
+}
+
+void CSelectLang::ResetLanguageEnvironment() noexcept
+{
+	if (gm_Selected) {
+		gm_Selected = 0;
+		::SetThreadUILanguage(getDefaultLangId());
+	}
+	gm_Langs.clear();
 }
 
 /*!
@@ -98,7 +115,7 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 */
 /* static */ HMODULE CSelectLang::getLangRsrcInstance() noexcept
 {
-	return !gm_Langs.empty() && gm_Selected ? HMODULE(gm_Langs[gm_Selected]->m_Module) : ::GetModuleHandleW(nullptr);
+	return !gm_Langs.empty() && gm_Selected ? gm_Langs[gm_Selected].Module() : ::GetModuleHandleW(nullptr);
 }
 
 /*!
@@ -112,13 +129,13 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 */
 /* static */ LPCWSTR CSelectLang::getDefaultLangString() noexcept
 {
-	return !gm_Langs.empty() && gm_Selected ? gm_Langs[gm_Selected]->m_LangName.c_str() : LS(STR_SELLANG_NAME);
+	return !gm_Langs.empty() && gm_Selected ? gm_Langs[gm_Selected].GetLangName() : LS(STR_SELLANG_NAME);
 }
 
 // 言語IDを返す
 /* static */ WORD CSelectLang::getDefaultLangId() noexcept
 {
-	return !gm_Langs.empty() && gm_Selected ? gm_Langs[gm_Selected]->m_LangId : MAKELANGID(LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN);
+	return !gm_Langs.empty() && gm_Selected ? gm_Langs[gm_Selected].LanguageId() : MAKELANGID(LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN);
 }
 
 /*!
@@ -136,12 +153,10 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 /* static */ HMODULE CSelectLang::InitializeLanguageEnvironment()
 {
 	// 言語情報をクリアする
-	gm_Langs.clear();
+	ResetLanguageEnvironment();
 
 	// デフォルト情報を作成する
-	gm_Langs.emplace_back(std::make_unique<SSelLangInfo>());
-	gm_Langs.back()->m_LangId = MAKELANGID(LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN);
-	gm_Langs.back()->m_LangName = cxx::load_string(STR_SELLANG_NAME);
+	gm_Langs.emplace_back();
 
 	// 言語DLLの検索パターンを生成する
 	const auto searchPattern = GetExeFileName().replace_filename(L"sakura_lang_*.dll");
@@ -177,28 +192,22 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 			continue;
 		}
 
-		// バッファに登録する。
-		gm_Langs.emplace_back(std::make_unique<SSelLangInfo>(w32fd.cFileName));
-
-		// 言語IDを設定
-		gm_Langs.back()->m_LangId = LANGIDFROMLCID(lcid);
-
+		SSelLangInfo candidate(w32fd.cFileName, LANGIDFROMLCID(lcid));
 		try {
 			// リソースDLLを読み込む
-			if (!gm_Langs.back()->Load()) {
+			if (!candidate.Load()) {
 				// ロードできなかったらスキップ
-				gm_Langs.pop_back();
 				continue;
 			}
 		}
 		catch (const std::out_of_range&) {
 			// 必要なリソースを読めなかったらスキップ
-			gm_Langs.pop_back();
 			continue;
 		}
 
 		// ここでは読み込みチェックだけなので、アンロードしておく。
-		gm_Langs.back()->Unload();
+		candidate.Unload();
+		gm_Langs.emplace_back(std::move(candidate));
 	}
 	while (::FindNextFileW(hFindFile, &w32fd));
 
@@ -219,7 +228,7 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 	else if(const auto found = std::ranges::find_if(
 		gm_Langs,
 		[&dllName](const auto& langInfo) {
-			return langInfo->m_Path == dllName;
+			return langInfo.Matches(dllName);
 		}
 	); found != gm_Langs.end()) {
 		// 言語を選択する
@@ -245,8 +254,8 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 	}
 
 	// 新しい言語がリソースDLLの場合、リソースDLLを読み込む
-	if (nIndex) {
-		gm_Langs[nIndex]->Load();
+	if (nIndex && !gm_Langs[nIndex].Load()) {
+		return;
 	}
 
 	// 選択中の言語を更新
@@ -257,13 +266,13 @@ void CSelectLang::SSelLangInfo::Unload() noexcept
 
 	// 変更前言語がリソースDLLの場合、リソースDLLをアンロードする
 	if (oldSelected) {
-		gm_Langs[oldSelected]->Unload();
+		gm_Langs[oldSelected].Unload();
 	}
 }
 
 /* static */ std::wstring_view CSelectLang::LoadStringW(UINT id)
 {
-	const auto optModule = gm_Selected ? std::optional<HMODULE>(HMODULE(gm_Langs[gm_Selected]->m_Module)) : std::nullopt;
+	const auto optModule = gm_Selected ? std::optional<HMODULE>(gm_Langs[gm_Selected].Module()) : std::nullopt;
 	try {
 		return cxx::load_string(id, optModule);
 	}

@@ -21,6 +21,8 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
+#include <sakura/foundation/CallbackBoundary.h>
 #include "CNormalProcess.h"
 
 #include "_main/CProcessFactory.h"
@@ -28,6 +30,7 @@
 
 #include "CCommandLine.h"
 #include "CControlTray.h"
+#include "ProjectWindowLaunch.h"
 #include "window/CEditWnd.h" // 2002/2/3 aroka
 #include "agent/CGrepAgent.h"
 #include "doc/CEditDoc.h"
@@ -44,6 +47,9 @@
 #include "apiwrap/StdApi.h"
 #include "CSelectLang.h"
 #include "env/CShareData.h"
+#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include "cxx/WindowMessage.hpp"
 #include "config/system_constants.h"
 #include "_main/ControlPlatformWorkbenchLayoutMementoStore.h"
 #include "_main/ControlPlatformProjectCatalogStore.h"
@@ -72,14 +78,15 @@ namespace
 class CEditorReadyEventSignal final
 {
 public:
-	explicit CEditorReadyEventSignal(HANDLE event) noexcept
-		: m_event(event)
+	enum class Notify { OnAnyReturn, OnSuccess };
+	CEditorReadyEventSignal(HANDLE event, Notify notify) noexcept
+		: m_event(event), m_notify(notify)
 	{
 	}
 
 	~CEditorReadyEventSignal()
 	{
-		Signal();
+		if (m_notify == Notify::OnAnyReturn) Signal();
 	}
 
 	void Signal() noexcept
@@ -107,6 +114,7 @@ public:
 
 private:
 	HANDLE m_event;
+	const Notify m_notify;
 	bool m_signaled = false;
 };
 
@@ -154,11 +162,11 @@ std::optional<platform::uri::Uri> MakeAbsoluteFileUri(std::wstring_view input) n
 		if (error) return std::nullopt;
 		absolute = absolute.lexically_normal();
 		if (absolute.empty() || !absolute.is_absolute()) return std::nullopt;
-		for (const auto& component : absolute) {
-			if (component == L"." || component == L"..") return std::nullopt;
-		}
+		if (std::any_of(absolute.begin(), absolute.end(), [](const auto& component) {
+			return component == L"." || component == L"..";
+		})) return std::nullopt;
 		auto uri = platform::uri::Uri::FromWindowsPath(absolute.native());
-		return uri ? std::move(uri.value) : std::nullopt;
+		return std::move(uri).ToOptional();
 	}
 	catch (const std::exception&) {
 		return std::nullopt;
@@ -201,11 +209,12 @@ ResolveWorkingCopyPersistenceScope(std::string profileId,
 	const config::WorkspaceContextSnapshot& workspace) noexcept
 {
 	using namespace workbench::editor::persistence;
-	WorkingCopyPersistenceScope scope{ .profileId = std::move(profileId) };
-	if (workspace.kind != config::EWorkspaceKind::Empty) {
-		scope.workspaceId = EncodeWorkingCopyScopeId(workspace.workspaceIdentityKey);
-		if (!scope.workspaceId) return std::nullopt;
+	std::optional<std::string> workspaceId;
+	if (workspace.Kind() != config::EWorkspaceKind::Empty) {
+		workspaceId = EncodeWorkingCopyScopeId(workspace.IdentityKey());
+		if (!workspaceId) return std::nullopt;
 	}
+	WorkingCopyPersistenceScope scope(std::move(profileId), std::move(workspaceId));
 	return scope.IsValid() ? std::optional{ std::move(scope) } : std::nullopt;
 }
 
@@ -227,9 +236,9 @@ std::unique_ptr<workbench::editor::ISenpOwnerToolReads> CreateSenpToolReads(
 	if (userDataProfileId.empty()) return {};
 	try {
 		workbench::editor::SenpControlToolReadsOptions options;
-		options.SetAuthorityProfileId(identity.profileId);
-		options.SetAuthorityProfileHash(identity.profileHash);
-		options.SetMinimumGeneration(identity.minimumGeneration);
+		options.SetAuthorityProfileId(identity.ProfileId());
+		options.SetAuthorityProfileHash(identity.ProfileHash());
+		options.SetMinimumGeneration(identity.MinimumGeneration());
 		options.SetSenpProfileId(userDataProfileId);
 		// The seam refuses to connect without a factory rather than assuming a
 		// transport, so the one production route names the named pipe here.
@@ -239,7 +248,7 @@ std::unique_ptr<workbench::editor::ISenpOwnerToolReads> CreateSenpToolReads(
 		// The runtime keeps its discovery reader private, so the broker owns a
 		// second one over the same pair the runtime froze its identity from.
 		auto reader = std::make_unique<CControlPlatformEndpointDiscoveryReader>(
-			profileDirectory, identity.profileHash);
+			profileDirectory, identity.ProfileHash());
 		return std::make_unique<workbench::editor::CSenpControlToolReads>(
 			std::move(options), std::move(reader));
 	}
@@ -310,17 +319,34 @@ bool CNormalProcess::InitializeProcess()
 	using HandleHolder = cxx::ResourceHolder<&::CloseHandle>;
 	HandleHolder hEvent{ ::OpenEventW(STANDARD_RIGHTS_REQUIRED | EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, initEventName) };
 
-	// Every return path signals exactly once; the trace records success, failure,
-	// or the explicit absence of the launcher-owned event.
-	CEditorReadyEventSignal initEvent{ hEvent.get() };
+	// A legacy parent expects notification even on failure. A project-window
+	// parent waits on both the success event and the real process handle:
+	// early return must reach that parent as a child exit, never as readiness.
+	const auto* const startupCommand = CCommandLine::getInstance();
+	const bool requestedProject = startupCommand->IsProjectWindow();
+	using Notify = CEditorReadyEventSignal::Notify;
+	CEditorReadyEventSignal initEvent{ hEvent.get(), requestedProject ? Notify::OnSuccess : Notify::OnAnyReturn };
+	if (requestedProject && !hEvent.get()) return false;
 
 	/* 共有メモリを初期化する */
-	if (!CProcessFactory::IsExistControlProcess() && !CProcessFactory::StartControlProcess() || !CProcess::InitializeProcess()) {
+	if (!CProcessFactory::IsExistControlProcess() && (requestedProject || !CProcessFactory::StartControlProcess())) {
+		return false;
+	}
+	if (!CProcess::InitializeProcess()) {
 		return false;
 	}
 
+	// The process owns this mapping through shutdown. Read each setting at its
+	// point of use, including after synchronous callbacks and startup macros.
+	auto& owner = GetShareData();
+	auto* const mapping = owner.GetDllShareDataPtr();
+	if (!mapping) {
+		return false;
+	}
+	const auto shared = legacy::shareddata::OpenSharedDataCapabilities(*mapping);
 	if (initializeMutexAbandoned) {
-		const HWND trayWindow = GetDllShareData().m_sHandles.m_hwndTray;
+		const auto endpoints = shared.WindowEndpoints().Snapshot();
+		const auto trayWindow = cxx::WindowMessage::Sender(endpoints.TrayWindow());
 		DWORD_PTR recoveryResult = 0;
 		::SetLastError(ERROR_SUCCESS);
 		const LRESULT sendResult = trayWindow
@@ -349,13 +375,12 @@ bool CNormalProcess::InitializeProcess()
 	}
 
 	/* ダークモード設定を反映する */
-	ApplyDarkModeSetting(GetDllShareData().m_Common.m_sWindow.m_bDarkMode);
+	ApplyDarkModeSetting(mapping->CommonSettings().m_sWindow.m_bDarkMode);
 
 	/* 言語を選択する */
-	CSelectLang::ChangeLang( GetDllShareData().m_Common.m_sWindow.m_szLanguageDll );
+	CSelectLang::ChangeLang( mapping->CommonSettings().m_sWindow.m_szLanguageDll );
 
 	/* コマンドラインオプション */
-	bool			bViewMode = false;
 	bool			bDebugMode;
 	bool			bGrepMode;
 	bool			bGrepDlg;
@@ -364,27 +389,27 @@ bool CNormalProcess::InitializeProcess()
 	/* コマンドラインで受け取ったファイルが開かれている場合は */
 	/* その編集ウィンドウをアクティブにする */
 	CCommandLine::getInstance()->GetEditInfo(&fi); // 2002/2/8 aroka ここに移動
-	if( fi.m_szPath[0] != L'\0' ){
+	if( fi.Path()[0] != L'\0' ){
 		//	Oct. 27, 2000 genta
 		//	MRUからカーソル位置を復元する操作はCEditDoc::FileLoadで
 		//	行われるのでここでは必要なし．
 
-		HWND hwndOwner;
+		cxx::WindowMessage::Handle hwndOwner = nullptr;
 		/* 指定ファイルが開かれているか調べる */
 		// 2007.03.13 maru 文字コードが異なるときはワーニングを出すように
-		if( GetShareData().ActiveAlreadyOpenedWindow( fi.m_szPath, &hwndOwner, fi.m_nCharCode ) ){
+		if( owner.ActiveAlreadyOpenedWindow( fi.Path(), &hwndOwner, fi.Encoding() ) ){
 			//	From Here Oct. 19, 2001 genta
 			//	カーソル位置が引数に指定されていたら指定位置にジャンプ
-			if( fi.m_ptCursor.y >= 0 ){	//	行の指定があるか
-				CLogicPoint& pt = GetDllShareData().m_sWorkBuffer.m_LogicPoint;
-				if( fi.m_ptCursor.x < 0 ){
+			if( fi.Caret().y >= 0 ){	//	行の指定があるか
+				CLogicPoint& pt = mapping->Exchange().Caret();
+				if( fi.Caret().x < 0 ){
 					//	桁の指定が無い場合
 					::SendMessageAny( hwndOwner, MYWM_GETCARETPOS, 0, 0 );
 				}
 				else {
-					pt.x = fi.m_ptCursor.x;
+					pt.x = fi.Caret().x;
 				}
-				pt.y = fi.m_ptCursor.y;
+				pt.y = fi.Caret().y;
 				::SendMessageAny( hwndOwner, MYWM_SETCARETPOS, 0, 0 );
 			}
 			//	To Here Oct. 19, 2001 genta
@@ -393,7 +418,7 @@ bool CNormalProcess::InitializeProcess()
 			initializeMutex.Release();
 
 			// 複数ファイル読み込み
-			OpenFiles( hwndOwner );
+			OpenFiles(hwndOwner, mapping->CommonSettings().m_sFile.m_nDropFileNumMax);
 
 			return false;
 		}
@@ -419,17 +444,28 @@ bool CNormalProcess::InitializeProcess()
 		return false;
 	}
 	auto controlProfile = platform::profiles::ResolveProfileBootstrapSnapshot(
-		platformIdentity->profileId,
-		platformIdentity->minimumGeneration,
+		platformIdentity->ProfileId(),
+		platformIdentity->MinimumGeneration(),
 		profileDirectory->native());
 	if (!controlProfile.Resolved()) {
 		TopErrorMessage(nullptr,
 			L"ワークベンチの初期化に失敗しました。\n"
 			L"制御プロファイルのリソース情報が無効です (status=%d)。",
-			static_cast<int>(controlProfile.status));
+			static_cast<int>(controlProfile.Status()));
 		return false;
 	}
 
+	// A command-line switch asks to receive an already published launch.
+	// It carries no destination, profile selector or authorization.
+	std::optional<platform::controlipc::ProjectLaunchTarget> projectWindow;
+	if (requestedProject) {
+		using namespace platform::controlipc;
+		const auto received = m_editorControlPlatformRuntime->ExecuteProjectLaunch(
+			ProjectLaunchRequest(EProjectLaunchOperation::Take));
+		if (!received || received->Status() != EControlIpcTerminalStatus::Succeeded
+			|| !received->Target()) return false;
+		projectWindow = *received->Target();
+	}
 	std::optional<platform::uri::Uri> explicitFolderUri;
 	if (CCommandLine::getInstance()->IsSetWorkspaceFolder()) {
 		explicitFolderUri = MakeAbsoluteFileUri(
@@ -453,8 +489,8 @@ bool CNormalProcess::InitializeProcess()
 		}
 	}
 	std::optional<platform::uri::Uri> initialDocumentUri;
-	if (fi.m_szPath[0] != L'\0') {
-		initialDocumentUri = MakeAbsoluteFileUri(fi.m_szPath);
+	if (fi.Path()[0] != L'\0') {
+		initialDocumentUri = MakeAbsoluteFileUri(fi.Path());
 		if (!initialDocumentUri) {
 			TopErrorMessage(nullptr,
 				L"ワークベンチの初期化に失敗しました。\n"
@@ -473,76 +509,72 @@ bool CNormalProcess::InitializeProcess()
 	// Fetch one immutable, generation-pinned registry document through the
 	// editor runtime facade. The editor never opens the control-owned registry
 	// or its storage directly.
-	platform::controlipc::ControlProfileRpcRequest profileSnapshotRequest;
-	profileSnapshotRequest.operation = platform::controlipc::EControlProfileRpcOperation::Snapshot;
+	const platform::controlipc::ControlProfileRpcRequest profileSnapshotRequest{
+		platform::controlipc::EControlProfileRpcOperation::Snapshot };
 	const auto profileSnapshot = m_editorControlPlatformRuntime->ExecuteProfile(profileSnapshotRequest);
-	if (profileSnapshot.code != platform::controlipc::EEditorControlProfileExecuteCode::Succeeded
-		|| !profileSnapshot.response
-		|| profileSnapshot.response->terminalStatus != platform::controlipc::EControlIpcTerminalStatus::Succeeded
-		|| !profileSnapshot.response->result.Succeeded()
-		|| profileSnapshot.response->snapshotDocument.empty()) {
+	if (profileSnapshot.Code() != platform::controlipc::EEditorControlProfileExecuteCode::Succeeded
+		|| !profileSnapshot.Response()
+		|| profileSnapshot.Response()->TerminalStatus() != platform::controlipc::EControlIpcTerminalStatus::Succeeded
+		|| !profileSnapshot.Response()->Result().Succeeded()
+		|| profileSnapshot.Response()->SnapshotDocument().empty()) {
 		TopErrorMessage(nullptr,
 			L"ワークベンチの初期化に失敗しました。\n"
 			L"ユーザーデータプロファイルのスナップショットを取得できませんでした (status=%d)。",
-			static_cast<int>(profileSnapshot.code));
+			static_cast<int>(profileSnapshot.Code()));
 		return false;
 	}
 
-	platform::profiles::UserDataProfileBootstrapRequest userDataRequest {
-		.controlAuthority = { platformIdentity->profileId, platformIdentity->minimumGeneration },
-		.controlProfileRoot = profileDirectory->native(),
-		.resourceRootMode = platform::profiles::UserDataProfileResourceRootMode::ProfileIdNamespace,
+	// Prefer the explicit folder over the configuration URI. The compatibility
+	// token is stable across restarts and distinct from a process-local window
+	// instance until Control can supply independent durable empty-window keys.
+	const auto& workspaceSelector = explicitFolderUri ? explicitFolderUri : explicitWorkspaceConfigUri;
+	platform::profiles::UserDataProfileBootstrapRequest userDataRequest{
+		{ platformIdentity->ProfileId(), platformIdentity->MinimumGeneration() }, profileDirectory->native(),
+		{ projectWindow ? std::optional{ projectWindow->SelectedProfileId() } : std::nullopt,
+			workspaceSelector, (workspaceSelector || projectWindow) ? std::nullopt :
+			std::optional<std::wstring>{ L"empty-window:default-window" } },
 	};
-	if (explicitFolderUri) {
-		userDataRequest.selection.workspaceUri = *explicitFolderUri;
-	} else if (explicitWorkspaceConfigUri) {
-		userDataRequest.selection.workspaceUri = *explicitWorkspaceConfigUri;
-	} else {
-		// This fixed compatibility token is stable across process restarts and
-		// deliberately distinct from the process-local window instance identity.
-		// A future control-owned window identity store can replace it when
-		// multiple independently associated empty windows are supported.
-		userDataRequest.selection.emptyWindowId = L"empty-window:default-window";
-	}
 	auto userDataProfile = platform::profiles::ResolveUserDataProfileBootstrap(
-		userDataRequest, profileSnapshot.response->snapshotDocument);
+		userDataRequest, profileSnapshot.Response()->SnapshotDocument());
 	if (userDataProfile.Resolved()
-		&& userDataProfile.snapshot->SelectedProfile().kind == platform::profiles::UserDataProfileKind::Default) {
+		&& userDataProfile.Snapshot()->SelectedProfile().Kind() == platform::profiles::UserDataProfileKind::Default) {
 		// Preserve the existing default-profile resources until a durable,
 		// marker-backed namespace migration has completed. Named and transient
 		// profiles never use this compatibility bridge.
-		userDataRequest.resourceRootMode =
-			platform::profiles::UserDataProfileResourceRootMode::LegacyControlRootForDefault;
 		userDataProfile = platform::profiles::ResolveUserDataProfileBootstrap(
-			userDataRequest, profileSnapshot.response->snapshotDocument);
+			std::move(userDataRequest).ForLegacyDefault(), profileSnapshot.Response()->SnapshotDocument());
 	}
 	if (!userDataProfile.Resolved()) {
 		TopErrorMessage(nullptr,
 			L"ワークベンチの初期化に失敗しました。\n"
 			L"ユーザーデータプロファイルの選択またはリソース情報が無効です (status=%d)。",
-			static_cast<int>(userDataProfile.status));
+			static_cast<int>(userDataProfile.Status()));
 		return false;
 	}
 
-	workbench::WorkbenchBootstrapRequest bootstrapRequest {
-		.controlProfile = std::move(*controlProfile.snapshot),
-		.userDataProfile = std::move(*userDataProfile.snapshot),
-		.windowInstanceIdentity = L"editor-process:" + std::to_wstring(::GetCurrentProcessId()),
+	if (projectWindow && userDataProfile.Snapshot()->SelectedProfileId() != projectWindow->SelectedProfileId()) {
+		return false;
+	}
+
+	auto bootstrap = workbench::ResolveWorkbenchBootstrapContext({
+		std::move(controlProfile).TakeSnapshot(),
+		std::move(userDataProfile).TakeSnapshot(),
+		L"editor-process:" + std::to_wstring(::GetCurrentProcessId()),
+	}, {
 		.explicitFolderUri = std::move(explicitFolderUri),
 		.explicitWorkspaceConfigUri = std::move(explicitWorkspaceConfigUri),
 		.initialDocumentUri = std::move(initialDocumentUri),
 		.terminalLaunchDirectoryUri = std::move(terminalLaunchDirectoryUri),
-	};
-	auto bootstrap = workbench::ResolveWorkbenchBootstrapContext(std::move(bootstrapRequest));
+	});
 	if (!bootstrap.Resolved()) {
 		TopErrorMessage(nullptr,
 			L"ワークベンチの初期化に失敗しました。\n"
 			L"起動コンテキストが無効です (status=%d)。",
-			static_cast<int>(bootstrap.status));
+			static_cast<int>(bootstrap.Status()));
 		return false;
 	}
 	auto workingCopyScope = ResolveWorkingCopyPersistenceScope(
-		platformIdentity->profileId, bootstrap.context->Workspace());
+		platformIdentity->ProfileId(), bootstrap.Context()->Workspace());
 	if (!workingCopyScope) {
 		TopErrorMessage(nullptr,
 			L"ワークベンチの初期化に失敗しました。\n"
@@ -553,28 +585,30 @@ bool CNormalProcess::InitializeProcess()
 	// The terminal authority is process-owned and starts after the immutable
 	// profile/workspace identity is known, before plugins, Task, or HWND
 	// projections can observe it.
-	try {
+	const bool terminalComposed = platform::foundation::CallbackBoundary::Invoke([&] {
 		wchar_t modulePath[32768]{};
 		const DWORD moduleLength = ::GetModuleFileNameW(nullptr, modulePath,
 			static_cast<DWORD>(std::size(modulePath)));
 		if (moduleLength == 0 || moduleLength >= std::size(modulePath)) return false;
-		TerminalHarnessProcessRuntimeOptions terminalOptions;
-		terminalOptions.profileId = platformIdentity->profileId;
-		terminalOptions.profileGeneration = platformIdentity->minimumGeneration;
-		terminalOptions.defaultWorkingDirectory = std::filesystem::current_path();
-		terminalOptions.terminalToolsDirectory =
-			std::filesystem::path(modulePath).parent_path() / L"terminal-tools";
-		m_terminalHarnessRuntime =
-			std::make_unique<CTerminalHarnessProcessRuntime>(std::move(terminalOptions));
+		TerminalHarnessProcessRuntimeOptions terminalOptions{
+			std::string(platformIdentity->ProfileId()), platformIdentity->MinimumGeneration(), std::filesystem::current_path(),
+			std::filesystem::path(modulePath).parent_path() / L"terminal-tools" };
+		auto terminalRuntime = std::make_unique<CTerminalHarnessProcessRuntime>(std::move(terminalOptions));
 		std::wstring terminalDiagnostic;
-		if (!m_terminalHarnessRuntime->Start(terminalDiagnostic)) {
+		if (!terminalRuntime->Start(terminalDiagnostic)) {
 			::OutputDebugStringW(L"Terminal Harness unavailable: ");
 			::OutputDebugStringW(terminalDiagnostic.c_str());
 			::OutputDebugStringW(L"\n");
 		}
-	} catch (...) {
+		// A bridge refusal still provides the editor with its restricted
+		// terminal composition. Do not expose a half-constructed runtime.
+		m_terminalHarnessRuntime = std::move(terminalRuntime);
+		return true;
+	}, []() noexcept {
+		::OutputDebugStringW(L"Terminal Harness composition failed before editor startup.\n");
 		return false;
-	}
+	});
+	if (!terminalComposed) return false;
 	// プラグイン読み込み
 	MY_TRACETIME( cRunningTimer, L"Before Init Jack" );
 	/* ジャック初期化 */
@@ -589,58 +623,58 @@ bool CNormalProcess::InitializeProcess()
 	// エディタアプリケーションを作成。2007.10.23 kobake
 	// グループIDを取得
 	int nGroupId = CCommandLine::getInstance()->GetGroupId();
-	if( GetDllShareData().m_Common.m_sTabBar.m_bNewWindow && nGroupId == -1 ){
+	if( shared.Settings().OpenInNewWindow() && nGroupId == -1 ){
 		nGroupId = CAppNodeManager::getInstance()->GetFreeGroupId();
 	}
 	// CEditAppを作成
 	m_pcEditApp = CEditApp::getInstance();
 	workbench::WorkbenchRuntimeDependencies workbenchDependencies;
-	workbenchDependencies.layoutMementoStore =
+	auto layoutMementoStore =
 		std::make_unique<CControlPlatformWorkbenchLayoutMementoStore>(
-			*m_editorControlPlatformRuntime, platformIdentity->profileId);
-	workbenchDependencies.recentlyOpenedWorkspaceStore =
+			*m_editorControlPlatformRuntime, platformIdentity->ProfileId());
+	auto recentlyOpenedWorkspaceStore =
 		std::make_unique<CControlPlatformRecentlyOpenedWorkspaceStore>(
-			*m_editorControlPlatformRuntime, platformIdentity->profileId);
-	workbenchDependencies.projectCatalogStore =
+			*m_editorControlPlatformRuntime, platformIdentity->ProfileId());
+	auto projectCatalogStore =
 		std::make_unique<CControlPlatformProjectCatalogStore>(
-			*m_editorControlPlatformRuntime, platformIdentity->profileId);
-	workbenchDependencies.agentSessionViewStateStore =
+			*m_editorControlPlatformRuntime, platformIdentity->ProfileId(), kProjectCatalogStorageKey);
+	auto agentSessionViewStateStore =
 		std::make_unique<CControlPlatformProjectCatalogStore>(
-			*m_editorControlPlatformRuntime, platformIdentity->profileId,
+			*m_editorControlPlatformRuntime, platformIdentity->ProfileId(),
 			kAgentSessionViewStateStorageKey);
-	workbenchDependencies.agentSessionRestoreStore =
+	auto agentSessionRestoreStore =
 		std::make_unique<CControlPlatformProjectCatalogStore>(
-			*m_editorControlPlatformRuntime, platformIdentity->profileId,
+			*m_editorControlPlatformRuntime, platformIdentity->ProfileId(),
 			kAgentSessionRestoreStorageKey);
-	workbenchDependencies.statusbarVisibilityMementoStore =
+	auto statusbarVisibilityMementoStore =
 		std::make_unique<CControlPlatformStatusbarVisibilityMementoStore>(
-			*m_editorControlPlatformRuntime, platformIdentity->profileId);
-	workbenchDependencies.taskExecutionSessionFactory = m_terminalHarnessRuntime
+			*m_editorControlPlatformRuntime, platformIdentity->ProfileId());
+	auto taskExecutionSessionFactory = m_terminalHarnessRuntime
 		? workbench::tasks::CreateRuntimeTaskTerminalSessionFactory(
 			m_terminalHarnessRuntime->RuntimeService(), m_terminalHarnessRuntime->LaunchProfiles())
 		: nullptr;
-	const auto extensionProfileHome = bootstrap.context->UserDataProfile().Resources().ProfileHome().ToWindowsPath();
+	const auto extensionProfileHome = bootstrap.Context()->UserDataProfile().Resources().ProfileHome().ToWindowsPath();
 	if (!extensionProfileHome) {
 		TopErrorMessage(nullptr,
 			L"ワークベンチの初期化に失敗しました。\n"
 			L"拡張機能のユーザーデータ領域を確定できませんでした。");
 		return false;
 	}
-	workbenchDependencies.senpManagementService =
-		std::make_unique<senp::CWin32SenpManagementService>(*extensionProfileHome.value);
+	workbenchDependencies.BindWindowPersistence(std::move(layoutMementoStore), std::move(statusbarVisibilityMementoStore));
+	workbenchDependencies.BindProfileStores(std::move(recentlyOpenedWorkspaceStore), std::move(projectCatalogStore),
+		std::move(agentSessionViewStateStore), std::move(agentSessionRestoreStore));
+	workbenchDependencies.BindExecutionServices(std::move(taskExecutionSessionFactory),
+		std::make_unique<senp::CWin32SenpManagementService>(*extensionProfileHome.Value()));
 	// #421: VS Code keeps `logs/` beside the user data, not per profile, so the
 	// session folders live under the Control profile's home. Without a local
 	// path the Output and Problems stay in memory only; startup continues.
-	if (const auto logsHome = bootstrap.context->ControlProfile().Resources().ProfileHome().ToWindowsPath();
+	if (const auto logsHome = bootstrap.Context()->ControlProfile().Resources().ProfileHome().ToWindowsPath();
 		logsHome) {
-		workbenchDependencies.sessionLogs = workbench::WorkbenchRuntimeDependencies::SessionLogs{
-			.root = std::filesystem::path(*logsHome.value) / L"logs",
-			.files = workbench::logs::CreateWin32LogFileSystem(),
-			.processId = static_cast<std::uint32_t>(::GetCurrentProcessId()),
-		};
+		workbenchDependencies.ConfigureSessionLogs(std::filesystem::path(*logsHome.Value()) / L"logs",
+			workbench::logs::CreateWin32LogFileSystem(), static_cast<std::uint32_t>(::GetCurrentProcessId()));
 	}
 	auto workingCopyStore = std::make_unique<CControlPlatformWorkingCopyPersistenceStore>(
-		*m_editorControlPlatformRuntime, platformIdentity->profileId);
+		*m_editorControlPlatformRuntime, platformIdentity->ProfileId());
 	// Only this composition root holds the frozen control-platform authority
 	// the SENP broker authenticates with, so the window is handed the seam
 	// instead of reaching back into the process object for it.
@@ -650,7 +684,7 @@ bool CNormalProcess::InitializeProcess()
 			return CreateSenpToolReads(identity, directory, userDataProfileId);
 		};
 	if (!m_pcEditApp->Create(
-		GetProcessInstance(), nGroupId, std::move(*bootstrap.context), std::move(workbenchDependencies),
+		GetProcessInstance(), nGroupId, std::move(bootstrap).TakeContext(), std::move(workbenchDependencies),
 		std::move(workingCopyStore), std::move(*workingCopyScope),
 		std::move(senpToolReadsFactory))) {
 		TopErrorMessage(nullptr,
@@ -671,7 +705,7 @@ bool CNormalProcess::InitializeProcess()
 	bGrepDlg   = CCommandLine::getInstance()->IsGrepDlg();
 	const bool newUntitled = CCommandLine::getInstance()->IsNewUntitled();
 	const auto restoreResult = m_pcEditApp->RestoreWorkingCopies({
-		.explicitCommandLine = fi.m_szPath[0] != L'\0' || newUntitled,
+		.explicitCommandLine = fi.Path()[0] != L'\0' || newUntitled || projectWindow.has_value(),
 		.multipleFiles = CCommandLine::getInstance()->GetFileNum() > 0,
 		.debugOrGrep = bDebugMode || bGrepMode,
 	});
@@ -698,7 +732,7 @@ bool CNormalProcess::InitializeProcess()
 	MY_TRACETIME( cRunningTimer, L"CheckFile" );
 
 	// -1: SetDocumentTypeWhenCreate での強制指定なし
-	const CTypeConfig nType = (fi.m_szDocType[0] == '\0' ? CTypeConfig(-1) : CDocTypeManager().GetDocumentTypeOfExt(fi.m_szDocType));
+	const CTypeConfig nType = (fi.DocType()[0] == '\0' ? CTypeConfig(-1) : CDocTypeManager().GetDocumentTypeOfExt(fi.DocType()));
 
 	if( bDebugMode ){
 		/* デバッグモニタモードに設定 */
@@ -712,22 +746,23 @@ bool CNormalProcess::InitializeProcess()
 		// 2004.09.20 naoh アウトプット用タイプ別設定
 		// 文字コードを有効とする Uchi 2008/6/8
 		// 2010.06.16 Moca アウトプットは CCommnadLineで -TYPE=output 扱いとする
-		pEditWnd->SetDocumentTypeWhenCreate( fi.m_nCharCode, false, nType );
+		pEditWnd->SetDocumentTypeWhenCreate( fi.Encoding(), false, nType );
 		if (!pEditWnd->AdoptLegacyUntitledInput("debug")) return false;
 		pEditWnd->m_cDlgFuncList.Refresh();	// アウトラインを表示する
 	}
 	else if( bGrepMode ){
 		/* GREP */
 		// 2010.06.16 Moca Grepでもオプション指定を適用
-		pEditWnd->SetDocumentTypeWhenCreate( fi.m_nCharCode, false, nType );
+		pEditWnd->SetDocumentTypeWhenCreate( fi.Encoding(), false, nType );
 		pEditWnd->m_cDlgFuncList.Refresh();	// アウトラインを予め表示しておく
 		if( !::IsIconic( hEditWnd ) && pEditWnd->m_cDlgFuncList.GetHwnd() ){
 			RECT rc;
 			::GetClientRect( hEditWnd, &rc );
 			::SendMessageAny( hEditWnd, WM_SIZE, ::IsZoomed( hEditWnd )? SIZE_MAXIMIZED: SIZE_RESTORED, MAKELONG( rc.right - rc.left, rc.bottom - rc.top ) );
 		}
-		GrepInfo gi;
-		CCommandLine::getInstance()->GetGrepInfo(&gi); // 2002/2/8 aroka ここに移動
+		// Own the parsed options before releasing the startup mutex or entering
+		// a nested dialog loop.
+		const auto gi = CCommandLine::getInstance()->GetGrepInfoRef();
 		if (!pEditWnd->AdoptLegacyUntitledInput("grep")) return false;
 		// Grep can run for a long time. Present the initialized editor before it starts.
 		pEditWnd->CommitStartupDrawTransaction();
@@ -738,26 +773,27 @@ bool CNormalProcess::InitializeProcess()
 			//	こうしないとGrepが終わるまで新しいウィンドウを開けない
 			SetMainWindow( pEditWnd->GetHwnd() );
 			initializeMutex.Release();
+			const auto& replacement = gi.Replacement();
 			this->m_pcEditApp->GetGrepAgent()->DoGrep(
 				&pEditWnd->GetActiveView(),
-				gi.bGrepReplace,
-				&gi.cmGrepKey,
-				&gi.cmGrepRep,
-				&gi.cmGrepFile,
-				&gi.cmGrepFolder,
-				gi.bGrepCurFolder,
-				gi.bGrepSubFolder,
-				gi.bGrepStdout,
-				gi.bGrepHeader,
-				gi.sGrepSearchOption,
-				gi.nGrepCharSet,	//	2002/09/21 Moca
-				gi.nGrepOutputLineType,
-				gi.nGrepOutputStyle,
-				gi.bGrepOutputFileOnly,
-				gi.bGrepOutputBaseFolder,
-				gi.bGrepSeparateFolder,
-				gi.bGrepPaste,
-				gi.bGrepBackup
+				replacement.has_value(),
+				&gi.Key(),
+				replacement ? &*replacement : nullptr,
+				&gi.Files(),
+				&gi.Folder(),
+				gi.KeepCurrentFolder(),
+				gi.IncludeSubfolders(),
+				gi.UseStdout(),
+				gi.ShowHeader(),
+				gi.SearchOptions(),
+				gi.Encoding(),	//	2002/09/21 Moca
+				gi.OutputLineType(),
+				gi.OutputStyle(),
+				gi.FirstMatchOnly(),
+				gi.ShowBaseFolder(),
+				gi.SeparateFolders(),
+				gi.PasteFromClipboard(),
+				gi.Backup()
 			);
 			pEditWnd->m_cDlgFuncList.Refresh();	// アウトラインを再解析する
 		}
@@ -766,15 +802,15 @@ bool CNormalProcess::InitializeProcess()
 			pEditWnd->UpdateCaption();
 			
 			//-GREPDLGでダイアログを出す。　引数も反映（2002/03/24 YAZAKI）
-			if( gi.cmGrepKey.GetStringLength() < _MAX_PATH ){
-				CSearchKeywordManager().AddToSearchKeyArr( gi.cmGrepKey.GetStringPtr() );
+			if( gi.Key().GetStringLength() < _MAX_PATH ){
+				CSearchKeywordManager().AddToSearchKeyArr( gi.Key().GetStringPtr() );
 			}
-			if( gi.cmGrepFile.GetStringLength() < MAX_GREP_PATH ){
-				CSearchKeywordManager().AddToGrepFileArr( gi.cmGrepFile.GetStringPtr() );
+			if( gi.Files().GetStringLength() < MAX_GREP_PATH ){
+				CSearchKeywordManager().AddToGrepFileArr( gi.Files().GetStringPtr() );
 			}
-			CNativeW cmemGrepFolder = gi.cmGrepFolder;
-			if( gi.cmGrepFolder.GetStringLength() < MAX_GREP_PATH ){
-				CSearchKeywordManager().AddToGrepFolderArr( gi.cmGrepFolder.GetStringPtr() );
+			CNativeW cmemGrepFolder = gi.Folder();
+			if( gi.Folder().GetStringLength() < MAX_GREP_PATH ){
+				CSearchKeywordManager().AddToGrepFolderArr( gi.Folder().GetStringPtr() );
 				// 2013.05.21 指定なしの場合はカレントフォルダーにする
 				if( cmemGrepFolder.GetStringLength() == 0 ){
 					WCHAR szCurDir[_MAX_PATH];
@@ -782,11 +818,12 @@ bool CNormalProcess::InitializeProcess()
 					cmemGrepFolder.SetString( szCurDir );
 				}
 			}
-			GetDllShareData().m_Common.m_sSearch.m_bGrepSubFolder = gi.bGrepSubFolder;
-			GetDllShareData().m_Common.m_sSearch.m_sSearchOption = gi.sGrepSearchOption;
-			GetDllShareData().m_Common.m_sSearch.m_nGrepCharSet = gi.nGrepCharSet;
-			GetDllShareData().m_Common.m_sSearch.m_nGrepOutputLineType = gi.nGrepOutputLineType;
-			GetDllShareData().m_Common.m_sSearch.m_nGrepOutputStyle = gi.nGrepOutputStyle;
+			auto& search = mapping->EditCommonSettings().m_sSearch;
+			search.m_bGrepSubFolder = gi.IncludeSubfolders();
+			search.m_sSearchOption = gi.SearchOptions();
+			search.m_nGrepCharSet = gi.Encoding();
+			search.m_nGrepOutputLineType = gi.OutputLineType();
+			search.m_nGrepOutputStyle = gi.OutputStyle();
 			// 2003.06.23 Moca GREPダイアログ表示前にMutexを解放
 			//	こうしないとGrepが終わるまで新しいウィンドウを開けない
 			SetMainWindow( pEditWnd->GetHwnd() );
@@ -794,17 +831,13 @@ bool CNormalProcess::InitializeProcess()
 			
 			//	Oct. 9, 2003 genta コマンドラインからGERPダイアログを表示させた場合に
 			//	引数の設定がBOXに反映されない
-			pEditWnd->m_cDlgGrep.m_strText = gi.cmGrepKey.GetStringPtr();		/* 検索文字列 */
+			pEditWnd->m_cDlgGrep.m_strText = gi.Key().GetStringPtr();		/* 検索文字列 */
 			pEditWnd->m_cDlgGrep.m_bSetText = true;
-			int nSize = std::size(pEditWnd->m_cDlgGrep.m_szFile);
-			wcsncpy( pEditWnd->m_cDlgGrep.m_szFile, gi.cmGrepFile.GetStringPtr(), nSize );	/* 検索ファイル */
-			pEditWnd->m_cDlgGrep.m_szFile[nSize-1] = L'\0';
-			nSize = std::size(pEditWnd->m_cDlgGrep.m_szFolder);
-			wcsncpy( pEditWnd->m_cDlgGrep.m_szFolder, cmemGrepFolder.GetStringPtr(), nSize );	/* 検索フォルダー */
-			pEditWnd->m_cDlgGrep.m_szFolder[nSize-1] = L'\0';
+			pEditWnd->m_cDlgGrep.m_szFile.assign(gi.Files().GetStringPtr());
+			pEditWnd->m_cDlgGrep.m_szFolder.assign(cmemGrepFolder.GetStringPtr());
 
 			// Feb. 23, 2003 Moca Owner windowが正しく指定されていなかった
-			if (pEditWnd->m_cDlgGrep.DoModal(GetProcessInstance(), hEditWnd,  LPCWSTR(nullptr))) {
+			if (pEditWnd->m_cDlgGrep.DoModal(GetProcessInstance(), hEditWnd, static_cast<LPCWSTR>(nullptr))) {
 				pEditWnd->GetActiveView().GetCommander().HandleCommand(F_GREP, true, 0, 0, 0, 0);
 			}else{
 				// 自分はGrepでない
@@ -821,9 +854,9 @@ bool CNormalProcess::InitializeProcess()
 			CJackManager::getInstance()->InvokePlugins(PP_DOCUMENT_OPEN, &pEditWnd->GetActiveView());
 		}
 
-		if( !bGrepDlg && gi.bGrepStdout ){
+		if( !bGrepDlg && gi.UseStdout() ){
 			// 即時終了
-			PostMessageCmd( pEditWnd->GetHwnd(), MYWM_CLOSE, PM_CLOSE_GREPNOCONFIRM | PM_CLOSE_EXIT, (LPARAM)nullptr );
+			PostMessageCmd(pEditWnd->GetHwnd(), MYWM_CLOSE, PM_CLOSE_GREPNOCONFIRM | PM_CLOSE_EXIT, 0);
 		}
 
 		return true; // 2003.06.23 Moca
@@ -831,26 +864,26 @@ bool CNormalProcess::InitializeProcess()
 	else{
 		// 2004.05.13 Moca さらにif分の中から前に移動
 		// ファイル名が与えられなくてもReadOnly指定を有効にするため．
-		bViewMode = CCommandLine::getInstance()->IsViewMode(); // 2002/2/8 aroka ここに移動
-		if( fi.m_szPath[0] != L'\0' ){
+		const bool bViewMode = CCommandLine::getInstance()->IsViewMode(); // 2002/2/8 aroka ここに移動
+		if( fi.Path()[0] != L'\0' ){
 			//	Mar. 9, 2002 genta 文書タイプ指定
 			pEditWnd->OpenDocumentWhenStart(
 				SLoadInfo(
-					fi.m_szPath,
-					fi.m_nCharCode,
+					fi.Path(),
+					fi.Encoding(),
 					bViewMode,
 					nType
 				)
 			);
 			// 読み込み中断して「(無題)」になった時（他プロセスからのロックなど）もオプション指定を有効にする
-			// Note. fi.m_nCharCode で文字コードが明示指定されていても、読み込み中断しない場合は別の文字コードが選択されることがある。
+			// Note. fi.Encoding() で文字コードが明示指定されていても、読み込み中断しない場合は別の文字コードが選択されることがある。
 			//       以前は「(無題)」にならない場合でも無条件に SetDocumentTypeWhenCreate() を呼んでいたが、
 			//       「前回と異なる文字コード」の問い合わせで前回の文字コードが選択された場合におかしくなっていた。
 			if( !pEditWnd->GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
 				// 読み込み中断して「(無題)」になった
 				// ---> 無効になったオプション指定を有効にする
 				pEditWnd->SetDocumentTypeWhenCreate(
-					fi.m_nCharCode,
+					fi.Encoding(),
 					bViewMode,
 					nType
 				);
@@ -861,16 +894,16 @@ bool CNormalProcess::InitializeProcess()
 			//	Oct. 19, 2001 genta
 			//	未設定＝-1になるようにしたので，安全のため両者が指定されたときだけ
 			//	移動するようにする． || → &&
-			if( ( CLayoutInt(0) <= fi.m_nViewTopLine && CLayoutInt(0) <= fi.m_nViewLeftCol )
-				&& fi.m_nViewTopLine < pEditWnd->GetDocument()->m_cLayoutMgr.GetLineCount() ){
-				pEditWnd->GetActiveView().GetTextArea().SetViewTopLine( fi.m_nViewTopLine );
-				pEditWnd->GetActiveView().GetTextArea().SetViewLeftCol( fi.m_nViewLeftCol );
+			if( ( CLayoutInt(0) <= fi.ViewOrigin().y && CLayoutInt(0) <= fi.ViewOrigin().x )
+				&& fi.ViewOrigin().y < pEditWnd->GetDocument()->m_cLayoutMgr.GetLineCount() ){
+				pEditWnd->GetActiveView().GetTextArea().SetViewTopLine( fi.ViewOrigin().y );
+				pEditWnd->GetActiveView().GetTextArea().SetViewLeftCol( fi.ViewOrigin().x );
 			}
 
 			//	オプション指定がないときはカーソル位置設定を行わないようにする
 			//	Oct. 19, 2001 genta
 			//	0も位置としては有効な値なので判定に含めなくてはならない
-			if( 0 <= fi.m_ptCursor.x || 0 <= fi.m_ptCursor.y ){
+			if( 0 <= fi.Caret().x || 0 <= fi.Caret().y ){
 				/*
 				  カーソル位置変換
 				  物理位置(行頭からのバイト数、折り返し無し行位置)
@@ -879,23 +912,25 @@ bool CNormalProcess::InitializeProcess()
 				*/
 				CLayoutPoint ptPos;
 				pEditWnd->GetDocument()->m_cLayoutMgr.LogicToLayout(
-					fi.m_ptCursor,
+					fi.Caret(),
 					&ptPos
 				);
 
 				// From Here Mar. 28, 2003 MIK
 				// 改行の真ん中にカーソルが来ないように。
 				// 2008.08.20 ryoji 改行単位の行番号を渡すように修正
-				const CDocLine *pTmpDocLine = pEditWnd->GetDocument()->m_cDocLineMgr.GetLine( fi.m_ptCursor.GetY2() );
+				const CDocLine *pTmpDocLine = pEditWnd->GetDocument()->m_cDocLineMgr.GetLine( fi.Caret().GetY2() );
 				if( pTmpDocLine ){
-					if( pTmpDocLine->GetLengthWithoutEOL() < fi.m_ptCursor.x ) ptPos.x--;
+					if( pTmpDocLine->GetLengthWithoutEOL() < fi.Caret().x ) --ptPos.x;
 				}
 				// To Here Mar. 28, 2003 MIK
 
 				pEditWnd->GetActiveView().GetCaret().MoveCursor( ptPos, true );
-				pEditWnd->GetActiveView().GetCaret().m_nCaretPosX_Prev =
-					pEditWnd->GetActiveView().GetCaret().GetCaretLayoutPos().GetX2();
+				pEditWnd->GetActiveView().GetCaret().RememberCurrentColumn();
 			}
+		}
+		else if (projectWindow) {
+			if (!pEditWnd->ReceiveRemoteProjectWindow(projectWindow->IdentityJson())) return false;
 		}
 		else if (newUntitled) {
 			if (!pEditWnd->CreateUntitledEditorInput()) return false;
@@ -922,7 +957,7 @@ bool CNormalProcess::InitializeProcess()
 
 	// 2006.09.03 ryoji オープン後自動実行マクロを実行する
 	if( pEditWnd->HasActiveEditorInput() && !( bDebugMode || bGrepMode ) )
-		pEditWnd->GetDocument()->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
+		pEditWnd->GetDocument()->RunAutoMacro( shared.Macro().OnOpened() );
 
 	// 起動時マクロオプション
 	if (const auto pszMacro = CCommandLine::getInstance()->GetMacro();
@@ -933,7 +968,9 @@ bool CNormalProcess::InitializeProcess()
 			pszMacroType = nullptr;
 		}
 		CEditView& view = pEditWnd->GetActiveView();
-		view.GetCommander().HandleCommand( F_EXECEXTMACRO, true, (LPARAM)pszMacro, (LPARAM)pszMacroType, 0, 0 );
+		// The command runs synchronously and borrows the command-line strings.
+		view.GetCommander().HandleCommand(F_EXECEXTMACRO, true, cxx::WindowMessage::ToLong(pszMacro),
+			cxx::WindowMessage::ToLong(pszMacroType), 0, 0);
 	}
 
 	//プラグイン：DocumentOpenイベント実行
@@ -942,8 +979,9 @@ bool CNormalProcess::InitializeProcess()
 	}
 
 	// 複数ファイル読み込み
-	OpenFiles( pEditWnd->GetHwnd() );
+	OpenFiles(pEditWnd->GetHwnd(), mapping->CommonSettings().m_sFile.m_nDropFileNumMax);
 
+	if (projectWindow && !::IsWindow(pEditWnd->GetHwnd())) return false;
 	initEvent.Signal();
 	// The successor owns MRU promotion after crossing the same ready boundary
 	// observed by the predecessor.  This keeps the live window's process-local
@@ -968,6 +1006,37 @@ bool CNormalProcess::MainLoop()
 	return false;
 }
 
+bool CProjectWindowLaunch::Publish(const PROCESS_INFORMATION& child) noexcept
+{
+	using namespace platform::controlipc;
+	if (std::exchange(m_attempted, true) || !child.dwProcessId || !child.hProcess) return false;
+	FILETIME created{}, exited{}, kernel{}, user{};
+	if (!::GetProcessTimes(child.hProcess, &created, &exited, &kernel, &user)) return false;
+	const auto createdTicks = (std::uint64_t{ created.dwHighDateTime } << 32) | created.dwLowDateTime;
+	if (!createdTicks) return false;
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		const auto result = m_runtime.ExecuteProjectLaunch(
+			ProjectLaunchRequest(EProjectLaunchOperation::Publish, child.dwProcessId, createdTicks,
+				std::move(m_target)), &m_publication);
+		return result && result->Status() == EControlIpcTerminalStatus::Succeeded && !result->Target();
+	}, []() noexcept { return false; });
+}
+
+bool CNormalProcess::OpenRemoteProjectWindow(std::wstring profileId, std::string evidence)
+{
+	if (!m_editorControlPlatformRuntime || !GetMainWindow() || evidence.empty() || profileId.empty()) return false;
+	CProjectWindowLaunch project(*m_editorControlPlatformRuntime,
+		platform::controlipc::ProjectLaunchTarget(std::move(profileId), std::move(evidence)));
+	SLoadInfo empty;
+	empty.cFilePath = L"";
+	empty.eCharCode = CODE_NONE;
+	empty.bViewMode = false;
+	// The successor owns connection, readiness, and Recent updates. Success
+	// here only means the new editor completed its startup handshake.
+	return CControlTray::OpenNewEditorWithResult(GetProcessInstance(), GetMainWindow(), empty,
+		nullptr, true, nullptr, true, true, &project).Succeeded();
+}
+
 /*!
 	@brief エディタプロセスを終了する
 	
@@ -984,11 +1053,10 @@ void CNormalProcess::OnExitProcess()
 bool CNormalProcess::StartEditorControlPlatform()
 {
 	using namespace platform::controlipc;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([this] {
 		if (m_editorControlPlatformRuntime) {
 			const auto result = m_editorControlPlatformRuntime->Start();
-			return result.code == EEditorControlPlatformRuntimeResultCode::Ready ||
-				result.code == EEditorControlPlatformRuntimeResultCode::AlreadyReady;
+			return result.IsReady();
 		}
 
 		const auto profileDirectory = TryGetResolvedProfileDirectory();
@@ -999,52 +1067,47 @@ bool CNormalProcess::StartEditorControlPlatform()
 			return false;
 		}
 
-		EditorControlPlatformRuntimeOptions options;
-		options.profileDirectory = *profileDirectory;
-		options.allowDegradedUnavailable = false;
-		options.clientOptions.retryJitterSalt = ::GetCurrentProcessId();
+		EditorControlPlatformRuntimeOptions options{ *profileDirectory,
+			ControlPlatformConnectionPolicy{ ControlPlatformRetryPolicy{ ::GetCurrentProcessId() } } };
 		auto runtime = std::make_unique<CEditorControlPlatformRuntime>(std::move(options));
 		const auto result = runtime->Start();
-		if (result.code != EEditorControlPlatformRuntimeResultCode::Ready &&
-			result.code != EEditorControlPlatformRuntimeResultCode::AlreadyReady) {
-			const int clientOutcome = result.clientResult
-				? static_cast<int>(result.clientResult->outcome) : -1;
-			const int terminalStatus = result.clientResult
-				? static_cast<int>(result.clientResult->terminalStatus) : -1;
-			const int discoveryStatus = result.clientResult
-				? static_cast<int>(result.clientResult->discoveryDisposition) : -1;
-			const int transportStatus = result.clientResult
-				? static_cast<int>(result.clientResult->transportReason) : -1;
+		if (!result.IsReady()) {
+			const int clientOutcome = result.ClientResult()
+				? static_cast<int>(result.ClientResult()->Outcome()) : -1;
+			const int terminalStatus = result.ClientResult()
+				? static_cast<int>(result.ClientResult()->TerminalStatus()) : -1;
+			const int discoveryStatus = result.ClientResult()
+				? static_cast<int>(result.ClientResult()->DiscoveryDisposition()) : -1;
+			const int transportStatus = result.ClientResult()
+				? static_cast<int>(result.ClientResult()->TransportReason()) : -1;
 			TopErrorMessage(nullptr,
 				L"プラットフォームサービスへの接続に失敗しました。\n"
 				L"runtime=%d state=%d client=%d terminal=%d discovery=%d transport=%d",
-				static_cast<int>(result.code), static_cast<int>(result.state), clientOutcome,
+				static_cast<int>(result.Code()), static_cast<int>(result.State()), clientOutcome,
 				terminalStatus, discoveryStatus, transportStatus);
 			return false;
 		}
 
 		m_editorControlPlatformRuntime = std::move(runtime);
 		return true;
-	}
-	catch (...) {
+	}, [] {
 		TopErrorMessage(nullptr, L"プラットフォームサービスへの接続中に予期しないエラーが発生しました。");
 		return false;
-	}
+	});
 }
 
 void CNormalProcess::StopEditorControlPlatform() noexcept
 {
-	if (!m_editorControlPlatformRuntime) return;
-	try {
-		const auto result = m_editorControlPlatformRuntime->Stop();
-		if (result.state != platform::controlipc::EEditorControlPlatformRuntimeState::Stopped) {
+	auto runtime = std::move(m_editorControlPlatformRuntime);
+	if (!runtime) return;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		const auto result = runtime->Stop();
+		if (result.State() != platform::controlipc::EEditorControlPlatformRuntimeState::Stopped) {
 			::OutputDebugStringW(L"Editor control platform runtime did not reach Stopped during process shutdown.\n");
 		}
-	}
-	catch (...) {
+	})) {
 		::OutputDebugStringW(L"Editor control platform runtime shutdown raised an unexpected exception.\n");
 	}
-	m_editorControlPlatformRuntime.reset();
 }
 
 void CNormalProcess::StopTerminalHarnessRuntime() noexcept
@@ -1130,32 +1193,27 @@ HANDLE CNormalProcess::_GetInitializeMutex(bool& abandoned) const
 
 	@date 2015.03.14 novice 新規作成
 */
-void CNormalProcess::OpenFiles(HWND hwnd) const
+void CNormalProcess::OpenFiles(cxx::WindowMessage::Handle hEditWnd, int maxFiles) const
 {
-	EditInfo fi;
-	CCommandLine::getInstance()->GetEditInfo( &fi );
-	bool bViewMode = CCommandLine::getInstance()->IsViewMode();
-
-	if (auto fileNum = CCommandLine::getInstance()->GetFileNum();
-		0 < fileNum)
-	{
-		// ファイルドロップ数の上限に合わせる
-		if (const auto nDropFileNumMax = GetDllShareData().m_Common.m_sFile.m_nDropFileNumMax - 1;
-			nDropFileNumMax < fileNum) {
-			fileNum = nDropFileNumMax;
-		}
-
-		for (int i = 0; i < fileNum; ++i) {
-			// ファイル名差し替え
-			::wcscpy_s(fi.m_szPath, CCommandLine::getInstance()->GetFileName(i));
-
-			// 同期モードでファイルを開いていく
-			if (!CControlTray::OpenNewEditor2(GetProcessInstance(), hwnd, &fi, bViewMode, true)) {
-				break;
-			}
-		}
-
-		// 用済みなので削除
-		CCommandLine::getInstance()->ClearFile();
+	auto& commandLine = *CCommandLine::getInstance();
+	const int pending = commandLine.GetFileNum();
+	if (pending <= 0) {
+		return;
 	}
+
+	EditInfo fi;
+	commandLine.GetEditInfo(&fi);
+	const bool viewMode = commandLine.IsViewMode();
+
+	// 先頭のファイルは既に開いている。上限が 1 以下なら追加分を開かない。
+	const int additional = maxFiles > 1 ? maxFiles - 1 : 0;
+	for (int i = 0; i < pending && i < additional; ++i) {
+		if (!fi.TrySetPath(commandLine.GetFileName(i))) break;
+		if (!CControlTray::OpenNewEditor2(GetProcessInstance(), hEditWnd, &fi, viewMode, true)) {
+			break;
+		}
+	}
+
+	// 上限到達時も子プロセスの起動失敗時も、残りを次の要求に持ち越さない。
+	commandLine.ClearFile();
 }

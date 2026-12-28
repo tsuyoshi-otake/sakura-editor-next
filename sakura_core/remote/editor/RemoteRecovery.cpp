@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "cxx/FileHandle.hpp"
 #include "remote/editor/RemoteRecovery.h"
 #include "remote/editor/RemoteEditor.h"
 
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -29,17 +31,10 @@ constexpr std::size_t kMaxRecords = 64;
 constexpr std::size_t kQueueLimit = 3;
 constexpr DWORD kShutdownMilliseconds = 1500;
 
-struct Handle {
-	HANDLE value = INVALID_HANDLE_VALUE;
-	Handle() = default;
-	explicit Handle(HANDLE handle) : value(handle) {}
-	Handle(const Handle&) = delete;
-	Handle& operator=(const Handle&) = delete;
-	~Handle() { if (Valid()) ::CloseHandle(value); }
-	bool Valid() const noexcept { return value && value != INVALID_HANDLE_VALUE; }
-};
-
 struct ProtectedBuffer {
+	ProtectedBuffer() = default;
+	ProtectedBuffer(const ProtectedBuffer&) = delete;
+	ProtectedBuffer& operator=(const ProtectedBuffer&) = delete;
 	DATA_BLOB data{};
 	~ProtectedBuffer()
 	{
@@ -241,12 +236,12 @@ bool AtomicWrite(const Path& destination, const DATA_BLOB& source, bool replace)
 	const auto temporary = destination.parent_path() / (NewId() + L".tmp");
 	bool complete = false;
 	{
-		const Handle file(::CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+		const auto file = cxx::AdoptFileHandle(::CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
 			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr));
-		if (!file.Valid()) return false;
+		if (!file.get()) return false;
 		DWORD count = 0;
-		complete = ::WriteFile(file.value, source.pbData, source.cbData, &count, nullptr)
-			&& count == source.cbData && ::FlushFileBuffers(file.value);
+		complete = ::WriteFile(file.get(), source.pbData, source.cbData, &count, nullptr)
+			&& count == source.cbData && ::FlushFileBuffers(file.get());
 	}
 	if (complete && ::MoveFileExW(temporary.c_str(), destination.c_str(),
 		MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0))) return true;
@@ -256,31 +251,40 @@ bool AtomicWrite(const Path& destination, const DATA_BLOB& source, bool replace)
 
 bool ReadRecord(const Path& path, Bytes& bytes)
 {
-	const Handle file(::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+	const auto file = cxx::AdoptFileHandle(::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
 		OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
 	BY_HANDLE_FILE_INFORMATION info{};
-	if (!file.Valid() || !::GetFileInformationByHandle(file.value, &info)
+	if (!file.get() || !::GetFileInformationByHandle(file.get(), &info)
 		|| info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
 		|| info.nNumberOfLinks != 1 || info.nFileSizeHigh || !info.nFileSizeLow || info.nFileSizeLow > kRecordLimit) return false;
 	bytes.resize(info.nFileSizeLow);
 	DWORD count{};
-	return ::ReadFile(file.value, bytes.data(), info.nFileSizeLow, &count, nullptr) && count == info.nFileSizeLow;
+	return ::ReadFile(file.get(), bytes.data(), info.nFileSizeLow, &count, nullptr) && count == info.nFileSizeLow;
 }
 
 } // namespace
 
 struct RemoteRecoverySlot {
+private:
 	Path file;
-	Handle lock;
-	bool exists = false;
+	cxx::ResourceHolder<&::CloseHandle> lock{ nullptr };
+	bool exists{};
 
-	bool Acquire(const Path& directory, std::wstring name)
+public:
+	[[nodiscard]] const Path& File() const noexcept { return file; }
+	[[nodiscard]] bool Locked() const noexcept { return lock.get() != nullptr; }
+	[[nodiscard]] bool Exists() const noexcept { return exists; }
+	void RecordPublished() noexcept { exists = true; }
+	void RecordRemoved() noexcept { exists = false; }
+	void ReleaseReservation() noexcept { lock.reset(nullptr); }
+
+	bool Acquire(const Path& directory, const std::wstring& name)
 	{
 		file = directory / (name + L".bin");
 		const auto lease = directory / (name + L".lock");
-		lock.value = ::CreateFileW(lease.c_str(), GENERIC_READ | DELETE, 0, nullptr,
-			OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-		return lock.Valid();
+		lock = cxx::AdoptFileHandle(::CreateFileW(lease.c_str(), GENERIC_READ | DELETE, 0, nullptr,
+			OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+		return Locked();
 	}
 };
 
@@ -300,11 +304,10 @@ bool ReserveSlot(const Path& directory, RemoteRecoverySlot& lease)
 			if (::GetLastError() == ERROR_SHARING_VIOLATION) continue;
 			return false;
 		}
-		if (::GetFileAttributesW(lease.file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		if (::GetFileAttributesW(lease.File().c_str()) == INVALID_FILE_ATTRIBUTES) {
 			return ::GetLastError() == ERROR_FILE_NOT_FOUND;
 		}
-		::CloseHandle(lease.lock.value);
-		lease.lock.value = INVALID_HANDLE_VALUE;
+		lease.ReleaseReservation();
 	}
 	return false;
 }
@@ -313,18 +316,16 @@ bool FindDraft(const Path& directory, const Bytes& scope, RecoveryResult& result
 {
 	std::vector<WIN32_FIND_DATAW> candidates;
 	WIN32_FIND_DATAW entry{};
-	struct Search {
-		HANDLE handle;
-		~Search() { if (handle != INVALID_HANDLE_VALUE) ::FindClose(handle); }
-	} search{ ::FindFirstFileW((directory / L"*.bin").c_str(), &entry) };
-	if (search.handle == INVALID_HANDLE_VALUE) return ::GetLastError() == ERROR_FILE_NOT_FOUND;
+	const auto first = ::FindFirstFileW((directory / L"*.bin").c_str(), &entry);
+	if (first == INVALID_HANDLE_VALUE) return ::GetLastError() == ERROR_FILE_NOT_FOUND;
+	const cxx::ResourceHolder<&::FindClose> search(first);
 	do {
 		const std::wstring_view name(entry.cFileName);
 		if (name.size() != 36 || !name.ends_with(L".bin") ||
 			name.substr(0, 32).find_first_not_of(L"0123456789abcdef") != std::wstring_view::npos) continue;
 		if (candidates.size() >= kMaxRecords) return false;
 		candidates.push_back(entry);
-	} while (::FindNextFileW(search.handle, &entry));
+	} while (::FindNextFileW(search.get(), &entry));
 	if (::GetLastError() != ERROR_NO_MORE_FILES) return false;
 	std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
 		return ::CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) > 0;
@@ -337,8 +338,8 @@ bool FindDraft(const Path& directory, const Bytes& scope, RecoveryResult& result
 		}
 		Bytes bytes;
 		RemoteDraft draft;
-		if (!ReadRecord(lease->file, bytes) || !Unprotect(scope, bytes, draft)) return false;
-		lease->exists = true;
+		if (!ReadRecord(lease->File(), bytes) || !Unprotect(scope, bytes, draft)) return false;
+		lease->RecordPublished();
 		result.lease = std::move(lease);
 		result.draft = std::move(draft);
 		break;
@@ -348,7 +349,12 @@ bool FindDraft(const Path& directory, const Bytes& scope, RecoveryResult& result
 
 enum class Action { Write, Remove, Probe };
 
+struct Worker;
+
 struct Job {
+private:
+	friend class ::remote::RemoteRecovery;
+	friend struct Worker;
 	Action action = Action::Probe;
 	Path profile;
 	RemoteProjectIdentity project;
@@ -357,16 +363,44 @@ struct Job {
 	RecoveryResult result;
 	std::atomic_bool done{};
 
+public:
+	explicit Job(const Path& directory) : profile(directory)
+	{
+		// Prepare the complete failure result before admitting a worker. A
+		// failed filesystem or record operation needs no diagnostic allocation.
+		result.status = { 0, L"recovery_failed", L"Encrypted remote document recovery is unavailable." };
+	}
+
+private:
+	void Execute() noexcept
+	{
+		bool succeeded;
+		try {
+			succeeded = Run();
+		} catch (const std::exception&) {
+			// The parser, path operations and containers report standard
+			// exceptions. A malformed record must not end the queue's worker.
+			succeeded = false;
+		}
+		if (succeeded) {
+			result.status = { 1 };
+		} else {
+			result.lease.reset();
+			result.draft.reset();
+		}
+		done.store(true, std::memory_order_release);
+	}
+
 	bool Run()
 	{
 		const auto root = profile / L"RemoteRecovery";
 		if (!Directory(profile, false)) return false;
 		if (action == Action::Remove) {
-			if (!lease || !lease->exists) return true;
-			if (lease->file.parent_path().parent_path() != root || !Directory(root, false)
-				|| !lease->lock.Valid() || !Directory(lease->file.parent_path(), false)) return false;
-			if (!::DeleteFileW(lease->file.c_str()) && ::GetLastError() != ERROR_FILE_NOT_FOUND) return false;
-			lease->exists = false;
+			if (!lease || !lease->Exists()) return true;
+			if (lease->File().parent_path().parent_path() != root || !Directory(root, false)
+				|| !lease->Locked() || !Directory(lease->File().parent_path(), false)) return false;
+			if (!::DeleteFileW(lease->File().c_str()) && ::GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+			lease->RecordRemoved();
 			return true;
 		}
 		auto scope = Scope(profile, project);
@@ -376,11 +410,11 @@ struct Job {
 			return !write && (::GetLastError() == ERROR_FILE_NOT_FOUND || ::GetLastError() == ERROR_PATH_NOT_FOUND);
 		}
 		if (!write) return FindDraft(directory, scope, result);
-		if (!lease->lock.Valid() && !ReserveSlot(directory, *lease)) return false;
-		if (lease->file.parent_path() != directory) return false;
+		if (!lease->Locked() && !ReserveSlot(directory, *lease)) return false;
+		if (lease->File().parent_path() != directory) return false;
 		ProtectedBuffer encrypted;
-		if (!Protect(scope, draft, encrypted) || !AtomicWrite(lease->file, encrypted.data, lease->exists)) return false;
-		lease->exists = true;
+		if (!Protect(scope, draft, encrypted) || !AtomicWrite(lease->File(), encrypted.data, lease->Exists())) return false;
+		lease->RecordPublished();
 		return true;
 	}
 };
@@ -389,10 +423,34 @@ struct Job {
 // profile volume stalls during shutdown, Windows owns the remaining callback
 // and the previous published file survives an interrupted replacement.
 struct Worker {
+private:
 	std::mutex mutex;
 	std::deque<std::shared_ptr<Job>> work;
-	Handle idle{ ::CreateEventW(nullptr, TRUE, TRUE, nullptr) };
+	cxx::ResourceHolder<&::CloseHandle> idle{ ::CreateEventW(nullptr, TRUE, TRUE, nullptr) };
 	bool running{};
+
+public:
+	[[nodiscard]] bool Valid() const noexcept { return idle.get() != nullptr; }
+	void WaitUntilIdle() const noexcept { ::WaitForSingleObject(idle.get(), kShutdownMilliseconds); }
+
+	bool Enqueue(const std::shared_ptr<Job>& job, const std::shared_ptr<Worker>& owner)
+	{
+		const std::lock_guard guard(mutex);
+		// Finish all allocations before committing to a new callback. If an
+		// allocation throws, the UI still owns this job and its queue entry.
+		std::unique_ptr<std::shared_ptr<Worker>> hold;
+		if (!running) hold = std::make_unique<std::shared_ptr<Worker>>(owner);
+		work.push_back(job);
+		if (running) return true;
+		if (!::ResetEvent(idle.get()) || !::TrySubmitThreadpoolCallback(Run, hold.get(), nullptr)) {
+			work.pop_back();
+			::SetEvent(idle.get());
+			return false;
+		}
+		(void)hold.release();
+		running = true;
+		return true;
+	}
 
 	static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context) noexcept
 	{
@@ -404,16 +462,13 @@ struct Worker {
 				const std::lock_guard guard(worker.mutex);
 				if (worker.work.empty()) {
 					worker.running = false;
-					::SetEvent(worker.idle.value);
+					::SetEvent(worker.idle.get());
 					return;
 				}
 				job = std::move(worker.work.front());
 				worker.work.pop_front();
 			}
-			try {
-				if (job->Run()) job->result.status = { 1 };
-			} catch (...) { /* The failure result was prepared before dispatch. */ }
-			job->done.store(true, std::memory_order_release);
+			job->Execute();
 		}
 	}
 };
@@ -421,44 +476,49 @@ struct Worker {
 } // namespace
 
 struct RemoteRecovery::Impl {
+private:
+	friend class RemoteRecovery;
 	Path profile;
 	std::shared_ptr<Worker> worker = std::make_shared<Worker>();
 	struct Entry { std::shared_ptr<Job> job; Completion callback; };
 	std::deque<Entry> pending;
 
-	bool Submit(std::shared_ptr<Job> job, Completion callback)
+	template<class Prepare>
+	bool Submit(Completion callback, Prepare prepare)
 	{
 		if (pending.size() >= kQueueLimit) return false;
-		job->profile = profile;
-		job->result.status = { 0, L"recovery_failed", L"Encrypted remote document recovery is unavailable." };
-		auto owner = std::make_unique<std::shared_ptr<Worker>>(worker);
-		const std::lock_guard guard(worker->mutex);
-		pending.push_back({ job, std::move(callback) });
-		try { worker->work.push_back(job); }
-		catch (...) { pending.pop_back(); return false; }
-		if (worker->running) return true;
-		if (!::TrySubmitThreadpoolCallback(Worker::Run, owner.get(), nullptr)) {
-			worker->work.pop_back();
-			pending.pop_back();
+		const auto previousSize = pending.size();
+		try {
+			auto job = std::make_shared<Job>(profile);
+			prepare(*job);
+			pending.push_back({ job, {} });
+			if (worker->Enqueue(job, worker)) {
+				// Only a successful admission takes the UI callback. Its target
+				// may call back into the store from its destructor.
+				pending.back().callback = std::move(callback);
+				return true;
+			}
+		} catch (const std::exception&) {
+			// The worker never accepted this job. Remove any UI reservation
+			// before releasing a callback whose destructor might reenter Poll.
+			if (pending.size() > previousSize) pending.pop_back();
 			return false;
 		}
-		(void)owner.release();
-		worker->running = true;
-		::ResetEvent(worker->idle.value);
-		return true;
+		pending.pop_back();
+		return false;
 	}
 };
 
 RemoteRecovery::RemoteRecovery(Path profileDirectory) : m_impl(std::make_unique<Impl>())
 {
 	if (!profileDirectory.is_absolute() || profileDirectory.root_name().native().size() != 2
-		|| !m_impl->worker->idle.Valid()) throw std::invalid_argument("profile");
+		|| !m_impl->worker->Valid()) throw std::invalid_argument("profile");
 	m_impl->profile = Path(LR"(\\?\)" + profileDirectory.lexically_normal().native());
 }
 
 RemoteRecovery::~RemoteRecovery()
 {
-	::WaitForSingleObject(m_impl->worker->idle.value, kShutdownMilliseconds);
+	m_impl->worker->WaitUntilIdle();
 }
 
 bool RemoteRecovery::Busy() const noexcept { return !m_impl->pending.empty(); }
@@ -466,6 +526,8 @@ bool RemoteRecovery::Busy() const noexcept { return !m_impl->pending.empty(); }
 void RemoteRecovery::Poll()
 {
 	if (!Busy() || !m_impl->pending.front().job->done.load(std::memory_order_acquire)) return;
+	// Relinquish the queue entry first. The callback can poll again, submit
+	// another operation, throw, or dispose of its store.
 	auto entry = std::move(m_impl->pending.front());
 	m_impl->pending.pop_front();
 	if (entry.callback) entry.callback(std::move(entry.job->result));
@@ -474,29 +536,29 @@ void RemoteRecovery::Poll()
 bool RemoteRecovery::Write(const RemoteProjectIdentity& project, RecoveryLease& lease,
 	RemoteDraft draft, Completion completion)
 {
-	if (!lease) lease = std::make_shared<RemoteRecoverySlot>();
-	auto job = std::make_shared<Job>();
-	job->action = Action::Write;
-	job->project = project;
-	job->draft = std::move(draft);
-	job->lease = lease;
-	return m_impl->Submit(std::move(job), std::move(completion));
+	auto acceptedLease = lease;
+	if (!m_impl->Submit(std::move(completion), [&](Job& job) {
+		if (!acceptedLease) acceptedLease = std::make_shared<RemoteRecoverySlot>();
+		job.action = Action::Write;
+		job.project = project;
+		job.draft = std::move(draft);
+		job.lease = acceptedLease;
+	})) return false;
+	lease = std::move(acceptedLease);
+	return true;
 }
 
 bool RemoteRecovery::Remove(RecoveryLease lease, Completion completion)
 {
-	auto job = std::make_shared<Job>();
-	job->action = Action::Remove;
-	job->lease = std::move(lease);
-	return m_impl->Submit(std::move(job), std::move(completion));
+	return m_impl->Submit(std::move(completion), [&](Job& job) {
+		job.action = Action::Remove;
+		job.lease = std::move(lease);
+	});
 }
 
 bool RemoteRecovery::Probe(const RemoteProjectIdentity& project, Completion completion)
 {
-	auto job = std::make_shared<Job>();
-	job->action = Action::Probe;
-	job->project = project;
-	return m_impl->Submit(std::move(job), std::move(completion));
+	return m_impl->Submit(std::move(completion), [&](Job& job) { job.project = project; });
 }
 
 } // namespace remote

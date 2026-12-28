@@ -16,8 +16,10 @@ class SakuraTerminalInputAdapter;
 class TerminalParser final {
 public:
 	using ResponseSink = TerminalDispatch::ResponseSink;
-	explicit TerminalParser( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter = nullptr,
-		ResponseSink responseSink = {} );
+	//! A parser used without a protocol writer still tracks the adapter's modes.
+	explicit TerminalParser( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter = nullptr );
+	//! The adapter is borrowed. The parser owns the response callback.
+	TerminalParser( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter, ResponseSink responseSink );
 	~TerminalParser();
 	TerminalParser( const TerminalParser& ) = delete;
 	TerminalParser& operator=( const TerminalParser& ) = delete;

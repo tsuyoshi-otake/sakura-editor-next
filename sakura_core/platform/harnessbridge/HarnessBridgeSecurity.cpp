@@ -201,17 +201,18 @@ bool VerifyHarnessNamedPipeClientCurrentUser(const HANDLE pipe, std::wstring& di
 	if (!::ImpersonateNamedPipeClient(pipe)) { diagnostic = ErrorText(L"ImpersonateNamedPipeClient", ::GetLastError()); return false; }
 	bool valid = false;
 	HANDLE token = nullptr;
-	std::vector<std::uint8_t> expectedStorage;
-	PSID expected = nullptr;
-	std::wstring ignored;
 	if (::OpenThreadToken(::GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
 		DWORD size = 0;
 		::GetTokenInformation(token, TokenUser, nullptr, 0, &size);
 		std::vector<std::uint8_t> actualStorage(size);
-		if (size && ::GetTokenInformation(token, TokenUser, actualStorage.data(), size, &size)
-			&& GetCurrentUserSid(expectedStorage, expected, ignored)) {
-			const auto actual = reinterpret_cast<const TOKEN_USER*>(actualStorage.data())->User.Sid;
-			valid = actual && expected && ::EqualSid(actual, expected) != FALSE;
+		if (size && ::GetTokenInformation(token, TokenUser, actualStorage.data(), size, &size)) {
+			std::vector<std::uint8_t> expectedStorage;
+			PSID expected = nullptr;
+			std::wstring ignored;
+			if (GetCurrentUserSid(expectedStorage, expected, ignored)) {
+				const auto actual = reinterpret_cast<const TOKEN_USER*>(actualStorage.data())->User.Sid;
+				valid = actual && expected && ::EqualSid(actual, expected) != FALSE;
+			}
 		}
 	}
 	if (token) ::CloseHandle(token);

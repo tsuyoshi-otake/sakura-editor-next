@@ -52,6 +52,9 @@ public:
 
 	bool ReadProfileRes( const WCHAR*, const WCHAR*, std::vector<std::wstring>* = nullptr );				// 200/5/19 Uchi
 
+	// UTF-8 resource bytes have an explicit end. Collect lines, or parse them as INI.
+	void ReadProfileResourceBytes(std::string_view bytes, std::vector<std::wstring>* lines = nullptr);
+
 	bool ReadProfile(const std::optional<std::filesystem::path>& optProfilePath = std::nullopt) noexcept;
 	bool WriteProfile(const std::optional<std::filesystem::path>& optProfilePath = std::nullopt, const std::optional<std::wstring>& optComment = std::nullopt);
 
@@ -62,7 +65,7 @@ public:
 
 private:
 	void _ReadOneline(std::wstring_view line);
-	bool _WriteFile(const std::filesystem::path& path, std::span<const std::wstring> lines);
+	static bool _WriteFile(const std::filesystem::path& path, std::span<const std::wstring> lines);
 
 	// メンバ変数
 	std::filesystem::path		m_ProfilePath;			//!< 最後に読み書きしたファイル名

@@ -5,6 +5,10 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include <bit>
+#include "apiwrap/StdControl.h"
 #include "workbench/scm/CScmWorkbenchTool.h"
 
 #include "remote/development/RemoteDevelopment.h"
@@ -36,13 +40,15 @@
 #include "workbench/controls/ListBoxOverlayScrolling.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
 #include "workbench/rendering/LatestOnlyMailbox.h"
-#include "workbench/WorkerRetirementService.h"
+#include "workbench/RetiringWorker.h"
 
 #include <CommCtrl.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <iterator>
+#include <numeric>
 #include <ranges>
 #include <array>
 #include <atomic>
@@ -70,7 +76,7 @@ constexpr UINT_PTR kRefreshTimer = 0x5a2;
 
 //! Current VS Code stacks independent Repositories, Changes, and Graph Views
 //! inside the Source Control ViewContainer.  This native host draws matching
-//! section headers inside its single SCM HWND.
+//! section headers inside its single SCM window.
 constexpr int kScmViewHeaderHeightDip = viewcontainer::kViewPaneHeaderDip;
 //! One repository row, matching upstream's `ListDelegate.getHeight` for the
 //! `repository` template.
@@ -101,6 +107,7 @@ constexpr int kInputOuterMarginDip = 5;
 //! separator plus a `$(chevron-down)` box; this is that box at 100%.
 constexpr int kActionButtonDropdownDip = 22;
 //! The commit box's child-control id. The list predates it and keeps 1.
+constexpr int kListControlId = 1;
 constexpr int kInputControlId = 2;
 constexpr int kWelcomeDetailsControlId = 3;
 //! The empty-state welcome content is upstream's `viewsWelcome`, the same
@@ -150,8 +157,8 @@ double RelativeLuminance(theme::ThemeColor color)
 		}
 		return values;
 	}();
-	return 0.2126 * channelLuminance[color.red] + 0.7152 * channelLuminance[color.green]
-		+ 0.0722 * channelLuminance[color.blue];
+	return 0.2126 * channelLuminance[color.Red()] + 0.7152 * channelLuminance[color.Green()]
+		+ 0.0722 * channelLuminance[color.Blue()];
 }
 
 //! Keep the theme hue wherever it already has sufficient contrast. When the
@@ -163,8 +170,7 @@ theme::ThemeColor ReadableScmColor(theme::ThemeColor ink, theme::ThemeColor surf
 	const bool preferBlack = surfaceLuminance * surfaceLuminance >= 0.05 * 1.05;
 	const theme::ThemeColor target = preferBlack ? theme::ThemeColor{} : theme::ThemeColor{ 255, 255, 255 };
 	for (int alpha = 255; alpha > 0; alpha -= 32) {
-		ink.alpha = static_cast<std::uint8_t>(alpha);
-		const auto candidate = theme::CompositeThemeColor(ink, target);
+		const auto candidate = theme::CompositeThemeColor(ink.WithAlpha(static_cast<std::uint8_t>(alpha)), target);
 		const double luminance = RelativeLuminance(candidate) + 0.05;
 		if (std::max(luminance, surfaceLuminance) >= minimumRatio * std::min(luminance, surfaceLuminance)) {
 			return candidate;
@@ -175,10 +181,9 @@ theme::ThemeColor ReadableScmColor(theme::ThemeColor ink, theme::ThemeColor surf
 
 COLORREF ScmDescriptionColor(const theme::ThemePalette& palette, theme::ThemeColor surface, bool selected)
 {
-	auto ink = selected ? palette.listActiveSelectionForeground : palette.descriptionText;
-	if (selected || ink == palette.primaryText) {
-		ink.alpha = 0xB3;
-		ink = theme::CompositeThemeColor(ink, surface);
+	auto ink = selected ? palette.Color(theme::ColorRole::ListActiveSelectionForeground) : palette.Color(theme::ColorRole::DescriptionText);
+	if (selected || ink == palette.Color(theme::ColorRole::PrimaryText)) {
+		ink = theme::CompositeThemeColor(ink.WithAlpha(0xB3), surface);
 	}
 	return ReadableScmColor(ink, surface, 4.5).ToColorRef();
 }
@@ -325,9 +330,9 @@ enum class EProviderCountBadgePolicy { Hidden, Auto, Visible };
 constexpr EProviderCountBadgePolicy kProviderCountBadgePolicy = EProviderCountBadgePolicy::Hidden;
 
 //! Upstream's two CSS rules, evaluated against a resolved count.
-[[nodiscard]] constexpr bool ShowsProviderCountBadge(std::int64_t count) noexcept
+[[nodiscard]] constexpr bool ShowsProviderCountBadge(EProviderCountBadgePolicy policy, std::int64_t count) noexcept
 {
-	switch (kProviderCountBadgePolicy) {
+	switch (policy) {
 	case EProviderCountBadgePolicy::Hidden: return false;
 	case EProviderCountBadgePolicy::Auto: return count != 0;
 	case EProviderCountBadgePolicy::Visible: return true;
@@ -379,24 +384,7 @@ void DrawScmIcon(HDC dc, std::wstring_view name, const RECT& rect, COLORREF colo
 {
 	if (dc == nullptr || rect.right <= rect.left || rect.bottom <= rect.top) return;
 	const auto icon = icons::ResolveThemeIcon(name, icons::CCodiconFont::Instance().FaceName());
-	if (icon.font && !icon.fontIcon.glyph.empty()) {
-		const HFONT glyphFont = icons::CreateLabelRunGlyphFont(icon.fontIcon.faceName,
-			std::max(1, static_cast<int>(rect.bottom - rect.top)));
-		if (glyphFont != nullptr) {
-			const HGDIOBJ previous = ::SelectObject(dc, glyphFont);
-			const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
-			const COLORREF previousTextColor = ::SetTextColor(dc, color);
-			RECT glyph = rect;
-			::DrawTextW(dc, icon.fontIcon.glyph.c_str(), static_cast<int>(icon.fontIcon.glyph.size()),
-				&glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-			::SetTextColor(dc, previousTextColor);
-			::SetBkMode(dc, previousBackgroundMode);
-			::SelectObject(dc, previous);
-			::DeleteObject(glyphFont);
-		}
-	} else {
-		icons::codicons::Draw(dc, icons::IconRect{ rect.left, rect.top, rect.right, rect.bottom }, icon.builtin, color);
-	}
+	icons::PaintStandaloneIcon(dc, rect, color, icon, std::max(1, static_cast<int>(rect.bottom - rect.top)));
 }
 
 /*!
@@ -439,7 +427,8 @@ enum class EBandSegment : std::uint8_t {
 };
 
 //! One hoverable region of the repository row.
-struct BandSegment final {
+class BandSegment final {
+	friend class ::workbench::scm::CScmWorkbenchTool;
 	EBandSegment kind{ EBandSegment::Name };
 	RECT rect{};
 	int horizontalPadding{};
@@ -456,16 +445,21 @@ struct BandSegment final {
 //! retain their owner-drawn hit regions; the guide action is backed by a real
 //! keyboard-focusable BUTTON at the same rectangle.
 struct WelcomeSegment final {
-	RECT rect{};
-	std::wstring label;
-	std::string command;
-	std::string argumentsJson;
-	EGitScmWelcomeActionKind kind{ EGitScmWelcomeActionKind::Command };
+	const RECT rect;
+	const std::wstring label;
+	const std::string command;
+	const std::string argumentsJson;
+	const EGitScmWelcomeActionKind kind;
+
+	WelcomeSegment(const RECT& bounds, const GitScmWelcomeAction& action)
+		: rect(bounds), label(action.label), command(action.command),
+		  argumentsJson(action.argumentsJson), kind(action.kind) {}
 };
 
 //! What the repository row renders, copied out of the published provider so the
 //! row, like the list, can only ever show state the service already holds.
-struct BandModel final {
+class BandModel final {
+	friend class ::workbench::scm::CScmWorkbenchTool;
 	bool visible{};
 	//! `RepositoryRenderer`'s label, which is `provider.name`.
 	std::wstring name;
@@ -495,7 +489,8 @@ private:
 //! the repository row is, so the box can never show state the service does not
 //! hold. `accept` is upstream's `SourceControl.acceptInputCommand`, which the
 //! Git extension sets to `git.commit`.
-struct InputModel final {
+class InputModel final {
+	friend class ::workbench::scm::CScmWorkbenchTool;
 	bool visible{};
 	bool enabled{ true };
 	std::wstring placeholder;
@@ -508,7 +503,7 @@ struct InputModel final {
 using LinuxAction = remote::RemoteGitAction;
 
 struct RemoteCommand {
-	std::string_view id;
+	const std::string_view id;
 	LinuxAction action{};
 	bool reverse{};
 };
@@ -545,7 +540,8 @@ bool NeedsResource(LinuxAction action)
 
 //! A fresh object per connection identity, even if a new service starts at
 //! the same numeric epoch. Nested dialogs and late callbacks hold this fence.
-struct RemoteGitView {
+class RemoteGitView {
+	friend class ::workbench::scm::CScmWorkbenchTool;
 	remote::RemoteSessionSnapshot connection;
 	RemoteGitViewActions actions;
 	std::shared_ptr<remote::RemoteGitRequest> pending;
@@ -583,9 +579,13 @@ bool DisplaysGitOutput(LinuxAction action)
 // Git's hunk headings always start in column zero. A line in the hunk body
 // starts with a context, add, remove or no-newline marker. Keep every byte of
 // the selected header and body, including a missing final line terminator.
-struct RemoteHunks {
-	std::wstring_view patch;
+class RemoteHunks {
+	const std::wstring_view patch;
 	std::vector<std::size_t> starts;
+
+public:
+	[[nodiscard]] std::size_t Count() const noexcept { return starts.size(); }
+	[[nodiscard]] std::wstring_view Header() const noexcept { return patch.substr(0, starts.front()); }
 
 	explicit RemoteHunks(std::wstring_view value) : patch(value)
 	{
@@ -622,52 +622,129 @@ std::optional<int> RemoteNumber(std::wstring_view value, int maximum)
 	return index;
 }
 
-struct WorkerResult {
-	std::uint64_t generation{};
-	//! Valid only when `execution` is `Succeeded`; failed status reads leave this
-	//! default-constructed so the last published repository snapshot can remain.
-	GitScmState state;
-	//! Why the refresh ended. An empty change list means "clean" only when this
-	//! says the command actually succeeded; otherwise it means "unknown".
-	EGitExecutionStatus execution{ EGitExecutionStatus::InvalidRequest };
-	//! git's own failure text, kept so a later surface can show a reason instead
-	//! of an empty list. UTF-8, already bounded by the runner.
-	std::string failureReason;
-	//! The Graph's own page of history.  `historyRead` separates "this repository
-	//! has no commits" from "the history could not be read", exactly as `execution`
-	//! separates a clean worktree from an unknown one.
-	std::vector<GitHistoryItem> history;
-	bool historyRead{};
-};
-struct Gate {
-	std::mutex mutex;
-	HWND window{};
-	bool alive{};
-	//! Depth-one result mailbox. A slow UI never makes periodic refresh results
-	//! accumulate: the worker replaces an unpublished result with the newest one.
-	workbench::rendering::LatestOnlyMailbox<std::unique_ptr<WorkerResult>> results;
-	//! Exactly one payload-free wakeup may be queued for `results`. The HWND owns
-	//! the take; no pointer crosses the Win32 message boundary.
-};
-struct SharedState {
-	std::mutex mutex;
-	std::wstring root;
-	bool remoteSelected{};
-	//! Guarded by `mutex` together with `root`, so a worker cannot observe a new
-	//! root paired with the previous generation (or the inverse).
-	std::uint64_t generation{ 1 };
-	//! Guarded by `mutex` so the worker snapshots it together with root and
-	//! generation; a null `service` inside is the explicit "log nothing" state.
-	GitOutputSink outputSink;
-	std::shared_ptr<Gate> gate = std::make_shared<Gate>();
-	HANDLE stop = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	HANDLE wake = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+//! The worker holds this object independently of the pane. The event pair
+//! and one pending refresh survive until retirement actually joins the thread.
+//! The UI and worker use one fence for root, remote selection and publication.
+class SharedState final {
+	using Outcome = std::unique_ptr<GitStatusRefreshOutcome>;
+	using Pending = std::pair<std::uint64_t, Outcome>;
+	using Output = std::shared_ptr<const GitOutputSink>;
 
-	~SharedState()
+public:
+	[[nodiscard]] bool Ready() const noexcept { return m_stop && m_wake; }
+	void Attach(cxx::WindowMessage::Handle target)
 	{
-		if (stop != nullptr) ::CloseHandle(stop);
-		if (wake != nullptr) ::CloseHandle(wake);
+		std::lock_guard lock(m_mutex);
+		m_window = target;
+		m_results.Open();
 	}
+
+	void Stop()
+	{
+		{
+			std::lock_guard lock(m_mutex);
+			m_window = nullptr;
+			m_results.Close();
+		}
+		if (m_stop) ::SetEvent(m_stop.get());
+		Wake();
+	}
+
+	void SetRepository(std::wstring root, bool remote)
+	{
+		std::lock_guard lock(m_mutex);
+		m_remoteSelected = remote;
+		m_root = std::move(root);
+		++m_generation;
+	}
+
+	void SetOutput(Output sink)
+	{
+		// A sink can own a callback. Release its captures outside the lock.
+		std::lock_guard lock(m_mutex);
+		m_output.swap(sink);
+	}
+
+	void Wake() const noexcept
+	{
+		if (m_wake) ::SetEvent(m_wake.get());
+	}
+
+	void Refresh()
+	{
+		if (!m_wake) return;
+		{
+			// Manual refresh supersedes work in flight. The periodic timer
+			// leaves the active generation unchanged.
+			std::lock_guard lock(m_mutex);
+			++m_generation;
+		}
+		Wake();
+	}
+
+	//! One payload-free wakeup is sufficient even if the worker has replaced
+	//! a pending read. A root change can also make an already queued read stale.
+	[[nodiscard]] Outcome TakeCurrent()
+	{
+		std::lock_guard lock(m_mutex);
+		auto latest = m_results.Take();
+		if (!latest || latest->first != m_generation || m_remoteSelected) return {};
+		return std::move(latest->second);
+	}
+
+	void Run()
+	{
+		const HANDLE waits[] = { m_stop.get(), m_wake.get() };
+		for (;;) {
+			const DWORD wait = ::WaitForMultipleObjects(2, waits, FALSE, kRefreshMilliseconds);
+			if (wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT) return;
+			std::wstring root;
+			std::uint64_t generation;
+			Output output;
+			{
+				std::lock_guard lock(m_mutex);
+				if (m_remoteSelected || !m_window) continue;
+				root = m_root;
+				generation = m_generation;
+				output = m_output;
+			}
+			if (root.empty()) {
+				// Only an explicit wake checks availability without a repository.
+				// A periodic pass does no PATH lookup and launches no process.
+				if (wait != WAIT_OBJECT_0 + 1) continue;
+				auto result = std::make_unique<GitStatusRefreshOutcome>();
+				result->execution = GitExecutableResolvable()
+					? EGitExecutionStatus::InvalidRequest : EGitExecutionStatus::GitUnavailable;
+				Publish(generation, std::move(result));
+				continue;
+			}
+			const auto sink = output ? *output : GitOutputSink{};
+			auto refresh = RunGitStatusRefresh(root, m_stop.get(), sink, GitRunner(RunGit));
+			if (refresh.cancelled) return;
+			Publish(generation, std::make_unique<GitStatusRefreshOutcome>(std::move(refresh)));
+		}
+	}
+
+private:
+	void Publish(std::uint64_t generation, Outcome result)
+	{
+		std::lock_guard lock(m_mutex);
+		if (!m_window || m_remoteSelected || generation != m_generation) return;
+		const auto publication = m_results.Publish({ generation, std::move(result) });
+		if (publication.wakeRequired && !::PostMessageW(m_window, kResultMessage, 0, 0)) {
+			m_results.CancelWakeAndDiscard();
+		}
+	}
+
+	std::mutex m_mutex;
+	std::wstring m_root;
+	bool m_remoteSelected{};
+	std::uint64_t m_generation{ 1 };
+	Output m_output;
+	cxx::WindowMessage::Handle m_window{};
+	workbench::rendering::LatestOnlyMailbox<Pending> m_results;
+	cxx::ResourceHolder<&::CloseHandle> m_stop{ ::CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+	cxx::ResourceHolder<&::CloseHandle> m_wake{ ::CreateEventW(nullptr, FALSE, FALSE, nullptr) };
 };
 
 bool EnsureClass(HINSTANCE instance)
@@ -731,71 +808,23 @@ std::wstring RelativeDisplayPath(std::wstring_view root, const std::wstring& abs
 	return absolute.substr(prefix.size());
 }
 
-void PostResult(const std::shared_ptr<SharedState>& shared, std::unique_ptr<WorkerResult> result)
-{
-	const auto gate = shared->gate;
-	std::lock_guard lock(gate->mutex);
-	if (!gate->alive || gate->window == nullptr) return;
-	const auto publication = gate->results.Publish(std::move(result));
-	if (!publication.wakeRequired) return;
-	if (!::PostMessageW(gate->window, kResultMessage, 0, 0)) {
-		gate->results.CancelWakeAndDiscard();
-	}
-}
-
 void WorkerMain(std::shared_ptr<SharedState> shared)
 {
-	HANDLE waits[] = { shared->stop, shared->wake };
-	for (;;) {
-		const DWORD wait = ::WaitForMultipleObjects(2, waits, FALSE, kRefreshMilliseconds);
-		if (wait == WAIT_OBJECT_0) return;
-		if (wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT) return;
-		std::wstring root;
-		std::uint64_t generation = 0;
-		GitOutputSink outputSink;
-		{
-			std::lock_guard lock(shared->mutex);
-			if (shared->remoteSelected) continue;
-			root = shared->root;
-			generation = shared->generation;
-			outputSink = shared->outputSink;
-		}
-		if (root.empty()) {
-			// No repository command can run without a root. On an explicit wake,
-			// resolve the Git executable through the runner's own boundary without
-			// launching it. The periodic timer does no PATH work in this state.
-			if (wait != WAIT_OBJECT_0 + 1) continue;
-			auto result = std::make_unique<WorkerResult>();
-			result->generation = generation;
-			result->execution = GitExecutableResolvable()
-				? EGitExecutionStatus::InvalidRequest : EGitExecutionStatus::GitUnavailable;
-			PostResult(shared, std::move(result));
-			continue;
-		}
-		const auto refresh = RunGitStatusRefresh(root, shared->stop, outputSink, GitRunner(RunGit));
-		if (refresh.cancelled) return;
-		auto result = std::make_unique<WorkerResult>();
-		result->generation = generation;
-		result->execution = refresh.execution;
-		result->failureReason = std::move(refresh.failureReason);
-		result->state = std::move(refresh.state);
-		result->historyRead = refresh.historyRead;
-		result->history = std::move(refresh.history);
-		PostResult(shared, std::move(result));
-	}
+	shared->Run();
 }
 
 //! One rendered line. A group header and a resource are the same row type so the
 //! list keeps the published order; only a resource carries a command or a path.
-struct ScmRow final {
+class ScmRow final {
+	friend class ::workbench::scm::CScmWorkbenchTool;
 	bool header{};
 	//! Full display path remains the native list label. The painted file name
 	//! and parent description are separate so truncation cannot hide the name.
 	std::wstring label;
-	std::wstring filename;
-	std::wstring directory;
+	std::wstring filename{};
+	std::wstring directory{};
 	std::wstring windowsPath;
-	std::wstring remotePath;
+	std::wstring remotePath{};
 	bool untracked{};
 	//! Stable resource identity from SourceControlResourceState. A path is not
 	//! sufficient here because another SCM provider can expose a non-file URI.
@@ -820,7 +849,8 @@ struct ScmRow final {
 //! One inline action drawn on a group header row: upstream's
 //! `scm/resourceGroup/context` `inline` group, which it renders as an
 //! always-visible action bar rather than as context-menu-only entries.
-struct GroupRowAction final {
+class GroupRowAction final {
+	friend class ::workbench::scm::CScmWorkbenchTool;
 	RECT rect{};
 	//! The bare codicon name, with `$(` and `)` already stripped.
 	std::wstring icon;
@@ -831,9 +861,14 @@ struct GroupRowAction final {
 //! The one list selection that can survive a provider refresh. It names a row
 //! by provider group and URI, rather than its transient list index.
 struct ScmRowSelection final {
-	bool header{};
-	std::string groupKey;
-	std::wstring resourceUri;
+	const bool header{};
+	const std::string groupKey;
+	const std::wstring resourceUri;
+
+	[[nodiscard]] bool Matches(bool isHeader, std::string_view key, std::wstring_view uri) const noexcept
+	{
+		return header == isHeader && groupKey == key && (header || resourceUri == uri);
+	}
 };
 
 //! Upstream's own SCMTreeFilter condition, verbatim:
@@ -842,17 +877,17 @@ struct ScmRowSelection final {
 //! looks instead of showing headers upstream would have hidden.
 bool IsVisibleGroup(const ScmResourceGroupState& group) noexcept
 {
-	return !group.resources.empty() || !group.hideWhenEmpty;
+	return !group.Resources().empty() || !group.HideWhenEmpty();
 }
 
 } // namespace
 
 struct CScmWorkbenchTool::Impl {
+private:
+	workbench::RetiringWorker worker;
 	std::shared_ptr<SharedState> shared = std::make_shared<SharedState>();
-	std::thread worker;
-	std::optional<workbench::WorkerRetirementService::Reservation> workerRetirement;
-	HWND window{};
-	HWND list{};
+	cxx::WindowMessage::Handle window{};
+	cxx::WindowMessage::Handle list{};
 	//! Persistent composition targets. Each owner-drawn surface publishes a
 	//! completed image with one blit instead of exposing background/text phases.
 	workbench::rendering::CGdiBackBuffer windowBuffer;
@@ -860,7 +895,7 @@ struct CScmWorkbenchTool::Impl {
 	workbench::rendering::CGdiBackBuffer graphBuffer;
 	workbench::rendering::CGdiBackBuffer inputBuffer;
 	//! Optional physical-Part bridge for the retained Changes list. The bridge
-	//! owns only CPU staging and an asynchronous sink; it never owns the HWND.
+	//! owns only CPU staging and an asynchronous sink; it never owns the window.
 	ScmNativeSurfacePayloadAdapter nativeSurface;
 	//! The VS Code-style overlay scrollbar shared with the Explorer view. The
 	//! list keeps its WS_VSCROLL scroll state; the overlay hides the platform bar
@@ -868,7 +903,7 @@ struct CScmWorkbenchTool::Impl {
 	controls::COverlayScrollbar listScrollbar;
 	//! The commit message box. Upstream renders the SCM input directly under the
 	//! repository row and above the resource groups, and so does this.
-	HWND input{};
+	cxx::WindowMessage::Handle input{};
 	InputModel inputModel;
 	//! Rendered lines the box is currently sized for, already clamped to
 	//! `scm.inputMinLineCount` / `scm.inputMaxLineCount`.
@@ -901,6 +936,7 @@ struct CScmWorkbenchTool::Impl {
 	std::vector<GitResourceDecoration> publishedDecorations;
 	CommandCallback runCommand;
 	remote::RemoteDevelopment* remoteSource{};
+	friend class CScmWorkbenchTool;
 	std::shared_ptr<RemoteGitView> remoteView;
 	std::function<void(remote::RemoteGitDiff)> openPatch;
 	std::function<void(std::wstring)> openUntracked;
@@ -922,15 +958,14 @@ struct CScmWorkbenchTool::Impl {
 	//! The Git Output channel's sink, mirrored into `shared` so the refresh
 	//! worker logs through the same channel as the UI commands without taking
 	//! the UI thread's pointer.
-	GitOutputSink outputSink;
+	GitOutputSink outputSink{};
 	//! Upstream's Git extension creates its Output channel at activation, before
 	//! any command runs. This provider starts when the publisher handle exists,
 	//! so channel creation lives beside it rather than inside the first
 	//! invocation that happens to log.
 	void EnsureGitChannel() const
 	{
-		if (!publisher || outputSink.service == nullptr) return;
-		(void)EnsureGitOutputChannel(*outputSink.service, outputSink.owner, outputSink.createOperationId);
+		if (publisher) (void)outputSink.EnsureChannel();
 	}
 	//! What the list actually renders. Derived from published provider state, so
 	//! the view never reads `state` directly and cannot disagree with the service.
@@ -961,7 +996,7 @@ struct CScmWorkbenchTool::Impl {
 	//! The Graph's own owner-drawn list and overlay scrollbar. It is a separate
 	//! control from the change list because the two are separate upstream Views
 	//! with separate scroll positions.
-	HWND graphList{};
+	cxx::WindowMessage::Handle graphList{};
 	controls::COverlayScrollbar graphScrollbar;
 	GraphShapePainter graphShapePainter;
 	std::vector<GitHistoryItem> history;
@@ -991,7 +1026,7 @@ struct CScmWorkbenchTool::Impl {
 	std::vector<BandSegment> bandSegments;
 	std::vector<GitMenuItem> bandOverflowActions;
 	RECT bandCountRect{};
-	HWND tooltip{};
+	cxx::WindowMessage::Handle tooltip{};
 	//! Held for as long as the tooltip may read the pointer we hand it back.
 	std::wstring tooltipText;
 	//! Highest tool id added to `tooltip`, so a rebuild removes exactly its own.
@@ -1026,29 +1061,24 @@ struct CScmWorkbenchTool::Impl {
 	std::size_t hoveredWelcomeSegment{};
 	//! A native button gives the missing-Git guide action Tab/Enter/Space and an
 	//! accessible label while preserving the existing ViewWelcome geometry.
-	HWND welcomeDetailsButton{};
+	cxx::WindowMessage::Handle welcomeDetailsButton{};
 	bool welcomeDetailsHovered{};
 	std::wstring welcomeDetailsText;
+public:
 
-	void Start() {
-		if (worker.joinable()) return;
-		auto retirement = workbench::WorkerRetirementService::Instance().TryReserve();
-		if (!retirement) return;
-		worker = std::thread(WorkerMain, shared);
-		workerRetirement.emplace(std::move(*retirement));
+	[[nodiscard]] bool Start() noexcept
+	{
+		if (!shared->Ready()) return false;
+		shared->Attach(window);
+		return worker.TryStart(WorkerMain, shared);
 	}
-	void NotifyWindow(HWND target, bool alive) {
-		std::lock_guard lock(shared->gate->mutex);
-		shared->gate->window = target;
-		shared->gate->alive = alive;
-		if (alive) shared->gate->results.Open();
-		else shared->gate->results.Close();
+
+	void StopWorker()
+	{
+		shared->Stop();
+		worker.Retire();
 	}
-	std::unique_ptr<WorkerResult> TakeLatest() {
-		std::lock_guard lock(shared->gate->mutex);
-		auto value = shared->gate->results.Take();
-		return value ? std::move(*value) : nullptr;
-	}
+
 	std::wstring RemoteText(std::string_view key, std::wstring_view fallback) const
 	{
 		if (publicationText) {
@@ -1102,13 +1132,13 @@ struct CScmWorkbenchTool::Impl {
 	}
 	bool HasStagedChanges() const noexcept
 	{
-		return std::any_of(state.changes.begin(), state.changes.end(), [](const GitChange& change) {
-			return !change.conflicted && !change.untracked && change.indexStatus != L'.' && change.indexStatus != L' ';
+		return std::any_of(state.Changes().begin(), state.Changes().end(), [](const GitChange& change) {
+			return !change.Conflicted() && !change.Untracked() && change.IndexStatus() != L'.' && change.IndexStatus() != L' ';
 		});
 	}
 	bool RemoteRepository() const noexcept
 	{
-		return remoteView && remoteEpoch && remoteSource && state.repository && openRepositoryCount && !closed;
+		return remoteView && remoteEpoch && remoteSource && state.IsRepository() && openRepositoryCount && !closed;
 	}
 	std::wstring RemoteActionLabel(LinuxAction action, bool reverse = false) const
 	{
@@ -1189,7 +1219,7 @@ struct CScmWorkbenchTool::Impl {
 	}
 
 	void SubmitRemoteCommand(const std::shared_ptr<RemoteGitView>& view,
-		const std::shared_ptr<remote::RemoteGitRequest>& request, std::wstring detail = {})
+		const std::shared_ptr<remote::RemoteGitRequest>& request, const std::wstring& detail = {})
 	{
 		if (view->retired || view->pending != request) return;
 		const auto action = request->action;
@@ -1205,7 +1235,7 @@ struct CScmWorkbenchTool::Impl {
 			if (Synchronizes(action)) prompt = RemoteText("GitRemoteSyncWarning",
 				L"Pull, then push outgoing commits to the upstream? This can change files, run hooks and send data outside this workspace.");
 			prompt += L"\n\n" + uri->ToString();
-			if (!state.branch.empty()) prompt += L"\n" + state.branch;
+			if (!state.Branch().empty()) prompt += L"\n" + state.Branch();
 			if (const auto& pull = request->pull) {
 				prompt += L" \u2194 " + pull->upstream;
 				prompt += pull->autoStash ? L"\ngit.autoStash = true" : L"\ngit.autoStash = false";
@@ -1225,7 +1255,7 @@ struct CScmWorkbenchTool::Impl {
 			if (const auto& pull = request->pull) {
 				const auto setting = view->actions.autoStash();
 				if (view->retired || view->pending != request) return;
-				if (state.branch != pull->branch || state.upstream != pull->upstream ||
+				if (state.Branch() != pull->branch || state.Upstream() != pull->upstream ||
 					setting != pull->autoStash) {
 					return RemoteMessage(RemoteText("GitRemotePullChanged", L"Refresh the Linux folder and check the branch and settings before pulling."));
 				}
@@ -1256,7 +1286,7 @@ struct CScmWorkbenchTool::Impl {
 		if (!reply.Succeeded() || !reply.native || request->epoch != reply.epoch ||
 			request->path != reply.path || request->reverse != reply.staged) return RemoteMessage(RemoteFailure(reply.errorCode));
 		const RemoteHunks hunks(reply.patch);
-		if (hunks.starts.empty()) return RemoteMessage(RemoteFailure(L"unsupported"));
+		if (hunks.Count() == 0) return RemoteMessage(RemoteFailure(L"unsupported"));
 		const auto title = RemoteActionLabel(request->action, request->reverse);
 		view->actions.showText(title, RemoteText("GitRemoteHunkList", L"Select a numbered hunk from this diff.")
 			+ L"\n\n" + hunks.Numbered());
@@ -1264,10 +1294,10 @@ struct CScmWorkbenchTool::Impl {
 		const auto value = view->actions.prompt(title, RemoteText("GitRemoteHunk", L"Hunk number (starting at 1)"));
 		if (view->retired) return;
 		if (!value) return RemoteMessage({});
-		const auto number = RemoteNumber(*value, static_cast<int>(hunks.starts.size()));
+		const auto number = RemoteNumber(*value, static_cast<int>(hunks.Count()));
 		if (!number || !*number) return RemoteMessage(RemoteFailure(L"invalid_params"));
 		const auto selected = hunks.Hunk(static_cast<std::size_t>(*number - 1));
-		request->text = reply.patch.substr(0, hunks.starts.front());
+		request->text = hunks.Header();
 		request->text.append(selected);
 		SubmitRemoteCommand(view, request, std::wstring(selected.substr(0, selected.find(L'\n'))));
 	}
@@ -1278,11 +1308,11 @@ struct CScmWorkbenchTool::Impl {
 	{
 		if (resource.header || resource.remotePath.empty() || !resource.group ||
 			resource.group == EGitResourceGroup::Merge) return {};
-		for (const auto& entry : CollectGitDiffRows(state)) {
-			if (entry.group == resource.group && entry.row.path == resource.remotePath)
-				return ResolveGitDiffInput(entry.row, publicationText);
-		}
-		return {};
+		const auto entries = CollectGitDiffRows(state);
+		const auto match = std::ranges::find_if(entries, [&resource](const GitDiffRowEntry& entry) {
+			return entry.Matches(*resource.group, resource.remotePath);
+		});
+		return match == entries.end() ? GitDiffInput{} : ResolveGitDiffInput(match->Row(), publicationText);
 	}
 
 	void OpenRemoteResource(const ScmRow* resource, std::string_view command)
@@ -1312,7 +1342,7 @@ struct CScmWorkbenchTool::Impl {
 			const auto& endpoint = command == "git.openHEADFile" ? comparison.original : comparison.modified;
 			if (endpoint && endpoint->source == EGitDiffSource::Repository && runCommand) {
 				auto uri = endpointUri(*endpoint);
-				if (!uri.empty() && runCommand("vscode.open", commands::BuildApiOpenArguments({ std::move(uri) }))) return;
+				if (!uri.empty() && runCommand("vscode.open", commands::BuildApiOpenArguments({ std::move(uri), std::nullopt, {} }))) return;
 			}
 			else if (command == "git.openChange" && endpoint && openUntracked) {
 				auto open = openUntracked;
@@ -1353,11 +1383,11 @@ struct CScmWorkbenchTool::Impl {
 		}
 		std::optional<remote::RemoteGitPull> pull;
 		if (Pulls(action)) {
-			if (state.branch.empty() || state.upstream.empty()) return RemoteMessage(RemoteFailure(L"no_upstream"));
+			if (state.Branch().empty() || state.Upstream().empty()) return RemoteMessage(RemoteFailure(L"no_upstream"));
 			const auto setting = view->actions.autoStash ? view->actions.autoStash() : std::nullopt;
 			if (view->retired) return;
 			if (!setting) return RemoteMessage(RemoteText("GitRemotePullChanged", L"Refresh the Linux folder and check the branch and settings before pulling."));
-			pull.emplace(state.branch, state.upstream, *setting);
+			pull.emplace(state.Branch(), state.Upstream(), *setting);
 		}
 		const auto request = std::make_shared<remote::RemoteGitRequest>(remote::RemoteGitRequest{
 			.action = action, .epoch = remoteEpoch, .reverse = entry->reverse, .pull = std::move(pull),
@@ -1420,7 +1450,7 @@ struct CScmWorkbenchTool::Impl {
 			}
 		}
 		if (action == LinuxAction::Commit) detail = request->text.substr(0, 512);
-		SubmitRemoteCommand(view, request, std::move(detail));
+		SubmitRemoteCommand(view, request, detail);
 	}
 
 	void ShowRemoteMenu(POINT screen, const ScmRow* row = nullptr, bool includeToolbar = false)
@@ -1461,8 +1491,8 @@ struct CScmWorkbenchTool::Impl {
 		const auto chosen = TrackMenu(items, screen);
 		if (!chosen || view->retired || state != before || !remoteSource || remoteSource->GitAuthorized() != enabled
 			|| RemoteBusy() || statusRequest || diffRequest || view->uncertain) return;
-		if (chosen->commandId == "vscode.open" && row) return OpenRemoteResource(row, chosen->commandId);
-		RunRemote(chosen->commandId, row);
+		if (chosen->CommandId() == "vscode.open" && row) return OpenRemoteResource(row, chosen->CommandId());
+		RunRemote(chosen->CommandId(), row);
 	}
 	void CancelRemote()
 	{
@@ -1594,7 +1624,7 @@ struct CScmWorkbenchTool::Impl {
 			// A non-repository root must retract rather than publish an empty
 			// provider: "no repository here" and "a repository with no changes"
 			// are different facts and must not render the same.
-			if (state.repository) {
+			if (state.IsRepository()) {
 				const auto published = republish
 					? publisher->Publish(repositoryRoot, state, EUntrackedChangesPolicy::Mixed, publicationText, readOnly)
 					: EScmOperationStatus::Replayed;
@@ -1610,16 +1640,16 @@ struct CScmWorkbenchTool::Impl {
 		}
 		if (service) {
 			auto snapshot = service->Snapshot();
-			providers = std::move(snapshot.providers);
+			providers = std::move(snapshot).Providers();
 			if (remoteSource) {
 				const auto expected = readOnly({});
 				std::erase_if(providers, [&](const ScmProviderState& provider) {
-					return !publisher || !publisher->HasProvider() || provider.owner != BuiltinGitOwner() ||
-						provider.handle != kGitProviderId || !expected || !provider.rootUri ||
-						provider.rootUri->ToString() != expected->ToString();
+					return !publisher || !publisher->HasProvider() || provider.Owner() != BuiltinGitOwner() ||
+						provider.Handle() != kGitProviderId || !expected || !provider.RootUri() ||
+						provider.RootUri()->ToString() != expected->ToString();
 				});
 			}
-		} else if (state.repository) {
+		} else if (state.IsRepository()) {
 			// Without a service there is still exactly one way to shape a row.
 			// Building the same publication locally keeps that single renderer
 			// instead of growing a second, drifting one for this configuration.
@@ -1628,14 +1658,14 @@ struct CScmWorkbenchTool::Impl {
 			// With no service there is no publisher to own the typed message across
 			// refreshes, so the view carries it exactly as the publisher would.
 			// Otherwise every five-second refresh would erase what the user typed.
-			if (remoteSource && !publication.rejectedPaths.empty()) {
+			if (remoteSource && !publication.RejectedPaths().empty()) {
 				remoteIssue = RemoteText("GitRemoteUnavailable", L"Remote Git unavailable");
 			}
 			else {
-				if (!remoteSource) publication.provider.inputBox.value = ToUtf8(inputModel.value);
-				providers.push_back(std::move(publication.provider));
-				decorations = std::move(publication.decorations);
-				operands = std::move(publication.operands);
+				std::optional<std::string> draft;
+				if (!remoteSource) draft = ToUtf8(inputModel.value);
+				providers.push_back(publication.TakeProvider(std::move(draft)));
+				publication.TransferRows(decorations, operands);
 			}
 		}
 		openRepositoryCount = providers.size();
@@ -1696,7 +1726,7 @@ struct CScmWorkbenchTool::Impl {
 	//! SCM revision; a failed status only records diagnostics. Identical periodic
 	//! results are discarded before touching the service, controls, decorations,
 	//! status bar, or invalidation state.
-	void ApplyWorkerResult(std::unique_ptr<WorkerResult> result)
+	void ApplyWorkerResult(std::unique_ptr<GitStatusRefreshOutcome> result)
 	{
 		if (!result || remoteSource) return;
 		// `state` and the provider are the last successfully read repository
@@ -1714,9 +1744,9 @@ struct CScmWorkbenchTool::Impl {
 		const bool gitAvailabilityChanged = (execution == EGitExecutionStatus::GitUnavailable)
 			!= (result->execution == EGitExecutionStatus::GitUnavailable);
 		const bool historyChanged = statusSucceeded && (result->historyRead
-			? graphPresentation.status != EScmGraphPresentationStatus::Available
+			? graphPresentation.Status() != EScmGraphPresentationStatus::Available
 				|| history != result->history
-			: graphPresentation.status != EScmGraphPresentationStatus::Unavailable
+			: graphPresentation.Status() != EScmGraphPresentationStatus::Unavailable
 				|| !history.empty());
 		if (!stateChanged && !historyChanged && !gitAvailabilityChanged) {
 			if (diagnosticsChanged) {
@@ -1760,7 +1790,7 @@ struct CScmWorkbenchTool::Impl {
 	//! is the only header in that state.
 	[[nodiscard]] bool ChangesHeaderVisible() const noexcept
 	{
-		return welcomeModel.content == EGitScmWelcomeContent::None;
+		return welcomeModel.Content() == EGitScmWelcomeContent::None;
 	}
 	[[nodiscard]] bool GraphFrameVisible() const noexcept
 	{
@@ -1838,9 +1868,9 @@ struct CScmWorkbenchTool::Impl {
 	//! The Changes list starts after its own header and input.  The Graph frame is
 	//! reserved from its lower edge by `ViewStack`, so neither the list nor the
 	//! empty-state welcome content can paint through it.
-	[[nodiscard]] int ListTop() const noexcept
+	[[nodiscard]] RECT ChangesBodyBounds() const
 	{
-		return ViewStack().changesBody.top;
+		return ViewBounds(ViewStack().changesBody);
 	}
 	void MeasureInputLineHeight()
 	{
@@ -1877,7 +1907,7 @@ struct CScmWorkbenchTool::Impl {
 			inputFormatting.right,
 			inputFormatting.bottom,
 		};
-		::SendMessageW(input, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&formatting));
+		cxx::WindowMessage::Send<void>(input, EM_SETRECTNP, 0, &formatting);
 		inputFormattingRect = formatting;
 		::ShowWindow(input, SW_SHOWNA);
 	}
@@ -1940,20 +1970,19 @@ struct CScmWorkbenchTool::Impl {
 			return;
 		}
 		if (!inputModel.enabled || !inputModel.accept || !runCommand) return;
-		(void)RunCommand(inputModel.accept->command, inputModel.accept->argumentsJson);
+		(void)RunCommand(inputModel.accept->Id(), inputModel.accept->ArgumentsJson());
 	}
 	//! The commit box's half of `RebuildBand`, reading the same published state.
 	void RebuildInput(const std::vector<ScmProviderState>& providers)
 	{
-		const auto previous = inputModel;
 		InputModel next;
 		if (!providers.empty()) {
 			const auto& provider = providers.front();
-			next.visible = provider.inputBox.visible;
-			next.enabled = provider.inputBox.enabled;
-			next.placeholder = ToWide(provider.inputBox.placeholder);
-			next.value = ToWide(provider.inputBox.value);
-			next.accept = provider.acceptInputCommand;
+			next.visible = provider.InputBox().Visible();
+			next.enabled = provider.InputBox().Enabled();
+			next.placeholder = ToWide(provider.InputBox().Placeholder());
+			next.value = ToWide(provider.InputBox().Value());
+			next.accept = provider.AcceptInputCommand();
 			// The remote draft belongs to this connection, never to the local
 			// built-in Git publisher or its Windows command operands.
 			if (remoteView && remoteSource->GitAuthorized()) {
@@ -1963,13 +1992,14 @@ struct CScmWorkbenchTool::Impl {
 				next.placeholder = RemoteText("GitCommitMessage", L"Message (Ctrl+Enter to commit)");
 			}
 		}
-		if (next == previous) return;
+		if (next == inputModel) return;
+		const bool valueChanged = next.value != inputModel.value;
 		inputModel = std::move(next);
 		if (input) {
 			// Only when the authority's value really changed: `SetWindowText` drops
 			// the selection and moves the caret to the start, which would fight the
 			// user on every refresh while they are still typing.
-			if (inputModel.value != previous.value) WriteInputText(inputModel.value);
+			if (valueChanged) WriteInputText(inputModel.value);
 			::EnableWindow(input, inputModel.enabled ? TRUE : FALSE);
 			UpdateInputHeight();
 		}
@@ -2008,7 +2038,7 @@ struct CScmWorkbenchTool::Impl {
 		if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
 		// With no secondary command there is no dropdown half at all, exactly as
 		// upstream renders a plain `Button` instead of a `ButtonWithDropdown`.
-		const LONG dropdown = actionButton->secondaryCommands.empty()
+		const LONG dropdown = actionButton->SecondaryCommands().empty()
 			? 0 : icons::ScaleDip(kActionButtonDropdownDip, dpi);
 		const LONG split = std::max(bounds.left, bounds.right - dropdown);
 		actionButtonPrimaryRect = RECT{ bounds.left, bounds.top, split, bounds.bottom };
@@ -2020,7 +2050,6 @@ struct CScmWorkbenchTool::Impl {
 	//! the repository row read, so the three can never describe different state.
 	void RebuildActionButton(const std::vector<ScmProviderState>& providers)
 	{
-		const auto previous = actionButton;
 		std::optional<GitActionButton> next;
 		if (remoteView && !providers.empty()) {
 			if (!remoteSource->GitAuthorized()) {
@@ -2033,12 +2062,11 @@ struct CScmWorkbenchTool::Impl {
 			}
 		}
 		else if (!remoteSource && !providers.empty()) {
-			std::size_t resources = 0;
-			for (const auto& group : providers.front().groups) resources += group.resources.size();
-			next = BuildGitCommitActionButton(resources != 0, inputModel.enabled);
-			LocalizeActionButton(next);
+			const bool hasResources = std::ranges::any_of(providers.front().Groups(),
+				[](const auto& group) { return !group.Resources().empty(); });
+			next = BuildGitCommitActionButton(hasResources, inputModel.enabled, text);
 		}
-		if (next == previous) return;
+		if (next == actionButton) return;
 		actionButton = std::move(next);
 		hoveredActionButtonPart = 0;
 		LayoutActionButton();
@@ -2047,36 +2075,6 @@ struct CScmWorkbenchTool::Impl {
 		LayoutList();
 		LayoutWelcome();
 		if (window) ::InvalidateRect(window, nullptr, FALSE);
-	}
-	//! Replace the model's upstream English with the running language's own
-	//! strings. The model stays the authority on which rows exist and in what
-	//! order; only the rendered titles are resolved here, exactly as the resource
-	//! context menu does it.
-	void LocalizeActionButton(std::optional<GitActionButton>& button) const
-	{
-		if (!button || !text) return;
-		const auto resolve = [this](EScmTextKey key, std::wstring& title) {
-			if (std::wstring localized = text(key, {}); !localized.empty()) title = std::move(localized);
-		};
-		// The icon prefix is `renderLabelWithIcons` syntax, not text: it survives
-		// translation and only the label after it is replaced.
-		std::wstring label = L"Commit";
-		resolve(EScmTextKey::GitCommitAction, label);
-		button->title = L"$(check) " + label;
-		for (auto& item : button->secondaryCommands) {
-			if (item.commandId == "git.commit" && item.argumentsJson == "[]") {
-				resolve(EScmTextKey::GitCommitAction, item.title);
-			}
-			else if (item.commandId == "git.commitAmend") {
-				resolve(EScmTextKey::GitCommitAmendAction, item.title);
-			}
-			else if (item.commandId == "git.commit" && item.argumentsJson == R"(["git.push"])") {
-				resolve(EScmTextKey::GitCommitAndPushAction, item.title);
-			}
-			else if (item.commandId == "git.commit" && item.argumentsJson == R"(["git.sync"])") {
-				resolve(EScmTextKey::GitCommitAndSyncAction, item.title);
-			}
-		}
 	}
 	void PaintActionButton(HDC dc)
 	{
@@ -2089,9 +2087,9 @@ struct CScmWorkbenchTool::Impl {
 				? actionButtonDropdownRect.right : actionButtonPrimaryRect.right,
 			actionButtonPrimaryRect.bottom };
 		// A disabled action stays visible without the primary action's accent.
-		const bool enabled = actionButton->enabled;
-		const COLORREF background = (!enabled ? palette.inputBackground :
-			hoveredActionButtonPart != 0 ? palette.buttonHoverBackground : palette.buttonBackground).ToColorRef();
+		const bool enabled = actionButton->Enabled();
+		const COLORREF background = (!enabled ? palette.Color(theme::ColorRole::InputBackground) :
+			hoveredActionButtonPart != 0 ? palette.Color(theme::ColorRole::ButtonHoverBackground) : palette.Color(theme::ColorRole::ButtonBackground)).ToColorRef();
 		const HBRUSH brush = ::CreateSolidBrush(background);
 		const HPEN border = ::CreatePen(PS_SOLID, 1, background);
 		if (brush != nullptr && border != nullptr) {
@@ -2105,8 +2103,8 @@ struct CScmWorkbenchTool::Impl {
 		if (brush != nullptr) ::DeleteObject(brush);
 
 		const COLORREF foreground =
-			(enabled ? palette.buttonForeground : palette.descriptionText).ToColorRef();
-		auto runs = ParseRuns(actionButton->title);
+			(enabled ? palette.Color(theme::ColorRole::ButtonForeground) : palette.Color(theme::ColorRole::DescriptionText)).ToColorRef();
+		auto runs = ParseRuns(actionButton->Title());
 		const int width = icons::MeasureLabelRuns(dc, runs, iconSide);
 		const LONG centre = (actionButtonPrimaryRect.left + actionButtonPrimaryRect.right) / 2;
 		RECT label{ std::max(actionButtonPrimaryRect.left, centre - width / 2), actionButtonPrimaryRect.top,
@@ -2151,19 +2149,19 @@ struct CScmWorkbenchTool::Impl {
 	//! same command route the primary half uses.
 	void ShowActionButtonMenu()
 	{
-		if (!window || !actionButton || actionButton->secondaryCommands.empty()) return;
+		if (!window || !actionButton || actionButton->SecondaryCommands().empty()) return;
 		// A copy, because `TrackPopupMenu` pumps messages and a refresh landing
 		// while the menu is open can replace the button under it.
-		const auto items = actionButton->secondaryCommands;
+		const auto items = actionButton->SecondaryCommands();
 		const HMENU menu = ::CreatePopupMenu();
 		if (menu == nullptr) return;
 		for (std::size_t position = 0; position < items.size(); ++position) {
-			if (items[position].separator) {
+			if (items[position].Separator()) {
 				::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 				continue;
 			}
 			::AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(position + 1),
-				items[position].title.c_str());
+				items[position].Title().c_str());
 		}
 		// Upstream drops the menu from the button's lower edge, right-aligned with
 		// the dropdown half it belongs to.
@@ -2177,8 +2175,8 @@ struct CScmWorkbenchTool::Impl {
 		::PostMessageW(window, WM_NULL, 0, 0);
 		if (chosen <= 0 || static_cast<std::size_t>(chosen) > items.size()) return;
 		const auto& item = items[static_cast<std::size_t>(chosen) - 1];
-		if (item.commandId.empty() || !runCommand) return;
-		(void)RunCommand(item.commandId, item.argumentsJson);
+		if (item.CommandId().empty() || !runCommand) return;
+		(void)RunCommand(item.CommandId(), item.ArgumentsJson());
 	}
 	bool InvokeActionButtonAt(POINT point)
 	{
@@ -2186,10 +2184,10 @@ struct CScmWorkbenchTool::Impl {
 		if (part == 0) return false;
 		// A disabled button consumes the click without running anything, which is
 		// what upstream's disabled button does too.
-		if (!actionButton->enabled) return true;
+		if (!actionButton->Enabled()) return true;
 		if (part == 2) { ShowActionButtonMenu(); return true; }
-		if (actionButton->commandId.empty() || (!remoteSource && !runCommand)) return true;
-		(void)RunCommand(actionButton->commandId, {});
+		if (actionButton->CommandId().empty() || (!remoteSource && !runCommand)) return true;
+		(void)RunCommand(actionButton->CommandId(), {});
 		return true;
 	}
 	//! The box's themed border. The control itself has no `WS_BORDER`, because a
@@ -2203,13 +2201,13 @@ struct CScmWorkbenchTool::Impl {
 		if (!input) return;
 		const RECT frame = InputBounds();
 		if (::IsRectEmpty(&frame)) return;
-		const HBRUSH background = ::CreateSolidBrush(palette.inputBackground.ToColorRef());
+		const HBRUSH background = ::CreateSolidBrush(palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 		if (background != nullptr) {
 			::FillRect(dc, &frame, background);
 			::DeleteObject(background);
 		}
 		const COLORREF borderColor = ::GetFocus() == input
-			? palette.accent.ToColorRef() : palette.inputBorder.ToColorRef();
+			? palette.Color(theme::ColorRole::Accent).ToColorRef() : palette.Color(theme::ColorRole::InputBorder).ToColorRef();
 		const HBRUSH border = ::CreateSolidBrush(borderColor);
 		if (border != nullptr) {
 			::FrameRect(dc, &frame, border);
@@ -2225,33 +2223,31 @@ struct CScmWorkbenchTool::Impl {
 	//! painted by the frame.  Route scrollable regions to their owning list and
 	//! consume every other wheel here so DefWindowProc cannot bounce the message
 	//! back to the editor frame.
-	void HandleMouseWheel(WPARAM wParam, LPARAM lParam)
+	void HandleMouseWheel(POINT screen, WORD keys, short delta)
 	{
 		if (!window) return;
-		POINT point{
-			GET_X_LPARAM(lParam),
-			GET_Y_LPARAM(lParam),
-		};
+		auto point = screen;
 		if (!::ScreenToClient(window, &point)) return;
 
 		const auto layout = ViewStack();
 		const auto route = ResolveScmWheelRoute(layout, GraphFrameVisible(),
 			list != nullptr && ::IsWindowVisible(list) != FALSE,
 			graphList != nullptr && ::IsWindowVisible(graphList) != FALSE, point.y);
-		if (route == EScmWheelRoute::Changes && list != nullptr) {
-			::SendMessageW(list, WM_MOUSEWHEEL, wParam, lParam);
-		} else if (route == EScmWheelRoute::Graph && graphList != nullptr) {
-			::SendMessageW(graphList, WM_MOUSEWHEEL, wParam, lParam);
+		const auto target = route == EScmWheelRoute::Changes ? list
+			: route == EScmWheelRoute::Graph ? graphList : nullptr;
+		if (target) {
+			cxx::WindowMessage::Send<void>(target, WM_MOUSEWHEEL, MAKEWPARAM(keys, static_cast<WORD>(delta)),
+				MAKELPARAM(static_cast<WORD>(screen.x), static_cast<WORD>(screen.y)));
 		}
 	}
 	void LayoutList()
 	{
 		if (!window || !list) return;
-		const RECT bounds = ViewBounds(ViewStack().changesBody);
+		const RECT bounds = ChangesBodyBounds();
 		// A collapsed section owns no body at all, so the control is hidden rather
 		// than moved to a zero-height rectangle it would still paint a border into.
 		const bool visible = !changesCollapsed && bounds.bottom > bounds.top
-			&& welcomeModel.content == EGitScmWelcomeContent::None;
+			&& welcomeModel.Content() == EGitScmWelcomeContent::None;
 		::ShowWindow(list, visible ? SW_SHOW : SW_HIDE);
 		if (visible) {
 			::SetWindowPos(list, nullptr, bounds.left, bounds.top,
@@ -2267,7 +2263,7 @@ struct CScmWorkbenchTool::Impl {
 		if (!window || !graphList) return;
 		const RECT bounds = GraphBodyBounds();
 		const bool visible = GraphFrameVisible() && !graphCollapsed
-			&& graphPresentation.status == EScmGraphPresentationStatus::Available
+			&& graphPresentation.Status() == EScmGraphPresentationStatus::Available
 			&& bounds.bottom > bounds.top;
 		::ShowWindow(graphList, visible ? SW_SHOW : SW_HIDE);
 		if (visible) {
@@ -2281,7 +2277,7 @@ struct CScmWorkbenchTool::Impl {
 	void UpdateGraphScrollbar()
 	{
 		graphScrollbar.SetDpi(dpi);
-		graphScrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, palette.sideBar));
+		graphScrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::SideBar)));
 		graphScrollbar.SetScrollModel(controls::ListBoxOverlayScrollbarModel(graphList));
 		graphScrollbar.Update();
 	}
@@ -2290,7 +2286,7 @@ struct CScmWorkbenchTool::Impl {
 	void UpdateListScrollbar()
 	{
 		listScrollbar.SetDpi(dpi);
-		listScrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, palette.sideBar));
+		listScrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::SideBar)));
 		listScrollbar.SetScrollModel(controls::ListBoxOverlayScrollbarModel(list));
 		listScrollbar.Update();
 	}
@@ -2298,14 +2294,13 @@ struct CScmWorkbenchTool::Impl {
 	{
 		if (list == nullptr || index < 0) return;
 		RECT bounds{};
-		if (::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-			reinterpret_cast<LPARAM>(&bounds)) == LB_ERR) return;
+		if (ApiWrap::List_GetItemRect(list, index, &bounds) == LB_ERR) return;
 		::InvalidateRect(list, &bounds, FALSE);
 	}
 	//! Upstream's `RepositoryRenderer.renderElement`, reading the same fields.
 	void RebuildBand(const std::vector<ScmProviderState>& providers)
 	{
-		const auto previous = band;
+		const auto previous = std::move(band);
 		band = {};
 		if (!providers.empty()) {
 			// Exactly one repository is visible here, so upstream's `repoSelected`
@@ -2314,21 +2309,23 @@ struct CScmWorkbenchTool::Impl {
 			const auto& provider = providers.front();
 			band.visible = true;
 			band.name = ToWide(provider.Name());
-			band.title = ToWide(provider.label);
+			band.title = ToWide(provider.Label());
 			if (remoteSource) band.DescribeRemote(RemoteNotice(), !RemoteDetail().empty());
-			if (provider.rootUri) {
+			if (provider.RootUri()) {
 				band.title += L": ";
-				band.title += remoteSource ? provider.rootUri->ToString() :
-					provider.rootUri->ToWindowsPath().value.value_or(provider.rootUri->ToString());
+				band.title += remoteSource ? provider.RootUri()->ToString() :
+					provider.RootUri()->ToWindowsPath().ToOptional().value_or(provider.RootUri()->ToString());
 			}
-			std::size_t resources = 0;
-			for (const auto& group : provider.groups) resources += group.resources.size();
+			const auto& groups = provider.Groups();
 			// Upstream: `provider.count ?? getRepositoryResourceCount(provider)`.
-			const auto count = provider.count.has_value()
-				? static_cast<std::int64_t>(*provider.count)
-				: static_cast<std::int64_t>(resources);
-			if (ShowsProviderCountBadge(count)) band.count = std::to_wstring(count);
-			band.commands = provider.statusBarCommands;
+			const auto count = provider.Count().has_value()
+				? static_cast<std::int64_t>(*provider.Count())
+				: std::accumulate(groups.begin(), groups.end(), std::int64_t{},
+					[](std::int64_t sum, const auto& group) {
+						return sum + static_cast<std::int64_t>(group.Resources().size());
+					});
+			if (ShowsProviderCountBadge(kProviderCountBadgePolicy, count)) band.count = std::to_wstring(count);
+			band.commands = provider.StatusBarCommands();
 		}
 		if (band == previous) return;
 		hoveredSegment = 0;
@@ -2398,7 +2395,7 @@ struct CScmWorkbenchTool::Impl {
 			segment.tooltip = std::move(tooltip);
 			if (segment.tooltip.empty()) {
 				for (const auto& run : segment.runs) {
-					if (!run.icon) segment.tooltip += run.text;
+					if (!run.IsIcon()) segment.tooltip += run.Text();
 				}
 				if (segment.tooltip.empty()) segment.tooltip = ToWide(segment.command);
 			}
@@ -2406,8 +2403,8 @@ struct CScmWorkbenchTool::Impl {
 			actions.push_back(std::move(segment));
 		};
 		for (const auto& command : band.commands) {
-			if (command.title.empty()) continue;
-			appendAction(ToWide(command.title), ToWide(command.tooltip), command.command, command.argumentsJson);
+			if (command.Title().empty()) continue;
+			appendAction(ToWide(command.Title()), ToWide(command.Tooltip()), command.Id(), command.ArgumentsJson());
 		}
 		// Upstream's `RepositoryRenderer` appends `scm/title`'s `navigation` group
 		// after the provider's `statusBarCommands`, then the `...` that opens the
@@ -2431,9 +2428,9 @@ struct CScmWorkbenchTool::Impl {
 		std::vector<BandSegment> visible;
 		LONG available = std::max(0L, cursor - nameRight - gap);
 		for (auto& action : actions) {
-			if (action.rect.right > available && !action.runs.empty() && action.runs.front().icon
+			if (action.rect.right > available && !action.runs.empty() && action.runs.front().IsIcon()
 				&& buttonWidth <= available) {
-				action.runs.resize(1);
+				action.runs.erase(action.runs.begin() + 1, action.runs.end());
 				action.rect.right = buttonWidth;
 			}
 			if (action.rect.right > available && hasOverflow) {
@@ -2456,7 +2453,8 @@ struct CScmWorkbenchTool::Impl {
 		name.rect = RECT{ left, bounds.top, std::max(left, cursor - gap), bounds.bottom };
 		name.tooltip = band.title;
 		bandSegments.push_back(std::move(name));
-		for (auto& segment : visible) bandSegments.push_back(std::move(segment));
+		bandSegments.insert(bandSegments.end(),
+			std::make_move_iterator(visible.begin()), std::make_move_iterator(visible.end()));
 		if (hasOverflow) {
 			BandSegment overflow;
 			overflow.kind = EBandSegment::Overflow;
@@ -2511,7 +2509,7 @@ struct CScmWorkbenchTool::Impl {
 			detail.top += icons::ScaleDip(kRepositoryRowHeightDip, dpi) + icons::ScaleDip(kInputOuterMarginDip, dpi);
 			::InflateRect(&detail, -icons::ScaleDip(kRowInsetDip, dpi), 0);
 			if (detail.bottom > detail.top && detail.right > detail.left) {
-				::SetTextColor(dc, palette.primaryText.ToColorRef());
+				::SetTextColor(dc, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 				::DrawTextW(dc, band.Detail().c_str(), -1, &detail,
 					DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_EXTERNALLEADING);
 			}
@@ -2530,23 +2528,9 @@ struct CScmWorkbenchTool::Impl {
 				const int top = static_cast<int>(segment.rect.top) + (height - side) / 2;
 				const icons::IconRect box{ left, top, left + side, top + side };
 				const auto icon = icons::ResolveThemeIcon(L"repo", icons::CCodiconFont::Instance().FaceName());
-				const COLORREF color = palette.primaryText.ToColorRef();
-				if (icon.font) {
-					const HFONT glyphFont = icons::CreateLabelRunGlyphFont(icon.fontIcon.faceName, std::max(1, box.Height()));
-					if (glyphFont != nullptr) {
-						if (!icon.fontIcon.glyph.empty()) {
-							const HGDIOBJ previous = ::SelectObject(dc, glyphFont);
-							::SetTextColor(dc, color);
-							RECT glyph{ box.left, box.top, box.right, box.bottom };
-							::DrawTextW(dc, icon.fontIcon.glyph.c_str(), static_cast<int>(icon.fontIcon.glyph.size()),
-								&glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-							::SelectObject(dc, previous);
-						}
-						::DeleteObject(glyphFont);
-					}
-				} else {
-					icons::codicons::Draw(dc, box, icon.builtin, color);
-				}
+				const COLORREF color = palette.Color(theme::ColorRole::PrimaryText).ToColorRef();
+				const RECT target{ box.left, box.top, box.right, box.bottom };
+				icons::PaintResolvedIcon(dc, target, color, icon, std::max(1, box.Height()), GlyphFonts());
 				RECT labelRect{ std::min<LONG>(segment.rect.right, static_cast<LONG>(box.right) + gap), segment.rect.top,
 					segment.rect.right, segment.rect.bottom };
 				::SetTextColor(dc, color);
@@ -2555,15 +2539,15 @@ struct CScmWorkbenchTool::Impl {
 				continue;
 			}
 			if (hoveredSegment == index + 1) {
-				const HBRUSH brush = ::CreateSolidBrush(palette.raised.ToColorRef());
+				const HBRUSH brush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Raised).ToColorRef());
 				if (brush != nullptr) { ::FillRect(dc, &segment.rect, brush); ::DeleteObject(brush); }
 			}
 			const RECT content{ segment.rect.left + segment.horizontalPadding, segment.rect.top,
 				segment.rect.right - segment.horizontalPadding, segment.rect.bottom };
-			icons::DrawLabelRuns(dc, segment.runs, content, iconSide, palette.primaryText.ToColorRef(), GlyphFonts());
+			icons::DrawLabelRuns(dc, segment.runs, content, iconSide, palette.Color(theme::ColorRole::PrimaryText).ToColorRef(), GlyphFonts());
 		}
 		if (!band.count.empty() && bandCountRect.right > bandCountRect.left) {
-			::SetTextColor(dc, palette.descriptionText.ToColorRef());
+			::SetTextColor(dc, palette.Color(theme::ColorRole::DescriptionText).ToColorRef());
 			RECT count = bandCountRect;
 			::DrawTextW(dc, band.count.c_str(), static_cast<int>(band.count.size()), &count,
 				DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2587,7 +2571,7 @@ struct CScmWorkbenchTool::Impl {
 		bool separator = bounds.top > client.top;
 		if (actionsLeft > bounds.left) {
 			if (separator) {
-				const auto previous = ::SetDCBrushColor(dc, palette.border.ToColorRef());
+				const auto previous = ::SetDCBrushColor(dc, palette.Color(theme::ColorRole::Border).ToColorRef());
 				const RECT line{ bounds.left, bounds.top, bounds.right, bounds.top + 1 };
 				::FillRect(dc, &line, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
 				::SetDCBrushColor(dc, previous);
@@ -2611,14 +2595,14 @@ struct CScmWorkbenchTool::Impl {
 		// With a history to show the body belongs to the graph list, which paints
 		// its own rows; a frame here would give this section a border the change
 		// list above it does not have.
-		if (graphPresentation.status == EScmGraphPresentationStatus::Available) return;
+		if (graphPresentation.Status() == EScmGraphPresentationStatus::Available) return;
 		const std::wstring message =
 			ResolveViewTitle(EScmTextKey::GraphUnavailable, L"Graph view is not available yet.");
 		if (message.empty()) return;
 		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		::InflateRect(&body, -inset, -1);
 		if (body.right <= body.left || body.bottom <= body.top) return;
-		::SetTextColor(dc, palette.descriptionText.ToColorRef());
+		::SetTextColor(dc, palette.Color(theme::ColorRole::DescriptionText).ToColorRef());
 		::DrawTextW(dc, message.c_str(), static_cast<int>(message.size()), &body,
 			DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
 	}
@@ -2628,15 +2612,16 @@ struct CScmWorkbenchTool::Impl {
 	void ApplyHistory(std::vector<GitHistoryItem> items, bool read)
 	{
 		if (!read) {
-			if (history.empty() && graphPresentation.status == EScmGraphPresentationStatus::Unavailable) return;
+			if (history.empty() && graphPresentation.Status() == EScmGraphPresentationStatus::Unavailable) return;
 			history.clear();
 			graphRows.clear();
-			graphPresentation.status = EScmGraphPresentationStatus::Unavailable;
+			graphPresentation = ScmGraphPresentation{ EScmGraphPresentationStatus::Unavailable };
 		} else {
-			if (items == history && graphPresentation.status == EScmGraphPresentationStatus::Available) return;
+			if (items == history && graphPresentation.Status() == EScmGraphPresentationStatus::Available) return;
+			auto nextGraph = BuildScmHistoryGraph(items);
 			history = std::move(items);
-			graphRows = BuildScmHistoryGraph(history);
-			graphPresentation.status = EScmGraphPresentationStatus::Available;
+			graphRows = std::move(nextGraph);
+			graphPresentation = ScmGraphPresentation{ EScmGraphPresentationStatus::Available };
 		}
 		PopulateGraph();
 		LayoutGraphList();
@@ -2649,7 +2634,7 @@ struct CScmWorkbenchTool::Impl {
 		if (suspendRedraw) ::SendMessageW(graphList, WM_SETREDRAW, FALSE, 0);
 		::SendMessageW(graphList, LB_RESETCONTENT, 0, 0);
 		for (const auto& item : history) {
-			::SendMessageW(graphList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.subject.c_str()));
+			cxx::WindowMessage::Send<void>(graphList, LB_ADDSTRING, 0, item.subject.c_str());
 		}
 		::SendMessageW(graphList, LB_SETITEMHEIGHT, 0, icons::ScaleDip(kGraphRowHeightDip, dpi));
 		if (!deferChildRepaint) {
@@ -2661,19 +2646,6 @@ struct CScmWorkbenchTool::Impl {
 		} else if (suspendRedraw) graphRedrawDeferred = true;
 		UpdateGraphScrollbar();
 	}
-	//! `%at` is seconds since the epoch, rendered here in local time.
-	[[nodiscard]] static std::wstring FormatHistoryDate(std::int64_t timestamp)
-	{
-		if (timestamp <= 0) return {};
-		const auto value = static_cast<__time64_t>(timestamp);
-		tm parts{};
-		if (::_localtime64_s(&parts, &value) != 0) return {};
-		wchar_t buffer[32]{};
-		const int written = ::swprintf(buffer, _countof(buffer), L"%04d/%02d/%02d",
-			parts.tm_year + 1900, parts.tm_mon + 1, parts.tm_mday);
-		if (written <= 0) return {};
-		return std::wstring(buffer, static_cast<std::size_t>(written));
-	}
 	//! One history row: the swimlanes, the subject and author, then ref badges.
 	void PaintGraphRow(HDC dc, int index, const RECT& bounds, UINT itemState)
 	{
@@ -2684,8 +2656,8 @@ struct CScmWorkbenchTool::Impl {
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
 		const bool selected = (itemState & ODS_SELECTED) != 0;
 		const bool activeSelection = selected && ::GetFocus() == graphList;
-		const auto surface = activeSelection ? palette.listActiveSelectionBackground
-			: selected ? palette.raised : palette.sideBar;
+		const auto surface = activeSelection ? palette.Color(theme::ColorRole::ListActiveSelectionBackground)
+			: selected ? palette.Color(theme::ColorRole::Raised) : palette.Color(theme::ColorRole::SideBar);
 		const COLORREF background = surface.ToColorRef();
 		const HBRUSH brush = ::CreateSolidBrush(background);
 		if (brush != nullptr) { ::FillRect(dc, &bounds, brush); ::DeleteObject(brush); }
@@ -2744,19 +2716,13 @@ struct CScmWorkbenchTool::Impl {
 			::DeleteObject(pen);
 		};
 
-		const auto& inputLanes = row.inputSwimlanes;
+		const auto inputLanes = ScmGraphRow::InputSwimlanes(
+			std::span<const ScmGraphRow>(graphRows).first(static_cast<std::size_t>(index)));
 		const auto& output = row.outputSwimlanes;
 		constexpr std::size_t kNoLane = static_cast<std::size_t>(-1);
-		std::size_t inputIndex = kNoLane;
-		for (std::size_t laneIndex = 0; laneIndex < inputLanes.size(); ++laneIndex) {
-			if (inputLanes[laneIndex].id == item.id) {
-				inputIndex = laneIndex;
-				break;
-			}
-		}
-		// Upstream: the commit sits on whichever lane was waiting for it, or on a new
-		// lane just past the right-hand end when nothing was.
-		const std::size_t circleIndex = inputIndex != kNoLane ? inputIndex : inputLanes.size();
+		// The model puts a tip one past the input lanes and a continuing
+		// commit on the first lane that was waiting for it.
+		const std::size_t circleIndex = row.circleLane;
 		const std::size_t circleColorIndex =
 			circleIndex < output.size()  ? output[circleIndex].colorIndex
 			: circleIndex < inputLanes.size() ? inputLanes[circleIndex].colorIndex
@@ -2821,8 +2787,8 @@ struct CScmWorkbenchTool::Impl {
 		}
 
 		// `|` into the circle and `|` out of it, each in its own end's colour.
-		if (inputIndex != kNoLane) {
-			stroke(inputLanes[inputIndex].colorIndex, [&] {
+		if (circleIndex < inputLanes.size()) {
+			stroke(inputLanes[circleIndex].colorIndex, [&] {
 				moveTo(gx(circleIndex + 1), bounds.top);
 				lineTo(gx(circleIndex + 1), middle);
 			});
@@ -2881,10 +2847,10 @@ struct CScmWorkbenchTool::Impl {
 		}
 
 		const std::size_t lanes = std::max<std::size_t>(1,
-			std::max(row.inputSwimlanes.size(), row.outputSwimlanes.size()));
+			std::max(inputLanes.size(), row.outputSwimlanes.size()));
 		LONG cursor = laneX(lanes) + icons::ScaleDip(4, dpi);
 		const LONG contentRight = bounds.right - std::max(inset, controls::OverlayScrollbarThickness(dpi));
-		const COLORREF textColor = (activeSelection ? palette.listActiveSelectionForeground : palette.primaryText).ToColorRef();
+		const COLORREF textColor = (activeSelection ? palette.Color(theme::ColorRole::ListActiveSelectionForeground) : palette.Color(theme::ColorRole::PrimaryText)).ToColorRef();
 		const COLORREF mutedColor = ScmDescriptionColor(palette, surface, activeSelection);
 		const int iconSide = icons::ScaleDip(12, dpi);
 
@@ -2893,9 +2859,9 @@ struct CScmWorkbenchTool::Impl {
 		// badge trails the text. Cap their combined width to give the subject
 		// priority in a narrow native sidebar.
 		struct GraphBadge final {
-			std::vector<icons::SLabelRun> runs;
-			LONG width{};
-			EGitHistoryRefKind kind{};
+			const std::vector<icons::SLabelRun> runs;
+			const LONG width{};
+			const EGitHistoryRefKind kind{ EGitHistoryRefKind::LocalBranch };
 		};
 		std::vector<GraphBadge> badges;
 		const LONG badgePadding = icons::ScaleDip(3, dpi);
@@ -2904,19 +2870,22 @@ struct CScmWorkbenchTool::Impl {
 		const LONG badgeBudget = std::max(0L, (contentRight - cursor) / 3);
 		const LONG maximumNamedBadgeWidth = icons::ScaleDip(64, dpi);
 		LONG badgesWidth = 0;
+		const auto capacity = static_cast<std::size_t>(badgeBudget / std::max(1L, minimumBadgeWidth));
+		badges.reserve(std::min(item.refs.size(), capacity));
 		for (const auto& ref : item.refs) {
 			if (ref.name.empty()) continue;
 			const LONG available = badgeBudget - badgesWidth - badgeGap;
 			if (available < minimumBadgeWidth) break;
-			GraphBadge badge{ ParseRuns(GraphRefIcon(ref.kind)), minimumBadgeWidth, ref.kind };
+			auto runs = ParseRuns(GraphRefIcon(ref.kind));
+			auto width = minimumBadgeWidth;
 			if (badges.empty() && available >= minimumBadgeWidth + icons::ScaleDip(20, dpi)) {
 				// A literal ref name cannot introduce codicon runs.
-				badge.runs.push_back({ .text = L" " + ref.name });
-				badge.width = std::min({ static_cast<LONG>(icons::MeasureLabelRuns(dc, badge.runs, iconSide))
+				runs.emplace_back(L" " + ref.name);
+				width = std::min({ static_cast<LONG>(icons::MeasureLabelRuns(dc, runs, iconSide))
 					+ 2 * badgePadding, available, maximumNamedBadgeWidth });
 			}
-			badgesWidth += badge.width + badgeGap;
-			badges.push_back(std::move(badge));
+			badgesWidth += width + badgeGap;
+			badges.emplace_back(std::move(runs), width, ref.kind);
 		}
 		const LONG textRight = std::max<LONG>(cursor, contentRight - badgesWidth);
 
@@ -2945,13 +2914,13 @@ struct CScmWorkbenchTool::Impl {
 			// Upstream gives the checked-out ref charts.blue and the remote ref
 			// charts.purple. Ordinary refs use the neutral badge colors.
 			auto badgeColor = theme::CompositeThemeColor({ 128, 128, 128, 0x40 }, surface);
-			auto badgeInk = activeSelection ? palette.listActiveSelectionForeground : palette.primaryText;
-			const bool light = RelativeLuminance(palette.sideBar) >= 0.5;
+			auto badgeInk = activeSelection ? palette.Color(theme::ColorRole::ListActiveSelectionForeground) : palette.Color(theme::ColorRole::PrimaryText);
+			const bool light = RelativeLuminance(palette.Color(theme::ColorRole::SideBar)) >= 0.5;
 			if (badge.kind == EGitHistoryRefKind::Head || badge.kind == EGitHistoryRefKind::RemoteBranch) {
 				badgeColor = badge.kind == EGitHistoryRefKind::Head
 					? (light ? theme::ThemeColor{ 0x00, 0x63, 0xD3 } : theme::ThemeColor{ 0x59, 0xA4, 0xF9 })
 					: (light ? theme::ThemeColor{ 0x65, 0x2D, 0x90 } : theme::ThemeColor{ 0xB1, 0x80, 0xD7 });
-				badgeInk = palette.bottomPanel;
+				badgeInk = palette.Color(theme::ColorRole::BottomPanel);
 			}
 			if (!graphShapePainter.PaintBadge(dc, box, badgeColor.ToColorRef())) {
 				PaintScmBadge(dc, box, badgeColor.ToColorRef());
@@ -3058,34 +3027,27 @@ struct CScmWorkbenchTool::Impl {
 		draggingSash = false;
 		::ReleaseCapture();
 	}
-	[[nodiscard]] RECT WelcomeBounds() const
-	{
-		return ViewBounds(ViewStack().changesBody);
-	}
 	//! Recompute upstream's `viewsWelcome` choice from the same providers count
 	//! already read for `openRepositoryCount` and the explicit workspace state
 	//! projected by the composition root.
 	void RebuildWelcome()
 	{
-		const auto previous = welcomeModel;
-		if (remoteSource) {
-			welcomeModel = {};
-			if (openRepositoryCount == 0) {
-				welcomeModel.content = EGitScmWelcomeContent::RemoteUnavailable;
-				welcomeModel.message = RemoteNotice();
-				if (remoteEpoch && !statusRequest) {
-					if (remoteView && !remoteSource->GitAuthorized() && !RemoteBusy()) {
-						welcomeModel.actions.push_back({
-							RemoteActionLabel(LinuxAction::Authorize), "sakura.remote.enableGit", "[]" });
-					}
-					welcomeModel.actions.push_back({
-						ResolveViewTitle(EScmTextKey::GitRefreshToolbar, L"Refresh"), "git.refresh", "[]" });
+		GitScmWelcomeModel next;
+		if (!remoteSource) {
+			next = BuildGitScmWelcomeModel(welcomeWorkspaceState, openRepositoryCount != 0, text, execution);
+		} else if (openRepositoryCount == 0) {
+			auto message = RemoteNotice();
+			std::vector<GitScmWelcomeAction> actions;
+			if (remoteEpoch && !statusRequest) {
+				if (remoteView && !remoteSource->GitAuthorized() && !RemoteBusy()) {
+					actions.push_back({ RemoteActionLabel(LinuxAction::Authorize), "sakura.remote.enableGit", "[]" });
 				}
+				actions.push_back({ ResolveViewTitle(EScmTextKey::GitRefreshToolbar, L"Refresh"), "git.refresh", "[]" });
 			}
+			next = { EGitScmWelcomeContent::RemoteUnavailable, std::move(message), std::move(actions) };
 		}
-		else welcomeModel = BuildGitScmWelcomeModel(
-			welcomeWorkspaceState, openRepositoryCount != 0, text, execution);
-		if (welcomeModel == previous) return;
+		if (welcomeModel == next) return;
+		welcomeModel = std::move(next);
 		hoveredWelcomeSegment = 0;
 		// The empty resource list and the welcome content occupy the same region
 		// and are mutually exclusive, exactly as upstream's tree body and its
@@ -3111,11 +3073,11 @@ struct CScmWorkbenchTool::Impl {
 	{
 		welcomeSegments.clear();
 		welcomeMessageRect = RECT{};
-		if (!window || welcomeModel.content == EGitScmWelcomeContent::None) {
+		if (!window || welcomeModel.Content() == EGitScmWelcomeContent::None) {
 			HideWelcomeDetails();
 			return;
 		}
-		const RECT body = WelcomeBounds();
+		const RECT body = ChangesBodyBounds();
 		const int inset = views::WelcomeHorizontalInset(dpi);
 		const LONG availableWidth = std::max<LONG>(0, body.right - body.left - 2 * inset);
 		const LONG messageLeft = body.left + inset;
@@ -3141,8 +3103,8 @@ struct CScmWorkbenchTool::Impl {
 		(void)::GetTextMetricsW(dc, &metrics);
 		const LONG em = std::max<LONG>(1, metrics.tmHeight);
 		RECT messageRect{ messageLeft, 0, messageRight, 0 };
-		if (!welcomeModel.message.empty()) {
-			::DrawTextW(dc, welcomeModel.message.c_str(), static_cast<int>(welcomeModel.message.size()),
+		if (!welcomeModel.Message().empty()) {
+			::DrawTextW(dc, welcomeModel.Message().c_str(), static_cast<int>(welcomeModel.Message().size()),
 				&messageRect, DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
 		}
 		const LONG messageHeight = messageRect.bottom - messageRect.top;
@@ -3151,19 +3113,6 @@ struct CScmWorkbenchTool::Impl {
 		// box does not grow with the label's font.
 		const LONG buttonHeight = views::WelcomeButtonHeight(dpi);
 
-		struct WelcomeButton {
-			std::wstring label;
-			std::string command;
-			std::string argumentsJson;
-			EGitScmWelcomeActionKind kind{ EGitScmWelcomeActionKind::Command };
-		};
-		std::vector<WelcomeButton> buttons;
-		for (const auto& action : welcomeModel.actions) {
-			if (action.label.empty()
-				|| (action.kind == EGitScmWelcomeActionKind::Command && action.command.empty())) continue;
-			buttons.push_back(WelcomeButton{ action.label, action.command, action.argumentsJson, action.kind });
-		}
-
 		LONG cursorTop = top + em;
 		if (messageHeight > 0) {
 			messageRect.top = cursorTop;
@@ -3171,15 +3120,12 @@ struct CScmWorkbenchTool::Impl {
 			welcomeMessageRect = messageRect;
 			cursorTop = messageRect.bottom;
 		}
-		if (!buttons.empty()) cursorTop += em;
-		for (auto& button : buttons) {
-			WelcomeSegment segment;
-			segment.rect = RECT{ buttonLeft, cursorTop, buttonRight, cursorTop + buttonHeight };
-			segment.label = std::move(button.label);
-			segment.command = std::move(button.command);
-			segment.argumentsJson = std::move(button.argumentsJson);
-			segment.kind = button.kind;
-			welcomeSegments.push_back(std::move(segment));
+		welcomeSegments.reserve(welcomeModel.Actions().size());
+		for (const auto& action : welcomeModel.Actions()) {
+			if (action.label.empty()
+				|| (action.kind == EGitScmWelcomeActionKind::Command && action.command.empty())) continue;
+			if (welcomeSegments.empty()) cursorTop += em;
+			welcomeSegments.emplace_back(RECT{ buttonLeft, cursorTop, buttonRight, cursorTop + buttonHeight }, action);
 			cursorTop += buttonHeight + em;
 		}
 
@@ -3213,7 +3159,7 @@ struct CScmWorkbenchTool::Impl {
 	{
 		if (rect.right <= rect.left || rect.bottom <= rect.top) return;
 		const COLORREF background =
-			(hovered ? palette.buttonHoverBackground : palette.buttonBackground).ToColorRef();
+			(hovered ? palette.Color(theme::ColorRole::ButtonHoverBackground) : palette.Color(theme::ColorRole::ButtonBackground)).ToColorRef();
 		const HBRUSH brush = ::CreateSolidBrush(background);
 		const HPEN border = ::CreatePen(PS_SOLID, 1, background);
 		if (brush != nullptr && border != nullptr) {
@@ -3230,7 +3176,7 @@ struct CScmWorkbenchTool::Impl {
 		if (border != nullptr) ::DeleteObject(border);
 		if (brush != nullptr) ::DeleteObject(brush);
 		::SetBkMode(dc, TRANSPARENT);
-		::SetTextColor(dc, palette.buttonForeground.ToColorRef());
+		::SetTextColor(dc, palette.Color(theme::ColorRole::ButtonForeground).ToColorRef());
 		RECT labelRect = rect;
 		::DrawTextW(dc, label.data(), static_cast<int>(label.size()), &labelRect,
 			DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -3250,11 +3196,11 @@ struct CScmWorkbenchTool::Impl {
 	}
 	void PaintWelcome(HDC dc)
 	{
-		if (welcomeModel.content == EGitScmWelcomeContent::None) return;
-		if (welcomeMessageRect.right > welcomeMessageRect.left && !welcomeModel.message.empty()) {
-			::SetTextColor(dc, palette.primaryText.ToColorRef());
+		if (welcomeModel.Content() == EGitScmWelcomeContent::None) return;
+		if (welcomeMessageRect.right > welcomeMessageRect.left && !welcomeModel.Message().empty()) {
+			::SetTextColor(dc, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 			RECT message = welcomeMessageRect;
-			::DrawTextW(dc, welcomeModel.message.c_str(), static_cast<int>(welcomeModel.message.size()),
+			::DrawTextW(dc, welcomeModel.Message().c_str(), static_cast<int>(welcomeModel.Message().size()),
 			&message, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 		}
 		for (std::size_t index = 0; index < welcomeSegments.size(); ++index) {
@@ -3315,7 +3261,7 @@ struct CScmWorkbenchTool::Impl {
 		const auto& row = rows[static_cast<std::size_t>(index)];
 		if (!row.header) return false;
 		RECT bounds{};
-		if (::SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&bounds)) == LB_ERR) {
+		if (ApiWrap::List_GetItemRect(list, index, &bounds) == LB_ERR) {
 			return false;
 		}
 		const HDC dc = ::GetDC(list);
@@ -3342,11 +3288,11 @@ struct CScmWorkbenchTool::Impl {
 		if (!collapsedGroups.insert(key).second) collapsedGroups.erase(key);
 		PublishAndRender(!remoteSource);
 		if (list == nullptr) return;
-		for (std::size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
-			if (rows[rowIndex].header && rows[rowIndex].groupKey == key) {
-				(void)::SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(rowIndex), 0);
-				break;
-			}
+		const auto header = std::ranges::find_if(rows, [&key](const ScmRow& row) {
+			return row.header && row.groupKey == key;
+		});
+		if (header != rows.end()) {
+			cxx::WindowMessage::Send<void>(list, LB_SETCURSEL, header - rows.begin());
 		}
 	}
 
@@ -3362,7 +3308,7 @@ struct CScmWorkbenchTool::Impl {
 	{
 		if (!remoteView || index < 0 || index != listHoverIndex || static_cast<std::size_t>(index) >= rows.size()) return false;
 		RECT rect{};
-		if (::SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect)) == LB_ERR) return false;
+		if (ApiWrap::List_GetItemRect(list, index, &rect) == LB_ERR) return false;
 		const auto& row = rows[static_cast<std::size_t>(index)];
 		const auto button = RemoteStageButton(row, rect);
 		if (!::PtInRect(&button, point)) return false;
@@ -3384,15 +3330,15 @@ struct CScmWorkbenchTool::Impl {
 	{
 		using Role = decorations::EFileDecorationColor;
 		switch (color) {
-		case Role::GitAdded: return palette.gitAddedResourceForeground;
-		case Role::GitModified: return palette.gitModifiedResourceForeground;
-		case Role::GitDeleted: return palette.gitDeletedResourceForeground;
-		case Role::GitRenamed: return palette.gitRenamedResourceForeground;
-		case Role::GitStageModified: return palette.gitStageModifiedResourceForeground;
-		case Role::GitStageDeleted: return palette.gitStageDeletedResourceForeground;
-		case Role::GitUntracked: return palette.gitUntrackedResourceForeground;
-		case Role::GitConflicting: return palette.gitConflictingResourceForeground;
-		default: return palette.secondaryText;
+		case Role::GitAdded: return palette.Color(theme::ColorRole::GitAddedResourceForeground);
+		case Role::GitModified: return palette.Color(theme::ColorRole::GitModifiedResourceForeground);
+		case Role::GitDeleted: return palette.Color(theme::ColorRole::GitDeletedResourceForeground);
+		case Role::GitRenamed: return palette.Color(theme::ColorRole::GitRenamedResourceForeground);
+		case Role::GitStageModified: return palette.Color(theme::ColorRole::GitStageModifiedResourceForeground);
+		case Role::GitStageDeleted: return palette.Color(theme::ColorRole::GitStageDeletedResourceForeground);
+		case Role::GitUntracked: return palette.Color(theme::ColorRole::GitUntrackedResourceForeground);
+		case Role::GitConflicting: return palette.Color(theme::ColorRole::GitConflictingResourceForeground);
+		default: return palette.Color(theme::ColorRole::SecondaryText);
 		}
 	}
 	void PaintResourceLabel(HDC dc, const ScmRow& row, RECT bounds, COLORREF filenameInk, COLORREF directoryInk) const
@@ -3426,16 +3372,16 @@ struct CScmWorkbenchTool::Impl {
 		const bool selected = (itemState & ODS_SELECTED) != 0;
 		const bool activeSelection = selected && ::GetFocus() == list;
 		const bool hovered = index == listHoverIndex;
-		const auto surface = activeSelection ? palette.listActiveSelectionBackground
-			: selected ? palette.raised : hovered ? palette.listHoverBackground : palette.sideBar;
+		const auto surface = activeSelection ? palette.Color(theme::ColorRole::ListActiveSelectionBackground)
+			: selected ? palette.Color(theme::ColorRole::Raised) : hovered ? palette.Color(theme::ColorRole::ListHoverBackground) : palette.Color(theme::ColorRole::SideBar);
 		const HBRUSH brush = ::CreateSolidBrush(surface.ToColorRef());
 		if (brush != nullptr) { ::FillRect(dc, &bounds, brush); ::DeleteObject(brush); }
 		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		const int iconSide = icons::ScaleDip(16, dpi);
 		RECT iconRect{ bounds.left + inset, bounds.top + (bounds.bottom - bounds.top - iconSide) / 2,
 			bounds.left + inset + iconSide, bounds.top + (bounds.bottom - bounds.top - iconSide) / 2 + iconSide };
-		const COLORREF textColor = activeSelection ? palette.listActiveSelectionForeground.ToColorRef()
-			: (row.faded ? palette.descriptionText.ToColorRef() : palette.primaryText.ToColorRef());
+		const COLORREF textColor = activeSelection ? palette.Color(theme::ColorRole::ListActiveSelectionForeground).ToColorRef()
+			: (row.faded ? palette.Color(theme::ColorRole::DescriptionText).ToColorRef() : palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		if (row.header) {
 			const bool collapsed = collapsedGroups.contains(row.groupKey);
 			DrawScmIcon(dc, collapsed ? L"chevron-right" : L"chevron-down", iconRect, textColor);
@@ -3446,7 +3392,7 @@ struct CScmWorkbenchTool::Impl {
 			for (const auto& action : actions) {
 				const bool actionHovered = hovered && ::PtInRect(&action.rect, listPointer);
 				if (actionHovered) {
-					const HBRUSH actionBrush = ::CreateSolidBrush(palette.raised.ToColorRef());
+					const HBRUSH actionBrush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Raised).ToColorRef());
 					if (actionBrush != nullptr) {
 						RECT fill = action.rect;
 						::FillRect(dc, &fill, actionBrush);
@@ -3469,14 +3415,14 @@ struct CScmWorkbenchTool::Impl {
 			RECT badge = countRect;
 			::InflateRect(&badge, 0, -icons::ScaleDip(3, dpi));
 			PaintScmBadge(dc, badge, countSurface.ToColorRef());
-			const auto countInk = activeSelection ? palette.listActiveSelectionForeground : palette.primaryText;
+			const auto countInk = activeSelection ? palette.Color(theme::ColorRole::ListActiveSelectionForeground) : palette.Color(theme::ColorRole::PrimaryText);
 			::SetTextColor(dc, ReadableScmColor(countInk, countSurface, 4.5).ToColorRef());
 			::DrawTextW(dc, count.c_str(), static_cast<int>(count.size()), &countRect,
 				DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 		} else {
 			iconRect.left += inset;
 			iconRect.right += inset;
-			DrawScmFileIcon(dc, row.filename, iconRect, palette.secondaryText.ToColorRef());
+			DrawScmFileIcon(dc, row.filename, iconRect, palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 			RECT statusRect = RowDecorationBounds(bounds);
 			RECT label{ iconRect.right + icons::ScaleDip(4, dpi), bounds.top,
 				statusRect.left - icons::ScaleDip(4, dpi), bounds.bottom };
@@ -3498,7 +3444,7 @@ struct CScmWorkbenchTool::Impl {
 			}
 		}
 		if ((itemState & ODS_FOCUS) != 0) {
-			const HBRUSH focusBrush = ::CreateSolidBrush(palette.accent.ToColorRef());
+			const HBRUSH focusBrush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Accent).ToColorRef());
 			if (focusBrush != nullptr) { ::FrameRect(dc, &bounds, focusBrush); ::DeleteObject(focusBrush); }
 		}
 		::SetTextColor(dc, previousTextColor);
@@ -3518,7 +3464,7 @@ struct CScmWorkbenchTool::Impl {
 		const bool buffered = listBuffer.Ensure(target, width, height);
 		const HDC dc = buffered ? listBuffer.Dc() : target;
 		(void)::SelectClipRgn(dc, nullptr);
-		const HBRUSH background = ::CreateSolidBrush(palette.sideBar.ToColorRef());
+		const HBRUSH background = ::CreateSolidBrush(palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		if (background != nullptr) {
 			::FillRect(dc, &client, background);
 			::DeleteObject(background);
@@ -3556,7 +3502,7 @@ struct CScmWorkbenchTool::Impl {
 		if (width == 0 || height == 0) return;
 		const bool buffered = graphBuffer.Ensure(target, width, height);
 		const HDC dc = buffered ? graphBuffer.Dc() : target;
-		const HBRUSH background = ::CreateSolidBrush(palette.sideBar.ToColorRef());
+		const HBRUSH background = ::CreateSolidBrush(palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		if (background != nullptr) {
 			::FillRect(dc, &client, background);
 			::DeleteObject(background);
@@ -3589,7 +3535,7 @@ struct CScmWorkbenchTool::Impl {
 		if (hoveredWelcomeSegment == segment) return;
 		hoveredWelcomeSegment = segment;
 		if (window) {
-			const RECT bounds = WelcomeBounds();
+			const RECT bounds = ChangesBodyBounds();
 			::InvalidateRect(window, &bounds, FALSE);
 		}
 	}
@@ -3608,16 +3554,21 @@ struct CScmWorkbenchTool::Impl {
 	}
 	void OpenWelcomeDetails()
 	{
-		if (welcomeModel.content != EGitScmWelcomeContent::MissingGit
+		if (welcomeModel.Content() != EGitScmWelcomeContent::MissingGit
 			|| welcomeDetailsButton == nullptr || !::IsWindowVisible(welcomeDetailsButton)) return;
+		const auto parent = window;
+		const auto owner = ::GetWindowLongPtrW(parent, GWLP_USERDATA);
 		auto title = text ? text(EScmTextKey::SourceControlTitle, L"Source Control") : L"Source Control";
 		if (title.empty()) title = L"Source Control";
-		workbench::OpenGitTroubleshootingGuide(window, title);
+		if (const auto error = workbench::OpenGitTroubleshootingGuide()) {
+			const bool attached = owner && ::GetWindowLongPtrW(parent, GWLP_USERDATA) == owner;
+			::MessageBoxW(attached ? parent : nullptr, error->c_str(), title.c_str(), MB_OK | MB_ICONWARNING);
+		}
 	}
-	static LRESULT CALLBACK WelcomeDetailsSubclassProc(HWND button, UINT message,
-		WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data)
+	static LRESULT CALLBACK WelcomeDetailsSubclassProc(cxx::WindowMessage::Handle button, UINT message,
+		cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data)
 	{
-		auto& impl = *reinterpret_cast<Impl*>(data);
+		auto& impl = *std::bit_cast<Impl*>(data);
 		switch (message) {
 		case WM_ERASEBKGND: return 1;
 		case WM_MOUSEMOVE: {
@@ -3657,7 +3608,7 @@ struct CScmWorkbenchTool::Impl {
 			tool.cbSize = sizeof(tool);
 			tool.hwnd = window;
 			tool.uId = index + 1;
-			::SendMessageW(tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+			cxx::WindowMessage::Send<void>(tooltip, TTM_DELTOOLW, 0, &tool);
 		}
 		tooltipToolCount = bandSegments.size();
 		for (std::size_t index = 0; index < bandSegments.size(); ++index) {
@@ -3670,7 +3621,7 @@ struct CScmWorkbenchTool::Impl {
 			tool.uId = index + 1;
 			tool.rect = segment.rect;
 			tool.lpszText = LPSTR_TEXTCALLBACKW;
-			::SendMessageW(tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+			cxx::WindowMessage::Send<void>(tooltip, TTM_ADDTOOLW, 0, &tool);
 		}
 	}
 	[[nodiscard]] std::size_t SegmentIndexAt(POINT point) const
@@ -3719,7 +3670,7 @@ struct CScmWorkbenchTool::Impl {
 	void PublishStatusBarCommands(const std::vector<ScmProviderState>& providers) {
 		if (!statusBarCommands) return;
 		static const std::vector<ScmCommand> none;
-		statusBarCommands(providers.empty() ? none : providers.front().statusBarCommands);
+		statusBarCommands(providers.empty() ? none : providers.front().StatusBarCommands());
 	}
 	bool RebuildRows(const std::vector<ScmProviderState>& providers,
 		const std::vector<GitResourceDecoration>& decorations,
@@ -3727,11 +3678,13 @@ struct CScmWorkbenchTool::Impl {
 		// Index the two side tables once. The previous per-resource `find_if`
 		// made a refresh O(R * (O + D)), which becomes visible as the repository
 		// grows and keeps the UI thread busy before it can service paint messages.
-		std::unordered_map<std::wstring, const GitResourceDecoration*> decorationByUri;
+		std::unordered_map<std::wstring_view, const GitResourceDecoration*> decorationByUri;
 		decorationByUri.reserve(decorations.size());
-		for (const auto& decoration : decorations) {
-			decorationByUri.try_emplace(decoration.resourceUri, &decoration);
-		}
+		// Both maps borrow the immutable publication for this rendering pass.
+		std::ranges::transform(decorations, std::inserter(decorationByUri, decorationByUri.end()),
+			[](const GitResourceDecoration& decoration) {
+				return std::pair{ std::wstring_view(decoration.ResourceUri()), &decoration };
+			});
 		const auto operandKey = [](EGitResourceGroup group, std::wstring_view uri) {
 			std::wstring key = std::to_wstring(static_cast<int>(group));
 			key.push_back(L'\x1f');
@@ -3740,66 +3693,66 @@ struct CScmWorkbenchTool::Impl {
 		};
 		std::unordered_map<std::wstring, const GitResourceOperand*> operandByGroupAndUri;
 		operandByGroupAndUri.reserve(operands.size());
-		for (const auto& operand : operands) {
-			operandByGroupAndUri.try_emplace(
-				operandKey(operand.resource.group, operand.resourceUri), &operand);
-		}
+		std::ranges::transform(operands, std::inserter(operandByGroupAndUri, operandByGroupAndUri.end()),
+			[&operandKey](const GitResourceOperand& operand) {
+				return std::pair{ operandKey(operand.Resource().Group(), operand.ResourceUri()), &operand };
+			});
 		std::vector<ScmRow> nextRows;
 		std::size_t nextResourceCount = 0;
 		for (const auto& provider : providers) {
 			// Git's menus belong to Git's rows. A provider an extension published
 			// is a different SCM system, and offering it `git.stage` would name a
 			// command that does not own its resources.
-			const bool builtinGit = provider.id == kGitProviderId;
-			for (const auto& group : provider.groups) {
+			const bool builtinGit = provider.Id() == kGitProviderId;
+			for (const auto& group : provider.Groups()) {
 				if (!IsVisibleGroup(group)) continue;
-				const auto groupKind = builtinGit ? ParseGitResourceGroupId(group.id) : std::nullopt;
-				const std::string groupKey = provider.id + "\x1f" + group.id;
+				const auto groupKind = builtinGit ? ParseGitResourceGroupId(group.Id()) : std::nullopt;
+				const std::string groupKey = provider.Id() + "\x1f" + group.Id();
 				ScmRow header;
 				header.header = true;
 				header.group = groupKind;
-				header.label = ToWide(group.label);
+				header.label = ToWide(group.Label());
 				header.groupKey = groupKey;
-				header.resourceCount = group.resources.size();
+				header.resourceCount = group.Resources().size();
 				nextRows.push_back(std::move(header));
-				nextResourceCount += group.resources.size();
+				nextResourceCount += group.Resources().size();
 				if (collapsedGroups.contains(groupKey)) continue;
-				for (const auto& resource : group.resources) {
-					const auto uri = resource.resourceUri.ToString();
+				for (const auto& resource : group.Resources()) {
+					const auto uri = resource.ResourceUri().ToString();
 					ScmRow row;
 					if (remoteSource) {
-						const auto& path = resource.resourceUri.Path();
+						const auto& path = resource.ResourceUri().Path();
 						const auto& workspace = remoteOptions.workspace;
 						const auto base = workspace.size() + (workspace == L"/" ? 0 : 1);
 						if (!path.starts_with(workspace) || path.size() <= base || path[base - 1] != L'/') continue;
 						row.remotePath = path.substr(base);
 					}
-					else row.windowsPath = resource.resourceUri.ToWindowsPath().value.value_or(std::wstring{});
+					else row.windowsPath = resource.ResourceUri().ToWindowsPath().ToOptional().value_or(std::wstring{});
 					row.resourceUri = uri;
-					row.command = resource.command;
+					row.command = resource.Command();
 					row.group = groupKind;
 					row.groupKey = groupKey;
-					row.tooltip = resource.tooltip ? ToWide(*resource.tooltip) : std::wstring{};
-					row.faded = resource.faded;
-					row.strikeThrough = resource.strikeThrough;
+					row.tooltip = resource.Tooltip() ? ToWide(*resource.Tooltip()) : std::wstring{};
+					row.faded = resource.Faded();
+					row.strikeThrough = resource.StrikeThrough();
 					if (groupKind) {
 						// Keyed by URI *and* group: the same path legitimately has a
 						// row in Staged Changes and one in Changes, and those two
 						// rows stage and unstage different things.
 						const auto operand = operandByGroupAndUri.find(operandKey(*groupKind, uri));
-						if (operand != operandByGroupAndUri.end()) row.operand = operand->second->resource;
+						if (operand != operandByGroupAndUri.end()) row.operand = operand->second->Resource();
 					}
 					const auto found = decorationByUri.find(uri);
 					// A provider we did not publish has no badge of ours, and
 					// inventing one would claim a status nobody reported.
-					row.statusLetter = found == decorationByUri.end() ? L' ' : found->second->letter;
-					if (found != decorationByUri.end()) row.statusColor = GitFileStatusDecorationColor(found->second->status);
+					row.statusLetter = found == decorationByUri.end() ? L' ' : found->second->Letter();
+					if (found != decorationByUri.end()) row.statusColor = GitFileStatusDecorationColor(found->second->Status());
 					row.untracked = remoteSource && found != decorationByUri.end() &&
-						found->second->status == EGitFileStatus::Untracked;
+						found->second->Status() == EGitFileStatus::Untracked;
 					row.label = remoteSource ? row.remotePath :
 						(row.windowsPath.empty() ? uri : RelativeDisplayPath(root, row.windowsPath));
-					const std::wstring_view displayPath = !remoteSource && row.windowsPath.empty() && !resource.resourceUri.Path().empty()
-						? resource.resourceUri.Path() : row.label;
+					const std::wstring_view displayPath = !remoteSource && row.windowsPath.empty() && !resource.ResourceUri().Path().empty()
+						? resource.ResourceUri().Path() : row.label;
 					const auto separator = displayPath.find_last_of(row.windowsPath.empty() ? L"/" : L"/\\");
 					if (separator != displayPath.npos && separator + 1 < displayPath.size()) {
 						row.filename = displayPath.substr(separator + 1);
@@ -3811,7 +3764,8 @@ struct CScmWorkbenchTool::Impl {
 				}
 			}
 		}
-		const bool changed = rows != nextRows || resourceCount != nextResourceCount;
+		const bool changed = resourceCount != nextResourceCount || rows.size() != nextRows.size()
+			|| !std::ranges::equal(rows, nextRows, [](const auto& left, const auto& right) { return left == right; });
 		rows = std::move(nextRows);
 		resourceCount = nextResourceCount;
 		return changed;
@@ -3832,9 +3786,8 @@ struct CScmWorkbenchTool::Impl {
 		if (list == nullptr || !selected) return;
 		for (std::size_t index = 0; index < rows.size(); ++index) {
 			const auto& row = rows[index];
-			if (row.header == selected->header && row.groupKey == selected->groupKey
-				&& (row.header || row.resourceUri == selected->resourceUri)) {
-				(void)::SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(index), 0);
+			if (selected->Matches(row.header, row.groupKey, row.resourceUri)) {
+				cxx::WindowMessage::Send<void>(list, LB_SETCURSEL, index);
 				return;
 			}
 		}
@@ -3846,7 +3799,7 @@ struct CScmWorkbenchTool::Impl {
 		if (suspendRedraw) ::SendMessageW(list, WM_SETREDRAW, FALSE, 0);
 		::SendMessageW(list, LB_RESETCONTENT, 0, 0);
 		for (const auto& row : rows) {
-			::SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.label.c_str()));
+			cxx::WindowMessage::Send<void>(list, LB_ADDSTRING, 0, row.label.c_str());
 		}
 		::SendMessageW(list, LB_SETITEMHEIGHT, 0, icons::ScaleDip(kRepositoryRowHeightDip, dpi));
 		RestoreListSelection(selected);
@@ -3865,7 +3818,7 @@ struct CScmWorkbenchTool::Impl {
 		if (remoteSource) return RequestRemoteDiff(row);
 		// The published command is the resource's real activation contract; the
 		// file callback is the fallback for a host that does not recognize it.
-		if (row.command && RunCommand(row.command->command, row.command->argumentsJson)) return;
+		if (row.command && RunCommand(row.command->Id(), row.command->ArgumentsJson())) return;
 		if (activateFile && !row.windowsPath.empty()) activateFile(row.windowsPath);
 	}
 	void ActivateSelection() {
@@ -3876,16 +3829,16 @@ struct CScmWorkbenchTool::Impl {
 	}
 	//! Run one chosen menu entry against the row it was built for.
 	void InvokeMenuItem(const GitMenuItem& item, const ScmRow& row) {
-		if (remoteSource || item.commandId.empty()) return;
+		if (remoteSource || item.CommandId().empty()) return;
 		// The row's own published command already carries its payload, so the open
 		// entry runs exactly what a double-click runs, fallback included.
-		if (row.command && row.command->command == item.commandId) { ActivateRow(row); return; }
+		if (row.command && row.command->Id() == item.CommandId()) { ActivateRow(row); return; }
 		// A resource-scoped command names the one row the menu was opened on. A
 		// group-scoped one takes no arguments at all: upstream's `stageAll` and
 		// friends read the repository's own groups, and so do ours.
 		std::string arguments;
 		if (!row.header && row.operand) arguments = BuildGitStageArguments({ *row.operand });
-		(void)RunCommand(item.commandId, arguments);
+		(void)RunCommand(item.CommandId(), arguments);
 	}
 	//!
 	//! @brief Track one of upstream's menu models and return the chosen entry.
@@ -3902,12 +3855,12 @@ struct CScmWorkbenchTool::Impl {
 		const HMENU menu = ::CreatePopupMenu();
 		if (menu == nullptr) return std::nullopt;
 		for (std::size_t position = 0; position < items.size(); ++position) {
-			if (items[position].separator) {
+			if (items[position].Separator()) {
 				::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 				continue;
 			}
 			::AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(position + 1),
-				items[position].title.c_str());
+				items[position].Title().c_str());
 		}
 		// The owning window must be foreground or the menu never sees its own
 		// dismissal; the trailing `WM_NULL` is that requirement's documented half.
@@ -3937,8 +3890,7 @@ struct CScmWorkbenchTool::Impl {
 			index = static_cast<int>(::SendMessageW(graphList, LB_GETCURSEL, 0, 0));
 			if (index < 0) return;
 			RECT item{};
-			if (::SendMessageW(graphList, LB_GETITEMRECT, static_cast<WPARAM>(index),
-					reinterpret_cast<LPARAM>(&item)) == LB_ERR) {
+			if (ApiWrap::List_GetItemRect(graphList, index, &item) == LB_ERR) {
 				return;
 			}
 			POINT anchor{ item.left, item.bottom };
@@ -3951,15 +3903,15 @@ struct CScmWorkbenchTool::Impl {
 				MAKELPARAM(static_cast<WORD>(client.x), static_cast<WORD>(client.y)));
 			if (HIWORD(hit) != 0) return;
 			index = static_cast<int>(LOWORD(hit));
-			::SendMessageW(graphList, LB_SETCURSEL, static_cast<WPARAM>(index), 0);
+			cxx::WindowMessage::Send<void>(graphList, LB_SETCURSEL, index);
 		}
 		if (index < 0 || static_cast<std::size_t>(index) >= history.size()) return;
 		// A copy of the id, not a reference into `history`: `TrackPopupMenu` pumps
 		// messages, so a refresh can replace the page while the menu is open.
 		const std::wstring historyItemId = history[static_cast<std::size_t>(index)].id;
 		const auto chosen = TrackMenu(BuildGitHistoryItemContextMenu(text), screen);
-		if (!chosen || chosen->commandId.empty() || !runCommand) return;
-		(void)RunCommand(chosen->commandId, BuildGitHistoryItemArguments(historyItemId));
+		if (!chosen || chosen->CommandId().empty() || !runCommand) return;
+		(void)RunCommand(chosen->CommandId(), BuildGitHistoryItemArguments(historyItemId));
 	}
 	//! The repository row toolbar's `...`: `scm/title`'s secondary actions.
 	void ShowTitleOverflowMenu(POINT screen)
@@ -3969,17 +3921,18 @@ struct CScmWorkbenchTool::Impl {
 		auto secondary = BuildGitScmTitleOverflowMenu(text);
 		std::erase_if(secondary, [&](const GitMenuItem& item) {
 			return std::ranges::any_of(items, [&](const GitMenuItem& moved) {
-				return item.commandId == moved.commandId && item.argumentsJson == moved.argumentsJson;
+				return item.SameInvocation(moved);
 			});
 		});
 		if (!items.empty() && !secondary.empty()) items.push_back({ {}, {}, true });
-		for (auto& item : secondary) {
-			item.argumentsJson.clear();
-			items.push_back(std::move(item));
-		}
+		// Only moved primary actions carry their original arguments. A
+		// secondary title command routes with no explicit JSON payload.
+		std::ranges::transform(secondary, std::back_inserter(items), [](const GitMenuItem& item) {
+			return GitMenuItem{ item.CommandId(), item.Title(), item.Separator(), std::string{} };
+		});
 		const auto chosen = TrackMenu(items, screen);
-		if (!chosen || chosen->commandId.empty() || !runCommand) return;
-		(void)RunCommand(chosen->commandId, chosen->argumentsJson);
+		if (!chosen || chosen->CommandId().empty() || !runCommand) return;
+		(void)RunCommand(chosen->CommandId(), chosen->ArgumentsJson());
 	}
 	//!
 	//! @brief `scm/resourceState/context` and `scm/resourceGroup/context`, tracked.
@@ -3994,8 +3947,7 @@ struct CScmWorkbenchTool::Impl {
 			index = static_cast<int>(::SendMessageW(list, LB_GETCURSEL, 0, 0));
 			if (index < 0) return;
 			RECT item{};
-			if (::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-					reinterpret_cast<LPARAM>(&item)) == LB_ERR) {
+			if (ApiWrap::List_GetItemRect(list, index, &item) == LB_ERR) {
 				return;
 			}
 			POINT anchor{ item.left, item.bottom };
@@ -4012,7 +3964,7 @@ struct CScmWorkbenchTool::Impl {
 			index = static_cast<int>(LOWORD(hit));
 			// Selecting first is what makes the row the user sees and the row the
 			// command receives the same row, exactly as VS Code's list does.
-			::SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(index), 0);
+			cxx::WindowMessage::Send<void>(list, LB_SETCURSEL, index);
 		}
 		if (index < 0 || static_cast<std::size_t>(index) >= rows.size()) return;
 		// A copy, not a reference: `TrackPopupMenu` pumps messages, so a refresh
@@ -4041,23 +3993,23 @@ struct CScmWorkbenchTool::Impl {
 		const HMENU menu = ::CreatePopupMenu();
 		if (menu == nullptr) return;
 		for (std::size_t position = 0; position < items.size(); ++position) {
-			if (items[position].separator) {
+			if (items[position].Separator()) {
 				::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 				continue;
 			}
-			std::wstring title = items[position].title;
+			std::wstring title = items[position].Title();
 			if (text) {
 				const auto localize = [this, &title](EScmTextKey key) {
 					if (std::wstring localized = text(key, {}); !localized.empty()) title = std::move(localized);
 				};
-				if (items[position].commandId == "git.openChange") localize(EScmTextKey::GitOpenChanges);
-				else if (items[position].commandId == "git.openFile") localize(EScmTextKey::GitOpenFile);
-				else if (items[position].commandId == "git.stage") localize(EScmTextKey::GitStageChanges);
-				else if (items[position].commandId == "git.unstage") localize(EScmTextKey::GitUnstageChanges);
-				else if (items[position].commandId == "git.clean") localize(EScmTextKey::GitDiscardChanges);
-				else if (items[position].commandId == "git.stageAll") localize(EScmTextKey::GitStageAllChanges);
-				else if (items[position].commandId == "git.unstageAll") localize(EScmTextKey::GitUnstageAllChanges);
-				else if (items[position].commandId == "git.cleanAll") localize(EScmTextKey::GitDiscardAllChanges);
+				if (items[position].CommandId() == "git.openChange") localize(EScmTextKey::GitOpenChanges);
+				else if (items[position].CommandId() == "git.openFile") localize(EScmTextKey::GitOpenFile);
+				else if (items[position].CommandId() == "git.stage") localize(EScmTextKey::GitStageChanges);
+				else if (items[position].CommandId() == "git.unstage") localize(EScmTextKey::GitUnstageChanges);
+				else if (items[position].CommandId() == "git.clean") localize(EScmTextKey::GitDiscardChanges);
+				else if (items[position].CommandId() == "git.stageAll") localize(EScmTextKey::GitStageAllChanges);
+				else if (items[position].CommandId() == "git.unstageAll") localize(EScmTextKey::GitUnstageAllChanges);
+				else if (items[position].CommandId() == "git.cleanAll") localize(EScmTextKey::GitDiscardAllChanges);
 			}
 			::AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(position + 1), title.c_str());
 		}
@@ -4074,10 +4026,10 @@ struct CScmWorkbenchTool::Impl {
 	}
 };
 
-LRESULT CALLBACK CScmWorkbenchTool::InputSubclassProc(HWND window, UINT message, WPARAM wParam,
-	LPARAM lParam, UINT_PTR id, DWORD_PTR data)
+LRESULT CALLBACK CScmWorkbenchTool::InputSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data)
 {
-	auto* const impl = reinterpret_cast<Impl*>(data);
+	auto* const impl = std::bit_cast<Impl*>(data);
 	if (message == WM_NCDESTROY) {
 		::RemoveWindowSubclass(window, &CScmWorkbenchTool::InputSubclassProc, id);
 		return ::DefSubclassProc(window, message, wParam, lParam);
@@ -4122,13 +4074,13 @@ LRESULT CALLBACK CScmWorkbenchTool::InputSubclassProc(HWND window, UINT message,
 	// rectangle. Establish the same color WM_CTLCOLOREDIT hands the control, and
 	// let the control draw its own line over it, exactly as PaintChangesListFrame
 	// fills before drawing rows.
-	const HBRUSH background = ::CreateSolidBrush(impl->palette.inputBackground.ToColorRef());
+	const HBRUSH background = ::CreateSolidBrush(impl->palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 	if (background != nullptr) {
 		::FillRect(dc, &client, background);
 		::DeleteObject(background);
 	}
 	const int nativeState = ::SaveDC(dc);
-	(void)::DefSubclassProc(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc),
+	(void)::DefSubclassProc(window, WM_PRINTCLIENT, cxx::WindowMessage::ToWord(dc),
 		PRF_CLIENT | PRF_ERASEBKGND);
 	if (nativeState != 0) (void)::RestoreDC(dc, nativeState);
 
@@ -4141,7 +4093,7 @@ LRESULT CALLBACK CScmWorkbenchTool::InputSubclassProc(HWND window, UINT message,
 	// the input instead of wrapping and making the short input look top-heavy.
 	RECT bounds = impl->inputFormattingRect;
 	::SetBkMode(dc, TRANSPARENT);
-	::SetTextColor(dc, impl->palette.descriptionText.ToColorRef());
+	::SetTextColor(dc, impl->palette.Color(theme::ColorRole::DescriptionText).ToColorRef());
 	::DrawTextW(dc, impl->inputModel.placeholder.c_str(), -1, &bounds,
 		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 	if (previousFont != nullptr) ::SelectObject(dc, previousFont);
@@ -4152,10 +4104,10 @@ LRESULT CALLBACK CScmWorkbenchTool::InputSubclassProc(HWND window, UINT message,
 	return 0;
 }
 
-LRESULT CALLBACK CScmWorkbenchTool::ListSubclassProc(HWND window, UINT message, WPARAM wParam,
-	LPARAM lParam, UINT_PTR id, DWORD_PTR data)
+LRESULT CALLBACK CScmWorkbenchTool::ListSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data)
 {
-	auto* const impl = reinterpret_cast<Impl*>(data);
+	auto* const impl = std::bit_cast<Impl*>(data);
 	if (message == WM_NCDESTROY) {
 		::RemoveWindowSubclass(window, &CScmWorkbenchTool::ListSubclassProc, id);
 		return ::DefSubclassProc(window, message, wParam, lParam);
@@ -4255,7 +4207,7 @@ LRESULT CALLBACK CScmWorkbenchTool::ListSubclassProc(HWND window, UINT message, 
 CScmWorkbenchTool::CScmWorkbenchTool() : m_impl(std::make_unique<Impl>()) {}
 CScmWorkbenchTool::~CScmWorkbenchTool() { Close(); }
 
-bool CScmWorkbenchTool::Create(HWND parent)
+bool CScmWorkbenchTool::Create(cxx::WindowMessage::Handle parent)
 {
 	if (m_impl->closed || m_impl->window || !parent) return false;
 	auto instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
@@ -4267,16 +4219,19 @@ bool CScmWorkbenchTool::Create(HWND parent)
 	if (!m_impl->window) return false;
 	m_impl->list = ::CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT
 		| LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
-		0, 0, 0, 0, m_impl->window, reinterpret_cast<HMENU>(1), instance, nullptr);
+		0, 0, 0, 0, m_impl->window, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kListControlId)), instance, nullptr);
 	if (!m_impl->list) { Close(); return false; }
-	(void)::SetWindowSubclass(m_impl->list, &CScmWorkbenchTool::ListSubclassProc, 1,
-		reinterpret_cast<DWORD_PTR>(m_impl.get()));
+	if (!::SetWindowSubclass(m_impl->list, &CScmWorkbenchTool::ListSubclassProc,
+		static_cast<UINT_PTR>(kListControlId), std::bit_cast<DWORD_PTR>(m_impl.get()))) {
+		Close();
+		return false;
+	}
 	// The list keeps WS_VSCROLL for keyboard semantics, while the overlay derives
 	// its geometry from the stable row count/height/top-index contract. LISTBOX
 	// SCROLLINFO can lag a resize by one paint and must not be presentation truth.
 	Impl* const impl = m_impl.get();
 	(void)m_impl->listScrollbar.Create(m_impl->window, m_impl->list, [impl](int topRow) {
-		if (impl->list != nullptr) (void)::SendMessageW(impl->list, LB_SETTOPINDEX, static_cast<WPARAM>(topRow), 0);
+		if (impl->list != nullptr) cxx::WindowMessage::Send<void>(impl->list, LB_SETTOPINDEX, topRow);
 	}, controls::OverlayScrollbarSource::ExplicitModel);
 	m_impl->listScrollbar.SetHideNativeBar(true);
 	// The Graph is a second owner-drawn list rather than a hand-scrolled canvas,
@@ -4287,11 +4242,14 @@ bool CScmWorkbenchTool::Create(HWND parent)
 		0, 0, 0, 0, m_impl->window,
 		reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kGraphControlId)), instance, nullptr);
 	if (!m_impl->graphList) { Close(); return false; }
-	(void)::SetWindowSubclass(m_impl->graphList, &CScmWorkbenchTool::ListSubclassProc,
-		static_cast<UINT_PTR>(kGraphControlId), reinterpret_cast<DWORD_PTR>(m_impl.get()));
+	if (!::SetWindowSubclass(m_impl->graphList, &CScmWorkbenchTool::ListSubclassProc,
+		static_cast<UINT_PTR>(kGraphControlId), std::bit_cast<DWORD_PTR>(m_impl.get()))) {
+		Close();
+		return false;
+	}
 	(void)m_impl->graphScrollbar.Create(m_impl->window, m_impl->graphList, [impl](int topRow) {
 		if (impl->graphList != nullptr) {
-			(void)::SendMessageW(impl->graphList, LB_SETTOPINDEX, static_cast<WPARAM>(topRow), 0);
+			cxx::WindowMessage::Send<void>(impl->graphList, LB_SETTOPINDEX, topRow);
 		}
 	}, controls::OverlayScrollbarSource::ExplicitModel);
 	m_impl->graphScrollbar.SetHideNativeBar(true);
@@ -4303,15 +4261,18 @@ bool CScmWorkbenchTool::Create(HWND parent)
 		0, 0, 0, 0, m_impl->window,
 		reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kInputControlId)), instance, nullptr);
 	if (!m_impl->input) { Close(); return false; }
-	(void)::SetWindowSubclass(m_impl->input, &CScmWorkbenchTool::InputSubclassProc,
-		static_cast<UINT_PTR>(kInputControlId), reinterpret_cast<DWORD_PTR>(m_impl.get()));
+	if (!::SetWindowSubclass(m_impl->input, &CScmWorkbenchTool::InputSubclassProc,
+		static_cast<UINT_PTR>(kInputControlId), std::bit_cast<DWORD_PTR>(m_impl.get()))) {
+		Close();
+		return false;
+	}
 	m_impl->welcomeDetailsButton = ::CreateWindowExW(0, L"BUTTON", L"",
 		WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
 		0, 0, 0, 0, m_impl->window,
 		reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kWelcomeDetailsControlId)), instance, nullptr);
 	if (m_impl->welcomeDetailsButton == nullptr
 		|| !::SetWindowSubclass(m_impl->welcomeDetailsButton, &Impl::WelcomeDetailsSubclassProc,
-			static_cast<UINT_PTR>(kWelcomeDetailsControlId), reinterpret_cast<DWORD_PTR>(m_impl.get()))) {
+			static_cast<UINT_PTR>(kWelcomeDetailsControlId), std::bit_cast<DWORD_PTR>(m_impl.get()))) {
 		Close();
 		return false;
 	}
@@ -4322,8 +4283,10 @@ bool CScmWorkbenchTool::Create(HWND parent)
 		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
 		m_impl->window, nullptr, instance, nullptr);
 	if (m_impl->tooltip) ::SendMessageW(m_impl->tooltip, TTM_SETMAXTIPWIDTH, 0, 640);
-	m_impl->NotifyWindow(m_impl->window, true);
-	m_impl->Start();
+	if (!m_impl->Start()) {
+		Close();
+		return false;
+	}
 	Refresh();
 	return true;
 }
@@ -4337,16 +4300,8 @@ void CScmWorkbenchTool::Layout(const RECT& rect, unsigned int dpi)
 	const bool fontChanged = m_impl->font.Dpi() != m_impl->dpi;
 	if (fontChanged) {
 		(void)m_impl->font.Recreate(theme::ThemeFontKind::Chrome, m_impl->dpi);
-		::SendMessageW(m_impl->list, WM_SETFONT, reinterpret_cast<WPARAM>(m_impl->font.Get()), FALSE);
-		if (m_impl->graphList) {
-			::SendMessageW(m_impl->graphList, WM_SETFONT, reinterpret_cast<WPARAM>(m_impl->font.Get()), FALSE);
-		}
-		if (m_impl->input) {
-			::SendMessageW(m_impl->input, WM_SETFONT, reinterpret_cast<WPARAM>(m_impl->font.Get()), FALSE);
-		}
-		if (m_impl->welcomeDetailsButton) {
-			::SendMessageW(m_impl->welcomeDetailsButton, WM_SETFONT,
-				reinterpret_cast<WPARAM>(m_impl->font.Get()), FALSE);
+		for (const auto control : { m_impl->list, m_impl->graphList, m_impl->input, m_impl->welcomeDetailsButton }) {
+			if (control) cxx::WindowMessage::Send<void>(control, WM_SETFONT, m_impl->font.Get(), FALSE);
 		}
 	}
 	::SetWindowPos(m_impl->window, nullptr, rect.left, rect.top,
@@ -4437,24 +4392,13 @@ void CScmWorkbenchTool::Close()
 	// surviving handle would keep advertising a repository nobody is watching.
 	if (m_impl->publisher) { (void)m_impl->publisher->Retract(); m_impl->publisher.reset(); }
 	m_impl->service = nullptr;
-	m_impl->outputSink.service = nullptr;
-	{
-		// A refresh already in flight may finish its log append; a refresh that
-		// picks its snapshot up after Close must observe "log nothing".
-		std::lock_guard lock(m_impl->shared->mutex);
-		m_impl->shared->outputSink.service = nullptr;
-	}
+	// An in-flight read owns its prior sink. Future passes must not log.
+	m_impl->shared->SetOutput(nullptr);
+	m_impl->outputSink = {};
 	m_impl->rows.clear();
 	m_impl->resourceCount = 0;
 	m_impl->inputModel = {};
-	m_impl->NotifyWindow(nullptr, false);
-	::SetEvent(m_impl->shared->stop);
-	::SetEvent(m_impl->shared->wake);
-	if (m_impl->worker.joinable() && m_impl->workerRetirement) {
-		(void)workbench::WorkerRetirementService::Instance().Retire(
-			std::move(m_impl->worker), std::move(*m_impl->workerRetirement), m_impl->shared);
-		m_impl->workerRetirement.reset();
-	}
+	m_impl->StopWorker();
 	m_impl->shared.reset();
 	m_impl->bandSegments.clear();
 	m_impl->band = {};
@@ -4483,13 +4427,9 @@ void CScmWorkbenchTool::SetRoot(std::wstring root)
 	if (m_impl->closed || !m_impl->shared || m_impl->root == root) return;
 	m_impl->root = std::move(root);
 	if (m_impl->remoteSource) return;
-	{
-		std::lock_guard lock(m_impl->shared->mutex);
-		m_impl->shared->root = m_impl->root;
-		++m_impl->shared->generation;
-	}
+	m_impl->shared->SetRepository(m_impl->root, false);
 	m_impl->ResetForRootChange();
-	if (!m_impl->closed && m_impl->shared->wake) ::SetEvent(m_impl->shared->wake);
+	if (!m_impl->closed && m_impl->shared) m_impl->shared->Wake();
 }
 void CScmWorkbenchTool::SetRemoteSource(remote::RemoteDevelopment* source, std::uint64_t epoch,
 	std::function<void(remote::RemoteGitDiff)> openPatch, std::function<void(std::wstring)> openUntracked,
@@ -4527,12 +4467,7 @@ void CScmWorkbenchTool::SetRemoteSource(remote::RemoteDevelopment* source, std::
 	m_impl->diffIssue.clear();
 	m_impl->partialStatus = false;
 	m_impl->listPointerDownIndex = -1;
-	{
-		std::lock_guard lock(m_impl->shared->mutex);
-		m_impl->shared->remoteSelected = source != nullptr;
-		m_impl->shared->root = source ? std::wstring{} : m_impl->root;
-		++m_impl->shared->generation;
-	}
+	m_impl->shared->SetRepository(source ? std::wstring{} : m_impl->root, source != nullptr);
 	m_impl->ResetForRootChange();
 	if (m_impl->window) Refresh();
 }
@@ -4658,13 +4593,9 @@ void CScmWorkbenchTool::SetSourceControlService(SourceControlService* service)
 void CScmWorkbenchTool::SetGitOutputSink(GitOutputSink sink)
 {
 	if (m_impl->closed) return;
+	auto snapshot = std::make_shared<const GitOutputSink>(sink);
 	m_impl->outputSink = std::move(sink);
-	if (m_impl->shared) {
-		// Same lock as root and generation: the worker snapshots the three of
-		// them together, so a sink never pairs with a stale generation.
-		std::lock_guard lock(m_impl->shared->mutex);
-		m_impl->shared->outputSink = m_impl->outputSink;
-	}
+	if (m_impl->shared) m_impl->shared->SetOutput(std::move(snapshot));
 	// The sink can arrive after the provider started; activation-time channel
 	// creation fires from whichever ordering happens second.
 	m_impl->EnsureGitChannel();
@@ -4675,14 +4606,7 @@ void CScmWorkbenchTool::Refresh()
 {
 	if (m_impl->closed) return;
 	if (m_impl->remoteSource) return m_impl->RequestRemoteStatus();
-	if (!m_impl->shared->wake) return;
-	{
-		// A manual refresh supersedes work already in flight. The timer does not
-		// advance this value, so an ordinary periodic refresh remains publishable.
-		std::lock_guard lock(m_impl->shared->mutex);
-		++m_impl->shared->generation;
-	}
-	::SetEvent(m_impl->shared->wake);
+	m_impl->shared->Refresh();
 }
 const GitScmState& CScmWorkbenchTool::State() const noexcept { return m_impl->state; }
 std::size_t CScmWorkbenchTool::OpenRepositoryCount() const noexcept
@@ -4715,20 +4639,30 @@ void CScmWorkbenchTool::SetCommitMessage(std::wstring value)
 	m_impl->WriteInputText(m_impl->inputModel.value);
 	m_impl->UpdateInputHeight();
 }
-HWND CScmWorkbenchTool::GetHwnd() const noexcept { return m_impl->window; }
+cxx::WindowMessage::Handle CScmWorkbenchTool::GetHwnd() const noexcept { return m_impl->window; }
 
-LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CScmWorkbenchTool::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
-		auto* self = static_cast<CScmWorkbenchTool*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
-		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+		const auto* create = std::bit_cast<const CREATESTRUCTW*>(lParam);
+		auto* owner = create ? static_cast<CScmWorkbenchTool*>(create->lpCreateParams) : nullptr;
+		if (!owner) return FALSE;
+		::SetLastError(ERROR_SUCCESS);
+		if (!::SetWindowLongPtrW(window, GWLP_USERDATA, std::bit_cast<LONG_PTR>(owner))
+			&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
 	}
-	auto* self = reinterpret_cast<CScmWorkbenchTool*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+	auto* self = std::bit_cast<CScmWorkbenchTool*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (message == WM_NCDESTROY) {
+		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		if (self && self->m_impl && self->m_impl->shared) self->m_impl->shared->Stop();
+		return ::DefWindowProcW(window, message, wParam, lParam);
+	}
 	if (!self || !self->m_impl) return ::DefWindowProcW(window, message, wParam, lParam);
 	auto& impl = *self->m_impl;
 	switch (message) {
 	case WM_MOUSEWHEEL:
-		impl.HandleMouseWheel(wParam, lParam);
+		impl.HandleMouseWheel({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) },
+			LOWORD(wParam), GET_WHEEL_DELTA_WPARAM(wParam));
 		return 0;
 	case WM_SIZE: {
 		const bool previousDefer = impl.deferChildRepaint;
@@ -4756,7 +4690,7 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 		const int height = std::max(0L, client.bottom - client.top);
 		const bool buffered = impl.windowBuffer.Ensure(target, width, height);
 		const HDC dc = buffered ? impl.windowBuffer.Dc() : target;
-		const HBRUSH brush = ::CreateSolidBrush(impl.palette.sideBar.ToColorRef());
+		const HBRUSH brush = ::CreateSolidBrush(impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		::FillRect(dc, &client, brush);
 		::DeleteObject(brush);
 		const HGDIOBJ previousFont = impl.font.Get() ? ::SelectObject(dc, impl.font.Get()) : nullptr;
@@ -4800,7 +4734,7 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 		if (impl.draggingSash) { impl.draggingSash = false; }
 		return 0;
 	case WM_SETCURSOR: {
-		if (reinterpret_cast<HWND>(wParam) != window) break;
+		if (cxx::WindowMessage::Sender(wParam) != window) break;
 		POINT point{};
 		if (!::GetCursorPos(&point) || !::ScreenToClient(window, &point)) break;
 		if (impl.draggingSash || impl.PointInSash(point)) {
@@ -4816,7 +4750,7 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 			::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
 			return TRUE;
 		}
-		if (impl.actionButton && impl.actionButton->enabled && impl.ActionButtonPartAt(point) != 0) {
+		if (impl.actionButton && impl.actionButton->Enabled() && impl.ActionButtonPartAt(point) != 0) {
 			::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
 			return TRUE;
 		}
@@ -4862,9 +4796,9 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 	case WM_CONTEXTMENU: {
 		// The list is a child window, so its own `DefWindowProc` forwards the
 		// message here while `wParam` still names where the gesture landed.
-		const HWND source = reinterpret_cast<HWND>(wParam);
+		const auto source = cxx::WindowMessage::Sender(wParam);
 		if (source != impl.list && source != impl.graphList) break;
-		const bool fromKeyboard = lParam == static_cast<LPARAM>(-1);
+		const bool fromKeyboard = lParam == cxx::WindowMessage::ToLong(-1);
 		const POINT screen{
 			static_cast<LONG>(static_cast<short>(LOWORD(lParam))),
 			static_cast<LONG>(static_cast<short>(HIWORD(lParam))),
@@ -4880,7 +4814,7 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 			impl.DrawWelcomeDetails(*draw);
 			return TRUE;
 		}
-		if (draw != nullptr && draw->CtlID == 1 && draw->hwndItem == impl.list
+		if (draw != nullptr && draw->CtlID == kListControlId && draw->hwndItem == impl.list
 			&& draw->itemID != static_cast<UINT>(-1)) {
 			RECT client{};
 			::GetClientRect(impl.list, &client);
@@ -4910,38 +4844,32 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 	}
 	case WM_CTLCOLORSTATIC: // A disabled EDIT asks for its background through this message.
 	case WM_CTLCOLOREDIT: {
-		if (reinterpret_cast<HWND>(lParam) != impl.input) break;
+		if (cxx::WindowMessage::Sender(lParam) != impl.input) break;
 		const HDC dc = reinterpret_cast<HDC>(wParam);
-		::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
-		::SetBkColor(dc, impl.palette.inputBackground.ToColorRef());
-		::SetDCBrushColor(dc, impl.palette.inputBackground.ToColorRef());
+		::SetTextColor(dc, impl.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+		::SetBkColor(dc, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
+		::SetDCBrushColor(dc, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 		return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 	}
 	case WM_CTLCOLORLISTBOX: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
-		::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
-		::SetBkColor(dc, impl.palette.sideBar.ToColorRef());
-		::SetDCBrushColor(dc, impl.palette.sideBar.ToColorRef());
+		::SetTextColor(dc, impl.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+		::SetBkColor(dc, impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
+		::SetDCBrushColor(dc, impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 	}
 	case WM_COMMAND:
 		if (LOWORD(wParam) == kWelcomeDetailsControlId && HIWORD(wParam) == BN_CLICKED
-			&& reinterpret_cast<HWND>(lParam) == impl.welcomeDetailsButton) {
+			&& cxx::WindowMessage::Sender(lParam) == impl.welcomeDetailsButton) {
 			impl.OpenWelcomeDetails();
 			return 0;
 		}
-		if (LOWORD(wParam) == 1 && HIWORD(wParam) == LBN_DBLCLK) { impl.ActivateSelection(); return 0; }
+		if (LOWORD(wParam) == kListControlId && HIWORD(wParam) == LBN_DBLCLK) { impl.ActivateSelection(); return 0; }
 		if (LOWORD(wParam) == kInputControlId && HIWORD(wParam) == EN_CHANGE) { impl.OnInputChanged(); return 0; }
 		break;
 	case kResultMessage: {
-		auto result = impl.TakeLatest();
-		std::uint64_t generation = 0;
-		{
-			std::lock_guard lock(impl.shared->mutex);
-			generation = impl.shared->generation;
-		}
-		if (result && result->generation == generation) {
-			impl.ApplyWorkerResult(std::move(result));
+		if (!impl.closed && impl.shared) {
+			if (auto current = impl.shared->TakeCurrent()) impl.ApplyWorkerResult(std::move(current));
 		}
 		return 0;
 	}

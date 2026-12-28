@@ -8,25 +8,23 @@
 
 #include "StdAfx.h"
 #include "types/CType.h"
-#include "doc/CEditDoc.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
+#include "mem/CNativeW.h"
 #include "outline/CFuncInfoArr.h"
 
 /* PL/SQL */
-void CType_Sql::InitTypeConfigImp(STypeConfig* pType)
+void CType_Sql::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"PL/SQL" );
-	wcscpy( pType->m_szTypeExts, L"sql,plsql" );
+	defaults.Identify(L"PL/SQL", L"sql,plsql");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"--", -1 );					/* 行コメントデリミタ */
-	pType->m_cBlockComments[0].SetBlockCommentRule( L"/*", L"*/" );	/* ブロックコメントデリミタ */
-	pType->m_nStringType = STRING_LITERAL_PLSQL;					/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
-	wcscpy( pType->m_szIndentChars, L"|★" );						/* その他のインデント対象文字 */
-	pType->m_nKeyWordSetIdx[0] = 2;									/* キーワードセット */
-	pType->m_eDefaultOutline = OUTLINE_PLSQL;						/* アウトライン解析方法 */
+	defaults.LineComment( 0, L"--", -1 );					/* 行コメントデリミタ */
+	defaults.BlockComment(0, L"/*", L"*/" );	/* ブロックコメントデリミタ */
+	defaults.StringType(STRING_LITERAL_PLSQL);					/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
+	defaults.IndentationCharacters(L"|★");						/* その他のインデント対象文字 */
+	defaults.KeywordSet(0, 2);									/* キーワードセット */
+	defaults.OutlineParser(OUTLINE_PLSQL);						/* アウトライン解析方法 */
 }
 
 /*! PL/SQL関数リスト作成 */
@@ -35,7 +33,6 @@ void CDocOutline::MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr )
 	const wchar_t*	pLine;
 	CLogicInt		nLineLen;
 	int			i;
-	int			nCharChars;
 	wchar_t		szWordPrev[100];
 	wchar_t		szWord[100];
 	int			nWordIdx = 0;
@@ -47,19 +44,20 @@ void CDocOutline::MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr )
 	int			nFuncNum;
 	int			nFuncOrProc = 0;
 	int			nParseCnt = 0;
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool bExtEol = IsExtEolEnabled();
 
 	szWordPrev[0] = L'\0';
 	szWord[nWordIdx] = L'\0';
 	nMode = 0;
 	nFuncNum = 0;
 	CLogicInt	nLineCount;
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL( &nLineLen );
+	for( nLineCount = CLogicInt(0); nLineCount <  GetLineCount(); ++nLineCount ){
+		pLine = GetLine(nLineCount, &nLineLen);
+		if (!pLine) break;
 		for( i = 0; i < nLineLen; ++i ){
 			/* 1バイト文字だけを処理する */
 			// 2005-09-02 D.S.Koba GetSizeOfChar
-			nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
+			int nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
 			if( 0 == nCharChars ){
 				nCharChars = 1;
 			}
@@ -166,10 +164,7 @@ void CDocOutline::MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr )
 							  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 							*/
 							CLayoutPoint ptPos;
-							m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-								CLogicPoint(0, nFuncLine - 1),
-								&ptPos
-							);
+							if (!TryLogicToLayout(CLogicPoint(0, nFuncLine - 1), &ptPos)) return;
 							pcFuncInfoArr->AppendData( nFuncLine, ptPos.GetY2() + CLayoutInt(1), szFuncName, nFuncId );
 							nParseCnt = 0;
 						}
@@ -184,10 +179,7 @@ void CDocOutline::MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr )
 								  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 								*/
 								CLayoutPoint ptPos;
-								m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-									CLogicPoint(0, nFuncLine - 1),
-									&ptPos
-								);
+								if (!TryLogicToLayout(CLogicPoint(0, nFuncLine - 1), &ptPos)) return;
 								pcFuncInfoArr->AppendData( nFuncLine, ptPos.GetY2() + CLayoutInt(1) , szFuncName, nFuncId );
 								nParseCnt = 0;
 							}
@@ -201,10 +193,7 @@ void CDocOutline::MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr )
 								  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 								*/
 								CLayoutPoint ptPos;
-								m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-									CLogicPoint(0, nFuncLine - 1),
-									&ptPos
-								);
+								if (!TryLogicToLayout(CLogicPoint(0, nFuncLine - 1), &ptPos)) return;
 								pcFuncInfoArr->AppendData( nFuncLine, ptPos.GetY2() + CLayoutInt(1) , szFuncName, nFuncId );
 								nParseCnt = 0;
 							}
@@ -306,10 +295,7 @@ void CDocOutline::MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr )
 						  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 						*/
 						CLayoutPoint ptPos;
-						m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-							CLogicPoint(0, nFuncLine - 1),
-							&ptPos
-						);
+						if (!TryLogicToLayout(CLogicPoint(0, nFuncLine - 1), &ptPos)) return;
 						pcFuncInfoArr->AppendData( nFuncLine, ptPos.GetY2() + CLayoutInt(1) , szFuncName, nFuncId );
 						nParseCnt = 0;
 					}

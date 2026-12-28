@@ -18,6 +18,8 @@
 */
 #include "StdAfx.h"
 #include "dlg/CDlgPrintSetting.h"
+#include <algorithm>
+#include <climits>
 #include "dlg/CDlgInput1.h"
 #include "func/Funccode.h"		// Stonee, 2001/03/12
 #include "util/shell.h"
@@ -77,71 +79,48 @@ const DWORD p_helpids[] = {	//12500
 	0, 0
 };	//@@@ 2002.01.07 add end MIK
 
-#define IDT_PRINTSETTING 1467
+namespace {
+struct PrintFontLists {
+	const cxx::WindowMessage::Handle halfWidth;
+	const cxx::WindowMessage::Handle fullWidth;
 
-int CALLBACK SetData_EnumFontFamProc(
-	ENUMLOGFONT*	pelf,	// pointer to logical-font data
-	[[maybe_unused]] NEWTEXTMETRIC*	pntm,	// pointer to physical-font data
-	[[maybe_unused]] int				nFontType,	// type of font
-	LPARAM			lParam 	// address of application-defined data
-)
-{
-	CDlgPrintSetting*	pCDlgPrintSetting;
-	HWND				hwndComboFontHan;
-	HWND				hwndComboFontZen;
-	pCDlgPrintSetting = (CDlgPrintSetting*)lParam;
-	hwndComboFontHan = ::GetDlgItem( pCDlgPrintSetting->GetHwnd(), IDC_COMBO_FONT_HAN );
-	hwndComboFontZen = ::GetDlgItem( pCDlgPrintSetting->GetHwnd(), IDC_COMBO_FONT_ZEN );
-
-	/* LOGFONT */
-	ApiWrap::Combo_AddString( hwndComboFontHan, pelf->elfLogFont.lfFaceName );
-	ApiWrap::Combo_AddString( hwndComboFontZen, pelf->elfLogFont.lfFaceName );
-	return 1;
+	static int CALLBACK Add(const LOGFONTW* font, const TEXTMETRICW*, DWORD, cxx::WindowMessage::Long context)
+	{
+		const auto& lists = *reinterpret_cast<const PrintFontLists*>(context);
+		ApiWrap::Combo_AddString(lists.halfWidth, font->lfFaceName);
+		ApiWrap::Combo_AddString(lists.fullWidth, font->lfFaceName);
+		return 1;
+	}
+};
 }
 
-/* モーダルダイアログの表示 */
-int CDlgPrintSetting::DoModal(
-	HINSTANCE		hInstance,
-	HWND			hwndParent,
-	int*			pnCurrentPrintSetting,
-	PRINTSETTING*	pPrintSettingArr,
-	int				nLineNumberColumns
-)
+bool CDlgPrintSetting::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, int& current,
+	std::span<PRINTSETTING, MAX_PRINTSETTINGARR> settings, int lineNumberColumns)
 {
-	int		nRet;
-	int		i;
-	m_nCurrentPrintSetting = *pnCurrentPrintSetting;
-	for( i = 0; i < MAX_PRINTSETTINGARR; ++i ){
-		m_PrintSettingArr[i] = pPrintSettingArr[i];
-	}
-	m_nLineNumberColumns = nLineNumberColumns;
-
-	nRet = (int)CDialog::DoModal( hInstance, hwndParent, IDD_PRINTSETTING, (LPARAM)nullptr );
-	if( FALSE != nRet ){
-		*pnCurrentPrintSetting = m_nCurrentPrintSetting;
-		for( i = 0; i < MAX_PRINTSETTINGARR; ++i ){
-			pPrintSettingArr[i] = m_PrintSettingArr[i];
-		}
-	}
-	return nRet;
+	if (GetHwnd()) return false;
+	m_nCurrentPrintSetting = current >= 0 && current < MAX_PRINTSETTINGARR ? current : 0;
+	std::copy(settings.begin(), settings.end(), m_PrintSettingArr);
+	m_nLineNumberColumns = lineNumberColumns;
+	m_bPrintableLinesAndColumnInvalid = false;
+	const auto result = CDialog::DoModal(instance, parent, IDD_PRINTSETTING);
+	// The child windows no longer borrow our preview fonts.
+	m_headerFont.ReleaseOnDestroy();
+	m_footerFont.ReleaseOnDestroy();
+	if (result != TRUE) return false;
+	std::copy(std::begin(m_PrintSettingArr), std::end(m_PrintSettingArr), settings.begin());
+	current = m_nCurrentPrintSetting;
+	return true;
 }
 
-BOOL CDlgPrintSetting::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgPrintSetting::OnInitDialog()
 {
-	const auto hWndDlg = hwndDlg;
-
-	_SetHwnd( hwndDlg );
+	const auto hWndDlg = GetHwnd();
 
 	/* コンボボックスのユーザー インターフェースを拡張インターフェースにする */
 	ApiWrap::Combo_SetExtendedUI( GetItemHwnd( IDC_COMBO_SETTINGNAME ), TRUE );
 	ApiWrap::Combo_SetExtendedUI( GetItemHwnd( IDC_COMBO_FONT_HAN ), TRUE );
 	ApiWrap::Combo_SetExtendedUI( GetItemHwnd( IDC_COMBO_FONT_ZEN ), TRUE );
 	ApiWrap::Combo_SetExtendedUI( GetItemHwnd( IDC_COMBO_PAPER ), TRUE );
-
-	// タイマーでの更新をやめて、能動的に更新要求する 2013.5.5 aroka
-	// CDialog::OnInitDialogの奥でOnChangeSettingTypeが呼ばれるのでここでは更新要求しない
-	//	::SetTimer( GetHwnd(), IDT_PRINTSETTING, 500, NULL );
-	//UpdatePrintableLineAndColumn();
 
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_FONTHEIGHT,  7,   200);
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_LINESPACE,   0,   150);
@@ -152,32 +131,13 @@ BOOL CDlgPrintSetting::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam 
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_MARGINLX,    0,   50);
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_MARGINRX,    0,   50);
 
-	return CDialog::OnInitDialog( GetHwnd(), wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
-BOOL CDlgPrintSetting::OnDestroy( void )
+BOOL CDlgPrintSetting::OnCbnSelChange(ControlSource control)
 {
-	::KillTimer( GetHwnd(), IDT_PRINTSETTING );
-
-	// フォントの破棄
-	HFONT	hFontOld;
-	hFontOld = (HFONT)::SendMessage(GetItemHwnd( IDC_STATIC_FONT_HEAD ), WM_GETFONT, 0, 0 );
-	if (GetDialogFont() != hFontOld) {
-		::DeleteObject( hFontOld );
-	}
-	hFontOld = (HFONT)::SendMessage(GetItemHwnd( IDC_STATIC_FONT_FOOT ), WM_GETFONT, 0, 0 );
-	if (GetDialogFont() != hFontOld) {
-		::DeleteObject( hFontOld );
-	}
-
-	/* 基底クラスメンバ */
-	return CDialog::OnDestroy();
-}
-
-BOOL CDlgPrintSetting::OnCbnSelChange( [[maybe_unused]] HWND hwndCtl, int wID )
-{
-//	if( GetItemHwnd( IDC_COMBO_SETTINGNAME ) == hwndCtl ){
-	switch( wID ){
+//	if( GetItemHwnd( IDC_COMBO_SETTINGNAME ) == control.sender ){
+	switch( control.id ){
 	case IDC_COMBO_SETTINGNAME:
 		/* 設定のタイプが変わった */
 		OnChangeSettingType( TRUE );
@@ -193,56 +153,31 @@ BOOL CDlgPrintSetting::OnCbnSelChange( [[maybe_unused]] HWND hwndCtl, int wID )
 	return FALSE;
 }
 
+void CDlgPrintSetting::RenameSelectedSetting(int index, std::wstring_view name)
+{
+	// 名前入力中に別の印刷設定に切り替わった場合は変更しない。
+	if (name.empty() || !GetHwnd() || index != m_nCurrentPrintSetting) return;
+	if (m_PrintSettingArr[index].Rename(name) && !PopulateSettings()) CloseDialog(FALSE);
+}
+
 BOOL CDlgPrintSetting::OnBnClicked( int wID )
 {
-	WCHAR			szWork[256];
-	CDlgInput1		cDlgInput1;
-	HWND			hwndComboSettingName;
 	switch( wID ){
 	case IDC_BUTTON_HELP:
 		/* 「印刷ページ設定」のヘルプ */
 		//Stonee, 2001/03/12 第四引数を、機能番号からヘルプトピック番号を調べるようにした
 		MyWinHelp( GetHwnd(), HELP_CONTEXT, ::FuncID_To_HelpContextID(F_PRINT_PAGESETUP) );	// 2006.10.10 ryoji MyWinHelpに変更に変更
 		return TRUE;
-	case IDC_BUTTON_EDITSETTINGNAME:
-		wcscpy( szWork, m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintSettingName );
-		{
-			BOOL bDlgInputResult=cDlgInput1.DoModal(
-				m_hInstance,
-				GetHwnd(),
-				LS(STR_DLGPRNST1),
-				LS(STR_DLGPRNST2),
-				_countof( m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintSettingName ) - 1,
-				szWork
-			);
-			if( !bDlgInputResult ){
-				return TRUE;
-			}
-		}
-		if( szWork[0] != L'\0' ){
-			int		size = _countof(m_PrintSettingArr[0].m_szPrintSettingName) - 1;
-			wcsncpy( m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintSettingName, szWork, size);
-			m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintSettingName[size] = L'\0';
-			/* 印刷設定名一覧 */
-			hwndComboSettingName = GetItemHwnd( IDC_COMBO_SETTINGNAME );
-			ApiWrap::Combo_ResetContent( hwndComboSettingName );
-			int		nSelectIdx;
-			int		i;
-			int		nItemIdx;
-			nSelectIdx = 0;
-			for( i = 0; i < MAX_PRINTSETTINGARR; ++i ){
-				nItemIdx = ApiWrap::Combo_AddString( 
-					hwndComboSettingName,
-					m_PrintSettingArr[i].m_szPrintSettingName
-				);
-				ApiWrap::Combo_SetItemData( hwndComboSettingName, nItemIdx, i );
-				if( i == m_nCurrentPrintSetting ){
-					nSelectIdx = nItemIdx;
-				}
-			}
-			ApiWrap::Combo_SetCurSel( hwndComboSettingName, nSelectIdx );
-		}
+	case IDC_BUTTON_EDITSETTINGNAME: {
+		WCHAR szWork[256];
+		CDlgInput1 cDlgInput1;
+		const int index = m_nCurrentPrintSetting;
+		wcscpy_s(szWork, m_PrintSettingArr[index].Name());
+		if (!cDlgInput1.DoModal(m_hInstance, GetHwnd(), LS(STR_DLGPRNST1), LS(STR_DLGPRNST2),
+			std::size(m_PrintSettingArr[index].Name()) - 1, szWork)) return TRUE;
+		RenameSelectedSetting(index, szWork);
 		return TRUE;
+	}
 	case IDC_BUTTON_FONT_HEAD:
 		{
 			LOGFONT	lf = m_PrintSettingArr[m_nCurrentPrintSetting].m_lfHeader;
@@ -351,9 +286,9 @@ BOOL CDlgPrintSetting::OnStnClicked( int wID )
 	return CDialog::OnStnClicked( wID );
 }
 
-BOOL CDlgPrintSetting::OnEnChange( HWND hwndCtl, int wID )
+BOOL CDlgPrintSetting::OnEnChange(ControlSource control)
 {
-	switch( wID ){
+	switch( control.id ){
 	case IDC_EDIT_FONTHEIGHT:	// フォント幅の最小値が非０のため'12'と入力すると'1'のところで蹴られてしまう 2013.5.5 aroka
 		if( ::GetDlgItemInt( GetHwnd(), IDC_EDIT_FONTHEIGHT, nullptr, FALSE ) >=10 ){	// 二桁以上の場合は領域チェック 2013.5.20 aroka
 			UpdatePrintableLineAndColumn();
@@ -372,7 +307,7 @@ BOOL CDlgPrintSetting::OnEnChange( HWND hwndCtl, int wID )
 		break;
 	}
 	/* 基底クラスメンバ */
-	return CDialog::OnEnChange( hwndCtl, wID );
+	return CDialog::OnEnChange(control);
 }
 
 // IMEのオープン状態復帰用
@@ -396,16 +331,16 @@ static bool isImeUndesirable(int id)
 	}
 }
 
-BOOL CDlgPrintSetting::OnEnSetFocus(HWND hwndCtl, int wID)
+BOOL CDlgPrintSetting::OnEnSetFocus(ControlSource control)
 {
-	if (isImeUndesirable(wID))
-		ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+	if (isImeUndesirable(control.id))
+		ImeSetOpen(control.sender, FALSE, &s_isImmOpenBkup);
 	return 0;
 }
 
-BOOL CDlgPrintSetting::OnEnKillFocus( HWND hwndCtl, int wID )
+BOOL CDlgPrintSetting::OnEnKillFocus(ControlSource control)
 {
-	switch( wID ){
+	switch( control.id ){
 	case IDC_EDIT_FONTHEIGHT:
 	//case IDC_EDIT_LINESPACE:	// EN_CHANGE で計算しているので冗長かな、と思いコメントアウト 2013.5.5 aroka
 	//case IDC_EDIT_DANSUU:
@@ -426,86 +361,72 @@ BOOL CDlgPrintSetting::OnEnKillFocus( HWND hwndCtl, int wID )
 		break;
 	}
 
-	if (isImeUndesirable(wID))
-		ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+	if (isImeUndesirable(control.id))
+		ImeSetOpen(control.sender, s_isImmOpenBkup, nullptr);
 
 	/* 基底クラスメンバ */
-	return CDialog::OnEnKillFocus( hwndCtl, wID );
+	return CDialog::OnEnKillFocus(control);
 }
 
 /* ダイアログデータの設定 */
-void CDlgPrintSetting::SetData( void )
+bool CDlgPrintSetting::PopulateSettings()
 {
-	HDC		hdc;
-	HWND	hwndComboFont;
-	HWND	hwndComboPaper;
-	HWND	hwndComboSettingName;
-	int	i;
-	int	nItemIdx;
-	int	nSelectIdx;
-
-	/* フォント一覧 */
-	hdc = ::GetDC( m_hwndParent );
-	hwndComboFont = GetItemHwnd( IDC_COMBO_FONT_HAN );
-	ApiWrap::Combo_ResetContent( hwndComboFont );
-	hwndComboFont = GetItemHwnd( IDC_COMBO_FONT_ZEN );
-	ApiWrap::Combo_ResetContent( hwndComboFont );
-	::EnumFontFamilies(
-		hdc,
-		nullptr,
-		(FONTENUMPROC)SetData_EnumFontFamProc,
-		(LPARAM)this
-	);
-	::ReleaseDC( m_hwndParent, hdc );
-
-	/* 用紙サイズ一覧 */
-	hwndComboPaper = GetItemHwnd( IDC_COMBO_PAPER );
-	ApiWrap::Combo_ResetContent( hwndComboPaper );
-	// 2006.08.14 Moca 用紙名一覧の重複削除
-	for( i = 0; i < CPrint::m_nPaperInfoArrNum; ++i ){
-		nItemIdx = ApiWrap::Combo_AddString( hwndComboPaper, CPrint::m_paperInfoArr[i].m_pszName );
-		ApiWrap::Combo_SetItemData( hwndComboPaper, nItemIdx, CPrint::m_paperInfoArr[i].m_nId );
+	const auto names = GetItemHwnd(IDC_COMBO_SETTINGNAME);
+	if (!names) return false;
+	ApiWrap::Combo_ResetContent(names);
+	int selection = CB_ERR;
+	for (int index = 0; index < MAX_PRINTSETTINGARR; ++index) {
+		const int row = ApiWrap::Combo_AddString(names, m_PrintSettingArr[index].Name());
+		if (row < 0 || ApiWrap::Combo_SetItemData(names, row, index) == CB_ERR) return false;
+		if (index == m_nCurrentPrintSetting) selection = row;
 	}
+	return selection != CB_ERR && ApiWrap::Combo_SetCurSel(names, selection) != CB_ERR;
+}
 
-	/* 印刷設定名一覧 */
-	hwndComboSettingName = GetItemHwnd( IDC_COMBO_SETTINGNAME );
-	ApiWrap::Combo_ResetContent( hwndComboSettingName );
-	nSelectIdx = 0;
-	for( i = 0; i < MAX_PRINTSETTINGARR; ++i ){
-		nItemIdx = ApiWrap::Combo_AddString( hwndComboSettingName, m_PrintSettingArr[i].m_szPrintSettingName );
-		ApiWrap::Combo_SetItemData( hwndComboSettingName, nItemIdx, i );
-		if( i == m_nCurrentPrintSetting ){
-			nSelectIdx = nItemIdx;
+void CDlgPrintSetting::SetData()
+{
+	{
+		const PrintFontLists lists{ GetItemHwnd(IDC_COMBO_FONT_HAN), GetItemHwnd(IDC_COMBO_FONT_ZEN) };
+		ApiWrap::Combo_ResetContent(lists.halfWidth);
+		ApiWrap::Combo_ResetContent(lists.fullWidth);
+		cxx::ResourceHolder<&::ReleaseDC> dc{ m_hwndParent };
+		dc.reset(::GetDC(m_hwndParent));
+		if (dc) ::EnumFontFamiliesW(dc.get(), nullptr, PrintFontLists::Add, cxx::WindowMessage::ToLong(&lists));
+	}
+	const auto paper = GetItemHwnd(IDC_COMBO_PAPER);
+	ApiWrap::Combo_ResetContent(paper);
+	for (int i = 0; i < CPrint::m_nPaperInfoArrNum; ++i) {
+		const auto& info = CPrint::m_paperInfoArr[i];
+		const auto row = ApiWrap::Combo_AddString(paper, info.m_pszName);
+		if (row < 0 || ApiWrap::Combo_SetItemData(paper, row, info.m_nId) == CB_ERR) {
+			CloseDialog(FALSE);
+			return;
 		}
 	}
-	ApiWrap::Combo_SetCurSel( hwndComboSettingName, nSelectIdx );
-
-	/* 設定のタイプが変わった */
-	OnChangeSettingType( FALSE );
-
-	return;
+	if (!PopulateSettings()) {
+		CloseDialog(FALSE);
+		return;
+	}
+	OnChangeSettingType(FALSE);
 }
 
 /* ダイアログデータの取得 */
 /* TRUE==正常 FALSE==入力エラー */
 int CDlgPrintSetting::GetData( void )
 {
-	HWND	hwndCtrl;
-	int		nIdx1;
-	int		nWork;
-
-	/* フォント一覧 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_FONT_HAN );
-	nIdx1 = ApiWrap::Combo_GetCurSel( hwndCtrl );
-	ApiWrap::Combo_GetLBText( hwndCtrl, nIdx1,
-		m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintFontFaceHan
-	);
-	/* フォント一覧 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_FONT_ZEN );
-	nIdx1 = ApiWrap::Combo_GetCurSel( hwndCtrl );
-	ApiWrap::Combo_GetLBText( hwndCtrl, nIdx1,
-		m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintFontFaceZen
-	);
+	const auto paper = GetItemHwnd(IDC_COMBO_PAPER);
+	const int row = ApiWrap::Combo_GetCurSel(paper);
+	if (row == CB_ERR) return FALSE;
+	const auto paperSize = ApiWrap::Combo_GetItemData(paper, row);
+	if (paperSize == CB_ERR || paperSize < SHRT_MIN || paperSize > SHRT_MAX) return FALSE;
+	int nWork;
+	const auto readFont = [this](int id, auto& destination) {
+		const auto combo = GetItemHwnd(id);
+		const int selected = ApiWrap::Combo_GetCurSel(combo);
+		if (selected != CB_ERR) ApiWrap::Combo_GetLBText(combo, selected, destination);
+	};
+	readFont(IDC_COMBO_FONT_HAN, m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintFontFaceHan);
+	readFont(IDC_COMBO_FONT_ZEN, m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintFontFaceZen);
 
 	m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintFontHeight = ::GetDlgItemInt( GetHwnd(), IDC_EDIT_FONTHEIGHT, nullptr, FALSE );
 	m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintLineSpacing = ::GetDlgItemInt( GetHwnd(), IDC_EDIT_LINESPACE, nullptr, FALSE );
@@ -537,10 +458,7 @@ int CDlgPrintSetting::GetData( void )
 	}
 
 	/* 用紙サイズ一覧 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_PAPER );
-	nIdx1 = ApiWrap::Combo_GetCurSel( hwndCtrl );
-	m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintPaperSize =
-		(short)ApiWrap::Combo_GetItemData( hwndCtrl, nIdx1 );
+	m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintPaperSize = static_cast<short>(paperSize);
 
 	// 用紙の向き
 	// 2006.08.14 Moca 用紙方向コンボボックスを廃止し、ボタンを有効化
@@ -621,33 +539,21 @@ int CDlgPrintSetting::GetData( void )
 /* 設定のタイプが変わった */
 void CDlgPrintSetting::OnChangeSettingType( BOOL bGetData )
 {
-	HWND	hwndComboSettingName;
-	HWND	hwndCtrl;
-	int		nIdx1;
-	int		nItemNum;
-	int		nItemData;
-	int		i;
-
-	if( bGetData ){
-		GetData();
-	}
-
-	hwndComboSettingName = GetItemHwnd( IDC_COMBO_SETTINGNAME );
-	nIdx1 = ApiWrap::Combo_GetCurSel( hwndComboSettingName );
-	if( CB_ERR == nIdx1 ){
-		return;
-	}
-	m_nCurrentPrintSetting = (int)ApiWrap::Combo_GetItemData( hwndComboSettingName, nIdx1 );
-
-	/* フォント一覧 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_FONT_HAN );
-	nIdx1 = ApiWrap::Combo_FindStringExact( hwndCtrl, 0, m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintFontFaceHan );
-	ApiWrap::Combo_SetCurSel( hwndCtrl, nIdx1 );
-
-	/* フォント一覧 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_FONT_ZEN );
-	nIdx1 = ApiWrap::Combo_FindStringExact( hwndCtrl, 0, m_PrintSettingArr[m_nCurrentPrintSetting].m_szPrintFontFaceZen );
-	ApiWrap::Combo_SetCurSel( hwndCtrl, nIdx1 );
+	const auto names = GetItemHwnd(IDC_COMBO_SETTINGNAME);
+	const auto row = ApiWrap::Combo_GetCurSel(names);
+	if (row == CB_ERR) return;
+	const auto index = ApiWrap::Combo_GetItemData(names, row);
+	if (index < 0 || index >= MAX_PRINTSETTINGARR) return;
+	if (bGetData) GetData();
+	m_nCurrentPrintSetting = static_cast<int>(index);
+	const auto& setting = m_PrintSettingArr[m_nCurrentPrintSetting];
+	const auto selectFont = [this](int id, const wchar_t* name) {
+		const auto combo = GetItemHwnd(id);
+		const int selected = ApiWrap::Combo_FindStringExact(combo, 0, name);
+		ApiWrap::Combo_SetCurSel(combo, selected);
+	};
+	selectFont(IDC_COMBO_FONT_HAN, setting.HalfWidthFont());
+	selectFont(IDC_COMBO_FONT_ZEN, setting.FullWidthFont());
 
 	::SetDlgItemInt( GetHwnd(), IDC_EDIT_FONTHEIGHT, m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintFontHeight, FALSE );
 	::SetDlgItemInt( GetHwnd(), IDC_EDIT_LINESPACE, m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintLineSpacing, FALSE );
@@ -655,12 +561,11 @@ void CDlgPrintSetting::OnChangeSettingType( BOOL bGetData )
 	::SetDlgItemInt( GetHwnd(), IDC_EDIT_DANSPACE, m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintDanSpace / 10, FALSE );
 
 	/* 用紙サイズ一覧 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_PAPER );
-	nItemNum = ApiWrap::Combo_GetCount( hwndCtrl );
-	for( i = 0; i < nItemNum; ++i ){
-		nItemData = (int)ApiWrap::Combo_GetItemData( hwndCtrl, i );
-		if( m_PrintSettingArr[m_nCurrentPrintSetting].m_nPrintPaperSize == nItemData ){
-			ApiWrap::Combo_SetCurSel( hwndCtrl, i );
+	const auto paper = GetItemHwnd(IDC_COMBO_PAPER);
+	const int count = ApiWrap::Combo_GetCount(paper);
+	for (int i = 0; i < count; ++i) {
+		if (setting.m_nPrintPaperSize == ApiWrap::Combo_GetItemData(paper, i)) {
+			ApiWrap::Combo_SetCurSel(paper, i);
 			break;
 		}
 	}
@@ -770,29 +675,15 @@ BOOL CDlgPrintSetting::CalcPrintableLineAndColumn()
 {
 	int				nEnableColumns;		/* 行あたりの文字数 */
 	int				nEnableLines;		/* 縦方向の行数 */
-	MYDEVMODE		dmDummy;			// 2003.05.18 かろと 型変更
-	short			nPaperAllWidth;		/* 用紙幅 */
-	short			nPaperAllHeight;	/* 用紙高さ */
-	PRINTSETTING*	pPS;
-
-	/* ダイアログデータの取得 */
-	GetData();
-	pPS = &m_PrintSettingArr[m_nCurrentPrintSetting];
-
-	dmDummy.dmFields = DM_PAPERSIZE | DMORIENT_LANDSCAPE;
-	dmDummy.dmPaperSize = pPS->m_nPrintPaperSize;
-	dmDummy.dmOrientation = pPS->m_nPrintPaperOrientation;
-	/* 用紙の幅、高さ */
-	if( !CPrint::GetPaperSize(
-		&nPaperAllWidth,
-		&nPaperAllHeight,
-		&dmDummy
-	) ){
-	// 2001.12.21 hor GetPaperSize失敗時はそのまま終了
-	//	nPaperAllWidth = 210 * 10;		/* 用紙幅 */
-	//	nPaperAllHeight = 297 * 10;		/* 用紙高さ */
-		return FALSE;
-	}
+	if (!GetData()) return FALSE;
+	// GetPaperSize fills dimensions in its driver record. Keep those computed
+	// values local to the preview and never overwrite the printer selection.
+	auto preview = m_PrintSettingArr[m_nCurrentPrintSetting];
+	preview.PreparePaper();
+	short nPaperAllWidth = 0;
+	short nPaperAllHeight = 0;
+	if (!CPrint::GetPaperSize(&nPaperAllWidth, &nPaperAllHeight, &preview.m_mdmDevMode)) return FALSE;
+	auto* pPS = &preview;
 	/* 行あたりの文字数(行番号込み) */
 	nEnableColumns = CPrint::CalculatePrintableColumns( pPS, nPaperAllWidth, pPS->m_bPrintLineNumber?m_nLineNumberColumns:0 );	/* 印字可能桁数/ページ */
 	/* 縦方向の行数 */
@@ -822,8 +713,11 @@ BOOL CDlgPrintSetting::CalcPrintableLineAndColumn()
 // ダイアログ初期化の途中で EN_CHANGE に反応すると計算がおかしくなるため、関数呼び出しではなくPostMessageで処理 2013.5.5 aroka
 void CDlgPrintSetting::UpdatePrintableLineAndColumn()
 {
-	m_bPrintableLinesAndColumnInvalid = true;
-	::PostMessageA( GetHwnd(), WM_COMMAND, MAKELONG( IDC_STATIC_ENABLECOLUMNS, STN_CLICKED ), (LPARAM)GetItemHwnd( IDC_STATIC_ENABLECOLUMNS ) );
+	if (m_bPrintableLinesAndColumnInvalid) return;
+	const auto columns = GetItemHwnd(IDC_STATIC_ENABLECOLUMNS);
+	if (!columns) return;
+	m_bPrintableLinesAndColumnInvalid = ::PostMessageW(GetHwnd(), WM_COMMAND,
+		MAKEWPARAM(IDC_STATIC_ENABLECOLUMNS, STN_CLICKED), cxx::WindowMessage::ToLong(columns)) != FALSE;
 }
 
 //@@@ 2002.01.18 add start
@@ -837,6 +731,9 @@ LPVOID CDlgPrintSetting::GetHelpIdTable(void)
 void CDlgPrintSetting::SetFontName( int idTxt, int idUse, LOGFONT& lf, int nPointSize )
 {
 	WCHAR	szName[100];
+	const auto label = GetItemHwnd(idTxt);
+	if (!label) return;
+	auto& owner = idTxt == IDC_STATIC_FONT_HEAD ? m_headerFont : m_footerFont;
 	bool	bUseFont = lf.lfFaceName[0] != L'\0';
 
 	CheckDlgButtonBool( GetHwnd(), idUse, bUseFont);
@@ -849,17 +746,9 @@ void CDlgPrintSetting::SetFontName( int idTxt, int idUse, LOGFONT& lf, int nPoin
 		::GetObject( GetDialogFont(), sizeof(LOGFONT), &lfDialogFont );
 		lfCreate.lfHeight = lfDialogFont.lfHeight;
 
-		HFONT	hFontOld = (HFONT)::SendMessage(GetItemHwnd( idTxt ), WM_GETFONT, 0, 0 );
-
-		// 論理フォントを作成
-		HFONT	hFont = ::CreateFontIndirect( &lfCreate );
-		if (hFont) {
-			// フォントの設定
-			::SendMessage( GetItemHwnd( idTxt ), WM_SETFONT, (WPARAM)hFont, MAKELPARAM(FALSE, 0) );
-		}
-		if (GetDialogFont() != hFontOld) {
-			// 古いフォントの破棄
-			::DeleteObject( hFontOld );
+		if (const auto font = ::CreateFontIndirect(&lfCreate)) {
+			cxx::WindowMessage::Send(label, WM_SETFONT, font, FALSE);
+			owner.Adopt(font);
 		}
 
 		// フォント名/サイズの作成
@@ -870,7 +759,9 @@ void CDlgPrintSetting::SetFontName( int idTxt, int idUse, LOGFONT& lf, int nPoin
 					nMM/10, nMM/10);
 	}
 	else {
+		cxx::WindowMessage::Send(label, WM_SETFONT, GetDialogFont(), FALSE);
+		owner.Adopt(nullptr);
 		szName[0] = L'\0';
 	}
-	ApiWrap::DlgItem_SetText( GetHwnd(), idTxt, szName );
+	ApiWrap::Wnd_SetText(label, szName);
 }

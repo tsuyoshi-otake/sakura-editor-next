@@ -33,7 +33,24 @@ enum class TreeTokenText : std::uint8_t {
 //! Number of TreeTokenText values; indexes SenpTreeViewOptions::tokenTexts.
 inline constexpr std::size_t kTreeTokenTextCount = static_cast<std::size_t>(TreeTokenText::ControlBusy) + 1;
 
-struct SenpTreeViewOptions final {
+class SenpTreeViewOptions final {
+public:
+	SenpTreeViewOptions(viewcontainer::SenpViewBodyHost body, std::shared_ptr<SenpTreeProvider> source,
+		std::wstring name, bool singleClick = true)
+		: host(std::move(body)), provider(std::move(source)), title(std::move(name)), expandOnSingleClick(singleClick) {}
+	void SetLocalizedStatusText(std::wstring loading, std::wstring loadMore, std::wstring retry,
+		std::wstring noItems, std::wstring notLoaded, std::wstring unavailable) noexcept {
+		loadingText = std::move(loading); loadMoreText = std::move(loadMore);
+		retryText = std::move(retry); noItemsText = std::move(noItems);
+		notLoadedText = std::move(notLoaded); providerUnavailableText = std::move(unavailable);
+	}
+	void SetLocalizedFailureText(std::array<std::wstring, kTreeFailureReasonCount> reasons,
+		std::array<std::wstring, kTreeTokenTextCount> tokens) noexcept {
+		failureTexts = std::move(reasons);
+		tokenTexts = std::move(tokens);
+	}
+private:
+	friend class CSenpTreeView;
 	viewcontainer::SenpViewBodyHost host;
 	std::shared_ptr<SenpTreeProvider> provider;
 	std::wstring title;
@@ -62,14 +79,14 @@ class CSenpTreeView final : public viewcontainer::ISenpViewBody {
 public:
 	[[nodiscard]] static std::unique_ptr<CSenpTreeView> Create(SenpTreeViewOptions options) noexcept;
 	~CSenpTreeView() override;
-	[[nodiscard]] HWND Window() const noexcept override;
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept override;
 	void Layout(const RECT& bounds, unsigned int dpi) noexcept override;
 	void SetVisible(bool visible) noexcept override;
 	void SetPalette(const theme::ThemePalette& palette, layout::EViewContainerLocation location) noexcept override;
 	[[nodiscard]] bool Focus() noexcept override;
 	[[nodiscard]] bool PreTranslate(MSG& message) noexcept override;
 	void Close() noexcept override;
-	[[nodiscard]] HWND TreeWindow() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle TreeWindow() const noexcept;
 	[[nodiscard]] bool IsUsable() const noexcept;
 	void SetLocalizedStatusText(std::wstring loading, std::wstring loadMore,
 		std::wstring retry, std::wstring noItems, std::wstring notLoaded,

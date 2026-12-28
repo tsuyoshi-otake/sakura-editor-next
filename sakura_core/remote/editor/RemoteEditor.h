@@ -15,6 +15,7 @@
 #include <string_view>
 
 class CEditDoc;
+enum ECodeType : int;
 
 namespace remote {
 
@@ -46,9 +47,11 @@ public:
 	[[nodiscard]] std::optional<std::wstring> WorkingText() const;
 
 	//! Accepts a completed read for exactly this connection and resource.
+	//! A search may pin its decoder. CODE_AUTODETECT in this argument means
+	//! strict remote UTF-8 or BOM UTF-16. Ordinary opens retain profile detection.
 	//! Adopt publishes the native swap to Editor Core. False rolls it back.
 	[[nodiscard]] RemoteFileResult Open(std::wstring path, platform::uri::Uri uri,
-		RemoteContent content, const Adopt& adopt);
+		RemoteContent content, const Adopt& adopt, std::optional<ECodeType> searchEncoding = std::nullopt);
 
 	//! Completion can run inline. A successful result describes the submitted
 	//! snapshot only. The document may already contain newer, dirty edits.

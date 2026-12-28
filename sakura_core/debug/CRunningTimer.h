@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <chrono>
+#include <utility>
 #include <vector>
 
 // 本番コードに組み込まれている時間計測の結果を出力ペインに出したい時にコメントを外して下さい
@@ -70,7 +71,8 @@ public:
 		@param[in]	mode	ログの出力モード
 		@param[in]	name	ログの出力形式
 	*/
-	CRunningTimer( std::wstring_view name = L"", OutputMode mode = OutputMode::OnWriteTrace, OutputStyle style = OutputStyle::Markdown );
+	CRunningTimer() : CRunningTimer(L"") {}
+	explicit CRunningTimer( std::wstring_view name, OutputMode mode = OutputMode::OnWriteTrace, OutputStyle style = OutputStyle::Markdown );
 
 	~CRunningTimer();
 
@@ -108,21 +110,29 @@ public:
 		auto currentTime = GetTime();
 		std::wstring msg;
 		strprintf( msg, fmt.data(), args... );
-		WriteTraceInternal( currentTime, TraceType::Normal, msg );
+		WriteTraceInternal( currentTime, TraceType::Normal, std::move(msg) );
 	}
 
 protected:
 	enum class TraceType { Normal, Enter, ExitScope };
 	using TimePoint = std::chrono::high_resolution_clock::time_point;
-	struct TraceEntry {
-		TraceEntry( TimePoint timePoint, TraceType traceType, std::wstring_view msg ) :
-			m_timePoint( timePoint ),
-			m_traceType( traceType ),
-			m_msg( msg )
-		{}
-		TimePoint		m_timePoint;
-		TraceType		m_traceType;
-		std::wstring	m_msg;
+	// A trace owns its message until delivery, even when the caller passed
+	// a substring or the timer buffers events until scope exit.
+	class TraceEntry final {
+	public:
+		TraceEntry(TimePoint point, TraceType type, std::wstring message) noexcept
+			: m_timePoint(point), m_traceType(type), m_msg(std::move(message)) {}
+
+		void WriteTo(CRunningTimer& timer) const
+		{
+			timer.OutputTrace(m_timePoint, m_traceType, m_msg);
+			timer.m_lastTime = m_timePoint;
+		}
+
+	private:
+		TimePoint m_timePoint;
+		TraceType m_traceType;
+		std::wstring m_msg;
 	};
 
 	static int m_nNestCount;
@@ -131,12 +141,12 @@ protected:
 	static TimePoint GetTime();
 	static double GetElapsedTimeInSeconds( TimePoint from, TimePoint to );
 
-	void WriteTraceInternal( TimePoint currentTime, TraceType traceType, std::wstring_view msg = L"" );
+	void WriteTraceInternal( TimePoint currentTime, TraceType traceType, std::wstring msg = {} );
 	void FlushPendingTraces();
 	void OutputHeader() const;
 	void OutputFooter() const;
 	void OutputTrace( TimePoint currentTime, TraceType traceType, std::wstring_view msg ) const;
-	void Output( std::wstring_view fmt, ... ) const;
+	static void Output( const wchar_t* fmt, ... );
 
 private:
 	TimePoint		m_startTime;				// 計測開始時間

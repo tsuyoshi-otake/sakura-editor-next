@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,30 +28,39 @@ enum class EGitHistoryRefKind : std::uint8_t {
 };
 
 struct GitHistoryRef final {
-	EGitHistoryRefKind kind{ EGitHistoryRefKind::LocalBranch };
+	const EGitHistoryRefKind kind{ EGitHistoryRefKind::LocalBranch };
 	//! The ref's short name (`main`, `origin/main`, `v1.2`), never its full
 	//! `refs/...` path: upstream's badge shows the short name.
-	std::wstring name;
+	const std::wstring name;
 
-	[[nodiscard]] bool operator==(const GitHistoryRef&) const = default;
+	[[nodiscard]] bool operator==(const GitHistoryRef& other) const
+	{
+		return kind == other.kind && name == other.name;
+	}
 };
 
 //! One `ISCMHistoryItem`.
 struct GitHistoryItem final {
-	std::wstring id;
-	std::vector<std::wstring> parentIds;
-	std::wstring subject;
+	const std::wstring id;
+	const std::vector<std::wstring> parentIds;
+	const std::wstring subject;
 	//! The commit's full message (`%B`), which is what upstream's `Copy Commit
 	//! Message` puts on the clipboard. Kept separate from `subject` because a
 	//! one-line row and a clipboard payload are not the same text.
-	std::wstring message;
-	std::wstring authorName;
-	std::wstring authorEmail;
+	const std::wstring message;
+	const std::wstring authorName;
+	const std::wstring authorEmail;
 	//! Author date, seconds since the epoch, as `%at` reports it.
-	std::int64_t authorTimestamp{};
-	std::vector<GitHistoryRef> refs;
+	const std::int64_t authorTimestamp{};
+	const std::vector<GitHistoryRef> refs;
 
-	[[nodiscard]] bool operator==(const GitHistoryItem&) const = default;
+	[[nodiscard]] bool operator==(const GitHistoryItem& other) const
+	{
+		return id == other.id && parentIds == other.parentIds
+			&& subject == other.subject && message == other.message
+			&& authorName == other.authorName && authorEmail == other.authorEmail
+			&& authorTimestamp == other.authorTimestamp && refs == other.refs;
+	}
 };
 
 //!
@@ -90,21 +100,34 @@ constexpr wchar_t kGitHistoryRecordSeparator = L'\x1e';
 //! free of colours.
 //!
 struct ScmGraphSwimlane final {
-	std::wstring id;
-	std::size_t colorIndex{};
+	const std::wstring id;
+	const std::size_t colorIndex{};
 
-	[[nodiscard]] bool operator==(const ScmGraphSwimlane&) const = default;
+	[[nodiscard]] bool operator==(const ScmGraphSwimlane& other) const
+	{
+		return id == other.id && colorIndex == other.colorIndex;
+	}
 };
 
-//! What one rendered row needs: the lanes entering it from above, the lanes
-//! leaving it below, and where its own commit circle sits.
+//! Each boundary belongs to the row above it. The next row reads the same
+//! lanes, including intentional duplicate lanes converging at a shared parent.
 struct ScmGraphRow final {
-	std::vector<ScmGraphSwimlane> inputSwimlanes;
-	std::vector<ScmGraphSwimlane> outputSwimlanes;
-	std::size_t circleLane{};
-	std::size_t circleColorIndex{};
+	const std::vector<ScmGraphSwimlane> outputSwimlanes;
+	const std::size_t circleLane{};
+	const std::size_t circleColorIndex{};
 
-	[[nodiscard]] bool operator==(const ScmGraphRow&) const = default;
+	[[nodiscard]] static std::span<const ScmGraphSwimlane> InputSwimlanes(
+		std::span<const ScmGraphRow> preceding) noexcept
+	{
+		if (preceding.empty()) return {};
+		return preceding.back().outputSwimlanes;
+	}
+
+	[[nodiscard]] bool operator==(const ScmGraphRow& other) const
+	{
+		return outputSwimlanes == other.outputSwimlanes && circleLane == other.circleLane
+			&& circleColorIndex == other.circleColorIndex;
+	}
 };
 
 //! How many distinct lane colours the model cycles through. It is upstream's

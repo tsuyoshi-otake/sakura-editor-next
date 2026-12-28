@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "workbench/ports/PortTunnel.h"
 
 #include "cxx/ResourceHolder.hpp"
 #include "platform/process/BoundedProcessRunner.h"
 #include "remote/session/RemoteProcess.h"
+#include <numeric>
 #include <winsock.h>
 
 #include <algorithm>
@@ -185,8 +187,12 @@ public:
 		const auto length = ::GetSystemDirectoryW(system, MAX_PATH);
 		if (!length || length >= MAX_PATH) return false;
 		using platform::process::QuoteWindowsArgument;
-		auto command = QuoteWindowsArgument(launch.executable);
-		for (const auto& argument : launch.arguments) command += L" " + QuoteWindowsArgument(argument);
+		auto command = std::accumulate(launch.arguments.begin(), launch.arguments.end(),
+			QuoteWindowsArgument(launch.executable), [](std::wstring prefix, const auto& argument) {
+				prefix.push_back(L' ');
+				prefix += platform::process::QuoteWindowsArgument(argument);
+				return prefix;
+			});
 		if (launch.identity) {
 			const auto agent = remote::RemoteAgentSource();
 			if (agent.empty()) return false;
@@ -238,20 +244,10 @@ public:
 		info.StartupInfo.hStdError = error.get();
 		info.lpAttributeList = list.Create(handles);
 		if (!info.lpAttributeList) return false;
-		PROCESS_INFORMATION process{};
 		auto environment = remote::RemoteClientEnvironment(system);
 		if (environment.empty()) return false;
-		if (!::CreateProcessW(launch.executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-			EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-			environment.data(), system, &info.StartupInfo, &process)) return false;
-		m_process.reset(process.hProcess);
-		Handle thread(process.hThread);
-		if (!::AssignProcessToJobObject(m_job.get(), m_process.get())) {
-			(void)::TerminateProcess(m_process.get(), 1);
-			return false;
-		}
-		if (::ResumeThread(thread.get()) == DWORD(-1)) return false;
-		return true;
+		return platform::process::ChildProcessLaunch::Redirected(m_process,
+			launch.executable.c_str(), command.data(), info, system, environment.data(), m_job.get());
 	}
 
 	// A single bounded response. The worker still owns the pre-listen socket.
@@ -260,7 +256,7 @@ public:
 		if (m_received.empty() || m_received.find('\n') != m_received.size() - 1) return false;
 		const auto parsed = platform::serialization::CJsoncDocument::Parse(m_received);
 		if (!parsed.Succeeded()) return false;
-		const auto* proof = std::get_if<remote::RemoteObject>(&parsed.value->Value());
+		const auto* proof = std::get_if<remote::RemoteObject>(&parsed.Document()->Value());
 		const auto uri = remote::RemoteFileUri(expected.options);
 		if (!proof || !uri || remote::RestoreRemoteProjectIdentity(*uri, *proof) != expected) return false;
 		m_received.clear();
@@ -322,7 +318,7 @@ public:
 	[[nodiscard]] std::string& Received() noexcept { return m_received; }
 
 private:
-	bool PrepareInput(SECURITY_ATTRIBUTES& inherit, Handle& child)
+	bool PrepareInput(SECURITY_ATTRIBUTES inherit, Handle& child)
 	{
 		GUID guid{};
 		wchar_t suffix[40]{};
@@ -409,12 +405,15 @@ public:
 private:
 	struct Client {
 		explicit Client(Socket value) : socket(std::move(value)) {}
+	private:
+		friend class ForwardListener;
 		Socket socket;
 		std::string pending;
 		bool inputClosed = false;
 		bool remoteClosed = false;
 		bool outputClosed = false;
 		bool reset = false;
+	public:
 
 		bool Pump(Relay& relay, std::uint32_t channel)
 		{

@@ -8,7 +8,6 @@
 
 #include "update/UpdateVersion.h"
 
-#include <array>
 #include <tuple>
 
 namespace update {
@@ -41,65 +40,51 @@ bool ConsumeLiteral(std::wstring_view text, std::size_t& index, std::wstring_vie
 	return true;
 }
 
-//! The three marketing fields plus the separator that follows each of the first
-//! two. Shared so the product version and the release tag cannot drift apart.
-bool ReadMarketingFields(std::wstring_view text, std::size_t& index, UpdateVersion& version) noexcept
+//! Both spellings require the same four fields. Publish the build identity
+//! only after validating the separator and consuming the complete input.
+std::optional<UpdateVersion> ParseFields(std::wstring_view text, std::size_t index, std::wstring_view separator) noexcept
 {
 	const auto major = ReadField(text, index);
-	if (!major || !ConsumeLiteral(text, index, L".")) return false;
+	if (!major || !ConsumeLiteral(text, index, L".")) return std::nullopt;
 	const auto minor = ReadField(text, index);
-	if (!minor || !ConsumeLiteral(text, index, L".")) return false;
+	if (!minor || !ConsumeLiteral(text, index, L".")) return std::nullopt;
 	const auto patch = ReadField(text, index);
-	if (!patch) return false;
-	version.major = *major;
-	version.minor = *minor;
-	version.patch = *patch;
-	return true;
+	if (!patch || !ConsumeLiteral(text, index, separator)) return std::nullopt;
+	const auto revision = ReadField(text, index);
+	if (!revision || index != text.size()) return std::nullopt;
+	return UpdateVersion{ *major, *minor, *patch, *revision };
 }
 
 } // namespace
 
 std::strong_ordering UpdateVersion::operator<=>(const UpdateVersion& other) const noexcept
 {
-	return std::tie(revision, major, minor, patch)
-		<=> std::tie(other.revision, other.major, other.minor, other.patch);
+	return std::tie(m_revision, m_major, m_minor, m_patch)
+		<=> std::tie(other.m_revision, other.m_major, other.m_minor, other.m_patch);
 }
 
 std::wstring UpdateVersion::ToProductVersion() const
 {
-	return std::to_wstring(major) + L"." + std::to_wstring(minor) + L"."
-		+ std::to_wstring(patch) + L"." + std::to_wstring(revision);
+	return std::to_wstring(m_major) + L"." + std::to_wstring(m_minor) + L"."
+		+ std::to_wstring(m_patch) + L"." + std::to_wstring(m_revision);
 }
 
 std::wstring UpdateVersion::ToReleaseTag() const
 {
-	return L"v" + std::to_wstring(major) + L"." + std::to_wstring(minor) + L"."
-		+ std::to_wstring(patch) + L"-build." + std::to_wstring(revision);
+	return L"v" + std::to_wstring(m_major) + L"." + std::to_wstring(m_minor) + L"."
+		+ std::to_wstring(m_patch) + L"-build." + std::to_wstring(m_revision);
 }
 
 std::optional<UpdateVersion> ParseProductVersion(std::wstring_view text)
 {
-	std::size_t index = 0;
-	UpdateVersion version{};
-	if (!ReadMarketingFields(text, index, version)) return std::nullopt;
-	if (!ConsumeLiteral(text, index, L".")) return std::nullopt;
-	const auto revision = ReadField(text, index);
-	if (!revision || index != text.size()) return std::nullopt;
-	version.revision = *revision;
-	return version;
+	return ParseFields(text, 0, L".");
 }
 
 std::optional<UpdateVersion> ParseReleaseTag(std::wstring_view text)
 {
 	std::size_t index = 0;
 	if (index < text.size() && (text[index] == L'v' || text[index] == L'V')) ++index;
-	UpdateVersion version{};
-	if (!ReadMarketingFields(text, index, version)) return std::nullopt;
-	if (!ConsumeLiteral(text, index, L"-build.")) return std::nullopt;
-	const auto revision = ReadField(text, index);
-	if (!revision || index != text.size()) return std::nullopt;
-	version.revision = *revision;
-	return version;
+	return ParseFields(text, index, L"-build.");
 }
 
 bool IsNewerBuild(const UpdateVersion& candidate, const UpdateVersion& current) noexcept

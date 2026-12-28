@@ -23,14 +23,23 @@ TEST(CEditViewRenderState, StableIdentitySeparatesPaneAndMinimap)
 	EXPECT_EQ(EditorViewSurfaceId(4, false), EditorViewSurfaceId(4, false));
 }
 
+TEST(CEditViewRenderState, RegistrationWithoutExplicitVisibilityStartsHidden)
+{
+	CEditViewRenderState state(kSurfaceId);
+	ASSERT_TRUE(state.Open({ .hostId = "workbench.editor.pane" }).Accepted());
+	EXPECT_FALSE(state.Snapshot().surface.visible);
+	ASSERT_TRUE(state.SetVisible(true).Accepted());
+	EXPECT_TRUE(state.Snapshot().surface.visible);
+}
+
 TEST(CEditViewRenderState, LatestTicketWinsAndStaleTicketCannotPublish)
 {
 	CEditViewRenderState state(kSurfaceId);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 
 	const auto first = state.RequestFrame();
 	ASSERT_TRUE(first.ticket.has_value());
-	ASSERT_TRUE(state.CommitGdiFrame(*first.ticket).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(*first.ticket, true).Accepted());
 	EXPECT_TRUE(state.Snapshot().hasLastGoodBitmap);
 
 	ASSERT_TRUE(state.MarkDamage(EEditViewDamage::BaseText).Accepted());
@@ -40,18 +49,35 @@ TEST(CEditViewRenderState, LatestTicketWinsAndStaleTicketCannotPublish)
 	const auto latest = state.RequestFrame();
 	ASSERT_TRUE(latest.ticket.has_value());
 	EXPECT_EQ(EEditViewRenderStatus::Stale,
-		state.CommitGdiFrame(*old.ticket).status);
-	EXPECT_TRUE(state.CommitGdiFrame(*latest.ticket).Accepted());
+		state.CommitGdiFrame(*old.ticket, true).status);
+	EXPECT_TRUE(state.CommitGdiFrame(*latest.ticket, true).Accepted());
 	EXPECT_TRUE(state.Snapshot().hasLastGoodBitmap);
+}
+
+TEST(CEditViewRenderState, ReopeningAdvancesTheLifetimeAndRejectsEarlierPaint)
+{
+	CEditViewRenderState state(kSurfaceId + 12);
+	ASSERT_TRUE(state.Open({ .hostId = "workbench.editor.pane", .visible = true,
+	                         .lifetime = 8, .layout = 3, .device = 2, .content = 11 }).Accepted());
+	const auto first = state.RequestFrame();
+	ASSERT_TRUE(first.ticket);
+	ASSERT_TRUE(state.Close().Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
+	const auto next = state.RequestFrame();
+	ASSERT_TRUE(next.ticket);
+	EXPECT_FALSE(first.ticket->MatchesPaint(*next.ticket));
+	EXPECT_EQ(EEditViewRenderStatus::Stale, state.CommitGdiFrame(*first.ticket, true).status);
+	EXPECT_TRUE(state.IsCurrent(*next.ticket));
+	EXPECT_TRUE(state.CommitGdiFrame(*next.ticket, true).Accepted());
 }
 
 TEST(CEditViewRenderState, DamageLayersAdvanceIndependently)
 {
 	CEditViewRenderState state(kSurfaceId + 1);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	const auto initial = state.RequestFrame();
 	ASSERT_TRUE(initial.ticket.has_value());
-	ASSERT_TRUE(state.CommitGdiFrame(*initial.ticket).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(*initial.ticket, true).Accepted());
 
 	const auto before = state.Snapshot().damage;
 	ASSERT_TRUE(state.MarkDamage(
@@ -66,7 +92,7 @@ TEST(CEditViewRenderState, DamageLayersAdvanceIndependently)
 	EXPECT_EQ(before.committedGeneration, after.committedGeneration);
 
 	ASSERT_TRUE(state.RequestFrame().ticket.has_value());
-	const auto committed = state.CommitGdiFrame();
+	const auto committed = state.CommitGdiFrame(true);
 	ASSERT_TRUE(committed.has_value());
 	EXPECT_FALSE(committed->damage.HasPending());
 	EXPECT_EQ(committed->damage.generation,
@@ -76,8 +102,8 @@ TEST(CEditViewRenderState, DamageLayersAdvanceIndependently)
 TEST(CEditViewRenderState, FailedPaintPreservesLastGoodBitmapAndPendingDamage)
 {
 	CEditViewRenderState state(kSurfaceId + 2);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
-	ASSERT_TRUE(state.CommitGdiFrame(state.RequestFrame().ticket.value()).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(state.RequestFrame().ticket.value(), true).Accepted());
 	ASSERT_TRUE(state.MarkDamage(EEditViewDamage::Ime).Accepted());
 	const auto ticket = state.RequestFrame();
 	ASSERT_TRUE(ticket.ticket.has_value());
@@ -93,10 +119,10 @@ TEST(CEditViewRenderState, FailedPaintPreservesLastGoodBitmapAndPendingDamage)
 TEST(CEditViewRenderState, EpochChangesWithdrawPendingWithoutLosingLastGoodBitmap)
 {
 	CEditViewRenderState state(kSurfaceId + 3);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	const auto initial = state.RequestFrame();
 	ASSERT_TRUE(initial.ticket.has_value());
-	ASSERT_TRUE(state.CommitGdiFrame(*initial.ticket).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(*initial.ticket, true).Accepted());
 	ASSERT_TRUE(state.MarkDamage(EEditViewDamage::BaseText).Accepted());
 	const auto stale = state.RequestFrame();
 	ASSERT_TRUE(stale.ticket.has_value());
@@ -105,7 +131,7 @@ TEST(CEditViewRenderState, EpochChangesWithdrawPendingWithoutLosingLastGoodBitma
 	EXPECT_TRUE(state.Snapshot().hasLastGoodBitmap);
 	EXPECT_TRUE(state.Snapshot().damage.HasPending());
 	EXPECT_EQ(EEditViewRenderStatus::Stale,
-		state.CommitGdiFrame(*stale.ticket).status);
+		state.CommitGdiFrame(*stale.ticket, true).status);
 }
 
 TEST(CEditViewRenderState, GiantLineWorkIsExplicitlyCapped)
@@ -119,7 +145,7 @@ TEST(CEditViewRenderState, GiantLineWorkIsExplicitlyCapped)
 TEST(CEditViewRenderState, PaintQuantumRetainsCursorAcrossTurns)
 {
 	CEditViewRenderState state(kSurfaceId + 4);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	const EditViewPaintViewport viewport{
 		.contentGeneration = 7,
 		.layoutEpoch = 3,
@@ -149,7 +175,7 @@ TEST(CEditViewRenderState, PaintQuantumRetainsCursorAcrossTurns)
 TEST(CEditViewRenderState, ViewportChangeDropsPaintCursor)
 {
 	CEditViewRenderState state(kSurfaceId + 5);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	const EditViewPaintViewport viewport{
 		.contentGeneration = 1,
 		.layoutEpoch = 1,
@@ -177,8 +203,8 @@ TEST(CEditViewRenderState, ViewportChangeDropsPaintCursor)
 TEST(CEditViewRenderState, PartialCommitLeavesDamageUntilCursorCompletes)
 {
 	CEditViewRenderState state(kSurfaceId + 6);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
-	ASSERT_TRUE(state.CommitGdiFrame(state.RequestFrame().ticket.value()).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(state.RequestFrame().ticket.value(), true).Accepted());
 	ASSERT_TRUE(state.MarkDamage(EEditViewDamage::BaseText).Accepted());
 	const auto partial = state.RequestFrame();
 	ASSERT_TRUE(partial.ticket.has_value());
@@ -193,13 +219,13 @@ TEST(CEditViewRenderState, PartialCommitLeavesDamageUntilCursorCompletes)
 	};
 	(void)state.BeginPaintQuantum(viewport);
 	state.SavePaintCursor(4, 64, 128);
-	ASSERT_TRUE(state.CommitGdiFrame(*partial.ticket).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(*partial.ticket, true).Accepted());
 	EXPECT_TRUE(state.Snapshot().damage.HasPending());
 
 	const auto completed = state.RequestFrame();
 	ASSERT_TRUE(completed.ticket.has_value());
 	state.CompletePaintCursor();
-	ASSERT_TRUE(state.CommitGdiFrame(*completed.ticket).Accepted());
+	ASSERT_TRUE(state.CommitGdiFrame(*completed.ticket, true).Accepted());
 	EXPECT_FALSE(state.Snapshot().damage.HasPending());
 }
 
@@ -224,7 +250,7 @@ void YieldInsideRow32(CEditViewRenderState& state)
 TEST(CEditViewRenderState, PaintTurnResumesTheCursorRowWhenNothingAboveIsInvalid)
 {
 	CEditViewRenderState state(kSurfaceId + 7);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	YieldInsideRow32(state);
 
 	(void)state.BeginPaintQuantum(kDenseViewport);
@@ -239,7 +265,7 @@ TEST(CEditViewRenderState, PaintTurnResumesTheCursorRowWhenNothingAboveIsInvalid
 TEST(CEditViewRenderState, PaintTurnStartsAtAnInvalidRowAboveTheCursor)
 {
 	CEditViewRenderState state(kSurfaceId + 8);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	YieldInsideRow32(state);
 
 	(void)state.BeginPaintQuantum(kDenseViewport);
@@ -251,7 +277,7 @@ TEST(CEditViewRenderState, PaintTurnStartsAtAnInvalidRowAboveTheCursor)
 TEST(CEditViewRenderState, PaintTurnDrawsAnUntouchedCursorRowFromItsStart)
 {
 	CEditViewRenderState state(kSurfaceId + 9);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	(void)state.BeginPaintQuantum(kDenseViewport);
 	state.SavePaintCursor(31, 0, 0);
 
@@ -263,7 +289,7 @@ TEST(CEditViewRenderState, PaintTurnDrawsAnUntouchedCursorRowFromItsStart)
 TEST(CEditViewRenderState, PaintTurnThatAdvancesIsContinuedFromItsNewCursor)
 {
 	CEditViewRenderState state(kSurfaceId + 10);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	YieldInsideRow32(state);
 
 	(void)state.BeginPaintQuantum(kDenseViewport);
@@ -280,7 +306,7 @@ TEST(CEditViewRenderState, PaintTurnThatAdvancesIsContinuedFromItsNewCursor)
 TEST(CEditViewRenderState, PaintTurnWithoutProgressIsNotRescheduled)
 {
 	CEditViewRenderState state(kSurfaceId + 11);
-	ASSERT_TRUE(state.Open("workbench.editor.pane", true).Accepted());
+	ASSERT_TRUE(state.Open({ "workbench.editor.pane", true }).Accepted());
 	YieldInsideRow32(state);
 
 	(void)state.BeginPaintQuantum(kDenseViewport);

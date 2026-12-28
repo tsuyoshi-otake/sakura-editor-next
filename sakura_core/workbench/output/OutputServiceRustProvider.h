@@ -108,8 +108,7 @@ public:
 	[[nodiscard]] OutputOperationResult Stop() noexcept override;
 
 	[[nodiscard]] OutputServiceSnapshot Snapshot() const override;
-	[[nodiscard]] std::optional<OutputServiceSubscriptionId> Subscribe(OutputServiceListener listener) override;
-	void Unsubscribe(OutputServiceSubscriptionId subscriptionId) noexcept override;
+	[[nodiscard]] OutputSubscription Observe(OutputServiceListener listener) override;
 
 private:
 	struct Control;

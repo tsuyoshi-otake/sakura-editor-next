@@ -24,10 +24,10 @@ protected:
 	//外部依存
 	CLayoutInt GetTabSpace() const;
 	CPixelXInt GetCharSpacing() const;
-	CTsvModeInfo& GetTsvMode() const;
+	const CTsvModeInfo& GetTsvMode() const;
 
 public:
-	CViewCalc(const CEditView* pOwner) : m_pOwner(pOwner) { }
+	explicit CViewCalc(const CEditView* pOwner) : m_pOwner(pOwner) { }
 	virtual ~CViewCalc(){}
 
 	//単位変換: レイアウト→ロジック

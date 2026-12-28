@@ -15,8 +15,11 @@
 #ifndef SAKURA_CGREPENUMKEYS_FCE5732F_FA0C_4CB2_90D9_D1D440841D5C_H_
 #define SAKURA_CGREPENUMKEYS_FCE5732F_FA0C_4CB2_90D9_D1D440841D5C_H_
 #pragma once
+#include <memory>
 
 #include <list>
+#include <algorithm>
+#include <string>
 #include <vector>
 #include <windows.h>
 #include <string.h>
@@ -24,13 +27,13 @@
 #include "util/string_ex.h"
 #include "util/file.h"
 
-typedef std::vector< LPCWSTR > VGrepEnumKeys;
+using VGrepEnumKeys = std::vector<std::wstring>;
 
 class CGrepEnumKeys {
 
 	using Me = CGrepEnumKeys;
 
-public:
+private:
 	VGrepEnumKeys m_vecSearchFileKeys;
 	VGrepEnumKeys m_vecSearchFolderKeys;
 	VGrepEnumKeys m_vecExceptFileKeys;
@@ -46,13 +49,16 @@ public:
 	Me& operator = (const Me&) = delete;
 	CGrepEnumKeys(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	~CGrepEnumKeys(){
-		ClearItems();
-	}
+	const VGrepEnumKeys& SearchFileKeys() const noexcept { return m_vecSearchFileKeys; }
+	const VGrepEnumKeys& SearchFolderKeys() const noexcept { return m_vecSearchFolderKeys; }
+	const VGrepEnumKeys& ExceptFileKeys() const noexcept { return m_vecExceptFileKeys; }
+	const VGrepEnumKeys& ExceptFolderKeys() const noexcept { return m_vecExceptFolderKeys; }
+	const VGrepEnumKeys& ExceptAbsFileKeys() const noexcept { return m_vecExceptAbsFileKeys; }
+	const VGrepEnumKeys& ExceptAbsFolderKeys() const noexcept { return m_vecExceptAbsFolderKeys; }
 
 	// 除外ファイルの2つの解析済み配列から1つのリストを作る
-	auto GetExcludeFiles() const ->  std::vector<decltype(m_vecExceptFileKeys)::value_type> {
-		std::vector<decltype(m_vecExceptFileKeys)::value_type> excludeFiles;
+	auto GetExcludeFiles() const ->  VGrepEnumKeys {
+		VGrepEnumKeys excludeFiles;
 		const auto& fileKeys = m_vecExceptFileKeys;
 		excludeFiles.insert( excludeFiles.cend(), fileKeys.cbegin(), fileKeys.cend() );
 		const auto& absFileKeys = m_vecExceptAbsFileKeys;
@@ -61,8 +67,8 @@ public:
 	}
 
 	// 除外フォルダーの2つの解析済み配列から1つのリストを作る
-	auto GetExcludeFolders() const ->  std::vector<decltype(m_vecExceptFolderKeys)::value_type> {
-		std::vector<decltype(m_vecExceptFolderKeys)::value_type> excludeFolders;
+	auto GetExcludeFolders() const ->  VGrepEnumKeys {
+		VGrepEnumKeys excludeFolders;
 		const auto& folderKeys = m_vecExceptFolderKeys;
 		excludeFolders.insert( excludeFolders.cend(), folderKeys.cbegin(), folderKeys.cend() );
 		const auto& absFolderKeys = m_vecExceptAbsFolderKeys;
@@ -156,16 +162,12 @@ public:
 		std::vector< std::wstring > patterns;
 
 		const WCHAR* WILDCARD_DELIMITER = L" ;,";	//リストの区切り
-		auto nWildCardLen = int(wcslen(lpKeys));
-		WCHAR* pWildCard = new WCHAR[nWildCardLen + 1];
-		if (!pWildCard) {
-			return patterns;
-		}
-		wcscpy(pWildCard, lpKeys);
+		std::wstring wildcard(lpKeys);
+		const int nWildCardLen = static_cast<int>(wildcard.size());
 
 		int nPos = 0;
 		WCHAR*	token;
-		while (nullptr != (token = my_strtok<WCHAR>(pWildCard, nWildCardLen, &nPos, WILDCARD_DELIMITER))) {	//トークン毎に繰り返す。
+		while (nullptr != (token = my_strtok<WCHAR>(wildcard.data(), nWildCardLen, &nPos, WILDCARD_DELIMITER))) {	//トークン毎に繰り返す。
 			// "を取り除いて左に詰める
 			WCHAR* p;
 			WCHAR* q;
@@ -181,50 +183,32 @@ public:
 			}
 			*q = L'\0';
 
-			std::wstring element(token);
-			patterns.push_back(element);
+			patterns.emplace_back(token);
 		}
-		delete[] pWildCard;
 		return patterns;
 	}
 
 private:
-	void ClearItems( void ){
-		ClearEnumKeys(m_vecExceptFileKeys);
-		ClearEnumKeys(m_vecSearchFileKeys);
-		ClearEnumKeys(m_vecExceptFolderKeys);
-		ClearEnumKeys(m_vecSearchFolderKeys);
-		return;
-	}
-	void ClearEnumKeys( VGrepEnumKeys& keys ){
-		for( int i = 0; i < (int)keys.size(); i++ ){
-			delete [] keys[ i ];
-		}
-		keys.clear();
+	void ClearItems() noexcept {
+		m_vecSearchFileKeys.clear();
+		m_vecSearchFolderKeys.clear();
+		m_vecExceptFileKeys.clear();
+		m_vecExceptFolderKeys.clear();
+		m_vecExceptAbsFileKeys.clear();
+		m_vecExceptAbsFolderKeys.clear();
 	}
 
-	void push_back_unique( VGrepEnumKeys& keys, LPCWSTR addKey ){
-		if( ! IsExist( keys, addKey) ){
-			WCHAR* newKey = new WCHAR[ wcslen( addKey ) + 1 ];
-			wcscpy( newKey, addKey );
-			keys.push_back( newKey );
+	static void push_back_unique(VGrepEnumKeys& keys, LPCWSTR key) {
+		if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
+			keys.emplace_back(key);
 		}
-	}
-
-	BOOL IsExist( VGrepEnumKeys& keys, LPCWSTR addKey ){
-		for( int i = 0; i < (int)keys.size(); i++ ){
-			if( wcscmp( keys[ i ], addKey ) == 0 ){
-				return TRUE;
-			}
-		}
-		return FALSE;
 	}
 
 	/*
 		@retval 0 正常終了
 		@retval 1 *\file.exe などのフォルダー部分でのワイルドカードはエラー
 	*/
-	int ValidateKey( LPCWSTR key ){
+	static int ValidateKey( LPCWSTR key ){
 		// 
 		bool wildcard = false;
 		for( int i = 0; key[i]; i++ ){
@@ -243,7 +227,7 @@ private:
 		@param[in,out]	exceptionKeys			除外ファイルパターンの解析結果を追加する
 		@param[in,out]	exceptionAbsoluteKeys	除外ファイルパターンの絶対パスの解析結果を追加する
 	*/
-	int ParseAndAddException(LPCWSTR lpKeys, VGrepEnumKeys& exceptionKeys, VGrepEnumKeys & exceptionAbsoluteKeys) {
+	static int ParseAndAddException(LPCWSTR lpKeys, VGrepEnumKeys& exceptionKeys, VGrepEnumKeys & exceptionAbsoluteKeys) {
 		std::vector< std::wstring > patterns = SplitPattern(lpKeys);
 
 		for (size_t i = 0; i < patterns.size(); i++) {

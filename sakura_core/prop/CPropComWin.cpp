@@ -59,22 +59,6 @@ static const DWORD p_helpids[] = {	//11200
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropWin::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropWin::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
-
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -91,30 +75,24 @@ static bool isImeUndesirable(int id)
 }
 
 /* メッセージ処理 */
-INT_PTR CPropWin::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,	// message
-	WPARAM	wParam,	// first message parameter
-	LPARAM	lParam 	// second message parameter
-)
+INT_PTR CPropWin::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	const auto hWndDlg = hwndDlg;
 
 // From Here Sept. 9, 2000 JEPRO
 	WORD		wNotifyCode;
 	WORD		wID;
-	HWND		hwndCtl;
+	cxx::WindowMessage::Handle		hwndCtl;
 // To Here Sept. 9, 2000
 
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Window */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 		/* ルーラー高さ */
@@ -130,7 +108,6 @@ INT_PTR CPropWin::DispatchEvent(
 		return TRUE;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 			switch( pNMHDR->code ){
 			case PSN_HELP:
@@ -143,7 +120,7 @@ INT_PTR CPropWin::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_WIN;
+				ActivatePage(ID_PROPCOM_PAGENUM_WIN);
 				return TRUE;
 			default:
 				break;
@@ -155,7 +132,7 @@ INT_PTR CPropWin::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode	= HIWORD(wParam);	/* 通知コード */
 		wID			= LOWORD(wParam);	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 		switch( wNotifyCode ){
 		/* ボタン／チェックボックスがクリックされた */
 		case BN_CLICKED:
@@ -196,11 +173,11 @@ INT_PTR CPropWin::DispatchEvent(
 			break;
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+				ImeSetOpen(hwndCtl, m_wasImeOpen, nullptr);
 			break;
 		default:
 			break;
@@ -210,20 +187,8 @@ INT_PTR CPropWin::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -232,7 +197,7 @@ INT_PTR CPropWin::DispatchEvent(
 }
 
 /* ダイアログデータの設定 */
-void CPropWin::SetData( HWND hwndDlg )
+void CPropWin::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 //	BOOL	bRet;
 
@@ -295,13 +260,13 @@ void CPropWin::SetData( HWND hwndDlg )
 	//	To Here Sept. 9, 2000
 
 	// 言語選択
-	HWND hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_LANGUAGE );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_LANGUAGE );
 	ApiWrap::Combo_ResetContent( hwndCombo );
 	size_t nSelPos = 0;
 	size_t uiIndex = 0;
 	for (const auto& langInfo : CSelectLang::GetLangInfo()) {
-		ApiWrap::Combo_InsertString( hwndCombo, uiIndex, langInfo->GetLangName() );
-		if (langInfo->m_Path == m_Common.m_sWindow.m_szLanguageDll) {
+		ApiWrap::Combo_InsertString( hwndCombo, uiIndex, langInfo.GetLangName() );
+		if (langInfo.Matches(m_Common.m_sWindow.m_szLanguageDll)) {
 			nSelPos = uiIndex;
 		}
 		++uiIndex;
@@ -312,7 +277,7 @@ void CPropWin::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 */
-int CPropWin::GetData( HWND hwndDlg )
+void CPropWin::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 次回ウィンドウを開いたときツールバーを表示する */
 	m_Common.m_sWindow.m_bDispTOOLBAR = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DispTOOLBAR );
@@ -391,19 +356,21 @@ int CPropWin::GetData( HWND hwndDlg )
 		int(std::size(m_Common.m_sWindow.m_szWindowCaptionInactive)) );
 
 	// 言語選択
-	HWND hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_LANGUAGE );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_LANGUAGE );
 	int nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
-	if (const auto& langInfo = CSelectLang::GetLangInfo(nSelPos); langInfo.m_Path != m_Common.m_sWindow.m_szLanguageDll) {
-		wcsncpy_s(m_Common.m_sWindow.m_szLanguageDll, langInfo.GetDllName(), _TRUNCATE);
+	const auto languages = CSelectLang::GetLangInfo();
+	if (nSelPos >= 0 && static_cast<size_t>(nSelPos) < languages.size()) {
+		const auto& langInfo = languages[nSelPos];
+		if (!langInfo.Matches(m_Common.m_sWindow.m_szLanguageDll)) {
+			wcsncpy_s(m_Common.m_sWindow.m_szLanguageDll, langInfo.GetDllName(), _TRUNCATE);
+		}
 	}
-
-	return TRUE;
 }
 
 //	From Here Sept. 9, 2000 JEPRO
 //	チェック状態に応じてダイアログボックス要素のEnable/Disableを
 //	適切に設定する
-void CPropWin::EnableWinPropInput( HWND hwndDlg )
+void CPropWin::EnableWinPropInput( cxx::WindowMessage::Handle hwndDlg )
 {
 	//	ファクションキーを表示するかどうか
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DispFUNCKEYWND ) ){

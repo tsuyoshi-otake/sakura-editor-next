@@ -13,10 +13,10 @@
 //	ラテンアルファベットの拡張対応(ラテン補助、拡張AB、拡張追加)	2010/6/5 Uchi
 bool CConvert_ToLower::DoConvert(CNativeW* pcData)
 {
-	WCHAR* p = pcData->GetStringPtr();
-	WCHAR* end = p + pcData->GetStringLength();
-	while(p < end){
-		WCHAR& c=*p++;
+	const int length = pcData->GetStringLength();
+	WCHAR* const data = pcData->GetStringPtr();
+	for (int i = 0; i < length; ++i) {
+		WCHAR& c = data[i];
 		// A-Z → a-z
 		if(c>=0x0041 && c<=0x005A){
 			c=0x0061+(c-0x0041);

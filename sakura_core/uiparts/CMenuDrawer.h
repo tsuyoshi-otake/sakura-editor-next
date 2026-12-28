@@ -22,8 +22,11 @@
 
 #include "Funccode_enum.h"
 #include "env/CSakuraEnvironment.h"	//env::ShareDataClient
-#include "mem/CNativeW.h"
 #include "cxx/ResourceHolder.hpp"
+
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 class CMenuDrawer;
 
@@ -61,7 +64,7 @@ public:
 	CMenuDrawer(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
 	~CMenuDrawer();
-	void Create( HINSTANCE hInstance, HWND hWndOwner, CImageListMgr* pcIcons );
+	void Create(HINSTANCE resources, CImageListMgr& icons);
 
 	/*
 	||  Attributes & Operations
@@ -72,9 +75,11 @@ public:
 	{
 		MyAppendMenu(hMenu,nFlag,nFuncId,pszLabel,L"",bAddKeyStr,nForceIconId);
 	}
-	LRESULT OnMenuChar( HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam );
+	[[nodiscard]] LRESULT OnMenuChar(HMENU menu, wchar_t key) const;
 	int FindToolbarNoFromCommandId( int idCommand, bool bOnlyFunc = true )const; // ツールバーNoの取得
-	int GetIconIdByFuncId( int nIndex ) const;
+
+	void ResetPluginIcons();
+	void AddPluginToolButton(int command, const wchar_t* iconPath);
 
 	TBBUTTON getButton( int nToolBarNo ) const; // 20050809 aroka
 	void AddToolButton( int iBitmap, int iCommand );	//ツールバーボタンを追加する 2009.11.14 syat
@@ -89,13 +94,12 @@ public:
 private:
 	void DeleteCompDC();
 	int FindIndexFromCommandId( int idCommand, bool bOnlyFunc = true ) const;  /* ツールバーIndexの取得 */// 20050809 aroka
-	int Find( int nFuncID );
-	const WCHAR* GetLabel( int nFuncID );
+	int GetIconIdByFuncId( int nIndex ) const;
 	WCHAR	GetAccelCharFromLabel(std::wstring_view label) const;
 	int ToolbarNoToIndex( int nToolbarNo ) const;
 
 	HINSTANCE		m_hInstance = nullptr;
-	HWND			m_hWndOwner = nullptr;
+	CImageListMgr* m_pcIcons = nullptr; // Borrowed from the creating frame or tray.
 
 //@@@ 2002.01.03 YAZAKI m_tbMyButtonなどをCShareDataからCMenuDrawerへ移動したことによる修正。
 //2009.11.14 syat プラグインコマンド動的追加のためvector化
@@ -103,38 +107,22 @@ private:
 	int				m_nMyButtonNum;
 	int				m_nMyButtonFixSize;	// 固定部分の最大数
 	
-	// 2011.11.18 MenuItemのvector化
-	struct MyMenuItemInfo{
-		int				m_nBitmapIdx;
-		int				m_nFuncId;
-		CNativeW		m_cmemLabel;
-	};
-	std::vector<MyMenuItemInfo> m_menuItems;
+	// As before, the first item registered for a command defines its mnemonic.
+	std::unordered_map<UINT, wchar_t> m_accelerators;
 	int				m_nMenuHeight = 0;
 	int				m_nMenuFontHeight = 0;
 	HFONT			m_hFontMenu = nullptr;
 	HBITMAP			m_hCompBitmap = nullptr;
-	HBITMAP			m_hCompBitmapOld;
+	HBITMAP			m_hCompBitmapOld = nullptr;
 	HDC				m_hCompDC = nullptr;
-	int				m_nCompBitmapHeight;
-	int				m_nCompBitmapWidth;
-	struct DIB {
-		cxx::ResourceHolder<&::DeleteObject, HBITMAP> hBMP = nullptr; //!< Owned bitmap
-		std::byte* pvBits = nullptr;	//!< ビットマップのビットデータ
-	};
-	std::vector<DIB> m_dibs;
-
-public:
-	// 2010.01.30 syat アイコンイメージリストをprivate->public
-	//	Oct. 16, 2000 genta
-	CImageListMgr	*m_pcIcons = nullptr;	//	Image List
-
-private:
+	int				m_nCompBitmapHeight = 0;
+	int				m_nCompBitmapWidth = 0;
+	std::vector<cxx::ResourceHolder<&::DeleteObject, HBITMAP>> m_dibs;
 
 //@@@ 2002.01.03 YAZAKI m_tbMyButtonなどをCShareDataからCMenuDrawerへ移動したことによる修正。
-	void SetTBBUTTONVal( TBBUTTON* ptb, int iBitmap, int idCommand,
+	static void SetTBBUTTONVal( TBBUTTON* ptb, int iBitmap, int idCommand,
 						 BYTE fsState, BYTE fsStyle, DWORD_PTR dwData,
-						 INT_PTR iString ) const;	/* TBBUTTON構造体にデータをセット */
+						 INT_PTR iString );	/* TBBUTTON構造体にデータをセット */
 };
 
 #endif /* SAKURA_CMENUDRAWER_F2B94603_89D1_4064_A93E_3634A0A6FAD4_H_ */

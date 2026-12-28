@@ -1,6 +1,8 @@
 /*! @file */
 #include "StdAfx.h"
-#include "terminal/window/TerminalColorResolver.h"
+#include "terminal/presentation/TerminalColorResolver.h"
+#include "terminal/model/TerminalModel.h"
+#include "theme/CThemeService.h"
 
 #include <algorithm>
 #include <array>
@@ -10,9 +12,9 @@ namespace {
 
 bool IsDarkTheme( const theme::ThemePalette& palette ) noexcept
 {
-	const auto& canvas = palette.canvas;
-	return static_cast<unsigned int>(canvas.red) * 299 + static_cast<unsigned int>(canvas.green) * 587 +
-		static_cast<unsigned int>(canvas.blue) * 114 < 128000;
+	const auto& canvas = palette.Color(theme::ColorRole::Canvas);
+	return static_cast<unsigned int>(canvas.Red()) * 299 + static_cast<unsigned int>(canvas.Green()) * 587 +
+		static_cast<unsigned int>(canvas.Blue()) * 114 < 128000;
 }
 
 COLORREF IndexedColor( unsigned int index, const theme::ThemePalette& palette ) noexcept
@@ -44,7 +46,7 @@ COLORREF IndexedColor( unsigned int index, const theme::ThemePalette& palette ) 
 
 COLORREF TerminalDefaultBackground( const theme::ThemePalette& palette ) noexcept
 {
-	return palette.terminalBackground.ToColorRef();
+	return palette.Color(theme::ColorRole::TerminalBackground).ToColorRef();
 }
 
 COLORREF TerminalDefaultForeground( const theme::ThemePalette& palette ) noexcept
@@ -59,7 +61,7 @@ TerminalRenderDefaults ResolveTerminalRenderDefaults(
 {
 	return {
 		TerminalDefaultBackground(palette),
-		useTerminalProfileColors ? TerminalDefaultForeground(palette) : palette.primaryText.ToColorRef(),
+		useTerminalProfileColors ? TerminalDefaultForeground(palette) : palette.Color(theme::ColorRole::PrimaryText).ToColorRef(),
 	};
 }
 

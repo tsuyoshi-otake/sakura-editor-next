@@ -18,7 +18,7 @@ public:
 	void InitStrategyStatus() override{ m_nCOMMENTEND = 0; m_nCOMMENTMODE = ToColorIndexType_RegularExpression(0); }
 	bool BeginColor(const CStringRef& cStr, int nPos) override;
 	bool EndColor(const CStringRef& cStr, int nPos) override;
-	bool Disp() const override{ return m_pTypeData->m_bUseRegexKeyword; }
+	bool Disp() const override{ return m_pTypeData->Syntax().UsesRegexKeywords(); }
 	void OnStartScanLogic() override;
 private:
 	int m_nCOMMENTEND;

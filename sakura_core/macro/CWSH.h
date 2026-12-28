@@ -27,7 +27,7 @@
 
 /* 2009.10.29 syat インターフェースオブジェクト部分をCWSHIfObj.hに分離
  */
-typedef void (*ScriptErrorHandler)(BSTR Description, BSTR Source, void *Data);
+typedef void (*ScriptErrorHandler)(BSTR Description, BSTR Source, const CEditView& view);
 
 class CWSHClient final : IWSHClient
 {
@@ -39,7 +39,7 @@ public:
 	typedef List::const_iterator ListIter;	// そのイテレータ
 
 	// コンストラクタ・デストラクタ
-	CWSHClient(LPCWSTR AEngine, ScriptErrorHandler AErrorHandler, void *AData);
+	CWSHClient(LPCWSTR AEngine, ScriptErrorHandler AErrorHandler, CEditView& view);
 	CWSHClient(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CWSHClient(Me&&) noexcept = delete;
@@ -47,19 +47,22 @@ public:
 	~CWSHClient();
 
 	// フィールド・アクセサ
-	ScriptErrorHandler m_OnError;
-	void *m_Data;
-	bool m_Valid = false; ///< trueの場合スクリプトエンジンが使用可能。falseになる場合は ScriptErrorHandlerにエラー内容が通知されている。
-	void* GetData() const override{ return this->m_Data; }
+	[[nodiscard]] bool IsValid() const noexcept { return m_Valid; }
+	CEditView& View() const noexcept override { return m_view; }
 	const List& GetInterfaceObjects() {	return this->m_IfObjArr; }
 
 	// 操作
-	void AddInterfaceObject( CIfObj* obj );
+	//! An interface may be connected once. Nested or later calls require a fresh
+	//! object so an old external reference can never dispatch into a new view.
+	[[nodiscard]] bool AddInterfaceObject(CIfObj* obj);
 	bool Execute(const std::wstring& WScript);
 	void Error(BSTR Description, BSTR Source); ///< ScriptErrorHandlerを呼び出す。
 	void Error(const wchar_t* Description);          ///< ScriptErrorHandlerを呼び出す。
 
 private:
+	const ScriptErrorHandler m_OnError;
+	bool m_Valid = false; ///< Only the host can publish or revoke script readiness.
+	CEditView& m_view;
 	cxx::com_pointer<IActiveScript> m_Engine = nullptr;
 	List m_IfObjArr;
 };

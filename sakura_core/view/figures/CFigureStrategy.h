@@ -25,12 +25,12 @@ public:
 	//! 設定更新
 	virtual void Update(void)
 	{
-		CEditDoc* pCEditDoc = CEditDoc::GetInstance(0);
+		const CEditDoc* pCEditDoc = CEditDoc::GetInstance(0);
 		m_pTypeData = &pCEditDoc->m_cDocType.GetDocumentAttribute();
 	}
 
 protected:
-	const STypeConfig* m_pTypeData;
+	const STypeConfig* m_pTypeData = nullptr;
 };
 
 typedef int FigureRenderType;
@@ -42,7 +42,7 @@ public:
 	static bool IsBlockRenderableCodeUnit(wchar_t code) noexcept;
 
 	// 文字列を進める
-	static FigureRenderType GetRenderType(SColorStrategyInfo* pInfo);
+	static FigureRenderType GetRenderType(const SColorStrategyInfo* pInfo);
 	//! Returns true when one UTF-16 code unit can join an adjacent unshaped text run.
 	static bool IsBlockSafeCodeUnit(wchar_t code) noexcept;
 
@@ -80,7 +80,7 @@ public:
 	bool Disp(void) const override
 	{
 		EColorIndexType nColorIndex = GetColorIdx();
-		return m_pTypeData->m_ColorInfoArr[nColorIndex].m_bDisp;
+		return m_pTypeData->Syntax().Colors()[nColorIndex].Visible();
 	}
 
 	void Update(void) override
@@ -88,7 +88,7 @@ public:
 		CFigure::Update();
 
 		EColorIndexType nColorIndex = GetColorIdx();
-		if( m_pTypeData->m_ColorInfoArr[nColorIndex].m_bDisp ){
+		if( m_pTypeData->Syntax().Colors()[nColorIndex].Visible() ){
 			m_nDispColorIndex = nColorIndex;
 		}else{
 			m_nDispColorIndex = COLORIDX_TEXT;
@@ -106,10 +106,10 @@ protected:
 
 	// 実装補助
 	bool DrawImp_StyleSelect(SColorStrategyInfo* pInfo);
-	void DrawImp_StylePop(SColorStrategyInfo* pInfo);
+	static void DrawImp_StylePop(SColorStrategyInfo* pInfo);
 	void DrawImp_DrawUnderline(SColorStrategyInfo* pInfo, DispPos&);
 
 protected:
-	EColorIndexType m_nDispColorIndex;
+	EColorIndexType m_nDispColorIndex = COLORIDX_TEXT;
 };
 #endif /* SAKURA_CFIGURESTRATEGY_5D122522_91F9_4FC5_A31A_E78FB5DB0D0F_H_ */

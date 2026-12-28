@@ -16,9 +16,11 @@
 #define SAKURA_CPRINTPREVIEW_71FC07B8_7648_4179_81A7_0FE3299DBA0A_H_
 #pragma once
 
+#include <memory>
+
 #include <Windows.h> // 2002/2/10 aroka
 #include "basis/SakuraBasis.h"
-#include "util/design_template.h"
+#include "cxx/WindowMessage.hpp"
 #include "CPrint.h" // 2002/2/10 aroka
 #include "types/CType.h"
 
@@ -39,19 +41,23 @@ public:
 	/*
 	||  コンストラクタ
 	*/
-	CPrintPreview( class CEditWnd* pParentWnd );
+	explicit CPrintPreview(CEditWnd* pParentWnd);
+	CPrintPreview(const CPrintPreview&) = delete;
+	CPrintPreview& operator=(const CPrintPreview&) = delete;
+	CPrintPreview(CPrintPreview&&) = delete;
+	CPrintPreview& operator=(CPrintPreview&&) = delete;
 	~CPrintPreview();
+	int LineNumberColumns() const;
 
 	/*
 	||	イベント
 	*/
 	//	Window Messages
-	LRESULT OnPaint(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);	/* 描画処理 */
-	LRESULT OnSize(WPARAM wParam, LPARAM lParam);				/* WM_SIZE 処理 */
-	LRESULT OnVScroll( WPARAM wParam, LPARAM lParam );
-	LRESULT OnHScroll( WPARAM wParam, LPARAM lParam );
-	LRESULT OnMouseMove( WPARAM wParam, LPARAM lParam );
-	LRESULT OnMouseWheel( WPARAM wParam, LPARAM lParam );
+	LRESULT OnPaint(cxx::WindowMessage::Handle hwnd);	/* 描画処理 */
+	LRESULT OnSize(UINT mode, int width, int height);				/* WM_SIZE 処理 */
+	LRESULT OnScroll(WORD code, cxx::WindowMessage::Handle scrollBar);
+	LRESULT OnMouseMove(POINT point);
+	LRESULT OnMouseWheel(short delta);
 
 	//	User Messages
 	void OnChangeSetting();
@@ -76,27 +82,22 @@ public:
 	void DestroyPrintPreviewControls( void );
 
 	void SetFocusToPrintPreviewBar( void );
-	HWND GetPrintPreviewBarHANDLE( void ){ return m_hwndPrintPreviewBar; }
-	static HWND GetPrintPreviewBarHANDLE_Safe(const CPrintPreview *preview) {
+	cxx::WindowMessage::Handle GetPrintPreviewBarHANDLE() const noexcept { return m_hwndPrintPreviewBar; }
+	static cxx::WindowMessage::Handle GetPrintPreviewBarHANDLE_Safe(const CPrintPreview *preview) {
 		if (preview)
-			return preview->m_hwndPrintPreviewBar;
+			return preview->GetPrintPreviewBarHANDLE();
 		return nullptr;
 	}
 
 	//	PrintPreviewバーのメッセージ処理。
 	//	まずPrintPreviewBar_DlgProcにメッセージが届き、DispatchEvent_PPBに転送する仕組み
 	static INT_PTR CALLBACK PrintPreviewBar_DlgProc(
-		HWND	hwndDlg,	// handle to dialog box
+		cxx::WindowMessage::Handle	hwndDlg,	// handle to dialog box
 		UINT	uMsg,		// message
-		WPARAM	wParam,		// first message parameter
-		LPARAM	lParam		// second message parameter
+		cxx::WindowMessage::Word	wParam,		// first message parameter
+		cxx::WindowMessage::Long	lParam		// second message parameter
 	);
-	INT_PTR DispatchEvent_PPB(
-		HWND	hwndDlg,	// handle to dialog box
-		UINT	uMsg,		// message
-		WPARAM	wParam,		// first message parameter
-		LPARAM	lParam 		// second message parameter
-	);
+	INT_PTR DispatchEvent_PPB(cxx::WindowMessage::Handle dialog, UINT message, cxx::WindowMessage::Word word);
 
 protected:
 	/*
@@ -108,7 +109,7 @@ protected:
 	void DrawHeaderFooter( HDC hdc, const CMyRect& rect , bool bHeader );
 	CColorStrategy* DrawPageTextFirst( int nPageNum );
 	CColorStrategy* DrawPageText( HDC hdc, int nOffX, int nOffY, int nPageNum,
-								  CDlgCancel* pCDlgCancel, CColorStrategy* pStrategyStart );
+								  const CDlgCancel* pCDlgCancel, CColorStrategy* pStrategyStart );
 
 	// 印刷／プレビュー 行描画
 	CColorStrategy* Print_DrawLine(
@@ -157,7 +158,7 @@ public:
 		ENUMLOGFONT*	pelf,		// pointer to logical-font data
 		NEWTEXTMETRIC*	pntm,		// pointer to physical-font data
 		int				nFontType,	// type of font
-		LPARAM			lParam 		// address of application-defined data
+		cxx::WindowMessage::Long			lParam 		// address of application-defined data
 	);
 
 	/*
@@ -197,16 +198,16 @@ protected:
 
 	/*	コントロール制御用	*/
 	//	操作バー
-	HWND			m_hwndPrintPreviewBar;	/* 印刷プレビュー 操作バー */
+	cxx::WindowMessage::Handle			m_hwndPrintPreviewBar;	/* 印刷プレビュー 操作バー */
 	//	スクロールバー
 	int				m_nPreviewVScrollPos = 0;	/* 印刷プレビュー：スクロール位置縦 */
 	int				m_nPreviewHScrollPos = 0;	/* 印刷プレビュー：スクロール位置横 */
 	BOOL			m_SCROLLBAR_HORZ;
 	BOOL			m_SCROLLBAR_VERT;
-	HWND			m_hwndVScrollBar;	/* 垂直スクロールバーウィンドウハンドル */
-	HWND			m_hwndHScrollBar;	/* 水平スクロールバーウィンドウハンドル */
+	cxx::WindowMessage::Handle			m_hwndVScrollBar;	/* 垂直スクロールバーウィンドウハンドル */
+	cxx::WindowMessage::Handle			m_hwndHScrollBar;	/* 水平スクロールバーウィンドウハンドル */
 	//	サイズボックス
-	HWND			m_hwndSizeBox;		/* サイズボックスウィンドウハンドル */
+	cxx::WindowMessage::Handle			m_hwndSizeBox;		/* サイズボックスウィンドウハンドル */
 	BOOL			m_SizeBoxCanMove;	/* サイズボックスウィンドウハンドルを動かせるかどうか */
 
 	//	表示
@@ -248,8 +249,8 @@ protected:
 
 	CColorStrategyPool*	m_pool;					// 色定義管理情報
 
-public:
-	class CLayoutMgr*	m_pLayoutMgr_Print;		/* 印刷用のレイアウト管理情報 */
+private:
+	std::unique_ptr<CLayoutMgr> m_pLayoutMgr_Print;		/* 印刷用のレイアウト管理情報 */
 protected:
 	STypeConfig m_typePrint;
 
@@ -259,6 +260,5 @@ protected:
 	bool			m_bLockSetting = false;				// 設定のロック
 	bool			m_bDemandUpdateSetting = false;		// 設定の更新要求
 
-	DISALLOW_COPY_AND_ASSIGN(CPrintPreview);
 };
 #endif /* SAKURA_CPRINTPREVIEW_71FC07B8_7648_4179_81A7_0FE3299DBA0A_H_ */

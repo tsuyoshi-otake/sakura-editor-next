@@ -5,12 +5,14 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "remote/session/RemoteProcess.h"
 
 #include "cxx/ResourceHolder.hpp"
 #include "platform/process/BoundedProcessRunner.h"
 #include "remote/identity/RemoteIdentity.h"
 #include "sakura_rc.h"
+#include <numeric>
 #include <sakura/security/CurrentUserSecurityAttributes.h>
 
 #include <algorithm>
@@ -257,16 +259,16 @@ private:
 		startup.StartupInfo.hStdOutput = output.get();
 		startup.StartupInfo.hStdError = error.get();
 		startup.lpAttributeList = list;
-		PROCESS_INFORMATION process{};
-		auto command = platform::process::QuoteWindowsArgument(exe);
-		for (const auto& arg : args) command += L" " + platform::process::QuoteWindowsArgument(arg);
+		auto command = std::accumulate(args.begin(), args.end(), platform::process::QuoteWindowsArgument(exe),
+			[](std::wstring line, const auto& arg) {
+				line.push_back(L' ');
+				line += platform::process::QuoteWindowsArgument(arg);
+				return line;
+			});
 		auto environment = RemoteClientEnvironment(system);
-		if (!::CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-			environment.data(), system.c_str(), &startup.StartupInfo, &process)) return false;
-		m_process.reset(process.hProcess);
-		::CloseHandle(process.hThread);
-		return true;
+		if (environment.empty()) return false;
+		return platform::process::ChildProcessLaunch::Redirected(m_process,
+			exe.c_str(), command.data(), startup, system.c_str(), environment.data());
 	}
 
 	RemoteTransportResult Write(std::string_view bytes, std::stop_token stop, RemoteDeadline deadline)

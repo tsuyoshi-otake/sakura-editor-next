@@ -21,6 +21,15 @@ constexpr PreviewRenderKey kKeyA{ 1, 1 };
 constexpr PreviewRenderKey kKeyB{ 1, 2 };
 constexpr PreviewRenderKey kKeyC{ 2, 1 };
 
+TEST(MarkdownPreviewAsyncState, ACompletionMustMatchTheSourceAndItsRevision)
+{
+	MarkdownPreviewAsyncState state;
+	EXPECT_EQ(PreviewQueueAction::Queued, state.Queue(kKeyA));
+	EXPECT_TRUE(state.IsCurrent(PreviewRenderKey{ 1, 1 }));
+	EXPECT_FALSE(state.IsCurrent(kKeyB));
+	EXPECT_FALSE(state.IsCurrent(kKeyC));
+}
+
 enum class Step : std::uint8_t {
 	QueueA,
 	QueueB,
@@ -271,7 +280,7 @@ TEST(MarkdownPreviewAsyncState, AFailedDeliveryDoesNotReviveTheGeneration)
 
 TEST(MarkdownPreviewWorkerRetirement, RetireDoesNotWaitForAStalledWorker)
 {
-	auto reservation = MarkdownPreviewWorkerRetirement::Instance().TryReserve();
+	auto reservation = MarkdownPreviewWorkerRetirement::TryReserve();
 	ASSERT_TRUE(reservation.has_value());
 	std::mutex gateMutex;
 	std::condition_variable gateChanged;
@@ -296,7 +305,7 @@ TEST(MarkdownPreviewWorkerRetirement, RetireDoesNotWaitForAStalledWorker)
 	}
 
 	const auto started = std::chrono::steady_clock::now();
-	const auto status = MarkdownPreviewWorkerRetirement::Instance().Retire(
+	const auto status = MarkdownPreviewWorkerRetirement::Retire(
 		std::move(worker), std::move(*reservation), std::make_shared<int>(1));
 	const auto retireDuration = std::chrono::steady_clock::now() - started;
 
@@ -318,13 +327,13 @@ TEST(MarkdownPreviewWorkerRetirement, RetireDoesNotWaitForAStalledWorker)
 
 TEST(MarkdownPreviewWorkerRetirement, StalledWorkerDoesNotBlockAnotherRetirementSlot)
 {
-	auto& retirement = MarkdownPreviewWorkerRetirement::Instance();
-	for (int attempt = 0; attempt < 200 && retirement.ReservedOrPendingCount() != 0; ++attempt) {
+	using Retirement = MarkdownPreviewWorkerRetirement;
+	for (int attempt = 0; attempt < 200 && Retirement::ReservedOrPendingCount() != 0; ++attempt) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	ASSERT_EQ(0u, retirement.ReservedOrPendingCount());
-	auto stalledReservation = retirement.TryReserve();
-	auto fastReservation = retirement.TryReserve();
+	ASSERT_EQ(0u, Retirement::ReservedOrPendingCount());
+	auto stalledReservation = Retirement::TryReserve();
+	auto fastReservation = Retirement::TryReserve();
 	ASSERT_TRUE(stalledReservation.has_value());
 	ASSERT_TRUE(fastReservation.has_value());
 
@@ -349,16 +358,16 @@ TEST(MarkdownPreviewWorkerRetirement, StalledWorkerDoesNotBlockAnotherRetirement
 			[&] { return stalledEntered.load(); });
 	}
 
-	EXPECT_EQ(workbench::WorkerRetirementStatus::Retired, retirement.Retire(
+	EXPECT_EQ(workbench::WorkerRetirementStatus::Retired, Retirement::Retire(
 		std::move(stalled), std::move(*stalledReservation), std::make_shared<int>(1)));
-	EXPECT_EQ(workbench::WorkerRetirementStatus::Retired, retirement.Retire(
+	EXPECT_EQ(workbench::WorkerRetirementStatus::Retired, Retirement::Retire(
 		std::move(fast), std::move(*fastReservation), std::make_shared<int>(2)));
 	for (int attempt = 0; attempt < 200
-		&& (!fastExited.load() || retirement.ReservedOrPendingCount() != 1); ++attempt) {
+		&& (!fastExited.load() || Retirement::ReservedOrPendingCount() != 1); ++attempt) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
 	EXPECT_TRUE(fastExited.load());
-	EXPECT_EQ(1u, retirement.ReservedOrPendingCount());
+	EXPECT_EQ(1u, Retirement::ReservedOrPendingCount());
 
 	{
 		std::lock_guard lock(gateMutex);
@@ -366,30 +375,30 @@ TEST(MarkdownPreviewWorkerRetirement, StalledWorkerDoesNotBlockAnotherRetirement
 	}
 	gateChanged.notify_all();
 	for (int attempt = 0; attempt < 200
-		&& (!stalledExited.load() || retirement.ReservedOrPendingCount() != 0); ++attempt) {
+		&& (!stalledExited.load() || Retirement::ReservedOrPendingCount() != 0); ++attempt) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
 	EXPECT_TRUE(stalledExited.load());
-	EXPECT_EQ(0u, retirement.ReservedOrPendingCount());
+	EXPECT_EQ(0u, Retirement::ReservedOrPendingCount());
 }
 
 TEST(MarkdownPreviewWorkerRetirement, AdmissionIsBoundedBeforeWorkersStart)
 {
 	for (int attempt = 0; attempt < 200
-		&& MarkdownPreviewWorkerRetirement::Instance().ReservedOrPendingCount() != 0;
+		&& MarkdownPreviewWorkerRetirement::ReservedOrPendingCount() != 0;
 		++attempt) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	ASSERT_EQ(0u, MarkdownPreviewWorkerRetirement::Instance().ReservedOrPendingCount());
+	ASSERT_EQ(0u, MarkdownPreviewWorkerRetirement::ReservedOrPendingCount());
 	std::array<std::optional<MarkdownPreviewWorkerRetirement::Reservation>,
 		workbench::WorkerRetirementService::kMaximumWorkers> reservations;
 	for (auto& reservation : reservations) {
-		reservation = MarkdownPreviewWorkerRetirement::Instance().TryReserve();
+		reservation = MarkdownPreviewWorkerRetirement::TryReserve();
 		ASSERT_TRUE(reservation.has_value());
 	}
-	EXPECT_FALSE(MarkdownPreviewWorkerRetirement::Instance().TryReserve().has_value());
+	EXPECT_FALSE(MarkdownPreviewWorkerRetirement::TryReserve().has_value());
 	EXPECT_EQ(workbench::WorkerRetirementService::kMaximumWorkers,
-		MarkdownPreviewWorkerRetirement::Instance().ReservedOrPendingCount());
+		MarkdownPreviewWorkerRetirement::ReservedOrPendingCount());
 	for (auto& reservation : reservations) reservation.reset();
 }
 

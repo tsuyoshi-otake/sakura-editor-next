@@ -142,16 +142,16 @@ public:
 			.hostEpoch = snapshot.hostEpoch,
 			.visibilityEpoch = snapshot.visibilityEpoch,
 		});
-		if (requested.ticket) m_pending = requested.ticket;
+		if (requested.ticket) m_pending.emplace(*requested.ticket);
 		return requested;
 	}
 
 	[[nodiscard]] std::optional<FrameSurfaceAdapterSnapshot> CommitGdiFrame() noexcept
 	{
 		if (!m_pending.has_value()) return std::nullopt;
-		const auto ticket = *m_pending;
+		const auto committed = m_surface.Commit(*m_pending);
 		m_pending.reset();
-		if (!m_surface.Commit(ticket).Accepted()) return std::nullopt;
+		if (!committed.Accepted()) return std::nullopt;
 		return m_surface.Snapshot();
 	}
 

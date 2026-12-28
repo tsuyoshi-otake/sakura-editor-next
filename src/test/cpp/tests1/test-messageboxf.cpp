@@ -14,7 +14,7 @@
  */
 TEST(MessageBoxF, test)
 {
-	const HWND hWnd = nullptr;
+	constexpr cxx::WindowMessage::Handle hWnd = nullptr;
 	EXPECT_ERROUT(MessageBoxF(hWnd, MB_OK, L"caption", L"%d行をマージしました。", 2), L"2行をマージしました。");
 }
 
@@ -23,7 +23,7 @@ TEST(MessageBoxF, test)
  */
 TEST(MessageBoxF, customMessageBoxFunctions)
 {
-	const HWND hWnd = nullptr;
+	constexpr cxx::WindowMessage::Handle hWnd = nullptr;
 
 	//エラー：赤丸に「×」[OK]
 	EXPECT_ERROUT(ErrorMessage(hWnd, L"%d行をマージしました。", 2), L"2行をマージしました。");
@@ -55,4 +55,16 @@ TEST(MessageBoxF, customMessageBoxFunctions)
 
 	//作者に教えて欲しいエラー
 	EXPECT_ERROUT(PleaseReportToAuthor(hWnd, L"%d行をマージしました。", 2), L"2行をマージしました。");
+}
+
+TEST(MessageBoxF, StandardErrorDoesNotTreatLiteralPercentTextAsAFormatOrPromptForAnAnswer)
+{
+	int response = IDCANCEL;
+	EXPECT_ERROUT(response = Wrap_MessageBox(nullptr, L"50% %ls", nullptr, MB_YESNOCANCEL), L"50% %ls");
+	EXPECT_EQ(0, response);
+	int customResponse = IDCANCEL;
+	EXPECT_ERROUT(customResponse = TopCustomMessage(nullptr, MB_YESNO, L"%ls %d%%", L"progress", 50), L"progress 50%");
+	EXPECT_EQ(0, customResponse);
+	EXPECT_ERROUT(response = Wrap_MessageBox(nullptr, nullptr, L"caption", MB_OK), L"");
+	EXPECT_EQ(0, response);
 }

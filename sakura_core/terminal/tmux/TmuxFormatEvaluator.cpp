@@ -6,28 +6,29 @@
  */
 #include "terminal/tmux/TmuxFormatEvaluator.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cctype>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace terminal::tmux {
 namespace {
 
 [[nodiscard]] TmuxFormatResult FormatError(TmuxFormatCode code) noexcept
 {
-	TmuxFormatResult result;
-	result.code = code;
-	return result;
+	return { code, {} };
 }
 
 [[nodiscard]] bool IsSafeText(std::string_view value) noexcept
 {
-	for (const auto ch : value) {
+	return std::none_of(value.begin(), value.end(), [](char ch) noexcept {
 		const auto byte = static_cast<unsigned char>(ch);
-		if (byte == 0 || byte < 0x20 || byte == 0x7f) return false;
-	}
-	return true;
+		return byte < 0x20 || byte == 0x7f;
+	});
 }
 
 [[nodiscard]] std::string IdText(char prefix, std::uint64_t value)
@@ -74,13 +75,14 @@ namespace {
 	if (format.size() > limits.maximumInputBytes || depth > limits.maximumNestingDepth || !IsSafeText(format)) {
 		return FormatError(TmuxFormatCode::InvalidFormat);
 	}
-	TmuxFormatResult result;
-	result.code = TmuxFormatCode::Succeeded;
+	std::string expanded;
 	for (std::size_t index = 0; index < format.size(); ++index) {
 		if (format[index] != '#') {
-			result.value.push_back(format[index]);
+			if (expanded.size() == limits.maximumExpandedBytes) return FormatError(TmuxFormatCode::ResourceExhausted);
+			expanded.push_back(format[index]);
 		} else if (index + 1 < format.size() && format[index + 1] == '#') {
-			result.value.push_back('#');
+			if (expanded.size() == limits.maximumExpandedBytes) return FormatError(TmuxFormatCode::ResourceExhausted);
+			expanded.push_back('#');
 			++index;
 		} else if (index + 1 < format.size() && format[index + 1] == '{') {
 			const auto close = format.find('}', index + 2);
@@ -91,14 +93,16 @@ namespace {
 			}
 			const auto value = Variable(name, context);
 			if (!value) return FormatError(TmuxFormatCode::UnknownVariable);
-			result.value += *value;
+			if (value->size() > limits.maximumExpandedBytes - expanded.size()) {
+				return FormatError(TmuxFormatCode::ResourceExhausted);
+			}
+			expanded += *value;
 			index = close;
 		} else {
 			return FormatError(TmuxFormatCode::InvalidFormat);
 		}
-		if (result.value.size() > limits.maximumExpandedBytes) return FormatError(TmuxFormatCode::ResourceExhausted);
 	}
-	return result;
+	return { TmuxFormatCode::Succeeded, std::move(expanded) };
 }
 
 [[nodiscard]] std::string_view Trim(std::string_view value) noexcept
@@ -159,9 +163,7 @@ namespace {
 
 [[nodiscard]] TmuxFilterResult FilterError(TmuxFormatCode code) noexcept
 {
-	TmuxFilterResult result;
-	result.code = code;
-	return result;
+	return { code, false };
 }
 
 [[nodiscard]] TmuxFilterResult EvaluateFilterInternal(std::string_view expression,
@@ -183,7 +185,7 @@ namespace {
 	}
 	if (op == "!" && args.size() == 1) {
 		auto result = EvaluateFilterInternal(args[0], context, limits, depth + 1);
-		if (result.Succeeded()) result.value = !result.value;
+		if (result.Succeeded()) return { result.code, !result.value };
 		return result;
 	}
 	if ((op == "==" || op == "!=") && args.size() == 2) {
@@ -208,7 +210,7 @@ namespace {
 	}
 	if (expression.front() == '!') {
 		auto result = EvaluateFilterInternal(expression.substr(1), context, limits, depth + 1);
-		if (result.Succeeded()) result.value = !result.value;
+		if (result.Succeeded()) return { result.code, !result.value };
 		return result;
 	}
 	for (const auto op : { std::string_view("||"), std::string_view("&&") }) {
@@ -253,22 +255,26 @@ namespace {
 } // namespace
 
 TmuxFormatResult TmuxFormatEvaluator::Evaluate(std::string_view format,
-	const TmuxFormatContext& context, const TmuxFormatLimits limits) noexcept
+	const TmuxFormatContext& context, const TmuxFormatLimits& limits) noexcept
 {
 	try {
 		return EvaluateInternal(format, context, limits, 0);
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
+		return FormatError(TmuxFormatCode::ResourceExhausted);
+	} catch (const std::length_error&) {
 		return FormatError(TmuxFormatCode::ResourceExhausted);
 	}
 }
 
 TmuxFilterResult TmuxFormatEvaluator::EvaluateFilter(std::string_view expression,
-	const TmuxFormatContext& context, const TmuxFormatLimits limits) noexcept
+	const TmuxFormatContext& context, const TmuxFormatLimits& limits) noexcept
 {
 	try {
 		if (expression.size() > limits.maximumInputBytes || !IsSafeText(expression)) return FilterError(TmuxFormatCode::InvalidFormat);
 		return EvaluateFilterInternal(expression, context, limits, 0);
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
+		return FilterError(TmuxFormatCode::ResourceExhausted);
+	} catch (const std::length_error&) {
 		return FilterError(TmuxFormatCode::ResourceExhausted);
 	}
 }

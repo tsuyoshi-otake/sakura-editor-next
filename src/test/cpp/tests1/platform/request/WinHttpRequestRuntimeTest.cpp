@@ -23,88 +23,80 @@ public:
 	bool IsCancellationRequested() const noexcept override { return true; }
 };
 
-TransportRequest ValidRequest()
+TransportRequest ValidRequest(ProxySelection proxy = ProxySelection{ EProxyMode::Direct },
+	std::optional<std::chrono::steady_clock::time_point> deadline = {},
+	RequestLimits limits = RequestLimits{ std::chrono::seconds(1) })
 {
-	TransportRequest request;
-	request.url = L"https://example.invalid/request";
-	request.proxy.mode = EProxyMode::Direct;
-	request.limits.timeout = std::chrono::seconds(1);
-	return request;
+	Request request{ L"GET", L"https://example.invalid/request" };
+	request.BoundResponse(limits);
+	return { request, std::move(proxy), {}, {}, deadline };
 }
 
 TEST(WinHttpRequestTransportTest, RejectsManualProxyUserInfoWithoutOpeningNetwork)
 {
 	WinHttpRequestTransport transport;
-	auto request = ValidRequest();
-	request.proxy.mode = EProxyMode::Manual;
-	request.proxy.proxyUrl = L"http://username:secret@proxy.example:8080";
+	const auto request = ValidRequest({ EProxyMode::Manual, L"http://username:secret@proxy.example:8080" });
 
 	const auto result = transport.Send(request, nullptr);
 
-	EXPECT_FALSE(result.response);
-	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.failure);
+	EXPECT_FALSE(result.Response());
+	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.Failure());
 }
 
 TEST(WinHttpRequestTransportTest, RejectsManualProxyWithPathWithoutOpeningNetwork)
 {
 	WinHttpRequestTransport transport;
-	auto request = ValidRequest();
-	request.proxy.mode = EProxyMode::Manual;
-	request.proxy.proxyUrl = L"http://proxy.example:8080/not-a-proxy-authority";
+	const auto request = ValidRequest({ EProxyMode::Manual, L"http://proxy.example:8080/not-a-proxy-authority" });
 
 	const auto result = transport.Send(request, nullptr);
 
-	EXPECT_FALSE(result.response);
-	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.failure);
+	EXPECT_FALSE(result.Response());
+	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.Failure());
 }
 
 TEST(WinHttpRequestTransportTest, RejectsTlsToProxySchemeUntilTheTransportSupportsIt)
 {
 	WinHttpRequestTransport transport;
-	auto request = ValidRequest();
-	request.proxy.mode = EProxyMode::Manual;
-	request.proxy.proxyUrl = L"https://proxy.example:8443";
+	const auto request = ValidRequest({ EProxyMode::Manual, L"https://proxy.example:8443" });
 
 	const auto result = transport.Send(request, nullptr);
 
-	EXPECT_FALSE(result.response);
-	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.failure);
+	EXPECT_FALSE(result.Response());
+	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.Failure());
 }
 
 TEST(WinHttpRequestTransportTest, ReturnsTimeoutForAnExpiredMonotonicDeadline)
 {
 	WinHttpRequestTransport transport;
-	auto request = ValidRequest();
-	request.deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+	const auto request = ValidRequest(ProxySelection{ EProxyMode::Direct },
+		std::chrono::steady_clock::now() - std::chrono::milliseconds(1));
 
 	const auto result = transport.Send(request, nullptr);
 
-	EXPECT_FALSE(result.response);
-	EXPECT_EQ(ETransportFailure::Timeout, result.failure);
+	EXPECT_FALSE(result.Response());
+	EXPECT_EQ(ETransportFailure::Timeout, result.Failure());
 }
 
 TEST(WinHttpRequestTransportTest, RejectsInvalidResponseLimitWithoutOpeningNetwork)
 {
 	WinHttpRequestTransport transport;
-	auto request = ValidRequest();
-	request.limits.maxResponseBodyBytes = 0;
+	const auto request = ValidRequest(ProxySelection{ EProxyMode::Direct }, {}, RequestLimits::ForBody(std::chrono::seconds(1), 0));
 
 	const auto result = transport.Send(request, nullptr);
 
-	EXPECT_FALSE(result.response);
-	EXPECT_EQ(ETransportFailure::Protocol, result.failure);
+	EXPECT_FALSE(result.Response());
+	EXPECT_EQ(ETransportFailure::Protocol, result.Failure());
 }
 
 TEST(WinHttpRequestTransportTest, PreservesUnsupportedProxyPolicyAsTypedFailure)
 {
 	WinHttpRequestTransport transport;
-	auto request = ValidRequest();
-	request.proxy.outcome = EProxySelectionOutcome::UnsupportedPolicy;
+	const auto request = ValidRequest({ EProxyMode::Direct, {}, false, EProxySelectionOutcome::UnsupportedPolicy });
 
 	const auto result = transport.Send(request, nullptr);
 
-	EXPECT_FALSE(result.response);
-	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.failure);
+	EXPECT_FALSE(result.Response());
+	EXPECT_EQ(ETransportFailure::UnsupportedProxyPolicy, result.Failure());
 }
 
 TEST(WinHttpRequestTransportTest, ChecksCancellationBeforeAnyTransportWork)
@@ -114,10 +106,10 @@ TEST(WinHttpRequestTransportTest, ChecksCancellationBeforeAnyTransportWork)
 
 	const auto result = transport.Send(ValidRequest(), &cancellation);
 
-	EXPECT_FALSE(result.response);
+	EXPECT_FALSE(result.Response());
 	// IRequestTransport has no cancellation failure variant. RequestService checks this
 	// token immediately after Send and publishes its distinct Cancelled terminal result.
-	EXPECT_EQ(ETransportFailure::Network, result.failure);
+	EXPECT_EQ(ETransportFailure::Network, result.Failure());
 }
 
 TEST(Win32RequestSchedulerTest, ReturnsFalseForAnAlreadyCancelledWait)

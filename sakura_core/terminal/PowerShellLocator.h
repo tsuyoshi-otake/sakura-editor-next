@@ -6,6 +6,9 @@
 */
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -35,9 +38,24 @@ enum class EPowerShellCandidateTrust {
 	AutoDiscoveredPath,
 };
 
-struct PowerShellCandidatePath {
-	std::wstring path;
-	EPowerShellCandidateTrust trust = EPowerShellCandidateTrust::KnownInstallation;
+class PowerShellCandidatePath final {
+public:
+	PowerShellCandidatePath(std::wstring path, EPowerShellCandidateTrust trust)
+		: m_path(std::move(path)), m_trust(trust) {}
+
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+	[[nodiscard]] bool ExplicitlyConfigured() const noexcept
+	{
+		return m_trust == EPowerShellCandidateTrust::ExplicitConfiguration;
+	}
+	[[nodiscard]] bool AllowsVersionProbe() const noexcept
+	{
+		return m_trust != EPowerShellCandidateTrust::AutoDiscoveredPath;
+	}
+
+private:
+	std::wstring m_path;
+	EPowerShellCandidateTrust m_trust;
 };
 
 enum class TerminalChannel {
@@ -48,43 +66,86 @@ enum class TerminalChannel {
 
 using EPowerShellChannel = TerminalChannel;
 
-struct PowerShellVersion {
-	unsigned int major = 0;
-	unsigned int minor = 0;
-	unsigned int patch = 0;
-	unsigned int revision = 0;
-	bool preview = false;
+class PowerShellVersion final {
+public:
+	constexpr PowerShellVersion() noexcept : PowerShellVersion(0) {}
+	explicit constexpr PowerShellVersion(unsigned int major) noexcept : PowerShellVersion(major, 0) {}
+	constexpr PowerShellVersion(unsigned int major, unsigned int minor, unsigned int patch = 0,
+		unsigned int revision = 0, bool preview = false) noexcept
+		: m_parts{ major, minor, patch, revision }, m_preview(preview) {}
 
 	static std::optional<PowerShellVersion> Parse( const std::wstring& text );
-	bool operator<( const PowerShellVersion& other ) const;
+	[[nodiscard]] unsigned int Major() const noexcept { return m_parts[0]; }
+	[[nodiscard]] unsigned int Minor() const noexcept { return m_parts[1]; }
+	[[nodiscard]] unsigned int Patch() const noexcept { return m_parts[2]; }
+	[[nodiscard]] unsigned int Revision() const noexcept { return m_parts[3]; }
+	[[nodiscard]] bool IsPreview() const noexcept { return m_preview; }
+	bool operator<(const PowerShellVersion& other) const noexcept { return m_parts < other.m_parts; }
+
+private:
+	std::array<unsigned int, 4> m_parts;
+	bool m_preview;
 };
 
-struct PowerShellFileStamp {
-	std::uint64_t size = 0;
-	std::uint64_t lastWriteTime = 0;
-	bool operator==( const PowerShellFileStamp& other ) const {
-		return size == other.size && lastWriteTime == other.lastWriteTime;
-	}
+class PowerShellFileStamp final {
+public:
+	constexpr PowerShellFileStamp(std::uint64_t size, std::uint64_t lastWriteTime) noexcept
+		: m_size(size), m_lastWriteTime(lastWriteTime) {}
+	friend bool operator==(const PowerShellFileStamp&, const PowerShellFileStamp&) = default;
+
+private:
+	std::uint64_t m_size;
+	std::uint64_t m_lastWriteTime;
 };
 
-struct TerminalProfile {
-	std::wstring path;
-	PowerShellVersion version;
-	EPowerShellSource source = EPowerShellSource::Path;
-	TerminalChannel channel = TerminalChannel::Stable;
-	// True only for a verified user-configured PowerShell (currently
-	// POWERSHELL_EXE).  Keep this separate from ordering so canonical-path
-	// de-duplication cannot turn an explicit selection into an automatic one.
-	bool explicitlyConfigured = false;
+class TerminalProfile final {
+public:
+	explicit TerminalProfile(std::wstring path) : TerminalProfile(std::move(path), {}) {}
+	TerminalProfile(std::wstring path, PowerShellVersion version, EPowerShellSource source = EPowerShellSource::Path,
+		TerminalChannel channel = TerminalChannel::Stable, bool explicitlyConfigured = false)
+		: m_path(std::move(path)), m_version(version), m_source(source),
+		  m_channel(channel), m_explicitlyConfigured(explicitlyConfigured) {}
+
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+	[[nodiscard]] std::wstring TakePath() && noexcept { return std::move(m_path); }
+	[[nodiscard]] const PowerShellVersion& Version() const noexcept { return m_version; }
+	[[nodiscard]] EPowerShellSource Source() const noexcept { return m_source; }
+	[[nodiscard]] TerminalChannel Channel() const noexcept { return m_channel; }
+	// Keep explicit selection distinct from ordering and canonical aliasing.
+	[[nodiscard]] bool ExplicitlyConfigured() const noexcept { return m_explicitlyConfigured; }
+
+private:
+	std::wstring m_path;
+	PowerShellVersion m_version;
+	EPowerShellSource m_source;
+	TerminalChannel m_channel;
+	bool m_explicitlyConfigured;
 };
 
 using PowerShellCandidate = TerminalProfile;
 
-struct PowerShellDiscoveryResult {
-	std::vector<TerminalProfile> candidates; // Stable, preview, then legacy; each group is newest first.
-	// A verified explicit profile wins. Otherwise this is the newest Stable,
-	// falling back to Legacy when no Stable profile is available.
-	std::optional<TerminalProfile> defaultCandidate;
+// A verified explicit profile wins. Otherwise use the newest Stable, falling
+// back to Legacy. The default always refers to one of the ranked candidates.
+class PowerShellDiscoveryResult final {
+public:
+	PowerShellDiscoveryResult() = default;
+	explicit PowerShellDiscoveryResult(std::vector<TerminalProfile> candidates);
+	[[nodiscard]] const std::vector<TerminalProfile>& Candidates() const noexcept { return m_candidates; }
+	[[nodiscard]] const TerminalProfile* DefaultCandidate() const & noexcept
+	{
+		return m_defaultIndex < m_candidates.size() ? &m_candidates[m_defaultIndex] : nullptr;
+	}
+	const TerminalProfile* DefaultCandidate() const && = delete;
+	[[nodiscard]] std::optional<TerminalProfile> TakeDefaultCandidate() && noexcept
+	{
+		if (!DefaultCandidate()) return std::nullopt;
+		auto profiles = std::move(m_candidates);
+		return std::move(profiles[m_defaultIndex]);
+	}
+
+private:
+	std::vector<TerminalProfile> m_candidates;
+	std::size_t m_defaultIndex = 0;
 };
 
 class ITerminalProfileProvider {
@@ -110,8 +171,12 @@ public:
 			: (source == EPowerShellSource::Path
 				? EPowerShellCandidateTrust::AutoDiscoveredPath
 				: EPowerShellCandidateTrust::KnownInstallation);
+		auto candidates = GetCandidates(source);
 		std::vector<PowerShellCandidatePath> result;
-		for( auto& path : GetCandidates(source) ) result.push_back({ std::move(path), trust });
+		result.reserve(candidates.size());
+		std::ranges::for_each(candidates, [&result, trust](std::wstring& path) {
+			result.push_back({ std::move(path), trust });
+		});
 		return result;
 	}
 	virtual std::wstring CanonicalizePath( const std::wstring& path ) = 0;
@@ -136,13 +201,23 @@ public:
 	static constexpr unsigned int kMaxConcurrentVersionProbes = 2;
 
 private:
-	struct CacheValue {
-		PowerShellFileStamp stamp;
-		std::wstring versionText;
+	class CacheValue final {
+	public:
+		CacheValue(PowerShellFileStamp stamp, std::wstring version)
+			: m_stamp(stamp), m_version(std::move(version)) {}
+		[[nodiscard]] const std::wstring* VersionAt(PowerShellFileStamp stamp) const noexcept
+		{
+			return m_stamp == stamp ? &m_version : nullptr;
+		}
+
+	private:
+		PowerShellFileStamp m_stamp;
+		std::wstring m_version;
 	};
+	using VersionCache = std::unordered_map<std::wstring, CacheValue>;
 
 	IPowerShellLocatorProvider& m_provider;
-	std::unordered_map<std::wstring, CacheValue> m_cache;
+	VersionCache m_cache;
 };
 
 //! Keeps explicit Preview/Legacy selections local to one editor process while

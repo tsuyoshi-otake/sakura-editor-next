@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace terminal::runtime::topology {
@@ -35,57 +36,100 @@ enum class TerminalLayoutNodeKind : std::uint8_t {
 	Split,
 };
 
-struct TerminalPaneNode final {
-	TerminalPaneId paneId;
-	TerminalInstanceId instanceId;
-	friend constexpr bool operator==(const TerminalPaneNode&, const TerminalPaneNode&) = default;
-};
-
 // A value tree is used deliberately: topology transactions can construct a
 // replacement tree and swap it into a record without exposing parent pointers
 // or UI handles. A split may have two or more same-axis children; this is the
 // value equivalent of joining a split into its immediate sibling row/column.
-struct TerminalLayoutNode final {
-	TerminalLayoutNodeKind kind{ TerminalLayoutNodeKind::Pane };
-	TerminalPaneNode pane;
-	TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
-	std::vector<std::uint16_t> weights;
-	std::vector<TerminalLayoutNode> children;
-
+class TerminalLayoutNode final {
+public:
 	[[nodiscard]] static TerminalLayoutNode Leaf(TerminalPaneId paneId, TerminalInstanceId instanceId) noexcept;
 	[[nodiscard]] static TerminalLayoutNode Split(TerminalPaneOrientation orientation,
-		std::vector<TerminalLayoutNode> children, std::vector<std::uint16_t> weights = {});
-	[[nodiscard]] bool IsLeaf() const noexcept { return kind == TerminalLayoutNodeKind::Pane; }
+		std::vector<TerminalLayoutNode> children, std::vector<std::uint16_t> weights);
+	[[nodiscard]] bool IsLeaf() const noexcept { return m_kind == TerminalLayoutNodeKind::Pane; }
+	[[nodiscard]] TerminalLayoutNodeKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] TerminalPaneId PaneId() const noexcept { return m_paneId; }
+	[[nodiscard]] TerminalPaneOrientation Orientation() const noexcept { return m_orientation; }
+	[[nodiscard]] const std::vector<std::uint16_t>& Weights() const noexcept { return m_weights; }
+	[[nodiscard]] const std::vector<TerminalLayoutNode>& Children() const noexcept { return m_children; }
+
+private:
+	friend class TerminalCollectionModel;
+	TerminalLayoutNode() = default;
+
+	TerminalLayoutNodeKind m_kind{ TerminalLayoutNodeKind::Pane };
+	TerminalPaneId m_paneId{};
+	TerminalInstanceId m_instanceId{};
+	TerminalPaneOrientation m_orientation{ TerminalPaneOrientation::Horizontal };
+	std::vector<std::uint16_t> m_weights;
+	std::vector<TerminalLayoutNode> m_children;
 };
 
 struct TerminalPaneSnapshot final {
-	TerminalPaneId id;
-	TerminalInstanceId instanceId;
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
+	const TerminalPaneId id{};
+	const TerminalInstanceId instanceId{};
+	const TerminalSessionId sessionId{};
+	const TerminalWindowId windowId{};
 };
 
-struct TerminalWindowSnapshot final {
-	TerminalWindowId id;
-	std::string name;
-	TerminalLayoutNode root;
-	TerminalPaneId activePane;
-	std::vector<TerminalPaneSnapshot> panes;
+class TerminalWindowSnapshot final {
+public:
+	TerminalWindowSnapshot(TerminalWindowId id, std::string name, TerminalLayoutNode root, TerminalPaneId activePane,
+		std::vector<TerminalPaneSnapshot> panes)
+		: m_id(id), m_name(std::move(name)), m_root(std::move(root)), m_activePane(activePane),
+		m_panes(std::move(panes)) {}
+
+	[[nodiscard]] TerminalWindowId Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::string& Name() const noexcept { return m_name; }
+	[[nodiscard]] const TerminalLayoutNode& Root() const noexcept { return m_root; }
+	[[nodiscard]] TerminalPaneId ActivePane() const noexcept { return m_activePane; }
+	[[nodiscard]] const std::vector<TerminalPaneSnapshot>& Panes() const noexcept { return m_panes; }
+
+private:
+	TerminalWindowId m_id;
+	std::string m_name;
+	TerminalLayoutNode m_root;
+	TerminalPaneId m_activePane;
+	std::vector<TerminalPaneSnapshot> m_panes;
 };
 
-struct TerminalSessionSnapshot final {
-	TerminalSessionId id;
-	std::string name;
-	std::vector<TerminalWindowId> order;
-	TerminalWindowId activeWindow;
-	std::vector<TerminalWindowSnapshot> windows;
+class TerminalSessionSnapshot final {
+public:
+	TerminalSessionSnapshot(TerminalSessionId id, std::string name, std::vector<TerminalWindowId> order,
+		TerminalWindowId activeWindow, std::vector<TerminalWindowSnapshot> windows)
+		: m_id(id), m_name(std::move(name)), m_order(std::move(order)),
+		m_activeWindow(activeWindow), m_windows(std::move(windows)) {}
+
+	[[nodiscard]] TerminalSessionId Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::string& Name() const noexcept { return m_name; }
+	[[nodiscard]] const std::vector<TerminalWindowId>& Order() const noexcept { return m_order; }
+	[[nodiscard]] TerminalWindowId ActiveWindow() const noexcept { return m_activeWindow; }
+	[[nodiscard]] const std::vector<TerminalWindowSnapshot>& Windows() const noexcept { return m_windows; }
+
+private:
+	TerminalSessionId m_id;
+	std::string m_name;
+	std::vector<TerminalWindowId> m_order;
+	TerminalWindowId m_activeWindow;
+	std::vector<TerminalWindowSnapshot> m_windows;
 };
 
-struct TerminalCollectionSnapshot final {
-	TerminalTopologyRevision revision;
-	std::optional<TerminalSessionId> activeSession;
-	std::vector<TerminalSessionId> order;
-	std::vector<TerminalSessionSnapshot> sessions;
+class TerminalCollectionSnapshot final {
+public:
+	TerminalCollectionSnapshot(TerminalTopologyRevision revision, std::optional<TerminalSessionId> activeSession,
+		std::vector<TerminalSessionId> order, std::vector<TerminalSessionSnapshot> sessions)
+		: m_revision(revision), m_activeSession(std::move(activeSession)),
+		m_order(std::move(order)), m_sessions(std::move(sessions)) {}
+
+	[[nodiscard]] TerminalTopologyRevision Revision() const noexcept { return m_revision; }
+	[[nodiscard]] const std::optional<TerminalSessionId>& ActiveSession() const noexcept { return m_activeSession; }
+	[[nodiscard]] const std::vector<TerminalSessionId>& Order() const noexcept { return m_order; }
+	[[nodiscard]] const std::vector<TerminalSessionSnapshot>& Sessions() const noexcept { return m_sessions; }
+
+private:
+	TerminalTopologyRevision m_revision;
+	std::optional<TerminalSessionId> m_activeSession;
+	std::vector<TerminalSessionId> m_order;
+	std::vector<TerminalSessionSnapshot> m_sessions;
 };
 
 struct TerminalCollectionLimits final {
@@ -112,13 +156,13 @@ enum class ETerminalCollectionResultCode : std::uint8_t {
 };
 
 struct TerminalCollectionTopologyResult final {
-	ETerminalCollectionResultCode code{ ETerminalCollectionResultCode::InvalidRequest };
-	TerminalTopologyRevision revision;
-	std::optional<TerminalSessionId> sessionId;
-	std::optional<TerminalWindowId> windowId;
-	std::optional<TerminalPaneId> paneId;
-	std::optional<TerminalInstanceId> instanceId;
-	bool changed{};
+	const ETerminalCollectionResultCode code{ ETerminalCollectionResultCode::InvalidRequest };
+	const TerminalTopologyRevision revision{};
+	const std::optional<TerminalSessionId> sessionId{};
+	const std::optional<TerminalWindowId> windowId{};
+	const std::optional<TerminalPaneId> paneId{};
+	const std::optional<TerminalInstanceId> instanceId{};
+	const bool changed{};
 
 	[[nodiscard]] bool Succeeded() const noexcept { return code == ETerminalCollectionResultCode::Succeeded; }
 };
@@ -129,66 +173,66 @@ using TerminalCollectionResultCode = ETerminalCollectionResultCode;
 using TerminalCollectionResult = TerminalCollectionTopologyResult;
 
 struct TerminalCollectionSessionCreateRequest final {
-	std::string name;
-	std::string initialWindowName;
-	std::optional<TerminalTopologyRevision> expectedRevision;
-	bool createInitialWindow{ true };
+	const std::string name{};
+	const std::string initialWindowName{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
+	const bool createInitialWindow{ true };
 };
 
 struct TerminalCollectionWindowCreateRequest final {
-	TerminalSessionId sessionId;
-	std::string name;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const std::string name{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 	//! tmux `new-window -d`: the window is added without becoming the session's
 	//! current window, and the active session does not move.
-	bool detached{};
+	const bool detached{};
 };
 
 struct TerminalCollectionPaneSplitRequest final {
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
-	TerminalPaneId paneId;
-	TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const TerminalWindowId windowId{};
+	const TerminalPaneId paneId{};
+	const TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 	//! tmux `split-window -d`: the pane is added without becoming the active
 	//! pane, and neither the current window nor the active session moves.
-	bool detached{};
+	const bool detached{};
 };
 
 struct TerminalCollectionSessionSelectRequest final {
-	TerminalSessionId sessionId;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 };
 
 struct TerminalCollectionWindowSelectRequest final {
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const TerminalWindowId windowId{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 };
 
 struct TerminalCollectionPaneSelectRequest final {
-	TerminalPaneId paneId;
-	std::optional<TerminalSessionId> sessionId;
-	std::optional<TerminalWindowId> windowId;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalPaneId paneId{};
+	const std::optional<TerminalSessionId> sessionId{};
+	const std::optional<TerminalWindowId> windowId{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 };
 
 struct TerminalCollectionPaneCloseRequest final {
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
-	TerminalPaneId paneId;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const TerminalWindowId windowId{};
+	const TerminalPaneId paneId{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 };
 
 struct TerminalCollectionWindowCloseRequest final {
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const TerminalWindowId windowId{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 };
 
 struct TerminalCollectionSessionCloseRequest final {
-	TerminalSessionId sessionId;
-	std::optional<TerminalTopologyRevision> expectedRevision;
+	const TerminalSessionId sessionId{};
+	const std::optional<TerminalTopologyRevision> expectedRevision{};
 };
 
 // Transitional aliases keep the model pleasant to use while the runtime
@@ -226,35 +270,16 @@ public:
 	}
 
 	[[nodiscard]] TerminalTopologyResult CreateSession(const TerminalCollectionSessionCreateRequest& request);
-	[[nodiscard]] TerminalTopologyResult CreateSession(std::string name = {},
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 	[[nodiscard]] TerminalTopologyResult CreateTerminalWindow(const TerminalCollectionWindowCreateRequest& request);
-	[[nodiscard]] TerminalTopologyResult CreateTerminalWindow(TerminalSessionId sessionId, std::string name = {},
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 	[[nodiscard]] TerminalTopologyResult SplitPane(const TerminalCollectionPaneSplitRequest& request);
-	[[nodiscard]] TerminalTopologyResult SplitPane(TerminalSessionId sessionId, TerminalWindowId windowId,
-		TerminalPaneId paneId, TerminalPaneOrientation orientation,
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 
 	[[nodiscard]] TerminalTopologyResult SelectSession(const TerminalCollectionSessionSelectRequest& request);
-	[[nodiscard]] TerminalTopologyResult SelectSession(TerminalSessionId sessionId,
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 	[[nodiscard]] TerminalTopologyResult SelectWindow(const TerminalCollectionWindowSelectRequest& request);
-	[[nodiscard]] TerminalTopologyResult SelectWindow(TerminalSessionId sessionId, TerminalWindowId windowId,
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 	[[nodiscard]] TerminalTopologyResult SelectPane(const TerminalCollectionPaneSelectRequest& request);
-	[[nodiscard]] TerminalTopologyResult SelectPane(TerminalPaneId paneId,
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 
 	[[nodiscard]] TerminalTopologyResult ClosePane(const TerminalCollectionPaneCloseRequest& request);
-	[[nodiscard]] TerminalTopologyResult ClosePane(TerminalSessionId sessionId, TerminalWindowId windowId,
-		TerminalPaneId paneId, std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 	[[nodiscard]] TerminalTopologyResult CloseWindow(const TerminalCollectionWindowCloseRequest& request);
-	[[nodiscard]] TerminalTopologyResult CloseWindow(TerminalSessionId sessionId, TerminalWindowId windowId,
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 	[[nodiscard]] TerminalTopologyResult CloseSession(const TerminalCollectionSessionCloseRequest& request);
-	[[nodiscard]] TerminalTopologyResult CloseSession(TerminalSessionId sessionId,
-		std::optional<TerminalTopologyRevision> expectedRevision = std::nullopt);
 
 	[[nodiscard]] std::optional<TerminalSessionSnapshot> FindSession(TerminalSessionId id) const;
 	[[nodiscard]] std::optional<TerminalWindowSnapshot> FindWindow(TerminalSessionId sessionId,
@@ -262,24 +287,49 @@ public:
 	[[nodiscard]] std::optional<TerminalPaneSnapshot> FindPane(TerminalPaneId id) const;
 
 private:
-	struct SessionState final {
-		TerminalSessionId id;
-		std::string name;
-		std::vector<TerminalWindowId> order;
-		TerminalWindowId activeWindow;
+	class SessionState final {
+	public:
+		SessionState(TerminalSessionId sessionId, std::string sessionName)
+			: id(sessionId), name(std::move(sessionName)) {}
+		const TerminalSessionId id;
+		const std::string name;
+		[[nodiscard]] const std::vector<TerminalWindowId>& Order() const noexcept { return m_order; }
+		[[nodiscard]] TerminalWindowId ActiveWindow() const noexcept { return m_activeWindow; }
+		void Select(TerminalWindowId window) noexcept { m_activeWindow = window; }
+		void Add(TerminalWindowId window, bool detached);
+		void Remove(TerminalWindowId window) noexcept;
+
+	private:
+		std::vector<TerminalWindowId> m_order;
+		TerminalWindowId m_activeWindow{};
 	};
-	struct WindowState final {
-		TerminalWindowId id;
-		std::string name;
-		TerminalLayoutNode root;
-		TerminalPaneId activePane;
+
+	class WindowState final {
+	public:
+		WindowState(TerminalWindowId windowId, std::string windowName,
+			TerminalLayoutNode root, TerminalPaneId activePane)
+			: id(windowId), name(std::move(windowName)), m_root(std::move(root)), m_activePane(activePane) {}
+		const TerminalWindowId id;
+		const std::string name;
+		[[nodiscard]] const TerminalLayoutNode& Root() const noexcept { return m_root; }
+		[[nodiscard]] TerminalPaneId ActivePane() const noexcept { return m_activePane; }
+		void Select(TerminalPaneId pane) noexcept { m_activePane = pane; }
+		void CommitLayout(TerminalLayoutNode root, TerminalPaneId selected) noexcept
+		{
+			m_root = std::move(root);
+			m_activePane = selected;
+		}
+		[[nodiscard]] bool RemovePane(const std::vector<std::size_t>& path,
+			TerminalPaneId pane, TerminalPaneId fallback);
+
+	private:
+		TerminalLayoutNode m_root;
+		TerminalPaneId m_activePane;
 	};
-	struct PaneState final {
-		TerminalPaneId id;
-		TerminalInstanceId instanceId;
-		TerminalSessionId sessionId;
-		TerminalWindowId windowId;
-	};
+
+	using PaneState = TerminalPaneSnapshot;
+	class PendingCreation;
+	void ErasePaneRecords(const TerminalLayoutNode& node) noexcept;
 
 	template <typename T>
 	struct IdHash final {

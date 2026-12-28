@@ -9,6 +9,7 @@
 
 #include "config/SettingsWritebackCoordinator.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/uri/UriIdentity.h>
 
 #include <utility>
@@ -65,10 +66,7 @@ SettingsWritebackResult CSettingsWritebackCoordinator::Result(
 	ESettingsWritebackStatus status,
 	std::string diagnostic)
 {
-	SettingsWritebackResult result;
-	result.status = status;
-	result.diagnostic = std::move(diagnostic);
-	return result;
+	return { status, std::move(diagnostic) };
 }
 
 bool CSettingsWritebackCoordinator::IsValidRequest(const SettingsWritebackRequest& request) noexcept
@@ -81,75 +79,66 @@ bool CSettingsWritebackCoordinator::IsValidRequest(const SettingsWritebackReques
 SettingsWritebackResult CSettingsWritebackCoordinator::Write(const SettingsWritebackRequest& request)
 {
 	std::lock_guard lock(m_mutex);
-	if (m_stopped) return Result(ESettingsWritebackStatus::Stopped, "settings writeback is stopped");
+	if (IsStopped()) return Result(ESettingsWritebackStatus::Stopped, "settings writeback is stopped");
 	if (!IsValidRequest(request)) return Result(ESettingsWritebackStatus::InvalidRequest, "settings writeback request does not match its source owner");
 
-	bool replayed = false;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&] {
 		for (std::size_t attempt = 1; attempt <= kMaximumAttempts; ++attempt) {
 			auto edited = m_editor.Edit(request.edit);
-			if (edited.status == editing::EConfigurationDocumentEditStatus::Conflict && attempt < kMaximumAttempts) {
-				replayed = true;
-				continue;
-			}
+			const bool conflict = edited.status == editing::EConfigurationDocumentEditStatus::Conflict;
+			if (conflict && attempt < kMaximumAttempts) continue;
+
+			// Capture both terminal outcomes before moving either. A rejected
+			// edit must never trigger a reload, even on the replay path.
+			std::optional<ConfigurationFileSourceControllerResult> snapshot;
+			ESettingsWritebackStatus status;
+			const char* diagnostic;
 			if (!edited.Succeeded()) {
-				auto result = Result(
-				edited.status == editing::EConfigurationDocumentEditStatus::Conflict
-					? ESettingsWritebackStatus::Conflict : ESettingsWritebackStatus::EditRejected,
-				edited.status == editing::EConfigurationDocumentEditStatus::Conflict
-					? "settings writeback remained conflicted after bounded replay"
-					: "settings document edit did not reach an accepted terminal state");
-				result.attempts = attempt;
-				result.edit = std::move(edited);
-				return result;
+				status = conflict ? ESettingsWritebackStatus::Conflict : ESettingsWritebackStatus::EditRejected;
+				diagnostic = conflict ? "settings writeback remained conflicted after bounded replay"
+					: "settings document edit did not reach an accepted terminal state";
+			} else {
+				snapshot.emplace(m_fileSources.Reload(
+					request.documentKey, request.source, *request.edit.target.resource));
+				if (!snapshot->Succeeded()) {
+					status = ESettingsWritebackStatus::ResnapshotRejected;
+					diagnostic = "settings document was not accepted by its source owner after writeback";
+				} else if (attempt > 1) {
+					status = ESettingsWritebackStatus::Replayed;
+					diagnostic = "settings writeback replayed after a conflict";
+				} else {
+					status = edited.status == editing::EConfigurationDocumentEditStatus::NoChange
+						? ESettingsWritebackStatus::NoChange : ESettingsWritebackStatus::Applied;
+					diagnostic = "settings writeback and resnapshot completed";
+				}
 			}
-
-			auto resnapshot = m_fileSources.Reload(
-				request.documentKey, request.source, *request.edit.target.resource);
-			if (!resnapshot.Succeeded()) {
-				auto result = Result(ESettingsWritebackStatus::ResnapshotRejected,
-					"settings document was not accepted by its source owner after writeback");
-				result.attempts = attempt;
-				result.edit = std::move(edited);
-				result.resnapshot = std::move(resnapshot);
-				return result;
-			}
-
-			auto result = Result(replayed ? ESettingsWritebackStatus::Replayed
-				: (edited.status == editing::EConfigurationDocumentEditStatus::NoChange
-					? ESettingsWritebackStatus::NoChange : ESettingsWritebackStatus::Applied),
-				replayed ? "settings writeback replayed after a conflict"
-				: "settings writeback and resnapshot completed");
-			result.attempts = attempt;
-			result.edit = std::move(edited);
-			result.resnapshot = std::move(resnapshot);
-			return result;
+			return SettingsWritebackResult{ status, diagnostic, attempt, std::move(edited), std::move(snapshot) };
 		}
-	} catch (...) {
+		return Result(ESettingsWritebackStatus::Failed, "settings writeback exhausted without a terminal result");
+	}, [] {
 		return Result(ESettingsWritebackStatus::Failed, "settings writeback failed unexpectedly");
-	}
-	return Result(ESettingsWritebackStatus::Failed, "settings writeback exhausted without a terminal result");
+	});
 }
 
 SettingsWritebackResult CSettingsWritebackCoordinator::Stop() noexcept
 {
-	try {
-		std::lock_guard lock(m_mutex);
-		m_stopped = true;
+	return platform::foundation::CallbackBoundary::Invoke([this] {
+		{
+			std::lock_guard lock(m_mutex);
+			m_stopped.store(true, std::memory_order_release);
+		}
 		return Result(ESettingsWritebackStatus::Stopped, "settings writeback is stopped");
-	} catch (...) {
-		return { .status = ESettingsWritebackStatus::Stopped };
-	}
+	}, [this]() noexcept {
+		// Keep admission closed even if synchronization or diagnostic
+		// allocation failed. No further callback or allocation is needed.
+		m_stopped.store(true, std::memory_order_release);
+		return SettingsWritebackResult{ ESettingsWritebackStatus::Stopped, {} };
+	});
 }
 
 bool CSettingsWritebackCoordinator::IsStopped() const noexcept
 {
-	try {
-		std::lock_guard lock(m_mutex);
-		return m_stopped;
-	} catch (...) {
-		return true;
-	}
+	return m_stopped.load(std::memory_order_acquire);
 }
 
 } // namespace config

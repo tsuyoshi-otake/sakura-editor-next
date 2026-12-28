@@ -96,7 +96,6 @@ BOOL CViewCommander::Command_FUNCLIST(
 		// as an activation/reparse request rather than silently dropping the action.
 		if( nAction == SHOW_TOGGLE ) nAction = SHOW_NORMAL;
 		const bool forceRefresh = nAction == SHOW_RELOAD;
-		bool createdChild = false;
 		if( GetEditWindow()->m_cDlgFuncList.GetHwnd() != nullptr
 			&& !GetEditWindow()->m_cDlgFuncList.CheckListType(nOutlineType) ) {
 			// The dialog template is selected when the child is created. Recreate it
@@ -107,18 +106,18 @@ BOOL CViewCommander::Command_FUNCLIST(
 
 		CLayoutPoint poCaret = GetCaret().GetCaretLayoutPos();
 		if( GetEditWindow()->m_cDlgFuncList.GetHwnd() == nullptr ) {
-			HWND hWnd = GetEditWindow()->m_cDlgFuncList.DoModeless(
+			auto hWnd = GetEditWindow()->m_cDlgFuncList.DoModeless(
 				G_AppInstance(),
 				m_pCommanderView->GetHwnd(),
-				(LPARAM)m_pCommanderView,
+				*m_pCommanderView,
 				nullptr,
 				poCaret.GetY2() + CLayoutInt(1),
 				poCaret.GetX2() + CLayoutInt(1),
 				nOutlineType,
 				nOutlineType,
-				m_pCommanderView->m_pTypeData->m_bLineNumIsCRLF );
+				m_pCommanderView->m_pTypeData->Layout().UsesLogicalLineNumbers() );
 			DarkMode::setDarkWndSafe(hWnd);
-			createdChild = hWnd != nullptr;
+			const bool createdChild = hWnd != nullptr;
 			if( hWnd == nullptr || !GetEditWindow()->m_cDlgFuncList.RequestWorkbenchOutline(nOutlineType, forceRefresh) ) {
 				if( createdChild ) ::DestroyWindow( hWnd );
 				GetEditWindow()->SetWorkbenchPanelVisible(workbench::WorkbenchEdge::Right, false, false);
@@ -177,7 +176,7 @@ BOOL CViewCommander::Command_FUNCLIST(
 	case OUTLINE_CPP:
 		{
 			GetDocument()->m_cDocOutline.MakeFuncList_C( &cFuncInfoArr,
-				nOutlineType, GetDocument()->m_cDocFile.GetFilePath() );
+				nOutlineType, CDocOutline::MemberDeclarations::Include);
 			nListType = nOutlineType; // 変更された可能性あり
 			break;
 		}
@@ -191,7 +190,10 @@ BOOL CViewCommander::Command_FUNCLIST(
 	case OUTLINE_HTML:		GetDocument()->m_cDocOutline.MakeTopicList_html(&cFuncInfoArr, false);break;		// 2003.05.20 zenryaku HTML アウトライン解析
 	case OUTLINE_TEX:		GetDocument()->m_cDocOutline.MakeTopicList_tex(&cFuncInfoArr);break;		// 2003.07.20 naoh TeX アウトライン解析
 	case OUTLINE_BOOKMARK:	GetDocument()->m_cDocOutline.MakeFuncList_BookMark( &cFuncInfoArr );break;	//	2001.12.03 hor
-	case OUTLINE_FILE:		GetDocument()->m_cDocOutline.MakeFuncList_RuleFile( &cFuncInfoArr, sTitleOverride );break;	//	2002.04.01 YAZAKI アウトライン解析にルールファイルを導入
+	case OUTLINE_FILE:
+		GetDocument()->m_cDocOutline.MakeFuncList_RuleFile(&cFuncInfoArr,
+			GetDocument()->m_cDocType.GetDocumentAttribute().Outline().RuleFile().c_str(), sTitleOverride);
+		break;
 //	case OUTLINE_UNKNOWN:	//Jul. 08, 2001 JEPRO 使わないように変更
 	case OUTLINE_PYTHON:	GetDocument()->m_cDocOutline.MakeFuncList_python(&cFuncInfoArr);break;		// 2007.02.08 genta
 	case OUTLINE_ERLANG:	GetDocument()->m_cDocOutline.MakeFuncList_Erlang(&cFuncInfoArr);break;		// 2009.08.10 genta
@@ -215,16 +217,14 @@ BOOL CViewCommander::Command_FUNCLIST(
 				assert_warning( 1 == plugs.size() );
 				//インターフェースオブジェクト準備
 				CWSHIfObj::List params;
-				COutlineIfObj* objOutline = new COutlineIfObj( cFuncInfoArr );
-				objOutline->AddRef();
+				auto owner = CWSHIfObj::to_com_pointer(std::make_unique<COutlineIfObj>(cFuncInfoArr));
+				auto* objOutline = static_cast<COutlineIfObj*>(owner.GetInterfacePtr());
 				params.push_back( objOutline );
 				//プラグイン呼び出し
 				( *plugs.begin() )->Invoke( m_pCommanderView, params );
 
-				nListType = objOutline->m_nListType;			//ダイアログの表示方法をを上書き
-				sTitleOverride = objOutline->m_sOutlineTitle;	//ダイアログタイトルを上書き
+				objOutline->ApplyPresentation(nListType, sTitleOverride);
 
-				objOutline->Release();
 				break;
 			}
 		}
@@ -235,23 +235,23 @@ BOOL CViewCommander::Command_FUNCLIST(
 	}
 
 	/* 解析対象ファイル名 */
-	wcscpy( cFuncInfoArr.m_szFilePath, GetDocument()->m_cDocFile.GetFilePath() );
+	cFuncInfoArr.SetSourcePath(GetDocument()->m_cDocFile.GetFilePath());
 
 	/* アウトライン ダイアログの表示 */
 	CLayoutPoint poCaret = GetCaret().GetCaretLayoutPos();
 	if( nullptr == GetEditWindow()->m_cDlgFuncList.GetHwnd() ){
-		HWND hWnd = GetEditWindow()->m_cDlgFuncList.DoModeless(
+		const auto window = GetEditWindow()->m_cDlgFuncList.DoModeless(
 			G_AppInstance(),
 			m_pCommanderView->GetHwnd(),
-			(LPARAM)m_pCommanderView,
+			*m_pCommanderView,
 			&cFuncInfoArr,
 			poCaret.GetY2() + CLayoutInt(1),
 			poCaret.GetX2() + CLayoutInt(1),
 			nOutlineType,
 			nListType,
-			m_pCommanderView->m_pTypeData->m_bLineNumIsCRLF	/* 行番号の表示 false=折り返し単位／true=改行単位 */
+			m_pCommanderView->m_pTypeData->Layout().UsesLogicalLineNumbers()	/* 行番号の表示 false=折り返し単位／true=改行単位 */
 		);
-		DarkMode::setDarkWndSafe(hWnd);
+		if (window) DarkMode::setDarkWndSafe(window);
 	}else{
 		/* アクティブにする */
 		GetEditWindow()->m_cDlgFuncList.Redraw( nOutlineType, nListType, &cFuncInfoArr, poCaret.GetY2() + 1, poCaret.GetX2() + 1 );

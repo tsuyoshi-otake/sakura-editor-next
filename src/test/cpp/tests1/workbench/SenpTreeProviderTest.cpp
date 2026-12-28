@@ -1,6 +1,9 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include <algorithm>
+#include <iterator>
+#include <numeric>
 #include <gtest/gtest.h>
 #include "workbench/tree/SenpTreeProvider.h"
 #include "senp/SenpEffectProtocol.h"
@@ -14,33 +17,35 @@ namespace workbench::tree {
 namespace {
 TreeItem Leaf(std::wstring id)
 {
-	TreeItem item; item.id = std::move(id); item.label = item.id; return item;
+	return { id, id };
 }
 TreeItem Branch(std::wstring id, bool expanded = false)
 {
-	auto item = Leaf(std::move(id)); item.collapsibleState = expanded ? TreeItemCollapsibleState::Expanded : TreeItemCollapsibleState::Collapsed; return item;
+	return { id, id, expanded ? TreeItemCollapsibleState::Expanded : TreeItemCollapsibleState::Collapsed };
 }
 TreeLoadRequest Begin(TreeViewModel& model, std::wstring_view parent = L"", TreeLoadKind kind = TreeLoadKind::Initial)
 {
-	auto result = model.Begin(parent, kind);
-	EXPECT_EQ(TreeResult::Accepted, result.result); EXPECT_TRUE(result.request);
-	return result.request.value_or(TreeLoadRequest{});
+	const auto result = model.Begin(parent, kind);
+	EXPECT_EQ(TreeResult::Accepted, result.result);
+	EXPECT_TRUE(result.request);
+	return result.request.value();
 }
 TreeChildrenPage Page(std::wstring parent, std::vector<TreeItem> items, std::uint64_t revision = 1, std::wstring cursor = L"")
 {
-	TreeChildrenPage page; page.parentId = std::move(parent); page.items = std::move(items); page.revision = revision;
-	page.nextCursor = std::move(cursor); page.state = page.nextCursor.empty() ? TreePageState::Complete : TreePageState::Partial;
-	return page;
+	const auto state = cursor.empty() ? TreePageState::Complete : TreePageState::Partial;
+	return { std::move(parent), std::move(items), revision, state, std::move(cursor) };
 }
 std::size_t CountBytes(const TreeViewModel& model, std::wstring_view parent = L"")
 {
 	const auto value = model.Node(parent).value();
-	std::size_t units = value.item.id.size() + value.item.label.size() + value.item.description.size() + value.item.tooltip.size()
-		+ value.item.icon.size() + value.item.commandId.size() + value.item.ContextValue().size() + value.parentId.size()
-		+ value.nextCursor.size() + value.message.size();
-	for (const auto& argument : value.item.arguments) units += argument.size();
+	std::size_t units = value.Item().Id().size() + value.Item().Label().size() + value.Item().Description().size() + value.Item().Tooltip().size()
+		+ value.Item().Icon().size() + value.Item().CommandId().size() + value.Item().ContextValue().size() + value.ParentId().size()
+		+ value.NextCursor().size() + value.Message().size();
+	const auto& arguments = value.Item().Arguments();
+	units = std::accumulate(arguments.begin(), arguments.end(), units,
+		[](std::size_t count, const auto& argument) { return count + argument.size(); });
 	std::size_t bytes{};
-	for (const auto& child : value.children) { units += child.size(); bytes += CountBytes(model, child); }
+	for (const auto& child : value.Children()) { units += child.size(); bytes += CountBytes(model, child); }
 	return bytes + units * sizeof(wchar_t);
 }
 
@@ -57,17 +62,38 @@ TEST(TreeViewModel, LoadsOnlyRootAndExpandedBranchesAndNeverFetchesLeaves)
 	EXPECT_EQ(TreeResult::Applied, model.SetExpanded(L"closed", true).result);
 	EXPECT_EQ(2, model.Demand().size());
 }
+TEST(TreeViewModel, ARequestWithTheWrongCursorCannotConsumeTheRealLoad)
+{
+	TreeViewModel model;
+	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), Page(L"", { Leaf(L"old") }, 7, L"next")).result);
+	const auto retained = model.Node(L"");
+	ASSERT_TRUE(retained);
+	const auto next = Begin(model, L"", TreeLoadKind::NextPage);
+	const TreeLoadRequest mismatched{ next.Generation(), next.Ticket(), next.ParentId(), L"other" };
+	EXPECT_EQ(TreeResult::Stale, model.Apply(mismatched, Page(L"", { Leaf(L"wrong") }, 7)).result);
+	EXPECT_EQ(TreeResult::Stale, model.Cancel(mismatched));
+	EXPECT_EQ(1U, model.PendingCount());
+	ASSERT_EQ(TreeResult::Applied, model.Apply(next, Page(L"", { Leaf(L"new") }, 7)).result);
+	EXPECT_EQ(0U, model.PendingCount());
+	EXPECT_FALSE(model.Node(L"wrong"));
+	EXPECT_EQ((std::vector<std::wstring>{ L"old", L"new" }), model.Node(L"").value().Children());
+	EXPECT_EQ(std::vector<std::wstring>{ L"old" }, retained->Children());
+	EXPECT_EQ(7U, retained->Revision());
+	EXPECT_EQ(0U, retained->Depth());
+	EXPECT_EQ(TreeChildrenState::Partial, retained->State());
+}
+
 TEST(TreeViewModel, AppendsAnEmptyFilteredPageWithoutDroppingTheNextCursor)
 {
 	TreeViewModel model;
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), Page(L"", { Leaf(L"one") }, 8, L"next1")).result);
 	ASSERT_TRUE(model.Select(L"one"));
-	const auto next = Begin(model, L"", TreeLoadKind::NextPage); EXPECT_EQ(L"next1", next.cursor);
+	const auto next = Begin(model, L"", TreeLoadKind::NextPage); EXPECT_EQ(L"next1", next.Cursor());
 	ASSERT_EQ(TreeResult::Applied, model.Apply(next, Page(L"", {}, 8, L"next2")).result);
-	EXPECT_EQ(TreeChildrenState::Partial, model.Node(L"")->state); EXPECT_EQ(L"one", model.Selection());
+	EXPECT_EQ(TreeChildrenState::Partial, model.Node(L"").value().State()); EXPECT_EQ(L"one", model.Selection());
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"two") }, 8)).result);
-	EXPECT_EQ((std::vector<std::wstring>{ L"one", L"two" }), model.Node(L"")->children);
-	EXPECT_EQ(TreeChildrenState::Complete, model.Node(L"")->state);
+	EXPECT_EQ((std::vector<std::wstring>{ L"one", L"two" }), model.Node(L"").value().Children());
+	EXPECT_EQ(TreeChildrenState::Complete, model.Node(L"").value().State());
 	EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 }
 TEST(TreeViewModel, AppendDropsAnOffsetShiftDuplicateAndKeepsTheRetainedPayload)
@@ -76,12 +102,12 @@ TEST(TreeViewModel, AppendDropsAnOffsetShiftDuplicateAndKeepsTheRetainedPayload)
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), Page(L"", { Leaf(L"a"), Leaf(L"b"), Leaf(L"c") }, 7, L"n1")).result);
 	// An item created or closed between two offset fetches repeats the boundary
 	// row on the next page; the appended copy is dropped and the retained node wins.
-	auto shifted = Leaf(L"c"); shifted.label = L"c retitled";
+	const TreeItem shifted{ L"c", L"c retitled" };
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { shifted, Leaf(L"d") }, 7)).result);
-	EXPECT_EQ((std::vector<std::wstring>{ L"a", L"b", L"c", L"d" }), model.Node(L"")->children);
-	EXPECT_EQ(L"c", model.Node(L"c")->item.label);
+	EXPECT_EQ((std::vector<std::wstring>{ L"a", L"b", L"c", L"d" }), model.Node(L"").value().Children());
+	EXPECT_EQ(L"c", model.Node(L"c").value().Item().Label());
 	EXPECT_EQ(4, model.ItemCount());
-	EXPECT_EQ(TreeChildrenState::Complete, model.Node(L"")->state);
+	EXPECT_EQ(TreeChildrenState::Complete, model.Node(L"").value().State());
 	EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 }
 TEST(TreeViewModel, AppendOfOnlyRetainedIdsStillAdvancesTheCursor)
@@ -92,11 +118,11 @@ TEST(TreeViewModel, AppendOfOnlyRetainedIdsStillAdvancesTheCursor)
 	// still commits so Load more keeps making progress.
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"a"), Leaf(L"b") }, 3, L"n2")).result);
 	EXPECT_EQ(2, model.ItemCount());
-	EXPECT_EQ((std::vector<std::wstring>{ L"a", L"b" }), model.Node(L"")->children);
-	EXPECT_EQ(L"n2", model.Node(L"")->nextCursor);
-	EXPECT_EQ(TreeChildrenState::Partial, model.Node(L"")->state);
+	EXPECT_EQ((std::vector<std::wstring>{ L"a", L"b" }), model.Node(L"").value().Children());
+	EXPECT_EQ(L"n2", model.Node(L"").value().NextCursor());
+	EXPECT_EQ(TreeChildrenState::Partial, model.Node(L"").value().State());
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"c") }, 3)).result);
-	EXPECT_EQ((std::vector<std::wstring>{ L"a", L"b", L"c" }), model.Node(L"")->children);
+	EXPECT_EQ((std::vector<std::wstring>{ L"a", L"b", L"c" }), model.Node(L"").value().Children());
 	EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 }
 TEST(TreeViewModel, RefreshKeepsStableSelectionAndUserExpansionAndRemovesOldDescendants)
@@ -106,12 +132,12 @@ TEST(TreeViewModel, RefreshKeepsStableSelectionAndUserExpansionAndRemovesOldDesc
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"folder"), Page(L"folder", { Leaf(L"selected") })).result);
 	const auto removedLoad = Begin(model, L"removed");
 	ASSERT_TRUE(model.Select(L"selected"));
-	auto folder = Branch(L"folder"); folder.label = L"Renamed folder";
+	const TreeItem folder{ L"folder", L"Renamed folder", TreeItemCollapsibleState::Collapsed };
 	const auto refreshed = model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", { folder }, 2));
 	ASSERT_EQ(TreeResult::Applied, refreshed.result);
-	EXPECT_EQ(std::vector<std::uint64_t>{ removedLoad.ticket }, refreshed.Cancelled());
+	EXPECT_EQ(std::vector<std::uint64_t>{ removedLoad.Ticket() }, refreshed.Cancelled());
 	EXPECT_FALSE(model.Node(L"removed")); EXPECT_EQ(L"selected", model.Selection());
-	EXPECT_TRUE(model.Node(L"folder")->expanded); EXPECT_EQ(L"Renamed folder", model.Node(L"folder")->item.label);
+	EXPECT_TRUE(model.Node(L"folder").value().Expanded()); EXPECT_EQ(L"Renamed folder", model.Node(L"folder").value().Item().Label());
 	EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 	EXPECT_EQ(TreeResult::Stale, model.Apply(removedLoad, Page(L"removed", { Leaf(L"late") })).result);
 }
@@ -129,15 +155,15 @@ TEST(TreeViewModel, RejectsDuplicateForeignAncestorAndStalePagesAtomically)
 	// An appended page may repeat a retained direct child of the same parent:
 	// offset paging re-reads the boundary row, so the copy is dropped (#351).
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"sibling") }, 5, L"n2")).result);
-	EXPECT_EQ((std::vector<std::wstring>{ L"folder", L"sibling" }), model.Node(L"")->children);
+	EXPECT_EQ((std::vector<std::wstring>{ L"folder", L"sibling" }), model.Node(L"").value().Children());
 	EXPECT_EQ(3, model.ItemCount());
 	// The same id retained under another parent is still a reparenting attempt
 	// and fails the appended page atomically.
 	EXPECT_EQ(TreeResult::Invalid, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"child") }, 5, L"n3")).result);
-	EXPECT_EQ(L"folder", model.Node(L"child")->parentId);
+	EXPECT_EQ(L"folder", model.Node(L"child").value().ParentId());
 	EXPECT_EQ(3, model.ItemCount());
 	EXPECT_EQ(TreeResult::Stale, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"new") }, 6)).result);
-	EXPECT_EQ(TreeLoadKind::Refresh, model.Node(L"")->retryKind);
+	EXPECT_EQ(TreeLoadKind::Refresh, model.Node(L"").value().RetryKind());
 	EXPECT_EQ(TreeResult::Stale, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", { Leaf(L"new") }, 4)).result);
 	EXPECT_FALSE(model.Node(L"new")); EXPECT_EQ(0, model.PendingCount());
 	EXPECT_EQ(CountBytes(model), model.RetainedBytes());
@@ -148,26 +174,25 @@ TEST(TreeViewModel, PageFailureAndRepeatedCursorPreserveTheLastSuccessfulSnapsho
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), Page(L"", { Leaf(L"old") }, 2, L"cursor")).result);
 	EXPECT_EQ(TreeResult::Invalid, model.Apply(Begin(model, L"", TreeLoadKind::NextPage), Page(L"", { Leaf(L"new") }, 2, L"cursor")).result);
 	EXPECT_FALSE(model.Node(L"new")); EXPECT_TRUE(model.Node(L"old"));
-	auto failed = Page(L"", {}, 2); failed.state = TreePageState::Failed; failed.message = L"Network failed";
+	TreeChildrenPage failed{ L"", {}, 2, TreePageState::Failed, {}, L"Network failed" };
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), std::move(failed)).result);
-	EXPECT_EQ(TreeChildrenState::Failed, model.Node(L"")->state); EXPECT_TRUE(model.Node(L"")->hasSnapshot);
-	EXPECT_EQ(L"Network failed", model.Node(L"")->message); EXPECT_TRUE(model.Demand().empty());
+	EXPECT_EQ(TreeChildrenState::Failed, model.Node(L"").value().State()); EXPECT_TRUE(model.Node(L"").value().HasSnapshot());
+	EXPECT_EQ(L"Network failed", model.Node(L"").value().Message()); EXPECT_TRUE(model.Demand().empty());
 	EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 }
 TEST(TreeViewModel, HostRejectionsRecordTypedFailureReasons)
 {
 	TreeViewModel model;
-	const auto reason = [&] { return model.Node(L"")->reason; };
+	const auto reason = [&] { return model.Node(L"").value().Reason(); };
 	auto fail = [&](std::wstring_view message) {
-		auto page = Page(L"", {}, 1); page.state = TreePageState::Failed; page.message = std::wstring(message);
-		return page;
+		return TreeChildrenPage{ L"", {}, 1, TreePageState::Failed, {}, std::wstring(message) };
 	};
 	// A provider message is preserved verbatim and its reason names the provider.
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), fail(L"rate-limited")).result);
-	EXPECT_EQ(TreeFailureReason::ProviderMessage, reason()); EXPECT_EQ(L"rate-limited", model.Node(L"")->message);
+	EXPECT_EQ(TreeFailureReason::ProviderMessage, reason()); EXPECT_EQ(L"rate-limited", model.Node(L"").value().Message());
 	// An empty provider message is the host's generic load failure, not verbatim text.
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), fail(L"")).result);
-	EXPECT_EQ(TreeFailureReason::LoadFailed, reason()); EXPECT_TRUE(model.Node(L"")->message.empty());
+	EXPECT_EQ(TreeFailureReason::LoadFailed, reason()); EXPECT_TRUE(model.Node(L"").value().Message().empty());
 	// A malformed page is a typed rejection, not a provider sentence.
 	{
 		auto bad = Page(L"other", {}, 1);
@@ -180,7 +205,7 @@ TEST(TreeViewModel, EveryRejectedPathNamesItsOwnReason)
 	TreeViewModel model;
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), Page(L"", { Branch(L"folder", true), Leaf(L"sibling") }, 5, L"n")).result);
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"folder"), Page(L"folder", { Leaf(L"child") }, 5)).result);
-	const auto reason = [&](std::wstring_view parent) { return model.Node(parent)->reason; };
+	const auto reason = [&](std::wstring_view parent) { return model.Node(parent).value().Reason(); };
 	// Stale: a lower revision than the retained listing.
 	EXPECT_EQ(TreeResult::Stale, model.Apply(Begin(model, L"folder", TreeLoadKind::Refresh), Page(L"folder", {}, 4)).result);
 	EXPECT_EQ(TreeFailureReason::StaleListing, reason(L"folder"));
@@ -192,7 +217,7 @@ TEST(TreeViewModel, EveryRejectedPathNamesItsOwnReason)
 	EXPECT_EQ(TreeFailureReason::DuplicateIdentity, reason(L""));
 	// InvalidPage: an item that fails validation is not an identity conflict.
 	{
-		auto blank = Leaf(L"blank"); blank.label.clear();
+		const TreeItem blank{ L"blank", L"" };
 		EXPECT_EQ(TreeResult::Invalid, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", { blank }, 6)).result);
 		EXPECT_EQ(TreeFailureReason::InvalidPage, reason(L""));
 	}
@@ -201,7 +226,7 @@ TEST(TreeViewModel, EveryRejectedPathNamesItsOwnReason)
 	EXPECT_EQ(TreeFailureReason::MovedIdentity, reason(L""));
 	// InvalidPage: a structurally malformed page (items on an Empty page).
 	{
-		auto bad = Page(L"", { Leaf(L"orphan") }, 6); bad.state = TreePageState::Empty;
+		TreeChildrenPage bad{ L"", { Leaf(L"orphan") }, 6, TreePageState::Empty };
 		EXPECT_EQ(TreeResult::Invalid, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), std::move(bad)).result);
 		EXPECT_EQ(TreeFailureReason::InvalidPage, reason(L""));
 	}
@@ -215,30 +240,30 @@ TEST(TreeViewModel, EveryRejectedPathNamesItsOwnReason)
 			parent = id;
 		}
 		EXPECT_EQ(TreeResult::LimitExceeded, deep.Apply(Begin(deep, parent), Page(parent, { Leaf(L"too-deep") })).result);
-		EXPECT_EQ(TreeFailureReason::LimitReached, deep.Node(parent)->reason);
+		EXPECT_EQ(TreeFailureReason::LimitReached, deep.Node(parent).value().Reason());
 	}
 }
 TEST(TreeViewModel, ProviderReasonAlwaysCarriesTextAndBeginClearsTheFailure)
 {
 	TreeViewModel model;
-	const auto root = [&] { return *model.Node(L""); };
+	const auto root = [&] { return model.Node(L"").value(); };
 	// A valid provider message is kept verbatim under the provider reason.
 	ASSERT_EQ(TreeResult::Applied, model.Fail(Begin(model), TreeFailureReason::ProviderMessage, L"Sign in to continue."));
-	EXPECT_EQ(TreeFailureReason::ProviderMessage, root().reason); EXPECT_EQ(L"Sign in to continue.", root().message);
+	EXPECT_EQ(TreeFailureReason::ProviderMessage, root().Reason()); EXPECT_EQ(L"Sign in to continue.", root().Message());
 	// An invalid provider message is dropped and the failure becomes a plain load failure.
 	ASSERT_EQ(TreeResult::Applied, model.Fail(Begin(model), TreeFailureReason::ProviderMessage, std::wstring(4097, L'x')));
-	EXPECT_EQ(TreeChildrenState::Failed, root().state);
-	EXPECT_EQ(TreeFailureReason::LoadFailed, root().reason); EXPECT_TRUE(root().message.empty());
+	EXPECT_EQ(TreeChildrenState::Failed, root().State());
+	EXPECT_EQ(TreeFailureReason::LoadFailed, root().Reason()); EXPECT_TRUE(root().Message().empty());
 	// A Failed page without a message is the same host reason.
-	auto failed = Page(L"", {}); failed.state = TreePageState::Failed;
+	TreeChildrenPage failed{ L"", {}, 1, TreePageState::Failed };
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model), std::move(failed)).result);
-	EXPECT_EQ(TreeFailureReason::LoadFailed, root().reason); EXPECT_TRUE(root().message.empty());
+	EXPECT_EQ(TreeFailureReason::LoadFailed, root().Reason()); EXPECT_TRUE(root().Message().empty());
 	// A retry clears the recorded failure: a loading node carries no stale reason.
 	ASSERT_EQ(TreeResult::Applied, model.Fail(Begin(model), TreeFailureReason::RequestTimedOut));
-	ASSERT_EQ(TreeFailureReason::RequestTimedOut, root().reason);
+	ASSERT_EQ(TreeFailureReason::RequestTimedOut, root().Reason());
 	const auto retry = Begin(model);
-	EXPECT_EQ(TreeChildrenState::Loading, root().state);
-	EXPECT_EQ(TreeFailureReason::ProviderMessage, root().reason); EXPECT_TRUE(root().message.empty());
+	EXPECT_EQ(TreeChildrenState::Loading, root().State());
+	EXPECT_EQ(TreeFailureReason::ProviderMessage, root().Reason()); EXPECT_TRUE(root().Message().empty());
 	(void)retry;
 }
 TEST(TreeViewModel, CollapseCancelsSubtreeLoadsAndMovesHiddenSelectionToItsParent)
@@ -248,7 +273,7 @@ TEST(TreeViewModel, CollapseCancelsSubtreeLoadsAndMovesHiddenSelectionToItsParen
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"outer"), Page(L"outer", { Branch(L"inner", true) })).result);
 	const auto load = Begin(model, L"inner"); ASSERT_TRUE(model.Select(L"inner"));
 	const auto collapsed = model.SetExpanded(L"outer", false);
-	EXPECT_EQ(std::vector<std::uint64_t>{ load.ticket }, collapsed.Cancelled());
+	EXPECT_EQ(std::vector<std::uint64_t>{ load.Ticket() }, collapsed.Cancelled());
 	EXPECT_EQ(L"outer", model.Selection()); EXPECT_EQ(0, model.PendingCount());
 	EXPECT_FALSE(model.Select(L"inner")); EXPECT_TRUE(model.Demand().empty());
 	EXPECT_EQ(TreeResult::Stale, model.Apply(load, Page(L"inner", { Leaf(L"late") })).result);
@@ -259,14 +284,14 @@ TEST(TreeViewModel, InvalidateAndCloseFenceEveryOldTicket)
 {
 	TreeViewModel model;
 	const auto old = Begin(model);
-	EXPECT_EQ(std::vector<std::uint64_t>{ old.ticket }, model.Invalidate());
-	const auto fresh = Begin(model); EXPECT_NE(old.generation, fresh.generation); EXPECT_NE(old.ticket, fresh.ticket);
+	EXPECT_EQ(std::vector<std::uint64_t>{ old.Ticket() }, model.Invalidate());
+	const auto fresh = Begin(model); EXPECT_NE(old.Generation(), fresh.Generation()); EXPECT_NE(old.Ticket(), fresh.Ticket());
 	EXPECT_EQ(TreeResult::Stale, model.Apply(old, Page(L"", { Leaf(L"stale") })).result);
 	ASSERT_EQ(TreeResult::Applied, model.Apply(fresh, Page(L"", { Branch(L"folder", true) })).result);
-	const auto child = Begin(model, L"folder"); EXPECT_EQ(std::vector<std::uint64_t>{ child.ticket }, model.Close());
+	const auto child = Begin(model, L"folder"); EXPECT_EQ(std::vector<std::uint64_t>{ child.Ticket() }, model.Close());
 	EXPECT_EQ(TreeResult::Stale, model.Fail(child, TreeFailureReason::ProviderMessage, L"late failure"));
 	EXPECT_EQ(TreeResult::Unavailable, model.Begin(L"", TreeLoadKind::Refresh).result);
-	EXPECT_EQ(TreeChildrenState::Stopped, model.Node(L"")->state); EXPECT_EQ(0, model.ItemCount());
+	EXPECT_EQ(TreeChildrenState::Stopped, model.Node(L"").value().State()); EXPECT_EQ(0, model.ItemCount());
 	EXPECT_TRUE(model.Close().empty()); EXPECT_EQ(0, model.RetainedBytes());
 }
 TEST(TreeViewModel, LimitsConcurrentLoadsAndDepthWithoutHidingAnAdmittedRequest)
@@ -303,7 +328,9 @@ TEST(TreeViewModel, ItemLimitAllowsReplacingTheOldTreeAndByteBudgetAccountsForMe
 	EXPECT_EQ(1, model.ItemCount()); EXPECT_FALSE(model.Node(L"old0")); EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 	std::vector<TreeItem> heavy;
 	for (int i = 0; i < 70; ++i) {
-		auto item = Leaf(L"heavy" + std::to_wstring(i)); item.commandId = L"test.open"; item.arguments.assign(16, std::wstring(4096, L'x')); heavy.push_back(std::move(item));
+		const auto id = L"heavy" + std::to_wstring(i);
+		heavy.push_back({ id, id, TreeItemCollapsibleState::None, {}, {}, {}, L"test.open",
+			std::vector<std::wstring>(16, std::wstring(4096, L'x')) });
 	}
 	EXPECT_EQ(TreeResult::LimitExceeded, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", std::move(heavy), 3)).result);
 	EXPECT_TRUE(model.Node(L"replacement")); EXPECT_LE(model.RetainedBytes(), kMaximumTreeBytes);
@@ -315,23 +342,25 @@ TEST(TreeViewModel, BranchToLeafCancelsChildrenAndLeafToBranchAppliesItsInitialE
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"a"), Page(L"a", { Branch(L"b", true) }, 1, L"c")).result);
 	const auto b = Begin(model, L"b");
 	const auto changed = model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", { Leaf(L"a") }, 2));
-	EXPECT_EQ(TreeResult::Applied, changed.result); EXPECT_EQ(std::vector<std::uint64_t>{ b.ticket }, changed.Cancelled());
-	EXPECT_FALSE(model.Node(L"b")); EXPECT_FALSE(model.Node(L"a")->expanded); EXPECT_EQ(CountBytes(model), model.RetainedBytes());
+	EXPECT_EQ(TreeResult::Applied, changed.result); EXPECT_EQ(std::vector<std::uint64_t>{ b.Ticket() }, changed.Cancelled());
+	EXPECT_FALSE(model.Node(L"b")); EXPECT_FALSE(model.Node(L"a").value().Expanded()); EXPECT_EQ(CountBytes(model), model.RetainedBytes());
 	ASSERT_EQ(TreeResult::Applied, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", { Branch(L"a", true) }, 3)).result);
-	EXPECT_TRUE(model.Node(L"a")->expanded); EXPECT_EQ(std::vector<std::wstring>{ L"a" }, model.Demand());
+	EXPECT_TRUE(model.Node(L"a").value().Expanded()); EXPECT_EQ(std::vector<std::wstring>{ L"a" }, model.Demand());
 }
 TEST(TreeViewModel, MalformedTextAndUnknownStateNeverReachTheNativeControl)
 {
 	TreeViewModel model;
-	for (int shape = 0; shape < 7; ++shape) {
-		auto item = Leaf(L"test");
-		if (shape == 0) item.label = std::wstring(L"a\0b", 3);
-		if (shape == 1) item.tooltip.assign(1, static_cast<wchar_t>(0xd800));
-		if (shape == 2) item.label.clear();
-		if (shape == 3) item.arguments = { L"undeclared" };
-		if (shape == 4) item.collapsibleState = static_cast<TreeItemCollapsibleState>(255);
-		if (shape == 5) item.SetContextValue(std::wstring(1025, L'x'));
-		if (shape == 6) item.SetContextValue(std::wstring(L"job\0x", 5));
+	constexpr auto leaf = TreeItemCollapsibleState::None;
+	const std::vector<TreeItem> invalid{
+		{ L"test", std::wstring(L"a\0b", 3) },
+		{ L"test", L"test", leaf, {}, std::wstring(1, static_cast<wchar_t>(0xd800)) },
+		{ L"test", L"" },
+		{ L"test", L"test", leaf, {}, {}, {}, {}, { L"undeclared" } },
+		{ L"test", L"test", static_cast<TreeItemCollapsibleState>(255) },
+		{ L"test", L"test", leaf, {}, {}, {}, {}, {}, std::wstring(1025, L'x') },
+		{ L"test", L"test", leaf, {}, {}, {}, {}, {}, std::wstring(L"job\0x", 5) },
+	};
+	for (const auto& item : invalid) {
 		EXPECT_EQ(TreeResult::Invalid, model.Apply(Begin(model, L"", TreeLoadKind::Refresh), Page(L"", { item })).result);
 		EXPECT_EQ(0, model.ItemCount()); EXPECT_EQ(0, model.PendingCount());
 	}
@@ -374,6 +403,22 @@ protected:
 		return { L"test.tree", std::move(parent), { item }, L"", 1, senp::effect::PageStatus::Complete, L"" };
 	}
 };
+TEST_F(SenpTreeProviderTest, ParkingBeforeOwnerCommitDoesNotCloseTheFirstVisibleLoad)
+{
+	runtime->current = false;
+	provider.SetVisible(false, now);
+	EXPECT_FALSE(provider.Model().IsClosed());
+	EXPECT_TRUE(runtime->Submitted().empty());
+	runtime->current = true;
+	provider.SetVisible(true, now);
+	ASSERT_EQ(1u, runtime->Submitted().size());
+	EXPECT_EQ(TreeResult::Applied, provider.Apply(runtime->Submitted().front().context, Wire(), now));
+	EXPECT_EQ(1u, provider.Model().ItemCount());
+	runtime->current = false;
+	provider.SetVisible(false, now);
+	EXPECT_TRUE(provider.Model().IsClosed());
+}
+
 TEST_F(SenpTreeProviderTest, VisibilityAdmissionAndDerivedOperationPageUseOneRequestGeneration)
 {
 	provider.Pump(now); EXPECT_TRUE(runtime->Submitted().empty());
@@ -406,7 +451,7 @@ TEST_F(SenpTreeProviderTest, DemandRaisedWhileResultsAreDeliveredWaitsForTheNext
 	runtime->delivering = true;
 	provider.Refresh(now);
 	EXPECT_EQ(1, runtime->Submitted().size());
-	EXPECT_NE(TreeChildrenState::Failed, provider.Model().Node(L"")->state);
+	EXPECT_NE(TreeChildrenState::Failed, provider.Model().Node(L"").value().State());
 	runtime->delivering = false;
 	provider.Pump(now); ASSERT_EQ(2, runtime->Submitted().size());
 	EXPECT_EQ(TreeResult::Applied, provider.Apply(runtime->Submitted()[1].context, Wire(), now));
@@ -415,7 +460,7 @@ TEST_F(SenpTreeProviderTest, DemandRaisedWhileResultsAreDeliveredWaitsForTheNext
 TEST_F(SenpTreeProviderTest, BusyAndDeadlineAreTerminalUntilExplicitRetry)
 {
 	runtime->admission = senp::AdmissionStatus::Busy; provider.SetVisible(true, now);
-	EXPECT_EQ(TreeChildrenState::Failed, provider.Model().Node(L"")->state); EXPECT_FALSE(provider.NextDeadline());
+	EXPECT_EQ(TreeChildrenState::Failed, provider.Model().Node(L"").value().State()); EXPECT_FALSE(provider.NextDeadline());
 	for (int i = 0; i < 50; ++i) provider.Pump(now);
 	EXPECT_EQ(1, runtime->Submitted().size());
 	runtime->admission = senp::AdmissionStatus::Accepted; EXPECT_EQ(TreeResult::Accepted, provider.Retry(L"", now));
@@ -424,6 +469,45 @@ TEST_F(SenpTreeProviderTest, BusyAndDeadlineAreTerminalUntilExplicitRetry)
 	EXPECT_FALSE(provider.NextDeadline()); EXPECT_EQ(0, provider.Model().PendingCount()); EXPECT_EQ(1, runtime->Cancelled().size());
 	EXPECT_EQ(TreeResult::Stale, provider.Apply(context, Wire(), now + SenpTreeProvider::kLoadLifetime));
 	EXPECT_EQ(2, runtime->Submitted().size());
+}
+TEST_F(SenpTreeProviderTest, ClosingDuringDeadlineDeliveryRetiresOtherTicketsOnce)
+{
+	provider.SetVisible(true, now);
+	auto page = Wire(L"", true);
+	auto second = page.items.front();
+	second.id = L"second";
+	page.items.push_back(std::move(second));
+	const auto root = runtime->Submitted().front().context;
+	ASSERT_EQ(TreeResult::Applied, provider.Apply(root, std::move(page), now));
+	ASSERT_EQ(TreeResult::Applied, provider.SetExpanded(L"item", true, now));
+	ASSERT_EQ(TreeResult::Applied, provider.SetExpanded(L"second", true, now));
+	ASSERT_EQ(3u, runtime->Submitted().size());
+	ASSERT_EQ(2u, provider.Model().PendingCount());
+
+	class ClosingObserver final : public ISenpTreeObserver {
+	public:
+		explicit ClosingObserver(SenpTreeProvider& source) : m_source(source) {}
+		void TreeChanged(std::wstring_view) noexcept override {
+			m_source.Unobserve(*this);
+			m_source.Close();
+			m_openDuringDelivery = !m_source.Model().IsClosed();
+		}
+		bool OpenDuringDelivery() const noexcept { return m_openDuringDelivery; }
+	private:
+		SenpTreeProvider& m_source;
+		bool m_openDuringDelivery{};
+	} observer(provider);
+	ASSERT_TRUE(provider.Observe(observer));
+	provider.Pump(now + SenpTreeProvider::kLoadLifetime);
+	provider.Unobserve(observer);
+	EXPECT_TRUE(observer.OpenDuringDelivery());
+	EXPECT_TRUE(provider.Model().IsClosed());
+	EXPECT_FALSE(provider.NextDeadline());
+	EXPECT_EQ(0u, provider.Model().PendingCount());
+	provider.Close();
+	ASSERT_EQ(2u, runtime->Cancelled().size());
+	EXPECT_EQ(runtime->Submitted()[1].context.operationId, runtime->Cancelled()[0].operationId);
+	EXPECT_EQ(runtime->Submitted()[2].context.operationId, runtime->Cancelled()[1].operationId);
 }
 TEST_F(SenpTreeProviderTest, ScopeAndCommandValidationRejectBeforePublishingAndRevocationClearsRows)
 {
@@ -445,7 +529,7 @@ TEST_F(SenpTreeProviderTest, NativeAdmissionMismatchCancelsTheAcceptedRequest)
 {
 	runtime->invalidScope = true; provider.SetVisible(true, now);
 	EXPECT_EQ(1, runtime->Cancelled().size()); EXPECT_EQ(0, provider.Model().PendingCount());
-	EXPECT_EQ(TreeChildrenState::Failed, provider.Model().Node(L"")->state); EXPECT_FALSE(provider.NextDeadline());
+	EXPECT_EQ(TreeChildrenState::Failed, provider.Model().Node(L"").value().State()); EXPECT_FALSE(provider.NextDeadline());
 }
 TEST_F(SenpTreeProviderTest, CollapsingPendingChildrenRetainsTheParentAndRejectsLateResults)
 {
@@ -461,8 +545,8 @@ TEST_F(SenpTreeProviderTest, RuntimeFailureDoesNotBecomeEmptyOrRestartItself)
 {
 	provider.SetVisible(true, now); const auto context = runtime->Submitted()[0].context;
 	EXPECT_EQ(TreeResult::Applied, provider.Failed(context, senp::InvocationStatus::HostUnavailable, now));
-	EXPECT_EQ(TreeChildrenState::Failed, provider.Model().Node(L"")->state);
-	EXPECT_FALSE(provider.Model().Node(L"")->hasSnapshot); EXPECT_FALSE(provider.NextDeadline());
+	EXPECT_EQ(TreeChildrenState::Failed, provider.Model().Node(L"").value().State());
+	EXPECT_FALSE(provider.Model().Node(L"").value().HasSnapshot()); EXPECT_FALSE(provider.NextDeadline());
 	provider.Pump(now); EXPECT_EQ(1, runtime->Submitted().size()); EXPECT_EQ(1, runtime->Cancelled().size());
 	provider.Close(); provider.Close(); EXPECT_TRUE(provider.Model().IsClosed());
 }
@@ -505,30 +589,30 @@ TEST_F(SenpTreeProviderTest, HostFailuresRecordTypedFailureReasons)
 {
 	// Busy and unavailable admissions name different reasons.
 	runtime->admission = senp::AdmissionStatus::Busy; provider.SetVisible(true, now);
-	EXPECT_EQ(TreeFailureReason::ProviderBusy, provider.Model().Node(L"")->reason);
+	EXPECT_EQ(TreeFailureReason::ProviderBusy, provider.Model().Node(L"").value().Reason());
 	runtime->admission = senp::AdmissionStatus::Unavailable;
 	SenpTreeProvider unavailable({ L"test.tree", { 1, 2, 3 }, { L"test.open" }, runtime });
 	unavailable.SetVisible(true, now);
-	EXPECT_EQ(TreeFailureReason::ProviderUnavailable, unavailable.Model().Node(L"")->reason);
+	EXPECT_EQ(TreeFailureReason::ProviderUnavailable, unavailable.Model().Node(L"").value().Reason());
 	unavailable.Close();
 	// An out-of-scope admission context is an invalid request identity.
 	runtime->admission = senp::AdmissionStatus::Accepted; runtime->invalidScope = true;
 	SenpTreeProvider scoped({ L"test.tree", { 1, 2, 3 }, { L"test.open" }, runtime });
 	scoped.SetVisible(true, now);
-	EXPECT_EQ(TreeFailureReason::InvalidRequestIdentity, scoped.Model().Node(L"")->reason);
+	EXPECT_EQ(TreeFailureReason::InvalidRequestIdentity, scoped.Model().Node(L"").value().Reason());
 	scoped.Close(); runtime->invalidScope = false;
 	// A deadline exceeded request is a request timeout.
 	SenpTreeProvider slow({ L"test.tree", { 1, 2, 3 }, { L"test.open" }, runtime });
 	slow.SetVisible(true, now);
 	slow.Pump(now + SenpTreeProvider::kLoadLifetime);
-	EXPECT_EQ(TreeFailureReason::RequestTimedOut, slow.Model().Node(L"")->reason);
+	EXPECT_EQ(TreeFailureReason::RequestTimedOut, slow.Model().Node(L"").value().Reason());
 	slow.Close();
 	// A wire page the native model cannot convert is an invalid page.
 	SenpTreeProvider invalid({ L"test.tree", { 1, 2, 3 }, { L"test.open" }, runtime });
 	invalid.SetVisible(true, now);
 	auto bad = Wire(); bad.viewId = L"other.tree";
 	EXPECT_EQ(TreeResult::Invalid, invalid.Apply(runtime->Submitted().back().context, std::move(bad), now));
-	EXPECT_EQ(TreeFailureReason::InvalidPage, invalid.Model().Node(L"")->reason);
+	EXPECT_EQ(TreeFailureReason::InvalidPage, invalid.Model().Node(L"").value().Reason());
 	invalid.Close();
 	// Invocation terminals map to their own reasons.
 	for (int i = 0; i < 3; ++i) {
@@ -538,7 +622,7 @@ TEST_F(SenpTreeProviderTest, HostFailuresRecordTypedFailureReasons)
 		const auto status = i == 0 ? senp::InvocationStatus::TimedOut : i == 1 ? senp::InvocationStatus::Cancelled : senp::InvocationStatus::HostUnavailable;
 		EXPECT_EQ(TreeResult::Applied, failing.Failed(context, status, now));
 		EXPECT_EQ(i == 0 ? TreeFailureReason::ProviderTimedOut : i == 1 ? TreeFailureReason::Cancelled : TreeFailureReason::LoadFailed,
-			failing.Model().Node(L"")->reason);
+			failing.Model().Node(L"").value().Reason());
 		failing.Close();
 	}
 }
@@ -622,7 +706,7 @@ TEST(SenpTreeProviderPagingFixture, SharedFixturePagesApplyThroughTheRealProvide
 		SCOPED_TRACE(cases);
 		const auto document = platform::serialization::CJsoncDocument::ParseStrict(line);
 		ASSERT_TRUE(document.Succeeded());
-		const auto& scenario = std::get<platform::serialization::JsoncValue::Object>(document.value->Value());
+		const auto& scenario = std::get<platform::serialization::JsoncValue::Object>(document.Document()->Value());
 		const auto& pages = std::get<platform::serialization::JsoncValue::Array>(scenario.at(L"pages").Value());
 		ASSERT_FALSE(pages.empty());
 		std::vector<senp::effect::PublishTreePage> expected;
@@ -658,11 +742,12 @@ TEST(SenpTreeProviderPagingFixture, SharedFixturePagesApplyThroughTheRealProvide
 			ASSERT_EQ(TreeResult::Applied, provider.Apply(submitted.context, expected[index], now));
 		}
 		std::vector<std::wstring> children;
-		for (const auto& entry : std::get<platform::serialization::JsoncValue::Array>(scenario.at(L"children").Value()))
-			children.push_back(std::get<std::wstring>(entry.Value()));
+		const auto& entries = std::get<platform::serialization::JsoncValue::Array>(scenario.at(L"children").Value());
+		std::ranges::transform(entries, std::back_inserter(children),
+			[](const auto& entry) { return std::get<std::wstring>(entry.Value()); });
 		const auto* parent = provider.Model().Inspect(expected[0].parentId);
 		ASSERT_TRUE(parent);
-		EXPECT_EQ(children, parent->children);
+		EXPECT_EQ(children, parent->Children());
 		++cases;
 	}
 	EXPECT_EQ(2U, cases);

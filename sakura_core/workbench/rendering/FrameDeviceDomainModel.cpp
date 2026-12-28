@@ -23,6 +23,21 @@ FrameDeviceDomainModel::FrameDeviceDomainModel(std::uint64_t initialDeviceEpoch)
 {
 }
 
+FrameDeviceDomainTelemetry FrameDeviceDomainModel::Telemetry() const noexcept
+{
+	return {
+		.lossDetections = m_lossDetections,
+		.duplicateLossSignals = m_duplicateLossSignals,
+		.staleSignals = m_staleSignals,
+		.hardwareRecreationAttempts = m_hardwareRecreationAttempts,
+		.hardwareRecoveries = m_hardwareRecoveries,
+		.warpCreationAttempts = m_warpCreationAttempts,
+		.warpRecoveries = m_warpRecoveries,
+		.softwareFallbacks = m_softwareFallbacks,
+		.hardwareProbeAttempts = m_hardwareProbeAttempts,
+	};
+}
+
 FrameDeviceTransitionResult FrameDeviceDomainModel::NotifyDeviceLoss(
 	std::uint64_t observedDeviceEpoch,
 	EFrameDeviceFailureBoundary boundary,
@@ -30,11 +45,11 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::NotifyDeviceLoss(
 {
 	if (m_state == EFrameDeviceState::Closed) return Result(EFrameDeviceTransitionStatus::Closed);
 	if (observedDeviceEpoch != m_deviceEpoch) {
-		++m_telemetry.staleSignals;
+		++m_staleSignals;
 		return Result(EFrameDeviceTransitionStatus::Stale);
 	}
 	if (m_state != EFrameDeviceState::HardwareReady && m_state != EFrameDeviceState::WarpReady) {
-		++m_telemetry.duplicateLossSignals;
+		++m_duplicateLossSignals;
 		return Result(EFrameDeviceTransitionStatus::InvalidState);
 	}
 	if (m_deviceEpoch == (std::numeric_limits<std::uint64_t>::max)()) {
@@ -44,7 +59,7 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::NotifyDeviceLoss(
 	m_lastFailureBoundary = boundary;
 	m_lastFailureCode = failureCode;
 	m_state = EFrameDeviceState::DeviceLossDetected;
-	++m_telemetry.lossDetections;
+	++m_lossDetections;
 	return Result(EFrameDeviceTransitionStatus::Succeeded);
 }
 
@@ -61,7 +76,7 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::BeginHardwareRecreation() no
 	if (m_state == EFrameDeviceState::Closed) return Result(EFrameDeviceTransitionStatus::Closed);
 	if (m_state != EFrameDeviceState::Quiescing) return Result(EFrameDeviceTransitionStatus::InvalidState);
 	m_state = EFrameDeviceState::RecreatingHardware;
-	++m_telemetry.hardwareRecreationAttempts;
+	++m_hardwareRecreationAttempts;
 	return Result(EFrameDeviceTransitionStatus::Succeeded);
 }
 
@@ -73,10 +88,10 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::CompleteHardwareRecreation(b
 		m_state = EFrameDeviceState::HardwareReady;
 		m_probeBackoffMilliseconds = kInitialProbeBackoffMilliseconds;
 		m_nextHardwareProbeDeadlineMilliseconds = 0;
-		++m_telemetry.hardwareRecoveries;
+		++m_hardwareRecoveries;
 	} else {
 		m_state = EFrameDeviceState::CreatingWarp;
-		++m_telemetry.warpCreationAttempts;
+		++m_warpCreationAttempts;
 	}
 	return Result(EFrameDeviceTransitionStatus::Succeeded);
 }
@@ -88,10 +103,10 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::CompleteWarpCreation(
 	if (m_state != EFrameDeviceState::CreatingWarp) return Result(EFrameDeviceTransitionStatus::InvalidState);
 	if (succeeded) {
 		m_state = EFrameDeviceState::WarpReady;
-		++m_telemetry.warpRecoveries;
+		++m_warpRecoveries;
 	} else {
 		m_state = EFrameDeviceState::SoftwareOnly;
-		++m_telemetry.softwareFallbacks;
+		++m_softwareFallbacks;
 	}
 	ScheduleNextProbe(nowMilliseconds);
 	return Result(EFrameDeviceTransitionStatus::Succeeded);
@@ -112,7 +127,7 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::BeginHardwareProbe(std::uint
 	m_probeFallbackState = m_state;
 	++m_deviceEpoch;
 	m_state = EFrameDeviceState::ProbingHardware;
-	++m_telemetry.hardwareProbeAttempts;
+	++m_hardwareProbeAttempts;
 	return Result(EFrameDeviceTransitionStatus::Succeeded);
 }
 
@@ -125,7 +140,7 @@ FrameDeviceTransitionResult FrameDeviceDomainModel::CompleteHardwareProbe(
 		m_state = EFrameDeviceState::HardwareReady;
 		m_probeBackoffMilliseconds = kInitialProbeBackoffMilliseconds;
 		m_nextHardwareProbeDeadlineMilliseconds = 0;
-		++m_telemetry.hardwareRecoveries;
+		++m_hardwareRecoveries;
 	} else {
 		m_state = m_probeFallbackState;
 		ScheduleNextProbe(nowMilliseconds);

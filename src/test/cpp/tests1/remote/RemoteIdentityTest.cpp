@@ -14,6 +14,8 @@
 namespace remote {
 namespace {
 
+using Json = RemoteObject::mapped_type;
+
 RemoteSessionSnapshot ReadyProject()
 {
 	RemoteSessionSnapshot snapshot;
@@ -23,16 +25,16 @@ RemoteSessionSnapshot ReadyProject()
 	snapshot.canonicalPath = snapshot.options.workspace;
 	snapshot.sessionId = std::wstring(64, L'c');
 	snapshot.hello = {
-		{ L"user", std::wstring(L"dev") },
-		{ L"uid", std::int64_t{ 1000 } },
-		{ L"machineId", std::wstring(64, L'a') },
-		{ L"sessionId", snapshot.sessionId },
+		{ L"user", Json(std::wstring(L"dev")) },
+		{ L"uid", Json(std::int64_t{ 1000 }) },
+		{ L"machineId", Json(std::wstring(64, L'a')) },
+		{ L"sessionId", Json(snapshot.sessionId) },
 	};
 	snapshot.folder = {
-		{ L"path", snapshot.canonicalPath },
-		{ L"device", std::int64_t{ 32 } },
-		{ L"inode", std::int64_t{ 12345 } },
-		{ L"version", std::wstring(64, L'b') },
+		{ L"path", Json(snapshot.canonicalPath) },
+		{ L"device", Json(std::int64_t{ 32 }) },
+		{ L"inode", Json(std::int64_t{ 12345 }) },
+		{ L"version", Json(std::wstring(64, L'b')) },
 	};
 	return snapshot;
 }
@@ -66,7 +68,7 @@ TEST(RemoteIdentity, UriPreservesLinuxSpellingAndEscapesDecodedNamesExactlyOnce)
 	EXPECT_FALSE(uri->ToWindowsPath());
 	const auto roundtrip = platform::uri::Uri::Parse(uri->ToString());
 	ASSERT_TRUE(roundtrip);
-	EXPECT_EQ(roundtrip.value->Path(), L"/home/dev/My App/src/\u65e5 #?%2f\\.txt.");
+	EXPECT_EQ(roundtrip.Value()->Path(), L"/home/dev/My App/src/\u65e5 #?%2f\\.txt.");
 
 	options.kind = RemoteKind::Ssh;
 	options.target = L"Prod";
@@ -171,11 +173,11 @@ TEST(RemoteIdentity, OnlyReadyWithVerifiedRootAndStableMachineCanBeSaved)
 	snapshot = ReadyProject();
 	for (const auto& invalid : { std::wstring(), std::wstring(64, L'0'), std::wstring(63, L'a'),
 		std::wstring(64, L'g'), std::wstring(64, L'A') }) {
-		snapshot.hello[L"machineId"] = invalid;
+		snapshot.hello[L"machineId"] = Json(invalid);
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 	}
 	snapshot.hello.erase(L"machineId");
-	snapshot.hello[L"hostname"] = std::wstring(L"Ubuntu-24.04");
+	snapshot.hello[L"hostname"] = Json(std::wstring(L"Ubuntu-24.04"));
 	EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 }
 
@@ -185,47 +187,47 @@ TEST(RemoteIdentity, MissingAndWronglyTypedBindingDataFailClosed)
 		auto snapshot = ReadyProject();
 		snapshot.hello.erase(key);
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
-		snapshot.hello[key] = true;
+		snapshot.hello[key] = Json(true);
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 	}
 	for (const auto* key : { L"path", L"device", L"inode" }) {
 		auto snapshot = ReadyProject();
 		snapshot.folder.erase(key);
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
-		snapshot.folder[key] = 100.0;
+		snapshot.folder[key] = Json(100.0);
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 	}
 	auto snapshot = ReadyProject();
 	for (const auto* invalid : { L"", L"  ", L"dev\n", L"a:b", L"user/other" }) {
-		snapshot.hello[L"user"] = std::wstring(invalid);
+		snapshot.hello[L"user"] = Json(std::wstring(invalid));
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 	}
 	snapshot = ReadyProject();
-	snapshot.hello[L"uid"] = std::int64_t{ 0 };
+	snapshot.hello[L"uid"] = Json(std::int64_t{ 0 });
 	EXPECT_TRUE(BuildRemoteProjectIdentity(snapshot));
-	snapshot.hello[L"uid"] = std::int64_t{ -1 };
+	snapshot.hello[L"uid"] = Json(std::int64_t{ -1 });
 	EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
-	snapshot.hello[L"uid"] = std::int64_t{ 4294967295LL };
+	snapshot.hello[L"uid"] = Json(std::int64_t{ 4294967295LL });
 	EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 }
 
 TEST(RemoteIdentity, RootEvidencePreservesUnsignedInodesWithoutRoundingOrOverflow)
 {
 	auto snapshot = ReadyProject();
-	snapshot.folder[L"inode"] = std::wstring(L"18446744073709551615");
-	snapshot.folder[L"device"] = std::wstring(L"9223372036854775808");
+	snapshot.folder[L"inode"] = Json(std::wstring(L"18446744073709551615"));
+	snapshot.folder[L"device"] = Json(std::wstring(L"9223372036854775808"));
 	const auto binding = BuildRemoteProjectIdentity(snapshot);
 	ASSERT_TRUE(binding);
 	EXPECT_EQ(binding->inode, (std::numeric_limits<std::uint64_t>::max)());
 	EXPECT_EQ(binding->device, std::uint64_t{ 1 } << 63);
 	for (const auto* bad : { L"", L"0", L"-1", L"+1", L"001", L"1e10", L"18446744073709551616",
 		L"1844674407370955161a", L"123456789012345678901" }) {
-		snapshot.folder[L"inode"] = std::wstring(bad);
+		snapshot.folder[L"inode"] = Json(std::wstring(bad));
 		EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot)) << bad;
 	}
-	snapshot.folder[L"inode"] = std::int64_t{ 0 };
+	snapshot.folder[L"inode"] = Json(std::int64_t{ 0 });
 	EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
-	snapshot.folder[L"inode"] = std::int64_t{ -1 };
+	snapshot.folder[L"inode"] = Json(std::int64_t{ -1 });
 	EXPECT_FALSE(BuildRemoteProjectIdentity(snapshot));
 }
 
@@ -238,8 +240,8 @@ TEST(RemoteIdentity, ExplicitReconnectRequiresEveryBindingFieldButIgnoresSession
 	auto current = original;
 	++current.epoch;
 	current.sessionId = std::wstring(64, L'd');
-	current.hello[L"sessionId"] = current.sessionId;
-	current.folder[L"version"] = std::wstring(64, L'e');
+	current.hello[L"sessionId"] = Json(current.sessionId);
+	current.folder[L"version"] = Json(std::wstring(64, L'e'));
 	EXPECT_TRUE(MatchesRemoteReconnect(*saved, current));
 
 	const auto reject = [&](auto change) {
@@ -253,14 +255,14 @@ TEST(RemoteIdentity, ExplicitReconnectRequiresEveryBindingFieldButIgnoresSession
 	reject([](auto& s) { s.options.target = L"ubuntu-24.04"; });
 	reject([](auto& s) {
 		s.options.workspace = s.canonicalPath = L"/home/dev/my app";
-		s.folder[L"path"] = s.canonicalPath;
+		s.folder[L"path"] = Json(s.canonicalPath);
 	});
-	reject([](auto& s) { s.hello[L"user"] = std::wstring(L"Dev"); });
-	reject([](auto& s) { s.hello[L"uid"] = std::int64_t{ 1001 }; });
-	reject([](auto& s) { s.hello[L"machineId"] = std::wstring(64, L'f'); });
+	reject([](auto& s) { s.hello[L"user"] = Json(std::wstring(L"Dev")); });
+	reject([](auto& s) { s.hello[L"uid"] = Json(std::int64_t{ 1001 }); });
+	reject([](auto& s) { s.hello[L"machineId"] = Json(std::wstring(64, L'f')); });
 	reject([](auto& s) { s.hello.erase(L"machineId"); });
-	reject([](auto& s) { s.folder[L"device"] = std::int64_t{ 33 }; });
-	reject([](auto& s) { s.folder[L"inode"] = std::int64_t{ 12346 }; });
+	reject([](auto& s) { s.folder[L"device"] = Json(std::int64_t{ 33 }); });
+	reject([](auto& s) { s.folder[L"inode"] = Json(std::int64_t{ 12346 }); });
 	auto tampered = *saved;
 	tampered.uri += L"/other";
 	EXPECT_FALSE(MatchesRemoteReconnect(tampered, original));

@@ -10,6 +10,7 @@
 
 #include "debug/dap/ILocalDebugAdapter.h"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,9 +44,11 @@ private:
 	bool Fail(const wchar_t* reason) noexcept;
 
 	const std::wstring m_pythonPath;
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::unique_ptr<Connection> m_connection;
-	const wchar_t* m_error = L"";
+	// All failure reasons are static literals. Publish the diagnostic after
+	// releasing the failed connection so readers never need its I/O lock.
+	std::atomic<const wchar_t*> m_error{ L"" };
 };
 
 } // namespace debug::dap

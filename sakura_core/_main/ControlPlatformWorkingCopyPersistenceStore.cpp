@@ -39,28 +39,14 @@ constexpr std::uint32_t kEnvelopeFormat = 1;
 constexpr std::size_t kChunkBytes = 24 * 1024;
 constexpr std::size_t kRequestReserveBytes = 32 * 1024;
 
+// These are the verified manifest coordinates for one complete read.
+// The kind is consumed by DecodeEnvelope and never needed by the caller.
 struct Envelope final {
-	char kind = 0;
-	std::uint64_t generation = 0;
-	std::size_t totalBytes = 0;
-	std::string checksum;
-	std::size_t chunkCount = 0;
+	const std::uint64_t generation = 0;
+	const std::size_t totalBytes = 0;
+	const std::string checksum;
+	const std::size_t chunkCount = 0;
 };
-
-std::string GenerateOperationId()
-{
-	std::array<std::uint8_t, 16> random{};
-	if (::BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()),
-		BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
-	static constexpr char hex[] = "0123456789abcdef";
-	std::string operationId = "working-copy-";
-	operationId.reserve(operationId.size() + random.size() * 2);
-	for (const auto byte : random) {
-		operationId.push_back(hex[byte >> 4]);
-		operationId.push_back(hex[byte & 0x0f]);
-	}
-	return operationId;
-}
 
 class AlgorithmHandle final {
 public:
@@ -97,10 +83,10 @@ void AppendIdentityAddressComponent(std::string& target, std::string_view value)
 std::optional<std::string> IdentityAddressDigest(const WorkingCopyPersistenceIdentity& identity)
 {
 	std::string input;
-	input.reserve(identity.typeId.size() + (identity.canonicalResource ? identity.canonicalResource->size() : identity.opaqueId->size()) + 32);
-	AppendIdentityAddressComponent(input, identity.typeId);
-	AppendIdentityAddressComponent(input, identity.canonicalResource ? "canonical" : "opaque");
-	AppendIdentityAddressComponent(input, identity.canonicalResource ? *identity.canonicalResource : *identity.opaqueId);
+	input.reserve(identity.TypeId().size() + (identity.CanonicalResource() ? identity.CanonicalResource()->size() : identity.OpaqueId()->size()) + 32);
+	AppendIdentityAddressComponent(input, identity.TypeId());
+	AppendIdentityAddressComponent(input, identity.CanonicalResource() ? "canonical" : "opaque");
+	AppendIdentityAddressComponent(input, identity.CanonicalResource() ? *identity.CanonicalResource() : *identity.OpaqueId());
 	if (input.size() > (std::numeric_limits<ULONG>::max)()) return std::nullopt;
 
 	AlgorithmHandle algorithm;
@@ -158,7 +144,7 @@ std::optional<Envelope> DecodeEnvelope(std::string_view value, char expectedKind
 		|| *total > platform::storage::kMaximumStorageMutationPayloadBytes
 		|| *chunks > platform::storage::kMaximumStorageItems - 1
 		|| *chunks < (*total + kChunkBytes - 1) / kChunkBytes) return std::nullopt;
-	return Envelope{ expectedKind, *generation, static_cast<std::size_t>(*total), std::string(fields[5]),
+	return Envelope{ *generation, static_cast<std::size_t>(*total), std::string(fields[5]),
 		static_cast<std::size_t>(*chunks) };
 }
 
@@ -220,11 +206,6 @@ std::wstring DiagnosticForApply(EEditorControlStorageApplyCode code, EWorkingCop
 	return DiagnosticFor(status);
 }
 
-bool IsSuccess(EEditorControlStorageApplyCode code) noexcept
-{
-	return code == EEditorControlStorageApplyCode::Succeeded || code == EEditorControlStorageApplyCode::NotApplicable;
-}
-
 void AppendFramed(std::string& target, std::string_view value)
 {
 	target += std::to_string(value.size());
@@ -234,15 +215,15 @@ void AppendFramed(std::string& target, std::string_view value)
 
 void AppendScopeFingerprint(std::string& target, const WorkingCopyPersistenceScope& scope)
 {
-	AppendFramed(target, scope.profileId);
-	AppendFramed(target, scope.workspaceId.value_or(""));
+	AppendFramed(target, scope.ProfileId());
+	AppendFramed(target, scope.WorkspaceId().value_or(""));
 }
 
 void AppendIdentityFingerprint(std::string& target, const WorkingCopyPersistenceIdentity& identity)
 {
-	AppendFramed(target, identity.typeId);
-	AppendFramed(target, identity.canonicalResource.value_or(""));
-	AppendFramed(target, identity.opaqueId.value_or(""));
+	AppendFramed(target, identity.TypeId());
+	AppendFramed(target, identity.CanonicalResource().value_or(""));
+	AppendFramed(target, identity.OpaqueId().value_or(""));
 }
 
 std::string BackupFingerprint(const WorkingCopyBackup& backup, std::optional<std::uint64_t> expectedGeneration)
@@ -261,7 +242,7 @@ std::string SessionFingerprint(const EditorSessionManifest& session, std::option
 	std::string result = "session-save|" + std::to_string(expectedGeneration.value_or(0)) + "|";
 	AppendScopeFingerprint(result, session.scope);
 	const auto encoded = CWorkingCopyPersistenceCodec::EncodeSession(session);
-	if (encoded.Succeeded()) AppendFramed(result, encoded.payload);
+	if (encoded.Succeeded()) AppendFramed(result, encoded.Payload());
 	else AppendFramed(result, std::string_view{});
 	return result;
 }
@@ -278,23 +259,48 @@ std::string DeleteFingerprint(char kind, const WorkingCopyPersistenceScope& scop
 
 bool FitsMutation(const StorageMutationRequest& request) noexcept
 {
-	if (request.mutations.empty() || request.mutations.size() > platform::storage::kMaximumStorageItems) return false;
-	std::size_t bytes = sizeof(std::uint32_t) * 2 + request.operationId.size()
-		+ (request.expectedRevision ? sizeof(std::uint64_t) : 0);
-	for (const auto& mutation : request.mutations) {
-		const auto valueBytes = mutation.value ? mutation.value->size() : 0;
+	if (request.Mutations().empty() || request.Mutations().size() > platform::storage::kMaximumStorageItems) return false;
+	std::size_t bytes = sizeof(std::uint32_t) * 2 + request.OperationId().size()
+		+ (request.ExpectedRevision() ? sizeof(std::uint64_t) : 0);
+	for (const auto& mutation : request.Mutations()) {
+		const auto valueBytes = mutation.Value() ? mutation.Value()->size() : 0;
 		if (valueBytes > platform::storage::kMaximumStorageStringBytes) return false;
 		const std::size_t itemBytes = sizeof(std::uint8_t) + sizeof(std::uint32_t) * 3 + sizeof(std::uint8_t) * 2
-			+ mutation.address.scopeId.size() + mutation.address.owner.size() + mutation.address.key.size() + valueBytes;
+			+ mutation.Address().PartBytes() + valueBytes;
 		if (bytes > platform::storage::kMaximumStorageMutationPayloadBytes - itemBytes) return false;
 		bytes += itemBytes;
 	}
 	return bytes <= platform::storage::kMaximumStorageMutationPayloadBytes - kRequestReserveBytes;
 }
 
-struct EncodedRecord final {
-	std::string envelope;
-	std::vector<std::string> chunks;
+// Keep the manifest and its UTF-8 fragments together until every address
+// has been validated. The resulting command owns the bytes across retries.
+class EncodedRecord final {
+public:
+	EncodedRecord(std::string envelope, std::vector<std::string> chunks)
+		: m_envelope(std::move(envelope)), m_chunks(std::move(chunks)) {}
+
+	[[nodiscard]] std::size_t ChunkCount() const noexcept { return m_chunks.size(); }
+
+	[[nodiscard]] std::vector<StorageMutation> TakeMutations(const StorageAddress& manifest,
+		const std::vector<StorageAddress>& current, const std::vector<StorageAddress>& previous) &&
+	{
+		if (current.size() != m_chunks.size()) return {};
+		std::vector<StorageMutation> mutations;
+		mutations.reserve(1 + std::max(current.size(), previous.size()));
+		mutations.emplace_back(manifest, EStorageTarget::Machine, std::move(m_envelope));
+		for (std::size_t index = 0; index < current.size(); ++index) {
+			mutations.emplace_back(current[index], EStorageTarget::Machine, std::move(m_chunks[index]));
+		}
+		for (std::size_t index = current.size(); index < previous.size(); ++index) {
+			mutations.emplace_back(previous[index], EStorageTarget::Machine, std::nullopt);
+		}
+		return mutations;
+	}
+
+private:
+	std::string m_envelope;
+	std::vector<std::string> m_chunks;
 };
 
 std::optional<EncodedRecord> ChunkRecord(char kind, std::uint64_t generation, const std::string& payload)
@@ -302,10 +308,8 @@ std::optional<EncodedRecord> ChunkRecord(char kind, std::uint64_t generation, co
 	if (payload.empty() || payload.size() > platform::storage::kMaximumStorageMutationPayloadBytes) return std::nullopt;
 	const auto count = (payload.size() + kChunkBytes - 1) / kChunkBytes;
 	if (count == 0 || count >= platform::storage::kMaximumStorageItems) return std::nullopt;
-	EncodedRecord result;
-	result.envelope = EncodeEnvelope(kind, generation, payload, count);
-	if (result.envelope.size() > platform::storage::kMaximumStorageStringBytes) return std::nullopt;
-	result.chunks.reserve(count);
+	std::vector<std::string> chunks;
+	chunks.reserve(count);
 	for (std::size_t offset = 0; offset < payload.size();) {
 		auto end = std::min(offset + kChunkBytes, payload.size());
 		// Storage values are independently UTF-8 validated. Do not cut one JSON
@@ -313,35 +317,29 @@ std::optional<EncodedRecord> ChunkRecord(char kind, std::uint64_t generation, co
 		while (end > offset && end < payload.size()
 			&& (static_cast<unsigned char>(payload[end]) & 0xc0U) == 0x80U) --end;
 		if (end == offset) return std::nullopt;
-		result.chunks.emplace_back(payload.substr(offset, end - offset));
+		chunks.emplace_back(payload, offset, end - offset);
 		offset = end;
 	}
-	result.envelope = EncodeEnvelope(kind, generation, payload, result.chunks.size());
-	return result;
+	auto envelope = EncodeEnvelope(kind, generation, payload, chunks.size());
+	if (envelope.size() > platform::storage::kMaximumStorageStringBytes) return std::nullopt;
+	return EncodedRecord{ std::move(envelope), std::move(chunks) };
 }
 
-struct ApplyAttempt final {
-	platform::controlipc::EditorControlStorageApplyResult result;
-	bool retried = false;
-};
-
-ApplyAttempt ApplyAtMostTwice(const ControlPlatformWorkingCopyPersistenceStoreDependencies& dependencies,
+platform::controlipc::EditorControlStorageApplyResult ApplyAtMostTwice(
+	const ControlPlatformWorkingCopyPersistenceStoreDependencies& dependencies,
 	const StorageMutationRequest& request)
 {
 	auto first = dependencies.apply(request);
-	if (first.code != EEditorControlStorageApplyCode::RetryWithSameOperationId) return { std::move(first), false };
-	return { dependencies.apply(request), true };
+	if (first.Code() != EEditorControlStorageApplyCode::RetryWithSameOperationId) return first;
+	return dependencies.apply(request);
 }
 
 bool CoordinatesAreCoherent(const platform::controlipc::EditorControlStorageCacheCoordinateResult& before,
 	const platform::controlipc::EditorControlStorageCacheCoordinateResult& after,
 	const std::string& profile) noexcept
 {
-	return before.code == EEditorControlStorageCacheCoordinateCode::Ready && before.coordinates
-		&& after.code == EEditorControlStorageCacheCoordinateCode::Ready && after.coordinates
-		&& before.coordinates->profileId == profile && after.coordinates->profileId == profile
-		&& before.coordinates->generation != 0 && after.coordinates->generation != 0
-		&& *before.coordinates == *after.coordinates;
+	return before.IsReady() && after.IsReady() && before.Coordinates()->IsForProfile(profile)
+		&& *before.Coordinates() == *after.Coordinates();
 }
 
 } // namespace
@@ -371,7 +369,6 @@ CControlPlatformWorkingCopyPersistenceStore::CControlPlatformWorkingCopyPersiste
 		.storageCacheCoordinates = [&runtime] { return runtime.StorageCacheCoordinates(); },
 		.find = [&runtime](const StorageAddress& address) { return runtime.Find(address); },
 		.apply = [&runtime](const StorageMutationRequest& request) { return runtime.Apply(request); },
-		.operationIdFactory = GenerateOperationId,
 	})
 {
 }
@@ -387,23 +384,17 @@ bool CControlPlatformWorkingCopyPersistenceStore::HasUsableDependencies() const 
 	return m_dependencies.storageCacheCoordinates && m_dependencies.find && m_dependencies.apply;
 }
 
-bool CControlPlatformWorkingCopyPersistenceStore::IsExpectedProfile(
-	const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept
-{
-	return !m_canonicalProfileId.empty() && coordinates.profileId == m_canonicalProfileId && coordinates.generation != 0;
-}
-
 bool CControlPlatformWorkingCopyPersistenceStore::IsExpectedScope(const WorkingCopyPersistenceScope& scope) const noexcept
 {
-	return scope.IsValid() && scope.profileId == m_canonicalProfileId;
+	return scope.IsValid() && scope.ProfileId() == m_canonicalProfileId;
 }
 
 std::optional<StorageAddress> CControlPlatformWorkingCopyPersistenceStore::ManifestAddress(ERecordKind kind,
 	const WorkingCopyPersistenceScope& scope, const WorkingCopyPersistenceIdentity* identity) const
 {
 	if (!IsExpectedScope(scope) || (kind == ERecordKind::Backup && (identity == nullptr || !identity->IsValid()))) return std::nullopt;
-	const auto storageScope = scope.workspaceId ? EStorageScope::Workspace : EStorageScope::Profile;
-	const std::string& scopeId = scope.workspaceId ? *scope.workspaceId : scope.profileId;
+	const auto storageScope = scope.WorkspaceId() ? EStorageScope::Workspace : EStorageScope::Profile;
+	const std::string& scopeId = scope.WorkspaceId() ? *scope.WorkspaceId() : scope.ProfileId();
 	const std::string owner = kind == ERecordKind::Backup ? kBackupOwner : kSessionOwner;
 	const auto identityDigest = kind == ERecordKind::Backup ? IdentityAddressDigest(*identity) : std::optional<std::string>{};
 	if (kind == ERecordKind::Backup && !identityDigest) return std::nullopt;
@@ -416,8 +407,8 @@ std::optional<StorageAddress> CControlPlatformWorkingCopyPersistenceStore::Manif
 std::optional<StorageAddress> CControlPlatformWorkingCopyPersistenceStore::ChunkAddress(
 	const StorageAddress& manifest, std::size_t index) const
 {
-	StorageAddress result = manifest;
-	result.key += ".chunk." + std::to_string(index);
+	StorageAddress result{ manifest.Scope(), manifest.ScopeId(), manifest.Owner(),
+		manifest.Key() + ".chunk." + std::to_string(index) };
 	if (!result.IsValid()) return std::nullopt;
 	return result;
 }
@@ -425,6 +416,25 @@ std::optional<StorageAddress> CControlPlatformWorkingCopyPersistenceStore::Chunk
 bool CControlPlatformWorkingCopyPersistenceStore::IsInvalid(const StorageAddress& manifest) const
 {
 	return m_invalidStoredRecords.contains(manifest);
+}
+
+void CControlPlatformWorkingCopyPersistenceStore::CommitCapturedRecord(CapturedRecord& record,
+	std::optional<std::uint64_t> generation, std::vector<platform::storage::StorageAddress> chunks,
+	const platform::controlipc::EditorControlStorageApplyResult& result) noexcept
+{
+	// A single CAS advances exactly the other reads from its starting coordinates.
+	// Preserve the authoritative binding and move the prepared chunks into place.
+	const auto& before = record.Observed();
+	auto revision = before.StorageRevision();
+	if (result.StorageResult() && result.StorageResult()->Revision() > revision) {
+		revision = result.StorageResult()->Revision();
+		if (revision - before.StorageRevision() == 1) {
+			for (auto& entry : m_captured) {
+				if (&entry.second != &record) entry.second.AdvanceIfObserved(before, revision);
+			}
+		}
+	}
+	record.Commit(revision, generation, std::move(chunks));
 }
 
 void CControlPlatformWorkingCopyPersistenceStore::RememberInvalid(const StorageAddress& manifest)
@@ -442,9 +452,8 @@ std::optional<WorkingCopyPersistenceWriteResult> CControlPlatformWorkingCopyPers
 		return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 			L"working-copy persistence operation identity was reused with different data");
 	}
-	auto replay = found->second.result;
-	replay.replayed = true;
-	return replay;
+	const auto& result = found->second.result;
+	return WriteResult(result.status, result.generation, true, result.Diagnostic());
 }
 
 void CControlPlatformWorkingCopyPersistenceStore::RememberCompleted(std::string operationId,
@@ -466,44 +475,44 @@ WorkingCopyBackupLoadResult CControlPlatformWorkingCopyPersistenceStore::Load(
 	std::scoped_lock lock(m_mutex);
 	const auto manifest = ManifestAddress(ERecordKind::Backup, scope, &identity);
 	if (!HasUsableDependencies() || !manifest) {
-		return { EWorkingCopyPersistenceLoadStatus::Failed, std::nullopt, L"working-copy backup store is not configured" };
+		return { EWorkingCopyPersistenceLoadStatus::Failed, {}, L"working-copy backup store is not configured" };
 	}
 	m_captured.erase(*manifest);
 	if (IsInvalid(*manifest)) {
-		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, std::nullopt,
+		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, {},
 			L"stored working-copy backup was previously found invalid" };
 	}
 
 	const auto before = m_dependencies.storageCacheCoordinates();
-	if (before.code != EEditorControlStorageCacheCoordinateCode::Ready || !before.coordinates
-		|| !IsExpectedProfile(*before.coordinates)) {
-		return { before.code == EEditorControlStorageCacheCoordinateCode::Failed ? EWorkingCopyPersistenceLoadStatus::Failed
+	if (!before.IsReady()
+		|| !before.Coordinates()->IsForProfile(m_canonicalProfileId)) {
+		return { before.Code() == EEditorControlStorageCacheCoordinateCode::Failed ? EWorkingCopyPersistenceLoadStatus::Failed
 				: EWorkingCopyPersistenceLoadStatus::Unavailable,
-			std::nullopt, L"control-platform storage cache is unavailable" };
+			{}, L"control-platform storage cache is unavailable" };
 	}
 	auto invalid = [&]() -> WorkingCopyBackupLoadResult {
 		const auto after = m_dependencies.storageCacheCoordinates();
 		if (!CoordinatesAreCoherent(before, after, m_canonicalProfileId)) {
-			return { EWorkingCopyPersistenceLoadStatus::Unavailable, std::nullopt,
+			return { EWorkingCopyPersistenceLoadStatus::Unavailable, {},
 				L"control-platform storage changed during backup load" };
 		}
 		RememberInvalid(*manifest);
-		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, std::nullopt, L"stored working-copy backup is invalid" };
+		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, {}, L"stored working-copy backup is invalid" };
 	};
 	const auto storedEnvelope = m_dependencies.find(*manifest);
 	if (!storedEnvelope) {
 		const auto after = m_dependencies.storageCacheCoordinates();
 		if (!CoordinatesAreCoherent(before, after, m_canonicalProfileId)) {
-			return { EWorkingCopyPersistenceLoadStatus::Unavailable, std::nullopt,
+			return { EWorkingCopyPersistenceLoadStatus::Unavailable, {},
 				L"control-platform storage changed during backup load" };
 		}
-		m_captured.emplace(*manifest, CapturedRecord{ *after.coordinates, std::nullopt, {}, scope, identity });
-		return { EWorkingCopyPersistenceLoadStatus::NotFound, std::nullopt, {} };
+		m_captured.emplace(*manifest, CapturedRecord{ *after.Coordinates(), std::nullopt, {}, scope, identity });
+		return { EWorkingCopyPersistenceLoadStatus::NotFound, {}, {} };
 	}
-	if (storedEnvelope->address != *manifest || storedEnvelope->target != EStorageTarget::Machine) {
+	if (storedEnvelope->Address() != *manifest || storedEnvelope->Target() != EStorageTarget::Machine) {
 		return invalid();
 	}
-	const auto envelope = DecodeEnvelope(storedEnvelope->value, 'B');
+	const auto envelope = DecodeEnvelope(storedEnvelope->Value(), 'B');
 	if (!envelope) {
 		return invalid();
 	}
@@ -514,12 +523,12 @@ WorkingCopyBackupLoadResult CControlPlatformWorkingCopyPersistenceStore::Load(
 	for (std::size_t index = 0; index < envelope->chunkCount; ++index) {
 		const auto address = ChunkAddress(*manifest, index);
 		const auto entry = address ? m_dependencies.find(*address) : std::nullopt;
-		if (!address || !entry || entry->address != *address || entry->target != EStorageTarget::Machine
-			|| entry->value.empty() || entry->value.size() > kChunkBytes
-			|| !platform::storage::IsValidStorageUtf8(entry->value)) {
+		if (!address || !entry || entry->Address() != *address || entry->Target() != EStorageTarget::Machine
+			|| entry->Value().empty() || entry->Value().size() > kChunkBytes
+			|| !platform::storage::IsValidStorageUtf8(entry->Value())) {
 			return invalid();
 		}
-		payload += entry->value;
+		payload += entry->Value();
 		chunks.push_back(*address);
 	}
 	// A valid atomic record has no orphaned next chunk. Treat one as a partial or
@@ -528,7 +537,7 @@ WorkingCopyBackupLoadResult CControlPlatformWorkingCopyPersistenceStore::Load(
 		nextAddress && m_dependencies.find(*nextAddress)) return invalid();
 	const auto after = m_dependencies.storageCacheCoordinates();
 	if (!CoordinatesAreCoherent(before, after, m_canonicalProfileId)) {
-		return { EWorkingCopyPersistenceLoadStatus::Unavailable, std::nullopt, L"control-platform storage changed during backup load" };
+		return { EWorkingCopyPersistenceLoadStatus::Unavailable, {}, L"control-platform storage changed during backup load" };
 	}
 	const auto decoded = payload.size() == envelope->totalBytes
 		&& CWorkingCopyPersistenceCodec::ComputeContentChecksum(payload) == envelope->checksum
@@ -538,9 +547,9 @@ WorkingCopyBackupLoadResult CControlPlatformWorkingCopyPersistenceStore::Load(
 	if (!decoded.Succeeded() || decoded.backup->generation != envelope->generation || !SameScope(decoded.backup->scope, scope)
 		|| decoded.backup->identity != identity) {
 		RememberInvalid(*manifest);
-		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, std::nullopt, L"stored working-copy backup is invalid" };
+		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, {}, L"stored working-copy backup is invalid" };
 	}
-	m_captured.emplace(*manifest, CapturedRecord{ *after.coordinates, envelope->generation, std::move(chunks), scope, identity });
+	m_captured.emplace(*manifest, CapturedRecord{ *after.Coordinates(), envelope->generation, std::move(chunks), scope, identity });
 	return { EWorkingCopyPersistenceLoadStatus::Loaded, std::move(decoded.backup), {} };
 }
 
@@ -549,44 +558,44 @@ EditorSessionLoadResult CControlPlatformWorkingCopyPersistenceStore::Load(const 
 	std::scoped_lock lock(m_mutex);
 	const auto manifest = ManifestAddress(ERecordKind::Session, scope);
 	if (!HasUsableDependencies() || !manifest) {
-		return { EWorkingCopyPersistenceLoadStatus::Failed, std::nullopt, L"editor session store is not configured" };
+		return { EWorkingCopyPersistenceLoadStatus::Failed, {}, L"editor session store is not configured" };
 	}
 	m_captured.erase(*manifest);
 	if (IsInvalid(*manifest)) {
-		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, std::nullopt,
+		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, {},
 			L"stored editor session was previously found invalid" };
 	}
 
 	const auto before = m_dependencies.storageCacheCoordinates();
-	if (before.code != EEditorControlStorageCacheCoordinateCode::Ready || !before.coordinates
-		|| !IsExpectedProfile(*before.coordinates)) {
-		return { before.code == EEditorControlStorageCacheCoordinateCode::Failed ? EWorkingCopyPersistenceLoadStatus::Failed
+	if (!before.IsReady()
+		|| !before.Coordinates()->IsForProfile(m_canonicalProfileId)) {
+		return { before.Code() == EEditorControlStorageCacheCoordinateCode::Failed ? EWorkingCopyPersistenceLoadStatus::Failed
 				: EWorkingCopyPersistenceLoadStatus::Unavailable,
-			std::nullopt, L"control-platform storage cache is unavailable" };
+			{}, L"control-platform storage cache is unavailable" };
 	}
 	auto invalid = [&]() -> EditorSessionLoadResult {
 		const auto after = m_dependencies.storageCacheCoordinates();
 		if (!CoordinatesAreCoherent(before, after, m_canonicalProfileId)) {
-			return { EWorkingCopyPersistenceLoadStatus::Unavailable, std::nullopt,
+			return { EWorkingCopyPersistenceLoadStatus::Unavailable, {},
 				L"control-platform storage changed during editor session load" };
 		}
 		RememberInvalid(*manifest);
-		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, std::nullopt, L"stored editor session is invalid" };
+		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, {}, L"stored editor session is invalid" };
 	};
 	const auto storedEnvelope = m_dependencies.find(*manifest);
 	if (!storedEnvelope) {
 		const auto after = m_dependencies.storageCacheCoordinates();
 		if (!CoordinatesAreCoherent(before, after, m_canonicalProfileId)) {
-			return { EWorkingCopyPersistenceLoadStatus::Unavailable, std::nullopt,
+			return { EWorkingCopyPersistenceLoadStatus::Unavailable, {},
 				L"control-platform storage changed during editor session load" };
 		}
-		m_captured.emplace(*manifest, CapturedRecord{ *after.coordinates, std::nullopt, {}, scope, std::nullopt });
-		return { EWorkingCopyPersistenceLoadStatus::NotFound, std::nullopt, {} };
+		m_captured.emplace(*manifest, CapturedRecord{ *after.Coordinates(), std::nullopt, {}, scope, std::nullopt });
+		return { EWorkingCopyPersistenceLoadStatus::NotFound, {}, {} };
 	}
-	if (storedEnvelope->address != *manifest || storedEnvelope->target != EStorageTarget::Machine) {
+	if (storedEnvelope->Address() != *manifest || storedEnvelope->Target() != EStorageTarget::Machine) {
 		return invalid();
 	}
-	const auto envelope = DecodeEnvelope(storedEnvelope->value, 'S');
+	const auto envelope = DecodeEnvelope(storedEnvelope->Value(), 'S');
 	if (!envelope) {
 		return invalid();
 	}
@@ -597,28 +606,28 @@ EditorSessionLoadResult CControlPlatformWorkingCopyPersistenceStore::Load(const 
 	for (std::size_t index = 0; index < envelope->chunkCount; ++index) {
 		const auto address = ChunkAddress(*manifest, index);
 		const auto entry = address ? m_dependencies.find(*address) : std::nullopt;
-		if (!address || !entry || entry->address != *address || entry->target != EStorageTarget::Machine
-			|| entry->value.empty() || entry->value.size() > kChunkBytes
-			|| !platform::storage::IsValidStorageUtf8(entry->value)) {
+		if (!address || !entry || entry->Address() != *address || entry->Target() != EStorageTarget::Machine
+			|| entry->Value().empty() || entry->Value().size() > kChunkBytes
+			|| !platform::storage::IsValidStorageUtf8(entry->Value())) {
 			return invalid();
 		}
-		payload += entry->value;
+		payload += entry->Value();
 		chunks.push_back(*address);
 	}
 	if (const auto nextAddress = ChunkAddress(*manifest, envelope->chunkCount);
 		nextAddress && m_dependencies.find(*nextAddress)) return invalid();
 	const auto after = m_dependencies.storageCacheCoordinates();
 	if (!CoordinatesAreCoherent(before, after, m_canonicalProfileId)) {
-		return { EWorkingCopyPersistenceLoadStatus::Unavailable, std::nullopt, L"control-platform storage changed during editor session load" };
+		return { EWorkingCopyPersistenceLoadStatus::Unavailable, {}, L"control-platform storage changed during editor session load" };
 	}
 	const auto decoded = payload.size() == envelope->totalBytes
 		&& CWorkingCopyPersistenceCodec::ComputeContentChecksum(payload) == envelope->checksum
 		? CWorkingCopyPersistenceCodec::DecodeSession(payload) : EditorSessionManifestDecodeResult{};
 	if (!decoded.Succeeded() || decoded.manifest->generation != envelope->generation || !SameScope(decoded.manifest->scope, scope)) {
 		RememberInvalid(*manifest);
-		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, std::nullopt, L"stored editor session is invalid" };
+		return { EWorkingCopyPersistenceLoadStatus::InvalidStoredRecord, {}, L"stored editor session is invalid" };
 	}
-	m_captured.emplace(*manifest, CapturedRecord{ *after.coordinates, envelope->generation, std::move(chunks), scope, std::nullopt });
+	m_captured.emplace(*manifest, CapturedRecord{ *after.Coordinates(), envelope->generation, std::move(chunks), scope, std::nullopt });
 	return { EWorkingCopyPersistenceLoadStatus::Loaded, std::move(decoded.manifest), {} };
 }
 
@@ -641,53 +650,41 @@ WorkingCopyPersistenceWriteResult CControlPlatformWorkingCopyPersistenceStore::S
 		return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 			L"working-copy backup save requires a coherent load");
 	}
-	if (!SameScope(captured->second.scope, backup.scope) || !captured->second.identity
-		|| *captured->second.identity != backup.identity) {
+	if (!captured->second.Matches(backup.scope, backup.identity)) {
 		return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 			L"working-copy backup address does not match the coherent loaded identity");
 	}
-	if (captured->second.generation != expectedGeneration
-		|| (captured->second.generation && backup.generation <= *captured->second.generation)) {
-		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.generation.value_or(0));
+	if (captured->second.Generation() != expectedGeneration
+		|| (captured->second.Generation() && backup.generation <= *captured->second.Generation())) {
+		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.Generation().value_or(0));
 	}
 	const auto encoded = CWorkingCopyPersistenceCodec::EncodeBackup(backup);
-	const auto chunked = encoded.Succeeded() ? ChunkRecord('B', backup.generation, encoded.payload) : std::nullopt;
+	auto chunked = encoded.Succeeded() ? ChunkRecord('B', backup.generation, encoded.Payload()) : std::nullopt;
 	if (!chunked) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 		L"working-copy backup exceeds the durable storage request limit");
 
-	StorageMutationRequest request;
-	request.operationId = operationId;
-	request.expectedRevision = captured->second.coordinates.storageRevision;
-	request.mutations.reserve(1 + chunked->chunks.size() + captured->second.chunkAddresses.size());
-	request.mutations.push_back({ *manifest, EStorageTarget::Machine, chunked->envelope });
 	std::vector<StorageAddress> newChunks;
-	newChunks.reserve(chunked->chunks.size());
-	for (std::size_t index = 0; index < chunked->chunks.size(); ++index) {
-		const auto address = ChunkAddress(*manifest, index);
+	newChunks.reserve(chunked->ChunkCount());
+	for (std::size_t index = 0; index < chunked->ChunkCount(); ++index) {
+		auto address = ChunkAddress(*manifest, index);
 		if (!address) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false, L"working-copy backup key is invalid");
-		request.mutations.push_back({ *address, EStorageTarget::Machine, chunked->chunks[index] });
-		newChunks.push_back(*address);
+		newChunks.emplace_back(std::move(*address));
 	}
-	for (std::size_t index = newChunks.size(); index < captured->second.chunkAddresses.size(); ++index) {
-		request.mutations.push_back({ captured->second.chunkAddresses[index], EStorageTarget::Machine, std::nullopt });
-	}
+	const StorageMutationRequest request{ operationId, captured->second.Observed().StorageRevision(),
+		std::move(*chunked).TakeMutations(*manifest, newChunks, captured->second.ChunkAddresses()) };
 	if (!FitsMutation(request)) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 		L"working-copy backup exceeds the durable storage request limit");
 
-	const auto attempt = ApplyAtMostTwice(m_dependencies, request);
-	if (IsSuccess(attempt.result.code)) {
-		CapturedRecord updated{ captured->second.coordinates, backup.generation, std::move(newChunks), backup.scope, backup.identity };
-		if (attempt.result.storageResult && attempt.result.storageResult->revision > updated.coordinates.storageRevision) {
-			updated.coordinates.storageRevision = attempt.result.storageResult->revision;
-		}
-		captured->second = std::move(updated);
+	const auto applied = ApplyAtMostTwice(m_dependencies, request);
+	if (applied.Succeeded()) {
+		CommitCapturedRecord(captured->second, backup.generation, std::move(newChunks), applied);
 		auto result = WriteResult(EWorkingCopyPersistenceWriteStatus::Persisted, backup.generation,
-			attempt.result.storageResult && attempt.result.storageResult->replayed);
+			applied.StorageResult() && applied.StorageResult()->Replayed());
 		RememberCompleted(operationId, fingerprint, result);
 		return result;
 	}
-	const auto status = ApplyStatus(attempt.result.code);
-	auto result = WriteResult(status, captured->second.generation.value_or(0), false, DiagnosticForApply(attempt.result.code, status));
+	const auto status = ApplyStatus(applied.Code());
+	auto result = WriteResult(status, captured->second.Generation().value_or(0), false, DiagnosticForApply(applied.Code(), status));
 	RememberCompleted(operationId, fingerprint, result);
 	return result;
 }
@@ -711,48 +708,37 @@ WorkingCopyPersistenceWriteResult CControlPlatformWorkingCopyPersistenceStore::S
 		return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 			L"editor session save requires a coherent load");
 	}
-	if (captured->second.generation != expectedGeneration
-		|| (captured->second.generation && session.generation <= *captured->second.generation)) {
-		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.generation.value_or(0));
+	if (captured->second.Generation() != expectedGeneration
+		|| (captured->second.Generation() && session.generation <= *captured->second.Generation())) {
+		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.Generation().value_or(0));
 	}
 	const auto encoded = CWorkingCopyPersistenceCodec::EncodeSession(session);
-	const auto chunked = encoded.Succeeded() ? ChunkRecord('S', session.generation, encoded.payload) : std::nullopt;
+	auto chunked = encoded.Succeeded() ? ChunkRecord('S', session.generation, encoded.Payload()) : std::nullopt;
 	if (!chunked) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 		L"editor session exceeds the durable storage request limit");
 
-	StorageMutationRequest request;
-	request.operationId = operationId;
-	request.expectedRevision = captured->second.coordinates.storageRevision;
-	request.mutations.reserve(1 + chunked->chunks.size() + captured->second.chunkAddresses.size());
-	request.mutations.push_back({ *manifest, EStorageTarget::Machine, chunked->envelope });
 	std::vector<StorageAddress> newChunks;
-	newChunks.reserve(chunked->chunks.size());
-	for (std::size_t index = 0; index < chunked->chunks.size(); ++index) {
-		const auto address = ChunkAddress(*manifest, index);
+	newChunks.reserve(chunked->ChunkCount());
+	for (std::size_t index = 0; index < chunked->ChunkCount(); ++index) {
+		auto address = ChunkAddress(*manifest, index);
 		if (!address) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false, L"editor session key is invalid");
-		request.mutations.push_back({ *address, EStorageTarget::Machine, chunked->chunks[index] });
-		newChunks.push_back(*address);
+		newChunks.emplace_back(std::move(*address));
 	}
-	for (std::size_t index = newChunks.size(); index < captured->second.chunkAddresses.size(); ++index) {
-		request.mutations.push_back({ captured->second.chunkAddresses[index], EStorageTarget::Machine, std::nullopt });
-	}
+	const StorageMutationRequest request{ operationId, captured->second.Observed().StorageRevision(),
+		std::move(*chunked).TakeMutations(*manifest, newChunks, captured->second.ChunkAddresses()) };
 	if (!FitsMutation(request)) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 		L"editor session exceeds the durable storage request limit");
 
-	const auto attempt = ApplyAtMostTwice(m_dependencies, request);
-	if (IsSuccess(attempt.result.code)) {
-		CapturedRecord updated{ captured->second.coordinates, session.generation, std::move(newChunks), session.scope, std::nullopt };
-		if (attempt.result.storageResult && attempt.result.storageResult->revision > updated.coordinates.storageRevision) {
-			updated.coordinates.storageRevision = attempt.result.storageResult->revision;
-		}
-		captured->second = std::move(updated);
+	const auto applied = ApplyAtMostTwice(m_dependencies, request);
+	if (applied.Succeeded()) {
+		CommitCapturedRecord(captured->second, session.generation, std::move(newChunks), applied);
 		auto result = WriteResult(EWorkingCopyPersistenceWriteStatus::Persisted, session.generation,
-			attempt.result.storageResult && attempt.result.storageResult->replayed);
+			applied.StorageResult() && applied.StorageResult()->Replayed());
 		RememberCompleted(operationId, fingerprint, result);
 		return result;
 	}
-	const auto status = ApplyStatus(attempt.result.code);
-	auto result = WriteResult(status, captured->second.generation.value_or(0), false, DiagnosticForApply(attempt.result.code, status));
+	const auto status = ApplyStatus(applied.Code());
+	auto result = WriteResult(status, captured->second.Generation().value_or(0), false, DiagnosticForApply(applied.Code(), status));
 	RememberCompleted(operationId, fingerprint, result);
 	return result;
 }
@@ -773,34 +759,30 @@ WorkingCopyPersistenceWriteResult CControlPlatformWorkingCopyPersistenceStore::D
 	const auto captured = m_captured.find(*manifest);
 	if (captured == m_captured.end()) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 		L"working-copy backup delete requires a coherent load");
-	if (!SameScope(captured->second.scope, scope) || !captured->second.identity
-		|| *captured->second.identity != identity) {
+	if (!captured->second.Matches(scope, identity)) {
 		return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 			L"working-copy backup address does not match the coherent loaded identity");
 	}
-	if (!captured->second.generation || *captured->second.generation != expectedGeneration) {
-		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.generation.value_or(0));
+	if (!captured->second.Generation() || *captured->second.Generation() != expectedGeneration) {
+		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.Generation().value_or(0));
 	}
-	StorageMutationRequest request{ operationId, captured->second.coordinates.storageRevision, {} };
-	request.mutations.reserve(1 + captured->second.chunkAddresses.size());
-	request.mutations.push_back({ *manifest, EStorageTarget::Machine, std::nullopt });
-	for (const auto& address : captured->second.chunkAddresses) request.mutations.push_back({ address, EStorageTarget::Machine, std::nullopt });
+	std::vector<StorageMutation> mutations;
+	mutations.reserve(1 + captured->second.ChunkAddresses().size());
+	mutations.push_back({ *manifest, EStorageTarget::Machine, std::nullopt });
+	for (const auto& address : captured->second.ChunkAddresses()) mutations.push_back({ address, EStorageTarget::Machine, std::nullopt });
+	const StorageMutationRequest request{ operationId, captured->second.Observed().StorageRevision(), std::move(mutations) };
 	if (!FitsMutation(request)) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, expectedGeneration, false,
 		L"working-copy backup delete exceeds the durable storage request limit");
-	const auto attempt = ApplyAtMostTwice(m_dependencies, request);
-	if (IsSuccess(attempt.result.code)) {
-		CapturedRecord updated{ captured->second.coordinates, std::nullopt, {}, scope, identity };
-		if (attempt.result.storageResult && attempt.result.storageResult->revision > updated.coordinates.storageRevision) {
-			updated.coordinates.storageRevision = attempt.result.storageResult->revision;
-		}
-		captured->second = std::move(updated);
+	const auto applied = ApplyAtMostTwice(m_dependencies, request);
+	if (applied.Succeeded()) {
+		CommitCapturedRecord(captured->second, std::nullopt, {}, applied);
 		auto result = WriteResult(EWorkingCopyPersistenceWriteStatus::Deleted, expectedGeneration,
-			attempt.result.storageResult && attempt.result.storageResult->replayed);
+			applied.StorageResult() && applied.StorageResult()->Replayed());
 		RememberCompleted(operationId, fingerprint, result);
 		return result;
 	}
-	const auto status = ApplyStatus(attempt.result.code);
-	auto result = WriteResult(status, expectedGeneration, false, DiagnosticForApply(attempt.result.code, status));
+	const auto status = ApplyStatus(applied.Code());
+	auto result = WriteResult(status, expectedGeneration, false, DiagnosticForApply(applied.Code(), status));
 	RememberCompleted(operationId, fingerprint, result);
 	return result;
 }
@@ -820,29 +802,26 @@ WorkingCopyPersistenceWriteResult CControlPlatformWorkingCopyPersistenceStore::D
 	const auto captured = m_captured.find(*manifest);
 	if (captured == m_captured.end()) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, 0, false,
 		L"editor session delete requires a coherent load");
-	if (!captured->second.generation || *captured->second.generation != expectedGeneration) {
-		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.generation.value_or(0));
+	if (!captured->second.Generation() || *captured->second.Generation() != expectedGeneration) {
+		return WriteResult(EWorkingCopyPersistenceWriteStatus::Conflict, captured->second.Generation().value_or(0));
 	}
-	StorageMutationRequest request{ operationId, captured->second.coordinates.storageRevision, {} };
-	request.mutations.reserve(1 + captured->second.chunkAddresses.size());
-	request.mutations.push_back({ *manifest, EStorageTarget::Machine, std::nullopt });
-	for (const auto& address : captured->second.chunkAddresses) request.mutations.push_back({ address, EStorageTarget::Machine, std::nullopt });
+	std::vector<StorageMutation> mutations;
+	mutations.reserve(1 + captured->second.ChunkAddresses().size());
+	mutations.push_back({ *manifest, EStorageTarget::Machine, std::nullopt });
+	for (const auto& address : captured->second.ChunkAddresses()) mutations.push_back({ address, EStorageTarget::Machine, std::nullopt });
+	const StorageMutationRequest request{ operationId, captured->second.Observed().StorageRevision(), std::move(mutations) };
 	if (!FitsMutation(request)) return WriteResult(EWorkingCopyPersistenceWriteStatus::Failed, expectedGeneration, false,
 		L"editor session delete exceeds the durable storage request limit");
-	const auto attempt = ApplyAtMostTwice(m_dependencies, request);
-	if (IsSuccess(attempt.result.code)) {
-		CapturedRecord updated{ captured->second.coordinates, std::nullopt, {}, scope, std::nullopt };
-		if (attempt.result.storageResult && attempt.result.storageResult->revision > updated.coordinates.storageRevision) {
-			updated.coordinates.storageRevision = attempt.result.storageResult->revision;
-		}
-		captured->second = std::move(updated);
+	const auto applied = ApplyAtMostTwice(m_dependencies, request);
+	if (applied.Succeeded()) {
+		CommitCapturedRecord(captured->second, std::nullopt, {}, applied);
 		auto result = WriteResult(EWorkingCopyPersistenceWriteStatus::Deleted, expectedGeneration,
-			attempt.result.storageResult && attempt.result.storageResult->replayed);
+			applied.StorageResult() && applied.StorageResult()->Replayed());
 		RememberCompleted(operationId, fingerprint, result);
 		return result;
 	}
-	const auto status = ApplyStatus(attempt.result.code);
-	auto result = WriteResult(status, expectedGeneration, false, DiagnosticForApply(attempt.result.code, status));
+	const auto status = ApplyStatus(applied.Code());
+	auto result = WriteResult(status, expectedGeneration, false, DiagnosticForApply(applied.Code(), status));
 	RememberCompleted(operationId, fingerprint, result);
 	return result;
 }

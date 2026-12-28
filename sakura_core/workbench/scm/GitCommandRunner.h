@@ -15,6 +15,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -53,27 +54,55 @@ enum class EGitRequestPolicy : std::uint8_t {
 
 struct GitExecutionRequest final {
 	//! Working directory. Also passed as `-C <dir>` so git resolves the right repository.
-	std::wstring workingDirectory;
+	const std::wstring workingDirectory{};
 	//! Arguments after the program name. Quoting is applied by the runner.
-	std::vector<std::wstring> arguments;
+	const std::vector<std::wstring> arguments;
 	//! The runner enforces this policy while composing Git's effective arguments.
 	//! Callers must not reproduce the safety override in individual argument lists.
-	EGitRequestPolicy policy{ EGitRequestPolicy::Ordinary };
+	const EGitRequestPolicy policy{ EGitRequestPolicy::Ordinary };
 	//! Bytes written to the child's standard input, which is then closed.
-	std::string standardInput;
-	std::uint32_t timeoutMilliseconds{ 15000 };
-	std::size_t maximumOutputBytes{ 4u * 1024u * 1024u };
+	const std::string standardInput;
+	const std::uint32_t timeoutMilliseconds{ 15000 };
+	const std::size_t maximumOutputBytes{ 4u * 1024u * 1024u };
 };
 
-struct GitExecutionResult final {
-	EGitExecutionStatus status{ EGitExecutionStatus::InvalidRequest };
-	//! Meaningful only when the process actually exited.
-	int exitCode{ -1 };
-	std::vector<std::uint8_t> standardOutput;
-	//! UTF-8, bounded. git writes its human-readable failure reason here.
-	std::string standardError;
+//! A process result is published with its final status and both captured
+//! streams. Reading a binary log must not truncate it at an embedded NUL.
+class GitExecutionResult final {
+public:
+	GitExecutionResult() = default;
+	explicit GitExecutionResult(EGitExecutionStatus status) noexcept : GitExecutionResult(status, -1) {}
+	GitExecutionResult(EGitExecutionStatus status, int exitCode,
+		std::vector<std::uint8_t> standardOutput = {}, std::string standardError = {}) noexcept
+		: m_status(status), m_exitCode(exitCode), m_standardOutput(std::move(standardOutput)),
+		  m_standardError(std::move(standardError)) {}
 
-	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitExecutionStatus::Succeeded; }
+	[[nodiscard]] EGitExecutionStatus Status() const noexcept { return m_status; }
+	//! Meaningful only when the process actually exited.
+	[[nodiscard]] int ExitCode() const noexcept { return m_exitCode; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == EGitExecutionStatus::Succeeded; }
+	//! Command adapters may report a process completion separately from its
+	//! exit code. A command requiring zero must check both before continuing.
+	[[nodiscard]] bool ExitedWithZero() const noexcept { return Succeeded() && m_exitCode == 0; }
+
+	[[nodiscard]] const auto& StandardOutput() const noexcept { return m_standardOutput; }
+	//! UTF-8, bounded. git writes its human-readable failure reason here.
+	[[nodiscard]] const std::string& StandardError() const noexcept { return m_standardError; }
+	//! A borrowed view for text parsers, valid until the result releases stdout.
+	[[nodiscard]] std::string_view OutputBytes() const & noexcept
+	{
+		if (m_standardOutput.empty()) return {};
+		return { reinterpret_cast<const char*>(m_standardOutput.data()), m_standardOutput.size() };
+	}
+
+	[[nodiscard]] std::vector<std::uint8_t> TakeStandardOutput() noexcept { return std::move(m_standardOutput); }
+	[[nodiscard]] std::string TakeStandardError() noexcept { return std::move(m_standardError); }
+
+private:
+	EGitExecutionStatus m_status = EGitExecutionStatus::InvalidRequest;
+	int m_exitCode = -1;
+	std::vector<std::uint8_t> m_standardOutput;
+	std::string m_standardError;
 };
 
 //! Upper bounds that keep an untrusted or runaway request from becoming unbounded work.
@@ -93,9 +122,6 @@ inline constexpr std::size_t kMaximumGitStandardErrorBytes = 64u * 1024u;
 //! through this, so it must never let a value split into two arguments.
 //!
 [[nodiscard]] std::wstring QuoteGitArgument(std::wstring_view value);
-
-//! Build the full command line, including the quoted executable as argv[0].
-[[nodiscard]] std::wstring BuildGitCommandLine(std::wstring_view executable, const std::vector<std::wstring>& arguments);
 
 //!
 //! @brief Prepend `-C <workingDirectory>` to the caller's arguments.

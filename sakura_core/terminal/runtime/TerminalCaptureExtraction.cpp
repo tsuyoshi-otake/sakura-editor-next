@@ -18,7 +18,7 @@ namespace {
 constexpr char16_t kReplacementCharacter = u'\ufffd';
 
 struct NormalizedText final {
-	std::u16string value;
+	std::u16string value{};
 	std::size_t utf8Bytes{};
 };
 
@@ -77,7 +77,7 @@ NormalizedText ExtractRow( const TerminalRow& row, bool preserveTrailingSpaces )
 	NormalizedText result;
 	// Under joinWrappedLines a wrapped row contributes up to its last
 	// written cell (R5): the unwritten gap it leaves does not join.
-	const auto end = preserveTrailingSpaces && row.wrapped
+	const auto end = preserveTrailingSpaces && row.Wrapped()
 		? TerminalRowWrittenEnd(row) : row.Columns();
 	result.value.reserve(end);
 	for( std::size_t column = 0; column < end; ++column ) {
@@ -117,42 +117,55 @@ const TerminalRow* ResolveRow( const TerminalModel& model, std::int64_t coordina
 	return index >= 0 ? &model.Scrollback()[static_cast<std::size_t>(index)] : nullptr;
 }
 
-void MarkTruncated(
-	TerminalCaptureExtractionResult& result,
-	TerminalCaptureTruncationReason reason ) noexcept
-{
-	result.truncated = true;
-	result.truncationReason = reason;
-}
-
 } // namespace
+
+void TerminalCaptureExtractionResult::AppendRow(std::int64_t coordinate, bool wrapped,
+	bool joinsPrevious, std::u16string text, std::size_t serializedBytes)
+{
+	const auto units = text.size();
+	if (joinsPrevious) {
+		auto& previous = m_lines.back();
+		previous.m_text.append(text);
+		previous.m_lastRow = coordinate;
+		previous.m_wrapped = wrapped;
+	} else {
+		m_lines.emplace_back(coordinate, wrapped, std::move(text));
+	}
+	++m_physicalRowsVisited;
+	m_codeUnits += units;
+	m_utf8Bytes += serializedBytes;
+}
 
 TerminalCaptureExtractionResult ExtractTerminalCapture(
 	const TerminalModel& model,
 	const TerminalCaptureExtractionRequest& request )
 {
-	TerminalCaptureExtractionResult result;
-	result.alternateScreen = model.IsAlternateScreen();
+	const bool alternateScreen = model.IsAlternateScreen();
+	const auto invalid = [alternateScreen] {
+		TerminalCaptureExtractionResult result;
+		result.m_alternateScreen = alternateScreen;
+		return result;
+	};
 	if( request.limits.maximumPhysicalRows == 0 || request.limits.maximumCodeUnits == 0
 		|| request.limits.maximumUtf8Bytes == 0 || request.limits.uiBudget <= std::chrono::milliseconds::zero() ) {
-		return result;
+		return invalid();
 	}
 
-	const auto historySize = result.alternateScreen ? 0 : SaturatingSizeToInt64(model.ScrollbackSize());
+	const auto historySize = alternateScreen ? 0 : SaturatingSizeToInt64(model.ScrollbackSize());
 	const auto firstRetained = -historySize;
 	const auto lastScreen = SaturatingSizeToInt64(model.RowCount()) - 1;
-	if( lastScreen < 0 ) return result;
+	if( lastScreen < 0 ) return invalid();
 	std::int64_t start = request.startLine.value_or(0);
 	std::int64_t end = request.endLine.value_or(lastScreen);
 	start = std::clamp(start, firstRetained, lastScreen);
 	end = std::clamp(end, firstRetained, lastScreen);
-	if( start > end ) return result;
+	if( start > end ) return invalid();
 	std::vector<TerminalRowRange> ranges;
 	if( request.selectedRanges ) {
-		if( request.selectedRanges->size() > request.limits.maximumPhysicalRows ) return result;
+		if( request.selectedRanges->size() > request.limits.maximumPhysicalRows ) return invalid();
 		ranges.reserve(request.selectedRanges->size());
 		for( const auto& selected : *request.selectedRanges ) {
-			if( selected.first > selected.last ) return result;
+			if( selected.first > selected.last ) return invalid();
 			const auto first = (std::max)({ selected.first, firstRetained, start });
 			const auto last = (std::min)({ selected.last, lastScreen, end });
 			if( first <= last ) ranges.push_back({ first, last });
@@ -175,60 +188,57 @@ TerminalCaptureExtractionResult ExtractTerminalCapture(
 		ranges.push_back({ start, end });
 	}
 
+	return TerminalCaptureExtractionResult(model, request, ranges, alternateScreen);
+}
+
+TerminalCaptureExtractionResult::TerminalCaptureExtractionResult(const TerminalModel& model,
+	const TerminalCaptureExtractionRequest& request, const std::vector<TerminalRowRange>& ranges,
+	bool alternateScreen)
+	: m_alternateScreen(alternateScreen)
+{
 	const auto started = std::chrono::steady_clock::now();
-	result.code = TerminalCaptureResultCode::Succeeded;
+	m_code = TerminalCaptureResultCode::Succeeded;
 	for( const auto& range : ranges ) {
-	for( auto coordinate = range.first; coordinate <= range.last; ++coordinate ) {
-		if( result.physicalRowsVisited >= request.limits.maximumPhysicalRows ) {
-			MarkTruncated(result, TerminalCaptureTruncationReason::Rows);
-			break;
-		}
-		if( result.physicalRowsVisited % 32 == 0 ) {
-			const auto now = std::chrono::steady_clock::now();
-			if( request.deadline != std::chrono::steady_clock::time_point{} && now >= request.deadline ) {
-				MarkTruncated(result, TerminalCaptureTruncationReason::Deadline);
+		for( auto coordinate = range.first; coordinate <= range.last; ++coordinate ) {
+			if( m_physicalRowsVisited >= request.limits.maximumPhysicalRows ) {
+				m_reason = TerminalCaptureTruncationReason::Rows;
 				break;
 			}
-			if( now - started >= request.limits.uiBudget ) {
-				MarkTruncated(result, TerminalCaptureTruncationReason::UiBudget);
+			if( m_physicalRowsVisited % 32 == 0 ) {
+				const auto now = std::chrono::steady_clock::now();
+				if( request.deadline != std::chrono::steady_clock::time_point{} && now >= request.deadline ) {
+					m_reason = TerminalCaptureTruncationReason::Deadline;
+					break;
+				}
+				if( now - started >= request.limits.uiBudget ) {
+					m_reason = TerminalCaptureTruncationReason::UiBudget;
+					break;
+				}
+			}
+
+			const auto* row = ResolveRow(model, coordinate);
+			if( row == nullptr ) {
+				m_code = TerminalCaptureResultCode::InvalidRequest;
+				m_lines.clear();
+				return;
+			}
+			auto text = ExtractRow(*row, request.joinWrappedLines);
+			if( text.value.size() > request.limits.maximumCodeUnits - m_codeUnits ) {
+				m_reason = TerminalCaptureTruncationReason::CodeUnits;
 				break;
 			}
-		}
+			const bool joinsPrevious = request.joinWrappedLines && !m_lines.empty()
+				&& m_lines.back().Wrapped() && m_lines.back().LastRow() + 1 == coordinate;
+			const auto serializedBytes = text.utf8Bytes + (joinsPrevious ? 0u : 1u);
+			if( serializedBytes > request.limits.maximumUtf8Bytes - m_utf8Bytes ) {
+				m_reason = TerminalCaptureTruncationReason::Utf8Bytes;
+				break;
+			}
 
-		const auto* row = ResolveRow(model, coordinate);
-		if( row == nullptr ) {
-			result.code = TerminalCaptureResultCode::InvalidRequest;
-			result.lines.clear();
-			return result;
+			AppendRow(coordinate, row->Wrapped(), joinsPrevious, std::move(text.value), serializedBytes);
+			if( coordinate == std::numeric_limits<std::int64_t>::max() ) break;
 		}
-		auto text = ExtractRow(*row, request.joinWrappedLines);
-		if( text.value.size() > request.limits.maximumCodeUnits - result.codeUnits ) {
-			MarkTruncated(result, TerminalCaptureTruncationReason::CodeUnits);
-			break;
-		}
-		const bool joinsPrevious = request.joinWrappedLines && !result.lines.empty()
-			&& result.lines.back().wrapped && result.lines.back().lastRow + 1 == coordinate;
-		const auto serializedBytes = text.utf8Bytes + (joinsPrevious ? 0u : 1u);
-		if( serializedBytes > request.limits.maximumUtf8Bytes - result.utf8Bytes ) {
-			MarkTruncated(result, TerminalCaptureTruncationReason::Utf8Bytes);
-			break;
-		}
-
-		++result.physicalRowsVisited;
-		result.codeUnits += text.value.size();
-		result.utf8Bytes += serializedBytes;
-		if( joinsPrevious ) {
-			result.lines.back().text.append(text.value);
-			result.lines.back().lastRow = coordinate;
-			result.lines.back().wrapped = row->wrapped;
-			result.lines.back().joined = true;
-		} else {
-			result.lines.push_back({ coordinate, coordinate, row->wrapped, false, std::move(text.value) });
-		}
-		if( coordinate == std::numeric_limits<std::int64_t>::max() ) break;
 	}
-	}
-	return result;
 }
 
 } // namespace terminal

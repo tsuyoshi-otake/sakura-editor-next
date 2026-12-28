@@ -13,8 +13,8 @@ void DispPos::ForwardLayoutLineRef(int nOffsetLine)
 {
 	m_nLineRef += CLayoutInt(nOffsetLine);
 	//キャッシュ更新
-	int n = nOffsetLine;
 	if(m_pcLayoutRef){
+		int n = nOffsetLine;
 		while(n>0 && m_pcLayoutRef){
 			m_pcLayoutRef = m_pcLayoutRef->GetNextLayout();
 			n--;

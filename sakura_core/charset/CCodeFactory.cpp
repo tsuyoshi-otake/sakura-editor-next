@@ -22,26 +22,26 @@
 #include "CLatin1.h"
 
 //! eCodeTypeに適合する CCodeBaseインスタンス を生成
-CCodeBase* CCodeFactory::CreateCodeBase(
+std::unique_ptr<CCodeBase> CCodeFactory::CreateCodeBase(
 	ECodeType	eCodeType,		//!< 文字コード
 	int			nFlag			//!< bit 0: MIME Encodeされたヘッダーをdecodeするかどうか
 )
 {
   	switch( eCodeType ){
-	case CODE_SJIS:			return new CShiftJis();
-	case CODE_EUC:			return new CEuc();
-	case CODE_JIS:			return new CJis((nFlag&1)==1);
-	case CODE_UNICODE:		return new CUnicode();
-	case CODE_UTF8:			return new CUtf8();
-	case CODE_UTF7:			return new CUtf7();
-	case CODE_UNICODEBE:	return new CUnicodeBe();
-	case CODE_CESU8:		return new CCesu8();
-	case CODE_LATIN1:		return new CLatin1();	// 2010/3/20 Uchi
-	case CODE_CPACP:		return new CCodePage(eCodeType);
-	case CODE_CPOEM:		return new CCodePage(eCodeType);
+	case CODE_SJIS:			return std::make_unique<CShiftJis>();
+	case CODE_EUC:			return std::make_unique<CEuc>();
+	case CODE_JIS:			return std::make_unique<CJis>((nFlag&1)==1);
+	case CODE_UNICODE:		return std::make_unique<CUnicode>();
+	case CODE_UTF8:			return std::make_unique<CUtf8>();
+	case CODE_UTF7:			return std::make_unique<CUtf7>();
+	case CODE_UNICODEBE:	return std::make_unique<CUnicodeBe>();
+	case CODE_CESU8:		return std::make_unique<CCesu8>();
+	case CODE_LATIN1:		return std::make_unique<CLatin1>();	// 2010/3/20 Uchi
+	case CODE_CPACP:		return std::make_unique<CCodePage>(eCodeType);
+	case CODE_CPOEM:		return std::make_unique<CCodePage>(eCodeType);
 	default:
 		if( IsValidCodePageEx(eCodeType) ){
-			return new CCodePage(eCodeType);
+			return std::make_unique<CCodePage>(eCodeType);
 		}
 		assert_warning(0);
 	}
@@ -85,7 +85,10 @@ SConvertToCodeResult CCodeFactory::ConvertToCode(ECodeType eCodeType, std::wstri
 	const auto result = CreateCodeBase(eCodeType)->UnicodeToCode(cSrc, &cDest);
 
 	// 書き込まれたデータを回収する
-	std::string loaded{ LPCSTR(cDest.GetRawPtr()), size_t(cDest.GetRawLength()) };
+	std::string loaded;
+	if (cDest.GetRawLength() > 0) {
+		loaded.assign(reinterpret_cast<const char*>(cDest.GetRawPtr()), cDest.GetRawLength());
+	}
 
 	return SConvertToCodeResult{ result, wide, std::size(wide), std::move(loaded) };
 }

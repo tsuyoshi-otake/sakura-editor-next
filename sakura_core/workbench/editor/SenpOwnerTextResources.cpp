@@ -82,15 +82,9 @@ const CSenpOwnerTextResources::Owner* CSenpOwnerTextResources::Find(
 */
 senp::TextResourceScope CSenpOwnerTextResources::Project(const Owner& owner) const
 {
-	senp::TextResourceScope scope;
-	scope.profileId = m_profileId;
-	scope.extensionId = owner.Document().extensionId;
-	scope.packageDigest = owner.PackageDigest();
-	scope.ownerGeneration = owner.Document().ownerGeneration;
-	scope.workspaceRevision = owner.Document().workspaceRevision;
-	scope.accountGeneration = owner.Document().accountGeneration;
-	scope.revision = owner.Document().ownerGeneration;
-	return scope;
+	const auto& document = owner.Document();
+	return { m_profileId, document.ExtensionId(), owner.PackageDigest(), {}, document.OwnerGeneration(),
+		document.WorkspaceRevision(), document.AccountGeneration(), document.OwnerGeneration() };
 }
 
 bool CSenpOwnerTextResources::Admit(const senp::ContributionOwnerIdentity& owner)
@@ -98,16 +92,12 @@ try {
 	if (!Usable()) return false;
 	std::string extensionId;
 	std::string packageDigest;
-	if (!ExtensionId(owner.extensionId, extensionId)
-		|| !PackageDigest(owner.packageDigest, packageDigest)) return false;
+	if (!ExtensionId(owner.ExtensionId(), extensionId)
+		|| !PackageDigest(owner.PackageDigest(), packageDigest)) return false;
 	// The store refuses a scope outside these bounds, so an owner outside them
 	// could never own a resource in the first place.
-	if (owner.generation <= 0 || owner.workspaceRevision < 0 || owner.accountGeneration < 0) return false;
-	SenpReadonlyScope document;
-	document.extensionId = std::move(extensionId);
-	document.ownerGeneration = owner.generation;
-	document.workspaceRevision = owner.workspaceRevision;
-	document.accountGeneration = owner.accountGeneration;
+	if (owner.Generation() <= 0 || owner.WorkspaceRevision() < 0 || owner.AccountGeneration() < 0) return false;
+	SenpReadonlyScope document{ std::move(extensionId), owner.Generation(), owner.WorkspaceRevision(), owner.AccountGeneration() };
 	if (const auto* existing = Find(document)) {
 		return existing->PackageDigest() == packageDigest;
 	}
@@ -120,11 +110,9 @@ try {
 
 void CSenpOwnerTextResources::Retire(const senp::ContributionOwnerIdentity& owner) noexcept
 try {
-	SenpReadonlyScope document;
-	if (!ExtensionId(owner.extensionId, document.extensionId)) return;
-	document.ownerGeneration = owner.generation;
-	document.workspaceRevision = owner.workspaceRevision;
-	document.accountGeneration = owner.accountGeneration;
+	std::string extensionId;
+	if (!ExtensionId(owner.ExtensionId(), extensionId)) return;
+	const SenpReadonlyScope document{ std::move(extensionId), owner.Generation(), owner.WorkspaceRevision(), owner.AccountGeneration() };
 	const auto removed = std::remove_if(m_owners.begin(), m_owners.end(),
 		[&document](const Owner& value) noexcept { return value.Document() == document; });
 	m_owners.erase(removed, m_owners.end());

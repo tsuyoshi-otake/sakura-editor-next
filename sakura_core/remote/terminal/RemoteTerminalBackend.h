@@ -26,7 +26,7 @@ enum class RemoteTerminalPhase { Starting, Running, Closing, Exited, Failed };
 //! use 128+signal, but signal preserves the distinction from an ordinary exit.
 //! Local transport cleanup cannot by itself confirm remote shell termination.
 struct RemoteTerminalStatus {
-	RemoteTransfer transfer;
+	RemoteTransfer transfer{};
 	std::atomic<RemoteTerminalPhase> phase{ RemoteTerminalPhase::Starting };
 	std::atomic_uint signal{ 0 };
 	//! Win32 diagnostic on worker failure. Command arguments, environment and

@@ -10,16 +10,15 @@
 #include "types/CType.h"
 
 /* MS-DOSバッチファイル */
-void CType_Dos::InitTypeConfigImp(STypeConfig* pType)
+void CType_Dos::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"MS-DOSバッチファイル" );
-	wcscpy( pType->m_szTypeExts, L"bat" );
+	defaults.Identify(L"MS-DOSバッチファイル", L"bat");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"REM ", -1 );	/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_TEXT;		/* アウトライン解析方法 */
-	pType->m_nKeyWordSetIdx[0] = 7;					/* キーワードセット */
+	defaults.LineComment( 0, L"REM ", -1 );	/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_TEXT);		/* アウトライン解析方法 */
+	defaults.KeywordSet(0, 7);					/* キーワードセット */
 }
 
 const wchar_t* g_ppszKeywordsBAT[] = {

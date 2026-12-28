@@ -12,7 +12,6 @@
 //2007.10.23 kobake 作成
 
 #include "util/design_template.h"
-#include "uiparts/CSoundSet.h"
 #include "uiparts/CImageListMgr.h"
 #include "types/CType.h"
 #include "workbench/editor/SenpOwnerToolReadsFactory.h"
@@ -39,7 +38,7 @@ namespace workbench::editor::persistence {
 	class IWorkingCopyPersistenceStore;
 	struct EditorWorkingCopyLifecycleResult;
 	struct EditorWorkingCopyRestorePolicy;
-	struct WorkingCopyPersistenceScope;
+	class WorkingCopyPersistenceScope;
 }
 
 namespace workbench {
@@ -109,15 +108,9 @@ public:
 	[[nodiscard]] CPropertyManager* AdoptPropertyManagerForTesting(std::unique_ptr<CPropertyManager> propertyManager) noexcept;
 	[[nodiscard]] CGrepAgent* AdoptGrepAgentForTesting(std::unique_ptr<CGrepAgent> grepAgent) noexcept;
 	CImageListMgr&	GetIcons(){ return m_cIcons; }
-	[[nodiscard]] workbench::editor::EditorCoreService* GetEditorCoreService() noexcept;
-	[[nodiscard]] const workbench::editor::EditorCoreService* GetEditorCoreService() const noexcept;
 
 	bool OpenPropertySheet( int nPageNum );
 	bool OpenPropertySheetTypes( int nPageNum, CTypeConfig nSettingType );
-
-	// The legacy presentation member remains public only while its value-type
-	// API is used directly. Process-owned resources stay private below.
-	CSoundSet			m_cSoundSet;					//!< サウンド管理
 
 private:
 	HINSTANCE			m_hInst = nullptr;

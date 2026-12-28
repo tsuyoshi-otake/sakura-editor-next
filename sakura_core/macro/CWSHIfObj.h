@@ -26,9 +26,9 @@ class CEditView;
 
 /* CWSHIfObj - プラグインやマクロに公開するオブジェクト
  * 使用上の注意:
- *   1. 生成はnewで。
- *      参照カウンタを持つので、自動変数で生成するとスコープ抜けて解放されるときにヒープエラーが出ます。
- *   2. 生成したらAddRef()、不要になったらRelease()を呼ぶこと。
+ *   1. ヒープ所有のオブジェクトは to_com_pointer(std::make_unique<T>(...)) で作る。
+ *      最後の Release で TComImpl が所有するインスタンスを破棄する。
+ *   2. AddInterfaceObject は独自に参照を取得する。List に格納する間は呼び出し元で参照を維持する。
  *   3. 新しいIfObjを作る時はCWSHIfObjを継承し、以下の4つをオーバーライドすること。
  *      GetMacroCommandInfo, GetMacroFuncInfo, HandleCommand, HandleFunction
  */
@@ -38,20 +38,19 @@ class CWSHIfObj
 public:
 	// 型定義
 	using List = std::list<CWSHIfObj*>;
-	using ListIter = List::const_iterator;
 
 	// コンストラクタは流用する
 	using CIfObj::CIfObj;
 
-	virtual void ReadyMethods( CEditView* pView, int flags );
+	void ReadyMethods(int flags);
 
 protected:
 	// 操作
 	//	2007.07.20 genta : flags追加
 	//  2009.09.05 syat CWSHManagerから移動
-	void ReadyCommands(MacroFuncInfo *Info, int flags);
+	void ReadyCommands(MacroFuncInfoArray info, int flags);
 
-	HRESULT MacroCommand(int ID, DISPPARAMS *Arguments, VARIANT* Result, void *Data);
+	HRESULT MacroCommand(int ID, DISPPARAMS *Arguments, VARIANT* Result, CEditView& view);
 
 	// 非実装提供
 	virtual MacroFuncInfoArray GetMacroCommandInfo() const = 0;	//コマンド情報を取得する
@@ -69,7 +68,6 @@ protected:
 		return false;
 	}
 
-	CEditView* m_pView = nullptr;
 };
 
 #endif /* SAKURA_CWSHIFOBJ_7C4DEA59_C6E2_4814_9209_8818D90096DE_H_ */

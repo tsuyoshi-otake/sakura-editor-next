@@ -5,10 +5,12 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
+#include "util/WindowTimer.h"
 
 #include "RemoteFileFixture.h"
 #include "RemoteLiveFixture.h"
-#include "remote/window/RemoteSaveAsDialog.h"
+#include "remote/presentation/RemoteSaveAsDialog.h"
 
 #include <gtest/gtest.h>
 
@@ -28,12 +30,12 @@ constexpr int kNext = 105;
 constexpr int kEntries = 106;
 constexpr int kName = 108;
 
-std::string LastPage(std::string entries = {})
+std::string LastPage(const std::string& entries = {})
 {
 	return R"({"entries":[)" + entries + R"(],"nextCursor":null,"unsupportedNames":0})";
 }
 
-std::wstring Text(HWND window)
+std::wstring Text(cxx::WindowMessage::Handle window)
 {
 	std::wstring value(static_cast<std::size_t>(::GetWindowTextLengthW(window)) + 1, L'\0');
 	value.resize(::GetWindowTextW(window, value.data(), static_cast<int>(value.size())));
@@ -42,16 +44,16 @@ std::wstring Text(HWND window)
 
 // Only dialogs owned by this test's private window on this thread. No
 // global key events, clipboard or application-wide modal hooks.
-HWND OwnedDialog(HWND owner)
+cxx::WindowMessage::Handle OwnedDialog(cxx::WindowMessage::Handle owner)
 {
-	struct Search { HWND owner, found; } search{ owner, nullptr };
-	::EnumThreadWindows(::GetCurrentThreadId(), [](HWND candidate, LPARAM parameter) -> BOOL {
+	struct Search { cxx::WindowMessage::Handle owner, found; } search{ owner, nullptr };
+	::EnumThreadWindows(::GetCurrentThreadId(), [](cxx::WindowMessage::Handle candidate, cxx::WindowMessage::Long parameter) -> BOOL {
 		auto& state = *reinterpret_cast<Search*>(parameter);
 		if (::GetWindow(candidate, GW_OWNER) != state.owner || !::IsWindowVisible(candidate)) return TRUE;
 		if (!::GetDlgItem(candidate, IDOK) && !::GetDlgItem(candidate, IDYES)) return TRUE;
 		state.found = candidate;
 		return FALSE;
-	}, reinterpret_cast<LPARAM>(&search));
+	}, cxx::WindowMessage::ToLong(&search));
 	return search.found;
 }
 
@@ -72,7 +74,7 @@ protected:
 		RemoteFileFixture::TearDown();
 	}
 
-	static void CALLBACK Tick(HWND window, UINT, UINT_PTR, DWORD)
+	static void CALLBACK Tick(cxx::WindowMessage::Handle window, UINT, UINT_PTR, DWORD)
 	{
 		auto* self = reinterpret_cast<RemoteSaveAsDialogTest*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 		if (self) self->Drive();
@@ -109,14 +111,15 @@ protected:
 		std::optional<Target> (RemoteFileDialog::*pick)(std::wstring_view) const)
 	{
 		deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-		if (!::SetTimer(owner, 1, 20, Tick)) {
+		sakura::win32::WindowTimer poll;
+		if (!poll.Arm(owner, 1, 20, Tick)) {
 			ADD_FAILURE() << "owner timer";
 			return std::nullopt;
 		}
 		dispatch = &connection;
 		const RemoteFileDialog dialog{ owner, connection, storage };
 		auto target = (dialog.*pick)(current);
-		::KillTimer(owner, 1);
+		poll.Stop();
 		dispatch = &session;
 		EXPECT_FALSE(timedOut);
 		EXPECT_TRUE(::IsWindowEnabled(owner));
@@ -128,7 +131,7 @@ protected:
 		return RunPicker(session, files, current, &RemoteFileDialog::SaveAs);
 	}
 
-	static void Type(HWND dialog, const wchar_t* value)
+	static void Type(cxx::WindowMessage::Handle dialog, const wchar_t* value)
 	{
 		const auto edit = ::GetDlgItem(dialog, kName);
 		::SetFocus(edit);
@@ -136,17 +139,17 @@ protected:
 		::PostMessageW(dialog, WM_COMMAND, IDOK, 0);
 	}
 
-	static void Select(HWND dialog, WPARAM index, WORD action)
+	static void Select(cxx::WindowMessage::Handle dialog, cxx::WindowMessage::Word index, WORD action)
 	{
 		const auto list = ::GetDlgItem(dialog, kEntries);
 		ASSERT_NE(LB_ERR, ::SendMessageW(list, LB_SETCURSEL, index, 0));
-		::SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(kEntries, action), reinterpret_cast<LPARAM>(list));
+		::SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(kEntries, action), cxx::WindowMessage::ToLong(list));
 	}
 
 	RemoteSession* dispatch = &session;
-	HWND owner{};
+	cxx::WindowMessage::Handle owner{};
 	std::chrono::steady_clock::time_point deadline;
-	std::function<void(HWND)> step;
+	std::function<void(cxx::WindowMessage::Handle)> step;
 	std::function<int()> confirm;
 	int confirmations{};
 	bool cancelBeforePoll{};

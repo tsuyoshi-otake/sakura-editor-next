@@ -8,6 +8,7 @@
 #include "RemoteFileFixture.h"
 #include "window/EditorTestSuite.hpp"
 #include "remote/development/RemoteReplace.h"
+#include "remote/development/RemoteNativeSearch.h"
 #include "workbench/search/WorkspaceSearchEngine.h"
 
 #include <stdexcept>
@@ -17,6 +18,26 @@ namespace {
 using namespace remote;
 using namespace remote::test;
 using workbench::search::SearchQuery;
+
+// Malformed providers can disagree with the version-pinned snapshot. Build
+// such a reply without mutating individual fields of an accepted search.
+void AlterFirstResult(RemoteSearchResults& reply, std::optional<std::wstring> path,
+	std::optional<std::wstring> preview, std::optional<std::int64_t> line)
+{
+	const auto& files = reply.results.Files();
+	ASSERT_FALSE(files.empty());
+	const auto& first = files.front();
+	auto hits = first.Matches();
+	ASSERT_FALSE(hits.empty());
+	const auto& original = first.Matches().front();
+	hits.front() = { line.value_or(original.Line()), original.Column(), original.Length(),
+		preview.value_or(original.Preview()), original.PreviewOffset(), original.PreviewLength() };
+	workbench::search::SearchResults changed;
+	changed.AddFile({ path.value_or(first.FullPath()), first.FolderLabel(), first.FileName(), std::move(hits) });
+	for (std::size_t i = 1; i < files.size(); ++i) changed.AddFile(files[i]);
+	changed.Finish(reply.results.Completion(), reply.results.FailureText());
+	reply.results = std::move(changed);
+}
 
 class RemoteReplaceTest : public RemoteFileFixture {
 protected:
@@ -28,7 +49,7 @@ protected:
 	bool Search(bool pair = false, bool multipleFiles = false)
 	{
 		if (!Connect()) return false;
-		const auto hit = [](std::string fields) {
+		const auto hit = [](const std::string& fields) {
 			return R"({"path":"src/Hello.txt","length":6,"version":")" + kVersion + R"(",)" + fields + "}";
 		};
 		auto rows = pair ?
@@ -43,11 +64,11 @@ protected:
 			}
 		}
 		script->Expect("search", R"({"matches":[)" + rows + R"(],"truncated":false,"skipped":1})");
-		query.text = L"needle";
+		query.SetText(L"needle");
 		Capture<RemoteSearchResults> found;
 		if (!development.Search(query, found) || !Complete(found) || !found.Get().Succeeded()) return false;
 		source = found.Get();
-		query.replaceText = L"next";
+		query.SetReplaceText(L"next");
 		return true;
 	}
 
@@ -72,7 +93,7 @@ protected:
 TEST_F(RemoteReplaceTest, FilePreservesBomMixedEndingsAstralColumnsAndExactMatchedCase)
 {
 	ASSERT_TRUE(Search(true));
-	query.replaceText = L"\u8336";
+	query.SetReplaceText(L"\u8336");
 	// UTF-8 BOM, supplementary-plane character, " Needle\r\nx\rneedle\n".
 	script->Expect("read", Content("77u/8J+YgCBOZWVkbGUNCngNbmVlZGxlCg==", 25), kVersion);
 	ExpectWrite("77u/8J+YgCDojLYNCngN6Iy2Cg==", 19);
@@ -101,8 +122,8 @@ TEST_F(RemoteReplaceTest, PreserveCaseMatchesPreviewForMixedAndPairedWords)
 	EXPECT_EQ(L"New-Value_x", ApplyPreserveCase(L"new-Value_x", L"Foo-BAR_Y"));
 	EXPECT_EQ(L"", ApplyPreserveCase(L"", L"A"));
 	ASSERT_TRUE(Search(true));
-	query.preserveCase = true;
-	query.replaceText = L"nExt";
+	query.SetPreserveCase(true);
+	query.SetReplaceText(L"nExt");
 	script->Expect("read", Content("77u/8J+YgCBOZWVkbGUNCngNbmVlZGxlCg==", 25), kVersion);
 	ExpectWrite("77u/8J+YgCBORXh0DQp4DW5leHQK", 21);
 	Capture<RemoteReplaceResult> result;
@@ -177,8 +198,8 @@ TEST_F(RemoteReplaceTest, BatchStopsAtConflictOrUnknownAndKeepsTheConfirmedPrefi
 TEST_F(RemoteReplaceTest, CancelDuringBatchProgressNeverUploadsNoOpOrLaterFiles)
 {
 	ASSERT_TRUE(Search(false, true));
-	query.replaceText = L"NeEdLe";
-	query.preserveCase = true;
+	query.SetReplaceText(L"NeEdLe");
+	query.SetPreserveCase(true);
 	script->Expect("read", Content("bmVlZGxl", 6), kVersion);
 	script->Expect("read", Content("bmVlZGxl", 6), kVersion);
 	script->Expect("stat", Entry("last"));
@@ -204,7 +225,7 @@ TEST_F(RemoteReplaceTest, CancelDuringBatchProgressNeverUploadsNoOpOrLaterFiles)
 TEST_F(RemoteReplaceTest, BatchCancelDuringCommitWaitsForReceiptAndStopsBeforeNextRead)
 {
 	ASSERT_TRUE(Search(false, true));
-	query.replaceText.clear();
+	query.SetReplaceText({});
 	script->Expect("read", Content("bmVlZGxl", 6), kVersion);
 	script->Expect("stat", Entry("first"));
 	script->Expect("writeBegin", kUpload, kVersion);
@@ -233,7 +254,7 @@ TEST_F(RemoteReplaceTest, BatchCancelDuringCommitWaitsForReceiptAndStopsBeforeNe
 TEST_F(RemoteReplaceTest, PreservesUtf16ByteOrderBomAndAstralCharacters)
 {
 	ASSERT_TRUE(Search(true));
-	query.replaceText = L"\u8336\U0001f30f";
+	query.SetReplaceText(L"\u8336\U0001f30f");
 	{
 		script->Expect("read", Content("//492ADeIABOAGUAZQBkAGwAZQANAAoAeAANAG4AZQBlAGQAbABlAAoA", 42), kVersion);
 		ExpectWrite("//492ADeIAA2gzzYD98NAAoAeAANADaDPNgP3woA", 30);
@@ -292,6 +313,247 @@ protected:
 	}
 };
 
+class RemoteNativeSearchTest : public RemoteWordTest {
+protected:
+	RemoteNativeSearch native{ session, development, files };
+	RemoteReplace publish{ session, files, &native };
+
+	template<class Result>
+	bool Pump(const Capture<Result>& capture)
+	{
+		return Until([&] {
+			native.Poll();
+			return capture.calls->size() == 1;
+		});
+	}
+
+	void Collect(const std::string& bytes, int size)
+	{
+		ASSERT_TRUE(Connect());
+		script->Expect("search", R"({"files":[{"path":"src/Hello.txt","version":")" + kVersion +
+			R"(","size":)" + std::to_string(size) + R"(}],"truncated":false,"skipped":1})",
+			R"("mode":"nativeCandidates")");
+		script->Expect("read", Content(bytes, size), kVersion);
+		Capture<RemoteSearchResults> found;
+		ASSERT_NE(0u, native.Search(query.PatternOnly(), found));
+		ASSERT_TRUE(Pump(found));
+		source = found.Get();
+		ASSERT_TRUE(source.Succeeded()) << source.errorCode;
+		ASSERT_TRUE(source.NativePattern());
+		ASSERT_TRUE(source.NativePattern()->SamePattern(query));
+		EXPECT_EQ(1u, source.skipped);
+		ASSERT_EQ(1u, source.results.Files().size()) << source.results.FailureText();
+		ASSERT_TRUE(source.versions.front().Matches(session.Snapshot(), L"src/Hello.txt"));
+	}
+
+	void TearDown() override
+	{
+		publish.Shutdown();
+		native.Shutdown();
+		RemoteWordTest::TearDown();
+	}
+};
+
+TEST_F(RemoteNativeSearchTest, GrepWholeWordKeepsSecondLfLineAndOnlyRewritesTheSelectedHit)
+{
+	query.SetText(L"SE318Scope");
+	query.SetMatchCase(true);
+	query.SetWholeWord(true);
+	query.SetFileScope(L"src", { L"*.txt" }, {}, {}, true);
+	query.SetReplaceText(L"selected");
+	// Both lines start with the same word. A line-local offset cannot
+	// identify the second occurrence during replay.
+	ASSERT_NO_FATAL_FAILURE(Collect("U0UzMThTY29wZSBBClNFMzE4U2NvcGUgQgo=", 26));
+	const auto& hits = source.results.Files().front().Matches();
+	ASSERT_EQ(2u, hits.size());
+	EXPECT_EQ(1, hits[0].Line());
+	EXPECT_EQ(1, hits[0].Column());
+	EXPECT_EQ(2, hits[1].Line());
+	EXPECT_EQ(1, hits[1].Column());
+	EXPECT_EQ(L"SE318Scope B", hits[1].Preview());
+	script->Expect("read", Content("U0UzMThTY29wZSBBClNFMzE4U2NvcGUgQgo=", 26), kVersion);
+	ExpectWrite("U0UzMThTY29wZSBBCnNlbGVjdGVkIEIK", 24);
+	Capture<RemoteReplaceResult> saved;
+	ASSERT_NE(0u, publish.Replace(source, 0, 1, query, true, saved));
+	ASSERT_TRUE(Pump(saved));
+	ASSERT_TRUE(saved.Get().Succeeded()) << saved.Get().errorCode;
+	EXPECT_EQ(1u, saved.Get().replaced);
+}
+
+TEST_F(RemoteNativeSearchTest, WholeWordsTrackMixedNewlinesEmptyRowsAndOneDocumentBudget)
+{
+	using workbench::search::ESearchCompletion;
+	using workbench::search::SearchMatch;
+	using workbench::search::WorkspaceTextSearch;
+	query.SetText(L"SE318Scope");
+	query.SetMatchCase(true);
+	query.SetWholeWord(true);
+	query.SetReplaceText(L"x");
+	const std::wstring input = L"SE318Scope A\r\n\rSE318Scope_x\nse318scope\r\U0001F331 SE318Scope SE318Scope";
+	WorkspaceTextSearch pattern(query, true);
+	std::vector<SearchMatch> hits;
+	EXPECT_EQ(ESearchCompletion::LimitHit, pattern.Collect(input, 2, {}, hits));
+	ASSERT_EQ(2u, hits.size());
+	EXPECT_EQ(5, hits[1].Line());
+	EXPECT_EQ(4, hits[1].Column());
+	std::wstring edited;
+	std::size_t changes = 0;
+	EXPECT_EQ(WorkspaceTextSearch::Edit::Conflict, pattern.Rebuild(input, hits, {}, 2, 512, {}, edited, changes));
+	EXPECT_TRUE(edited.empty());
+	EXPECT_EQ(ESearchCompletion::Complete, pattern.Collect(input, 3, {}, hits));
+	ASSERT_EQ(3u, hits.size());
+	EXPECT_EQ(5, hits[2].Line());
+	EXPECT_EQ(15, hits[2].Column());
+	EXPECT_EQ(WorkspaceTextSearch::Edit::Ready, pattern.Rebuild(input, hits, {}, 3, 512, {}, edited, changes));
+	EXPECT_EQ(3u, changes);
+	EXPECT_EQ(L"x A\r\n\rSE318Scope_x\nse318scope\r\U0001F331 x x", edited);
+	EXPECT_EQ(ESearchCompletion::Cancelled, pattern.Collect(input, 3, [] { return true; }, hits));
+	EXPECT_TRUE(hits.empty());
+}
+
+TEST_F(RemoteNativeSearchTest, CapturesAcrossCrLfKeepSourceRangeAndUtf8Bom)
+{
+	query.SetText(L"A([0-9]+)\\r\\nB([0-9]+)");
+	query.SetUseRegex(true);
+	query.SetReplaceText(L"$2/$1");
+	ASSERT_NO_FATAL_FAILURE(Collect("77u/8J+YgCBBMTINCkIzNCEK", 18));
+	const auto& hits = source.results.Files().front().Matches();
+	ASSERT_EQ(1u, hits.size());
+	EXPECT_EQ(1, hits[0].Line());
+	EXPECT_EQ(4, hits[0].Column());
+	EXPECT_EQ(8, hits[0].Length());
+	EXPECT_EQ(3, hits[0].PreviewLength());
+	script->Expect("read", Content("77u/8J+YgCBBMTINCkIzNCEK", 18), kVersion);
+	ExpectWrite("77u/8J+YgCAzNC8xMiEK", 15);
+	Capture<RemoteReplaceResult> saved;
+	ASSERT_NE(0u, publish.Replace(source, {}, {}, query, true, saved));
+	ASSERT_TRUE(Pump(saved));
+	ASSERT_TRUE(saved.Get().Succeeded()) << saved.Get().errorCode;
+	ASSERT_EQ(1u, saved.Get().Completed().size());
+	EXPECT_EQ(1u, saved.Get().Completed().front().Checked());
+	EXPECT_EQ(1u, saved.Get().replaced);
+}
+
+TEST_F(RemoteNativeSearchTest, ZeroWidthAdvancesOneCharacterAndEditsOnlyTheSelectedPosition)
+{
+	query.SetText(L"(?=x)");
+	query.SetUseRegex(true);
+	query.SetReplaceText(L"!");
+	ASSERT_NO_FATAL_FAILURE(Collect("8J+YgHgNCnh4", 9));
+	const auto& hits = source.results.Files().front().Matches();
+	ASSERT_EQ(3u, hits.size());
+	EXPECT_EQ(0, hits[0].Length());
+	EXPECT_EQ(3, hits[0].Column());
+	EXPECT_EQ(2, hits[1].Line());
+	EXPECT_EQ(1, hits[1].Column());
+	EXPECT_EQ(2, hits[2].Column());
+	script->Expect("read", Content("8J+YgHgNCnh4", 9), kVersion);
+	ExpectWrite("8J+YgHgNCiF4eA==", 10);
+	Capture<RemoteReplaceResult> saved;
+	ASSERT_NE(0u, publish.Replace(source, 0, 1, query, true, saved));
+	ASSERT_TRUE(Pump(saved));
+	ASSERT_TRUE(saved.Get().Succeeded()) << saved.Get().errorCode;
+	EXPECT_EQ(1u, saved.Get().replaced);
+}
+
+TEST_F(RemoteNativeSearchTest, MultilineLiteralPreservesBigEndianAndRejectsChangedPatternOrStaleRange)
+{
+	query.SetText(L"左\n右");
+	query.SetEncoding(workbench::search::SearchEncoding::Utf16BE);
+	query.SetFileScope(L"src", { L"*.txt" }, { L"*.bak" }, { L"tmp" }, false);
+	query.SetReplaceText(L"替\r\n行");
+	ASSERT_NO_FATAL_FAILURE(Collect("/v9d5gAKU/M=", 8));
+	const auto& hits = source.results.Files().front().Matches();
+	ASSERT_EQ(1u, hits.size());
+	EXPECT_EQ(3, hits.front().Length());
+	auto changed = query;
+	changed.SetEncoding(workbench::search::SearchEncoding::Utf16LE);
+	Capture<RemoteReplaceResult> wrong, stale, saved;
+	EXPECT_EQ(0u, publish.Replace(source, {}, {}, changed, true, wrong));
+	EXPECT_EQ(L"conflict", wrong.Get().errorCode);
+	auto altered = source;
+	ASSERT_NO_FATAL_FAILURE(AlterFirstResult(altered, {}, {}, 2));
+	script->Expect("read", Content("/v9d5gAKU/M=", 8), kVersion);
+	ASSERT_NE(0u, publish.Replace(altered, {}, {}, query, true, stale));
+	ASSERT_TRUE(Pump(stale));
+	EXPECT_EQ(L"conflict", stale.Get().errorCode);
+	script->Expect("read", Content("/v9d5gAKU/M=", 8), kVersion);
+	ExpectWrite("/v9m/wANAAqITA==", 10);
+	ASSERT_NE(0u, publish.Replace(source, {}, {}, query, true, saved));
+	ASSERT_TRUE(Pump(saved));
+	EXPECT_TRUE(saved.Get().Succeeded()) << saved.Get().errorCode;
+}
+
+TEST_F(RemoteNativeSearchTest, ExplicitCp932RoundTripsAndRefusesLossBeforeWriteBegin)
+{
+	query.SetText(L"日本");
+	query.SetEncoding(workbench::search::SearchEncoding::Cp932);
+	query.SetReplaceText(L"\U0001F331");
+	ASSERT_NO_FATAL_FAILURE(Collect("k/qWew0KlnuVtgo=", 11));
+	script->Expect("read", Content("k/qWew0KlnuVtgo=", 11), kVersion);
+	Capture<RemoteReplaceResult> refused, saved;
+	ASSERT_NE(0u, publish.Replace(source, {}, {}, query, true, refused));
+	ASSERT_TRUE(Pump(refused));
+	EXPECT_EQ(L"unsupported", refused.Get().errorCode);
+	EXPECT_FALSE(publish.Busy());
+	query.SetReplaceText(L"変更");
+	script->Expect("read", Content("k/qWew0KlnuVtgo=", 11), kVersion);
+	ExpectWrite("lc+NWA0KlnuVtgo=", 11);
+	ASSERT_NE(0u, publish.Replace(source, {}, {}, query, true, saved));
+	ASSERT_TRUE(Pump(saved));
+	EXPECT_TRUE(saved.Get().Succeeded()) << saved.Get().errorCode;
+}
+
+TEST_F(RemoteNativeSearchTest, CancelBeforeDispatchAndMalformedPatternCannotTriggerNetworkReads)
+{
+	ASSERT_TRUE(Connect());
+	query.SetText(L"(?=x)");
+	query.SetUseRegex(true);
+	Capture<RemoteSearchResults> stopped, invalid;
+	const auto id = native.Search(query, stopped);
+	ASSERT_NE(0u, id);
+	EXPECT_TRUE(native.Cancel(id));
+	EXPECT_FALSE(native.Cancel(id));
+	ASSERT_EQ(1u, stopped.calls->size());
+	EXPECT_EQ(L"cancelled", stopped.Get().errorCode);
+	query.SetText(L"(");
+	ASSERT_NE(0u, native.Search(query, invalid));
+	ASSERT_TRUE(Pump(invalid));
+	EXPECT_EQ(workbench::search::ESearchCompletion::InvalidPattern, invalid.Get().results.Completion());
+	EXPECT_EQ(1u, stopped.calls->size());
+}
+
+TEST_F(RemoteNativeSearchTest, TruncatedHitsCannotAuthorizeAWrite)
+{
+	query.SetText(L"(?=x)");
+	query.SetUseRegex(true);
+	query.SetReplaceText(L"!");
+	ASSERT_NO_FATAL_FAILURE(Collect("eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=", 257));
+	EXPECT_EQ(workbench::search::ESearchCompletion::LimitHit, source.results.Completion());
+	EXPECT_EQ(256u, source.results.MatchCount());
+	Capture<RemoteReplaceResult> refused;
+	EXPECT_EQ(0u, publish.Replace(source, {}, {}, query, true, refused));
+	EXPECT_EQ(L"incomplete_results", refused.Get().errorCode);
+}
+
+TEST_F(RemoteNativeSearchTest, ScopeAndDuplicateVersionManifestAreRejectedBeforeReading)
+{
+	ASSERT_TRUE(Connect());
+	query.SetText(L"needle");
+	query.SetFileScope(L"src", { L"?.txt" }, { L"x.txt" }, { L"ignore" }, true);
+	const auto candidate = [](const char* path) {
+		return std::string(R"({"path":")") + path + R"(","version":")" + kVersion + R"(","size":1})";
+	};
+	for (const auto& list : { candidate("srcx/A.txt"), candidate("src/x.txt"), candidate("src/A.md"),
+		candidate("src/ignore/A.txt"), candidate("src/A.txt") + "," + candidate("src/A.txt") }) {
+		script->Expect("search", R"({"files":[)" + list + R"(],"truncated":false,"skipped":0})");
+		Capture<RemoteSearchResults> rejected;
+		ASSERT_NE(0u, native.Search(query, rejected));
+		ASSERT_TRUE(Pump(rejected));
+		EXPECT_EQ(L"invalid_response", rejected.Get().errorCode);
+	}
+}
+
 TEST_F(RemoteWordTest, NativeWordCandidatesUseTheOriginalCaseAndDiscardPartialIdentifiers)
 {
 	ASSERT_TRUE(Connect());
@@ -310,21 +572,21 @@ TEST_F(RemoteWordTest, NativeWordCandidatesUseTheOriginalCaseAndDiscardPartialId
 		EXPECT_FALSE(session.Send(L"search", {{L"words", Value(inputs)}}, unexpected));
 	}
 	EXPECT_FALSE(session.Send(L"search", {{L"paths", Value(Value::Array{tooLong})}}, unexpected));
-	query.text = L"needle second";
-	query.wholeWord = true;
+	query.SetText(L"needle second");
+	query.SetWholeWord(true);
 	Capture<RemoteSearchResults> found;
 	const auto id = development.Search(query, found);
 	ASSERT_TRUE(Complete(found));
 	ASSERT_NE(0u, id) << found.Get().errorCode;
 
 	ASSERT_TRUE(found.Get().Succeeded()) << found.Get().message;
-	ASSERT_EQ(1u, found.Get().results.matchCount);
+	ASSERT_EQ(1u, found.Get().results.MatchCount());
 	ASSERT_EQ(1u, found.Get().paths.size());
 	EXPECT_EQ(L"src/Hello.txt", found.Get().paths.front());
 	ASSERT_EQ(1u, found.Get().versions.size());
 	EXPECT_TRUE(found.Get().versions.front().Matches(session.Snapshot(), found.Get().paths.front()));
-	query.preserveCase = true;
-	query.replaceText = L"next";
+	query.SetPreserveCase(true);
+	query.SetReplaceText(L"next");
 	script->Expect("read", Content("TkVFRExFIQ==", 7), kVersion);
 	ExpectWrite("TkVYVCE=", 5);
 	Capture<RemoteReplaceResult> written;
@@ -337,14 +599,16 @@ TEST_F(RemoteWordTest, NativeWordCandidatesUseTheOriginalCaseAndDiscardPartialId
 TEST_F(RemoteWordTest, PinnedBytesMustAlsoHaveWordBoundariesBeyondThePreview)
 {
 	ASSERT_TRUE(Search());
-	query.wholeWord = true;
+	query.SetWholeWord(true);
 	script->Expect("read", Content("bmVlZGxlX3g=", 8), kVersion);
 	Capture<RemoteReplaceResult> result;
 	ASSERT_NE(0u, replacement.Replace(source, 0, {}, query, true, result));
 	ASSERT_TRUE(Complete(result));
 	EXPECT_EQ(L"conflict", result.Get().errorCode);
 	EXPECT_EQ(0u, result.Get().replaced);
-	source.results.files.front().matches.front().preview += L"x";
+	ASSERT_FALSE(source.results.Files().empty());
+	ASSERT_FALSE(source.results.Files().front().Matches().empty());
+	ASSERT_NO_FATAL_FAILURE(AlterFirstResult(source, {}, source.results.Files().front().Matches().front().Preview() + L"x", {}));
 	Capture<RemoteReplaceResult> rejected;
 	EXPECT_EQ(0u, replacement.Replace(source, 0, {}, query, true, rejected));
 	EXPECT_EQ(L"conflict", rejected.Get().errorCode);
@@ -353,7 +617,7 @@ TEST_F(RemoteWordTest, PinnedBytesMustAlsoHaveWordBoundariesBeyondThePreview)
 TEST_F(RemoteReplaceTest, IndividualMatchLeavesOtherOccurrencesAndTheirCaseUntouched)
 {
 	ASSERT_TRUE(Search(true));
-	query.replaceText = L"\u8336";
+	query.SetReplaceText(L"\u8336");
 	script->Expect("read", Content("77u/8J+YgCBOZWVkbGUNCngNbmVlZGxlCg==", 25), kVersion);
 	ExpectWrite("77u/8J+YgCBOZWVkbGUNCngN6Iy2Cg==", 22);
 	Capture<RemoteReplaceResult> result;
@@ -366,14 +630,14 @@ TEST_F(RemoteReplaceTest, IndividualMatchLeavesOtherOccurrencesAndTheirCaseUntou
 TEST_F(RemoteReplaceTest, IdenticalBytesSkipUploadAndEmptyReplacementKeepsBom)
 {
 	ASSERT_TRUE(Search());
-	query.replaceText = query.text;
+	query.SetReplaceText(query.Text());
 	script->Expect("read", Content("bmVlZGxl", 6), kVersion);
 	Capture<RemoteReplaceResult> unchanged;
 	ASSERT_NE(0u, replacement.Replace(source, 0, 0, query, true, unchanged));
 	ASSERT_TRUE(Complete(unchanged));
 	EXPECT_TRUE(unchanged.Get().Succeeded());
 	EXPECT_EQ(0u, unchanged.Get().replaced);
-	query.replaceText.clear();
+	query.SetReplaceText({});
 	script->Expect("read", Content("77u/bmVlZGxl", 9), kVersion);
 	ExpectWrite("77u/", 3);
 	Capture<RemoteReplaceResult> remove;
@@ -395,18 +659,18 @@ TEST_F(RemoteReplaceTest, RejectsMissingConsentUnsupportedModesAndInconsistentSn
 	};
 	reject(source, query, false, L"consent_required");
 	auto request = query;
-	request.useRegex = true;
+	request.SetUseRegex(true);
 	reject(source, request, true, L"unsupported");
 	request = query;
-	request.wholeWord = true;
+	request.SetWholeWord(true);
 	reject(source, request, true, L"unsupported"); // uninitialized editor profile
 	request = query;
-	request.replaceText = L"first\nsecond";
+	request.SetReplaceText(L"first\nsecond");
 	reject(source, request, true, L"invalid_params");
-	request.replaceText.assign(4097, L'x');
+	request.SetReplaceText(std::wstring(4097, L'x'));
 	reject(source, request, true, L"invalid_params");
 	auto input = source;
-	input.results.completion = workbench::search::ESearchCompletion::LimitHit;
+	input.results.Finish(workbench::search::ESearchCompletion::LimitHit);
 	reject(input, query, true, L"incomplete_results");
 	input = source;
 	input.versions.clear();
@@ -415,14 +679,15 @@ TEST_F(RemoteReplaceTest, RejectsMissingConsentUnsupportedModesAndInconsistentSn
 	input.paths.front() = L"src/hello.txt";
 	reject(input, query, true, L"stale_version");
 	input = source;
-	input.results.files.front().fullPath = L"file:///C:/unrelated";
+	ASSERT_NO_FATAL_FAILURE(AlterFirstResult(input, L"file:///C:/unrelated", {}, {}));
 	reject(input, query, true, L"invalid_response");
 	input = source;
-	input.results.files.front().matches.push_back(source.results.files.front().matches.front());
-	++input.results.matchCount;
+	ASSERT_FALSE(source.results.Files().empty());
+	ASSERT_FALSE(source.results.Files().front().Matches().empty());
+	input.results.AppendMatch(0, source.results.Files().front().Matches().front());
 	reject(input, query, true, L"invalid_response");
 	input = source;
-	input.results.files.front().matches.front().preview = L"bogus!";
+	ASSERT_NO_FATAL_FAILURE(AlterFirstResult(input, {}, L"bogus!", {}));
 	reject(input, query, true, L"conflict");
 	Capture<RemoteReplaceResult> missing;
 	EXPECT_EQ(0u, replacement.Replace(source, 0, 1, query, true, missing));
@@ -445,7 +710,7 @@ TEST_F(RemoteReplaceTest, InvalidBytesWrongRangesAndChangedVersionNeverUpload)
 	reject(Content("eG5lZWRsZQ==", 7), L"conflict");
 	reject(Content("bmVlZGxl", 6, 0, std::string(64, 'b')), L"conflict");
 	reject(Content("", (2 << 20) + 1), L"too_large");
-	source.results.files.front().matches.front().line = 2;
+	ASSERT_NO_FATAL_FAILURE(AlterFirstResult(source, {}, {}, 2));
 	reject(Content("bmVlZGxl", 6), L"conflict");
 }
 
@@ -493,7 +758,7 @@ TEST_F(RemoteReplaceTest, CancellationAfterPinnedReadWaitsForStagingCleanup)
 TEST_F(RemoteReplaceTest, ShutdownAfterCommitSubmissionReportsOriginalScopeExactlyOnce)
 {
 	ASSERT_TRUE(Search());
-	query.replaceText.clear();
+	query.SetReplaceText({});
 	script->Expect("read", Content("bmVlZGxl", 6), kVersion);
 	script->Expect("stat", Entry("first"));
 	script->Expect("writeBegin", kUpload, kVersion);

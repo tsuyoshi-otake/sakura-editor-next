@@ -12,6 +12,8 @@
 
 #include "StdAfx.h"
 #include "prop/CPropCommon.h"
+#include <bit>
+#include <map>
 #include "env/CShareData.h"
 #include "env/CShareData_IO.h"
 #include "typeprop/CImpExpManager.h"
@@ -47,72 +49,88 @@ static const DWORD p_helpids[] = {
 	0, 0
 };
 
-// 内部使用変数
-// 機能格納(Work)
-struct SMainMenuWork {
-	std::wstring	m_sName;		// 名前
-	EFunctionCode	m_nFunc;		// Function
-	WCHAR			m_sKey[2];		// アクセスキー
-	bool			m_bDupErr;		// アクセスキー重複エラー
-	bool			m_bIsNode;		// ノードか否か（ノードでもm_nFuncがF_NODE(0)でないものがあるため）
+// 文字列は項目ごとに保持し、TreeView への同期通知中に別の項目のラベルで上書きしない。
+class SMainMenuWork final {
+	friend class CPropMainMenu;
+	std::wstring m_sName;
+	EFunctionCode m_nFunc = F_DEFAULT;
+	WCHAR m_sKey[2]{};
+	bool m_bDupErr = false;
+	bool m_bIsNode = false;
+	std::wstring m_display;
+
+public:
+	[[nodiscard]] bool IsNode() const noexcept { return m_bIsNode; }
+
+	WCHAR* DisplayLabel()
+	{
+		m_display = m_bDupErr ? L">" : L"";
+		m_display.append(m_sName, 0, MAX_MAIN_MENU_NAME_LEN);
+		if (m_sKey[0]) {
+			m_display += L'(';
+			m_display += m_sKey[0];
+			m_display += L')';
+		}
+		return m_display.data();
+	}
 };
 
-static	std::map<int, SMainMenuWork>	msMenu;	// 一時データ
-static	int		nMenuCnt = 0;					// 一時データ番号
+// プロパティシートごとの編集中データ。同一ページの再読込時も古い ID は再利用しない。
+class CPropMainMenu::MainMenuDraft final {
+	friend class CPropMainMenu;
 
-// ローカル関数定義
-static HTREEITEM TreeCopy( HWND, HTREEITEM, HTREEITEM, bool, bool );
-static const WCHAR * MakeDispLabel( SMainMenuWork* );
+	SMainMenuWork* Find(cxx::WindowMessage::Long id)
+	{
+		const auto item = entries.find(id);
+		return item == entries.end() ? nullptr : &item->second;
+	}
 
-static	int 	nSpecialFuncsNum;		// 特別機能のコンボボックス内での番号
+	bool IsNode(cxx::WindowMessage::Long id)
+	{
+		const auto* item = Find(id);
+		return item && item->IsNode();
+	}
 
-//  TreeViewキー入力時のメッセージ処理用
-static HWND		m_hwndDlg;
+	[[nodiscard]] HTREEITEM Move(cxx::WindowMessage::Handle tree, HTREEITEM destination,
+		HTREEITEM source, bool asChild);
 
-// TreeViewラベル編集時のメッセージ処理用
-static WNDPROC	m_wpEdit = nullptr;
+	std::map<cxx::WindowMessage::Long, SMainMenuWork> entries;
+	cxx::WindowMessage::Long nextId = 0;
+	int specialFunctions = 0;
+	bool moving = false;
+};
 
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropMainMenu::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropMainMenu::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
 
 // TreeViewキー入力時のメッセージ処理
 LRESULT CALLBACK CPropMainMenu::TreeViewProc(
-	HWND	hwndTree,		// handle to dialog box
+	cxx::WindowMessage::Handle	hwndTree,		// handle to dialog box
 	UINT	uMsg,			// message
-	WPARAM	wParam,			// first message parameter
-	LPARAM	lParam,			// second message parameter
+	cxx::WindowMessage::Word	wParam,			// first message parameter
+	cxx::WindowMessage::Long	lParam,			// second message parameter
 	UINT_PTR uIdSubclass,
-	[[maybe_unused]] DWORD_PTR dwRefData
+	DWORD_PTR dwRefData
 )
 {
 	HTREEITEM		htiItem;
 	TV_ITEM			tvi = {};	// 取得用
-	WCHAR			cKey;
 	SMainMenuWork*	pFuncWk;	// 機能
 
 	switch (uMsg) {
-	case WM_GETDLGCODE:
-		MSG*	pMsg;
+	case WM_GETDLGCODE: {
 		if (lParam == 0) {
 			break;
 		}
-		pMsg = (MSG*)lParam;
+		const auto* pMsg = reinterpret_cast<const MSG*>(lParam);
 		if (pMsg->wParam == wParam && ( wParam == VK_RETURN|| wParam == VK_ESCAPE || wParam == VK_TAB )) {
 			break;
 		}
 		return DLGC_WANTALLKEYS;
-	case WM_KEYDOWN:
+	}
+	case WM_KEYDOWN: {
+		const auto draft = std::bit_cast<CPropMainMenu*>(dwRefData)->m_mainMenuDraft;
+		if (!draft) break;
 		htiItem = TreeView_GetSelection( hwndTree );
-		cKey = (WCHAR)MapVirtualKey(UINT(wParam), MAPVK_VK_TO_CHAR);
+		const auto cKey = static_cast<WCHAR>(::MapVirtualKeyW(static_cast<UINT>(wParam), MAPVK_VK_TO_CHAR));
 		if (cKey > ' ') {
 			// アクセスキー設定
 			tvi.mask = TVIF_HANDLE | TVIF_PARAM;
@@ -120,24 +138,28 @@ LRESULT CALLBACK CPropMainMenu::TreeViewProc(
 			if (!TreeView_GetItem( hwndTree, &tvi )) {
 				break;
 			}
-			pFuncWk = &msMenu[(int)tvi.lParam];
-			if (pFuncWk->m_nFunc == F_SEPARATOR) {
+			pFuncWk = draft->Find(tvi.lParam);
+			if (!pFuncWk || pFuncWk->m_nFunc == F_SEPARATOR) {
 				return 0;
 			}
 			pFuncWk->m_sKey[0] = cKey;
 			pFuncWk->m_sKey[1] = L'\0';
 			pFuncWk->m_bDupErr = false;
 			tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
-			tvi.pszText = const_cast<WCHAR*>( MakeDispLabel( pFuncWk ) );
+			tvi.pszText = pFuncWk->DisplayLabel();
 			TreeView_SetItem( hwndTree , &tvi );		//	キー設定結果を反映
 			return 0;
 		}
 
 		switch (wParam) {
 		case VK_BACK:
-		case VK_DELETE:	//	DELキーが押されたらダイアログボックスにメッセージを送信
-			::SendMessage( m_hwndDlg, WM_COMMAND, IDC_BUTTON_DELETE, (LPARAM)::GetDlgItem( m_hwndDlg, IDC_BUTTON_DELETE ) );
+		case VK_DELETE: {
+			const auto page = ::GetParent(hwndTree);
+			const auto button = ::GetDlgItem(page, IDC_BUTTON_DELETE);
+			if (page && button)
+				::SendMessage(page, WM_COMMAND, IDC_BUTTON_DELETE, cxx::WindowMessage::ToLong(button));
 			return 0;
+		}
 		case VK_F2:						// F2で編集
 			if (htiItem != nullptr) {
 				TreeView_EditLabel( hwndTree, htiItem );
@@ -147,11 +169,12 @@ LRESULT CALLBACK CPropMainMenu::TreeViewProc(
 			break;
 		}
 		break;
+	}
 	case WM_CHAR:
 		return 0;
 	case WM_DESTROY:
 		RemoveWindowSubclass(hwndTree, &TreeViewProc, uIdSubclass);
-		return 0;
+		break;
 	default:
 		break;
 	}
@@ -159,28 +182,20 @@ LRESULT CALLBACK CPropMainMenu::TreeViewProc(
 }
 
 // TreeViewラベル編集時のメッセージ処理
-static LRESULT CALLBACK WindowProcEdit(
-	HWND	hwndEdit,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+static LRESULT CALLBACK WindowProcEdit(cxx::WindowMessage::Handle edit, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param, UINT_PTR id, DWORD_PTR)
 {
-	switch (uMsg) {
-	case WM_GETDLGCODE:
-		return DLGC_WANTALLKEYS;
-	default:
-		break;
-	}
-	return CallWindowProc( m_wpEdit, hwndEdit, uMsg, wParam, lParam );
+	if (message == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
+	if (message == WM_NCDESTROY) ::RemoveWindowSubclass(edit, &WindowProcEdit, id);
+	return ::DefSubclassProc(edit, message, word, param);
 }
 
 static void SetDlgItemsEnableState(
-	HWND	hwndDlg,
-	HWND	hwndTreeRes,
-	HWND	hwndComboFuncKind,
-	HWND	hwndListFunc,
-	const CFuncLookup& cLookup
+	cxx::WindowMessage::Handle hwndDlg,
+	cxx::WindowMessage::Handle hwndTreeRes,
+	cxx::WindowMessage::Handle hwndComboFuncKind,
+	cxx::WindowMessage::Handle hwndListFunc,
+	const CFuncLookup& cLookup, int nSpecialFuncsNum
 )
 {
 	HTREEITEM	nIdxMenu = TreeView_GetSelection( hwndTreeRes );
@@ -216,30 +231,25 @@ static void SetDlgItemsEnableState(
 }
 
 /* Menu メッセージ処理 */
-INT_PTR CPropMainMenu::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+INT_PTR CPropMainMenu::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD		wNotifyCode;
 	WORD		wID;
-	HWND		hwndCtl;
-	NMHDR*		pNMHDR;
-	static HWND	hwndComboFunkKind;
-	static HWND	hwndListFunk;
-	static HWND	hwndTreeRes;
-
-	int			i;
+	cxx::WindowMessage::Handle		hwndCtl;
+	const auto* pNMHDR = event.Notification();
+	if (uMsg == WM_INITDIALOG) m_mainMenuDraft = std::make_shared<MainMenuDraft>();
+	const auto draft = m_mainMenuDraft;
+	if (!draft) return FALSE;
+	const auto hwndComboFunkKind = ::GetDlgItem(hwndDlg, IDC_COMBO_FUNCKIND);
+	const auto hwndListFunk = ::GetDlgItem(hwndDlg, IDC_LIST_FUNC);
+	const auto hwndTreeRes = ::GetDlgItem(hwndDlg, IDC_TREE_RES);
 
 	int			nIdxFIdx;
 	int			nIdxFunc = 0;
 	WCHAR		szLabel[256+10];
 
-	EFunctionCode	eFuncCode;
 	SMainMenuWork*	pFuncWk;	// 機能
-	WCHAR			szKey[2];
 
 	TV_INSERTSTRUCT	tvis;		// 挿入用
 	TV_ITEM			tvi;		// 取得用
@@ -247,42 +257,30 @@ INT_PTR CPropMainMenu::DispatchEvent(
 	HTREEITEM		htiParent;
 	HTREEITEM		htiTemp;
 	HTREEITEM		htiTemp2;
-	TV_DISPINFO*	ptdi;
 
 	CDlgInput1		cDlgInput1;
 
-	static	bool	bInMove;
-	bool			bIsNode;
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Menu */
 		SetData( hwndDlg );
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
-
-		/* コントロールのハンドルを取得 */
-		hwndComboFunkKind = ::GetDlgItem( hwndDlg, IDC_COMBO_FUNCKIND );
-		hwndListFunk = ::GetDlgItem( hwndDlg, IDC_LIST_FUNC );
-		hwndTreeRes = ::GetDlgItem( hwndDlg, IDC_TREE_RES );
 
 		/* キー選択時の処理 */
-		::SendMessage( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), (LPARAM)hwndComboFunkKind );
+		::SendMessage( hwndDlg, WM_COMMAND, MAKELONG( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndComboFunkKind) );
 
 		// TreeViewのメッセージ処理（アクセスキー入力用）
-		m_hwndDlg = hwndDlg;
-		::SetWindowSubclass(hwndTreeRes, &TreeViewProc, 0, 0);
+		::SetWindowSubclass(hwndTreeRes, &TreeViewProc, 0, std::bit_cast<DWORD_PTR>(this));
 
-		::SetTimer( hwndDlg, 1, 300, nullptr );
+		StartPageRefresh(hwndDlg, m_mainMenuRefresh);
 
-		SetDlgItemsEnableState( hwndDlg, hwndTreeRes, hwndComboFunkKind, hwndListFunk, m_cLookup );
+		SetDlgItemsEnableState( hwndDlg, hwndTreeRes, hwndComboFunkKind, hwndListFunk, Lookup(), draft->specialFunctions );
 
-		bInMove = false;
+		draft->moving = false;
 
 		return TRUE;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
-		ptdi = (TV_DISPINFO*)lParam;
 
 		switch( pNMHDR->code ){
 		case PSN_HELP:
@@ -290,16 +288,19 @@ INT_PTR CPropMainMenu::DispatchEvent(
 			return TRUE;
 		case PSN_KILLACTIVE:
 			/* ダイアログデータの取得 Menu */
-			GetData( hwndDlg );
+			if (!GetData(hwndDlg)) {
+				::SetWindowLongPtr(hwndDlg, DWLP_MSGRESULT, TRUE);
+				ErrorMessage(hwndDlg, L"%ls", LS(STR_PROPCOMMAINMENU_ERR1));
+			}
 			return TRUE;
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPCOM_PAGENUM_MAINMENU;
+			ActivatePage(ID_PROPCOM_PAGENUM_MAINMENU);
 
 			// 表示を更新する（マクロ設定画面でのマクロ名変更を反映）
 			nIdxFIdx = ApiWrap::Combo_GetCurSel( hwndComboFunkKind );
 			nIdxFunc = ApiWrap::List_GetCurSel( hwndListFunk );
 			if( nIdxFIdx != CB_ERR ){
-				::SendMessage( hwndDlg, WM_COMMAND, MAKEWPARAM( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), (LPARAM)hwndComboFunkKind );
+				::SendMessage( hwndDlg, WM_COMMAND, MAKEWPARAM( IDC_COMBO_FUNCKIND, CBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndComboFunkKind) );
 				if( nIdxFunc != LB_ERR ){
 					ApiWrap::List_SetCurSel( hwndListFunk, nIdxFunc );
 				}
@@ -307,13 +308,15 @@ INT_PTR CPropMainMenu::DispatchEvent(
 			return TRUE;
 		case TVN_BEGINLABELEDIT:	//	アイテムの編集開始
 			if (pNMHDR->hwndFrom == hwndTreeRes) { 
-				HWND hEdit = TreeView_GetEditControl( hwndTreeRes );
-				if (msMenu[(int)ptdi->item.lParam].m_bIsNode) {
+				const auto* ptdi = reinterpret_cast<const NMTVDISPINFOW*>(pNMHDR);
+				const auto hEdit = TreeView_GetEditControl(hwndTreeRes);
+				pFuncWk = draft->Find(ptdi->item.lParam);
+				if (hEdit && pFuncWk && pFuncWk->m_bIsNode) {
 					// ノードのみ有効
-					SetWindowText( hEdit, msMenu[(int)ptdi->item.lParam].m_sName.c_str() ) ;
+					SetWindowText( hEdit, pFuncWk->m_sName.c_str() ) ;
 					ApiWrap::EditCtl_LimitText( hEdit, MAX_MAIN_MENU_NAME_LEN );
 					// 編集時のメッセージ処理
-					m_wpEdit = (WNDPROC)SetWindowLongPtr( hEdit, GWLP_WNDPROC, (LONG_PTR)WindowProcEdit );
+					::SetWindowSubclass(hEdit, &WindowProcEdit, 0, 0);
 				}
 				else {
 					// ノード以外編集不可
@@ -321,11 +324,13 @@ INT_PTR CPropMainMenu::DispatchEvent(
 				}
 			}
 			return TRUE;
-		case TVN_ENDLABELEDIT:		//	アイテムの編集が終了
- 			if (pNMHDR->hwndFrom == hwndTreeRes 
-			  && msMenu[ (int)ptdi->item.lParam ].m_bIsNode) {
+		case TVN_ENDLABELEDIT: {	// アイテムの編集が終了
+			if (pNMHDR->hwndFrom != hwndTreeRes) return TRUE;
+			auto* ptdi = reinterpret_cast<NMTVDISPINFOW*>(lParam);
+			if (draft->IsNode(ptdi->item.lParam)) {
 				// ノード有効
-				pFuncWk = &msMenu[(int)ptdi->item.lParam];
+				pFuncWk = draft->Find(ptdi->item.lParam);
+				if (!pFuncWk) return FALSE;
 				std::wstring strNameOld = pFuncWk->m_sName;
 				if (ptdi->item.pszText == nullptr) {
 					// Esc
@@ -342,24 +347,19 @@ INT_PTR CPropMainMenu::DispatchEvent(
 					// ラベルを編集したらリソースからの文字列取得をやめる 2012.10.14 syat 各国語対応
 					pFuncWk->m_nFunc = F_NODE;
 				}
-				ptdi->item.pszText = const_cast<WCHAR*>( MakeDispLabel( pFuncWk ) );
+				ptdi->item.pszText = pFuncWk->DisplayLabel();
 				TreeView_SetItem( hwndTreeRes , &ptdi->item );	//	編集結果を反映
 
 				// 編集時のメッセージ処理を戻す
-				SetWindowLongPtr( TreeView_GetEditControl( hwndTreeRes ), GWLP_WNDPROC, (LONG_PTR)m_wpEdit );
-				m_wpEdit = nullptr;
+				if (const auto edit = TreeView_GetEditControl(hwndTreeRes))
+					::RemoveWindowSubclass(edit, &WindowProcEdit, 0);
 			}
 			return TRUE;
+		}
 		case TVN_DELETEITEM:
-			if (!bInMove && !msMenu.empty()
-			  && pNMHDR->hwndFrom == hwndTreeRes
-			  && (htiItem = TreeView_GetSelection( hwndTreeRes )) != nullptr) {
-				//付属情報を削除
-				tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-				tvi.hItem = htiItem;
-				if (TreeView_GetItem( hwndTreeRes, &tvi )) {
-					msMenu.erase( (int)tvi.lParam );
-				}
+			if (!draft->moving && pNMHDR->hwndFrom == hwndTreeRes) {
+				const auto& removal = *reinterpret_cast<const NMTREEVIEW*>(pNMHDR);
+				draft->entries.erase(removal.itemOld.lParam);
 				return 0;
 			}
 			break;
@@ -375,8 +375,9 @@ INT_PTR CPropMainMenu::DispatchEvent(
 				if (!TreeView_GetItem( hwndTreeRes, &tvi )) {
 					break;
 				}
-				pFuncWk = &msMenu[(int)tvi.lParam];
-				if (pFuncWk->m_nFunc != F_SEPARATOR) {
+				pFuncWk = draft->Find(tvi.lParam);
+				if (pFuncWk && pFuncWk->m_nFunc != F_SEPARATOR) {
+					WCHAR szKey[2]{};
 					auto_sprintf( szKey, L"%ls", pFuncWk->m_sKey);
 
 					if (!cDlgInput1.DoModal(
@@ -388,11 +389,15 @@ INT_PTR CPropMainMenu::DispatchEvent(
 							szKey)) {
 						return TRUE;
 					}
+					// モーダルダイアログの表示中に元の項目が消えた場合は変更を取り消す。
+					if (m_mainMenuDraft != draft) return TRUE;
+					pFuncWk = draft->Find(tvi.lParam);
+					if (!pFuncWk) return TRUE;
 					auto_sprintf( pFuncWk->m_sKey, L"%s", szKey);
 					pFuncWk->m_bDupErr = false;
 
 					tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
-					tvi.pszText = const_cast<WCHAR*>( MakeDispLabel( pFuncWk ) );
+					tvi.pszText = pFuncWk->DisplayLabel();
 					TreeView_SetItem( hwndTreeRes, &tvi );
 				}
 			}
@@ -403,9 +408,10 @@ INT_PTR CPropMainMenu::DispatchEvent(
 		break;
 
 	case WM_COMMAND:
+		if (draft->moving) return TRUE;
 		wNotifyCode = HIWORD(wParam);	/* 通知コード */
 		wID = LOWORD(wParam);			/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl = (HWND) lParam;		/* コントロールのハンドル */
+		hwndCtl = cxx::WindowMessage::Sender(lParam);		/* コントロールのハンドル */
 
 		if (hwndComboFunkKind == hwndCtl) {
 			switch( wNotifyCode ){
@@ -413,16 +419,16 @@ INT_PTR CPropMainMenu::DispatchEvent(
 				nIdxFIdx = ApiWrap::Combo_GetCurSel( hwndComboFunkKind );
 
 				::SendMessage( hwndListFunk, WM_SETREDRAW, FALSE, 0 );
-				if (nIdxFIdx == nSpecialFuncsNum) {
+				if (nIdxFIdx == draft->specialFunctions) {
 					// 機能一覧に特殊機能をセット
 					ApiWrap::List_ResetContent( hwndListFunk );
-					for (i = 0; i < nsFuncCode::nFuncList_Special_Num; i++) {
+					for (int i = 0; i < nsFuncCode::nFuncList_Special_Num; i++) {
 						ApiWrap::List_AddString( hwndListFunk, LS(nsFuncCode::pnFuncList_Special[i]) );
 					}
 				}
 				else {
 					/* 機能一覧に文字列をセット（リストボックス）*/
-					m_cLookup.SetListItem( hwndListFunk, nIdxFIdx );
+					Lookup().SetListItem( hwndListFunk, nIdxFIdx );
 				}
 				::SendMessage( hwndListFunk, WM_SETREDRAW, TRUE, 0 );
 
@@ -451,8 +457,7 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						return TRUE;
 					}
 					// 内部データ初期化
-					msMenu.clear();
-					nMenuCnt = 0;
+					draft->entries.clear();
 					// TreeView初期化
 					TreeView_DeleteAllItems( hwndTreeRes );
 					return TRUE;
@@ -469,7 +474,7 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						cProfile.SetReadingMode();
 						cProfile.ReadProfileRes( MAKEINTRESOURCE(IDR_MENU1), MAKEINTRESOURCE(ID_RC_TYPE_INI), &data );
 
-						CShareData_IO::IO_MainMenu( cProfile, &data, m_Common.m_sMainMenu, false );
+						CShareData_IO::IO_MainMenu( cProfile, &data, m_Common.m_sMainMenu, false, m_Common.m_sPlugin );
 						
 						SetData( hwndDlg ); 
 					}
@@ -499,13 +504,11 @@ INT_PTR CPropMainMenu::DispatchEvent(
 				case IDC_BUTTON_INSERTSEPARATOR:		// 区切線挿入
 				case IDC_BUTTON_INSERT:					// 挿入(上)
 				case IDC_BUTTON_INSERT_A:				// 挿入(下)
-				case IDC_BUTTON_ADD:					// 追加
-					eFuncCode = F_INVALID;
-					bIsNode = false;
+				case IDC_BUTTON_ADD: {					// 追加
+					EFunctionCode eFuncCode = F_INVALID;
 					switch (wID) {
 					case IDC_BUTTON_INSERT_NODE:		// ノード挿入
 						eFuncCode = F_NODE;
-						bIsNode = true;
 						wcsncpy_s( szLabel, LS(STR_PROPCOMMAINMENU_EDIT), _TRUNCATE );
 						break;
 					case IDC_BUTTON_INSERTSEPARATOR:	// 区切線挿入
@@ -522,14 +525,14 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						if (LB_ERR == (nIdxFunc = ApiWrap::List_GetCurSel( hwndListFunk ))) {
 							return FALSE;
 						}
-						if (nIdxFIdx == nSpecialFuncsNum) {
+						if (nIdxFIdx == draft->specialFunctions) {
 							// 特殊機能
 							wcscpy( szLabel, LS(nsFuncCode::pnFuncList_Special[nIdxFunc]) );
 							eFuncCode = nsFuncCode::pnFuncList_Special[nIdxFunc];
 						}
-						else if (m_cLookup.Pos2FuncCode( nIdxFIdx, nIdxFunc ) != 0) {
+						else if (Lookup().Pos2FuncCode( nIdxFIdx, nIdxFunc ) != 0) {
 							ApiWrap::List_GetText( hwndListFunk, nIdxFunc, szLabel );
-							eFuncCode = m_cLookup.Pos2FuncCode( nIdxFIdx, nIdxFunc );
+							eFuncCode = Lookup().Pos2FuncCode( nIdxFIdx, nIdxFunc );
 						}
 						else {
 							wcscpy( szLabel, L"?" );
@@ -558,7 +561,7 @@ INT_PTR CPropMainMenu::DispatchEvent(
 								htiTemp = TVI_LAST;
 							}
 							else {
-								if (msMenu[(int)tvi.lParam].m_bIsNode) {
+								if (draft->IsNode(tvi.lParam)) {
 									// ノード
 									htiParent = htiTemp;
 									htiTemp = TVI_LAST;
@@ -586,7 +589,7 @@ INT_PTR CPropMainMenu::DispatchEvent(
 								tvi.mask = TVIF_HANDLE | TVIF_PARAM;
 								tvi.hItem = htiTemp;
 								if (TreeView_GetItem( hwndTreeRes, &tvi )) {
-									if (msMenu[(int)tvi.lParam].m_bIsNode) {
+									if (draft->IsNode(tvi.lParam)) {
 										// ノード
 										htiParent = htiTemp;
 										htiTemp = TVI_FIRST;
@@ -628,19 +631,23 @@ INT_PTR CPropMainMenu::DispatchEvent(
 					}
 
 					// TreeViewに挿入
-					pFuncWk = &msMenu[nMenuCnt];
-					pFuncWk->m_nFunc = (EFunctionCode)eFuncCode;
+					pFuncWk = &draft->entries[draft->nextId];
+					pFuncWk->m_nFunc = eFuncCode;
 					pFuncWk->m_sName = szLabel;
 					pFuncWk->m_bDupErr = false;
-					pFuncWk->m_bIsNode = bIsNode;
+					pFuncWk->m_bIsNode = (wID == IDC_BUTTON_INSERT_NODE);
 					pFuncWk->m_sKey[0] = L'\0';
 					tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
 					tvis.hParent = htiParent;
 					tvis.hInsertAfter = htiTemp;
 					tvis.item.pszText = const_cast<WCHAR*>(szLabel);
-					tvis.item.lParam = nMenuCnt++;
+					tvis.item.lParam = draft->nextId++;
 					tvis.item.cChildren = ( wID == IDC_BUTTON_INSERT_NODE );
 					htiItem = TreeView_InsertItem( hwndTreeRes, &tvis );
+					if (!htiItem) {
+						draft->entries.erase(tvis.item.lParam);
+						return TRUE;
+					}
 					// 展開
 					if (htiParent != TVI_ROOT) {
 						TreeView_Expand( hwndTreeRes, htiParent, TVE_EXPAND );
@@ -658,6 +665,7 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						break;
 					}
 					break;
+				}
 
 				case IDC_BUTTON_UP:
 					htiItem = TreeView_GetSelection( hwndTreeRes );
@@ -670,13 +678,7 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						break;
 					}
 
-					// コピー
-					bInMove = true;
-					TreeCopy(hwndTreeRes, htiItem, htiTemp, false, true);
-
-					// 削除
-					TreeView_DeleteItem( hwndTreeRes, htiTemp );
-					bInMove = false;
+					if (!draft->Move(hwndTreeRes, htiItem, htiTemp, false)) return TRUE;
 					break;
 
 				case IDC_BUTTON_DOWN:
@@ -690,19 +692,8 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						break;
 					}
 
-					// コピー
-					bInMove = true;
-					TreeCopy(hwndTreeRes, htiTemp, htiItem, false, true);
-
-					// 削除
-					TreeView_DeleteItem( hwndTreeRes, htiItem );
-					bInMove = false;
-
-					// 選択
-					htiItem = TreeView_GetNextSibling( hwndTreeRes, htiTemp );
-					if (htiItem != nullptr) {
-						TreeView_SelectItem( hwndTreeRes, htiItem );
-					}
+					htiTemp2 = draft->Move(hwndTreeRes, htiTemp, htiItem, false);
+					if (htiTemp2) TreeView_SelectItem(hwndTreeRes, htiTemp2);
 					break;
 
 				case IDC_BUTTON_RIGHT:
@@ -718,7 +709,6 @@ INT_PTR CPropMainMenu::DispatchEvent(
 					// ノード確認
 					tvi.mask = TVIF_HANDLE | TVIF_PARAM | TVIF_CHILDREN;
 					tvi.hItem = htiTemp;
-					i = TreeView_GetItem( hwndTreeRes, &tvi );
 					if (!TreeView_GetItem( hwndTreeRes, &tvi )) {
 						// エラー
 						break;
@@ -726,16 +716,8 @@ INT_PTR CPropMainMenu::DispatchEvent(
 					if (tvi.cChildren) {
 						// 直前がノード
 
-						// コピー
-						bInMove = true;
-						htiTemp2 = TreeCopy(hwndTreeRes, htiTemp, htiItem, true, true);
-
-						// 削除
-						TreeView_DeleteItem( hwndTreeRes, htiItem );
-						bInMove = false;
-
-						// 選択
-						TreeView_SelectItem( hwndTreeRes, htiTemp2 );
+						htiTemp2 = draft->Move(hwndTreeRes, htiTemp, htiItem, true);
+						if (htiTemp2) TreeView_SelectItem(hwndTreeRes, htiTemp2);
 					}
 					else {
 						// ノードが無い
@@ -753,16 +735,8 @@ INT_PTR CPropMainMenu::DispatchEvent(
 						// Root
 						break;
 					}
-					// コピー
-					bInMove = true;
-					htiTemp2 = TreeCopy(hwndTreeRes, htiParent, htiItem, false, true);
-
-					// 削除
-					TreeView_DeleteItem( hwndTreeRes, htiItem );
-					bInMove = false;
-
-					// 選択
-					TreeView_SelectItem( hwndTreeRes, htiTemp2 );
+					htiTemp2 = draft->Move(hwndTreeRes, htiParent, htiItem, false);
+					if (htiTemp2) TreeView_SelectItem(hwndTreeRes, htiTemp2);
 					break;
 
 				case IDC_BUTTON_CHECK:		// メニューの検査
@@ -796,28 +770,19 @@ INT_PTR CPropMainMenu::DispatchEvent(
 		break;
 
 	case WM_TIMER:
-		SetDlgItemsEnableState( hwndDlg, hwndTreeRes, hwndComboFunkKind, hwndListFunk, m_cLookup );
+		SetDlgItemsEnableState( hwndDlg, hwndTreeRes, hwndComboFunkKind, hwndListFunk, Lookup(), draft->specialFunctions );
 		break;
 	case WM_DESTROY:
-		::KillTimer( hwndDlg, 1 );
+		m_mainMenuRefresh.Stop();
 
 		// ワークのクリア
-		msMenu.clear();
-		nMenuCnt = 0;
+		if (hwndTreeRes) ::RemoveWindowSubclass(hwndTreeRes, &TreeViewProc, 0);
+		m_mainMenuDraft.reset();
 		break;
 
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );
-		}
-		return TRUE;
-
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );
-
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 	default:
 		break;
 	}
@@ -853,13 +818,12 @@ static std::wstring	RemoveAmpersand( std::wstring sLavel)
 }
 
 /* ダイアログデータの設定 MainMenu */
-void CPropMainMenu::SetData( HWND hwndDlg )
+void CPropMainMenu::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	CMainMenu*		pcMenuTBL = m_Common.m_sMainMenu.m_cMainMenuTbl;
-	CMainMenu*		pcFunc;
-	HWND			hwndCombo;
-	HWND			hwndCheck;
-	HWND			hwndTreeRes;
+	const auto draft = m_mainMenuDraft;
+	if (!draft) return;
+	const CMainMenu* pcMenuTBL = m_Common.m_sMainMenu.m_cMainMenuTbl;
+	const CMainMenu* pcFunc;
 	const int		MAX_LABEL_CCH = 256+10;
 	WCHAR			szLabel[MAX_LABEL_CCH];
 	int				nCurLevel;
@@ -870,24 +834,23 @@ void CPropMainMenu::SetData( HWND hwndDlg )
 	int 			i;
 
 	/* 機能種別一覧に文字列をセット（コンボボックス） */
-	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FUNCKIND );
-	m_cLookup.SetCategory2Combo( hwndCombo );
+	const auto hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_FUNCKIND);
+	Lookup().SetCategory2Combo( hwndCombo );
 
 	// 特別機能追加
-	nSpecialFuncsNum = ApiWrap::Combo_AddString( hwndCombo, LS( STR_SPECIAL_FUNC ) );
+	draft->specialFunctions = ApiWrap::Combo_AddString( hwndCombo, LS( STR_SPECIAL_FUNC ) );
 
 	/* 種別の先頭の項目を選択（コンボボックス）*/
 	ApiWrap::Combo_SetCurSel( hwndCombo, 0 );
 
 	// ワーク、TreeViewの初期化
-	msMenu.clear();
-	nMenuCnt = 0;
+	draft->entries.clear();
 
-	hwndTreeRes = ::GetDlgItem( hwndDlg, IDC_TREE_RES );
+	const auto hwndTreeRes = ::GetDlgItem(hwndDlg, IDC_TREE_RES);
 	TreeView_DeleteAllItems( hwndTreeRes );
 
 	// アクセスキーを( )付で表示
-	hwndCheck = ::GetDlgItem( hwndDlg, IDC_CHECK_KEY_PARENTHESES );
+	const auto hwndCheck = ::GetDlgItem(hwndDlg, IDC_CHECK_KEY_PARENTHESES);
 	ApiWrap::BtnCtl_SetCheck( hwndCheck, m_Common.m_sMainMenu.m_bMainMenuKeyParentheses );
 
 	/* メニュー項目一覧と内部データをセット（TreeView）*/
@@ -896,16 +859,16 @@ void CPropMainMenu::SetData( HWND hwndDlg )
 	htiItem = TreeView_GetRoot( hwndTreeRes );
 	for (i = 0; i < m_Common.m_sMainMenu.m_nMainMenuNum; i++) {
 		pcFunc = &pcMenuTBL[i];
-		if (pcFunc->m_nLevel < nCurLevel) {
+		if (pcFunc->Level() < nCurLevel) {
 			// Level Up
-			for (; pcFunc->m_nLevel < nCurLevel; nCurLevel--) {
+			for (; pcFunc->Level() < nCurLevel; nCurLevel--) {
 				htiParent = (htiParent == TVI_ROOT) ? TVI_ROOT : TreeView_GetParent( hwndTreeRes, htiParent );
 				if (htiParent == nullptr)		htiParent = TVI_ROOT;
 			}
 		}
-		else if (pcFunc->m_nLevel > nCurLevel) {
+		else if (pcFunc->Level() > nCurLevel) {
 			// Level Down
-			for ( htiParent = htiItem, nCurLevel++; pcFunc->m_nLevel < nCurLevel; nCurLevel++) {
+			for ( htiParent = htiItem, nCurLevel++; pcFunc->Level() < nCurLevel; nCurLevel++) {
 				// 実行されることは無いはず（データが正常ならば）
 				htiParent = TreeView_GetChild( hwndTreeRes, htiItem );
 				if (htiParent == nullptr)		htiParent = htiItem;
@@ -913,12 +876,12 @@ void CPropMainMenu::SetData( HWND hwndDlg )
 		}
 
 		// 内部データを作成
-		pFuncWk = &msMenu[nMenuCnt];
-		pFuncWk->m_nFunc = pcFunc->m_nFunc;
+		pFuncWk = &draft->entries[draft->nextId];
+		pFuncWk->m_nFunc = pcFunc->Command();
 		pFuncWk->m_bIsNode = false;
-		switch (pcFunc->m_nType) {
+		switch (pcFunc->Type()) {
 			case T_LEAF:
-				m_cLookup.Funccode2Name( pcFunc->m_nFunc, szLabel, MAX_LABEL_CCH );
+				Lookup().Funccode2Name( pcFunc->Command(), szLabel, MAX_LABEL_CCH );
 				pFuncWk->m_sName = szLabel;
 				break;
 			case T_SEPARATOR:
@@ -926,73 +889,69 @@ void CPropMainMenu::SetData( HWND hwndDlg )
 				break;
 			case T_SPECIAL:
 				// 2014.05.04 各国語対応
-				pFuncWk->m_sName = LS(pcFunc->m_nFunc);
+				pFuncWk->m_sName = LS(pcFunc->Command());
 				break;
 			case T_NODE:
 				pFuncWk->m_bIsNode = true;
 				// ラベル編集後のノードはiniから、それ以外はリソースからラベルを取得 2012.10.14 syat 各国語対応
 				if (pFuncWk->m_nFunc == F_NODE) {
-					pFuncWk->m_sName = RemoveAmpersand( pcFunc->m_sName );
+					pFuncWk->m_sName = RemoveAmpersand( pcFunc->Name() );
 				} else {
 					pFuncWk->m_sName = LS( pFuncWk->m_nFunc );
 				}
 				break;
 		}
-		wcscpy(pFuncWk->m_sKey, pcFunc->m_sKey);
+		wcscpy(pFuncWk->m_sKey, pcFunc->Key());
 		pFuncWk->m_bDupErr = false;
 		// TreeViewに挿入
 		tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
 		tvis.hParent = htiParent;
 		tvis.hInsertAfter = TVI_LAST;
-		tvis.item.pszText = const_cast<WCHAR*>( MakeDispLabel( pFuncWk ) );
-		tvis.item.lParam = nMenuCnt++;								// 内部データインデックスのインクリメント
-		tvis.item.cChildren = ( pcFunc->m_nType == T_NODE );
+		tvis.item.pszText = pFuncWk->DisplayLabel();
+		tvis.item.lParam = draft->nextId++;								// 内部データインデックスのインクリメント
+		tvis.item.cChildren = ( pcFunc->Type() == T_NODE );
 		htiItem = TreeView_InsertItem( hwndTreeRes, &tvis );
 	}
 }
 
 /* ダイアログデータの取得 MainMenu */
-int CPropMainMenu::GetData( HWND hwndDlg )
+int CPropMainMenu::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND			hwndTreeRes;
-	HWND			hwndCheck;
 	HTREEITEM		htiItem;
+	const auto pending = std::make_unique<CommonSetting_MainMenu>(m_Common.m_sMainMenu);
+	auto& menu = *pending;
 
 	// アクセスキーを( )付で表示
-	hwndCheck = ::GetDlgItem( hwndDlg, IDC_CHECK_KEY_PARENTHESES );
-	m_Common.m_sMainMenu.m_bMainMenuKeyParentheses = (ApiWrap::BtnCtl_GetCheck( hwndCheck ) != 0);
+	const auto hwndCheck = ::GetDlgItem(hwndDlg, IDC_CHECK_KEY_PARENTHESES);
+	menu.m_bMainMenuKeyParentheses = (ApiWrap::BtnCtl_GetCheck( hwndCheck ) != 0);
 
 	// メニュートップ項目をセット
-	m_Common.m_sMainMenu.m_nMainMenuNum = 0;
-	memset( m_Common.m_sMainMenu.m_nMenuTopIdx, -1, sizeof(m_Common.m_sMainMenu.m_nMenuTopIdx) );
+	menu.m_nMainMenuNum = 0;
+	memset( menu.m_nMenuTopIdx, -1, sizeof(menu.m_nMenuTopIdx) );
 
-	hwndTreeRes = ::GetDlgItem( hwndDlg, IDC_TREE_RES );
+	const auto hwndTreeRes = ::GetDlgItem(hwndDlg, IDC_TREE_RES);
 
 	htiItem = TreeView_GetRoot( hwndTreeRes );
-	GetDataTree( hwndTreeRes, htiItem, 0);
-
+	bool hasOptions = false;
+	if (!GetDataTree(hwndTreeRes, htiItem, 0, hasOptions, menu)) return FALSE;
+	m_Common.m_sMainMenu = menu;
 	return TRUE;
 }
 
 /* ダイアログデータの取得 TreeViewの 1 level */
-bool CPropMainMenu::GetDataTree( HWND hwndTree, HTREEITEM htiTrg, int nLevel )
+bool CPropMainMenu::GetDataTree( cxx::WindowMessage::Handle hwndTree, HTREEITEM htiTrg, int nLevel, bool& bOptionOk, CommonSetting_MainMenu& menu )
 {
-	static	bool	bOptionOk;
-	CMainMenu*		pcMenuTBL = m_Common.m_sMainMenu.m_cMainMenuTbl;
-	CMainMenu*		pcFunc;
+	const auto draft = m_mainMenuDraft;
+	if (!draft) return false;
+	CMainMenu* pcMenuTBL = menu.m_cMainMenuTbl;
 	HTREEITEM		s;
 	HTREEITEM		ts;
 	TV_ITEM			tvi;			// 取得用
 	SMainMenuWork*	pFuncWk;		// 機能(work)
 	int 			nTopCount = 0;
 
-	if (nLevel == 0) {
-		// 共通設定フラグ
-		bOptionOk = false;
-	}
-
 	for (s = htiTrg; s != nullptr; s = TreeView_GetNextSibling( hwndTree, s )) {
-		if (m_Common.m_sMainMenu.m_nMainMenuNum >= MAX_MAINMENU) {
+		if (menu.m_nMainMenuNum >= MAX_MAINMENU) {
 			// 登録数 over
 			return false;
 		}
@@ -1002,55 +961,40 @@ bool CPropMainMenu::GetDataTree( HWND hwndTree, HTREEITEM htiTrg, int nLevel )
 			// Error
 			return false;
 		}
-		pFuncWk = &msMenu[(int)tvi.lParam];
+		pFuncWk = draft->Find(tvi.lParam);
+		if (!pFuncWk) return false;
 
 		if (nLevel == 0) {
 			if (nTopCount >= MAX_MAINMENU_TOP) {
 				continue;
 			}
 			// Top Levelの記録
-			m_Common.m_sMainMenu.m_nMenuTopIdx[nTopCount++] = m_Common.m_sMainMenu.m_nMainMenuNum;
+			menu.m_nMenuTopIdx[nTopCount++] = menu.m_nMainMenuNum;
 		}
-		pcFunc = &pcMenuTBL[m_Common.m_sMainMenu.m_nMainMenuNum++];
-
-		switch(pFuncWk->m_nFunc) {
-		case F_NODE:
-			pcFunc->m_nType = T_NODE;
-			wcscpy_s( pcFunc->m_sName, MAX_MAIN_MENU_NAME_LEN+1, SupplementAmpersand( pFuncWk->m_sName ).c_str() );
-			break;
-		case F_SEPARATOR:
-			pcFunc->m_nType = T_SEPARATOR;
-			pcFunc->m_sName[0] = L'\0';
-			break;
-		default:
-			if ( pFuncWk->m_bIsNode ) {
-				// コマンド定義外のIDの場合、ノードとして扱う 2012.10.14 syat 各国語対応
-				pcFunc->m_nType = T_NODE;
-				pcFunc->m_sName[0] = L'\0';	// 名前は、リソースから取得するため空白に設定
-				break;
-			}
-			if (pFuncWk->m_nFunc >= F_SPECIAL_FIRST && pFuncWk->m_nFunc <= F_SPECIAL_LAST) {
-				pcFunc->m_nType = T_SPECIAL;
-				// 2014.05.04 nLevel == 0 のときも"名前なし"にする
-				pcFunc->m_sName[0] = L'\0';
-			}
-			else {
-				if (pFuncWk->m_nFunc == F_OPTION) {
-					bOptionOk = true;
-				}
-				pcFunc->m_nType = T_LEAF;
-				pcFunc->m_sName[0] = L'\0';
-			}
-			break;
+		const auto function = pFuncWk->m_nFunc;
+		EMainMenuType type;
+		std::wstring name;
+		if (function == F_NODE) {
+			type = T_NODE;
+			name = SupplementAmpersand(pFuncWk->m_sName);
+			if (name.size() > MAX_MAIN_MENU_NAME_LEN) return false;
+		} else if (function == F_SEPARATOR) {
+			type = T_SEPARATOR;
+		} else if (pFuncWk->m_bIsNode) {
+			// コマンド定義外のノード名はリソースから取得する。
+			type = T_NODE;
+		} else if (function >= F_SPECIAL_FIRST && function <= F_SPECIAL_LAST) {
+			type = T_SPECIAL;
+		} else {
+			if (function == F_OPTION) bOptionOk = true;
+			type = T_LEAF;
 		}
-		pcFunc->m_nFunc = pFuncWk->m_nFunc;
-		wcscpy( pcFunc->m_sKey, pFuncWk->m_sKey );
-		pcFunc->m_nLevel = nLevel;
+		pcMenuTBL[menu.m_nMainMenuNum++] = CMainMenu::Create(type, function, nLevel, pFuncWk->m_sKey[0], name);
 
 		if (tvi.cChildren) {
 			ts = TreeView_GetChild( hwndTree, s );	//	子の取得
 			if (ts != nullptr) {
-				if (!GetDataTree( hwndTree, ts, nLevel+1 )) {
+				if (!GetDataTree( hwndTree, ts, nLevel+1, bOptionOk, menu )) {
 					return false;
 				}
 			}
@@ -1059,29 +1003,19 @@ bool CPropMainMenu::GetDataTree( HWND hwndTree, HTREEITEM htiTrg, int nLevel )
 
 	if (nLevel == 0 && !bOptionOk) {
 		// 共通設定が無い
-		if (nTopCount < MAX_MAINMENU_TOP && m_Common.m_sMainMenu.m_nMainMenuNum+1 < MAX_MAINMENU) {
+		if (nTopCount < MAX_MAINMENU_TOP && menu.m_nMainMenuNum+1 < MAX_MAINMENU) {
 			// Top Levelの記録
-			m_Common.m_sMainMenu.m_nMenuTopIdx[nTopCount++] = m_Common.m_sMainMenu.m_nMainMenuNum;
+			menu.m_nMenuTopIdx[nTopCount++] = menu.m_nMainMenuNum;
 			// Top Levelの追加（ダミー）
-			pcFunc = &pcMenuTBL[m_Common.m_sMainMenu.m_nMainMenuNum++];
-			pcFunc->m_nType = T_NODE;
-			pcFunc->m_nFunc = F_NODE;
-			wcscpy( pcFunc->m_sName, L"auto_add" );
-			pcFunc->m_sKey[0] = L'\0';
-			pcFunc->m_nLevel = nLevel++;
+			pcMenuTBL[menu.m_nMainMenuNum++] = CMainMenu::Create(T_NODE, F_NODE, nLevel++, L'\0', L"auto_add");
 		}
 		else {
 			// 末尾に追加を指定
 			nLevel = 1;
 		}
-		if (m_Common.m_sMainMenu.m_nMainMenuNum < MAX_MAINMENU) {
+		if (menu.m_nMainMenuNum < MAX_MAINMENU) {
 			// 共通設定
-			pcFunc = &pcMenuTBL[m_Common.m_sMainMenu.m_nMainMenuNum++];
-			pcFunc->m_nType = T_LEAF;
-			pcFunc->m_nFunc = F_OPTION;
-			pcFunc->m_sName[0] = L'\0';
-			pcFunc->m_sKey[0] = L'\0';
-			pcFunc->m_nLevel = nLevel;
+			pcMenuTBL[menu.m_nMainMenuNum++] = CMainMenu::Create(T_LEAF, F_OPTION, nLevel);
 		}
 		else {
 			// 登録数 over
@@ -1093,7 +1027,7 @@ bool CPropMainMenu::GetDataTree( HWND hwndTree, HTREEITEM htiTrg, int nLevel )
 }
 
 /* メインメニュー設定をインポートする */
-void CPropMainMenu::Import( HWND hwndDlg )
+void CPropMainMenu::Import( cxx::WindowMessage::Handle hwndDlg )
 {
 	CImpExpMainMenu	cImpExp( m_Common );
 
@@ -1106,11 +1040,14 @@ void CPropMainMenu::Import( HWND hwndDlg )
 }
 
 /* メインメニュー設定をエクスポートする */
-void CPropMainMenu::Export( HWND hwndDlg )
+void CPropMainMenu::Export( cxx::WindowMessage::Handle hwndDlg )
 {
 	CImpExpMainMenu	cImpExp( m_Common );
 
-	GetData( hwndDlg );
+	if (!GetData(hwndDlg)) {
+		ErrorMessage(hwndDlg, L"%ls", LS(STR_PROPCOMMAINMENU_ERR1));
+		return;
+	}
 
 	// エクスポート
 	if (!cImpExp.ExportUI( G_AppInstance(), hwndDlg )) {
@@ -1119,83 +1056,69 @@ void CPropMainMenu::Export( HWND hwndDlg )
 	}
 }
 
-// ツリーのコピー
-//		fChildがtrueの時はdstの子としてコピー, そうでなければdstの兄弟としてdstの後ろにコピー
-//		fOnryOneがtrueの時は1つだけコピー（子があったらコピー）
-static HTREEITEM TreeCopy( HWND hwndTree, HTREEITEM dst, HTREEITEM src, bool fChild, bool fOnryOne )
+// 子孫を含めて複製できなければ、作成途中のツリーだけを取り消す。
+static HTREEITEM CopyMenuTree(cxx::WindowMessage::Handle tree, HTREEITEM parent,
+	HTREEITEM after, HTREEITEM source)
 {
-	HTREEITEM		s;
-	HTREEITEM		ts;
-	HTREEITEM		td = nullptr;
-	TV_INSERTSTRUCT	tvis;		// 挿入用
-	TV_ITEM			tvi;		// 取得用
-	int				n = 0;
-	const int		MAX_LABEL_CCH = 256+10;
-	WCHAR			szLabel[MAX_LABEL_CCH];
+	WCHAR label[MAX_MAIN_MENU_NAME_LEN + 10]{};
+	TV_ITEM item{};
+	item.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN | TVIF_STATE;
+	item.hItem = source;
+	item.pszText = label;
+	item.cchTextMax = static_cast<int>(std::size(label));
+	item.stateMask = TVIS_EXPANDED;
+	if (!TreeView_GetItem(tree, &item)) return nullptr;
 
-	for (s = src; s != nullptr; s = fOnryOne ? nullptr:TreeView_GetNextSibling( hwndTree, s )) {
-		tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-		tvi.hItem = s;
-		tvi.pszText = szLabel;
-		tvi.cchTextMax = MAX_LABEL_CCH;
-		if (!TreeView_GetItem( hwndTree, &tvi )) {
-			// Error
-			break;
-		}
-		tvis.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
-		if (fChild || n != 0) {
-			// dstの子供として作成
-			tvis.hParent = dst;
-			tvis.hInsertAfter = TVI_LAST;
-		}
-		else {
-			//	dstの兄弟として作成
-			tvis.hParent = TreeView_GetParent( hwndTree, dst );
-			tvis.hInsertAfter = dst;
-		}
-		tvis.item.pszText = szLabel;
-		tvis.item.lParam = tvi.lParam;
-		tvis.item.cChildren = tvi.cChildren;
-		td = TreeView_InsertItem( hwndTree, &tvis );	//	Itemの作成
+	TV_INSERTSTRUCT insert{};
+	insert.hParent = parent;
+	insert.hInsertAfter = after;
+	insert.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_CHILDREN;
+	insert.item.pszText = label;
+	insert.item.lParam = item.lParam;
+	insert.item.cChildren = item.cChildren;
+	const auto copy = TreeView_InsertItem(tree, &insert);
+	if (!copy) return nullptr;
 
-		if (tvi.cChildren) {
-			ts = TreeView_GetChild( hwndTree, s );	//	子の取得
-			if (ts != nullptr) {
-				TreeCopy( hwndTree, td, ts, true, false );
-			}
-			// 展開
-			if (tvi.state & TVIS_EXPANDEDONCE) {
-				TreeView_Expand( hwndTree, td, TVE_EXPAND );
-			}
+	for (auto child = TreeView_GetChild(tree, source); child; child = TreeView_GetNextSibling(tree, child)) {
+		if (!CopyMenuTree(tree, copy, TVI_LAST, child)) {
+			TreeView_DeleteItem(tree, copy);
+			return nullptr;
 		}
-		n++;
 	}
-
-	return td;
+	if (item.state & TVIS_EXPANDED) TreeView_Expand(tree, copy, TVE_EXPAND);
+	return copy;
 }
 
-// 表示用データの作成（アクセスキー付加）
-static const WCHAR* MakeDispLabel( SMainMenuWork* pFunc )
+HTREEITEM CPropMainMenu::MainMenuDraft::Move(cxx::WindowMessage::Handle tree, HTREEITEM destination,
+	HTREEITEM source, bool asChild)
 {
-	static	WCHAR	szLabel[MAX_MAIN_MENU_NAME_LEN + 10];
-
-	if (pFunc->m_sKey[0]) {
-		auto_snprintf_s( szLabel, MAX_MAIN_MENU_NAME_LEN + 10, L"%ls%ls(%ls)",
-			pFunc->m_bDupErr ? L">" : L"",
-			pFunc->m_sName.substr(0, MAX_MAIN_MENU_NAME_LEN).c_str(), pFunc->m_sKey);
+	if (moving) return nullptr;
+	// 複製・削除の通知では両方のツリーが同じ項目 ID を指す。
+	moving = true;
+	const auto parent = asChild ? destination : TreeView_GetParent(tree, destination);
+	auto copy = CopyMenuTree(tree, parent, asChild ? TVI_LAST : destination, source);
+	if (copy && !TreeView_DeleteItem(tree, source)) {
+		TreeView_DeleteItem(tree, copy);
+		copy = nullptr;
 	}
-	else {
-		auto_snprintf_s( szLabel, MAX_MAIN_MENU_NAME_LEN + 10, L"%ls%ls",
-			pFunc->m_bDupErr ? L">" : L"",
-			pFunc->m_sName.substr(0, MAX_MAIN_MENU_NAME_LEN).c_str() );
-	}
-
-	return szLabel;
+	moving = false;
+	return copy;
 }
+
+// メニュー検査一回分の集計。子メニューまで同じ集計を渡す。
+class CPropMainMenu::MenuCheck final {
+	friend class CPropMainMenu;
+	bool bOptionOk = false;
+	int nMenuNum = 0;
+	int nTopNum = 0;
+	int nDupErrNum = 0;
+	int nNoSetErrNum = 0;
+	HTREEITEM htiErr = nullptr;
+};
 
 // メニューの検査
 bool CPropMainMenu::Check_MainMenu( 
-	HWND	hwndTree,		// handle to TreeView
+	cxx::WindowMessage::Handle	hwndTree,		// handle to TreeView
 	std::wstring&	sErrMsg			// エラーメッセージ
 )
 {
@@ -1205,25 +1128,19 @@ bool CPropMainMenu::Check_MainMenu(
 	
 	htiItem = TreeView_GetRoot( hwndTree );
 
-	bool bRet = Check_MainMenu_Sub( hwndTree, htiItem, 0, sErrMsg );
-	return bRet;
+	MenuCheck check;
+	return Check_MainMenu_Sub(hwndTree, htiItem, 0, sErrMsg, check);
 }
 
 // メニューの検査 TreeViewの 1 level
 bool CPropMainMenu::Check_MainMenu_Sub(
-	HWND		hwndTree,		// handle to dialog box
+	cxx::WindowMessage::Handle		hwndTree,		// handle to dialog box
 	HTREEITEM 	htiTrg,			// ターゲット
 	int 		nLevel,
-	std::wstring&	sErrMsg )
+	std::wstring& sErrMsg, MenuCheck& check)
 {
-	// 検査用
-	static	bool		bOptionOk;		// 「共通設定」
-	static	int 		nMenuNum;		// メニュー項目数		最大 MAX_MAINMENU
-	static	int 		nTopNum;		// トップレベル項目数	最大 MAX_MAINMENU_TOP
-	static	int 		nDupErrNum;		// 重複エラー個数
-	static	int 		nNoSetErrNum;	// 未設定エラー個数
-	static	HTREEITEM	htiErr;
-	//
+	const auto draft = m_mainMenuDraft;
+	if (!draft) return false;
 	bool			bRet = true;
 	EMainMenuType	nType;
 	HTREEITEM		s;
@@ -1232,18 +1149,11 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 	SMainMenuWork*	pFuncWk;						// 機能(work)
 	std::map< WCHAR, HTREEITEM >	mKey;			// 重複エラー検出用
 
-	if (nLevel == 0) {
-		bOptionOk = false;
-		nMenuNum = nTopNum = nDupErrNum = nNoSetErrNum = 0;
-		htiErr = nullptr;
-	}
-	mKey.clear();
-
 	for (s = htiTrg; s != nullptr; s = TreeView_GetNextSibling( hwndTree, s )) {
 		// メニュー数のカウント
-		nMenuNum++;
+		check.nMenuNum++;
 		if (nLevel == 0) {
-			nTopNum++;
+			check.nTopNum++;
 		}
 		tvi.mask = TVIF_HANDLE | TVIF_PARAM | TVIF_CHILDREN;
 		tvi.hItem = s;
@@ -1252,7 +1162,11 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 			sErrMsg = LS(STR_PROPCOMMAINMENU_ERR1);
 			return false;
 		}
-		pFuncWk = &msMenu[(int)tvi.lParam];
+		pFuncWk = draft->Find(tvi.lParam);
+		if (!pFuncWk) {
+			sErrMsg = LS(STR_PROPCOMMAINMENU_ERR1);
+			return false;
+		}
 		switch (pFuncWk->m_nFunc) {
 		case F_NODE:
 			nType = T_NODE;
@@ -1269,7 +1183,7 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 			}
 			else {
 				if (pFuncWk->m_nFunc == F_OPTION) {
-					bOptionOk = true;
+					check.bOptionOk = true;
 				}
 				nType = T_LEAF;
 			}
@@ -1278,13 +1192,13 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 		if (pFuncWk->m_sKey[0] == '\0') {
 			if (nType == T_NODE || nType == T_LEAF) {
 				// 未設定
-				if (nNoSetErrNum == 0) {
-					if (htiErr == nullptr) {
-						htiErr = s;
+				if (check.nNoSetErrNum == 0) {
+					if (check.htiErr == nullptr) {
+						check.htiErr = s;
 					}
 				}
 				TreeView_SelectItem( hwndTree, s );
-				nNoSetErrNum++;
+				check.nNoSetErrNum++;
 			}
 		}
 		else {
@@ -1296,25 +1210,25 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 					// 目印クリア
 					pFuncWk->m_bDupErr = false;
 					tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
-					tvi.pszText =  const_cast<WCHAR*>( MakeDispLabel( pFuncWk ) );
+					tvi.pszText =  pFuncWk->DisplayLabel();
 					TreeView_SetItem( hwndTree , &tvi );		//	キー設定結果を反映
 				}
 			}
 			else {
 				// 重複エラー
-				if (nDupErrNum == 0) {
-					if (htiErr == nullptr) {
-						htiErr = mKey[pFuncWk->m_sKey[0]];
+				if (check.nDupErrNum == 0) {
+					if (check.htiErr == nullptr) {
+						check.htiErr = mKey[pFuncWk->m_sKey[0]];
 					}
 				}
 				TreeView_SelectItem( hwndTree, mKey[pFuncWk->m_sKey[0]] );
 
-				nDupErrNum++;
+				check.nDupErrNum++;
 
 				// 目印設定
 				pFuncWk->m_bDupErr = true;
 				tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
-				tvi.pszText = const_cast<WCHAR*>( MakeDispLabel( pFuncWk ) );
+				tvi.pszText = pFuncWk->DisplayLabel();
 				TreeView_SetItem( hwndTree , &tvi );		//	キー設定結果を反映
 
 				// 目印設定（元分）
@@ -1325,10 +1239,15 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 					sErrMsg = LS(STR_PROPCOMMAINMENU_ERR1);
 					return false;
 				}
-				if (!msMenu[(int)tvi.lParam].m_bDupErr) {
-					msMenu[(int)tvi.lParam].m_bDupErr = true;
+				auto* original = draft->Find(tvi.lParam);
+				if (!original) {
+					sErrMsg = LS(STR_PROPCOMMAINMENU_ERR1);
+					return false;
+				}
+				if (!original->m_bDupErr) {
+					original->m_bDupErr = true;
 					tvi.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
-					tvi.pszText = const_cast<WCHAR*>( MakeDispLabel( &msMenu[(int)tvi.lParam] ) );
+					tvi.pszText = original->DisplayLabel();
 					TreeView_SetItem( hwndTree , &tvi );		//	キー設定結果を反映
 				}
 			}
@@ -1336,7 +1255,7 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 		if (tvi.cChildren) {
 			ts = TreeView_GetChild( hwndTree, s );	//	子の取得
 			if (ts != nullptr) {
-				if (!Check_MainMenu_Sub( hwndTree, ts, nLevel+1, sErrMsg )) {
+				if (!Check_MainMenu_Sub( hwndTree, ts, nLevel+1, sErrMsg, check )) {
 					// 内部エラー
 					return false;
 				}
@@ -1346,29 +1265,29 @@ bool CPropMainMenu::Check_MainMenu_Sub(
 
 	if (nLevel == 0) {
 		sErrMsg.clear();
-		if (!bOptionOk) {
+		if (!check.bOptionOk) {
 			sErrMsg += LS(STR_PROPCOMMAINMENU_ERR2);
 			bRet = false;
 		}
-		if (nTopNum > MAX_MAINMENU_TOP) {
+		if (check.nTopNum > MAX_MAINMENU_TOP) {
 			sErrMsg += LS(STR_PROPCOMMAINMENU_ERR3);
 			bRet = false;
 		}
-		if (nMenuNum > MAX_MAINMENU) {
+		if (check.nMenuNum > MAX_MAINMENU) {
 			sErrMsg += LS(STR_PROPCOMMAINMENU_ERR4);
 			bRet = false;
 		}
-		if (nDupErrNum > 0) {
+		if (check.nDupErrNum > 0) {
 			sErrMsg += LS(STR_PROPCOMMAINMENU_ERR5);
 			bRet = false;
 		}
-		if (nNoSetErrNum > 0) {
+		if (check.nNoSetErrNum > 0) {
 			sErrMsg += LS(STR_PROPCOMMAINMENU_ERR6);
 			bRet = false;
 		}
-		if (htiErr != nullptr) {
-			TreeView_SelectItem( hwndTree, htiErr );
-			TreeView_SelectSetFirstVisible( hwndTree, htiErr );
+		if (check.htiErr != nullptr) {
+			TreeView_SelectItem( hwndTree, check.htiErr );
+			TreeView_SelectSetFirstVisible( hwndTree, check.htiErr );
 		}
 	}
 	return bRet;

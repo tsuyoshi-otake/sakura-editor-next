@@ -61,10 +61,6 @@ std::wstring JoinWindowsPath(std::wstring_view directory, std::wstring_view chil
 	return result;
 }
 
-ProfileBootstrapSnapshotResult Failed(ProfileBootstrapSnapshotStatus status)
-{
-	return { status, std::nullopt };
-}
 
 } // namespace
 
@@ -100,13 +96,13 @@ ProfileBootstrapSnapshotResult ResolveProfileBootstrapSnapshot(
 	std::wstring_view profileDirectory)
 {
 	if (!IsCanonicalProfileAuthorityId(profileId)) {
-		return Failed(ProfileBootstrapSnapshotStatus::InvalidProfileId);
+		return ProfileBootstrapSnapshotResult(ProfileBootstrapSnapshotStatus::InvalidProfileId);
 	}
 	if (authorityGeneration == 0) {
-		return Failed(ProfileBootstrapSnapshotStatus::InvalidAuthorityGeneration);
+		return ProfileBootstrapSnapshotResult(ProfileBootstrapSnapshotStatus::InvalidAuthorityGeneration);
 	}
 	if (!IsNormalizedAbsoluteWindowsDirectory(profileDirectory)) {
-		return Failed(ProfileBootstrapSnapshotStatus::InvalidProfileDirectory);
+		return ProfileBootstrapSnapshotResult(ProfileBootstrapSnapshotStatus::InvalidProfileDirectory);
 	}
 
 	auto profileHome = ::platform::uri::Uri::FromWindowsPath(profileDirectory);
@@ -117,14 +113,14 @@ ProfileBootstrapSnapshotResult ResolveProfileBootstrapSnapshot(
 	auto globalStorage = ::platform::uri::Uri::FromWindowsPath(
 		JoinWindowsPath(profileDirectory, L".sakura-platform\\globalStorage"));
 	if (!profileHome || !settings || !tasks || !keybindings || !snippets || !globalStorage) {
-		return Failed(ProfileBootstrapSnapshotStatus::InvalidResourceIdentity);
+		return ProfileBootstrapSnapshotResult(ProfileBootstrapSnapshotStatus::InvalidResourceIdentity);
 	}
 
 	ProfileBootstrapResourceUris resources(
-		std::move(*profileHome.value), std::move(*settings.value), std::move(*tasks.value),
-		std::move(*keybindings.value), std::move(*snippets.value), std::move(*globalStorage.value));
-	return { ProfileBootstrapSnapshotStatus::Resolved,
-		ProfileBootstrapSnapshot(std::move(profileId), authorityGeneration, std::move(resources)) };
+		std::move(profileHome).TakeValue(), std::move(settings).TakeValue(), std::move(tasks).TakeValue(),
+		std::move(keybindings).TakeValue(), std::move(snippets).TakeValue(), std::move(globalStorage).TakeValue());
+	return ProfileBootstrapSnapshotResult(
+		ProfileBootstrapSnapshot(std::move(profileId), authorityGeneration, std::move(resources)));
 }
 
 } // namespace platform::profiles

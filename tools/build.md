@@ -588,7 +588,10 @@ runnerのDebug出力（生成runnerは`build/components/msvc-x64-debug/<id>/bin/
 `refresh-runtime`は既存selectorのsilent deleteを拒否します。意味を維持した名称変更は
 `--remap stable-test-id=runner-id::selector`で、意図的に削除したテストは`--retire stable-test-id`で
 明示し、retireしたIDはcommit messageに列挙します。まだdiscoverされるテストのretireは
-`TEST_RETIRE_LIVE`で拒否します。新規selectorは保証追加としてstable ID集合へ加わります。更新後は
+`TEST_RETIRE_LIVE`で拒否します。無効なテストを有効なselectorへ戻す場合は、同じIDの
+`--remap`と`--enable stable-test-id`を両方指定します。逆方向の無効化、未使用のID、
+状態が変わらない指定は拒否します。`compare`は引き続き状態変更を差分として報告します。
+新規selectorは保証追加としてstable ID集合へ加わります。更新後は
 必ず`verify-runtime`を実行し、すべてのrunnerでmissing／unexpectedがともに0であることを確認します。
 `collect`は1 runner分を新しい`tests1:` IDで作り直すため、`refresh-runtime`が管理する台帳への
 上書きを`TEST_INVENTORY_COLLECT_WOULD_DROP`で拒否します（#324）。

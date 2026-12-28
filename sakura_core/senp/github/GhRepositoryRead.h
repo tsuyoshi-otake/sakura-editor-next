@@ -9,6 +9,7 @@
 #include <sakura/serialization/JsoncDocument.h>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -71,11 +72,13 @@ public:
 	[[nodiscard]] const std::optional<std::uint64_t>& RetryAfterUnixSeconds() const noexcept { return m_retryAfterUnixSeconds; }
 	//! The DOM the validating parse built, moved out so the projection parses
 	//! the page zero additional times. Present only on `Succeeded`.
-	void SetDocument(platform::serialization::JsoncValue document) { m_document = std::move(document); }
-	[[nodiscard]] std::optional<platform::serialization::JsoncValue> TakeDocument() noexcept
+	//! The DOM owns a map whose move may allocate on MSVC. Allocate its owner
+	//! while the read can still fail, then transfer it without moving the DOM.
+	void SetDocument(platform::serialization::JsoncValue document)
 	{
-		return std::exchange(m_document, std::nullopt);
+		m_document = std::make_unique<platform::serialization::JsoncValue>(std::move(document));
 	}
+	[[nodiscard]] auto TakeDocument() noexcept { return std::move(m_document); }
 private:
 	GhRepositoryResponseStatus m_status{ GhRepositoryResponseStatus::InvalidRequest };
 	int m_httpStatus{};
@@ -86,7 +89,7 @@ private:
 	std::optional<std::uint32_t> m_retryAfterSeconds;
 	std::optional<std::uint64_t> m_rateLimitResetUnixSeconds;
 	std::optional<std::uint64_t> m_retryAfterUnixSeconds;
-	std::optional<platform::serialization::JsoncValue> m_document;
+	std::unique_ptr<platform::serialization::JsoncValue> m_document;
 };
 
 //! Executes a policy-built request through a verified account lease, then

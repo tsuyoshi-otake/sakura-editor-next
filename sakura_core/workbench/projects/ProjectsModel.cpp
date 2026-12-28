@@ -9,6 +9,7 @@
 #include "workbench/projects/RemoteProjectCatalogIdentity.h"
 
 #include <algorithm>
+#include <utility>
 #include <cwctype>
 #include <filesystem>
 
@@ -18,23 +19,23 @@ namespace {
 bool IsCurrentProject(const ProjectEntry& project,
 	const config::WorkspaceContextSnapshot& workspace) noexcept
 {
-	if (project.kind == EProjectKind::Workspace) {
-		return workspace.kind == config::EWorkspaceKind::Workspace
-			&& workspace.workspaceConfigUri
+	if (project.Kind() == EProjectKind::Workspace) {
+		return workspace.Kind() == config::EWorkspaceKind::Workspace
+			&& workspace.WorkspaceConfigUri()
 			&& platform::uri::UriIdentityService::IsEqual(
-				project.uri, *workspace.workspaceConfigUri);
+				project.Uri(), *workspace.WorkspaceConfigUri());
 	}
-	return workspace.kind == config::EWorkspaceKind::Folder
-		&& workspace.folders.size() == 1
-		&& platform::uri::UriIdentityService::IsEqual(project.uri, workspace.folders.front().uri);
+	return workspace.Kind() == config::EWorkspaceKind::Folder
+		&& workspace.Folders().size() == 1
+		&& platform::uri::UriIdentityService::IsEqual(project.Uri(), workspace.Folders().front().uri);
 }
 
 std::wstring ProjectDescription(
 	const ProjectEntry& project, const bool current, const ProjectsTexts& texts)
 {
-	if (current) return std::wstring(project.kind == EProjectKind::Folder
+	if (current) return std::wstring(project.Kind() == EProjectKind::Folder
 		? texts.currentFolder : texts.currentWorkspace);
-	return std::wstring(project.kind == EProjectKind::Folder ? texts.folder : texts.workspace);
+	return std::wstring(project.Kind() == EProjectKind::Folder ? texts.folder : texts.workspace);
 }
 
 std::wstring FormatCount(const std::wstring_view format, const std::size_t count)
@@ -95,26 +96,26 @@ std::wstring WorktreeDescription(const agent::AgentWorktreeRow& worktree,
 
 std::wstring ProjectDisplayName(const ProjectEntry& project)
 {
-	if (project.remoteIdentity) {
-		const auto& path = project.uri.Path();
+	if (project.RemoteIdentity()) {
+		const auto& path = project.Uri().Path();
 		auto name = path == L"/" ? path : path.substr(path.rfind(L'/') + 1);
 		constexpr std::wstring_view extension = L".code-workspace";
-		if (project.kind == EProjectKind::Workspace && name.size() > extension.size()
+		if (project.Kind() == EProjectKind::Workspace && name.size() > extension.size()
 			&& name.ends_with(extension)) name.resize(name.size() - extension.size());
-		return project_catalog::RemoteLabel(project.label.value_or(name), *project.remoteIdentity);
+		return project_catalog::RemoteLabel(project.Label().value_or(name), *project.RemoteIdentity());
 	}
-	if (project.label) return *project.label;
-	if (const auto path = project.uri.ToWindowsPath(); path.value) {
-		std::filesystem::path native(*path.value);
+	if (project.Label()) return *project.Label();
+	if (const auto path = project.Uri().ToWindowsPath(); path.Value()) {
+		std::filesystem::path native(*path.Value());
 		auto name = native.filename().wstring();
-		if (project.kind == EProjectKind::Workspace
+		if (project.Kind() == EProjectKind::Workspace
 			&& _wcsicmp(native.extension().c_str(), L".code-workspace") == 0) {
 			name = native.stem().wstring();
 		}
 		if (name.empty()) name = native.root_name().wstring();
 		if (!name.empty()) return name;
 	}
-	return project.uri.ToString();
+	return project.Uri().ToString();
 }
 
 std::wstring ProjectWorktreeBranchLabel(
@@ -157,52 +158,28 @@ ProjectBranchSummary SummarizeProjectBranches(
 	const bool truncated,
 	const ProjectsTexts& texts)
 {
-	ProjectBranchSummary result;
-	result.repositoryCount = observations.size();
-	if (!complete) {
-		result.label = texts.loadingGit;
-		return result;
+	using Status = EProjectBranchSummaryStatus;
+	const auto count = observations.size();
+	if (!complete || std::ranges::any_of(observations, &ProjectRepositoryBranchObservation::IsPending)) {
+		return { Status::Loading, texts.loadingGit, count };
 	}
-	if (truncated) {
-		result.status = EProjectBranchSummaryStatus::Bounded;
-		result.label = FormatCount(texts.repositoriesFormat, observations.size());
-		return result;
-	}
-	if (observations.empty()) {
-		result.status = EProjectBranchSummaryStatus::NoRepository;
-		result.label = texts.noGit;
-		return result;
-	}
-	if (std::ranges::any_of(observations, [](const auto& observation) {
-		return observation.unavailable;
-	})) {
-		result.status = EProjectBranchSummaryStatus::Unavailable;
-		result.label = texts.gitUnavailable;
-		return result;
+	if (truncated) return { Status::Bounded, FormatCount(texts.repositoriesFormat, count), count };
+	if (std::ranges::any_of(observations, &ProjectRepositoryBranchObservation::IsUnavailable)) {
+		return { Status::Unavailable, texts.gitUnavailable, count };
 	}
 	std::vector<std::wstring_view> labels;
 	labels.reserve(observations.size());
 	for (const auto& observation : observations) {
-		if (!observation.succeeded || observation.label.empty()) continue;
+		if (observation.Label().empty()) continue;
 		if (std::ranges::find_if(labels, [&observation](const auto existing) {
-			return CaseInsensitiveEqual{}(existing, observation.label);
+			return CaseInsensitiveEqual{}(existing, observation.Label());
 		}) == labels.end()) {
-			labels.push_back(observation.label);
+			labels.push_back(observation.Label());
 		}
 	}
-	if (labels.empty()) {
-		result.status = EProjectBranchSummaryStatus::NoRepository;
-		result.label = texts.noGit;
-		return result;
-	}
-	if (labels.size() == 1) {
-		result.status = EProjectBranchSummaryStatus::Ready;
-		result.label.assign(labels.front());
-		return result;
-	}
-	result.status = EProjectBranchSummaryStatus::Mixed;
-	result.label = FormatCount(texts.branchesFormat, labels.size());
-	return result;
+	if (labels.empty()) return { Status::NoRepository, texts.noGit, count };
+	if (labels.size() == 1) return { Status::Ready, std::wstring(labels.front()), count };
+	return { Status::Mixed, FormatCount(texts.branchesFormat, labels.size()), count };
 }
 
 ProjectBranchDiscoveryPlan PlanProjectBranchDiscovery(
@@ -210,58 +187,49 @@ ProjectBranchDiscoveryPlan PlanProjectBranchDiscovery(
 	const std::size_t maximumRepositoriesPerProject,
 	const std::size_t maximumRequests)
 {
-	ProjectBranchDiscoveryPlan result;
-	result.truncatedProjects.resize(targets.size(), false);
+	std::vector<ProjectBranchDiscoveryRequest> requests;
+	std::vector<bool> truncated(targets.size(), false);
 	if (maximumRepositoriesPerProject == 0 || maximumRequests == 0) {
 		for (std::size_t index = 0; index < targets.size(); ++index) {
-			result.truncatedProjects[index] = !targets[index].repositoryRoots.empty();
+			truncated[index] = !targets[index].repositoryRoots.empty();
 		}
-		return result;
+		return { {}, std::move(truncated) };
 	}
-	std::vector<std::vector<std::wstring>> roots(targets.size());
-	for (std::size_t index = 0; index < targets.size(); ++index) {
-		for (const auto& root : targets[index].repositoryRoots) {
-			if (root.empty() || std::ranges::find_if(roots[index], [&root](const auto& existing) {
-				return CaseInsensitiveEqual{}(existing, root);
-			}) != roots[index].end()) continue;
-			if (roots[index].size() == maximumRepositoriesPerProject) {
-				result.truncatedProjects[index] = true;
-				continue;
-			}
-			roots[index].push_back(root);
-		}
-	}
+
+	// A round visits only projects still holding a root. This bounds work by
+	// the actual number of candidates even when the configured limit is large.
+	std::vector<std::vector<std::wstring_view>> roots(targets.size());
 	std::vector<std::size_t> order;
 	order.reserve(targets.size());
 	for (std::size_t index = 0; index < targets.size(); ++index) {
-		if (targets[index].currentProject) order.push_back(index);
+		for (const auto& root : targets[index].repositoryRoots) {
+			if (root.empty() || std::ranges::any_of(roots[index], [&root](const auto existing) {
+				return CaseInsensitiveEqual{}(existing, root);
+			})) continue;
+			if (roots[index].size() == maximumRepositoriesPerProject) {
+				truncated[index] = true;
+				break;
+			}
+			roots[index].push_back(root);
+		}
+		if (!roots[index].empty() && targets[index].currentProject) order.push_back(index);
 	}
 	for (std::size_t index = 0; index < targets.size(); ++index) {
-		if (!targets[index].currentProject) order.push_back(index);
+		if (!roots[index].empty() && !targets[index].currentProject) order.push_back(index);
 	}
-	for (std::size_t repositoryIndex = 0; repositoryIndex < maximumRepositoriesPerProject; ++repositoryIndex) {
-		for (const auto projectIndex : order) {
-			if (repositoryIndex >= roots[projectIndex].size()) continue;
-			if (result.requests.size() == maximumRequests) {
-				result.truncatedProjects[projectIndex] = true;
+	for (std::size_t repository = 0; !order.empty(); ++repository) {
+		std::size_t remaining = 0;
+		for (const auto project : order) {
+			if (requests.size() == maximumRequests) {
+				truncated[project] = true;
 				continue;
 			}
-			result.requests.push_back({
-				.projectIndex = projectIndex,
-				.repositoryIndex = repositoryIndex,
-				.identity = targets[projectIndex].identity,
-				.repositoryRoot = roots[projectIndex][repositoryIndex],
-			});
+			requests.emplace_back(project, repository, targets[project].identity, std::wstring(roots[project][repository]));
+			if (repository + 1 < roots[project].size()) order[remaining++] = project;
 		}
+		order.resize(remaining);
 	}
-	for (std::size_t projectIndex = 0; projectIndex < roots.size(); ++projectIndex) {
-		const auto scheduled = std::ranges::count_if(result.requests,
-			[projectIndex](const auto& request) { return request.projectIndex == projectIndex; });
-		if (static_cast<std::size_t>(scheduled) < roots[projectIndex].size()) {
-			result.truncatedProjects[projectIndex] = true;
-		}
-	}
-	return result;
+	return { std::move(requests), std::move(truncated) };
 }
 
 std::optional<std::size_t> CurrentProjectIndex(const std::span<const ProjectEntry> projects,
@@ -270,8 +238,8 @@ std::optional<std::size_t> CurrentProjectIndex(const std::span<const ProjectEntr
 {
 	for (std::size_t index = 0; index < projects.size(); ++index) {
 		const auto& project = projects[index];
-		if (connectedRemote || project.remoteIdentity) {
-			if (connectedRemote == project.remoteIdentity) return index;
+		if (connectedRemote || project.RemoteIdentity()) {
+			if (connectedRemote == project.RemoteIdentity()) return index;
 		} else if (IsCurrentProject(project, workspace)) return index;
 	}
 	return std::nullopt;
@@ -291,20 +259,21 @@ ProjectsProjection ProjectProjects(
 	const std::optional<std::size_t> preferredProjectIndex,
 	const std::optional<remote::RemoteProjectIdentity>& connectedRemote)
 {
-	ProjectsProjection result;
-	result.currentProjectIndex = CurrentProjectIndex(projects, workspace, connectedRemote);
-	result.rows.reserve(projects.size() + (worktrees ? worktrees->rows.size() + 1U : 0U)
-		+ (result.currentProjectIndex ? agents.size() : 0U));
+	std::vector<ProjectsRow> rows;
+	std::optional<std::size_t> selectedRowIndex;
+	const auto currentProjectIndex = CurrentProjectIndex(projects, workspace, connectedRemote);
+	rows.reserve(projects.size() + (worktrees ? worktrees->Rows().size() + 1U : 0U)
+		+ (currentProjectIndex ? agents.size() : 0U));
 	for (std::size_t projectIndex = 0; projectIndex < projects.size(); ++projectIndex) {
-		const bool current = result.currentProjectIndex
-			&& *result.currentProjectIndex == projectIndex;
-		const bool isRemote = projects[projectIndex].remoteIdentity.has_value();
+		const bool current = currentProjectIndex
+			&& *currentProjectIndex == projectIndex;
+		const bool isRemote = projects[projectIndex].RemoteIdentity().has_value();
 		const auto projectName = ProjectDisplayName(projects[projectIndex]);
 		std::wstring trailing;
 		if (isRemote) {
 			if (!current) trailing = texts.disconnected;
-		} else if (projectIndex < branchSummaries.size()) trailing = branchSummaries[projectIndex].label;
-		result.rows.push_back({
+		} else if (projectIndex < branchSummaries.size()) trailing = branchSummaries[projectIndex].Label();
+		rows.push_back({
 			.kind = EProjectsRowKind::Project,
 			.projectIndex = projectIndex,
 			.label = projectName,
@@ -317,12 +286,11 @@ ProjectsProjection ProjectProjects(
 
 		bool currentWorktreeEmitted = false;
 		std::size_t currentWorktree = 0;
-		if (worktrees != nullptr && worktrees->Succeeded()
-			&& worktrees->currentIndex && *worktrees->currentIndex < worktrees->rows.size()) {
-			currentWorktree = *worktrees->currentIndex;
-			const auto& currentRow = worktrees->rows[currentWorktree];
+		if (worktrees && worktrees->CurrentRow()) {
+			currentWorktree = *worktrees->CurrentIndex();
+			const auto& currentRow = *worktrees->CurrentRow();
 			const auto currentLabel = WorktreeLabel(currentRow);
-			result.rows.push_back({
+			rows.push_back({
 				.kind = EProjectsRowKind::CurrentWorktree,
 				.projectIndex = projectIndex,
 				.worktreeIndex = currentWorktree,
@@ -330,14 +298,14 @@ ProjectsProjection ProjectProjects(
 				.description = WorktreeDescription(currentRow, projectName, currentLabel, texts),
 				.currentProject = true,
 				.primaryWorktree = currentWorktree == 0,
-				.enabled = !currentRow.locked && !currentRow.prunable && !currentRow.bare,
+				.enabled = currentRow.CanActivate(),
 			});
 			currentWorktreeEmitted = true;
 		}
 
 		for (std::size_t agentIndex = 0; agentIndex < agents.size(); ++agentIndex) {
 			const auto& agent = agents[agentIndex];
-			result.rows.push_back({
+			rows.push_back({
 				.kind = EProjectsRowKind::Agent,
 				.projectIndex = projectIndex,
 				.agentIndex = agentIndex,
@@ -350,9 +318,9 @@ ProjectsProjection ProjectProjects(
 		}
 
 		if (!currentWorktreeEmitted) continue;
-		const auto hiddenCount = worktrees->rows.size() - 1U;
+		const auto hiddenCount = worktrees->Rows().size() - 1U;
 		if (hiddenCount == 0) continue;
-		result.rows.push_back({
+		rows.push_back({
 			.kind = EProjectsRowKind::WorktreesToggle,
 			.projectIndex = projectIndex,
 			.label = std::wstring(worktreesExpanded
@@ -362,11 +330,11 @@ ProjectsProjection ProjectProjects(
 			.expanded = worktreesExpanded,
 		});
 		if (!worktreesExpanded) continue;
-		for (std::size_t worktreeIndex = 0; worktreeIndex < worktrees->rows.size(); ++worktreeIndex) {
+		for (std::size_t worktreeIndex = 0; worktreeIndex < worktrees->Rows().size(); ++worktreeIndex) {
 			if (worktreeIndex == currentWorktree) continue;
-			const auto& worktree = worktrees->rows[worktreeIndex];
+			const auto& worktree = worktrees->Rows()[worktreeIndex];
 			const auto worktreeLabel = WorktreeLabel(worktree);
-			result.rows.push_back({
+			rows.push_back({
 				.kind = EProjectsRowKind::Worktree,
 				.projectIndex = projectIndex,
 				.worktreeIndex = worktreeIndex,
@@ -374,23 +342,23 @@ ProjectsProjection ProjectProjects(
 				.description = WorktreeDescription(worktree, projectName, worktreeLabel, texts),
 				.currentProject = true,
 				.primaryWorktree = worktreeIndex == 0,
-				.enabled = !worktree.locked && !worktree.prunable && !worktree.bare,
+				.enabled = worktree.CanActivate(),
 			});
 		}
 	}
 
 	if (preferredKind) {
-		for (std::size_t rowIndex = 0; rowIndex < result.rows.size(); ++rowIndex) {
-			const auto& row = result.rows[rowIndex];
+		for (std::size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
+			const auto& row = rows[rowIndex];
 			if (row.kind != *preferredKind) continue;
 			if (row.kind == EProjectsRowKind::Project && preferredProjectIndex
 				&& row.projectIndex != *preferredProjectIndex) {
 				continue;
 			}
 			if (row.worktreeIndex && worktrees
-				&& *row.worktreeIndex < worktrees->rows.size()
+				&& *row.worktreeIndex < worktrees->Rows().size()
 				&& !preferredWorktreeIdentity.empty()
-				&& worktrees->rows[*row.worktreeIndex].identity != preferredWorktreeIdentity) {
+				&& worktrees->Rows()[*row.worktreeIndex].identity != preferredWorktreeIdentity) {
 				continue;
 			}
 			if (row.kind == EProjectsRowKind::Agent && row.agentIndex
@@ -399,21 +367,21 @@ ProjectsProjection ProjectProjects(
 				&& agents[*row.agentIndex].identity != preferredAgentIdentity) {
 				continue;
 			}
-			result.selectedRowIndex = rowIndex;
+			selectedRowIndex = rowIndex;
 			break;
 		}
 	}
-	if (!result.selectedRowIndex && result.currentProjectIndex) {
-		const auto selected = std::ranges::find_if(result.rows, [&result](const auto& row) {
+	if (!selectedRowIndex && currentProjectIndex) {
+		const auto selected = std::ranges::find_if(rows, [currentProjectIndex](const auto& row) {
 			return row.kind == EProjectsRowKind::Project
-				&& row.projectIndex == *result.currentProjectIndex;
+				&& row.projectIndex == *currentProjectIndex;
 		});
-		if (selected != result.rows.end()) {
-			result.selectedRowIndex = static_cast<std::size_t>(selected - result.rows.begin());
+		if (selected != rows.end()) {
+			selectedRowIndex = static_cast<std::size_t>(selected - rows.begin());
 		}
 	}
-	if (!result.selectedRowIndex && !result.rows.empty()) result.selectedRowIndex = 0;
-	return result;
+	if (!selectedRowIndex && !rows.empty()) selectedRowIndex = 0;
+	return { std::move(rows), currentProjectIndex, selectedRowIndex };
 }
 
 AgentSessionsProjection ProjectAgentSessions(

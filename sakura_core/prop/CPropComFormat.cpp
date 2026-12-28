@@ -72,21 +72,8 @@ static const char *p_time_form[] = {
 };
 //@@@ 2002.01.12 add end
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropFormat::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropFormat::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
-void CPropFormat::ChangeDateExample( HWND hwndDlg )
+void CPropFormat::ChangeDateExample( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* ダイアログデータの取得 Format */
 	GetData( hwndDlg );
@@ -99,7 +86,7 @@ void CPropFormat::ChangeDateExample( HWND hwndDlg )
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_DFORM_EX, szText );
 	return;
 }
-void CPropFormat::ChangeTimeExample( HWND hwndDlg )
+void CPropFormat::ChangeTimeExample( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* ダイアログデータの取得 Format */
 	GetData( hwndDlg );
@@ -114,16 +101,12 @@ void CPropFormat::ChangeTimeExample( HWND hwndDlg )
 }
 
 /* Format メッセージ処理 */
-INT_PTR CPropFormat::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,	// message
-	WPARAM	wParam,	// first message parameter
-	LPARAM	lParam 	// second message parameter
-)
+INT_PTR CPropFormat::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD		wNotifyCode;
 	WORD		wID;
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 //	NM_UPDOWN*	pMNUD;
 //	int			idCtrl;
 //	int			nVal;
@@ -132,8 +115,6 @@ INT_PTR CPropFormat::DispatchEvent(
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Format */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		ChangeDateExample( hwndDlg );
 		ChangeTimeExample( hwndDlg );
@@ -197,7 +178,6 @@ INT_PTR CPropFormat::DispatchEvent(
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
 //		idCtrl = (int)wParam;
-		pNMHDR = (NMHDR*)lParam;
 //		pMNUD  = (NM_UPDOWN*)lParam;
 //		switch( idCtrl ){
 //		case ???????:
@@ -214,7 +194,7 @@ INT_PTR CPropFormat::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_FORMAT;
+				ActivatePage(ID_PROPCOM_PAGENUM_FORMAT);
 				return TRUE;
 			default:
 				break;
@@ -231,20 +211,8 @@ INT_PTR CPropFormat::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -253,7 +221,7 @@ INT_PTR CPropFormat::DispatchEvent(
 }
 
 /* ダイアログデータの設定 Format */
-void CPropFormat::SetData( HWND hwndDlg )
+void CPropFormat::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 見出し記号 */
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_MIDASHIKIGOU, m_Common.m_sFormat.m_szMidashiKigou );
@@ -289,7 +257,7 @@ void CPropFormat::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 Format */
-int CPropFormat::GetData( HWND hwndDlg )
+int CPropFormat::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 見出し記号 */
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_MIDASHIKIGOU, m_Common.m_sFormat.m_szMidashiKigou, int(std::size(m_Common.m_sFormat.m_szMidashiKigou)) );
@@ -328,7 +296,7 @@ int CPropFormat::GetData( HWND hwndDlg )
 //	From Here Sept. 10, 2000 JEPRO
 //	チェック状態に応じてダイアログボックス要素のEnable/Disableを
 //	適切に設定する
-void CPropFormat::EnableFormatPropInput( HWND hwndDlg )
+void CPropFormat::EnableFormatPropInput( cxx::WindowMessage::Handle hwndDlg )
 {
 	//	日付書式をカスタムにするかどうか
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_RADIO_DFORM_1 ) ){

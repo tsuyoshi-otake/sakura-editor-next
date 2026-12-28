@@ -19,19 +19,38 @@
 
 #include "StdAfx.h"
 #include "func/CKeyBind.h"
+#include <algorithm>
+#include <array>
+#include <variant>
 #include "env/CShareData.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "macro/CSMacroMgr.h"// 2002/2/10 aroka
 #include "mem/CNativeW.h"
 #include "config/system_constants.h"
 
-//! KEYDATAとほぼ同じ
-struct KEYDATAINIT {
-	short			m_nKeyCode;			//!< Key Code (0 for non-keybord button)
-	union {
-		const WCHAR*	m_pszKeyName;		//!< Key Name (for display)
-		UINT			m_nKeyNameId;		//!< String Resource Id ( 0x0000 - 0xFFFF )
-	};
-	EFunctionCode	m_nFuncCodeArr[8];	//!< Key Function Number
+namespace {
+
+//! KEYDATAとほぼ同じ。表示名と翻訳用リソース ID は別の型として扱う。
+class DefaultKeyBinding final {
+public:
+	using Functions = std::array<EFunctionCode, 8>;
+
+	constexpr DefaultKeyBinding(short code, const WCHAR* name, const Functions& functions) noexcept
+		: m_nKeyCode(code), m_name(name), m_nFuncCodeArr(functions) {}
+	constexpr DefaultKeyBinding(short code, UINT nameId, const Functions& functions) noexcept
+		: m_nKeyCode(code), m_name(nameId), m_nFuncCodeArr(functions) {}
+
+	[[nodiscard]] constexpr short KeyCode() const noexcept { return m_nKeyCode; }
+	void Install(KEYDATA& key) const;
+	void RefreshName(KEYDATA& key) const
+	{
+		if (const auto* id = std::get_if<UINT>(&m_name)) key.SetName(LS(*id));
+	}
+
+private:
+	const short m_nKeyCode;                       //!< Key Code (0 for non-keybord button)
+	const std::variant<const WCHAR*, UINT> m_name; //!< Key Name (for display) or String Resource Id (0x0000 - 0xFFFF)
+	const Functions m_nFuncCodeArr;               //!< Key Function Number
 //					m_nFuncCodeArr[0]	//                      Key
 //					m_nFuncCodeArr[1]	// Shift +              Key
 //					m_nFuncCodeArr[2]	//         Ctrl +       Key
@@ -42,13 +61,7 @@ struct KEYDATAINIT {
 //					m_nFuncCodeArr[7]	// Shift + Ctrl + Alt + Key
 };
 
-//実装補助
-/* KEYDATA配列にデータをセット */
-static void SetKeyNameArrVal(
-	DLLSHAREDATA*		pShareData,
-	int					nIdx,
-	const KEYDATAINIT*	pKeydata
-);
+} // namespace
 
 CKeyBind::CKeyBind()
 {
@@ -63,51 +76,27 @@ CKeyBind::~CKeyBind()
 */
 HACCEL CKeyBind::CreateAccerelator(
 		int			nKeyNameArrNum,
-		KEYDATA*	pKeyNameArr
+		const KEYDATA*	pKeyNameArr
 )
 {
-	ACCEL*	pAccelArr;
-	HACCEL	hAccel;
-	int		j, k;
-
-	// 機能が割り当てられているキーの数をカウント -> nAccelArrNum
-	int nAccelArrNum = 0;
-	for( int i = 0; i < nKeyNameArrNum; ++i ){
-		if( 0 != pKeyNameArr[i].m_nKeyCode ){
-			for( j = 0; j < 8; ++j ){
-				if( 0 != GetFuncCodeAt( pKeyNameArr[i], j ) ){
-					nAccelArrNum++;
-				}
-			}
+	std::vector<ACCEL> accelerators;
+	for (int i = 0; i < nKeyNameArrNum; ++i) {
+		const auto key = pKeyNameArr[i].KeyCode();
+		if (!key) continue;
+		for (int j = 0; j < 8; ++j) {
+			if (!GetFuncCodeAt(pKeyNameArr[i], j)) continue;
+			ACCEL entry{};
+			entry.fVirt = FNOINVERT | FVIRTKEY;
+			if (j & _SHIFT) entry.fVirt |= FSHIFT;
+			if (j & _CTRL) entry.fVirt |= FCONTROL;
+			if (j & _ALT) entry.fVirt |= FALT;
+			entry.key = key;
+			entry.cmd = static_cast<WORD>(key | (j << 8));
+			accelerators.push_back(entry);
 		}
 	}
-
-	if( nAccelArrNum <= 0 ){
-		/* 機能割り当てがゼロ */
-		return nullptr;
-	}
-	pAccelArr = new ACCEL[nAccelArrNum];
-	k = 0;
-	for( int i = 0; i < nKeyNameArrNum; ++i ){
-		if( 0 != pKeyNameArr[i].m_nKeyCode ){
-			for( j = 0; j < 8; ++j ){
-				if( 0 != GetFuncCodeAt( pKeyNameArr[i], j ) ){
-					pAccelArr[k].fVirt = FNOINVERT | FVIRTKEY;
-					pAccelArr[k].fVirt |= ( j & _SHIFT ) ? FSHIFT   : 0;
-					pAccelArr[k].fVirt |= ( j & _CTRL  ) ? FCONTROL : 0;
-					pAccelArr[k].fVirt |= ( j & _ALT   ) ? FALT     : 0;
-
-					pAccelArr[k].key = pKeyNameArr[i].m_nKeyCode;
-					pAccelArr[k].cmd = pKeyNameArr[i].m_nKeyCode | (((WORD)j)<<8) ;
-
-					k++;
-				}
-			}
-		}
-	}
-	hAccel = ::CreateAcceleratorTable( pAccelArr, nAccelArrNum );
-	delete [] pAccelArr;
-	return hAccel;
+	if (accelerators.empty()) return nullptr;
+	return ::CreateAcceleratorTable(accelerators.data(), static_cast<int>(accelerators.size()));
 }
 
 /*! アクラセレータ識別子に対応するコマンド識別子を返す．
@@ -115,27 +104,23 @@ HACCEL CKeyBind::CreateAccerelator(
 
 	@date 2007.02.22 ryoji デフォルト機能割り当てに関する処理を追加
 */
-EFunctionCode CKeyBind::GetFuncCode(
-		WORD		nAccelCmd,
-		int			nKeyNameArrNum,
-		KEYDATA*	pKeyNameArr,
-		BOOL		bGetDefFuncCode /* = TRUE */
-)
+EFunctionCode CKeyBind::GetFuncCode(WORD nAccelCmd, const CommonSetting_KeyBind& keys, BOOL bGetDefFuncCode)
 {
-	int nCmd = (int)LOBYTE(nAccelCmd);
-	int nSts = (int)HIBYTE(nAccelCmd);
-	if( nCmd == 0 ){ // mouse command
-		for( int i = 0; i < nKeyNameArrNum; ++i ){
-			if( nCmd == pKeyNameArr[i].m_nKeyCode ){
-				return GetFuncCodeAt( pKeyNameArr[i], nSts, bGetDefFuncCode );
-			}
+	const auto command = LOBYTE(nAccelCmd);
+	const int state = HIBYTE(nAccelCmd);
+	const int count = keys.m_nKeyNameArrNum;
+	if (count <= 0 || count >= static_cast<int>(std::size(keys.m_pKeyNameArr))) return F_DEFAULT;
+	if (command == 0) { // mouse command
+		for (int i = 0; i < count; ++i) {
+			if (keys.m_pKeyNameArr[i].KeyCode() == command)
+				return GetFuncCodeAt(keys.m_pKeyNameArr[i], state, bGetDefFuncCode);
 		}
-	}else{
-		// 2012.12.10 aroka キーコード検索時のループを除去
-		DLLSHAREDATA* pShareData = &GetDllShareData();
-		return GetFuncCodeAt( pKeyNameArr[pShareData->m_Common.m_sKeyBind.m_VKeyToKeyNameArr[nCmd]], nSts, bGetDefFuncCode );
+		return F_DEFAULT;
 	}
-	return F_DEFAULT;
+	// 逆引き表の未割り当て値や、別のキーを指した古いインデックスは使わない。
+	const auto index = keys.m_VKeyToKeyNameArr[command];
+	if (index >= count || keys.m_pKeyNameArr[index].KeyCode() != command) return F_DEFAULT;
+	return GetFuncCodeAt(keys.m_pKeyNameArr[index], state, bGetDefFuncCode);
 }
 
 /*!
@@ -147,9 +132,9 @@ EFunctionCode CKeyBind::GetFuncCode(
 int CKeyBind::CreateKeyBindList(
 	HINSTANCE		hInstance,		//!< [in] インスタンスハンドル
 	int				nKeyNameArrNum,	//!< [in]
-	KEYDATA*		pKeyNameArr,	//!< [out]
+	const KEYDATA*		pKeyNameArr,	//!< [in]
 	CNativeW&		cMemList,		//!<
-	CFuncLookup*	pcFuncLookup,	//!< [in] 機能番号→名前の対応を取る
+	const CFuncLookup*	pcFuncLookup,	//!< [in] 機能番号→名前の対応を取る
 	BOOL			bGetDefFuncCode //!< [in] ON:デフォルト機能割り当てを使う/OFF:使わない デフォルト:TRUE
 )
 {
@@ -188,7 +173,7 @@ int CKeyBind::CreateKeyBindList(
 				if( j & _ALT ){
 					cMemList.AppendString( pszALT );
 				}
-				cMemList.AppendString( pKeyNameArr[i].m_szKeyName );
+				cMemList.AppendString( pKeyNameArr[i].Name() );
 				//	Oct. 31, 2001 genta 
 				if( !pcFuncLookup->Funccode2Name(
 					iFunc,
@@ -260,7 +245,7 @@ int CKeyBind::CreateKeyBindList(
 bool CKeyBind::GetKeyStrSub(
 		int&		nKeyNameArrBegin,
 		int			nKeyNameArrEnd,
-		KEYDATA*	pKeyNameArr,
+		const KEYDATA*	pKeyNameArr,
 		int			nShiftState,
 		CNativeW&	cMemList,
 		int			nFuncId,
@@ -283,7 +268,7 @@ bool CKeyBind::GetKeyStrSub(
 			if( nShiftState & _ALT ){
 				cMemList.AppendString( pszALT );
 			}
-			cMemList.AppendString( pKeyNameArr[i].m_szKeyName );
+			cMemList.AppendString( pKeyNameArr[i].Name() );
 			nKeyNameArrBegin = i + 1;
 			return true;
 		}
@@ -300,7 +285,7 @@ bool CKeyBind::GetKeyStrSub(
 int CKeyBind::GetKeyStr(
 		[[maybe_unused]] HINSTANCE	hInstance,
 		int			nKeyNameArrNum,
-		KEYDATA*	pKeyNameArr,
+		const KEYDATA*	pKeyNameArr,
 		CNativeW&	cMemList,
 		int			nFuncId,
 		BOOL		bGetDefFuncCode /* = TRUE */
@@ -334,50 +319,19 @@ int CKeyBind::GetKeyStr(
 	@date 2007.02.22 ryoji デフォルト機能割り当てに関する処理を追加
 	@date 2007.11.04 genta 共通機能のサブルーチン化
 */
-int CKeyBind::GetKeyStrList(
-	[[maybe_unused]] HINSTANCE	hInstance,
-	int			nKeyNameArrNum,
-	KEYDATA*	pKeyNameArr,
-	CNativeW***	pppcMemList,
-	int			nFuncId,
-	BOOL		bGetDefFuncCode /* = TRUE */
-)
+std::vector<CNativeW> CKeyBind::GetKeyStrList(int count, const KEYDATA* keys, int function, BOOL useDefaults)
 {
-	int		i;
-	int		j;
-	int		nAssignedKeysNum;
-
-	nAssignedKeysNum = 0;
-	if( 0 == nFuncId ){
-		return 0;
-	}
-	for( j = 0; j < 8; ++j ){
-		for( i = 0; i < nKeyNameArrNum; ++i ){
-			if( nFuncId == GetFuncCodeAt( pKeyNameArr[i], j, bGetDefFuncCode ) ){
-				nAssignedKeysNum++;
-			}
+	std::vector<CNativeW> labels;
+	if (function == 0) return labels;
+	for (int state = 0; state < 8; ++state) {
+		int next = 0;
+		while (next < count) {
+			CNativeW label;
+			if (!GetKeyStrSub(next, count, keys, state, label, function, useDefaults)) break;
+			labels.push_back(std::move(label));
 		}
 	}
-	if( 0 == nAssignedKeysNum ){
-		return 0;
-	}
-	(*pppcMemList) = new CNativeW*[nAssignedKeysNum + 1];
-	for( i = 0; i < nAssignedKeysNum; ++i ){
-		(*pppcMemList)[i] = new CNativeW;
-	}
-	(*pppcMemList)[i] = nullptr;
-
-	nAssignedKeysNum = 0;
-	for( j = 0; j < 8; ++j ){
-		for( i = 0; i < nKeyNameArrNum; /* 1を加えてはいけない */ ){
-			//	2007.11.04 genta 共通機能のサブルーチン化
-			if( GetKeyStrSub( i, nKeyNameArrNum, pKeyNameArr, j,
-					*((*pppcMemList)[nAssignedKeysNum]), nFuncId, bGetDefFuncCode )){
-				nAssignedKeysNum++;
-			}
-		}
-	}
-	return nAssignedKeysNum;
+	return labels;
 }
 
 /*! アクセスキー付きの文字列の作成
@@ -387,44 +341,30 @@ int CKeyBind::GetKeyStrList(
 	@data 2013.12.09 novice アクセスキーと文字列の比較で小文字も有効にする
 	@date 2014.05.04 sLabelのバッファ長を300 => _MAX_PATH*2 + 30
 */
-WCHAR*	CKeyBind::MakeMenuLabel(const WCHAR* sName, const WCHAR* sKey)
+std::wstring CKeyBind::MakeMenuLabel(const WCHAR* sName, const WCHAR* sKey)
 {
-	const int MAX_LABEL_CCH = _MAX_PATH*2 + 30;
-	static	WCHAR	sLabel[MAX_LABEL_CCH];
-	const	WCHAR*	p;
+	std::wstring label(sName);
+	if (!sKey || !*sKey) return label;
 
-	if (sKey == nullptr || sKey[0] == L'\0') {
-		return const_cast<WCHAR*>( sName );
+	const auto settings = legacy::shareddata::RequireSharedDataCapabilities().Settings();
+	auto pos = std::wstring::npos;
+	if (!settings.MenuKeyParentheses()) {
+		// 欧文風、使用している文字をアクセスキーに
+		pos = label.find(*sKey);
+		if (pos == std::wstring::npos)
+			pos = label.find(static_cast<wchar_t>(_totlower(*sKey)));
 	}
-	else {
-		if( !GetDllShareData().m_Common.m_sMainMenu.m_bMainMenuKeyParentheses
-			  && (((p = wcschr( sName, sKey[0])) != nullptr) || ((p = wcschr( sName, _totlower(sKey[0]))) != nullptr)) ){
-			// 欧文風、使用している文字をアクセスキーに
-			wcscpy_s(sLabel, std::size(sLabel), sName );
-			sLabel[p-sName] = L'&';
-			wcscpy_s( sLabel + (p-sName) + 1, int(std::size(sLabel)), p );
-		}
-		else if( (p = wcschr( sName, L'(' )) != nullptr
-			  && (p = wcschr( p, sKey[0] )) != nullptr) {
-			// (付その後にアクセスキー
-			wcscpy_s(sLabel, std::size(sLabel), sName );
-			sLabel[p-sName] = L'&';
-			wcscpy_s( sLabel + (p-sName) + 1, int(std::size(sLabel)), p );
-		}
-		else if (wcscmp( sName + wcslen(sName) - 3, L"..." ) == 0) {
-			// 末尾...
-			wcscpy_s(sLabel, std::size(sLabel), sName );
-			sLabel[wcslen(sName) - 3] = '\0';						// 末尾の...を取る
-			wcscat_s( sLabel, L"(&" );
-			wcscat_s( sLabel, sKey );
-			wcscat_s( sLabel, L")..." );
-		}
-		else {
-			auto_snprintf_s(sLabel, std::size(sLabel), L"%s(&%s)", sName, sKey );
-		}
-
-		return sLabel;
+	if (pos == std::wstring::npos) {
+		const auto open = label.find(L'(');
+		if (open != std::wstring::npos) pos = label.find(*sKey, open);
 	}
+	if (pos != std::wstring::npos) {
+		label.insert(pos, 1, L'&');
+	} else {
+		const auto end = label.ends_with(L"...") ? label.size() - 3 : label.size();
+		label.insert(end, std::wstring(L"(&") + sKey + L")");
+	}
+	return label;
 }
 
 /*! メニューラベルの作成
@@ -435,7 +375,7 @@ WCHAR*	CKeyBind::MakeMenuLabel(const WCHAR* sName, const WCHAR* sKey)
 WCHAR* CKeyBind::GetMenuLabel(
 		HINSTANCE	hInstance,
 		int			nKeyNameArrNum,
-		KEYDATA*	pKeyNameArr,
+		const KEYDATA*	pKeyNameArr,
 		int			nFuncId,
 		WCHAR*      pszLabel,   //!< [in,out] バッファは256以上と仮定
 		const WCHAR*	pszKey,
@@ -447,14 +387,13 @@ WCHAR* CKeyBind::GetMenuLabel(
 	const unsigned int LABEL_MAX = nLabelSize;
 
 	if( L'\0' == pszLabel[0] ){
-		wcsncpy( pszLabel, LS( nFuncId ), LABEL_MAX - 1 );
-		pszLabel[ LABEL_MAX - 1 ] = L'\0';
+		auto_strcpy_s(pszLabel, LABEL_MAX, LS(nFuncId));
 	}
 	if( L'\0' == pszLabel[0] ){
-		wcscpy( pszLabel, L"-- undefined name --" );
+		auto_strcpy_s( pszLabel, LABEL_MAX, L"-- undefined name --" );
 	}
 	// アクセスキーの追加	2010/5/17 Uchi
-	wcsncpy_s( pszLabel, LABEL_MAX, MakeMenuLabel( pszLabel, pszKey ), _TRUNCATE );
+	wcsncpy_s( pszLabel, LABEL_MAX, MakeMenuLabel( pszLabel, pszKey ).c_str(), _TRUNCATE );
 
 	/* 機能に対応するキー名を追加するか */
 	if( bKeyStr ){
@@ -465,8 +404,8 @@ WCHAR* CKeyBind::GetMenuLabel(
 		if( GetKeyStr( hInstance, nKeyNameArrNum, pKeyNameArr, cMemAccessKey, nFuncId, bGetDefFuncCode ) ){
 			// バッファが足りないときは入れない
 			if( wcslen( pszLabel ) + (Int)cMemAccessKey.GetStringLength() + 1 < LABEL_MAX ){
-				wcscat( pszLabel, L"\t" );
-				wcscat( pszLabel, cMemAccessKey.GetStringPtr() );
+				wcscat_s( pszLabel, LABEL_MAX, L"\t" );
+				wcscat_s( pszLabel, LABEL_MAX, cMemAccessKey.GetStringPtr() );
 			}
 		}
 	}
@@ -484,28 +423,12 @@ WCHAR* CKeyBind::GetMenuLabel(
 */
 EFunctionCode CKeyBind::GetDefFuncCode( int nKeyCode, int nState )
 {
-	DLLSHAREDATA* pShareData = &GetDllShareData();
-	if( pShareData == nullptr )
-		return F_DEFAULT;
-
-	EFunctionCode nDefFuncCode = F_DEFAULT;
-	if( nKeyCode == VK_F4 ){
-		if( nState == _CTRL ){
-			nDefFuncCode = F_FILECLOSE;	// 閉じて(無題)
-			if( pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin ){
-				nDefFuncCode = F_WINCLOSE;	// 閉じる
-			}
-		}
-		else if( nState == _ALT ){
-			nDefFuncCode = F_WINCLOSE;	// 閉じる
-			if( pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin ){
-				if( !pShareData->m_Common.m_sTabBar.m_bTab_CloseOneWin ){
-					nDefFuncCode = F_GROUPCLOSE;	// グループを閉じる	// 2007.06.20 ryoji
-				}
-			}
-		}
-	}
-	return nDefFuncCode;
+	if (nKeyCode != VK_F4 || (nState != _CTRL && nState != _ALT)) return F_DEFAULT;
+	const auto settings = legacy::shareddata::RequireSharedDataCapabilities().Settings();
+	const bool grouped = settings.GroupsTabsInOneWindow();
+	if (nState == _CTRL)
+		return grouped ? F_WINCLOSE : F_FILECLOSE;
+	return grouped && !settings.CloseOnlyCurrentTab() ? F_GROUPCLOSE : F_WINCLOSE;
 }
 
 /*! 特定のキー情報から機能コードを取得する
@@ -518,12 +441,13 @@ EFunctionCode CKeyBind::GetDefFuncCode( int nKeyCode, int nState )
 
 	@date 2007.03.07 ryoji インライン関数から通常の関数に変更（BCCの最適化バグ対策）
 */
-EFunctionCode CKeyBind::GetFuncCodeAt( KEYDATA& KeyData, int nState, BOOL bGetDefFuncCode )
+EFunctionCode CKeyBind::GetFuncCodeAt( const KEYDATA& KeyData, int nState, BOOL bGetDefFuncCode )
 {
-	if( 0 != KeyData.m_nFuncCodeArr[nState] )
-		return KeyData.m_nFuncCodeArr[nState];
+	if (nState < 0 || nState >= 8) return F_DEFAULT;
+	const auto function = KeyData.Function(nState);
+	if (function != F_DEFAULT) return function;
 	if( bGetDefFuncCode )
-		return GetDefFuncCode( KeyData.m_nKeyCode, nState );
+		return GetDefFuncCode( KeyData.KeyCode(), nState );
 	return F_DEFAULT;
 }
 
@@ -646,24 +570,24 @@ EFunctionCode CKeyBind::GetFuncCodeAt( KEYDATA& KeyData, int nState, BOOL bGetDe
 
 #define _SQL_RUN	F_PLSQL_COMPILE_ON_SQLPLUS
 #define _COPYWITHLINENUM	F_COPYLINESWITHLINENUMBER
-static const KEYDATAINIT	KeyDataInit[] = {
+static constexpr DefaultKeyBinding KeyDataInit[] = {
 //Sept. 1, 2000 Jepro note: key binding
 //Feb. 17, 2001 jepro note 2: 順番は2進で下位3ビット[Alt][Ctrl][Shift]の組合せの順(それに2を加えた値)
 //		0,		1,		 2(000), 3(001),4(010),	5(011),		6(100),	7(101),		8(110),		9(111)
 
 	/* マウスボタン */
 	//keycode,			keyname,								なし,				Shitf+,				Ctrl+,					Shift+Ctrl+,		Alt+,					Shit+Alt+,			Ctrl+Alt+,				Shift+Ctrl+Alt+
-	{ VKEX_DBL_CLICK,	{ (LPCWSTR)STR_KEY_BIND_DBL_CLICK },	{ F_SELECTWORD,		F_SELECTWORD,		F_SELECTWORD,			F_SELECTWORD,		F_SELECTWORD,			F_SELECTWORD,		F_SELECTWORD,			F_SELECTWORD }, }, //Feb. 19, 2001 JEPRO Altと右クリックの組合せは効かないので右クリックメニューのキー割り当てをはずした
-	{ VKEX_R_CLICK,		{ (LPCWSTR)STR_KEY_BIND_R_CLICK },		{ F_MENU_RBUTTON,	F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON,		F_0,					F_0,				F_0,					F_0 }, },
-	{ VKEX_MDL_CLICK,	{ (LPCWSTR)STR_KEY_BIND_MID_CLICK },	{ F_AUTOSCROLL,		F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 }, }, // novice 2004/10/11 マウス中ボタン対応
-	{ VKEX_LSD_CLICK,	{ (LPCWSTR)STR_KEY_BIND_LSD_CLICK },	{ F_0,				F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 }, }, // novice 2004/10/10 マウスサイドボタン対応
-	{ VKEX_RSD_CLICK,	{ (LPCWSTR)STR_KEY_BIND_RSD_CLICK },	{ F_0,				F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 }, },
-	{ VKEX_TRI_CLICK,	{ (LPCWSTR)STR_KEY_BIND_TRI_CLICK },	{ F_SELECTLINE,		F_SELECTLINE,		F_SELECTLINE,			F_SELECTLINE,		F_SELECTLINE,			F_SELECTLINE,		F_SELECTLINE,			F_SELECTLINE }, },
-	{ VKEX_QUA_CLICK,	{ (LPCWSTR)STR_KEY_BIND_QUA_CLICK },	{ F_SELECTALL,		F_SELECTALL,		F_SELECTALL,			F_SELECTALL,		F_SELECTALL,			F_SELECTALL,		F_SELECTALL,			F_SELECTALL }, },
-	{ VKEX_WHEEL_UP,	{ (LPCWSTR)STR_KEY_BIND_WHEEL_UP },		{ F_WHEELUP,		F_WHEELUP,			F_SETFONTSIZEUP,		F_WHEELUP,			F_WHEELUP,				F_WHEELUP,			F_WHEELUP,				F_WHEELUP }, },
-	{ VKEX_WHEEL_DOWN,	{ (LPCWSTR)STR_KEY_BIND_WHEEL_DOWN },	{ F_WHEELDOWN,		F_WHEELDOWN,		F_SETFONTSIZEDOWN,		F_WHEELDOWN,		F_WHEELDOWN,			F_WHEELDOWN,		F_WHEELDOWN,			F_WHEELDOWN }, },
-	{ VKEX_WHEEL_LEFT,	{ (LPCWSTR)STR_KEY_BIND_WHEEL_LEFT },	{ F_WHEELLEFT,		F_WHEELLEFT,		F_WHEELLEFT,			F_WHEELLEFT,		F_WHEELLEFT,			F_WHEELLEFT,		F_WHEELLEFT,			F_WHEELLEFT }, },
-	{ VKEX_WHEEL_RIGHT,	{ (LPCWSTR)STR_KEY_BIND_WHEEL_RIGHT },	{ F_WHEELRIGHT,		F_WHEELRIGHT,		F_WHEELRIGHT,			F_WHEELRIGHT,		F_WHEELRIGHT,			F_WHEELRIGHT,		F_WHEELRIGHT,			F_WHEELRIGHT }, },
+	{ VKEX_DBL_CLICK,	{ STR_KEY_BIND_DBL_CLICK },	{ F_SELECTWORD,		F_SELECTWORD,		F_SELECTWORD,			F_SELECTWORD,		F_SELECTWORD,			F_SELECTWORD,		F_SELECTWORD,			F_SELECTWORD }, }, //Feb. 19, 2001 JEPRO Altと右クリックの組合せは効かないので右クリックメニューのキー割り当てをはずした
+	{ VKEX_R_CLICK,		{ STR_KEY_BIND_R_CLICK },		{ F_MENU_RBUTTON,	F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON,		F_0,					F_0,				F_0,					F_0 }, },
+	{ VKEX_MDL_CLICK,	{ STR_KEY_BIND_MID_CLICK },	{ F_AUTOSCROLL,		F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 }, }, // novice 2004/10/11 マウス中ボタン対応
+	{ VKEX_LSD_CLICK,	{ STR_KEY_BIND_LSD_CLICK },	{ F_0,				F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 }, }, // novice 2004/10/10 マウスサイドボタン対応
+	{ VKEX_RSD_CLICK,	{ STR_KEY_BIND_RSD_CLICK },	{ F_0,				F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 }, },
+	{ VKEX_TRI_CLICK,	{ STR_KEY_BIND_TRI_CLICK },	{ F_SELECTLINE,		F_SELECTLINE,		F_SELECTLINE,			F_SELECTLINE,		F_SELECTLINE,			F_SELECTLINE,		F_SELECTLINE,			F_SELECTLINE }, },
+	{ VKEX_QUA_CLICK,	{ STR_KEY_BIND_QUA_CLICK },	{ F_SELECTALL,		F_SELECTALL,		F_SELECTALL,			F_SELECTALL,		F_SELECTALL,			F_SELECTALL,		F_SELECTALL,			F_SELECTALL }, },
+	{ VKEX_WHEEL_UP,	{ STR_KEY_BIND_WHEEL_UP },		{ F_WHEELUP,		F_WHEELUP,			F_SETFONTSIZEUP,		F_WHEELUP,			F_WHEELUP,				F_WHEELUP,			F_WHEELUP,				F_WHEELUP }, },
+	{ VKEX_WHEEL_DOWN,	{ STR_KEY_BIND_WHEEL_DOWN },	{ F_WHEELDOWN,		F_WHEELDOWN,		F_SETFONTSIZEDOWN,		F_WHEELDOWN,		F_WHEELDOWN,			F_WHEELDOWN,		F_WHEELDOWN,			F_WHEELDOWN }, },
+	{ VKEX_WHEEL_LEFT,	{ STR_KEY_BIND_WHEEL_LEFT },	{ F_WHEELLEFT,		F_WHEELLEFT,		F_WHEELLEFT,			F_WHEELLEFT,		F_WHEELLEFT,			F_WHEELLEFT,		F_WHEELLEFT,			F_WHEELLEFT }, },
+	{ VKEX_WHEEL_RIGHT,	{ STR_KEY_BIND_WHEEL_RIGHT },	{ F_WHEELRIGHT,		F_WHEELRIGHT,		F_WHEELRIGHT,			F_WHEELRIGHT,		F_WHEELRIGHT,			F_WHEELRIGHT,		F_WHEELRIGHT,			F_WHEELRIGHT }, },
 
 	/* ファンクションキー */
 	//keycode,	keyname,			なし,				Shitf+,				Ctrl+,					Shift+Ctrl+,		Alt+,					Shit+Alt+,			Ctrl+Alt+,				Shift+Ctrl+Alt+
@@ -755,9 +679,9 @@ static const KEYDATAINIT	KeyDataInit[] = {
 	/* 記号 */
 	//keycode,	keyname,			なし,				Shitf+,				Ctrl+,					Shift+Ctrl+,		Alt+,					Shit+Alt+,			Ctrl+Alt+,				Shift+Ctrl+Alt+
 	{ 0x00bd,	{ L"-" },			{ F_0,				F_0,				F_COPYFNAME,			F_SPLIT_V,			F_0,					F_0,				F_0,					F_0 }, },
-	{ 0x00de,	{ (LPCWSTR)STR_KEY_BIND_HAT_ENG_QT },		{ F_0,				F_0,				F_COPYTAG,				F_0,				F_0,					F_0,				F_0,					F_0 }, },
+	{ 0x00de,	{ STR_KEY_BIND_HAT_ENG_QT },		{ F_0,				F_0,				F_COPYTAG,				F_0,				F_0,					F_0,				F_0,					F_0 }, },
 	{ 0x00dc,	{ L"\\" },			{ F_0,				F_0,				F_COPYPATH,				F_SPLIT_H,			F_0,					F_0,				F_0,					F_0 }, },
-	{ 0x00c0,	{ (LPCWSTR)STR_KEY_BIND_AT_ENG_BQ },		{ F_0,				F_0,				F_SHOW_FOCUS_TERMINAL,	F_0,				F_0,					F_0,				F_0,					F_0 }, },
+	{ 0x00c0,	{ STR_KEY_BIND_AT_ENG_BQ },		{ F_0,				F_0,				F_SHOW_FOCUS_TERMINAL,	F_0,				F_0,					F_0,				F_0,					F_0 }, },
 	{ 0x00db,	{ L"[" },			{ F_0,				F_0,				F_BRACKETPAIR,			F_0,				F_0,					F_0,				F_0,					F_0 }, },
 	{ 0x00bb,	{ L";" },			{ F_0,				F_0,				F_0,					F_SPLIT_VH,			F_INS_DATE,				F_0,				F_0,					F_0 }, },
 	{ 0x00ba,	{ L":" },			{ F_0,				F_0,				_COPYWITHLINENUM,		F_0,				F_INS_TIME,				F_0,				F_0,					F_0 }, },
@@ -767,7 +691,7 @@ static const KEYDATAINIT	KeyDataInit[] = {
 	{ 0x00bf,	{ L"/" },			{ F_0,				F_0,				F_HOKAN,				F_0,				F_0,					F_0,				F_0,					F_0 }, },
 	{ 0x00e2,	{ L"_" },			{ F_0,				F_0,				F_UNDO,					F_0,				F_0,					F_0,				F_0,					F_0 }, },
 	{ 0x00df,	{ L"_(PC-98)" },	{ F_0,				F_0,				F_UNDO,					F_0,				F_0,					F_0,				F_0,					F_0 }, },
-	{ VK_APPS,	{ (LPCWSTR)STR_KEY_BIND_APLI },	{ F_MENU_RBUTTON,	F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON }, }
+	{ VK_APPS,	{ STR_KEY_BIND_APLI },	{ F_MENU_RBUTTON,	F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON,		F_MENU_RBUTTON,			F_MENU_RBUTTON }, }
 };
 
 const WCHAR* jpVKEXNames[] = {
@@ -798,7 +722,7 @@ bool CShareData::InitKeyAssign(DLLSHAREDATA* pShareData)
 	/* 共通設定の規定値 */
 	/********************/
 	constexpr auto nKeyDataInitNum = int(std::size(KeyDataInit));
-	constexpr auto KEYNAME_SIZE = _countof(pShareData->m_Common.m_sKeyBind.m_pKeyNameArr) - 1;// 最後の１要素はダミー用に予約 2012.11.25 aroka
+	constexpr auto KEYNAME_SIZE = _countof(pShareData->CommonSettings().m_sKeyBind.m_pKeyNameArr) - 1;// 最後の１要素はダミー用に予約 2012.11.25 aroka
 	//	From Here 2007.11.04 genta バッファオーバーラン防止
 	static_assert(nKeyDataInitNum <= KEYNAME_SIZE);
 //	if( nKeyDataInitNum > KEYNAME_SIZE ) {
@@ -808,38 +732,30 @@ bool CShareData::InitKeyAssign(DLLSHAREDATA* pShareData)
 	//	To Here 2007.11.04 genta バッファオーバーラン防止
 
 	// マウスコードの固定と重複排除 2012.11.25 aroka
-	static const KEYDATAINIT	dummy[] = {
-		{ 0,		{ L"" },				{ F_0,				F_0,				F_0,					F_0,				F_0,					F_0,				F_0,					F_0 } }
-	};
+	static constexpr DefaultKeyBinding dummy{ 0, L"", { F_0, F_0, F_0, F_0, F_0, F_0, F_0, F_0 } };
 
 	// インデックス用ダミー作成
-	SetKeyNameArrVal( pShareData, KEYNAME_SIZE, &dummy[0] );
+	auto& bindings = pShareData->EditCommonSettings().m_sKeyBind;
+	dummy.Install(bindings.m_pKeyNameArr[KEYNAME_SIZE]);
 	// インデックス作成 重複した場合は先頭にあるものを優先
-	for( int ii = 0; ii< int(std::size(pShareData->m_Common.m_sKeyBind.m_VKeyToKeyNameArr)); ii++ ){
-		pShareData->m_Common.m_sKeyBind.m_VKeyToKeyNameArr[ii] = KEYNAME_SIZE;
-	}
-	for( int i=nKeyDataInitNum-1; i>=0; i-- ){
-		pShareData->m_Common.m_sKeyBind.m_VKeyToKeyNameArr[KeyDataInit[i].m_nKeyCode] = (BYTE)i;
+	std::ranges::fill(bindings.m_VKeyToKeyNameArr, static_cast<BYTE>(KEYNAME_SIZE));
+	for (int i = nKeyDataInitNum - 1; i >= 0; --i) {
+		bindings.m_VKeyToKeyNameArr[KeyDataInit[i].KeyCode()] = static_cast<BYTE>(i);
 	}
 
-	for( int i = 0; i < nKeyDataInitNum; ++i ){
-		SetKeyNameArrVal( pShareData, i, &KeyDataInit[i] );
+	for (int i = 0; i < nKeyDataInitNum; ++i) {
+		KeyDataInit[i].Install(bindings.m_pKeyNameArr[i]);
 	}
-	pShareData->m_Common.m_sKeyBind.m_nKeyNameArrNum = nKeyDataInitNum;
+	bindings.m_nKeyNameArrNum = nKeyDataInitNum;
 	return true;
 }
 
 /*!	@brief 言語選択後の文字列更新処理 */
 void CShareData::RefreshKeyAssignString(DLLSHAREDATA* pShareData)
 {
-	constexpr auto nKeyDataInitNum = int(std::size(KeyDataInit));
-
-	for( int i = 0; i < nKeyDataInitNum; ++i ){
-		KEYDATA* pKeydata = &pShareData->m_Common.m_sKeyBind.m_pKeyNameArr[i];
-
-		if ( KeyDataInit[i].m_nKeyNameId <= 0xFFFF ) {
-			wcscpy( pKeydata->m_szKeyName, LS( KeyDataInit[i].m_nKeyNameId ) );
-		}
+	auto& bindings = pShareData->EditCommonSettings().m_sKeyBind;
+	for (size_t i = 0; i < std::size(KeyDataInit); ++i) {
+		KeyDataInit[i].RefreshName(bindings.m_pKeyNameArr[i]);
 	}
 }
 
@@ -848,18 +764,18 @@ void CShareData::RefreshKeyAssignString(DLLSHAREDATA* pShareData)
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /*! KEYDATA配列にデータをセット */
-static void SetKeyNameArrVal(
-	DLLSHAREDATA*		pShareData,
-	int					nIdx,
-	const KEYDATAINIT*	pKeydataInit
-)
+void KEYDATA::SetName(const WCHAR* name)
 {
-	KEYDATA* pKeydata = &pShareData->m_Common.m_sKeyBind.m_pKeyNameArr[nIdx];
+	auto_strcpy_s(m_szKeyName, name);
+	m_szKeyName[std::size(m_szKeyName) - 1] = L'\0';
+}
 
-	pKeydata->m_nKeyCode = pKeydataInit->m_nKeyCode;
-	if ( 0xFFFF < pKeydataInit->m_nKeyNameId ) {
-		wcscpy( pKeydata->m_szKeyName, pKeydataInit->m_pszKeyName );
+void DefaultKeyBinding::Install(KEYDATA& key) const
+{
+	key.SetKeyCode(m_nKeyCode);
+	// Resource-backed names are loaded by RefreshKeyAssignString after language selection.
+	if (const auto* text = std::get_if<const WCHAR*>(&m_name)) key.SetName(*text);
+	for (size_t state = 0; state < m_nFuncCodeArr.size(); ++state) {
+		key.Assign(state, m_nFuncCodeArr[state]);
 	}
-	static_assert( sizeof(pKeydata->m_nFuncCodeArr) == sizeof(pKeydataInit->m_nFuncCodeArr) );
-	memcpy_raw( pKeydata->m_nFuncCodeArr, pKeydataInit->m_nFuncCodeArr, sizeof(pKeydataInit->m_nFuncCodeArr) );
 }

@@ -15,8 +15,8 @@
 namespace debug::runtime {
 
 struct LocalDebugLaunch {
-	std::wstring name;
-	std::string arguments;
+	std::wstring name{};
+	std::string arguments{};
 };
 
 //! A failed resolution must never start a process in the editor's directory.

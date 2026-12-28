@@ -8,6 +8,7 @@
 
 #include "update/UpdateService.h"
 
+#include "platform/foundation/ListenerRegistry.h"
 #include "update/UpdateDigest.h"
 #include "update/UpdateFeed.h"
 
@@ -16,6 +17,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -51,7 +54,7 @@ private:
 //! different actions from the user.
 std::wstring DescribeRequestFailure(const RequestResult& result)
 {
-	switch (result.outcome) {
+	switch (result.Outcome()) {
 	case ERequestOutcome::Cancelled:
 		return L"The update check was cancelled.";
 	case ERequestOutcome::InvalidRequest:
@@ -80,7 +83,7 @@ std::wstring DescribeRequestFailure(const RequestResult& result)
 	default:
 		break;
 	}
-	if (result.transportFailure == ETransportFailure::Timeout) {
+	if (result.TransportFailure() == ETransportFailure::Timeout) {
 		return L"The update request timed out.";
 	}
 	return L"The update server could not be reached.";
@@ -110,14 +113,14 @@ bool UpdateServiceDependencies::IsComplete() const noexcept
 }
 
 struct UpdateService::Impl final {
-	UpdateServiceDependencies dependencies;
-	UpdateServiceOptions options;
+private:
+	friend class UpdateService;
+	const UpdateServiceDependencies dependencies;
+	const UpdateServiceOptions options;
 
-	mutable std::mutex mutex;
+	std::mutex mutex;
 	UpdateState state;
 	UpdateInstallTarget installTarget;
-	std::vector<std::pair<UpdateServiceSubscriptionId, UpdateServiceListener>> subscriptions;
-	UpdateServiceSubscriptionId nextSubscriptionId = 1;
 	UpdateCancellation cancellation;
 	//! Set by `UpdateService`'s constructor, right after the surrounding
 	//! `shared_ptr` exists. Lets `Impl`'s own methods arm a delayed self-check
@@ -125,47 +128,75 @@ struct UpdateService::Impl final {
 	//! destroyed before the timer fired.
 	std::weak_ptr<Impl> self;
 
-	Impl(UpdateServiceDependencies suppliedDependencies, UpdateServiceOptions suppliedOptions)
+private:
+	using SubscriptionId = std::uint64_t;
+	using Listeners = platform::foundation::ListenerRegistry<SubscriptionId, UpdateServiceListener, IUpdateSubscription>;
+
+	const std::shared_ptr<Listeners> listeners = std::make_shared<Listeners>();
+	SubscriptionId nextSubscriptionId = 1;
+	std::atomic_bool closed{ false };
+
+public:
+	Impl(UpdateServiceDependencies suppliedDependencies, const UpdateServiceOptions& suppliedOptions)
 		: dependencies(std::move(suppliedDependencies))
-		, options(std::move(suppliedOptions))
+		, options(suppliedOptions)
 	{
 	}
 
-	[[nodiscard]] UpdateState Snapshot() const
+	[[nodiscard]] UpdateState Snapshot()
 	{
 		std::lock_guard<std::mutex> guard(mutex);
 		return state;
 	}
 
-	//! Assigns and notifies. Listeners are copied under the lock and invoked
-	//! without it, so a listener that calls back into the service — which is
-	//! exactly what the window's projection does — cannot deadlock.
-	void Publish(UpdateState next)
+	[[nodiscard]] UpdateSubscription Observe(UpdateServiceListener listener)
 	{
-		std::vector<UpdateServiceListener> listeners;
+		if (!listener) return {};
+		// Captures may call back into the service on destruction. Keep a reference
+		// until after the model lock has been released, even on failed admission.
+		const auto target = std::make_shared<const UpdateServiceListener>(std::move(listener));
+		std::lock_guard<std::mutex> guard(mutex);
+		if (closed || nextSubscriptionId == (std::numeric_limits<SubscriptionId>::max)()) return {};
+		auto connection = Listeners::AttachPrepared(listeners, nextSubscriptionId, target, options.maximumSubscriptions);
+		if (connection) ++nextSubscriptionId;
+		return connection;
+	}
+
+	void Close() noexcept
+	{
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			closed = true;
+			cancellation.Request();
+		}
+		listeners->Clear();
+	}
+
+	//! Commit the state and the delivery order together, but acquire one
+	//! callback at a time. An earlier callback may disconnect a later one or
+	//! even destroy the service. Return false to stop any follow-up work.
+	bool Publish(UpdateState next)
+	{
+		std::vector<SubscriptionId> ids;
 		UpdateState published;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
-			if (state == next) return;
+			if (closed) return false;
+			if (state == next) return true;
 			state = std::move(next);
 			published = state;
-			listeners.reserve(subscriptions.size());
-			for (const auto& entry : subscriptions) {
-				listeners.push_back(entry.second);
-			}
+			listeners->Collect(ids);
 		}
-		for (auto& listener : listeners) {
-			if (listener) listener(published);
+		for (const auto id : ids) {
+			if (const auto listener = listeners->Acquire(id)) (*listener)(published);
 		}
+		// A listener may have synchronously closed the service during delivery.
+		return !closed.load();
 	}
 
 	void PublishIdle(std::wstring reason)
 	{
-		UpdateState next;
-		next.type = EUpdateStateType::Idle;
-		next.updateType = installTarget.type;
-		next.reason = std::move(reason);
-		Publish(std::move(next));
+		Publish({ EUpdateStateType::Idle, installTarget.Type(), std::nullopt, std::move(reason) });
 	}
 
 	//! Arms the update service's own delayed self-check. `initial` selects
@@ -177,7 +208,7 @@ struct UpdateService::Impl final {
 	//! anything.
 	void ScheduleNext(bool initial)
 	{
-		if (!dependencies.scheduler) return;
+		if (closed || !dependencies.scheduler) return;
 		const bool eligible = initial ? AllowsAutomaticCheck(options.mode) : AllowsPeriodicCheck(options.mode);
 		if (!eligible) return;
 		const auto delay = initial ? options.initialCheckDelay : options.periodicCheckInterval;
@@ -212,16 +243,17 @@ struct UpdateService::Impl final {
 	//! finishing the transition to `idle`. Returns whether the caller should stop.
 	bool ObserveCancellation()
 	{
+		if (closed) return true;
 		if (!cancellation.IsCancellationRequested()) return false;
 		cancellation.Reset();
 		PublishIdleAndSchedulePeriodicCheck(std::wstring());
 		return true;
 	}
 
-	[[nodiscard]] std::optional<Update> CurrentUpdate() const
+	[[nodiscard]] std::optional<Update> CurrentUpdate()
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		return state.update;
+		return state.Candidate();
 	}
 
 	void TriggerCheck(bool explicitRequest);
@@ -242,91 +274,83 @@ void UpdateService::Impl::RunCheck()
 		return;
 	}
 
-	Request request;
-	request.method = L"GET";
-	request.url = BuildLatestReleaseUrl(*repository);
-	request.headers.push_back(HttpHeader{ L"Accept", L"application/vnd.github+json" });
-	request.headers.push_back(HttpHeader{ L"X-GitHub-Api-Version", L"2022-11-28" });
-	request.headers.push_back(HttpHeader{ L"User-Agent", options.userAgent });
-	request.limits.timeout = std::chrono::seconds(30);
-	request.limits.maxResponseBodyBytes = platform::serialization::CJsoncDocument::kMaximumInputBytes;
+	Request request{ L"GET", BuildLatestReleaseUrl(*repository), {
+		HttpHeader{ L"Accept", L"application/vnd.github+json" },
+		HttpHeader{ L"X-GitHub-Api-Version", L"2022-11-28" },
+		HttpHeader{ L"User-Agent", options.userAgent },
+	} };
+	request.BoundResponse(platform::request::RequestLimits::ForBody(
+		std::chrono::seconds(30), platform::serialization::CJsoncDocument::kMaximumInputBytes));
 
 	const RequestResult result = dependencies.requestService->Execute(request, &cancellation);
 	if (ObserveCancellation()) return;
 
-	if (!result || !result.response) {
+	if (!result || !result.Response()) {
 		PublishIdleAndSchedulePeriodicCheck(DescribeRequestFailure(result));
 		return;
 	}
 	// GitHub answers 404 for a repository that has published no release at all,
 	// which is "no update" rather than a failure worth alarming the user about.
-	if (result.response->statusCode == 404) {
+	if (result.Response()->StatusCode() == 404) {
 		PublishIdleAndSchedulePeriodicCheck(std::wstring());
 		return;
 	}
-	if (result.response->statusCode != 200) {
+	if (result.Response()->StatusCode() != 200) {
 		PublishIdleAndSchedulePeriodicCheck(L"The update server answered with status "
-			+ std::to_wstring(result.response->statusCode) + L".");
+			+ std::to_wstring(result.Response()->StatusCode()) + L".");
 		return;
 	}
 
-	UpdateFeedRequest feedRequest;
-	feedRequest.currentVersion = options.currentVersion;
-	feedRequest.architecture = options.architecture;
+	const UpdateFeedRequest feedRequest{ options.currentVersion, options.architecture };
 
 	const std::string_view body(
-		reinterpret_cast<const char*>(result.response->body.data()), result.response->body.size());
-	const UpdateFeedResult feed = ParseGitHubReleaseFeed(body, feedRequest);
+		reinterpret_cast<const char*>(result.Response()->Body().data()), result.Response()->Body().size());
+	auto feed = ParseGitHubReleaseFeed(body, feedRequest);
 
-	switch (feed.outcome) {
+	switch (feed.Outcome()) {
 	case EUpdateFeedOutcome::NoUpdateAvailable:
 		PublishIdleAndSchedulePeriodicCheck(std::wstring());
 		return;
 	case EUpdateFeedOutcome::UpdateAvailable:
 		break;
 	default:
-		PublishIdleAndSchedulePeriodicCheck(feed.diagnostic);
+		PublishIdleAndSchedulePeriodicCheck(std::move(feed).TakeDiagnostic());
 		return;
 	}
 
 	installTarget = dependencies.installLocation->Resolve();
 
-	UpdateState next;
-	next.type = EUpdateStateType::AvailableForDownload;
-	next.updateType = installTarget.type;
-	next.update = feed.update;
-	if (installTarget.type == EUpdateType::Archive) {
-		next.reason = L"No installed copy of Sakura Editor NEXT could be found on this computer, "
+	std::wstring guidance;
+	if (installTarget.Type() == EUpdateType::Archive) {
+		guidance = L"No installed copy of Sakura Editor NEXT could be found on this computer, "
 			L"so the update has to be downloaded from the release page.";
 	}
-	Publish(std::move(next));
+	if (!Publish({ EUpdateStateType::AvailableForDownload, installTarget.Type(),
+		std::move(feed).TakeCandidate(), std::move(guidance) })) return;
 
 	// With no installation to write to there is nothing to walk forward into: the
 	// user has to go to the release page, which is upstream's archive behaviour.
-	if (installTarget.type != EUpdateType::Setup) return;
+	if (installTarget.Type() != EUpdateType::Setup) return;
 	if (!options.enableWindowsBackgroundUpdates) return;
 	if (options.mode == EUpdateMode::Manual || options.mode == EUpdateMode::None) return;
 
 	UpdateState downloading;
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		if (state.type != EUpdateStateType::AvailableForDownload) return;
+		if (state.Type() != EUpdateStateType::AvailableForDownload) return;
 		downloading = state;
 	}
-	downloading.type = EUpdateStateType::Downloading;
-	downloading.reason.clear();
-	Publish(std::move(downloading));
-	RunDownload();
+	if (Publish(std::move(downloading).TransitionTo(EUpdateStateType::Downloading))) RunDownload();
 }
 
 bool UpdateService::Impl::VerifyPayload(
 	const Update& candidate, const std::vector<std::uint8_t>& bytes, std::wstring& reason)
 {
-	if (candidate.sizeBytes == 0 || bytes.size() != candidate.sizeBytes) {
+	if (candidate.SizeBytes() == 0 || bytes.size() != candidate.SizeBytes()) {
 		reason = L"The downloaded update was not the size the release said it would be, so it was discarded.";
 		return false;
 	}
-	if (!candidate.sha256) {
+	if (!candidate.Sha256()) {
 		// No digest means nothing was verified — a size is not a verification, and
 		// the next step after returning true is running this file as an installer
 		// against the user's installation. Refusing here is what makes "verified"
@@ -344,7 +368,7 @@ bool UpdateService::Impl::VerifyPayload(
 	// `DigestsMatch`, not `==`: a digest that is not a well-formed SHA-256 value
 	// must fail, and string equality would happily accept two equally malformed
 	// ones.
-	if (!DigestsMatch(*computed, *candidate.sha256)) {
+	if (!DigestsMatch(*computed, *candidate.Sha256())) {
 		reason = L"The downloaded update did not match the checksum the release published, so it was discarded.";
 		return false;
 	}
@@ -356,108 +380,90 @@ void UpdateService::Impl::RunDownload()
 {
 	if (ObserveCancellation()) return;
 
-	const auto candidate = CurrentUpdate();
+	auto candidate = CurrentUpdate();
 	if (!candidate) {
 		PublishIdleAndSchedulePeriodicCheck(L"There is no update to download.");
 		return;
 	}
-	if (candidate->sizeBytes > options.maximumInstallerBytes) {
+	if (candidate->SizeBytes() > options.maximumInstallerBytes) {
 		PublishIdleAndSchedulePeriodicCheck(L"The published update is larger than this editor will download.");
 		return;
 	}
 
-	Request request;
-	request.method = L"GET";
-	request.url = candidate->downloadUrl;
-	request.headers.push_back(HttpHeader{ L"Accept", L"application/octet-stream" });
-	request.headers.push_back(HttpHeader{ L"User-Agent", options.userAgent });
-	request.limits.timeout = std::chrono::minutes(10);
-	request.limits.maxResponseBodyBytes = options.maximumInstallerBytes;
+	Request request{ L"GET", candidate->DownloadUrl(), {
+		HttpHeader{ L"Accept", L"application/octet-stream" },
+		HttpHeader{ L"User-Agent", options.userAgent },
+	} };
+	request.BoundResponse(platform::request::RequestLimits::ForBody(
+		std::chrono::minutes(10), options.maximumInstallerBytes));
 
 	const RequestResult result = dependencies.requestService->Execute(request, &cancellation);
 	if (ObserveCancellation()) return;
 
-	if (!result || !result.response) {
+	if (!result || !result.Response()) {
 		PublishIdleAndSchedulePeriodicCheck(DescribeRequestFailure(result));
 		return;
 	}
-	if (result.response->statusCode != 200) {
+	if (result.Response()->StatusCode() != 200) {
 		PublishIdleAndSchedulePeriodicCheck(L"The update download answered with status "
-			+ std::to_wstring(result.response->statusCode) + L".");
+			+ std::to_wstring(result.Response()->StatusCode()) + L".");
 		return;
 	}
 
 	std::wstring reason;
-	if (!VerifyPayload(*candidate, result.response->body, reason)) {
+	if (!VerifyPayload(*candidate, result.Response()->Body(), reason)) {
 		PublishIdleAndSchedulePeriodicCheck(std::move(reason));
 		return;
 	}
 
 	const auto installerPath = dependencies.stagingStore->StoreInstaller(
-		candidate->version, candidate->assetName, result.response->body);
+		candidate->Version(), candidate->AssetName(), result.Response()->Body());
 	if (!installerPath) {
 		PublishIdleAndSchedulePeriodicCheck(L"The downloaded update could not be written to this profile.");
 		return;
 	}
 
-	UpdateManifest manifest;
-	manifest.version = candidate->version;
-	manifest.tagName = candidate->tagName;
-	manifest.installerPath = *installerPath;
-	manifest.installDirectory = installTarget.installDirectory;
-	manifest.sizeBytes = candidate->sizeBytes;
-	manifest.sha256 = candidate->sha256.value_or(std::wstring());
-	manifest.releaseUrl = candidate->releaseUrl;
-	manifest.applyOnExit = false;
+	const auto manifest = UpdateManifest::Staged(*candidate, *installerPath, installTarget.InstallDirectory());
 	if (!dependencies.stagingStore->WriteManifest(manifest)) {
 		PublishIdleAndSchedulePeriodicCheck(L"The downloaded update could not be recorded in this profile.");
 		return;
 	}
-	dependencies.stagingStore->RemoveOtherStagedBuilds(candidate->version);
+	dependencies.stagingStore->RemoveOtherStagedBuilds(candidate->Version());
 
-	UpdateState next;
-	next.type = EUpdateStateType::Downloaded;
-	next.updateType = installTarget.type;
-	next.update = candidate;
-	Publish(std::move(next));
+	if (!Publish({ EUpdateStateType::Downloaded, installTarget.Type(), std::move(candidate) })) return;
 
 	if (!options.enableWindowsBackgroundUpdates) return;
 
 	UpdateState updating;
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		if (state.type != EUpdateStateType::Downloaded) return;
+		if (state.Type() != EUpdateStateType::Downloaded) return;
 		updating = state;
 	}
-	updating.type = EUpdateStateType::Updating;
-	Publish(std::move(updating));
-	RunApply();
+	if (Publish(std::move(updating).TransitionTo(EUpdateStateType::Updating))) RunApply();
 }
 
 void UpdateService::Impl::RunApply()
 {
+	if (closed) return;
 	const auto manifest = dependencies.stagingStore->ReadManifest();
 	if (!manifest) {
 		PublishIdleAndSchedulePeriodicCheck(L"The downloaded update is no longer available in this profile.");
 		return;
 	}
-	if (!dependencies.stagingStore->InstallerMatches(manifest->installerPath, manifest->sizeBytes)) {
+	if (!dependencies.stagingStore->InstallerMatches(manifest->InstallerPath(), manifest->SizeBytes())) {
 		dependencies.stagingStore->ClearManifest();
 		PublishIdleAndSchedulePeriodicCheck(L"The downloaded update is no longer available in this profile.");
 		return;
 	}
-	if (manifest->installDirectory.empty()) {
+	if (manifest->InstallDirectory().empty()) {
 		dependencies.stagingStore->ClearManifest();
 		PublishIdleAndSchedulePeriodicCheck(
 			L"This installation's location could not be determined, so the update was not staged.");
 		return;
 	}
 
-	UpdateState next;
-	next.type = EUpdateStateType::Ready;
-	next.updateType = installTarget.type;
-	next.update = CurrentUpdate();
-	Publish(std::move(next));
+	Publish({ EUpdateStateType::Ready, installTarget.Type(), CurrentUpdate() });
 }
 
 //! The guarded entry both the public `CheckForUpdates` and the automatic timer's
@@ -469,7 +475,7 @@ void UpdateService::Impl::RunApply()
 //! after the first tick that ever overlapped a user action.
 void UpdateService::Impl::TriggerCheck(bool explicitRequest)
 {
-	if (!dependencies.IsComplete()) return;
+	if (closed || !dependencies.IsComplete()) return;
 	if (options.mode == EUpdateMode::None) return;
 	if (!explicitRequest && !AllowsAutomaticCheck(options.mode)) return;
 
@@ -478,7 +484,7 @@ void UpdateService::Impl::TriggerCheck(bool explicitRequest)
 		std::lock_guard<std::mutex> guard(mutex);
 		// Only a settled, uninteresting state may start a check. Re-checking while
 		// an update is already downloaded would throw that download away.
-		busy = state.type != EUpdateStateType::Idle && state.type != EUpdateStateType::Uninitialized;
+		busy = state.Type() != EUpdateStateType::Idle && state.Type() != EUpdateStateType::Uninitialized;
 	}
 	if (busy) {
 		if (!explicitRequest) ScheduleNext(/*initial=*/false);
@@ -486,10 +492,7 @@ void UpdateService::Impl::TriggerCheck(bool explicitRequest)
 	}
 	cancellation.Reset();
 
-	UpdateState next;
-	next.type = EUpdateStateType::CheckingForUpdates;
-	next.updateType = installTarget.type;
-	Publish(std::move(next));
+	if (!Publish({ EUpdateStateType::CheckingForUpdates, installTarget.Type() })) return;
 
 	std::weak_ptr<Impl> weak = self;
 	dependencies.executor->Post([weak] {
@@ -497,77 +500,63 @@ void UpdateService::Impl::TriggerCheck(bool explicitRequest)
 	});
 }
 
-UpdateService::UpdateService(UpdateServiceDependencies dependencies, UpdateServiceOptions options)
-	: m_impl(std::make_shared<Impl>(std::move(dependencies), std::move(options)))
+UpdateService::UpdateService(UpdateServiceDependencies dependencies, const UpdateServiceOptions& options)
+	: m_impl(std::make_shared<Impl>(std::move(dependencies), options))
 {
 	m_impl->self = m_impl;
 }
 
 UpdateService::~UpdateService()
 {
-	// Work already posted keeps the implementation alive through its own locked
-	// reference; requesting cancellation is what makes it stop early.
-	if (m_impl) m_impl->cancellation.Request();
+	// A running task or a public call delivering a notification may still
+	// own the implementation. Retire all observers before returning.
+	m_impl->Close();
 }
 
 void UpdateService::Initialize()
 {
-	if (!m_impl->dependencies.IsComplete()) {
-		UpdateState next;
-		next.type = EUpdateStateType::Disabled;
-		next.reason = L"Updating is not available in this build.";
-		m_impl->Publish(std::move(next));
+	const auto owner = m_impl;
+	if (!owner->dependencies.IsComplete()) {
+		owner->Publish({ EUpdateStateType::Disabled, EUpdateType::Setup, std::nullopt,
+			L"Updating is not available in this build." });
 		return;
 	}
 
-	m_impl->installTarget = m_impl->dependencies.installLocation->Resolve();
+	owner->installTarget = owner->dependencies.installLocation->Resolve();
 
-	if (m_impl->options.mode == EUpdateMode::None) {
-		UpdateState next;
-		next.type = EUpdateStateType::Disabled;
-		next.updateType = m_impl->installTarget.type;
-		m_impl->Publish(std::move(next));
+	if (owner->options.mode == EUpdateMode::None) {
+		owner->Publish({ EUpdateStateType::Disabled, owner->installTarget.Type() });
 		return;
 	}
 
-	auto manifest = m_impl->dependencies.stagingStore->ReadManifest();
+	auto manifest = owner->dependencies.stagingStore->ReadManifest();
 	if (!manifest) {
-		m_impl->PublishIdleAndScheduleInitialCheck(std::wstring());
+		owner->PublishIdleAndScheduleInitialCheck(std::wstring());
 		return;
 	}
 
 	// A recorded failure is reported once and then forgotten, so a broken
 	// installer cannot make every future session open with the same complaint.
-	if (!manifest->lastFailure.empty()) {
-		m_impl->dependencies.stagingStore->ClearManifest();
-		m_impl->PublishIdleAndScheduleInitialCheck(manifest->lastFailure);
+	if (!manifest->LastFailure().empty()) {
+		owner->dependencies.stagingStore->ClearManifest();
+		owner->PublishIdleAndScheduleInitialCheck(manifest->LastFailure());
 		return;
 	}
 
-	const bool stillNewer = IsNewerBuild(manifest->version, m_impl->options.currentVersion);
-	const bool stillPresent = m_impl->dependencies.stagingStore->InstallerMatches(
-		manifest->installerPath, manifest->sizeBytes);
-	if (!stillNewer || !stillPresent || manifest->installDirectory.empty()) {
+	const bool stillNewer = IsNewerBuild(manifest->Version(), owner->options.currentVersion);
+	const bool stillPresent = owner->dependencies.stagingStore->InstallerMatches(
+		manifest->InstallerPath(), manifest->SizeBytes());
+	if (!stillNewer || !stillPresent || manifest->InstallDirectory().empty()) {
 		// Either the update already applied, or its payload is gone. Both mean the
 		// manifest describes nothing, and keeping it would resurrect a dead offer.
-		m_impl->dependencies.stagingStore->ClearManifest();
-		m_impl->PublishIdleAndScheduleInitialCheck(std::wstring());
+		owner->dependencies.stagingStore->ClearManifest();
+		owner->PublishIdleAndScheduleInitialCheck(std::wstring());
 		return;
 	}
 
-	Update staged;
-	staged.version = manifest->version;
-	staged.tagName = manifest->tagName;
-	staged.assetName = BuildUpdateAssetName(manifest->version, m_impl->options.architecture);
-	staged.sizeBytes = manifest->sizeBytes;
-	if (!manifest->sha256.empty()) staged.sha256 = manifest->sha256;
-	staged.releaseUrl = manifest->releaseUrl;
-
-	UpdateState next;
-	next.type = EUpdateStateType::Ready;
-	next.updateType = m_impl->installTarget.type;
-	next.update = std::move(staged);
-	m_impl->Publish(std::move(next));
+	auto assetName = BuildUpdateAssetName(manifest->Version(), owner->options.architecture);
+	owner->Publish({ EUpdateStateType::Ready, owner->installTarget.Type(),
+		std::move(*manifest).Restore(std::move(assetName)) });
 }
 
 UpdateState UpdateService::State() const
@@ -577,161 +566,137 @@ UpdateState UpdateService::State() const
 
 void UpdateService::CheckForUpdates(bool explicitRequest)
 {
-	m_impl->TriggerCheck(explicitRequest);
+	const auto owner = m_impl;
+	owner->TriggerCheck(explicitRequest);
 }
 
 void UpdateService::DownloadUpdate()
 {
-	if (!m_impl->dependencies.IsComplete()) return;
+	const auto owner = m_impl;
+	if (!owner->dependencies.IsComplete()) return;
 
 	std::optional<Update> candidate;
 	{
-		std::lock_guard<std::mutex> guard(m_impl->mutex);
-		if (m_impl->state.type != EUpdateStateType::AvailableForDownload) return;
-		candidate = m_impl->state.update;
+		std::lock_guard<std::mutex> guard(owner->mutex);
+		if (owner->state.Type() != EUpdateStateType::AvailableForDownload) return;
+		candidate = owner->state.Candidate();
 	}
 	if (!candidate) return;
 
 	// With nowhere to install, "download" is the release page, exactly as upstream.
 	// It deliberately leaves the state alone: nothing was downloaded.
-	if (m_impl->installTarget.type == EUpdateType::Archive) {
-		(void)m_impl->dependencies.launcher->OpenReleasePage(candidate->releaseUrl);
+	if (owner->installTarget.Type() == EUpdateType::Archive) {
+		(void)owner->dependencies.launcher->OpenReleasePage(candidate->ReleaseUrl());
 		return;
 	}
 
-	m_impl->cancellation.Reset();
+	owner->cancellation.Reset();
 
-	UpdateState next;
-	next.type = EUpdateStateType::Downloading;
-	next.updateType = m_impl->installTarget.type;
-	next.update = candidate;
-	m_impl->Publish(std::move(next));
+	if (!owner->Publish({ EUpdateStateType::Downloading, owner->installTarget.Type(), std::move(candidate) })) return;
 
-	std::weak_ptr<Impl> weak = m_impl;
-	m_impl->dependencies.executor->Post([weak] {
+	std::weak_ptr<Impl> weak = owner;
+	owner->dependencies.executor->Post([weak] {
 		if (const auto impl = weak.lock()) impl->RunDownload();
 	});
 }
 
 void UpdateService::ApplyUpdate()
 {
-	if (!m_impl->dependencies.IsComplete()) return;
+	const auto owner = m_impl;
+	if (!owner->dependencies.IsComplete()) return;
 
 	UpdateState updating;
 	{
-		std::lock_guard<std::mutex> guard(m_impl->mutex);
-		if (m_impl->state.type != EUpdateStateType::Downloaded) return;
-		updating = m_impl->state;
+		std::lock_guard<std::mutex> guard(owner->mutex);
+		if (owner->state.Type() != EUpdateStateType::Downloaded) return;
+		updating = owner->state;
 	}
-	updating.type = EUpdateStateType::Updating;
-	m_impl->Publish(std::move(updating));
+	if (!owner->Publish(std::move(updating).TransitionTo(EUpdateStateType::Updating))) return;
 
-	std::weak_ptr<Impl> weak = m_impl;
-	m_impl->dependencies.executor->Post([weak] {
+	std::weak_ptr<Impl> weak = owner;
+	owner->dependencies.executor->Post([weak] {
 		if (const auto impl = weak.lock()) impl->RunApply();
 	});
 }
 
 void UpdateService::QuitAndInstall()
 {
-	if (!m_impl->dependencies.IsComplete()) return;
+	const auto owner = m_impl;
+	if (!owner->dependencies.IsComplete()) return;
 
 	{
-		std::lock_guard<std::mutex> guard(m_impl->mutex);
-		if (m_impl->state.type != EUpdateStateType::Ready) return;
+		std::lock_guard<std::mutex> guard(owner->mutex);
+		if (owner->state.Type() != EUpdateStateType::Ready) return;
 	}
 
-	auto manifest = m_impl->dependencies.stagingStore->ReadManifest();
+	auto manifest = owner->dependencies.stagingStore->ReadManifest();
 	if (!manifest) {
-		m_impl->PublishIdleAndSchedulePeriodicCheck(L"The downloaded update is no longer available in this profile.");
+		owner->PublishIdleAndSchedulePeriodicCheck(L"The downloaded update is no longer available in this profile.");
 		return;
 	}
-	manifest->applyOnExit = true;
-	if (!m_impl->dependencies.stagingStore->WriteManifest(*manifest)) {
-		m_impl->PublishIdleAndSchedulePeriodicCheck(L"The update could not be armed for the next restart.");
+	manifest->ArmForExit();
+	if (!owner->dependencies.stagingStore->WriteManifest(*manifest)) {
+		owner->PublishIdleAndSchedulePeriodicCheck(L"The update could not be armed for the next restart.");
 		return;
 	}
 
-	UpdateState next = m_impl->Snapshot();
-	next.type = EUpdateStateType::Restarting;
-	m_impl->Publish(std::move(next));
+	owner->Publish(owner->Snapshot().TransitionTo(EUpdateStateType::Restarting));
 }
 
 void UpdateService::AbortQuitAndInstall()
 {
-	if (!m_impl->dependencies.IsComplete()) return;
+	const auto owner = m_impl;
+	if (!owner->dependencies.IsComplete()) return;
 
 	{
-		std::lock_guard<std::mutex> guard(m_impl->mutex);
-		if (m_impl->state.type != EUpdateStateType::Restarting) return;
+		std::lock_guard<std::mutex> guard(owner->mutex);
+		if (owner->state.Type() != EUpdateStateType::Restarting) return;
 	}
 
 	// The user cancelled the quit, so the update must not run on the next exit —
 	// which may be an ordinary exit minutes from now.
-	auto manifest = m_impl->dependencies.stagingStore->ReadManifest();
-	if (manifest && manifest->applyOnExit) {
-		manifest->applyOnExit = false;
-		(void)m_impl->dependencies.stagingStore->WriteManifest(*manifest);
+	auto manifest = owner->dependencies.stagingStore->ReadManifest();
+	if (manifest && manifest->ApplyOnExit()) {
+		manifest->AbortRestart();
+		(void)owner->dependencies.stagingStore->WriteManifest(*manifest);
 	}
 
-	UpdateState next = m_impl->Snapshot();
-	next.type = EUpdateStateType::Ready;
-	m_impl->Publish(std::move(next));
+	owner->Publish(owner->Snapshot().TransitionTo(EUpdateStateType::Ready));
 }
 
 void UpdateService::CancelUpdate()
 {
+	const auto owner = m_impl;
 	{
-		std::lock_guard<std::mutex> guard(m_impl->mutex);
-		if (m_impl->state.type != EUpdateStateType::CheckingForUpdates
-			&& m_impl->state.type != EUpdateStateType::Downloading) {
+		std::lock_guard<std::mutex> guard(owner->mutex);
+		if (owner->state.Type() != EUpdateStateType::CheckingForUpdates
+			&& owner->state.Type() != EUpdateStateType::Downloading) {
 			return;
 		}
 	}
-	m_impl->cancellation.Request();
+	owner->cancellation.Request();
 
-	UpdateState next = m_impl->Snapshot();
-	next.type = EUpdateStateType::Cancelling;
-	m_impl->Publish(std::move(next));
+	owner->Publish(owner->Snapshot().TransitionTo(EUpdateStateType::Cancelling));
 }
 
-std::optional<UpdateServiceSubscriptionId> UpdateService::Subscribe(UpdateServiceListener listener)
+UpdateSubscription UpdateService::Observe(UpdateServiceListener listener)
 {
-	if (!listener) return std::nullopt;
-
-	std::lock_guard<std::mutex> guard(m_impl->mutex);
-	if (m_impl->subscriptions.size() >= m_impl->options.maximumSubscriptions) return std::nullopt;
-	const UpdateServiceSubscriptionId id = m_impl->nextSubscriptionId++;
-	m_impl->subscriptions.emplace_back(id, std::move(listener));
-	return id;
-}
-
-void UpdateService::Unsubscribe(UpdateServiceSubscriptionId subscriptionId) noexcept
-{
-	std::lock_guard<std::mutex> guard(m_impl->mutex);
-	for (auto it = m_impl->subscriptions.begin(); it != m_impl->subscriptions.end(); ++it) {
-		if (it->first == subscriptionId) {
-			m_impl->subscriptions.erase(it);
-			return;
-		}
-	}
+	const auto owner = m_impl;
+	return owner->Observe(std::move(listener));
 }
 
 EPendingUpdateOutcome RunPendingUpdate(IUpdateStagingStore& stagingStore, IUpdateLauncher& launcher)
 {
 	auto manifest = stagingStore.ReadManifest();
-	if (!manifest || !manifest->applyOnExit) return EPendingUpdateOutcome::NotArmed;
+	if (!manifest || !manifest->ApplyOnExit()) return EPendingUpdateOutcome::NotArmed;
 
-	if (!stagingStore.InstallerMatches(manifest->installerPath, manifest->sizeBytes)) {
+	if (!stagingStore.InstallerMatches(manifest->InstallerPath(), manifest->SizeBytes())) {
 		stagingStore.ClearManifest();
 		return EPendingUpdateOutcome::InvalidManifest;
 	}
 
-	InstallerInvocation invocation;
-	invocation.installerPath = manifest->installerPath;
-	invocation.installDirectory = manifest->installDirectory;
-	invocation.logPath = stagingStore.InstallLogPath(manifest->version);
-	invocation.relaunchAfterInstall = true;
+	const InstallerInvocation invocation{ manifest->InstallerPath(), manifest->InstallDirectory(),
+		stagingStore.InstallLogPath(manifest->Version()), true };
 
 	if (!BuildInstallerArguments(invocation)) {
 		stagingStore.ClearManifest();
@@ -741,8 +706,7 @@ EPendingUpdateOutcome RunPendingUpdate(IUpdateStagingStore& stagingStore, IUpdat
 	if (!launcher.LaunchInstaller(invocation)) {
 		// Disarm and record why, so the next session explains itself instead of
 		// trying the same failing launch on every exit.
-		manifest->applyOnExit = false;
-		manifest->lastFailure = L"The update installer could not be started, so this editor was not updated.";
+		manifest->RecordLaunchFailure(L"The update installer could not be started, so this editor was not updated.");
 		(void)stagingStore.WriteManifest(*manifest);
 		return EPendingUpdateOutcome::LaunchFailed;
 	}

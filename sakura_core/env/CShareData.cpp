@@ -25,10 +25,14 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
+#include <array>
 #include "env/CShareData.h"
+#include "cxx/ResourceHolder.hpp"
 
 #include "env/DLLSHAREDATA.h"
 #include "env/CFileNameManager.h"
+#include "env/CAppNodeManager.h"
 #include "env/CShareData_IO.h"
 #include "env/CSakuraEnvironment.h"
 #include "doc/CDocListener.h" // SLoadInfo
@@ -49,11 +53,6 @@
 #include "apiwrap/StdApi.h"
 #include "sakura_rc.h"
 #include "config/system_constants.h"
-
-struct ARRHEAD {
-	int		nLength;
-	int		nItemNum;
-};
 
 const unsigned int uShareDataVersion = N_SHAREDATA_VERSION;
 
@@ -87,14 +86,6 @@ CShareData::~CShareData()
 	if( m_hFileMap ){
 		CloseHandle( m_hFileMap );
 	}
-	if( m_pvTypeSettings ){
-		for( int i = 0; i < (int)m_pvTypeSettings->size(); i++ ){
-			delete (*m_pvTypeSettings)[i];
-			(*m_pvTypeSettings)[i] = nullptr;
-		}
-		delete m_pvTypeSettings;
-		m_pvTypeSettings = nullptr;
-	}
 }
 
 static CMutex g_cMutexShareWork( FALSE, GSTR_MUTEX_SAKURA_SHAREWORK );
@@ -122,21 +113,14 @@ bool CShareData::InitShareData()
 
 	m_hwndTraceOutSource = nullptr;	// 2006.06.26 ryoji
 
-	/* ファイルマッピングオブジェクト */
-	{
-		const auto pszProfileName = GetProfileName();
-		std::wstring strShareDataName = GSTR_SHAREDATA;
-		strShareDataName += pszProfileName;
-		m_hFileMap = ::CreateFileMapping(
-			INVALID_HANDLE_VALUE,	//	Sep. 6, 2003 wmlhq
-			nullptr,
-			PAGE_READWRITE | SEC_COMMIT,
-			0,
-			sizeof( DLLSHAREDATA ),
-			strShareDataName.c_str()
-		);
-	}
-	if( nullptr == m_hFileMap ){
+	std::wstring name = GSTR_SHAREDATA;
+	name += GetProfileName();
+	const auto handle = ::CreateFileMappingW(
+		INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, 0, sizeof(DLLSHAREDATA), name.c_str());
+	// Capture the creator result before any other call, including string cleanup.
+	const bool created = ::GetLastError() != ERROR_ALREADY_EXISTS;
+	cxx::ResourceHolder<&::CloseHandle> fileMap{ handle };
+	if (!fileMap) {
 		::MessageBox(
 			nullptr,
 			L"CreateFileMapping()に失敗しました",
@@ -146,37 +130,41 @@ bool CShareData::InitShareData()
 		return false;
 	}
 
-	if( GetLastError() != ERROR_ALREADY_EXISTS ){
-		/* オブジェクトが存在していなかった場合 */
-		/* ファイルのビューを､ 呼び出し側プロセスのアドレス空間にマップします */
-		m_pShareData = (DLLSHAREDATA*)::MapViewOfFile(
-			m_hFileMap,
-			FILE_MAP_ALL_ACCESS,
-			0,
-			0,
-			0
-		);
-		m_createdSharedMemory = true;
-		CreateTypeSettings();
+	// Map the full expected extent even when attaching to an existing object.
+	// A short or inaccessible view must fail before any header access.
+	using Mapping = cxx::ResourceHolder<&::UnmapViewOfFile, DLLSHAREDATA*>;
+	Mapping view{ static_cast<DLLSHAREDATA*>(::MapViewOfFile(
+		fileMap.get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(DLLSHAREDATA))) };
+	if (!view) {
+		return false;
+	}
+	if (!created && !view.get()->HasLayout(uShareDataVersion)) {
+		return false;
+	}
+
+	// Only a validated view may be borrowed by settings initialization.
+	m_hFileMap = fileMap.release();
+	m_pShareData = view.release();
+	if (created) {
+		m_typeSettings = std::make_unique<TypeSettings>();
 
 		m_pShareData->m_vStructureVersion = uShareDataVersion;
 		m_pShareData->m_nSize = sizeof(*m_pShareData);
 
 		// 2004.05.13 Moca リソースから製品バージョンの取得
-		GetAppVersionInfo( nullptr, VS_VERSION_INFO,
-			&m_pShareData->m_sVersion.m_dwProductVersionMS, &m_pShareData->m_sVersion.m_dwProductVersionLS );
+		DWORD ms{}, ls{};
+		GetAppVersionInfo(nullptr, VS_VERSION_INFO, &ms, &ls);
+		m_pShareData->m_sVersion = SShare_Version(ms, ls);
 
-		m_pShareData->m_sFlags.m_bEditWndChanging = FALSE;	// 編集ウィンドウ切替中	// 2007.04.03 ryoji
-		m_pShareData->m_sFlags.m_bRecordingKeyMacro = FALSE;		/* キーボードマクロの記録中 */
-		m_pShareData->m_sFlags.m_hwndRecordingKeyMacro = nullptr;	/* キーボードマクロを記録中のウィンドウ */
+		m_pShareData->m_sFlags.SetEditWindowChanging(false);	// 編集ウィンドウ切替中	// 2007.04.03 ryoji
+		m_pShareData->m_sFlags.StopRecording();
 
 		m_pShareData->m_sNodes.m_nSequences = 0;					/* ウィンドウ連番 */
 		m_pShareData->m_sNodes.m_nNonameSequences = 0;
 		m_pShareData->m_sNodes.m_nGroupSequences = 0;			/* タブグループ連番 */	// 2007.06.20 ryoji
 		m_pShareData->m_sNodes.m_nEditArrNum = 0;
 
-		m_pShareData->m_sHandles.m_hwndTray = nullptr;
-		m_pShareData->m_sHandles.m_hwndDebug = nullptr;
+		m_pShareData->m_sHandles = {};
 
 		for( int i = 0; i < int(std::size(m_pShareData->m_dwCustColors)); i++ ){
 			m_pShareData->m_dwCustColors[i] = RGB( 255, 255, 255 );
@@ -226,11 +214,11 @@ bool CShareData::InitShareData()
 		//InitCharWidthCacheCommon();								// 2008/5/17 Uchi
 
 		// キーワードヘルプのフォント ai 02/05/21 Add S
-		LOGFONT lfIconTitle;	// エクスプローラのファイル名表示に使用されるフォント
+		LOGFONT lfIconTitle{};	// エクスプローラのファイル名表示に使用されるフォント
 		::SystemParametersInfo(
 			SPI_GETICONTITLELOGFONT,				// system parameter to query or set
 			sizeof(LOGFONT),						// depends on action to be taken
-			(PVOID)&lfIconTitle,					// depends on action to be taken
+			&lfIconTitle,					// depends on action to be taken
 			0										// user profile update flag
 		);
 		// ai 02/05/21 Add E
@@ -389,7 +377,7 @@ bool CShareData::InitShareData()
 
 			sEdit.m_bOverWriteBoxDelete = false;
 			sEdit.m_eOpenDialogDir = OPENDIALOGDIR_CUR;
-			wcscpy(sEdit.m_OpenDialogSelDir, L"%Personal%\\");
+			wcscpy_s( sEdit.m_OpenDialogSelDir, L"%Personal%\\");
 			sEdit.m_bAutoColumnPaste = TRUE;			/* 矩形コピーのテキストは常に矩形貼り付け */
 		}
 
@@ -432,7 +420,10 @@ bool CShareData::InitShareData()
 			sBackup.m_szBackUpFolder[0] = L'\0';							/* バックアップを作成するフォルダー */
 			sBackup.m_nBackUpType = 2;										/* バックアップファイル名のタイプ 1=(.bak) 2=*_日付.* */
 			sBackup.m_nBackUpType_Opt1 = BKUP_YEAR | BKUP_MONTH | BKUP_DAY;	/* バックアップファイル名：日付 */
-			sBackup.m_nBackUpType_Opt2 = ('b' << 16 ) + 10;					/* バックアップファイル名：連番の数と先頭文字 */
+			/* バックアップファイル名：連番の数と先頭文字 */
+			sBackup.m_nBackUpType_Opt2 = 0; // Reset the reserved bits when reinitializing a mapping.
+			sBackup.SetBackupCount(10);
+			sBackup.SetBackupExtChar(L'b');
 			sBackup.m_nBackUpType_Opt3 = 5;									/* バックアップファイル名：Option3 */
 			sBackup.m_nBackUpType_Opt4 = 0;									/* バックアップファイル名：Option4 */
 			sBackup.m_nBackUpType_Opt5 = 0;									/* バックアップファイル名：Option5 */
@@ -559,21 +550,7 @@ bool CShareData::InitShareData()
 		{
 			CommonSetting_OutLine& sOutline = m_pShareData->m_Common.m_sOutline;
 
-			sOutline.m_nOutlineDockSet = 0;					/* アウトライン解析のドッキング位置継承方法 */
-			sOutline.m_bOutlineDockSync = TRUE;				/* アウトライン解析のドッキング位置を同期する */
-			sOutline.m_bOutlineDockDisp = FALSE;				/* アウトライン解析表示の有無 */
-			sOutline.m_eOutlineDockSide = DOCKSIDE_FLOAT;		/* アウトライン解析ドッキング配置 */
-			sOutline.m_cxOutlineDockLeft		=	0;	// アウトラインの左ドッキング幅
-			sOutline.m_cyOutlineDockTop		=	0;	// アウトラインの上ドッキング高
-			sOutline.m_cxOutlineDockRight		=	0;	// アウトラインの右ドッキング幅
-			sOutline.m_cyOutlineDockBottom		=	0;	// アウトラインの下ドッキング高
-			sOutline.m_nDockOutline = OUTLINE_TEXT;
-			sOutline.m_bAutoCloseDlgFuncList = FALSE;		/* アウトライン ダイアログを自動的に閉じる */	//Nov. 18, 2000 JEPRO TRUE→FALSE に変更
-			sOutline.m_bMarkUpBlankLineEnable	=	FALSE;	//アウトラインダイアログでブックマークの空行を無視			2002.02.08 aroka,hor
-			sOutline.m_bFunclistSetFocusOnJump	=	FALSE;	//アウトラインダイアログでジャンプしたらフォーカスを移す	2002.02.08 hor
-
-			InitFileTree( &sOutline.m_sFileTree );
-			sOutline.m_sFileTreeDefIniName = L"_sakurafiletree.ini";
+			sOutline.InitializeDockAndList(OUTLINE_TEXT);
 		}
 
 		// Workbench shares display settings only. Workspace roots and terminal
@@ -618,15 +595,10 @@ bool CShareData::InitShareData()
 
 			//	From Here Sep. 14, 2001 genta
 			//	Macro登録の初期化
-			MacroRec *mptr = sMacro.m_MacroTable;
-			for( int i = 0; i < MAX_CUSTMACRO; ++i, ++mptr ){
-				mptr->m_szName[0] = L'\0';
-				mptr->m_szFile[0] = L'\0';
-				mptr->m_bReloadWhenExecute = false;
-			}
+			std::ranges::fill(sMacro.m_MacroTable, MacroRec{});
 			//	To Here Sep. 14, 2001 genta
 
-			wcscpy( sMacro.m_szMACROFOLDER, szIniFolder );	/* マクロ用フォルダー */
+			wcscpy_s( sMacro.m_szMACROFOLDER, szIniFolder );	/* マクロ用フォルダー */
 
 			sMacro.m_nMacroOnOpened = -1;	/* オープン後自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
 			sMacro.m_nMacroOnTypeChanged = -1;	/* タイプ変更後自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
@@ -709,11 +681,11 @@ bool CShareData::InitShareData()
 			cProfile.SetReadingMode();
 			cProfile.ReadProfileRes( MAKEINTRESOURCE(IDR_MENU1), MAKEINTRESOURCE(ID_RC_TYPE_INI), &data );
 
-			CShareData_IO::IO_MainMenu( cProfile, &data, m_pShareData->m_Common.m_sMainMenu, false );
+			CShareData_IO::IO_MainMenu( cProfile, &data, m_pShareData->m_Common.m_sMainMenu, false, m_pShareData->m_Common.m_sPlugin );
 		}
 
 		{
-			InitTypeConfigs( m_pShareData, *m_pvTypeSettings );
+			InitTypeConfigs( m_pShareData, GetTypeSettings() );
 		}
 
 		{
@@ -732,7 +704,9 @@ bool CShareData::InitShareData()
 			}
 			for( int i = 1; i < MAX_PRINTSETTINGARR; ++i ){
 				m_pShareData->m_PrintSettingArr[i] = m_pShareData->m_PrintSettingArr[0];
-				auto_sprintf( m_pShareData->m_PrintSettingArr[i].m_szPrintSettingName, L"印刷設定 %d", i + 1 );	/* 印刷設定の名前 */
+				WCHAR settingName[33]{};
+				auto_sprintf(settingName, L"印刷設定 %d", i + 1);
+				if (!m_pShareData->m_PrintSettingArr[i].Rename(settingName)) return false;	/* 印刷設定の名前 */
 			}
 		}
 
@@ -743,22 +717,9 @@ bool CShareData::InitShareData()
 			m_pShareData->m_sSearchKeywords.m_aGrepFiles.push_back(L"*.*");
 			m_pShareData->m_sSearchKeywords.m_aGrepFolders.clear();
 
-			// 2004/06/21 novice タグジャンプ機能追加
-			m_pShareData->m_sTagJump.m_TagJumpNum = 0;
-			// 2004.06.22 Moca タグジャンプの先頭
-			m_pShareData->m_sTagJump.m_TagJumpTop = 0;
-			//From Here 2005.04.03 MIK キーワード指定タグジャンプのHistory保管
-			m_pShareData->m_sTagJump.m_aTagJumpKeywords.clear();
-			m_pShareData->m_sTagJump.m_bTagJumpICase = FALSE;
-			m_pShareData->m_sTagJump.m_bTagJumpPartialMatch = FALSE;
-			//To Here 2005.04.03 MIK 
+			m_pShareData->m_sTagJump.Reset();
 
-			m_pShareData->m_sHistory.m_aExceptMRU.clear();
-
-			wcscpy( m_pShareData->m_sHistory.m_szIMPORTFOLDER, szIniFolder );	/* 設定インポート用フォルダー */
-
-			m_pShareData->m_sHistory.m_aCommands.clear();
-			m_pShareData->m_sHistory.m_aCurDirs.clear();
+			m_pShareData->m_sHistory.InitializeAuxiliaryHistory(szIniFolder);
 
 			m_pShareData->m_nExecFlgOpt = 1;	/* 外部コマンド実行の「標準出力を得る」 */	// 2006.12.03 maru オプションの拡張のため
 
@@ -769,42 +730,19 @@ bool CShareData::InitShareData()
 
 			m_pShareData->m_bLineNumIsCRLF_ForJump = true;	/* 指定行へジャンプの「改行単位の行番号」か「折り返し単位の行番号」か */
 		}
-	}else{
-		/* オブジェクトがすでに存在する場合 */
-		/* ファイルのビューを､ 呼び出し側プロセスのアドレス空間にマップします */
-		m_pShareData = (DLLSHAREDATA*)::MapViewOfFile(
-			m_hFileMap,
-			FILE_MAP_ALL_ACCESS,
-			0,
-			0,
-			0
-		);
-
-		//	From Here Oct. 27, 2000 genta
-		//	2014.01.08 Moca サイズチェック追加
-		if( m_pShareData->m_vStructureVersion != uShareDataVersion ||
-			m_pShareData->m_nSize != sizeof(*m_pShareData) ){
-			//	この共有データ領域は使えない．
-			//	ハンドルを解放する
-			::UnmapViewOfFile( m_pShareData );
-			m_pShareData = nullptr;
-			return false;
-		}
-		//	To Here Oct. 27, 2000 genta
-
+	} else {
 		SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_SHARE);
 		InitCharWidthCache(m_pShareData->m_Common.m_sView.m_lf);
 	}
 	return true;
 }
 
-static void ConvertLangString( wchar_t* pBuf, size_t chBufSize, std::wstring& org, std::wstring& to )
+static void ConvertLangString( wchar_t* pBuf, size_t chBufSize, const std::wstring& org, const std::wstring& to )
 {
 	CNativeW mem;
 	mem.SetString(pBuf);
 	mem.Replace(org.c_str(), to.c_str());
-	wcsncpy(pBuf, mem.GetStringPtr(), chBufSize);
-	pBuf[chBufSize - 1] = L'\0';
+	auto_strcpy_s(pBuf, chBufSize, mem.GetStringPtr());
 }
 
 static void ConvertLangValueImpl( wchar_t* pBuf, size_t chBufSize, int nStrId, std::vector<std::wstring>& values, int& index, bool setValues, bool bUpdate )
@@ -815,7 +753,7 @@ static void ConvertLangValueImpl( wchar_t* pBuf, size_t chBufSize, int nStrId, s
 		}
 		return;
 	}
-	std::wstring to = LS(nStrId);
+	const std::wstring to = LS(nStrId);
 	ConvertLangString( pBuf, chBufSize, values[index], to );
 	index++;
 }
@@ -876,33 +814,47 @@ void CShareData::ConvertLangValues(std::vector<std::wstring>& values, bool bSetV
 	indexBackup = index;
 	for( i = 0; i < MAX_PRINTSETTINGARR; i++ ){
 		index = indexBackup;
-		ConvertLangValue( shareData.m_PrintSettingArr[i].m_szPrintSettingName, STR_PRINT_SET_NAME );
+		auto& setting = shareData.m_PrintSettingArr[i];
+		auto name = std::to_array(setting.Name());
+		name.back() = L'\0';
+		ConvertLangValueImpl(name.data(), name.size(), STR_PRINT_SET_NAME, values, index, bSetValues, true);
+		if (!bSetValues) (void)setting.Rename(name.data());
 		if( bSetValues ){
 			break;
 		}
 	}
-	assert( m_pvTypeSettings != nullptr );
 	indexBackup = index;
-	ConvertLangValue( shareData.m_TypeBasis.m_szTypeName, STR_TYPE_NAME_BASIS );
+	auto& basis = shareData.m_TypeBasis;
+	WCHAR basisName[MAX_TYPES_NAME]{};
+	::wcscpy_s(basisName, basis.Name());
+	ConvertLangValue( basisName, STR_TYPE_NAME_BASIS );
+	if (!bSetValues) basis.SetName(basisName);
 	for( i = 0; i < (int)GetTypeSettings().size(); i++ ){
 		index = indexBackup;
 		STypeConfig& type = *(GetTypeSettings()[i]);
-		ConvertLangValue2( type.m_szTypeName, STR_TYPE_NAME_BASIS );
-		ConvertLangValue( type.m_szTypeName, STR_TYPE_NAME_RICHTEXT );
-		ConvertLangValue( type.m_szTypeName, STR_TYPE_NAME_TEXT );
-		ConvertLangValue( type.m_szTypeName, STR_TYPE_NAME_DOS );
-		ConvertLangValue( type.m_szTypeName, STR_TYPE_NAME_ASM );
-		ConvertLangValue( type.m_szTypeName, STR_TYPE_NAME_INI );
-		index = indexBackup;
-		ConvertLangValue2( shareData.m_TypeMini[i].m_szTypeName, STR_TYPE_NAME_BASIS );
-		ConvertLangValue2( shareData.m_TypeMini[i].m_szTypeName, STR_TYPE_NAME_RICHTEXT );
-		ConvertLangValue2( shareData.m_TypeMini[i].m_szTypeName, STR_TYPE_NAME_TEXT );
-		ConvertLangValue2( shareData.m_TypeMini[i].m_szTypeName, STR_TYPE_NAME_DOS );
-		ConvertLangValue2( shareData.m_TypeMini[i].m_szTypeName, STR_TYPE_NAME_ASM );
-		ConvertLangValue2( shareData.m_TypeMini[i].m_szTypeName, STR_TYPE_NAME_INI );
+		WCHAR typeName[MAX_TYPES_NAME]{};
+		::wcscpy_s(typeName, type.Name());
+		ConvertLangValue2( typeName, STR_TYPE_NAME_BASIS );
+		ConvertLangValue( typeName, STR_TYPE_NAME_RICHTEXT );
+		ConvertLangValue( typeName, STR_TYPE_NAME_TEXT );
+		ConvertLangValue( typeName, STR_TYPE_NAME_DOS );
+		ConvertLangValue( typeName, STR_TYPE_NAME_ASM );
+		ConvertLangValue( typeName, STR_TYPE_NAME_INI );
 		if( bSetValues ){
 			break;
 		}
+		type.SetName(typeName);
+		auto& mini = shareData.m_TypeMini[i];
+		WCHAR localizedName[MAX_TYPES_NAME]{};
+		::wcscpy_s(localizedName, mini.Name());
+		index = indexBackup;
+		ConvertLangValue2( localizedName, STR_TYPE_NAME_BASIS );
+		ConvertLangValue2( localizedName, STR_TYPE_NAME_RICHTEXT );
+		ConvertLangValue2( localizedName, STR_TYPE_NAME_TEXT );
+		ConvertLangValue2( localizedName, STR_TYPE_NAME_DOS );
+		ConvertLangValue2( localizedName, STR_TYPE_NAME_ASM );
+		ConvertLangValue2( localizedName, STR_TYPE_NAME_INI );
+		mini.SetLocalizedName(localizedName);
 	}
 }
 
@@ -914,39 +866,30 @@ void CShareData::ConvertLangValues(std::vector<std::wstring>& values, bool bSetV
 	@retval	TRUE すでに開いていた
 	@retval	FALSE 開いていなかった
 */
-BOOL CShareData::IsPathOpened( const WCHAR* pszPath, HWND* phwndOwner )
+BOOL CShareData::IsPathOpened(const WCHAR* path, cxx::WindowMessage::Handle* owner)
 {
-	EditInfo*	pfi;
-	*phwndOwner = nullptr;
+	if (!owner) return FALSE;
+	*owner = FindOpenDocument(path, nullptr);
+	return *owner != nullptr;
+}
 
-	//	2007.10.01 genta 相対パスを絶対パスに変換
-	//	変換しないとIsPathOpenedで正しい結果が得られず，
-	//	同一ファイルを複数開くことがある．
-	WCHAR	szBuf[_MAX_PATH];
-	if( GetLongFileName( pszPath, szBuf )){
-		pszPath = szBuf;
+cxx::WindowMessage::Handle CShareData::FindOpenDocument(const WCHAR* path, EditInfo* reply) const
+{
+	if (!path || !m_pShareData) return nullptr;
+	// 相対パスも同じファイルとして判定する。通知中にノード配列の順序が変わり得る。
+	WCHAR fullPath[_MAX_PATH];
+	if (GetLongFileName(path, fullPath)) path = fullPath;
+	const auto candidates = CAppNodeManager::OpenFileCandidates(m_pShareData->m_sNodes);
+	for (const auto target : candidates) {
+		if (!IsSakuraMainWindow(target)) continue;
+		if (!::SendMessageTimeoutW(target, MYWM_GETFILEINFO, 1, 0,
+				SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, nullptr)) continue;
+		const auto& info = m_pShareData->m_sWorkBuffer.FileInfo();
+		if (_wcsicmp(info.Path(), path) != 0) continue;
+		if (reply) *reply = info;
+		return target;
 	}
-
-	// 現在の編集ウィンドウの数を調べる
-	if( 0 == CAppNodeGroupHandle(0).GetEditorWindowsNum() ){
-		return FALSE;
-	}
-	
-	for( int i = 0; i < m_pShareData->m_sNodes.m_nEditArrNum; ++i ){
-		if( IsSakuraMainWindow( m_pShareData->m_sNodes.m_pEditArr[i].m_hWnd ) ){
-			// トレイからエディタへの編集ファイル名要求通知
-			if (!::SendMessageTimeoutW(m_pShareData->m_sNodes.m_pEditArr[i].m_hWnd, MYWM_GETFILEINFO, 1, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, nullptr)) continue;
-
-			pfi = (EditInfo*)&m_pShareData->m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-
-			// 同一パスのファイルが既に開かれているか
-			if( 0 == _wcsicmp( pfi->m_szPath, pszPath ) ){
-				*phwndOwner = m_pShareData->m_sNodes.m_pEditArr[i].m_hWnd;
-				return TRUE;
-			}
-		}
-	}
-	return FALSE;
+	return nullptr;
 }
 
 /*!
@@ -967,51 +910,33 @@ BOOL CShareData::IsPathOpened( const WCHAR* pszPath, HWND* phwndOwner )
 
 	@date 2007.03.12 maru 新規作成
 */
-BOOL CShareData::ActiveAlreadyOpenedWindow( const WCHAR* pszPath, HWND* phwndOwner, ECodeType nCharCode )
+BOOL CShareData::ActiveAlreadyOpenedWindow(const WCHAR* pszPath, cxx::WindowMessage::Handle* phwndOwner, ECodeType nCharCode)
 {
-	if( IsPathOpened( pszPath, phwndOwner ) ){
-		
-		//文字コードの一致確認
-		EditInfo*		pfi;
-		::SendMessageAny( *phwndOwner, MYWM_GETFILEINFO, 0, 0 );
-		pfi = (EditInfo*)&m_pShareData->m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-		if(nCharCode != CODE_AUTODETECT){
-			WCHAR szCpNameCur[100];
-			CCodePage::GetNameLong(szCpNameCur, pfi->m_nCharCode);
-			WCHAR szCpNameNew[100];
-			CCodePage::GetNameLong(szCpNameNew, pfi->m_nCharCode);
-			if(szCpNameCur[0] && szCpNameNew[0]){
-				if(nCharCode != pfi->m_nCharCode){
-					TopWarningMessage( *phwndOwner,
-						LS(STR_ERR_CSHAREDATA20),
-						pszPath,
-						szCpNameCur,
-						szCpNameNew
-					);
-				}
+	if (!phwndOwner) return FALSE;
+	EditInfo info;
+	const auto target = FindOpenDocument(pszPath, &info);
+	*phwndOwner = target;
+	if (!target) return FALSE;
+
+	// 確認やアクティブ化中の別のファイル情報要求は、今回の MRU 登録に影響させない。
+	if (nCharCode != CODE_AUTODETECT) {
+		WCHAR szCpNameCur[100]{};
+		WCHAR szCpNameNew[100]{};
+		CCodePage::GetNameLong(szCpNameCur, info.Encoding());
+		CCodePage::GetNameLong(szCpNameNew, nCharCode);
+		if (szCpNameCur[0] && szCpNameNew[0]) {
+			if (nCharCode != info.Encoding()) {
+				TopWarningMessage(target, LS(STR_ERR_CSHAREDATA20), pszPath, szCpNameCur, szCpNameNew);
 			}
-			else{
-				TopWarningMessage( *phwndOwner,
-					LS(STR_ERR_CSHAREDATA21),
-					pszPath,
-					pfi->m_nCharCode,
-					0==szCpNameCur[0]?LS(STR_ERR_CSHAREDATA22):szCpNameCur,
-					nCharCode,
-					0==szCpNameNew[0]?LS(STR_ERR_CSHAREDATA22):szCpNameNew
-				);
-			}
+		} else {
+			TopWarningMessage(target, LS(STR_ERR_CSHAREDATA21), pszPath,
+				info.Encoding(), szCpNameCur[0] ? szCpNameCur : LS(STR_ERR_CSHAREDATA22),
+				nCharCode, szCpNameNew[0] ? szCpNameNew : LS(STR_ERR_CSHAREDATA22));
 		}
-
-		// 開いているウィンドウをアクティブにする
-		ActivateFrameWindow( *phwndOwner );
-
-		// MRUリストへの登録
-		CMRUFile().Add( pfi );
-		return TRUE;
 	}
-	else {
-		return FALSE;
-	}
+	ActivateFrameWindow(target);
+	CMRUFile().Add(&info);
+	return TRUE;
 }
 
 /*!
@@ -1028,6 +953,8 @@ void CShareData::TraceOutString( const wchar_t* pStr, int len )
 	if( false == OpenDebugWindow( m_hwndTraceOutSource, false ) ){
 		return;
 	}
+	const auto output = m_pShareData->m_sHandles.DebugWindow();
+	if (!IsSakuraMainWindow(output)) return;
 	if( -1 == len ){
 		len = (int)wcslen(pStr);
 	}
@@ -1035,14 +962,16 @@ void CShareData::TraceOutString( const wchar_t* pStr, int len )
 	// -1 より 8,4バイト境界のほうがコピーが早いはずなので、-4にする
 	const int buffLen = (int)m_pShareData->m_sWorkBuffer.GetWorkBufferCount<WCHAR>() - 4;
 	wchar_t*  pOutBuffer = m_pShareData->m_sWorkBuffer.GetWorkBuffer<WCHAR>();
-	int outPos = 0;
 	if(0 == len){
 		// 0のときは何も追加しないが、カーソル移動が発生する
 		LockGuard<CMutex> guard( CShareData::GetMutexShareWork() );
 		pOutBuffer[0] = L'\0';
-		::SendMessage( m_pShareData->m_sHandles.m_hwndDebug, MYWM_ADDSTRINGLEN_W, 0, 0 );
+		::SendMessage(output, MYWM_ADDSTRINGLEN_W, 0, 0);
 	}else{
-		while(outPos < len){
+		for (int outPos = 0; outPos < len;) {
+			// 再入中に出力先が変更されたときは、残りの断片を別の文書へ送らない。
+			const auto current = m_pShareData->m_sHandles.DebugWindow();
+			if (current != output || !IsSakuraMainWindow(current)) return;
 			int outLen = buffLen;
 			if(len - outPos < buffLen){
 				// 残り全部
@@ -1060,7 +989,7 @@ void CShareData::TraceOutString( const wchar_t* pStr, int len )
 			wmemcpy( pOutBuffer, pStr + outPos, outLen );
 			pOutBuffer[outLen] = L'\0';
 			DWORD_PTR	dwMsgResult;
-			if( 0 == ::SendMessageTimeout( m_pShareData->m_sHandles.m_hwndDebug, MYWM_ADDSTRINGLEN_W, outLen, 0,
+			if( 0 == ::SendMessageTimeout( output, MYWM_ADDSTRINGLEN_W, cxx::WindowMessage::ToWord(outLen), 0,
 				SMTO_NORMAL, 10000, &dwMsgResult ) ){
 				// エラーかタイムアウト
 				break;
@@ -1077,12 +1006,10 @@ void CShareData::TraceOutString( const wchar_t* pStr, int len )
 	@return true:表示できた。またはすでに表示されている。
 	@date 2010.05.11 Moca TraceOutから分離
 */
-bool CShareData::OpenDebugWindow( HWND hwnd, bool bAllwaysActive )
+bool CShareData::OpenDebugWindow( cxx::WindowMessage::Handle hwnd, bool bAllwaysActive )
 {
-	bool ret = true;
-	if( nullptr == m_pShareData->m_sHandles.m_hwndDebug
-	|| !IsSakuraMainWindow( m_pShareData->m_sHandles.m_hwndDebug )
-	){
+	auto target = m_pShareData->m_sHandles.DebugWindow();
+	if (!IsSakuraMainWindow(target)) {
 		// 2007.06.26 ryoji
 		// アウトプットウィンドウを作成元と同じグループに作成するために m_hwndTraceOutSource を使っています
 		// （m_hwndTraceOutSource は CEditWnd::Create() で予め設定）
@@ -1094,17 +1021,17 @@ bool CShareData::OpenDebugWindow( HWND hwnd, bool bAllwaysActive )
 		// CODE_UNICODE->CODE_NONE	2010.05.11 Moca デフォルト文字コードで設定できるように無指定に変更
 		sLoadInfo.eCharCode = CODE_NONE;
 		sLoadInfo.bViewMode = false;
-		ret = CControlTray::OpenNewEditor( nullptr, hwnd, sLoadInfo, L"-DEBUGMODE", true );
+		if (!CControlTray::OpenNewEditor(nullptr, hwnd, sLoadInfo, L"-DEBUGMODE", true)) return false;
+		target = m_pShareData->m_sHandles.DebugWindow();
+		if (!IsSakuraMainWindow(target)) return false;
 		//	2001/06/23 N.Nakatani 窓が出るまでウエイトをかけるように修正
 		//アウトプットウインドウが出来るまで5秒ぐらい待つ。
 		//	Jun. 25, 2001 genta OpenNewEditorの同期機能を利用するように変更
 		bAllwaysActive = true; // 新しく作ったときはactive
 	}
 	/* 開いているウィンドウをアクティブにする */
-	if(ret && bAllwaysActive){
-		ActivateFrameWindow( m_pShareData->m_sHandles.m_hwndDebug );
-	}
-	return ret;
+	if (bAllwaysActive) ActivateFrameWindow(target);
+	return true;
 }
 
 /*!
@@ -1157,7 +1084,7 @@ int CShareData::GetMacroFilename( int idx, WCHAR *pszPath, int nBufLen )
 	if( -1 == idx ){
 		pszFile = L"RecKey.mac";
 	}else{
-		pszFile = m_pShareData->m_Common.m_sMacro.m_MacroTable[idx].m_szFile;
+		pszFile = m_pShareData->m_Common.m_sMacro.m_MacroTable[idx].File();
 	}
 	if( pszFile[0] == L'\0' ){	//	ファイル名が無い
 		if( pszPath != nullptr ){
@@ -1210,16 +1137,11 @@ int CShareData::GetMacroFilename( int idx, WCHAR *pszPath, int nBufLen )
 	}
 }
 
-/*!	idxで指定したマクロのm_bReloadWhenExecuteを取得する。
-	idxは正確なものでなければならない。
-	YAZAKI
-*/
 bool CShareData::BeReloadWhenExecuteMacro(int idx) const
 {
-	if( !m_pShareData->m_Common.m_sMacro.m_MacroTable[idx].IsEnabled() )
-		return false;
-
-	return m_pShareData->m_Common.m_sMacro.m_MacroTable[idx].m_bReloadWhenExecute;
+	if (idx < 0 || idx >= MAX_CUSTMACRO) return false;
+	const auto& record = m_pShareData->m_Common.m_sMacro.m_MacroTable[idx];
+	return record.IsEnabled() && record.ReloadWhenExecute();
 }
 
 /*!	@brief 共有メモリ初期化/ツールバー
@@ -1230,7 +1152,7 @@ bool CShareData::BeReloadWhenExecuteMacro(int idx) const
 	@date 2005.01.30 genta CShareData::Init()から分離．
 		一つずつ設定しないで一気にデータ転送するように．
 */
-void CShareData::InitToolButtons(DLLSHAREDATA* pShareData) const
+void CShareData::InitToolButtons(DLLSHAREDATA* pShareData)
 {
 		/* ツールバーボタン構造体 */
 //Sept. 16, 2000 JEPRO
@@ -1271,8 +1193,7 @@ void CShareData::InitToolButtons(DLLSHAREDATA* pShareData) const
 
 	//	ツールバーアイコン数の最大値を超えないためのおまじない
 	//	最大値を超えて定義しようとするとここでコンパイルエラーになります．
-	char dummy[std::size(DEFAULT_TOOL_BUTTONS) < MAX_TOOLBAR_BUTTON_ITEMS ? 1:0 ];
-	dummy[0]=0;
+	static_assert(std::size(DEFAULT_TOOL_BUTTONS) < MAX_TOOLBAR_BUTTON_ITEMS);
 
 	memcpy_raw(
 		pShareData->m_Common.m_sToolBar.m_nToolBarButtonIdxArr,
@@ -1501,34 +1422,16 @@ void CShareData::RefreshString()
 	RefreshKeyAssignString( m_pShareData );
 }
 
-void CShareData::CreateTypeSettings()
+CShareData::TypeSettings& CShareData::GetTypeSettings()
 {
-	if( nullptr == m_pvTypeSettings ){
-		m_pvTypeSettings = new std::vector<STypeConfig*>();
-	}
+	assert(CreatedSharedMemory());
+	return *m_typeSettings;
 }
 
-std::vector<STypeConfig*>& CShareData::GetTypeSettings()
+void SFileTree::ResetItems()
 {
-	return *m_pvTypeSettings;
-}
-
-void CShareData::InitFileTree( SFileTree* setting )
-{
-	setting->m_bProject = true;
-	for(int i = 0; i < int(std::size(setting->m_aItems)); i++){
-		SFileTreeItem& item = setting->m_aItems[i];
-		item.m_eFileTreeItemType = EFileTreeItemType_Grep;
-		item.m_szTargetPath = L"";
-		item.m_szLabelName = L"";
-		item.m_szTargetPath = L"";
-		item.m_nDepth = 0;
-		item.m_szTargetFile = L"";
-		item.m_bIgnoreHidden = true;
-		item.m_bIgnoreReadOnly = false;
-		item.m_bIgnoreSystem = false;
-	}
-	setting->m_nItemCount = 1;
-	setting->m_aItems[0].m_szTargetPath = L".";
-	setting->m_aItems[0].m_szTargetFile = L"*.*";
+	m_bProject = true;
+	std::ranges::fill(m_aItems, SFileTreeItem{});
+	m_aItems[0] = SFileTreeItem::Grep(L".", L"", L"*.*");
+	m_nItemCount = 1;
 }

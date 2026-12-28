@@ -71,8 +71,10 @@ public:
 	TComImpl(const Me&) = delete;
 	Me& operator=(const Me&) = delete;
 
-	TComImpl(Me&&) noexcept = default;
-	Me& operator=(Me&&) noexcept = default;
+	// _This owns the address published to COM. Only the interface pointer
+	// may move. Moving its target would detach Release from that address.
+	TComImpl(Me&&) = delete;
+	Me& operator=(Me&&) = delete;
 
 	virtual ~TComImpl() = default;
 
@@ -170,8 +172,7 @@ private:
 		{
 			return _QueryInterfaces<Tail...>(riid, ppvObject);
 		}
-
-		if constexpr (0 == sizeof...(Tail))
+		else
 		{
 			return E_NOINTERFACE;
 		}

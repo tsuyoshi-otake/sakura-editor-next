@@ -18,6 +18,7 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "dlg/CDlgExec.h"
 #include "dlg/CDlgOpenFile.h"	//Mar. 28, 2001 JEPRO
 #include "func/Funccode.h"	//Stonee, 2001/03/12  コメントアウトされてたのを有効にした
@@ -51,6 +52,7 @@ const DWORD p_helpids[] = {	//12100
 };	//@@@ 2002.01.07 add end MIK
 
 CDlgExec::CDlgExec()
+	: m_bEditable(false)
 {
 	m_szCommand[0] = L'\0';	/* コマンドライン */
 	return;
@@ -60,32 +62,26 @@ static const int codeTable1[] = { 0x00, 0x08, 0x80 };
 static const int codeTable2[] = { 0x00, 0x10, 0x100 };
 
 /* モーダルダイアログの表示 */
-int CDlgExec::DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam )
+int CDlgExec::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
 	m_szCommand[0] = L'\0';	/* コマンドライン */
 	m_bEditable = CEditDoc::GetInstance(0)->IsEditable();
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_EXEC, lParam );
+	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_EXEC );
 }
 
-BOOL CDlgExec::OnInitDialog( HWND hwnd, WPARAM wParam, LPARAM lParam )
+BOOL CDlgExec::OnInitDialog()
 {
-	_SetHwnd( hwnd );
 	
-	ECodeType codes[] = { CODE_SJIS, CODE_UNICODE, CODE_UTF8 };
-	HWND hwndCombo;
-	int i;
-	hwndCombo = GetItemHwnd( IDC_COMBO_CODE_GET );
-	for( i = 0; i < int(std::size(codes)); ++i ){
-		ApiWrap::Combo_AddString( hwndCombo, CCodeTypeName(codes[i]).Normal() );
-	}
-	hwndCombo = GetItemHwnd( IDC_COMBO_CODE_SEND );
-	for( i = 0; i < int(std::size(codes)); ++i ){
-		ApiWrap::Combo_AddString( hwndCombo, CCodeTypeName(codes[i]).Normal() );
+	constexpr ECodeType codes[] = { CODE_SJIS, CODE_UNICODE, CODE_UTF8 };
+	static_assert(std::size(codes) == std::size(codeTable1) && std::size(codes) == std::size(codeTable2));
+	for (const auto id : { IDC_COMBO_CODE_GET, IDC_COMBO_CODE_SEND }) {
+		const auto combo = GetItemHwnd(id);
+		for (const auto code : codes) ApiWrap::Combo_AddString(combo, CCodeTypeName(code).Normal());
 	}
 
-	BOOL bRet = CDialog::OnInitDialog(hwnd, wParam, lParam);
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_m_szCommand), &m_cRecentCmd);
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_CUR_DIR), &m_cRecentCur);
+	BOOL bRet = CDialog::OnInitDialog();
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_m_szCommand), m_cRecentCmd);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_CUR_DIR), m_cRecentCur);
 	return bRet;
 }
 
@@ -93,8 +89,7 @@ BOOL CDlgExec::OnInitDialog( HWND hwnd, WPARAM wParam, LPARAM lParam )
 void CDlgExec::SetData( void )
 {
 //	MYTRACE( L"CDlgExec::SetData()" );
-	int		i;
-	HWND	hwndCombo;
+
 
 	/*****************************
 	*           初期             *
@@ -108,7 +103,7 @@ void CDlgExec::SetData( void )
 	{	//	From Here 2007.01.02 maru 引数を拡張のため
 		//	マクロからの呼び出しではShareDataに保存させないように，ShareDataとの受け渡しはExecCmdの外で
 		int nExecFlgOpt;
-		nExecFlgOpt = m_pShareData->m_nExecFlgOpt;
+		nExecFlgOpt = m_pShareData->ExecutionOptions();
 		
 		// ビューモードや上書き禁止のときは編集中ウィンドウへは出力しない	// 2009.02.21 ryoji
 		if( !m_bEditable ){
@@ -132,47 +127,31 @@ void CDlgExec::SetData( void )
 	/*****************************
 	*         データ設定         *
 	*****************************/
-	hwndCombo = GetItemHwnd( IDC_COMBO_m_szCommand );
-	ApiWrap::Combo_ResetContent( hwndCombo );
-	const int nCommandsCount = m_pShareData->m_sHistory.m_aCommands.size();
-	if( 0 < nCommandsCount ){
-		wcscpy( m_szCommand, m_pShareData->m_sHistory.m_aCommands[0] );
-		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_COMBO_TEXT, m_szCommand );
-		for( i = 0; i < nCommandsCount; ++i ){
-			ApiWrap::Combo_AddString( hwndCombo, m_pShareData->m_sHistory.m_aCommands[i] );
-		}
-		ApiWrap::Combo_SetCurSel( hwndCombo, 0 );
-	}
+	const auto showHistory = [this](int id, const auto history) {
+		const auto combo = GetItemHwnd(id);
+		ApiWrap::Combo_ResetContent(combo);
+		for (const auto& value : history) ApiWrap::Combo_AddString(combo, value.c_str());
+		if (!history.empty()) ApiWrap::Combo_SetCurSel(combo, 0);
+	};
+	const auto& history = m_pShareData->History();
+	const auto commands = history.Commands();
+	const auto directories = history.CurrentDirectories();
+	if (!commands.empty()) wcscpy_s(m_szCommand, commands.front().c_str());
+	if (!directories.empty()) wcscpy_s(m_szCurDir, directories.front().c_str());
+	showHistory(IDC_COMBO_m_szCommand, commands);
+	showHistory(IDC_COMBO_CUR_DIR, directories);
 
-	hwndCombo = GetItemHwnd( IDC_COMBO_CUR_DIR );
-	ApiWrap::Combo_ResetContent( hwndCombo );
-	const int nCurDirsCount = m_pShareData->m_sHistory.m_aCurDirs.size();
-	if( 0 < nCurDirsCount ){
-		wcscpy( m_szCurDir, m_pShareData->m_sHistory.m_aCurDirs[0] );
-		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_COMBO_TEXT, m_szCurDir );
-		for( i = 0; i < nCurDirsCount; ++i ){
-			ApiWrap::Combo_AddString( hwndCombo, m_pShareData->m_sHistory.m_aCurDirs[i] );
+	const auto selectEncoding = [this](int id, const auto& options, int mask) {
+		const int requested = m_pShareData->ExecutionOptions() & mask;
+		for (int i = 0; i < static_cast<int>(std::size(options)); ++i) {
+			if (options[i] == requested) {
+				ApiWrap::Combo_SetCurSel(GetItemHwnd(id), i);
+				break;
+			}
 		}
-		ApiWrap::Combo_SetCurSel( hwndCombo, 0 );
-	}
-	
-	int nOpt;
-	hwndCombo = GetItemHwnd( IDC_COMBO_CODE_GET );
-	nOpt = m_pShareData->m_nExecFlgOpt & 0x88;
-	for( i = 0; i < int(std::size(codeTable1)); i++ ){
-		if( codeTable1[i] == nOpt ){
-			ApiWrap::Combo_SetCurSel( hwndCombo, i );
-			break;
-		}
-	}
-	hwndCombo = GetItemHwnd( IDC_COMBO_CODE_SEND );
-	nOpt = m_pShareData->m_nExecFlgOpt & 0x110;
-	for( i = 0; i < int(std::size(codeTable2)); i++ ){
-		if( codeTable2[i] == nOpt ){
-			ApiWrap::Combo_SetCurSel( hwndCombo, i );
-			break;
-		}
-	}
+	};
+	selectEncoding(IDC_COMBO_CODE_GET, codeTable1, 0x88);
+	selectEncoding(IDC_COMBO_CODE_SEND, codeTable2, 0x110);
 	return;
 }
 
@@ -192,12 +171,12 @@ int CDlgExec::GetData( void )
 		nFlgOpt |= ( BST_CHECKED == ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_EDITWINDOW ) ) ? 0x02 : 0;	// 標準出力を編集中のウインドウへ
 		nFlgOpt |= ( BST_CHECKED == ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_SENDSTDIN ) ) ? 0x04 : 0;	// 編集中ファイルを標準入力へ
 		nFlgOpt |= ( BST_CHECKED == ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_CUR_DIR ) ) ? 0x200 : 0;	// カレントディレクトリ指定
-		int sel;
-		sel = ApiWrap::Combo_GetCurSel( GetItemHwnd( IDC_COMBO_CODE_GET ) );
-		nFlgOpt |= codeTable1[sel];
-		sel = ApiWrap::Combo_GetCurSel( GetItemHwnd( IDC_COMBO_CODE_SEND ) );
-		nFlgOpt |= codeTable2[sel];
-		m_pShareData->m_nExecFlgOpt = nFlgOpt;
+		const auto output = ApiWrap::Combo_GetCurSel(GetItemHwnd(IDC_COMBO_CODE_GET));
+		const auto input = ApiWrap::Combo_GetCurSel(GetItemHwnd(IDC_COMBO_CODE_SEND));
+		if (static_cast<size_t>(output) >= std::size(codeTable1)
+			|| static_cast<size_t>(input) >= std::size(codeTable2)) return 0;
+		nFlgOpt |= codeTable1[output] | codeTable2[input];
+		m_pShareData->SetExecutionOptions(nFlgOpt);
 	}	//	To Here 2007.01.02 maru 引数を拡張のため
 	return 1;
 }
@@ -244,7 +223,6 @@ BOOL CDlgExec::OnBnClicked( int wID )
 			wcsncpy_s(szPath, m_szCommand, _TRUNCATE);
 			/* ファイルオープンダイアログの初期化 */
 			cDlgOpenFile.Create(
-				m_hInstance,
 				GetHwnd(),
 				L"*.com;*.exe;*.bat;*.cmd",
 				m_szCommand
@@ -267,8 +245,7 @@ BOOL CDlgExec::OnBnClicked( int wID )
 
 	case IDOK:			/* 下検索 */
 		/* ダイアログデータの取得 */
-		GetData();
-		CloseDialog( 1 );
+		if (GetData()) CloseDialog(1);
 		return TRUE;
 	case IDCANCEL:
 		CloseDialog( 0 );

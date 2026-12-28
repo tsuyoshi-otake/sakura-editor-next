@@ -9,17 +9,20 @@
 
 #include <sakura/controlipc/ControlIpcSecurity.h>
 #include "platform/controlipc/ControlPlatformRpcServerAdapter.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/controlipc/ProfileAuthorityIdentity.h>
 
 #include <Windows.h>
 
-#include <chrono>
+#include <mutex>
 #include <utility>
 
 namespace platform::controlipc {
+
+using foundation::CallbackBoundary;
+
 namespace {
 
-constexpr auto kMaximumPipeIoTimeout = std::chrono::seconds(60);
 class CProductionEndpoint final : public IControlPlatformServiceEndpoint {
 public:
 	bool CreateForControl(const std::filesystem::path& profileDirectory, std::wstring& diagnostic) override
@@ -63,6 +66,18 @@ ControlPlatformServiceHostDependencies ProductionDependencies()
 
 } // namespace
 
+// A single serialized session owns all resources from endpoint creation
+// through the final withdrawal. Observers wait for a terminal lifecycle state.
+class CControlPlatformServiceHost::Session final {
+	friend class CControlPlatformServiceHost;
+
+	std::mutex mutex;
+	EControlPlatformServiceHostState state = EControlPlatformServiceHostState::Stopped;
+	std::unique_ptr<IControlPlatformServiceEndpoint> endpoint;
+	std::shared_ptr<CControlPlatformRpcServerAdapter> adapter;
+	std::unique_ptr<IControlPlatformServicePipeServer> pipeServer;
+};
+
 CControlPlatformServiceHost::CControlPlatformServiceHost(ControlPlatformServiceHostOptions options,
 	std::shared_ptr<storage::IStorageAuthority> storage,
 	std::shared_ptr<profiles::ControlUserDataProfileRegistry> profiles,
@@ -71,7 +86,7 @@ CControlPlatformServiceHost::CControlPlatformServiceHost(ControlPlatformServiceH
 {
 }
 
-	CControlPlatformServiceHost::CControlPlatformServiceHost(ControlPlatformServiceHostOptions options,
+CControlPlatformServiceHost::CControlPlatformServiceHost(ControlPlatformServiceHostOptions options,
 	std::shared_ptr<storage::IStorageAuthority> storage,
 	std::shared_ptr<profiles::ControlUserDataProfileRegistry> profiles,
 	ControlPlatformServiceHostDependencies dependencies,
@@ -80,222 +95,178 @@ CControlPlatformServiceHost::CControlPlatformServiceHost(ControlPlatformServiceH
 	m_storage(std::move(storage)),
 	m_profiles(std::move(profiles)),
 	m_senp(std::move(senp)),
-	m_dependencies(std::move(dependencies))
+	m_dependencies(std::move(dependencies)),
+	m_session(std::make_unique<Session>())
 {
 }
 
 CControlPlatformServiceHost::~CControlPlatformServiceHost()
 {
-	try {
-		(void)Stop();
-	} catch (...) {
-		// A destructor may not expose lifecycle cleanup failures.
-	}
+	(void)CallbackBoundary::Try([this] { (void)Stop(); });
 }
 
 bool CControlPlatformServiceHost::HasValidOptions(std::wstring& diagnostic) const
 {
-	if (m_options.profileDirectory.empty()) diagnostic = L"profileDirectory is required";
-	else if (m_options.authorityGeneration == 0) diagnostic = L"authorityGeneration is required";
-	else if (!profiles::IsCanonicalProfileAuthorityId(m_options.profileId)) diagnostic = L"profileId must be a canonical profile authority identifier";
+	if (m_options.ProfileDirectory().empty()) diagnostic = L"profileDirectory is required";
+	else if (m_options.AuthorityGeneration() == 0) diagnostic = L"authorityGeneration is required";
+	else if (!profiles::IsCanonicalProfileAuthorityId(m_options.ProfileId())) diagnostic = L"profileId must be a canonical profile authority identifier";
 	else if (!m_storage) diagnostic = L"storage is required";
 	else if (!m_profiles) diagnostic = L"profile registry is required";
-	else if (!m_dependencies.endpointFactory || !m_dependencies.pipeServerFactory) diagnostic = L"control IPC factories are required";
-	else if (m_options.pipeOptions.maximumSessions == 0 || m_options.pipeOptions.maximumSessions > 63) diagnostic = L"maximumSessions must be between 1 and 63";
-	else if (m_options.pipeOptions.maximumQueuedBytes == 0 ||
-		m_options.pipeOptions.maximumQueuedBytes > kControlIpcMaximumFrameBytes) diagnostic = L"maximumQueuedBytes is out of range";
-	else if (m_options.pipeOptions.readBufferBytes == 0 ||
-		m_options.pipeOptions.readBufferBytes > m_options.pipeOptions.maximumQueuedBytes) diagnostic = L"readBufferBytes is out of range";
-	else if (m_options.pipeOptions.ioTimeout <= std::chrono::milliseconds::zero() ||
-		m_options.pipeOptions.ioTimeout > kMaximumPipeIoTimeout) diagnostic = L"ioTimeout is out of range";
+	else if (!m_dependencies.IsComplete()) diagnostic = L"control IPC factories are required";
+	else if (const auto limits = m_options.PipeOptions().LimitError(); !limits.empty()) diagnostic = limits;
 	else return true;
 	return false;
 }
 
 ControlPlatformEndpointSnapshot CControlPlatformServiceHost::Snapshot(ControlPlatformEndpointLifecycle lifecycle) const
 {
-	const auto profileHash = m_endpoint ? m_endpoint->ProfileHash() : std::wstring{};
-	return {
-		.controlProcessId = ::GetCurrentProcessId(),
-		.generation = m_options.authorityGeneration,
-		.lifecycle = lifecycle,
-		.profileHash = profileHash,
-		.pipeName = BuildControlPipeName(profileHash),
-		.profileId = m_options.profileId,
-	};
+	const auto profileHash = m_session->endpoint ? m_session->endpoint->ProfileHash() : std::wstring{};
+	return { ::GetCurrentProcessId(), m_options.AuthorityGeneration(), lifecycle, profileHash,
+		BuildControlPipeName(profileHash), m_options.ProfileId() };
 }
 
 ControlPlatformServiceHostResult CControlPlatformServiceHost::Result(EControlPlatformServiceHostResultCode code,
 	std::wstring diagnostic) const
 {
-	return { code, m_state, std::move(diagnostic) };
+	return { code, m_session->state, std::move(diagnostic) };
 }
 
 ControlPlatformServiceHostResult CControlPlatformServiceHost::Start()
 {
-	std::lock_guard lock(m_mutex);
-	if (m_state == EControlPlatformServiceHostState::Started) return Result(EControlPlatformServiceHostResultCode::AlreadyStarted);
-
-	try {
-		std::wstring diagnostic;
-		if (!HasValidOptions(diagnostic)) return Result(EControlPlatformServiceHostResultCode::InvalidOptions, std::move(diagnostic));
-
-		m_state = EControlPlatformServiceHostState::Starting;
-		try {
-			m_endpoint = m_dependencies.endpointFactory();
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::EndpointFactoryFailed, L"endpoint factory failed");
-		}
-		if (!m_endpoint) {
-			m_state = EControlPlatformServiceHostState::Stopped;
-			return Result(EControlPlatformServiceHostResultCode::EndpointFactoryFailed, L"endpoint factory returned null");
-		}
-		bool endpointCreated = false;
-		try {
-			endpointCreated = m_endpoint->CreateForControl(m_options.profileDirectory, diagnostic);
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::EndpointCreateFailed, L"endpoint creation failed");
-		}
-		if (!endpointCreated) {
-			m_endpoint->Close();
-			m_endpoint.reset();
-			m_state = EControlPlatformServiceHostState::Stopped;
-			return Result(EControlPlatformServiceHostResultCode::EndpointCreateFailed, std::move(diagnostic));
-		}
-
-		const auto starting = Snapshot(ControlPlatformEndpointLifecycle::Starting);
-		bool publishedStarting = false;
-		try {
-			publishedStarting = !starting.profileHash.empty() && !starting.pipeName.empty() &&
-				m_endpoint->Publish(starting, diagnostic);
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::StartingPublishFailed, L"starting endpoint publish failed");
-		}
-		if (!publishedStarting) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::StartingPublishFailed, std::move(diagnostic));
-		}
-
-		try {
-			m_adapter = std::make_shared<CControlPlatformRpcServerAdapter>(
-				ControlStorageRpcSessionIdentity{ m_options.profileId, m_options.authorityGeneration },
-				m_storage, m_profiles, m_senp);
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::AdapterCreateFailed, L"control platform RPC adapter creation failed");
-		}
-		try {
-			m_pipeServer = m_dependencies.pipeServerFactory(m_adapter);
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::PipeServerFactoryFailed, L"pipe server factory failed");
-		}
-		if (!m_pipeServer) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::PipeServerFactoryFailed, L"pipe server factory returned null");
-		}
-
-		auto pipeOptions = m_options.pipeOptions;
-		pipeOptions.pipeName = starting.pipeName;
-		ControlIpcTransportResult pipeStart;
-		try {
-			pipeStart = m_pipeServer->Start(pipeOptions);
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::PipeStartFailed, L"pipe startup failed");
-		}
-		if (!pipeStart.success) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::PipeStartFailed, pipeStart.diagnostic);
-		}
-
-		bool publishedAccepting = false;
-		try {
-			publishedAccepting = m_endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Accepting), diagnostic);
-		} catch (...) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::AcceptingPublishFailed, L"accepting endpoint publish failed");
-		}
-		if (!publishedAccepting) {
-			RollbackStart();
-			return Result(EControlPlatformServiceHostResultCode::AcceptingPublishFailed, std::move(diagnostic));
-		}
-
-		m_state = EControlPlatformServiceHostState::Started;
-		return Result(EControlPlatformServiceHostResultCode::Started);
-	} catch (...) {
-		RollbackStart();
-		return Result(EControlPlatformServiceHostResultCode::UnexpectedFailure, L"control platform service startup failed");
+	std::lock_guard lock(m_session->mutex);
+	if (m_session->state == EControlPlatformServiceHostState::Started) {
+		return Result(EControlPlatformServiceHostResultCode::AlreadyStarted);
 	}
+	return CallbackBoundary::Invoke([this] { return StartLocked(); }, [this] {
+		return FailStart(EControlPlatformServiceHostResultCode::UnexpectedFailure, L"control platform service startup failed");
+	});
 }
 
-void CControlPlatformServiceHost::ReleaseStoppedResources() noexcept
+ControlPlatformServiceHostResult CControlPlatformServiceHost::StartLocked()
 {
-	m_pipeServer.reset();
-	m_adapter.reset();
-	if (m_endpoint) {
-		m_endpoint->Close();
-		m_endpoint.reset();
+	using Code = EControlPlatformServiceHostResultCode;
+	auto& session = *m_session;
+	std::wstring diagnostic;
+	if (!HasValidOptions(diagnostic)) return Result(Code::InvalidOptions, std::move(diagnostic));
+	session.state = EControlPlatformServiceHostState::Starting;
+
+	if (!CallbackBoundary::Try([&] { session.endpoint = m_dependencies.CreateEndpoint(); })) {
+		return FailStart(Code::EndpointFactoryFailed, L"endpoint factory failed");
 	}
+	if (!session.endpoint) return FailStart(Code::EndpointFactoryFailed, L"endpoint factory returned null");
+	bool created = false;
+	if (!CallbackBoundary::Try([&] {
+		created = session.endpoint->CreateForControl(m_options.ProfileDirectory(), diagnostic);
+	})) {
+		return FailStart(Code::EndpointCreateFailed, L"endpoint creation failed");
+	}
+	if (!created) {
+		// This endpoint never acquired publication rights.
+		session.endpoint->Close();
+		session.endpoint.reset();
+		session.state = EControlPlatformServiceHostState::Stopped;
+		return Result(Code::EndpointCreateFailed, std::move(diagnostic));
+	}
+
+	const auto starting = Snapshot(ControlPlatformEndpointLifecycle::Starting);
+	bool published = false;
+	if (!CallbackBoundary::Try([&] {
+		published = !starting.ProfileHash().empty() && !starting.PipeName().empty() &&
+			session.endpoint->Publish(starting, diagnostic);
+	})) {
+		return FailStart(Code::StartingPublishFailed, L"starting endpoint publish failed");
+	}
+	if (!published) return FailStart(Code::StartingPublishFailed, std::move(diagnostic));
+
+	if (!CallbackBoundary::Try([&] {
+		session.adapter = std::make_shared<CControlPlatformRpcServerAdapter>(
+			ControlStorageRpcSessionIdentity{ m_options.ProfileId(), m_options.AuthorityGeneration() },
+			m_storage, m_profiles, m_senp);
+	})) {
+		return FailStart(Code::AdapterCreateFailed, L"control platform RPC adapter creation failed");
+	}
+	if (!CallbackBoundary::Try([&] { session.pipeServer = m_dependencies.CreateServer(session.adapter); })) {
+		return FailStart(Code::PipeServerFactoryFailed, L"pipe server factory failed");
+	}
+	if (!session.pipeServer) return FailStart(Code::PipeServerFactoryFailed, L"pipe server factory returned null");
+
+	ControlIpcTransportResult pipeStart;
+	if (!CallbackBoundary::Try([&] {
+		pipeStart = session.pipeServer->Start(m_options.PipeOptions().ForEndpoint(starting.PipeName()));
+	})) {
+		return FailStart(Code::PipeStartFailed, L"pipe startup failed");
+	}
+	if (!pipeStart.Succeeded()) return FailStart(Code::PipeStartFailed, std::move(pipeStart).TakeDiagnostic());
+
+	if (!CallbackBoundary::Try([&] {
+		published = session.endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Accepting), diagnostic);
+	})) {
+		return FailStart(Code::AcceptingPublishFailed, L"accepting endpoint publish failed");
+	}
+	if (!published) return FailStart(Code::AcceptingPublishFailed, std::move(diagnostic));
+	session.state = EControlPlatformServiceHostState::Started;
+	return Result(Code::Started);
 }
 
-void CControlPlatformServiceHost::RollbackStart() noexcept
+ControlPlatformServiceHostResult CControlPlatformServiceHost::FailStart(
+	EControlPlatformServiceHostResultCode code, std::wstring diagnostic)
 {
-	m_state = EControlPlatformServiceHostState::Stopping;
-	if (m_adapter) (void)m_adapter->BeginStopping();
-	if (m_pipeServer) m_pipeServer->Stop();
-	if (m_adapter) m_adapter->Stop();
-	if (m_endpoint) {
-		try {
+	m_session->state = EControlPlatformServiceHostState::Stopping;
+	if (m_session->adapter) (void)m_session->adapter->BeginStopping();
+	// Preserve the initiating stage's diagnostic even when withdrawal fails.
+	(void)FinishStopping();
+	return Result(code, std::move(diagnostic));
+}
+
+bool CControlPlatformServiceHost::FinishStopping() noexcept
+{
+	auto& session = *m_session;
+	if (session.pipeServer) session.pipeServer->Stop();
+	if (session.adapter) session.adapter->Stop();
+	const bool completed = CallbackBoundary::Try([&] {
+		if (session.endpoint) {
 			std::wstring ignored;
-			(void)m_endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Stopped), ignored);
-		} catch (...) {
-			// Rollback is best-effort publication; resource withdrawal still has an owner below.
+			(void)session.endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Stopped), ignored);
 		}
+	});
+	session.pipeServer.reset();
+	session.adapter.reset();
+	if (session.endpoint) {
+		session.endpoint->Close();
+		session.endpoint.reset();
 	}
-	ReleaseStoppedResources();
-	m_state = EControlPlatformServiceHostState::Stopped;
+	session.state = EControlPlatformServiceHostState::Stopped;
+	return completed;
 }
 
 ControlPlatformServiceHostResult CControlPlatformServiceHost::Stop()
 {
-	std::lock_guard lock(m_mutex);
-	if (m_state == EControlPlatformServiceHostState::Stopped) return Result(EControlPlatformServiceHostResultCode::AlreadyStopped);
+	auto& session = *m_session;
+	std::lock_guard lock(session.mutex);
+	if (session.state == EControlPlatformServiceHostState::Stopped) {
+		return Result(EControlPlatformServiceHostResultCode::AlreadyStopped);
+	}
+	session.state = EControlPlatformServiceHostState::Stopping;
+	if (session.adapter) (void)session.adapter->BeginStopping();
 
-	m_state = EControlPlatformServiceHostState::Stopping;
-	try {
-		if (m_adapter) (void)m_adapter->BeginStopping();
-
-		std::wstring diagnostic;
-		const bool publishedStopping = !m_endpoint || m_endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Stopping), diagnostic);
-		if (m_pipeServer) m_pipeServer->Stop();
-		if (m_adapter) m_adapter->Stop();
-		if (m_endpoint) {
-			std::wstring ignored;
-			(void)m_endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Stopped), ignored);
-		}
-		ReleaseStoppedResources();
-		m_state = EControlPlatformServiceHostState::Stopped;
-		return Result(publishedStopping ? EControlPlatformServiceHostResultCode::Stopped :
-			EControlPlatformServiceHostResultCode::StoppingPublishFailed, std::move(diagnostic));
-	} catch (...) {
-		// Preserve the terminal-state guarantee even if a test seam or platform call throws.
-		try {
-			RollbackStart();
-		} catch (...) {
-			m_state = EControlPlatformServiceHostState::Stopped;
-		}
+	std::wstring diagnostic;
+	bool published = false;
+	const bool completed = CallbackBoundary::Try([&] {
+		published = !session.endpoint || session.endpoint->Publish(Snapshot(ControlPlatformEndpointLifecycle::Stopping), diagnostic);
+	});
+	// The join, final announcement and withdrawal have exactly one owner,
+	// including when a publication callback throws.
+	if (!FinishStopping() || !completed) {
 		return Result(EControlPlatformServiceHostResultCode::UnexpectedFailure, L"control platform service shutdown failed");
 	}
+	return Result(published ? EControlPlatformServiceHostResultCode::Stopped :
+		EControlPlatformServiceHostResultCode::StoppingPublishFailed, std::move(diagnostic));
 }
 
 EControlPlatformServiceHostState CControlPlatformServiceHost::State() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_state;
+	std::lock_guard lock(m_session->mutex);
+	return m_session->state;
 }
 
 } // namespace platform::controlipc

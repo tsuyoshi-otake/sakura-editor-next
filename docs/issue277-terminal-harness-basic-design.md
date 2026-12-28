@@ -26,7 +26,7 @@ Sakura Editor NEXT の統合ターミナル内で動く複数のエージェン�
 - [`sakura_core/workbench/tasks/CLAUDE.md`](../sakura_core/workbench/tasks/CLAUDE.md) の Task run authority と terminal output authority の分離。
 - repository-wide の「実際の VS Code concept を実装し、未実装 capability は fail closed する」という最優先規則。
 
-現状では [`TerminalTabManager`](../sakura_core/terminal/window/TerminalTabManager.h) の内部 `Tab` が `CTerminalSession`、`TerminalModel`、`TerminalParser`、`SakuraTerminalInputAdapter` を所有している。Task は別の `CTaskTerminalExecutionSession` が `CTerminalSession` を所有する。Issue #277 の先頭 gate は、この二重 ownership を runtime authority へ統合することである。
+現状では [`TerminalTabManager`](../sakura_core/terminal/presentation/TerminalTabManager.h) の内部 `Tab` が `CTerminalSession`、`TerminalModel`、`TerminalParser`、`SakuraTerminalInputAdapter` を所有している。Task は別の `CTaskTerminalExecutionSession` が `CTerminalSession` を所有する。Issue #277 の先頭 gate は、この二重 ownership を runtime authority へ統合することである。
 
 ## 3. 対象範囲
 

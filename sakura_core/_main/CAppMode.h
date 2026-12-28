@@ -11,6 +11,7 @@
 
 #include "util/design_template.h"
 #include "doc/CDocListener.h"
+#include <string_view>
 
 class CAppMode final : public TSakuraSingleton<CAppMode>, public CDocListenerEx{ //###仮
 public:
@@ -21,13 +22,14 @@ public:
 	void	SetDebugModeON();	//!< デバッグモニタモード設定
 	void	SetDebugModeOFF();	//!< デバッグモニタモード解除
 
+	//! The Grep caption is a terminated, bounded copy. Truncate to the legacy buffer.
+	[[nodiscard]] const wchar_t* GetGrepKey() const noexcept { return m_szGrepKey.c_str(); }
+	void SetGrepKey(std::wstring_view key) noexcept { m_szGrepKey.assign(key); }
+
 	//イベント
 	void OnAfterSave(const SSaveInfo& sSaveInfo) override;
 
-protected:
-	void _SetDebugMode(bool bDebugMode){ m_bDebugMode = bDebugMode; }
-
-public:
+private:
 	bool			m_bViewMode = false;		//!< ビューモード
 	bool			m_bDebugMode = false;		//!< デバッグモニタモード
 	SFilePathLong	m_szGrepKey{};				//!< Grepモードの場合、その検索キー

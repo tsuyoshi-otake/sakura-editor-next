@@ -54,31 +54,14 @@ static const DWORD p_helpids[] = {	//10210
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropEdit::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropEdit::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 /* メッセージ処理 */
-INT_PTR CPropEdit::DispatchEvent(
-    HWND		hwndDlg,	// handle to dialog box
-    UINT		uMsg,		// message
-    WPARAM		wParam,		// first message parameter
-    LPARAM		lParam 		// second message parameter
-)
+INT_PTR CPropEdit::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD		wNotifyCode;
 	WORD		wID;
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 //	int			nVal;
 //	LPDRAWITEMSTRUCT pDis;
 
@@ -88,8 +71,6 @@ INT_PTR CPropEdit::DispatchEvent(
 		ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_EDIT_FILEOPENDIR ), _MAX_PATH - 1 );
 		/* ダイアログデータの設定 Edit */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 
@@ -137,7 +118,6 @@ INT_PTR CPropEdit::DispatchEvent(
 		break;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:
 			OnHelp( hwndDlg, IDD_PROP_EDIT );
@@ -150,7 +130,7 @@ INT_PTR CPropEdit::DispatchEvent(
 			return TRUE;
 
 		case PSN_SETACTIVE: //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
-			m_nPageNum = ID_PROPCOM_PAGENUM_EDIT;
+			ActivatePage(ID_PROPCOM_PAGENUM_EDIT);
 			return TRUE;
 		default:
 			break;
@@ -159,20 +139,8 @@ INT_PTR CPropEdit::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -181,7 +149,7 @@ INT_PTR CPropEdit::DispatchEvent(
 }
 
 /* ダイアログデータの設定 */
-void CPropEdit::SetData( HWND hwndDlg )
+void CPropEdit::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* ドラッグ & ドロップ編集 */
 	::CheckDlgButton( hwndDlg, IDC_CHECK_DRAGDROP, m_Common.m_sEdit.m_bUseOLE_DragDrop );
@@ -245,7 +213,7 @@ void CPropEdit::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 */
-int CPropEdit::GetData( HWND hwndDlg )
+int CPropEdit::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* ドラッグ & ドロップ編集 */
 	m_Common.m_sEdit.m_bUseOLE_DragDrop = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DRAGDROP );
@@ -307,7 +275,7 @@ int CPropEdit::GetData( HWND hwndDlg )
 
 	@date 2013.03.31 novice 新規作成
 */
-void CPropEdit::EnableEditPropInput( HWND hwndDlg )
+void CPropEdit::EnableEditPropInput( cxx::WindowMessage::Handle hwndDlg )
 {
 	// 指定フォルダー
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_RADIO_SELDIR ) ){

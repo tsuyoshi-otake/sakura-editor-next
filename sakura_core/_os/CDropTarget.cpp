@@ -16,24 +16,18 @@
 
 #include "StdAfx.h"
 #include "CDropTarget.h"
+#include <algorithm>
+#include <iterator>
+#include <stdexcept>
 #include "window/CEditWnd.h"	// 2008.06.20 ryoji
 #include "view/CEditView.h"// 2002/2/3 aroka
 #include "_main/global.h"
 #include "CClipboard.h"
 #include "CSelectLang.h"
 
-COleLibrary CYbInterfaceBase::m_olelib;
-
-CYbInterfaceBase::CYbInterfaceBase()
-{
-	m_olelib.Initialize();
-	return;
-}
-CYbInterfaceBase::~CYbInterfaceBase()
-{
-	m_olelib.UnInitialize();
-	return;
-}
+// 2009.01.08 ryoji OLE の初期化と終了は WinMain の OleSession が所有する。
+CYbInterfaceBase::CYbInterfaceBase() = default;
+CYbInterfaceBase::~CYbInterfaceBase() = default;
 
 HRESULT CYbInterfaceBase::QueryInterfaceImpl(
 	IUnknown*	pThis,
@@ -42,6 +36,7 @@ HRESULT CYbInterfaceBase::QueryInterfaceImpl(
 	void**		ppvObj
 )
 {
+	if (!ppvObj) return E_POINTER;
 	if( riid == IID_IUnknown || riid == owniid ){
 		pThis->AddRef();
 		*ppvObj = pThis;
@@ -53,52 +48,21 @@ HRESULT CYbInterfaceBase::QueryInterfaceImpl(
 
 /////////////////////////////////////////
 
-COleLibrary::COleLibrary()//:m_dwCount(0)	// 2009.01.08 ryoji m_dwCount削除
-{
-	return;
-}
-COleLibrary::~COleLibrary()
-{
-// 2009.01.08 ryoji OleUninitialize削除（WinMainにOleInitialize/OleUninitialize追加）
-//	if( m_dwCount > 0 )
-//		::OleUninitialize();
-	return;
-}
-
-void COleLibrary::Initialize()
-{
-// 2009.01.08 ryoji OleInitialize削除（WinMainにOleInitialize/OleUninitialize追加）
-//	if( m_dwCount++ == 0 )
-//		::OleInitialize( NULL );
-	return;
-}
-
-void COleLibrary::UnInitialize()
-{
-// 2009.01.08 ryoji OleUninitialize削除（WinMainにOleInitialize/OleUninitialize追加）
-//	if( m_dwCount > 0 && --m_dwCount == 0 )
-//		::OleUninitialize();
-	return;
-}
-
 #define DECLARE_YB_INTERFACEIMPL( BASEINTERFACE ) \
 template<> REFIID CYbInterfaceImpl<BASEINTERFACE>::m_owniid = IID_##BASEINTERFACE;
 
 DECLARE_YB_INTERFACEIMPL( IDataObject )
 DECLARE_YB_INTERFACEIMPL( IDropSource )
 DECLARE_YB_INTERFACEIMPL( IDropTarget )
-DECLARE_YB_INTERFACEIMPL( IEnumFORMATETC )
 
 CDropTarget::CDropTarget( CEditWnd* pCEditWnd )
+	: m_pcEditWnd(pCEditWnd)	// 2008.06.20 ryoji
 {
-	m_pcEditWnd = pCEditWnd;	// 2008.06.20 ryoji
-	return;
 }
 
 CDropTarget::CDropTarget( CEditView* pCEditView )
+	: m_pcEditView(pCEditView)
 {
-	m_pcEditView = pCEditView;
-	return;
 }
 
 CDropTarget::~CDropTarget()
@@ -107,7 +71,7 @@ CDropTarget::~CDropTarget()
 	return;
 }
 
-BOOL CDropTarget::Register_DropTarget( HWND hWnd )
+BOOL CDropTarget::Register_DropTarget(cxx::WindowMessage::Handle hWnd)
 {
 	if( FAILED( ::RegisterDragDrop( hWnd, this ) ) ){
 		TopWarningMessage( hWnd, LS(STR_ERR_DLGDRPTGT1) );
@@ -126,7 +90,7 @@ BOOL CDropTarget::Revoke_DropTarget( void )
 	}
 	return bResult;
 }
-STDMETHODIMP CDropTarget::DragEnter( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect )
+HRESULT STDMETHODCALLTYPE CDropTarget::DragEnter( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect )
 {
 	DEBUG_TRACE( L"CDropTarget::DragEnter()\n" );
 	if( m_pcEditWnd ){	// 2008.06.20 ryoji
@@ -134,14 +98,14 @@ STDMETHODIMP CDropTarget::DragEnter( LPDATAOBJECT pDataObject, DWORD dwKeyState,
 	}
 	return m_pcEditView->DragEnter( pDataObject, dwKeyState, pt, pdwEffect );
 }
-STDMETHODIMP CDropTarget::DragOver( DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect )
+HRESULT STDMETHODCALLTYPE CDropTarget::DragOver( DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect )
 {
 	if( m_pcEditWnd ){	// 2008.06.20 ryoji
 		return m_pcEditWnd->DragOver( dwKeyState, pt, pdwEffect );
 	}
 	return m_pcEditView->DragOver( dwKeyState, pt, pdwEffect );
 }
-STDMETHODIMP CDropTarget::DragLeave( void )
+HRESULT STDMETHODCALLTYPE CDropTarget::DragLeave()
 {
 	if( m_pcEditWnd ){	// 2008.06.20 ryoji
 		return m_pcEditWnd->DragLeave();
@@ -149,7 +113,7 @@ STDMETHODIMP CDropTarget::DragLeave( void )
 	return m_pcEditView->DragLeave();
 }
 
-STDMETHODIMP CDropTarget::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect )
+HRESULT STDMETHODCALLTYPE CDropTarget::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect )
 {
 	if( m_pcEditWnd ){	// 2008.06.20 ryoji
 		return m_pcEditWnd->Drop( pDataObject, dwKeyState, pt, pdwEffect );
@@ -157,7 +121,7 @@ STDMETHODIMP CDropTarget::Drop( LPDATAOBJECT pDataObject, DWORD dwKeyState, POIN
 	return m_pcEditView->Drop( pDataObject, dwKeyState, pt, pdwEffect );
 }
 
-STDMETHODIMP CDropSource::QueryContinueDrag( BOOL bEscapePressed, DWORD dwKeyState )
+HRESULT STDMETHODCALLTYPE CDropSource::QueryContinueDrag( BOOL bEscapePressed, DWORD dwKeyState )
 {
 	if( bEscapePressed || (dwKeyState & (m_bLeft ? MK_RBUTTON : MK_LBUTTON)) )
 		return DRAGDROP_S_CANCEL;
@@ -166,7 +130,7 @@ STDMETHODIMP CDropSource::QueryContinueDrag( BOOL bEscapePressed, DWORD dwKeySta
 	return S_OK;
 }
 
-STDMETHODIMP CDropSource::GiveFeedback( [[maybe_unused]] DWORD dropEffect )
+HRESULT STDMETHODCALLTYPE CDropSource::GiveFeedback( [[maybe_unused]] DWORD dropEffect )
 {
 	return DRAGDROP_S_USEDEFAULTCURSORS;
 }
@@ -189,59 +153,57 @@ DWORD CDropSource::DoDragDrop(LPDATAOBJECT pDataObject, DWORD dwDesiredEffects)
 */
 void CDataObject::SetText( LPCWSTR lpszText, size_t nTextLen, BOOL bColumnSelect )
 {
-	//Feb. 26, 2001, fixed by yebisuya sugoroku
-	int i;
-	if( m_pData != nullptr )
-	{
-		for( i = 0; i < m_nFormat; i++ )
-			delete [](m_pData[i].data);
-		delete []m_pData;
-		m_pData = nullptr;
-		m_nFormat = 0;
+	if (!lpszText) {
+		m_formats.clear();
+		return;
 	}
-	if( lpszText != nullptr ){
-		m_nFormat = bColumnSelect? 4: 3;	// 矩形を含めるか
-		m_pData = new DATA[m_nFormat];
 
-		i = 0;
-		m_pData[0].cfFormat = CF_UNICODETEXT;
-		m_pData[0].size = (nTextLen + 1) * sizeof(wchar_t);
-		m_pData[0].data = new BYTE[m_pData[0].size];
-		memcpy_raw( m_pData[0].data, lpszText, nTextLen * sizeof(wchar_t) );
-		*((wchar_t*)m_pData[0].data + nTextLen) = L'\0';
-
-		i++;
-		m_pData[i].cfFormat = CF_TEXT;
-		m_pData[i].size = ::WideCharToMultiByte( CP_ACP, 0, (LPCWSTR)m_pData[0].data, int(m_pData[0].size / sizeof(wchar_t)), nullptr, 0, nullptr, nullptr );
-		m_pData[i].data = new BYTE[m_pData[i].size];
-		::WideCharToMultiByte( CP_ACP, 0, (LPCWSTR)m_pData[0].data, int(m_pData[0].size / sizeof(wchar_t)), (LPSTR)m_pData[i].data, int(m_pData[i].size), nullptr, nullptr );
-
-		i++;
-		m_pData[i].cfFormat = CClipboard::GetSakuraFormat();
-		m_pData[i].size = sizeof(size_t) + nTextLen * sizeof( wchar_t );
-		m_pData[i].data = new BYTE[m_pData[i].size];
-		*(size_t*)m_pData[i].data = nTextLen;
-		memcpy_raw( m_pData[i].data + sizeof(size_t), lpszText, nTextLen * sizeof( wchar_t ) );
-
-		i++;
-		if( bColumnSelect ){
-			m_pData[i].cfFormat = (CLIPFORMAT)::RegisterClipboardFormat( L"MSDEVColumnSelect" );
-			m_pData[i].size = 1;
-			m_pData[i].data = new BYTE[1];
-			m_pData[i].data[0] = '\0';
-		}
+	// 公開前に全形式を構築する。変換・確保に失敗しても途中の形式を残さない。
+	if (nTextLen >= INT_MAX || nTextLen > (SIZE_MAX - sizeof(size_t)) / sizeof(wchar_t)) {
+		throw std::length_error("drag text exceeds the clipboard format limit");
 	}
+	std::vector<Format> formats;
+	formats.reserve(bColumnSelect ? 4 : 3);
+	const size_t textBytes = nTextLen * sizeof(wchar_t);
+	std::vector<BYTE> unicode(textBytes + sizeof(wchar_t));
+	memcpy_raw(unicode.data(), lpszText, textBytes);
+	formats.push_back({ CF_UNICODETEXT, std::move(unicode) });
+
+	const auto* text = reinterpret_cast<LPCWSTR>(formats.front().bytes.data());
+	const auto length = static_cast<int>(nTextLen + 1);
+	const auto size = ::WideCharToMultiByte(CP_ACP, 0, text, length, nullptr, 0, nullptr, nullptr);
+	std::vector<BYTE> ansi(size);
+	if (size == 0 || ::WideCharToMultiByte(CP_ACP, 0, text, length,
+		reinterpret_cast<LPSTR>(ansi.data()), size, nullptr, nullptr) != size) {
+		throw std::runtime_error("cannot convert drag text");
+	}
+	formats.push_back({ CF_TEXT, std::move(ansi) });
+
+	std::vector<BYTE> sakura(sizeof(nTextLen) + textBytes);
+	memcpy_raw(sakura.data(), &nTextLen, sizeof(nTextLen));
+	memcpy_raw(sakura.data() + sizeof(nTextLen), lpszText, textBytes);
+	formats.push_back({ static_cast<CLIPFORMAT>(CClipboard::GetSakuraFormat()), std::move(sakura) });
+	if (bColumnSelect) {
+		formats.push_back({ static_cast<CLIPFORMAT>(::RegisterClipboardFormat(L"MSDEVColumnSelect")), { 0 } });
+	}
+	m_formats.swap(formats);
+}
+
+const CDataObject::Format* CDataObject::FindFormat(CLIPFORMAT id) const noexcept
+{
+	const auto it = std::ranges::find(m_formats, id, &Format::id);
+	return it == m_formats.end() ? nullptr : &*it;
 }
 
 /** IDataObject::GetData
 	@date 2008.03.26 ryoji 複数フォーマット対応
 */
-STDMETHODIMP CDataObject::GetData( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
+HRESULT STDMETHODCALLTYPE CDataObject::GetData( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
 {
 	//Feb. 26, 2001, fixed by yebisuya sugoroku
 	if( lpfe == nullptr || lpsm == nullptr )
 		return E_INVALIDARG;
-	if( m_pData == nullptr )
+	if( m_formats.empty() )
 		return OLE_E_NOTRUNNING;
 	if( lpfe->lindex != -1 )
 		return DV_E_LINDEX;
@@ -249,23 +211,22 @@ STDMETHODIMP CDataObject::GetData( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
 		return DV_E_TYMED;
 	if( lpfe->dwAspect != DVASPECT_CONTENT )
 		return DV_E_DVASPECT;
-	if( !(lpfe->tymed & TYMED_HGLOBAL)
-		|| lpfe->lindex != -1
-		|| lpfe->dwAspect != DVASPECT_CONTENT )
+
+	const auto* format = FindFormat(lpfe->cfFormat);
+	if (!format)
 		return DV_E_FORMATETC;
 
-	int i;
-	for( i = 0; i < m_nFormat; i++ ){
-		if( lpfe->cfFormat == m_pData[i].cfFormat )
-			break;
+	const auto storage = ::GlobalAlloc(GHND | GMEM_DDESHARE, format->bytes.size());
+	if (!storage) return STG_E_MEDIUMFULL;
+	auto* destination = ::GlobalLock(storage);
+	if (!destination) {
+		::GlobalFree(storage);
+		return STG_E_MEDIUMFULL;
 	}
-	if( i == m_nFormat )
-		return DV_E_FORMATETC;
-
+	memcpy_raw(destination, format->bytes.data(), format->bytes.size());
+	::GlobalUnlock(storage);
 	lpsm->tymed = TYMED_HGLOBAL;
-	lpsm->hGlobal = ::GlobalAlloc( GHND | GMEM_DDESHARE, m_pData[i].size );
-	memcpy_s( ::GlobalLock( lpsm->hGlobal ), m_pData[i].size, m_pData[i].data, m_pData[i].size );
-	::GlobalUnlock( lpsm->hGlobal );
+	lpsm->hGlobal = storage;
 	lpsm->pUnkForRelease = nullptr;
 
 	return S_OK;
@@ -274,12 +235,12 @@ STDMETHODIMP CDataObject::GetData( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
 /** IDataObject::GetDataHere
 	@date 2008.03.26 ryoji 複数フォーマット対応
 */
-STDMETHODIMP CDataObject::GetDataHere( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
+HRESULT STDMETHODCALLTYPE CDataObject::GetDataHere( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
 {
 	//Feb. 26, 2001, fixed by yebisuya sugoroku
 	if( lpfe == nullptr || lpsm == nullptr || lpsm->hGlobal == nullptr )
 		return E_INVALIDARG;
-	if( m_pData == nullptr )
+	if( m_formats.empty() )
 		return OLE_E_NOTRUNNING;
 
 	if( lpfe->lindex != -1 )
@@ -290,17 +251,15 @@ STDMETHODIMP CDataObject::GetDataHere( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
 	if( lpfe->dwAspect != DVASPECT_CONTENT )
 		return DV_E_DVASPECT;
 
-	int i;
-	for( i = 0; i < m_nFormat; i++ ){
-		if( lpfe->cfFormat == m_pData[i].cfFormat )
-			break;
-	}
-	if( i == m_nFormat )
+	const auto* format = FindFormat(lpfe->cfFormat);
+	if (!format)
 		return DV_E_FORMATETC;
-	if( m_pData[i].size > ::GlobalSize( lpsm->hGlobal ) )
+	if( format->bytes.size() > ::GlobalSize( lpsm->hGlobal ) )
 		return STG_E_MEDIUMFULL;
 
-	memcpy_s( ::GlobalLock( lpsm->hGlobal ), m_pData[i].size, m_pData[i].data, m_pData[i].size );
+	auto* destination = ::GlobalLock(lpsm->hGlobal);
+	if (!destination) return STG_E_MEDIUMFULL;
+	memcpy_raw(destination, format->bytes.data(), format->bytes.size());
 	::GlobalUnlock( lpsm->hGlobal );
 
 	return S_OK;
@@ -309,12 +268,12 @@ STDMETHODIMP CDataObject::GetDataHere( LPFORMATETC lpfe, LPSTGMEDIUM lpsm )
 /** IDataObject::QueryGetData
 	@date 2008.03.26 ryoji 複数フォーマット対応
 */
-STDMETHODIMP CDataObject::QueryGetData( LPFORMATETC lpfe )
+HRESULT STDMETHODCALLTYPE CDataObject::QueryGetData( LPFORMATETC lpfe )
 {
 	if( lpfe == nullptr )
 		return E_INVALIDARG;
 	//Feb. 26, 2001, fixed by yebisuya sugoroku
-	if( m_pData == nullptr )
+	if( m_formats.empty() )
 		return OLE_E_NOTRUNNING;
 
 	if( lpfe->ptd != nullptr
@@ -323,22 +282,18 @@ STDMETHODIMP CDataObject::QueryGetData( LPFORMATETC lpfe )
 		|| !(lpfe->tymed & TYMED_HGLOBAL) )
 		return DATA_E_FORMATETC;
 
-	int i;
-	for( i = 0; i < m_nFormat; i++ ){
-		if( lpfe->cfFormat == m_pData[i].cfFormat )
-			break;
-	}
-	if( i == m_nFormat )
+	const auto* format = FindFormat(lpfe->cfFormat);
+	if (!format)
 		return DATA_E_FORMATETC;
 	return S_OK;
 }
 
-STDMETHODIMP CDataObject::GetCanonicalFormatEtc( LPFORMATETC, LPFORMATETC )
+HRESULT STDMETHODCALLTYPE CDataObject::GetCanonicalFormatEtc( LPFORMATETC, LPFORMATETC )
 {
 	return DATA_S_SAMEFORMATETC;
 }
 
-STDMETHODIMP CDataObject::SetData( LPFORMATETC, LPSTGMEDIUM, BOOL )
+HRESULT STDMETHODCALLTYPE CDataObject::SetData( LPFORMATETC, LPSTGMEDIUM, BOOL )
 {
 	return E_NOTIMPL;
 }
@@ -346,42 +301,57 @@ STDMETHODIMP CDataObject::SetData( LPFORMATETC, LPSTGMEDIUM, BOOL )
 /** IDataObject::EnumFormatEtc
 	@date 2008.03.26 ryoji IEnumFORMATETCをサポート
 */
-STDMETHODIMP CDataObject::EnumFormatEtc( DWORD dwDirection, IEnumFORMATETC** ppenumFormatetc )
+HRESULT STDMETHODCALLTYPE CDataObject::EnumFormatEtc( DWORD dwDirection, IEnumFORMATETC** ppenumFormatetc )
 {
-	if( dwDirection != DATADIR_GET )
-		return S_FALSE;
-	*ppenumFormatetc = new CEnumFORMATETC(this);
-	return *ppenumFormatetc? S_OK: S_FALSE;
+	if (!ppenumFormatetc) return E_POINTER;
+	*ppenumFormatetc = nullptr;
+	if (dwDirection != DATADIR_GET) return S_FALSE;
+	try {
+		auto enumerator = CEnumFORMATETC::to_com_pointer(std::make_unique<CEnumFORMATETC>(this));
+		*ppenumFormatetc = enumerator.Detach();
+		return S_OK;
+	} catch (const std::bad_alloc&) {
+		return E_OUTOFMEMORY;
+	}
 }
 
-STDMETHODIMP CDataObject::DAdvise( LPFORMATETC, DWORD, LPADVISESINK, LPDWORD )
+HRESULT STDMETHODCALLTYPE CDataObject::DAdvise( LPFORMATETC, DWORD, LPADVISESINK, LPDWORD )
 {
 	return OLE_E_ADVISENOTSUPPORTED;
 }
 
-STDMETHODIMP CDataObject::DUnadvise( DWORD )
+HRESULT STDMETHODCALLTYPE CDataObject::DUnadvise( DWORD )
 {
 	return OLE_E_ADVISENOTSUPPORTED;
 }
 
-STDMETHODIMP CDataObject::EnumDAdvise( LPENUMSTATDATA* )
+HRESULT STDMETHODCALLTYPE CDataObject::EnumDAdvise( LPENUMSTATDATA* )
 {
 	return OLE_E_ADVISENOTSUPPORTED;
+}
+
+// 列挙子は元のデータオブジェクトより長く生存できる。形式 ID だけを保持する。
+CEnumFORMATETC::CEnumFORMATETC(const CDataObject* source)
+{
+	if (!source) return;
+	m_formats.reserve(source->m_formats.size());
+	std::ranges::transform(source->m_formats, std::back_inserter(m_formats), &CDataObject::Format::id);
 }
 
 /** IEnumFORMATETC::Next
 	@date 2008.03.26 ryoji 新規作成
 */
-STDMETHODIMP CEnumFORMATETC::Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched)
+HRESULT STDMETHODCALLTYPE CEnumFORMATETC::Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched)
 {
-	if( celt <= 0 || rgelt == nullptr || m_nIndex >= m_pcDataObject->m_nFormat )
+	if (pceltFetched) *pceltFetched = 0;
+	if( celt == 0 || rgelt == nullptr || m_nIndex >= m_formats.size() )
 		return S_FALSE;
 	if( celt != 1 && pceltFetched == nullptr )
 		return S_FALSE;
 
 	ULONG i = celt;
-	while( m_nIndex < m_pcDataObject->m_nFormat && i > 0 ){
-		(*rgelt).cfFormat = m_pcDataObject->m_pData[m_nIndex].cfFormat;
+	while( m_nIndex < m_formats.size() && i > 0 ){
+		(*rgelt).cfFormat = m_formats[m_nIndex];
 		(*rgelt).ptd = nullptr;
 		(*rgelt).dwAspect = DVASPECT_CONTENT;
 		(*rgelt).lindex = -1;
@@ -399,9 +369,9 @@ STDMETHODIMP CEnumFORMATETC::Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetc
 /** IEnumFORMATETC::Skip
 	@date 2008.03.26 ryoji 新規作成
 */
-STDMETHODIMP CEnumFORMATETC::Skip(ULONG celt)
+HRESULT STDMETHODCALLTYPE CEnumFORMATETC::Skip(ULONG celt)
 {
-	while( m_nIndex < m_pcDataObject->m_nFormat && celt > 0 ){
+	while( m_nIndex < m_formats.size() && celt > 0 ){
 		++m_nIndex;
 		--celt;
 	}
@@ -412,7 +382,7 @@ STDMETHODIMP CEnumFORMATETC::Skip(ULONG celt)
 /** IEnumFORMATETC::Reset
 	@date 2008.03.26 ryoji 新規作成
 */
-STDMETHODIMP CEnumFORMATETC::Reset(void)
+HRESULT STDMETHODCALLTYPE CEnumFORMATETC::Reset()
 {
 	m_nIndex = 0;
 	return S_OK;
@@ -421,7 +391,7 @@ STDMETHODIMP CEnumFORMATETC::Reset(void)
 /** IEnumFORMATETC::Clone
 	@date 2008.03.26 ryoji 新規作成
 */
-STDMETHODIMP CEnumFORMATETC::Clone([[maybe_unused]] IEnumFORMATETC** ppenum)
+HRESULT STDMETHODCALLTYPE CEnumFORMATETC::Clone([[maybe_unused]] IEnumFORMATETC** ppenum)
 {
 	return E_NOTIMPL;
 }

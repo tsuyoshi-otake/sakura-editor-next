@@ -15,48 +15,34 @@ namespace textmate {
 
 namespace {
 
-RuleId AllocateRule(Grammar& grammar, ERuleKind kind)
-{
-	auto rule = std::make_unique<TextMateRule>();
-	const RuleId id = static_cast<RuleId>(grammar.rules.size());
-	rule->id = id;
-	rule->kind = kind;
-	grammar.rules.push_back(std::move(rule));
-	return id;
-}
-
 //! Parses one `include` string into its structured form. See
 //! `EIncludeKind` for what each shape means.
 IncludeReference ParseIncludeString(std::wstring_view include)
 {
-	IncludeReference reference;
-	if (include == L"$self") {
-		reference.kind = EIncludeKind::Self;
-		return reference;
-	}
-	if (include == L"$base") {
-		reference.kind = EIncludeKind::Base;
-		return reference;
-	}
+	if (include == L"$self") return { EIncludeKind::Self, {}, {} };
+	if (include == L"$base") return { EIncludeKind::Base, {}, {} };
 	if (!include.empty() && include.front() == L'#') {
-		reference.kind = EIncludeKind::RepositoryEntry;
-		reference.primaryName = std::wstring(include.substr(1));
-		return reference;
+		return { EIncludeKind::RepositoryEntry, std::wstring(include.substr(1)), {} };
 	}
-	reference.kind = EIncludeKind::ExternalGrammar;
 	const auto hash = include.find(L'#');
-	if (hash == std::wstring_view::npos) {
-		reference.primaryName = std::wstring(include);
-	} else {
-		reference.primaryName = std::wstring(include.substr(0, hash));
-		reference.secondaryName = std::wstring(include.substr(hash + 1));
-	}
-	return reference;
+	return { EIncludeKind::ExternalGrammar, std::wstring(include.substr(0, hash)),
+		hash == std::wstring_view::npos ? std::wstring{} : std::wstring(include.substr(hash + 1)) };
 }
 
-class Compiler final {
+} // namespace
+
+class TextMateGrammarCompiler::Builder final {
 public:
-	explicit Compiler(Grammar& grammar) : m_grammar(grammar) {}
+	explicit Builder(Grammar& grammar) : m_grammar(grammar) {}
+
+	// Register the node before compiling its children. Recursive insertions
+	// may grow the arena vector but never change a node's address or identity.
+	TextMateRule& AllocateRule(ERuleKind kind)
+	{
+		const auto id = static_cast<RuleId>(m_grammar.m_rules.size());
+		auto rule = std::make_unique<TextMateRule>(m_grammar, id, kind);
+		return *m_grammar.m_rules.emplace_back(std::move(rule));
+	}
 
 	//! Compiles a `captures` / `beginCaptures` / `endCaptures` /
 	//! `whileCaptures` object. Keys are decimal capture-group numbers (`"0"` is
@@ -67,23 +53,22 @@ public:
 		std::vector<CaptureRule> result;
 		const auto* object = capturesNode ? capturesNode->AsObject() : nullptr;
 		if (!object) return result;
+		result.reserve(object->size());
 
 		for (const auto& [key, value] : *object) {
 			if (key.empty() || !std::all_of(key.begin(), key.end(), [](wchar_t c) { return std::iswdigit(c) != 0; })) {
 				m_diagnostics.push_back({L"textmate: capture key is not a non-negative integer: " + key});
 				continue;
 			}
-			CaptureRule capture;
-			capture.groupIndex = std::stoi(key);
-			if (const auto* name = value.Find(L"name"); name) {
-				capture.name = name->AsStringOr(L"");
+			const auto group = std::stoi(key);
+			const auto* name = value.Find(L"name");
+			RuleId nested = kInvalidRuleId;
+			if (const auto* patterns = value.Find(L"patterns")) {
+				auto& holder = AllocateRule(ERuleKind::IncludeOnly);
+				holder.m_patterns = CompilePatternsArray(patterns);
+				nested = holder.id;
 			}
-			if (const auto* nestedPatterns = value.Find(L"patterns"); nestedPatterns) {
-				const RuleId nestedId = AllocateRule(m_grammar, ERuleKind::IncludeOnly);
-				m_grammar.rules[static_cast<std::size_t>(nestedId)]->patterns = CompilePatternsArray(nestedPatterns);
-				capture.nestedPatternsRuleId = nestedId;
-			}
-			result.push_back(std::move(capture));
+			result.emplace_back(group, name ? name->AsStringOr(L"") : std::wstring{}, nested);
 		}
 		return result;
 	}
@@ -97,6 +82,7 @@ public:
 		std::vector<PatternRef> result;
 		const auto* array = patternsNode ? patternsNode->AsArray() : nullptr;
 		if (!array) return result;
+		result.reserve(array->size());
 
 		for (const auto& element : *array) {
 			if (!element.IsObject()) {
@@ -122,7 +108,7 @@ public:
 	//! `repository` member) into the arena. Returns `kInvalidRuleId` only for
 	//! a `disabled` node, matching `CompilePatternsArray`'s contract; a
 	//! `repository` entry that is `disabled` therefore also never gets a name
-	//! in `Grammar::repository`.
+	//! in `Grammar::NamedRule`.
 	RuleId CompileRule(const TextMateGrammarValue& node)
 	{
 		if (const auto* disabled = node.Find(L"disabled"); disabled && disabled->AsTruthy(false)) {
@@ -138,52 +124,49 @@ public:
 		const auto* whileCapturesNode = node.Find(L"whileCaptures");
 
 		if (matchNode && matchNode->IsString()) {
-			const RuleId id = AllocateRule(m_grammar, ERuleKind::Match);
-			auto& rule = *m_grammar.rules[static_cast<std::size_t>(id)];
-			rule.name = NameOf(node);
-			rule.matchSource = *matchNode->AsString();
-			rule.captures = CompileCaptures(capturesNode);
-			return id;
+			auto& rule = AllocateRule(ERuleKind::Match);
+			rule.m_name = NameOf(node);
+			rule.m_matchSource = *matchNode->AsString();
+			rule.m_captures = CompileCaptures(capturesNode);
+			return rule.id;
 		}
 
 		if (beginNode && beginNode->IsString()) {
 			const bool isWhile = whileNode && whileNode->IsString();
-			const RuleId id = AllocateRule(m_grammar, isWhile ? ERuleKind::BeginWhile : ERuleKind::BeginEnd);
-			auto& rule = *m_grammar.rules[static_cast<std::size_t>(id)];
-			rule.name = NameOf(node);
+			auto& rule = AllocateRule(isWhile ? ERuleKind::BeginWhile : ERuleKind::BeginEnd);
+			rule.m_name = NameOf(node);
 			if (const auto* contentName = node.Find(L"contentName"); contentName) {
-				rule.contentName = contentName->AsStringOr(L"");
+				rule.m_contentName = contentName->AsStringOr(L"");
 			}
-			rule.beginSource = *beginNode->AsString();
+			rule.m_beginSource = *beginNode->AsString();
 			//! `captures` is documented TextMate-grammar shorthand for
 			//! supplying the same capture map to both sides of a begin/end (or
 			//! begin/while) pair; an explicit `beginCaptures`/`endCaptures`/
 			//! `whileCaptures` always takes precedence over it when present.
-			rule.beginCaptures = CompileCaptures(beginCapturesNode ? beginCapturesNode : capturesNode);
+			rule.m_beginCaptures = CompileCaptures(beginCapturesNode ? beginCapturesNode : capturesNode);
 			if (isWhile) {
-				rule.whileSource = *whileNode->AsString();
-				rule.whileCaptures = CompileCaptures(whileCapturesNode ? whileCapturesNode : capturesNode);
+				rule.m_whileSource = *whileNode->AsString();
+				rule.m_whileCaptures = CompileCaptures(whileCapturesNode ? whileCapturesNode : capturesNode);
 			} else if (const auto* endNode = node.Find(L"end"); endNode && endNode->IsString()) {
-				rule.endSource = *endNode->AsString();
-				rule.endCaptures = CompileCaptures(endCapturesNode ? endCapturesNode : capturesNode);
+				rule.m_endSource = *endNode->AsString();
+				rule.m_endCaptures = CompileCaptures(endCapturesNode ? endCapturesNode : capturesNode);
 			} else {
 				m_diagnostics.push_back({L"textmate: 'begin' present without 'end' or 'while'; treated as an unterminated rule that never matches its close"});
 			}
-			rule.applyEndPatternLast = [&] {
+			rule.m_applyEndPatternLast = [&] {
 				const auto* value = node.Find(L"applyEndPatternLast");
 				return value ? value->AsTruthy(false) : false;
 			}();
-			rule.patterns = CompilePatternsArray(node.Find(L"patterns"));
-			return id;
+			rule.m_patterns = CompilePatternsArray(node.Find(L"patterns"));
+			return rule.id;
 		}
 
 		// Neither `match` nor `begin`: an include-only holder (the common case
 		// is `{ "patterns": [...] }`, e.g. an unnamed grouping element).
-		const RuleId id = AllocateRule(m_grammar, ERuleKind::IncludeOnly);
-		auto& rule = *m_grammar.rules[static_cast<std::size_t>(id)];
-		rule.name = NameOf(node);
-		rule.patterns = CompilePatternsArray(node.Find(L"patterns"));
-		return id;
+		auto& rule = AllocateRule(ERuleKind::IncludeOnly);
+		rule.m_name = NameOf(node);
+		rule.m_patterns = CompilePatternsArray(node.Find(L"patterns"));
+		return rule.id;
 	}
 
 	[[nodiscard]] std::vector<GrammarCompileDiagnostic>& Diagnostics() noexcept { return m_diagnostics; }
@@ -199,8 +182,6 @@ private:
 	std::vector<GrammarCompileDiagnostic> m_diagnostics;
 };
 
-} // namespace
-
 const TextMateRule* ResolveInclude(const Grammar& grammar, const IncludeReference& reference, IExternalGrammarResolver* externalResolver)
 {
 	switch (reference.kind) {
@@ -210,24 +191,17 @@ const TextMateRule* ResolveInclude(const Grammar& grammar, const IncludeReferenc
 		// `EIncludeKind::Base`'s declaration comment); it falls back to
 		// `$self` rather than failing, since that is the correct answer
 		// whenever this grammar was not reached through an injection.
-		return grammar.Rule(grammar.rootRuleId);
+		return grammar.RootRule();
 
 	case EIncludeKind::RepositoryEntry: {
-		const auto it = grammar.repository.find(reference.primaryName);
-		if (it == grammar.repository.end()) return nullptr;
-		return grammar.Rule(it->second);
+		return grammar.NamedRule(reference.primaryName);
 	}
 
 	case EIncludeKind::ExternalGrammar: {
 		if (!externalResolver) return nullptr;
 		const Grammar* externalGrammar = externalResolver->ResolveGrammar(reference.primaryName);
 		if (!externalGrammar) return nullptr;
-		if (reference.secondaryName.empty()) {
-			return externalGrammar->Rule(externalGrammar->rootRuleId);
-		}
-		const auto it = externalGrammar->repository.find(reference.secondaryName);
-		if (it == externalGrammar->repository.end()) return nullptr;
-		return externalGrammar->Rule(it->second);
+		return reference.secondaryName.empty() ? externalGrammar->RootRule() : externalGrammar->NamedRule(reference.secondaryName);
 	}
 	}
 	return nullptr;
@@ -235,51 +209,46 @@ const TextMateRule* ResolveInclude(const Grammar& grammar, const IncludeReferenc
 
 GrammarCompileResult TextMateGrammarCompiler::Compile(const TextMateGrammarValue& root)
 {
-	GrammarCompileResult result;
-
 	const auto* scopeName = root.Find(L"scopeName");
 	if (!scopeName || !scopeName->IsString() || scopeName->AsString()->empty()) {
-		result.diagnostics.push_back({L"textmate: grammar document has no non-empty 'scopeName'; compilation aborted"});
-		return result;
+		return GrammarCompileResult::Failure(L"textmate: grammar document has no non-empty 'scopeName'; compilation aborted");
 	}
 
-	auto grammar = std::make_unique<Grammar>();
-	grammar->scopeName = *scopeName->AsString();
+	auto grammar = std::make_shared<Grammar>();
+	grammar->m_scopeName = *scopeName->AsString();
 
 	if (const auto* fileTypes = root.Find(L"fileTypes"); fileTypes && fileTypes->IsArray()) {
 		for (const auto& entry : *fileTypes->AsArray()) {
 			if (const auto* text = entry.AsString()) {
-				grammar->fileTypes.push_back(*text);
+				grammar->m_fileTypes.push_back(*text);
 			}
 		}
 	}
 
 	if (const auto* firstLineMatch = root.Find(L"firstLineMatch"); firstLineMatch && firstLineMatch->IsString()) {
-		grammar->firstLineMatchSource = *firstLineMatch->AsString();
+		grammar->m_firstLineMatchSource = *firstLineMatch->AsString();
 	}
 
-	Compiler compiler(*grammar);
+	Builder compiler(*grammar);
 
 	//! Only root-level `repository` members are indexed; a `repository`
 	//! nested inside a `begin`/`end`/`patterns` rule is a legal but rare
 	//! TextMate shape that this compiler does not merge in. See
-	//! `Grammar::repository`'s declaration comment and `textmate/CLAUDE.md`
+	//! `Grammar::NamedRule`'s declaration comment and `textmate/CLAUDE.md`
 	//! "Known gaps".
 	if (const auto* repositoryNode = root.Find(L"repository"); repositoryNode && repositoryNode->IsObject()) {
 		for (const auto& [name, value] : *repositoryNode->AsObject()) {
 			const RuleId ruleId = compiler.CompileRule(value);
 			if (ruleId != kInvalidRuleId) {
-				grammar->repository[name] = ruleId;
+				grammar->m_repository[name] = ruleId;
 			}
 		}
 	}
 
-	grammar->rootRuleId = AllocateRule(*grammar, ERuleKind::IncludeOnly);
-	grammar->rules[static_cast<std::size_t>(grammar->rootRuleId)]->patterns = compiler.CompilePatternsArray(root.Find(L"patterns"));
-
-	result.diagnostics = std::move(compiler.Diagnostics());
-	result.grammar = std::move(grammar);
-	return result;
+	auto& entry = compiler.AllocateRule(ERuleKind::IncludeOnly);
+	grammar->m_rootRuleId = entry.id;
+	entry.m_patterns = compiler.CompilePatternsArray(root.Find(L"patterns"));
+	return { std::move(grammar), std::move(compiler.Diagnostics()) };
 }
 
 } // namespace textmate

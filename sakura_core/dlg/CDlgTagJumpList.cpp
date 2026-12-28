@@ -62,9 +62,9 @@ static const SAnchorList anchorList[] = {
 
 //タグファイルのフォーマット	//	@@ 2005.03.31 MIK 定数化
 //	@@ 2005.04.03 MIK キーワードに空白が含まれる場合の考慮
-#define TAG_FORMAT_2_A       "%[^\t\r\n]\t%[^\t\r\n]\t%d;\"\t%s\t%s"
-#define TAG_FORMAT_1_A       "%[^\t\r\n]\t%[^\t\r\n]\t%d"
-#define TAG_FILE_INFO_A      "%[^\t\r\n]\t%[^\t\r\n]\t%[^\t\r\n]"
+constexpr char TAG_FORMAT_2_A[] = "%[^\t\r\n]\t%[^\t\r\n]\t%d;\"\t%s\t%s";
+constexpr char TAG_FORMAT_1_A[] = "%[^\t\r\n]\t%[^\t\r\n]\t%d";
+constexpr char TAG_FILE_INFO_A[] = "%[^\t\r\n]\t%[^\t\r\n]\t%[^\t\r\n]";
 // #define TAG_FORMAT_E_FILE_A  "%[^\t\r\n,],%d"
 // #define TAG_FORMAT_E_NAME_A  "%[^\x7f\r\n]\x7f%[^\x7ff\r\n\x01]\x01%d,%d"
 
@@ -129,9 +129,9 @@ CDlgTagJumpList::CDlgTagJumpList(bool bDirectTagJump)
 	static_assert( int(std::size(anchorList)) == int(std::size(m_rcItems)) );
 
 	// 2010.07.22 Moca ページング採用で 最大値を100→50に減らす
-	m_pcList = new CSortedTagJumpList(50);
-	m_psFindPrev = new STagFindState();
-	m_psFind0Match = new STagFindState();
+	m_pcList = std::make_unique<CSortedTagJumpList>(50);
+	m_psFindPrev = std::make_unique<STagFindState>();
+	m_psFind0Match = std::make_unique<STagFindState>();
 	m_ptDefaultSize.x = -1;
 	m_ptDefaultSize.y = -1;
 	ClearPrevFindInfo();
@@ -147,9 +147,6 @@ CDlgTagJumpList::~CDlgTagJumpList()
 	m_pszKeyword = nullptr;
 
 	StopTimer();
-	SAFE_DELETE( m_pcList );
-	SAFE_DELETE( m_psFindPrev );
-	SAFE_DELETE( m_psFind0Match );
 }
 
 /*!
@@ -160,10 +157,7 @@ CDlgTagJumpList::~CDlgTagJumpList()
 */
 void CDlgTagJumpList::StopTimer( void )
 {
-	if( m_nTimerId != 0 ){
-		::KillTimer( GetHwnd(), m_nTimerId );
-		m_nTimerId = 0;
-	}
+	m_searchTimer.Stop();
 }
 
 /*!
@@ -178,7 +172,10 @@ void CDlgTagJumpList::StopTimer( void )
 void CDlgTagJumpList::StartTimer( int nDelay = TAGJUMP_TIMER_DELAY )
 {
 	StopTimer();
-	m_nTimerId = ::SetTimer( GetHwnd(), 12345, nDelay, nullptr );
+	if (!m_searchTimer.Arm(GetHwnd(), 12345, nDelay)) {
+		// 入力後の検索をタイマー確保失敗で失わない。
+		FindNext(true);
+	}
 }
 
 /*!
@@ -196,15 +193,11 @@ void CDlgTagJumpList::Empty( void )
 /*
 	モーダルダイアログの表示
 
-	@param[in] lParam 0=ダイレクトタグジャンプ, 1=キーワードを指定してタグジャンプ
+	タグジャンプの種類はコンストラクタで決まる。
 */
-int CDlgTagJumpList::DoModal(
-	HINSTANCE	hInstance,
-	HWND		hwndParent,
-	LPARAM		lParam
-)
+int CDlgTagJumpList::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
-	int ret = (int)CDialog::DoModal( hInstance, hwndParent, IDD_TAGJUMPLIST, lParam );
+	int ret = (int)CDialog::DoModal( hInstance, hwndParent, IDD_TAGJUMPLIST );
 	StopTimer();
 	return ret;
 }
@@ -225,12 +218,11 @@ void CDlgTagJumpList::SetData( void )
 	}
 	//	From Here 2005.04.03 MIK 設定値の読み込み
 	else{
-		HWND hwndKey;
-		hwndKey = GetItemHwnd( IDC_KEYWORD );
+		const auto hwndKey = GetItemHwnd(IDC_KEYWORD);
 
-		m_bTagJumpICase = m_pShareData->m_sTagJump.m_bTagJumpICase;
+		m_bTagJumpICase = m_pShareData->TagJumps().IgnoreCase();
 		::CheckDlgButton( GetHwnd(), IDC_CHECK_ICASE, m_bTagJumpICase ? BST_CHECKED : BST_UNCHECKED );
-		m_bTagJumpPartialMatch = m_pShareData->m_sTagJump.m_bTagJumpPartialMatch;
+		m_bTagJumpPartialMatch = m_pShareData->TagJumps().PartialMatch();
 		::CheckDlgButton( GetHwnd(), IDC_CHECK_ANYWHERE, m_bTagJumpPartialMatch ? BST_CHECKED : BST_UNCHECKED );
 		m_bTagJumpExactMatch = FALSE;
 		ApiWrap::Combo_LimitText( hwndKey, _MAX_PATH-1 );
@@ -265,46 +257,35 @@ void CDlgTagJumpList::SetData( void )
 */
 void CDlgTagJumpList::UpdateData( bool bInit )
 {
-	HWND	hwndList;
-	LV_ITEM	lvi;
-	int		nIndex;
-	int		count;
+	const auto hwndList = GetItemHwnd(IDC_LIST_TAGJUMP);
+	if (!hwndList) return;
+	ListView_DeleteAllItems(hwndList);
+	const int count = m_pcList->GetCount();
+	LV_ITEM lvi{};
+	int nIndex;
+	for (nIndex = 0; nIndex < count; ++nIndex) {
+		const auto* item = m_pcList->GetPtr(nIndex);
+		if (!item) break;
 
-	hwndList = GetItemHwnd( IDC_LIST_TAGJUMP );
-	ListView_DeleteAllItems( hwndList );
+		// 同期通知の再入前に、リストビューへ渡す表示用の値を確定する。
+		auto keyword = item->keyword;
+		auto filename = item->filename;
+		auto note = item->note;
+		auto type = GetNameByType(item->type, filename.c_str());
+		auto line = std::to_wstring(item->no);
+		auto depth = std::to_wstring(item->depth);
+		if (item->baseDirId) depth = L"(" + depth + L")";
 
-	count = m_pcList->GetCount();
-
-	WCHAR	tmp[32];
-	for( nIndex = 0; nIndex < count; nIndex++ )
-	{
-		CSortedTagJumpList::TagJumpInfo* item;
-		item = m_pcList->GetPtr( nIndex );
-		if( nullptr == item ) break;
-
-		lvi.mask     = LVIF_TEXT;
-		lvi.iItem    = nIndex;
+		lvi.mask = LVIF_TEXT;
+		lvi.iItem = nIndex;
 		lvi.iSubItem = 0;
-		lvi.pszText  = item->keyword;
-		ListView_InsertItem( hwndList, &lvi );
-
-		if( item->baseDirId ){
-			auto_sprintf( tmp, L"(%d)", item->depth );
-		}else{
-			auto_sprintf( tmp, L"%d", item->depth );
-		}
-		ListView_SetItemText( hwndList, nIndex, 1, tmp );
-
-		auto_sprintf( tmp, L"%d", item->no );
-		ListView_SetItemText( hwndList, nIndex, 2, tmp );
-
-		WCHAR *p = GetNameByType( item->type, item->filename );
-		ListView_SetItemText( hwndList, nIndex, 3, p );
-		free( p );
-
-		ListView_SetItemText( hwndList, nIndex, 4, item->filename );
-
-		ListView_SetItemText( hwndList, nIndex, 5, item->note );
+		lvi.pszText = keyword.data();
+		ListView_InsertItem(hwndList, &lvi);
+		ListView_SetItemText(hwndList, nIndex, 1, depth.data());
+		ListView_SetItemText(hwndList, nIndex, 2, line.data());
+		ListView_SetItemText(hwndList, nIndex, 3, type.data());
+		ListView_SetItemText(hwndList, nIndex, 4, filename.data());
+		ListView_SetItemText(hwndList, nIndex, 5, note.data());
 
 		ListView_SetItemState( hwndList, nIndex, 0, LVIS_SELECTED | LVIS_FOCUSED );
 	}
@@ -360,20 +341,18 @@ void CDlgTagJumpList::UpdateData( bool bInit )
 */
 int CDlgTagJumpList::GetData( void )
 {
-	HWND	hwndList;
-
-	hwndList = GetItemHwnd( IDC_LIST_TAGJUMP );
-	m_nIndex = ListView_GetNextItem( hwndList, -1, LVIS_SELECTED );
-
-	//	From Here 2005.04.03 MIK 設定値の保存
-	if( !IsDirectTagJump() )
-	{
-		m_pShareData->m_sTagJump.m_bTagJumpICase = m_bTagJumpICase;
-		m_pShareData->m_sTagJump.m_bTagJumpPartialMatch = m_bTagJumpPartialMatch;
-		// 2010.07.22 候補が空でもジャンプで閉じたときは、オプションを保存する
-		if( m_nIndex == -1 || m_nIndex >= m_pcList->GetCapacity() ){
-			return FALSE;
-		}
+	const auto hwndList = GetItemHwnd(IDC_LIST_TAGJUMP);
+	m_nIndex = hwndList ? ListView_GetNextItem(hwndList, -1, LVIS_SELECTED) : -1;
+	// Persist the options even when OK closes an empty search. The message
+	// row shown for "no results" is never a jump target or a history entry.
+	if (!IsDirectTagJump()) {
+		m_pShareData->TagJumps().SetMatchOptions(m_bTagJumpICase != FALSE, m_bTagJumpPartialMatch != FALSE);
+	}
+	if (m_nIndex < 0 || m_nIndex >= m_pcList->GetCount()) {
+		m_nIndex = -1;
+		return FALSE;
+	}
+	if (!IsDirectTagJump()) {
 		wchar_t	tmp[MAX_TAG_STRING_LENGTH];
 		tmp[0] = L'\0';
 		ApiWrap::DlgItem_GetText( GetHwnd(), IDC_KEYWORD, tmp, int(std::size(tmp)) );
@@ -384,8 +363,6 @@ int CDlgTagJumpList::GetData( void )
 		cRecentTagJumpKeyword.AppendItem( m_pszKeyword );
 		cRecentTagJumpKeyword.Terminate();
 	}
-	//	To Here 2005.04.03 MIK
-	if( m_nIndex == -1 || m_nIndex >= m_pcList->GetCapacity() ) return FALSE;
 
 	return TRUE;
 }
@@ -394,16 +371,13 @@ int CDlgTagJumpList::GetData( void )
 	@date 2005.03.31 MIK
 		階層カラムの追加．キーワード指定欄の追加
 */
-BOOL CDlgTagJumpList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgTagJumpList::OnInitDialog()
 {
-	HWND		hwndList;
-	LV_COLUMN	col;
-	RECT		rc;
-	long		lngStyle;
+	const auto hwndDlg = GetHwnd();
+	RECT rc{};
 	BOOL		bRet;
 
-	_SetHwnd( hwndDlg );
-	::SetWindowLongPtr( GetHwnd(), DWLP_USER, lParam );
+	EnableDialogNotifications();
 
 	CreateSizeBox();
 	CDialog::OnSize();
@@ -416,75 +390,36 @@ BOOL CDlgTagJumpList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		GetItemClientRect( anchorList[i].id, m_rcItems[i] );
 	}
 
-	RECT rcDialog = GetDllShareData().m_Common.m_sOthers.m_rcTagJumpDialog;
-	if( rcDialog.left != 0 ||
-		rcDialog.bottom != 0 ){
-		m_xPos = rcDialog.left;
-		m_yPos = rcDialog.top;
-		m_nWidth = rcDialog.right - rcDialog.left;
-		m_nHeight = rcDialog.bottom - rcDialog.top;
-	}
+	RestoreSavedBounds(m_pShareData->CommonSettings().m_sOthers.m_rcTagJumpDialog);
 
 	// ウィンドウのリサイズ
 	SetDialogPosSize();
 
-	//リストビューの表示位置を取得する。
-	hwndList = ::GetDlgItem( hwndDlg, IDC_LIST_TAGJUMP );
-	//ListView_DeleteAllItems( hwndList );
-	rc.left = rc.top = rc.right = rc.bottom = 0;
-	::GetWindowRect( hwndList, &rc );
-	
-	int nWidth = (rc.right - rc.left) - ::GetSystemMetrics( SM_CXHSCROLL ) - CTextWidthCalc::WIDTH_MARGIN_SCROLLBER;
-
-	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
-	col.fmt      = LVCFMT_LEFT;
-	col.cx       = nWidth * 20 / 100;
-	col.pszText  = const_cast<WCHAR*>(LS(STR_DLGTAGJMP_LIST1));
-	col.iSubItem = 0;
-	ListView_InsertColumn( hwndList, 0, &col );
-
-	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
-	col.fmt      = LVCFMT_CENTER;
-	col.cx       = nWidth * 7 / 100;
-	col.pszText  = const_cast<WCHAR*>(LS(STR_DLGTAGJMP_LIST2));
-	col.iSubItem = 1;
-	ListView_InsertColumn( hwndList, 1, &col );
-
-	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
-	col.fmt      = LVCFMT_RIGHT;
-	col.cx       = nWidth * 8 / 100;
-	col.pszText  = const_cast<WCHAR*>(LS(STR_DLGTAGJMP_LIST3));
-	col.iSubItem = 2;
-	ListView_InsertColumn( hwndList, 2, &col );
-
-	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
-	col.fmt      = LVCFMT_LEFT;
-	col.cx       = nWidth * 9 / 100;
-	col.pszText  = const_cast<WCHAR*>(LS(STR_DLGTAGJMP_LIST4));
-	col.iSubItem = 3;
-	ListView_InsertColumn( hwndList, 3, &col );
-
-	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
-	col.fmt      = LVCFMT_LEFT;
-	col.cx       = nWidth * 35 / 100;
-	col.pszText  = const_cast<WCHAR*>(LS(STR_DLGTAGJMP_LIST5));
-	col.iSubItem = 4;
-	ListView_InsertColumn( hwndList, 4, &col );
-
-	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
-	col.fmt      = LVCFMT_LEFT;
-	col.cx       = nWidth * 21 / 100;
-	col.pszText  = const_cast<WCHAR*>(LS(STR_DLGTAGJMP_LIST6));
-	col.iSubItem = 5;
-	ListView_InsertColumn( hwndList, 5, &col );
-
-	/* 行選択 */
-	lngStyle = ListView_GetExtendedListViewStyle( hwndList );
-	lngStyle |= LVS_EX_FULLROWSELECT;
-	ListView_SetExtendedListViewStyle( hwndList, lngStyle );
+	const auto hwndList = GetItemHwnd(IDC_LIST_TAGJUMP);
+	if (!hwndList || !::GetWindowRect(hwndList, &rc)) {
+		CloseDialog(FALSE);
+		return FALSE;
+	}
+	const int width = (rc.right - rc.left) - ::GetSystemMetrics(SM_CXHSCROLL) - CTextWidthCalc::WIDTH_MARGIN_SCROLLBER;
+	const auto addColumn = [&](int index, int alignment, int percent, const wchar_t* label) {
+		LV_COLUMN column{};
+		column.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
+		column.fmt = alignment;
+		column.cx = width * percent / 100;
+		column.pszText = const_cast<WCHAR*>(label);
+		column.iSubItem = index;
+		ListView_InsertColumn(hwndList, index, &column);
+	};
+	addColumn(0, LVCFMT_LEFT, 20, LS(STR_DLGTAGJMP_LIST1));
+	addColumn(1, LVCFMT_CENTER, 7, LS(STR_DLGTAGJMP_LIST2));
+	addColumn(2, LVCFMT_RIGHT, 8, LS(STR_DLGTAGJMP_LIST3));
+	addColumn(3, LVCFMT_LEFT, 9, LS(STR_DLGTAGJMP_LIST4));
+	addColumn(4, LVCFMT_LEFT, 35, LS(STR_DLGTAGJMP_LIST5));
+	addColumn(5, LVCFMT_LEFT, 21, LS(STR_DLGTAGJMP_LIST6));
+	ListView_SetExtendedListViewStyleEx(hwndList, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
 
 	// ダイレクトタブジャンプの時は、キーワードを非表示
-	HWND hwndKey = GetItemHwnd( IDC_KEYWORD );
+	auto hwndKey = GetItemHwnd( IDC_KEYWORD );
 	int nShowFlag = (IsDirectTagJump() ? SW_HIDE : SW_SHOW);
 	::ShowWindow( GetItemHwnd( IDC_STATIC_KEYWORD ), nShowFlag );
 	::ShowWindow( hwndKey, nShowFlag );
@@ -499,22 +434,19 @@ BOOL CDlgTagJumpList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		bRet = FALSE;	//for set focus
 	}
 
-	SetComboBoxDeleter(hwndKey, &m_cRecentKeyword);
+	SetComboBoxDeleter(hwndKey, m_cRecentKeyword);
 
 	/* 基底クラスメンバ */
-	CDialog::OnInitDialog( GetHwnd(), wParam, lParam );
+	CDialog::OnInitDialog();
 	
 	return bRet;
 }
 
 BOOL CDlgTagJumpList::OnDestroy( void )
 {
+	StopTimer();
 	CDialog::OnDestroy();
-	RECT& rect = GetDllShareData().m_Common.m_sOthers.m_rcTagJumpDialog;
-	rect.left = m_xPos;
-	rect.top = m_yPos;
-	rect.right = rect.left + m_nWidth;
-	rect.bottom = rect.top + m_nHeight;
+	SaveBounds(m_pShareData->EditCommonSettings().m_sOthers.m_rcTagJumpDialog);
 	return TRUE;
 }
 
@@ -568,21 +500,10 @@ BOOL CDlgTagJumpList::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-INT_PTR CDlgTagJumpList::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
-{
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-
-	if( wMsg == WM_GETMINMAXINFO ){
-		return OnMinMaxInfo( lParam );
-	}
-	return result;
-}
-
-BOOL CDlgTagJumpList::OnSize( WPARAM wParam, LPARAM lParam )
+BOOL CDlgTagJumpList::OnSize(bool maximized)
 {
 	/* 基底クラスメンバ */
-	CDialog::OnSize( wParam, lParam );
+	CDialog::OnSize(maximized);
 
 	RECT  rc;
 	POINT ptNew;
@@ -591,42 +512,22 @@ BOOL CDlgTagJumpList::OnSize( WPARAM wParam, LPARAM lParam )
 	ptNew.y = rc.bottom - rc.top;
 
 	for( int i = 0 ; i < int(std::size(anchorList)); i++ ){
-		ResizeItem( GetItemHwnd(anchorList[i].id), m_ptDefaultSize, ptNew, m_rcItems[i], anchorList[i].anchor );
+		ResizeItem(anchorList[i], m_ptDefaultSize, ptNew, m_rcItems[i]);
 	}
 	::InvalidateRect( GetHwnd(), nullptr, TRUE );
 	return TRUE;
 }
 
-BOOL CDlgTagJumpList::OnMinMaxInfo( LPARAM lParam )
+BOOL CDlgTagJumpList::OnMinMaxInfo(MINMAXINFO& limits)
 {
-	LPMINMAXINFO lpmmi = (LPMINMAXINFO) lParam;
-	if( m_ptDefaultSize.x < 0 ){
-		return 0;
-	}
-	lpmmi->ptMinTrackSize.x = m_ptDefaultSize.x;
-	lpmmi->ptMinTrackSize.y = m_ptDefaultSize.y;
-	lpmmi->ptMaxTrackSize.x = m_ptDefaultSize.x*2;
-	lpmmi->ptMaxTrackSize.y = m_ptDefaultSize.y*3;
-	return 0;
+	return LimitResize(limits, m_ptDefaultSize, { 2, 3 });
 }
 
 BOOL CDlgTagJumpList::OnNotify(NMHDR* pNMHDR)
 {
-	HWND	hwndList;
-	hwndList = GetItemHwnd( IDC_LIST_TAGJUMP );
-
-	//	候補一覧リストボックス
-	if( hwndList == pNMHDR->hwndFrom )
-	{
-		switch( pNMHDR->code )
-		{
-		case NM_DBLCLK:
-			StopTimer();
-			::EndDialog( GetHwnd(), GetData() );
-			return TRUE;
-		default:
-			break;
-		}
+	if (pNMHDR->code == NM_DBLCLK && pNMHDR->idFrom == IDC_LIST_TAGJUMP
+		&& pNMHDR->hwndFrom && pNMHDR->hwndFrom == GetItemHwnd(IDC_LIST_TAGJUMP)) {
+		return OnBnClicked(IDOK);
 	}
 
 	/* 基底クラスメンバ */
@@ -638,8 +539,9 @@ BOOL CDlgTagJumpList::OnNotify(NMHDR* pNMHDR)
 
 	タイマーを停止し，候補リストを更新する
 */
-BOOL CDlgTagJumpList::OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+BOOL CDlgTagJumpList::OnTimer(UINT_PTR timerId)
 {
+	if (!m_searchTimer.Matches(timerId)) return FALSE;
 	StopTimer();
 
 	FindNext( true );
@@ -652,31 +554,21 @@ BOOL CDlgTagJumpList::OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT
 
 	タイマーを開始し，候補リストを更新する準備をする
 */
-BOOL CDlgTagJumpList::OnCbnEditChange( HWND hwndCtl, int wID )
+BOOL CDlgTagJumpList::OnCbnEditChange(ControlSource control)
 {
 	StartTimer();
 
 	/* 基底クラスメンバ */
-	return CDialog::OnCbnEditChange( hwndCtl, wID );
+	return CDialog::OnCbnEditChange(control);
 }
 
-BOOL CDlgTagJumpList::OnCbnSelChange( HWND hwndCtl, int wID )
+BOOL CDlgTagJumpList::OnCbnSelChange(ControlSource control)
 {
 	StartTimer();
 
 	/* 基底クラスメンバ */
-	return CDialog::OnCbnSelChange( hwndCtl, wID );
+	return CDialog::OnCbnSelChange(control);
 }
-
-#if 0
-BOOL CDlgTagJumpList::OnEnChange( HWND hwndCtl, int wID )
-{
-	StartTimer();
-
-	/* 基底クラスメンバ */
-	return CDialog::OnEnChange( hwndCtl, wID );
-}
-#endif
 
 LPVOID CDlgTagJumpList::GetHelpIdTable( void )
 {
@@ -719,7 +611,7 @@ bool CDlgTagJumpList::GetFullPathAndLine( int index, WCHAR *fullPath, int count,
 	SplitPath_FolderAndFile( GetFilePath(), path, nullptr );
 	AddLastYenFromDirectoryPath( path );
 	
-	m_pcList->GetParam( index, nullptr, fileName, lineNum, nullptr, nullptr, &tempDepth, dirFileName );
+	if( !m_pcList->GetJumpTarget(index, fileName, lineNum, tempDepth, dirFileName) ) return false;
 	if( depth ){
 		*depth = tempDepth;
 	}
@@ -734,7 +626,8 @@ bool CDlgTagJumpList::GetFullPathAndLine( int index, WCHAR *fullPath, int count,
 			wcscpy( dirFileName, p );
 		}else{
 			// 相対パス：連結する
-			wcscat( dirFileName, p );
+			if( wcslen(dirFileName) + wcslen(p) >= std::size(dirFileName) ) return false;
+			wcscat_s(dirFileName, std::size(dirFileName), p);
 		}
 		fileNamePath = dirFileName;
 	}else{
@@ -750,15 +643,16 @@ bool CDlgTagJumpList::GetFullPathAndLine( int index, WCHAR *fullPath, int count,
 }
 
 /*!
-	@return 「.ext」形式のタイプ情報。 freeすること
+	@return 「.ext」形式のタイプ情報。
 */
-WCHAR *CDlgTagJumpList::GetNameByType( const WCHAR type, const WCHAR *name )
+std::wstring CDlgTagJumpList::GetNameByType(WCHAR type, const WCHAR* name)
 {
 	const WCHAR	*p;
 	WCHAR	*token;
 	int		i;
 	//	2005.03.31 MIK
 	WCHAR	tmp[MAX_TAG_STRING_LENGTH];
+	WCHAR* context = nullptr;
 
 	p = wcsrchr( name, L'.' );
 	if( ! p ) p = L".c";	//見つからないときは ".c" と想定する。
@@ -767,31 +661,31 @@ WCHAR *CDlgTagJumpList::GetNameByType( const WCHAR type, const WCHAR *name )
 	for( i = 0; p_extentions[i]; i += 2 )
 	{
 		wcscpy( tmp, p_extentions[i] );
-		token = _wcstok( tmp, L"," );
+		token = wcstok_s( tmp, L",", &context);
 		while( token )
 		{
 			if( _wcsicmp( p, token ) == 0 )
 			{
 				wcscpy( tmp, p_extentions[i+1] );
-				token = _wcstok( tmp, L"," );
+				token = wcstok_s( tmp, L",", &context);
 				while( token )
 				{
 					if( token[0] == type )
 					{
-						return _wcsdup( &token[2] );
+						return &token[2];
 					}
 
-					token = _wcstok( nullptr, L"," );
+					token = wcstok_s( nullptr, L",", &context);
 				}
 
-				return _wcsdup( L"" );
+				return {};
 			}
 
-			token = _wcstok( nullptr, L"," );
+			token = wcstok_s( nullptr, L",", &context);
 		}
 	}
 
-	return _wcsdup( L"" );
+	return {};
 }
 
 /*!
@@ -824,25 +718,41 @@ void CDlgTagJumpList::SetKeyword( const wchar_t *pszKeyword )
 	return;
 }
 
-typedef struct tagTagPathInfo {
-	WCHAR	szFileNameDst[_MAX_PATH*4];
-	WCHAR	szDriveSrc[_MAX_DRIVE*2];
-	WCHAR	szDriveDst[_MAX_DRIVE*2];
-	WCHAR	szPathSrc[_MAX_PATH*4];
-	WCHAR	szPathDst[_MAX_PATH*4];
-	WCHAR	szFileSrc[_MAX_PATH*4];
-	WCHAR	szFileDst[_MAX_PATH*4];
-	WCHAR	szExtSrc[_MAX_EXT*2];
-	WCHAR	szExtDst[_MAX_EXT*2];
-	size_t	nDriveSrc;
-	size_t	nDriveDst;
-	size_t	nPathSrc;
-	size_t	nPathDst;
-	size_t	nFileSrc;
-	size_t	nFileDst;
-	size_t	nExtSrc;
-	size_t	nExtDst;
-} TagPathInfo;
+namespace {
+
+// Lower rank is better. The first matching row wins ties, independently of
+// the current selection or the time taken to resolve the other paths.
+class TagPath final {
+public:
+	void Split(const wchar_t* path)
+	{
+		_wsplitpath_s(path, m_drive, m_path, m_file, m_extension);
+		m_pathLength = wcslen(m_path);
+	}
+
+	[[nodiscard]] int Rank(const TagPath& candidate) const
+	{
+		const bool sameDirectory = _wcsicmp(m_path, candidate.m_path) == 0;
+		const bool sameFolder = sameDirectory && _wcsicmp(m_drive, candidate.m_drive) == 0;
+		if (_wcsicmp(m_file, candidate.m_file) != 0) return sameFolder ? 7 : 8;
+		if (sameFolder) return 1;
+		const bool sameExtension = _wcsicmp(m_extension, candidate.m_extension) == 0;
+		if (sameDirectory && sameExtension) return 2;
+		const bool suffix = m_pathLength >= candidate.m_pathLength
+			&& _wcsicmp(m_path + m_pathLength - candidate.m_pathLength, candidate.m_path) == 0;
+		if (suffix) return sameExtension ? 3 : 4;
+		return sameExtension ? 5 : 6;
+	}
+
+private:
+	WCHAR m_drive[_MAX_DRIVE * 2]{};
+	WCHAR m_path[_MAX_PATH * 4]{};
+	WCHAR m_file[_MAX_PATH * 4]{};
+	WCHAR m_extension[_MAX_EXT * 2]{};
+	size_t m_pathLength = 0;
+};
+
+} // namespace
 
 /*!
 	得られた候補から最も期待に近いと思われるものを
@@ -857,118 +767,26 @@ int CDlgTagJumpList::SearchBestTag( void )
 	if( m_pcList->GetCount() <= 0 ) return -1;	//選べません。
 	if( nullptr == m_pszFileName ) return 0;
 
-	auto mem_lpPathInfo = std::make_unique<TagPathInfo>();
-	TagPathInfo* lpPathInfo= mem_lpPathInfo.get();
-	int nMatch1 = -1;
-	int nMatch2 = -1;
-	int nMatch3 = -1;
-	int nMatch4 = -1;
-	int nMatch5 = -1;
-	int nMatch6 = -1;
-	int nMatch7 = -1;
-	int		i;
-	int		count;
-
-	lpPathInfo->szDriveSrc[0] = L'\0';
-	lpPathInfo->szPathSrc[0] = L'\0';
-	lpPathInfo->szFileSrc[0] = L'\0';
-	lpPathInfo->szExtSrc[0] = L'\0';
-	_wsplitpath_s( m_pszFileName, lpPathInfo->szDriveSrc, lpPathInfo->szPathSrc, lpPathInfo->szFileSrc, lpPathInfo->szExtSrc );
-	lpPathInfo->nDriveSrc = wcslen(lpPathInfo->szDriveSrc);
-	lpPathInfo->nPathSrc = wcslen(lpPathInfo->szPathSrc);
-	lpPathInfo->nFileSrc = wcslen(lpPathInfo->szFileSrc);
-	lpPathInfo->nExtSrc = wcslen(lpPathInfo->szExtSrc);
-
-	count = m_pcList->GetCount();
-
-	for( i = 0; i < count; i++ )
-	{
-		// タグのファイル名部分をフルパスにする
-		lpPathInfo->szFileNameDst[0] = L'\0';
-		{
-			WCHAR szPath[_MAX_PATH];
-			GetFullPathAndLine( i, szPath, int(std::size(szPath)), nullptr, nullptr );
-			if( FALSE == GetLongFileName( szPath, lpPathInfo->szFileNameDst ) ){
-				wcscpy( lpPathInfo->szFileNameDst, szPath );
-			}
-		}
-
-		lpPathInfo->szDriveDst[0] = L'\0';
-		lpPathInfo->szPathDst[0] = L'\0';
-		lpPathInfo->szFileDst[0] = L'\0';
-		lpPathInfo->szExtDst[0] = L'\0';
-		_wsplitpath_s( lpPathInfo->szFileNameDst, lpPathInfo->szDriveDst, lpPathInfo->szPathDst, lpPathInfo->szFileDst, lpPathInfo->szExtDst );
-		lpPathInfo->nDriveDst = wcslen(lpPathInfo->szDriveDst);
-		lpPathInfo->nPathDst = wcslen(lpPathInfo->szPathDst);
-		lpPathInfo->nFileDst = wcslen(lpPathInfo->szFileDst);
-		lpPathInfo->nExtDst = wcslen(lpPathInfo->szExtDst);
-		
-		if(_wcsicmp(m_pszFileName, lpPathInfo->szFileNameDst) == 0){
-			return i;	//同一ファイルを見つけた
-		}
-
-		if((nMatch1 == -1)
-		&& (_wcsicmp(lpPathInfo->szDriveSrc, lpPathInfo->szDriveDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szPathSrc, lpPathInfo->szPathDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szFileSrc, lpPathInfo->szFileDst) == 0)){
-			//ファイル名まで一致
-			nMatch1 = i;
-		}
-
-		if((nMatch2 == -1)
-		&& (_wcsicmp(lpPathInfo->szDriveSrc, lpPathInfo->szDriveDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szPathSrc, lpPathInfo->szPathDst) == 0)){
-			//パス名まで一致
-			nMatch2 = i;
-		}
-
-		if((nMatch5 == -1)
-		&& (_wcsicmp(lpPathInfo->szPathSrc, lpPathInfo->szPathDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szFileSrc, lpPathInfo->szFileDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szExtSrc, lpPathInfo->szExtDst) == 0)){
-			nMatch5 = i;
-		}
-
-		if((nMatch6 == -1)
-		&& (_wcsicmp(lpPathInfo->szFileSrc, lpPathInfo->szFileDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szExtSrc, lpPathInfo->szExtDst) == 0)){
-			if((lpPathInfo->nPathSrc >= lpPathInfo->nPathDst)
-			&& (_wcsicmp(&lpPathInfo->szPathSrc[lpPathInfo->nPathSrc - lpPathInfo->nPathDst], lpPathInfo->szPathDst) == 0)){
-				nMatch6 = i;
-			}
-		}
-
-		if((nMatch7 == -1)
-		&& (_wcsicmp(lpPathInfo->szFileSrc, lpPathInfo->szFileDst) == 0)){
-			if((lpPathInfo->nPathSrc >= lpPathInfo->nPathDst)
-			&& (_wcsicmp(&lpPathInfo->szPathSrc[lpPathInfo->nPathSrc - lpPathInfo->nPathDst], lpPathInfo->szPathDst) == 0)){
-				nMatch7 = i;
-			}
-		}
-
-		if((nMatch3 == -1)
-		&& (_wcsicmp(lpPathInfo->szFileSrc, lpPathInfo->szFileDst) == 0)
-		&& (_wcsicmp(lpPathInfo->szExtSrc, lpPathInfo->szExtDst) == 0)){
-			//ファイル名・拡張子が一致
-			nMatch3 = i;
-		}
-
-		if((nMatch4 == -1)
-		&& (_wcsicmp(lpPathInfo->szFileSrc, lpPathInfo->szFileDst) == 0)){
-			//ファイル名が一致
-			nMatch4 = i;
+	auto paths = std::make_unique<TagPath[]>(2);
+	auto& source = paths[0];
+	auto& target = paths[1];
+	source.Split(m_pszFileName);
+	int bestRank = 8;
+	int best = 0;
+	const int count = m_pcList->GetCount();
+	for (int i = 0; i < count; ++i) {
+		WCHAR path[_MAX_PATH]{};
+		if (!GetFullPathAndLine(i, path, int(std::size(path)), nullptr, nullptr)) continue;
+		WCHAR resolved[_MAX_PATH * 4]{};
+		const auto* file = GetLongFileName(path, resolved) ? resolved : path;
+		if (_wcsicmp(m_pszFileName, file) == 0) return i;
+		target.Split(file);
+		if (const int rank = source.Rank(target); rank < bestRank) {
+			bestRank = rank;
+			best = i;
 		}
 	}
-
-	if(nMatch1 != -1) return nMatch1;
-	if(nMatch5 != -1) return nMatch5;
-	if(nMatch6 != -1) return nMatch6;
-	if(nMatch7 != -1) return nMatch7;
-	if(nMatch3 != -1) return nMatch3;
-	if(nMatch4 != -1) return nMatch4;
-	if(nMatch2 != -1) return nMatch2;
-
-	return 0;
+	return best;
 }
 
 /*!
@@ -1008,7 +826,7 @@ int CDlgTagJumpList::FindDirectTagJump()
 		true,  // 完全一致
 		false, // 大小を区別
 		true,  // 自動モード
-		m_pShareData->m_Common.m_sSearch.m_nTagJumpMode
+		m_pShareData->CommonSettings().m_sSearch.m_nTagJumpMode
 	);
 }
 
@@ -1024,7 +842,7 @@ void CDlgTagJumpList::find_key( const wchar_t* keyword )
 		FALSE != m_bTagJumpExactMatch,
 		FALSE != m_bTagJumpICase,
 		IsDirectTagJump(),
-		IsDirectTagJump() ? (m_pShareData->m_Common.m_sSearch.m_nTagJumpMode) : m_pShareData->m_Common.m_sSearch.m_nTagJumpModeKeyword
+		IsDirectTagJump() ? (m_pShareData->CommonSettings().m_sSearch.m_nTagJumpMode) : m_pShareData->CommonSettings().m_sSearch.m_nTagJumpModeKeyword
 	);
 	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_KEYWORD, LS(STR_DLGTAGJMP_LIST1) );
 	::UpdateWindow(GetItemHwnd(IDC_STATIC_KEYWORD));
@@ -1080,12 +898,8 @@ int CDlgTagJumpList::find_key_core(
 	}
 	CSortedTagJumpList& cList = *m_pcList;
 	STagFindState state;
-	state.m_nDepth    = 0;
-	state.m_nMatchAll = 0;
 	state.m_nNextMode = nDefaultNextMode;
 	state.m_nLoop     = -1;
-	state.m_bJumpPath = false;	// 親以外のパスの移動先指定
-	state.m_szCurPath[0] = 0;
 	
 	// 前回の結果から検索対象tagsを絞る
 	if( m_psFindPrev->m_nMatchAll <= nTop && -1 < m_psFindPrev->m_nMatchAll ){
@@ -1135,7 +949,8 @@ int CDlgTagJumpList::find_key_core(
 		DEBUG_TRACE( L"tag: %s\n", szTagFile );
 		
 		//タグファイルを開く。
-		FILE* fp = _wfopen( szTagFile, L"rb" );
+		FILE* fp = nullptr;
+		_wfopen_s(&fp, szTagFile, L"rb");
 		if( fp )
 		{
 			DEBUG_TRACE( L"open tags\n" );
@@ -1149,22 +964,19 @@ int CDlgTagJumpList::find_key_core(
 			}
 			state.m_nNextMode = nDefaultNextMode;
 
-			STagSearchRule rule;
-			rule.bTagJumpExactMatch = bTagJumpExactMatch;
-			rule.bTagJumpPartialMatch = bTagJumpPartialMatch;
-			rule.bTagJumpICase = bTagJumpICase;
-			rule.baseDirId = baseDirId;
-			rule.nTop = nTop;
+			const STagSearchRule rule{
+				bTagJumpExactMatch, bTagJumpPartialMatch, bTagJumpICase, baseDirId, nTop
+			};
 
 			// tagsファイルのパラメータを読みこみ
-			bRet = ReadTagsParameter(fp, bTagJumpICaseByTags, &state, cList, &nTagFormat, &bSorted, &bFoldcase, &bTagJumpICase, &szNextPath[0], &baseDirId);
+			bRet = ReadTagsParameter(fp, bTagJumpICaseByTags, &state, cList, &nTagFormat, &bSorted, &bFoldcase, &bTagJumpICase, szNextPath, &baseDirId);
 			if ( bRet ) {
 				if ( bSorted && !bFoldcase && !bTagJumpICase && ( bTagJumpExactMatch && !bTagJumpPartialMatch ) ) {
 					//二分探索が可能な場合は二分探索を行う
-					find_key_for_BinarySearch(fp, paszKeyword, nTagFormat, &state, &rule );
+					find_key_for_BinarySearch(fp, paszKeyword, nTagFormat, &state, rule );
 				} else {
 					//線形探索
-					find_key_for_LinearSearch(fp, paszKeyword, nTagFormat, &state, &rule, bSorted, bFoldcase, length );
+					find_key_for_LinearSearch(fp, paszKeyword, nTagFormat, &state, rule, bSorted, bFoldcase, length );
 				}
 			}
 
@@ -1220,7 +1032,7 @@ bool CDlgTagJumpList::ReadTagsParameter(
 	bool* bSorted,
 	bool* bFoldcase,
 	bool* bTagJumpICase,
-	PTCHAR szNextPath,
+	WCHAR (&szNextPath)[1024],
 	int* baseDirId
 )
 {
@@ -1246,12 +1058,13 @@ bool CDlgTagJumpList::ReadTagsParameter(
 		}
 		if ('!' == szLineData[0]) {
 			if (0 == strncmp_literal(szLineData + 1, "_TAG_")) {
-				int  nRet;
+				const unsigned fieldSize = static_cast<unsigned>(std::size(s[0]));
+				int nRet;
 				s[0][0] = s[1][0] = s[2][0] = 0;
-				nRet = sscanf(
+				nRet = sscanf_s(
 					szLineData,
 					TAG_FILE_INFO_A,	//tagsファイル情報
-					s[0], s[1], s[2]
+					s[0], fieldSize, s[1], fieldSize, s[2], fieldSize
 				);
 				if (nRet < 2) {
 					szLineData[nLINEDATA_LAST_CHAR] = '\0';
@@ -1281,18 +1094,18 @@ bool CDlgTagJumpList::ReadTagsParameter(
 						}
 						if (1 <= n2 && s[2][0]) {
 							// s[2] == 絶対パス(ディレクトリ)
-							WCHAR baseWork[1024];
+							WCHAR baseWork[1024]{};
 							CopyDirDir(baseWork, to_wchar(s[2]), state->m_szCurPath);
 							szNextPath[0] = 0;
 							if (!GetLongFileName(baseWork, szNextPath)) {
 								// エラーなら変換前を適用
-								wcscpy(szNextPath, baseWork);
+								auto_strcpy_s(szNextPath, baseWork);
 							}
 						}
 					}
 				}
 				else if (0 == strncmp_literal(pTag, "S_FILE_BASEDIR")) {
-					WCHAR baseWork[1024];
+					WCHAR baseWork[1024]{};
 					// 独自拡張:ファイル名の基準ディレクトリ
 					if (state->m_bJumpPath) {
 						// パス親読み替え中は、相対パスだった場合に連結が必要
@@ -1329,22 +1142,23 @@ bool CDlgTagJumpList::parseTagsLine(ACHAR s[][1024], ACHAR* szLineData, int* n2,
 	s[0][0] = s[1][0] = s[2][0] = s[3][0] = '\0';
 	*n2 = 0;
 	//	@@ 2005.03.31 MIK TAG_FORMAT定数化
+	const unsigned fieldSize = static_cast<unsigned>(std::size(s[0]));
 	int nRet;
 	if (2 == nTagFormat) {
-		nRet = sscanf(
+		nRet = sscanf_s(
 			szLineData,
 			TAG_FORMAT_2_A,	//拡張tagsフォーマット
-			s[0], s[1], n2, s[2], s[3]
+			s[0], fieldSize, s[1], fieldSize, n2, s[2], fieldSize, s[3], fieldSize
 		);
 		// 2010.04.02 nRet < 4 を3に変更。標準フォーマットも読み込む
 		if (nRet < 3) bRet = false;
 		if (*n2 <= 0) bRet = false;	//行番号不正(-excmd=nが指定されてないかも)
 	}
 	else {
-		nRet = sscanf(
+		nRet = sscanf_s(
 			szLineData,
 			TAG_FORMAT_1_A,	//tagsフォーマット
-			s[0], s[1], n2
+			s[0], fieldSize, s[1], fieldSize, n2
 		);
 		if (nRet < 2) bRet = false;
 		if (*n2 <= 0) bRet = false;
@@ -1361,7 +1175,7 @@ void CDlgTagJumpList::find_key_for_BinarySearch(
 	const ACHAR* paszKeyword,
 	int nTagFormat,
 	STagFindState* state,
-	const STagSearchRule* rule
+	const STagSearchRule& rule
 ){
 	ACHAR	szLineData[1024];		//行バッファ
 	ACHAR	s[4][1024];
@@ -1418,9 +1232,9 @@ void CDlgTagJumpList::find_key_for_BinarySearch(
 			}
 			else if (eSearchState == STATE_STEP_FORWARD) {
 				state->m_nMatchAll++;
-				if ( (rule->nTop) < (state->m_nMatchAll) ) {
+				if ( (rule.nTop) < (state->m_nMatchAll) ) {
 					if (cList.GetCount() < nCap) {
-						cList.AddParamA(s[0], s[1], n2, s[2][0], s[3], state->m_nDepth, rule->baseDirId);
+						cList.AddParamA(s[0], s[1], n2, s[2][0], s[3], state->m_nDepth, rule.baseDirId);
 					}
 					else {
 						// 探索打ち切り(次ページでやり直し)
@@ -1486,7 +1300,7 @@ void CDlgTagJumpList::find_key_for_LinearSearch(
 	const ACHAR* paszKeyword,
 	int nTagFormat,
 	STagFindState* state,
-	const STagSearchRule* rule,
+	const STagSearchRule& rule,
 	bool bSorted,
 	bool bFoldcase,
 	int length
@@ -1513,23 +1327,23 @@ void CDlgTagJumpList::find_key_for_LinearSearch(
 		}
 
 		int  cmp;
-		if( rule->bTagJumpPartialMatch ){
-			if( rule->bTagJumpICase ){
+		if( rule.bTagJumpPartialMatch ){
+			if( rule.bTagJumpICase ){
 				cmp = stristr_j( s[0], paszKeyword ) != nullptr ? 0 : -1;
 			}else{
 				cmp = strstr_j( s[0], paszKeyword ) != nullptr ? 0 : -1;
 			}
 		}else{
-			if( rule->bTagJumpExactMatch ){
+			if( rule.bTagJumpExactMatch ){
 				// 完全一致
-				if( rule->bTagJumpICase ){
+				if( rule.bTagJumpICase ){
 					cmp = my_stricmp( s[0], paszKeyword );
 				}else{
 					cmp = strcmp( s[0], paszKeyword );
 				}
 			}else{
 				// 前方一致
-				if( rule->bTagJumpICase ){
+				if( rule.bTagJumpICase ){
 					cmp = my_strnicmp( s[0], paszKeyword, length );
 				}else{
 					cmp = strncmp( s[0], paszKeyword, length );
@@ -1538,9 +1352,9 @@ void CDlgTagJumpList::find_key_for_LinearSearch(
 		}
 		if( 0 == cmp ){
 			state->m_nMatchAll++;
-			if( (rule->nTop) < (state->m_nMatchAll) ){
+			if( (rule.nTop) < (state->m_nMatchAll) ){
 				if( cList.GetCount() < nCap ){
-					cList.AddParamA( s[0], s[1], n2, s[2][0], s[3], state->m_nDepth, rule->baseDirId );
+					cList.AddParamA( s[0], s[1], n2, s[2][0], s[3], state->m_nDepth, rule.baseDirId );
 				}else{
 					// 探索打ち切り(次ページでやり直し)
 					m_bNextItem = true;
@@ -1552,9 +1366,9 @@ void CDlgTagJumpList::find_key_for_LinearSearch(
 			//	tagsはソートされているので，先頭からのcase sensitiveな
 			//	比較結果によって検索の時は処理の打ち切りが可能
 			//	2005.04.05 MIK バグ修正
-			if( (!rule->bTagJumpICase) && bSorted && (!rule->bTagJumpPartialMatch) ) break;
+			if( (!rule.bTagJumpICase) && bSorted && (!rule.bTagJumpPartialMatch) ) break;
 			// 2010.07.21 Foldcase時も打ち切る。ただしtagsとサクラ側のソート順が同じでなければならない
-			if( rule->bTagJumpICase  && bFoldcase && (!rule->bTagJumpPartialMatch) ) break;
+			if( rule.bTagJumpICase  && bFoldcase && (!rule.bTagJumpPartialMatch) ) break;
 		}
 next_line:
 		;
@@ -1608,9 +1422,9 @@ WCHAR* CDlgTagJumpList::GetFullPathFromDepth( WCHAR* pszOutput, int count,
 	//完全パス名を作成する。
 	const WCHAR	*p = fileName;
 	if( p[0] == L'\\' ){	//ドライブなし絶対パスか？
-		wcscpy( pszOutput, p );	//何も加工しない。
+		if( count <= 0 || auto_strcpy_s(pszOutput, count, p) != 0 ) return nullptr;	//何も加工しない。
 	}else if( iswalpha( p[0] ) && p[1] == L':' ){	//絶対パスか？
-		wcscpy( pszOutput, p );	//何も加工しない。
+		if( count <= 0 || auto_strcpy_s(pszOutput, count, p) != 0 ) return nullptr;	//何も加工しない。
 	}else{
 		for( int i = 0; i < depth; i++ ){
 			//wcscat( basePath, L"..\\" );

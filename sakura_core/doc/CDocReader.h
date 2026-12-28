@@ -16,7 +16,7 @@ class CDocLineMgr;
 //as decorator
 class CDocReader{
 public:
-	CDocReader(const CDocLineMgr& pcDocLineMgr) : m_pcDocLineMgr(&pcDocLineMgr) { }
+	explicit CDocReader(const CDocLineMgr& pcDocLineMgr) : m_pcDocLineMgr(&pcDocLineMgr) { }
 
 	wchar_t* GetAllData(int* pnDataLen);	/* 全行データを返す */
 	const wchar_t* GetLineStr( CLogicInt nLine, CLogicInt* pnLineLen );

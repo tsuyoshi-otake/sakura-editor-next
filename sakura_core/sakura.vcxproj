@@ -56,7 +56,7 @@
   </PropertyGroup>
   <ItemDefinitionGroup Label="sakura.common">
     <ClCompile>
-      <AdditionalIncludeDirectories>..\sakura_core\terminal\vendor\windows_terminal\sakura_compat;..\sakura_core\terminal\vendor\windows_terminal\src;..\sakura_core\terminal\vendor\windows_terminal\src\inc;..\sakura_core\terminal\vendor\windows_terminal\src\types;..\src\main\cpp;..\src\main\resources;..\sakura_core\include;..\sakura_core;..\externals;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)terminal\vendor\windows_terminal\sakura_compat;$(ProjectDir)terminal\vendor\windows_terminal\src;$(ProjectDir)terminal\vendor\windows_terminal\src\inc;$(ProjectDir)terminal\vendor\windows_terminal\src\types;$(ProjectDir)..\src\main\cpp;$(ProjectDir)..\src\main\resources;$(ProjectDir)include;$(ProjectDir).;$(ProjectDir)..\externals;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>NOMINMAX;_WIN32_WINNT=0x0A00;NTDDI_VERSION=NTDDI_WIN10_CO;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <TreatWChar_tAsBuiltInType>true</TreatWChar_tAsBuiltInType>
       <ForceConformanceInForLoopScope>true</ForceConformanceInForLoopScope>
@@ -73,7 +73,7 @@
       <ConformanceMode>true</ConformanceMode>
     </ClCompile>
     <ResourceCompile>
-      <AdditionalIncludeDirectories>..\src\main\resources;..\sakura_core\include;..\sakura_core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\src\main\resources;$(ProjectDir)include;$(ProjectDir).;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <Culture>0x0411</Culture>
     </ResourceCompile>
     <Link>
@@ -156,7 +156,9 @@
       <EnableEnhancedInstructionSet>AdvancedVectorExtensions</EnableEnhancedInstructionSet>
     </ClCompile>
   </ItemDefinitionGroup>
-  <Import Project="..\src\main\msbuild\cmake.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="..\src\main\msbuild\cmake.props" />
+  </ImportGroup>
   <Import Project="..\src\main\msbuild\sakura-rust-core.targets" />
   <Import Project="..\src\main\msbuild\sakura-senp.targets" />
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -232,6 +234,7 @@
     <ClInclude Include="..\sakura_core\config\CConfigurationNetworkPolicy.h" />
     <ClInclude Include="..\sakura_core\config\CConfigurationProxyService.h" />
     <ClInclude Include="..\sakura_core\config\CConfigurationService.h" />
+    <ClInclude Include="..\sakura_core\config\ChangeListeners.h" />
     <ClInclude Include="..\sakura_core\config\CWorkspaceContextService.h" />
     <ClInclude Include="..\sakura_core\config\ConfigurationFileSourceController.h" />
     <ClInclude Include="..\sakura_core\config\ConfigurationFileWatchController.h" />
@@ -286,6 +289,7 @@
     <ClInclude Include="..\sakura_core\dlg\CDlgAbout.h" />
     <ClInclude Include="..\sakura_core\dlg\CDlgCancel.h" />
     <ClInclude Include="..\sakura_core\dlg\CDlgCompare.h" />
+    <ClInclude Include="..\sakura_core\dlg\ComparisonTargets.h" />
     <ClInclude Include="..\sakura_core\dlg\CDlgCtrlCode.h" />
     <ClInclude Include="..\sakura_core\dlg\CDlgDiff.h" />
     <ClInclude Include="..\sakura_core\dlg\CDlgExec.h" />
@@ -402,6 +406,7 @@
     <ClInclude Include="..\sakura_core\print\CPrint.h" />
     <ClInclude Include="..\sakura_core\print\CPrintPreview.h" />
     <ClInclude Include="..\sakura_core\prop\CPropCommon.h" />
+    <ClInclude Include="..\sakura_core\prop\PropertyPage.h" />
     <ClInclude Include="..\sakura_core\recent\CMRUFile.h" />
     <ClInclude Include="..\sakura_core\recent\CMRUFolder.h" />
     <ClInclude Include="..\sakura_core\recent\CMruListener.h" />
@@ -469,8 +474,8 @@
     <ClInclude Include="..\sakura_core\util\string_ex.h" />
     <ClInclude Include="..\sakura_core\util\string_ex2.h" />
     <ClInclude Include="..\sakura_core\util\tchar_convert.h" />
-    <ClInclude Include="..\sakura_core\util\tchar_template.h" />
     <ClInclude Include="..\sakura_core\util\window.h" />
+    <ClInclude Include="..\sakura_core\util\WindowTimer.h" />
     <ClInclude Include="..\sakura_core\util\zoom.h" />
     <ClInclude Include="..\sakura_core\view\CCaret.h" />
     <ClInclude Include="..\sakura_core\view\CEditView.h" />
@@ -508,6 +513,7 @@
     <ClInclude Include="..\sakura_core\platform\VirtualStoreMigration.h" />
     <ClInclude Include="..\sakura_core\platform\process\AllowlistedEnvironment.h" />
     <ClInclude Include="..\sakura_core\platform\process\BoundedProcessRunner.h" />
+    <ClInclude Include="..\sakura_core\platform\process\ChildProcessLaunch.h" />
     <ClInclude Include="..\sakura_core\platform\process\InheritedHandleList.h" />
     <ClInclude Include="..\sakura_core\platform\process\WindowsExecutableResolver.h" />
     <ClInclude Include="..\sakura_core\platform\filesystem\CFileService.h" />
@@ -517,6 +523,12 @@
     <ClInclude Include="..\sakura_core\include\sakura\filesystem\IFileService.h" />
     <ClInclude Include="..\sakura_core\include\sakura\filesystem\IFileSystemProvider.h" />
     <ClInclude Include="..\sakura_core\platform\foundation\NativeWorkerThread.h" />
+    <ClInclude Include="..\sakura_core\platform\foundation\ScopedSubscription.h" />
+    <ClInclude Include="..\sakura_core\platform\foundation\NotificationDispatch.h" />
+    <ClInclude Include="..\sakura_core\platform\foundation\LockedModel.h" />
+    <ClInclude Include="..\sakura_core\platform\foundation\ChangeNotifications.h" />
+    <ClInclude Include="..\sakura_core\platform\foundation\ListenerRegistry.h" />
+    <ClInclude Include="..\sakura_core\platform\foundation\RetirementReapers.h" />
     <ClInclude Include="..\sakura_core\platform\foundation\NativeWorkerThreadAbi.h" />
     <ClInclude Include="..\sakura_core\platform\foundation\PlatformLifecycleCoordinator.h" />
     <ClInclude Include="..\sakura_core\platform\foundation\PlatformServiceRegistry.h" />
@@ -531,7 +543,10 @@
     <ClInclude Include="..\sakura_core\platform\profiles\UserDataProfileBootstrap.h" />
     <ClInclude Include="..\sakura_core\include\sakura\serialization\JsoncDocument.h" />
     <ClInclude Include="..\sakura_core\platform\controlipc\ControlPlatformRpcServerAdapter.h" />
+    <ClInclude Include="..\sakura_core\platform\controlipc\ControlRpcDispatch.h" />
 	<ClInclude Include="..\sakura_core\platform\controlipc\ControlProfileRpc.h" />
+	<ClInclude Include="..\sakura_core\platform\controlipc\ControlProjectLaunchRpc.h" />
+	<ClInclude Include="..\sakura_core\platform\controlipc\ControlProjectLaunchBroker.h" />
 	<ClInclude Include="..\sakura_core\platform\controlipc\ControlSenpRpc.h" />
 	<ClInclude Include="..\sakura_core\platform\controlipc\ControlSenpBroker.h" />
 	<ClInclude Include="..\sakura_core\platform\controlipc\ControlSenpComposition.h" />
@@ -570,8 +585,10 @@
     <ClInclude Include="..\sakura_core\terminal\vendor\windows_terminal\src\terminal\parser\IStateMachineEngine.hpp" />
     <ClInclude Include="..\sakura_core\terminal\vendor\windows_terminal\src\terminal\parser\stateMachine.hpp" />
     <ClInclude Include="..\sakura_core\terminal\session\TerminalSession.h" />
+    <ClInclude Include="..\sakura_core\terminal\session\TerminalIoWorker.h" />
     <ClInclude Include="..\sakura_core\terminal\session\TerminalEnvironment.h" />
     <ClInclude Include="..\sakura_core\terminal\TerminalSessionRetirementService.h" />
+    <ClInclude Include="..\sakura_core\terminal\TerminalWorkerRetirementService.h" />
     <ClInclude Include="..\sakura_core\terminal\runtime\ITerminalRuntimeService.h" />
     <ClInclude Include="..\sakura_core\terminal\runtime\TerminalRuntimeTypes.h" />
     <ClInclude Include="..\sakura_core\terminal\runtime\TerminalInstance.h" />
@@ -585,30 +602,31 @@
     <ClInclude Include="..\sakura_core\terminal\tmux\TmuxWaitChannelService.h" />
     <ClInclude Include="..\sakura_core\workbench\tasks\RuntimeTaskTerminalSessionFactory.h" />
     <ClInclude Include="..\sakura_core\_main\TerminalHarnessProcessRuntime.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\CTerminalTool.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\CTerminalWnd.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalNativeFrameBridge.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalSurfaceAdapter.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalBuiltinGlyphRenderer.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalColorResolver.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalDWriteRenderer.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalFontMetrics.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalHeaderLayout.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalDragDrop.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\CTerminalTool.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\CTerminalWnd.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalNativeFrameBridge.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalSurfaceAdapter.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalBuiltinGlyphRenderer.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalColorResolver.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalDWriteRenderer.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalFontMetrics.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalHeaderLayout.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalDragDrop.h" />
 	<ClInclude Include="..\sakura_core\terminal\window\TerminalDropOverlay.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalGroupLayout.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalPaneLayout.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalTabPresentation.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalAgentPresence.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalInput.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalClipboardPaste.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalRenderPlan.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalRenderMapping.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalLink.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalViewportGeometry.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalScrollbarLayout.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalWheelInput.h" />
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalTabManager.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalGroupLayout.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalPaneLayout.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalTabPresentation.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalAgentPresence.h" />
+    <ClInclude Include="..\sakura_core\terminal\input\TerminalInput.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalInputPolicy.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalClipboardPaste.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalRenderPlan.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalRenderMapping.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalLink.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalViewportGeometry.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalScrollbarLayout.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalWheelInput.h" />
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalTabManager.h" />
     <ClInclude Include="..\sakura_core\theme\CThemeService.h" />
     <ClInclude Include="..\sakura_core\theme\CColorThemeRegistry.h" />
     <ClInclude Include="..\sakura_core\theme\TextMateScopeColorResolver.h" />
@@ -640,6 +658,8 @@
 	<ClInclude Include="..\sakura_core\workbench\quickinput\CQuickInputDialog.h" />
 	<ClInclude Include="..\sakura_core\workbench\quickinput\QuickInputTypes.h" />
 	<ClInclude Include="..\sakura_core\workbench\CWorkbenchRuntime.h" />
+	<ClInclude Include="..\sakura_core\workbench\WorkerRetirementService.h" />
+	<ClInclude Include="..\sakura_core\workbench\RetiringWorker.h" />
 	<ClInclude Include="..\sakura_core\workbench\recent\RecentlyOpenedWorkspaceMenuProjection.h" />
 	<ClInclude Include="..\sakura_core\workbench\recent\RecentlyOpenedWorkspaceService.h" />
 	<ClInclude Include="..\sakura_core\workbench\projects\ProjectCatalogService.h" />
@@ -692,20 +712,23 @@
 	<ClInclude Include="..\sakura_core\workbench\output\OutputServiceRustSnapshotCodec.h" />
 	<ClInclude Include="..\sakura_core\workbench\output\OutputServiceRustShadowAbi.h" />
 	<ClInclude Include="..\sakura_core\workbench\ports\PortForwardingService.h" />
-	<ClInclude Include="..\sakura_core\remote\window\RemoteSaveAsDialog.h" />
-	<ClInclude Include="..\sakura_core\remote\window\RemoteMarkdownImages.h" />
+	<ClInclude Include="..\sakura_core\remote\presentation\RemotePickerDialog.h" />
+	<ClInclude Include="..\sakura_core\remote\presentation\RemoteGrepDialog.h" />
+	<ClInclude Include="..\sakura_core\remote\presentation\RemoteSaveAsDialog.h" />
+	<ClInclude Include="..\sakura_core\remote\presentation\RemoteMarkdownImages.h" />
 	<ClInclude Include="..\sakura_core\remote\tasks\RemoteTaskWorkspace.h" />
 	<ClInclude Include="..\sakura_core\remote\tasks\RemoteTaskCatalog.h" />
 	<ClInclude Include="..\sakura_core\remote\terminal\RemoteTransfer.h" />
-	<ClInclude Include="..\sakura_core\terminal\window\RemotePasteCapture.h" />
+	<ClInclude Include="..\sakura_core\terminal\presentation\RemotePasteCapture.h" />
 	<ClInclude Include="..\sakura_core\remote\config\RemoteSettings.h" />
+	<ClInclude Include="..\sakura_core\remote\development\RemoteNativeSearch.h" />
 	<ClInclude Include="..\sakura_core\remote\development\RemoteReplace.h" />
 	<ClInclude Include="..\sakura_core\remote\editor\RemoteRecovery.h" />
 	<ClInclude Include="..\sakura_core\remote\terminal\RemoteTerminalBackend.h" />
 	<ClInclude Include="..\sakura_core\remote\development\RemoteDevelopment.h" />
 	<ClInclude Include="..\sakura_core\workbench\projects\RemoteProjectCatalogIdentity.h" />
 	<ClInclude Include="..\sakura_core\remote\editor\RemoteEditor.h" />
-	<ClInclude Include="..\sakura_core\remote\window\RemoteConnectionDialog.h" />
+	<ClInclude Include="..\sakura_core\remote\presentation\RemoteConnectionDialog.h" />
 	<ClInclude Include="..\sakura_core\remote\files\RemoteFiles.h" />
 	<ClInclude Include="..\sakura_core\remote\identity\RemoteIdentity.h" />
 	<ClInclude Include="..\sakura_core\remote\session\RemoteProcess.h" />
@@ -717,7 +740,7 @@
 	<ClInclude Include="..\sakura_core\debug\dap\DapProtocolCodec.h" />
 	<ClInclude Include="..\sakura_core\debug\dap\DapSession.h" />
 	<ClInclude Include="..\sakura_core\debug\dap\ILocalDebugAdapter.h" />
-	<ClInclude Include="..\sakura_core\debug\window\DebugWorkbenchTool.h" />
+	<ClInclude Include="..\sakura_core\debug\presentation\DebugWorkbenchTool.h" />
 	<ClInclude Include="..\sakura_core\debug\runtime\LocalDebugService.h" />
 	<ClInclude Include="..\sakura_core\debug\runtime\LocalDebugLaunch.h" />
 	<ClInclude Include="..\sakura_core\debug\runtime\LocalDebugSession.h" />
@@ -749,7 +772,6 @@
 	<ClInclude Include="..\sakura_core\workbench\rendering\FrameBackpressure.h" />
 	<ClInclude Include="..\sakura_core\workbench\rendering\FrameFaultModel.h" />
 	<ClInclude Include="..\sakura_core\workbench\layout\WorkbenchLayoutStateTypes.h" />
-	<ClInclude Include="..\sakura_core\workbench\keybinding\KeybindingChord.h" />
 	<ClInclude Include="..\sakura_core\workbench\win32\BuiltinPartProjection.h" />
 	<ClInclude Include="..\sakura_core\workbench\win32\PaneCompositeProjectionService.h" />
 	<ClInclude Include="..\sakura_core\workbench\controls\CInputBoxGeometry.h" />
@@ -880,6 +902,7 @@
     <ClInclude Include="..\sakura_core\window\CCustomFrameController.h" />
     <ClInclude Include="..\sakura_core\window\CCustomTitleBar.h" />
     <ClInclude Include="..\sakura_core\window\CEditWnd.h" />
+    <ClInclude Include="..\sakura_core\window\WindowProjectionGate.h" />
     <ClInclude Include="..\sakura_core\window\WorkbenchSaveAll.h" />
     <ClInclude Include="..\sakura_core\window\CMainStatusBar.h" />
     <ClInclude Include="..\sakura_core\window\CMainToolBar.h" />
@@ -893,6 +916,7 @@
     <ClInclude Include="..\sakura_core\_main\CCommandLine.h" />
     <ClInclude Include="..\sakura_core\_main\CControlProcess.h" />
     <ClInclude Include="..\sakura_core\_main\CControlTray.h" />
+    <ClInclude Include="..\sakura_core\_main\ProjectWindowLaunch.h" />
     <ClInclude Include="..\sakura_core\_main\FailedEditorProcessShutdown.h" />
     <ClInclude Include="..\sakura_core\_main\CMutex.h" />
     <ClInclude Include="..\sakura_core\_main\CNormalProcess.h" />
@@ -1180,6 +1204,7 @@
     <ClCompile Include="..\sakura_core\prop\CPropComMacro.cpp" />
     <ClCompile Include="..\sakura_core\prop\CPropComMainMenu.cpp" />
     <ClCompile Include="..\sakura_core\prop\CPropCommon.cpp" />
+    <ClCompile Include="..\sakura_core\prop\PropertyPage.cpp" />
     <ClCompile Include="..\sakura_core\prop\CPropComPlugin.cpp" />
     <ClCompile Include="..\sakura_core\prop\CPropComStatusbar.cpp" />
     <ClCompile Include="..\sakura_core\prop\CPropComTab.cpp" />
@@ -1276,7 +1301,6 @@
     <ClCompile Include="..\sakura_core\util\string_ex.cpp" />
     <ClCompile Include="..\sakura_core\util\string_ex2.cpp" />
     <ClCompile Include="..\sakura_core\util\tchar_convert.cpp" />
-    <ClCompile Include="..\sakura_core\util\tchar_template.cpp" />
     <ClCompile Include="..\sakura_core\util\window.cpp" />
     <ClCompile Include="..\sakura_core\util\zoom.cpp" />
     <ClCompile Include="..\sakura_core\view\CCaret.cpp" />
@@ -1342,6 +1366,8 @@
     <ClCompile Include="..\sakura_core\platform\serialization\JsoncDocument.cpp" />
     <ClCompile Include="..\sakura_core\platform\controlipc\ControlPlatformRpcServerAdapter.cpp" />
 	<ClCompile Include="..\sakura_core\platform\controlipc\ControlProfileRpc.cpp" />
+	<ClCompile Include="..\sakura_core\platform\controlipc\ControlProjectLaunchRpc.cpp" />
+	<ClCompile Include="..\sakura_core\platform\controlipc\ControlProjectLaunchBroker.cpp" />
 	<ClCompile Include="..\sakura_core\platform\controlipc\ControlSenpRpc.cpp" />
 	<ClCompile Include="..\sakura_core\platform\controlipc\ControlSenpBroker.cpp" />
 	<ClCompile Include="..\sakura_core\platform\controlipc\ControlSenpComposition.cpp" />
@@ -1416,7 +1442,7 @@
     <ClCompile Include="..\sakura_core\terminal\window\TerminalBuiltinGlyphRenderer.cpp" />
     <ClCompile Include="..\sakura_core\terminal\window\TerminalColorResolver.cpp" />
 	<ClCompile Include="..\sakura_core\terminal\window\TerminalDWriteRenderer.cpp" />
-	<ClCompile Include="..\sakura_core\terminal\window\TerminalKeyboardInput.cpp" />
+	<ClCompile Include="..\sakura_core\terminal\input\TerminalKeyboardInput.cpp" />
 	<ClCompile Include="..\sakura_core\terminal\window\TerminalClipboardPaste.cpp" />
     <ClCompile Include="..\sakura_core\terminal\window\TerminalRenderMapping.cpp" />
     <ClCompile Include="..\sakura_core\terminal\window\TerminalLink.cpp" />
@@ -1500,6 +1526,7 @@
 	<ClCompile Include="..\sakura_core\workbench\output\OutputServiceRustProvider.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\output\OutputServiceRustSnapshotCodec.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\ports\PortForwardingService.cpp" />
+	<ClCompile Include="..\sakura_core\remote\window\RemoteGrepDialog.cpp" />
 	<ClCompile Include="..\sakura_core\remote\window\RemoteSaveAsDialog.cpp" />
 	<ClCompile Include="..\sakura_core\remote\window\RemoteMarkdownImages.cpp" />
 	<ClCompile Include="..\sakura_core\remote\tasks\RemoteTaskWorkspace.cpp" />
@@ -1507,6 +1534,7 @@
 	<ClCompile Include="..\sakura_core\remote\terminal\RemoteTransfer.cpp" />
 	<ClCompile Include="..\sakura_core\terminal\window\RemotePasteCapture.cpp" />
 	<ClCompile Include="..\sakura_core\remote\config\RemoteSettings.cpp" />
+	<ClCompile Include="..\sakura_core\remote\development\RemoteNativeSearch.cpp" />
 	<ClCompile Include="..\sakura_core\remote\development\RemoteReplace.cpp" />
 	<ClCompile Include="..\sakura_core\remote\editor\RemoteRecovery.cpp" />
 	<ClCompile Include="..\sakura_core\remote\terminal\RemoteTerminalBackend.cpp" />
@@ -1546,7 +1574,6 @@
 	<ClCompile Include="..\sakura_core\workbench\rendering\FrameCadenceSource.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\rendering\FrameBackpressure.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\rendering\FrameFaultModel.cpp" />
-	<ClCompile Include="..\sakura_core\workbench\keybinding\KeybindingChord.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\win32\BuiltinPartProjection.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\win32\PaneCompositeProjectionService.cpp" />
 	<ClCompile Include="..\sakura_core\workbench\controls\CInputBoxGeometry.cpp" />
@@ -1675,6 +1702,7 @@
     <ClCompile Include="..\sakura_core\window\CClientMenuBar.cpp" />
     <ClCompile Include="..\sakura_core\window\CCustomFrameController.cpp" />
     <ClCompile Include="..\sakura_core\window\CCustomTitleBar.cpp" />
+    <ClCompile Include="..\sakura_core\window\NativeDocumentSave.cpp" />
     <ClCompile Include="..\sakura_core\window\CEditWnd.cpp">
       <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>

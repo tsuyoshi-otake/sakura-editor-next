@@ -53,11 +53,22 @@ inline constexpr std::size_t kControlStorageRpcMaximumStringBytes = storage::kMa
 [[nodiscard]] std::optional<std::uint64_t> DecodeControlStorageCancelRequest(
 	std::span<const std::uint8_t> payload);
 
-struct ControlStorageRpcSessionIdentity {
-	//! The endpoint layer authenticates the canonical profile path/hash; this
-	//! payload layer binds the already-canonical, nonempty profile ID only.
-	std::string profileId;
-	std::uint64_t generation = 0;
+//! The endpoint has authenticated the canonical path/hash. Bind its
+//! profile ID and generation together for the lifetime of one connection.
+class ControlStorageRpcSessionIdentity final {
+public:
+	ControlStorageRpcSessionIdentity() : ControlStorageRpcSessionIdentity(std::string{}) {}
+	explicit ControlStorageRpcSessionIdentity(std::string profileId)
+		: ControlStorageRpcSessionIdentity(std::move(profileId), 0) {}
+	ControlStorageRpcSessionIdentity(std::string profileId, std::uint64_t generation)
+		: m_profileId(std::move(profileId)), m_generation(generation) {}
+
+	[[nodiscard]] const std::string& ProfileId() const noexcept { return m_profileId; }
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+
+private:
+	std::string m_profileId;
+	std::uint64_t m_generation;
 };
 
 /*!

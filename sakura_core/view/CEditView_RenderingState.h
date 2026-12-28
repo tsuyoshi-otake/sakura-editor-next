@@ -70,25 +70,29 @@ using EditViewDamageGeneration =
 	std::array<std::uint64_t, kEditViewDamageLayerCount>;
 
 struct EditViewDamageSnapshot final {
-	EditViewDamageMask pendingMask = kEditViewDamageNone;
-	EditViewDamageGeneration generation{};
-	EditViewDamageGeneration committedGeneration{};
+	const EditViewDamageMask pendingMask = kEditViewDamageNone;
+	const EditViewDamageGeneration generation{};
+	const EditViewDamageGeneration committedGeneration{};
 
 	[[nodiscard]] bool HasPending() const noexcept { return pendingMask != 0; }
 	[[nodiscard]] bool Has(EEditViewDamage damage) const noexcept
 	{
 		return (pendingMask & static_cast<EditViewDamageMask>(damage)) != 0;
 	}
-	[[nodiscard]] bool operator==(const EditViewDamageSnapshot&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const EditViewDamageSnapshot&, const EditViewDamageSnapshot&) noexcept = default;
 };
 
 //! Immutable work identity carried from request to the post-GDI boundary.
 struct EditViewRenderTicket final {
-	workbench::rendering::FrameSurfaceAdapterTicket surface;
-	EditViewDamageGeneration generation{};
+	const workbench::rendering::FrameSurfaceAdapterTicket surface;
+	const EditViewDamageGeneration generation{};
 
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const EditViewRenderTicket&) const noexcept = default;
+	[[nodiscard]] bool MatchesPaint(const EditViewRenderTicket& other) const noexcept
+	{
+		return generation == other.generation && surface.SameSubmission(other.surface);
+	}
 };
 
 enum class EEditViewRenderPhase : std::uint8_t {
@@ -111,9 +115,9 @@ enum class EEditViewRenderStatus : std::uint8_t {
 };
 
 struct EditViewRenderResult final {
-	EEditViewRenderStatus status = EEditViewRenderStatus::Invalid;
-	EEditViewRenderPhase phase = EEditViewRenderPhase::Closed;
-	std::optional<EditViewRenderTicket> ticket;
+	const EEditViewRenderStatus status = EEditViewRenderStatus::Invalid;
+	const EEditViewRenderPhase phase = EEditViewRenderPhase::Closed;
+	const std::optional<EditViewRenderTicket> ticket{};
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -169,21 +173,31 @@ struct EditViewPaintCursor final {
 
 //! State returned by a paint's explicit work budget.
 struct EditViewPaintQuantumSnapshot final {
-	std::size_t limit{};
-	std::size_t consumed{};
-	std::size_t remaining{};
+	const std::size_t limit{};
+	const std::size_t consumed{};
+	const std::size_t remaining{};
 
 	[[nodiscard]] bool Exhausted() const noexcept { return remaining == 0; }
 };
 
 struct EditViewRenderSnapshot final {
-	workbench::rendering::FrameSurfaceAdapterSnapshot surface;
-	EditViewDamageSnapshot damage;
-	bool hasLastGoodBitmap = false;
-	std::uint64_t lastCommittedPaintBoundary = 0;
-	std::optional<EditViewPaintCursor> paintCursor;
-	std::size_t paintQuantumRemaining = 0;
-	std::size_t paintQuantumConsumed = 0;
+	const workbench::rendering::FrameSurfaceAdapterSnapshot surface;
+	const EditViewDamageSnapshot damage;
+	const bool hasLastGoodBitmap = false;
+	const std::uint64_t lastCommittedPaintBoundary = 0;
+	const std::optional<EditViewPaintCursor> paintCursor;
+	const std::size_t paintQuantumRemaining = 0;
+	const std::size_t paintQuantumConsumed = 0;
+};
+
+//! Epochs at registration. A zero lifetime requests the next local epoch.
+struct EditViewRegistration final {
+	const std::string_view hostId;
+	const bool visible = false;
+	const std::uint64_t lifetime = 0;
+	const std::uint64_t layout = 1;
+	const std::uint64_t device = 1;
+	const std::uint64_t content = 1;
 };
 
 //! HWND/GDI-free state for one retained CEditView presentation island.
@@ -209,12 +223,7 @@ public:
 	CEditViewRenderState(const CEditViewRenderState&) = delete;
 	CEditViewRenderState& operator=(const CEditViewRenderState&) = delete;
 
-	[[nodiscard]] EditViewRenderResult Open(
-		std::string_view hostId, bool visible,
-		std::uint64_t surfaceLifetimeEpoch = 0,
-		std::uint64_t layoutEpoch = 1,
-		std::uint64_t deviceEpoch = 1,
-		std::uint64_t contentGeneration = 1) noexcept;
+	[[nodiscard]] EditViewRenderResult Open(const EditViewRegistration& registration) noexcept;
 	[[nodiscard]] EditViewRenderResult Close() noexcept;
 	[[nodiscard]] EditViewRenderResult SetHost(std::string_view hostId) noexcept;
 	[[nodiscard]] EditViewRenderResult SetVisible(bool visible) noexcept;
@@ -241,9 +250,9 @@ public:
 	//! The overload taking a ticket is the explicit GDI boundary operation.  A
 	//! failed paint leaves the ticket pending and preserves last-good content.
 	[[nodiscard]] EditViewRenderResult CommitGdiFrame(
-		const EditViewRenderTicket& ticket, bool paintSucceeded = true) noexcept;
+		const EditViewRenderTicket& ticket, bool paintSucceeded) noexcept;
 	[[nodiscard]] std::optional<EditViewRenderSnapshot> CommitGdiFrame(
-		bool paintSucceeded = true) noexcept;
+		bool paintSucceeded) noexcept;
 
 	//! Starts one bounded paint turn for the supplied visible viewport.  If a
 	//! cursor from the previous turn belongs to another viewport it is dropped;
@@ -295,10 +304,6 @@ public:
 	}
 	[[nodiscard]] bool IsOpen() const noexcept { return m_surface.IsOpen(); }
 	[[nodiscard]] bool HasPendingFrame() const noexcept { return m_pending.has_value(); }
-	[[nodiscard]] EditViewDamageGeneration DamageGenerations() const noexcept
-	{
-		return m_damageGeneration;
-	}
 	[[nodiscard]] static constexpr std::size_t CapLineWork(
 		const std::size_t requested) noexcept
 	{

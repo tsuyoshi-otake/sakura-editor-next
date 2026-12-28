@@ -1,6 +1,7 @@
 /*! @file */
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -35,13 +36,30 @@ constexpr bool operator==( const TerminalColor& left, const TerminalColor& right
 	return left.kind == right.kind && left.value == right.value;
 }
 
-struct TerminalAttributes {
-	TerminalColor foreground;
+//! Only the model changes the active rendition. Each cell and history
+//! run captures a value independent of later changes to that rendition.
+class TerminalAttributes final {
+public:
+	constexpr TerminalAttributes() noexcept = default;
+	constexpr TerminalAttributes( TerminalColor foregroundColor, TerminalColor backgroundColor,
+		bool boldText, bool underlined, bool inverted ) noexcept
+		: foreground(foregroundColor), background(backgroundColor), bold(boldText),
+		  underline(underlined), inverse(inverted) {}
+
+	[[nodiscard]] constexpr TerminalColor Foreground() const noexcept { return foreground; }
+	[[nodiscard]] constexpr TerminalColor Background() const noexcept { return background; }
+	[[nodiscard]] constexpr bool Bold() const noexcept { return bold; }
+	[[nodiscard]] constexpr bool Underline() const noexcept { return underline; }
+	[[nodiscard]] constexpr bool Inverse() const noexcept { return inverse; }
+	friend constexpr bool operator==( const TerminalAttributes&, const TerminalAttributes& ) noexcept = default;
+
+private:
+	friend class TerminalModel;
+	TerminalColor foreground{};
 	TerminalColor background;
 	bool bold{};
 	bool underline{};
 	bool inverse{};
-	friend constexpr bool operator==( const TerminalAttributes&, const TerminalAttributes& ) noexcept = default;
 };
 
 // A grapheme is stored inline. Ordinary terminal output therefore performs no
@@ -57,32 +75,63 @@ struct TerminalCell {
 	std::wstring_view Text() const noexcept { return { text.data(), length }; }
 };
 
-struct TerminalAttributeRun {
+class TerminalAttributeRun final {
+public:
+	constexpr TerminalAttributeRun() noexcept = default;
+	constexpr TerminalAttributeRun( std::size_t first, std::size_t count, const TerminalAttributes& style ) noexcept
+		: start(first), length(count), attributes(style) {}
+	[[nodiscard]] constexpr std::size_t Start() const noexcept { return start; }
+	[[nodiscard]] constexpr std::size_t Length() const noexcept { return length; }
+	[[nodiscard]] constexpr std::size_t End() const noexcept { return start + length; }
+	[[nodiscard]] constexpr const TerminalAttributes& Attributes() const noexcept { return attributes; }
+
+private:
+	friend class TerminalModel;
 	std::size_t start{};
 	std::size_t length{};
 	TerminalAttributes attributes;
 };
 
-struct TerminalRow {
+struct TerminalReflowRegionMap;
+
+class TerminalRow final {
+public:
+	TerminalRow() = default;
 	// Mutable screen rows have dense cells and attributes. History stores
 	// only the written prefix and the runs covering the full logical width.
 	// Readers of either kind of row use Columns(), CellAt() and AttributesAt().
-	std::vector<TerminalCell> cells;
-	std::vector<TerminalAttributes> cellAttributes;
-	std::vector<TerminalAttributeRun> attributeRuns;
-	bool wrapped{};
+	[[nodiscard]] bool Wrapped() const noexcept { return wrapped; }
+	[[nodiscard]] const auto& StoredCells() const noexcept { return cells; }
+	[[nodiscard]] const auto& DenseAttributes() const noexcept { return cellAttributes; }
+	[[nodiscard]] const auto& AttributeRuns() const noexcept { return attributeRuns; }
 
 	std::size_t Columns() const noexcept {
 		if( !cellAttributes.empty() || attributeRuns.empty() ) return cells.size();
-		return attributeRuns.back().start + attributeRuns.back().length;
+		return attributeRuns.back().End();
 	}
 	const TerminalCell& CellAt( std::size_t column ) const noexcept {
 		static constexpr TerminalCell blank{};
 		return column < cells.size() ? cells[column] : blank;
 	}
 	const TerminalAttributes& AttributesAt( std::size_t column ) const noexcept;
+
+private:
+	friend class TerminalModel;
+	friend TerminalReflowRegionMap ReflowTerminalRows( std::deque<TerminalRow> rows,
+		std::size_t newColumns, const TerminalAttributes& padAttributes, bool openEnd,
+		std::optional<std::size_t> historyLimit );
+
+	TerminalRow( std::size_t columns, const TerminalAttributes& attributes )
+		: cells(columns), cellAttributes(columns, attributes), attributeRuns{ { 0, columns, attributes } } {}
+	void RebuildAttributeRuns();
+	void ClearDisplacedContinuation( std::size_t end ) noexcept;
 	// Destination is a new or recycled history slot, never a live screen row.
 	void AssignHistory( const TerminalRow& source );
+
+	std::vector<TerminalCell> cells;
+	std::vector<TerminalAttributes> cellAttributes;
+	std::vector<TerminalAttributeRun> attributeRuns;
+	bool wrapped{};
 };
 
 struct TerminalReflowLayout;
@@ -104,7 +153,7 @@ public:
 		std::size_t appended{};
 		std::size_t evicted{};
 		bool cleared{};
-		std::shared_ptr<const TerminalReflowLayout> reflow;
+		std::shared_ptr<const TerminalReflowLayout> reflow{};
 
 		[[nodiscard]] bool IsReflow() const noexcept { return reflow != nullptr; }
 		// A height-only shrink can discard screen rows without any history
@@ -120,10 +169,9 @@ public:
 	//! Screen-only clipping does not change scrollback or capture ordinals.
 	[[nodiscard]] bool Changed() const noexcept
 	{
-		for( const auto& step : m_steps ) {
-			if( step.appended || step.evicted || step.cleared || step.IsReflow() ) return true;
-		}
-		return false;
+		return std::ranges::any_of(m_steps, [](const Step& step) {
+			return step.appended || step.evicted || step.cleared || step.IsReflow();
+		});
 	}
 	//! Aggregates across every counts step (a reflow step's renumbering
 	//! lives in its layout, not in these totals).
@@ -310,7 +358,6 @@ private:
 	void NormalizeScrollbackOrder();
 	void ClearCellRange( TerminalRow& row, std::size_t begin, std::size_t end );
 	void SetCellAttributes( TerminalRow& row, std::size_t column, std::size_t length, const TerminalAttributes& attributes );
-	void RebuildAttributeRuns( TerminalRow& row );
 	void RepairWideCells( TerminalRow& row );
 	void MarkDirty( std::size_t row ) noexcept;
 	void MarkDirtyRange( std::size_t top, std::size_t bottom ) noexcept;
@@ -323,7 +370,7 @@ private:
 	void LineFeed( bool keepsAutowrapLeader = false );
 	void ReverseLineFeed();
 	void CarriageReturn() noexcept { m_cursorColumn = 0; }
-	void AppendCodepoint( TerminalCell& cell, char32_t codepoint ) noexcept;
+	static void AppendCodepoint( TerminalCell& cell, char32_t codepoint ) noexcept;
 	static int CodepointWidth( char32_t codepoint ) noexcept;
 	static bool IsCombining( char32_t codepoint ) noexcept;
 

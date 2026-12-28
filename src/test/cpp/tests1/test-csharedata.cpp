@@ -5,19 +5,41 @@
 	SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include <stdexcept>
+#include <type_traits>
 #include "env/ShareDataTestSuite.hpp"
+#include "recent/CRecentEditNode.h"
+#include <climits>
+#include "_main/CCommandLine.h"
+#include "cxx/ResourceHolder.hpp"
 
 #include "config/system_constants.h"
 #include "dlg/CDialog.h"	//仮置き、本来は不要。
 #include "env/CDataProfile.h" // StringBufferW
 #include "env/CShareData_IO.h"
+#include "env/CMarkMgr.h"
+#include "env/CFileNameManager.h"
+#include "env/CAppNodeManager.h"
+#include "env/EditNodeFixture.h"
+#include "env/CSearchKeywordManager.h"
+#include "plugin/CPlugin.h"
+#include "prop/CPropCommon.h"
+#include "typeprop/CPropTypes.h"
+#include "typeprop/CImpExpManager.h"
+#include "CSelectLang.h"
 #include "env/DLLSHAREDATA.h"
+#include "env/SharedDataWin32Adapter.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include "mem/CNativeW.h"
+#include "basis/CEol.h"
+#include <bit>
 #include "uiparts/CMenuDrawer.h"
 #include "util/window.h"
 #include "util/file.h"
 #include "version.h"
 #include "sakura_rc.h"
 #include "theme/CThemeService.h"
+#include "view/colors/EColorIndexType.h"
 
 using namespace std::string_literals;
 using namespace std::string_view_literals;
@@ -25,19 +47,26 @@ using namespace std::string_view_literals;
 using SFuncCodeArray = std::array<EFunctionCode, 8>;
 
 struct KEYDATAINIT {
-	short				m_nKeyCode;			//!< Key Code (0 for non-keybord button)
-	union {
-		const WCHAR*	m_pszKeyName;		//!< Key Name (for display)
-		UINT			m_nKeyNameId;		//!< String Resource Id ( 0x0000 - 0xFFFF )
-	};
-	SFuncCodeArray		m_nFuncCodeArr;		//!< Key Function Number
+	// Deduce the row width so missing modifier entries cannot silently become zero.
+	template <size_t Count>
+	constexpr KEYDATAINIT(short keyCode, const WCHAR* keyName, const EFunctionCode (&functions)[Count]) noexcept
+		: m_nKeyCode(keyCode)
+		, m_pszKeyName(keyName)
+		, m_nFuncCodeArr(std::to_array(functions))
+	{
+	}
+
+	const short m_nKeyCode;
+	// The same Win32 representation carries a literal label or an integer resource.
+	const WCHAR* const m_pszKeyName;
+	const SFuncCodeArray m_nFuncCodeArr;
 };
 
 bool operator==( const SEncodingConfig& lhs, const SEncodingConfig& rhs ) {
-	return lhs.m_bPriorCesu8 == rhs.m_bPriorCesu8 &&
-		lhs.m_eDefaultCodetype == rhs.m_eDefaultCodetype &&
-		lhs.m_eDefaultEoltype == rhs.m_eDefaultEoltype &&
-		lhs.m_bDefaultBom == rhs.m_bDefaultBom;
+	return lhs.PrefersCesu8() == rhs.PrefersCesu8() &&
+		lhs.DefaultCode() == rhs.DefaultCode() &&
+		lhs.DefaultEol() == rhs.DefaultEol() &&
+		lhs.DefaultBom() == rhs.DefaultBom();
 }
 
 bool operator==(const LOGFONT& lhs, const LOGFONT& rhs) {
@@ -93,138 +122,138 @@ MATCHER_P(EqSTypeConfig, expected, "Checks if STypeConfig is equal to the expect
     const STypeConfig& actual = arg;
 
     // プロパティごとに等価評価を行う
-	EXPECT_THAT(actual.m_nIdx, expected.m_nIdx);
-	EXPECT_THAT(actual.m_id, expected.m_id);
-	EXPECT_THAT(actual.m_szTypeName, StrEq(expected.m_szTypeName));
-	EXPECT_THAT(actual.m_szTypeExts, StrEq(expected.m_szTypeExts));
-	EXPECT_THAT(actual.m_nTextWrapMethod, expected.m_nTextWrapMethod);
-	EXPECT_THAT(actual.m_nMaxLineKetas, expected.m_nMaxLineKetas);
-	EXPECT_THAT(actual.m_nColumnSpace, expected.m_nColumnSpace);
-	EXPECT_THAT(actual.m_nLineSpace, expected.m_nLineSpace);
-	EXPECT_THAT(actual.m_nTabSpace, expected.m_nTabSpace);
-	EXPECT_THAT(actual.m_bTabArrow, expected.m_bTabArrow);
-	EXPECT_THAT(actual.m_szTabViewString, StrEq(expected.m_szTabViewString));
-	EXPECT_THAT(actual.m_bInsSpace, expected.m_bInsSpace);
-	EXPECT_THAT(actual.m_nTsvMode, expected.m_nTsvMode);
-	for (size_t i = 0; i < std::size(actual.m_nKeyWordSetIdx); ++i) {
-		EXPECT_THAT(actual.m_nKeyWordSetIdx[i], expected.m_nKeyWordSetIdx[i]) << L"Unexpected value at index " << i;
+	EXPECT_THAT(actual.Index(), expected.Index());
+	EXPECT_THAT(actual.Id(), expected.Id());
+	EXPECT_THAT(actual.Name(), StrEq(expected.Name()));
+	EXPECT_THAT(actual.Extensions(), StrEq(expected.Extensions()));
+	EXPECT_THAT(actual.Layout().WrapMethod(), expected.Layout().WrapMethod());
+	EXPECT_THAT(actual.Layout().WrapWidth(), expected.Layout().WrapWidth());
+	EXPECT_THAT(actual.Layout().ColumnSpace(), expected.Layout().ColumnSpace());
+	EXPECT_THAT(actual.Layout().LineSpace(), expected.Layout().LineSpace());
+	EXPECT_THAT(actual.Layout().TabWidth(), expected.Layout().TabWidth());
+	EXPECT_THAT(actual.Layout().TabArrow(), expected.Layout().TabArrow());
+	EXPECT_THAT(actual.Layout().TabLabel(), StrEq(expected.Layout().TabLabel()));
+	EXPECT_THAT(actual.Indentation().InsertsSpaces(), expected.Indentation().InsertsSpaces());
+	EXPECT_THAT(actual.Layout().TsvMode(), expected.Layout().TsvMode());
+	for (size_t i = 0; i < std::size(actual.Syntax().KeywordSets()); ++i) {
+		EXPECT_THAT(actual.Syntax().KeywordSets()[i], expected.Syntax().KeywordSets()[i]) << L"Unexpected value at index " << i;
 	}
-	for (size_t i = 0; i < COMMENT_DELIMITER_NUM; ++i) {
-		EXPECT_THAT(actual.m_cLineComment.getLineComment(i),    StrEq(expected.m_cLineComment.getLineComment(i)));
-		EXPECT_THAT(actual.m_cLineComment.getLineCommentPos(i), expected.m_cLineComment.getLineCommentPos(i));
+	for (int i = 0; i < COMMENT_DELIMITER_NUM; ++i) {
+		EXPECT_THAT(actual.Syntax().LineComment().getLineComment(i),    StrEq(expected.Syntax().LineComment().getLineComment(i)));
+		EXPECT_THAT(actual.Syntax().LineComment().getLineCommentPos(i), expected.Syntax().LineComment().getLineCommentPos(i));
 	}
-	for (size_t i = 0; i < std::size(actual.m_cBlockComments ); ++i) {
-		EXPECT_THAT(actual.m_cBlockComments[i].getBlockCommentFrom(), StrEq(expected.m_cBlockComments[i].getBlockCommentFrom())) << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_cBlockComments[i].getBlockFromLen(),     expected.m_cBlockComments[i].getBlockFromLen())            << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_cBlockComments[i].getBlockCommentTo(),   StrEq(expected.m_cBlockComments[i].getBlockCommentTo()))   << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_cBlockComments[i].getBlockToLen(),       expected.m_cBlockComments[i].getBlockToLen())              << L"Unexpected value at index " << i;
+	for (size_t i = 0; i < std::size(actual.Syntax().BlockComments() ); ++i) {
+		EXPECT_THAT(actual.Syntax().BlockComments()[i].getBlockCommentFrom(), StrEq(expected.Syntax().BlockComments()[i].getBlockCommentFrom())) << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().BlockComments()[i].getBlockFromLen(),     expected.Syntax().BlockComments()[i].getBlockFromLen())            << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().BlockComments()[i].getBlockCommentTo(),   StrEq(expected.Syntax().BlockComments()[i].getBlockCommentTo()))   << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().BlockComments()[i].getBlockToLen(),       expected.Syntax().BlockComments()[i].getBlockToLen())              << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(actual.m_nStringType, expected.m_nStringType);
-	EXPECT_THAT(actual.m_bStringLineOnly, expected.m_bStringLineOnly);
-	EXPECT_THAT(actual.m_bStringEndLine, expected.m_bStringEndLine);
-	EXPECT_THAT(actual.m_nHeredocType, expected.m_nHeredocType);
-	EXPECT_THAT(actual.m_szIndentChars, StrEq(expected.m_szIndentChars));
-	EXPECT_THAT(actual.m_nColorInfoArrNum, expected.m_nColorInfoArrNum);
-	for (size_t i = 0; i < std::size(actual.m_ColorInfoArr); ++i) {
-		EXPECT_THAT(actual.m_ColorInfoArr[i].m_bDisp,                  expected.m_ColorInfoArr[i].m_bDisp)                  << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_ColorInfoArr[i].m_sFontAttr.m_bBoldFont,  expected.m_ColorInfoArr[i].m_sFontAttr.m_bBoldFont)  << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_ColorInfoArr[i].m_sFontAttr.m_bUnderLine, expected.m_ColorInfoArr[i].m_sFontAttr.m_bUnderLine) << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_ColorInfoArr[i].m_sColorAttr.m_cTEXT,     expected.m_ColorInfoArr[i].m_sColorAttr.m_cTEXT)     << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_ColorInfoArr[i].m_sColorAttr.m_cBACK,     expected.m_ColorInfoArr[i].m_sColorAttr.m_cBACK)     << L"Unexpected value at index " << i;
+	EXPECT_THAT(actual.Syntax().StringType(), expected.Syntax().StringType());
+	EXPECT_THAT(actual.Syntax().SingleLineStrings(), expected.Syntax().SingleLineStrings());
+	EXPECT_THAT(actual.Syntax().ColorToLineEnd(), expected.Syntax().ColorToLineEnd());
+	EXPECT_THAT(actual.Syntax().HeredocType(), expected.Syntax().HeredocType());
+	EXPECT_THAT(actual.Indentation().Characters(), StrEq(expected.Indentation().Characters()));
+	EXPECT_THAT(actual.Syntax().ColorCount(), expected.Syntax().ColorCount());
+	for (size_t i = 0; i < std::size(actual.Syntax().Colors()); ++i) {
+		EXPECT_THAT(actual.Syntax().Colors()[i].Visible(),                  expected.Syntax().Colors()[i].Visible())                  << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().Colors()[i].Font().Bold(),  expected.Syntax().Colors()[i].Font().Bold())  << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().Colors()[i].Font().Underline(), expected.Syntax().Colors()[i].Font().Underline()) << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().Colors()[i].Colors().Text(),     expected.Syntax().Colors()[i].Colors().Text())     << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Syntax().Colors()[i].Colors().Background(),     expected.Syntax().Colors()[i].Colors().Background())     << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(actual.m_szBackImgPath, StrEq(expected.m_szBackImgPath.c_str()));
- 	EXPECT_THAT(actual.m_backImgPos, expected.m_backImgPos);
-	EXPECT_THAT(actual.m_backImgRepeatX, expected.m_backImgRepeatX);
-	EXPECT_THAT(actual.m_backImgRepeatY, expected.m_backImgRepeatY);
-	EXPECT_THAT(actual.m_backImgScrollX, expected.m_backImgScrollX);
-	EXPECT_THAT(actual.m_backImgScrollY, expected.m_backImgScrollY);
-	EXPECT_THAT(actual.m_backImgPosOffset.x, expected.m_backImgPosOffset.x);
-	EXPECT_THAT(actual.m_backImgPosOffset.y, expected.m_backImgPosOffset.y);
-	EXPECT_THAT(actual.m_backImgOpacity, expected.m_backImgOpacity);
-	EXPECT_THAT(actual.m_bLineNumIsCRLF, expected.m_bLineNumIsCRLF);
-	EXPECT_THAT(actual.m_nLineTermType, expected.m_nLineTermType);
-	EXPECT_THAT(actual.m_cLineTermChar, expected.m_cLineTermChar);
-	for (size_t i = 0; i < std::size(actual.m_nVertLineIdx); ++i) {
-		EXPECT_THAT(actual.m_nVertLineIdx[i], expected.m_nVertLineIdx[i]) << L"Unexpected value at index " << i;
+	EXPECT_THAT(actual.Background().Path(), StrEq(expected.Background().Path().c_str()));
+	EXPECT_THAT(actual.Background().Placement(), expected.Background().Placement());
+	EXPECT_THAT(actual.Background().RepeatX(), expected.Background().RepeatX());
+	EXPECT_THAT(actual.Background().RepeatY(), expected.Background().RepeatY());
+	EXPECT_THAT(actual.Background().ScrollX(), expected.Background().ScrollX());
+	EXPECT_THAT(actual.Background().ScrollY(), expected.Background().ScrollY());
+	EXPECT_THAT(actual.Background().Offset().x, expected.Background().Offset().x);
+	EXPECT_THAT(actual.Background().Offset().y, expected.Background().Offset().y);
+	EXPECT_THAT(actual.Background().Opacity(), expected.Background().Opacity());
+	EXPECT_THAT(actual.Layout().UsesLogicalLineNumbers(), expected.Layout().UsesLogicalLineNumbers());
+	EXPECT_THAT(actual.Layout().LineSeparatorStyle(), expected.Layout().LineSeparatorStyle());
+	EXPECT_THAT(actual.Layout().LineSeparator(), expected.Layout().LineSeparator());
+	for (size_t i = 0; i < std::size(actual.Layout().VerticalGuides()); ++i) {
+		EXPECT_THAT(actual.Layout().VerticalGuides()[i], expected.Layout().VerticalGuides()[i]) << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(actual.m_nNoteLineOffset, expected.m_nNoteLineOffset);
-	EXPECT_THAT(actual.m_bWordWrap, expected.m_bWordWrap);
-	EXPECT_THAT(actual.m_bKinsokuHead, expected.m_bKinsokuHead);
-	EXPECT_THAT(actual.m_bKinsokuTail, expected.m_bKinsokuTail);
-	EXPECT_THAT(actual.m_bKinsokuRet, expected.m_bKinsokuRet);
-	EXPECT_THAT(actual.m_bKinsokuKuto, expected.m_bKinsokuKuto);
-	EXPECT_THAT(actual.m_bKinsokuHide, expected.m_bKinsokuHide);
-	EXPECT_THAT(actual.m_szKinsokuHead, StrEq(expected.m_szKinsokuHead));
-	EXPECT_THAT(actual.m_szKinsokuTail, StrEq(expected.m_szKinsokuTail));
-	EXPECT_THAT(actual.m_szKinsokuKuto, StrEq(expected.m_szKinsokuKuto));
-	EXPECT_THAT(actual.m_nCurrentPrintSetting, expected.m_nCurrentPrintSetting);
-	EXPECT_THAT(actual.m_bOutlineDockDisp, expected.m_bOutlineDockDisp);
-	EXPECT_THAT(actual.m_eOutlineDockSide, expected.m_eOutlineDockSide);
-	EXPECT_THAT(actual.m_cxOutlineDockLeft, expected.m_cxOutlineDockLeft);
-	EXPECT_THAT(actual.m_cyOutlineDockTop, expected.m_cyOutlineDockTop);
-	EXPECT_THAT(actual.m_cxOutlineDockRight, expected.m_cxOutlineDockRight);
-	EXPECT_THAT(actual.m_cyOutlineDockBottom, expected.m_cyOutlineDockBottom);
-	EXPECT_THAT(actual.m_nDockOutline, expected.m_nDockOutline);
-	EXPECT_THAT(actual.m_eDefaultOutline, expected.m_eDefaultOutline);
-	EXPECT_THAT(actual.m_szOutlineRuleFilename, StrEq(expected.m_szOutlineRuleFilename.c_str()));
-	EXPECT_THAT(actual.m_nOutlineSortCol, expected.m_nOutlineSortCol);
-	EXPECT_THAT(actual.m_bOutlineSortDesc, expected.m_bOutlineSortDesc);
-	EXPECT_THAT(actual.m_nOutlineSortType, expected.m_nOutlineSortType);
-	EXPECT_THAT(actual.m_sFileTree.m_bProject,     expected.m_sFileTree.m_bProject);
-	EXPECT_THAT(actual.m_sFileTree.m_szProjectIni, StrEq(expected.m_sFileTree.m_szProjectIni.c_str()));
-	EXPECT_THAT(actual.m_sFileTree.m_nItemCount,   expected.m_sFileTree.m_nItemCount);
-	for (size_t i = 0; i < std::size(actual.m_sFileTree.m_aItems); ++i) {
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_eFileTreeItemType, expected.m_sFileTree.m_aItems[i].m_eFileTreeItemType)           << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_szTargetPath,      StrEq(expected.m_sFileTree.m_aItems[i].m_szTargetPath.c_str())) << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_szLabelName,       StrEq(expected.m_sFileTree.m_aItems[i].m_szLabelName.c_str()))  << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_nDepth,            expected.m_sFileTree.m_aItems[i].m_nDepth)                      << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_szTargetFile,      StrEq(expected.m_sFileTree.m_aItems[i].m_szTargetFile.c_str())) << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_bIgnoreHidden,     expected.m_sFileTree.m_aItems[i].m_bIgnoreHidden)               << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_bIgnoreReadOnly,   expected.m_sFileTree.m_aItems[i].m_bIgnoreReadOnly)             << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_sFileTree.m_aItems[i].m_bIgnoreSystem,     expected.m_sFileTree.m_aItems[i].m_bIgnoreSystem)               << L"Unexpected value at index " << i;
+	EXPECT_THAT(actual.Layout().NoteLineOffset(), expected.Layout().NoteLineOffset());
+	EXPECT_THAT(actual.Wrapping().WordWrap(), expected.Wrapping().WordWrap());
+	EXPECT_THAT(actual.Wrapping().AvoidLineStart(), expected.Wrapping().AvoidLineStart());
+	EXPECT_THAT(actual.Wrapping().AvoidLineEnd(), expected.Wrapping().AvoidLineEnd());
+	EXPECT_THAT(actual.Wrapping().HangNewline(), expected.Wrapping().HangNewline());
+	EXPECT_THAT(actual.Wrapping().HangPunctuation(), expected.Wrapping().HangPunctuation());
+	EXPECT_THAT(actual.Wrapping().HideHangingText(), expected.Wrapping().HideHangingText());
+	EXPECT_THAT(actual.Wrapping().LineStartExclusions(), StrEq(expected.Wrapping().LineStartExclusions()));
+	EXPECT_THAT(actual.Wrapping().LineEndExclusions(), StrEq(expected.Wrapping().LineEndExclusions()));
+	EXPECT_THAT(actual.Wrapping().HangingPunctuation(), StrEq(expected.Wrapping().HangingPunctuation()));
+	EXPECT_THAT(actual.PrintSetting(), expected.PrintSetting());
+	EXPECT_THAT(actual.Outline().Visible(), expected.Outline().Visible());
+	EXPECT_THAT(actual.Outline().DockSide(), expected.Outline().DockSide());
+	EXPECT_THAT(actual.Outline().LeftWidth(), expected.Outline().LeftWidth());
+	EXPECT_THAT(actual.Outline().TopHeight(), expected.Outline().TopHeight());
+	EXPECT_THAT(actual.Outline().RightWidth(), expected.Outline().RightWidth());
+	EXPECT_THAT(actual.Outline().BottomHeight(), expected.Outline().BottomHeight());
+	EXPECT_THAT(actual.Outline().DockedMode(), expected.Outline().DockedMode());
+	EXPECT_THAT(actual.Outline().DefaultParser(), expected.Outline().DefaultParser());
+	EXPECT_THAT(actual.Outline().RuleFile(), StrEq(expected.Outline().RuleFile().c_str()));
+	EXPECT_THAT(actual.Outline().SortColumn(), expected.Outline().SortColumn());
+	EXPECT_THAT(actual.Outline().SortDescending(), expected.Outline().SortDescending());
+	EXPECT_THAT(actual.Outline().SortType(), expected.Outline().SortType());
+	EXPECT_THAT(actual.Outline().FileTree().UsesProject(),     expected.Outline().FileTree().UsesProject());
+	EXPECT_THAT(actual.Outline().FileTree().ProjectIni(), StrEq(expected.Outline().FileTree().ProjectIni().c_str()));
+	EXPECT_THAT(actual.Outline().FileTree().Items().size(),   expected.Outline().FileTree().Items().size());
+	for (size_t i = 0; i < std::size(actual.Outline().FileTree().Slots()); ++i) {
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].Type(), expected.Outline().FileTree().Slots()[i].Type())           << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].Target(),      StrEq(expected.Outline().FileTree().Slots()[i].Target().c_str())) << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].Label(),       StrEq(expected.Outline().FileTree().Slots()[i].Label().c_str()))  << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].Depth(),            expected.Outline().FileTree().Slots()[i].Depth())                      << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].Pattern(),      StrEq(expected.Outline().FileTree().Slots()[i].Pattern().c_str())) << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].IgnoreHidden(),     expected.Outline().FileTree().Slots()[i].IgnoreHidden())               << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].IgnoreReadOnly(),   expected.Outline().FileTree().Slots()[i].IgnoreReadOnly())             << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Outline().FileTree().Slots()[i].IgnoreSystem(),     expected.Outline().FileTree().Slots()[i].IgnoreSystem())               << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(actual.m_eSmartIndent, expected.m_eSmartIndent);
-	EXPECT_THAT(actual.m_bIndentCppStringIgnore, expected.m_bIndentCppStringIgnore);
-	EXPECT_THAT(actual.m_bIndentCppCommentIgnore, expected.m_bIndentCppCommentIgnore);
-	EXPECT_THAT(actual.m_bIndentCppUndoSep, expected.m_bIndentCppUndoSep);
-	EXPECT_THAT(actual.m_bDetectIndentationStyleOnFileLoad, expected.m_bDetectIndentationStyleOnFileLoad);
-	EXPECT_THAT(actual.m_nImeState, expected.m_nImeState);
-	EXPECT_THAT(actual.m_szHokanFile, StrEq(expected.m_szHokanFile.c_str()));
-	EXPECT_THAT(actual.m_nHokanType, expected.m_nHokanType);
-	EXPECT_THAT(actual.m_bUseHokanByFile, expected.m_bUseHokanByFile);
-	EXPECT_THAT(actual.m_bUseHokanByKeyword, expected.m_bUseHokanByKeyword);
-	EXPECT_THAT(actual.m_bHokanLoHiCase, expected.m_bHokanLoHiCase);
-	EXPECT_THAT(actual.m_szExtHelp, StrEq(expected.m_szExtHelp.c_str()));
-	EXPECT_THAT(actual.m_szExtHtmlHelp, StrEq(expected.m_szExtHtmlHelp.c_str()));
-	EXPECT_THAT(actual.m_bHtmlHelpIsSingle, expected.m_bHtmlHelpIsSingle);
-	EXPECT_THAT(actual.m_bChkEnterAtEnd, expected.m_bChkEnterAtEnd);
-	EXPECT_THAT(actual.m_encoding, expected.m_encoding);
-	EXPECT_THAT(actual.m_bUseRegexKeyword, expected.m_bUseRegexKeyword);
-	EXPECT_THAT(actual.m_nRegexKeyMagicNumber, expected.m_nRegexKeyMagicNumber);
-	for (size_t i = 0; i < std::size(actual.m_RegexKeywordArr); ++i) {
-		EXPECT_THAT(actual.m_RegexKeywordArr[i].m_nColorIndex, expected.m_RegexKeywordArr[i].m_nColorIndex) << L"Unexpected value at index " << i;
+	EXPECT_THAT(actual.Indentation().SmartMode(), expected.Indentation().SmartMode());
+	EXPECT_THAT(actual.Indentation().IgnoreCppStrings(), expected.Indentation().IgnoreCppStrings());
+	EXPECT_THAT(actual.Indentation().IgnoreCppComments(), expected.Indentation().IgnoreCppComments());
+	EXPECT_THAT(actual.Indentation().SeparateCppUndo(), expected.Indentation().SeparateCppUndo());
+	EXPECT_THAT(actual.Indentation().DetectOnLoad(), expected.Indentation().DetectOnLoad());
+	EXPECT_THAT(actual.ImeState(), expected.ImeState());
+	EXPECT_THAT(actual.Completion().Dictionary(), StrEq(expected.Completion().Dictionary().c_str()));
+	EXPECT_THAT(actual.Completion().Method(), expected.Completion().Method());
+	EXPECT_THAT(actual.Completion().UsesDocument(), expected.Completion().UsesDocument());
+	EXPECT_THAT(actual.Completion().UsesKeywords(), expected.Completion().UsesKeywords());
+	EXPECT_THAT(actual.Completion().IgnoreCase(), expected.Completion().IgnoreCase());
+	EXPECT_THAT(actual.Help().ExternalFile(), StrEq(expected.Help().ExternalFile().c_str()));
+	EXPECT_THAT(actual.Help().HtmlFile(), StrEq(expected.Help().HtmlFile().c_str()));
+	EXPECT_THAT(actual.Help().SingleHtmlViewer(), expected.Help().SingleHtmlViewer());
+	EXPECT_THAT(actual.ChecksLineEndingsOnSave(), expected.ChecksLineEndingsOnSave());
+	EXPECT_THAT(actual.Encoding(), expected.Encoding());
+	EXPECT_THAT(actual.Syntax().UsesRegexKeywords(), expected.Syntax().UsesRegexKeywords());
+	EXPECT_THAT(actual.Syntax().RegexRevision(), expected.Syntax().RegexRevision());
+	for (size_t i = 0; i < std::size(actual.Syntax().RegexStyles()); ++i) {
+		EXPECT_THAT(actual.Syntax().RegexStyles()[i].ColorIndex(), expected.Syntax().RegexStyles()[i].ColorIndex()) << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(actual.m_RegexKeywordList, StrEq(expected.m_RegexKeywordList));
-	EXPECT_THAT(actual.m_bUseKeyWordHelp, expected.m_bUseKeyWordHelp);
-	EXPECT_THAT(actual.m_nKeyHelpNum, expected.m_nKeyHelpNum);
-	for (size_t i = 0; i < std::size(actual.m_KeyHelpArr); ++i) {
-		EXPECT_THAT(actual.m_KeyHelpArr[i].m_bUse,    expected.m_KeyHelpArr[i].m_bUse)                  << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_KeyHelpArr[i].m_szAbout, StrEq(expected.m_KeyHelpArr[i].m_szAbout))        << L"Unexpected value at index " << i;
-		EXPECT_THAT(actual.m_KeyHelpArr[i].m_szPath,  StrEq(expected.m_KeyHelpArr[i].m_szPath.c_str())) << L"Unexpected value at index " << i;
+	EXPECT_THAT(actual.Syntax().RegexPatterns(), StrEq(expected.Syntax().RegexPatterns()));
+	EXPECT_THAT(actual.Help().UsesKeywordHelp(), expected.Help().UsesKeywordHelp());
+	EXPECT_THAT(actual.Help().DictionaryCount(), expected.Help().DictionaryCount());
+	for (size_t i = 0; i < std::size(actual.Help().Dictionaries()); ++i) {
+		EXPECT_THAT(actual.Help().Dictionaries()[i].Enabled(),    expected.Help().Dictionaries()[i].Enabled())                  << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Help().Dictionaries()[i].Description(), StrEq(expected.Help().Dictionaries()[i].Description()))        << L"Unexpected value at index " << i;
+		EXPECT_THAT(actual.Help().Dictionaries()[i].Path(),  StrEq(expected.Help().Dictionaries()[i].Path().c_str())) << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(actual.m_bUseKeyHelpAllSearch, expected.m_bUseKeyHelpAllSearch);
-	EXPECT_THAT(actual.m_bUseKeyHelpKeyDisp, expected.m_bUseKeyHelpKeyDisp);
-	EXPECT_THAT(actual.m_bUseKeyHelpPrefix, expected.m_bUseKeyHelpPrefix);
-	EXPECT_THAT(actual.m_eKeyHelpRMenuShowType, expected.m_eKeyHelpRMenuShowType);
-	EXPECT_THAT(actual.m_bAutoIndent, expected.m_bAutoIndent);
-	EXPECT_THAT(actual.m_bAutoIndent_ZENSPACE, expected.m_bAutoIndent_ZENSPACE);
-	EXPECT_THAT(actual.m_bRTrimPrevLine, expected.m_bRTrimPrevLine);
-	EXPECT_THAT(actual.m_nIndentLayout, expected.m_nIndentLayout);
-	EXPECT_THAT(actual.m_bUseDocumentIcon, expected.m_bUseDocumentIcon);
-	EXPECT_THAT(actual.m_bUseTypeFont, expected.m_bUseTypeFont);
-	EXPECT_THAT(actual.m_lf, expected.m_lf);
-	EXPECT_THAT(actual.m_nPointSize, expected.m_nPointSize);
-	EXPECT_THAT(actual.m_nLineNumWidth, expected.m_nLineNumWidth);
+	EXPECT_THAT(actual.Help().SearchAll(), expected.Help().SearchAll());
+	EXPECT_THAT(actual.Help().ShowsKeyword(), expected.Help().ShowsKeyword());
+	EXPECT_THAT(actual.Help().PrefixMatch(), expected.Help().PrefixMatch());
+	EXPECT_THAT(actual.Help().MenuPlacement(), expected.Help().MenuPlacement());
+	EXPECT_THAT(actual.Indentation().Automatic(), expected.Indentation().Automatic());
+	EXPECT_THAT(actual.Indentation().IncludesFullWidthSpace(), expected.Indentation().IncludesFullWidthSpace());
+	EXPECT_THAT(actual.Indentation().TrimPreviousLine(), expected.Indentation().TrimPreviousLine());
+	EXPECT_THAT(actual.Indentation().ContinuationIndent(), expected.Indentation().ContinuationIndent());
+	EXPECT_THAT(actual.UsesDocumentIcon(), expected.UsesDocumentIcon());
+	EXPECT_THAT(actual.Layout().UsesTypeFont(), expected.Layout().UsesTypeFont());
+	EXPECT_THAT(actual.Layout().LogFont(), expected.Layout().LogFont());
+	EXPECT_THAT(actual.Layout().PointSize(), expected.Layout().PointSize());
+	EXPECT_THAT(actual.Layout().LineNumberWidth(), expected.Layout().LineNumberWidth());
 
     // 常に true を返す
     return true;
@@ -300,12 +329,9 @@ const std::set<int> specialFuncCodes = {
  * @brief メニュー項目構造体
  */
 struct SMenuItem {
-	static inline std::map<std::wstring, EFunctionCode, std::less<>> topMenuItems{};
-	static inline std::map<std::wstring, EFunctionCode, std::less<>> popupMenuItems{};
-
-	EFunctionCode	m_eFuncCode;			//!< 機能コード
-	int				m_nLevel = 1;			//!< メニュー階層。トップ、メニューバー項目なら0。
-	char			m_chAccessKey = '\0';	//!< メニュー項目のアクセスキー。\0は「なし」。
+	const EFunctionCode m_eFuncCode;   //!< 機能コード
+	const int m_nLevel = 1;            //!< メニュー階層。トップ、メニューバー項目なら0。
+	const char m_chAccessKey = '\0';   //!< メニュー項目のアクセスキー。\0は「なし」。
 
 	/*!
 	 * @brief メインメニュー用コンストラクター
@@ -554,9 +580,9 @@ MATCHER(IsInitializedCommonSettingFormat, "Checks if CommonSetting_Format is pro
 MATCHER(IsInitializedCommonSettingSearch, "Checks if CommonSetting_Search is properly initialized") {
 	const CommonSetting_Search& sSearch = arg;
 
-	EXPECT_THAT(sSearch.m_sSearchOption.bRegularExp, IsFalse());
-	EXPECT_THAT(sSearch.m_sSearchOption.bLoHiCase, IsFalse());
-	EXPECT_THAT(sSearch.m_sSearchOption.bWordOnly, IsFalse());
+	EXPECT_THAT(sSearch.m_sSearchOption.UsesRegex(), IsFalse());
+	EXPECT_THAT(sSearch.m_sSearchOption.MatchCase(), IsFalse());
+	EXPECT_THAT(sSearch.m_sSearchOption.WholeWords(), IsFalse());
 
 	EXPECT_THAT(sSearch.m_bConsecutiveAll, 0);
 	EXPECT_THAT(sSearch.m_bSelectedArea, IsFalse());
@@ -596,7 +622,7 @@ MATCHER(IsInitializedCommonSettingKeyBind, "Checks if CommonSetting_KeyBind is p
 
 #pragma push_macro("KEY_NAME")
 
-#define KEY_NAME(name)	(LPCWSTR)STR_KEY_BIND_##name
+#define KEY_NAME(name)	MAKEINTRESOURCEW(STR_KEY_BIND_##name)
 
 	constexpr auto _SQL_RUN	= F_PLSQL_COMPILE_ON_SQLPLUS;
 	constexpr auto _COPYWITHLINENUM = F_COPYLINESWITHLINENUMBER;
@@ -730,12 +756,12 @@ MATCHER(IsInitializedCommonSettingKeyBind, "Checks if CommonSetting_KeyBind is p
 	for (size_t i = 0; i < std::size(KeyDataInit); ++i) {
 		const auto& keydata = sKeyBind.m_pKeyNameArr[i];
 		const auto& initData = KeyDataInit[i];
-		EXPECT_THAT(keydata.m_nKeyCode, initData.m_nKeyCode);
-		if (!IS_INTRESOURCE(initData.m_nKeyNameId)) {
-			EXPECT_THAT(keydata.m_szKeyName, StrEq(initData.m_pszKeyName));
+		EXPECT_THAT(keydata.KeyCode(), initData.m_nKeyCode);
+		if (!IS_INTRESOURCE(initData.m_pszKeyName)) {
+			EXPECT_THAT(keydata.Name(), StrEq(initData.m_pszKeyName));
 		}
 		for (size_t j = 0; j < std::size(initData.m_nFuncCodeArr); ++j) {
-			EXPECT_THAT(keydata.m_nFuncCodeArr[j], initData.m_nFuncCodeArr[j]);
+			EXPECT_THAT(keydata.Function(j), initData.m_nFuncCodeArr[j]);
 		}
 	}
 
@@ -939,6 +965,7 @@ MATCHER(IsInitializedCommonSettingSpecialKeyword, "Checks if CommonSetting_Speci
 	CheckKeyword(L"Python",			true);
 
 #undef CheckKeyword
+	EXPECT_EQ(static_cast<int>(nIdx), cKeyWordSetMgr.m_nKeyWordSetNum);
 
 	EXPECT_THAT(sSpecialKeyword.m_szKeyWordSetDir, StrEq(""));	//未使用。削除可？
 
@@ -971,43 +998,43 @@ MATCHER_P2(IsInitializedCommonSettingHelper, lfIconTitle, nIconPointSize, "Check
 MATCHER(IsInitializedCommonSettingOutLine, "Checks if CommonSetting_OutLine is properly initialized") {
 	const CommonSetting_OutLine& sOutline = arg;
 
-	EXPECT_THAT(sOutline.m_nOutlineDockSet, 0);
-	EXPECT_THAT(sOutline.m_bOutlineDockSync, IsTrue());
-	EXPECT_THAT(sOutline.m_bOutlineDockDisp, IsFalse());
-	EXPECT_THAT(sOutline.m_eOutlineDockSide, DOCKSIDE_FLOAT);
-	EXPECT_THAT(sOutline.m_cxOutlineDockLeft, 0);
-	EXPECT_THAT(sOutline.m_cyOutlineDockTop, 0);
-	EXPECT_THAT(sOutline.m_cxOutlineDockRight, 0);
-	EXPECT_THAT(sOutline.m_cyOutlineDockBottom, 0);
-	EXPECT_THAT(sOutline.m_nDockOutline, OUTLINE_TEXT);
-	EXPECT_THAT(sOutline.m_bAutoCloseDlgFuncList, IsFalse());
-	EXPECT_THAT(sOutline.m_bMarkUpBlankLineEnable, IsFalse());
-	EXPECT_THAT(sOutline.m_bFunclistSetFocusOnJump, IsFalse());
+	EXPECT_THAT(sOutline.DockProfile(), 0);
+	EXPECT_THAT(sOutline.SyncsDocking(), IsTrue());
+	EXPECT_THAT(sOutline.DockVisible(), IsFalse());
+	EXPECT_THAT(sOutline.DockSide(), DOCKSIDE_FLOAT);
+	EXPECT_THAT(sOutline.DockLeftWidth(), 0);
+	EXPECT_THAT(sOutline.DockTopHeight(), 0);
+	EXPECT_THAT(sOutline.DockRightWidth(), 0);
+	EXPECT_THAT(sOutline.DockBottomHeight(), 0);
+	EXPECT_THAT(sOutline.DockedMode(), OUTLINE_TEXT);
+	EXPECT_THAT(sOutline.AutoCloseOnJump(), IsFalse());
+	EXPECT_THAT(sOutline.SkipBlankBookmarks(), IsFalse());
+	EXPECT_THAT(sOutline.FocusOnJump(), IsFalse());
 
-	EXPECT_THAT(sOutline.m_sFileTree.m_bProject, IsTrue());
-	EXPECT_THAT(sOutline.m_sFileTree.m_nItemCount, 1);
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_eFileTreeItemType, EFileTreeItemType_Grep );
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_szTargetPath, StrEq(L"."));
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_szLabelName, StrEq(L""));
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_nDepth, 0);
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_szTargetFile, StrEq(L"*.*"));
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_bIgnoreHidden, IsTrue());
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_bIgnoreReadOnly, IsFalse());
-	EXPECT_THAT(sOutline.m_sFileTree.m_aItems[0].m_bIgnoreSystem, IsFalse());
+	EXPECT_THAT(sOutline.FileTree().UsesProject(), IsTrue());
+	EXPECT_THAT(sOutline.FileTree().Items().size(), 1);
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].Type(), EFileTreeItemType_Grep );
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].Target(), StrEq(L"."));
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].Label(), StrEq(L""));
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].Depth(), 0);
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].Pattern(), StrEq(L"*.*"));
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].IgnoreHidden(), IsTrue());
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].IgnoreReadOnly(), IsFalse());
+	EXPECT_THAT(sOutline.FileTree().Slots()[0].IgnoreSystem(), IsFalse());
 
-	for (size_t i = 1; i < std::size(sOutline.m_sFileTree.m_aItems); ++i) {
-		const auto& item = sOutline.m_sFileTree.m_aItems[i];
-		EXPECT_THAT(item.m_eFileTreeItemType, EFileTreeItemType_Grep );
-		EXPECT_THAT(item.m_szTargetPath, StrEq(L""));
-		EXPECT_THAT(item.m_szLabelName, StrEq(L""));
-		EXPECT_THAT(item.m_nDepth, 0);
-		EXPECT_THAT(item.m_szTargetFile, StrEq(L""));
-		EXPECT_THAT(item.m_bIgnoreHidden, IsTrue());
-		EXPECT_THAT(item.m_bIgnoreReadOnly, IsFalse());
-		EXPECT_THAT(item.m_bIgnoreSystem, IsFalse());
+	for (size_t i = 1; i < std::size(sOutline.FileTree().Slots()); ++i) {
+		const auto& item = sOutline.FileTree().Slots()[i];
+		EXPECT_THAT(item.Type(), EFileTreeItemType_Grep );
+		EXPECT_THAT(item.Target(), StrEq(L""));
+		EXPECT_THAT(item.Label(), StrEq(L""));
+		EXPECT_THAT(item.Depth(), 0);
+		EXPECT_THAT(item.Pattern(), StrEq(L""));
+		EXPECT_THAT(item.IgnoreHidden(), IsTrue());
+		EXPECT_THAT(item.IgnoreReadOnly(), IsFalse());
+		EXPECT_THAT(item.IgnoreSystem(), IsFalse());
 	}
 
-	EXPECT_THAT(sOutline.m_sFileTreeDefIniName, StrEq(L"_sakurafiletree.ini"));
+	EXPECT_THAT(sOutline.DefaultFileTreeIni(), StrEq(L"_sakurafiletree.ini"));
 
 	return true;
 }
@@ -1480,18 +1507,18 @@ MATCHER(IsInitializedCommonSettingMainMenu, "Checks if CommonSetting_MainMenu is
 	EXPECT_THAT(sMainMenu.m_nVersion, 0);
 	EXPECT_THAT(sMainMenu.m_nMainMenuNum, std::size(mainMenuTable));
 	for (size_t i = 0; i < std::size(mainMenuTable); ++i) {
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_nLevel,  mainMenuTable[i].m_nLevel)      << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_nType,   mainMenuTable[i].GetType())     << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_nFunc,   mainMenuTable[i].m_eFuncCode)   << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_sKey[0], mainMenuTable[i].m_chAccessKey) << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_sName,   StrEq(L""));
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Level(),  mainMenuTable[i].m_nLevel)      << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Type(),   mainMenuTable[i].GetType())     << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Command(),   mainMenuTable[i].m_eFuncCode)   << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Key()[0], mainMenuTable[i].m_chAccessKey) << L"Unexpected value at index " << i << L", funccode " << mainMenuTable[i].m_eFuncCode << L"("  << int(mainMenuTable[i].m_eFuncCode) << L")";
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Name(),   StrEq(L""));
 	}
 	for (size_t i = std::size(mainMenuTable); i < std::size(sMainMenu.m_cMainMenuTbl); ++i) {
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_nLevel,  0);
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_nType,   T_NODE);
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_nFunc,   F_0);
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_sKey[0], '\0');
-		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].m_sName,   StrEq(L""));
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Level(),  0);
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Type(),   T_NODE);
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Command(),   F_0);
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Key()[0], '\0');
+		EXPECT_THAT(sMainMenu.m_cMainMenuTbl[i].Name(),   StrEq(L""));
 	}
 
 	constexpr std::array mainMenuTopIdxs = {
@@ -1605,48 +1632,55 @@ MATCHER_P4(IsInitializedShareData, pszProfileName, isMultiUserSettings, userRoot
 	// マルチユーザー用のiniファイルパスを組み立てる
 	auto& privateIniPath = iniPath; // CShareData::BuildPrivateIniFileName( iniPath, pszProfileName );
 
-	EXPECT_THAT(shareData.m_vStructureVersion, N_SHAREDATA_VERSION);
-	EXPECT_THAT(shareData.m_nSize, sizeof(DLLSHAREDATA));
+	EXPECT_THAT(shareData.StructureVersion(), N_SHAREDATA_VERSION);
+	EXPECT_THAT(shareData.MappingSize(), sizeof(DLLSHAREDATA));
 
-	EXPECT_THAT(shareData.m_sVersion.m_dwProductVersionMS, MAKELONG(VER_B, VER_A));
-	EXPECT_THAT(shareData.m_sVersion.m_dwProductVersionLS, MAKELONG(VER_D, VER_C));
+	EXPECT_THAT(shareData.ProductVersion().MostSignificant(), MAKELONG(VER_B, VER_A));
+	EXPECT_THAT(shareData.ProductVersion().LeastSignificant(), MAKELONG(VER_D, VER_C));
+	const SShare_Version example{ MAKELONG(2, 1), MAKELONG(4, 3) };
+	WCHAR rendered[32]{};
+	example.Format(rendered);
+	EXPECT_STREQ(L"1.2.3.4", rendered);
+	EXPECT_TRUE(example.IsNewerThan(MAKELONG(1, 1), MAXDWORD));
+	EXPECT_TRUE(example.IsNewerThan(MAKELONG(2, 1), MAKELONG(3, 3)));
+	EXPECT_FALSE(example.IsNewerThan(MAKELONG(2, 1), MAKELONG(4, 3)));
 
-	//EXPECT_THAT(shareData.m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO, Eq(EditInfo()));
-	EXPECT_THAT(shareData.m_sWorkBuffer.m_LogicPoint, Eq(CLogicPoint()));
+	//EXPECT_THAT(shareData.Exchange().FileInfo(), Eq(EditInfo()));
+	EXPECT_THAT(shareData.Exchange().Caret(), Eq(CLogicPoint()));
 	//auto pTypeConfig = std::make_unique<STypeConfig>();
-	//EXPECT_THAT(shareData.m_sWorkBuffer.m_TypeConfig, EqSTypeConfig(*pTypeConfig));
+	//EXPECT_THAT(shareData.Exchange().DocumentType(), EqSTypeConfig(*pTypeConfig));
 
-	EXPECT_THAT(shareData.m_sFlags.m_bEditWndChanging, IsFalse());
-	EXPECT_THAT(shareData.m_sFlags.m_bRecordingKeyMacro, IsFalse());
-	EXPECT_THAT(shareData.m_sFlags.m_hwndRecordingKeyMacro, nullptr);
+	EXPECT_THAT(shareData.MacroState().IsEditWindowChanging(), IsFalse());
+	EXPECT_THAT(shareData.MacroState().IsRecording(), IsFalse());
+	EXPECT_THAT(shareData.MacroState().RecordingWindow(), nullptr);
 
-	EXPECT_THAT(shareData.m_sNodes.m_nSequences, 0);
-	EXPECT_THAT(shareData.m_sNodes.m_nNonameSequences, 0);
-	EXPECT_THAT(shareData.m_sNodes.m_nGroupSequences, 0);
-	EXPECT_THAT(shareData.m_sNodes.m_nEditArrNum, 0);
+	EXPECT_THAT(EditNodeFixture::Sequence(shareData.WindowNodes()), 0);
+	EXPECT_THAT(EditNodeFixture::UntitledSequence(shareData.WindowNodes()), 0);
+	EXPECT_THAT(shareData.WindowNodes().GroupSequence(), 0);
+	EXPECT_THAT(shareData.WindowNodes().Count(), 0);
 
-	EXPECT_THAT(shareData.m_sHandles.m_hwndTray, nullptr);
-	EXPECT_THAT(shareData.m_sHandles.m_hwndDebug, nullptr);
+	EXPECT_THAT(shareData.Endpoints().TrayWindow(), nullptr);
+	EXPECT_THAT(shareData.Endpoints().DebugWindow(), nullptr);
 
-	EXPECT_THAT(shareData.m_sCharWidth.m_lfFaceName1, StrEq(L""));
-	EXPECT_THAT(shareData.m_sCharWidth.m_lfFaceName2, StrEq(L""));
-	for (int i = 0; i < std::ssize(shareData.m_sCharWidth.m_nCharPxWidthCache); ++i) {
-		EXPECT_THAT(shareData.m_sCharWidth.m_nCharPxWidthCache[i], 0) << L"Unexpected value at index " << i;
+	EXPECT_THAT(shareData.CharacterWidths().HalfFaceName(), StrEq(L""));
+	EXPECT_THAT(shareData.CharacterWidths().FullFaceName(), StrEq(L""));
+	for (int i = 0; i < std::ssize(shareData.CharacterWidths().PixelWidths()); ++i) {
+		EXPECT_THAT(shareData.CharacterWidths().PixelWidths()[i], 0) << L"Unexpected value at index " << i;
 	}
-	EXPECT_THAT(shareData.m_sCharWidth.m_nCharWidthCacheTest, 0);
+	EXPECT_THAT(shareData.CharacterWidths().OverflowMarker(), 0);
 
-	for (int i = 0; i < std::ssize(shareData.m_dwCustColors); ++i) {
-		EXPECT_THAT(shareData.m_dwCustColors[i], RGB(255, 255, 255)) << L"Unexpected value at index " << i;
-	}
-
-	EXPECT_THAT(shareData.m_szPrivateIniFile, StrEq(privateIniPath));
-	EXPECT_THAT(shareData.m_szIniFile, StrEq(iniPath));
-
-	for (int i = 0; i < std::ssize(shareData.m_PlugCmdIcon); ++i) {
-		EXPECT_THAT(shareData.m_PlugCmdIcon[i], 0) << L"Unexpected value at index " << i;
+	for (int i = 0; i < std::ssize(shareData.CustomColors()); ++i) {
+		EXPECT_THAT(shareData.CustomColors()[i], RGB(255, 255, 255)) << L"Unexpected value at index " << i;
 	}
 
-	EXPECT_THAT(shareData.m_maxTBNum, 0);
+	EXPECT_THAT(shareData.PrivateIniFile(), StrEq(privateIniPath));
+	EXPECT_THAT(shareData.IniFile(), StrEq(iniPath));
+
+	for (int i = 0; i < std::ssize(shareData.PluginIcons()); ++i) {
+		EXPECT_THAT(shareData.PluginIcons()[i], 0) << L"Unexpected value at index " << i;
+	}
+
+	EXPECT_THAT(shareData.ToolbarSize(), 0);
 
 	//InitTypeConfigs
 	const std::array<std::unique_ptr<CType>, 18> table = {{
@@ -1670,95 +1704,155 @@ MATCHER_P4(IsInitializedShareData, pszProfileName, isMultiUserSettings, userRoot
 		std::make_unique<CType_Markdown>()
 	}};
 
-	EXPECT_THAT(shareData.m_nTypesCount, std::size(table));
+	EXPECT_THAT(shareData.TypeCount(), std::size(table));
 
-	if (size_t i = 0; true) {
+	{
+		constexpr size_t i = 0;
 		auto type = std::make_unique<STypeConfig>();
 		table[i]->InitTypeConfig(i, *type);
-		EXPECT_THAT(shareData.m_TypeMini[i].m_id, type->m_id);
-		EXPECT_THAT(shareData.m_TypeMini[i].m_szTypeName, StrEq(type->m_szTypeName));
-		EXPECT_THAT(shareData.m_TypeMini[i].m_szTypeExts, StrEq(type->m_szTypeExts));
-		EXPECT_THAT(shareData.m_TypeMini[i].m_encoding, type->m_encoding);
+		EXPECT_THAT(shareData.TypeSummaries()[i].Id(), type->Id());
+		EXPECT_THAT(shareData.TypeSummaries()[i].Name(), StrEq(type->Name()));
+		EXPECT_THAT(shareData.TypeSummaries()[i].Extensions(), StrEq(type->Extensions()));
+		EXPECT_THAT(shareData.TypeSummaries()[i].Encoding(), type->Encoding());
 
-		EXPECT_THAT(shareData.m_TypeBasis.m_nIdx, type->m_nIdx);
-		EXPECT_THAT(shareData.m_TypeBasis, EqSTypeConfig(*type));
+		EXPECT_THAT(shareData.BaseType().Index(), type->Index());
+		EXPECT_THAT(shareData.BaseType(), EqSTypeConfig(*type));
 	}
 
+	static_assert(std::size(table) <= INT_MAX);
 	for (size_t i = 1; i < std::size(table); ++i) {
 		auto type = std::make_unique<STypeConfig>();
-		table[i]->InitTypeConfig(i, *type);
-		EXPECT_THAT(shareData.m_TypeMini[i].m_id, type->m_id);
-		EXPECT_THAT(shareData.m_TypeMini[i].m_szTypeName, StrEq(type->m_szTypeName));
-		EXPECT_THAT(shareData.m_TypeMini[i].m_szTypeExts, StrEq(type->m_szTypeExts));
-		EXPECT_THAT(shareData.m_TypeMini[i].m_encoding, type->m_encoding);
+		table[i]->InitTypeConfig(static_cast<int>(i), *type);
+		EXPECT_THAT(shareData.TypeSummaries()[i].Id(), type->Id());
+		EXPECT_THAT(shareData.TypeSummaries()[i].Name(), StrEq(type->Name()));
+		EXPECT_THAT(shareData.TypeSummaries()[i].Extensions(), StrEq(type->Extensions()));
+		EXPECT_THAT(shareData.TypeSummaries()[i].Encoding(), type->Encoding());
 	}
 
-	for (int i = 0; i < std::ssize(shareData.m_PrintSettingArr); ++i) {
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szPrintSettingName, StrEq(std::format(L"{:s} {:d}", LS(STR_PRINT_SET_NAME), i + 1))) << L"Unexpected value at index " << i;
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szPrintFontFaceHan, StrEq(L"ＭＳ 明朝"));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szPrintFontFaceZen, StrEq(L"ＭＳ 明朝"));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bColorPrint, IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintFontWidth, 12);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintFontHeight, shareData.m_PrintSettingArr[i].m_nPrintFontWidth * 2);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintDansuu, 1);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintDanSpace, 70);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bPrintWordWrap, IsTrue());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bPrintKinsokuHead, IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bPrintKinsokuTail, IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bPrintKinsokuRet, IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bPrintKinsokuKuto, IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bPrintLineNumber, IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintLineSpacing, 30);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintMarginTY, 100);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintMarginBY, 200);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintMarginLX, 200);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintMarginRX, 100);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintPaperOrientation, DMORIENT_PORTRAIT);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_nPrintPaperSize, DMPAPER_A4);
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bHeaderUse[0], IsTrue());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bHeaderUse[1], IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bHeaderUse[2], IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szHeaderForm[0], StrEq(L"$f"));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szHeaderForm[1], StrEq(L""));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szHeaderForm[2], StrEq(L""));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bFooterUse[0], IsTrue());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bFooterUse[1], IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_bFooterUse[2], IsFalse());
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szFooterForm[0], StrEq(L""));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szFooterForm[1], StrEq(L"- $p -"));
-		EXPECT_THAT(shareData.m_PrintSettingArr[i].m_szFooterForm[2], StrEq(L""));
+	for (int i = 0; i < std::ssize(shareData.PrintSettings()); ++i) {
+		EXPECT_THAT(shareData.PrintSettings()[i].Name(), StrEq(std::format(L"{:s} {:d}", LS(STR_PRINT_SET_NAME), i + 1))) << L"Unexpected value at index " << i;
+		EXPECT_THAT(shareData.PrintSettings()[i].HalfWidthFont(), StrEq(L"ＭＳ 明朝"));
+		EXPECT_THAT(shareData.PrintSettings()[i].FullWidthFont(), StrEq(L"ＭＳ 明朝"));
+		EXPECT_THAT(shareData.PrintSettings()[i].UseColor(), IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].FontWidth(), 12);
+		EXPECT_THAT(shareData.PrintSettings()[i].FontHeight(), shareData.PrintSettings()[i].FontWidth() * 2);
+		EXPECT_THAT(shareData.PrintSettings()[i].Columns(), 1);
+		EXPECT_THAT(shareData.PrintSettings()[i].ColumnGap(), 70);
+		EXPECT_THAT(shareData.PrintSettings()[i].WordWrap(), IsTrue());
+		EXPECT_THAT(shareData.PrintSettings()[i].KinsokuHead(), IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].KinsokuTail(), IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].KinsokuReturn(), IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].KinsokuPunctuation(), IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].ShowLineNumbers(), IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].LineSpacing(), 30);
+		EXPECT_THAT(shareData.PrintSettings()[i].TopMargin(), 100);
+		EXPECT_THAT(shareData.PrintSettings()[i].BottomMargin(), 200);
+		EXPECT_THAT(shareData.PrintSettings()[i].LeftMargin(), 200);
+		EXPECT_THAT(shareData.PrintSettings()[i].RightMargin(), 100);
+		EXPECT_THAT(shareData.PrintSettings()[i].PaperOrientation(), DMORIENT_PORTRAIT);
+		EXPECT_THAT(shareData.PrintSettings()[i].PaperSize(), DMPAPER_A4);
+		EXPECT_THAT(shareData.PrintSettings()[i].EnabledPositions(true)[0], IsTrue());
+		EXPECT_THAT(shareData.PrintSettings()[i].EnabledPositions(true)[1], IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].EnabledPositions(true)[2], IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].Forms(true)[0], StrEq(L"$f"));
+		EXPECT_THAT(shareData.PrintSettings()[i].Forms(true)[1], StrEq(L""));
+		EXPECT_THAT(shareData.PrintSettings()[i].Forms(true)[2], StrEq(L""));
+		EXPECT_THAT(shareData.PrintSettings()[i].EnabledPositions(false)[0], IsTrue());
+		EXPECT_THAT(shareData.PrintSettings()[i].EnabledPositions(false)[1], IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].EnabledPositions(false)[2], IsFalse());
+		EXPECT_THAT(shareData.PrintSettings()[i].Forms(false)[0], StrEq(L""));
+		EXPECT_THAT(shareData.PrintSettings()[i].Forms(false)[1], StrEq(L"- $p -"));
+		EXPECT_THAT(shareData.PrintSettings()[i].Forms(false)[2], StrEq(L""));
 	}
 
-	EXPECT_THAT(shareData.m_nLockCount, 0);
+	EXPECT_THAT(shareData.SettingsLockCount(), 0);
 
-	EXPECT_THAT(shareData.m_sSearchKeywords.m_aSearchKeys.size(), 0);
-	EXPECT_THAT(shareData.m_sSearchKeywords.m_aReplaceKeys.size(), 0);
-	EXPECT_THAT(shareData.m_sSearchKeywords.m_aGrepFiles.size(), 1);
-	EXPECT_THAT(shareData.m_sSearchKeywords.m_aGrepFiles[0], StrEq(L"*.*"));
-	EXPECT_THAT(shareData.m_sSearchKeywords.m_aGrepFolders.size(), 0);
+	EXPECT_THAT(shareData.SearchHistory().m_aSearchKeys.size(), 0);
+	EXPECT_THAT(shareData.SearchHistory().m_aReplaceKeys.size(), 0);
+	EXPECT_THAT(shareData.SearchHistory().m_aGrepFiles.size(), 1);
+	EXPECT_THAT(shareData.SearchHistory().m_aGrepFiles[0], StrEq(L"*.*"));
+	EXPECT_THAT(shareData.SearchHistory().m_aGrepFolders.size(), 0);
 
-	EXPECT_THAT(shareData.m_sTagJump.m_TagJumpNum, 0);
-	EXPECT_THAT(shareData.m_sTagJump.m_TagJumpTop, 0);
-	EXPECT_THAT(shareData.m_sTagJump.m_aTagJumpKeywords.size(), 0);
-	EXPECT_THAT(shareData.m_sTagJump.m_bTagJumpICase, IsFalse());
-	EXPECT_THAT(shareData.m_sTagJump.m_bTagJumpPartialMatch, IsFalse());
+	EXPECT_THAT(shareData.TagJumps().Count(), 0);
+	EXPECT_THAT(shareData.TagJumps().Top(), 0);
+	EXPECT_THAT(shareData.TagJumps().KeywordCount(), 0);
+	EXPECT_THAT(shareData.TagJumps().IgnoreCase(), IsFalse());
+	EXPECT_THAT(shareData.TagJumps().PartialMatch(), IsFalse());
 
-	EXPECT_THAT(shareData.m_sHistory.m_aExceptMRU.size(), 0);
-	EXPECT_THAT(shareData.m_sHistory.m_szIMPORTFOLDER, StrEq(iniFolder));
-	EXPECT_THAT(shareData.m_sHistory.m_aCommands.size(), 0);
-	EXPECT_THAT(shareData.m_sHistory.m_aCurDirs.size(), 0);
+	EXPECT_THAT(shareData.History().ExcludedPaths().size(), 0);
+	EXPECT_THAT(shareData.History().ImportFolder(), StrEq(iniFolder));
+	EXPECT_THAT(shareData.History().Commands().size(), 0);
+	EXPECT_THAT(shareData.History().CurrentDirectories().size(), 0);
 
-	EXPECT_THAT(shareData.m_nExecFlgOpt, 1);
-	EXPECT_THAT(shareData.m_nDiffFlgOpt, 0);
-	EXPECT_THAT(shareData.m_szTagsCmdLine, StrEq(L""));
-	EXPECT_THAT(shareData.m_nTagsOpt, 0);
-	EXPECT_THAT(shareData.m_bLineNumIsCRLF_ForJump, IsTrue());
+	EXPECT_THAT(shareData.ExecutionOptions(), 1);
+	EXPECT_THAT(shareData.DiffOptions(), 0);
+	EXPECT_THAT(shareData.TagCommandLine(), StrEq(L""));
+	EXPECT_THAT(shareData.TagOptions(), 0);
+	EXPECT_THAT(shareData.JumpUsesLogicalLines(), IsTrue());
 
 	// 期待するプロパティの値を検証
-	return shareData.m_vStructureVersion == N_SHAREDATA_VERSION
-		&& shareData.m_nSize == sizeof(DLLSHAREDATA)
-		&& ExplainMatchResult(IsInitializedCommonSetting(iniFolder), shareData.m_Common, result_listener)
+	return shareData.StructureVersion() == N_SHAREDATA_VERSION
+		&& shareData.MappingSize() == sizeof(DLLSHAREDATA)
+		&& ExplainMatchResult(IsInitializedCommonSetting(iniFolder), shareData.CommonSettings(), result_listener)
 		&& true;
+}
+
+TEST(DialogBounds, PersistsTheNormalRectangleAndPreservesTheLastUsablePlacement)
+{
+	struct ResizableDialog final : CDialog {
+		ResizableDialog() : CDialog(true, false) {}
+		using CDialog::RestoreSavedBounds;
+		using CDialog::SaveBounds;
+	} dialog;
+
+	const RECT previous{ -960, 20, -320, 500 };
+	RECT saved = previous;
+	dialog.SaveBounds(saved);
+	EXPECT_THAT(saved, previous);
+
+	dialog.RestoreSavedBounds(previous);
+	dialog.RestoreSavedBounds({});
+	dialog.RestoreSavedBounds({ 100, 80, 50, 90 });
+	dialog.RestoreSavedBounds({ LONG_MIN, 10, LONG_MAX, 200 });
+	saved = {};
+	dialog.SaveBounds(saved);
+	EXPECT_THAT(saved, previous);
+
+	const RECT next{ 0, 80, 640, 560 };
+	dialog.RestoreSavedBounds(next);
+	dialog.SaveBounds(saved);
+	EXPECT_THAT(saved, next);
+}
+
+TEST(CShareDataMapping, RejectsShortAndIncompatibleViewsWithoutRetainingTheMapping)
+{
+	CCommandLine commandLine;
+	const auto profile = L"RejectedMapping" + std::to_wstring(::GetCurrentProcessId());
+	commandLine.SetProfileName(profile.c_str());
+	const auto name = GSTR_SHAREDATA + profile;
+	using FileMap = cxx::ResourceHolder<&::CloseHandle>;
+
+	// The first object is too small for a complete view. The second can be
+	// mapped, but its zero-filled header is incompatible with this version.
+	for (const DWORD size : std::array<DWORD, 2>{ 1, sizeof(DLLSHAREDATA) }) {
+		SCOPED_TRACE(size);
+		CShareData owner;
+		{
+			FileMap previous{ ::CreateFileMappingW(
+				INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, 0, size, name.c_str()) };
+			ASSERT_NE(nullptr, previous.get());
+			ASSERT_FALSE(owner.InitShareData());
+			EXPECT_FALSE(owner.CreatedSharedMemory());
+			EXPECT_EQ(nullptr, owner.GetDllShareDataPtr());
+			EXPECT_EQ(nullptr, GetDllShareDataPtr());
+		}
+		// A rejected mapping must be gone even before the failed owner is destroyed.
+		const auto handle = ::OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
+		const auto error = ::GetLastError();
+		FileMap remaining{ handle };
+		EXPECT_EQ(nullptr, remaining.get());
+		EXPECT_EQ(ERROR_FILE_NOT_FOUND, error);
+	}
 }
 
 struct CShareDataTest : public ::testing::Test, public env::ShareDataTestSuite {
@@ -1773,14 +1867,26 @@ struct CShareDataTest : public ::testing::Test, public env::ShareDataTestSuite {
 		EXPECT_THAT(GetDllShareDataPtr(), IsNull());
 
 		// 共有データがないのでエラー
-		EXPECT_ANY_THROW(GetDllShareData());
+		EXPECT_FALSE(legacy::shareddata::TryOpenSharedDataCapabilities().has_value());
+		EXPECT_THROW((void)legacy::shareddata::RequireSharedDataCapabilities(), std::domain_error);
 
 #pragma region CanBeMove
+		struct DialogProbe final : CDialog {
+			using CDialog::CDialog;
+			static_assert(std::is_const_v<decltype(m_pShareData)>);
+			const DLLSHAREDATA* Mapping() const noexcept { return m_pShareData; }
+		};
+
 		// 共有データがないのでエラー
-		EXPECT_ANY_THROW(CDialog(false, true));	//2つ目の引数がtrueなら共有データ必須
+		EXPECT_THROW(CRecentEditNode{}, std::domain_error);
+		EXPECT_THROW(CDialog(false, true), std::domain_error);	//2つ目の引数がtrueなら共有データ必須
 
 		// 共有データがなくてもエラーにならない
-		EXPECT_NO_THROW([] { CDialog(false, false).GetHwnd(); });
+		EXPECT_NO_THROW({
+			DialogProbe optional(false, false);
+			EXPECT_EQ(nullptr, optional.Mapping());
+			EXPECT_EQ(nullptr, optional.GetHwnd());
+		});
 
 #pragma endregion CanBeMove
 
@@ -1790,12 +1896,17 @@ struct CShareDataTest : public ::testing::Test, public env::ShareDataTestSuite {
 		// 共有データがあるので値を返す
 		EXPECT_THAT(GetDllShareDataPtr(), pcShareData->GetDllShareDataPtr());
 
-		// 共有データがあるのでエラーにならない
-		EXPECT_NO_THROW([] { GetDllShareData(); });
-
 #pragma region CanBeMove
-		// 共有データがあるのでエラーにならない
-		EXPECT_NO_THROW([] { CDialog(false, true).GetHwnd(); });
+		// 必須・任意のどちらも CShareData が所有する同じマッピングを借用する。
+		EXPECT_NO_THROW({
+			CRecentEditNode recent;
+			EXPECT_EQ(pcShareData->GetDllShareDataPtr(), recent.GetShareData());
+			DialogProbe dialog(false, true);
+			EXPECT_EQ(pcShareData->GetDllShareDataPtr(), dialog.Mapping());
+			EXPECT_EQ(nullptr, dialog.GetHwnd());
+			DialogProbe optional(false, false);
+			EXPECT_EQ(dialog.Mapping(), optional.Mapping());
+		});
 
 #pragma endregion CanBeMove
 	}
@@ -1812,7 +1923,8 @@ struct CShareDataTest : public ::testing::Test, public env::ShareDataTestSuite {
 		EXPECT_THAT(GetDllShareDataPtr(), IsNull());
 
 		// 共有データがなくなったのでエラー
-		EXPECT_ANY_THROW(GetDllShareData());
+		EXPECT_FALSE(legacy::shareddata::TryOpenSharedDataCapabilities().has_value());
+		EXPECT_THROW((void)legacy::shareddata::RequireSharedDataCapabilities(), std::domain_error);
 	}
 };
 
@@ -1826,10 +1938,964 @@ TEST_F(CShareDataTest, InitShareData001)
 	const auto userRootFolder = 0;
 	const auto& userSubFolder = L"sakura";
 
-	const auto& shareData = ::GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 	EXPECT_THAT(shareData, IsInitializedShareData(pszProfileName, isMultiUserSettings, userRootFolder, userSubFolder));
 
-	EXPECT_THAT(::GetDllShareData().m_sWorkBuffer.GetBuffer<WCHAR>(), ::testing::SizeIs(Eq(size_t(32000))));
+	EXPECT_THAT(shareData.Exchange().GetBuffer<WCHAR>(), ::testing::SizeIs(Eq(size_t(32000))));
+}
+
+TEST_F(CShareDataTest, StandaloneFileLabelsOnlyEscapeAmpersandsInMenuText)
+{
+	cxx::ResourceHolder<&::DeleteDC> dc{ ::CreateCompatibleDC(nullptr) };
+	ASSERT_NE(nullptr, dc.get());
+	auto* names = CFileNameManager::getInstance();
+	wchar_t caption[_MAX_PATH * 2]{};
+	constexpr int capacity = static_cast<int>(std::size(caption));
+	ASSERT_TRUE(names->GetMenuFullLabel_File(caption, capacity, L"R&D.txt", 4, dc.get()));
+	EXPECT_STREQ(L"R&&D.txt", caption);
+	ASSERT_TRUE(names->GetMenuFullLabel_FileNoEscape(caption, capacity, L"R&D.txt", 4, dc.get()));
+	EXPECT_STREQ(L"R&D.txt", caption);
+	ASSERT_TRUE(names->GetMenuFullLabel_File(caption, capacity, L"", 4, dc.get()));
+	EXPECT_STREQ(L"Untitled-4", caption);
+}
+
+TEST(KeyWordSet, SortingUsesEachSetsCaseRuleAndPreservesNeighboringRows)
+{
+	auto keywords = std::make_unique<CKeyWordSetMgr>();
+	ASSERT_TRUE(keywords->AddKeyWordSet(L"case sensitive", true));
+	ASSERT_TRUE(keywords->AddKeyWordSet(L"case insensitive", false));
+	for (int set = 0; set < 2; ++set) {
+		ASSERT_EQ(0, keywords->AddKeyWord(set, L"beta"));
+		ASSERT_EQ(0, keywords->AddKeyWord(set, L"Zoo"));
+		ASSERT_EQ(0, keywords->AddKeyWord(set, L"alphabet"));
+	}
+	keywords->SortKeyWord(0);
+	EXPECT_STREQ(L"Zoo", keywords->GetKeyWord(0, 0));
+	EXPECT_STREQ(L"alphabet", keywords->GetKeyWord(0, 1));
+	EXPECT_STREQ(L"beta", keywords->GetKeyWord(1, 0));
+	keywords->SortKeyWord(1);
+	EXPECT_STREQ(L"beta", keywords->GetKeyWord(0, 2));
+	EXPECT_STREQ(L"alphabet", keywords->GetKeyWord(1, 0));
+	EXPECT_STREQ(L"beta", keywords->GetKeyWord(1, 1));
+	EXPECT_STREQ(L"Zoo", keywords->GetKeyWord(1, 2));
+}
+
+TEST(SharedDataSettings, RejectedUpdatesKeepThePublishedCommandAndToolbar)
+{
+	auto data = std::make_unique<DLLSHAREDATA>();
+	const auto& published = *data;
+	static_assert(std::is_same_v<decltype(data->CommonSettings()), const CommonSetting&>);
+	static_assert(std::is_same_v<decltype(data->Endpoints()), const SShare_Handles&>);
+	WCHAR command[_MAX_PATH]{L"-R"};
+	ASSERT_TRUE(data->SetTagOptions(7, command));
+	std::fill(std::begin(command), std::end(command), L'x');
+	EXPECT_FALSE(data->SetTagOptions(8, command));
+	EXPECT_EQ(7, published.TagOptions());
+	EXPECT_STREQ(L"-R", published.TagCommandLine());
+
+	data->IncludeToolbar(12);
+	data->IncludeToolbar(9);
+	EXPECT_EQ(12, published.ToolbarSize());
+	ASSERT_TRUE(data->AssignPluginIcon(0, 11));
+	EXPECT_FALSE(data->AssignPluginIcon(-1, 1));
+	EXPECT_FALSE(data->AssignPluginIcon(static_cast<int>(std::size(published.PluginIcons())), 1));
+	EXPECT_FALSE(data->AssignPluginIcon(0, static_cast<size_t>((std::numeric_limits<short>::max)()) + 1));
+	EXPECT_EQ(11, published.PluginIcons()[0]);
+}
+
+TEST(SharedDataSettings, BackupAndAutoSaveOptionsDoNotChangeDuringAConfirmation)
+{
+	auto data = std::make_unique<DLLSHAREDATA>();
+	auto& backup = data->EditCommonSettings().m_sBackup;
+	backup.m_bBackUp = true;
+	backup.SetBackupCount(3);
+	backup.EnableAutoBackup(true);
+	backup.SetAutoBackupInterval(5);
+
+	const auto reader = legacy::shareddata::OpenSharedDataCapabilities(*data).Settings();
+	const auto settings = reader.BackupSettings();
+	backup.m_bBackUp = false;
+	backup.SetBackupCount(2);
+	backup.EnableAutoBackup(false);
+	backup.SetAutoBackupInterval(10);
+
+	EXPECT_TRUE(settings.m_bBackUp);
+	EXPECT_EQ(3, settings.GetBackupCount());
+	EXPECT_TRUE(settings.IsAutoBackupEnabled());
+	EXPECT_EQ(5, settings.GetAutoBackupInterval());
+	EXPECT_FALSE(reader.BackupSettings().m_bBackUp);
+	EXPECT_EQ(10, reader.BackupSettings().GetAutoBackupInterval());
+}
+
+TEST(SharedDataSettings, FileWatchAndWarningThresholdsRemainStableForOneDecision)
+{
+	auto data = std::make_unique<DLLSHAREDATA>();
+	const auto readers = legacy::shareddata::OpenSharedDataCapabilities(*data);
+	auto& file = data->EditCommonSettings().m_sFile;
+	file.m_bCheckFileTimeStamp = true;
+	file.m_nFileShareMode = SHAREMODE_NOT_EXCLUSIVE;
+	file.m_nAutoloadDelay = 7;
+	file.SetAlertIfFileNotExist(true);
+	file.m_bAlertIfLargeFile = true;
+	file.m_nAlertFileSize = 17;
+	const auto settings = readers.Settings();
+	const auto watch = settings.FileWatch();
+	const auto threshold = settings.LargeFileWarningMiB();
+
+	file.m_nFileShareMode = SHAREMODE_DENY_WRITE;
+	file.m_nAutoloadDelay = 3;
+	file.m_bAlertIfLargeFile = false;
+	file.m_nAlertFileSize = 200;
+	EXPECT_TRUE(watch.Enabled());
+	EXPECT_EQ(7, watch.DelayTicks());
+	EXPECT_TRUE(settings.WarnIfMissing());
+	EXPECT_EQ(17, threshold);
+	EXPECT_FALSE(settings.FileWatch().Enabled());
+	EXPECT_EQ(3, settings.FileWatch().DelayTicks());
+	EXPECT_FALSE(settings.LargeFileWarningMiB());
+	file.m_nFileShareMode = SHAREMODE_NOT_EXCLUSIVE;
+	file.m_bCheckFileTimeStamp = false;
+	EXPECT_FALSE(settings.FileWatch().Enabled());
+
+	auto& tab = data->EditCommonSettings().m_sTabBar;
+	tab.m_bNewWindow = TRUE;
+	tab.m_bDispTabWnd = TRUE;
+	tab.m_bDispTabWndMultiWin = FALSE;
+	data->EditCommonSettings().m_sGeneral.m_bExitConfirm = TRUE;
+	data->EditCommonSettings().m_sSearch.m_bGrepExitConfirm = FALSE;
+	data->EditCommonSettings().m_sMacro.m_nMacroOnTypeChanged = 11;
+	EXPECT_TRUE(settings.OpenInNewWindow());
+	EXPECT_TRUE(settings.GroupsTabsInOneWindow());
+	EXPECT_TRUE(settings.ConfirmExit());
+	data->EditCommonSettings().m_sGeneral.m_bCloseAllConfirm = FALSE;
+	EXPECT_FALSE(settings.ConfirmCloseAll());
+	data->EditCommonSettings().m_sGeneral.m_bCloseAllConfirm = TRUE;
+	EXPECT_TRUE(settings.ConfirmCloseAll());
+	EXPECT_FALSE(readers.SearchSettings().ConfirmGrepExit());
+	EXPECT_EQ(11, readers.Macro().OnTypeChanged());
+	auto& page = data->PrintSettings()[0];
+	ASSERT_TRUE(page.Rename(L"header"));
+	auto& macroBuffer = data->EditCommonSettings().m_sMacro.m_szKeyMacroFileName;
+	::wcscpy_s(macroBuffer, std::size(macroBuffer), L"key.mac");
+	const auto pageName = settings.PrintSettingName(0);
+	const auto macroPath = readers.Macro().KeyMacroFileName();
+	EXPECT_FALSE(page.Rename(std::wstring(std::size(page.Name()), L'X')));
+	EXPECT_FALSE(page.Rename(std::wstring_view(L"X\0y", 3)));
+	EXPECT_EQ(L"header", settings.PrintSettingName(0));
+	ASSERT_TRUE(page.Rename(L"Xeader"));
+	macroBuffer[0] = L'X';
+	EXPECT_EQ(L"header", pageName);
+	EXPECT_EQ(L"key.mac", macroPath);
+	EXPECT_TRUE(settings.PrintSettingName(-1).empty());
+	EXPECT_TRUE(settings.PrintSettingName(MAX_PRINTSETTINGARR).empty());
+	tab.m_bDispTabWndMultiWin = TRUE;
+	EXPECT_FALSE(settings.GroupsTabsInOneWindow());
+	tab.m_bDispTabWnd = FALSE;
+	tab.m_bDispTabWndMultiWin = FALSE;
+	EXPECT_FALSE(settings.GroupsTabsInOneWindow());
+}
+
+static LRESULT CALLBACK ReplyToWindowRead(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word line, cxx::WindowMessage::Long offset, UINT_PTR, DWORD_PTR context)
+{
+	auto& work = *std::bit_cast<SShare_WorkBuffer*>(context);
+	if (message == MYWM_GETFILEINFO) {
+		work.FileInfo().SetModified(true);
+		return 0;
+	}
+	if (message != MYWM_GETLINEDATA) return ::DefSubclassProc(window, message, line, offset);
+	auto data = work.GetBuffer<wchar_t>();
+	if (offset == 0) {
+		std::ranges::fill(data, L'x');
+		data.back() = L'\r';
+		return static_cast<LRESULT>(data.size() + 1);
+	}
+	if (line == 1 || offset != cxx::WindowMessage::ToLong(data.size())) return -1;
+	if (line == 2) return 2; // The source grew after the first chunk.
+	data.front() = L'\n';
+	return 1;
+}
+
+TEST_F(CShareDataTest, PopupActivationDoesNotOwnAnInProgressTabSwitch)
+{
+	WindowHolder popup{ ::CreateWindowExW(WS_EX_NOACTIVATE, WC_STATIC, L"", WS_POPUP, 0, 0, 1, 1,
+		nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+	ASSERT_TRUE(popup);
+	auto& flags = pcShareData->GetDllShareDataPtr()->MacroState();
+	const bool changing = flags.IsEditWindowChanging();
+	flags.SetEditWindowChanging(true);
+	ActivateFrameWindow(popup.get());
+	EXPECT_TRUE(flags.IsEditWindowChanging());
+	flags.SetEditWindowChanging(changing);
+}
+
+TEST_F(CShareDataTest, ResetImportDirectoryReplacesOnlyTheImportHistory)
+{
+	auto& history = pcShareData->GetDllShareDataPtr()->History();
+	const auto initial = history.ImportFolder();
+	const auto commands = history.Commands().size();
+	WCHAR expected[_MAX_PATH]{};
+	GetInidir(expected);
+	std::wstring folder(expected);
+	if (!folder.ends_with(L'\\') && folder.size() + 1 < std::size(expected)) folder += L'\\';
+
+	ASSERT_TRUE(history.SetImportFolder(L"temporary"));
+	EXPECT_FALSE(history.SetImportFolder(std::wstring(_MAX_PATH, L'x')));
+	EXPECT_STREQ(L"temporary", history.ImportFolder().c_str());
+	legacy::shareddata::win32::ResetImportDirectory();
+	EXPECT_THAT(history.ImportFolder(), StrEq(folder));
+	EXPECT_EQ(commands, history.Commands().size());
+	EXPECT_TRUE(history.SetImportFolder(initial.c_str()));
+}
+
+TEST_F(CShareDataTest, WindowReadCopiesEditInfoAndCombinesSplitCrLfWithoutPublishingPartialLines)
+{
+	auto& work = pcShareData->GetDllShareDataPtr()->Exchange();
+	WindowHolder window{ ::CreateWindowExW(0, WC_STATIC, L"", 0, 0, 0, 1, 1,
+		nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+	ASSERT_TRUE(window);
+	ASSERT_TRUE(::SetWindowSubclass(window.get(), ReplyToWindowRead, 1, std::bit_cast<DWORD_PTR>(&work)));
+	const auto before = work.FileInfo().IsModified();
+	auto info = legacy::shareddata::win32::ReadWindowEditInfo(window.get());
+	EXPECT_TRUE(info.IsModified());
+	info.SetModified(false);
+	EXPECT_TRUE(work.FileInfo().IsModified());
+	work.FileInfo().SetModified(before);
+	CNativeW line;
+	CEol eol;
+	ASSERT_TRUE(legacy::shareddata::win32::ReadWindowLine(window.get(), 0, line, eol));
+	const int size = static_cast<int>(work.GetWorkBufferCount<wchar_t>());
+	ASSERT_EQ(size + 1, line.GetStringLength());
+	EXPECT_EQ(L'x', line[0]);
+	EXPECT_EQ(L'\r', line[size - 1]);
+	EXPECT_EQ(L'\n', line[size]);
+	EXPECT_EQ(EEolType::cr_and_lf, eol.GetType());
+	EXPECT_FALSE(legacy::shareddata::win32::ReadWindowLine(window.get(), 1, line, eol));
+	EXPECT_EQ(0, line.GetStringLength());
+	EXPECT_EQ(EEolType::none, eol.GetType());
+	EXPECT_FALSE(legacy::shareddata::win32::ReadWindowLine(window.get(), 2, line, eol));
+	EXPECT_EQ(0, line.GetStringLength());
+	EXPECT_EQ(EEolType::none, eol.GetType());
+}
+
+static LRESULT CALLBACK ReorderDuringFileQuery(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param, UINT_PTR, DWORD_PTR context)
+{
+	if (message != MYWM_GETFILEINFO) return ::DefSubclassProc(window, message, word, param);
+	auto& data = *std::bit_cast<DLLSHAREDATA*>(context);
+	const auto first = EditNodeFixture::Slot(data.WindowNodes(), 0);
+	EditNodeFixture::Set(data.WindowNodes(), 0, EditNodeFixture::Slot(data.WindowNodes(), 1));
+	EditNodeFixture::Set(data.WindowNodes(), 1, first);
+	EXPECT_TRUE(data.Exchange().FileInfo().TrySetPath(L"C:\\sample.txt"));
+	return 0;
+}
+
+TEST_F(CShareDataTest, FileOwnerComesFromTheReplyEvenIfTheNodeOrderChanges)
+{
+	WNDCLASSW wc{};
+	wc.lpfnWndProc = ::DefWindowProcW;
+	wc.hInstance = ::GetModuleHandleW(nullptr);
+	wc.lpszClassName = GSTR_EDITWINDOWNAME;
+	ASSERT_NE(0, ::RegisterClassW(&wc));
+	struct UnregisterEditorClass final {
+		~UnregisterEditorClass() { ::UnregisterClassW(GSTR_EDITWINDOWNAME, ::GetModuleHandleW(nullptr)); }
+	} registration;
+	const auto createEditor = [&] {
+		return WindowHolder{ ::CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
+			HWND_MESSAGE, nullptr, wc.hInstance, nullptr) };
+	};
+	const auto first = createEditor();
+	const auto second = createEditor();
+	const auto third = createEditor();
+	ASSERT_TRUE(first && second && third);
+	auto& data = *pcShareData->GetDllShareDataPtr();
+	ASSERT_TRUE(::SetWindowSubclass(first.get(), ReorderDuringFileQuery, 1, std::bit_cast<DWORD_PTR>(&data)));
+
+	auto& nodes = data.WindowNodes();
+	const auto savedNodes = std::make_unique<SShare_Nodes>(nodes);
+	const auto savedReply = data.Exchange().FileInfo();
+	EditNodeFixture::SetCount(nodes, 3);
+	const auto setNode = [&](int i, cxx::WindowMessage::Handle window, int group) {
+		auto node = EditNodeFixture::Node(window, group);
+		node.MarkClosing();
+		EditNodeFixture::Set(nodes, i, node);
+	};
+	setNode(0, first.get(), 3);
+	setNode(1, second.get(), 1);
+	setNode(2, third.get(), 3);
+	cxx::WindowMessage::Handle owner = first.get();
+	EXPECT_FALSE(pcShareData->IsPathOpened(L"C:\\sample.txt", &owner));
+	EXPECT_EQ(nullptr, owner);
+	EditNodeFixture::Set(nodes, 1, EditNodeFixture::Node(second.get(), 1));
+	EXPECT_THAT(CAppNodeManager::OpenFileCandidates(nodes), ::testing::ElementsAre(first.get(), second.get(), third.get()));
+	EXPECT_TRUE(pcShareData->IsPathOpened(L"C:\\sample.txt", &owner));
+	EXPECT_EQ(first.get(), owner);
+	EXPECT_EQ(second.get(), nodes.At(0)->GetHwnd());
+	EditNodeFixture::SetCount(nodes, MAX_EDITWINDOWS + 1);
+	EXPECT_EQ(nullptr, nodes.At(MAX_EDITWINDOWS));
+	EXPECT_TRUE(CAppNodeManager::OpenFileCandidates(nodes).empty());
+	nodes = *savedNodes;
+	data.Exchange().FileInfo() = savedReply;
+}
+
+static LRESULT CALLBACK RejectMenuInsert(cxx::WindowMessage::Handle tree, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param, UINT_PTR, DWORD_PTR context)
+{
+	if (message == TVM_INSERTITEMW) {
+		*std::bit_cast<bool*>(context) = true;
+		return 0;
+	}
+	return ::DefSubclassProc(tree, message, word, param);
+}
+
+TEST_F(CShareDataTest, MenuDeleteTargetsOnlyThePageThatReceivedTheKey)
+{
+	struct Draft final : CPropCommon {
+		CPropMainMenu menuPage{ *this };
+		WindowHolder Open()
+		{
+			Create(nullptr, nullptr, nullptr);
+			auto& menu = m_Common.m_sMainMenu;
+			menu.m_nMainMenuNum = 2;
+			menu.m_bMainMenuKeyParentheses = true;
+			menu.m_cMainMenuTbl[0] = CMainMenu::Create(T_LEAF, F_OPTION, 0, L'O');
+			menu.m_cMainMenuTbl[1] = CMainMenu::Create(T_LEAF, F_FILEOPEN, 0, L'F');
+			const auto page = menuPage.Describe(STR_PROPCOMMON_MAINMENU, IDD_PROP_MAINMENU);
+			return WindowHolder{ ::CreateDialogParamW(page.hInstance, page.pszTemplate, nullptr, page.pfnDlgProc,
+				cxx::WindowMessage::ToLong(&page)) };
+		}
+	};
+
+	INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_TREEVIEW_CLASSES };
+	ASSERT_TRUE(::InitCommonControlsEx(&controls));
+	bool rejected = false;
+	const auto firstDraft = std::make_unique<Draft>();
+	const auto secondDraft = std::make_unique<Draft>();
+	const auto firstPage = firstDraft->Open();
+	const auto secondPage = secondDraft->Open();
+	ASSERT_TRUE(firstPage && secondPage);
+	const auto firstTree = ::GetDlgItem(firstPage.get(), IDC_TREE_RES);
+	const auto secondTree = ::GetDlgItem(secondPage.get(), IDC_TREE_RES);
+	ASSERT_EQ(2u, TreeView_GetCount(firstTree));
+	ASSERT_EQ(2u, TreeView_GetCount(secondTree));
+	const auto source = TreeView_GetRoot(firstTree);
+	TreeView_SelectItem(firstTree, source);
+	TreeView_SelectItem(secondTree, TreeView_GetRoot(secondTree));
+
+	ASSERT_TRUE(::SetWindowSubclass(firstTree, RejectMenuInsert, 1, std::bit_cast<DWORD_PTR>(&rejected)));
+	const auto down = ::GetDlgItem(firstPage.get(), IDC_BUTTON_DOWN);
+	::SendMessageW(firstPage.get(), WM_COMMAND, IDC_BUTTON_DOWN, cxx::WindowMessage::ToLong(down));
+	EXPECT_TRUE(rejected);
+	EXPECT_EQ(2u, TreeView_GetCount(firstTree));
+	EXPECT_EQ(source, TreeView_GetSelection(firstTree));
+	ASSERT_TRUE(::RemoveWindowSubclass(firstTree, RejectMenuInsert, 1));
+	::SendMessageW(firstPage.get(), WM_COMMAND, IDC_BUTTON_DOWN, cxx::WindowMessage::ToLong(down));
+	EXPECT_EQ(2u, TreeView_GetCount(firstTree));
+	EXPECT_NE(TreeView_GetRoot(firstTree), TreeView_GetSelection(firstTree));
+
+	::SendMessageW(firstTree, WM_KEYDOWN, VK_DELETE, 0);
+	EXPECT_EQ(1u, TreeView_GetCount(firstTree));
+	EXPECT_EQ(2u, TreeView_GetCount(secondTree));
+}
+
+TEST_F(CShareDataTest, TypePageKeepsTheDisplayedMethodIdUntilTheDialogIsReopened)
+{
+	class Registration final {
+	public:
+		explicit Registration(int id, const WCHAR* name) : m_id(id)
+		{
+			CPropTypesSupport::AddHokanMethod(id, name);
+		}
+		~Registration() { CPropTypesSupport::RemoveHokanMethod(m_id, nullptr); }
+		Registration(const Registration&) = delete;
+		Registration& operator=(const Registration&) = delete;
+	private:
+		const int m_id;
+	};
+
+	constexpr int selected = 12341;
+	auto method = std::make_unique<Registration>(selected, L"first completion");
+	const Registration other(selected + 1, L"second completion");
+	const auto sheet = std::make_unique<CPropTypes>();
+	const auto type = std::make_unique<STypeConfig>();
+	type->SetCompletionMethod(selected);
+	sheet->SetTypeData(*type);
+	CPropTypesSupport support(*sheet);
+	const auto descriptor = support.Describe(STR_PROPTYPE_SUPPORT, IDD_PROP_SUPPORT);
+	const auto open = [&] {
+		return WindowHolder{ ::CreateDialogParamW(descriptor.hInstance, descriptor.pszTemplate,
+			nullptr, descriptor.pfnDlgProc, cxx::WindowMessage::ToLong(&descriptor)) };
+	};
+
+	{
+		const auto page = open();
+		ASSERT_TRUE(page);
+		const auto combo = ::GetDlgItem(page.get(), IDC_COMBO_HOKAN_TYPE);
+		ASSERT_TRUE(combo);
+		ASSERT_EQ(selected, TypeMethodList::Selected(combo));
+		EXPECT_EQ(FALSE, descriptor.pfnDlgProc(page.get(), WM_INITDIALOG, 0, 0));
+		EXPECT_EQ(FALSE, descriptor.pfnDlgProc(page.get(), WM_NOTIFY, 0, 0));
+		NMHDR notification{};
+		notification.code = PSN_SETACTIVE;
+		::SendMessageW(page.get(), WM_NOTIFY, 0, cxx::WindowMessage::ToLong(&notification));
+		EXPECT_EQ(ID_PROPTYPE_PAGENUM_SUPPORT, sheet->GetPageNum());
+
+		method.reset();
+		notification.code = PSN_KILLACTIVE;
+		::SendMessageW(page.get(), WM_NOTIFY, 0, cxx::WindowMessage::ToLong(&notification));
+		sheet->GetTypeData(*type);
+		EXPECT_EQ(selected, type->Completion().Method());
+	}
+
+	const auto reopened = open();
+	ASSERT_TRUE(reopened);
+	const auto combo = ::GetDlgItem(reopened.get(), IDC_COMBO_HOKAN_TYPE);
+	EXPECT_EQ(0, TypeMethodList::Selected(combo));
+	::SendMessageW(combo, CB_SETCURSEL, cxx::WindowMessage::ToWord(-1), 0);
+	EXPECT_FALSE(TypeMethodList::Selected(combo).has_value());
+}
+
+TEST_F(CShareDataTest, CommonSettingsRetryReplacesTheTemporaryKeywordSnapshot)
+{
+	struct Draft final : CPropCommon {
+		void DeleteSet(int set)
+		{
+			for (auto& assignment : m_keywordAssignments) assignment.Remove(set);
+		}
+		void ToggleGrouping()
+		{
+			auto& tabs = m_Common.m_sTabBar;
+			tabs.m_bDispTabWnd = !AppliedTabsGrouped();
+			tabs.m_bDispTabWndMultiWin = FALSE;
+		}
+	};
+
+	auto& data = *pcShareData->GetDllShareDataPtr();
+	const int savedCount = data.TypeCount();
+	const auto savedTabs = data.CommonSettings().m_sTabBar;
+	legacy::shareddata::OpenSharedDataCapabilities(data).SettingsWriter().SetTypeCount(0); // The standalone dialog has only its temporary type.
+	const auto draft = std::make_unique<Draft>();
+	const bool grouped = legacy::shareddata::OpenSharedDataCapabilities(data).Settings().GroupsTabsInOneWindow();
+	ASSERT_EQ(grouped, draft->AppliedTabsGrouped());
+	int sets[MAX_KEYWORDSET_PER_TYPE]{ 1, 2, 3 };
+	EXPECT_TRUE(draft->InitData(sets, L"first", L"txt"));
+	draft->DeleteSet(1);
+	sets[0] = 4;
+	EXPECT_TRUE(draft->InitData(sets, L"second", L"log"));
+	draft->DeleteSet(2);
+	draft->ToggleGrouping();
+	EXPECT_EQ(grouped, draft->AppliedTabsGrouped());
+	EXPECT_FALSE(draft->ApplyData()); // A temporary type needs its destination.
+	EXPECT_TRUE(draft->ApplyData(sets));
+	EXPECT_EQ(3, sets[0]);
+	EXPECT_EQ(-1, sets[1]);
+	EXPECT_EQ(2, sets[2]);
+	EXPECT_NE(grouped, draft->AppliedTabsGrouped());
+	EXPECT_FALSE(draft->ApplyData(sets));
+
+	EXPECT_TRUE(draft->InitData());
+	legacy::shareddata::OpenSharedDataCapabilities(data).SettingsWriter().SetTypeCount(MAX_TYPES + 1);
+	EXPECT_FALSE(draft->InitData());
+	EXPECT_FALSE(draft->ApplyData());
+	data.EditCommonSettings().m_sTabBar = savedTabs;
+	legacy::shareddata::OpenSharedDataCapabilities(data).SettingsWriter().SetTypeCount(savedCount);
+}
+
+TEST(TypeConfigMini, RevalidatesTheTypeAndItsExtensionsAfterConfirmation)
+{
+	auto type = std::make_unique<STypeConfig>();
+	type->SetIdentity(0, 17);
+	type->SetName(L"Example");
+	type->SetExtensions(L"txt;log");
+	type->SetEncoding(SEncodingConfig(false, CODE_UTF8, EEolType::line_feed, true));
+	STypeConfigMini published{};
+	published.UpdateFrom(*type);
+	const auto selected = published;
+	const WCHAR localized[MAX_TYPES_NAME] = L"例";
+	published.SetLocalizedName(localized);
+	EXPECT_STREQ(L"例", published.Name());
+	EXPECT_STREQ(L"Example", selected.Name());
+	EXPECT_TRUE(published.HasSameAssociation(selected));
+	type->SetExtensions(L"txt");
+	published.UpdateFrom(*type);
+	EXPECT_FALSE(published.HasSameAssociation(selected));
+	type->SetExtensions(selected.Extensions());
+	type->SetIdentity(type->Index(), type->Id() + 1);
+	published.UpdateFrom(*type);
+	EXPECT_FALSE(published.HasSameAssociation(selected));
+	published.Retire();
+	EXPECT_EQ(0, published.Id());
+	EXPECT_STREQ(L"", published.Name());
+	EXPECT_STREQ(L"", published.Extensions());
+	EXPECT_TRUE(published.Encoding().BomFor(CODE_UTF8));
+}
+
+TEST_F(CShareDataTest, CommonSettingsDoNotOverwriteATypeThatChangedId)
+{
+	auto& data = *pcShareData->GetDllShareDataPtr();
+	const int savedCount = data.TypeCount();
+	auto& basis = data.BaseType();
+	const int savedId = basis.Id();
+	const auto savedMini = data.TypeSummaries()[0];
+	const auto savedKeywords = std::to_array(basis.Syntax().KeywordSets());
+	legacy::shareddata::OpenSharedDataCapabilities(data).SettingsWriter().SetTypeCount(1);
+	basis.SetIdentity(basis.Index(), 12);
+	data.TypeSummaries()[0].UpdateFrom(data.BaseType());
+
+	const auto draft = std::make_unique<CPropCommon>();
+	EXPECT_TRUE(draft->InitData());
+	basis.SetIdentity(basis.Index(), 13);
+	auto changed = savedKeywords;
+	changed[0] = 42;
+	basis.SetKeywordSets(changed);
+	EXPECT_FALSE(draft->ApplyData());
+	EXPECT_EQ(13, basis.Id());
+	EXPECT_EQ(42, basis.Syntax().KeywordSets()[0]);
+	basis.SetIdentity(basis.Index(), -1);
+	EXPECT_FALSE(draft->InitData());
+	EXPECT_FALSE(draft->ApplyData());
+	basis.SetIdentity(basis.Index(), savedId);
+	data.TypeSummaries()[0] = savedMini;
+	basis.SetKeywordSets(savedKeywords);
+	legacy::shareddata::OpenSharedDataCapabilities(data).SettingsWriter().SetTypeCount(savedCount);
+}
+
+TEST(CShareDataProfile, ExportNameIsBoundedBeforeOpeningAnyDialog)
+{
+	auto draft = std::make_unique<CommonSetting>();
+	CImpExpKeybind keyFile(*draft);
+	keyFile.SetBaseName(L"abc/def:?*");
+	EXPECT_EQ(L"abc／def___.key", keyFile.GetFileName());
+	keyFile.SetBaseName(std::wstring(_MAX_PATH * 2, L'A'));
+	EXPECT_LT(keyFile.GetFileName().size(), static_cast<size_t>(_MAX_PATH));
+}
+
+TEST(AutoMarkHistory, NavigationStopsAtBothEndsAndAddingReplacesTheCurrentBranch)
+{
+	CAutoMarkMgr history;
+	ASSERT_FALSE(history.CheckCurrent());
+	EXPECT_FALSE(history.PrevValid());
+	EXPECT_FALSE(history.NextValid());
+	const CMarkMgr::CMark first(CLogicPoint(2, 3));
+	const CMarkMgr::CMark second(CLogicPoint(4, 9));
+	EXPECT_EQ(first, CMarkMgr::CMark(CLogicPoint(0, 3)));
+	EXPECT_NE(first, second);
+	history.Add(first);
+	history.Add(second);
+	EXPECT_FALSE(history.CheckCurrent());
+	ASSERT_TRUE(history.PrevValid());
+	EXPECT_EQ(second, history.GetCurrent());
+	EXPECT_FALSE(history.NextValid());
+	EXPECT_EQ(second, history.GetCurrent());
+	ASSERT_TRUE(history.PrevValid());
+	EXPECT_FALSE(history.PrevValid());
+	EXPECT_EQ(first, history.GetCurrent());
+	ASSERT_TRUE(history.NextValid());
+	ASSERT_TRUE(history.PrevValid());
+	history.Add(history.GetCurrent());
+	ASSERT_EQ(1, history.Count());
+	ASSERT_TRUE(history.PrevValid());
+	EXPECT_EQ(2, history.GetCurrent().GetPosition().x);
+	EXPECT_EQ(3, history.GetCurrent().GetPosition().y);
+	history.SetMax(0);
+	EXPECT_EQ(0, history.GetMax());
+	EXPECT_FALSE(history.CheckCurrent());
+	EXPECT_FALSE(history.CheckPrev());
+	EXPECT_FALSE(history.CheckNext());
+}
+
+TEST(TagJumpHistory, FullStackDropsOnlyTheOldestSourceAndKeepsSearchOptions)
+{
+	SShare_TagJump history{};
+	history.Reset();
+	history.SetMatchOptions(true, false);
+	const auto source = ::GetDesktopWindow();
+	for (int i = 0; i <= MAX_TAGJUMPNUM; ++i) {
+		history.Push({source, CLogicPoint(CLogicInt(i), CLogicInt(i + 1))});
+	}
+	EXPECT_EQ(MAX_TAGJUMPNUM, history.Count());
+	EXPECT_EQ(1, history.Top());
+	for (int i = MAX_TAGJUMPNUM; i > 0; --i) {
+		const auto jump = history.Pop();
+		ASSERT_TRUE(jump);
+		EXPECT_EQ(source, jump->Source());
+		EXPECT_EQ(CLogicInt(i), jump->Position().GetX2());
+		EXPECT_EQ(CLogicInt(i + 1), jump->Position().GetY2());
+	}
+	EXPECT_FALSE(history.Pop());
+	EXPECT_TRUE(history.IgnoreCase());
+	EXPECT_FALSE(history.PartialMatch());
+	history.Reset();
+	EXPECT_EQ(0, history.Top());
+	EXPECT_FALSE(history.IgnoreCase());
+}
+
+TEST_F(CShareDataTest, TagJumpProfileBoundsOnlyTheKeywordHistory)
+{
+	struct Profile : CShareData_IO { using CShareData_IO::ShareData_IO_Other; };
+	auto& data = *pcShareData->GetDllShareDataPtr();
+	const auto before = std::make_unique<SShare_TagJump>(data.TagJumps());
+	const auto commands = data.History().Commands().size();
+	CDataProfile input;
+	input.SetReadingMode();
+	input.SetProfileData(L"Other", L"_TagJumpKeyword_Counts", MAX_TAGJUMP_KEYWORD + 1);
+	input.SetProfileData(L"Other", L"m_bTagJumpICase", 1);
+	input.SetProfileData(L"Other", L"m_bTagJumpAnyWhere", 1);
+	Profile::ShareData_IO_Other(input, data);
+	EXPECT_EQ(MAX_TAGJUMP_KEYWORD, data.TagJumps().KeywordCount());
+	EXPECT_TRUE(data.TagJumps().IgnoreCase());
+	EXPECT_TRUE(data.TagJumps().PartialMatch());
+	CDataProfile invalid;
+	invalid.SetReadingMode();
+	invalid.SetProfileData(L"Other", L"_TagJumpKeyword_Counts", -1);
+	Profile::ShareData_IO_Other(invalid, data);
+	EXPECT_EQ(0, data.TagJumps().KeywordCount());
+	EXPECT_EQ(commands, data.History().Commands().size());
+	data.TagJumps() = *before;
+}
+
+TEST_F(CShareDataTest, RepeatedKeywordAdvancesOnlyItsOwnSequence)
+{
+	auto& data = *pcShareData->GetDllShareDataPtr();
+	auto& history = data.SearchHistory();
+	auto& search = data.EditCommonSettings().m_sSearch;
+	const auto initial = std::make_unique<SShare_SearchKeywords>(history);
+	const auto searchSequence = search.m_nSearchKeySequence;
+	const auto replaceSequence = search.m_nReplaceKeySequence;
+	history.m_aSearchKeys.clear();
+	history.m_aReplaceKeys.clear();
+
+	CSearchKeywordManager keywords;
+	keywords.AddToSearchKeyArr(L"same");
+	keywords.AddToSearchKeyArr(L"same");
+	EXPECT_EQ(searchSequence + 2, search.m_nSearchKeySequence);
+	EXPECT_EQ(replaceSequence, search.m_nReplaceKeySequence);
+	EXPECT_EQ(1, history.m_aSearchKeys.size());
+	if (history.m_aSearchKeys.size() == 1) EXPECT_STREQ(L"same", history.m_aSearchKeys[0].c_str());
+	keywords.AddToReplaceKeyArr(L"second");
+	EXPECT_EQ(searchSequence + 2, search.m_nSearchKeySequence);
+	EXPECT_EQ(replaceSequence + 1, search.m_nReplaceKeySequence);
+	EXPECT_EQ(1, history.m_aReplaceKeys.size());
+	if (history.m_aReplaceKeys.size() == 1) EXPECT_STREQ(L"second", history.m_aReplaceKeys[0].c_str());
+
+	history = *initial;
+	search.m_nSearchKeySequence = searchSequence;
+	search.m_nReplaceKeySequence = replaceSequence;
+}
+
+TEST(CShareDataProfile, AcceleratorResolvesOnlyInsideItsOwnKeyTable)
+{
+	CommonSetting_KeyBind keys{};
+	keys.m_nKeyNameArrNum = 2;
+	keys.m_VKeyToKeyNameArr[VK_F4] = 1;
+	keys.m_pKeyNameArr[1].SetKeyCode(VK_F4);
+	keys.m_pKeyNameArr[1].Assign(_CTRL, F_FILEOPEN);
+	const auto accelerator = MAKEWORD(VK_F4, _CTRL);
+	EXPECT_EQ(F_FILEOPEN, CKeyBind::GetFuncCode(accelerator, keys));
+	EXPECT_EQ(F_DEFAULT, CKeyBind::GetFuncCode(MAKEWORD(VK_F4, 8), keys));
+	EXPECT_EQ(F_DEFAULT, CKeyBind::GetFuncCodeAt(keys.m_pKeyNameArr[1], -1));
+
+	keys.m_VKeyToKeyNameArr[VK_F4] = 0;
+	keys.m_pKeyNameArr[0].Assign(_CTRL, F_FILESAVE);
+	EXPECT_EQ(F_DEFAULT, CKeyBind::GetFuncCode(accelerator, keys));
+	EXPECT_EQ(F_FILESAVE, CKeyBind::GetFuncCode(MAKEWORD(0, _CTRL), keys));
+	keys.m_VKeyToKeyNameArr[VK_F4] = 255;
+	EXPECT_EQ(F_DEFAULT, CKeyBind::GetFuncCode(accelerator, keys));
+	keys.m_nKeyNameArrNum = 101; // The last slot is reserved.
+	EXPECT_EQ(F_DEFAULT, CKeyBind::GetFuncCode(MAKEWORD(0, _CTRL), keys));
+}
+
+TEST_F(CShareDataTest, F4DefaultsAndAccessKeysFollowAppliedSettings)
+{
+	auto& settings = pcShareData->GetDllShareDataPtr()->EditCommonSettings();
+	auto& tabs = settings.m_sTabBar;
+	const auto previous = tabs;
+	const bool parentheses = settings.m_sMainMenu.m_bMainMenuKeyParentheses;
+	tabs.m_bDispTabWnd = TRUE;
+	tabs.m_bDispTabWndMultiWin = FALSE;
+	tabs.m_bTab_CloseOneWin = FALSE;
+	EXPECT_EQ(F_WINCLOSE, CKeyBind::GetDefFuncCode(VK_F4, _CTRL));
+	EXPECT_EQ(F_GROUPCLOSE, CKeyBind::GetDefFuncCode(VK_F4, _ALT));
+	tabs.m_bTab_CloseOneWin = TRUE;
+	EXPECT_EQ(F_WINCLOSE, CKeyBind::GetDefFuncCode(VK_F4, _ALT));
+	tabs.m_bDispTabWndMultiWin = TRUE;
+	EXPECT_EQ(F_FILECLOSE, CKeyBind::GetDefFuncCode(VK_F4, _CTRL));
+
+	settings.m_sMainMenu.m_bMainMenuKeyParentheses = true;
+	const auto first = CKeyBind::MakeMenuLabel(L"A", L"B");
+	EXPECT_EQ(L"Open(&O)...", CKeyBind::MakeMenuLabel(L"Open...", L"O"));
+	EXPECT_EQ(L"Open(&O)", CKeyBind::MakeMenuLabel(L"Open(O)", L"O"));
+	EXPECT_EQ(L"A(&B)", first);
+	settings.m_sMainMenu.m_bMainMenuKeyParentheses = false;
+	EXPECT_EQ(L"&open", CKeyBind::MakeMenuLabel(L"open", L"O"));
+	EXPECT_EQ(L"Open", CKeyBind::MakeMenuLabel(L"Open", nullptr));
+	settings.m_sMainMenu.m_bMainMenuKeyParentheses = parentheses;
+	tabs = previous;
+}
+
+TEST(CShareDataProfile, MruPreservesUnspecifiedCoordinatesAndReadsLegacyBookmarks)
+{
+	struct Profile : CShareData_IO { using CShareData_IO::ShareData_IO_Mru; };
+	auto history = std::make_unique<SShare_History>();
+	CDataProfile seed;
+	seed.SetReadingMode();
+	seed.SetProfileData(L"MRU", L"_MRU_Counts", 1);
+	seed.SetProfileData(L"MRU", L"MRU[00].nType", 42);
+	seed.SetProfileData(L"MRU", L"MRU[00].nViewLeftCol", 31);
+	seed.SetProfileData(L"MRU", L"MRU[00].nViewTopLine", 32);
+	seed.SetProfileData(L"MRU", L"MRU[00].nX", 12);
+	seed.SetProfileData(L"MRU", L"MRU[00].nY", 13);
+	Profile::ShareData_IO_Mru(seed, *history);
+	CDataProfile input;
+	input.SetReadingMode();
+	input.SetProfileData(L"MRU", L"_MRU_Counts", 1);
+	input.SetProfileData(L"MRU", L"MRU[00].szPath", L"sample.txt");
+	input.SetProfileData(L"MRU", L"MRU[00].szMark", L"1,3,7");
+	input.SetProfileData(L"MRU", L"MRU[00].nViewLeftCol", 20);
+	input.SetProfileData(L"MRU", L"MRU[00].nY", 27);
+	Profile::ShareData_IO_Mru(input, *history);
+	const auto check = [](const CDataProfile& saved) {
+		const auto read = [&saved](const WCHAR* key) {
+			std::wstring value;
+			EXPECT_TRUE(saved.GetProfileData(L"MRU", key, value));
+			return value;
+		};
+		EXPECT_EQ(L"sample.txt", read(L"MRU[00].szPath"));
+		EXPECT_EQ(L"1,3,7", read(L"MRU[00].szMark2"));
+		EXPECT_EQ(L"-1", read(L"MRU[00].nType"));
+		EXPECT_EQ(L"20", read(L"MRU[00].nViewLeftCol"));
+		EXPECT_EQ(L"32", read(L"MRU[00].nViewTopLine"));
+		EXPECT_EQ(L"12", read(L"MRU[00].nX"));
+		EXPECT_EQ(L"27", read(L"MRU[00].nY"));
+	};
+	CDataProfile output;
+	output.SetWritingMode();
+	Profile::ShareData_IO_Mru(output, *history);
+	check(output);
+	auto restored = std::make_unique<SShare_History>();
+	output.SetReadingMode();
+	Profile::ShareData_IO_Mru(output, *restored);
+	CDataProfile roundTrip;
+	roundTrip.SetWritingMode();
+	Profile::ShareData_IO_Mru(roundTrip, *restored);
+	check(roundTrip);
+}
+
+TEST(CShareDataProfile, DefaultKeyAndMacroRowsAreDisabledBeforeAnyAssignment)
+{
+	const KEYDATA key;
+	EXPECT_EQ(0, key.KeyCode());
+	EXPECT_STREQ(L"", key.Name());
+	for (size_t state = 0; state < 8; ++state) EXPECT_EQ(F_0, key.Function(state));
+
+	const MacroRec macro;
+	EXPECT_FALSE(macro.IsEnabled());
+	EXPECT_FALSE(macro.ReloadWhenExecute());
+	EXPECT_STREQ(L"", macro.Name());
+	EXPECT_STREQ(L"", macro.File());
+	EXPECT_STREQ(L"", macro.GetTitle());
+}
+
+TEST(CShareDataProfile, MacroTablePreservesOmittedFieldsAndFallsBackToTheFileName)
+{
+	struct Profile : CShareData_IO { using CShareData_IO::ShareData_IO_Macro; };
+	auto data = std::make_unique<CommonSetting_Macro>();
+	auto& record = data->m_MacroTable[2];
+	record = MacroRec::From(L"First", L"sample.mac", true);
+	CDataProfile input;
+	input.SetReadingMode();
+	input.SetProfileData(L"Macro", L"Name[002]", L"Edited");
+	Profile::ShareData_IO_Macro(input, *data);
+	EXPECT_STREQ(L"Edited", record.Name());
+	record = MacroRec::From(L"", record.File(), record.ReloadWhenExecute());
+	EXPECT_STREQ(L"sample.mac", record.GetTitle());
+	EXPECT_TRUE(record.ReloadWhenExecute());
+	CDataProfile saved;
+	saved.SetWritingMode();
+	Profile::ShareData_IO_Macro(saved, *data);
+	record = {};
+	saved.SetReadingMode();
+	Profile::ShareData_IO_Macro(saved, *data);
+	EXPECT_STREQ(L"", record.Name());
+	EXPECT_STREQ(L"sample.mac", record.File());
+	EXPECT_TRUE(record.IsEnabled());
+	EXPECT_TRUE(record.ReloadWhenExecute());
+}
+
+TEST_F(CShareDataTest, FunctionNamesFollowOnlyTheBoundSettings)
+{
+	auto& common = pcShareData->GetDllShareDataPtr()->EditCommonSettings();
+	auto& record = common.m_sMacro.m_MacroTable[0];
+	const auto original = record;
+	CFuncLookup lookup;
+	WCHAR name[MACRONAME_MAX]{};
+	record = MacroRec::From(L"Assigned", L"test.mac", false);
+	EXPECT_EQ(F_DISABLE, lookup.Pos2FuncCode(nsFuncCode::nFuncKindNum, 0, false));
+	lookup.Bind(common);
+	EXPECT_TRUE(lookup.Funccode2Name(F_USERMACRO_0, name, std::size(name)));
+	EXPECT_STREQ(L"Assigned", name);
+	record = MacroRec::From(L"", L"new.mac", true);
+	EXPECT_TRUE(lookup.Funccode2Name(F_USERMACRO_0, name, std::size(name)));
+	EXPECT_STREQ(L"new.mac", name);
+	EXPECT_FALSE(pcShareData->BeReloadWhenExecuteMacro(-1));
+	EXPECT_FALSE(pcShareData->BeReloadWhenExecuteMacro(MAX_CUSTMACRO));
+	record = original;
+}
+
+TEST_F(CShareDataTest, LegacyTypeProfileRoundTripsThroughTheSharedRecord)
+{
+	constexpr auto section = L"Types(04)";
+	CDataProfile input;
+	input.SetReadingMode();
+	// Keep the historical packed order and the persisted spelling of Repeart.
+	input.SetProfileData(section, L"nInts", L"4,127,2,6,1,4,0,1,0,1,2,0");
+	input.SetProfileData(section, L"id", 8231);
+	input.SetProfileData(section, L"szTypeName", L"保存済みの設定");
+	input.SetProfileData(section, L"szTypeExts", L"md,markdown");
+	input.SetProfileData(section, L"bgImgRepeartX", true);
+	input.SetProfileData(section, L"bgImgRepeartY", false);
+	input.SetProfileData(section, L"bgImgPosOffsetY", -7);
+	input.SetProfileData(section, L"bPriorCesu8", true);
+	input.SetProfileData(section, L"eDefaultCodetype", CODE_UTF8);
+	input.SetProfileData(section, L"eDefaultEoltype", EEolType::line_feed);
+	input.SetProfileData(section, L"bDefaultBom", true);
+	input.SetProfileData(section, L"nOutlineSortCol", 1);
+	input.SetProfileData(section, L"bOutlineSortDesc", true);
+	input.SetProfileData(section, L"C[CMT]", L"0,1,0a1b2c,d3e4f5,1");
+	input.SetProfileData(section, L"KDct[00]", L"1,単語,dict\\a,b.dic");
+	input.SetProfileData(section, L"KDct[01]", L"0,予備,dict\\disabled.dic");
+	auto original = std::make_unique<STypeConfig>();
+	CType_Markdown().InitTypeConfig(17, *original);
+	CShareData_IO::ShareData_IO_Type_One(input, *original, section);
+	auto transferred = std::make_unique<STypeConfig>(*original);
+	auto assigned = std::make_unique<STypeConfig>();
+	*assigned = *transferred;
+	CDataProfile saved;
+	saved.SetWritingMode();
+	CShareData_IO::ShareData_IO_Type_One(saved, *assigned, section);
+	for (const auto key : { L"nInts", L"id", L"szTypeName", L"szTypeExts",
+			L"bgImgRepeartX", L"bgImgRepeartY", L"bgImgPosOffsetY", L"bPriorCesu8", L"eDefaultCodetype",
+			L"eDefaultEoltype", L"bDefaultBom", L"nOutlineSortCol", L"bOutlineSortDesc", L"C[CMT]", L"KDct[00]", L"KDct[01]" }) {
+		std::wstring before, after;
+		ASSERT_TRUE(input.GetProfileData(section, key, before)) << key;
+		ASSERT_TRUE(saved.GetProfileData(section, key, after)) << key;
+		EXPECT_EQ(before, after) << key;
+	}
+	// Read the same saved section into a different language's defaults.
+	saved.SetReadingMode();
+	CType_Cpp().InitTypeConfig(2, *assigned);
+	CShareData_IO::ShareData_IO_Type_One(saved, *assigned, section);
+	STypeConfigMini published{};
+	published.UpdateFrom(*assigned);
+	EXPECT_EQ(8231, published.Id());
+	EXPECT_STREQ(L"保存済みの設定", published.Name());
+	EXPECT_STREQ(L"md,markdown", published.Extensions());
+	EXPECT_TRUE(published.Encoding().PrefersCesu8());
+	EXPECT_EQ(CODE_UTF8, published.Encoding().DefaultCode());
+	EXPECT_EQ(EEolType::line_feed, published.Encoding().DefaultEol());
+	EXPECT_TRUE(published.Encoding().DefaultBom());
+	const auto& comment = assigned->Syntax().Colors()[COLORIDX_COMMENT];
+	EXPECT_FALSE(comment.Visible());
+	EXPECT_EQ((SFontAttr{true, true}), comment.Font());
+	EXPECT_EQ((SColorAttr{0x0a1b2c, 0xd3e4f5}), comment.Colors());
+	const auto& dictionaries = assigned->Help().Dictionaries();
+	EXPECT_TRUE(dictionaries[0].Enabled());
+	EXPECT_STREQ(L"単語", dictionaries[0].Description());
+	EXPECT_STREQ(L"dict\\a,b.dic", dictionaries[0].Path().c_str());
+	EXPECT_FALSE(dictionaries[1].Enabled());
+	EXPECT_STREQ(L"予備", dictionaries[1].Description());
+	EXPECT_STREQ(L"dict\\disabled.dic", dictionaries[1].Path().c_str());
+}
+
+TEST(CShareDataProfile, PluginKeyNamesRoundTripThroughTheSelectedPluginTable)
+{
+	auto plugins = std::make_unique<CommonSetting_Plugin>();
+	wcscpy_s(plugins->m_PluginTable[2].m_szId, L"local");
+	CommonSetting_KeyBind keys{};
+	keys.m_nKeyNameArrNum = 1;
+	keys.m_VKeyToKeyNameArr[VK_F4] = 0;
+	keys.m_pKeyNameArr[0].SetKeyCode(VK_F4);
+	keys.m_pKeyNameArr[0].SetName(L"F4");
+	keys.m_pKeyNameArr[0].Assign(0, CPlug::GetPluginFunctionCode(2, 3));
+	CDataProfile profile;
+	profile.SetWritingMode();
+	CShareData_IO::IO_KeyBind(profile, keys, false, *plugins);
+	std::wstring record;
+	ASSERT_TRUE(profile.GetProfileData(L"KeyBind", L"KeyBind[000]", record));
+	EXPECT_NE(std::wstring::npos, record.find(L",local/03,"));
+	EXPECT_EQ(std::wstring::npos, record.find(L'\0'));
+
+	plugins->m_PluginTable[2].m_szId[0] = L'\0';
+	wcscpy_s(plugins->m_PluginTable[4].m_szId, L"local");
+	profile.SetReadingMode();
+	CShareData_IO::IO_KeyBind(profile, keys, false, *plugins);
+	EXPECT_EQ(CPlug::GetPluginFunctionCode(4, 3), keys.m_pKeyNameArr[0].Function(0));
+	plugins->m_PluginTable[4].m_szId[0] = L'\0';
+	CShareData_IO::IO_KeyBind(profile, keys, false, *plugins);
+	EXPECT_EQ(F_DEFAULT, keys.m_pKeyNameArr[0].Function(0));
+}
+
+TEST(CShareDataProfile, ExtendedWheelKeyFitsAndMalformedRecordsPreserveAssignments)
+{
+	CommonSetting_KeyBind keys{};
+	std::ranges::fill(keys.m_VKeyToKeyNameArr, 100);
+	ASSERT_EQ(std::size(keys.m_VKeyToKeyNameArr), VKEX_WHEEL_RIGHT + 1u);
+	ASSERT_TRUE(keys.IsKeyCode(VKEX_WHEEL_RIGHT));
+	EXPECT_FALSE(keys.IsKeyCode(-1));
+	EXPECT_FALSE(keys.IsKeyCode(VKEX_WHEEL_RIGHT + 1));
+	keys.m_nKeyNameArrNum = 1;
+	keys.m_VKeyToKeyNameArr[VKEX_WHEEL_RIGHT] = 0;
+	keys.m_pKeyNameArr[0].SetKeyCode(VKEX_WHEEL_RIGHT);
+	keys.m_pKeyNameArr[0].SetName(L"Wheel");
+	keys.m_pKeyNameArr[0].Assign(0, F_WHEELRIGHT);
+	CDataProfile profile;
+	profile.SetReadingMode();
+	profile.SetProfileData(L"KeyBind", L"KeyBind[000]", L"010B,0,0,0,0,0,0,0,0,bad");
+	profile.SetProfileData(L"KeyBind", L"KeyBind[001]", L"010A,0,0,incomplete");
+	const auto plugins = std::make_unique<CommonSetting_Plugin>();
+	CShareData_IO::IO_KeyBind(profile, keys, false, *plugins);
+	EXPECT_EQ(1, keys.m_nKeyNameArrNum);
+	EXPECT_EQ(F_WHEELRIGHT, keys.m_pKeyNameArr[0].Function(0));
+	const auto labels = CKeyBind::GetKeyStrList(1, keys.m_pKeyNameArr, F_WHEELRIGHT, FALSE);
+	ASSERT_EQ(1u, labels.size());
+	EXPECT_STREQ(L"Wheel", labels[0].GetStringPtr());
+}
+
+TEST(CShareDataProfile, FileTreeItemsKeepOnlyTheFieldsOfTheSelectedType)
+{
+	const auto folder = SFileTreeItem::Folder(L"group");
+	EXPECT_EQ(EFileTreeItemType_Folder, folder.Type());
+	EXPECT_TRUE(folder.Target().empty());
+	EXPECT_TRUE(folder.Pattern().empty());
+	const auto grep = SFileTreeItem::Grep(L"src", L"sources", L"*.cpp", false, true, true);
+	const auto child = grep.AtDepth(2);
+	EXPECT_EQ(0, grep.Depth());
+	EXPECT_EQ(2, child.Depth());
+	EXPECT_STREQ(L"*.cpp", child.Pattern().c_str());
+	EXPECT_FALSE(child.IgnoreHidden());
+	EXPECT_TRUE(child.IgnoreReadOnly());
+	EXPECT_TRUE(child.IgnoreSystem());
+	auto file = SFileTreeItem::File(L"main.cpp", L"entry");
+	EXPECT_TRUE(file.Pattern().empty());
+	EXPECT_FALSE(file.ReplacePath(std::wstring(SFileTreeItem::TextCapacity, L'x')));
+	EXPECT_STREQ(L"main.cpp", file.Target().c_str());
+	EXPECT_TRUE(file.ReplacePath(L"new.cpp"));
+	EXPECT_STREQ(L"new.cpp", file.Target().c_str());
+	EXPECT_STREQ(L"entry", file.Label().c_str());
+}
+
+TEST(CShareDataProfile, FileTreeRejectsOversizeWithoutReplacingThePreviousTree)
+{
+	SFileTree tree{};
+	tree.ResetItems();
+	ASSERT_EQ(1u, tree.Items().size());
+	std::vector<SFileTreeItem> items(SFileTree::MaxItems + 1);
+	EXPECT_FALSE(tree.ReplaceItems(items));
+	ASSERT_EQ(1u, tree.Items().size());
+	EXPECT_STREQ(L".", tree.Items().front().Target().c_str());
+	items.pop_back();
+	EXPECT_TRUE(tree.ReplaceItems(items));
+	EXPECT_EQ(items.size(), tree.Items().size());
 }
 
 TEST(CShareDataProfile, DarkModeDefaultAndExistingValues)
@@ -1840,6 +2906,37 @@ TEST(CShareDataProfile, DarkModeDefaultAndExistingValues)
 	// Existing profiles retain an explicitly saved setting.
 	EXPECT_THAT(ReadDarkModeFromProfile(L"0"), IsFalse());
 	EXPECT_THAT(ReadDarkModeFromProfile(L"1"), IsTrue());
+}
+
+TEST(CShareDataProfile, MainMenuSeparatesResourceLinesFromProfileEntries)
+{
+	auto plugins = std::make_unique<CommonSetting_Plugin>();
+	auto menu = std::make_unique<CommonSetting_MainMenu>();
+	menu->m_nMainMenuNum = 1;
+	menu->m_cMainMenuTbl[0] = CMainMenu::Create(T_LEAF, F_FILEOPEN, 0, L'O');
+	CDataProfile profile;
+	profile.SetReadingMode();
+	std::vector<std::wstring> resource;
+	CShareData_IO::IO_MainMenu(profile, &resource, *menu, false, *plugins);
+	EXPECT_EQ(1, menu->m_nMainMenuNum);
+	EXPECT_EQ(F_FILEOPEN, menu->m_cMainMenuTbl[0].Command());
+
+	resource = { L"1", L"0,0,30102,,,File", L"1,0,30101," };
+	CShareData_IO::IO_MainMenu(profile, &resource, *menu, false, *plugins);
+	ASSERT_EQ(2, menu->m_nMainMenuNum);
+	EXPECT_TRUE(menu->m_bMainMenuKeyParentheses);
+	EXPECT_EQ(L',', menu->m_cMainMenuTbl[0].Key()[0]);
+	EXPECT_STREQ(L"File", menu->m_cMainMenuTbl[0].Name());
+	EXPECT_EQ(L'\0', menu->m_cMainMenuTbl[1].Key()[0]);
+	EXPECT_EQ(1, menu->m_cMainMenuTbl[1].Level());
+
+	profile.SetProfileData(L"MainMenu", L"nMainMenuNum", L"2");
+	profile.SetProfileData(L"MainMenu", L"MM[000]", L"0,0,30102,O,Open");
+	CShareData_IO::IO_MainMenu(profile, *menu, false, *plugins);
+	EXPECT_EQ(L'O', menu->m_cMainMenuTbl[0].Key()[0]);
+	EXPECT_STREQ(L"Open", menu->m_cMainMenuTbl[0].Name());
+	EXPECT_EQ(F_INVALID, menu->m_cMainMenuTbl[1].Command());
+	EXPECT_EQ(-1, menu->m_nMenuTopIdx[1]);
 }
 
 TEST(CShareDataProfile, MainMenuMissingVersionStartsHistoricalMigrations)
@@ -1897,7 +2994,7 @@ constexpr std::array kPreV6FileMenu = {
 bool MenuContainsFunction(const CommonSetting_MainMenu& menu, EFunctionCode function)
 {
 	for (int index = 0; index < menu.m_nMainMenuNum; ++index) {
-		if (menu.m_cMainMenuTbl[index].m_nFunc == function) return true;
+		if (menu.m_cMainMenuTbl[index].Command() == function) return true;
 	}
 	return false;
 }
@@ -1913,13 +3010,8 @@ std::unique_ptr<CommonSetting_MainMenu> MakePreV6DefaultFromResource(const Commo
 	}
 	for (int index = 0; index < kPreV6FileItemCount; ++index) {
 		const auto& source = kPreV6FileMenu[static_cast<std::size_t>(index)];
-		auto& target = menu->m_cMainMenuTbl[index];
-		target.m_nType = source.GetType();
-		target.m_nFunc = source.m_eFuncCode;
-		target.m_nLevel = source.m_nLevel;
-		target.m_sKey[0] = static_cast<WCHAR>(source.m_chAccessKey);
-		target.m_sKey[1] = L'\0';
-		target.m_sName[0] = L'\0';
+		menu->m_cMainMenuTbl[index] = CMainMenu::Create(source.GetType(), source.m_eFuncCode,
+			source.m_nLevel, static_cast<WCHAR>(source.m_chAccessKey));
 	}
 	menu->m_nMainMenuNum -= kResourceFileItemCount - kPreV6FileItemCount;
 	for (int top = 0; top < MAX_MAINMENU_TOP; ++top) {
@@ -1940,11 +3032,11 @@ std::unique_ptr<CommonSetting_MainMenu> MakeKnownV7DefaultFromResource(const Com
 bool RemoveHistoricalMenuItem(CommonSetting_MainMenu& menu, EFunctionCode function, bool removePreviousSeparator)
 {
 	for (int index = 0; index < menu.m_nMainMenuNum; ++index) {
-		if (menu.m_cMainMenuTbl[index].m_nFunc != function) continue;
+		if (menu.m_cMainMenuTbl[index].Command() != function) continue;
 		int first = index;
 		int count = 1;
 		if (removePreviousSeparator && index > 0
-			&& menu.m_cMainMenuTbl[index - 1].m_nType == T_SEPARATOR) {
+			&& menu.m_cMainMenuTbl[index - 1].Type() == T_SEPARATOR) {
 			first = index - 1;
 			count = 2;
 		}
@@ -1964,35 +3056,15 @@ bool SplitMainMenuOpenRecent(CommonSetting_MainMenu& menu)
 {
 	for (int index = 0; index + 3 < menu.m_nMainMenuNum; ++index) {
 		auto* items = &menu.m_cMainMenuTbl[index];
-		if (items[0].m_nFunc != EFunctionCode(F_FILE_OPENRECENT_SUBMENU)
-			|| items[1].m_nFunc != F_FOLDER_USED_RECENTLY
-			|| items[2].m_nType != T_SEPARATOR
-			|| items[3].m_nFunc != F_FILE_USED_RECENTLY) continue;
-		const int level = items[0].m_nLevel;
-		items[0].m_nType = T_NODE;
-		items[0].m_nFunc = EFunctionCode(F_FILE_RCNTFILE_SUBMENU);
-		items[0].m_nLevel = level;
-		items[0].m_sKey[0] = L'F';
-		items[0].m_sKey[1] = L'\0';
-		items[0].m_sName[0] = L'\0';
-		items[1].m_nType = T_SPECIAL;
-		items[1].m_nFunc = F_FILE_USED_RECENTLY;
-		items[1].m_nLevel = level + 1;
-		items[1].m_sKey[0] = L'\0';
-		items[1].m_sKey[1] = L'\0';
-		items[1].m_sName[0] = L'\0';
-		items[2].m_nType = T_NODE;
-		items[2].m_nFunc = EFunctionCode(F_FILE_RCNTFLDR_SUBMENU);
-		items[2].m_nLevel = level;
-		items[2].m_sKey[0] = L'D';
-		items[2].m_sKey[1] = L'\0';
-		items[2].m_sName[0] = L'\0';
-		items[3].m_nType = T_SPECIAL;
-		items[3].m_nFunc = F_FOLDER_USED_RECENTLY;
-		items[3].m_nLevel = level + 1;
-		items[3].m_sKey[0] = L'\0';
-		items[3].m_sKey[1] = L'\0';
-		items[3].m_sName[0] = L'\0';
+		if (items[0].Command() != EFunctionCode(F_FILE_OPENRECENT_SUBMENU)
+			|| items[1].Command() != F_FOLDER_USED_RECENTLY
+			|| items[2].Type() != T_SEPARATOR
+			|| items[3].Command() != F_FILE_USED_RECENTLY) continue;
+		const int level = items[0].Level();
+		items[0] = CMainMenu::Create(T_NODE, EFunctionCode(F_FILE_RCNTFILE_SUBMENU), level, L'F');
+		items[1] = CMainMenu::Create(T_SPECIAL, F_FILE_USED_RECENTLY, level + 1);
+		items[2] = CMainMenu::Create(T_NODE, EFunctionCode(F_FILE_RCNTFLDR_SUBMENU), level, L'D');
+		items[3] = CMainMenu::Create(T_SPECIAL, F_FOLDER_USED_RECENTLY, level + 1);
 		return true;
 	}
 	return false;
@@ -2003,9 +3075,12 @@ std::unique_ptr<CommonSetting_MainMenu> MakeHistoricalDefaultForVersion(
 {
 	auto menu = MakeKnownV7DefaultFromResource(resource);
 	struct Addition {
-		int version;
-		EFunctionCode function;
-		bool previousSeparator;
+		constexpr Addition(int addedVersion, EFunctionCode command, bool hasPreviousSeparator) noexcept
+			: version(addedVersion), function(command), previousSeparator(hasPreviousSeparator) {}
+
+		const int version;
+		const EFunctionCode function;
+		const bool previousSeparator;
 	};
 	constexpr std::array additions{
 		Addition{ 1, F_FILENEW_NEWWINDOW, false }, Addition{ 1, F_CHG_CHARSET, false },
@@ -2031,11 +3106,11 @@ void ExpectSameMenuModel(const CommonSetting_MainMenu& expected, const CommonSet
 	EXPECT_EQ(expected.m_bMainMenuKeyParentheses, actual.m_bMainMenuKeyParentheses);
 	for (int top = 0; top < MAX_MAINMENU_TOP; ++top) EXPECT_EQ(expected.m_nMenuTopIdx[top], actual.m_nMenuTopIdx[top]);
 	for (int index = 0; index < expected.m_nMainMenuNum; ++index) {
-		EXPECT_EQ(expected.m_cMainMenuTbl[index].m_nType, actual.m_cMainMenuTbl[index].m_nType) << index;
-		EXPECT_EQ(expected.m_cMainMenuTbl[index].m_nFunc, actual.m_cMainMenuTbl[index].m_nFunc) << index;
-		EXPECT_EQ(expected.m_cMainMenuTbl[index].m_nLevel, actual.m_cMainMenuTbl[index].m_nLevel) << index;
-		EXPECT_STREQ(expected.m_cMainMenuTbl[index].m_sKey, actual.m_cMainMenuTbl[index].m_sKey) << index;
-		EXPECT_STREQ(expected.m_cMainMenuTbl[index].m_sName, actual.m_cMainMenuTbl[index].m_sName) << index;
+		EXPECT_EQ(expected.m_cMainMenuTbl[index].Type(), actual.m_cMainMenuTbl[index].Type()) << index;
+		EXPECT_EQ(expected.m_cMainMenuTbl[index].Command(), actual.m_cMainMenuTbl[index].Command()) << index;
+		EXPECT_EQ(expected.m_cMainMenuTbl[index].Level(), actual.m_cMainMenuTbl[index].Level()) << index;
+		EXPECT_STREQ(expected.m_cMainMenuTbl[index].Key(), actual.m_cMainMenuTbl[index].Key()) << index;
+		EXPECT_STREQ(expected.m_cMainMenuTbl[index].Name(), actual.m_cMainMenuTbl[index].Name()) << index;
 	}
 }
 }
@@ -2048,12 +3123,8 @@ namespace {
 		menu->m_nMainMenuNum = static_cast<int>(items.size());
 		int i = 0;
 		for (const auto& item : items) {
-			menu->m_cMainMenuTbl[i].m_nType    = item.GetType();
-			menu->m_cMainMenuTbl[i].m_nFunc    = item.m_eFuncCode;
-			menu->m_cMainMenuTbl[i].m_nLevel   = item.m_nLevel;
-			menu->m_cMainMenuTbl[i].m_sKey[0]  = static_cast<WCHAR>(item.m_chAccessKey);
-			menu->m_cMainMenuTbl[i].m_sKey[1]  = L'\0';
-			menu->m_cMainMenuTbl[i].m_sName[0] = L'\0';
+			menu->m_cMainMenuTbl[i] = CMainMenu::Create(item.GetType(), item.m_eFuncCode,
+				item.m_nLevel, static_cast<WCHAR>(item.m_chAccessKey));
 			++i;
 		}
 		return menu;
@@ -2071,9 +3142,9 @@ TEST(CShareDataProfile, MainMenuVersion7OpenFolderMigrationIsIdempotent)
 
 	ASSERT_TRUE(CShareData_IO::AddMainMenuItemIfMissing(*menu, 30997, 30102, L'F', false, false));
 	EXPECT_EQ(beforeCount + 1, menu->m_nMainMenuNum);
-	EXPECT_EQ(EFunctionCode(30997), menu->m_cMainMenuTbl[2].m_nFunc);
-	EXPECT_EQ(1, menu->m_cMainMenuTbl[2].m_nLevel);
-	EXPECT_EQ(L'F', menu->m_cMainMenuTbl[2].m_sKey[0]);
+	EXPECT_EQ(EFunctionCode(30997), menu->m_cMainMenuTbl[2].Command());
+	EXPECT_EQ(1, menu->m_cMainMenuTbl[2].Level());
+	EXPECT_EQ(L'F', menu->m_cMainMenuTbl[2].Key()[0]);
 
 	// Replaying the version-7 migration must not add a second Open Folder entry.
 	EXPECT_FALSE(CShareData_IO::AddMainMenuItemIfMissing(*menu, 30997, 30102, L'F', false, false));
@@ -2082,17 +3153,17 @@ TEST(CShareDataProfile, MainMenuVersion7OpenFolderMigrationIsIdempotent)
 
 TEST_F(CShareDataTest, MainMenuHistoricalMigrationsBuildTheRealV7DefaultAndPreserveFreshV8File)
 {
-	const auto& resource = GetDllShareData().m_Common.m_sMainMenu;
+	const auto& resource = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu;
 	auto v7 = MakeKnownV7DefaultFromResource(resource);
 
 	ASSERT_EQ(kKnownV7FileMenu.size(), std::size_t(41));
 	for (int index = 0; index < static_cast<int>(kKnownV7FileMenu.size()); ++index) {
 		const auto& expected = kKnownV7FileMenu[static_cast<std::size_t>(index)];
 		const auto& actual = v7->m_cMainMenuTbl[index];
-		EXPECT_EQ(expected.GetType(), actual.m_nType) << index;
-		EXPECT_EQ(expected.m_eFuncCode, actual.m_nFunc) << index;
-		EXPECT_EQ(expected.m_nLevel, actual.m_nLevel) << index;
-		EXPECT_EQ(static_cast<WCHAR>(expected.m_chAccessKey), actual.m_sKey[0]) << index;
+		EXPECT_EQ(expected.GetType(), actual.Type()) << index;
+		EXPECT_EQ(expected.m_eFuncCode, actual.Command()) << index;
+		EXPECT_EQ(expected.m_nLevel, actual.Level()) << index;
+		EXPECT_EQ(static_cast<WCHAR>(expected.m_chAccessKey), actual.Key()[0]) << index;
 	}
 
 	// Every historical addition, including the resource omissions that motivated
@@ -2114,9 +3185,9 @@ TEST_F(CShareDataTest, MainMenuHistoricalMigrationsBuildTheRealV7DefaultAndPrese
 	auto fresh = std::make_unique<CommonSetting_MainMenu>(resource);
 	CShareData_IO::ApplyMainMenuHistoricalAdditions(*fresh, 0);
 	for (int index = 0; index < 46; ++index) {
-		EXPECT_EQ(resource.m_cMainMenuTbl[index].m_nType, fresh->m_cMainMenuTbl[index].m_nType) << index;
-		EXPECT_EQ(resource.m_cMainMenuTbl[index].m_nFunc, fresh->m_cMainMenuTbl[index].m_nFunc) << index;
-		EXPECT_EQ(resource.m_cMainMenuTbl[index].m_nLevel, fresh->m_cMainMenuTbl[index].m_nLevel) << index;
+		EXPECT_EQ(resource.m_cMainMenuTbl[index].Type(), fresh->m_cMainMenuTbl[index].Type()) << index;
+		EXPECT_EQ(resource.m_cMainMenuTbl[index].Command(), fresh->m_cMainMenuTbl[index].Command()) << index;
+		EXPECT_EQ(resource.m_cMainMenuTbl[index].Level(), fresh->m_cMainMenuTbl[index].Level()) << index;
 	}
 	EXPECT_TRUE(MenuContainsFunction(*fresh, F_TOGGLE_MARKDOWN_PREVIEW));
 
@@ -2130,22 +3201,27 @@ TEST_F(CShareDataTest, MainMenuHistoricalMigrationsBuildTheRealV7DefaultAndPrese
 
 TEST_F(CShareDataTest, MainMenuVersion8MigratesRecognizedDefaultsFromEveryPriorVersion)
 {
-	auto v8 = GetDllShareData().m_Common.m_sMainMenu;
+	auto v8 = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu;
 	CShareData_IO::ApplyMainMenuHistoricalAdditions(v8, 0);
 	for (int storedVersion = 0; storedVersion <= 7; ++storedVersion) {
-		auto menu = MakeHistoricalDefaultForVersion(GetDllShareData().m_Common.m_sMainMenu, storedVersion);
+		auto menu = MakeHistoricalDefaultForVersion(pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu, storedVersion);
 		ASSERT_TRUE(CShareData_IO::MigrateKnownMainMenuDefaultToV8(*menu, storedVersion)) << storedVersion;
 		ExpectSameMenuModel(v8, *menu);
 		EXPECT_FALSE(CShareData_IO::MigrateKnownMainMenuDefaultToV8(*menu, storedVersion)) << storedVersion;
 	}
 }
 
+static void RenameMenuItem(CMainMenu& entry, std::wstring_view caption)
+{
+	entry = CMainMenu::Create(entry.Type(), entry.Command(), entry.Level(), entry.Key()[0], caption);
+}
+
 TEST_F(CShareDataTest, MainMenuVersion8PreservesCustomizedModelsFromEveryPriorVersion)
 {
-	const auto& v8 = GetDllShareData().m_Common.m_sMainMenu;
+	const auto& v8 = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu;
 	for (int storedVersion = 0; storedVersion <= 7; ++storedVersion) {
 		auto menu = MakeHistoricalDefaultForVersion(v8, storedVersion);
-		menu->m_cMainMenuTbl[menu->m_nMenuTopIdx[1]].m_sName[0] = L'X';
+		RenameMenuItem(menu->m_cMainMenuTbl[menu->m_nMenuTopIdx[1]], L"X");
 		const auto before = *menu;
 		EXPECT_FALSE(CShareData_IO::MigrateKnownMainMenuDefaultToV8(*menu, storedVersion)) << storedVersion;
 		ExpectSameMenuModel(before, *menu);
@@ -2155,32 +3231,32 @@ TEST_F(CShareDataTest, MainMenuVersion8PreservesCustomizedModelsFromEveryPriorVe
 
 TEST_F(CShareDataTest, MainMenuVersion7FullDefaultFingerprintIsStable)
 {
-	const auto menu = MakeKnownV7DefaultFromResource(GetDllShareData().m_Common.m_sMainMenu);
+	const auto menu = MakeKnownV7DefaultFromResource(pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu);
 	constexpr std::uint64_t kExpectedFingerprint = UINT64_C(812474938483209018);
 	EXPECT_EQ(kExpectedFingerprint, CShareData_IO::MainMenuModelFingerprint(*menu));
 }
 
 TEST_F(CShareDataTest, MainMenuVersion8RewritesOnlyTheCompleteKnownV7DefaultAndIsIdempotent)
 {
-	const auto v8 = GetDllShareData().m_Common.m_sMainMenu;
+	const auto v8 = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu;
 	auto menu = MakeKnownV7DefaultFromResource(v8);
 	auto expectedV8 = std::make_unique<CommonSetting_MainMenu>(v8);
 	CShareData_IO::ApplyMainMenuHistoricalAdditions(*expectedV8, 0);
 
 	ASSERT_TRUE(CShareData_IO::MigrateMainMenuV7DefaultToV8(*menu));
-	EXPECT_EQ(EFunctionCode(F_OPEN_WORKSPACE), menu->m_cMainMenuTbl[6].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_FILE_OPENRECENT_SUBMENU), menu->m_cMainMenuTbl[7].m_nFunc);
-	EXPECT_EQ(F_RECENT_WORKSPACE_LIST, menu->m_cMainMenuTbl[8].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_ADD_FOLDER_TO_WORKSPACE), menu->m_cMainMenuTbl[10].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_SAVE_WORKSPACE_AS), menu->m_cMainMenuTbl[11].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_DUPLICATE_WORKSPACE), menu->m_cMainMenuTbl[12].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_CLOSE_ACTIVE_EDITOR), menu->m_cMainMenuTbl[18].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_CLOSE_WORKSPACE), menu->m_cMainMenuTbl[19].m_nFunc);
-	EXPECT_EQ(EFunctionCode(F_EXITALL), menu->m_cMainMenuTbl[22].m_nFunc);
+	EXPECT_EQ(EFunctionCode(F_OPEN_WORKSPACE), menu->m_cMainMenuTbl[6].Command());
+	EXPECT_EQ(EFunctionCode(F_FILE_OPENRECENT_SUBMENU), menu->m_cMainMenuTbl[7].Command());
+	EXPECT_EQ(F_RECENT_WORKSPACE_LIST, menu->m_cMainMenuTbl[8].Command());
+	EXPECT_EQ(EFunctionCode(F_ADD_FOLDER_TO_WORKSPACE), menu->m_cMainMenuTbl[10].Command());
+	EXPECT_EQ(EFunctionCode(F_SAVE_WORKSPACE_AS), menu->m_cMainMenuTbl[11].Command());
+	EXPECT_EQ(EFunctionCode(F_DUPLICATE_WORKSPACE), menu->m_cMainMenuTbl[12].Command());
+	EXPECT_EQ(EFunctionCode(F_CLOSE_ACTIVE_EDITOR), menu->m_cMainMenuTbl[18].Command());
+	EXPECT_EQ(EFunctionCode(F_CLOSE_WORKSPACE), menu->m_cMainMenuTbl[19].Command());
+	EXPECT_EQ(EFunctionCode(F_EXITALL), menu->m_cMainMenuTbl[22].Command());
 	// The File run no longer carries a second recent-folder surface; Open Recent
 	// at index 7 is the only one, so the next top-level menu starts at 46.
 	EXPECT_FALSE(MenuContainsFunction(*menu, EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)));
-	EXPECT_EQ(EFunctionCode(34053), menu->m_cMainMenuTbl[46].m_nFunc);
+	EXPECT_EQ(EFunctionCode(34053), menu->m_cMainMenuTbl[46].Command());
 	EXPECT_EQ(46, menu->m_nMenuTopIdx[1]);
 	ExpectSameMenuModel(*expectedV8, *menu);
 	const int count = menu->m_nMainMenuNum;
@@ -2190,12 +3266,14 @@ TEST_F(CShareDataTest, MainMenuVersion8RewritesOnlyTheCompleteKnownV7DefaultAndI
 
 TEST_F(CShareDataTest, MainMenuVersion8DoesNotRewriteAnyCustomizedV7Model)
 {
-	auto menu = MakeKnownV7DefaultFromResource(GetDllShareData().m_Common.m_sMainMenu);
-	menu->m_cMainMenuTbl[1].m_sName[0] = L'X';
-	menu->m_cMainMenuTbl[2].m_sKey[0] = L'X';
-	menu->m_cMainMenuTbl[3].m_nType = T_NODE;
+	auto menu = MakeKnownV7DefaultFromResource(pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu);
+	RenameMenuItem(menu->m_cMainMenuTbl[1], L"X");
+	auto& rekeyed = menu->m_cMainMenuTbl[2];
+	rekeyed = CMainMenu::Create(rekeyed.Type(), rekeyed.Command(), rekeyed.Level(), L'X', rekeyed.Name());
+	auto& node = menu->m_cMainMenuTbl[3];
+	node = CMainMenu::Create(T_NODE, node.Command(), node.Level(), node.Key()[0], node.Name());
 	std::swap(menu->m_cMainMenuTbl[4], menu->m_cMainMenuTbl[5]);
-	menu->m_cMainMenuTbl[menu->m_nMenuTopIdx[1]].m_sName[0] = L'X'; // customization outside File
+	RenameMenuItem(menu->m_cMainMenuTbl[menu->m_nMenuTopIdx[1]], L"X"); // customization outside File
 	const auto before = *menu;
 	EXPECT_FALSE(CShareData_IO::MigrateMainMenuV7DefaultToV8(*menu));
 	ExpectSameMenuModel(before, *menu);
@@ -2204,7 +3282,7 @@ TEST_F(CShareDataTest, MainMenuVersion8DoesNotRewriteAnyCustomizedV7Model)
 TEST_F(CShareDataTest, MainMenuVersion8DoesNotRewriteV7InsertionOrDeletion)
 {
 	for (const bool insert : { false, true }) {
-		auto menu = MakeKnownV7DefaultFromResource(GetDllShareData().m_Common.m_sMainMenu);
+		auto menu = MakeKnownV7DefaultFromResource(pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu);
 		if (insert) {
 			for (int index = menu->m_nMainMenuNum - 1; index >= 1; --index) {
 				menu->m_cMainMenuTbl[index + 1] = menu->m_cMainMenuTbl[index];
@@ -2225,7 +3303,7 @@ TEST_F(CShareDataTest, MainMenuVersion8DoesNotRewriteV7InsertionOrDeletion)
 
 TEST_F(CShareDataTest, MainMenuVersion8FreshResourceIsNotRewritten)
 {
-	const auto before = GetDllShareData().m_Common.m_sMainMenu;
+	const auto before = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu;
 	auto menu = std::make_unique<CommonSetting_MainMenu>(before);
 	EXPECT_FALSE(CShareData_IO::MigrateMainMenuV7DefaultToV8(*menu));
 	ExpectSameMenuModel(before, *menu);
@@ -2267,10 +3345,10 @@ TEST(CShareDataProfile, MainMenuVersion9DropsTheRecentFolderSubmenuOpenRecentAlr
 
 	// The surviving Open Recent node and its projection keep their positions, the
 	// items after the removed pair close the gap, and Edit's top index follows.
-	EXPECT_EQ(EFunctionCode(F_FILE_OPENRECENT_SUBMENU), menu->m_cMainMenuTbl[2].m_nFunc);
-	EXPECT_EQ(F_RECENT_WORKSPACE_LIST, menu->m_cMainMenuTbl[3].m_nFunc);
-	EXPECT_EQ(EFunctionCode(30180), menu->m_cMainMenuTbl[4].m_nFunc);
-	EXPECT_EQ(EFunctionCode(31380), menu->m_cMainMenuTbl[5].m_nFunc);
+	EXPECT_EQ(EFunctionCode(F_FILE_OPENRECENT_SUBMENU), menu->m_cMainMenuTbl[2].Command());
+	EXPECT_EQ(F_RECENT_WORKSPACE_LIST, menu->m_cMainMenuTbl[3].Command());
+	EXPECT_EQ(EFunctionCode(30180), menu->m_cMainMenuTbl[4].Command());
+	EXPECT_EQ(EFunctionCode(31380), menu->m_cMainMenuTbl[5].Command());
 	EXPECT_EQ(0, menu->m_nMenuTopIdx[0]);
 	EXPECT_EQ(6, menu->m_nMenuTopIdx[1]);
 
@@ -2301,8 +3379,7 @@ TEST(CShareDataProfile, MainMenuVersion9KeepsARenamedRecentFolderSubmenu)
 {
 	// A user-supplied caption is a customization; removing the node would discard it.
 	auto menu = MakeV8FileMenuWithRedundantRecentFolder();
-	menu->m_cMainMenuTbl[5].m_sName[0] = L'X';
-	menu->m_cMainMenuTbl[5].m_sName[1] = L'\0';
+	RenameMenuItem(menu->m_cMainMenuTbl[5], L"X");
 	const auto before = *menu;
 	EXPECT_FALSE(CShareData_IO::RemoveMainMenuRedundantRecentFolderSubmenu(*menu));
 	ExpectSameMenuModel(before, *menu);
@@ -2327,7 +3404,7 @@ TEST(CShareDataProfile, MainMenuVersion9KeepsARecentFolderSubmenuHoldingExtraIte
 
 TEST_F(CShareDataTest, MainMenuVersion9FreshResourceHasNoRedundantRecentFolderSubmenu)
 {
-	const auto before = GetDllShareData().m_Common.m_sMainMenu;
+	const auto before = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sMainMenu;
 	EXPECT_FALSE(MenuContainsFunction(before, EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)));
 	auto menu = std::make_unique<CommonSetting_MainMenu>(before);
 	EXPECT_FALSE(CShareData_IO::RemoveMainMenuRedundantRecentFolderSubmenu(*menu));
@@ -2356,29 +3433,29 @@ TEST(CShareDataProfile, MainMenuVersion6MergesTheTwoMruSubmenusIntoOneOpenRecent
 	EXPECT_THAT(menu->m_nMainMenuNum, Eq(nBeforeNum));
 	EXPECT_THAT(menu->m_nMenuTopIdx[0], Eq(0));
 
-	EXPECT_THAT(menu->m_cMainMenuTbl[2].m_nType,  Eq(T_NODE));
-	EXPECT_THAT(menu->m_cMainMenuTbl[2].m_nFunc,  Eq(EFunctionCode(F_FILE_OPENRECENT_SUBMENU)));
-	EXPECT_THAT(menu->m_cMainMenuTbl[2].m_nLevel, Eq(1));
-	EXPECT_THAT(menu->m_cMainMenuTbl[2].m_sKey[0], Eq(L'R'));
+	EXPECT_THAT(menu->m_cMainMenuTbl[2].Type(),  Eq(T_NODE));
+	EXPECT_THAT(menu->m_cMainMenuTbl[2].Command(),  Eq(EFunctionCode(F_FILE_OPENRECENT_SUBMENU)));
+	EXPECT_THAT(menu->m_cMainMenuTbl[2].Level(), Eq(1));
+	EXPECT_THAT(menu->m_cMainMenuTbl[2].Key()[0], Eq(L'R'));
 	// 名前が空のときだけストリングテーブルの訳語が使われる。
-	EXPECT_THAT(menu->m_cMainMenuTbl[2].m_sName, StrEq(L""));
+	EXPECT_THAT(menu->m_cMainMenuTbl[2].Name(), StrEq(L""));
 
-	EXPECT_THAT(menu->m_cMainMenuTbl[3].m_nType,  Eq(T_SPECIAL));
-	EXPECT_THAT(menu->m_cMainMenuTbl[3].m_nFunc,  Eq(F_FOLDER_USED_RECENTLY));
-	EXPECT_THAT(menu->m_cMainMenuTbl[3].m_nLevel, Eq(2));
+	EXPECT_THAT(menu->m_cMainMenuTbl[3].Type(),  Eq(T_SPECIAL));
+	EXPECT_THAT(menu->m_cMainMenuTbl[3].Command(),  Eq(F_FOLDER_USED_RECENTLY));
+	EXPECT_THAT(menu->m_cMainMenuTbl[3].Level(), Eq(2));
 
-	EXPECT_THAT(menu->m_cMainMenuTbl[4].m_nType,  Eq(T_SEPARATOR));
-	EXPECT_THAT(menu->m_cMainMenuTbl[4].m_nFunc,  Eq(F_SEPARATOR));
-	EXPECT_THAT(menu->m_cMainMenuTbl[4].m_nLevel, Eq(2));
+	EXPECT_THAT(menu->m_cMainMenuTbl[4].Type(),  Eq(T_SEPARATOR));
+	EXPECT_THAT(menu->m_cMainMenuTbl[4].Command(),  Eq(F_SEPARATOR));
+	EXPECT_THAT(menu->m_cMainMenuTbl[4].Level(), Eq(2));
 
-	EXPECT_THAT(menu->m_cMainMenuTbl[5].m_nType,  Eq(T_SPECIAL));
-	EXPECT_THAT(menu->m_cMainMenuTbl[5].m_nFunc,  Eq(F_FILE_USED_RECENTLY));
-	EXPECT_THAT(menu->m_cMainMenuTbl[5].m_nLevel, Eq(2));
+	EXPECT_THAT(menu->m_cMainMenuTbl[5].Type(),  Eq(T_SPECIAL));
+	EXPECT_THAT(menu->m_cMainMenuTbl[5].Command(),  Eq(F_FILE_USED_RECENTLY));
+	EXPECT_THAT(menu->m_cMainMenuTbl[5].Level(), Eq(2));
 
 	// 直後の区切り線と、前後の項目は触らない。
-	EXPECT_THAT(menu->m_cMainMenuTbl[1].m_nFunc, Eq(EFunctionCode(30190)));
-	EXPECT_THAT(menu->m_cMainMenuTbl[6].m_nType, Eq(T_SEPARATOR));
-	EXPECT_THAT(menu->m_cMainMenuTbl[6].m_nLevel, Eq(1));
+	EXPECT_THAT(menu->m_cMainMenuTbl[1].Command(), Eq(EFunctionCode(30190)));
+	EXPECT_THAT(menu->m_cMainMenuTbl[6].Type(), Eq(T_SEPARATOR));
+	EXPECT_THAT(menu->m_cMainMenuTbl[6].Level(), Eq(1));
 
 	// 二度目は該当する並びが無いので何も起きない。
 	EXPECT_THAT(CShareData_IO::MergeMainMenuOpenRecent(*menu), IsFalse());
@@ -2396,8 +3473,8 @@ TEST(CShareDataProfile, MainMenuVersion6LeavesACustomizedMenuUntouched)
 		SMenuItem{ 2, 29002 },
 	});
 	EXPECT_THAT(CShareData_IO::MergeMainMenuOpenRecent(*reordered), IsFalse());
-	EXPECT_THAT(reordered->m_cMainMenuTbl[1].m_nFunc, Eq(EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)));
-	EXPECT_THAT(reordered->m_cMainMenuTbl[3].m_nFunc, Eq(EFunctionCode(F_FILE_RCNTFILE_SUBMENU)));
+	EXPECT_THAT(reordered->m_cMainMenuTbl[1].Command(), Eq(EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)));
+	EXPECT_THAT(reordered->m_cMainMenuTbl[3].Command(), Eq(EFunctionCode(F_FILE_RCNTFILE_SUBMENU)));
 
 	// 「最近使ったフォルダー」だけを消したメニューも対象外。
 	auto filesOnly = MakeMainMenu({
@@ -2407,8 +3484,8 @@ TEST(CShareDataProfile, MainMenuVersion6LeavesACustomizedMenuUntouched)
 		SMenuItem{ 1, 1 },
 	});
 	EXPECT_THAT(CShareData_IO::MergeMainMenuOpenRecent(*filesOnly), IsFalse());
-	EXPECT_THAT(filesOnly->m_cMainMenuTbl[1].m_nFunc, Eq(EFunctionCode(F_FILE_RCNTFILE_SUBMENU)));
-	EXPECT_THAT(filesOnly->m_cMainMenuTbl[2].m_nFunc, Eq(F_FILE_USED_RECENTLY));
+	EXPECT_THAT(filesOnly->m_cMainMenuTbl[1].Command(), Eq(EFunctionCode(F_FILE_RCNTFILE_SUBMENU)));
+	EXPECT_THAT(filesOnly->m_cMainMenuTbl[2].Command(), Eq(F_FILE_USED_RECENTLY));
 
 	// 階層が食い違う並びも対象外。
 	auto flattened = MakeMainMenu({
@@ -2419,7 +3496,7 @@ TEST(CShareDataProfile, MainMenuVersion6LeavesACustomizedMenuUntouched)
 		SMenuItem{ 2, 29003 },
 	});
 	EXPECT_THAT(CShareData_IO::MergeMainMenuOpenRecent(*flattened), IsFalse());
-	EXPECT_THAT(flattened->m_cMainMenuTbl[1].m_nFunc, Eq(EFunctionCode(F_FILE_RCNTFILE_SUBMENU)));
+	EXPECT_THAT(flattened->m_cMainMenuTbl[1].Command(), Eq(EFunctionCode(F_FILE_RCNTFILE_SUBMENU)));
 }
 
 /*!
@@ -2466,10 +3543,10 @@ TEST_F(CShareDataTest, GetMacroFilename001)
  */
 TEST_F(CShareDataTest, GetMacroFilename002)
 {
-	auto& shareData = ::GetDllShareData();
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 
-	sMacro.m_MacroTable[2].m_szFile[0] = L'\0';
+	sMacro.m_MacroTable[2] = {};
 	EXPECT_THAT(pcShareData->GetMacroFilename(2, nullptr, 0), Eq(0));
 }
 
@@ -2480,13 +3557,13 @@ TEST_F(CShareDataTest, GetMacroFilename002)
  */
 TEST_F(CShareDataTest, GetMacroFilename003)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 	std::wstring buffer(_MAX_PATH, L'\0');
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 	const auto testFilePath = GetIniFileName().replace_filename(L"test.mac"s);
-	::wcscpy_s(sMacro.m_MacroTable[3].m_szFile, testFilePath.c_str());
+	sMacro.m_MacroTable[3] = MacroRec::From(L"", testFilePath.c_str(), false);
 
 	EXPECT_THAT(pcShareData->GetMacroFilename(3, nullptr, 0), Eq(-std::ssize(testFilePath.native())));
 
@@ -2496,7 +3573,7 @@ TEST_F(CShareDataTest, GetMacroFilename003)
 	EXPECT_THAT(pcShareData->GetMacroFilename(3, std::data(buffer), int(std::size(testFilePath.native()))), Eq(-std::ssize(testFilePath.native())));
 
 	// 共有データを元に戻す
-	::wcscpy_s(sMacro.m_MacroTable[1].m_szFile, L"");
+	sMacro.m_MacroTable[3] = {};
 }
 
 /*!
@@ -2506,15 +3583,15 @@ TEST_F(CShareDataTest, GetMacroFilename003)
  */
 TEST_F(CShareDataTest, GetMacroFilename004)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 	std::wstring buffer(_MAX_PATH, L'\0');
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 	const std::wstring macroFolder{ sMacro.m_szMACROFOLDER };
 	::wcscpy_s(sMacro.m_szMACROFOLDER, L".");
 	const auto testFilePath = GetIniFileName().remove_filename() / L"." / L"test.mac";
-	::wcscpy_s(sMacro.m_MacroTable[4].m_szFile, L"test.mac");
+	sMacro.m_MacroTable[4] = MacroRec::From(L"", L"test.mac", false);
 
 	EXPECT_THAT(pcShareData->GetMacroFilename(4, nullptr, 0), Eq(-std::ssize(testFilePath.native())));
 
@@ -2524,7 +3601,7 @@ TEST_F(CShareDataTest, GetMacroFilename004)
 	EXPECT_THAT(pcShareData->GetMacroFilename(4, std::data(buffer), int(std::size(testFilePath.native()))), Eq(-std::ssize(testFilePath.native())));
 
 	// 共有データを元に戻す
-	::wcscpy_s(sMacro.m_MacroTable[4].m_szFile, L"");
+	sMacro.m_MacroTable[4] = {};
 	::wcscpy_s(sMacro.m_szMACROFOLDER, macroFolder.c_str());
 }
 
@@ -2535,16 +3612,16 @@ TEST_F(CShareDataTest, GetMacroFilename004)
  */
 TEST_F(CShareDataTest, GetMacroFilename005)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 	std::wstring buffer(_MAX_PATH * 2, L'\0');
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 	const std::wstring macroFolder{ sMacro.m_szMACROFOLDER };
 	const std::filesystem::path tooLongPath{ std::format(LR"(C:\{:a<256})", L'a') };	// 259文字のパスを作る（MAX_PATHに収まる限界長。）
 	::wcsncpy_s(sMacro.m_szMACROFOLDER, tooLongPath.c_str(), _TRUNCATE);
 	const auto testFilePath = tooLongPath / L"test.mac";
-	::wcscpy_s(sMacro.m_MacroTable[5].m_szFile, L"test.mac");
+	sMacro.m_MacroTable[5] = MacroRec::From(L"", L"test.mac", false);
 
 	EXPECT_THAT(pcShareData->GetMacroFilename(5, nullptr, 0), Eq(-std::ssize(testFilePath.native())));
 
@@ -2554,7 +3631,7 @@ TEST_F(CShareDataTest, GetMacroFilename005)
 	EXPECT_THAT(pcShareData->GetMacroFilename(5, std::data(buffer), int(std::size(testFilePath.native()))), Eq(-std::ssize(testFilePath.native())));
 
 	// 共有データを元に戻す
-	::wcscpy_s(sMacro.m_MacroTable[5].m_szFile, L"");
+	sMacro.m_MacroTable[5] = {};
 	::wmemset(sMacro.m_szMACROFOLDER, 0, std::size(sMacro.m_szMACROFOLDER));
 	::wcscpy_s(sMacro.m_szMACROFOLDER, macroFolder.c_str());
 }
@@ -2566,14 +3643,17 @@ TEST_F(CShareDataTest, GetMacroFilename101)
 
 TEST_F(CShareDataTest, GetMacroFilename102)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 	std::wstring buffer(_MAX_PATH, L'\0');
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 	const std::wstring macroFolder{ sMacro.m_szMACROFOLDER };
 	sMacro.m_szMACROFOLDER[0] = L'\0';
 
+	buffer.front() = L'#';
+	EXPECT_EQ(0, pcShareData->GetMacroFilename(MAX_CUSTMACRO, buffer.data(), static_cast<int>(buffer.size())));
+	EXPECT_EQ(L'#', buffer.front());
 	EXPECT_THAT(pcShareData->GetMacroFilename(MAX_CUSTMACRO, nullptr, 0), Eq(0)); // 👈バグです。インデックスに上限を上回る値を指定したときに、範囲外アクセスしています。
 
 	// 共有データを元に戻す
@@ -2587,11 +3667,11 @@ TEST_F(CShareDataTest, GetMacroFilename102)
  */
 TEST_F(CShareDataTest, BeReloadWhenExecuteMacro001)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
-	sMacro.m_MacroTable[1].m_szFile[0] = L'\0';
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
+	sMacro.m_MacroTable[1] = {};
 
 	EXPECT_THAT(pcShareData->BeReloadWhenExecuteMacro(1), IsFalse());
 }
@@ -2603,19 +3683,17 @@ TEST_F(CShareDataTest, BeReloadWhenExecuteMacro001)
  */
 TEST_F(CShareDataTest, BeReloadWhenExecuteMacro002)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 	const auto testFilePath = GetExeFileName().replace_filename(L"test.mac"s);
-	::wcscpy_s(sMacro.m_MacroTable[2].m_szFile, testFilePath.c_str());
-	sMacro.m_MacroTable[2].m_bReloadWhenExecute = true;
+	sMacro.m_MacroTable[2] = MacroRec::From(L"", testFilePath.c_str(), true);
 
 	EXPECT_THAT(pcShareData->BeReloadWhenExecuteMacro(2), IsTrue());
 
 	// 共有データを元に戻す
-	::wcscpy_s(sMacro.m_MacroTable[2].m_szFile, L"");
-	sMacro.m_MacroTable[2].m_bReloadWhenExecute = false;
+	sMacro.m_MacroTable[2] = {};
 }
 
 /*!
@@ -2625,18 +3703,17 @@ TEST_F(CShareDataTest, BeReloadWhenExecuteMacro002)
  */
 TEST_F(CShareDataTest, BeReloadWhenExecuteMacro003)
 {
-	auto& shareData = GetDllShareData();
+	auto& shareData = *pcShareData->GetDllShareDataPtr();
 
 	// テストのために共有データを弄る
-	auto& sMacro = shareData.m_Common.m_sMacro;
+	auto& sMacro = shareData.EditCommonSettings().m_sMacro;
 	const auto testFilePath = GetExeFileName().replace_filename(L"test.mac"s);
-	::wcscpy_s(sMacro.m_MacroTable[3].m_szFile, testFilePath.c_str());
-	sMacro.m_MacroTable[3].m_bReloadWhenExecute = false;
+	sMacro.m_MacroTable[3] = MacroRec::From(L"", testFilePath.c_str(), false);
 
 	EXPECT_THAT(pcShareData->BeReloadWhenExecuteMacro(3), IsFalse());
 
 	// 共有データを元に戻す
-	::wcscpy_s(sMacro.m_MacroTable[3].m_szFile, L"");
+	sMacro.m_MacroTable[3] = {};
 }
 
 TEST_F(CShareDataTest, BeReloadWhenExecuteMacro101)
@@ -2652,30 +3729,35 @@ TEST_F(CShareDataTest, BeReloadWhenExecuteMacro102)
 TEST_F(CShareDataTest, CShareDataLockCounter001)
 {
 	const auto hInstance = ::GetModuleHandleW(nullptr);
-	const auto hWndDummy = ::CreateWindowExW(0, WC_STATIC, L"ダミーウインドウ", 0, 1, 1, 1, 1, HWND(nullptr), HMENU(nullptr), hInstance, nullptr);
+	WindowHolder windowHolder{ ::CreateWindowExW(0, WC_STATIC, L"ダミーウインドウ", 0, 1, 1, 1, 1,
+		nullptr, nullptr, hInstance, nullptr) };
+	ASSERT_TRUE(windowHolder);
 
-	WindowHolder windowHolder{ hWndDummy };
+	auto initial = std::make_unique<CShareDataLockCounter>();
+	ASSERT_EQ(1, CShareDataLockCounter::GetLockCounter());
 
-	auto& shareData = GetDllShareData();
-
-	// 最初にロックする
-	shareData.m_nLockCount = 1;
-
-	EXPECT_THAT(CShareDataLockCounter::GetLockCounter(), shareData.m_nLockCount);
-
-	// 別スレッドでロック解除する
-	std::jthread t([&shareData] {
-		// WaitLockでダイアログを表示するまで2000mxなので、少し余裕を持って2500ms待つ
+	// 本物のロックを別スレッドで手放す。共有カウンターに直接書き込まない。
+	std::jthread worker([lock = std::move(initial)] {
 		::Sleep(2500);
-
-		shareData.m_nLockCount = 0;	// ロック解除
+		EXPECT_NE(lock, nullptr);
 	});
 
-	// ロック解除待ちを実行する
-	CShareDataLockCounter* pLock = nullptr;
-	CShareDataLockCounter::WaitLock(hWndDummy, &pLock);
+	{
+		const auto acquired = CShareDataLockCounter::Acquire(windowHolder.get());
+		ASSERT_NE(nullptr, acquired);
+		EXPECT_EQ(1, CShareDataLockCounter::GetLockCounter());
+	}
+	EXPECT_EQ(0, CShareDataLockCounter::GetLockCounter());
+	EXPECT_TRUE(CShareDataLockCounter::WaitUntilUnlocked(windowHolder.get()));
+	EXPECT_EQ(0, CShareDataLockCounter::GetLockCounter());
+}
 
-	delete pLock;	// ここの設計は見直すべき。
+TEST_F(CShareDataTest, InterruptedSettingsWaitDoesNotTakeThePrintLock)
+{
+	CShareDataLockCounter held;
+	::PostQuitMessage(0);
+	EXPECT_EQ(nullptr, CShareDataLockCounter::Acquire(nullptr));
+	EXPECT_EQ(1, CShareDataLockCounter::GetLockCounter());
 }
 
 } // namespace env

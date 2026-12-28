@@ -1,6 +1,8 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include "util/os.h"
+#include "cxx/WindowMessage.hpp"
 #include "markdown/CMarkdownPreviewWnd.h"
 #include <windowsx.h>
 #include <algorithm>
@@ -56,16 +58,7 @@ bool CMarkdownPreviewWnd::CopySelection()
 	const auto text = SelectedText();
 	if (text.empty()) return false;
 	if (m_copySink) { const auto sink = m_copySink; return sink(text); }
-	const auto memory = ::GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
-	if (!memory) return false;
-	auto* target = static_cast<wchar_t*>(::GlobalLock(memory));
-	if (!target) { ::GlobalFree(memory); return false; }
-	std::copy(text.begin(), text.end(), target); target[text.size()] = 0;
-	::GlobalUnlock(memory);
-	if (!::OpenClipboard(m_hWnd)) { ::GlobalFree(memory); return false; }
-	const bool copied = ::EmptyClipboard() && ::SetClipboardData(CF_UNICODETEXT, memory);
-	::CloseClipboard(); if (!copied) ::GlobalFree(memory);
-	return copied;
+	return PublishUnicodeClipboardText(m_hWnd, text);
 }
 void CMarkdownPreviewWnd::SetFindCallback(std::function<void(PreviewFindAction)> callback)
 {
@@ -108,11 +101,13 @@ PreviewFindResult CMarkdownPreviewWnd::FindText(std::wstring_view query, bool pr
 	m_selectionCaret = m_selectionAnchor + query.size();
 	// Text offsets follow reading order, while table paint lines are ordered by
 	// geometry. A user-requested find does one bounded pass to reveal its match.
-	for (const auto& line : m_lines) {
-		if (line.textOffset != std::wstring::npos && line.textOffset <= m_selectionAnchor
-			&& m_selectionAnchor < line.textOffset + line.text.size()) {
-			ScrollTo(std::max(0, line.top - ScaleDip(20)), false); break;
-		}
+	const auto match = std::find_if(m_lines.cbegin(), m_lines.cend(),
+		[anchor = m_selectionAnchor](const RenderLine& line) {
+			return line.textOffset != std::wstring::npos && line.textOffset <= anchor
+				&& anchor < line.textOffset + line.text.size();
+		});
+	if (match != m_lines.cend()) {
+		ScrollTo(std::max(0, match->Top() - ScaleDip(20)), false);
 	}
 	::InvalidateRect(m_hWnd, nullptr, FALSE);
 	return wrapped ? PreviewFindResult::Wrapped : PreviewFindResult::Found;
@@ -172,21 +167,21 @@ std::size_t CMarkdownPreviewWnd::HitText(POINT point, std::wstring* workspacePat
 	if (m_lines.empty() || !m_selectionAvailable) return 0;
 	point.y += m_scrollY;
 	auto first = std::lower_bound(m_lines.begin(), m_lines.end(), point.y,
-		[](const RenderLine& line, int y) { return line.top + line.height < y; });
+		[](const RenderLine& line, int y) { return line.Top() + line.height < y; });
 	if (first != m_lines.begin()) --first;
 	const auto dc = ::GetDC(m_hWnd);
 	if (!dc) return m_selectionCaret;
 	const RenderLine* closest{}; long long distance = LLONG_MAX;
 	for (auto it = first; it != m_lines.end(); ++it) {
-		if (closest && it->top > std::max<long>(point.y, closest->top + closest->height)) break;
+		if (closest && it->Top() > std::max<long>(point.y, closest->Top() + closest->height)) break;
 		if (it->textOffset == std::wstring::npos || it->text.empty()) continue;
 		const auto right = TextPositionX(dc, *it, it->text.size());
 		const auto dx = std::max({ 0L, it->left - point.x, point.x - right });
-		const auto dy = std::max({ 0L, it->top - point.y, point.y - (it->top + it->height) });
+		const auto dy = std::max({ 0L, it->Top() - point.y, point.y - (it->Top() + it->height) });
 		const auto current = static_cast<long long>(dy) * dy + static_cast<long long>(dx) * dx;
 		if (current < distance) { closest = &*it; distance = current; }
 	}
-	std::size_t result = point.y < m_lines.front().top ? 0 : m_selectionText.size();
+	std::size_t result = point.y < m_lines.front().Top() ? 0 : m_selectionText.size();
 	if (closest) {
 		std::size_t low = 0, high = closest->text.size();
 		while (low < high) {
@@ -195,17 +190,17 @@ std::size_t CMarkdownPreviewWnd::HitText(POINT point, std::wstring* workspacePat
 		}
 		// Character hit testing is stricter than caret snapping. A click in a
 		// row margin or just past its last glyph must not activate a link.
-		if (workspacePath && !distance && low && closest->blockIndex < m_document.blocks.size()
+		if (workspacePath && !distance && low && closest->blockIndex < m_document.Blocks().size()
 			&& point.x < TextPositionX(dc, *closest, closest->text.size())) {
 			const auto offset = closest->blockOffset + ScalarBoundary(closest->text, low - 1);
-			for (const auto& span : m_document.blocks[closest->blockIndex].inlineSpans) {
-				const auto start = span.start + closest->markerLength;
-				if (offset < start || offset - start >= span.length || !span.resource
-					|| span.resource->use != ResourceUse::Link
-					|| span.resource->disposition != ResourceDisposition::ResolvedWorkspace) continue;
+			for (const auto& span : m_document.Blocks()[closest->blockIndex].InlineSpans()) {
+				const auto start = span.Start() + closest->markerLength;
+				if (offset < start || offset - start >= span.Length() || !span.Resource()
+					|| span.Resource()->Use() != ResourceUse::Link
+					|| span.Resource()->Disposition() != ResourceDisposition::ResolvedWorkspace) continue;
 				// A fragment requires heading navigation. Do not silently drop it.
-				if (span.resource->original.find_first_of(L"?#") == std::wstring::npos)
-					*workspacePath = span.resource->resolvedPath;
+				if (span.Resource()->Original().find_first_of(L"?#") == std::wstring::npos)
+					*workspacePath = span.Resource()->ResolvedPath();
 				break;
 			}
 		}
@@ -216,7 +211,7 @@ std::size_t CMarkdownPreviewWnd::HitText(POINT point, std::wstring* workspacePat
 	return ScalarBoundary(m_selectionText, result);
 }
 
-bool CMarkdownPreviewWnd::HandleSelectionMessage(UINT message, WPARAM wParam, LPARAM lParam)
+bool CMarkdownPreviewWnd::HandleSelectionMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_CANCELMODE || message == WM_CAPTURECHANGED || message == WM_KILLFOCUS
 		|| (message == WM_SHOWWINDOW && wParam == FALSE)) { EndTextSelection(); return false; }
@@ -246,7 +241,10 @@ bool CMarkdownPreviewWnd::HandleSelectionMessage(UINT message, WPARAM wParam, LP
 		if (message == WM_LBUTTONUP) {
 			const bool activate = !target.empty() && target == m_pressedWorkspacePath;
 			EndTextSelection();
-			if (activate && m_workspaceLink) m_workspaceLink(std::move(target));
+			if (activate) {
+				// The host may close this preview while opening the link.
+				if (const auto callback = m_workspaceLink) callback(std::move(target));
+			}
 		}
 		return true;
 	}
@@ -255,8 +253,11 @@ bool CMarkdownPreviewWnd::HandleSelectionMessage(UINT message, WPARAM wParam, LP
 		const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
 		if (control && wParam == 'A') { SelectAllText(); return true; }
 		if (control && wParam == 'C') { copy(); return true; }
-		if (((control && wParam == 'F') || wParam == VK_F3) && m_findCallback) {
-			if (const auto callback = m_findCallback) callback(wParam != VK_F3 ? PreviewFindAction::Show
+		if ((control && wParam == 'F') || wParam == VK_F3) {
+			// The host may replace the callback or close this preview during dispatch.
+			const auto callback = m_findCallback;
+			if (!callback) return false;
+			callback(wParam != VK_F3 ? PreviewFindAction::Show
 				: shift ? PreviewFindAction::Previous : PreviewFindAction::Next);
 			return true;
 		}

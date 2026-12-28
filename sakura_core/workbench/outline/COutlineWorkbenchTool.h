@@ -6,12 +6,14 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "theme/CThemeService.h"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/rendering/FrameNativeSurfacePayloadAdapter.h"
 
 #include <CommCtrl.h>
 #include <cstdint>
+#include <optional>
 
 class CDlgFuncList;
 
@@ -31,29 +33,28 @@ enum class OutlineToolEvent : std::uint8_t {
 	Close,
 };
 
-struct OutlineToolLayout {
-	RECT bounds{};
-	unsigned int dpi = 96;
+//! Normalized client coordinates and DPI are committed together.
+class OutlineToolLayout final {
+public:
+	OutlineToolLayout() = default;
+	OutlineToolLayout( const RECT& contentRect, unsigned int dpi ) noexcept;
+	[[nodiscard]] const RECT& Bounds() const noexcept { return m_bounds; }
+	[[nodiscard]] unsigned int Dpi() const noexcept { return m_dpi; }
 
 	friend bool operator==( const OutlineToolLayout& left, const OutlineToolLayout& right ) noexcept
 	{
-		return left.bounds.left == right.bounds.left
-			&& left.bounds.top == right.bounds.top
-			&& left.bounds.right == right.bounds.right
-			&& left.bounds.bottom == right.bounds.bottom
-			&& left.dpi == right.dpi;
+		return left.m_dpi == right.m_dpi && ::EqualRect(&left.m_bounds, &right.m_bounds);
 	}
+
+private:
+	RECT m_bounds{};
+	unsigned int m_dpi = 96;
 };
 
 //! Pure lifecycle reducer. Closed is terminal and unsupported transitions are no-ops.
 [[nodiscard]] OutlineToolLifecycle AdvanceOutlineToolLifecycle(
 	OutlineToolLifecycle current,
 	OutlineToolEvent event ) noexcept;
-
-//! Normalizes host geometry before it reaches SetWindowPos.
-[[nodiscard]] OutlineToolLayout NormalizeOutlineToolLayout(
-	const RECT& contentRect,
-	unsigned int dpi ) noexcept;
 
 //! A created outline child stays visible while its panel is visible, even when the
 //! editor remains focused.  Activation controls keyboard focus, not visibility.
@@ -82,7 +83,7 @@ public:
 	COutlineWorkbenchTool( const COutlineWorkbenchTool& ) = delete;
 	COutlineWorkbenchTool& operator=( const COutlineWorkbenchTool& ) = delete;
 
-	bool Create( HWND parent ) override;
+	bool Create( cxx::WindowMessage::Handle parent ) override;
 	void Layout( const RECT& contentRect, unsigned int dpi ) override;
 	void Activate() override;
 	void Deactivate() override;
@@ -90,15 +91,10 @@ public:
 	void Close() override;
 	void SetVisible( bool visible ) noexcept;
 	void SetPalette( const theme::ThemePalette& palette );
-	//! Moves this View under another host window.  Outline is a View inside the Explorer
-	//! ViewContainer, so it travels with that container when VS Code moves it between the
-	//! Primary and Secondary Side Bar.  Returns false when there is nothing to reparent.
-	bool Reparent( HWND parent ) noexcept;
 
 	[[nodiscard]] OutlineToolLifecycle GetLifecycle() const noexcept { return m_lifecycle; }
 	[[nodiscard]] OutlineToolLayout GetLayout() const noexcept { return m_layout; }
-	[[nodiscard]] HWND GetParent() const noexcept { return m_parent; }
-	[[nodiscard]] HWND GetHwnd() const noexcept { return GetDialogWindow(); }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept;
 	[[nodiscard]] bool IsVisible() const noexcept { return m_visible; }
 
 	//! Installs the asynchronous native presentation boundary. Outline's
@@ -116,19 +112,15 @@ private:
 	void ApplyLayout() noexcept;
 	void ApplyAppearance() noexcept;
 	void RecreateSymbolImages() noexcept;
-	[[nodiscard]] HWND GetDialogWindow() const noexcept;
 
-	CDlgFuncList* m_dialog = nullptr;
-	HWND m_parent = nullptr;
+	CDlgFuncList& m_dialog;
 	OutlineToolLifecycle m_lifecycle = OutlineToolLifecycle::Idle;
 	OutlineToolLayout m_layout{};
 	theme::ThemePalette m_palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont m_font;
 	HIMAGELIST m_symbolImages = nullptr;
-	HWND m_appliedWindow = nullptr;
-	OutlineToolLayout m_appliedLayout{};
-	HWND m_appearanceWindow = nullptr;
-	bool m_hasAppliedLayout = false;
+	cxx::WindowMessage::Handle m_projectedChild = nullptr;
+	std::optional<OutlineToolLayout> m_appliedLayout;
 	bool m_appearanceDirty = true;
 	bool m_visible = true;
 	rendering::FrameNativeSurfacePayloadAdapter m_nativeSurface;

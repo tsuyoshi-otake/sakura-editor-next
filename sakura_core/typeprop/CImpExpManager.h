@@ -15,6 +15,7 @@
 #define SAKURA_CIMPEXPMANAGER_12EC6C8E_1661_485E_8972_A7A9AE419BC8_H_
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "env/CDataProfile.h"
 #include "env/CSakuraEnvironment.h"	//env::ShareDataClient
 #include "env/DLLSHAREDATA.h"
@@ -24,46 +25,23 @@ class CImpExpManager
 public:
 	virtual ~CImpExpManager() = default;
 
-	bool ImportUI(HINSTANCE hInstance, HWND hwndParent);
-	bool ExportUI(HINSTANCE hInstance, HWND hwndParent);
-	virtual bool ImportAscertain(HINSTANCE hInstance, HWND hwndParent, const std::wstring& sFileName, std::wstring& sErrMsg);
+	bool ImportUI(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);
+	bool ExportUI(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);
+	virtual bool ImportAscertain(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const std::wstring& sFileName, std::wstring& sErrMsg);
 	virtual bool Import(const std::wstring& sFileName, std::wstring& sErrMsg) = 0;
 	virtual bool Export(const std::wstring& sFileName, std::wstring& sErrMsg) = 0;
 	// ファイル名の初期値を設定
 	void SetBaseName(const std::wstring& sBase);
-	// フルパス名を取得
-	inline std::wstring GetFullPath() const
-	{
-		return MakeFullPath(m_sOriginName);
-	}
-	// フルパス名を取得
-	inline std::wstring MakeFullPath(std::wstring_view sFileName) const
-	{
-		return (std::filesystem::path{ GetDllShareData().m_sHistory.m_szIMPORTFOLDER } / sFileName).native();
-	}
-	// ファイル名を取得
-	inline std::wstring GetFileName() const { return m_sOriginName; }
+	[[nodiscard]] const std::wstring& GetFileName() const noexcept { return m_sOriginName; }
 
 protected:
-	// Import Folderの設定
-	inline void SetImportFolder(std::wstring_view importPath) const
-	{
-		/* ファイルのフルパスをフォルダーとファイル名に分割 */
-		/* [c:\work\test\aaa.txt] → [c:\work\test] + [aaa.txt] */
-		const auto szPath = std::data(importPath);
-		::SplitPath_FolderAndFile( szPath, GetDllShareData().m_sHistory.m_szIMPORTFOLDER, nullptr);
-
-		wcscat_s(GetDllShareData().m_sHistory.m_szIMPORTFOLDER, L"\\");
-	}
-
 	// デフォルト拡張子の取得(「*.txt」形式)
 	virtual const WCHAR* GetDefaultExtension();
 	// デフォルト拡張子の取得(「txt」形式)
 	virtual const wchar_t* GetOriginExtension();
 
-protected:
-	std::wstring		m_sBase;
-	std::wstring		m_sOriginName;
+private:
+	std::wstring m_sOriginName;
 };
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -73,14 +51,14 @@ class CImpExpType : public CImpExpManager, private env::ShareDataClient
 {
 public:
 	// Constructor
-	CImpExpType( int nIdx, STypeConfig& types, HWND hwndList )
+	CImpExpType( int nIdx, STypeConfig& types, cxx::WindowMessage::Handle hwndList )
 		: m_nIdx( nIdx )
 		, m_Types( types )
 		, m_hwndList( hwndList )
 	{
 	}
 
-	bool ImportAscertain( HINSTANCE, HWND, const std::wstring&, std::wstring& ) override;
+	bool ImportAscertain( HINSTANCE, cxx::WindowMessage::Handle, const std::wstring&, std::wstring& ) override;
 	bool Import( const std::wstring&, std::wstring& ) override;
 	bool Export( const std::wstring&, std::wstring& ) override;
 
@@ -94,7 +72,7 @@ private:
 	// インターフェース用
 	int 			m_nIdx;
 	STypeConfig&	m_Types;
-	HWND			m_hwndList;
+	const cxx::WindowMessage::Handle m_hwndList;
 
 	// 内部使用
 	int				m_nColorType = -1;
@@ -110,7 +88,7 @@ class CImpExpColors : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpColors( ColorInfo * psColorInfoArr )
+	explicit CImpExpColors( ColorInfo * psColorInfoArr )
 		: m_ColorInfoArr( psColorInfoArr )
 	{
 	}
@@ -133,7 +111,7 @@ class CImpExpRegex : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpRegex( STypeConfig& types )
+	explicit CImpExpRegex( STypeConfig& types )
 		: m_Types( types )
 	{
 	}
@@ -156,7 +134,7 @@ class CImpExpKeyHelp : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpKeyHelp( STypeConfig& types )
+	explicit CImpExpKeyHelp( STypeConfig& types )
 		: m_Types( types )
 	{
 	}
@@ -179,7 +157,7 @@ class CImpExpKeybind : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpKeybind( CommonSetting& common )
+	explicit CImpExpKeybind( CommonSetting& common )
 		: m_Common( common )
 	{
 	}
@@ -202,7 +180,7 @@ class CImpExpCustMenu : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpCustMenu( CommonSetting& common )
+	explicit CImpExpCustMenu( CommonSetting& common )
 		: m_Common( common )
 	{
 	}
@@ -252,7 +230,7 @@ class CImpExpMainMenu : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpMainMenu( CommonSetting& common )
+	explicit CImpExpMainMenu( CommonSetting& common )
 		: m_Common( common )
 	{
 	}
@@ -275,7 +253,7 @@ class CImpExpFileTree : public CImpExpManager
 {
 public:
 	// Constructor
-	CImpExpFileTree( std::vector<SFileTreeItem>& items )
+	explicit CImpExpFileTree( std::vector<SFileTreeItem>& items )
 		: m_aFileTreeItems( items )
 	{
 	}

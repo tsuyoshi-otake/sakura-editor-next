@@ -2,13 +2,16 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
 #include "senp/SenpOwnerRequests.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
+#include <type_traits>
 #include <map>
 #include <thread>
 
 namespace senp {
 namespace {
 constexpr std::size_t kMaximumRequests = CSenpRuntimeSession::kMaximumPending;
+constexpr std::size_t kMaximumOperationId = 96;
 bool SameScope(const effect::OperationContext& left, const effect::OperationContext& right) noexcept
 {
 	return left.ownerGeneration == right.ownerGeneration
@@ -18,7 +21,7 @@ bool SameScope(const effect::OperationContext& left, const effect::OperationCont
 }
 bool ValidOperation(const std::wstring_view id) noexcept
 {
-	if (id.empty() || id.size() > 96) return false;
+	if (id.empty() || id.size() > kMaximumOperationId) return false;
 	return std::ranges::all_of(id, [](const wchar_t value) {
 		return (value >= L'a' && value <= L'z') || (value >= L'A' && value <= L'Z')
 			|| (value >= L'0' && value <= L'9') || value == L'.' || value == L'-'
@@ -54,22 +57,21 @@ class CSenpOwnerRequests::Impl {
 		if (closed) return;
 		closed = true;
 		completed.clear();
-		for (auto& [_, request] : requests) {
-			request.suppressed = true;
-			for (const auto& operationId : request.invocations) (void)owners.Cancel(owner, operationId);
+		while (!requests.empty()) {
+			auto retired = requests.extract(requests.begin());
+			for (const auto& operationId : retired.mapped().invocations) (void)owners.Cancel(owner, operationId);
 		}
-		requests.clear();
 	}
 	bool Scope(const effect::OperationContext& context) const noexcept
 	{
-		return context.ownerGeneration == owner.generation
-			&& context.workspaceRevision == owner.workspaceRevision
-			&& context.accountGeneration == owner.accountGeneration
+		return context.ownerGeneration == owner.Generation()
+			&& context.workspaceRevision == owner.WorkspaceRevision()
+			&& context.accountGeneration == owner.AccountGeneration()
 			&& context.requestGeneration > 0;
 	}
 	Request* Find(const effect::OperationContext& context) noexcept
 	{
-		if (!Scope(context)) return nullptr;
+		if (closed || !Scope(context)) return nullptr;
 		const auto found = requests.find(context.requestGeneration);
 		return found != requests.end() && SameScope(found->second.scope, context) ? &found->second : nullptr;
 	}
@@ -81,25 +83,34 @@ class CSenpOwnerRequests::Impl {
 	}
 	OwnerRequestAdmission Admit(Request& request, effect::Event event, const CSenpRuntimeSession::Time deadline) noexcept
 	{
-		try {
-			const auto admission = owners.Submit(owner, std::move(event), request.scope.requestGeneration, deadline);
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> OwnerRequestAdmission {
+			// Reserve every potentially allocating copy before the host can accept
+			// work. Submit may synchronously close this broker and erase request.
+			auto context = request.scope;
+			context.operationId.reserve(kMaximumOperationId);
+			request.invocations.reserve(request.invocations.size() + 1);
+			auto admission = owners.Submit(owner, std::move(event), context.requestGeneration, deadline);
 			if (admission.status != AdmissionStatus::Accepted) return { admission.status };
+			auto* current = Find(context);
+			if (!current || current->suppressed || !owners.IsCurrent(owner)) {
+				(void)owners.Cancel(owner, admission.operationId);
+				return { AdmissionStatus::Unavailable };
+			}
 			if (!ValidOperation(admission.operationId)
 				|| std::ranges::any_of(requests, [&](const auto& entry) {
 					return std::ranges::find(entry.second.invocations, admission.operationId) != entry.second.invocations.end();
 				})) {
 				(void)owners.Cancel(owner, admission.operationId);
-				closed = true;
+				Terminate();
 				return { AdmissionStatus::Unavailable };
 			}
-			request.invocations.push_back(admission.operationId);
-			auto context = request.scope;
-			context.operationId = admission.operationId;
+			context.operationId.assign(admission.operationId);
+			current->invocations.push_back(std::move(admission.operationId));
 			return { AdmissionStatus::Accepted, std::move(context) };
-		} catch (...) {
-			closed = true;
-			return { AdmissionStatus::Unavailable };
-		}
+		}, [&]() noexcept {
+			Terminate();
+			return OwnerRequestAdmission{ AdmissionStatus::Unavailable };
+		});
 	}
 public:
 	Impl(CSenpContributionOwners& source, ContributionOwnerIdentity identity)
@@ -126,14 +137,16 @@ OwnerRequestAdmission CSenpOwnerRequests::Submit(effect::Event event, const CSen
 		return { AdmissionStatus::Busy };
 	if (state.lastRequestGeneration == effect::kMaximumCounter) return { AdmissionStatus::InvalidRequest };
 	const auto generation = state.lastRequestGeneration + 1;
-	effect::OperationContext scope{ {}, state.owner.generation, state.owner.workspaceRevision,
-		state.owner.accountGeneration, generation };
-	auto [found, inserted] = state.requests.emplace(generation, Impl::Request{ scope });
-	if (!inserted) return { AdmissionStatus::Unavailable };
-	auto result = state.Admit(found->second, std::move(event), deadline);
-	if (result.Status() == AdmissionStatus::Accepted) state.lastRequestGeneration = generation;
-	else state.requests.erase(found);
-	return result;
+	effect::OperationContext scope{ {}, state.owner.Generation(), state.owner.WorkspaceRevision(),
+		state.owner.AccountGeneration(), generation };
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> OwnerRequestAdmission {
+		auto [found, inserted] = state.requests.try_emplace(generation, std::move(scope));
+		if (!inserted) return { AdmissionStatus::Unavailable };
+		auto result = state.Admit(found->second, std::move(event), deadline);
+		if (result.Status() == AdmissionStatus::Accepted) state.lastRequestGeneration = generation;
+		else state.requests.erase(generation);
+		return result;
+	}, []() noexcept { return OwnerRequestAdmission{ AdmissionStatus::Unavailable }; });
 }
 
 OwnerRequestAdmission CSenpOwnerRequests::SubmitDerived(const effect::OperationContext& request,
@@ -165,9 +178,11 @@ bool CSenpOwnerRequests::Publish(InvocationResult result) noexcept
 	// Capacity is checked before anything mutates: a false answer here must
 	// not leave the lineage missing the invocation it will never re-offer.
 	if (state.completed.size() >= kMaximumRequests) return false;
+	// The constructor reserved this slot. Publish before retiring the
+	// invocation so the two collections always account for the terminal.
+	static_assert(std::is_nothrow_move_constructible_v<InvocationResult>);
+	state.completed.push_back(std::move(result));
 	request->invocations.erase(invocation);
-	try { state.completed.push_back(std::move(result)); }
-	catch (...) { return false; }
 	return true;
 }
 
@@ -202,8 +217,11 @@ bool CSenpOwnerRequests::Cancel(const effect::OperationContext& context) noexcep
 	request->suppressed = true;
 	state.completed.erase(std::remove_if(state.completed.begin(), state.completed.end(),
 		[&](const auto& value) { return SameScope(value.context, context); }), state.completed.end());
-	for (const auto& operationId : request->invocations) (void)state.owners.Cancel(state.owner, operationId);
-	if (request->invocations.empty()) state.requests.erase(context.requestGeneration);
+	// Cancel can synchronously retire the owner. Keep the operation IDs alive
+	// across the call and restore the suppressed lineage only for a live broker.
+	auto cancelling = state.requests.extract(context.requestGeneration);
+	for (const auto& operationId : cancelling.mapped().invocations) (void)state.owners.Cancel(state.owner, operationId);
+	if (!state.closed && !cancelling.mapped().invocations.empty()) state.requests.insert(std::move(cancelling));
 	return true;
 }
 

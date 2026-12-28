@@ -22,6 +22,7 @@
 */
 
 #include "StdAfx.h"
+#include <bit>
 #include "CPropTypes.h"
 #include "env/CShareData.h"
 #include "typeprop/CImpExpManager.h"	// 2010/4/23 Uchi
@@ -36,6 +37,7 @@
 #include "sakura_rc.h"
 #include "sakura.hh"
 #include "prop/CPropCommon.h"
+#include "env/DLLSHAREDATA.h"
 #include "apiwrap/StdApi.h"
 #include "apiwrap/StdControl.h"
 #include "config/app_constants.h"
@@ -75,7 +77,7 @@ static const DWORD p_helpids2[] = {	//11400
 	0, 0
 };
 
-TYPE_NAME_ID<EStringLiteralType> StringLitteralArr[] = {
+static constexpr TYPE_NAME_ID<EStringLiteralType> StringLitteralArr[] = {
 	{ STRING_LITERAL_CPP,    STR_STRINGESC_CPP },
 	{ STRING_LITERAL_PLSQL,  STR_STRINGESC_PLSQL },
 	{ STRING_LITERAL_HTML,   STR_STRINGESC_HTML },
@@ -85,9 +87,9 @@ TYPE_NAME_ID<EStringLiteralType> StringLitteralArr[] = {
 
 //	行コメントに関する情報
 struct {
-	int nEditID;
-	int nCheckBoxID;
-	int nTextID;
+	const int nEditID;
+	const int nCheckBoxID;
+	const int nTextID;
 } const cLineComment[COMMENT_DELIMITER_NUM] = {
 	{ IDC_EDIT_LINECOMMENT	, IDC_CHECK_LCPOS , IDC_EDIT_LINECOMMENTPOS },
 	{ IDC_EDIT_LINECOMMENT2	, IDC_CHECK_LCPOS2, IDC_EDIT_LINECOMMENTPOS2},
@@ -96,7 +98,7 @@ struct {
 
 /* 色の設定をインポート */
 // 2010/4/23 Uchi Importの外出し
-bool CPropTypesColor::Import( HWND hwndDlg )
+bool CPropTypesColor::Import( cxx::WindowMessage::Handle hwndDlg )
 {
 	ColorInfo		ColorInfoArr[64];
 	CImpExpColors	cImpExpColors( ColorInfoArr );
@@ -104,11 +106,10 @@ bool CPropTypesColor::Import( HWND hwndDlg )
 	/* 色設定 I/O */
 	for( int i = 0; i < m_Types.m_nColorInfoArrNum; ++i ){
 		ColorInfoArr[i] = m_Types.m_ColorInfoArr[i];
-		wcscpy( ColorInfoArr[i].m_szName, m_Types.m_ColorInfoArr[i].m_szName );
 	}
 
 	// インポート
-	if (!cImpExpColors.ImportUI(m_hInstance, hwndDlg)) {
+	if (!cImpExpColors.ImportUI(AppInstance(), hwndDlg)) {
 		// インポートをしていない
 		return false;
 	}
@@ -117,7 +118,6 @@ bool CPropTypesColor::Import( HWND hwndDlg )
 	m_Types.m_nColorInfoArrNum = COLORIDX_LAST;
 	for( int i = 0; i < m_Types.m_nColorInfoArrNum; ++i ){
 		m_Types.m_ColorInfoArr[i] =  ColorInfoArr[i];
-		wcscpy( m_Types.m_ColorInfoArr[i].m_szName, ColorInfoArr[i].m_szName );
 	}
 	/* ダイアログデータの設定 color */
 	SetData( hwndDlg );
@@ -127,102 +127,77 @@ bool CPropTypesColor::Import( HWND hwndDlg )
 
 /* 色の設定をエクスポート */
 // 2010/4/23 Uchi Exportの外出し
-bool CPropTypesColor::Export( HWND hwndDlg )
+bool CPropTypesColor::Export( cxx::WindowMessage::Handle hwndDlg )
 {
 	CImpExpColors	cImpExpColors( m_Types.m_ColorInfoArr);
 
 	// エクスポート
-	return cImpExpColors.ExportUI(m_hInstance, hwndDlg);
+	return cImpExpColors.ExportUI(AppInstance(), hwndDlg);
 }
 
-LRESULT APIENTRY CPropTypesColor::ColorList_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData )
+LRESULT APIENTRY CPropTypesColor::ColorList_SubclassProc( cxx::WindowMessage::Handle hwnd, UINT uMsg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData )
 {
-	int			xPos = 0;
-	int			yPos;
-	int			nIndex = -1;
-	int			nItemNum;
-	RECT		rcItem = {0,0,0,0};
-	POINT		poMouse;
-	ColorInfo*	pColorInfo;
-	const auto pCPropTypesColor = (CPropTypesColor *)dwRefData;
-
-	switch( uMsg ){
-	case WM_RBUTTONDOWN:
-	case WM_LBUTTONDBLCLK:
-	case WM_LBUTTONUP:
-		xPos = LOWORD(lParam);	// horizontal position of cursor
-		yPos = HIWORD(lParam);	// vertical position of cursor
-
-		poMouse.x = xPos;
-		poMouse.y = yPos;
-		nItemNum = ApiWrap::List_GetCount( hwnd );
-		for( int i = 0; i < nItemNum; ++i ){
-			ApiWrap::List_GetItemRect( hwnd, i, &rcItem );
-			if( ::PtInRect( &rcItem, poMouse ) ){
-//				MYTRACE( L"hit at i==%d\n", i );
-//				MYTRACE( L"\n" );
-				nIndex = i;
-				break;
-			}
-		}
-		break;
-	default:
-		break;
+	if (uMsg == WM_DESTROY) {
+		::RemoveWindowSubclass(hwnd, &ColorList_SubclassProc, uIdSubclass);
+		return 0;
 	}
-	switch( uMsg ){
-	case WM_RBUTTONDOWN:
+	if (uMsg != WM_RBUTTONDOWN && uMsg != WM_LBUTTONDBLCLK && uMsg != WM_LBUTTONUP) {
+		return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+	}
 
-		if( -1 == nIndex ){
+	auto* const pCPropTypesColor = std::bit_cast<CPropTypesColor*>(dwRefData);
+	const int xPos = static_cast<short>(LOWORD(lParam));
+	const POINT poMouse{ xPos, static_cast<short>(HIWORD(lParam)) };
+	const int nItemNum = ApiWrap::List_GetCount(hwnd);
+	int nIndex = -1;
+	RECT rcItem{};
+	for (int i = 0; i < nItemNum && i < COLORIDX_LAST; ++i) {
+		if (ApiWrap::List_GetItemRect(hwnd, i, &rcItem) == LB_ERR) continue;
+		if (::PtInRect(&rcItem, poMouse)) {
+			nIndex = i;
 			break;
 		}
+	}
+	if (!pCPropTypesColor || nIndex < 0) return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+
+	// 右クリックは選択変更の同期通知を先に行う。再入後も元の行があることを確かめる。
+	if (uMsg == WM_RBUTTONDOWN && DpiScaleX(18) <= xPos && xPos <= rcItem.right - DpiScaleX(29)) {
+		ApiWrap::List_SetCurSel(hwnd, nIndex);
+		::SendMessageCmd(::GetParent(hwnd), WM_COMMAND, MAKELONG(IDC_LIST_COLORS, LBN_SELCHANGE), cxx::WindowMessage::ToLong(hwnd));
+	}
+	if (ApiWrap::List_GetItemData(hwnd, nIndex) != nIndex + 1) return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+	auto* const pColorInfo = &pCPropTypesColor->m_Types.m_ColorInfoArr[nIndex];
+	switch (uMsg) {
+	case WM_RBUTTONDOWN:
 		if( DpiScaleX(18) <= xPos && xPos <= rcItem.right - DpiScaleX(29) ){	// 2009.02.22 ryoji 有効範囲の制限追加
-			ApiWrap::List_SetCurSel( hwnd, nIndex );
-			::SendMessageCmd( ::GetParent( hwnd ), WM_COMMAND, MAKELONG( IDC_LIST_COLORS, LBN_SELCHANGE ), (LPARAM)hwnd );
-			pColorInfo = (ColorInfo*)ApiWrap::List_GetItemData( hwnd, nIndex );
 			/* 下線 */
 			if( 0 == (g_ColorAttributeArr[nIndex].fAttribute & COLOR_ATTRIB_NO_UNDERLINE) )	// 2006.12.18 ryoji フラグ利用で簡素化
 			{
-				pColorInfo->m_sFontAttr.m_bUnderLine = !pColorInfo->m_sFontAttr.m_bUnderLine; // toggle true/false
-				::CheckDlgButtonBool( ::GetParent( hwnd ), IDC_CHECK_UNDERLINE, pColorInfo->m_sFontAttr.m_bUnderLine );
+				pColorInfo->SetUnderline(!pColorInfo->Font().Underline()); // toggle true/false
+				::CheckDlgButtonBool( ::GetParent( hwnd ), IDC_CHECK_UNDERLINE, pColorInfo->Font().Underline() );
 				::InvalidateRect( hwnd, &rcItem, TRUE );
 			}
 		}
 		break;
 
 	case WM_LBUTTONDBLCLK:
-		if( -1 == nIndex ){
-			break;
-		}
 		if( DpiScaleX(18) <= xPos && xPos <= rcItem.right - DpiScaleX(29) ){	// 2009.02.22 ryoji 有効範囲の制限追加
-			pColorInfo = (ColorInfo*)ApiWrap::List_GetItemData( hwnd, nIndex );
 			/* 太字で表示 */
 			if( 0 == (g_ColorAttributeArr[nIndex].fAttribute & COLOR_ATTRIB_NO_BOLD) )	// 2006.12.18 ryoji フラグ利用で簡素化
 			{
-				pColorInfo->m_sFontAttr.m_bBoldFont = !pColorInfo->m_sFontAttr.m_bBoldFont; // toggle true/false
-				::CheckDlgButtonBool( ::GetParent( hwnd ), IDC_CHECK_BOLD, pColorInfo->m_sFontAttr.m_bBoldFont );
+				pColorInfo->SetBold(!pColorInfo->Font().Bold()); // toggle true/false
+				::CheckDlgButtonBool( ::GetParent( hwnd ), IDC_CHECK_BOLD, pColorInfo->Font().Bold() );
 				::InvalidateRect( hwnd, &rcItem, TRUE );
 			}
 		}
 		break;
 	case WM_LBUTTONUP:
-		if( -1 == nIndex ){
-			break;
-		}
-		pColorInfo = (ColorInfo*)ApiWrap::List_GetItemData( hwnd, nIndex );
 		/* 色分け/表示 する */
 		if( DpiScaleX(2) <= xPos && xPos <= DpiScaleX(16)
 			&& ( 0 == (g_ColorAttributeArr[nIndex].fAttribute & COLOR_ATTRIB_FORCE_DISP) )	// 2006.12.18 ryoji フラグ利用で簡素化
 			)
 		{
-			if( pColorInfo->m_bDisp ){	/* 色分け/表示する */
-				pColorInfo->m_bDisp = false;
-			}else{
-				pColorInfo->m_bDisp = true;
-			}
-			if( COLORIDX_GYOU == nIndex ){
-				pColorInfo = (ColorInfo*)ApiWrap::List_GetItemData( hwnd, nIndex );
-			}
-
+			pColorInfo->SetVisible(!pColorInfo->Visible());
 			::InvalidateRect( hwnd, &rcItem, TRUE );
 		}else
 		/* 前景色見本 矩形 */
@@ -231,8 +206,8 @@ LRESULT APIENTRY CPropTypesColor::ColorList_SubclassProc( HWND hwnd, UINT uMsg, 
 		{
 			/* 色選択ダイアログ */
 			// 2005.11.30 Moca カスタム色保持
-			DWORD* pColors = pCPropTypesColor->m_dwCustColors;
-			if( CPropTypesColor::SelectColor( hwnd, &pColorInfo->m_sColorAttr.m_cTEXT, pColors ) ){
+			DWORD* pColors = pCPropTypesColor->m_sheet.m_dwCustColors;
+			if( CPropTypesColor::SelectColor( hwnd, *pColorInfo, SColorAttr::Channel::Text, pColors ) ){
 				::InvalidateRect( hwnd, &rcItem, TRUE );
 				::InvalidateRect( ::GetDlgItem( ::GetParent( hwnd ), IDC_BUTTON_TEXTCOLOR ), nullptr, TRUE );
 			}
@@ -244,25 +219,19 @@ LRESULT APIENTRY CPropTypesColor::ColorList_SubclassProc( HWND hwnd, UINT uMsg, 
 		{
 			/* 色選択ダイアログ */
 			// 2005.11.30 Moca カスタム色保持
-			DWORD* pColors = pCPropTypesColor->m_dwCustColors;
-			if( CPropTypesColor::SelectColor( hwnd, &pColorInfo->m_sColorAttr.m_cBACK, pColors ) ){
+			DWORD* pColors = pCPropTypesColor->m_sheet.m_dwCustColors;
+			if( CPropTypesColor::SelectColor( hwnd, *pColorInfo, SColorAttr::Channel::Background, pColors ) ){
 				::InvalidateRect( hwnd, &rcItem, TRUE );
 				::InvalidateRect( ::GetDlgItem( ::GetParent( hwnd ), IDC_BUTTON_BACKCOLOR ), nullptr, TRUE );
 			}
 		}
 		break;
 	// 2005.11.30 Moca カスタム色保持
-	case WM_DESTROY:
-		::RemoveWindowSubclass(hwnd, &ColorList_SubclassProc, uIdSubclass);
-		return 0;
 	default:
 		break;
 	}
 	return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
-
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -278,34 +247,25 @@ static bool isImeUndesirable(int id)
 }
 
 /* color メッセージ処理 */
-INT_PTR CPropTypesColor::DispatchEvent(
-	HWND				hwndDlg,	// handle to dialog box
-	UINT				uMsg,		// message
-	WPARAM				wParam,		// first message parameter
-	LPARAM				lParam 		// second message parameter
-)
+INT_PTR CPropTypesColor::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD				wNotifyCode;
 	WORD				wID;
-	HWND				hwndCtl;
-	NMHDR*				pNMHDR;
+	cxx::WindowMessage::Handle hwndCtl;
+	const auto* pNMHDR = event.Notification();
 	int					idCtrl;
-	int					nIndex;
-	static HWND			hwndListColor;
+	const auto hwndListColor = ::GetDlgItem(hwndDlg, IDC_LIST_COLORS);
 	LPDRAWITEMSTRUCT	pDis;
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
-
-		hwndListColor = ::GetDlgItem( hwndDlg, IDC_LIST_COLORS );
 
 		/* ダイアログデータの設定 color */
 		SetData( hwndDlg );
 
 		/* 色リストをフック */
-		::SetWindowSubclass(hwndListColor, &ColorList_SubclassProc, 0, (DWORD_PTR)this);
+		::SetWindowSubclass(hwndListColor, &ColorList_SubclassProc, 0, std::bit_cast<DWORD_PTR>(this));
 
 		{
 			LOGFONT	lf = {};
@@ -325,11 +285,12 @@ INT_PTR CPropTypesColor::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode	= HIWORD( wParam );	/* 通知コード */
 		wID			= LOWORD( wParam );	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 		if( hwndListColor == hwndCtl ){
 			switch( wNotifyCode ){
-			case LBN_SELCHANGE:
-				nIndex = ApiWrap::List_GetCurSel( hwndListColor );
+			case LBN_SELCHANGE: {
+				const int nIndex = ApiWrap::List_GetCurSel(hwndListColor);
+				if (nIndex < 0 || nIndex >= COLORIDX_LAST) return FALSE;
 				m_nCurrentColorType = nIndex;		/* 現在選択されている色タイプ */
 
 				{
@@ -347,15 +308,16 @@ INT_PTR CPropTypesColor::DispatchEvent(
 				}
 
 				/* 色分け/表示 をする */
-				::CheckDlgButtonBool( hwndDlg, IDC_CHECK_DISP, m_Types.m_ColorInfoArr[m_nCurrentColorType].m_bDisp );
+				::CheckDlgButtonBool( hwndDlg, IDC_CHECK_DISP, m_Types.m_ColorInfoArr[m_nCurrentColorType].Visible() );
 				/* 太字で表示 */
-				::CheckDlgButtonBool( hwndDlg, IDC_CHECK_BOLD, m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sFontAttr.m_bBoldFont );
+				::CheckDlgButtonBool( hwndDlg, IDC_CHECK_BOLD, m_Types.m_ColorInfoArr[m_nCurrentColorType].Font().Bold() );
 				/* 下線を表示 */
-				::CheckDlgButtonBool( hwndDlg, IDC_CHECK_UNDERLINE, m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sFontAttr.m_bUnderLine );
+				::CheckDlgButtonBool( hwndDlg, IDC_CHECK_UNDERLINE, m_Types.m_ColorInfoArr[m_nCurrentColorType].Font().Underline() );
 
 				::InvalidateRect( ::GetDlgItem( hwndDlg, IDC_BUTTON_TEXTCOLOR ), nullptr, TRUE );
 				::InvalidateRect( ::GetDlgItem( hwndDlg, IDC_BUTTON_BACKCOLOR ), nullptr, TRUE );
 				return TRUE;
+			}
 			default:
 				break;
 			}
@@ -364,29 +326,21 @@ INT_PTR CPropTypesColor::DispatchEvent(
 		/* ボタン／チェックボックスがクリックされた */
 		case BN_CLICKED:
 			switch( wID ){
-			case IDC_BUTTON_SAMETEXTCOLOR: /* 文字色統一 */
-				{
-					// 2006.04.26 ryoji 文字色／背景色統一ダイアログを使う
-					CDlgSameColor cDlgSameColor;
-					COLORREF cr = m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sColorAttr.m_cTEXT;
-					cDlgSameColor.DoModal( ::GetModuleHandle(nullptr), hwndDlg, wID, &m_Types, cr );
+			case IDC_BUTTON_SAMETEXTCOLOR:
+			case IDC_BUTTON_SAMEBKCOLOR: {
+				const bool text = wID == IDC_BUTTON_SAMETEXTCOLOR;
+				const auto channel = text ? SColorAttr::Channel::Text : SColorAttr::Channel::Background;
+				const auto color = m_Types.Syntax().Colors()[m_nCurrentColorType].Colors().Value(channel);
+				CDlgSameColor dialog;
+				if (dialog.DoModal(::GetModuleHandle(nullptr), hwndDlg, channel, m_Types, color)) {
+					::InvalidateRect(hwndListColor, nullptr, TRUE);
 				}
-				::InvalidateRect( hwndListColor, nullptr, TRUE );
 				return TRUE;
-
-			case IDC_BUTTON_SAMEBKCOLOR:	/* 背景色統一 */
-				{
-					// 2006.04.26 ryoji 文字色／背景色統一ダイアログを使う
-					CDlgSameColor cDlgSameColor;
-					COLORREF cr = m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sColorAttr.m_cBACK;
-					cDlgSameColor.DoModal( ::GetModuleHandle(nullptr), hwndDlg, wID, &m_Types, cr );
-				}
-				::InvalidateRect( hwndListColor, nullptr, TRUE );
-				return TRUE;
+			}
 
 			case IDC_BUTTON_TEXTCOLOR:	/* テキスト色 */
 				/* 色選択ダイアログ */
-				if( SelectColor( hwndDlg, &m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sColorAttr.m_cTEXT, m_dwCustColors ) ){
+				if( SelectColor( hwndDlg, m_Types.m_ColorInfoArr[m_nCurrentColorType], SColorAttr::Channel::Text, m_sheet.m_dwCustColors ) ){
 					::InvalidateRect( ::GetDlgItem( hwndDlg, IDC_BUTTON_TEXTCOLOR ), nullptr, TRUE );
 				}
 				/* 現在選択されている色タイプ */
@@ -394,25 +348,25 @@ INT_PTR CPropTypesColor::DispatchEvent(
 				return TRUE;
 			case IDC_BUTTON_BACKCOLOR:	/* 背景色 */
 				/* 色選択ダイアログ */
-				if( SelectColor( hwndDlg, &m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sColorAttr.m_cBACK, m_dwCustColors ) ){
+				if( SelectColor( hwndDlg, m_Types.m_ColorInfoArr[m_nCurrentColorType], SColorAttr::Channel::Background, m_sheet.m_dwCustColors ) ){
 					::InvalidateRect( ::GetDlgItem( hwndDlg, IDC_BUTTON_BACKCOLOR ), nullptr, TRUE );
 				}
 				/* 現在選択されている色タイプ */
 				ApiWrap::List_SetCurSel( hwndListColor, m_nCurrentColorType );
 				return TRUE;
 			case IDC_CHECK_DISP:	/* 色分け/表示 をする */
-				m_Types.m_ColorInfoArr[m_nCurrentColorType].m_bDisp = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_DISP );
+				m_Types.m_ColorInfoArr[m_nCurrentColorType].SetVisible(::IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_DISP));
 				/* 現在選択されている色タイプ */
 				ApiWrap::List_SetCurSel( hwndListColor, m_nCurrentColorType );
 				m_Types.m_nRegexKeyMagicNumber = CRegexKeyword::GetNewMagicNumber();	//Need Compile	//@@@ 2001.11.17 add MIK 正規表現キーワードのため
 				return TRUE;
 			case IDC_CHECK_BOLD:	/* 太字か */
-				m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sFontAttr.m_bBoldFont = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_BOLD );
+				m_Types.m_ColorInfoArr[m_nCurrentColorType].SetBold(::IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_BOLD));
 				/* 現在選択されている色タイプ */
 				ApiWrap::List_SetCurSel( hwndListColor, m_nCurrentColorType );
 				return TRUE;
 			case IDC_CHECK_UNDERLINE:	/* 下線を表示 */
-				m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sFontAttr.m_bUnderLine = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_UNDERLINE );
+				m_Types.m_ColorInfoArr[m_nCurrentColorType].SetUnderline(::IsDlgButtonCheckedBool(hwndDlg, IDC_CHECK_UNDERLINE));
 				/* 現在選択されている色タイプ */
 				ApiWrap::List_SetCurSel( hwndListColor, m_nCurrentColorType );
 				return TRUE;
@@ -441,7 +395,7 @@ INT_PTR CPropTypesColor::DispatchEvent(
 				{
 					CDlgKeywordSelect cDlgKeywordSelect;
 					//強調キーワード1を取得する。
-					HWND hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_SET );
+					const auto hwndCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_SET);
 					int nIdx = ApiWrap::Combo_GetCurSel( hwndCombo );
 					if( CB_ERR == nIdx || 0 == nIdx ){
 						m_nSet[ 0 ] = -1;
@@ -462,26 +416,14 @@ INT_PTR CPropTypesColor::DispatchEvent(
 			case IDC_BUTTON_EDITKEYWORD:
 				{
 					GetData( hwndDlg ); // Keywrod1取得
-					CPropKeyword* pPropKeyword = new CPropKeyword;
-					CPropCommon* pCommon = (CPropCommon*)pPropKeyword;
-					pCommon->m_hwndParent = ::GetParent(hwndDlg);
-					pCommon->InitData( m_nSet, m_Types.m_szTypeName, m_Types.m_szTypeExts );
-					INT_PTR res = ::DialogBoxParam(
-						CSelectLang::getLangRsrcInstance(),
-						MAKEINTRESOURCE( IDD_PROP_KEYWORD ),
-						hwndDlg,
-						CPropKeyword::DlgProc_dialog,
-						(LPARAM)pPropKeyword
-					);
-					if( res == IDOK ){
-						CShareDataLockCounter::WaitLock( pCommon->m_hwndParent );
-						pCommon->ApplyData( m_nSet );
+					const auto sheet = std::make_unique<CPropCommon>();
+					CPropKeyword keyword(*sheet);
+					if (keyword.EditTypeKeywords(hwndDlg, m_nSet, m_Types.m_szTypeName, m_Types.m_szTypeExts)) {
 						SetDataKeyword(hwndDlg);
 						// 設定済みキーワードが削除されたかもしれないので再設定
 						RearrangeKeywordSet( hwndDlg );
-						m_bChangeKeyWordSet = true;
+						m_sheet.m_bChangeKeyWordSet = true;
 					}
-					delete pPropKeyword;
 					return TRUE;
 				}
 			case IDC_CHECK_STRINGLINEONLY:
@@ -496,18 +438,17 @@ INT_PTR CPropTypesColor::DispatchEvent(
 			break;	/* BN_CLICKED */
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+				ImeSetOpen(hwndCtl, m_wasImeOpen, nullptr);
 			break;
 		default:
 			break;
 		}
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 			switch( pNMHDR->code ){
 			case PSN_HELP:
@@ -522,7 +463,7 @@ INT_PTR CPropTypesColor::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPTYPE_PAGENUM_COLOR;
+				ActivatePage(ID_PROPTYPE_PAGENUM_COLOR);
 				return TRUE;
 			default:
 				break;
@@ -535,10 +476,10 @@ INT_PTR CPropTypesColor::DispatchEvent(
 		switch( idCtrl ){
 
 		case IDC_BUTTON_TEXTCOLOR:	/* テキスト色 */
-			DrawColorButton( pDis, m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sColorAttr.m_cTEXT );
+			DrawColorButton( pDis, m_Types.m_ColorInfoArr[m_nCurrentColorType].Colors().Text() );
 			return TRUE;
 		case IDC_BUTTON_BACKCOLOR:	/* 背景色 */
-			DrawColorButton( pDis, m_Types.m_ColorInfoArr[m_nCurrentColorType].m_sColorAttr.m_cBACK );
+			DrawColorButton( pDis, m_Types.m_ColorInfoArr[m_nCurrentColorType].Colors().Background() );
 			return TRUE;
 		case IDC_LIST_COLORS:		/* 色種別リスト */
 			DrawColorListItem( pDis );
@@ -550,20 +491,8 @@ INT_PTR CPropTypesColor::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids2 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-//		break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.11.17 add start MIK
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids2 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids2);
 //@@@ 2001.11.17 add end MIK
 	default:
 		break;
@@ -572,11 +501,10 @@ INT_PTR CPropTypesColor::DispatchEvent(
 }
 
 /* ダイアログデータの設定 color */
-void CPropTypesColor::SetData( HWND hwndDlg )
+void CPropTypesColor::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND	hwndWork;
+	cxx::WindowMessage::Handle	hwndWork;
 	int		i;
-	int		nItem;
 
 	m_nCurrentColorType = 0;	/* 現在選択されている色タイプ */
 
@@ -614,7 +542,7 @@ void CPropTypesColor::SetData( HWND hwndDlg )
 		}
 	}
 
-	HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_STRINGLITERAL );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_STRINGLITERAL );
 	ApiWrap::Combo_ResetContent( hwndCombo );
 	int		nSelPos = 0;
 	for( i = 0; i < int(std::size(StringLitteralArr)); ++i ){
@@ -643,25 +571,24 @@ void CPropTypesColor::SetData( HWND hwndDlg )
 	ApiWrap::List_SetItemHeight(hwndWork, 0, nItemHeight + 4);
 	for( i = 0; i < COLORIDX_LAST; ++i ){
 		GetDefaultColorInfoName( &m_Types.m_ColorInfoArr[i], i );
-		nItem = ApiWrap::List_AddString( hwndWork, m_Types.m_ColorInfoArr[i].m_szName );
-		ApiWrap::List_SetItemData( hwndWork, nItem, &m_Types.m_ColorInfoArr[i] );
+		// IDD_PROP_COLOR の一覧は文字列を保持しないオーナードロー。
+		// 行は色設定の順序で固定し、0 は未設定として番号だけを保持する。
+		if (ApiWrap::List_AddItemData(hwndWork, i + 1) != i) break;
 	}
 	/* 現在選択されている色タイプ */
 	ApiWrap::List_SetCurSel( hwndWork, m_nCurrentColorType );
-	::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_LIST_COLORS, LBN_SELCHANGE ), (LPARAM)hwndWork );
+	::SendMessageCmd( hwndDlg, WM_COMMAND, MAKELONG( IDC_LIST_COLORS, LBN_SELCHANGE ), cxx::WindowMessage::ToLong(hwndWork) );
 
 	// from here 2005.11.30 Moca 指定位置縦線の設定
 	WCHAR szVertLine[MAX_VERTLINES * 15] = L"";
 	int offset = 0;
 	for( i = 0; i < MAX_VERTLINES && m_Types.m_nVertLineIdx[i] != 0; i++ ){
 		CKetaXInt nXCol = m_Types.m_nVertLineIdx[i];
-		CKetaXInt nXColEnd = nXCol;
-		CKetaXInt nXColAdd = CKetaXInt(1);
 		if( nXCol < 0 ){
 			if( i < MAX_VERTLINES - 2 ){
 				nXCol = -nXCol;
-				nXColEnd = m_Types.m_nVertLineIdx[++i];
-				nXColAdd = m_Types.m_nVertLineIdx[++i];
+				const CKetaXInt nXColEnd = m_Types.m_nVertLineIdx[++i];
+				const CKetaXInt nXColAdd = m_Types.m_nVertLineIdx[++i];
 				if( nXColEnd < nXCol || nXColAdd <= 0 ){
 					continue;
 				}
@@ -690,19 +617,18 @@ void CPropTypesColor::SetData( HWND hwndDlg )
 
 /*! セット名コンボボックスの値セット
 */
-void CPropTypesColor::SetDataKeyword( HWND hwndDlg )
+void CPropTypesColor::SetDataKeyword( cxx::WindowMessage::Handle hwndDlg )
 {
-	int i;
-
-	HWND hwndWork = ::GetDlgItem( hwndDlg, IDC_COMBO_SET );
+	auto hwndWork = ::GetDlgItem( hwndDlg, IDC_COMBO_SET );
 	ApiWrap::Combo_ResetContent( hwndWork );  /* コンボボックスを空にする */
 	/* 一行目は空白 */
 	ApiWrap::Combo_AddString( hwndWork, L" " );
 	//	Mar. 31, 2003 genta KeyWordSetMgrをポインタに
-	if( 0 < m_pCKeyWordSetMgr->m_nKeyWordSetNum ){
+	const auto& sets = m_sheet.m_pShareData->CommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr;
+	if (0 < sets.m_nKeyWordSetNum) {
 		const int* const set = m_nSet;
-		for( i = 0; i < m_pCKeyWordSetMgr->m_nKeyWordSetNum; ++i ){
-			ApiWrap::Combo_AddString( hwndWork, m_pCKeyWordSetMgr->GetTypeName( i ) );
+		for( int i = 0; i < sets.m_nKeyWordSetNum; ++i ){
+			ApiWrap::Combo_AddString( hwndWork, sets.GetTypeName( i ) );
 		}
 		if( -1 == set[0] ){
 			/* セット名コンボボックスのデフォルト選択 */
@@ -719,23 +645,21 @@ void CPropTypesColor::SetDataKeyword( HWND hwndDlg )
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /* ダイアログデータの取得 color */
-int CPropTypesColor::GetData( HWND hwndDlg )
+void CPropTypesColor::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	int		nIdx;
-	HWND	hwndWork;
+	cxx::WindowMessage::Handle	hwndWork;
 
 	//	From Here May 12, 2001 genta
 	//	コメントの開始桁位置の取得
 	//	May 21, 2001 genta 桁位置を1から数えるように
 	wchar_t buffer[COMMENT_DELIMITER_BUFFERSIZE];	//@@@ 2002.09.22 YAZAKI LineCommentを取得するためのバッファ
-	int pos;
-	UINT en;
-	BOOL bTranslated;
 
 	int i;
 	for( i=0; i<COMMENT_DELIMITER_NUM; i++ ){
-		en = ::IsDlgButtonChecked( hwndDlg, cLineComment[i].nCheckBoxID );
-		pos = ::GetDlgItemInt( hwndDlg, cLineComment[i].nTextID, &bTranslated, FALSE );
+		UINT en = ::IsDlgButtonChecked( hwndDlg, cLineComment[i].nCheckBoxID );
+		BOOL bTranslated = FALSE;
+		int pos = static_cast<int>(::GetDlgItemInt( hwndDlg, cLineComment[i].nTextID, &bTranslated, FALSE ));
 		if( bTranslated != TRUE ){
 			en = 0;
 			pos = 0;
@@ -844,7 +768,6 @@ int CPropTypesColor::GetData( HWND hwndDlg )
 		m_Types.m_nVertLineIdx[i] = CKetaXInt(0);
 	}
 	// to here 2005.11.30 Moca 指定位置縦線の設定
-	return TRUE;
 }
 
 /* 色ボタンの描画 */
@@ -939,7 +862,7 @@ void CPropTypesColor::DrawColorButton( DRAWITEMSTRUCT* pDis, COLORREF cColor )
 //	From Here Sept. 10, 2000 JEPRO
 //	チェック状態に応じてダイアログボックス要素のEnable/Disableを
 //	適切に設定する
-void CPropTypesColor::EnableTypesPropInput( HWND hwndDlg )
+void CPropTypesColor::EnableTypesPropInput( cxx::WindowMessage::Handle hwndDlg )
 {
 	//	From Here Jun. 6, 2001 genta
 	//	行コメント開始桁位置入力ボックスのEnable/Disable設定
@@ -992,7 +915,7 @@ void CPropTypesColor::EnableTypesPropInput( HWND hwndDlg )
 	@date	2005.01.23 genta new
 
 */
-void CPropTypesColor::RearrangeKeywordSet( HWND hwndDlg )
+void CPropTypesColor::RearrangeKeywordSet( cxx::WindowMessage::Handle hwndDlg )
 {
 	int i, j;
 	for( i = 0; i < MAX_KEYWORDSET_PER_TYPE; i++ ){
@@ -1011,9 +934,7 @@ void CPropTypesColor::RearrangeKeywordSet( HWND hwndDlg )
 				ColorInfo &col1 = m_Types.m_ColorInfoArr[ COLORIDX_KEYWORD1 + i ];
 				ColorInfo &col2   = m_Types.m_ColorInfoArr[ COLORIDX_KEYWORD1 + j ];
 
-				std::swap( col1.m_bDisp, col2.m_bDisp );
-				std::swap( col1.m_sFontAttr, col2.m_sFontAttr );
-				std::swap( col1.m_sColorAttr, col2.m_sColorAttr );
+				col1.SwapStyle(col2);
 
 				break;
 			}
@@ -1033,12 +954,11 @@ void CPropTypesColor::RearrangeKeywordSet( HWND hwndDlg )
 /* 色種別リスト オーナー描画 */
 void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 {
-	ColorInfo*	pColorInfo;
 //	RECT		rc0,rc1,rc2;
 	RECT		rc1;
 	COLORREF	cRim = (COLORREF)DarkMode::getEdgeColor();
 
-	if( pDis == nullptr || pDis->itemData == 0 ) return;
+	if (!pDis || pDis->itemID >= COLORIDX_LAST || pDis->itemData != pDis->itemID + 1) return;
 
 	//描画対象
 	CGraphics gr(pDis->hDC);
@@ -1048,7 +968,7 @@ void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 //	rc2 = pDis->rcItem;
 
 	/* アイテムデータの取得 */
-	pColorInfo = (ColorInfo*)pDis->itemData;
+	const auto* pColorInfo = &m_Types.m_ColorInfoArr[pDis->itemID];
 
 	/* アイテム矩形塗りつぶし */
 	gr.SetBrushColor( DarkMode::getCtrlBackgroundColor() );
@@ -1074,11 +994,8 @@ void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 	rc1.left += xOffset + DpiScaleX(16);
 	/* テキスト */
 	::SetBkMode( gr, TRANSPARENT );
-	SFontAttr sFontAttr;
-	sFontAttr.m_bBoldFont = pColorInfo->m_sFontAttr.m_bBoldFont;
-	sFontAttr.m_bUnderLine = pColorInfo->m_sFontAttr.m_bUnderLine;
-	gr.PushMyFont(m_pViewFont->ChooseFontHandle(0, sFontAttr));
-	::DrawText(gr, pColorInfo->m_szName, -1, &rc1, DT_SINGLELINE | DT_VCENTER);
+	gr.PushMyFont(m_pViewFont->ChooseFontHandle(0, pColorInfo->Font()));
+	::DrawText(gr, pColorInfo->Name(), -1, &rc1, DT_SINGLELINE | DT_VCENTER);
 	gr.PopMyFont();
 
 	/* アイテムにフォーカスがある */	// 2006.05.01 ryoji 描画条件の不正を修正
@@ -1092,7 +1009,7 @@ void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 	rc1.top += DpiScaleY(3);
 	rc1.right = rc1.left + DpiScaleX(12);
 	rc1.bottom = rc1.top + DpiScaleY(12);
-	if( pColorInfo->m_bDisp ){	/* 色分け/表示する */
+	if( pColorInfo->Visible() ){	/* 色分け/表示する */
 		// 2006.04.26 ryoji テキスト色を使う（「ハイコントラスト黒」のような設定でも見えるように）
 		gr.SetPen( DarkMode::getTextColor() );
 		// チェックマークを2本の直線で描画する際に使用する3点の座標
@@ -1111,8 +1028,8 @@ void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 //	return;
 
 	// 2002/11/02 Moca 比較方法変更
-//	if( 0 != strcmp( "カーソル行アンダーライン", pColorInfo->m_szName ) )
-	if ( 0 == (g_ColorAttributeArr[pColorInfo->m_nColorIdx].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
+//	if( 0 != strcmp( "カーソル行アンダーライン", pColorInfo->Name() ) )
+	if ( 0 == (g_ColorAttributeArr[pColorInfo->ColorIndex()].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
 	{
 		/* 背景色 見本矩形 */
 		rc1 = pDis->rcItem;
@@ -1124,12 +1041,12 @@ void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 		m_bgColorSampleLeft = rc1.left;
 		m_bgColorSampleRight = rc1.right;
 
-		gr.SetBrushColor( pColorInfo->m_sColorAttr.m_cBACK );
+		gr.SetBrushColor( pColorInfo->Colors().Background() );
 		gr.SetPen( cRim );
 		::RoundRect( pDis->hDC, rc1.left, rc1.top, rc1.right, rc1.bottom, DpiScaleX(3), DpiScaleY(3) );
 	}
 
-	if( 0 == (g_ColorAttributeArr[pColorInfo->m_nColorIdx].fAttribute & COLOR_ATTRIB_NO_TEXT) )
+	if( 0 == (g_ColorAttributeArr[pColorInfo->ColorIndex()].fAttribute & COLOR_ATTRIB_NO_TEXT) )
 	{
 		/* 前景色 見本矩形 */
 		rc1 = pDis->rcItem;
@@ -1141,25 +1058,24 @@ void CPropTypesColor::DrawColorListItem( DRAWITEMSTRUCT* pDis )
 		m_fgColorSampleLeft = rc1.left;
 		m_fgColorSampleRight = rc1.right;
 
-		gr.SetBrushColor( pColorInfo->m_sColorAttr.m_cTEXT );
+		gr.SetBrushColor( pColorInfo->Colors().Text() );
 		gr.SetPen( cRim );
 		::RoundRect( pDis->hDC, rc1.left, rc1.top, rc1.right, rc1.bottom , DpiScaleX(3), DpiScaleY(3));
 	}
 }
 
 /* 色選択ダイアログ */
-BOOL CPropTypesColor::SelectColor( HWND hwndParent, COLORREF* pColor, DWORD* pCustColors )
+bool CPropTypesColor::SelectColor(cxx::WindowMessage::Handle hwndParent, ColorInfo& info,
+	SColorAttr::Channel channel, DWORD* pCustColors)
 {
 	CHOOSECOLOR		cc = {sizeof(cc)};
 	cc.hwndOwner = hwndParent;
 	cc.hInstance = nullptr;
-	cc.rgbResult = *pColor;
+	cc.rgbResult = info.Colors().Value(channel);
 	cc.lpCustColors = pCustColors;
 	cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ENABLEHOOK;
 	cc.lpfnHook = static_cast<LPCCHOOKPROC>(DarkMode::HookDlgProc);
-	if( !::ChooseColor( &cc ) ){
-		return FALSE;
-	}
-	*pColor = cc.rgbResult;
-	return TRUE;
+	if (!::ChooseColor(&cc)) return false;
+	info.SetColor(channel, cc.rgbResult);
+	return true;
 }

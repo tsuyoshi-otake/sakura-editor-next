@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/projects/AgentSessionStoreOperations.h"
 
@@ -160,8 +162,8 @@ bool IsClaudeCodeSessionRunning(const AgentSessionStoreContext& context, const s
 }
 
 struct ClaudeCodePaths final {
-	std::wstring transcript;
-	std::wstring sessionDirectory;	//! projects\<slug>\<id>
+	std::wstring transcript{};
+	std::wstring sessionDirectory{};	//! projects\<slug>\<id>
 };
 
 std::optional<ClaudeCodePaths> ResolveClaudeCodePaths(const AgentSessionStoreContext& context,
@@ -240,10 +242,10 @@ std::optional<std::wstring> FindPiSessionFile(const AgentSessionStoreContext& co
 	const auto directory = JoinPath(JoinPath(context.roots.piAgentDirectory, L"sessions"),
 		PiSessionDirectoryName(folder));
 	const auto suffix = L"_" + std::wstring(id) + L".jsonl";
-	for (const auto& name : ListFileNames(directory)) {
-		if (EndsWithInsensitive(name, suffix)) return JoinPath(directory, name);
-	}
-	return std::nullopt;
+	const auto names = ListFileNames(directory);
+	const auto match = std::ranges::find_if(names, [&](const auto& name) { return EndsWithInsensitive(name, suffix); });
+	if (match == names.end()) return std::nullopt;
+	return JoinPath(directory, *match);
 }
 
 std::string NowIso8601Milliseconds()
@@ -332,7 +334,8 @@ std::optional<BoundedProcessRequest> CodexRequest(const AgentSessionStoreContext
 		return std::nullopt;
 	}
 	std::vector<std::wstring> wrapped{ L"/d", L"/c", codex };
-	for (auto& argument : arguments) wrapped.push_back(std::move(argument));
+	wrapped.reserve(wrapped.size() + arguments.size());
+	std::ranges::move(arguments, std::back_inserter(wrapped));
 	BoundedProcessRequest request(processor, std::wstring(folder), std::move(wrapped));
 	request.SetTimeoutMilliseconds(context.commandTimeoutMilliseconds);
 	return request;
@@ -476,7 +479,7 @@ EAgentSessionOperationStatus RenameAgentSession(const AgentSessionRecord& sessio
 	const std::wstring_view folder, const std::wstring_view title,
 	const AgentSessionStoreContext& context, const HANDLE stop)
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> EAgentSessionOperationStatus {
 		if (!IsValidAgentSessionId(session.id) || !platform::IsAbsoluteWindowsPath(folder)
 			|| !PrepareAgentSessionRenameTitle(title)) return EAgentSessionOperationStatus::Failed;
 		if (IsStopped(stop)) return EAgentSessionOperationStatus::Cancelled;
@@ -487,15 +490,15 @@ EAgentSessionOperationStatus RenameAgentSession(const AgentSessionRecord& sessio
 		case EAgentSessionProvider::Devin: return EAgentSessionOperationStatus::Unsupported;
 		}
 		return EAgentSessionOperationStatus::Unsupported;
-	} catch (...) {
+	}, [&]() -> EAgentSessionOperationStatus {
 		return EAgentSessionOperationStatus::Failed;
-	}
+	});
 }
 
 EAgentSessionOperationStatus DeleteAgentSession(const AgentSessionRecord& session,
 	const std::wstring_view folder, const AgentSessionStoreContext& context, const HANDLE stop)
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> EAgentSessionOperationStatus {
 		if (!IsValidAgentSessionId(session.id) || !platform::IsAbsoluteWindowsPath(folder)) {
 			return EAgentSessionOperationStatus::Failed;
 		}
@@ -517,9 +520,9 @@ EAgentSessionOperationStatus DeleteAgentSession(const AgentSessionRecord& sessio
 		}
 		}
 		return EAgentSessionOperationStatus::Unsupported;
-	} catch (...) {
+	}, [&]() -> EAgentSessionOperationStatus {
 		return EAgentSessionOperationStatus::Failed;
-	}
+	});
 }
 
 } // namespace workbench::projects

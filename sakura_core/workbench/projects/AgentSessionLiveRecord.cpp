@@ -7,13 +7,14 @@
 
 #include "workbench/projects/AgentSessionLiveRecord.h"
 
+#include "cxx/FileHandle.hpp"
 #include "platform/process/WindowsExecutableResolver.h"
 
+#include <numeric>
 #include <array>
 #include <charconv>
 #include <cstring>
 #include <limits>
-#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -27,15 +28,14 @@ constexpr std::size_t kMaximumDevinLockBytes = 32;
 constexpr std::size_t kMaximumDevinLocks = 20000;
 constexpr std::wstring_view kDevinLockSuffix = L".lock";
 
-using UniqueHandle = std::unique_ptr<void, decltype(&::CloseHandle)>;
+using UniqueHandle = cxx::ResourceHolder<&::CloseHandle>;
 
 //! The CLI keeps writing its record while it runs, so every access is shared.
 UniqueHandle OpenRecord(const std::wstring& path)
 {
-	const HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
+	return cxx::AdoptFileHandle(::CreateFileW(path.c_str(), GENERIC_READ,
 		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL, nullptr);
-	return { file == INVALID_HANDLE_VALUE ? nullptr : file, &::CloseHandle };
+		FILE_ATTRIBUTE_NORMAL, nullptr));
 }
 
 std::optional<std::wstring> ReadClaudeCodeRecord(const std::wstring& configDirectory,
@@ -63,15 +63,15 @@ std::optional<std::wstring> ReadClaudeCodeRecord(const std::wstring& configDirec
 std::optional<std::uint32_t> ReadDevinLockHolder(const HANDLE file, const std::size_t size)
 {
 	if (size == 0 || size > kMaximumDevinLockBytes) return std::nullopt;
-	const UniqueHandle mapping(::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr),
-		&::CloseHandle);
+	const UniqueHandle mapping{ ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr) };
 	if (!mapping) return std::nullopt;
-	// Fails rather than reading past the end if the file shrank meanwhile.
-	void* const view = ::MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, size);
-	if (view == nullptr) return std::nullopt;
 	std::array<char, kMaximumDevinLockBytes> bytes{};
-	std::memcpy(bytes.data(), view, size);
-	(void)::UnmapViewOfFile(view);
+	{
+		// Fails rather than reading past the end if the file shrank meanwhile.
+		const cxx::ResourceHolder<&::UnmapViewOfFile> view{ ::MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, size) };
+		if (!view) return std::nullopt;
+		std::memcpy(bytes.data(), view.get(), size);
+	}
 	std::string_view text(bytes.data(), size);
 	while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) {
 		text.remove_suffix(1);
@@ -100,7 +100,7 @@ std::optional<std::wstring> ReadDevinRecord(const std::wstring& stateDirectory,
 	const HANDLE found = ::FindFirstFileExW((directory + L"*.lock").c_str(), FindExInfoBasic,
 		&data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
 	if (found == INVALID_HANDLE_VALUE) return std::nullopt;
-	const std::unique_ptr<void, decltype(&::FindClose)> find(found, &::FindClose);
+	const cxx::ResourceHolder<&::FindClose> find{ found };
 	// For each process, the newest lock it wrote: (write time, session id).
 	std::vector<std::pair<std::uint64_t, std::wstring>> newest(processes.size());
 	std::size_t remaining = kMaximumDevinLocks;
@@ -156,11 +156,12 @@ std::optional<std::wstring> ReadLiveAgentSessionIdentity(const EAgentSessionProv
 	const std::span<const AgentProcessCoordinates> processes, const AgentLiveSessionRoots& roots)
 {
 	if (provider == EAgentSessionProvider::ClaudeCode && !roots.claudeConfigDirectory.empty()) {
-		for (const auto& process : processes) {
-			if (auto identity = ReadClaudeCodeRecord(roots.claudeConfigDirectory, process)) {
-				return identity;
-			}
-		}
+		// The process order is authoritative. Once a record matches, do no more file I/O.
+		return std::accumulate(processes.begin(), processes.end(), std::optional<std::wstring>{},
+			[&](std::optional<std::wstring> identity, const auto& process) {
+				if (identity) return identity;
+				return ReadClaudeCodeRecord(roots.claudeConfigDirectory, process);
+			});
 	}
 	if (provider == EAgentSessionProvider::Devin && !roots.devinStateDirectory.empty()) {
 		return ReadDevinRecord(roots.devinStateDirectory, processes);

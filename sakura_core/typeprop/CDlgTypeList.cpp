@@ -17,15 +17,19 @@
 */
 #include "StdAfx.h"
 #include "types/CType.h" // use CDlgTypeList定義
-#include "window/CEditWnd.h"
+#include "_main/global.h"
+#include "CSelectLang.h"
+#include "func/Funccode.h"
 #include "typeprop/CDlgTypeList.h"
 #include "typeprop/CImpExpManager.h"	// 2010/4/24 Uchi
-#include "env/CShareData.h"
+#include "env/CAppNodeManager.h"
+#include "sakura/shareddata/SharedDataCapabilities.h"
 #include "env/CDocTypeManager.h"
 #include "util/shell.h"
 #include "util/window.h"
 #include "util/RegKey.h"
 #include "util/string_ex2.h"
+#include <algorithm>
 #include <memory>
 #include "apiwrap/StdApi.h"
 #include "apiwrap/StdControl.h"
@@ -71,22 +75,15 @@ const DWORD p_helpids[] = {	//12700
 };	//@@@ 2002.01.07 add end MIK
 
 /* モーダルダイアログの表示 */
-int CDlgTypeList::DoModal( HINSTANCE hInstance, HWND hwndParent, SResult* psResult )
+std::optional<CDlgTypeList::Selection> CDlgTypeList::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+	CTypeConfig initialType, bool allowTemporary)
 {
-	int	nRet;
-	m_nSettingType = psResult->cDocumentType;
+	m_nSettingType = initialType;
 	m_bAlertFileAssociation = true;
-	m_bEnableTempChange = psResult->bTempChange;
-	nRet = (int)CDialog::DoModal( hInstance, hwndParent, IDD_TYPELIST, (LPARAM)nullptr );
-	if( -1 == nRet ){
-		return FALSE;
-	}
-	else{
-		//結果
-		psResult->cDocumentType = CTypeConfig(nRet & ~PROP_TEMPCHANGE_FLAG);
-		psResult->bTempChange   = ((nRet & PROP_TEMPCHANGE_FLAG) != 0);
-		return TRUE;
-	}
+	m_bEnableTempChange = allowTemporary;
+	const auto result = static_cast<int>(CDialog::DoModal(instance, parent, IDD_TYPELIST));
+	if (result == -1) return std::nullopt;
+	return Selection{ CTypeConfig(result & ~PROP_TEMPCHANGE_FLAG), (result & PROP_TEMPCHANGE_FLAG) != 0 };
 }
 
 BOOL CDlgTypeList::OnLbnDblclk( int wID )
@@ -95,12 +92,7 @@ BOOL CDlgTypeList::OnLbnDblclk( int wID )
 	case IDC_LIST_TYPES:
 		//	Nov. 29, 2000	genta
 		//	動作変更: 指定タイプの設定ダイアログ→一時的に別の設定を適用
-		::EndDialog(
-			GetHwnd(),
-			ApiWrap::List_GetCurSel( GetItemHwnd( IDC_LIST_TYPES ) )
-			| PROP_TEMPCHANGE_FLAG
-		);
-		return TRUE;
+		return OnBnClicked(IDC_BUTTON_TEMPCHANGE);
 	default:
 		break;
 	}
@@ -120,13 +112,13 @@ BOOL CDlgTypeList::OnBnClicked( int wID )
 	case IDC_BUTTON_TEMPCHANGE:
 		::EndDialog(
 			GetHwnd(),
-			ApiWrap::List_GetCurSel( GetItemHwnd( IDC_LIST_TYPES ) )
+			SelectedType()
 			| PROP_TEMPCHANGE_FLAG
 		);
 		return TRUE;
 	//	Nov. 29, 2000	To Here
 	case IDOK:
-		::EndDialog( GetHwnd(), ApiWrap::List_GetCurSel( GetItemHwnd( IDC_LIST_TYPES ) ) );
+		::EndDialog( GetHwnd(), SelectedType() );
 		return TRUE;
 	case IDCANCEL:
 		::EndDialog( GetHwnd(), -1 );
@@ -144,13 +136,17 @@ BOOL CDlgTypeList::OnBnClicked( int wID )
 		CopyType();
 		return TRUE;
 	case IDC_BUTTON_UP_TYPE:
-		UpType();
+		MoveType(-1);
 		return TRUE;
 	case IDC_BUTTON_DOWN_TYPE:
-		DownType();
+		MoveType(1);
 		return TRUE;
 	case IDC_BUTTON_ADD_TYPE:
-		AddType();
+		if( const int index = AppendType(); index >= 0 ) SetData(index);
+		return TRUE;
+	case IDC_CHECK_EXT_RMENU:
+	case IDC_CHECK_EXT_DBLCLICK:
+		ChangeFileAssociation(wID);
 		return TRUE;
 	case IDC_BUTTON_DEL_TYPE:
 		DelType();
@@ -162,151 +158,110 @@ BOOL CDlgTypeList::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-BOOL CDlgTypeList::OnActivate( WPARAM wParam, LPARAM lParam )
+BOOL CDlgTypeList::OnActivate(bool active)
 {
-	switch( LOWORD( wParam ) )
-	{
-	case WA_ACTIVE:
-	case WA_CLICKACTIVE:
-		SetData(-1);
-		return TRUE;
-
-	case WA_INACTIVE:
-	default:
-		break;
-	}
-
-	/* 基底クラスメンバ */
-	return CDialog::OnActivate( wParam, lParam );
+	if (!active) return FALSE;
+	SetData(-1);
+	return TRUE;
 }
 
-INT_PTR CDlgTypeList::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
+int CDlgTypeList::TypeCount() const noexcept
 {
-	HWND hwndRMenu = GetItemHwnd( IDC_CHECK_EXT_RMENU );
-	HWND hwndDblClick = GetItemHwnd( IDC_CHECK_EXT_DBLCLICK );
+	// CDialog borrows the process mapping. A single refresh uses one bounded count.
+	const auto settings = legacy::shareddata::OpenSharedDataCapabilities(*m_pShareData).Settings();
+	return std::clamp(settings.Snapshot().TypeCount(), 0, static_cast<int>(MAX_TYPES));
+}
 
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-	switch( wMsg ){
-	case WM_COMMAND:
-		{
-		HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-		int nIdx = ApiWrap::List_GetCurSel( hwndList );
-		const STypeConfigMini* type = nullptr;
-		if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(nIdx), &type ) ){
-			return TRUE; // 何もできないので処理済みとして抜ける。
-		}
-		if( LOWORD(wParam) == IDC_LIST_TYPES )
-		{
-			switch( HIWORD(wParam) )
-			{
-			case LBN_SELCHANGE:
-				DlgItem_Enable( GetHwnd(), IDC_BUTTON_UP_TYPE, 1 < nIdx );
-				DlgItem_Enable( GetHwnd(), IDC_BUTTON_DOWN_TYPE, nIdx != 0 && nIdx < GetDllShareData().m_nTypesCount - 1 );
-				DlgItem_Enable( GetHwnd(), IDC_BUTTON_DEL_TYPE, nIdx != 0 );
-				if( type->m_szTypeExts[0] == '\0' ){
-					::EnableWindow( hwndRMenu, FALSE );
-					::EnableWindow( hwndDblClick, FALSE );
-				}else{
-					::EnableWindow( GetItemHwnd( IDC_CHECK_EXT_RMENU ), TRUE );
-					if( !m_bRegistryChecked[ nIdx ] ){
-						WCHAR exts[std::size(type->m_szTypeExts)] = {0};
-						wcscpy( exts, type->m_szTypeExts );
-						WCHAR *ext = _wcstok( exts, CDocTypeManager::m_typeExtSeps );
+int CDlgTypeList::SelectedType()
+{
+	const int index = ApiWrap::List_GetCurSel(GetItemHwnd(IDC_LIST_TYPES));
+	return index >= 0 && index < TypeCount() ? index : -1;
+}
 
-						m_bExtRMenu[ nIdx ] = true;
-						m_bExtDblClick[ nIdx ] = true;
-						while( nullptr != ext ){
-							if (wcspbrk(ext, CDocTypeManager::m_typeExtWildcards) == nullptr) {
-								bool bRMenu;
-								bool bDblClick;
-								CheckExt( ext, &bRMenu, &bDblClick );
-								m_bExtRMenu[ nIdx ] &= bRMenu;
-								m_bExtDblClick[ nIdx ] &= bDblClick;
-							}
-							ext = _wcstok( nullptr, CDocTypeManager::m_typeExtSeps );
-						}
-						m_bRegistryChecked[ nIdx ] = true;
-					}
-					ApiWrap::BtnCtl_SetCheck( hwndRMenu, m_bExtRMenu[ nIdx ] );
-					::EnableWindow( hwndDblClick, m_bExtRMenu[ nIdx ] );
-					ApiWrap::BtnCtl_SetCheck( hwndDblClick, m_bExtDblClick[ nIdx ] );
-				}
-				return TRUE;
-			default:
-				break;
-			}
-		}
-		else if( LOWORD(wParam) == IDC_CHECK_EXT_RMENU && HIWORD(wParam) == BN_CLICKED )
-		{
-			bool checked = ( ApiWrap::BtnCtl_GetCheck( hwndRMenu ) != FALSE ? true : false );
-			if( ! AlertFileAssociation() ){		//レジストリ変更確認
-				ApiWrap::BtnCtl_SetCheck( hwndRMenu, !checked );
-				break;
-			}
-			WCHAR exts[std::size(type->m_szTypeExts)] = {0};
-			wcscpy( exts, type->m_szTypeExts );
-			WCHAR *ext = _wcstok( exts, CDocTypeManager::m_typeExtSeps );
-			int nRet;
-			while( nullptr != ext ){
-				if (wcspbrk(ext, CDocTypeManager::m_typeExtWildcards) == nullptr) {
-					if( checked ){	//「右クリック」チェックON
-						if( (nRet = RegistExt( ext, true )) != 0 )
-						{
-							WCHAR buf[BUFFER_SIZE] = {0};
-							::FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM, nullptr, nRet, 0, buf, int(std::size(buf)), nullptr );
-							::MessageBox( GetHwnd(), (std::wstring(LS(STR_DLGTYPELIST_ERR1)) + buf).c_str(), GSTR_APPNAME, MB_OK );
-							break;
-						}
-					}else{			//「右クリック」チェックOFF
-						if( (nRet = UnregistExt( ext )) != 0 )
-						{
-							WCHAR buf[BUFFER_SIZE] = {0};
-							::FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM, nullptr, nRet, 0, buf, int(std::size(buf)), nullptr );
-							::MessageBox( GetHwnd(), (std::wstring(LS(STR_DLGTYPELIST_ERR2)) + buf).c_str(), GSTR_APPNAME, MB_OK );
-							break;
-						}
-					}
-				}
-				ext = _wcstok( nullptr, CDocTypeManager::m_typeExtSeps );
-			}
-			m_bExtRMenu[nIdx] = checked;
-			::EnableWindow(hwndDblClick, checked);
-			m_bExtDblClick[nIdx] = checked;
-			ApiWrap::BtnCtl_SetCheck(hwndDblClick, checked);
-			return TRUE;
-		}
-		else if( LOWORD(wParam) == IDC_CHECK_EXT_DBLCLICK && HIWORD(wParam) == BN_CLICKED )
-		{
-			bool checked = ( ApiWrap::BtnCtl_GetCheck( hwndDblClick ) != FALSE ? true : false );
-			if( ! AlertFileAssociation() ){		//レジストリ変更確認
-				ApiWrap::BtnCtl_SetCheck( hwndDblClick, !checked );
-				break;
-			}
-			WCHAR exts[std::size(type->m_szTypeExts)] = {0};
-			wcscpy( exts, type->m_szTypeExts );
-			WCHAR *ext = _wcstok( exts, CDocTypeManager::m_typeExtSeps );
-			int nRet;
-			while( nullptr != ext ){
-				if (wcspbrk(ext, CDocTypeManager::m_typeExtWildcards) == nullptr) {
-					if( (nRet = RegistExt( ext, checked )) != 0 )
-					{
-						WCHAR buf[BUFFER_SIZE] = {0};
-						::FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM, nullptr, nRet, 0, buf, int(std::size(buf)), nullptr );
-						::MessageBox( GetHwnd(), (std::wstring(LS(STR_DLGTYPELIST_ERR1)) + buf).c_str(), GSTR_APPNAME, MB_OK );
-						break;
-					}
-				}
-				ext = _wcstok( nullptr, CDocTypeManager::m_typeExtSeps );
-			}
-			m_bExtDblClick[ nIdx ] = checked;
-			return TRUE;
-		}
-		}
-	default:
-		break;
+BOOL CDlgTypeList::OnLbnSelChange(ControlSource control)
+{
+	if( control.id != IDC_LIST_TYPES || control.sender != GetItemHwnd(IDC_LIST_TYPES) ) return FALSE;
+	const int index = ApiWrap::List_GetCurSel(control.sender);
+	const int count = TypeCount();
+	const STypeConfigMini* type = nullptr;
+	if( index < 0 || index >= count || !CDocTypeManager().GetTypeConfigMini(CTypeConfig(index), &type) ){
+		return TRUE;
 	}
-	return result;
+	const auto menu = GetItemHwnd(IDC_CHECK_EXT_RMENU);
+	const auto dblClick = GetItemHwnd(IDC_CHECK_EXT_DBLCLICK);
+	const bool hasExtensions = type->Extensions()[0] != L'\0';
+	if( hasExtensions && !m_bRegistryChecked[index] ){
+		WCHAR extensions[MAX_TYPES_EXTS]{};
+		wcscpy(extensions, type->Extensions());
+		m_bExtRMenu[index] = true;
+		m_bExtDblClick[index] = true;
+		WCHAR* context = nullptr;
+		for( auto ext = wcstok_s(extensions, CDocTypeManager::m_typeExtSeps, &context); ext;
+			ext = wcstok_s(nullptr, CDocTypeManager::m_typeExtSeps, &context) ){
+			if( wcspbrk(ext, CDocTypeManager::m_typeExtWildcards) ) continue;
+			bool registered, isDefault;
+			CheckExt(ext, &registered, &isDefault);
+			m_bExtRMenu[index] &= registered;
+			m_bExtDblClick[index] &= isDefault;
+		}
+		m_bRegistryChecked[index] = true;
+	}
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_UP_TYPE, index > 1);
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_DOWN_TYPE, index > 0 && index < count - 1);
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_DEL_TYPE, index > 0);
+	::EnableWindow(menu, hasExtensions);
+	::EnableWindow(dblClick, hasExtensions && m_bExtRMenu[index]);
+	ApiWrap::BtnCtl_SetCheck(menu, hasExtensions && m_bExtRMenu[index]);
+	ApiWrap::BtnCtl_SetCheck(dblClick, hasExtensions && m_bExtDblClick[index]);
+	return TRUE;
+}
+
+void CDlgTypeList::ChangeFileAssociation(int wID)
+{
+	const int index = SelectedType();
+	const STypeConfigMini* current = nullptr;
+	if( index < 0 || !CDocTypeManager().GetTypeConfigMini(CTypeConfig(index), &current) ) return;
+	// The confirmation dialog can pump another activation and rebuild the list.
+	const STypeConfigMini selected = *current;
+	const auto button = GetItemHwnd(wID);
+	const bool checked = ApiWrap::BtnCtl_GetCheck(button) != FALSE;
+	if( !AlertFileAssociation() ){
+		SetData(-1);
+		return;
+	}
+	const int confirmed = SelectedType();
+	if( confirmed != index || !CDocTypeManager().GetTypeConfigMini(CTypeConfig(index), &current)
+			|| !current->HasSameAssociation(selected) ){
+		SetData(-1);
+		return;
+	}
+	WCHAR extensions[MAX_TYPES_EXTS]{};
+	wcscpy(extensions, selected.Extensions());
+	const bool remove = wID == IDC_CHECK_EXT_RMENU && !checked;
+	WCHAR* context = nullptr;
+	for( auto ext = wcstok_s(extensions, CDocTypeManager::m_typeExtSeps, &context); ext;
+		ext = wcstok_s(nullptr, CDocTypeManager::m_typeExtSeps, &context) ){
+		if( wcspbrk(ext, CDocTypeManager::m_typeExtWildcards) ) continue;
+		const int error = remove ? UnregistExt(ext) : RegistExt(ext, checked);
+		if( error != ERROR_SUCCESS ){
+			WCHAR buf[BUFFER_SIZE]{};
+			::FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, nullptr, error, 0, buf, int(std::size(buf)), nullptr);
+			const auto message = remove ? LS(STR_DLGTYPELIST_ERR2) : LS(STR_DLGTYPELIST_ERR1);
+			::MessageBox(GetHwnd(), (std::wstring(message) + buf).c_str(), GSTR_APPNAME, MB_OK);
+			// Some extensions may already have changed. Read the actual registry state.
+			SetData(-1);
+			return;
+		}
+	}
+	// Activation while the warning was open may have restored the previous check.
+	ApiWrap::BtnCtl_SetCheck(button, checked);
+	if( wID == IDC_CHECK_EXT_RMENU ){
+		m_bExtRMenu[index] = checked;
+		const auto dblClick = GetItemHwnd(IDC_CHECK_EXT_DBLCLICK);
+		::EnableWindow(dblClick, checked);
+		ApiWrap::BtnCtl_SetCheck(dblClick, checked);
+	}
+	m_bExtDblClick[index] = checked;
 }
 
 /* ダイアログデータの設定 */
@@ -317,10 +272,10 @@ void CDlgTypeList::SetData( void )
 
 void CDlgTypeList::SetData( int selIdx )
 {
-	int		nIdx;
+	const int count = TypeCount();
 	WCHAR	szText[64 + MAX_TYPES_EXTS + 10];
 	int		nExtent = 0;
-	HWND	hwndList = GetItemHwnd( IDC_LIST_TYPES );
+	const auto hwndList = GetItemHwnd(IDC_LIST_TYPES);
 	HDC		hDC = ::GetDC( hwndList );
 	HFONT	hFont = (HFONT)::SendMessageAny(hwndList, WM_GETFONT, 0, 0);
 	HFONT	hFontOld = (HFONT)::SelectObject(hDC, hFont);
@@ -331,51 +286,39 @@ void CDlgTypeList::SetData( int selIdx )
 			selIdx = 0;
 		}
 	}
-	if( GetDllShareData().m_nTypesCount <= selIdx ){
-		selIdx = GetDllShareData().m_nTypesCount - 1;
-	}
 	ApiWrap::List_ResetContent( hwndList );	/* リストを空にする */
-	for( nIdx = 0; nIdx < GetDllShareData().m_nTypesCount; ++nIdx ){
+	std::ranges::fill(m_bRegistryChecked, false);
+	for( int nIdx = 0; nIdx < count; ++nIdx ){
 		const STypeConfigMini* type = nullptr;
 		if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(nIdx), &type ) ){
-			continue;
+			// A removed slot must not shift the remaining list indices.
+			break;
 		}
-		if( type->m_szTypeExts[0] != L'\0' ){		/* タイプ属性：拡張子リスト */
+		if( type->Extensions()[0] != L'\0' ){		/* タイプ属性：拡張子リスト */
 			auto_sprintf( szText, L"%s ( %s )",
-				type->m_szTypeName,	/* タイプ属性：名称 */
-				type->m_szTypeExts	/* タイプ属性：拡張子リスト */
+				type->Name(),	/* タイプ属性：名称 */
+				type->Extensions()	/* タイプ属性：拡張子リスト */
 			);
 		}else{
 			auto_sprintf( szText, L"%s",
-				type->m_szTypeName	/* タイプ属性：拡称 */
+				type->Name()	/* タイプ属性：拡称 */
 			);
 		}
 		ApiWrap::List_AddString( hwndList, szText );
-		m_bRegistryChecked[ nIdx ] = FALSE;
-		m_bExtRMenu[ nIdx ] = FALSE;
-		m_bExtDblClick[ nIdx ] = FALSE;
 
 		if (SIZE sizeExtent; ::GetTextExtentPoint32W(hDC, PSZ_ARGS(szText), &sizeExtent) && sizeExtent.cx > nExtent) {
 			nExtent = sizeExtent.cx;
 		}
 	}
-	for( ; nIdx < MAX_TYPES; ++nIdx ){
-		m_bRegistryChecked[ nIdx ] = FALSE;
-		m_bExtRMenu[ nIdx ] = FALSE;
-		m_bExtDblClick[ nIdx ] = FALSE;
-	}
 	::SelectObject(hDC, hFontOld);
 	::ReleaseDC( hwndList, hDC );
 	ApiWrap::List_SetHorizontalExtent( hwndList, nExtent + 8 );
-	if( GetDllShareData().m_nTypesCount <= selIdx ){
-		selIdx = GetDllShareData().m_nTypesCount - 1;
-	}
-	ApiWrap::List_SetCurSel( hwndList, selIdx );
+	ApiWrap::List_SetCurSel( hwndList, std::min(selIdx, count - 1) );
 
-	::SendMessageAny( GetHwnd(), WM_COMMAND, MAKEWPARAM(IDC_LIST_TYPES, LBN_SELCHANGE), 0 );
+	OnLbnSelChange({ hwndList, IDC_LIST_TYPES });
 	DlgItem_Enable( GetHwnd(), IDC_BUTTON_TEMPCHANGE, m_bEnableTempChange );
-	DlgItem_Enable( GetHwnd(), IDC_BUTTON_COPY_TYPE, GetDllShareData().m_nTypesCount < MAX_TYPES );
-	DlgItem_Enable( GetHwnd(), IDC_BUTTON_ADD_TYPE, GetDllShareData().m_nTypesCount < MAX_TYPES );
+	DlgItem_Enable( GetHwnd(), IDC_BUTTON_COPY_TYPE, count < MAX_TYPES );
+	DlgItem_Enable( GetHwnd(), IDC_BUTTON_ADD_TYPE, count < MAX_TYPES );
 	return;
 }
 
@@ -386,77 +329,51 @@ LPVOID CDlgTypeList::GetHelpIdTable(void)
 }
 //@@@ 2002.01.18 add end
 
-static void SendChangeSetting()
+// The dialog can be opened by either an editor view or the tray. Notify the
+// originating editor last when the owner belongs to an editor frame.
+static void SendChangeSetting(cxx::WindowMessage::Handle owner, e_PM_CHANGESETTING_SELECT kind, int index = 0)
 {
-	CAppNodeGroupHandle(0).SendMessageToAllEditors(
-		MYWM_CHANGESETTING,
-		(WPARAM)0,
-		(LPARAM)PM_CHANGESETTING_ALL,
-		CEditWnd::getInstance()->GetHwnd()
-	);
-}
-
-static void SendChangeSettingType(int nType)
-{
-	CAppNodeGroupHandle(0).SendMessageToAllEditors(
-		MYWM_CHANGESETTING,
-		(WPARAM)nType,
-		(LPARAM)PM_CHANGESETTING_TYPE,
-		CEditWnd::getInstance()->GetHwnd()
-	);
-}
-
-static void SendChangeSettingType2(int nType)
-{
-	CAppNodeGroupHandle(0).SendMessageToAllEditors(
-		MYWM_CHANGESETTING,
-		(WPARAM)nType,
-		(LPARAM)PM_CHANGESETTING_TYPE2,
-		CEditWnd::getInstance()->GetHwnd()
-	);
+	CAppNodeGroupHandle(0).SendMessageToAllEditors(MYWM_CHANGESETTING,
+		cxx::WindowMessage::ToWord(index), cxx::WindowMessage::ToLong(kind), MyGetAncestor(owner, GA_ROOT));
 }
 
 // タイプ別設定インポート
 //		2010/4/12 Uchi
 bool CDlgTypeList::Import()
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-	int nIdx = ApiWrap::List_GetCurSel( hwndList );
+	const auto hwndList = GetItemHwnd(IDC_LIST_TYPES);
+	const int selectedIndex = SelectedType();
+	if( selectedIndex < 0 ) return false;
 	STypeConfig type;
 	// ベースのデータは基本
-	CDocTypeManager().GetTypeConfig(CTypeConfig(0), type);
+	if( !CDocTypeManager().GetTypeConfig(CTypeConfig(0), type) ) return false;
 
-	CImpExpType	cImpExpType( nIdx, type, hwndList );
+	CImpExpType	cImpExpType( selectedIndex, type, hwndList );
 	const STypeConfigMini* typeMini = nullptr;
-	if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(nIdx), &typeMini ) ){
+	if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(selectedIndex), &typeMini ) ){
 		return false;
 	}
-	int id = typeMini->m_id;
+	const int selectedId = typeMini->Id();
 
 	// インポート
-	cImpExpType.SetBaseName( type.m_szTypeName );
+	cImpExpType.SetBaseName( type.Name() );
 	if (!cImpExpType.ImportUI( G_AppInstance(), GetHwnd() )) {
 		// インポートをしていない
 		return false;
 	}
-	bool bAdd = cImpExpType.IsAddType();
-	if( bAdd ){
-		AddType();
-		nIdx = GetDllShareData().m_nTypesCount - 1;
-		type.m_nIdx = nIdx;
-	}else{
-		// UIを表示している間にずれているかもしれないのでindex再取得
-		nIdx = CDocTypeManager().GetDocumentTypeOfId(id).GetIndex();
-		if( -1 == nIdx ){
-			return false;
-		}
-		type.m_nIdx = nIdx;
-	}
-	type.m_nRegexKeyMagicNumber = CRegexKeyword::GetNewMagicNumber();
+	const bool bAdd = cImpExpType.IsAddType();
+	// UIを表示している間にずれているかもしれないのでindex再取得
+	const int nIdx = bAdd ? AppendType() : CDocTypeManager().GetDocumentTypeOfId(selectedId).GetIndex();
+	if (nIdx < 0) return false;
+	type.SetIndex(nIdx);
+	type.RefreshRegexRevision();
 	// 適用
-	CDocTypeManager().SetTypeConfig(CTypeConfig(nIdx), type);
+	if( !CDocTypeManager().SetTypeConfig(CTypeConfig(nIdx), type) ){
+		SetData(-1);
+		return false;
+	}
 	if( !bAdd ){
-		SendChangeSettingType(nIdx);
+		SendChangeSetting(m_hwndParent, PM_CHANGESETTING_TYPE, nIdx);
 	}
 
 	// リスト再初期化
@@ -469,15 +386,16 @@ bool CDlgTypeList::Import()
 //		2010/4/12 Uchi
 bool CDlgTypeList::Export()
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-	int nIdx = ApiWrap::List_GetCurSel( hwndList );
+	const auto hwndList = GetItemHwnd(IDC_LIST_TYPES);
+	int nIdx = SelectedType();
+	if( nIdx < 0 ) return false;
 	STypeConfig types;
-	CDocTypeManager().GetTypeConfig(CTypeConfig(nIdx), types);
+	if( !CDocTypeManager().GetTypeConfig(CTypeConfig(nIdx), types) ) return false;
 
 	CImpExpType	cImpExpType( nIdx, types, hwndList );
 
 	// エクスポート
-	cImpExpType.SetBaseName( types.m_szTypeName );
+	cImpExpType.SetBaseName( types.Name() );
 	if (!cImpExpType.ExportUI( G_AppInstance(), GetHwnd() )) {
 		// エクスポートをしていない
 		return false;
@@ -495,42 +413,44 @@ bool CDlgTypeList::Export()
 */
 bool CDlgTypeList::InitializeType( void )
 {
-	HWND hwndDlg = GetHwnd();
-	HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-	int iDocType = ApiWrap::List_GetCurSel( hwndList );
+	int iDocType = SelectedType();
+	if( iDocType < 0 ) return false;
 	const STypeConfigMini* typeMini;
 	if( !CDocTypeManager().GetTypeConfigMini(CTypeConfig(iDocType), &typeMini) ){
 		// なんかエラーだった
 		return false;
 	}
-	int			nRet;
-	if( typeMini->m_szTypeExts[0] != L'\0' || iDocType == 0 ){ 
-		nRet = ::MYMESSAGEBOX(
+	const STypeConfigMini selected = *typeMini;
+	if( selected.Extensions()[0] != L'\0' || iDocType == 0 ){
+		const int nRet = ::MYMESSAGEBOX(
 			GetHwnd(),
 			MB_YESNO | MB_ICONQUESTION,
 			GSTR_APPNAME,
 			LS(STR_DLGTYPELIST_INIT1),
-			typeMini->m_szTypeName );
+			selected.Name() );
 		if (nRet != IDYES) {
 			return false;
 		}
 	}
 
-	iDocType = CDocTypeManager().GetDocumentTypeOfId(typeMini->m_id).GetIndex();
+	iDocType = CDocTypeManager().GetDocumentTypeOfId(selected.Id()).GetIndex();
 	if( -1 == iDocType ){
 		return false;
 	}
 //	_DefaultConfig(&types);		//規定値をコピー
 	auto type = std::make_unique<STypeConfig>();
 	if( 0 != iDocType ){
-		CDocTypeManager().GetTypeConfig(CTypeConfig(0), *type); 	// 基本をコピー
+		if( !CDocTypeManager().GetTypeConfig(CTypeConfig(0), *type) ) return false;	// 基本をコピー
 
 		// 同じ名前にならないように数字をつける
+		WCHAR proposed[MAX_TYPES_NAME]{};
+		::wcscpy_s(proposed, type->Name());
 		int nNameNum = iDocType + 1;
 		bool bUpdate = true;
-		for(int i = 1; i < GetDllShareData().m_nTypesCount; i++){
+		const int count = TypeCount();
+		for(int i = 1; i < count; i++){
 			if( bUpdate ){
-				auto_sprintf( type->m_szTypeName, LS(STR_DLGTYPELIST_SETNAME), nNameNum );
+				auto_sprintf( proposed, LS(STR_DLGTYPELIST_SETNAME), nNameNum );
 				nNameNum++;
 				bUpdate = false;
 			}
@@ -541,50 +461,51 @@ bool CDlgTypeList::InitializeType( void )
 			if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(i), &typeMini2 ) ){
 				continue;
 			}
-			if( wcscmp(typeMini2->m_szTypeName, type->m_szTypeName) == 0 ){
+			if( wcscmp(typeMini2->Name(), proposed) == 0 ){
 				i = 0;
 				bUpdate = true;
 			}
 		}
-		type->m_szTypeExts[0] = L'\0';
-		type->m_nIdx = iDocType;
-		type->m_id = (::GetTickCount() & 0x3fffffff) + iDocType * 0x10000;
-		type->m_nRegexKeyMagicNumber = CRegexKeyword::GetNewMagicNumber();
+		type->SetName(proposed);
+		type->SetExtensions(L"");
+		type->SetIdentity(iDocType, (::GetTickCount() & 0x3fffffff) + iDocType * 0x10000);
+		type->RefreshRegexRevision();
 	}else{
 		// 2016.03.09 基本の初期化
 		CType_Basis basis;
 		basis.InitTypeConfig(0, *type);
 	}
 
-	CDocTypeManager().SetTypeConfig(CTypeConfig(iDocType), *type);
+	if( !CDocTypeManager().SetTypeConfig(CTypeConfig(iDocType), *type) ) return false;
 
-	SendChangeSettingType(iDocType);
+	SendChangeSetting(m_hwndParent, PM_CHANGESETTING_TYPE, iDocType);
 
 	// リスト再初期化
 	SetData(iDocType);
 
-	InfoMessage( hwndDlg, LS(STR_DLGTYPELIST_INIT2), type->m_szTypeName );
+	InfoMessage( GetHwnd(), LS(STR_DLGTYPELIST_INIT2), type->Name() );
 
 	return true;
 }
 
 bool CDlgTypeList::CopyType()
 {
-	int nNewTypeIndex = GetDllShareData().m_nTypesCount;
-	HWND hwndDlg = GetHwnd();
-	HWND hwndList = GetDlgItem( hwndDlg, IDC_LIST_TYPES );
-	int iDocType = ApiWrap::List_GetCurSel( hwndList );
+	const int nNewTypeIndex = TypeCount();
+	const int iDocType = SelectedType();
 	STypeConfig type;
-	CDocTypeManager().GetTypeConfig(CTypeConfig(iDocType), type);
+	if( iDocType < 0 || nNewTypeIndex >= MAX_TYPES
+			|| !CDocTypeManager().GetTypeConfig(CTypeConfig(iDocType), type) ) return false;
+	WCHAR proposed[MAX_TYPES_NAME]{};
+	::wcscpy_s(proposed, type.Name());
 	// 名前に2等を付ける
 	int n = 1;
 	bool bUpdate = true;
 	for(int i = 0; i < nNewTypeIndex; i++){
 		if( bUpdate ){
 			WCHAR* p = nullptr;
-			for(int k = (int)wcslen(type.m_szTypeName) - 1; 0 <= k; k--){
-				if( WCODE::Is09(type.m_szTypeName[k]) ){
-					p = &type.m_szTypeName[k];
+			for(int k = (int)wcslen(proposed) - 1; 0 <= k; k--){
+				if( WCODE::Is09(proposed[k]) ){
+					p = &proposed[k];
 				}else{
 					break;
 				}
@@ -598,21 +519,21 @@ bool CDlgTypeList::CopyType()
 			WCHAR szNum[12];
 			auto_sprintf( szNum, L"%d", n );
 			auto nLen = int(wcslen(szNum));
-			WCHAR szTemp[std::size(type.m_szTypeName) + 12];
-			wcscpy( szTemp, type.m_szTypeName );
+			WCHAR szTemp[std::size(proposed) + 12];
+			wcscpy( szTemp, proposed );
 			auto nTempLen = int(wcslen(szTemp));
 			CNativeW cmem;
 			// バッファをはみ出さないように
-			LimitStringLengthW( szTemp, nTempLen, int(std::size(type.m_szTypeName)) - nLen - 1, cmem );
-			wcscpy( type.m_szTypeName, cmem.GetStringPtr() );
-			wcscat( type.m_szTypeName, szNum );
+			LimitStringLengthW( szTemp, nTempLen, int(std::size(proposed)) - nLen - 1, cmem );
+			wcscpy_s( proposed, cmem.GetStringPtr() );
+			wcscat_s( proposed, szNum );
 			bUpdate = false;
 		}
 		const STypeConfigMini* typeMini = nullptr;
 		if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(i), &typeMini ) ){
 			continue;
 		}
-		if( wcscmp(typeMini->m_szTypeName, type.m_szTypeName) == 0 ){
+		if( wcscmp(typeMini->Name(), proposed) == 0 ){
 			i = -1;
 			bUpdate = true;
 		}
@@ -620,73 +541,57 @@ bool CDlgTypeList::CopyType()
 	if( !CDocTypeManager().AddTypeConfig(CTypeConfig(nNewTypeIndex)) ){
 		return false;
 	}
-	type.m_id = (::GetTickCount() & 0x3fffffff) + nNewTypeIndex * 0x10000;
-	type.m_nIdx = nNewTypeIndex;
-	type.m_nRegexKeyMagicNumber = CRegexKeyword::GetNewMagicNumber();
-	CDocTypeManager().SetTypeConfig(CTypeConfig(nNewTypeIndex), type);
+	type.SetName(proposed);
+	type.SetIdentity(nNewTypeIndex, (::GetTickCount() & 0x3fffffff) + nNewTypeIndex * 0x10000);
+	type.RefreshRegexRevision();
+	const bool copied = CDocTypeManager().SetTypeConfig(CTypeConfig(nNewTypeIndex), type);
 	SetData(nNewTypeIndex);
-	return true;
+	return copied;
 }
 
-bool CDlgTypeList::UpType()
+bool CDlgTypeList::MoveType(int offset)
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-	int iDocType = ApiWrap::List_GetCurSel( hwndList );
-	if (iDocType == 0 ) {
-		// 基本の場合には何もしない
-		return true;
-	}
-	auto type1 = std::make_unique<STypeConfig>();
-	auto type2 = std::make_unique<STypeConfig>();
-	CDocTypeManager().GetTypeConfig(CTypeConfig(iDocType), *type1);
-	CDocTypeManager().GetTypeConfig(CTypeConfig(iDocType - 1), *type2);
-	--(type1->m_nIdx);
-	++(type2->m_nIdx);
-	CDocTypeManager().SetTypeConfig(CTypeConfig(iDocType), *type2);
-	CDocTypeManager().SetTypeConfig(CTypeConfig(iDocType - 1), *type1);
-	SendChangeSettingType2(iDocType);
-	SendChangeSettingType2(iDocType - 1);
-	SetData(iDocType - 1);
-	return true;
-}
-
-bool CDlgTypeList::DownType()
-{
-	HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-	int iDocType = ApiWrap::List_GetCurSel( hwndList );
-	if (iDocType == 0 || GetDllShareData().m_nTypesCount <= iDocType + 1 ) {
-		// 基本、最後の場合には何もしない
-		return true;
-	}
-	auto type1 = std::make_unique<STypeConfig>();
-	auto type2 = std::make_unique<STypeConfig>();
-	CDocTypeManager().GetTypeConfig(CTypeConfig(iDocType), *type1);
-	CDocTypeManager().GetTypeConfig(CTypeConfig(iDocType + 1), *type2);
-	++(type1->m_nIdx);
-	--(type2->m_nIdx);
-	CDocTypeManager().SetTypeConfig(CTypeConfig(iDocType), *type2);
-	CDocTypeManager().SetTypeConfig(CTypeConfig(iDocType + 1), *type1);
-	SendChangeSettingType2(iDocType);
-	SendChangeSettingType2(iDocType + 1);
-	SetData(iDocType + 1);
-	return true;
-}
-
-bool CDlgTypeList::AddType()
-{
-	int nNewTypeIndex = GetDllShareData().m_nTypesCount;
-	if( !CDocTypeManager().AddTypeConfig(CTypeConfig(nNewTypeIndex)) ){
+	const int source = SelectedType();
+	const int destination = source + offset;
+	// The built-in type remains in slot zero even for a synthetic command.
+	if( source <= 0 || destination <= 0 || destination >= TypeCount() ) return false;
+	auto first = std::make_unique<STypeConfig>();
+	auto second = std::make_unique<STypeConfig>();
+	CDocTypeManager manager;
+	if( !manager.GetTypeConfig(CTypeConfig(source), *first)
+			|| !manager.GetTypeConfig(CTypeConfig(destination), *second) ) return false;
+	first->SetIndex(destination);
+	second->SetIndex(source);
+	if( !manager.SetTypeConfig(CTypeConfig(source), *second) ) return false;
+	if( !manager.SetTypeConfig(CTypeConfig(destination), *first) ){
+		// Restore only our own intermediate value. A different editor may
+		// already have changed or removed this slot while the tray replied.
+		const STypeConfigMini* current = nullptr;
+		if( manager.GetTypeConfigMini(CTypeConfig(source), &current) && current->Id() == second->Id() ){
+			first->SetIndex(source);
+			manager.SetTypeConfig(CTypeConfig(source), *first);
+		}
+		SendChangeSetting(m_hwndParent, PM_CHANGESETTING_ALL);
+		SetData(source);
 		return false;
 	}
-	SetData(nNewTypeIndex);
+	SendChangeSetting(m_hwndParent, PM_CHANGESETTING_TYPE2, source);
+	SendChangeSetting(m_hwndParent, PM_CHANGESETTING_TYPE2, destination);
+	SetData(destination);
 	return true;
+}
+
+int CDlgTypeList::AppendType()
+{
+	const int index = TypeCount();
+	if( index <= 0 || index >= MAX_TYPES || !CDocTypeManager().AddTypeConfig(CTypeConfig(index)) ) return -1;
+	return index;
 }
 
 bool CDlgTypeList::DelType()
 {
-	HWND hwndDlg = GetHwnd();
-	HWND hwndList = GetItemHwnd( IDC_LIST_TYPES );
-	int iDocType = ApiWrap::List_GetCurSel( hwndList );
+	int iDocType = SelectedType();
+	if( iDocType < 0 ) return false;
 	if (iDocType == 0) {
 		// 基本の場合には何もしない
 		return true;
@@ -697,23 +602,20 @@ bool CDlgTypeList::DelType()
 		return false;
 	}
 	const STypeConfigMini type = *typeMini; // ダイアログを出している間に変更されるかもしれないのでコピーする
-	int nRet = ConfirmMessage( hwndDlg,
-		LS(STR_DLGTYPELIST_DEL), type.m_szTypeName );
+	int nRet = ConfirmMessage( GetHwnd(),
+		LS(STR_DLGTYPELIST_DEL), type.Name() );
 	if (nRet != IDYES) {
 		return false;
 	}
 	// ダイアログを出している間にタイプ別リストが更新されたかもしれないのでidから再検索
-	CTypeConfig config = CDocTypeManager().GetDocumentTypeOfId(type.m_id);
+	CTypeConfig config = CDocTypeManager().GetDocumentTypeOfId(type.Id());
 	if( !config.IsValidType() ){
 		return false;
 	}
 	iDocType = config.GetIndex();
-	CDocTypeManager().DelTypeConfig(config);
-	if( GetDllShareData().m_nTypesCount <= iDocType ){
-		iDocType = GetDllShareData().m_nTypesCount - 1;
-	}
+	if( !CDocTypeManager().DelTypeConfig(config) ) return false;
 	SetData(iDocType);
-	SendChangeSetting();
+	SendChangeSetting(m_hwndParent, PM_CHANGESETTING_ALL);
 	return true;
 }
 
@@ -905,7 +807,7 @@ int RegistExt(LPCWSTR sExt, bool bDefProg)
 			if( szShellValue[0] != '\0')
 			{
 				CRegKey keyBackup;
-				if( (errorCode = keyBackup.Open(HKEY_CURRENT_USER, sBackupPath.c_str(), KEY_READ | KEY_WRITE)) != 0 )
+				if (keyBackup.Open(HKEY_CURRENT_USER, sBackupPath.c_str(), KEY_READ | KEY_WRITE) != ERROR_SUCCESS)
 				{
 					if( (errorCode = keyBackup.Create(HKEY_CURRENT_USER, sBackupPath.c_str())) != 0 ){ return errorCode; }
 				}
@@ -917,7 +819,7 @@ int RegistExt(LPCWSTR sExt, bool bDefProg)
 	else
 	{
 		CRegKey keyBackup;
-		if( (errorCode = keyBackup.Open(HKEY_CURRENT_USER, sBackupPath.c_str(), KEY_READ | KEY_WRITE)) != 0 )
+		if (keyBackup.Open(HKEY_CURRENT_USER, sBackupPath.c_str(), KEY_READ | KEY_WRITE) != ERROR_SUCCESS)
 		{
 			keyShell.DeleteValue(L"");
 		}
@@ -988,7 +890,7 @@ int UnregistExt(LPCWSTR sExt)
 	CRegKey keyShell;
 	if( (errorCode = keyShell.Open(HKEY_CURRENT_USER, sShellPath.c_str(), KEY_READ | KEY_WRITE)) != 0 ){ return errorCode; }
 	CRegKey keyBackup;
-	if( (errorCode = keyBackup.Open(HKEY_CURRENT_USER, sBackupPath.c_str(), KEY_READ | KEY_WRITE)) != 0 )
+	if (keyBackup.Open(HKEY_CURRENT_USER, sBackupPath.c_str(), KEY_READ | KEY_WRITE) != ERROR_SUCCESS)
 	{
 		keyShell.DeleteValue(L"");
 	}

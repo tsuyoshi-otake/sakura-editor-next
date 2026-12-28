@@ -180,16 +180,7 @@ senp::effect::PublishDocument TextDocument()
 senp::TextResourceChunk Chunk(std::string bytes, std::size_t offset, std::size_t length,
 	senp::TextResourceState state, senp::TextResourceEnd end)
 {
-	senp::TextResourceChunk chunk;
-	chunk.result = senp::TextResourceResult::Accepted;
-	chunk.state = state;
-	chunk.end = end;
-	chunk.handle = L"log-1";
-	chunk.revision = 3;
-	chunk.offset = offset;
-	chunk.length = length;
-	chunk.bytes = std::move(bytes);
-	return chunk;
+	return { senp::TextResourceResult::Accepted, state, end, L"log-1", 3, offset, length, std::move(bytes) };
 }
 
 SenpToolResourceAnswer Answer(std::optional<senp::TextResourceChunk> chunk, std::uint64_t offset = 0)
@@ -200,10 +191,7 @@ SenpToolResourceAnswer Answer(std::optional<senp::TextResourceChunk> chunk, std:
 //! The store refusing a read, which is an answer and not a lost connection.
 SenpToolResourceAnswer Refused(senp::TextResourceResult result, std::uint64_t offset)
 {
-	senp::TextResourceChunk chunk;
-	chunk.result = result;
-	chunk.handle = L"log-1";
-	return Answer(std::move(chunk), offset);
+	return Answer(senp::TextResourceChunk::Refused(result, L"log-1", 0), offset);
 }
 
 senp::effect::StartToolRead Read(std::wstring readId, std::wstring operation)
@@ -234,7 +222,7 @@ protected:
 		ASSERT_TRUE(SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE);
 		INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_STANDARD_CLASSES };
 		ASSERT_TRUE(::InitCommonControlsEx(&controls));
-		const EditorDocumentIdentity identity{ .opaqueId = "owner-target-legacy" };
+		const auto identity = EditorDocumentIdentity::FromOpaque("owner-target-legacy");
 		ASSERT_EQ(EEditorOperationStatus::Succeeded, core.OpenResolvedInput({
 			.operation = { "owner-target.fixture.open" }, .input = { "legacy", identity },
 			.resolvedDocument = ResolvedEditorDocument{ identity, 7, true },
@@ -449,6 +437,8 @@ TEST_F(SenpReadonlyOwnerTargetTest, MakesNoResourceCallWithoutAPumpTurnAndNoneAf
 	}
 	// The handle outlives the object it was taken from and says so plainly.
 	EXPECT_FALSE(pump());
+	// Revocation uses the owner's cancellation path. A stale pump cannot release a resource twice.
+	EXPECT_TRUE(reads.ResourceReleases().empty());
 	EXPECT_EQ(1U, reads.ResourceReads().size());
 }
 

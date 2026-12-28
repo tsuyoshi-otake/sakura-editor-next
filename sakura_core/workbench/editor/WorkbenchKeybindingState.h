@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string_view>
+#include <tuple>
 
 namespace workbench::editor {
 
@@ -20,24 +21,35 @@ namespace workbench::editor {
 //! has no Win32 dependency so the complete chord/shortcut contract is testable
 //! without an HWND.
 struct WorkbenchKeyModifiers {
-	bool control = false;
-	bool alt = false;
-	bool shift = false;
+	const bool control{};
+	const bool alt = false;
+	const bool shift = false;
 
+	[[nodiscard]] constexpr bool operator==(const WorkbenchKeyModifiers& other) const noexcept
+	{
+		return std::tie(control, alt, shift) == std::tie(other.control, other.alt, other.shift);
+	}
+
+	// Shortcuts require an exact modifier set. An Alt combination must
+	// remain available to the keyboard layout or the focused control.
 	[[nodiscard]] constexpr bool IsControlOnly() const noexcept
 	{
-		return control && !alt && !shift;
+		return *this == WorkbenchKeyModifiers{ .control = true };
+	}
+
+	[[nodiscard]] constexpr bool IsControlShiftOnly() const noexcept
+	{
+		return *this == WorkbenchKeyModifiers{ .control = true, .shift = true };
 	}
 
 	[[nodiscard]] constexpr bool IsUnmodified() const noexcept
 	{
-		return !control && !alt && !shift;
+		return *this == WorkbenchKeyModifiers{};
 	}
 };
 
 //! Focus facts sampled with the same key-down, named after the VS Code context
-//! keys they stand for. Like the modifiers, they carry no HWND; unlike them they
-//! are fixed once sampled.
+//! keys they stand for. Both values are fixed for the duration of this key-down.
 struct WorkbenchKeyFocusContext {
 	//! `terminalFocus`: a terminal instance, not merely its tabs list, owns the
 	//! keyboard focus.
@@ -68,8 +80,8 @@ enum class ECtrlKChordKeyDecision : std::uint8_t {
 };
 
 struct CtrlKChordKeyResult {
-	ECtrlKChordKeyDecision decision = ECtrlKChordKeyDecision::PassThrough;
-	ECtrlKChordAction action = ECtrlKChordAction::None;
+	const ECtrlKChordKeyDecision decision = ECtrlKChordKeyDecision::PassThrough;
+	const ECtrlKChordAction action = ECtrlKChordAction::None;
 
 	[[nodiscard]] constexpr std::string_view CommandId() const noexcept
 	{
@@ -191,8 +203,8 @@ enum class EWorkbenchKeyInputDecision : std::uint8_t {
 };
 
 struct WorkbenchKeyInputResult {
-	EWorkbenchKeyInputDecision decision = EWorkbenchKeyInputDecision::PassThrough;
-	std::string_view commandId;
+	const EWorkbenchKeyInputDecision decision = EWorkbenchKeyInputDecision::PassThrough;
+	const std::string_view commandId;
 };
 
 //! Pure input mapper for the File-menu bindings owned by the native adapter.
@@ -216,7 +228,7 @@ public:
 	template <class IsCommandAvailable>
 	[[nodiscard]] WorkbenchKeyInputResult HandleKeyDown(std::uint32_t virtualKey,
 		WorkbenchKeyModifiers modifiers, std::uint64_t now, FocusToken focusToken,
-		WorkbenchKeyFocusContext focus, IsCommandAvailable&& isCommandAvailable) noexcept
+		const WorkbenchKeyFocusContext& focus, IsCommandAvailable&& isCommandAvailable) noexcept
 	{
 		if (m_ctrlKChord.IsPending()) {
 			const auto chord = m_ctrlKChord.AdvancePendingKeyDown(virtualKey, modifiers);
@@ -236,9 +248,9 @@ public:
 			}
 		}
 
-		if (virtualKey == static_cast<std::uint32_t>('K') && modifiers.IsControlOnly()
-			&& (isCommandAvailable(command_ids::OpenFolder)
-				|| isCommandAvailable(command_ids::MarkdownShowPreviewToSide))) {
+		if (virtualKey == static_cast<std::uint32_t>('K') && modifiers.IsControlOnly()) {
+			if (!isCommandAvailable(command_ids::OpenFolder)
+				&& !isCommandAvailable(command_ids::MarkdownShowPreviewToSide)) return {};
 			m_ctrlKChord.Begin(now, focusToken);
 			return { EWorkbenchKeyInputDecision::BeginOrRestartChordAndConsume, {} };
 		}
@@ -250,17 +262,18 @@ public:
 	}
 
 	[[nodiscard]] static constexpr std::string_view DirectCommandId(std::uint32_t virtualKey,
-		WorkbenchKeyModifiers modifiers, WorkbenchKeyFocusContext focus = {}) noexcept
+		WorkbenchKeyModifiers modifiers, const WorkbenchKeyFocusContext& focus = {}) noexcept
 	{
 		// The debug lifecycle commands belong to VS Code's default
 		// terminal.integrated.commandsToSkipShell. F5 depends on the session state.
-		if (virtualKey == 0x74 && !modifiers.alt) { // VK_F5
+		if (virtualKey == 0x74) { // VK_F5
 			if (modifiers.IsUnmodified()) {
 				if (focus.debugState == "inactive") return command_ids::DebugStart;
 				if (focus.debugState == "stopped") return command_ids::DebugContinue;
-			} else if (modifiers.shift && (focus.debugState == "initializing"
-				|| focus.debugState == "running" || focus.debugState == "stopped")) {
-				return modifiers.control ? command_ids::DebugRestart : command_ids::DebugStop;
+			} else if (focus.debugState == "initializing" || focus.debugState == "running"
+				|| focus.debugState == "stopped") {
+				if (modifiers.IsControlShiftOnly()) return command_ids::DebugRestart;
+				if (modifiers == WorkbenchKeyModifiers{ .shift = true }) return command_ids::DebugStop;
 			}
 		}
 		// Other direct keys remain shell-owned, including Ctrl+Shift+V for paste.
@@ -268,17 +281,14 @@ public:
 		if (virtualKey == 0x78 && modifiers.IsUnmodified() && focus.editorTextFocus) { // VK_F9
 			return command_ids::ToggleBreakpoint;
 		}
-		if (modifiers.control && modifiers.shift && !modifiers.alt) {
-			if (virtualKey == 'D') return command_ids::ShowDebug;
-			if (virtualKey == 'Y') return command_ids::ToggleDebugConsole;
-		}
-		if (virtualKey == static_cast<std::uint32_t>('V') && modifiers.control
-			&& modifiers.shift && !modifiers.alt) {
-			return command_ids::MarkdownTogglePreview;
-		}
-		if (virtualKey == static_cast<std::uint32_t>('X') && modifiers.control
-			&& modifiers.shift && !modifiers.alt) {
-			return command_ids::ShowExtensions;
+		if (modifiers.IsControlShiftOnly()) {
+			switch (virtualKey) {
+			case 'D': return command_ids::ShowDebug;
+			case 'Y': return command_ids::ToggleDebugConsole;
+			case 'V': return command_ids::MarkdownTogglePreview;
+			case 'X': return command_ids::ShowExtensions;
+			default: return {};
+			}
 		}
 		if (!modifiers.IsControlOnly()) return {};
 		switch (virtualKey) {

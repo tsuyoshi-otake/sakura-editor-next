@@ -17,6 +17,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -31,7 +32,7 @@ using namespace std::chrono_literals;
 // ever reaches the fixture directory. A deliberately wrong tag or field can
 // still have valid DPAPI authentication, exercising the record decoder.
 struct Record {
-	Bytes bytes;
+	Bytes bytes{};
 
 	void Number(std::uint64_t value)
 	{
@@ -235,6 +236,93 @@ protected:
 		EXPECT_EQ(expected.saveAsPath, result.draft->saveAsPath);
 	}
 };
+
+TEST_F(RemoteRecoveryTest, RejectedWriteRetainsNoCallbackOrNewLease)
+{
+	std::size_t callbacks{};
+	for (unsigned i = 0; i < 3; ++i) {
+		ASSERT_TRUE(store->Probe(project, [&](RecoveryResult result) {
+			EXPECT_TRUE(result.status.Succeeded());
+			++callbacks;
+		}));
+	}
+	// Even finished work retains its UI slot until Poll delivers it.
+	auto captured = std::make_shared<int>(1);
+	std::weak_ptr<int> lifetime = captured;
+	EXPECT_FALSE(store->Write(project, lease, Draft(), [captured](RecoveryResult) {
+		(void)captured;
+		ADD_FAILURE() << "Rejected write was delivered";
+	}));
+	captured.reset();
+	EXPECT_TRUE(lifetime.expired());
+	EXPECT_FALSE(lease);
+	const auto deadline = std::chrono::steady_clock::now() + 10s;
+	while (store->Busy() && std::chrono::steady_clock::now() < deadline) {
+		store->Poll();
+		std::this_thread::sleep_for(1ms);
+	}
+	ASSERT_FALSE(store->Busy());
+	EXPECT_EQ(3U, callbacks);
+	EXPECT_TRUE(Write(Draft()).status.Succeeded());
+	EXPECT_TRUE(lease);
+}
+
+TEST_F(RemoteRecoveryTest, MalformedJobAllowsReentrantProbe)
+{
+	const auto draft = Draft();
+	ASSERT_TRUE(Write(draft).status.Succeeded());
+	lease.reset();
+	const auto file = RecordPath();
+	ASSERT_FALSE(file.empty());
+	auto damaged = Layout(draft, 0);
+	damaged.pop_back();
+	ASSERT_TRUE(Install(file, std::move(damaged)));
+	unsigned failures{};
+	const auto restored = Await([&](auto done) {
+		return store->Probe(project, [&, done](RecoveryResult result) {
+			++failures;
+			EXPECT_EQ(L"recovery_failed", result.status.errorCode);
+			EXPECT_FALSE(result.lease);
+			EXPECT_FALSE(result.draft);
+			EXPECT_FALSE(store->Busy());
+			if (!Install(file, Layout(draft, 0)) || !store->Probe(project, done)) {
+				ADD_FAILURE() << "Recovery retry failed";
+				done({});
+				return;
+			}
+			store->Poll();
+		});
+	});
+	EXPECT_EQ(1U, failures);
+	ASSERT_TRUE(restored.status.Succeeded());
+	ASSERT_TRUE(restored.draft);
+	EXPECT_EQ(draft.edited, restored.draft->edited);
+	EXPECT_FALSE(store->Busy());
+}
+
+TEST_F(RemoteRecoveryTest, ThrowingCallbackDoesNotBlockFollowingEntry)
+{
+	unsigned delivered{};
+	ASSERT_TRUE(store->Probe(project, [](RecoveryResult) { throw std::runtime_error("UI callback"); }));
+	ASSERT_TRUE(store->Probe(project, [&](RecoveryResult result) {
+		EXPECT_TRUE(result.status.Succeeded());
+		++delivered;
+	}));
+	const auto deadline = std::chrono::steady_clock::now() + 10s;
+	unsigned errors{};
+	while (store->Busy() && std::chrono::steady_clock::now() < deadline) {
+		try {
+			store->Poll();
+		} catch (const std::runtime_error& failure) {
+			EXPECT_STREQ("UI callback", failure.what());
+			++errors;
+		}
+		std::this_thread::sleep_for(1ms);
+	}
+	EXPECT_FALSE(store->Busy());
+	EXPECT_EQ(1U, errors);
+	EXPECT_EQ(1U, delivered);
+}
 
 TEST_F(RemoteRecoveryTest, OrdinaryDraftBytesAndBothLegacySubmissionTagsRemainCompatible)
 {

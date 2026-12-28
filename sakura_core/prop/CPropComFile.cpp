@@ -57,22 +57,6 @@ TYPE_NAME_ID<EShareMode> ShareModeArr[] = {
 	{ SHAREMODE_DENY_READWRITE,	STR_EXCLU_DENY_READWRITE },	//L"読み書きを禁止する" },
 };
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropFile::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropFile::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
-
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -89,26 +73,21 @@ static bool isImeUndesirable(int id)
 }
 
 /*! ファイルページ メッセージ処理 */
-INT_PTR CPropFile::DispatchEvent(
-	HWND	hwndDlg,	//!< handle to dialog box
-	UINT	uMsg,	//!< message
-	WPARAM	wParam,	//!< first message parameter
-	LPARAM	lParam 	//!< second message parameter
-)
+INT_PTR CPropFile::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	const auto hWndDlg = hwndDlg;
 
 	WORD		wNotifyCode;
 	WORD		wID;
-	HWND		hwndCtl;
-	NMHDR*		pNMHDR;
+	cxx::WindowMessage::Handle		hwndCtl;
+	const auto* pNMHDR = event.Notification();
 //	char		szFolder[_MAX_PATH];
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 File */
 		SetData( hwndDlg );
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_AUTOLOAD_DELAY, 0, SHRT_MAX);
 		apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_nDropFileNumMax, 1, 99);
@@ -137,7 +116,6 @@ INT_PTR CPropFile::DispatchEvent(
 //		break;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 			switch( pNMHDR->code ){
 			case PSN_HELP:
@@ -150,7 +128,7 @@ INT_PTR CPropFile::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_FILE;
+				ActivatePage(ID_PROPCOM_PAGENUM_FILE);
 				return TRUE;
 			default:
 				break;
@@ -162,7 +140,7 @@ INT_PTR CPropFile::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode	= HIWORD(wParam);	/* 通知コード */
 		wID			= LOWORD(wParam);	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 
 		if( wID == IDC_COMBO_FILESHAREMODE && wNotifyCode == CBN_SELCHANGE ){	// コンボボックスの選択変更
 			EnableFilePropInput(hwndDlg);
@@ -185,11 +163,11 @@ INT_PTR CPropFile::DispatchEvent(
 			break;
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+				ImeSetOpen(hwndCtl, m_wasImeOpen, nullptr);
 			break;
 		default:
 			break;
@@ -198,20 +176,8 @@ INT_PTR CPropFile::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-//		break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -227,11 +193,11 @@ INT_PTR CPropFile::DispatchEvent(
 
 	@param hwndDlg プロパティページのWindow Handle
 */
-void CPropFile::SetData( HWND hwndDlg )
+void CPropFile::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/*--- File ---*/
 	/* ファイルの排他制御モード */
-	HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FILESHAREMODE );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FILESHAREMODE );
 	ApiWrap::Combo_ResetContent( hwndCombo );
 	int		nSelPos = 0;
 	for( int i = 0; i < int(std::size(ShareModeArr)); ++i ){
@@ -305,10 +271,10 @@ void CPropFile::SetData( HWND hwndDlg )
 	@param hwndDlg プロパティページのWindow Handle
 	@return 常にTRUE
 */
-int CPropFile::GetData( HWND hwndDlg )
+void CPropFile::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* ファイルの排他制御モード */
-	HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FILESHAREMODE );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_FILESHAREMODE );
 	int		nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
 	m_Common.m_sFile.m_nFileShareMode = ShareModeArr[nSelPos].nMethod;
 
@@ -340,18 +306,14 @@ int CPropFile::GetData( HWND hwndDlg )
 	m_Common.m_sBackup.EnableAutoBackup( ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_AUTOSAVE ) != FALSE );
 
 	//	自動保存間隔の取得
-	WCHAR szNumBuf[/*6*/ 7];	//@@@ 2001.03.21 by MIK
-	int	 nN;
-	WCHAR *pDigit;
+	WCHAR szNumBuf[/*6*/ 7]{};	//@@@ 2001.03.21 by MIK
 
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_AUTOBACKUP_INTERVAL, szNumBuf, /*5*/ 6 );	//@@@ 2001.03.21 by MIK
 
-	for( nN = 0, pDigit = szNumBuf; *pDigit != L'\0'; pDigit++ ){
-		if( L'0' <= *pDigit && *pDigit <= L'9' ){
-			nN = nN * 10 + *pDigit - L'0';
-		}
-		else
-			break;
+	int nN = 0;
+	for (const WCHAR digit : szNumBuf) {
+		if (digit < L'0' || digit > L'9') break;
+		nN = nN * 10 + digit - L'0';
 	}
 	nN = nN < 1  ?  1 : nN;
 	nN = nN > 35791 ? 35791 : nN;
@@ -382,8 +344,6 @@ int CPropFile::GetData( HWND hwndDlg )
 	// ファイル保存ダイアログのフィルタ設定	// 2006.11.16 ryoji
 	m_Common.m_sFile.m_bNoFilterSaveNew = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_NoFilterSaveNew );	// 新規から保存時は全ファイル表示
 	m_Common.m_sFile.m_bNoFilterSaveFile = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_NoFilterSaveFile );	// 新規以外から保存時は全ファイル表示
-
-	return TRUE;
 }
 
 //	From Here Aug. 21, 2000 genta
@@ -392,7 +352,7 @@ int CPropFile::GetData( HWND hwndDlg )
 
 	@param hwndDlg プロパティシートのWindow Handle
 */
-void CPropFile::EnableFilePropInput(HWND hwndDlg)
+void CPropFile::EnableFilePropInput(cxx::WindowMessage::Handle hwndDlg)
 {
 	//	Drop時の動作
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_bDropFileAndClose ) ){

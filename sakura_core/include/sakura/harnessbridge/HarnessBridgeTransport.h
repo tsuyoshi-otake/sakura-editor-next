@@ -30,22 +30,23 @@ enum class EHarnessBridgeDisconnectReason : std::uint8_t {
 };
 
 struct HarnessBridgeTransportOptions final {
-	std::wstring pipeName;
-	std::size_t maximumSessions = 4;
-	std::size_t maximumQueuedBytes = kHarnessBridgeMaximumFrameBytes;
-	std::size_t readBufferBytes = 16 * 1024;
-	std::chrono::milliseconds ioTimeout = std::chrono::seconds(5);
+	const std::wstring pipeName;
+	const std::size_t maximumSessions = 4;
+	const std::size_t maximumQueuedBytes = kHarnessBridgeMaximumFrameBytes;
+	const std::size_t readBufferBytes = 16 * 1024;
+	const std::chrono::milliseconds ioTimeout = std::chrono::seconds(5);
 };
 
 struct HarnessBridgeTransportResult final {
-	bool success = false;
-	EHarnessBridgeDisconnectReason reason = EHarnessBridgeDisconnectReason::None;
-	std::uint32_t errorCode = 0;
+	const bool success = false;
+	const EHarnessBridgeDisconnectReason reason = EHarnessBridgeDisconnectReason::None;
+	const std::uint32_t errorCode = 0;
 };
 
 struct HarnessBridgeSessionContext final {
-	std::uint64_t sessionId = 0;
-	std::uint32_t clientProcessId = 0;
+	//! Bound by the accepting worker before the first factory callback.
+	const std::uint64_t sessionId = 0;
+	const std::uint32_t clientProcessId = 0;
 };
 
 class IHarnessBridgeSessionHandler {
@@ -76,6 +77,8 @@ public:
 	[[nodiscard]] std::size_t ActiveSessionCount() const noexcept;
 
 private:
+	friend class CHarnessBridgeServiceHost;
+	[[nodiscard]] bool OnSessionThread() const noexcept;
 	class Impl;
 	std::unique_ptr<Impl> m_impl;
 };

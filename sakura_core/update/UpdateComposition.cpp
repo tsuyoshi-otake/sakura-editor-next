@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "update/UpdateComposition.h"
 
@@ -71,14 +72,19 @@ public:
 	}
 };
 
-UpdateCompositionResult Failure(EUpdateCompositionOutcome outcome, const char* diagnostic)
+UpdateCompositionResult Failure(EUpdateCompositionOutcome outcome, const char* diagnostic) noexcept
 {
-	return { outcome, nullptr, diagnostic };
+	// The outcome remains observable even when there is no memory for a
+	// diagnostic. Never let reporting a construction failure escape noexcept.
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		return UpdateCompositionResult(outcome, diagnostic);
+	}, [outcome]() noexcept { return UpdateCompositionResult(outcome, {}); });
 }
 
 } // namespace
 
-struct UpdateComposition::Impl final {
+class UpdateComposition::Impl final {
+	friend class UpdateComposition;
 	// Reverse destruction preserves every dependency while its consumer is torn
 	// down: service → autoCheckTimer → executor → adapters → request service →
 	// WinHTTP boundaries. `Shutdown()` still stops the timer and the executor
@@ -103,15 +109,16 @@ struct UpdateComposition::Impl final {
 	//! backoff). It is still bound to `UpdateServiceDependencies::scheduler`
 	//! below.
 	UpdateAutoCheckTimer autoCheckTimer;
-	UpdateConfigurationSnapshot configuration;
+	const UpdateConfigurationSnapshot configuration;
 	UpdateService service;
 
+public:
 	Impl(
 		config::ConfigurationNetworkPolicySnapshot networkPolicy,
 		UpdateConfigurationSnapshot configurationSnapshot,
 		std::filesystem::path stagingRoot,
 		std::filesystem::path executablePath,
-		UpdateServiceOptions options)
+		const UpdateServiceOptions& options)
 		: proxyService(networkPolicy, systemProxyResolver)
 		, requestService(
 			transport,
@@ -135,7 +142,7 @@ struct UpdateComposition::Impl final {
 				.executor = &executor,
 				.scheduler = &autoCheckTimer,
 			},
-			std::move(options))
+			options)
 	{
 	}
 };
@@ -145,13 +152,13 @@ UpdateComposition::UpdateComposition(
 	UpdateConfigurationSnapshot configuration,
 	std::filesystem::path stagingRoot,
 	std::filesystem::path executablePath,
-	UpdateServiceOptions options)
+	const UpdateServiceOptions& options)
 	: m_impl(std::make_unique<Impl>(
 		std::move(networkPolicy),
 		configuration,
 		std::move(stagingRoot),
 		std::move(executablePath),
-		std::move(options)))
+		options))
 {
 	m_impl->service.Initialize();
 }
@@ -258,7 +265,7 @@ UpdateCompositionResult CreateUpdateComposition(
 			"updates require a valid user-data profile identity");
 	}
 
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&] {
 		const auto configuration = ReadUpdateConfiguration(configurationService, userDataProfileId);
 		if (!configuration) {
 			return Failure(EUpdateCompositionOutcome::ConfigurationInvalid,
@@ -289,27 +296,14 @@ UpdateCompositionResult CreateUpdateComposition(
 				"updates have nowhere to stage a download on this machine");
 		}
 
-		UpdateServiceOptions options;
-		options.currentVersion = CurrentBuildVersion();
-		options.remoteUrl = CurrentBuildRemoteUrl();
-		options.architecture = std::wstring(kBuildArchitecture);
-		options.mode = configuration->mode;
-		options.enableWindowsBackgroundUpdates = configuration->enableWindowsBackgroundUpdates;
-
-		UpdateCompositionResult result;
-		result.outcome = EUpdateCompositionOutcome::Ready;
-		result.composition = std::make_unique<UpdateComposition>(
-			std::move(*policy.snapshot),
-			*configuration,
-			std::move(stagingRoot),
-			UpdateInstallLocation::CurrentExecutablePath(),
-			std::move(options));
-		result.diagnostic = "the update service is ready";
-		return result;
-	}
-	catch (...) {
+		const UpdateServiceOptions options{ CurrentBuildVersion(), CurrentBuildRemoteUrl(),
+			std::wstring(kBuildArchitecture), configuration->mode, configuration->enableWindowsBackgroundUpdates };
+		return UpdateCompositionResult(std::make_unique<UpdateComposition>(
+			std::move(*policy.snapshot), *configuration, std::move(stagingRoot),
+			UpdateInstallLocation::CurrentExecutablePath(), options));
+	}, []() noexcept {
 		return Failure(EUpdateCompositionOutcome::InternalFailure, "update service initialization failed");
-	}
+	});
 }
 
 } // namespace update

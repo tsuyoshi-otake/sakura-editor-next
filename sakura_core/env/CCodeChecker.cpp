@@ -49,7 +49,7 @@ static EConvertResult _CheckSavingCharcode(const CDocLineMgr& pcDocLineMgr, ECod
 {
 	const CDocLine*	pcDocLine = pcDocLineMgr.GetDocLineTop();
 	const bool bCodePageMode = IsValidCodeOrCPType(eCodeType) && !IsValidCodeType(eCodeType);
-	CCodeBase* pCodeBase=CCodeFactory::CreateCodeBase(eCodeType,0);
+	auto pCodeBase = CCodeFactory::CreateCodeBase(eCodeType,0);
 	CMemory cmemTmp;	// バッファを再利用
 	CNativeW cmemTmp2;
 	CLogicInt nLine = CLogicInt(0);
@@ -58,14 +58,14 @@ static EConvertResult _CheckSavingCharcode(const CDocLineMgr& pcDocLineMgr, ECod
 		EConvertResult e = CIoBridge::ImplToFile(
 			pcDocLine->_GetDocLineDataWithEOL(),
 			&cmemTmp,
-			pCodeBase
+			pCodeBase.get()
 		);
 		if( bCodePageMode ){
 			// コードページはRESULT_LOSESOMEを返さないので、自分で文字列比較する
 			CIoBridge::FileToImpl(
 				cmemTmp,
 				&cmemTmp2,
-				pCodeBase,
+				pCodeBase.get(),
 				0
 			);
 			const int nDocLineLen = (Int)pcDocLine->GetLengthWithEOL();
@@ -88,7 +88,6 @@ static EConvertResult _CheckSavingCharcode(const CDocLineMgr& pcDocLineMgr, ECod
 				point.x = CLogicInt(nPos);
 				// 変換できなかった位置の1文字取得
 				wc.SetString( p + nPos, (Int)CNativeW::GetSizeOfChar( p, nDocLineLen, nPos ) );
-				delete pCodeBase;
 				return RESULT_LOSESOME;
 			}
 		}
@@ -107,7 +106,7 @@ static EConvertResult _CheckSavingCharcode(const CDocLineMgr& pcDocLineMgr, ECod
 					EConvertResult e2 = CIoBridge::ImplToFile(
 						mem,
 						&cmemTmp,
-						pCodeBase
+						pCodeBase.get()
 					);
 					if( e2 == RESULT_LOSESOME ){
 						point.x = nPos;
@@ -118,41 +117,47 @@ static EConvertResult _CheckSavingCharcode(const CDocLineMgr& pcDocLineMgr, ECod
 					chars = CNativeW::GetSizeOfChar( pLine, nLineLen, nPos );
 				}
 			}
-			delete pCodeBase;
 			return e;
 		}
 
 		//次の行へ
 		pcDocLine = pcDocLine->GetNextLine();
-		nLine++;
+		++nLine;
 	}
-	delete pCodeBase;
 	return RESULT_COMPLETE;
+}
+
+CCodeChecker::CCodeChecker(CEditDoc& document)
+	: CDocListenerEx(&document)
+{
 }
 
 ECallbackResult CCodeChecker::OnCheckSave(SSaveInfo* pSaveInfo)
 {
-	CEditDoc* pcDoc = GetListeningDoc();
+	const CEditDoc* const pcDoc = GetListeningDoc();
 
 	//改行コードが混在しているかどうか判定
 	bool bTmpResult = false;
-	if( pcDoc->m_cDocType.GetDocumentAttribute().m_bChkEnterAtEnd ){
+	if( pcDoc->m_cDocType.GetDocumentAttribute().ChecksLineEndingsOnSave() ){
 		bTmpResult = _CheckSavingEolcode(
-			pcDoc->m_cDocLineMgr, pSaveInfo->cEol
+			pcDoc->m_cDocLineMgr, pSaveInfo->LineEnding()
 		);
 	}
 
 	//ユーザー問い合わせ
+	const CEditView* source = nullptr;
 	if (bTmpResult) {
+		auto& frame = pcDoc->RequireEditorWindow();
+		source = &frame.GetActiveView();
 		int nDlgResult = MYMESSAGEBOX(
-			CEditWnd::getInstance()->GetHwnd(),
+			frame.GetHwnd(),
 			MB_YESNOCANCEL | MB_ICONWARNING,
 			GSTR_APPNAME,
 			LS(STR_CODECHECKER_EOL_UNIFY),
 			pcDoc->m_cDocEditor.GetNewLineCode().GetName()
 		);
 		switch(nDlgResult){
-		case IDYES:		pSaveInfo->cEol = pcDoc->m_cDocEditor.GetNewLineCode(); break; //統一
+		case IDYES:		pSaveInfo->ConvertLineEndings(pcDoc->m_cDocEditor.GetNewLineCode()); break; //統一
 		case IDNO:		break; //続行
 		case IDCANCEL:	return CALLBACK_INTERRUPT; //中断
 		default:
@@ -164,16 +169,18 @@ ECallbackResult CCodeChecker::OnCheckSave(SSaveInfo* pSaveInfo)
 	CLogicPoint point;
 	CNativeW cmemChar(L"", 0);
 	EConvertResult nTmpResult = _CheckSavingCharcode(
-		pcDoc->m_cDocLineMgr, pSaveInfo->eCharCode,
+		pcDoc->m_cDocLineMgr, pSaveInfo->Encoding(),
 		point, cmemChar
 	);
 
 	//ユーザー問い合わせ
 	if(nTmpResult==RESULT_LOSESOME){
+		auto& frame = pcDoc->RequireEditorWindow();
+		if (!source) source = &frame.GetActiveView();
 		WCHAR szCpName[100];
 		WCHAR  szLineNum[60];  // 123桁
 		WCHAR  szCharCode[12]; // U+12ab or 1234abcd
-		CCodePage::GetNameNormal(szCpName, pSaveInfo->eCharCode);
+		CCodePage::GetNameNormal(szCpName, pSaveInfo->Encoding());
 		szCharCode[0] = L'\0';
 		szLineNum[0] = L'\0';
 		if( point.x == -1 ){
@@ -182,10 +189,10 @@ ECallbackResult CCodeChecker::OnCheckSave(SSaveInfo* pSaveInfo)
 			auto_sprintf( szLineNum, L"%d", (int)((Int)point.x) + 1 );
 			wcscat( szLineNum, LS(STR_DLGFNCLST_LIST_COL) );
 			CUnicode().UnicodeToHex( cmemChar.GetStringPtr(), cmemChar.GetStringLength(),
-				szCharCode, &GetDllShareData().m_Common.m_sStatusbar );
+				szCharCode, &frame.GetShareData()->EditCommonSettings().m_sStatusbar );
 		}
 		int nDlgResult = MYMESSAGEBOX(
-			CEditWnd::getInstance()->GetHwnd(),
+			frame.GetHwnd(),
 			MB_YESNOCANCEL | MB_ICONWARNING,
 			GSTR_APPNAME,
 			LS(STR_CODECHECKER_CONFORM_LOSESOME),
@@ -199,9 +206,9 @@ ECallbackResult CCodeChecker::OnCheckSave(SSaveInfo* pSaveInfo)
 		case IDYES:		break; //続行
 		case IDNO:		return CALLBACK_INTERRUPT; //中断
 		case IDCANCEL:
-			{
+			if (auto* const view = pcDoc->FindAttachedView(source)) {
 				CLogicPoint pt(point.x < 0 ? CLogicInt(0) : point.x, point.y);
-				GetEditWnd().GetActiveView().GetCommander().Command_MOVECURSOR(pt, 0);
+				view->GetCommander().Command_MOVECURSOR(pt, 0);
 			}
 			return CALLBACK_INTERRUPT; //中断
 		default:
@@ -215,7 +222,7 @@ void CCodeChecker::OnFinalSave(ESaveResult eSaveResult)
 {
 	//カキコ結果
 	if(eSaveResult==SAVED_LOSESOME){
-		ErrorMessage(CEditWnd::getInstance()->GetHwnd(), LS(STR_CODECHECKER_LOSESOME_SAVE));
+		ErrorMessage(GetListeningDoc()->RequireEditorWindow().GetHwnd(), LS(STR_CODECHECKER_LOSESOME_SAVE));
 	}
 }
 
@@ -227,7 +234,7 @@ ELoadFinalizationStatus CCodeChecker::OnFinalLoad(ELoadResult eLoadResult)
 {
 	if(eLoadResult==LOADED_LOSESOME){
 		ErrorMessage(
-			CEditWnd::getInstance()->GetHwnd(),
+			GetListeningDoc()->RequireEditorWindow().GetHwnd(),
 			LS(STR_CODECHECKER_LOSESOME_ROAD)
 		);
 	}

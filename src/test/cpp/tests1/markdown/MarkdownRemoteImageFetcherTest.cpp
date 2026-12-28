@@ -26,7 +26,11 @@ public:
 		return result;
 	}
 
-	platform::request::RequestResult result;
+	platform::request::RequestResult result{};
+	[[nodiscard]] const auto& LastRequest() const noexcept { return lastRequest; }
+	[[nodiscard]] int ExecuteCount() const noexcept { return executeCount; }
+
+private:
 	platform::request::Request lastRequest;
 	int executeCount = 0;
 };
@@ -35,15 +39,9 @@ platform::request::RequestResult Response(
 	int status, std::wstring contentType, std::wstring finalUrl,
 	std::vector<std::uint8_t> body = { 1, 2, 3 })
 {
-	platform::request::RequestResult result;
-	result.outcome = platform::request::ERequestOutcome::Success;
-	result.response = platform::request::HttpResponse{
-		status,
-		{ { L"Content-Type", std::move(contentType) } },
-		std::move(body),
-		std::move(finalUrl),
-	};
-	return result;
+	return { platform::request::ERequestOutcome::Success, platform::request::ETransportFailure::None,
+		platform::request::HttpResponse{ status, { { L"Content-Type", std::move(contentType) } },
+			std::move(body), std::move(finalUrl) } };
 }
 
 TEST(MarkdownRemoteImageFetcher, AdmitsOnlyCanonicalStrictHttpsUrls)
@@ -223,18 +221,25 @@ TEST(MarkdownRemoteImageFetcher, FetchesOneBoundedAnonymousImageResponse)
 		L"https://cdn.example.test/image.png#ignored");
 
 	ASSERT_TRUE(fetched);
-	EXPECT_EQ(L"image/png", fetched.mediaType);
-	EXPECT_EQ(L"https://cdn.example.test/image.png", fetched.finalUrl);
-	EXPECT_EQ(1, service.executeCount);
-	EXPECT_EQ(L"https://cdn.example.test/image.png", service.lastRequest.url);
-	EXPECT_EQ(std::chrono::seconds(5), service.lastRequest.limits.timeout);
-	EXPECT_EQ(3u, service.lastRequest.limits.maxRedirects);
-	EXPECT_EQ(8u * 1024u * 1024u, service.lastRequest.limits.maxResponseBodyBytes);
-	EXPECT_TRUE(service.lastRequest.deduplicationKey.has_value());
-	for (const auto& header : service.lastRequest.headers) {
-		EXPECT_NE(L"Authorization", header.name);
-		EXPECT_NE(L"Cookie", header.name);
-		EXPECT_NE(L"Referer", header.name);
+	EXPECT_EQ(L"image/png", fetched.MediaType());
+	const auto retained = fetched;
+	EXPECT_EQ(retained.Bytes(), fetched.Bytes());
+	EXPECT_EQ(retained.Size(), fetched.Bytes()->size());
+	const auto empty = RemoteImageFetchResult::FromBody({}, L"image/png");
+	EXPECT_FALSE(empty);
+	EXPECT_EQ(ERemoteImageFetchOutcome::EmptyBody, empty.Outcome());
+	EXPECT_FALSE(empty.Bytes());
+	EXPECT_EQ(L"https://cdn.example.test/image.png", fetched.FinalUrl());
+	EXPECT_EQ(1, service.ExecuteCount());
+	EXPECT_EQ(L"https://cdn.example.test/image.png", service.LastRequest().Url());
+	EXPECT_EQ(std::chrono::seconds(5), service.LastRequest().Limits().Timeout());
+	EXPECT_EQ(3u, service.LastRequest().Limits().MaxRedirects());
+	EXPECT_EQ(8u * 1024u * 1024u, service.LastRequest().Limits().MaxResponseBodyBytes());
+	EXPECT_TRUE(service.LastRequest().DeduplicationKey().has_value());
+	for (const auto& header : service.LastRequest().Headers()) {
+		EXPECT_NE(L"Authorization", header.Name());
+		EXPECT_NE(L"Cookie", header.Name());
+		EXPECT_NE(L"Referer", header.Name());
 	}
 }
 
@@ -248,16 +253,16 @@ TEST(MarkdownRemoteImageFetcher, RemoteWorkspaceNeverUsesWindowsLoopbackOrImplic
 	for (const auto* url : { L"https://localhost:3000/a", L"https://LoCalHost./a",
 		L"https://preview.localhost/a", L"https://127.0.0.1/a", L"https://[::1]:3000/a",
 		L"https://127.1/a", L"https://2130706433/a", L"https://%6cocalhost/a" })
-		EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl, fetch(url).outcome);
-	EXPECT_EQ(0, service.executeCount);
+		EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl, fetch(url).Outcome());
+	EXPECT_EQ(0, service.ExecuteCount());
 	const auto* image = L"https://cdn.example.test:443/logo.png";
 	service.result = Response(200, L"image/png", image);
 	EXPECT_TRUE(fetch(image));
-	EXPECT_FALSE(service.lastRequest.allowRedirects);
+	EXPECT_FALSE(service.LastRequest().AllowRedirects());
 	service.result = Response(302, L"image/png", image);
-	EXPECT_EQ(ERemoteImageFetchOutcome::HttpStatusRejected, fetch(image).outcome);
+	EXPECT_EQ(ERemoteImageFetchOutcome::HttpStatusRejected, fetch(image).Outcome());
 	service.result = Response(200, L"image/png", L"https://localhost/image.png");
-	EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl, fetch(image).outcome);
+	EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl, fetch(image).Outcome());
 }
 
 TEST(MarkdownRemoteImageFetcher, RejectsEveryUnsafeTerminalResponse)
@@ -266,23 +271,22 @@ TEST(MarkdownRemoteImageFetcher, RejectsEveryUnsafeTerminalResponse)
 	service.result = Response(200, L"text/html", L"https://example.test/image.png");
 	EXPECT_EQ(ERemoteImageFetchOutcome::UnsupportedMediaType,
 		FetchStrictHttpsImage(service, platform::request::EProxySupport::Fallback,
-			L"https://example.test/image.png").outcome);
+			L"https://example.test/image.png").Outcome());
 
 	service.result = Response(404, L"image/png", L"https://example.test/image.png");
 	EXPECT_EQ(ERemoteImageFetchOutcome::HttpStatusRejected,
 		FetchStrictHttpsImage(service, platform::request::EProxySupport::Fallback,
-			L"https://example.test/image.png").outcome);
+			L"https://example.test/image.png").Outcome());
 
 	service.result = Response(200, L"image/png", L"http://example.test/image.png");
 	EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl,
 		FetchStrictHttpsImage(service, platform::request::EProxySupport::Fallback,
-			L"https://example.test/image.png").outcome);
+			L"https://example.test/image.png").Outcome());
 
-	service.result.outcome = platform::request::ERequestOutcome::Cancelled;
-	service.result.response.reset();
+	service.result = platform::request::RequestResult{ platform::request::ERequestOutcome::Cancelled };
 	EXPECT_EQ(ERemoteImageFetchOutcome::Cancelled,
 		FetchStrictHttpsImage(service, platform::request::EProxySupport::Fallback,
-			L"https://example.test/image.png").outcome);
+			L"https://example.test/image.png").Outcome());
 }
 
 } // namespace

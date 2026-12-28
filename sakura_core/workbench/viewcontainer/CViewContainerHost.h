@@ -6,6 +6,7 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "theme/CThemeService.h"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
@@ -60,12 +61,12 @@ public:
 
 	explicit CViewContainerHost(std::shared_ptr<CViewContainerPages> pages,
 		std::string logicalHostId,
-		OutlineExpandedCallback outlineExpanded = {}, OutlineRevealCallback outlineRevealed = {});
+		const OutlineExpandedCallback outlineExpanded = {}, OutlineRevealCallback outlineRevealed = {});
 	~CViewContainerHost() override;
 	CViewContainerHost(const CViewContainerHost&) = delete;
 	CViewContainerHost& operator=(const CViewContainerHost&) = delete;
 
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
@@ -95,18 +96,19 @@ public:
 		return m_closeStatus;
 	}
 
-	[[nodiscard]] HWND GetHwnd() const noexcept { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_window; }
 	[[nodiscard]] static int OutlineHeaderHeightPixels(unsigned int dpi) noexcept;
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
-	LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+	LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	void LayoutChildren();
 	void Paint();
 	//! Draws an inset, vertically-centered, word-wrapped status message over the whole
 	//! client area, in the secondary text color.
 	void DrawCenteredMessage(HDC dc, std::wstring_view message) const;
+	[[nodiscard]] bool ApplyOutlineExpansion(bool expanded) noexcept;
 	void NotifyOutlineRevealed() noexcept;
 	[[nodiscard]] bool IsOutlineHeaderPoint(POINT point) const noexcept;
 	//! True when this host, and not the other side bar, currently owns the page window.
@@ -114,14 +116,14 @@ private:
 	[[nodiscard]] std::optional<ViewContainerPageHost> PageHost() const noexcept;
 	[[nodiscard]] bool FinalStateOwnsHost(
 		const std::optional<ViewContainerPageState>& state) const noexcept;
-	void ProjectActualPage(std::string& desired, std::string& previous,
-		bool desiredAttached, bool previousAttached) noexcept;
+	[[nodiscard]] EViewContainerHostPageStatus ChangePage(std::string_view containerId) noexcept;
+	[[nodiscard]] bool RefreshPageProjection() noexcept;
 
 	std::shared_ptr<CViewContainerPages> m_pages;
 	std::string m_logicalHostId;
 	OutlineExpandedCallback m_outlineExpandedCallback;
 	OutlineRevealCallback m_outlineRevealCallback;
-	HWND m_window = nullptr;
+	cxx::WindowMessage::Handle m_window = nullptr;
 	HINSTANCE m_instance = nullptr;
 	theme::ThemePalette m_palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont m_font;
@@ -132,6 +134,9 @@ private:
 	//! The rendered ViewContainer's ID, empty for none.
 	std::string m_page;
 	EViewContainerHostCloseStatus m_closeStatus{ EViewContainerHostCloseStatus::Open };
+	bool m_requestingOutline = false;
+	bool m_changingPage = false;
+	bool m_closePending = false;
 	bool m_closed = false;
 };
 

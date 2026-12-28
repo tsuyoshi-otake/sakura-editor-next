@@ -7,6 +7,7 @@
 #pragma once
 
 #include "workbench/rendering/FrameCadence.h"
+#include "cxx/WindowMessage.hpp"
 
 #include <Windows.h>
 
@@ -21,11 +22,11 @@ namespace workbench::rendering {
 //! vblank; it only reads bounded Win32/DWM observations at an explicit event
 //! boundary (window move, DPI/display change, or a caller-requested refresh).
 struct FrameCadenceObservation final {
-	FrameCadenceInput input{};
-	std::uint64_t observedQpc = 0;
-	bool displayRateObserved = false;
-	bool compositorRateObserved = false;
-	bool monitorObserved = false;
+	const FrameCadenceInput input{};
+	const std::uint64_t observedQpc = 0;
+	const bool displayRateObserved = false;
+	const bool compositorRateObserved = false;
+	const bool monitorObserved = false;
 
 	[[nodiscard]] bool HasExternalClock() const noexcept
 	{
@@ -52,7 +53,7 @@ public:
 	//! cadence math then uses the last known rate or its explicit 60 Hz fallback.
 	//! The method is bounded and nonblocking. It is valid only on the owning UI
 	//! thread, matching the HWND event source that invokes it.
-	[[nodiscard]] FrameCadenceObservation Observe(HWND window) noexcept;
+	[[nodiscard]] FrameCadenceObservation Observe(cxx::WindowMessage::Handle window) noexcept;
 
 	//! Clears the monitor identity and forces the next observation to publish a
 	//! new display epoch. This is used after a display topology notification.
@@ -65,11 +66,11 @@ public:
 
 private:
 	[[nodiscard]] static bool ReadMonitorDeviceName(
-		HWND window, std::wstring& deviceName) noexcept;
+		HMONITOR monitor, std::wstring& deviceName) noexcept;
 	[[nodiscard]] static std::uint32_t ReadDisplayRefreshRate(
 		std::wstring_view deviceName) noexcept;
 	[[nodiscard]] static std::uint32_t ReadCompositorRefreshRate(
-		HWND window, std::uint64_t& observedQpc) noexcept;
+		cxx::WindowMessage::Handle window, std::uint64_t& observedQpc) noexcept;
 	[[nodiscard]] static std::uint32_t RationalToRefreshRate(
 		std::uint32_t numerator, std::uint32_t denominator) noexcept;
 

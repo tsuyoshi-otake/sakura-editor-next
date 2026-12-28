@@ -1,32 +1,49 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "cxx/WindowMessage.hpp"
 #include "workbench/editor/SenpEditorSurfaceSwitcher.h"
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace workbench::editor {
 namespace { constexpr wchar_t kSurfaceOwner[] = L"Sakura.Senp.EditorSurfaceOwner"; }
 
 struct SenpEditorSurfaceSwitcher::Impl final {
-	struct Surface final { HWND window{}, focus{}; RECT bounds{}; bool positioned{}; };
+private:
+	friend class SenpEditorSurfaceSwitcher;
+	class Surface final {
+		friend struct Impl;
+		friend class SenpEditorSurfaceSwitcher;
+		BorrowedEditorSurface native;
+		cxx::WindowMessage::Handle focus;
+		RECT bounds{};
+		bool positioned{};
+	public:
+		explicit Surface(BorrowedEditorSurface view) noexcept
+			: native(view), focus(view.Focus() ? view.Focus() : view.Window()) {}
+	};
 	SenpReadonlyWorkbench& workbench;
-	HWND parent{};
+	cxx::WindowMessage::Handle parent{};
 	std::map<std::string, Surface, std::less<>> surfaces;
 	RECT bounds{};
 	std::string presented;
 	bool closed{}, visible{ true }, hasBounds{}, projecting{}, projectedVisible{};
-	Impl(SenpReadonlyWorkbench& value, HWND window) : workbench(value), parent(window) {}
-	bool Exists(const Surface& surface) const noexcept {
-		return ::IsWindow(parent) && ::IsWindow(surface.window) && ::GetParent(surface.window) == parent;
+public:
+	Impl(SenpReadonlyWorkbench& value, cxx::WindowMessage::Handle window) : workbench(value), parent(window) {}
+private:
+	bool CanRegister(BorrowedEditorSurface view) const noexcept {
+		return view.BelongsTo(parent) && !::GetPropW(view.Window(), kSurfaceOwner);
 	}
 	bool Valid(const Surface& surface) const noexcept {
-		return Exists(surface) && ::GetPropW(surface.window, kSurfaceOwner) == this;
+		return surface.native.BelongsTo(parent) && ::GetPropW(surface.native.Window(), kSurfaceOwner) == this;
 	}
-	bool OwnsFocus(const Surface& surface, HWND focus) const noexcept {
-		return Valid(surface) && focus && (surface.window == focus || ::IsChild(surface.window, focus));
+	bool OwnsFocus(const Surface& surface, cxx::WindowMessage::Handle focus) const noexcept {
+		return Valid(surface) && surface.native.Contains(focus);
 	}
 	void CaptureFocus() noexcept {
 		const auto found = surfaces.find(presented);
@@ -37,7 +54,7 @@ struct SenpEditorSurfaceSwitcher::Impl final {
 		bool ownedFocus = false;
 		for (const auto& [id, surface] : surfaces) {
 			ownedFocus = ownedFocus || OwnsFocus(surface, ::GetFocus());
-			if (Valid(surface)) ::ShowWindow(surface.window, SW_HIDE);
+			if (Valid(surface)) ::ShowWindow(surface.native.Window(), SW_HIDE);
 		}
 		if (ownedFocus && ::IsWindow(parent)) ::SetFocus(parent);
 	}
@@ -48,7 +65,7 @@ struct SenpEditorSurfaceSwitcher::Impl final {
 			RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 	}
 	void Release(Surface& surface) const noexcept {
-		if (Valid(surface)) ::RemovePropW(surface.window, kSurfaceOwner);
+		if (Valid(surface)) ::RemovePropW(surface.native.Window(), kSurfaceOwner);
 	}
 	void FinishClose() noexcept {
 		projecting = true;
@@ -61,11 +78,32 @@ struct SenpEditorSurfaceSwitcher::Impl final {
 		projecting = false;
 		if (closed) FinishClose();
 	}
-	SenpSurfaceProjection Project(bool focus) {
+	SenpSurfaceProjection Present(const Surface& target, bool transferFocus, bool changed) {
+		// Each synchronous window operation may request closure. FinishProjection
+		// owns the registrations until this presentation returns.
+		if (visible) {
+			::ShowWindow(target.native.Window(), SW_SHOWNA);
+			if (closed) return SenpSurfaceProjection::Closed;
+			if (transferFocus) {
+				const auto desired = OwnsFocus(target, target.focus) ? target.focus : target.native.Window();
+				::SetFocus(desired);
+			}
+		} else if (transferFocus) ::SetFocus(parent);
+		if (changed) Repaint();
+		return closed ? SenpSurfaceProjection::Closed : SenpSurfaceProjection::Applied;
+	}
+	SenpSurfaceProjection Project(bool focus, std::optional<std::string_view> requested = {}) {
 		if (closed) return SenpSurfaceProjection::Closed;
 		if (projecting) return SenpSurfaceProjection::Unavailable;
 		projecting = true;
 		struct Reset final { Impl& state; ~Reset() { state.FinishProjection(); } } reset{ *this };
+		// An active-input notification can unbind a surface synchronously.
+		// Keep the projection guard through both the core change and HWND work.
+		if (requested) {
+			const auto status = workbench.Show(*requested);
+			if (closed) return SenpSurfaceProjection::Closed;
+			if (status != SenpReadonlyStatus::Succeeded) return SenpSurfaceProjection::Unavailable;
+		}
 		const auto snapshot = workbench.Snapshot();
 		bool changed = false;
 		// Prune registrations only after the core owns a committed close. Never
@@ -76,7 +114,7 @@ struct SenpEditorSurfaceSwitcher::Impl final {
 			});
 			if (!exists) {
 				if (OwnsFocus(it->second, ::GetFocus())) ::SetFocus(parent);
-				if (Valid(it->second)) ::ShowWindow(it->second.window, SW_HIDE);
+				if (Valid(it->second)) ::ShowWindow(it->second.native.Window(), SW_HIDE);
 				if (closed) return SenpSurfaceProjection::Closed;
 				Release(it->second); changed = true;
 				it = surfaces.erase(it);
@@ -97,11 +135,11 @@ struct SenpEditorSurfaceSwitcher::Impl final {
 		changed = changed || presented != target->first || projectedVisible != visible;
 		CaptureFocus();
 		for (const auto& [id, surface] : surfaces) {
-			if (Valid(surface) && (id != target->first || !visible)) ::ShowWindow(surface.window, SW_HIDE);
+			if (Valid(surface) && (id != target->first || !visible)) ::ShowWindow(surface.native.Window(), SW_HIDE);
 			if (closed) return SenpSurfaceProjection::Closed;
 		}
 		const bool move = hasBounds && (!target->second.positioned || !::EqualRect(&target->second.bounds, &bounds));
-		if (move && !::SetWindowPos(target->second.window, nullptr, bounds.left, bounds.top,
+		if (move && !::SetWindowPos(target->second.native.Window(), nullptr, bounds.left, bounds.top,
 			bounds.right - bounds.left, bounds.bottom - bounds.top,
 			SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS)) {
 			HideAll(); presented.clear(); Repaint();
@@ -111,52 +149,42 @@ struct SenpEditorSurfaceSwitcher::Impl final {
 		if (move) { target->second.bounds = bounds; target->second.positioned = true; changed = true; }
 		presented = target->first;
 		projectedVisible = visible;
-		if (visible) {
-			::ShowWindow(target->second.window, SW_SHOWNA);
-			if (closed) return SenpSurfaceProjection::Closed;
-			if (transferFocus) {
-				const auto desired = OwnsFocus(target->second, target->second.focus)
-					? target->second.focus : target->second.window;
-				::SetFocus(desired);
-			}
-		} else if (transferFocus) ::SetFocus(parent);
-		if (changed) Repaint();
-		return closed ? SenpSurfaceProjection::Closed : SenpSurfaceProjection::Applied;
+		return Present(target->second, transferFocus, changed);
 	}
 };
 
-SenpEditorSurfaceSwitcher::SenpEditorSurfaceSwitcher(SenpReadonlyWorkbench& workbench, HWND parent)
+SenpEditorSurfaceSwitcher::SenpEditorSurfaceSwitcher(SenpReadonlyWorkbench& workbench, cxx::WindowMessage::Handle parent)
 	: m_impl(std::make_unique<Impl>(workbench, parent)) {}
 SenpEditorSurfaceSwitcher::~SenpEditorSurfaceSwitcher() { Close(); }
-bool SenpEditorSurfaceSwitcher::Bind(std::string inputId, HWND surface, HWND initialFocus)
+bool SenpEditorSurfaceSwitcher::Bind(std::string inputId, BorrowedEditorSurface surface)
 {
 	auto& state = *m_impl;
 	if (state.closed || state.projecting || state.surfaces.size() >= SenpReadonlyWorkbench::kMaximumInputs + 1
-		|| !state.Exists({ surface, initialFocus }) || state.surfaces.contains(inputId)
-		|| ::GetPropW(surface, kSurfaceOwner)) return false;
+		|| !state.CanRegister(surface) || state.surfaces.contains(inputId)
+		|| (surface.Focus() && !surface.Contains(surface.Focus()))) return false;
 	const auto snapshot = state.workbench.Snapshot();
 	if (!std::ranges::any_of(snapshot.group.inputs, [&](const auto& input) { return input.descriptor.inputId == inputId; })
-		|| std::ranges::any_of(state.surfaces, [&](const auto& entry) { return entry.second.window == surface; })) return false;
-	if (initialFocus && surface != initialFocus && !::IsChild(surface, initialFocus)) return false;
-	if (!::SetPropW(surface, kSurfaceOwner, &state)) return false;
-	try { state.surfaces.emplace(std::move(inputId), Impl::Surface{ surface, initialFocus ? initialFocus : surface }); }
-	catch (...) { ::RemovePropW(surface, kSurfaceOwner); throw; }
-	return true;
+		|| std::ranges::any_of(state.surfaces, [&](const auto& entry) { return entry.second.native.Window() == surface.Window(); })) return false;
+	// Finish allocating the registration before publishing native ownership.
+	const auto [entry, inserted] = state.surfaces.try_emplace(std::move(inputId), surface);
+	if (!inserted) return false;
+	if (::SetPropW(surface.Window(), kSurfaceOwner, &state)) return true;
+	state.surfaces.erase(entry);
+	return false;
 }
-bool SenpEditorSurfaceSwitcher::Replace(std::string_view inputId, HWND surface, HWND initialFocus) noexcept
+bool SenpEditorSurfaceSwitcher::Replace(std::string_view inputId, BorrowedEditorSurface surface) noexcept
 {
 	auto& state = *m_impl;
 	const auto found = state.surfaces.find(inputId);
 	if (state.closed || state.projecting || found == state.surfaces.end()
-		|| !state.Exists({ surface, initialFocus }) || ::GetPropW(surface, kSurfaceOwner)
-		|| (surface != initialFocus && !::IsChild(surface, initialFocus))) return false;
-	if (!::SetPropW(surface, kSurfaceOwner, &state)) return false;
+		|| !state.CanRegister(surface) || !surface.Contains(surface.Focus())) return false;
+	if (!::SetPropW(surface.Window(), kSurfaceOwner, &state)) return false;
 	state.projecting = true;
 	auto old = found->second;
-	found->second = { surface, initialFocus };
+	found->second = Impl::Surface(surface);
 	if (state.presented == inputId) state.presented.clear();
 	if (state.Valid(old)) {
-		::ShowWindow(old.window, SW_HIDE);
+		::ShowWindow(old.native.Window(), SW_HIDE);
 		state.Release(old);
 	}
 	state.FinishProjection();
@@ -171,7 +199,7 @@ bool SenpEditorSurfaceSwitcher::Unbind(std::string_view inputId) noexcept
 	state.projecting = true;
 	struct Reset final { Impl& state; ~Reset() { state.FinishProjection(); } } reset{ state };
 	if (state.OwnsFocus(found->second, ::GetFocus())) ::SetFocus(state.parent);
-	if (state.Valid(found->second)) ::ShowWindow(found->second.window, SW_HIDE);
+	if (state.Valid(found->second)) ::ShowWindow(found->second.native.Window(), SW_HIDE);
 	state.Release(found->second);
 	state.surfaces.erase(found);
 	if (state.presented == inputId) state.presented.clear();
@@ -184,18 +212,13 @@ SenpSurfaceProjection SenpEditorSurfaceSwitcher::Show(std::string_view inputId, 
 	if (state.closed) return SenpSurfaceProjection::Closed;
 	const auto found = state.surfaces.find(inputId);
 	if (state.projecting || found == state.surfaces.end() || !state.Valid(found->second)) return SenpSurfaceProjection::Unavailable;
-	try {
-		if (state.workbench.Show(inputId) != SenpReadonlyStatus::Succeeded) return SenpSurfaceProjection::Unavailable;
-		return state.Project(focus);
-	} catch (...) {
-		Close();
-		return SenpSurfaceProjection::Unavailable;
-	}
+	return platform::foundation::CallbackBoundary::Invoke([&] { return state.Project(focus, inputId); },
+		[&]() noexcept { Close(); return SenpSurfaceProjection::Unavailable; });
 }
 SenpSurfaceProjection SenpEditorSurfaceSwitcher::Apply(bool focus) noexcept
 {
-	try { return m_impl->Project(focus); }
-	catch (...) { Close(); return SenpSurfaceProjection::Unavailable; }
+	return platform::foundation::CallbackBoundary::Invoke([&] { return m_impl->Project(focus); },
+		[&]() noexcept { Close(); return SenpSurfaceProjection::Unavailable; });
 }
 SenpSurfaceProjection SenpEditorSurfaceSwitcher::Layout(RECT bounds) noexcept
 {

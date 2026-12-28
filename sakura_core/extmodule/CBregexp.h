@@ -26,6 +26,7 @@
 #define SAKURA_CBREGEXP_7B193CCD_1EE7_48A7_8004_6E59B0F4F161_H_
 #pragma once
 
+#include <string>
 #include "CBregexpDll2.h"
 #include "basis/SakuraBasis.h"
 
@@ -50,7 +51,7 @@
 class CBregexp : public CBregexpDll2{
 public:
 	CBregexp();
-	virtual ~CBregexp();
+	~CBregexp() override;
 
 	// 2006.01.22 かろと オプション追加・名称変更
 	enum Option {
@@ -192,8 +193,8 @@ private:
 
 	//! 検索パターン作成
 	int CheckPattern( const wchar_t* szPattern );
-	wchar_t* MakePatternSub( const wchar_t* szPattern, const wchar_t* szPattern2, const wchar_t* szAdd2, int nOption );
-	wchar_t* MakePatternAlternate( const wchar_t* const szSearch, const wchar_t* const szReplace, int nOption );
+	static std::wstring MakePatternSub( const wchar_t* szPattern, const wchar_t* szPattern2, const wchar_t* szAdd2, int nOption );
+	std::wstring MakePatternAlternate( const wchar_t* const szSearch, const wchar_t* const szReplace, int nOption );
 
 	//	メンバ変数
 	BREGEXP_W*			m_pRegExp;			//!< コンパイル構造体

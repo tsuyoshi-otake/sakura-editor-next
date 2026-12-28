@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "basis/CEol.h"
@@ -133,6 +134,9 @@ namespace document_codec::rust_candidate {
 
 //! One marker found by the Rust candidate, in the legacy EOL vocabulary. Offsets and widths are bytes.
 struct EolRecord final {
+	constexpr EolRecord(std::uint64_t offset, std::uint32_t width, EEolType delimiter) noexcept
+		: byteOffset(offset), byteWidth(width), kind(delimiter) {}
+
 	const std::uint64_t byteOffset;
 	const std::uint32_t byteWidth;
 	const EEolType kind;
@@ -140,11 +144,21 @@ struct EolRecord final {
 
 //! Copied candidate output of one scan. A test/shadow value, not a production scan result.
 struct EolScan final {
+	EolScan(std::vector<EolRecord> markers, std::uint64_t finish) noexcept
+		: records(std::move(markers)), finishByteOffset(finish) {}
+
 	const std::vector<EolRecord> records;
 	const std::uint64_t finishByteOffset;
 };
 
 struct EolResult final {
+	// Construct the immutable scan in place. Moving an already frozen scan
+	// would copy its entire const vector into the optional.
+	EolResult(std::vector<EolRecord> markers, std::uint64_t finish) noexcept
+		: scan(std::in_place, std::move(markers), finish), status(SakuraDocumentCodecStatus::Ok) {}
+	explicit EolResult(SakuraDocumentCodecStatus error) noexcept
+		: scan(std::nullopt), status(error) {}
+
 	const std::optional<EolScan> scan;
 	const SakuraDocumentCodecStatus status;
 

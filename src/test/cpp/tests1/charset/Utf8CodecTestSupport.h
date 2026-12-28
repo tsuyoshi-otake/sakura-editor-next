@@ -73,13 +73,13 @@ class RawLoops {
 public:
 	struct Decoded {
 		const std::wstring_view units;
-		const bool contained;
+		const bool contained{};
 	};
 
 	struct Encoded {
 		const std::string_view bytes;
-		const bool lossy;
-		const bool contained;
+		const bool lossy{};
+		const bool contained{};
 	};
 
 	Decoded Decode(std::string_view input, Mode mode)

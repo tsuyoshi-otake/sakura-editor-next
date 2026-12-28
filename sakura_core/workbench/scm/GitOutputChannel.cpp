@@ -6,6 +6,7 @@
  */
 #include "StdAfx.h"
 #include "workbench/scm/GitOutputChannel.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/scm/GitRefModel.h"
 
@@ -93,24 +94,17 @@ output::OutputOperationResult EnsureGitOutputChannel(
 	// operation has been evicted. A channel that already exists for this exact
 	// owner/generation/kind needs no further mutation.
 	const auto snapshot = service.Snapshot();
-	for (const auto& channel : snapshot.channels) {
-		if (channel.channelId == std::string(kGitOutputChannelId)
-			&& channel.owner == owner
-			&& channel.kind == output::EOutputChannelKind::Log) {
-			output::OutputOperationResult result;
-			result.status = output::EOutputOperationStatus::Succeeded;
-			result.revision = snapshot.revision;
-			return result;
-		}
+	const auto* channel = snapshot.Find(kGitOutputChannelId);
+	if (channel && channel->owner == owner && channel->kind == output::EOutputChannelKind::Log) {
+		return { output::EOutputOperationStatus::Succeeded, output::EOutputOperationReason::None, snapshot.Revision() };
 	}
-
-	output::OutputCreateChannelRequest request;
-	request.operation.operationId = operationId;
-	request.owner = owner;
-	request.channelId = std::string(kGitOutputChannelId);
-	request.label = std::string(kGitOutputChannelLabel);
-	request.kind = output::EOutputChannelKind::Log;
-	return service.CreateChannel(request);
+	return service.CreateChannel({
+		.operation = { operationId, {} },
+		.owner = owner,
+		.channelId = std::string(kGitOutputChannelId),
+		.label = std::string(kGitOutputChannelLabel),
+		.kind = output::EOutputChannelKind::Log,
+	});
 }
 
 std::vector<output::OutputLogEntry> BuildGitOutputLogEntries(
@@ -119,6 +113,7 @@ std::vector<output::OutputLogEntry> BuildGitOutputLogEntries(
 	const GitExecutionResult& result)
 {
 	std::vector<output::OutputLogEntry> entries;
+	entries.reserve(result.StandardError().empty() ? 1 : 2);
 
 	std::wstring header = L"> git ";
 	header += JoinArguments(arguments);
@@ -126,29 +121,23 @@ std::vector<output::OutputLogEntry> BuildGitOutputLogEntries(
 	header += std::to_wstring(elapsed.count());
 	header += L"ms]";
 
-	output::OutputLogEntry headerEntry;
-	headerEntry.level = output::EOutputLogLevel::Info;
-	headerEntry.message = ToUtf8(TrimTrailingBlankLines(header));
-	if (headerEntry.message.empty()) {
+	auto headerMessage = ToUtf8(TrimTrailingBlankLines(header));
+	if (headerMessage.empty()) {
 		// `IsValidBoundedText` rejects an empty message; an unusable line (for
 		// example an encoding failure) still leaves a non-empty marker rather
 		// than silently dropping the whole invocation from the channel.
-		headerEntry.message = "> git";
+		headerMessage = "> git";
 	}
-	entries.push_back(std::move(headerEntry));
+	entries.emplace_back(output::EOutputLogLevel::Info, std::move(headerMessage), std::nullopt);
 
 	// Matches upstream's own gate: `if (bufferResult.stderr.length > 0)`, on the
 	// raw byte length, before any trimming.
-	if (!result.standardError.empty()) {
-		const std::wstring decoded = DecodeGitOutput(std::string_view(result.standardError));
+	if (!result.StandardError().empty()) {
+		const std::wstring decoded = DecodeGitOutput(std::string_view(result.StandardError()));
 		std::wstring trimmed = TrimTrailingBlankLines(decoded);
 		if (!trimmed.empty()) {
-			output::OutputLogEntry errorEntry;
-			errorEntry.level = output::EOutputLogLevel::Info;
-			errorEntry.message = ToUtf8(trimmed);
-			if (!errorEntry.message.empty()) {
-				entries.push_back(std::move(errorEntry));
-			}
+			auto error = ToUtf8(trimmed);
+			if (!error.empty()) entries.emplace_back(output::EOutputLogLevel::Info, std::move(error), std::nullopt);
 		}
 	}
 
@@ -162,13 +151,35 @@ output::OutputOperationResult AppendGitOutputLogEntries(
 	std::vector<output::OutputLogEntry> entries,
 	std::optional<std::uint64_t> expectedRevision)
 {
-	output::OutputLogMutationRequest request;
-	request.operation.operationId = operationId;
-	request.operation.expectedRevision = expectedRevision;
-	request.owner = owner;
-	request.channelId = std::string(kGitOutputChannelId);
-	request.entries = std::move(entries);
-	return service.AppendLog(request);
+	return service.AppendLog({
+		.operation = { operationId, expectedRevision },
+		.owner = owner,
+		.channelId = std::string(kGitOutputChannelId),
+		.entries = std::move(entries),
+	});
+}
+
+bool GitOutputSink::EnsureChannel() const noexcept
+{
+	if (!m_service) return false;
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		const auto ensured = EnsureGitOutputChannel(*m_service, m_owner, m_createId);
+		return ensured.Succeeded() || ensured.status == output::EOutputOperationStatus::Conflict;
+	}, []() noexcept { return false; });
+}
+
+void GitOutputSink::Mirror(const GitExecutionRequest& request, std::chrono::milliseconds elapsed,
+	const GitExecutionResult& result) const noexcept
+{
+	if (!EnsureChannel() || !m_nextId) return;
+	// The operation-id source and provider are both external callbacks. An
+	// exhausted or throwing source drops this entry only, never the result.
+	(void)platform::foundation::CallbackBoundary::Try([&] {
+		const auto operationId = m_nextId();
+		if (!operationId) return;
+		auto entries = BuildGitOutputLogEntries(BuildEffectiveGitArguments(request), elapsed, result);
+		(void)AppendGitOutputLogEntries(*m_service, m_owner, *operationId, std::move(entries));
+	});
 }
 
 GitExecutionResult RunGitLogged(
@@ -188,33 +199,11 @@ GitExecutionResult RunGitLogged(
 	const auto start = std::chrono::steady_clock::now();
 	// An empty callable is a caller error, answered with the same terminal
 	// status `RunGit` gives a structurally invalid request -- never a throw.
-	GitExecutionResult result = run ? run(request, stop) : GitExecutionResult{ .status = EGitExecutionStatus::InvalidRequest };
-
-	// Logging is strictly best-effort: nothing below this point may change the
-	// git command's own result, and any failure to log is silently swallowed.
-	if (sink.service == nullptr) {
-		return result;
-	}
+	GitExecutionResult result = run ? run(request, stop) : GitExecutionResult{};
 
 	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::steady_clock::now() - start);
-
-	const auto ensured = EnsureGitOutputChannel(*sink.service, sink.owner, sink.createOperationId);
-	if (!ensured.Succeeded() && ensured.status != output::EOutputOperationStatus::Conflict) {
-		return result;
-	}
-
-	if (!sink.nextAppendOperationId) {
-		return result;
-	}
-	const auto operationId = sink.nextAppendOperationId();
-	if (!operationId.has_value()) {
-		return result;
-	}
-
-	auto entries = BuildGitOutputLogEntries(BuildEffectiveGitArguments(request), elapsed, result);
-	(void)AppendGitOutputLogEntries(*sink.service, sink.owner, *operationId, std::move(entries));
-
+	sink.Mirror(request, elapsed, result);
 	return result;
 }
 

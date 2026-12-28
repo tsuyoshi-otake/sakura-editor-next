@@ -7,6 +7,7 @@
 
 #include "StdAfx.h"
 #include "textmate/TextMateUtf8.h"
+#include <algorithm>
 
 namespace textmate {
 
@@ -17,11 +18,25 @@ namespace {
 
 } // namespace
 
+std::size_t Utf8LineBuffer::Utf16OffsetOf(std::size_t byteOffset) const noexcept
+{
+	if (byteOffset >= m_offsets.size()) return m_offsets.empty() ? 0 : m_offsets.back();
+	return m_offsets[byteOffset];
+}
+
+std::size_t Utf8LineBuffer::ByteOffsetOf(std::size_t utf16Offset) const noexcept
+{
+	// Interior bytes share the leading unit's offset. Search starts at the
+	// first byte of a code point, including after a surrogate pair.
+	const auto first = std::lower_bound(m_offsets.begin(), m_offsets.end(), utf16Offset);
+	return first == m_offsets.end() ? m_bytes.size() : static_cast<std::size_t>(first - m_offsets.begin());
+}
+
 Utf8LineBuffer EncodeLineForSearch(std::wstring_view line)
 {
 	Utf8LineBuffer result;
-	result.bytes.reserve(line.size() * 3 / 2 + 4);
-	result.byteToUtf16Offset.reserve(line.size() * 2 + 1);
+	result.m_bytes.reserve(line.size() * 3 / 2 + 4);
+	result.m_offsets.reserve(line.size() * 2 + 1);
 
 	std::size_t utf16Index = 0;
 	wchar_t codepointBuffer[2];
@@ -51,26 +66,26 @@ Utf8LineBuffer EncodeLineForSearch(std::wstring_view line)
 			// that slipped past the checks above (defensive only); fall back
 			// to the UTF-8 encoding of U+FFFD directly rather than dropping
 			// the character, which would desynchronize the offset table.
-			result.bytes.push_back(static_cast<char>(0xEF));
-			result.bytes.push_back(static_cast<char>(0xBF));
-			result.bytes.push_back(static_cast<char>(0xBD));
+			result.m_bytes.push_back(static_cast<char>(0xEF));
+			result.m_bytes.push_back(static_cast<char>(0xBF));
+			result.m_bytes.push_back(static_cast<char>(0xBD));
 		} else {
-			result.bytes.append(narrowBuffer, static_cast<std::size_t>(narrowLength));
+			result.m_bytes.append(narrowBuffer, static_cast<std::size_t>(narrowLength));
 		}
 
-		const std::size_t byteCountForThisCodepoint = result.bytes.size() - result.byteToUtf16Offset.size();
+		const std::size_t byteCountForThisCodepoint = result.m_bytes.size() - result.m_offsets.size();
 		// byteToUtf16Offset.size() before this append equals the byte offset
 		// where this codepoint's encoding started; push one entry per newly
 		// appended byte, all mapping back to this codepoint's own UTF-16
 		// start offset (see the struct comment for why only boundary entries
 		// are ever actually read).
 		for (std::size_t i = 0; i < byteCountForThisCodepoint; ++i) {
-			result.byteToUtf16Offset.push_back(utf16Index);
+			result.m_offsets.push_back(utf16Index);
 		}
 
 		utf16Index += static_cast<std::size_t>(units);
 	}
-	result.byteToUtf16Offset.push_back(utf16Index);
+	result.m_offsets.push_back(utf16Index);
 
 	return result;
 }

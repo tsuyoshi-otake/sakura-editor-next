@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/ResourceHolder.hpp"
+#include "workbench/outline/COutlineWorkbenchTool.h"
 #include "../FixtureTree.h"
 #include "outline/CFuncInfo.h"
 #include "RemoteFileFixture.h"
@@ -23,6 +25,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace remote::test {
 namespace {
@@ -44,7 +48,7 @@ protected:
 	{
 		ASSERT_NO_FATAL_FAILURE(SetUpEditor());
 		const auto& type = pcEditDoc->m_cDocType.GetDocumentAttribute();
-		pcEditDoc->m_cLayoutMgr.SetLayoutInfo(true, false, type, type.m_nTabSpace, type.m_nTsvMode,
+		pcEditDoc->m_cLayoutMgr.SetLayoutInfo(true, false, type, type.Layout().TabWidth(), type.Layout().TsvMode(),
 			CKetaXInt(80), CLayoutXInt(1), nullptr);
 		editor.emplace(*pcEditDoc, session, files);
 		adoption.emplace(*pcEditDoc);
@@ -135,7 +139,7 @@ protected:
 	{
 		if (!adoption->PrepareFileInput()) return false;
 		const auto document = adoption->TryGetCurrentDocument();
-		return document && document->identity.resource && document->identity.resource->ToString() == uri->ToString();
+		return document && document->identity.Resource() && document->identity.Resource()->ToString() == uri->ToString();
 	}
 
 	void Open(std::string base64 = "YWJjCg==", int length = 4)
@@ -195,9 +199,34 @@ protected:
 		const auto target = RemoteFileUri(session.Snapshot().options, kSaveAsPath);
 		if (!target || !adoption->PrepareFileInput()) return false;
 		const auto document = adoption->TryGetCurrentDocument();
-		return document && document->identity.resource && document->identity.resource->ToString() == target->ToString();
+		return document && document->identity.Resource() && document->identity.Resource()->ToString() == target->ToString();
 	}
 };
+
+TEST_F(RemoteEditorTest, NestedOperationCommitsOnceAndEmptyBlockPreservesRedo)
+{
+	auto& nativeEditor = pcEditDoc->m_cDocEditor;
+	auto& active = nativeEditor.EnsureOperation();
+	active.AddRef();
+	nativeEditor.ExcludeOperationFromRedraw();
+	nativeEditor.EnsureOperation().AddRef();
+	EXPECT_EQ(&active, nativeEditor.CurrentOperation());
+	ASSERT_TRUE(active.AppendOpe(std::make_unique<CMoveCaretOpe>(CLogicPoint(0, 0))));
+	EXPECT_EQ(0, nativeEditor.FinishOperation());
+	EXPECT_FALSE(nativeEditor.IsEnableUndo());
+	EXPECT_EQ(1, nativeEditor.RedrawExclusions());
+	EXPECT_EQ(1, nativeEditor.FinishOperation());
+	EXPECT_EQ(nullptr, nativeEditor.CurrentOperation());
+	bool modified = true;
+	EXPECT_EQ(&active, nativeEditor.StepHistory(CDocEditor::HistoryStep::Undo, modified));
+	EXPECT_FALSE(modified);
+	nativeEditor.EnsureOperation().AddRef();
+	EXPECT_EQ(0, nativeEditor.RedrawExclusions());
+	EXPECT_EQ(0, nativeEditor.FinishOperation());
+	EXPECT_EQ(nullptr, nativeEditor.CurrentOperation());
+	EXPECT_EQ(&active, nativeEditor.StepHistory(CDocEditor::HistoryStep::Redo, modified));
+	EXPECT_TRUE(modified);
+}
 
 TEST_F(RemoteEditorTest, PublishesNativeTextAndUriWithNoWin32PathOrLocalSaveFallback)
 {
@@ -310,7 +339,7 @@ TEST_F(RemoteEditorTest, SaveRequiresConsentAndOnlyCleansTheSubmittedRevision)
 	EXPECT_TRUE(first.Get().Succeeded());
 	EXPECT_TRUE(pcEditDoc->m_cDocEditor.IsModified());
 	EXPECT_FALSE(editor->CanResumeClose(editor->Uri(), session.Snapshot().epoch, pcEditDoc->m_cDocLineMgr.GetTextRevision()));
-	EXPECT_EQ(-1, pcEditDoc->m_cDocEditor.m_cOpeBuf.GetNoModifiedSeq());
+	EXPECT_EQ(-1, pcEditDoc->m_cDocEditor.History().GetNoModifiedSeq());
 	ExpectWrite("YWJjCngKeQo=", 8);
 	Result second;
 	editor->Save(true, second);
@@ -324,10 +353,12 @@ TEST_F(RemoteEditorTest, SaveAsCreatesOnlyTheDestinationAndMovesTheCleanPointWit
 {
 	ASSERT_NO_FATAL_FAILURE(Open());
 	Append(L"x\n");
-	auto& history = pcEditDoc->m_cDocEditor.m_cOpeBuf;
-	auto block = std::make_unique<COpeBlk>();
-	ASSERT_TRUE(history.AppendOpeBlk(block.get()));
-	const auto* originalUndo = block.release();
+	auto& nativeEditor = pcEditDoc->m_cDocEditor;
+	auto& block = nativeEditor.EnsureOperation();
+	block.AddRef();
+	const auto* originalUndo = &block;
+	ASSERT_TRUE(block.AppendOpe(std::make_unique<CMoveCaretOpe>(CLogicPoint(0, 0))));
+	ASSERT_EQ(1, nativeEditor.FinishOperation());
 	const auto* first = pcEditDoc->m_cDocLineMgr.GetDocLineTop();
 	const auto revision = pcEditDoc->m_cDocLineMgr.GetTextRevision();
 	const auto target = RemoteFileUri(session.Snapshot().options, kSaveAsPath);
@@ -354,11 +385,11 @@ TEST_F(RemoteEditorTest, SaveAsCreatesOnlyTheDestinationAndMovesTheCleanPointWit
 	EXPECT_FALSE(pcEditDoc->m_cDocEditor.IsModified());
 	EXPECT_EQ(first, pcEditDoc->m_cDocLineMgr.GetDocLineTop());
 	EXPECT_EQ(revision, pcEditDoc->m_cDocLineMgr.GetTextRevision());
-	EXPECT_EQ(history.GetCurrentPointer(), history.GetNoModifiedSeq());
+	EXPECT_EQ(nativeEditor.History().GetCurrentPointer(), nativeEditor.History().GetNoModifiedSeq());
 	bool dirty = false;
-	EXPECT_EQ(originalUndo, history.DoUndo(&dirty));
+	EXPECT_EQ(originalUndo, nativeEditor.StepHistory(CDocEditor::HistoryStep::Undo, dirty));
 	EXPECT_TRUE(dirty);
-	EXPECT_EQ(originalUndo, history.DoRedo(&dirty));
+	EXPECT_EQ(originalUndo, nativeEditor.StepHistory(CDocEditor::HistoryStep::Redo, dirty));
 	EXPECT_FALSE(dirty);
 	// The next ordinary save must use the acknowledged target, never src/A.txt.
 	Append(L"y\n");
@@ -383,10 +414,12 @@ TEST_F(RemoteEditorTest, SaveAsUsesPinnedDestinationVersionAndKeepsNewerEditsAnd
 	editor->SaveAs(kSaveAsPath, target, true, [this] { return AdoptSaveAsTarget(); }, saved);
 	ASSERT_TRUE(editor->Busy());
 	Append(L"y\n");
-	auto& history = pcEditDoc->m_cDocEditor.m_cOpeBuf;
-	auto block = std::make_unique<COpeBlk>();
-	ASSERT_TRUE(history.AppendOpeBlk(block.get()));
-	const auto* newerUndo = block.release();
+	auto& nativeEditor = pcEditDoc->m_cDocEditor;
+	auto& block = nativeEditor.EnsureOperation();
+	block.AddRef();
+	const auto* newerUndo = &block;
+	ASSERT_TRUE(block.AppendOpe(std::make_unique<CMoveCaretOpe>(CLogicPoint(0, 0))));
+	ASSERT_EQ(1, nativeEditor.FinishOperation());
 	const auto revision = pcEditDoc->m_cDocLineMgr.GetTextRevision();
 	const auto* first = pcEditDoc->m_cDocLineMgr.GetDocLineTop();
 	ASSERT_TRUE(Complete(saved));
@@ -396,11 +429,11 @@ TEST_F(RemoteEditorTest, SaveAsUsesPinnedDestinationVersionAndKeepsNewerEditsAnd
 	EXPECT_EQ(revision, pcEditDoc->m_cDocLineMgr.GetTextRevision());
 	EXPECT_EQ(CLogicInt(3), pcEditDoc->m_cDocLineMgr.GetLineCount());
 	EXPECT_TRUE(pcEditDoc->m_cDocEditor.IsModified());
-	EXPECT_EQ(-1, history.GetNoModifiedSeq());
+	EXPECT_EQ(-1, nativeEditor.History().GetNoModifiedSeq());
 	bool dirty = false;
-	EXPECT_EQ(newerUndo, history.DoUndo(&dirty));
+	EXPECT_EQ(newerUndo, nativeEditor.StepHistory(CDocEditor::HistoryStep::Undo, dirty));
 	EXPECT_TRUE(dirty);
-	EXPECT_EQ(newerUndo, history.DoRedo(&dirty));
+	EXPECT_EQ(newerUndo, nativeEditor.StepHistory(CDocEditor::HistoryStep::Redo, dirty));
 	EXPECT_TRUE(dirty);
 }
 
@@ -497,6 +530,25 @@ TEST_F(RemoteEditorTest, SaveAsNeverUpgradesAnExclusiveCreateOrRetriesAnOverwrit
 	EXPECT_EQ(uri->ToString(), pcEditDoc->GetRemoteResourceUri());
 	EXPECT_EQ(CLogicInt(2), pcEditDoc->m_cDocLineMgr.GetLineCount());
 	EXPECT_TRUE(pcEditDoc->m_cDocEditor.IsModified());
+}
+
+TEST_F(RemoteEditorTest, SearchNavigationUsesThePinnedDecoderEvenForAmbiguousBytes)
+{
+	// C2 A2 is both a valid two-byte UTF-8 sequence and two separate CP932 characters.
+	script->Expect("read", Content("wqI=", 2));
+	Capture<RemoteContent> read;
+	ASSERT_NE(0u, files.Read(L"src/A.txt", {}, RemoteEditor::kMaximumBytes, read));
+	ASSERT_TRUE(Complete(read));
+	const auto requested = [this] { return Adopt(); };
+	ASSERT_TRUE(editor->Open(L"src/A.txt", *uri, read.Get(), requested, CODE_SJIS).Succeeded());
+	EXPECT_EQ(CODE_SJIS, pcEditDoc->GetDocumentEncoding());
+	EXPECT_EQ(L"\uff82\uff62", editor->WorkingText());
+	const auto rejected = editor->Open(L"src/A.txt", *uri, read.Get(), requested, CODE_UNICODEBE);
+	EXPECT_EQ(L"unsupported_content", rejected.errorCode);
+	EXPECT_EQ(L"\uff82\uff62", editor->WorkingText());
+	ASSERT_TRUE(editor->Open(L"src/A.txt", *uri, read.Get(), requested, CODE_UTF8).Succeeded());
+	EXPECT_EQ(CODE_UTF8, pcEditDoc->GetDocumentEncoding());
+	EXPECT_EQ(L"\u00a2", editor->WorkingText());
 }
 
 TEST_F(RemoteEditorTest, BinaryInputAndImplicitDiscardOfAnEncodingChangeAreRejected)
@@ -637,7 +689,7 @@ TEST_F(RemoteEditorTest, EncryptedDraftRequiresConsentAndFreshReadAndIsRetiredBy
 	ASSERT_TRUE(applied.Get().Succeeded()) << applied.Get().errorCode;
 	EXPECT_TRUE(editor->IsOpen());
 	EXPECT_TRUE(pcEditDoc->m_cDocEditor.IsModified());
-	EXPECT_EQ(-1, pcEditDoc->m_cDocEditor.m_cOpeBuf.GetNoModifiedSeq());
+	EXPECT_EQ(-1, pcEditDoc->m_cDocEditor.History().GetNoModifiedSeq());
 	EXPECT_EQ(CLogicInt(2), pcEditDoc->m_cDocLineMgr.GetLineCount());
 	EXPECT_FALSE(pcEditDoc->m_cDocFile.GetFilePathClass().IsValidPath());
 	ExpectWrite("YWJjCngK", 6);
@@ -699,7 +751,7 @@ TEST_F(RemoteEditorTest, RemoteOutlineUsesOnlyInMemoryParsersAndRejectsLocalRule
 		EXPECT_EQ(kind, type.ResolveOutlineType(kind));
 	for (const auto kind : { OUTLINE_FILE, OUTLINE_PLUGIN, OUTLINE_FILETREE, OUTLINE_UNKNOWN, OUTLINE_TREE_TAGJUMP })
 		EXPECT_FALSE(type.ResolveOutlineType(kind));
-	type.GetDocumentAttributeWrite().m_eDefaultOutline = OUTLINE_FILE;
+	type.GetDocumentAttributeWrite().SetOutlineParser(OUTLINE_FILE);
 	EXPECT_FALSE(type.ResolveOutlineType(OUTLINE_DEFAULT));
 	EXPECT_FALSE(pcEditDoc->m_cDocFile.GetFilePathClass().IsValidPath());
 }
@@ -744,25 +796,17 @@ TEST_F(RemoteEditorTest, RemoteMarkdownOutlineUsesTheNearestExistingAncestorAcro
 	ASSERT_EQ(9, symbols.GetNum());
 	auto& outline = pcEditWnd->m_cDlgFuncList;
 	const auto instance = G_AppInstance();
-	const HWND host = ::CreateWindowExW(0, L"STATIC", nullptr, WS_POPUP, 0, 0, 400, 400,
-		nullptr, nullptr, instance, nullptr);
-	ASSERT_NE(nullptr, host);
-	struct ReleaseHost {
-		HWND host;
-		CDlgFuncList& outline;
-		~ReleaseHost() {
-			outline.ResetWorkbenchInput();
-			outline.SetWorkbenchParent(nullptr);
-			outline.SetWorkbenchMode(false);
-			::DestroyWindow(host);
-		}
-	} release{ host, outline };
-	outline.SetWorkbenchMode(true);
-	outline.SetWorkbenchParent(host);
-	const HWND dialog = outline.DoModeless(instance, host, reinterpret_cast<LPARAM>(&pcEditWnd->GetActiveView()),
+	cxx::ResourceHolder<&::DestroyWindow> host{::CreateWindowExW(
+		0, L"STATIC", nullptr, WS_POPUP, 0, 0, 400, 400, nullptr, nullptr, instance, nullptr)};
+	ASSERT_TRUE(host);
+	workbench::outline::COutlineWorkbenchTool tool(outline);
+	ASSERT_TRUE(tool.Create(host.get()));
+	const auto dialog = outline.DoModeless(instance, host.get(), pcEditWnd->GetActiveView(),
 		&symbols, CLayoutInt(1), CLayoutInt(1), OUTLINE_TEXT, OUTLINE_TEXT, true);
 	ASSERT_NE(nullptr, dialog);
-	const HWND tree = ::GetDlgItem(dialog, IDC_TREE_FL);
+	EXPECT_EQ(dialog, tool.GetHwnd());
+	EXPECT_EQ(host.get(), ::GetParent(dialog));
+	const auto tree = ::GetDlgItem(dialog, IDC_TREE_FL);
 	ASSERT_NE(nullptr, tree);
 	ASSERT_EQ(9u, TreeView_GetCount(tree));
 	// Use item data to check actual parentage independently of the user's sort order.
@@ -789,31 +833,61 @@ TEST_F(RemoteEditorTest, RemoteOutlineRetiresTheOldGenerationWithoutOpeningAColl
 {
 	ASSERT_NO_FATAL_FAILURE(Open());
 	auto& outline = pcEditWnd->m_cDlgFuncList;
-	outline.SetWorkbenchMode(true);
-	outline.ChangeView(reinterpret_cast<LPARAM>(&pcEditWnd->GetActiveView()));
+	cxx::ResourceHolder<&::DestroyWindow> host{::CreateWindowExW(
+		0, L"STATIC", nullptr, WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, G_AppInstance(), nullptr)};
+	ASSERT_TRUE(host);
+	workbench::outline::COutlineWorkbenchTool tool(outline);
+	ASSERT_TRUE(tool.Create(host.get()));
+	outline.ChangeView(pcEditWnd->GetActiveView());
 	const auto source = outline.GetWorkbenchDocumentVersion();
 	ASSERT_TRUE(source.IsValid());
 	Append(L"later\n");
 	const auto edited = outline.GetWorkbenchDocumentVersion();
-	EXPECT_EQ(source.identity, edited.identity);
+	EXPECT_EQ(source.Identity(), edited.Identity());
 	// A different Linux resource keeps the same native document and view.
 	outline.ResetWorkbenchInput();
 	const auto destination = outline.GetWorkbenchDocumentVersion();
 	ASSERT_TRUE(destination.IsValid());
-	EXPECT_NE(source.identity, destination.identity);
+	EXPECT_NE(source.Identity(), destination.Identity());
 	EXPECT_EQ(nullptr, outline.GetHwnd());
 	EXPECT_FALSE(outline.HasCurrentWorkbenchModel());
 	EXPECT_EQ(0u, outline.GetWorkbenchReparseCount());
-	outline.SetWorkbenchMode(false);
+	tool.Close();
+	EXPECT_FALSE(outline.IsWorkbenchMode());
+}
+
+TEST_F(RemoteEditorTest, LanguageCacheKeyKeepsTheFullRemoteIdentityWhileGrammarSelectionUsesTheLeaf)
+{
+	ASSERT_NO_FATAL_FAILURE(Open());
+	const auto& type = pcEditDoc->m_cDocType;
+	std::wstring before(type.LanguageResourceIdentity());
+	for (const auto& [relative, utf8] : { std::pair{ L"dst/My #1.toml", "dst/My #1.toml" },
+			std::pair{ L"My #1.toml", "My #1.toml" } }) {
+		const auto target = RemoteFileUri(session.Snapshot().options, relative);
+		ASSERT_TRUE(target);
+		script->Expect("writeBegin", kUpload, utf8);
+		script->Expect("writeChunk", R"({"offset":4})", "YWJjCg==");
+		script->Expect("writeCommit", Entry("My #1.toml", "file", 4));
+		Result saved;
+		editor->SaveAs(relative, {}, true, [&] { return adoption->PrepareFileInput(); }, saved);
+		EXPECT_EQ(before, type.LanguageResourceIdentity());
+		ASSERT_TRUE(Complete(saved));
+		ASSERT_TRUE(saved.Get().Succeeded()) << saved.Get().errorCode;
+		EXPECT_NE(before, type.LanguageResourceIdentity());
+		EXPECT_EQ(target->ToString(), type.LanguageResourceIdentity());
+		EXPECT_EQ(L"My #1.toml", type.LanguageFileName());
+		EXPECT_FALSE(pcEditDoc->m_cDocFile.GetFilePathClass().IsValidPath());
+		before = type.LanguageResourceIdentity();
+	}
 }
 
 TEST_F(RemoteEditorTest, RemoteOutlineDistinguishesCFromCppOnTheSameNativeDocument)
 {
 	ASSERT_NO_FATAL_FAILURE(Open());
 	auto& type = pcEditDoc->m_cDocType;
-	type.GetDocumentAttributeWrite().m_eDefaultOutline = OUTLINE_C_CPP;
+	type.GetDocumentAttributeWrite().SetOutlineParser(OUTLINE_C_CPP);
 	EXPECT_EQ(OUTLINE_C_CPP, type.ResolveOutlineType(OUTLINE_DEFAULT));
-	const auto save = [&](std::wstring name, const std::string& leaf, EOutlineType expected) {
+	const auto save = [&](const std::wstring& name, const std::string& leaf, EOutlineType expected) {
 		script->Expect("writeBegin", kUpload, "dst/" + leaf);
 		script->Expect("writeChunk", R"({"offset":4})", "YWJjCg==");
 		script->Expect("writeCommit", Entry(leaf, "file", 4));

@@ -18,11 +18,12 @@ namespace workbench::ports {
 struct PortConnection final {
 	enum class Transport : std::uint8_t { Wsl, Ssh };
 	Transport transport{};
-	std::wstring target;
+	std::wstring target{};
 	std::uint64_t epoch{};
-	std::optional<remote::RemoteProjectIdentity> identity;
+	std::optional<remote::RemoteProjectIdentity> identity{};
 	[[nodiscard]] bool IsValid() const;
-	[[nodiscard]] bool operator==(const PortConnection&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const PortConnection&, const PortConnection&) noexcept = default;
 };
 
 enum class PortTunnelState : std::uint8_t {
@@ -48,9 +49,9 @@ namespace detail {
 //! Trusted process composition boundary. The remote bootstrap is the same
 //! one used by RemoteSession. Only the local interpreter fixture has no args.
 struct RelayLaunch final {
-	std::wstring executable;
-	std::vector<std::wstring> arguments;
-	std::optional<remote::RemoteProjectIdentity> identity;
+	std::wstring executable{};
+	std::vector<std::wstring> arguments{};
+	std::optional<remote::RemoteProjectIdentity> identity{};
 };
 
 [[nodiscard]] std::optional<RelayLaunch> BuildRelayLaunch(const PortConnection& connection);

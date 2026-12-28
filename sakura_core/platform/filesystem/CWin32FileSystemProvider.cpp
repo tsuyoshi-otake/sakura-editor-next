@@ -21,7 +21,9 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -106,16 +108,16 @@ private:
 		return FileResult<std::wstring>::Failure(EFileResultStatus::InvalidUri, L"a local provider accepts only plain file: URIs");
 	}
 	auto path = resource.ToWindowsPath();
-	if (!path || IsDevicePath(*path.value)) {
+	if (!path || IsDevicePath(*path.Value())) {
 		return FileResult<std::wstring>::Failure(EFileResultStatus::InvalidUri, L"the URI is not a local Windows file path");
 	}
 	// Uri::ToWindowsPath deliberately performs no filesystem normalization.  Do
 	// not let a syntactically valid file:///C: URI become drive-relative Win32
 	// I/O through this provider.
-	if (!HasPrefixCaseInsensitive(*path.value, L"\\\\") && !IsAbsoluteDrivePath(*path.value)) {
+	if (!HasPrefixCaseInsensitive(*path.Value(), L"\\\\") && !IsAbsoluteDrivePath(*path.Value())) {
 		return FileResult<std::wstring>::Failure(EFileResultStatus::InvalidUri, L"the file URI does not contain an absolute Windows path");
 	}
-	return FileResult<std::wstring>::Success(std::move(*path.value));
+	return FileResult<std::wstring>::Success(std::move(path).TakeValue());
 }
 
 [[nodiscard]] EFileResultStatus MapWin32Error(DWORD error) noexcept
@@ -171,9 +173,9 @@ void AppendLittleEndian(
 }
 
 struct Win32HandleSnapshot {
-	FileVersionToken version;
-	std::uint64_t size = 0;
-	DWORD attributes = 0;
+	const FileVersionToken version;
+	const std::uint64_t size = 0;
+	const DWORD attributes = 0;
 };
 
 //! Obtain native identity and metadata from the same open handle.
@@ -377,7 +379,7 @@ private:
 	if (!child) {
 		return FileResult<platform::uri::Uri>::Failure(EFileResultStatus::Failed, L"Win32 child name could not be represented as a URI");
 	}
-	return FileResult<platform::uri::Uri>::Success(std::move(*child.value));
+	return FileResult<platform::uri::Uri>::Success(std::move(child).TakeValue());
 }
 
 class CWin32FileWatch final : public IFileWatch {
@@ -392,61 +394,68 @@ public:
 
 	~CWin32FileWatch() override
 	{
-		(void)Cancel();
-		JoinAndClose();
+		(void)StopWatch();
 	}
 
 	[[nodiscard]] FileResult<void> Start()
 	{
 		if (m_stopEvent == nullptr) return FileResult<void>::Failure(EFileResultStatus::Failed, L"could not create the directory watch stop event");
 		try {
-			m_worker = std::thread(&CWin32FileWatch::WorkerMain, this);
+			// The caller has transferred the directory handle before Start. A
+			// failed launch leaves no worker and teardown still owns both handles.
+			m_worker.emplace([this](std::stop_token stop) { WorkerMain(stop); });
 			std::unique_lock lock(m_mutex);
 			if (!m_eventsChanged.wait_for(lock, std::chrono::seconds(5), [this] { return m_started; })) {
 				return FileResult<void>::Failure(EFileResultStatus::Failed, L"directory watch worker did not arm within five seconds");
 			}
 			return m_startedSuccessfully ? FileResult<void>::Success() : FileResult<void>::Failure(m_startFailure, L"ReadDirectoryChangesW could not arm the watch");
-		} catch (...) {
+		} catch (const std::exception&) {
 			return FileResult<void>::Failure(EFileResultStatus::Failed, L"could not start the directory watch worker");
 		}
 	}
 
 	FileResult<void> Cancel() override
 	{
-		{
-			std::lock_guard lock(m_mutex);
-			if (m_cancelled) return FileResult<void>::Failure(EFileResultStatus::Cancelled, L"watch is already cancelled");
-			m_cancelled = true;
-			m_events.clear();
-			if (!m_disposedDelivered) {
-				m_events.push_back({ .type = EFileWatchEventType::Disposed, .uri = m_root });
-			}
-		}
-		m_eventsChanged.notify_all();
-		if (m_stopEvent != nullptr) (void)::SetEvent(m_stopEvent);
-		if (m_directory != INVALID_HANDLE_VALUE) (void)::CancelIoEx(m_directory, nullptr);
-		JoinAndClose();
+		if (!StopWatch()) return FileResult<void>::Failure(EFileResultStatus::Cancelled, L"watch is already cancelled");
 		return FileResult<void>::Success();
 	}
 
 	FileResult<FileWatchEvent> Next() override
 	{
 		std::unique_lock lock(m_mutex);
-		m_eventsChanged.wait(lock, [this] { return !m_events.empty() || m_disposedDelivered; });
+		m_eventsChanged.wait(lock, [this] { return !m_events.empty() || m_terminal || m_disposedDelivered; });
+		if (m_terminal) {
+			// Reserve the terminal sequence without allocating during worker
+			// failure or cancellation. Advance only after copying the root.
+			auto result = FileResult<FileWatchEvent>::Success({ *m_terminal, m_root });
+			if (*m_terminal == EFileWatchEventType::Overflow) m_terminal = EFileWatchEventType::RescanRequired;
+			else if (*m_terminal == EFileWatchEventType::RescanRequired) m_terminal = EFileWatchEventType::Disposed;
+			else { m_terminal.reset(); m_disposedDelivered = true; }
+			return result;
+		}
 		if (m_events.empty()) {
 			return FileResult<FileWatchEvent>::Failure(EFileResultStatus::Cancelled, L"watch has reached its terminal state");
 		}
 		auto event = std::move(m_events.front());
 		m_events.pop_front();
-		if (event.type == EFileWatchEventType::Disposed) m_disposedDelivered = true;
 		return FileResult<FileWatchEvent>::Success(std::move(event));
 	}
 
 private:
-	void JoinAndClose() noexcept
+	bool StopWatch() noexcept
 	{
 		std::lock_guard joinLock(m_joinMutex);
-		if (m_worker.joinable()) m_worker.join();
+		{
+			std::lock_guard lock(m_mutex);
+			if (m_cancelled) return false;
+			m_cancelled = true;
+			m_events.clear();
+			if (!m_disposedDelivered) m_terminal = EFileWatchEventType::Disposed;
+		}
+		m_eventsChanged.notify_all();
+		// The jthread requests stop and joins outside m_mutex. The I/O owner
+		// drains its own OVERLAPPED before either of these handles can close.
+		m_worker.reset();
 		if (m_directory != INVALID_HANDLE_VALUE) {
 			::CloseHandle(m_directory);
 			m_directory = INVALID_HANDLE_VALUE;
@@ -455,9 +464,10 @@ private:
 			::CloseHandle(m_stopEvent);
 			m_stopEvent = nullptr;
 		}
+		return true;
 	}
 
-	[[nodiscard]] bool IsCancelled() const
+	[[nodiscard]] bool IsCancelled()
 	{
 		std::lock_guard lock(m_mutex);
 		return m_cancelled;
@@ -469,8 +479,8 @@ private:
 		if (m_cancelled) return;
 		if (m_events.size() >= kWatchQueueCapacity) {
 			m_events.clear();
-			m_events.push_back({ .type = EFileWatchEventType::Overflow, .uri = m_root });
-			m_events.push_back({ .type = EFileWatchEventType::RescanRequired, .uri = m_root });
+			m_events.push_back({ EFileWatchEventType::Overflow, m_root });
+			m_events.push_back({ EFileWatchEventType::RescanRequired, m_root });
 			m_eventsChanged.notify_all();
 			return;
 		}
@@ -483,33 +493,40 @@ private:
 		std::lock_guard lock(m_mutex);
 		if (m_cancelled) return;
 		m_events.clear();
-		m_events.push_back({ .type = EFileWatchEventType::Overflow, .uri = m_root });
-		m_events.push_back({ .type = EFileWatchEventType::RescanRequired, .uri = m_root });
+		m_events.push_back({ EFileWatchEventType::Overflow, m_root });
+		m_events.push_back({ EFileWatchEventType::RescanRequired, m_root });
 		m_eventsChanged.notify_all();
 	}
 
 	void PushTerminalRescan()
 	{
 		std::lock_guard lock(m_mutex);
-		if (m_cancelled || m_terminalQueued || m_disposedDelivered) return;
+		if (m_cancelled || m_terminal || m_disposedDelivered) return;
+		if (!m_started) {
+			m_started = true;
+			m_startedSuccessfully = false;
+		}
 		m_events.clear();
-		m_events.push_back({ .type = EFileWatchEventType::Overflow, .uri = m_root });
-		m_events.push_back({ .type = EFileWatchEventType::RescanRequired, .uri = m_root });
-		m_events.push_back({ .type = EFileWatchEventType::Disposed, .uri = m_root });
-		m_terminalQueued = true;
+		m_terminal = EFileWatchEventType::Overflow;
 		m_eventsChanged.notify_all();
 	}
 
-	void WorkerMain() noexcept
+	void WorkerMain(std::stop_token stop) noexcept
 	{
-		HANDLE completionEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		std::stop_callback wake(stop, [this]() noexcept { (void)::SetEvent(m_stopEvent); });
+		try {
+			ReadChanges();
+		} catch (const std::exception&) {
+			// Allocation and conversion failures must wake both Start and Next.
+			PushTerminalRescan();
+		}
+	}
+
+	void ReadChanges()
+	{
+		CKernelHandleGuard completion(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+		const auto completionEvent = completion.Get();
 		if (completionEvent == nullptr) {
-			{
-				std::lock_guard lock(m_mutex);
-				m_started = true;
-				m_startedSuccessfully = false;
-			}
-			m_eventsChanged.notify_all();
 			PushTerminalRescan();
 			return;
 		}
@@ -523,33 +540,36 @@ private:
 			overlapped.hEvent = completionEvent;
 			DWORD ignored{};
 			::ResetEvent(completionEvent);
+			// Acquire the initial notification lock before handing the stack
+			// OVERLAPPED to Windows. No throwing work until completion.
+			std::unique_lock startup(m_mutex, std::defer_lock);
+			if (firstRead) startup.lock();
 			const bool readQueued = ::ReadDirectoryChangesW(m_directory, buffer.data(), static_cast<DWORD>(buffer.size()), FALSE,
 				FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
 				&ignored, &overlapped, nullptr) != FALSE;
 			const DWORD readError = readQueued ? ERROR_SUCCESS : ::GetLastError();
 			if (firstRead) {
-				std::lock_guard lock(m_mutex);
 				m_started = true;
 				m_startedSuccessfully = readQueued;
 				m_startFailure = MapWin32Error(readError);
 				firstRead = false;
+				startup.unlock();
 				m_eventsChanged.notify_all();
 			}
 			if (!readQueued) {
-				if (readError == ERROR_OPERATION_ABORTED || IsCancelled()) break;
 				PushTerminalRescan();
 				break;
 			}
 
 			HANDLE waitHandles[] = { m_stopEvent, completionEvent };
-			if (::WaitForMultipleObjects(static_cast<DWORD>(std::size(waitHandles)), waitHandles, FALSE, INFINITE) == WAIT_OBJECT_0) {
-				(void)::CancelIoEx(m_directory, &overlapped);
-				break;
-			}
-
+			const auto wait = ::WaitForMultipleObjects(static_cast<DWORD>(std::size(waitHandles)), waitHandles, FALSE, INFINITE);
+			if (wait != WAIT_OBJECT_0 + 1) (void)::CancelIoEx(m_directory, &overlapped);
+			// Cancellation can lose to normal completion. In either case only
+			// the final result releases the buffer, event and OVERLAPPED.
 			DWORD bytes{};
-			if (!::GetOverlappedResult(m_directory, &overlapped, &bytes, FALSE)) {
-				if (::GetLastError() == ERROR_OPERATION_ABORTED || IsCancelled()) break;
+			const bool complete = ::GetOverlappedResult(m_directory, &overlapped, &bytes, TRUE) != FALSE;
+			if (IsCancelled()) break;
+			if (wait != WAIT_OBJECT_0 + 1 || !complete) {
 				PushTerminalRescan();
 				break;
 			}
@@ -577,28 +597,28 @@ private:
 					PushOverflowAndRescan();
 				} else {
 					if (notification->Action != FILE_ACTION_RENAMED_NEW_NAME && oldRename) {
-						Push({ .type = EFileWatchEventType::Deleted, .uri = std::move(*oldRename) });
+						Push({ EFileWatchEventType::Deleted, std::move(*oldRename) });
 						oldRename.reset();
 					}
 					switch (notification->Action) {
 					case FILE_ACTION_ADDED:
-						Push({ .type = EFileWatchEventType::Created, .uri = std::move(*child.value) });
+						Push({ EFileWatchEventType::Created, std::move(child).TakeValue() });
 						break;
 					case FILE_ACTION_REMOVED:
-						Push({ .type = EFileWatchEventType::Deleted, .uri = std::move(*child.value) });
+						Push({ EFileWatchEventType::Deleted, std::move(child).TakeValue() });
 						break;
 					case FILE_ACTION_MODIFIED:
-						Push({ .type = EFileWatchEventType::Changed, .uri = std::move(*child.value) });
+						Push({ EFileWatchEventType::Changed, std::move(child).TakeValue() });
 						break;
 					case FILE_ACTION_RENAMED_OLD_NAME:
-						oldRename = std::move(*child.value);
+						oldRename = std::move(child).TakeValue();
 						break;
 					case FILE_ACTION_RENAMED_NEW_NAME:
 						if (oldRename) {
-							Push({ .type = EFileWatchEventType::Renamed, .uri = std::move(*child.value), .previousUri = std::move(*oldRename) });
+							Push({ EFileWatchEventType::Renamed, std::move(child).TakeValue(), std::move(*oldRename) });
 							oldRename.reset();
 						} else {
-							Push({ .type = EFileWatchEventType::Created, .uri = std::move(*child.value) });
+							Push({ EFileWatchEventType::Created, std::move(child).TakeValue() });
 						}
 						break;
 					default:
@@ -616,15 +636,12 @@ private:
 				offset += notification->NextEntryOffset;
 			}
 		}
-		::CloseHandle(completionEvent);
 	}
 
 	platform::uri::Uri m_root;
 	std::wstring m_nativeRoot;
 	HANDLE m_directory = INVALID_HANDLE_VALUE;
-	HANDLE m_stopEvent = nullptr;
-	std::thread m_worker;
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::mutex m_joinMutex;
 	std::condition_variable m_eventsChanged;
 	std::deque<FileWatchEvent> m_events;
@@ -632,8 +649,10 @@ private:
 	bool m_disposedDelivered = false;
 	bool m_started = false;
 	bool m_startedSuccessfully = false;
-	bool m_terminalQueued = false;
+	std::optional<EFileWatchEventType> m_terminal;
 	EFileResultStatus m_startFailure = EFileResultStatus::Failed;
+	HANDLE m_stopEvent = nullptr;
+	std::optional<std::jthread> m_worker;
 };
 
 //! ディレクトリが "." と ".." 以外の項目を持たないことを確かめる。
@@ -754,25 +773,25 @@ FileSystemCapabilities CWin32FileSystemProvider::Capabilities() const noexcept
 FileResult<FileStat> CWin32FileSystemProvider::Stat(const platform::uri::Uri& resource)
 {
 	auto path = ToLocalPath(resource);
-	if (!path) return FileResult<FileStat>::Failure(path.status, std::move(path.diagnostic));
+	if (!path) return FileResult<FileStat>::Failure(path.Status(), std::move(path).TakeDiagnostic());
 
 	WIN32_FILE_ATTRIBUTE_DATA data{};
-	const auto extendedPath = ToExtendedPath(std::move(*path.value));
+	const auto extendedPath = ToExtendedPath(std::move(path).TakeValue());
 	if (!::GetFileAttributesExW(extendedPath.c_str(), GetFileExInfoStandard, &data)) {
 		return FailureFromLastError<FileStat>(L"GetFileAttributesExW");
 	}
 	return FileResult<FileStat>::Success({
-		.uri = resource,
-		.type = EntryType(data.dwFileAttributes),
-		.size = FileSize(data.nFileSizeHigh, data.nFileSizeLow),
+		resource,
+		EntryType(data.dwFileAttributes),
+		FileSize(data.nFileSizeHigh, data.nFileSizeLow),
 	});
 }
 
 FileResult<std::vector<DirectoryEntry>> CWin32FileSystemProvider::Enumerate(const platform::uri::Uri& directory)
 {
 	auto path = ToLocalPath(directory);
-	if (!path) return FileResult<std::vector<DirectoryEntry>>::Failure(path.status, std::move(path.diagnostic));
-	const std::wstring nativePath = std::move(*path.value);
+	if (!path) return FileResult<std::vector<DirectoryEntry>>::Failure(path.Status(), std::move(path).TakeDiagnostic());
+	const std::wstring nativePath = std::move(path).TakeValue();
 	const auto attributes = ::GetFileAttributesW(ToExtendedPath(nativePath).c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES) return FailureFromLastError<std::vector<DirectoryEntry>>(L"GetFileAttributesW");
 	if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
@@ -793,10 +812,10 @@ FileResult<std::vector<DirectoryEntry>> CWin32FileSystemProvider::Enumerate(cons
 		if (std::wcscmp(data.cFileName, L".") == 0 || std::wcscmp(data.cFileName, L"..") == 0) continue;
 		auto child = ChildUri(nativePath, data.cFileName);
 		if (!child) {
-			return FileResult<std::vector<DirectoryEntry>>::Failure(child.status, std::move(child.diagnostic));
+			return FileResult<std::vector<DirectoryEntry>>::Failure(child.Status(), std::move(child).TakeDiagnostic());
 		}
-		FileStat stat{ .uri = *child.value, .type = EntryType(data.dwFileAttributes), .size = FileSize(data.nFileSizeHigh, data.nFileSizeLow) };
-		entries.push_back({ .uri = *child.value, .name = data.cFileName, .stat = std::move(stat) });
+		entries.emplace_back(data.cFileName, FileStat{ std::move(child).TakeValue(),
+			EntryType(data.dwFileAttributes), FileSize(data.nFileSizeHigh, data.nFileSizeLow) });
 	} while (::FindNextFileW(findGuard.Get(), &data));
 
 	const DWORD lastError = ::GetLastError();
@@ -811,12 +830,12 @@ FileResult<FileBytes> CWin32FileSystemProvider::Read(
 	const FileReadOptions& options)
 {
 	auto path = ToLocalPath(resource);
-	if (!path) return FileResult<FileBytes>::Failure(path.status, std::move(path.diagnostic));
+	if (!path) return FileResult<FileBytes>::Failure(path.Status(), std::move(path).TakeDiagnostic());
 	if (options.maximumBytes == 0) {
 		return FileResult<FileBytes>::Failure(EFileResultStatus::Failed, L"file read requires a nonzero maximumBytes");
 	}
 
-	const auto extendedPath = ToExtendedPath(std::move(*path.value));
+	const auto extendedPath = ToExtendedPath(std::move(path).TakeValue());
 	const auto attributes = ::GetFileAttributesW(extendedPath.c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES) return FailureFromLastError<FileBytes>(L"GetFileAttributesW");
 	if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -889,14 +908,14 @@ FileResult<FileContentSnapshot> CWin32FileSystemProvider::ReadVersioned(
 	auto path = ToLocalPath(resource);
 	if (!path) {
 		return FileResult<FileContentSnapshot>::Failure(
-			path.status, std::move(path.diagnostic));
+			path.Status(), std::move(path).TakeDiagnostic());
 	}
 	if (options.maximumBytes == 0) {
 		return FileResult<FileContentSnapshot>::Failure(
 			EFileResultStatus::Failed, L"versioned file read requires a nonzero maximumBytes");
 	}
 
-	const auto extendedPath = ToExtendedPath(std::move(*path.value));
+	const auto extendedPath = ToExtendedPath(std::move(path).TakeValue());
 	// FILE_FLAG_BACKUP_SEMANTICS is required to obtain a directory handle at all.
 	// Without it a directory URI fails the open with ERROR_ACCESS_DENIED and the
 	// caller would observe PermissionDenied instead of the NotDirectory terminal
@@ -919,30 +938,30 @@ FileResult<FileContentSnapshot> CWin32FileSystemProvider::ReadVersioned(
 	auto before = SnapshotHandle(handle);
 	if (!before) {
 		return FileResult<FileContentSnapshot>::Failure(
-			before.status, std::move(before.diagnostic));
+			before.Status(), std::move(before).TakeDiagnostic());
 	}
-	if ((before.value->attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+	if ((before.Value()->attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
 		return FileResult<FileContentSnapshot>::Failure(
 			EFileResultStatus::NotDirectory, L"versioned file read requires a file URI");
 	}
-	if ((before.value->attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+	if ((before.Value()->attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
 		return FileResult<FileContentSnapshot>::Failure(
 			EFileResultStatus::Unsupported,
 			L"versioned file read does not follow reparse points");
 	}
-	if (before.value->size > options.maximumBytes
-		|| before.value->size > (std::numeric_limits<std::size_t>::max)()) {
+	if (before.Value()->size > options.maximumBytes
+		|| before.Value()->size > (std::numeric_limits<std::size_t>::max)()) {
 		return FileResult<FileContentSnapshot>::Failure(
 			EFileResultStatus::Failed, L"file size exceeds the requested versioned read limit");
 	}
 
 	FileBytes bytes;
-	if (before.value->size > bytes.max_size()) {
+	if (before.Value()->size > bytes.max_size()) {
 		return FileResult<FileContentSnapshot>::Failure(
 			EFileResultStatus::Failed, L"file size exceeds the platform allocation limit");
 	}
 	try {
-		bytes.resize(static_cast<std::size_t>(before.value->size));
+		bytes.resize(static_cast<std::size_t>(before.Value()->size));
 	}
 	catch (const std::bad_alloc&) {
 		return FileResult<FileContentSnapshot>::Failure(
@@ -973,16 +992,16 @@ FileResult<FileContentSnapshot> CWin32FileSystemProvider::ReadVersioned(
 	auto after = SnapshotHandle(handle);
 	if (!after) {
 		return FileResult<FileContentSnapshot>::Failure(
-			after.status, std::move(after.diagnostic));
+			after.Status(), std::move(after).TakeDiagnostic());
 	}
-	if (!(before.value->version == after.value->version)
-		|| before.value->size != after.value->size) {
+	if (!(before.Value()->version == after.Value()->version)
+		|| before.Value()->size != after.Value()->size) {
 		return FileResult<FileContentSnapshot>::Failure(
 			EFileResultStatus::Failed, L"file changed while the versioned read was in progress");
 	}
 	return FileResult<FileContentSnapshot>::Success({
-		.bytes = std::move(bytes),
-		.version = std::move(after.value->version),
+		std::move(bytes),
+		after.Value()->version,
 	});
 }
 
@@ -991,17 +1010,17 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 	const FileBytes& bytes,
 	const FileConditionalReplaceOptions& options)
 {
-	if (options.expectation == EFileConditionalReplaceExpectation::Current
-		&& options.expectedVersion.Empty()) {
+	if (options.Expectation() == EFileConditionalReplaceExpectation::Current
+		&& options.ExpectedVersion().Empty()) {
 		return FileConditionalReplaceResult::Failure(
 			L"expected-current conditional replace requires a nonempty version token");
 	}
 
 	auto path = ToLocalPath(resource);
 	if (!path) {
-		return FileConditionalReplaceResult::Failure(std::move(path.diagnostic));
+		return FileConditionalReplaceResult::Failure(std::move(path).TakeDiagnostic());
 	}
-	const auto extendedPath = ToExtendedPath(std::move(*path.value));
+	const auto extendedPath = ToExtendedPath(std::move(path).TakeValue());
 	const auto separator = extendedPath.find_last_of(L"\\/");
 	if (separator == std::wstring::npos || separator + 1 >= extendedPath.size()) {
 		return FileConditionalReplaceResult::Failure(
@@ -1038,7 +1057,7 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 
 	auto written = WriteAll(temporary.Get(), bytes);
 	if (!written) {
-		return FileConditionalReplaceResult::Failure(std::move(written.diagnostic));
+		return FileConditionalReplaceResult::Failure(std::move(written).TakeDiagnostic());
 	}
 	if (!::FlushFileBuffers(temporary.Get())) {
 		return ReplaceFailure(
@@ -1046,7 +1065,7 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 	}
 	auto staged = SnapshotHandle(temporary.Get());
 	if (!staged) {
-		return FileConditionalReplaceResult::Failure(std::move(staged.diagnostic));
+		return FileConditionalReplaceResult::Failure(std::move(staged).TakeDiagnostic());
 	}
 	// The staged content is durable from here on, so the writable handle has no
 	// remaining purpose and only blocks ReplaceFileW.  Reacquire it for
@@ -1057,44 +1076,44 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 	}
 	auto restaged = SnapshotHandle(temporary.Get());
 	if (!restaged) {
-		return FileConditionalReplaceResult::Failure(std::move(restaged.diagnostic));
+		return FileConditionalReplaceResult::Failure(std::move(restaged).TakeDiagnostic());
 	}
-	if (!(restaged.value->version == staged.value->version)) {
+	if (!(restaged.Value()->version == staged.Value()->version)) {
 		return FileConditionalReplaceResult::Failure(
 			L"the conditional replace staging file changed before publication");
 	}
 
 	std::scoped_lock publishLock(g_conditionalReplaceMutex);
 	auto observed = SnapshotPath(extendedPath);
-	if (options.expectation == EFileConditionalReplaceExpectation::Missing) {
+	if (options.Expectation() == EFileConditionalReplaceExpectation::Missing) {
 		if (observed) {
 			return FileConditionalReplaceResult::Conflict(
 				L"expected-missing conditional replace found an existing resource");
 		}
-		if (observed.status != EFileResultStatus::NotFound) {
-			return observed.status == EFileResultStatus::Unsupported
-				? FileConditionalReplaceResult::Unsupported(std::move(observed.diagnostic))
-				: FileConditionalReplaceResult::Failure(std::move(observed.diagnostic));
+		if (observed.Status() != EFileResultStatus::NotFound) {
+			return observed.Status() == EFileResultStatus::Unsupported
+				? FileConditionalReplaceResult::Unsupported(std::move(observed).TakeDiagnostic())
+				: FileConditionalReplaceResult::Failure(std::move(observed).TakeDiagnostic());
 		}
 	} else {
 		if (!observed) {
-			if (observed.status == EFileResultStatus::NotFound) {
+			if (observed.Status() == EFileResultStatus::NotFound) {
 				return FileConditionalReplaceResult::Conflict(
 					L"expected-current conditional replace found a missing resource");
 			}
-			return observed.status == EFileResultStatus::Unsupported
-				? FileConditionalReplaceResult::Unsupported(std::move(observed.diagnostic))
-				: FileConditionalReplaceResult::Failure(std::move(observed.diagnostic));
+			return observed.Status() == EFileResultStatus::Unsupported
+				? FileConditionalReplaceResult::Unsupported(std::move(observed).TakeDiagnostic())
+				: FileConditionalReplaceResult::Failure(std::move(observed).TakeDiagnostic());
 		}
-		if ((observed.value->attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+		if ((observed.Value()->attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
 			return FileConditionalReplaceResult::Failure(
 				L"conditional atomic replace cannot replace a directory");
 		}
-		if ((observed.value->attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+		if ((observed.Value()->attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
 			return FileConditionalReplaceResult::Unsupported(
 				L"conditional atomic replace does not follow reparse points");
 		}
-		if (!(observed.value->version == options.expectedVersion)) {
+		if (!(observed.Value()->version == options.ExpectedVersion())) {
 			return FileConditionalReplaceResult::Conflict(
 				L"the resource version changed before conditional replace");
 		}
@@ -1104,7 +1123,7 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 	// arbitrary external writer.  ReplaceFileW/MoveFileExW is the atomic
 	// publication point; a non-cooperating writer can still win the narrow gap.
 	const BOOL published =
-		options.expectation == EFileConditionalReplaceExpectation::Missing
+		options.Expectation() == EFileConditionalReplaceExpectation::Missing
 		? ::MoveFileExW(
 			temporaryPath.c_str(), extendedPath.c_str(), MOVEFILE_WRITE_THROUGH)
 		: ::ReplaceFileW(
@@ -1113,7 +1132,7 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 	if (!published) {
 		const DWORD publishError = ::GetLastError();
 		const auto current = SnapshotPath(extendedPath);
-		if (options.expectation == EFileConditionalReplaceExpectation::Missing) {
+		if (options.Expectation() == EFileConditionalReplaceExpectation::Missing) {
 			if (current
 				|| publishError == ERROR_FILE_EXISTS
 				|| publishError == ERROR_ALREADY_EXISTS) {
@@ -1121,11 +1140,11 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 					L"resource appeared before expected-missing publish");
 			}
 		} else {
-			if (!current && current.status == EFileResultStatus::NotFound) {
+			if (!current && current.Status() == EFileResultStatus::NotFound) {
 				return FileConditionalReplaceResult::Conflict(
 					L"resource disappeared before expected-current publish");
 			}
-			if (current && !(current.value->version == options.expectedVersion)) {
+			if (current && !(current.Value()->version == options.ExpectedVersion())) {
 				return FileConditionalReplaceResult::Conflict(
 					L"resource changed before expected-current publish");
 			}
@@ -1141,16 +1160,16 @@ FileConditionalReplaceResult CWin32FileSystemProvider::ConditionalAtomicReplace(
 	if (!committed) {
 		return FileConditionalReplaceResult::Failure(
 			L"conditional publish succeeded but committed-version readback failed: "
-			+ committed.diagnostic);
+			+ committed.Diagnostic());
 	}
 	auto readback = SnapshotPath(extendedPath);
-	if (!readback || !(readback.value->version == committed.value->version)) {
+	if (!readback || !(readback.Value()->version == committed.Value()->version)) {
 		return FileConditionalReplaceResult::Success(
-			std::move(committed.value->version),
+			committed.Value()->version,
 			L"conditional publish succeeded but an external change superseded the path before readback");
 	}
 	return FileConditionalReplaceResult::Success(
-		std::move(committed.value->version));
+		committed.Value()->version);
 }
 
 FileResult<std::unique_ptr<IFileWatch>> CWin32FileSystemProvider::Watch(
@@ -1158,11 +1177,11 @@ FileResult<std::unique_ptr<IFileWatch>> CWin32FileSystemProvider::Watch(
 	const FileWatchOptions& options)
 {
 	auto path = ToLocalPath(resource);
-	if (!path) return FileResult<std::unique_ptr<IFileWatch>>::Failure(path.status, std::move(path.diagnostic));
+	if (!path) return FileResult<std::unique_ptr<IFileWatch>>::Failure(path.Status(), std::move(path).TakeDiagnostic());
 	if (options.recursive) {
 		return FileResult<std::unique_ptr<IFileWatch>>::Failure(EFileResultStatus::Unsupported, L"recursive Win32 watches are not implemented in the first provider slice");
 	}
-	const std::wstring nativePath = std::move(*path.value);
+	const std::wstring nativePath = std::move(path).TakeValue();
 	const auto extendedPath = ToExtendedPath(nativePath);
 	const auto attributes = ::GetFileAttributesW(extendedPath.c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES) return FailureFromLastError<std::unique_ptr<IFileWatch>>(L"GetFileAttributesW");
@@ -1182,7 +1201,7 @@ FileResult<std::unique_ptr<IFileWatch>> CWin32FileSystemProvider::Watch(
 	handleGuard.Release();
 	auto started = watch->Start();
 	if (!started) {
-		return FileResult<std::unique_ptr<IFileWatch>>::Failure(started.status, std::move(started.diagnostic));
+		return FileResult<std::unique_ptr<IFileWatch>>::Failure(started.Status(), std::move(started).TakeDiagnostic());
 	}
 	return FileResult<std::unique_ptr<IFileWatch>>::Success(std::move(watch));
 }
@@ -1190,8 +1209,8 @@ FileResult<std::unique_ptr<IFileWatch>> CWin32FileSystemProvider::Watch(
 FileResult<void> CWin32FileSystemProvider::MakeDirectory(const platform::uri::Uri& directory)
 {
 	auto path = ToLocalPath(directory);
-	if (!path) return FileResult<void>::Failure(path.status, std::move(path.diagnostic));
-	const auto extendedPath = ToExtendedPath(std::move(*path.value));
+	if (!path) return FileResult<void>::Failure(path.Status(), std::move(path).TakeDiagnostic());
+	const auto extendedPath = ToExtendedPath(std::move(path).TakeValue());
 	// 親ディレクトリの暗黙作成はしない。存在しない親は NotFound の終端になる。
 	if (!::CreateDirectoryW(extendedPath.c_str(), nullptr)) {
 		return FailureFromLastError<void>(L"CreateDirectoryW");
@@ -1205,11 +1224,11 @@ FileResult<void> CWin32FileSystemProvider::Rename(
 	const FileRenameOptions& options)
 {
 	auto sourcePath = ToLocalPath(source);
-	if (!sourcePath) return FileResult<void>::Failure(sourcePath.status, std::move(sourcePath.diagnostic));
+	if (!sourcePath) return FileResult<void>::Failure(sourcePath.Status(), std::move(sourcePath).TakeDiagnostic());
 	auto targetPath = ToLocalPath(target);
-	if (!targetPath) return FileResult<void>::Failure(targetPath.status, std::move(targetPath.diagnostic));
-	const auto extendedSource = ToExtendedPath(std::move(*sourcePath.value));
-	const auto extendedTarget = ToExtendedPath(std::move(*targetPath.value));
+	if (!targetPath) return FileResult<void>::Failure(targetPath.Status(), std::move(targetPath).TakeDiagnostic());
+	const auto extendedSource = ToExtendedPath(std::move(sourcePath).TakeValue());
+	const auto extendedTarget = ToExtendedPath(std::move(targetPath).TakeValue());
 	DWORD flags = MOVEFILE_WRITE_THROUGH;
 	if (options.overwrite) flags |= MOVEFILE_REPLACE_EXISTING;
 	if (!::MoveFileExW(extendedSource.c_str(), extendedTarget.c_str(), flags)) {
@@ -1231,8 +1250,8 @@ FileResult<void> CWin32FileSystemProvider::Delete(
 	const FileDeleteOptions& options)
 {
 	auto path = ToLocalPath(resource);
-	if (!path) return FileResult<void>::Failure(path.status, std::move(path.diagnostic));
-	const std::wstring nativePath = std::move(*path.value);
+	if (!path) return FileResult<void>::Failure(path.Status(), std::move(path).TakeDiagnostic());
+	const std::wstring nativePath = std::move(path).TakeValue();
 	const auto extendedPath = ToExtendedPath(nativePath);
 	const DWORD attributes = ::GetFileAttributesW(extendedPath.c_str());
 	if (attributes == INVALID_FILE_ATTRIBUTES) return FailureFromLastError<void>(L"GetFileAttributesW for delete");
@@ -1242,8 +1261,8 @@ FileResult<void> CWin32FileSystemProvider::Delete(
 		(attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 	if (traversableDirectory && !options.recursive) {
 		auto empty = IsDirectoryEmpty(extendedPath);
-		if (!empty) return FileResult<void>::Failure(empty.status, std::move(empty.diagnostic));
-		if (!*empty.value) {
+		if (!empty) return FileResult<void>::Failure(empty.Status(), std::move(empty).TakeDiagnostic());
+		if (!*empty.Value()) {
 			return FileResult<void>::Failure(
 				EFileResultStatus::Failed, L"non-recursive delete requires an empty directory");
 		}

@@ -1,10 +1,60 @@
 #include "pch.h"
-#include "terminal/window/TerminalDragDrop.h"
+#include "util/WindowTimer.h"
+#include "terminal/presentation/TerminalDragDrop.h"
 
 #include <cstdint>
 #include <span>
 
 namespace {
+
+TEST(WindowTimer, FailedArmingDoesNotPublishAnActiveGestureOrLoseAnExistingTimer)
+{
+	class Clock final {
+	public:
+		bool Start(UINT_PTR id, UINT interval) noexcept
+		{
+			++starts;
+			return id == 17 && interval <= 100;
+		}
+		void Stop(UINT_PTR id) noexcept
+		{
+			EXPECT_EQ(17u, id);
+			++stops;
+		}
+		int starts{};
+		int stops{};
+	};
+	constexpr auto start = [](Clock* clock, UINT_PTR id, UINT interval, TIMERPROC) {
+		return clock->Start(id, interval);
+	};
+	constexpr auto stop = [](Clock* clock, UINT_PTR id) { clock->Stop(id); };
+	Clock first, second;
+	{
+		sakura::win32::BasicWindowTimer<Clock*, start, stop> timer;
+		EXPECT_FALSE(timer.Arm(nullptr, 17, 50));
+		EXPECT_FALSE(timer.Arm(&first, 17, 0));
+		EXPECT_EQ(0, first.starts);
+		EXPECT_FALSE(timer.Arm(&first, 17, 101));
+		EXPECT_FALSE(timer.Matches(17));
+		timer.Stop();
+		EXPECT_EQ(0, first.stops);
+		ASSERT_TRUE(timer.Arm(&first, 17, 60));
+		EXPECT_FALSE(timer.Matches(18));
+		EXPECT_FALSE(timer.Arm(&first, 17, 101));
+		EXPECT_TRUE(timer.Matches(17));
+		EXPECT_EQ(60u, timer.Interval());
+		ASSERT_TRUE(timer.Arm(&first, 17, 70));
+		EXPECT_EQ(0, first.stops);
+		ASSERT_TRUE(timer.Arm(&second, 17, 50));
+		EXPECT_EQ(1, first.stops);
+		timer.Stop();
+		timer.Stop();
+		EXPECT_FALSE(timer.Matches(17));
+		EXPECT_EQ(1, second.stops);
+		ASSERT_TRUE(timer.Arm(&second, 17, 50));
+	}
+	EXPECT_EQ(2, second.stops);
+}
 
 void ExpectRect( const RECT& rect, LONG left, LONG top, LONG right, LONG bottom )
 {

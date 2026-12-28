@@ -394,12 +394,6 @@ class CiRustNativeWorkflowContractTests(unittest.TestCase):
         required_names = set(
             re.findall(r"'CpuDispatchTest\.([A-Za-z0-9_]+)'", self.workflow)
         )
-        required_names.update(
-            re.findall(
-                r"--gtest_filter=CpuDispatchTest\.([A-Za-z0-9_]+)",
-                self.workflow,
-            )
-        )
         source_names = set(
             re.findall(
                 r"TEST\(CpuDispatchTest,\s*([A-Za-z0-9_]+)\)",
@@ -418,17 +412,22 @@ class CiRustNativeWorkflowContractTests(unittest.TestCase):
             "RustUtf16ScannersTouchBothGuardPagesAtEveryShortLength",
         ):
             self.assertIn(f"'CpuDispatchTest.{name}'", self.workflow)
-        self.assertEqual(self.workflow.count("'--gtest_list_tests'"), 1)
-        self.assertEqual(
-            self.workflow.count("focused gtest run did not report all"),
-            1,
-        )
-        self.assertEqual(
-            self.workflow.count(
-                "initialization diagnostics did not execute exactly one test"
-            ),
-            1,
-        )
+        self.assertEqual(len(required_names), 9)
+        self.assertEqual(self.workflow.count("Invoke-RequiredGTests.ps1 -TestBinary $test -Names "), 2)
+        self.assertIn("-Names 'CpuDispatchTest.ConcurrentInitializationAndDiagnosticsAreStable'", self.workflow)
+        self.assertIn("-Names $requiredTests", self.workflow)
+        runner = (REPO_ROOT / "tools/Invoke-RequiredGTests.ps1").read_text(encoding="utf-16")
+        for check in (
+            "$LASTEXITCODE -ne 0",
+            "StringComparer]::Ordinal",
+            "!$remaining.Add($name)",
+            "!$remaining.Remove($id)",
+            "$case.status -cne 'run'",
+            "$case.result -cne 'completed'",
+            "$remaining.Count -ne 0",
+        ):
+            self.assertIn(check, runner)
+
 
     def test_mingw_workflow_cannot_inherit_a_rust_backend(self) -> None:
         mingw_job = self.mingw_workflow[

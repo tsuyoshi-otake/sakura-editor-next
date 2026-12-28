@@ -17,7 +17,7 @@
 */
 const WCHAR* CRecentFile::GetItemText( int nIndex ) const
 {
-	return GetItem(nIndex)->m_szPath;
+	return GetItem(nIndex)->Path();
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -26,13 +26,14 @@ const WCHAR* CRecentFile::GetItemText( int nIndex ) const
 
 CRecentFile::CRecentFile()
 {
+	auto& history = GetShareData()->History();
 	Create(
-		GetShareData()->m_sHistory.m_fiMRUArr,
-		int(std::size(GetShareData()->m_sHistory.m_fiMRUArr[0].m_szPath)),
-		&GetShareData()->m_sHistory.m_nMRUArrNum,
-		GetShareData()->m_sHistory.m_bMRUArrFavorite,
+		history.m_fiMRUArr,
+		EditInfo::PathCapacity,
+		&history.m_nMRUArrNum,
+		history.m_bMRUArrFavorite,
 		MAX_MRU,
-		&(GetShareData()->m_Common.m_sGeneral.m_nMRUArrNum_MAX)
+		&(GetShareData()->EditCommonSettings().m_sGeneral.m_nMRUArrNum_MAX)
 	);
 }
 
@@ -44,16 +45,12 @@ bool CRecentFile::DataToReceiveType( const EditInfo** dst, const EditInfo* src )
 
 bool CRecentFile::TextToDataType( EditInfo* dst, LPCWSTR pszText ) const
 {
-	if( int(std::size(dst->m_szPath)) < wcslen(pszText) + 1 ){
-		return false;
-	}
-	wcscpy(dst->m_szPath, pszText);
-	return true;
+	return dst && pszText && dst->TrySetPath(pszText);
 }
 
 int CRecentFile::CompareItem( const EditInfo* p1, const EditInfo* p2 ) const
 {
-	return _wcsicmp(p1->m_szPath, p2->m_szPath);
+	return _wcsicmp(p1->Path(), p2->Path());
 }
 
 void CRecentFile::CopyItem( EditInfo* dst, const EditInfo* src ) const
@@ -79,7 +76,7 @@ int CRecentFile::FindItemByPath(const WCHAR* pszPath) const
 {
 	int n = GetItemCount();
 	for(int i=0;i<n;i++){
-		if(_wcsicmp(GetItem(i)->m_szPath,pszPath)==0)return i;
+		if(_wcsicmp(GetItem(i)->Path(),pszPath)==0)return i;
 	}
 	return -1;
 }

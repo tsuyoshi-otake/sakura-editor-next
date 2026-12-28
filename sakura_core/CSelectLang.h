@@ -39,14 +39,16 @@ public:
 	struct SSelLangInfo {
 		using Me = SSelLangInfo;
 
+	private:
 		std::filesystem::path	m_Path;				//!< メッセージリソースDLLのファイル名
-		ResourceDllHolder		m_Module = nullptr;	//!< 読み込んだリソースのインスタンスハンドル
+		ResourceDllHolder		m_Module;	//!< 読み込んだリソースのインスタンスハンドル
 		WORD					m_LangId = 0;		//!< 言語ID
 		std::wstring			m_LangName;			//!< 言語名
 
-		SSelLangInfo() = default;
+	public:
+		SSelLangInfo();
 
-		explicit SSelLangInfo(const std::filesystem::path& path);
+		explicit SSelLangInfo(const std::filesystem::path& path, WORD expectedLanguage = 0);
 
 		SSelLangInfo(const Me&) = delete;
 		Me& operator = (const Me&) = delete;
@@ -59,28 +61,32 @@ public:
 		LPCWSTR	GetDllName() const noexcept { return m_Path.c_str(); }
 		LPCWSTR	GetLangName() const noexcept { return m_LangName.c_str(); }
 
+		bool Matches(const std::filesystem::path& dllName) const { return m_Path == dllName; }
+		WORD LanguageId() const noexcept { return m_LangId; }
+		HMODULE Module() const noexcept { return m_Module.get(); }
+
 		bool	Load();
 		void	Unload() noexcept;
 	};
 
 private:
-	using LangInfoHolder = std::unique_ptr<SSelLangInfo>;
-
 	using Me = CSelectLang;
+	static inline size_t gm_Selected = 0;
+	static inline std::vector<SSelLangInfo> gm_Langs{};
 
 public:
-	static inline size_t gm_Selected = 0;
-	static inline std::vector<LangInfoHolder> gm_Langs{};
-
+	static void ResetLanguageEnvironment() noexcept;
+	static size_t SelectedIndex() noexcept { return gm_Selected; }
 	static HMODULE	InitializeLanguageEnvironment();
 
 	static HMODULE	getLangRsrcInstance() noexcept;		// メッセージリソースDLLのインスタンスハンドルを返す
 	static LPCWSTR	getDefaultLangString() noexcept;	// メッセージリソースDLL未読み込み時のデフォルト言語（"(Japanese)" or "(English(United States))"）
 	static WORD		getDefaultLangId() noexcept;
 
-	static std::span<LangInfoHolder> GetLangInfo() noexcept { return gm_Langs; }
+	// 参照は次の InitializeLanguageEnvironment / ResetLanguageEnvironment まで有効。
+	static std::span<const SSelLangInfo> GetLangInfo() noexcept { return gm_Langs; }
 
-	static const SSelLangInfo& GetLangInfo(size_t index) noexcept { return *gm_Langs[index].get(); }
+	static const SSelLangInfo& GetLangInfo(size_t index) { return gm_Langs.at(index); }
 
 	/*
 	||  Constructors

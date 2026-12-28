@@ -59,20 +59,25 @@ CDlgJump::CDlgJump()
 }
 
 /* モーダルダイアログの表示 */
-int CDlgJump::DoModal(
-	HINSTANCE	hInstance,
-	HWND		hwndParent,
-	LPARAM		lParam
-)
+int CDlgJump::DoModal(HINSTANCE hInstance, CEditView& source)
 {
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_JUMP, lParam );
+	auto* const document = source.GetDocument();
+	if (m_invocation || &source.Frame().m_cDlgJump != this ||
+		!document || !document->FindAttachedView(&source)) return FALSE;
+
+	m_invocation.emplace(*document, source);
+	struct EndInvocation final {
+		std::optional<Invocation>& active;
+		~EndInvocation() { active.reset(); }
+	} end{ m_invocation };
+	return static_cast<int>(CDialog::DoModal(hInstance, source.GetHwnd(), IDD_JUMP));
 }
 
-BOOL CDlgJump::OnCbnSelChange( [[maybe_unused]] HWND hwndCtl, int wID )
+BOOL CDlgJump::OnCbnSelChange(ControlSource control)
 {
 	int	nIndex;
 	int	nWorkLine;
-	switch( wID ){
+	switch( control.id ){
 	case IDC_COMBO_PLSQLBLOCKS:
 		nIndex = ApiWrap::Combo_GetCurSel( GetItemHwnd( IDC_COMBO_PLSQLBLOCKS ) );
 		nWorkLine = (int)ApiWrap::Combo_GetItemData( GetItemHwnd( IDC_COMBO_PLSQLBLOCKS ), nIndex );
@@ -100,7 +105,7 @@ BOOL CDlgJump::OnBnClicked( int wID )
 			::EnableWindow( GetItemHwnd( IDC_EDIT_PLSQL_E1 ), TRUE );
 			::EnableWindow( GetItemHwnd( IDC_SPIN_PLSQL_E1 ), TRUE );	//Oct. 6, 2000 JEPRO
 			::EnableWindow( GetItemHwnd( IDC_COMBO_PLSQLBLOCKS ), TRUE );
-			m_pShareData->m_bLineNumIsCRLF_ForJump = true;
+			m_pShareData->SetJumpUsesLogicalLines(true);
 			::EnableWindow( GetItemHwnd( IDC_RADIO_LINENUM_LAYOUT ), FALSE );
 			::EnableWindow( GetItemHwnd( IDC_RADIO_LINENUM_CRLF ), FALSE );
 		}else{
@@ -114,7 +119,7 @@ BOOL CDlgJump::OnBnClicked( int wID )
 			::EnableWindow( GetItemHwnd( IDC_RADIO_LINENUM_CRLF ), TRUE );
 		}
 		/* 行番号の表示 false=折り返し単位／true=改行単位 */
-		if( m_pShareData->m_bLineNumIsCRLF_ForJump ){
+		if( m_pShareData->JumpUsesLogicalLines() ){
 			::CheckDlgButton( GetHwnd(), IDC_RADIO_LINENUM_LAYOUT, FALSE );
 			::CheckDlgButton( GetHwnd(), IDC_RADIO_LINENUM_CRLF, TRUE );
 		}else{
@@ -127,14 +132,15 @@ BOOL CDlgJump::OnBnClicked( int wID )
 		//From Here Feb. 20, 2001 JEPRO 次行をコメントアウト (CEditView_Command.cpp の Command_JUMP も関係しているので参照のこと)
 //		::EndDialog( GetHwnd(), GetData() );
 //		次行から追加
+		if (!m_invocation) return FALSE;
 		if( 0 < GetData() ){
 			CloseDialog( 1 );
 		}else{
 			OkMessage( GetHwnd(), LS(STR_DLGJUMP1) );
 		}
 //To Here Feb. 20, 2001
-		{	//@@@ 2002.2.2 YAZAKI 指定行へジャンプを、ダイアログを表示するコマンドと、実際にジャンプするコマンドに分離。
-			GetEditWnd().GetActiveView().GetCommander().HandleCommand(F_JUMP, true, 0, 0, 0, 0);	//	ジャンプコマンド発行
+		if (auto* const view = m_invocation->document.FindAttachedView(m_invocation->source)) {	//@@@ 2002.2.2 YAZAKI 指定行へジャンプを、ダイアログを表示するコマンドと、実際にジャンプするコマンドに分離。
+			view->GetCommander().HandleCommand(F_JUMP, true, 0, 0, 0, 0);	//	ジャンプコマンド発行
 		}
 		return TRUE;
 	case IDCANCEL:
@@ -146,9 +152,6 @@ BOOL CDlgJump::OnBnClicked( int wID )
 	/* 基底クラスメンバ */
 	return CDialog::OnBnClicked( wID );
 }
-
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -162,34 +165,29 @@ static bool isImeUndesirable(int id)
 	}
 }
 
-BOOL CDlgJump::OnEnSetFocus(HWND hwndCtl, int wID)
+BOOL CDlgJump::OnEnSetFocus(ControlSource control)
 {
-	if (isImeUndesirable(wID))
-		ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+	if (isImeUndesirable(control.id))
+		ImeSetOpen(control.sender, FALSE, &m_imeOpenBeforeFocus);
 	return 0;
 }
 
-BOOL CDlgJump::OnEnKillFocus(HWND hwndCtl, int wID)
+BOOL CDlgJump::OnEnKillFocus(ControlSource control)
 {
-	if (isImeUndesirable(wID))
-		ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+	if (isImeUndesirable(control.id))
+		ImeSetOpen(control.sender, m_imeOpenBeforeFocus, nullptr);
 	return 0;
 }
 
 /* ダイアログデータの設定 */
 void CDlgJump::SetData( void )
 {
+	if (!m_invocation) return;
 	const auto hWndDlg = GetHwnd();
 
-	CEditDoc*		pCEditDoc = (CEditDoc*)m_lParam;
-	CFuncInfoArr	cFuncInfoArr;
-	int				i;
-	HWND			hwndCtrl;
-	wchar_t			szText[1024];
+	auto& document = m_invocation->document;
+	CFuncInfoArr cFuncInfoArr;
 	int				nIndexCurSel = 0;	//	Sep. 11, 2004 genta 初期化
-	int				nIndex;
-	int				nWorkLine; //$$ 条件により、レイアウト・ロジックの単位が混在するため、ミスの原因になりやすい
-	int				nPLSQLBlockNum;
 
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_LINENUM,  1, INT_MAX);
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_PLSQL_E1, 1, INT_MAX);
@@ -205,59 +203,30 @@ void CDlgJump::SetData( void )
 	::SetDlgItemInt( GetHwnd(), IDC_EDIT_PLSQL_E1, m_nPLSQL_E1, FALSE );
 
 	/* PL/SQL関数リスト作成 */
-	hwndCtrl = GetItemHwnd( IDC_COMBO_PLSQLBLOCKS );
+	const auto hwndCtrl = GetItemHwnd( IDC_COMBO_PLSQLBLOCKS );
 
 /* タイプ別に設定されたアウトライン解析方法 */
-	if( OUTLINE_PLSQL == pCEditDoc->m_cDocType.GetDocumentAttribute().m_eDefaultOutline ){
-		pCEditDoc->m_cDocOutline.MakeFuncList_PLSQL( &cFuncInfoArr );
+	if( OUTLINE_PLSQL == document.m_cDocType.GetDocumentAttribute().Outline().DefaultParser() ){
+		document.m_cDocOutline.MakeFuncList_PLSQL( &cFuncInfoArr );
 	}
-	nWorkLine = -1;
-	nIndex = 0;
-	nPLSQLBlockNum = 0;
-	for( i = 0; i < cFuncInfoArr.GetNum(); ++i ){
-		if( 31 == cFuncInfoArr.GetAt( i )->m_nInfo ){
-			if( m_pShareData->m_bLineNumIsCRLF_ForJump ){	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-				auto_sprintf( szText, LS(STR_DLGJUMP_PSLQL),
-					int(cFuncInfoArr.GetAt(i)->m_nFuncLineCRLF),
-					cFuncInfoArr.GetAt( i )->m_cmemFuncName.GetStringPtr()
-				);
-			}else{
-				auto_sprintf( szText, LS(STR_DLGJUMP_PSLQL),
-					int(cFuncInfoArr.GetAt(i)->m_nFuncLineLAYOUT),
-					cFuncInfoArr.GetAt( i )->m_cmemFuncName.GetStringPtr()
-				);
-			}
-			nIndex = ApiWrap::Combo_AddString( hwndCtrl, szText );
-			if( m_pShareData->m_bLineNumIsCRLF_ForJump ){	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-				ApiWrap::Combo_SetItemData( hwndCtrl, nIndex, (Int)cFuncInfoArr.GetAt( i )->m_nFuncLineCRLF );
-			}
-			else{
-				ApiWrap::Combo_SetItemData( hwndCtrl, nIndex, (Int)cFuncInfoArr.GetAt( i )->m_nFuncLineLAYOUT );
-			}
-			nPLSQLBlockNum++;
+	// 表示文字列と項目データは同じ行番号の単位で作る。
+	const bool logical = m_pShareData->JumpUsesLogicalLines();
+	int nWorkLine = -1;
+	int nPLSQLBlockNum = 0;
+	for (int i = 0; i < cFuncInfoArr.GetNum(); ++i) {
+		const auto& entry = *cFuncInfoArr.GetAt(i);
+		if (entry.m_nInfo != 31 && entry.m_nInfo != 41) continue;
+		const int line = logical ? int(entry.m_nFuncLineCRLF) : int(entry.m_nFuncLineLAYOUT);
+		WCHAR szText[1024];
+		auto_sprintf(szText, LS(STR_DLGJUMP_PSLQL), line, entry.m_cmemFuncName.GetStringPtr());
+		const auto index = ApiWrap::Combo_AddString(hwndCtrl, szText);
+		if (index < 0) continue;
+		ApiWrap::Combo_SetItemData(hwndCtrl, index, line);
+		if (entry.m_nInfo == 41) {
+			nIndexCurSel = index;
+			nWorkLine = line;
 		}
-		if( 41 == cFuncInfoArr.GetAt( i )->m_nInfo ){
-			if( m_pShareData->m_bLineNumIsCRLF_ForJump ){	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-				auto_sprintf( szText, LS(STR_DLGJUMP_PSLQL),
-					int(cFuncInfoArr.GetAt(i)->m_nFuncLineCRLF),
-					cFuncInfoArr.GetAt( i )->m_cmemFuncName.GetStringPtr()
-				);
-			}else{
-				auto_sprintf( szText, LS(STR_DLGJUMP_PSLQL),
-					int(cFuncInfoArr.GetAt(i)->m_nFuncLineLAYOUT),
-					cFuncInfoArr.GetAt( i )->m_cmemFuncName.GetStringPtr()
-				);
-			}
-			nIndexCurSel = nIndex = ApiWrap::Combo_AddString( hwndCtrl, szText );
-			if( m_pShareData->m_bLineNumIsCRLF_ForJump ){	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-				nWorkLine = (Int)cFuncInfoArr.GetAt( i )->m_nFuncLineCRLF;
-				ApiWrap::Combo_SetItemData( hwndCtrl, nIndex, (Int)cFuncInfoArr.GetAt( i )->m_nFuncLineCRLF );
-			}else{
-				nWorkLine = (Int)cFuncInfoArr.GetAt( i )->m_nFuncLineLAYOUT;
-				ApiWrap::Combo_SetItemData( hwndCtrl, nIndex, (Int)cFuncInfoArr.GetAt( i )->m_nFuncLineLAYOUT );
-			}
-			++nPLSQLBlockNum;
-		}
+		++nPLSQLBlockNum;
 	}
 	ApiWrap::Combo_SetCurSel( hwndCtrl, nIndexCurSel );
 
@@ -278,7 +247,7 @@ void CDlgJump::SetData( void )
 		::EnableWindow( GetItemHwnd( IDC_EDIT_PLSQL_E1 ), TRUE );
 		::EnableWindow( GetItemHwnd( IDC_SPIN_PLSQL_E1 ), TRUE );	//Oct. 6, 2000 JEPRO
 		::EnableWindow( GetItemHwnd( IDC_COMBO_PLSQLBLOCKS ), TRUE );
-		m_pShareData->m_bLineNumIsCRLF_ForJump = true;
+		m_pShareData->SetJumpUsesLogicalLines(true);
 		::EnableWindow( GetItemHwnd( IDC_RADIO_LINENUM_LAYOUT ), FALSE );
 		::EnableWindow( GetItemHwnd( IDC_RADIO_LINENUM_CRLF ), FALSE );
 	}else{
@@ -292,7 +261,7 @@ void CDlgJump::SetData( void )
 		::EnableWindow( GetItemHwnd( IDC_RADIO_LINENUM_CRLF ), TRUE );
 	}
 	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-	if( m_pShareData->m_bLineNumIsCRLF_ForJump ){
+	if( m_pShareData->JumpUsesLogicalLines() ){
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_LINENUM_LAYOUT, FALSE );
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_LINENUM_CRLF, TRUE );
 	}else{
@@ -310,9 +279,9 @@ int CDlgJump::GetData( void )
 
 	/* 行番号の表示 false=折り返し単位／true=改行単位 */
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_LINENUM_LAYOUT ) ){
-		m_pShareData->m_bLineNumIsCRLF_ForJump = false;
+		m_pShareData->SetJumpUsesLogicalLines(false);
 	}else{
-		m_pShareData->m_bLineNumIsCRLF_ForJump = true;
+		m_pShareData->SetJumpUsesLogicalLines(true);
 	}
 
 	/* PL/SQLソースの有効行か */

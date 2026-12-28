@@ -28,8 +28,8 @@ ControlIpcFrame MakeFrame(EControlIpcKind kind = EControlIpcKind::StorageSnapsho
 std::vector<std::uint8_t> Encode(const ControlIpcFrame& frame)
 {
 	auto encoded = EncodeControlIpcFrame(frame);
-	EXPECT_EQ(EControlIpcEncodeOutcome::Encoded, encoded.outcome);
-	return encoded.bytes;
+	EXPECT_EQ(EControlIpcEncodeOutcome::Encoded, encoded.Outcome());
+	return std::move(encoded).TakeBytes();
 }
 
 void SetLe16(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint16_t value)
@@ -41,6 +41,57 @@ void SetLe16(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint16_t
 void SetLe32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value)
 {
 	for (std::size_t index = 0; index < 4; ++index) bytes[offset + index] = static_cast<std::uint8_t>(value >> (index * 8));
+}
+
+TEST(ControlIpcProtocol, ProjectLaunchPreservesV1FramingAndRequiresOneTerminalReply)
+{
+	constexpr auto requestKind = EControlIpcKind::ProjectLaunchRequest;
+	constexpr auto responseKind = EControlIpcKind::ProjectLaunchResponse;
+	constexpr auto requestFlags = EControlIpcFlags::Request;
+	constexpr auto replyFlags = EControlIpcFlags::Response | EControlIpcFlags::Terminal;
+	const auto request = MakeFrame(requestKind, requestFlags, 41, 9, { 21, 0, 2, 0, 0, 0, 1, 2 });
+	const auto response = MakeFrame(responseKind, replyFlags, 41, 9, { 21, 0, 4, 0, 0, 0, 1, 8, 0, 0 });
+	const std::vector<std::uint8_t> take{
+		36, 0, 0, 0, 'S', 'C', 'I', 'P', 1, 0, 0, 0, 22, 0, 1, 0,
+		41, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0,
+		21, 0, 2, 0, 0, 0, 1, 2,
+	};
+	const std::vector<std::uint8_t> denied{
+		38, 0, 0, 0, 'S', 'C', 'I', 'P', 1, 0, 0, 0, 23, 0, 6, 0,
+		41, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0,
+		21, 0, 4, 0, 0, 0, 1, 8, 0, 0,
+	};
+	EXPECT_EQ(take, Encode(request));
+	EXPECT_EQ(denied, Encode(response));
+	CControlIpcFrameDecoder decoder;
+	const std::span<const std::uint8_t> fragment{ take };
+	EXPECT_EQ(EControlIpcDecodeOutcome::NeedMoreData, decoder.Feed(fragment.first(3)).Outcome());
+	std::vector<std::uint8_t> joined(take.begin() + 3, take.end());
+	joined.insert(joined.end(), denied.begin(), denied.end());
+	const auto result = decoder.Feed(joined);
+	ASSERT_EQ(EControlIpcDecodeOutcome::Decoded, result.Outcome());
+	ASSERT_EQ(2U, result.Frames().size());
+	EXPECT_EQ(requestKind, result.Frames()[0].Header().Kind());
+	EXPECT_EQ(responseKind, result.Frames()[1].Header().Kind());
+	EXPECT_EQ(request.Payload(), result.Frames()[0].Payload());
+	EXPECT_EQ(response.Payload(), result.Frames()[1].Payload());
+
+	const auto reject = [&](const ControlIpcFrame& frame, EControlIpcFlags flags) {
+		EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags,
+			EncodeControlIpcFrame(MakeFrame(frame.Header().Kind(), flags, 41, 9, frame.Payload())).Outcome());
+		auto bytes = Encode(frame);
+		SetLe16(bytes, 14, static_cast<std::uint16_t>(flags));
+		CControlIpcFrameDecoder refused;
+		EXPECT_EQ(EControlIpcDecodeOutcome::InvalidFlags, refused.Feed(bytes).Outcome());
+		EXPECT_TRUE(refused.IsFailed());
+		EXPECT_EQ(EControlIpcDecodeOutcome::InvalidFlags, refused.Feed(take).Outcome());
+		refused.Reset();
+		EXPECT_EQ(EControlIpcDecodeOutcome::Decoded, refused.Feed(take).Outcome());
+	};
+	reject(request, replyFlags);
+	reject(request, requestFlags | EControlIpcFlags::Terminal);
+	reject(response, requestFlags);
+	reject(response, EControlIpcFlags::Response);
 }
 
 TEST(ControlIpcProtocol, SenpEnvelopeAddsFixedKindsWithoutChangingVersionOneHeader)
@@ -55,17 +106,16 @@ TEST(ControlIpcProtocol, SenpEnvelopeAddsFixedKindsWithoutChangingVersionOneHead
 	const auto decoded = decoder.Feed(golden);
 	ASSERT_EQ(EControlIpcDecodeOutcome::Decoded, decoded.Outcome());
 	ASSERT_EQ(1U, decoded.Frames().size());
-	EXPECT_EQ(EControlIpcKind::SenpRequest, decoded.Frames().front().header.kind);
-	EXPECT_EQ(request.payload, decoded.Frames().front().payload);
-	auto response = request;
-	response.header.kind = EControlIpcKind::SenpResponse;
-	response.header.flags = EControlIpcFlags::Response | EControlIpcFlags::Terminal;
+	EXPECT_EQ(EControlIpcKind::SenpRequest, decoded.Frames().front().Header().Kind());
+	EXPECT_EQ(request.Payload(), decoded.Frames().front().Payload());
+	auto response = MakeFrame(EControlIpcKind::SenpResponse,
+		EControlIpcFlags::Response | EControlIpcFlags::Terminal, 41, 9, request.Payload());
 	auto responseGolden = golden;
 	responseGolden[12] = 21;
 	responseGolden[14] = 6;
 	EXPECT_EQ(responseGolden, Encode(response));
-	response.header.flags = EControlIpcFlags::Request;
-	EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags, EncodeControlIpcFrame(response).outcome);
+	response = MakeFrame(EControlIpcKind::SenpResponse, EControlIpcFlags::Request, 41, 9, request.Payload());
+	EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags, EncodeControlIpcFrame(response).Outcome());
 	auto wrongDirection = golden;
 	wrongDirection[14] = 6;
 	CControlIpcFrameDecoder rejected;
@@ -92,9 +142,9 @@ TEST(ControlIpcProtocol, EncodesVersionedLittleEndianHeaderAndDecodesFragmentedI
 	const auto decoded = decoder.Feed(std::span(encoded).subspan(14));
 	ASSERT_EQ(EControlIpcDecodeOutcome::Decoded, decoded.Outcome());
 	ASSERT_EQ(1u, decoded.Frames().size());
-	EXPECT_EQ(input.header.requestId, decoded.Frames()[0].header.requestId);
-	EXPECT_EQ(input.header.generation, decoded.Frames()[0].header.generation);
-	EXPECT_EQ(input.payload, decoded.Frames()[0].payload);
+	EXPECT_EQ(input.Header().RequestId(), decoded.Frames()[0].Header().RequestId());
+	EXPECT_EQ(input.Header().Generation(), decoded.Frames()[0].Header().Generation());
+	EXPECT_EQ(input.Payload(), decoded.Frames()[0].Payload());
 }
 
 TEST(ControlIpcProtocol, DecodesCoalescedFramesWithoutLosingBoundary)
@@ -109,9 +159,9 @@ TEST(ControlIpcProtocol, DecodesCoalescedFramesWithoutLosingBoundary)
 	const auto decoded = decoder.Feed(coalesced);
 	ASSERT_EQ(EControlIpcDecodeOutcome::Decoded, decoded.Outcome());
 	ASSERT_EQ(2u, decoded.Frames().size());
-	EXPECT_EQ(EControlIpcKind::Hello, decoded.Frames()[0].header.kind);
-	EXPECT_EQ(EControlIpcKind::CancelAck, decoded.Frames()[1].header.kind);
-	EXPECT_EQ(2u, decoded.Frames()[1].header.requestId);
+	EXPECT_EQ(EControlIpcKind::Hello, decoded.Frames()[0].Header().Kind());
+	EXPECT_EQ(EControlIpcKind::CancelAck, decoded.Frames()[1].Header().Kind());
+	EXPECT_EQ(2u, decoded.Frames()[1].Header().RequestId());
 }
 
 TEST(ControlIpcProtocol, InitialHelloUsesUnknownGenerationButLaterRequestsDoNot)
@@ -121,7 +171,7 @@ TEST(ControlIpcProtocol, InitialHelloUsesUnknownGenerationButLaterRequestsDoNot)
 	const auto decoded = decoder.Feed(hello);
 	ASSERT_EQ(EControlIpcDecodeOutcome::Decoded, decoded.Outcome());
 	ASSERT_EQ(1u, decoded.Frames().size());
-	EXPECT_EQ(0u, decoded.Frames()[0].header.generation);
+	EXPECT_EQ(0u, decoded.Frames()[0].Header().Generation());
 
 	auto later = Encode(MakeFrame());
 	for (std::size_t index = 24; index < 32; ++index) later[index] = 0;
@@ -131,14 +181,14 @@ TEST(ControlIpcProtocol, InitialHelloUsesUnknownGenerationButLaterRequestsDoNot)
 
 TEST(ControlIpcProtocol, SameMajorHigherMinorRemainsForwardCompatible)
 {
-	auto frame = MakeFrame();
-	frame.header.minorVersion = kControlIpcMinorVersion + 7;
+	const ControlIpcFrame frame{ { kControlIpcMajorVersion, kControlIpcMinorVersion + 7,
+		EControlIpcKind::StorageSnapshotRequest, EControlIpcFlags::Request, 41, 7 }, {} };
 	const auto encoded = Encode(frame);
 	CControlIpcFrameDecoder decoder;
 	const auto decoded = decoder.Feed(encoded);
 	ASSERT_EQ(EControlIpcDecodeOutcome::Decoded, decoded.Outcome());
 	ASSERT_EQ(1u, decoded.Frames().size());
-	EXPECT_EQ(kControlIpcMinorVersion + 7, decoded.Frames()[0].header.minorVersion);
+	EXPECT_EQ(kControlIpcMinorVersion + 7, decoded.Frames()[0].Header().MinorVersion());
 }
 
 TEST(ControlIpcProtocol, RejectsZeroAndOversizedLengthBeforeFrameAllocation)
@@ -202,19 +252,19 @@ TEST(ControlIpcProtocol, RejectsHostileHeaderMetadataWithExplicitTerminalOutcome
 TEST(ControlIpcProtocol, EncodeAllowsNonTerminalResponseButRejectsInvalidDirectionAndOversizePayload)
 {
 	EXPECT_EQ(EControlIpcEncodeOutcome::Encoded,
-		EncodeControlIpcFrame(MakeFrame(EControlIpcKind::ProfileRequest, EControlIpcFlags::Request)).outcome);
+		EncodeControlIpcFrame(MakeFrame(EControlIpcKind::ProfileRequest, EControlIpcFlags::Request)).Outcome());
 	EXPECT_EQ(EControlIpcEncodeOutcome::Encoded,
 		EncodeControlIpcFrame(MakeFrame(EControlIpcKind::ProfileResponse,
-			EControlIpcFlags::Response | EControlIpcFlags::Terminal)).outcome);
+			EControlIpcFlags::Response | EControlIpcFlags::Terminal)).Outcome());
 	auto nonTerminalResponse = MakeFrame(EControlIpcKind::StorageSnapshotResponse, EControlIpcFlags::Response);
-	EXPECT_EQ(EControlIpcEncodeOutcome::Encoded, EncodeControlIpcFrame(nonTerminalResponse).outcome);
+	EXPECT_EQ(EControlIpcEncodeOutcome::Encoded, EncodeControlIpcFrame(nonTerminalResponse).Outcome());
 	auto invalidFlags = MakeFrame(EControlIpcKind::StorageSnapshotResponse, EControlIpcFlags::Request);
-	EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags, EncodeControlIpcFrame(invalidFlags).outcome);
+	EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags, EncodeControlIpcFrame(invalidFlags).Outcome());
 	auto nonTerminalError = MakeFrame(EControlIpcKind::Error, EControlIpcFlags::Response);
-	EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags, EncodeControlIpcFrame(nonTerminalError).outcome);
-	auto oversize = MakeFrame();
-	oversize.payload.resize(kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes + 1);
-	EXPECT_EQ(EControlIpcEncodeOutcome::PayloadTooLarge, EncodeControlIpcFrame(oversize).outcome);
+	EXPECT_EQ(EControlIpcEncodeOutcome::InvalidFlags, EncodeControlIpcFrame(nonTerminalError).Outcome());
+	const ControlIpcFrame oversize{ MakeFrame().Header(),
+		std::vector<std::uint8_t>(kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes + 1) };
+	EXPECT_EQ(EControlIpcEncodeOutcome::PayloadTooLarge, EncodeControlIpcFrame(oversize).Outcome());
 }
 
 TEST(ControlIpcProtocol, BoundedTlvAndUtf8ErrorPayloadRoundTrip)
@@ -225,9 +275,9 @@ TEST(ControlIpcProtocol, BoundedTlvAndUtf8ErrorPayloadRoundTrip)
 	const auto encoded = EncodeControlIpcFields(fields);
 	ASSERT_TRUE(encoded);
 	const auto decoded = DecodeControlIpcFields(*encoded);
-	ASSERT_EQ(EControlIpcFieldDecodeOutcome::Decoded, decoded.outcome);
-	const auto profileId = GetUtf8Field(decoded.fields, EControlIpcFieldTag::ProfileId);
-	const auto diagnostic = GetUtf8Field(decoded.fields, EControlIpcFieldTag::Diagnostic);
+	ASSERT_EQ(EControlIpcFieldDecodeOutcome::Decoded, decoded.Outcome());
+	const auto profileId = GetUtf8Field(decoded.Fields(), EControlIpcFieldTag::ProfileId);
+	const auto diagnostic = GetUtf8Field(decoded.Fields(), EControlIpcFieldTag::Diagnostic);
 	ASSERT_TRUE(profileId);
 	ASSERT_TRUE(diagnostic);
 	EXPECT_EQ("default", *profileId);
@@ -238,14 +288,14 @@ TEST(ControlIpcProtocol, BoundedTlvAndUtf8ErrorPayloadRoundTrip)
 	ASSERT_TRUE(errorPayload);
 	const auto restored = DecodeControlIpcError(*errorPayload);
 	ASSERT_TRUE(restored);
-	EXPECT_EQ(original.status, restored->status);
-	EXPECT_EQ(original.diagnostic, restored->diagnostic);
+	EXPECT_EQ(original.Status(), restored->Status());
+	EXPECT_EQ(original.Diagnostic(), restored->Diagnostic());
 }
 
 TEST(ControlIpcProtocol, RejectsMalformedTlvAndInvalidUtf8WithoutAmbiguousFallback)
 {
 	std::vector<std::uint8_t> truncated{ 1, 0, 2, 0, 0, 0, 'x' };
-	EXPECT_EQ(EControlIpcFieldDecodeOutcome::MalformedField, DecodeControlIpcFields(truncated).outcome);
+	EXPECT_EQ(EControlIpcFieldDecodeOutcome::MalformedField, DecodeControlIpcFields(truncated).Outcome());
 
 	ControlIpcFields malformedUtf8{ { static_cast<std::uint16_t>(EControlIpcFieldTag::Diagnostic), { 0xc0, 0xaf } } };
 	EControlIpcFieldDecodeOutcome failure = EControlIpcFieldDecodeOutcome::Decoded;
@@ -263,7 +313,7 @@ TEST(ControlIpcProtocol, RejectsReservedAndDuplicateTlvTags)
 	ControlIpcFields reserved{ { 0, { 'x' } } };
 	EXPECT_FALSE(EncodeControlIpcFields(reserved));
 	std::vector<std::uint8_t> reservedWire{ 0, 0, 0, 0, 0, 0 };
-	EXPECT_EQ(EControlIpcFieldDecodeOutcome::InvalidTag, DecodeControlIpcFields(reservedWire).outcome);
+	EXPECT_EQ(EControlIpcFieldDecodeOutcome::InvalidTag, DecodeControlIpcFields(reservedWire).Outcome());
 
 	const auto tag = static_cast<std::uint16_t>(EControlIpcFieldTag::ProfileId);
 	ControlIpcFields duplicate{ { tag, { 'a' } }, { tag, { 'b' } } };
@@ -291,7 +341,7 @@ TEST(ControlIpcProtocol, RejectsMoreThanMaximumTlvFieldCount)
 		bytes.push_back(0);
 		bytes.insert(bytes.end(), { 0, 0, 0, 0 });
 	}
-	EXPECT_EQ(EControlIpcFieldDecodeOutcome::TooManyFields, DecodeControlIpcFields(bytes).outcome);
+	EXPECT_EQ(EControlIpcFieldDecodeOutcome::TooManyFields, DecodeControlIpcFields(bytes).Outcome());
 }
 
 } // namespace

@@ -24,6 +24,9 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include <algorithm>
+#include <utility>
+#include "cxx/WindowMessage.hpp"
 #include "macro/CSMacroMgr.h"
 #include "macro/CPPAMacroMgr.h"
 #include "macro/CWSHManager.h"
@@ -33,16 +36,16 @@
 #include "view/CEditView.h"
 #include "debug/CRunningTimer.h"
 
-VARTYPE s_MacroArgEx_i[] = {VT_I4};
-MacroFuncInfoEx s_MacroInfoEx_i = {5, 5, s_MacroArgEx_i};
-VARTYPE s_MacroArgEx_ii[] = {VT_I4, VT_I4};
-MacroFuncInfoEx s_MacroInfoEx_ii = {6, 6, s_MacroArgEx_ii};
+constexpr VARTYPE s_MacroArgEx_i[] = {VT_I4};
+constexpr MacroFuncInfoEx s_MacroInfoEx_i = {5, 5, s_MacroArgEx_i};
+constexpr VARTYPE s_MacroArgEx_ii[] = {VT_I4, VT_I4};
+constexpr MacroFuncInfoEx s_MacroInfoEx_ii = {6, 6, s_MacroArgEx_ii};
 #if 0
-VARTYPE s_MacroArgEx_s[] = {VT_BSTR};
-MacroFuncInfoEx s_MacroInfoEx_s = {5, 5, s_MacroArgEx_s};
+constexpr VARTYPE s_MacroArgEx_s[] = {VT_BSTR};
+constexpr MacroFuncInfoEx s_MacroInfoEx_s = {5, 5, s_MacroArgEx_s};
 #endif
 
-MacroFuncInfo CSMacroMgr::m_MacroFuncInfoCommandArr[] = 
+const MacroFuncInfo CSMacroMgr::m_MacroFuncInfoCommandArr[] =
 {
 //	機能番号			関数名			引数				作業用バッファ
 
@@ -417,7 +420,7 @@ MacroFuncInfo CSMacroMgr::m_MacroFuncInfoCommandArr[] =
 	{F_INVALID,	nullptr, {VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}
 };
 
-MacroFuncInfo CSMacroMgr::m_MacroFuncInfoArr[] = 
+const MacroFuncInfo CSMacroMgr::m_MacroFuncInfoArr[] =
 {
 	//ID					関数名							引数										戻り値の型	m_pszData
 	{F_GETFILENAME,			L"GetFilename",			{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_BSTR,	nullptr }, //ファイル名を返す
@@ -490,12 +493,12 @@ MacroFuncInfo CSMacroMgr::m_MacroFuncInfoArr[] =
 	{F_INVALID,	nullptr, {VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_EMPTY,	nullptr}
 };
 
-/* static */ std::span<MacroFuncInfo> CSMacroMgr::GetCommandInfo() noexcept
+/* static */ std::span<const MacroFuncInfo> CSMacroMgr::GetCommandInfo() noexcept
 {
 	return std::span{ m_MacroFuncInfoCommandArr, std::size(m_MacroFuncInfoCommandArr) - 1 };
 }
 
-/* static */ std::span<MacroFuncInfo> CSMacroMgr::GetFuncInfo() noexcept
+/* static */ std::span<const MacroFuncInfo> CSMacroMgr::GetFuncInfo() noexcept
 {
 	return std::span{ m_MacroFuncInfoArr, std::size(m_MacroFuncInfoArr) - 1 };
 }
@@ -513,41 +516,17 @@ CSMacroMgr::CSMacroMgr()
 	CWSHMacroManager::declare();
 	CPythonMacroManager::declare();
 	
-	for (auto& pSavedKeyMacro : m_cSavedKeyMacro) {
-		pSavedKeyMacro = nullptr;
-	}
-
-	//	Jun. 16, 2002 genta
-	m_pKeyMacro = nullptr;
-	m_pTempMacro = nullptr;
-
 	//	Sep. 15, 2005 FILE
 	SetCurrentIdx( INVALID_MACRO_IDX );
 }
 
-CSMacroMgr::~CSMacroMgr()
-{
-	//- 20011229 add by aroka
-	ClearAll();
-	
-	//	Jun. 16, 2002 genta
-	//	ClearAllと同じ処理だったので削除
-}
+CSMacroMgr::~CSMacroMgr() = default;
 
-/*! キーマクロのバッファをクリアする */
-void CSMacroMgr::ClearAll( void )
+void CSMacroMgr::ClearAll()
 {
-	int i;
-	for (i = 0; i < MAX_CUSTMACRO; i++){
-		//	Apr. 29, 2002 genta
-		delete m_cSavedKeyMacro[i];
-		m_cSavedKeyMacro[i] = nullptr;
-	}
-	//	Jun. 16, 2002 genta
-	delete m_pKeyMacro;
-	m_pKeyMacro = nullptr;
-	delete m_pTempMacro;
-	m_pTempMacro = nullptr;
+	UnloadAll();
+	m_pKeyMacro.reset();
+	m_pTempMacro.reset();
 }
 
 /*! @briefキーマクロのバッファにデータ追加
@@ -559,20 +538,20 @@ void CSMacroMgr::ClearAll( void )
 int CSMacroMgr::Append(
 	int				idx,		//!<
 	EFunctionCode	nFuncID,	//!< [in] 機能番号
-	const LPARAM*	lParams,	//!< [in] パラメータ。
-	CEditView*		pcEditView	//!< 
+	const cxx::WindowMessage::Long*	lParams,	//!< [in] パラメータ。
+	const CEditView*	pcEditView	//!<
 )
 {
 	assert( idx == STAND_KEYMACRO );
 	if (idx == STAND_KEYMACRO){
-		CKeyMacroMgr* pKeyMacro = dynamic_cast<CKeyMacroMgr*>( m_pKeyMacro );
+		CKeyMacroMgr* pKeyMacro = dynamic_cast<CKeyMacroMgr*>(m_pKeyMacro.get());
 		if( pKeyMacro == nullptr ){
 			//	1. 実体がまだ無い場合
 			//	2. CKeyMacroMgr以外の物が入っていた場合
 			//	いずれにしても再生成する．
-			delete m_pKeyMacro;
-			m_pKeyMacro = new CKeyMacroMgr;
-			pKeyMacro = dynamic_cast<CKeyMacroMgr*>( m_pKeyMacro );
+			auto created = std::make_unique<CKeyMacroMgr>();
+			pKeyMacro = created.get();
+			m_pKeyMacro = std::move(created);
 		}
 		pKeyMacro->Append( nFuncID, lParams, pcEditView );
 	}
@@ -641,7 +620,6 @@ BOOL CSMacroMgr::Exec( int idx , HINSTANCE hInstance, CEditView* pcEditView, int
 	//	Sep. 15, 2005 FILE
 	//	Jul. 01, 2007 マクロの多重実行時に備えて直前のマクロ番号を退避
 	int prevmacro = SetCurrentIdx( idx );
-	SetCurrentIdx( idx );
 	m_cSavedKeyMacro[idx]->ExecKeyMacro2(pcEditView, flags);
 	SetCurrentIdx( prevmacro );
 
@@ -661,15 +639,15 @@ BOOL CSMacroMgr::Exec( int idx , HINSTANCE hInstance, CEditView* pcEditView, int
 */
 BOOL CSMacroMgr::Load( int idx, HINSTANCE hInstance, const WCHAR* pszPath, const WCHAR* pszType )
 {
-	CMacroManagerBase** ppMacro = Idx2Ptr( idx );
+	auto* ppMacro = Idx2Ptr( idx );
 
 	if( ppMacro == nullptr ){
 		DEBUG_TRACE( L"CSMacroMgr::Load() Out of range: idx=%d Path=%s\n", idx, pszPath);
+		return FALSE;
 	}
 
 	//	バッファクリア
-	delete *ppMacro;
-	*ppMacro = nullptr;
+	ppMacro->reset();
 	
 	const WCHAR *ext;
 	if( pszType == nullptr ){				//ファイル指定
@@ -710,8 +688,7 @@ BOOL CSMacroMgr::Load( int idx, HINSTANCE hInstance, const WCHAR* pszPath, const
 		return TRUE;
 	}
 	else {
-		delete *ppMacro;
-		*ppMacro = nullptr;
+		ppMacro->reset();
 	}
 	//	To Here Jun. 16, 2002 genta
 	return FALSE;
@@ -727,8 +704,7 @@ BOOL CSMacroMgr::Load( int idx, HINSTANCE hInstance, const WCHAR* pszPath, const
 void CSMacroMgr::UnloadAll(void)
 {
 	for ( int idx = 0; idx < MAX_CUSTMACRO; idx++ ){
-		delete m_cSavedKeyMacro[idx];
-		m_cSavedKeyMacro[idx] = nullptr;
+		m_cSavedKeyMacro[idx].reset();
 	}
 }
 
@@ -744,7 +720,7 @@ BOOL CSMacroMgr::Save( int idx, HINSTANCE hInstance, const WCHAR* pszPath )
 {
 	assert( idx == STAND_KEYMACRO );
 	if ( idx == STAND_KEYMACRO ){
-		CKeyMacroMgr* pKeyMacro = dynamic_cast<CKeyMacroMgr*>( m_pKeyMacro );
+		const auto* pKeyMacro = dynamic_cast<const CKeyMacroMgr*>(m_pKeyMacro.get());
 		if( pKeyMacro != nullptr ){
 			return pKeyMacro->SaveKeyMacro(hInstance, pszPath );
 		}
@@ -767,10 +743,9 @@ BOOL CSMacroMgr::Save( int idx, HINSTANCE hInstance, const WCHAR* pszPath )
 */
 void CSMacroMgr::Clear( int idx )
 {
-	CMacroManagerBase **ppMacro = Idx2Ptr( idx );
+	auto* ppMacro = Idx2Ptr( idx );
 	if( ppMacro != nullptr ){
-		delete *ppMacro;
-		*ppMacro = nullptr;
+		ppMacro->reset();
 	}
 }
 
@@ -812,9 +787,7 @@ const MacroFuncInfo* CSMacroMgr::GetFuncInfoByID( int nFuncID )
 	@return 成功したときはpszFuncName．見つからなかったときはNULL．
 	
 	@note
-	それぞれ，文字列格納領域の指す先がNULLの時は文字列を格納しない．
-	ただし，pszFuncNameをNULLにしてしまうと戻り値が常にNULLになって
-	成功判定が行えなくなる．
+	関数名用のバッファが空、または容量不足なら失敗する。日本語名は省略できる。
 	各国語メッセージリソース対応により機能名が日本語でない場合がある	
 
 	@date 2002.06.16 genta 新設のGetFuncInfoById(int)を内部で使うように．
@@ -823,28 +796,20 @@ const MacroFuncInfo* CSMacroMgr::GetFuncInfoByID( int nFuncID )
 WCHAR* CSMacroMgr::GetFuncInfoByID(
 	[[maybe_unused]] HINSTANCE	hInstance,			//!< [in] リソース取得のためのInstance Handle
 	int			nFuncID,			//!< [in] 機能番号
-	WCHAR*		pszFuncName,		//!< [out] 関数名．この先には最長関数名＋1バイトのメモリが必要．
+	std::span<WCHAR> pszFuncName, //!< [out] 関数名
 	WCHAR*		pszFuncNameJapanese	//!< [out] 機能名日本語．NULL許容. この先には256バイトのメモリが必要．
 )
 {
 	const MacroFuncInfo* MacroInfo = GetFuncInfoByID( nFuncID );
 	if( MacroInfo != nullptr ){
-		if( pszFuncName != nullptr ){
-			wcscpy( pszFuncName, MacroInfo->m_pszFuncName );
-			WCHAR *p = pszFuncName;
-			while (*p){
-				if (*p == L'('){
-					*p = L'\0';
-					break;
-				}
-				p++;
-			}
-		}
+		if( pszFuncName.empty() ) return nullptr;
+		const std::wstring_view name = MacroInfo->m_pszFuncName;
+		if( auto_strcpy_s(pszFuncName, name.substr(0, name.find(L'('))) != 0 ) return nullptr;
 		//	Jun. 16, 2002 genta NULLのときは何もしない．
 		if( pszFuncNameJapanese != nullptr ){
-			wcsncpy( pszFuncNameJapanese, LS( nFuncID ), 255 );
+			auto_strcpy_s(pszFuncNameJapanese, 256, LS(nFuncID));
 		}
-		return pszFuncName;
+		return pszFuncName.data();
 	}
 	return nullptr;
 }
@@ -880,27 +845,17 @@ EFunctionCode CSMacroMgr::GetFuncInfoByName(
 		normalizedFuncName = pszFuncName;
 	}
 
-	// コマンド関数を検索
-	for (const auto& funcInfo : GetFuncInfo()) {
-		if( 0 == wcscmp( normalizedFuncName, funcInfo.m_pszFuncName )){
-			const auto nFuncID = EFunctionCode(funcInfo.m_nFuncID);
-			if( pszFuncNameJapanese != nullptr ){
-				wcsncpy( pszFuncNameJapanese, LS( nFuncID ), 255 );
-				pszFuncNameJapanese[255] = L'\0';
-			}
-			return nFuncID;
+	// 同名の関数がある場合は従来どおり戻り値を持つ関数を先に検索する。
+	for (const auto table : { GetFuncInfo(), GetCommandInfo() }) {
+		const auto found = std::ranges::find_if(table, [normalizedFuncName](const MacroFuncInfo& entry) {
+			return wcscmp(normalizedFuncName, entry.m_pszFuncName) == 0;
+		});
+		if (found == table.end()) continue;
+		const auto id = static_cast<EFunctionCode>(found->m_nFuncID);
+		if (pszFuncNameJapanese) {
+			auto_strcpy_s(pszFuncNameJapanese, 256, LS(id));
 		}
-	}
-	// 非コマンド関数を検索
-	for (const auto& funcInfo : GetCommandInfo()) {
-		if( 0 == wcscmp( normalizedFuncName, funcInfo.m_pszFuncName )){
-			const auto nFuncID = EFunctionCode(funcInfo.m_nFuncID);
-			if( pszFuncNameJapanese != nullptr ){
-				wcsncpy( pszFuncNameJapanese, LS( nFuncID ), 255 );
-				pszFuncNameJapanese[255] = L'\0';
-			}
-			return nFuncID;
-		}
+		return id;
 	}
 	return F_INVALID;
 }
@@ -1246,7 +1201,7 @@ BOOL CSMacroMgr::CanFuncIsKeyMacro( int nFuncID )
 	@param idx [in] マクロ番号(0-), STAND_KEYMACROは標準キーマクロバッファ、TEMP_KEYMACROは一時マクロバッファを表す．
 	@return オブジェクト位置へのポインタ．マクロ番号が不当な場合はNULL．
 */
-CMacroManagerBase** CSMacroMgr::Idx2Ptr(int idx)
+std::unique_ptr<CMacroManagerBase>* CSMacroMgr::Idx2Ptr(int idx)
 {
 	//	Jun. 16, 2002 genta
 	//	キーマクロ以外のマクロを読み込めるように
@@ -1273,7 +1228,7 @@ CMacroManagerBase** CSMacroMgr::Idx2Ptr(int idx)
 */
 bool CSMacroMgr::IsSaveOk(void)
 {
-	return dynamic_cast<CKeyMacroMgr*>( m_pKeyMacro ) == nullptr ? false : true;
+	return dynamic_cast<CKeyMacroMgr*>(m_pKeyMacro.get()) == nullptr ? false : true;
 }
 
 /*!
@@ -1282,11 +1237,7 @@ bool CSMacroMgr::IsSaveOk(void)
 	@param newMacro [in] 新しいマクロバッファのポインタ．
 	@return 前の一時マクロバッファのポインタ．
 */
-CMacroManagerBase* CSMacroMgr::SetTempMacro( CMacroManagerBase *newMacro )
+std::unique_ptr<CMacroManagerBase> CSMacroMgr::SetTempMacro(std::unique_ptr<CMacroManagerBase> next) noexcept
 {
-	CMacroManagerBase *oldMacro = m_pTempMacro;
-
-	m_pTempMacro = newMacro;
-
-	return oldMacro;
+	return std::exchange(m_pTempMacro, std::move(next));
 }

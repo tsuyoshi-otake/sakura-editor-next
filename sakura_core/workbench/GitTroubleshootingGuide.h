@@ -9,6 +9,7 @@
 
 #include <Windows.h>
 #include <ShellAPI.h>
+#include <optional>
 #include <string>
 
 namespace workbench {
@@ -25,7 +26,9 @@ namespace workbench {
 	}
 }
 
-inline void OpenGitTroubleshootingGuide(HWND parent, const std::wstring& title)
+//! A shell activation can dispatch messages. The view owns its lifetime and
+//! presents the localized fallback only after the activation has returned.
+[[nodiscard]] inline std::optional<std::wstring> OpenGitTroubleshootingGuide()
 {
 	const auto* url = GitTroubleshootingGuideUrl();
 	SHELLEXECUTEINFOW info{};
@@ -34,14 +37,14 @@ inline void OpenGitTroubleshootingGuide(HWND parent, const std::wstring& title)
 	info.lpVerb = L"open";
 	info.lpFile = url;
 	info.nShow = SW_SHOWNORMAL;
-	if (::ShellExecuteExW(&info)) return;
+	if (::ShellExecuteExW(&info)) return std::nullopt;
 
 	const auto localized = CSelectLang::LoadStringW(STR_WORKBENCH_VIEW_HELP_OPEN_FAILED);
 	std::wstring error = localized.empty()
 		? L"Could not open the guide. Open this URL in a browser:"
 		: std::wstring(localized);
 	error.append(L"\n").append(url);
-	::MessageBoxW(parent, error.c_str(), title.c_str(), MB_OK | MB_ICONWARNING);
+	return error;
 }
 
 } // namespace workbench

@@ -6,11 +6,18 @@
  */
 
 #include "StdAfx.h"
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/problems/MarkerService.h"
 
 #include <algorithm>
 #include <limits>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -86,13 +93,32 @@ bool IsValidResource(const platform::uri::Uri& resource)
 	return !stableResource.empty() && stableResource.size() <= kMaximumResourceUriCharacters;
 }
 
-bool IsMarkerOrderBefore(const ProblemMarker& left, const ProblemMarker& right)
-{
-	return std::tie(left.range.startLine, left.range.startColumn, left.range.endLine, left.range.endColumn, left.severity,
-		left.source, left.code, left.message)
-		< std::tie(right.range.startLine, right.range.startColumn, right.range.endLine, right.range.endColumn, right.severity,
-			right.source, right.code, right.message);
-}
+//! Internally a resource does not repeat the collection identity or own a
+//! second copy of its comparison key. Filtering copies only matching markers.
+class StoredResource final {
+public:
+	explicit StoredResource(const ReplaceMarkersRequest& request)
+		: m_resource(request.resource), m_markers(request.markers)
+	{
+		std::sort(m_markers.begin(), m_markers.end(),
+			[](const ProblemMarker& first, const ProblemMarker& second) { return first.Before(second); });
+	}
+
+	[[nodiscard]] std::optional<ProblemResourceSnapshot> Select(const MarkerCollectionIdentity& collection,
+		const std::optional<EMarkerSeverity>& maximum) const
+	{
+		if (!maximum) return ProblemResourceSnapshot{ m_resource, collection, m_markers };
+		std::vector<ProblemMarker> selected;
+		std::ranges::copy_if(m_markers, std::back_inserter(selected),
+			[&](const auto& marker) { return marker.Severity() <= *maximum; });
+		if (selected.empty()) return std::nullopt;
+		return ProblemResourceSnapshot{ m_resource, collection, std::move(selected) };
+	}
+
+private:
+	platform::uri::Uri m_resource;
+	std::vector<ProblemMarker> m_markers;
+};
 
 } // namespace
 
@@ -102,11 +128,45 @@ std::wstring MarkerService::ResourceKey(const platform::uri::Uri& resource)
 		: platform::uri::UriIdentityService::MakeComparisonKey(resource);
 }
 
+// Committed data and the observer registry form one revision boundary.
+// Delivery has its own mutex so a callback never runs with either lock held.
+class MarkerService::Model final {
+	friend class MarkerService;
+public:
+	explicit Model(MarkerServiceLimits bounded) : limits(std::move(bounded)) {}
+private:
+	std::mutex mutex;
+	std::uint64_t revision{};
+	bool stopped{};
+	const MarkerServiceLimits limits;
+	//! This registry includes disposed IDs. It is intentionally never evicted before Stop().
+	std::map<std::string, std::uint64_t, std::less<>> ownerGenerations;
+	//! A disposed generation remains a fence; it must never be resurrected by a late extension callback.
+	std::map<std::string, std::uint64_t, std::less<>> disposedOwnerGenerations;
+	using Resources = std::map<std::wstring, StoredResource, std::less<>>;
+	std::map<MarkerCollectionIdentity, Resources> collections;
+	std::shared_ptr<ListenerRegistry> listeners = std::make_shared<ListenerRegistry>();
+	MarkerSubscriptionId nextSubscriptionId{ 1 };
+	std::uint64_t droppedNotificationCount{};
+};
+
+class MarkerService::Delivery final {
+	friend class MarkerService;
+	std::mutex mutex;
+	std::condition_variable drained;
+	std::deque<MarkerChange> queue;
+	bool dispatching{};
+	std::thread::id thread;
+};
+
 MarkerService::MarkerService(MarkerServiceLimits limits)
-	: m_limits(std::move(limits))
+	: m_model(std::make_unique<Model>([&] {
+		// A zero host-provided limit must not disable the owner fence.
+		if (!limits.maximumOwners) limits.maximumOwners = 1;
+		return limits;
+	}()))
+	, m_delivery(std::make_unique<Delivery>())
 {
-	// A zero host-provided limit must not accidentally make owner fencing unbounded or unusable.
-	if (m_limits.maximumOwners == 0U) m_limits.maximumOwners = 1U;
 }
 
 MarkerService::~MarkerService()
@@ -116,12 +176,12 @@ MarkerService::~MarkerService()
 
 bool MarkerOwner::IsValid() const noexcept
 {
-	return generation != 0 && MarkerService::IsValidStableId(id);
+	return m_generation != 0 && MarkerService::IsValidStableId(m_id);
 }
 
 bool MarkerCollectionIdentity::IsValid() const noexcept
 {
-	return owner.IsValid() && MarkerService::IsValidStableId(id);
+	return m_owner.IsValid() && MarkerService::IsValidStableId(m_id);
 }
 
 bool MarkerRange::IsValid() const noexcept
@@ -136,11 +196,6 @@ bool MarkerOperationResult::Succeeded() const noexcept
 		|| status == EMarkerOperationStatus::Stopped;
 }
 
-bool MarkerService::CollectionKey::operator<(const CollectionKey& right) const noexcept
-{
-	return std::tie(ownerId, generation, collectionId) < std::tie(right.ownerId, right.generation, right.collectionId);
-}
-
 bool MarkerService::IsValidStableId(const std::string_view value) noexcept
 {
 	return IsValidUtf8Text(value, false, 160U);
@@ -148,39 +203,47 @@ bool MarkerService::IsValidStableId(const std::string_view value) noexcept
 
 MarkerOperationResult MarkerService::ResultLocked(const EMarkerOperationStatus status) const noexcept
 {
-	return { status, m_revision };
+	return { status, m_model->revision };
 }
 
 bool MarkerService::IsExpectedRevisionCurrentLocked(const std::optional<std::uint64_t>& expectedRevision) const noexcept
 {
-	return !expectedRevision || *expectedRevision == m_revision;
+	return !expectedRevision || *expectedRevision == m_model->revision;
 }
 
 bool MarkerService::CanAdvanceRevisionLocked() const noexcept
 {
-	return m_revision != std::numeric_limits<std::uint64_t>::max();
+	return m_model->revision != std::numeric_limits<std::uint64_t>::max();
 }
 
 bool MarkerService::IsStopped() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_stopped;
+	std::lock_guard lock(m_model->mutex);
+	return m_model->stopped;
 }
 
 void MarkerService::AdvanceRevisionLocked() noexcept
 {
-	++m_revision;
+	++m_model->revision;
 }
 
 void MarkerService::RemoveOwnerDataLocked(const MarkerOwner& owner) noexcept
 {
-	for (auto collection = m_collections.begin(); collection != m_collections.end();) {
-		if (collection->second.identity.owner == owner) {
-			collection = m_collections.erase(collection);
+	for (auto collection = m_model->collections.begin(); collection != m_model->collections.end();) {
+		if (collection->first.Owner() == owner) {
+			collection = m_model->collections.erase(collection);
 		} else {
 			++collection;
 		}
 	}
+}
+
+bool MarkerService::EraseResourceLocked(const MarkerCollectionIdentity& key, const std::wstring& resourceKey)
+{
+	const auto collection = m_model->collections.find(key);
+	if (collection == m_model->collections.end() || collection->second.erase(resourceKey) == 0U) return false;
+	if (collection->second.empty()) m_model->collections.erase(collection);
+	return true;
 }
 
 void MarkerService::SaturatingIncrement(std::uint64_t& value) noexcept
@@ -188,41 +251,44 @@ void MarkerService::SaturatingIncrement(std::uint64_t& value) noexcept
 	if (value != std::numeric_limits<std::uint64_t>::max()) ++value;
 }
 
-bool MarkerService::EnqueueNotificationLocked(MarkerChange change) noexcept
+bool MarkerService::EnqueueNotificationLocked(EMarkerChangeKind kind, const MarkerOwner& owner,
+	const MarkerCollectionIdentity* collection, const platform::uri::Uri* resource) noexcept
 {
-	try {
-		std::lock_guard notificationLock(m_notificationMutex);
-		if (m_notificationQueue.size() >= kMaximumPendingNotifications) {
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		std::lock_guard notificationLock(m_delivery->mutex);
+		if (m_delivery->queue.size() >= kMaximumPendingNotifications) {
 			// Notifications are advisory. The bounded model mutation remains
 			// observable through Snapshot even when a reentrant listener floods
 			// the delivery queue.
-			SaturatingIncrement(m_droppedNotificationCount);
+			SaturatingIncrement(m_model->droppedNotificationCount);
 			return false;
 		}
-		m_notificationQueue.push_back(std::move(change));
-		if (m_dispatchingNotifications) return false;
-		m_dispatchingNotifications = true;
+		// Copy the advisory payload inside the same failure boundary as queue growth.
+		m_delivery->queue.emplace_back(m_model->revision, kind, owner,
+			collection ? std::optional(*collection) : std::nullopt, resource ? std::optional(*resource) : std::nullopt);
+		if (m_delivery->dispatching) return false;
+		m_delivery->dispatching = true;
 		return true;
-	} catch (...) {
+	}, [this]() noexcept {
 		// Notification allocation is advisory; the already-committed model result remains observable by Snapshot().
-		SaturatingIncrement(m_droppedNotificationCount);
+		SaturatingIncrement(m_model->droppedNotificationCount);
 		return false;
-	}
+	});
 }
 
 bool MarkerService::IsNotificationDispatchThreadLocked() const noexcept
 {
-	return m_dispatchingNotifications && m_notificationDispatchThreadId == std::this_thread::get_id();
+	return m_delivery->dispatching && m_delivery->thread == std::this_thread::get_id();
 }
 
 bool MarkerService::WaitForNotificationDrain() noexcept
 {
-	std::unique_lock lock(m_notificationMutex);
+	std::unique_lock lock(m_delivery->mutex);
 	if (IsNotificationDispatchThreadLocked()) return true;
 	try {
-		m_notificationDrained.wait(lock, [this] { return !m_dispatchingNotifications; });
-	} catch (...) {
-		return m_dispatchingNotifications;
+		m_delivery->drained.wait(lock, [this] { return !m_delivery->dispatching; });
+	} catch (const std::system_error&) {
+		return m_delivery->dispatching;
 	}
 	return false;
 }
@@ -230,41 +296,43 @@ bool MarkerService::WaitForNotificationDrain() noexcept
 void MarkerService::DrainNotifications() noexcept
 {
 	{
-		std::lock_guard notificationLock(m_notificationMutex);
-		if (!m_dispatchingNotifications) return;
-		if (m_notificationDispatchThreadId != std::thread::id{}) return;
-		m_notificationDispatchThreadId = std::this_thread::get_id();
+		std::lock_guard notificationLock(m_delivery->mutex);
+		if (!m_delivery->dispatching) return;
+		if (m_delivery->thread != std::thread::id{}) return;
+		m_delivery->thread = std::this_thread::get_id();
 	}
 	for (;;) {
-		MarkerChange change;
+		std::optional<MarkerChange> change;
 		{
-			std::lock_guard notificationLock(m_notificationMutex);
-			if (m_notificationQueue.empty()) {
-				m_dispatchingNotifications = false;
-				m_notificationDispatchThreadId = {};
-				m_notificationDrained.notify_all();
+			std::lock_guard notificationLock(m_delivery->mutex);
+			if (m_delivery->queue.empty()) {
+				m_delivery->dispatching = false;
+				m_delivery->thread = {};
+				m_delivery->drained.notify_all();
 				return;
 			}
-			change = std::move(m_notificationQueue.front());
-			m_notificationQueue.pop_front();
+			change.emplace(std::move(m_delivery->queue.front()));
+			m_delivery->queue.pop_front();
 		}
 
 		std::vector<MarkerChangeListener> listeners;
-		try {
-			std::lock_guard lock(m_mutex);
-			if (m_stopped) continue;
-			listeners.reserve(m_listeners.size());
-			for (const auto& listener : m_listeners) listeners.push_back(listener.second);
-		} catch (...) {
-			// A listener-copy allocation failure cannot unwind through a mutating caller.
-			continue;
-		}
-		for (const auto& listener : listeners) {
-			try {
-				listener(change);
-			} catch (...) {
-				// Observers are advisory and cannot affect committed marker state.
+		// Copy each listener once per batch, as before. A listener's copy
+		// constructor can call the model or disconnect another registration.
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			std::vector<std::shared_ptr<const MarkerChangeListener>> batch;
+			{
+				std::lock_guard lock(m_model->mutex);
+				if (m_model->stopped) return;
+				batch = m_model->listeners->Snapshot();
 			}
+			listeners.reserve(batch.size());
+			for (const auto& entry : batch) listeners.push_back(*entry);
+		})) continue;
+		for (const auto& listener : listeners) {
+			// Observers are advisory and cannot affect committed marker state.
+			(void)platform::foundation::CallbackBoundary::Try([&] {
+				listener(*change);
+			});
 		}
 	}
 }
@@ -272,32 +340,32 @@ void MarkerService::DrainNotifications() noexcept
 MarkerOperationResult MarkerService::Replace(const ReplaceMarkersRequest& request)
 {
 	if (IsStopped()) return { EMarkerOperationStatus::Stopped, Revision() };
-	if (!request.collection.owner.IsValid()) return { EMarkerOperationStatus::InvalidOwner, Revision() };
+	if (!request.collection.Owner().IsValid()) return { EMarkerOperationStatus::InvalidOwner, Revision() };
 	if (!request.collection.IsValid()) return { EMarkerOperationStatus::InvalidCollection, Revision() };
 	if (!IsValidResource(request.resource)) return { EMarkerOperationStatus::InvalidResource, Revision() };
 	if (request.markers.size() > kMaximumMarkersPerResource) return { EMarkerOperationStatus::MaximumMarkersExceeded, Revision() };
 
 	std::size_t payloadBytes{};
 	for (const auto& marker : request.markers) {
-		if (marker.message.size() > kMaximumMarkerMessageBytes
-			|| (marker.code && marker.code->size() > kMaximumMarkerMetadataBytes)
-			|| (marker.source && marker.source->size() > kMaximumMarkerMetadataBytes)) {
+		if (marker.Message().size() > kMaximumMarkerMessageBytes
+			|| (marker.Code() && marker.Code()->size() > kMaximumMarkerMetadataBytes)
+			|| (marker.Source() && marker.Source()->size() > kMaximumMarkerMetadataBytes)) {
 			return { EMarkerOperationStatus::MaximumPayloadExceeded, Revision() };
 		}
-		if (!marker.range.IsValid() || !IsValidSeverity(marker.severity)
-			|| !IsValidUtf8Text(marker.message, true, kMaximumMarkerMessageBytes, true)
-			|| (marker.code && !IsValidUtf8Text(*marker.code, true, kMaximumMarkerMetadataBytes))
-			|| (marker.source && !IsValidUtf8Text(*marker.source, true, kMaximumMarkerMetadataBytes))
-			|| marker.relatedInformation.size() > kMaximumRelatedInformation
-			|| std::ranges::any_of(marker.relatedInformation, [](const ProblemRelatedInformation& related) {
-				return !related.range.IsValid() || !IsValidResource(related.resource)
-					|| !IsValidUtf8Text(related.message, true, kMaximumMarkerMessageBytes, true);
+		if (!marker.Range().IsValid() || !IsValidSeverity(marker.Severity())
+			|| !IsValidUtf8Text(marker.Message(), true, kMaximumMarkerMessageBytes, true)
+			|| (marker.Code() && !IsValidUtf8Text(*marker.Code(), true, kMaximumMarkerMetadataBytes))
+			|| (marker.Source() && !IsValidUtf8Text(*marker.Source(), true, kMaximumMarkerMetadataBytes))
+			|| marker.RelatedInformation().size() > kMaximumRelatedInformation
+			|| std::ranges::any_of(marker.RelatedInformation(), [](const ProblemRelatedInformation& related) {
+				return !related.Range().IsValid() || !IsValidResource(related.Resource())
+					|| !IsValidUtf8Text(related.Message(), true, kMaximumMarkerMessageBytes, true);
 			})) {
 			return { EMarkerOperationStatus::InvalidMarker, Revision() };
 		}
-		payloadBytes += marker.message.size() + (marker.code ? marker.code->size() : 0U) + (marker.source ? marker.source->size() : 0U);
-		for (const auto& related : marker.relatedInformation) {
-			payloadBytes += related.message.size();
+		payloadBytes += marker.Message().size() + (marker.Code() ? marker.Code()->size() : 0U) + (marker.Source() ? marker.Source()->size() : 0U);
+		for (const auto& related : marker.RelatedInformation()) {
+			payloadBytes += related.Message().size();
 			if (payloadBytes > kMaximumPayloadBytes) return { EMarkerOperationStatus::MaximumPayloadExceeded, Revision() };
 		}
 		if (payloadBytes > kMaximumPayloadBytes) return { EMarkerOperationStatus::MaximumPayloadExceeded, Revision() };
@@ -306,68 +374,61 @@ MarkerOperationResult MarkerService::Replace(const ReplaceMarkersRequest& reques
 	bool dispatch{};
 	MarkerOperationResult result;
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
-		const auto knownOwner = m_ownerGenerations.find(request.collection.owner.id);
-		if (knownOwner != m_ownerGenerations.end() && (request.collection.owner.generation < knownOwner->second
-			|| (request.collection.owner.generation == knownOwner->second
-				&& m_disposedOwnerGenerations.find(request.collection.owner.id) != m_disposedOwnerGenerations.end()))) {
+		std::lock_guard lock(m_model->mutex);
+		if (m_model->stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
+		const auto knownOwner = m_model->ownerGenerations.find(request.collection.Owner().Id());
+		if (knownOwner != m_model->ownerGenerations.end() && (request.collection.Owner().Generation() < knownOwner->second
+			|| (request.collection.Owner().Generation() == knownOwner->second
+				&& m_model->disposedOwnerGenerations.find(request.collection.Owner().Id()) != m_model->disposedOwnerGenerations.end()))) {
 			return ResultLocked(EMarkerOperationStatus::StaleGeneration);
 		}
 		if (!IsExpectedRevisionCurrentLocked(request.expectedRevision)) return ResultLocked(EMarkerOperationStatus::StaleRevision);
 		if (!CanAdvanceRevisionLocked()) return ResultLocked(EMarkerOperationStatus::RevisionExhausted);
-		const bool adoptsNewGeneration = knownOwner != m_ownerGenerations.end()
-			&& request.collection.owner.generation > knownOwner->second;
-		const auto oldOwner = knownOwner != m_ownerGenerations.end()
-			? MarkerOwner { request.collection.owner.id, knownOwner->second }
+		const bool adoptsNewGeneration = knownOwner != m_model->ownerGenerations.end()
+			&& request.collection.Owner().Generation() > knownOwner->second;
+		const auto oldOwner = knownOwner != m_model->ownerGenerations.end()
+			? MarkerOwner { request.collection.Owner().Id(), knownOwner->second }
 			: MarkerOwner {};
-		const auto oldOwnerCollectionCount = adoptsNewGeneration
-			? static_cast<std::size_t>(std::count_if(m_collections.begin(), m_collections.end(), [&oldOwner](const auto& entry) {
-				return entry.second.identity.owner == oldOwner;
-			}))
-			: 0U;
-		const CollectionKey collectionKey { request.collection.owner.id, request.collection.owner.generation, request.collection.id };
 		const auto resourceKey = ResourceKey(request.resource);
 		if (request.markers.empty()) {
-			const auto collection = m_collections.find(collectionKey);
-			const bool deletedResource = collection != m_collections.end() && collection->second.resources.find(resourceKey) != collection->second.resources.end();
-			if (!deletedResource && !adoptsNewGeneration) {
+			if (!EraseResourceLocked(request.collection, resourceKey) && !adoptsNewGeneration) {
 				return ResultLocked(EMarkerOperationStatus::NotApplicable);
 			}
 			if (adoptsNewGeneration) RemoveOwnerDataLocked(oldOwner);
-			if (deletedResource) {
-				auto activeCollection = m_collections.find(collectionKey);
-				activeCollection->second.resources.erase(resourceKey);
-				if (activeCollection->second.resources.empty()) m_collections.erase(activeCollection);
-			}
-			m_ownerGenerations[request.collection.owner.id] = request.collection.owner.generation;
-			m_disposedOwnerGenerations.erase(request.collection.owner.id);
+			m_model->ownerGenerations[request.collection.Owner().Id()] = request.collection.Owner().Generation();
+			m_model->disposedOwnerGenerations.erase(request.collection.Owner().Id());
 			AdvanceRevisionLocked();
 			result = ResultLocked(EMarkerOperationStatus::Deleted);
-			dispatch = EnqueueNotificationLocked({ m_revision, EMarkerChangeKind::Deleted, request.collection.owner, request.collection, request.resource });
+			dispatch = EnqueueNotificationLocked(EMarkerChangeKind::Deleted, request.collection.Owner(),
+			&request.collection, &request.resource);
 		} else {
-			if (knownOwner == m_ownerGenerations.end() && m_ownerGenerations.size() >= m_limits.maximumOwners) {
+			if (knownOwner == m_model->ownerGenerations.end() && m_model->ownerGenerations.size() >= m_model->limits.maximumOwners) {
 				return ResultLocked(EMarkerOperationStatus::MaximumOwnersExceeded);
 			}
-			auto collection = m_collections.find(collectionKey);
-			if (collection == m_collections.end()) {
-				const auto effectiveCollectionCount = m_collections.size() - oldOwnerCollectionCount;
+			StoredResource replacement(request);
+			auto collection = m_model->collections.find(request.collection);
+			if (collection == m_model->collections.end()) {
+				const auto oldOwnerCollectionCount = adoptsNewGeneration
+					? static_cast<std::size_t>(std::count_if(m_model->collections.begin(), m_model->collections.end(), [&oldOwner](const auto& entry) {
+						return entry.first.Owner() == oldOwner;
+					}))
+					: 0U;
+				const auto effectiveCollectionCount = m_model->collections.size() - oldOwnerCollectionCount;
 				if (effectiveCollectionCount >= kMaximumCollections) return ResultLocked(EMarkerOperationStatus::MaximumCollectionsExceeded);
 				if (adoptsNewGeneration) RemoveOwnerDataLocked(oldOwner);
-				collection = m_collections.emplace(collectionKey, CollectionState { request.collection, {} }).first;
+				collection = m_model->collections.try_emplace(request.collection).first;
 			}
-			if (collection->second.resources.find(resourceKey) == collection->second.resources.end()
-				&& collection->second.resources.size() >= kMaximumResourcesPerCollection) {
+			if (collection->second.find(resourceKey) == collection->second.end()
+				&& collection->second.size() >= kMaximumResourcesPerCollection) {
 				return ResultLocked(EMarkerOperationStatus::MaximumResourcesExceeded);
 			}
-			m_ownerGenerations[request.collection.owner.id] = request.collection.owner.generation;
-			m_disposedOwnerGenerations.erase(request.collection.owner.id);
-			auto markers = request.markers;
-			std::sort(markers.begin(), markers.end(), IsMarkerOrderBefore);
-			collection->second.resources.insert_or_assign(resourceKey, StoredResource { request.resource, std::move(markers) });
+			m_model->ownerGenerations[request.collection.Owner().Id()] = request.collection.Owner().Generation();
+			m_model->disposedOwnerGenerations.erase(request.collection.Owner().Id());
+			collection->second.insert_or_assign(resourceKey, std::move(replacement));
 			AdvanceRevisionLocked();
 			result = ResultLocked(EMarkerOperationStatus::Replaced);
-			dispatch = EnqueueNotificationLocked({ m_revision, EMarkerChangeKind::Replaced, request.collection.owner, request.collection, request.resource });
+			dispatch = EnqueueNotificationLocked(EMarkerChangeKind::Replaced, request.collection.Owner(),
+				&request.collection, &request.resource);
 		}
 	}
 	if (dispatch) DrainNotifications();
@@ -377,31 +438,29 @@ MarkerOperationResult MarkerService::Replace(const ReplaceMarkersRequest& reques
 MarkerOperationResult MarkerService::Delete(const DeleteMarkersRequest& request)
 {
 	if (IsStopped()) return { EMarkerOperationStatus::Stopped, Revision() };
-	if (!request.collection.owner.IsValid()) return { EMarkerOperationStatus::InvalidOwner, Revision() };
+	if (!request.collection.Owner().IsValid()) return { EMarkerOperationStatus::InvalidOwner, Revision() };
 	if (!request.collection.IsValid()) return { EMarkerOperationStatus::InvalidCollection, Revision() };
 	if (!IsValidResource(request.resource)) return { EMarkerOperationStatus::InvalidResource, Revision() };
 	bool dispatch{};
 	MarkerOperationResult result;
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
-		const auto owner = m_ownerGenerations.find(request.collection.owner.id);
-		if (owner == m_ownerGenerations.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
-		if (owner->second != request.collection.owner.generation) return ResultLocked(EMarkerOperationStatus::StaleGeneration);
-		if (m_disposedOwnerGenerations.find(request.collection.owner.id) != m_disposedOwnerGenerations.end()) {
+		std::lock_guard lock(m_model->mutex);
+		if (m_model->stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
+		const auto owner = m_model->ownerGenerations.find(request.collection.Owner().Id());
+		if (owner == m_model->ownerGenerations.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
+		if (owner->second != request.collection.Owner().Generation()) return ResultLocked(EMarkerOperationStatus::StaleGeneration);
+		if (m_model->disposedOwnerGenerations.find(request.collection.Owner().Id()) != m_model->disposedOwnerGenerations.end()) {
 			return ResultLocked(EMarkerOperationStatus::NotApplicable);
 		}
 		if (!IsExpectedRevisionCurrentLocked(request.expectedRevision)) return ResultLocked(EMarkerOperationStatus::StaleRevision);
 		if (!CanAdvanceRevisionLocked()) return ResultLocked(EMarkerOperationStatus::RevisionExhausted);
-		const CollectionKey collectionKey { request.collection.owner.id, request.collection.owner.generation, request.collection.id };
-		const auto collection = m_collections.find(collectionKey);
-		if (collection == m_collections.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
-		const auto resourceKey = ResourceKey(request.resource);
-		if (collection->second.resources.erase(resourceKey) == 0U) return ResultLocked(EMarkerOperationStatus::NotApplicable);
-		if (collection->second.resources.empty()) m_collections.erase(collection);
+		if (!EraseResourceLocked(request.collection, ResourceKey(request.resource))) {
+			return ResultLocked(EMarkerOperationStatus::NotApplicable);
+		}
 		AdvanceRevisionLocked();
 		result = ResultLocked(EMarkerOperationStatus::Deleted);
-		dispatch = EnqueueNotificationLocked({ m_revision, EMarkerChangeKind::Deleted, request.collection.owner, request.collection, request.resource });
+		dispatch = EnqueueNotificationLocked(EMarkerChangeKind::Deleted, request.collection.Owner(),
+			&request.collection, &request.resource);
 	}
 	if (dispatch) DrainNotifications();
 	return result;
@@ -410,31 +469,30 @@ MarkerOperationResult MarkerService::Delete(const DeleteMarkersRequest& request)
 MarkerOperationResult MarkerService::ClearCollection(const ClearCollectionRequest& request)
 {
 	if (IsStopped()) return { EMarkerOperationStatus::Stopped, Revision() };
-	if (!request.collection.owner.IsValid()) return { EMarkerOperationStatus::InvalidOwner, Revision() };
+	if (!request.collection.Owner().IsValid()) return { EMarkerOperationStatus::InvalidOwner, Revision() };
 	if (!request.collection.IsValid()) return { EMarkerOperationStatus::InvalidCollection, Revision() };
 	bool dispatch{};
 	MarkerOperationResult result;
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
-		const auto owner = m_ownerGenerations.find(request.collection.owner.id);
-		if (owner == m_ownerGenerations.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
-		if (owner->second != request.collection.owner.generation) return ResultLocked(EMarkerOperationStatus::StaleGeneration);
-		if (m_disposedOwnerGenerations.find(request.collection.owner.id) != m_disposedOwnerGenerations.end()) {
+		std::lock_guard lock(m_model->mutex);
+		if (m_model->stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
+		const auto owner = m_model->ownerGenerations.find(request.collection.Owner().Id());
+		if (owner == m_model->ownerGenerations.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
+		if (owner->second != request.collection.Owner().Generation()) return ResultLocked(EMarkerOperationStatus::StaleGeneration);
+		if (m_model->disposedOwnerGenerations.find(request.collection.Owner().Id()) != m_model->disposedOwnerGenerations.end()) {
 			return ResultLocked(EMarkerOperationStatus::NotApplicable);
 		}
 		if (!IsExpectedRevisionCurrentLocked(request.expectedRevision)) return ResultLocked(EMarkerOperationStatus::StaleRevision);
 		if (!CanAdvanceRevisionLocked()) return ResultLocked(EMarkerOperationStatus::RevisionExhausted);
-		const CollectionKey collectionKey { request.collection.owner.id, request.collection.owner.generation, request.collection.id };
-		const auto collection = m_collections.find(collectionKey);
-		if (collection == m_collections.end() || collection->second.resources.empty()) {
+		const auto collection = m_model->collections.find(request.collection);
+		if (collection == m_model->collections.end() || collection->second.empty()) {
 			return ResultLocked(EMarkerOperationStatus::NotApplicable);
 		}
-		m_collections.erase(collection);
+		m_model->collections.erase(collection);
 		AdvanceRevisionLocked();
 		result = ResultLocked(EMarkerOperationStatus::CollectionCleared);
-		dispatch = EnqueueNotificationLocked(
-			{ m_revision, EMarkerChangeKind::CollectionCleared, request.collection.owner, request.collection, std::nullopt });
+		dispatch = EnqueueNotificationLocked(EMarkerChangeKind::CollectionCleared, request.collection.Owner(),
+			&request.collection, nullptr);
 	}
 	if (dispatch) DrainNotifications();
 	return result;
@@ -447,21 +505,21 @@ MarkerOperationResult MarkerService::DisposeOwner(const DisposeMarkerOwnerReques
 	bool dispatch{};
 	MarkerOperationResult result;
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
-		const auto knownOwner = m_ownerGenerations.find(request.owner.id);
-		if (knownOwner == m_ownerGenerations.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
-		if (knownOwner->second != request.owner.generation) return ResultLocked(EMarkerOperationStatus::StaleGeneration);
-		if (m_disposedOwnerGenerations.find(request.owner.id) != m_disposedOwnerGenerations.end()) {
+		std::lock_guard lock(m_model->mutex);
+		if (m_model->stopped) return ResultLocked(EMarkerOperationStatus::Stopped);
+		const auto knownOwner = m_model->ownerGenerations.find(request.owner.Id());
+		if (knownOwner == m_model->ownerGenerations.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
+		if (knownOwner->second != request.owner.Generation()) return ResultLocked(EMarkerOperationStatus::StaleGeneration);
+		if (m_model->disposedOwnerGenerations.find(request.owner.Id()) != m_model->disposedOwnerGenerations.end()) {
 			return ResultLocked(EMarkerOperationStatus::NotApplicable);
 		}
 		if (!IsExpectedRevisionCurrentLocked(request.expectedRevision)) return ResultLocked(EMarkerOperationStatus::StaleRevision);
 		if (!CanAdvanceRevisionLocked()) return ResultLocked(EMarkerOperationStatus::RevisionExhausted);
 		RemoveOwnerDataLocked(request.owner);
-		m_disposedOwnerGenerations[request.owner.id] = request.owner.generation;
+		m_model->disposedOwnerGenerations[request.owner.Id()] = request.owner.Generation();
 		AdvanceRevisionLocked();
 		result = ResultLocked(EMarkerOperationStatus::OwnerDisposed);
-		dispatch = EnqueueNotificationLocked({ m_revision, EMarkerChangeKind::OwnerDisposed, request.owner, std::nullopt, std::nullopt });
+		dispatch = EnqueueNotificationLocked(EMarkerChangeKind::OwnerDisposed, request.owner, nullptr, nullptr);
 	}
 	if (dispatch) DrainNotifications();
 	return result;
@@ -469,81 +527,92 @@ MarkerOperationResult MarkerService::DisposeOwner(const DisposeMarkerOwnerReques
 
 MarkerOperationResult MarkerService::Stop() noexcept
 {
+	std::shared_ptr<ListenerRegistry> retired;
 	MarkerOperationResult result;
 	{
-		std::scoped_lock lock(m_mutex, m_notificationMutex);
-		if (m_stopped) {
+		std::scoped_lock lock(m_model->mutex, m_delivery->mutex);
+		if (m_model->stopped) {
 			// Repeated Stop shares the terminal result after waiting for the first
 			// caller's dispatch cleanup, matching the other workbench authorities.
 			result = ResultLocked(EMarkerOperationStatus::Stopped);
 		} else {
 			if (CanAdvanceRevisionLocked()) AdvanceRevisionLocked();
-			m_stopped = true;
-			m_ownerGenerations.clear();
-			m_disposedOwnerGenerations.clear();
-			m_collections.clear();
-			m_listeners.clear();
-			m_notificationQueue.clear();
+			m_model->stopped = true;
+			m_model->ownerGenerations.clear();
+			m_model->disposedOwnerGenerations.clear();
+			m_model->collections.clear();
+			retired = std::move(m_model->listeners);
+			m_delivery->queue.clear();
 			result = ResultLocked(EMarkerOperationStatus::Stopped);
 		}
 	}
+	// Captured objects may re-enter the service when destroyed.
+	retired.reset();
 	result.callbackDrainDeferred = WaitForNotificationDrain();
 	return result;
 }
 
 std::uint64_t MarkerService::Revision() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_revision;
+	std::lock_guard lock(m_model->mutex);
+	return m_model->revision;
 }
 
 ProblemsSnapshot MarkerService::Snapshot(const ProblemsSnapshotQuery& query) const
 {
 	const auto requestedKey = query.resource ? std::optional(ResourceKey(*query.resource)) : std::nullopt;
-	std::scoped_lock lock(m_mutex, m_notificationMutex);
-	ProblemsSnapshot snapshot { .revision = m_revision, .stopped = m_stopped, .droppedNotificationCount = m_droppedNotificationCount };
-	if (m_stopped || (query.owner && !query.owner->IsValid()) || (query.collection && !query.collection->IsValid())) return snapshot;
-	for (const auto& collection : m_collections) {
-		const auto& identity = collection.second.identity;
-		if (query.owner && identity.owner != *query.owner) continue;
-		if (query.collection && identity != *query.collection) continue;
-		for (const auto& resource : collection.second.resources) {
-			if (requestedKey && resource.first != *requestedKey) continue;
-			ProblemResourceSnapshot entry { resource.second.resource, identity, {} };
-			for (const auto& marker : resource.second.markers) {
-				if (query.maximumSeverity && static_cast<std::uint8_t>(marker.severity) > static_cast<std::uint8_t>(*query.maximumSeverity)) continue;
-				entry.markers.push_back(marker);
+	// Copy the already normalized keys with the same revision as the entries.
+	// Sorting after releasing both locks avoids serializing all readers and
+	// writers around repeated URI conversion in the comparator.
+	std::vector<std::pair<std::wstring, ProblemResourceSnapshot>> selected;
+	std::uint64_t revision;
+	std::uint64_t dropped;
+	{
+		std::scoped_lock lock(m_model->mutex, m_delivery->mutex);
+		revision = m_model->revision;
+		dropped = m_model->droppedNotificationCount;
+		if (m_model->stopped || (query.owner && !query.owner->IsValid()) || (query.collection && !query.collection->IsValid())) {
+			return { revision, m_model->stopped, dropped, {} };
+		}
+		for (const auto& [identity, resources] : m_model->collections) {
+			if (query.owner && identity.Owner() != *query.owner) continue;
+			if (query.collection && identity != *query.collection) continue;
+			const auto append = [&](const auto& item) {
+				if (auto entry = item.second.Select(identity, query.maximumSeverity)) {
+					selected.emplace_back(item.first, std::move(*entry));
+				}
+			};
+			if (requestedKey) {
+				const auto item = resources.find(*requestedKey);
+				if (item != resources.end()) append(*item);
+			} else {
+				for (const auto& item : resources) append(item);
 			}
-			if (!entry.markers.empty()) snapshot.resources.push_back(std::move(entry));
 		}
 	}
-	std::sort(snapshot.resources.begin(), snapshot.resources.end(), [](const auto& left, const auto& right) {
-		const auto leftKey = ResourceKey(left.resource);
-		const auto rightKey = ResourceKey(right.resource);
-		return std::tie(leftKey, left.collection.owner.id, left.collection.owner.generation, left.collection.id)
-			< std::tie(rightKey, right.collection.owner.id, right.collection.owner.generation, right.collection.id);
+	std::sort(selected.begin(), selected.end(), [](const auto& left, const auto& right) {
+		return left.first == right.first ? left.second.Collection() < right.second.Collection() : left.first < right.first;
 	});
-	return snapshot;
+	std::vector<ProblemResourceSnapshot> resources;
+	resources.reserve(selected.size());
+	for (auto& item : selected) resources.push_back(std::move(item.second));
+	return { revision, false, dropped, std::move(resources) };
 }
 
-MarkerSubscriptionResult MarkerService::Subscribe(MarkerChangeListener listener)
+MarkerSubscriptionResult MarkerService::Observe(MarkerChangeListener listener)
 {
-	if (!listener) return { EMarkerSubscriptionStatus::InvalidListener, std::nullopt };
-	std::lock_guard lock(m_mutex);
-	if (m_stopped) return { EMarkerSubscriptionStatus::Stopped, std::nullopt };
-	if (m_listeners.size() >= kMaximumSubscriptions) return { EMarkerSubscriptionStatus::SubscriptionLimitExceeded, std::nullopt };
-	if (m_nextSubscriptionId == std::numeric_limits<MarkerSubscriptionId>::max()) {
-		return { EMarkerSubscriptionStatus::RevisionExhausted, std::nullopt };
+	using Status = EMarkerSubscriptionStatus;
+	if (!listener) return MarkerSubscriptionResult(Status::InvalidListener);
+	auto target = std::make_shared<const MarkerChangeListener>(std::move(listener));
+	std::lock_guard lock(m_model->mutex);
+	if (m_model->stopped) return MarkerSubscriptionResult(Status::Stopped);
+	if (m_model->listeners->Size() >= kMaximumSubscriptions) return MarkerSubscriptionResult(Status::SubscriptionLimitExceeded);
+	if (m_model->nextSubscriptionId == std::numeric_limits<MarkerSubscriptionId>::max()) {
+		return MarkerSubscriptionResult(Status::RevisionExhausted);
 	}
-	const auto id = m_nextSubscriptionId++;
-	m_listeners.emplace(id, std::move(listener));
-	return { EMarkerSubscriptionStatus::Subscribed, id };
-}
-
-void MarkerService::Unsubscribe(const MarkerSubscriptionId subscriptionId) noexcept
-{
-	std::lock_guard lock(m_mutex);
-	m_listeners.erase(subscriptionId);
+	auto connection = ListenerRegistry::AttachPrepared(m_model->listeners, m_model->nextSubscriptionId, target, kMaximumSubscriptions);
+	if (connection) ++m_model->nextSubscriptionId;
+	return MarkerSubscriptionResult(std::move(connection));
 }
 
 } // namespace workbench::problems

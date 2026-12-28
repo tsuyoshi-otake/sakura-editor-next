@@ -22,17 +22,18 @@
 */
 
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "CEditView.h"
 #include "_main/CAppMode.h"
 #include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
+#include "sakura/shareddata/SharedDataCapabilities.h"
+#include "cxx/WindowMessage.hpp"
 #include "env/CFormatManager.h"
 #include "dlg/CDlgCancel.h"
 #include "charset/CCodeFactory.h"
 #include "charset/CUtf8.h"
 #include "charset/CShiftJis.h"
 #include "util/window.h"
-#include "util/tchar_template.h"
 #include "platform/process/InheritedHandleList.h"
 #include "apiwrap/StdControl.h"
 #include "mem/CNativeA.h"
@@ -52,7 +53,7 @@ public:
 		m_pCShareData = CShareData::getInstance();
 		m_pCommander  = &(view->GetCommander());
 	}
-	~COutputAdapterDefault(){};
+	~COutputAdapterDefault() override = default;
 
 	bool OutputW(const WCHAR* pBuf, int size = -1) override;
 	bool OutputA(const ACHAR* pBuf, int size = -1) override;
@@ -73,7 +74,7 @@ public:
 	COutputAdapterUTF8(CEditView* view, BOOL bToEditWindow) : COutputAdapterDefault(view, bToEditWindow)
 		,pcCodeBase(CCodeFactory::CreateCodeBase(CODE_UTF8,0))
 	{}
-	~COutputAdapterUTF8(){};
+	~COutputAdapterUTF8() override = default;
 
 	bool OutputA(const ACHAR* pBuf, int size = -1) override;
 
@@ -239,16 +240,15 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 		}
 	}
 
-	PROCESS_INFORMATION	pi{};
+	platform::process::ChildProcessLaunch child;
+	const wchar_t* directory = bCurDir ? pszCurDir : nullptr;
 
 	bool bRet = false;
 
 	//コマンドライン実行
 	WCHAR	cmdline[1024];
 	wcscpy_s( cmdline, pszCmd );
-	if( CreateProcess( nullptr, cmdline, nullptr, nullptr, cInheritHandles.InheritHandles(),
-				CREATE_NEW_CONSOLE | cInheritHandles.AdditionalCreationFlags(), nullptr,
-				bCurDir ? pszCurDir : nullptr, cInheritHandles.LaunchStartupInfo(), &pi ) == FALSE ) {
+	if( child.Start(nullptr, cmdline, cInheritHandles, CREATE_NEW_CONSOLE, directory) != ERROR_SUCCESS ) {
 		//実行に失敗した場合、コマンドラインベースのアプリケーションと判断して
 		// command(9x) か cmd(NT) を呼び出す
 
@@ -266,17 +266,14 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 			( bGetStdout ? L"/C " : L"/K " ),
 			pszCmd
 		);
-		if( CreateProcess( nullptr, cmdline, nullptr, nullptr, cInheritHandles.InheritHandles(),
-					CREATE_NEW_CONSOLE | cInheritHandles.AdditionalCreationFlags(), nullptr,
-					bCurDir ? pszCurDir : nullptr, cInheritHandles.LaunchStartupInfo(), &pi ) == FALSE ) {
+		if( child.Start(nullptr, cmdline, cInheritHandles, CREATE_NEW_CONSOLE, directory) != ERROR_SUCCESS ) {
 			MessageBox( nullptr, cmdline, LS(STR_EDITVIEW_EXECCMD_ERR), MB_OK | MB_ICONEXCLAMATION );
 
 			return false;
 		}
 	}
 
-	HandleHolder hProcessHolder{ pi.hProcess };
-	HandleHolder hThreadHolder{ pi.hThread };
+	const auto& pi = child.Info();
 
 	// ファイル全体に対するフィルタ動作
 	//	現在編集中のファイルからのデータ書きだしおよびデータ取り込みが
@@ -340,7 +337,6 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 		}
 		
 		//charで読む
-		typedef char PIPE_CHAR;
 		const int WORK_NULL_TERMS = sizeof(wchar_t); // 出力用\0の分
 		const int MAX_BUFIDX = 10; // bufidxの分
 		const DWORD MAX_WORK_READ = 1024*5; // 5KiB ReadFileで読み込む限界値
@@ -349,7 +345,11 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 		// 相手のプログラムがVC9のstdoutではデフォルトで4096。VC6,VC8やWinXPのtypeコマンドでは1024
 		// テキストモードだと new_cntが改行に\rがつく分だけ向こう側の設定値より多く一度に送られてくる
 		// 4KBだと 4096 -> 100 -> 4096 -> 100 のように読み取ることになるので5KBにした
-		PIPE_CHAR work[MAX_WORK_READ + MAX_BUFIDX + WORK_NULL_TERMS];
+		// Own aligned UTF-16 objects. ReadFile and the byte-oriented decoders
+		// access their object representation, including any partial last unit.
+		constexpr auto capacity = MAX_WORK_READ + MAX_BUFIDX + WORK_NULL_TERMS;
+		wchar_t workw[(capacity + sizeof(wchar_t) - 1) / sizeof(wchar_t)];
+		auto* const work = reinterpret_cast<char*>(workw);
 		//実行結果の取り込み
 		do {
 			//プロセスが終了していないか確認
@@ -401,11 +401,9 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 					}
 					// Unicode で データを受け取る start 2008/6/8 Uchi
 					if( outputEncoding == CODE_UNICODE ){
-						wchar_t*	workw;
 						int			read_cntw;
 						bool		bCarry;
 						char		byteCarry = 0;
-						workw = (wchar_t*)work;
 						read_cntw = (int)read_cnt/sizeof(wchar_t);
 						if( read_cnt % (int)sizeof(wchar_t) ){
 							byteCarry = work[read_cnt-1];
@@ -448,7 +446,7 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 							if( CShiftJis::GetSizeOfChar(work, read_cnt, j) == 2 ) {
 								j++;
 							} else {
-								if( work[j] == _T2(PIPE_CHAR,'\r') && work[j+1] == _T2(PIPE_CHAR,'\n') ) {
+								if( work[j] == '\r' && work[j+1] == '\n' ) {
 									j++;
 								}
 							}
@@ -458,7 +456,7 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 						if( (DWORD)j == read_cnt - 1 ){
 							if( _IS_SJIS_1(work[j]) ) {
 								j = read_cnt + 1; // ぴったり出力できないことを主張
-							}else if( work[j] == _T2(PIPE_CHAR,'\r') ) {
+							}else if( work[j] == '\r' ) {
 								// CRLFの一部ではない改行が末尾にある
 								// 次の読み込みで、CRLFの一部になる可能性がある
 								j = read_cnt + 1;
@@ -495,7 +493,7 @@ bool CEditView::ExecCmd( const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDi
 							checklen = CheckUtf8Char2(work + j , read_cnt - j, &echarset, true, 0);
 							if( echarset == CHARSET_BINARY2 ){
 								break;
-							}else if( int(read_cnt - 1) == j && work[j] == _T2(PIPE_CHAR,'\r') ){
+							}else if( int(read_cnt - 1) == j && work[j] == '\r' ){
 								// CRLFの一部ではない改行が末尾にある
 								// 次の読み込みで、CRLFの一部になる可能性がある
 								break;
@@ -567,7 +565,6 @@ user_cancel:
 					work[bufidx] = 0x00; // 上位バイトを0にしてごまかす
 					bufidx += 1;
 				}
-				wchar_t* workw = (wchar_t*)work;
 				int bufidxw = bufidx / (int)sizeof(wchar_t);
 				workw[bufidxw] = L'\0';
 				oa.OutputW( workw, bufidxw );
@@ -600,7 +597,8 @@ user_cancel:
 			}
 			// 2004.09.20 naoh 終了コードが1以上の時はアウトプットをアクティブにする
 			if(!bToEditWindow && result > 0 && oa.IsActiveDebugWindow() ){
-				ActivateFrameWindow( GetDllShareData().m_sHandles.m_hwndDebug );
+				const auto endpoints = legacy::shareddata::RequireSharedDataCapabilities().WindowEndpoints().Snapshot();
+				ActivateFrameWindow(reinterpret_cast<cxx::WindowMessage::Handle>(endpoints.DebugWindow()));
 			}
 		}
 		if (bToEditWindow) {
@@ -640,7 +638,7 @@ finish:
 void COutputAdapterDefault::OutputBuf(const WCHAR* pBuf, int size)
 {
 	if( m_bWindow ){
-		m_pCommander->Command_INSTEXT( false, pBuf, CLogicInt(size), true);
+		m_pCommander->Command_INSTEXT(false, { pBuf, CLogicInt(size) });
 	}else{
 		m_pCShareData->TraceOutString( pBuf , size );
 	}
@@ -665,7 +663,7 @@ bool COutputAdapterDefault::OutputA(const ACHAR* pBuf, int size)
 	}else{
 		input.SetString(pBuf,size);
 	}
-	auto pcCodeBase = std::unique_ptr<CCodeBase>(CCodeFactory::CreateCodeBase(ECodeType::CODE_SJIS, 0));
+	auto pcCodeBase = CCodeFactory::CreateCodeBase(ECodeType::CODE_SJIS, 0);
 	pcCodeBase->CodeToUnicode(*input._GetMemory(), &buf);
 	OutputBuf( buf.GetStringPtr(), (int)buf.GetStringLength() );
 	return true;

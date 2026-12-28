@@ -5,9 +5,11 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 
 #include <vector>
 #include <memory>
+#include <optional>
 #include <utility>
 #include "agent/CSearchAgent.h"
 #include "doc/logic/CDocLineMgr.h"
@@ -22,7 +24,7 @@
 #include "CEditApp.h"
 #include "agent/CGrepAgent.h"
 #include "apiwrap/CommonControl.h"
-#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 
 //#define MEASURE_SEARCH_TIME
 #ifdef MEASURE_SEARCH_TIME
@@ -38,35 +40,27 @@ inline int CSearchStringPattern::GetMapIndex( wchar_t c )
 	return ((c & 0xff00) ? 0x100 : 0 ) | (c & 0xff);
 }
 
-CSearchStringPattern::CSearchStringPattern()
-{
-}
-
-CSearchStringPattern::~CSearchStringPattern()
-{
-	Reset();
-}
+CSearchStringPattern::CSearchStringPattern() = default;
+CSearchStringPattern::~CSearchStringPattern() = default;
 
 void CSearchStringPattern::Reset(){
 	m_pszKey = nullptr;
 	m_pszCaseKeyRef = nullptr;
-	m_psSearchOption = nullptr;
+	m_searchOption.Reset();
+	m_nPatternLen = 0;
 	m_pRegexp = nullptr;
 
-	delete [] m_pszPatternCase;
-	m_pszPatternCase = nullptr;
+	m_pszPatternCase.reset();
 #ifdef SEARCH_STRING_KMP
-	delete [] m_pnNextPossArr;
-	m_pnNextPossArr = nullptr;
+	m_pnNextPossArr.reset();
 #endif
 #ifdef SEARCH_STRING_SUNDAY_QUICK
-	delete [] m_pnUseCharSkipArr;
-	m_pnUseCharSkipArr = nullptr;
+	m_pnUseCharSkipArr.reset();
 #endif
 }
 
 bool CSearchStringPattern::SetPattern(
-	HWND hwnd,
+	cxx::WindowMessage::Handle hwnd,
 	const wchar_t* pszPattern,
 	size_t cchPattern,
 	const wchar_t* pszPattern2,
@@ -76,12 +70,14 @@ bool CSearchStringPattern::SetPattern(
 )
 {
 	auto nPatternLen = int(cchPattern);
+	// Recompiling with this pattern's GetSearchOption() is valid.
+	const auto options = sSearchOption;
 	Reset();
 	m_pszCaseKeyRef = m_pszKey = pszPattern;
 	m_nPatternLen = nPatternLen;
-	m_psSearchOption = &sSearchOption;
+	m_searchOption = options;
 	m_pRegexp = regexp;
-	if( m_psSearchOption->bRegularExp ){
+	if( m_searchOption.UsesRegex() ){
 		if( !m_pRegexp ){
 			return false;
 		}
@@ -102,14 +98,14 @@ bool CSearchStringPattern::SetPattern(
 				return false;
 			}
 		}
-	}else if( m_psSearchOption->bWordOnly ){
+	}else if( m_searchOption.WholeWords() ){
 	}else{
 		if( GetIgnoreCase() ){
-			m_pszPatternCase = new wchar_t[nPatternLen + 1];
-			m_pszCaseKeyRef = m_pszPatternCase;
+			m_pszPatternCase = std::make_unique_for_overwrite<wchar_t[]>(nPatternLen + 1);
+			m_pszCaseKeyRef = m_pszPatternCase.get();
 			//note: 合成文字,サロゲートの「大文字小文字同一視」未対応
 			for( int i = 0; i < m_nPatternLen; i++ ){
-				m_pszPatternCase[i] = (wchar_t)skr_towlower(pszPattern[i]);
+				m_pszPatternCase[i] = static_cast<wchar_t>(skr_towlower(pszPattern[i]));
 			}
 			m_pszPatternCase[nPatternLen] = L'\0';
 		}
@@ -120,9 +116,9 @@ bool CSearchStringPattern::SetPattern(
 	// "AABAA" => {-1, 0, 0, 0, 0}
 	// "ABABA" => {-1, 0, 0, 2, 0}
 //	if( GetIgnoreCase() ){
-		m_pnNextPossArr = new int[nPatternLen + 1];
-		int* next = m_pnNextPossArr;
-		const wchar_t* key = m_pszPatternCase;
+		m_pnNextPossArr = std::make_unique_for_overwrite<int[]>(nPatternLen + 1);
+		int* next = m_pnNextPossArr.get();
+		const wchar_t* key = m_pszCaseKeyRef;
 		for( int i = 0, k = -1; i < nPatternLen; ++i, ++k ){
 			next[i] = k;
 			while( -1 < k && key[i] != key[k] ){
@@ -136,7 +132,7 @@ bool CSearchStringPattern::SetPattern(
 		const int BM_MAPSIZE = 0x200;
 		// 64KB も作らないで、ISO-8859-1 それ以外(包括) の2つの情報のみ記録する
 		// 「あ」と「乂」　「ぅ」と「居」は値を共有している
-		m_pnUseCharSkipArr = new int[BM_MAPSIZE];
+		m_pnUseCharSkipArr = std::make_unique_for_overwrite<int[]>(BM_MAPSIZE);
 		for( int n = 0; n < BM_MAPSIZE; ++n ){
 			m_pnUseCharSkipArr[n] = nPatternLen + 1;
 		}
@@ -282,9 +278,14 @@ const wchar_t* CSearchAgent::SearchString(
 		// 通常版
 		int	nPos;
 		for( nPos = nIdxPos; nPos <= nCompareTo; nPos += CNativeW::GetSizeOfChar(pLine, nLineLen, nPos) ){
-			int n = bLoHiCase?
-						wmemcmp( &pLine[nPos], pszPattern, nPatternLen ):
-						wmemicmp( &pLine[nPos], pszPattern, nPatternLen );
+#ifdef SEARCH_STRING_KMP
+			// The KMP branch above already handled case-insensitive searches.
+			const int n = wmemcmp(&pLine[nPos], pszPattern, nPatternLen);
+#else
+			const int n = bLoHiCase
+				? wmemcmp(&pLine[nPos], pszPattern, nPatternLen)
+				: wmemicmp(&pLine[nPos], pszPattern, nPatternLen);
+#endif
 			if( n == 0 ){
 				return &pLine[nPos];
 			}
@@ -323,6 +324,13 @@ void CSearchAgent::CreateCharCharsArr(
 	return;
 }
 
+namespace {
+bool UsesExtendedEol()
+{
+	return legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol();
+}
+}
+
 /*!	単語単位の単語リスト作成
 */
 void CSearchAgent::CreateWordList(
@@ -331,9 +339,17 @@ void CSearchAgent::CreateWordList(
 	int	nPatternLen
 )
 {
+	if (nPatternLen > 0) CreateWordList(searchWords, pszPattern, nPatternLen, UsesExtendedEol());
+}
+
+void CSearchAgent::CreateWordList(
+	std::vector<std::pair<const wchar_t*, CLogicInt>>& searchWords,
+	const wchar_t* pszPattern, int nPatternLen, bool extendedEol
+)
+{
 	for( CLogicInt pos = CLogicInt(0); pos < nPatternLen; ) {
 		CLogicInt begin, end; // 検索語に含まれる単語?の posを基準とした相対位置。WhereCurrentWord_2()の仕様では空白文字列も単語に含まれる。
-		if( CWordParse::WhereCurrentWord_2( pszPattern + pos, nPatternLen - pos, CLogicInt(0), GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, &begin, &end, nullptr, nullptr )
+		if( CWordParse::WhereCurrentWord_2( pszPattern + pos, nPatternLen - pos, CLogicInt(0), extendedEol, &begin, &end, nullptr, nullptr )
 			&& begin == 0 && begin < end
 		) {
 			if( ! WCODE::IsWordDelimiter( pszPattern[pos] ) ) {
@@ -358,10 +374,19 @@ const wchar_t* CSearchAgent::SearchStringWord(
 	int*	pnMatchLen
 )
 {
+	return SearchStringWord(pLine, nLineLen, nIdxPos, searchWords, bLoHiCase, pnMatchLen, UsesExtendedEol());
+}
+
+const wchar_t* CSearchAgent::SearchStringWord(
+	const wchar_t* pLine, int nLineLen, int nIdxPos,
+	const std::vector<std::pair<const wchar_t*, CLogicInt>>& searchWords,
+	bool bLoHiCase, int* pnMatchLen, bool extendedEol
+)
+{
 	CLogicInt nNextWordFrom = CLogicInt(nIdxPos);
 	CLogicInt nNextWordFrom2;
 	CLogicInt nNextWordTo2;
-	while( CWordParse::WhereCurrentWord_2( pLine, CLogicInt(nLineLen), nNextWordFrom, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, &nNextWordFrom2, &nNextWordTo2, nullptr, nullptr ) ){
+	while( CWordParse::WhereCurrentWord_2( pLine, CLogicInt(nLineLen), nNextWordFrom, extendedEol, &nNextWordFrom2, &nNextWordTo2, nullptr, nullptr ) ){
 		size_t nSize = searchWords.size();
 		for( size_t iSW = 0; iSW < nSize; ++iSW ) {
 			if( searchWords[iSW].second == nNextWordTo2 - nNextWordFrom2 ){
@@ -405,7 +430,7 @@ bool CSearchAgent::WhereCurrentWord(
 	const wchar_t*	pLine = pDocLine->GetDocLineStrWithEOL( &nLineLen );
 
 	/* 現在位置の単語の範囲を調べる */
-	return CWordParse::WhereCurrentWord_2( pLine, nLineLen, nIdx, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, pnIdxFrom, pnIdxTo, pcmcmWord, pcmcmWordLeft );
+	return CWordParse::WhereCurrentWord_2( pLine, nLineLen, nIdx, UsesExtendedEol(), pnIdxFrom, pnIdxTo, pcmcmWord, pcmcmWordLeft );
 }
 
 // 現在位置の左右の単語の先頭位置を調べる
@@ -438,7 +463,7 @@ bool CSearchAgent::PrevOrNextWord(
 		}
 	}
 	/* 現在位置の文字の種類によっては選択不能 */
-	if( !bLEFT && WCODE::IsLineDelimiter(pLine[nIdx], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+	if( !bLEFT && WCODE::IsLineDelimiter(pLine[nIdx], UsesExtendedEol()) ){
 		return false;
 	}
 	/* 前の単語か？後ろの単語か？ */
@@ -481,7 +506,7 @@ int CSearchAgent::SearchWord(
 #endif
 
 	//正規表現
-	if( sSearchOption.bRegularExp ){
+	if( sSearchOption.UsesRegex() ){
 		nLinePos = ptSerachBegin.GetY2();		// 検索行＝検索開始行
 		pDocLine = m_pcDocLineMgr->GetLine( nLinePos );
 		// 後方検索
@@ -526,7 +551,7 @@ int CSearchAgent::SearchWord(
 					break;
 				} else {
 					// この行でマッチした位置が存在しないので、前の行を検索へ
-					nLinePos--;
+					--nLinePos;
 					pDocLine = pDocLine->GetPrevLine();
 					nIdxPos = 0;
 					if( nullptr != pDocLine ){
@@ -571,12 +596,13 @@ int CSearchAgent::SearchWord(
 		}
 	}
 	//単語のみ検索
-	else if( sSearchOption.bWordOnly ){
+	else if( sSearchOption.WholeWords() ){
 		// 検索語を単語に分割して searchWordsに格納する。
 		const wchar_t* pszPattern = pattern.GetKey();
 		const int	nPatternLen = pattern.GetLen();
 		std::vector<std::pair<const wchar_t*, CLogicInt> > searchWords; // 単語の開始位置と長さの配列。
-		CreateWordList( searchWords, pszPattern, nPatternLen );
+		const bool extendedEol = UsesExtendedEol();
+		CreateWordList( searchWords, pszPattern, nPatternLen, extendedEol );
 		/*
 			2001/06/23 Norio Nakatani
 			単語単位の検索を試験的に実装。単語はWhereCurrentWord()で判別してますので、
@@ -595,14 +621,15 @@ int CSearchAgent::SearchWord(
 			while( nullptr != pDocLine ){
 				if( PrevOrNextWord( nLinePos, nNextWordFrom, &nWork, TRUE, FALSE ) ){
 					nNextWordFrom = nWork;
-					if( WhereCurrentWord( nLinePos, nNextWordFrom, &nNextWordFrom2, &nNextWordTo2 , nullptr, nullptr ) ){
+					if( CWordParse::WhereCurrentWord_2( pDocLine->GetPtr(), pDocLine->GetLengthWithEOL(),
+						nNextWordFrom, extendedEol, &nNextWordFrom2, &nNextWordTo2, nullptr, nullptr ) ){
 						size_t nSize = searchWords.size();
 						for( size_t iSW = 0; iSW < nSize; ++iSW ) {
 							if( searchWords[iSW].second == nNextWordTo2 - nNextWordFrom2 ){
 								const wchar_t* pData = pDocLine->GetPtr();	// 2002/2/10 aroka CMemory変更
 								/* 1==大文字小文字の区別 */
-								if( (!sSearchOption.bLoHiCase && 0 == wmemicmp( &(pData[nNextWordFrom2]) , searchWords[iSW].first, searchWords[iSW].second ) ) ||
-									(sSearchOption.bLoHiCase && 0 ==   wmemcmp( &(pData[nNextWordFrom2]) , searchWords[iSW].first, searchWords[iSW].second ) )
+								if( (!sSearchOption.MatchCase() && 0 == wmemicmp( &(pData[nNextWordFrom2]) , searchWords[iSW].first, searchWords[iSW].second ) ) ||
+									(sSearchOption.MatchCase() && 0 ==   wmemcmp( &(pData[nNextWordFrom2]) , searchWords[iSW].first, searchWords[iSW].second ) )
 								){
 									pMatchRange->SetFromY(nLinePos);	// マッチ行
 									pMatchRange->SetToY  (nLinePos);	// マッチ行
@@ -617,7 +644,7 @@ int CSearchAgent::SearchWord(
 					}
 				}
 				/* 前の行を見に行く */
-				nLinePos--;
+				--nLinePos;
 				pDocLine = pDocLine->GetPrevLine();
 				if( nullptr != pDocLine ){
 					nNextWordFrom = pDocLine->GetLengthWithEOL() - pDocLine->GetEol().GetLen();
@@ -635,7 +662,7 @@ int CSearchAgent::SearchWord(
 			while( nullptr != pDocLine ){
 				pLine = pDocLine->GetDocLineStrWithEOL( &nLineLen );
 				int nMatchLen;
-				pszRes = SearchStringWord(pLine, nLineLen, nNextWordFrom, searchWords, sSearchOption.bLoHiCase, &nMatchLen);
+				pszRes = SearchStringWord(pLine, nLineLen, nNextWordFrom, searchWords, sSearchOption.MatchCase(), &nMatchLen, extendedEol);
 				if( nullptr != pszRes ){
 					pMatchRange->SetFromY(nLinePos);	// マッチ行
 					pMatchRange->SetToY  (nLinePos);	// マッチ行
@@ -645,7 +672,7 @@ int CSearchAgent::SearchWord(
 					goto end_of_func;
 				}
 				/* 次の行を見に行く */
-				nLinePos++;
+				++nLinePos;
 				pDocLine = pDocLine->GetNextLine();
 				nNextWordFrom = CLogicInt(0);
 			}
@@ -677,7 +704,7 @@ int CSearchAgent::SearchWord(
 						pattern
 					);
 					if( nullptr != pszRes ){
-						nHitPos = pszRes - pLine;
+						nHitPos = static_cast<int>(pszRes - pLine);
 						nIdxPos = nHitPos + nPatternLen;	// マッチ文字列長進めるように変更 2005.10.28 Karoto
 						if( nHitPos >= nHitTo ){
 							if( -1 != nHitPosOld ){
@@ -704,7 +731,7 @@ int CSearchAgent::SearchWord(
 						}
 					}
 				}
-				nLinePos--;
+				--nLinePos;
 				pDocLine = pDocLine->GetPrevLine();
 				nIdxPos = 0;
 				if( nullptr != pDocLine ){
@@ -748,7 +775,7 @@ end_of_func:;
 	clockEnd = clock();
 	WCHAR buf[100];
 	memset(buf, 0x00, sizeof(buf));
-	::swprintf_s(buf, L"%d", clockEnd - clockStart);
+	::swprintf_s(buf, L"%ld", clockEnd - clockStart);
 	::MessageBox( NULL, buf, GSTR_APPNAME, MB_OK );
 #endif
 
@@ -759,17 +786,18 @@ end_of_func:;
   Fromを含む位置からToの直前を含むデータを削除する
   Fromの位置へテキストを挿入する
 */
-void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
+DocLineReplaceResult CSearchAgent::ReplaceData(const DocLineReplaceArg& request, bool bEnableExtEol)
 {
 //	MY_RUNNINGTIMER( cRunningTimer, "CDocLineMgr::ReplaceData()" );
 
 	/* 挿入によって増えた行の数 */
-	pArg->nInsLineNum = CLogicInt(0);
+	CLogicInt insertedLines(0);
 	/* 削除した行の総数 */
-	pArg->nDeletedLineNum = CLogicInt(0);
+	CLogicInt removedLines(0);
+	int originalSequence = 0;
 	/* 削除されたデータ */
-	if( pArg->pcmemDeleted ){
-		pArg->pcmemDeleted->clear();
+	if( request.pcmemDeleted ){
+		request.pcmemDeleted->clear();
 	}
 
 	CDocLine* pCDocLine;
@@ -782,42 +810,28 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 	int i;
 	CLogicInt	nAllLinesOld;
 	int			nProgress;
-	CDocLine::MarkType	markNext;
+	std::optional<CDocLine::Marks> displacedMarks;
 	//	May 15, 2000
-	HWND		hwndCancel = nullptr;	//	初期化
-	HWND		hwndProgress = nullptr;	//	初期化
+	cxx::WindowMessage::Handle		hwndCancel = nullptr;	//	初期化
+	cxx::WindowMessage::Handle hwndProgress = nullptr;	//	初期化
 
-	pArg->ptNewPos = pArg->sDelRange.GetFrom();
+	auto nextPosition = request.sDelRange.GetFrom();
 
 	/* 大量のデータを操作するとき */
-	CDlgCancel*	pCDlgCancel = nullptr;
-	class CDLgCandelCloser{
-		CDlgCancel*& m_pDlg;
-	public:
-		CDLgCandelCloser(CDlgCancel*& pDlg): m_pDlg(pDlg){}
-		CDLgCandelCloser(const CDLgCandelCloser&) = delete;
-		CDLgCandelCloser& operator = (const CDLgCandelCloser&) = delete;
-		CDLgCandelCloser(CDLgCandelCloser&&) noexcept = delete;
-		CDLgCandelCloser& operator = (CDLgCandelCloser&&) noexcept = delete;
-		~CDLgCandelCloser(){
-			if( nullptr != m_pDlg ){
-				// 進捗ダイアログを表示しない場合と同じ動きになるようにダイアログは遅延破棄する
-				// ここで pCDlgCancel を delete すると delete から戻るまでの間に
-				// ダイアログ破棄 -> 編集画面へフォーカス移動 -> キャレット位置調整
-				// まで一気に動くので無効なレイアウト情報参照で異常終了することがある
-				m_pDlg->DeleteAsync();	// 自動破棄を遅延実行する	// 2008.05.28 ryoji
-			}
-		}
-	};
-	CDLgCandelCloser closer(pCDlgCancel);
-	const CLogicInt nDelLines = pArg->sDelRange.GetTo().y - pArg->sDelRange.GetFrom().y;
-	const CLogicInt nEditLines = std::max<CLogicInt>(CLogicInt(1), nDelLines + CLogicInt(pArg->pInsData ? pArg->pInsData->size(): 0));
+	std::unique_ptr<CDlgCancel> progress;
+	// 同期破棄ではフォーカスが戻り、レイアウト更新前にキャレット位置が再計算される。
+	struct CloseAfterEdit {
+		std::unique_ptr<CDlgCancel>& dialog;
+		~CloseAfterEdit() { CDlgCancel::CloseAfterEdit(std::move(dialog)); }
+	} closer{ progress };
+	const CLogicInt nDelLines = request.sDelRange.GetTo().y - request.sDelRange.GetFrom().y;
+	const CLogicInt nEditLines = std::max<CLogicInt>(CLogicInt(1), nDelLines + CLogicInt(request.pInsData ? request.pInsData->size(): 0));
 	if( const CGrepAgent *pcGrepAgent = CEditApp::getInstance()->GetGrepAgent();
-	    pcGrepAgent && !pcGrepAgent->m_bGrepRunning ){
+	    pcGrepAgent && !pcGrepAgent->IsRunning() ){
 		if( 3000 < nEditLines ){
 			/* 進捗ダイアログの表示 */
-			pCDlgCancel = new CDlgCancel;
-			if( nullptr != ( hwndCancel = pCDlgCancel->DoModeless( ::GetModuleHandle( nullptr ), nullptr, IDD_OPERATIONRUNNING ) ) ){
+			progress = std::make_unique<CDlgCancel>();
+			if( nullptr != ( hwndCancel = progress->DoModeless( ::GetModuleHandle( nullptr ), nullptr, IDD_OPERATIONRUNNING ) ) ){
 				hwndProgress = ::GetDlgItem( hwndCancel, IDC_PROGRESS );
 				ApiWrap::Progress_SetRange( hwndProgress, 0, 101 );
 				ApiWrap::Progress_SetPos( hwndProgress, 0 );
@@ -827,23 +841,23 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 	int nProgressOld = 0;
 
 	// バッファを確保
-	if( pArg->pcmemDeleted ){
-		pArg->pcmemDeleted->reserve( pArg->sDelRange.GetTo().y + CLogicInt(1) - pArg->sDelRange.GetFrom().y );
+	if( request.pcmemDeleted ){
+		request.pcmemDeleted->reserve( request.sDelRange.GetTo().y + CLogicInt(1) - request.sDelRange.GetFrom().y );
 	}
 
 	// 2012.01.10 行内の削除&挿入のときの操作を1つにする
 	bool bChangeOneLine = false;	// 行内の挿入
 	bool bInsOneLine = false;
 	bool bLastEOLReplace = false;	// 「最後改行」を「最後改行」で置換
-	if( pArg->pInsData && 0 < pArg->pInsData->size() ){
-		const CNativeW& cmemLine = pArg->pInsData->back().cmemLine;
+	if( request.pInsData && 0 < request.pInsData->size() ){
+		const CNativeW& cmemLine = request.pInsData->back().Text();
 		int nLen = cmemLine.GetStringLength();
 		const wchar_t* pInsLine = cmemLine.GetStringPtr();
 		if( 0 < nLen && WCODE::IsLineDelimiter(pInsLine[nLen - 1], bEnableExtEol) ){
 			// 行挿入
 			bLastEOLReplace = true; // 仮。後で修正
 		}else{
-			if( 1 == pArg->pInsData->size() ){
+			if( 1 == request.pInsData->size() ){
 				bChangeOneLine = true; // 「abc\ndef」=>「123」のような置換もtrueなのに注意
 			}
 		}
@@ -852,39 +866,38 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 	int nInsLen = 0;
 	int nSetSeq = 0;
 	if( bChangeOneLine ){
-		nInsLen = pArg->pInsData->back().cmemLine.GetStringLength();
-		pInsData = pArg->pInsData->back().cmemLine.GetStringPtr();
-		nSetSeq = pArg->pInsData->back().nSeq;
+		nInsLen = request.pInsData->back().Text().GetStringLength();
+		pInsData = request.pInsData->back().Text().GetStringPtr();
+		nSetSeq = request.pInsData->back().Sequence();
 	}
 
 	// TextMate 編集ログ: この関数内の行リスト操作をまとめ、デストラクタで
 	// 正確な変更範囲を1件記録する (どの return 経路でも記録される)。
-	CDocLineMgr::ScopedDocMutation docMutation( *m_pcDocLineMgr, *pArg );
+	CDocLineMgr::ScopedDocMutation docMutation(*m_pcDocLineMgr, request);
 
 	/* 現在行の情報を得る */
-	pCDocLine = m_pcDocLineMgr->GetLine( pArg->sDelRange.GetTo().GetY2() );
-	i = pArg->sDelRange.GetTo().y;
-	if( 0 < pArg->sDelRange.GetTo().y && nullptr == pCDocLine ){
-		pCDocLine = m_pcDocLineMgr->GetLine( pArg->sDelRange.GetTo().GetY2() - CLogicInt(1) );
+	pCDocLine = m_pcDocLineMgr->GetLine( request.sDelRange.GetTo().GetY2() );
+	i = request.sDelRange.GetTo().y;
+	if( 0 < request.sDelRange.GetTo().y && nullptr == pCDocLine ){
+		pCDocLine = m_pcDocLineMgr->GetLine( request.sDelRange.GetTo().GetY2() - CLogicInt(1) );
 		i--;
 	}
 	bool bFirstLine = true;
-	bool bSetMark = false;
 	/* 後ろから処理していく */
-	for( ; i >= pArg->sDelRange.GetFrom().y && nullptr != pCDocLine; i-- ){
+	for( ; i >= request.sDelRange.GetFrom().y && nullptr != pCDocLine; i-- ){
 		pLine = pCDocLine->GetPtr(); // 2002/2/10 aroka CMemory変更
 		nLineLen = pCDocLine->GetLengthWithEOL(); // 2002/2/10 aroka CMemory変更
 		pCDocLinePrev = pCDocLine->GetPrevLine();
 		pCDocLineNext = pCDocLine->GetNextLine();
 		/* 現在行の削除開始位置を調べる */
-		if( i == pArg->sDelRange.GetFrom().y ){
-			nWorkPos = pArg->sDelRange.GetFrom().x;
+		if( i == request.sDelRange.GetFrom().y ){
+			nWorkPos = request.sDelRange.GetFrom().x;
 		}else{
 			nWorkPos = 0;
 		}
 		/* 現在行の削除データ長を調べる */
-		if( i == pArg->sDelRange.GetTo().y ){
-			nWorkLen = pArg->sDelRange.GetTo().x - nWorkPos;
+		if( i == request.sDelRange.GetTo().y ){
+			nWorkLen = request.sDelRange.GetTo().x - nWorkPos;
 		}else{
 			nWorkLen = nLineLen - nWorkPos; // 2002/2/10 aroka CMemory変更
 		}
@@ -904,31 +917,27 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 		/* 行全体の削除 */
 		if( nWorkLen >= nLineLen ){ // 2002/2/10 aroka CMemory変更
 			/* 削除した行の総数 */
-			++(pArg->nDeletedLineNum);
+			++(removedLines);
 			/* 行オブジェクトの削除、リスト変更、行数-- */
-			if( pArg->pcmemDeleted ){
-				CLineData& delLine = pArg->pcmemDeleted->emplace_back(CLineData());
-				delLine.cmemLine.swap(pCDocLine->_GetDocLineData()); // CDocLine書き換え
-				delLine.nSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
+			if( request.pcmemDeleted ){
+				request.pcmemDeleted->emplace_back(std::move(pCDocLine->_GetDocLineData()),
+					CModifyVisitor().GetLineModifiedSeq(pCDocLine));
 			}
 			m_pcDocLineMgr->DeleteLine( pCDocLine );
 			pCDocLine = nullptr;
 		}
 		/* 次の行と連結するような削除 */
 		else if( nWorkPos + nWorkLen >= nLineLen ){ // 2002/2/10 aroka CMemory変更
-			if( pArg->pcmemDeleted ){
-				if( pCDocLineNext && 0 == pArg->pcmemDeleted->size() ){
+			if( request.pcmemDeleted ){
+				if( pCDocLineNext && 0 == request.pcmemDeleted->size() ){
 					// 1行以内の行末削除のときだけ、次の行のseqが保存されないので必要
 					// 2014.01.07 最後が改行の範囲を最後が改行のデータで置換した場合を変更
 					if( !bLastEOLReplace ){
-						CLineData& delLine = pArg->pcmemDeleted->emplace_back(CLineData());
-						delLine.cmemLine.SetString(L"");
-						delLine.nSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLineNext);
+						request.pcmemDeleted->emplace_back(L"", CModifyVisitor().GetLineModifiedSeq(pCDocLineNext));
 					}
 				}
-				CLineData& delLine = pArg->pcmemDeleted->emplace_back(CLineData());
-				delLine.cmemLine.SetString(&pLine[nWorkPos], nWorkLen);
-				delLine.nSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
+				request.pcmemDeleted->emplace_back(&pLine[nWorkPos], nWorkLen,
+					CModifyVisitor().GetLineModifiedSeq(pCDocLine));
 			}
 
 			/* 次の行がある */
@@ -939,7 +948,7 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 				if( nWorkLen <= nWorkPos && nLineLen <= nNewLen + 10 ){
 					// 行を連結して1行にするような操作の高速化
 					// 削除が元データの有効長以下で行の長さが伸びるか少し減る場合reallocを試みる
-					static CDocLine* pDocLinePrevAccess = nullptr;
+					static const CDocLine* pDocLinePrevAccess = nullptr;
 					static int nAccessCount = 0;
 					int nBufferReserve = nNewLen;
 					if( pDocLinePrevAccess == pCDocLine ){
@@ -973,17 +982,16 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 					pCDocLine->SetDocLineStringMove(&tmp, bEnableExtEol);
 				}
 				if( bChangeOneLine ){
-					pArg->nInsSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
+					originalSequence = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
 					CModifyVisitor().SetLineModified(pCDocLine, nSetSeq);
 					if( !bInsOneLine ){
-						pArg->ptNewPos.x = pArg->ptNewPos.x + nInsLen;
+						nextPosition.x = nextPosition.x + nInsLen;
 						bInsOneLine = true;
 					}
 				}else{
-					CModifyVisitor().SetLineModified(pCDocLine, pArg->nDelSeq);
+					CModifyVisitor().SetLineModified(pCDocLine, request.nDelSeq);
 					// 削除される行のマーク類を保存
-					markNext = pCDocLineNext->m_sMark;
-					bSetMark = true;
+					displacedMarks.emplace(pCDocLineNext->GetMarks());
 				}
 
 				/* 次の行 行オブジェクトの削除 */
@@ -991,21 +999,20 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 				pCDocLineNext = nullptr;
 
 				/* 削除した行の総数 */
-				++(pArg->nDeletedLineNum);
+				++(removedLines);
 			}else{
 				/* 行内データ削除 */
 				CNativeW tmp;
 				tmp.SetString(pLine, nWorkPos);
 				pCDocLine->SetDocLineStringMove(&tmp, bEnableExtEol);
-				CModifyVisitor().SetLineModified(pCDocLine, pArg->nDelSeq);	/* 変更フラグ */
+				CModifyVisitor().SetLineModified(pCDocLine, request.nDelSeq);	/* 変更フラグ */
 			}
 		}
 		else{
 			/* 行内だけの削除 */
-			if( pArg->pcmemDeleted ){
-				CLineData& delLine = pArg->pcmemDeleted->emplace_back(CLineData());
-				delLine.cmemLine.SetString(&pLine[nWorkPos], nWorkLen);
-				delLine.nSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
+			if( request.pcmemDeleted ){
+				request.pcmemDeleted->emplace_back(&pLine[nWorkPos], nWorkLen,
+					CModifyVisitor().GetLineModifiedSeq(pCDocLine));
 			}
 			{// 20020119 aroka ブロック内に pWork を閉じ込めた
 				// 2002/2/10 aroka CMemory変更 何度も GetLength,GetPtr をよばない。
@@ -1037,14 +1044,14 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 				}
 			}
 			if( bChangeOneLine ){
-				pArg->nInsSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
+				originalSequence = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
 				CModifyVisitor().SetLineModified(pCDocLine, nSetSeq);
-				pArg->ptNewPos.x = pArg->ptNewPos.x + nInsLen;
+				nextPosition.x = nextPosition.x + nInsLen;
 				bInsOneLine = true;
 				pInsData = L"";
 				nInsLen = 0;
 			}else{
-				CModifyVisitor().SetLineModified(pCDocLine, pArg->nDelSeq);
+				CModifyVisitor().SetLineModified(pCDocLine, request.nDelSeq);
 			}
 			if( bFirstLine ){
 				bLastEOLReplace = false;
@@ -1055,12 +1062,9 @@ void CSearchAgent::ReplaceData( DocLineReplaceArg* pArg, bool bEnableExtEol )
 prev_line:;
 		/* 直前の行のオブジェクトのポインタ */
 		pCDocLine = pCDocLinePrev;
-		/* 最近参照した行番号と行データ */
-		--m_pcDocLineMgr->m_nPrevReferLine;
-		m_pcDocLineMgr->m_pCodePrevRefer = pCDocLine;
 
 		if( nullptr != hwndCancel){
-			int nLines = pArg->sDelRange.GetTo().y - i;
+			int nLines = request.sDelRange.GetTo().y - i;
 			if( 0 == (nLines % 32) ){
 				nProgress = ::MulDiv(nLines, 100, nEditLines);
 				if( nProgressOld != nProgress ){
@@ -1072,44 +1076,38 @@ prev_line:;
 		}
 	}
 
-	if( pArg->pcmemDeleted ){
+	if( request.pcmemDeleted ){
 		// 下から格納されているのでひっくり返す
-		std::reverse(pArg->pcmemDeleted->begin(), pArg->pcmemDeleted->end());
+		std::reverse(request.pcmemDeleted->begin(), request.pcmemDeleted->end());
 	}
 	if( bInsOneLine ){
 		// 挿入済み
-		return;
+		return { removedLines, insertedLines, nextPosition, originalSequence };
 	}
 
 	/* データ挿入処理 */
-	if( nullptr == pArg->pInsData || 0 == pArg->pInsData->size() ){
-		pArg->nInsSeq = 0;
-		return;
+	if( nullptr == request.pInsData || 0 == request.pInsData->size() ){
+		originalSequence = 0;
+		return { removedLines, insertedLines, nextPosition, originalSequence };
 	}
 	nAllLinesOld= m_pcDocLineMgr->GetLineCount();
-	pArg->ptNewPos.y = pArg->sDelRange.GetFrom().y;	/* 挿入された部分の次の位置の行 */
-	pArg->ptNewPos.x = 0;	/* 挿入された部分の次の位置のデータ位置 */
+	nextPosition.y = request.sDelRange.GetFrom().y;	/* 挿入された部分の次の位置の行 */
+	nextPosition.x = 0;	/* 挿入された部分の次の位置のデータ位置 */
 
 	/* 挿入データを行終端で区切った行数カウンタ */
-	pCDocLine = m_pcDocLineMgr->GetLine( pArg->sDelRange.GetFrom().GetY2() );
+	pCDocLine = m_pcDocLineMgr->GetLine( request.sDelRange.GetFrom().GetY2() );
 
-	auto nInsSize = (int)pArg->pInsData->size();
+	auto nInsSize = (int)request.pInsData->size();
 	bool bInsertLineMode = false;
 	bool bLastInsert = false;
 	{
-		CNativeW& cmemLine = pArg->pInsData->back().cmemLine;
+		const CNativeW& cmemLine = request.pInsData->back().Text();
 		int nLen = cmemLine.GetStringLength();
 		const wchar_t* pInsLine = cmemLine.GetStringPtr();
 		if( 0 < nLen && WCODE::IsLineDelimiter(pInsLine[nLen - 1], bEnableExtEol) ){
-			if( 0 == pArg->sDelRange.GetFrom().x ){
+			if( 0 == request.sDelRange.GetFrom().x ){
 				// 挿入データの最後が改行で行頭に挿入するとき、現在行を維持する
 				bInsertLineMode = true;
-				if( pCDocLine && m_pcDocLineMgr->m_pCodePrevRefer == pCDocLine ){
-					m_pcDocLineMgr->m_pCodePrevRefer = pCDocLine->GetPrevLine();
-					if( m_pcDocLineMgr->m_pCodePrevRefer ){
-						m_pcDocLineMgr->m_nPrevReferLine--;
-					}
-				}
 			}
 		}else{
 			bLastInsert = true;
@@ -1122,23 +1120,24 @@ prev_line:;
 	if( nullptr == pCDocLine ){
 		/* ここでNULLが帰ってくるということは、*/
 		/* 全テキストの最後の次の行を追加しようとしていることを示す */
-		pArg->nInsSeq = 0;
+		originalSequence = 0;
 	}else{
 		// 2002/2/10 aroka 何度も GetPtr を呼ばない
 		if( !bInsertLineMode ){
 			cmemCurLine.swap(pCDocLine->_GetDocLineData());
 			nLineLen = cmemCurLine.GetStringLength();
 			pLine = cmemCurLine.GetStringPtr();
-			cPrevLine = CStringRef(pLine, pArg->sDelRange.GetFrom().x);
-			cNextLine = CStringRef(&pLine[pArg->sDelRange.GetFrom().x], nLineLen - pArg->sDelRange.GetFrom().x);
-			pArg->nInsSeq = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
+			cPrevLine = CStringRef(pLine, request.sDelRange.GetFrom().x);
+			cNextLine = CStringRef(&pLine[request.sDelRange.GetFrom().x], nLineLen - request.sDelRange.GetFrom().x);
+			originalSequence = CModifyVisitor().GetLineModifiedSeq(pCDocLine);
 		}else{
-			pArg->nInsSeq = 0;
+			originalSequence = 0;
 		}
 	}
 	int nCount;
 	for( nCount = 0; nCount < nInsSize; nCount++ ){
-		CNativeW& cmemLine = (*pArg->pInsData)[nCount].cmemLine;
+		auto& insertLine = (*request.pInsData)[nCount];
+		const CNativeW& cmemLine = insertLine.Text();
 #ifdef _DEBUG
 		int nLen = cmemLine.GetStringLength();
 		const wchar_t* pInsLine = cmemLine.GetStringPtr();
@@ -1157,9 +1156,9 @@ prev_line:;
 					pCDocLineNew->SetDocLineStringMove(&tmp, bEnableExtEol);
 				}
 				else{
-					pCDocLineNew->SetDocLineStringMove(&cmemLine, bEnableExtEol);
+					insertLine.RestoreTo(*pCDocLineNew, bEnableExtEol);
 				}
-				CModifyVisitor().SetLineModified(pCDocLineNew, (*pArg->pInsData)[nCount].nSeq);
+				CModifyVisitor().SetLineModified(pCDocLineNew, insertLine.Sequence());
 			}
 			else{
 				/* 挿入データを行終端で区切った行数カウンタ */
@@ -1182,18 +1181,18 @@ prev_line:;
 						tmp.AppendNativeData(cmemLine);
 						pCDocLine->SetDocLineStringMove(&tmp, bEnableExtEol);
 					}
-					CModifyVisitor().SetLineModified(pCDocLine, (*pArg->pInsData)[nCount].nSeq);
+					CModifyVisitor().SetLineModified(pCDocLine, insertLine.Sequence());
 					pCDocLine = pCDocLine->GetNextLine();
 				}
 				else{
 					CDocLine* pCDocLineNew = m_pcDocLineMgr->InsertNewLine(pCDocLine);	//pCDocLineの前に挿入
-					pCDocLineNew->SetDocLineStringMove(&cmemLine, bEnableExtEol);
-					CModifyVisitor().SetLineModified(pCDocLineNew, (*pArg->pInsData)[nCount].nSeq);
+					insertLine.RestoreTo(*pCDocLineNew, bEnableExtEol);
+					CModifyVisitor().SetLineModified(pCDocLineNew, insertLine.Sequence());
 				}
 			}
 
 			/* 挿入データを行終端で区切った行数カウンタ */
-			++(pArg->ptNewPos.y);	/* 挿入された部分の次の位置の行 */
+			++(nextPosition.y);	/* 挿入された部分の次の位置の行 */
 			if( nullptr != hwndCancel ){
 				if( 0 == (nCount % 32) ){
 					nProgress = ::MulDiv(nCount + nDelLines, 100, nEditLines);
@@ -1209,9 +1208,9 @@ prev_line:;
 	if( bLastInsert || 0 < cNextLine.GetLength() ){
 		CNativeW cNull;
 		CStringRef cNullStr(L"", 0);
-		CNativeW& cmemLine = bLastInsert ? pArg->pInsData->back().cmemLine : cNull;
+		const CNativeW& cmemLine = bLastInsert ? request.pInsData->back().Text() : cNull;
 		const CStringRef& cPrevLine2 = ((0 == nCount) ? cPrevLine: cNullStr);
-		int nSeq = pArg->pInsData->back().nSeq;
+		int nSeq = request.pInsData->back().Sequence();
 		int nLen = cmemLine.GetStringLength();
 		CNativeW tmp;
 		tmp.AllocStringBuffer(cPrevLine2.GetLength() + cmemLine.GetStringLength() + cNextLine.GetLength());
@@ -1221,26 +1220,26 @@ prev_line:;
 		if( nullptr == pCDocLine ){
 			CDocLine* pCDocLineNew = m_pcDocLineMgr->AddNewLine();	//末尾に追加
 			pCDocLineNew->SetDocLineStringMove(&tmp, bEnableExtEol);
-			pCDocLineNew->m_sMark = markNext;
-			if( !bLastEOLReplace || !bSetMark ){
+			if (displacedMarks) pCDocLineNew->RestoreMarks(*displacedMarks);
+			if( !bLastEOLReplace || !displacedMarks ){
 				CModifyVisitor().SetLineModified(pCDocLineNew, nSeq);
 			}
-			pArg->ptNewPos.x = nLen;	/* 挿入された部分の次の位置のデータ位置 */
+			nextPosition.x = nLen;	/* 挿入された部分の次の位置のデータ位置 */
 		}else{
 			if( 0 == nCount ){
 				// 行の中間に挿入(削除データがなかった。1文字入力など)
 			}else{
 				// 複数行挿入の最後の行
 				pCDocLine = m_pcDocLineMgr->InsertNewLine(pCDocLine);	//pCDocLineの前に挿入
-				pCDocLine->m_sMark = markNext;
+				if (displacedMarks) pCDocLine->RestoreMarks(*displacedMarks);
 			}
 			pCDocLine->SetDocLineStringMove(&tmp, bEnableExtEol);
-			if( !bLastEOLReplace || !bSetMark ){
+			if( !bLastEOLReplace || !displacedMarks ){
 				CModifyVisitor().SetLineModified(pCDocLine, nSeq);
 			}
-			pArg->ptNewPos.x = cPrevLine2.GetLength() + nLen;	/* 挿入された部分の次の位置のデータ位置 */
+			nextPosition.x = cPrevLine2.GetLength() + nLen;	/* 挿入された部分の次の位置のデータ位置 */
 		}
 	}
-	pArg->nInsLineNum = m_pcDocLineMgr->GetLineCount() - nAllLinesOld;
-	return;
+	insertedLines = m_pcDocLineMgr->GetLineCount() - nAllLinesOld;
+	return { removedLines, insertedLines, nextPosition, originalSequence };
 }

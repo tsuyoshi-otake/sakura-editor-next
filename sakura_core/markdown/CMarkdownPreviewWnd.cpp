@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 
 #include "CMarkdownPreviewWnd.h"
 #include "CSelectLang.h"
@@ -17,19 +18,23 @@
 #include <lunasvg.h>
 
 #include "cxx/com_pointer.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "theme/CThemeService.h"
 
 #include <algorithm>
+#include <cassert>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <system_error>
 #include <utility>
 
 
@@ -72,25 +77,33 @@ private:
 	HRESULT m_result;
 };
 
-class CallbackCancellation final : public platform::request::IRequestCancellation {
+// Borrowed for just one worker request. The scheduler lock also guards
+// replacement and close, so parsing and image I/O see the same cancellation.
+class PreviewCancellation final : public platform::request::IRequestCancellation {
 public:
-	explicit CallbackCancellation(std::function<bool()> callback)
-		: m_callback(std::move(callback))
+	PreviewCancellation(std::stop_token stop, PreviewRenderKey key,
+		std::mutex& mutex, const MarkdownPreviewAsyncState& scheduler) noexcept
+		: m_stop(std::move(stop)), m_key(key), m_mutex(mutex), m_scheduler(scheduler)
 	{
 	}
 
 	bool IsCancellationRequested() const noexcept override
 	{
+		if (m_stop.stop_requested()) return true;
 		try {
-			return !m_callback || m_callback();
+			const std::lock_guard lock(m_mutex);
+			return !m_scheduler.IsCurrent(m_key);
 		}
-		catch (...) {
+		catch (const std::system_error&) {
 			return true;
 		}
 	}
 
 private:
-	std::function<bool()> m_callback;
+	const std::stop_token m_stop;
+	const PreviewRenderKey m_key;
+	std::mutex& m_mutex;
+	const MarkdownPreviewAsyncState& m_scheduler;
 };
 
 /*!
@@ -175,15 +188,13 @@ constexpr int kPreviewHeadingMarginBottomPx = 16;
 	const auto lineEnd = lineStart + std::min(lineLength, maximumLength);
 	const auto first = std::lower_bound(tokens.begin(), tokens.end(), lineStart,
 		[](const CodeHighlightToken& token, std::size_t start) {
-			return token.start + std::min(token.length,
-				std::numeric_limits<std::size_t>::max() - token.start) <= start;
+			return token.End() <= start;
 		});
-	for (auto iterator = first; iterator != tokens.end() && iterator->start < lineEnd; ++iterator) {
-		const auto tokenEnd = iterator->start + std::min(iterator->length,
-			std::numeric_limits<std::size_t>::max() - iterator->start);
-		const auto start = std::max(lineStart, iterator->start);
+	for (auto iterator = first; iterator != tokens.end() && iterator->Start() < lineEnd; ++iterator) {
+		const auto tokenEnd = iterator->End();
+		const auto start = std::max(lineStart, iterator->Start());
 		const auto end = std::min(lineEnd, tokenEnd);
-		if (start < end) clipped.push_back({ iterator->kind, start - lineStart, end - start });
+		if (start < end) clipped.push_back({ iterator->Kind(), start - lineStart, end - start });
 	}
 	return clipped;
 }
@@ -228,15 +239,60 @@ private:
 	return candidate.size() == root.size() || root.back() == L'\\' || candidate[root.size()] == L'\\';
 }
 
-struct DecodedBitmap {
-	HBITMAP bitmap = nullptr;
-	int width = 0;
-	int height = 0;
+//! A top-down BGRA DIB belongs to its decoder until the entire image has
+//! succeeded. Even a failure while copying cache metadata releases the DIB.
+class DecodedBitmap final {
+	struct DeleteDib final {
+		void operator()(HBITMAP bitmap) const noexcept { ::DeleteObject(bitmap); }
+	};
+	using Bitmap = std::remove_pointer_t<HBITMAP>;
+	using OwnedBitmap = std::unique_ptr<Bitmap, DeleteDib>;
+
+public:
+	DecodedBitmap() = default;
+	DecodedBitmap(int width, int height, void*& bits) noexcept
+		: m_bitmap(Create(width, height, bits))
+		, m_width(m_bitmap ? width : 0)
+		, m_height(m_bitmap ? height : 0) {}
+
+	[[nodiscard]] HBITMAP Handle() const noexcept { return m_bitmap.get(); }
+	[[nodiscard]] int Width() const noexcept { return m_width; }
+	[[nodiscard]] int Height() const noexcept { return m_height; }
+
+	// Only a cache insertion needs shared ownership. Preserve the deleter
+	// across that transition, including a failed control-block allocation.
+	[[nodiscard]] std::shared_ptr<Bitmap> TransferToCache()
+	{
+		return std::shared_ptr<Bitmap>{ std::move(m_bitmap) };
+	}
+
+private:
+	[[nodiscard]] static OwnedBitmap Create(int width, int height, void*& bits) noexcept
+	{
+		BITMAPINFO info{};
+		info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+		info.bmiHeader.biWidth = width;
+		info.bmiHeader.biHeight = -height;
+		info.bmiHeader.biPlanes = 1;
+		info.bmiHeader.biBitCount = 32;
+		info.bmiHeader.biCompression = BI_RGB;
+		bits = nullptr;
+		OwnedBitmap candidate{ ::CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0) };
+		if (!candidate || !bits) {
+			bits = nullptr;
+			return {};
+		}
+		return candidate;
+	}
+
+	OwnedBitmap m_bitmap;
+	int m_width{};
+	int m_height{};
 };
 
 [[nodiscard]] DecodedBitmap DecodeRasterFrame(
 	IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
-	std::size_t remainingPixels) noexcept
+	std::size_t remainingPixels)
 {
 	DecodedBitmap result;
 	if (factory == nullptr || frame == nullptr || remainingPixels == 0) return result;
@@ -278,30 +334,30 @@ struct DecodedBitmap {
 		|| FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
 			WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return result;
 
-	BITMAPINFO bitmapInfo{};
-	bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-	bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(scaledWidth);
-	bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(scaledHeight);
-	bitmapInfo.bmiHeader.biPlanes = 1;
-	bitmapInfo.bmiHeader.biBitCount = 32;
-	bitmapInfo.bmiHeader.biCompression = BI_RGB;
 	void* bits = nullptr;
-	const auto bitmap = ::CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
-	if (bitmap == nullptr || bits == nullptr) {
-		if (bitmap != nullptr) ::DeleteObject(bitmap);
-		return result;
-	}
+	DecodedBitmap decoded(static_cast<int>(scaledWidth), static_cast<int>(scaledHeight), bits);
+	if (!decoded.Handle()) return {};
 	const UINT stride = scaledWidth * 4;
 	const auto byteCount = static_cast<std::size_t>(stride) * scaledHeight;
 	if (byteCount > std::numeric_limits<UINT>::max()
-		|| FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(byteCount), static_cast<BYTE*>(bits)))) {
-		::DeleteObject(bitmap);
-		return result;
-	}
-	result.bitmap = bitmap;
-	result.width = static_cast<int>(scaledWidth);
-	result.height = static_cast<int>(scaledHeight);
-	return result;
+		|| FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(byteCount), static_cast<BYTE*>(bits)))) return {};
+	return decoded;
+}
+
+// Both sources use the same WIC admission and frame limits. A failing codec
+// leaves an empty bitmap, which renders the image's existing fallback text.
+template<class OpenDecoder>
+[[nodiscard]] DecodedBitmap DecodeWicRaster(std::size_t remainingPixels, OpenDecoder open) noexcept
+{
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> DecodedBitmap {
+		cxx::com_pointer<IWICImagingFactory> factory;
+		if (FAILED(factory.CreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER))) return {};
+		cxx::com_pointer<IWICBitmapDecoder> decoder;
+		if (FAILED(open(factory, &decoder))) return {};
+		cxx::com_pointer<IWICBitmapFrameDecode> frame;
+		if (FAILED(decoder->GetFrame(0, &frame))) return {};
+		return DecodeRasterFrame(factory, frame, remainingPixels);
+	}, []() noexcept { return DecodedBitmap{}; });
 }
 
 //! Decodes only after the opened file and allowed-root handles prove the final
@@ -311,13 +367,13 @@ struct DecodedBitmap {
 	std::size_t remainingPixels) noexcept
 {
 	DecodedBitmap result;
-	if (resource.disposition != ResourceDisposition::ResolvedLocal
-		|| resource.resolvedPath.empty() || resource.allowedRoot.empty() || remainingPixels == 0) return result;
+	if (resource.Disposition() != ResourceDisposition::ResolvedLocal
+		|| resource.ResolvedPath().empty() || resource.AllowedRoot().empty() || remainingPixels == 0) return result;
 	try {
-		ScopedHandle root(::CreateFileW(resource.allowedRoot.c_str(), FILE_READ_ATTRIBUTES,
+		ScopedHandle root(::CreateFileW(resource.AllowedRoot().c_str(), FILE_READ_ATTRIBUTES,
 			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 			FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-		ScopedHandle file(::CreateFileW(resource.resolvedPath.c_str(), GENERIC_READ,
+		ScopedHandle file(::CreateFileW(resource.ResolvedPath().c_str(), GENERIC_READ,
 			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
 		if (!root.IsValid() || !file.IsValid()) return result;
@@ -331,19 +387,15 @@ struct DecodedBitmap {
 		const auto finalFile = GetFinalDosPath(file.Get());
 		if (!IsFinalPathInside(finalRoot, finalFile)) return result;
 
-		cxx::com_pointer<IWICImagingFactory> factory;
-		if (FAILED(factory.CreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER))) return result;
-		cxx::com_pointer<IWICBitmapDecoder> decoder;
-		if (FAILED(factory->CreateDecoderFromFileHandle(reinterpret_cast<ULONG_PTR>(file.Get()), nullptr,
-			WICDecodeMetadataCacheOnLoad, &decoder))) return result;
-		cxx::com_pointer<IWICBitmapFrameDecode> frame;
-		if (FAILED(decoder->GetFrame(0, &frame))) return result;
-		result = DecodeRasterFrame(factory, frame, remainingPixels);
+		return DecodeWicRaster(remainingPixels, [&](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+			return factory->CreateDecoderFromFileHandle(reinterpret_cast<ULONG_PTR>(file.Get()), nullptr,
+				WICDecodeMetadataCacheOnLoad, decoder);
+		});
 	}
-	catch (...) {
+	catch (const std::exception&) {
+		// An unavailable final path cannot establish membership of the root.
 		return {};
 	}
-	return result;
 }
 
 [[nodiscard]] DecodedBitmap LoadEncodedRaster(
@@ -351,24 +403,15 @@ struct DecodedBitmap {
 {
 	if (bytes.empty() || bytes.size() > kMaximumEncodedImageBytes
 		|| bytes.size() > std::numeric_limits<DWORD>::max() || remainingPixels == 0) return {};
-	try {
-		cxx::com_pointer<IWICImagingFactory> factory;
-		if (FAILED(factory.CreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER))) return {};
-		cxx::com_pointer<IWICStream> stream;
-		if (FAILED(factory->CreateStream(&stream))
-			|| FAILED(stream->InitializeFromMemory(
-				const_cast<BYTE*>(reinterpret_cast<const BYTE*>(bytes.data())),
-				static_cast<DWORD>(bytes.size())))) return {};
-		cxx::com_pointer<IWICBitmapDecoder> decoder;
-		if (FAILED(factory->CreateDecoderFromStream(stream, nullptr,
-			WICDecodeMetadataCacheOnLoad, &decoder))) return {};
-		cxx::com_pointer<IWICBitmapFrameDecode> frame;
-		if (FAILED(decoder->GetFrame(0, &frame))) return {};
-		return DecodeRasterFrame(factory, frame, remainingPixels);
-	}
-	catch (...) {
-		return {};
-	}
+	cxx::com_pointer<IWICStream> stream;
+	return DecodeWicRaster(remainingPixels, [&](IWICImagingFactory* factory, IWICBitmapDecoder** decoder) {
+		auto status = factory->CreateStream(&stream);
+		if (FAILED(status)) return status;
+		status = stream->InitializeFromMemory(const_cast<BYTE*>(reinterpret_cast<const BYTE*>(bytes.data())),
+			static_cast<DWORD>(bytes.size()));
+		if (FAILED(status)) return status;
+		return factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnLoad, decoder);
+	});
 }
 
 [[nodiscard]] bool ContainsAsciiInsensitive(std::string_view text, std::string_view needle) noexcept
@@ -383,7 +426,16 @@ struct DecodedBitmap {
 		}) != text.end();
 }
 
-struct SvgTextContext {
+struct SvgTextRun;
+
+class SvgTextContext final {
+public:
+	void Apply(std::string_view tag) noexcept;
+	[[nodiscard]] bool IsHidden() const noexcept { return hidden; }
+	[[nodiscard]] SvgTextRun Project(std::wstring text, double outputScaleX, double outputScaleY) const;
+
+private:
+	void ApplyTransform(std::string_view transform) noexcept;
 	double scaleX = 1.0;
 	double scaleY = 1.0;
 	double translateX = 0.0;
@@ -479,7 +531,7 @@ struct SvgTextRun final {
 	return RGB(red, green, blue);
 }
 
-void ApplySvgTransform(SvgTextContext& context, std::string_view transform) noexcept
+void SvgTextContext::ApplyTransform(std::string_view transform) noexcept
 {
 	std::size_t offset = 0;
 	while (offset < transform.size()) {
@@ -500,38 +552,45 @@ void ApplySvgTransform(SvgTextContext& context, std::string_view transform) noex
 			if (secondStart != std::string_view::npos) second = ParseSvgNumber(arguments.substr(secondStart));
 		}
 		if (first && ContainsAsciiInsensitive(name, "translate")) {
-			context.translateX += context.scaleX * *first;
-			context.translateY += context.scaleY * second.value_or(0.0);
+			translateX += scaleX * *first;
+			translateY += scaleY * second.value_or(0.0);
 		} else if (first && ContainsAsciiInsensitive(name, "scale")) {
-			context.scaleX *= *first;
-			context.scaleY *= second.value_or(*first);
+			scaleX *= *first;
+			scaleY *= second.value_or(*first);
 		}
 		offset = close + 1;
 	}
 }
 
-void ApplySvgTextAttributes(SvgTextContext& context, std::string_view tag) noexcept
+void SvgTextContext::Apply(std::string_view tag) noexcept
 {
 	if (const auto value = SvgAttribute(tag, "x")) {
-		if (const auto number = ParseSvgNumber(*value)) context.x = *number;
+		if (const auto number = ParseSvgNumber(*value)) x = *number;
 	}
 	if (const auto value = SvgAttribute(tag, "y")) {
-		if (const auto number = ParseSvgNumber(*value)) context.y = *number;
+		if (const auto number = ParseSvgNumber(*value)) y = *number;
 	}
 	if (const auto value = SvgAttribute(tag, "font-size")) {
-		if (const auto number = ParseSvgNumber(*value)) context.fontSize = *number;
+		if (const auto number = ParseSvgNumber(*value)) fontSize = *number;
 	}
 	if (const auto value = SvgAttribute(tag, "fill")) {
-		if (const auto color = ParseSvgColor(*value)) context.fill = *color;
+		if (const auto color = ParseSvgColor(*value)) fill = *color;
 	}
 	if (const auto value = SvgAttribute(tag, "text-anchor")) {
-		context.anchorMiddle = ContainsAsciiInsensitive(*value, "middle");
-		context.anchorEnd = ContainsAsciiInsensitive(*value, "end");
+		anchorMiddle = ContainsAsciiInsensitive(*value, "middle");
+		anchorEnd = ContainsAsciiInsensitive(*value, "end");
 	}
 	if (const auto value = SvgAttribute(tag, "aria-hidden")) {
-		context.hidden = context.hidden || ContainsAsciiInsensitive(*value, "true");
+		hidden = hidden || ContainsAsciiInsensitive(*value, "true");
 	}
-	if (const auto value = SvgAttribute(tag, "transform")) ApplySvgTransform(context, *value);
+	if (const auto value = SvgAttribute(tag, "transform")) ApplyTransform(*value);
+}
+
+SvgTextRun SvgTextContext::Project(std::wstring text, double outputScaleX, double outputScaleY) const
+{
+	return { std::move(text), (translateX + scaleX * x) * outputScaleX,
+		(translateY + scaleY * y) * outputScaleY, fontSize * std::abs(scaleY) * outputScaleY,
+		fill, anchorMiddle, anchorEnd };
 }
 
 [[nodiscard]] std::wstring DecodeSvgText(std::string_view value)
@@ -560,9 +619,7 @@ void ApplySvgTextAttributes(SvgTextContext& context, std::string_view tag) noexc
 	std::string_view xml, double outputScaleX, double outputScaleY,
 	const std::function<bool()>& isCancelled)
 {
-	struct Frame { std::string name; SvgTextContext context; };
-	std::vector<Frame> stack;
-	stack.push_back({ {}, {} });
+	std::vector<SvgTextContext> stack(1);
 	std::vector<SvgTextRun> runs;
 	std::size_t totalCharacters = 0;
 	std::size_t cursor = 0;
@@ -586,14 +643,14 @@ void ApplySvgTextAttributes(SvgTextContext& context, std::string_view tag) noexc
 		if (nameEnd == std::string_view::npos) break;
 		std::string name(tag.substr(1, nameEnd - 1));
 		std::ranges::transform(name, name.begin(), FoldAscii);
-		auto context = stack.back().context;
-		ApplySvgTextAttributes(context, tag);
-		const bool selfClosing = tag.size() >= 2 && tag[tag.size() - 2] == '/';
-		if (!selfClosing) stack.push_back({ name, context });
+		auto context = stack.back();
+		context.Apply(tag);
+		const bool selfClosing = tag[tag.size() - 2] == '/';
+		if (!selfClosing) stack.push_back(context);
 		const auto textStart = close + 1;
 		const auto nextOpen = xml.find('<', textStart);
 		if (!selfClosing && nextOpen != std::string_view::npos
-			&& (name == "text" || name == "tspan") && !context.hidden) {
+			&& (name == "text" || name == "tspan") && !context.IsHidden()) {
 			auto raw = xml.substr(textStart, nextOpen - textStart);
 			const auto first = raw.find_first_not_of(" \t\r\n");
 			const auto last = raw.find_last_not_of(" \t\r\n");
@@ -603,11 +660,7 @@ void ApplySvgTextAttributes(SvgTextContext& context, std::string_view tag) noexc
 				auto text = DecodeSvgText(trimmed);
 				if (!text.empty()) {
 					if (runs.size() >= 256 || text.size() > 4096 - totalCharacters) return std::nullopt;
-					runs.push_back({std::move(text),
-						(context.translateX + context.scaleX * context.x) * outputScaleX,
-						(context.translateY + context.scaleY * context.y) * outputScaleY,
-						context.fontSize * std::abs(context.scaleY) * outputScaleY,
-						context.fill, context.anchorMiddle, context.anchorEnd});
+					runs.push_back(context.Project(std::move(text), outputScaleX, outputScaleY));
 					totalCharacters += runs.back().text.size();
 				}
 			}
@@ -631,80 +684,41 @@ detail::SvgTextOverlayResult detail::OverlaySvgText(
 		|| destinationStride > static_cast<std::size_t>(kMaximumDecodedImageEdge) * 4
 		|| !std::isfinite(sourceWidth) || !std::isfinite(sourceHeight)
 		|| sourceWidth <= 0.0 || sourceHeight <= 0.0) return detail::SvgTextOverlayResult::Failed;
-	bool cancellationObserved = false;
+	std::optional<SvgTextOverlayResult> stop;
 	const auto cancelled = [&]() {
-		if (!cancellationObserved && isCancelled) cancellationObserved = isCancelled();
-		return cancellationObserved;
+		// Extraction also queries this predicate. Keep a one-shot cancellation
+		// distinct from a broken observer, including inside a pixel scan.
+		if (!stop && isCancelled) {
+			if (!platform::foundation::CallbackBoundary::Try([&] {
+				if (isCancelled()) stop = SvgTextOverlayResult::Cancelled;
+			})) stop = SvgTextOverlayResult::Failed;
+		}
+		return stop.has_value();
 	};
 	try {
-		if (cancelled()) return detail::SvgTextOverlayResult::Cancelled;
+		if (cancelled()) return *stop;
 		const auto runs = ExtractSvgTextRuns(xml, width / sourceWidth, height / sourceHeight, cancelled);
-		if (cancelled()) return detail::SvgTextOverlayResult::Cancelled;
+		if (cancelled()) return *stop;
 		if (!runs) return detail::SvgTextOverlayResult::WorkBudgetExceeded;
 		if (runs->empty()) return detail::SvgTextOverlayResult::Completed;
 		// Stage the whole overlay. A cancellation or exhausted budget must not
 		// expose only a prefix of the SVG's text runs to the image cache.
 		std::vector<BYTE> staged(destination, destination + destinationStride * static_cast<std::size_t>(height));
-		BITMAPINFO info{};
-		info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-		info.bmiHeader.biWidth = width;
-		info.bmiHeader.biHeight = -height;
-		info.bmiHeader.biPlanes = 1;
-		info.bmiHeader.biBitCount = 32;
-		info.bmiHeader.biCompression = BI_RGB;
 		void* maskBits = nullptr;
-		const auto maskBitmap = ::CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &maskBits, nullptr, 0);
-		const auto maskDc = ::CreateCompatibleDC(nullptr);
-		if (maskBitmap == nullptr || maskBits == nullptr || maskDc == nullptr) {
-			if (maskDc != nullptr) ::DeleteDC(maskDc);
-			if (maskBitmap != nullptr) ::DeleteObject(maskBitmap);
-			return detail::SvgTextOverlayResult::Failed;
-		}
-		const auto oldBitmap = ::SelectObject(maskDc, maskBitmap);
-		if (oldBitmap == nullptr || oldBitmap == HGDI_ERROR) {
-			::DeleteDC(maskDc);
-			::DeleteObject(maskBitmap);
-			return detail::SvgTextOverlayResult::Failed;
-		}
-		class MaskResources final {
-			HDC m_dc;
-			HBITMAP m_bitmap;
-			HGDIOBJ m_previousBitmap;
-		public:
-			MaskResources(HDC dcValue, HBITMAP bitmapValue, HGDIOBJ previousValue) noexcept
-				: m_dc(dcValue), m_bitmap(bitmapValue), m_previousBitmap(previousValue) {}
-			MaskResources(const MaskResources&) = delete;
-			MaskResources& operator=(const MaskResources&) = delete;
-			~MaskResources() noexcept
-			{
-				if (m_dc != nullptr) {
-					if (m_previousBitmap != nullptr) ::SelectObject(m_dc, m_previousBitmap);
-					::DeleteDC(m_dc);
-				}
-				if (m_bitmap != nullptr) ::DeleteObject(m_bitmap);
-			}
-		};
-		[[maybe_unused]] const MaskResources resources{ maskDc, maskBitmap, oldBitmap };
-		class SelectedFont final {
-			HDC m_dc;
-			HFONT m_font;
-			HGDIOBJ m_previous;
-		public:
-			SelectedFont(HDC dc, HFONT font, HGDIOBJ previous) noexcept
-				: m_dc(dc), m_font(font), m_previous(previous) {}
-			SelectedFont(const SelectedFont&) = delete;
-			SelectedFont& operator=(const SelectedFont&) = delete;
-			~SelectedFont() noexcept {
-				::SelectObject(m_dc, m_previous);
-				::DeleteObject(m_font);
-			}
-		};
+		const DecodedBitmap maskBitmap(width, height, maskBits);
+		const cxx::ResourceHolder<&::DeleteDC> maskDc{ ::CreateCompatibleDC(nullptr) };
+		if (!maskBitmap.Handle() || !maskDc) return SvgTextOverlayResult::Failed;
+		const auto oldBitmap = ::SelectObject(maskDc, maskBitmap.Handle());
+		if (!oldBitmap || oldBitmap == HGDI_ERROR) return SvgTextOverlayResult::Failed;
+		// Restore the previous selection before destroying its replacement.
+		cxx::ResourceHolder<&::SelectObject> restoreBitmap(maskDc.get());
+		restoreBitmap = oldBitmap;
 		::SetBkMode(maskDc, TRANSPARENT);
 		::SetTextColor(maskDc, RGB(255, 255, 255));
 		const auto maskStride = static_cast<std::size_t>(width) * 4;
 		std::size_t workPixels = 0;
 		for (const auto& run : *runs) {
-			if (cancelled()) return detail::SvgTextOverlayResult::Cancelled;
+			if (cancelled()) return *stop;
 			constexpr double kMaximumSafeCoordinate = static_cast<double>((std::numeric_limits<int>::max)() / 2);
 			const auto& text = run.text;
 			if (!std::isfinite(run.x) || !std::isfinite(run.baseline) || !std::isfinite(run.fontSize)
@@ -714,18 +728,14 @@ detail::SvgTextOverlayResult detail::OverlaySvgText(
 			}
 			const auto fontPixels = static_cast<int>(std::lround((std::clamp)(
 				run.fontSize, 1.0, static_cast<double>(kMaximumDecodedImageEdge))));
-			const auto font = ::CreateFontW(-fontPixels, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+			const cxx::ResourceHolder<&::DeleteObject, HFONT> font{ ::CreateFontW(-fontPixels, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
 				DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-				DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-			if (font == nullptr) {
-				return detail::SvgTextOverlayResult::Failed;
-			}
-			const auto oldFont = ::SelectObject(maskDc, font);
-			if (oldFont == nullptr || oldFont == HGDI_ERROR) {
-				::DeleteObject(font);
-				return detail::SvgTextOverlayResult::Failed;
-			}
-			[[maybe_unused]] const SelectedFont selectedFont(maskDc, font, oldFont);
+				DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI") };
+			if (!font) return SvgTextOverlayResult::Failed;
+			const auto oldFont = ::SelectObject(maskDc, font.get());
+			if (!oldFont || oldFont == HGDI_ERROR) return SvgTextOverlayResult::Failed;
+			cxx::ResourceHolder<&::SelectObject> restoreFont(maskDc.get());
+			restoreFont = oldFont;
 			SIZE extent{};
 			TEXTMETRIC metrics{};
 			const bool measured = ::GetTextExtentPoint32W(maskDc, text.data(), static_cast<int>(text.size()), &extent)
@@ -760,9 +770,7 @@ detail::SvgTextOverlayResult detail::OverlaySvgText(
 				continue;
 			}
 			for (int row = clippedTop; row < clippedBottom; ++row) {
-				if (cancelled()) {
-					return detail::SvgTextOverlayResult::Cancelled;
-				}
+				if (cancelled()) return *stop;
 				std::memset(static_cast<BYTE*>(maskBits) + static_cast<std::size_t>(row) * maskStride
 					+ static_cast<std::size_t>(clippedLeft) * 4, 0,
 					static_cast<std::size_t>(scanWidth) * 4);
@@ -778,11 +786,11 @@ detail::SvgTextOverlayResult detail::OverlaySvgText(
 			const BYTE green = GetGValue(run.fill);
 			const BYTE blue = GetBValue(run.fill);
 			for (int row = clippedTop; row < clippedBottom; ++row) {
-				if (cancelled()) return detail::SvgTextOverlayResult::Cancelled;
+				if (cancelled()) return *stop;
 				auto* target = staged.data() + static_cast<std::size_t>(row) * destinationStride;
 				const auto* mask = static_cast<const BYTE*>(maskBits) + static_cast<std::size_t>(row) * maskStride;
 				for (int column = clippedLeft; column < clippedRight; ++column) {
-					if ((column & 63) == 0 && cancelled()) return detail::SvgTextOverlayResult::Cancelled;
+					if ((column & 63) == 0 && cancelled()) return *stop;
 					const auto index = static_cast<std::size_t>(column) * 4;
 					const BYTE alpha = (std::max)({ mask[index], mask[index + 1], mask[index + 2] });
 					if (alpha == 0) continue;
@@ -794,11 +802,11 @@ detail::SvgTextOverlayResult detail::OverlaySvgText(
 				}
 			}
 		}
-		if (cancelled()) return detail::SvgTextOverlayResult::Cancelled;
+		if (cancelled()) return *stop;
 		std::memcpy(destination, staged.data(), staged.size());
 		return detail::SvgTextOverlayResult::Completed;
 	}
-	catch (...) {
+	catch (const std::exception&) {
 		return detail::SvgTextOverlayResult::Failed;
 	}
 }
@@ -832,13 +840,15 @@ namespace {
 		|| ContainsAsciiInsensitive(xml, "url(\"//")
 		|| static_cast<std::size_t>(std::ranges::count(xml, '<')) > kMaximumSvgElements) return {};
 
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> DecodedBitmap {
 		auto document = lunasvg::Document::loadFromData(xml.data(), xml.size());
 		if (!document) return {};
 		const auto sourceWidth = document->width();
 		const auto sourceHeight = document->height();
 		if (!std::isfinite(sourceWidth) || !std::isfinite(sourceHeight)
 			|| sourceWidth <= 0.0f || sourceHeight <= 0.0f
+			|| static_cast<double>(sourceWidth) > (std::numeric_limits<int>::max)()
+			|| static_cast<double>(sourceHeight) > (std::numeric_limits<int>::max)()
 			|| sourceWidth * sourceHeight > static_cast<float>(kMaximumSourceImagePixels)) return {};
 		auto width = static_cast<int>(std::ceil(sourceWidth));
 		auto height = static_cast<int>(std::ceil(sourceHeight));
@@ -855,19 +865,9 @@ namespace {
 		if (!rendered.valid() || rendered.data() == nullptr
 			|| rendered.stride() < static_cast<std::uint32_t>(width) * 4U) return {};
 
-		BITMAPINFO bitmapInfo{};
-		bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-		bitmapInfo.bmiHeader.biWidth = width;
-		bitmapInfo.bmiHeader.biHeight = -height;
-		bitmapInfo.bmiHeader.biPlanes = 1;
-		bitmapInfo.bmiHeader.biBitCount = 32;
-		bitmapInfo.bmiHeader.biCompression = BI_RGB;
 		void* bits = nullptr;
-		const auto bitmap = ::CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
-		if (bitmap == nullptr || bits == nullptr) {
-			if (bitmap != nullptr) ::DeleteObject(bitmap);
-			return {};
-		}
+		DecodedBitmap bitmap(width, height, bits);
+		if (!bitmap.Handle()) return {};
 		const auto stride = static_cast<std::size_t>(width) * 4;
 		for (int row = 0; row < height; ++row) {
 			std::memcpy(static_cast<BYTE*>(bits) + static_cast<std::size_t>(row) * stride,
@@ -875,26 +875,20 @@ namespace {
 		}
 		const auto overlayResult = detail::OverlaySvgText(static_cast<BYTE*>(bits), width, height,
 			stride, xml, sourceWidth, sourceHeight, kMaximumSvgTextOverlayWorkPixels, isCancelled);
-		if (overlayResult != detail::SvgTextOverlayResult::Completed) {
-			::DeleteObject(bitmap);
-			return {};
-		}
-		return { bitmap, width, height };
-	}
-	catch (...) {
-		return {};
-	}
+		if (overlayResult != detail::SvgTextOverlayResult::Completed) return {};
+		return bitmap;
+	}, []() noexcept { return DecodedBitmap{}; });
 }
 
 [[nodiscard]] DecodedBitmap LoadRemoteImage(
 	const RemoteImageFetchResult& fetched, std::size_t remainingPixels,
 	const std::function<bool()>& isCancelled = {}) noexcept
 {
-	if (!fetched || !fetched.bytes) return {};
-	if (fetched.mediaType == L"image/svg+xml") {
-		return LoadSvgRaster(*fetched.bytes, remainingPixels, isCancelled);
+	if (!fetched) return {};
+	if (fetched.MediaType() == L"image/svg+xml") {
+		return LoadSvgRaster(*fetched.Bytes(), remainingPixels, isCancelled);
 	}
-	return LoadEncodedRaster(*fetched.bytes, remainingPixels);
+	return LoadEncodedRaster(*fetched.Bytes(), remainingPixels);
 }
 
 } // namespace
@@ -903,11 +897,10 @@ CMarkdownPreviewWnd::~CMarkdownPreviewWnd()
 {
 	Close();
 	DeleteFonts();
-	DeletePaintResources();
 	DeleteImages();
 }
 
-bool CMarkdownPreviewWnd::Create(HWND parent)
+bool CMarkdownPreviewWnd::Create(cxx::WindowMessage::Handle parent)
 {
 	if (m_hWnd != nullptr) {
 		return true;
@@ -954,28 +947,18 @@ bool CMarkdownPreviewWnd::Create(HWND parent)
 	RebuildFonts();
 	RebuildPaintResources();
 	RebuildLayout();
-	auto retirement = MarkdownPreviewWorkerRetirement::Instance().TryReserve();
+	auto retirement = MarkdownPreviewWorkerRetirement::TryReserve();
 	if (!retirement) {
 		m_overlayScrollbar.Destroy();
 		::DestroyWindow(m_hWnd);
 		m_hWnd = nullptr;
 		return false;
 	}
-	m_workerState = std::make_shared<WorkerState>();
-	{
-		std::lock_guard lock(m_workerState->mutex);
-		m_workerState->completionTarget = m_hWnd;
-		m_workerState->remoteImageFetcher = m_remoteImageFetcher;
-	}
 	try {
-		const auto state = m_workerState;
-		m_worker = std::jthread([state](std::stop_token stopToken) {
-			WorkerMain(state, stopToken);
-		});
-		m_workerRetirement.emplace(std::move(*retirement));
+		m_worker = std::make_unique<PreviewWorker>(std::move(*retirement), m_hWnd, m_remoteImageFetcher);
 	}
-	catch (...) {
-		m_workerState.reset();
+	catch (const std::exception&) {
+		// Worker-state allocation and thread start share the same rollback.
 		m_overlayScrollbar.Destroy();
 		::DestroyWindow(m_hWnd);
 		m_hWnd = nullptr;
@@ -986,48 +969,87 @@ bool CMarkdownPreviewWnd::Create(HWND parent)
 
 void CMarkdownPreviewWnd::Close() noexcept
 {
+	const auto window = m_hWnd;
+	if (window) ::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+	DetachWindow();
+	if (window) ::DestroyWindow(window);
+}
+
+void CMarkdownPreviewWnd::DetachWindow() noexcept
+{
+	// Explicit close and a parent destroying its children must invalidate the
+	// same observers and posted wakes before another window can be created.
+	auto worker = std::move(m_worker);
+	m_presentationTimer.Stop();
+	m_backpressured = {};
 	ResetTextSelection();
+	m_hWnd = nullptr;
 	m_selectionText.clear();
 	m_findCallback = {}; m_copyCommand = {}; m_copySink = {}; m_workspaceLink = {};
 	m_preparationCallback = {};
 	m_sourceLineCallback = {};
+	m_lastNotifiedSourceLine.reset();
+	m_deferredCompletion.reset();
+	CancelLayoutBuild();
+	m_layoutContinuationPosted = false;
+	m_transientLayout = false;
 	(void)m_nativeSurface.Close();
 	m_nativeSurface.SetSink({});
 	m_nativeSurfaceTarget.reset();
 	(void)m_frameSurface.Close();
 	m_overlayScrollbar.Destroy();
-	StopWorker();
-	m_deferredCompletion.reset();
-	if (m_hWnd != nullptr) {
-		::DestroyWindow(m_hWnd);
-		m_hWnd = nullptr;
-	}
+	m_backBuffer.Reset();
+	worker.reset();
 }
 
-void CMarkdownPreviewWnd::StopWorker() noexcept
+CMarkdownPreviewWnd::WorkerState::WorkerState(
+	cxx::WindowMessage::Handle target, std::shared_ptr<IMarkdownRemoteImageFetcher> fetcher)
+	: m_completionTarget(target), m_remoteImageFetcher(std::move(fetcher))
 {
-	const auto state = std::exchange(m_workerState, nullptr);
-	if (state != nullptr) {
-		std::lock_guard lock(state->mutex);
-		// Detach the completion sink before closing the scheduler. A worker that
-		// already finished parsing may still be between completion and PostMessage;
-		// it must observe no HWND owned by this object after this point.
-		state->completionTarget = nullptr;
-		++state->lifetimeEpoch;
-		state->asyncState.Close();
-		state->pendingWork.reset();
-		state->completedWork.reset();
-		state->completionWakePosted = false;
-	}
-	if (m_worker.joinable()) {
-		m_worker.request_stop();
-		if (state != nullptr) state->condition.notify_all();
-		if (m_workerRetirement) {
-			(void)MarkdownPreviewWorkerRetirement::Instance().Retire(
-				std::move(m_worker), std::move(*m_workerRetirement), state);
-			m_workerRetirement.reset();
+}
+
+CMarkdownPreviewWnd::PreviewWorker::PreviewWorker(MarkdownPreviewWorkerRetirement::Reservation reservation,
+	cxx::WindowMessage::Handle target, std::shared_ptr<IMarkdownRemoteImageFetcher> fetcher)
+	: m_retirement(std::move(reservation))
+	, m_state(std::make_shared<WorkerState>(target, std::move(fetcher)))
+	, m_thread([state = m_state](std::stop_token stopToken) { state->Run(stopToken); })
+{
+}
+
+CMarkdownPreviewWnd::PreviewWorker::~PreviewWorker()
+{
+	m_state->Close();
+	m_thread.request_stop();
+	// The only owner of both the live thread and its preallocated slot.
+	[[maybe_unused]] const auto status = MarkdownPreviewWorkerRetirement::Retire(
+		std::move(m_thread), std::move(m_retirement), std::move(m_state));
+	assert(status == workbench::WorkerRetirementStatus::Retired);
+}
+
+void CMarkdownPreviewWnd::WorkerState::Close() noexcept
+{
+	// Release captured producers and their resources outside the scheduler lock.
+	std::optional<PreviewWorkItem> abandoned;
+	std::optional<PreviewWorkCompletion> unpublished;
+	{
+		std::lock_guard lock(m_mutex);
+		m_completionTarget = nullptr;
+		++m_lifetimeEpoch;
+		m_asyncState.Close();
+		if (m_pendingWork) {
+			abandoned.emplace(std::move(*m_pendingWork));
+			m_pendingWork.reset();
 		}
+		unpublished = std::exchange(m_completedWork, std::nullopt);
+		m_completionWakePosted = false;
 	}
+	m_condition.notify_one();
+}
+
+bool CMarkdownPreviewWnd::WorkerState::IsAttached() noexcept
+{
+	const std::lock_guard lock(m_mutex);
+	return m_completionTarget != nullptr;
 }
 
 void CMarkdownPreviewWnd::SetDocument(Document document)
@@ -1048,13 +1070,10 @@ void CMarkdownPreviewWnd::SetDocument(Document document)
 	m_preparedImages.clear();
 	m_preparedImagePixels = 0;
 	m_layoutImagesPrepared = false;
-	m_renderFailed = false;
 	if (m_transientLayout) {
-		m_imagesDirty = true;
 		m_layoutDirty = true;
 		return;
 	}
-	m_imagesDirty = false;
 	RebuildLayout();
 }
 
@@ -1062,187 +1081,173 @@ bool CMarkdownPreviewWnd::QueueDocument(std::wstring source, ParseOptions option
 	bool truncated, PreviewRenderKey key,
 	std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages)
 {
-	const auto state = m_workerState;
-	if (state == nullptr) return false;
-	{
-		std::lock_guard lock(state->mutex);
-		if (!m_worker.joinable()
-			|| state->asyncState.Queue(key) == PreviewQueueAction::RejectedClosed) return false;
-		// Replacing this optional is the bounded latest-pending-one contract.
-		state->pendingWork = PreviewWorkItem{
-			key, std::move(source), std::move(options), truncated, {}, std::move(workspaceImages) };
-	}
-	m_deferredCompletion.reset();
-	ResetTextSelection();
-	state->condition.notify_one();
-	return true;
+	return QueueWork({ key, std::move(source), std::move(options), truncated, std::move(workspaceImages) });
 }
 
 bool CMarkdownPreviewWnd::QueuePreparedDocument(std::function<Document()> prepare, PreviewRenderKey key)
 {
-	const auto state = m_workerState;
-	if (!state || !prepare) return false;
-	{
-		std::lock_guard lock(state->mutex);
-		if (!m_worker.joinable()
-			|| state->asyncState.Queue(key) == PreviewQueueAction::RejectedClosed) return false;
-		state->pendingWork = PreviewWorkItem{ key, {}, {}, false, std::move(prepare) };
-	}
+	return prepare && QueueWork({ key, std::move(prepare) });
+}
+
+bool CMarkdownPreviewWnd::QueueWork(PreviewWorkItem work)
+{
+	if (!m_worker) return false;
+	const auto state = m_worker->State();
+	if (!state->Queue(std::move(work))) return false;
 	m_deferredCompletion.reset();
 	ResetTextSelection();
-	state->condition.notify_one();
+	return true;
+}
+
+bool CMarkdownPreviewWnd::WorkerState::Queue(PreviewWorkItem work)
+{
+	std::optional<PreviewWorkItem> replaced;
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_asyncState.Queue(work.key) == PreviewQueueAction::RejectedClosed) return false;
+		// Replacing this optional is the bounded latest-pending-one contract.
+		if (m_pendingWork) replaced.emplace(std::move(*m_pendingWork));
+		m_pendingWork.emplace(std::move(work));
+	}
+	m_condition.notify_one();
 	return true;
 }
 
 void CMarkdownPreviewWnd::SetPreparationCallback(std::function<void(PreviewRenderKey, bool)> callback)
 {
-	m_preparationCallback = std::move(callback);
+	m_preparationCallback = callback ? std::make_shared<const PreparationCallback>(std::move(callback)) : nullptr;
 }
 
-void CMarkdownPreviewWnd::WorkerMain(
-	std::shared_ptr<WorkerState> state, std::stop_token stopToken) noexcept
+bool CMarkdownPreviewWnd::WorkerState::Prepare(const PreviewWorkItem& work, const std::stop_token& stop,
+	PreviewWorkCompletion& completion)
+{
+	const PreviewCancellation cancellation(stop, work.key, m_mutex, m_asyncState);
+	if (work.prepare) {
+		if (!platform::foundation::CallbackBoundary::Try([&] { completion.document = work.prepare(); })) return false;
+	} else {
+		completion.document = ParseMarkdown(work.source, work.options);
+	}
+	completion.codeHighlights.resize(completion.document.Blocks().size());
+	completion.inlineStyleRuns.resize(completion.document.Blocks().size());
+	for (std::size_t index = 0; index < completion.document.Blocks().size(); ++index) {
+		if (cancellation.IsCancellationRequested()) return false;
+		const auto& block = completion.document.Blocks()[index];
+		completion.inlineStyleRuns[index] = BuildInlineStyleRuns(block.Text().size(), block.InlineSpans()).TakeRuns();
+		if (block.Kind() == BlockKind::CodeBlock) {
+			completion.codeHighlights[index] = HighlightMarkdownCode(block.Language(), block.Text());
+		}
+		if (block.Kind() == BlockKind::Image && !PrepareImages(block, work, cancellation, completion))
+			return false;
+	}
+	return true;
+}
+
+bool CMarkdownPreviewWnd::WorkerState::PrepareImages(const Block& block, const PreviewWorkItem& work,
+	const platform::request::IRequestCancellation& cancellation, PreviewWorkCompletion& completion)
+{
+	for (const auto& imageNode : block.Images()) {
+		if (cancellation.IsCancellationRequested()) return false;
+		const auto& resource = imageNode.Source();
+		const bool local = resource.Disposition() == ResourceDisposition::ResolvedLocal;
+		const bool remote = resource.Disposition() == ResourceDisposition::ResolvedHttps;
+		const bool workspace = resource.Disposition() == ResourceDisposition::ResolvedWorkspace;
+		if (!local && !remote && !workspace) continue;
+		const auto& identity = resource.ImageIdentity();
+		const auto& fetcher = workspace ? work.workspaceImages : m_remoteImageFetcher;
+		const auto duplicate = std::ranges::find_if(completion.decodedImages,
+			[&resource](const CachedImage& image) { return image.Matches(resource); });
+		if (duplicate != completion.decodedImages.end()
+			|| completion.decodedImages.size() >= kMaximumCachedImages
+			|| completion.decodedImagePixels >= kMaximumDecodedImagePixels) continue;
+		const auto remaining = kMaximumDecodedImagePixels - completion.decodedImagePixels;
+		DecodedBitmap decoded;
+		if (local) {
+			decoded = LoadVerifiedRaster(resource, remaining);
+		} else if (fetcher) {
+			RemoteImageFetchResult fetched;
+			if (!platform::foundation::CallbackBoundary::Try([&] {
+				fetched = fetcher->Fetch(identity, &cancellation);
+			}) || cancellation.IsCancellationRequested()) return false;
+			decoded = LoadRemoteImage(fetched, remaining,
+				[&cancellation] { return cancellation.IsCancellationRequested(); });
+		}
+		const auto& cached = completion.decodedImages.emplace_back(resource,
+			decoded.TransferToCache(), decoded.Width(), decoded.Height());
+		completion.decodedImagePixels += cached.Pixels();
+	}
+	return true;
+}
+
+void CMarkdownPreviewWnd::WorkerState::Run(std::stop_token stopToken) noexcept
 {
 	const ScopedComApartment comApartment;
 	while (!stopToken.stop_requested()) {
-		PreviewWorkItem work;
+		std::optional<PreviewWorkItem> work;
 		{
-			std::unique_lock lock(state->mutex);
-			state->condition.wait(lock, [state, stopToken] {
-				return stopToken.stop_requested() || state->pendingWork.has_value();
+			std::unique_lock lock(m_mutex);
+			// Close changes the predicate under this same mutex, so a shutdown
+			// racing the transition to sleep cannot lose the wake-up.
+			m_condition.wait(lock, [this] {
+				return m_asyncState.Phase() == PreviewAsyncPhase::Closed || m_pendingWork.has_value();
 			});
-			if (stopToken.stop_requested()) return;
-			const auto key = state->asyncState.TakeNext();
-			if (!key || !state->pendingWork || state->pendingWork->key != *key) continue;
-			work = std::move(*state->pendingWork);
-			state->pendingWork.reset();
+			if (m_asyncState.Phase() == PreviewAsyncPhase::Closed) return;
+			const auto key = m_asyncState.TakeNext();
+			if (!key || !m_pendingWork || m_pendingWork->key != *key) continue;
+			work.emplace(std::move(*m_pendingWork));
+			m_pendingWork.reset();
 		}
 
-		PreviewWorkCompletion completion;
-		completion.key = work.key;
-		completion.truncated = work.truncated;
-		CallbackCancellation cancellation([state, stopToken, key = work.key] {
-			if (stopToken.stop_requested()) return true;
-			std::lock_guard lock(state->mutex);
-			return !state->asyncState.IsCurrent(key);
-		});
+		PreviewWorkCompletion completion(work->key, work->truncated);
+		bool prepared;
 		try {
-			completion.document = work.prepare ? work.prepare() : ParseMarkdown(work.source, work.options);
-			completion.codeHighlights.resize(completion.document.blocks.size());
-			completion.inlineStyleRuns.resize(completion.document.blocks.size());
-			for (std::size_t index = 0; index < completion.document.blocks.size(); ++index) {
-				if (stopToken.stop_requested()) break;
-				{
-					std::lock_guard lock(state->mutex);
-					if (!state->asyncState.IsCurrent(work.key)) break;
-				}
-				const auto& block = completion.document.blocks[index];
-				completion.inlineStyleRuns[index] =
-					BuildInlineStyleRuns(block.text.size(), block.inlineSpans).runs;
-				if (block.kind == BlockKind::CodeBlock) {
-					completion.codeHighlights[index] = HighlightMarkdownCode(block.language, block.text);
-				}
-				if (block.kind != BlockKind::Image || block.images.empty()) continue;
-				for (const auto& imageNode : block.images) {
-				const auto& resource = imageNode.source;
-				const bool local = resource.disposition == ResourceDisposition::ResolvedLocal;
-				const bool remote = resource.disposition == ResourceDisposition::ResolvedHttps;
-				const bool workspace = resource.disposition == ResourceDisposition::ResolvedWorkspace;
-				if (!local && !remote && !workspace) continue;
-				const auto& identity = remote ? resource.original : resource.resolvedPath;
-				const auto& fetcher = workspace ? work.workspaceImages : state->remoteImageFetcher;
-				const auto duplicate = std::ranges::find_if(completion.decodedImages,
-					[&resource](const CachedImage& image) { return image.Matches(resource); });
-				if (duplicate != completion.decodedImages.end()
-					|| completion.decodedImages.size() >= kMaximumCachedImages
-					|| completion.decodedImagePixels >= kMaximumDecodedImagePixels) continue;
-				DecodedBitmap decoded;
-				if (local) {
-					decoded = LoadVerifiedRaster(resource,
-						kMaximumDecodedImagePixels - completion.decodedImagePixels);
-				} else if (fetcher) {
-					const auto fetched = fetcher->Fetch(identity, &cancellation);
-					if (cancellation.IsCancellationRequested()) break;
-					decoded = LoadRemoteImage(fetched,
-						kMaximumDecodedImagePixels - completion.decodedImagePixels,
-						[&cancellation] { return cancellation.IsCancellationRequested(); });
-				}
-				CachedImage cached;
-				cached.path = identity;
-				cached.allowedRoot = resource.allowedRoot;
-				cached.bitmap = CachedImage::Adopt(decoded.bitmap);
-				cached.width = decoded.width;
-				cached.height = decoded.height;
-				completion.decodedImages.push_back(std::move(cached));
-				if (decoded.bitmap != nullptr) {
-					completion.decodedImagePixels += static_cast<std::size_t>(decoded.width)
-						* static_cast<std::size_t>(decoded.height);
-				}
-				}
-			}
+			prepared = Prepare(*work, stopToken, completion);
 		}
-		catch (...) {
-			completion.failed = true;
-			completion.document = {};
-			completion.codeHighlights.clear();
-			completion.inlineStyleRuns.clear();
+		catch (const std::exception&) {
+			// Parser, highlighter and cache construction are one transaction.
+			// Drop any partial generation before taking the scheduler lock.
+			prepared = false;
 		}
+		if (!prepared) completion.Fail();
 
-		HWND target = nullptr;
-		std::uint64_t epoch = 0;
-		bool wakeRequired = false;
-		{
-			std::lock_guard lock(state->mutex);
-			const auto action = state->asyncState.Complete(work.key, !completion.failed);
-			if (action == PreviewCompletionAction::DiscardClosed) return;
-			if (action == PreviewCompletionAction::DiscardStale) continue;
-			state->completedWork = std::move(completion);
-			target = state->completionTarget;
-			epoch = state->lifetimeEpoch;
-			wakeRequired = !state->completionWakePosted;
-			state->completionWakePosted = true;
-		}
-		if (!wakeRequired) continue;
-		if (target == nullptr || !::PostMessageW(target, kCommitPreviewWorkMessage,
-			reinterpret_cast<WPARAM>(state.get()), static_cast<LPARAM>(epoch))) {
-			std::lock_guard lock(state->mutex);
-			state->completionWakePosted = false;
-			if (state->completedWork && state->completedWork->key == work.key
-				&& state->lifetimeEpoch == epoch) {
-				state->completedWork.reset();
-				state->asyncState.MarkDeliveryFailed(work.key);
-			}
+		std::lock_guard lock(m_mutex);
+		const auto action = m_asyncState.Complete(work->key, !completion.failed);
+		if (action == PreviewCompletionAction::DiscardClosed) return;
+		if (action == PreviewCompletionAction::DiscardStale) continue;
+		m_completedWork = std::move(completion);
+		if (m_completionWakePosted) continue;
+		// Posting is asynchronous. Keep it under the same lock as detachment so
+		// no worker can retain a copied window handle across Close().
+		if (m_completionTarget && ::PostMessageW(m_completionTarget, kCommitPreviewWorkMessage,
+			cxx::WindowMessage::ToWord(this), cxx::WindowMessage::ToLong(m_lifetimeEpoch))) {
+			m_completionWakePosted = true;
+		} else {
+			m_completedWork.reset();
+			m_asyncState.MarkDeliveryFailed(work->key);
 		}
 	}
 }
 
-void CMarkdownPreviewWnd::CommitCompletedWork(
-	WPARAM completionState, LPARAM completionEpoch)
+std::optional<CMarkdownPreviewWnd::PreviewWorkCompletion>
+CMarkdownPreviewWnd::WorkerState::TakeCompletion(std::uint64_t epoch)
 {
-	const auto state = m_workerState;
-	if (state == nullptr || completionState != reinterpret_cast<WPARAM>(state.get())) return;
-	std::optional<PreviewWorkCompletion> completion;
-	{
-		std::lock_guard lock(state->mutex);
-		state->completionWakePosted = false;
-		if (static_cast<std::uint64_t>(completionEpoch) != state->lifetimeEpoch
-			|| !state->completedWork || !state->asyncState.IsCurrent(state->completedWork->key)) {
-			state->completedWork.reset();
-			return;
-		}
-		completion = std::move(state->completedWork);
-		state->completedWork.reset();
-		state->asyncState.MarkDelivered(completion->key);
+	std::lock_guard lock(m_mutex);
+	m_completionWakePosted = false;
+	if (epoch != m_lifetimeEpoch || !m_completedWork || !m_asyncState.IsCurrent(m_completedWork->key)) {
+		m_completedWork.reset();
+		return std::nullopt;
 	}
-	if (completion->failed) {
-		// A failed parse is a surface-local failure. Keep the current document,
-		// images, and code-highlight generation as the last-good projection.
-		// The scheduler completion is terminal for this request; a later source
-		// revision may still be queued normally.
-		const auto callback = m_preparationCallback;
-		if (callback) callback(completion->key, false);
-		return;
-	}
-	if (m_transientLayout) {
+	m_asyncState.MarkDelivered(m_completedWork->key);
+	return std::exchange(m_completedWork, std::nullopt);
+}
+
+void CMarkdownPreviewWnd::CommitCompletedWork(const WorkerState* sender, std::uint64_t epoch)
+{
+	if (!m_worker) return;
+	const auto state = m_worker->State();
+	if (sender != state.get()) return;
+	auto completion = state->TakeCompletion(epoch);
+	if (!completion) return;
+	if (!completion->failed && m_transientLayout) {
 		// Keep the currently painted line/image generation intact until the drag
 		// commits. A newer completion replaces this one through the scheduler's
 		// latest-result contract.
@@ -1250,27 +1255,38 @@ void CMarkdownPreviewWnd::CommitCompletedWork(
 		m_layoutDirty = true;
 		return;
 	}
-	if (m_frameSurface.IsOpen()
-		&& !m_frameSurface.NotifyContent().Accepted()) {
-		// The frame fence rejected this completion (for example after close or
-		// request-id exhaustion). Do not replace the last-good document.
-		const auto callback = m_preparationCallback;
-		if (callback) callback(completion->key, false);
-		return;
-	}
+	const auto key = completion->key;
+	const bool accepted = AdoptPreparation(std::move(*completion));
+	if (accepted) RebuildLayout();
+	NotifyPreparation(key, accepted);
+}
+
+bool CMarkdownPreviewWnd::AdoptPreparation(PreviewWorkCompletion&& completion)
+{
+	// Preparation commits the model only. Both direct and deferred failures
+	// must leave the previously published document and its images untouched.
+	if (completion.failed || !m_frameSurface.NotifyContent().Accepted()) return false;
 	ResetTextSelection();
 	m_selectionContentCurrent = true;
-	m_document = std::move(completion->document);
-	m_codeHighlights = std::move(completion->codeHighlights);
-	m_inlineStyleRuns = std::move(completion->inlineStyleRuns);
-	m_preparedImages = std::move(completion->decodedImages);
-	m_preparedImagePixels = completion->decodedImagePixels;
+	m_document = std::move(completion.document);
+	m_codeHighlights = std::move(completion.codeHighlights);
+	m_inlineStyleRuns = std::move(completion.inlineStyleRuns);
+	m_preparedImages = std::move(completion.decodedImages);
+	m_preparedImagePixels = completion.decodedImagePixels;
 	m_layoutImagesPrepared = true;
-	m_sourceTruncated = completion->truncated;
-	m_renderFailed = completion->failed;
-	RebuildLayout();
+	m_sourceTruncated = completion.truncated;
+	return true;
+}
+
+void CMarkdownPreviewWnd::NotifyPreparation(PreviewRenderKey key, bool succeeded) noexcept
+{
 	const auto callback = m_preparationCallback;
-	if (callback) callback(completion->key, true);
+	if (!callback || !m_worker) return;
+	const auto lifetime = m_worker->State();
+	// An observer can detach itself, close the window or immediately reopen it.
+	// Close only the offending lifetime if a callback violates its contract.
+	if (!platform::foundation::CallbackBoundary::Try([&] { (*callback)(key, succeeded); })
+		&& lifetime->IsAttached()) Close();
 }
 
 void CMarkdownPreviewWnd::SetSourceTruncated(bool truncated)
@@ -1290,19 +1306,24 @@ void CMarkdownPreviewWnd::SetSourceTruncated(bool truncated)
 	RebuildLayout();
 }
 
+CMarkdownPreviewWnd::Colors::Colors(const theme::ThemePalette& palette)
+	: background(palette.Color(theme::ColorRole::Canvas).ToColorRef())
+	, codeBackground(palette.Color(theme::ColorRole::Raised).ToColorRef())
+	, border(palette.Color(theme::ColorRole::Border).ToColorRef())
+	, primaryText(palette.Color(theme::ColorRole::PrimaryText).ToColorRef())
+	, secondaryText(palette.Color(theme::ColorRole::SecondaryText).ToColorRef())
+	, link(palette.Color(theme::ColorRole::Accent).ToColorRef())
+	// Upstream webview/Markdown CSS leaves native text selection to the platform.
+	, selectionBackground(::GetSysColor(COLOR_HIGHLIGHT))
+	, selectionText(::GetSysColor(COLOR_HIGHLIGHTTEXT))
+{
+}
+
 void CMarkdownPreviewWnd::SetPalette(const theme::ThemePalette& palette)
 {
 	if (m_frameSurface.IsOpen()) (void)m_frameSurface.NotifyLayout();
-	m_colors.background = palette.canvas.ToColorRef();
-	m_colors.codeBackground = palette.raised.ToColorRef();
-	m_colors.border = palette.border.ToColorRef();
-	m_colors.primaryText = palette.primaryText.ToColorRef();
-	m_colors.secondaryText = palette.secondaryText.ToColorRef();
-	m_colors.link = palette.accent.ToColorRef();
-	// Upstream webview/Markdown CSS leaves native text selection to the platform.
-	m_colors.selectionBackground = ::GetSysColor(COLOR_HIGHLIGHT);
-	m_colors.selectionText = ::GetSysColor(COLOR_HIGHLIGHTTEXT);
-	m_overlayColors = workbench::controls::ResolveOverlayScrollbarColors(palette, palette.canvas);
+	m_colors = Colors(palette);
+	m_overlayColors = workbench::controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::Canvas));
 	UpdateOverlayScrollbar();
 	RebuildPaintResources();
 	if (m_hWnd != nullptr) {
@@ -1376,33 +1397,13 @@ void CMarkdownPreviewWnd::Layout(const RECT& bounds, unsigned int dpi, bool tran
 	}
 	std::optional<PreviewRenderKey> preparedKey;
 	if (m_deferredCompletion) {
-		if (m_frameSurface.IsOpen()
-			&& !m_frameSurface.NotifyContent().Accepted()) {
-			// A closed/exhausted frame is a terminal failure, not an indefinitely
-			// deferred generation with no remaining completion owner.
-			const auto key = m_deferredCompletion->key;
-			m_deferredCompletion.reset();
-			const auto callback = m_preparationCallback;
-			if (callback) callback(key, false);
+		auto deferred = std::exchange(m_deferredCompletion, std::nullopt);
+		preparedKey = deferred->key;
+		if (!AdoptPreparation(std::move(*deferred))) {
+			NotifyPreparation(*preparedKey, false);
 			return;
 		}
-		m_imagesDirty = false;
-		ResetTextSelection();
-		m_selectionContentCurrent = true;
-		m_document = std::move(m_deferredCompletion->document);
-		m_codeHighlights = std::move(m_deferredCompletion->codeHighlights);
-		m_inlineStyleRuns = std::move(m_deferredCompletion->inlineStyleRuns);
-		m_preparedImages = std::move(m_deferredCompletion->decodedImages);
-		m_preparedImagePixels = m_deferredCompletion->decodedImagePixels;
-		m_layoutImagesPrepared = true;
-		m_sourceTruncated = m_deferredCompletion->truncated;
-		m_renderFailed = m_deferredCompletion->failed;
-		preparedKey = m_deferredCompletion->key;
-		m_deferredCompletion.reset();
 		m_layoutDirty = true;
-	}
-	if (m_imagesDirty) {
-		m_imagesDirty = false;
 	}
 	if (m_layoutDirty || dpiChanged || widthChanged) {
 		m_layoutDirty = false;
@@ -1411,8 +1412,7 @@ void CMarkdownPreviewWnd::Layout(const RECT& bounds, unsigned int dpi, bool tran
 		UpdateScrollBar();
 		::InvalidateRect(m_hWnd, nullptr, FALSE);
 	}
-	const auto callback = m_preparationCallback;
-	if (preparedKey && callback) callback(*preparedKey, true);
+	if (preparedKey) NotifyPreparation(*preparedKey, true);
 }
 
 void CMarkdownPreviewWnd::Show(bool visible) noexcept
@@ -1426,7 +1426,7 @@ void CMarkdownPreviewWnd::Show(bool visible) noexcept
 	}
 }
 
-LRESULT CALLBACK CMarkdownPreviewWnd::WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CMarkdownPreviewWnd::WindowProc(cxx::WindowMessage::Handle hwnd, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	CMarkdownPreviewWnd* preview = nullptr;
 	if (message == WM_NCCREATE) {
@@ -1438,18 +1438,42 @@ LRESULT CALLBACK CMarkdownPreviewWnd::WindowProc(HWND hwnd, UINT message, WPARAM
 		preview = reinterpret_cast<CMarkdownPreviewWnd*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 	}
 	if (preview != nullptr) {
-		return preview->HandleMessage(message, wParam, lParam);
+		// No observer exception may cross the native procedure. Only close
+		// this binding: a callback can itself detach and create a replacement.
+		return platform::foundation::CallbackBoundary::Invoke([&] {
+			return preview->HandleMessage(message, wParam, lParam);
+		}, [hwnd, preview]() noexcept -> LRESULT {
+			if (::GetWindowLongPtrW(hwnd, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(preview)) {
+				preview->Close();
+			}
+			return 0;
+		});
 	}
 	return ::DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
-LRESULT CMarkdownPreviewWnd::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+void CMarkdownPreviewWnd::RetryBackpressuredFrame(std::uint64_t generation)
 {
-	try { if (HandleSelectionMessage(message, wParam, lParam)) return 0; }
-	catch (...) { Close(); return 0; }
+	// The host callback may destroy this window or publish another layout.
+	if (!m_layoutBuild && !m_transientLayout && m_nativeSurfaceTarget && m_backpressured
+		&& ::IsWindowVisible(m_hWnd) && m_worker) {
+		const auto lifetime = m_worker->State();
+		const auto target = *m_nativeSurfaceTarget;
+		const auto check = m_backpressured;
+		if (check(target) && lifetime->IsAttached() && m_layoutGeneration == generation
+			&& ::IsWindowVisible(m_hWnd)) {
+			// An ordinary paint cannot arm another check.
+			::InvalidateRect(m_hWnd, nullptr, FALSE);
+		}
+	}
+}
+
+LRESULT CMarkdownPreviewWnd::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
+{
+	if (HandleSelectionMessage(message, wParam, lParam)) return 0;
 	switch (message) {
 	case kCommitPreviewWorkMessage:
-		CommitCompletedWork(wParam, lParam);
+		CommitCompletedWork(reinterpret_cast<const WorkerState*>(wParam), static_cast<std::uint64_t>(lParam));
 		return 0;
 
 	case kContinueLayoutBuildMessage:
@@ -1458,34 +1482,17 @@ LRESULT CMarkdownPreviewWnd::HandleMessage(UINT message, WPARAM wParam, LPARAM l
 		return 0;
 
 	case WM_TIMER:
-		if (m_presentationTimer && wParam == m_presentationTimer) {
-			::KillTimer(m_hWnd, std::exchange(m_presentationTimer, 0));
-			if (!m_layoutBuild && !m_transientLayout && m_nativeSurfaceTarget && m_backpressured
-				&& ::IsWindowVisible(m_hWnd) && m_backpressured(*m_nativeSurfaceTarget)) {
-				// An ordinary paint cannot arm another check.
-				::InvalidateRect(m_hWnd, nullptr, FALSE);
-			}
+		if (m_presentationTimer.Matches(wParam)) {
+			m_presentationTimer.Stop();
+			RetryBackpressuredFrame(m_layoutGeneration);
 			return 0;
 		}
 		break;
 
 	case WM_NCDESTROY: {
-		if (m_presentationTimer) ::KillTimer(m_hWnd, std::exchange(m_presentationTimer, 0));
-		m_backpressured = {};
-		ResetTextSelection();
-		m_selectionText.clear();
-		m_findCallback = {}; m_copyCommand = {}; m_copySink = {}; m_workspaceLink = {};
-		CancelLayoutBuild();
-		(void)m_nativeSurface.Close();
-		m_nativeSurface.SetSink({});
-		m_nativeSurfaceTarget.reset();
-		(void)m_frameSurface.Close();
-		m_overlayScrollbar.Destroy();
-		m_backBuffer.Reset();
-		StopWorker();
 		const auto hwnd = m_hWnd;
 		::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-		m_hWnd = nullptr;
+		DetachWindow();
 		return ::DefWindowProcW(hwnd, message, wParam, lParam);
 	}
 
@@ -1666,53 +1673,71 @@ void CMarkdownPreviewWnd::SetSourceLineCallback(std::function<void(std::size_t)>
 
 void CMarkdownPreviewWnd::DeleteFonts() noexcept
 {
-	auto deleteFont = [](HFONT& font) {
-		if (font != nullptr) {
-			::DeleteObject(font);
-			font = nullptr;
+	const auto clearFonts = [](auto& fonts) {
+		for (auto& font : fonts) {
+			if (font) ::DeleteObject(std::exchange(font, nullptr));
 		}
 	};
-	for (auto& font : m_headingFonts) {
-		for (auto& variant : font) deleteFont(variant);
-	}
-	for (auto& font : m_mathFonts) deleteFont(font);
-	for (auto& font : m_bodyFonts) deleteFont(font);
-	for (auto& font : m_codeFonts) deleteFont(font);
+	for (auto& variants : m_headingFonts) clearFonts(variants);
+	clearFonts(m_mathFonts);
+	clearFonts(m_bodyFonts);
+	clearFonts(m_codeFonts);
 }
 
 void CMarkdownPreviewWnd::RebuildPaintResources()
 {
-	DeletePaintResources();
-	m_backgroundBrush = ::CreateSolidBrush(m_colors.background);
-	m_codeBackgroundBrush = ::CreateSolidBrush(m_colors.codeBackground);
-	m_quoteBrush = ::CreateSolidBrush(m_colors.border);
-	m_noticeBrush = ::CreateSolidBrush(m_colors.codeBackground);
-	m_borderBrush = ::CreateSolidBrush(m_colors.border);
-	m_rulePen = ::CreatePen(PS_SOLID, std::max(1, ScaleDip(1)), m_colors.border);
-	m_diagramPen = ::CreatePen(PS_SOLID, std::max(1, ScaleDip(1)), m_colors.secondaryText);
-	m_diagramDottedPen = ::CreatePen(PS_DOT, 1, m_colors.secondaryText);
-	m_diagramThickPen = ::CreatePen(PS_SOLID, std::max(2, ScaleDip(2)), m_colors.secondaryText);
-	m_diagramArrowBrush = ::CreateSolidBrush(m_colors.secondaryText);
+	m_paint.Rebuild(m_colors, std::max(1, ScaleDip(1)), std::max(2, ScaleDip(2)));
 }
 
-void CMarkdownPreviewWnd::DeletePaintResources() noexcept
+void CMarkdownPreviewWnd::PaintResources::Rebuild(const Colors& colors, int ruleWidth, int thickWidth) noexcept
 {
-	auto deleteObject = [](auto& object) {
-		if (object != nullptr) {
-			::DeleteObject(object);
-			object = nullptr;
-		}
-	};
-	deleteObject(m_backgroundBrush);
-	deleteObject(m_codeBackgroundBrush);
-	deleteObject(m_quoteBrush);
-	deleteObject(m_noticeBrush);
-	deleteObject(m_borderBrush);
-	deleteObject(m_rulePen);
-	deleteObject(m_diagramPen);
-	deleteObject(m_diagramDottedPen);
-	deleteObject(m_diagramThickPen);
-	deleteObject(m_diagramArrowBrush);
+	// Return the old palette's quota before allocating any replacements.
+	*this = PaintResources{};
+	m_background = Brush{ ::CreateSolidBrush(colors.background) };
+	m_raised = Brush{ ::CreateSolidBrush(colors.codeBackground) };
+	m_border = Brush{ ::CreateSolidBrush(colors.border) };
+	m_arrow = Brush{ ::CreateSolidBrush(colors.secondaryText) };
+	m_rule = Pen{ ::CreatePen(PS_SOLID, ruleWidth, colors.border) };
+	m_solid = Pen{ ::CreatePen(PS_SOLID, ruleWidth, colors.secondaryText) };
+	m_dotted = Pen{ ::CreatePen(PS_DOT, 1, colors.secondaryText) };
+	m_thick = Pen{ ::CreatePen(PS_SOLID, thickWidth, colors.secondaryText) };
+}
+
+HBRUSH CMarkdownPreviewWnd::PaintResources::Background() const noexcept
+{
+	return m_background ? m_background.get() : static_cast<HBRUSH>(::GetStockObject(WHITE_BRUSH));
+}
+
+HBRUSH CMarkdownPreviewWnd::PaintResources::Raised() const noexcept
+{
+	return m_raised ? m_raised.get() : static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH));
+}
+
+HBRUSH CMarkdownPreviewWnd::PaintResources::Border() const noexcept
+{
+	return m_border ? m_border.get() : static_cast<HBRUSH>(::GetStockObject(GRAY_BRUSH));
+}
+
+HBRUSH CMarkdownPreviewWnd::PaintResources::Arrow() const noexcept
+{
+	return m_arrow ? m_arrow.get() : static_cast<HBRUSH>(::GetStockObject(GRAY_BRUSH));
+}
+
+HPEN CMarkdownPreviewWnd::PaintResources::Rule() const noexcept
+{
+	return m_rule ? m_rule.get() : static_cast<HPEN>(::GetStockObject(BLACK_PEN));
+}
+
+HPEN CMarkdownPreviewWnd::PaintResources::Edge(mermaid::EdgeStyle style) const noexcept
+{
+	HPEN selected = nullptr;
+	switch (style) {
+	case mermaid::EdgeStyle::Solid: selected = m_solid.get(); break;
+	case mermaid::EdgeStyle::Dotted: selected = m_dotted.get(); break;
+	case mermaid::EdgeStyle::Thick: selected = m_thick.get(); break;
+	default: return Rule();
+	}
+	return selected ? selected : static_cast<HPEN>(::GetStockObject(BLACK_PEN));
 }
 
 void CMarkdownPreviewWnd::DeleteImages() noexcept
@@ -1728,14 +1753,14 @@ void CMarkdownPreviewWnd::DeleteCachedImages(std::vector<CachedImage>& images) n
 
 std::size_t CMarkdownPreviewWnd::GetOrLoadImage(const ResourceReference& resource)
 {
-	const bool local = resource.disposition == ResourceDisposition::ResolvedLocal;
-	const bool remote = resource.disposition == ResourceDisposition::ResolvedHttps;
-	if (!local && !remote && resource.disposition != ResourceDisposition::ResolvedWorkspace)
+	const bool local = resource.Disposition() == ResourceDisposition::ResolvedLocal;
+	const bool remote = resource.Disposition() == ResourceDisposition::ResolvedHttps;
+	if (!local && !remote && resource.Disposition() != ResourceDisposition::ResolvedWorkspace)
 		return kInvalidImage;
 	for (std::size_t index = 0; index < m_images.size(); ++index) {
 		const auto& image = m_images[index];
 		if (image.Matches(resource)) {
-			return image.bitmap == nullptr ? kInvalidImage : index;
+			return image.Handle() == nullptr ? kInvalidImage : index;
 		}
 	}
 	// QueueDocument generations decode every admitted local image on their
@@ -1745,16 +1770,11 @@ std::size_t CMarkdownPreviewWnd::GetOrLoadImage(const ResourceReference& resourc
 	if (m_images.size() >= kMaximumCachedImages || m_decodedImagePixels >= kMaximumDecodedImagePixels) {
 		return kInvalidImage;
 	}
-	const auto decoded = LoadVerifiedRaster(resource, kMaximumDecodedImagePixels - m_decodedImagePixels);
-	CachedImage cached;
-	cached.path = resource.resolvedPath;
-	cached.allowedRoot = resource.allowedRoot;
-	cached.bitmap = CachedImage::Adopt(decoded.bitmap);
-	cached.width = decoded.width;
-	cached.height = decoded.height;
-	m_images.push_back(std::move(cached));
-	if (decoded.bitmap == nullptr) return kInvalidImage;
-	m_decodedImagePixels += static_cast<std::size_t>(decoded.width) * static_cast<std::size_t>(decoded.height);
+	auto decoded = LoadVerifiedRaster(resource, kMaximumDecodedImagePixels - m_decodedImagePixels);
+	const auto& cached = m_images.emplace_back(resource,
+		decoded.TransferToCache(), decoded.Width(), decoded.Height());
+	if (!cached.Handle()) return kInvalidImage;
+	m_decodedImagePixels += cached.Pixels();
 	return m_images.size() - 1;
 }
 
@@ -1769,25 +1789,24 @@ void CMarkdownPreviewWnd::RebuildLayout()
 		: CapturePreviewScrollAnchor(m_lines, m_scrollY);
 	RECT client{};
 	::GetClientRect(m_hWnd, &client);
-	LayoutBuildState build;
-	build.generation = ++m_layoutGeneration;
-	build.clientWidth = std::max(0L, client.right - client.left);
 	// markdown.css: body { padding: 0 26px; padding-top: 1em; }
-	build.top = ScaleDip(kPreviewFontSizePx);
-	build.scrollAnchor = scrollAnchor;
-	if (m_layoutImagesPrepared) {
-		build.images = m_preparedImages;
-		build.decodedImagePixels = m_preparedImagePixels;
-	} else {
-		// Direct Document callers can still reuse the current generation. Normal
-		// source updates arrive with worker-decoded resources above.
-		build.images = m_images;
-		build.decodedImagePixels = m_decodedImagePixels;
-	}
-	m_layoutBuild.emplace(std::move(build));
+	// Direct Document callers can reuse the current cache. A worker generation
+	// always begins with its own decoded images and matching pixel budget.
+	m_layoutBuild.emplace(++m_layoutGeneration, std::max(0L, client.right - client.left),
+		ScaleDip(kPreviewFontSizePx), scrollAnchor, m_layoutImagesPrepared ? m_preparedImages : m_images,
+		m_layoutImagesPrepared ? m_preparedImagePixels : m_decodedImagePixels);
 	// Keep WM_SIZE and document commit bounded. The published vectors remain the
 	// last-known-good generation until the coalesced continuation completes.
 	ScheduleLayoutBuildContinuation();
+}
+
+void CMarkdownPreviewWnd::SwapLayoutBuffers(LayoutBuildState& build) noexcept
+{
+	m_lines.swap(build.lines);
+	m_selectionText.swap(build.selectionText);
+	m_images.swap(build.images);
+	m_diagrams.swap(build.diagrams);
+	std::swap(m_decodedImagePixels, build.decodedImagePixels);
 }
 
 void CMarkdownPreviewWnd::ContinueLayoutBuild()
@@ -1796,7 +1815,6 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 	auto& build = *m_layoutBuild;
 	const auto generation = build.generation;
 	const auto sliceStarted = std::chrono::steady_clock::now();
-	std::size_t processedBlocks = 0;
 	const int clientWidth = build.clientWidth;
 	auto& top = build.top;
 	const int leftPadding = ScaleDip(26);
@@ -1804,58 +1822,54 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 
 	const auto dc = ::GetDC(m_hWnd);
 	if (dc != nullptr) {
+		cxx::ResourceHolder<&::ReleaseDC> releaseDc(m_hWnd);
+		releaseDc = dc;
 		// Existing paint data remains the last-known-good generation. Helpers use
 		// the member vectors, so expose staging only while this UI slice executes.
-		m_lines.swap(build.lines);
-		m_selectionText.swap(build.selectionText);
-		m_images.swap(build.images);
-		m_diagrams.swap(build.diagrams);
-		std::swap(m_decodedImagePixels, build.decodedImagePixels);
-		try {
+		SwapLayoutBuffers(build);
+		const bool measured = platform::foundation::CallbackBoundary::Try([&] {
 		const auto lineGap = ScaleDip(kPreviewBlockGapPx);
 		const auto sliceDeadline = sliceStarted + kMaximumLayoutSliceDuration;
+		std::size_t processedBlocks = 0;
 		std::size_t remainingLineBudget = kMaximumWrappedLinesPerSlice;
 		const auto appendLiteralBlock = [&](const Block& literalBlock,
 			const CodeHighlightResult* codeHighlight) {
 			for (;;) {
 				if (!build.wrappedText) {
-					if (build.blockTextOffset > literalBlock.text.size()) return true;
+					if (build.blockTextOffset > literalBlock.Text().size()) return true;
 					const auto start = build.blockTextOffset;
-					const auto end = literalBlock.text.find(L'\n', start);
+					const auto end = literalBlock.Text().find(L'\n', start);
 					const auto length = end == std::wstring::npos
-						? literalBlock.text.size() - start : end - start;
-					const auto sourceLine = literalBlock.sourceLine + build.blockSourceLineOffset;
+						? literalBlock.Text().size() - start : end - start;
+					const auto sourceLine = literalBlock.SourceLine() + build.blockSourceLineOffset;
 					build.blockTextOffset = end == std::wstring::npos
-						? literalBlock.text.size() + 1 : end + 1;
+						? literalBlock.Text().size() + 1 : end + 1;
 					if (end != std::wstring::npos) ++build.blockSourceLineOffset;
 					BeginWrappedTextView(build,
-						std::wstring_view(literalBlock.text).substr(start, length), sourceLine,
+						std::wstring_view(literalBlock.Text()).substr(start, length), sourceLine,
 						FontKind::Code, LineKind::Code, leftPadding,
 						std::max(1, clientWidth - leftPadding - rightPadding), start);
 				}
 				if (!ContinueWrappedText(dc, build, codeHighlight, sliceDeadline,
 					&remainingLineBudget)) return false;
 				m_selectionText += L'\n';
-				if (build.blockTextOffset > literalBlock.text.size()) return true;
+				if (build.blockTextOffset > literalBlock.Text().size()) return true;
 				if (remainingLineBudget == 0 || std::chrono::steady_clock::now() >= sliceDeadline) {
 					return false;
 				}
 			}
 		};
-		while (build.nextBlock < m_document.blocks.size()
+		while (build.nextBlock < m_document.Blocks().size()
 			&& processedBlocks < kMaximumLayoutBlocksPerSlice
 			&& remainingLineBudget > 0) {
 			const auto blockIndex = build.nextBlock;
-			const auto& block = m_document.blocks[blockIndex];
-			const auto* codeHighlight = blockIndex < m_codeHighlights.size()
-				&& m_codeHighlights[blockIndex].has_value()
-				? &*m_codeHighlights[blockIndex] : nullptr;
+			const auto& block = m_document.Blocks()[blockIndex];
 			const auto* inlineRuns = blockIndex < m_inlineStyleRuns.size()
 				? &m_inlineStyleRuns[blockIndex] : nullptr;
 			bool blockComplete = true;
-			switch (block.kind) {
+			switch (block.Kind()) {
 			case BlockKind::Heading: {
-				const auto level = std::clamp(block.level, 1, 6);
+				const auto level = std::clamp(block.Level(), 1, 6);
 				const auto font = static_cast<FontKind>(static_cast<int>(FontKind::Heading1) + level - 1);
 				if (build.blockStage == 0) {
 					// CSS margins collapse, so the heading's 24px top margin replaces the
@@ -1887,29 +1901,29 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 
 			case BlockKind::BulletListItem:
 			case BlockKind::OrderedListItem: {
-				Block renderedListItem = block;
-				switch (block.taskListState) {
+				auto displayMarker = block.Marker();
+				switch (block.TaskState()) {
 				case TaskListState::NotTask:
 					break;
 				case TaskListState::Unchecked:
-					renderedListItem.marker.append(L"\x2610 ");
+					displayMarker.append(L"\x2610 ");
 					break;
 				case TaskListState::Checked:
-					renderedListItem.marker.append(L"\x2611 ");
+					displayMarker.append(L"\x2611 ");
 					break;
 				}
-				const auto indent = leftPadding + ScaleDip(18) * std::max(0, block.level);
+				const auto indent = leftPadding + ScaleDip(18) * std::max(0, block.Level());
 				const auto oldFont = static_cast<HFONT>(::SelectObject(dc, GetFont(FontKind::Body)));
 				SIZE markerExtent{};
-				(void)::GetTextExtentPoint32W(dc, renderedListItem.marker.data(),
-					static_cast<int>(renderedListItem.marker.size()), &markerExtent);
+				(void)::GetTextExtentPoint32W(dc, displayMarker.data(),
+					static_cast<int>(displayMarker.size()), &markerExtent);
 				::SelectObject(dc, oldFont);
 				const auto fullWidth = std::max(1, clientWidth - indent - rightPadding);
 				const auto continuationLeft = indent + markerExtent.cx;
 				if (build.blockStage == 0) {
-					BeginWrappedText(build, renderedListItem, FontKind::Body, LineKind::Text, indent,
+					BeginWrappedText(build, block, FontKind::Body, LineKind::Text, indent,
 						fullWidth, continuationLeft,
-						std::max(1, fullWidth - static_cast<int>(markerExtent.cx)), 0, true);
+						std::max(1, fullWidth - static_cast<int>(markerExtent.cx)), 0, false, nullptr, displayMarker);
 					build.blockStage = 1;
 				}
 				blockComplete = ContinueWrappedText(dc, build, nullptr, sliceDeadline,
@@ -1931,6 +1945,9 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 				break;
 
 			case BlockKind::CodeBlock: {
+				const auto* codeHighlight = blockIndex < m_codeHighlights.size()
+					&& m_codeHighlights[blockIndex].has_value()
+					? &*m_codeHighlights[blockIndex] : nullptr;
 				blockComplete = appendLiteralBlock(block, codeHighlight);
 				if (blockComplete) top += lineGap;
 				break;
@@ -1938,10 +1955,11 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 
 			case BlockKind::Image: {
 				std::vector<std::size_t> imageIndices;
-				imageIndices.reserve(block.images.size());
-				for (const auto& imageNode : block.images) {
-					imageIndices.push_back(GetOrLoadImage(imageNode.source));
-				}
+				imageIndices.reserve(block.Images().size());
+				// Cache admission follows source order, including at the pixel budget.
+				std::ranges::for_each(block.Images(), [this, &imageIndices](const auto& imageNode) {
+					imageIndices.push_back(GetOrLoadImage(imageNode.Source()));
+				});
 				const auto unavailable = std::ranges::find(imageIndices, kInvalidImage);
 				if (!imageIndices.empty() && unavailable == imageIndices.end()) {
 					const int availableWidth = std::max(1, clientWidth - leftPadding - rightPadding);
@@ -1951,8 +1969,8 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 					int rowHeight = 0;
 					for (const auto imageIndex : imageIndices) {
 						const auto& image = m_images[imageIndex];
-						int displayWidth = std::min(image.width, availableWidth);
-						int displayHeight = std::max(1, ::MulDiv(image.height, displayWidth, image.width));
+						int displayWidth = std::min(image.Width(), availableWidth);
+						int displayHeight = std::max(1, ::MulDiv(image.Height(), displayWidth, image.Width()));
 						const int maximumHeight = std::max(1, ScaleDip(520));
 						if (displayHeight > maximumHeight) {
 							displayWidth = std::max(1, ::MulDiv(displayWidth, maximumHeight, displayHeight));
@@ -1964,37 +1982,34 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 							rowLeft = leftPadding;
 							rowHeight = 0;
 						}
-						RenderLine imageLine;
+						RenderLine imageLine(block.SourceLine(), rowTop);
 						imageLine.left = rowLeft;
-						imageLine.top = rowTop;
 						imageLine.height = displayHeight;
 						imageLine.kind = LineKind::Image;
 						imageLine.imageIndex = imageIndex;
 						imageLine.width = displayWidth;
-						imageLine.sourceLine = block.sourceLine;
 						m_lines.push_back(std::move(imageLine));
 						rowLeft += displayWidth + imageGap;
 						rowHeight = std::max(rowHeight, displayHeight);
 					}
 					top = rowTop + rowHeight + lineGap;
 				} else {
-					Block fallback;
-					fallback.sourceLine = block.sourceLine;
 					const auto unavailableIndex = unavailable == imageIndices.end()
 						? 0U : static_cast<std::size_t>(unavailable - imageIndices.begin());
-					const auto* imageNode = unavailableIndex < block.images.size()
-						? &block.images[unavailableIndex] : nullptr;
+					const auto* imageNode = unavailableIndex < block.Images().size()
+						? &block.Images()[unavailableIndex] : nullptr;
 					const auto disposition = imageNode != nullptr
-						? imageNode->source.disposition : ResourceDisposition::Invalid;
-					fallback.text = disposition == ResourceDisposition::ExternalBlocked
+						? imageNode->Source().Disposition() : ResourceDisposition::Invalid;
+					std::wstring fallbackText = disposition == ResourceDisposition::ExternalBlocked
 						|| disposition == ResourceDisposition::UnsafeSchemeBlocked
 						|| disposition == ResourceDisposition::OutsideAllowedRoots
 						? L"Blocked image" : L"Image unavailable";
-					if (imageNode != nullptr && !imageNode->altText.empty()) {
-						fallback.text.append(L": ");
-						fallback.text.append(imageNode->altText);
+					if (imageNode != nullptr && !imageNode->AltText().empty()) {
+						fallbackText.append(L": ");
+						fallbackText.append(imageNode->AltText());
 					}
 					if (build.blockStage == 0) {
+						const auto fallback = Block::Paragraph(std::move(fallbackText), block.SourceLine());
 						BeginWrappedText(build, fallback, FontKind::Body, LineKind::Notice,
 							leftPadding, std::max(1, clientWidth - leftPadding - rightPadding),
 							-1, 0, 0, true);
@@ -2015,23 +2030,17 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 			}
 
 			case BlockKind::FrontMatter:
-				switch (block.frontMatterMode) {
+				switch (block.FrontMatter()) {
 				case FrontMatterMode::Hide:
 					break;
 				case FrontMatterMode::Table:
-					while (build.blockSourceLineOffset < block.frontMatterFields.size()) {
+					while (build.blockSourceLineOffset < block.FrontMatterFields().size()) {
 						if (!build.wrappedText) {
-							const auto& field = block.frontMatterFields[build.blockSourceLineOffset++];
-							Block renderedField;
-							renderedField.kind = BlockKind::Paragraph;
-							renderedField.sourceLine = block.sourceLine;
-							renderedField.text = field.name;
-							renderedField.text.append(L": ");
-							renderedField.text.append(field.value);
-							if (!field.name.empty()) {
-								renderedField.inlineSpans.push_back(
-									{ InlineKind::Strong, 0, field.name.size(), std::nullopt });
-							}
+							const auto& field = block.FrontMatterFields()[build.blockSourceLineOffset++];
+							std::vector<InlineSpan> labels;
+							if (!field.Name().empty()) labels.emplace_back(InlineKind::Strong, 0, field.Name().size());
+							const auto renderedField = Block::StyledParagraph(field.Name() + L": " + field.Value(),
+								block.SourceLine(), std::move(labels));
 							BeginWrappedText(build, renderedField, FontKind::Body, LineKind::Table,
 								leftPadding, std::max(1, clientWidth - leftPadding - rightPadding),
 								-1, 0, 0, true);
@@ -2043,7 +2052,7 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 						}
 						if (remainingLineBudget == 0
 							|| std::chrono::steady_clock::now() >= sliceDeadline) {
-							blockComplete = build.blockSourceLineOffset == block.frontMatterFields.size();
+							blockComplete = build.blockSourceLineOffset == block.FrontMatterFields().size();
 							break;
 						}
 					}
@@ -2061,30 +2070,29 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 			case BlockKind::MermaidDiagram: {
 				if (build.blockStage == 0) {
 					const int width = std::max(1, clientWidth - leftPadding - rightPadding);
-					const bool rendered = block.kind == BlockKind::Math
+					const bool rendered = block.Kind() == BlockKind::Math
 						? AppendDisplayEquation(dc, block, leftPadding, width, build)
 						: AppendMermaidDiagram(dc, block, leftPadding, width, &top);
 					if (rendered) {
 						build.blockStage = 3;
 					} else {
-						Block notice;
-						notice.kind = BlockKind::Paragraph;
-						notice.sourceLine = block.sourceLine;
-						const auto feature = block.kind == BlockKind::Math ? L"Math" : L"Mermaid";
-						switch (block.fallbackKind) {
+						std::wstring noticeText;
+						const auto feature = block.Kind() == BlockKind::Math ? L"Math" : L"Mermaid";
+						switch (block.FallbackKind()) {
 						case NativeFallbackKind::None:
 						case NativeFallbackKind::LiteralSource:
-							notice.text = block.kind == BlockKind::Math
+							noticeText = block.Kind() == BlockKind::Math
 								? std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_MARKDOWN_MATH_SOURCE))
 								: L"Mermaid rendering is unavailable. Showing source.";
 							break;
 						case NativeFallbackKind::UnsupportedSyntax:
-							notice.text = feature + std::wstring(L" syntax is unsupported; showing literal source.");
+							noticeText = feature + std::wstring(L" syntax is unsupported; showing literal source.");
 							break;
 						case NativeFallbackKind::LimitExceeded:
-							notice.text = feature + std::wstring(L" exceeded native limits; showing bounded literal source.");
+							noticeText = feature + std::wstring(L" exceeded native limits; showing bounded literal source.");
 							break;
 						}
+						const auto notice = Block::Paragraph(std::move(noticeText), block.SourceLine());
 						BeginWrappedText(build, notice, FontKind::Body, LineKind::Notice,
 							leftPadding, std::max(1, clientWidth - leftPadding - rightPadding),
 							-1, 0, 0, true);
@@ -2105,65 +2113,45 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 			}
 
 			case BlockKind::HorizontalRule:
-				m_lines.push_back({ {}, {}, leftPadding, top, std::max(ScaleDip(12), 1), FontKind::Body, LineKind::Rule });
-				m_lines.back().sourceLine = block.sourceLine;
-				top += std::max(ScaleDip(12), 1) + lineGap;
+				{
+					auto& rule = m_lines.emplace_back(block.SourceLine(), top);
+					rule.left = leftPadding;
+					rule.height = std::max(ScaleDip(12), 1);
+					rule.kind = LineKind::Rule;
+					top += rule.height + lineGap;
+				}
 				break;
 			}
 			if (!blockComplete) break;
 			if (!m_selectionText.empty()) m_selectionText += L'\n';
-			++build.nextBlock;
-			build.wrappedText.reset();
-			build.blockTextOffset = 0;
-			build.blockSourceLineOffset = 0;
-			build.blockStage = 0;
+			build.FinishBlock();
 			++processedBlocks;
 			if (std::chrono::steady_clock::now() - sliceStarted >= kMaximumLayoutSliceDuration) {
 				break;
 			}
 		}
-		const bool blocksComplete = build.nextBlock == m_document.blocks.size();
-		if (blocksComplete && m_renderFailed) {
-			Block notice;
-			notice.sourceLine = m_document.blocks.empty() ? 0 : m_document.blocks.back().sourceLine;
-			notice.text = L"Markdown preview failed safely while parsing this revision.";
-			AppendWrappedText(dc, notice, FontKind::Body, LineKind::Notice, leftPadding,
-				std::max(1, clientWidth - leftPadding - rightPadding), &top);
-			top += lineGap;
-		}
+		const bool blocksComplete = build.nextBlock == m_document.Blocks().size();
 		if (blocksComplete && m_sourceTruncated) {
-			Block notice;
-			notice.sourceLine = m_document.blocks.empty() ? 0 : m_document.blocks.back().sourceLine;
-			notice.text = L"Preview truncated: showing the first 2 MiB or 200,000 lines.";
+			const auto notice = Block::Paragraph(L"Preview truncated: showing the first 2 MiB or 200,000 lines.",
+				m_document.Blocks().empty() ? 0 : m_document.Blocks().back().SourceLine());
 			AppendWrappedText(dc, notice, FontKind::Body, LineKind::Notice, leftPadding,
 				std::max(1, clientWidth - leftPadding - rightPadding), &top);
 			top += lineGap;
 		}
-		}
-		catch (...) {
-			m_lines.swap(build.lines);
-			m_selectionText.swap(build.selectionText);
-			m_images.swap(build.images);
-			m_diagrams.swap(build.diagrams);
-			std::swap(m_decodedImagePixels, build.decodedImagePixels);
-			::ReleaseDC(m_hWnd, dc);
+		});
+		SwapLayoutBuffers(build);
+		if (!measured) {
 			m_layoutDirty = true;
 			CancelLayoutBuild();
 			return;
 		}
-		m_lines.swap(build.lines);
-		m_selectionText.swap(build.selectionText);
-		m_images.swap(build.images);
-		m_diagrams.swap(build.diagrams);
-		std::swap(m_decodedImagePixels, build.decodedImagePixels);
-		::ReleaseDC(m_hWnd, dc);
 	} else {
 		m_layoutDirty = true;
 		CancelLayoutBuild();
 		return;
 	}
 	if (!m_layoutBuild || m_layoutBuild->generation != generation) return;
-	if (m_layoutBuild->nextBlock != m_document.blocks.size()) {
+	if (m_layoutBuild->nextBlock != m_document.Blocks().size()) {
 		ScheduleLayoutBuildContinuation();
 		return;
 	}
@@ -2199,9 +2187,9 @@ void CMarkdownPreviewWnd::CommitLayoutBuild()
 	// A successful submission can still lose its last frame to a busy
 	// non-blocking swap chain. Coalesce layout changes into one check after
 	// the burst, never a polling timer and never a retry from WM_PAINT.
-	if (m_presentationTimer) ::KillTimer(m_hWnd, std::exchange(m_presentationTimer, 0));
+	m_presentationTimer.Stop();
 	if (m_backpressured && m_nativeSurface.IsRegistered() && ::IsWindowVisible(m_hWnd)) {
-		m_presentationTimer = ::SetTimer(m_hWnd, static_cast<UINT_PTR>(completed.generation), 100, nullptr);
+		(void)m_presentationTimer.Arm(m_hWnd, static_cast<UINT_PTR>(completed.generation), 100);
 	}
 }
 
@@ -2274,7 +2262,12 @@ void CMarkdownPreviewWnd::NotifySourceLineForScroll()
 	const auto sourceLine = SourceLineForPreviewScroll(m_lines, m_scrollY);
 	if (!sourceLine || m_lastNotifiedSourceLine == sourceLine) return;
 	m_lastNotifiedSourceLine = sourceLine;
-	m_sourceLineCallback(*sourceLine);
+	// The scrollbar can enter here without passing through our window procedure.
+	const auto lifetime = m_worker ? m_worker->State() : nullptr;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		const auto callback = m_sourceLineCallback;
+		callback(*sourceLine);
+	}) && lifetime && lifetime->IsAttached()) Close();
 }
 
 void CMarkdownPreviewWnd::Paint(HDC dc, const RECT& paintRect)
@@ -2295,13 +2288,12 @@ void CMarkdownPreviewWnd::Paint(HDC dc, const RECT& paintRect)
 	// scroll bar and glyph runs from visibly tearing during rapid updates.
 	const bool buffered = m_backBuffer.Ensure(dc, width, height);
 	const HDC targetDc = buffered ? m_backBuffer.Dc() : dc;
-	::FillRect(targetDc, &client, m_backgroundBrush != nullptr ? m_backgroundBrush
-		: static_cast<HBRUSH>(::GetStockObject(WHITE_BRUSH)));
+	::FillRect(targetDc, &client, m_paint.Background());
 
 	const auto first = std::lower_bound(m_lines.begin(), m_lines.end(), m_scrollY,
-		[](const RenderLine& line, int scrollY) { return line.top + line.height <= scrollY; });
+		[](const RenderLine& line, int scrollY) { return line.Top() + line.height <= scrollY; });
 	for (auto iterator = first; iterator != m_lines.end(); ++iterator) {
-		const auto top = iterator->top - m_scrollY;
+		const auto top = iterator->Top() - m_scrollY;
 		if (top >= client.bottom) {
 			break;
 		}
@@ -2333,11 +2325,12 @@ bool CMarkdownPreviewWnd::SetNativeSurfaceTarget(
 	const NativeSurfaceTarget& target) noexcept
 {
 	if (target.surfaceId != m_frameSurface.StableSurfaceId()) return false;
+	const auto proposed = target;
 	const auto result = m_nativeSurface.IsRegistered()
-		? m_nativeSurface.Update(target) : m_nativeSurface.Register(target);
+		? m_nativeSurface.Update(proposed) : m_nativeSurface.Register(proposed);
 	if (result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Invalid
 		&& result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Stale) {
-		m_nativeSurfaceTarget = target;
+		m_nativeSurfaceTarget.emplace(proposed);
 	}
 	return result.Accepted();
 }
@@ -2345,15 +2338,8 @@ bool CMarkdownPreviewWnd::SetNativeSurfaceTarget(
 bool CMarkdownPreviewWnd::SetNativeSurfaceVisible(const bool visible) noexcept
 {
 	if (!m_nativeSurfaceTarget) return false;
-	auto target = *m_nativeSurfaceTarget;
-	target.visible = visible;
-	const auto result = m_nativeSurface.IsRegistered()
-		? m_nativeSurface.Update(target) : m_nativeSurface.Register(target);
-	if (result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Invalid
-		&& result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Stale) {
-		m_nativeSurfaceTarget = target;
-	}
-	return result.Accepted();
+	return SetNativeSurfaceTarget(
+		m_nativeSurfaceTarget->WithVisibility(visible, m_nativeSurfaceTarget->minimized));
 }
 
 void CMarkdownPreviewWnd::ClearNativeSurfaceTarget() noexcept
@@ -2372,20 +2358,8 @@ void CMarkdownPreviewWnd::SyncNativeSurfaceSize(
 	const std::uint32_t width, const std::uint32_t height) noexcept
 {
 	if (!m_nativeSurfaceTarget) return;
-	auto target = *m_nativeSurfaceTarget;
-	if (target.width != width || target.height != height) {
-		if (target.layoutEpoch == (std::numeric_limits<std::uint64_t>::max)()) return;
-		if (target.layoutEpoch <= m_nativeSurfaceTarget->layoutEpoch) {
-			target.layoutEpoch = m_nativeSurfaceTarget->layoutEpoch + 1;
-		}
-	}
-	target.width = width;
-	target.height = height;
-	const auto result = m_nativeSurface.IsRegistered()
-		? m_nativeSurface.Update(target) : m_nativeSurface.Register(target);
-	if (result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Invalid
-		&& result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Stale) {
-		m_nativeSurfaceTarget = target;
+	if (const auto target = m_nativeSurfaceTarget->Resized(width, height)) {
+		(void)SetNativeSurfaceTarget(*target);
 	}
 }
 
@@ -2414,16 +2388,17 @@ bool CMarkdownPreviewWnd::AppendMermaidDiagram(HDC dc, const Block& block, int l
 	const auto oldFont = ::SelectObject(dc, font);
 	TEXTMETRICW metrics{};
 	::GetTextMetricsW(dc, &metrics);
-	mermaid::LayoutMetrics layout;
-	layout.lineHeight = std::max<int>(metrics.tmHeight, ScaleDip(16));
-	layout.nodePaddingX = ScaleDip(12);
-	layout.nodePaddingY = ScaleDip(7);
-	layout.rankSeparation = ScaleDip(40);
-	layout.nodeSeparation = ScaleDip(24);
-	layout.minimumNodeWidth = ScaleDip(44);
-	layout.edgeLabelPadding = ScaleDip(4);
+	const mermaid::LayoutMetrics layout{
+		.nodePaddingX = ScaleDip(12),
+		.nodePaddingY = ScaleDip(7),
+		.rankSeparation = ScaleDip(40),
+		.nodeSeparation = ScaleDip(24),
+		.minimumNodeWidth = ScaleDip(44),
+		.lineHeight = std::max<int>(metrics.tmHeight, ScaleDip(16)),
+		.edgeLabelPadding = ScaleDip(4),
+	};
 	mermaid::Diagram diagram;
-	const auto outcome = mermaid::BuildFlowchart(block.text, layout, mermaid::BuildLimits{},
+	const auto outcome = mermaid::BuildFlowchart(block.Text(), layout, mermaid::BuildLimits{},
 		[dc](std::wstring_view label) {
 			SIZE size{};
 			::GetTextExtentPoint32W(dc, label.data(), static_cast<int>(label.size()), &size);
@@ -2437,53 +2412,42 @@ bool CMarkdownPreviewWnd::AppendMermaidDiagram(HDC dc, const Block& block, int l
 	// A diagram wider than the pane would be silently cut off, and this preview
 	// has no horizontal scrolling, so centre what fits and let the caller keep
 	// the literal source when it does not.
-	if (diagram.width > availableWidth) {
+	if (diagram.Width() > availableWidth) {
 		return false;
 	}
 	const auto margin = ScaleDip(8);
 	m_diagrams.push_back(std::move(diagram));
-	RenderLine line;
+	RenderLine line(block.SourceLine(), *top + margin);
 	line.kind = LineKind::Diagram;
 	line.font = FontKind::Body;
-	line.left = left + std::max(0, (availableWidth - m_diagrams.back().width) / 2);
-	line.top = *top + margin;
-	line.width = m_diagrams.back().width;
-	line.height = m_diagrams.back().height;
-	line.sourceLine = block.sourceLine;
+	line.left = left + std::max(0, (availableWidth - m_diagrams.back().Width()) / 2);
+	line.width = m_diagrams.back().Width();
+	line.height = m_diagrams.back().Height();
 	line.diagramIndex = m_diagrams.size() - 1;
 	m_lines.push_back(std::move(line));
-	*top += m_diagrams.back().height + margin * 2;
+	*top += m_diagrams.back().Height() + margin * 2;
 	return true;
 }
 
 void CMarkdownPreviewWnd::DrawDiagram(HDC dc, const mermaid::Diagram& diagram, int left, int top) const
 {
-	const auto fallbackPen = static_cast<HPEN>(::GetStockObject(BLACK_PEN));
-	const auto borderPen = m_rulePen != nullptr ? m_rulePen : fallbackPen;
-	const auto fillBrush = m_codeBackgroundBrush != nullptr ? m_codeBackgroundBrush
-		: static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH));
+	const auto borderPen = m_paint.Rule();
+	const auto fillBrush = m_paint.Raised();
 	// The head has to be the stroke's colour, not the border's, or an arrow
 	// reads as a separate outlined shape sitting at the end of the line.
-	const auto edgeBrush = m_diagramArrowBrush != nullptr ? m_diagramArrowBrush
-		: static_cast<HBRUSH>(::GetStockObject(GRAY_BRUSH));
+	const auto edgeBrush = m_paint.Arrow();
 
 	// Edges first, so a node's fill covers the stub that ends underneath it.
-	for (const auto& edge : diagram.edges) {
-		if (edge.points.size() < 2) continue;
-		HPEN pen = borderPen;
-		switch (edge.style) {
-		case mermaid::EdgeStyle::Solid: pen = m_diagramPen != nullptr ? m_diagramPen : fallbackPen; break;
-		case mermaid::EdgeStyle::Dotted: pen = m_diagramDottedPen != nullptr ? m_diagramDottedPen : fallbackPen; break;
-		case mermaid::EdgeStyle::Thick: pen = m_diagramThickPen != nullptr ? m_diagramThickPen : fallbackPen; break;
+	for (const auto& edge : diagram.Edges()) {
+		if (edge.Points().size() < 2) continue;
+		const auto oldPen = static_cast<HPEN>(::SelectObject(dc, m_paint.Edge(edge.Style())));
+		::MoveToEx(dc, left + edge.Points().front().x, top + edge.Points().front().y, nullptr);
+		for (std::size_t index = 1; index < edge.Points().size(); ++index) {
+			::LineTo(dc, left + edge.Points()[index].x, top + edge.Points()[index].y);
 		}
-		const auto oldPen = static_cast<HPEN>(::SelectObject(dc, pen));
-		::MoveToEx(dc, left + edge.points.front().x, top + edge.points.front().y, nullptr);
-		for (std::size_t index = 1; index < edge.points.size(); ++index) {
-			::LineTo(dc, left + edge.points[index].x, top + edge.points[index].y);
-		}
-		if (edge.arrow) {
-			const auto& tip = edge.points.back();
-			const auto& previous = edge.points[edge.points.size() - 2];
+		if (edge.Arrow()) {
+			const auto& tip = edge.Points().back();
+			const auto& previous = edge.Points()[edge.Points().size() - 2];
 			const double dx = static_cast<double>(tip.x - previous.x);
 			const double dy = static_cast<double>(tip.y - previous.y);
 			const auto length = std::max(1.0, std::sqrt(dx * dx + dy * dy));
@@ -2511,32 +2475,32 @@ void CMarkdownPreviewWnd::DrawDiagram(HDC dc, const mermaid::Diagram& diagram, i
 
 	// Edge labels sit on top of their line, on the page background, so the
 	// stroke does not read through the text.
-	for (const auto& edge : diagram.edges) {
-		if (edge.label.empty()) continue;
+	for (const auto& edge : diagram.Edges()) {
+		if (edge.Label().empty()) continue;
+		const auto center = edge.LabelCenter();
 		SIZE size{};
-		::GetTextExtentPoint32W(dc, edge.label.c_str(), static_cast<int>(edge.label.size()), &size);
+		::GetTextExtentPoint32W(dc, edge.Label().c_str(), static_cast<int>(edge.Label().size()), &size);
 		const auto pad = std::max(2, ScaleDip(3));
 		RECT labelRect{
-			left + edge.labelCenter.x - size.cx / 2 - pad,
-			top + edge.labelCenter.y - size.cy / 2,
-			left + edge.labelCenter.x - size.cx / 2 + size.cx + pad,
-			top + edge.labelCenter.y - size.cy / 2 + size.cy,
+			left + center.x - size.cx / 2 - pad,
+			top + center.y - size.cy / 2,
+			left + center.x - size.cx / 2 + size.cx + pad,
+			top + center.y - size.cy / 2 + size.cy,
 		};
-		::FillRect(dc, &labelRect, m_backgroundBrush != nullptr ? m_backgroundBrush
-			: static_cast<HBRUSH>(::GetStockObject(WHITE_BRUSH)));
+		::FillRect(dc, &labelRect, m_paint.Background());
 		::SetTextColor(dc, m_colors.secondaryText);
 		::TextOutW(dc, labelRect.left + pad, labelRect.top,
-			edge.label.c_str(), static_cast<int>(edge.label.size()));
+			edge.Label().c_str(), static_cast<int>(edge.Label().size()));
 	}
 
-	for (const auto& node : diagram.nodes) {
-		const auto x = left + node.x;
-		const auto y = top + node.y;
-		const auto right = x + node.width;
-		const auto bottom = y + node.height;
+	for (const auto& node : diagram.Nodes()) {
+		const auto x = left + node.X();
+		const auto y = top + node.Y();
+		const auto right = x + node.Width();
+		const auto bottom = y + node.Height();
 		const auto oldPen = static_cast<HPEN>(::SelectObject(dc, borderPen));
 		const auto oldBrush = static_cast<HBRUSH>(::SelectObject(dc, fillBrush));
-		switch (node.shape) {
+		switch (node.Shape()) {
 		case mermaid::NodeShape::Rectangle:
 			(void)::Rectangle(dc, x, y, right, bottom);
 			break;
@@ -2544,21 +2508,21 @@ void CMarkdownPreviewWnd::DrawDiagram(HDC dc, const mermaid::Diagram& diagram, i
 			(void)::RoundRect(dc, x, y, right, bottom, ScaleDip(8), ScaleDip(8));
 			break;
 		case mermaid::NodeShape::Stadium:
-			(void)::RoundRect(dc, x, y, right, bottom, node.height, node.height);
+			(void)::RoundRect(dc, x, y, right, bottom, node.Height(), node.Height());
 			break;
 		case mermaid::NodeShape::Circle:
 			(void)::Ellipse(dc, x, y, right, bottom);
 			break;
 		case mermaid::NodeShape::Rhombus: {
-			POINT points[4] = { { x + node.width / 2, y }, { right, y + node.height / 2 },
-				{ x + node.width / 2, bottom }, { x, y + node.height / 2 } };
+			POINT points[4] = { { x + node.Width() / 2, y }, { right, y + node.Height() / 2 },
+				{ x + node.Width() / 2, bottom }, { x, y + node.Height() / 2 } };
 			(void)::Polygon(dc, points, 4);
 			break;
 		}
 		case mermaid::NodeShape::Hexagon: {
-			const auto notch = std::min(node.width / 4, node.height / 2);
-			POINT points[6] = { { x + notch, y }, { right - notch, y }, { right, y + node.height / 2 },
-				{ right - notch, bottom }, { x + notch, bottom }, { x, y + node.height / 2 } };
+			const auto notch = std::min(node.Width() / 4, node.Height() / 2);
+			POINT points[6] = { { x + notch, y }, { right - notch, y }, { right, y + node.Height() / 2 },
+				{ right - notch, bottom }, { x + notch, bottom }, { x, y + node.Height() / 2 } };
 			(void)::Polygon(dc, points, 6);
 			break;
 		}
@@ -2567,10 +2531,10 @@ void CMarkdownPreviewWnd::DrawDiagram(HDC dc, const mermaid::Diagram& diagram, i
 		::SelectObject(dc, oldPen);
 
 		SIZE size{};
-		::GetTextExtentPoint32W(dc, node.label.c_str(), static_cast<int>(node.label.size()), &size);
+		::GetTextExtentPoint32W(dc, node.Label().c_str(), static_cast<int>(node.Label().size()), &size);
 		::SetTextColor(dc, m_colors.primaryText);
-		::TextOutW(dc, x + (node.width - size.cx) / 2, y + (node.height - size.cy) / 2,
-			node.label.c_str(), static_cast<int>(node.label.size()));
+		::TextOutW(dc, x + (node.Width() - size.cx) / 2, y + (node.Height() - size.cy) / 2,
+			node.Label().c_str(), static_cast<int>(node.Label().size()));
 	}
 	::SelectObject(dc, oldFont);
 }
@@ -2614,16 +2578,14 @@ std::optional<math::Layout> CMarkdownPreviewWnd::MeasureEquation(HDC dc, std::ws
 bool CMarkdownPreviewWnd::AppendDisplayEquation(HDC dc, const Block& block, int left, int width,
 	LayoutBuildState& build)
 {
-	if (block.fallbackKind != NativeFallbackKind::LiteralSource) return false;
-	auto layout = MeasureEquation(dc, block.text, true, build);
+	if (block.FallbackKind() != NativeFallbackKind::LiteralSource) return false;
+	auto layout = MeasureEquation(dc, block.Text(), true, build);
 	if (!layout || layout->width > width) return false;
-	RenderLine line;
-	line.text = block.text;
+	RenderLine line(block.SourceLine(), build.top);
+	line.text = block.Text();
 	line.textOffset = m_selectionText.size();
 	m_selectionText += line.text;
-	line.sourceLine = block.sourceLine;
 	line.left = left + (width - layout->width) / 2;
-	line.top = build.top;
 	line.height = layout->ascent + layout->descent + ScaleDip(8);
 	line.equationBaseline = layout->ascent + ScaleDip(4);
 	line.width = layout->width;
@@ -2660,22 +2622,21 @@ void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) cons
 	RECT client{};
 	::GetClientRect(m_hWnd, &client);
 	if (line.kind == LineKind::Rule) {
-		const auto oldPen = static_cast<HPEN>(::SelectObject(dc, m_rulePen != nullptr ? m_rulePen
-			: static_cast<HPEN>(::GetStockObject(BLACK_PEN))));
+		const auto oldPen = static_cast<HPEN>(::SelectObject(dc, m_paint.Rule()));
 		::MoveToEx(dc, line.left, top + line.height / 2, nullptr);
 		::LineTo(dc, std::max<LONG>(line.left, client.right - ScaleDip(14)), top + line.height / 2);
 		::SelectObject(dc, oldPen);
 		return;
 	}
 	if (line.kind == LineKind::Image) {
-		if (line.imageIndex < m_images.size() && m_images[line.imageIndex].bitmap != nullptr) {
+		if (line.imageIndex < m_images.size() && m_images[line.imageIndex].Handle() != nullptr) {
 			const auto& image = m_images[line.imageIndex];
 			const auto imageDc = ::CreateCompatibleDC(dc);
 			if (imageDc != nullptr) {
 				const auto oldBitmap = static_cast<HBITMAP>(::SelectObject(imageDc, image.Handle()));
 				BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
 				(void)::AlphaBlend(dc, line.left, top, line.width, line.height,
-					imageDc, 0, 0, image.width, image.height, blend);
+					imageDc, 0, 0, image.Width(), image.Height(), blend);
 				::SelectObject(imageDc, oldBitmap);
 				::DeleteDC(imageDc);
 			}
@@ -2690,29 +2651,24 @@ void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) cons
 	}
 	if (line.kind == LineKind::Code) {
 		RECT codeRect{ ScaleDip(6), top, std::max<LONG>(ScaleDip(6), client.right - ScaleDip(6)), top + line.height };
-		::FillRect(dc, &codeRect, m_codeBackgroundBrush != nullptr ? m_codeBackgroundBrush
-			: static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH)));
+		::FillRect(dc, &codeRect, m_paint.Raised());
 	} else if (line.kind == LineKind::Quote) {
 		RECT quoteBar{ ScaleDip(10), top, ScaleDip(13), top + line.height };
-		::FillRect(dc, &quoteBar, m_quoteBrush != nullptr ? m_quoteBrush
-			: static_cast<HBRUSH>(::GetStockObject(GRAY_BRUSH)));
+		::FillRect(dc, &quoteBar, m_paint.Border());
 	} else if (line.kind == LineKind::Notice) {
 		RECT noticeRect{ ScaleDip(8), top, std::max<LONG>(ScaleDip(8), client.right - ScaleDip(8)), top + line.height };
-		::FillRect(dc, &noticeRect, m_noticeBrush != nullptr ? m_noticeBrush
-			: static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH)));
+		::FillRect(dc, &noticeRect, m_paint.Raised());
 	} else if (line.kind == LineKind::TableFill) {
 		// Sized by the table, not by the pane: a GFM table is only as wide as its
 		// columns, so shading the full client width would be wrong.
 		RECT fillRect{ line.left, top, line.left + line.width, top + line.height };
-		::FillRect(dc, &fillRect, m_codeBackgroundBrush != nullptr ? m_codeBackgroundBrush
-			: static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH)));
+		::FillRect(dc, &fillRect, m_paint.Raised());
 		return;
 	} else if (line.kind == LineKind::TableBorderH || line.kind == LineKind::TableBorderV) {
 		RECT ruleRect = line.kind == LineKind::TableBorderH
 			? RECT{ line.left, top, line.left + line.width, top + std::max(1, line.height) }
 			: RECT{ line.left, top, line.left + std::max(1, line.width), top + line.height };
-		::FillRect(dc, &ruleRect, m_borderBrush != nullptr ? m_borderBrush
-			: static_cast<HBRUSH>(::GetStockObject(GRAY_BRUSH)));
+		::FillRect(dc, &ruleRect, m_paint.Border());
 		return;
 	}
 
@@ -2733,8 +2689,7 @@ void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) cons
 		(void)::GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &extent);
 		if (inlineCode) {
 			RECT codeRect{ left - ScaleDip(1), top, left + extent.cx + ScaleDip(1), top + line.height };
-			::FillRect(dc, &codeRect, m_codeBackgroundBrush != nullptr ? m_codeBackgroundBrush
-				: static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH)));
+			::FillRect(dc, &codeRect, m_paint.Raised());
 		}
 		int y = top;
 		if (!line.equations.empty()) {
@@ -2773,13 +2728,13 @@ void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) cons
 	if (!line.codeTokens.empty()) {
 		std::size_t position = 0;
 		for (const auto& token : line.codeTokens) {
-			if (token.start > position) {
-				drawSegment(std::wstring_view(line.text).substr(position, token.start - position),
+			if (token.Start() > position) {
+				drawSegment(std::wstring_view(line.text).substr(position, token.Start() - position),
 					0, false, false);
 			}
-			drawSegment(std::wstring_view(line.text).substr(token.start, token.length),
-				0, false, false, codeTokenColor(token.kind));
-			position = token.start + token.length;
+			drawSegment(std::wstring_view(line.text).substr(token.Start(), token.Length()),
+				0, false, false, codeTokenColor(token.Kind()));
+			position = token.End();
 		}
 		if (position < line.text.size()) {
 			drawSegment(std::wstring_view(line.text).substr(position), 0, false, false);
@@ -2842,12 +2797,11 @@ int CMarkdownPreviewWnd::MeasureRenderLine(HDC dc, const RenderLine& line) const
 
 void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int availableWidth, int* top)
 {
-	if (block.tableRows.empty()) return;
+	if (block.TableRows().empty()) return;
 
-	std::size_t columnCount = 0;
-	for (const auto& row : block.tableRows) {
-		columnCount = std::max(columnCount, row.cells.size());
-	}
+	const auto widest = std::ranges::max_element(block.TableRows(), {},
+		[](const auto& row) { return row.Cells().size(); });
+	const auto columnCount = widest->Cells().size();
 	if (columnCount == 0) return;
 
 	const auto cellPadX = ScaleDip(kPreviewTableCellPadXPx);
@@ -2858,28 +2812,23 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 	// One temporary block per cell keeps the existing wrapping and inline-style
 	// machinery: a cell is just a very narrow paragraph.
 	const auto makeCellBlock = [&block](const TableCell& cell, bool header) {
-		Block cellBlock;
-		cellBlock.kind = BlockKind::Paragraph;
-		cellBlock.sourceLine = block.sourceLine;
-		cellBlock.text = cell.text;
-		cellBlock.inlineSpans = cell.inlineSpans;
-		if (header && !cellBlock.text.empty()) {
-			// GFM header cells are `th`, which markdown.css sets to weight 600.
-			cellBlock.inlineSpans.push_back(
-				{ InlineKind::Strong, 0, cellBlock.text.size(), std::nullopt });
+		auto spans = cell.InlineSpans();
+		if (header && !cell.Text().empty()) {
+			// GFM header cells are th, which markdown.css sets to weight 600.
+			spans.emplace_back(InlineKind::Strong, 0, cell.Text().size());
 		}
-		return cellBlock;
+		return Block::StyledParagraph(cell.Text(), block.SourceLine(), std::move(spans));
 	};
 
 	// Natural content width per column, measured with the face each cell will use.
 	std::vector<int> content(columnCount, 0);
-	for (const auto& row : block.tableRows) {
-		for (std::size_t column = 0; column < row.cells.size(); ++column) {
-			RenderLine probe;
+	for (const auto& row : block.TableRows()) {
+		for (std::size_t column = 0; column < row.Cells().size(); ++column) {
+			RenderLine probe(block.SourceLine(), 0);
 			probe.font = FontKind::Body;
-			const auto cellBlock = makeCellBlock(row.cells[column], row.header);
-			probe.text = cellBlock.text;
-			probe.styleRuns = BuildInlineStyleRuns(probe.text.size(), cellBlock.inlineSpans).runs;
+			const auto cellBlock = makeCellBlock(row.Cells()[column], row.Header());
+			probe.text = cellBlock.Text();
+			probe.styleRuns = BuildInlineStyleRuns(probe.text.size(), cellBlock.InlineSpans()).TakeRuns();
 			content[column] = std::max(content[column], MeasureRenderLine(dc, probe));
 		}
 	}
@@ -2914,13 +2863,11 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 	const auto tableWidth = tableRight - left;
 
 	const auto appendHorizontalRule = [&](int ruleTop) {
-		RenderLine rule;
+		RenderLine rule(block.SourceLine(), ruleTop);
 		rule.kind = LineKind::TableBorderH;
 		rule.left = left;
 		rule.width = tableWidth;
-		rule.top = ruleTop;
 		rule.height = border;
-		rule.sourceLine = block.sourceLine;
 		m_lines.push_back(std::move(rule));
 	};
 
@@ -2929,16 +2876,16 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 
 	const auto lineHeight = GetLineHeight(dc, FontKind::Body);
 	std::size_t bodyRowIndex = 0;
-	for (const auto& row : block.tableRows) {
+	for (const auto& row : block.TableRows()) {
 		const auto rowTop = *top;
-		const auto rowLineKind = row.header ? LineKind::TableHeader : LineKind::Table;
+		const auto rowLineKind = row.Header() ? LineKind::TableHeader : LineKind::Table;
 		const auto rowStart = m_lines.size();
 
 		// The shading is emitted first and in line-height slices so that the row
 		// stays sorted by bottom edge, which is what the paint loop binary-searches
 		// on, and so that it never paints over the text that follows it.
-		const bool shaded = !row.header && (bodyRowIndex % 2) == 1;
-		if (!row.header) ++bodyRowIndex;
+		const bool shaded = !row.Header() && (bodyRowIndex % 2) == 1;
+		if (!row.Header()) ++bodyRowIndex;
 
 		int rowBottom = rowTop + cellPadY;
 		std::vector<std::pair<std::size_t, std::size_t>> cellRanges;
@@ -2947,9 +2894,9 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 		for (std::size_t column = 0; column < columnCount; ++column) {
 			const auto cellStart = m_lines.size();
 			int cellTop = rowTop + cellPadY;
-			if (column < row.cells.size()) {
-				const auto cellBlock = makeCellBlock(row.cells[column], row.header);
-				if (!cellBlock.text.empty()) {
+			if (column < row.Cells().size()) {
+				const auto cellBlock = makeCellBlock(row.Cells()[column], row.Header());
+				if (!cellBlock.Text().empty()) {
 					AppendWrappedText(dc, cellBlock, FontKind::Body, rowLineKind,
 						columnLeft[column] + border + cellPadX, columnWidth[column], &cellTop);
 				}
@@ -2964,8 +2911,8 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 		// Alignment is applied after wrapping, because it needs the measured
 		// width of each produced line rather than the column's width.
 		for (std::size_t column = 0; column < columnCount; ++column) {
-			const auto alignment = column < block.tableAlignments.size()
-				? block.tableAlignments[column] : TableAlignment::Default;
+			const auto alignment = column < block.TableAlignments().size()
+				? block.TableAlignments()[column] : TableAlignment::Default;
 			if (alignment == TableAlignment::Default || alignment == TableAlignment::Left) continue;
 			for (auto index = cellRanges[column].first; index < cellRanges[column].second; ++index) {
 				const auto measured = MeasureRenderLine(dc, m_lines[index]);
@@ -2974,30 +2921,26 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 			}
 		}
 
-		if (row.header || shaded) {
+		if (row.Header() || shaded) {
 			std::vector<RenderLine> shading;
 			for (int offset = 0; offset < rowHeight; offset += lineHeight) {
-				RenderLine fill;
+				RenderLine fill(block.SourceLine(), rowTop + offset);
 				fill.kind = LineKind::TableFill;
 				fill.left = left;
 				fill.width = tableWidth;
-				fill.top = rowTop + offset;
 				fill.height = std::min(lineHeight, rowHeight - offset);
-				fill.sourceLine = block.sourceLine;
 				shading.push_back(std::move(fill));
 			}
 			m_lines.insert(m_lines.begin() + static_cast<std::ptrdiff_t>(shadeStart),
-				shading.begin(), shading.end());
+				std::make_move_iterator(shading.begin()), std::make_move_iterator(shading.end()));
 		}
 
 		for (std::size_t column = 0; column <= columnCount; ++column) {
-			RenderLine rule;
+			RenderLine rule(block.SourceLine(), rowTop);
 			rule.kind = LineKind::TableBorderV;
 			rule.left = columnLeft[column];
 			rule.width = border;
-			rule.top = rowTop;
 			rule.height = rowHeight;
-			rule.sourceLine = block.sourceLine;
 			m_lines.push_back(std::move(rule));
 		}
 
@@ -3005,7 +2948,7 @@ void CMarkdownPreviewWnd::AppendTable(HDC dc, const Block& block, int left, int 
 		// column. The paint loop requires the whole list sorted by bottom edge.
 		std::stable_sort(m_lines.begin() + static_cast<std::ptrdiff_t>(rowStart), m_lines.end(),
 			[](const RenderLine& a, const RenderLine& b) {
-				return a.top + a.height < b.top + b.height;
+				return a.Top() + a.height < b.Top() + b.height;
 			});
 
 		*top = rowTop + rowHeight;
@@ -3033,32 +2976,29 @@ void CMarkdownPreviewWnd::AppendWrappedText(HDC dc, const Block& block, FontKind
 void CMarkdownPreviewWnd::BeginWrappedText(LayoutBuildState& build, const Block& block,
 	FontKind font, LineKind kind, int left, int availableWidth, int continuationLeft,
 	int continuationWidth, std::size_t codeSourceOffset, bool retainText,
-	const std::vector<InlineStyleRun>* preparedRuns)
+	const std::vector<InlineStyleRun>* preparedRuns, std::wstring_view displayMarker)
 {
+	// The marker is short and local to layout. Keep the potentially large
+	// list body as a view into the current document across continuation slices.
+	const auto marker = displayMarker.empty() ? std::wstring_view(block.Marker()) : displayMarker;
 	build.wrappedText.emplace();
 	auto& state = *build.wrappedText;
-	state.markerLength = block.marker.size();
+	state.markerLength = marker.size();
 	if (retainText) {
-		state.ownedText = block.marker;
-		state.ownedText.append(block.text);
+		state.ownedText = marker;
+		state.ownedText.append(block.Text());
 		state.text = state.ownedText;
-	} else if (!block.marker.empty()) {
-		state.marker = block.marker;
-		state.body = block.text;
+	} else if (!marker.empty()) {
+		state.marker = marker;
+		state.body = block.Text();
 		state.segmented = true;
 	} else {
-		state.text = block.text;
+		state.text = block.Text();
 	}
-	std::vector<InlineSpan> spans = block.inlineSpans;
-	for (auto& span : spans) {
-		span.start += block.marker.size();
-	}
-	const auto textSize = state.segmented
-		? state.marker.size() + state.body.size() : state.text.size();
-	if (preparedRuns != nullptr && block.marker.empty() && !retainText) {
+	if (preparedRuns != nullptr && marker.empty() && !retainText) {
 		state.preparedRuns = preparedRuns;
 	} else {
-		state.normalizedRuns = BuildInlineStyleRuns(textSize, spans).runs;
+		state.normalizedRuns = BuildInlineStyleRuns(state.Size(), block.InlineSpans(), marker.size()).TakeRuns();
 	}
 	state.font = font;
 	state.kind = kind;
@@ -3066,12 +3006,8 @@ void CMarkdownPreviewWnd::BeginWrappedText(LayoutBuildState& build, const Block&
 	state.availableWidth = std::max(1, availableWidth);
 	state.continuationLeft = continuationLeft;
 	state.continuationWidth = continuationWidth;
-	state.nextForcedBreak = state.segmented ? state.marker.find(L'\n') : state.text.find(L'\n');
-	if (state.segmented && state.nextForcedBreak == std::wstring::npos) {
-		const auto bodyBreak = state.body.find(L'\n');
-		if (bodyBreak != std::wstring::npos) state.nextForcedBreak = state.marker.size() + bodyBreak;
-	}
-	state.sourceLine = block.sourceLine;
+	state.nextForcedBreak = state.FindBreak(0);
+	state.sourceLine = block.SourceLine();
 	state.codeSourceOffset = codeSourceOffset;
 }
 
@@ -3082,14 +3018,62 @@ void CMarkdownPreviewWnd::BeginWrappedTextView(LayoutBuildState& build, std::wst
 	build.wrappedText.emplace();
 	auto& state = *build.wrappedText;
 	state.text = text;
-	state.normalizedRuns = BuildInlineStyleRuns(text.size(), {}).runs;
+	state.normalizedRuns = BuildInlineStyleRuns(text.size(), {}).TakeRuns();
 	state.font = font;
 	state.kind = kind;
 	state.left = left;
 	state.availableWidth = std::max(1, availableWidth);
-	state.nextForcedBreak = text.find(L'\n');
+	state.nextForcedBreak = state.FindBreak(0);
 	state.sourceLine = sourceLine;
 	state.codeSourceOffset = codeSourceOffset;
+}
+
+std::size_t CMarkdownPreviewWnd::WrappedTextBuildState::Size() const noexcept
+{
+	return segmented ? marker.size() + body.size() : text.size();
+}
+
+wchar_t CMarkdownPreviewWnd::WrappedTextBuildState::At(std::size_t offset) const noexcept
+{
+	if (!segmented) return text[offset];
+	return offset < marker.size()
+		? marker[offset] : body[offset - marker.size()];
+}
+
+std::size_t CMarkdownPreviewWnd::WrappedTextBuildState::FindBreak(std::size_t offset) const noexcept
+{
+	if (!segmented) return text.find(L'\n', offset);
+	if (offset < marker.size()) {
+		const auto markerBreak = marker.find(L'\n', offset);
+		if (markerBreak != std::wstring::npos) return markerBreak;
+		offset = marker.size();
+	}
+	const auto bodyBreak = body.find(L'\n', offset - marker.size());
+	return bodyBreak == std::wstring::npos
+		? std::wstring::npos : marker.size() + bodyBreak;
+}
+
+std::wstring CMarkdownPreviewWnd::WrappedTextBuildState::CopyRange(std::size_t offset, std::size_t length) const
+{
+	if (!segmented) return std::wstring(text.substr(offset, length));
+	std::wstring result;
+	result.reserve(length);
+	if (offset < marker.size()) {
+		const auto fromMarker = std::min(length, marker.size() - offset);
+		result.append(marker, offset, fromMarker);
+		offset += fromMarker;
+		length -= fromMarker;
+	}
+	if (length != 0) result.append(body.substr(offset - marker.size(), length));
+	return result;
+}
+
+void CMarkdownPreviewWnd::WrappedTextBuildState::Advance(std::size_t next) noexcept
+{
+	start = next;
+	if (nextForcedBreak != std::wstring::npos && start > nextForcedBreak) {
+		nextForcedBreak = FindBreak(start);
+	}
 }
 
 bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
@@ -3099,38 +3083,6 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 	if (!build.wrappedText) return true;
 	if (remainingLineBudget == nullptr || *remainingLineBudget == 0) return false;
 	auto& state = *build.wrappedText;
-	const auto textSize = [&]() noexcept {
-		return state.segmented ? state.marker.size() + state.body.size() : state.text.size();
-	};
-	const auto charAt = [&](std::size_t offset) noexcept -> wchar_t {
-		if (!state.segmented) return state.text[offset];
-		return offset < state.marker.size()
-			? state.marker[offset] : state.body[offset - state.marker.size()];
-	};
-	const auto findBreak = [&](std::size_t offset) noexcept {
-		if (!state.segmented) return state.text.find(L'\n', offset);
-		if (offset < state.marker.size()) {
-			const auto markerBreak = state.marker.find(L'\n', offset);
-			if (markerBreak != std::wstring::npos) return markerBreak;
-			offset = state.marker.size();
-		}
-		const auto bodyBreak = state.body.find(L'\n', offset - state.marker.size());
-		return bodyBreak == std::wstring::npos
-			? std::wstring::npos : state.marker.size() + bodyBreak;
-	};
-	const auto copyRange = [&](std::size_t offset, std::size_t length) {
-		if (!state.segmented) return std::wstring(state.text.substr(offset, length));
-		std::wstring result;
-		result.reserve(length);
-		if (offset < state.marker.size()) {
-			const auto markerLength = std::min(length, state.marker.size() - offset);
-			result.append(state.marker, offset, markerLength);
-			offset += markerLength;
-			length -= markerLength;
-		}
-		if (length != 0) result.append(state.body.substr(offset - state.marker.size(), length));
-		return result;
-	};
 	const auto selectedFont = GetFont(state.font);
 	const auto oldFont = ::SelectObject(dc, selectedFont);
 	const auto lineHeight = GetLineHeight(dc, state.font);
@@ -3142,7 +3094,7 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 	int currentWidth = state.start == 0 || state.continuationLeft < 0
 		? state.availableWidth : std::max(1, state.continuationWidth);
 	do {
-		const auto remaining = textSize() - state.start;
+		const auto remaining = state.Size() - state.start;
 		const auto forcedLength = state.nextForcedBreak == std::wstring::npos
 			? remaining : std::min(remaining, state.nextForcedBreak - state.start);
 		std::size_t length = forcedLength;
@@ -3166,7 +3118,7 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 				} else if (state.start + probeLength <= state.marker.size()) {
 					probeData = state.marker.data() + state.start;
 				} else {
-					probeStorage = copyRange(state.start, probeLength);
+					probeStorage = state.CopyRange(state.start, probeLength);
 					probeData = probeStorage.data();
 				}
 				(void)::GetTextExtentExPointW(dc, probeData,
@@ -3186,7 +3138,7 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 			}
 			if (length < forcedLength) {
 				std::size_t breakAt = length;
-				while (breakAt > 0 && !IsWrapSpace(charAt(state.start + breakAt - 1))) {
+				while (breakAt > 0 && !IsWrapSpace(state.At(state.start + breakAt - 1))) {
 					--breakAt;
 				}
 				if (breakAt > 0) {
@@ -3197,7 +3149,7 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 		// `forcedLength` stops measurement at the next GFM hard line break. Keep
 		// its index across wrapped rows so a newline-free long block is scanned
 		// once, not once per output row.
-		while (length > 0 && IsWrapSpace(charAt(state.start + length - 1))) {
+		while (length > 0 && IsWrapSpace(state.At(state.start + length - 1))) {
 			--length;
 		}
 		const auto& styleRuns = state.preparedRuns ? *state.preparedRuns : state.normalizedRuns;
@@ -3213,34 +3165,32 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 			if (last->start > state.start) {
 				length = last->start - state.start;
 			} else if (!codeHighlight && state.kind != LineKind::Table) {
-				wholeEquation = MeasureEquation(dc, copyRange(state.start, last->length), false, build);
+				wholeEquation = MeasureEquation(dc, state.CopyRange(state.start, last->length), false, build);
 				// If layout fails, keep wrapping the literal as normal text.
 				if (wholeEquation && wholeEquation->width <= currentWidth) length = last->length;
 			}
 		}
 		const auto sourceStart = state.start;
-		auto nextStart = std::min(textSize(), state.start + std::max<std::size_t>(1, length));
-		while (nextStart < textSize()
-			&& (IsWrapSpace(charAt(nextStart)) || charAt(nextStart) == L'\n')) ++nextStart;
-		RenderLine renderLine;
+		auto nextStart = std::min(state.Size(), state.start + std::max<std::size_t>(1, length));
+		while (nextStart < state.Size()
+			&& (IsWrapSpace(state.At(nextStart)) || state.At(nextStart) == L'\n')) ++nextStart;
+		RenderLine renderLine(state.sourceLine, build.top);
 		renderLine.textOffset = m_selectionText.size();
 		if (state.kind == LineKind::Text || state.kind == LineKind::Quote) {
 			renderLine.blockIndex = build.nextBlock;
 			renderLine.blockOffset = state.start;
 			renderLine.markerLength = state.markerLength;
 		}
-		renderLine.text = copyRange(state.start, length);
-		m_selectionText += copyRange(sourceStart, nextStart - sourceStart);
+		renderLine.text = state.CopyRange(state.start, length);
+		m_selectionText += state.CopyRange(sourceStart, nextStart - sourceStart);
 		renderLine.styleRuns = ClipInlineStyleRuns(styleRuns, state.start, length);
 		renderLine.left = currentLeft;
-		renderLine.top = build.top;
 		renderLine.height = lineHeight;
 		renderLine.font = state.font;
 		renderLine.kind = state.kind;
-		renderLine.sourceLine = state.sourceLine;
 		if (codeHighlight != nullptr) {
 			renderLine.codeTokens = ClipCodeHighlightTokens(
-				codeHighlight->tokens, state.codeSourceOffset + state.start, length);
+				codeHighlight->Tokens(), state.codeSourceOffset + state.start, length);
 		}
 		if (!codeHighlight && state.kind != LineKind::Table) {
 			int above = textMetrics.tmAscent, below = textMetrics.tmDescent;
@@ -3267,11 +3217,8 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 		--*remainingLineBudget;
 		// Finish the row even if it exhausted the slice. Resuming at end
 		// would enter the do-loop again and append a phantom empty line.
-		if (nextStart == textSize()) break;
-		state.start = nextStart;
-		if (state.nextForcedBreak != std::wstring::npos && state.start > state.nextForcedBreak) {
-			state.nextForcedBreak = findBreak(state.start);
-		}
+		if (nextStart == state.Size()) break;
+		state.Advance(nextStart);
 		if (state.continuationLeft >= 0) {
 			currentLeft = state.continuationLeft;
 			currentWidth = std::max(1, state.continuationWidth);

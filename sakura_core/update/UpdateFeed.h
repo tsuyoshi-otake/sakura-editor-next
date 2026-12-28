@@ -22,10 +22,10 @@ namespace update {
 //! `GIT_REMOTE_ORIGIN_URL`, so a fork that renames itself keeps checking its own
 //! releases rather than a hard-coded repository's.
 struct GitHubRepositoryRef final {
-	std::wstring owner;
-	std::wstring repository;
+	const std::wstring owner;
+	const std::wstring repository;
 
-	[[nodiscard]] bool operator==(const GitHubRepositoryRef&) const = default;
+	friend bool operator==(const GitHubRepositoryRef&, const GitHubRepositoryRef&) = default;
 };
 
 //! Accepts the spellings `git remote` produces for a GitHub HTTPS or SSH
@@ -60,18 +60,28 @@ enum class EUpdateFeedOutcome : std::uint8_t {
 	ResponseTooLarge,
 };
 
-struct UpdateFeedResult final {
-	EUpdateFeedOutcome outcome = EUpdateFeedOutcome::InvalidResponse;
-	//! Present only for `UpdateAvailable`.
-	std::optional<Update> update;
-	std::wstring diagnostic;
+class UpdateFeedResult final {
+public:
+	UpdateFeedResult(EUpdateFeedOutcome outcome, std::optional<Update> update, std::wstring diagnostic)
+		: m_outcome(outcome), m_update(std::move(update)), m_diagnostic(std::move(diagnostic)) {}
 
-	[[nodiscard]] bool operator==(const UpdateFeedResult&) const = default;
+	[[nodiscard]] EUpdateFeedOutcome Outcome() const noexcept { return m_outcome; }
+	[[nodiscard]] const std::optional<Update>& Candidate() const noexcept { return m_update; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+
+	[[nodiscard]] std::optional<Update> TakeCandidate() && noexcept { return std::move(m_update); }
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
+	friend bool operator==(const UpdateFeedResult&, const UpdateFeedResult&) = default;
+
+private:
+	EUpdateFeedOutcome m_outcome;
+	std::optional<Update> m_update;
+	std::wstring m_diagnostic;
 };
 
 struct UpdateFeedRequest final {
-	UpdateVersion currentVersion;
-	std::wstring architecture = L"x64";
+	const UpdateVersion currentVersion;
+	const std::wstring architecture = L"x64";
 };
 
 //! Parses a `releases/latest` object, or a `releases` array from which the

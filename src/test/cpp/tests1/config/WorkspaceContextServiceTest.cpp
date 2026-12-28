@@ -6,9 +6,11 @@
  */
 
 #include "pch.h"
+#include "TestSubscription.h"
 
 #include "config/CWorkspaceContextService.h"
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,7 +32,7 @@ Uri ParseUri(const wchar_t* text)
 {
 	auto parsed = Uri::Parse(text);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 WorkspaceContextOperation Operation(const char* operationId, std::optional<std::uint64_t> expectedRevision = std::nullopt)
@@ -50,12 +52,12 @@ WorkspaceFolderDescriptor WorkspaceFolder(const wchar_t* uri, const wchar_t* nam
 
 void ExpectStable(const WorkspaceContextSnapshot& expected, const WorkspaceContextSnapshot& actual)
 {
-	EXPECT_EQ(expected.generation, actual.generation);
-	EXPECT_EQ(expected.revision, actual.revision);
-	EXPECT_EQ(expected.kind, actual.kind);
-	EXPECT_EQ(expected.workspaceIdentityKey, actual.workspaceIdentityKey);
-	EXPECT_EQ(expected.workspaceConfigUri.has_value(), actual.workspaceConfigUri.has_value());
-	EXPECT_EQ(expected.folders.size(), actual.folders.size());
+	EXPECT_EQ(expected.Generation(), actual.Generation());
+	EXPECT_EQ(expected.Revision(), actual.Revision());
+	EXPECT_EQ(expected.Kind(), actual.Kind());
+	EXPECT_EQ(expected.IdentityKey(), actual.IdentityKey());
+	EXPECT_EQ(expected.WorkspaceConfigUri().has_value(), actual.WorkspaceConfigUri().has_value());
+	EXPECT_EQ(expected.Folders().size(), actual.Folders().size());
 }
 
 TEST(WorkspaceContextService, InitialEmptySnapshotUsesOnlyTheSuppliedEmptyWindowIdentity)
@@ -63,12 +65,12 @@ TEST(WorkspaceContextService, InitialEmptySnapshotUsesOnlyTheSuppliedEmptyWindow
 	CWorkspaceContextService service(L"window-alpha", 7);
 	const auto snapshot = service.Snapshot();
 
-	EXPECT_EQ(7U, snapshot.generation);
-	EXPECT_EQ(0U, snapshot.revision);
-	EXPECT_EQ(EWorkspaceKind::Empty, snapshot.kind);
-	EXPECT_FALSE(snapshot.workspaceConfigUri);
-	EXPECT_TRUE(snapshot.folders.empty());
-	EXPECT_EQ(L"empty:12:window-alpha", snapshot.workspaceIdentityKey);
+	EXPECT_EQ(7U, snapshot.Generation());
+	EXPECT_EQ(0U, snapshot.Revision());
+	EXPECT_EQ(EWorkspaceKind::Empty, snapshot.Kind());
+	EXPECT_FALSE(snapshot.WorkspaceConfigUri());
+	EXPECT_TRUE(snapshot.Folders().empty());
+	EXPECT_EQ(L"empty:12:window-alpha", snapshot.IdentityKey());
 }
 
 TEST(WorkspaceContextService, FolderAliasesHaveOneIdentityAndContextChangesResetIdentity)
@@ -76,20 +78,20 @@ TEST(WorkspaceContextService, FolderAliasesHaveOneIdentityAndContextChangesReset
 	CWorkspaceContextService service(L"window-alpha");
 	auto first = service.SetFolder(Folder("folder", L"file:///C:/Repo", L"Repo"));
 	ASSERT_EQ(EWorkspaceContextOutcome::Succeeded, first.outcome);
-	const auto identity = first.snapshot.workspaceIdentityKey;
-	ASSERT_EQ(1U, first.snapshot.folders.size());
-	EXPECT_EQ(L"/C:/Repo", first.snapshot.folders.front().uri.Path());
+	const auto identity = first.snapshot.IdentityKey();
+	ASSERT_EQ(1U, first.snapshot.Folders().size());
+	EXPECT_EQ(L"/C:/Repo", first.snapshot.Folders().front().uri.Path());
 	auto alias = service.SetFolder(Folder("folder-alias", L"file://localhost/c:/repo", L"Repo", 1));
 	EXPECT_EQ(EWorkspaceContextOutcome::NotApplicable, alias.outcome);
 	EXPECT_EQ(1U, alias.revision);
-	EXPECT_EQ(identity, alias.snapshot.workspaceIdentityKey);
-	ASSERT_EQ(1U, alias.snapshot.folders.size());
-	EXPECT_EQ(L"/C:/Repo", alias.snapshot.folders.front().uri.Path());
+	EXPECT_EQ(identity, alias.snapshot.IdentityKey());
+	ASSERT_EQ(1U, alias.snapshot.Folders().size());
+	EXPECT_EQ(L"/C:/Repo", alias.snapshot.Folders().front().uri.Path());
 
 	auto changed = service.SetFolder(Folder("changed", L"file:///C:/Other", L"Other", 1));
 	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, changed.outcome);
 	EXPECT_EQ(2U, changed.revision);
-	EXPECT_NE(identity, changed.snapshot.workspaceIdentityKey);
+	EXPECT_NE(identity, changed.snapshot.IdentityKey());
 }
 
 TEST(WorkspaceContextService, ValidatesWorkspaceShapeAndKeepsTheLastStableSnapshot)
@@ -104,8 +106,8 @@ TEST(WorkspaceContextService, ValidatesWorkspaceShapeAndKeepsTheLastStableSnapsh
 	SetWorkspaceRequest settingsOnly { Operation("settings-only"), ParseUri(L"file:///C:/work/test.code-workspace"), {} };
 	auto settingsOnlyResult = service.SetWorkspace(settingsOnly);
 	ASSERT_EQ(EWorkspaceContextOutcome::Succeeded, settingsOnlyResult.outcome);
-	EXPECT_TRUE(settingsOnlyResult.snapshot.folders.empty());
-	EXPECT_EQ(EWorkspaceKind::Workspace, settingsOnlyResult.snapshot.kind);
+	EXPECT_TRUE(settingsOnlyResult.snapshot.Folders().empty());
+	EXPECT_EQ(EWorkspaceKind::Workspace, settingsOnlyResult.snapshot.Kind());
 	const auto stableWorkspace = service.Snapshot();
 
 	SetWorkspaceRequest duplicate { Operation("duplicate"), ParseUri(L"file:///C:/work/test.code-workspace"),
@@ -140,24 +142,24 @@ TEST(WorkspaceContextService, WorkspaceIdentityFollowsConfigUriRatherThanFolderM
 	SetWorkspaceRequest initial { Operation("initial"), config, { WorkspaceFolder(L"file:///C:/work/one", L"one") } };
 	auto first = service.SetWorkspace(initial);
 	ASSERT_EQ(EWorkspaceContextOutcome::Succeeded, first.outcome);
-	const auto identity = first.snapshot.workspaceIdentityKey;
+	const auto identity = first.snapshot.IdentityKey();
 	SetWorkspaceRequest reordered { Operation("reordered", 1), ParseUri(L"file://localhost/c:/work/project.code-workspace"),
 		{ WorkspaceFolder(L"file:///C:/work/two", L"two"), WorkspaceFolder(L"file:///C:/work/one", L"one") } };
 	auto changedFolders = service.SetWorkspace(reordered);
 	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, changedFolders.outcome);
 	EXPECT_EQ(2U, changedFolders.revision);
-	EXPECT_EQ(identity, changedFolders.snapshot.workspaceIdentityKey);
+	EXPECT_EQ(identity, changedFolders.snapshot.IdentityKey());
 
 	SetWorkspaceRequest noFolders { Operation("no-folders", 2), ParseUri(L"file:///C:/work/project.code-workspace"), {} };
 	auto settingsOnly = service.SetWorkspace(noFolders);
 	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, settingsOnly.outcome);
 	EXPECT_EQ(3U, settingsOnly.revision);
-	EXPECT_EQ(identity, settingsOnly.snapshot.workspaceIdentityKey);
+	EXPECT_EQ(identity, settingsOnly.snapshot.IdentityKey());
 
 	SetWorkspaceRequest differentConfig { Operation("different-config", 3), ParseUri(L"file:///C:/other/project.code-workspace"), {} };
 	auto changedConfig = service.SetWorkspace(differentConfig);
 	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, changedConfig.outcome);
-	EXPECT_NE(identity, changedConfig.snapshot.workspaceIdentityKey);
+	EXPECT_NE(identity, changedConfig.snapshot.IdentityKey());
 }
 
 TEST(WorkspaceContextService, InvalidPreparationDoesNotReserveAnOperationId)
@@ -168,7 +170,7 @@ TEST(WorkspaceContextService, InvalidPreparationDoesNotReserveAnOperationId)
 		service.SetFolder({ Operation("retry"), ParseUri(L"file:///C:/one"), tooLongName }).outcome);
 	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded,
 		service.SetFolder(Folder("retry", L"file:///C:/one", L"one")).outcome);
-	EXPECT_EQ(1U, service.Snapshot().revision);
+	EXPECT_EQ(1U, service.Snapshot().Revision());
 }
 
 TEST(WorkspaceContextService, BuildsMultiRootIdentityAndSetEmptyNeverFabricatesAPathIdentity)
@@ -178,23 +180,23 @@ TEST(WorkspaceContextService, BuildsMultiRootIdentityAndSetEmptyNeverFabricatesA
 		{ WorkspaceFolder(L"file:///C:/work/one", L"one"), WorkspaceFolder(L"file:///C:/work/two", L"two") } };
 	auto selected = service.SetWorkspace(workspace);
 	ASSERT_EQ(EWorkspaceContextOutcome::Succeeded, selected.outcome);
-	EXPECT_EQ(EWorkspaceKind::Workspace, selected.snapshot.kind);
-	EXPECT_EQ(2U, selected.snapshot.folders.size());
-	EXPECT_TRUE(selected.snapshot.workspaceConfigUri.has_value());
+	EXPECT_EQ(EWorkspaceKind::Workspace, selected.snapshot.Kind());
+	EXPECT_EQ(2U, selected.snapshot.Folders().size());
+	EXPECT_TRUE(selected.snapshot.WorkspaceConfigUri().has_value());
 	auto empty = service.SetEmpty(Operation("empty", 1));
 	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, empty.outcome);
 	EXPECT_EQ(2U, empty.revision);
-	EXPECT_EQ(EWorkspaceKind::Empty, empty.snapshot.kind);
-	EXPECT_FALSE(empty.snapshot.workspaceConfigUri);
-	EXPECT_TRUE(empty.snapshot.folders.empty());
-	EXPECT_EQ(L"empty:18:explicit-window-id", empty.snapshot.workspaceIdentityKey);
+	EXPECT_EQ(EWorkspaceKind::Empty, empty.snapshot.Kind());
+	EXPECT_FALSE(empty.snapshot.WorkspaceConfigUri());
+	EXPECT_TRUE(empty.snapshot.Folders().empty());
+	EXPECT_EQ(L"empty:18:explicit-window-id", empty.snapshot.IdentityKey());
 }
 
 TEST(WorkspaceContextService, EnforcesRevisionAndOperationReplayWithoutExtraNotifications)
 {
 	CWorkspaceContextService service(L"window-alpha");
 	int notifications = 0;
-	auto subscription = service.Subscribe([&notifications](const auto&) { ++notifications; });
+	auto subscription = test_support::Observe(service, [&notifications](const auto&) { ++notifications; });
 
 	auto first = service.SetFolder(Folder("operation", L"file:///C:/Repo", L"Repo", 0));
 	ASSERT_EQ(EWorkspaceContextOutcome::Succeeded, first.outcome);
@@ -213,6 +215,17 @@ TEST(WorkspaceContextService, EnforcesRevisionAndOperationReplayWithoutExtraNoti
 	EXPECT_FALSE(collision.replayed);
 	EXPECT_EQ(1U, collision.revision);
 	EXPECT_EQ(1, notifications);
+
+	ASSERT_EQ(EWorkspaceContextOutcome::Succeeded, service.SetEmpty(Operation("clear", 1)).outcome);
+	const auto historical = service.SetFolder(Folder("operation", L"file:///C:/Repo", L"Repo", 0));
+	ASSERT_TRUE(historical.replayed);
+	EXPECT_FALSE(historical.change);
+	ASSERT_EQ(1U, historical.snapshot.Folders().size());
+	EXPECT_EQ(L"Repo", historical.snapshot.Folders().front().displayName);
+	EXPECT_EQ(&first.snapshot.Folders(), &historical.snapshot.Folders());
+	EXPECT_EQ(EWorkspaceKind::Empty, service.Snapshot().Kind());
+	EXPECT_EQ(2U, service.Snapshot().Revision());
+	EXPECT_EQ(2, notifications);
 }
 
 TEST(WorkspaceContextService, DeliversInOrderAfterCommitAndIsolatesThrowingReentrantAndRaiiListeners)
@@ -223,18 +236,18 @@ TEST(WorkspaceContextService, DeliversInOrderAfterCommitAndIsolatesThrowingReent
 	std::vector<std::uint64_t> lastRevisions;
 	int reentrantCalls = 0;
 	WorkspaceContextSubscription removed;
-	auto first = service.Subscribe([&](const auto& change) {
+	auto first = test_support::Observe(service, [&](const auto& change) {
 		ordered.push_back(1);
 		firstRevisions.push_back(change.revision);
 		++reentrantCalls;
 		removed.Reset();
 	});
-	removed = service.Subscribe([&](const auto&) { ordered.push_back(2); });
-	auto throwing = service.Subscribe([&](const auto&) {
+	removed = test_support::Observe(service, [&](const auto&) { ordered.push_back(2); });
+	auto throwing = test_support::Observe(service, [&](const auto&) {
 		ordered.push_back(3);
 		throw std::runtime_error("expected listener boundary failure");
 	});
-	auto last = service.Subscribe([&](const auto& change) {
+	auto last = test_support::Observe(service, [&](const auto& change) {
 		ordered.push_back(4);
 		lastRevisions.push_back(change.revision);
 	});
@@ -246,6 +259,70 @@ TEST(WorkspaceContextService, DeliversInOrderAfterCommitAndIsolatesThrowingReent
 	EXPECT_EQ((std::vector<std::uint64_t> { 1 }), firstRevisions);
 	EXPECT_EQ((std::vector<std::uint64_t> { 1 }), lastRevisions);
 	EXPECT_FALSE(removed.IsActive());
+}
+
+TEST(WorkspaceContextService, QueuedRevisionsUseTheListenersAdmittedAtCommit)
+{
+	CWorkspaceContextService service(L"window-alpha");
+	EXPECT_FALSE(service.ObserveChanges({}).IsActive());
+	std::vector<std::uint64_t> delivered;
+	std::vector<std::uint64_t> lateRevisions;
+	WorkspaceContextSubscription late;
+	auto first = test_support::Observe(service, [&](const auto& change) {
+		if (change.revision != 1) return;
+		EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, service.SetEmpty(Operation("queued", 1)).outcome);
+		late = test_support::Observe(service, [&](const auto& later) { lateRevisions.push_back(later.revision); });
+	});
+	auto last = test_support::Observe(service, [&](const auto& change) { delivered.push_back(change.revision); });
+	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, service.SetFolder(Folder("outer", L"file:///C:/Repo", L"Repo")).outcome);
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 2 }), delivered);
+	EXPECT_TRUE(lateRevisions.empty());
+	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, service.SetFolder(Folder("later", L"file:///C:/Other", L"Other")).outcome);
+	EXPECT_EQ((std::vector<std::uint64_t>{ 3 }), lateRevisions);
+}
+
+TEST(WorkspaceContextService, DispatchDoesNotCopyAnAdmittedListenerOrStallTheNextRevision)
+{
+	class Listener final {
+	public:
+		explicit Listener(int& calls) noexcept : m_calls(calls) {}
+		Listener(Listener&&) noexcept = default;
+		Listener(const Listener& other) : m_calls(other.m_calls)
+		{
+			throw std::runtime_error("listener copy failed");
+		}
+		void operator()(const config::WorkspaceContextChange&) const { ++m_calls; }
+	private:
+		int& m_calls;
+	};
+
+	CWorkspaceContextService service(L"window-alpha");
+	int calls = 0;
+	Listener listener(calls);
+	EXPECT_THROW((void)service.ObserveChanges(listener), std::runtime_error);
+	auto subscription = test_support::Observe(service, std::move(listener));
+	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, service.SetFolder(Folder("outer", L"file:///C:/Repo", L"Repo")).outcome);
+	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, service.SetEmpty(Operation("next", 1)).outcome);
+	EXPECT_EQ(2, calls);
+}
+
+TEST(WorkspaceContextService, DestroyingProviderDuringDeliveryRetiresPendingListeners)
+{
+	auto service = std::make_unique<CWorkspaceContextService>(L"window-alpha");
+	int calls = 0;
+	auto first = test_support::Observe(*service, [&](const auto&) {
+		++calls;
+		service.reset();
+	});
+	auto last = test_support::Observe(*service, [&](const auto&) { ++calls; });
+	const auto result = service->SetFolder(Folder("outer", L"file:///C:/Repo", L"Repo"));
+	EXPECT_EQ(EWorkspaceContextOutcome::Succeeded, result.outcome);
+	EXPECT_FALSE(service);
+	EXPECT_EQ(1, calls);
+	first.Reset();
+	last.Reset();
+	EXPECT_FALSE(first.IsActive());
+	EXPECT_FALSE(last.IsActive());
 }
 
 } // namespace

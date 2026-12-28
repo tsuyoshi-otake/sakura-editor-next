@@ -6,6 +6,7 @@
 */
 #include "pch.h"
 
+#include <memory>
 #include <windows.h>
 
 #include "extmodule/CBregexpDll2.h"
@@ -290,7 +291,7 @@ TEST(BregexpProviderContract, ExportSetAndPeHardeningMatchOwnedContract)
 
 	const auto* nt = NtHeaders(module);
 	ASSERT_NE(nullptr, nt);
-	EXPECT_EQ(0, nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress);
+	EXPECT_EQ(0u, nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress);
 	EXPECT_EQ(kRequiredDllCharacteristics,
 		nt->OptionalHeader.DllCharacteristics & kRequiredDllCharacteristics);
 
@@ -303,6 +304,48 @@ TEST(BregexpProviderContract, ExportSetAndPeHardeningMatchOwnedContract)
 		EXPECT_TRUE(ImportIsAllowed(importName)) << importName;
 		EXPECT_STRNE("onigmo.dll", importName.c_str());
 	}
+}
+
+TEST(BregexpProviderContract, TranslatesAndSplitsUsingTheLoadedWideExports)
+{
+	CBregexpDll2 dll;
+	EXPECT_FALSE(dll.ExistBMatchEx());
+	EXPECT_FALSE(dll.ExistBSubstEx());
+	ASSERT_EQ(DLL_SUCCESS, dll.InitDll());
+	const auto release = [&dll](BREGEXP_W* result) { dll.BRegfree(result); };
+	using OwnedMatch = std::unique_ptr<BREGEXP_W, decltype(release)>;
+	{
+		wchar_t message[BREGEXP_MAX_ERROR_MESSAGE_LEN]{};
+		const wchar_t pattern[] = L"tr/ab/AB/g";
+		wchar_t text[] = L"cab";
+		BREGEXP_W* raw = nullptr;
+		const auto count = dll.BTrans(pattern, text, text + 3, &raw, message);
+		const OwnedMatch translated(raw, release);
+		ASSERT_EQ(2, count) << message;
+		ASSERT_TRUE(translated);
+		ASSERT_NE(nullptr, translated->outp);
+		ASSERT_NE(nullptr, translated->outendp);
+		EXPECT_EQ(L"cAB", std::wstring(translated->outp, translated->outendp));
+	}
+	{
+		wchar_t message[BREGEXP_MAX_ERROR_MESSAGE_LEN]{};
+		const wchar_t pattern[] = L"/,/";
+		wchar_t text[] = L"a,bc";
+		BREGEXP_W* raw = nullptr;
+		const auto count = dll.BSplit(pattern, text, text + 4, 0, &raw, message);
+		const OwnedMatch parts(raw, release);
+		ASSERT_EQ(2, count) << message;
+		ASSERT_TRUE(parts);
+		ASSERT_EQ(2, parts->splitctr);
+		ASSERT_NE(nullptr, parts->splitp);
+		EXPECT_EQ(text, parts->splitp[0]);
+		EXPECT_EQ(text + 1, parts->splitp[1]);
+		EXPECT_EQ(text + 2, parts->splitp[2]);
+		EXPECT_EQ(text + 4, parts->splitp[3]);
+	}
+	ASSERT_TRUE(dll.DeinitDll());
+	EXPECT_FALSE(dll.ExistBMatchEx());
+	EXPECT_FALSE(dll.ExistBSubstEx());
 }
 
 TEST(BregexpProviderContract, DifferentialCorpusMatchesBron420Oracle)

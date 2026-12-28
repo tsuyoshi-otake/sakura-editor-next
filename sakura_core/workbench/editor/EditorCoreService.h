@@ -6,21 +6,14 @@
 */
 #pragma once
 
-#include "workbench/editor/DocumentRegistry.h"
-#include "workbench/editor/EditorGroupModel.h"
+#include "workbench/editor/EditorCoreTypes.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <map>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
 
 namespace workbench::editor {
-
-struct EditorCoreSubscriptionState;
 
 /*!
 	@brief Authoritative pure-model facade for the first editor workbench slice.
@@ -32,7 +25,7 @@ struct EditorCoreSubscriptionState;
 */
 class EditorCoreService final {
 public:
-	explicit EditorCoreService(std::uint64_t generation = 1, std::size_t maxCompletedOperations = 4096);
+	explicit EditorCoreService(std::uint64_t generation = 1, std::size_t maxCompletedOperations = kDefaultEditorReplayCapacity);
 	~EditorCoreService();
 
 	[[nodiscard]] EditorCoreSnapshot Snapshot() const;
@@ -48,14 +41,11 @@ public:
 	}
 	[[nodiscard]] EditorOperationResult ReplaceInputDocument(const ReplaceInputDocumentRequest& request);
 	[[nodiscard]] EditorOperationResult CloseInput(const CloseInputRequest& request);
-	[[nodiscard]] std::unique_ptr<IEditorCoreSubscription> Subscribe(EditorCoreChangeCallback callback);
+	//! A null result leaves no listener installed. The handle may outlive this service.
+	[[nodiscard]] std::unique_ptr<IEditorCoreSubscription> Observe(EditorCoreChangeCallback callback) noexcept;
 
 private:
-	struct CompletedOperation {
-		std::string fingerprint;
-		EditorOperationResult result;
-	};
-
+	class Model;
 	[[nodiscard]] static std::string Fingerprint(const OpenResolvedInputRequest& request);
 	[[nodiscard]] static std::string Fingerprint(const ResolveDocumentRequest& request);
 	[[nodiscard]] static std::string Fingerprint(const ReleaseDocumentRequest& request);
@@ -63,28 +53,8 @@ private:
 	[[nodiscard]] static std::string Fingerprint(const SetDocumentStateRequest& request);
 	[[nodiscard]] static std::string Fingerprint(const ReplaceInputDocumentRequest& request);
 	[[nodiscard]] static std::string Fingerprint(const CloseInputRequest& request);
-	[[nodiscard]] EditorOperationResult CheckCompletedOrConflict(
-		const EditorOperationMetadata& operation, const std::string& fingerprint, bool& handled) const;
-	[[nodiscard]] EditorOperationResult RevisionConflictResult() const;
-	[[nodiscard]] EditorCoreChangeBatch Commit(std::vector<EditorCoreChange> changes);
-	void RememberCompleted(const std::string& operationId, std::string fingerprint, const EditorOperationResult& result);
-	//! Called while m_mutex is held. Returns true only to the caller elected to drain after unlocking it.
-	[[nodiscard]] bool EnqueueNotification(const EditorCoreChangeBatch& batch);
-	void DrainNotifications();
 
-	mutable std::mutex m_mutex;
-	std::uint64_t m_generation = 1;
-	std::uint64_t m_revision = 0;
-	std::size_t m_maxCompletedOperations = 4096;
-	DocumentRegistry m_documents;
-	EditorGroupModel m_group;
-	std::map<std::string, CompletedOperation> m_completedOperations;
-	std::deque<std::string> m_completedOperationOrder;
-
-	std::shared_ptr<EditorCoreSubscriptionState> m_subscriptionState;
-	std::mutex m_notificationMutex;
-	std::deque<EditorCoreChangeBatch> m_notificationQueue;
-	bool m_dispatchingNotifications = false;
+	const std::unique_ptr<Model> m_model;
 };
 
 } // namespace workbench::editor

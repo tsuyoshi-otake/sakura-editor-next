@@ -31,20 +31,20 @@ enum class EConfigurationNetworkPolicyOutcome : std::uint8_t {
 //! Transport-neutral settings snapshot.  This class deliberately does not
 //! resolve PAC/system proxy state and never contains proxy credentials.
 struct ConfigurationNetworkPolicySnapshot final {
-	platform::request::EProxySupport proxySupport = platform::request::EProxySupport::Fallback;
-	std::optional<std::wstring> proxyUrl;
-	std::vector<std::wstring> noProxy;
-	bool proxyStrictSSL = true;
-	bool systemCertificates = true;
-	platform::request::RequestLimits requestLimits;
+	const platform::request::EProxySupport proxySupport = platform::request::EProxySupport::Fallback;
+	const std::optional<std::wstring> proxyUrl;
+	const std::vector<std::wstring> noProxy;
+	const bool proxyStrictSSL = true;
+	const bool systemCertificates = true;
+	const platform::request::RequestLimits requestLimits;
 };
 
 struct ConfigurationNetworkPolicyResult final {
-	EConfigurationNetworkPolicyOutcome outcome = EConfigurationNetworkPolicyOutcome::Unsupported;
-	std::optional<ConfigurationNetworkPolicySnapshot> snapshot;
+	const EConfigurationNetworkPolicyOutcome outcome = EConfigurationNetworkPolicyOutcome::Unsupported;
+	const std::optional<ConfigurationNetworkPolicySnapshot> snapshot;
 	//! Deliberately path- and value-free.  It is safe to surface this in the
 	//! workbench diagnostics view without exposing proxy endpoints.
-	std::string diagnostic;
+	const std::string diagnostic;
 
 	explicit operator bool() const noexcept
 	{
@@ -67,7 +67,7 @@ public:
 
 private:
 	IConfigurationService& m_configurationService;
-	ConfigurationTarget m_target;
+	const ConfigurationTarget m_target;
 };
 
 } // namespace config

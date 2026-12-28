@@ -10,8 +10,10 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -80,8 +82,8 @@ TEST(FrameCoordinatorRuntime, PublishesThroughPullMailboxesWithoutOwnerCallbacks
 	ASSERT_TRUE(runtime.SubmitCpuCompletion(ticket).Accepted());
 	const auto publication = TakePublication(runtime);
 	ASSERT_TRUE(publication);
-	ASSERT_EQ(1u, publication->publications.size());
-	EXPECT_EQ(2u, publication->publications.front().ticket.requestId);
+	ASSERT_EQ(1u, publication->Publications().size());
+	EXPECT_EQ(2u, publication->Publications().front().ticket.requestId);
 	EXPECT_GE(runtime.Telemetry().publishedSurfaces, 1u);
 
 	EXPECT_TRUE(runtime.BeginClose().Accepted());
@@ -90,9 +92,10 @@ TEST(FrameCoordinatorRuntime, PublishesThroughPullMailboxesWithoutOwnerCallbacks
 
 TEST(FrameCoordinatorRuntime, SlowConsumerCannotBlockOwnerOrUnboundCpuMailbox)
 {
-	FrameCoordinatorRuntimeOptions options;
-	options.maxControlQueueDepth = 4;
-	options.maxCpuWorkQueueDepth = 1;
+	const FrameCoordinatorRuntimeOptions options{
+		.maxControlQueueDepth = 4,
+		.maxCpuWorkQueueDepth = 1,
+	};
 	FrameCoordinatorRuntime runtime(options);
 	ASSERT_TRUE(runtime.RegisterSurface(20, 1).Accepted());
 	ASSERT_TRUE(runtime.RegisterSurface(21, 1).Accepted());
@@ -162,8 +165,8 @@ TEST(FrameCoordinatorRuntime, PublicationMailboxIsLatestOnlyAndBounded)
 	}
 	const auto publication = TakePublication(runtime);
 	ASSERT_TRUE(publication);
-	ASSERT_EQ(1u, publication->publications.size());
-	EXPECT_EQ(2u, publication->publications.front().ticket.requestId);
+	ASSERT_EQ(1u, publication->Publications().size());
+	EXPECT_EQ(2u, publication->Publications().front().ticket.requestId);
 	EXPECT_GE(runtime.Snapshot().replacedPublications, 1u);
 
 	EXPECT_TRUE(runtime.BeginClose().Accepted());
@@ -186,7 +189,7 @@ TEST(FrameCoordinatorRuntime, DeviceResetFencesOldRequestsBeforeRepublish)
 	ASSERT_TRUE(runtime.SubmitCpuCompletion(currentTicket).Accepted());
 	const auto publication = TakePublication(runtime);
 	ASSERT_TRUE(publication);
-	EXPECT_EQ(2u, publication->publications.front().ticket.deviceEpoch);
+	EXPECT_EQ(2u, publication->Publications().front().ticket.deviceEpoch);
 
 	EXPECT_TRUE(runtime.BeginClose().Accepted());
 	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Succeeded, runtime.Wait().status);
@@ -210,8 +213,9 @@ TEST(FrameCoordinatorRuntime, WaitRequiresCloseAndTickIsCoalesced)
 
 TEST(FrameCoordinatorRuntime, TracksUiOwnedGdiFallbackOnTheOwnerThread)
 {
-	FrameCoordinatorRuntimeOptions options;
-	options.presentationOwner.forceSoftware = true;
+	const FrameCoordinatorRuntimeOptions options{
+		.presentationOwner = { .forceSoftware = true },
+	};
 	FrameCoordinatorRuntime runtime(options);
 	FramePresentationSurfaceSpec spec{
 		.surfaceId = 50,
@@ -258,11 +262,10 @@ TEST(FrameCoordinatorRuntime, TracksUiOwnedGdiFallbackOnTheOwnerThread)
 
 TEST(FrameCoordinatorRuntime, NativeSurfacePayloadMailboxIsBoundedLatestWins)
 {
-	FrameCoordinatorRuntimeOptions options;
-	options.presentationOwner.forceSoftware = true;
-	options.presentationOwner.allowHardware = false;
-	options.presentationOwner.allowWarp = false;
-	options.maxControlQueueDepth = 2;
+	const FrameCoordinatorRuntimeOptions options{
+		.maxControlQueueDepth = 2,
+		.presentationOwner = { .allowHardware = false, .allowWarp = false, .forceSoftware = true },
+	};
 	FrameCoordinatorRuntime runtime(options);
 
 	ASSERT_TRUE(runtime.RegisterPresentedSurface(FrameNativeSurfaceRegistration{
@@ -304,25 +307,119 @@ TEST(FrameCoordinatorRuntime, NativeSurfacePayloadMailboxIsBoundedLatestWins)
 	const auto presentation = WaitForValue<FramePresentationSurfaceSnapshot>([&]()
 		-> std::optional<FramePresentationSurfaceSnapshot> {
 		const auto value = runtime.PresentationSurfaceSnapshot(501);
-		if (value && runtime.PresentationTelemetry().presentNotReadySkips >= expectedPresentAttempts) {
+		if (value && runtime.PresentationTelemetry().PresentNotReadySkips() >= expectedPresentAttempts) {
 			return value;
 		}
 		return std::nullopt;
 	});
 	EXPECT_EQ(EFramePresentationSurfaceState::SoftwareOnly, presentation.state);
-	EXPECT_EQ(0u, runtime.PresentationTelemetry().nativeSurfaceUploadCalls);
+	EXPECT_EQ(0u, runtime.PresentationTelemetry().NativeSurfaceUploadCalls());
 	EXPECT_EQ(expectedPresentAttempts, runtime.RuntimeTelemetry().nativePresentAttempts);
 
 	ASSERT_TRUE(runtime.BeginClose().Accepted());
 	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Succeeded, runtime.Wait().status);
 }
 
+TEST(FrameCoordinatorRuntime, FailedRegistrationFinalizesEveryLifetime)
+{
+	const FrameCoordinatorRuntimeOptions options{
+		.presentationOwner = { .forceSoftware = true, .maximumSurfaceCount = 1 },
+	};
+	FrameCoordinatorRuntime runtime(options);
+
+	// The producer admits both registrations. The second fails at the
+	// native registry on the owner thread, after the model accepted it.
+	for (FrameSurfaceId id : { 701u, 702u }) {
+		EXPECT_TRUE(runtime.RegisterPresentedSurface(FramePresentationSurfaceSpec{
+			.surfaceId = id, .surfaceLifetimeEpoch = 1, .deviceEpoch = 2, .layoutEpoch = 1,
+			.width = 2, .height = 2, .visible = true,
+		}).Accepted());
+	}
+	EXPECT_TRUE(runtime.RegisterSurface(703, 1).Accepted());
+	const auto last = WaitForValue<FrameSurfaceSnapshot>([&] { return runtime.SurfaceSnapshot(703); });
+	EXPECT_EQ(703u, last.surfaceId);
+
+	EXPECT_TRUE(runtime.BeginClose().Accepted());
+	const auto failed = runtime.Wait();
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Failed, failed.status);
+	EXPECT_EQ(EFrameCoordinatorRuntimeState::Failed, failed.state);
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Failed, runtime.Wait().status);
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Closed, runtime.BeginClose().status);
+	const auto snapshot = runtime.Snapshot();
+	EXPECT_FALSE(snapshot.ownerThreadRunning);
+	EXPECT_FALSE(snapshot.publicationPending);
+	EXPECT_FALSE(snapshot.tickPending);
+	EXPECT_EQ(0u, snapshot.controlQueueDepth);
+	EXPECT_EQ(0u, snapshot.cpuWorkQueueDepth);
+	EXPECT_EQ(EFramePresentationOwnerState::Closed, snapshot.presentationState);
+	for (FrameSurfaceId id : { 701u, 702u, 703u }) {
+		const auto closed = runtime.SurfaceSnapshot(id);
+		ASSERT_TRUE(closed);
+		EXPECT_EQ(EFrameSurfacePhase::Closed, closed->phase);
+	}
+	const auto native = runtime.PresentationSurfaceSnapshot(701);
+	ASSERT_TRUE(native);
+	EXPECT_EQ(EFramePresentationSurfaceState::Closed, native->state);
+}
+
+TEST(FrameCoordinatorRuntime, ReleasesQueuedFramesOutsideTheLockAndRejectsOwnerWait)
+{
+	const FrameCoordinatorRuntimeOptions options{
+		.maxControlQueueDepth = 2,
+		.presentationOwner = { .forceSoftware = true },
+	};
+	FrameCoordinatorRuntime runtime(options);
+
+	// A final shared_ptr release can enter the runtime again. Keep the owner
+	// at a known, bounded point while the producer exercises the pending queue.
+	const auto frame = [](FrameSurfaceId id, std::uint64_t request, auto release) {
+		const auto storage = std::make_shared<const FrameNativeSurfaceFrame>(FrameNativeSurfaceFrame{
+			.surfaceId = id, .surfaceLifetimeEpoch = 1, .deviceEpoch = 2, .displayEpoch = 1,
+			.layoutEpoch = 1, .requestId = request, .width = 2, .height = 2, .pitch = 8,
+			.pixels = std::make_shared<const std::vector<std::uint8_t>>(16, 0),
+		});
+		return std::shared_ptr<const FrameNativeSurfaceFrame>(storage.get(),
+			[storage, release](const FrameNativeSurfaceFrame*) { release(); });
+	};
+	std::promise<void> entered;
+	auto started = entered.get_future();
+	std::promise<void> resume;
+	auto gate = resume.get_future();
+	std::atomic<EFrameCoordinatorRuntimeStatus> ownerWait = EFrameCoordinatorRuntimeStatus::NotStarted;
+	EXPECT_TRUE(runtime.SubmitNativeSurfaceFrame(frame(800, 1, [&] {
+		entered.set_value();
+		(void)gate.wait_for(5s);
+		ownerWait.store(runtime.Wait().status);
+	})).Accepted());
+	EXPECT_EQ(std::future_status::ready, started.wait_for(2s));
+
+	std::atomic<unsigned> released = 0;
+	const auto observedRelease = [&] {
+		(void)runtime.Snapshot();
+		++released;
+	};
+	EXPECT_TRUE(runtime.SubmitNativeSurfaceFrame(frame(801, 1, observedRelease)).Accepted());
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Replaced,
+		runtime.SubmitNativeSurfaceFrame(frame(801, 2, observedRelease)).status);
+	EXPECT_EQ(1u, released.load());
+	EXPECT_TRUE(runtime.SubmitNativeSurfaceFrame(frame(802, 1, observedRelease)).Accepted());
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::QueueFull, runtime.RegisterSurface(803, 1).status);
+	EXPECT_TRUE(runtime.CloseSurface(801, 1).Accepted());
+	EXPECT_EQ(2u, released.load());
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Closed, runtime.Request(RequestFor(801, 3)).status);
+	EXPECT_TRUE(runtime.BeginClose().Accepted());
+	EXPECT_EQ(3u, released.load());
+	resume.set_value();
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Succeeded, runtime.Wait().status);
+	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::SelfWait, ownerWait.load());
+	EXPECT_EQ(0u, runtime.Snapshot().controlQueueDepth);
+}
+
 TEST(FrameCoordinatorRuntime, RecoversInjectedDeviceLossOnOwnerThreadAndReprojectsSurfaces)
 {
-	FrameCoordinatorRuntimeOptions options;
-	options.presentationOwner.allowHardware = false;
-	options.presentationOwner.allowWarp = true;
-	options.presentationOwner.allowHardwareReprobe = false;
+	const FrameCoordinatorRuntimeOptions options{
+		.presentationOwner = { .allowHardware = false, .allowWarp = true, .allowHardwareReprobe = false },
+	};
 	FrameCoordinatorRuntime runtime(options);
 
 	const auto initialDeviceEpoch = WaitForValue<std::uint64_t>([&]()
@@ -388,7 +485,7 @@ TEST(FrameCoordinatorRuntime, RecoversInjectedDeviceLossOnOwnerThreadAndReprojec
 	EXPECT_EQ(EFramePresentationSurfaceState::GdiFallback, surface->state);
 	EXPECT_EQ(1u, surface->lastPresentedRequestId);
 	EXPECT_TRUE(surface->hasLastGoodContent);
-	EXPECT_GE(runtime.PresentationTelemetry().deviceLossRecoveries, 2u);
+	EXPECT_GE(runtime.PresentationTelemetry().DeviceLossRecoveries(), 2u);
 	EXPECT_GE(runtime.PresentationDeviceTelemetry().lossDetections, 2u);
 	EXPECT_EQ(1u, runtime.Telemetry().deviceResets);
 

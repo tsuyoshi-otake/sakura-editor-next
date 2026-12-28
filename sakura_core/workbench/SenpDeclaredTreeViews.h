@@ -32,7 +32,7 @@ public:
 	[[nodiscard]] static std::shared_ptr<CSenpDeclaredTreeViews> Create(
 		std::wstring extensionId, std::vector<layout::WorkbenchViewDescriptor> views,
 		SenpDeclaredViewActivation requestActivation,
-		SenpGitHubCliDiagnosticQuery githubCliDiagnostic = {}) noexcept;
+		const SenpGitHubCliDiagnosticQuery githubCliDiagnostic = {}) noexcept;
 	~CSenpDeclaredTreeViews();
 	CSenpDeclaredTreeViews(const CSenpDeclaredTreeViews&) = delete;
 	CSenpDeclaredTreeViews& operator=(const CSenpDeclaredTreeViews&) = delete;

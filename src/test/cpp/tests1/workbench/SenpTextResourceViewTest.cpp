@@ -1,6 +1,12 @@
 ﻿/*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "MessageDeadline.h"
+#include "_os/OleTypes.h"
+#include "cxx/ResourceHolder.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "cxx/WindowMessage.hpp"
+#include "platform/process/BoundedProcessRunner.h"
 #include "workbench/editor/SenpTextResourceView.h"
 #include "workbench/editor/SenpReadonlyWorkbench.h"
 #include "workbench/editor/SenpEditorSurfaceSwitcher.h"
@@ -12,13 +18,15 @@
 #include <UIAutomation.h>
 #include <wrl/client.h>
 #include <chrono>
+#include <filesystem>
+#include <sstream>
 
 namespace {
 using namespace senp;
 using namespace workbench::editor;
 using Microsoft::WRL::ComPtr;
 using tests1::ScopedLanguageSelection;
-std::wstring WindowText(HWND window) {
+std::wstring WindowText(cxx::WindowMessage::Handle window) {
 	wchar_t text[512]{}; ::GetWindowTextW(window, text, _countof(text)); return text;
 }
 class SenpTextResourceViewTest : public ::testing::Test {
@@ -26,29 +34,32 @@ protected:
 	HRESULT com{ ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) };
 	TextResourceScope scope{ "profile-1", "sakura.github-actions", std::string(64, 'a'), "grant:9", 1, 2, 3, 4 };
 	SenpTextResourceStore store;
-	std::wstring handle{ store.Create(scope).handle }, copied;
+	std::wstring handle{ store.Create(scope).Handle() }, copied;
 	std::size_t producerOffset{};
 	bool copySucceeds{ true };
 	EditorCoreService core;
 	SenpReadonlyWorkbench inputs{ core };
-	SenpReadonlyOpenResult opened{ inputs.Open({ scope.extensionId, scope.ownerGeneration, scope.workspaceRevision, scope.accountGeneration }, L"job/7/log", L"Job log") };
-	HWND parent{};
+	SenpReadonlyOpenResult opened{ inputs.Open({ scope.ExtensionId(), scope.OwnerGeneration(), scope.WorkspaceRevision(), scope.AccountGeneration() }, L"job/7/log", L"Job log") };
+	cxx::ResourceHolder<&::DestroyWindow> parent;
 	std::unique_ptr<SenpTextResourceView> view;
 	std::unique_ptr<SenpEditorSurfaceSwitcher> switcher;
 	bool probeDone{};
+	bool probeFailed{};
 	unsigned int probeDpi{}, probeTheme{ 3 };
-	HBRUSH probeBrush{};
+	cxx::ResourceHolder<&::DeleteObject, HBRUSH> probeBrush;
 	void CreateNative() {
 		ASSERT_TRUE(SUCCEEDED(com));
+		ASSERT_EQ(SenpReadonlyStatus::Succeeded, opened.status);
+		ASSERT_FALSE(handle.empty());
 		parent = ::CreateWindowExW(0, L"STATIC", L"SENP native text verification", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			40, 40, 680, 430, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(parent, nullptr);
+		ASSERT_NE(parent.get(), nullptr);
 		view = std::make_unique<SenpTextResourceView>(scope, handle, [this](std::wstring_view text) { copied.assign(text); return copySucceeds; });
 		ASSERT_TRUE(view->Create(parent));
 		switcher = std::make_unique<SenpEditorSurfaceSwitcher>(inputs, parent);
-		ASSERT_TRUE(switcher->Bind(opened.inputId, view->Window(), view->FocusWindow()));
+		ASSERT_TRUE(switcher->Bind(opened.InputId(), { view->Window(), view->FocusWindow() }));
 		ASSERT_EQ(switcher->Layout({ 0, 0, 640, 360 }), SenpSurfaceProjection::Empty);
-		ASSERT_EQ(switcher->Show(opened.inputId, false), SenpSurfaceProjection::Applied);
+		ASSERT_EQ(switcher->Show(opened.InputId(), false), SenpSurfaceProjection::Applied);
 		::ShowWindow(parent, SW_SHOWNA); ::UpdateWindow(parent); Pump();
 	}
 	void Pump() {
@@ -63,12 +74,12 @@ protected:
 	}
 	std::wstring Text() {
 		const auto before = view->Viewport(); view->SelectAll(); auto text = view->SelectedText();
-		CHARRANGE range{ before.selectionStart, before.selectionEnd }; ::SendMessageW(view->FocusWindow(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+		CHARRANGE range{ before.selectionStart, before.selectionEnd }; ::SendMessageW(view->FocusWindow(), EM_EXSETSEL, 0, cxx::WindowMessage::ToLong(&range));
 		return text;
 	}
 	std::wstring LocalizedText(UINT id) const { return std::wstring(CSelectLang::LoadStringW(id)); }
-	void Select(LONG start, LONG end) { CHARRANGE range{ start, end }; ::SendMessageW(view->FocusWindow(), EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range)); }
-	HWND Scrollbar(bool horizontal) {
+	void Select(LONG start, LONG end) { CHARRANGE range{ start, end }; ::SendMessageW(view->FocusWindow(), EM_EXSETSEL, 0, cxx::WindowMessage::ToLong(&range)); }
+	cxx::WindowMessage::Handle Scrollbar(bool horizontal) {
 		for (auto child = ::GetWindow(view->Window(), GW_CHILD); child; child = ::GetWindow(child, GW_HWNDNEXT)) {
 			wchar_t name[128]{}; ::GetClassNameW(child, name, 128);
 			if (std::wstring_view(name) != L"SakuraWorkbenchOverlayScrollbar") continue;
@@ -80,8 +91,8 @@ protected:
 	void TearDown() override {
 		if (switcher) { switcher->Close(); switcher.reset(); }
 		if (view) { view->Close(); view.reset(); }
-		if (parent) ::DestroyWindow(parent); store.Close(); Pump();
-		if (probeBrush) ::DeleteObject(probeBrush);
+		parent.reset(nullptr); store.Close(); Pump();
+		probeBrush.reset(nullptr);
 		EXPECT_EQ(inputs.Shutdown(), SenpReadonlyStatus::Succeeded);
 		if (SUCCEEDED(com)) ::CoUninitialize();
 	}
@@ -92,12 +103,12 @@ protected:
 			static_cast<std::size_t>(state.findVisible), static_cast<std::size_t>(::IsWindowVisible(view->Window())) }) hash = (hash ^ value) * 16777619;
 		return static_cast<LRESULT>((hash & 0x7fffffffffffffff) | 1);
 	}
-	static LRESULT CALLBACK ProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR context) {
+	static LRESULT CALLBACK ProbeProcedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR context) {
 		auto& self = *reinterpret_cast<SenpTextResourceViewTest*>(context);
 		if (message == WM_ERASEBKGND && self.probeBrush) { RECT bounds{}; ::GetClientRect(window, &bounds); ::FillRect(reinterpret_cast<HDC>(wParam), &bounds, self.probeBrush); return 1; }
 		if (message == WM_PAINT && self.probeBrush) { PAINTSTRUCT paint{}; const auto dc = ::BeginPaint(window, &paint); ::FillRect(dc, &paint.rcPaint, self.probeBrush); ::EndPaint(window, &paint); return 0; }
 		if (message != WM_APP + 0x296) return ::DefSubclassProc(window, message, wParam, lParam);
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> LRESULT {
 			switch (wParam) {
 			case 0: return self.view && self.view->Window();
 			case 1: {
@@ -107,8 +118,8 @@ protected:
 				if (changed) {
 					const auto palette = themeId == 2 ? theme::CThemeService::HighContrastPalette()
 						: theme::CThemeService::PaletteFor(themeId == 1 ? theme::ThemeMode::Light : theme::ThemeMode::Dark);
-					const auto brush = ::CreateSolidBrush(palette.canvas.ToColorRef()); if (!brush) return 0;
-					if (self.probeBrush) ::DeleteObject(self.probeBrush); self.probeBrush = brush;
+					const auto brush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Canvas).ToColorRef()); if (!brush) return 0;
+					self.probeBrush.reset(brush);
 					self.view->SetStyle(palette, dpi); self.probeDpi = dpi; self.probeTheme = themeId;
 				}
 				const auto result = self.switcher->Layout({ 0, 0, width + 200, 360 });
@@ -131,7 +142,10 @@ protected:
 			case 10: self.view->ShowFind(lParam != 0); if (lParam) (void)self.view->Find(L"verification"); ::SetFocus(window); return 1;
 			default: return 0;
 			}
-		} catch (...) { return 0; }
+		}, [&]() noexcept -> LRESULT {
+			self.probeFailed = true;
+			return 0;
+		});
 	}
 };
 TEST_F(SenpTextResourceViewTest, NativePlainTextRetainsSelectionAndScrollDuringIncrementalAppend)
@@ -183,7 +197,7 @@ TEST_F(SenpTextResourceViewTest, LocaleRefreshReprojectsLogStatusAndCueWithoutCh
 	ASSERT_NE(nullptr, query);
 	const auto getCue = [&] {
 		wchar_t cue[256]{};
-		::SendMessageW(query, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(cue), _countof(cue));
+		::SendMessageW(query, EM_GETCUEBANNER, cxx::WindowMessage::ToWord(cue), _countof(cue));
 		return std::wstring(cue);
 	};
 	const auto getStatus = [&] {
@@ -252,7 +266,8 @@ TEST_F(SenpTextResourceViewTest, NativeSharedScrollbarsTrackBothAxesAndDragBeyon
 	::SendMessageW(horizontal, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bounds.right - 2, 2));
 	::SendMessageW(horizontal, WM_LBUTTONUP, 0, MAKELPARAM(bounds.right - 2, 2)); Pump();
 	EXPECT_GT(view->Viewport().scrollX, 0);
-	const auto before = view->Viewport(); ASSERT_NO_FATAL_FAILURE(Append("tail\n", true));
+	const auto before = view->Viewport();
+	ASSERT_NO_FATAL_FAILURE(Append("tail\n", true));
 	EXPECT_EQ(view->Viewport().scrollY, before.scrollY); EXPECT_EQ(view->Viewport().scrollX, before.scrollX);
 	EXPECT_EQ(::GetWindowLongPtrW(view->FocusWindow(), GWL_STYLE) & (WS_HSCROLL | WS_VSCROLL), 0);
 
@@ -290,13 +305,20 @@ TEST_F(SenpTextResourceViewTest, NativeLateForeignAndContradictoryChunksNeverRep
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
 	ASSERT_NO_FATAL_FAILURE(Append("prefix"));
 	ASSERT_EQ(store.Append(scope, handle, 6, "next"), TextResourceResult::Accepted);
-	const auto chunk = store.Read(scope, handle, 6, 99); auto foreign = scope; ++foreign.accountGeneration;
+	const auto chunk = store.Read(scope, handle, 6, 99);
+	const TextResourceScope foreign{ scope.ProfileId(), scope.ExtensionId(), scope.PackageDigest(), scope.GrantId(),
+		scope.OwnerGeneration(), scope.WorkspaceRevision(), scope.AccountGeneration() + 1, scope.Revision() };
 	EXPECT_EQ(view->Apply(foreign, chunk), SenpTextViewResult::Stale);
-	auto stale = chunk; stale.handle += L"-other"; EXPECT_EQ(view->Apply(scope, stale), SenpTextViewResult::Stale);
-	stale = chunk; ++stale.revision; EXPECT_EQ(view->Apply(scope, stale), SenpTextViewResult::Stale);
-	stale = chunk; stale.offset = 0; EXPECT_EQ(view->Apply(scope, stale), SenpTextViewResult::Stale);
-	stale = chunk; stale.state = TextResourceState::Complete; EXPECT_EQ(view->Apply(scope, stale), SenpTextViewResult::Invalid);
-	stale = chunk; stale.bytes.clear(); EXPECT_EQ(view->Apply(scope, stale), SenpTextViewResult::Invalid);
+	const auto apply = [&](std::wstring id, std::int64_t revision, std::size_t offset,
+		TextResourceState state, std::string bytes) {
+		return view->Apply(scope, { chunk.Result(), state, chunk.End(), std::move(id),
+			revision, offset, chunk.Length(), std::move(bytes) });
+	};
+	EXPECT_EQ(apply(handle + L"-other", chunk.Revision(), chunk.Offset(), chunk.State(), chunk.Bytes()), SenpTextViewResult::Stale);
+	EXPECT_EQ(apply(handle, chunk.Revision() + 1, chunk.Offset(), chunk.State(), chunk.Bytes()), SenpTextViewResult::Stale);
+	EXPECT_EQ(apply(handle, chunk.Revision(), 0, chunk.State(), chunk.Bytes()), SenpTextViewResult::Stale);
+	EXPECT_EQ(apply(handle, chunk.Revision(), chunk.Offset(), TextResourceState::Complete, chunk.Bytes()), SenpTextViewResult::Invalid);
+	EXPECT_EQ(apply(handle, chunk.Revision(), chunk.Offset(), chunk.State(), {}), SenpTextViewResult::Invalid);
 	EXPECT_EQ(Text(), L"prefix"); EXPECT_EQ(view->Apply(scope, chunk), SenpTextViewResult::Applied);
 	EXPECT_EQ(Text(), L"prefixnext");
 }
@@ -307,7 +329,9 @@ TEST_F(SenpTextResourceViewTest, NativeSourceTerminalIsFencedWhileItsAcceptedPre
 	ASSERT_EQ(store.Finish(scope, handle, TextResourceEnd::Failed), TextResourceResult::Accepted);
 	ASSERT_EQ(view->Apply(scope, store.Read(scope, handle, 0, 50)), SenpTextViewResult::Applied);
 	EXPECT_EQ(view->Viewport().state, TextResourceState::Loading);
-	auto remainder = store.Read(scope, handle, 50, 50); auto contradictory = remainder; contradictory.state = TextResourceState::Complete; contradictory.end = TextResourceEnd::Complete;
+	const auto remainder = store.Read(scope, handle, 50, 50);
+	const TextResourceChunk contradictory{ remainder.Result(), TextResourceState::Complete, TextResourceEnd::Complete,
+		remainder.Handle(), remainder.Revision(), remainder.Offset(), remainder.Length(), remainder.Bytes() };
 	EXPECT_EQ(view->Apply(scope, contradictory), SenpTextViewResult::Stale);
 	EXPECT_EQ(view->Apply(scope, remainder), SenpTextViewResult::Applied); EXPECT_EQ(view->Viewport().state, TextResourceState::Partial);
 	EXPECT_EQ(view->Viewport().end, TextResourceEnd::Failed); EXPECT_EQ(Text(), std::wstring(100, L'a'));
@@ -340,7 +364,7 @@ TEST_F(SenpTextResourceViewTest, NativeHiddenAppendDoesNotRevealAnySurfaceAndPar
 	::ShowWindow(root, SW_HIDE);
 	ASSERT_NO_FATAL_FAILURE(Append("hidden", true));
 	EXPECT_FALSE(::IsWindowVisible(root)); EXPECT_FALSE(::IsWindowVisible(text));
-	EXPECT_EQ(Text(), L"hidden"); ::DestroyWindow(parent); parent = nullptr;
+	EXPECT_EQ(Text(), L"hidden"); ASSERT_TRUE(::DestroyWindow(parent.get())); (void)parent.release();
 	EXPECT_EQ(view->Viewport().state, TextResourceState::Closed); EXPECT_EQ(view->Window(), nullptr); EXPECT_FALSE(::IsWindow(text));
 	EXPECT_EQ(view->Apply(scope, store.Read(scope, handle, 0, 10)), SenpTextViewResult::Closed);
 }
@@ -353,17 +377,81 @@ TEST_F(SenpTextResourceViewTest, NativeTextAccessibilityExposesItsReadonlyValueA
 	ComPtr<IUIAutomationTextPattern> pattern; ASSERT_EQ(S_OK, element->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&pattern)));
 	ComPtr<IUIAutomationTextRangeArray> selections; ASSERT_EQ(S_OK, pattern->GetSelection(&selections));
 	ComPtr<IUIAutomationTextRange> selected; ASSERT_EQ(S_OK, selections->GetElement(0, &selected));
-	BSTR value{}; ASSERT_EQ(S_OK, selected->GetText(100, &value)); const std::wstring actual(value, ::SysStringLen(value)); ::SysFreeString(value);
-	EXPECT_EQ(actual, L"Accessible");
-	VARIANT readOnly{}; ASSERT_EQ(S_OK, selected->GetAttributeValue(UIA_IsReadOnlyAttributeId, &readOnly));
-	EXPECT_EQ(readOnly.vt, VT_BOOL); EXPECT_EQ(readOnly.boolVal, VARIANT_TRUE); ::VariantClear(&readOnly);
+	SysString value;
+	ASSERT_EQ(S_OK, selected->GetText(100, &value.Data));
+	ASSERT_NE(nullptr, value.Data);
+	EXPECT_EQ(std::wstring_view(value.Data, ::SysStringLen(value.Data)), L"Accessible");
+	Variant readOnly;
+	ASSERT_EQ(S_OK, selected->GetAttributeValue(UIA_IsReadOnlyAttributeId, &readOnly.Data));
+	ASSERT_EQ(readOnly.Data.vt, VT_BOOL);
+	EXPECT_EQ(readOnly.Data.boolVal, VARIANT_TRUE);
 }
+// The 60 s performance contract covers the native control as well as the
+// editor. Full Page Heap on tests1.exe instruments allocations inside
+// Msftedit.dll itself. Isolate this benchmark only, as in docs/subsystems/tests.md.
+// Fault, lifetime, scrolling and accessibility cases stay in the original image.
+constexpr wchar_t kTimingImage[] = L"senp-text-resource-timing.exe";
+
+void RunTextResourceTiming(const std::filesystem::path& runner)
+{
+	using namespace platform::process;
+	namespace fs = std::filesystem;
+	const auto directory = fs::temp_directory_path() / (L"sakura-text-timing-" + std::to_wstring(::GetCurrentProcessId())
+		+ L"-" + std::to_wstring(::GetTickCount64()));
+	const auto image = directory / kTimingImage;
+	ASSERT_TRUE(fs::create_directory(directory));
+	struct Cleanup {
+		const fs::path& image;
+		~Cleanup() {
+			std::error_code error;
+			fs::remove(image, error);
+			EXPECT_FALSE(error) << error.message();
+			fs::remove(image.parent_path(), error);
+			EXPECT_FALSE(error) << error.message();
+		}
+	} cleanup{ image };
+	ASSERT_TRUE(fs::copy_file(runner, image));
+	BoundedProcessRequest request(image.wstring(), fs::current_path().wstring(), {
+		L"--gtest_filter=SenpTextResourceViewTest.NativeMaximumPayloadUsesOnlyIncrementalAppendsAndHasAnExactFinalLength",
+		L"--gtest_repeat=1", L"--gtest_color=no" });
+	request.SetEnvironmentRemovals({ L"GTEST_OUTPUT", L"GTEST_TOTAL_SHARDS", L"GTEST_SHARD_INDEX",
+		L"GTEST_SHARD_STATUS_FILE", L"XML_OUTPUT_FILE" });
+	// The child enforces 60 s for all 512 appends. Bound setup, the independent
+	// full-content comparison and teardown too.
+	request.SetTimeoutMilliseconds(90000);
+	const auto result = RunBoundedProcess(request, nullptr);
+	const std::string output(result.StandardOutput().begin(), result.StandardOutput().end());
+	ASSERT_EQ(EBoundedProcessStatus::Succeeded, result.Status())
+		<< output << std::string(result.StandardError().begin(), result.StandardError().end());
+	// No test selected, an early exit or a skipped case cannot satisfy the probe.
+	const auto marker = output.find("verified-append-ms ");
+	ASSERT_NE(std::string::npos, marker) << output;
+	std::istringstream times(output.substr(marker));
+	std::string label;
+	times >> label;
+	for (const int mib : { 8, 16, 24, 32 }) {
+		int elapsed{};
+		ASSERT_TRUE(times >> elapsed) << output;
+		::testing::Test::RecordProperty("append_" + std::to_string(mib) + "_mib_ms", elapsed);
+	}
+}
+
 TEST_F(SenpTextResourceViewTest, NativeMaximumPayloadUsesOnlyIncrementalAppendsAndHasAnExactFinalLength)
 {
+	std::wstring executable(32768, L'\0');
+	const auto lengthInChars = ::GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+	ASSERT_GT(lengthInChars, 0u);
+	ASSERT_LT(lengthInChars, executable.size());
+	executable.resize(lengthInChars);
+	if (std::filesystem::path(executable).filename() != kTimingImage) {
+		RunTextResourceTiming(executable);
+		return;
+	}
+	std::ostringstream durations;
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
 	::ShowWindow(parent, SW_HIDE);
 	struct Counts final { std::size_t append{}, replace{}; } counts;
-	const auto observer = [](HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR context) -> LRESULT {
+	const auto observer = [](cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR context) -> LRESULT {
 		auto& counts = *reinterpret_cast<Counts*>(context);
 		if (message == EM_REPLACESEL) ++counts.append;
 		if (message == WM_SETTEXT || message == EM_STREAMIN) ++counts.replace;
@@ -371,7 +459,7 @@ TEST_F(SenpTextResourceViewTest, NativeMaximumPayloadUsesOnlyIncrementalAppendsA
 	};
 	ASSERT_TRUE(::SetWindowSubclass(view->FocusWindow(), observer, 77, reinterpret_cast<DWORD_PTR>(&counts)));
 	struct ObserverGuard final {
-		HWND window; SUBCLASSPROC procedure;
+		cxx::WindowMessage::Handle window; SUBCLASSPROC procedure;
 		~ObserverGuard() { if (::IsWindow(window)) ::RemoveWindowSubclass(window, procedure, 77); }
 	} guard{ view->FocusWindow(), observer };
 	std::string page; for (int line = 0; line < 1024; ++line) page += std::string(63, 'x') + '\n';
@@ -381,29 +469,32 @@ TEST_F(SenpTextResourceViewTest, NativeMaximumPayloadUsesOnlyIncrementalAppendsA
 		ASSERT_EQ(view->Apply(scope, store.Read(scope, handle, offset, page.size())), SenpTextViewResult::Applied);
 		if ((offset + page.size()) % (8 * 1024 * 1024) == 0) {
 			const auto now = std::chrono::steady_clock::now();
-			RecordProperty("append_" + std::to_string((offset + page.size()) / (1024 * 1024)) + "_mib_ms", static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now - quarter).count())); quarter = now;
+			durations << ' ' << std::chrono::duration_cast<std::chrono::milliseconds>(now - quarter).count();
+			quarter = now;
 		}
 		ASSERT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(60));
 	}
 	EXPECT_EQ(store.Finish(scope, handle, TextResourceEnd::Complete), TextResourceResult::Accepted);
 	EXPECT_EQ(view->Apply(scope, store.Read(scope, handle, SenpTextResourceStore::kResourceBytes, 1)), SenpTextViewResult::Applied);
-	::RemoveWindowSubclass(view->FocusWindow(), observer, 77);
+	ASSERT_TRUE(::RemoveWindowSubclass(guard.window, guard.procedure, 77));
+	guard.window = nullptr;
 	GETTEXTLENGTHEX length{ GTL_PRECISE | GTL_NUMCHARS, 1200 };
-	EXPECT_EQ(::SendMessageW(view->FocusWindow(), EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0), static_cast<LRESULT>(SenpTextResourceStore::kResourceBytes));
+	EXPECT_EQ(::SendMessageW(view->FocusWindow(), EM_GETTEXTLENGTHEX, cxx::WindowMessage::ToWord(&length), 0), static_cast<LRESULT>(SenpTextResourceStore::kResourceBytes));
 	const auto actual = Text(); ASSERT_EQ(actual.size(), SenpTextResourceStore::kResourceBytes);
 	const std::wstring expectedPage(page.begin(), page.end());
 	for (std::size_t offset = 0; offset < actual.size(); offset += page.size())
 		ASSERT_TRUE(std::wstring_view(actual).substr(offset, page.size()) == expectedPage) << "Content mismatch at " << offset;
 	EXPECT_EQ(counts.append, SenpTextResourceStore::kResourceBytes / page.size()); EXPECT_EQ(counts.replace, 0u);
 	EXPECT_EQ(view->Viewport().state, TextResourceState::Complete); EXPECT_EQ(view->Viewport().characters, SenpTextResourceStore::kResourceBytes);
+	if (!HasFailure()) std::printf("verified-append-ms%s\n", durations.str().c_str());
 }
 TEST_F(SenpTextResourceViewTest, NativeAllocationFailureClosesTheUncertainProjection)
 {
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
 	ASSERT_NO_FATAL_FAILURE(Append("prefix"));
-	const auto fail = [](HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) -> LRESULT {
+	const auto fail = [](cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR) -> LRESULT {
 		const auto result = ::DefSubclassProc(window, message, wParam, lParam);
-		if (message == EM_REPLACESEL) ::SendMessageW(::GetParent(window), WM_COMMAND, MAKEWPARAM(0, EN_ERRSPACE), reinterpret_cast<LPARAM>(window));
+		if (message == EM_REPLACESEL) ::SendMessageW(::GetParent(window), WM_COMMAND, MAKEWPARAM(0, EN_ERRSPACE), cxx::WindowMessage::ToLong(window));
 		return result;
 	};
 	ASSERT_TRUE(::SetWindowSubclass(view->FocusWindow(), fail, 78, 0));
@@ -411,10 +502,68 @@ TEST_F(SenpTextResourceViewTest, NativeAllocationFailureClosesTheUncertainProjec
 	EXPECT_EQ(view->Apply(scope, store.Read(scope, handle, 6, 99)), SenpTextViewResult::Failed);
 	EXPECT_EQ(view->Viewport().state, TextResourceState::Closed); EXPECT_EQ(view->FocusWindow(), nullptr);
 }
+TEST_F(SenpTextResourceViewTest, NativeRefusedAppendClosesWithoutAdvancingTheProjection)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_NO_FATAL_FAILURE(Append("prefix"));
+	const auto refuse = [](cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR) -> LRESULT {
+		if (message == EM_REPLACESEL) return 0; // No EN_ERRSPACE notification.
+		return ::DefSubclassProc(window, message, wParam, lParam);
+	};
+	ASSERT_TRUE(::SetWindowSubclass(view->FocusWindow(), refuse, 81, 0));
+	ASSERT_EQ(store.Append(scope, handle, 6, "missing"), TextResourceResult::Accepted);
+	EXPECT_EQ(SenpTextViewResult::Failed, view->Apply(scope, store.Read(scope, handle, 6, 99)));
+	EXPECT_EQ(TextResourceState::Closed, view->Viewport().state);
+	EXPECT_EQ(0u, view->Viewport().characters);
+	EXPECT_EQ(nullptr, view->Window());
+}
+
+TEST_F(SenpTextResourceViewTest, NativeRevocationDuringAppendClearsEvenALateNativeWrite)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_NO_FATAL_FAILURE(Append("private"));
+	const auto revoke = [](cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR context) -> LRESULT {
+		if (message == EM_REPLACESEL) reinterpret_cast<SenpTextResourceView*>(context)->Expire();
+		return ::DefSubclassProc(window, message, wParam, lParam);
+	};
+	const auto text = view->FocusWindow();
+	ASSERT_TRUE(::SetWindowSubclass(text, revoke, 82, reinterpret_cast<DWORD_PTR>(view.get())));
+	ASSERT_EQ(store.Append(scope, handle, 7, "late"), TextResourceResult::Accepted);
+	EXPECT_EQ(SenpTextViewResult::Stale, view->Apply(scope, store.Read(scope, handle, 7, 99)));
+	ASSERT_TRUE(::RemoveWindowSubclass(text, revoke, 82));
+	EXPECT_EQ(TextResourceState::Expired, view->Viewport().state);
+	EXPECT_EQ(TextResourceEnd::Revoked, view->Viewport().end);
+	EXPECT_EQ(0u, view->Viewport().characters);
+	EXPECT_TRUE(WindowText(text).empty());
+	EXPECT_TRUE(view->SelectedText().empty());
+	EXPECT_FALSE(view->Copy());
+}
+
+TEST_F(SenpTextResourceViewTest, NativeRejectedExpiryEraseClosesTheUntrustedControl)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_NO_FATAL_FAILURE(Append("private"));
+	const auto refuse = [](cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR) -> LRESULT {
+		if (message == WM_SETTEXT) return FALSE;
+		return ::DefSubclassProc(window, message, wParam, lParam);
+	};
+	const auto text = view->FocusWindow();
+	ASSERT_TRUE(::SetWindowSubclass(text, refuse, 83, 0));
+	ASSERT_EQ(TextResourceResult::Expired, store.Expire(scope, handle));
+	EXPECT_EQ(SenpTextViewResult::Failed, view->Apply(scope, store.Read(scope, handle, 7, 99)));
+	EXPECT_EQ(TextResourceState::Closed, view->Viewport().state);
+	EXPECT_FALSE(::IsWindow(text));
+	EXPECT_EQ(nullptr, view->Window());
+	EXPECT_FALSE(view->Copy());
+}
+
 TEST_F(SenpTextResourceViewTest, NativeDestructionDuringAppendCannotReopenTheClosedProjection)
 {
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
-	const auto destroy = [](HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) -> LRESULT {
+	const auto destroy = [](cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR) -> LRESULT {
 		const auto result = ::DefSubclassProc(window, message, wParam, lParam);
 		if (message == EM_REPLACESEL) ::DestroyWindow(::GetParent(window));
 		return result;
@@ -434,11 +583,14 @@ TEST_F(SenpTextResourceViewTest, DISABLED_VisualCaptureProbe)
 	std::string content = "Job 7: readonly build log\n\n";
 	for (int i = 0; i < 300; ++i) content += "2026-09-08T10:30:00Z verification " + std::to_string(i) + " passed\n";
 	ASSERT_NO_FATAL_FAILURE(Append(content));
+	::tests1::MessageDeadline deadline(500000);
+	ASSERT_TRUE(deadline.Valid());
 	ASSERT_TRUE(::SetWindowSubclass(parent, ProbeProcedure, 296, reinterpret_cast<DWORD_PTR>(this)));
-	const auto deadline = ::GetTickCount64() + 500000;
-	while (!probeDone && ::GetTickCount64() < deadline) {
-		(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE); Pump();
+	while (!probeDone && !probeFailed && deadline.Wait(10)) {
+		Pump();
 	}
-	::RemoveWindowSubclass(parent, ProbeProcedure, 296); EXPECT_TRUE(probeDone);
+	EXPECT_TRUE(::RemoveWindowSubclass(parent, ProbeProcedure, 296));
+	EXPECT_FALSE(probeFailed);
+	EXPECT_TRUE(probeDone);
 }
 } // namespace

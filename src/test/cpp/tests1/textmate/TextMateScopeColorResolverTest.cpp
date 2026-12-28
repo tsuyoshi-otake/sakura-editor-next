@@ -20,11 +20,7 @@ using theme::ThemeTokenColorRule;
 
 ThemeTokenColorRule Rule(std::vector<std::wstring> scopes, ThemeColor foreground, std::wstring fontStyle = L"")
 {
-	ThemeTokenColorRule rule;
-	rule.scopes = std::move(scopes);
-	rule.foreground = foreground;
-	rule.fontStyle = std::move(fontStyle);
-	return rule;
+	return { std::move(scopes), foreground, {}, std::move(fontStyle) };
 }
 
 TEST(TextMateScopeColorResolverTest, MatchSelector_ExactSingleSegment_Matches)
@@ -119,9 +115,9 @@ TEST(TextMateScopeColorResolverTest, Resolve_EmptyScopesRule_ActsAsUniversalDefa
 
 	const ScopeColorMatch match = TextMateScopeColorResolver::Resolve(scopePath, tokenColors);
 
-	ASSERT_TRUE(match.matched);
-	ASSERT_TRUE(match.foreground.has_value());
-	EXPECT_EQ(defaultColor, *match.foreground);
+	ASSERT_TRUE(match.Matched());
+	ASSERT_TRUE(match.Foreground().has_value());
+	EXPECT_EQ(defaultColor, *match.Foreground());
 }
 
 TEST(TextMateScopeColorResolverTest, Resolve_MoreSpecificRuleWinsOverLessSpecific)
@@ -136,9 +132,9 @@ TEST(TextMateScopeColorResolverTest, Resolve_MoreSpecificRuleWinsOverLessSpecifi
 
 	const ScopeColorMatch match = TextMateScopeColorResolver::Resolve(scopePath, tokenColors);
 
-	ASSERT_TRUE(match.matched);
-	ASSERT_TRUE(match.foreground.has_value());
-	EXPECT_EQ(specificColor, *match.foreground);
+	ASSERT_TRUE(match.Matched());
+	ASSERT_TRUE(match.Foreground().has_value());
+	EXPECT_EQ(specificColor, *match.Foreground());
 }
 
 TEST(TextMateScopeColorResolverTest, Resolve_EqualSpecificityTie_LaterRuleWins)
@@ -153,9 +149,9 @@ TEST(TextMateScopeColorResolverTest, Resolve_EqualSpecificityTie_LaterRuleWins)
 
 	const ScopeColorMatch match = TextMateScopeColorResolver::Resolve(scopePath, tokenColors);
 
-	ASSERT_TRUE(match.matched);
-	ASSERT_TRUE(match.foreground.has_value());
-	EXPECT_EQ(secondColor, *match.foreground);
+	ASSERT_TRUE(match.Matched());
+	ASSERT_TRUE(match.Foreground().has_value());
+	EXPECT_EQ(secondColor, *match.Foreground());
 }
 
 TEST(TextMateScopeColorResolverTest, Resolve_NoRuleMatches_ReturnsUnmatched)
@@ -165,8 +161,8 @@ TEST(TextMateScopeColorResolverTest, Resolve_NoRuleMatches_ReturnsUnmatched)
 
 	const ScopeColorMatch match = TextMateScopeColorResolver::Resolve(scopePath, tokenColors);
 
-	EXPECT_FALSE(match.matched);
-	EXPECT_FALSE(match.foreground.has_value());
+	EXPECT_FALSE(match.Matched());
+	EXPECT_FALSE(match.Foreground().has_value());
 }
 
 TEST(TextMateScopeColorResolverTest, Resolve_FontStylePassedThroughUninterpreted)
@@ -176,8 +172,9 @@ TEST(TextMateScopeColorResolverTest, Resolve_FontStylePassedThroughUninterpreted
 
 	const ScopeColorMatch match = TextMateScopeColorResolver::Resolve(scopePath, tokenColors);
 
-	ASSERT_TRUE(match.matched);
-	EXPECT_EQ(L"italic bold", match.fontStyle);
+	ASSERT_TRUE(match.Matched());
+	tokenColors.clear();
+	EXPECT_EQ(L"italic bold", match.FontStyle());
 }
 
 } // namespace

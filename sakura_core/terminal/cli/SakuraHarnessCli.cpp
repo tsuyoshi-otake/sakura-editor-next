@@ -8,10 +8,13 @@
 
 #include "terminal/cli/SakuraTmuxCli.h"
 
+#include "terminal/cli/SakuraCliInvocation.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <limits>
+#include <utility>
 
 namespace terminal::cli {
 namespace {
@@ -23,23 +26,7 @@ using BridgeHarnessEndpointId = platform::harnessbridge::HarnessEndpointId;
 constexpr std::string_view kProduct = "sakura-harness";
 constexpr std::string_view kVersion = "0.1";
 
-[[nodiscard]] std::string Diagnostic(const std::string_view code)
-{
-	std::string result(kProduct);
-	result.append(": ");
-	result.append(code.data(), code.size());
-	result.push_back('\n');
-	return result;
-}
-
-[[nodiscard]] bool IsSafeEnvironmentValue(const std::wstring_view value) noexcept
-{
-	if (value.empty() || value.size() > 4096) return false;
-	for (const auto character : value) {
-		if (character < 0x21 || character > 0x7e) return false;
-	}
-	return true;
-}
+constexpr detail::SakuraCliInvocation kInvocation{ kProduct, 2, 7, 10 };
 
 [[nodiscard]] bool IsHexDigit(const char value) noexcept
 {
@@ -130,11 +117,11 @@ constexpr std::string_view kVersion = "0.1";
 	return std::nullopt;
 }
 
-[[nodiscard]] bool NextValue(const std::vector<std::string>& arguments, std::size_t& index,
+[[nodiscard]] bool NextValue(std::vector<std::string>& arguments, std::size_t& index,
 	std::string& result) noexcept
 {
 	if (++index >= arguments.size() || arguments[index].empty()) return false;
-	result = arguments[index];
+	result = std::move(arguments[index]);
 	return true;
 }
 
@@ -153,187 +140,184 @@ constexpr std::string_view kVersion = "0.1";
 	return { SakuraHarnessParseOutcome::ResourceExhausted, {} };
 }
 
-[[nodiscard]] SakuraHarnessParseResult ParseNarrowArguments(
-	const std::vector<std::string>& arguments) noexcept
+} // namespace
+
+SakuraHarnessParseResult SakuraHarnessCommand::ParseNarrowArguments(std::vector<std::string> arguments)
 {
-	try {
-		if (arguments.empty()) return InvalidParse();
-		if (arguments.size() == 1 && (arguments.front() == "-V" || arguments.front() == "--version")) {
-			return { SakuraHarnessParseOutcome::Parsed, { SakuraHarnessCommandKind::Version } };
-		}
-		if (arguments.front() == "-V" || arguments.front() == "--version") return UnsupportedParse();
-		if (arguments.size() < 2) return InvalidParse();
-		const auto& area = arguments[0];
-		const auto& operation = arguments[1];
-		SakuraHarnessCommand command;
-		std::size_t index = 2;
-
-		if (area == "endpoint" && operation == "register") {
-			command.kind = SakuraHarnessCommandKind::EndpointRegister;
-			bool haveName = false;
-			bool haveCapabilities = false;
-			for (; index < arguments.size(); ++index) {
-				if (arguments[index] == "--name") {
-					if (haveName || !NextValue(arguments, index, command.endpointName)) return InvalidParse();
-					haveName = true;
-				} else if (arguments[index] == "--capabilities") {
-					if (haveCapabilities || !NextValue(arguments, index, command.capabilities)) return InvalidParse();
-					const auto grants = ParseCapabilities(command.capabilities);
-					if (!grants) return InvalidParse();
-					command.grants = *grants;
-					haveCapabilities = true;
-				} else return InvalidParse();
-			}
-			return haveName && haveCapabilities ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, command }
-				: InvalidParse();
-		}
-
-		if (area == "endpoint" && operation == "renew") return UnsupportedParse();
-		if (area == "endpoint" && operation == "list") {
-			command.kind = SakuraHarnessCommandKind::EndpointList;
-			if (index < arguments.size()) {
-				if (arguments[index] == "--session") return UnsupportedParse();
-				return InvalidParse();
-			}
-			return { SakuraHarnessParseOutcome::Parsed, command };
-		}
-
-		if (area == "message" && operation == "send") {
-			command.kind = SakuraHarnessCommandKind::MessageSend;
-			bool haveTo = false;
-			bool haveFrom = false;
-			bool haveType = false;
-			for (; index < arguments.size(); ++index) {
-				std::string value;
-				if (arguments[index] == "--to") {
-					if (haveTo || !NextValue(arguments, index, value)) return InvalidParse();
-					command.endpoint = ParseSakuraHarnessId(value);
-					if (!command.endpoint) return InvalidParse();
-					haveTo = true;
-				} else if (arguments[index] == "--from") {
-					if (haveFrom || !NextValue(arguments, index, value)) return InvalidParse();
-					command.localEndpoint = ParseSakuraHarnessId(value);
-					if (!command.localEndpoint) return InvalidParse();
-					haveFrom = true;
-				} else if (arguments[index] == "--type") {
-					if (haveType || !NextValue(arguments, index, command.messageType)) return InvalidParse();
-					haveType = true;
-				} else if (arguments[index] == "--run") {
-					if (command.run || !NextValue(arguments, index, value)) return InvalidParse();
-					command.run = ParseSakuraHarnessId(value);
-					if (!command.run) return InvalidParse();
-				} else if (arguments[index] == "--reply-to") {
-					if (command.replyTo || !NextValue(arguments, index, value)) return InvalidParse();
-					command.replyTo = ParseSakuraHarnessId(value);
-					if (!command.replyTo) return InvalidParse();
-				} else if (arguments[index] == "--payload-stdin") {
-					if (command.payloadFromStdin) return InvalidParse();
-					command.payloadFromStdin = true;
-				} else return InvalidParse();
-			}
-			return haveTo && haveFrom && haveType && command.payloadFromStdin
-				? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, command } : InvalidParse();
-		}
-
-		if (area == "message" && operation == "receive") {
-			command.kind = SakuraHarnessCommandKind::MessageReceive;
-			bool haveEndpoint = false;
-			for (; index < arguments.size(); ++index) {
-				if (arguments[index] == "--cursor") return UnsupportedParse();
-				if (arguments[index] == "--endpoint") {
-					std::string value;
-					if (haveEndpoint || !NextValue(arguments, index, value)) return InvalidParse();
-					command.localEndpoint = ParseSakuraHarnessId(value);
-					if (!command.localEndpoint) return InvalidParse();
-					haveEndpoint = true;
-				} else if (arguments[index] == "--wait") {
-					if (command.waitSpecified || index + 1 >= arguments.size()) return InvalidParse();
-					const auto duration = ParseDuration(arguments[++index]);
-					if (!duration) return InvalidParse();
-					command.wait = *duration;
-					command.waitSpecified = true;
-				} else return InvalidParse();
-			}
-			return haveEndpoint ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, command } : InvalidParse();
-		}
-
-		if (area == "message" && operation == "ack") {
-			command.kind = SakuraHarnessCommandKind::MessageAck;
-			bool haveMessage = false;
-			bool haveEndpoint = false;
-			for (; index < arguments.size(); ++index) {
-				std::string value;
-				if (arguments[index] == "--endpoint") {
-					if (haveEndpoint || !NextValue(arguments, index, value)) return InvalidParse();
-					command.localEndpoint = ParseSakuraHarnessId(value);
-					if (!command.localEndpoint) return InvalidParse();
-					haveEndpoint = true;
-					continue;
-				}
-				if (arguments[index] != "--message" || haveMessage) return InvalidParse();
-				if (!NextValue(arguments, index, value)) return InvalidParse();
-				command.message = ParseSakuraHarnessId(value);
-				if (!command.message) return InvalidParse();
-				haveMessage = true;
-			}
-			return haveMessage && haveEndpoint ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, command } : InvalidParse();
-		}
-
-		if (area == "run" && operation == "publish") {
-			command.kind = SakuraHarnessCommandKind::RunPublish;
-			bool haveRun = false;
-			bool haveStatus = false;
-			for (; index < arguments.size(); ++index) {
-				std::string value;
-				if (arguments[index] == "--run") {
-					if (haveRun || !NextValue(arguments, index, value)) return InvalidParse();
-					command.run = ParseSakuraHarnessId(value);
-					if (!command.run) return InvalidParse();
-					haveRun = true;
-				} else if (arguments[index] == "--status") {
-					if (haveStatus || !NextValue(arguments, index, value)) return InvalidParse();
-					command.runStatus = ParseRunStatus(value);
-					if (!command.runStatus) return InvalidParse();
-					haveStatus = true;
-				} else if (arguments[index] == "--payload-stdin") {
-					if (command.payloadFromStdin) return InvalidParse();
-					command.payloadFromStdin = true;
-				} else return InvalidParse();
-			}
-			return haveRun && haveStatus
-				? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, command } : InvalidParse();
-		}
-
-		if (area == "run" && operation == "wait") {
-			command.kind = SakuraHarnessCommandKind::RunWait;
-			bool haveRun = false;
-			for (; index < arguments.size(); ++index) {
-				if (arguments[index] != "--run" && arguments[index] != "--timeout") return InvalidParse();
-				if (arguments[index] == "--run") {
-					if (haveRun || index + 1 >= arguments.size()) return InvalidParse();
-					command.run = ParseSakuraHarnessId(arguments[++index]);
-					if (!command.run) return InvalidParse();
-					haveRun = true;
-				} else {
-					if (command.timeoutSpecified || index + 1 >= arguments.size()) return InvalidParse();
-					const auto duration = ParseDuration(arguments[++index]);
-					if (!duration) return InvalidParse();
-					command.wait = *duration;
-					command.timeoutSpecified = true;
-				}
-			}
-			return haveRun ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, command } : InvalidParse();
-		}
-
-		if (area == "run" && operation == "cancel") return UnsupportedParse();
-		if (area == "console" && operation == "capture") return UnsupportedParse();
-		if (area == "input" && operation == "send") return UnsupportedParse();
-		return InvalidParse();
-	} catch (...) {
-		return ResourceParse();
+	if (arguments.empty()) return InvalidParse();
+	if (arguments.size() == 1 && (arguments.front() == "-V" || arguments.front() == "--version")) {
+		return { SakuraHarnessParseOutcome::Parsed, {} };
 	}
+	if (arguments.front() == "-V" || arguments.front() == "--version") return UnsupportedParse();
+	if (arguments.size() < 2) return InvalidParse();
+	const auto& area = arguments[0];
+	const auto& operation = arguments[1];
+	SakuraHarnessCommand command;
+	std::size_t index = 2;
+
+	if (area == "endpoint" && operation == "register") {
+		command.m_kind = SakuraHarnessCommandKind::EndpointRegister;
+		bool haveName = false;
+		bool haveCapabilities = false;
+		for (; index < arguments.size(); ++index) {
+			if (arguments[index] == "--name") {
+				if (haveName || !NextValue(arguments, index, command.m_endpointName)) return InvalidParse();
+				haveName = true;
+			} else if (arguments[index] == "--capabilities") {
+				std::string capabilities;
+				if (haveCapabilities || !NextValue(arguments, index, capabilities)) return InvalidParse();
+				const auto grants = ParseCapabilities(capabilities);
+				if (!grants) return InvalidParse();
+				command.m_grants = *grants;
+				haveCapabilities = true;
+			} else return InvalidParse();
+		}
+		return haveName && haveCapabilities ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, std::move(command) }
+			: InvalidParse();
+	}
+
+	if (area == "endpoint" && operation == "renew") return UnsupportedParse();
+	if (area == "endpoint" && operation == "list") {
+		command.m_kind = SakuraHarnessCommandKind::EndpointList;
+		if (index < arguments.size()) {
+			if (arguments[index] == "--session") return UnsupportedParse();
+			return InvalidParse();
+		}
+		return { SakuraHarnessParseOutcome::Parsed, std::move(command) };
+	}
+
+	if (area == "message" && operation == "send") {
+		command.m_kind = SakuraHarnessCommandKind::MessageSend;
+		bool haveTo = false;
+		bool haveFrom = false;
+		bool haveType = false;
+		for (; index < arguments.size(); ++index) {
+			std::string value;
+			if (arguments[index] == "--to") {
+				if (haveTo || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_endpoint = ParseSakuraHarnessId(value);
+				if (!command.m_endpoint) return InvalidParse();
+				haveTo = true;
+			} else if (arguments[index] == "--from") {
+				if (haveFrom || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_localEndpoint = ParseSakuraHarnessId(value);
+				if (!command.m_localEndpoint) return InvalidParse();
+				haveFrom = true;
+			} else if (arguments[index] == "--type") {
+				if (haveType || !NextValue(arguments, index, command.m_messageType)) return InvalidParse();
+				haveType = true;
+			} else if (arguments[index] == "--run") {
+				if (command.m_run || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_run = ParseSakuraHarnessId(value);
+				if (!command.m_run) return InvalidParse();
+			} else if (arguments[index] == "--reply-to") {
+				if (command.m_replyTo || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_replyTo = ParseSakuraHarnessId(value);
+				if (!command.m_replyTo) return InvalidParse();
+			} else if (arguments[index] == "--payload-stdin") {
+				if (command.m_payloadFromStdin) return InvalidParse();
+				command.m_payloadFromStdin = true;
+			} else return InvalidParse();
+		}
+		return haveTo && haveFrom && haveType && command.m_payloadFromStdin
+			? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, std::move(command) } : InvalidParse();
+	}
+
+	if (area == "message" && operation == "receive") {
+		command.m_kind = SakuraHarnessCommandKind::MessageReceive;
+		bool haveEndpoint = false;
+		for (; index < arguments.size(); ++index) {
+			if (arguments[index] == "--cursor") return UnsupportedParse();
+			if (arguments[index] == "--endpoint") {
+				std::string value;
+				if (haveEndpoint || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_localEndpoint = ParseSakuraHarnessId(value);
+				if (!command.m_localEndpoint) return InvalidParse();
+				haveEndpoint = true;
+			} else if (arguments[index] == "--wait") {
+				if (command.m_wait || index + 1 >= arguments.size()) return InvalidParse();
+				const auto duration = ParseDuration(arguments[++index]);
+				if (!duration) return InvalidParse();
+				command.m_wait = *duration;
+			} else return InvalidParse();
+		}
+		return haveEndpoint ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, std::move(command) } : InvalidParse();
+	}
+
+	if (area == "message" && operation == "ack") {
+		command.m_kind = SakuraHarnessCommandKind::MessageAck;
+		bool haveMessage = false;
+		bool haveEndpoint = false;
+		for (; index < arguments.size(); ++index) {
+			std::string value;
+			if (arguments[index] == "--endpoint") {
+				if (haveEndpoint || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_localEndpoint = ParseSakuraHarnessId(value);
+				if (!command.m_localEndpoint) return InvalidParse();
+				haveEndpoint = true;
+				continue;
+			}
+			if (arguments[index] != "--message" || haveMessage) return InvalidParse();
+			if (!NextValue(arguments, index, value)) return InvalidParse();
+			command.m_message = ParseSakuraHarnessId(value);
+			if (!command.m_message) return InvalidParse();
+			haveMessage = true;
+		}
+		return haveMessage && haveEndpoint ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, std::move(command) } : InvalidParse();
+	}
+
+	if (area == "run" && operation == "publish") {
+		command.m_kind = SakuraHarnessCommandKind::RunPublish;
+		bool haveRun = false;
+		bool haveStatus = false;
+		for (; index < arguments.size(); ++index) {
+			std::string value;
+			if (arguments[index] == "--run") {
+				if (haveRun || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_run = ParseSakuraHarnessId(value);
+				if (!command.m_run) return InvalidParse();
+				haveRun = true;
+			} else if (arguments[index] == "--status") {
+				if (haveStatus || !NextValue(arguments, index, value)) return InvalidParse();
+				command.m_runStatus = ParseRunStatus(value);
+				if (!command.m_runStatus) return InvalidParse();
+				haveStatus = true;
+			} else if (arguments[index] == "--payload-stdin") {
+				if (command.m_payloadFromStdin) return InvalidParse();
+				command.m_payloadFromStdin = true;
+			} else return InvalidParse();
+		}
+		return haveRun && haveStatus
+			? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, std::move(command) } : InvalidParse();
+	}
+
+	if (area == "run" && operation == "wait") {
+		command.m_kind = SakuraHarnessCommandKind::RunWait;
+		bool haveRun = false;
+		for (; index < arguments.size(); ++index) {
+			if (arguments[index] != "--run" && arguments[index] != "--timeout") return InvalidParse();
+			if (arguments[index] == "--run") {
+				if (haveRun || index + 1 >= arguments.size()) return InvalidParse();
+				command.m_run = ParseSakuraHarnessId(arguments[++index]);
+				if (!command.m_run) return InvalidParse();
+				haveRun = true;
+			} else {
+				if (command.m_wait || index + 1 >= arguments.size()) return InvalidParse();
+				const auto duration = ParseDuration(arguments[++index]);
+				if (!duration) return InvalidParse();
+				command.m_wait = *duration;
+			}
+		}
+		return haveRun ? SakuraHarnessParseResult{ SakuraHarnessParseOutcome::Parsed, std::move(command) } : InvalidParse();
+	}
+
+	if (area == "run" && operation == "cancel") return UnsupportedParse();
+	if (area == "console" && operation == "capture") return UnsupportedParse();
+	if (area == "input" && operation == "send") return UnsupportedParse();
+	return InvalidParse();
 }
 
+namespace {
 class JsonWriter final {
 public:
 	JsonWriter() { m_text.push_back('{'); }
@@ -408,35 +392,6 @@ private:
 	bool m_first = true;
 };
 
-[[nodiscard]] std::string StatusName(const EHarnessTerminalStatus status)
-{
-	switch (status) {
-	case EHarnessTerminalStatus::Succeeded: return "succeeded";
-	case EHarnessTerminalStatus::InvalidRequest: return "invalid-request";
-	case EHarnessTerminalStatus::UnsupportedVersion: return "unsupported-version";
-	case EHarnessTerminalStatus::UnsupportedCapability: return "unsupported-capability";
-	case EHarnessTerminalStatus::UnsupportedTmuxSurface: return "unsupported-surface";
-	case EHarnessTerminalStatus::ProfileMismatch: return "profile-mismatch";
-	case EHarnessTerminalStatus::EditorMismatch: return "editor-mismatch";
-	case EHarnessTerminalStatus::GenerationMismatch: return "generation-mismatch";
-	case EHarnessTerminalStatus::TargetMissing: return "target-missing";
-	case EHarnessTerminalStatus::TopologyChanged: return "topology-changed";
-	case EHarnessTerminalStatus::NotRunning: return "not-running";
-	case EHarnessTerminalStatus::AccessDenied: return "access-denied";
-	case EHarnessTerminalStatus::DeadlineExceeded: return "deadline-exceeded";
-	case EHarnessTerminalStatus::Cancelled: return "cancelled";
-	case EHarnessTerminalStatus::ServerStopping: return "server-stopping";
-	case EHarnessTerminalStatus::ResourceExhausted: return "resource-exhausted";
-	case EHarnessTerminalStatus::OperationUnknown: return "operation-unknown";
-	case EHarnessTerminalStatus::Conflict: return "conflict";
-	case EHarnessTerminalStatus::AlreadyTerminal: return "already-terminal";
-	case EHarnessTerminalStatus::Ambiguous: return "ambiguous";
-	case EHarnessTerminalStatus::ProtocolError: return "protocol-error";
-	case EHarnessTerminalStatus::InternalError: return "internal-error";
-	}
-	return "internal-error";
-}
-
 [[nodiscard]] std::string RunStatusName(const EHarnessRunTerminalStatus status)
 {
 	switch (status) {
@@ -461,7 +416,7 @@ private:
 
 [[nodiscard]] std::optional<std::string> StatusJson(const EHarnessTerminalStatus status)
 {
-	return StatusJson("result", StatusName(status));
+	return StatusJson("result", SakuraHarnessStatusName(status));
 }
 
 [[nodiscard]] std::optional<std::string> VersionJson()
@@ -556,14 +511,14 @@ private:
 		if (index != 0) encoded.push_back(',');
 		const auto& delivery = deliveries[index];
 		JsonWriter item;
-		item.String("message_id", FormatSakuraHarnessId(delivery.message.messageId));
-		item.String("run_id", FormatSakuraHarnessId(delivery.message.runId));
-		item.String("sender", FormatSakuraHarnessId(delivery.message.sender));
-		item.String("recipient", FormatSakuraHarnessId(delivery.message.recipient));
-		item.String("reply_to", FormatSakuraHarnessId(delivery.message.replyTo));
-		item.Number("attempt", delivery.deliveryAttempt);
-		item.String("type", delivery.message.type);
-		item.String("payload_hex", HexBytes(delivery.message.payload));
+		item.String("message_id", FormatSakuraHarnessId(delivery.Message().MessageId()));
+		item.String("run_id", FormatSakuraHarnessId(delivery.Message().RunId()));
+		item.String("sender", FormatSakuraHarnessId(delivery.Message().Sender()));
+		item.String("recipient", FormatSakuraHarnessId(delivery.Message().Recipient()));
+		item.String("reply_to", FormatSakuraHarnessId(delivery.Message().ReplyTo()));
+		item.Number("attempt", delivery.DeliveryAttempt());
+		item.String("type", delivery.Message().Type());
+		item.String("payload_hex", HexBytes(delivery.Message().Payload()));
 		const auto itemText = item.Finish();
 		if (!itemText) return std::nullopt;
 		encoded.append(itemText->data(), itemText->size() - 1);
@@ -580,27 +535,26 @@ private:
 	writer.Number("version", 1);
 	writer.String("kind", kind);
 	writer.String("status", "succeeded");
-	writer.String("run_id", FormatSakuraHarnessId(run.runId));
-	writer.String("run_status", RunStatusName(run.status));
-	writer.SignedNumber("exit_code", run.exitCode);
-	writer.Number("completed_at_tick", run.completedAtTick);
+	writer.String("run_id", FormatSakuraHarnessId(run.RunId()));
+	writer.String("run_status", RunStatusName(run.Status()));
+	writer.SignedNumber("exit_code", run.ExitCode());
+	writer.Number("completed_at_tick", run.CompletedAtTick());
 	return writer.Finish();
 }
 
 [[nodiscard]] std::optional<std::string> RegisterJson(
 	const HarnessEndpointRegistration& registration)
 {
-	HarnessEndpointInfo endpoint{ registration.endpointId, registration.displayName,
-		registration.scope, registration.grants };
+	HarnessEndpointInfo endpoint{ registration.EndpointId(), registration.DisplayName(),
+		registration.Scope(), registration.Grants() };
 	return EndpointJson(endpoint, "succeeded");
 }
 
-[[nodiscard]] SakuraCliProcessResult ParseFailure(const SakuraHarnessParseOutcome outcome) noexcept
+[[nodiscard]] SakuraCliProcessResult ParseFailure(const SakuraHarnessParseOutcome outcome)
 {
-	SakuraCliProcessResult result;
 	EHarnessTerminalStatus status = EHarnessTerminalStatus::InvalidRequest;
 	int exitCode = 2;
-	std::string diagnostic = "invalid-usage";
+	std::string_view diagnostic = "invalid-usage";
 	if (outcome == SakuraHarnessParseOutcome::Unsupported) {
 		status = EHarnessTerminalStatus::UnsupportedCapability;
 		exitCode = 10;
@@ -610,21 +564,15 @@ private:
 		exitCode = 7;
 		diagnostic = "resource-exhausted";
 	}
-	result.exitCode = exitCode;
-	result.stderrText = Diagnostic(diagnostic);
-	const auto line = StatusJson("result", StatusName(status));
-	if (line) result.stdoutText = *line;
-	return result;
+	auto line = StatusJson("result", SakuraHarnessStatusName(status));
+	return { exitCode, std::move(line).value_or(std::string{}), kInvocation.Diagnostic(diagnostic) };
 }
 
-[[nodiscard]] SakuraCliProcessResult OperationFailure(const EHarnessTerminalStatus status) noexcept
+[[nodiscard]] SakuraCliProcessResult OperationFailure(const EHarnessTerminalStatus status)
 {
-	SakuraCliProcessResult result;
-	result.exitCode = SakuraHarnessExitCode(status);
-	result.stderrText = Diagnostic(StatusName(status));
-	const auto line = StatusJson(status);
-	if (line) result.stdoutText = *line;
-	return result;
+	auto line = StatusJson(status);
+	return { SakuraHarnessExitCode(status), std::move(line).value_or(std::string{}),
+		kInvocation.Diagnostic(SakuraHarnessStatusName(status)) };
 }
 
 [[nodiscard]] std::chrono::milliseconds EffectiveTimeout(const std::chrono::milliseconds timeout,
@@ -651,35 +599,29 @@ private:
 SakuraHarnessParseResult ParseSakuraHarnessArguments(
 	const std::span<const std::wstring_view> arguments) noexcept
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&] {
 		if ((arguments.size() != 0 && arguments.data() == nullptr)
 			|| arguments.size() > kSakuraHarnessMaximumArgc) return ResourceParse();
 		std::vector<std::string> narrow;
 		narrow.reserve(arguments.size());
 		for (const auto argument : arguments) {
-			const auto converted = SakuraWideToUtf8(argument, kSakuraHarnessMaximumArgumentWideChars);
+			auto converted = SakuraWideToUtf8(argument, kSakuraHarnessMaximumArgumentWideChars);
 			if (!converted) return ResourceParse();
-			narrow.push_back(*converted);
+			narrow.push_back(std::move(*converted));
 		}
-		return ParseNarrowArguments(narrow);
-	} catch (...) {
-		return ResourceParse();
-	}
+		return SakuraHarnessCommand::ParseNarrowArguments(std::move(narrow));
+	}, ResourceParse);
 }
 
 std::optional<HarnessOpaqueId> ParseSakuraHarnessId(const std::string_view value) noexcept
 {
-	try {
-		if (value.size() != 32 || !std::all_of(value.begin(), value.end(), IsHexDigit)) return std::nullopt;
-		HarnessOpaqueId result;
-		for (std::size_t index = 0; index < result.value.size(); ++index) {
-			result.value[index] = static_cast<std::uint8_t>((HexDigit(value[index * 2]) << 4)
-				| HexDigit(value[index * 2 + 1]));
-		}
-		return result.IsValid() ? std::optional{ result } : std::nullopt;
-	} catch (...) {
-		return std::nullopt;
+	if (value.size() != 32 || !std::all_of(value.begin(), value.end(), IsHexDigit)) return std::nullopt;
+	HarnessOpaqueId result;
+	for (std::size_t index = 0; index < result.value.size(); ++index) {
+		result.value[index] = static_cast<std::uint8_t>((HexDigit(value[index * 2]) << 4)
+			| HexDigit(value[index * 2 + 1]));
 	}
+	return result.IsValid() ? std::optional{ result } : std::nullopt;
 }
 
 std::string FormatSakuraHarnessId(const HarnessOpaqueId& value)
@@ -689,7 +631,31 @@ std::string FormatSakuraHarnessId(const HarnessOpaqueId& value)
 
 std::string SakuraHarnessStatusName(const EHarnessTerminalStatus status)
 {
-	return StatusName(status);
+	switch (status) {
+	case EHarnessTerminalStatus::Succeeded: return "succeeded";
+	case EHarnessTerminalStatus::InvalidRequest: return "invalid-request";
+	case EHarnessTerminalStatus::UnsupportedVersion: return "unsupported-version";
+	case EHarnessTerminalStatus::UnsupportedCapability: return "unsupported-capability";
+	case EHarnessTerminalStatus::UnsupportedTmuxSurface: return "unsupported-surface";
+	case EHarnessTerminalStatus::ProfileMismatch: return "profile-mismatch";
+	case EHarnessTerminalStatus::EditorMismatch: return "editor-mismatch";
+	case EHarnessTerminalStatus::GenerationMismatch: return "generation-mismatch";
+	case EHarnessTerminalStatus::TargetMissing: return "target-missing";
+	case EHarnessTerminalStatus::TopologyChanged: return "topology-changed";
+	case EHarnessTerminalStatus::NotRunning: return "not-running";
+	case EHarnessTerminalStatus::AccessDenied: return "access-denied";
+	case EHarnessTerminalStatus::DeadlineExceeded: return "deadline-exceeded";
+	case EHarnessTerminalStatus::Cancelled: return "cancelled";
+	case EHarnessTerminalStatus::ServerStopping: return "server-stopping";
+	case EHarnessTerminalStatus::ResourceExhausted: return "resource-exhausted";
+	case EHarnessTerminalStatus::OperationUnknown: return "operation-unknown";
+	case EHarnessTerminalStatus::Conflict: return "conflict";
+	case EHarnessTerminalStatus::AlreadyTerminal: return "already-terminal";
+	case EHarnessTerminalStatus::Ambiguous: return "ambiguous";
+	case EHarnessTerminalStatus::ProtocolError: return "protocol-error";
+	case EHarnessTerminalStatus::InternalError: return "internal-error";
+	}
+	return "internal-error";
 }
 
 int SakuraHarnessExitCode(const EHarnessTerminalStatus status) noexcept
@@ -729,27 +695,27 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 	const std::span<const std::uint8_t> stdinPayload,
 	const std::chrono::milliseconds timeout) noexcept
 {
-	try {
+	return kInvocation.Invoke([&]() -> SakuraCliProcessResult {
 		const auto parsed = ParseSakuraHarnessArguments(arguments);
 		if (parsed.outcome != SakuraHarnessParseOutcome::Parsed) return ParseFailure(parsed.outcome);
-		if (parsed.command.kind == SakuraHarnessCommandKind::Version) {
+		if (parsed.Command().Kind() == SakuraHarnessCommandKind::Version) {
 			const auto line = VersionJson();
-			return line ? SakuraCliProcessResult{ 0, *line, {} } : SakuraCliProcessResult{ 10, {}, Diagnostic("internal-error") };
+			return line ? SakuraCliProcessResult{ 0, *line, {} } : SakuraCliProcessResult{ 10, {}, kInvocation.Diagnostic("internal-error") };
 		}
-		if (!environment.IsComplete() || !IsSafeEnvironmentValue(environment.endpoint)
-			|| !IsSafeEnvironmentValue(environment.target) || !IsSafeEnvironmentValue(environment.capability)) {
+		if (!environment.IsComplete() || !detail::IsSafeEnvironmentValue(environment.Endpoint(), 4096)
+			|| !detail::IsSafeEnvironmentValue(environment.Target(), 4096) || !detail::IsSafeEnvironmentValue(environment.Capability(), 4096)) {
 			return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 		}
-		if (environment.endpointId && !environment.endpointId->IsValid()) {
+		if (environment.EndpointId() && !environment.EndpointId()->IsValid()) {
 			return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 		}
 		if (timeout <= std::chrono::milliseconds::zero()) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 
-		const auto& command = parsed.command;
-		if (command.payloadFromStdin && stdinPayload.size() > kSakuraHarnessMaximumInputBytes) {
+		const auto& command = parsed.Command();
+		if (command.PayloadFromStdin() && stdinPayload.size() > kSakuraHarnessMaximumInputBytes) {
 			return OperationFailure(EHarnessTerminalStatus::ResourceExhausted);
 		}
-		if (command.kind == SakuraHarnessCommandKind::RunPublish && command.payloadFromStdin) {
+		if (command.Kind() == SakuraHarnessCommandKind::RunPublish && command.PayloadFromStdin()) {
 			// The current broker run DTO has no payload field. Do not consume or
 			// discard a requested run payload as if the operation had succeeded.
 			return OperationFailure(EHarnessTerminalStatus::UnsupportedCapability);
@@ -760,18 +726,14 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 		std::optional<std::string> successJson;
 		std::optional<BridgeHarnessMessageId> acknowledgedMessage;
 		HarnessEndpointRegistration registration;
-		std::optional<BridgeHarnessEndpointId> localEndpoint = command.localEndpoint
-			? command.localEndpoint : environment.endpointId;
+		std::optional<BridgeHarnessEndpointId> localEndpoint = command.LocalEndpoint()
+			? command.LocalEndpoint() : environment.EndpointId();
 
-		switch (command.kind) {
+		switch (command.Kind()) {
 		case SakuraHarnessCommandKind::EndpointRegister: {
 			const auto generated = ids.NextId();
 			if (!generated || !generated->IsValid()) return OperationFailure(EHarnessTerminalStatus::InternalError);
-			registration.endpointId = *generated;
-			registration.displayName = command.endpointName;
-			registration.scope = "terminal";
-			registration.grants = command.grants;
-			registration.maximumQueue = 128;
+			registration = { *generated, command.EndpointName(), "terminal", command.Grants(), 128 };
 			const auto encoded = EncodeHarnessBridgeEndpointRegistration(registration);
 			if (!encoded) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			requestPayload = *encoded;
@@ -785,24 +747,19 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 			if (!localEndpoint) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			const auto generated = ids.NextId();
 			if (!generated || !generated->IsValid()) return OperationFailure(EHarnessTerminalStatus::InternalError);
-			HarnessMessage message;
-			message.messageId = *generated;
-			message.sender = *localEndpoint;
-			message.recipient = *command.endpoint;
-			if (command.run) message.runId = *command.run;
-			if (command.replyTo) message.replyTo = *command.replyTo;
-			message.type = command.messageType;
-			message.payload.assign(stdinPayload.begin(), stdinPayload.end());
+			const HarnessMessage message{ *generated, command.Run().value_or(HarnessRunId{}), *localEndpoint,
+				*command.Endpoint(), command.ReplyTo().value_or(HarnessMessageId{}), 0, command.MessageType(),
+				std::vector<std::uint8_t>(stdinPayload.begin(), stdinPayload.end()) };
 			const auto encoded = EncodeHarnessBridgeMessage(message);
 			if (!encoded) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			requestPayload = *encoded;
 			operation = EHarnessOperationKind::SendEndpointMessage;
-			acknowledgedMessage = message.messageId;
+			acknowledgedMessage = message.MessageId();
 			break;
 		}
 		case SakuraHarnessCommandKind::MessageReceive: {
 			if (!localEndpoint) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
-			const auto encoded = EncodeHarnessBridgeReceiveRequest(*localEndpoint, command.maximumMessages);
+			const auto encoded = EncodeHarnessBridgeReceiveRequest(*localEndpoint, SakuraHarnessCommand::kMaximumMessages);
 			if (!encoded) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			requestPayload = *encoded;
 			operation = EHarnessOperationKind::ReceiveMessages;
@@ -810,17 +767,15 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 		}
 		case SakuraHarnessCommandKind::MessageAck: {
 			if (!localEndpoint) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
-			const auto encoded = EncodeHarnessBridgeAcknowledgeRequest(*localEndpoint, *command.message);
+			const auto encoded = EncodeHarnessBridgeAcknowledgeRequest(*localEndpoint, *command.Message());
 			if (!encoded) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			requestPayload = *encoded;
 			operation = EHarnessOperationKind::AcknowledgeMessage;
-			acknowledgedMessage = command.message;
+			acknowledgedMessage = command.Message();
 			break;
 		}
 		case SakuraHarnessCommandKind::RunPublish: {
-			HarnessRunResult run;
-			run.runId = *command.run;
-			run.status = *command.runStatus;
+			const HarnessRunResult run{ *command.Run(), *command.RunStatus() };
 			const auto encoded = EncodeHarnessBridgeRunPublish(false, run);
 			if (!encoded) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			requestPayload = *encoded;
@@ -828,7 +783,7 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 			break;
 		}
 		case SakuraHarnessCommandKind::RunWait: {
-			const auto encoded = EncodeHarnessBridgeRunRequest(*command.run);
+			const auto encoded = EncodeHarnessBridgeRunRequest(*command.Run());
 			if (!encoded) return OperationFailure(EHarnessTerminalStatus::InvalidRequest);
 			requestPayload = *encoded;
 			operation = EHarnessOperationKind::WaitRun;
@@ -837,25 +792,20 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 		case SakuraHarnessCommandKind::Version: break;
 		}
 
-		struct CloseGuard final {
-			ISakuraHarnessBridgeClient& client;
-			~CloseGuard() { client.Close(); }
-		} closeGuard{ bridge };
+		detail::CliConnectionScope closeGuard(bridge);
 		const auto connected = bridge.Connect(environment);
 		if (!connected.succeeded) return OperationFailure(connected.status);
-		std::optional<std::chrono::milliseconds> requestedWait;
-		if (command.kind == SakuraHarnessCommandKind::MessageReceive && command.waitSpecified) requestedWait = command.wait;
-		if (command.kind == SakuraHarnessCommandKind::RunWait && command.timeoutSpecified) requestedWait = command.wait;
-		const auto operationResult = bridge.Execute(operation, requestPayload, EffectiveTimeout(timeout, requestedWait));
-		if (operationResult.status != EHarnessTerminalStatus::Succeeded) return OperationFailure(operationResult.status);
+		const auto operationResult = bridge.Execute(operation, requestPayload,
+			EffectiveTimeout(timeout, command.RequestedWait()));
+		if (operationResult.Status() != EHarnessTerminalStatus::Succeeded) return OperationFailure(operationResult.Status());
 
-		switch (command.kind) {
+		switch (command.Kind()) {
 		case SakuraHarnessCommandKind::EndpointRegister:
 			successJson = RegisterJson(registration);
 			break;
 		case SakuraHarnessCommandKind::EndpointList: {
 			std::vector<HarnessEndpointInfo> endpoints;
-			if (!DecodeHarnessBridgeEndpointList(operationResult.payload, endpoints)) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
+			if (!DecodeHarnessBridgeEndpointList(operationResult.Payload(), endpoints)) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
 			successJson = EndpointListJson(endpoints);
 			break;
 		}
@@ -871,7 +821,7 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 		}
 		case SakuraHarnessCommandKind::MessageReceive: {
 			std::vector<HarnessMessageDelivery> deliveries;
-			if (!DecodeHarnessBridgeDeliveries(operationResult.payload, deliveries)) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
+			if (!DecodeHarnessBridgeDeliveries(operationResult.Payload(), deliveries)) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
 			successJson = DeliveriesJson(deliveries);
 			break;
 		}
@@ -879,25 +829,21 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 			successJson = SuccessAckJson(*acknowledgedMessage);
 			break;
 		case SakuraHarnessCommandKind::RunPublish: {
-			HarnessRunResult result;
-			result.runId = *command.run;
-			result.status = *command.runStatus;
+			const HarnessRunResult result{ *command.Run(), *command.RunStatus() };
 			successJson = RunJson(result, "run-publish");
 			break;
 		}
 		case SakuraHarnessCommandKind::RunWait: {
 			std::optional<HarnessRunResult> run;
-			if (!DecodeHarnessBridgeRun(operationResult.payload, run) || !run) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
+			if (!DecodeHarnessBridgeRun(operationResult.Payload(), run) || !run) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
 			successJson = RunJson(*run, "run-wait");
 			break;
 		}
 		case SakuraHarnessCommandKind::Version: break;
 		}
 		if (!successJson) return OperationFailure(EHarnessTerminalStatus::ProtocolError);
-		return SakuraCliProcessResult{ 0, *successJson, {} };
-	} catch (...) {
-		return SakuraCliProcessResult{ 10, {}, Diagnostic("internal-error") };
-	}
+		return SakuraCliProcessResult{ 0, std::move(*successJson), {} };
+	});
 }
 
 SakuraCliProcessResult RunSakuraHarnessCli(
@@ -905,24 +851,10 @@ SakuraCliProcessResult RunSakuraHarnessCli(
 	ISakuraHarnessBridgeClient& bridge, ISakuraHarnessIdSource& ids,
 	const std::span<const std::uint8_t> stdinPayload, const std::chrono::milliseconds timeout) noexcept
 {
-	if (argc < 1 || argv == nullptr) return SakuraCliProcessResult{ 2, {}, Diagnostic("invalid-usage") };
-	try {
-		if (argc - 1 > static_cast<int>(kSakuraHarnessMaximumArgc)) {
-			return SakuraCliProcessResult{ 7, {}, Diagnostic("resource-exhausted") };
-		}
-		std::vector<std::wstring_view> arguments;
-		arguments.reserve(static_cast<std::size_t>(argc - 1));
-		for (int index = 1; index < argc; ++index) {
-			if (argv[index] == nullptr) return SakuraCliProcessResult{ 2, {}, Diagnostic("invalid-argument") };
-			std::size_t length = 0;
-			while (length <= kSakuraHarnessMaximumArgumentWideChars && argv[index][length] != L'\0') ++length;
-			if (length > kSakuraHarnessMaximumArgumentWideChars) return SakuraCliProcessResult{ 7, {}, Diagnostic("resource-exhausted") };
-			arguments.emplace_back(argv[index], length);
-		}
-		return RunSakuraHarnessCli(arguments, environment, bridge, ids, stdinPayload, timeout);
-	} catch (...) {
-		return SakuraCliProcessResult{ 10, {}, Diagnostic("internal-error") };
-	}
+	return kInvocation.WithNativeArguments<kSakuraHarnessMaximumArgc, kSakuraHarnessMaximumArgumentWideChars>(
+		argc, argv, [&](std::span<const std::wstring_view> arguments) noexcept {
+			return RunSakuraHarnessCli(arguments, environment, bridge, ids, stdinPayload, timeout);
+		});
 }
 
 } // namespace terminal::cli

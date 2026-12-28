@@ -19,7 +19,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace terminal {
 
@@ -37,19 +39,36 @@ using TerminalRuntimeLaunchResolver =
 using TerminalRuntimeLaunchDecorator =
 	std::function<void(const TerminalCreateRequest&, TerminalLaunchOptions&)>;
 
-struct TerminalRuntimeServiceDependencies final {
+//! Bind the interactive policy, task transport and authority once. Only the
+//! runtime can consume the factories, and moving this bundle never copies a
+//! user callable.
+class TerminalRuntimeServiceDependencies final {
+public:
+	using TaskSessionFactory =
+		std::function<std::unique_ptr<CTerminalSession>(TerminalInstanceId, TerminalSessionCallbacks)>;
+
+	TerminalRuntimeServiceDependencies() = default;
+	TerminalRuntimeServiceDependencies(TerminalRuntimeSessionFactory interactive,
+		TerminalRuntimeLaunchResolver resolver, TerminalRuntimeLaunchDecorator decorator,
+		TaskSessionFactory dedicatedTask, TerminalTargetCoordinate authority,
+		std::wstring workingDirectory, TerminalSize size)
+		: createSession(std::move(interactive)), resolveLaunch(std::move(resolver)),
+		  decorateLaunch(std::move(decorator)), defaultSize(size), defaultWorkingDirectory(std::move(workingDirectory)),
+		  coordinateBase(std::move(authority)), createTaskSession(std::move(dedicatedTask)) {}
+
+private:
+	friend class CTerminalRuntimeService;
 	TerminalRuntimeSessionFactory createSession;
 	TerminalRuntimeLaunchResolver resolveLaunch;
 	TerminalRuntimeLaunchDecorator decorateLaunch;
 	TerminalSize defaultSize{ 80, 24 };
 	std::wstring defaultWorkingDirectory;
-	std::size_t scrollbackLimit{ TerminalModel::kDefaultScrollbackLines };
 	//! Exact profile/editor/bridge identity shared by every target published by
 	//! this process runtime. Per-instance fields are overwritten by the runtime.
 	TerminalTargetCoordinate coordinateBase;
-	//! Optional per-instance task transport. With this binding a Task request
-	//! must supply a complete launch and bypasses interactive/local policies.
-	std::function<std::unique_ptr<CTerminalSession>(TerminalInstanceId, TerminalSessionCallbacks)> createTaskSession;
+	//! A dedicated Task request must provide a complete launch and bypasses
+	//! interactive resolution and local decoration.
+	TaskSessionFactory createTaskSession;
 };
 
 //! Concrete HWND-free authority for terminal instances and their logical
@@ -61,12 +80,10 @@ struct TerminalRuntimeServiceDependencies final {
 //! the quiescence boundary.
 class CTerminalRuntimeService final : public ITerminalRuntimeService {
 public:
-	explicit CTerminalRuntimeService(
-		TerminalRuntimeServiceDependencies dependencies = {},
-		TerminalRuntimeGeneration runtimeGeneration = TerminalRuntimeGeneration{ 1 });
-	explicit CTerminalRuntimeService(
-		TerminalRuntimeSessionFactory createSession,
-		TerminalRuntimeGeneration runtimeGeneration = TerminalRuntimeGeneration{ 1 });
+	CTerminalRuntimeService();
+	explicit CTerminalRuntimeService(TerminalRuntimeSessionFactory createSession);
+	explicit CTerminalRuntimeService(TerminalRuntimeServiceDependencies dependencies);
+	CTerminalRuntimeService(TerminalRuntimeServiceDependencies dependencies, TerminalRuntimeGeneration runtimeGeneration);
 	~CTerminalRuntimeService() override;
 
 	CTerminalRuntimeService(const CTerminalRuntimeService&) = delete;
@@ -97,7 +114,6 @@ public:
 		TerminalInstanceId, std::uint32_t, std::uint64_t) const noexcept override;
 	TerminalInstanceDrainResult DrainOutput(TerminalInstanceId) override;
 
-	TerminalSubscription Subscribe(TerminalRuntimeEventCallback) override;
 	void BeginClose() noexcept override;
 	TerminalRuntimeCloseResult WaitForClose(
 		std::chrono::steady_clock::time_point absoluteDeadline) noexcept override;
@@ -111,7 +127,7 @@ public:
 	[[nodiscard]] const TerminalInstance* Instance(TerminalInstanceId) const noexcept;
 	void BeginCloseInstance(
 		TerminalInstanceId,
-		TerminalInstanceCloseReason reason = TerminalInstanceCloseReason::Explicit) noexcept;
+		TerminalInstanceCloseReason reason) noexcept;
 	[[nodiscard]] TerminalInstanceCloseWaitResult WaitForInstanceClose(
 		TerminalInstanceId,
 		std::chrono::steady_clock::time_point absoluteDeadline) noexcept;
@@ -121,6 +137,7 @@ public:
 	[[nodiscard]] std::optional<runtime::topology::TerminalCollectionSnapshot> CollectionSnapshot() const;
 
 private:
+	bool RegisterListener(EventRoute) override;
 	struct Impl;
 	std::shared_ptr<Impl> m_impl;
 };

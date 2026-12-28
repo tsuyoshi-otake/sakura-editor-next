@@ -14,19 +14,19 @@
 CAutoScrollWnd::CAutoScrollWnd()
 : CWnd(L"::CAutoScrollWnd")
 {
-	m_hCenterImg = nullptr;
-	return;
 }
 
 CAutoScrollWnd::~CAutoScrollWnd()
 {
+	Close();
 }
 
-HWND CAutoScrollWnd::Create( HINSTANCE hInstance, HWND hwndParent, bool bVertical, bool bHorizontal, const CMyPoint& point, CEditView* view )
+cxx::WindowMessage::Handle CAutoScrollWnd::Create(HINSTANCE hInstance, CEditView& view,
+	bool bVertical, bool bHorizontal, const CMyPoint& point)
 {
+	Close();
+	m_cView = &view;
 	LPCWSTR pszClassName;
-
-	m_cView = view;
 	int idb, idc;
 	if( bVertical ){
 		if( bHorizontal ){
@@ -58,9 +58,9 @@ HWND CAutoScrollWnd::Create( HINSTANCE hInstance, HWND hwndParent, bool bVertica
 	);
 
 	/* 基底クラスメンバ呼び出し */
-	return CWnd::Create(
+	const auto window = CWnd::Create(
 		/* 初期化 */
-		hwndParent,
+		view.GetHwnd(),
 		0,
 		pszClassName,	// Pointer to a null-terminated string or is an atom.
 		pszClassName, // pointer to window name
@@ -71,11 +71,14 @@ HWND CAutoScrollWnd::Create( HINSTANCE hInstance, HWND hwndParent, bool bVertica
 		32, // window height
 		nullptr // handle to menu, or child-window identifier
 	);
+	if (!window) Close();
+	return window;
 }
 
 void CAutoScrollWnd::Close()
 {
-	this->DestroyWindow();
+	m_cView = nullptr;
+	DestroyWindow();
 
 	if( m_hCenterImg ){
 		::DeleteObject( m_hCenterImg );
@@ -83,39 +86,35 @@ void CAutoScrollWnd::Close()
 	}
 }
 
-LRESULT CAutoScrollWnd::OnLButtonDown( [[maybe_unused]] HWND hWnd, [[maybe_unused]] UINT Msg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CAutoScrollWnd::DispatchEvent(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param)
 {
-	if( m_cView->m_nAutoScrollMode ){
-		m_cView->AutoScrollExit();
+	switch (message) {
+	case WM_LBUTTONDOWN:
+	case WM_RBUTTONDOWN:
+	case WM_MBUTTONDOWN:
+		if (m_cView && m_cView->m_nAutoScrollMode) m_cView->AutoScrollExit();
+		return 0;
+	case WM_PAINT:
+		Paint(window);
+		return 0;
+	default:
+		return CWnd::DispatchEvent(window, message, word, param);
 	}
-	return 0;
 }
 
-LRESULT CAutoScrollWnd::OnRButtonDown( [[maybe_unused]] HWND hWnd, [[maybe_unused]] UINT Msg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+void CAutoScrollWnd::Paint(cxx::WindowMessage::Handle window) const
 {
-	if( m_cView->m_nAutoScrollMode ){
-		m_cView->AutoScrollExit();
+	PAINTSTRUCT paint{};
+	const auto target = ::BeginPaint(window, &paint);
+	if (target && m_hCenterImg) {
+		if (const auto source = ::CreateCompatibleDC(target)) {
+			if (const auto previous = ::SelectObject(source, m_hCenterImg)) {
+				::BitBlt(target, 0, 0, 32, 32, source, 0, 0, SRCCOPY);
+				::SelectObject(source, previous);
+			}
+			::DeleteDC(source);
+		}
 	}
-	return 0;
-}
-
-LRESULT CAutoScrollWnd::OnMButtonDown( [[maybe_unused]] HWND hWnd, [[maybe_unused]] UINT Msg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
-{
-	if( m_cView->m_nAutoScrollMode ){
-		m_cView->AutoScrollExit();
-	}
-	return 0;
-}
-
-LRESULT CAutoScrollWnd::OnPaint( HWND hwnd, UINT, WPARAM, LPARAM )
-{
-	PAINTSTRUCT ps;
-	HDC hdc = ::BeginPaint( hwnd, &ps );
-	HDC hdcBmp = ::CreateCompatibleDC( hdc );
-	HBITMAP hBbmpOld = (HBITMAP)::SelectObject( hdcBmp, m_hCenterImg );
-	::BitBlt( hdc, 0, 0, 32, 32, hdcBmp, 0, 0, SRCCOPY );
-	::SelectObject( hdcBmp, hBbmpOld );
-	::DeleteObject( hdcBmp );
-	::EndPaint(hwnd, &ps);
-	return 0;
+	::EndPaint(window, &paint);
 }

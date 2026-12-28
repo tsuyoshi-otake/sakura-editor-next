@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/projects/AgentSessionDiscovery.h"
 
@@ -23,14 +24,14 @@ namespace workbench::projects {
 namespace {
 
 struct DirectoryFile final {
-	std::wstring path;
-	std::wstring name;
+	std::wstring path{};
+	std::wstring name{};
 	std::int64_t lastWriteUnixSeconds{};
 };
 
 struct FileSlices final {
-	std::string head;
-	std::string tail;
+	std::string head{};
+	std::string tail{};
 };
 
 bool IsStopped(const HANDLE stop) noexcept
@@ -407,15 +408,14 @@ std::optional<std::vector<AgentSessionRecord>> DiscoverAgentSessions(
 		if (IsStopped(stop)) return std::nullopt;
 		// A provider that throws (allocation) keeps the records it already
 		// produced and never prevents the remaining providers from running.
-		try { (void)provider(folder, roots, limits, stop, sessions); }
-		catch (...) {}
+		(void)platform::foundation::CallbackBoundary::Try([&] { (void)provider(folder, roots, limits, stop, sessions); });
 	}
 	if (IsStopped(stop)) return std::nullopt;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<std::vector<AgentSessionRecord>> {
 		return MergeAgentSessions(std::move(sessions), limits.maximumSessions);
-	} catch (...) {
+	}, [&]() -> std::optional<std::vector<AgentSessionRecord>> {
 		return std::vector<AgentSessionRecord>{};
-	}
+	});
 }
 
 AgentSessionProbeAnswers RunAgentSessionProbes(const std::span<const AgentSessionProviderProbe> probes,

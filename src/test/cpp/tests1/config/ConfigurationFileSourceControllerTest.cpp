@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -55,29 +56,27 @@ using platform::uri::Uri;
 Uri Resource()
 {
 	auto parsed = Uri::Parse(L"file:///C:/Profile/settings.json");
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 Uri TestWorkspaceFolder()
 {
 	auto parsed = Uri::Parse(L"file:///C:/Workspace");
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 Uri WorkspaceConfiguration()
 {
 	auto parsed = Uri::Parse(L"file:///C:/Workspace/project.code-workspace");
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 ConfigurationSource Source(const char* sourceId = "profile-settings")
 {
-	ConfigurationTarget target;
-	target.profileId = L"profile-1";
-	return { EConfigurationScope::Profile, std::move(target), sourceId, 0 };
+	return { EConfigurationScope::Profile, { L"profile-1" }, sourceId, 0 };
 }
 
 CConfigurationService Service()
@@ -89,9 +88,8 @@ CConfigurationService Service()
 
 std::int64_t TabSize(const CConfigurationService& service, const wchar_t* language = nullptr)
 {
-	ConfigurationTarget target;
-	target.profileId = L"profile-1";
-	if (language) target.languageId = language;
+	const ConfigurationTarget target{ L"profile-1", {}, {},
+		language ? std::optional<std::wstring>(language) : std::nullopt };
 	auto result = service.GetValue("editor.tabSize", target);
 	EXPECT_EQ(EConfigurationOutcome::Applied, result.outcome);
 	return std::get<std::int64_t>(result.value->Value());
@@ -105,9 +103,10 @@ public:
 		FileResult<void> Cancel() override
 		{
 			std::lock_guard lock(mutex);
+			if (std::exchange(m_failCancel, false)) throw std::runtime_error("cancel failed");
 			if (!cancelled) {
 				cancelled = true;
-				events.push_back({ .type = EFileWatchEventType::Disposed, .uri = root });
+				events.push_back({ EFileWatchEventType::Disposed, root });
 			}
 			ready.notify_all();
 			return FileResult<void>::Success();
@@ -115,11 +114,22 @@ public:
 		FileResult<FileWatchEvent> Next() override
 		{
 			std::unique_lock lock(mutex);
-			ready.wait(lock, [this] { return !events.empty(); });
+			ready.wait(lock, [this] { return m_failNext || !events.empty(); });
+			if (std::exchange(m_failNext, false)) throw std::runtime_error("watch failed");
 			auto event = std::move(events.front());
 			events.pop_front();
-			if (event.type == EFileWatchEventType::Disposed) return FileResult<FileWatchEvent>::Success(std::move(event));
 			return FileResult<FileWatchEvent>::Success(std::move(event));
+		}
+		void FailNext()
+		{
+			std::lock_guard lock(mutex);
+			m_failNext = true;
+			ready.notify_one();
+		}
+		void FailFirstCancel()
+		{
+			std::lock_guard lock(mutex);
+			m_failCancel = true;
 		}
 		void Push(FileWatchEvent event)
 		{
@@ -133,14 +143,30 @@ public:
 			return ready.wait_for(lock, std::chrono::seconds(2), [this] { return cancelled; });
 		}
 
-		Uri root;
+		const Uri root;
 	private:
 		std::mutex mutex;
 		std::condition_variable ready;
 		std::deque<FileWatchEvent> events;
 		bool cancelled = false;
+		bool m_failNext = false;
+		bool m_failCancel = false;
 	};
 
+private:
+	//! The controller still owns the watch exclusively. A test observing a
+	//! concurrent Stop may retain its event queue after that watch is joined.
+	class WatchLease final : public IFileWatch {
+	public:
+		explicit WatchLease(std::shared_ptr<FakeWatch> queue) : m_queue(std::move(queue)) {}
+		FileResult<void> Cancel() override { return m_queue->Cancel(); }
+		FileResult<FileWatchEvent> Next() override { return m_queue->Next(); }
+
+	private:
+		const std::shared_ptr<FakeWatch> m_queue;
+	};
+
+public:
 	FileResult<FileStat> Stat(const Uri&) override { return FileResult<FileStat>::Failure(EFileResultStatus::Unsupported); }
 	FileResult<std::vector<DirectoryEntry>> Enumerate(const Uri&) override { return FileResult<std::vector<DirectoryEntry>>::Failure(EFileResultStatus::Unsupported); }
 	FileResult<FileBytes> Read(const Uri&, const FileReadOptions& options) override
@@ -151,30 +177,39 @@ public:
 	}
 	FileResult<std::unique_ptr<IFileWatch>> Watch(const Uri& root, const platform::filesystem::FileWatchOptions&) override
 	{
-		if (!watchEnabled) return FileResult<std::unique_ptr<IFileWatch>>::Failure(EFileResultStatus::Unsupported);
 		bool reject = false;
 		bool overflow = false;
 		{
 			std::lock_guard lock(watchMutex);
-			reject = rejectVscodeWatch;
+			if (!m_watchEnabled) return FileResult<std::unique_ptr<IFileWatch>>::Failure(EFileResultStatus::Unsupported);
+			reject = m_rejectVscodeWatch;
 			overflow = m_overflowEveryWatch;
 		}
 		if (reject && root.Path().ends_with(L"/.vscode")) {
 			return FileResult<std::unique_ptr<IFileWatch>>::Failure(EFileResultStatus::NotFound);
 		}
-		auto watch = std::make_unique<FakeWatch>(root);
-		if (overflow) watch->Push({ .type = EFileWatchEventType::Overflow, .uri = root });
+		auto watch = std::make_shared<FakeWatch>(root);
+		if (overflow) watch->Push({ EFileWatchEventType::Overflow, root });
 		{
 			std::lock_guard lock(watchMutex);
-			watchRoots.push_back(root);
-			watches.push_back(watch.get());
+			watches.emplace_back(watch);
 		}
-		return FileResult<std::unique_ptr<IFileWatch>>::Success(std::move(watch));
+		return FileResult<std::unique_ptr<IFileWatch>>::Success(std::make_unique<WatchLease>(std::move(watch)));
 	}
 	std::size_t WatchCount()
 	{
 		std::lock_guard lock(watchMutex);
-		return watchRoots.size();
+		return watches.size();
+	}
+	[[nodiscard]] std::shared_ptr<FakeWatch> WatchAt(std::size_t index)
+	{
+		std::lock_guard lock(watchMutex);
+		return index < watches.size() ? watches[index].lock() : nullptr;
+	}
+	[[nodiscard]] std::shared_ptr<FakeWatch> LatestWatch()
+	{
+		std::lock_guard lock(watchMutex);
+		return watches.empty() ? nullptr : watches.back().lock();
 	}
 	//! Models a watch source that invalidates its topology as soon as it is
 	//! armed, e.g. a directory whose change buffer overflows continuously.
@@ -184,16 +219,24 @@ public:
 		m_overflowEveryWatch = true;
 	}
 
+	void SupplyRead(FileResult<FileBytes> result) { nextRead = std::move(result); }
+	[[nodiscard]] int ReadCalls() const noexcept { return readCalls; }
+	[[nodiscard]] std::size_t ReadLimit() const noexcept { return lastMaximumBytes; }
+	void EnableWatches(bool vscodeMissing = false)
+	{
+		std::lock_guard lock(watchMutex);
+		m_watchEnabled = true;
+		m_rejectVscodeWatch = vscodeMissing;
+	}
+
+private:
 	FileResult<FileBytes> nextRead = FileResult<FileBytes>::Failure(EFileResultStatus::NotFound);
 	int readCalls = 0;
 	std::size_t lastMaximumBytes = 0;
-	bool watchEnabled = false;
-	bool rejectVscodeWatch = false;
 	std::mutex watchMutex;
-	std::vector<Uri> watchRoots;
-	std::vector<FakeWatch*> watches;
-
-private:
+	std::vector<std::weak_ptr<FakeWatch>> watches;
+	bool m_watchEnabled = false;
+	bool m_rejectVscodeWatch = false;
 	bool m_overflowEveryWatch = false;
 };
 
@@ -212,12 +255,16 @@ public:
 	config::ConfigurationBatchResult ReplaceSources(const config::ConfigurationReplaceSources&) override
 	{
 		++replaceCalls;
-		return response;
+		return { outcome, {}, {} };
 	}
-	config::ConfigurationSubscription Subscribe(config::ConfigurationListener) override { return {}; }
+	config::ConfigurationSubscription ObserveChanges(config::ConfigurationListener) override { return {}; }
 
+	void AcceptWrites() noexcept { outcome = EConfigurationOutcome::Applied; }
+	[[nodiscard]] int ReplaceCalls() const noexcept { return replaceCalls; }
+
+private:
 	int replaceCalls = 0;
-	config::ConfigurationBatchResult response { EConfigurationOutcome::Conflict, {}, {} };
+	EConfigurationOutcome outcome = EConfigurationOutcome::Conflict;
 };
 
 //! Starts watch workers on real threads but, once armed, lets a fixed number
@@ -225,9 +272,9 @@ public:
 //! system cannot create a thread (#397). It counts the workers still running.
 class FaultingWorkerStarter final {
 public:
-	CConfigurationFileWatchController::WorkerStarter Starter()
+	CConfigurationFileWatchController::PrepareWorker Starter()
 	{
-		return [this](std::function<void()> body) -> std::thread {
+		return [this](std::function<void()> body) {
 			{
 				std::lock_guard lock(m_mutex);
 				if (m_successesBeforeFailure) {
@@ -237,11 +284,11 @@ public:
 					--*m_successesBeforeFailure;
 				}
 			}
+			// Count admission synchronously. A failed thread construction also
+			// destroys the prepared body, so it cannot leak a running count.
 			m_running.fetch_add(1);
-			return std::thread([this, body = std::move(body)] {
-				body();
-				m_running.fetch_sub(1);
-			});
+			auto ticket = std::shared_ptr<void>(nullptr, [this](void*) { m_running.fetch_sub(1); });
+			return [ticket = std::move(ticket), body = std::move(body)] { body(); };
 		};
 	}
 	void FailAfter(int successes)
@@ -269,24 +316,25 @@ TEST(ConfigurationFileSourceController, AppliesReloadsWithCasAndClearsMissingLan
 	FakeFileService files;
 	auto service = Service();
 	CConfigurationFileSourceController controller(files, service);
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 2, "[cpp]": { "editor.tabSize": 3 } })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 2, "[cpp]": { "editor.tabSize": 3 } })json"));
 
 	auto first = controller.Reload("profile-settings", Source(), Resource());
 	ASSERT_EQ(EConfigurationFileSourceControllerStatus::Applied, first.status);
-	EXPECT_EQ(config::CJsoncConfigurationSource::kMaximumInputBytes, files.lastMaximumBytes);
+	EXPECT_EQ(config::CJsoncConfigurationSource::kMaximumInputBytes, files.ReadLimit());
 	EXPECT_EQ(2, TabSize(service));
 	EXPECT_EQ(3, TabSize(service, L"cpp"));
 
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 7 })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 7 })json"));
 	auto second = controller.Reload("profile-settings", Source(), Resource());
 	ASSERT_EQ(EConfigurationFileSourceControllerStatus::Applied, second.status);
 	EXPECT_EQ(7, TabSize(service));
 	EXPECT_EQ(7, TabSize(service, L"cpp"));
 
-	files.nextRead = FileResult<FileBytes>::Failure(EFileResultStatus::NotFound);
+	files.SupplyRead(FileResult<FileBytes>::Failure(EFileResultStatus::NotFound));
 	auto missing = controller.Reload("profile-settings", Source(), Resource());
 	EXPECT_TRUE(missing.Succeeded());
 	EXPECT_TRUE(missing.resourceWasMissing);
+	EXPECT_EQ(3, files.ReadCalls());
 	ASSERT_TRUE(missing.fileStatus.has_value());
 	EXPECT_EQ(EFileResultStatus::NotFound, *missing.fileStatus);
 	EXPECT_EQ(4, TabSize(service));
@@ -297,15 +345,15 @@ TEST(ConfigurationFileSourceController, ParseAndReadErrorsPreserveLastAcceptedMo
 	FakeFileService files;
 	auto service = Service();
 	CConfigurationFileSourceController controller(files, service);
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 2 })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 2 })json"));
 	ASSERT_TRUE(controller.Reload("profile-settings", Source(), Resource()).Succeeded());
 
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 3, "editor.tabSize": 4 })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 3, "editor.tabSize": 4 })json"));
 	auto parse = controller.Reload("profile-settings", Source(), Resource());
 	EXPECT_EQ(EConfigurationFileSourceControllerStatus::ParseFailed, parse.status);
 	EXPECT_EQ(2, TabSize(service));
 
-	files.nextRead = FileResult<FileBytes>::Failure(EFileResultStatus::PermissionDenied);
+	files.SupplyRead(FileResult<FileBytes>::Failure(EFileResultStatus::PermissionDenied));
 	auto read = controller.Reload("profile-settings", Source(), Resource());
 	EXPECT_EQ(EConfigurationFileSourceControllerStatus::ReadFailed, read.status);
 	EXPECT_EQ(2, TabSize(service));
@@ -316,7 +364,7 @@ TEST(ConfigurationFileSourceController, RemoveOnlyForgetsTrackingAfterSuccessful
 	FakeFileService files;
 	auto service = Service();
 	CConfigurationFileSourceController controller(files, service);
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 2 })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 2 })json"));
 	ASSERT_TRUE(controller.Reload("profile-settings", Source(), Resource()).Succeeded());
 
 	auto mismatch = controller.Reload("profile-settings", Source("different-source"), Resource());
@@ -334,30 +382,30 @@ TEST(ConfigurationFileSourceController, ReturnsConflictWithoutChangingTrackedSta
 	FakeFileService files;
 	CountingConfigurationService service;
 	CConfigurationFileSourceController controller(files, service);
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 2 })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 2 })json"));
 
 	auto conflict = controller.Reload("profile-settings", Source(), Resource());
 	EXPECT_EQ(EConfigurationFileSourceControllerStatus::Conflict, conflict.status);
 	EXPECT_EQ(EConfigurationOutcome::Conflict, conflict.configurationOutcome);
-	EXPECT_EQ(1, service.replaceCalls);
+	EXPECT_EQ(1, service.ReplaceCalls());
 }
 
 TEST(ConfigurationFileSourceController, ParseAndNonMissingReadFailuresNeverCallTheConfigurationService)
 {
 	FakeFileService files;
 	CountingConfigurationService service;
-	service.response = { EConfigurationOutcome::Applied, {}, {} };
+	service.AcceptWrites();
 	CConfigurationFileSourceController controller(files, service);
 
-	files.nextRead = Bytes(R"json({ "editor.tabSize": 2, "editor.tabSize": 3 })json");
+	files.SupplyRead(Bytes(R"json({ "editor.tabSize": 2, "editor.tabSize": 3 })json"));
 	EXPECT_EQ(EConfigurationFileSourceControllerStatus::ParseFailed,
 		controller.Reload("profile-settings", Source(), Resource()).status);
-	EXPECT_EQ(0, service.replaceCalls);
+	EXPECT_EQ(0, service.ReplaceCalls());
 
-	files.nextRead = FileResult<FileBytes>::Failure(EFileResultStatus::PermissionDenied);
+	files.SupplyRead(FileResult<FileBytes>::Failure(EFileResultStatus::PermissionDenied));
 	EXPECT_EQ(EConfigurationFileSourceControllerStatus::ReadFailed,
 		controller.Reload("profile-settings", Source(), Resource()).status);
-	EXPECT_EQ(0, service.replaceCalls);
+	EXPECT_EQ(0, service.ReplaceCalls());
 }
 
 TEST(ConfigurationFileSourceController, IndependentControllersUseDistinctGlobalOperationIds)
@@ -367,8 +415,8 @@ TEST(ConfigurationFileSourceController, IndependentControllersUseDistinctGlobalO
 	auto service = Service();
 	CConfigurationFileSourceController first(firstFiles, service);
 	CConfigurationFileSourceController second(secondFiles, service);
-	firstFiles.nextRead = Bytes(R"json({ "editor.tabSize": 2 })json");
-	secondFiles.nextRead = Bytes(R"json({ "editor.tabSize": 3 })json");
+	firstFiles.SupplyRead(Bytes(R"json({ "editor.tabSize": 2 })json"));
+	secondFiles.SupplyRead(Bytes(R"json({ "editor.tabSize": 3 })json"));
 
 	EXPECT_TRUE(first.Reload("first-profile-settings", Source("first-source"), Resource()).Succeeded());
 	const auto secondResult = second.Reload(
@@ -380,8 +428,7 @@ TEST(ConfigurationFileSourceController, IndependentControllersUseDistinctGlobalO
 TEST(ConfigurationFileWatchController, WatchesProfileWorkspaceAndTwoLevelInitiallyMissingVscodeTopology)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
-	files.rejectVscodeWatch = true;
+	files.EnableWatches(/*vscodeMissing*/ true);
 	CConfigurationFileWatchController controller(files);
 	std::mutex callbackMutex;
 	std::condition_variable callbackReady;
@@ -396,15 +443,16 @@ TEST(ConfigurationFileWatchController, WatchesProfileWorkspaceAndTwoLevelInitial
 		callbackReady.notify_all();
 	}).status);
 
+	files.EnableWatches();
 	{
-		std::lock_guard lock(files.watchMutex);
 		// The initially-missing `.vscode` does not prevent its parent folder
 		// lifecycle watch from being installed.
-		EXPECT_EQ(2u, files.watchRoots.size());
-		ASSERT_GE(files.watches.size(), 2u);
-		files.rejectVscodeWatch = false;
-		files.watches[1]->Push({ .type = EFileWatchEventType::Created,
-			.uri = Uri::Parse(L"file:///C:/Workspace/.vscode").value.value() });
+		EXPECT_EQ(2u, files.WatchCount());
+		ASSERT_GE(files.WatchCount(), 2u);
+		const auto folderWatch = files.WatchAt(1);
+		ASSERT_TRUE(folderWatch);
+		folderWatch->Push({ EFileWatchEventType::Created,
+			Uri::Parse(L"file:///C:/Workspace/.vscode").TakeValue() });
 	}
 	{
 		std::unique_lock lock(callbackMutex);
@@ -412,9 +460,8 @@ TEST(ConfigurationFileWatchController, WatchesProfileWorkspaceAndTwoLevelInitial
 		EXPECT_EQ(EConfigurationFileWatchChange::FullRescan, changes.front());
 	}
 	{
-		std::lock_guard lock(files.watchMutex);
 		// Rebuild installs the now-available `.vscode/settings.json` member watch.
-		EXPECT_EQ(5u, files.watchRoots.size());
+		EXPECT_EQ(5u, files.WatchCount());
 	}
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::Stopped, controller.Stop().status);
 }
@@ -424,55 +471,88 @@ TEST(ConfigurationFileWatchController, RejectsInvalidResourcesAndUnboundedFolder
 	FakeFileService files;
 	CConfigurationFileWatchController controller(files);
 	auto nonFile = Uri::Parse(L"https://example.invalid/settings.json");
-	ASSERT_TRUE(nonFile.value.has_value());
+	ASSERT_TRUE(nonFile.Value().has_value());
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::InvalidRequest,
-		controller.Start({ .profileSettings = *nonFile.value }, {}).status);
+		controller.Start({ .profileSettings = *nonFile.Value() }, {}).status);
 	auto queried = Uri::Parse(L"file:///C:/Profile/settings.json?unexpected=true");
-	ASSERT_TRUE(queried.value.has_value());
+	ASSERT_TRUE(queried.Value().has_value());
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::InvalidRequest,
-		controller.Start({ .profileSettings = *queried.value }, {}).status);
-	ConfigurationFileWatchRequest oversized { .profileSettings = Resource() };
-	oversized.workspaceFolders.assign(65, TestWorkspaceFolder());
+		controller.Start({ .profileSettings = *queried.Value() }, {}).status);
+	const ConfigurationFileWatchRequest oversized{
+		.profileSettings = Resource(), .workspaceFolders = std::vector<Uri>(65, TestWorkspaceFolder()) };
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::CapacityExceeded,
-		controller.Start(std::move(oversized), {}).status);
+		controller.Start(oversized, {}).status);
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::NotStarted, controller.Stop().status);
 }
 
 TEST(ConfigurationFileWatchController, OverflowRebuildsAndStopsWithoutPostStopApply)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
-	CConfigurationFileWatchController controller(files);
+	files.EnableWatches();
 	std::mutex callbackMutex;
 	std::condition_variable callbackReady;
 	int callbacks = 0;
-	ASSERT_EQ(config::EConfigurationFileWatchStatus::Started, controller.Start({ .profileSettings = Resource() }, [&](EConfigurationFileWatchChange change) {
-		if (change == EConfigurationFileWatchChange::FullRescan) {
+	int profileChanges = 0;
+	config::ConfigurationFileWatchResult onRelease;
+	CConfigurationFileWatchController controller(files);
+	struct RejectCopy final {
+		RejectCopy() = default;
+		RejectCopy(RejectCopy&&) noexcept = default;
+		RejectCopy(const RejectCopy&) { throw std::runtime_error("callback must not be copied"); }
+	};
+	auto release = std::shared_ptr<void>(nullptr, [&](void*) { onRelease = controller.Stop(); });
+	ASSERT_EQ(config::EConfigurationFileWatchStatus::Started, controller.Start({ .profileSettings = Resource() },
+		[&, guard = RejectCopy{}, release = std::move(release)](EConfigurationFileWatchChange change) {
+			(void)guard;
+			(void)release;
 			std::lock_guard lock(callbackMutex);
-			++callbacks;
+			if (change == EConfigurationFileWatchChange::FullRescan) ++callbacks;
+			if (change == EConfigurationFileWatchChange::ProfileSettings) ++profileChanges;
 			callbackReady.notify_all();
-		}
-	}).status);
+			throw std::runtime_error("projection failed");
+		}).status);
 	{
-		std::lock_guard lock(files.watchMutex);
-		ASSERT_FALSE(files.watches.empty());
-		files.watches.front()->Push({ .type = EFileWatchEventType::Overflow, .uri = files.watchRoots.front() });
+		const auto watched = files.WatchAt(0);
+		ASSERT_TRUE(watched);
+		watched->Push({ EFileWatchEventType::Overflow, watched->root });
 	}
 	{
 		std::unique_lock lock(callbackMutex);
 		ASSERT_TRUE(callbackReady.wait_for(lock, std::chrono::seconds(2), [&] { return callbacks == 1; }));
 	}
+	// A failed observer does not end the dispatcher. Failure of Next() does
+	// retire its worker and produces another rescan after the normal backoff.
+	{
+		const auto watched = files.LatestWatch();
+		ASSERT_TRUE(watched);
+		watched->Push({ EFileWatchEventType::Changed, Resource() });
+	}
+	{
+		std::unique_lock lock(callbackMutex);
+		ASSERT_TRUE(callbackReady.wait_for(lock, std::chrono::seconds(2), [&] { return profileChanges == 1; }));
+	}
+	{
+		const auto watched = files.LatestWatch();
+		ASSERT_TRUE(watched);
+		watched->FailNext();
+	}
+	{
+		std::unique_lock lock(callbackMutex);
+		ASSERT_TRUE(callbackReady.wait_for(lock, std::chrono::seconds(2), [&] { return callbacks == 2; }));
+	}
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::Stopped, controller.Stop().status);
+	EXPECT_EQ(config::EConfigurationFileWatchStatus::NotStarted, onRelease.status);
 	{
 		std::lock_guard lock(callbackMutex);
-		EXPECT_EQ(1, callbacks);
+		EXPECT_EQ(2, callbacks);
+		EXPECT_EQ(1, profileChanges);
 	}
 }
 
 TEST(ConfigurationFileWatchController, ConcurrentStopsHaveOneJoinOwnerAndRejectDispatcherReentrancy)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	CConfigurationFileWatchController controller(files);
 	std::mutex callbackMutex;
 	std::condition_variable callbackReady;
@@ -488,13 +568,9 @@ TEST(ConfigurationFileWatchController, ConcurrentStopsHaveOneJoinOwnerAndRejectD
 			callbackReady.wait(lock, [&] { return releaseCallback; });
 		}).status);
 
-	FakeFileService::FakeWatch* watch = nullptr;
-	{
-		std::lock_guard lock(files.watchMutex);
-		ASSERT_FALSE(files.watches.empty());
-		watch = files.watches.front();
-		watch->Push({ .type = EFileWatchEventType::Changed, .uri = Resource() });
-	}
+	const auto watch = files.WatchAt(0);
+	ASSERT_TRUE(watch);
+	watch->Push({ EFileWatchEventType::Changed, Resource() });
 	{
 		std::unique_lock lock(callbackMutex);
 		ASSERT_TRUE(callbackReady.wait_for(lock, std::chrono::seconds(2), [&] { return callbackEntered; }));
@@ -532,7 +608,7 @@ TEST(ConfigurationFileWatchController, ConcurrentStopsHaveOneJoinOwnerAndRejectD
 TEST(ConfigurationFileWatchController, UnchangedTopologyUpdateFromRescanCallbackDoesNotRebuildAgain)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	CConfigurationFileWatchController controller(files);
 	const ConfigurationFileWatchRequest request {
 		.profileSettings = Resource(),
@@ -555,8 +631,9 @@ TEST(ConfigurationFileWatchController, UnchangedTopologyUpdateFromRescanCallback
 	const auto initialWatches = files.WatchCount();
 	ASSERT_EQ(3u, initialWatches);
 	{
-		std::lock_guard lock(files.watchMutex);
-		files.watches.front()->Push({ .type = EFileWatchEventType::Overflow, .uri = files.watchRoots.front() });
+		const auto watched = files.WatchAt(0);
+		ASSERT_TRUE(watched);
+		watched->Push({ EFileWatchEventType::Overflow, watched->root });
 	}
 	{
 		std::unique_lock lock(callbackMutex);
@@ -575,7 +652,7 @@ TEST(ConfigurationFileWatchController, UnchangedTopologyUpdateFromRescanCallback
 TEST(ConfigurationFileWatchController, UpdateRebuildsOnlyWhenTheTopologyIdentityChanges)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	CConfigurationFileWatchController controller(files);
 	std::mutex callbackMutex;
 	std::condition_variable callbackReady;
@@ -592,8 +669,8 @@ TEST(ConfigurationFileWatchController, UpdateRebuildsOnlyWhenTheTopologyIdentity
 	// A differently-cased spelling of the same local file is the same identity,
 	// so this Update is idempotent: no rebuild and no notification.
 	auto respelled = Uri::Parse(L"file:///c:/profile/SETTINGS.json");
-	ASSERT_TRUE(respelled.value.has_value());
-	EXPECT_EQ(config::EConfigurationFileWatchStatus::Updated, controller.Update({ .profileSettings = *respelled.value }).status);
+	ASSERT_TRUE(respelled.Value().has_value());
+	EXPECT_EQ(config::EConfigurationFileWatchStatus::Updated, controller.Update({ .profileSettings = *respelled.Value() }).status);
 	{
 		std::unique_lock lock(callbackMutex);
 		EXPECT_FALSE(callbackReady.wait_for(lock, std::chrono::milliseconds(300), [&] { return rescans > 0; }));
@@ -620,7 +697,7 @@ TEST(ConfigurationFileWatchController, UpdateRebuildsOnlyWhenTheTopologyIdentity
 TEST(ConfigurationFileWatchController, RepeatedTopologyInvalidationBacksOffAndStopInterruptsTheWait)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	files.OverflowEveryWatch();
 	CConfigurationFileWatchController controller(files);
 	std::atomic_int rescans = 0;
@@ -649,7 +726,7 @@ TEST(ConfigurationFileWatchController, RepeatedTopologyInvalidationBacksOffAndSt
 TEST(ConfigurationFileWatchController, RebuildThatCannotStartItsWorkersReportsUnavailableJoinsThemAndRetries)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	FaultingWorkerStarter starter;
 	// Declared before the controller, whose destructor may still run the
 	// dispatcher's last callback after an early ASSERT return.
@@ -671,9 +748,9 @@ TEST(ConfigurationFileWatchController, RebuildThatCannotStartItsWorkersReportsUn
 	// The rebuild starts one worker, then fails on the second.
 	starter.FailAfter(1);
 	{
-		std::lock_guard lock(files.watchMutex);
-		ASSERT_FALSE(files.watches.empty());
-		files.watches.front()->Push({ .type = EFileWatchEventType::Overflow, .uri = files.watchRoots.front() });
+		const auto watched = files.WatchAt(0);
+		ASSERT_TRUE(watched);
+		watched->Push({ EFileWatchEventType::Overflow, watched->root });
 	}
 	{
 		std::unique_lock lock(callbackMutex);
@@ -708,7 +785,7 @@ TEST(ConfigurationFileWatchController, RebuildThatCannotStartItsWorkersReportsUn
 TEST(ConfigurationFileWatchController, RebuildThatKeepsFailingToStartWorkersBacksOffAndStopsPromptly)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	FaultingWorkerStarter starter;
 	std::atomic_int unavailable = 0;
 	CConfigurationFileWatchController controller(files, starter.Starter());
@@ -718,9 +795,9 @@ TEST(ConfigurationFileWatchController, RebuildThatKeepsFailingToStartWorkersBack
 		}).status);
 	starter.FailAfter(0);
 	{
-		std::lock_guard lock(files.watchMutex);
-		ASSERT_FALSE(files.watches.empty());
-		files.watches.front()->Push({ .type = EFileWatchEventType::Overflow, .uri = files.watchRoots.front() });
+		const auto watched = files.WatchAt(0);
+		ASSERT_TRUE(watched);
+		watched->Push({ EFileWatchEventType::Overflow, watched->root });
 	}
 	std::this_thread::sleep_for(std::chrono::milliseconds(1200));
 	// 100 ms doubling with up to +25% jitter allows at most 5 attempts in the
@@ -741,7 +818,7 @@ TEST(ConfigurationFileWatchController, RebuildThatKeepsFailingToStartWorkersBack
 TEST(ConfigurationFileWatchController, StartThatCannotStartItsWorkersFailsWithEveryStartedWorkerJoined)
 {
 	FakeFileService files;
-	files.watchEnabled = true;
+	files.EnableWatches();
 	FaultingWorkerStarter starter;
 	CConfigurationFileWatchController controller(files, starter.Starter());
 	starter.FailAfter(1);
@@ -756,6 +833,11 @@ TEST(ConfigurationFileWatchController, StartThatCannotStartItsWorkersFailsWithEv
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::Started,
 		controller.Start({ .profileSettings = Resource() }, {}).status);
 	EXPECT_EQ(1, starter.Running());
+	{
+		const auto watched = files.LatestWatch();
+		ASSERT_TRUE(watched);
+		watched->FailFirstCancel();
+	}
 	EXPECT_EQ(config::EConfigurationFileWatchStatus::Stopped, controller.Stop().status);
 	EXPECT_EQ(0, starter.Running());
 }

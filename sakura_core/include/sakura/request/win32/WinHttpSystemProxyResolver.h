@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace platform::request::win32 {
@@ -37,30 +38,63 @@ public:
 	) noexcept = 0;
 };
 
-struct WinHttpCurrentUserProxyConfig final {
-	bool autoDetect = false;
-	std::wstring autoConfigUrl;
-	std::wstring proxy;
-	std::wstring proxyBypass;
+//! One coherent copy of the current user's automatic and static settings.
+class WinHttpCurrentUserProxyConfig final {
+public:
+	WinHttpCurrentUserProxyConfig() : WinHttpCurrentUserProxyConfig(false) {}
+	explicit WinHttpCurrentUserProxyConfig(bool detect) : WinHttpCurrentUserProxyConfig(detect, {}) {}
+	WinHttpCurrentUserProxyConfig(bool detect, std::wstring pac,
+		std::wstring proxy = {}, std::wstring bypass = {})
+		: m_autoDetect(detect), m_autoConfigUrl(std::move(pac)),
+		  m_proxy(std::move(proxy)), m_proxyBypass(std::move(bypass)) {}
+
+	[[nodiscard]] bool HasAutomaticProxy() const noexcept { return m_autoDetect || !m_autoConfigUrl.empty(); }
+	[[nodiscard]] bool AutoDetect() const noexcept { return m_autoDetect; }
+	[[nodiscard]] const std::wstring& AutoConfigUrl() const noexcept { return m_autoConfigUrl; }
+	[[nodiscard]] const std::wstring& Proxy() const noexcept { return m_proxy; }
+	[[nodiscard]] const std::wstring& ProxyBypass() const noexcept { return m_proxyBypass; }
+
+private:
+	bool m_autoDetect;
+	std::wstring m_autoConfigUrl;
+	std::wstring m_proxy;
+	std::wstring m_proxyBypass;
 };
 
 struct WinHttpAutoProxyOptions final {
-	bool autoDetect = false;
-	std::wstring autoConfigUrl;
-	bool autoLogonIfChallenged = false;
+	WinHttpAutoProxyOptions(bool detect, std::wstring url, bool autoLogon)
+		: autoDetect(detect), autoConfigUrl(std::move(url)), autoLogonIfChallenged(autoLogon) {}
+
+	const bool autoDetect;
+	const std::wstring autoConfigUrl;
+	const bool autoLogonIfChallenged;
 };
 
 struct WinHttpSystemProxyEntry final {
-	bool isProxy = false;
-	bool bypassed = false;
-	unsigned long scheme = 0;
-	std::wstring host;
-	unsigned short port = 0;
+	WinHttpSystemProxyEntry(bool proxy, bool bypass, unsigned long protocol, std::wstring name, unsigned short number)
+		: isProxy(proxy), bypassed(bypass), scheme(protocol), host(std::move(name)), port(number) {}
+
+	const bool isProxy;
+	const bool bypassed;
+	const unsigned long scheme;
+	const std::wstring host;
+	const unsigned short port;
 };
 
-struct WinHttpSystemProxyResult final {
-	std::vector<WinHttpSystemProxyEntry> entries;
-	void* nativeResult = nullptr;
+//! The adapter copies the native result before releasing its WinHTTP buffer.
+//! A list of alternatives is not a single authorized route.
+class WinHttpSystemProxyResult final {
+public:
+	WinHttpSystemProxyResult() = default;
+	explicit WinHttpSystemProxyResult(std::vector<WinHttpSystemProxyEntry> entries)
+		: m_entries(std::move(entries)) {}
+	[[nodiscard]] const WinHttpSystemProxyEntry* SingleEntry() const noexcept
+	{
+		return m_entries.size() == 1 ? &m_entries.front() : nullptr;
+	}
+
+private:
+	std::vector<WinHttpSystemProxyEntry> m_entries;
 };
 
 class IWinHttpSystemProxyFacade {

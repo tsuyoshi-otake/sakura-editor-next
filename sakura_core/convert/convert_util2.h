@@ -13,6 +13,8 @@
 #define SAKURA_CONVERT_UTIL2_9F00219B_A2FC_4096_BB26_197A667DFD25_H_
 #pragma once
 
+#include <algorithm>
+#include <utility>
 #include "charset/charcode.h"
 #include "parse/CWordParse.h"
 #include "mem/CMemory.h"
@@ -193,9 +195,6 @@ bool CheckBase64Padbit( const CHAR_TYPE *pSrc, const int nSrcLen )
 template< class CHAR_TYPE >
 int _DecodeBase64( const CHAR_TYPE *pSrc, size_t nSrcLen, char *pDest )
 {
-	long lData;
-	size_t nDesLen;
-	size_t sMax;
 	size_t nsrclen = nSrcLen;
 
 	// 文字列の最後のパッド文字 '=' を文字列長に含めないようにする処理
@@ -215,14 +214,10 @@ int _DecodeBase64( const CHAR_TYPE *pSrc, size_t nSrcLen, char *pDest )
 		nsrclen -= i;
 	}
 
-	nDesLen = 0;
+	size_t nDesLen = 0;
 	for( int i = 0; i < nsrclen; i++ ){
-		if( i < nsrclen - (nsrclen % 4) ){
-			sMax = 4;
-		}else{
-			sMax = (nsrclen % 4);
-		}
-		lData = 0;
+		const size_t sMax = i < nsrclen - (nsrclen % 4) ? 4 : nsrclen % 4;
+		long lData = 0;
 		for( int j = 0; j < sMax; j++ ){
 			long k = Base64ToVal( pSrc[i + j] );
 			lData |= k << ((4 - j - 1) * 6);
@@ -245,16 +240,11 @@ int _DecodeBase64( const CHAR_TYPE *pSrc, size_t nSrcLen, char *pDest )
 template< class CHAR_TYPE >
 int _EncodeBase64( const char *pSrc, const int nSrcLen, CHAR_TYPE *pDest )
 {
-	const unsigned char *psrc;
-	unsigned long lDataSrc;
-	int i, j, k, n;
-	char v;
-	int nDesLen;
-
-	psrc = reinterpret_cast<const unsigned char *>(pSrc);
-	nDesLen = 0;
-	for( i = 0; i < nSrcLen; i += 3 ){
-		lDataSrc = 0;
+	const auto* const psrc = reinterpret_cast<const unsigned char *>(pSrc);
+	int nDesLen = 0;
+	for( int i = 0; i < nSrcLen; i += 3 ){
+		unsigned long lDataSrc = 0;
+		int j, n;
 		if( nSrcLen - i < 3 ){
 			n = nSrcLen % 3;
 			j = (n * 4 + 2) / 3;  // 端数切り上げ
@@ -264,15 +254,15 @@ int _EncodeBase64( const char *pSrc, const int nSrcLen, CHAR_TYPE *pDest )
 		}
 		// n 今回エンコードする長さ
 		// j エンコード後のBASE64文字数
-		for( k = 0; k < n; k++ ){
+		for( int k = 0; k < n; k++ ){
 			lDataSrc |=
 				static_cast<unsigned long>(psrc[i + k]) << ((n - k - 1) * 8);
 		}
 		// パッドビット付加。lDataSrc の長さが 6*j になるように調節する。
 		lDataSrc <<= j * 6 - n * 8;
 		// エンコードして書き込む。
-		for( k = 0; k < j; k++ ){
-			v = static_cast<char>((lDataSrc >> (6 * (j - k - 1))) & 0x0000003f);
+		for( int k = 0; k < j; k++ ){
+			const char v = static_cast<char>((lDataSrc >> (6 * (j - k - 1))) & 0x0000003f);
 			pDest[nDesLen] = static_cast<CHAR_TYPE>(ValToBase64<CHAR_TYPE>( v ));
 			nDesLen++;
 		}
@@ -344,23 +334,18 @@ inline BYTE _UUDECODE_CHAR( ACHAR c )
 template< class CHAR_TYPE >
 int _DecodeUU_line( const CHAR_TYPE *pSrc, const int nSrcLen, char *pDest )
 {
-	unsigned long lDataDes;
-	const CHAR_TYPE *pr;
-
 	if( nSrcLen < 1 ){
 		return 0;
 	}
 
-	pr = pSrc+1;  // 先頭の文字（M(0x20+45)など）を飛ばす
-	int i = 0;
-	int j = 0;
+	const CHAR_TYPE* const pr = pSrc+1;  // 先頭の文字（M(0x20+45)など）を飛ばす
 	int k = 0;
-	for( ; i < nSrcLen; i += 4 ){
-		lDataDes = 0;
-		for( j = 0; j < 4; ++j ){
+	for( int i = 0; i < nSrcLen; i += 4 ){
+		unsigned long lDataDes = 0;
+		for( int j = 0; j < 4; ++j ){
 			lDataDes |= _UUDECODE_CHAR(pr[i+j]) << ((4 - j - 1) * 6);
 		}
-		for( j = 0; j < 3; ++j ){
+		for( int j = 0; j < 3; ++j ){
 			pDest[k + j] = (char)((lDataDes >> ((3 - j - 1) * 8)) & 0x000000ff);
 		}
 		k += 3;
@@ -458,7 +443,7 @@ bool CheckUUHeader( const CHAR_TYPE *pSrc, const int nLen, WCHAR *pszFilename )
 
 	/* 書き出し用のファイル名を取得 */
 
-	pr += CWordParse::GetWord( pr, pr_end-pr, pszSplitChars, &pwstart, &nwlen );
+	(void)CWordParse::GetWord( pr, pr_end-pr, pszSplitChars, &pwstart, &nwlen );
 	// 末尾の空白・改行文字をスキップ
 	for( ; nwlen > 0; --nwlen ){
 		CHAR_TYPE c = pwstart[nwlen-1];
@@ -472,13 +457,16 @@ bool CheckUUHeader( const CHAR_TYPE *pSrc, const int nLen, WCHAR *pszFilename )
 			}
 		}
 	}
-	if( nwlen < 1 || nwlen + 1  > _MAX_PATH ){
+	if (nwlen < 1 || nwlen >= _MAX_PATH) {
 		// error.
 		return false;
 	}
 	// ファイル名を格納
 	if( pszFilename ){
-		strtotcs( pszFilename, pwstart, (size_t)nwlen );
+		// UU header names retain the original code units. Reserve one slot
+		// for the terminator before publishing any part of the name.
+		std::transform(pwstart, pwstart + nwlen, pszFilename,
+			[](CHAR_TYPE unit) { return static_cast<WCHAR>(unit); });
 		pszFilename[nwlen] = L'\0';
 	}
 
@@ -576,9 +564,8 @@ enum EEncodingMethod {
 template< class CHAR_TYPE >
 int _DecodeMimeHeader( const CHAR_TYPE* pSrc, size_t nSrcLen, CMemory* pcMem_alt, ECodeType* peCodetype )
 {
-	ECodeType ecode = CODE_NONE;
 	EEncodingMethod emethod = EM_NONE;
-	size_t nLen_part1, nLen_part2, nskipped_len;
+	size_t nLen_part2, nskipped_len;
 	size_t ncmpresult1, ncmpresult2, ncmpresult;
 
 	const CHAR_TYPE *pr, *pr_base;
@@ -593,40 +580,25 @@ int _DecodeMimeHeader( const CHAR_TYPE* pSrc, size_t nSrcLen, CMemory* pcMem_alt
 	//   "=?ISO-2022-JP?", "=?UTF-8?" などの部分を検出
 	//
 
-	if( pSrc+14 < pSrc+nSrcLen ){
-		// JIS の場合
-		if constexpr ( sizeof(CHAR_TYPE) == 2 ){
-			ncmpresult = wcsnicmp_literal( &pSrc[0], L"=?ISO-2022-JP?" );
-		}else{
-			ncmpresult = strnicmp_literal( &pSrc[0], "=?ISO-2022-JP?" );
+	// At least one more character must follow a recognized charset prefix.
+	const auto [ecode, nLen_part1] = [pSrc, nSrcLen]() -> std::pair<ECodeType, size_t> {
+		if constexpr (sizeof(CHAR_TYPE) == 2) {
+			if (nSrcLen > 14 && wcsnicmp_literal(pSrc, L"=?ISO-2022-JP?") == 0) return { CODE_JIS, 14 };
+			if (nSrcLen > 8 && wcsnicmp_literal(pSrc, L"=?UTF-8?") == 0) return { CODE_UTF8, 8 };
+		} else {
+			if (nSrcLen > 14 && strnicmp_literal(pSrc, "=?ISO-2022-JP?") == 0) return { CODE_JIS, 14 };
+			if (nSrcLen > 8 && strnicmp_literal(pSrc, "=?UTF-8?") == 0) return { CODE_UTF8, 8 };
 		}
-		if( ncmpresult == 0 ){  // 
-			ecode = CODE_JIS;
-			nLen_part1 = 14;
-			goto finish_first_detect;
-		}
-	}
-	if( pSrc+8 < pSrc+nSrcLen ){
-		// UTF-8 の場合
-		if constexpr ( sizeof(CHAR_TYPE) == 2 ){
-			ncmpresult = wcsnicmp_literal( &pSrc[0], L"=?UTF-8?" );
-		}else{
-			ncmpresult = strnicmp_literal( &pSrc[0], "=?UTF-8?" );
-		}
-		if( ncmpresult == 0 ){
-			ecode = CODE_UTF8;
-			nLen_part1 = 8;
-			goto finish_first_detect;
-		}
-	}
+		return { CODE_NONE, 0 };
+	}();
 	// マッチしなかった場合
-	pcMem_alt->SetRawData( "", 0 );
-	if( peCodetype ){
-		*peCodetype = CODE_NONE;
+	if( ecode == CODE_NONE ){
+		pcMem_alt->SetRawData( "", 0 );
+		if( peCodetype ){
+			*peCodetype = CODE_NONE;
+		}
+		return 0;
 	}
-	return 0;
-
-finish_first_detect:;
 
 	if( peCodetype ){
 		*peCodetype = ecode;
@@ -638,7 +610,7 @@ finish_first_detect:;
 	//   "B?" または "Q?" の部分を検出
 	//
 
-	if( pSrc+nLen_part1+2 >= pSrc+nSrcLen ){
+	if( nLen_part1 + 2 >= nSrcLen ){
 		pcMem_alt->SetRawData( "", 0 );
 		return 0;
 	}

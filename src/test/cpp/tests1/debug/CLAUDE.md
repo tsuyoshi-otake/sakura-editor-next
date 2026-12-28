@@ -1,4 +1,4 @@
-# Phase 6 Debug Test Guidance
+# Debug tests
 
 Keep Launch catalog, DAP codec, session, adapter-process, and native Debug UI
 proofs separate. Passing a lower layer is not evidence for a higher layer.
@@ -24,9 +24,5 @@ proofs separate. Passing a lower layer is not evidence for a higher layer.
 - Add process/pipe tests only with bounded startup and shutdown deadlines.
   After every run, prove no adapter, test, or editor process survived.
 
-The 2026-07-31 pure backend cohort
-`LaunchConfigurationCatalog.*:DapProtocolCodec.*:DapSession.*:
-DebugConsoleModel.*` passes 46/46. The DAP session uses a fake byte transport
-and the Debug Console is a pure model; this does not claim a production adapter
-process/pipe, initialize/launch handshake, debug-state controller, evaluation
-adapter, or native Debug Console.
+Use the [runtime and UI suites](../../../../../sakura_core/debug/CLAUDE.md)
+for launch, evaluation and view disposal beyond the fake transport.

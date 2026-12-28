@@ -39,11 +39,13 @@ namespace Microsoft::Console::VirtualTerminal
         virtual bool ActionPassThroughString(const std::wstring_view string) = 0;
 
         virtual bool ActionEscDispatch(const VTID id) = 0;
-        virtual bool ActionVt52EscDispatch(const VTID id, const VTParameters parameters) = 0;
-        virtual bool ActionCsiDispatch(const VTID id, const VTParameters parameters) = 0;
-        virtual StringHandler ActionDcsDispatch(const VTID id, const VTParameters parameters) = 0;
+        // The parameter view and its spans are borrowed for one synchronous call.
+        // A returned DCS handler must not retain them.
+        virtual bool ActionVt52EscDispatch(const VTID id, const VTParameters& parameters) = 0;
+        virtual bool ActionCsiDispatch(const VTID id, const VTParameters& parameters) = 0;
+        virtual StringHandler ActionDcsDispatch(const VTID id, const VTParameters& parameters) = 0;
         virtual bool ActionOscDispatch(const size_t parameter, const std::wstring_view string) = 0;
-        virtual bool ActionSs3Dispatch(const wchar_t wch, const VTParameters parameters) = 0;
+        virtual bool ActionSs3Dispatch(const wchar_t wch, const VTParameters& parameters) = 0;
 
     protected:
         IStateMachineEngine() = default;

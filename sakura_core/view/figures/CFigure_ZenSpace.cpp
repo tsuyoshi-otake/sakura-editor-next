@@ -48,9 +48,7 @@ void CFigure_ZenSpace::DispSpace(CGraphics& gr, DispPos* pDispPos, CEditView* pc
 		const wchar_t* pZenSp = (bDrawMySelf ? L"　" : L"□");
 		int fontNo = WCODE::GetFontNo(*pZenSp);
 		if( fontNo ){
-			SFONT sFont;
-			sFont.m_sFontAttr = gr.GetCurrentMyFontAttr();
-			sFont.m_hFont = pcView->GetFontset().ChooseFontHandle(fontNo, sFont.m_sFontAttr);
+			const auto sFont = pcView->GetFontset().ChooseFont(fontNo, gr.GetCurrentMyFontAttr());
 			gr.PushMyFont(sFont);
 		}
 		int nHeightMargin = pcView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
@@ -75,7 +73,7 @@ void CFigure_ZenSpace::DispSpace(CGraphics& gr, DispPos* pDispPos, CEditView* pc
 			CMyRect rcZenSp;
 			// 注：ベースライン無視
 			rcZenSp.SetPos(pDispPos->GetDrawPos().x, pDispPos->GetDrawPos().y);
-			rcZenSp.SetSize(dx[0]- DpiScaleX(pcView->m_pcEditDoc->m_cDocType.GetDocumentAttribute().m_nColumnSpace),
+			rcZenSp.SetSize(dx[0]- DpiScaleX(pcView->m_pcEditDoc->m_cDocType.GetDocumentAttribute().Layout().ColumnSpace()),
 				pcView->GetTextMetrics().GetHankakuHeight());
 
 			// 描画

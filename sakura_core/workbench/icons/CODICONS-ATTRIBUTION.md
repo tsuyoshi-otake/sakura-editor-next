@@ -1,4 +1,4 @@
-# Codicons Attribution
+﻿# Codicons Attribution
 
 This product uses Microsoft's Codicons in two distinct ways, each with its own
 provenance:
@@ -45,6 +45,30 @@ vocabulary from — covering all 746 names including aliases. It contains icon
 of those 746 code points has a real glyph in the bundled font's `cmap`, and
 `CCodiconFont.EveryTableEntryHasARealGlyphInTheRegisteredFont` re-verifies it
 against the actually-embedded bytes on every test run.
+
+### Regenerate the Codicon name table
+
+Run these commands from the repository root in PowerShell. They download the
+pinned archive as data. The generator checks its SHA-512 against the npm
+distribution, reads the TypeScript registrations without evaluating them, and
+compares the archived font with the bundled font. It verifies all 746 names
+and checks every character against the font's format-12 cmap before writing.
+
+```powershell
+$archive = Join-Path "$HOME/tmp" ("codicons-" + [guid]::NewGuid() + ".tgz")
+try {
+    Invoke-WebRequest "https://registry.npmjs.org/@vscode/codicons/-/codicons-0.0.46-24.tgz" -OutFile $archive
+    py -3 tools/generate-codicon-glyph-table.py --archive $archive
+    if ($LASTEXITCODE) { throw "Codicon table generation failed" }
+    py -3 tools/generate-codicon-glyph-table.py --archive $archive --check
+    if ($LASTEXITCODE) { throw "Codicon table verification failed" }
+} finally {
+    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive }
+}
+```
+
+For read-only verification, omit the first generator invocation and its exit
+check. The expected table is always built directly from the pinned archive.
 
 ## Imported vector geometry
 

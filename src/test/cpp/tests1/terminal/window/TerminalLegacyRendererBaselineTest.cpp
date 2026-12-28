@@ -6,7 +6,7 @@
 */
 #include "pch.h"
 
-#include "terminal/window/TerminalLegacyRendererBaseline.h"
+#include "terminal/support/TerminalLegacyRendererBaseline.h"
 
 #include <gtest/gtest.h>
 
@@ -108,15 +108,15 @@ TEST(TerminalLegacyRendererBaseline, CorpusKeepsUtf16LengthSeparateFromOccupiedC
 	bool sawComplexUtf16 = false;
 	for( const auto& cell : mixed ) {
 		if( cell.occupiedColumns == 2 ) sawTwoColumnCluster = true;
-		if( cell.text.size() != cell.occupiedColumns ) sawComplexUtf16 = true;
+		if( cell.Text().size() != cell.occupiedColumns ) sawComplexUtf16 = true;
 	}
 	EXPECT_TRUE(sawTwoColumnCluster);
 	EXPECT_TRUE(sawComplexUtf16);
 
 	const auto tui = BuildTerminalLegacyRendererCorpus(TerminalLegacyRendererCorpus::TuiBoxBlockShade);
 	ASSERT_FALSE(tui.empty());
-	EXPECT_EQ(L"\u2500", tui.front().text);
-	EXPECT_EQ(L"\u259F", tui[0x9F].text);
+	EXPECT_EQ(L"\u2500", tui.front().Text());
+	EXPECT_EQ(L"\u259F", tui[0x9F].Text());
 }
 
 TEST(TerminalLegacyRendererBaseline, FrozenBackendsRenderEveryCorpusAtEverySupportedDpi)
@@ -136,10 +136,10 @@ TEST(TerminalLegacyRendererBaseline, FrozenBackendsRenderEveryCorpusAtEverySuppo
 				ASSERT_TRUE(result.available)
 					<< "backend=" << TerminalLegacyRendererBackendName(backend)
 					<< " corpus=" << TerminalLegacyRendererCorpusName(corpus)
-					<< " dpi=" << dpi << " reason=" << result.unavailableReason;
+					<< " dpi=" << dpi << " reason=" << result.UnavailableReason();
 				EXPECT_EQ(kTerminalLegacyRendererSchemaVersion, result.schemaVersion);
-				EXPECT_EQ(1u, result.frameDurationMs.size());
-				EXPECT_EQ(1u, result.counters.frames);
+				EXPECT_EQ(1u, result.FrameDurationsMs().size());
+				EXPECT_EQ(1u, result.Counters().frames);
 				// The runner destroys its cold and stabilization probes before taking
 				// the measured-instance snapshots; any non-zero delta indicates a
 				// renderer leak.
@@ -147,35 +147,35 @@ TEST(TerminalLegacyRendererBaseline, FrozenBackendsRenderEveryCorpusAtEverySuppo
 					<< "backend=" << TerminalLegacyRendererBackendName(backend);
 				switch( backend ) {
 				case TerminalLegacyRendererBackend::LegacyGdi:
-					EXPECT_GT(result.counters.extTextOutCalls, 0u);
-					EXPECT_EQ(result.counters.extTextOutCalls, result.counters.gdiBatchCount);
+					EXPECT_GT(result.Counters().extTextOutCalls, 0u);
+					EXPECT_EQ(result.Counters().extTextOutCalls, result.Counters().gdiBatchCount);
 					break;
 				case TerminalLegacyRendererBackend::GdiPlus:
-					EXPECT_GT(result.counters.drawStringCalls, 0u);
+					EXPECT_GT(result.Counters().drawStringCalls, 0u);
 					break;
 				case TerminalLegacyRendererBackend::DirectWrite:
 				case TerminalLegacyRendererBackend::DirectWriteDirect2D:
-					EXPECT_GT(result.counters.textLayoutCreates, 0u);
-					EXPECT_GT(result.counters.d2dTargetCreates, 0u);
-					EXPECT_GT(result.counters.d2dTargetBinds, 0u);
-					EXPECT_GT(result.counters.d2dDrawCalls, 0u);
-					EXPECT_GT(result.counters.d2dEndDrawCalls, 0u);
-					EXPECT_EQ(0u, result.counters.d2dTargetLosses);
+					EXPECT_GT(result.Counters().textLayoutCreates, 0u);
+					EXPECT_GT(result.Counters().d2dTargetCreates, 0u);
+					EXPECT_GT(result.Counters().d2dTargetBinds, 0u);
+					EXPECT_GT(result.Counters().d2dDrawCalls, 0u);
+					EXPECT_GT(result.Counters().d2dEndDrawCalls, 0u);
+					EXPECT_EQ(0u, result.Counters().d2dTargetLosses);
 					break;
 				case TerminalLegacyRendererBackend::CandidateNative:
-					EXPECT_EQ(0u, result.counters.textLayoutCreates);
+					EXPECT_EQ(0u, result.Counters().textLayoutCreates);
 					if( corpus == TerminalLegacyRendererCorpus::MixedUnicode ) {
-						EXPECT_GT(result.counters.d2dTargetCreates, 0u);
-						EXPECT_GT(result.counters.d2dTargetBinds, 0u);
-						EXPECT_GT(result.counters.d2dDrawCalls, 0u);
-						EXPECT_GT(result.counters.d2dEndDrawCalls, 0u);
+						EXPECT_GT(result.Counters().d2dTargetCreates, 0u);
+						EXPECT_GT(result.Counters().d2dTargetBinds, 0u);
+						EXPECT_GT(result.Counters().d2dDrawCalls, 0u);
+						EXPECT_GT(result.Counters().d2dEndDrawCalls, 0u);
 					} else {
-						EXPECT_EQ(0u, result.counters.d2dTargetCreates);
-						EXPECT_EQ(0u, result.counters.d2dTargetBinds);
-						EXPECT_EQ(0u, result.counters.d2dDrawCalls);
-						EXPECT_EQ(0u, result.counters.d2dEndDrawCalls);
+						EXPECT_EQ(0u, result.Counters().d2dTargetCreates);
+						EXPECT_EQ(0u, result.Counters().d2dTargetBinds);
+						EXPECT_EQ(0u, result.Counters().d2dDrawCalls);
+						EXPECT_EQ(0u, result.Counters().d2dEndDrawCalls);
 					}
-					EXPECT_EQ(0u, result.counters.d2dTargetLosses);
+					EXPECT_EQ(0u, result.Counters().d2dTargetLosses);
 					break;
 				}
 			}
@@ -195,26 +195,26 @@ TEST(TerminalLegacyRendererBaseline, DirectWriteGroupsSimpleAsciiCellsIntoRowRun
 		conditions.warmupFrames = 0;
 		conditions.frameCount = 1;
 		const auto result = RunTerminalLegacyRenderer(conditions);
-		ASSERT_TRUE(result.available) << result.unavailableReason;
+		ASSERT_TRUE(result.available) << result.UnavailableReason();
 		// One contiguous layout/draw run per row mirrors PaintDirectWrite's
 		// width-1, one-UTF-16-unit grouping instead of one layout per cell.
-		EXPECT_EQ(2u, result.counters.textLayoutCreates);
-		EXPECT_EQ(2u, result.counters.d2dDrawCalls);
+		EXPECT_EQ(2u, result.Counters().textLayoutCreates);
+		EXPECT_EQ(2u, result.Counters().d2dDrawCalls);
 		if( backend == TerminalLegacyRendererBackend::DirectWrite ) {
-			EXPECT_GT(result.counters.mapCharactersCalls, 0u);
-			EXPECT_GT(result.counters.analysisCalls, 0u);
-			EXPECT_GT(result.counters.glyphsCalls, 0u);
-			EXPECT_GT(result.counters.placementCalls, 0u);
+			EXPECT_GT(result.Counters().mapCharactersCalls, 0u);
+			EXPECT_GT(result.Counters().analysisCalls, 0u);
+			EXPECT_GT(result.Counters().glyphsCalls, 0u);
+			EXPECT_GT(result.Counters().placementCalls, 0u);
 		} else {
 			// The direct2D baseline intentionally mirrors the grouped
 			// CreateTextLayout/DrawTextLayout path without synthetic shaping
 			// telemetry.
-			EXPECT_EQ(0u, result.counters.mapCharactersCalls);
-			EXPECT_EQ(0u, result.counters.analysisCalls);
-			EXPECT_EQ(0u, result.counters.glyphsCalls);
-			EXPECT_EQ(0u, result.counters.placementCalls);
-			EXPECT_EQ(0u, result.counters.fallbackCacheHits);
-			EXPECT_EQ(0u, result.counters.fallbackCacheMisses);
+			EXPECT_EQ(0u, result.Counters().mapCharactersCalls);
+			EXPECT_EQ(0u, result.Counters().analysisCalls);
+			EXPECT_EQ(0u, result.Counters().glyphsCalls);
+			EXPECT_EQ(0u, result.Counters().placementCalls);
+			EXPECT_EQ(0u, result.Counters().fallbackCacheHits);
+			EXPECT_EQ(0u, result.Counters().fallbackCacheMisses);
 		}
 	}
 }
@@ -229,17 +229,17 @@ TEST(TerminalLegacyRendererBaseline, CandidateAsciiBypassesDWriteInitialization)
 	conditions.warmupFrames = 1;
 	conditions.frameCount = 2;
 	const auto result = RunTerminalLegacyRenderer(conditions);
-	ASSERT_TRUE(result.available) << result.unavailableReason;
-	EXPECT_GT(result.counters.extTextOutCalls, 0u);
-	EXPECT_GT(result.counters.gdiBatchCount, 0u);
-	EXPECT_EQ(0u, result.counters.d2dTargetCreates);
-	EXPECT_EQ(0u, result.counters.d2dTargetBinds);
-	EXPECT_EQ(0u, result.counters.d2dDrawCalls);
-	EXPECT_EQ(0u, result.counters.d2dEndDrawCalls);
-	EXPECT_EQ(0u, result.counters.mapCharactersCalls);
-	EXPECT_EQ(0u, result.counters.analysisCalls);
-	EXPECT_EQ(0u, result.counters.glyphsCalls);
-	EXPECT_EQ(0u, result.counters.placementCalls);
+	ASSERT_TRUE(result.available) << result.UnavailableReason();
+	EXPECT_GT(result.Counters().extTextOutCalls, 0u);
+	EXPECT_GT(result.Counters().gdiBatchCount, 0u);
+	EXPECT_EQ(0u, result.Counters().d2dTargetCreates);
+	EXPECT_EQ(0u, result.Counters().d2dTargetBinds);
+	EXPECT_EQ(0u, result.Counters().d2dDrawCalls);
+	EXPECT_EQ(0u, result.Counters().d2dEndDrawCalls);
+	EXPECT_EQ(0u, result.Counters().mapCharactersCalls);
+	EXPECT_EQ(0u, result.Counters().analysisCalls);
+	EXPECT_EQ(0u, result.Counters().glyphsCalls);
+	EXPECT_EQ(0u, result.Counters().placementCalls);
 }
 
 TEST(TerminalLegacyRendererBaseline, TuiCorpusRendersCompleteBoxBlockShadeRange)
@@ -255,23 +255,23 @@ TEST(TerminalLegacyRendererBaseline, TuiCorpusRendersCompleteBoxBlockShadeRange)
 		const auto result = RunTerminalLegacyRenderer(conditions);
 		ASSERT_TRUE(result.available)
 			<< "backend=" << TerminalLegacyRendererBackendName(backend)
-			<< " reason=" << result.unavailableReason;
+			<< " reason=" << result.UnavailableReason();
 		EXPECT_GE(result.corpusCellCount, 160u);
 		switch( backend ) {
 		case TerminalLegacyRendererBackend::LegacyGdi:
-			EXPECT_GT(result.counters.extTextOutCalls, 0u);
+			EXPECT_GT(result.Counters().extTextOutCalls, 0u);
 			break;
 		case TerminalLegacyRendererBackend::GdiPlus:
-			EXPECT_GT(result.counters.drawStringCalls, 0u);
+			EXPECT_GT(result.Counters().drawStringCalls, 0u);
 			break;
 		case TerminalLegacyRendererBackend::DirectWrite:
 		case TerminalLegacyRendererBackend::DirectWriteDirect2D:
-			EXPECT_GT(result.counters.textLayoutCreates, 0u);
-			EXPECT_GT(result.counters.d2dDrawCalls, 0u);
+			EXPECT_GT(result.Counters().textLayoutCreates, 0u);
+			EXPECT_GT(result.Counters().d2dDrawCalls, 0u);
 			break;
 		case TerminalLegacyRendererBackend::CandidateNative:
-			EXPECT_EQ(0u, result.counters.d2dTargetCreates);
-			EXPECT_EQ(0u, result.counters.d2dDrawCalls);
+			EXPECT_EQ(0u, result.Counters().d2dTargetCreates);
+			EXPECT_EQ(0u, result.Counters().d2dDrawCalls);
 			break;
 		}
 	}
@@ -282,7 +282,7 @@ TEST(TerminalLegacyRendererBaseline, EmitsConfiguredBenchmarkJson)
 	const auto outputPath = NarrowPath(Environment(L"SAKURA_TERMINAL_BASELINE_OUTPUT"));
 	if( outputPath.empty() ) GTEST_SKIP() << "SAKURA_TERMINAL_BASELINE_OUTPUT is not set";
 	const auto result = RunTerminalLegacyRenderer(ConditionsFromEnvironment());
-	ASSERT_TRUE(result.available) << result.unavailableReason;
+	ASSERT_TRUE(result.available) << result.UnavailableReason();
 	std::ofstream output(outputPath, std::ios::binary | std::ios::trunc);
 	ASSERT_TRUE(output.good()) << outputPath;
 	output << SerializeTerminalLegacyRendererResult(result) << '\n';

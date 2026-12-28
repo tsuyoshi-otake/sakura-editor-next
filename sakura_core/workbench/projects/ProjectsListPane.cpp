@@ -5,6 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/projects/ProjectsListPane.h"
 
@@ -42,13 +44,13 @@ CProjectsListPane::~CProjectsListPane()
 	Destroy();
 }
 
-bool CProjectsListPane::Create(const HWND parent, const int controlId, const HINSTANCE instance,
-	const HWND tooltip, ProjectsListPaneCallbacks callbacks) noexcept
+bool CProjectsListPane::Create(const cxx::WindowMessage::Handle parent, const int controlId, const HINSTANCE instance,
+	const cxx::WindowMessage::Handle tooltip, ProjectsListPaneCallbacks callbacks) noexcept
 {
 	if (m_list != nullptr || parent == nullptr) return false;
-	try {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		m_callbacks = std::move(callbacks);
-	} catch (...) {
+	})) {
 		return false;
 	}
 	m_parent = parent;
@@ -67,7 +69,7 @@ bool CProjectsListPane::Create(const HWND parent, const int controlId, const HIN
 		TOOLINFOW tool = Tool();
 		tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
 		tool.lpszText = const_cast<wchar_t*>(L"");
-		m_toolAdded = ::SendMessageW(m_tooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool)) != FALSE;
+		m_toolAdded = ::SendMessageW(m_tooltip, TTM_ADDTOOLW, 0, cxx::WindowMessage::ToLong(&tool)) != FALSE;
 	}
 	if (::SetWindowSubclass(m_list, &CProjectsListPane::SubclassProc,
 		kListSubclassId, reinterpret_cast<DWORD_PTR>(this)) == FALSE) {
@@ -77,17 +79,17 @@ bool CProjectsListPane::Create(const HWND parent, const int controlId, const HIN
 	// The VS Code overlay every other workbench list draws (#407). The list
 	// keeps WS_VSCROLL for its own scroll position and the overlay hides the
 	// platform bar. Without the overlay the list still scrolls natively.
-	try {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		if (m_scrollbar.Create(parent, m_list, [this](const int topRow) {
 			if (m_list == nullptr) return;
-			(void)::SendMessageW(m_list, LB_SETTOPINDEX, static_cast<WPARAM>(topRow), 0);
+			(void)::SendMessageW(m_list, LB_SETTOPINDEX, cxx::WindowMessage::ToWord(topRow), 0);
 			// The overlay repaints from this model right after the callback.
 			m_scrollbar.SetScrollModel(controls::ListBoxOverlayScrollbarModel(m_list));
 			HoverRowUnderCursor();
 		}, controls::OverlayScrollbarSource::ExplicitModel)) {
 			m_scrollbar.SetHideNativeBar(true);
 		}
-	} catch (...) {
+	})) {
 		m_scrollbar.Destroy();
 	}
 	return true;
@@ -103,7 +105,7 @@ void CProjectsListPane::Destroy() noexcept
 	// this list; take the tool back while both still exist.
 	if (m_toolAdded && m_tooltip != nullptr && ::IsWindow(m_tooltip) && m_list != nullptr) {
 		TOOLINFOW tool = Tool();
-		(void)::SendMessageW(m_tooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+		(void)::SendMessageW(m_tooltip, TTM_DELTOOLW, 0, cxx::WindowMessage::ToLong(&tool));
 	}
 	m_toolAdded = false;
 	m_tooltip = nullptr;
@@ -124,7 +126,7 @@ void CProjectsListPane::SetRows(const std::span<const std::wstring> labels,
 	::SendMessageW(m_list, WM_SETREDRAW, FALSE, 0);
 	(void)::SendMessageW(m_list, LB_RESETCONTENT, 0, 0);
 	for (const auto& label : labels) {
-		(void)::SendMessageW(m_list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+		(void)::SendMessageW(m_list, LB_ADDSTRING, 0, cxx::WindowMessage::ToLong(label.c_str()));
 	}
 	if (selected && *selected < labels.size()) {
 		(void)::SendMessageW(m_list, LB_SETCURSEL, *selected, 0);
@@ -160,7 +162,7 @@ std::optional<std::size_t> CProjectsListPane::RowAt(const POINT point) const noe
 	const LRESULT hit = ::SendMessageW(m_list, LB_ITEMFROMPOINT, 0, MAKELPARAM(point.x, point.y));
 	if (count == LB_ERR || hit == LB_ERR || HIWORD(hit) != 0 || LOWORD(hit) >= count) return std::nullopt;
 	RECT item{};
-	if (::SendMessageW(m_list, LB_GETITEMRECT, LOWORD(hit), reinterpret_cast<LPARAM>(&item)) == LB_ERR
+	if (::SendMessageW(m_list, LB_GETITEMRECT, LOWORD(hit), cxx::WindowMessage::ToLong(&item)) == LB_ERR
 		|| ::PtInRect(&item, point) == FALSE) return std::nullopt;
 	return static_cast<std::size_t>(LOWORD(hit));
 }
@@ -187,7 +189,7 @@ void CProjectsListPane::ApplyDpi(const unsigned int dpi, const HFONT font, const
 	m_dpi = dpi == 0 ? 96 : dpi;
 	m_font = font;
 	if (m_list != nullptr) {
-		::SendMessageW(m_list, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+		::SendMessageW(m_list, WM_SETFONT, cxx::WindowMessage::ToWord(font), FALSE);
 		::SendMessageW(m_list, LB_SETITEMHEIGHT, 0, rowHeight);
 	}
 	UpdateScrollbar();
@@ -209,15 +211,14 @@ void CProjectsListPane::SetEmptyMessage(std::wstring message) noexcept
 void CProjectsListPane::UpdateScrollbar() noexcept
 {
 	if (m_scrollbar.Get() == nullptr || m_list == nullptr) return;
-	try {
+	// The rows stay usable; only the overlay keeps its previous state.
+	(void)platform::foundation::CallbackBoundary::Try([&] {
 		// The Side Bar tokens the Explorer and Source Control lists map theirs from.
 		m_scrollbar.SetDpi(m_dpi);
-		m_scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(m_palette, m_palette.sideBar));
+		m_scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(m_palette, m_palette.Color(theme::ColorRole::SideBar)));
 		m_scrollbar.SetScrollModel(controls::ListBoxOverlayScrollbarModel(m_list));
 		m_scrollbar.Update();
-	} catch (...) {
-		// The rows stay usable; only the overlay keeps its previous state.
-	}
+	});
 }
 
 void CProjectsListPane::HoverRowUnderCursor() noexcept
@@ -249,12 +250,12 @@ std::optional<std::size_t> CProjectsListPane::SingleClickRowAt(const POINT point
 {
 	const auto row = RowAt(point);
 	if (!row || !m_callbacks.opensOnSingleClick) return std::nullopt;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<std::size_t> {
 		if (!m_callbacks.opensOnSingleClick(*row)) return std::nullopt;
-	} catch (...) {
+		return row;
+	}, [&]() -> std::optional<std::size_t> {
 		return std::nullopt;
-	}
-	return row;
+	});
 }
 
 void CProjectsListPane::HoverRowAt(const POINT point) noexcept
@@ -264,8 +265,7 @@ void CProjectsListPane::HoverRowAt(const POINT point) noexcept
 	m_hoveredRow = hovered;
 	std::wstring text;
 	if (hovered && m_callbacks.tooltip) {
-		try { text = m_callbacks.tooltip(*hovered); }
-		catch (...) { text.clear(); }
+		if (!platform::foundation::CallbackBoundary::Try([&] { text = m_callbacks.tooltip(*hovered); })) { text.clear(); }
 	}
 	SetTooltipText(text);
 }
@@ -278,7 +278,7 @@ void CProjectsListPane::SetTooltipText(const std::wstring& text) noexcept
 	(void)::SendMessageW(m_tooltip, TTM_POP, 0, 0);
 	TOOLINFOW tool = Tool();
 	tool.lpszText = const_cast<wchar_t*>(text.c_str());
-	(void)::SendMessageW(m_tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+	(void)::SendMessageW(m_tooltip, TTM_UPDATETIPTEXTW, 0, cxx::WindowMessage::ToLong(&tool));
 }
 
 void CProjectsListPane::CancelDrag() noexcept
@@ -311,7 +311,7 @@ void CProjectsListPane::BeginDragIfPastThreshold(const POINT point) noexcept
 	m_changingCapture = false;
 	m_hoveredRow.reset();
 	SetTooltipText({});
-	try { m_callbacks.dragStarted(source); } catch (...) {}
+	(void)platform::foundation::CallbackBoundary::Try([&] { m_callbacks.dragStarted(source); });
 	if (m_dragging) UpdateDrag(point);
 }
 
@@ -325,11 +325,10 @@ void CProjectsListPane::UpdateDrag(const POINT point) noexcept
 	const int zone = ScaleDip(kDragScrollZoneDip, m_dpi);
 	const bool scrolls = point.x >= client.left && point.x < client.right
 		&& (point.y < client.top + zone || point.y >= client.bottom - zone);
-	if (scrolls && !m_autoScrollTimer) {
-		m_autoScrollTimer = ::SetTimer(m_list, kDragScrollTimerId, kDragScrollIntervalMs, nullptr) != 0;
-	} else if (!scrolls && m_autoScrollTimer) {
-		(void)::KillTimer(m_list, kDragScrollTimerId);
-		m_autoScrollTimer = false;
+	if (scrolls && !m_autoScrollTimer.Matches(kDragScrollTimerId)) {
+		(void)m_autoScrollTimer.Arm(m_list, kDragScrollTimerId, kDragScrollIntervalMs);
+	} else if (!scrolls) {
+		m_autoScrollTimer.Stop();
 	}
 }
 
@@ -337,8 +336,7 @@ void CProjectsListPane::EndDrag(const std::optional<std::size_t> insertionRow, c
 {
 	if (!m_dragging) return;
 	m_dragging = false;
-	if (m_autoScrollTimer && m_list != nullptr) (void)::KillTimer(m_list, kDragScrollTimerId);
-	m_autoScrollTimer = false;
+	m_autoScrollTimer.Stop();
 	InvalidateDropLine(std::exchange(m_dropRow, std::nullopt));
 	if (m_list != nullptr && ::GetCapture() == m_list) {
 		m_changingCapture = true;
@@ -346,7 +344,7 @@ void CProjectsListPane::EndDrag(const std::optional<std::size_t> insertionRow, c
 		m_changingCapture = false;
 	}
 	if (notify && m_callbacks.dragEnded) {
-		try { m_callbacks.dragEnded(insertionRow); } catch (...) {}
+		(void)platform::foundation::CallbackBoundary::Try([&] { m_callbacks.dragEnded(insertionRow); });
 	}
 	HoverRowUnderCursor();
 }
@@ -359,12 +357,12 @@ std::optional<std::size_t> CProjectsListPane::DropRowAt(const POINT point) const
 	const LRESULT top = ::SendMessageW(m_list, LB_GETTOPINDEX, 0, 0);
 	const LRESULT height = ::SendMessageW(m_list, LB_GETITEMHEIGHT, 0, 0);
 	if (top == LB_ERR || height == LB_ERR || height <= 0) return std::nullopt;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<std::size_t> {
 		return m_callbacks.dropRowAt(-static_cast<int>(top) * static_cast<int>(height),
 			static_cast<int>(height), point.y);
-	} catch (...) {
+	}, [&]() -> std::optional<std::size_t> {
 		return std::nullopt;
-	}
+	});
 }
 
 std::optional<RECT> CProjectsListPane::DropLineRect(const std::size_t insertionRow) const noexcept
@@ -375,7 +373,7 @@ std::optional<RECT> CProjectsListPane::DropLineRect(const std::size_t insertionR
 	const bool afterLast = insertionRow == static_cast<std::size_t>(count);
 	const auto row = afterLast ? insertionRow - 1U : insertionRow;
 	RECT item{};
-	if (::SendMessageW(m_list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&item)) == LB_ERR) {
+	if (::SendMessageW(m_list, LB_GETITEMRECT, row, cxx::WindowMessage::ToLong(&item)) == LB_ERR) {
 		return std::nullopt;
 	}
 	RECT client{};
@@ -408,7 +406,7 @@ void CProjectsListPane::PaintDropLine() noexcept
 	if (!line) return;
 	const HDC dc = ::GetDC(m_list);
 	if (dc == nullptr) return;
-	::SetDCBrushColor(dc, m_palette.listDropBetweenBackground.ToColorRef());
+	::SetDCBrushColor(dc, m_palette.Color(theme::ColorRole::ListDropBetweenBackground).ToColorRef());
 	::FillRect(dc, &*line, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
 	::ReleaseDC(m_list, dc);
 }
@@ -430,7 +428,7 @@ void CProjectsListPane::AutoScrollTick() noexcept
 	if (m_dragPoint.y < client.top + zone) next = std::max<LRESULT>(0, top - 1);
 	else if (m_dragPoint.y >= client.bottom - zone) next = std::min(lastTop, top + 1);
 	if (next == top) return;
-	(void)::SendMessageW(m_list, LB_SETTOPINDEX, static_cast<WPARAM>(next), 0);
+	(void)::SendMessageW(m_list, LB_SETTOPINDEX, cxx::WindowMessage::ToWord(next), 0);
 	UpdateScrollbar();
 	// The control scrolls its own bits, which would carry the line along.
 	::InvalidateRect(m_list, nullptr, FALSE);
@@ -446,11 +444,11 @@ bool CProjectsListPane::PaintEmptyMessage() noexcept
 	if (dc == nullptr) return true;
 	RECT client{};
 	::GetClientRect(m_list, &client);
-	::SetDCBrushColor(dc, m_palette.sideBar.ToColorRef());
+	::SetDCBrushColor(dc, m_palette.Color(theme::ColorRole::SideBar).ToColorRef());
 	::FillRect(dc, &client, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
 	const HGDIOBJ previousFont = m_font != nullptr ? ::SelectObject(dc, m_font) : nullptr;
 	const int previousMode = ::SetBkMode(dc, TRANSPARENT);
-	const COLORREF previousColor = ::SetTextColor(dc, m_palette.descriptionText.ToColorRef());
+	const COLORREF previousColor = ::SetTextColor(dc, m_palette.Color(theme::ColorRole::DescriptionText).ToColorRef());
 	RECT body = client;
 	body.left += ScaleDip(kEmptyMessageInsetDip, m_dpi);
 	body.right -= ScaleDip(kEmptyMessageInsetDip, m_dpi);
@@ -464,13 +462,16 @@ bool CProjectsListPane::PaintEmptyMessage() noexcept
 	return true;
 }
 
-LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT message,
-	const WPARAM wParam, const LPARAM lParam, const UINT_PTR id, const DWORD_PTR data)
+LRESULT CALLBACK CProjectsListPane::SubclassProc(const cxx::WindowMessage::Handle window, const UINT message,
+	const cxx::WindowMessage::Word wParam, const cxx::WindowMessage::Long lParam, const UINT_PTR id, const DWORD_PTR data)
 {
 	auto* self = reinterpret_cast<CProjectsListPane*>(data);
 	if (message == WM_NCDESTROY) {
 		(void)::RemoveWindowSubclass(window, &CProjectsListPane::SubclassProc, id);
-		if (self != nullptr && self->m_list == window) self->m_list = nullptr;
+		if (self != nullptr && self->m_list == window) {
+			self->m_autoScrollTimer.Stop();
+			self->m_list = nullptr;
+		}
 		return ::DefSubclassProc(window, message, wParam, lParam);
 	}
 	if (self == nullptr) return ::DefSubclassProc(window, message, wParam, lParam);
@@ -483,7 +484,7 @@ LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT m
 		return result;
 	}
 	case WM_TIMER:
-		if (wParam == kDragScrollTimerId) {
+		if (self->m_autoScrollTimer.Matches(wParam)) {
 			self->AutoScrollTick();
 			return 0;
 		}
@@ -492,7 +493,7 @@ LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT m
 		if (!self->m_changingCapture) {
 			self->m_dragCandidateRow.reset();
 			// Another window took the capture: the drag ends where it is.
-			if (self->m_dragging && reinterpret_cast<HWND>(lParam) != window) {
+			if (self->m_dragging && cxx::WindowMessage::Sender(lParam) != window) {
 				self->EndDrag(std::nullopt, true);
 			}
 		}
@@ -508,7 +509,7 @@ LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT m
 		break;
 	case WM_CONTEXTMENU:
 		if (self->m_callbacks.contextMenu) {
-			try { self->m_callbacks.contextMenu(lParam); } catch (...) {}
+			(void)platform::foundation::CallbackBoundary::Try([&] { self->m_callbacks.contextMenu(lParam); });
 			return 0;
 		}
 		break;
@@ -520,7 +521,7 @@ LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT m
 		}
 		if (self->m_callbacks.keyDown) {
 			bool handled = false;
-			try { handled = self->m_callbacks.keyDown(wParam); } catch (...) { handled = false; }
+			if (!platform::foundation::CallbackBoundary::Try([&] { handled = self->m_callbacks.keyDown(wParam); })) { handled = false; }
 			if (handled) return 0;
 		}
 		break;
@@ -531,7 +532,7 @@ LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT m
 		if (self->DragEnabled()) {
 			if (const auto row = self->RowAt(point)) {
 				bool draggable = false;
-				try { draggable = self->m_callbacks.canDrag(*row); } catch (...) { draggable = false; }
+				if (!platform::foundation::CallbackBoundary::Try([&] { draggable = self->m_callbacks.canDrag(*row); })) { draggable = false; }
 				if (draggable) {
 					self->m_dragCandidateRow = row;
 					self->m_dragOrigin = point;
@@ -559,7 +560,7 @@ LRESULT CALLBACK CProjectsListPane::SubclassProc(const HWND window, const UINT m
 		const LRESULT result = ::DefSubclassProc(window, message, wParam, lParam);
 		if (pressed && pressed == self->SingleClickRowAt({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) })
 			&& self->Selection() == pressed && self->m_callbacks.clicked) {
-			try { self->m_callbacks.clicked(*pressed); } catch (...) {}
+			(void)platform::foundation::CallbackBoundary::Try([&] { self->m_callbacks.clicked(*pressed); });
 		}
 		return result;
 	}

@@ -7,6 +7,8 @@
 */
 
 #include "StdAfx.h"
+#include <utility>
+#include <vector>
 #include "CType.h"
 #include "doc/CDocOutline.h"
 #include "doc/CEditDoc.h"
@@ -63,23 +65,22 @@ inline bool IsHeadCppKeyword(const wchar_t* pData)
 // Oct. 31, 2000 JEPRO VC++の生成するテキストファイルも読めるようにする
 // Jan. 24, 2004 genta 関連づけ上好ましくないのでdsw,dsp,dep,makははずす
 //	2003.06.23 Moca ファイル内からの入力補完機能
-void CType_Cpp::InitTypeConfigImp(STypeConfig* pType)
+void CType_Cpp::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"C/C++" );
-	wcscpy( pType->m_szTypeExts, L"c,cpp,cxx,cc,cp,c++,h,hpp,hxx,hh,hp,h++,rc,hm" );
+	defaults.Identify(L"C/C++", L"c,cpp,cxx,cc,cp,c++,h,hpp,hxx,hh,hp,h++,rc,hm");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"//", -1 );							/* 行コメントデリミタ */
-	pType->m_cBlockComments[0].SetBlockCommentRule( L"/*", L"*/" );			/* ブロックコメントデリミタ */
-	pType->m_cBlockComments[1].SetBlockCommentRule( L"#if 0", L"#endif" );	/* ブロックコメントデリミタ2 */	//Jul. 11, 2001 JEPRO
-	pType->m_nKeyWordSetIdx[0] = 0;											/* キーワードセット */
-	pType->m_eDefaultOutline = OUTLINE_C_CPP;									/* アウトライン解析方法 */
-	pType->m_eSmartIndent = SMARTINDENT_CPP;								/* スマートインデント種別 */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;					//半角数値を色分け表示	//Mar. 10, 2001 JEPRO
-	pType->m_ColorInfoArr[COLORIDX_BRACKET_PAIR].m_bDisp = true;			//	Sep. 21, 2002 genta 対括弧の強調をデフォルトONに
-	pType->m_bUseHokanByFile = true;										/*! 入力補完 開いているファイル内から候補を探す */
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
+	defaults.LineComment( 0, L"//", -1 );							/* 行コメントデリミタ */
+	defaults.BlockComment(0, L"/*", L"*/" );			/* ブロックコメントデリミタ */
+	defaults.BlockComment(1, L"#if 0", L"#endif" );	/* ブロックコメントデリミタ2 */	//Jul. 11, 2001 JEPRO
+	defaults.KeywordSet(0, 0);											/* キーワードセット */
+	defaults.OutlineParser(OUTLINE_C_CPP);									/* アウトライン解析方法 */
+	defaults.SmartIndent(SMARTINDENT_CPP);								/* スマートインデント種別 */
+	defaults.ShowColor(COLORIDX_DIGIT, true);					//半角数値を色分け表示	//Mar. 10, 2001 JEPRO
+	defaults.ShowColor(COLORIDX_BRACKET_PAIR, true);			//	Sep. 21, 2002 genta 対括弧の強調をデフォルトONに
+	defaults.DocumentCompletion();										/*! 入力補完 開いているファイル内から候補を探す */
+	defaults.SingleLineStrings(); // 文字列は行内のみ
 }
 
 //	Mar. 15, 2000 genta
@@ -172,32 +173,34 @@ static bool CPP_IsFunctionAfterKeyword( const wchar_t* s )
 /*!
 	Cプリプロセッサの #if/ifdef/ifndef - #else - #endif状態管理クラス
 
-	ネストレベルは32レベル=(sizeof(int) * 8)まで
-	
-	@date 2007.12.15 genta : m_enablebufの初期値が悪さをすることがあるので0に
+	各レベルが親の有効状態と自身の選択状態を保持する。
+	条件の開始、分岐、終了を深さによらず償却定数時間で扱う。
 */
-
 class CCppPreprocessMng {
 public:
-	CCppPreprocessMng(void) = default;
-
 	CLogicInt ScanLine(const wchar_t*, CLogicInt, bool bExtEol);
 
 private:
-	bool m_ismultiline = false; //!< 複数行のディレクティブ
-	int m_maxnestlevel = 32;	//!< ネストレベルの最大値
+	enum class Branch { ParentDisabled, AwaitingMatch, Active, AlreadyMatched };
 
-	int m_stackptr = 0;	//!< ネストレベル
-	/*!
-		ネストレベルに対応するビットパターン
-		
-		m_stackptr = n の時，下から(n-1)bit目に1が入っている
-	*/
-	// 2007.12.15 genta : m_bitpatternを0にしないと，
-	// いきなり#elseが現れたときにパターンがおかしくなる
-	unsigned int m_bitpattern = 0;
-	unsigned int m_enablebuf = 0;	//!< 処理の有無を保存するバッファ
-	unsigned int m_activated = 0;   //!< 処理しない有効化したコードが有ったかどうかを記録するバッファ
+	bool Enabled() const noexcept
+	{
+		return m_branches.empty() || m_branches.back() == Branch::Active;
+	}
+
+	void SelectBranch(bool matches) noexcept
+	{
+		if (m_branches.empty()) return;
+		auto& branch = m_branches.back();
+		if (branch == Branch::Active) {
+			branch = Branch::AlreadyMatched;
+		} else if (branch == Branch::AwaitingMatch && matches) {
+			branch = Branch::Active;
+		}
+	}
+
+	bool m_ismultiline = false; //!< 複数行のディレクティブ
+	std::vector<Branch> m_branches;
 };
 
 /*!
@@ -209,18 +212,14 @@ private:
 	呼び出し側では戻り値から解析を始めるので，
 	lengthを返すことはすべて空白と見なすことになる．
 
-	ネストの最大を超えた場合には記憶域がないために判定は不可能となるが，
-	ネストレベルだけは管理する．
-
 	@param str		[in] 1行の文字列
 	@param length	[in] 文字列長
 
 	@return C解析開始位置．処理不要の場合はlength(行末までスキップ)．
 	
 	@par elifの扱い
-	if (A) elif (B) elif (C) else (D) endifのような場合には(A)-(D)のどれか1つ
-	だけが実行される．しかし，そうなると1ビットでは管理できないしネストを
-	囲むようなケースでelifを使うことはあまり無いと勝手に決めて見なかったことにする．
+	#if と同じく、先頭が 0 の条件は無効とみなす。
+	一度選択した後の #elif と #else は読み飛ばす。
 
 	@author genta
 	@date 2004.08.10 新規作成
@@ -235,7 +234,7 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 	const wchar_t* lastptr = str + length;	//	処理文字列末尾
 	const wchar_t* p;	//	処理中の位置
 	//	skip whitespace
-	for( p = str; C_IsSpace( *p, bExtEol ) && p < lastptr ; ++p )
+	for( p = str; p < lastptr && C_IsSpace( *p, bExtEol ) ; ++p )
 		;
 	if( lastptr <= p )
 		return CLogicInt(length);	//	空行のため処理不要
@@ -246,8 +245,8 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 	}
 
 	if( *p != L'#' ){	//	プリプロセッサ以外の処理はメイン部に任せる
-		if( m_enablebuf ){
-			return CLogicInt(length);	//	1ビットでも1となっていたら無視
+		if( !Enabled() ){
+			return CLogicInt(length);	// 親を含め無効な区間を読み飛ばす
 		}
 		return CLogicInt(p - str);
 	}
@@ -255,7 +254,7 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 	++p; // #をスキップ
 	
 	//	skip whitespace
-	for( ; C_IsSpace( *p, bExtEol ) && p < lastptr ; ++p )
+	for( ; p < lastptr && C_IsSpace( *p, bExtEol ) ; ++p )
 		;
 
 	enum CppDirectiveType {
@@ -267,12 +266,12 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 		Directive_Elif,
 		Directive_Endif,
 	} directive = Directive_None;
-	     if (p + 5 < lastptr && wcsncmp_literal(p, L"ifdef" ) == 0) { directive = Directive_Ifdef;  p += 5; }
-	else if (p + 6 < lastptr && wcsncmp_literal(p, L"ifndef") == 0) { directive = Directive_Ifndef; p += 6; }
-	else if (p + 2 < lastptr && wcsncmp_literal(p, L"if"    ) == 0) { directive = Directive_If;     p += 2; }
-	else if (p + 4 < lastptr && wcsncmp_literal(p, L"else"  ) == 0) { directive = Directive_Else;   p += 4; }
-	else if (p + 4 < lastptr && wcsncmp_literal(p, L"elif"  ) == 0) { directive = Directive_Elif;   p += 4; }
-	else if (p + 5 < lastptr && wcsncmp_literal(p, L"endif" ) == 0) { directive = Directive_Endif;  p += 5; }
+	     if (lastptr - p > 5 && wcsncmp_literal(p, L"ifdef" ) == 0) { directive = Directive_Ifdef;  p += 5; }
+	else if (lastptr - p > 6 && wcsncmp_literal(p, L"ifndef") == 0) { directive = Directive_Ifndef; p += 6; }
+	else if (lastptr - p > 2 && wcsncmp_literal(p, L"if"    ) == 0) { directive = Directive_If;     p += 2; }
+	else if (lastptr - p > 4 && wcsncmp_literal(p, L"else"  ) == 0) { directive = Directive_Else;   p += 4; }
+	else if (lastptr - p > 4 && wcsncmp_literal(p, L"elif"  ) == 0) { directive = Directive_Elif;   p += 4; }
+	else if (lastptr - p > 5 && wcsncmp_literal(p, L"endif" ) == 0) { directive = Directive_Endif;  p += 5; }
 
 
 	//	ここからPreprocessor directive解析
@@ -286,56 +285,22 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 		//	最初の条件によってこの時点ではp < lastptrなので判定省略
 		// 2007/12/13 じゅうじ : #if(0)とスペースを空けない場合の対応
 		if( C_IsSpace( *p, bExtEol ) || *p == L'(' ){
-			//	if 0 チェック
-			//	skip whitespace
-			//	2007.12.15 genta
-			for( ; ( C_IsSpace( *p, bExtEol ) || *p == L'(' ) && p < lastptr ; ++p )
-				;
-			bool bZero = (*p == L'0');
-			//	保存領域の確保とビットパターンの設定
-			if (directive == Directive_If || directive == Directive_Ifdef || directive == Directive_Ifndef) {
-				m_bitpattern = 1 << m_stackptr;
-				++m_stackptr;
-				if (bZero) {
-					m_enablebuf |= m_bitpattern;
-				}
-				else if (m_stackptr == 1 || m_activated & (1 << (m_stackptr - 2))) {
-					m_activated |= m_bitpattern;
-				}
+			while (p < lastptr && (C_IsSpace(*p, bExtEol) || *p == L'(')) {
+				++p;
 			}
-			else if (0 < m_stackptr && m_stackptr < m_maxnestlevel) {
-				if (bZero || (m_activated & m_bitpattern)) {
-					m_enablebuf |= m_bitpattern;
-				}
-				else if (!(m_activated & m_bitpattern)) {
-					m_enablebuf &= ~m_bitpattern;
-					m_activated |= m_bitpattern;
-				}
+			const bool matches = p == lastptr || *p != L'0';
+			if (directive != Directive_Elif) {
+				m_branches.push_back(Enabled() ? Branch::AwaitingMatch : Branch::ParentDisabled);
 			}
+			SelectBranch(matches);
 		}
 		break;
 	case Directive_Else:
-		//	2007.12.14 genta : #ifが無く#elseが出たときのガード追加
-		if( 0 < m_stackptr && m_stackptr < m_maxnestlevel ){
-			if (m_activated & m_bitpattern) {
-				m_enablebuf |= m_bitpattern;
-			}
-			else {
-				if (!(m_activated & m_bitpattern)) {
-					m_enablebuf &= ~m_bitpattern;
-				}
-				if (m_stackptr == 1 || m_activated & (1 << (m_stackptr - 2))) {
-					m_activated |= m_bitpattern;
-				}
-			}
-		}
+		SelectBranch(true);
 		break;
 	case Directive_Endif:
-		if( m_stackptr > 0 ){
-			--m_stackptr;
-			m_enablebuf &= ~m_bitpattern;
-			m_activated &= ~m_bitpattern;
-			m_bitpattern = ( 1 << ( m_stackptr - 1 ));
+		if (!m_branches.empty()) {
+			m_branches.pop_back();
 		}
 		break;
 	case Directive_None:
@@ -349,7 +314,7 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 /*!
 	@brief C/C++関数リスト作成
 
-	@param bVisibleMemberFunc クラス、構造体定義内のメンバ関数の宣言をアウトライン解析結果に登録する場合はtrue
+	@param members クラス、構造体定義内のメンバ関数の宣言を解析結果に含めるか
 
 	@par MODE一覧
 	- 0	通常
@@ -374,7 +339,7 @@ CLogicInt CCppPreprocessMng::ScanLine( const wchar_t* str, CLogicInt _length, bo
 	ここに関数のリストを登録する。
 */
 void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOutlineType,
-	const WCHAR* pszFileName, bool bVisibleMemberFunc
+	MemberDeclarations members
 )
 {
 #ifdef _DEBUG
@@ -385,7 +350,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 	CLogicInt	i;
 	if( nOutlineType == OUTLINE_C_CPP ){
 		// 2015.11.14 C/C++のファイル名による判定
-		nOutlineType = GetCLangOutlineType( pszFileName );
+		nOutlineType = GetCLangOutlineType(GetFilePath());
 	}
 
 	// 2002/10/27 frozen　ここから
@@ -394,7 +359,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 	int			nNestLevel_func   = 0;	//	nNestLevel_func 関数の定義、および関数内の	{}のレベル
 //	int			nNestLevel2;			//	nNestLevel2	()に対する位置 // 2002/10/27 frozen nNastLevel_fparamとnMode2のM2_FUNC_NAME_ENDで代用
 	int			nNestLevel_fparam = 0;	// ()のレベル
-	int			nNestPoint_class = 0;	// 外側から何番目の{がクラスの定義を囲む{か？ (一番外側なら1、0なら無し。bVisibleMemberFuncがfalseの時のみ有効。trueでは常に0)
+	int			nNestPoint_class = 0;	// 外側から何番目の{がクラスの定義を囲む{か？ (一番外側なら1、0なら無し。メンバ関数を省略する場合のみ使用)
 	// 2002/10/27 frozen　ここまで
 
 	bool bInInitList = false;	// 2010.07.08 ryoji 関数名調査の際、現在位置が初期化リスト（':'以後）に到達したかどうかを示す
@@ -612,7 +577,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 								}
 								else if( nMode2 == M2_TEMPLATE_SAVE)
 								{
-									wcsncat( szTemplateName, szWord, nItemNameLenMax - wcslen(szTemplateName) - 1 );
+									wcsncat_s(szTemplateName, std::size(szTemplateName), szWord, _TRUNCATE);
 									nMode2 = M2_NAMESPACE_END;
 								}
 							}
@@ -642,7 +607,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 									nLen++;
 								}
 							}
-							wcsncat( szTemplateName, szWord, nItemNameLenMax - nLen - 1 );
+							wcsncat_s(szTemplateName, std::size(szTemplateName), szWord, _TRUNCATE);
 						}
 					}
 					else if( nNestLevel_func == 0 && (nMode2 == M2_NORMAL || nMode2 == M2_FUNC_NAME_END) )	// 2010.07.08 ryoji 関数型マクロ呼出しを関数と誤認することがある問題対策として nMode2 == M2_FUNC_NAME_END 条件を追加し、補正がかかるようにした。
@@ -687,7 +652,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 					nWordIdx = 0;
 					szWord[0] = L'\0';
 					nMode = 0;
-					i--;
+					--i;
 					continue;
 				}
 			}else
@@ -708,7 +673,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 					nWordIdx = 0;
 					szWord[0] = L'\0';
 					nMode = 0;
-					i--;
+					--i;
 					continue;
 				}else{
 					++nWordIdx;
@@ -735,7 +700,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 							// operator< <T>() / operator<<<T>() / operator+<T>()
 							nMode2Old = nMode2;
 							nMode2 = M2_TEMPLATE_WORD;
-							wcsncpy( szTemplateName, szWord, nItemNameLenMax );
+							auto_strcpy_s(szTemplateName, szWord);
 							szTemplateName[ nItemNameLenMax - 1 ] = L'\0';
 						}
 					}
@@ -813,7 +778,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 									CLogicInt tagLen = t_min(k - i - 1, CLogicInt(int(std::size(szRawStringTag)) - 1));
 									nRawStringTagLen = tagLen + 1;
 									szRawStringTag[0] = L')';
-									wcsncpy( szRawStringTag + 1, &pLine[i+1], tagLen );
+									wmemcpy( szRawStringTag + 1, &pLine[i+1], tagLen );
 									szRawStringTag[nRawStringTagLen] = L'\0';
 									nRawStringTagCompLen = (int)wcslen(szRawStringTag);
 									break;
@@ -846,7 +811,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 					// +nLenDefPosは追加する文字列の最大長(追加する文字列は"::定義位置"が最長)
 					// +1は終端NUL文字
 					{
-						wcscpy( &szNamespace[nNamespaceLen[nNestLevel_global]] , szItemName);
+						auto_strcpy_s(std::span(szNamespace).subspan(nNamespaceLen[nNestLevel_global]), szItemName);
 						szItemName[0] = L'\0';
 						//	Jan. 30, 2005 genta M2_KR_FUNC 追加
 						//	関数の後ろにconst, throw または初期化子があると
@@ -860,12 +825,12 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 							++ nNestLevel_global;
 							nNamespaceLen[nNestLevel_global] = nNamespaceLen[nNestLevel_global-1] + nItemNameLen;
 							if( nItemFuncId == FL_OBJ_NAMESPACE )
-								wcscpy(&szNamespace[nNamespaceLen[nNestLevel_global]], pszDefinitionPosition);
+								auto_strcpy_s(std::span(szNamespace).subspan(nNamespaceLen[nNestLevel_global]), pszDefinitionPosition);
 							else
 							{
 								szNamespace[nNamespaceLen[nNestLevel_global]] = L'\0';
 								szNamespace[nNamespaceLen[nNestLevel_global]+1] = L':';
-								if(bVisibleMemberFunc == false && nNestPoint_class == 0)
+								if (members == MemberDeclarations::Skip && nNestPoint_class == 0)
 									nNestPoint_class = nNestLevel_global;
 							}
 						}
@@ -1104,7 +1069,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 					// ３番目の(&&の後の)条件
 					// バッファが足りない場合は項目の追加を行わない。
 					{
-						wcscpy( &szNamespace[nNamespaceLen[ nNestLevel_global]] , szItemName);
+						auto_strcpy_s(std::span(szNamespace).subspan(nNamespaceLen[nNestLevel_global]), szItemName);
 
 						nItemFuncId = FL_OBJ_DECLARE;
 						/*
@@ -1203,7 +1168,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 							}
 							else if( nMode2 == M2_TEMPLATE_SAVE)
 							{
-								wcsncat( szTemplateName, szWord, nItemNameLenMax - wcslen(szTemplateName) - 1 );
+								wcsncat_s(szTemplateName, std::size(szTemplateName), szWord, _TRUNCATE);
 								nMode2 = M2_NAMESPACE_END;
 							}
 							else if( nMode2 == M2_FUNC_NAME_END || nMode2 == M2_KR_FUNC )
@@ -1237,7 +1202,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 									// int func <int>();
 									nMode2Old = nMode2;
 									nMode2 = M2_TEMPLATE_WORD;
-									wcsncpy( szTemplateName, szWordPrev, nItemNameLenMax );
+									auto_strcpy_s(szTemplateName, szWordPrev);
 									szTemplateName[ nItemNameLenMax - 1 ] = L'\0';
 								}
 							}else{
@@ -1284,7 +1249,7 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 								nMode2 = M2_TEMPLATE_SAVE;
 						}
 						nMode = 2;
-						i--;
+						--i;
 					}
 				}
 			}
@@ -1292,46 +1257,44 @@ void CDocOutline::MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr ,EOutlineType& nOu
 	}
 }
 
-struct SCommentBlock{
-	int nFirst;
-	int nLast;
-};
-static bool IsCommentBlock( std::vector<SCommentBlock>& arr, int pos )
-{
-	int size = (int)arr.size();
-	for(int i = 0; i < size; i++){
-		if( arr[i].nFirst <= pos && pos <= arr[i].nLast ){
-			return true;
-		}
+namespace {
+
+// Comments and string literals are discovered from left to right. The brace
+// search then walks the line in reverse. Consume each ignored range at most
+// once instead of rescanning every range for every brace on a long line.
+class IndentIgnoredRanges final {
+public:
+	void Append(int first, int last) { m_ranges.emplace_back(first, last); }
+
+	[[nodiscard]] bool ContainsWhileScanningLeft(int position) noexcept
+	{
+		while (!m_ranges.empty() && m_ranges.back().first > position) m_ranges.pop_back();
+		return !m_ranges.empty() && position <= m_ranges.back().second;
 	}
-	return false;
-}
+
+private:
+	std::vector<std::pair<int, int>> m_ranges;
+};
+
+} // namespace
 
 /* C/C++スマートインデント処理 */
 void CEditView::SmartIndent_CPP( wchar_t wcChar )
 {
 	const wchar_t*	pLine;
 	CLogicInt		nLineLen;
-	int			k;
 	const wchar_t*	pLine2;
 	CLogicInt	nLineLen2;
-	int			nLevel;
 	CLogicInt j;
 
 	/* 調整によって置換される箇所 */
 	CLogicRange sRangeA;
 	sRangeA.Clear(-1);
 
-	wchar_t*	pszData = nullptr;
+	std::unique_ptr<wchar_t[]> pszData;
 	CLogicInt	nDataLen;
 
-	int			nWork = 0;
-	int			nCharChars;
-	int			nSrcLen;
-	wchar_t		pszSrc[1024];
-	BOOL		bChange;
 
-	int			nCaretPosX_PHY;
 
 	CLogicPoint	ptCP;
 
@@ -1348,9 +1311,10 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 	case L'(':
 	{
 		wchar_t wcCharOrg = wcChar;
-		nCaretPosX_PHY = GetCaret().GetCaretLogicPos().x;
+		int nCaretPosX_PHY = GetCaret().GetCaretLogicPos().x;
+		int nWork = 0;
 
-		pLine = m_pcEditDoc->m_cDocLineMgr.GetLine(GetCaret().GetCaretLogicPos().GetY2())->GetDocLineStrWithEOL(&nLineLen);
+		pLine = CDocLine::GetDocLineStrWithEOL_Safe(m_pcEditDoc->m_cDocLineMgr.GetLine(GetCaret().GetCaretLogicPos().GetY2()), &nLineLen);
 		if( nullptr == pLine ){
 			if( WCODE::CR != wcChar ){
 				return;
@@ -1377,7 +1341,7 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 				}
 				if( i < nLineLen ){
 					// 2005-09-02 D.S.Koba GetSizeOfChar
-					nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
+					const int nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
 					if( 1 == nCharChars && ( pLine[i] == L')' || pLine[i] == L'}' ) ){
 						wcChar = pLine[i];
 					}
@@ -1414,11 +1378,12 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 		}
 
 		/* 対応する括弧をさがす */
-		nLevel = 0;	/* {}の入れ子レベル */
+		int nLevel = 0;	/* {}の入れ子レベル */
 
 		nDataLen = CLogicInt(0);
 		for( j = GetCaret().GetCaretLogicPos().GetY2(); j >= CLogicInt(0); --j ){
-			pLine2 = m_pcEditDoc->m_cDocLineMgr.GetLine(j)->GetDocLineStrWithEOL(&nLineLen2);
+			int k, nCharChars;
+			pLine2 = CDocLine::GetDocLineStrWithEOL_Safe(m_pcEditDoc->m_cDocLineMgr.GetLine(j), &nLineLen2);
 			if( j == GetCaret().GetCaretLogicPos().y ){
 				// 2005.10.11 ryoji EOF のみの行もスマートインデントの対象にする
 				if( nullptr == pLine2 ){
@@ -1436,8 +1401,8 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 			}
 
 			// コメント・文字列検索
-			bool bCommentStringCheck = m_pTypeData->m_bIndentCppStringIgnore || m_pTypeData->m_bIndentCppCommentIgnore;
-			std::vector<SCommentBlock> arrCommentBlock;
+			bool bCommentStringCheck = m_pTypeData->Indentation().IgnoreCppStrings() || m_pTypeData->Indentation().IgnoreCppComments();
+			IndentIgnoredRanges ignored;
 			if( bCommentStringCheck ){
 				int nMode = 0;
 				int nBegin = -1;
@@ -1451,19 +1416,19 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 					EColorIndexType eColorIndex = layout->GetColorTypePrev();
 					switch( eColorIndex ){
 					case COLORIDX_SSTRING:
-						if( m_pTypeData->m_bIndentCppStringIgnore ){
+						if( m_pTypeData->Indentation().IgnoreCppStrings() ){
 							nMode = 2;
 							nBegin = 0;
 						}
 						break;
 					case COLORIDX_WSTRING:
-						if( m_pTypeData->m_bIndentCppStringIgnore ){
+						if( m_pTypeData->Indentation().IgnoreCppStrings() ){
 							nMode = 1;
 							nBegin = 0;
 						}
 						break;
 					case COLORIDX_BLOCK1:
-						if( m_pTypeData->m_bIndentCppCommentIgnore ){
+						if( m_pTypeData->Indentation().IgnoreCppComments() ){
 							nMode = 3;
 							nBegin = 0;
 						}
@@ -1475,19 +1440,18 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 				for( int n = 0; n < nLineLen2; n++ ){
 					switch( nMode ){
 					case 0:
-						if( m_pTypeData->m_bIndentCppStringIgnore && L'"' == pLine2[n] ){
+						if( m_pTypeData->Indentation().IgnoreCppStrings() && L'"' == pLine2[n] ){
 							nMode = 1;
 							nBegin = n;
-						}else if( m_pTypeData->m_bIndentCppStringIgnore &&  L'\'' == pLine2[n] ){
+						}else if( m_pTypeData->Indentation().IgnoreCppStrings() &&  L'\'' == pLine2[n] ){
 							nMode = 2;
 							nBegin = n;
-						}else if( m_pTypeData->m_bIndentCppCommentIgnore &&  n + 1 < nLineLen2 && '/' == pLine2[n] && '*' == pLine2[n+1] ){
+						}else if( m_pTypeData->Indentation().IgnoreCppComments() &&  n + 1 < nLineLen2 && '/' == pLine2[n] && '*' == pLine2[n+1] ){
 							nMode = 3;
 							nBegin = n;
 							n++;
-						}else if( m_pTypeData->m_bIndentCppCommentIgnore && n + 1 < nLineLen2 && '/' == pLine2[n] && '/' == pLine2[n+1] ){
-							SCommentBlock block = { n, nLineLen2 - 1 };
-							arrCommentBlock.push_back(block);
+						}else if( m_pTypeData->Indentation().IgnoreCppComments() && n + 1 < nLineLen2 && '/' == pLine2[n] && '/' == pLine2[n+1] ){
+							ignored.Append(n, nLineLen2 - 1);
 							n = nLineLen2 - 1;
 						}
 						break;
@@ -1495,8 +1459,7 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 						if( L'\\' == pLine2[n] ){
 							n++;
 						}else if( L'"' == pLine2[n] ){
-							SCommentBlock block = { nBegin, n };
-							arrCommentBlock.push_back(block);
+							ignored.Append(nBegin, n);
 							nBegin = -1;
 							nMode = 0;
 						}
@@ -1505,16 +1468,14 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 						if( L'\\' == pLine2[n] ){
 							n++;
 						}else if( L'\'' == pLine2[n] ){
-							SCommentBlock block = { nBegin, n };
-							arrCommentBlock.push_back(block);
+							ignored.Append(nBegin, n);
 							nBegin = -1;
 							nMode = 0;
 						}
 						break;
 					case 3:
 						if( n + 1 < nLineLen2 && '*' == pLine2[n] && '/' == pLine2[n+1] ){
-							SCommentBlock block = { nBegin, n + 1 };
-							arrCommentBlock.push_back(block);
+							ignored.Append(nBegin, n + 1);
 							nBegin = -1;
 							nMode = 0;
 							n++;
@@ -1526,13 +1487,12 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 				}
 				if( 0 < nBegin ){
 					// 終わりのない文字列orコメント
-					SCommentBlock block = { nBegin, nLineLen2 };
-					arrCommentBlock.push_back(block);
+					ignored.Append(nBegin, nLineLen2);
 				}
 				if( j == GetCaret().GetCaretLogicPos().GetY2() ){
 					if( wcCharOrg != WCODE::CR ){
 						int pos = GetCaret().GetCaretLogicPos().GetX();
-						if( IsCommentBlock(arrCommentBlock, pos) ){
+						if( ignored.ContainsWhileScanningLeft(pos) ){
 							// もし最後に入力した文字がコメント内だったら何もしない
 							return;
 						}
@@ -1547,7 +1507,7 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 					 && nLineLen2 - 1 > k && L'\'' == pLine2[k + 1]
 					){
 //						MYTRACE( L"▼[%ls]\n", pLine2 );
-					}else if( bCommentStringCheck && IsCommentBlock(arrCommentBlock, k) ){
+					}else if( bCommentStringCheck && ignored.ContainsWhileScanningLeft(k) ){
 					}else{
 						//同じ行の場合
 						if( j == GetCaret().GetCaretLogicPos().y ){
@@ -1570,7 +1530,7 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 					 && nLineLen2 - 1 > k && L'\'' == pLine2[k + 1]
 					){
 //						MYTRACE( L"▼[%ls]\n", pLine2 );
-					}else if( bCommentStringCheck && IsCommentBlock(arrCommentBlock, k) ){
+					}else if( bCommentStringCheck && ignored.ContainsWhileScanningLeft(k) ){
 					}else{
 						//同じ行の場合
 						if( j == GetCaret().GetCaretLogicPos().y ){
@@ -1609,19 +1569,19 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 				nDataLen = CLogicInt(m);
 			}
 
-			nCharChars = (m_pcEditDoc->m_cDocType.GetDocumentAttribute().m_bInsSpace)? (Int)m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(): Int(1);
-			pszData = new wchar_t[nDataLen + nCharChars + 1];
-			wmemcpy( pszData, pLine2, nDataLen );
+			nCharChars = (m_pcEditDoc->m_cDocType.GetDocumentAttribute().Indentation().InsertsSpaces())? (Int)m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(): Int(1);
+			pszData = std::make_unique_for_overwrite<wchar_t[]>(nDataLen + nCharChars + 1);
+			wmemcpy( pszData.get(), pLine2, nDataLen );
 			if( WCODE::CR  == wcChar || L'{' == wcChar || L'(' == wcChar ){
 				// 2005.10.11 ryoji TABキーがSPACE挿入の設定なら追加インデントもSPACEにする
 				//	既存文字列の右端の表示位置を求めた上で挿入するスペースの数を決定する
-				if( m_pcEditDoc->m_cDocType.GetDocumentAttribute().m_bInsSpace ){	// SPACE挿入設定
+				if( m_pcEditDoc->m_cDocType.GetDocumentAttribute().Indentation().InsertsSpaces() ){	// SPACE挿入設定
 					int i;
 					CKetaXInt m = CKetaXInt(0);
 					i = 0;
 					while( i < nDataLen ){
-						nCharChars = CNativeW::GetSizeOfChar( pszData, nDataLen, i );
-						CKetaXInt nCharKetas = CNativeW::GetKetaOfChar( pszData, nDataLen, i );
+						nCharChars = CNativeW::GetSizeOfChar( pszData.get(), nDataLen, i );
+						CKetaXInt nCharKetas = CNativeW::GetKetaOfChar( pszData.get(), nDataLen, i );
 						if( nCharChars == 1 && WCODE::TAB == pszData[i] )
 							m += m_pcEditDoc->m_cLayoutMgr.GetActualTabSpaceKetas(m);
 						else
@@ -1649,7 +1609,7 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 				return;
 			}else{
 				nDataLen = CLogicInt(0);
-				pszData = new wchar_t[nDataLen + 1];
+				pszData = std::make_unique_for_overwrite<wchar_t[]>(nDataLen + 1);
 				pszData[nDataLen] = L'\0';
 			}
 		}
@@ -1658,10 +1618,9 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 		ptCP.x = nCaretPosX_PHY - sRangeA.GetTo().x + nDataLen;
 		ptCP.y = GetCaret().GetCaretLogicPos().y;
 
-		nSrcLen = sRangeA.GetTo().x - sRangeA.GetFrom().x;
+		wchar_t pszSrc[1024];
+		const int nSrcLen = sRangeA.GetTo().x - sRangeA.GetFrom().x;
 		if( nSrcLen >= int(std::size(pszSrc)) - 1 ){
-			//	Sep. 18, 2002 genta メモリリーク対策
-			delete [] pszData;
 			return;
 		}
 		if( nullptr == pLine ){
@@ -1675,17 +1634,14 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 		CLayoutRange sRangeLayout;
 		m_pcEditDoc->m_cLayoutMgr.LogicToLayout( sRangeA, &sRangeLayout );
 
-		if( ( 0 == nDataLen && sRangeLayout.IsOne() )
-		 || ( nDataLen == nSrcLen && 0 == wmemcmp( pszSrc, pszData, nDataLen ) )
-		 ){
-			bChange = FALSE;
-		}else{
-			bChange = TRUE;
-			if( m_pTypeData->m_bIndentCppUndoSep ){
+		const bool bChange = !( ( 0 == nDataLen && sRangeLayout.IsOne() )
+			|| ( nDataLen == nSrcLen && 0 == wmemcmp( pszSrc, pszData.get(), nDataLen ) ) );
+		if( bChange ){
+			if( m_pTypeData->Indentation().SeparateCppUndo() ){
 				//キー入力とインデントを別のアンドゥバッファにする
 				SetUndoBuffer();
 				if( m_cCommander.GetOpeBlk() == nullptr ){
-					m_cCommander.SetOpeBlk(new COpeBlk);
+					m_cCommander.EnsureOpeBlk();
 				}
 				m_cCommander.GetOpeBlk()->AddRef();
 			}
@@ -1693,7 +1649,7 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 			/* データ置換 削除&挿入にも使える */
 			ReplaceData_CEditView(
 				sRangeLayout,
-				pszData,	/* 挿入するデータ */
+				pszData.get(),	/* 挿入するデータ */
 				nDataLen,	/* 挿入するデータの長さ */
 				true,
 				m_bDoing_UndoRedo?nullptr:m_cCommander.GetOpeBlk()
@@ -1706,12 +1662,12 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 
 		/* 選択エリアの先頭へカーソルを移動 */
 		GetCaret().MoveCursor( ptCP_Layout, true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX();
+		GetCaret().RememberCurrentColumn();
 
 		if( bChange && !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			/* 操作の追加 */
 			m_cCommander.GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -1720,10 +1676,6 @@ void CEditView::SmartIndent_CPP( wchar_t wcChar )
 	}
 	default:
 		break;
-	}
-	if( nullptr != pszData ){
-		delete [] pszData;
-		pszData = nullptr;
 	}
 }
 

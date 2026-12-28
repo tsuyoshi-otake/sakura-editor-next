@@ -12,6 +12,7 @@
 #include <array>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 
 #include "charset/charcode.h"
 #include "charset/codechecker.h"
@@ -55,50 +56,6 @@ int __cdecl my_strnicmp( const char *s1, const char *s2, size_t n )
 	return my_internal_icmp( s1, s2, (unsigned int)n, 1, true );
 }
 
-/*
-	WCHAR と WCHAR または ACHAR の変換関数
-*/
-
-ACHAR* tcstostr( ACHAR* dest, const WCHAR* src, size_t count){
-	WCHAR* pr = const_cast<WCHAR*>(src);
-	ACHAR* pw = dest;
-	for( ; pr < src+count; ++pr ){
-		*pw = static_cast<ACHAR>(*pr);
-		++pw;
-	}
-	return pw;
-}
-WCHAR* tcstostr( WCHAR* dest, const WCHAR* src, size_t count){
-	WCHAR* pr = const_cast<WCHAR*>(src);
-	WCHAR* pw = dest;
-	for( ; pr < src+count; ++pr ){
-		*pw = static_cast<WCHAR>(*pr);
-		++pw;
-	}
-	return pw;
-}
-
-WCHAR* strtotcs( WCHAR* dest, const ACHAR* src, size_t count )
-{
-	ACHAR* pr = const_cast<ACHAR*>(src);
-	WCHAR* pw = dest;
-	for( ; pr < src+count; ++pr ){
-		*pw = static_cast<WCHAR>(*pr);
-		++pw;
-	}
-	return pw;
-}
-WCHAR* strtotcs( WCHAR* dest, const WCHAR* src, size_t count )
-{
-	WCHAR* pr = const_cast<WCHAR*>(src);
-	WCHAR* pw = dest;
-	for( ; pr < src+count; ++pr ){
-		*pw = static_cast<WCHAR>(*pr);
-		++pw;
-	}
-	return pw;
-}
-
 const wchar_t* wcsistr( const wchar_t* s1, const wchar_t* s2 )
 {
 	size_t len2=wcslen(s2);
@@ -135,7 +92,7 @@ const char* strichr_j( const char* s1, char c2 )
 	int C2 = my_toupper( c2 );
 	for( const char* p1 = s1; *p1; p1++ ){
 		if( my_toupper( *p1 ) == C2 ) return p1;
-		if( my_iskanji1( *(const unsigned char*)p1 ) && *(p1+1) != 0 ) p1++;
+		if( my_iskanji1( static_cast<unsigned char>(*p1) ) && *(p1+1) != 0 ) p1++;
 	}
 	return nullptr;
 }
@@ -150,7 +107,7 @@ const char* strchr_j(const char* str, char c)
 
 	for( const char* p1 = str; *p1; p1++ ){
 		if( *p1 == c ) return p1;
-		if( my_iskanji1( *(const unsigned char*)p1 ) && *(p1+1) != 0 ) p1++;
+		if( my_iskanji1( static_cast<unsigned char>(*p1) ) && *(p1+1) != 0 ) p1++;
 	}
 	return nullptr;
 }
@@ -166,7 +123,7 @@ const char* strstr_j(const char* s1, const char* s2)
 	size_t n = strlen( s2 );
 	for( const char* p1 = s1; *p1; p1++ ){
 		if( strncmp( p1, s2, n ) == 0 ) return p1;
-		if( my_iskanji1( *(const unsigned char*)p1 ) && *(p1+1) != 0 ) p1++;
+		if( my_iskanji1( static_cast<unsigned char>(*p1) ) && *(p1+1) != 0 ) p1++;
 	}
 	return nullptr;
 }
@@ -186,48 +143,42 @@ const char* stristr_j( const char* s1, const char* s2 )
 	size_t n = strlen( s2 );
 	for( const char* p1 = s1; *p1; p1++ ){
 		if( my_strnicmp( p1, s2, n ) == 0 ) return p1;
-		if( my_iskanji1( *(const unsigned char*)p1 ) && *(p1+1) != 0 ) p1++;
+		if( my_iskanji1( static_cast<unsigned char>(*p1) ) && *(p1+1) != 0 ) p1++;
 	}
 	return nullptr;
 }
 
-/*!
-	@brief 文字列の終端位置を調整する
-	@param[in, out] strOut	終端位置修正対象のインスタンス
-	@param[in]  cchOut		終端位置
-	@returns 終端位置を調整されたインスタンス。
- */
-std::wstring& eos(std::wstring& strOut, size_t cchOut)
+namespace {
+
+// Measuring consumes a va_list on some ABIs. Render from an independent
+// copy, and write only to live string elements, including space for the NUL.
+template<class Char>
+int FormatString(std::basic_string<Char>& out, const Char* format, va_list& args)
 {
-	if (strOut.empty() && cchOut < 8) {
-		std::wstring buf(strOut.data());
-		strOut.assign(buf.data(), cchOut);
-	}
-	else {
-		strOut.assign(strOut.data(), cchOut);
+	va_list measure;
+	va_copy(measure, args);
+	int length;
+	if constexpr (std::is_same_v<Char, wchar_t>) length = ::_vscwprintf(format, measure);
+	else length = ::_vscprintf(format, measure);
+	va_end(measure);
+	if (length <= 0) {
+		out.clear();
+		return length;
 	}
 
-	return strOut;
+	out.resize(static_cast<size_t>(length) + 1);
+	va_list render;
+	va_copy(render, args);
+	int written;
+	if constexpr (std::is_same_v<Char, wchar_t>) written = ::vswprintf_s(out.data(), out.size(), format, render);
+	else written = ::vsprintf_s(out.data(), out.size(), format, render);
+	va_end(render);
+	if (written < 0) out.clear();
+	else out.resize(static_cast<size_t>(written));
+	return written;
 }
 
-/*!
-	@brief 文字列の終端位置を調整する
-	@param[in, out] strOut	終端位置修正対象のインスタンス
-	@param[in]  cchOut		終端位置
-	@returns 終端位置を調整されたインスタンス。
- */
-std::string& eos(std::string& strOut, size_t cchOut)
-{
-	if (strOut.empty() && cchOut < 16) {
-		std::string buf(strOut.data());
-		strOut.assign(buf.data(), cchOut);
-	}
-	else {
-		strOut.assign(strOut.data(), cchOut);
-	}
-
-	return strOut;
-}
+} // namespace
 
 /*!
 	@brief C-Styleのフォーマット文字列を使ってデータを文字列化する。
@@ -241,27 +192,7 @@ std::string& eos(std::string& strOut, size_t cchOut)
  */
 int vstrprintf(std::wstring& strOut, const WCHAR* pszFormat, va_list& argList)
 {
-	// _vscwprintf() はフォーマットに必要な文字数を返す。
-	const int cchOut = ::_vscwprintf(pszFormat, argList);
-	if (cchOut <= 0) {
-		strOut.clear();
-		return cchOut;
-	}
-
-	// 必要なバッファを確保する
-	if (const size_t required = cchOut + 1;
-		strOut.capacity() <= required)
-	{
-		strOut.resize(required, L'0');
-	}
-
-	// フォーマットする
-	::vswprintf_s(strOut.data(), strOut.capacity(), pszFormat, argList);
-
-	// NUL終端する
-	eos(strOut, cchOut);
-
-	return cchOut;
+	return FormatString(strOut, pszFormat, argList);
 }
 
 /*!
@@ -276,27 +207,7 @@ int vstrprintf(std::wstring& strOut, const WCHAR* pszFormat, va_list& argList)
  */
 int vstrprintf(std::string& strOut, const CHAR* pszFormat, va_list& argList)
 {
-	// _vscwprintf() はフォーマットに必要な文字数を返す。
-	const int cchOut = ::_vscprintf(pszFormat, argList);
-	if (cchOut <= 0) {
-		strOut.clear();
-		return cchOut;
-	}
-
-	// 必要なバッファを確保する
-	if (const size_t required = cchOut + 1;
-		strOut.capacity() <= required)
-	{
-		strOut.resize(required, L'0');
-	}
-
-	// フォーマットする
-	::vsprintf_s(strOut.data(), strOut.capacity(), pszFormat, argList);
-
-	// NUL終端する
-	eos(strOut, cchOut);
-
-	return cchOut;
+	return FormatString(strOut, pszFormat, argList);
 }
 
 /*!
@@ -355,7 +266,7 @@ std::wstring vstrprintf(const WCHAR* pszFormat, va_list& argList)
 	// 出力バッファを確保する
 	std::wstring strOut;
 
-	const auto nRet = vstrprintf(strOut, pszFormat, argList);
+	[[maybe_unused]] const auto nRet = vstrprintf(strOut, pszFormat, argList);
 	assert(nRet >= 0);
 
 	return strOut;
@@ -373,7 +284,7 @@ std::string vstrprintf(const CHAR* pszFormat, va_list& argList)
 	// 出力バッファを確保する
 	std::string strOut;
 
-	const int nRet = vstrprintf(strOut, pszFormat, argList);
+	[[maybe_unused]] const int nRet = vstrprintf(strOut, pszFormat, argList);
 	assert(nRet >= 0);
 
 	return strOut;
@@ -527,7 +438,6 @@ template WCHAR* my_strtok(WCHAR*,int,int*,const WCHAR*);
 
 #ifdef MY_ICMP_MBS
 int my_mbtoupper2( int c );
-int my_mbtolower2( int c );
 int my_mbisalpha2( int c );
 #endif  /* MY_ICMP_MBS */
 
@@ -544,19 +454,6 @@ int my_mbisalpha2( int c );
 int my_mbtoupper2( int c )
 {
 	if( c >= 0x81 && c <= 0x9a ) return c - (0x81 - 0x60);
-	return c;
-}
-#endif  /* MY_ICMP_MBS */
-
-#ifdef MY_ICMP_MBS
-/*!	全角アルファベットの２文字目を小文字に変換する。
-	@param c [in] 変換する文字コード
-
-	@return 変換された文字コード
-*/
-int my_mbtolower2( int c )
-{
-	if( c >= 0x60 && c <= 0x79 ) return c + (0x81 - 0x60);
 	return c;
 }
 #endif  /* MY_ICMP_MBS */
@@ -588,7 +485,6 @@ int my_mbisalpha2( int c )
 int __cdecl my_internal_icmp( const char *s1, const char *s2, unsigned int n, unsigned int dcount, bool flag )
 {
 	unsigned int	i;
-	unsigned char	*p1, *p2;
 //	2002.11.29 Moca 元の値を保持する必要がなくなったため *_lo, *_upを削除
 //	int	c1, c1_lo, c1_up;
 //	int	c2, c2_lo, c2_up;
@@ -598,8 +494,8 @@ int __cdecl my_internal_icmp( const char *s1, const char *s2, unsigned int n, un
 	bool	mba1, mba2;
 #endif  /* MY_ICMP_MBS */
 
-	p1 = (unsigned char*)s1;
-	p2 = (unsigned char*)s2;
+	const auto* p1 = reinterpret_cast<const unsigned char*>(s1);
+	const auto* p2 = reinterpret_cast<const unsigned char*>(s2);
 	prev1 = prev2 = false;
 #ifdef MY_ICMP_MBS
 	mba1 = mba2 = false;
@@ -668,7 +564,7 @@ int __cdecl my_internal_icmp( const char *s1, const char *s2, unsigned int n, un
 
 		/* 比較する */
 //		if( (c1_lo - c2_lo) && (c1_up - c2_up) ) return c1 - c2;	/* 戻り値は元の文字の差 */
-		if( c1 - c2 ) return c1 - c2;	/* 戻り値は大文字に変換した文字の差 */
+		if( c1 != c2 ) return c1 - c2;	/* 戻り値は大文字に変換した文字の差 */
 
 		/* 2002.11.29 Moca 戻り値を変更したことにより，小文字→大文字変換の後に移動
 		   片方だけ NULL文字 の場合は上の比較した時点で return するためその処理は不要 */
@@ -684,7 +580,7 @@ int __cdecl my_internal_icmp( const char *s1, const char *s2, unsigned int n, un
 	return 0;
 }
 
-// skr_towupper() / skr_tolower()
+// skr_towlower()
 //
 // 2010.09.28 ryoji
 // BugReport/64: towupper(c) によって U+00e0-U+00fc と U+0020 が同一視される問題の対策
@@ -694,27 +590,6 @@ int __cdecl my_internal_icmp( const char *s1, const char *s2, unsigned int n, un
 //   ・Unicode の最初の 256 個の符号位置は Windows-1252 の親戚の ISO-8859-1 由来。
 //   ・相違は 0x80-0x9F の区間で、Windows-1252 では図形文字、ISO-8859-1(Unicode) では制御文字。
 // ※ ランタイムの towupper(c)/tolower(c) が将来期待する動作になったとしてもこの方法を使い続けて問題無いはず
-int skr_towupper( int c )
-{
-#ifdef _MSC_VER
-	static wchar_t szMap[256];	// c < 256 用の変換テーブル
-	static bool bInit = false;
-	if( !bInit ){
-		int i;
-		_locale_t locale = _create_locale( LC_CTYPE, "English" );
-		for( i = 0; i < 0x80; i++ ) szMap[i] = (wchar_t)my_towupper( i );	// 自前で変換
-		for( ; i < 0xA0; i++ ) szMap[i] = (wchar_t)i;						// 無変換（制御コード部）
-		for( ; i < 255; i++ ) szMap[i] = _towupper_l( (wchar_t)i, locale );	// "English"localeで変換
-		szMap[255] = 0x0178;	// Windows-1252 だと 0x9f(制御文字域) にマップしてしまうので
-		_free_locale( locale );
-		bInit = true;
-	}
-
-	if( c < 256 ) return szMap[c];
-#endif
-	return towupper( (wchar_t)c );
-}
-
 int skr_towlower( int c )
 {
 #ifdef _MSC_VER

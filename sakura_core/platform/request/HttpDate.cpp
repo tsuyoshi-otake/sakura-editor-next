@@ -28,12 +28,10 @@ bool EqualsAsciiInsensitive(const std::wstring_view left, const std::wstring_vie
 int MonthNumber(std::wstring_view month) noexcept
 {
 	constexpr std::array<std::wstring_view, 12> months = { L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun", L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec" };
-	for (std::size_t index = 0; index < months.size(); ++index) {
-		if (EqualsAsciiInsensitive(month, months[index])) {
-			return static_cast<int>(index + 1);
-		}
-	}
-	return 0;
+	const auto found = std::ranges::find_if(months, [month](std::wstring_view candidate) {
+		return EqualsAsciiInsensitive(month, candidate);
+	});
+	return found == months.end() ? 0 : static_cast<int>(found - months.begin()) + 1;
 }
 
 // Howard Hinnant's civil-date conversion, kept local so HTTP date parsing needs no CRT time zone state.

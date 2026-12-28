@@ -1006,8 +1006,8 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 
 	switch( nId ){
 	case F_RECKEYMACRO:	/* キーマクロの記録開始／終了 */
-		if( pShareData->m_sFlags.m_bRecordingKeyMacro ){	/* キーボードマクロの記録中 */
-			if( pShareData->m_sFlags.m_hwndRecordingKeyMacro == CEditWnd::getInstance()->GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
+		if( pShareData->MacroState().IsRecording() ){	/* キーボードマクロの記録中 */
+			if( pShareData->MacroState().RecordingWindow() == pcEditDoc->RequireEditorWindow().GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
 				return true;
 			}else{
 				return false;
@@ -1019,8 +1019,8 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 		//	Jun. 16, 2002 genta
 		//	キーマクロエンジン以外のマクロを読み込んでいるときは
 		//	実行はできるが保存はできない．
-		if( pShareData->m_sFlags.m_bRecordingKeyMacro ){	/* キーボードマクロの記録中 */
-			if( pShareData->m_sFlags.m_hwndRecordingKeyMacro == CEditWnd::getInstance()->GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
+		if( pShareData->MacroState().IsRecording() ){	/* キーボードマクロの記録中 */
+			if( pShareData->MacroState().RecordingWindow() == pcEditDoc->RequireEditorWindow().GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
 				return true;
 			}else{
 				return false;
@@ -1029,23 +1029,23 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 			return CEditApp::getInstance()->GetMacroManager()->IsSaveOk();
 		}
 	case F_EXECKEYMACRO:	/* キーマクロの実行 */
-		if( pShareData->m_sFlags.m_bRecordingKeyMacro ){	/* キーボードマクロの記録中 */
-			if( pShareData->m_sFlags.m_hwndRecordingKeyMacro == CEditWnd::getInstance()->GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
+		if( pShareData->MacroState().IsRecording() ){	/* キーボードマクロの記録中 */
+			if( pShareData->MacroState().RecordingWindow() == pcEditDoc->RequireEditorWindow().GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
 				return true;
 			}else{
 				return false;
 			}
 		}else{
 			//@@@ 2002.1.24 YAZAKI m_szKeyMacroFileNameにファイル名がコピーされているかどうか。
-			if (pShareData->m_Common.m_sMacro.m_szKeyMacroFileName[0] ) {
+			if (pShareData->CommonSettings().m_sMacro.m_szKeyMacroFileName[0] ) {
 				return true;
 			}else{
 				return false;
 			}
 		}
 	case F_LOADKEYMACRO:	/* キーマクロの読み込み */
-		if( pShareData->m_sFlags.m_bRecordingKeyMacro ){	/* キーボードマクロの記録中 */
-			if( pShareData->m_sFlags.m_hwndRecordingKeyMacro == CEditWnd::getInstance()->GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
+		if( pShareData->MacroState().IsRecording() ){	/* キーボードマクロの記録中 */
+			if( pShareData->MacroState().RecordingWindow() == pcEditDoc->RequireEditorWindow().GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
 				return true;
 			}else{
 				return false;
@@ -1061,7 +1061,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 
 	// 02/06/26 ai Start
 	case F_JUMP_SRCHSTARTPOS:	// 検索開始位置へ戻る
-		if( CEditWnd::getInstance()->GetActiveView().m_ptSrchStartPos_PHY.BothNatural() ){
+		if( pcEditDoc->RequireEditorWindow().GetActiveView().m_ptSrchStartPos_PHY.BothNatural() ){
 			return true;
 		}else{
 			return false;
@@ -1069,7 +1069,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	// 02/06/26 ai End
 
 	case F_COMPARE:	/* ファイル内容比較 */
-		if( 2 <= pShareData->m_sNodes.m_nEditArrNum ){
+		if( 2 <= pShareData->WindowNodes().Count() ){
 			return true;
 		}else{
 			return false;
@@ -1103,14 +1103,14 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_1PageDown_BOX:
 	case F_GOFILETOP_BOX:
 	case F_GOFILEEND_BOX:
-		if( pShareData->m_Common.m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
+		if( pShareData->CommonSettings().m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
 			return true;
 		}else{
 			return false;
 		}
 	case F_PASTEBOX:
 		/* クリップボードから貼り付け可能か？ */
-		if( pcEditDoc->m_cDocEditor.IsEnablePaste() && pShareData->m_Common.m_sView.m_bFontIs_FIXED_PITCH ){
+		if( pcEditDoc->m_cDocEditor.IsEnablePaste() && pShareData->CommonSettings().m_sView.m_bFontIs_FIXED_PITCH ){
 			return true;
 		}else{
 			return false;
@@ -1123,11 +1123,26 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 			return false;
 		}
 
+	case F_GREP:
+	case F_GREP_REPLACE:
+	case F_GREP_DIALOG:
+	case F_GREP_REPLACE_DLG: {
+		const bool prompt = nId == F_GREP_DIALOG || nId == F_GREP_REPLACE_DLG;
+		const auto* window = pcEditDoc->FindEditorWindow();
+		if (window) {
+			switch (window->CurrentGrepTarget()) {
+			case CEditWnd::GrepTarget::Unavailable: return false;
+			case CEditWnd::GrepTarget::Remote: return prompt; // Search opens in the same window.
+			case CEditWnd::GrepTarget::Local: break;
+			}
+		}
+		if (pcEditDoc->IsRemoteDocument()) return false;
+		if (!prompt) return true;
+		[[fallthrough]];
+	}
 	case F_FILENEW:	/* 新規作成 */
-	case F_GREP_DIALOG:	/* Grep */
-	case F_GREP_REPLACE_DLG:
 		/* 編集ウィンドウの上限チェック */
-		if( pShareData->m_sNodes.m_nEditArrNum >= MAX_EDITWINDOWS ){	//最大値修正	//@@@ 2003.05.31 MIK
+		if( pShareData->WindowNodes().Count() >= MAX_EDITWINDOWS ){	//最大値修正	//@@@ 2003.05.31 MIK
 			return false;
 		}else{
 			return true;
@@ -1143,7 +1158,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 			}
 			else {
 				/* 無変更でも上書きするか */
-				if( !pShareData->m_Common.m_sFile.m_bEnableUnmodifiedOverwrite ){
+				if( !pShareData->CommonSettings().m_sFile.m_bEnableUnmodifiedOverwrite ){
 					return false;
 				}else{
 					return true;
@@ -1158,7 +1173,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_COPY_COLOR_HTML:				//選択範囲内色付きHTMLコピー
 	case F_COPY_COLOR_HTML_LINENUMBER:	//選択範囲内行番号色付きHTMLコピー
 		//テキストが選択されていればtrue
-		return GetEditWnd().GetActiveView().GetSelectionInfo().IsTextSelected();
+		return pcEditDoc->RequireEditorWindow().GetActiveView().GetSelectionInfo().IsTextSelected();
 
 	case F_TOLOWER:					/* 小文字 */
 	case F_TOUPPER:					/* 大文字 */
@@ -1186,12 +1201,12 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_BASE64DECODE:			/* Base64デコードして保存 */
 	case F_UUDECODE:				//uudecodeして保存	//Oct. 17, 2000 jepro 説明を「選択部分をUUENCODEデコード」から変更
 		// テキストが選択されていればtrue
-		return GetEditWnd().GetActiveView().GetSelectionInfo().IsTextSelected();
+		return pcEditDoc->RequireEditorWindow().GetActiveView().GetSelectionInfo().IsTextSelected();
 
 	case F_CUT_LINE:	//行切り取り(折り返し単位)
 	case F_DELETE_LINE:	//行削除(折り返し単位)
 		// テキストが選択されていなければtrue
-		return !GetEditWnd().GetActiveView().GetSelectionInfo().IsTextSelected();
+		return !pcEditDoc->RequireEditorWindow().GetActiveView().GetSelectionInfo().IsTextSelected();
 
 	case F_UNDO:		return pcEditDoc->m_cDocEditor.IsEnableUndo();	/* Undo(元に戻す)可能な状態か？ */
 	case F_REDO:		return pcEditDoc->m_cDocEditor.IsEnableRedo();	/* Redo(やり直し)可能な状態か？ */
@@ -1199,7 +1214,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_OPEN_HfromtoC:				//同名のC/C++ヘッダー(ソース)を開く	//Feb. 7, 2001 JEPRO 追加
 //	case F_OPEN_HHPP:					//同名のC/C++ヘッダーファイルを開く	//Feb. 9, 2001 jepro「.cまたは.cppと同名の.hを開く」から変更		del 2008/6/23 Uchi
 //	case F_OPEN_CCPP:					//同名のC/C++ソースファイルを開く	//Feb. 9, 2001 jepro「.hと同名の.c(なければ.cpp)を開く」から変更	del 2008/6/23 Uchi
-		return pcEditDoc->m_cDocFile.GetFilePathClass().IsValidPath() && GetEditWnd().GetActiveView().GetCommander().Command_OPEN_HfromtoC(TRUE);
+		return pcEditDoc->m_cDocFile.GetFilePathClass().IsValidPath() && pcEditDoc->RequireEditorWindow().GetActiveView().GetCommander().Command_OPEN_HfromtoC(TRUE);
 	case F_COPYPATH:
 	case F_COPYDIRPATH:
 	case F_COPYTAG:
@@ -1237,12 +1252,12 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 		return IsPowerShellAvailable();
 
 	case F_JUMPHIST_PREV:	//	移動履歴: 前へ
-		if( GetEditWnd().GetActiveView().m_cHistory->CheckPrev() )
+		if( pcEditDoc->RequireEditorWindow().GetActiveView().m_cHistory->CheckPrev() )
 			return true;
 		else
 			return false;
 	case F_JUMPHIST_NEXT:	//	移動履歴: 次へ
-		if( GetEditWnd().GetActiveView().m_cHistory->CheckNext() )
+		if( pcEditDoc->RequireEditorWindow().GetActiveView().m_cHistory->CheckNext() )
 			return true;
 		else
 			return false;
@@ -1253,7 +1268,7 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_TAGJUMP_KEYWORD:	//キーワードを指定してダイレクトタグジャンプ	//@@@ 2005.03.31 MIK
 	//	2003.05.12 MIK タグファイル作成先を選べるようにしたので、常に作成可能とする
 //	case F_TAGS_MAKE:	//タグファイルの作成	//@@@ 2003.04.13 MIK
-		if( false == CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode
+		if( false == CEditApp::getInstance()->GetGrepAgent()->IsGrepMode()
 			&& pcEditDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
 			return true;
 		}else{
@@ -1273,18 +1288,18 @@ bool IsFuncEnable( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, EF
 	case F_TAB_CLOSELEFT:	// 2009.12.26 syat 追加
 	case F_TAB_CLOSERIGHT:	// 2009.12.26 syat 追加
 		//非タブモード時はウィンドウを結合して表示できない
-		return pShareData->m_Common.m_sTabBar.m_bDispTabWnd != FALSE;
+		return pShareData->CommonSettings().m_sTabBar.m_bDispTabWnd != FALSE;
 	case F_GROUPCLOSE:		// 2007.06.20 ryoji 追加
 	case F_NEXTGROUP:		// 2007.06.20 ryoji 追加
 	case F_PREVGROUP:		// 2007.06.20 ryoji 追加
-		return ( pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin );
+		return ( pShareData->CommonSettings().m_sTabBar.m_bDispTabWnd && !pShareData->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin );
 	case F_TAB_SEPARATE:	// 2007.06.20 ryoji 追加
 	case F_TAB_JOINTNEXT:	// 2007.06.20 ryoji 追加
 	case F_TAB_JOINTPREV:	// 2007.06.20 ryoji 追加
 	case F_FILENEW_NEWWINDOW:	// 2011.11.15 syat 追加
-		return ( pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin );
+		return ( pShareData->CommonSettings().m_sTabBar.m_bDispTabWnd && !pShareData->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin );
 	case F_TOGGLE_MARKDOWN_PREVIEW:
-		return CEditWnd::getInstance()->IsMarkdownPreviewAvailable();
+		return pcEditDoc->RequireEditorWindow().IsMarkdownPreviewAvailable();
 	default:
 		break;
 	}
@@ -1308,8 +1323,8 @@ bool IsFuncChecked( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, E
 	case F_FILE_REOPEN_CESU8:		return CODE_CESU8 == eDocCode;
 	case F_FILE_REOPEN_UTF7:		return CODE_UTF7 == eDocCode;
 	case F_RECKEYMACRO:	/* キーマクロの記録開始／終了 */
-		if( pShareData->m_sFlags.m_bRecordingKeyMacro ){	/* キーボードマクロの記録中 */
-			if( pShareData->m_sFlags.m_hwndRecordingKeyMacro == CEditWnd::getInstance()->GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
+		if( pShareData->MacroState().IsRecording() ){	/* キーボードマクロの記録中 */
+			if( pShareData->MacroState().RecordingWindow() == pcEditDoc->RequireEditorWindow().GetHwnd() ){	/* キーボードマクロを記録中のウィンドウ */
 				return true;
 			}else{
 				return false;
@@ -1333,7 +1348,7 @@ bool IsFuncChecked( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, E
 	case F_TMPWRAPWINDOW:		return ( pcEditDoc->m_nTextWrapMethodCur == WRAP_WINDOW_WIDTH );		// 右端で折り返す
 	// 2009.07.06 syat  文字カウント方法
 	case F_SELECT_COUNT_MODE:	return ( pCEditWnd->m_nSelectCountMode == SELECT_COUNT_TOGGLE ?
-											pShareData->m_Common.m_sStatusbar.m_bDispSelCountByByte != FALSE :
+											pShareData->CommonSettings().m_sStatusbar.m_bDispSelCountByByte != FALSE :
 											pCEditWnd->m_nSelectCountMode == SELECT_COUNT_BY_BYTE );
 	// Mar. 6, 2002 genta
 	case F_VIEWMODE:			return CAppMode::getInstance()->IsViewMode(); //ビューモード
@@ -1344,8 +1359,8 @@ bool IsFuncChecked( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, E
 	//	To Here 2003.06.23 Moca
 	//	2003.07.21 genta
 	case F_CHGMOD_INS:			return pcEditDoc->m_cDocEditor.IsInsMode();	//	Oct. 2, 2005 genta 挿入モードはドキュメント毎に補完するように変更した
-	case F_TOGGLE_KEY_SEARCH:	return pShareData->m_Common.m_sSearch.m_bUseCaretKeyWord != FALSE;	//	2007.02.03 genta キーワードポップアップのON/OFF状態を反映する
-	case F_BIND_WINDOW:			return ((pShareData->m_Common.m_sTabBar.m_bDispTabWnd) && !(pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin));	//2004.07.14 Kazika 追加
+	case F_TOGGLE_KEY_SEARCH:	return pShareData->CommonSettings().m_sSearch.m_bUseCaretKeyWord != FALSE;	//	2007.02.03 genta キーワードポップアップのON/OFF状態を反映する
+	case F_BIND_WINDOW:			return ((pShareData->CommonSettings().m_sTabBar.m_bDispTabWnd) && !(pShareData->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin));	//2004.07.14 Kazika 追加
 	case F_TOPMOST:				return ((DWORD)::GetWindowLongPtr( pCEditWnd->GetHwnd(), GWL_EXSTYLE ) & WS_EX_TOPMOST) != 0;	// 2004.09.21 Moca
 	// Jan. 10, 2004 genta インクリメンタルサーチ
 	case F_ISEARCH_NEXT:
@@ -1354,10 +1369,10 @@ bool IsFuncChecked( const CEditDoc* pcEditDoc, const DLLSHAREDATA* pShareData, E
 	case F_ISEARCH_REGEXP_PREV:
 	case F_ISEARCH_MIGEMO_NEXT:
 	case F_ISEARCH_MIGEMO_PREV:
-		return GetEditWnd().GetActiveView().IsISearchEnabled( nId );
+		return pcEditDoc->RequireEditorWindow().GetActiveView().IsISearchEnabled( nId );
 	case F_OUTLINE_TOGGLE: // 20060201 aroka アウトラインウィンドウ
 		// ToDo:ブックマークリストが出ているときもへこんでしまう。
-		return GetEditWnd().m_cDlgFuncList.GetHwnd() != nullptr;
+		return pcEditDoc->RequireEditorWindow().m_cDlgFuncList.GetHwnd() != nullptr;
 	default:
 		break;
 	}

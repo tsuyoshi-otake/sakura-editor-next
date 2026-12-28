@@ -9,12 +9,19 @@
 #define SAKURA_OS_0C5BD7E8_67ED_467C_916F_CCDC1F9A26BF_H_
 #pragma once
 
+#include "cxx/ResourceHolder.hpp"
 #include "cxx/type_of_Nth_lambda_arg.hpp"
+#include "cxx/WindowMessage.hpp"
 
+#include <string_view>
 #include <ObjIdl.h> // LPDATAOBJECT
+#include <imm.h>
 
 //クリップボード
-bool SetClipboardText( HWND hwnd, const WCHAR* pszText, int nLength ); //!< クリープボードにText形式でコピーする。UNICODE版。nLengthは文字単位。
+//! Publish CF_UNICODETEXT once, without selection metadata or retries.
+//! Allocation and locking happen before emptying the current clipboard.
+[[nodiscard]] bool PublishUnicodeClipboardText(cxx::WindowMessage::Handle owner, std::wstring_view text) noexcept;
+bool SetClipboardText( cxx::WindowMessage::Handle hwnd, const WCHAR* pszText, int nLength ); //!< クリープボードにText形式でコピーする。UNICODE版。nLengthは文字単位。
 BOOL IsDataAvailable( LPDATAOBJECT pDataObject, CLIPFORMAT cfFormat );
 HGLOBAL GetGlobalData( LPDATAOBJECT pDataObject, CLIPFORMAT cfFormat );
 
@@ -22,7 +29,7 @@ HGLOBAL GetGlobalData( LPDATAOBJECT pDataObject, CLIPFORMAT cfFormat );
 bool ReadRegistry(HKEY Hive, const WCHAR* Path, const WCHAR* Item, WCHAR* Buffer, unsigned BufferCount);
 
 //	May 01, 2004 genta マルチモニタ対応のデスクトップ領域取得
-bool GetMonitorWorkRect(HWND     hWnd, LPRECT prcWork, LPRECT prcMonitor = nullptr);	// 2006.04.21 ryoji パラメータ prcMonitor を追加
+bool GetMonitorWorkRect(cxx::WindowMessage::Handle hWnd, LPRECT prcWork, LPRECT prcMonitor = nullptr);	// 2006.04.21 ryoji パラメータ prcMonitor を追加
 bool GetMonitorWorkRect(LPCRECT  prc,  LPRECT prcWork, LPRECT prcMonitor = nullptr);	// 2006.04.21 ryoji
 bool GetMonitorWorkRect(POINT    pt,   LPRECT prcWork, LPRECT prcMonitor = nullptr);	// 2006.04.21 ryoji
 bool GetMonitorWorkRect(HMONITOR hMon, LPRECT prcWork, LPRECT prcMonitor = nullptr);	// 2006.04.21 ryoji
@@ -31,7 +38,7 @@ bool GetMonitorWorkRect(HMONITOR hMon, LPRECT prcWork, LPRECT prcMonitor = nullp
 #define PACKVERSION( major, minor ) MAKELONG( minor, major )
 DWORD GetComctl32Version();					// Comctl32.dll のバージョン番号を取得						// 2006.06.17 ryoji
 BOOL IsVisualStyle();						// 自分が現在ビジュアルスタイル表示状態かどうかを示す		// 2006.06.17 ryoji
-void PreventVisualStyle( HWND hWnd );		// 指定ウィンドウでビジュアルスタイルを使わないようにする	// 2006.06.23 ryoji
+void PreventVisualStyle( cxx::WindowMessage::Handle hWnd );		// 指定ウィンドウでビジュアルスタイルを使わないようにする	// 2006.06.23 ryoji
 void MyInitCommonControls();				// コモンコントロールを初期化する							// 2006.06.21 ryoji
 
 /* Wow64 のエミュレーション上で実行しているか判定する */
@@ -47,7 +54,7 @@ public:
 		@brief 	コンストラクタで ファイルシステムリダイレクションを無効にする
 		@param isOn この引数が TRUE のときに無効化処理を行う
 	*/
-	CDisableWow64FsRedirect(BOOL isOn);
+	explicit CDisableWow64FsRedirect(BOOL isOn);
 
 	/*!
 		@brief 	ファイルシステムリダイレクションを元に戻す
@@ -96,9 +103,26 @@ BOOL IsPowerShellAvailable(void);
 	@param pBackup `nullptr` でなければ設定前のオープン状態を取得
 	@return	手続きが成功したら true 失敗したら false
 */
-BOOL ImeSetOpen(HWND hWnd, BOOL bOpen, BOOL* pBackup);
+BOOL ImeSetOpen(cxx::WindowMessage::Handle hWnd, BOOL bOpen, BOOL* pBackup);
 
 namespace cxx {
+
+// ImmReleaseContext must receive the exact window that supplied the input context.
+class InputMethodContext final {
+public:
+	explicit InputMethodContext(WindowMessage::Handle window) noexcept;
+	InputMethodContext(const InputMethodContext&) = delete;
+	InputMethodContext& operator=(const InputMethodContext&) = delete;
+	~InputMethodContext() { (void)Release(); }
+
+	[[nodiscard]] HIMC Get() const noexcept { return m_context; }
+	[[nodiscard]] bool IsOpen() const noexcept;
+	[[nodiscard]] bool Release() noexcept;
+
+private:
+	const WindowMessage::Handle m_window;
+	HIMC m_context;
+};
 
 /*!
  * @brief グローバルメモリを RAII で管理するヘルパークラス
@@ -222,21 +246,21 @@ public:
 	GlobalData() : GlobalData(1) {}
 
 	//データを指定して更新する
-	bool SetData(std::span<const T> data) const
+	bool SetData(std::span<const T> source) const
 	{
-		return Lock([data](T* p, size_t cbSize) {
-			if (cbSize < std::size(data)) return false;
-			std::ranges::copy(data, p);
+		return Lock([source](T* p, size_t cbSize) {
+			if (cbSize / sizeof(T) < std::size(source)) return false;
+			std::ranges::copy(source, p);
 			return true;
 		});
 	}
 
 	//データを指定して更新する
-	bool SetValue(const T& data) const
+	bool SetValue(const T& source) const
 	{
-		return Lock([data](T* p, size_t cbSize) {
+		return Lock([source](T* p, size_t cbSize) {
 			if (cbSize < sizeof(T)) return false;
-			*p = data;
+			*p = source;
 			return true;
 		});
 	}
@@ -252,7 +276,7 @@ public:
 	std::vector<T> data() const & {
 		return Lock([](T* p, size_t cbSize) {
 			if (cbSize < sizeof(T)) return std::vector<T>();
-			return std::vector<T>(p, std::bit_cast<T*>(LPBYTE(p) + cbSize));
+			return std::vector<T>(p, p + cbSize / sizeof(T));
 		});
 	}
 

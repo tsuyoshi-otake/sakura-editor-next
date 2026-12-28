@@ -16,14 +16,13 @@
 */
 #include "StdAfx.h"
 #include "dlg/CDlgInput1.h"
-#include "CEditApp.h"
-#include "Funccode_enum.h"	// EFunctionCode
-#include "util/shell.h"
+#include <climits>
+#include <cwchar>
+#include <utility>
 #include "sakura_rc.h"
 #include "sakura.hh"
 #include "util/window.h"
 #include "apiwrap/StdControl.h"
-#include "CSelectLang.h"
 
 // 入力 CDlgInput1.cpp	//@@@ 2002.01.07 add start MIK
 static const DWORD p_helpids[] = {	//13000
@@ -35,126 +34,55 @@ static const DWORD p_helpids[] = {	//13000
 	0, 0
 };	//@@@ 2002.01.07 add end MIK
 
-/* ダイアログプロシージャ */
-INT_PTR CALLBACK CDlgInput1Proc(
-	HWND hwndDlg,	// handle to dialog box
-	UINT uMsg,		// message
-	WPARAM wParam,	// first message parameter
-	LPARAM lParam 	// second message parameter
-)
+BOOL CDlgInput1::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, const WCHAR* title,
+	const WCHAR* message, std::size_t maxChars, WCHAR* text)
 {
-	CDlgInput1* pCDlgInput1;
-	switch( uMsg ){
-	case WM_INITDIALOG:
-		pCDlgInput1 = ( CDlgInput1* )lParam;
-		if( nullptr != pCDlgInput1 ){
-			UpdateDialogFont( hwndDlg );
-			return pCDlgInput1->DispatchEvent( hwndDlg, uMsg, wParam, lParam );
-		}else{
-			return FALSE;
-		}
-	default:
-		// Modified by KEITA for WIN64 2003.9.6
-		pCDlgInput1 = ( CDlgInput1* )::GetWindowLongPtr( hwndDlg, DWLP_USER );
-		if( nullptr != pCDlgInput1 ){
-			return pCDlgInput1->DispatchEvent( hwndDlg, uMsg, wParam, lParam );
-		}else{
-			return FALSE;
-		}
-	}
+	if (GetHwnd() || !text || maxChars >= static_cast<std::size_t>(INT_MAX)) return FALSE;
+	const auto length = wcsnlen(text, maxChars + 1);
+	if (length > maxChars) return FALSE;
+	m_maxChars = static_cast<int>(maxChars);
+	m_title = title ? title : L"";
+	m_message = message ? message : L"";
+	m_text.assign(text, length);
+	if (CDialog::DoModal(instance, parent, IDD_INPUT1) != TRUE) return FALSE;
+	wmemcpy(text, m_text.c_str(), m_text.size() + 1);
+	return TRUE;
 }
 
-/* モードレスダイアログの表示 */
-BOOL CDlgInput1::DoModal(
-	HINSTANCE		hInstApp,
-	HWND			hwndParent,
-	const WCHAR*	pszTitle,
-	const WCHAR*	pszMessage,
-	size_t			bufferSize,
-	WCHAR*			pszText
-)
+BOOL CDlgInput1::OnInitDialog()
 {
-	const auto nMaxTextLen = int(bufferSize);
-	BOOL bRet;
-	m_hInstance = hInstApp;		/* アプリケーションインスタンスのハンドル */
-	m_hwndParent = hwndParent;	/* オーナーウィンドウのハンドル */
-	m_pszTitle = pszTitle;		/* ダイアログタイトル */
-	m_pszMessage = pszMessage;		/* メッセージ */
-	m_nMaxTextLen = nMaxTextLen;	/* 入力サイズ上限 */
-//	m_pszText = pszText;			/* テキスト */
-	m_cmemText.SetString( pszText );
-	bRet = (BOOL)::DialogBoxParam(
-		CSelectLang::getLangRsrcInstance(),
-		MAKEINTRESOURCE( IDD_INPUT1 ),
-		m_hwndParent,
-		CDlgInput1Proc,
-		(LPARAM)this
-	);
-	wcscpy( pszText, m_cmemText.GetStringPtr() );
-	return bRet;
+	// Preserve the template's placement. This prompt can precede shared-data setup.
+	UpdateDialogFont(GetHwnd());
+	::SetWindowTextW(GetHwnd(), m_title.c_str());
+	const auto edit = GetItemHwnd(IDC_EDIT_INPUT1);
+	ApiWrap::EditCtl_LimitText(edit, m_maxChars);
+	::SetWindowTextW(edit, m_text.c_str());
+	::SetDlgItemTextW(GetHwnd(), IDC_STATIC_MSG, m_message.c_str());
+	EnableDialogNotifications();
+	return TRUE;
 }
 
-/* ダイアログのメッセージ処理 */
-INT_PTR CDlgInput1::DispatchEvent(
-	HWND hwndDlg,	// handle to dialog box
-	UINT uMsg,		// message
-	WPARAM wParam,	// first message parameter
-	LPARAM lParam 	// second message parameter
-)
+BOOL CDlgInput1::OnBnClicked(int id)
 {
-	WORD	wNotifyCode;
-	WORD	wID;
-//	int		nRet;
-	switch( uMsg ){
-	case WM_INITDIALOG:
-		/* ダイアログデータの設定 */
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
-
-		::SetWindowText( hwndDlg, m_pszTitle );	/* ダイアログタイトル */
-		ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_EDIT_INPUT1 ), m_nMaxTextLen );	/* 入力サイズ上限 */
-		ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_INPUT1, m_cmemText.GetStringPtr() );	/* テキスト */
-		::SetWindowText( ::GetDlgItem( hwndDlg, IDC_STATIC_MSG ), m_pszMessage );	/* メッセージ */
-
+	if (id == IDCANCEL) {
+		CloseDialog(FALSE);
 		return TRUE;
-	case WM_COMMAND:
-		wNotifyCode = HIWORD(wParam);	/* 通知コード */
-		wID			= LOWORD(wParam);	/* 項目ID、 コントロールID、 またはアクセラレータID */
-		switch( wNotifyCode ){
-		/* ボタン／チェックボックスがクリックされた */
-		case BN_CLICKED:
-			switch( wID ){
-			case IDOK:
-				m_cmemText.AllocStringBuffer( ::GetWindowTextLength( ::GetDlgItem( hwndDlg, IDC_EDIT_INPUT1 ) ) );
-				::GetWindowText( ::GetDlgItem( hwndDlg, IDC_EDIT_INPUT1 ), m_cmemText.GetStringPtr(), m_nMaxTextLen + 1 );	/* テキスト */
-				::EndDialog( hwndDlg, TRUE );
-				return TRUE;
-			case IDCANCEL:
-				::EndDialog( hwndDlg, FALSE );
-				return TRUE;
-			default:
-				break;
-			}
-			break;	//@@@ 2002.01.07 add
-		default:
-			break;
-		}
-		break;	//@@@ 2002.01.07 add
-	//@@@ 2002.01.07 add start
-	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-
-	//Context Menu
-	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
-	//@@@ 2002.01.07 add end
-	default:
-		break;
 	}
-	return FALSE;
+	if (id != IDOK) return FALSE;
+	const auto edit = GetItemHwnd(IDC_EDIT_INPUT1);
+	if (!edit) return FALSE;
+	const auto length = ::GetWindowTextLengthW(edit);
+	// WM_SETTEXT can bypass EM_LIMITTEXT. Never publish a truncated value.
+	if (length > m_maxChars) return TRUE;
+	std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
+	if (::GetWindowTextW(edit, text.data(), length + 1) != length) return TRUE;
+	text.resize(length);
+	m_text = std::move(text);
+	CloseDialog(TRUE);
+	return TRUE;
+}
+
+LPVOID CDlgInput1::GetHelpIdTable()
+{
+	return const_cast<DWORD*>(p_helpids);
 }

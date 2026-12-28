@@ -21,6 +21,8 @@
 
 #include "StdAfx.h"
 #include "CTabWnd.h"
+#include "cxx/ResourceHolder.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "window/CEditWnd.h"
 #include "window/DocumentTabActionLayout.h"
 #include "_main/global.h"
@@ -47,14 +49,10 @@
 #define TAB_MARGIN_LEFT		DpiScaleX(tabbar::CalculateDocumentTabControlLeftInset())
 
 //#define TAB_FONT_HEIGHT		DpiPointsToPixels(9)
-#define TAB_FONT_HEIGHT		abs(GetDllShareData().m_Common.m_sTabBar.m_lf.lfHeight)
 #define TAB_ITEM_HEIGHT		DpiScaleY(32)
 #define TAB_WINDOW_HEIGHT	DpiScaleY(32)
 #define BREADCRUMB_HEIGHT	DpiScaleY(22)
 
-#define MAX_TABITEM_WIDTH	DpiScaleX(GetDllShareData().m_Common.m_sTabBar.m_nTabMaxWidth)
-#define MIN_TABITEM_WIDTH	DpiScaleX(GetDllShareData().m_Common.m_sTabBar.m_nTabMinWidth)
-#define MIN_TABITEM_WIDTH_MULTI	DpiScaleX(GetDllShareData().m_Common.m_sTabBar.m_nTabMinWidthOnMulti)
 
 #define CX_SMICON			DpiScaleX(16)
 #define CY_SMICON			DpiScaleY(16)
@@ -72,99 +70,115 @@ static COLORREF GetBtnTextColor( BOOL bHilighted )
 }
 
 // 2006.02.01 ryoji タブ一覧メニュー用データ
-typedef struct {
-	HWND	hwnd;
-	int		iItem;
-	int		iImage;
-	WCHAR	szText[_MAX_PATH];
-} TABMENU_DATA;
+namespace {
+class TabMenuEntry final {
+public:
+	TabMenuEntry(cxx::WindowMessage::Handle window, int index, int image, const wchar_t* label)
+		: m_window(window), m_index(index), m_image(image), m_label(label) {}
 
-/*!	タブ一覧メニュー用データの qsort() コールバック処理
-	@date 2006.02.01 ryoji 新規作成
-*/
-static int compTABMENU_DATA( const void *arg1, const void *arg2 )
-{
-	int ret;
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept { return m_window; }
+	[[nodiscard]] int Image() const noexcept { return m_image; }
+	[[nodiscard]] const wchar_t* Label() const noexcept { return m_label.c_str(); }
 
-	// ここは文字列ソート（tcscmp）ではなく単語ソート（lstrcmp）を使用する
-	// 文字列ソート: "XYZ" が "ABC" と "abc" との間に割って入る
-	// 単語ソート: "ABC" と "abc" とは隣接し "XYZ" はそれらの後ろに入る（実際の辞書と同様な順序）
-	ret = ::lstrcmp( ((TABMENU_DATA*)arg1)->szText, ((TABMENU_DATA*)arg2)->szText );
-	if( 0 == ret )
-		ret = ((TABMENU_DATA*)arg1)->iItem - ((TABMENU_DATA*)arg2)->iItem;
-	return ret;
-}
-
-WNDPROC	gm_pOldWndProc = nullptr;
-
-/* 本来の TabWnd ウィンドウプロシージャ呼び出し */
-inline LRESULT CALLBACK DefTabWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	if( gm_pOldWndProc )
-		return ::CallWindowProc( gm_pOldWndProc, hwnd, uMsg, wParam, lParam );
-	else
-		return ::DefWindowProc( hwnd, uMsg, wParam, lParam );
-}
-
-/* TabWndウィンドウメッセージのコールバック関数 */
-LRESULT CALLBACK TabWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	CTabWnd	*pcTabWnd;
-
-	// Modified by KEITA for WIN64 2003.9.6
-	pcTabWnd = (CTabWnd*)::GetWindowLongPtr( hwnd, GWLP_USERDATA );
-
-	if( pcTabWnd )
+	// Menu callbacks borrow the completed entry until TrackPopupMenu returns.
+	// Owner-drawn items use dwItemData, never a string pointer to a structure.
+	[[nodiscard]] bool Insert(HMENU menu, UINT position, bool ownerDraw)
 	{
-		if( IsDarkModeActive() && uMsg == WM_ERASEBKGND ) {
-			return 1L;
+		MENUITEMINFOW info{};
+		info.cbSize = sizeof(info);
+		info.fMask = MIIM_ID | MIIM_FTYPE;
+		info.wID = IDM_SELWINDOW + position;
+		if (ownerDraw) {
+			info.fMask |= MIIM_DATA;
+			info.fType = MFT_OWNERDRAW;
+			info.dwItemData = reinterpret_cast<ULONG_PTR>(this);
+		} else {
+			info.fMask |= MIIM_STRING;
+			info.fType = MFT_STRING;
+			info.dwTypeData = m_label.data();
 		}
-		if( IsDarkModeActive() && uMsg == WM_PAINT ) {
-			return pcTabWnd->PaintNativeTabFrame();
-		}
-		//return
-		if( 0L == pcTabWnd->TabWndDispatchEvent( hwnd, uMsg, wParam, lParam ) )
-			return 0L;
+		return ::InsertMenuItemW(menu, position, TRUE, &info) != FALSE;
 	}
 
-	return DefTabWndProc( hwnd, uMsg, wParam, lParam );
+	/*!	タブ一覧メニュー用データの std::sort コールバック処理
+		@date 2006.02.01 ryoji 新規作成
+	*/
+	[[nodiscard]] bool operator<(const TabMenuEntry& other) const noexcept
+	{
+		// ここは文字列ソート（tcscmp）ではなく単語ソート（lstrcmp）を使用する
+		// 文字列ソート: "XYZ" が "ABC" と "abc" との間に割って入る
+		// 単語ソート: "ABC" と "abc" とは隣接し "XYZ" はそれらの後ろに入る（実際の辞書と同様な順序）
+		const int order = ::lstrcmpW(Label(), other.Label());
+		return order == 0 ? m_index < other.m_index : order < 0;
+	}
+
+private:
+	cxx::WindowMessage::Handle m_window;
+	int m_index;
+	int m_image;
+	std::wstring m_label;
+};
+
+[[nodiscard]] POINTS TabPoint(cxx::WindowMessage::Long data) noexcept
+{
+	return { static_cast<SHORT>(LOWORD(data)), static_cast<SHORT>(HIWORD(data)) };
 }
 
-/* メッセージ配送 */
-LRESULT CTabWnd::TabWndDispatchEvent( [[maybe_unused]] HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam )
+constexpr UINT_PTR TabControlSubclassId = 1;
+}
+
+// Each control owns its position in the native subclass chain. Another frame
+// can open or close tabs while we are handling a synchronous notification.
+LRESULT CALLBACK CTabWnd::TabWndProc(cxx::WindowMessage::Handle control, UINT message, cxx::WindowMessage::Word word, cxx::WindowMessage::Long data,
+	UINT_PTR subclassId, DWORD_PTR reference) noexcept
 {
-	// 2005.09.01 ryoji タブ部のメッセージ処理を個別に関数化し、タブ順序変更の処理を追加
-	switch( uMsg )
+	auto* self = reinterpret_cast<CTabWnd*>(reference);
+	if (message == WM_NCDESTROY) {
+		::RemoveWindowSubclass(control, TabWndProc, subclassId);
+		if (self && self->m_hwndTab == control) {
+			self->m_tabHoverTimer.Stop();
+			self->m_hwndTab = nullptr;
+			self->ResetGesture();
+		}
+		return ::DefSubclassProc(control, message, word, data);
+	}
+	if (self && self->m_hwndTab == control) {
+		if (message == WM_ERASEBKGND && IsDarkModeActive()) return 1L;
+		if (message == WM_PAINT && IsDarkModeActive()) return self->PaintNativeTabFrame();
+		const auto result = platform::foundation::CallbackBoundary::Invoke([&] {
+			return self->TabWndDispatchEvent(message, word, data);
+		}, [self]() noexcept -> LRESULT {
+			self->BreakDrag();
+			return 0L; // Never replay a partially handled gesture on the native control.
+		});
+		if (result == 0L) return result;
+	}
+	return ::DefSubclassProc(control, message, word, data);
+}
+
+LRESULT CTabWnd::TabWndDispatchEvent(UINT message, cxx::WindowMessage::Word word, cxx::WindowMessage::Long data)
+{
+	switch (message)
 	{
 	case WM_LBUTTONDOWN:
-		return OnTabLButtonDown( MAKEPOINTS(lParam) );
-
+		return OnTabLButtonDown(TabPoint(data));
 	case WM_LBUTTONUP:
-		return OnTabLButtonUp( MAKEPOINTS(lParam) );
-
+		return OnTabLButtonUp(TabPoint(data));
 	case WM_MOUSEMOVE:
-		return OnTabMouseMove( wParam, lParam );
-
+		return OnTabMouseMove(word, TabPoint(data));
 	case WM_TIMER:
-		return OnTabTimer( wParam, lParam );
-
+		return OnTabTimer(word);
 	case WM_CAPTURECHANGED:
-		return OnTabCaptureChanged( wParam, lParam );
-
+		ResetGesture();
+		return 0L;
 	case WM_RBUTTONDOWN:
-		return OnTabRButtonDown( wParam, lParam );
-
-	case WM_RBUTTONUP:
-		return OnTabRButtonUp( wParam, lParam );
-
 	case WM_MBUTTONDOWN:
-		return OnTabMButtonDown( wParam, lParam );
-
+		BreakDrag();
+		return 0L;
+	case WM_RBUTTONUP:
+		return ExecTabCommand(F_CUSTMENU_BASE + CUSTMENU_INDEX_FOR_TABWND, TabPoint(data));
 	case WM_MBUTTONUP:
-		return OnTabMButtonUp( wParam, lParam );
-
-	case WM_NOTIFY:
-		return OnTabNotify( wParam, lParam );
+		return ExecTabCommand(F_WINCLOSE, TabPoint(data));
 
 	case WM_HSCROLL:
 		::InvalidateRect( GetHwnd(), nullptr, FALSE );	// アクティブタブの位置が変わるのでトップバンドを更新する	// 2006.03.27 ryoji
@@ -187,12 +201,12 @@ LRESULT CTabWnd::OnTabLButtonDown( POINTS point )
 	// ボタンが押された位置を確認する
 	TCHITTESTINFO hitinfo;
 	hitinfo.pt = { point.x, point.y };
-	int nSrcTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
+	int nSrcTab = TabCtrl_HitTest( m_hwndTab, &hitinfo );
 	if( 0 > nSrcTab )
 		return 1L;
 
 	// タブの閉じるボタン押下処理
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabClose ){
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabClose ){
 		// 閉じるボタンのチェック
 		RECT rcItem;
 		RECT rcClose;
@@ -229,30 +243,24 @@ LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 {
 	TCHITTESTINFO	hitinfo;
 	hitinfo.pt = { point.x, point.y };
-	int nDstTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
+	int nDstTab = TabCtrl_HitTest( m_hwndTab, &hitinfo );
 	if (HasEditorProjection()) {
 		const int capturedClose = m_nTabCloseCapture;
-		const bool selected = m_eDragState == DRAG_CHECK && m_nSrcTab == nDstTab;
-		std::string inputId;
-		if (capturedClose >= 0 && capturedClose < static_cast<int>(m_editorProjection.size())) {
+		if (capturedClose >= 0 && capturedClose == nDstTab) {
 			RECT item{};
 			RECT close{};
-			TabCtrl_GetItemRect(m_hwndTab, capturedClose, &item);
-			GetTabCloseBtnRect(&item, &close, capturedClose == TabCtrl_GetCurSel(m_hwndTab));
-			if (::PtInRect(&close, hitinfo.pt)) inputId = m_editorProjection[capturedClose].inputId;
-		} else if (selected && nDstTab >= 0 && nDstTab < static_cast<int>(m_editorProjection.size())) {
-			inputId = m_editorProjection[nDstTab].inputId;
+			if (TabCtrl_GetItemRect(m_hwndTab, capturedClose, &item)) {
+				GetTabCloseBtnRect(&item, &close, capturedClose == TabCtrl_GetCurSel(m_hwndTab));
+				if (::PtInRect(&close, hitinfo.pt)) {
+					CompleteProjectedGesture(capturedClose, ProjectedAction::Close);
+					return 0L;
+				}
+			}
+		} else if (m_eDragState == DRAG_CHECK && m_nSrcTab == nDstTab) {
+			CompleteProjectedGesture(nDstTab, ProjectedAction::Select);
+			return 0L;
 		}
 		BreakDrag();
-		try {
-			if (!inputId.empty() && capturedClose >= 0 && m_closeProjectedEditor) {
-				auto close = m_closeProjectedEditor;
-				close(inputId);
-			} else if (!inputId.empty() && m_selectProjectedEditor) {
-				auto select = m_selectProjectedEditor;
-				select(inputId);
-			}
-		} catch (...) {}
 		return 0L;
 	}
 	int nSelfTab = FindTabIndexByHWND( GetParentHwnd() );
@@ -284,7 +292,7 @@ LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 			tcitem.lParam = 0;
 			TabCtrl_GetItem( m_hwndTab, nDstTab, &tcitem );
 
-			ShowHideWindow( (HWND)tcitem.lParam, TRUE );
+			ShowHideWindow( cxx::WindowMessage::Sender(tcitem.lParam), TRUE );
 		}
 		break;
 
@@ -292,8 +300,8 @@ LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 		if ( 0 > nDstTab )	// タブの外でドロップ
 		{
 			// タブの分離処理
-			if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin ){
-				HWND hwndAncestor;
+			if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin ){
+				cxx::WindowMessage::Handle hwndAncestor;
 				POINT ptCursor;
 
 				::GetCursorPos( &ptCursor );
@@ -305,8 +313,8 @@ LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 					tcitem.mask   = TCIF_PARAM;
 					tcitem.lParam = 0;
 					TabCtrl_GetItem( m_hwndTab, m_nSrcTab, &tcitem );
-					HWND hwndSrc = (HWND)tcitem.lParam;
-					HWND hwndDst = IsSakuraMainWindow( hwndAncestor )? hwndAncestor: nullptr;
+					cxx::WindowMessage::Handle hwndSrc = cxx::WindowMessage::Sender(tcitem.lParam);
+					cxx::WindowMessage::Handle hwndDst = IsSakuraMainWindow( hwndAncestor )? hwndAncestor: nullptr;
 
 					SeparateGroup( hwndSrc, hwndDst, m_ptSrcCursor, ptCursor );
 				}
@@ -316,11 +324,6 @@ LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 			// タブは移動済み。ほかのウィンドウのみ更新
 			BroadcastRefreshToGroup();
 		}
-		if( m_nTabBorderArray ){
-			delete[] m_nTabBorderArray;
-			m_nTabBorderArray = nullptr;
-		}
-		ApiWrap::Tooltip_Activate( TabCtrl_GetToolTips( m_hwndTab ), TRUE );	// ツールチップ有効化
 		break;
 
 	default:
@@ -333,19 +336,18 @@ LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 }
 
 /*! タブ部 WM_MOUSEMOVE 処理 */
-LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnTabMouseMove(cxx::WindowMessage::Word modifiers, POINTS point)
 {
 	if (HasEditorProjection() && m_eDragState != DRAG_NONE) return 0L;
 	TCHITTESTINFO	hitinfo;
 	int i;
 	int nTabCount = TabCtrl_GetItemCount(m_hwndTab);
-	hitinfo.pt.x = GET_X_LPARAM( lParam );
-	hitinfo.pt.y = GET_Y_LPARAM( lParam );
-	int nDstTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
+	hitinfo.pt = { point.x, point.y };
+	int nDstTab = TabCtrl_HitTest( m_hwndTab, &hitinfo );
 
 	// 最後のタブより右の位置にドラッグした場合に最後のタブの位置にする
-	if (nDstTab == -1 && m_nTabBorderArray) {
-		if (hitinfo.pt.x >= m_nTabBorderArray[nTabCount - 1]) {
+	if (nDstTab == -1 && nTabCount > 0 && static_cast<size_t>(nTabCount) < m_tabBorders.size()) {
+		if (hitinfo.pt.x >= m_tabBorders[nTabCount - 1]) {
 			RECT rc;
 			GetClientRect(m_hwndTab, &rc);
 			if (hitinfo.pt.y >= rc.top && hitinfo.pt.y < rc.bottom) {
@@ -355,7 +357,7 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 	}
 
 	// 各タブの閉じるボタン描画用処理
-	EDispTabClose bDispTabClose = m_pShareData->m_Common.m_sTabBar.m_bDispTabClose;
+	EDispTabClose bDispTabClose = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabClose;
 	if( bDispTabClose && ::GetCapture() != m_hwndTab ){
 		int nTabHoverPrev = m_nTabHover;
 		int nTabHoverCur = nDstTab;
@@ -369,7 +371,7 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 		m_nTabHover = nTabHoverCur;
 		if( nTabHoverCur >= 0 ){	// カーソルがどれかタブ内にある
 			if( nTabHoverPrev < 0 ){	// タブ外から入った
-				::SetTimer( m_hwndTab, 1, 200, nullptr );	// タイマー起動
+				if( !m_tabHoverTimer.Arm(m_hwndTab, 1, 200) ) m_nTabHover = -1;	// タイマー起動
 			}
 
 			// 閉じるボタンの自動表示
@@ -403,7 +405,7 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 				}
 			}
 		}else{	// カーソルがタブ外に出た
-			::KillTimer( m_hwndTab, 1 );	// タイマー削除
+			m_tabHoverTimer.Stop();	// タイマー削除
 			if( bDispTabClose == DISPTABCLOSE_AUTO || m_bTabCloseHover ){
 				if( nTabHoverPrev >= 0 ){
 					// 前回のタブを再描画する
@@ -427,22 +429,18 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 
 		// 現在のタブ境界位置を記憶する
 		nTabCount = TabCtrl_GetItemCount(m_hwndTab);
-		if( m_nTabBorderArray ){
-			delete[] m_nTabBorderArray;
-		}
-		m_nTabBorderArray = new LONG[nTabCount + 1];
+		m_tabBorders.resize(static_cast<size_t>(nTabCount) + 1);
 		for (i = 0 ; i < nTabCount; i++) {
 			RECT rc;
 			TabCtrl_GetItemRect(m_hwndTab, i, &rc);
-			m_nTabBorderArray[ i ] = rc.right;
+			m_tabBorders[ i ] = rc.right;
 		}
-		m_nTabBorderArray[ i ] = 0;		// 最後の要素は番兵
+		m_tabBorders[ i ] = 0;		// 最後の要素は番兵
 		ApiWrap::Tooltip_Activate( TabCtrl_GetToolTips( m_hwndTab ), FALSE );	// ツールチップ無効化
 		// ここに来たらドラッグ開始なので break しないでそのまま DRAG_DRAG 処理に入る
 
 	case DRAG_DRAG:
 		// ドラッグ中のマウスカーソルを表示する
-		HINSTANCE hInstance;
 		LPCWSTR lpCursorName;
 		lpCursorName = IDC_NO;	// 禁止カーソル
 		if ( 0 <= nDstTab )	// タブの上にカーソルがある
@@ -450,8 +448,8 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 			lpCursorName = nullptr;	// 開始時カーソル指定
 
 			// ドラッグ開始時のタブ位置で移動先タブを再計算
-			for( nDstTab = 0; m_nTabBorderArray[ nDstTab ] != 0; nDstTab++ ){
-				if( hitinfo.pt.x < m_nTabBorderArray[ nDstTab ] ){
+			for( nDstTab = 0; m_tabBorders[ nDstTab ] != 0; nDstTab++ ){
+				if( hitinfo.pt.x < m_tabBorders[ nDstTab ] ){
 					break;
 				}
 			}
@@ -480,15 +478,15 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 
 					// 今回の WM_MOUSEMOVE が移動後のタブ上で発生したかのように偽装してマウスオーバーハイライトも移動する
 					TabCtrl_GetItemRect(m_hwndTab, nDstTab, &rc);
-					DefTabWndProc( m_hwndTab, WM_MOUSEMOVE, wParam, MAKELPARAM((rc.left + rc.right) / 2, HIWORD(lParam)) );
+					::DefSubclassProc(m_hwndTab, WM_MOUSEMOVE, modifiers, MAKELPARAM((rc.left + rc.right) / 2, point.y));
 				}
 			}
 		}
 		else
 		{
-			if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+			if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 			{
-				HWND hwndAncestor;
+				cxx::WindowMessage::Handle hwndAncestor;
 				POINT ptCursor;
 
 				::GetCursorPos( &ptCursor );
@@ -504,7 +502,7 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 		}
 		if( lpCursorName )
 		{
-			hInstance = (lpCursorName == IDC_NO)? nullptr: ::GetModuleHandle( nullptr );
+			const auto hInstance = (lpCursorName == IDC_NO)? nullptr: ::GetModuleHandle( nullptr );
 			::SetCursor( ::LoadCursor( hInstance, lpCursorName ) );
 		}
 		else
@@ -521,15 +519,15 @@ LRESULT CTabWnd::OnTabMouseMove( WPARAM wParam, LPARAM lParam )
 }
 
 /*! タブ部 WM_TIMER 処理 */
-LRESULT CTabWnd::OnTabTimer( WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CTabWnd::OnTabTimer(UINT_PTR timerId)
 {
-	if( wParam == 1 )
+	if( m_tabHoverTimer.Matches(timerId) )
 	{
 		// カーソルがタブ外にある場合にも WM_MOUSEMOVE を送る
 		TCHITTESTINFO	hitinfo;
 		::GetCursorPos( &hitinfo.pt );
 		::ScreenToClient( m_hwndTab, &hitinfo.pt );
-		int nDstTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
+		int nDstTab = TabCtrl_HitTest( m_hwndTab, &hitinfo );
 		if( nDstTab < 0 )
 			::SendMessageAny( m_hwndTab, WM_MOUSEMOVE, 0, MAKELONG( hitinfo.pt.x, hitinfo.pt.y ) );
 	}
@@ -537,59 +535,42 @@ LRESULT CTabWnd::OnTabTimer( WPARAM wParam, [[maybe_unused]] LPARAM lParam )
 	return 0L;
 }
 
-/*! タブ部 WM_CAPTURECHANGED 処理 */
-LRESULT CTabWnd::OnTabCaptureChanged( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+void CTabWnd::ResetGesture() noexcept
 {
-	if( m_eDragState != DRAG_NONE )
-		m_eDragState = DRAG_NONE;
-	return 0L;
+	const bool wasDragging = m_eDragState == DRAG_DRAG;
+	m_eDragState = DRAG_NONE;
+	m_nSrcTab = -1;
+	m_nTabCloseCapture = -1;
+	m_tabBorders.clear();
+	if (wasDragging && m_hwndTab)
+		ApiWrap::Tooltip_Activate(TabCtrl_GetToolTips(m_hwndTab), TRUE);
 }
 
-/*! タブ部 WM_RBUTTONDOWN 処理 */
-LRESULT CTabWnd::OnTabRButtonDown( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+void CTabWnd::BreakDrag() noexcept
 {
-	BreakDrag();	// 2006.01.28 ryoji ドラッグ状態を解除する(関数化)
-
-	return 0L;	// 2006.01.28 ryoji OnTabMButtonDown にあわせて 0 を返すように変更
+	// WM_CAPTURECHANGED is synchronous. Publish the terminal state first.
+	ResetGesture();
+	if (m_hwndTab && ::GetCapture() == m_hwndTab) ::ReleaseCapture();
 }
 
-/*! タブ部 WM_RBUTTONUP 処理 */
-LRESULT CTabWnd::OnTabRButtonUp( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+void CTabWnd::CompleteProjectedGesture(int index, ProjectedAction action) noexcept
 {
-	// 2006.01.28 ryoji タブのカスタムメニュー表示コマンドを実行する(関数化)
-	return ExecTabCommand( F_CUSTMENU_BASE + CUSTMENU_INDEX_FOR_TABWND, MAKEPOINTS(lParam) );
-}
+	// ReleaseCapture and the action can each replace the entire projection.
+	// Pair the identity with its handler before either reentrant call.
+	const auto control = m_hwndTab;
+	std::string input;
+	std::function<void(std::string_view)> deliver;
+	const bool ready = index >= 0 && static_cast<std::size_t>(index) < m_editorProjection.size()
+		&& platform::foundation::CallbackBoundary::Try([&] {
+			input = m_editorProjection[index].inputId;
+			deliver = action == ProjectedAction::Select ? m_selectProjectedEditor : m_closeProjectedEditor;
+		});
+	BreakDrag();
+	if (ready && deliver && platform::foundation::CallbackBoundary::Try([&] { deliver(input); })) return;
 
-/*! タブ部 WM_MBUTTONDOWN 処理
-	@date 2006.01.28 ryoji 新規作成
-*/
-LRESULT CTabWnd::OnTabMButtonDown( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
-{
-	BreakDrag();	// 2006.01.28 ryoji ドラッグ状態を解除する(関数化)
-
-	return 0L;	// フォーカスがタブに移らないよう、ここでは 0 を返す
-}
-
-/*! タブ部 WM_MBUTTONUP 処理
-	@date 2006.01.28 ryoji 新規作成
-*/
-LRESULT CTabWnd::OnTabMButtonUp( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
-{
-	// ウィンドウを閉じるコマンドを実行する
-	return ExecTabCommand( F_WINCLOSE, MAKEPOINTS(lParam) );
-}
-
-/*! タブ部 WM_NOTIFY 処理
-
-	@date 2005.09.01 ryoji 関数化
-	@date 2006.10.31 ryoji ツールチップのフルパス名を簡易表示する
-	@date 2007.12.06 ryoji ツールチップ処理をOnNotify()に移動（タブをTCS_TOOLTIPSスタイル化）
-*/
-
-LRESULT CTabWnd::OnTabNotify( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
-{
-	// ツールチップ処理削除	// 2007.12.06 ryoji
-	return 1L;
+	// Failure is terminal, including a throwing callback copy. Repaint the last
+	// committed projection without falling through to the native close command.
+	if (control && ::IsWindow(control)) ::InvalidateRect(control, nullptr, FALSE);
 }
 
 /*! @brief タブ順序変更処理
@@ -604,8 +585,8 @@ LRESULT CTabWnd::OnTabNotify( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] L
 BOOL CTabWnd::ReorderTab( int nSrcTab, int nDstTab )
 {
 	TCITEM		tcitem;
-	HWND		hwndSrc;	// 移動元ウィンドウ
-	HWND		hwndDst;	// 移動先ウィンドウ
+	cxx::WindowMessage::Handle		hwndSrc;	// 移動元ウィンドウ
+	cxx::WindowMessage::Handle		hwndDst;	// 移動先ウィンドウ
 
 	if( 0 > nSrcTab || 0 > nDstTab || nSrcTab == nDstTab )
 		return FALSE;
@@ -614,12 +595,12 @@ BOOL CTabWnd::ReorderTab( int nSrcTab, int nDstTab )
 	tcitem.mask   = TCIF_PARAM;
 	tcitem.lParam = 0;
 	TabCtrl_GetItem( m_hwndTab, nSrcTab, &tcitem );
-	hwndSrc = (HWND)tcitem.lParam;
+	hwndSrc = cxx::WindowMessage::Sender(tcitem.lParam);
 
 	tcitem.mask   = TCIF_PARAM;
 	tcitem.lParam = 0;
 	TabCtrl_GetItem( m_hwndTab, nDstTab, &tcitem );
-	hwndDst = (HWND)tcitem.lParam;
+	hwndDst = cxx::WindowMessage::Sender(tcitem.lParam);
 
 	//	2007.07.07 genta CShareData::ReorderTabとして独立
 	if( ! CAppNodeManager::getInstance()->ReorderTab( hwndSrc, hwndDst ) ){
@@ -631,11 +612,11 @@ BOOL CTabWnd::ReorderTab( int nSrcTab, int nDstTab )
 void CTabWnd::BroadcastRefreshToGroup()
 {
 	// 再表示メッセージをブロードキャストする。
-	int nGroup = CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )->GetGroup();
+	int nGroup = CAppNodeGroupHandle( GetParentHwnd() );
 	CAppNodeGroupHandle(nGroup).PostMessageToAllEditors(
 		MYWM_TAB_WINDOW_NOTIFY,
-		(WPARAM)TWNT_REFRESH,
-		(LPARAM)FALSE,
+		cxx::WindowMessage::ToWord(TWNT_REFRESH),
+		FALSE,
 		GetParentHwnd()
 	);
 }
@@ -648,36 +629,37 @@ void CTabWnd::BroadcastRefreshToGroup()
 	@date 2007.06.20 ryoji 新規作成
 	@date 2007.11.30 ryoji 強制的なアクティブ化戻しを追加して最大化時のタブ分離の封印を解除
 */
-BOOL CTabWnd::SeparateGroup( HWND hwndSrc, HWND hwndDst, POINT ptDrag, POINT ptDrop )
+BOOL CTabWnd::SeparateGroup( cxx::WindowMessage::Handle hwndSrc, cxx::WindowMessage::Handle hwndDst, POINT ptDrag, POINT ptDrop )
 {
-	HWND hWnd = GetParentHwnd();
+	cxx::WindowMessage::Handle hWnd = GetParentHwnd();
 	EditNode* pTopEditNode = CAppNodeGroupHandle(0).GetEditNodeAt(0);
 	if( pTopEditNode == nullptr )
 		return FALSE;
-	if( hWnd != pTopEditNode->m_hWnd || hWnd != ::GetForegroundWindow() )
+	if( hWnd != pTopEditNode->GetHwnd() || hWnd != ::GetForegroundWindow() )
 		return FALSE;
-	if(	hWnd != CAppNodeManager::getInstance()->GetEditNode(hwndSrc)->GetGroup().GetTopEditNode()->GetHwnd() )
+	if(	hWnd != EditNode::GetSafeHwnd(CAppNodeGroupHandle(hwndSrc).GetTopEditNode()) )
 		return FALSE;
-	if( hwndDst != nullptr && hwndDst != CAppNodeManager::getInstance()->GetEditNode(hwndDst)->GetGroup().GetTopEditNode()->GetHwnd() )
+	if( hwndDst != nullptr && hwndDst != EditNode::GetSafeHwnd(CAppNodeGroupHandle(hwndDst).GetTopEditNode()) )
 		return FALSE;
 	if( hwndSrc == hwndDst )
 		return TRUE;
 
 	EditNode* pSrcEditNode = CAppNodeManager::getInstance()->GetEditNode( hwndSrc );
+	if (!pSrcEditNode) return FALSE;
 	EditNode* pDstEditNode = CAppNodeManager::getInstance()->GetEditNode( hwndDst );
-	int showCmdRestore = pDstEditNode? pDstEditNode->m_showCmdRestore: SW_SHOWNA;
+	int showCmdRestore = pDstEditNode? pDstEditNode->RestoreCommand(): SW_SHOWNA;
 
 	// グループ変更するウィンドウが先頭ウィンドウなら次のウィンドウを可視にする（手前には出さない）
 	// そうでなければ新規グループになる場合に別ウィンドウよりは手前に表示されるよう不可視のまま先頭ウィンドウのすぐ後ろにもってきておく
-	HWND hwndTop = CAppNodeManager::getInstance()->GetEditNode(hwndSrc)->GetGroup().GetTopEditNode()->GetHwnd();
+	cxx::WindowMessage::Handle hwndTop = EditNode::GetSafeHwnd(CAppNodeGroupHandle(hwndSrc).GetTopEditNode());
 	bool bSrcIsTop = ( hwndSrc == hwndTop );
 	if( bSrcIsTop )
 	{
-		EditNode* pNextEditNode = CAppNodeGroupHandle(pSrcEditNode->m_nGroup).GetEditNodeAt( 1 );
+		EditNode* pNextEditNode = CAppNodeGroupHandle(pSrcEditNode->GroupId()).GetEditNodeAt( 1 );
 		if( pNextEditNode != nullptr )
 		{
 			DWORD_PTR dwResult;
-			::SendMessageTimeout( pNextEditNode->m_hWnd, MYWM_TAB_WINDOW_NOTIFY, TWNT_WNDPL_ADJUST, (LPARAM)nullptr,
+			::SendMessageTimeout( pNextEditNode->GetHwnd(), MYWM_TAB_WINDOW_NOTIFY, TWNT_WNDPL_ADJUST, 0,
 									SMTO_ABORTIFHUNG | SMTO_BLOCK, 10000, &dwResult );
 		}
 	}
@@ -755,7 +737,7 @@ BOOL CTabWnd::SeparateGroup( HWND hwndSrc, HWND hwndDst, POINT ptDrag, POINT ptD
 		if( bSrcIsTop )
 		{	// 先頭ウィンドウの既存グループへの移動
 			// 移動先の WS_EX_TOPMOST 状態を引き継ぐ
-			HWND hWndInsertAfter = (::GetWindowLongPtr( hwndDst, GWL_EXSTYLE ) & WS_EX_TOPMOST)? HWND_TOPMOST: HWND_NOTOPMOST;
+			cxx::WindowMessage::Handle hWndInsertAfter = (::GetWindowLongPtr( hwndDst, GWL_EXSTYLE ) & WS_EX_TOPMOST)? HWND_TOPMOST: HWND_NOTOPMOST;
 			::SetWindowPos( hwndSrc, hWndInsertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
 
 			// ウィンドウを移動先に表示する
@@ -772,8 +754,8 @@ BOOL CTabWnd::SeparateGroup( HWND hwndSrc, HWND hwndDst, POINT ptDrag, POINT ptD
 	for( int group = 0; group < int(std::size(notifygroups)); group++ ){
 		CAppNodeGroupHandle(notifygroups[group]).PostMessageToAllEditors(
 			MYWM_TAB_WINDOW_NOTIFY,
-			(WPARAM)TWNT_REFRESH,
-			(LPARAM)bSrcIsTop,
+			cxx::WindowMessage::ToWord(TWNT_REFRESH),
+			cxx::WindowMessage::ToLong(bSrcIsTop),
 			nullptr
 		);
 	}
@@ -786,10 +768,10 @@ BOOL CTabWnd::SeparateGroup( HWND hwndSrc, HWND hwndDst, POINT ptDrag, POINT ptD
 	//   ・元に戻すサイズが最大化のウィンドウに対するSW_SHOWNOACTIVATE操作
 	// Windowsのアクティブウィンドウはスレッド単位に管理されるので複数のウィンドウがアクティブになっている場合がある。
 	pTopEditNode = CAppNodeGroupHandle(0).GetEditNodeAt(0);	// 全体の先頭ウィンドウ情報を取得
-	HWND hwndLastTop = pTopEditNode? pTopEditNode->m_hWnd: nullptr;
+	cxx::WindowMessage::Handle hwndLastTop = pTopEditNode? pTopEditNode->GetHwnd(): nullptr;
 	if( hwndLastTop != hwndTop )
 	{
-		HWND hwndFore = ::GetForegroundWindow();
+		cxx::WindowMessage::Handle hwndFore = ::GetForegroundWindow();
 		if( hwndFore == hwndTop )
 		{	// 元の先頭ウィンドウが手前なのに最後にアクティブ化されたのが別ウィンドウになっている
 			// 内部的な先頭ウィンドウを手前に出して状態整合（元の先頭ウィンドウは一旦非アクティブにする）
@@ -820,18 +802,12 @@ LRESULT CTabWnd::ExecTabCommand( int nId, POINTS pts )
 	TCHITTESTINFO	hitinfo;
 	hitinfo.pt.x = pts.x;
 	hitinfo.pt.y = pts.y;
-	int nTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
+	int nTab = TabCtrl_HitTest( m_hwndTab, &hitinfo );
 	if( nTab < 0 )
 		return 1L;
 	if (HasEditorProjection()) {
 		if (nId != F_WINCLOSE || nTab >= static_cast<int>(m_editorProjection.size())) return 1L;
-		const auto inputId = m_editorProjection[nTab].inputId;
-		try {
-			if (m_closeProjectedEditor) {
-				auto close = m_closeProjectedEditor;
-				close(inputId);
-			}
-		} catch (...) {}
+		CompleteProjectedGesture(nTab, ProjectedAction::Close);
 		return 0L;
 	}
 
@@ -841,42 +817,38 @@ LRESULT CTabWnd::ExecTabCommand( int nId, POINTS pts )
 	tcitem.lParam = 0;
 	if( !TabCtrl_GetItem( m_hwndTab, nTab, &tcitem ) )
 		return 1L;
-	HWND hWnd = (HWND)tcitem.lParam;
+	cxx::WindowMessage::Handle hWnd = cxx::WindowMessage::Sender(tcitem.lParam);
 
 	// 対象ウインドウをアクティブにする。
 	ShowHideWindow( hWnd, TRUE );
 
 	// コマンドを対象ウインドウに送る。
-	::PostMessageCmd( hWnd, WM_COMMAND, MAKEWPARAM( nId, 0 ), (LPARAM)nullptr );
+	::PostMessageCmd( hWnd, WM_COMMAND, MAKEWPARAM( nId, 0 ), 0 );
 
 	return 0L;
 }
 
-CTabWnd::CTabWnd()
-: CWnd(L"::CTabWnd")
+CTabWnd::CTabWnd(CEditWnd& owner)
+	: CWnd(L"::CTabWnd")
+	, m_owner(owner)
 {
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
-
-	gm_pOldWndProc = nullptr;
-
-	return;
+	// The parent is still being constructed. Access it only after Open.
 }
 
 CTabWnd::~CTabWnd()
 {
-	return;
+	Close();
 }
 
 /* ウィンドウ オープン */
-HWND CTabWnd::Open( HINSTANCE hInstance, HWND hwndParent )
+cxx::WindowMessage::Handle CTabWnd::Open( HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent )
 {
+	if (GetHwnd()) return GetHwnd();
 	LPCWSTR pszClassName = L"CTabWnd";
 
 	/* 初期化 */
 	m_hwndTab    = nullptr;
 	m_hFont      = nullptr;
-	gm_pOldWndProc = nullptr;
 	m_hwndToolTip = nullptr;
 	m_bVisualStyle = ::IsVisualStyle();	// 2007.04.01 ryoji
 	m_eDragState = DRAG_NONE;	//	2005.09.29 ryoji
@@ -925,6 +897,8 @@ HWND CTabWnd::Open( HINSTANCE hInstance, HWND hwndParent )
 		nullptr								// handle to menu, or child-window identifier
 	);
 
+	if (!GetHwnd()) return nullptr;
+
 	//タブウインドウを作成する。
 	m_hwndTab = ::CreateWindow(
 		WC_TABCONTROL,
@@ -942,31 +916,31 @@ HWND CTabWnd::Open( HINSTANCE hInstance, HWND hwndParent )
 		GetAppInstance(),
 		(LPVOID)nullptr
 		);
-	if( m_hwndTab )
+	if (!m_hwndTab || !::SetWindowSubclass(m_hwndTab, TabWndProc, TabControlSubclassId,
+		reinterpret_cast<DWORD_PTR>(this))) {
+		Close();
+		return nullptr;
+	}
 	{
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( m_hwndTab, GWLP_USERDATA, (LONG_PTR) this );
-		gm_pOldWndProc = (WNDPROC)::SetWindowLongPtr( m_hwndTab, GWLP_WNDPROC, (LONG_PTR) TabWndProc );
-
 		//スタイルを変更する。
 		UINT lngStyle;
 		lngStyle = (UINT)::GetWindowLongPtr( m_hwndTab, GWL_STYLE );
 		//	Feb. 14, 2004 MIK マルチライン化の変更混入戻し
 		lngStyle &= ~(TCS_BUTTONS | TCS_MULTILINE);
-		if( m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine ){
+		if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine ){
 			lngStyle |= TCS_MULTILINE;
 		}else{
 			lngStyle |= TCS_SINGLELINE;
 		}
-		m_bMultiLine = m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine;
+		m_bMultiLine = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine;
 		lngStyle |= TCS_TABS | TCS_FOCUSNEVER | TCS_FIXEDWIDTH | TCS_FORCELABELLEFT;	// 2006.01.28 ryoji
 		//lngStyle &= ~(TCS_BUTTONS | TCS_SINGLELINE);	//2004.01.31
 		//lngStyle |= TCS_TABS | TCS_MULTILINE;
 		::SetWindowLongPtr( m_hwndTab, GWL_STYLE, lngStyle );
-		TabCtrl_SetItemSize( m_hwndTab, MAX_TABITEM_WIDTH, TAB_ITEM_HEIGHT );	// 2006.01.28 ryoji
+		TabCtrl_SetItemSize( m_hwndTab, DpiScaleX(m_owner.GetShareData()->CommonSettings().m_sTabBar.m_nTabMaxWidth), TAB_ITEM_HEIGHT );	// 2006.01.28 ryoji
 
 		// タブのツールチップスタイルを変更する	// 2007.12.06 ryoji
-		HWND hwndToolTips;
+		cxx::WindowMessage::Handle hwndToolTips;
 		hwndToolTips = TabCtrl_GetToolTips( m_hwndTab );
 		lngStyle = (UINT)::GetWindowLongPtr( hwndToolTips, GWL_STYLE );
 		lngStyle |= TTS_ALWAYSTIP | TTS_NOPREFIX;	// 従来通りTTS_ALWAYSTIPにしておく
@@ -974,10 +948,10 @@ HWND CTabWnd::Open( HINSTANCE hInstance, HWND hwndParent )
 
 		/* 表示用フォント */
 		/* LOGFONTの初期化 */
-		m_lf = m_pShareData->m_Common.m_sTabBar.m_lf;
+		m_lf = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_lf;
 		m_hFont = ::CreateFontIndirect( &m_lf );
 		/* フォント変更 */
-		::SendMessageAny( m_hwndTab, WM_SETFONT, (WPARAM)m_hFont, MAKELPARAM(TRUE, 0) );
+		::SendMessageAny( m_hwndTab, WM_SETFONT, cxx::WindowMessage::ToWord(m_hFont), MAKELPARAM(TRUE, 0) );
 
 		//ツールチップを作成する。（タブではなく「閉じる」などのボタン用）
 		//	2005.08.11 ryoji 「重ねて表示」のZ-orderがおかしくなるのでTOPMOST指定を解除
@@ -1029,10 +1003,10 @@ HWND CTabWnd::Open( HINSTANCE hInstance, HWND hwndParent )
 
 void CTabWnd::UpdateStyle()
 {
-	if( m_bMultiLine != m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine ){
-		m_bMultiLine = m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine;
+	if( m_bMultiLine != m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine ){
+		m_bMultiLine = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine;
 		UINT lngStyle = (UINT)::GetWindowLongPtr( m_hwndTab, GWL_STYLE );
-		if( m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine ){
+		if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine ){
 			lngStyle |= TCS_MULTILINE;
 		}else{
 			lngStyle &= ~TCS_MULTILINE;
@@ -1074,16 +1048,6 @@ void CTabWnd::Close( void )
 	m_closeProjectedEditor = {};
 	if( GetHwnd() )
 	{
-		if( gm_pOldWndProc )
-		{
-			// Modified by KEITA for WIN64 2003.9.6
-			::SetWindowLongPtr( m_hwndTab, GWLP_WNDPROC, (LONG_PTR)gm_pOldWndProc );
-			gm_pOldWndProc = nullptr;
-		}
-		
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( m_hwndTab, GWLP_USERDATA, (LONG_PTR)nullptr );
-
 		if( m_hwndToolTip )
 		{
 			::DestroyWindow( m_hwndToolTip );
@@ -1095,7 +1059,7 @@ void CTabWnd::Close( void )
 }
 
 //WM_SIZE処理
-LRESULT CTabWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CTabWnd::OnSize( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	if( nullptr == GetHwnd() || nullptr == m_hwndTab ) return 0L;
 
@@ -1109,11 +1073,16 @@ LRESULT CTabWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg,
 }
 
 //WM_DSESTROY処理
-LRESULT CTabWnd::OnDestroy( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CTabWnd::OnDestroy( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
+	(void)hwnd; // The timers retain the handles used at registration.
+	m_tabHoverTimer.Stop();
+	BreakDrag();
+	m_tabBackBuffer.Reset();
 	//タブコントロールを削除
 	if( m_hwndTab )
 	{
+		::RemoveWindowSubclass(m_hwndTab, TabWndProc, TabControlSubclassId);
 		::DestroyWindow( m_hwndTab );
 		m_hwndTab = nullptr;
 	}
@@ -1132,9 +1101,9 @@ LRESULT CTabWnd::OnDestroy( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unuse
 		m_hIml = nullptr;
 	}
 
-	::KillTimer( hwnd, 1 );	//	2006.02.01 ryoji
+	m_barHoverTimer.Stop();	//	2006.02.01 ryoji
 
-	_SetHwnd(nullptr);
+	DetachWindow();
 
 	return 0L;
 }
@@ -1142,7 +1111,7 @@ LRESULT CTabWnd::OnDestroy( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unuse
 /*! WM_LBUTTONDBLCLK処理
 	@date 2006.03.26 ryoji 新規作成
 */
-LRESULT CTabWnd::OnLButtonDblClk( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnLButtonDblClk( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	RECT client{};
 	RECT preview{};
@@ -1156,14 +1125,14 @@ LRESULT CTabWnd::OnLButtonDblClk( [[maybe_unused]] HWND hwnd, [[maybe_unused]] U
 		return 0L;
 	}
 	// 新規作成コマンドを実行する
-	::SendMessageCmd( GetParentHwnd(), WM_COMMAND, MAKEWPARAM( F_FILENEW, 0 ), (LPARAM)nullptr );
+	::SendMessageCmd( GetParentHwnd(), WM_COMMAND, MAKEWPARAM( F_FILENEW, 0 ), 0 );
 	return 0L;
 }
 
 /*!	WM_CAPTURECHANGED処理
 	@date 2006.11.30 ryoji 新規作成
 */
-LRESULT CTabWnd::OnCaptureChanged( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CTabWnd::OnCaptureChanged( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	if( m_eCaptureSrc != CAPT_NONE ) {
 		if (m_eCaptureSrc == CAPT_MARKDOWN_PREVIEW && GetHwnd() != nullptr) {
@@ -1188,7 +1157,7 @@ LRESULT CTabWnd::OnCaptureChanged( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 	@date 2006.11.30 ryoji タブ一覧ボタンクリック関数を廃止して処理取り込み
 	                       閉じるボタン上ならキャプチャ開始
 */
-LRESULT CTabWnd::OnLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnLButtonDown( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	POINT pt;
 	RECT rc;
@@ -1236,7 +1205,7 @@ LRESULT CTabWnd::OnLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UIN
 /*!	WM_LBUTTONUP処理
 	@date 2006.11.30 ryoji 新規作成
 */
-LRESULT CTabWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnLButtonUp( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	POINT pt;
 	RECT rc;
@@ -1254,7 +1223,7 @@ LRESULT CTabWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 			if (::PtInRect(&rcBtn, pt))
 			{
 				::PostMessageAny(GetParentHwnd(), WM_COMMAND,
-					MAKEWPARAM(F_TOGGLE_MARKDOWN_PREVIEW, 0), (LPARAM)nullptr);
+					MAKEWPARAM(F_TOGGLE_MARKDOWN_PREVIEW, 0), 0);
 			}
 			::InvalidateRect(GetHwnd(), &rcBtn, FALSE);
 		}
@@ -1265,9 +1234,9 @@ LRESULT CTabWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 			if( ::PtInRect( &rcBtn, pt ) )
 			{
 				int nId;
-				if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+				if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 				{
-					if( !m_pShareData->m_Common.m_sTabBar.m_bTab_CloseOneWin )
+					if( !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTab_CloseOneWin )
 					{
 						nId = F_WINCLOSE;	// 閉じる（タイトルバーの閉じるボタンは編集の全終了）
 					}
@@ -1280,7 +1249,7 @@ LRESULT CTabWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 				{
 					nId = F_EXITALLEDITORS;	// 編集の全終了（タイトルバーの閉じるボタンは１個だけ閉じる）
 				}
-				::PostMessageAny( GetParentHwnd(), WM_COMMAND, MAKEWPARAM( nId, 0 ), (LPARAM)nullptr );
+				::PostMessageAny( GetParentHwnd(), WM_COMMAND, MAKEWPARAM( nId, 0 ), 0 );
 			}
 		}
 
@@ -1296,7 +1265,7 @@ LRESULT CTabWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 	@date 2006.02.01 ryoji 新規作成
 	@date 2006.11.30 ryoji タブ一覧ボタンクリック関数を廃止して処理取り込み
 */
-LRESULT CTabWnd::OnRButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnRButtonDown( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	POINT pt;
 	RECT rc;
@@ -1322,19 +1291,24 @@ LRESULT CTabWnd::OnRButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UIN
 /*!	WM_MEASUREITEM処理
 	@date 2006.02.01 ryoji 新規作成
 */
-LRESULT CTabWnd::OnMeasureItem( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnMeasureItem( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
-	MEASUREITEMSTRUCT* lpmis = (MEASUREITEMSTRUCT*)lParam;
+	auto* const lpmis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+	if (!lpmis) return 0L;
 	if( lpmis->CtlType == ODT_MENU )
 	{
-		TABMENU_DATA* pData = (TABMENU_DATA*)lpmis->itemData;
+		const auto* const pData = reinterpret_cast<const TabMenuEntry*>(lpmis->itemData);
+		if (!pData) return 0L;
 
-		HDC hdc = ::GetDC( hwnd );
-		HFONT hFont = CreateMenuFont();
-		HFONT hFontOld = (HFONT)::SelectObject( hdc, hFont );
+		cxx::ResourceHolder<&::ReleaseDC> hdc(hwnd);
+		hdc = ::GetDC(hwnd);
+		if (!hdc) return 0L;
+		cxx::ResourceHolder<&::DeleteObject, HFONT> hFont(CreateMenuFont());
+		cxx::ResourceHolder<&::SelectObject> previous(hdc.get());
+		if (hFont) previous = ::SelectObject(hdc, hFont.get());
 
-		SIZE size;
-		::GetTextExtentPoint32W(hdc, PSZ_ARGS(pData->szText), &size);
+		SIZE size{};
+		::GetTextExtentPoint32W(hdc, PSZ_ARGS(pData->Label()), &size);
 
 		int cxIcon = CX_SMICON;
 		int cyIcon = CY_SMICON;
@@ -1346,9 +1320,6 @@ LRESULT CTabWnd::OnMeasureItem( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_u
 		lpmis->itemHeight = ::GetSystemMetrics( SM_CYMENU );
 		lpmis->itemWidth = (cxIcon + DpiScaleX(8)) + size.cx;
 
-		::SelectObject( hdc, hFontOld );
-		::DeleteObject( hFont );
-		::ReleaseDC( hwnd, hdc );
 	}
 
 	return 0L;
@@ -1358,13 +1329,15 @@ LRESULT CTabWnd::OnMeasureItem( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_u
 	@date 2006.02.01 ryoji 新規作成
 	@date 2012.04.14 syat タブのオーナードロー追加
 */
-LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
-	DRAWITEMSTRUCT* lpdis = (DRAWITEMSTRUCT*)lParam;
+	const auto* const lpdis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+	if (!lpdis) return 0L;
 	if( lpdis->CtlType == ODT_MENU )
 	{
 		// タブ一覧メニューを描画する
-		TABMENU_DATA* pData = (TABMENU_DATA*)lpdis->itemData;
+		const auto* const pData = reinterpret_cast<const TabMenuEntry*>(lpdis->itemData);
+		if (!pData) return 0L;
 
 		//描画対象
 		HDC hdc = lpdis->hDC;
@@ -1394,26 +1367,25 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		if( nullptr != m_hIml )
 		{
 			ImageList_GetIconSize( m_hIml, &cxIcon, &cyIcon );
-			if( 0 <= pData->iImage )
+			if( 0 <= pData->Image() )
 			{
 				int top = rcItem.top + ( rcItem.bottom - rcItem.top - cyIcon ) / 2;
-				ImageList_Draw( m_hIml, pData->iImage, lpdis->hDC, rcItem.left + DpiScaleX(2), top, ILD_TRANSPARENT );
+				ImageList_Draw( m_hIml, pData->Image(), lpdis->hDC, rcItem.left + DpiScaleX(2), top, ILD_TRANSPARENT );
 			}
 		}
 
 		// テキスト描画
 		gr.PushTextForeColor( clrText );
 		gr.SetTextBackTransparent(true);
-		HFONT hFont = CreateMenuFont();
-		gr.PushMyFont(hFont);
+		cxx::ResourceHolder<&::DeleteObject, HFONT> hFont(CreateMenuFont());
+		if (hFont) gr.PushMyFont(hFont.get());
 		RECT rcText = rcItem;
 		rcText.left += (cxIcon + DpiScaleX(8));
 
-		::DrawText( gr, pData->szText, -1, &rcText, DT_SINGLELINE | DT_LEFT | DT_VCENTER );
+		::DrawText( gr, pData->Label(), -1, &rcText, DT_SINGLELINE | DT_LEFT | DT_VCENTER );
 
 		gr.PopTextForeColor();
-		gr.PopMyFont();
-		::DeleteObject( hFont );
+		if (hFont) gr.PopMyFont();
 
 		// チェック状態なら外枠描画
 		if( lpdis->itemState & ODS_CHECKED )
@@ -1426,7 +1398,7 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 	else if( lpdis->CtlType == ODT_TAB ) {
 		// タブを描画する
 		int nTabIndex = lpdis->itemID;
-		HWND hwndItem = lpdis->hwndItem;
+		cxx::WindowMessage::Handle hwndItem = lpdis->hwndItem;
 		TCITEM item;
 		WCHAR szBuf[256];
 		int nSelIndex = TabCtrl_GetCurSel(m_hwndTab);
@@ -1451,27 +1423,25 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		if( IsDarkModeActive() ) {
 			const auto palette = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark);
 			const COLORREF background = bSelected
-				? palette.canvas.ToColorRef()
-				: (bHotTracked ? palette.raised.ToColorRef() : palette.panel.ToColorRef());
+				? palette.Color(theme::ColorRole::Canvas).ToColorRef()
+				: (bHotTracked ? palette.Color(theme::ColorRole::Raised).ToColorRef() : palette.Color(theme::ColorRole::Panel).ToColorRef());
 			::MyFillRect(gr, rcItem, background);
 			if (bSelected) {
 				RECT accentBand = rcItem;
 				accentBand.bottom = accentBand.top + DpiScaleY(2);
-				::MyFillRect(gr, accentBand, palette.accent.ToColorRef());
+				::MyFillRect(gr, accentBand, palette.Color(theme::ColorRole::Accent).ToColorRef());
 			}
 			if (!bSelected && nTabIndex + 1 < nTabCount) {
 				RECT separator = rcItem;
 				separator.left = separator.right - DpiScaleX(1);
 				separator.top += DpiScaleY(6);
 				separator.bottom -= DpiScaleY(6);
-				::MyFillRect(gr, separator, palette.border.ToColorRef());
+				::MyFillRect(gr, separator, palette.Color(theme::ColorRole::Border).ToColorRef());
 			}
 		} else if( !IsVisualStyle() ) {
 			::MyFillRect( gr, rcItem, COLOR_BTNFACE );
 		}else{
-			int iPartId = TABP_TABITEM;
-			int iStateId = TIS_NORMAL;
-			HTHEME hTheme = ::OpenThemeData( m_hwndTab, L"TAB" );
+			cxx::ResourceHolder<&::CloseThemeData> hTheme(::OpenThemeData(m_hwndTab, L"TAB"));
 			if( hTheme ) {
 				if( !bSelected ){
 					::InflateRect( &rcFullItem, DpiScaleX(2), DpiScaleY(2) );
@@ -1482,8 +1452,9 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 					}
 				}
 				RECT rcBk(rcFullItem);
+				const int iStateId = bSelected ? TIS_SELECTED : (bHotTracked ? TIS_HOT : TIS_NORMAL);
+				int iPartId;
 				if( bSelected ){
-					iStateId = TIS_SELECTED;
 					if( nTabIndex == 0 ){
 						if( nTabIndex == nTabCount - 1 ){
 							iPartId = TABP_TOPTABITEMBOTHEDGE;
@@ -1498,7 +1469,6 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 				}else{
 					rcFullItem.top += DpiScaleY(2);
 					rcBk.top += DpiScaleY(2);
-					iStateId = bHotTracked ? TIS_HOT : TIS_NORMAL;
 					if( nTabIndex == 0 ){
 						if( nTabIndex == nTabCount - 1 ){
 							iPartId = TABP_TABITEMBOTHEDGE;
@@ -1520,7 +1490,7 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		}
 
 		const UINT dpi = GetHwnd() == nullptr ? 96U : ::GetDpiForWindow(GetHwnd());
-		EDispTabClose bDispTabClose = m_pShareData->m_Common.m_sTabBar.m_bDispTabClose;
+		EDispTabClose bDispTabClose = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabClose;
 		const bool bDrawTabCloseBtn = bDispTabClose != DISPTABCLOSE_NO
 			&& (bSelected || bDispTabClose == DISPTABCLOSE_ALLWAYS
 				|| (bDispTabClose == DISPTABCLOSE_AUTO && nTabIndex == m_nTabHover));
@@ -1531,11 +1501,11 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		TabCtrl_GetItemRect(m_hwndTab, nTabIndex, &rcGetItemRect);
 		const auto content = tabbar::CalculateDocumentTabContentLayout(
 			{ rcGetItemRect.left, rcGetItemRect.top, rcGetItemRect.right, rcGetItemRect.bottom },
-			dpi, m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon != FALSE, bDrawTabCloseBtn || showDirty);
+			dpi, m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabIcon != FALSE, bDrawTabCloseBtn || showDirty);
 
 		// VS Code と同じ汎用ファイル Codicon を、設定が有効で収まる場合だけ描画する。
 		const COLORREF glyphColor = IsDarkModeActive()
-			? theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark).secondaryText.ToColorRef()
+			? theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark).Color(theme::ColorRole::SecondaryText).ToColorRef()
 			: ::GetSysColor(COLOR_BTNTEXT);
 		if (!content.icon.IsEmpty()) {
 			const workbench::icons::IconRect fileBox{
@@ -1550,7 +1520,7 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		COLORREF clrText;
 		if (IsDarkModeActive()) {
 			const auto palette = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark);
-			clrText = bSelected ? palette.primaryText.ToColorRef() : palette.secondaryText.ToColorRef();
+			clrText = bSelected ? palette.Color(theme::ColorRole::PrimaryText).ToColorRef() : palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 		} else {
 			clrText = ::GetSysColor(COLOR_MENUTEXT);
 		}
@@ -1597,12 +1567,13 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 	@date 2006.02.01 ryoji 新規作成
 	@date 2007.03.05 ryoji ボタンの出入りでツールチップを更新する
 */
-LRESULT CTabWnd::PaintNativeTabFrame()
+LRESULT CTabWnd::PaintNativeTabFrame() noexcept
 {
-	if( m_hwndTab == nullptr ) return 0L;
+	const auto control = m_hwndTab;
+	if (!control) return 0L;
 
 	PAINTSTRUCT paint{};
-	const HDC target = ::BeginPaint(m_hwndTab, &paint);
+	const HDC target = ::BeginPaint(control, &paint);
 	if( target == nullptr ) return 0L;
 
 	RECT client{};
@@ -1613,54 +1584,57 @@ LRESULT CTabWnd::PaintNativeTabFrame()
 		&& m_tabBackBuffer.Ensure(target, width, height);
 	const HDC dc = buffered ? m_tabBackBuffer.Dc() : target;
 
-	if( dc != nullptr ) {
-		(void)::SelectClipRgn(dc, nullptr);
-		const auto palette = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark);
-		const HBRUSH background = ::CreateSolidBrush(palette.panel.ToColorRef());
-		if( background != nullptr ) {
-			::FillRect(dc, &client, background);
-			::DeleteObject(background);
-		}
-
-		const HGDIOBJ previousFont = m_hFont == nullptr ? nullptr : ::SelectObject(dc, m_hFont);
-		const int selected = TabCtrl_GetCurSel(m_hwndTab);
-		const int count = TabCtrl_GetItemCount(m_hwndTab);
-		for( int index = 0; index < count; ++index ) {
-			RECT item{};
-			RECT visible{};
-			if( !TabCtrl_GetItemRect(m_hwndTab, index, &item)
-				|| !::IntersectRect(&visible, &client, &item) ) {
-				continue;
-			}
-
-			(void)::SelectClipRgn(dc, nullptr);
-			const COLORREF previousText = ::SetTextColor(dc,
-				index == m_nTabHover ? ::GetSysColor(COLOR_HOTLIGHT) : palette.primaryText.ToColorRef());
-			DRAWITEMSTRUCT draw{};
-			draw.CtlType = ODT_TAB;
-			draw.CtlID = static_cast<UINT>(::GetDlgCtrlID(m_hwndTab));
-			draw.itemID = static_cast<UINT>(index);
-			draw.itemAction = ODA_DRAWENTIRE;
-			draw.itemState = index == selected ? ODS_SELECTED : 0U;
-			draw.hwndItem = m_hwndTab;
-			draw.hDC = dc;
-			draw.rcItem = item;
-			(void)OnDrawItem(GetHwnd(), WM_DRAWITEM, draw.CtlID,
-				reinterpret_cast<LPARAM>(&draw));
-			(void)::SetTextColor(dc, previousText);
-		}
-		(void)::SelectClipRgn(dc, nullptr);
-		if( previousFont != nullptr && previousFont != HGDI_ERROR ) {
-			(void)::SelectObject(dc, previousFont);
-		}
-		if( buffered ) (void)m_tabBackBuffer.Present(target, client);
+	const int saved = dc ? ::SaveDC(dc) : 0;
+	if (saved) {
+		const bool complete = platform::foundation::CallbackBoundary::Try([&] { DrawNativeTabs(dc, client); });
+		::RestoreDC(dc, saved);
+		if (complete && buffered) (void)m_tabBackBuffer.Present(target, client);
 	}
-
-	::EndPaint(m_hwndTab, &paint);
+	::EndPaint(control, &paint);
 	return 0L;
 }
 
-LRESULT CTabWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+void CTabWnd::DrawNativeTabs(HDC dc, const RECT& client)
+{
+	(void)::SelectClipRgn(dc, nullptr);
+	const auto palette = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark);
+	const HBRUSH background = ::CreateSolidBrush(palette.Color(theme::ColorRole::Panel).ToColorRef());
+	if( background != nullptr ) {
+		::FillRect(dc, &client, background);
+		::DeleteObject(background);
+	}
+
+	if (m_hFont) (void)::SelectObject(dc, m_hFont);
+	const int selected = TabCtrl_GetCurSel(m_hwndTab);
+	const int count = TabCtrl_GetItemCount(m_hwndTab);
+	for( int index = 0; index < count; ++index ) {
+		RECT item{};
+		RECT visible{};
+		if( !TabCtrl_GetItemRect(m_hwndTab, index, &item)
+			|| !::IntersectRect(&visible, &client, &item) ) {
+			continue;
+		}
+
+		(void)::SelectClipRgn(dc, nullptr);
+		const COLORREF previousText = ::SetTextColor(dc,
+			index == m_nTabHover ? ::GetSysColor(COLOR_HOTLIGHT) : palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+		DRAWITEMSTRUCT draw{};
+		draw.CtlType = ODT_TAB;
+		draw.CtlID = static_cast<UINT>(::GetDlgCtrlID(m_hwndTab));
+		draw.itemID = static_cast<UINT>(index);
+		draw.itemAction = ODA_DRAWENTIRE;
+		draw.itemState = index == selected ? ODS_SELECTED : 0U;
+		draw.hwndItem = m_hwndTab;
+		draw.hDC = dc;
+		draw.rcItem = item;
+		(void)OnDrawItem(GetHwnd(), WM_DRAWITEM, draw.CtlID,
+			cxx::WindowMessage::ToLong(&draw));
+		(void)::SetTextColor(dc, previousText);
+	}
+	(void)::SelectClipRgn(dc, nullptr);
+}
+
+LRESULT CTabWnd::OnMouseMove( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	// カーソルがウィンドウ内に入ったらタイマー起動
 	// ウィンドウ外に出たらタイマー削除
@@ -1676,9 +1650,9 @@ LRESULT CTabWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unu
 	{
 		m_bHovering = bHovering;
 		if( m_bHovering )
-			::SetTimer( hwnd, 1, 200, nullptr );
+			m_bHovering = m_barHoverTimer.Arm(hwnd, 1, 200);
 		else
-			::KillTimer( hwnd, 1 );
+			m_barHoverTimer.Stop();
 	}
 
 	// カーソルがボタン上を出入りするときに再描画
@@ -1718,19 +1692,15 @@ LRESULT CTabWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unu
 	{
 		LPWSTR pszTip = nullptr;
 		if (m_bMarkdownPreviewBtnHilighted) {
-			if (const auto* editWnd = GetEditWndPtr(); editWnd != nullptr) {
-				editWnd->GetTooltipText(szText, std::size(szText), F_TOGGLE_MARKDOWN_PREVIEW);
-			} else {
-				wcscpy_s(szText, L"Markdown Preview");
-			}
+			m_owner.GetTooltipText(szText, std::size(szText), F_TOGGLE_MARKDOWN_PREVIEW);
 			pszTip = szText;
 		} else if (m_bListBtnHilighted) {
 			wcscpy_s(szText, LS(STR_TABWND_LR_INFO));
 			pszTip = szText;
 		} else if (m_bCloseBtnHilighted) {
-			if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+			if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 			{
-				if( !m_pShareData->m_Common.m_sTabBar.m_bTab_CloseOneWin )
+				if( !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTab_CloseOneWin )
 					wcscpy_s( szText, LS(STR_TABWND_CLOSETAB) );
 				else
 					wcsncpy_s(szText, LS(F_GROUPCLOSE), _TRUNCATE);
@@ -1755,9 +1725,9 @@ LRESULT CTabWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unu
 /*!	WM_TIMER処理
 	@date 2006.02.01 ryoji 新規作成
 */
-LRESULT CTabWnd::OnTimer( HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CTabWnd::OnTimer( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
-	if( wParam == 1 )
+	if( m_barHoverTimer.Matches(wParam) )
 	{
 		// カーソルがウィンドウ外にある場合にも WM_MOUSEMOVE を送る
 		POINT pt;
@@ -1781,7 +1751,7 @@ LRESULT CTabWnd::OnTimer( HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam, 
 	@date 2006.10.21 ryoji 閉じるボタンの描画処理を追加
 	@date 2007.03.27 ryoji Windowsクラシックスタイルの場合はアクティブタブの上部にトップバンドを描画する
 */
-LRESULT CTabWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CTabWnd::OnPaint( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	HDC hdc;
 	PAINTSTRUCT ps;
@@ -1795,7 +1765,7 @@ LRESULT CTabWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]
 	::GetClientRect( hwnd, &rc );
 	if( IsDarkModeActive() ){
 		const auto palette = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark);
-		::MyFillRect(gr, rc, palette.panel.ToColorRef());
+		::MyFillRect(gr, rc, palette.Color(theme::ColorRole::Panel).ToColorRef());
 	}else{
 		::MyFillRect( gr, rc, COLOR_3DFACE );
 	}
@@ -1809,7 +1779,7 @@ LRESULT CTabWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]
 	// 上側に境界線を描画する
 	if( IsDarkModeActive() ){
 		const auto palette = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark);
-		gr.SetPen(palette.border.ToColorRef());
+		gr.SetPen(palette.Color(theme::ColorRole::Border).ToColorRef());
 		::MoveToEx( gr, rc.left, rc.top, nullptr );
 		::LineTo( gr, rc.right, rc.top );
 	}else{
@@ -1822,9 +1792,9 @@ LRESULT CTabWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]
 	}
 
 	// サイズボックスを描画する
-	if (!m_pShareData->m_Common.m_sWindow.m_bDispSTATUSBAR 
-		&& !m_pShareData->m_Common.m_sWindow.m_bDispFUNCKEYWND
-		&& m_pShareData->m_Common.m_sTabBar.m_eTabPosition == TabPosition_Bottom) {
+	if (!m_owner.GetShareData()->CommonSettings().m_sWindow.m_bDispSTATUSBAR
+		&& !m_owner.GetShareData()->CommonSettings().m_sWindow.m_bDispFUNCKEYWND
+		&& m_owner.GetShareData()->CommonSettings().m_sTabBar.m_eTabPosition == TabPosition_Bottom) {
 		SizeBox_ONOFF(true);
 	}
 
@@ -1838,40 +1808,43 @@ LRESULT CTabWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]
 	@date 2005.09.01 ryoji ウィンドウ切り替えは OnTabLButtonUp() に移動
 	@date 2007.12.06 ryoji タブのツールチップ処理をOnTabNotify()から移動（タブをTCS_TOOLTIPSスタイル化）
 */
-LRESULT CTabWnd::OnNotify( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnNotify( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	// 2005.09.01 ryoji ウィンドウ切り替えは OnTabLButtonUp() に移動
-	NMHDR* pnmh = (NMHDR*)lParam;
+	const auto* const pnmh = reinterpret_cast<const NMHDR*>(lParam);
+	if (!pnmh || !m_hwndTab) return 0L;
 	if( pnmh->hwndFrom == TabCtrl_GetToolTips( m_hwndTab ) )
 	{
 		switch( pnmh->code )
 		{
 		//case TTN_NEEDTEXT:
-		case TTN_GETDISPINFO:
+		case TTN_GETDISPINFO: {
+			auto* const tip = reinterpret_cast<NMTTDISPINFOW*>(lParam);
 			if (HasEditorProjection()) {
 				const auto index = static_cast<std::size_t>(pnmh->idFrom);
 				if (index < m_editorProjection.size()) {
 					const auto& item = m_editorProjection[index];
 					const auto& text = item.tooltip.empty() ? item.title : item.tooltip;
 					wcsncpy_s(m_szTextTip, text.c_str(), _TRUNCATE);
-					((NMTTDISPINFO*)pnmh)->lpszText = m_szTextTip;
-					((NMTTDISPINFO*)pnmh)->hinst = nullptr;
+					tip->lpszText = m_szTextTip;
+					tip->hinst = nullptr;
 				}
 				return 0L;
 			}
 			// ツールチップ表示情報を設定する
 			TCITEM	tcitem;
 			tcitem.mask   = TCIF_PARAM;
-			tcitem.lParam = (LPARAM)nullptr;
+			tcitem.lParam = 0;
 			if( TabCtrl_GetItem( m_hwndTab, pnmh->idFrom, &tcitem ) )
 			{
 				EditNode* pEditNode;
-				pEditNode = CAppNodeManager::getInstance()->GetEditNode( (HWND)tcitem.lParam );
+				pEditNode = CAppNodeManager::getInstance()->GetEditNode( cxx::WindowMessage::Sender(tcitem.lParam) );
 				GetTabName( pEditNode, TRUE, FALSE, m_szTextTip, int(std::size(m_szTextTip)) );
-				((NMTTDISPINFO*)pnmh)->lpszText = m_szTextTip;	// NMTTDISPINFO::szText[80]では短い
-				((NMTTDISPINFO*)pnmh)->hinst = nullptr;
+				tip->lpszText = m_szTextTip;	// NMTTDISPINFO::szText[80]では短い
+				tip->hinst = nullptr;
 			}
 			return 0L;
+		}
 		default:
 			break;
 		}
@@ -1879,7 +1852,7 @@ LRESULT CTabWnd::OnNotify( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMs
 	return 0L;
 }
 
-ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
+ETabWindowNotifyImpact CTabWnd::TabWindowNotify( cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	if( nullptr == m_hwndTab ) return ETabWindowNotifyImpact::TabStripOnly;
 	if (HasEditorProjection()) {
@@ -1892,10 +1865,14 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 			? ETabWindowNotifyImpact::WorkbenchLayout : ETabWindowNotifyImpact::TabStripOnly;
 	}
 
+	// Only document notifications carry a frame. Refresh carries a BOOL.
+	const auto notifiedWindow =
+		(wParam == TWNT_ADD || wParam == TWNT_DEL || wParam == TWNT_ORDER || wParam == TWNT_FILE)
+		? cxx::WindowMessage::Sender(lParam) : nullptr;
 	bool	bFlag = false;	//前回何もタブがなかったか？
 	int		nCount;
 	int		nIndex;
-	HWND	hwndUpDown;
+	cxx::WindowMessage::Handle	hwndUpDown;
 	DWORD nScrollPos;
 	const int nCountBefore = TabCtrl_GetItemCount( m_hwndTab );
 	const bool tabControlVisibleBefore =
@@ -1917,7 +1894,7 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 	switch( wParam )
 	{
 	case TWNT_ADD:	//ウインドウ登録
-		nIndex = FindTabIndexByHWND( (HWND)lParam );
+		nIndex = FindTabIndexByHWND( notifiedWindow );
 		if( -1 == nIndex )
 		{
 			TCITEM	tcitem;
@@ -1927,7 +1904,7 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 
 			tcitem.mask    = TCIF_TEXT | TCIF_PARAM;
 			tcitem.pszText = szName;
-			tcitem.lParam  = (LPARAM)lParam;
+			tcitem.lParam  = cxx::WindowMessage::ToLong(notifiedWindow);
 
 			// 2006.01.28 ryoji タブにアイコンイメージを追加する
 			tcitem.mask |= TCIF_IMAGE;
@@ -1937,7 +1914,7 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 			nIndex = nCount;
 		}
 
-		if( CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )->IsTopInGroup() )
+		if( EditNode::IsTopInGroup_Safe(CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )) )
 		{
 			//自分ならアクティブに
 			if( !::IsWindowVisible( GetParentHwnd() ) )
@@ -1955,10 +1932,10 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 		break;
 
 	case TWNT_DEL:	//ウインドウ削除
-		nIndex = FindTabIndexByHWND( (HWND)lParam );
+		nIndex = FindTabIndexByHWND( notifiedWindow );
 		if( -1 != nIndex )
 		{
-			if( CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )->IsTopInGroup() )
+			if( EditNode::IsTopInGroup_Safe(CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )) )
 			{
 				if( !::IsWindowVisible( GetParentHwnd() ) )
 				{
@@ -1973,19 +1950,19 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 			hwndUpDown = ::FindWindowEx( m_hwndTab, nullptr, UPDOWN_CLASS, nullptr );	// タブ内の Up-Down コントロール
 			if( hwndUpDown != nullptr && ::IsWindowVisible( hwndUpDown ) )	// 2007.09.24 ryoji hwndUpDown可視の条件追加
 			{
-				nScrollPos = LOWORD( ApiWrap::UpDown_GetPos( hwndUpDown ) );
+				nScrollPos = LOWORD( ::SendMessage(hwndUpDown, UDM_GETPOS, 0, 0) );
 
 				// 現在位置 nScrollPos と画面表示とを一致させる
-				::SendMessageAny( m_hwndTab, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, LOWORD( nScrollPos ) ), (LPARAM)nullptr );	// 設定位置にタブをスクロール
+				::SendMessageAny( m_hwndTab, WM_HSCROLL, MAKEWPARAM(SB_THUMBPOSITION, LOWORD( nScrollPos ) ), 0 );	// 設定位置にタブをスクロール
 			}
 		}
 		break;
 
 	case TWNT_ORDER:	//ウインドウ順序変更
-		nIndex = FindTabIndexByHWND( (HWND)lParam );
+		nIndex = FindTabIndexByHWND( notifiedWindow );
 		if( -1 != nIndex )
 		{
-			if( CAppNodeManager::getInstance()->GetEditNode(GetParentHwnd())->IsTopInGroup() )
+			if( EditNode::IsTopInGroup_Safe(CAppNodeManager::getInstance()->GetEditNode(GetParentHwnd())) )
 			{
 				//自分ならアクティブに
 				if( !::IsWindowVisible( GetParentHwnd() ) )
@@ -1997,7 +1974,7 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 				// 自タブアイテムを強制的に可視位置にするために、
 				// 自タブアイテム選択前に一時的に画面左端のタブアイテムを選択する
 				hwndUpDown = ::FindWindowEx( m_hwndTab, nullptr, UPDOWN_CLASS, nullptr );	// タブ内の Up-Down コントロール
-				nScrollPos = ( hwndUpDown != nullptr && ::IsWindowVisible( hwndUpDown ) )? LOWORD( ApiWrap::UpDown_GetPos( hwndUpDown ) ): 0;	// 2007.09.24 ryoji hwndUpDown可視の条件追加
+				nScrollPos = ( hwndUpDown != nullptr && ::IsWindowVisible( hwndUpDown ) )? LOWORD( ::SendMessage(hwndUpDown, UDM_GETPOS, 0, 0) ): 0;	// 2007.09.24 ryoji hwndUpDown可視の条件追加
 				TabCtrl_SetCurSel( m_hwndTab, nScrollPos );
 				TabCtrl_SetCurSel( m_hwndTab, nIndex );
 
@@ -2009,20 +1986,20 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 		else
 		{
 			//指定のウインドウがないので再表示
-			if( !CAppNodeManager::IsSameGroup( GetParentHwnd(), (HWND)lParam ) )
+			if( !CAppNodeManager::IsSameGroup( GetParentHwnd(), notifiedWindow ) )
 				Refresh();
 		}
 		break;
 
 	case TWNT_FILE:	//ファイル名変更
-		nIndex = FindTabIndexByHWND( (HWND)lParam );
+		nIndex = FindTabIndexByHWND( notifiedWindow );
 		if( -1 != nIndex )
 		{
 			TCITEM	tcitem;
 			WCHAR	szName[1024];
 			//	Jun. 19, 2004 genta
 			EditNode	*p;
-			p = CAppNodeManager::getInstance()->GetEditNode( (HWND)lParam );
+			p = CAppNodeManager::getInstance()->GetEditNode( notifiedWindow );
 			GetTabName( p, FALSE, TRUE, szName, int(std::size(szName)) );
 
 			tcitem.mask    = TCIF_TEXT | TCIF_IMAGE;
@@ -2035,7 +2012,7 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 
 				tcitem.mask    = TCIF_TEXT | TCIF_PARAM;
 				tcitem.pszText = szName;
-				tcitem.lParam  = lParam;
+				tcitem.lParam  = cxx::WindowMessage::ToLong(notifiedWindow);
 
 				// 2006.01.28 ryoji タブのアイコンイメージを変更する
 				tcitem.mask |= TCIF_IMAGE;
@@ -2047,20 +2024,20 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 		else
 		{
 			//指定のウインドウがないので再表示
-			if( !CAppNodeManager::IsSameGroup( GetParentHwnd(), (HWND)lParam ) )
+			if( !CAppNodeManager::IsSameGroup( GetParentHwnd(), notifiedWindow ) )
 				Refresh();
 		}
 		break;
 
 	case TWNT_REFRESH:	//再表示
-		Refresh( (BOOL)lParam );
+		Refresh(lParam != 0);
 		break;
 
 	//Start 2004.07.14 Kazika 追加
 	//タブモード有効になった場合、まとめられる側のウィンドウは隠れる
 	case TWNT_MODE_ENABLE:
 		Refresh();
-		if( CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )->IsTopInGroup() )
+		if( EditNode::IsTopInGroup_Safe(CAppNodeManager::getInstance()->GetEditNode( GetParentHwnd() )) )
 		{
 			if( !::IsWindowVisible( GetParentHwnd() ) )
 			{
@@ -2130,7 +2107,7 @@ ETabWindowNotifyImpact CTabWnd::TabWindowNotify( WPARAM wParam, LPARAM lParam )
 }
 
 /*! 指定のウインドウハンドル情報を持つタブ位置を探す */
-int CTabWnd::FindTabIndexByHWND( HWND hWnd )
+int CTabWnd::FindTabIndexByHWND( cxx::WindowMessage::Handle hWnd )
 {
 	int		i;
 	int		nCount;
@@ -2142,10 +2119,10 @@ int CTabWnd::FindTabIndexByHWND( HWND hWnd )
 	for( i = 0; i < nCount; i++ )
 	{
 		tcitem.mask   = TCIF_PARAM;
-		tcitem.lParam = (LPARAM)0;
+		tcitem.lParam = 0;
 		TabCtrl_GetItem( m_hwndTab, i, &tcitem );
 		
-		if( (HWND)tcitem.lParam == hWnd ) return i;
+		if( cxx::WindowMessage::Sender(tcitem.lParam) == hWnd ) return i;
 	}
 
 	return -1;
@@ -2160,15 +2137,9 @@ int CTabWnd::FindTabIndexByHWND( HWND hWnd )
 void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/ )
 {
 	TCITEM		tcitem;
-	EditNode	*pEditNode;
 	int			nCount;
 	int			nGroup = 0;
-	int			nTab;
-	int			nSel = 0;
-	int			nCurTab;
-	int			nCurSel;
 	int			i;
-	int			j;
 
 	if( nullptr == m_hwndTab ) return;
 	if (HasEditorProjection()) {
@@ -2176,14 +2147,14 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 		return;
 	}
 
-	pEditNode = nullptr;
-	nCount = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNode, TRUE );
+	auto pEditNode = CAppNodeManager::getInstance()->GetOpenedWindowArr(true);
+	nCount = static_cast<int>(pEditNode.size());
 
 	// 自ウィンドウのグループ番号を調べる
 	for( i = 0; i < nCount; i++ )
 	{
-		if( pEditNode[i].m_hWnd == GetParentHwnd() ){
-			nGroup = pEditNode[i].m_nGroup;
+		if( pEditNode[i].GetHwnd() == GetParentHwnd() ){
+			nGroup = pEditNode[i].GroupId();
 			break;
 		}
 	}
@@ -2195,30 +2166,31 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 	}
 	else
 	{
-		::SendMessageAny( m_hwndTab, WM_SETREDRAW, (WPARAM)FALSE, (LPARAM)0 );	// 2005.09.01 ryoji 再描画禁止
+		::SendMessageAny( m_hwndTab, WM_SETREDRAW, FALSE, 0 );	// 2005.09.01 ryoji 再描画禁止
 
 		if( bRebuild )
 			TabCtrl_DeleteAllItems( m_hwndTab );	// 作成しなおす
 
 		// 作成するタブ数と選択状態にするタブ位置（自ウィンドウの位置）を調べる
-		for( i = 0, j = 0; i < nCount; i++ )
+		int nSel = 0;
+		int nTab = 0;
+		for( i = 0; i < nCount; i++ )
 		{
-			if( pEditNode[i].m_nGroup != nGroup )
+			if( pEditNode[i].GroupId() != nGroup )
 				continue;
-			if( pEditNode[i].m_bClosing )	// このあとすぐに閉じるウィンドウなのでタブ表示しない
+			if( pEditNode[i].IsClosing() )	// このあとすぐに閉じるウィンドウなのでタブ表示しない
 				continue;
-			if( pEditNode[i].m_hWnd == GetParentHwnd() )
-				nSel = j;	// 選択状態にするタブ位置
-			j++;
+			if( pEditNode[i].GetHwnd() == GetParentHwnd() )
+				nSel = nTab;	// 選択状態にするタブ位置
+			++nTab;	// 作成するタブ数
 		}
-		nTab = j;	// 作成するタブ数
 
 		// タブが無ければ１つ作成して選択状態にする（自ウィンドウのタブ用）
 		WCHAR		szName[2048];
 		szName[0] = L'\0';
 		tcitem.mask    = TCIF_TEXT | TCIF_PARAM;
 		tcitem.pszText = szName;
-		tcitem.lParam  = (LPARAM)GetParentHwnd();
+		tcitem.lParam  = cxx::WindowMessage::ToLong(GetParentHwnd());
 		if( TabCtrl_GetItemCount( m_hwndTab ) == 0 )
 		{
 			TabCtrl_InsertItem( m_hwndTab, 0, &tcitem );
@@ -2227,7 +2199,7 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 
 		// 選択タブよりも前の過不足を調整する
 		// （選択タブの直前位置への追加／削除を繰り返すことでスクロール発生を低減）
-		nCurSel = TabCtrl_GetCurSel( m_hwndTab );	// 現在の選択タブ位置
+		const int nCurSel = TabCtrl_GetCurSel( m_hwndTab );	// 現在の選択タブ位置
 		if( nCurSel > nSel )
 		{
 			for( i = 0; i < nCurSel - nSel; i++ )
@@ -2240,7 +2212,7 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 		}
 
 		// 選択タブよりも後の過不足を調整する
-		nCurTab = TabCtrl_GetItemCount( m_hwndTab );	// 現在のタブ数
+		const int nCurTab = TabCtrl_GetItemCount( m_hwndTab );	// 現在のタブ数
 		if( nCurTab > nTab )
 		{
 			for( i = 0; i < nCurTab - nTab; i++ )
@@ -2253,18 +2225,19 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 		}
 
 		// 作成したタブに各ウィンドウ情報を設定する
-		for( i = 0, j = 0; i < nCount; i++ )
+		int j = 0;
+		for( i = 0; i < nCount; i++ )
 		{
-			if( pEditNode[i].m_nGroup != nGroup )
+			if( pEditNode[i].GroupId() != nGroup )
 				continue;
-			if( pEditNode[i].m_bClosing )	// このあとすぐに閉じるウィンドウなのでタブ表示しない
+			if( pEditNode[i].IsClosing() )	// このあとすぐに閉じるウィンドウなのでタブ表示しない
 				continue;
 
 			GetTabName( &pEditNode[i], FALSE, TRUE, szName, int(std::size(szName)) );
 
 			tcitem.mask    = TCIF_TEXT | TCIF_PARAM;
 			tcitem.pszText = szName;
-			tcitem.lParam  = (LPARAM)pEditNode[i].m_hWnd;
+			tcitem.lParam  = cxx::WindowMessage::ToLong(pEditNode[i].GetHwnd());
 
 			// 2006.01.28 ryoji タブにアイコンを追加する
 			tcitem.mask |= TCIF_IMAGE;
@@ -2274,7 +2247,7 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 			j++;
 		}
 
-		::SendMessageAny( m_hwndTab, WM_SETREDRAW, (WPARAM)TRUE, (LPARAM)0 );	// 2005.09.01 ryoji 再描画許可
+		::SendMessageAny( m_hwndTab, WM_SETREDRAW, TRUE, 0 );	// 2005.09.01 ryoji 再描画許可
 
 		// 選択タブを可視位置にする
 		if( bEnsureVisible )
@@ -2287,7 +2260,6 @@ void CTabWnd::Refresh( BOOL bEnsureVisible/* = TRUE*/, BOOL bRebuild/* = FALSE*/
 		}
 	}
 
-	if( pEditNode ) delete[]pEditNode;
 
 	return;
 }
@@ -2312,6 +2284,13 @@ bool CTabWnd::SetEditorProjection(std::vector<EditorTabProjectionItem> items,
 		&& std::equal(items.begin(), items.end(), m_editorProjection.begin(), [](const auto& left, const auto& right) {
 			return left.inputId == right.inputId && left.title == right.title && left.tooltip == right.tooltip;
 		});
+	// A reused slot must not receive an earlier document's mouse-up.
+	const int pressed = m_nTabCloseCapture >= 0 ? m_nTabCloseCapture : m_nSrcTab;
+	if (pressed >= 0 && (static_cast<std::size_t>(pressed) >= items.size()
+		|| static_cast<std::size_t>(pressed) >= m_editorProjection.size()
+		|| items[pressed].inputId != m_editorProjection[pressed].inputId)) {
+		BreakDrag();
+	}
 	m_editorProjection = std::move(items);
 	m_editorProjectionActive = std::move(activeInputId);
 	m_selectProjectedEditor = std::move(select);
@@ -2360,7 +2339,7 @@ void CTabWnd::RebuildEditorProjection(const BOOL bEnsureVisible)
 		TCITEM native{};
 		native.mask = TCIF_TEXT | TCIF_PARAM | TCIF_IMAGE;
 		native.pszText = item.title.data();
-		native.lParam = static_cast<LPARAM>(index + 1);
+		native.lParam = cxx::WindowMessage::ToLong(index + 1);
 		native.iImage = m_iIconApp;
 		TabCtrl_InsertItem(m_hwndTab, static_cast<int>(index), &native);
 		if (m_editorProjectionActive && item.inputId == *m_editorProjectionActive)
@@ -2393,9 +2372,9 @@ std::wstring CTabWnd::GetCurrentProcessTabTitle(const bool full)
 void CTabWnd::AdjustWindowPlacement( void )
 {
 	// タブまとめ表示の場合は編集ウィンドウの表示位置を復元する
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 	{
-		HWND hwnd = GetParentHwnd();	// 自身の編集ウィンドウ
+		cxx::WindowMessage::Handle hwnd = GetParentHwnd();	// 自身の編集ウィンドウ
 		WINDOWPLACEMENT wp;
 		if( !::IsWindowVisible( hwnd ) )	// 可視化するときだけ引き継ぐ
 		{
@@ -2409,17 +2388,17 @@ void CTabWnd::AdjustWindowPlacement( void )
 			// ウィンドウを背後に配置する
 			// Note. WS_EX_TOPMOST については hwndInsertAfter ウィンドウの状態が引き継がれる
 			EditNode* pEditNode;
-			pEditNode = CAppNodeManager::getInstance()->GetEditNode(hwnd)->GetGroup().GetTopEditNode();
+			pEditNode = CAppNodeGroupHandle(hwnd).GetTopEditNode();
 			if( pEditNode == nullptr )
 			{
 				::ShowWindow( hwnd, SW_SHOWNA );
 				return;
 			}
-			HWND hwndInsertAfter = pEditNode->m_hWnd;
+			cxx::WindowMessage::Handle hwndInsertAfter = pEditNode->GetHwnd();
 			wp.length = sizeof( wp );
 			::GetWindowPlacement( hwndInsertAfter, &wp );
 			if( wp.showCmd == SW_SHOWMINIMIZED )
-				wp.showCmd = pEditNode->m_showCmdRestore;
+				wp.showCmd = pEditNode->RestoreCommand();
 			::SetWindowPos( hwnd, hwndInsertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
 			SetCarmWindowPlacement( hwnd, &wp );	// 位置を復元する
 			// Queue the newly visible frame as one no-erase transaction.  A
@@ -2436,7 +2415,7 @@ void CTabWnd::AdjustWindowPlacement( void )
 	@author ryoji
 	@date 2007.11.30 新規作成
 */
-int CTabWnd::SetCarmWindowPlacement( HWND hwnd, const WINDOWPLACEMENT* pWndpl )
+int CTabWnd::SetCarmWindowPlacement( cxx::WindowMessage::Handle hwnd, const WINDOWPLACEMENT* pWndpl )
 {
 	WINDOWPLACEMENT wp = *pWndpl;
 	if( wp.showCmd == SW_SHOWMAXIMIZED && ::IsZoomed( hwnd ) )
@@ -2466,31 +2445,31 @@ int CTabWnd::SetCarmWindowPlacement( HWND hwnd, const WINDOWPLACEMENT* pWndpl )
 	return wp.showCmd;
 }
 
-void CTabWnd::ShowHideWindow( HWND hwnd, BOOL bDisp )
+void CTabWnd::ShowHideWindow( cxx::WindowMessage::Handle hwnd, BOOL bDisp )
 {
 	if( nullptr == hwnd ) return;
 
 	if( bDisp )
 	{
-		if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+		if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 		{
-			if( m_pShareData->m_sFlags.m_bEditWndChanging )
+			if( m_owner.GetShareData()->MacroState().IsEditWindowChanging() )
 				return;	// 切替の最中(busy)は要求を無視する
-			m_pShareData->m_sFlags.m_bEditWndChanging = TRUE;	// 編集ウィンドウ切替中ON	2007.04.03 ryoji
+			m_owner.GetShareData()->MacroState().SetEditWindowChanging(true);	// 編集ウィンドウ切替中ON	2007.04.03 ryoji
 
 			// 対象ウィンドウのスレッドに位置合わせを依頼する	// 2007.04.03 ryoji
 			DWORD_PTR dwResult;
-			::SendMessageTimeout( hwnd, MYWM_TAB_WINDOW_NOTIFY, TWNT_WNDPL_ADJUST, (LPARAM)nullptr,
+			::SendMessageTimeout( hwnd, MYWM_TAB_WINDOW_NOTIFY, TWNT_WNDPL_ADJUST, 0,
 				SMTO_ABORTIFHUNG | SMTO_BLOCK, 10000, &dwResult );
 		}
 
 		TabWnd_ActivateFrameWindow( hwnd );
 
-		m_pShareData->m_sFlags.m_bEditWndChanging = FALSE;	// 編集ウィンドウ切替中OFF	2007.04.03 ryoji
+		m_owner.GetShareData()->MacroState().SetEditWindowChanging(false);	// 編集ウィンドウ切替中OFF	2007.04.03 ryoji
 	}
 	else
 	{
-		if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+		if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 		{
 			::ShowWindow( hwnd, SW_HIDE );
 		}
@@ -2506,15 +2485,12 @@ void CTabWnd::ShowHideWindow( HWND hwnd, BOOL bDisp )
 	@author ryoji
 	@date 2007.05.17 新規作成
 */
-void CTabWnd::HideOtherWindows( HWND hwndExclude )
+void CTabWnd::HideOtherWindows( cxx::WindowMessage::Handle hwndExclude )
 {
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 	{
-		HWND hwnd;
-		int	i;
-		for( i = 0; i < m_pShareData->m_sNodes.m_nEditArrNum; i++ )
-		{
-			hwnd = m_pShareData->m_sNodes.m_pEditArr[i].m_hWnd;
+		for (int i = 0; const auto* node = m_owner.GetShareData()->WindowNodes().At(i); ++i) {
+			const auto hwnd = node->GetHwnd();
 			if( IsSakuraMainWindow( hwnd ) )
 			{
 				if( !CAppNodeManager::IsSameGroup( hwndExclude, hwnd ) )
@@ -2529,25 +2505,28 @@ void CTabWnd::HideOtherWindows( HWND hwndExclude )
 }
 
 /*! ウインドウを強制的に前面に持ってくる */
-void CTabWnd::ForceActiveWindow( HWND hwnd )
+void CTabWnd::ForceActiveWindow( cxx::WindowMessage::Handle hwnd )
 {
 	int		nId1;
 	int		nId2;
-	DWORD	dwTime;
+	DWORD	dwTime{};
 
 	nId2 = ::GetWindowThreadProcessId( ::GetForegroundWindow(), nullptr );
 	nId1 = ::GetWindowThreadProcessId( hwnd, nullptr );
 
 	::AttachThreadInput( nId1, nId2, TRUE );
 
-	::SystemParametersInfo( SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &dwTime, 0 );
-	::SystemParametersInfo( SPI_SETFOREGROUNDLOCKTIMEOUT, 0, nullptr, 0 );
+	const bool changed = ::SystemParametersInfo(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &dwTime, 0)
+		&& ::SystemParametersInfo(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, nullptr, 0);
 
 	//ウィンドウをフォアグラウンドにする
 	::SetForegroundWindow( hwnd );
 	::BringWindowToTop( hwnd );
 
-	::SystemParametersInfo( SPI_SETFOREGROUNDLOCKTIMEOUT, 0, (LPVOID)(INT_PTR)dwTime, 0 );
+	if (changed) {
+		::SystemParametersInfo(SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
+			reinterpret_cast<void*>(static_cast<UINT_PTR>(dwTime)), 0);
+	}
 
 	::AttachThreadInput( nId1, nId2, FALSE );
 }
@@ -2563,7 +2542,7 @@ void CTabWnd::ForceActiveWindow( HWND hwnd )
 	@date 2007.11.07 ryoji 対象がdisableのときは最近のポップアップをフォアグラウンド化する．
 		（モーダルダイアログやメッセージボックスを表示しているようなとき）
 */
-void CTabWnd::TabWnd_ActivateFrameWindow( HWND hwnd, bool bForeground )
+void CTabWnd::TabWnd_ActivateFrameWindow( cxx::WindowMessage::Handle hwnd, bool bForeground )
 {
 	if ( bForeground )
 	{
@@ -2576,7 +2555,7 @@ void CTabWnd::TabWnd_ActivateFrameWindow( HWND hwnd, bool bForeground )
 		}
 
 		// 対象がdisableのときは最近のポップアップをフォアグラウンド化する
-		HWND hwndActivate;
+		cxx::WindowMessage::Handle hwndActivate;
 		hwndActivate = ::IsWindowEnabled( hwnd )? hwnd: ::GetLastActivePopup( hwnd );
 
 		if( ::IsIconic( hwnd ) )
@@ -2634,18 +2613,18 @@ void CTabWnd::LayoutTab( void )
 	}
 
 	// フォントを切り替える 2011.12.01 Moca
-	bool bChgFont = (0 != memcmp( &m_lf, &m_pShareData->m_Common.m_sTabBar.m_lf, sizeof(m_lf) ));
+	bool bChgFont = (0 != memcmp( &m_lf, &m_owner.GetShareData()->EditCommonSettings().m_sTabBar.m_lf, sizeof(m_lf) ));
 	if( bChgFont ){
 		HFONT hFontOld = m_hFont;
-		m_lf = m_pShareData->m_Common.m_sTabBar.m_lf;
+		m_lf = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_lf;
 		m_hFont = ::CreateFontIndirect( &m_lf );
-		::SendMessageAny( m_hwndTab, WM_SETFONT, (WPARAM)m_hFont, MAKELPARAM(TRUE, 0) );
+		::SendMessageAny( m_hwndTab, WM_SETFONT, cxx::WindowMessage::ToWord(m_hFont), MAKELPARAM(TRUE, 0) );
 		::DeleteObject( hFontOld );
 		// ウィンドウの高さを修正
 	}
 
 	// アイコンの表示を切り替える
-	BOOL bDispTabIcon = m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon;
+	BOOL bDispTabIcon = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabIcon;
 	HIMAGELIST hImg = TabCtrl_GetImageList( m_hwndTab );
 	if( nullptr == hImg && bDispTabIcon )
 	{
@@ -2662,7 +2641,7 @@ void CTabWnd::LayoutTab( void )
 	UINT lStyleOld = lStyle;
 
 	// タブのアイテム幅の等幅を切り替える
-	BOOL bSameTabWidth = m_pShareData->m_Common.m_sTabBar.m_bSameTabWidth;
+	BOOL bSameTabWidth = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bSameTabWidth;
 	if( bSameTabWidth && !(lStyle & TCS_FIXEDWIDTH) ){
 		lStyle |= (TCS_FIXEDWIDTH | TCS_FORCELABELLEFT);
 	}else if( !bSameTabWidth && (lStyle & TCS_FIXEDWIDTH) ){
@@ -2670,7 +2649,7 @@ void CTabWnd::LayoutTab( void )
 	}
 
 	// オーナードロー状態を共通設定に追随させる
-	BOOL bDispTabClose = m_pShareData->m_Common.m_sTabBar.m_bDispTabClose;
+	BOOL bDispTabClose = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabClose;
 	BOOL bOwnerDraw = bDispTabClose;
 	if( bOwnerDraw && !(lStyle & TCS_OWNERDRAWFIXED) ){
 		lStyle |= TCS_OWNERDRAWFIXED;
@@ -2680,27 +2659,24 @@ void CTabWnd::LayoutTab( void )
 
 	// タブのアイテムサイズを調整する（等幅のときのサイズやフォント切替時の高さ調整）
 	// ※ 画面のちらつきや体感性能にさほど影響は無さそうなので条件を絞らず毎回 TabCtrl_SetItemSize() を実行する
-	int nCount;
-	int cx;
 	::GetClientRect( m_hwndTab, &rcTab );
-	nCount = TabCtrl_GetItemCount( m_hwndTab );
+	const int nCount = TabCtrl_GetItemCount( m_hwndTab );
 	if( 0 < nCount )
 	{
-		int min = MIN_TABITEM_WIDTH;
-		if( m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine ){
-			min = MIN_TABITEM_WIDTH_MULTI;
+		int min = DpiScaleX(m_owner.GetShareData()->CommonSettings().m_sTabBar.m_nTabMinWidth);
+		if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine ){
+			min = DpiScaleX(m_owner.GetShareData()->CommonSettings().m_sTabBar.m_nTabMinWidthOnMulti);
 		}
-		cx = tabbar::CalculateDocumentTabItemWidth(
-			rcTab.right - rcTab.left, nCount, min, MAX_TABITEM_WIDTH );
+		const int cx = tabbar::CalculateDocumentTabItemWidth(
+			rcTab.right - rcTab.left, nCount, min, DpiScaleX(m_owner.GetShareData()->CommonSettings().m_sTabBar.m_nTabMaxWidth) );
 		TabCtrl_SetItemSize( m_hwndTab, cx, TAB_ITEM_HEIGHT );
 	}
 
 	// タブ余白設定（「閉じるボタン」や「アイコン」の設定切替時の余白切替）
 	// ※ 画面のちらつきや体感性能にさほど影響は無さそうなので条件を絞らず毎回 TabCtrl_SetPadding() を実行する
-	cx = 6;
-	cx = tabbar::CalculateDocumentTabNativeHorizontalPaddingDip(
+	const int padding = tabbar::CalculateDocumentTabNativeHorizontalPaddingDip(
 		bDispTabIcon != FALSE, bDispTabClose != DISPTABCLOSE_NO);
-	TabCtrl_SetPadding( m_hwndTab, DpiScaleX(cx), DpiScaleY(3) );
+	TabCtrl_SetPadding( m_hwndTab, DpiScaleX(padding), DpiScaleY(3) );
 
 	// 新しいウィンドウスタイルを適用する
 	// ※ TabCtrl_SetPadding() の後でやらないと設定変更の直後にアイコンやテキストの描画位置がずれる場合がある
@@ -2719,7 +2695,7 @@ void CTabWnd::LayoutTab( void )
 	}
 	int tabRowHeight = TAB_WINDOW_HEIGHT;
 	::GetWindowRect( m_hwndTab, &rcTab );
-	if( m_pShareData->m_Common.m_sTabBar.m_bTabMultiLine
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTabMultiLine
 		&& TabCtrl_GetItemCount( m_hwndTab ) ){
 		// 正確に再配置（多段タブでは段数が変わることがあるので必須）
 		RECT rcDisp = rcTab;
@@ -2734,12 +2710,13 @@ void CTabWnd::LayoutTab( void )
 		SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS );
 	const bool resizeTab = (targetTabWidth != rcTab.right - rcTab.left)
 		|| (tabRowHeight != rcTab.bottom - rcTab.top);
-	const bool resizeSizeBox = m_hwndSizeBox != nullptr;
+	const auto sizeBox = GetHwndSizeBox();
+	const bool resizeSizeBox = sizeBox != nullptr;
 	const int sizeBoxWidth = resizeSizeBox ? ::GetSystemMetrics(SM_CXVSCROLL) : 0;
 	const int sizeBoxHeight = resizeSizeBox ? ::GetSystemMetrics(SM_CYHSCROLL) : 0;
 	const int childCount = static_cast<int>(resizeTab) + static_cast<int>(resizeSizeBox);
 	HDWP positions = childCount > 0 ? ::BeginDeferWindowPos(childCount) : nullptr;
-	bool positioned = childCount == 0;
+	bool positioned = childCount == 0 || positions != nullptr;
 	if (positions != nullptr) {
 		if (resizeTab) {
 			positions = ::DeferWindowPos(positions, m_hwndTab, nullptr,
@@ -2748,7 +2725,7 @@ void CTabWnd::LayoutTab( void )
 			positioned = positions != nullptr;
 		}
 		if (positioned && resizeSizeBox) {
-			positions = ::DeferWindowPos(positions, m_hwndSizeBox, nullptr,
+			positions = ::DeferWindowPos(positions, sizeBox, nullptr,
 				rcWnd.right - rcWnd.left - sizeBoxWidth,
 				rcWnd.bottom - rcWnd.top - sizeBoxHeight,
 				sizeBoxWidth, sizeBoxHeight,
@@ -2763,8 +2740,8 @@ void CTabWnd::LayoutTab( void )
 				targetTabWidth, tabRowHeight,
 				SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS);
 		}
-		if (resizeSizeBox) {
-			::SetWindowPos(m_hwndSizeBox, nullptr,
+		if (resizeSizeBox && GetHwndSizeBox() == sizeBox) {
+			::SetWindowPos(sizeBox, nullptr,
 				rcWnd.right - rcWnd.left - sizeBoxWidth,
 				rcWnd.bottom - rcWnd.top - sizeBoxHeight,
 				sizeBoxWidth, sizeBoxHeight,
@@ -2783,7 +2760,7 @@ HIMAGELIST CTabWnd::InitImageList( void )
 	HIMAGELIST hImlNew;
 
 	hImlNew = nullptr;
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabIcon )
 	{
 		// システムイメージリストを取得する
 		// 注：複製後に差し替えて利用するアイコンには事前にアクセスしておかないとイメージが入らない
@@ -2855,11 +2832,11 @@ int CTabWnd::GetImageIndex( EditNode* pNode )
 
 	if( pNode )
 	{
-		if( pNode->m_szFilePath[0] )
+		if( pNode->FilePath()[0] )
 		{
 			// 拡張子を取り出す
 			WCHAR szExt[_MAX_EXT];
-			_wsplitpath_s( pNode->m_szFilePath, nullptr, 0, nullptr, 0, nullptr, 0, szExt, std::size(szExt) );
+			_wsplitpath_s( pNode->FilePath(), nullptr, 0, nullptr, 0, nullptr, 0, szExt, std::size(szExt) );
 
 			// 拡張子に関連付けられたアイコンイメージのインデックスを取得する
 			hImlSys = (HIMAGELIST)::SHGetFileInfo( szExt, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES );
@@ -2882,7 +2859,7 @@ int CTabWnd::GetImageIndex( EditNode* pNode )
 			}
 
 			// タブにアイコンイメージを設定する
-			if( m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon )
+			if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabIcon )
 				TabCtrl_SetImageList( m_hwndTab, hImlNew );
 
 			// 新しいイメージリストを記憶する
@@ -2891,7 +2868,7 @@ int CTabWnd::GetImageIndex( EditNode* pNode )
 
 			return sfi.iIcon;	// インデックスを返す
 		}
-		else if( pNode->m_bIsGrep )
+		else if( pNode->IsGrep() )
 			return m_iIconGrep;	// grepアイコンのインデックスを返す
 	}
 
@@ -2971,7 +2948,7 @@ void CTabWnd::DrawMarkdownPreviewBtn( CGraphics& gr, const LPRECT lprcClient )
 	GetMarkdownPreviewBtnRect(lprcClient, &rcBtn);
 	if (::IsRectEmpty(&rcBtn)) return;
 
-	const auto mode = m_pShareData->m_Common.m_sWindow.m_bDarkMode
+	const auto mode = m_owner.GetShareData()->CommonSettings().m_sWindow.m_bDarkMode
 		? theme::ThemeMode::Dark : theme::ThemeMode::Light;
 	const auto palette = theme::CThemeService::EffectivePalette(mode);
 	const auto visualState = tabbar::ResolveDocumentTabActionVisualState(
@@ -2980,7 +2957,7 @@ void CTabWnd::DrawMarkdownPreviewBtn( CGraphics& gr, const LPRECT lprcClient )
 	if (visualState != tabbar::DocumentTabActionVisualState::Normal) {
 		::MyFillRect(gr, rcBtn,
 			(visualState == tabbar::DocumentTabActionVisualState::Pressed
-				? palette.border : palette.raised).ToColorRef());
+				? palette.Color(theme::ColorRole::Border) : palette.Color(theme::ColorRole::Raised)).ToColorRef());
 	}
 
 	const bool active = IsMarkdownPreviewActionActive();
@@ -2988,7 +2965,7 @@ void CTabWnd::DrawMarkdownPreviewBtn( CGraphics& gr, const LPRECT lprcClient )
 	// action through its background and indicator, never by recoloring the icon,
 	// and an accent-colored glyph reads as a status rather than a toggle.
 	const COLORREF iconColor =
-		(m_bMarkdownPreviewBtnHilighted ? palette.primaryText : palette.secondaryText).ToColorRef();
+		(m_bMarkdownPreviewBtnHilighted ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef();
 	const UINT dpi = GetHwnd() == nullptr ? 96U : ::GetDpiForWindow(GetHwnd());
 	const int lineWidth = (std::max)(1, tabbar::ScaleDocumentTabDip(1, dpi));
 	const int insetX = tabbar::ScaleDocumentTabDip(2, dpi);
@@ -3006,7 +2983,7 @@ void CTabWnd::DrawMarkdownPreviewBtn( CGraphics& gr, const LPRECT lprcClient )
 		indicator.left += insetX;
 		indicator.right -= insetX;
 		indicator.top = indicator.bottom - lineWidth;
-		::MyFillRect(gr, indicator, palette.accent.ToColorRef());
+		::MyFillRect(gr, indicator, palette.Color(theme::ColorRole::Accent).ToColorRef());
 	}
 }
 
@@ -3124,7 +3101,7 @@ void CTabWnd::DrawTopBand( const CGraphics& gr, const RECT& rcClient, int nTabIn
 	if( rcTopBand.left < rcTopBand.right ){
 		COLORREF color = RGB(255, 128, 0);
 		if (IsDarkModeActive()) {
-			color = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark).accent.ToColorRef();
+			color = theme::CThemeService::EffectivePalette(theme::ThemeMode::Dark).Color(theme::ColorRole::Accent).ToColorRef();
 		} else {
 			::GetSystemAccentColor(&color);
 		}
@@ -3134,34 +3111,29 @@ void CTabWnd::DrawTopBand( const CGraphics& gr, const RECT& rcClient, int nTabIn
 
 bool CTabWnd::IsMarkdownPreviewActionAvailable() const
 {
-	const auto* editWnd = GetEditWndPtr();
-	return editWnd != nullptr && editWnd->GetHwnd() == GetParentHwnd()
-		&& editWnd->IsMarkdownPreviewAvailable();
+	return m_owner.GetHwnd() == GetParentHwnd() && m_owner.IsMarkdownPreviewAvailable();
 }
 
 bool CTabWnd::IsMarkdownPreviewActionActive() const
 {
-	const auto* editWnd = GetEditWndPtr();
-	return IsMarkdownPreviewActionAvailable() && editWnd != nullptr
-		&& editWnd->IsMarkdownPreviewVisible();
+	return IsMarkdownPreviewActionAvailable() && m_owner.IsMarkdownPreviewVisible();
 }
 
 bool CTabWnd::IsCloseAllActionAvailable() const
 {
-	return !(m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd
-		&& !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin
-		&& !m_pShareData->m_Common.m_sTabBar.m_bTab_CloseOneWin);
+	return !(m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd
+		&& !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin
+		&& !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTab_CloseOneWin);
 }
 
 std::vector<std::wstring> CTabWnd::GetBreadcrumbSegments() const
 {
 	if (m_eTabPosition != TabPosition_Top) return {};
-	const auto* editWnd = GetEditWndPtr();
-	if (editWnd == nullptr || editWnd->GetHwnd() != GetParentHwnd()) return {};
-	return editWnd->BuildActiveDocumentBreadcrumbSegments();
+	if (m_owner.GetHwnd() != GetParentHwnd()) return {};
+	return m_owner.BuildActiveDocumentBreadcrumbSegments();
 }
 
-int CTabWnd::GetBreadcrumbHeight( const std::vector<std::wstring>& segments ) const
+int CTabWnd::GetBreadcrumbHeight( const std::vector<std::wstring>& segments )
 {
 	return segments.empty() ? 0 : BREADCRUMB_HEIGHT;
 }
@@ -3174,7 +3146,7 @@ void CTabWnd::DrawBreadcrumbs(
 	row.top = (std::max)(row.top, row.bottom - m_nBreadcrumbHeight);
 	const auto mode = IsDarkModeActive() ? theme::ThemeMode::Dark : theme::ThemeMode::Light;
 	const auto palette = theme::CThemeService::EffectivePalette(mode);
-	::MyFillRect(gr, row, palette.canvas.ToColorRef());
+	::MyFillRect(gr, row, palette.Color(theme::ColorRole::Canvas).ToColorRef());
 
 	std::wstring text;
 	for (const auto& segment : segments) {
@@ -3184,7 +3156,7 @@ void CTabWnd::DrawBreadcrumbs(
 	row.left += DpiScaleX(8);
 	row.right -= DpiScaleX(8);
 	gr.SetTextBackTransparent(true);
-	gr.PushTextForeColor(palette.secondaryText.ToColorRef());
+	gr.PushTextForeColor(palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 	if (m_hFont != nullptr) gr.PushMyFont(m_hFont);
 	::DrawTextW(gr, text.c_str(), static_cast<int>(text.size()), &row,
 		DT_SINGLELINE | DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -3195,7 +3167,7 @@ void CTabWnd::DrawBreadcrumbs(
 void CTabWnd::GetDocumentActionRects( const RECT& rcClient, RECT* preview, RECT* list,
 	RECT* close, int* tabControlRight ) const
 {
-	const HWND dpiWindow = GetHwnd() != nullptr ? GetHwnd() : GetParentHwnd();
+	const cxx::WindowMessage::Handle dpiWindow = GetHwnd() != nullptr ? GetHwnd() : GetParentHwnd();
 	const UINT dpi = dpiWindow == nullptr ? 96U : ::GetDpiForWindow(dpiWindow);
 	const int sizeBoxWidth = m_hwndSizeBox == nullptr ? 0 : ::GetSystemMetrics(SM_CXVSCROLL);
 	const int tabRowBottom = (std::min)(rcClient.bottom, rcClient.top + TAB_WINDOW_HEIGHT);
@@ -3241,11 +3213,11 @@ void CTabWnd::GetCloseBtnRect( const LPRECT lprcClient, LPRECT lprc )
 void CTabWnd::GetTabCloseBtnRect( const LPRECT lprcTab, LPRECT lprc, bool selected )
 {
 	UNREFERENCED_PARAMETER(selected);
-	const HWND dpiWindow = GetHwnd() != nullptr ? GetHwnd() : GetParentHwnd();
+	const cxx::WindowMessage::Handle dpiWindow = GetHwnd() != nullptr ? GetHwnd() : GetParentHwnd();
 	const UINT dpi = dpiWindow == nullptr ? 96U : ::GetDpiForWindow(dpiWindow);
 	const auto content = tabbar::CalculateDocumentTabContentLayout(
 		{ lprcTab->left, lprcTab->top, lprcTab->right, lprcTab->bottom },
-		dpi, m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon != FALSE, true);
+		dpi, m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabIcon != FALSE, true);
 	*lprc = { content.close.left, content.close.top, content.close.right, content.close.bottom };
 }
 
@@ -3261,17 +3233,19 @@ void CTabWnd::GetTabCloseBtnRect( const LPRECT lprcTab, LPRECT lprc, bool select
 */
 void CTabWnd::GetTabName( EditNode* pEditNode, BOOL bFull, BOOL bDupamp, LPWSTR pszName, int nLen )
 {
-	LPWSTR pszText = new WCHAR[nLen];
+	if (nLen <= 0) return;
+	std::vector<WCHAR> title(nLen);
+	auto* const pszText = title.data();
 
 	if( pEditNode == nullptr )
 	{
 		::wcsncpy_s(pszText, nLen, LS(STR_NO_TITLE1), _TRUNCATE);
 	}
-	else if( !bFull || pEditNode->m_szFilePath[0] == '\0' )
+	else if( !bFull || pEditNode->FilePath()[0] == '\0' )
 	{
-		if( pEditNode->m_szTabCaption[0] )
+		if( pEditNode->TabCaption()[0] )
 		{
-			::wcsncpy_s(pszText, nLen, pEditNode->m_szTabCaption, _TRUNCATE);
+			::wcsncpy_s(pszText, nLen, pEditNode->TabCaption(), _TRUNCATE);
 		}
 		else
 		{
@@ -3282,27 +3256,24 @@ void CTabWnd::GetTabName( EditNode* pEditNode, BOOL bFull, BOOL bDupamp, LPWSTR 
 	else
 	{
 		// フルパス名を簡易名に変換する
-		HDC hdc = ::GetDC(m_hwndTab);
-		HFONT hFontOld = (HFONT)SelectObject(hdc, m_hFont);
-		CFileNameManager::getInstance()->GetTransformFileNameFast( pEditNode->m_szFilePath, pszText, nLen, hdc, false );
-		SelectObject(hdc, hFontOld);
-		::ReleaseDC(m_hwndTab, hdc);
+		cxx::ResourceHolder<&::ReleaseDC> hdc(m_hwndTab);
+		hdc = ::GetDC(m_hwndTab);
+		cxx::ResourceHolder<&::SelectObject> previous(hdc.get());
+		if (hdc && m_hFont) previous = ::SelectObject(hdc, m_hFont);
+		CFileNameManager::getInstance()->GetTransformFileNameFast( pEditNode->FilePath(), pszText, nLen, hdc, false );
 	}
 
 	if( bDupamp )
 	{
 		// &を&&に置き換える
-		LPWSTR pszText_amp = new WCHAR[nLen * 2];
-		dupamp( pszText, pszText_amp );
-		::wcsncpy_s(pszName, nLen, pszText_amp, _TRUNCATE);
-		delete []pszText_amp;
+		std::vector<WCHAR> escaped(title.size() * 2);
+		dupamp( pszText, escaped.data() );
+		::wcsncpy_s(pszName, nLen, escaped.data(), _TRUNCATE);
 	}
 	else
 	{
 		::wcsncpy_s(pszName, nLen, pszText, _TRUNCATE);
 	}
-
-	delete []pszText;
 }
 
 /**	タブ一覧表示処理
@@ -3323,25 +3294,25 @@ LRESULT CTabWnd::TabListMenu( POINT pt, BOOL bSel/* = TRUE*/, BOOL bFull/* = FAL
 	bool bRepeat;
 
 	if( bSel )
-		bFull = m_pShareData->m_Common.m_sTabBar.m_bTab_ListFull;
+		bFull = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bTab_ListFull;
 
 	do
 	{
-		EditNode* pEditNode;
 		int i;
 		int nGroup = 0;
 
 		// タブメニュー用の情報を取得する
-		const auto nCount = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNode, TRUE );
+		auto pEditNode = CAppNodeManager::getInstance()->GetOpenedWindowArr(true);
+		const auto nCount = static_cast<int>(pEditNode.size());
 		if( 0 >= nCount )
 			return 0L;
 
 		// 自ウィンドウのグループ番号を調べる
 		for( i = 0; i < nCount; i++ )
 		{
-			if( pEditNode[i].m_hWnd == GetParentHwnd() )
+			if( pEditNode[i].GetHwnd() == GetParentHwnd() )
 			{
-				nGroup = pEditNode[i].m_nGroup;
+				nGroup = pEditNode[i].GroupId();
 				break;
 			}
 		}
@@ -3349,73 +3320,38 @@ LRESULT CTabWnd::TabListMenu( POINT pt, BOOL bSel/* = TRUE*/, BOOL bFull/* = FAL
 			return 0L;
 		}
 
-		std::vector<TABMENU_DATA> pData{ size_t(nCount), TABMENU_DATA{} };	// タブメニュー用の情報
-
-		// 自グループのウィンドウ一覧情報を作成する
-		int nSelfTab = 0;
-		if( i < nCount )
-		{
-			for( i = 0; i < nCount; i++ )
-			{
-				if( pEditNode[i].m_nGroup != nGroup )
-					continue;
-				if( pEditNode[i].m_bClosing )	// このあとすぐに閉じるウィンドウなのでタブ表示しない
-					continue;
-				if (nSelfTab < 0 || std::ssize(pData) <= nSelfTab) {
-					continue;
-				}
-
-				GetTabName( &pEditNode[i], bFull, TRUE, pData[nSelfTab].szText, _countof(pData[0].szText) );
-				pData[nSelfTab].hwnd = pEditNode[i].m_hWnd;
-				pData[nSelfTab].iItem = i;
-				pData[nSelfTab].iImage = GetImageIndex( &pEditNode[i] );
-				nSelfTab++;
+		std::vector<TabMenuEntry> pData;
+		pData.reserve(pEditNode.size());
+		const bool sorted = m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bSortTabList;
+		const auto appendGroup = [&](bool sameGroup) {
+			const auto first = pData.size();
+			for (int index = 0; index < nCount; ++index) {
+				auto& node = pEditNode[index];
+				if ((node.GroupId() == nGroup) != sameGroup) continue;
+				if (node.IsClosing()) continue; // このあとすぐに閉じるウィンドウなのでタブ表示しない
+				WCHAR label[_MAX_PATH]{};
+				GetTabName(&node, bFull, TRUE, label, static_cast<int>(std::size(label)));
+				pData.emplace_back(node.GetHwnd(), index, GetImageIndex(&node), label);
 			}
 			// 表示文字でソートする
-			if (nSelfTab > 0 && m_pShareData->m_Common.m_sTabBar.m_bSortTabList) {
-				std::sort(pData.begin(), pData.begin() + nSelfTab, [](const TABMENU_DATA& a, const TABMENU_DATA& b) {
-					return compTABMENU_DATA(&a, &b);
-				});
-			}
-		}
+			if (sorted) std::sort(pData.begin() + first, pData.end());
+		};
 
+		// 自グループのウィンドウ一覧情報を作成する
+		appendGroup(true);
+		const auto nSelfTab = static_cast<int>(pData.size());
 		// 他グループのウィンドウ一覧情報を作成する
-		int nTab = nSelfTab;
-		for( i = 0; i < nCount; i++ )
-		{
-			if( pEditNode[i].m_nGroup == nGroup )
-				continue;
-			if( pEditNode[i].m_bClosing )	// このあとすぐに閉じるウィンドウなのでタブ表示しない
-				continue;
-			if (nTab < 0 || std::ssize(pData) <= nTab) {
-				continue;
-			}
-
-			GetTabName( &pEditNode[i], bFull, TRUE, pData[nTab].szText, _countof(pData[0].szText) );
-			pData[nTab].hwnd = pEditNode[i].m_hWnd;
-			pData[nTab].iItem = i;
-			pData[nTab].iImage = GetImageIndex( &pEditNode[i] );
-			nTab++;
-		}
-		// 表示文字でソートする
-		if (nTab > nSelfTab && m_pShareData->m_Common.m_sTabBar.m_bSortTabList) {
-			std::sort(pData.begin() + nSelfTab, pData.end(), [](const TABMENU_DATA& a, const TABMENU_DATA& b) {
-				return compTABMENU_DATA(&a, &b);
-			});
-		}
-
-		delete []pEditNode;
+		appendGroup(false);
+		const auto nTab = static_cast<int>(pData.size());
 
 		// メニューを作成する
 		// 2007.02.28 ryoji 表示切替をメニューに追加
 		int iMenuSel = -1;
-		UINT uFlags = MF_BYPOSITION | (m_hIml? MF_OWNERDRAW: MF_STRING);
-		HMENU hMenu = ::CreatePopupMenu();
-		for( i = 0; i < nSelfTab; i++ )
-		{
-			::InsertMenu( hMenu, i, uFlags, IDM_SELWINDOW + i, m_hIml? (LPCWSTR)&pData[i]: pData[i].szText );
-			if( pData[i].hwnd == GetParentHwnd() )
-				iMenuSel = i;
+		cxx::ResourceHolder<&::DestroyMenu> hMenu(::CreatePopupMenu());
+		if (!hMenu) return 0L;
+		for (i = 0; i < nSelfTab; ++i) {
+			if (!pData[i].Insert(hMenu, i, m_hIml != nullptr)) return 0L;
+			if (pData[i].Window() == GetParentHwnd()) iMenuSel = i;
 		}
 
 		// 自ウィンドウに対応するメニューをチェック状態にする
@@ -3431,7 +3367,7 @@ LRESULT CTabWnd::TabListMenu( POINT pt, BOOL bSel/* = TRUE*/, BOOL bFull/* = FAL
 			{
 				for( i = nSelfTab; i < nTab; i++ )
 				{
-					::InsertMenu( hMenu, i, uFlags, IDM_SELWINDOW + i, m_hIml? (LPCWSTR)&pData[i]: pData[i].szText );
+					if (!pData[i].Insert(hMenu, i, m_hIml != nullptr)) return 0L;
 				}
 			}
 			else
@@ -3456,7 +3392,7 @@ LRESULT CTabWnd::TabListMenu( POINT pt, BOOL bSel/* = TRUE*/, BOOL bFull/* = FAL
 									( pt.x > rcWork.left )? pt.x: rcWork.left,
 									( pt.y < rcWork.bottom )? pt.y: rcWork.bottom,
 									0, GetHwnd(), nullptr);
-		::DestroyMenu( hMenu );
+		hMenu.reset(nullptr);
 
 		// メニュー選択されたタブのウインドウをアクティブにする
 		bRepeat = false;
@@ -3472,13 +3408,13 @@ LRESULT CTabWnd::TabListMenu( POINT pt, BOOL bSel/* = TRUE*/, BOOL bFull/* = FAL
 		}
 		else if( IDM_SELWINDOW <= nId && nId < IDM_SELWINDOW + nTab )
 		{
-			ActivateFrameWindow( pData[nId - IDM_SELWINDOW].hwnd );
+			ActivateFrameWindow( pData[nId - IDM_SELWINDOW].Window() );
 		}
 
 	} while( bRepeat );
 
 	if( bSel )
-		m_pShareData->m_Common.m_sTabBar.m_bTab_ListFull = bFull;
+		m_owner.GetShareData()->EditCommonSettings().m_sTabBar.m_bTab_ListFull = bFull;
 
 	return 0L;
 }
@@ -3486,32 +3422,32 @@ LRESULT CTabWnd::TabListMenu( POINT pt, BOOL bSel/* = TRUE*/, BOOL bFull/* = FAL
 /** 次のグループの先頭ウィンドウを探す
 	@date 2007.06.20 ryoji 新規作成
 */
-HWND CTabWnd::GetNextGroupWnd( void )
+cxx::WindowMessage::Handle CTabWnd::GetNextGroupWnd( void )
 {
-	HWND hwndRet = nullptr;
+	cxx::WindowMessage::Handle hwndRet = nullptr;
 
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 	{
-		EditNode* pWndArr;
 		int i;
-		int j;
 		int n;
 
-		n = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pWndArr, FALSE, TRUE );	// グループ番号順ソート
+		auto pWndArr = CAppNodeManager::getInstance()->GetOpenedWindowArr(false, true);	// グループ番号順ソート
+		n = static_cast<int>(pWndArr.size());
 		if( 0 == n )
 			return nullptr;
 		for( i = 0; i < n; i++ )
 		{
-			if( pWndArr[i].m_hWnd == GetParentHwnd() )
+			if( pWndArr[i].GetHwnd() == GetParentHwnd() )
 				break;
 		}
 		if( i < n )
 		{
+			int j;
 			for( j = i + 1; j < n; j++ )
 			{
-				if( pWndArr[j].m_nGroup != pWndArr[i].m_nGroup )
+				if( pWndArr[j].GroupId() != pWndArr[i].GroupId() )
 				{
-					hwndRet = CAppNodeManager::getInstance()->GetEditNode(pWndArr[j].m_hWnd)->GetGroup().GetTopEditNode()->GetHwnd();
+					hwndRet = EditNode::GetSafeHwnd(CAppNodeGroupHandle(pWndArr[j].GetHwnd()).GetTopEditNode());
 					break;
 				}
 			}
@@ -3519,15 +3455,14 @@ HWND CTabWnd::GetNextGroupWnd( void )
 			{
 				for( j = 0; j < i; j++ )
 				{
-					if( pWndArr[j].m_nGroup != pWndArr[i].m_nGroup )
+					if( pWndArr[j].GroupId() != pWndArr[i].GroupId() )
 					{
-						hwndRet = CAppNodeManager::getInstance()->GetEditNode(pWndArr[j].m_hWnd)->GetGroup().GetTopEditNode()->GetHwnd();
+						hwndRet = EditNode::GetSafeHwnd(CAppNodeGroupHandle(pWndArr[j].GetHwnd()).GetTopEditNode());
 						break;
 					}
 				}
 			}
 		}
-		delete []pWndArr;
 	}
 
 	return hwndRet;
@@ -3536,31 +3471,31 @@ HWND CTabWnd::GetNextGroupWnd( void )
 /** 前のグループの先頭ウィンドウを探す
 	@date 2007.06.20 ryoji 新規作成
 */
-HWND CTabWnd::GetPrevGroupWnd( void )
+cxx::WindowMessage::Handle CTabWnd::GetPrevGroupWnd( void )
 {
-	HWND hwndRet = nullptr;
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+	cxx::WindowMessage::Handle hwndRet = nullptr;
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 	{
-		EditNode* pWndArr;
 		int i;
-		int j;
 		int n;
 
-		n = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pWndArr, FALSE, TRUE );	// グループ番号順ソート
+		auto pWndArr = CAppNodeManager::getInstance()->GetOpenedWindowArr(false, true);	// グループ番号順ソート
+		n = static_cast<int>(pWndArr.size());
 		if( 0 == n )
 			return nullptr;
 		for( i = 0; i < n; i++ )
 		{
-			if( pWndArr[i].m_hWnd == GetParentHwnd() )
+			if( pWndArr[i].GetHwnd() == GetParentHwnd() )
 				break;
 		}
 		if( i < n )
 		{
+			int j;
 			for( j = i - 1; j >= 0; j-- )
 			{
-				if( pWndArr[j].m_nGroup != pWndArr[i].m_nGroup )
+				if( pWndArr[j].GroupId() != pWndArr[i].GroupId() )
 				{
-					hwndRet = CAppNodeManager::getInstance()->GetEditNode(pWndArr[j].m_hWnd)->GetGroup().GetTopEditNode()->GetHwnd();
+					hwndRet = EditNode::GetSafeHwnd(CAppNodeGroupHandle(pWndArr[j].GetHwnd()).GetTopEditNode());
 					break;
 				}
 			}
@@ -3568,15 +3503,14 @@ HWND CTabWnd::GetPrevGroupWnd( void )
 			{
 				for( j = n - 1; j > i; j-- )
 				{
-					if( pWndArr[j].m_nGroup != pWndArr[i].m_nGroup )
+					if( pWndArr[j].GroupId() != pWndArr[i].GroupId() )
 					{
-						hwndRet = CAppNodeManager::getInstance()->GetEditNode(pWndArr[j].m_hWnd)->GetGroup().GetTopEditNode()->GetHwnd();
+						hwndRet = EditNode::GetSafeHwnd(CAppNodeGroupHandle(pWndArr[j].GetHwnd()).GetTopEditNode());
 						break;
 					}
 				}
 			}
 		}
-		delete []pWndArr;
 	}
 
 	return hwndRet;
@@ -3587,7 +3521,7 @@ HWND CTabWnd::GetPrevGroupWnd( void )
 */
 void CTabWnd::NextGroup( void )
 {
-	HWND hWnd = GetNextGroupWnd();
+	cxx::WindowMessage::Handle hWnd = GetNextGroupWnd();
 	if( hWnd )
 	{
 		ActivateFrameWindow( hWnd );
@@ -3599,7 +3533,7 @@ void CTabWnd::NextGroup( void )
 */
 void CTabWnd::PrevGroup( void )
 {
-	HWND hWnd = GetPrevGroupWnd();
+	cxx::WindowMessage::Handle hWnd = GetPrevGroupWnd();
 	if( hWnd )
 	{
 		ActivateFrameWindow( hWnd );
@@ -3611,7 +3545,7 @@ void CTabWnd::PrevGroup( void )
 */
 void CTabWnd::MoveRight( void )
 {
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd )
 	{
 		int nIndex = FindTabIndexByHWND( GetParentHwnd() );
 		if( -1 != nIndex )
@@ -3632,7 +3566,7 @@ void CTabWnd::MoveRight( void )
 */
 void CTabWnd::MoveLeft( void )
 {
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd )
 	{
 		int nIndex = FindTabIndexByHWND( GetParentHwnd() );
 		if( -1 != nIndex )
@@ -3653,13 +3587,12 @@ void CTabWnd::MoveLeft( void )
 */
 void CTabWnd::Separate( void )
 {
-	if( m_pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !m_pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+	if( m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWnd && !m_owner.GetShareData()->CommonSettings().m_sTabBar.m_bDispTabWndMultiWin )
 	{
 		RECT rc;
 		POINT ptSrc;
 		POINT ptDst;
 		RECT rcWork;
-		int cy;
 
 		::GetWindowRect( GetParentHwnd(), &rc );
 		if( ::IsZoomed( GetParentHwnd() ) )
@@ -3671,7 +3604,7 @@ void CTabWnd::Separate( void )
 		{
 			ptSrc.x = rc.left;
 			ptSrc.y = rc.top;
-			cy = ::GetSystemMetrics( SM_CYCAPTION );
+			const int cy = ::GetSystemMetrics( SM_CYCAPTION );
 			rc.left += cy;
 			rc.right += cy;
 			rc.top += cy;
@@ -3706,7 +3639,7 @@ void CTabWnd::Separate( void )
 */
 void CTabWnd::JoinNext( void )
 {
-	HWND hWnd = GetNextGroupWnd();
+	cxx::WindowMessage::Handle hWnd = GetNextGroupWnd();
 	if( hWnd )
 	{
 		POINT ptSrc;
@@ -3721,7 +3654,7 @@ void CTabWnd::JoinNext( void )
 */
 void CTabWnd::JoinPrev( void )
 {
-	HWND hWnd = GetPrevGroupWnd();
+	cxx::WindowMessage::Handle hWnd = GetPrevGroupWnd();
 	if( hWnd )
 	{
 		POINT ptSrc;

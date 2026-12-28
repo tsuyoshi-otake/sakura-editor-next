@@ -43,10 +43,11 @@ public:
 private:
 	[[nodiscard]] std::optional<platform::storage::StorageAddress> Address() const noexcept;
 	[[nodiscard]] bool HasUsableDependencies() const noexcept;
-	[[nodiscard]] bool IsExpectedProfile(const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept;
 
 	const std::string m_canonicalProfileId;
 	const workbench::recent::ControlPlatformRecentlyOpenedWorkspaceStoreDependencies m_dependencies;
-	mutable std::mutex m_mutex;
+	// Load establishes the writer's CAS revision. Keep Save and its one
+	// bounded replay serialized with Load until the revision is committed.
+	std::mutex m_mutex;
 	std::optional<platform::controlipc::EditorControlStorageCacheCoordinates> m_coordinates;
 };

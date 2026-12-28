@@ -126,10 +126,8 @@ const char* TABLE_JISESCDATA[] = {
 */
 int CheckSjisChar( const char* pS, const size_t nLen, ECharSet *peCharset )
 {
-	unsigned char uc;
-
 	if( 0 < nLen ){
-		uc = pS[0];
+		const auto uc = static_cast<unsigned char>(pS[0]);
 		if( (uc & 0x80) == 0 ){
 			// ASCII またはローマ字(JIS X 0201 Roman)
 			if( peCharset ){
@@ -184,10 +182,8 @@ int CheckSjisChar( const char* pS, const size_t nLen, ECharSet *peCharset )
 */
 int CheckEucjpChar( const char* pS, const size_t nLen, ECharSet *peCharset )
 {
-	unsigned char uc;
-
 	if( 0 < nLen ){
-		uc = pS[0];
+		const auto uc = static_cast<unsigned char>(pS[0]);
 		if( (uc & 0x80) == 0 ){
 			// ASCII またはローマ字です.  (JIS X 0201 Roman.)
 			if( peCharset ){
@@ -467,27 +463,11 @@ int _CheckUtf16Char( const wchar_t* pS, size_t nLen, ECharSet *peCharset, const 
 		goto EndFunc;
 	}
 
-	// サロゲートペアでない文字
+	// Surrogate pairs and fragments have already been classified. The
+	// historical noncharacter option applies to a single BMP unit here.
 	ncwidth = 1;
-
-	// 非文字と予約コードポイントの確認
-	if( nOption != 0 && echarset != CHARSET_BINARY ){
-		if( ncwidth == 1 ){
-			if( (nOption & UC_NONCHARACTER) && IsUnicodeNoncharacter(wc1) ){
-				echarset = CHARSET_BINARY;
-				ncwidth = 1;
-			}
-		}else if( ncwidth == 2 ){
-			wchar32_t wc32_checking = DecodeUtf16Surrog( wc1, wc2 );
-			if( (nOption & UC_NONCHARACTER) && IsUnicodeNoncharacter(wc32_checking) ){
-				echarset = CHARSET_BINARY;
-				ncwidth = 1;
-			}
-		}else{
-			// 保護コード
-			echarset = CHARSET_BINARY;
-			ncwidth = 1;
-		}
+	if( (nOption & UC_NONCHARACTER) && IsUnicodeNoncharacter(wc1) ){
+		echarset = CHARSET_BINARY;
 	}
 
 EndFunc:;
@@ -683,7 +663,7 @@ int CheckUtf8Char2( const char *pS, size_t nLen, ECharSet *peCharset, const bool
 			ncwidth = 1;
 			goto EndFunc;
 		}else
-		if( 0 < nLen && nLen <= 3 && (c0 & 0xf8) == 0xf0 ){	// 第１バイトが11110abbの場合
+		if( nLen <= 3 && (c0 & 0xf8) == 0xf0 ){	// 第１バイトが11110abbの場合
 			if( 1 < nLen ){
 				c1 = pS[1];
 			}else{

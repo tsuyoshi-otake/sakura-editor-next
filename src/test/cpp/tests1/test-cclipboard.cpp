@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -25,8 +26,10 @@
 #include "mem/CNativeW.h"
 #include "_os/CClipboard.h"
 #include "_os/CDropTarget.h"
+#include "util/os.h"
 #include "config/system_constants.h"
 #include "view/CEditView.h"
+#include "env/ShareDataTestSuite.hpp"
 #include "window/EditorTestSuite.hpp"
 
 #include "cxx/com_pointer.hpp"
@@ -40,39 +43,60 @@ using ::testing::Return;
 using namespace std::literals::string_literals;
 using namespace std::literals::string_view_literals;
 
+// Matching is observational. Only the mock's successful publication action
+// can take ownership of the memory supplied by CClipboard.
+template<class Storage>
+class BorrowedClipboardData final : public Storage {
+public:
+	explicit BorrowedClipboardData(HGLOBAL value) : Storage(value) {}
+	~BorrowedClipboardData() { (void)this->release(); }
+};
+
 // グローバルメモリに書き込まれた特定の Unicode 文字列にマッチする述語関数
 MATCHER_P(WideStringInGlobalMemory, expected_string, "") {
-	cxx::GlobalWString actual{ arg };
-	return actual.wstring() == expected_string;
+	BorrowedClipboardData<cxx::GlobalWString> actual{ arg };
+	return ::testing::ExplainMatchResult(::testing::Eq(expected_string), actual.wstring(), result_listener);
 }
 
 // グローバルメモリに書き込まれた特定の ANSI 文字列にマッチする述語関数
 MATCHER_P(AnsiStringInGlobalMemory, expected_string, "") {
-	cxx::GlobalString actual{ arg };
-	return actual.string() == expected_string;
+	BorrowedClipboardData<cxx::GlobalString> actual{ arg };
+	return ::testing::ExplainMatchResult(::testing::Eq(expected_string), actual.string(), result_listener);
 }
 
 // グローバルメモリに書き込まれたサクラ独自形式データにマッチする述語関数
 MATCHER_P(SakuraFormatInGlobalMemory, expected_string, "") {
-	cxx::GlobalSakura actual{ arg };
-	return actual.wstring() == expected_string;
+	BorrowedClipboardData<cxx::GlobalSakura> actual{ arg };
+	return ::testing::ExplainMatchResult(::testing::Eq(expected_string), actual.wstring(), result_listener);
 }
 
 // グローバルメモリに書き込まれた特定のバイト値にマッチする述語関数
 MATCHER_P(ByteValueInGlobalMemory, value, "") {
-	cxx::GlobalData<BYTE> actual{ arg };
-	return actual.value() == value;
+	BorrowedClipboardData<cxx::GlobalData<BYTE>> actual{ arg };
+	return ::testing::ExplainMatchResult(::testing::Eq(value), actual.value(), result_listener);
 }
 
 // グローバルメモリに書き込まれた特定のバイト列にマッチする述語関数
-MATCHER_P2(BytesInGlobalMemory, bytes, size, "") {
-	cxx::GlobalData<BYTE> mem{ arg };
+MATCHER_P(BytesInGlobalMemory, expected, "") {
+	BorrowedClipboardData<cxx::GlobalData<BYTE>> mem{ arg };
+	// GlobalSize can include alignment padding beyond the requested payload.
 	const auto actual = mem.data();
-	return 0 == std::ranges::equal(actual, std::span(bytes, size));
+	if (actual.size() < expected.size()) {
+		*result_listener << "only " << actual.size() << " bytes";
+		return false;
+	}
+	return ::testing::ExplainMatchResult(::testing::ElementsAreArray(expected),
+		std::span(actual).first(expected.size()), result_listener);
+}
+
+TEST(ClipboardText, RejectsInvalidInputBeforeOpeningTheClipboard)
+{
+	EXPECT_FALSE(SetClipboardText(nullptr, nullptr, 1));
+	EXPECT_FALSE(SetClipboardText(nullptr, L"x", -1));
 }
 
 struct MockCClipboard : public CClipboard {
-	MOCK_CONST_METHOD1(OpenClipboard, BOOL (HWND));
+	MOCK_CONST_METHOD1(OpenClipboard, BOOL (cxx::WindowMessage::Handle));
 	MOCK_CONST_METHOD0(CloseClipboard, BOOL ());
 	MOCK_CONST_METHOD2(SetClipboardData, HANDLE (UINT, HANDLE));
 	MOCK_CONST_METHOD1(GetClipboardData, HANDLE (UINT));
@@ -89,7 +113,14 @@ struct MockCClipboard : public CClipboard {
 		ON_CALL(*this, CloseClipboard()).WillByDefault(Return(TRUE));
 		ON_CALL(*this, GlobalAlloc(_, _)).WillByDefault(&::GlobalAlloc);
 		ON_CALL(*this, GlobalLock(_)).WillByDefault(&::GlobalLock);
+		ON_CALL(*this, SetClipboardData(_, _)).WillByDefault([this](UINT, HANDLE data) {
+			m_published.emplace_back(data);
+			return data;
+		});
 	}
+
+private:
+	std::vector<cxx::GlobalMemory> m_published;
 };
 
 namespace {
@@ -160,11 +191,11 @@ private:
 };
 
 struct DropReceiverState {
-	HGLOBAL received = nullptr;
-	HGLOBAL replacement = nullptr;
+	HGLOBAL received{};
+	HGLOBAL replacement{};
 };
 
-LRESULT CALLBACK DropReceiverWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK DropReceiverWindowProc(cxx::WindowMessage::Handle hwnd, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
@@ -182,8 +213,11 @@ LRESULT CALLBACK DropReceiverWindowProc(HWND hwnd, UINT message, WPARAM wParam, 
 }
 
 struct ScopedEditWindowHandle {
+	explicit ScopedEditWindowHandle(CEditWnd& editor) : window(editor), previous(editor.GetHwnd()) {}
+	ScopedEditWindowHandle(const ScopedEditWindowHandle&) = delete;
+	ScopedEditWindowHandle& operator=(const ScopedEditWindowHandle&) = delete;
 	CEditWnd& window;
-	HWND previous;
+	const cxx::WindowMessage::Handle previous;
 	~ScopedEditWindowHandle() { window.AttachMainWindowEarly(previous); }
 };
 
@@ -194,6 +228,40 @@ struct ClipboardDropView : ::testing::Test, window::EditorTestSuite, window::Uia
 
 } // namespace
 
+TEST_F(ClipboardDropView, NativeDragInterfacesExposeOneCallerOwnedIdentity)
+{
+	const auto check = [](IUnknown& object, REFIID iid) {
+		EXPECT_EQ(E_POINTER, object.QueryInterface(iid, nullptr));
+		void* result = nullptr;
+		ASSERT_EQ(S_OK, object.QueryInterface(iid, &result));
+		EXPECT_EQ(static_cast<void*>(&object), result);
+		EXPECT_EQ(0UL, object.Release());
+		ASSERT_EQ(S_OK, object.QueryInterface(IID_IUnknown, &result));
+		EXPECT_EQ(static_cast<void*>(&object), result);
+		EXPECT_EQ(0UL, object.Release());
+		EXPECT_EQ(E_NOINTERFACE, object.QueryInterface(IID_IEnumFORMATETC, &result));
+		EXPECT_EQ(nullptr, result);
+	};
+
+	CDropTarget target(&pcEditWnd->GetActiveView());
+	CDropSource source(TRUE);
+	CDataObject text(L"abc", 3, FALSE);
+	check(target, IID_IDropTarget);
+	check(source, IID_IDropSource);
+	check(text, IID_IDataObject);
+
+	IDropSource& drag = source;
+	EXPECT_EQ(DRAGDROP_S_DROP, drag.QueryContinueDrag(FALSE, 0));
+	EXPECT_EQ(DRAGDROP_S_USEDEFAULTCURSORS, drag.GiveFeedback(DROPEFFECT_COPY));
+	IDataObject& data = text;
+	cxx::com_pointer<IEnumFORMATETC> formats = nullptr;
+	ASSERT_EQ(S_OK, data.EnumFormatEtc(DATADIR_GET, &formats));
+	FORMATETC first{};
+	ASSERT_EQ(S_OK, formats->Next(1, &first, nullptr));
+	EXPECT_EQ(CF_UNICODETEXT, first.cfFormat);
+	EXPECT_EQ(S_OK, data.QueryGetData(&first));
+}
+
 TEST_F(ClipboardDropView, TruncatedSakuraDropDoesNotModifyTheDocument)
 {
 	cxx::GlobalMemory memory(::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(size_t)));
@@ -203,11 +271,11 @@ TEST_F(ClipboardDropView, TruncatedSakuraDropDoesNotModifyTheDocument)
 	*header = 1000;
 	::GlobalUnlock(memory.Get());
 	OwnedMediumDataObject data(CClipboard::GetSakuraFormat(), memory.release());
-	const auto before = pcEditDoc->m_cDocEditor.m_cOpeBuf.GetCurrentPointer();
+	const auto before = pcEditDoc->m_cDocEditor.History().GetCurrentPointer();
 	DWORD effect = DROPEFFECT_COPY;
 	EXPECT_EQ(E_INVALIDARG, pcEditWnd->GetActiveView().Drop(&data, 0, POINTL{}, &effect));
-	EXPECT_EQ(DROPEFFECT_NONE, effect);
-	EXPECT_EQ(before, pcEditDoc->m_cDocEditor.m_cOpeBuf.GetCurrentPointer());
+	EXPECT_EQ(DWORD{ DROPEFFECT_NONE }, effect);
+	EXPECT_EQ(before, pcEditDoc->m_cDocEditor.History().GetCurrentPointer());
 }
 
 TEST_F(ClipboardDropView, EmptyFileDropIsRejectedAndItsMemoryReleased)
@@ -217,8 +285,8 @@ TEST_F(ClipboardDropView, EmptyFileDropIsRejectedAndItsMemoryReleased)
 	OwnedMediumDataObject data(CF_HDROP, memory);
 	DWORD effect = DROPEFFECT_LINK;
 	EXPECT_EQ(E_INVALIDARG, pcEditWnd->GetActiveView().Drop(&data, 0, POINTL{}, &effect));
-	EXPECT_EQ(DROPEFFECT_NONE, effect);
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(memory));
+	EXPECT_EQ(DWORD{ DROPEFFECT_NONE }, effect);
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(memory));
 }
 
 TEST_F(ClipboardDropView, UncreatedViewRejectsFileDropWithoutPostingThreadMessage)
@@ -226,8 +294,9 @@ TEST_F(ClipboardDropView, UncreatedViewRejectsFileDropWithoutPostingThreadMessag
 	alignas(CEditView) std::array<std::byte, sizeof(CEditView)> storage;
 	storage.fill(std::byte{0xA5});
 	auto fresh = std::unique_ptr<CEditView, void(*)(CEditView*)>(
-		std::construct_at(reinterpret_cast<CEditView*>(storage.data())),
+		std::construct_at(reinterpret_cast<CEditView*>(storage.data()), *pcEditWnd),
 		[](CEditView* instance) { std::destroy_at(instance); });
+	EXPECT_EQ(pcEditWnd, &fresh->Frame());
 	ASSERT_EQ(nullptr, fresh->GetHwnd());
 	EXPECT_EQ(nullptr, fresh->m_hdcCompatDC);
 	EXPECT_EQ(nullptr, fresh->m_hbmpCompatBMP);
@@ -237,16 +306,31 @@ TEST_F(ClipboardDropView, UncreatedViewRejectsFileDropWithoutPostingThreadMessag
 	auto& view = pcEditWnd->GetActiveView();
 	ASSERT_EQ(nullptr, view.GetHwnd());
 	MSG message{};
-	(void)::PeekMessageW(&message, reinterpret_cast<HWND>(-1), MYWM_DROPFILES, MYWM_DROPFILES, PM_NOREMOVE);
+	const auto threadMessages = reinterpret_cast<cxx::WindowMessage::Handle>(INT_PTR{ -1 });
+	(void)::PeekMessageW(&message, threadMessages, MYWM_DROPFILES, MYWM_DROPFILES, PM_NOREMOVE);
 	const std::array files = { std::filesystem::path(L"C:\\example.txt") };
 	auto original = cxx::MakeDropFiles(files);
 	ASSERT_NE(original.Get(), nullptr);
 	const auto source = original.Get();
 	OwnedMediumDataObject data(CF_HDROP, original.release());
 	EXPECT_EQ(E_FAIL, view.PostMyDropFiles(&data));
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(source));
-	const BOOL posted = ::PeekMessageW(&message, reinterpret_cast<HWND>(-1), MYWM_DROPFILES, MYWM_DROPFILES, PM_REMOVE);
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(source));
+	const BOOL posted = ::PeekMessageW(&message, threadMessages, MYWM_DROPFILES, MYWM_DROPFILES, PM_REMOVE);
 	EXPECT_FALSE(posted);
+}
+
+TEST(ClipboardDropFiles, MultiplePathsKeepOrderAndHaveADoubleTerminator)
+{
+	const std::array paths = { std::filesystem::path(L"C:\\first file.txt"), std::filesystem::path(L"D:\\次.txt") };
+	const auto block = cxx::MakeDropFiles(paths);
+	constexpr WCHAR expected[] = L"C:\\first file.txt\0D:\\次.txt\0";
+	ASSERT_NE(nullptr, block.Get());
+	EXPECT_TRUE(block.Lock([&](const DROPFILES* header, size_t size) {
+		return header->fWide && header->pFiles == sizeof(DROPFILES)
+			&& size >= sizeof(DROPFILES) + sizeof(expected)
+			&& std::memcmp(header + 1, expected, sizeof(expected)) == 0;
+	}));
+	EXPECT_EQ(std::vector<std::filesystem::path>(paths.begin(), paths.end()), block.data());
 }
 
 TEST_F(ClipboardDropView, MenuActionTransfersDropOwnershipOnce)
@@ -257,13 +341,13 @@ TEST_F(ClipboardDropView, MenuActionTransfersDropOwnershipOnce)
 	ASSERT_NE(cancelled.Get(), nullptr);
 	const auto cancelledHandle = cancelled.Get();
 	view.ExecuteFileDropMenuAction(static_cast<HDROP>(cancelled.release()), IDCANCEL);
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(cancelledHandle));
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(cancelledHandle));
 
 	auto noWindow = cxx::MakeDropFiles(files);
 	ASSERT_NE(noWindow.Get(), nullptr);
 	const auto noWindowHandle = noWindow.Get();
 	view.ExecuteFileDropMenuAction(static_cast<HDROP>(noWindow.release()), 110);
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(noWindowHandle));
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(noWindowHandle));
 
 	static constexpr auto className = L"SakuraDropOwnershipTestWindow";
 	WNDCLASSW windowClass{};
@@ -277,7 +361,7 @@ TEST_F(ClipboardDropView, MenuActionTransfersDropOwnershipOnce)
 	WindowHolder receiver{ ::CreateWindowExW(0, className, L"", WS_OVERLAPPED,
 		0, 0, 100, 100, nullptr, nullptr, G_AppInstance(), &state) };
 	ASSERT_TRUE(receiver);
-	ScopedEditWindowHandle attachment{ *pcEditWnd, pcEditWnd->GetHwnd() };
+	ScopedEditWindowHandle attachment{ *pcEditWnd };
 	pcEditWnd->AttachMainWindowEarly(receiver.get());
 
 	auto transferred = cxx::MakeDropFiles(files);
@@ -288,7 +372,7 @@ TEST_F(ClipboardDropView, MenuActionTransfersDropOwnershipOnce)
 	cxx::GlobalMemory replacement(state.replacement);
 	ASSERT_NE(replacement.Get(), nullptr);
 	RecordProperty("drop_handle_reused", replacement.Get() == transferredHandle ? "true" : "false");
-	EXPECT_NE(GMEM_INVALID_HANDLE, ::GlobalFlags(replacement.Get()));
+	EXPECT_NE(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(replacement.Get()));
 }
 
 TEST_F(ClipboardDropView, ValidFileDropPostsAnIndependentOwnedCopy)
@@ -306,7 +390,7 @@ TEST_F(ClipboardDropView, ValidFileDropPostsAnIndependentOwnedCopy)
 	const auto source = original.Get();
 	OwnedMediumDataObject data(CF_HDROP, original.release());
 	ASSERT_EQ(S_OK, view.PostMyDropFiles(&data));
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(source));
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(source));
 	MSG message{};
 	ASSERT_TRUE(::PeekMessageW(&message, view.GetHwnd(), MYWM_DROPFILES, MYWM_DROPFILES, PM_REMOVE));
 	EXPECT_EQ(view.GetHwnd(), message.hwnd);
@@ -324,11 +408,11 @@ TEST_F(ClipboardDropView, ValidFileDropPostsAnIndependentOwnedCopy)
 	ASSERT_TRUE(::PeekMessageW(&message, view.GetHwnd(), MYWM_DROPFILES, MYWM_DROPFILES, PM_NOREMOVE));
 	const auto second = reinterpret_cast<HGLOBAL>(message.wParam);
 	ASSERT_NE(first, second);
-	ASSERT_NE(GMEM_INVALID_HANDLE, ::GlobalFlags(first));
-	ASSERT_NE(GMEM_INVALID_HANDLE, ::GlobalFlags(second));
+	ASSERT_NE(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(first));
+	ASSERT_NE(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(second));
 	ASSERT_TRUE(::DestroyWindow(view.GetHwnd()));
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(first));
-	EXPECT_EQ(GMEM_INVALID_HANDLE, ::GlobalFlags(second));
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(first));
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(second));
 }
 
 TEST(CClipboard, SharedDropMediumIsCopiedAndReleasedOnSuccessAndFailure)
@@ -365,6 +449,43 @@ TEST(CClipboard, UnexpectedStorageMediumIsReleased)
 	if (remaining != 0) stream->Release();
 }
 
+TEST(CDataObject, GetDataReportsTheFirstInvalidFormatFieldAndLeavesTheMediumUntouched)
+{
+	CDataObject data(L"abc", 3, FALSE);
+	FORMATETC format{ CF_BITMAP, nullptr, DVASPECT_THUMBNAIL, 0, TYMED_ISTREAM };
+	STGMEDIUM medium{};
+	medium.tymed = TYMED_ISTORAGE;
+	EXPECT_EQ(DV_E_LINDEX, data.GetData(&format, &medium));
+	format.lindex = -1;
+	EXPECT_EQ(DV_E_TYMED, data.GetData(&format, &medium));
+	format.tymed = TYMED_HGLOBAL;
+	EXPECT_EQ(DV_E_DVASPECT, data.GetData(&format, &medium));
+	format.dwAspect = DVASPECT_CONTENT;
+	EXPECT_EQ(DV_E_FORMATETC, data.GetData(&format, &medium));
+	EXPECT_EQ(static_cast<DWORD>(TYMED_ISTORAGE), medium.tymed);
+	EXPECT_EQ(nullptr, medium.pstg);
+}
+
+TEST(CEnumFORMATETC, FormatIdsOutliveTheDataObject)
+{
+	cxx::com_pointer<IEnumFORMATETC> formats = nullptr;
+	{
+		CDataObject data(L"abc", 3, FALSE);
+		EXPECT_EQ(E_POINTER, data.EnumFormatEtc(DATADIR_GET, nullptr));
+		ASSERT_EQ(S_OK, data.EnumFormatEtc(DATADIR_GET, &formats));
+	}
+	FORMATETC item{};
+	ULONG count = 1;
+	EXPECT_EQ(S_FALSE, formats->Next(0, &item, &count));
+	EXPECT_EQ(0UL, count);
+	ASSERT_EQ(S_OK, formats->Next(1, &item, &count));
+	EXPECT_EQ(1UL, count);
+	EXPECT_EQ(CF_UNICODETEXT, item.cfFormat);
+	EXPECT_EQ(S_FALSE, formats->Skip(100));
+	EXPECT_EQ(S_FALSE, formats->Next(1, &item, &count));
+	EXPECT_EQ(0UL, count);
+}
+
 TEST(CEnumFORMATETC, ConcurrentReleaseReturnsEachRemainingReferenceCount)
 {
 	constexpr size_t count = 16;
@@ -372,8 +493,8 @@ TEST(CEnumFORMATETC, ConcurrentReleaseReturnsEachRemainingReferenceCount)
 	const auto ready = start.get_future().share();
 	std::array<ULONG, count> remaining{};
 	std::array<std::future<ULONG>, count> workers;
-	auto targetOwner = std::make_unique<CEnumFORMATETC>(nullptr);
-	auto* target = targetOwner.get();
+	auto targetOwner = CEnumFORMATETC::to_com_pointer(std::make_unique<CEnumFORMATETC>(nullptr));
+	auto* target = targetOwner.GetInterfacePtr();
 	for (size_t i = 1; i < count; ++i) target->AddRef();
 	size_t launched = 0;
 	try {
@@ -386,13 +507,13 @@ TEST(CEnumFORMATETC, ConcurrentReleaseReturnsEachRemainingReferenceCount)
 	} catch (const std::exception&) {
 		// A failed launch owns no reference. Release those references before
 		// unblocking the already launched workers, then wait for their exit.
-		(void)targetOwner.release();
+		(void)targetOwner.Detach();
 		for (size_t i = launched; i < count; ++i) target->Release();
 		start.set_value();
 		for (size_t i = 0; i < launched; ++i) workers[i].wait();
 		throw;
 	}
-	(void)targetOwner.release();
+	(void)targetOwner.Detach();
 	start.set_value();
 	for (size_t i = 0; i < count; ++i) remaining[i] = workers[i].get();
 	std::ranges::sort(remaining);
@@ -403,9 +524,11 @@ TEST(CEnumFORMATETC, ConcurrentReleaseReturnsEachRemainingReferenceCount)
 // OpenClipboard が呼ばれることを確認する。
 // CloseClipboard が呼ばれることを確認する。
 TEST(CClipboard, OpenAndClose) {
+	const auto owner = ::GetDesktopWindow();
+	ASSERT_NE(nullptr, owner);
 	MockCClipboard clipboard(false);
 
-	EXPECT_CALL(clipboard, OpenClipboard(_))
+	EXPECT_CALL(clipboard, OpenClipboard(owner))
 		.Times(2)
 		.WillOnce(Return(FALSE))
 		.WillOnce(Return(TRUE));
@@ -415,7 +538,7 @@ TEST(CClipboard, OpenAndClose) {
 
 	EXPECT_THAT(clipboard, IsFalse());
 
-	EXPECT_THAT(clipboard.Open(HWND(1234)), IsTrue());
+	EXPECT_THAT(clipboard.Open(owner), IsTrue());
 
 	EXPECT_THAT(clipboard, IsTrue());
 
@@ -433,6 +556,37 @@ TEST(CClipboard, NullOwnerIsClosedExactlyOnceAfterSuccessfulOpen)
 	clipboard.Close();
 	clipboard.Close();
 	EXPECT_THAT(clipboard, IsFalse());
+}
+
+TEST(CClipboard, ClosingReentrantlyCannotReleaseTheReplacementSession)
+{
+	MockCClipboard clipboard(false);
+	EXPECT_CALL(clipboard, OpenClipboard(nullptr)).Times(2).WillRepeatedly(Return(TRUE));
+	EXPECT_CALL(clipboard, CloseClipboard())
+		.WillOnce(Invoke([&] {
+			EXPECT_FALSE(clipboard);
+			clipboard.Close();
+			EXPECT_TRUE(clipboard.Open(nullptr));
+			return TRUE;
+		}))
+		.WillOnce(Return(TRUE));
+	ASSERT_TRUE(clipboard.Open(nullptr));
+	clipboard.Close();
+	EXPECT_TRUE(clipboard);
+	clipboard.Close();
+	EXPECT_FALSE(clipboard);
+}
+
+TEST(CClipboard, BorrowedSessionDoesNotCloseUntilTheNextOwnedOpen)
+{
+	MockCClipboard clipboard(true);
+	EXPECT_CALL(clipboard, OpenClipboard(nullptr)).Times(1).WillOnce(Return(TRUE));
+	EXPECT_CALL(clipboard, CloseClipboard()).Times(1).WillOnce(Return(TRUE));
+	EXPECT_TRUE(clipboard.Open(nullptr));
+	clipboard.Close();
+	EXPECT_FALSE(clipboard);
+	ASSERT_TRUE(clipboard.Open(nullptr));
+	clipboard.Close();
 }
 
 TEST(CClipboard, OpenCloseSequencesMatchTheOwnershipModel)
@@ -489,9 +643,11 @@ TEST(CClipboard, OpenCloseSequencesMatchTheOwnershipModel)
 // OpenClipboard が呼ばれることを確認する。
 // CloseClipboard が呼ばれることを確認する。
 TEST(CClipboard, OpenRetryOver) {
+	const auto owner = ::GetDesktopWindow();
+	ASSERT_NE(nullptr, owner);
 	MockCClipboard clipboard(false);
 
-	EXPECT_CALL(clipboard, OpenClipboard(_))
+	EXPECT_CALL(clipboard, OpenClipboard(owner))
 		.Times(10)
 		.WillOnce(Return(FALSE))
 		.WillOnce(Return(FALSE))
@@ -508,7 +664,7 @@ TEST(CClipboard, OpenRetryOver) {
 
 	EXPECT_THAT(clipboard, IsFalse());
 
-	EXPECT_THAT(clipboard.Open(HWND(1234)), IsFalse());
+	EXPECT_THAT(clipboard.Open(owner), IsFalse());
 
 	EXPECT_THAT(clipboard, IsFalse());
 
@@ -521,8 +677,9 @@ TEST(CClipboard, OpenRetryOver) {
 // EmptyClipboard が呼ばれることを確認する。
 TEST(CClipboard, Empty) {
 	MockCClipboard clipboard;
-	EXPECT_CALL(clipboard, EmptyClipboard()).WillOnce(Return(TRUE));
-	clipboard.Empty();
+	EXPECT_CALL(clipboard, EmptyClipboard()).WillOnce(Return(TRUE)).WillOnce(Return(FALSE));
+	EXPECT_TRUE(clipboard.Empty());
+	EXPECT_FALSE(clipboard.Empty());
 }
 
 // SetHtmlTextのテスト。
@@ -545,14 +702,14 @@ TEST(CClipboard, SetHtmlText1)
 
 	MockCClipboard clipboard;
 	EXPECT_CALL(clipboard, SetClipboardData(uHtmlFormat, AnsiStringInGlobalMemory(expected)));
-	EXPECT_TRUE(clipboard.SetHtmlText(inputData));
+	EXPECT_TRUE(clipboard.SetHtmlText(CNativeW{ inputData }));
 }
 
 // クリップボードのオープンに失敗していた場合、SetHtmlText は何もせずに失敗する。
 TEST(CClipboard, SetHtmlText2) {
 	MockCClipboard clipboard(false);
 	EXPECT_CALL(clipboard, SetClipboardData(_, _)).Times(0);
-	EXPECT_FALSE(clipboard.SetHtmlText(L"test"));
+	EXPECT_FALSE(clipboard.SetHtmlText(CNativeW{ L"test" }));
 }
 
 // SetText のテスト（フォーマット指定なし・矩形選択なし・行選択なし）
@@ -562,7 +719,7 @@ TEST(CClipboard, SetText1) {
 	MockCClipboard clipboard;
 	EXPECT_CALL(clipboard, SetClipboardData(CF_UNICODETEXT, WideStringInGlobalMemory(text)));
 	EXPECT_CALL(clipboard, SetClipboardData(sakuraFormat, SakuraFormatInGlobalMemory(text)));
-	EXPECT_TRUE(clipboard.SetText(text.data(), text.length(), false, false, -1));
+	EXPECT_TRUE(clipboard.SetText(text.data(), text.length(), false, false));
 }
 
 // SetText のテスト（CF_UNICODETEXTのみ・矩形選択あり・行選択なし）
@@ -593,7 +750,7 @@ TEST(CClipboard, SetText4) {
 	constexpr std::wstring_view text = L"てすと";
 	MockCClipboard clipboard(false);
 	EXPECT_CALL(clipboard, SetClipboardData(_, _)).Times(0);
-	EXPECT_FALSE(clipboard.SetText(text.data(), text.length(), false, false, -1));
+	EXPECT_FALSE(clipboard.SetText(text.data(), text.length(), false, false));
 }
 
 // SetText のテスト。矩形選択マークの設定に失敗した場合。
@@ -610,6 +767,63 @@ TEST(CClipboard, SetText6) {
 	MockCClipboard clipboard;
 	ON_CALL(clipboard, GlobalAlloc(_, 1)).WillByDefault(Return(nullptr));
 	EXPECT_FALSE(clipboard.SetText(text.data(), text.length(), false, true, 0));
+}
+
+TEST(CClipboard, FailedPublicationFreesOnlyTheRejectedFormat)
+{
+	MockCClipboard clipboard;
+	HGLOBAL accepted = nullptr;
+	HGLOBAL rejected = nullptr;
+	EXPECT_CALL(clipboard, SetClipboardData(CF_UNICODETEXT, _))
+		.WillOnce([&](UINT, HANDLE data) {
+			accepted = data;
+			return data;
+		});
+	EXPECT_CALL(clipboard, SetClipboardData(CClipboard::GetSakuraFormat(), _))
+		.WillOnce([&](UINT, HANDLE data) {
+			rejected = data;
+			return HANDLE{};
+		});
+	EXPECT_FALSE(clipboard.SetText(L"first", 5, false, false));
+	const cxx::GlobalWString transferred{ accepted };
+	ASSERT_NE(nullptr, accepted);
+	ASSERT_NE(nullptr, rejected);
+	EXPECT_EQ(L"first", transferred.wstring());
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(rejected));
+}
+
+TEST(CClipboard, LockFailureReleasesMemoryWithoutPublishing)
+{
+	MockCClipboard clipboard;
+	HGLOBAL allocation = nullptr;
+	EXPECT_CALL(clipboard, GlobalLock(_)).WillOnce([&](HGLOBAL memory) {
+		allocation = memory;
+		return LPVOID{};
+	});
+	EXPECT_CALL(clipboard, SetClipboardData(_, _)).Times(0);
+	EXPECT_FALSE(clipboard.SetClipboardByFormat({L"abc", 3}, L"12345", -1, 0));
+	ASSERT_NE(nullptr, allocation);
+	EXPECT_EQ(UINT{ GMEM_INVALID_HANDLE }, ::GlobalFlags(allocation));
+}
+
+TEST(CClipboard, IncompleteTextFormatsStillPublishIndependentMetadata)
+{
+	MockCClipboard clipboard;
+	EXPECT_CALL(clipboard, GlobalAlloc(_, _))
+		.WillOnce(Return(nullptr))
+		.WillRepeatedly(Invoke(&::GlobalAlloc));
+	EXPECT_CALL(clipboard, SetClipboardData(CF_UNICODETEXT, _)).Times(0);
+	EXPECT_CALL(clipboard, SetClipboardData(CClipboard::GetSakuraFormat(), SakuraFormatInGlobalMemory(L"text")));
+	EXPECT_CALL(clipboard, SetClipboardData(::RegisterClipboardFormatW(L"MSDEVColumnSelect"), ByteValueInGlobalMemory(0)));
+	EXPECT_FALSE(clipboard.SetText(L"text", 4, true, false));
+}
+
+TEST(CClipboard, InvalidLengthsDoNotAllocate)
+{
+	MockCClipboard clipboard;
+	EXPECT_CALL(clipboard, GlobalAlloc(_, _)).Times(0);
+	EXPECT_FALSE(clipboard.SetText(nullptr, 1, false, false));
+	EXPECT_FALSE(clipboard.SetText(L"x", (std::numeric_limits<size_t>::max)(), false, false));
 }
 
 // GetText のテストで使用するダミーデータを準備するためのフィクスチャクラス
@@ -674,10 +888,8 @@ TEST(CClipboard, SakuraFormatShortHeadersDoNotCrossGuardPage)
 	ASSERT_GT(pageSize, sizeof(size_t));
 	void* allocation = ::VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	ASSERT_NE(nullptr, allocation);
-	struct AllocationGuard {
-		void* address;
-		~AllocationGuard() { ::VirtualFree(address, 0, MEM_RELEASE); }
-	} guard{allocation};
+	const auto release = [](void* block) noexcept { ::VirtualFree(block, 0, MEM_RELEASE); };
+	const std::unique_ptr<void, decltype(release)> guard{ allocation, release };
 	DWORD previous = 0;
 	ASSERT_NE(FALSE, ::VirtualProtect(static_cast<char*>(allocation) + pageSize, pageSize, PAGE_NOACCESS, &previous));
 	for (size_t size = 0; size < sizeof(size_t); ++size) {
@@ -703,7 +915,7 @@ TEST_F(CClipboardGetText, MalformedSakuraFormatFallsBackOnlyInAutomaticMode)
 	ON_CALL(clipboard, GetClipboardData(CF_UNICODETEXT)).WillByDefault(Return(unicodeMemory.Get()));
 	EXPECT_FALSE(clipboard.GetText(&buffer, nullptr, nullptr, eol, sakuraFormat));
 	EXPECT_EQ(0, buffer.GetStringLength());
-	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), unicodeText.data());
 }
 
@@ -727,7 +939,7 @@ TEST_F(CClipboardGetText, SakuraFormatPreservesEmbeddedNull)
 TEST_F(CClipboardGetText, NoSpecifiedFormat1) {
 	ON_CALL(clipboard, IsClipboardFormatAvailable(sakuraFormat)).WillByDefault(Return(TRUE));
 	ON_CALL(clipboard, GetClipboardData(sakuraFormat)).WillByDefault(Return(sakuraMemory.Get()));
-	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), sakuraText.data());
 }
 
@@ -735,7 +947,7 @@ TEST_F(CClipboardGetText, NoSpecifiedFormat1) {
 TEST_F(CClipboardGetText, NoSpecifiedFormat2) {
 	ON_CALL(clipboard, IsClipboardFormatAvailable(sakuraFormat)).WillByDefault(Return(FALSE));
 	ON_CALL(clipboard, GetClipboardData(CF_UNICODETEXT)).WillByDefault(Return(unicodeMemory.Get()));
-	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), unicodeText.data());
 }
 
@@ -744,7 +956,7 @@ TEST_F(CClipboardGetText, NoSpecifiedFormat3) {
 	ON_CALL(clipboard, IsClipboardFormatAvailable(sakuraFormat)).WillByDefault(Return(TRUE));
 	ON_CALL(clipboard, GetClipboardData(sakuraFormat)).WillByDefault(Return(nullptr));
 	ON_CALL(clipboard, GetClipboardData(CF_UNICODETEXT)).WillByDefault(Return(unicodeMemory.Get()));
-	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), unicodeText.data());
 }
 
@@ -753,7 +965,7 @@ TEST_F(CClipboardGetText, NoSpecifiedFormat4) {
 	ON_CALL(clipboard, IsClipboardFormatAvailable(sakuraFormat)).WillByDefault(Return(FALSE));
 	ON_CALL(clipboard, GetClipboardData(CF_UNICODETEXT)).WillByDefault(Return(nullptr));
 	ON_CALL(clipboard, GetClipboardData(CF_OEMTEXT)).WillByDefault(Return(oemMemory.Get()));
-	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), L"CF_OEMTEXT");
 }
 
@@ -766,7 +978,7 @@ TEST_F(CClipboardGetText, NoSpecifiedFormat5) {
 	ON_CALL(clipboard, GetClipboardData(CF_OEMTEXT)).WillByDefault(Return(nullptr));
 	ON_CALL(clipboard, IsClipboardFormatAvailable(CF_HDROP)).WillByDefault(Return(TRUE));
 	ON_CALL(clipboard, GetClipboardData(CF_HDROP)).WillByDefault(Return(mem.Get()));
-	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_TRUE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), L"CF_HDROP");
 }
 
@@ -776,7 +988,7 @@ TEST_F(CClipboardGetText, NoSpecifiedFormat6) {
 	ON_CALL(clipboard, GetClipboardData(CF_UNICODETEXT)).WillByDefault(Return(nullptr));
 	ON_CALL(clipboard, GetClipboardData(CF_OEMTEXT)).WillByDefault(Return(nullptr));
 	ON_CALL(clipboard, IsClipboardFormatAvailable(CF_HDROP)).WillByDefault(Return(FALSE));
-	EXPECT_FALSE(clipboard.GetText(&buffer, nullptr, nullptr, eol, -1));
+	EXPECT_FALSE(clipboard.GetText(&buffer, nullptr, nullptr, eol));
 }
 
 // GetText で取得したいデータ形式が指定されている場合、他のデータ形式は無視する。
@@ -930,7 +1142,7 @@ TEST(CClipboard, GetTextNoClipboard) {
 
 struct ClipboardFormatDefinition {
 	const CLIPFORMAT id;
-	const wchar_t* const name;
+	const wchar_t* const name{};
 };
 
 const std::array<ClipboardFormatDefinition, 17> KNOWN_FORMATS = {
@@ -1012,8 +1224,9 @@ TEST(CClipboard, SetClipboardByFormat2) {
 // 終端モード0では文字列中の \0 をバイナリとして扱う（終端として認識しない）。
 TEST(CClipboard, SetClipboardByFormat3) {
 	MockCClipboard clipboard;
-	ON_CALL(clipboard, GlobalAlloc(_, _)).WillByDefault(::GlobalAlloc);
-	EXPECT_CALL(clipboard, SetClipboardData(12345, BytesInGlobalMemory("\x00\x01\xfe\xff", 4)));
+	constexpr std::array<BYTE, 4> expected{ 0x00, 0x01, 0xfe, 0xff };
+	EXPECT_CALL(clipboard, GlobalAlloc(_, expected.size()));
+	EXPECT_CALL(clipboard, SetClipboardData(12345, BytesInGlobalMemory(expected)));
 	EXPECT_TRUE(clipboard.SetClipboardByFormat({L"\x00\x01\xfe\xff", 4}, L"12345", -1, 0));
 }
 
@@ -1034,14 +1247,19 @@ TEST(CClipboard, SetClipboardByFormat5) {
 	EXPECT_TRUE(clipboard.SetClipboardByFormat({L"テスト", 3}, L"12345", 3, -1));
 }
 
-// モード4（UTF-8）のテスト。コード変換を行う。
-// 終端モードの自動判定を要求する。期待されるモードは1（1バイトの0値で終端する）。
-//
-// 共有データに依存するためテスト不能。
-TEST(CClipboard, DISABLED_SetClipboardByFormat6) {
+// 明示的な UTF-8 変換には共有設定だけが必要。実際のクリップボードには触れない。
+struct ClipboardEncoding : ::testing::Test, env::ShareDataTestSuite {
+	static void SetUpTestSuite() { SetUpShareData(); }
+	static void TearDownTestSuite() { TearDownShareData(); }
+};
+
+TEST_F(ClipboardEncoding, SetClipboardByFormat6) {
+	// 「テスト」の UTF-8 バイト列と自動選択された 1 バイトの終端。
+	constexpr char expected[] = "\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88";
 	MockCClipboard clipboard;
-	EXPECT_CALL(clipboard, SetClipboardData(12345, AnsiStringInGlobalMemory("テスト")));
-	EXPECT_TRUE(clipboard.SetClipboardByFormat({L"テスト", 3}, L"12345", 4, -1));
+	EXPECT_CALL(clipboard, GlobalAlloc(_, sizeof(expected)));
+	EXPECT_CALL(clipboard, SetClipboardData(12345, AnsiStringInGlobalMemory(expected)));
+	EXPECT_TRUE(clipboard.SetClipboardByFormat({L"テスト", 3}, L"12345", CODE_UTF8, -1));
 }
 
 // モード-2のテスト。SetTextと同じ処理を行う。
@@ -1098,8 +1316,10 @@ TEST(CClipboard, GetClipboardByFormat4) {
 	CNativeW buffer(L"dummy");
 	CEol eol(EEolType::cr_and_lf);
 	ON_CALL(clipboard, IsClipboardFormatAvailable(12345)).WillByDefault(Return(TRUE));
-	ON_CALL(clipboard, GetClipboardData(12345)).WillByDefault(Return((HANDLE)67890));
-	ON_CALL(clipboard, GlobalLock((HANDLE)67890)).WillByDefault(Return(nullptr));
+	cxx::GlobalString memory{ std::string_view{ "data" } };
+	ASSERT_NE(nullptr, memory.Get());
+	ON_CALL(clipboard, GetClipboardData(12345)).WillByDefault(Return(memory.Get()));
+	ON_CALL(clipboard, GlobalLock(memory.Get())).WillByDefault(Return(nullptr));
 	EXPECT_FALSE(clipboard.GetClipboardByFormat(buffer, L"12345", -1, 0, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), L"");
 }
@@ -1137,17 +1357,16 @@ TEST(CClipboard, GetClipboardByFormat6) {
 
 // モード4（UTF-8）のテスト。コード変換を行う。
 // 終端モードには1を設定する（1バイトの0値で終端されていることを期待する）。
-//
-// CEditDoc のインスタンスに依存するためテスト不能。
-TEST(CClipboard, DISABLED_GetClipboardByFormat7) {
-	std::string_view sjisText{ "テスト\0データ", 13 };
-	cxx::GlobalString memory{ sjisText };
+TEST_F(ClipboardEncoding, GetClipboardByFormat7) {
+	// 「テスト\0データ」を実行文字セットに依存せずに渡す。
+	constexpr auto utf8Text = "\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88\0\xe3\x83\x87\xe3\x83\xbc\xe3\x82\xbf"sv;
+	cxx::GlobalString memory{ utf8Text };
 	MockCClipboard clipboard;
 	CNativeW buffer;
 	CEol eol(EEolType::cr_and_lf);
 	ON_CALL(clipboard, IsClipboardFormatAvailable(12345)).WillByDefault(Return(TRUE));
 	ON_CALL(clipboard, GetClipboardData(12345)).WillByDefault(Return(memory.Get()));
-	EXPECT_TRUE(clipboard.GetClipboardByFormat(buffer, L"12345", 4, 1, eol));
+	EXPECT_TRUE(clipboard.GetClipboardByFormat(buffer, L"12345", CODE_UTF8, 1, eol));
 	EXPECT_STREQ(buffer.GetStringPtr(), L"テスト");
 }
 
@@ -1458,8 +1677,8 @@ TEST(CopiedTextData, GetDataHere101)
  */
 TEST(CEnumFORMATETC, test001)
 {
-	auto targetOwner = std::make_unique<CEnumFORMATETC>(nullptr);
-	auto* target = targetOwner.get();
+	auto targetOwner = CEnumFORMATETC::to_com_pointer(std::make_unique<CEnumFORMATETC>(nullptr));
+	auto* target = targetOwner.GetInterfacePtr();
 
 	//AddRefする。内部カウンタが増えて2になる
 	EXPECT_THAT(target->AddRef(), 2UL);
@@ -1474,7 +1693,7 @@ TEST(CEnumFORMATETC, test001)
 	EXPECT_THAT(target->Release(), 1UL);
 
 	//生ポインタなのでReleaseして解放する
-	targetOwner.release(); // The final COM Release performs delete this.
+	(void)targetOwner.Detach();
 	EXPECT_THAT(target->Release(), 0UL);
 }
 

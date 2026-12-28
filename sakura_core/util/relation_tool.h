@@ -31,9 +31,11 @@ public:
 
 	//公開インターフェース
 	int GetListenerCount() const{ return (int)m_vListenersRef.size(); }
-	CListener* GetListener(int nIndex) const{ return m_vListenersRef[nIndex]; }
 
-public:
+private:
+	// Only matching typed subject/listener pairs can inspect the raw links.
+	template<class> friend class CSubjectT;
+	friend class CListener;
 	//管理用
 	void _AddListener(CListener* pcListener);
 	void _RemoveListener(CListener* pcListener) noexcept;
@@ -54,9 +56,10 @@ public:
 	Me& operator = (Me&&) noexcept = delete;
 	virtual ~CListener();
 
-	//公開インターフェース
+private:
+	template<class> friend class CListenerT;
+	friend class CSubject;
 	CSubject* Listen(CSubject* pcSubject); //!< 直前にウォッチしていたサブジェクトを返す
-	CSubject* GetListeningSubject() const{ return m_pcSubjectRef; }
 
 	//管理用
 	void		_EndListen() noexcept;
@@ -69,7 +72,7 @@ template <class LISTENER> class CSubjectT : public CSubject{
 public:
 	LISTENER* GetListener(int nIndex) const
 	{
-		return static_cast<LISTENER*>(CSubject::GetListener(nIndex));
+		return static_cast<LISTENER*>(m_vListenersRef[nIndex]);
 	}
 };
 
@@ -81,7 +84,7 @@ public:
 	}
 	SUBJECT* GetListeningSubject() const
 	{
-		return static_cast<SUBJECT*>(CListener::GetListeningSubject());
+		return static_cast<SUBJECT*>(m_pcSubjectRef);
 	}
 };
 #endif /* SAKURA_RELATION_TOOL_4B723E5C_5042_4F93_8899_EE2077DB8CFE_H_ */

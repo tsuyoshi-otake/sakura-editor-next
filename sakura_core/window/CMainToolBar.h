@@ -9,6 +9,7 @@
 #define SAKURA_CMAINTOOLBAR_FEA7E388_DFEC_4E15_94CC_90A7E779797B_H_
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "recent/CRecentSearch.h"
 
 class CEditWnd;
@@ -16,7 +17,7 @@ class CImageListMgr;
 
 class CMainToolBar{
 public:
-	CMainToolBar(CEditWnd* pOwner);
+	explicit CMainToolBar(CEditWnd* pOwner);
 
 	void Create( CImageListMgr* pcIcons );
 
@@ -36,23 +37,26 @@ public:
 	void AcceptSharedSearchKey();
 
 	//取得
-	HWND GetToolbarHwnd() const{ return m_hwndToolBar; }
-	HWND GetRebarHwnd() const{ return m_hwndReBar; }
-	HWND GetSearchHwnd() const{ return m_hwndSearchBox; }
+	// The toolbar owns all three children. Layout uses the rebar when it hosts the buttons.
+	[[nodiscard]] cxx::WindowMessage::Handle GetLayoutHwnd() const noexcept
+	{
+		return m_hwndReBar ? m_hwndReBar : m_hwndToolBar;
+	}
+	[[nodiscard]] cxx::WindowMessage::Handle GetToolbarHwnd() const noexcept { return m_hwndToolBar; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetRebarHwnd() const noexcept { return m_hwndReBar; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetSearchHwnd() const noexcept { return m_hwndSearchBox; }
 	size_t GetSearchKey(std::wstring& buffer); //!< 検索キーを取得。戻り値は検索キーの文字数。
 
 	//操作
 	void SetFocusSearchBox( void ) const;		/* ツールバー検索ボックスへフォーカスを移動 */	// 2006.06.04 yukihane
 
 private:
-	static LRESULT CALLBACK ToolBarWndProc( HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData );
-
 	CEditWnd*	m_pOwner;
-	HWND		m_hwndToolBar = nullptr;
+	cxx::WindowMessage::Handle m_hwndToolBar = nullptr;
 
 	//子ウィンドウ
-	HWND		m_hwndReBar = nullptr;		//!< Rebar ウィンドウ	//@@@ 2006.06.17 ryoji
-	HWND		m_hwndSearchBox = nullptr;	//!< 検索コンボボックス
+	cxx::WindowMessage::Handle m_hwndReBar = nullptr;		//!< Rebar ウィンドウ	//@@@ 2006.06.17 ryoji
+	cxx::WindowMessage::Handle m_hwndSearchBox = nullptr;	//!< 検索コンボボックス
 
 	//フォント
 	HFONT		m_hFontSearchBox = nullptr;	//!< 検索コンボボックスのフォント

@@ -30,7 +30,7 @@ private:
 //! 行のブックマーク情報の取得
 class CBookmarkGetter{
 public:
-	CBookmarkGetter(const CDocLine* pcDocLine) : m_pcDocLine(pcDocLine) { }
+	explicit CBookmarkGetter(const CDocLine* pcDocLine) : m_pcDocLine(pcDocLine) { }
 	bool IsBookmarked() const;
 private:
 	const CDocLine* m_pcDocLine;
@@ -39,7 +39,7 @@ private:
 //! 行のブックマーク情報の取得・設定
 class CBookmarkSetter : public CBookmarkGetter{
 public:
-	CBookmarkSetter(CDocLine* pcDocLine) : CBookmarkGetter(pcDocLine), m_pcDocLine(pcDocLine) { }
+	explicit CBookmarkSetter(CDocLine* pcDocLine) : CBookmarkGetter(pcDocLine), m_pcDocLine(pcDocLine) { }
 	void SetBookmark(bool bFlag);
 private:
 	CDocLine* m_pcDocLine;
@@ -48,7 +48,7 @@ private:
 //! 行全体のブックマーク情報の管理
 class CBookmarkManager{
 public:
-	CBookmarkManager(CDocLineMgr* pcDocLineMgr) : m_pcDocLineMgr(pcDocLineMgr) { }
+	explicit CBookmarkManager(CDocLineMgr* pcDocLineMgr) : m_pcDocLineMgr(pcDocLineMgr) { }
 
 	void ResetAllBookMark();															//!< ブックマークの全解除
 	bool SearchBookMark( CLogicInt nLineNum, ESearchDirection , CLogicInt* pnLineNum );	//!< ブックマーク検索

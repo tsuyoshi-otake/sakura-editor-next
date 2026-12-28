@@ -4,17 +4,23 @@
 
 	SPDX-License-Identifier: Zlib
 */
-#include "charset/charcode.h"
 #include "pch.h"
+#include "charset/charcode.h"
 #include "view/figures/CFigureStrategy.h"
 #include "env/ShareDataTestSuite.hpp"
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <Windows.h>
 
 class CharWidthCache : public testing::Test {
 protected:
+	static void SeedBeforeSelection(SCharWidthCache& table, wchar_t character, short staleWidth)
+	{
+		table.m_nCharPxWidthCache[character] = staleWidth;
+	}
+
 	void SetUp() override {
 		lf1 = LOGFONT();
 		lf1.lfCharSet = DEFAULT_CHARSET;
@@ -30,22 +36,26 @@ protected:
 		lf3.lfWeight = FW_BOLD;
 
 		dc = GetDC(nullptr);
+		ASSERT_NE(nullptr, dc);
 		font = CreateFontIndirect(&lf1);
-		oldFont = (HFONT)SelectObject(dc, font);
+		ASSERT_NE(nullptr, font);
+		oldFont = static_cast<HFONT>(SelectObject(dc, font));
+		ASSERT_NE(nullptr, oldFont);
+		ASSERT_NE(HGDI_ERROR, oldFont);
 	}
 
 	void TearDown() override {
-		SelectObject(dc, oldFont);
-		DeleteObject(font);
-		ReleaseDC(nullptr, dc);
+		if (oldFont && oldFont != HGDI_ERROR) SelectObject(dc, oldFont);
+		if (font) DeleteObject(font);
+		if (dc) ReleaseDC(nullptr, dc);
 	}
 
 	LOGFONT lf1;
 	LOGFONT lf2;
 	LOGFONT lf3;
-	HDC dc;
-	HFONT font;
-	HFONT oldFont;
+	HDC dc{};
+	HFONT font{};
+	HFONT oldFont{};
 };
 
 class CharWidthCacheWithShareData : public CharWidthCache, public env::ShareDataTestSuite {
@@ -220,18 +230,47 @@ TEST_F(CharWidthCache, FontNo)
 TEST_F(CharWidthCache, GetCharWidthCache)
 {
 	SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_LOCAL);
-	CCharWidthCache& edit1 = GetCharWidthCache();
+	const CCharWidthCache& edit1 = GetCharWidthCache();
 	SelectCharWidthCache(CWM_FONT_MINIMAP, CWM_CACHE_LOCAL);
-	CCharWidthCache& minimap = GetCharWidthCache();
+	const CCharWidthCache& minimap = GetCharWidthCache();
 
 	// 違うキャッシュ
 	EXPECT_NE(&edit1, &minimap);
 
 	SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_LOCAL);
-	CCharWidthCache& edit2 = GetCharWidthCache();
+	const CCharWidthCache& edit2 = GetCharWidthCache();
 
 	// 同じキャッシュ
 	EXPECT_EQ(&edit1, &edit2);
+
+	// A table selected before the font is ready may contain arbitrary bytes.
+	// Neither a direct query nor a const surrogate query may consume them.
+	auto table = std::make_unique<SCharWidthCache>();
+	SeedBeforeSelection(*table, L'W', 30000);
+	const auto& entry = table->PixelWidths()[L'W'];
+	CCharWidthCache standalone;
+	standalone.SelectCache(table.get());
+	const auto& readOnly = standalone;
+	EXPECT_FALSE(standalone.IsInitialized());
+	EXPECT_NE(30000, standalone.CalcPxWidthByFont(L'W'));
+	EXPECT_GT(readOnly.CalcPxWidthByFont2(L"\xd83c\xdf38"), 0);
+	EXPECT_EQ(30000, entry);
+
+	standalone.Init(lf1, lf1, dc);
+	ASSERT_TRUE(standalone.IsInitialized());
+	EXPECT_EQ(0, entry);
+	SIZE expected{};
+	ASSERT_TRUE(::GetTextExtentPoint32W(dc, L"W", 1, &expected));
+	EXPECT_EQ(expected.cx, standalone.CalcPxWidthByFont(L'W'));
+	EXPECT_EQ(expected.cx, entry);
+	standalone.Init(lf1, lf2, dc);
+	EXPECT_EQ(0, entry);
+	EXPECT_TRUE(readOnly.GetMultiFont());
+	EXPECT_GT(readOnly.CalcPxWidthByFont2(L"\xd83c\xdf38"), 0);
+	standalone.SelectCache(nullptr);
+	EXPECT_FALSE(standalone.IsInitialized());
+	EXPECT_GT(standalone.CalcPxWidthByFont(L'W'), 0);
+	EXPECT_EQ(0, entry);
 }
 
 TEST_F(CharWidthCacheWithShareData, ReusesOnlyIdenticalLocalFontInitialization)
@@ -246,7 +285,9 @@ TEST_F(CharWidthCacheWithShareData, ReusesOnlyIdenticalLocalFontInitialization)
 	// 共有キャッシュは別プロセスとの状態を再検証するため、同一フォントでも
 	// 再初期化を省略してはいけない。
 	SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_SHARE);
+	EXPECT_FALSE(GetCharWidthCache().IsInitialized());
 	EXPECT_TRUE(InitCharWidthCache(lf1));
+	EXPECT_TRUE(GetCharWidthCache().IsInitialized());
 	EXPECT_TRUE(InitCharWidthCache(lf1));
 	EXPECT_TRUE(InitCharWidthCache(lf3));
 	SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_LOCAL);
@@ -267,6 +308,8 @@ TEST(charcode, IS_KEYWORD_CHAR)
 		EXPECT_EQ(IS_KEYWORD_CHAR(ch),
 			gm_keyword_char[ch] == CK_CSYM || gm_keyword_char[ch] == CK_UDEF);
 	}
+	EXPECT_FALSE(IS_KEYWORD_CHAR(static_cast<wchar_t>(gm_keyword_char.size())));
+	EXPECT_FALSE(IS_KEYWORD_CHAR(L'\u3000'));
 	EXPECT_FALSE(IS_KEYWORD_CHAR(static_cast<wchar_t>(-1)));
 }
 

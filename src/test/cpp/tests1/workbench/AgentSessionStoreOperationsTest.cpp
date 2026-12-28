@@ -48,14 +48,14 @@ std::string ReadText(const std::filesystem::path& path)
 
 //! What the fake `run` saw of one request.
 struct SeenRun final {
-	std::wstring executable;
-	std::wstring workingDirectory;
-	std::vector<std::wstring> arguments;
-	std::string standardInput;
+	std::wstring executable{};
+	std::wstring workingDirectory{};
+	std::vector<std::wstring> arguments{};
+	std::string standardInput{};
 	std::uint32_t timeoutMilliseconds{};
-	bool hadObserver = false;
-	bool hadCloseEvent = false;
-	bool closeEventSignalledAfterReply = false;
+	bool hadObserver{};
+	bool hadCloseEvent{};
+	bool closeEventSignalledAfterReply{};
 };
 
 class StoreFixture : public ::testing::Test {

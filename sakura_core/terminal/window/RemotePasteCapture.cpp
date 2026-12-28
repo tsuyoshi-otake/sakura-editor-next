@@ -5,9 +5,12 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/RemotePasteCapture.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "terminal/presentation/RemotePasteCapture.h"
 
 #include "cxx/com_pointer.hpp"
+#include "cxx/FileHandle.hpp"
 #include "workbench/WorkerRetirementService.h"
 
 #include <shlobj.h>
@@ -31,14 +34,14 @@ using View = std::span<const std::uint8_t>;
 std::atomic_size_t g_captureSlots{};
 
 struct LockedData {
-	HGLOBAL handle;
+	const HGLOBAL handle;
 	const void* data;
 	explicit LockedData(HGLOBAL value) : handle(value), data(::GlobalLock(value)) {}
 	~LockedData() { if (data) (void)::GlobalUnlock(handle); }
 };
 
 struct ComApartment {
-	HRESULT result = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	const HRESULT result = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	~ComApartment() { if (SUCCEEDED(result)) ::CoUninitialize(); }
 };
 
@@ -253,14 +256,11 @@ Status ReadFiles(const std::vector<std::wstring>& paths, remote::RemoteTransferR
 		if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE) return Status::Failed;
 		auto name = path.substr(path.rfind(L'\\') + 1);
 		if (!remote::ValidTransferLeafName(name) || !names.insert(name).second) return Status::Failed;
-		struct File {
-			HANDLE handle;
-			~File() { if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle); }
-		} file{ ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-			FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr) };
+		const auto file = cxx::AdoptFileHandle(::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+			nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
 		BY_HANDLE_FILE_INFORMATION info{};
-		if (file.handle == INVALID_HANDLE_VALUE || ::GetFileType(file.handle) != FILE_TYPE_DISK
-			|| !::GetFileInformationByHandle(file.handle, &info)
+		if (!file || ::GetFileType(file.get()) != FILE_TYPE_DISK
+			|| !::GetFileInformationByHandle(file.get(), &info)
 			|| (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
 			return Status::Failed;
 		}
@@ -270,7 +270,7 @@ Status ReadFiles(const std::vector<std::wstring>& paths, remote::RemoteTransferR
 			if (stop.stop_requested()) return Status::Cancelled;
 			const auto count = static_cast<DWORD>(std::min<std::size_t>(content.size() - offset, 65536));
 			DWORD received{};
-			if (!::ReadFile(file.handle, content.data() + offset, count, &received, nullptr) || !received) return Status::Failed;
+			if (!::ReadFile(file.get(), content.data() + offset, count, &received, nullptr) || !received) return Status::Failed;
 			offset += received;
 		}
 		remaining -= content.size();
@@ -344,7 +344,19 @@ RemotePasteSnapshot SnapshotRemoteDrop(HDROP drop)
 	});
 }
 
-RemotePasteSnapshot SnapshotRemoteClipboard(HWND owner)
+static UINT NativeClipboardFormat(RemotePasteFormat format, UINT png) noexcept
+{
+	switch (format) {
+	case RemotePasteFormat::Files: return 0;
+	case RemotePasteFormat::Text: return CF_UNICODETEXT;
+	case RemotePasteFormat::Png: return png;
+	case RemotePasteFormat::DibV5: return CF_DIBV5;
+	case RemotePasteFormat::Dib: return CF_DIB;
+	}
+	return 0;
+}
+
+RemotePasteSnapshot SnapshotRemoteClipboard(cxx::WindowMessage::Handle owner)
 {
 	const auto png = ::RegisterClipboardFormatW(L"PNG");
 	if (!::OpenClipboard(owner)) return {};
@@ -356,15 +368,8 @@ RemotePasteSnapshot SnapshotRemoteClipboard(HWND owner)
 	if (::IsClipboardFormatAvailable(CF_HDROP)) {
 		return SnapshotRemoteDrop(static_cast<HDROP>(::GetClipboardData(CF_HDROP)));
 	}
-	return SnapshotRemoteFormats([png](RemotePasteFormat format) -> HGLOBAL {
-		UINT id{};
-		switch (format) {
-		case RemotePasteFormat::Files: return nullptr;
-		case RemotePasteFormat::Text: id = CF_UNICODETEXT; break;
-		case RemotePasteFormat::Png: id = png; break;
-		case RemotePasteFormat::DibV5: id = CF_DIBV5; break;
-		case RemotePasteFormat::Dib: id = CF_DIB; break;
-		}
+	return SnapshotRemoteFormats([png](RemotePasteFormat format) {
+		const auto id = NativeClipboardFormat(format, png);
 		return id && ::IsClipboardFormatAvailable(id) ? static_cast<HGLOBAL>(::GetClipboardData(id)) : nullptr;
 	});
 }
@@ -404,6 +409,8 @@ TerminalRemotePaste PrepareRemotePaste(RemotePasteSnapshot snapshot, std::stop_t
 }
 
 struct RemotePasteCapture::Job {
+private:
+	friend class RemotePasteCapture;
 	std::stop_source stop;
 	std::mutex mutex;
 	std::shared_ptr<RemotePasteReservation> reservation;
@@ -414,25 +421,24 @@ TerminalRemotePasteStatus RemotePasteCapture::Start(RemotePasteSnapshot snapshot
 {
 	if (m_job) return Status::Busy;
 	if (snapshot.status != Status::Capturing) return snapshot.status;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> Status {
 		auto& retirement = workbench::WorkerRetirementService::Instance();
 		auto slot = retirement.TryReserve();
 		if (!slot) return Status::Busy;
 		auto job = std::make_shared<Job>();
 		job->reservation = snapshot.reservation;
-		std::thread worker([job, captured = std::move(snapshot)]() mutable {
+		std::thread worker([job](RemotePasteSnapshot captured) {
 			TerminalRemotePaste result;
-			try { result = PrepareRemotePaste(std::move(captured), job->stop.get_token()); }
-			catch (...) { result.status = Status::Failed; }
+			if (!platform::foundation::CallbackBoundary::Try([&] { result = PrepareRemotePaste(std::move(captured), job->stop.get_token()); })) { result.status = Status::Failed; }
 			const std::lock_guard lock(job->mutex);
 			job->completed.emplace(std::move(result));
-		});
+		}, std::move(snapshot));
 		(void)retirement.Retire(std::move(worker), std::move(*slot), job);
 		m_job = std::move(job);
 		return Status::Capturing;
-	} catch (...) {
+	}, [&]() -> Status {
 		return Status::Failed;
-	}
+	});
 }
 
 std::optional<TerminalRemotePaste> RemotePasteCapture::Take()

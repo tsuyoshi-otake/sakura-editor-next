@@ -16,21 +16,20 @@
 #include "CSelectLang.h"
 
 /* Java */
-void CType_Java::InitTypeConfigImp(STypeConfig* pType)
+void CType_Java::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"Java" );
-	wcscpy( pType->m_szTypeExts, L"java,jav" );
+	defaults.Identify(L"Java", L"java,jav");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"//", -1 );					/* 行コメントデリミタ */
-	pType->m_cBlockComments[0].SetBlockCommentRule( L"/*", L"*/" );	/* ブロックコメントデリミタ */
-	pType->m_nKeyWordSetIdx[0] = 4;									/* キーワードセット */
-	pType->m_eDefaultOutline = OUTLINE_JAVA;						/* アウトライン解析方法 */
-	pType->m_eSmartIndent = SMARTINDENT_CPP;						/* スマートインデント種別 */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;			//半角数値を色分け表示	//Mar. 10, 2001 JEPRO
-	pType->m_ColorInfoArr[COLORIDX_BRACKET_PAIR].m_bDisp = true;	//対括弧の強調をデフォルトONに	//Sep. 21, 2002 genta
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
+	defaults.LineComment( 0, L"//", -1 );					/* 行コメントデリミタ */
+	defaults.BlockComment(0, L"/*", L"*/" );	/* ブロックコメントデリミタ */
+	defaults.KeywordSet(0, 4);									/* キーワードセット */
+	defaults.OutlineParser(OUTLINE_JAVA);						/* アウトライン解析方法 */
+	defaults.SmartIndent(SMARTINDENT_CPP);						/* スマートインデント種別 */
+	defaults.ShowColor(COLORIDX_DIGIT, true);			//半角数値を色分け表示	//Mar. 10, 2001 JEPRO
+	defaults.ShowColor(COLORIDX_BRACKET_PAIR, true);	//対括弧の強調をデフォルトONに	//Sep. 21, 2002 genta
+	defaults.SingleLineStrings(); // 文字列は行内のみ
 }
 
 /* Java解析モード */
@@ -315,9 +314,7 @@ void CDocOutline::MakeFuncList_Java( CFuncInfoArr* pcFuncInfoArr )
 					){
 						wcscpy( szFuncName, szWord );
 						nFuncLine = nLineCount + CLogicInt(1);
-						if( 0 < nClassNestArrNum ){
-							nNestLevel2Arr[nClassNestArrNum - 1] = 1;
-						}
+						nNestLevel2Arr[nClassNestArrNum - 1] = 1;
 					}
 					nMode = FL_JAVA_MODE_NORMAL;
 					continue;

@@ -7,9 +7,11 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <shellapi.h>// HDROP
 #include "CClipboard.h"
 #include "doc/CEditDoc.h"
@@ -25,9 +27,21 @@
 //               コンストラクタ・デストラクタ                  //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-CClipboard::CClipboard(HWND hwnd)
-	: m_bOpenResult(OpenClipboardWithRetry(hwnd))
-	, m_ownsClipboard(m_bOpenResult != FALSE)
+namespace {
+template<class TryOpen>
+bool AcquireClipboard(TryOpen tryOpen)
+{
+	for (int attempt = 0; attempt < CClipboard::CLIPBOARD_RETRY_COUNT; ++attempt) {
+		if (tryOpen()) return true;
+		if (attempt + 1 < CClipboard::CLIPBOARD_RETRY_COUNT) ::Sleep(CClipboard::CLIPBOARD_RETRY_DELAY_MS);
+	}
+	return false;
+}
+}
+
+// Construction owns a native acquisition. A derived opener is available only after construction.
+CClipboard::CClipboard(cxx::WindowMessage::Handle owner)
+	: m_session(AcquireClipboard([owner] { return ::OpenClipboard(owner); }) ? Session::Acquired : Session::Closed)
 {
 }
 
@@ -40,198 +54,90 @@ CClipboard::~CClipboard()
 //                     インターフェース                        //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-bool CClipboard::Open(HWND hWndOwner)
+bool CClipboard::Open(cxx::WindowMessage::Handle owner)
 {
-	if (!m_bOpenResult) {
-		m_bOpenResult = OpenClipboardWithRetry(hWndOwner);
-
-		m_ownsClipboard = m_bOpenResult != FALSE;
-	}
-
-	return m_bOpenResult;
-}
-
-bool CClipboard::OpenClipboardWithRetry(HWND hWndOwner) const
-{
-	for (int attempt = 0; attempt < CLIPBOARD_RETRY_COUNT; ++attempt) {
-		if (OpenClipboard(hWndOwner)) {
-			return true;
-		}
-		
-		// If this is not the last attempt, sleep briefly before retrying
-		if (attempt < CLIPBOARD_RETRY_COUNT - 1) {
-			::Sleep(CLIPBOARD_RETRY_DELAY_MS);
-		}
-	}
-	
-	return false;
+	if (*this) return true;
+	if (!AcquireClipboard([this, owner] { return OpenClipboard(owner); })) return false;
+	m_session = Session::Acquired;
+	return true;
 }
 
 void CClipboard::Close()
 {
-	if(m_bOpenResult){
-		if (m_ownsClipboard) {
-			CloseClipboard();
-			m_ownsClipboard = false;
-		}
-		m_bOpenResult = FALSE;
+	// Retire this acquisition before calling out. A nested Close must not
+	// release it again or clear an acquisition opened by the callback.
+	if (std::exchange(m_session, Session::Closed) == Session::Acquired) {
+		(void)CloseClipboard();
 	}
 }
 
-void CClipboard::Empty() const
+bool CClipboard::Empty() const
 {
-	if (m_bOpenResult) {
-		EmptyClipboard();
-	}
+	return *this && EmptyClipboard();
 }
 
-bool CClipboard::SetText(
-	const wchar_t*	pData,			//!< コピーするUNICODE文字列
-	size_t			nDataLen,		//!< pDataの長さ（文字単位）
-	bool			bColumnSelect,
-	bool			bLineSelect,
-	UINT			uFormat
-)
+bool CClipboard::CanStoreText(const wchar_t* text, size_t length) noexcept
 {
-	if( !m_bOpenResult ){
-		return false;
+	// The larger Sakura format also includes a size prefix and trailing NUL.
+	constexpr auto capacity = ((std::numeric_limits<size_t>::max)() - sizeof(size_t)) / sizeof(wchar_t);
+	return (text || !length) && length < capacity;
+}
+
+// Own every allocation until the system accepts that specific format. The
+// lock ends before SetClipboardData, even when filling the buffer throws.
+template<class Write>
+bool CClipboard::PublishFormat(UINT format, size_t bytes, Write&& write) const
+{
+	if (!*this || !format || !bytes) return false;
+	cxx::ResourceHolder<&::GlobalFree> memory{ GlobalAlloc(GMEM_MOVEABLE | GMEM_DDESHARE, bytes) };
+	if (!memory) return false;
+	{
+		auto* destination = static_cast<BYTE*>(GlobalLock(memory.get()));
+		if (!destination) return false;
+		const cxx::ResourceHolder<&::GlobalUnlock> lock{ memory.get() };
+		write(destination);
 	}
-
-	/*
-	// テキスト形式のデータ (CF_OEMTEXT)
-	HGLOBAL hgClipText = ::GlobalAlloc(
-		GMEM_MOVEABLE | GMEM_DDESHARE,
-		nTextLen + 1
-	);
-	if( hgClipText ){
-		char* pszClip = static_cast<char*>(::GlobalLock(hgClipText));
-		memcpy( pszClip, pszText, nTextLen );
-		pszClip[nTextLen] = '\0';
-		::GlobalUnlock( hgClipText );
-		::SetClipboardData( CF_OEMTEXT, hgClipText );
-	}
-	*/
-
-	// UNICODE形式のデータ (CF_UNICODETEXT)
-	HGLOBAL hgClipText = nullptr;
-	bool bUnicodeText = (uFormat == (UINT)-1 || uFormat == CF_UNICODETEXT);
-	while(bUnicodeText){
-		//領域確保
-		hgClipText = ::GlobalAlloc(
-			GMEM_MOVEABLE | GMEM_DDESHARE,
-			(nDataLen + 1) * sizeof(wchar_t)
-		);
-		if( !hgClipText )break;
-
-		//確保した領域にデータをコピー
-		wchar_t* pszClip = static_cast<wchar_t*>(::GlobalLock(hgClipText));
-		wmemcpy( pszClip, pData, nDataLen );	//データ
-		pszClip[nDataLen] = L'\0';				//終端ヌル
-		::GlobalUnlock( hgClipText );
-
-		//クリップボードに設定
-		SetClipboardData( CF_UNICODETEXT, hgClipText );
-		bUnicodeText = false;
-	}
-	//	1回しか通らない. breakでここまで飛ぶ
-
-	// バイナリ形式のデータ
-	//	(size_t) 「データ」の長さ
-	//	「データ」
-	HGLOBAL hgClipSakura = nullptr;
-	//サクラエディタ専用フォーマットを取得
-	CLIPFORMAT	uFormatSakuraClip = CClipboard::GetSakuraFormat();
-	bool bSakuraText = (uFormat == (UINT)-1 || uFormat == uFormatSakuraClip);
-	while(bSakuraText){
-		if( 0 == uFormatSakuraClip )break;
-
-		//領域確保
-		hgClipSakura = ::GlobalAlloc(
-			GMEM_MOVEABLE | GMEM_DDESHARE,
-			sizeof(size_t) + (nDataLen + 1) * sizeof(wchar_t)
-		);
-		if( !hgClipSakura )break;
-
-		//確保した領域にデータをコピー
-		BYTE* pClip = static_cast<BYTE*>(::GlobalLock(hgClipSakura));
-		*((size_t*)pClip) = nDataLen; pClip += sizeof(nDataLen);						//データの長さ
-		wmemcpy( (wchar_t*)pClip, pData, nDataLen ); pClip += nDataLen*sizeof(wchar_t);	//データ
-		*((wchar_t*)pClip) = L'\0'; pClip += sizeof(wchar_t);							//終端ヌル
-		::GlobalUnlock( hgClipSakura );
-
-		//クリップボードに設定
-		SetClipboardData( uFormatSakuraClip, hgClipSakura );
-		bSakuraText = false;
-	}
-	//	1回しか通らない. breakでここまで飛ぶ
-
-	// 矩形選択を示すダミーデータ
-	HGLOBAL hgClipMSDEVColumn = nullptr;
-	if( bColumnSelect ){
-		uFormat = ::RegisterClipboardFormatW(L"MSDEVColumnSelect");
-		if( 0 != uFormat ){
-			hgClipMSDEVColumn = GlobalAlloc(
-				GMEM_MOVEABLE | GMEM_DDESHARE,
-				1
-			);
-			if( hgClipMSDEVColumn ){
-				BYTE* pClip = static_cast<BYTE*>(::GlobalLock(hgClipMSDEVColumn));
-				pClip[0] = 0;
-				::GlobalUnlock( hgClipMSDEVColumn );
-				SetClipboardData( uFormat, hgClipMSDEVColumn );
-			}
-		}
-	}
-
-	/* 行選択を示すダミーデータ */
-	HGLOBAL hgClipMSDEVLine = nullptr;		// VS2008 以前の形式
-	if( bLineSelect ){
-		uFormat = ::RegisterClipboardFormatW(L"MSDEVLineSelect");
-		if( 0 != uFormat ){
-			hgClipMSDEVLine = GlobalAlloc(
-				GMEM_MOVEABLE | GMEM_DDESHARE,
-				1
-			);
-			if( hgClipMSDEVLine ){
-				BYTE* pClip = (BYTE*)::GlobalLock( hgClipMSDEVLine );
-				pClip[0] = 0x01;
-				::GlobalUnlock( hgClipMSDEVLine );
-				SetClipboardData( uFormat, hgClipMSDEVLine );
-			}
-		}
-	}
-	HGLOBAL hgClipMSDEVLine2 = nullptr;	// VS2010 形式
-	if( bLineSelect ){
-		uFormat = ::RegisterClipboardFormatW(L"VisualStudioEditorOperationsLineCutCopyClipboardTag");
-		if( 0 != uFormat ){
-			hgClipMSDEVLine2 = GlobalAlloc(
-				GMEM_MOVEABLE | GMEM_DDESHARE,
-				1
-			);
-			if( hgClipMSDEVLine2 ){
-				BYTE* pClip = (BYTE*)::GlobalLock( hgClipMSDEVLine2 );
-				pClip[0] = 0x01;	// ※ ClipSpy で調べるとデータはこれとは違うが内容には無関係に動くっぽい
-				::GlobalUnlock( hgClipMSDEVLine2 );
-				SetClipboardData( uFormat, hgClipMSDEVLine2 );
-			}
-		}
-	}
-
-	if( bColumnSelect && !hgClipMSDEVColumn ){
-		return false;
-	}
-	if( bLineSelect && !(hgClipMSDEVLine && hgClipMSDEVLine2) ){
-		return false;
-	}
-	if( !(hgClipText && hgClipSakura) ){
-		return false;
-	}
+	if (!SetClipboardData(format, memory.get())) return false;
+	(void)memory.release();
 	return true;
+}
+
+bool CClipboard::SetText(const wchar_t* text, size_t length, bool column, bool line, UINT format)
+{
+	if (!*this || !CanStoreText(text, length)) return false;
+	const auto bytes = length * sizeof(wchar_t);
+	const auto textBytes = bytes + sizeof(wchar_t);
+	const auto writeText = [&](BYTE* target) {
+		if (bytes) std::memcpy(target, text, bytes);
+		std::memset(target + bytes, 0, sizeof(wchar_t));
+	};
+
+	// Continue publishing independent formats after a failed transfer. Preserve
+	// the existing return contract, which requires both text formats.
+	const bool all = format == static_cast<UINT>(-1);
+	const bool unicode = (all || format == CF_UNICODETEXT)
+		&& PublishFormat(CF_UNICODETEXT, textBytes, writeText);
+	const auto sakuraFormat = GetSakuraFormat();
+	const bool sakura = (all || format == sakuraFormat)
+		&& PublishFormat(sakuraFormat, sizeof(length) + textBytes, [&](BYTE* target) {
+			std::memcpy(target, &length, sizeof(length));
+			writeText(target + sizeof(length));
+		});
+
+	const auto mark = [this](const wchar_t* name, BYTE value) {
+		return PublishFormat(::RegisterClipboardFormatW(name), 1, [value](BYTE* target) {
+			*target = value;
+		});
+	};
+	const bool markedColumn = !column || mark(L"MSDEVColumnSelect", 0);
+	const bool markedLine = !line || mark(L"MSDEVLineSelect", 1);
+	const bool markedLineTag = !line || mark(L"VisualStudioEditorOperationsLineCutCopyClipboardTag", 1);
+	return unicode && sakura && markedColumn && markedLine && markedLineTag;
 }
 
 bool CClipboard::SetHtmlText(const CNativeW& cmemBUf)
 {
-	if( !m_bOpenResult ){
+	if( !*this ){
 		return false;
 	}
 
@@ -249,27 +155,16 @@ bool CClipboard::SetHtmlText(const CNativeW& cmemBUf)
 	CNativeA cmemFooter;
 	cmemFooter.AppendString("\r\n<!--EndFragment-->\r\n</body></html>\r\n");
 
-	HGLOBAL hgClipText = nullptr;
-	size_t nLen = cmemHeader.GetStringLength() + cmemUtf8.GetStringLength() + cmemFooter.GetStringLength();
-	//領域確保
-	hgClipText = ::GlobalAlloc(
-		GMEM_MOVEABLE | GMEM_DDESHARE,
-		nLen + 1
-	);
-	if( !hgClipText ) return false;
-
-	//確保した領域にデータをコピー
-	char* pszClip = static_cast<char*>(::GlobalLock(hgClipText));
-	memcpy_raw( pszClip, cmemHeader.GetStringPtr(), cmemHeader.GetStringLength() );	//データ
-	memcpy_raw( pszClip + cmemHeader.GetStringLength(), cmemUtf8.GetStringPtr(), cmemUtf8.GetStringLength() );	//データ
-	memcpy_raw( pszClip + cmemHeader.GetStringLength() + cmemUtf8.GetStringLength(), cmemFooter.GetStringPtr(), cmemFooter.GetStringLength() );	//データ
-	pszClip[nLen] = '\0';				//終端ヌル
-	::GlobalUnlock( hgClipText );
-
-	//クリップボードに設定
-	UINT uFormat = ::RegisterClipboardFormat( L"HTML Format" );
-	SetClipboardData( uFormat, hgClipText );
-	return true;
+	const size_t header = cmemHeader.GetStringLength();
+	const size_t content = cmemUtf8.GetStringLength();
+	const size_t footer = cmemFooter.GetStringLength();
+	const auto format = ::RegisterClipboardFormatW(L"HTML Format");
+	return PublishFormat(format, header + content + footer + 1, [&](BYTE* target) {
+		std::memcpy(target, cmemHeader.GetStringPtr(), header);
+		if (content) std::memcpy(target + header, cmemUtf8.GetStringPtr(), content);
+		std::memcpy(target + header + content, cmemFooter.GetStringPtr(), footer);
+		target[header + content + footer] = 0;
+	});
 }
 
 /*! テキストを取得する
@@ -301,7 +196,7 @@ bool CClipboard::DecodeSakuraFormat(const void* data, size_t size, std::wstring_
 
 bool CClipboard::GetText(IWBuffer* cmemBuf, bool* pbColumnSelect, bool* pbLineSelect, const CEol& cEol, UINT uGetFormat)
 {
-	if( !m_bOpenResult ){
+	if( !*this ){
 		return false;
 	}
 	if( nullptr != pbColumnSelect ){
@@ -392,7 +287,7 @@ bool CClipboard::GetText(IWBuffer* cmemBuf, bool* pbColumnSelect, bool* pbLineSe
 	//HDROP形式のデータがあれば取得
 	if( (uGetFormat == -1 || uGetFormat == CF_HDROP)
 		&& IsClipboardFormatAvailable(CF_HDROP) ){
-		HDROP hDrop = (HDROP)GetClipboardData(CF_HDROP);
+		const auto hDrop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
 		if(hDrop != nullptr){
 			WCHAR sTmpPath[_MAX_PATH + 1] = {0};
 			const int nMaxCnt = DragQueryFile(hDrop, 0xFFFFFFFF, nullptr, 0);
@@ -427,7 +322,7 @@ bool CClipboard::GetText(std::wstring* cmemBuf, bool* pbColumnSelect, bool* pbLi
 struct SSystemClipFormatNames
 {
 	CLIPFORMAT	m_nClipFormat;
-	const wchar_t* m_pszName;
+	const wchar_t* m_pszName{};
 };
 static const SSystemClipFormatNames sClipFormatNames[] =
 {
@@ -520,17 +415,17 @@ bool CClipboard::SetClipboardByFormat(const CStringRef& cstr, const wchar_t* pFo
 	}
 
 	CMemory cmemBuf;
-	char* pBuf = nullptr;
+	const void* pBuf = nullptr;
 	size_t nTextByteLen = 0;
 	if( nMode == -1 ){
 		// バイナリモード U+00 - U+ffを0x00 - 0xffにマッピング
 		cmemBuf.AllocBuffer(cstr.GetLength());
 		cmemBuf._SetRawLength(cstr.GetLength());
-		pBuf = (char*)cmemBuf.GetRawPtr();
+		pBuf = cmemBuf.GetRawPtr();
 		size_t len = cstr.GetLength();
 		const wchar_t* pMem = cstr.GetPtr();
 		for(size_t i = 0; i < len; i++){
-			pBuf[i] = (unsigned char)pMem[i];
+			cmemBuf.GetRawPtr()[i] = static_cast<std::byte>(pMem[i]);
 			if( 0xff < pMem[i] ){
 				return false;
 			}
@@ -542,14 +437,14 @@ bool CClipboard::SetClipboardByFormat(const CStringRef& cstr, const wchar_t* pFo
 			return false;
 		}
 		if( eMode == CODE_UNICODE ){
-			pBuf = (char*)cstr.GetPtr();
+			pBuf = cstr.GetPtr();
 			nTextByteLen = cstr.GetLength() * sizeof(wchar_t);
 		}else{
-			std::unique_ptr<CCodeBase> pCode(CCodeFactory::CreateCodeBase(eMode, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode()));
+			std::unique_ptr<CCodeBase> pCode(CCodeFactory::CreateCodeBase(eMode, legacy::shareddata::RequireSharedDataCapabilities().Settings().AutoMimeDecode()));
 			if( RESULT_FAILURE == pCode->UnicodeToCode(cstr, &cmemBuf) ){
 				return false;
 			}
-			pBuf = (char*)cmemBuf.GetRawPtr();
+			pBuf = cmemBuf.GetRawPtr();
 			nTextByteLen = cmemBuf.GetRawLength();
 		}
  	}
@@ -562,22 +457,11 @@ bool CClipboard::SetClipboardByFormat(const CStringRef& cstr, const wchar_t* pFo
 	case 0: nulLen = 0; break;
 	default: nulLen = 0; break;
 	}
-	HGLOBAL hgClipText = GlobalAlloc(
-		GMEM_MOVEABLE | GMEM_DDESHARE,
-		nTextByteLen + nulLen
-	);
-	if( !hgClipText ){
-		return false;
-	}
-	char* pszClip = static_cast<char*>(::GlobalLock(hgClipText));
-	memcpy( pszClip, pBuf, nTextByteLen );
-	if( nulLen ){
-		memset( &pszClip[nTextByteLen], 0, nulLen );
-	}
-	::GlobalUnlock( hgClipText );
-	SetClipboardData( uFormat, hgClipText );
-
-	return true;
+	if (nTextByteLen > (std::numeric_limits<size_t>::max)() - nulLen) return false;
+	return PublishFormat(uFormat, nTextByteLen + nulLen, [&](BYTE* target) {
+		if (nTextByteLen) std::memcpy(target, pBuf, nTextByteLen);
+		if (nulLen) std::memset(target + nTextByteLen, 0, nulLen);
+	});
 }
 
 static size_t GetLengthByMode(HGLOBAL hClipData, const BYTE* pData, int nMode, int nEndMode)
@@ -586,20 +470,16 @@ static size_t GetLengthByMode(HGLOBAL hClipData, const BYTE* pData, int nMode, i
 	nEndMode = GetEndModeByMode(nMode, nEndMode);
 	size_t nLength;
 	if( nEndMode == 1 ) {
-		nLength = strnlen((const char *)pData, nMemLength);
-	}else if( nEndMode == 2 ){
-		nLength = wcsnlen((const wchar_t *)pData, nMemLength / 2) * 2;
-	}else if( nEndMode == 4 ){
-		const wchar32_t* pData32 = (const wchar32_t*)pData;
-		const size_t len = nMemLength / 4;
+		nLength = strnlen(reinterpret_cast<const char*>(pData), nMemLength);
+	}else if( nEndMode == 2 || nEndMode == 4 ){
+		// Clipboard bytes need not be aligned or NUL-terminated. Compare
+		// complete code units only (including a possible partial tail).
+		const size_t width = static_cast<size_t>(nEndMode);
+		const size_t complete = nMemLength - nMemLength % width;
+		constexpr BYTE nul[4]{};
 		nLength = 0;
-		// 2026.06.23 CWE-125 fix: the range check must precede the dereference, otherwise
-		//            pData32[len] (one wchar32 past the GlobalSize buffer) is read when the
-		//            clipboard data has no 32-bit NUL terminator.
-		while( nLength < len && pData32[nLength] != 0 ){
-			nLength++;
-		}
-		nLength *= 4;
+		while (nLength < complete && std::memcmp(pData + nLength, nul, width) != 0)
+			nLength += width;
 	}else{
 		nLength = nMemLength;
 	}
@@ -636,7 +516,7 @@ bool CClipboard::GetClipboardByFormat(CNativeW& mem, const wchar_t* pFormatName,
 	HGLOBAL hClipData = GetClipboardData( uFormat );
 	if( hClipData != nullptr ){
 		bool retVal = true;
-		const BYTE* pData = (BYTE*)GlobalLock( hClipData );
+		const auto* pData = static_cast<const BYTE*>(GlobalLock(hClipData));
 		if( pData == nullptr ){
 			return false;
 		}
@@ -649,7 +529,7 @@ bool CClipboard::GetClipboardByFormat(CNativeW& mem, const wchar_t* pFormatName,
 			// バイナリモード。1byteをU+00-U+ffにマッピング
 			mem.AllocStringBuffer(nLength);
 			mem._SetStringLength(nLength);
-			wchar_t* pBuf = (wchar_t *)mem.GetStringPtr();
+			auto* pBuf = mem.GetStringPtr();
 			for( size_t i = 0; i < nLength; i++ ){
 				pBuf[i] = (unsigned char)pData[i];
 			}
@@ -658,8 +538,8 @@ bool CClipboard::GetClipboardByFormat(CNativeW& mem, const wchar_t* pFormatName,
 			if( !IsValidCodeType(eMode) ){
 				{
 					const STypeConfig& type = CEditDoc::GetInstance(0)->m_cDocType.GetDocumentAttribute();
-					CCodeMediator mediator(type.m_encoding);
-					eMode = mediator.CheckKanjiCode((const char*)pData, nLength);
+					CCodeMediator mediator(type.Encoding());
+					eMode = mediator.CheckKanjiCode(reinterpret_cast<const char*>(pData), nLength);
 				}
 				if( !IsValidCodeType(eMode) ){
 					eMode = CODE_DEFAULT;
@@ -670,12 +550,12 @@ bool CClipboard::GetClipboardByFormat(CNativeW& mem, const wchar_t* pFormatName,
 				}
 			}
 			if( eMode == CODE_UNICODE ){
-				mem.SetString((wchar_t *)pData, nLength / sizeof(wchar_t));
+				mem._GetMemory()->SetRawData(pData, nLength - nLength % sizeof(wchar_t));
 			}else{
 				CMemory cmem;
 				cmem.SetRawData(pData, nLength);
 				if( nullptr != cmem.GetRawPtr() ){
-					std::unique_ptr<CCodeBase> pCode(CCodeFactory::CreateCodeBase(eMode, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode()));
+					std::unique_ptr<CCodeBase> pCode(CCodeFactory::CreateCodeBase(eMode, legacy::shareddata::RequireSharedDataCapabilities().Settings().AutoMimeDecode()));
 					if( RESULT_FAILURE == pCode->CodeToUnicode(cmem, &mem) ){
 						mem.SetString(L"");
 						retVal = false;
@@ -726,11 +606,9 @@ int CClipboard::GetDataType() const
 	return -1;
 }
 
-BOOL CClipboard::OpenClipboard(
-	_In_opt_ HWND hWndNewOwner
-) const
+BOOL CClipboard::OpenClipboard(cxx::WindowMessage::Handle owner) const
 {
-	return ::OpenClipboard(hWndNewOwner);
+	return ::OpenClipboard(owner);
 }
 
 BOOL CClipboard::CloseClipboard() const

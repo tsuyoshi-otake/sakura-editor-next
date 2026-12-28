@@ -592,8 +592,9 @@ def _msbuild_project(graph: SemanticGraph, component: Component, project_path: P
                 f'      <ForcedIncludeFiles>{escape(abi_header)};%(ForcedIncludeFiles)</ForcedIncludeFiles>',
                 '      <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 /showIncludes %(AdditionalOptions)</AdditionalOptions>',
                 '      <ObjectFileName>$(IntDir)%(Filename).obj</ObjectFileName>',
-                '      <ProgramDataBaseFileName>$(IntDir)$(ProjectName).compile.pdb</ProgramDataBaseFileName>',
-                '      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>',
+                # Object files and archives may be linked outside their compile
+                # directory. Embed CodeView records and still emit the final link PDB.
+                '      <DebugInformationFormat>OldStyle</DebugInformationFormat>',
                 '      <SupportJustMyCode>false</SupportJustMyCode>',
                 '      <WarningLevel>Level4</WarningLevel>',
                 '    </ClCompile>',

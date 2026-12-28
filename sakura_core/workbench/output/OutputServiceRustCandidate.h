@@ -95,7 +95,6 @@ public:
 	//! The advisory C++ dropped-notification counter is intentionally ignored.
 	//! This is an on-demand check only; it is never run for every mutation.
 	[[nodiscard]] bool VerifySnapshot() noexcept;
-	[[nodiscard]] bool CompareSnapshot() noexcept { return VerifySnapshot(); }
 
 	//! The service's Stop() is the lifetime fence for an active callback.  Call
 	//! OutputService::Stop() first, then this method (or destroy this object).

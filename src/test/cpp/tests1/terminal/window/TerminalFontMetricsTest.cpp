@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include "terminal/window/TerminalFontMetrics.h"
+#include "terminal/presentation/TerminalFontMetrics.h"
 
 namespace terminal {
 namespace {

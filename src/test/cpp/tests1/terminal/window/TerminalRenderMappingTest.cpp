@@ -1,8 +1,8 @@
 ﻿/*! @file */
 #include "pch.h"
-#include "terminal/window/TerminalRenderMapping.h"
-#include "terminal/window/TerminalScrollbarLayout.h"
-#include "terminal/window/TerminalViewportGeometry.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
+#include "terminal/presentation/TerminalScrollbarLayout.h"
+#include "terminal/presentation/TerminalViewportGeometry.h"
 
 #include <array>
 #include <utility>
@@ -51,7 +51,7 @@ TEST(TerminalRenderMapping, AlternateScreenIgnoresRememberedMainScrollbackViewpo
 		alternateViewport.visibleRows, alternateViewport.topRow, 96).scrollable);
 	const auto* alternateFirstRow = terminal::GetTerminalRow(model, 0);
 	ASSERT_NE(nullptr, alternateFirstRow);
-	EXPECT_EQ(L"A", alternateFirstRow->cells[0].Text());
+	EXPECT_EQ(L"A", alternateFirstRow->StoredCells()[0].Text());
 	const std::vector<std::size_t> expectedDirtyRows{ 0, 1 };
 	EXPECT_EQ(expectedDirtyRows, terminal::MapDirtyRowsToViewport(model, alternateViewport, { 0, 1 }));
 	EXPECT_EQ(L"A", terminal::ExtractTerminalSelection(model, { 0, 0 }, { 0, 1 }));
@@ -61,7 +61,7 @@ TEST(TerminalRenderMapping, AlternateScreenIgnoresRememberedMainScrollbackViewpo
 	EXPECT_EQ(mainViewport.topRow, restoredViewport.topRow);
 	const auto* restoredFirstRow = terminal::GetTerminalRow(model, 0);
 	ASSERT_NE(nullptr, restoredFirstRow);
-	EXPECT_NE(L"A", restoredFirstRow->cells[0].Text());
+	EXPECT_NE(L"A", restoredFirstRow->StoredCells()[0].Text());
 }
 
 TEST(TerminalRenderMapping, KeepsBottomLiveAndAnchorsScrolledContentAcrossHistoryMutation)
@@ -258,9 +258,9 @@ TEST(TerminalRenderMapping, NormalizesAndExtractsSelectionAcrossAnAstralSurrogat
 
 	const auto* row = terminal::GetTerminalRow(model, 0);
 	ASSERT_NE(nullptr, row);
-	ASSERT_EQ(2u, row->cells[0].width);
-	EXPECT_TRUE(row->cells[1].continuation);
-	EXPECT_EQ(2u, row->cells[0].Text().size());
+	ASSERT_EQ(2u, row->StoredCells()[0].width);
+	EXPECT_TRUE(row->StoredCells()[1].continuation);
+	EXPECT_EQ(2u, row->StoredCells()[0].Text().size());
 
 	EXPECT_EQ((terminal::TerminalSelectionRange{ { 0, 0 }, { 0, 2 } }),
 		terminal::NormalizeTerminalSelection(model, { 0, 0 }, { 0, 1 }));
@@ -297,8 +297,8 @@ TEST(TerminalRenderMapping, NormalizesSelectionEndAtExactRowWidthWithTrailingWid
 
 	const auto* row = terminal::GetTerminalRow(model, 0);
 	ASSERT_NE(nullptr, row);
-	ASSERT_EQ(4u, row->cells.size());
-	EXPECT_TRUE(row->cells[3].continuation);
+	ASSERT_EQ(4u, row->StoredCells().size());
+	EXPECT_TRUE(row->StoredCells()[3].continuation);
 
 	EXPECT_EQ((terminal::TerminalSelectionRange{ { 0, 0 }, { 0, 4 } }),
 		terminal::NormalizeTerminalSelection(model, { 0, 0 }, { 0, 4 }));

@@ -21,15 +21,15 @@ enum class Status {
 };
 
 struct Pdf {
-	Status status = Status::PdfUnavailable;
-	std::vector<std::uint8_t> bytes;
-	std::wstring detail;
+	Status status{ Status::PdfUnavailable };
+	std::vector<std::uint8_t> bytes{};
+	std::wstring detail{};
 };
 
 struct Page {
-	Status status = Status::PdfInvalid;
+	Status status{ Status::PdfInvalid };
 	unsigned number{}, count{}, width{}, height{};
-	std::vector<std::uint8_t> bgra;
+	std::vector<std::uint8_t> bgra{};
 };
 
 //! Takes either a Win32 leaf or a decoded POSIX name. Never infer an

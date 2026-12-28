@@ -1,7 +1,8 @@
 /*! @file */
 #include "pch.h"
 
-#include "terminal/window/TerminalBuiltinGlyphRenderer.h"
+#include "terminal/presentation/TerminalBuiltinGlyphRenderer.h"
+#include "terminal/presentation/TerminalRenderPlan.h"
 
 #include <gtest/gtest.h>
 

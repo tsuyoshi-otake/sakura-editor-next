@@ -10,6 +10,9 @@
 class CFileLoadScannerForTest final : public CFileLoad {
 public:
 	struct Result {
+		constexpr Result(size_t length, size_t next, size_t delimiterLength, EEolType delimiterType) noexcept
+			: lineLength(length), nextOffset(next), eolLength(delimiterLength), eolType(delimiterType) {}
+
 		const size_t lineLength;
 		const size_t nextOffset;
 		const size_t eolLength;

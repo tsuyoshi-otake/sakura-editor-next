@@ -10,16 +10,15 @@
 #include "types/CType.h"
 
 /* awk */
-void CType_Awk::InitTypeConfigImp(STypeConfig* pType)
+void CType_Awk::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"AWK" );
-	wcscpy( pType->m_szTypeExts, L"awk" );
+	defaults.Identify(L"AWK", L"awk");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"#", -1 );		/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_TEXT;			/* アウトライン解析方法 */
-	pType->m_nKeyWordSetIdx[0] = 6;						/* キーワードセット */
+	defaults.LineComment( 0, L"#", -1 );		/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_TEXT);			/* アウトライン解析方法 */
+	defaults.KeywordSet(0, 6);						/* キーワードセット */
 }
 
 const wchar_t* g_ppszKeywordsAWK[] = {

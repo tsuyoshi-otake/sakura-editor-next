@@ -5,13 +5,15 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/ResourceHolder.hpp"
+#include <ranges>
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/explorer/CExplorerTool.h"
+#include "util/WindowTimer.h"
 #include "CSelectLang.h"
 
 #include <CommCtrl.h>
-#include <wincodec.h>
 
-#include "cxx/com_pointer.hpp"
 #include "theme/CThemeService.h"
 #include "workbench/IconMetrics.h"
 #include "workbench/ViewsWelcomeMetrics.h"
@@ -29,7 +31,7 @@
 #include "workbench/icons/ThemeIconResolver.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
-#include "workbench/WorkerRetirementService.h"
+#include "workbench/RetiringWorker.h"
 
 #include <sakura/uri/UriIdentity.h>
 
@@ -37,7 +39,6 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
-#include <condition_variable>
 #include <cstring>
 #include <cwctype>
 #include <cwchar>
@@ -47,7 +48,6 @@
 #include <mutex>
 #include <set>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -140,27 +140,9 @@ void DrawExplorerIcon(HDC dc, const RECT& bounds, std::wstring_view iconId, COLO
 {
 	if (dc == nullptr || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
 	const auto icon = icons::ResolveThemeIcon(iconId, icons::CCodiconFont::Instance().FaceName());
-	if (!icon.font) {
-		icons::codicons::Draw(dc, icons::IconRect{ bounds.left, bounds.top, bounds.right, bounds.bottom }, icon.builtin, color);
-		return;
-	}
 	const int side = std::max(1, std::min(static_cast<int>(bounds.right - bounds.left),
 		static_cast<int>(bounds.bottom - bounds.top)));
-	const HFONT glyphFont = icons::CreateLabelRunGlyphFont(icon.fontIcon.faceName, side);
-	if (glyphFont == nullptr || icon.fontIcon.glyph.empty()) {
-		if (glyphFont != nullptr) ::DeleteObject(glyphFont);
-		return;
-	}
-	const HGDIOBJ previousFont = ::SelectObject(dc, glyphFont);
-	const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
-	const COLORREF previousTextColor = ::SetTextColor(dc, color);
-	RECT glyph = bounds;
-	::DrawTextW(dc, icon.fontIcon.glyph.c_str(), static_cast<int>(icon.fontIcon.glyph.size()), &glyph,
-		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-	::SetTextColor(dc, previousTextColor);
-	::SetBkMode(dc, previousBackgroundMode);
-	::SelectObject(dc, previousFont);
-	::DeleteObject(glyphFont);
+	icons::PaintStandaloneIcon(dc, bounds, color, icon, side);
 }
 
 //! The Seti painter is shared with the Source Control view; see
@@ -213,128 +195,175 @@ using icons::seti::DrawSetiIcon;
 	return ::CreateBitmap(side, side, 1, 1, bits.data());
 }
 
-//! Loads a raster icon into a transparent, square 32-bit DIB for the TreeView image list.
-//! WIC intentionally fails closed for formats such as SVG that have no native decoder here.
-[[nodiscard]] HBITMAP LoadRasterBitmap(const std::filesystem::path& path, unsigned int iconSize) noexcept
-{
-	cxx::com_pointer<IWICImagingFactory> factory;
-	if (FAILED(factory.CreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER))) return nullptr;
-	cxx::com_pointer<IWICBitmapDecoder> decoder;
-	if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-		WICDecodeMetadataCacheOnLoad, &decoder))) return nullptr;
-	cxx::com_pointer<IWICBitmapFrameDecode> frame;
-	if (FAILED(decoder->GetFrame(0, &frame))) return nullptr;
-	UINT width = 0;
-	UINT height = 0;
-	if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0
-		|| width > 4096 || height > 4096) return nullptr;
+class Job final {
+public:
+	Job(std::uint64_t root, std::uint64_t node, std::uint64_t request, std::wstring directory) noexcept
+		: rootGeneration(root), nodeId(node), requestGeneration(request), m_path(std::move(directory)) {}
 
-	UINT scaledWidth = iconSize;
-	UINT scaledHeight = iconSize;
-	if (width > height) {
-		scaledHeight = (std::max)(1u, static_cast<UINT>((static_cast<std::uint64_t>(height) * iconSize) / width));
-	} else if (height > width) {
-		scaledWidth = (std::max)(1u, static_cast<UINT>((static_cast<std::uint64_t>(width) * iconSize) / height));
-	}
+	const std::uint64_t rootGeneration;
+	const std::uint64_t nodeId;
+	const std::uint64_t requestGeneration;
+	[[nodiscard]] const auto& Path() const noexcept { return m_path; }
 
-	cxx::com_pointer<IWICBitmapScaler> scaler;
-	IWICBitmapSource* source = frame;
-	if (scaledWidth != width || scaledHeight != height) {
-		// MinGW-w64's wincodec.h still stops at WICBitmapInterpolationModeFant;
-		// the high-quality cubic mode was added to the Windows SDK in Windows 8.
-		// The experimental MinGW build therefore scales with Fant, which is a
-		// quality difference in that build only.
-#if defined(_MSC_VER)
-		constexpr WICBitmapInterpolationMode kScalerMode = WICBitmapInterpolationModeHighQualityCubic;
-#else
-		constexpr WICBitmapInterpolationMode kScalerMode = WICBitmapInterpolationModeFant;
-#endif
-		if (FAILED(factory->CreateBitmapScaler(&scaler))
-			|| FAILED(scaler->Initialize(frame, scaledWidth, scaledHeight,
-				kScalerMode))) return nullptr;
-		source = scaler;
-	}
-	cxx::com_pointer<IWICFormatConverter> converter;
-	if (FAILED(factory->CreateFormatConverter(&converter))
-		|| FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppPBGRA,
-			WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return nullptr;
-
-	BITMAPINFO bitmapInfo{};
-	bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-	bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(iconSize);
-	bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(iconSize);
-	bitmapInfo.bmiHeader.biPlanes = 1;
-	bitmapInfo.bmiHeader.biBitCount = 32;
-	bitmapInfo.bmiHeader.biCompression = BI_RGB;
-	HDC screen = ::GetDC(nullptr);
-	if (screen == nullptr) return nullptr;
-	void* bits = nullptr;
-	HBITMAP bitmap = ::CreateDIBSection(screen, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
-	::ReleaseDC(nullptr, screen);
-	if (bitmap == nullptr || bits == nullptr) {
-		if (bitmap != nullptr) ::DeleteObject(bitmap);
-		return nullptr;
-	}
-
-	// Decode straight into the centred region of the DIB. CopyPixels writes only each row's
-	// own bytes at the given stride, so the zeroed padding around the image survives, and the
-	// destination buffer removes the last allocation this function performed.
-	const std::size_t destinationBytes = static_cast<std::size_t>(iconSize) * iconSize * 4;
-	std::memset(bits, 0, destinationBytes);
-	const UINT left = (iconSize - scaledWidth) / 2;
-	const UINT top = (iconSize - scaledHeight) / 2;
-	const std::size_t offset = (static_cast<std::size_t>(top) * iconSize + left) * 4;
-	const UINT destinationStride = iconSize * 4;
-	if (FAILED(converter->CopyPixels(nullptr, destinationStride,
-		static_cast<UINT>(destinationBytes - offset), static_cast<BYTE*>(bits) + offset))) {
-		::DeleteObject(bitmap);
-		return nullptr;
-	}
-	return bitmap;
-}
-
-struct Job {
-	std::uint64_t rootGeneration{};
-	std::uint64_t nodeId{};
-	std::uint64_t requestGeneration{};
-	std::wstring path;
+private:
+	std::wstring m_path;
 };
 
-struct WorkerResult {
-	std::uint64_t rootGeneration{};
-	std::uint64_t nodeId{};
-	std::uint64_t requestGeneration{};
-	std::vector<ExplorerEntry> entries;
+class WorkerResult final {
+public:
+	WorkerResult(const Job& job, std::vector<ExplorerEntry> entries) noexcept
+		: rootGeneration(job.rootGeneration), nodeId(job.nodeId), requestGeneration(job.requestGeneration),
+		  m_entries(std::move(entries)) {}
+
+	const std::uint64_t rootGeneration;
+	const std::uint64_t nodeId;
+	const std::uint64_t requestGeneration;
+	[[nodiscard]] auto TakeEntries() && noexcept { return std::move(m_entries); }
+
+private:
+	std::vector<ExplorerEntry> m_entries;
 };
 
-struct NotificationGate {
-	std::mutex mutex;
-	HWND window{};
-	bool alive{};
-	std::vector<std::unique_ptr<WorkerResult>> pendingResults;
-};
-
-struct SharedWorkerState {
-	std::mutex mutex;
-	std::deque<Job> jobs;
-	std::vector<std::wstring> roots;
-	std::atomic<std::uint64_t> rootGeneration{ 1 };
-	std::atomic<ExplorerWorkerState> state{ ExplorerWorkerState::Idle };
-	std::shared_ptr<NotificationGate> gate = std::make_shared<NotificationGate>();
-	HANDLE stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	HANDLE wakeEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-	~SharedWorkerState() noexcept
+// The gate retains results until the UI claims their request. Only the two
+// halves of a generation travel through USER, even on 32-bit targets. Closing
+// the window or replacing roots revokes all outstanding messages atomically.
+class SharedWorkerState final {
+public:
+	SharedWorkerState() = default;
+	SharedWorkerState(const SharedWorkerState&) = delete;
+	SharedWorkerState& operator=(const SharedWorkerState&) = delete;
+	[[nodiscard]] bool Ready() const noexcept { return m_stop.get() && m_wake.get(); }
+	[[nodiscard]] ExplorerWorkerState State() const noexcept { return m_state.load(std::memory_order_acquire); }
+	[[nodiscard]] bool Stopping() const noexcept { return ::WaitForSingleObject(m_stop.get(), 0) != WAIT_TIMEOUT; }
+	[[nodiscard]] bool Current(std::uint64_t generation) const noexcept
 	{
-		if (stopEvent != nullptr) {
-			::CloseHandle(stopEvent);
-			stopEvent = nullptr;
-		}
-		if (wakeEvent != nullptr) {
-			::CloseHandle(wakeEvent);
-			wakeEvent = nullptr;
-		}
+		return generation == m_rootGeneration.load(std::memory_order_acquire) && !Stopping();
 	}
+
+	void Attach(cxx::WindowMessage::Handle window)
+	{
+		const std::lock_guard lock(m_mutex);
+		m_window = window;
+		m_pending.clear();
+	}
+
+	[[nodiscard]] std::uint64_t ReplaceRoots(std::vector<std::wstring> roots)
+	{
+		const std::lock_guard lock(m_mutex);
+		auto next = m_rootGeneration.load(std::memory_order_relaxed) + 1;
+		if (next == 0) ++next;
+		m_rootGeneration.store(next, std::memory_order_release);
+		m_roots = std::move(roots);
+		m_jobs.clear();
+		m_pending.clear();
+		::SetEvent(m_wake.get());
+		return next;
+	}
+
+	[[nodiscard]] bool Queue(Job job)
+	{
+		const std::lock_guard lock(m_mutex);
+		if (!Current(job.rootGeneration) || State() == ExplorerWorkerState::Stopped) return false;
+		m_jobs.emplace_back(std::move(job));
+		if (::SetEvent(m_wake.get())) return true;
+		m_jobs.pop_back();
+		return false;
+	}
+
+	[[nodiscard]] std::optional<Job> Next(std::uint64_t watched, std::uint64_t& generation,
+		std::vector<std::wstring>& roots)
+	{
+		const std::lock_guard lock(m_mutex);
+		// A generation change invalidates the prior queue under this same lock.
+		generation = m_rootGeneration.load(std::memory_order_relaxed);
+		if (Stopping()) return std::nullopt;
+		if (m_jobs.empty()) {
+			if (generation != watched) roots = m_roots;
+			return std::nullopt;
+		}
+		auto job = std::move(m_jobs.front());
+		m_jobs.pop_front();
+		m_state.store(ExplorerWorkerState::Running, std::memory_order_release);
+		return job;
+	}
+
+	void Publish(std::unique_ptr<WorkerResult> result)
+	{
+		const std::lock_guard lock(m_mutex);
+		if (!m_window || !Current(result->rootGeneration)) return;
+		const auto request = result->requestGeneration;
+		const auto [it, inserted] = m_pending.emplace(request, std::move(result));
+		if (inserted && !Post(kWorkerResultMessage, request)) m_pending.erase(it);
+	}
+
+	[[nodiscard]] std::unique_ptr<WorkerResult> Take(std::uint64_t request)
+	{
+		const std::lock_guard lock(m_mutex);
+		const auto it = m_pending.find(request);
+		if (it == m_pending.end()) return {};
+		auto result = std::move(it->second);
+		m_pending.erase(it);
+		return result;
+	}
+
+	void DirectoryChanged(std::uint64_t generation)
+	{
+		const std::lock_guard lock(m_mutex);
+		if (m_window && Current(generation)) (void)Post(kDirectoryChangedMessage, generation);
+	}
+
+	[[nodiscard]] static std::uint64_t Generation(cxx::WindowMessage::Word low, cxx::WindowMessage::Long high) noexcept
+	{
+		return static_cast<std::uint32_t>(low)
+			| (static_cast<std::uint64_t>(static_cast<std::uint32_t>(high)) << 32);
+	}
+
+	[[nodiscard]] bool Wait()
+	{
+		{
+			const std::lock_guard lock(m_mutex);
+			if (Stopping()) return false;
+			if (!m_jobs.empty()) return true;
+			m_state.store(ExplorerWorkerState::Idle, std::memory_order_release);
+		}
+		const HANDLE events[]{ m_stop.get(), m_wake.get() };
+		const DWORD wait = ::WaitForMultipleObjectsEx(2, events, FALSE, INFINITE, TRUE);
+		return wait == WAIT_OBJECT_0 + 1 || wait == WAIT_IO_COMPLETION;
+	}
+
+	void Cancel()
+	{
+		const std::lock_guard lock(m_mutex);
+		if (State() == ExplorerWorkerState::Stopped) return;
+		m_state.store(ExplorerWorkerState::CancelRequested, std::memory_order_release);
+		::SetEvent(m_stop.get());
+	}
+
+	void Finish()
+	{
+		const std::lock_guard lock(m_mutex);
+		m_jobs.clear();
+		m_state.store(ExplorerWorkerState::Stopped, std::memory_order_release);
+	}
+
+private:
+	[[nodiscard]] bool Post(UINT message, std::uint64_t id) const noexcept
+	{
+		return ::PostMessageW(m_window, message, cxx::WindowMessage::ToWord(static_cast<std::uint32_t>(id)),
+			cxx::WindowMessage::ToLong(id >> 32)) != FALSE;
+	}
+
+	std::mutex m_mutex;
+	std::deque<Job> m_jobs;
+	std::vector<std::wstring> m_roots;
+	std::atomic<std::uint64_t> m_rootGeneration{ 1 };
+	std::atomic<ExplorerWorkerState> m_state{ ExplorerWorkerState::Idle };
+	cxx::WindowMessage::Handle m_window{};
+	std::unordered_map<std::uint64_t, std::unique_ptr<WorkerResult>> m_pending;
+	const cxx::ResourceHolder<&::CloseHandle> m_stop{ ::CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+	// Exactly one worker drains the queue. An auto-reset signal cannot erase
+	// the producer's next notification in a separate ResetEvent call.
+	const cxx::ResourceHolder<&::CloseHandle> m_wake{ ::CreateEventW(nullptr, FALSE, FALSE, nullptr) };
 };
 
 [[nodiscard]] int CompareNoCase(const std::wstring& left, const std::wstring& right) noexcept
@@ -374,50 +403,22 @@ struct ExplorerPathLess {
 	return directory + L"\\" + child;
 }
 
-void PostResult(const std::shared_ptr<SharedWorkerState>& shared, std::unique_ptr<WorkerResult> result)
-{
-	const auto gate = shared->gate;
-	const auto raw = result.get();
-	std::lock_guard lock(gate->mutex);
-	if (!gate->alive || gate->window == nullptr) return;
-	gate->pendingResults.emplace_back(std::move(result));
-	if (!::PostMessageW(gate->window, kWorkerResultMessage, 0, reinterpret_cast<LPARAM>(raw))) {
-		gate->pendingResults.pop_back();
-	}
-}
-
-void PostDirectoryChanged(const std::shared_ptr<SharedWorkerState>& shared, std::uint64_t rootGeneration)
-{
-	const auto gate = shared->gate;
-	std::lock_guard lock(gate->mutex);
-	if (gate->alive && gate->window != nullptr) {
-		(void)::PostMessageW(gate->window, kDirectoryChangedMessage, static_cast<WPARAM>(rootGeneration), 0);
-	}
-}
-
 [[nodiscard]] std::vector<ExplorerEntry> EnumerateDirectory(const Job& job, const std::shared_ptr<SharedWorkerState>& shared)
 {
 	std::vector<ExplorerEntry> entries;
 	WIN32_FIND_DATAW findData{};
-	const auto pattern = JoinPath(job.path, L"*");
-	HANDLE find = ::FindFirstFileW(pattern.c_str(), &findData);
-	if (find == INVALID_HANDLE_VALUE) return entries;
+	const auto pattern = JoinPath(job.Path(), L"*");
+	const auto found = ::FindFirstFileW(pattern.c_str(), &findData);
+	if (found == INVALID_HANDLE_VALUE) return entries;
+	const cxx::ResourceHolder<&::FindClose> find{ found };
 
 	do {
-		if (::WaitForSingleObject(shared->stopEvent, 0) == WAIT_OBJECT_0 ||
-			shared->rootGeneration.load(std::memory_order_acquire) != job.rootGeneration) {
-			break;
-		}
+		if (!shared->Current(job.rootGeneration)) break;
 		if (std::wcscmp(findData.cFileName, L".") == 0 || std::wcscmp(findData.cFileName, L"..") == 0) continue;
 		const DWORD attributes = findData.dwFileAttributes;
-		ExplorerEntry entry;
-		entry.name = findData.cFileName;
-		entry.path = JoinPath(job.path, findData.cFileName);
-		entry.isDirectory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-		entry.isReparsePoint = CExplorerTool::IsReparsePoint(attributes);
-		entries.emplace_back(std::move(entry));
-	} while (::FindNextFileW(find, &findData));
-	::FindClose(find);
+		entries.emplace_back(findData.cFileName, JoinPath(job.Path(), findData.cFileName),
+			(attributes & FILE_ATTRIBUTE_DIRECTORY) != 0, CExplorerTool::IsReparsePoint(attributes));
+	} while (::FindNextFileW(find.get(), &findData));
 	return CExplorerTool::SortEntries(std::move(entries));
 }
 
@@ -478,45 +479,17 @@ private:
 	bool m_failed = false;
 };
 
-void WorkerMain(std::shared_ptr<SharedWorkerState> shared)
+void RunWorker(const std::shared_ptr<SharedWorkerState>& shared)
 {
 	std::vector<std::unique_ptr<DirectoryWatch>> watches;
 	std::uint64_t watchedGeneration = 0;
-	if (shared->stopEvent == nullptr || shared->wakeEvent == nullptr) {
-		shared->state.store(ExplorerWorkerState::Stopped, std::memory_order_release);
-		return;
-	}
-
-	for (;;) {
-		if (::WaitForSingleObject(shared->stopEvent, 0) == WAIT_OBJECT_0) break;
-
-		Job job;
-		bool hasJob = false;
+	while (!shared->Stopping()) {
 		std::uint64_t currentGeneration;
 		std::vector<std::wstring> roots;
-		{
-			const std::lock_guard lock(shared->mutex);
-			// UpdateRoots clears the previous queue under this same lock. Reading
-			// the generation outside it could discard the first jobs of a new tree.
-			currentGeneration = shared->rootGeneration.load(std::memory_order_acquire);
-			if (!shared->jobs.empty()) {
-				job = std::move(shared->jobs.front());
-				shared->jobs.pop_front();
-				hasJob = true;
-			} else if (currentGeneration != watchedGeneration) {
-				roots = shared->roots;
-			}
-		}
-		if (hasJob) {
-			shared->state.store(ExplorerWorkerState::Running, std::memory_order_release);
-			auto result = std::make_unique<WorkerResult>();
-			result->rootGeneration = job.rootGeneration;
-			result->nodeId = job.nodeId;
-			result->requestGeneration = job.requestGeneration;
-			result->entries = EnumerateDirectory(job, shared);
-			if (shared->rootGeneration.load(std::memory_order_acquire) == job.rootGeneration &&
-				::WaitForSingleObject(shared->stopEvent, 0) != WAIT_OBJECT_0) {
-				PostResult(shared, std::move(result));
+		if (const auto job = shared->Next(watchedGeneration, currentGeneration, roots)) {
+			auto entries = EnumerateDirectory(*job, shared);
+			if (shared->Current(job->rootGeneration)) {
+				shared->Publish(std::make_unique<WorkerResult>(*job, std::move(entries)));
 			}
 			continue;
 		}
@@ -530,24 +503,25 @@ void WorkerMain(std::shared_ptr<SharedWorkerState> shared)
 		if (currentGeneration != watchedGeneration) {
 			watches.clear();
 			for (const auto& root : roots) {
-				if (::WaitForSingleObject(shared->stopEvent, 0) == WAIT_OBJECT_0 ||
-					currentGeneration != shared->rootGeneration.load(std::memory_order_acquire)) break;
+				if (!shared->Current(currentGeneration)) break;
 				watches.push_back(std::make_unique<DirectoryWatch>(root));
 			}
 			watchedGeneration = currentGeneration;
 		}
 		bool changed = false;
 		for (auto& watch : watches) changed |= watch->Rearm();
-		if (changed) PostDirectoryChanged(shared, watchedGeneration);
-		shared->state.store(ExplorerWorkerState::Idle, std::memory_order_release);
-		HANDLE events[] = { shared->stopEvent, shared->wakeEvent };
-		const DWORD wait = ::WaitForMultipleObjectsEx(2, events, FALSE, INFINITE, TRUE);
-		if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
-		if (wait == WAIT_OBJECT_0 + 1) ::ResetEvent(shared->wakeEvent);
+		if (changed) shared->DirectoryChanged(watchedGeneration);
+		if (!shared->Wait()) break;
 	}
-	shared->state.store(ExplorerWorkerState::CancelRequested, std::memory_order_release);
-	watches.clear();
-	shared->state.store(ExplorerWorkerState::Stopped, std::memory_order_release);
+	shared->Cancel();
+}
+
+void WorkerMain(std::shared_ptr<SharedWorkerState> shared) noexcept
+{
+	// DirectoryWatch drains each outstanding read during unwinding. Publish
+	// Stopped only after that lifetime has ended, including allocation failure.
+	if (!platform::foundation::CallbackBoundary::Try([&] { RunWorker(shared); })) shared->Cancel();
+	shared->Finish();
 }
 
 [[nodiscard]] bool EnsureExplorerClass(HINSTANCE instance)
@@ -565,7 +539,9 @@ void WorkerMain(std::shared_ptr<SharedWorkerState> shared)
 } // namespace
 
 struct CExplorerTool::Impl {
-	struct Node {
+	class Node {
+		friend struct Impl;
+		friend class CExplorerTool;
 		std::uint64_t id{};
 		std::uint64_t requestGeneration{};
 		HTREEITEM item{};
@@ -585,19 +561,21 @@ struct CExplorerTool::Impl {
 	struct RemoteTarget {
 		std::uint64_t id{};
 		std::uint64_t parent{};
-		std::wstring path;
-		remote::RemoteVersion version;
+		std::wstring path{};
+		remote::RemoteVersion version{};
 		bool directory{};
-		bool operator==(const RemoteTarget&) const = default;
+		friend bool operator==(const RemoteTarget&, const RemoteTarget&) = default;
 	};
 
 	struct RemoteReconciliation {
-		std::wstring name;
+		std::wstring name{};
 		bool removed{};
 		UINT refreshNotice{};
 	};
 
-	struct RemoteSnapshot {
+	class RemoteSnapshot {
+		friend struct Impl;
+		friend class CExplorerTool;
 		std::vector<remote::RemoteEntry> entries;
 		std::size_t pages{};
 		bool unsupported{};
@@ -605,6 +583,9 @@ struct CExplorerTool::Impl {
 	};
 
 	struct RemoteDirectory {
+	private:
+		friend struct Impl;
+		friend class CExplorerTool;
 		remote::RemoteFiles::Id operation{};
 		static constexpr std::size_t kAutomaticPages = 8;
 		std::size_t pages{};
@@ -621,12 +602,15 @@ struct CExplorerTool::Impl {
 	struct DeferredRemotePage {
 		std::uint64_t nodeId{};
 		std::uint64_t request{};
-		remote::RemotePage page;
+		remote::RemotePage page{};
 	};
 
 	// A new projection is a callback fence, including a refresh on the same
 	// connection. The transport owns only a weak reference to this projection.
 	struct RemoteTree {
+	private:
+		friend struct Impl;
+		friend class CExplorerTool;
 		Impl* owner{};
 		std::wstring displayName;
 		std::uint64_t epoch{};
@@ -650,6 +634,26 @@ struct CExplorerTool::Impl {
 		HTREEITEM mutationNotice{};
 		UINT mutationLabel{};
 
+		// A provider may finish synchronously or replace the tree before it
+		// returns its operation id. Only the still-pending request can fail
+		// admission or acquire the cancellation handle.
+		[[nodiscard]] bool RecordSubmission(std::uint64_t request, remote::RemoteFiles::Id operation) noexcept
+		{
+			if (!owner || mutationRequest != request) return true;
+			if (!operation) return false;
+			mutationOperation = operation;
+			return true;
+		}
+
+		[[nodiscard]] bool FinishMutation(std::uint64_t request) noexcept
+		{
+			if (mutationRequest != request) return false;
+			mutationRequest = 0;
+			mutationOperation = 0;
+			return true;
+		}
+	public:
+
 		// Passive restoration selects an existing row as it is listed. An
 		// editor reveal actively follows the parent chain. Only one can own
 		// the pending selection, scoped to this projection.
@@ -672,15 +676,16 @@ struct CExplorerTool::Impl {
 		std::wstring m_selection;
 		std::uint64_t m_revealParent{};
 	};
+private:
+	friend class CExplorerTool;
 	std::shared_ptr<RemoteTree> remoteTree;
 
 	[[nodiscard]] bool HasRoot() const noexcept { return remoteTree || !folders.empty(); }
 
 	std::shared_ptr<SharedWorkerState> shared = std::make_shared<SharedWorkerState>();
-	std::thread worker;
-	std::optional<workbench::WorkerRetirementService::Reservation> workerRetirement;
-	HWND window{};
-	HWND tree{};
+	workbench::RetiringWorker worker;
+	cxx::WindowMessage::Handle window{};
+	cxx::WindowMessage::Handle tree{};
 	//! Persistent composition target for the Explorer's own header/welcome surface.
 	//! The child TreeView remains responsible for its native double-buffered rows.
 	workbench::rendering::CGdiBackBuffer windowBuffer;
@@ -689,7 +694,8 @@ struct CExplorerTool::Impl {
 	controls::COverlayScrollbar scrollbar;
 	RECT bounds{};
 	unsigned int dpi{ kDefaultDpi };
-	ExplorerPalette palette{};
+	// Replace the entire token set in place, never individual colors.
+	std::optional<ExplorerPalette> palette{ std::in_place };
 	theme::CThemeFont font;
 	//! The published decoration table. Empty until a provider publishes one, which
 	//! is also the state a workspace with no repository must stay in.
@@ -729,6 +735,7 @@ struct CExplorerTool::Impl {
 	// for commands invoked without a selection.
 	std::uint64_t workspaceRootNodeId{};
 	std::uint64_t nextRequestGeneration = 1;
+	sakura::win32::WindowTimer refreshTimer;
 	std::uint64_t currentRootGeneration = 1;
 	bool active{};
 	bool viewVisible{ true };
@@ -768,6 +775,7 @@ struct CExplorerTool::Impl {
 	//! renders the committed outcome.
 	HTREEITEM createEditItem{};
 	std::vector<std::unique_ptr<WorkerResult>> deferredResults;
+public:
 
 	[[nodiscard]] int ScaleDip(int value) const noexcept
 	{
@@ -780,14 +788,14 @@ struct CExplorerTool::Impl {
 	{
 		if (tree == nullptr) return;
 		if (font.Dpi() != dpi) (void)font.Recreate(theme::ThemeFontKind::Chrome, dpi);
-		if (font.Get() != nullptr) (void)::SendMessageW(tree, WM_SETFONT, reinterpret_cast<WPARAM>(font.Get()), TRUE);
+		if (font.Get() != nullptr) cxx::WindowMessage::Send<void>(tree, WM_SETFONT, font.Get(), TRUE);
 		TreeView_SetItemHeight(tree, ScaleDip(kTreeRowHeightDip));
 		TreeView_SetIndent(tree, ScaleDip(12));
 	}
 
 	void UpdateHeaderActionRects()
 	{
-		for (auto& actionBounds : headerActionRects) actionBounds = RECT{};
+		std::ranges::fill(headerActionRects, RECT{});
 		if (window == nullptr || !HasRoot()) return;
 		RECT client{};
 		if (!::GetClientRect(window, &client)) return;
@@ -942,11 +950,12 @@ struct CExplorerTool::Impl {
 	}
 	[[nodiscard]] std::size_t WelcomeActionAt(POINT point) const noexcept
 	{
-		for (std::size_t index = 0; index < welcomeBlocks.size(); ++index) {
-			if (welcomeBlocks[index].kind == ExplorerWelcomeBlockKind::Action
-				&& ::PtInRect(&welcomeBlockRects[index], point)) return index + 1;
-		}
-		return 0;
+		const auto indices = std::views::iota(std::size_t{}, welcomeBlocks.size());
+		const auto hit = std::ranges::find_if(indices, [&](std::size_t index) {
+			return welcomeBlocks[index].kind == ExplorerWelcomeBlockKind::Action
+				&& ::PtInRect(&welcomeBlockRects[index], point);
+		});
+		return hit == indices.end() ? 0 : *hit + 1;
 	}
 
 	void PaintHeader(HDC dc)
@@ -958,21 +967,20 @@ struct CExplorerTool::Impl {
 		if (header.bottom <= header.top) return;
 		const HGDIOBJ previousFont = font.Get() == nullptr ? nullptr : ::SelectObject(dc, font.Get());
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
-		const COLORREF previousTextColor = ::SetTextColor(dc, palette.text);
+		const COLORREF previousTextColor = ::SetTextColor(dc, palette->text);
 		// VS Code's pane header opens with a twistie that discloses the pane body.
 		const int twistieSide = ScaleDip(kHeaderTwistieSideDip);
 		const RECT twistie{ header.left + ScaleDip(kHeaderTwistieInsetDip),
 			header.top + std::max(0L, (header.bottom - header.top - twistieSide) / 2),
 			header.left + ScaleDip(kHeaderTwistieInsetDip) + twistieSide,
 			header.top + std::max(0L, (header.bottom - header.top - twistieSide) / 2) + twistieSide };
-		DrawExplorerIcon(dc, twistie, filesPaneExpanded ? L"chevron-down" : L"chevron-right", palette.text);
+		DrawExplorerIcon(dc, twistie, filesPaneExpanded ? L"chevron-down" : L"chevron-right", palette->text);
 		RECT title{ header.left + ScaleDip(kHeaderTitleInsetDip), header.top,
 			header.right - ScaleDip(kHeaderInsetDip), header.bottom };
-		for (const auto& actionBounds : headerActionRects) {
-			if (actionBounds.right > actionBounds.left) {
-				title.right = std::max(title.left, actionBounds.left - ScaleDip(4));
-				break;
-			}
+		const auto firstAction = std::ranges::find_if(headerActionRects,
+			[](const auto& bounds) { return bounds.right > bounds.left; });
+		if (firstAction != headerActionRects.end()) {
+			title.right = std::max(title.left, firstAction->left - ScaleDip(4));
 		}
 		const std::wstring titleText = remoteTree ? remoteTree->displayName
 			: folders.empty() ? std::wstring(LS(STR_WORKBENCH_EXPLORER_NO_FOLDER_OPENED))
@@ -985,7 +993,7 @@ struct CExplorerTool::Impl {
 				const RECT& action = headerActionRects[index];
 				if (action.right <= action.left || action.bottom <= action.top) continue;
 				if (hoveredHeaderAction == static_cast<int>(index)) {
-					const HBRUSH brush = ::CreateSolidBrush(palette.hover);
+					const HBRUSH brush = ::CreateSolidBrush(palette->hover);
 					if (brush != nullptr) {
 						::FillRect(dc, &action, brush);
 						::DeleteObject(brush);
@@ -998,7 +1006,7 @@ struct CExplorerTool::Impl {
 				const int top = static_cast<int>(action.top) +
 					(static_cast<int>(action.bottom - action.top) - side) / 2;
 				DrawExplorerIcon(dc, RECT{ left, top, left + side, top + side },
-					kHeaderActions[index].iconId, palette.secondaryText);
+					kHeaderActions[index].iconId, palette->secondaryText);
 			}
 		}
 		::SetTextColor(dc, previousTextColor);
@@ -1012,12 +1020,12 @@ struct CExplorerTool::Impl {
 		LayoutEmptyState();
 		const HGDIOBJ previousFont = font.Get() == nullptr ? nullptr : ::SelectObject(dc, font.Get());
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
-		const COLORREF previousTextColor = ::SetTextColor(dc, palette.secondaryText);
+		const COLORREF previousTextColor = ::SetTextColor(dc, palette->secondaryText);
 		auto drawButton = [&](const RECT& button, const wchar_t* label, std::size_t index) {
 			if (button.right <= button.left || button.bottom <= button.top) return;
 			const bool hovered = hoveredWelcomeBlock == index + 1;
-			const HBRUSH fill = ::CreateSolidBrush(hovered ? palette.buttonHover : palette.button);
-			const HPEN border = ::CreatePen(PS_SOLID, 1, hovered ? palette.buttonHover : palette.button);
+			const HBRUSH fill = ::CreateSolidBrush(hovered ? palette->buttonHover : palette->button);
+			const HPEN border = ::CreatePen(PS_SOLID, 1, hovered ? palette->buttonHover : palette->button);
 			if (fill != nullptr && border != nullptr) {
 				const HGDIOBJ previousBrush = ::SelectObject(dc, fill);
 				const HGDIOBJ previousPen = ::SelectObject(dc, border);
@@ -1028,7 +1036,7 @@ struct CExplorerTool::Impl {
 			}
 			if (border != nullptr) ::DeleteObject(border);
 			if (fill != nullptr) ::DeleteObject(fill);
-			::SetTextColor(dc, palette.buttonText);
+			::SetTextColor(dc, palette->buttonText);
 			RECT labelRect = button;
 			::DrawTextW(dc, label, -1, &labelRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 		};
@@ -1036,7 +1044,7 @@ struct CExplorerTool::Impl {
 			const auto& block = welcomeBlocks[index];
 			if (block.kind == ExplorerWelcomeBlockKind::Paragraph) {
 			RECT paragraph = welcomeBlockRects[index];
-			::SetTextColor(dc, palette.secondaryText);
+			::SetTextColor(dc, palette->secondaryText);
 			::DrawTextW(dc, WelcomeParagraphText(block.paragraph), -1, &paragraph,
 				DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 			} else {
@@ -1072,9 +1080,9 @@ struct CExplorerTool::Impl {
 	void UpdateOverlayScrollbar()
 	{
 		scrollbar.SetDpi(dpi == 0 ? kDefaultDpi : dpi);
-		scrollbar.SetColors(controls::OverlayScrollbarColors{ palette.background,
-			palette.scrollbarTrackHover, palette.scrollbarThumb, palette.scrollbarThumbHover,
-			palette.scrollbarThumbActive });
+		scrollbar.SetColors(controls::OverlayScrollbarColors{ palette->background,
+			palette->scrollbarTrackHover, palette->scrollbarThumb, palette->scrollbarThumbHover,
+			palette->scrollbarThumbActive });
 		scrollbar.Update();
 	}
 
@@ -1207,7 +1215,7 @@ struct CExplorerTool::Impl {
 		if (activate) activate(path, kind);
 	}
 
-	void ScrollByMouseWheel(WPARAM wheelState)
+	void ScrollByMouseWheel(cxx::WindowMessage::Word wheelState)
 	{
 		if (tree == nullptr) return;
 		wheelDeltaRemainder += GET_WHEEL_DELTA_WPARAM(wheelState);
@@ -1232,7 +1240,7 @@ struct CExplorerTool::Impl {
 			? (scrollByPage ? SB_PAGEUP : SB_LINEUP)
 			: (scrollByPage ? SB_PAGEDOWN : SB_LINEDOWN);
 		for (int index = 0; index < requestCount; ++index) {
-			(void)::SendMessageW(tree, WM_VSCROLL, static_cast<WPARAM>(request), 0);
+			cxx::WindowMessage::Send<void>(tree, WM_VSCROLL, request);
 		}
 		UpdateOverlayScrollbar();
 	}
@@ -1246,8 +1254,8 @@ struct CExplorerTool::Impl {
 		whenever the text grows, always to the same unshifted origin, so every
 		move is shifted by the same `shift`, never accumulated.
 	*/
-	static LRESULT CALLBACK DirectoryLabelEditSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR subclassId, DWORD_PTR shift)
+	static LRESULT CALLBACK DirectoryLabelEditSubclassProc(cxx::WindowMessage::Handle hwnd, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR subclassId, DWORD_PTR shift)
 	{
 		if (message == WM_NCDESTROY) {
 			::RemoveWindowSubclass(hwnd, DirectoryLabelEditSubclassProc, subclassId);
@@ -1262,7 +1270,7 @@ struct CExplorerTool::Impl {
 		return ::DefSubclassProc(hwnd, message, wParam, lParam);
 	}
 
-	static LRESULT CALLBACK TreeSubclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+	static LRESULT CALLBACK TreeSubclassProc(cxx::WindowMessage::Handle hwnd, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam,
 		UINT_PTR subclassId, DWORD_PTR referenceData)
 	{
 		auto* impl = reinterpret_cast<Impl*>(referenceData);
@@ -1364,35 +1372,18 @@ struct CExplorerTool::Impl {
 		return result;
 	}
 
-	void StartWorker()
+	[[nodiscard]] bool StartWorker() noexcept
 	{
-		if (worker.joinable()) return;
-		auto retirement = workbench::WorkerRetirementService::Instance().TryReserve();
-		if (!retirement) return;
-		worker = std::thread(WorkerMain, shared);
-		workerRetirement.emplace(std::move(*retirement));
+		if (shared->Ready() && worker.TryStart(WorkerMain, shared)) return true;
+		shared->Finish();
+		return false;
 	}
 
 	void StopWorker()
 	{
-		if (!worker.joinable()) return;
-		shared->state.store(ExplorerWorkerState::CancelRequested, std::memory_order_release);
-		::SetEvent(shared->stopEvent);
-		::SetEvent(shared->wakeEvent);
-		if (workerRetirement) {
-			(void)workbench::WorkerRetirementService::Instance().Retire(
-				std::move(worker), std::move(*workerRetirement), shared);
-			workerRetirement.reset();
-		}
-	}
-
-	void SetNotificationWindow(HWND target, bool alive)
-	{
-		const auto gate = shared->gate;
-		std::lock_guard lock(gate->mutex);
-		gate->window = target;
-		gate->alive = alive;
-		if (!alive) gate->pendingResults.clear();
+		if (!worker.Started()) return;
+		shared->Cancel();
+		worker.Retire();
 	}
 
 	[[nodiscard]] Node* FindNode(std::uint64_t id)
@@ -1437,7 +1428,7 @@ struct CExplorerTool::Impl {
 		if (!resource) return false;
 		for (const auto& folder : folders) {
 			const auto uri = platform::uri::Uri::FromWindowsPath(folder.path);
-			if (uri && platform::uri::UriIdentityService::IsEqual(*resource.value, *uri.value)) return true;
+			if (uri && platform::uri::UriIdentityService::IsEqual(*resource.Value(), *uri.Value())) return true;
 		}
 		return false;
 	}
@@ -1461,7 +1452,7 @@ struct CExplorerTool::Impl {
 		if (closed || remoteTree || !commandCallback || path.empty()) return;
 		const auto uri = platform::uri::Uri::FromWindowsPath(path);
 		if (!uri) return;
-		const commands::ExplorerResourceArguments arguments{ uri.value->ToString() };
+		const commands::ExplorerResourceArguments arguments{ uri.Value()->ToString() };
 		(void)commandCallback(commandId, commands::BuildExplorerResourceArguments(arguments));
 	}
 
@@ -1495,7 +1486,7 @@ struct CExplorerTool::Impl {
 		return RemoteTarget{ node->id, parent->id, node->path, *node->remoteVersion, node->isDirectory };
 	}
 
-	void RemoteSelectionKey(WPARAM key, LPARAM flags)
+	void RemoteSelectionKey(cxx::WindowMessage::Word key, cxx::WindowMessage::Long flags)
 	{
 		// A held key must not prompt again for the next selected item. Plain
 		// Delete has no Linux trash provider and must not become permanent.
@@ -1514,7 +1505,7 @@ struct CExplorerTool::Impl {
 	//! it first so the row the user sees and the row the command receives are
 	//! the same row; empty space targets the workspace root, as upstream's
 	//! empty-area Explorer menu does, without moving the selection.
-	void ShowContextMenu(LPARAM lParam)
+	void ShowContextMenu(cxx::WindowMessage::Long lParam)
 	{
 		if (closed || tree == nullptr || window == nullptr || labelEditActive
 			|| !menuTitleResolver || (remoteTree ? !CanMutateRemote() : !commandCallback)) {
@@ -1638,7 +1629,7 @@ struct CExplorerTool::Impl {
 		labelEditArmed = true;
 		labelEditIsCreate = false;
 		labelEditPath.assign(path);
-		const HWND edit = TreeView_EditLabel(tree, item);
+		const cxx::WindowMessage::Handle edit = TreeView_EditLabel(tree, item);
 		if (edit == nullptr) {
 			labelEditArmed = false;
 			labelEditActive = false;
@@ -1650,19 +1641,19 @@ struct CExplorerTool::Impl {
 		if (isDirectory) AlignDirectoryLabelEdit(edit);
 		// VS Code preselects a file's base name without its extension (a
 		// leading dot is not an extension separator); a folder selects fully.
-		LPARAM selectionEnd = -1;
+		cxx::WindowMessage::Long selectionEnd = -1;
 		if (!isDirectory) {
 			const auto dot = name.find_last_of(L'.');
-			if (dot != std::wstring::npos && dot != 0) selectionEnd = static_cast<LPARAM>(dot);
+			if (dot != std::wstring::npos && dot != 0) selectionEnd = cxx::WindowMessage::ToLong(dot);
 		}
-		(void)::SendMessageW(edit, EM_SETSEL, 0, selectionEnd);
+		cxx::WindowMessage::Send<void>(edit, EM_SETSEL, 0, selectionEnd);
 		return true;
 	}
 
 	//! Moves a folder row's rename box left by the icon slot the row does not
 	//! paint, so it covers the hand-drawn label (see PaintTreeRow). The
 	//! subclass shifts the move made here and every later one the control makes.
-	void AlignDirectoryLabelEdit(HWND edit) const
+	void AlignDirectoryLabelEdit(cxx::WindowMessage::Handle edit) const
 	{
 		const int shift = IconSizeForDpi(dpi);
 		if (!::SetWindowSubclass(edit, DirectoryLabelEditSubclassProc, kDirectoryLabelEditSubclassId,
@@ -1921,7 +1912,7 @@ struct CExplorerTool::Impl {
 	{
 		if (!decoration || !decorationOptions.colors) return std::nullopt;
 		if (decoration->color == decorations::EFileDecorationColor::None) return std::nullopt;
-		return palette.decorationColors[static_cast<std::size_t>(decoration->color)];
+		return palette->decorationColors[static_cast<std::size_t>(decoration->color)];
 	}
 
 	/*!
@@ -2042,19 +2033,19 @@ struct CExplorerTool::Impl {
 		const bool selected = (state & TVIS_SELECTED) != 0;
 		const bool activeSelection = selected && ::GetFocus() == tree;
 		const COLORREF background = selected
-			? (activeSelection ? palette.focus : palette.inactiveSelection)
-			: (pointerHoverItem == node.item ? palette.hover : palette.background);
-		const COLORREF glyph = activeSelection ? palette.selectionText : palette.text;
+			? (activeSelection ? palette->focus : palette->inactiveSelection)
+			: (pointerHoverItem == node.item ? palette->hover : palette->background);
+		const COLORREF glyph = activeSelection ? palette->selectionText : palette->text;
 		// `iconlabel.css` makes the selected label and its decoration inherit the
 		// active selection foreground while the list has keyboard focus.
 		const auto decoration = DecorationFor(node);
 		const COLORREF foreground = activeSelection
-			? palette.selectionText : DecorationTextColor(decoration).value_or(palette.text);
+			? palette->selectionText : DecorationTextColor(decoration).value_or(palette->text);
 		if (const HBRUSH brush = ::CreateSolidBrush(background); brush != nullptr) {
 			::FillRect(dc, &row, brush);
 			::DeleteObject(brush);
 		}
-		const auto outline = activeSelection ? palette.selectionOutline : palette.inactiveSelectionOutline;
+		const auto outline = activeSelection ? palette->selectionOutline : palette->inactiveSelectionOutline;
 		if (selected && outline) {
 			if (const HBRUSH brush = ::CreateSolidBrush(*outline); brush != nullptr) {
 				::FrameRect(dc, &row, brush);
@@ -2100,17 +2091,16 @@ struct CExplorerTool::Impl {
 		const bool canExpand = CanExpand(entry);
 		Node node;
 		node.id = nextNodeId++;
-		node.name = entry.name;
-		node.path = std::move(entry.path);
-		node.isDirectory = entry.isDirectory;
-		node.isReparsePoint = entry.isReparsePoint;
+		node.isDirectory = entry.IsDirectory();
+		node.isReparsePoint = entry.IsReparsePoint();
+		std::move(entry).MoveTo(node.name, node.path);
 		node.isWorkspaceRoot = workspaceRoot;
 		TVINSERTSTRUCTW insert{};
 		insert.hParent = parent;
 		insert.hInsertAfter = insertAfter;
 		insert.item.mask = TVIF_TEXT | TVIF_PARAM;
-		insert.item.pszText = entry.name.data();
-		insert.item.lParam = static_cast<LPARAM>(node.id);
+		insert.item.pszText = node.name.data();
+		insert.item.lParam = cxx::WindowMessage::ToLong(node.id);
 		const int icon = ResolveIcon(node, false);
 		if (icon >= 0) {
 			insert.item.mask |= TVIF_IMAGE | TVIF_SELECTEDIMAGE;
@@ -2134,7 +2124,7 @@ struct CExplorerTool::Impl {
 
 	// Agent pages follow scandir order. Sort the visible union, including
 	// earlier pages, with the same folder-first ordering as the local tree.
-	static int CALLBACK CompareRemoteRows(LPARAM first, LPARAM second, LPARAM context)
+	static int CALLBACK CompareRemoteRows(cxx::WindowMessage::Long first, cxx::WindowMessage::Long second, cxx::WindowMessage::Long context)
 	{
 		auto& self = *reinterpret_cast<Impl*>(context);
 		const auto* a = self.FindNode(static_cast<std::uint64_t>(first));
@@ -2197,9 +2187,7 @@ struct CExplorerTool::Impl {
 		const remote::RemoteFileResult& result, bool matchingEntry)
 	{
 		const auto projection = remoteTree;
-		if (closed || !projection || projection->mutationRequest != request) return;
-		projection->mutationRequest = 0;
-		projection->mutationOperation = 0;
+		if (closed || !projection || !projection->FinishMutation(request)) return;
 		if (result.OutcomeUnknown() || (result.Succeeded() && (result.epoch != projection->epoch || !matchingEntry))) {
 			projection->needsRefresh = true;
 			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_UNKNOWN);
@@ -2265,19 +2253,14 @@ struct CExplorerTool::Impl {
 					receive(result, result.entry.path == destination && result.entry.type == (directory ? L"directory" : L"file"));
 				})
 			: operations.remove(target.path, target.version, [receive](remote::RemoteFileResult result) { receive(result, true); });
-		if (projection->owner && projection->mutationRequest == request) {
-			if (operation) projection->mutationOperation = operation;
-			else receive({}, false);
-		}
+		if (!projection->RecordSubmission(request, operation)) receive({}, false);
 	}
 
 	void CompleteRemoteCreate(std::uint64_t request, std::uint64_t parentId,
 		const std::wstring& path, bool directory, const remote::RemoteMetadata& result)
 	{
 		const auto projection = remoteTree;
-		if (closed || !projection || projection->mutationRequest != request) return;
-		projection->mutationRequest = 0;
-		projection->mutationOperation = 0;
+		if (closed || !projection || !projection->FinishMutation(request)) return;
 		// Do not retry a mutation if publication could have preceded a lost
 		// acknowledgement. A malformed success is equally inconclusive.
 		if (result.OutcomeUnknown() || (result.Succeeded() && (result.epoch != projection->epoch
@@ -2324,10 +2307,7 @@ struct CExplorerTool::Impl {
 			}
 		};
 		const auto operation = projection->operations.create(std::move(path), directory, receive);
-		if (projection->owner && projection->mutationRequest == request) {
-			if (operation) projection->mutationOperation = operation;
-			else receive({});
-		}
+		if (!projection->RecordSubmission(request, operation)) receive({});
 	}
 
 	void QueueNextRemoteChange()
@@ -2408,7 +2388,8 @@ struct CExplorerTool::Impl {
 		remoteTree->watched = std::move(visible);
 		std::vector<std::wstring> paths;
 		paths.reserve(remoteTree->watched.size());
-		for (const auto& item : remoteTree->watched) paths.push_back(item.first);
+		std::ranges::transform(remoteTree->watched, std::back_inserter(paths),
+			[](const auto& item) -> const auto& { return item.first; });
 		remoteTree->operations.watch(std::move(paths), [weak = std::weak_ptr<RemoteTree>(remoteTree)](remote::RemoteChanges changes) {
 			if (auto projection = weak.lock(); projection && projection->owner) {
 				projection->owner->ApplyRemoteChanges(std::move(changes));
@@ -2591,7 +2572,7 @@ struct CExplorerTool::Impl {
 		directory.statusLabel = directory.next ? STR_WORKBENCH_EXPLORER_REMOTE_MORE
 			: directory.names.empty() && !directory.warning ? STR_WORKBENCH_EXPLORER_REMOTE_EMPTY : 0;
 		SetRemoteLabel(parent, directory.status, directory.statusLabel);
-		TVSORTCB order{ insertParent, CompareRemoteRows, reinterpret_cast<LPARAM>(this) };
+		TVSORTCB order{ insertParent, CompareRemoteRows, cxx::WindowMessage::ToLong(this) };
 		(void)TreeView_SortChildrenCB(tree, &order, FALSE);
 		UpdateOverlayScrollbar();
 		if (replacing) remoteTree->refreshing = 0;
@@ -2648,7 +2629,7 @@ struct CExplorerTool::Impl {
 		}
 	}
 
-	static int CALLBACK CompareRootOrder(LPARAM first, LPARAM second, LPARAM context)
+	static int CALLBACK CompareRootOrder(cxx::WindowMessage::Long first, cxx::WindowMessage::Long second, cxx::WindowMessage::Long context)
 	{
 		auto& self = *reinterpret_cast<Impl*>(context);
 		const auto* a = self.FindNode(static_cast<std::uint64_t>(first));
@@ -2711,7 +2692,7 @@ struct CExplorerTool::Impl {
 			if (selected == item) (void)TreeView_SelectItem(tree, nullptr);
 			DeleteNode(item);
 		}
-		TVSORTCB order{ TVI_ROOT, CompareRootOrder, reinterpret_cast<LPARAM>(this) };
+		TVSORTCB order{ TVI_ROOT, CompareRootOrder, cxx::WindowMessage::ToLong(this) };
 		(void)TreeView_SortChildrenCB(tree, &order, FALSE);
 		if (retainTree) QueueExpandedNodes();
 		for (const auto item : expand) (void)TreeView_Expand(tree, item, TVE_EXPAND);
@@ -2759,18 +2740,10 @@ struct CExplorerTool::Impl {
 			return;
 		}
 		if (!refresh && node.requestGeneration != 0) return;
+		const auto request = nextRequestGeneration++;
+		if (!shared->Queue({ currentRootGeneration, node.id, request, node.path })) return;
 		node.queued = true;
-		node.requestGeneration = nextRequestGeneration++;
-		Job job;
-		job.rootGeneration = currentRootGeneration;
-		job.nodeId = node.id;
-		job.requestGeneration = node.requestGeneration;
-		job.path = node.path;
-		{
-			const std::lock_guard lock(shared->mutex);
-			shared->jobs.emplace_back(std::move(job));
-		}
-		::SetEvent(shared->wakeEvent);
+		node.requestGeneration = request;
 	}
 
 	void QueueExpandedNodes()
@@ -2905,21 +2878,21 @@ struct CExplorerTool::Impl {
 		// pane when an outstanding enumeration completes in the background.
 		if (filesPaneExpanded) (void)::SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
 		HTREEITEM insertAfter = TVI_FIRST;
-		for (auto& entry : result->entries) {
-			const auto found = existing.find(entry.path);
+		for (auto& entry : std::move(*result).TakeEntries()) {
+			const auto found = existing.find(entry.Path());
 			Node* childNode = found == existing.end() ? nullptr : FindNode(found->second.nodeId);
-			if (childNode != nullptr && childNode->isDirectory == entry.isDirectory
-				&& childNode->isReparsePoint == entry.isReparsePoint) {
-				if (childNode->name != entry.name) {
+			if (childNode != nullptr && childNode->isDirectory == entry.IsDirectory()
+				&& childNode->isReparsePoint == entry.IsReparsePoint()) {
+				const bool renamed = childNode->name != entry.Name();
+				std::move(entry).MoveTo(childNode->name, childNode->path);
+				if (renamed) {
 					TVITEMW update{};
 					update.hItem = childNode->item;
 					update.mask = TVIF_TEXT;
-					update.pszText = entry.name.data();
+					update.pszText = childNode->name.data();
 					(void)TreeView_SetItem(tree, &update);
 					changed = true;
 				}
-				childNode->name = entry.name;
-				childNode->path = std::move(entry.path);
 				retained.insert(childNode->id);
 				insertAfter = childNode->item;
 				continue;
@@ -2947,17 +2920,6 @@ struct CExplorerTool::Impl {
 		}
 	}
 
-	[[nodiscard]] std::unique_ptr<WorkerResult> TakePendingResult(WorkerResult* raw)
-	{
-		const auto gate = shared->gate;
-		std::lock_guard lock(gate->mutex);
-		const auto it = std::find_if(gate->pendingResults.begin(), gate->pendingResults.end(), [raw](const auto& value) { return value.get() == raw; });
-		if (it == gate->pendingResults.end()) return {};
-		auto result = std::move(*it);
-		gate->pendingResults.erase(it);
-		return result;
-	}
-
 	void ActivateSelectedFile()
 	{
 		QueueFileActivation(tree == nullptr ? nullptr : TreeView_GetSelection(tree),
@@ -2975,7 +2937,7 @@ struct CExplorerTool::Impl {
 	void ResetProjection(bool retainTree = false)
 	{
 		if (!tree) return;
-		::KillTimer(window, kRefreshTimer);
+		refreshTimer.Stop();
 		pendingMoreNodeId = 0;
 		pendingActivationPath.clear();
 		pointerDownItem = pointerHoverItem = pointerActivationHoverItem = clickNotificationItem = nullptr;
@@ -2988,17 +2950,11 @@ struct CExplorerTool::Impl {
 		std::vector<std::wstring> paths;
 		if (!remoteTree) {
 			paths.reserve(folders.size());
-			for (const auto& folder : folders) paths.push_back(folder.path);
+			std::ranges::transform(folders, std::back_inserter(paths),
+				[](const auto& folder) -> const auto& { return folder.path; });
 		}
-		{
-			const std::lock_guard lock(shared->mutex);
-			currentRootGeneration = shared->rootGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-			if (currentRootGeneration == 0) currentRootGeneration = shared->rootGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-			shared->roots = std::move(paths);
-			shared->jobs.clear();
-		}
+		currentRootGeneration = shared->ReplaceRoots(std::move(paths));
 		PopulateRoot(retainTree);
-		::SetEvent(shared->wakeEvent);
 	}
 };
 
@@ -3012,7 +2968,7 @@ CExplorerTool::~CExplorerTool()
 	Close();
 }
 
-bool CExplorerTool::Create(HWND parent)
+bool CExplorerTool::Create(cxx::WindowMessage::Handle parent)
 {
 	if (m_impl->closed || m_impl->window != nullptr || parent == nullptr) return false;
 	const HINSTANCE instance = ::GetModuleHandleW(nullptr);
@@ -3036,7 +2992,7 @@ bool CExplorerTool::Create(HWND parent)
 	}
 	Impl* const impl = m_impl.get();
 	if (!m_impl->scrollbar.Create(m_impl->window, m_impl->tree,
-			[impl](int topRow) { impl->SetFirstVisibleRow(topRow); })
+			[impl](int topRow) { impl->SetFirstVisibleRow(topRow); }, controls::OverlayScrollbarSource::TargetWindowBar)
 		|| !::SetWindowSubclass(m_impl->tree, Impl::TreeSubclassProc, 1,
 			reinterpret_cast<DWORD_PTR>(m_impl.get()))) {
 		m_impl->scrollbar.Destroy();
@@ -3046,12 +3002,15 @@ bool CExplorerTool::Create(HWND parent)
 		return false;
 	}
 	::SendMessageW(m_impl->tree, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
-	TreeView_SetBkColor(m_impl->tree, m_impl->palette.background);
-	TreeView_SetTextColor(m_impl->tree, m_impl->palette.text);
+	TreeView_SetBkColor(m_impl->tree, m_impl->palette->background);
+	TreeView_SetTextColor(m_impl->tree, m_impl->palette->text);
 	m_impl->ApplyTreeFontAndMetrics();
 	m_impl->RebuildIconImages();
-	m_impl->SetNotificationWindow(m_impl->window, true);
-	m_impl->StartWorker();
+	m_impl->shared->Attach(m_impl->window);
+	if (!m_impl->StartWorker()) {
+		Close();
+		return false;
+	}
 	m_impl->ResetProjection();
 	m_impl->UpdateOverlayScrollbar();
 	return true;
@@ -3097,7 +3056,7 @@ bool CExplorerTool::PreTranslateMessage(MSG& message)
 	if (m_impl->labelEditActive) {
 		// Commit/cancel the inline edit deterministically before downstream
 		// accelerator translation can consume Enter or Escape.
-		const HWND edit = TreeView_GetEditControl(m_impl->tree);
+		const cxx::WindowMessage::Handle edit = TreeView_GetEditControl(m_impl->tree);
 		if (edit != nullptr && message.hwnd == edit && message.message == WM_KEYDOWN
 			&& (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE)) {
 			(void)TreeView_EndEditLabelNow(m_impl->tree, message.wParam == VK_ESCAPE);
@@ -3123,8 +3082,8 @@ void CExplorerTool::Close()
 	if (m_impl == nullptr || m_impl->closed) return;
 	m_impl->closed = true;
 	m_impl->ReleaseRemoteTree();
-	if (m_impl->window != nullptr) ::KillTimer(m_impl->window, kRefreshTimer);
-	m_impl->SetNotificationWindow(nullptr, false);
+	m_impl->refreshTimer.Stop();
+	m_impl->shared->Attach(nullptr);
 	m_impl->StopWorker();
 	(void)m_impl->nativeSurface.Close();
 	m_impl->DestroyIconImages();
@@ -3362,7 +3321,7 @@ void CExplorerTool::CollapseAllFolders()
 
 void CExplorerTool::SetPalette(ExplorerPalette palette)
 {
-	m_impl->palette = palette;
+	m_impl->palette.emplace(palette);
 	if (m_impl->tree != nullptr) {
 		TreeView_SetBkColor(m_impl->tree, palette.background);
 		TreeView_SetTextColor(m_impl->tree, palette.text);
@@ -3373,7 +3332,7 @@ void CExplorerTool::SetPalette(ExplorerPalette palette)
 	m_impl->UpdateOverlayScrollbar();
 }
 
-ExplorerPalette CExplorerTool::GetPalette() const noexcept { return m_impl->palette; }
+ExplorerPalette CExplorerTool::GetPalette() const noexcept { return *m_impl->palette; }
 
 void CExplorerTool::SetFileDecorations(decorations::FileDecorationTable decorations)
 {
@@ -3394,8 +3353,8 @@ ExplorerDecorationOptions CExplorerTool::GetDecorationOptions() const noexcept
 {
 	return m_impl->decorationOptions;
 }
-ExplorerWorkerState CExplorerTool::GetWorkerState() const noexcept { return m_impl->shared->state.load(std::memory_order_acquire); }
-HWND CExplorerTool::GetHwnd() const noexcept { return m_impl->window; }
+ExplorerWorkerState CExplorerTool::GetWorkerState() const noexcept { return m_impl->shared->State(); }
+cxx::WindowMessage::Handle CExplorerTool::GetHwnd() const noexcept { return m_impl->window; }
 
 void CExplorerTool::SetNativeSurfaceSink(
 	rendering::FrameNativeSurfacePayloadSink sink) noexcept
@@ -3429,9 +3388,9 @@ rendering::FrameNativeSurfacePayloadResult CExplorerTool::CloseNativeSurface() n
 std::vector<ExplorerEntry> CExplorerTool::SortEntries(std::vector<ExplorerEntry> entries)
 {
 	std::stable_sort(entries.begin(), entries.end(), [](const ExplorerEntry& left, const ExplorerEntry& right) {
-		if (left.isDirectory != right.isDirectory) return left.isDirectory;
-		const int insensitive = CompareNoCase(left.name, right.name);
-		return insensitive != 0 ? insensitive < 0 : left.name < right.name;
+		if (left.IsDirectory() != right.IsDirectory()) return left.IsDirectory();
+		const int insensitive = CompareNoCase(left.Name(), right.Name());
+		return insensitive != 0 ? insensitive < 0 : left.Name() < right.Name();
 	});
 	return entries;
 }
@@ -3456,9 +3415,9 @@ bool CExplorerTool::IsCurrentGeneration(std::uint64_t current, std::uint64_t can
 }
 
 bool CExplorerTool::IsReparsePoint(DWORD attributes) noexcept { return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0; }
-bool CExplorerTool::CanExpand(const ExplorerEntry& entry) noexcept { return entry.isDirectory && !entry.isReparsePoint; }
+bool CExplorerTool::CanExpand(const ExplorerEntry& entry) noexcept { return entry.IsDirectory() && !entry.IsReparsePoint(); }
 
-LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CExplorerTool::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
@@ -3574,7 +3533,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 			const int height = std::max(0L, client.bottom - client.top);
 			const bool buffered = impl.windowBuffer.Ensure(target, width, height);
 			const HDC dc = buffered ? impl.windowBuffer.Dc() : target;
-			const HBRUSH brush = ::CreateSolidBrush(impl.palette.background);
+			const HBRUSH brush = ::CreateSolidBrush(impl.palette->background);
 			if (brush != nullptr) {
 				::FillRect(dc, &client, brush);
 				::DeleteObject(brush);
@@ -3588,7 +3547,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		return 0;
 	}
 	case kWorkerResultMessage: {
-		auto result = impl.TakePendingResult(reinterpret_cast<WorkerResult*>(lParam));
+		auto result = impl.shared->Take(SharedWorkerState::Generation(wParam, lParam));
 		if (impl.labelEditActive) {
 			// Reconciliation destroys and inserts TreeView items; doing that
 			// under a live label edit could destroy the edited item.  Hold the
@@ -3600,7 +3559,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		return 0;
 	}
 	case WM_CONTEXTMENU:
-		if (reinterpret_cast<HWND>(wParam) == impl.tree) {
+		if (cxx::WindowMessage::Sender(wParam) == impl.tree) {
 			impl.ShowContextMenu(lParam);
 			return 0;
 		}
@@ -3612,11 +3571,15 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		impl.DispatchQueuedFileActivation();
 		return 0;
 	case kDirectoryChangedMessage:
-		if (static_cast<std::uint64_t>(wParam) == impl.currentRootGeneration) ::SetTimer(window, kRefreshTimer, 150, nullptr);
+		if (SharedWorkerState::Generation(wParam, lParam) == impl.currentRootGeneration
+			&& !impl.refreshTimer.Arm(window, kRefreshTimer, 150)) {
+			impl.refreshTimer.Stop();
+			impl.QueueExpandedNodes();
+		}
 		return 0;
 	case WM_TIMER:
-		if (wParam == kRefreshTimer) {
-			::KillTimer(window, kRefreshTimer);
+		if (impl.refreshTimer.Matches(wParam)) {
+			impl.refreshTimer.Stop();
 			impl.QueueExpandedNodes();
 		}
 		return 0;
@@ -3697,7 +3660,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		break;
 	}
 	case WM_NCDESTROY:
-		impl.SetNotificationWindow(nullptr, false);
+		impl.shared->Attach(nullptr);
 		impl.window = nullptr;
 		impl.tree = nullptr;
 		// The overlay is this window's child: it is already gone by now.

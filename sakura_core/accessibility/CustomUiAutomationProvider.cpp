@@ -7,11 +7,12 @@
 
 #include "StdAfx.h"
 #include "accessibility/CustomUiAutomationProvider.h"
+#include "cxx/TComImpl.hpp"
 
 #include <oleacc.h>
 
-#include <atomic>
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <optional>
 
@@ -21,14 +22,68 @@ namespace {
 
 constexpr int kRootNode = -1;
 
-class CustomUiAutomationProvider final : public IRawElementProviderSimple,
-	public IRawElementProviderFragment,
-	public IRawElementProviderFragmentRoot,
-	public IInvokeProvider,
-	public IExpandCollapseProvider {
+// A provider may outlive its host. Keep only the lifetime token alive and
+// never retarget a cached provider to a replacement window on the same host.
+class AutomationBinding final {
+public:
+	explicit AutomationBinding(ICustomUiAutomationHost& host) noexcept
+		: m_host(host), m_lifetime(host.AccessibilityLifetime()),
+		  m_window(m_lifetime && m_lifetime->IsAlive() ? host.AccessibilityWindow() : nullptr) {}
+
+	[[nodiscard]] bool Available() const noexcept
+	{
+		return m_window && m_lifetime->IsAlive() && m_host.AccessibilityWindow() == m_window;
+	}
+
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept
+	{
+		return Available() && ::IsWindow(m_window) ? m_window : nullptr;
+	}
+
+	[[nodiscard]] bool IsOffscreen(const RECT& bounds) const noexcept
+	{
+		const auto window = Window();
+		return !window || IsCustomUiAutomationOffscreen(bounds,
+			::IsWindowVisible(window) != FALSE, ::IsIconic(window) != FALSE);
+	}
+
+	void Focus(int nodeId) const noexcept
+	{
+		if (!Available()) return;
+		m_host.AccessibilitySetFocus(nodeId);
+		// Both callbacks may close the surface, including the native SetFocus.
+		if (const auto window = Window()) ::SetFocus(window);
+		if (Available()) RaiseFocusChanged(m_host, nodeId);
+	}
+
+	void Notify(DWORD event) const noexcept
+	{
+		if (const auto window = Window()) ::NotifyWinEvent(event, window, OBJID_CLIENT, CHILDID_SELF);
+	}
+
+private:
+	ICustomUiAutomationHost& m_host;
+	const std::shared_ptr<CustomUiAutomationLifetime> m_lifetime;
+	const cxx::WindowMessage::Handle m_window;
+};
+
+// Every provider starts with one owned COM reference. TComImpl retains the
+// concrete object until the last interface releases it, independent of the host.
+template<class Provider>
+[[nodiscard]] typename Provider::com_pointer_type MakeProvider(ICustomUiAutomationHost& host, int nodeId) noexcept
+{
+	try {
+		return Provider::to_com_pointer(std::make_unique<Provider>(host, nodeId));
+	} catch (const std::bad_alloc&) {
+		return {};
+	}
+}
+
+class CustomUiAutomationProvider final : public cxx::TComImpl<IRawElementProviderSimple,
+	IRawElementProviderFragment, IRawElementProviderFragmentRoot, IInvokeProvider, IExpandCollapseProvider> {
 public:
 	CustomUiAutomationProvider(ICustomUiAutomationHost& host, int nodeId) noexcept
-		: m_host(host), m_lifetime(host.AccessibilityLifetime()), m_nodeId(nodeId)
+		: m_host(host), m_binding(host), m_nodeId(nodeId)
 	{
 	}
 
@@ -42,22 +97,14 @@ public:
 			*object = static_cast<IRawElementProviderFragment*>(this);
 		} else if (m_nodeId == kRootNode && iid == __uuidof(IRawElementProviderFragmentRoot)) {
 			*object = static_cast<IRawElementProviderFragmentRoot*>(this);
-		} else if (HostAvailable() && iid == __uuidof(IInvokeProvider) && Node().invoke) {
+		} else if (m_binding.Available() && iid == __uuidof(IInvokeProvider) && Node().invoke) {
 			*object = static_cast<IInvokeProvider*>(this);
-		} else if (HostAvailable() && iid == __uuidof(IExpandCollapseProvider) && Node().expanded.has_value()) {
+		} else if (m_binding.Available() && iid == __uuidof(IExpandCollapseProvider) && Node().expanded.has_value()) {
 			*object = static_cast<IExpandCollapseProvider*>(this);
 		}
 		if (*object == nullptr) return E_NOINTERFACE;
 		AddRef();
 		return S_OK;
-	}
-
-	ULONG STDMETHODCALLTYPE AddRef() override { return ++m_references; }
-	ULONG STDMETHODCALLTYPE Release() override
-	{
-		const ULONG remaining = --m_references;
-		if (remaining == 0) delete this;
-		return remaining;
 	}
 
 	HRESULT STDMETHODCALLTYPE get_ProviderOptions(ProviderOptions* options) override
@@ -71,10 +118,10 @@ public:
 	{
 		if (pattern == nullptr) return E_INVALIDARG;
 		*pattern = nullptr;
-		if (HostAvailable() && patternId == UIA_InvokePatternId && Node().invoke) {
+		if (m_binding.Available() && patternId == UIA_InvokePatternId && Node().invoke) {
 			*pattern = static_cast<IInvokeProvider*>(this);
 			AddRef();
-		} else if (HostAvailable() && patternId == UIA_ExpandCollapsePatternId && Node().expanded.has_value()) {
+		} else if (m_binding.Available() && patternId == UIA_ExpandCollapsePatternId && Node().expanded.has_value()) {
 			*pattern = static_cast<IExpandCollapseProvider*>(this);
 			AddRef();
 		}
@@ -95,7 +142,7 @@ public:
 		case UIA_IsKeyboardFocusablePropertyId: value->vt = VT_BOOL; value->boolVal = node.enabled ? VARIANT_TRUE : VARIANT_FALSE; break;
 		case UIA_IsControlElementPropertyId:
 		case UIA_IsContentElementPropertyId: value->vt = VT_BOOL; value->boolVal = VARIANT_TRUE; break;
-		case UIA_IsOffscreenPropertyId: value->vt = VT_BOOL; value->boolVal = IsOffscreen(node.bounds) ? VARIANT_TRUE : VARIANT_FALSE; break;
+		case UIA_IsOffscreenPropertyId: value->vt = VT_BOOL; value->boolVal = m_binding.IsOffscreen(node.bounds) ? VARIANT_TRUE : VARIANT_FALSE; break;
 		case UIA_BoundingRectanglePropertyId: SetBoundingRectangle(value, node.bounds); break;
 		case UIA_ProviderDescriptionPropertyId: SetBstr(value, L"Sakura Editor NEXT custom UI Automation provider"); break;
 		case UIA_ExpandCollapseExpandCollapseStatePropertyId:
@@ -110,8 +157,8 @@ public:
 	{
 		if (provider == nullptr) return E_INVALIDARG;
 		*provider = nullptr;
-		const HWND window = HostAvailable() ? m_host.AccessibilityWindow() : nullptr;
-		if (m_nodeId == kRootNode && window != nullptr && ::IsWindow(window)) {
+		const auto window = m_binding.Window();
+		if (m_nodeId == kRootNode && window != nullptr) {
 			return ::UiaHostProviderFromHwnd(window, provider);
 		}
 		return S_OK;
@@ -121,7 +168,7 @@ public:
 	{
 		if (provider == nullptr) return E_INVALIDARG;
 		*provider = nullptr;
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
 		int target = -2;
 		switch (direction) {
 		case NavigateDirection_Parent: target = m_nodeId == kRootNode ? -2 : m_host.AccessibilityParent(m_nodeId); break;
@@ -153,14 +200,14 @@ public:
 	HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** runtimeId) override
 	{
 		if (runtimeId == nullptr) return E_INVALIDARG;
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
 		*runtimeId = ::SafeArrayCreateVector(VT_I4, 0, 3);
 		if (*runtimeId == nullptr) return E_OUTOFMEMORY;
 		LONG index = 0;
 		int value = UiaAppendRuntimeId;
 		if (FAILED(::SafeArrayPutElement(*runtimeId, &index, &value))) return DestroyRuntimeId(runtimeId);
 		++index;
-		value = static_cast<int>(reinterpret_cast<INT_PTR>(m_host.AccessibilityWindow()));
+		value = static_cast<int>(reinterpret_cast<INT_PTR>(m_binding.Window()));
 		if (FAILED(::SafeArrayPutElement(*runtimeId, &index, &value))) return DestroyRuntimeId(runtimeId);
 		++index;
 		value = m_nodeId;
@@ -184,11 +231,9 @@ public:
 
 	HRESULT STDMETHODCALLTYPE SetFocus() override
 	{
-		if (HostAvailable() && (m_nodeId != kRootNode || Node().invoke || Node().expanded.has_value()) && Node().enabled) {
-			m_host.AccessibilitySetFocus(m_nodeId);
-			const HWND window = m_host.AccessibilityWindow();
-			if (window != nullptr && ::IsWindow(window)) ::SetFocus(window);
-			RaiseFocusChanged(m_host, m_nodeId);
+		const auto node = Node();
+		if (node.enabled && (m_nodeId != kRootNode || node.invoke || node.expanded.has_value())) {
+			m_binding.Focus(m_nodeId);
 		}
 		return S_OK;
 	}
@@ -197,21 +242,19 @@ public:
 	{
 		if (root == nullptr) return E_INVALIDARG;
 		*root = nullptr;
-		IRawElementProviderFragment* provider = NewProvider(kRootNode);
-		if (provider == nullptr) return E_OUTOFMEMORY;
-		const HRESULT result = provider->QueryInterface(__uuidof(IRawElementProviderFragmentRoot), reinterpret_cast<void**>(root));
-		provider->Release();
-		return result;
+		auto provider = MakeProvider<CustomUiAutomationProvider>(m_host, kRootNode);
+		if (!provider.GetInterfacePtr()) return E_OUTOFMEMORY;
+		return provider->QueryInterface(__uuidof(IRawElementProviderFragmentRoot), reinterpret_cast<void**>(root));
 	}
 
 	HRESULT STDMETHODCALLTYPE ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** provider) override
 	{
 		if (provider == nullptr) return E_INVALIDARG;
 		*provider = nullptr;
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
 		POINT point{ static_cast<LONG>(x), static_cast<LONG>(y) };
-		const HWND window = m_host.AccessibilityWindow();
-		if (window == nullptr || !::IsWindow(window)) return S_OK;
+		const auto window = m_binding.Window();
+		if (window == nullptr) return S_OK;
 		::ScreenToClient(window, &point);
 		const int node = HitTest(kRootNode, point);
 		*provider = NewProvider(node);
@@ -221,7 +264,7 @@ public:
 	HRESULT STDMETHODCALLTYPE GetFocus(IRawElementProviderFragment** provider) override
 	{
 		if (provider == nullptr) return E_INVALIDARG;
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
 		const int focused = m_host.AccessibilityFocusedNode();
 		*provider = focused == -1 && !Node().focused ? nullptr : NewProvider(focused);
 		return S_OK;
@@ -229,8 +272,9 @@ public:
 
 	HRESULT STDMETHODCALLTYPE Invoke() override
 	{
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
-		if (!Node().enabled || !Node().invoke) return UIA_E_NOTSUPPORTED;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
+		const auto node = Node();
+		if (!node.enabled || !node.invoke) return UIA_E_NOTSUPPORTED;
 		if (!m_host.AccessibilityInvoke(m_nodeId)) return UIA_E_ELEMENTNOTAVAILABLE;
 		return S_OK;
 	}
@@ -239,7 +283,7 @@ public:
 	HRESULT STDMETHODCALLTYPE get_ExpandCollapseState(ExpandCollapseState* state) override
 	{
 		if (!state) return E_INVALIDARG;
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
 		const auto expanded = Node().expanded;
 		*state = !expanded ? ExpandCollapseState_LeafNode : *expanded ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
 		return S_OK;
@@ -248,16 +292,13 @@ public:
 private:
 	HRESULT ExpandCollapse(bool expanded)
 	{
-		if (!HostAvailable()) return UIA_E_ELEMENTNOTAVAILABLE;
+		if (!m_binding.Available()) return UIA_E_ELEMENTNOTAVAILABLE;
 		const auto node = Node();
 		if (!node.expanded) return UIA_E_NOTSUPPORTED;
 		if (!node.enabled) return UIA_E_ELEMENTNOTENABLED;
 		return m_host.AccessibilityExpandCollapse(m_nodeId, expanded) ? S_OK : UIA_E_ELEMENTNOTAVAILABLE;
 	}
-	[[nodiscard]] bool HostAvailable() const noexcept
-	{
-		return m_lifetime != nullptr && m_lifetime->IsAlive();
-	}
+
 
 	static HRESULT DestroyRuntimeId(SAFEARRAY** runtimeId) noexcept
 	{
@@ -268,42 +309,26 @@ private:
 
 	[[nodiscard]] CustomUiAutomationNode Node() const
 	{
-		if (!HostAvailable()) return { m_nodeId, L"", L"", UIA_CustomControlTypeId, {}, false, false, false };
+		if (!m_binding.Available()) return { m_nodeId, L"", L"", UIA_CustomControlTypeId, {}, false, false, false };
 		if (m_nodeId == kRootNode) {
 			return m_host.AccessibilityRootNode();
 		}
 		return m_host.AccessibilityNode(m_nodeId);
 	}
 
-	[[nodiscard]] RECT ClientBounds() const noexcept
-	{
-		RECT bounds{};
-		if (!HostAvailable()) return bounds;
-		const HWND window = m_host.AccessibilityWindow();
-		if (window != nullptr && ::IsWindow(window)) ::GetClientRect(window, &bounds);
-		return bounds;
-	}
-
-	[[nodiscard]] bool IsOffscreen(const RECT& rect) const noexcept
-	{
-		const HWND window = HostAvailable() ? m_host.AccessibilityWindow() : nullptr;
-		return window == nullptr || !::IsWindow(window)
-			|| IsCustomUiAutomationOffscreen(rect, ::IsWindowVisible(window) != FALSE, ::IsIconic(window) != FALSE);
-	}
-
 	[[nodiscard]] UiaRect ToUiaRect(RECT rect) const noexcept
 	{
-		if (!HostAvailable()) return {};
-		const HWND window = m_host.AccessibilityWindow();
+		if (!m_binding.Available()) return {};
+		const auto window = m_binding.Window();
 		POINT points[2]{ { rect.left, rect.top }, { rect.right, rect.bottom } };
-		if (window != nullptr && ::IsWindow(window)) ::MapWindowPoints(window, nullptr, points, 2);
+		if (window != nullptr) ::MapWindowPoints(window, nullptr, points, 2);
 		return { static_cast<double>(points[0].x), static_cast<double>(points[0].y),
 			static_cast<double>(std::max(0L, rect.right - rect.left)), static_cast<double>(std::max(0L, rect.bottom - rect.top)) };
 	}
 
 	void SetBoundingRectangle(VARIANT* value, RECT rect) const
 	{
-		if (!HostAvailable()) return;
+		if (!m_binding.Available()) return;
 		const UiaRect bounds = ToUiaRect(rect);
 		SAFEARRAY* array = ::SafeArrayCreateVector(VT_R8, 0, 4);
 		if (array == nullptr) return;
@@ -326,7 +351,7 @@ private:
 
 	[[nodiscard]] int HitTest(int parent, POINT point) const
 	{
-		if (!HostAvailable()) return parent;
+		if (!m_binding.Available()) return parent;
 		const int count = m_host.AccessibilityChildCount(parent);
 		for (int index = 0; index < count; ++index) {
 			const int child = m_host.AccessibilityChildAt(parent, index);
@@ -339,12 +364,15 @@ private:
 
 	[[nodiscard]] IRawElementProviderFragment* NewProvider(int nodeId) const noexcept
 	{
-		return new (std::nothrow) CustomUiAutomationProvider(m_host, nodeId);
+		auto provider = MakeProvider<CustomUiAutomationProvider>(m_host, nodeId);
+		if (!provider.GetInterfacePtr()) return nullptr;
+		IRawElementProviderFragment* fragment = nullptr;
+		if (FAILED(provider->QueryInterface(__uuidof(IRawElementProviderFragment), reinterpret_cast<void**>(&fragment)))) return nullptr;
+		return fragment;
 	}
 
-	std::atomic<ULONG> m_references{ 1 };
 	ICustomUiAutomationHost& m_host;
-	std::shared_ptr<CustomUiAutomationLifetime> m_lifetime;
+	const AutomationBinding m_binding;
 	int m_nodeId;
 };
 
@@ -352,10 +380,10 @@ private:
 //! child identifiers are local to each facade; complex children are returned
 //! as their own IAccessible so nested structures such as the menu bar retain
 //! their hierarchy.
-class CustomMsaaProvider final : public IAccessible {
+class CustomMsaaProvider final : public cxx::TComImpl<IAccessible> {
 public:
 	CustomMsaaProvider(ICustomUiAutomationHost& host, int nodeId) noexcept
-		: m_host(host), m_lifetime(host.AccessibilityLifetime()), m_nodeId(nodeId)
+		: m_host(host), m_binding(host), m_nodeId(nodeId)
 	{
 	}
 
@@ -369,14 +397,6 @@ public:
 		if (*object == nullptr) return E_NOINTERFACE;
 		AddRef();
 		return S_OK;
-	}
-
-	ULONG STDMETHODCALLTYPE AddRef() override { return ++m_references; }
-	ULONG STDMETHODCALLTYPE Release() override
-	{
-		const ULONG remaining = --m_references;
-		if (remaining == 0) delete this;
-		return remaining;
 	}
 
 	HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* count) override
@@ -393,7 +413,7 @@ public:
 	{
 		if (parent == nullptr) return E_INVALIDARG;
 		*parent = nullptr;
-		if (!HostAvailable()) return CO_E_OBJNOTCONNECTED;
+		if (!m_binding.Available()) return CO_E_OBJNOTCONNECTED;
 		const int parentId = m_host.AccessibilityParent(m_nodeId);
 		if (parentId == -2) return S_FALSE;
 		return NewProvider(parentId, parent);
@@ -403,7 +423,7 @@ public:
 	{
 		if (count == nullptr) return E_INVALIDARG;
 		*count = 0;
-		if (!HostAvailable()) return CO_E_OBJNOTCONNECTED;
+		if (!m_binding.Available()) return CO_E_OBJNOTCONNECTED;
 		*count = m_host.AccessibilityChildCount(m_nodeId);
 		return S_OK;
 	}
@@ -456,7 +476,7 @@ public:
 		if (node->enabled && (node->id != kRootNode || node->invoke || node->expanded.has_value())) value |= STATE_SYSTEM_FOCUSABLE;
 		if (node->focused) value |= STATE_SYSTEM_FOCUSED;
 		if (node->expanded) value |= *node->expanded ? STATE_SYSTEM_EXPANDED : STATE_SYSTEM_COLLAPSED;
-		if (IsOffscreen(node->bounds)) value |= STATE_SYSTEM_INVISIBLE;
+		if (m_binding.IsOffscreen(node->bounds)) value |= STATE_SYSTEM_INVISIBLE;
 		state->vt = VT_I4;
 		state->lVal = value;
 		return S_OK;
@@ -486,7 +506,7 @@ public:
 	{
 		if (focus == nullptr) return E_INVALIDARG;
 		::VariantInit(focus);
-		if (!HostAvailable()) return CO_E_OBJNOTCONNECTED;
+		if (!m_binding.Available()) return CO_E_OBJNOTCONNECTED;
 		const int focused = m_host.AccessibilityFocusedNode();
 		if (focused == -1 || !ContainsNode(m_nodeId, focused)) return S_FALSE;
 		if (focused == m_nodeId) {
@@ -524,10 +544,7 @@ public:
 		const auto node = NodeFor(child);
 		if (!node) return E_INVALIDARG;
 		if ((flags & SELFLAG_TAKEFOCUS) == 0 || !node->enabled) return S_FALSE;
-		m_host.AccessibilitySetFocus(node->id);
-		const HWND window = m_host.AccessibilityWindow();
-		if (window != nullptr && ::IsWindow(window)) ::SetFocus(window);
-		RaiseFocusChanged(m_host, node->id);
+		m_binding.Focus(node->id);
 		return S_OK;
 	}
 
@@ -537,9 +554,9 @@ public:
 		const auto node = NodeFor(child);
 		if (!node) return E_INVALIDARG;
 		RECT bounds = node->bounds;
-		const HWND window = m_host.AccessibilityWindow();
+		const auto window = m_binding.Window();
 		POINT points[2]{ { bounds.left, bounds.top }, { bounds.right, bounds.bottom } };
-		if (window != nullptr && ::IsWindow(window)) ::MapWindowPoints(window, nullptr, points, 2);
+		if (window != nullptr) ::MapWindowPoints(window, nullptr, points, 2);
 		*left = points[0].x;
 		*top = points[0].y;
 		*width = std::max(0L, points[1].x - points[0].x);
@@ -589,10 +606,10 @@ public:
 	{
 		if (result == nullptr) return E_INVALIDARG;
 		::VariantInit(result);
-		if (!HostAvailable()) return CO_E_OBJNOTCONNECTED;
+		if (!m_binding.Available()) return CO_E_OBJNOTCONNECTED;
 		POINT point{ x, y };
-		const HWND window = m_host.AccessibilityWindow();
-		if (window == nullptr || !::IsWindow(window)) return S_FALSE;
+		const auto window = m_binding.Window();
+		if (window == nullptr) return S_FALSE;
 		::ScreenToClient(window, &point);
 		const int nodeId = HitTest(m_nodeId, point);
 		if (nodeId == m_nodeId) {
@@ -631,10 +648,7 @@ private:
 		return *value == nullptr && !text.empty() ? E_OUTOFMEMORY : S_OK;
 	}
 
-	[[nodiscard]] bool HostAvailable() const noexcept
-	{
-		return m_lifetime != nullptr && m_lifetime->IsAlive();
-	}
+
 	[[nodiscard]] CustomUiAutomationNode RootNode() const
 	{
 		return m_host.AccessibilityRootNode();
@@ -647,7 +661,7 @@ private:
 	}
 	[[nodiscard]] bool ResolveChild(const VARIANT& child, int& nodeId) const noexcept
 	{
-		if (!HostAvailable() || child.vt != VT_I4) return false;
+		if (!m_binding.Available() || child.vt != VT_I4) return false;
 		if (child.lVal == CHILDID_SELF) {
 			nodeId = m_nodeId;
 			return true;
@@ -664,12 +678,6 @@ private:
 		if (controlType == UIA_ToolBarControlTypeId) return ROLE_SYSTEM_TOOLBAR;
 		if (controlType == UIA_WindowControlTypeId) return ROLE_SYSTEM_WINDOW;
 		return ROLE_SYSTEM_CLIENT;
-	}
-	[[nodiscard]] bool IsOffscreen(const RECT& bounds) const noexcept
-	{
-		const HWND window = m_host.AccessibilityWindow();
-		return window == nullptr || !::IsWindow(window)
-			|| IsCustomUiAutomationOffscreen(bounds, ::IsWindowVisible(window) != FALSE, ::IsIconic(window) != FALSE);
 	}
 	[[nodiscard]] bool ContainsNode(int ancestor, int nodeId) const noexcept
 	{
@@ -695,30 +703,31 @@ private:
 	{
 		if (result == nullptr) return E_INVALIDARG;
 		*result = nullptr;
-		if (!HostAvailable()) return CO_E_OBJNOTCONNECTED;
-		auto* provider = new (std::nothrow) CustomMsaaProvider(m_host, nodeId);
-		if (provider == nullptr) return E_OUTOFMEMORY;
-		*result = static_cast<IDispatch*>(provider);
-		return S_OK;
+		if (!m_binding.Available()) return CO_E_OBJNOTCONNECTED;
+		*result = MakeProvider<CustomMsaaProvider>(m_host, nodeId).Detach();
+		return *result ? S_OK : E_OUTOFMEMORY;
 	}
 
-	std::atomic<ULONG> m_references{ 1 };
 	ICustomUiAutomationHost& m_host;
-	std::shared_ptr<CustomUiAutomationLifetime> m_lifetime;
+	const AutomationBinding m_binding;
 	int m_nodeId;
 };
 
-[[nodiscard]] IRawElementProviderSimple* NewSimpleProvider(ICustomUiAutomationHost& host, int nodeId) noexcept
-{
-	return new (std::nothrow) CustomUiAutomationProvider(host, nodeId);
-}
-
 void RaiseEvent(ICustomUiAutomationHost& host, int nodeId, EVENTID eventId) noexcept
 {
-	IRawElementProviderSimple* provider = NewSimpleProvider(host, nodeId);
-	if (provider == nullptr) return;
-	(void)::UiaRaiseAutomationEvent(provider, eventId);
-	provider->Release();
+	auto provider = MakeProvider<CustomUiAutomationProvider>(host, nodeId);
+	if (provider.GetInterfacePtr()) (void)::UiaRaiseAutomationEvent(provider.GetInterfacePtr(), eventId);
+}
+
+// Finish releasing our UIA reference before notifying the MSAA client, which
+// can synchronously request a new provider for the same window.
+bool RaisePropertyChanged(ICustomUiAutomationHost& host, int nodeId, PROPERTYID property,
+	VARIANT previous, VARIANT current) noexcept
+{
+	auto provider = MakeProvider<CustomUiAutomationProvider>(host, nodeId);
+	if (!provider.GetInterfacePtr()) return false;
+	(void)::UiaRaiseAutomationPropertyChangedEvent(provider.GetInterfacePtr(), property, previous, current);
+	return true;
 }
 
 } // namespace
@@ -728,85 +737,78 @@ bool IsCustomUiAutomationOffscreen(const RECT& bounds, bool ownerVisible, bool o
 	return ::IsRectEmpty(&bounds) || !ownerVisible || ownerIconic;
 }
 
-LRESULT HandleGetObject(ICustomUiAutomationHost& host, WPARAM wParam, LPARAM lParam) noexcept
+LRESULT HandleGetObject(ICustomUiAutomationHost& host, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept
 {
-	if (host.AccessibilityWindow() == nullptr) return 0;
-	if (lParam == static_cast<LPARAM>(UiaRootObjectId)) {
-		IRawElementProviderSimple* provider = NewSimpleProvider(host, kRootNode);
-		if (provider == nullptr) return 0;
+	const auto window = AutomationBinding(host).Window();
+	if (!window) return 0;
+	if (lParam == cxx::WindowMessage::ToLong(UiaRootObjectId)) {
+		auto provider = MakeProvider<CustomUiAutomationProvider>(host, kRootNode);
+		if (!provider.GetInterfacePtr()) return 0;
 		// UiaReturnRawElementProvider transfers the initial provider reference to UI Automation.
-		return ::UiaReturnRawElementProvider(host.AccessibilityWindow(), wParam, lParam, provider);
+		return ::UiaReturnRawElementProvider(window, wParam, lParam, provider.Detach());
 	}
-	if (lParam == static_cast<LPARAM>(OBJID_CLIENT)) {
-		auto* provider = new (std::nothrow) CustomMsaaProvider(host, kRootNode);
-		if (provider == nullptr) return 0;
-		const LRESULT result = ::LresultFromObject(
-			__uuidof(IAccessible), wParam, static_cast<IUnknown*>(static_cast<IAccessible*>(provider)));
-		// LresultFromObject retains the references it marshals; this initial
-		// reference belongs to the server and must be released immediately.
-		provider->Release();
-		return result;
+	if (lParam == cxx::WindowMessage::ToLong(OBJID_CLIENT)) {
+		auto provider = MakeProvider<CustomMsaaProvider>(host, kRootNode);
+		if (!provider.GetInterfacePtr()) return 0;
+		// The server releases its initial reference after LresultFromObject
+		// has retained the references it marshals.
+		return ::LresultFromObject(__uuidof(IAccessible), wParam, provider.GetInterfacePtr());
 	}
 	return 0;
 }
 
 void RaiseFocusChanged(ICustomUiAutomationHost& host, int nodeId) noexcept
 {
+	const AutomationBinding binding(host);
+	if (!binding.Available()) return;
 	RaiseEvent(host, nodeId, UIA_AutomationFocusChangedEventId);
-	const HWND window = host.AccessibilityWindow();
-	if (window != nullptr && ::IsWindow(window)) ::NotifyWinEvent(EVENT_OBJECT_FOCUS, window, OBJID_CLIENT, CHILDID_SELF);
+	binding.Notify(EVENT_OBJECT_FOCUS);
 }
 
 void RaiseFocusCleared(ICustomUiAutomationHost& host, int nodeId) noexcept
 {
-	IRawElementProviderSimple* provider = NewSimpleProvider(host, nodeId);
-	if (provider != nullptr) {
-		VARIANT oldState{};
-		VARIANT newState{};
-		oldState.vt = newState.vt = VT_BOOL;
-		oldState.boolVal = VARIANT_TRUE;
-		newState.boolVal = VARIANT_FALSE;
-		(void)::UiaRaiseAutomationPropertyChangedEvent(provider, UIA_HasKeyboardFocusPropertyId, oldState, newState);
-		provider->Release();
-	}
-	const HWND window = host.AccessibilityWindow();
-	if (window != nullptr && ::IsWindow(window)) ::NotifyWinEvent(EVENT_OBJECT_STATECHANGE, window, OBJID_CLIENT, CHILDID_SELF);
+	const AutomationBinding binding(host);
+	if (!binding.Available()) return;
+	VARIANT oldState{};
+	VARIANT newState{};
+	oldState.vt = newState.vt = VT_BOOL;
+	oldState.boolVal = VARIANT_TRUE;
+	newState.boolVal = VARIANT_FALSE;
+	(void)RaisePropertyChanged(host, nodeId, UIA_HasKeyboardFocusPropertyId, oldState, newState);
+	binding.Notify(EVENT_OBJECT_STATECHANGE);
 }
 
 void RaiseInvoked(ICustomUiAutomationHost& host, int nodeId) noexcept
 {
+	const AutomationBinding binding(host);
+	if (!binding.Available()) return;
 	RaiseEvent(host, nodeId, UIA_Invoke_InvokedEventId);
-	const HWND window = host.AccessibilityWindow();
-	if (window != nullptr && ::IsWindow(window)) ::NotifyWinEvent(EVENT_OBJECT_INVOKED, window, OBJID_CLIENT, CHILDID_SELF);
+	binding.Notify(EVENT_OBJECT_INVOKED);
 }
 
 void RaiseEnabledChanged(ICustomUiAutomationHost& host, int nodeId, bool oldValue, bool newValue) noexcept
 {
-	IRawElementProviderSimple* provider = NewSimpleProvider(host, nodeId);
-	if (provider == nullptr) return;
+	const AutomationBinding binding(host);
+	if (!binding.Available()) return;
 	VARIANT oldState{};
 	VARIANT newState{};
 	oldState.vt = newState.vt = VT_BOOL;
 	oldState.boolVal = oldValue ? VARIANT_TRUE : VARIANT_FALSE;
 	newState.boolVal = newValue ? VARIANT_TRUE : VARIANT_FALSE;
-	(void)::UiaRaiseAutomationPropertyChangedEvent(provider, UIA_IsEnabledPropertyId, oldState, newState);
-	provider->Release();
-	const HWND window = host.AccessibilityWindow();
-	if (window != nullptr && ::IsWindow(window)) ::NotifyWinEvent(EVENT_OBJECT_STATECHANGE, window, OBJID_CLIENT, CHILDID_SELF);
+	if (!RaisePropertyChanged(host, nodeId, UIA_IsEnabledPropertyId, oldState, newState)) return;
+	binding.Notify(EVENT_OBJECT_STATECHANGE);
 }
 
 void RaiseExpandedChanged(ICustomUiAutomationHost& host, int nodeId, bool oldValue, bool newValue) noexcept
 {
-	IRawElementProviderSimple* provider = NewSimpleProvider(host, nodeId);
-	if (!provider) return;
+	const AutomationBinding binding(host);
+	if (!binding.Available()) return;
 	VARIANT previous{}, current{};
 	previous.vt = current.vt = VT_I4;
 	previous.lVal = oldValue ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
 	current.lVal = newValue ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
-	(void)::UiaRaiseAutomationPropertyChangedEvent(provider, UIA_ExpandCollapseExpandCollapseStatePropertyId, previous, current);
-	provider->Release();
-	if (const auto window = host.AccessibilityWindow(); window && ::IsWindow(window))
-		::NotifyWinEvent(EVENT_OBJECT_STATECHANGE, window, OBJID_CLIENT, CHILDID_SELF);
+	if (!RaisePropertyChanged(host, nodeId, UIA_ExpandCollapseExpandCollapseStatePropertyId, previous, current)) return;
+	binding.Notify(EVENT_OBJECT_STATECHANGE);
 }
 
 std::wstring StripMenuMnemonics(const std::wstring& value)

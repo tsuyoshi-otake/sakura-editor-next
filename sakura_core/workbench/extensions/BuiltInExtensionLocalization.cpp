@@ -18,8 +18,10 @@ namespace {
 
 struct BuiltInLocalizationIds final {
 	const std::wstring_view extensionId;
-	const UINT displayName;
-	const UINT description;
+	const BuiltInLocalizationResources resources;
+
+	constexpr BuiltInLocalizationIds(std::wstring_view id, UINT name, UINT description) noexcept
+		: extensionId(id), resources{ name, description } {}
 };
 
 // One row per entry of senp::EmbeddedBuiltInExtensionIds(), sorted by ID.
@@ -58,7 +60,7 @@ std::optional<BuiltInLocalizationResources> FindBuiltInLocalization(std::wstring
 	const auto found = std::ranges::find(kBuiltInLocalizations, extensionId,
 		&BuiltInLocalizationIds::extensionId);
 	if (found == kBuiltInLocalizations.end()) return std::nullopt;
-	return BuiltInLocalizationResources{ found->displayName, found->description };
+	return found->resources;
 }
 
 } // namespace workbench::extensions

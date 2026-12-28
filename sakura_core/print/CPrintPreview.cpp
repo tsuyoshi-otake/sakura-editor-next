@@ -19,6 +19,7 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
 #include "CPrintPreview.h"
 #include "uiparts/HandCursor.h"
 #include "doc/layout/CLayout.h"
@@ -55,11 +56,9 @@ CPrint CPrintPreview::m_cPrint;		//!< 現在のプリンター情報 2003.05.02 
 	コントロールも作成する。
 */
 CPrintPreview::CPrintPreview(CEditWnd* pParentWnd ) :
-	m_pParentWnd( pParentWnd )
+	m_pParentWnd( pParentWnd ),
+	m_pLayoutMgr_Print(std::make_unique<CLayoutMgr>()) // 印刷用のレイアウト情報の作成
 {
-	/* 印刷用のレイアウト情報の作成 */
-	m_pLayoutMgr_Print = new CLayoutMgr;
-
 	/* 印刷プレビュー コントロール 作成 */
 	CreatePrintPreviewControls();
 
@@ -69,13 +68,18 @@ CPrintPreview::CPrintPreview(CEditWnd* pParentWnd ) :
 	::ReleaseDC( pParentWnd->GetHwnd(), hdc );
 }
 
+int CPrintPreview::LineNumberColumns() const
+{
+	return m_pParentWnd->GetActiveView().GetTextArea().DetectWidthOfLineNumberArea_calculate(m_pLayoutMgr_Print.get());
+}
+
 CPrintPreview::~CPrintPreview()
 {
 	/* 印刷プレビュー コントロール 破棄 */
 	DestroyPrintPreviewControls();
 	
 	/* 印刷用のレイアウト情報の削除 */
-	delete m_pLayoutMgr_Print;
+	m_pLayoutMgr_Print.reset();
 	
 	/* フォント幅キャッシュを編集モードに戻す */
 	SelectCharWidthCache( CWM_FONT_EDIT, CWM_CACHE_NEUTRAL );
@@ -98,12 +102,7 @@ CPrintPreview::~CPrintPreview()
 	@date 2007.02.11 Moca プレビューを滑らかにする機能．
 		拡大描画してから縮小することでアンチエイリアス効果を出す．
 */
-LRESULT CPrintPreview::OnPaint(
-	HWND			hwnd,	// handle of window
-	[[maybe_unused]] UINT			uMsg,	// message identifier
-	[[maybe_unused]] WPARAM			wParam,	// first message parameter
-	[[maybe_unused]] LPARAM			lParam 	// second message parameter
-)
+LRESULT CPrintPreview::OnPaint(cxx::WindowMessage::Handle hwnd)
 {
 	PAINTSTRUCT		ps;
 	HDC				hdcOld = ::BeginPaint( hwnd, &ps );
@@ -135,17 +134,17 @@ LRESULT CPrintPreview::OnPaint(
 	ApiWrap::DlgItem_SetText(
 		m_hwndPrintPreviewBar,
 		IDC_STATIC_PRNDEV,
-		m_pPrintSetting->m_mdmDevMode.m_szPrinterDeviceName
+		m_pPrintSetting->m_mdmDevMode.DeviceName()
 	);
 
 	// 要素情報の表示 -> IDD_PRINTPREVIEWBAR右下のSTATICへ
 	WCHAR	szPaperName[256];
-	CPrint::GetPaperName( m_pPrintSetting->m_mdmDevMode.dmPaperSize , szPaperName );
+	CPrint::GetPaperName( m_pPrintSetting->m_mdmDevMode.PaperSize() , szPaperName );
 	auto_sprintf(
 		szText,
 		L"%s  %s",
 		szPaperName,
-		(m_pPrintSetting->m_mdmDevMode.dmOrientation & DMORIENT_LANDSCAPE) ? LS(STR_ERR_DLGPRNPRVW1) : LS(STR_ERR_DLGPRNPRVW2)
+		(m_pPrintSetting->m_mdmDevMode.Orientation() & DMORIENT_LANDSCAPE) ? LS(STR_ERR_DLGPRNPRVW1) : LS(STR_ERR_DLGPRNPRVW2)
 	);
 	ApiWrap::DlgItem_SetText( m_hwndPrintPreviewBar, IDC_STATIC_PAPER, szText );
 
@@ -210,20 +209,20 @@ LRESULT CPrintPreview::OnPaint(
 	CGraphics gr(hdc);
 	gr.SetPen( RGB(128,128,128) ); // 2006.08.14 Moca 127を128に変更
 	::Rectangle( hdc,
-		m_nPreview_ViewMarginLeft + m_pPrintSetting->m_nPrintMarginLX,
-		nDirectY * ( m_nPreview_ViewMarginTop + m_pPrintSetting->m_nPrintMarginTY ),
-		m_nPreview_ViewMarginLeft + m_nPreview_PaperAllWidth - m_pPrintSetting->m_nPrintMarginRX + 1,
-		nDirectY * ( m_nPreview_ViewMarginTop + m_nPreview_PaperAllHeight - m_pPrintSetting->m_nPrintMarginBY )
+		m_nPreview_ViewMarginLeft + m_pPrintSetting->LeftMargin(),
+		nDirectY * ( m_nPreview_ViewMarginTop + m_pPrintSetting->TopMargin() ),
+		m_nPreview_ViewMarginLeft + m_nPreview_PaperAllWidth - m_pPrintSetting->RightMargin() + 1,
+		nDirectY * ( m_nPreview_ViewMarginTop + m_nPreview_PaperAllHeight - m_pPrintSetting->BottomMargin() )
 	);
 	gr.ClearPen();
 
 	::SetTextColor( hdc, RGB( 0, 0, 0 ) );
 
-	RECT cRect;	/* 紙の大きさをあらわすRECT */
-	cRect.left   = m_nPreview_ViewMarginLeft +                             m_pPrintSetting->m_nPrintMarginLX + 5;
-	cRect.right  = m_nPreview_ViewMarginLeft + m_nPreview_PaperAllWidth - (m_pPrintSetting->m_nPrintMarginRX + 5);
-	cRect.top    = nDirectY * ( m_nPreview_ViewMarginTop +                              m_pPrintSetting->m_nPrintMarginTY + 5);
-	cRect.bottom = nDirectY * ( m_nPreview_ViewMarginTop + m_nPreview_PaperAllHeight - (m_pPrintSetting->m_nPrintMarginBY + 5));
+	CMyRect cRect;	/* 紙の大きさをあらわすRECT */
+	cRect.left   = m_nPreview_ViewMarginLeft +                             m_pPrintSetting->LeftMargin() + 5;
+	cRect.right  = m_nPreview_ViewMarginLeft + m_nPreview_PaperAllWidth - (m_pPrintSetting->RightMargin() + 5);
+	cRect.top    = nDirectY * ( m_nPreview_ViewMarginTop +                              m_pPrintSetting->TopMargin() + 5);
+	cRect.bottom = nDirectY * ( m_nPreview_ViewMarginTop + m_nPreview_PaperAllHeight - (m_pPrintSetting->BottomMargin() + 5));
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         テキスト                            //
@@ -241,8 +240,8 @@ LRESULT CPrintPreview::OnPaint(
 	// 印刷/印刷プレビュー ページテキストの描画
 	DrawPageText(
 		hdc,
-		m_nPreview_ViewMarginLeft + m_pPrintSetting->m_nPrintMarginLX,
-		m_nPreview_ViewMarginTop  + m_pPrintSetting->m_nPrintMarginTY + nHeaderHeight*2,
+		m_nPreview_ViewMarginLeft + m_pPrintSetting->LeftMargin(),
+		m_nPreview_ViewMarginTop  + m_pPrintSetting->TopMargin() + nHeaderHeight*2,
 		m_nCurPageNum,
 		nullptr,
 		pStrategyStart
@@ -272,9 +271,8 @@ LRESULT CPrintPreview::OnPaint(
 	//                       実画面へ転送                          //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	// メモリＤＣを利用した再描画の場合はメモリＤＣに描画した内容を画面へコピーする
-	RECT rc;
-	rc = ps.rcPaint;
-	::DPtoLP( hdc, (POINT*)&rc, 2 );
+	// The destination is in device pixels. Only the source uses the
+	// supersampling ratio, so the invalidated region needs no DPtoLP.
 	if( 1 == (m_nbmpCompatScale / COMPAT_BMP_BASE) ){
 		::BitBlt(
 			hdcOld,
@@ -309,11 +307,8 @@ LRESULT CPrintPreview::OnPaint(
 	return 0L;
 }
 
-LRESULT CPrintPreview::OnSize( WPARAM wParam, LPARAM lParam )
+LRESULT CPrintPreview::OnSize(UINT mode, int cx, int cy)
 {
-	int	cx = LOWORD( lParam );
-	int	cy = HIWORD( lParam );
-
 	/* 印刷プレビュー 操作バー */
 	int nToolBarHeight = 0;
 	if( nullptr != m_hwndPrintPreviewBar ){
@@ -394,14 +389,14 @@ LRESULT CPrintPreview::OnSize( WPARAM wParam, LPARAM lParam )
 	
 	m_pParentWnd->SetDragPosOrg(CMyPoint(0,0));
 	m_pParentWnd->SetDragMode(true);
-	OnMouseMove( 0, MAKELONG( 0, 0 ) );
+	OnMouseMove({0, 0});
 	m_pParentWnd->SetDragMode(false);
 	//	SizeBox問題テスト
 	if( nullptr != m_hwndSizeBox ){
-		if( wParam == SIZE_MAXIMIZED ){
+		if( mode == SIZE_MAXIMIZED ){
 			::ShowWindow( m_hwndSizeBox, SW_HIDE );
 		}else
-		if( wParam == SIZE_RESTORED ){
+		if( mode == SIZE_RESTORED ){
 			if( ::IsZoomed( m_pParentWnd->GetHwnd() ) ){
 				::ShowWindow( m_hwndSizeBox, SW_HIDE );
 			}else{
@@ -418,159 +413,56 @@ LRESULT CPrintPreview::OnSize( WPARAM wParam, LPARAM lParam )
 /*!
 	@date 2006.08.14 Moca SB_TOP, SB_BOTTOMへの対応
 */
-LRESULT CPrintPreview::OnVScroll( WPARAM wParam, LPARAM lParam )
+LRESULT CPrintPreview::OnScroll(WORD code, cxx::WindowMessage::Handle scrollBar)
 {
-	int			nPreviewVScrollPos;
-	SCROLLINFO	si;
-	int			nNowPos;
-	int			nMove;
-	int			nNewPos;
-	int			nScrollCode;
-	int			nPos;
-	HWND		hwndScrollBar;
-	nScrollCode = (int) LOWORD(wParam);
-	//nPos = (int) HIWORD(wParam);
-	hwndScrollBar = (HWND) lParam;
-	si.cbSize = sizeof( si );
-	si.fMask = SIF_PAGE | SIF_POS | SIF_RANGE | SIF_TRACKPOS;
-	::GetScrollInfo( hwndScrollBar, SB_CTL, &si );
-	nPos = si.nTrackPos; // 2013.05.30 32bit対応
-	nNowPos = -1 * m_nPreviewVScrollPos;
-	nNewPos = 0;
-	nMove = 0;
-	switch( nScrollCode ){
-	case SB_LINEUP:
-		nMove = -1 * LINE_RANGE_Y;
-		break;
-	case SB_LINEDOWN:
-		nMove = LINE_RANGE_Y;
-		break;
-	case SB_PAGEUP:
-		nMove = -1 * PAGE_RANGE_Y;
-		break;
-	case SB_PAGEDOWN:
-		nMove = PAGE_RANGE_Y;
-		break;
+	// A delayed wheel notification may refer to a scrollbar of a previous preview.
+	if (!scrollBar || (scrollBar != m_hwndVScrollBar && scrollBar != m_hwndHScrollBar)) return 0;
+	SCROLLINFO info{};
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_PAGE | SIF_POS | SIF_RANGE | SIF_TRACKPOS;
+	if (!::GetScrollInfo(scrollBar, SB_CTL, &info)) return 0;
+
+	// Keep the preview's position as the reference even if a driver updates
+	// the control first. The vertical bitmap offset has the opposite sign.
+	const bool vertical = scrollBar == m_hwndVScrollBar;
+	const int current = vertical ? -m_nPreviewVScrollPos : m_nPreviewHScrollPos;
+	const int last = std::max(0, info.nMax - static_cast<int>(info.nPage) + 1);
+	int next = current;
+	switch (code) {
+	case SB_LINEUP:   next -= LINE_RANGE_Y; break;
+	case SB_LINEDOWN: next += LINE_RANGE_Y; break;
+	case SB_PAGEUP:   next -= PAGE_RANGE_Y; break;
+	case SB_PAGEDOWN: next += PAGE_RANGE_Y; break;
 	case SB_THUMBPOSITION:
-	case SB_THUMBTRACK:
-		nMove = nPos - nNowPos;
-		break;
-	// 2006.08.14 Moca SB_TOP, SB_BOTTOMへの対応
-	case SB_TOP:
-		nMove = -1 * nNowPos;
-		break;
-	case SB_BOTTOM:
-		nMove = si.nMax - nNowPos;
-		break;
-	default:
-		return 0;
+	case SB_THUMBTRACK: next = info.nTrackPos; break;
+	case SB_TOP: next = 0; break;
+	case SB_BOTTOM: next = info.nMax; break;
+	default: return 0;
 	}
-	nNewPos = nNowPos + nMove;
-	if( nNewPos < 0 ){
-		nNewPos = 0;
-	}else
-	if( nNewPos > (int)(si.nMax - si.nPage + 1) ){
-		nNewPos = (int)(si.nMax - si.nPage + 1);
-	}
-	nMove = nNowPos - nNewPos;
-	nPreviewVScrollPos = -1 * nNewPos;
-	if( nPreviewVScrollPos != m_nPreviewVScrollPos ){
-		si.fMask = SIF_POS;
-		si.nPos = nNewPos;
-		::SetScrollInfo( hwndScrollBar, SB_CTL, &si, TRUE);
-		m_nPreviewVScrollPos = nPreviewVScrollPos;
-		/* 描画 */
-		::ScrollWindowEx( m_pParentWnd->GetHwnd(), 0, nMove, nullptr, nullptr, nullptr , nullptr, SW_ERASE | SW_INVALIDATE );
-	}
+	next = std::clamp(next, 0, last);
+	if (next == current) return 0;
+	info.fMask = SIF_POS;
+	info.nPos = next;
+	::SetScrollInfo(scrollBar, SB_CTL, &info, TRUE);
+	if (vertical) m_nPreviewVScrollPos = -next;
+	else m_nPreviewHScrollPos = next;
+	const int move = current - next;
+	::ScrollWindowEx(m_pParentWnd->GetHwnd(), vertical ? 0 : move, vertical ? move : 0,
+		nullptr, nullptr, nullptr, nullptr, SW_ERASE | SW_INVALIDATE);
 	return 0;
 }
 
-/*!
-	@date 2006.08.14 Moca SB_LEFT, SB_RIGHTへの対応
-*/
-LRESULT CPrintPreview::OnHScroll( WPARAM wParam, LPARAM lParam )
-{
-	int			nPreviewHScrollPos;
-	SCROLLINFO	si;
-	int			nNowPos;
-	int			nMove;
-	int			nNewPos;
-	int			nScrollCode;
-	int			nPos;
-	HWND		hwndScrollBar;
-	nScrollCode = (int) LOWORD(wParam);
-	//nPos = (int) HIWORD(wParam);
-	hwndScrollBar = (HWND) lParam;
-	si.cbSize = sizeof( si );
-	si.fMask = SIF_PAGE | SIF_POS | SIF_RANGE | SIF_TRACKPOS;
-	::GetScrollInfo( hwndScrollBar, SB_CTL, &si );
-	nPos = si.nTrackPos; // 2013.05.30 32bit対応
-	//nNowPos = GetScrollPosだとロジクールのSetPointで不具合があり、nPos == nNowPosになってしまう
-	nNowPos = m_nPreviewHScrollPos;
-	nMove = 0;
-	switch( nScrollCode ){
-	case SB_LINEUP:
-		nMove = -1 * LINE_RANGE_Y;
-		break;
-	case SB_LINEDOWN:
-		nMove = LINE_RANGE_Y;
-		break;
-	case SB_PAGEUP:
-		nMove = -1 * PAGE_RANGE_Y;
-		break;
-	case SB_PAGEDOWN:
-		nMove = PAGE_RANGE_Y;
-		break;
-	case SB_THUMBPOSITION:
-	case SB_THUMBTRACK:
-		nMove = nPos - nNowPos;
-		break;
-	// 2006.08.14 Moca SB_LEFT, SB_RIGHTへの対応
-	case SB_LEFT:
-		nMove = -1 * nNowPos;
-		break;
-	case SB_RIGHT:
-		nMove = si.nMax - nNowPos;
-		break;
-	default:
-		return 0;
-	}
-	nNewPos = nNowPos + nMove;
-	if( nNewPos < 0 ){
-		nNewPos = 0;
-	}else
-	if( nNewPos > (int)(si.nMax - si.nPage + 1) ){
-		nNewPos = (int)(si.nMax - si.nPage + 1);
-	}
-	nMove = nNowPos - nNewPos;
-	nPreviewHScrollPos = nNewPos;
-	if( nPreviewHScrollPos != m_nPreviewHScrollPos ){
-		si.fMask = SIF_POS;
-		si.nPos = nNewPos;
-		::SetScrollInfo( hwndScrollBar, SB_CTL, &si, TRUE);
-		m_nPreviewHScrollPos = nPreviewHScrollPos;
-		/* 描画 */
-		::ScrollWindowEx( m_pParentWnd->GetHwnd(), nMove, 0, nullptr, nullptr, nullptr , nullptr, SW_ERASE | SW_INVALIDATE );
-	}
-	return 0;
-}
-
-LRESULT CPrintPreview::OnMouseMove( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CPrintPreview::OnMouseMove(POINT point)
 {
 	/* 手カーソル */
 	SetHandCursor();		// Hand Cursorを設定 2013/1/29 Uchi
 	if( !m_pParentWnd->GetDragMode() ){
 		return 0;
 	}
-//	WPARAM		fwKeys = wParam;			// key flags
-	int			xPos = LOWORD( lParam );	// horizontal position of cursor
-	int			yPos = HIWORD( lParam );	// vertical position of cursor
-	RECT		rc;
-	GetClientRect( m_pParentWnd->GetHwnd(), &rc );
-	POINT		po;
-	po.x = xPos;
-	po.y = yPos;
-	if( !PtInRect( &rc, po ) ){	//	プレビュー内かチェック。
+	const auto [xPos, yPos] = point;
+	RECT rc{};
+	::GetClientRect(m_pParentWnd->GetHwnd(), &rc);
+	if( !PtInRect( &rc, point ) ){	//	プレビュー内かチェック。
 		return 0;
 	}
 
@@ -632,13 +524,8 @@ LRESULT CPrintPreview::OnMouseMove( [[maybe_unused]] WPARAM wParam, LPARAM lPara
 	return 0;
 }
 
-LRESULT CPrintPreview::OnMouseWheel( WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CPrintPreview::OnMouseWheel(short zDelta)
 {
-//	WORD	fwKeys = LOWORD(wParam);			// key flags
-	short	zDelta = (short) HIWORD(wParam);	// wheel rotation
-//	short	xPos = (short) LOWORD(lParam);		// horizontal position of pointer
-//	short	yPos = (short) HIWORD(lParam);		// vertical position of pointer
-
 	int		nScrollCode;
 	if( 0 < zDelta ){
 		nScrollCode = SB_LINEUP;
@@ -649,7 +536,7 @@ LRESULT CPrintPreview::OnMouseWheel( WPARAM wParam, [[maybe_unused]] LPARAM lPar
 	int		i;
 	for( i = 0; i < 3; ++i ){
 		/* 印刷プレビュー 垂直スクロールバーメッセージ処理 WM_VSCROLL */
-		::PostMessageAny( m_pParentWnd->GetHwnd(), WM_VSCROLL, MAKELONG( nScrollCode, 0 ), (LPARAM)m_hwndVScrollBar );
+		::PostMessageAny( m_pParentWnd->GetHwnd(), WM_VSCROLL, MAKELONG( nScrollCode, 0 ), cxx::WindowMessage::ToLong(m_hwndVScrollBar) );
 
 		/* 処理中のユーザー操作を可能にする */
 		if( !::BlockingHook( nullptr ) ){
@@ -680,10 +567,10 @@ void CPrintPreview::OnChangePrintSetting( void )
 		hdc,
 		nullptr,
 		(FONTENUMPROC)CPrintPreview::MyEnumFontFamProc,
-		(LPARAM)this
+		cxx::WindowMessage::ToLong(this)
 	);
 	SelectCharWidthCache( CWM_FONT_PRINT, CWM_CACHE_LOCAL );
-	LOGFONT aLogFontArray[] = {m_lfPreviewHan, m_lfPreviewZen};
+	const LOGFONT aLogFontArray[] = {m_lfPreviewHan, m_lfPreviewZen};
 	InitCharWidthCacheFromDC( aLogFontArray, CWM_FONT_PRINT, hdc );
 
 	bool bLockOld = m_bLockSetting;
@@ -691,7 +578,7 @@ void CPrintPreview::OnChangePrintSetting( void )
 
 	// 2009.08.08 印刷で用紙サイズ、横指定が効かない問題対応 syat
 	/* DEVMODE構造体が設定されていなかったら既定のプリンターを設定 */
-	if( m_pPrintSetting->m_mdmDevMode.m_szPrinterDeviceName[0] == L'\0' ){
+	if( m_pPrintSetting->m_mdmDevMode.DeviceName()[0] == L'\0' ){
 		GetDefaultPrinterInfo();
 	}
 
@@ -699,18 +586,12 @@ void CPrintPreview::OnChangePrintSetting( void )
 	m_nPreview_LineNumberColumns = 0;	/* 行番号エリアの幅(文字数) */
 
 	/* 行番号を表示するか */
-	if( m_pPrintSetting->m_bPrintLineNumber ){
+	if( m_pPrintSetting->ShowLineNumbers() ){
 		/* 行番号表示に必要な桁数を計算 */
-		m_nPreview_LineNumberColumns = m_pParentWnd->GetActiveView().GetTextArea().DetectWidthOfLineNumberArea_calculate(m_pLayoutMgr_Print);
+		m_nPreview_LineNumberColumns = LineNumberColumns();
 	}
 	/* 現在のページ設定の、用紙サイズと用紙方向を反映させる */
-	m_pPrintSetting->m_mdmDevMode.dmPaperSize = m_pPrintSetting->m_nPrintPaperSize;
-	m_pPrintSetting->m_mdmDevMode.dmOrientation = m_pPrintSetting->m_nPrintPaperOrientation;
-	// 用紙サイズ、用紙方向は変更したのでビットを立てる
-	m_pPrintSetting->m_mdmDevMode.dmFields |= ( DM_ORIENTATION | DM_PAPERSIZE );
-	// 用紙の長さ、幅は決まっていないので、ビットを下ろす
-	m_pPrintSetting->m_mdmDevMode.dmFields &= (~DM_PAPERLENGTH );
-	m_pPrintSetting->m_mdmDevMode.dmFields &= (~DM_PAPERWIDTH);
+	m_pPrintSetting->PreparePaper();
 
 	/* 印刷/プレビューに必要な情報を取得 */
 	WCHAR	szErrMsg[1024];
@@ -732,31 +613,26 @@ void CPrintPreview::OnChangePrintSetting( void )
 		m_nPreview_PaperOffsetLeft = 0;			/* 印刷可能位置左端 */
 		m_nPreview_PaperOffsetTop = 0;			/* 印刷可能位置上端 */
 		// DEVMODE構造体もA4縦で初期化 2003.07.03 かろと
-		m_pPrintSetting->m_mdmDevMode.dmPaperSize = DMPAPER_A4;
-		m_pPrintSetting->m_mdmDevMode.dmOrientation = DMORIENT_PORTRAIT;
-		m_pPrintSetting->m_mdmDevMode.dmPaperLength = m_nPreview_PaperHeight;
-		m_pPrintSetting->m_mdmDevMode.dmPaperWidth = m_nPreview_PaperWidth;
-		m_pPrintSetting->m_mdmDevMode.dmFields |= ( DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERLENGTH | DM_PAPERWIDTH);
+		m_pPrintSetting->m_mdmDevMode.UsePreviewPaper(m_nPreview_PaperWidth, m_nPreview_PaperHeight);
 	}else{
-		if( m_pPrintSetting->m_nPrintPaperSize != m_pPrintSetting->m_mdmDevMode.dmPaperSize ){
+		if( m_pPrintSetting->PaperSize() != m_pPrintSetting->m_mdmDevMode.PaperSize() ){
 			WCHAR	szPaperNameOld[256];
 			WCHAR	szPaperNameNew[256];
 			/* 用紙の名前を取得 */
-			CPrint::GetPaperName( m_pPrintSetting->m_nPrintPaperSize , szPaperNameOld );
-			CPrint::GetPaperName( m_pPrintSetting->m_mdmDevMode.dmPaperSize , szPaperNameNew );
+			CPrint::GetPaperName( m_pPrintSetting->PaperSize() , szPaperNameOld );
+			CPrint::GetPaperName( m_pPrintSetting->m_mdmDevMode.PaperSize() , szPaperNameNew );
 
 			TopWarningMessage(
 				m_pParentWnd->GetHwnd(),
 				LS(STR_ERR_DLGPRNPRVW3),
-				m_pPrintSetting->m_mdmDevMode.m_szPrinterDeviceName,
+				m_pPrintSetting->m_mdmDevMode.DeviceName(),
 				szPaperNameOld,
 				szPaperNameNew
 			);
 		}
 	}
 	/* 現在のページ設定の、用紙サイズと用紙方向を反映させる(エラーでA4縦になった場合も考慮してif文の外へ移動 2003.07.03 かろと) */
-	m_pPrintSetting->m_nPrintPaperSize = m_pPrintSetting->m_mdmDevMode.dmPaperSize;
-	m_pPrintSetting->m_nPrintPaperOrientation = m_pPrintSetting->m_mdmDevMode.dmOrientation;	// 用紙方向の反映忘れを修正 2003/07/03 かろと
+	m_pPrintSetting->AcceptDriverPaper();	// 用紙方向の反映忘れを修正 2003/07/03 かろと
 
 	// プリンター設定はここで変更されるがそれぞれのウィンドウで再設定するので更新メッセージは投げない
 	*m_pPrintSettingOrg = *m_pPrintSetting;
@@ -783,34 +659,17 @@ void CPrintPreview::OnChangePrintSetting( void )
 	/* 印刷用のレイアウト情報の変更 */
 	// タイプ別設定をコピー
 	m_typePrint = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute();
-	STypeConfig& ref = m_typePrint;
-
-	ref.m_nMaxLineKetas = 		m_bPreview_EnableColumns;
-	ref.m_bWordWrap =			m_pPrintSetting->m_bPrintWordWrap;	/* 英文ワードラップをする */
-	//	Sep. 23, 2002 genta LayoutMgrの値を使う
-	ref.m_nTabSpace =			m_pParentWnd->GetDocument()->m_cLayoutMgr.GetTabSpaceKetas();
-	ref.m_nTsvMode =			m_pParentWnd->GetDocument()->m_cLayoutMgr.m_tsvInfo.m_nTsvMode;
-
-	//@@@ 2002.09.22 YAZAKI
-	ref.m_cLineComment.CopyTo(0, L"", -1);	/* 行コメントデリミタ */
-	ref.m_cLineComment.CopyTo(1, L"", -1);	/* 行コメントデリミタ2 */
-	ref.m_cLineComment.CopyTo(2, L"", -1);	/* 行コメントデリミタ3 */	//Jun. 01, 2001 JEPRO 追加
-	ref.m_cBlockComments[0].SetBlockCommentRule(L"", L"");	/* ブロックコメントデリミタ */
-	ref.m_cBlockComments[1].SetBlockCommentRule(L"", L"");	/* ブロックコメントデリミタ2 */
-
-	ref.m_nStringType =			0;		/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
-	ref.m_ColorInfoArr[COLORIDX_COMMENT].m_bDisp = false;
-	ref.m_ColorInfoArr[COLORIDX_SSTRING].m_bDisp = false;
-	ref.m_ColorInfoArr[COLORIDX_WSTRING].m_bDisp = false;
-	ref.m_bKinsokuHead = m_pPrintSetting->m_bPrintKinsokuHead,	/* 行頭禁則する */	//@@@ 2002.04.08 MIK
-	ref.m_bKinsokuTail = m_pPrintSetting->m_bPrintKinsokuTail,	/* 行末禁則する */	//@@@ 2002.04.08 MIK
-	ref.m_bKinsokuRet = m_pPrintSetting->m_bPrintKinsokuRet,	/* 改行文字をぶら下げる */	//@@@ 2002.04.13 MIK
-	ref.m_bKinsokuKuto = m_pPrintSetting->m_bPrintKinsokuKuto,	/* 句読点をぶら下げる */	//@@@ 2002.04.17 MIK
-	m_pLayoutMgr_Print->SetLayoutInfo( true, false, ref, ref.m_nTabSpace, ref.m_nTsvMode, ref.m_nMaxLineKetas,
-		CLayoutXInt(m_pPrintSetting->m_nPrintFontWidth),
-	nullptr );
-	m_nAllPageNum = (WORD)((Int)m_pLayoutMgr_Print->GetLineCount() / ( m_bPreview_EnableLines * m_pPrintSetting->m_nPrintDansuu ));		/* 全ページ数 */
-	if( 0 < m_pLayoutMgr_Print->GetLineCount() % ( m_bPreview_EnableLines * m_pPrintSetting->m_nPrintDansuu ) ){
+	const auto& documentLayout = m_pParentWnd->GetDocument()->m_cLayoutMgr;
+	m_typePrint.ConfigurePrintLayout({
+		m_bPreview_EnableColumns, documentLayout.GetTabSpaceKetas(), documentLayout.TabStops().Mode(),
+		m_pPrintSetting->WordWrap(), m_pPrintSetting->KinsokuHead(), m_pPrintSetting->KinsokuTail(),
+		m_pPrintSetting->KinsokuReturn(), m_pPrintSetting->KinsokuPunctuation(),
+	});
+	const auto layout = m_typePrint.Layout();
+	m_pLayoutMgr_Print->SetLayoutInfo(true, false, m_typePrint, layout.TabWidth(), layout.TsvMode(),
+		layout.WrapWidth(), CLayoutXInt(m_pPrintSetting->FontWidth()), nullptr);
+	m_nAllPageNum = (WORD)((Int)m_pLayoutMgr_Print->GetLineCount() / ( m_bPreview_EnableLines * m_pPrintSetting->Columns() ));		/* 全ページ数 */
+	if( 0 < m_pLayoutMgr_Print->GetLineCount() % ( m_bPreview_EnableLines * m_pPrintSetting->Columns() ) ){
 		m_nAllPageNum++;
 	}
 	if( m_nAllPageNum <= m_nCurPageNum ){	/* 現在のページ */
@@ -820,16 +679,16 @@ void CPrintPreview::OnChangePrintSetting( void )
 	/* WM_SIZE 処理 */
 	RECT	rc;
 	::GetClientRect( m_pParentWnd->GetHwnd(), &rc );
-	OnSize( SIZE_RESTORED, MAKELONG( rc.right - rc.left, rc.bottom - rc.top ) );
+	OnSize(SIZE_RESTORED, rc.right - rc.left, rc.bottom - rc.top);
 	::ReleaseDC( m_pParentWnd->GetHwnd(), hdc );
 	/* プレビュー ページ指定 */
 	OnPreviewGoPage( m_nCurPageNum );
 	m_bLockSetting = bLockOld;
 
 	// 2014.07.23 レイアウト行番号で行番号幅が合わない時は再計算
-	if( m_pPrintSetting->m_bPrintLineNumber ){
+	if( m_pPrintSetting->ShowLineNumbers() ){
 		/* 行番号表示に必要な桁数を計算 */
-		int tempLineNum = m_pParentWnd->GetActiveView().GetTextArea().DetectWidthOfLineNumberArea_calculate(m_pLayoutMgr_Print);
+		int tempLineNum = LineNumberColumns();
 		if( m_nPreview_LineNumberColumns != tempLineNum ){
 			OnChangeSetting();
 		}
@@ -947,7 +806,7 @@ void CPrintPreview::OnPreviewZoom( BOOL bZoomUp )
 	//	縮小ボタンのON/OFF
 	if( MIN_PREVIEW_ZOOM == m_nPreview_Zoom ){
 		// 2013.05.30 FocusがDisableなウィンドウだとマウススクロールできない対策
-		HWND focus = ::GetFocus();
+		const auto focus = ::GetFocus();
 		if( focus == GetDlgItem( m_hwndPrintPreviewBar, IDC_BUTTON_ZOOMDOWN ) ){
 			::SetFocus( m_pParentWnd->GetHwnd() );
 		}
@@ -958,7 +817,7 @@ void CPrintPreview::OnPreviewZoom( BOOL bZoomUp )
 	//	拡大ボタンのON/OFF
 	if( MAX_PREVIEW_ZOOM == m_nPreview_Zoom ){
 		// 2013.05.30 FocusがDisableなウィンドウだとマウススクロールできない対策
-		HWND focus = ::GetFocus();
+		const auto focus = ::GetFocus();
 		if( focus == GetDlgItem( m_hwndPrintPreviewBar, IDC_BUTTON_ZOOMUP ) ){
 			::SetFocus( m_pParentWnd->GetHwnd() );
 		}
@@ -974,7 +833,7 @@ void CPrintPreview::OnPreviewZoom( BOOL bZoomUp )
 	/* WM_SIZE 処理 */
 	RECT		rc1;
 	::GetClientRect( m_pParentWnd->GetHwnd(), &rc1 );
-	OnSize( SIZE_RESTORED, MAKELONG( rc1.right - rc1.left, rc1.bottom - rc1.top ) );
+	OnSize(SIZE_RESTORED, rc1.right - rc1.left, rc1.bottom - rc1.top);
 
 	/* 印刷プレビュー スクロールバー初期化 */
 	InitPreviewScrollBar();
@@ -993,7 +852,7 @@ void CPrintPreview::OnCheckAntialias( void )
 	/* WM_SIZE 処理 */
 	RECT	rc;
 	::GetClientRect( m_pParentWnd->GetHwnd(), &rc );
-	OnSize( SIZE_RESTORED, MAKELONG( rc.right - rc.left, rc.bottom - rc.top ) );
+	OnSize(SIZE_RESTORED, rc.right - rc.left, rc.bottom - rc.top);
 }
 
 /*!
@@ -1052,8 +911,8 @@ void CPrintPreview::OnPrint( void )
 		// 自分はLockで更新しない
 		CAppNodeGroupHandle(0).PostMessageToAllEditors(
 			MYWM_CHANGESETTING,
-			(WPARAM)0,
-			(LPARAM)PM_PRINTSETTING,
+			0,
+			PM_PRINTSETTING,
 			CEditWnd::getInstance()->GetHwnd()
 		);
 	}
@@ -1097,11 +956,11 @@ void CPrintPreview::OnPrint( void )
 	hFontOld = (HFONT)::SelectObject( hdc, m_hFontHan );
 
 	/* 紙の大きさをあらわすRECTを設定 */
-	RECT cRect;
-	cRect.left   =                             m_pPrintSetting->m_nPrintMarginLX - m_nPreview_PaperOffsetLeft + 5;
-	cRect.right  = m_nPreview_PaperAllWidth - (m_pPrintSetting->m_nPrintMarginRX + m_nPreview_PaperOffsetLeft + 5);
-	cRect.top    = nDirectY * (                              m_pPrintSetting->m_nPrintMarginTY - m_nPreview_PaperOffsetTop + 5 );
-	cRect.bottom = nDirectY * ( m_nPreview_PaperAllHeight - (m_pPrintSetting->m_nPrintMarginBY + m_nPreview_PaperOffsetTop + 5) );
+	CMyRect cRect;
+	cRect.left   =                             m_pPrintSetting->LeftMargin() - m_nPreview_PaperOffsetLeft + 5;
+	cRect.right  = m_nPreview_PaperAllWidth - (m_pPrintSetting->RightMargin() + m_nPreview_PaperOffsetLeft + 5);
+	cRect.top    = nDirectY * (                              m_pPrintSetting->TopMargin() - m_nPreview_PaperOffsetTop + 5 );
+	cRect.bottom = nDirectY * ( m_nPreview_PaperAllHeight - (m_pPrintSetting->BottomMargin() + m_nPreview_PaperOffsetTop + 5) );
 
 	/* ヘッダー・フッターの$pを展開するために、m_nCurPageNumを保持 */
 	WORD	nCurPageNumOld = m_nCurPageNum;
@@ -1115,7 +974,7 @@ void CPrintPreview::OnPrint( void )
 		ApiWrap::DlgItem_SetText( cDlgPrinting.GetHwnd(), IDC_STATIC_PROGRESS, szProgress );
 
 		/* 印刷 ページ開始 */
-		m_cPrint.PrintStartPage( hdc );
+		CPrint::PrintStartPage( hdc );
 
 		//	From Here Jun. 26, 2003 かろと / おきた
 		//	Windows 95/98ではStartPage()関数の呼び出し時に、属性はリセットされて既定値へ戻ります．
@@ -1138,9 +997,9 @@ void CPrintPreview::OnPrint( void )
 			DrawHeaderFooter( hdc, cRect, true );
 		}
 
-		const CLayoutInt	nPageTopLineNum = CLayoutInt( ((nFrom + i) * m_pPrintSetting->m_nPrintDansuu) * m_bPreview_EnableLines );
+		const CLayoutInt	nPageTopLineNum = CLayoutInt( ((nFrom + i) * m_pPrintSetting->Columns()) * m_bPreview_EnableLines );
 		const CLayout*		pcPageTopLayout = m_pLayoutMgr_Print->SearchLineByLayoutY( nPageTopLineNum );
-		if (m_pPrintSetting->m_bColorPrint
+		if (m_pPrintSetting->UseColor()
 			&& !(i == 0)
 			&& pcPageTopLayout->GetLogicOffset() == 0) {
 			pStrategy = m_pool->GetStrategyByColor(pcPageTopLayout->GetColorTypePrev());
@@ -1153,8 +1012,8 @@ void CPrintPreview::OnPrint( void )
 		// 印刷/印刷プレビュー ページテキストの描画
 		pStrategy = DrawPageText(
 			hdc,
-			m_pPrintSetting->m_nPrintMarginLX - m_nPreview_PaperOffsetLeft ,
-			m_pPrintSetting->m_nPrintMarginTY - m_nPreview_PaperOffsetTop + nHeaderHeight*2,
+			m_pPrintSetting->LeftMargin() - m_nPreview_PaperOffsetLeft ,
+			m_pPrintSetting->TopMargin() - m_nPreview_PaperOffsetTop + nHeaderHeight*2,
 			nFrom + i,
 			&cDlgPrinting,
 			pStrategy
@@ -1166,7 +1025,7 @@ void CPrintPreview::OnPrint( void )
 		}
 
 		/* 印刷 ページ終了 */
-		m_cPrint.PrintEndPage( hdc );
+		CPrint::PrintEndPage( hdc );
 
 		/* 中断ボタン押下チェック */
 		if( cDlgPrinting.IsCanceled() ){
@@ -1177,7 +1036,7 @@ void CPrintPreview::OnPrint( void )
 	::SelectObject( hdc, hFontOld );
 
 	/* 印刷 ジョブ終了 */
-	m_cPrint.PrintClose( hdc );
+	CPrint::PrintClose( hdc );
 
 	//	印刷用フォント破棄
 	DestroyFonts();
@@ -1206,7 +1065,7 @@ static void Tab2Space(wchar_t* pTrg)
 */
 void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader )
 {
-	bool		bFontSetting = (bHeader ? m_pPrintSetting->m_lfHeader.lfFaceName[0] : m_pPrintSetting->m_lfFooter.lfFaceName[0]) != L'\0';
+	bool		bFontSetting = m_pPrintSetting->BandFont(bHeader).lfFaceName[0] != L'\0';
 	const int	nWorkLen = 1024;
 	wchar_t		szWork[1024 + 1];
 	int			nLen;
@@ -1217,8 +1076,8 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 		HFONT	hFontOld = nullptr;
 
 		// フォント作成
-		LOGFONT	lf = (bHeader ? m_pPrintSetting->m_lfHeader : m_pPrintSetting->m_lfFooter);
-		lf.lfHeight = -( bHeader ? m_pPrintSetting->m_nHeaderPointSize : m_pPrintSetting->m_nFooterPointSize) * 254 / 720;	// フォントのサイズ計算(pt->1/10mm)
+		LOGFONT	lf = m_pPrintSetting->BandFont(bHeader);
+		lf.lfHeight = -m_pPrintSetting->BandPointSize(bHeader) * 254 / 720;	// フォントのサイズ計算(pt->1/10mm)
 		hFontForce = ::CreateFontIndirect( &lf );
 
 		// フォント設定
@@ -1233,7 +1092,7 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 
 		// 左寄せ
 		CSakuraEnvironment::ExpandParameter(
-			bHeader ? m_pPrintSetting->m_szHeaderForm[POS_LEFT] : m_pPrintSetting->m_szFooterForm[POS_LEFT],
+			m_pPrintSetting->Forms(bHeader)[POS_LEFT],
 			szWork, nWorkLen);
 		Tab2Space( szWork );
 		::ExtTextOut(
@@ -1248,7 +1107,7 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 
 		// 中央寄せ
 		CSakuraEnvironment::ExpandParameter(
-			bHeader ? m_pPrintSetting->m_szHeaderForm[POS_CENTER] : m_pPrintSetting->m_szFooterForm[POS_CENTER],
+			m_pPrintSetting->Forms(bHeader)[POS_CENTER],
 			szWork, nWorkLen);
 		Tab2Space( szWork );
 		SIZE	Size;
@@ -1267,7 +1126,7 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 
 		// 右寄せ
 		CSakuraEnvironment::ExpandParameter(
-			bHeader ? m_pPrintSetting->m_szHeaderForm[POS_RIGHT] : m_pPrintSetting->m_szFooterForm[POS_RIGHT],
+			m_pPrintSetting->Forms(bHeader)[POS_RIGHT],
 			szWork, nWorkLen);
 		Tab2Space( szWork );
 		nLen = (int)wcslen(szWork);
@@ -1290,15 +1149,15 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 		int		nTextWidth;
 
 		// 文字間隔
-		int nDx = m_pPrintSetting->m_nPrintFontWidth;
+		int nDx = m_pPrintSetting->FontWidth();
 		int spaceing = 0;
 
 		// Y座標基準
-		int nY = bHeader ? rect.top : rect.bottom + m_pPrintSetting->m_nPrintFontHeight;
+		int nY = bHeader ? rect.top : rect.bottom + m_pPrintSetting->FontHeight();
 
 		// 左寄せ
 		CSakuraEnvironment::ExpandParameter(
-			bHeader ? m_pPrintSetting->m_szHeaderForm[POS_LEFT] : m_pPrintSetting->m_szFooterForm[POS_LEFT],
+			m_pPrintSetting->Forms(bHeader)[POS_LEFT],
 			szWork, nWorkLen);
 		nLen = (int)wcslen( szWork );
 		Print_DrawLine(
@@ -1316,7 +1175,7 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 
 		// 中央寄せ
 		CSakuraEnvironment::ExpandParameter(
-			bHeader ? m_pPrintSetting->m_szHeaderForm[POS_CENTER] : m_pPrintSetting->m_szFooterForm[POS_CENTER],
+			m_pPrintSetting->Forms(bHeader)[POS_CENTER],
 			szWork, nWorkLen);
 		nLen = (int)wcslen( szWork );
 		std::vector<int> vDxArray;
@@ -1336,7 +1195,7 @@ void CPrintPreview::DrawHeaderFooter( HDC hdc, const CMyRect& rect, bool bHeader
 
 		// 右寄せ
 		CSakuraEnvironment::ExpandParameter(
-			bHeader ? m_pPrintSetting->m_szHeaderForm[POS_RIGHT] : m_pPrintSetting->m_szFooterForm[POS_RIGHT],
+			m_pPrintSetting->Forms(bHeader)[POS_RIGHT],
 			szWork, nWorkLen);
 		nLen = (int)wcslen( szWork );
 		nTextWidth = CTextMetrics::CalcTextWidth2(szWork, nLen, nDx, spaceing, vDxArray); //テキスト幅
@@ -1363,11 +1222,11 @@ CColorStrategy* CPrintPreview::DrawPageTextFirst(int nPageNum)
 {
 	// ページトップの色指定を取得
 	CColorStrategy*	pStrategy = nullptr;
-	if (m_pPrintSetting->m_bColorPrint) {
+	if (m_pPrintSetting->UseColor()) {
 		m_pool = CColorStrategyPool::getInstance();
 		m_pool->SetCurrentView(&(m_pParentWnd->GetActiveView()));
 
-		const CLayoutInt	nPageTopLineNum = CLayoutInt( (nPageNum * m_pPrintSetting->m_nPrintDansuu) * m_bPreview_EnableLines );
+		const CLayoutInt	nPageTopLineNum = CLayoutInt( (nPageNum * m_pPrintSetting->Columns()) * m_bPreview_EnableLines );
 		const CLayout*		pcPageTopLayout = m_pLayoutMgr_Print->SearchLineByLayoutY( nPageTopLineNum );
 
 		if (pcPageTopLayout != nullptr) {
@@ -1409,17 +1268,17 @@ CColorStrategy* CPrintPreview::DrawPageText(
 	int				nOffX,
 	int				nOffY,
 	int				nPageNum,
-	CDlgCancel*		pCDlgCancel,
+	const CDlgCancel*	pCDlgCancel,
 	CColorStrategy* pStrategyStart
 )
 {
 	int				nDirectY = -1;
 
-	const int		nLineHeight = m_pPrintSetting->m_nPrintFontHeight + ( m_pPrintSetting->m_nPrintFontHeight * m_pPrintSetting->m_nPrintLineSpacing / 100 );
+	const int		nLineHeight = m_pPrintSetting->FontHeight() + ( m_pPrintSetting->FontHeight() * m_pPrintSetting->LineSpacing() / 100 );
 	// 段と段の間隔の幅
-	const int		nDanWidth = (Int)m_bPreview_EnableColumns * m_pPrintSetting->m_nPrintFontWidth + m_pPrintSetting->m_nPrintDanSpace;
+	const int		nDanWidth = (Int)m_bPreview_EnableColumns * m_pPrintSetting->FontWidth() + m_pPrintSetting->ColumnGap();
 	// 行番号の幅
-	const int		nLineNumWidth = m_nPreview_LineNumberColumns * m_pPrintSetting->m_nPrintFontWidth;
+	const int		nLineNumWidth = m_nPreview_LineNumberColumns * m_pPrintSetting->FontWidth();
 
 	/* 半角フォントの情報を取得＆半角フォントに設定 */
 
@@ -1428,11 +1287,11 @@ CColorStrategy* CPrintPreview::DrawPageText(
 
 	int				nDan;	//	段数カウンタ
 	int				i;		//	行数カウンタ
-	for( nDan = 0; nDan < m_pPrintSetting->m_nPrintDansuu; ++nDan ){
+	for( nDan = 0; nDan < m_pPrintSetting->Columns(); ++nDan ){
 		// 本文1桁目の左隅の座標(行番号がある場合はこの座標より左側)
 		const int nBasePosX = nOffX + nDanWidth * nDan + nLineNumWidth * (nDan + 1);
 		
-		const int charWidth = m_pPrintSetting->m_nPrintFontWidth;
+		const int charWidth = m_pPrintSetting->FontWidth();
 		for( i = 0; i < m_bPreview_EnableLines; ++i ){
 			if( nullptr != pCDlgCancel ){
 				/* 処理中のユーザー操作を可能にする */
@@ -1444,19 +1303,19 @@ CColorStrategy* CPrintPreview::DrawPageText(
 			/*	現在描画しようとしている行の物理行数（折り返しごとにカウントした行数）
 				関係するものは、
 				「ページ数（nPageNum）」
-				「段数（m_pPrintSetting->m_nPrintDansuu）」
+				「段数（m_pPrintSetting->Columns()）」
 				「段数が1のときに、1ページあたりに何行入るか（m_bPreview_EnableLines）」
 			*/
-			const CLayoutInt nLineNum = CLayoutInt( (nPageNum * m_pPrintSetting->m_nPrintDansuu + nDan) * m_bPreview_EnableLines + i );
+			const CLayoutInt nLineNum = CLayoutInt( (nPageNum * m_pPrintSetting->Columns() + nDan) * m_bPreview_EnableLines + i );
 			const CLayout*	pcLayout = m_pLayoutMgr_Print->SearchLineByLayoutY( nLineNum );
 			if( nullptr == pcLayout ){
 				break;
 			}
 			/* 行番号を表示するか */
-			if( m_pPrintSetting->m_bPrintLineNumber ){
+			if( m_pPrintSetting->ShowLineNumbers() ){
 				wchar_t		szLineNum[64];	//	行番号を入れる。
 				/* 行番号の表示 false=折り返し単位／true=改行単位 */
-				if( m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().m_bLineNumIsCRLF ){
+				if( m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().Layout().UsesLogicalLineNumbers() ){
 					/* 論理行番号表示モード */
 					if( 0 != pcLayout->GetLogicOffset() ){ //折り返しレイアウト行
 						wcscpy( szLineNum, L" " );
@@ -1470,9 +1329,9 @@ CColorStrategy* CPrintPreview::DrawPageText(
 				}
 
 				/* 行番号区切り  0=なし 1=縦線 2=任意 */
-				if( 2 == m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().m_nLineTermType ){
+				if( 2 == m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().Layout().LineSeparatorStyle() ){
 					wchar_t szLineTerm[2];
-					szLineTerm[0] = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().m_cLineTermChar;	/* 行番号区切り文字 */
+					szLineTerm[0] = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().Layout().LineSeparator();	/* 行番号区切り文字 */
 					szLineTerm[1] = L'\0';
 					wcscat( szLineNum, szLineTerm );
 				}
@@ -1486,12 +1345,12 @@ CColorStrategy* CPrintPreview::DrawPageText(
 				//文字間隔配列を生成
 				std::vector<int> vDxArray;
 				int spacing = 0;
-				const int* pDxArray = CTextMetrics::GenerateDxArray(&vDxArray, szLineNum, nLineCols, m_pPrintSetting->m_nPrintFontWidth, spacing);
+				const int* pDxArray = CTextMetrics::GenerateDxArray(&vDxArray, szLineNum, nLineCols, m_pPrintSetting->FontWidth(), spacing);
 
 				::ExtTextOut(
 					hdc,
 					nBasePosX - nLineCols * charWidth,
-					nDirectY * ( nOffY + nLineHeight * i + ( m_pPrintSetting->m_nPrintFontHeight - m_nAscentHan ) ),
+					nDirectY * ( nOffY + nLineHeight * i + ( m_pPrintSetting->FontHeight() - m_nAscentHan ) ),
 					0,
 					nullptr,
 					szLineNum,
@@ -1506,7 +1365,7 @@ CColorStrategy* CPrintPreview::DrawPageText(
 			}
 
 			// 物理行頭の色指定を取得
-			if (m_pPrintSetting->m_bColorPrint
+			if (m_pPrintSetting->UseColor()
 				&& !(nDan == 0 && i == 0)
 				&& pcLayout->GetLogicOffset() == 0) {
 				pStrategy = m_pool->GetStrategyByColor(pcLayout->GetColorTypePrev());
@@ -1528,21 +1387,21 @@ CColorStrategy* CPrintPreview::DrawPageText(
 				(Int)pcLayout->GetLogicOffset(),
 				nLineLen,
 				pcLayout->GetIndent(), // 2006.05.16 Add Moca. レイアウトインデント分ずらす。
-				m_pPrintSetting->m_bColorPrint ? pcLayout : nullptr,
+				m_pPrintSetting->UseColor() ? pcLayout : nullptr,
 				pStrategy
 			);
 		}
 
 		// 2006.08.14 Moca 行番号が縦線の場合は1度に引く
-		if( m_pPrintSetting->m_bPrintLineNumber &&
-				1 == m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().m_nLineTermType ){
+		if( m_pPrintSetting->ShowLineNumbers() &&
+				1 == m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().Layout().LineSeparatorStyle() ){
 			// 縦線は本文と行番号の隙間1桁の中心に作画する(画面作画では、右詰め)
 			::MoveToEx( hdc,
-				nBasePosX - (m_pPrintSetting->m_nPrintFontWidth / 2 ),
+				nBasePosX - (m_pPrintSetting->FontWidth() / 2 ),
 				nDirectY * nOffY,
 				nullptr );
 			::LineTo( hdc,
-				nBasePosX - (m_pPrintSetting->m_nPrintFontWidth / 2 ),
+				nBasePosX - (m_pPrintSetting->FontWidth() / 2 ),
 				nDirectY * ( nOffY + nLineHeight * i )
 			);
 		}
@@ -1638,7 +1497,7 @@ CColorStrategy* CPrintPreview::Print_DrawLine(
 	*/
 
 	//文字間隔
-	int nDx = m_pPrintSetting->m_nPrintFontWidth;
+	int nDx = m_pPrintSetting->FontWidth();
 	int space = m_pLayoutMgr_Print->GetCharSpacing(); // 0
 
 	//タブ幅取得
@@ -1751,12 +1610,10 @@ CColorStrategy* CPrintPreview::Print_DrawLine(
 
 	//色を元に戻す	2012-03-07 ossan
 	if (pcLayout) {
-		int textColorIndex = ToColorInfoArrIndex(COLORIDX_TEXT);
-		if (-1 != textColorIndex) {
-			const ColorInfo& info = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().m_ColorInfoArr[textColorIndex];
-			::SetTextColor(hdc, info.m_sColorAttr.m_cTEXT);
-//			::SetBkColor(hdc, info.m_colBACK);
-		}
+		static_assert(static_cast<unsigned>(COLORIDX_TEXT) < COLORIDX_LAST);
+		const ColorInfo& info = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().Syntax().Colors()[COLORIDX_TEXT];
+		::SetTextColor(hdc, info.Colors().Text());
+//		::SetBkColor(hdc, info.m_colBACK);
 	}
 
 	return pStrategy;
@@ -1789,18 +1646,18 @@ void CPrintPreview::Print_DrawBlock(
 	// 色設定
 	if (pcLayout) {
 		if (-1 != nColorIdx) {
-			const ColorInfo& info = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().m_ColorInfoArr[nColorIdx];
-			if (nKind == 2 && !info.m_sFontAttr.m_bUnderLine) {
+			const ColorInfo& info = m_pParentWnd->GetDocument()->m_cDocType.GetDocumentAttribute().Syntax().Colors()[nColorIdx];
+			if (nKind == 2 && !info.Font().Underline()) {
 				// TABは下線が無ければ印字不要
 				return;
 			}
-			if (info.m_sFontAttr.m_bBoldFont)
-				if (info.m_sFontAttr.m_bUnderLine)	hFont = (nKind == 1 ? m_hFontZen_bu: m_hFontHan_bu);	// 太字、下線
+			if (info.Font().Bold())
+				if (info.Font().Underline())	hFont = (nKind == 1 ? m_hFontZen_bu: m_hFontHan_bu);	// 太字、下線
 				else					hFont = (nKind == 1 ? m_hFontZen_b : m_hFontHan_b);		// 太字
 			else
-				if (info.m_sFontAttr.m_bUnderLine)	hFont = (nKind == 1 ? m_hFontZen_u : m_hFontHan_u);		// 下線
+				if (info.Font().Underline())	hFont = (nKind == 1 ? m_hFontZen_u : m_hFontHan_u);		// 下線
 			//	else					hFont = (nKind == 1 ? m_hFontZen   : m_hFontHan);		// 標準
-			::SetTextColor( hdc, info.m_sColorAttr.m_cTEXT);
+			::SetTextColor( hdc, info.Colors().Text());
 //			::SetBkColor( hdc, info.m_colBACK);
 		}
 	}
@@ -1809,7 +1666,7 @@ void CPrintPreview::Print_DrawBlock(
 	::ExtTextOut(
 		hdc,
 		ptDraw.x + (Int)nLayoutX * charWidth,
-		ptDraw.y - ( m_pPrintSetting->m_nPrintFontHeight - (nKind == 1 ? m_nAscentZen : m_nAscentHan) ),
+		ptDraw.y - ( m_pPrintSetting->FontHeight() - (nKind == 1 ? m_nAscentZen : m_nAscentHan) ),
 		0,
 		nullptr,
 		&pPhysicalLine[nBgnPhysical],
@@ -1873,32 +1730,32 @@ void CPrintPreview::SetPreviewFontHan( const LOGFONT* lf )
 	m_lfPreviewHan = *lf;
 
 	//	PrintSettingからコピー
-	m_lfPreviewHan.lfHeight			= m_pPrintSetting->m_nPrintFontHeight;
+	m_lfPreviewHan.lfHeight			= m_pPrintSetting->FontHeight();
 	m_lfPreviewHan.lfWidth	= 0;
-	wcscpy(m_lfPreviewHan.lfFaceName, m_pPrintSetting->m_szPrintFontFaceHan);
+	wcscpy(m_lfPreviewHan.lfFaceName, m_pPrintSetting->HalfWidthFont());
 }
 
 void CPrintPreview::SetPreviewFontZen( const LOGFONT* lf )
 {
 	m_lfPreviewZen = *lf;
 	//	PrintSettingからコピー
-	m_lfPreviewZen.lfHeight	= m_pPrintSetting->m_nPrintFontHeight;
+	m_lfPreviewZen.lfHeight	= m_pPrintSetting->FontHeight();
 	m_lfPreviewZen.lfWidth	= 0;
-	wcscpy(m_lfPreviewZen.lfFaceName, m_pPrintSetting->m_szPrintFontFaceZen );
+	wcscpy(m_lfPreviewZen.lfFaceName, m_pPrintSetting->FullWidthFont() );
 }
 
 int CALLBACK CPrintPreview::MyEnumFontFamProc(
 	ENUMLOGFONT*	pelf,		// pointer to logical-font data
 	[[maybe_unused]] NEWTEXTMETRIC*	pntm,		// pointer to physical-font data
 	[[maybe_unused]] int				nFontType,	// type of font
-	LPARAM			lParam 		// address of application-defined data
+	cxx::WindowMessage::Long			lParam 		// address of application-defined data
 )
 {
 	CPrintPreview* pCPrintPreview = reinterpret_cast<CPrintPreview*>(lParam);
-	if( 0 == wcscmp( pelf->elfLogFont.lfFaceName, pCPrintPreview->m_pPrintSetting->m_szPrintFontFaceHan ) ){
+	if( 0 == wcscmp( pelf->elfLogFont.lfFaceName, pCPrintPreview->m_pPrintSetting->HalfWidthFont() ) ){
 		pCPrintPreview->SetPreviewFontHan(&pelf->elfLogFont);
 	}
-	if( 0 == wcscmp( pelf->elfLogFont.lfFaceName, pCPrintPreview->m_pPrintSetting->m_szPrintFontFaceZen ) ){
+	if( 0 == wcscmp( pelf->elfLogFont.lfFaceName, pCPrintPreview->m_pPrintSetting->FullWidthFont() ) ){
 		pCPrintPreview->SetPreviewFontZen(&pelf->elfLogFont);
 	}
 
@@ -1916,7 +1773,7 @@ void CPrintPreview::CreatePrintPreviewControls( void )
 		MAKEINTRESOURCE( IDD_PRINTPREVIEWBAR ),				// identifies dialog box template name
 		m_pParentWnd->GetHwnd(),							// handle to owner window
 		CPrintPreview::PrintPreviewBar_DlgProc,	// pointer to dialog box procedure
-		(LPARAM)this
+		cxx::WindowMessage::ToLong(this)
 	);
 
 	/* 縦スクロールバーの作成 */
@@ -1993,7 +1850,7 @@ void CPrintPreview::CreatePrintPreviewControls( void )
 	/* WM_SIZE 処理 */
 	RECT		rc1;
 	::GetClientRect( m_pParentWnd->GetHwnd(), &rc1 );
-	OnSize( SIZE_RESTORED, MAKELONG( rc1.right - rc1.left, rc1.bottom - rc1.top ) );
+	OnSize(SIZE_RESTORED, rc1.right - rc1.left, rc1.bottom - rc1.top);
 	return;
 }
 
@@ -2027,10 +1884,10 @@ void CPrintPreview::DestroyPrintPreviewControls( void )
 
 /* ダイアログプロシージャ */
 INT_PTR CALLBACK CPrintPreview::PrintPreviewBar_DlgProc(
-	HWND hwndDlg,	// handle to dialog box
+	cxx::WindowMessage::Handle hwndDlg,	// handle to dialog box
 	UINT uMsg,		// message
-	WPARAM wParam,	// first message parameter
-	LPARAM lParam 	// second message parameter
+	cxx::WindowMessage::Word wParam,	// first message parameter
+	cxx::WindowMessage::Long lParam 	// second message parameter
 )
 {
 	CPrintPreview* pCPrintPreview;
@@ -2043,14 +1900,14 @@ INT_PTR CALLBACK CPrintPreview::PrintPreviewBar_DlgProc(
 		// 2007.02.11 Moca WM_INITもDispatchEvent_PPBを呼ぶように
 		pCPrintPreview = reinterpret_cast<CPrintPreview*>(lParam);
 		if( nullptr != pCPrintPreview ){
-			return pCPrintPreview->DispatchEvent_PPB( hwndDlg, uMsg, wParam, lParam );
+			return pCPrintPreview->DispatchEvent_PPB(hwndDlg, uMsg, wParam);
 		}
 		return TRUE;
 	default:
 		// Modified by KEITA for WIN64 2003.9.6
 		pCPrintPreview = ( CPrintPreview* )::GetWindowLongPtr( hwndDlg, DWLP_USER );
 		if( nullptr != pCPrintPreview ){
-			return pCPrintPreview->DispatchEvent_PPB( hwndDlg, uMsg, wParam, lParam );
+			return pCPrintPreview->DispatchEvent_PPB(hwndDlg, uMsg, wParam);
 		}else{
 			return FALSE;
 		}
@@ -2067,12 +1924,7 @@ void CPrintPreview::SetFocusToPrintPreviewBar( void )
 
 /* 印刷プレビュー 操作バー ダイアログのメッセージ処理 */
 // IDD_PRINTPREVIEWBAR
-INT_PTR CPrintPreview::DispatchEvent_PPB(
-	HWND				hwndDlg,	// handle to dialog box
-	UINT				uMsg,		// message
-	WPARAM				wParam,		// first message parameter
-	[[maybe_unused]] LPARAM				lParam 		// second message parameter
-)
+INT_PTR CPrintPreview::DispatchEvent_PPB(cxx::WindowMessage::Handle hwndDlg, UINT uMsg, cxx::WindowMessage::Word wParam)
 {
 	WORD				wNotifyCode;
 	WORD				wID;
@@ -2098,13 +1950,12 @@ INT_PTR CPrintPreview::DispatchEvent_PPB(
 				pd.hwndOwner = m_pParentWnd->GetHwnd();
 				if (m_cPrint.PrintDlg( &pd, &m_pPrintSettingOrg->m_mdmDevMode )) {
 					// 用紙サイズと用紙方向を反映させる 2003.05.03 かろと
-					m_pPrintSettingOrg->m_nPrintPaperSize = m_pPrintSettingOrg->m_mdmDevMode.dmPaperSize;
-					m_pPrintSettingOrg->m_nPrintPaperOrientation = m_pPrintSettingOrg->m_mdmDevMode.dmOrientation;
+					m_pPrintSettingOrg->AcceptDriverPaper();
 					/* 印刷プレビュー スクロールバー初期化 */
 					CAppNodeGroupHandle(0).SendMessageToAllEditors(
 						MYWM_CHANGESETTING,
-						(WPARAM)0,
-						(LPARAM)PM_PRINTSETTING,
+						0,
+						PM_PRINTSETTING,
 						CEditWnd::getInstance()->GetHwnd()
 					);
 					// OnChangePrintSetting();
@@ -2173,11 +2024,11 @@ void CPrintPreview::CreateFonts( HDC hdc )
 	TEXTMETRIC	tm;
 
 	// 印刷用半角フォントを作成 -> m_hFontHan
-	m_lfPreviewHan.lfHeight	= m_pPrintSetting->m_nPrintFontHeight;
+	m_lfPreviewHan.lfHeight	= m_pPrintSetting->FontHeight();
 	m_lfPreviewHan.lfWidth = 0;
-	wcscpy( m_lfPreviewHan.lfFaceName, m_pPrintSetting->m_szPrintFontFaceHan );
+	wcscpy( m_lfPreviewHan.lfFaceName, m_pPrintSetting->HalfWidthFont() );
 	m_hFontHan	= CreateFontIndirect( &m_lfPreviewHan );
-	if (m_pPrintSetting->m_bColorPrint) {
+	if (m_pPrintSetting->UseColor()) {
 		lf = m_lfPreviewHan;	lf.lfWeight = FW_BOLD;
 		m_hFontHan_b	= CreateFontIndirect( &lf );		// 太字
 		lf = m_lfPreviewHan;							lf.lfUnderline = true;
@@ -2196,12 +2047,12 @@ void CPrintPreview::CreateFonts( HDC hdc )
 	m_nAscentHan = tm.tmAscent;
 
 	// 印刷用全角フォントを作成 -> m_hFontZen
-	if (wcscmp(m_pPrintSetting->m_szPrintFontFaceHan, m_pPrintSetting->m_szPrintFontFaceZen)) {
-		m_lfPreviewZen.lfHeight	= m_pPrintSetting->m_nPrintFontHeight;
+	if (wcscmp(m_pPrintSetting->HalfWidthFont(), m_pPrintSetting->FullWidthFont())) {
+		m_lfPreviewZen.lfHeight	= m_pPrintSetting->FontHeight();
 		m_lfPreviewZen.lfWidth	= 0;
-		wcscpy( m_lfPreviewZen.lfFaceName, m_pPrintSetting->m_szPrintFontFaceZen );
+		wcscpy( m_lfPreviewZen.lfFaceName, m_pPrintSetting->FullWidthFont() );
 		m_hFontZen	= CreateFontIndirect( &m_lfPreviewZen );
-		if (m_pPrintSetting->m_bColorPrint) {
+		if (m_pPrintSetting->UseColor()) {
 			lf = m_lfPreviewZen;	lf.lfWeight = FW_BOLD;
 			m_hFontZen_b	= CreateFontIndirect( &lf );		// 太字
 			lf = m_lfPreviewZen;							lf.lfUnderline = true;

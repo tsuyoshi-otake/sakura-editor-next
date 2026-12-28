@@ -28,9 +28,12 @@ namespace {
 using workbench::editor::EditorDocumentIdentity;
 
 struct NativeTextMetadata final {
-	ECodeType encoding = CODE_ERROR;
-	bool bom = false;
-	EEolType eol = EEolType::none;
+	constexpr NativeTextMetadata(ECodeType code, bool hasBom, EEolType lineEnding) noexcept
+		: encoding(code), bom(hasBom), eol(lineEnding) {}
+
+	const ECodeType encoding;
+	const bool bom;
+	const EEolType eol;
 };
 
 [[nodiscard]] std::optional<EWorkingCopyTextEncoding> ToPersistenceEncoding(
@@ -55,48 +58,22 @@ struct NativeTextMetadata final {
 [[nodiscard]] std::optional<NativeTextMetadata> ToNativeMetadata(
 	EWorkingCopyTextEncoding encoding, EWorkingCopyEol eol) noexcept
 {
-	NativeTextMetadata result;
-	switch (encoding) {
-	case EWorkingCopyTextEncoding::Utf8:
-		result.encoding = CODE_UTF8;
-		result.bom = false;
-		break;
-	case EWorkingCopyTextEncoding::Utf8WithBom:
-		result.encoding = CODE_UTF8;
-		result.bom = true;
-		break;
-	case EWorkingCopyTextEncoding::Utf16Le:
-		result.encoding = CODE_UNICODE;
-		result.bom = true;
-		break;
-	case EWorkingCopyTextEncoding::Utf16Be:
-		result.encoding = CODE_UNICODEBE;
-		result.bom = true;
-		break;
-	case EWorkingCopyTextEncoding::Windows1252:
-		result.encoding = CODE_LATIN1;
-		result.bom = false;
-		break;
-	case EWorkingCopyTextEncoding::Unknown:
-	default:
-		return std::nullopt;
+	EEolType lineEnding{};
+	switch (eol) {
+	case EWorkingCopyEol::Lf: lineEnding = EEolType::line_feed; break;
+	case EWorkingCopyEol::CrLf: lineEnding = EEolType::cr_and_lf; break;
+	case EWorkingCopyEol::Cr: lineEnding = EEolType::carriage_return; break;
+	default: return std::nullopt;
 	}
 
-	switch (eol) {
-	case EWorkingCopyEol::Lf:
-		result.eol = EEolType::line_feed;
-		break;
-	case EWorkingCopyEol::CrLf:
-		result.eol = EEolType::cr_and_lf;
-		break;
-	case EWorkingCopyEol::Cr:
-		result.eol = EEolType::carriage_return;
-		break;
-	case EWorkingCopyEol::Unknown:
-	default:
-		return std::nullopt;
+	switch (encoding) {
+	case EWorkingCopyTextEncoding::Utf8: return NativeTextMetadata{ CODE_UTF8, false, lineEnding };
+	case EWorkingCopyTextEncoding::Utf8WithBom: return NativeTextMetadata{ CODE_UTF8, true, lineEnding };
+	case EWorkingCopyTextEncoding::Utf16Le: return NativeTextMetadata{ CODE_UNICODE, true, lineEnding };
+	case EWorkingCopyTextEncoding::Utf16Be: return NativeTextMetadata{ CODE_UNICODEBE, true, lineEnding };
+	case EWorkingCopyTextEncoding::Windows1252: return NativeTextMetadata{ CODE_LATIN1, false, lineEnding };
+	default: return std::nullopt;
 	}
-	return result;
 }
 
 [[nodiscard]] std::optional<EWorkingCopyEol> ToPersistenceEol(EEolType eol) noexcept
@@ -236,23 +213,23 @@ struct NativeTextMetadata final {
 			return std::nullopt;
 		}
 		auto parsed = platform::uri::Uri::Parse(decoded);
-		if (!parsed || parsed.value->Query() || parsed.value->Fragment()) return std::nullopt;
-		auto path = parsed.value->ToWindowsPath();
-		if (!path || path.value->empty()
-			|| path.value->size() >= static_cast<std::size_t>(CFilePath::BUFFER_COUNT)) {
+		if (!parsed || parsed.Value()->Query() || parsed.Value()->Fragment()) return std::nullopt;
+		auto path = parsed.Value()->ToWindowsPath();
+		if (!path || path.Value()->empty()
+			|| path.Value()->size() >= static_cast<std::size_t>(CFilePath::BUFFER_COUNT)) {
 			return std::nullopt;
 		}
-		filePath = std::move(*path.value);
+		filePath = std::move(path).TakeValue();
 		// Only accept the exact file-URI form Capture emits.  Accepting aliases
 		// such as file://localhost here would make the next backup use a
 		// different durable key even though the native path is unchanged.
 		auto canonical = platform::uri::Uri::FromWindowsPath(filePath);
 		std::string canonicalText;
-		if (!canonical || !EncodeUri(*canonical.value, canonicalText)
+		if (!canonical || !EncodeUri(*canonical.Value(), canonicalText)
 			|| canonicalText != encoded) {
 			return std::nullopt;
 		}
-		return std::move(*canonical.value);
+		return std::move(canonical).TakeValue();
 	}
 	catch (const std::exception&) {
 		return std::nullopt;
@@ -264,30 +241,24 @@ struct NativeTextMetadata final {
 	const EditorWorkingCopyRecoveryRequest& right) noexcept
 {
 	return left.input == right.input
-		&& left.backup.scope == right.backup.scope
-		&& left.backup.identity == right.backup.identity
-		&& left.backup.generation == right.backup.generation
-		&& left.backup.contentVersion == right.backup.contentVersion
-		&& left.backup.checksum == right.backup.checksum
-		&& left.backup.encoding == right.backup.encoding
-		&& left.backup.eol == right.backup.eol
-		&& left.backup.dirty == right.backup.dirty
-		&& left.backup.content == right.backup.content;
+		&& left.backup && right.backup
+		&& *left.backup == *right.backup;
 }
 
 } // namespace
 
 struct CEditDocWorkingCopyPersistenceAdapter::PreparedDocument final {
-	EditorWorkingCopyRecoveryRequest request;
-	EditorDocumentIdentity coreIdentity;
+private:
+	friend class CEditDocWorkingCopyPersistenceAdapter;
+	const EditorWorkingCopyRecoveryRequest request;
 	CDocLineMgr lines;
-	std::wstring filePath;
-	NativeTextMetadata metadata;
+	const std::wstring filePath;
+	const NativeTextMetadata metadata;
 
-	PreparedDocument(EditorWorkingCopyRecoveryRequest recoveryRequest,
-		EditorDocumentIdentity identity, std::shared_ptr<std::pmr::memory_resource> memoryResource)
-		: request(std::move(recoveryRequest))
-		, coreIdentity(std::move(identity))
+public:
+	PreparedDocument(const EditorWorkingCopyRecoveryRequest& recoveryRequest, std::wstring path,
+		NativeTextMetadata format, std::shared_ptr<std::pmr::memory_resource> memoryResource)
+		: request(recoveryRequest), filePath(std::move(path)), metadata(format)
 	{
 		// AppendAsMove transfers line nodes without changing their allocator.
 		// Sharing the target resource before creating any node is therefore mandatory.
@@ -315,7 +286,7 @@ EditorWorkingCopySnapshotResult CEditDocWorkingCopyPersistenceAdapter::Capture()
 			return { .status = EEditorWorkingCopySnapshotStatus::NoInput };
 		}
 		if (!IsValidWorkingCopyPersistenceId(context->inputId)
-			|| context->inputTypeId != CWorkingCopyPersistenceCodec::kTextInputTypeId
+			|| context->inputTypeId != kWorkingCopyTextInputTypeId
 			|| !context->documentIdentity.IsValid() || context->documentRevision == 0) {
 			return { .status = EEditorWorkingCopySnapshotStatus::Failed };
 		}
@@ -327,22 +298,21 @@ EditorWorkingCopySnapshotResult CEditDocWorkingCopyPersistenceAdapter::Capture()
 			return { .status = EEditorWorkingCopySnapshotStatus::Unsupported };
 		}
 
-		WorkingCopyPersistenceIdentity identity{
-			.typeId = std::string(CWorkingCopyPersistenceCodec::kTextInputTypeId),
-		};
-		if (context->documentIdentity.resource) {
+		std::optional<std::string> resource;
+		if (context->documentIdentity.Resource()) {
 			std::string encoded;
-			if (!EncodeUri(*context->documentIdentity.resource, encoded)) {
+			if (!EncodeUri(*context->documentIdentity.Resource(), encoded)) {
 				return { .status = EEditorWorkingCopySnapshotStatus::Failed };
 			}
-			identity.canonicalResource = std::move(encoded);
+			resource.emplace(std::move(encoded));
 		} else {
-			if (!context->documentIdentity.opaqueId
-				|| !IsValidWorkingCopyPersistenceId(*context->documentIdentity.opaqueId)) {
+			if (!context->documentIdentity.OpaqueId()
+				|| !IsValidWorkingCopyPersistenceId(*context->documentIdentity.OpaqueId())) {
 				return { .status = EEditorWorkingCopySnapshotStatus::Failed };
 			}
-			identity.opaqueId = *context->documentIdentity.opaqueId;
 		}
+		WorkingCopyPersistenceIdentity identity(
+			std::string(kWorkingCopyTextInputTypeId), std::move(resource), context->documentIdentity.OpaqueId());
 		if (!identity.IsValid()) {
 			return { .status = EEditorWorkingCopySnapshotStatus::Failed };
 		}
@@ -351,17 +321,10 @@ EditorWorkingCopySnapshotResult CEditDocWorkingCopyPersistenceAdapter::Capture()
 		if (!CaptureNativeText(m_document, coreDocument)) {
 			return { .status = EEditorWorkingCopySnapshotStatus::Failed };
 		}
-		EditorWorkingCopyPersistenceSnapshot snapshot{
-			.identity = std::move(identity),
-			.inputId = context->inputId,
-			.inputTypeId = context->inputTypeId,
-			.contentVersion = context->documentRevision,
-			.dirty = m_document.m_cDocEditor.IsModified(),
-			.encoding = *encoding,
-			.eol = *eol,
-			.content = coreDocument.Document().Text(),
-		};
-		if (!snapshot.IsValid()) {
+		auto snapshot = std::make_shared<const EditorWorkingCopyPersistenceSnapshot>(
+			std::move(identity), context->inputId, context->inputTypeId, context->documentRevision,
+			m_document.m_cDocEditor.IsModified() != 0, *encoding, *eol, coreDocument.Document().Text());
+		if (!snapshot->IsValid()) {
 			return { .status = EEditorWorkingCopySnapshotStatus::Failed };
 		}
 		return {
@@ -379,67 +342,64 @@ EditorWorkingCopyRecoveryPrepareResult CEditDocWorkingCopyPersistenceAdapter::Pr
 {
 	m_prepared.reset();
 	try {
-		if (!request.input.IsValid() || !request.backup.IsValid()
-			|| request.input.inputTypeId != CWorkingCopyPersistenceCodec::kTextInputTypeId
-			|| request.input.workingCopyIdentity != request.backup.identity
+		if (!request.input.IsValid() || !request.backup || !request.backup->IsValid()
+			|| request.input.inputTypeId != kWorkingCopyTextInputTypeId
+			|| request.input.workingCopyIdentity != request.backup->identity
 			|| !request.input.backupGeneration
-			|| *request.input.backupGeneration != request.backup.generation
-			|| !request.backup.dirty
-			|| request.backup.checksum
-				!= CWorkingCopyPersistenceCodec::ComputeContentChecksum(request.backup.content)) {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+			|| *request.input.backupGeneration != request.backup->generation
+			|| !request.backup->dirty
+			|| request.backup->checksum
+				!= CWorkingCopyPersistenceCodec::ComputeContentChecksum(request.backup->content)) {
+			return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 		}
 		if (!IsInertTarget()) {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+			return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 		}
-		const auto metadata = ToNativeMetadata(request.backup.encoding, request.backup.eol);
+		const auto metadata = ToNativeMetadata(request.backup->encoding, request.backup->eol);
 		if (!metadata) {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Unsupported };
+			return { EEditorWorkingCopyRecoveryStatus::Unsupported, std::nullopt };
 		}
 
 		EditorDocumentIdentity coreIdentity;
 		std::wstring filePath;
-		if (request.backup.identity.canonicalResource) {
-			auto uri = DecodeResourceUri(*request.backup.identity.canonicalResource, filePath);
+		if (request.backup->identity.CanonicalResource()) {
+			auto uri = DecodeResourceUri(*request.backup->identity.CanonicalResource(), filePath);
 			if (!uri) {
-				return { .status = EEditorWorkingCopyRecoveryStatus::Unsupported };
+				return { EEditorWorkingCopyRecoveryStatus::Unsupported, std::nullopt };
 			}
-			coreIdentity.resource = std::move(*uri);
-		} else if (request.backup.identity.opaqueId) {
+			coreIdentity = EditorDocumentIdentity::FromResource(std::move(*uri));
+		} else if (request.backup->identity.OpaqueId()) {
 			if (!IsValidEditorExternalId(
-					*request.backup.identity.opaqueId, kMaxEditorOpaqueDocumentIdLength)) {
-				return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+					*request.backup->identity.OpaqueId(), kMaxEditorOpaqueDocumentIdLength)) {
+				return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 			}
-			coreIdentity.opaqueId = *request.backup.identity.opaqueId;
+			coreIdentity = EditorDocumentIdentity::FromOpaque(*request.backup->identity.OpaqueId());
 		} else {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+			return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 		}
 		if (!coreIdentity.IsValid()) {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+			return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 		}
 
 		std::wstring decoded;
-		if (!DecodeUtf8(request.backup.content, decoded)) {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+		if (!DecodeUtf8(request.backup->content, decoded)) {
+			return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 		}
 		auto prepared = std::make_unique<PreparedDocument>(
-			request, coreIdentity, m_document.m_cDocLineMgr.GetMemoryResource());
-		prepared->filePath = std::move(filePath);
-		prepared->metadata = *metadata;
+			request, std::move(filePath), *metadata, m_document.m_cDocLineMgr.GetMemoryResource());
 		if (!CDocEditAgent(&prepared->lines).AppendDecodedLines(decoded)) {
-			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+			return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 		}
 
-		auto resultIdentity = prepared->coreIdentity;
 		m_prepared = std::move(prepared);
 		return {
-			.status = EEditorWorkingCopyRecoveryStatus::Prepared,
-			.coreIdentity = std::move(resultIdentity),
+			EEditorWorkingCopyRecoveryStatus::Prepared,
+			std::move(coreIdentity),
 		};
 	}
 	catch (const std::exception&) {
 		m_prepared.reset();
-		return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
+		return { EEditorWorkingCopyRecoveryStatus::Failed, std::nullopt };
 	}
 }
 

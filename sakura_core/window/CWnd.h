@@ -19,7 +19,7 @@
 #define SAKURA_CWND_86C8E4DA_7921_4D79_A481_E3AB0557D767_H_
 #pragma once
 
-#include <Windows.h>
+#include "cxx/WindowMessage.hpp"
 
 /*-----------------------------------------------------------------------
 クラスの宣言
@@ -39,11 +39,12 @@ class CWnd
 
 	using Me = CWnd;
 
-protected:
-	friend LRESULT CALLBACK CWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam );
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long param);
+
 public:
 	/* Constructors */
-	CWnd(const WCHAR* pszInheritanceAppend = L"");
+	explicit CWnd(const WCHAR* pszInheritanceAppend = L"");
 	CWnd(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CWnd(Me&&) noexcept = delete;
@@ -65,9 +66,10 @@ public:
 		LPCWSTR		lpszClassName	// Pointer to a null-terminated string or is an atom.
 	);
 
-	//ウィンドウ作成
-	HWND Create(
-		HWND		hwndParent,
+	//! Create one registered window on the calling thread. Binding is in place
+	//! for WM_NCCREATE and is removed on rejection or native destruction.
+	cxx::WindowMessage::Handle Create(
+		cxx::WindowMessage::Handle hwndParent,
 		DWORD		dwExStyle,		// extended window style
 		LPCWSTR		lpszClassName,	// Pointer to a null-terminated string or is an atom.
 		LPCWSTR		lpWindowName,	// pointer to window name
@@ -79,13 +81,13 @@ public:
 		HMENU		hMenu			// handle to menu, or child-window identifier
 	);
 
-	virtual LRESULT DispatchEvent( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );/* メッセージ配送 */
+	virtual LRESULT DispatchEvent( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp );/* メッセージ配送 */
 protected:
 	/* 仮想関数 */
-	virtual LRESULT DispatchEvent_WM_APP( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );/* アプリケーション定義のメッセージ(WM_APP <= msg <= 0xBFFF) */
+	virtual LRESULT DispatchEvent_WM_APP( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp );/* アプリケーション定義のメッセージ(WM_APP <= msg <= 0xBFFF) */
 
 	/* 仮想関数 メッセージ処理(デフォルト動作) */
-	#define DECLH(method) LRESULT method( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp ){return CallDefWndProc( hwnd, msg, wp, lp );}
+	#define DECLH(method) LRESULT method( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp ){return CallDefWndProc( hwnd, msg, wp, lp );}
 	virtual DECLH( OnCommand		);	// WM_COMMAND
 	virtual DECLH( OnPaint			);	// WM_PAINT
 	virtual DECLH( OnLButtonDown	);	// WM_LBUTTONDOWN
@@ -103,25 +105,28 @@ protected:
 	virtual DECLH( OnDrawItem		);	// WM_DRAWITEM	// 2006.02.01 ryoji
 	virtual DECLH( OnCaptureChanged	);	// WM_CAPTURECHANGED	// 2006.11.30 ryoji
 
+	#undef DECLH
+
 	/* デフォルトメッセージ処理 */
-	virtual LRESULT CallDefWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );
+	virtual LRESULT CallDefWndProc( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp );
 
 public:
 	//インターフェース
-	HWND GetHwnd() const{ return m_hWnd; }
-	HWND GetParentHwnd() const{ return m_hwndParent; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_hWnd; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetParentHwnd() const noexcept { return m_hwndParent; }
 	HINSTANCE GetAppInstance() const{ return m_hInstance; }
-
-	//特殊インターフェース (使用は好ましくない)
-	void _SetHwnd(HWND hwnd){ m_hWnd = hwnd; }
 
 	//ウィンドウ標準操作
 	void DestroyWindow();
 
+protected:
+	//! Used by derived classes which complete their own WM_DESTROY processing early.
+	void DetachWindow() noexcept;
+
 private: // 2002/2/10 aroka アクセス権変更
 	HINSTANCE	m_hInstance = nullptr;	// アプリケーションインスタンスのハンドル
-	HWND		m_hwndParent = nullptr;	// オーナーウィンドウのハンドル
-	HWND		m_hWnd = nullptr;		// このダイアログのハンドル
+	cxx::WindowMessage::Handle m_hwndParent = nullptr;	// オーナーウィンドウのハンドル
+	cxx::WindowMessage::Handle m_hWnd = nullptr;		// このダイアログのハンドル
 #ifdef _DEBUG
 	WCHAR		m_szClassInheritances[1024];
 #endif

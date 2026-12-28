@@ -113,14 +113,13 @@ CSenpReadonlyOwnerTarget::CSenpReadonlyOwnerTarget(senp::ContributionOwnerIdenti
 	  m_toolReads(toolReads),
 	  m_lifetime(std::make_shared<CSenpReadonlyOwnerTarget*>(this))
 {
-	if (!ExtensionId(m_owner.extensionId, m_scope.extensionId)) {
+	std::string extensionId;
+	if (!ExtensionId(m_owner.ExtensionId(), extensionId)) {
 		m_revoked = true;
 		m_state = SenpReadonlyOwnerTargetState::Invalid;
 		return;
 	}
-	m_scope.ownerGeneration = m_owner.generation;
-	m_scope.workspaceRevision = m_owner.workspaceRevision;
-	m_scope.accountGeneration = m_owner.accountGeneration;
+	m_scope = { std::move(extensionId), m_owner.Generation(), m_owner.WorkspaceRevision(), m_owner.AccountGeneration() };
 	if (const auto stock = ::GetStockObject(DEFAULT_GUI_FONT))
 		(void)::GetObjectW(stock, sizeof(m_font), &m_font);
 }
@@ -129,9 +128,9 @@ CSenpReadonlyOwnerTarget::~CSenpReadonlyOwnerTarget() { Revoke(); }
 
 bool CSenpReadonlyOwnerTarget::Matches(const senp::effect::OperationContext& context) const noexcept
 {
-	return !m_revoked && context.ownerGeneration == m_owner.generation
-		&& context.workspaceRevision == m_owner.workspaceRevision
-		&& context.accountGeneration == m_owner.accountGeneration
+	return !m_revoked && context.ownerGeneration == m_owner.Generation()
+		&& context.workspaceRevision == m_owner.WorkspaceRevision()
+		&& context.accountGeneration == m_owner.AccountGeneration()
 		&& context.requestGeneration > 0 && !context.operationId.empty();
 }
 
@@ -191,8 +190,8 @@ bool CSenpReadonlyOwnerTarget::PublishDocument(const senp::effect::OperationCont
 		m_state = SenpReadonlyOwnerTargetState::EditorOpenFailed;
 		const auto registered = m_editors.Workbench().Open(m_scope, document.resourceId, document.title);
 		if (registered.status != SenpReadonlyStatus::Succeeded) return false;
-		EditorRegistration registration(m_editors, registered.inputId);
-		const auto* input = m_editors.Workbench().Find(registered.inputId);
+		EditorRegistration registration(m_editors, registered.InputId());
+		const auto* input = m_editors.Workbench().Find(registered.InputId());
 		if (!input) return false;
 		m_state = SenpReadonlyOwnerTargetState::ModelBeginFailed;
 		const auto surface = m_firstSurfaceId + static_cast<rendering::FrameSurfaceId>(m_surfaceBlocks++) * 32;
@@ -222,13 +221,13 @@ bool CSenpReadonlyOwnerTarget::PublishDocument(const senp::effect::OperationCont
 		});
 		if (opened.status != SenpReadonlyStatus::Reused)
 			{ m_state = SenpReadonlyOwnerTargetState::EditorOpenFailed; return false; }
-		value->inputId = opened.inputId;
+		value->inputId = opened.InputId();
 		m_state = SenpReadonlyOwnerTargetState::EditorStoreFailed;
 		if (!m_documents.emplace(value->model.Input().resourceId, value).second) {
 			m_state = SenpReadonlyOwnerTargetState::EditorStoreFailed; return false;
 		}
 		m_state = SenpReadonlyOwnerTargetState::EditorShowFailed;
-		if (m_editors.Show(opened.inputId, true) != SenpReadonlyStatus::Succeeded) {
+		if (m_editors.Show(opened.InputId(), true) != SenpReadonlyStatus::Succeeded) {
 			ReapClosed(); return false;
 		}
 		registration.Release();
@@ -416,7 +415,7 @@ void CSenpReadonlyOwnerTarget::SettleText() noexcept
 		host.FailText(request, senp::TextResourceEnd::Failed);
 		return;
 	}
-	switch (answer->Chunk()->result) {
+	switch (answer->Chunk()->Result()) {
 	case senp::TextResourceResult::Accepted:
 		// The store's own chunk, whole. Whether it fits what the surface already
 		// holds is the view's judgement, not this one's.

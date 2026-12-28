@@ -28,6 +28,7 @@
 #include "util/shell.h"
 #include "util/window.h"
 #include <memory>
+#include <optional>
 #include "apiwrap/StdControl.h"
 #include "sakura_rc.h"
 #include "sakura.hh"
@@ -52,63 +53,46 @@ static const DWORD p_helpids[] = {	//10800
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropKeyword::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+bool CPropKeyword::EditTypeKeywords(cxx::WindowMessage::Handle owner,
+	std::span<int, MAX_KEYWORDSET_PER_TYPE> sets, const WCHAR* name, const WCHAR* extensions)
 {
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropKeyword::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
-INT_PTR CALLBACK CPropKeyword::DlgProc_dialog(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc2( reinterpret_cast<pDispatchPage>(&CPropKeyword::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
+	m_sheet.m_hwndParent = ::GetParent(owner);
+	if (!m_sheet.InitData(sets.data(), name, extensions)) return false;
+	if (ShowStandalone(owner, IDD_PROP_KEYWORD) != IDOK) return false;
+	if (!CShareDataLockCounter::WaitUntilUnlocked(m_sheet.ParentWindow())) return false;
+	return m_sheet.ApplyData(sets.data());
 }
 
 /* Keyword メッセージ処理 */
-INT_PTR CPropKeyword::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+INT_PTR CPropKeyword::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD				wNotifyCode;
 	WORD				wID;
-	HWND				hwndCtl;
-	NMHDR*				pNMHDR;
+	cxx::WindowMessage::Handle hwndCtl;
+	const auto* pNMHDR = event.Notification();
 	int					nIndex1;
 	LV_COLUMN			lvc;
-	LV_ITEM*			plvi;
-	static HWND			hwndCOMBO_SET;
-	static HWND			hwndLIST_KEYWORD;
+	// 独立ダイアログも同じプロシージャを使うため、通知元のページで毎回解決する。
+	const auto hwndCOMBO_SET = ::GetDlgItem(hwndDlg, IDC_COMBO_SET);
+	const auto hwndLIST_KEYWORD = ::GetDlgItem(hwndDlg, IDC_LIST_KEYWORD);
 	RECT				rc;
 	CDlgInput1			cDlgInput1;
 	wchar_t				szKeyWord[MAX_KEYWORDLEN + 1];
 	LONG_PTR			lStyle;
-	LV_DISPINFO*		plvdi;
-	LV_KEYDOWN*			pnkd;
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Keyword */
 		if( wParam == IDOK ){ // 独立ウィンドウ
-			if( 0 <= m_nKeywordSet1 ){
+			if( 0 <= m_sheet.m_nKeywordSet1 ){
 				// タイプ別設定のものを表示
-				m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx = m_nKeywordSet1;
+				m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx = m_sheet.m_nKeywordSet1;
 			}else{
 				// -1だったら共通設定で最後に表示したものを維持する
 			}
 		}
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 		if( wParam == IDOK ){ // 独立ウィンドウ
 			hwndCtl = ::GetDlgItem( hwndDlg, IDOK );
 			RECT btnRect;
@@ -129,9 +113,6 @@ INT_PTR CPropKeyword::DispatchEvent(
 			ShowWindow( hwndCtl, SW_HIDE );
 		}
 
-		/* コントロールのハンドルを取得 */
-		hwndCOMBO_SET = ::GetDlgItem( hwndDlg, IDC_COMBO_SET );
-		hwndLIST_KEYWORD = ::GetDlgItem( hwndDlg, IDC_LIST_KEYWORD );
 		::GetWindowRect( hwndLIST_KEYWORD, &rc );
 		lvc.mask = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
 		lvc.fmt = LVCFMT_LEFT;
@@ -144,16 +125,11 @@ INT_PTR CPropKeyword::DispatchEvent(
 		::SetWindowLongPtr( hwndLIST_KEYWORD, GWL_STYLE, lStyle | LVS_SHOWSELALWAYS );
 
 		/* コントロール更新のタイミング用のタイマーを起動 */
-		::SetTimer( hwndDlg, 1, 300, nullptr );
+		StartPageRefresh(hwndDlg, m_keywordRefresh);
 
 		return TRUE;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
-		pnkd = (LV_KEYDOWN *)lParam;
-		plvdi = (LV_DISPINFO*)lParam;
-		plvi = &plvdi->item;
-
 		if( hwndLIST_KEYWORD == pNMHDR->hwndFrom ){
 			switch( pNMHDR->code ){
 			case NM_DBLCLK:
@@ -162,22 +138,10 @@ INT_PTR CPropKeyword::DispatchEvent(
 				Edit_List_KeyWord( hwndDlg, hwndLIST_KEYWORD );
 				return TRUE;
 			case LVN_BEGINLABELEDIT:
+			case LVN_ENDLABELEDIT: {
+				const auto* plvi = &reinterpret_cast<const NMLVDISPINFOW*>(pNMHDR)->item;
 #ifdef _DEBUG
-				MYTRACE( L"LVN_BEGINLABELEDIT\n" );
-												MYTRACE( L"	plvi->mask =[%xh]\n", plvi->mask );
-												MYTRACE( L"	plvi->iItem =[%d]\n", plvi->iItem );
-												MYTRACE( L"	plvi->iSubItem =[%d]\n", plvi->iSubItem );
-				if (plvi->mask & LVIF_STATE)	MYTRACE( L"	plvi->state =[%xf]\n", plvi->state );
-												MYTRACE( L"	plvi->stateMask =[%xh]\n", plvi->stateMask );
-				if (plvi->mask & LVIF_TEXT)		MYTRACE( L"	plvi->pszText =[%s]\n", plvi->pszText );
-												MYTRACE( L"	plvi->cchTextMax=[%d]\n", plvi->cchTextMax );
-				if (plvi->mask & LVIF_IMAGE)	MYTRACE( L"	plvi->iImage=[%d]\n", plvi->iImage );
-				if (plvi->mask & LVIF_PARAM)	MYTRACE( L"	plvi->lParam=[%xh(%d)]\n", plvi->lParam, plvi->lParam );
-#endif
-				return TRUE;
-			case LVN_ENDLABELEDIT:
-#ifdef _DEBUG
-				MYTRACE( L"LVN_ENDLABELEDIT\n" );
+				MYTRACE( L"%ls\n", pNMHDR->code == LVN_BEGINLABELEDIT ? L"LVN_BEGINLABELEDIT" : L"LVN_ENDLABELEDIT" );
 												MYTRACE( L"	plvi->mask =[%xh]\n", plvi->mask );
 												MYTRACE( L"	plvi->iItem =[%d]\n", plvi->iItem );
 												MYTRACE( L"	plvi->iSubItem =[%d]\n", plvi->iSubItem );
@@ -188,7 +152,7 @@ INT_PTR CPropKeyword::DispatchEvent(
 				if (plvi->mask & LVIF_IMAGE)	MYTRACE( L"	plvi->iImage=[%d]\n", plvi->iImage );
 				if (plvi->mask & LVIF_PARAM)	MYTRACE( L"	plvi->lParam=[%xh(%d)]\n", plvi->lParam, plvi->lParam );
 #endif
-				if( nullptr == plvi->pszText ){
+				if (pNMHDR->code == LVN_BEGINLABELEDIT || !plvi->pszText) {
 					return TRUE;
 				}
 				if( plvi->pszText[0] != L'\0' ){
@@ -212,9 +176,10 @@ INT_PTR CPropKeyword::DispatchEvent(
 				ListView_SetItemState( hwndLIST_KEYWORD, plvi->iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
 
 				return TRUE;
+			}
 			case LVN_KEYDOWN:
 //				MYTRACE( L"LVN_KEYDOWN\n" );
-				switch( pnkd->wVKey ){
+				switch (reinterpret_cast<const NMLVKEYDOWN*>(pNMHDR)->wVKey) {
 				case VK_DELETE:
 					/* リスト中で選択されているキーワードを削除する */
 					Delete_List_KeyWord( hwndDlg, hwndLIST_KEYWORD );
@@ -237,12 +202,11 @@ INT_PTR CPropKeyword::DispatchEvent(
 				return TRUE;
 			case PSN_KILLACTIVE:
 				DEBUG_TRACE( L"Keyword PSN_KILLACTIVE\n" );
-				/* ダイアログデータの取得 Keyword */
-				GetData( hwndDlg );
+				// 各操作が編集用の設定へ即時反映するため、離脱時の転記は不要。
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_KEYWORD;
+				ActivatePage(ID_PROPCOM_PAGENUM_KEYWORD);
 				return TRUE;
 			default:
 				break;
@@ -252,7 +216,7 @@ INT_PTR CPropKeyword::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode = HIWORD(wParam);	/* 通知コード */
 		wID = LOWORD(wParam);			/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl = (HWND) lParam;		/* コントロールのハンドル */
+		hwndCtl = cxx::WindowMessage::Sender(lParam);		/* コントロールのハンドル */
 		if( hwndCOMBO_SET == hwndCtl){
 			switch( wNotifyCode ){
 			case CBN_SELCHANGE:
@@ -305,38 +269,24 @@ INT_PTR CPropKeyword::DispatchEvent(
 						}
 						/* 削除対象のセットを使用しているファイルタイプを列挙 */
 						std::wstring strLabel;
-						for( size_t i = 0; i < m_Types_nKeyWordSetIdx.size() ; ++i ){
-							// 2002/04/25 YAZAKI STypeConfig全体を保持する必要はないし、m_pShareDataを直接見ても問題ない。
-							for( int k = 0; k < MAX_KEYWORDSET_PER_TYPE; k++ ){
-								if( nIndex1 == m_Types_nKeyWordSetIdx[i].index[k] ){
-									std::wstring name;
-									std::wstring exts;
-									bool bAdd = false;
-									if( m_Types_nKeyWordSetIdx[i].typeId == -1 ){
-										// タイプ別一時表示
-										name = L"(Temp)";
-										name += m_tempTypeName;
-										exts = m_tempTypeExts;
-										bAdd = true;
-									}else{
-										const STypeConfigMini* type = nullptr;
-										CTypeConfig typeConfig = CDocTypeManager().GetDocumentTypeOfId( m_Types_nKeyWordSetIdx[i].typeId );
-										if( CDocTypeManager().GetTypeConfigMini( typeConfig, &type ) ){
-											name = type->m_szTypeName;
-											exts = type->m_szTypeExts;
-											bAdd = true;
-										}
-									}
-									if( bAdd ){
-										strLabel += L"・";
-										strLabel += name;
-										strLabel +=  L"(";
-										strLabel += exts;
-										strLabel += L")\n";
-									}
-									break;
-								}
+						CDocTypeManager types;
+						for (const auto& assignment : m_sheet.m_keywordAssignments) {
+							if (!assignment.Uses(nIndex1)) continue;
+							if (assignment.IsTemporary()) {
+								strLabel += L"・(Temp)";
+								strLabel += m_sheet.m_tempTypeName;
+								strLabel += L"(";
+								strLabel += m_sheet.m_tempTypeExts;
+							} else {
+								const STypeConfigMini* type = nullptr;
+								const auto index = types.GetDocumentTypeOfId(assignment.TypeId());
+								if (!types.GetTypeConfigMini(index, &type)) continue;
+								strLabel += L"・";
+								strLabel += type->Name();
+								strLabel += L"(";
+								strLabel += type->Extensions();
 							}
+							strLabel += L")\n";
 						}
 						if( IDCANCEL == ::MYMESSAGEBOX(	hwndDlg, MB_OKCANCEL | MB_ICONQUESTION, GSTR_APPNAME,
 							LS(STR_PROPCOMKEYWORD_SETDEL),
@@ -346,17 +296,7 @@ INT_PTR CPropKeyword::DispatchEvent(
 							return TRUE;
 						}
 						/* 削除対象のセットを使用しているファイルタイプのセットをクリア */
-						for( size_t i = 0; i < m_Types_nKeyWordSetIdx.size(); ++i ){
-							// 2002/04/25 YAZAKI STypeConfig全体を保持する必要はない。
-							for( int j = 0; j < MAX_KEYWORDSET_PER_TYPE; j++ ){
-								if( nIndex1 == m_Types_nKeyWordSetIdx[i].index[j] ){
-									m_Types_nKeyWordSetIdx[i].index[j] = -1;
-								}
-								else if( nIndex1 < m_Types_nKeyWordSetIdx[i].index[j] ){
-									m_Types_nKeyWordSetIdx[i].index[j]--;
-								}
-							}
-						}
+						for (auto& assignment : m_sheet.m_keywordAssignments) assignment.Remove(nIndex1);
 						/* ｎ番目のセットを削除 */
 						m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.DelKeyWordSet( m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx );
 						/* ダイアログデータの設定 Keyword */
@@ -459,25 +399,13 @@ INT_PTR CPropKeyword::DispatchEvent(
 		break;
 
 	case WM_DESTROY:
-		::KillTimer( hwndDlg, 1 );
+		m_keywordRefresh.Stop();
 		break;
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -485,76 +413,59 @@ INT_PTR CPropKeyword::DispatchEvent(
 	return FALSE;
 }
 
-/* リスト中で選択されているキーワードを編集する */
-void CPropKeyword::Edit_List_KeyWord( HWND hwndDlg, HWND hwndLIST_KEYWORD )
+namespace {
+std::optional<LVITEMW> SelectedKeyword(cxx::WindowMessage::Handle list)
 {
-	int			nIndex1;
-	LV_ITEM		lvi;
-	wchar_t		szKeyWord[MAX_KEYWORDLEN + 1];
-	CDlgInput1	cDlgInput1;
-
-	nIndex1 = ListView_GetNextItem( hwndLIST_KEYWORD, -1, LVNI_ALL | LVNI_SELECTED );
-	if( -1 == nIndex1 ){
-		return;
-	}
-	lvi.mask = LVIF_PARAM;
-	lvi.iItem = nIndex1;
-	lvi.iSubItem = 0;
-	ListView_GetItem( hwndLIST_KEYWORD, &lvi );
-
-	/* ｎ番目のセットのｍ番目のキーワードを返す */
-	wcscpy( szKeyWord, m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.GetKeyWord( m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx, lvi.lParam ) );
-
-	/* モードレスダイアログの表示 */
-	if( !cDlgInput1.DoModal( G_AppInstance(), hwndDlg, LS(STR_PROPCOMKEYWORD_KEYEDIT1), LS(STR_PROPCOMKEYWORD_KEYEDIT2), MAX_KEYWORDLEN, szKeyWord ) ){
-		return;
-	}
-	if( szKeyWord[0] != L'\0' ){
-		/* ｎ番目のセットにキーワードを編集 */
-		m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.UpdateKeyWord(
-			m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx,
-			lvi.lParam,
-			szKeyWord
-		);
-	}else{
-		/* ｎ番目のセットのｍ番目のキーワードを削除 */
-		m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.DelKeyWord( m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx, lvi.lParam );
-	}
-	/* ダイアログデータの設定 Keyword 指定キーワードセットの設定 */
-	SetKeyWordSet( hwndDlg, m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx );
-
-	ListView_SetItemState( hwndLIST_KEYWORD, nIndex1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
-	return;
+	LVITEMW row{};
+	row.iItem = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+	row.mask = LVIF_PARAM;
+	if (row.iItem < 0 || !ListView_GetItem(list, &row)) return std::nullopt;
+	return row;
+}
 }
 
-/* リスト中で選択されているキーワードを削除する */
-void CPropKeyword::Delete_List_KeyWord( HWND hwndDlg, HWND hwndLIST_KEYWORD )
+void CPropKeyword::Edit_List_KeyWord(cxx::WindowMessage::Handle dialog, cxx::WindowMessage::Handle list)
 {
-	int			nIndex1;
-	LV_ITEM		lvi;
-
-	nIndex1 = ListView_GetNextItem( hwndLIST_KEYWORD, -1, LVNI_ALL | LVNI_SELECTED );
-	if( -1 == nIndex1 ){
-		return;
+	const auto row = SelectedKeyword(list);
+	if (!row) return;
+	auto& keywords = m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr;
+	const auto set = keywords.m_nCurrentKeyWordSetIdx;
+	const auto* keyword = keywords.GetKeyWord(set, row->lParam);
+	if (!keyword) return;
+	// A nested dialog can change the active set or move entries in the
+	// shared buffer. Keep the original value, never the borrowed pointer.
+	const std::wstring before(keyword);
+	wchar_t text[MAX_KEYWORDLEN + 1]{};
+	wcscpy_s(text, before.c_str());
+	CDlgInput1 prompt;
+	if (!prompt.DoModal(G_AppInstance(), dialog, LS(STR_PROPCOMKEYWORD_KEYEDIT1),
+		LS(STR_PROPCOMKEYWORD_KEYEDIT2), MAX_KEYWORDLEN, text)) return;
+	if (set != keywords.m_nCurrentKeyWordSetIdx || !::IsWindow(list)) return;
+	const auto* current = keywords.GetKeyWord(set, row->lParam);
+	if (!current || before != current) return;
+	if (*text) {
+		keywords.UpdateKeyWord(set, row->lParam, text);
+	} else {
+		keywords.DelKeyWord(set, row->lParam);
 	}
-	lvi.mask = LVIF_PARAM;
-	lvi.iItem = nIndex1;
-	lvi.iSubItem = 0;
-	ListView_GetItem( hwndLIST_KEYWORD, &lvi );
-	/* ｎ番目のセットのｍ番目のキーワードを削除 */
-	m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.DelKeyWord( m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx, lvi.lParam );
-	/* ダイアログデータの設定 Keyword 指定キーワードセットの設定 */
-	SetKeyWordSet( hwndDlg, m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx );
-	ListView_SetItemState( hwndLIST_KEYWORD, nIndex1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
+	SetKeyWordSet(dialog, set);
+	ListView_SetItemState(list, row->iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+}
 
-	//キーワード数を表示する。
-	DispKeywordCount( hwndDlg );
-
-	return;
+void CPropKeyword::Delete_List_KeyWord(cxx::WindowMessage::Handle dialog, cxx::WindowMessage::Handle list)
+{
+	const auto row = SelectedKeyword(list);
+	if (!row) return;
+	auto& keywords = m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr;
+	const auto set = keywords.m_nCurrentKeyWordSetIdx;
+	if (keywords.DelKeyWord(set, row->lParam) != 0) return;
+	SetKeyWordSet(dialog, set);
+	ListView_SetItemState(list, row->iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+	DispKeywordCount(dialog);
 }
 
 /* リスト中のキーワードをインポートする */
-void CPropKeyword::Import_List_KeyWord( HWND hwndDlg, [[maybe_unused]] HWND hwndLIST_KEYWORD )
+void CPropKeyword::Import_List_KeyWord( cxx::WindowMessage::Handle hwndDlg, [[maybe_unused]] cxx::WindowMessage::Handle hwndLIST_KEYWORD )
 {
 	bool	bCase = false;
 	int		nIdx = m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx;
@@ -573,7 +484,7 @@ void CPropKeyword::Import_List_KeyWord( HWND hwndDlg, [[maybe_unused]] HWND hwnd
 }
 
 /* リスト中のキーワードをエクスポートする */
-void CPropKeyword::Export_List_KeyWord( HWND hwndDlg, [[maybe_unused]] HWND hwndLIST_KEYWORD )
+void CPropKeyword::Export_List_KeyWord( cxx::WindowMessage::Handle hwndDlg, [[maybe_unused]] cxx::WindowMessage::Handle hwndLIST_KEYWORD )
 {
 	/* ダイアログデータの設定 Keyword 指定キーワードセットの設定 */
 	SetKeyWordSet( hwndDlg, m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx );
@@ -589,7 +500,7 @@ void CPropKeyword::Export_List_KeyWord( HWND hwndDlg, [[maybe_unused]] HWND hwnd
 }
 
 //! キーワードを整頓する
-void CPropKeyword::Clean_List_KeyWord( HWND hwndDlg, [[maybe_unused]] HWND hwndLIST_KEYWORD )
+void CPropKeyword::Clean_List_KeyWord( cxx::WindowMessage::Handle hwndDlg, [[maybe_unused]] cxx::WindowMessage::Handle hwndLIST_KEYWORD )
 {
 	if( IDYES == ::MessageBox( hwndDlg, LS(STR_PROPCOMKEYWORD_DEL),
 			GSTR_APPNAME, MB_YESNO | MB_ICONQUESTION ) ){	// 2009.03.26 ryoji MB_ICONSTOP->MB_ICONQUESTION
@@ -599,16 +510,13 @@ void CPropKeyword::Clean_List_KeyWord( HWND hwndDlg, [[maybe_unused]] HWND hwndL
 }
 
 /* ダイアログデータの設定 Keyword */
-void CPropKeyword::SetData( HWND hwndDlg )
+void CPropKeyword::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	int		i;
-	HWND	hwndWork;
-
 	/* セット名コンボボックスの値セット */
-	hwndWork = ::GetDlgItem( hwndDlg, IDC_COMBO_SET );
+	const auto hwndWork = ::GetDlgItem( hwndDlg, IDC_COMBO_SET );
 	ApiWrap::Combo_ResetContent( hwndWork );  /* コンボボックスを空にする */
 	if( 0 < m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nKeyWordSetNum ){
-		for( i = 0; i < m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nKeyWordSetNum; ++i ){
+		for( int i = 0; i < m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nKeyWordSetNum; ++i ){
 			ApiWrap::Combo_AddString( hwndWork, m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.GetTypeName( i ) );
 		}
 		/* セット名コンボボックスのデフォルト選択 */
@@ -625,11 +533,10 @@ void CPropKeyword::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの設定 Keyword 指定キーワードセットの設定 */
-void CPropKeyword::SetKeyWordSet( HWND hwndDlg, int nIdx )
+void CPropKeyword::SetKeyWordSet( cxx::WindowMessage::Handle hwndDlg, int nIdx )
 {
 	int		i;
 	int		nNum;
-	HWND	hwndList;
 	LV_ITEM	lvi;
 
 	::SendMessage( hwndDlg, WM_SETREDRAW, FALSE, 0 );
@@ -670,7 +577,7 @@ void CPropKeyword::SetKeyWordSet( HWND hwndDlg, int nIdx )
 
 	/* ｎ番目のセットのキーワードの数を返す */
 	nNum = m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.GetKeyWordNum( nIdx );
-	hwndList = ::GetDlgItem( hwndDlg, IDC_LIST_KEYWORD );
+	const auto hwndList = ::GetDlgItem( hwndDlg, IDC_LIST_KEYWORD );
 
 	for( i = 0; i < nNum; ++i ){
 		/* ｎ番目のセットのｍ番目のキーワードを返す */
@@ -694,20 +601,14 @@ void CPropKeyword::SetKeyWordSet( HWND hwndDlg, int nIdx )
 	return;
 }
 
-/* ダイアログデータの取得 Keyword */
-int CPropKeyword::GetData( [[maybe_unused]] HWND hwndDlg )
-{
-	return TRUE;
-}
 
 //キーワード数を表示する。
-void CPropKeyword::DispKeywordCount( HWND hwndDlg )
+void CPropKeyword::DispKeywordCount( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND	hwndList;
 	int		n;
 	WCHAR szCount[ 256 ];
 
-	hwndList = ::GetDlgItem( hwndDlg, IDC_LIST_KEYWORD );
+	const auto hwndList = ::GetDlgItem( hwndDlg, IDC_LIST_KEYWORD );
 	n = ListView_GetItemCount( hwndList );
 	if( n < 0 ) n = 0;
 

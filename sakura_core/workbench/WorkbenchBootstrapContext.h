@@ -17,25 +17,41 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace workbench {
 
-//! A bootstrap request is resolved once, before a native workbench window is
-//! created. It contains no raw path and performs no filesystem work.
-struct WorkbenchBootstrapRequest final {
+class WorkbenchBootstrapResult;
+
+//! Only the two explicit workspace arguments can establish workspace identity.
+//! Document and terminal URIs may accompany an empty workspace.
+struct WorkbenchLaunchTargets final {
+	const std::optional<platform::uri::Uri> explicitFolderUri{};
+	const std::optional<platform::uri::Uri> explicitWorkspaceConfigUri{};
+	const std::vector<config::WorkspaceFolderDescriptor> workspaceFolders{};
+	const std::optional<platform::uri::Uri> initialDocumentUri{};
+	const std::optional<platform::uri::Uri> terminalLaunchDirectoryUri{};
+};
+
+//! Pinned control authority, selected user-data profile and window identity
+//! travel together. Resolution consumes them without copying profile roots.
+class WorkbenchBootstrapRequest final {
+public:
+	WorkbenchBootstrapRequest(platform::profiles::ProfileBootstrapSnapshot control,
+		platform::profiles::UserDataProfileBootstrapSnapshot selected, std::wstring window)
+		: controlProfile(std::move(control)), userDataProfile(std::move(selected)),
+		  windowInstanceIdentity(std::move(window)) {}
+
+private:
+	friend WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(
+		WorkbenchBootstrapRequest request, const WorkbenchLaunchTargets& targets);
 	//! Pinned control-process authority and its legacy control-owned resources.
-	//! This is not the selected VS Code-compatible user-data profile.
 	platform::profiles::ProfileBootstrapSnapshot controlProfile;
-	//! Selected user-data profile and URI-only resources.  This must be pinned to
+	//! Selected user-data profile and URI-only resources. This must be pinned to
 	//! controlProfile's authority identity and generation.
 	platform::profiles::UserDataProfileBootstrapSnapshot userDataProfile;
 	std::wstring windowInstanceIdentity;
-	std::optional<platform::uri::Uri> explicitFolderUri;
-	std::optional<platform::uri::Uri> explicitWorkspaceConfigUri;
-	std::vector<config::WorkspaceFolderDescriptor> workspaceFolders;
-	std::optional<platform::uri::Uri> initialDocumentUri;
-	std::optional<platform::uri::Uri> terminalLaunchDirectoryUri;
 };
 
 //! Every bootstrap resolution ends in one typed terminal state.
@@ -51,9 +67,8 @@ enum class EWorkbenchBootstrapStatus : std::uint8_t {
 	DuplicateWorkspaceFolderIdentity,
 	InvalidInitialDocumentUri,
 	InvalidTerminalLaunchDirectoryUri,
+	ContextTaken,
 };
-
-struct WorkbenchBootstrapResult;
 
 //! The workbench's stable startup boundary. Workspace identity is determined
 //! only by the explicit folder or workspace request. In particular, opening a
@@ -87,18 +102,37 @@ private:
 	std::optional<platform::uri::Uri> m_initialDocumentUri;
 	std::optional<platform::uri::Uri> m_terminalLaunchDirectoryUri;
 
-	friend WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(WorkbenchBootstrapRequest request);
+	friend WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(
+		WorkbenchBootstrapRequest request, const WorkbenchLaunchTargets& targets);
 };
 
-struct WorkbenchBootstrapResult final {
-	EWorkbenchBootstrapStatus status = EWorkbenchBootstrapStatus::InvalidProfileSnapshot;
-	std::optional<WorkbenchBootstrapContext> context;
+class WorkbenchBootstrapResult final {
+public:
+	[[nodiscard]] EWorkbenchBootstrapStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] bool Resolved() const noexcept { return m_context.has_value(); }
+	[[nodiscard]] const auto& Context() const & noexcept { return m_context; }
+	[[nodiscard]] WorkbenchBootstrapContext TakeContext() &&
+	{
+		auto context = std::move(m_context).value();
+		m_context.reset();
+		m_status = EWorkbenchBootstrapStatus::ContextTaken;
+		return context;
+	}
 
-	[[nodiscard]] bool Resolved() const noexcept;
+private:
+	friend WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(
+		WorkbenchBootstrapRequest request, const WorkbenchLaunchTargets& targets);
+	explicit WorkbenchBootstrapResult(EWorkbenchBootstrapStatus failure) : m_status(failure) {}
+	explicit WorkbenchBootstrapResult(WorkbenchBootstrapContext resolved)
+		: m_status(EWorkbenchBootstrapStatus::Resolved), m_context(std::move(resolved)) {}
+
+	EWorkbenchBootstrapStatus m_status;
+	std::optional<WorkbenchBootstrapContext> m_context;
 };
 
 //! Resolves a fully typed, immutable bootstrap context. No I/O, mutable
 //! service, current directory, or active document participates in resolution.
-[[nodiscard]] WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(WorkbenchBootstrapRequest request);
+[[nodiscard]] WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(
+	WorkbenchBootstrapRequest request, const WorkbenchLaunchTargets& targets = {});
 
 } // namespace workbench

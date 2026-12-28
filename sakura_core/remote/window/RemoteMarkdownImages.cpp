@@ -3,10 +3,12 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "remote/window/RemoteMarkdownImages.h"
+#include "remote/presentation/RemoteMarkdownImages.h"
 
 #include "markdown/MarkdownRemoteImageFetcher.h"
 #include "remote/identity/RemoteIdentity.h"
+
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <condition_variable>
 #include <mutex>
@@ -22,9 +24,9 @@ public:
 	RemoteImageFetchResult Fetch(std::wstring_view path,
 		const platform::request::IRequestCancellation* cancellation) override
 	{
-		if (!RemoteFiles::ValidPath(path)) return { ERemoteImageFetchOutcome::InvalidUrl };
+		if (!RemoteFiles::ValidPath(path)) return RemoteImageFetchResult{ ERemoteImageFetchOutcome::InvalidUrl };
 		std::unique_lock lock(m_mutex);
-		if (m_phase != Phase::Idle) return { ERemoteImageFetchOutcome::Cancelled };
+		if (m_phase != Phase::Idle) return RemoteImageFetchResult{ ERemoteImageFetchOutcome::Cancelled };
 		if (!m_deadline) m_deadline = Clock::now() + std::chrono::seconds(15);
 		m_path = path;
 		m_phase = Phase::Queued;
@@ -35,7 +37,7 @@ public:
 			if (cancelled || m_phase == Phase::Retired || Clock::now() >= *m_deadline) {
 				m_phase = Phase::Retired;
 				m_result = {};
-				return { ERemoteImageFetchOutcome::Cancelled };
+				return RemoteImageFetchResult{ ERemoteImageFetchOutcome::Cancelled };
 			}
 			if (m_phase == Phase::Ready) {
 				m_phase = Phase::Idle;
@@ -122,14 +124,16 @@ void RemoteMarkdownImages::Poll(std::wstring_view sourceUri)
 	constexpr std::size_t maximumBytes = 8U << 20;
 	m_read = m_files.Read(path, std::nullopt, maximumBytes,
 		[render = m_render, &session = m_session, path, epoch = m_epoch](RemoteContent content) {
-			RemoteImageFetchResult result;
-			if (content.Succeeded() && content.epoch == epoch && session.IsConnected()
-				&& content.version.Matches(session.Snapshot(), path) && !content.bytes.empty()) {
-				result.outcome = ERemoteImageFetchOutcome::Loaded;
-				result.bytes = std::make_shared<const std::vector<std::uint8_t>>(std::move(content.bytes));
-				if (path.size() >= 4 && _wcsicmp(path.c_str() + path.size() - 4, L".svg") == 0)
-					result.mediaType = L"image/svg+xml";
-			}
+			// Always settle the render, including allocation or snapshot failures.
+			// Finish ignores a late result after cancellation or a new epoch.
+			auto result = platform::foundation::CallbackBoundary::Invoke([&] {
+				if (!content.Succeeded() || content.epoch != epoch || !session.IsConnected()
+					|| !content.version.Matches(session.Snapshot(), path) || content.bytes.empty()) {
+					return RemoteImageFetchResult{};
+				}
+				const bool svg = path.size() >= 4 && _wcsicmp(path.c_str() + path.size() - 4, L".svg") == 0;
+				return RemoteImageFetchResult::FromBody(std::move(content.bytes), svg ? L"image/svg+xml" : L"");
+			}, []() noexcept { return RemoteImageFetchResult{}; });
 			render->Finish(std::move(result));
 		});
 }

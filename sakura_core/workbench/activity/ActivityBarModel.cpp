@@ -15,8 +15,6 @@
 namespace workbench::activity {
 namespace {
 
-constexpr int kDefaultDpi = 96;
-
 [[nodiscard]] int NonNegative(int value) noexcept
 {
 	return std::max(0, value);
@@ -26,7 +24,7 @@ constexpr int kDefaultDpi = 96;
 
 std::wstring FormatActivityBarBadge(int number)
 {
-	if (number <= 0) return {};
+	if (!ActivityBarNumberBadge(number).IsDisplayed()) return {};
 	if (number >= 1000) return std::to_wstring(number / 1000) + (number % 1000 == 0 ? L"K" : L"K+");
 	return std::to_wstring(number);
 }
@@ -36,7 +34,7 @@ void ActivityBarModel::SetViewContainerBadge(std::string_view id, std::optional<
 	if (id.empty()) return;
 	// Upstream hides a badge at zero or below rather than drawing "0", so a
 	// non-positive count is stored as no badge at all.
-	if (!badge || badge->Number() <= 0) {
+	if (!badge || !badge->IsDisplayed()) {
 		if (const auto it = m_badges.find(id); it != m_badges.end()) m_badges.erase(it);
 		return;
 	}
@@ -58,37 +56,37 @@ void ActivityBarModel::SetEntries(std::vector<ActivityBarEntry> entries, std::ws
 	// Identity, not position, decides what survives: an extension that reconnects re-sends the
 	// same container id, and the user must not lose the selected container because a different
 	// extension happened to register earlier this time.
-	const std::string selected(IdAt(m_selected));
-	const std::string hovered(IdAt(m_hovered));
-	const std::string pressed(IdAt(m_pressed));
-	const std::string focused(IdAt(m_focused));
+	const auto selected = IdAt(m_selected);
+	const auto hovered = IdAt(m_hovered);
+	const auto pressed = IdAt(m_pressed);
+	const auto focused = IdAt(m_focused);
 
-	std::erase_if(entries, [](const ActivityBarEntry& entry) { return entry.id.empty() || entry.id == kOverflowActivityId; });
+	std::erase_if(entries, [](const ActivityBarEntry& entry) {
+		return entry.Id().empty() || entry.Id() == kOverflowActivityId;
+	});
+	// Finish all allocations before publishing. The swap keeps old ids alive
+	// until each piece of interaction state has been resolved against the new list.
 	m_rendered.reserve(entries.size() + 1);
+	m_bounds.resize(entries.size());
 	m_overflowLabel = std::move(overflowLabel);
-	m_entries = std::move(entries);
-	m_bounds.assign(m_entries.size(), ActivityBarRect{});
+	m_entries.swap(entries);
 
 	m_selected = ResolveInteractive(selected);
+	if (m_selected < m_entries.size() && m_entries[m_selected].IsGlobalAction()) m_selected = kNoIndex;
 	m_hovered = ResolveInteractive(hovered);
 	m_pressed = ResolveInteractive(pressed);
 	m_focused = ResolveInteractive(focused);
 	Reflow();
 }
 
-void ActivityBarModel::SetViewport(int widthPixels, int heightPixels, unsigned int dpi) noexcept
-{
-	m_widthPixels = NonNegative(widthPixels);
-	m_heightPixels = NonNegative(heightPixels);
-	m_dpi = dpi == 0 ? kDefaultDpi : dpi;
-	Reflow();
-}
-
-void ActivityBarModel::SetViewport(int widthPixels, int heightPixels,
+void ActivityBarModel::SetViewport(int width, int height,
 	ActivityBarOrientation orientation, unsigned int dpi) noexcept
 {
 	m_orientation = orientation;
-	SetViewport(widthPixels, heightPixels, dpi);
+	m_widthPixels = NonNegative(width);
+	m_heightPixels = NonNegative(height);
+	m_dpi = dpi == 0 ? kDefaultDpi : dpi;
+	Reflow();
 }
 
 void ActivityBarModel::SetOrientation(ActivityBarOrientation orientation) noexcept
@@ -103,7 +101,7 @@ std::size_t ActivityBarModel::IndexOf(std::string_view id) const noexcept
 	if (id.empty()) return kNoIndex;
 	if (id == kOverflowActivityId) return HasOverflow() ? m_entries.size() : kNoIndex;
 	for (std::size_t index = 0; index < m_entries.size(); ++index) {
-		if (m_entries[index].id == id) return index;
+		if (m_entries[index].Id() == id) return index;
 	}
 	return kNoIndex;
 }
@@ -111,7 +109,7 @@ std::size_t ActivityBarModel::IndexOf(std::string_view id) const noexcept
 std::string_view ActivityBarModel::IdAt(std::size_t index) const noexcept
 {
 	if (HasOverflow() && index == m_entries.size()) return kOverflowActivityId;
-	return index < m_entries.size() ? std::string_view(m_entries[index].id) : std::string_view{};
+	return index < m_entries.size() ? std::string_view(m_entries[index].Id()) : std::string_view{};
 }
 
 std::size_t ActivityBarModel::ResolveInteractive(std::string_view id) const noexcept
@@ -139,7 +137,7 @@ void ActivityBarModel::SetEnabled(std::string_view id, bool enabled) noexcept
 {
 	const auto index = IndexOf(id);
 	if (index >= m_entries.size()) return;
-	m_entries[index].enabled = enabled;
+	m_entries[index].m_enabled = enabled;
 	ForgetUnusableStates();
 	if (HasOverflow()) Reflow();
 }
@@ -152,8 +150,8 @@ bool ActivityBarModel::IsEnabled(std::string_view id) const noexcept
 void ActivityBarModel::SetItemVisible(std::string_view id, bool visible) noexcept
 {
 	const auto index = IndexOf(id);
-	if (index >= m_entries.size() || m_entries[index].visible == visible) return;
-	m_entries[index].visible = visible;
+	if (index >= m_entries.size() || m_entries[index].Visible() == visible) return;
+	m_entries[index].m_visible = visible;
 	ForgetUnusableStates();
 	// A removed entry closes its gap, so every remaining entry shifts.
 	Reflow();
@@ -162,18 +160,18 @@ void ActivityBarModel::SetItemVisible(std::string_view id, bool visible) noexcep
 bool ActivityBarModel::IsVisible(std::string_view id) const noexcept
 {
 	const auto index = IndexOf(id);
-	return index < m_entries.size() ? m_entries[index].visible : index != kNoIndex;
+	return index < m_entries.size() ? m_entries[index].Visible() : index != kNoIndex;
 }
 
 bool ActivityBarModel::IsInteractive(std::size_t index) const noexcept
 {
 	if (index == m_entries.size()) return HasOverflow();
-	return index < m_entries.size() && m_entries[index].enabled && m_entries[index].visible;
+	return index < m_entries.size() && m_entries[index].Enabled() && m_entries[index].Visible();
 }
 
 bool ActivityBarModel::IsOverflowed(std::size_t index) const noexcept
 {
-	return HasOverflow() && index < m_entries.size() && m_entries[index].visible && m_bounds[index].Width() == 0;
+	return HasOverflow() && index < m_entries.size() && m_entries[index].Visible() && m_bounds[index].Width() == 0;
 }
 
 bool ActivityBarModel::IsTabStop(std::size_t index) const noexcept
@@ -214,26 +212,26 @@ ActivityBarButtonInfo ActivityBarModel::GetButton(std::size_t index) const noexc
 	if (index >= m_entries.size()) return {};
 	const auto& entry = m_entries[index];
 	return {
-		.id = entry.id,
-		.label = entry.label,
-		.codicon = entry.codicon,
+		.id = entry.Id(),
+		.label = entry.Label(),
+		.codicon = entry.Codicon(),
 		.bounds = m_bounds[index],
 		// Accounts and Manage are not ViewContainers, so they never carry one.
-		.badge = entry.IsGlobalAction() ? std::nullopt : GetViewContainerBadge(entry.id),
-		.kind = entry.kind,
+		.badge = entry.IsGlobalAction() ? std::nullopt : GetViewContainerBadge(entry.Id()),
+		.kind = entry.Kind(),
 		.selected = m_selected == index,
 		.hovered = m_hovered == index,
 		.pressed = m_pressed == index,
 		.focused = m_focused == index,
-		.enabled = entry.enabled,
-		.visible = entry.visible && !IsOverflowed(index),
+		.enabled = entry.Enabled(),
+		.visible = entry.Visible() && !IsOverflowed(index),
 	};
 }
 
 std::string_view ActivityBarModel::HitTest(int x, int y) const noexcept
 {
 	for (std::size_t index = 0; index < m_entries.size(); ++index) {
-		if (IsInteractive(index) && m_bounds[index].Contains(x, y)) return m_entries[index].id;
+		if (IsInteractive(index) && m_bounds[index].Contains(x, y)) return m_entries[index].Id();
 	}
 	return m_overflowBounds.Contains(x, y) ? kOverflowActivityId : std::string_view{};
 }
@@ -251,12 +249,12 @@ std::optional<std::size_t> ActivityBarModel::ContainerInsertionIndexAt(
 	std::size_t lastGap = 0; // An empty bar accepts a drop at its first gap.
 	for (std::size_t index = 0; index < m_entries.size(); ++index) {
 		const auto& entry = m_entries[index];
-		if (!entry.visible || entry.IsGlobalAction()) continue;
+		if (!entry.Visible() || entry.IsGlobalAction()) continue;
 		const auto position = logicalIndex++;
 		const auto& bounds = m_bounds[index];
-		if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) continue;
-		const int start = vertical ? bounds.top : bounds.left;
-		const int end = vertical ? bounds.bottom : bounds.right;
+		if (bounds.Empty()) continue;
+		const int start = vertical ? bounds.Top() : bounds.Left();
+		const int end = vertical ? bounds.Bottom() : bounds.Right();
 		if (pointer < start + (end - start) / 2) return position;
 		lastGap = position + 1;
 	}
@@ -270,15 +268,15 @@ std::optional<ActivityBarRect> ActivityBarModel::ContainerInsertionMarker(
 	std::size_t logicalIndex = 0;
 	std::optional<int> coordinate;
 	for (std::size_t index = 0; index < m_entries.size(); ++index) {
-		if (!m_entries[index].visible || m_entries[index].IsGlobalAction()) continue;
+		if (!m_entries[index].Visible() || m_entries[index].IsGlobalAction()) continue;
 		const auto position = logicalIndex++;
 		const auto& bounds = m_bounds[index];
-		if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) continue;
+		if (bounds.Empty()) continue;
 		if (position == insertionIndex) {
-			coordinate = vertical ? bounds.top : bounds.left;
+			coordinate = vertical ? bounds.Top() : bounds.Left();
 			break;
 		}
-		if (position + 1 == insertionIndex) coordinate = vertical ? bounds.bottom : bounds.right;
+		if (position + 1 == insertionIndex) coordinate = vertical ? bounds.Bottom() : bounds.Right();
 	}
 	if (!coordinate) return std::nullopt;
 	const int thickness = std::max(1, ScaleDip(2, m_dpi));
@@ -414,7 +412,7 @@ void ActivityBarModel::Reflow() noexcept
 	m_overflowBounds = {};
 	std::size_t globalVisible = 0, visible = 0;
 	for (const auto& entry : m_entries) {
-		if (!entry.visible) continue;
+		if (!entry.Visible()) continue;
 		++visible;
 		if (vertical && entry.IsGlobalAction()) ++globalVisible;
 	}
@@ -435,7 +433,7 @@ void ActivityBarModel::Reflow() noexcept
 	std::size_t normalSlot = 0;
 	std::size_t globalSlot = 0;
 	for (std::size_t index = 0; index < m_entries.size(); ++index) {
-		if (!m_entries[index].visible) {
+		if (!m_entries[index].Visible()) {
 			m_bounds[index] = {};
 			continue;
 		}

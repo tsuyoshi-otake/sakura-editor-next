@@ -6,6 +6,8 @@
 */
 #include "pch.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <optional>
@@ -37,8 +39,7 @@ TEST(GitLineStaging, ToGitLineChangesEncodesInsertionWithZeroOriginalEnd)
 {
 	// A half-open original range of length zero is an insertion, and upstream
 	// records the line it follows rather than an empty range.
-	GitLineDiff diff;
-	diff.changes.push_back(GitLineRangeMapping{ GitLineRange{ 2, 2 }, GitLineRange{ 2, 3 } });
+	const GitLineDiff diff{ { GitLineRangeMapping{ GitLineRange{ 2, 2 }, GitLineRange{ 2, 3 } } } };
 
 	const auto changes = ToGitLineChanges(diff);
 
@@ -50,8 +51,7 @@ TEST(GitLineStaging, ToGitLineChangesEncodesInsertionWithZeroOriginalEnd)
 
 TEST(GitLineStaging, ToGitLineChangesEncodesDeletionWithZeroModifiedEnd)
 {
-	GitLineDiff diff;
-	diff.changes.push_back(GitLineRangeMapping{ GitLineRange{ 2, 3 }, GitLineRange{ 2, 2 } });
+	const GitLineDiff diff{ { GitLineRangeMapping{ GitLineRange{ 2, 3 }, GitLineRange{ 2, 2 } } } };
 
 	const auto changes = ToGitLineChanges(diff);
 
@@ -63,8 +63,7 @@ TEST(GitLineStaging, ToGitLineChangesEncodesDeletionWithZeroModifiedEnd)
 
 TEST(GitLineStaging, ToGitLineChangesKeepsBothSidesOfAModification)
 {
-	GitLineDiff diff;
-	diff.changes.push_back(GitLineRangeMapping{ GitLineRange{ 2, 4 }, GitLineRange{ 2, 3 } });
+	const GitLineDiff diff{ { GitLineRangeMapping{ GitLineRange{ 2, 4 }, GitLineRange{ 2, 3 } } } };
 
 	const auto changes = ToGitLineChanges(diff);
 
@@ -321,6 +320,16 @@ TEST(GitLineStaging, SelectGitLineChangesTakesEachChangeAtMostOnce)
 
 	ASSERT_EQ(1U, selected.size());
 	EXPECT_EQ(Modification(2, 2, 2, 2), selected[0]);
+
+	const auto deletion = Modification(4, 4, 3, 0);
+	const std::vector<GitLineChange> withSeam{ changes.front(), deletion };
+	const std::vector<GitSelectedLines> spans{ { 0, 0 }, { 2, 2 }, { 3, 3 } };
+	EXPECT_EQ((std::vector<GitLineChange>{ Modification(3, 3, 3, 3), deletion }),
+		SelectGitLineChanges(modified, withSeam, spans));
+	EXPECT_EQ((std::vector<GitLineChange>{ deletion, Modification(3, 3, 3, 3) }),
+		SelectGitLineChanges(modified, { deletion, changes.front() }, spans));
+	EXPECT_EQ((std::vector<GitLineChange>{ Modification(3, 3, 3, 3), deletion }),
+		SelectGitLineChanges(modified, withSeam, { { 2, 2 }, { 1, 1 } }));
 }
 
 TEST(GitLineStaging, SelectGitLineChangesDropsEveryUnselectedChange)
@@ -357,10 +366,12 @@ TEST(GitLineStaging, UnstagingSelectedLinesIsTheSameAlgorithmInverted)
 	const auto changes = ToGitLineChanges(ComputeGitLineDiff(index.lines, head.lines));
 
 	std::vector<GitLineChange> inverted;
-	for (const auto& change : changes) inverted.push_back(InvertGitLineChange(change));
+	std::ranges::transform(changes, std::back_inserter(inverted),
+		[](const auto& change) { return InvertGitLineChange(change); });
 	const auto selected = SelectGitLineChanges(head, inverted, { GitSelectedLines{ 0, 0 } });
 	std::vector<GitLineChange> toApply;
-	for (const auto& change : selected) toApply.push_back(InvertGitLineChange(change));
+	std::ranges::transform(selected, std::back_inserter(toApply),
+		[](const auto& change) { return InvertGitLineChange(change); });
 
 	EXPECT_EQ(L"one\nTWO\n", ApplyGitLineChanges(index, head, toApply));
 }

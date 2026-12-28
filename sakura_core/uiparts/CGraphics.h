@@ -27,10 +27,11 @@
  */
 inline bool MyFillRect( const HDC hDC, const RECT &rc, const HBRUSH hBrush ) noexcept
 {
-	assert( hDC );
-	assert( hBrush );
-
-	if ( !hDC || !hBrush ) return false;
+	if ( !hDC || !hBrush ) {
+		assert( hDC );
+		assert( hBrush );
+		return false;
+	}
 
 	HGDIOBJ hBrushOld = ::SelectObject( hDC, hBrush );
 	if ( !hBrushOld || hBrushOld == HGDI_ERROR ) return false;
@@ -50,9 +51,10 @@ inline bool MyFillRect( const HDC hDC, const RECT &rc, const HBRUSH hBrush ) noe
  */
 inline bool MyFillRect( const HDC hDC, const RECT &rc, const int sysColor ) noexcept
 {
-	assert( hDC );
-
-	if ( !hDC ) return false;
+	if ( !hDC ) {
+		assert( hDC );
+		return false;
+	}
 
 	HBRUSH hBrush = ::GetSysColorBrush( sysColor );
 	if ( hBrush == nullptr ) return false;
@@ -71,9 +73,10 @@ inline bool MyFillRect( const HDC hDC, const RECT &rc, const int sysColor ) noex
  */
 inline bool MyFillRect( const HDC hDC, const RECT &rc, const COLORREF color ) noexcept
 {
-	assert( hDC );
-
-	if ( !hDC ) return false;
+	if ( !hDC ) {
+		assert( hDC );
+		return false;
+	}
 
 	HBRUSH hBrush = ::CreateSolidBrush( color );
 	if ( hBrush == nullptr ) return false;
@@ -117,9 +120,14 @@ public:
 };
 
 //! フォント情報管理
-struct SFONT {
-	SFontAttr	m_sFontAttr;
-	HFONT		m_hFont;      //!< フォントハンドル
+struct SFONT final {
+	SFONT(SFontAttr attributes, HFONT handle) noexcept : m_attributes(attributes), m_handle(handle) {}
+	[[nodiscard]] const SFontAttr& Attributes() const noexcept { return m_attributes; }
+	[[nodiscard]] HFONT Handle() const noexcept { return m_handle; }
+
+private:
+	SFontAttr m_attributes;
+	HFONT m_handle;
 };
 
 //! 描画管理
@@ -127,7 +135,7 @@ struct SFONT {
 class CGraphics{
 public:
 	CGraphics(const CGraphics& rhs){ Init(rhs.m_hdc); }
-	CGraphics(HDC hdc = nullptr){ Init(hdc); }
+	explicit CGraphics(HDC hdc = nullptr){ Init(hdc); }
 	~CGraphics();
 	void Init(HDC hdc);
 
@@ -172,11 +180,6 @@ public:
 		ClearTextBackColor();
 		PushTextBackColor(color);
 	}
-	COLORREF GetTextBackColor()
-	{
-		assert(!m_vTextBackColors.empty());
-		return m_vTextBackColors.back();
-	}
 
 	//テキストモード
 public:
@@ -207,18 +210,12 @@ public:
 	}
 	bool GetCurrentMyFontBold()
 	{
-		assert(!m_vFonts.empty());
-		return  m_vFonts.back().m_sFontAttr.m_bBoldFont;
-	}
-	bool GetCurrentMyFontUnderline()
-	{
-		assert(!m_vFonts.empty());
-		return  m_vFonts.back().m_sFontAttr.m_bUnderLine;
+		return GetCurrentMyFontAttr().Bold();
 	}
 	const SFontAttr& GetCurrentMyFontAttr()
 	{
 		assert(!m_vFonts.empty());
-		return  m_vFonts.back().m_sFontAttr;
+		return m_vFonts.back().Attributes();
 	}
 
 	//ペン
@@ -231,7 +228,6 @@ public:
 		PushPen(color,1);
 	}
 	void ClearPen();
-	COLORREF GetPenColor() const;
 
 	//ブラシ
 public:

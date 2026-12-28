@@ -2,6 +2,10 @@
 #include <sakura/harnessbridge/HarnessBridgeServiceHost.h>
 
 #include <array>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <utility>
 
 namespace platform::harnessbridge {
 
@@ -21,7 +25,7 @@ public:
 		responses.push_back({ { kHarnessBridgeMajorVersion, kHarnessBridgeMinorVersion,
 			EHarnessBridgeFrameKind::Error,
 			EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Terminal,
-			frame.header.requestId, frame.header.bridgeEpoch == 0 ? 1 : frame.header.bridgeEpoch }, *payload });
+			frame.Header().RequestId(), frame.Header().BridgeEpoch() == 0 ? 1 : frame.Header().BridgeEpoch() }, *payload });
 		return { true, EHarnessBridgeDisconnectReason::None, ERROR_SUCCESS };
 	}
 };
@@ -37,9 +41,59 @@ public:
 
 } // namespace
 
+class CHarnessBridgeServiceHost::Session final {
+	friend class CHarnessBridgeServiceHost;
+public:
+	explicit Session(std::shared_ptr<IHarnessBridgeSessionFactory> source) : factory(std::move(source)) {}
+
+private:
+	void AnnounceShutdown(EHarnessBridgeLifecycle lifecycle) noexcept
+	{
+		// Stop has no result channel. A failed best-effort announcement
+		// cannot transfer responsibility for closing the published mapping.
+		try {
+			std::wstring ignored;
+			(void)endpoint.Publish(lifecycle, ignored);
+		} catch (const std::exception&) {
+			// Endpoint withdrawal below remains authoritative.
+		}
+	}
+
+	void Withdraw(std::unique_lock<std::mutex>& lock, CHarnessBridgeBroker& broker, bool wasAccepting) noexcept
+	{
+		state = EHarnessBridgeHostState::Stopping;
+		withdrawing = true;
+		// Keep the server alive through the join. A worker must be able to
+		// observe Stopping or request cancellation while the owner waits.
+		lock.unlock();
+		if (pipe) pipe->Stop();
+		lock.lock();
+		pipe.reset();
+		if (wasAccepting) {
+			broker.Stop();
+			AnnounceShutdown(EHarnessBridgeLifecycle::Stopped);
+			endpoint.Close();
+		} else {
+			endpoint.Close();
+			broker.Stop();
+		}
+		state = EHarnessBridgeHostState::Stopped;
+		withdrawing = false;
+		withdrawn.notify_all();
+	}
+
+	std::mutex mutex;
+	std::condition_variable withdrawn;
+	bool withdrawing = false;
+	const std::shared_ptr<IHarnessBridgeSessionFactory> factory;
+	std::unique_ptr<CHarnessBridgeNamedPipeServer> pipe;
+	CHarnessBridgeEndpointPublisher endpoint;
+	EHarnessBridgeHostState state = EHarnessBridgeHostState::Stopped;
+};
+
 CHarnessBridgeServiceHost::CHarnessBridgeServiceHost(std::shared_ptr<IHarnessBridgeSessionFactory> factory)
 	: m_broker(std::make_unique<CHarnessBridgeBroker>()),
-	  m_factory(factory ? std::move(factory) : std::make_shared<UnsupportedFactory>())
+	  m_session(std::make_unique<Session>(factory ? std::move(factory) : std::make_shared<UnsupportedFactory>()))
 {
 }
 
@@ -49,14 +103,15 @@ CHarnessBridgeServiceHost::~CHarnessBridgeServiceHost()
 }
 
 EHarnessBridgeHostStartResult CHarnessBridgeServiceHost::Start(
-	HarnessEditorEndpointDescriptor descriptor, std::wstring& diagnostic)
+	const HarnessEditorEndpointDescriptor& descriptor, std::wstring& diagnostic)
 {
-	std::lock_guard lock(m_mutex);
-	if (m_state == EHarnessBridgeHostState::Accepting) {
+	auto& session = *m_session;
+	std::unique_lock lock(session.mutex);
+	if (session.state == EHarnessBridgeHostState::Accepting) {
 		diagnostic.clear();
 		return EHarnessBridgeHostStartResult::AlreadyStarted;
 	}
-	if (m_state == EHarnessBridgeHostState::Starting || m_state == EHarnessBridgeHostState::Stopping) {
+	if (session.state != EHarnessBridgeHostState::Stopped) {
 		diagnostic = L"Harness Bridge host is busy";
 		return EHarnessBridgeHostStartResult::EndpointFailed;
 	}
@@ -66,68 +121,62 @@ EHarnessBridgeHostStartResult CHarnessBridgeServiceHost::Start(
 		diagnostic = L"Invalid Harness Bridge endpoint descriptor";
 		return EHarnessBridgeHostStartResult::InvalidDescriptor;
 	}
-	m_state = EHarnessBridgeHostState::Starting;
+	session.state = EHarnessBridgeHostState::Starting;
 	if (m_broker->Start() != EHarnessBrokerStatus::Accepted) {
-		m_state = EHarnessBridgeHostState::Stopped;
+		session.state = EHarnessBridgeHostState::Stopped;
 		diagnostic = L"Harness Bridge broker failed to start";
 		return EHarnessBridgeHostStartResult::BrokerFailed;
 	}
-	if (!m_endpoint.Create(descriptor, diagnostic)) {
-		m_broker->Stop();
-		m_state = EHarnessBridgeHostState::Stopped;
+	try {
+		if (session.endpoint.Create(descriptor, diagnostic)) {
+			session.pipe = std::make_unique<CHarnessBridgeNamedPipeServer>(session.factory);
+			const HarnessBridgeTransportOptions pipeOptions{
+				.pipeName = descriptor.pipeName, .maximumSessions = 32,
+				.maximumQueuedBytes = kHarnessBridgeMaximumFrameBytes,
+				.readBufferBytes = 16 * 1024, .ioTimeout = std::chrono::seconds(5),
+			};
+			if (!session.pipe->Start(pipeOptions).success) {
+				diagnostic = L"Harness Bridge named pipe failed to start";
+			} else if (session.endpoint.Publish(EHarnessBridgeLifecycle::Accepting, diagnostic)) {
+				session.state = EHarnessBridgeHostState::Accepting;
+				diagnostic.clear();
+				return EHarnessBridgeHostStartResult::Started;
+			}
+		}
+	} catch (const std::exception&) {
+		session.Withdraw(lock, *m_broker, false);
+		diagnostic = L"Harness Bridge endpoint initialization failed";
 		return EHarnessBridgeHostStartResult::EndpointFailed;
 	}
-	m_pipe = std::make_unique<CHarnessBridgeNamedPipeServer>(m_factory);
-	HarnessBridgeTransportOptions pipeOptions;
-	pipeOptions.pipeName = descriptor.pipeName;
-	pipeOptions.maximumSessions = 32;
-	pipeOptions.maximumQueuedBytes = kHarnessBridgeMaximumFrameBytes;
-	pipeOptions.readBufferBytes = 16 * 1024;
-	pipeOptions.ioTimeout = std::chrono::seconds(5);
-	const auto pipeStart = m_pipe->Start(pipeOptions);
-	if (!pipeStart.success) {
-		m_pipe.reset();
-		m_endpoint.Close();
-		m_broker->Stop();
-		m_state = EHarnessBridgeHostState::Stopped;
-		diagnostic = L"Harness Bridge named pipe failed to start";
-		return EHarnessBridgeHostStartResult::EndpointFailed;
-	}
-	if (!m_endpoint.Publish(EHarnessBridgeLifecycle::Accepting, diagnostic)) {
-		m_pipe->Stop();
-		m_pipe.reset();
-		m_endpoint.Close();
-		m_broker->Stop();
-		m_state = EHarnessBridgeHostState::Stopped;
-		return EHarnessBridgeHostStartResult::EndpointFailed;
-	}
-	m_state = EHarnessBridgeHostState::Accepting;
-	diagnostic.clear();
-	return EHarnessBridgeHostStartResult::Started;
+	session.Withdraw(lock, *m_broker, false);
+	return EHarnessBridgeHostStartResult::EndpointFailed;
 }
 
 void CHarnessBridgeServiceHost::Stop() noexcept
 {
-	std::lock_guard lock(m_mutex);
-	if (m_state == EHarnessBridgeHostState::Stopped) return;
-	m_state = EHarnessBridgeHostState::Stopping;
-	std::wstring ignored;
-	(void)m_endpoint.Publish(EHarnessBridgeLifecycle::Stopping, ignored);
-	if (m_pipe) {
-		m_pipe->Stop();
-		m_pipe.reset();
+	auto& session = *m_session;
+	std::unique_lock lock(session.mutex);
+	if (session.state == EHarnessBridgeHostState::Stopped) return;
+	if (session.state != EHarnessBridgeHostState::Stopping) {
+		session.state = EHarnessBridgeHostState::Stopping;
+		session.AnnounceShutdown(EHarnessBridgeLifecycle::Stopping);
 	}
-	// Broker Stop closes the admission gate and terminalizes all known runs.
-	m_broker->Stop();
-	(void)m_endpoint.Publish(EHarnessBridgeLifecycle::Stopped, ignored);
-	m_endpoint.Close();
-	m_state = EHarnessBridgeHostState::Stopped;
+	if (session.pipe && session.pipe->OnSessionThread()) {
+		// A worker can signal the transport but can never destroy or join it.
+		session.pipe->Stop();
+		return;
+	}
+	if (session.withdrawing) {
+		session.withdrawn.wait(lock, [&] { return !session.withdrawing; });
+		return;
+	}
+	session.Withdraw(lock, *m_broker, true);
 }
 
 EHarnessBridgeHostState CHarnessBridgeServiceHost::State() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_state;
+	std::lock_guard lock(m_session->mutex);
+	return m_session->state;
 }
 
 } // namespace platform::harnessbridge

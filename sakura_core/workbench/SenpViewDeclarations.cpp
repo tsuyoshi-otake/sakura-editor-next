@@ -3,6 +3,7 @@
 #include "StdAfx.h"
 #include "workbench/SenpViewDeclarations.h"
 #include "workbench/commands/CommandArgumentsJson.h"
+#include <iterator>
 #include <algorithm>
 #include <utility>
 
@@ -44,7 +45,8 @@ private:
 				return bodies->CreateBody(id, std::move(host));
 			}, actions == m_titleActions.end() ? std::vector<viewcontainer::SenpViewTitleAction>{} : actions->second });
 		}
-		for (const auto& container : m_containers) m_containerIds.push_back(container.id);
+		std::ranges::transform(m_containers, std::back_inserter(m_containerIds),
+			[](const auto& container) -> const auto& { return container.id; });
 		// The title bar outlives runtime generations; each click asks the bodies
 		// which runtime, if any, is bound now. The weak reference keeps a button
 		// that outlives its declaration from reaching a closed cohort.
@@ -56,8 +58,8 @@ private:
 			} });
 		if (!m_native) return false;
 		auto catalog = m_declarations.m_catalog.PrepareOwnerReplacement(m_owner, 0, m_containers, m_views);
-		if (catalog.status != CatalogStatus::Prepared || !catalog.change) return false;
-		m_catalogChange = std::move(catalog.change);
+		if (catalog.status != CatalogStatus::Prepared || !catalog.Change()) return false;
+		m_catalogChange = std::move(catalog).TakeChange();
 		m_pageChange.emplace(m_declarations.m_pages.PrepareContributedPages(m_native->PageDescriptors()));
 		return m_pageChange->Succeeded();
 	}
@@ -66,7 +68,7 @@ private:
 		if (!m_catalogChange || !m_pageChange || !m_native->IsUsable() || !m_bodies->IsUsable()
 			|| !m_declarations.m_catalog.CanCommit(*m_catalogChange)
 			|| !m_declarations.m_pages.CanCommit(*m_pageChange)) return false;
-		if (!m_declarations.m_pages.Commit(std::move(*m_pageChange)).Succeeded()) return false;
+		if (!m_declarations.m_pages.Commit(*m_pageChange).Succeeded()) return false;
 		if (m_declarations.m_catalog.Commit(std::move(m_catalogChange)) != CatalogStatus::Committed) return false;
 		m_committed = true; return true;
 	}
@@ -111,9 +113,9 @@ SenpViewDeclarationStatus CSenpViewDeclarations::Register(layout::WorkbenchContr
 	if (m_entered) return Status::Conflict;
 	DeclarationCall call(m_entered);
 	try {
-		const auto id = commands::json::ToWideStrict(owner.ownerId);
-		if (!id || !layout::WorkbenchContributionRegistry::IsValidStableId(owner.ownerId)
-			|| !owner.generation || containers.empty() || containers.size() > 64 || views.empty() || views.size() > 64
+		const auto id = commands::json::ToWideStrict(owner.Id());
+		if (!id || !layout::WorkbenchContributionRegistry::IsValidStableId(owner.Id())
+			|| !owner.Generation() || containers.empty() || containers.size() > 64 || views.empty() || views.size() > 64
 			|| !::IsWindow(m_pages.ParkingParent()) || !m_requestActivation || !m_requestFocus) return Status::Invalid;
 		const auto found = m_entries.find(*id);
 		if (found != m_entries.end()) return found->second->m_containers == containers && found->second->m_views == views
@@ -143,7 +145,7 @@ std::unique_ptr<ISenpDeclaredTreePublication> CSenpViewDeclarations::Bind(
 {
 	if (m_closed || m_entered) return {};
 	DeclarationCall call(m_entered);
-	const auto found = m_entries.find(runtimeOwner.extensionId);
+	const auto found = m_entries.find(runtimeOwner.ExtensionId());
 	return found != m_entries.end() && m_catalog.IsOwnerCurrent(found->second->m_owner)
 		&& found->second->m_native->IsUsable()
 		? found->second->m_bodies->PrepareBinding(runtimeOwner, std::move(trees)) : nullptr;

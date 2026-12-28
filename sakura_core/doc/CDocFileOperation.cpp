@@ -6,29 +6,82 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "CDocFileOperation.h"
-#include "CDocVisitor.h"
 #include "CEditDoc.h"
 
-#include "recent/CMRUFile.h"
-#include "recent/CMRUFolder.h"
-#include "dlg/CDlgOpenFile.h"
-#include "_main/CAppMode.h" 
-#include "_main/CControlTray.h"
-#include "CEditApp.h"
+#include "_main/CAppMode.h"
 #include "window/CEditWnd.h"
-#include "uiparts/CWaitCursor.h"
-#include "util/window.h"
-#include "env/DLLSHAREDATA.h"
-#include "env/CSakuraEnvironment.h"
-#include "plugin/CPlugin.h"
-#include "plugin/CJackManager.h"
-#include "util/format.h"
-#include "CSelectLang.h"
+#include "util/file.h"
+#include "env/SharedDataWin32Adapter.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "debug/StartupTrace.h"
 
 namespace
 {
+using platform::foundation::CallbackBoundary;
+
+// Interruption is a normal terminal for both native flows. Unexpected exceptions
+// must reach the caller after failure notification. A failing finalizer must
+// never be invoked a second time. Each synchronous re-entry owns its own result.
+template<class Result, class Perform, class Finalize>
+Result RunFileOperation(Result interrupted, Result failure, Perform perform, Finalize finalize)
+{
+	class Completion final {
+	public:
+		Completion(Finalize& action, Result failed) noexcept : m_action(action), m_failed(failed) {}
+		Completion(const Completion&) = delete;
+		Completion& operator=(const Completion&) = delete;
+		~Completion() noexcept
+		{
+			// While unwinding, the original operation error is authoritative.
+			// A second failure from a listener must not terminate the process.
+			if (m_pending) (void)CallbackBoundary::Try([this] { m_action(m_failed); });
+		}
+
+		void Finish(Result terminal)
+		{
+			m_pending = false;
+			m_action(terminal);
+		}
+
+	private:
+		Finalize& m_action;
+		const Result m_failed;
+		bool m_pending = true;
+	} completion(finalize, failure);
+
+	Result result;
+	try {
+		result = perform();
+	}
+	catch (const CFlowInterruption&) {
+		result = interrupted;
+	}
+	completion.Finish(result);
+	return result;
+}
+
+class ReloadTarget final
+{
+public:
+	explicit ReloadTarget(const CEditDoc& document)
+		: m_revision(document.m_cDocLineMgr.GetTextRevision())
+		, m_path(document.m_cDocFile.GetFilePath())
+	{
+	}
+
+	[[nodiscard]] bool IsCurrent(const CEditDoc& document) const
+	{
+		return m_revision == document.m_cDocLineMgr.GetTextRevision()
+			&& m_path == document.m_cDocFile.GetFilePath();
+	}
+
+private:
+	const std::uint64_t m_revision;
+	const std::wstring m_path;
+};
+
 class CStartupPostLoadTimer final
 {
 public:
@@ -64,59 +117,19 @@ private:
 //                          ロック                             //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-bool CDocFileOperation::_ToDoLock() const
-{
-	// ファイルを開いていない
-	if( !m_pcDocRef->m_cDocFile.GetFilePathClass().IsValidPath() )return false;
-
-	// ビューモード
-	if( CAppMode::getInstance()->IsViewMode() )return false;
-
-	// 排他設定
-	if( GetDllShareData().m_Common.m_sFile.m_nFileShareMode == SHAREMODE_NOT_EXCLUSIVE )return false;
-
-	return true;
-}
-
 void CDocFileOperation::DoFileLock(bool bMsg)
 {
-	if(this->_ToDoLock()){
-		m_pcDocRef->m_cDocFile.FileLock(GetDllShareData().m_Common.m_sFile.m_nFileShareMode, bMsg);
-	}
+	auto& file = m_pcDocRef->m_cDocFile;
+	if (!file.GetFilePathClass().IsValidPath() || CAppMode::getInstance()->IsViewMode()) return;
+
+	// One settings read determines both admission and the actual lock mode.
+	const auto mode = legacy::shareddata::win32::RequiredFileShareMode();
+	if (mode != SHAREMODE_NOT_EXCLUSIVE) file.FileLock(mode, bMsg);
 }
 
 void CDocFileOperation::DoFileUnlock()
 {
 	m_pcDocRef->m_cDocFile.FileUnlock();
-}
-
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                         ロードUI                            //
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-
-/* 「ファイルを開く」ダイアログ */
-//	Mar. 30, 2003 genta	ファイル名未定時の初期ディレクトリをカレントフォルダーに
-bool CDocFileOperation::OpenFileDialog(
-	HWND				hwndParent,		//!< [in]
-	const WCHAR*		pszOpenFolder,	//!< [in]     NULL以外を指定すると初期フォルダーを指定できる
-	SLoadInfo*			pLoadInfo,		//!< [in,out] ロード情報
-	std::vector<std::wstring>&	files
-)
-{
-	/* アクティブにする */
-	ActivateFrameWindow( hwndParent );
-
-	// ファイルオープンダイアログを表示
-	CDlgOpenFile cDlgOpenFile;
-	cDlgOpenFile.Create(
-		G_AppInstance(),
-		hwndParent,
-		L"*.*",
-		pszOpenFolder ? pszOpenFolder : CSakuraEnvironment::GetDlgInitialDir().c_str(),	// 初期フォルダー
-		CMRUFile().GetPathList(),															// MRUリストのファイルのリスト
-		CMRUFolder().GetPathList()														// OPENFOLDERリストのファイルのリスト
-	);
-	return cDlgOpenFile.DoModalOpenDlg( pLoadInfo, &files );
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -131,39 +144,21 @@ bool CDocFileOperation::DoLoadFlow(SLoadInfo* pLoadInfo)
 bool CDocFileOperation::DoLoadFlow(SLoadInfo* pLoadInfo, bool checkAlreadyCompleted)
 {
 	if (m_pcDocRef->IsRemoteDocument()) return false;
-	ELoadResult eLoadResult = LOADED_FAILURE;
-
-	try{
-		//ロード前チェック
-		if(!checkAlreadyCompleted && CALLBACK_INTERRUPT==m_pcDocRef->NotifyCheckLoad(pLoadInfo))throw CFlowInterruption();
-
-		//ロード処理
-		m_pcDocRef->NotifyBeforeLoad(pLoadInfo);			//前処理
-		eLoadResult = m_pcDocRef->NotifyLoad(*pLoadInfo);	//本処理
-		{
-			const CStartupPostLoadTimer startupPostLoadTimer;
-			m_pcDocRef->NotifyAfterLoad(*pLoadInfo);			//後処理
+	auto finalization = ELoadFinalizationStatus::Failed;
+	const auto eLoadResult = RunFileOperation(LOADED_INTERRUPT, LOADED_FAILURE, [&] {
+		if (!checkAlreadyCompleted && m_pcDocRef->NotifyCheckLoad(pLoadInfo) == CALLBACK_INTERRUPT) {
+			return LOADED_INTERRUPT;
 		}
-	}
-	catch(const CFlowInterruption&){
-		eLoadResult = LOADED_INTERRUPT;
-	}
-	catch(...){
-		//予期せぬ例外が発生した場合も NotifyFinalLoad は必ず呼ぶ！
-		{
-			const CStartupPostLoadTimer startupFinalLoadTimer;
-			(void)m_pcDocRef->NotifyFinalLoad(LOADED_FAILURE);
-		}
-		throw;
-	}
-
-	// Native I/O is not the commit boundary.  Every listener must finish, and a
-	// failed Core/UI projection downgrades an otherwise successful native load.
-	ELoadFinalizationStatus finalization;
-	{
+		m_pcDocRef->NotifyBeforeLoad(pLoadInfo);
+		const auto result = m_pcDocRef->NotifyLoad(*pLoadInfo);
+		const CStartupPostLoadTimer startupPostLoadTimer;
+		m_pcDocRef->NotifyAfterLoad(*pLoadInfo);
+		return result;
+	}, [&](ELoadResult result) noexcept {
+		// Native I/O commits only after every listener completes its projection.
 		const CStartupPostLoadTimer startupFinalLoadTimer;
-		finalization = m_pcDocRef->NotifyFinalLoad(eLoadResult);
-	}
+		finalization = m_pcDocRef->NotifyFinalLoad(result);
+	});
 
 	const bool nativeLoaded = eLoadResult == LOADED_OK || eLoadResult == LOADED_LOSESOME;
 	return nativeLoaded && finalization == ELoadFinalizationStatus::Succeeded;
@@ -174,15 +169,22 @@ bool CDocFileOperation::FileLoad(
 	SLoadInfo*	pLoadInfo		//!< [in,out]
 )
 {
-	bool bRet = DoLoadFlow(pLoadInfo);
-	// 2006.09.01 ryoji オープン後自動実行マクロを実行する
-	if( bRet ){
-		m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
+	if (!DoLoadFlow(pLoadInfo)) return false;
+	PublishDocumentOpen();
+	return true;
+}
 
-		//プラグイン：DocumentOpenイベント実行
-		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_OPEN, &GetEditWnd().GetActiveView() );
-	}
-	return bRet;
+void CDocFileOperation::RunOpenedMacro()
+{
+	// Settings can change during a synchronous listener or plugin callback.
+	// Acquire only the macro number at the point of use.
+	m_pcDocRef->RunAutoMacro(legacy::shareddata::RequireSharedDataCapabilities().Macro().OnOpened());
+}
+
+void CDocFileOperation::PublishDocumentOpen()
+{
+	RunOpenedMacro();
+	NotifyOpenPlugin();
 }
 
 //! ファイルを開く（自動実行マクロを実行しない）
@@ -202,185 +204,74 @@ bool CDocFileOperation::ReloadCurrentFile(ECodeType encoding)
 	// encoding selection, but never treat a vanished saved file as new.
 	if (file.IsFileTimeZero() && !fexist(file.GetFilePath())) {
 		file.SetCodeSet(encoding, CCodeTypeName(encoding).IsBomDefOn());
-		GetEditWnd().GetActiveView().GetCaret().ShowCaretPosInfo();
+		m_pcDocRef->RequireEditorWindow().GetActiveView().GetCaret().ShowCaretPosInfo();
 		return true;
 	}
 
-	const auto revision = m_pcDocRef->m_cDocLineMgr.GetTextRevision();
-	const std::wstring path = file.GetFilePath();
-	auto& window = GetEditWnd();
-	CJackManager::getInstance()->InvokePlugins(PP_DOCUMENT_CLOSE, &window.GetActiveView());
-	if (revision != m_pcDocRef->m_cDocLineMgr.GetTextRevision() || path != file.GetFilePath() ||
-		!window.ReopenWorkingCopy(encoding)) return false;
+	// A close listener can edit the text or save it under a different name.
+	const ReloadTarget target(*m_pcDocRef);
+	NotifyClosePlugin();
+	if (!target.IsCurrent(*m_pcDocRef)) return false;
+	if (!m_pcDocRef->RequireEditorWindow().ReopenWorkingCopy(encoding)) return false;
 
-	m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
-	CJackManager::getInstance()->InvokePlugins(PP_DOCUMENT_OPEN, &window.GetActiveView());
+	PublishDocumentOpen();
 	return true;
-}
-
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                         セーブUI                            //
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-
-/*! 「ファイル名を付けて保存」ダイアログ
-	@date 2001.02.09 genta	改行コードを示す引数追加
-	@date 2003.03.30 genta	ファイル名未定時の初期ディレクトリをカレントフォルダーに
-	@date 2003.07.20 ryoji	BOMの有無を示す引数追加
-	@date 2006.11.10 ryoji	ユーザー指定の拡張子を状況依存で変化させる
-*/
-bool CDocFileOperation::SaveFileDialog(
-	SSaveInfo*	pSaveInfo	//!< [out]
-)
-{
-	//拡張子指定
-	// 一時適用や拡張子なしの場合の拡張子をタイプ別設定から持ってくる
-	// 2008/6/14 大きく改造 Uchi
-	std::wstring strDefaultWildCard;	// ユーザー指定拡張子
-	
-	{
-		LPCWSTR	szExt;
-
-		const STypeConfig& type = m_pcDocRef->m_cDocType.GetDocumentAttribute();
-		//ファイルパスが無い場合は *.txt とする
-		if(!this->m_pcDocRef->m_cDocFile.GetFilePathClass().IsValidPath()){
-			szExt = L"";
-		}
-		else {
-			szExt = this->m_pcDocRef->m_cDocFile.GetFilePathClass().GetExt();
-		}
-		if (type.m_nIdx == 0) {
-			// 基本
-			if (szExt[0] == L'\0') { 
-				// ファイルパスが無いまたは拡張子なし
-				strDefaultWildCard = L"*.txt";
-			}
-			else {
-				// 拡張子あり
-				strDefaultWildCard = L"*";
-				strDefaultWildCard += szExt;
-			}
-		}
-		else {
-			strDefaultWildCard = CDocTypeManager::ConvertTypesExtToDlgExt(type.m_szTypeExts, szExt);
-		}
-
-		if(!this->m_pcDocRef->m_cDocFile.GetFilePathClass().IsValidPath()){
-			//「新規から保存時は全ファイル表示」オプション	// 2008/6/15 バグフィックス Uchi
-			if( GetDllShareData().m_Common.m_sFile.m_bNoFilterSaveNew )
-				strDefaultWildCard += L";*.*";	// 全ファイル表示
-		}
-		else {
-			//「新規以外から保存時は全ファイル表示」オプション
-			if( GetDllShareData().m_Common.m_sFile.m_bNoFilterSaveFile )
-				strDefaultWildCard += L";*.*";	// 全ファイル表示
-		}
-	}
-
-	// 無題の時は日時を付ける
-	if( pSaveInfo->cFilePath[0] == L'\0' ){
-		SYSTEMTIME localTime = {};
-		::GetLocalTime( &localTime );
-		auto dateTimeString = GetDateTimeFormat( L"_%Y%m%d_%H%M%S", localTime );
-		const EditNode* node = CAppNodeManager::getInstance()->GetEditNode( GetEditWnd().GetHwnd() );
-		const int nId = (node != nullptr && 0 < node->m_nId) ? node->m_nId : 0;
-		// The proposed name is the editor's own name -- VS Code offers
-		// `Untitled-1` -- with this fork's timestamp suffix appended.
-		auto_snprintf_s( pSaveInfo->cFilePath, pSaveInfo->cFilePath.GetBufferCount(), L"%s%s",
-			GetUntitledDocumentName( nId ).c_str(), dateTimeString.c_str() );
-	}
-
-	// ダイアログを表示
-	CDlgOpenFile cDlgOpenFile;
-	cDlgOpenFile.Create(
-		G_AppInstance(),
-		CEditWnd::getInstance()->GetHwnd(),
-		strDefaultWildCard.c_str(),
-		CSakuraEnvironment::GetDlgInitialDir().c_str(),	// 初期フォルダー
-		CMRUFile().GetPathList(),		//	最近のファイル
-		CMRUFolder().GetPathList()	//	最近のフォルダー
-	);
-	return cDlgOpenFile.DoModalSaveDlg( pSaveInfo, pSaveInfo->eCharCode == CODE_CODEMAX );
-}
-
-//!「ファイル名を付けて保存」ダイアログ
-bool CDocFileOperation::SaveFileDialog(LPWSTR szPath)
-{
-	SSaveInfo sSaveInfo;
-	sSaveInfo.cFilePath = szPath;
-	sSaveInfo.eCharCode = CODE_CODEMAX; //###トリッキー
-	bool bRet = SaveFileDialog(&sSaveInfo);
-	wcscpy_s(szPath, _MAX_PATH, sSaveInfo.cFilePath);
-	return bRet;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                       セーブフロー                          //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-bool CDocFileOperation::DoSaveFlow(SSaveInfo* pSaveInfo)
+bool CDocFileOperation::DoSaveFlow(SSaveInfo* pSaveInfo, IDocSaveInteraction& interaction)
 {
-	ESaveResult eSaveResult = SAVED_FAILURE;
 	m_lastSaveResult = EDocFileOperationResult::Failed;
 	if (m_pcDocRef->IsRemoteDocument()) return false;
 
-	try{
+	const auto eSaveResult = RunFileOperation(SAVED_INTERRUPT, SAVED_FAILURE, [&] {
 		//オプション：無変更でも上書きするか
 		// 2009.04.12 ryoji CSaveAgent::OnCheckSave()から移動
 		// ### 無変更なら上書きしないで抜ける処理はどの CDocListener の OnCheckSave() よりも前に
 		// ### （保存するかどうか問い合わせたりするよりも前に）やるぺきことなので、
 		// ### スマートじゃない？かもしれないけど、とりあえずここに配置しておく
-		if( !GetDllShareData().m_Common.m_sFile.m_bEnableUnmodifiedOverwrite ){
-			// 上書きの場合
-			if(pSaveInfo->bOverwriteMode){
-				// 無変更の場合は警告音を出し、終了
-				if (!m_pcDocRef->m_cDocEditor.IsModified() &&
-					pSaveInfo->cEol.IsNone() &&	//※改行コード指定保存がリクエストされた場合は、「変更があったもの」とみなす
-					!pSaveInfo->bChgCodeSet) {		// 文字コードセットの変更が有った場合は、「変更があったもの」とみなす
-					CEditApp::getInstance()->m_cSoundSet.NeedlessToSaveBeep();
-					throw CFlowInterruption();
-				}
-			}
+		if (!legacy::shareddata::RequireSharedDataCapabilities().Settings().AllowUnmodifiedOverwrite()
+			&& pSaveInfo->IsUnmodifiedOverwrite(m_pcDocRef->m_cDocEditor.IsModified())) {
+			interaction.ReportUnmodifiedSave();
+			return SAVED_INTERRUPT;
 		}
 
 		//セーブ前チェック
-		if(CALLBACK_INTERRUPT==m_pcDocRef->NotifyCheckSave(pSaveInfo))throw CFlowInterruption();
+		if(CALLBACK_INTERRUPT==m_pcDocRef->NotifyCheckSave(pSaveInfo))return SAVED_INTERRUPT;
 
 		//セーブ前おまけ処理
-		if(CALLBACK_INTERRUPT==m_pcDocRef->NotifyPreBeforeSave(pSaveInfo))throw CFlowInterruption();
+		if(CALLBACK_INTERRUPT==m_pcDocRef->NotifyPreBeforeSave(pSaveInfo))return SAVED_INTERRUPT;
 
 		// 2006.09.01 ryoji 保存前自動実行マクロを実行する
-		m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnSave, pSaveInfo->cFilePath );
+		m_pcDocRef->RunAutoMacro( legacy::shareddata::RequireSharedDataCapabilities().Macro().OnSave(), pSaveInfo->Path() );
 
 		//プラグイン：DocumentBeforeSaveイベント実行
-		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_BEFORE_SAVE, &GetEditWnd().GetActiveView() );
+		interaction.NotifySaveEvent(*m_pcDocRef, EDocSaveEvent::BeforeSave);
 
-		if(!pSaveInfo->bOverwriteMode){	//上書きでなければ前文書のクローズイベントを呼ぶ
+		if(!pSaveInfo->IsOverwrite()){	//上書きでなければ前文書のクローズイベントを呼ぶ
 			//プラグイン：DocumentCloseイベント実行
-			CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_CLOSE, &GetEditWnd().GetActiveView() );
+			interaction.NotifySaveEvent(*m_pcDocRef, EDocSaveEvent::ClosePreviousDocument);
 		}
 
-		//セーブ処理
-		m_pcDocRef->NotifyBeforeSave(*pSaveInfo);	//前処理
-		m_pcDocRef->NotifySave(*pSaveInfo);			//本処理
-		m_pcDocRef->NotifyAfterSave(*pSaveInfo);	//後処理
+		// An interrupted write skips NotifyAfterSave. The operation owns
+		// resuming timestamp checks on every exit.
+		{
+			const CAutoReloadAgent::WatchPause pause(m_pcDocRef->m_cAutoReloadAgent);
+			m_pcDocRef->NotifyBeforeSave(*pSaveInfo);
+			m_pcDocRef->NotifySave(*pSaveInfo);
+			m_pcDocRef->NotifyAfterSave(*pSaveInfo);
+		}
 
 		//プラグイン：DocumentAfterSaveイベント実行
-		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_AFTER_SAVE, &GetEditWnd().GetActiveView() );
+		interaction.NotifySaveEvent(*m_pcDocRef, EDocSaveEvent::AfterSave);
 
-		//結果
-		eSaveResult = SAVED_OK; //###仮
-	}
-	catch(const CFlowInterruption&){
-		eSaveResult = SAVED_INTERRUPT;
-	}
-	catch(...){
-		//予期せぬ例外が発生した場合も NotifyFinalSave は必ず呼ぶ！
-		m_pcDocRef->NotifyFinalSave(SAVED_FAILURE);
-		throw;
-	}
-
-	//最終処理
-	m_pcDocRef->NotifyFinalSave(eSaveResult);
+		return SAVED_OK;
+	}, [&](ESaveResult result) {
+		m_pcDocRef->NotifyFinalSave(result);
+	});
 	m_lastSaveResult = eSaveResult == SAVED_OK
 		? EDocFileOperationResult::Succeeded
 		: (eSaveResult == SAVED_INTERRUPT
@@ -398,67 +289,55 @@ bool CDocFileOperation::DoSaveFlow(SSaveInfo* pSaveInfo)
 	@date 2006.12.30 ryoji  CEditView::Command_FILESAVE()から処理本体を切り出し
 	@date 2008.03.20 kobake 戻り値の仕様を定義
 */
-bool CDocFileOperation::FileSave()
+bool CDocFileOperation::FileSave(IDocSaveInteraction& interaction)
 {
 	//ファイル名が指定されていない場合は「名前を付けて保存」のフローへ遷移
 	if( !m_pcDocRef->m_cDocFile.GetFilePathClass().IsValidPath() ){
-		return FileSaveAs();
+		return FileSaveAs(interaction, nullptr, CODE_NONE, EEolType::none, true);
 	}
 
 	//セーブ情報
-	SSaveInfo sSaveInfo;
-	m_pcDocRef->GetSaveInfo(&sSaveInfo);
-	sSaveInfo.cEol = EEolType::none; //改行コード無変換
-	sSaveInfo.bOverwriteMode = true; //上書き要求
+	auto sSaveInfo = m_pcDocRef->SaveRequest(SSaveInfo::Target::Overwrite);
 
 	//上書き処理
-	return m_pcDocRef->m_cDocFileOperation.DoSaveFlow(&sSaveInfo);
+	return DoSaveFlow(&sSaveInfo, interaction);
 }
 
 /*! 名前を付けて保存フロー
 
 	@date 2006.12.30 ryoji CEditView::Command_FILESAVEAS_DIALOG()から処理本体を切り出し
 */
-bool CDocFileOperation::FileSaveAs( const WCHAR* filename,ECodeType eCodeType, EEolType eEolType, bool bDialog )
+bool CDocFileOperation::FileSaveAs(IDocSaveInteraction& interaction, const wchar_t* filename,
+	ECodeType eCodeType, EEolType eEolType, bool bDialog)
 {
 	m_lastSaveResult = EDocFileOperationResult::Failed;
 	if (m_pcDocRef->IsRemoteDocument()) return false;
 	//セーブ情報
-	SSaveInfo sSaveInfo;
-	m_pcDocRef->GetSaveInfo(&sSaveInfo);
-	sSaveInfo.cEol = EEolType::none; // 初期値は変換しない
+	auto sSaveInfo = m_pcDocRef->SaveRequest(SSaveInfo::Target::SaveAs);
 	if( filename ){
 		// ダイアログなし保存、またはマクロの引数あり
-		sSaveInfo.cFilePath = filename;
-		if( CEol::IsNoneOrValid( eEolType ) ){
-			sSaveInfo.cEol = eEolType;
+		sSaveInfo.SelectPath(filename);
+		if (CEol::IsNoneOrValid(eEolType)) {
+			sSaveInfo.ConvertLineEndings(CEol(eEolType));
 		}
-		if( IsValidCodeType(eCodeType) && eCodeType != sSaveInfo.eCharCode ){
-			sSaveInfo.eCharCode = eCodeType;
-			sSaveInfo.bBomExist = CCodeTypeName(eCodeType).IsBomDefOn();
+		if (IsValidCodeType(eCodeType) && eCodeType != sSaveInfo.Encoding()) {
+			sSaveInfo.SelectFormat(eCodeType, CCodeTypeName(eCodeType).IsBomDefOn(), sSaveInfo.LineEnding());
 		}
 	}
-	if( bDialog ){
-		if(!filename && CAppMode::getInstance()->IsViewMode()){
-			sSaveInfo.cFilePath = L""; //※読み込み専用モードのときはファイル名を指定しない
-		}
-
-		//ダイアログ表示
-		if(!SaveFileDialog(&sSaveInfo)){
-			m_lastSaveResult = EDocFileOperationResult::Cancelled;
-			return false;
-		}
+	if (bDialog && !interaction.SelectSaveTarget(*m_pcDocRef, sSaveInfo, filename != nullptr)) {
+		m_lastSaveResult = EDocFileOperationResult::Cancelled;
+		return false;
 	}
 
 	//セーブ処理
-	if( DoSaveFlow(&sSaveInfo) ){
+	if( DoSaveFlow(&sSaveInfo, interaction) ){
 		// オープン後自動実行マクロを実行する（ANSI版ではここで再ロード実行→自動実行マクロが実行される）
 		// 提案時の Patches#1550557 に、「名前を付けて保存」でオープン後自動実行マクロが実行されることの是非について議論の経緯あり
 		//   →”ファイル名に応じて表示を変化させるマクロとかを想定すると、これはこれでいいように思います。”
-		m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
+		RunOpenedMacro();
 
 		//プラグイン：DocumentOpenイベント実行
-		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_OPEN, &GetEditWnd().GetActiveView() );
+		interaction.NotifySaveEvent(*m_pcDocRef, EDocSaveEvent::OpenSavedDocument);
 
 		return true;
 	}
@@ -489,7 +368,7 @@ bool CDocFileOperation::PrepareFileClose(bool bGrepNoConfirm)
 	// Reset the save result so a cancelled prompt cannot inherit a terminal result from an earlier command.
 	m_lastSaveResult = EDocFileOperationResult::Cancelled;
 	m_lastCloseResult = EDocFileOperationResult::Failed;
-	try {
+	return CallbackBoundary::Invoke([&] {
 		if (m_pcDocRef->OnFileClose(bGrepNoConfirm)) {
 			m_lastCloseResult = EDocFileOperationResult::Succeeded;
 			return true;
@@ -498,53 +377,24 @@ bool CDocFileOperation::PrepareFileClose(bool bGrepNoConfirm)
 			? EDocFileOperationResult::Failed
 			: EDocFileOperationResult::Cancelled;
 		return false;
-	}
-	catch (...) {
+	}, [&]() noexcept {
 		m_lastCloseResult = EDocFileOperationResult::Failed;
 		return false;
-	}
+	});
 }
 
 void CDocFileOperation::CommitFileClose(bool initializeEmptyDocument) noexcept
 {
 	// This is intentionally best effort. The workbench core has already committed the input close when this
 	// entry point is used; a legacy cleanup failure must never resurrect that input or leak an exception.
-	try {
-		CJackManager::getInstance()->InvokePlugins(PP_DOCUMENT_CLOSE, &GetEditWnd().GetActiveView());
-	}
-	catch (...) {
-	}
+	(void)CallbackBoundary::Try([this] { NotifyClosePlugin(); });
 	if (!initializeEmptyDocument) return;
-	try {
-		m_pcDocRef->InitDoc();
-	}
-	catch (...) {
-	}
-	try {
-		m_pcDocRef->InitAllView();
-	}
-	catch (...) {
-	}
-	try {
-		m_pcDocRef->SetCurDirNotitle();
-	}
-	catch (...) {
-	}
-	try {
-		CAppNodeManager::getInstance()->GetNoNameNumber(GetEditWnd().GetHwnd());
-	}
-	catch (...) {
-	}
-	try {
-		GetEditWnd().UpdateCaption();
-	}
-	catch (...) {
-	}
-	try {
-		m_pcDocRef->RunAutoMacro(GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened);
-	}
-	catch (...) {
-	}
+	(void)CallbackBoundary::Try([this] { m_pcDocRef->InitDoc(); });
+	(void)CallbackBoundary::Try([this] { m_pcDocRef->InitAllView(); });
+	(void)CallbackBoundary::Try([this] { m_pcDocRef->SetCurDirNotitle(); });
+	(void)CallbackBoundary::Try([this] { AssignUntitledNumber(); });
+	(void)CallbackBoundary::Try([this] { m_pcDocRef->RequireEditorWindow().UpdateCaption(); });
+	(void)CallbackBoundary::Try([this] { RunOpenedMacro(); });
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -561,7 +411,7 @@ bool CDocFileOperation::FileCloseOpen( const SLoadInfo& _sLoadInfo )
 	SLoadInfo sLoadInfo = _sLoadInfo;
 	std::vector<std::wstring> files;
 	if( sLoadInfo.cFilePath.Length()==0 ){
-		if( !OpenFileDialog( CEditWnd::getInstance()->GetHwnd(), nullptr, &sLoadInfo, files ) ){
+		if (!OpenFileDialog(nullptr, &sLoadInfo, files) || files.empty()) {
 			return false;
 		}
 		sLoadInfo.cFilePath = files[0].c_str();
@@ -572,23 +422,13 @@ bool CDocFileOperation::FileCloseOpen( const SLoadInfo& _sLoadInfo )
 	/* ファイルを閉じるときのMRU登録 & 保存確認 & 保存実行 */
 	if( !PrepareFileClose(false) ) return false;
 	// Persist/capture the accepted old generation while its native line model still exists.
-	GetEditWnd().PrepareLegacyLoadReplacement();
+	m_pcDocRef->RequireEditorWindow().PrepareLegacyLoadReplacement();
 
 	//プラグイン：DocumentCloseイベント実行。target selection/close vetoより後で一度だけ発火する。
-	CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_CLOSE, &GetEditWnd().GetActiveView() );
+	NotifyClosePlugin();
 
 	// 他のファイルは、元文書のcloseが確定した後に新規ウィンドウへ送る。
-	for( size_t i = 1; i < files.size(); i++ ){
-		SLoadInfo sFilesLoadInfo = sLoadInfo;
-		sFilesLoadInfo.cFilePath = files[i].c_str();
-		CControlTray::OpenNewEditor(
-			G_AppInstance(),
-			CEditWnd::getInstance()->GetHwnd(),
-			sFilesLoadInfo,
-			nullptr,
-			true
-		);
-	}
+	if (files.size() > 1) OpenAdditionalDocuments(sLoadInfo, std::span{ files }.subspan(1));
 
 	// Open through the common listener flow. CLoadAgent owns the single native reset;
 	// the earlier validation is not repeated after the close event has committed.
@@ -596,17 +436,14 @@ bool CDocFileOperation::FileCloseOpen( const SLoadInfo& _sLoadInfo )
 
 	if( !m_pcDocRef->m_cDocFile.GetFilePathClass().IsValidPath() ){
 		m_pcDocRef->SetCurDirNotitle();
-		CAppNodeManager::getInstance()->GetNoNameNumber( GetEditWnd().GetHwnd() );
+		AssignUntitledNumber();
 	}
 
 	/* 親ウィンドウのタイトルを更新 */
-	GetEditWnd().UpdateCaption();
+	m_pcDocRef->RequireEditorWindow().UpdateCaption();
 
 	// A failed native/Core projection is not an opened document.  Neither macros
 	// nor plugin observers may see a speculative or pathless replacement.
-	if( loaded ){
-		m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
-		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_OPEN, &GetEditWnd().GetActiveView() );
-	}
+	if (loaded) PublishDocumentOpen();
 	return loaded;
 }

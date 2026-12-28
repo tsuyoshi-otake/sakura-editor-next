@@ -7,13 +7,23 @@
 #include "StdAfx.h"
 
 #include "workbench/viewcontainer/ViewContainerPageRegistry.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
+#include <new>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace workbench::viewcontainer {
+
+std::unique_ptr<IViewContainerPage> ViewContainerPageDescriptor::Create() const noexcept
+{
+	if (!m_factory) return {};
+	return platform::foundation::CallbackBoundary::Invoke(m_factory,
+		[]() noexcept { return std::unique_ptr<IViewContainerPage>{}; });
+}
 
 HostViewPageProjectionResult::HostViewPageProjectionResult(
 	const EHostViewPageProjectionStatus statusValue,
@@ -43,55 +53,53 @@ HostViewPageProjectionResult ProjectHostViewPages(
 	if (!layout::WorkbenchContributionRegistry::IsValidContributionSnapshot(snapshot)) {
 		return { EHostViewPageProjectionStatus::InvalidContribution, {} };
 	}
-	try {
-		std::unordered_set<std::string_view> providerIds;
-		providerIds.reserve(providers.size());
-		for (const auto& provider : providers) {
-			if (!layout::WorkbenchContributionRegistry::IsValidStableId(provider.id)
-				|| static_cast<bool>(provider.factory) == static_cast<bool>(provider.factoryForContainer)
-				|| !providerIds.emplace(provider.id).second) {
-				return { EHostViewPageProjectionStatus::InvalidProvider, {} };
-			}
-		}
+	// A product provider can throw while constructing or copying a page factory.
+	// Publish no partial descriptor list, including for non-standard exceptions.
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> HostViewPageProjectionResult {
+		std::unordered_map<std::string_view, const HostViewProviderDescriptor*> byId;
+		byId.reserve(providers.size());
+		const bool validProviders = std::ranges::all_of(providers, [&](const auto& provider) {
+			return layout::WorkbenchContributionRegistry::IsValidStableId(provider.id)
+				&& static_cast<bool>(provider.factory) != static_cast<bool>(provider.factoryForContainer)
+				&& byId.emplace(provider.id, &provider).second;
+		});
+		if (!validProviders) return { EHostViewPageProjectionStatus::InvalidProvider, {} };
 
 		std::vector<ViewContainerPageDescriptor> descriptors;
 		std::unordered_map<std::string_view, std::string_view> projectedContainers;
-		for (const auto& registeredView : snapshot.views) {
-			const auto& view = registeredView.descriptor;
+		for (const auto& registeredView : snapshot.Views()) {
+			const auto& view = registeredView.Descriptor();
 			if (view.provider.empty()) continue;
-			const auto provider = std::ranges::find(providers, view.provider,
-				&HostViewProviderDescriptor::id);
-			if (provider == providers.end()) {
+			const auto found = byId.find(view.provider);
+			if (found == byId.end()) {
 				return { EHostViewPageProjectionStatus::UnknownProvider, {} };
 			}
-			const auto container = std::ranges::find(snapshot.viewContainers,
+			const auto* const provider = found->second;
+			const auto container = std::ranges::find(snapshot.ViewContainers(),
 				view.containerId, [](const auto& entry) -> const std::string& {
-					return entry.descriptor.id;
+					return entry.Descriptor().id;
 				});
-			if (container == snapshot.viewContainers.end()) {
+			if (container == snapshot.ViewContainers().end()) {
 				return { EHostViewPageProjectionStatus::InvalidContribution, {} };
 			}
-			const auto [projected, inserted] = projectedContainers.emplace(container->descriptor.id, provider->id);
+			const auto [projected, inserted] = projectedContainers.emplace(container->Descriptor().id, provider->id);
 			if (!inserted) {
 				if (projected->second != provider->id || !provider->factoryForContainer)
 					return { EHostViewPageProjectionStatus::DuplicateContainerId, {} };
 				continue;
 			}
 			auto factory = provider->factoryForContainer
-				? provider->factoryForContainer(container->descriptor.id) : provider->factory;
+				? provider->factoryForContainer(container->Descriptor().id) : provider->factory;
 			if (!factory) return { EHostViewPageProjectionStatus::InvalidProvider, {} };
-			descriptors.push_back({
-				.containerId = container->descriptor.id,
-				.supportedLocations = container->descriptor.supportedLocations,
-				.factory = std::move(factory),
-			});
+			descriptors.emplace_back(container->Descriptor().id,
+				container->Descriptor().supportedLocations, std::move(factory));
 		}
 		const auto status = descriptors.empty() ? EHostViewPageProjectionStatus::NotApplicable
 			: EHostViewPageProjectionStatus::Projected;
 		return { status, std::move(descriptors) };
-	} catch (...) {
+	}, []() noexcept -> HostViewPageProjectionResult {
 		return { EHostViewPageProjectionStatus::Failed, {} };
-	}
+	});
 }
 
 ViewContainerPageRegistry::PreparedBatch::PreparedBatch(
@@ -142,13 +150,12 @@ ViewContainerPageRegistry::PreparedBatch ViewContainerPageRegistry::PrepareBatch
 		std::unordered_set<std::string_view> batchIds;
 		batchIds.reserve(descriptors.size());
 		for (const auto& descriptor : descriptors) {
-			if (!layout::WorkbenchContributionRegistry::IsValidStableId(descriptor.containerId)
-				|| !descriptor.supportedLocations.IsValid() || !descriptor.factory) {
+			if (!descriptor.IsValid()) {
 				return { this, m_revision, EViewContainerPageRegistrationStatus::InvalidDescriptor,
 					0, {} };
 			}
-			if (m_descriptors.contains(descriptor.containerId)
-				|| !batchIds.emplace(descriptor.containerId).second) {
+			if (m_descriptors.contains(descriptor.ContainerId())
+				|| !batchIds.emplace(descriptor.ContainerId()).second) {
 				return { this, m_revision,
 					EViewContainerPageRegistrationStatus::DuplicateContainerId, 0, {} };
 			}
@@ -157,12 +164,14 @@ ViewContainerPageRegistry::PreparedBatch ViewContainerPageRegistry::PrepareBatch
 		auto candidate = m_descriptors;
 		const auto preparedCount = descriptors.size();
 		for (auto& descriptor : descriptors) {
-			auto key = descriptor.containerId;
-			candidate.emplace(std::move(key), std::move(descriptor));
+			auto registration = std::make_shared<const ViewContainerPageDescriptor>(std::move(descriptor));
+			candidate.emplace(registration->ContainerId(), registration);
 		}
 		return { this, m_revision, EViewContainerPageRegistrationStatus::Registered,
 			preparedCount, std::move(candidate) };
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
+		return { this, m_revision, EViewContainerPageRegistrationStatus::Failed, 0, {} };
+	} catch (const std::length_error&) {
 		return { this, m_revision, EViewContainerPageRegistrationStatus::Failed, 0, {} };
 	}
 }
@@ -174,7 +183,7 @@ bool ViewContainerPageRegistry::CanCommit(const PreparedBatch& prepared) const n
 }
 
 ViewContainerPageRegistrationResult ViewContainerPageRegistry::Commit(
-	PreparedBatch&& prepared) noexcept
+	PreparedBatch& prepared) noexcept
 {
 	if (!CanCommit(prepared)) {
 		return { EViewContainerPageRegistrationStatus::Failed, 0 };
@@ -194,7 +203,7 @@ ViewContainerPageRegistrationResult ViewContainerPageRegistry::RegisterBatch(
 {
 	auto prepared = PrepareBatch(std::move(descriptors));
 	if (!prepared.Succeeded()) return { prepared.Status(), 0 };
-	return Commit(std::move(prepared));
+	return Commit(prepared);
 }
 
 bool ViewContainerPageRegistry::Remove(const std::string_view containerId) noexcept
@@ -211,7 +220,22 @@ const ViewContainerPageDescriptor* ViewContainerPageRegistry::Find(
 	const std::string_view containerId) const noexcept
 {
 	const auto found = m_descriptors.find(containerId);
-	return found != m_descriptors.end() ? &found->second : nullptr;
+	return found != m_descriptors.end() ? found->second.get() : nullptr;
+}
+
+ViewContainerPageRegistry::Registration ViewContainerPageRegistry::RetainFactory(
+	const std::string_view containerId) const noexcept
+{
+	const auto found = m_descriptors.find(containerId);
+	return found != m_descriptors.end() ? found->second : nullptr;
+}
+
+bool ViewContainerPageRegistry::StillRegistered(
+	const Registration& factory, const std::uint64_t revision) const noexcept
+{
+	// Publishing another container preserves this registration. Removing and
+	// re-registering the same id must never admit the old factory's product.
+	return revision == m_revision || Find(factory->ContainerId()) == factory.get();
 }
 
 } // namespace workbench::viewcontainer

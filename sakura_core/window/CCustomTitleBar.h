@@ -12,6 +12,8 @@
 #include <string>
 
 #include "theme/CThemeService.h"
+#include "workbench/icons/CodiconGlyphPainter.h"
+#include "cxx/WindowMessage.hpp"
 
 struct CustomFrameLayout;
 
@@ -49,14 +51,14 @@ enum class CustomFrameControl : unsigned char {
 class CCustomTitleBar final {
 public:
 	CCustomTitleBar() noexcept = default;
-	~CCustomTitleBar() noexcept;
+	~CCustomTitleBar() noexcept = default;
 	CCustomTitleBar(const CCustomTitleBar&) = delete;
 	CCustomTitleBar& operator=(const CCustomTitleBar&) = delete;
 	CCustomTitleBar(CCustomTitleBar&&) = delete;
 	CCustomTitleBar& operator=(CCustomTitleBar&&) = delete;
 
 	void Paint(
-		HWND owner,
+		cxx::WindowMessage::Handle owner,
 		HDC dc,
 		const CustomFrameLayout& layout,
 		const theme::ThemePalette& palette,
@@ -67,12 +69,8 @@ public:
 		CustomFrameControl hotControl,
 		CustomFrameControl pressedControl,
 		CustomFrameControl focusedControl
-	) const noexcept;
+	) noexcept;
 
 private:
-	[[nodiscard]] HFONT AcquireCodiconFont(int height) const noexcept;
-	void ReleaseCodiconFont() const noexcept;
-
-	mutable HFONT m_codiconFont = nullptr;
-	mutable int m_codiconFontHeight = 0;
+	workbench::icons::CCodiconGlyphFont m_codiconFont;
 };

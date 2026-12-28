@@ -28,9 +28,7 @@ constexpr std::size_t kMaximumGhAuthStatusStandardErrorBytes = 64u * 1024u;
 
 GhAuthStatusResult Terminal(EAccountCommandStatus status)
 {
-	GhAuthStatusResult result;
-	result.status = status;
-	return result;
+	return { status };
 }
 
 //! Preserve the user's gh configuration/authentication variables, but make
@@ -107,33 +105,34 @@ GhAuthStatusResult detail::RunGhAuthStatus(const GhAuthStatusRequest& request,
 
 	auto result = platform::process::RunBoundedProcess(bounded, stop);
 
-	GhAuthStatusResult outcome;
+	EAccountCommandStatus status;
+	int exitCode = -1;
 	switch (result.Status()) {
 	case platform::process::EBoundedProcessStatus::Succeeded:
-		outcome.exitCode = result.ExitCode();
-		outcome.status = EAccountCommandStatus::Succeeded;
+		exitCode = result.ExitCode();
+		status = EAccountCommandStatus::Succeeded;
 		break;
 	case platform::process::EBoundedProcessStatus::Failed:
-		outcome.exitCode = result.ExitCode();
-		outcome.status = EAccountCommandStatus::Failed;
+		exitCode = result.ExitCode();
+		status = EAccountCommandStatus::Failed;
 		break;
 	case platform::process::EBoundedProcessStatus::InvalidRequest:
-		outcome.status = EAccountCommandStatus::InvalidRequest;
+		status = EAccountCommandStatus::InvalidRequest;
 		break;
 	case platform::process::EBoundedProcessStatus::TimedOut:
-		outcome.status = EAccountCommandStatus::TimedOut;
+		status = EAccountCommandStatus::TimedOut;
 		break;
 	case platform::process::EBoundedProcessStatus::Cancelled:
-		outcome.status = EAccountCommandStatus::Cancelled;
+		status = EAccountCommandStatus::Cancelled;
 		break;
 	case platform::process::EBoundedProcessStatus::OutputLimitExceeded:
 	case platform::process::EBoundedProcessStatus::ObserverRejected:
 		// No observer is installed, so ObserverRejected is unreachable here.
-		outcome.status = EAccountCommandStatus::OutputLimitExceeded;
+		status = EAccountCommandStatus::OutputLimitExceeded;
 		break;
 	case platform::process::EBoundedProcessStatus::LaunchFailed:
 	default:
-		outcome.status = EAccountCommandStatus::LaunchFailed;
+		status = EAccountCommandStatus::LaunchFailed;
 		break;
 	}
 
@@ -144,12 +143,11 @@ GhAuthStatusResult detail::RunGhAuthStatus(const GhAuthStatusRequest& request,
 		std::string standardOutput(
 			reinterpret_cast<const char*>(output.data()), output.size());
 		::SecureZeroMemory(output.data(), output.size());
-		const auto parsed = ParseGitHubAuthStatus(standardOutput, request.limits);
+		auto parsed = ParseGitHubAuthStatus(standardOutput, request.limits);
 		::SecureZeroMemory(standardOutput.data(), standardOutput.size());
-		outcome.parseStatus = parsed.status;
-		outcome.accounts = std::move(parsed.accounts);
+		return { status, exitCode, std::move(parsed) };
 	}
-	return outcome;
+	return { status, exitCode };
 }
 
 GhAuthStatusResult RunGhAuthStatus(const GhAuthStatusRequest& request, const HANDLE stop)

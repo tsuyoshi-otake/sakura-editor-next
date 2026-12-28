@@ -7,6 +7,7 @@
 #include "StdAfx.h"
 
 #include "workbench/layout/WorkbenchLayoutMementoCodec.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <sakura/storage/StorageTypes.h>
 
@@ -22,20 +23,34 @@
 namespace workbench::layout {
 namespace {
 
+constexpr std::array kPersistedLocations{
+	std::pair{ "sideBar", EWorkbenchViewContainerLocation::SideBar },
+	std::pair{ "panel", EWorkbenchViewContainerLocation::Panel },
+	std::pair{ "auxiliaryBar", EWorkbenchViewContainerLocation::AuxiliaryBar },
+};
+
 using JsonArray = picojson::array;
 using JsonObject = picojson::object;
 using JsonValue = picojson::value;
 
-WorkbenchLayoutMementoEncodeResult EncodeFailure(
-	EWorkbenchLayoutMementoCodecStatus status, std::string diagnostic)
+// Preserve the failure status even if the original error was an allocation
+// failure and no storage remains for its diagnostic.
+std::string FailureDiagnostic(std::string_view text) noexcept
 {
-	return { status, {}, std::move(diagnostic) };
+	return platform::foundation::CallbackBoundary::Invoke(
+		[text] { return std::string(text); }, []() noexcept { return std::string{}; });
+}
+
+WorkbenchLayoutMementoEncodeResult EncodeFailure(
+	EWorkbenchLayoutMementoCodecStatus status, std::string_view diagnostic) noexcept
+{
+	return { status, {}, FailureDiagnostic(diagnostic) };
 }
 
 WorkbenchLayoutMementoDecodeResult DecodeFailure(
-	EWorkbenchLayoutMementoCodecStatus status, std::string diagnostic)
+	EWorkbenchLayoutMementoCodecStatus status, std::string_view diagnostic) noexcept
 {
-	return { status, std::nullopt, std::move(diagnostic) };
+	return { status, std::nullopt, FailureDiagnostic(diagnostic) };
 }
 
 bool IsValidStableId(std::string_view value) noexcept
@@ -83,45 +98,36 @@ bool HasUniqueValidIds(const std::vector<Item>& items, IdSelector select)
 
 bool IsValidSnapshot(const WorkbenchLayoutStateSnapshot& snapshot)
 {
-	if (snapshot.schemaVersion != kWorkbenchLayoutStateSchemaVersion
-		|| snapshot.parts.size() > kMaximumWorkbenchLayoutMementoParts
-		|| snapshot.containers.size() > kMaximumWorkbenchLayoutMementoContainers
-		|| snapshot.views.size() > kMaximumWorkbenchLayoutMementoViews
-		|| !IsValidPanelAlignment(snapshot.panelAlignment)
-		|| !HasUniqueValidIds(snapshot.parts, [](const WorkbenchPartState& item) -> const std::string& { return item.partId; })
-		|| !HasUniqueValidIds(snapshot.containers, [](const WorkbenchViewContainerState& item) -> const std::string& { return item.containerId; })
-		|| !HasUniqueValidIds(snapshot.views, [](const WorkbenchViewState& item) -> const std::string& { return item.viewId; })) {
+	if (snapshot.SchemaVersion() != kWorkbenchLayoutStateSchemaVersion
+		|| snapshot.Parts().size() > kMaximumWorkbenchLayoutMementoParts
+		|| snapshot.Containers().size() > kMaximumWorkbenchLayoutMementoContainers
+		|| snapshot.Views().size() > kMaximumWorkbenchLayoutMementoViews
+		|| !IsValidPanelAlignment(snapshot.PanelAlignment())
+		|| !HasUniqueValidIds(snapshot.Parts(), [](const WorkbenchPartState& item) -> const std::string& { return item.PartId(); })
+		|| !HasUniqueValidIds(snapshot.Containers(), [](const WorkbenchViewContainerState& item) -> const std::string& { return item.ContainerId(); })
+		|| !HasUniqueValidIds(snapshot.Views(), [](const WorkbenchViewState& item) -> const std::string& { return item.ViewId(); })) {
 		return false;
 	}
-	for (const auto& part : snapshot.parts) {
-		if (!IsValidPosition(part.position)
-			|| (part.committedExtentDip && (*part.committedExtentDip == 0
-				|| *part.committedExtentDip > kMaximumWorkbenchLayoutMementoExtentDip))) {
-			return false;
-		}
-	}
-	for (const auto& container : snapshot.containers) {
-		if (!IsValidLocation(container.location)
-			|| (container.activeViewId && !IsValidStableId(*container.activeViewId))) {
-			return false;
-		}
-	}
-	for (const auto& view : snapshot.views) {
-		if (!IsValidStableId(view.containerId)) return false;
-	}
+	if (!std::ranges::all_of(snapshot.Parts(), [](const auto& part) {
+		const auto extent = part.CommittedExtentDip();
+		return IsValidPosition(part.Position()) && (!extent || (*extent != 0 && *extent <= kMaximumWorkbenchLayoutMementoExtentDip));
+	})) return false;
+	if (!std::ranges::all_of(snapshot.Containers(), [](const auto& container) {
+		return IsValidLocation(container.Location())
+			&& (!container.ActiveViewId() || IsValidStableId(*container.ActiveViewId()));
+	})) return false;
+	if (!std::ranges::all_of(snapshot.Views(), [](const auto& view) {
+		return IsValidStableId(view.ContainerId());
+	})) return false;
 	std::set<std::string, std::less<>> activeContainerIds;
-	const std::array activeContainers{
-		&snapshot.activeContainers.sideBar,
-		&snapshot.activeContainers.panel,
-		&snapshot.activeContainers.auxiliaryBar,
-	};
-	for (const auto* active : activeContainers) {
-		if (*active && (!IsValidStableId(**active)
-			|| !activeContainerIds.emplace(**active).second)) return false;
+	for (const auto& item : kPersistedLocations) {
+		const auto& active = snapshot.ActiveContainers().At(item.second);
+		if (active && (!IsValidStableId(*active)
+			|| !activeContainerIds.emplace(*active).second)) return false;
 	}
-	return (!snapshot.focus.partId || IsValidStableId(*snapshot.focus.partId))
-		&& (!snapshot.focus.containerId || IsValidStableId(*snapshot.focus.containerId))
-		&& (!snapshot.focus.viewId || IsValidStableId(*snapshot.focus.viewId));
+	return (!snapshot.Focus().PartId() || IsValidStableId(*snapshot.Focus().PartId()))
+		&& (!snapshot.Focus().ContainerId() || IsValidStableId(*snapshot.Focus().ContainerId()))
+		&& (!snapshot.Focus().ViewId() || IsValidStableId(*snapshot.Focus().ViewId()));
 }
 
 const char* PositionText(EWorkbenchPartPosition value) noexcept
@@ -184,13 +190,13 @@ std::optional<EWorkbenchPanelAlignment> ParseAlignment(std::string_view value) n
 	return std::nullopt;
 }
 
-const JsonValue* Find(const JsonObject& object, std::string_view key) noexcept
+const JsonValue* Find(const JsonObject& object, const std::string& key) noexcept
 {
-	const auto found = object.find(std::string(key));
+	const auto found = object.find(key);
 	return found == object.end() ? nullptr : &found->second;
 }
 
-bool ReadRequiredString(const JsonObject& object, std::string_view key, std::string& value)
+bool ReadRequiredString(const JsonObject& object, const std::string& key, std::string& value)
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || !field->is<std::string>()) return false;
@@ -198,54 +204,28 @@ bool ReadRequiredString(const JsonObject& object, std::string_view key, std::str
 	return IsValidStableId(value);
 }
 
-bool ReadRequiredBoolean(const JsonObject& object, std::string_view key, bool& value) noexcept
+bool ReadRequiredBoolean(const JsonValue* field, bool& value)
 {
-	const auto* field = Find(object, key);
-	if (field == nullptr || !field->is<bool>()) return false;
+	if (!field || !field->is<bool>()) return false;
 	value = field->get<bool>();
 	return true;
 }
 
-bool ReadUnsigned(const JsonValue& field, std::uint32_t maximum, std::uint32_t& value) noexcept
+// Check the JSON type and the complete destination range before publishing
+// an integer. In particular, a negative order is valid but a negative size
+// or baseline is not.
+template<class Integer>
+bool ReadInteger(const JsonValue* field, Integer minimum, Integer maximum, Integer& value)
 {
-	if (!field.is<double>()) return false;
-	const auto number = field.get<double>();
-	if (!std::isfinite(number) || number < 0.0 || number > static_cast<double>(maximum)
-		|| std::floor(number) != number) {
-		return false;
-	}
-	value = static_cast<std::uint32_t>(number);
+	if (!field || !field->is<double>()) return false;
+	const auto number = field->get<double>();
+	if (!std::isfinite(number) || number < static_cast<double>(minimum)
+		|| number > static_cast<double>(maximum) || std::floor(number) != number) return false;
+	value = static_cast<Integer>(number);
 	return true;
 }
 
-bool ReadRequiredUnsigned(const JsonObject& object, std::string_view key,
-	std::uint32_t maximum, std::uint32_t& value) noexcept
-{
-	const auto* field = Find(object, key);
-	return field != nullptr && ReadUnsigned(*field, maximum, value);
-}
-
-bool ReadSigned(const JsonValue& field, std::int32_t& value) noexcept
-{
-	if (!field.is<double>()) return false;
-	const auto number = field.get<double>();
-	if (!std::isfinite(number)
-		|| number < static_cast<double>(kMinimumWorkbenchLayoutMementoOrder)
-		|| number > static_cast<double>(kMaximumWorkbenchLayoutMementoOrder)
-		|| std::floor(number) != number) {
-		return false;
-	}
-	value = static_cast<std::int32_t>(number);
-	return true;
-}
-
-bool ReadRequiredSigned(const JsonObject& object, std::string_view key, std::int32_t& value) noexcept
-{
-	const auto* field = Find(object, key);
-	return field != nullptr && ReadSigned(*field, value);
-}
-
-bool ReadOptionalString(const JsonObject& object, std::string_view key, std::optional<std::string>& value)
+bool ReadOptionalString(const JsonObject& object, const std::string& key, std::optional<std::string>& value)
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || field->is<picojson::null>()) {
@@ -257,15 +237,14 @@ bool ReadOptionalString(const JsonObject& object, std::string_view key, std::opt
 	return true;
 }
 
-bool ReadOptionalExtent(const JsonObject& object, std::optional<std::uint32_t>& value) noexcept
+bool ReadOptionalExtent(const JsonValue* field, std::optional<std::uint32_t>& value)
 {
-	const auto* field = Find(object, "extentDip");
 	if (field == nullptr || field->is<picojson::null>()) {
 		value.reset();
 		return true;
 	}
 	std::uint32_t extent = 0;
-	if (!ReadUnsigned(*field, kMaximumWorkbenchLayoutMementoExtentDip, extent) || extent == 0) return false;
+	if (!ReadInteger(field, 1u, kMaximumWorkbenchLayoutMementoExtentDip, extent)) return false;
 	value = extent;
 	return true;
 }
@@ -306,31 +285,31 @@ bool IsJsonWhitespace(char character) noexcept
 JsonObject EncodePart(const WorkbenchPartState& part)
 {
 	JsonObject result;
-	if (part.committedExtentDip) result["extentDip"] = JsonValue(static_cast<double>(*part.committedExtentDip));
-	result["id"] = JsonValue(part.partId);
-	result["position"] = JsonValue(PositionText(part.position));
-	result["visible"] = JsonValue(part.visible);
+	if (part.CommittedExtentDip()) result["extentDip"] = JsonValue(static_cast<double>(*part.CommittedExtentDip()));
+	result["id"] = JsonValue(part.PartId());
+	result["position"] = JsonValue(PositionText(part.Position()));
+	result["visible"] = JsonValue(part.Visible());
 	return result;
 }
 
 JsonObject EncodeContainer(const WorkbenchViewContainerState& container)
 {
 	JsonObject result;
-	if (container.activeViewId) result["activeViewId"] = JsonValue(*container.activeViewId);
-	result["id"] = JsonValue(container.containerId);
-	result["location"] = JsonValue(LocationText(container.location));
-	result["order"] = JsonValue(static_cast<double>(container.order));
-	result["visible"] = JsonValue(container.visible);
+	if (container.ActiveViewId()) result["activeViewId"] = JsonValue(*container.ActiveViewId());
+	result["id"] = JsonValue(container.ContainerId());
+	result["location"] = JsonValue(LocationText(container.Location()));
+	result["order"] = JsonValue(static_cast<double>(container.Order()));
+	result["visible"] = JsonValue(container.Visible());
 	return result;
 }
 
 JsonObject EncodeView(const WorkbenchViewState& view)
 {
 	JsonObject result;
-	result["containerId"] = JsonValue(view.containerId);
-	result["id"] = JsonValue(view.viewId);
-	result["order"] = JsonValue(static_cast<double>(view.order));
-	result["visible"] = JsonValue(view.visible);
+	result["containerId"] = JsonValue(view.ContainerId());
+	result["id"] = JsonValue(view.ViewId());
+	result["order"] = JsonValue(static_cast<double>(view.Order()));
+	result["visible"] = JsonValue(view.Visible());
 	return result;
 }
 
@@ -373,12 +352,10 @@ WorkbenchLayoutMementoEncodeResult CWorkbenchLayoutMementoCodec::Encode(
 		if (snapshot.focus.containerId) focus["containerId"] = JsonValue(*snapshot.focus.containerId);
 		if (snapshot.focus.viewId) focus["viewId"] = JsonValue(*snapshot.focus.viewId);
 		JsonObject activeContainers;
-		if (snapshot.activeContainers.sideBar)
-			activeContainers["sideBar"] = JsonValue(*snapshot.activeContainers.sideBar);
-		if (snapshot.activeContainers.panel)
-			activeContainers["panel"] = JsonValue(*snapshot.activeContainers.panel);
-		if (snapshot.activeContainers.auxiliaryBar)
-			activeContainers["auxiliaryBar"] = JsonValue(*snapshot.activeContainers.auxiliaryBar);
+		for (const auto& [key, location] : kPersistedLocations) {
+			const auto& selected = snapshot.activeContainers.At(location);
+			if (selected) activeContainers[key] = JsonValue(*selected);
+		}
 
 		JsonObject root;
 		root["activeContainers"] = JsonValue(std::move(activeContainers));
@@ -404,9 +381,12 @@ WorkbenchLayoutMementoEncodeResult CWorkbenchLayoutMementoCodec::Encode(
 	}
 }
 
-WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::string_view payload) noexcept
-{
-	try {
+// Build the complete snapshot before publishing it through the no-throw boundary.
+struct CWorkbenchLayoutMementoCodec::Reader final {
+	const std::string_view payload;
+
+	[[nodiscard]] WorkbenchLayoutMementoDecodeResult operator()() const
+	{
 		if (payload.size() > platform::storage::kMaximumStorageStringBytes) {
 			return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::PayloadTooLarge,
 				"layout memento exceeds the storage value limit");
@@ -426,7 +406,7 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 		}
 		const auto& root = rootValue.get<JsonObject>();
 		std::uint32_t formatVersion = 0;
-		if (!ReadRequiredUnsigned(root, "formatVersion", UINT32_MAX, formatVersion)) {
+		if (!ReadInteger(Find(root, "formatVersion"), 0u, UINT32_MAX, formatVersion)) {
 			return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 				"layout memento formatVersion is invalid");
 		}
@@ -460,13 +440,12 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 		}
 
 		WorkbenchLayoutStateSnapshot snapshot;
-		snapshot.schemaVersion = kWorkbenchLayoutStateSchemaVersion;
+		snapshot.SetSchemaVersion(kWorkbenchLayoutStateSchemaVersion);
 		// Absent in every memento written before the baseline existed, and those
 		// are exactly the ones whose container orders must not be believed.
-		snapshot.containerOrderBaseline = 0;
-		if (Find(root, "containerOrderBaseline") != nullptr
-			&& !ReadRequiredUnsigned(root, "containerOrderBaseline", UINT32_MAX,
-				snapshot.containerOrderBaseline)) {
+		snapshot.SetContainerOrderBaseline(0);
+		if (const auto* baseline = Find(root, "containerOrderBaseline");
+			baseline && !ReadInteger(baseline, 0u, UINT32_MAX, snapshot.containerOrderBaseline)) {
 			return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 				"layout memento containerOrderBaseline is invalid");
 		}
@@ -477,15 +456,16 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 			return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 				"layout memento panel alignment is invalid");
 		}
-		snapshot.panelAlignment = *alignment;
+		snapshot.SetPanelAlignment(*alignment);
 		if (formatVersion == kWorkbenchLayoutMementoFormatVersion) {
 			const auto& activeContainers = activeContainersValue->get<JsonObject>();
-			if (!ReadOptionalString(activeContainers, "sideBar", snapshot.activeContainers.sideBar)
-				|| !ReadOptionalString(activeContainers, "panel", snapshot.activeContainers.panel)
-				|| !ReadOptionalString(activeContainers, "auxiliaryBar",
-					snapshot.activeContainers.auxiliaryBar)) {
-				return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
-					"layout memento active container fields are invalid");
+			for (const auto& [key, location] : kPersistedLocations) {
+				std::optional<std::string> selected;
+				if (!ReadOptionalString(activeContainers, key, selected)) {
+					return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
+						"layout memento active container fields are invalid");
+				}
+				snapshot.Selections().Select(location, std::move(selected));
 			}
 		}
 
@@ -497,8 +477,8 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 			std::string positionText;
 			if (!ReadRequiredString(object, "id", part.partId)
 				|| !ReadRequiredString(object, "position", positionText)
-				|| !ReadRequiredBoolean(object, "visible", part.visible)
-				|| !ReadOptionalExtent(object, part.committedExtentDip)) {
+				|| !ReadRequiredBoolean(Find(object, "visible"), part.visible)
+				|| !ReadOptionalExtent(Find(object, "extentDip"), part.committedExtentDip)) {
 				return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 					"layout memento part fields are invalid");
 			}
@@ -506,7 +486,7 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 			if (!positionValue) return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 				"layout memento part position is invalid");
 			part.position = *positionValue;
-			snapshot.parts.emplace_back(std::move(part));
+			snapshot.EditParts().emplace_back(std::move(part));
 		}
 
 		for (const auto& value : containersValue->get<JsonArray>()) {
@@ -517,8 +497,9 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 			std::string locationText;
 			if (!ReadRequiredString(object, "id", container.containerId)
 				|| !ReadRequiredString(object, "location", locationText)
-				|| !ReadRequiredSigned(object, "order", container.order)
-				|| !ReadRequiredBoolean(object, "visible", container.visible)
+				|| !ReadInteger(Find(object, "order"), kMinimumWorkbenchLayoutMementoOrder,
+					kMaximumWorkbenchLayoutMementoOrder, container.order)
+				|| !ReadRequiredBoolean(Find(object, "visible"), container.visible)
 				|| !ReadOptionalString(object, "activeViewId", container.activeViewId)) {
 				return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 					"layout memento container fields are invalid");
@@ -527,7 +508,7 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 			if (!location) return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 				"layout memento container location is invalid");
 			container.location = *location;
-			snapshot.containers.emplace_back(std::move(container));
+			snapshot.EditContainers().emplace_back(std::move(container));
 		}
 
 		for (const auto& value : viewsValue->get<JsonArray>()) {
@@ -537,12 +518,13 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 			WorkbenchViewState view;
 			if (!ReadRequiredString(object, "id", view.viewId)
 				|| !ReadRequiredString(object, "containerId", view.containerId)
-				|| !ReadRequiredSigned(object, "order", view.order)
-				|| !ReadRequiredBoolean(object, "visible", view.visible)) {
+				|| !ReadInteger(Find(object, "order"), kMinimumWorkbenchLayoutMementoOrder,
+					kMaximumWorkbenchLayoutMementoOrder, view.order)
+				|| !ReadRequiredBoolean(Find(object, "visible"), view.visible)) {
 				return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 					"layout memento view fields are invalid");
 			}
-			snapshot.views.emplace_back(std::move(view));
+			snapshot.EditViews().emplace_back(std::move(view));
 		}
 
 		const auto& focus = focusValue->get<JsonObject>();
@@ -560,10 +542,15 @@ WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::str
 		SortByStableId(snapshot.containers, &WorkbenchViewContainerState::containerId);
 		SortByStableId(snapshot.views, &WorkbenchViewState::viewId);
 		return { EWorkbenchLayoutMementoCodecStatus::Succeeded, std::move(snapshot), {} };
-	} catch (...) {
+	}
+};
+
+WorkbenchLayoutMementoDecodeResult CWorkbenchLayoutMementoCodec::Decode(std::string_view payload) noexcept
+{
+	return platform::foundation::CallbackBoundary::Invoke(Reader{ payload }, []() noexcept {
 		return DecodeFailure(EWorkbenchLayoutMementoCodecStatus::CorruptPayload,
 			"layout memento decoding failed");
-	}
+	});
 }
 
 } // namespace workbench::layout

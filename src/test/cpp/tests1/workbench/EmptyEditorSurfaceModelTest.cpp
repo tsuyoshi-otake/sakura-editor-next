@@ -68,28 +68,28 @@ TEST(WorkbenchKeybindingState, CtrlKSecondStrokesSelectTheExactStableCommands)
 	EXPECT_EQ(EWorkbenchKeyInputDecision::PassThrough,
 		state.HandleKeyDown(0x11, controlOnly, 1001, 11, {}, available).decision); // VK_CONTROL
 	EXPECT_TRUE(state.IsChordPending());
-	auto result = state.HandleKeyDown('O', controlOnly, 1002, 11, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::OpenFolder, result.commandId);
+	const auto openFolder = state.HandleKeyDown('O', controlOnly, 1002, 11, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, openFolder.decision);
+	EXPECT_EQ(command_ids::OpenFolder, openFolder.commandId);
 	EXPECT_FALSE(state.IsChordPending());
 
 	EXPECT_EQ(EWorkbenchKeyInputDecision::BeginOrRestartChordAndConsume,
 		state.HandleKeyDown('K', controlOnly, 1100, 11, {}, available).decision);
-	result = state.HandleKeyDown('S', {}, 1101, 11, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::SaveAll, result.commandId);
+	const auto saveAll = state.HandleKeyDown('S', {}, 1101, 11, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, saveAll.decision);
+	EXPECT_EQ(command_ids::SaveAll, saveAll.commandId);
 
 	EXPECT_EQ(EWorkbenchKeyInputDecision::BeginOrRestartChordAndConsume,
 		state.HandleKeyDown('K', controlOnly, 1200, 11, {}, available).decision);
-	result = state.HandleKeyDown('F', {}, 1201, 11, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::CloseFolder, result.commandId);
+	const auto closeFolder = state.HandleKeyDown('F', {}, 1201, 11, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, closeFolder.decision);
+	EXPECT_EQ(command_ids::CloseFolder, closeFolder.commandId);
 
 	EXPECT_EQ(EWorkbenchKeyInputDecision::BeginOrRestartChordAndConsume,
 		state.HandleKeyDown('K', controlOnly, 1300, 11, {}, available).decision);
-	result = state.HandleKeyDown('V', {}, 1301, 11, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::MarkdownShowPreviewToSide, result.commandId);
+	const auto markdownShowPreviewToSide = state.HandleKeyDown('V', {}, 1301, 11, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, markdownShowPreviewToSide.decision);
+	EXPECT_EQ(command_ids::MarkdownShowPreviewToSide, markdownShowPreviewToSide.commandId);
 }
 
 TEST(WorkbenchKeybindingState, WrongModifiersAndSecondStrokesClearAndAreConsumed)
@@ -143,29 +143,39 @@ TEST(WorkbenchKeybindingState, FocusCancellationAndExactDirectBindingsAreModeled
 	EXPECT_TRUE(state.CancelIfFocusChanged(12));
 	EXPECT_FALSE(state.IsChordPending());
 
-	auto result = state.HandleKeyDown('R', controlOnly, 200, 12, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::OpenRecent, result.commandId);
-	result = state.HandleKeyDown('W', controlOnly, 201, 12, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::CloseActiveEditor, result.commandId);
-	result = state.HandleKeyDown('V', { .control = true, .shift = true }, 202, 12, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::MarkdownTogglePreview, result.commandId);
-	result = state.HandleKeyDown('X', { .control = true, .shift = true }, 203, 12, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::ShowExtensions, result.commandId);
+	const auto openRecent = state.HandleKeyDown('R', controlOnly, 200, 12, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, openRecent.decision);
+	EXPECT_EQ(command_ids::OpenRecent, openRecent.commandId);
+	const auto closeActiveEditor = state.HandleKeyDown('W', controlOnly, 201, 12, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, closeActiveEditor.decision);
+	EXPECT_EQ(command_ids::CloseActiveEditor, closeActiveEditor.commandId);
+	const auto markdownTogglePreview = state.HandleKeyDown('V', { .control = true, .shift = true }, 202, 12, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, markdownTogglePreview.decision);
+	EXPECT_EQ(command_ids::MarkdownTogglePreview, markdownTogglePreview.commandId);
+	const auto showExtensions = state.HandleKeyDown('X', { .control = true, .shift = true }, 203, 12, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, showExtensions.decision);
+	EXPECT_EQ(command_ids::ShowExtensions, showExtensions.commandId);
 	EXPECT_EQ(EWorkbenchKeyInputDecision::PassThrough,
 		state.HandleKeyDown('R', { .control = true, .shift = true }, 204, 12, {}, available).decision);
 	EXPECT_EQ(EWorkbenchKeyInputDecision::PassThrough,
 		state.HandleKeyDown('W', { .alt = true }, 205, 12, {}, available).decision);
 }
 
+TEST(WorkbenchKeybindingState, ControlShiftDirectCommandsDoNotClaimAltOrTerminalInput)
+{
+	const WorkbenchKeyModifiers controlShift{ .control = true, .shift = true };
+	const WorkbenchKeyModifiers withAlt{ .control = true, .alt = true, .shift = true };
+	for (const auto key : { 'D', 'Y', 'V', 'X' }) {
+		EXPECT_TRUE(WorkbenchKeybindingState::DirectCommandId(key, withAlt).empty());
+		EXPECT_TRUE(WorkbenchKeybindingState::DirectCommandId(key, controlShift, { .terminalFocus = true }).empty());
+	}
+}
+
 TEST(WorkbenchKeybindingState, DebugShortcutsRespectSessionEditorAndTerminalFocus)
 {
 	WorkbenchKeybindingState state;
 	const auto available = [](std::string_view) { return true; };
-	const auto check = [&](std::uint32_t key, WorkbenchKeyModifiers modifiers, WorkbenchKeyFocusContext focus,
+	const auto check = [&](std::uint32_t key, WorkbenchKeyModifiers modifiers, const WorkbenchKeyFocusContext& focus,
 		std::string_view expected) {
 		const auto result = state.HandleKeyDown(key, modifiers, 100, 11, focus, available);
 		EXPECT_EQ(expected.empty() ? EWorkbenchKeyInputDecision::PassThrough
@@ -218,12 +228,12 @@ TEST(WorkbenchKeybindingState, FocusedTerminalReceivesDirectBindingsNotInCommand
 	EXPECT_FALSE(state.IsChordPending());
 
 	// The same keys outside a terminal instance still execute their exact commands.
-	auto result = state.HandleKeyDown('V', controlShift, 200, 22, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::MarkdownTogglePreview, result.commandId);
-	result = state.HandleKeyDown('W', controlOnly, 201, 22, {}, available);
-	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
-	EXPECT_EQ(command_ids::CloseActiveEditor, result.commandId);
+	const auto markdownTogglePreview = state.HandleKeyDown('V', controlShift, 200, 22, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, markdownTogglePreview.decision);
+	EXPECT_EQ(command_ids::MarkdownTogglePreview, markdownTogglePreview.commandId);
+	const auto closeActiveEditor = state.HandleKeyDown('W', controlOnly, 201, 22, {}, available);
+	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, closeActiveEditor.decision);
+	EXPECT_EQ(command_ids::CloseActiveEditor, closeActiveEditor.commandId);
 }
 
 TEST(WorkbenchKeybindingState, FocusedTerminalStillDispatchesCtrlKChords)
@@ -258,8 +268,7 @@ TEST(WorkbenchKeybindingState, RegisteredDisabledCommandIsStillATerminalConsumed
 	EXPECT_EQ(EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
 	EXPECT_EQ(command_ids::CloseActiveEditor, result.commandId);
 
-	WorkbenchContextKeySnapshot disabled;
-	disabled.values.emplace("workbenchReady", true);
+	const WorkbenchContextKeySnapshot disabled{ .values = { { "workbenchReady", true } } };
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Disabled, registry.Execute(result.commandId, disabled).status);
 	// The model's explicit consumed decision is the contract used by CEditWnd:
 	// terminal registry outcomes never reach TranslateAccelerator afterward.
@@ -280,6 +289,11 @@ TEST(EmptyEditorSurfaceModel, CentersActionRectsAndHitTestsOnlyEnabledActions)
 	model.SetEnabled(EmptyEditorSurfaceAction::NewFile, false);
 	EXPECT_FALSE(model.HitTest(first.bounds.left, first.bounds.top));
 	EXPECT_FALSE(model.Invoke(EmptyEditorSurfaceAction::NewFile));
+	EXPECT_TRUE(first.enabled);
+	EXPECT_EQ(first.bounds, model.GetAction(0).bounds);
+	model.SetViewport(1200, 600, 96);
+	EXPECT_NE(first.bounds, model.GetAction(0).bounds);
+	EXPECT_EQ(256, first.bounds.left);
 }
 
 TEST(EmptyEditorSurfaceModel, CentersTheActionListAloneWithNoLetterpressColumn)

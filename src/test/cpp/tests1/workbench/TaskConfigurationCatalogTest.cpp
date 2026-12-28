@@ -28,7 +28,7 @@ platform::uri::Uri ParseUri(const wchar_t* text)
 {
 	auto parsed = platform::uri::Uri::Parse(text);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 WorkspaceArtifactDocumentUpdate Update(
@@ -63,27 +63,27 @@ TEST(TaskConfigurationCatalog, EnumeratesRunnableVscodeTasksWithBoundedMetadata)
 
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Applied, catalog.Apply(artifacts.Tasks(folder)).status);
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(1U, snapshot.definitions.size());
-	const auto& task = snapshot.definitions.front();
-	EXPECT_EQ(L"build", task.label);
-	EXPECT_EQ(ETaskExecutionKind::Process, task.executionKind);
-	EXPECT_EQ(L"ninja", task.command);
-	ASSERT_EQ(2U, task.arguments.size());
-	EXPECT_EQ(L"-C", task.arguments[0]);
-	ASSERT_TRUE(task.workingDirectory);
-	EXPECT_EQ(L"${workspaceFolder}", *task.workingDirectory);
-	ASSERT_TRUE(task.group);
-	EXPECT_EQ(L"build", task.group->id);
-	EXPECT_TRUE(task.group->isDefault);
-	ASSERT_TRUE(task.presentation);
-	EXPECT_EQ(L"shared", *task.presentation->panel);
-	EXPECT_TRUE(*task.presentation->clear);
-	ASSERT_TRUE(task.sourceUri);
-	EXPECT_EQ(resource.ToString(), task.sourceUri->ToString());
-	ASSERT_TRUE(task.folderUri);
-	EXPECT_EQ(folder.ToString(), task.folderUri->ToString());
-	EXPECT_EQ(4U, task.generation);
-	EXPECT_EQ(7U, task.revision);
+	ASSERT_EQ(1U, snapshot.Definitions().size());
+	const auto& task = snapshot.Definitions().front();
+	EXPECT_EQ(L"build", task.Label());
+	EXPECT_EQ(ETaskExecutionKind::Process, task.ExecutionKind());
+	EXPECT_EQ(L"ninja", task.Command());
+	ASSERT_EQ(2U, task.Arguments().size());
+	EXPECT_EQ(L"-C", task.Arguments()[0]);
+	ASSERT_TRUE(task.WorkingDirectory());
+	EXPECT_EQ(L"${workspaceFolder}", *task.WorkingDirectory());
+	ASSERT_TRUE(task.Group());
+	EXPECT_EQ(L"build", task.Group()->Id());
+	EXPECT_TRUE(task.Group()->IsDefault());
+	ASSERT_TRUE(task.Presentation());
+	EXPECT_EQ(L"shared", *task.Presentation()->Panel());
+	EXPECT_TRUE(*task.Presentation()->Clear());
+	ASSERT_TRUE(task.SourceUri());
+	EXPECT_EQ(resource.ToString(), task.SourceUri()->ToString());
+	ASSERT_TRUE(task.FolderUri());
+	EXPECT_EQ(folder.ToString(), task.FolderUri()->ToString());
+	EXPECT_EQ(4U, task.Generation());
+	EXPECT_EQ(7U, task.Revision());
 	EXPECT_TRUE(task.IsRunnable());
 }
 
@@ -104,14 +104,14 @@ TEST(TaskConfigurationCatalog, WindowsLaunchOverridesReplaceArgumentsAndMergeEnv
 	})json", folder)).Succeeded());
 	ASSERT_TRUE(catalog.Apply(artifacts.Tasks(folder)).Succeeded());
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(1U, snapshot.definitions.size());
-	const auto& definition = snapshot.definitions.front();
-	EXPECT_EQ(L"win", definition.command);
-	EXPECT_EQ((std::vector<std::wstring>{ L"", L"win" }), definition.arguments);
-	EXPECT_EQ(L"win", definition.workingDirectory.value_or(L""));
-	EXPECT_EQ(L"ok", definition.environment.at(L"KEEP"));
-	EXPECT_EQ(L"win", definition.environment.at(L"CHANGE"));
-	EXPECT_EQ(L"", definition.environment.at(L"EMPTY"));
+	ASSERT_EQ(1U, snapshot.Definitions().size());
+	const auto& definition = snapshot.Definitions().front();
+	EXPECT_EQ(L"win", definition.Command());
+	EXPECT_EQ((std::vector<std::wstring>{ L"", L"win" }), definition.Arguments());
+	EXPECT_EQ(L"win", definition.WorkingDirectory().value_or(L""));
+	EXPECT_EQ(L"ok", definition.Environment().at(L"KEEP"));
+	EXPECT_EQ(L"win", definition.Environment().at(L"CHANGE"));
+	EXPECT_EQ(L"", definition.Environment().at(L"EMPTY"));
 }
 
 TEST(TaskConfigurationCatalog, LinuxTaskOverridesAndGlobalDefaultsUseTheExecutionTarget)
@@ -125,39 +125,52 @@ TEST(TaskConfigurationCatalog, LinuxTaskOverridesAndGlobalDefaultsUseTheExecutio
 		"version":"2.0.0",
 		"type":"process", "command":"base", "args":["prefix"],
 		"problemMatcher":"$gcc",
+		"presentation":{"reveal":"silent","focus":true,"panel":"shared"},
 		"options":{"cwd":"base","env":{"PATH":"global","KEEP":"yes"}},
 		"linux":{"command":"make","args":["-j2"],"options":{"cwd":"source","env":{"Path":"mixed"}}},
 		"windows":{"command":"must-not-run"},
 		"tasks":[
 			{"label":"build","args":["goal"]},
 			{"label":"check","command":"custom","args":["actual"],"options":{"env":{"A":"base","a":"keep"}},
-			 "windows":false, "linux":{"type":"shell","args":[],"options":{"env":{"A":"override"}},"problemMatcher":[]}},
+			 "presentation":{"clear":true,"panel":"dedicated"},
+			 "windows":false, "linux":{"type":"shell","args":[],"options":{"env":{"A":"override"}},"problemMatcher":[],
+			   "presentation":{"focus":false,"close":true}}},
 			{"label":"extension","type":"custom","linux":{"type":"process","command":"unsafe"}}
 		]
 	})json", folder)).Succeeded());
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Unsupported, catalog.Apply(artifacts.Tasks(folder)).status);
 	ASSERT_TRUE(catalog.Apply(artifacts.Tasks(folder), ETaskExecutionPlatform::Linux).Succeeded());
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(3u, snapshot.definitions.size());
-	const auto& build = snapshot.definitions[0];
+	ASSERT_EQ(3u, snapshot.Definitions().size());
+	const auto& build = snapshot.Definitions()[0];
 	EXPECT_TRUE(build.IsRunnable());
-	EXPECT_EQ(ETaskExecutionKind::Process, build.executionKind);
-	EXPECT_EQ(L"make", build.command);
-	EXPECT_EQ((std::vector<std::wstring>{ L"-j2", L"goal" }), build.arguments);
-	EXPECT_EQ(L"source", build.workingDirectory.value_or(L""));
-	EXPECT_EQ(L"global", build.environment.at(L"PATH"));
-	EXPECT_EQ(L"mixed", build.environment.at(L"Path"));
-	EXPECT_EQ(L"yes", build.environment.at(L"KEEP"));
-	EXPECT_EQ((std::vector<std::wstring>{ L"$gcc" }), build.problemMatchers);
-	const auto& check = snapshot.definitions[1];
-	EXPECT_EQ(L"custom", check.command);
-	EXPECT_EQ(ETaskExecutionKind::Shell, check.executionKind);
-	EXPECT_TRUE(check.arguments.empty());
-	EXPECT_TRUE(check.problemMatchers.empty());
-	EXPECT_EQ(2u, check.environment.size());
-	EXPECT_EQ(L"override", check.environment.at(L"A"));
-	EXPECT_EQ(L"keep", check.environment.at(L"a"));
-	EXPECT_FALSE(snapshot.definitions[2].IsRunnable());
+	EXPECT_EQ(ETaskExecutionKind::Process, build.ExecutionKind());
+	EXPECT_EQ(L"make", build.Command());
+	EXPECT_EQ((std::vector<std::wstring>{ L"-j2", L"goal" }), build.Arguments());
+	EXPECT_EQ(L"source", build.WorkingDirectory().value_or(L""));
+	EXPECT_EQ(L"global", build.Environment().at(L"PATH"));
+	EXPECT_EQ(L"mixed", build.Environment().at(L"Path"));
+	EXPECT_EQ(L"yes", build.Environment().at(L"KEEP"));
+	EXPECT_EQ((std::vector<std::wstring>{ L"$gcc" }), build.ProblemMatchers());
+	const auto& check = snapshot.Definitions()[1];
+	EXPECT_EQ(L"custom", check.Command());
+	EXPECT_EQ(ETaskExecutionKind::Shell, check.ExecutionKind());
+	EXPECT_TRUE(check.Arguments().empty());
+	EXPECT_TRUE(check.ProblemMatchers().empty());
+	EXPECT_EQ(2u, check.Environment().size());
+	EXPECT_EQ(L"override", check.Environment().at(L"A"));
+	EXPECT_EQ(L"keep", check.Environment().at(L"a"));
+	ASSERT_TRUE(build.Presentation());
+	EXPECT_EQ(L"shared", build.Presentation()->Panel());
+	EXPECT_EQ(true, build.Presentation()->Focus());
+	EXPECT_FALSE(build.Presentation()->Clear().has_value());
+	ASSERT_TRUE(check.Presentation());
+	EXPECT_EQ(L"silent", check.Presentation()->Reveal());
+	EXPECT_EQ(L"dedicated", check.Presentation()->Panel());
+	EXPECT_EQ(true, check.Presentation()->Clear());
+	EXPECT_EQ(false, check.Presentation()->Focus());
+	EXPECT_EQ(true, check.Presentation()->Close());
+	EXPECT_FALSE(snapshot.Definitions()[2].IsRunnable());
 }
 
 TEST(TaskConfigurationCatalog, LinuxLaunchCannotUseAnUnsupportedShellOrMalformedTarget)
@@ -175,7 +188,7 @@ TEST(TaskConfigurationCatalog, LinuxLaunchCannotUseAnUnsupportedShellOrMalformed
 		const auto body = std::string(R"({"tasks":[{"label":"task","command":"fallback",)") + field + "}]}";
 		ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, source, 1, ++revision, body, folder)).Succeeded());
 		EXPECT_FALSE(catalog.Apply(artifacts.Tasks(folder), ETaskExecutionPlatform::Linux).Succeeded());
-		EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+		EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 	}
 }
 
@@ -191,7 +204,7 @@ TEST(TaskConfigurationCatalog, RejectsMalformedOverridesWithoutFallingBackToTheB
 		const auto json = std::string(R"({"version":"2.0.0","tasks":[{"label":"bad","command":"base",)") + invalid + "}]}";
 		ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, resource, 1, ++revision, json, folder)).Succeeded());
 		EXPECT_EQ(ETaskConfigurationCatalogStatus::InvalidSchema, catalog.Apply(artifacts.Tasks(folder)).status);
-		EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+		EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
 	}
 }
 
@@ -211,15 +224,15 @@ TEST(TaskConfigurationCatalog, EnumeratesWorkspaceTasksAndAcceptsFolderPrecedenc
 		R"json({ "version": "2.0.0", "tasks": [{ "label": "folder", "command": "folder" }] })json", engine)).Succeeded());
 
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Applied, catalog.Apply(artifacts.Tasks(engine)).status);
-	ASSERT_EQ(1U, catalog.Snapshot().definitions.size());
-	EXPECT_EQ(L"folder", catalog.Snapshot().definitions.front().label);
-	EXPECT_EQ(folderResource.ToString(), catalog.Snapshot().sourceUri->ToString());
+	ASSERT_EQ(1U, catalog.Snapshot().Definitions().size());
+	EXPECT_EQ(L"folder", catalog.Snapshot().Definitions().front().Label());
+	EXPECT_EQ(folderResource.ToString(), catalog.Snapshot().SourceUri()->ToString());
 
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Applied, catalog.Apply(artifacts.Tasks(tools)).status);
-	ASSERT_EQ(1U, catalog.Snapshot().definitions.size());
-	EXPECT_EQ(L"workspace", catalog.Snapshot().definitions.front().label);
-	EXPECT_FALSE(catalog.Snapshot().definitions.front().folderUri);
-	EXPECT_EQ(workspace.ToString(), catalog.Snapshot().sourceUri->ToString());
+	ASSERT_EQ(1U, catalog.Snapshot().Definitions().size());
+	EXPECT_EQ(L"workspace", catalog.Snapshot().Definitions().front().Label());
+	EXPECT_FALSE(catalog.Snapshot().Definitions().front().FolderUri());
+	EXPECT_EQ(workspace.ToString(), catalog.Snapshot().SourceUri()->ToString());
 }
 
 TEST(TaskConfigurationCatalog, RejectsDuplicateInvalidAndOversizedEntriesWithoutReplacingLastGoodCatalog)
@@ -234,19 +247,19 @@ TEST(TaskConfigurationCatalog, RejectsDuplicateInvalidAndOversizedEntriesWithout
 	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 11, 2,
 		R"json({ "tasks": { "version": "2.0.0", "tasks": [{ "label": "same", "command": "a" }, { "label": "same", "command": "b" }] } })json")).Succeeded());
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::DuplicateLabel, catalog.Apply(artifacts.Tasks()).status);
-	ASSERT_EQ(1U, catalog.Snapshot().definitions.size());
-	EXPECT_EQ(L"good", catalog.Snapshot().definitions.front().label);
+	ASSERT_EQ(1U, catalog.Snapshot().Definitions().size());
+	EXPECT_EQ(L"good", catalog.Snapshot().Definitions().front().Label());
 
 	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 11, 3,
 		R"json({ "tasks": { "version": "2.0.0", "tasks": [{ "label": "bad", "type": "process" }] } })json")).Succeeded());
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::InvalidSchema, catalog.Apply(artifacts.Tasks()).status);
-	EXPECT_EQ(L"good", catalog.Snapshot().definitions.front().label);
+	EXPECT_EQ(L"good", catalog.Snapshot().Definitions().front().Label());
 
 	const std::string oversized(257U, 'x');
 	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 11, 4,
 		std::string("{ \"tasks\": { \"version\": \"2.0.0\", \"tasks\": [{ \"label\": \"") + oversized + "\", \"command\": \"x\" }] } }")).Succeeded());
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::EntryTooLarge, catalog.Apply(artifacts.Tasks()).status);
-	EXPECT_EQ(L"good", catalog.Snapshot().definitions.front().label);
+	EXPECT_EQ(L"good", catalog.Snapshot().Definitions().front().Label());
 }
 
 TEST(TaskConfigurationCatalog, EnumeratesUnsupportedCapabilitiesButNeverMarksThemRunnable)
@@ -262,19 +275,19 @@ TEST(TaskConfigurationCatalog, EnumeratesUnsupportedCapabilitiesButNeverMarksThe
 })json")).Succeeded());
 	ASSERT_TRUE(catalog.Apply(artifacts.Tasks()).Succeeded());
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(2U, snapshot.definitions.size());
-	const auto& custom = snapshot.definitions[0];
-	EXPECT_EQ(L"extension", custom.label);
-	EXPECT_EQ(ETaskExecutionKind::Custom, custom.executionKind);
+	ASSERT_EQ(2U, snapshot.Definitions().size());
+	const auto& custom = snapshot.Definitions()[0];
+	EXPECT_EQ(L"extension", custom.Label());
+	EXPECT_EQ(ETaskExecutionKind::Custom, custom.ExecutionKind());
 	EXPECT_FALSE(custom.IsRunnable());
-	EXPECT_TRUE(HasUnsupportedCapability(custom.unsupportedCapabilities, ETaskUnsupportedCapability::CustomExecution));
-	EXPECT_TRUE(HasUnsupportedCapability(custom.unsupportedCapabilities, ETaskUnsupportedCapability::Dependencies));
-	EXPECT_TRUE(HasUnsupportedCapability(custom.unsupportedCapabilities, ETaskUnsupportedCapability::Background));
-	EXPECT_TRUE(HasUnsupportedCapability(custom.unsupportedCapabilities, ETaskUnsupportedCapability::ProblemMatcher));
-	const auto& shell = snapshot.definitions[1];
-	EXPECT_EQ(L"shell-with-problem", shell.label);
+	EXPECT_TRUE(HasUnsupportedCapability(custom.UnsupportedCapabilities(), ETaskUnsupportedCapability::CustomExecution));
+	EXPECT_TRUE(HasUnsupportedCapability(custom.UnsupportedCapabilities(), ETaskUnsupportedCapability::Dependencies));
+	EXPECT_TRUE(HasUnsupportedCapability(custom.UnsupportedCapabilities(), ETaskUnsupportedCapability::Background));
+	EXPECT_TRUE(HasUnsupportedCapability(custom.UnsupportedCapabilities(), ETaskUnsupportedCapability::ProblemMatcher));
+	const auto& shell = snapshot.Definitions()[1];
+	EXPECT_EQ(L"shell-with-problem", shell.Label());
 	EXPECT_FALSE(shell.IsRunnable());
-	EXPECT_TRUE(HasUnsupportedCapability(shell.unsupportedCapabilities, ETaskUnsupportedCapability::ProblemMatcher));
+	EXPECT_TRUE(HasUnsupportedCapability(shell.UnsupportedCapabilities(), ETaskUnsupportedCapability::ProblemMatcher));
 }
 
 TEST(TaskConfigurationCatalog, SupportedBuiltinProblemMatcherNamesStayRunnable)
@@ -292,15 +305,15 @@ TEST(TaskConfigurationCatalog, SupportedBuiltinProblemMatcherNamesStayRunnable)
 })json")).Succeeded());
 	ASSERT_TRUE(catalog.Apply(artifacts.Tasks()).Succeeded());
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(4U, snapshot.definitions.size());
-	for (const auto& definition : snapshot.definitions) {
-		const bool supported = definition.label == L"gcc-build" || definition.label == L"msbuild";
-		EXPECT_EQ(supported, definition.IsRunnable()) << definition.label;
+	ASSERT_EQ(4U, snapshot.Definitions().size());
+	for (const auto& definition : snapshot.Definitions()) {
+		const bool supported = definition.Label() == L"gcc-build" || definition.Label() == L"msbuild";
+		EXPECT_EQ(supported, definition.IsRunnable()) << definition.Label();
 		EXPECT_EQ(!supported,
-			HasUnsupportedCapability(definition.unsupportedCapabilities, ETaskUnsupportedCapability::ProblemMatcher))
-			<< definition.label;
+			HasUnsupportedCapability(definition.UnsupportedCapabilities(), ETaskUnsupportedCapability::ProblemMatcher))
+			<< definition.Label();
 	}
-	EXPECT_EQ((std::vector<std::wstring> { L"$msCompile" }), snapshot.definitions[2].problemMatchers);
+	EXPECT_EQ((std::vector<std::wstring> { L"$msCompile" }), snapshot.Definitions()[2].ProblemMatchers());
 }
 
 TEST(TaskConfigurationCatalog, FencesStaleRevisionsAndPreservesAcceptedDefinitions)
@@ -312,14 +325,15 @@ TEST(TaskConfigurationCatalog, FencesStaleRevisionsAndPreservesAcceptedDefinitio
 		R"json({ "tasks": { "version": "2.0.0", "tasks": [{ "label": "new", "command": "new" }] } })json")).Succeeded());
 	ASSERT_TRUE(catalog.Apply(artifacts.Tasks()).Succeeded());
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::StaleRevision, catalog.Apply(artifacts.Tasks()).status);
-	EXPECT_EQ(L"new", catalog.Snapshot().definitions.front().label);
+	EXPECT_EQ(L"new", catalog.Snapshot().Definitions().front().Label());
 
-	workbench::workspace::TasksDocumentSnapshot stale = artifacts.Tasks();
+	CWorkspaceArtifactDocumentService previous;
+	ASSERT_TRUE(previous.Apply(Update(EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 16, 99,
+		artifacts.Tasks().document->rawJsonc)).Succeeded());
+	const auto stale = previous.Tasks();
 	ASSERT_TRUE(stale.document);
-	stale.document->generation = 16;
-	stale.document->revision = 99;
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::StaleGeneration, catalog.Apply(stale).status);
-	EXPECT_EQ(17U, catalog.Snapshot().generation);
+	EXPECT_EQ(17U, catalog.Snapshot().Generation());
 }
 
 TEST(TaskConfigurationCatalog, ClearAndStopAreExplicitTerminalStates)
@@ -330,15 +344,20 @@ TEST(TaskConfigurationCatalog, ClearAndStopAreExplicitTerminalStates)
 	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 19, 1,
 		R"json({ "tasks": { "version": "2.0.0", "tasks": [{ "label": "one", "command": "one" }] } })json")).Succeeded());
 	ASSERT_TRUE(catalog.Apply(artifacts.Tasks()).Succeeded());
+	const auto accepted = catalog.Snapshot();
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::StaleRevision, catalog.Clear(19, 1).status);
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Cleared, catalog.Clear(19, 2).status);
-	EXPECT_TRUE(catalog.Snapshot().definitions.empty());
-	EXPECT_FALSE(catalog.Snapshot().sourceUri);
-	EXPECT_EQ(19U, catalog.Snapshot().generation);
-	EXPECT_EQ(2U, catalog.Snapshot().revision);
+	EXPECT_TRUE(catalog.Snapshot().Definitions().empty());
+	EXPECT_FALSE(catalog.Snapshot().SourceUri());
+	EXPECT_EQ(19U, catalog.Snapshot().Generation());
+	EXPECT_EQ(2U, catalog.Snapshot().Revision());
 
 	EXPECT_TRUE(catalog.Stop().Succeeded());
-	EXPECT_TRUE(catalog.Snapshot().stopped);
+	EXPECT_TRUE(catalog.Snapshot().Stopped());
+	ASSERT_EQ(1U, accepted.Definitions().size());
+	EXPECT_EQ(L"one", accepted.Definitions().front().Label());
+	EXPECT_EQ(1U, accepted.Revision());
+	EXPECT_FALSE(accepted.Stopped());
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Stopped, catalog.Apply(artifacts.Tasks()).status);
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Stopped, catalog.Clear(20, 1).status);
 }

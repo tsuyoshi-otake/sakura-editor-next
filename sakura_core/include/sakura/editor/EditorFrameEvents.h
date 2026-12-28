@@ -19,7 +19,8 @@ enum class EditorFrameEventKind : std::uint8_t {
 
 class EditorFramePoint final {
 public:
-	constexpr EditorFramePoint(std::int32_t x = 0, std::int32_t y = 0) noexcept
+	constexpr EditorFramePoint() noexcept : EditorFramePoint(0, 0) {}
+	constexpr EditorFramePoint(std::int32_t x, std::int32_t y) noexcept
 		: m_x(x), m_y(y) {}
 	[[nodiscard]] constexpr std::int32_t X() const noexcept { return m_x; }
 	[[nodiscard]] constexpr std::int32_t Y() const noexcept { return m_y; }
@@ -31,7 +32,8 @@ private:
 
 class EditorFrameSize final {
 public:
-	constexpr EditorFrameSize(std::int32_t width = 0, std::int32_t height = 0) noexcept
+	constexpr EditorFrameSize() noexcept : EditorFrameSize(0, 0) {}
+	constexpr EditorFrameSize(std::int32_t width, std::int32_t height) noexcept
 		: m_width(width), m_height(height) {}
 	[[nodiscard]] constexpr std::int32_t Width() const noexcept { return m_width; }
 	[[nodiscard]] constexpr std::int32_t Height() const noexcept { return m_height; }
@@ -43,8 +45,9 @@ private:
 
 class EditorFrameEvent final {
 public:
-	constexpr EditorFrameEvent(
-		EditorFrameEventKind kind = EditorFrameEventKind::Deactivated,
+	constexpr EditorFrameEvent() noexcept : EditorFrameEvent(EditorFrameEventKind::Deactivated) {}
+	explicit constexpr EditorFrameEvent(
+		EditorFrameEventKind kind,
 		EditorFramePoint point = {}, EditorFrameSize size = {},
 		std::uint32_t detail = 0) noexcept
 		: m_kind(kind), m_point(point), m_size(size), m_detail(detail) {}
@@ -69,9 +72,8 @@ enum class EditorFrameEffectKind : std::uint8_t {
 
 class EditorFrameEffect final {
 public:
-	constexpr EditorFrameEffect(
-		EditorFrameEffectKind kind = EditorFrameEffectKind::ForwardToDefault,
-		std::intptr_t result = 0) noexcept
+	constexpr EditorFrameEffect() noexcept : EditorFrameEffect(EditorFrameEffectKind::ForwardToDefault, 0) {}
+	constexpr EditorFrameEffect(EditorFrameEffectKind kind, std::intptr_t result) noexcept
 		: m_kind(kind), m_result(result) {}
 	[[nodiscard]] constexpr EditorFrameEffectKind Kind() const noexcept { return m_kind; }
 	[[nodiscard]] constexpr std::intptr_t Result() const noexcept { return m_result; }

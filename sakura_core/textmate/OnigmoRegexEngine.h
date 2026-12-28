@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "textmate/TextMateUtf8.h"
@@ -39,17 +40,22 @@ namespace textmate {
 //! One capture group of a completed match, in UTF-16 code-unit offsets into
 //! the `Utf8LineBuffer`'s original line. Group 0 is always the whole match.
 struct OnigmoCaptureGroup final {
-	bool participated = false;
-	std::size_t utf16Begin = 0;
-	std::size_t utf16End = 0;
+	const bool participated = false;
+	const std::size_t utf16Begin = 0;
+	const std::size_t utf16End = 0;
 };
 
-struct OnigmoMatchResult final {
-	//! `groups[0]` is the whole match; `groups.size()` equals the pattern's
-	//! group count plus one, matching Onigmo's own `region->num_regs`.
-	std::vector<OnigmoCaptureGroup> groups;
+class OnigmoMatchResult final {
+public:
+	//! Successful searches always include group zero, the whole match.
+	[[nodiscard]] const OnigmoCaptureGroup& WholeMatch() const noexcept { return m_groups.front(); }
+	[[nodiscard]] const auto& Groups() const noexcept { return m_groups; }
 
-	[[nodiscard]] const OnigmoCaptureGroup& WholeMatch() const noexcept { return groups[0]; }
+private:
+	friend class OnigmoPattern;
+	explicit OnigmoMatchResult(std::vector<OnigmoCaptureGroup> groups) noexcept
+		: m_groups(std::move(groups)) {}
+	std::vector<OnigmoCaptureGroup> m_groups;
 };
 
 //! RAII wrapper around one compiled Onigmo pattern (`OnigRegex`/`regex_t*`).

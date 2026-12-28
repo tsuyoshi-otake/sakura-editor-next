@@ -123,20 +123,19 @@ TEST_F(RemoteSettingsTest, FiltersBeforeLanguageExpansionAndNeverPublishesIntoSh
 TEST_F(RemoteSettingsTest, ReadsCurrentProfileButNeverLocalFolderOverrides)
 {
 	ASSERT_TRUE(Connect());
-	config::ConfigurationTarget user;
-	user.profileId = kProfile;
+	const config::ConfigurationTarget user{ kProfile };
 	config::ConfigurationSource source{ Scope::Profile, user, "test.profile" };
-	ASSERT_EQ(Outcome::Applied, profiles.Update({ source, kScale, 2, "profile.init" }).outcome);
-	auto local = user;
-	local.workspaceUri = platform::uri::Uri::FromWindowsPath(L"C:\\work").value;
-	local.folderUri = local.workspaceUri;
+	ASSERT_EQ(Outcome::Applied, profiles.Update({ source, kScale, config::ConfigurationValue(2), "profile.init" }).outcome);
+	const auto folder = platform::uri::Uri::FromWindowsPath(L"C:\\work").ToOptional();
+	ASSERT_TRUE(folder);
+	const config::ConfigurationTarget local{ kProfile, folder, folder };
 	ASSERT_EQ(Outcome::Applied, profiles.Update({ { Scope::Folder, local, "test.folder" },
-		kGuides, false, "local.guides" }).outcome);
+		kGuides, config::ConfigurationValue(false), "local.guides" }).outcome);
 	Settings(R"({"editor.minimap.enabled":false})");
 	ASSERT_TRUE(Bind());
 	ASSERT_TRUE(Until([&] { return changes == 1; }));
 	ExpectValues(false, true, 2);
-	ASSERT_EQ(Outcome::Applied, profiles.Update({ source, kScale, 3, "profile.update" }).outcome);
+	ASSERT_EQ(Outcome::Applied, profiles.Update({ source, kScale, config::ConfigurationValue(3), "profile.update" }).outcome);
 	ExpectValues(false, true, 3);
 	script->Expect("stat", "{}", kPath, "not_found");
 	settings.Reload();
@@ -154,10 +153,10 @@ TEST_F(RemoteSettingsTest, GitAutoStashIsBoundToReadyFolderAndCurrentProfile)
 	EXPECT_FALSE(settings.GitAutoStash().has_value());
 	ASSERT_TRUE(Until([&] { return changes == 1; }));
 	EXPECT_EQ(false, settings.GitAutoStash());
-	config::ConfigurationTarget user;
-	user.profileId = kProfile;
+	const config::ConfigurationTarget user{ kProfile };
 	const config::ConfigurationSource source{ Scope::Profile, user, "test.profile" };
-	ASSERT_EQ(Outcome::Applied, profiles.Update({source, "git.autoStash", true, "user.autoStash"}).outcome);
+	ASSERT_EQ(Outcome::Applied, profiles.Update({ source, "git.autoStash",
+		config::ConfigurationValue(true), "user.autoStash" }).outcome);
 	EXPECT_EQ(true, settings.GitAutoStash());
 	Settings(R"({"git.autoStash":false,"[python]":{"git.autoStash":true}})");
 	settings.Reload();
@@ -228,6 +227,22 @@ TEST_F(RemoteSettingsTest, RejectsOversizeLinkedAndUnauthorizedSourcesWithoutARe
 	EXPECT_EQ(2, changes); // Same diagnostic, no notification storm.
 	EXPECT_EQ(nullptr, settings.Target());
 	ExpectValues(true, true, 1);
+}
+
+TEST_F(RemoteSettingsTest, ThrowingObserverCannotCancelItsReentrantReload)
+{
+	ASSERT_TRUE(Connect());
+	script->Expect("stat", "{}", kPath, "not_found");
+	Settings(R"({"editor.minimap.scale":3})");
+	ASSERT_TRUE(settings.Bind(kProfile, [this] {
+		if (++changes == 1) {
+			settings.Reload();
+			throw 1;
+		}
+	}));
+	ASSERT_TRUE(Until([&] { return changes == 2; }));
+	EXPECT_TRUE(settings.Diagnostic().empty());
+	ExpectValues(true, true, 3);
 }
 
 TEST_F(RemoteSettingsTest, CoalescesWhileReadingAndDropsCancelledCallbacks)

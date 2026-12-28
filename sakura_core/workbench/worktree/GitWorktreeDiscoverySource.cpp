@@ -11,9 +11,11 @@
 
 #include "workbench/scm/GitCommandRunner.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
 #include <limits>
 #include <new>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -63,37 +65,6 @@ std::string BoundedDiagnostic(std::string value, std::size_t maximum)
 	return value;
 }
 
-GitWorktreeDiscoveryResult Terminal(EGitWorktreeDiscoveryOutcome outcome,
-	std::uint64_t operationId, std::string diagnostic = {})
-{
-	GitWorktreeDiscoveryResult result;
-	result.outcome = outcome;
-	result.operationId = operationId;
-	result.diagnostic = std::move(diagnostic);
-	return result;
-}
-
-//! Build the fallback used by noexcept paths after an allocation failure.  Do
-//! not add a diagnostic here: even constructing a long std::string can allocate
-//! while handling std::bad_alloc.
-GitWorktreeDiscoveryResult InternalFailureNoAlloc(std::uint64_t operationId,
-	std::uint32_t attempts = 0) noexcept
-{
-	GitWorktreeDiscoveryResult result;
-	result.outcome = EGitWorktreeDiscoveryOutcome::InternalFailure;
-	result.operationId = operationId;
-	result.attempts = attempts;
-	return result;
-}
-
-GitWorktreeDiscoveryResult InternalFailureNoAlloc(std::uint64_t operationId,
-	std::uint32_t attempts, std::vector<std::chrono::milliseconds>&& retryDelays) noexcept
-{
-	auto result = InternalFailureNoAlloc(operationId, attempts);
-	result.retryDelays = std::move(retryDelays);
-	return result;
-}
-
 static_assert(std::is_nothrow_move_constructible_v<GitWorktreeDiscoveryResult>);
 static_assert(std::is_nothrow_move_assignable_v<GitWorktreeDiscoveryResult>);
 
@@ -109,18 +80,34 @@ public:
 		return ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	}
 
-	std::thread StartWorker(std::function<void()> worker) override
+	std::unique_ptr<Worker> StartWorker(std::function<void()> worker) override
 	{
-		return std::thread(std::move(worker));
+		return std::make_unique<Worker>(std::move(worker));
 	}
 
-	void JoinWorker(std::thread& worker) noexcept override
+	void JoinWorker(Worker& worker) noexcept override
 	{
-		if (worker.joinable()) worker.join();
+		worker.Join();
 	}
 };
 
 } // namespace
+
+IGitWorktreeDiscoveryRuntime::Worker::Worker(std::function<void()> body)
+	: m_body(std::move(body))
+	, m_thread(platform::foundation::CNativeWorkerThread::Start<Worker, &Worker::Run>(this))
+{
+}
+
+void IGitWorktreeDiscoveryRuntime::Worker::Run()
+{
+	m_body();
+}
+
+void IGitWorktreeDiscoveryRuntime::Worker::Join() noexcept
+{
+	if (m_thread.Started()) (void)m_thread.Join();
+}
 
 bool IsValidGitWorktreeListRequest(const GitWorktreeListRequest& request) noexcept
 {
@@ -138,19 +125,16 @@ GitWorktreeCommandResult GitWorktreeListRunner::RunListPorcelainZ(
 	if (!IsValidGitWorktreeListRequest(request)) {
 		return { EGitWorktreeCommandStatus::InvalidRequest };
 	}
-	scm::GitExecutionRequest git;
-	git.workingDirectory = request.repositoryPath;
-	git.arguments = { L"worktree", L"list", L"--porcelain", L"-z" };
-	git.policy = scm::EGitRequestPolicy::PassiveRepositoryRead;
-	git.timeoutMilliseconds = request.timeoutMilliseconds;
-	git.maximumOutputBytes = request.maximumOutputBytes;
+	const scm::GitExecutionRequest git{
+		.workingDirectory = request.repositoryPath,
+		.arguments = { L"worktree", L"list", L"--porcelain", L"-z" },
+		.policy = scm::EGitRequestPolicy::PassiveRepositoryRead,
+		.timeoutMilliseconds = request.timeoutMilliseconds,
+		.maximumOutputBytes = request.maximumOutputBytes,
+	};
 	auto executed = scm::RunGit(git, cancellation);
-	GitWorktreeCommandResult result;
-	result.status = MapCommandStatus(executed.status);
-	result.exitCode = executed.exitCode;
-	result.standardOutput = std::move(executed.standardOutput);
-	result.standardError = std::move(executed.standardError);
-	return result;
+	return { MapCommandStatus(executed.Status()), executed.ExitCode(),
+		executed.TakeStandardOutput(), executed.TakeStandardError() };
 }
 
 SystemGitWorktreeRetryJitterSource::SystemGitWorktreeRetryJitterSource() noexcept
@@ -231,11 +215,19 @@ std::chrono::milliseconds ComputeGitWorktreeRetryDelay(std::uint32_t failedAttem
 GitWorktreeDiscoverySource::GitWorktreeDiscoverySource(
 	std::shared_ptr<IGitWorktreeListRunner> runner,
 	std::shared_ptr<IGitWorktreeRetryJitterSource> jitter,
-	GitWorktreeDiscoveryLimits limits,
+	const GitWorktreeDiscoveryLimits& limits)
+	: GitWorktreeDiscoverySource(std::move(runner), std::move(jitter), limits, nullptr)
+{
+}
+
+GitWorktreeDiscoverySource::GitWorktreeDiscoverySource(
+	std::shared_ptr<IGitWorktreeListRunner> runner,
+	std::shared_ptr<IGitWorktreeRetryJitterSource> jitter,
+	const GitWorktreeDiscoveryLimits& limits,
 	std::shared_ptr<IGitWorktreeDiscoveryRuntime> runtime)
 	: m_runner(std::move(runner)), m_jitter(std::move(jitter)),
 	  m_runtime(runtime ? std::move(runtime) : std::make_shared<SystemGitWorktreeDiscoveryRuntime>()),
-	  m_limits(std::move(limits)),
+	  m_limits(limits),
 	  m_internalFailureCompletion(Ready(Terminal(
 		EGitWorktreeDiscoveryOutcome::InternalFailure, 0,
 		"failed to stage discovery request state")))
@@ -245,6 +237,31 @@ GitWorktreeDiscoverySource::GitWorktreeDiscoverySource(
 GitWorktreeDiscoverySource::~GitWorktreeDiscoverySource()
 {
 	(void)Stop();
+}
+
+void GitWorktreeDiscoveryResult::Cancel(bool stopped) noexcept
+{
+	m_outcome = stopped ? EGitWorktreeDiscoveryOutcome::Stopped : EGitWorktreeDiscoveryOutcome::Cancelled;
+	m_records.clear();
+	m_parseStatus.reset();
+	m_exitCode = -1;
+	m_diagnostic.clear();
+}
+
+GitWorktreeDiscoveryResult GitWorktreeDiscoverySource::Terminal(EGitWorktreeDiscoveryOutcome outcome,
+	std::uint64_t operationId, std::string diagnostic)
+{
+	GitWorktreeDiscoveryResult result(outcome, operationId, 0, {});
+	result.m_diagnostic = std::move(diagnostic);
+	return result;
+}
+
+//! This path can be handling std::bad_alloc. Preserve all completed retry
+//! delays by moving them, without constructing a diagnostic or new payload.
+GitWorktreeDiscoveryResult GitWorktreeDiscoverySource::InternalFailureNoAlloc(std::uint64_t operationId,
+	std::uint32_t attempts, std::vector<std::chrono::milliseconds> retryDelays) noexcept
+{
+	return { EGitWorktreeDiscoveryOutcome::InternalFailure, operationId, attempts, std::move(retryDelays) };
 }
 
 std::shared_future<GitWorktreeDiscoveryResult> GitWorktreeDiscoverySource::Ready(
@@ -287,12 +304,14 @@ GitWorktreeRefresh GitWorktreeDiscoverySource::Refresh(std::wstring_view reposit
 	std::wstring stagedIdentity;
 	std::shared_ptr<std::promise<GitWorktreeDiscoveryResult>> stagedPromise;
 	std::shared_future<GitWorktreeDiscoveryResult> stagedCompletion;
-	try {
+	// No operation is visible before all staging, including the future, has
+	// succeeded. Rejection uses the prebuilt completion even on allocation failure.
+	const auto rejection = platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<GitWorktreeRefresh> {
 		auto normalizedRepository = NormalizeWindowsWorktreePath(repositoryPath);
 		if (!normalizedRepository) {
 			auto result = Terminal(EGitWorktreeDiscoveryOutcome::InvalidRequest, 0,
 				"repository path is not an unambiguous absolute Windows path");
-			return { EGitWorktreeRefreshAdmission::RejectedInvalidRequest, 0, Ready(std::move(result)) };
+			return GitWorktreeRefresh{ EGitWorktreeRefreshAdmission::RejectedInvalidRequest, 0, Ready(std::move(result)) };
 		}
 		if (m_runtime->FailStagingAt(EGitWorktreeDiscoveryStagingPoint::RepositoryState)) {
 			throw std::bad_alloc();
@@ -307,10 +326,12 @@ GitWorktreeRefresh GitWorktreeDiscoverySource::Refresh(std::wstring_view reposit
 			throw std::bad_alloc();
 		}
 		stagedCompletion = stagedPromise->get_future().share();
-	} catch (...) {
-		return { EGitWorktreeRefreshAdmission::RejectedInternalFailure, 0,
+		return std::nullopt;
+	}, [this]() noexcept -> std::optional<GitWorktreeRefresh> {
+		return GitWorktreeRefresh{ EGitWorktreeRefreshAdmission::RejectedInternalFailure, 0,
 			m_internalFailureCompletion };
-	}
+	});
+	if (rejection) return *rejection;
 
 	auto completeStaged = [&](EGitWorktreeRefreshAdmission admission,
 		EGitWorktreeDiscoveryOutcome outcome, std::string diagnostic) -> GitWorktreeRefresh {
@@ -338,12 +359,12 @@ GitWorktreeRefresh GitWorktreeDiscoverySource::Refresh(std::wstring_view reposit
 				EGitWorktreeDiscoveryOutcome::BusyDifferentRequest,
 				"another repository discovery is already in flight");
 		}
-		if (m_worker.joinable() || m_cancellation != nullptr) {
+		if (m_worker || m_cancellation != nullptr) {
 			m_reapInProgress = true;
-			std::thread completedWorker = std::move(m_worker);
+			auto completedWorker = std::move(m_worker);
 			HANDLE completedCancellation = std::exchange(m_cancellation, nullptr);
 			lock.unlock();
-			m_runtime->JoinWorker(completedWorker);
+			if (completedWorker) m_runtime->JoinWorker(*completedWorker);
 			if (completedCancellation != nullptr) ::CloseHandle(completedCancellation);
 			lock.lock();
 			m_reapInProgress = false;
@@ -368,10 +389,10 @@ GitWorktreeRefresh GitWorktreeDiscoverySource::Refresh(std::wstring_view reposit
 			m_internalFailureCompletion };
 	}
 	const std::uint64_t operationId = m_nextOperationId;
-	std::thread stagedWorker;
-	try {
+	std::unique_ptr<IGitWorktreeDiscoveryRuntime::Worker> stagedWorker;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		std::function<void()> worker = [this, promise = stagedPromise, operationId,
-			repository = std::move(stagedRepositoryPath), cancellation = stagedCancellation]() mutable {
+			repository = std::move(stagedRepositoryPath), cancellation = stagedCancellation]() {
 			// Refresh holds m_mutex across worker construction and publication.
 			// Taking this first lock is the non-fallible publication barrier: the
 			// worker cannot observe a partially published operation and no startup
@@ -383,14 +404,7 @@ GitWorktreeRefresh GitWorktreeDiscoverySource::Refresh(std::wstring_view reposit
 			auto result = Execute(operationId, repository, cancellation);
 			{
 				std::lock_guard finishLock(m_mutex);
-				if (m_stopRequested || m_cancelRequested) {
-					result.outcome = m_stopRequested ? EGitWorktreeDiscoveryOutcome::Stopped
-						: EGitWorktreeDiscoveryOutcome::Cancelled;
-					result.records.clear();
-					result.parseStatus.reset();
-					result.exitCode = -1;
-					result.diagnostic.clear();
-				}
+				if (m_stopRequested || m_cancelRequested) result.Cancel(m_stopRequested);
 				// Promise/future state was staged before publication and this worker
 				// is its sole completion owner. GitWorktreeDiscoveryResult has a
 				// statically verified no-throw move, so terminal publication performs
@@ -404,11 +418,7 @@ GitWorktreeRefresh GitWorktreeDiscoverySource::Refresh(std::wstring_view reposit
 			m_stateCondition.notify_all();
 		};
 		stagedWorker = m_runtime->StartWorker(std::move(worker));
-	} catch (const std::bad_alloc&) {
-		::CloseHandle(stagedCancellation);
-		return { EGitWorktreeRefreshAdmission::RejectedInternalFailure, 0,
-			m_internalFailureCompletion };
-	} catch (...) {
+	}) || !stagedWorker) {
 		::CloseHandle(stagedCancellation);
 		// Thread startup exceptions are handled through the same prebuilt result
 		// as allocation failures.  Constructing a diagnostic here would make the
@@ -444,7 +454,7 @@ EGitWorktreeCancelStatus GitWorktreeDiscoverySource::CancelCurrent() noexcept
 
 EGitWorktreeStopStatus GitWorktreeDiscoverySource::Stop() noexcept
 {
-	std::thread worker;
+	std::unique_ptr<IGitWorktreeDiscoveryRuntime::Worker> worker;
 	HANDLE cancellation = nullptr;
 	bool ownsExternalCleanup = false;
 	{
@@ -474,10 +484,10 @@ EGitWorktreeStopStatus GitWorktreeDiscoverySource::Stop() noexcept
 			});
 			if (m_stopCompleted) return EGitWorktreeStopStatus::AlreadyStopped;
 		}
-		if (m_worker.joinable()) worker = std::move(m_worker);
+		worker = std::move(m_worker);
 		cancellation = std::exchange(m_cancellation, nullptr);
 	}
-	m_runtime->JoinWorker(worker);
+	if (worker) m_runtime->JoinWorker(*worker);
 	if (cancellation != nullptr) ::CloseHandle(cancellation);
 	{
 		std::lock_guard lock(m_mutex);
@@ -491,30 +501,21 @@ EGitWorktreeStopStatus GitWorktreeDiscoverySource::Stop() noexcept
 
 bool GitWorktreeDiscoverySource::IsStopped() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_stopRequested;
+	return m_stopRequested.load(std::memory_order_acquire);
 }
 
-bool GitWorktreeDiscoverySource::IsStopRequested() const noexcept
+bool GitWorktreeDiscoverySource::IsCancellationPending() noexcept
 {
 	std::lock_guard lock(m_mutex);
-	return m_stopRequested;
-}
-
-bool GitWorktreeDiscoverySource::IsCancelRequested() const noexcept
-{
-	std::lock_guard lock(m_mutex);
-	return m_cancelRequested;
+	return m_stopRequested || m_cancelRequested;
 }
 
 GitWorktreeDiscoveryResult GitWorktreeDiscoverySource::CancellationResultNoAlloc(
 	std::uint64_t operationId, std::uint32_t attempts,
 	std::vector<std::chrono::milliseconds> retryDelays) const noexcept
 {
-	auto result = InternalFailureNoAlloc(operationId, attempts, std::move(retryDelays));
-	result.outcome = IsStopRequested() ? EGitWorktreeDiscoveryOutcome::Stopped
-		: EGitWorktreeDiscoveryOutcome::Cancelled;
-	return result;
+	return { IsStopped() ? EGitWorktreeDiscoveryOutcome::Stopped : EGitWorktreeDiscoveryOutcome::Cancelled,
+		operationId, attempts, std::move(retryDelays) };
 }
 
 GitWorktreeDiscoveryResult GitWorktreeDiscoverySource::Execute(std::uint64_t operationId,
@@ -522,51 +523,50 @@ GitWorktreeDiscoveryResult GitWorktreeDiscoverySource::Execute(std::uint64_t ope
 {
 	std::vector<std::chrono::milliseconds> retryDelays;
 	std::uint32_t currentAttempt = 0;
-	try {
-		// reserve is fallible even though Execute is noexcept.  Keep it inside
-		// the typed catch so an injected or real allocation failure returns a
-		// terminal result instead of terminating the worker process.
+	// Preserve retry progress for the operation's one completion. Neither an
+	// exhausted loop nor a throwing runner may allocate its failure result.
+	const auto failed = [&]() noexcept {
+		return InternalFailureNoAlloc(operationId, currentAttempt, std::move(retryDelays));
+	};
+	return platform::foundation::CallbackBoundary::Invoke([&] {
 		retryDelays.reserve(m_limits.retry.maximumAttempts - 1);
+		std::optional<GitWorktreeListRequest> request;
 		for (std::uint32_t attempt = 1; attempt <= m_limits.retry.maximumAttempts; ++attempt) {
 			currentAttempt = attempt;
-			if (IsStopRequested() || IsCancelRequested()) {
+			if (IsCancellationPending()) {
 				return CancellationResultNoAlloc(operationId, attempt - 1, std::move(retryDelays));
 			}
-			GitWorktreeListRequest request;
-			request.repositoryPath = repositoryPath;
-			request.timeoutMilliseconds = m_limits.commandTimeoutMilliseconds;
-			request.maximumOutputBytes = m_limits.maximumOutputBytes;
-			auto command = m_runner->RunListPorcelainZ(request, cancellation);
-			if (IsStopRequested() || IsCancelRequested()
-				|| command.status == EGitWorktreeCommandStatus::Cancelled) {
+			// Build the request once, after cancellation has been checked. Every
+			// retry is bound to the same path, timeout and stdout budget.
+			if (!request) request.emplace(repositoryPath, m_limits.commandTimeoutMilliseconds, m_limits.maximumOutputBytes);
+			auto command = m_runner->RunListPorcelainZ(*request, cancellation);
+			if (IsCancellationPending()
+				|| command.Status() == EGitWorktreeCommandStatus::Cancelled) {
 				return CancellationResultNoAlloc(operationId, attempt, std::move(retryDelays));
 			}
-			if (command.standardOutput.size() > m_limits.maximumOutputBytes) {
+			if (command.Output().size() > m_limits.maximumOutputBytes) {
 				auto result = Terminal(EGitWorktreeDiscoveryOutcome::OutputLimitExceeded,
 					operationId, "command returned stdout beyond the discovery budget");
-				result.attempts = attempt;
-				result.retryDelays = std::move(retryDelays);
+				result.m_attempts = attempt;
+				result.m_retryDelays = std::move(retryDelays);
 				return result;
 			}
-			if (command.status == EGitWorktreeCommandStatus::Succeeded) {
+			if (command.Status() == EGitWorktreeCommandStatus::Succeeded) {
 				auto parsed = ParseGitWorktreePorcelainZ(
-					std::span<const std::uint8_t>(command.standardOutput), m_limits.parser);
-				GitWorktreeDiscoveryResult result;
-				result.operationId = operationId;
-				result.attempts = attempt;
-				result.retryDelays = std::move(retryDelays);
+					command.Output(), m_limits.parser);
+				const auto outcome = parsed.Succeeded() ? EGitWorktreeDiscoveryOutcome::Succeeded
+					: EGitWorktreeDiscoveryOutcome::ParseFailed;
+				GitWorktreeDiscoveryResult result(outcome, operationId, attempt, std::move(retryDelays));
 				if (parsed.Succeeded()) {
-					result.outcome = EGitWorktreeDiscoveryOutcome::Succeeded;
-					result.records = std::move(parsed.records);
+					result.m_records = std::move(parsed).TakeRecords();
 				} else {
-					result.outcome = EGitWorktreeDiscoveryOutcome::ParseFailed;
-					result.parseStatus = parsed.status;
-					result.diagnostic = BoundedDiagnostic(std::move(parsed.diagnostic),
+					result.m_parseStatus = parsed.Status();
+					result.m_diagnostic = BoundedDiagnostic(std::move(parsed).TakeDiagnostic(),
 						m_limits.maximumDiagnosticBytes);
 				}
 				return result;
 			}
-			if (IsRetryable(command.status) && attempt < m_limits.retry.maximumAttempts) {
+			if (IsRetryable(command.Status()) && attempt < m_limits.retry.maximumAttempts) {
 				const auto delay = ComputeGitWorktreeRetryDelay(attempt, m_limits.retry, *m_jitter);
 				retryDelays.push_back(delay);
 				if (delay > std::chrono::milliseconds::zero()
@@ -576,22 +576,13 @@ GitWorktreeDiscoveryResult GitWorktreeDiscoverySource::Execute(std::uint64_t ope
 				continue;
 			}
 
-			GitWorktreeDiscoveryResult result;
-			result.outcome = MapOutcome(command.status);
-			result.operationId = operationId;
-			result.attempts = attempt;
-			result.exitCode = command.exitCode;
-			result.diagnostic = BoundedDiagnostic(std::move(command.standardError),
-				m_limits.maximumDiagnosticBytes);
-			result.retryDelays = std::move(retryDelays);
+			GitWorktreeDiscoveryResult result(MapOutcome(command.Status()), operationId, attempt, std::move(retryDelays));
+			result.m_exitCode = command.ExitCode();
+			result.m_diagnostic = BoundedDiagnostic(std::move(command).TakeError(), m_limits.maximumDiagnosticBytes);
 			return result;
 		}
-	} catch (const std::bad_alloc&) {
-		return InternalFailureNoAlloc(operationId, currentAttempt, std::move(retryDelays));
-	} catch (...) {
-		return InternalFailureNoAlloc(operationId, currentAttempt, std::move(retryDelays));
-	}
-	return InternalFailureNoAlloc(operationId, currentAttempt, std::move(retryDelays));
+		return failed();
+	}, failed);
 }
 
 } // namespace workbench::worktree

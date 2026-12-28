@@ -25,8 +25,7 @@ TEST(MarkdownPreviewLayout, HiddenPreviewLeavesTheWholeCentralRegionToTheEditor)
 
 TEST(MarkdownPreviewScrollMap, PreservesWrappedRowAndPixelOffsetAcrossReflow)
 {
-	struct Line { std::size_t sourceLine; int top; };
-	const std::vector<Line> before{
+	const std::vector<PreviewScrollRow> before{
 		{ 4, 10 }, { 4, 30 }, { 4, 50 }, { 8, 70 },
 	};
 	const auto anchor = CapturePreviewScrollAnchor(before, 37);
@@ -35,7 +34,7 @@ TEST(MarkdownPreviewScrollMap, PreservesWrappedRowAndPixelOffsetAcrossReflow)
 	EXPECT_EQ(1u, anchor->sourceLineOrdinal);
 	EXPECT_EQ(7, anchor->intraLineOffset);
 
-	const std::vector<Line> after{
+	const std::vector<PreviewScrollRow> after{
 		{ 4, 12 }, { 4, 36 }, { 4, 60 }, { 4, 84 }, { 8, 108 },
 	};
 	EXPECT_EQ(43, RestorePreviewScrollAnchor(after, *anchor));
@@ -43,14 +42,13 @@ TEST(MarkdownPreviewScrollMap, PreservesWrappedRowAndPixelOffsetAcrossReflow)
 
 TEST(MarkdownPreviewScrollMap, ClampsMissingWrappedRowsAndFallsForward)
 {
-	struct Line { std::size_t sourceLine; int top; };
-	const std::vector<Line> lines{
+	const std::vector<PreviewScrollRow> lines{
 		{ 2, 10 }, { 2, 30 }, { 9, 50 },
 	};
 	EXPECT_EQ(35, RestorePreviewScrollAnchor(lines, { 2, 7, 5 }));
 	EXPECT_EQ(55, RestorePreviewScrollAnchor(lines, { 7, 0, 5 }));
 	EXPECT_EQ(55, RestorePreviewScrollAnchor(lines, { 20, 0, 5 }));
-	EXPECT_FALSE(RestorePreviewScrollAnchor(std::vector<Line>{}, { 0, 0, 0 }).has_value());
+	EXPECT_FALSE(RestorePreviewScrollAnchor(std::vector<PreviewScrollRow>{}, { 0, 0, 0 }).has_value());
 }
 
 TEST(MarkdownPreviewLayout, VisiblePreviewIsAnEditorSiblingBeforeTheRightBoundary)
@@ -105,19 +103,19 @@ TEST(MarkdownInlineStyleRuns, NormalizesUnsortedOverlappingAndDuplicateSpansOnce
 		{ InlineKind::Image, std::numeric_limits<std::size_t>::max() - 2, 10, std::nullopt },
 	};
 	const auto result = BuildInlineStyleRuns(12, spans);
-	ASSERT_FALSE(result.runs.empty());
+	ASSERT_FALSE(result.Runs().empty());
 	EXPECT_EQ(10u, result.statistics.boundaryEventCount);
-	EXPECT_EQ(result.runs.size(), result.statistics.outputRunCount);
-	EXPECT_EQ(0u, result.runs.front().start);
-	EXPECT_EQ(12u, result.runs.back().End());
-	for (std::size_t index = 1; index < result.runs.size(); ++index) {
-		EXPECT_EQ(result.runs[index - 1].End(), result.runs[index].start);
-		EXPECT_GT(result.runs[index].length, 0u);
+	EXPECT_EQ(result.Runs().size(), result.statistics.outputRunCount);
+	EXPECT_EQ(0u, result.Runs().front().start);
+	EXPECT_EQ(12u, result.Runs().back().End());
+	for (std::size_t index = 1; index < result.Runs().size(); ++index) {
+		EXPECT_EQ(result.Runs()[index - 1].End(), result.Runs()[index].start);
+		EXPECT_GT(result.Runs()[index].length, 0u);
 	}
 	const auto at = [&](std::size_t offset) -> const InlineStyleRun& {
-		const auto found = std::find_if(result.runs.begin(), result.runs.end(),
+		const auto found = std::find_if(result.Runs().begin(), result.Runs().end(),
 			[offset](const InlineStyleRun& run) { return run.start <= offset && offset < run.End(); });
-		EXPECT_NE(result.runs.end(), found);
+		EXPECT_NE(result.Runs().end(), found);
 		return *found;
 	};
 	EXPECT_TRUE(at(1).Has(InlineStyleFlag::Strong));
@@ -141,11 +139,26 @@ TEST(MarkdownInlineStyleRuns, LongLineWithManyDuplicateSpansKeepsDrawBatchCountB
 	const auto result = BuildInlineStyleRuns(textLength, spans);
 	EXPECT_EQ(spanCount * 2, result.statistics.boundaryEventCount);
 	EXPECT_EQ(2u, result.statistics.boundaryGroupCount);
-	ASSERT_EQ(3u, result.runs.size());
+	ASSERT_EQ(3u, result.Runs().size());
 	EXPECT_EQ(3u, result.statistics.outputRunCount);
-	EXPECT_EQ(textLength, result.runs.back().End());
-	EXPECT_TRUE(result.runs[1].Has(InlineStyleFlag::Strong));
-	EXPECT_TRUE(result.runs[1].Has(InlineStyleFlag::Emphasis));
+	EXPECT_EQ(textLength, result.Runs().back().End());
+	EXPECT_TRUE(result.Runs()[1].Has(InlineStyleFlag::Strong));
+	EXPECT_TRUE(result.Runs()[1].Has(InlineStyleFlag::Emphasis));
+}
+
+TEST(MarkdownInlineStyleRuns, MarkerProjectionDoesNotMutateInlineRangesOrWrapAnInvalidOffset)
+{
+	const std::vector<InlineSpan> spans{
+		{ InlineKind::Strong, 0, 2 },
+		{ InlineKind::Emphasis, std::numeric_limits<std::size_t>::max(), 2 },
+	};
+	const auto result = BuildInlineStyleRuns(5, spans, 3);
+	ASSERT_EQ(2u, result.Runs().size());
+	EXPECT_FALSE(result.Runs()[0].Has(InlineStyleFlag::Strong));
+	EXPECT_EQ(3u, result.Runs()[1].start);
+	EXPECT_TRUE(result.Runs()[1].Has(InlineStyleFlag::Strong));
+	EXPECT_FALSE(result.Runs()[1].Has(InlineStyleFlag::Emphasis));
+	EXPECT_EQ(0u, spans[0].Start());
 }
 
 TEST(MarkdownInlineStyleRuns, WrappedLineClippingVisitsOnlyIntersectingNormalizedRuns)
@@ -155,7 +168,7 @@ TEST(MarkdownInlineStyleRuns, WrappedLineClippingVisitsOnlyIntersectingNormalize
 		{ InlineKind::Link, 8, 8, std::nullopt },
 	};
 	const auto normalized = BuildInlineStyleRuns(20, spans);
-	const auto clipped = ClipInlineStyleRuns(normalized.runs, 7, 6);
+	const auto clipped = ClipInlineStyleRuns(normalized.Runs(), 7, 6);
 	ASSERT_EQ(3u, clipped.size());
 	EXPECT_EQ(0u, clipped.front().start);
 	EXPECT_EQ(6u, clipped.back().End());
@@ -173,11 +186,11 @@ TEST(MarkdownInlineStyleRuns, ExtendedNativeInlineKindsHaveExplicitFallbackStyle
 		{ InlineKind::Math, 6, 3, std::nullopt },
 	};
 	const auto result = BuildInlineStyleRuns(9, spans);
-	ASSERT_EQ(3u, result.runs.size());
-	EXPECT_TRUE(result.runs[0].Has(InlineStyleFlag::Strikethrough));
-	EXPECT_TRUE(result.runs[1].Has(InlineStyleFlag::Link));
-	EXPECT_TRUE(result.runs[2].Has(InlineStyleFlag::Math));
-	EXPECT_FALSE(result.runs[2].Has(InlineStyleFlag::Code));
+	ASSERT_EQ(3u, result.Runs().size());
+	EXPECT_TRUE(result.Runs()[0].Has(InlineStyleFlag::Strikethrough));
+	EXPECT_TRUE(result.Runs()[1].Has(InlineStyleFlag::Link));
+	EXPECT_TRUE(result.Runs()[2].Has(InlineStyleFlag::Math));
+	EXPECT_FALSE(result.Runs()[2].Has(InlineStyleFlag::Code));
 }
 
 TEST(MarkdownPreviewCommandState, ExactToSideCommandsFailClosedWithoutASecondEditorGroup)
@@ -208,8 +221,7 @@ TEST(MarkdownPreviewCommandState, CurrentGroupAndLegacySiblingRemainDistinctPlac
 TEST(MarkdownPreviewCommandState, LockedPreviewKeepsIdentityAndDynamicPreviewFollowsIt)
 {
 	MarkdownPreviewCommandState state;
-	MarkdownPreviewHostCapabilities capabilities;
-	capabilities.sideEditorGroup = true;
+	const MarkdownPreviewHostCapabilities capabilities{ .sideEditorGroup = true };
 	const auto locked = state.Apply(MarkdownPreviewCommand::ShowLockedPreviewToSide,
 		L"C:\\one.md", true, capabilities);
 	EXPECT_EQ(MarkdownPreviewCommandOutcome::Applied, locked.outcome);
@@ -311,11 +323,10 @@ TEST(MarkdownPreviewAsyncState, CloseOwnsEveryPendingAndInFlightTerminal)
 
 TEST(MarkdownPreviewScrollMap, MapsBothDirectionsWithoutMovingAnEditorCaret)
 {
-	struct Line { std::size_t sourceLine; int top; };
-	const std::vector<Line> empty;
+	const std::vector<PreviewScrollRow> empty;
 	EXPECT_FALSE(PreviewTopForSourceLine(empty, 0).has_value());
 	EXPECT_FALSE(SourceLineForPreviewScroll(empty, 0).has_value());
-	const std::vector<Line> lines{
+	const std::vector<PreviewScrollRow> lines{
 		{ 0, 10 }, { 0, 30 }, { 4, 50 }, { 9, 70 },
 	};
 	EXPECT_EQ(10, PreviewTopForSourceLine(lines, 0));

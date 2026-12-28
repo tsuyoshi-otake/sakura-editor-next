@@ -21,9 +21,9 @@ inline constexpr std::size_t kRemoteFrameBytes = 1024U * 1024U; // Includes the 
 using RemoteDeadline = std::chrono::steady_clock::time_point;
 
 struct RemoteTransportResult {
-	std::wstring errorCode;
-	std::wstring message;
-	std::string frame;
+	std::wstring errorCode{};
+	std::wstring message{};
+	std::string frame{};
 };
 
 //! A fresh instance per epoch. Only the worker calls these methods. One

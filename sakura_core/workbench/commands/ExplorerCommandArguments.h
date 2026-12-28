@@ -40,9 +40,9 @@ inline constexpr std::size_t kMaximumExplorerCommandStringLength = 8192;
 //! silent approximation of a request this product cannot honor.
 //!
 struct ExplorerResourceArguments final {
-	std::wstring resourceUri;
+	const std::wstring resourceUri;
 
-	[[nodiscard]] bool operator==(const ExplorerResourceArguments&) const = default;
+	friend bool operator==(const ExplorerResourceArguments&, const ExplorerResourceArguments&) = default;
 };
 
 [[nodiscard]] std::string BuildExplorerResourceArguments(const ExplorerResourceArguments& arguments);

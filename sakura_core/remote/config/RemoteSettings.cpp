@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/config/RemoteSettings.h"
 
 #include "config/BuiltinConfigurationDescriptors.h"
@@ -53,8 +55,11 @@ bool Allowed(const std::string& key)
 
 std::vector<config::ConfigurationDescriptor> FolderDescriptors()
 {
-	auto descriptors = config::BuiltinConfigurationDescriptors();
-	std::erase_if(descriptors, [](const auto& descriptor) { return !Allowed(descriptor.key); });
+	std::vector<config::ConfigurationDescriptor> descriptors;
+	descriptors.reserve(FolderKeys().size());
+	const auto& builtins = config::BuiltinConfigurationDescriptors();
+	std::copy_if(builtins.begin(), builtins.end(), std::back_inserter(descriptors),
+		[](const auto& descriptor) { return Allowed(descriptor.key); });
 	return descriptors;
 }
 
@@ -83,15 +88,19 @@ struct RemoteSettings::Binding final : std::enable_shared_from_this<Binding> {
 	// One private service per epoch. Generic URI comparison can fold authority
 	// spelling, so even an empty remote layer must not enter the shared service.
 	config::CConfigurationService model{ FolderDescriptors() };
+private:
+	friend class RemoteSettings;
 	std::optional<std::uint64_t> inheritedRevision;
 	std::uint64_t profileRevision{};
 	std::uint64_t folderRevision{};
 	std::uint64_t sequence{};
 	std::wstring diagnostic;
 	RemoteFiles::Id operation{};
+	std::uint64_t submission{};
 	Phase phase{ Phase::Idle };
 	bool ready{};
 	bool queued{};
+public:
 
 	bool Current() const noexcept
 	{
@@ -108,8 +117,7 @@ struct RemoteSettings::Binding final : std::enable_shared_from_this<Binding> {
 		if (operation) {
 			// The weak callbacks are already fenced if a provider rejects
 			// cancellation, including an inline terminal notification.
-			try { (void)files.Cancel(std::exchange(operation, 0)); }
-			catch (...) {}
+			(void)platform::foundation::CallbackBoundary::Try([&] { (void)files.Cancel(std::exchange(operation, 0)); });
 		}
 	}
 
@@ -164,6 +172,37 @@ struct RemoteSettings::Binding final : std::enable_shared_from_this<Binding> {
 		Finish({}, applied.result.outcome == Outcome::Applied);
 	}
 
+	// A provider may reject inline. Its callback can start a successor in
+	// exactly the same phase, so the phase alone cannot identify the owner
+	// of a returned operation ID or of a submission / observer exception.
+	bool Owns(Phase step, std::uint64_t ticket) const noexcept
+	{
+		return phase == step && submission == ticket;
+	}
+
+	template<class Start>
+	void Submit(Phase step, Start start)
+	{
+		if (submission == (std::numeric_limits<std::uint64_t>::max)()) return Finish(kReadFailure);
+		const auto ticket = ++submission;
+		phase = step;
+		platform::foundation::CallbackBoundary::Invoke([&] {
+			const auto id = start(ticket);
+			if (Owns(step, ticket)) operation = id;
+		}, [this, step, ticket] {
+			if (Owns(step, ticket)) Finish(kReadFailure);
+		});
+	}
+
+	template<class ReceiveResult>
+	void Deliver(Phase step, std::uint64_t ticket, ReceiveResult receive)
+	{
+		if (!Owns(step, ticket)) return;
+		platform::foundation::CallbackBoundary::Invoke(receive, [this, step, ticket] {
+			if (Owns(step, ticket)) Finish(kReadFailure);
+		});
+	}
+
 	void OnRead(RemoteContent result, std::uint64_t expectedSize)
 	{
 		if (!Receive(Phase::Read)) return;
@@ -176,7 +215,7 @@ struct RemoteSettings::Binding final : std::enable_shared_from_this<Binding> {
 		const auto parsed = platform::serialization::CJsoncDocument::Parse(
 			std::string_view(reinterpret_cast<const char*>(result.bytes.data()), result.bytes.size()));
 		if (!parsed.Succeeded()) return Finish(kInvalidSettings);
-		const auto* object = std::get_if<Object>(&parsed.value->Value());
+		const auto* object = std::get_if<Object>(&parsed.Document()->Value());
 		if (!object) return Finish(kInvalidSettings);
 		Apply(*object);
 	}
@@ -192,15 +231,14 @@ struct RemoteSettings::Binding final : std::enable_shared_from_this<Binding> {
 		if (!result.Succeeded() || entry.type != L"file" || entry.links != 1 ||
 			!entry.version.Matches(session.Snapshot(), kSettingsPath)) return Finish(kReadFailure);
 		if (entry.size > kMaximumBytes) return Finish(L"Remote workspace settings exceed the size limit.");
-		phase = Phase::Read;
-		const auto id = files.Read(kSettingsPath, entry.version, kMaximumBytes,
-			[weak = weak_from_this(), size = entry.size](RemoteContent content) {
-				if (auto self = weak.lock()) {
-					try { self->OnRead(std::move(content), size); }
-					catch (...) { if (self->phase == Phase::Read) self->Finish(kReadFailure); }
-				}
-			});
-		if (phase == Phase::Read) operation = id;
+		Submit(Phase::Read, [&](std::uint64_t ticket) {
+			return files.Read(kSettingsPath, entry.version, kMaximumBytes,
+				[weak = weak_from_this(), size = entry.size, ticket](RemoteContent content) {
+					if (auto self = weak.lock()) {
+						self->Deliver(Phase::Read, ticket, [&] { self->OnRead(std::move(content), size); });
+					}
+				});
+		});
 	}
 
 	void Reload()
@@ -210,39 +248,32 @@ struct RemoteSettings::Binding final : std::enable_shared_from_this<Binding> {
 			queued = true;
 			return;
 		}
-		phase = Phase::Stat;
-		try {
-			const auto id = files.Stat(kSettingsPath, [weak = weak_from_this()](RemoteMetadata result) {
+		Submit(Phase::Stat, [&](std::uint64_t ticket) {
+			return files.Stat(kSettingsPath, [weak = weak_from_this(), ticket](RemoteMetadata result) {
 				if (auto self = weak.lock()) {
-					try { self->OnStat(std::move(result)); }
-					catch (...) { if (self->Current() && self->phase != Phase::Idle) self->Finish(kReadFailure); }
+					self->Deliver(Phase::Stat, ticket, [&] { self->OnStat(std::move(result)); });
 				}
 			});
-			if (phase == Phase::Stat) operation = id;
-		}
-		catch (...) {
-			if (phase == Phase::Stat) Finish(kReadFailure);
-		}
+		});
 	}
 
 	bool Inherit(const config::IConfigurationService& profiles)
 	{
 		// Resolve the application/profile base coherently. Do not copy the
 		// local workspace, language overrides or unreviewed profile keys.
-		config::ConfigurationTarget profile;
-		profile.profileId = target.profileId;
+		const config::ConfigurationTarget profile{ target.profileId };
 		const auto& keys = FolderKeys();
 		auto read = profiles.ReadSnapshot(keys, profile);
 		if (!read.snapshot || read.snapshot->values.size() != keys.size()) return false;
 		if (inheritedRevision == read.snapshot->revision) return true;
-		config::ConfigurationReplaceSource replacement;
-		replacement.source = { Scope::Profile, std::move(profile), "remote.profile.base" };
-		replacement.expectedRevision = profileRevision;
-		replacement.operationId = "remote.profile." + std::to_string(read.snapshot->revision);
+		std::vector<config::ConfigurationEntry> entries;
+		entries.reserve(keys.size());
 		for (std::size_t i = 0; i < keys.size(); ++i) {
-			replacement.entries.push_back({ keys[i], std::move(read.snapshot->values[i]) });
+			entries.emplace_back(keys[i], read.snapshot->values[i]);
 		}
-		const auto result = model.ReplaceSource(replacement);
+		const auto result = model.ReplaceSource({
+			{ Scope::Profile, profile, "remote.profile.base" }, std::move(entries),
+			"remote.profile." + std::to_string(read.snapshot->revision), profileRevision });
 		if (!Accepted(result.outcome)) return false;
 		profileRevision = result.revision;
 		inheritedRevision = read.snapshot->revision;
@@ -323,8 +354,7 @@ config::ConfigurationReadSnapshotResult RemoteSettings::ReadSnapshot(const std::
 		}
 		return current->model.ReadSnapshot(keys, current->target);
 	}
-	config::ConfigurationTarget profile;
-	profile.profileId = m_profileId;
+	const config::ConfigurationTarget profile{ m_profileId };
 	return m_profiles.ReadSnapshot(keys, profile);
 }
 

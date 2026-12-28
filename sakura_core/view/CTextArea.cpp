@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "CTextArea.h"
 #include "LineNumberLayout.h"
 #include "CViewFont.h"
@@ -24,36 +25,20 @@
 #include <math.h>
 #endif
 
-//! テンプレートでべき乗を計算(!=0)
-template <int N, int M>
-struct power{
-    static const int value = N * power<N, M - 1>::value;
-};
-
-//! テンプレートでべき乗を計算(==0)
-template<int N>
-struct power<N, 0>{
-    static const int value = 1;
-};
-
 CTextArea::CTextArea(CEditView* pEditView)
 : m_pEditView(pEditView)
 {
-	DLLSHAREDATA* pShareData = &GetDllShareData();
+	const auto settings = legacy::shareddata::RequireSharedDataCapabilities().Settings();
 
 	m_nViewAlignLeft = 0;		/* 表示域の左端座標 */
-	m_nViewAlignLeftCols = 0;	/* 行番号域の桁数 */
-	m_nLineNumberWidth = 0;
-	m_nLineNumberDigitWidth = 1;
-	m_nLineNumberDecorationsWidth = 0;
 	m_nViewCx = 0;				/* 表示域の幅 */
 	m_nViewCy = 0;				/* 表示域の高さ */
 	m_nViewColNum = CLayoutInt(0);			/* 表示域の桁数 */
 	m_nViewRowNum = CLayoutInt(0);			/* 表示域の行数 */
 	m_nViewTopLine = CLayoutInt(0);			/* 表示域の一番上の行 */
 	m_nViewLeftCol = CLayoutInt(0);			/* 表示域の一番左の桁 */
-	SetTopYohaku(DpiScaleY(pShareData->m_Common.m_sWindow.m_nRulerBottomSpace)); 	/* ルーラーとテキストの隙間 */
-	SetLeftYohaku(DpiScaleX(pShareData->m_Common.m_sWindow.m_nLineNumRightSpace));
+	SetTopYohaku(DpiScaleY(settings.RulerBottomSpace())); 	/* ルーラーとテキストの隙間 */
+	SetLeftYohaku(DpiScaleX(settings.LineNumberRightSpace()));
 	m_nViewAlignTop = GetTopYohaku();		/* 表示域の上端座標 */
 }
 
@@ -64,10 +49,7 @@ CTextArea::~CTextArea()
 void CTextArea::CopyTextAreaStatus(CTextArea* pDst) const
 {
 	pDst->SetAreaLeft				( this->GetAreaLeft() );		// 表示域の左端座標
-	pDst->m_nViewAlignLeftCols		= this->m_nViewAlignLeftCols;	// 行番号域の桁数
-	pDst->m_nLineNumberWidth		= this->m_nLineNumberWidth;
-	pDst->m_nLineNumberDigitWidth	= this->m_nLineNumberDigitWidth;
-	pDst->m_nLineNumberDecorationsWidth = this->m_nLineNumberDecorationsWidth;
+	pDst->m_lineNumbers = m_lineNumbers;
 	pDst->SetAreaTop				(this->GetAreaTop());			// 表示域の上端座標
 //	pDst->m_nViewCx					= m_nViewCx;					// 表示域の幅
 //	pDst->m_nViewCy					= m_nViewCy;					// 表示域の高さ
@@ -151,14 +133,6 @@ bool CTextArea::GenerateClipRectRight(RECT* rc,const DispPos& sPos) const
 	return true;
 }
 
-bool CTextArea::GenerateClipRectLine(RECT* rc,const DispPos& sPos) const
-{
-	rc->left   = 0;
-	rc->right  = GetAreaRight();
-	rc->top    = sPos.GetDrawPos().y;
-	rc->bottom = sPos.GetDrawPos().y + m_pEditView->GetTextMetrics().GetHankakuDy();
-	return true;
-}
 
 /*
 行番号表示に必要な幅を設定。幅が変更された場合はTRUEを返す
@@ -168,8 +142,8 @@ bool CTextArea::DetectWidthOfLineNumberArea( bool bRedraw )
 	const CEditView* pView=m_pEditView;
 	CEditView* pView2=m_pEditView;
 
-	int				nViewAlignLeftNew;
-	const bool workbenchLineNumbers = !pView->m_bMiniMap && GetEditWnd().IsWorkbenchRuntimeBacked();
+	using view::line_number::LineNumberLayout;
+	const bool workbenchLineNumbers = !pView->m_bMiniMap && pView->Frame().IsWorkbenchRuntimeBacked();
 	const auto windowDpi = pView->GetHwnd() == nullptr ? view::line_number::kDefaultDpi
 		: ::GetDpiForWindow(pView->GetHwnd());
 
@@ -182,43 +156,26 @@ bool CTextArea::DetectWidthOfLineNumberArea( bool bRedraw )
 		}
 	}
 
-	if( pView->m_pTypeData->m_ColorInfoArr[COLORIDX_GYOU].m_bDisp && !pView->m_bMiniMap ){
+	if( pView->m_pTypeData->Syntax().Colors()[COLORIDX_GYOU].Visible() && !pView->m_bMiniMap ){
 		if (workbenchLineNumbers) {
 			// VS Code numbers model lines. Wrapped continuation rows never acquire
 			// independent numbers in the Workbench composition.
 			const int lineCount = pView->m_pcEditDoc->m_cDocLineMgr.GetLineCount();
-			const auto layout = view::line_number::CalculateWorkbenchLineNumberLayout(
-				lineCount, maxDigitWidth, windowDpi);
-			m_nViewAlignLeftCols = layout.digitCount;
-			m_nLineNumberWidth = layout.lineNumbersWidth;
-			m_nLineNumberDigitWidth = layout.maxDigitWidth;
-			m_nLineNumberDecorationsWidth = layout.decorationsWidth;
-			nViewAlignLeftNew = layout.totalWidth;
+			m_lineNumbers = view::line_number::CalculateWorkbenchLineNumberLayout(lineCount, maxDigitWidth, windowDpi);
 		} else {
-			/* 行番号表示に必要な桁数を計算 */
-			int i = DetectWidthOfLineNumberArea_calculate(&pView->m_pcEditDoc->m_cLayoutMgr);
-			m_nLineNumberDigitWidth = pView->GetTextMetrics().GetHankakuDx();
-			m_nLineNumberWidth = m_nLineNumberDigitWidth * (i + 1);
-			m_nLineNumberDecorationsWidth = GetLeftYohaku();
-			nViewAlignLeftNew = m_nLineNumberWidth;	/* 表示域の左端座標 */
-			m_nViewAlignLeftCols = i + 1;
-			nViewAlignLeftNew += m_nLineNumberDecorationsWidth;
+			// The legacy renderer also reserves one column for a separator.
+			const int digits = DetectWidthOfLineNumberArea_calculate(&pView->m_pcEditDoc->m_cLayoutMgr);
+			m_lineNumbers = LineNumberLayout::Numbered(digits + 1,
+				pView->GetTextMetrics().GetHankakuDx(), GetLeftYohaku());
 		}
-	}else if( pView->m_bMiniMap ){
-		m_nLineNumberWidth = 4;
-		m_nLineNumberDigitWidth = pView->GetTextMetrics().GetHankakuDx();
-		m_nLineNumberDecorationsWidth = GetLeftYohaku();
-		nViewAlignLeftNew = m_nLineNumberWidth + m_nLineNumberDecorationsWidth;
-		m_nViewAlignLeftCols = 0;
-	}else{
-		m_nLineNumberWidth = workbenchLineNumbers ? 0 : 8;
-		m_nLineNumberDigitWidth = workbenchLineNumbers ? maxDigitWidth : pView->GetTextMetrics().GetHankakuDx();
-		m_nLineNumberDecorationsWidth = workbenchLineNumbers
-			? view::line_number::ScaleDip(view::line_number::kDecorationWidthDip, windowDpi)
-			: GetLeftYohaku();
-		nViewAlignLeftNew = m_nLineNumberWidth + m_nLineNumberDecorationsWidth;
-		m_nViewAlignLeftCols = 0;
+	} else if (workbenchLineNumbers) {
+		m_lineNumbers = LineNumberLayout::Unnumbered(0, maxDigitWidth,
+			view::line_number::ScaleDip(view::line_number::kDecorationWidthDip, windowDpi));
+	} else {
+		m_lineNumbers = LineNumberLayout::Unnumbered(pView->m_bMiniMap ? 4 : 8,
+			pView->GetTextMetrics().GetHankakuDx(), GetLeftYohaku());
 	}
+	const int nViewAlignLeftNew = m_lineNumbers.TotalWidth();
 	if( nViewAlignLeftNew != GetAreaLeft() ){
 		CMyRect			rc;
 		SetAreaLeft(nViewAlignLeftNew);
@@ -232,25 +189,13 @@ bool CTextArea::DetectWidthOfLineNumberArea( bool bRedraw )
 
 		if( bRedraw && pView2->GetDrawSwitch() ){
 			/* 再描画 */
-			pView2->GetCaret().m_cUnderLine.Lock();
-			// From Here 2007.09.09 Moca 互換BMPによる画面バッファ
-			pView2->Call_OnPaint(PAINT_LINENUMBER | PAINT_RULER | PAINT_BODY, false); /* メモリＤＣを使用してちらつきのない再描画 */
-			// To Here 2007.09.09 Moca
-			pView2->GetCaret().m_cUnderLine.UnLock();
+			{
+				const auto pause = pView2->GetCaret().PauseHighlights();
+				// From Here 2007.09.09 Moca 互換BMPによる画面バッファ
+				pView2->Call_OnPaint(PAINT_LINENUMBER | PAINT_RULER | PAINT_BODY, false); /* メモリＤＣを使用してちらつきのない再描画 */
+				// To Here 2007.09.09 Moca
+			}
 			pView2->GetCaret().ShowEditCaret();
-			/*
-			PAINTSTRUCT		ps;
-			HDC hdc = ::GetDC( pView->m_hWnd );
-			ps.rcPaint.left   = 0;
-			ps.rcPaint.right  = GetAreaRight();
-			ps.rcPaint.top    = 0;
-			ps.rcPaint.bottom = GetAreaBottom();
-			pView2->GetCaret().m_cUnderLine.Lock();
-			pView2->OnPaint( hdc, &ps, TRUE );	
-			GetCaret().m_cUnderLine.UnLock();
-			pView2->GetCaret().ShowEditCaret();
-			::ReleaseDC( m_hWnd, hdc );
-			*/
 		}
 		pView2->GetRuler().SetRedrawFlag();
 		return true;
@@ -274,7 +219,7 @@ int CTextArea::DetectWidthOfLineNumberArea_calculate(const CLayoutMgr* pLayoutMg
 	int nAllLines; //$$ 単位混在
 
 	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-	if( pView->m_pTypeData->m_bLineNumIsCRLF && !bLayout){
+	if( pView->m_pTypeData->Layout().UsesLogicalLineNumbers() && !bLayout){
 		nAllLines = pView->m_pcEditDoc->m_cDocLineMgr.GetLineCount();
 	}
 	else{
@@ -282,38 +227,27 @@ int CTextArea::DetectWidthOfLineNumberArea_calculate(const CLayoutMgr* pLayoutMg
 	}
 	
 	if( 0 < nAllLines ){
-		int nWork;
-		int i;
-
 		// 行番号の桁数を決める 2014.07.26 katze
 		/* m_nLineNumWidthは純粋に数字の桁数を示し、先頭の空白を含まない（仕様変更） 2014.08.02 katze */
 #ifdef USE_LOG10
 		/* 表示している行数の桁数を求める */
-		nWork = (int)(log10( (double)nAllLines) +1);	// 10を底とする対数(小数点以下切り捨て)+1で桁数
+		const int nWork = (int)(log10( (double)nAllLines) +1);	// 10を底とする対数(小数点以下切り捨て)+1で桁数
 		/* 設定値と比較し、大きい方を取る */
-		i = std::max( nWork, pView->m_pTypeData->m_nLineNumWidth );
+		const int i = std::max( nWork, pView->m_pTypeData->Layout().LineNumberWidth() );
 		// 先頭の空白分を加算する
 		return (i +1);
 #else
-		/* 設定から行数を求める */
-		nWork = power<10, LINENUMWIDTH_MIN>::value;
-		for( i = LINENUMWIDTH_MIN; i < pView->m_pTypeData->m_nLineNumWidth; ++i ){
-			nWork *= 10;
-		}
-		/* 表示している行数と比較し、大きい方の値を取る */
-		for( /*i = pView->m_pTypeData->m_nLineNumWidth*/; i < LINENUMWIDTH_MAX; ++i ){
-			if( nWork > nAllLines ){	// Oct. 18, 2003 genta 式を整理
-				break;
-			}
-			nWork *= 10;
-		}
+		// 表示している行数の桁数と設定の大きい方を取る。10のべき乗は
+		// 10桁以上でintを超えるので、行番号欄の共通の整数計算を使う。
+		const int digits = view::line_number::DecimalDigitCount(nAllLines);
+		const int minimum = std::max(LINENUMWIDTH_MIN, pView->m_pTypeData->Layout().LineNumberWidth());
 		// 先頭の空白分を加算する
-		return (i +1);
+		return std::max(minimum, std::min(digits, LINENUMWIDTH_MAX)) + 1;
 #endif
 	}else{
 		//	2003.09.11 wmlhq 行番号が1桁のときと幅を合わせる
 		// 最小桁数を可変に変更 2014.07.26 katze	// 先頭の空白分を加算する 2014.07.31 katze
-		return pView->m_pTypeData->m_nLineNumWidth +1;
+		return pView->m_pTypeData->Layout().LineNumberWidth() +1;
 	}
 }
 

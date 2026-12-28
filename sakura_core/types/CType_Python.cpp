@@ -12,9 +12,10 @@
 
 */
 #include "StdAfx.h"
-#include "doc/CEditDoc.h"
+#include "types/CType.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
+#include "mem/CNativeW.h"
+#include "view/colors/EColorIndexType.h"
 #include "outline/CFuncInfoArr.h"
 #include "CSelectLang.h"
 
@@ -61,7 +62,8 @@ inline bool Python_IsWordChar( wchar_t c ){
 
 	@date 2007.02.12 genta
 */
-struct COutlinePython {
+class COutlinePython {
+	const bool m_extendedEol;
 	enum {
 		STATE_NORMAL,	//!< 通常行 : 行頭を含む
 		STATE_STRING,	//!< 文字列中
@@ -80,25 +82,26 @@ struct COutlinePython {
 	int ScanNormal( const wchar_t* data, int linelen, int start_offset );
 	int ScanString( const wchar_t* data, int linelen, int start_offset );
 	int EnterString( const wchar_t* data, int linelen, int start_offset );
+public:
+	explicit COutlinePython(bool extendedEol) : m_extendedEol(extendedEol) {}
 	void DoScanLine( const wchar_t* data, int linelen, int start_offset );
 	
 	bool IsLogicalLineTop(void) const { return STATE_NORMAL == m_state; }
 };
 
-void CType_Python::InitTypeConfigImp(STypeConfig* pType)
+void CType_Python::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"Python" );
-	wcscpy( pType->m_szTypeExts, L"py" );
+	defaults.Identify(L"Python", L"py");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"#", -1 );					/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_PYTHON;						/* アウトライン解析方法 */
-	pType->m_nKeyWordSetIdx[0] = 16;								/* キーワードセット */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;			/* 半角数値を色分け表示 */
-	pType->m_ColorInfoArr[COLORIDX_BRACKET_PAIR].m_bDisp = true;	//対括弧の強調をデフォルトON
-	pType->m_nStringType = STRING_LITERAL_PYTHON;
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
+	defaults.LineComment( 0, L"#", -1 );					/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_PYTHON);						/* アウトライン解析方法 */
+	defaults.KeywordSet(0, 16);								/* キーワードセット */
+	defaults.ShowColor(COLORIDX_DIGIT, true);			/* 半角数値を色分け表示 */
+	defaults.ShowColor(COLORIDX_BRACKET_PAIR, true);	//対括弧の強調をデフォルトON
+	defaults.StringType(STRING_LITERAL_PYTHON);
+	defaults.SingleLineStrings(); // 文字列は行内のみ
 }
 
 /*! @brief Python文字列の入り口で文字列種別を決定する
@@ -179,7 +182,6 @@ int COutlinePython::EnterString( const wchar_t* data, int linelen, int start_off
 int COutlinePython::ScanNormal( const wchar_t* data, int linelen, int start_offset )
 {
 	assert( m_state == STATE_NORMAL || m_state == STATE_CONTINUE );
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
 
 	for( int col = start_offset; col < linelen; ++col ){
 		int nCharChars = CNativeW::GetSizeOfChar( data, linelen, col );
@@ -206,7 +208,7 @@ int COutlinePython::ScanNormal( const wchar_t* data, int linelen, int start_offs
 				( linelen - 2 == col && 
 				( data[ col + 1 ] == WCODE::CR && data[ col + 2 ] == WCODE::LF )) ||
 				( linelen - 1 == col && 
-				( WCODE::IsLineDelimiter(data[ col + 1 ], bExtEol) ))
+				( WCODE::IsLineDelimiter(data[ col + 1 ], m_extendedEol) ))
 			){
 				m_state = STATE_CONTINUE;
 				break;
@@ -244,7 +246,6 @@ int COutlinePython::ScanNormal( const wchar_t* data, int linelen, int start_offs
 int COutlinePython::ScanString( const wchar_t* data, int linelen, int start_offset )
 {
 	assert( m_state == STATE_STRING );
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
 
 	auto quote_char = m_quote_char;
 	for( int col = start_offset; col < linelen; ++col ){
@@ -266,7 +267,7 @@ int COutlinePython::ScanString( const wchar_t* data, int linelen, int start_offs
 					continue;
 				}
 			}
-			if( WCODE::IsLineDelimiter(key, bExtEol) ){
+			if( WCODE::IsLineDelimiter(key, m_extendedEol) ){
 				// \r\nをまとめて\nとして扱う必要がある
 				if( col + 1 >= linelen ||
 					data[ col + 2 ] == key ){
@@ -280,7 +281,7 @@ int COutlinePython::ScanString( const wchar_t* data, int linelen, int start_offs
 			}
 		}
 		//	short string + 改行の場合はエラーから強制復帰
-		else if( WCODE::IsLineDelimiter(data[ col ], bExtEol) ){
+		else if( WCODE::IsLineDelimiter(data[ col ], m_extendedEol) ){
 			//あとで
 			if( ! m_long_string ){
 				//	文字列の末尾を発見した
@@ -372,27 +373,29 @@ void CDocOutline::MakeFuncList_python( CFuncInfoArr* pcFuncInfoArr )
 	CLogicInt	nLineLen;
 	CLogicInt	nLineCount;
 
-	COutlinePython python_analyze_state;
+	// Indentation, continuation and string parsing must agree for this pass.
+	const bool bExtEol = IsExtEolEnabled();
+	COutlinePython python_analyze_state(bExtEol);
 
 	const int MAX_DEPTH = 10;
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
 
 	int indent_level[ MAX_DEPTH ]; // 各レベルのインデント桁位置()
 	indent_level[0] = 0;	// do as python does.
 	int depth_index = 0;
 
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
+	for( nLineCount = CLogicInt(0); nLineCount < GetLineCount(); ++nLineCount ){
 		const wchar_t*	pLine;
-		int depth;	//	indent depth
 		CLogicInt col = CLogicInt(0);	//	current working column position
 
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+		pLine = GetLine(nLineCount, &nLineLen);
+		if( !pLine ) break;
 		
 		if( python_analyze_state.IsLogicalLineTop() ){
 			//	indent check
 			//	May 15, 2007 genta 桁位置colはデータオフセットdと独立にしないと
 			//	文字列比較がおかしくなる
-			for( depth = 0, col = CLogicInt(0); col < nLineLen; ++col ){
+			int depth = 0;	//	indent depth
+			for( ; col < nLineLen; ++col ){
 				//	calculate indent level
 				if( pLine[col] == L' ' ){
 					++depth;
@@ -448,7 +451,7 @@ void CDocOutline::MakeFuncList_python( CFuncInfoArr* pcFuncInfoArr )
 					depth_index = i;
 					break;
 				}
-				else if( depth > indent_level[ i ] && i < MAX_DEPTH - 1 ){
+				else if( i < MAX_DEPTH - 1 && depth > indent_level[ i ] ){
 					depth_index = i + 1;
 					indent_level[ depth_index ] = depth;
 					break;
@@ -484,7 +487,7 @@ void CDocOutline::MakeFuncList_python( CFuncInfoArr* pcFuncInfoArr )
 				if( len > int(std::size(szWord)) - 1){
 					len = int(std::size(szWord)) - 1;
 				}
-				wcsncpy( szWord, pLine + col, len );
+				wmemcpy( szWord, pLine + col, len );
 				szWord[ len ] = L'\0';
 			}
 			else {
@@ -497,7 +500,7 @@ void CDocOutline::MakeFuncList_python( CFuncInfoArr* pcFuncInfoArr )
 					len = int(std::size(szWord)) - 8;
 				}
 				// class
-				wcscpy( szWord + len, LS(STR_OUTLINE_PYTHON_CLASS) );
+				auto_strcpy_s(std::span(szWord).subspan(len), LS(STR_OUTLINE_PYTHON_CLASS));
 			}
 			
 			/*
@@ -507,10 +510,7 @@ void CDocOutline::MakeFuncList_python( CFuncInfoArr* pcFuncInfoArr )
 			  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 			*/
 			CLayoutPoint ptPosXY;
-			m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-				CLogicPoint(CLogicInt(0), nLineCount),
-				&ptPosXY
-			);
+			if( !TryLogicToLayout(CLogicPoint(CLogicInt(0), nLineCount), &ptPosXY) ) continue;
 			pcFuncInfoArr->AppendData(
 				nLineCount + CLogicInt(1),
 				ptPosXY.GetY2() + CLayoutInt(1),

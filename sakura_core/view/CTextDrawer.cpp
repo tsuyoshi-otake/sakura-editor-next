@@ -196,7 +196,7 @@ void CTextDrawer::DispVerticalLines(
 	if( nRightCol < 0 ){
 		nRightCol = nWrapLayout;
 	}
-	const int nPosXOffset = GetDllShareData().m_Common.m_sWindow.m_nVertLineOffset + pView->GetTextArea().GetAreaLeft();
+	const int nPosXOffset = pView->ViewSettings().m_sWindow.m_nVertLineOffset + pView->GetTextArea().GetAreaLeft();
 	const int nPosXLeft   = t_max(pView->GetTextMetrics().GetCharPxWidth(pView->GetTextArea().GetAreaLeft() + (nLeftCol  - nViewLeftCol)), pView->GetTextArea().GetAreaLeft() );
 	const int nPosXRight  = t_min(pView->GetTextMetrics().GetCharPxWidth(pView->GetTextArea().GetAreaLeft() + (nRightCol - nViewLeftCol)), pView->GetTextArea().GetAreaRight() );
 	const int nLineHeight = pView->GetTextMetrics().GetHankakuDy();
@@ -217,17 +217,17 @@ void CTextDrawer::DispVerticalLines(
 	}
 
 	int k;
-	for( k = 0; k < MAX_VERTLINES && typeData.m_nVertLineIdx[k] != 0; k++ ){
+	for( k = 0; k < MAX_VERTLINES && typeData.Layout().VerticalGuides()[k] != 0; k++ ){
 		// nXColは1開始。GetTextArea().GetViewLeftCol()は0開始なので注意。
-		CLayoutXInt nXCol = pView->GetTextMetrics().GetLayoutXDefault(typeData.m_nVertLineIdx[k]);
+		CLayoutXInt nXCol = pView->GetTextMetrics().GetLayoutXDefault(typeData.Layout().VerticalGuides()[k]);
 		CLayoutXInt nXColEnd = nXCol;
 		CLayoutXInt nXColAdd = pView->GetTextMetrics().GetLayoutXDefault();
 		// nXColがマイナスだと繰り返し。k+1を終了値、k+2をステップ幅として利用する
 		if( nXCol < 0 ){
 			if( k < MAX_VERTLINES - 2 ){
 				nXCol = -nXCol;
-				nXColEnd = pView->GetTextMetrics().GetLayoutXDefault(typeData.m_nVertLineIdx[++k]);
-				nXColAdd = pView->GetTextMetrics().GetLayoutXDefault(typeData.m_nVertLineIdx[++k]);
+				nXColEnd = pView->GetTextMetrics().GetLayoutXDefault(typeData.Layout().VerticalGuides()[++k]);
+				nXColAdd = pView->GetTextMetrics().GetLayoutXDefault(typeData.Layout().VerticalGuides()[++k]);
 				if( nXColEnd < nXCol || nXColAdd <= 0 ){
 					continue;
 				}
@@ -306,7 +306,7 @@ void CTextDrawer::DispNoteLine(
 		const int nLineHeight = pView->GetTextMetrics().GetHankakuDy();
 		const int left = nLeft;
 		const int right = nRight;
-		int userOffset = pView->m_pTypeData->m_nNoteLineOffset;
+		int userOffset = pView->m_pTypeData->Layout().NoteLineOffset();
 		int offset = pView->GetTextArea().GetAreaTop() + userOffset - 1;
 		while( offset < 0 ){
 			offset += nLineHeight;
@@ -369,12 +369,12 @@ void CTextDrawer::DispLineNumber(
 
 	const CEditView* pView=m_pEditView;
 	const STypeConfig* pTypes=&pView->m_pcEditDoc->m_cDocType.GetDocumentAttribute();
-	const bool workbenchLineNumbers = !pView->m_bMiniMap && GetEditWnd().IsWorkbenchRuntimeBacked();
+	const bool workbenchLineNumbers = !pView->m_bMiniMap && pView->Frame().IsWorkbenchRuntimeBacked();
 
 	int				nLineHeight = pView->GetTextMetrics().GetHankakuDy();
 	int				nCharWidth = pView->GetTextMetrics().GetHankakuDx();
 	// 行番号表示部分X幅	Sep. 23, 2002 genta 共通式のくくりだし
-	//int				nLineNumAreaWidth = pView->GetTextArea().m_nViewAlignLeftCols * nCharWidth;
+	//int				nLineNumAreaWidth = pView->GetTextArea().LineNumbers().Digits() * nCharWidth;
 	int				nLineNumAreaWidth = pView->GetTextArea().GetLineNumberWidth();	// 2009.03.26 ryoji
 	CTypeSupport cTextType(pView,COLORIDX_TEXT);
 	CTypeSupport cCaretLineBg(pView, COLORIDX_CARETLINEBG);
@@ -396,7 +396,7 @@ void CTextDrawer::DispLineNumber(
 	if( pcLayout ){
 		pCDocLine = pcLayout->GetDocLineRef();
 
-		if( pView->GetDocument()->m_cDocEditor.IsModified() && CModifyVisitor().IsLineModified(pCDocLine, pView->GetDocument()->m_cDocEditor.m_cOpeBuf.GetNoModifiedSeq()) ){		/* 変更フラグ */
+		if( pView->GetDocument()->m_cDocEditor.IsModified() && CModifyVisitor().IsLineModified(pCDocLine, pView->GetDocument()->m_cDocEditor.History().GetNoModifiedSeq()) ){		/* 変更フラグ */
 			if( CTypeSupport(pView,COLORIDX_GYOU_MOD).IsDisp() ){	// 2006.12.12 ryoji
 				nColorIndex = COLORIDX_GYOU_MOD;	/* 行番号（変更行） */
 				bGyouMod = true;
@@ -449,15 +449,15 @@ void CTextDrawer::DispLineNumber(
 		}
 	}
 	if (workbenchLineNumbers) {
-		const auto mode = GetDllShareData().m_Common.m_sWindow.m_bDarkMode
+		const auto mode = pView->ViewSettings().m_sWindow.m_bDarkMode
 			? theme::ThemeMode::Dark : theme::ThemeMode::Light;
 		const auto palette = theme::CThemeService::EffectivePalette(mode);
 		const bool activeLogicalLine = pcLayout != nullptr
 			&& pView->GetCaret().GetCaretLogicPos().GetY() == pcLayout->GetLogicLineNo();
 		fgcolor = activeLogicalLine
-			? palette.editorLineNumberActiveForeground.ToColorRef()
-			: palette.editorLineNumberForeground.ToColorRef();
-		bgcolor = palette.editorGutterBackground.ToColorRef();
+			? palette.Color(theme::ColorRole::EditorLineNumberActiveForeground).ToColorRef()
+			: palette.Color(theme::ColorRole::EditorLineNumberForeground).ToColorRef();
+		bgcolor = palette.Color(theme::ColorRole::EditorGutterBackground).ToColorRef();
 		gr.FillSolidMyRect(rcLineNum, bgcolor);
 		bTrans = true;
 	}
@@ -475,22 +475,16 @@ void CTextDrawer::DispLineNumber(
 		bDispLineNumTrans = true;
 	}
 	else if( CTypeSupport(pView,COLORIDX_GYOU).IsDisp() ){ /* 行番号表示／非表示 */
-		SFONT sFont = workbenchLineNumbers ? cTextType.GetTypeFont() : cColorType.GetTypeFont();
-	 	// 2013.12.30 変更行の色・フォント属性をDIFFブックマーク行に継承するように
-		if( !workbenchLineNumbers && bGyouMod && nColorIndex != COLORIDX_GYOU_MOD ){
-			bool bChange = true;
-			if( cGyouType.IsBoldFont() == cColorType.IsBoldFont() ){
-		 		sFont.m_sFontAttr.m_bBoldFont = cGyouModType.IsBoldFont();
-				bChange = true;
-			}
-			if( cGyouType.HasUnderLine() == cColorType.HasUnderLine() ){
-				sFont.m_sFontAttr.m_bUnderLine = cGyouModType.HasUnderLine();
-				bChange = true;
-			}
-			if( bChange ){
-				sFont.m_hFont = pView->GetFontset().ChooseFontHandle( 0, sFont.m_sFontAttr );
-			}
-		}
+		const auto sFont = [&] {
+			const auto base = workbenchLineNumbers ? cTextType.GetTypeFont() : cColorType.GetTypeFont();
+			// 2013.12.30 変更行の色・フォント属性をDIFFブックマーク行に継承するように
+			if (workbenchLineNumbers || !bGyouMod || nColorIndex == COLORIDX_GYOU_MOD) return base;
+			const SFontAttr attributes{
+				cGyouType.IsBoldFont() == cColorType.IsBoldFont() ? cGyouModType.IsBoldFont() : base.Attributes().Bold(),
+				cGyouType.HasUnderLine() == cColorType.HasUnderLine() ? cGyouModType.HasUnderLine() : base.Attributes().Underline()
+			};
+			return pView->GetFontset().ChooseFont(0, attributes);
+		}();
 		gr.PushTextForeColor(fgcolor);	//テキスト：行番号の色
 		gr.PushTextBackColor(bgcolor);	//テキスト：行番号背景の色
 		gr.PushMyFont(sFont);	//フォント：行番号のフォント
@@ -501,9 +495,9 @@ void CTextDrawer::DispLineNumber(
 		int nLineNumCols;
 		{
 			/* 行番号の表示 false=折り返し単位／true=改行単位 */
-			if( workbenchLineNumbers || pTypes->m_bLineNumIsCRLF ){
+			if( workbenchLineNumbers || pTypes->Layout().UsesLogicalLineNumbers() ){
 				/* 論理行番号表示モード */
-				if( nullptr == pcLayout || 0 != pcLayout->GetLogicOffset() ){ //折り返しレイアウト行
+				if( 0 != pcLayout->GetLogicOffset() ){ //折り返しレイアウト行
 					wcscpy( szLineNum, L" " );
 				}else{
 					_itow( pcLayout->GetLogicLineNo() + 1, szLineNum, 10 );	/* 対応する論理行番号 */
@@ -518,8 +512,8 @@ void CTextDrawer::DispLineNumber(
 			nLineNumCols = nLineCols; // 2010.08.17 Moca 位置決定に行番号区切りは含めない
 
 			/* 行番号区切り 0=なし 1=縦線 2=任意 */
-			if( !workbenchLineNumbers && 2 == pTypes->m_nLineTermType ){
-				const wchar_t szSeparator[] = { pTypes->m_cLineTermChar, 0 };
+			if( !workbenchLineNumbers && 2 == pTypes->Layout().LineSeparatorStyle() ){
+				const wchar_t szSeparator[] = { pTypes->Layout().LineSeparator(), 0 };
 				::wcscat_s(szLineNum, szSeparator);
 			}
 		}
@@ -529,12 +523,12 @@ void CTextDrawer::DispLineNumber(
 		const int* digitAdvances = pView->GetTextMetrics().GetDxArray_AllHankaku();
 		std::array<int, 18> workbenchDigitAdvances{};
 		if (workbenchLineNumbers) {
-			const int digitWidth = pView->GetTextArea().GetLineNumberDigitWidth();
+			const int digitWidth = pView->GetTextArea().LineNumbers().DigitWidth();
 			workbenchDigitAdvances.fill(digitWidth);
 			digitAdvances = workbenchDigitAdvances.data();
-			drawNumTop = std::max(0, nLineNumAreaWidth - nLineNumCols * digitWidth);
+			drawNumTop = pView->GetTextArea().LineNumbers().RightAlignedDigitX(nLineNumCols);
 		} else {
-			drawNumTop = (pView->GetTextArea().m_nViewAlignLeftCols - nLineNumCols - 1) * nCharWidth;
+			drawNumTop = (pView->GetTextArea().LineNumbers().Digits() - nLineNumCols - 1) * nCharWidth;
 		}
 		int fontNo = WCODE::GetFontNo('0');
 		int nHeightMargin = pView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
@@ -549,7 +543,7 @@ void CTextDrawer::DispLineNumber(
 		);
 
 		/* 行番号区切り 0=なし 1=縦線 2=任意 */
-		if( !workbenchLineNumbers && 1 == pTypes->m_nLineTermType ){
+		if( !workbenchLineNumbers && 1 == pTypes->Layout().LineSeparatorStyle() ){
 			RECT rc;
 			rc.left = nLineNumAreaWidth - 2;
 			rc.top = y;

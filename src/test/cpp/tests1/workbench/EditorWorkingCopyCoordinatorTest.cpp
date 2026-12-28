@@ -8,10 +8,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "workbench/editor/EditorWorkingCopyCoordinator.h"
 
@@ -21,97 +24,121 @@ namespace {
 EditorDocumentIdentity ResourceIdentity(const wchar_t* value)
 {
 	auto uri = platform::uri::Uri::Parse(value);
-	EXPECT_TRUE(uri);
-	return { .resource = std::move(*uri.value) };
+	if (!uri) {
+		ADD_FAILURE() << "Invalid working-copy test URI";
+		return {};
+	}
+	return EditorDocumentIdentity::FromResource(std::move(uri).TakeValue());
 }
+
+enum class Effect { Save, SaveAs, PrepareRevert, ApplyRevert, FinalizeRevert, RollbackRevert, PrepareClose, CommitClose, Count };
 
 class FakeWorkingCopyBackend final : public IEditorWorkingCopyBackend {
 public:
-	EditorWorkingCopyBackendResult saveResult{ .status = EEditorWorkingCopyBackendStatus::Succeeded };
-	EditorWorkingCopyBackendResult saveAsResult{ .status = EEditorWorkingCopyBackendStatus::Succeeded };
-	EditorWorkingCopyBackendRevertPrepareResult revertPrepareResult{
-		.result = { .status = EEditorWorkingCopyBackendStatus::Succeeded },
-	};
-	EEditorWorkingCopyBackendRevertApplyStatus revertApplyStatus = EEditorWorkingCopyBackendRevertApplyStatus::Applied;
-	EditorWorkingCopyBackendResult closeResult{ .status = EEditorWorkingCopyBackendStatus::Succeeded };
+	void ReplyToSave(EditorWorkingCopyBackendResult reply) { m_save.emplace(std::move(reply)); }
+	void ReplyToSaveAs(EditorWorkingCopyBackendResult reply) { m_saveAs.emplace(std::move(reply)); }
+	void ReplyToRevert(EditorWorkingCopyBackendRevertPrepareResult reply) { m_revert.emplace(std::move(reply)); }
+	void ReplyToClose(EditorWorkingCopyBackendResult reply) { m_close.emplace(std::move(reply)); }
 	std::function<void(const EditorWorkingCopyBackendRequest&)> onSave;
 	std::function<void(const EditorWorkingCopyBackendRequest&)> onPrepareRevert;
 	std::function<void(EditorWorkingCopyRevertTransaction)> onApplyRevert;
-	int saveCalls = 0;
-	int saveAsCalls = 0;
-	int prepareRevertCalls = 0;
-	int applyRevertCalls = 0;
-	int finalizeRevertCalls = 0;
-	int rollbackRevertCalls = 0;
-	int prepareCloseCalls = 0;
-	int commitCloseCalls = 0;
-	bool nativeRevertApplied = false;
-	bool nativeRevertFinalized = false;
-	std::uint64_t nextRevertTransaction = 1;
-	std::optional<EditorWorkingCopyBackendRequest> lastSaveRequest;
-	std::optional<EditorWorkingCopySaveAsBackendRequest> lastSaveAsRequest;
-	std::optional<EditorWorkingCopyBackendRequest> lastPrepareRevertRequest;
-	std::optional<EditorWorkingCopyRevertTransaction> lastApplyRevertTransaction;
-	std::optional<EditorWorkingCopyRevertTransaction> lastFinalizeRevertTransaction;
-	std::optional<EditorWorkingCopyRevertTransaction> lastRollbackRevertTransaction;
-	std::optional<EditorWorkingCopyBackendRequest> lastPrepareCloseRequest;
-	std::optional<EditorWorkingCopyBackendRequest> lastCommitCloseRequest;
+	void FailNext(Effect effect) { m_fault = effect; }
+	void RejectApply() { m_applyStatus = EEditorWorkingCopyBackendRevertApplyStatus::TargetChanged; }
+	int Calls(Effect effect) const { return m_calls.at(static_cast<std::size_t>(effect)); }
+	bool Applied() const noexcept { return m_stage == Stage::Applied || m_stage == Stage::Finalized; }
+	bool Finalized() const noexcept { return m_stage == Stage::Finalized; }
+	const auto& LastSaveRequest() const { return m_lastSaveRequest; }
+	const auto& LastSaveAsRequest() const { return m_lastSaveAsRequest; }
+	const auto& LastApplyRevertTransaction() const { return m_lastApplyRevertTransaction; }
+	const auto& LastFinalizeRevertTransaction() const { return m_lastFinalizeRevertTransaction; }
+	const auto& LastRollbackRevertTransaction() const { return m_lastRollbackRevertTransaction; }
+	const auto& LastPrepareCloseRequest() const { return m_lastPrepareCloseRequest; }
+	const auto& LastCommitCloseRequest() const { return m_lastCommitCloseRequest; }
 
 	EditorWorkingCopyBackendResult Save(const EditorWorkingCopyBackendRequest& request) override
 	{
-		++saveCalls;
-		lastSaveRequest = request;
+		Record(Effect::Save);
+		m_lastSaveRequest.emplace(request);
 		if (onSave) onSave(request);
-		return saveResult;
+		return *m_save;
 	}
 	EditorWorkingCopyBackendResult SaveAs(const EditorWorkingCopySaveAsBackendRequest& request) override
 	{
-		++saveAsCalls;
-		lastSaveAsRequest = request;
-		return saveAsResult;
+		Record(Effect::SaveAs);
+		m_lastSaveAsRequest.emplace(request);
+		return *m_saveAs;
 	}
 	EditorWorkingCopyBackendRevertPrepareResult PrepareRevert(const EditorWorkingCopyBackendRequest& request) override
 	{
-		++prepareRevertCalls;
-		lastPrepareRevertRequest = request;
+		Record(Effect::PrepareRevert);
 		if (onPrepareRevert) onPrepareRevert(request);
-		auto result = revertPrepareResult;
-		if (result.result.status == EEditorWorkingCopyBackendStatus::Succeeded && !result.transaction.IsValid()) {
-			result.transaction.value = nextRevertTransaction++;
+		if (m_revert->Result().status == EEditorWorkingCopyBackendStatus::Succeeded && !m_revert->Transaction().IsValid()) {
+			return { m_revert->Result(), EditorWorkingCopyRevertTransaction{ m_nextRevertTransaction++ } };
 		}
-		return result;
+		return *m_revert;
 	}
 	EEditorWorkingCopyBackendRevertApplyStatus ApplyPreparedRevert(EditorWorkingCopyRevertTransaction transaction) noexcept override
 	{
-		++applyRevertCalls;
-		lastApplyRevertTransaction = transaction;
+		++m_calls[static_cast<std::size_t>(Effect::ApplyRevert)];
+		m_lastApplyRevertTransaction.emplace(transaction);
 		if (onApplyRevert) onApplyRevert(transaction);
-		if (revertApplyStatus == EEditorWorkingCopyBackendRevertApplyStatus::Applied) nativeRevertApplied = true;
-		return revertApplyStatus;
+		if (m_applyStatus == EEditorWorkingCopyBackendRevertApplyStatus::Applied) m_stage = Stage::Applied;
+		return m_applyStatus;
 	}
 	void FinalizePreparedRevert(EditorWorkingCopyRevertTransaction transaction) noexcept override
 	{
-		++finalizeRevertCalls;
-		lastFinalizeRevertTransaction = transaction;
-		nativeRevertFinalized = true;
+		++m_calls[static_cast<std::size_t>(Effect::FinalizeRevert)];
+		m_lastFinalizeRevertTransaction.emplace(transaction);
+		m_stage = Stage::Finalized;
 	}
 	void RollbackPreparedRevert(EditorWorkingCopyRevertTransaction transaction) noexcept override
 	{
-		++rollbackRevertCalls;
-		lastRollbackRevertTransaction = transaction;
-		nativeRevertApplied = false;
+		++m_calls[static_cast<std::size_t>(Effect::RollbackRevert)];
+		m_lastRollbackRevertTransaction.emplace(transaction);
+		m_stage = Stage::Empty;
 	}
 	EditorWorkingCopyBackendResult PrepareClose(const EditorWorkingCopyBackendRequest& request) override
 	{
-		++prepareCloseCalls;
-		lastPrepareCloseRequest = request;
-		return closeResult;
+		Record(Effect::PrepareClose);
+		m_lastPrepareCloseRequest.emplace(request);
+		return *m_close;
 	}
 	void CommitClose(const EditorWorkingCopyBackendRequest& request) noexcept override
 	{
-		++commitCloseCalls;
-		lastCommitCloseRequest = request;
+		++m_calls[static_cast<std::size_t>(Effect::CommitClose)];
+		m_lastCommitCloseRequest.emplace(request);
 	}
+
+private:
+	void Record(Effect effect)
+	{
+		++m_calls.at(static_cast<std::size_t>(effect));
+		if (m_fault == effect) {
+			m_fault.reset();
+			throw effect;
+		}
+	}
+
+	static constexpr auto Succeeded = EEditorWorkingCopyBackendStatus::Succeeded;
+	std::optional<EditorWorkingCopyBackendResult> m_save{ std::in_place, Succeeded, 0 };
+	std::optional<EditorWorkingCopyBackendResult> m_saveAs{ std::in_place, Succeeded, 0 };
+	std::optional<EditorWorkingCopyBackendResult> m_close{ std::in_place, Succeeded, 0 };
+	std::optional<EditorWorkingCopyBackendRevertPrepareResult> m_revert{
+		std::in_place, EditorWorkingCopyBackendResult{ Succeeded, 0 }, EditorWorkingCopyRevertTransaction{} };
+
+	enum class Stage { Empty, Applied, Finalized };
+	Stage m_stage = Stage::Empty;
+	std::array<int, static_cast<std::size_t>(Effect::Count)> m_calls{};
+	std::optional<Effect> m_fault;
+	EEditorWorkingCopyBackendRevertApplyStatus m_applyStatus = EEditorWorkingCopyBackendRevertApplyStatus::Applied;
+	std::uint64_t m_nextRevertTransaction = 1;
+	std::optional<EditorWorkingCopyBackendRequest> m_lastSaveRequest;
+	std::optional<EditorWorkingCopySaveAsBackendRequest> m_lastSaveAsRequest;
+	std::optional<EditorWorkingCopyRevertTransaction> m_lastApplyRevertTransaction;
+	std::optional<EditorWorkingCopyRevertTransaction> m_lastFinalizeRevertTransaction;
+	std::optional<EditorWorkingCopyRevertTransaction> m_lastRollbackRevertTransaction;
+	std::optional<EditorWorkingCopyBackendRequest> m_lastPrepareCloseRequest;
+	std::optional<EditorWorkingCopyBackendRequest> m_lastCommitCloseRequest;
 };
 
 void Open(EditorCoreService& core, const EditorDocumentIdentity& identity, std::string inputId = "input")
@@ -136,17 +163,53 @@ TEST(EditorWorkingCopyCoordinator, DirtySavePublishesCleanOnlyAfterBackendSucces
 	FakeWorkingCopyBackend backend;
 	EditorWorkingCopyCoordinator coordinator(core, backend);
 	Open(core, ResourceIdentity(L"file:///C:/workspace/save.txt"));
+	Open(core, ResourceIdentity(L"file:///C:/workspace/save.txt"), "second");
+	backend.onSave = [&coordinator](const EditorWorkingCopyBackendRequest&) {
+		const auto snapshot = coordinator.Snapshot();
+		ASSERT_EQ(1U, snapshot.workingCopies.size());
+		EXPECT_EQ(EEditorWorkingCopyState::PendingSave, snapshot.workingCopies.front().state);
+		EXPECT_EQ((std::vector<std::string>{ "input", "second" }), snapshot.workingCopies.front().inputIds);
+	};
 
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 3 }).status);
-	backend.saveResult.successfulVersion = 3;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 3 });
 	const auto saved = coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, saved.status);
-	EXPECT_EQ(1, backend.saveCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
 	EXPECT_FALSE(OnlyDocument(core).dirty);
 	EXPECT_EQ(3U, OnlyDocument(core).documentRevision);
 	ASSERT_TRUE(saved.workingCopy);
 	EXPECT_EQ(EEditorWorkingCopyState::Saved, saved.workingCopy->state);
+	EXPECT_EQ((std::vector<std::string>{ "input", "second" }), saved.workingCopy->inputIds);
+}
+
+TEST(EditorWorkingCopyCoordinator, ReplayingSavedVersionDoesNotReplaceNewerDirtyProjection)
+{
+	EditorCoreService core;
+	FakeWorkingCopyBackend backend;
+	EditorWorkingCopyCoordinator coordinator(core, backend);
+	Open(core, ResourceIdentity(L"file:///C:/workspace/immutable-save.txt"));
+	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
+		coordinator.SetDirty({ .operation = { .operationId = "edit-one" }, .inputId = "input", .version = 1 }).status);
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 1 });
+	const SaveWorkingCopyRequest request{ .operation = { .operationId = "save" }, .inputId = "input" };
+	const auto saved = coordinator.Save(request);
+	ASSERT_TRUE(saved.workingCopy);
+	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
+		coordinator.SetDirty({ .operation = { .operationId = "edit-two" }, .inputId = "input", .version = 2 }).status);
+	const auto replay = coordinator.Save(request);
+	EXPECT_TRUE(replay.replayed);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
+	EXPECT_EQ(saved.coreRevision, replay.coreRevision);
+	ASSERT_EQ(saved.workingCopy, replay.workingCopy);
+	EXPECT_EQ(1U, replay.workingCopy->version);
+	EXPECT_EQ(EEditorWorkingCopyState::Saved, replay.workingCopy->state);
+	const auto current = coordinator.Snapshot();
+	ASSERT_EQ(1U, current.workingCopies.size());
+	EXPECT_GT(current.coreRevision, replay.coreRevision);
+	EXPECT_EQ(2U, current.workingCopies.front().version);
+	EXPECT_EQ(EEditorWorkingCopyState::Dirty, current.workingCopies.front().state);
 }
 
 TEST(EditorWorkingCopyCoordinator, LateSaveCompletionCannotCleanANewerEdit)
@@ -157,7 +220,7 @@ TEST(EditorWorkingCopyCoordinator, LateSaveCompletionCannotCleanANewerEdit)
 	Open(core, ResourceIdentity(L"file:///C:/workspace/stale-save.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit-one" }, .inputId = "input", .version = 1 }).status);
-	backend.saveResult.successfulVersion = 1;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 1 });
 	backend.onSave = [&coordinator](const EditorWorkingCopyBackendRequest&) {
 		EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 			coordinator.SetDirty({ .operation = { .operationId = "edit-two" }, .inputId = "input", .version = 2 }).status);
@@ -182,19 +245,86 @@ TEST(EditorWorkingCopyCoordinator, CancelledAndFailedSaveLeaveCoreUntouched)
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 4 }).status);
 	const auto before = core.Snapshot();
 
-	backend.saveResult.status = EEditorWorkingCopyBackendStatus::Cancelled;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Cancelled, 0 });
 	const auto cancelled = coordinator.Save({ .operation = { .operationId = "save-cancel" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Cancelled, cancelled.status);
 	EXPECT_EQ(before.revision, core.Snapshot().revision);
 	EXPECT_TRUE(OnlyDocument(core).dirty);
 	EXPECT_EQ(EEditorWorkingCopyState::Dirty, coordinator.Snapshot().workingCopies.front().state);
 
-	backend.saveResult.status = EEditorWorkingCopyBackendStatus::Failed;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Failed, 0 });
 	const auto failed = coordinator.Save({ .operation = { .operationId = "save-fail" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Failed, failed.status);
 	EXPECT_EQ(before.revision, core.Snapshot().revision);
 	EXPECT_TRUE(OnlyDocument(core).dirty);
 	EXPECT_EQ(EEditorWorkingCopyState::Error, coordinator.Snapshot().workingCopies.front().state);
+}
+
+TEST(EditorWorkingCopyCoordinator, ThrowingBackendCompletesOnceAndReleasesTheWorkingCopyForRetry)
+{
+	EditorCoreService core;
+	FakeWorkingCopyBackend backend;
+	EditorWorkingCopyCoordinator coordinator(core, backend);
+	Open(core, ResourceIdentity(L"file:///C:/workspace/backend-exception.txt"));
+	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
+		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 4 }).status);
+	const auto before = core.Snapshot().revision;
+	const auto expectFailure = [&](Effect effect, auto invoke) {
+		backend.FailNext(effect);
+		const auto result = invoke();
+		EXPECT_EQ(EEditorWorkingCopyOperationStatus::Failed, result.status);
+		EXPECT_EQ(EEditorWorkingCopyOperationReason::BackendFailed, result.reason);
+		EXPECT_FALSE(result.replayed);
+		const auto replay = invoke();
+		EXPECT_TRUE(replay.replayed);
+		EXPECT_EQ(result.status, replay.status);
+		EXPECT_EQ(result.reason, replay.reason);
+		EXPECT_EQ(1, backend.Calls(effect));
+		EXPECT_EQ(before, core.Snapshot().revision);
+		EXPECT_TRUE(OnlyDocument(core).dirty);
+		const auto snapshot = coordinator.Snapshot();
+		ASSERT_EQ(1U, snapshot.workingCopies.size());
+		EXPECT_EQ(EEditorWorkingCopyState::Error, snapshot.workingCopies.front().state);
+	};
+	expectFailure(Effect::Save, [&] { return coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" }); });
+	expectFailure(Effect::SaveAs, [&] {
+		return coordinator.SaveAs({ .operation = { .operationId = "save-as" }, .inputId = "input" });
+	});
+	expectFailure(Effect::PrepareRevert, [&] {
+		return coordinator.Revert({ .operation = { .operationId = "revert" }, .inputId = "input" });
+	});
+	expectFailure(Effect::PrepareClose, [&] {
+		return coordinator.Close({ .operation = { .operationId = "close" }, .inputId = "input" });
+	});
+	EXPECT_EQ(0, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::RollbackRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::CommitClose));
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 4 });
+	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
+		coordinator.Save({ .operation = { .operationId = "retry-save" }, .inputId = "input" }).status);
+	EXPECT_EQ(2, backend.Calls(Effect::Save));
+	EXPECT_FALSE(OnlyDocument(core).dirty);
+}
+
+TEST(EditorWorkingCopyCoordinator, DiscardsUnexpectedRevertTokenExactlyOnceOnPreparationFailure)
+{
+	EditorCoreService core;
+	FakeWorkingCopyBackend backend;
+	EditorWorkingCopyCoordinator coordinator(core, backend);
+	Open(core, ResourceIdentity(L"file:///C:/workspace/unexpected-stage.txt"));
+	const auto before = core.Snapshot().revision;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Failed, 0 }, EditorWorkingCopyRevertTransaction{ 31 } });
+	const RevertWorkingCopyRequest request{ .operation = { .operationId = "revert" }, .inputId = "input" };
+	EXPECT_EQ(EEditorWorkingCopyOperationReason::BackendFailed, coordinator.Revert(request).reason);
+	EXPECT_TRUE(coordinator.Revert(request).replayed);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::RollbackRevert));
+	ASSERT_TRUE(backend.LastRollbackRevertTransaction());
+	EXPECT_EQ(31U, backend.LastRollbackRevertTransaction()->value);
+	EXPECT_EQ(before, core.Snapshot().revision);
 }
 
 TEST(EditorWorkingCopyCoordinator, SaveAsPublishesTheBackendIdentityThroughOneAtomicCoreReplacement)
@@ -207,12 +337,11 @@ TEST(EditorWorkingCopyCoordinator, SaveAsPublishesTheBackendIdentityThroughOneAt
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 5 }).status);
 	const auto target = ResourceIdentity(L"file:///C:/workspace/target.txt");
-	backend.saveAsResult.successfulVersion = 5;
-	backend.saveAsResult.resultingIdentity = target;
+	backend.ReplyToSaveAs({ EEditorWorkingCopyBackendStatus::Succeeded, 5, target });
 	const auto result = coordinator.SaveAs({ .operation = { .operationId = "save-as" }, .inputId = "input",
 		.targetIdentity = target });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, result.status);
-	EXPECT_EQ(1, backend.saveAsCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::SaveAs));
 	ASSERT_EQ(1U, core.Snapshot().group.inputs.size());
 	EXPECT_EQ("input", core.Snapshot().group.inputs.front().descriptor.inputId);
 	std::wstring currentKey;
@@ -229,17 +358,16 @@ TEST(EditorWorkingCopyCoordinator, OrdinarySaveCanRetargetAnUntitledInputToTheSa
 	EditorCoreService core;
 	FakeWorkingCopyBackend backend;
 	EditorWorkingCopyCoordinator coordinator(core, backend);
-	const EditorDocumentIdentity untitled{ .opaqueId = "untitled.working-copy" };
+	const auto untitled = EditorDocumentIdentity::FromOpaque("untitled.working-copy");
 	const auto savedResource = ResourceIdentity(L"file:///C:/workspace/from-untitled.txt");
 	Open(core, untitled);
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 5 }).status);
-	backend.saveResult.successfulVersion = 5;
-	backend.saveResult.resultingIdentity = savedResource;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 5, savedResource });
 
 	const auto result = coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, result.status);
-	EXPECT_EQ(1, backend.saveCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
 	ASSERT_EQ(1U, core.Snapshot().group.inputs.size());
 	std::wstring expectedKey;
 	std::wstring actualKey;
@@ -260,15 +388,13 @@ TEST(EditorWorkingCopyCoordinator, SaveAsRejectsBackendIdentityAndVersionMismatc
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 5 }).status);
 
-	backend.saveAsResult.successfulVersion = 4;
-	backend.saveAsResult.resultingIdentity = target;
+	backend.ReplyToSaveAs({ EEditorWorkingCopyBackendStatus::Succeeded, 4, target });
 	const auto wrongVersion = coordinator.SaveAs({ .operation = { .operationId = "save-as-version" },
 		.inputId = "input", .targetIdentity = target });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, wrongVersion.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::BackendVersionMismatch, wrongVersion.reason);
 
-	backend.saveAsResult.successfulVersion = 5;
-	backend.saveAsResult.resultingIdentity = ResourceIdentity(L"file:///C:/workspace/other.txt");
+	backend.ReplyToSaveAs({ EEditorWorkingCopyBackendStatus::Succeeded, 5, ResourceIdentity(L"file:///C:/workspace/other.txt") });
 	const auto wrongIdentity = coordinator.SaveAs({ .operation = { .operationId = "save-as-identity" },
 		.inputId = "input", .targetIdentity = target });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, wrongIdentity.status);
@@ -289,7 +415,7 @@ TEST(EditorWorkingCopyCoordinator, CleanSaveIsNotApplicableAndDoesNotInvokeTheBa
 	const auto result = coordinator.Save({ .operation = { .operationId = "save-clean" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::NotApplicable, result.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::NoWorkingCopyStateChange, result.reason);
-	EXPECT_EQ(0, backend.saveCalls);
+	EXPECT_EQ(0, backend.Calls(Effect::Save));
 }
 
 TEST(EditorWorkingCopyCoordinator, ForceWritePersistsACleanDocumentAndParticipatesInReplayIdentity)
@@ -298,16 +424,23 @@ TEST(EditorWorkingCopyCoordinator, ForceWritePersistsACleanDocumentAndParticipat
 	FakeWorkingCopyBackend backend;
 	EditorWorkingCopyCoordinator coordinator(core, backend);
 	Open(core, ResourceIdentity(L"file:///C:/workspace/force-clean.txt"));
-	backend.saveResult.successfulVersion = OnlyDocument(core).documentRevision;
-	const auto forced = coordinator.Save({
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, OnlyDocument(core).documentRevision });
+	const SaveWorkingCopyRequest original{
 		.operation = { .operationId = "save-clean-force" },
 		.inputId = "input",
 		.options = { .forceWrite = true },
-	});
+	};
+	// An ordinary save would be a no-op on this clean input. It must still respect the active ID.
+	backend.onSave = [&](const EditorWorkingCopyBackendRequest&) {
+		const auto nested = coordinator.Save({ .operation = original.operation, .inputId = original.inputId });
+		EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationInProgress, nested.reason);
+	};
+	const auto forced = coordinator.Save(original);
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, forced.status);
-	EXPECT_EQ(1, backend.saveCalls);
-	ASSERT_TRUE(backend.lastSaveRequest);
-	EXPECT_TRUE(backend.lastSaveRequest->saveOptions.forceWrite);
+	EXPECT_TRUE(coordinator.Save(original).replayed);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
+	ASSERT_TRUE(backend.LastSaveRequest());
+	EXPECT_TRUE(backend.LastSaveRequest()->saveOptions.forceWrite);
 
 	const auto differentIntent = coordinator.Save({
 		.operation = { .operationId = "save-clean-force" },
@@ -315,7 +448,7 @@ TEST(EditorWorkingCopyCoordinator, ForceWritePersistsACleanDocumentAndParticipat
 	});
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, differentIntent.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, differentIntent.reason);
-	EXPECT_EQ(1, backend.saveCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
 }
 
 TEST(EditorWorkingCopyCoordinator, SaveOptionsAreForwardedAndParticipateInReplayIdentity)
@@ -326,7 +459,7 @@ TEST(EditorWorkingCopyCoordinator, SaveOptionsAreForwardedAndParticipateInReplay
 	Open(core, ResourceIdentity(L"file:///C:/workspace/options.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 1 }).status);
-	backend.saveResult.successfulVersion = 1;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 1 });
 	const EditorWorkingCopySaveOptions saveOptions{
 		.targetPolicy = EEditorWorkingCopySaveTargetPolicy::AcquireIfMissing,
 		.suppressFeedback = true,
@@ -336,15 +469,18 @@ TEST(EditorWorkingCopyCoordinator, SaveOptionsAreForwardedAndParticipateInReplay
 	};
 	const SaveWorkingCopyRequest request{ .operation = { .operationId = "save-options" }, .inputId = "input", .options = saveOptions };
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, coordinator.Save(request).status);
-	ASSERT_TRUE(backend.lastSaveRequest);
-	EXPECT_TRUE(backend.lastSaveRequest->saveOptions.suppressFeedback);
-	EXPECT_EQ("C:/workspace/seed.txt", backend.lastSaveRequest->saveOptions.suggestedTarget);
-	ASSERT_TRUE(backend.lastSaveRequest->saveOptions.encodingId);
-	EXPECT_EQ("utf-8", *backend.lastSaveRequest->saveOptions.encodingId);
-	EXPECT_EQ(EEditorWorkingCopyLineEnding::Lf, backend.lastSaveRequest->saveOptions.lineEnding);
+	ASSERT_TRUE(backend.LastSaveRequest());
+	EXPECT_TRUE(backend.LastSaveRequest()->saveOptions.suppressFeedback);
+	EXPECT_EQ("C:/workspace/seed.txt", backend.LastSaveRequest()->saveOptions.suggestedTarget);
+	ASSERT_TRUE(backend.LastSaveRequest()->saveOptions.encodingId);
+	EXPECT_EQ("utf-8", *backend.LastSaveRequest()->saveOptions.encodingId);
+	EXPECT_EQ(EEditorWorkingCopyLineEnding::Lf, backend.LastSaveRequest()->saveOptions.lineEnding);
 
-	auto changedOptions = saveOptions;
-	changedOptions.lineEnding = EEditorWorkingCopyLineEnding::CrLf;
+	const EditorWorkingCopySaveOptions changedOptions{
+		.targetPolicy = saveOptions.targetPolicy, .suppressFeedback = saveOptions.suppressFeedback,
+		.forceWrite = saveOptions.forceWrite, .suggestedTarget = saveOptions.suggestedTarget,
+		.encodingId = saveOptions.encodingId, .lineEnding = EEditorWorkingCopyLineEnding::CrLf,
+	};
 	const auto conflict = coordinator.Save({ .operation = { .operationId = "save-options" }, .inputId = "input", .options = changedOptions });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, conflict.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, conflict.reason);
@@ -359,18 +495,17 @@ TEST(EditorWorkingCopyCoordinator, SaveAsForwardsTypedOptionsToTheBackend)
 	Open(core, source);
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 1 }).status);
-	backend.saveAsResult.successfulVersion = 1;
-	backend.saveAsResult.resultingIdentity = source;
+	backend.ReplyToSaveAs({ EEditorWorkingCopyBackendStatus::Succeeded, 1, source });
 	const auto result = coordinator.SaveAs({ .operation = { .operationId = "save-as-options" }, .inputId = "input",
 		.options = { .suppressFeedback = true, .suggestedTarget = "C:/workspace/suggested.txt",
 			.encodingId = "windows-1252", .lineEnding = EEditorWorkingCopyLineEnding::Cr } });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, result.status);
-	ASSERT_TRUE(backend.lastSaveAsRequest);
-	EXPECT_TRUE(backend.lastSaveAsRequest->source.saveOptions.suppressFeedback);
-	EXPECT_EQ("C:/workspace/suggested.txt", backend.lastSaveAsRequest->source.saveOptions.suggestedTarget);
-	ASSERT_TRUE(backend.lastSaveAsRequest->source.saveOptions.encodingId);
-	EXPECT_EQ("windows-1252", *backend.lastSaveAsRequest->source.saveOptions.encodingId);
-	EXPECT_EQ(EEditorWorkingCopyLineEnding::Cr, backend.lastSaveAsRequest->source.saveOptions.lineEnding);
+	ASSERT_TRUE(backend.LastSaveAsRequest());
+	EXPECT_TRUE(backend.LastSaveAsRequest()->source.saveOptions.suppressFeedback);
+	EXPECT_EQ("C:/workspace/suggested.txt", backend.LastSaveAsRequest()->source.saveOptions.suggestedTarget);
+	ASSERT_TRUE(backend.LastSaveAsRequest()->source.saveOptions.encodingId);
+	EXPECT_EQ("windows-1252", *backend.LastSaveAsRequest()->source.saveOptions.encodingId);
+	EXPECT_EQ(EEditorWorkingCopyLineEnding::Cr, backend.LastSaveAsRequest()->source.saveOptions.lineEnding);
 }
 
 TEST(EditorWorkingCopyCoordinator, InvalidSaveOptionBoundsAreTerminalBeforeBackendEffects)
@@ -389,8 +524,8 @@ TEST(EditorWorkingCopyCoordinator, InvalidSaveOptionBoundsAreTerminalBeforeBacke
 		.options = { .encodingId = std::string{} } });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Failed, emptyEncoding.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::InvalidInput, emptyEncoding.reason);
-	EXPECT_EQ(0, backend.saveCalls);
-	EXPECT_EQ(0, backend.saveAsCalls);
+	EXPECT_EQ(0, backend.Calls(Effect::Save));
+	EXPECT_EQ(0, backend.Calls(Effect::SaveAs));
 }
 
 TEST(EditorWorkingCopyCoordinator, ExistingOnlySaveOfAnUntitledInputDoesNotInvokeTheBackend)
@@ -398,14 +533,14 @@ TEST(EditorWorkingCopyCoordinator, ExistingOnlySaveOfAnUntitledInputDoesNotInvok
 	EditorCoreService core;
 	FakeWorkingCopyBackend backend;
 	EditorWorkingCopyCoordinator coordinator(core, backend);
-	Open(core, EditorDocumentIdentity{ .opaqueId = "untitled.save-existing-only" });
+	Open(core, EditorDocumentIdentity::FromOpaque("untitled.save-existing-only"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 1 }).status);
 	const auto result = coordinator.Save({ .operation = { .operationId = "save-existing-only" }, .inputId = "input",
 		.options = { .targetPolicy = EEditorWorkingCopySaveTargetPolicy::ExistingOnly } });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::NotApplicable, result.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::NoWorkingCopyStateChange, result.reason);
-	EXPECT_EQ(0, backend.saveCalls);
+	EXPECT_EQ(0, backend.Calls(Effect::Save));
 	EXPECT_TRUE(OnlyDocument(core).dirty);
 	const auto replay = coordinator.Save({ .operation = { .operationId = "save-existing-only" }, .inputId = "input",
 		.options = { .targetPolicy = EEditorWorkingCopySaveTargetPolicy::ExistingOnly } });
@@ -421,14 +556,14 @@ TEST(EditorWorkingCopyCoordinator, ReopenDecoderIsPartOfTheRevertOperationIdenti
 	backend.onPrepareRevert = [](const EditorWorkingCopyBackendRequest& request) {
 		EXPECT_EQ("utf-16le", request.revertEncodingId);
 	};
-	backend.revertPrepareResult.result.successfulVersion = 7;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Succeeded, 7 }, {} });
 	RevertWorkingCopyRequest request{ .operation = { .operationId = "reopen" },
 		.inputId = "input", .encodingId = "utf-16le" };
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, coordinator.Revert(request).status);
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, coordinator.Revert(request).status);
-	request.encodingId = "utf-8";
-	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, coordinator.Revert(request).reason);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
+	const RevertWorkingCopyRequest differentDecoder{ request.operation, request.inputId, "utf-8" };
+	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, coordinator.Revert(differentDecoder).reason);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
 }
 
 TEST(EditorWorkingCopyCoordinator, RevertSuccessFinalizesTheNativeTransactionOnlyAfterCoreCommit)
@@ -439,28 +574,30 @@ TEST(EditorWorkingCopyCoordinator, RevertSuccessFinalizesTheNativeTransactionOnl
 	Open(core, ResourceIdentity(L"file:///C:/workspace/revert.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 6 }).status);
-	backend.revertPrepareResult.result.successfulVersion = 7;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Succeeded, 7 }, {} });
 	const auto succeeded = coordinator.Revert({ .operation = { .operationId = "revert" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, succeeded.status);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
-	EXPECT_EQ(1, backend.applyRevertCalls);
-	EXPECT_EQ(1, backend.finalizeRevertCalls);
-	EXPECT_EQ(0, backend.rollbackRevertCalls);
-	EXPECT_TRUE(backend.nativeRevertApplied);
-	EXPECT_TRUE(backend.nativeRevertFinalized);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::RollbackRevert));
+	EXPECT_TRUE(backend.Applied());
+	EXPECT_TRUE(backend.Finalized());
+	ASSERT_TRUE(backend.LastApplyRevertTransaction() && backend.LastFinalizeRevertTransaction());
+	EXPECT_EQ(backend.LastApplyRevertTransaction()->value, backend.LastFinalizeRevertTransaction()->value);
 	EXPECT_FALSE(OnlyDocument(core).dirty);
 	EXPECT_EQ(7U, OnlyDocument(core).documentRevision);
 
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit-again" }, .inputId = "input", .version = 8 }).status);
-	backend.revertPrepareResult.result.successfulVersion = 7;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Succeeded, 7 }, {} });
 	const auto rewind = coordinator.Revert({ .operation = { .operationId = "revert-rewind" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, rewind.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::BackendVersionMismatch, rewind.reason);
-	EXPECT_EQ(2, backend.prepareRevertCalls);
-	EXPECT_EQ(1, backend.applyRevertCalls);
-	EXPECT_EQ(1, backend.finalizeRevertCalls);
-	EXPECT_EQ(1, backend.rollbackRevertCalls);
+	EXPECT_EQ(2, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::RollbackRevert));
 	EXPECT_TRUE(OnlyDocument(core).dirty);
 	EXPECT_EQ(8U, OnlyDocument(core).documentRevision);
 }
@@ -474,17 +611,17 @@ TEST(EditorWorkingCopyCoordinator, RevertPrepareFailureLeavesCoreAndNativeUntouc
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 3 }).status);
 	const auto before = core.Snapshot();
-	backend.revertPrepareResult.result.status = EEditorWorkingCopyBackendStatus::Failed;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Failed, 0 }, {} });
 
 	const auto failed = coordinator.Revert({ .operation = { .operationId = "revert-prepare-fail" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Failed, failed.status);
 	EXPECT_EQ(before.revision, core.Snapshot().revision);
 	EXPECT_TRUE(OnlyDocument(core).dirty);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
-	EXPECT_EQ(0, backend.applyRevertCalls);
-	EXPECT_EQ(0, backend.finalizeRevertCalls);
-	EXPECT_EQ(0, backend.rollbackRevertCalls);
-	EXPECT_FALSE(backend.nativeRevertApplied);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::RollbackRevert));
+	EXPECT_FALSE(backend.Applied());
 }
 
 TEST(EditorWorkingCopyCoordinator, RevertNativeApplyFailureDiscardsTheStageWithoutChangingCoreOrNative)
@@ -496,19 +633,19 @@ TEST(EditorWorkingCopyCoordinator, RevertNativeApplyFailureDiscardsTheStageWitho
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 3 }).status);
 	const auto before = core.Snapshot();
-	backend.revertPrepareResult.result.successfulVersion = 4;
-	backend.revertApplyStatus = EEditorWorkingCopyBackendRevertApplyStatus::TargetChanged;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Succeeded, 4 }, {} });
+	backend.RejectApply();
 
 	const auto failed = coordinator.Revert({ .operation = { .operationId = "revert-apply-fail" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Failed, failed.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::BackendApplyFailed, failed.reason);
 	EXPECT_EQ(before.revision, core.Snapshot().revision);
 	EXPECT_TRUE(OnlyDocument(core).dirty);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
-	EXPECT_EQ(1, backend.applyRevertCalls);
-	EXPECT_EQ(0, backend.finalizeRevertCalls);
-	EXPECT_EQ(1, backend.rollbackRevertCalls);
-	EXPECT_FALSE(backend.nativeRevertApplied);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::RollbackRevert));
+	EXPECT_FALSE(backend.Applied());
 }
 
 TEST(EditorWorkingCopyCoordinator, RevertCoreStaleConflictRollsBackTheExactAppliedNativeTransaction)
@@ -519,7 +656,7 @@ TEST(EditorWorkingCopyCoordinator, RevertCoreStaleConflictRollsBackTheExactAppli
 	Open(core, ResourceIdentity(L"file:///C:/workspace/revert-core-conflict.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 3 }).status);
-	backend.revertPrepareResult.result.successfulVersion = 4;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Succeeded, 4 }, {} });
 	backend.onApplyRevert = [&coordinator](EditorWorkingCopyRevertTransaction) {
 		EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 			coordinator.SetDirty({ .operation = { .operationId = "edit-during-revert" }, .inputId = "input", .version = 5 }).status);
@@ -530,11 +667,13 @@ TEST(EditorWorkingCopyCoordinator, RevertCoreStaleConflictRollsBackTheExactAppli
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::RevisionConflict, conflict.reason);
 	EXPECT_TRUE(OnlyDocument(core).dirty);
 	EXPECT_EQ(5U, OnlyDocument(core).documentRevision);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
-	EXPECT_EQ(1, backend.applyRevertCalls);
-	EXPECT_EQ(0, backend.finalizeRevertCalls);
-	EXPECT_EQ(1, backend.rollbackRevertCalls);
-	EXPECT_FALSE(backend.nativeRevertApplied);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::ApplyRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::RollbackRevert));
+	EXPECT_FALSE(backend.Applied());
+	ASSERT_TRUE(backend.LastApplyRevertTransaction() && backend.LastRollbackRevertTransaction());
+	EXPECT_EQ(backend.LastApplyRevertTransaction()->value, backend.LastRollbackRevertTransaction()->value);
 	EXPECT_EQ(EEditorWorkingCopyState::Conflict, coordinator.Snapshot().workingCopies.front().state);
 }
 
@@ -546,23 +685,24 @@ TEST(EditorWorkingCopyCoordinator, RevertPreparationCannotReenterAndTheOwningOpe
 	Open(core, ResourceIdentity(L"file:///C:/workspace/revert-reentrant.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 3 }).status);
-	backend.revertPrepareResult.result.successfulVersion = 4;
-	EditorWorkingCopyOperationResult reentrant;
+	backend.ReplyToRevert({ { EEditorWorkingCopyBackendStatus::Succeeded, 4 }, {} });
+	std::optional<EditorWorkingCopyOperationResult> reentrant;
 	backend.onPrepareRevert = [&coordinator, &reentrant](const EditorWorkingCopyBackendRequest&) {
-		reentrant = coordinator.Revert({ .operation = { .operationId = "revert" }, .inputId = "input" });
+		reentrant.emplace(coordinator.Revert({ .operation = { .operationId = "revert" }, .inputId = "input" }));
 	};
 
 	const auto succeeded = coordinator.Revert({ .operation = { .operationId = "revert" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, succeeded.status);
-	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, reentrant.status);
-	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationInProgress, reentrant.reason);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
+	ASSERT_TRUE(reentrant);
+	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, reentrant->status);
+	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationInProgress, reentrant->reason);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
 	const auto replay = coordinator.Revert({ .operation = { .operationId = "revert" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, replay.status);
 	EXPECT_TRUE(replay.replayed);
-	EXPECT_EQ(1, backend.prepareRevertCalls);
-	EXPECT_EQ(1, backend.finalizeRevertCalls);
-	EXPECT_EQ(0, backend.rollbackRevertCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::PrepareRevert));
+	EXPECT_EQ(1, backend.Calls(Effect::FinalizeRevert));
+	EXPECT_EQ(0, backend.Calls(Effect::RollbackRevert));
 }
 
 TEST(EditorWorkingCopyCoordinator, EffectfulBackendCallbacksCannotReenterTheSameWorkingCopy)
@@ -573,22 +713,32 @@ TEST(EditorWorkingCopyCoordinator, EffectfulBackendCallbacksCannotReenterTheSame
 	Open(core, ResourceIdentity(L"file:///C:/workspace/reentrant.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 1 }).status);
-	backend.saveResult.successfulVersion = 1;
-	EditorWorkingCopyOperationResult reentrant;
-	backend.onSave = [&coordinator, &reentrant](const EditorWorkingCopyBackendRequest&) {
-		reentrant = coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" });
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 1 });
+	std::optional<EditorWorkingCopyOperationResult> reentrant, competing, staleRetry, missingRetry, nestedEdit;
+	backend.onSave = [&](const EditorWorkingCopyBackendRequest&) {
+		reentrant.emplace(coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" }));
+		competing.emplace(coordinator.Close({ .operation = { .operationId = "close" }, .inputId = "input" }));
+		staleRetry.emplace(coordinator.Save({ .operation = { .operationId = "save", .expectedModelRevision = 0 }, .inputId = "input" }));
+		missingRetry.emplace(coordinator.Close({ .operation = { .operationId = "save" }, .inputId = "missing" }));
+		nestedEdit.emplace(coordinator.SetDirty({ .operation = { .operationId = "save" }, .inputId = "input", .version = 2 }));
 	};
 
 	const auto saved = coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, saved.status);
-	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, reentrant.status);
-	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationInProgress, reentrant.reason);
-	EXPECT_EQ(1, backend.saveCalls);
+	for (const auto* retry : { &reentrant, &staleRetry, &missingRetry, &nestedEdit, &competing }) {
+		ASSERT_TRUE(retry->has_value());
+		EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, retry->value().status);
+		EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationInProgress, retry->value().reason);
+		EXPECT_FALSE(retry->value().replayed);
+	}
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
+	EXPECT_EQ(0, backend.Calls(Effect::PrepareClose));
+	EXPECT_TRUE(coordinator.Close({ .operation = { .operationId = "close" }, .inputId = "input" }).replayed);
 	EXPECT_FALSE(OnlyDocument(core).dirty);
 	const auto replay = coordinator.Save({ .operation = { .operationId = "save" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, replay.status);
 	EXPECT_TRUE(replay.replayed);
-	EXPECT_EQ(1, backend.saveCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
 }
 
 TEST(EditorWorkingCopyCoordinator, ClosePreparationIsAtomicAndLastCloseProducesTheLegitimateZeroInputState)
@@ -597,23 +747,23 @@ TEST(EditorWorkingCopyCoordinator, ClosePreparationIsAtomicAndLastCloseProducesT
 	FakeWorkingCopyBackend backend;
 	EditorWorkingCopyCoordinator coordinator(core, backend);
 	Open(core, ResourceIdentity(L"file:///C:/workspace/close.txt"));
-	backend.closeResult.status = EEditorWorkingCopyBackendStatus::Failed;
+	backend.ReplyToClose({ EEditorWorkingCopyBackendStatus::Failed, 0 });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Failed,
 		coordinator.Close({ .operation = { .operationId = "close-fail" }, .inputId = "input" }).status);
 	EXPECT_EQ(EEditorWorkingCopyState::Error, coordinator.Snapshot().workingCopies.front().state);
-	backend.closeResult.status = EEditorWorkingCopyBackendStatus::Cancelled;
+	backend.ReplyToClose({ EEditorWorkingCopyBackendStatus::Cancelled, 0 });
 	const auto cancelled = coordinator.Close({ .operation = { .operationId = "close-cancel" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Cancelled, cancelled.status);
 	EXPECT_EQ(1U, core.Snapshot().group.inputs.size());
-	EXPECT_EQ(0, backend.commitCloseCalls);
+	EXPECT_EQ(0, backend.Calls(Effect::CommitClose));
 	EXPECT_EQ(EEditorWorkingCopyState::Saved, coordinator.Snapshot().workingCopies.front().state);
 
-	backend.closeResult.status = EEditorWorkingCopyBackendStatus::Succeeded;
+	backend.ReplyToClose({ EEditorWorkingCopyBackendStatus::Succeeded, 0 });
 	const auto closed = coordinator.Close({ .operation = { .operationId = "close" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, closed.status);
 	EXPECT_TRUE(core.Snapshot().group.inputs.empty());
 	EXPECT_FALSE(core.Snapshot().group.activeInputId);
-	EXPECT_EQ(1, backend.commitCloseCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::CommitClose));
 }
 
 TEST(EditorWorkingCopyCoordinator, CloseDispositionIsForwardedAndPartOfTheReplayFingerprint)
@@ -627,10 +777,10 @@ TEST(EditorWorkingCopyCoordinator, CloseDispositionIsForwardedAndPartOfTheReplay
 		.disposition = EEditorWorkingCopyCloseDisposition::DisposeWindow };
 	const auto closed = coordinator.Close(closeWindow);
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, closed.status);
-	ASSERT_TRUE(backend.lastPrepareCloseRequest);
-	ASSERT_TRUE(backend.lastCommitCloseRequest);
-	EXPECT_EQ(EEditorWorkingCopyCloseDisposition::DisposeWindow, backend.lastPrepareCloseRequest->closeDisposition);
-	EXPECT_EQ(EEditorWorkingCopyCloseDisposition::DisposeWindow, backend.lastCommitCloseRequest->closeDisposition);
+	ASSERT_TRUE(backend.LastPrepareCloseRequest());
+	ASSERT_TRUE(backend.LastCommitCloseRequest());
+	EXPECT_EQ(EEditorWorkingCopyCloseDisposition::DisposeWindow, backend.LastPrepareCloseRequest()->closeDisposition);
+	EXPECT_EQ(EEditorWorkingCopyCloseDisposition::DisposeWindow, backend.LastCommitCloseRequest()->closeDisposition);
 
 	const auto conflictingReplay = coordinator.Close({ .operation = { .operationId = "close-window" }, .inputId = "input",
 		.disposition = EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument });
@@ -644,15 +794,22 @@ TEST(EditorWorkingCopyCoordinator, ReplaysExactOperationsAndConflictsOnOperation
 	FakeWorkingCopyBackend backend;
 	EditorWorkingCopyCoordinator coordinator(core, backend, 2);
 	Open(core, ResourceIdentity(L"file:///C:/workspace/replay.txt"));
-	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
-		coordinator.SetDirty({ .operation = { .operationId = "edit" }, .inputId = "input", .version = 1 }).status);
-	backend.saveResult.successfulVersion = 1;
+	const SetWorkingCopyDirtyRequest edit{ .operation = { .operationId = "edit" }, .inputId = "input", .version = 1 };
+	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, coordinator.SetDirty(edit).status);
+	EXPECT_TRUE(coordinator.SetDirty(edit).replayed);
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Succeeded, 1 });
 	const SaveWorkingCopyRequest request{ .operation = { .operationId = "same" }, .inputId = "input" };
 	const auto first = coordinator.Save(request);
 	const auto replay = coordinator.Save(request);
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, first.status);
 	EXPECT_TRUE(replay.replayed);
-	EXPECT_EQ(1, backend.saveCalls);
+	EXPECT_EQ(1, backend.Calls(Effect::Save));
+	const SaveWorkingCopyRequest differentRevision{
+		.operation = { request.operation.operationId, (std::numeric_limits<std::uint64_t>::max)() },
+		.inputId = request.inputId, .options = request.options,
+	};
+	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, coordinator.Save(differentRevision).reason);
+	EXPECT_TRUE(coordinator.SetDirty(edit).replayed);
 	const auto conflict = coordinator.Revert({ .operation = { .operationId = "same" }, .inputId = "input" });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict, conflict.status);
 	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, conflict.reason);
@@ -672,7 +829,7 @@ TEST(EditorWorkingCopyCoordinator, EveryPublicFailureBranchIsTerminalWithoutAVis
 	Open(core, ResourceIdentity(L"file:///C:/workspace/terminal.txt"));
 	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded,
 		coordinator.SetDirty({ .operation = { .operationId = "terminal-edit" }, .inputId = "input", .version = 1 }).status);
-	backend.saveResult.status = EEditorWorkingCopyBackendStatus::Unsupported;
+	backend.ReplyToSave({ EEditorWorkingCopyBackendStatus::Unsupported, 0 });
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Unsupported,
 		coordinator.Save({ .operation = { .operationId = "unsupported" }, .inputId = "input" }).status);
 	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Conflict,

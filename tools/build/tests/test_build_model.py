@@ -1112,6 +1112,28 @@ class ManifestTests(unittest.TestCase):
         self.assertNotIn("/INCREMENTAL", mingw)
         self.assertNotIn("/MAP:", mingw)
 
+    def test_editor_pch_keeps_transitive_header_dependencies(self):
+        # CMake generates cmake_pch.hxx with "#pragma GCC system_header".
+        # Filtering system headers also drops our own headers included via the PCH.
+        cmake = (REPO_ROOT / "src/main/cmake/sakura.cmake").read_text(encoding="utf-8")
+        commands = re.sub(r"#[^\n]*", "", cmake)
+        self.assertNotRegex(commands, r"(?<![\w-])-MMD?\b")
+
+    def test_editor_glob_excludes_standalone_executable_sources(self):
+        graph = load_semantic_graph(REPO_ROOT)
+        cmake = (REPO_ROOT / "src/main/cmake/sakura.cmake").read_text(encoding="utf-8")
+        glob = cmake.index("file(GLOB_RECURSE SOURCES")
+        core = cmake.index("add_library(sakura_core", glob)
+        removals = re.findall(r"list\(REMOVE_ITEM\s+SOURCES\s+([^)]*)\)", cmake[glob:core])
+        excluded = set(re.findall(r'"\$\{CMAKE_SOURCE_DIR\}/([^"]+)"', " ".join(removals)))
+        for component in graph.components.values():
+            if component.build_definition != "generated" or component.kind != "executable":
+                continue
+            for source in component.sources:
+                if source.startswith(("sakura_core/", "src/main/cpp/")) and source.endswith(".cpp"):
+                    with self.subTest(component=component.id, source=source):
+                        self.assertIn(source, excluded)
+
     def test_legacy_consumer_projection_replaces_embedded_source_and_rolls_back(self):
         with RepositoryFixture() as (root, manifest):
             value, profiles = generated_dual_backend_data(root)
@@ -2115,6 +2137,44 @@ class TestInventoryTests(unittest.TestCase):
             "  Value/1  # GetParam() = 'ordinary'\n", "tests1")
         self.assertEqual(["Suite.Value/0", "Suite.Value/1"],
                          [item["runtime"]["selector"] for item in tests])
+
+    def test_runtime_refresh_enables_only_explicitly_remapped_disabled_tests(self):
+        old = parse_gtest_list("Suite.\n  DISABLED_Case\n", "tests1")
+        stable_id = old[0]["test_id"]
+        inventory = {
+            "schema_version": 1,
+            "inventory_id": "enable",
+            "source_revision": "a",
+            "source_dirty": False,
+            "discovery": {"framework": "googletest", "executable": "old.exe", "arguments": ["--gtest_list_tests"], "executable_sha256": "0" * 64},
+            "test_count": 1,
+            "disabled_count": 1,
+            "guarantee_fingerprint": guarantee_fingerprint(old),
+            "tests": old,
+        }
+
+        def refresh(source, name, enable=()):
+            current = {
+                "discovery": {"executable": "new.exe", "executable_sha256": "1" * 64},
+                "tests": parse_gtest_list(f"Suite.\n  {name}\n", "tests1"),
+            }
+            with patch.object(test_inventory_module, "collect_gtest_inventory", return_value=current):
+                return refresh_runtime_mappings(
+                    source, {"tests1": Path("new.exe")}, {stable_id: ("tests1", f"Suite.{name}")},
+                    Path.cwd(), "b", True, 1, enable=enable,
+                )
+
+        with self.assertRaisesRegex(TestInventoryError, "changed status"):
+            refresh(inventory, "Case")
+        updated, report = refresh(inventory, "Case", [stable_id])
+        self.assertEqual([stable_id], report["enabled"])
+        self.assertEqual(stable_id, updated["tests"][0]["test_id"])
+        self.assertEqual(0, updated["disabled_count"])
+        with self.assertRaisesRegex(TestInventoryError, "changed status"):
+            refresh(updated, "DISABLED_Case", [stable_id])
+        for stale in ([stable_id], ["unknown"]):
+            with self.assertRaisesRegex(TestInventoryError, "disabled-to-enabled"):
+                refresh(updated, "Case", stale)
 
     def test_runtime_refresh_retires_only_tests_that_are_gone(self):
         old_tests = parse_gtest_list("Suite.\n  Deleted\n  Live\n", "leaf-tests")

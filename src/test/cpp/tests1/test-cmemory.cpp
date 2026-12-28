@@ -31,7 +31,7 @@ TEST(CMemory, CheckEmpty)
 
 	// インスタンス化しただけ
 	// → バッファサイズが 0 であることを確認する。
-	EXPECT_EQ(0, memory.capacity());
+	EXPECT_EQ(0, memory.GetRawCapacity());
 
 	// インスタンス化しただけ
 	// → データサイズが 0 であることを確認する。

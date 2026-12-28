@@ -9,9 +9,8 @@
 #include <sakura/storage/StorageTypes.h>
 
 #include <cstdint>
-#include <map>
+#include <memory>
 #include <optional>
-#include <shared_mutex>
 
 namespace platform::storage {
 
@@ -30,6 +29,8 @@ namespace platform::storage {
 */
 class CStorageSnapshotCache final {
 public:
+	CStorageSnapshotCache();
+	~CStorageSnapshotCache();
 	void Replace(StorageSnapshot snapshot);
 	[[nodiscard]] EStorageChangeApplyStatus Apply(const StorageChangeBatch& batch);
 	[[nodiscard]] std::optional<StorageEntry> Find(const StorageAddress& address) const;
@@ -39,12 +40,8 @@ public:
 	[[nodiscard]] bool Matches(std::uint64_t generation, std::uint64_t revision) const;
 
 private:
-	// All cache state is observed and replaced atomically at an operation
-	// boundary. Entries leave this class only as value copies.
-	mutable std::shared_mutex m_mutex;
-	std::uint64_t m_generation = 0;
-	std::uint64_t m_revision = 0;
-	std::map<StorageAddress, StorageEntry> m_entries;
+	class State;
+	const std::unique_ptr<State> m_state;
 };
 
 } // namespace platform::storage

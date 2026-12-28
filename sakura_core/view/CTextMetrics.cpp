@@ -31,10 +31,13 @@ void CTextMetrics::Update(HDC hdc, HFONT hFont, int nLineSpace, int nColmSpace)
 	// KB145994
 	// tmAveCharWidth は不正確(半角か全角なのかも不明な値を返す)
 	// ただしこのコードはカーニングの影響を受ける
-	auto hFontOld = (HFONT)::SelectObject( hdc, hFont );
-	SIZE  sz;
-	GetTextExtentPoint32(hdc, L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 52, &sz);
-	::SelectObject( hdc, hFontOld );
+	if (!hdc) return;
+	auto hFontOld = hFont ? ::SelectObject(hdc, hFont) : nullptr;
+	if (hFont && !hFontOld) return;
+	SIZE sz{};
+	const auto measured = ::GetTextExtentPoint32W(hdc, L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 52, &sz);
+	if (hFontOld) ::SelectObject(hdc, hFontOld);
+	if (!measured || sz.cx <= 0 || sz.cy <= 0) return;
 
 	m_nCharWidth = (sz.cx / 26 + 1) / 2;
 	if( nLineSpace < 0 ){
@@ -44,6 +47,8 @@ void CTextMetrics::Update(HDC hdc, HFONT hFont, int nLineSpace, int nColmSpace)
 		m_nCharHeight = sz.cy;
 	}
 	m_nDxBasis = m_nCharWidth + nColmSpace;
+	// Preserve signed spacing. Only a zero advance cannot be a column divisor.
+	if (m_nDxBasis == 0) m_nDxBasis = 1;
 	std::fill(m_anHankakuDx.begin(), m_anHankakuDx.end(), m_nDxBasis);
 	m_nDyBasis = std::max(1, static_cast<int>(sz.cy) + nLineSpace);
 }

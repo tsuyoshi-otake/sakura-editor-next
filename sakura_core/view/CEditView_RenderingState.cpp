@@ -109,26 +109,19 @@ EditViewRenderResult CEditViewRenderState::Result(
 EditViewRenderResult CEditViewRenderState::MapSurfaceResult(
 	const workbench::rendering::FrameSurfaceAdapterResult& result) const noexcept
 {
-	EditViewRenderResult mapped{
+	return {
 		.status = ToEditStatus(result.status),
 		.phase = ToEditPhase(result.phase),
+		.ticket = result.ticket
+			? std::optional{EditViewRenderTicket{ *result.ticket, m_damageGeneration }}
+			: std::nullopt,
 	};
-	if( result.ticket ) {
-		EditViewRenderTicket ticket{
-			.surface = *result.ticket,
-			.generation = m_damageGeneration,
-		};
-		mapped.ticket = ticket;
-	}
-	return mapped;
 }
 
 EditViewRenderResult CEditViewRenderState::Open(
-	const std::string_view hostId, const bool visible,
-	std::uint64_t surfaceLifetimeEpoch, const std::uint64_t layoutEpoch,
-	const std::uint64_t deviceEpoch,
-	const std::uint64_t contentGeneration) noexcept
+	const EditViewRegistration& registration) noexcept
 {
+	auto surfaceLifetimeEpoch = registration.lifetime;
 	if( surfaceLifetimeEpoch == 0 ) {
 		if( IsAtMaximum(m_lastLifetimeEpoch) ) {
 			return Result(EEditViewRenderStatus::Exhausted);
@@ -136,16 +129,16 @@ EditViewRenderResult CEditViewRenderState::Open(
 		surfaceLifetimeEpoch = m_lastLifetimeEpoch + 1;
 	}
 	const auto result = m_surface.Open(
-		hostId, visible, surfaceLifetimeEpoch, layoutEpoch, deviceEpoch,
-		contentGeneration);
+		registration.hostId, registration.visible, surfaceLifetimeEpoch,
+		registration.layout, registration.device, registration.content);
 	if( !result.Accepted() ) {
 		return MapSurfaceResult(result);
 	}
 
 	m_lastLifetimeEpoch = surfaceLifetimeEpoch;
-	m_layoutEpoch = layoutEpoch;
-	m_deviceEpoch = deviceEpoch;
-	m_contentGeneration = contentGeneration;
+	m_layoutEpoch = registration.layout;
+	m_deviceEpoch = registration.device;
+	m_contentGeneration = registration.content;
 	m_requestId = 0;
 	m_pending.reset();
 	m_damageGeneration.fill(1);
@@ -359,7 +352,7 @@ EditViewRenderResult CEditViewRenderState::RequestFrame() noexcept
 		m_requestId = request.requestId;
 		const auto mapped = MapSurfaceResult(result);
 		if( mapped.ticket ) {
-			m_pending = *mapped.ticket;
+			m_pending.emplace(*mapped.ticket);
 		}
 		return mapped;
 	}
@@ -369,7 +362,7 @@ EditViewRenderResult CEditViewRenderState::RequestFrame() noexcept
 bool CEditViewRenderState::IsCurrent(
 	const EditViewRenderTicket& ticket) const noexcept
 {
-	return ticket.IsValid() && m_pending && *m_pending == ticket
+	return ticket.IsValid() && m_pending && m_pending->MatchesPaint(ticket)
 		&& m_pendingDamage != kEditViewDamageNone
 		&& m_surface.IsCurrent(ticket.surface)
 		&& ticket.generation == m_damageGeneration;

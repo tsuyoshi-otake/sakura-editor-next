@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -30,35 +31,69 @@ enum class EGitStatusRefreshDisposition : std::uint8_t {
 [[nodiscard]] EGitStatusRefreshDisposition ClassifyGitStatusRefresh(
 	EGitExecutionStatus status) noexcept;
 
-struct GitChange {
-	wchar_t status = L'M';
-	std::wstring path;
-	//! Porcelain-v2 XY status. `indexStatus` describes HEAD -> index and
-	//! `worktreeStatus` describes index -> worktree, matching Git's two-area
-	//! source-control model.
-	wchar_t indexStatus = L'.';
-	wchar_t worktreeStatus = L'.';
-	bool untracked = false;
-	bool conflicted = false;
-	std::wstring originalPath;
+//! A porcelain-v2 change owns both XY columns and, for renames, both
+//! names. An untracked entry is encoded by ?? and never needs a second flag.
+class GitChange final {
+public:
+	GitChange(std::wstring path, wchar_t index, wchar_t worktree, bool conflicted = false,
+		std::wstring originalPath = {})
+		: m_path(std::move(path)), m_originalPath(std::move(originalPath)),
+		m_index(index), m_worktree(worktree), m_conflicted(conflicted) {}
 
-	[[nodiscard]] bool operator==(const GitChange&) const = default;
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+	[[nodiscard]] const std::wstring& OriginalPath() const noexcept { return m_originalPath; }
+	//! IndexStatus describes HEAD -> index, WorktreeStatus the index -> worktree.
+	[[nodiscard]] wchar_t IndexStatus() const noexcept { return m_index; }
+	[[nodiscard]] wchar_t WorktreeStatus() const noexcept { return m_worktree; }
+	[[nodiscard]] bool Untracked() const noexcept { return m_index == L'?' && m_worktree == L'?'; }
+	[[nodiscard]] bool Conflicted() const noexcept { return m_conflicted; }
+	[[nodiscard]] bool operator==(const GitChange& other) const noexcept
+	{
+		return m_index == other.m_index && m_worktree == other.m_worktree
+			&& m_conflicted == other.m_conflicted && m_path == other.m_path && m_originalPath == other.m_originalPath;
+	}
+
+private:
+	std::wstring m_path;
+	std::wstring m_originalPath;
+	wchar_t m_index;
+	wchar_t m_worktree;
+	bool m_conflicted;
 };
 
-struct GitScmState {
-	bool repository = false;
-	//! `Branch.name`. Empty in a detached HEAD, exactly as upstream leaves
-	//! `HEAD.name` undefined there; the short `commit` is what names HEAD then.
-	std::wstring branch;
-	//! `Branch.commit`, from `# branch.oid`. Empty before the first commit,
-	//! where porcelain v2 reports the literal `(initial)`.
-	std::wstring commit;
-	std::wstring upstream;
-	int ahead = 0;
-	int behind = 0;
-	std::vector<GitChange> changes;
+//! Branch, divergence and changed paths come from a single status reply.
+//! Consumers replace the entire snapshot and cannot splice two revisions.
+class GitScmState final {
+public:
+	GitScmState() = default;
+	GitScmState(bool repository, std::wstring branch, std::wstring commit, std::wstring upstream,
+		int ahead, int behind, std::vector<GitChange> changes)
+		: m_repository(repository), m_branch(std::move(branch)), m_commit(std::move(commit)),
+		m_upstream(std::move(upstream)), m_ahead(ahead), m_behind(behind), m_changes(std::move(changes)) {}
 
-	[[nodiscard]] bool operator==(const GitScmState&) const = default;
+	[[nodiscard]] bool IsRepository() const noexcept { return m_repository; }
+	//! A detached HEAD has no branch. An unborn HEAD has no commit.
+	[[nodiscard]] const std::wstring& Branch() const noexcept { return m_branch; }
+	[[nodiscard]] const std::wstring& Commit() const noexcept { return m_commit; }
+	[[nodiscard]] const std::wstring& Upstream() const noexcept { return m_upstream; }
+	[[nodiscard]] int Ahead() const noexcept { return m_ahead; }
+	[[nodiscard]] int Behind() const noexcept { return m_behind; }
+	[[nodiscard]] const std::vector<GitChange>& Changes() const noexcept { return m_changes; }
+	[[nodiscard]] bool operator==(const GitScmState& other) const noexcept
+	{
+		return m_repository == other.m_repository && m_branch == other.m_branch && m_commit == other.m_commit
+			&& m_upstream == other.m_upstream && m_ahead == other.m_ahead && m_behind == other.m_behind
+			&& m_changes == other.m_changes;
+	}
+
+private:
+	bool m_repository{};
+	std::wstring m_branch;
+	std::wstring m_commit;
+	std::wstring m_upstream;
+	int m_ahead{};
+	int m_behind{};
+	std::vector<GitChange> m_changes;
 };
 
 [[nodiscard]] GitScmState ParsePorcelainV2(std::string_view bytes);

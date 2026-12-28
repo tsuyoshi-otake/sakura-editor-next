@@ -6,6 +6,7 @@
 */
 #include "CAtomicFileStorageService.h"
 #include <sakura/storage/StorageAuthorityFactory.h>
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/security/CurrentUserSecurityAttributes.h>
 
 #include <Windows.h>
@@ -14,9 +15,11 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <limits>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
+#include <utility>
 #include <type_traits>
 
 namespace platform::storage {
@@ -100,71 +103,78 @@ bool IsStatus(std::uint8_t value) noexcept { return value <= static_cast<std::ui
 
 bool AppendAddress(std::vector<std::uint8_t>& output, const StorageAddress& address)
 {
-	return address.IsValid() && !IsSecretOwner(address.owner) &&
-		(Append<std::uint8_t>(output, static_cast<std::uint8_t>(address.scope)), true) &&
-		AppendString(output, address.scopeId) && AppendString(output, address.owner) && AppendString(output, address.key);
+	if (!address.IsValid() || IsSecretOwner(address.Owner())) return false;
+	Append<std::uint8_t>(output, static_cast<std::uint8_t>(address.Scope()));
+	return AppendString(output, address.ScopeId()) && AppendString(output, address.Owner()) && AppendString(output, address.Key());
 }
 
 bool ReadAddress(std::span<const std::uint8_t> input, std::size_t& offset, StorageAddress& address)
 {
 	std::uint8_t scope = 0;
 	if (!Read(input, offset, scope) || !IsScope(scope)) return false;
-	address.scope = static_cast<EStorageScope>(scope);
-	return ReadString(input, offset, address.scopeId) && ReadString(input, offset, address.owner) &&
-		ReadString(input, offset, address.key) && address.IsValid() && !IsSecretOwner(address.owner);
+	std::string scopeId, owner, key;
+	if (!ReadString(input, offset, scopeId) || !ReadString(input, offset, owner) ||
+		!ReadString(input, offset, key)) return false;
+	StorageAddress decoded{ static_cast<EStorageScope>(scope), std::move(scopeId), std::move(owner), std::move(key) };
+	if (!decoded.IsValid() || IsSecretOwner(decoded.Owner())) return false;
+	address = std::move(decoded);
+	return true;
 }
 
 bool AppendEntry(std::vector<std::uint8_t>& output, const StorageEntry& entry)
 {
-	return AppendAddress(output, entry.address) && IsTarget(static_cast<std::uint8_t>(entry.target)) &&
-		(Append<std::uint8_t>(output, static_cast<std::uint8_t>(entry.target)), true) && AppendString(output, entry.value) &&
-		(Append<std::uint64_t>(output, entry.revision), true);
+	if (!AppendAddress(output, entry.Address()) || !IsTarget(static_cast<std::uint8_t>(entry.Target()))) return false;
+	Append<std::uint8_t>(output, static_cast<std::uint8_t>(entry.Target()));
+	if (!AppendString(output, entry.Value())) return false;
+	Append<std::uint64_t>(output, entry.Revision());
+	return true;
 }
 
 bool ReadEntry(std::span<const std::uint8_t> input, std::size_t& offset, StorageEntry& entry)
 {
-	std::uint8_t target = 0;
-	if (!ReadAddress(input, offset, entry.address) || !Read(input, offset, target) || !IsTarget(target) ||
-		!ReadString(input, offset, entry.value) || !Read(input, offset, entry.revision) || entry.revision == 0) return false;
-	entry.target = static_cast<EStorageTarget>(target);
+	StorageAddress address;
+	std::uint8_t target{};
+	std::string value;
+	std::uint64_t revision{};
+	if (!ReadAddress(input, offset, address) || !Read(input, offset, target) || !IsTarget(target) ||
+		!ReadString(input, offset, value) || !Read(input, offset, revision) || revision == 0) return false;
+	entry = { std::move(address), static_cast<EStorageTarget>(target), std::move(value), revision };
 	return true;
 }
 
 bool AppendMutation(std::vector<std::uint8_t>& output, const StorageMutation& mutation)
 {
-	if (!AppendAddress(output, mutation.address) || !IsTarget(static_cast<std::uint8_t>(mutation.target))) return false;
-	Append<std::uint8_t>(output, static_cast<std::uint8_t>(mutation.target));
-	Append<std::uint8_t>(output, mutation.value ? 1 : 0);
-	return !mutation.value || AppendString(output, *mutation.value);
+	if (!AppendAddress(output, mutation.Address()) || !IsTarget(static_cast<std::uint8_t>(mutation.Target()))) return false;
+	Append<std::uint8_t>(output, static_cast<std::uint8_t>(mutation.Target()));
+	Append<std::uint8_t>(output, mutation.Value() ? 1 : 0);
+	return !mutation.Value() || AppendString(output, *mutation.Value());
 }
 
 bool ReadMutation(std::span<const std::uint8_t> input, std::size_t& offset, StorageMutation& mutation)
 {
 	std::uint8_t target = 0;
 	std::uint8_t hasValue = 0;
-	if (!ReadAddress(input, offset, mutation.address) || !Read(input, offset, target) || !IsTarget(target) ||
+	StorageAddress address;
+	std::optional<std::string> value;
+	if (!ReadAddress(input, offset, address) || !Read(input, offset, target) || !IsTarget(target) ||
 		!Read(input, offset, hasValue) || hasValue > 1) return false;
-	mutation.target = static_cast<EStorageTarget>(target);
-	if (hasValue) {
-		std::string value;
-		if (!ReadString(input, offset, value)) return false;
-		mutation.value = std::move(value);
-	}
+	if (hasValue && !ReadString(input, offset, value.emplace())) return false;
+	mutation = { std::move(address), static_cast<EStorageTarget>(target), std::move(value) };
 	return true;
 }
 
 bool AppendBatch(std::vector<std::uint8_t>& output, const StorageChangeBatch& batch)
 {
-	if (batch.generation == 0 || batch.revision == 0 || batch.changes.size() > CAtomicFileStorageService::kMaximumItems) return false;
-	Append<std::uint64_t>(output, batch.generation);
-	Append<std::uint64_t>(output, batch.baseRevision);
-	Append<std::uint64_t>(output, batch.revision);
-	Append<std::uint32_t>(output, static_cast<std::uint32_t>(batch.changes.size()));
-	for (const auto& change : batch.changes) {
-		if (!AppendAddress(output, change.address) || !IsTarget(static_cast<std::uint8_t>(change.target))) return false;
-		Append<std::uint8_t>(output, static_cast<std::uint8_t>(change.target));
-		Append<std::uint8_t>(output, change.entry ? 1 : 0);
-		if (change.entry && !AppendEntry(output, *change.entry)) return false;
+	if (batch.Generation() == 0 || batch.Revision() == 0 || batch.Changes().size() > CAtomicFileStorageService::kMaximumItems) return false;
+	Append<std::uint64_t>(output, batch.Generation());
+	Append<std::uint64_t>(output, batch.BaseRevision());
+	Append<std::uint64_t>(output, batch.Revision());
+	Append<std::uint32_t>(output, static_cast<std::uint32_t>(batch.Changes().size()));
+	for (const auto& change : batch.Changes()) {
+		if (!AppendAddress(output, change.Address()) || !IsTarget(static_cast<std::uint8_t>(change.Target()))) return false;
+		Append<std::uint8_t>(output, static_cast<std::uint8_t>(change.Target()));
+		Append<std::uint8_t>(output, change.Entry() ? 1 : 0);
+		if (change.Entry() && !AppendEntry(output, *change.Entry())) return false;
 	}
 	return output.size() <= CAtomicFileStorageService::kMaximumPersistedBytes;
 }
@@ -177,24 +187,27 @@ bool FitsControlWire(const StorageChangeBatch& batch)
 
 bool ReadBatch(std::span<const std::uint8_t> input, std::size_t& offset, StorageChangeBatch& batch)
 {
+	std::uint64_t generation{}, baseRevision{}, revision{};
 	std::uint32_t count = 0;
-	if (!Read(input, offset, batch.generation) || batch.generation == 0 || !Read(input, offset, batch.baseRevision) ||
-		!Read(input, offset, batch.revision) || batch.revision == 0 || !Read(input, offset, count) ||
-		batch.baseRevision >= batch.revision || count > CAtomicFileStorageService::kMaximumItems) return false;
-	batch.changes.reserve(count);
+	if (!Read(input, offset, generation) || generation == 0 || !Read(input, offset, baseRevision) ||
+		!Read(input, offset, revision) || revision == 0 || !Read(input, offset, count) ||
+		baseRevision >= revision || count > CAtomicFileStorageService::kMaximumItems) return false;
+	std::vector<StorageChange> changes;
+	changes.reserve(count);
 	for (std::uint32_t i = 0; i < count; ++i) {
-		StorageChange change;
-		std::uint8_t target = 0, hasEntry = 0;
-		if (!ReadAddress(input, offset, change.address) || !Read(input, offset, target) || !IsTarget(target) ||
+		StorageAddress address;
+		std::uint8_t target{}, hasEntry{};
+		if (!ReadAddress(input, offset, address) || !Read(input, offset, target) || !IsTarget(target) ||
 			!Read(input, offset, hasEntry) || hasEntry > 1) return false;
-		change.target = static_cast<EStorageTarget>(target);
+		const auto storageTarget = static_cast<EStorageTarget>(target);
+		std::optional<StorageEntry> entry;
 		if (hasEntry) {
-			StorageEntry entry;
-			if (!ReadEntry(input, offset, entry) || !(entry.address == change.address) || entry.target != change.target) return false;
-			change.entry = std::move(entry);
+			if (!ReadEntry(input, offset, entry.emplace())) return false;
+			if (entry->Address() != address || entry->Target() != storageTarget) return false;
 		}
-		batch.changes.emplace_back(std::move(change));
+		changes.emplace_back(std::move(address), storageTarget, std::move(entry));
 	}
+	batch = { generation, baseRevision, revision, std::move(changes) };
 	return true;
 }
 
@@ -218,7 +231,7 @@ PACL CurrentUserDacl(platform::security::CurrentUserSecurityAttributes& security
 }
 
 bool RestrictPathToCurrentUser(const std::filesystem::path& path, platform::security::CurrentUserSecurityAttributes& security,
-	std::string& diagnostic) noexcept
+	std::string& diagnostic)
 {
 	PACL dacl = CurrentUserDacl(security);
 	if (!dacl) { diagnostic = "current-user storage DACL is unavailable"; return false; }
@@ -230,7 +243,7 @@ bool RestrictPathToCurrentUser(const std::filesystem::path& path, platform::secu
 }
 
 bool RestrictHandleToCurrentUser(HANDLE handle, platform::security::CurrentUserSecurityAttributes& security,
-	std::string& diagnostic) noexcept
+	std::string& diagnostic)
 {
 	PACL dacl = CurrentUserDacl(security);
 	if (!dacl) { diagnostic = "current-user storage DACL is unavailable"; return false; }
@@ -241,19 +254,49 @@ bool RestrictHandleToCurrentUser(HANDLE handle, platform::security::CurrentUserS
 	return false;
 }
 
+struct CloseFile {
+	void operator()(HANDLE handle) const noexcept { (void)::CloseHandle(handle); }
+};
+using NativeFile = std::unique_ptr<void, CloseFile>;
+
 class Win32WriterLock final : public IAtomicFileStorageWriterLock {
 public:
-	explicit Win32WriterLock(HANDLE value) noexcept : m_value(value) {}
+	explicit Win32WriterLock(NativeFile file) noexcept : m_file(std::move(file)) {}
 	~Win32WriterLock() override
 	{
-		if (m_value != INVALID_HANDLE_VALUE) {
-			OVERLAPPED overlapped{};
-			(void)::UnlockFileEx(m_value, 0, MAXDWORD, MAXDWORD, &overlapped);
-			::CloseHandle(m_value);
-		}
+		OVERLAPPED overlapped{};
+		(void)::UnlockFileEx(m_file.get(), 0, MAXDWORD, MAXDWORD, &overlapped);
 	}
 private:
-	HANDLE m_value = INVALID_HANDLE_VALUE;
+	NativeFile m_file;
+};
+
+// Own the path and handle as one replacement attempt. Even formatting an
+// error can allocate, so every unwind must close before deleting the file.
+class PendingReplacement final {
+public:
+	PendingReplacement(const std::filesystem::path& path, HANDLE file) noexcept
+		: m_path(path), m_file(file) {}
+	~PendingReplacement()
+	{
+		if (!m_committed) {
+			m_file.reset();
+			(void)::DeleteFileW(m_path.c_str());
+		}
+	}
+
+	[[nodiscard]] bool Commit(const std::filesystem::path& destination) noexcept
+	{
+		m_file.reset();
+		m_committed = ::MoveFileExW(m_path.c_str(), destination.c_str(),
+			MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+		return m_committed;
+	}
+
+private:
+	const std::filesystem::path& m_path;
+	NativeFile m_file;
+	bool m_committed{};
 };
 
 class Win32FileOperations final : public IAtomicFileStorageFileOperations {
@@ -283,18 +326,17 @@ public:
 			return { error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ? EAtomicFileStorageWriterLockStatus::Busy : EAtomicFileStorageWriterLockStatus::IoError,
 				nullptr, Error("Open storage writer lock", error) };
 		}
+		NativeFile writer(handle);
 		if (!RestrictHandleToCurrentUser(handle, security, diagnostic)) {
-			::CloseHandle(handle);
 			return { EAtomicFileStorageWriterLockStatus::IoError, nullptr, std::move(diagnostic) };
 		}
 		OVERLAPPED overlapped{};
 		if (!::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &overlapped)) {
 			const DWORD error = ::GetLastError();
-			::CloseHandle(handle);
 			return { error == ERROR_LOCK_VIOLATION || error == ERROR_SHARING_VIOLATION ? EAtomicFileStorageWriterLockStatus::Busy : EAtomicFileStorageWriterLockStatus::IoError,
 				nullptr, Error("Acquire storage writer lock", error) };
 		}
-		return { EAtomicFileStorageWriterLockStatus::Acquired, std::make_unique<Win32WriterLock>(handle), {} };
+		return { EAtomicFileStorageWriterLockStatus::Acquired, std::make_unique<Win32WriterLock>(std::move(writer)), {} };
 	}
 
 	bool ReadFile(const std::filesystem::path& path, std::vector<std::uint8_t>& bytes, bool& found, std::string& diagnostic) override
@@ -308,7 +350,7 @@ public:
 			diagnostic = Error("Open storage state", error);
 			return false;
 		}
-		struct File final { HANDLE value; ~File() { ::CloseHandle(value); } } file{ handle };
+		NativeFile file(handle);
 		LARGE_INTEGER size{};
 		if (!::GetFileSizeEx(handle, &size)) { diagnostic = Error("Read storage state size", ::GetLastError()); return false; }
 		if (size.QuadPart < 0 || size.QuadPart > static_cast<LONGLONG>(CAtomicFileStorageService::kMaximumPersistedBytes)) { diagnostic = "storage state exceeds maximum size"; return false; }
@@ -336,89 +378,41 @@ public:
 		const auto temporary = path.parent_path() / (path.filename().wstring() + L"." + suffix + L".tmp");
 		HANDLE handle = ::CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, security.Attributes(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (handle == INVALID_HANDLE_VALUE) { diagnostic = Error("Create storage temporary file", ::GetLastError()); return false; }
-		bool written = true;
+		PendingReplacement replacement(temporary, handle);
 		std::size_t offset = 0;
 		while (offset < bytes.size()) {
 			const DWORD wanted = static_cast<DWORD>((std::min)(bytes.size() - offset, static_cast<std::size_t>(1024 * 1024)));
 			DWORD count = 0;
-			if (!::WriteFile(handle, bytes.data() + offset, wanted, &count, nullptr) || count == 0) { diagnostic = Error("Write storage temporary file", ::GetLastError()); written = false; break; }
+			if (!::WriteFile(handle, bytes.data() + offset, wanted, &count, nullptr) || count == 0) { diagnostic = Error("Write storage temporary file", ::GetLastError()); return false; }
 			offset += count;
 		}
-		if (written && !::FlushFileBuffers(handle)) { diagnostic = Error("Flush storage temporary file", ::GetLastError()); written = false; }
-		::CloseHandle(handle);
-		if (!written) { (void)::DeleteFileW(temporary.c_str()); return false; }
-		if (!::MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+		if (!::FlushFileBuffers(handle)) { diagnostic = Error("Flush storage temporary file", ::GetLastError()); return false; }
+		if (!replacement.Commit(path)) {
 			diagnostic = Error("Commit storage state", ::GetLastError());
-			(void)::DeleteFileW(temporary.c_str());
 			return false;
 		}
 		return true;
 	}
 };
 
-struct SubscriptionSlot {
-	explicit SubscriptionSlot(StorageChangeCallback listener) : callback(std::move(listener)) {}
-	std::atomic_bool active = true;
-	StorageChangeCallback callback;
-};
-
-class Subscription final : public IStorageChangeSubscription {
-public:
-	Subscription(std::weak_ptr<CAtomicFileStorageService::SubscriptionState> state, std::uint64_t id) noexcept : m_state(std::move(state)), m_id(id) {}
-	~Subscription() override { Unsubscribe(); }
-	void Unsubscribe() noexcept override;
-	[[nodiscard]] bool IsSubscribed() const noexcept override;
-private:
-	std::weak_ptr<CAtomicFileStorageService::SubscriptionState> m_state;
-	std::uint64_t m_id = 0;
-};
-
 } // namespace
 
 struct CAtomicFileStorageService::CompletedOperation { StorageMutationRequest request; StorageMutationResult result; };
-struct CAtomicFileStorageService::SubscriptionState {
-	std::mutex mutex;
-	bool closed = false;
-	std::uint64_t nextId = 1;
-	std::map<std::uint64_t, std::shared_ptr<SubscriptionSlot>> slots;
+
+class CAtomicFileStorageService::State final {
+	friend class CAtomicFileStorageService;
+
+	// A transaction serializes Open/Apply/Close through the I/O boundary.
+	// Readers only pin the committed view, never the filesystem operations.
+	std::mutex writer;
+	std::shared_mutex view;
+	std::unique_ptr<IAtomicFileStorageWriterLock> writerLock;
+	bool persistedStateFound{};
+	std::uint64_t revision{};
+	std::map<StorageAddress, StorageEntry> entries;
+	std::map<std::string, CompletedOperation> completed;
+	std::deque<std::string> order;
 };
-
-namespace {
-
-void Subscription::Unsubscribe() noexcept
-{
-	try {
-		const auto state = m_state.lock();
-		if (!state || m_id == 0) { m_id = 0; return; }
-		std::scoped_lock lock(state->mutex);
-		if (const auto found = state->slots.find(m_id); found != state->slots.end()) { found->second->active.store(false); state->slots.erase(found); }
-		m_id = 0;
-	} catch (...) { m_id = 0; }
-}
-
-bool Subscription::IsSubscribed() const noexcept
-{
-	try {
-		const auto state = m_state.lock();
-		if (!state || m_id == 0) return false;
-		std::scoped_lock lock(state->mutex);
-		const auto found = state->slots.find(m_id);
-		return !state->closed && found != state->slots.end() && found->second->active.load();
-	} catch (...) { return false; }
-}
-
-void Deliver(const std::shared_ptr<CAtomicFileStorageService::SubscriptionState>& state, const StorageChangeBatch& batch)
-{
-	std::vector<std::shared_ptr<SubscriptionSlot>> slots;
-	{
-		std::scoped_lock lock(state->mutex);
-		if (state->closed) return;
-		for (const auto& [id, slot] : state->slots) { (void)id; slots.emplace_back(slot); }
-	}
-	for (const auto& slot : slots) if (slot->active.load()) try { slot->callback(batch); } catch (...) { }
-}
-
-} // namespace
 
 std::shared_ptr<IAtomicFileStorageFileOperations> CreateWin32AtomicFileStorageFileOperations()
 {
@@ -431,7 +425,7 @@ CAtomicFileStorageService::CAtomicFileStorageService(std::filesystem::path direc
 	, m_generation(generation == 0 ? 1 : generation)
 	, m_maxCompletedOperations((std::min)(kMaximumCompletedOperations, (std::max)(std::size_t{ 1 }, maxCompletedOperations)))
 	, m_fileOperations(fileOperations ? std::move(fileOperations) : CreateWin32AtomicFileStorageFileOperations())
-	, m_subscriptionState(std::make_shared<SubscriptionState>())
+	, m_state(std::make_unique<State>())
 {
 }
 
@@ -444,106 +438,122 @@ std::shared_ptr<IStorageAuthority> CreateAtomicFileStorageAuthority(
 CAtomicFileStorageService::~CAtomicFileStorageService()
 {
 	Close();
-	std::scoped_lock lock(m_subscriptionState->mutex);
-	m_subscriptionState->closed = true;
-	m_subscriptionState->slots.clear();
+	m_changes.Stop();
 }
 
 std::filesystem::path CAtomicFileStorageService::StatePath() const { return m_directory / L"storage-v1.bin"; }
 
 AtomicFileStorageOpenResult CAtomicFileStorageService::Open()
 {
-	std::scoped_lock lock(m_mutex);
-	if (m_open) return { EAtomicFileStorageOpenStatus::AlreadyOpen, {}, m_persistedStateFound };
-	if (m_directory.empty() || !m_fileOperations) return { EAtomicFileStorageOpenStatus::InvalidArgument, "storage directory and file operations are required" };
-	std::string diagnostic;
-	if (!m_fileOperations->PrepareDirectory(m_directory, diagnostic)) return { EAtomicFileStorageOpenStatus::IoError, std::move(diagnostic) };
-	auto writerLock = m_fileOperations->AcquireWriterLock(m_directory / L"storage-v1.lock");
-	if (writerLock.status != EAtomicFileStorageWriterLockStatus::Acquired || !writerLock.lock) {
-		return { writerLock.status == EAtomicFileStorageWriterLockStatus::Busy ? EAtomicFileStorageOpenStatus::WriterBusy : EAtomicFileStorageOpenStatus::IoError,
-			std::move(writerLock.diagnostic) };
-	}
-	m_writerLock = std::move(writerLock.lock);
-	std::vector<std::uint8_t> bytes;
-	bool found = false;
-	if (!m_fileOperations->ReadFile(StatePath(), bytes, found, diagnostic)) {
-		m_writerLock.reset();
-		return { diagnostic == "storage state exceeds maximum size" ? EAtomicFileStorageOpenStatus::CorruptData : EAtomicFileStorageOpenStatus::IoError, std::move(diagnostic) };
-	}
-	if (found) {
-		auto decoded = Decode(bytes);
-		decoded.persistedStateFound = true;
-		if (!decoded.Succeeded()) { m_writerLock.reset(); return decoded; }
-	}
-	m_persistedStateFound = found;
-	m_open = true;
-	return { EAtomicFileStorageOpenStatus::Opened, {}, found };
+	// Retain a candidate writer until the entire file validates. On every
+	// failure, release it outside the service locks, including when an
+	// injected filesystem operation throws after acquiring the writer.
+	std::unique_ptr<IAtomicFileStorageWriterLock> candidate;
+	std::lock_guard transaction(m_state->writer);
+	if (m_state->writerLock) return { EAtomicFileStorageOpenStatus::AlreadyOpen, {}, m_state->persistedStateFound };
+	return foundation::CallbackBoundary::Invoke([&]() -> AtomicFileStorageOpenResult {
+		if (m_directory.empty() || !m_fileOperations) {
+			return { EAtomicFileStorageOpenStatus::InvalidArgument, "storage directory and file operations are required" };
+		}
+		std::string diagnostic;
+		if (!m_fileOperations->PrepareDirectory(m_directory, diagnostic)) {
+			return { EAtomicFileStorageOpenStatus::IoError, std::move(diagnostic) };
+		}
+		auto writer = m_fileOperations->AcquireWriterLock(m_directory / L"storage-v1.lock");
+		candidate = std::move(writer).TakeLock();
+		if (writer.Status() != EAtomicFileStorageWriterLockStatus::Acquired || !candidate) {
+			return { writer.Status() == EAtomicFileStorageWriterLockStatus::Busy
+				? EAtomicFileStorageOpenStatus::WriterBusy : EAtomicFileStorageOpenStatus::IoError,
+				std::move(writer).TakeDiagnostic() };
+		}
+		std::vector<std::uint8_t> bytes;
+		bool found = false;
+		if (!m_fileOperations->ReadFile(StatePath(), bytes, found, diagnostic)) {
+			return { diagnostic == "storage state exceeds maximum size"
+				? EAtomicFileStorageOpenStatus::CorruptData : EAtomicFileStorageOpenStatus::IoError,
+				std::move(diagnostic) };
+		}
+		if (found) {
+			auto decoded = Decode(bytes);
+			if (!decoded.Succeeded()) return { decoded.Status(), decoded.Diagnostic(), true };
+		}
+		std::unique_lock publish(m_state->view);
+		m_state->persistedStateFound = found;
+		m_state->writerLock = std::move(candidate);
+		return { EAtomicFileStorageOpenStatus::Opened, {}, found };
+	}, []() noexcept { return AtomicFileStorageOpenResult{ EAtomicFileStorageOpenStatus::IoError, {} }; });
 }
 
 void CAtomicFileStorageService::Close() noexcept
 {
-	try {
-		std::scoped_lock lock(m_mutex);
-		m_open = false;
-		m_persistedStateFound = false;
-		m_writerLock.reset();
-		m_revision = 0;
-		m_entries.clear();
-		m_completedOperations.clear();
-		m_completedOperationOrder.clear();
-	} catch (...) { }
+	std::unique_ptr<IAtomicFileStorageWriterLock> retired;
+	std::lock_guard transaction(m_state->writer);
+	{
+		std::unique_lock publish(m_state->view);
+		retired = std::move(m_state->writerLock);
+		m_state->persistedStateFound = false;
+		m_state->revision = 0;
+		m_state->entries.clear();
+	}
+	m_state->completed.clear();
+	m_state->order.clear();
+	// The retired writer may reenter IsOpen or Snapshot during destruction.
 }
 
 bool CAtomicFileStorageService::IsOpen() const noexcept
 {
-	try { std::scoped_lock lock(m_mutex); return m_open; } catch (...) { return false; }
+	std::shared_lock lock(m_state->view);
+	return static_cast<bool>(m_state->writerLock);
 }
 
 StorageMutationResult CAtomicFileStorageService::ValidateRequest(const StorageMutationRequest& request) const
 {
-	if (request.operationId.empty() || request.operationId.size() > 256 || !IsBoundedString(request.operationId, false)) return { EStorageMutationStatus::Failed, m_revision, false, "storage operationId is invalid" };
-	if (request.mutations.empty() || request.mutations.size() > kMaximumItems) return { request.mutations.empty() ? EStorageMutationStatus::NotApplicable : EStorageMutationStatus::Failed, m_revision, false, "storage mutation batch has invalid item count" };
+	if (request.OperationId().empty() || request.OperationId().size() > 256 || !IsBoundedString(request.OperationId(), false)) return { EStorageMutationStatus::Failed, m_state->revision, false, "storage operationId is invalid" };
+	if (request.Mutations().empty() || request.Mutations().size() > kMaximumItems) return { request.Mutations().empty() ? EStorageMutationStatus::NotApplicable : EStorageMutationStatus::Failed, m_state->revision, false, "storage mutation batch has invalid item count" };
 	std::set<StorageAddress> addresses;
-	std::size_t requestBytes = sizeof(std::uint32_t) + request.operationId.size() + sizeof(std::uint8_t)
-		+ (request.expectedRevision ? sizeof(std::uint64_t) : 0) + sizeof(std::uint32_t);
-	for (const auto& mutation : request.mutations) {
-		if (!mutation.address.IsValid() || IsSecretOwner(mutation.address.owner) || !IsBoundedString(mutation.address.scopeId) ||
-			!IsBoundedString(mutation.address.owner, false) || !IsBoundedString(mutation.address.key, false) ||
-			!IsTarget(static_cast<std::uint8_t>(mutation.target)) || (mutation.value && !IsBoundedString(*mutation.value))) return { EStorageMutationStatus::Failed, m_revision, false, "storage address, target, or value is invalid" };
-		if (!addresses.emplace(mutation.address).second) return { EStorageMutationStatus::Failed, m_revision, false, "storage batch contains a duplicate address" };
-		requestBytes += 15 + mutation.address.scopeId.size() + mutation.address.owner.size() + mutation.address.key.size()
-			+ (mutation.value ? sizeof(std::uint32_t) + mutation.value->size() : 0);
+	std::size_t requestBytes = sizeof(std::uint32_t) + request.OperationId().size() + sizeof(std::uint8_t)
+		+ (request.ExpectedRevision() ? sizeof(std::uint64_t) : 0) + sizeof(std::uint32_t);
+	for (const auto& mutation : request.Mutations()) {
+		if (!mutation.Address().IsValid() || IsSecretOwner(mutation.Address().Owner()) || !IsBoundedString(mutation.Address().ScopeId()) ||
+			!IsBoundedString(mutation.Address().Owner(), false) || !IsBoundedString(mutation.Address().Key(), false) ||
+			!IsTarget(static_cast<std::uint8_t>(mutation.Target())) || (mutation.Value() && !IsBoundedString(*mutation.Value()))) return { EStorageMutationStatus::Failed, m_state->revision, false, "storage address, target, or value is invalid" };
+		if (!addresses.emplace(mutation.Address()).second) return { EStorageMutationStatus::Failed, m_state->revision, false, "storage batch contains a duplicate address" };
+		requestBytes += 15 + mutation.Address().PartBytes()
+			+ (mutation.Value() ? sizeof(std::uint32_t) + mutation.Value()->size() : 0);
 	}
-	if (requestBytes > kMaximumStorageMutationPayloadBytes) return { EStorageMutationStatus::Failed, m_revision, false, "storage mutation exceeds control IPC limit" };
-	return { EStorageMutationStatus::Succeeded, m_revision };
+	if (requestBytes > kMaximumStorageMutationPayloadBytes) return { EStorageMutationStatus::Failed, m_state->revision, false, "storage mutation exceeds control IPC limit" };
+	return { EStorageMutationStatus::Succeeded, m_state->revision };
 }
 
 bool CAtomicFileStorageService::AppendCompletedOperation(std::vector<std::uint8_t>& output,
 	const CompletedOperation& operation)
 {
-	if (!AppendString(output, operation.request.operationId)) return false;
-	Append<std::uint8_t>(output, operation.request.expectedRevision ? 1 : 0);
-	if (operation.request.expectedRevision) Append<std::uint64_t>(output, *operation.request.expectedRevision);
-	if (operation.request.mutations.size() > kMaximumItems) return false;
-	Append<std::uint32_t>(output, static_cast<std::uint32_t>(operation.request.mutations.size()));
-	for (const auto& mutation : operation.request.mutations) {
-		if (!AppendMutation(output, mutation)) return false;
-	}
+	if (!AppendString(output, operation.request.OperationId())) return false;
+	Append<std::uint8_t>(output, operation.request.ExpectedRevision() ? 1 : 0);
+	if (operation.request.ExpectedRevision()) Append<std::uint64_t>(output, *operation.request.ExpectedRevision());
+	if (operation.request.Mutations().size() > kMaximumItems) return false;
+	Append<std::uint32_t>(output, static_cast<std::uint32_t>(operation.request.Mutations().size()));
+	// Mutations must reach the wire in request order.
+	bool encoded = true;
+	std::ranges::for_each(operation.request.Mutations(), [&](const auto& mutation) {
+		if (encoded) encoded = AppendMutation(output, mutation);
+	});
+	if (!encoded) return false;
 	const auto& result = operation.result;
-	if (!IsStatus(static_cast<std::uint8_t>(result.status)) || !AppendString(output, result.diagnostic)) return false;
-	Append<std::uint8_t>(output, static_cast<std::uint8_t>(result.status));
-	Append<std::uint64_t>(output, result.revision);
-	Append<std::uint8_t>(output, result.changeBatch ? 1 : 0);
-	return !result.changeBatch || AppendBatch(output, *result.changeBatch);
+	if (!IsStatus(static_cast<std::uint8_t>(result.Status())) || !AppendString(output, result.Diagnostic())) return false;
+	Append<std::uint8_t>(output, static_cast<std::uint8_t>(result.Status()));
+	Append<std::uint64_t>(output, result.Revision());
+	Append<std::uint8_t>(output, result.ChangeBatch() ? 1 : 0);
+	return !result.ChangeBatch() || AppendBatch(output, *result.ChangeBatch());
 }
 
 bool CAtomicFileStorageService::RememberCompleted(std::map<std::string, CompletedOperation>& completed,
 	std::deque<std::string>& order, const StorageMutationRequest& request, const StorageMutationResult& result,
 	std::string& diagnostic) const
 {
-	if (request.operationId.empty() || completed.contains(request.operationId)) return true;
-	completed.emplace(request.operationId, CompletedOperation{ request, result });
-	order.emplace_back(request.operationId);
+	if (request.OperationId().empty() || completed.contains(request.OperationId())) return true;
+	completed.emplace(request.OperationId(), CompletedOperation{ request, result });
+	order.emplace_back(request.OperationId());
 
 	std::map<std::string, std::size_t> encodedSizes;
 	std::size_t encodedBytes = 0;
@@ -574,7 +584,7 @@ bool CAtomicFileStorageService::RememberCompleted(std::map<std::string, Complete
 		completed.erase(oldest);
 		order.pop_front();
 	}
-	if (!completed.contains(request.operationId)) {
+	if (!completed.contains(request.OperationId())) {
 		diagnostic = "storage operation cannot fit the durable replay budget";
 		return false;
 	}
@@ -591,7 +601,7 @@ bool CAtomicFileStorageService::PersistCandidate(const std::map<StorageAddress, 
 	std::size_t snapshotBytes = kSnapshotFixedBytes;
 	for (const auto& [address, entry] : entries) {
 		(void)address;
-		snapshotBytes += kSnapshotEntryFixedBytes + entry.address.scopeId.size() + entry.address.owner.size() + entry.address.key.size() + entry.value.size();
+		snapshotBytes += kSnapshotEntryFixedBytes + entry.Address().PartBytes() + entry.Value().size();
 		if (snapshotBytes > kMaximumStorageSnapshotPayloadBytes || !AppendEntry(payload, entry)) { diagnostic = "storage state exceeds control IPC snapshot limit"; return false; }
 	}
 	for (const auto& operationId : completedOrder) {
@@ -640,186 +650,208 @@ AtomicFileStorageOpenResult CAtomicFileStorageService::Decode(std::span<const st
 			"profile authority generation is behind durable storage" };
 	}
 	std::map<StorageAddress, StorageEntry> entries;
-	for (std::uint32_t i = 0; i < entryCount; ++i) { StorageEntry entry; if (!ReadEntry(bytes, offset, entry) || entry.revision > revision || !entries.emplace(entry.address, std::move(entry)).second) return { EAtomicFileStorageOpenStatus::CorruptData, "storage entry is invalid" }; }
+	for (std::uint32_t i = 0; i < entryCount; ++i) { StorageEntry entry; if (!ReadEntry(bytes, offset, entry) || entry.Revision() > revision || !entries.emplace(entry.Address(), std::move(entry)).second) return { EAtomicFileStorageOpenStatus::CorruptData, "storage entry is invalid" }; }
 	std::map<std::string, CompletedOperation> completed;
 	std::deque<std::string> completedOrder;
 	for (std::uint32_t i = 0; i < completedCount; ++i) {
-		CompletedOperation operation;
-		std::uint8_t hasExpected = 0, status = 0, hasBatch = 0;
-		std::uint32_t mutationCount = 0;
-		if (!ReadString(bytes, offset, operation.request.operationId) || operation.request.operationId.empty() || operation.request.operationId.size() > 256 ||
-			!Read(bytes, offset, hasExpected) || hasExpected > 1) return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation is invalid" };
-		if (hasExpected) { std::uint64_t expected = 0; if (!Read(bytes, offset, expected)) return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation is truncated" }; operation.request.expectedRevision = expected; }
-		if (!Read(bytes, offset, mutationCount) || mutationCount > kMaximumItems) return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation mutation count is invalid" };
-		operation.request.mutations.reserve(mutationCount);
-		for (std::uint32_t index = 0; index < mutationCount; ++index) { StorageMutation mutation; if (!ReadMutation(bytes, offset, mutation)) return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation mutation is invalid" }; operation.request.mutations.emplace_back(std::move(mutation)); }
-		if (ValidateRequest(operation.request).status == EStorageMutationStatus::Failed) return { EAtomicFileStorageOpenStatus::CorruptData, "storage completed request violates storage limits" };
-		if (!ReadString(bytes, offset, operation.result.diagnostic) || !Read(bytes, offset, status) || !IsStatus(status) || !Read(bytes, offset, operation.result.revision) || operation.result.revision > revision || !Read(bytes, offset, hasBatch) || hasBatch > 1 || (hasBatch != (status == static_cast<std::uint8_t>(EStorageMutationStatus::Succeeded)))) return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation result is invalid" };
-		operation.result.status = static_cast<EStorageMutationStatus>(status);
+		std::string operationId;
+		std::uint8_t hasExpected{}, status{}, hasBatch{};
+		std::uint32_t mutationCount{};
+		if (!ReadString(bytes, offset, operationId) || operationId.empty() ||
+			operationId.size() > kMaximumStorageOperationIdBytes || !Read(bytes, offset, hasExpected) || hasExpected > 1) {
+			return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation is invalid" };
+		}
+		std::optional<std::uint64_t> expected;
+		if (hasExpected && !Read(bytes, offset, expected.emplace())) {
+			return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation is truncated" };
+		}
+		if (!Read(bytes, offset, mutationCount) || mutationCount > kMaximumItems) {
+			return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation mutation count is invalid" };
+		}
+		std::vector<StorageMutation> mutations;
+		mutations.reserve(mutationCount);
+		for (std::uint32_t index = 0; index < mutationCount; ++index) {
+			if (!ReadMutation(bytes, offset, mutations.emplace_back())) {
+				return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation mutation is invalid" };
+			}
+		}
+		StorageMutationRequest request{ std::move(operationId), expected, std::move(mutations) };
+		if (ValidateRequest(request).Status() == EStorageMutationStatus::Failed) {
+			return { EAtomicFileStorageOpenStatus::CorruptData, "storage completed request violates storage limits" };
+		}
+		std::string diagnostic;
+		std::uint64_t receiptRevision{};
+		std::optional<StorageChangeBatch> receiptBatch;
+		if (!ReadString(bytes, offset, diagnostic) || !Read(bytes, offset, status) || !IsStatus(status)
+			|| !Read(bytes, offset, receiptRevision) || receiptRevision > revision
+			|| !Read(bytes, offset, hasBatch) || hasBatch > 1
+			|| (hasBatch != (status == static_cast<std::uint8_t>(EStorageMutationStatus::Succeeded)))) {
+			return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation result is invalid" };
+		}
 		if (hasBatch) {
 			StorageChangeBatch batch;
-			if (!ReadBatch(bytes, offset, batch) || !FitsControlWire(batch) || batch.generation != storedGeneration
-				|| batch.revision != operation.result.revision || batch.baseRevision == std::numeric_limits<std::uint64_t>::max()
-				|| batch.baseRevision + 1 != batch.revision || batch.changes.empty()) {
+			if (!ReadBatch(bytes, offset, batch) || !FitsControlWire(batch) || batch.Generation() != storedGeneration
+				|| batch.Revision() != receiptRevision || batch.BaseRevision() == std::numeric_limits<std::uint64_t>::max()
+				|| batch.BaseRevision() + 1 != batch.Revision() || batch.Changes().empty()) {
 				return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation change batch is invalid" };
 			}
 			std::set<StorageAddress> changedAddresses;
-			for (const auto& change : batch.changes) {
-				if (!changedAddresses.emplace(change.address).second
-					|| (change.entry && change.entry->revision != batch.revision)) {
-					return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation change batch is invalid" };
-				}
+			if (std::ranges::any_of(batch.Changes(), [&](const auto& change) {
+				return !changedAddresses.emplace(change.Address()).second
+					|| (change.Entry() && change.Entry()->Revision() != batch.Revision());
+			})) {
+				return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation change batch is invalid" };
 			}
 			// Replayed operations must describe the currently authoritative service generation.
-			batch.generation = m_generation;
-			operation.result.changeBatch = std::move(batch);
+			receiptBatch = std::move(batch).ForGeneration(m_generation);
 		}
-		if (!completed.emplace(operation.request.operationId, operation).second) return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation ID is duplicated" };
-		completedOrder.emplace_back(operation.request.operationId);
+		completedOrder.emplace_back(request.OperationId());
+		CompletedOperation operation{ std::move(request), { static_cast<EStorageMutationStatus>(status),
+			receiptRevision, false, std::move(diagnostic), std::move(receiptBatch) } };
+		if (!completed.emplace(completedOrder.back(), std::move(operation)).second) {
+			return { EAtomicFileStorageOpenStatus::CorruptData, "storage operation ID is duplicated" };
+		}
 	}
 	if (offset != bytes.size()) return { EAtomicFileStorageOpenStatus::CorruptData, "storage payload has trailing data" };
-	m_revision = revision;
-	m_entries = std::move(entries);
-	m_completedOperations = std::move(completed);
-	m_completedOperationOrder = std::move(completedOrder);
+	// Readers still see the closed authority until Open publishes its
+	// writer lock. All allocations and document validation have completed.
+	std::unique_lock publish(m_state->view);
+	m_state->revision = revision;
+	m_state->entries.swap(entries);
+	m_state->completed.swap(completed);
+	m_state->order.swap(completedOrder);
 	return { EAtomicFileStorageOpenStatus::Opened, {} };
 }
 
 StorageMutationResult CAtomicFileStorageService::Apply(const StorageMutationRequest& request)
 {
-	std::unique_lock lock(m_mutex);
-	if (!m_open) return { EStorageMutationStatus::Failed, m_revision, false, "durable storage is not open" };
-	if (const auto completed = m_completedOperations.find(request.operationId); completed != m_completedOperations.end()) {
-		if (!(completed->second.request == request)) return { EStorageMutationStatus::Failed, m_revision, false, "storage operationId was reused with a different request" };
-		auto replay = completed->second.result;
-		replay.replayed = true;
-		return replay;
+	bool startDrain{};
+	std::unique_lock transaction(m_state->writer);
+	auto result = foundation::CallbackBoundary::Invoke([&] { return ApplyLocked(request, startDrain); },
+		[this]() noexcept { return StorageMutationResult{ EStorageMutationStatus::Failed, m_state->revision }; });
+	transaction.unlock();
+	if (startDrain) m_changes.Drain();
+	return result;
+}
+
+StorageMutationResult CAtomicFileStorageService::ApplyLocked(const StorageMutationRequest& request, bool& startDrain)
+{
+	if (!m_state->writerLock) return { EStorageMutationStatus::Failed, m_state->revision, false, "durable storage is not open" };
+	if (const auto completed = m_state->completed.find(request.OperationId()); completed != m_state->completed.end()) {
+		if (!(completed->second.request == request)) return { EStorageMutationStatus::Failed, m_state->revision, false, "storage operationId was reused with a different request" };
+		return completed->second.result.Replay();
 	}
 	auto validation = ValidateRequest(request);
-	if (validation.status != EStorageMutationStatus::Succeeded) {
-		if (validation.status == EStorageMutationStatus::NotApplicable) {
-			auto completed = m_completedOperations;
-			auto order = m_completedOperationOrder;
+	if (validation.Status() != EStorageMutationStatus::Succeeded) {
+		if (validation.Status() == EStorageMutationStatus::NotApplicable) {
+			auto completed = m_state->completed;
+			auto order = m_state->order;
 			std::string diagnostic;
 			if (!RememberCompleted(completed, order, request, validation, diagnostic)) {
-				return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
+				return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
 			}
-			if (!PersistCandidate(m_entries, completed, order, m_revision, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-			m_completedOperations = std::move(completed);
-			m_completedOperationOrder = std::move(order);
+			if (!PersistCandidate(m_state->entries, completed, order, m_state->revision, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+			m_state->completed.swap(completed);
+			m_state->order.swap(order);
 		}
 		return validation;
 	}
-	if (request.expectedRevision && *request.expectedRevision != m_revision) {
-		StorageMutationResult conflict{ EStorageMutationStatus::Conflict, m_revision, false, "storage revision conflict" };
-		auto completed = m_completedOperations; auto order = m_completedOperationOrder;
+	if (request.ExpectedRevision() && *request.ExpectedRevision() != m_state->revision) {
+		StorageMutationResult conflict{ EStorageMutationStatus::Conflict, m_state->revision, false, "storage revision conflict" };
+		auto completed = m_state->completed; auto order = m_state->order;
 		std::string diagnostic;
-		if (!RememberCompleted(completed, order, request, conflict, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-		if (!PersistCandidate(m_entries, completed, order, m_revision, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-		m_completedOperations = std::move(completed); m_completedOperationOrder = std::move(order);
+		if (!RememberCompleted(completed, order, request, conflict, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+		if (!PersistCandidate(m_state->entries, completed, order, m_state->revision, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+		m_state->completed.swap(completed); m_state->order.swap(order);
 		return conflict;
 	}
+	// A no-op at the last revision still returns NotApplicable. A genuine
+	// change must pass the exhaustion check below before publication.
+	const auto nextRevision = m_state->revision == std::numeric_limits<std::uint64_t>::max()
+		? m_state->revision : m_state->revision + 1;
 	std::vector<StorageChange> changes;
-	for (const auto& mutation : request.mutations) {
-		const auto existing = m_entries.find(mutation.address);
-		if (!mutation.value) { if (existing != m_entries.end()) changes.push_back({ mutation.address, existing->second.target, std::nullopt }); continue; }
-		if (existing != m_entries.end() && existing->second.target == mutation.target && existing->second.value == *mutation.value) continue;
-		changes.push_back({ mutation.address, mutation.target, StorageEntry{ mutation.address, mutation.target, *mutation.value, 0 } });
+	changes.reserve(request.Mutations().size());
+	for (const auto& mutation : request.Mutations()) {
+		const auto existing = m_state->entries.find(mutation.Address());
+		auto change = mutation.ChangeFrom(existing == m_state->entries.end() ? nullptr : &existing->second, nextRevision);
+		if (change) changes.emplace_back(std::move(*change));
 	}
 	if (changes.empty()) {
-		StorageMutationResult noChange{ EStorageMutationStatus::NotApplicable, m_revision, false, "storage mutation does not change state" };
-		auto completed = m_completedOperations; auto order = m_completedOperationOrder;
+		StorageMutationResult noChange{ EStorageMutationStatus::NotApplicable, m_state->revision, false, "storage mutation does not change state" };
+		auto completed = m_state->completed; auto order = m_state->order;
 		std::string diagnostic;
-		if (!RememberCompleted(completed, order, request, noChange, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-		if (!PersistCandidate(m_entries, completed, order, m_revision, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-		m_completedOperations = std::move(completed); m_completedOperationOrder = std::move(order);
+		if (!RememberCompleted(completed, order, request, noChange, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+		if (!PersistCandidate(m_state->entries, completed, order, m_state->revision, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+		m_state->completed.swap(completed); m_state->order.swap(order);
 		return noChange;
 	}
-	if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-		StorageMutationResult exhausted{ EStorageMutationStatus::Failed, m_revision, false,
+	if (m_state->revision == std::numeric_limits<std::uint64_t>::max()) {
+		StorageMutationResult exhausted{ EStorageMutationStatus::Failed, m_state->revision, false,
 			"storage revision cannot advance without losing monotonicity" };
-		auto completed = m_completedOperations;
-		auto order = m_completedOperationOrder;
+		auto completed = m_state->completed;
+		auto order = m_state->order;
 		std::string diagnostic;
-		if (!RememberCompleted(completed, order, request, exhausted, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-		if (!PersistCandidate(m_entries, completed, order, m_revision, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-		m_completedOperations = std::move(completed);
-		m_completedOperationOrder = std::move(order);
+		if (!RememberCompleted(completed, order, request, exhausted, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+		if (!PersistCandidate(m_state->entries, completed, order, m_state->revision, diagnostic)) return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+		m_state->completed.swap(completed);
+		m_state->order.swap(order);
 		return exhausted;
 	}
-	const std::uint64_t nextRevision = m_revision + 1;
-	auto entries = m_entries;
-	for (auto& change : changes) {
-		if (!change.entry) entries.erase(change.address);
-		else { change.entry->revision = nextRevision; entries.insert_or_assign(change.address, *change.entry); }
+	auto entries = m_state->entries;
+	for (const auto& change : changes) {
+		if (!change.Entry()) entries.erase(change.Address());
+		else entries.insert_or_assign(change.Address(), *change.Entry());
 	}
-	StorageChangeBatch batch{ m_generation, m_revision, nextRevision, std::move(changes) };
-	if (!FitsControlWire(batch)) return { EStorageMutationStatus::Failed, m_revision, false, "storage change batch exceeds control IPC limit" };
-	StorageMutationResult success{ EStorageMutationStatus::Succeeded, nextRevision, false, {}, batch };
-	auto completed = m_completedOperations; auto order = m_completedOperationOrder;
+	StorageChangeBatch batch{ m_generation, m_state->revision, nextRevision, std::move(changes) };
+	if (!FitsControlWire(batch)) return { EStorageMutationStatus::Failed, m_state->revision, false, "storage change batch exceeds control IPC limit" };
+	StorageMutationResult success{ EStorageMutationStatus::Succeeded, nextRevision, false, {}, std::move(batch) };
+	auto completed = m_state->completed;
+	auto order = m_state->order;
 	std::string diagnostic;
-	if (!RememberCompleted(completed, order, request, success, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-	if (!PersistCandidate(entries, completed, order, nextRevision, diagnostic)) return { EStorageMutationStatus::Failed, m_revision, false, std::move(diagnostic) };
-	m_entries = std::move(entries); m_completedOperations = std::move(completed); m_completedOperationOrder = std::move(order); m_revision = nextRevision;
-	const bool startDrain = EnqueueNotification(*success.changeBatch);
-	lock.unlock();
-	if (startDrain) DrainNotifications();
+	if (!RememberCompleted(completed, order, request, success, diagnostic)) {
+		return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+	}
+	ChangePublisher::Pending pending(*success.ChangeBatch());
+	if (!PersistCandidate(entries, completed, order, nextRevision, diagnostic)) {
+		return { EStorageMutationStatus::Failed, m_state->revision, false, std::move(diagnostic) };
+	}
+	// The durable replacement has succeeded. Install the view, ledger and
+	// notification using only preallocated containers.
+	{
+		std::unique_lock publish(m_state->view);
+		m_state->entries.swap(entries);
+		m_state->revision = nextRevision;
+	}
+	m_state->completed.swap(completed);
+	m_state->order.swap(order);
+	startDrain = m_changes.Enqueue(std::move(pending));
 	return success;
 }
 
 StorageSnapshot CAtomicFileStorageService::Snapshot() const
 {
-	std::scoped_lock lock(m_mutex);
-	StorageSnapshot snapshot{ m_generation, m_revision, {} };
-	if (!m_open) {
-		snapshot.revision = 0;
-		return snapshot;
+	std::shared_lock lock(m_state->view);
+	if (!m_state->writerLock) return { m_generation, 0 };
+	std::vector<StorageEntry> entries;
+	entries.reserve(m_state->entries.size());
+	for (const auto& [address, entry] : m_state->entries) {
+		(void)address;
+		entries.push_back(entry);
 	}
-	snapshot.entries.reserve(m_entries.size());
-	for (const auto& [address, entry] : m_entries) { (void)address; snapshot.entries.emplace_back(entry); }
-	return snapshot;
+	return { m_generation, m_state->revision, std::move(entries) };
 }
 
 std::optional<StorageEntry> CAtomicFileStorageService::Find(const StorageAddress& address) const
 {
-	std::scoped_lock lock(m_mutex);
-	if (!m_open) return std::nullopt;
-	const auto found = m_entries.find(address);
-	return found == m_entries.end() ? std::nullopt : std::optional<StorageEntry>{ found->second };
+	std::shared_lock lock(m_state->view);
+	if (!m_state->writerLock) return std::nullopt;
+	const auto found = m_state->entries.find(address);
+	return found == m_state->entries.end() ? std::nullopt : std::optional<StorageEntry>{ found->second };
 }
 
-std::unique_ptr<IStorageChangeSubscription> CAtomicFileStorageService::Subscribe(StorageChangeCallback callback)
+StorageChangeWatch CAtomicFileStorageService::WatchChanges(StorageChangeCallback callback)
 {
-	if (!callback) return nullptr;
-	std::scoped_lock lock(m_subscriptionState->mutex);
-	if (m_subscriptionState->closed) return nullptr;
-	if (m_subscriptionState->nextId == 0) return nullptr;
-	const std::uint64_t id = m_subscriptionState->nextId++;
-	if (!m_subscriptionState->slots.emplace(id, std::make_shared<SubscriptionSlot>(std::move(callback))).second) return nullptr;
-	return std::make_unique<Subscription>(m_subscriptionState, id);
-}
-
-bool CAtomicFileStorageService::EnqueueNotification(const StorageChangeBatch& batch)
-{
-	std::scoped_lock lock(m_notificationMutex);
-	m_notificationQueue.push_back(batch);
-	if (m_dispatchingNotifications) return false;
-	m_dispatchingNotifications = true;
-	return true;
-}
-
-void CAtomicFileStorageService::DrainNotifications()
-{
-	for (;;) {
-		StorageChangeBatch batch;
-		{
-			std::scoped_lock lock(m_notificationMutex);
-			if (m_notificationQueue.empty()) { m_dispatchingNotifications = false; return; }
-			batch = std::move(m_notificationQueue.front());
-			m_notificationQueue.pop_front();
-		}
-		Deliver(m_subscriptionState, batch);
-	}
+	return m_changes.Watch(std::move(callback));
 }
 
 } // namespace platform::storage

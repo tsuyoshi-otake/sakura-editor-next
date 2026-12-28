@@ -4,6 +4,7 @@
 #include "workbench/SenpWindowExtensions.h"
 #include "workbench/commands/CommandArgumentsJson.h"
 #include "workbench/icons/GitHubActionsStatusIcons.h"
+#include <iterator>
 #include <algorithm>
 #include <map>
 #include <set>
@@ -54,20 +55,20 @@ private:
 	}
 	Status Prepare()
 	{
-		const auto id = Utf8(m_descriptor.id);
+		const auto id = Utf8(m_descriptor.Id());
 		if (!id || !layout::WorkbenchContributionRegistry::IsValidStableId(*id)) return Fail(Status::Invalid, L"id");
 		m_ownerId = *id;
-		if (m_descriptor.runtime.schemaVersion != 2 || !m_descriptor.runtime.compatible)
+		if (m_descriptor.Runtime().SchemaVersion() != 2 || !m_descriptor.Runtime().Compatible())
 			return Fail(Status::Unsupported, L"runtime");
-		if (m_descriptor.viewContainers.empty() || m_descriptor.viewContainers.size() > 16
-			|| m_descriptor.views.empty() || m_descriptor.views.size() > 64
-			|| m_descriptor.runtime.commands.size() > 64) return Fail(Status::Unsupported, L"limits");
+		if (m_descriptor.ViewContainers().empty() || m_descriptor.ViewContainers().size() > 16
+			|| m_descriptor.Views().empty() || m_descriptor.Views().size() > 64
+			|| m_descriptor.Runtime().Commands().size() > 64) return Fail(Status::Unsupported, L"limits");
 		std::set<std::string, std::less<>> containers, views, commands;
-		for (const auto& value : m_descriptor.viewContainers) {
-			const auto containerId = Utf8(value.id), title = Utf8(value.title);
+		for (const auto& value : m_descriptor.ViewContainers()) {
+			const auto containerId = Utf8(value.Id()), title = Utf8(value.Title());
 			std::optional<std::string> iconName = std::string{};
-			if (!value.icon.empty()) {
-				const auto manifestIcon = Utf8(value.icon);
+			if (!value.Icon().empty()) {
+				const auto manifestIcon = Utf8(value.Icon());
 				if (!manifestIcon) return Fail(Status::Invalid, L"icon");
 				iconName = layout::WorkbenchContributionRegistry::ContainerIconName(*manifestIcon);
 				if (!iconName) return Fail(Status::Unsupported, L"icon");
@@ -75,32 +76,32 @@ private:
 			if (!containerId || !title || !iconName || !containers.insert(*containerId).second)
 				return Fail(Status::Invalid, L"container");
 			m_containers.push_back({ *containerId, *title, layout::EViewContainerLocation::Sidebar,
-				value.order, *iconName, false,
+				value.Order(), *iconName, false,
 				{ layout::EViewContainerLocation::Sidebar, layout::EViewContainerLocation::AuxiliaryBar } });
 			if (!layout::WorkbenchContributionRegistry::IsValidViewContainerDescriptor(m_containers.back()))
 				return Fail(Status::Invalid, L"container");
 		}
-		for (const auto& value : m_descriptor.views) {
-			if (value.provider != L"senp.tree") return Fail(Status::Unsupported, L"provider");
-			const auto viewId = Utf8(value.id), containerId = Utf8(value.containerId), title = Utf8(value.title);
+		for (const auto& value : m_descriptor.Views()) {
+			if (value.Provider() != L"senp.tree") return Fail(Status::Unsupported, L"provider");
+			const auto viewId = Utf8(value.Id()), containerId = Utf8(value.ContainerId()), title = Utf8(value.Title());
 			if (!viewId || !containerId || !title || title->empty()
 				|| !layout::WorkbenchContributionRegistry::IsValidStableId(*viewId)
 				|| !views.insert(*viewId).second) return Fail(Status::Invalid, L"view");
 			// Native declaration cohorts currently retain only their own containers.
 			if (!containers.contains(*containerId)) return Fail(Status::Unsupported, L"container");
-			m_views.push_back({ *viewId, *containerId, *title, value.order, true, true, "senp.tree" });
+			m_views.push_back({ *viewId, *containerId, *title, value.Order(), true, true, "senp.tree" });
 		}
-		for (const auto& value : m_descriptor.runtime.commands) {
+		for (const auto& value : m_descriptor.Runtime().Commands()) {
 			const auto command = Utf8(value.Command());
 			if (!command || !layout::WorkbenchContributionRegistry::IsValidStableId(*command)
 				|| !commands.insert(*command).second) return Fail(Status::Invalid, L"command");
 			m_commands.push_back(*command);
 		}
-		for (const auto& menu : m_descriptor.runtime.ViewTitle()) {
-			const auto declared = std::ranges::find(m_descriptor.runtime.commands, menu.Command(),
+		for (const auto& menu : m_descriptor.Runtime().ViewTitle()) {
+			const auto declared = std::ranges::find(m_descriptor.Runtime().Commands(), menu.Command(),
 				&senp::CommandContribution::Command);
 			const auto command = Utf8(menu.Command());
-			if (declared == m_descriptor.runtime.commands.end() || !command || !commands.contains(*command))
+			if (declared == m_descriptor.Runtime().Commands().end() || !command || !commands.contains(*command))
 				return Fail(Status::Invalid, L"menu");
 			const auto icon = TitleActionIcon(declared->Icon());
 			if (!icon) return Fail(Status::Unsupported, L"icon");
@@ -115,11 +116,11 @@ private:
 				actions.push_back({ *command, declared->Title(), *icon });
 			}
 		}
-		for (const auto& menu : m_descriptor.runtime.ViewItemContext()) {
-			const auto declared = std::ranges::find(m_descriptor.runtime.commands, menu.Command(),
+		for (const auto& menu : m_descriptor.Runtime().ViewItemContext()) {
+			const auto declared = std::ranges::find(m_descriptor.Runtime().Commands(), menu.Command(),
 				&senp::CommandContribution::Command);
 			const auto command = Utf8(menu.Command());
-			if (declared == m_descriptor.runtime.commands.end() || !command || !commands.contains(*command))
+			if (declared == m_descriptor.Runtime().Commands().end() || !command || !commands.contains(*command))
 				return Fail(Status::Invalid, L"menu");
 			// A row action draws a bundled codicon or a compiled-in extension icon
 			// path; the package's own image files are never read.
@@ -128,7 +129,8 @@ private:
 			if (!icon) return Fail(Status::Unsupported, L"icon");
 			std::vector<std::string> targets;
 			if (menu.Views().empty()) {
-				for (const auto& view : m_views) targets.push_back(view.id);
+				std::ranges::transform(m_views, std::back_inserter(targets),
+				[](const auto& view) -> const auto& { return view.id; });
 			}
 			for (const auto& view : menu.Views()) {
 				const auto viewId = Utf8(view);
@@ -196,12 +198,12 @@ SenpWindowExtensionsStatus CSenpWindowExtensions::Synchronize(const senp::Manage
 {
 	if (m_closed) return Status::Stopped;
 	if (m_entered) return Status::Conflict;
-	if (workspaceRevision < 0 || accountGeneration < 0 || (m_synchronized && snapshot.revision < m_revision)) return Status::Invalid;
-	if (snapshot.state != senp::EManagementState::Ready && snapshot.state != senp::EManagementState::ReadyWithDiagnostics) {
+	if (workspaceRevision < 0 || accountGeneration < 0 || (m_synchronized && snapshot.Revision() < m_revision)) return Status::Invalid;
+	if (snapshot.State() != senp::EManagementState::Ready && snapshot.State() != senp::EManagementState::ReadyWithDiagnostics) {
 		(void)Close(); return Status::Failed;
 	}
 	WindowExtensionsCall call(m_entered);
-	if (m_synchronized && snapshot.revision == m_revision
+	if (m_synchronized && snapshot.Revision() == m_revision
 		&& workspaceRevision == m_workspaceRevision && accountGeneration == m_accountGeneration) return Status::Synchronized;
 	try {
 		// One bad package excludes only itself, with a recorded reason; it is
@@ -223,38 +225,38 @@ SenpWindowExtensionsStatus CSenpWindowExtensions::Synchronize(const senp::Manage
 			for (const auto& view : entry->m_views) cohortViews.insert(view.id);
 		}
 		const auto composable = [](const senp::ExtensionDescriptor& descriptor) {
-			return descriptor.installed && descriptor.enabled && descriptor.runtime.schemaVersion == 2;
+			return descriptor.Installed() && descriptor.Enabled() && descriptor.Runtime().SchemaVersion() == 2;
 		};
 		// An ID that several enabled packages claim is ambiguous, so no claimant
 		// composes: neither the row status nor the activation/authority path may
 		// silently pick one of them by snapshot order.
 		std::map<std::wstring_view, std::size_t, std::less<>> claims;
-		for (const auto& descriptor : snapshot.extensions) if (composable(descriptor)) ++claims[descriptor.id];
-		for (const auto& descriptor : snapshot.extensions) {
+		for (const auto& descriptor : snapshot.Extensions()) if (composable(descriptor)) ++claims[descriptor.Id()];
+		for (const auto& descriptor : snapshot.Extensions()) {
 			if (!composable(descriptor)) continue;
-			if (claims.find(descriptor.id)->second > 1) {
-				exclusions[descriptor.id] = { SenpWindowExtensionExclusionKind::Invalid, L"duplicate" };
+			if (claims.find(descriptor.Id())->second > 1) {
+				exclusions.insert_or_assign(descriptor.Id(), SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"duplicate" });
 				continue;
 			}
 			if (desired.size() >= 64) {
-				exclusions[descriptor.id] = { SenpWindowExtensionExclusionKind::Unsupported, L"limit" };
+				exclusions.insert_or_assign(descriptor.Id(), SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Unsupported, L"limit" });
 				continue;
 			}
 			auto entry = std::make_unique<Entry>(descriptor);
 			const auto status = entry->Prepare();
 			if (status != Status::Synchronized) {
-				exclusions[descriptor.id] = {
-					!descriptor.runtime.compatible ? SenpWindowExtensionExclusionKind::Incompatible
+				exclusions.insert_or_assign(descriptor.Id(), SenpWindowExtensionExclusion{
+					!descriptor.Runtime().Compatible() ? SenpWindowExtensionExclusionKind::Incompatible
 						: status == Status::Invalid ? SenpWindowExtensionExclusionKind::Invalid
 						: SenpWindowExtensionExclusionKind::Unsupported,
-					std::move(entry->m_reason) };
+					std::move(entry->m_reason) });
 				continue;
 			}
-			const auto previous = m_entries.find(descriptor.id);
+			const auto previous = m_entries.find(descriptor.Id());
 			if (previous != m_entries.end() && (previous->second->m_containers != entry->m_containers
 				|| previous->second->m_views != entry->m_views
 				|| previous->second->m_titleActions != entry->m_titleActions)) {
-				exclusions[descriptor.id] = { SenpWindowExtensionExclusionKind::Conflict, L"structure" };
+				exclusions.insert_or_assign(descriptor.Id(), SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Conflict, L"structure" });
 				if (scopeUnchanged) desired.insert(m_entries.extract(previous));
 				continue;
 			}
@@ -272,12 +274,12 @@ SenpWindowExtensionsStatus CSenpWindowExtensions::Synchronize(const senp::Manage
 			};
 			if (std::ranges::any_of(entry->m_containers, [&](const auto& c) { return containerTaken(c.id); })
 				|| std::ranges::any_of(entry->m_views, [&](const auto& v) { return viewTaken(v.id); })) {
-				exclusions[descriptor.id] = { SenpWindowExtensionExclusionKind::Conflict, L"registration" };
+				exclusions.insert_or_assign(descriptor.Id(), SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Conflict, L"registration" });
 				continue;
 			}
 			for (const auto& container : entry->m_containers) cohortContainers.insert(container.id);
 			for (const auto& view : entry->m_views) cohortViews.insert(view.id);
-			desired.emplace(descriptor.id, std::move(entry));
+			desired.emplace(descriptor.Id(), std::move(entry));
 		}
 		// Allocate rollback storage first. Registration may publish a new hidden
 		// cohort, but no activation/layout runs until the whole batch is ready.
@@ -295,12 +297,12 @@ SenpWindowExtensionsStatus CSenpWindowExtensions::Synchronize(const senp::Manage
 				// A refused registration is only this package's exclusion. Register
 				// commits nothing when it refuses; a live cohort of the same package
 				// leaves below, after activation has revoked its runtime.
-				exclusions[id] = { status == SenpViewDeclarationStatus::Conflict
+				exclusions.insert_or_assign(id, SenpWindowExtensionExclusion{ status == SenpViewDeclarationStatus::Conflict
 					? SenpWindowExtensionExclusionKind::Conflict
 					: status == SenpViewDeclarationStatus::Invalid
 						? SenpWindowExtensionExclusionKind::Invalid
 						: SenpWindowExtensionExclusionKind::Unsupported,
-					L"registration" };
+					L"registration" });
 				refused.push_back(id);
 			} else {
 				for (const auto rollback : added) (void)m_declarations.Remove(rollback);
@@ -308,9 +310,10 @@ SenpWindowExtensionsStatus CSenpWindowExtensions::Synchronize(const senp::Manage
 			}
 		}
 		for (const auto& id : refused) desired.erase(id);
-		senp::ManagementSnapshot accepted{ snapshot.state, snapshot.revision };
-		accepted.extensions.reserve(desired.size());
-		for (const auto& [id, entry] : desired) accepted.extensions.push_back(entry->m_descriptor);
+		std::vector<senp::ExtensionDescriptor> acceptedPackages;
+		acceptedPackages.reserve(desired.size());
+		for (const auto& [id, entry] : desired) acceptedPackages.push_back(entry->m_descriptor);
+		const senp::ManagementSnapshot accepted(snapshot.State(), snapshot.Revision(), std::move(acceptedPackages));
 		// Synchronize first revokes removed/disabled runtime authority and signals
 		// process Stop. Its retained owner slots continue to own physical cleanup.
 		if (!m_activation.Synchronize(accepted, workspaceRevision, accountGeneration, now)) {
@@ -323,7 +326,7 @@ SenpWindowExtensionsStatus CSenpWindowExtensions::Synchronize(const senp::Manage
 		for (const auto& id : refused) (void)m_declarations.Remove(id);
 		m_entries = std::move(desired);
 		m_exclusions = std::move(exclusions);
-		m_revision = snapshot.revision; m_workspaceRevision = workspaceRevision; m_accountGeneration = accountGeneration;
+		m_revision = snapshot.Revision(); m_workspaceRevision = workspaceRevision; m_accountGeneration = accountGeneration;
 		m_synchronized = true;
 		return Status::Synchronized;
 	} catch (const std::exception&) {
@@ -342,9 +345,10 @@ SenpExtensionActivationState CSenpWindowExtensions::RequestView(std::wstring_vie
 	if (m_closed) return SenpExtensionActivationState::Stopped;
 	if (m_entered) return SenpExtensionActivationState::Busy;
 	WindowExtensionsCall call(m_entered);
-	(void)m_activation.RequestView(viewId, now, explicitRetry);
+	(void)m_activation.RequestView(viewId, now, explicitRetry
+		? SenpActivationTrigger::ExplicitRetry : SenpActivationTrigger::Visibility);
 	for (const auto& [id, entry] : m_entries) {
-		if (std::ranges::any_of(entry->m_descriptor.views, [&](const auto& view) { return view.id == viewId; }))
+		if (std::ranges::any_of(entry->m_descriptor.Views(), [&](const auto& view) { return view.Id() == viewId; }))
 			return m_activation.State(id).value_or(SenpExtensionActivationState::Unsupported);
 	}
 	return SenpExtensionActivationState::Unsupported;

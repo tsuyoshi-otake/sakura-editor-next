@@ -22,6 +22,8 @@
 */
 
 #include "StdAfx.h"
+#include <cwchar>
+#include "cxx/WindowMessage.hpp"
 #include "func/Funccode.h"
 #include "CMacro.h"
 #include "_main/CControlTray.h"
@@ -44,31 +46,24 @@
 #include "config/app_constants.h"
 #include "_os/CClipboard.h"
 
-CMacro::CMacro( EFunctionCode nFuncID )
+namespace {
+
+// Search and Replace share three option bits. Grep uses its own flag layout.
+int EncodeSearchOptions(const SSearchOption& options) noexcept
 {
-	m_nFuncID = nFuncID;
-	m_pNext = nullptr;
-	m_pParamTop = m_pParamBot = nullptr;
+	return (options.WholeWords() ? 0x01 : 0)
+		| (options.MatchCase() ? 0x02 : 0)
+		| (options.UsesRegex() ? 0x04 : 0);
 }
 
-CMacro::~CMacro( void )
+SSearchOption DecodeSearchOptions(int flags) noexcept
 {
-	ClearMacroParam();
+	return { (flags & 0x04) != 0, (flags & 0x02) != 0, (flags & 0x01) != 0 };
 }
 
-void CMacro::ClearMacroParam()
-{
-	CMacroParam* p = m_pParamTop;
-	CMacroParam* del_p;
-	while (p){
-		del_p = p;
-		p = p->m_pNext;
-		delete del_p;
-	}
-	m_pParamTop = nullptr;
-	m_pParamBot = nullptr;
-	return;
-}
+} // namespace
+
+CMacro::CMacro(EFunctionCode nFuncID) : m_nFuncID(nFuncID) {}
 
 /*	引数の型振り分け
 	機能IDによって、期待する型は異なります。
@@ -77,10 +72,10 @@ void CMacro::ClearMacroParam()
 
 	lParamは、HandleCommandのparamに値を渡しているコマンドの場合にのみ使います。
 */
-void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
+void CMacro::AddLParam( const cxx::WindowMessage::Long* lParams, const CEditView* pcEditView )
 {
 	int nOption = 0;
-	LPARAM lParam = lParams[0];
+	cxx::WindowMessage::Long lParam = lParams[0];
 	switch( m_nFuncID ){
 	case F_GOLOGICALLINETOP_BOX:
 	case F_GOLINETOP_BOX:
@@ -106,7 +101,7 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 				case F_HalfPageUp_BOX:
 				case F_HalfPageDown_BOX:
 					if( lParam == 0 ){
-						AddIntParam( (Int)pcEditView->GetTextArea().m_nViewRowNum / 2 );
+						AddIntParam( (Int)pcEditView->GetTextArea().VisibleRows() / 2 );
 					}else{
 						AddIntParam( lParam );
 					}
@@ -114,7 +109,7 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 				case F_1PageUp_BOX:
 				case F_1PageDown_BOX:
 					if( lParam == 0 ){
-						AddIntParam( (Int)pcEditView->GetTextArea().m_nViewRowNum - 1 );
+						AddIntParam( (Int)pcEditView->GetTextArea().VisibleRows() - 1 );
 					}else{
 						AddIntParam( lParam );
 					}
@@ -131,7 +126,7 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 				nParamOption = (int)lParam;
 			}
 			if( nParamOption == 0 ){
-				if( GetDllShareData().m_Common.m_sEdit.m_bBoxSelectLock ){
+				if( pcEditView->ViewSettings().m_sEdit.m_bBoxSelectLock ){
 					nParamOption = 0x01;
 				}else{
 					nParamOption = 0x02;
@@ -144,26 +139,26 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	case F_FILEOPEN:
 	case F_EXECEXTMACRO:
 		{
-			AddStringParam( (const wchar_t*)lParam );	//	lParamを追加。
+			AddStringParam( cxx::WindowMessage::BorrowedText(lParam) );	//	lParamを追加。
 		}
 		break;
 
 	case F_EXECMD:
 		{
-			AddStringParam( (const wchar_t*)lParam );	//	lParamを追加。
+			AddStringParam( cxx::WindowMessage::BorrowedText(lParam) );	//	lParamを追加。
 			AddIntParam( (int)lParams[1] );
 			if( lParams[2] != 0 ){
-				AddStringParam( (const wchar_t*)lParams[2] );
+				AddStringParam( cxx::WindowMessage::BorrowedText(lParams[2]) );
 			}
 		}
 		break;
 
 	case F_JUMP:	//	指定行へジャンプ（ただしPL/SQLコンパイルエラー行へのジャンプは未対応）
 		{
-			AddIntParam( GetEditWnd().m_cDlgJump.m_nLineNum );
-			LPARAM lFlag = 0x00;
-			lFlag |= GetDllShareData().m_bLineNumIsCRLF_ForJump		? 0x01 : 0x00;
-			lFlag |= GetEditWnd().m_cDlgJump.m_bPLSQL	? 0x02 : 0x00;
+			AddIntParam( pcEditView->Frame().m_cDlgJump.m_nLineNum );
+			cxx::WindowMessage::Long lFlag = 0x00;
+			lFlag |= pcEditView->Frame().GetShareData()->JumpUsesLogicalLines()		? 0x01 : 0x00;
+			lFlag |= pcEditView->Frame().m_cDlgJump.m_bPLSQL	? 0x02 : 0x00;
 			AddIntParam( lFlag );
 		}
 		break;
@@ -174,13 +169,10 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 		{
 			AddStringParam( pcEditView->m_strCurSearchKey.c_str() );	//	lParamを追加。
 
-			LPARAM lFlag = 0x00;
-			lFlag |= pcEditView->m_sCurSearchOption.bWordOnly		? 0x01 : 0x00;
-			lFlag |= pcEditView->m_sCurSearchOption.bLoHiCase		? 0x02 : 0x00;
-			lFlag |= pcEditView->m_sCurSearchOption.bRegularExp		? 0x04 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bNOTIFYNOTFOUND				? 0x08 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bAutoCloseDlgFind				? 0x10 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bSearchAll					? 0x20 : 0x00;
+			cxx::WindowMessage::Long lFlag = EncodeSearchOptions(pcEditView->m_sCurSearchOption);
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bNOTIFYNOTFOUND				? 0x08 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bAutoCloseDlgFind				? 0x10 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bSearchAll					? 0x20 : 0x00;
 			AddIntParam( lFlag );
 		}
 		break;
@@ -188,19 +180,16 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	case F_REPLACE_ALL:
 		{
 			AddStringParam( pcEditView->m_strCurSearchKey.c_str() );	//	lParamを追加。
-			AddStringParam( GetEditWnd().m_cDlgReplace.m_strText2.c_str() );	//	lParamを追加。
+			AddStringParam( pcEditView->Frame().m_cDlgReplace.m_strText2.c_str() );	//	lParamを追加。
 
-			LPARAM lFlag = 0x00;
-			lFlag |= pcEditView->m_sCurSearchOption.bWordOnly		? 0x01 : 0x00;
-			lFlag |= pcEditView->m_sCurSearchOption.bLoHiCase		? 0x02 : 0x00;
-			lFlag |= pcEditView->m_sCurSearchOption.bRegularExp	? 0x04 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bNOTIFYNOTFOUND				? 0x08 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bAutoCloseDlgFind				? 0x10 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bSearchAll					? 0x20 : 0x00;
-			lFlag |= GetEditWnd().m_cDlgReplace.m_nPaste					? 0x40 : 0x00;	//	CShareDataに入れなくていいの？
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bSelectedArea					? 0x80 : 0x00;	//	置換する時は選べない
-			lFlag |= GetEditWnd().m_cDlgReplace.m_nReplaceTarget << 8;	//	8bitシフト（0x100で掛け算）
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bConsecutiveAll				? 0x0400: 0x00;	// 2007.01.16 ryoji
+			cxx::WindowMessage::Long lFlag = EncodeSearchOptions(pcEditView->m_sCurSearchOption);
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bNOTIFYNOTFOUND				? 0x08 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bAutoCloseDlgFind				? 0x10 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bSearchAll					? 0x20 : 0x00;
+			lFlag |= pcEditView->Frame().m_cDlgReplace.m_nPaste					? 0x40 : 0x00;	//	CShareDataに入れなくていいの？
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bSelectedArea					? 0x80 : 0x00;	//	置換する時は選べない
+			lFlag |= pcEditView->Frame().m_cDlgReplace.m_nReplaceTarget << 8;	//	8bitシフト（0x100で掛け算）
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bConsecutiveAll				? 0x0400: 0x00;	// 2007.01.16 ryoji
 			AddIntParam( lFlag );
 		}
 		break;
@@ -210,38 +199,38 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 			CDlgGrep* pcDlgGrep;
 			CDlgGrepReplace* pcDlgGrepRep;
 			if( F_GREP == m_nFuncID ){
-				pcDlgGrep = &GetEditWnd().m_cDlgGrep;
+				pcDlgGrep = &pcEditView->Frame().m_cDlgGrep;
 				pcDlgGrepRep = nullptr;
 				AddStringParam( pcDlgGrep->m_strText.c_str() );
 			}else{
-				pcDlgGrep = pcDlgGrepRep = &GetEditWnd().m_cDlgGrepReplace;
+				pcDlgGrep = pcDlgGrepRep = &pcEditView->Frame().m_cDlgGrepReplace;
 				AddStringParam( pcDlgGrep->m_strText.c_str() );
-				AddStringParam( GetEditWnd().m_cDlgGrepReplace.m_strText2.c_str() );
+				AddStringParam( pcEditView->Frame().m_cDlgGrepReplace.m_strText2.c_str() );
 			}
-			AddStringParam( GetDllShareData().m_sSearchKeywords.m_aGrepFiles[0] );	//	lParamを追加。
-			AddStringParam( GetDllShareData().m_sSearchKeywords.m_aGrepFolders[0] );	//	lParamを追加。
+			AddStringParam( pcEditView->Frame().GetShareData()->SearchHistory().m_aGrepFiles[0] );	//	lParamを追加。
+			AddStringParam( pcEditView->Frame().GetShareData()->SearchHistory().m_aGrepFolders[0] );	//	lParamを追加。
 
-			LPARAM lFlag = 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepSubFolder				? 0x01 : 0x00;
+			cxx::WindowMessage::Long lFlag = 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bGrepSubFolder				? 0x01 : 0x00;
 			//			この編集中のテキストから検索する(0x02.未実装)
-			lFlag |= pcDlgGrep->m_sSearchOption.bLoHiCase		? 0x04 : 0x00;
-			lFlag |= pcDlgGrep->m_sSearchOption.bRegularExp	? 0x08 : 0x00;
-			lFlag |= (GetDllShareData().m_Common.m_sSearch.m_nGrepCharSet == CODE_AUTODETECT) ? 0x10 : 0x00;	//	2002/09/21 Moca 下位互換性のための処理
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_nGrepOutputLineType == 1	? 0x20 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_nGrepOutputLineType == 2	? 0x400000 : 0x00;	// 2014.09.23 否ヒット行
-			lFlag |= (GetDllShareData().m_Common.m_sSearch.m_nGrepOutputStyle == 2)		? 0x40 : 0x00;	//	CShareDataに入れなくていいの？
-			lFlag |= (GetDllShareData().m_Common.m_sSearch.m_nGrepOutputStyle == 3)		? 0x80 : 0x00;
-			ECodeType code = GetDllShareData().m_Common.m_sSearch.m_nGrepCharSet;
+			lFlag |= pcDlgGrep->m_sSearchOption.MatchCase()		? 0x04 : 0x00;
+			lFlag |= pcDlgGrep->m_sSearchOption.UsesRegex()	? 0x08 : 0x00;
+			lFlag |= (pcEditView->ViewSettings().m_sSearch.m_nGrepCharSet == CODE_AUTODETECT) ? 0x10 : 0x00;	//	2002/09/21 Moca 下位互換性のための処理
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_nGrepOutputLineType == 1	? 0x20 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_nGrepOutputLineType == 2	? 0x400000 : 0x00;	// 2014.09.23 否ヒット行
+			lFlag |= (pcEditView->ViewSettings().m_sSearch.m_nGrepOutputStyle == 2)		? 0x40 : 0x00;	//	CShareDataに入れなくていいの？
+			lFlag |= (pcEditView->ViewSettings().m_sSearch.m_nGrepOutputStyle == 3)		? 0x80 : 0x00;
+			ECodeType code = pcEditView->ViewSettings().m_sSearch.m_nGrepCharSet;
 			if( IsValidCodeType(code) || CODE_AUTODETECT == code ){
 				lFlag |= code << 8;
 			}
-			lFlag |= pcDlgGrep->m_sSearchOption.bWordOnly								? 0x10000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepOutputFileOnly			? 0x20000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepOutputBaseFolder		? 0x40000 : 0x00;
-			lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepSeparateFolder			? 0x80000 : 0x00;
+			lFlag |= pcDlgGrep->m_sSearchOption.WholeWords()								? 0x10000 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bGrepOutputFileOnly			? 0x20000 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bGrepOutputBaseFolder		? 0x40000 : 0x00;
+			lFlag |= pcEditView->ViewSettings().m_sSearch.m_bGrepSeparateFolder			? 0x80000 : 0x00;
 			if( F_GREP_REPLACE == m_nFuncID ){
 				lFlag |= pcDlgGrepRep->m_bPaste											? 0x100000 : 0x00;
-				lFlag |= GetDllShareData().m_Common.m_sSearch.m_bGrepBackup				? 0x200000 : 0x00;
+				lFlag |= pcEditView->ViewSettings().m_sSearch.m_bGrepBackup				? 0x200000 : 0x00;
 			}
 			AddIntParam( lFlag );
 			AddIntParam( code );
@@ -281,7 +270,7 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	case F_HalfPageDown:
 	case F_HalfPageDown_Sel:
 		if( lParam == 0 ){
-			AddIntParam( (Int)pcEditView->GetTextArea().m_nViewRowNum / 2 );
+			AddIntParam( (Int)pcEditView->GetTextArea().VisibleRows() / 2 );
 		}else{
 			AddIntParam( lParam );
 		}
@@ -291,7 +280,7 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	case F_1PageDown:
 	case F_1PageDown_Sel:
 		if( lParam == 0 ){
-			AddIntParam( (Int)pcEditView->GetTextArea().m_nViewRowNum - 1 );
+			AddIntParam( (Int)pcEditView->GetTextArea().VisibleRows() - 1 );
 		}else{
 			AddIntParam( lParam );
 		}
@@ -304,126 +293,31 @@ void CMacro::AddLParam( const LPARAM* lParams, const CEditView* pcEditView )
 	}
 }
 
-void CMacroParam::SetStringParam( const WCHAR* szParam, int nLength )
+void CMacro::AddStringParam(const WCHAR* text, int length)
 {
-	Clear();
-	int nLen;
-	if( nLength == -1 ){
-		nLen = (int)wcslen( szParam );
-	}else{
-		nLen = nLength;
-	}
-	m_pData = new WCHAR[nLen + 1];
-	wmemcpy( m_pData, szParam, nLen );
-	m_pData[nLen] = L'\0';
-	m_nDataLen = nLen;
-	m_eType = EMacroParamTypeStr;
-}
-
-void CMacroParam::SetIntParam( const int nParam )
-{
-	Clear();
-	m_pData = new WCHAR[16];	//	数値格納（最大16桁）用
-	_itow(nParam, m_pData, 10);
-	m_nDataLen = (int)wcslen(m_pData);
-	m_eType = EMacroParamTypeInt;
-}
-
-/*	引数に文字列を追加。
-*/
-void CMacro::AddStringParam( const WCHAR* szParam, int nLength )
-{
-	CMacroParam* param = new CMacroParam();
-
-	param->SetStringParam( szParam, nLength );
-
-	//	リストの整合性を保つ
-	if (m_pParamTop){
-		m_pParamBot->m_pNext = param; 
-		m_pParamBot = param;
-	}
-	else {
-		m_pParamTop = param;
-		m_pParamBot = m_pParamTop;
+	if (length == -1) {
+		m_params.emplace_back(std::wstring(text));
+	} else {
+		m_params.emplace_back(std::wstring(text, static_cast<size_t>(length)));
 	}
 }
 
-/*	引数に数値を追加。
-*/
-void CMacro::AddIntParam( const LPARAM lParam )
+void CMacro::AddIntParam(cxx::WindowMessage::Long value)
 {
-	CMacroParam* param = new CMacroParam();
-
-	param->SetIntParam( int(lParam) );
-
-	//	リストの整合性を保つ
-	if (m_pParamTop){
-		m_pParamBot->m_pNext = param; 
-		m_pParamBot = param;
-	}
-	else {
-		m_pParamTop = param;
-		m_pParamBot = m_pParamTop;
-	}
+	m_params.emplace_back(static_cast<int>(value));
 }
 
-/**	コマンドを実行する（pcEditView->GetCommander().HandleCommandを発行する）
-	m_nFuncIDによって、引数の型を正確に渡してあげましょう。
-	
-	@note
-	paramArrは何かのポインタ（アドレス）をLONGであらわした値になります。
-	引数がchar*のときは、paramArr[i]をそのままHandleCommandに渡してかまいません。
-	引数がintのときは、*((int*)paramArr[i])として渡しましょう。
-	
-	たとえば、F_INSTEXT_Wの1つめ、2つめの引数は文字列、3つめの引数はint、4つめの引数が無し。だったりする場合は、次のようにしましょう。
-	pcEditView->GetCommander().HandleCommand( m_nFuncID, true, paramArr[0], paramArr[1], *((int*)paramArr[2]), 0);
-	
-	@date 2007.07.20 genta : flags追加．FA_FROMMACROはflagsに含めて渡すものとする．
-		(1コマンド発行毎に毎回演算する必要はないので)
-*/
+// 再生側は最大8個のNUL終端引数を受け取る。保存側は明示長を含むすべての引数を使う。
 bool CMacro::Exec( CEditView* pcEditView, int flags ) const
 {
-	const int maxArg = 8;
-	const WCHAR* paramArr[maxArg] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
-	int paramLenArr[maxArg] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-	CMacroParam* p = m_pParamTop;
-	int i = 0;
-	for (i = 0; i < maxArg; i++) {
-		if (!p) break;	//	pが無ければbreak;
-		paramArr[i] = p->m_pData;
-		paramLenArr[i] = (int)wcslen(paramArr[i]);
-		p = p->m_pNext;
+	const WCHAR* paramArr[MaxArguments]{};
+	int paramLenArr[MaxArguments]{};
+	const int count = static_cast<int>(std::min(m_params.size(), static_cast<size_t>(MaxArguments)));
+	for (int i = 0; i < count; ++i) {
+		paramArr[i] = m_params[i].Text().c_str();
+		paramLenArr[i] = static_cast<int>(wcslen(paramArr[i]));
 	}
-	return CMacro::HandleCommand(pcEditView, (EFunctionCode)(m_nFuncID | flags), paramArr, paramLenArr, i);
-}
-
-WCHAR* CMacro::GetParamAt(CMacroParam* p, int index)
-{
-	CMacroParam* x = p;
-	int i = 0;
-	while(i < index){
-		if( x == nullptr ){
-			return nullptr;
-		}
-		x = x->m_pNext;
-		i++;
-	}
-	if( x == nullptr ){
-		return nullptr;
-	}
-	return x->m_pData;
-}
-
-int CMacro::GetParamCount() const
-{
-	CMacroParam* p = m_pParamTop;
-	int n = 0;
-	while( p ){
-		n++;
-		p = p->m_pNext;
-	}
-	return n;
+	return HandleCommand(pcEditView, static_cast<EFunctionCode>(m_nFuncID | flags), paramArr, paramLenArr, count);
 }
 
 static inline int wtoi_def( const WCHAR* arg, int def_val )
@@ -446,8 +340,6 @@ void CMacro::Save( HINSTANCE hInstance, CTextOutputStream& out ) const
 {
 	WCHAR			szFuncName[1024];
 	WCHAR			szFuncNameJapanese[500];
-	int				nTextLen;
-	const WCHAR*	pText;
 	CNativeW		cmemWork;
 	int nFuncID = m_nFuncID;
 
@@ -455,52 +347,43 @@ void CMacro::Save( HINSTANCE hInstance, CTextOutputStream& out ) const
 	if (CSMacroMgr::GetFuncInfoByID( hInstance, nFuncID, szFuncName, szFuncNameJapanese)){
 		// 2014.01.24 Moca マクロ書き出しをm_eTypeを追加して統合
 		out.WriteF( L"%ls(", szFuncName ); // 2014.12.25 Moca "S_"を削除
-		CMacroParam* pParam = m_pParamTop;
-		while( pParam ){
-			if( pParam != m_pParamTop ){
-				out.WriteString( L", " );
+		for (const auto& param : m_params) {
+			if (&param != &m_params.front()) {
+				out.WriteString(L", ");
 			}
-			switch( pParam->m_eType ){
-			case EMacroParamTypeInt:
-				out.WriteString( pParam->m_pData );
-				break;
-			case EMacroParamTypeStr:
-				pText = pParam->m_pData;
-				nTextLen = pParam->m_nDataLen;
-				cmemWork.SetString( pText, nTextLen );
-				cmemWork.Replace( L"\\", L"\\\\" );
-				cmemWork.Replace( L"\'", L"\\\'" );
-				cmemWork.Replace( L"\r", L"\\r" );
-				cmemWork.Replace( L"\n", L"\\n" );
-				cmemWork.Replace( L"\t", L"\\t" );
-				cmemWork.Replace( L"\0", 1, L"\\u0000", 6 );
-				cmemWork.Replace( L"\u0085", L"\\u0085" );
-				cmemWork.Replace( L"\u2028", L"\\u2028" );
-				cmemWork.Replace( L"\u2029", L"\\u2029" );
-				for( int c = 1; c < 0x20; c++ ){
-					int nLen = cmemWork.GetStringLength();
-					const wchar_t* p = cmemWork.GetStringPtr();
-					for( int i = 0; i < nLen; i++ ){
-						if( p[i] == c ){
-							wchar_t from[2];
-							wchar_t to[7];
-							from[0] = wchar_t(c);
-							from[1] = L'\0';
-							auto_sprintf( to, L"\\u%04x", c );
-							cmemWork.Replace( from, to );
-							break;
-						}
+			if (!param.Quoted()) {
+				out.WriteString(param.Text().c_str());
+				continue;
+			}
+			cmemWork.SetString(param.Text().c_str(), static_cast<int>(param.Text().size()));
+			cmemWork.Replace( L"\\", L"\\\\" );
+			cmemWork.Replace( L"\'", L"\\\'" );
+			cmemWork.Replace( L"\r", L"\\r" );
+			cmemWork.Replace( L"\n", L"\\n" );
+			cmemWork.Replace( L"\t", L"\\t" );
+			cmemWork.Replace( L"\0", 1, L"\\u0000", 6 );
+			cmemWork.Replace( L"\u0085", L"\\u0085" );
+			cmemWork.Replace( L"\u2028", L"\\u2028" );
+			cmemWork.Replace( L"\u2029", L"\\u2029" );
+			for( int c = 1; c < 0x20; c++ ){
+				int nLen = cmemWork.GetStringLength();
+				const wchar_t* p = cmemWork.GetStringPtr();
+				for( int i = 0; i < nLen; i++ ){
+					if( p[i] == c ){
+						wchar_t from[2];
+						wchar_t to[7];
+						from[0] = wchar_t(c);
+						from[1] = L'\0';
+						auto_sprintf( to, L"\\u%04x", c );
+						cmemWork.Replace( from, to );
+						break;
 					}
 				}
-				cmemWork.Replace( L"\u007f", L"\\u007f" );
-				out.WriteString( L"'" );
-				out.WriteString( cmemWork.GetStringPtr(), cmemWork.GetStringLength() );
-				out.WriteString( L"'" );
-				break;
-			default:
-				break;
 			}
-			pParam = pParam->m_pNext;
+			cmemWork.Replace( L"\u007f", L"\\u007f" );
+			out.WriteString( L"'" );
+			out.WriteString( cmemWork.GetStringPtr(), cmemWork.GetStringLength() );
+			out.WriteString( L"'" );
 		}
 		out.WriteF( L");\t// %ls\r\n", szFuncNameJapanese );
 		return;
@@ -622,7 +505,7 @@ bool CMacro::HandleCommand(
 		{
 			// マクロ引数値をEOLタイプ値に変換する	// 2009.08.18 ryoji
 			EEolType nEol;
-			switch( Argument[0] != nullptr ? _wtoi(Argument[0]) : 0 ){
+			switch( _wtoi(Argument[0]) ){
 			case 1:		nEol = EEolType::cr_and_lf; break;
 			case 3:		nEol = EEolType::line_feed; break;
 			case 4:		nEol = EEolType::carriage_return; break;
@@ -632,7 +515,7 @@ bool CMacro::HandleCommand(
 			default:	nEol = EEolType::none; break;
 			}
 			if( !CEol::IsNone( nEol ) ){
-				pcEditView->GetCommander().HandleCommand( Index, true, static_cast<LPARAM>(nEol), 0, 0, 0 );
+				pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(nEol), 0, 0, 0 );
 			}
 		}
 		break;
@@ -648,7 +531,7 @@ bool CMacro::HandleCommand(
 			return false;
 		}
 		{
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], 0, 0, 0 );	//	標準
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), 0, 0, 0 );	//	標準
 		}
 		}
 		break;
@@ -667,7 +550,7 @@ bool CMacro::HandleCommand(
 		}
 		{
 			int len = ArgLengths[0];
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], len, 0, 0 );	//	標準
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), len, 0, 0 );	//	標準
 		}
 		break;
 	/* 一つ目、二つ目とも引数は数値 */
@@ -675,7 +558,7 @@ bool CMacro::HandleCommand(
 		{
 			int		nCharSet = ( Argument[0] == nullptr || Argument[0][0] == '\0' ) ? CODE_NONE : _wtoi(Argument[0]);
 			BOOL	bBOM = ( Argument[1] == nullptr ) ? FALSE : (_wtoi(Argument[1]) != 0);
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)nCharSet, (LPARAM)bBOM, 0, 0 );
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(nCharSet), cxx::WindowMessage::ToLong(bBOM), 0, 0 );
 		}
 		break;
 	case F_JUMP:		//	指定行へジャンプ（ただしPL/SQLコンパイルエラー行へのジャンプは未対応）
@@ -697,10 +580,10 @@ bool CMacro::HandleCommand(
 			return false;
 		}
 		{
-			GetEditWnd().m_cDlgJump.m_nLineNum = _wtoi(Argument[0]);	//ジャンプ先
-			LPARAM lFlag = Argument[1] != nullptr ? _wtoi(Argument[1]) : 1; // デフォルト1
-			GetDllShareData().m_bLineNumIsCRLF_ForJump = ((lFlag & 0x01)!=0);
-			GetEditWnd().m_cDlgJump.m_bPLSQL = lFlag & 0x02 ? 1 : 0;
+			pcEditView->Frame().m_cDlgJump.m_nLineNum = _wtoi(Argument[0]);	//ジャンプ先
+			const int lFlag = Argument[1] != nullptr ? _wtoi(Argument[1]) : 1; // デフォルト1
+			pcEditView->Frame().GetShareData()->SetJumpUsesLogicalLines(((lFlag & 0x01)!=0));
+			pcEditView->Frame().m_cDlgJump.m_bPLSQL = lFlag & 0x02 ? 1 : 0;
 			pcEditView->GetCommander().HandleCommand( Index, true, 0, 0, 0, 0 );	//	標準
 		}
 		break;
@@ -729,11 +612,8 @@ bool CMacro::HandleCommand(
 		//		0x800	(マクロ専用)検索キーを履歴に登録しない
 		//		0x1000	(マクロ専用)検索オプションを元に戻す
 		{
-			LPARAM lFlag = Argument[1] != nullptr ? _wtoi(Argument[1]) : 0;
-			SSearchOption sSearchOption;
-			sSearchOption.bWordOnly			= (0 != (lFlag & 0x01));
-			sSearchOption.bLoHiCase			= (0 != (lFlag & 0x02));
-			sSearchOption.bRegularExp		= (0 != (lFlag & 0x04));
+			const int lFlag = Argument[1] != nullptr ? _wtoi(Argument[1]) : 0;
+			const auto sSearchOption = DecodeSearchOptions(lFlag);
 			bool bAddHistory = (0 == (lFlag & 0x800));
 			bool bBackupFlag = (0 != (lFlag & 0x1000));
 			CommonSetting_Search backupFlags;
@@ -742,7 +622,7 @@ bool CMacro::HandleCommand(
 			bool backupKeyMark = false;
 			int nBackupSearchKeySequence = 0;
 			if( bBackupFlag ){
-				backupFlags = GetDllShareData().m_Common.m_sSearch;
+				backupFlags = pcEditView->Frame().GetShareData()->CommonSettings().m_sSearch;
 				backupLocalFlags = pcEditView->m_sCurSearchOption;
 				backupStr = pcEditView->m_strCurSearchKey;
 				backupKeyMark = pcEditView->m_bCurSrchKeyMark;
@@ -763,27 +643,27 @@ bool CMacro::HandleCommand(
 				/* 検索文字列 */
 				if( nLen < _MAX_PATH && bAddHistory ){
 					CSearchKeywordManager().AddToSearchKeyArr( Argument[0] );
-					GetDllShareData().m_Common.m_sSearch.m_sSearchOption = sSearchOption;
+					pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_sSearchOption = sSearchOption;
 				}
 				pcEditView->m_strCurSearchKey = Argument[0];
 				pcEditView->m_sCurSearchOption = sSearchOption;
 				pcEditView->m_bCurSearchUpdate = true;
-				pcEditView->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+				pcEditView->m_nCurSearchKeySequence = pcEditView->Frame().GetShareData()->CommonSettings().m_sSearch.m_nSearchKeySequence;
 			}
 			//	設定値バックアップ
 			//	マクロパラメータ→設定値変換
-			GetDllShareData().m_Common.m_sSearch.m_bNOTIFYNOTFOUND	= lFlag & 0x08 ? 1 : 0;
-			GetDllShareData().m_Common.m_sSearch.m_bAutoCloseDlgFind	= lFlag & 0x10 ? 1 : 0;
-			GetDllShareData().m_Common.m_sSearch.m_bSearchAll			= lFlag & 0x20 ? 1 : 0;
+			pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bNOTIFYNOTFOUND	= lFlag & 0x08 ? 1 : 0;
+			pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bAutoCloseDlgFind	= lFlag & 0x10 ? 1 : 0;
+			pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bSearchAll			= lFlag & 0x20 ? 1 : 0;
 
 			//	コマンド発行
 			pcEditView->GetCommander().HandleCommand( Index, true, 0, 0, 0, 0);
 			if( bBackupFlag ){
-				GetDllShareData().m_Common.m_sSearch = backupFlags;
+				pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch = backupFlags;
 				pcEditView->m_sCurSearchOption = backupLocalFlags;
 				pcEditView->m_strCurSearchKey = std::move(backupStr);
 				pcEditView->m_bCurSearchUpdate = true;
-				pcEditView->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+				pcEditView->m_nCurSearchKeySequence = pcEditView->Frame().GetShareData()->CommonSettings().m_sSearch.m_nSearchKeySequence;
 				pcEditView->ChangeCurRegexp( backupKeyMark );
 				pcEditView->m_bCurSrchKeyMark = backupKeyMark;
 				if( !backupKeyMark ){
@@ -826,7 +706,7 @@ bool CMacro::HandleCommand(
 		{
 			int nOpt = wtoi_def(Argument[1], 0);
 			const wchar_t* pDir = wtow_def(Argument[2], nullptr);
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], nOpt, (LPARAM)pDir, 0 );
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), nOpt, cxx::WindowMessage::ToLong(pDir), 0 );
 		}
 		break;
 
@@ -846,7 +726,7 @@ bool CMacro::HandleCommand(
 			return false;
 		}
 		{
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], ArgLengths[0], (LPARAM)(Argument[1] != nullptr ? _wtoi(Argument[1]) : 0 ), 0);
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), ArgLengths[0], (Argument[1] != nullptr ? _wtoi(Argument[1]) : 0 ), 0);
 		}
 		break;
 
@@ -871,9 +751,9 @@ bool CMacro::HandleCommand(
 			pcEditView->GetCommander().HandleCommand(
 				Index,
 				true,
-				(LPARAM)Argument[0], 
-				(LPARAM)(Argument[1] != nullptr ? _wtoi(Argument[1]) : 0 ),
-				(LPARAM)(Argument[2] != nullptr ? _wtoi(Argument[2]) : 0 ),
+				cxx::WindowMessage::ToLong(Argument[0]),
+				(Argument[1] != nullptr ? _wtoi(Argument[1]) : 0 ),
+				(Argument[2] != nullptr ? _wtoi(Argument[2]) : 0 ),
 				0
 			);
 		}
@@ -915,12 +795,9 @@ bool CMacro::HandleCommand(
 			return false;
 		}
 		{
-			CDlgReplace& cDlgReplace = GetEditWnd().m_cDlgReplace;
-			LPARAM lFlag = Argument[2] != nullptr ? _wtoi(Argument[2]) : 0;
-			SSearchOption sSearchOption;
-			sSearchOption.bWordOnly			= (0 != (lFlag & 0x01));
-			sSearchOption.bLoHiCase			= (0 != (lFlag & 0x02));
-			sSearchOption.bRegularExp		= (0 != (lFlag & 0x04));
+			CDlgReplace& cDlgReplace = pcEditView->Frame().m_cDlgReplace;
+			const int lFlag = Argument[2] != nullptr ? _wtoi(Argument[2]) : 0;
+			const auto sSearchOption = DecodeSearchOptions(lFlag);
 			bool bAddHistory = (0 == (lFlag & 0x800));
 			bool bBackupFlag = (0 != (lFlag & 0x1000));
 			CommonSetting_Search backupFlags;
@@ -930,7 +807,7 @@ bool CMacro::HandleCommand(
 			int nBackupSearchKeySequence = 0;
 			bool backupKeyMark = 0;
 			if( bBackupFlag ){
-				backupFlags = GetDllShareData().m_Common.m_sSearch;
+				backupFlags = pcEditView->Frame().GetShareData()->CommonSettings().m_sSearch;
 				backupLocalFlags = pcEditView->m_sCurSearchOption;
 				backupStr = pcEditView->m_strCurSearchKey;
 				backupStrRep = cDlgReplace.m_strText2;
@@ -949,12 +826,12 @@ bool CMacro::HandleCommand(
 			/* 検索文字列 */
 			if( wcslen(Argument[0]) < _MAX_PATH && bAddHistory ){
 				CSearchKeywordManager().AddToSearchKeyArr( Argument[0] );
-				GetDllShareData().m_Common.m_sSearch.m_sSearchOption = sSearchOption;
+				pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_sSearchOption = sSearchOption;
 			}
 			pcEditView->m_strCurSearchKey = Argument[0];
 			pcEditView->m_sCurSearchOption = sSearchOption;
 			pcEditView->m_bCurSearchUpdate = true;
-			pcEditView->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+			pcEditView->m_nCurSearchKeySequence = pcEditView->Frame().GetShareData()->CommonSettings().m_sSearch.m_nSearchKeySequence;
 
 			/* 置換後文字列 */
 			if( wcslen(Argument[1]) < _MAX_PATH && bAddHistory ){
@@ -962,9 +839,9 @@ bool CMacro::HandleCommand(
 			}
 			cDlgReplace.m_strText2 = Argument[1];
 
-			GetDllShareData().m_Common.m_sSearch.m_bNOTIFYNOTFOUND	= lFlag & 0x08 ? 1 : 0;
-			GetDllShareData().m_Common.m_sSearch.m_bAutoCloseDlgFind	= lFlag & 0x10 ? 1 : 0;
-			GetDllShareData().m_Common.m_sSearch.m_bSearchAll			= lFlag & 0x20 ? 1 : 0;
+			pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bNOTIFYNOTFOUND	= lFlag & 0x08 ? 1 : 0;
+			pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bAutoCloseDlgFind	= lFlag & 0x10 ? 1 : 0;
+			pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bSearchAll			= lFlag & 0x20 ? 1 : 0;
 			cDlgReplace.m_nPaste			= lFlag & 0x40 ? 1 : 0;	//	CShareDataに入れなくていいの？
 			cDlgReplace.m_bConsecutiveAll = lFlag & 0x0400 ? 1 : 0;	// 2007.01.16 ryoji
 			if (LOWORD(Index) == F_REPLACE) {	// 2007.07.08 genta コマンドは下位ワード
@@ -977,18 +854,18 @@ bool CMacro::HandleCommand(
 			}
 			cDlgReplace.m_nReplaceTarget	= (lFlag >> 8) & 0x03;	//	8bitシフト（0x100で割り算）	// 2007.01.16 ryoji 下位 2bitだけ取り出す
 			if( bAddHistory ){
-				GetDllShareData().m_Common.m_sSearch.m_bConsecutiveAll = cDlgReplace.m_bConsecutiveAll;
-				GetDllShareData().m_Common.m_sSearch.m_bSelectedArea = cDlgReplace.m_bSelectedArea;
+				pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bConsecutiveAll = cDlgReplace.m_bConsecutiveAll;
+				pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch.m_bSelectedArea = cDlgReplace.m_bSelectedArea;
 			}
 			//	コマンド発行
 			pcEditView->GetCommander().HandleCommand( Index, true, 0, 0, 0, 0);
 			if( bBackupFlag ){
-				GetDllShareData().m_Common.m_sSearch = backupFlags;
+				pcEditView->Frame().GetShareData()->EditCommonSettings().m_sSearch = backupFlags;
 				pcEditView->m_sCurSearchOption = backupLocalFlags;
 				pcEditView->m_strCurSearchKey = std::move(backupStr);
 				pcEditView->m_bCurSearchUpdate = true;
 				cDlgReplace.m_strText2 = std::move(backupStrRep);
-				pcEditView->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+				pcEditView->m_nCurSearchKeySequence = pcEditView->Frame().GetShareData()->CommonSettings().m_sSearch.m_nSearchKeySequence;
 				pcEditView->ChangeCurRegexp( backupKeyMark );
 				pcEditView->m_bCurSrchKeyMark = backupKeyMark;
 				if( !backupKeyMark ){
@@ -1000,6 +877,9 @@ bool CMacro::HandleCommand(
 		break;
 	case F_GREP_REPLACE:
 	case F_GREP:
+		// These macro arguments are Win32 paths and launch a local editor
+		// directly. They carry no Linux connection or workspace binding.
+		if (pcEditView->Frame().CurrentGrepTarget() != CEditWnd::GrepTarget::Local) return false;
 		//	Argument[0]	検索文字列
 		//	Argument[1]	検索対象にするファイル名
 		//	Argument[2]	検索対象にするフォルダー名
@@ -1069,7 +949,7 @@ bool CMacro::HandleCommand(
 			CNativeW cmWork2;	cmWork2.SetString( Argument[ArgIndex+1] );	cmWork2.Replace( L"\"", L"\"\"" );	//	ファイル名
 			CNativeW cmWork3;	cmWork3.SetString( Argument[ArgIndex+2] );	cmWork3.Replace( L"\"", L"\"\"" );	//	フォルダー名
 
-			LPARAM lFlag = wtoi_def(Argument[ArgIndex+3], 5);
+			const int lFlag = wtoi_def(Argument[ArgIndex+3], 5);
 
 			// 2002/09/21 Moca 文字コードセット
 			ECodeType	nCharSet;
@@ -1083,7 +963,7 @@ bool CMacro::HandleCommand(
 					nCharSet = (ECodeType)nCode;
 				}
 				// 2013.06.11 5番目の引き数を文字コードにする
-				if( ArgIndex + 5 <= ArgSize ){
+				if( ArgIndex + 5 <= ArgSize && Argument[ArgIndex + 4] ){
 					nCharSet = (ECodeType)_wtoi(Argument[ArgIndex + 4]);
 				}
 			}
@@ -1155,7 +1035,7 @@ bool CMacro::HandleCommand(
 			int  nCharCode = wtoi_def( Argument[1], CODE_AUTODETECT );
 			BOOL nViewMode = wtoi_def( Argument[2], FALSE );
 			const WCHAR* pDefFileName = wtow_def( Argument[3], L"" );
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], (LPARAM)nCharCode, (LPARAM)nViewMode, (LPARAM)pDefFileName );
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), cxx::WindowMessage::ToLong(nCharCode), cxx::WindowMessage::ToLong(nViewMode), cxx::WindowMessage::ToLong(pDefFileName) );
 		}
 		break;
 	case F_FILESAVEAS_DIALOG:
@@ -1194,14 +1074,14 @@ bool CMacro::HandleCommand(
 			default:	eEol = EEolType::none;	break;
 			}
 			
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], (LPARAM)nCharCode, (LPARAM)eEol, 0);
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), cxx::WindowMessage::ToLong(nCharCode), cxx::WindowMessage::ToLong(eEol), 0);
 		}
 		break;
 	/* 2つの引数が文字列 */
 	// Jul. 5, 2002 genta
 	case F_EXTHTMLHELP:
 	case F_EXECEXTMACRO:				// 2009.06.14 syat
-		pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], (LPARAM)Argument[1], 0, 0);
+		pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), cxx::WindowMessage::ToLong(Argument[1]), 0, 0);
 		break;
 	//	From Here Dec. 4, 2002 genta
 	case F_FILE_REOPEN				://開き直す
@@ -1223,9 +1103,8 @@ bool CMacro::HandleCommand(
 	//	To Here Dec. 4, 2002 genta
 	case F_TOPMOST:
 		{
-			int lparam1;
 			if( Argument[0] != nullptr ){
-				lparam1 = _wtoi( Argument[0] );
+				const int lparam1 = _wtoi( Argument[0] );
 				pcEditView->GetCommander().HandleCommand( Index, true, lparam1, 0, 0, 0 );
 			}
 		}
@@ -1233,7 +1112,7 @@ bool CMacro::HandleCommand(
 	case F_TAGJUMP_KEYWORD:	// @@ 2005.03.31 MIK
 		{
 			//引数はNULLでもOK
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)Argument[0], 0, 0, 0);
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(Argument[0]), 0, 0, 0);
 		}
 		break;
 	case F_NEXTWINDOW:
@@ -1296,7 +1175,7 @@ bool CMacro::HandleCommand(
 			int val0 = Argument[0] != nullptr ? _wtoi(Argument[0]) : 0;
 			int val1 = Argument[1] != nullptr ? _wtoi(Argument[1]) : 0;
 			int val2 = Argument[2] != nullptr ? _wtoi(Argument[2]) : 0;
-			pcEditView->GetCommander().HandleCommand( Index, true, (LPARAM)val0, (LPARAM)val1, (LPARAM)val2, 0 );
+			pcEditView->GetCommander().HandleCommand( Index, true, cxx::WindowMessage::ToLong(val0), cxx::WindowMessage::ToLong(val1), cxx::WindowMessage::ToLong(val2), 0 );
 		}
 		break;
 	case F_STATUSMSG:
@@ -1311,13 +1190,13 @@ bool CMacro::HandleCommand(
 			if( (val1 & 0x03) == 0 ){
 				pcEditView->SendStatusMessage( val0.c_str() );
 			}else if( (val1 & 0x03) == 1 ){
-				if( nullptr != GetEditWnd().m_cStatusBar.GetStatusHwnd() ){
+				if( nullptr != pcEditView->Frame().m_cStatusBar.GetStatusHwnd() ){
 					pcEditView->SendStatusMessage( val0.c_str() );
 				}else{
 					InfoMessage( pcEditView->GetHwnd(), L"%s", val0.c_str() );
 				}
 			}else if( (val1 & 0x03) == 2 ){
-				GetEditWnd().m_cStatusBar.SendStatusMessage2( val0.c_str() );
+				pcEditView->Frame().m_cStatusBar.SendStatusMessage2( val0.c_str() );
 			}
 		}
 		break;
@@ -1344,19 +1223,14 @@ bool CMacro::HandleCommand(
 				opeBlk->SetRefCount(1); // 強制的にリセットするため1を指定
 				pcEditView->SetUndoBuffer();
 				if( pcEditView->m_cCommander.GetOpeBlk() == nullptr && 0 < nCount ){
-					pcEditView->m_cCommander.SetOpeBlk(new COpeBlk());
-					pcEditView->m_cCommander.GetOpeBlk()->SetRefCount( nCount );
+					pcEditView->m_cCommander.EnsureOpeBlk().SetRefCount(nCount);
 				}
 			}
 		}
 		break;
 	case F_ADDREFUNDOBUFFER:
 		{
-			COpeBlk* opeBlk = pcEditView->m_cCommander.GetOpeBlk();
-			if( opeBlk == nullptr ){
-				pcEditView->m_cCommander.SetOpeBlk(new COpeBlk());
-			}
-			pcEditView->m_cCommander.GetOpeBlk()->AddRef();
+			pcEditView->m_cCommander.EnsureOpeBlk().AddRef();
 		}
 		break;
 	case F_SETUNDOBUFFER:
@@ -1366,17 +1240,9 @@ bool CMacro::HandleCommand(
 		break;
 	case F_APPENDUNDOBUFFERCURSOR:
 		{
-			COpeBlk* opeBlk = pcEditView->m_cCommander.GetOpeBlk();
-			if( opeBlk == nullptr ){
-				pcEditView->m_cCommander.SetOpeBlk(new COpeBlk());
-			}
-			opeBlk = pcEditView->m_cCommander.GetOpeBlk();
-			opeBlk->AddRef();
-			opeBlk->AppendOpe(
-				new CMoveCaretOpe(
-					pcEditView->GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
-				)
-			);
+			auto& block = pcEditView->m_cCommander.EnsureOpeBlk();
+			block.AddRef();
+			block.AppendOpe(std::make_unique<CMoveCaretOpe>(pcEditView->GetCaret().GetCaretLogicPos()));
 			pcEditView->SetUndoBuffer();
 		}
 		break;
@@ -1474,7 +1340,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		//	2006.09.04 ryoji 保存時のファイルのパス
 		{
 			const WCHAR* FileName = View->m_pcEditDoc->m_cDocFile.GetSaveFilePath();
-			SysString S(FileName, lstrlen(FileName));
+			SysString S(FileName, std::wcslen(FileName));
 			Wrap(&Result)->Receive(S);
 		}
 		return true;
@@ -1501,12 +1367,12 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
 			//void ExpandParameter(const char* pszSource, char* pszBuffer, int nBufferLen);
 			//pszSourceを展開して、pszBufferにコピー
-			wchar_t *Source;
-			int SourceLength;
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
+
+
+
 			wchar_t Buffer[2048];
-			CSakuraEnvironment::ExpandParameter(Source, Buffer, 2047);
-			delete[] Source;
+			CSakuraEnvironment::ExpandParameter(varCopy.StringValue(), Buffer, 2047);
+
 			SysString S(Buffer, wcslen(Buffer));
 			Wrap(&Result)->Receive(S);
 		}
@@ -1525,7 +1391,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 				}else{
 					nLine = CLogicInt(varCopy.Data.lVal - 1);
 				}
-				Buffer = View->m_pcEditDoc->m_cDocLineMgr.GetLine(nLine)->GetDocLineStrWithEOL(&nLength);
+				Buffer = CDocLine::GetDocLineStrWithEOL_Safe(View->m_pcEditDoc->m_cDocLineMgr.GetLine(nLine), &nLength);
 				if( Buffer != nullptr ){
 					SysString S( Buffer, nLength );
 					Wrap( &Result )->Receive( S );
@@ -1562,10 +1428,10 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 			// 2013.04.30 Moca 条件追加。不要な場合はChangeLayoutParamを呼ばない
 			if( 0 < varCopy.Data.iVal && nTab != varCopy.Data.iVal ){
 				View->GetDocument()->m_bTabSpaceCurTemp = true;
-				GetEditWnd().ChangeLayoutParam(
+				View->Frame().ChangeLayoutParam(
 					false, 
 					CKetaXInt(varCopy.Data.iVal),
-					View->m_pcEditDoc->m_cLayoutMgr.m_tsvInfo.m_nTsvMode,
+					View->m_pcEditDoc->m_cLayoutMgr.TabStops().Mode(),
 					View->m_pcEditDoc->m_cLayoutMgr.GetMaxLineKetas()
 				);
 
@@ -1575,7 +1441,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 					// CLayoutMgr::_DoLayoutにて長さ算出済みなのでbCalLineLen=FALSE指定
 					View->m_pcEditDoc->m_cLayoutMgr.CalculateTextWidth(FALSE);
 				}
-				GetEditWnd().RedrawAllViews( nullptr );		// TAB幅が変わったので再描画が必要
+				View->Frame().RedrawAllViews( nullptr );		// TAB幅が変わったので再描画が必要
 			}
 		}
 		return true;
@@ -1666,11 +1532,11 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 			if( varCopy.Data.iVal < MINLINEKETAS || varCopy.Data.iVal > MAXLINEKETAS )
 				return true;
 			View->m_pcEditDoc->m_nTextWrapMethodCur = WRAP_SETTING_WIDTH;
-			View->m_pcEditDoc->m_bTextWrapMethodCurTemp = !( View->m_pcEditDoc->m_nTextWrapMethodCur == View->m_pcEditDoc->m_cDocType.GetDocumentAttribute().m_nTextWrapMethod );
-			GetEditWnd().ChangeLayoutParam(
+			View->m_pcEditDoc->m_bTextWrapMethodCurTemp = !( View->m_pcEditDoc->m_nTextWrapMethodCur == View->m_pcEditDoc->m_cDocType.GetDocumentAttribute().Layout().WrapMethod() );
+			View->Frame().ChangeLayoutParam(
 				false, 
 				View->m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(),
-				View->m_pcEditDoc->m_cLayoutMgr.m_tsvInfo.m_nTsvMode,
+				View->m_pcEditDoc->m_cLayoutMgr.TabStops().Mode(),
 				CKetaXInt(varCopy.Data.iVal)
 			);
 		}
@@ -1680,15 +1546,13 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		{
 			if( ArgSize != 1 ) return false;
 
-			WCHAR *Source;
-			int SourceLength;
+
 
 			int nType1 = View->m_pcEditDoc->m_cDocType.GetDocumentType().GetIndex();	// 現在のタイプ
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			int nType2 = CDocTypeManager().GetDocumentTypeOfExt(Source).GetIndex();	// 指定拡張子のタイプ
-			delete[] Source;
+			int nType2 = CDocTypeManager().GetDocumentTypeOfExt(varCopy.StringValue()).GetIndex();	// 指定拡張子のタイプ
+
 
 			Wrap( &Result )->Receive( (nType1 == nType2)? 1: 0 );	// タイプ別設定の一致／不一致
 		}
@@ -1698,18 +1562,15 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		{
 			if( ArgSize != 2 ) return false;
 
-			WCHAR *Source;
-			int SourceLength;
+
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			int nType1 = CDocTypeManager().GetDocumentTypeOfExt(Source).GetIndex();	// 拡張子１のタイプ
-			delete[] Source;
+			int nType1 = CDocTypeManager().GetDocumentTypeOfExt(varCopy.StringValue()).GetIndex();	// 拡張子１のタイプ
+
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[1]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			int nType2 = CDocTypeManager().GetDocumentTypeOfExt(Source).GetIndex();	// 拡張子２のタイプ
-			delete[] Source;
+			int nType2 = CDocTypeManager().GetDocumentTypeOfExt(varCopy.StringValue()).GetIndex();	// 拡張子２のタイプ
+
 
 			Wrap( &Result )->Receive( (nType1 == nType2)? 1: 0 );	// タイプ別設定の一致／不一致
 		}
@@ -1718,20 +1579,18 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		//	2011.03.18 syat テキスト入力ダイアログの表示
 		{
 			if( ArgSize < 1 ) return false;
-			WCHAR *Source;
-			int SourceLength;
+
+
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			std::wstring sMessage = Source;	// 表示メッセージ
-			delete[] Source;
+			std::wstring sMessage = varCopy.StringValue();	// 表示メッセージ
+
 
 			std::wstring sDefaultValue = L"";
 			if( ArgSize >= 2 ){
 				if(VariantChangeType(&varCopy.Data, &(Arguments[1]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-				Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-				sDefaultValue = Source;	// デフォルト値
-				delete[] Source;
+				sDefaultValue = varCopy.StringValue();	// デフォルト値
+
 			}
 
 			int nMaxLen = _MAX_PATH;
@@ -1743,7 +1602,8 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 				}
 			}
 
-			WCHAR *Buffer = new WCHAR[ nMaxLen+1 ];
+			std::vector<WCHAR> input(static_cast<size_t>(nMaxLen) + 1);
+			auto* Buffer = input.data();
 			size_t nLen = t_min( sDefaultValue.length(), (size_t)nMaxLen);
 			wmemcpy( Buffer, sDefaultValue.c_str(), nLen );
 			Buffer[nLen] = L'\0';
@@ -1755,7 +1615,6 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 				Result.vt = VT_BSTR;
 				Result.bstrVal = SysAllocString(L"");
 			}
-			delete[] Buffer;
 		}
 		return true;
 	case F_MESSAGEBOX:	// メッセージボックスの表示
@@ -1767,13 +1626,12 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		//	2011.03.18 syat メッセージボックスの表示
 		{
 			if( ArgSize < 1 ) return false;
-			WCHAR *Source;
-			int SourceLength;
+
+
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			std::wstring sMessage = Source;	// 表示文字列
-			delete[] Source;
+			std::wstring sMessage = varCopy.StringValue();	// 表示文字列
+
 
 			UINT uType = 0;		// メッセージボックス種別
 			switch( LOWORD(ID) ) {
@@ -1811,18 +1669,16 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		//	2011.03.18 syat バージョン番号の比較
 		{
 			if( ArgSize != 2 ) return false;
-			WCHAR *Source;
-			int SourceLength;
+
+
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			std::wstring sVerA = Source;	// バージョンA
-			delete[] Source;
+			std::wstring sVerA = varCopy.StringValue();	// バージョンA
+
 
 			if(VariantChangeType(&varCopy.Data, &(Arguments[1]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-			Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-			std::wstring sVerB = Source;	// バージョンB
-			delete[] Source;
+			std::wstring sVerB = varCopy.StringValue();	// バージョンB
+
 
 			Wrap( &Result )->Receive( CompareVersion( sVerA.c_str(), sVerB.c_str() ) );
 		}
@@ -1842,23 +1698,21 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 	case F_FILESAVEDIALOG:
 		//	2011.03.18 syat ファイルダイアログの表示
 		{
-			WCHAR *Source;
-			int SourceLength;
+
+
 			std::wstring sDefault;
 			std::wstring sFilter;
 
 			if( ArgSize >= 1 ){
 				if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-				Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-				sDefault = Source;	// 既定のファイル名
-				delete[] Source;
+				sDefault = varCopy.StringValue();	// 既定のファイル名
+
 			}
 
 			if( ArgSize >= 2 ){
 				if(VariantChangeType(&varCopy.Data, &(Arguments[1]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-				Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-				sFilter = Source;	// フィルタ文字列
-				delete[] Source;
+				sFilter = varCopy.StringValue();	// フィルタ文字列
+
 			}
 			// sDefaultの先はSFilePath型
 			if (MAX_PATH <= sDefault.length()) {
@@ -1867,7 +1721,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 
 			CDlgOpenFile cDlgOpenFile;
 			cDlgOpenFile.Create(
-				G_AppInstance(), View->GetHwnd(),
+				View->GetHwnd(),
 				sFilter.c_str(),
 				sDefault.c_str()
 			);
@@ -1891,23 +1745,21 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 	case F_FOLDERDIALOG:
 		//	2011.03.18 syat フォルダーダイアログの表示
 		{
-			WCHAR *Source;
-			int SourceLength;
+
+
 			std::wstring sMessage;
 			std::wstring sDefault;
 
 			if( ArgSize >= 1 ){
 				if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-				Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-				sMessage = Source;	// 表示メッセージ
-				delete[] Source;
+				sMessage = varCopy.StringValue();	// 表示メッセージ
+
 			}
 
 			if( ArgSize >= 2 ){
 				if(VariantChangeType(&varCopy.Data, &(Arguments[1]), 0, VT_BSTR) != S_OK) return false;	// VT_BSTRとして解釈
-				Wrap(&varCopy.Data.bstrVal)->GetW(&Source, &SourceLength);
-				sDefault = Source;	// 既定のファイル名
-				delete[] Source;
+				sDefault = varCopy.StringValue();	// 既定のファイル名
+
 			}
 			// sDefaultは[MAX_PATH]
 			if (MAX_PATH <= sDefault.length()) {
@@ -1928,12 +1780,10 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 	case F_GETCLIPBOARD:
 		//	2011.03.18 syat クリップボードの文字列を取得
 		{
-			int nOpt = 0;
-
+			// 予約済みのオプションは整数に変換できるかだけを検査する。
 			if( ArgSize >= 1 ){
 				if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_I4) != S_OK) return false;	// VT_I4として解釈
-				nOpt = varCopy.Data.intVal;	// オプション
-			}
+				}
 
 			CNativeW memBuff;
 			bool bColumnSelect = false;
@@ -2116,7 +1966,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		{
 			if( 1 <= ArgSize ){
 				if( !VariantToI4(varCopy, Arguments[0]) ) return false;
-				int ret = (GetEditWnd().SetDrawSwitchOfAllViews(varCopy.Data.iVal != 0) ? 1: 0);
+				int ret = (View->Frame().SetDrawSwitchOfAllViews(varCopy.Data.iVal != 0) ? 1: 0);
 				Wrap( &Result )->Receive( ret );
 				return true;
 			}
@@ -2130,7 +1980,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		}
 	case F_ISSHOWNSTATUS:
 		{
-			int ret = (nullptr != GetEditWnd().m_cStatusBar.GetStatusHwnd() ? 1: 0);
+			int ret = (nullptr != View->Frame().m_cStatusBar.GetStatusHwnd() ? 1: 0);
 			Wrap( &Result )->Receive( ret );
 			return true;
 		}
@@ -2178,7 +2028,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 					varCopy2.Data.lVal = 1;
 				}
 				CDocLine tmpDocLine;
-				tmpDocLine.SetDocLineString(varCopy.Data.bstrVal, ::SysStringLen(varCopy.Data.bstrVal), GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol);
+				tmpDocLine.SetDocLineString(varCopy.Data.bstrVal, ::SysStringLen(varCopy.Data.bstrVal), View->ViewSettings().m_sEdit.m_bEnableExtEol);
 				const int tmpLenWithEol1 = tmpDocLine.GetLengthWithoutEOL() + (0 < tmpDocLine.GetEol().GetLen() ? 1: 0);
 				const CLayoutXInt offset(varCopy2.Data.lVal - 1);
 				const CLayout tmpLayout(
@@ -2240,7 +2090,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 				if( !VariantToBStr(varCopy, Arguments[0]) ) return false;
 				if( !VariantToBStr(varCopy2, Arguments[1]) ) return false;
 				if( !VariantToI4(varCopy3, Arguments[2]) ) return false;
-				if( 3 <= ArgSize ){
+				if( 4 <= ArgSize ){
 					if( !VariantToI4(varCopy4, Arguments[3]) ) return false;
 				}else{
 					varCopy4.Data.lVal = -1;
@@ -2277,19 +2127,19 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 			int nRet;
 			switch( nAttType ){
 			case 0:
-				nRet = (CModifyVisitor().IsLineModified(pcDocLine, View->GetDocument()->m_cDocEditor.m_cOpeBuf.GetNoModifiedSeq()) ? 1: 0);
+				nRet = (CModifyVisitor().IsLineModified(pcDocLine, View->GetDocument()->m_cDocEditor.History().GetNoModifiedSeq()) ? 1: 0);
 				break;
 			case 1:
-				nRet = pcDocLine->m_sMark.m_cModified.GetSeq();
+				nRet = pcDocLine->GetMarks().Sequence();
 				break;
 			case 2:
-				nRet = (pcDocLine->m_sMark.m_cBookmarked ? 1: 0);
+				nRet = (pcDocLine->GetMarks().Bookmarked() ? 1: 0);
 				break;
 			case 3:
-				nRet = pcDocLine->m_sMark.m_cDiffmarked;
+				nRet = pcDocLine->GetMarks().Diff();
 				break;
 			case 4:
-				nRet = (pcDocLine->m_sMark.m_cFuncList.GetFuncListMark() ? 1: 0 );
+				nRet = (pcDocLine->GetMarks().FunctionList() ? 1: 0 );
 				break;
 			default:
 				return false;
@@ -2312,13 +2162,13 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		return true;
 	case F_GETVIEWLINES:
 		{
-			int nLines = (Int)View->GetTextArea().m_nViewRowNum;
+			int nLines = (Int)View->GetTextArea().VisibleRows();
 			Wrap( &Result )->Receive( nLines );
 			return true;
 		}
 	case F_GETVIEWCOLUMNS:
 		{
-			int nColumns = (Int)View->GetTextArea().m_nViewColNum;
+			int nColumns = (Int)View->GetTextArea().VisibleColumns();
 			Wrap( &Result )->Receive( nColumns );
 			return true;
 		}
@@ -2331,7 +2181,7 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 				std::vector<wchar_t> vStrMenu;
 				int nLen = (int)wcslen(varCopy2.Data.bstrVal);
 				vStrMenu.assign( nLen + 1, L'\0' );
-				wcscpy(&vStrMenu[0], varCopy2.Data.bstrVal);
+				wmemcpy(vStrMenu.data(), varCopy2.Data.bstrVal, vStrMenu.size());
 				HMENU hMenu = ::CreatePopupMenu();
 				std::vector<HMENU> vHmenu;
 				vHmenu.push_back( hMenu );
@@ -2447,10 +2297,10 @@ bool CMacro::HandleFunction(CEditView *View, EFunctionCode ID, VARIANT *Argument
 		{
 			if( ArgSize != 1 ) return false;
 			if(VariantChangeType(&varCopy.Data, &(Arguments[0]), 0, VT_I4) != S_OK) return false;	// VT_I4として解釈
-			auto& bInsSpace = View->m_pcEditDoc->m_cDocType.GetDocumentAttributeWrite().m_bInsSpace;
-			Wrap( &Result )->Receive( bInsSpace ? 1 : 0 );
-			if (varCopy.Data.iVal == 0) bInsSpace = false;
-			else if (varCopy.Data.iVal == 1) bInsSpace = true;
+			auto& inputType = View->m_pcEditDoc->m_cDocType.GetDocumentAttributeWrite();
+			Wrap( &Result )->Receive( inputType.Indentation().InsertsSpaces() ? 1 : 0 );
+			if (varCopy.Data.iVal == 0) inputType.SetInsertSpaces(false);
+			else if (varCopy.Data.iVal == 1) inputType.SetInsertSpaces(true);
 			return true;
 		}
 	default:

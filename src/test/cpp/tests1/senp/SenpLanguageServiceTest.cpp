@@ -5,7 +5,10 @@ Copyright (C) 2026, Sakura Editor Organization
 SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "TestExtensionPackages.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include "senp/SenpLanguageService.h"
@@ -14,6 +17,8 @@ SPDX-License-Identifier: Zlib
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <stdexcept>
 #include <string_view>
 
 namespace {
@@ -49,20 +54,31 @@ public:
 		return { senp::EManagementOperationStatus::Succeeded, snapshot };
 	}
 	void Stop() noexcept override {}
-	senp::ManagementSnapshot Snapshot() const override { return snapshot; }
-	std::uint64_t Revision() const override { return snapshot.revision; }
+	senp::ManagementSnapshot Snapshot() const override
+	{
+		const auto current = snapshot;
+		if (m_onSnapshot) m_onSnapshot();
+		return current;
+	}
+	void OnSnapshot(std::function<void()> action) { m_onSnapshot = std::move(action); }
+	std::uint64_t Revision() const override { return snapshot.Revision(); }
 
+	void Publish(senp::ExtensionDescriptor extension)
+	{
+		auto entries = snapshot.Extensions();
+		entries.push_back(std::move(extension));
+		snapshot = { senp::EManagementState::Ready, snapshot.Revision(), std::move(entries) };
+	}
+
+private:
+	std::function<void()> m_onSnapshot;
 	senp::ManagementSnapshot snapshot;
 };
 
 class TemporaryGrammarDirectory final {
 public:
-	TemporaryGrammarDirectory()
+	TemporaryGrammarDirectory() : m_path(NextPath())
 	{
-		static std::atomic_uint64_t next{ 0 };
-		m_path = std::filesystem::temp_directory_path()
-			/ ("sakura-senp-language-test-" + std::to_string(::GetCurrentProcessId())
-				+ "-" + std::to_string(++next));
 		std::filesystem::create_directories(m_path / "assets" / "syntaxes");
 	}
 	~TemporaryGrammarDirectory()
@@ -82,33 +98,35 @@ public:
 	const std::filesystem::path& Path() const noexcept { return m_path; }
 
 private:
-	std::filesystem::path m_path;
+	static std::filesystem::path NextPath()
+	{
+		static std::atomic_uint64_t next{ 0 };
+		return std::filesystem::temp_directory_path()
+			/ ("sakura-senp-language-test-" + std::to_string(::GetCurrentProcessId())
+				+ "-" + std::to_string(++next));
+	}
+	const std::filesystem::path m_path;
 };
 
 senp::ExtensionDescriptor CreateExtension(const TemporaryGrammarDirectory& directory)
 {
-	senp::ExtensionDescriptor extension;
-	extension.id = L"test.infrastructure-languages";
-	extension.extensionPath = directory.Path().wstring();
-	extension.installed = true;
-	extension.enabled = true;
-	extension.languages = {
+	return senp::ExtensionDescriptor({ .id = L"test.infrastructure-languages",
+		.extensionPath = directory.Path().wstring(), .installed = true, .enabled = true }, {
 		{ L"terraform", {}, { L".tf", L".tfvars" }, {}, {}, {}, {}, {} },
 		{ L"yaml", {}, { L".yaml", L".yml" }, {}, {}, {}, {}, {} },
 		{ L"cloudformation", {}, {}, { L"template.yaml", L"template.yml" }, {}, {}, {}, {} },
-	};
-	extension.grammars = {
+	}, {
 		{ L"terraform", L"source.hcl.terraform", L"assets/syntaxes/terraform.tmLanguage.json", {} },
 		{ L"yaml", L"source.yaml", L"assets/syntaxes/yaml.tmLanguage.json", {} },
 		{ L"cloudformation", L"source.cloudformation", L"assets/syntaxes/cloudformation.tmLanguage.json", {} },
-	};
-	return extension;
+	});
 }
 
 void WriteStubGrammar(const TemporaryGrammarDirectory& directory, std::wstring_view languageId)
 {
 	std::string narrow;
-	for (const wchar_t ch : languageId) narrow.push_back(static_cast<char>(ch));
+	std::ranges::transform(languageId, std::back_inserter(narrow),
+		[](const auto& item) { return static_cast<char>(item); });
 	directory.Write(narrow + ".tmLanguage.json",
 		"{ \"scopeName\": \"source." + narrow + "\", \"patterns\": [] }");
 }
@@ -116,28 +134,67 @@ void WriteStubGrammar(const TemporaryGrammarDirectory& directory, std::wstring_v
 senp::ExtensionDescriptor CreatePatternExtension(const TemporaryGrammarDirectory& directory,
 	std::initializer_list<senp::LanguageContribution> languages)
 {
-	senp::ExtensionDescriptor extension;
-	extension.id = L"test.pattern-languages";
-	extension.extensionPath = directory.Path().wstring();
-	extension.installed = true;
-	extension.enabled = true;
-	extension.languages.assign(languages);
-	for (const auto& language : extension.languages) {
-		extension.grammars.push_back({ language.id, L"source." + language.id,
-			L"assets/syntaxes/" + language.id + L".tmLanguage.json", {} });
-		WriteStubGrammar(directory, language.id);
+	std::vector<senp::GrammarContribution> grammars;
+	for (const auto& language : languages) {
+		grammars.push_back({ language.Id(), L"source." + language.Id(),
+			L"assets/syntaxes/" + language.Id() + L".tmLanguage.json", {} });
+		WriteStubGrammar(directory, language.Id());
 	}
-	return extension;
+	return senp::ExtensionDescriptor({ .id = L"test.pattern-languages",
+		.extensionPath = directory.Path().wstring(), .installed = true, .enabled = true },
+		std::vector<senp::LanguageContribution>(languages), std::move(grammars));
 }
 
 std::unique_ptr<senp::ISenpLanguageService> StartService(FakeManagementService& management,
 	senp::ExtensionDescriptor extension)
 {
-	management.snapshot.state = senp::EManagementState::Ready;
-	management.snapshot.extensions.push_back(std::move(extension));
+	management.Publish(std::move(extension));
 	auto service = senp::CreateSenpLanguageService(management);
 	EXPECT_TRUE(service->Start());
 	return service;
+}
+
+TEST(SenpLanguageServiceTest, FailedRefreshKeepsRegistrationAndStopRejectsALatePublication)
+{
+	TemporaryGrammarDirectory directory;
+	FakeManagementService management;
+	auto service = StartService(management, CreatePatternExtension(directory, {
+		{ L"test", {}, { L".sample" }, {}, {}, {}, {}, {} },
+	}));
+	ASSERT_NE(nullptr, service->CreateSession(L"file.sample", L""));
+	const auto revision = service->Revision();
+	management.OnSnapshot([] { throw std::runtime_error("snapshot failed"); });
+	service->NotifyExtensionsChanged();
+	EXPECT_EQ(revision, service->Revision());
+	EXPECT_NE(nullptr, service->CreateSession(L"file.sample", L""));
+
+	management.OnSnapshot([&] { service->Stop(); });
+	service->NotifyExtensionsChanged();
+	EXPECT_EQ(revision + 1, service->Revision());
+	EXPECT_EQ(nullptr, service->CreateSession(L"file.sample", L""));
+}
+
+TEST(SenpLanguageServiceTest, AReentrantNewerRefreshWinsOverAnOlderSnapshot)
+{
+	TemporaryGrammarDirectory directory;
+	FakeManagementService management;
+	auto service = StartService(management, CreatePatternExtension(directory, {
+		{ L"old", {}, { L".old" }, {}, {}, {}, {}, {} },
+	}));
+	const auto revision = service->Revision();
+	bool nested = false;
+	management.OnSnapshot([&] {
+		if (nested) return;
+		nested = true;
+		management.Publish(CreatePatternExtension(directory, {
+			{ L"added", {}, { L".new" }, {}, {}, {}, {}, {} },
+		}));
+		service->NotifyExtensionsChanged();
+	});
+	service->NotifyExtensionsChanged();
+	EXPECT_TRUE(nested);
+	EXPECT_EQ(revision + 1, service->Revision());
+	EXPECT_NE(nullptr, service->CreateSession(L"file.new", L""));
 }
 
 TEST(SenpLanguageServiceTest, SelectsTerraformByExtensionAndTokenizesWithContributedGrammar)
@@ -151,20 +208,27 @@ TEST(SenpLanguageServiceTest, SelectsTerraformByExtensionAndTokenizesWithContrib
 	directory.Write("cloudformation.tmLanguage.json", R"JSON({ "scopeName": "source.cloudformation", "patterns": [] })JSON");
 
 	FakeManagementService management;
-	management.snapshot.state = senp::EManagementState::Ready;
-	management.snapshot.extensions.push_back(CreateExtension(directory));
+	management.Publish(CreateExtension(directory));
 	auto service = senp::CreateSenpLanguageService(management);
 	ASSERT_TRUE(service->Start());
 	auto session = service->CreateSession(L"main.tf", L"resource \"aws_s3_bucket\" \"site\" {");
 	ASSERT_NE(nullptr, session);
 	EXPECT_EQ(L"terraform", session->LanguageId());
 	EXPECT_EQ(L"source.hcl.terraform", session->ScopeName());
+	const auto forced = service->CreateSession(L"template.yaml", L"", L"terraform");
+	ASSERT_NE(nullptr, forced);
+	EXPECT_EQ(L"terraform", forced->LanguageId());
+	EXPECT_EQ(nullptr, service->CreateSession(L"main.tf", L"", L"unregistered"));
+	// The document owns a stable registration even after publication stops.
+	service->Stop();
+	EXPECT_EQ(nullptr, service->CreateSession(L"main.tf", L""));
+	EXPECT_EQ(L"terraform", session->LanguageId());
 
 	textmate::RuleStackHandle next;
 	const auto tokens = session->TokenizeLine(L"resource \"aws_s3_bucket\" \"site\" {", session->InitialState(), next);
-	ASSERT_FALSE(tokens.tokens.empty());
-	ASSERT_FALSE(tokens.tokens.front().scopes.empty());
-	EXPECT_EQ(L"keyword.declaration.terraform", tokens.tokens.front().scopes.back());
+	ASSERT_FALSE(tokens.empty());
+	ASSERT_FALSE(tokens.front().Scopes().empty());
+	EXPECT_EQ(L"keyword.declaration.terraform", tokens.front().Scopes().back());
 }
 
 TEST(SenpLanguageServiceTest, ExactCloudFormationFilenameWinsOverGenericYamlExtension)
@@ -175,8 +239,7 @@ TEST(SenpLanguageServiceTest, ExactCloudFormationFilenameWinsOverGenericYamlExte
 	directory.Write("cloudformation.tmLanguage.json", R"JSON({ "scopeName": "source.cloudformation", "patterns": [] })JSON");
 
 	FakeManagementService management;
-	management.snapshot.state = senp::EManagementState::Ready;
-	management.snapshot.extensions.push_back(CreateExtension(directory));
+	management.Publish(CreateExtension(directory));
 	auto service = senp::CreateSenpLanguageService(management);
 	ASSERT_TRUE(service->Start());
 	auto session = service->CreateSession(L"template.yaml", L"Resources:");
@@ -190,13 +253,11 @@ TEST(SenpLanguageServiceTest, AnInvalidListingRowContributesNoLanguage)
 	TemporaryGrammarDirectory directory;
 	directory.Write("yaml.tmLanguage.json", R"JSON({ "scopeName": "source.yaml", "patterns": [] })JSON");
 	FakeManagementService management;
-	management.snapshot.state = senp::EManagementState::Ready;
 	// The descriptor carries a grammar path but is flagged invalid: a row the
 	// package tool could not read is never an enabled contribution.
 	auto broken = CreateExtension(directory);
-	broken.invalidCode = L"invalidManifest";
-	broken.enabled = false;
-	management.snapshot.extensions.push_back(std::move(broken));
+	senp::test::Revise(broken, { .enabled = false, .invalidCode = L"invalidManifest" });
+	management.Publish(std::move(broken));
 	auto service = senp::CreateSenpLanguageService(management);
 	ASSERT_TRUE(service->Start());
 	EXPECT_EQ(nullptr, service->CreateSession(L"config.yaml", L""));

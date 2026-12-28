@@ -12,30 +12,212 @@
 #include "env/CDocTypeManager.h"
 #include "env/CShareData.h"
 #include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "config/app_constants.h"
 
-void _DefaultConfig(STypeConfig* pType);
+#include <algorithm>
+#include <stdexcept>
+
+void STypeConfig::SetKeywordSets(const std::array<int, MAX_KEYWORDSET_PER_TYPE>& indices) noexcept
+{
+	std::copy(indices.begin(), indices.end(), m_nKeyWordSetIdx);
+}
+
+void STypeConfig::ReplaceColor(SColorAttr::Channel channel, COLORREF before, COLORREF after) noexcept
+{
+	static_assert(COLORIDX_LAST <= std::extent_v<decltype(m_ColorInfoArr)>);
+	for (int index = 0; index < COLORIDX_LAST; ++index) {
+		auto& info = m_ColorInfoArr[index];
+		if (info.Colors().Value(channel) == before) info.SetColor(channel, after);
+	}
+}
+
+void STypeConfig::ConfigurePrintLayout(const PrintLayout& layout)
+{
+	m_nMaxLineKetas = layout.columns;
+	m_nTabSpace = layout.tabWidth;
+	m_nTsvMode = layout.tsvMode;
+	m_bWordWrap = layout.wordWrap;
+	m_bKinsokuHead = layout.avoidLineStart;
+	m_bKinsokuTail = layout.avoidLineEnd;
+	m_bKinsokuRet = layout.hangNewline;
+	m_bKinsokuKuto = layout.hangPunctuation;
+
+	for (int slot = 0; slot < 3; ++slot) m_cLineComment.CopyTo(slot, L"", -1);
+	for (auto& rule : m_cBlockComments) rule.SetBlockCommentRule(L"", L"");
+	m_nStringType = 0;
+	SetColorEnabled(COLORIDX_COMMENT, false);
+	SetColorEnabled(COLORIDX_SSTRING, false);
+	SetColorEnabled(COLORIDX_WSTRING, false);
+}
+
+OutlineDockEditor::OutlineDockEditor(STypeConfig& type) noexcept
+	: m_visible(type.m_bOutlineDockDisp), m_side(type.m_eOutlineDockSide),
+	  m_left(type.m_cxOutlineDockLeft), m_top(type.m_cyOutlineDockTop),
+	  m_right(type.m_cxOutlineDockRight), m_bottom(type.m_cyOutlineDockBottom)
+{
+}
+
+OutlineDockEditor::OutlineDockEditor(CommonSetting_OutLine& settings) noexcept
+	: m_visible(settings.m_bOutlineDockDisp), m_side(settings.m_eOutlineDockSide),
+	  m_left(settings.m_cxOutlineDockLeft), m_top(settings.m_cyOutlineDockTop),
+	  m_right(settings.m_cxOutlineDockRight), m_bottom(settings.m_cyOutlineDockBottom)
+{
+}
+
+int OutlineDockEditor::Extent(EDockSide side) const noexcept
+{
+	switch (side) {
+	case DOCKSIDE_LEFT: return m_left;
+	case DOCKSIDE_TOP: return m_top;
+	case DOCKSIDE_RIGHT: return m_right;
+	case DOCKSIDE_BOTTOM: return m_bottom;
+	default: return 0;
+	}
+}
+
+void OutlineDockEditor::Resize(EDockSide side, int width, int height) noexcept
+{
+	switch (side) {
+	case DOCKSIDE_LEFT: m_left = width; break;
+	case DOCKSIDE_TOP: m_top = height; break;
+	case DOCKSIDE_RIGHT: m_right = width; break;
+	case DOCKSIDE_BOTTOM: m_bottom = height; break;
+	default: break;
+	}
+}
+
+void OutlineDockEditor::CopyFrom(const OutlineDockEditor& source) noexcept
+{
+	Place(source.Visible(), source.Side());
+	m_left = source.m_left;
+	m_top = source.m_top;
+	m_right = source.m_right;
+	m_bottom = source.m_bottom;
+}
+
+bool STypeConfig::InitializeRegexKeywords(std::initializer_list<RegexDefinition> rules) noexcept
+{
+	if (rules.size() > std::size(m_RegexKeywordArr)) return false;
+	std::size_t remaining = std::size(m_RegexKeywordList) - 1; // final NUL
+	for (const auto& rule : rules) {
+		const auto pattern = rule.second;
+		if (pattern.empty() || pattern.size() >= remaining || pattern.find(L'\0') != std::wstring_view::npos) return false;
+		remaining -= pattern.size() + 1;
+	}
+	auto* cursor = m_RegexKeywordList;
+	std::size_t slot = 0;
+	for (const auto& [color, pattern] : rules) {
+		m_RegexKeywordArr[slot++] = RegexKeywordInfo(color);
+		cursor = std::copy(pattern.begin(), pattern.end(), cursor);
+		*cursor++ = L'\0';
+	}
+	*cursor = L'\0';
+	m_bUseRegexKeyword = rules.size() != 0;
+	return true;
+}
+
+void STypeConfig::SetColorEnabled(std::size_t index, bool enabled) noexcept
+{
+	if (index < std::size(m_ColorInfoArr)) m_ColorInfoArr[index].SetVisible(enabled);
+}
+
+void CType::LanguageDefaults::Identify(const WCHAR* name, const WCHAR* extensions)
+{
+	m_type.SetName(name);
+	m_type.SetExtensions(extensions);
+}
+
+void CType::LanguageDefaults::LineComment(int slot, const WCHAR* delimiter, int column)
+{
+	m_type.m_cLineComment.CopyTo(slot, delimiter, column);
+}
+
+void CType::LanguageDefaults::BlockComment(std::size_t slot, const WCHAR* from, const WCHAR* to)
+{
+	if (slot >= std::size(m_type.m_cBlockComments)) throw std::out_of_range("block comment slot");
+	m_type.m_cBlockComments[slot].SetBlockCommentRule(from, to);
+}
+
+void CType::LanguageDefaults::KeywordSet(std::size_t slot, int set)
+{
+	if (slot >= std::size(m_type.m_nKeyWordSetIdx)) throw std::out_of_range("keyword set slot");
+	m_type.m_nKeyWordSetIdx[slot] = set;
+}
+
+void CType::LanguageDefaults::BoldColor(std::size_t index)
+{
+	if (index >= std::size(m_type.m_ColorInfoArr)) throw std::out_of_range("syntax color");
+	m_type.m_ColorInfoArr[index].SetBold(true);
+}
+
+void CType::LanguageDefaults::RegexKeywords(std::initializer_list<STypeConfig::RegexDefinition> rules)
+{
+	if (!m_type.InitializeRegexKeywords(rules)) throw std::length_error("invalid built-in regex keyword list");
+}
+
+void CType::LanguageDefaults::IndentationCharacters(const WCHAR* characters)
+{
+	::wcscpy_s(m_type.m_szIndentChars, characters);
+}
+
+void CType::LanguageDefaults::VerticalGuides(std::initializer_list<CKetaXInt> columns)
+{
+	if (columns.size() > std::size(m_type.m_nVertLineIdx)) throw std::length_error("too many vertical guides");
+	std::copy(columns.begin(), columns.end(), std::begin(m_type.m_nVertLineIdx));
+}
+
+void CType::LanguageDefaults::PlainTextWrapping(const WCHAR* head, const WCHAR* tail)
+{
+	m_type.m_bKinsokuHead = false;
+	m_type.m_bKinsokuTail = false;
+	m_type.m_bKinsokuRet = false;
+	m_type.m_bKinsokuKuto = false;
+	::wcscpy_s(m_type.m_szKinsokuHead, head);
+	::wcscpy_s(m_type.m_szKinsokuTail, tail);
+}
+
+void STypeConfigMini::UpdateFrom(const STypeConfig& type) noexcept
+{
+	::wcscpy_s(m_szTypeName, type.Name());
+	::wcscpy_s(m_szTypeExts, type.Extensions());
+	m_encoding = type.Encoding();
+	m_id = type.Id();
+}
+
+void STypeConfigMini::SetLocalizedName(const WCHAR (&name)[MAX_TYPES_NAME]) noexcept
+{
+	::wcscpy_s(m_szTypeName, name);
+}
+
+void STypeConfigMini::Retire() noexcept
+{
+	// Removing a slot invalidates its identity and associations. The encoding
+	// remains untouched until the next full update, as in the legacy mapping.
+	m_szTypeName[0] = L'\0';
+	m_szTypeExts[0] = L'\0';
+	m_id = 0;
+}
+
+bool STypeConfigMini::HasSameAssociation(const STypeConfigMini& other) const noexcept
+{
+	return m_id == other.m_id && ::wcscmp(m_szTypeExts, other.m_szTypeExts) == 0;
+}
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                          CType                              //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 void CType::InitTypeConfig(int nIdx, STypeConfig& type)
 {
-	//規定値をコピー
-	static STypeConfig sDefault;
-	static bool bLoadedDefault = false;
-	if(!bLoadedDefault){
-		_DefaultConfig(&sDefault);
-		bLoadedDefault=true;
-	}
-	type = sDefault;
-
-	//インデックスを設定
-	type.m_nIdx = nIdx;
-	type.m_id = nIdx;
+	// Keep the mapping's zero-initialized backing storage. Function-local
+	// initialization serializes construction and retries only on failure.
+	static STypeConfig storage;
+	static const STypeConfig& defaults = InitializeDefaults(storage);
+	type = defaults;
+	type.SetIdentity(nIdx, nIdx);
 
 	//個別設定
-	InitTypeConfigImp(&type);
+	InitTypeConfigImp(LanguageDefaults(type));
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -48,44 +230,41 @@ void CType::InitTypeConfig(int nIdx, STypeConfig& type)
 
 	@date 2005.01.30 genta CShareData::Init()から分離．
 */
-void CShareData::InitTypeConfigs(DLLSHAREDATA* pShareData, std::vector<STypeConfig*>& types )
+void CShareData::InitTypeConfigs(DLLSHAREDATA* pShareData, TypeSettings& types )
 {
-	CType* table[] = {
-		new CType_Basis(),	//基本
-		new CType_Text(),	//テキスト
-		new CType_Cpp(),	//C/C++
-		new CType_Html(),	//HTML
-		new CType_Sql(),	//PL/SQL
-		new CType_Cobol(),	//COBOL
-		new CType_Java(),	//Java
-		new CType_Asm(),	//アセンブラ
-		new CType_Awk(),	//awk
-		new CType_Dos(),	//MS-DOSバッチファイル
-		new CType_Pascal(),	//Pascal
-		new CType_Tex(),	//TeX
-		new CType_Perl(),	//Perl
-		new CType_Python(),	//Python
-		new CType_Vb(),		//Visual Basic
-		new CType_Rich(),	//リッチテキスト
-		new CType_Ini(),	//設定ファイル
+	const std::unique_ptr<CType> table[] = {
+		std::make_unique<CType_Basis>(),	//基本
+		std::make_unique<CType_Text>(),	//テキスト
+		std::make_unique<CType_Cpp>(),	//C/C++
+		std::make_unique<CType_Html>(),	//HTML
+		std::make_unique<CType_Sql>(),	//PL/SQL
+		std::make_unique<CType_Cobol>(),	//COBOL
+		std::make_unique<CType_Java>(),	//Java
+		std::make_unique<CType_Asm>(),	//アセンブラ
+		std::make_unique<CType_Awk>(),	//awk
+		std::make_unique<CType_Dos>(),	//MS-DOSバッチファイル
+		std::make_unique<CType_Pascal>(),	//Pascal
+		std::make_unique<CType_Tex>(),	//TeX
+		std::make_unique<CType_Perl>(),	//Perl
+		std::make_unique<CType_Python>(),	//Python
+		std::make_unique<CType_Vb>(),		//Visual Basic
+		std::make_unique<CType_Rich>(),	//リッチテキスト
+		std::make_unique<CType_Ini>(),	//設定ファイル
 		// Keep this last so adding Markdown does not change the persistent IDs of
 		// users' existing document types.
-		new CType_Markdown(),	//Markdown
+		std::make_unique<CType_Markdown>(),	//Markdown
 	};
 	types.clear();
-	static_assert( int(std::size(table)) <= MAX_TYPES );
-	for(int i = 0; i < int(std::size(table)) && i < MAX_TYPES; i++){
-		STypeConfig* type = new STypeConfig;
-		types.push_back(type);
+	constexpr int typeCount = static_cast<int>(std::size(table));
+	static_assert(0 < typeCount && typeCount <= MAX_TYPES);
+	for (int i = 0; i < typeCount; ++i) {
+		auto type = std::make_unique_for_overwrite<STypeConfig>();
 		table[i]->InitTypeConfig(i, *type);
-		wcscpy(pShareData->m_TypeMini[i].m_szTypeExts, type->m_szTypeExts);
-		wcscpy(pShareData->m_TypeMini[i].m_szTypeName, type->m_szTypeName);
-		pShareData->m_TypeMini[i].m_encoding = type->m_encoding;
-		pShareData->m_TypeMini[i].m_id = type->m_id;
-		SAFE_DELETE(table[i]);
+		pShareData->TypeSummaries()[i].UpdateFrom(*type);
+		types.push_back(std::move(type));
 	}
-	pShareData->m_TypeBasis = *types[0];
-	pShareData->m_nTypesCount = (int)types.size();
+	pShareData->BaseType() = *types[0];
+	legacy::shareddata::OpenSharedDataCapabilities(*pShareData).SettingsWriter().SetTypeCount(static_cast<int>(types.size()));
 }
 
 /*!	@brief 共有メモリ初期化/強調キーワード
@@ -98,15 +277,15 @@ void CShareData::InitTypeConfigs(DLLSHAREDATA* pShareData, std::vector<STypeConf
 void CShareData::InitKeyword(DLLSHAREDATA* pShareData)
 {
 	/* 強調キーワードのテストデータ */
-	pShareData->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx = 0;
+	pShareData->EditCommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr.m_nCurrentKeyWordSetIdx = 0;
 
 	int nSetCount = -1;
 
 #define PopulateKeyword(name,case_sensitive,aryname) \
 	extern const wchar_t* g_ppszKeywords##aryname[]; \
 	extern int g_nKeywords##aryname; \
-	pShareData->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.AddKeyWordSet( (name), (case_sensitive) );	\
-	pShareData->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.SetKeyWordArr( ++nSetCount, g_nKeywords##aryname, g_ppszKeywords##aryname );
+	pShareData->EditCommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr.AddKeyWordSet( (name), (case_sensitive) );	\
+	pShareData->EditCommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr.SetKeyWordArr( ++nSetCount, g_nKeywords##aryname, g_ppszKeywords##aryname );
 	
 	PopulateKeyword( L"C/C++",			true,	CPP );			/* セット 0の追加 */
 	PopulateKeyword( L"HTML",			false,	HTML );			/* セット 1の追加 */
@@ -133,8 +312,9 @@ void CShareData::InitKeyword(DLLSHAREDATA* pShareData)
 //                        デフォルト                           //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-void _DefaultConfig(STypeConfig* pType)
+const STypeConfig& CType::InitializeDefaults(STypeConfig& storage)
 {
+	auto* pType = &storage;
 //キーワード：デフォルトカラー設定
 /************************/
 /* タイプ別設定の規定値 */
@@ -160,10 +340,7 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_cBlockComments[0].SetBlockCommentRule(L"", L"");	/* ブロックコメントデリミタ */
 	pType->m_cBlockComments[1].SetBlockCommentRule(L"", L"");	/* ブロックコメントデリミタ2 */
 
-	pType->m_nStringType = STRING_LITERAL_CPP;					/* 文字列区切り記号エスケープ方法 0=[\"][\'] 1=[""][''] */
-	pType->m_bStringLineOnly = false;
-	pType->m_bStringEndLine  = false;
-	pType->m_nHeredocType = HEREDOC_PHP;
+	pType->SetStringRules(STRING_LITERAL_CPP, false, false, HEREDOC_PHP);
 	pType->m_szIndentChars[0] = L'\0';		/* その他のインデント対象文字 */
 
 	pType->m_nColorInfoArrNum = COLORIDX_LAST;
@@ -172,7 +349,7 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_szHokanFile[0] = L'\0';		/* 入力補完 単語ファイル */
 	// 2001/06/14 End
 
-	pType->m_nHokanType = 0;
+	pType->SetCompletionMethod(0);
 
 	// 2001/06/19 asa-o
 	pType->m_bHokanLoHiCase = false;			// 入力補完機能：英大文字小文字を同一視する
@@ -182,10 +359,7 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_bUseHokanByKeyword = false;			// 強調キーワードから入力補完
 
 	// 文字コード設定
-	pType->m_encoding.m_bPriorCesu8 = false;
-	pType->m_encoding.m_eDefaultCodetype = CODE_UTF8;
-	pType->m_encoding.m_eDefaultEoltype = EEolType::cr_and_lf;
-	pType->m_encoding.m_bDefaultBom = false;
+	pType->SetEncoding({ false, CODE_UTF8, EEolType::cr_and_lf, false });
 
 	//@@@2002.2.4 YAZAKI
 	pType->m_szExtHelp[0] = L'\0';
@@ -199,8 +373,9 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_nIndentLayout = 0;	/* 折り返しは2行目以降を字下げ表示 */
 
 	static_assert( COLORIDX_LAST <= _countof(pType->m_ColorInfoArr) );
-	for( int i = 0; i < COLORIDX_LAST; ++i ){
-		GetDefaultColorInfo(&pType->m_ColorInfoArr[i],i);
+	const int colorCount = GetDefaultColorInfoCount();
+	for (int i = 0; i < colorCount; ++i) {
+		GetDefaultColorInfo(&pType->m_ColorInfoArr[i], i);
 	}
 	pType->m_szBackImgPath[0] = '\0';
 	pType->m_backImgPos = BGIMAGE_TOP_LEFT;
@@ -228,7 +403,7 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_nOutlineSortCol = 0;					/* アウトライン解析ソート列番号 */
 	pType->m_bOutlineSortDesc = false;				// アウトライン解析ソート降順
 	pType->m_nOutlineSortType = 0;					/* アウトライン解析ソート基準 */
-	CShareData::InitFileTree( &pType->m_sFileTree );
+	pType->m_sFileTree.ResetItems();
 	pType->m_eSmartIndent = SMARTINDENT_NONE;		/* スマートインデント種別 */
 	pType->m_bIndentCppStringIgnore = true;
 	pType->m_bIndentCppCommentIgnore = true;
@@ -250,7 +425,7 @@ void _DefaultConfig(STypeConfig* pType)
 //@@@ 2001.11.17 add start MIK
 	for(int i = 0; i < int(std::size(pType->m_RegexKeywordArr)); i++)
 	{
-		pType->m_RegexKeywordArr[i].m_nColorIndex = COLORIDX_REGEX1;
+		pType->m_RegexKeywordArr[i] = RegexKeywordInfo(COLORIDX_REGEX1);
 	}
 	pType->m_RegexKeywordList[0] = L'\0';
 	pType->m_bUseRegexKeyword = false;
@@ -258,11 +433,7 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_nRegexKeyMagicNumber = 0;
 
 //@@@ 2006.04.10 fon ADD-start
-	for(int i = 0; i < MAX_KEYHELP_FILE; i++){
-		pType->m_KeyHelpArr[i].m_bUse = false;
-		pType->m_KeyHelpArr[i].m_szAbout[0] = L'\0';
-		pType->m_KeyHelpArr[i].m_szPath[0] = L'\0';
-	}
+	for(auto& dictionary : pType->m_KeyHelpArr) dictionary.Configure(false, L"", L"");
 	pType->m_bUseKeyWordHelp = false;		// 辞書選択機能の使用可否
 	pType->m_nKeyHelpNum = 0;				// 登録辞書数
 	pType->m_bUseKeyHelpAllSearch = false;	// ヒットした次の辞書も検索(&A)
@@ -283,4 +454,5 @@ void _DefaultConfig(STypeConfig* pType)
 	pType->m_bUseTypeFont = false;			//!< タイプ別フォントの使用
 
 	pType->m_nLineNumWidth = LINENUMWIDTH_MIN;	//!< 行番号最小桁数 2014.08.02 katze
+	return storage;
 }

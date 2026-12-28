@@ -56,7 +56,7 @@ bool CViewCommander::Command_SELECTWORD( CLayoutPoint* pptCaretPos )
 
 		/* 単語の先頭にカーソルを移動 */
 		GetCaret().MoveCursor( sRange.GetTo(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 
 		return true;	//	単語選択に成功。
 	}
@@ -76,7 +76,7 @@ void CViewCommander::Command_SELECTALL( void )
 	/* 先頭へカーソルを移動 */
 	//	Sep. 8, 2000 genta
 	m_pCommanderView->AddCurrentLineToHistory();
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	GetCaret().RememberCurrentColumn();
 
 	//	Jul. 29, 2006 genta 選択位置の末尾を正確に取得する
 	//	マクロから取得した場合に正しい範囲が取得できないため
@@ -98,7 +98,7 @@ void CViewCommander::Command_SELECTALL( void )
 
 	@date 2007.11.15 nasukoji	新規作成
 */
-void CViewCommander::Command_SELECTLINE([[maybe_unused]] LPARAM lparam1)
+void CViewCommander::Command_SELECTLINE()
 {
 	// 改行単位で1行選択する
 	Command_GOLINETOP( false, 0x9 );	// 物理行頭に移動
@@ -156,7 +156,7 @@ void CViewCommander::Command_BEGIN_SELECT( void )
 		m_pCommanderView->GetSelectionInfo().SetSelectionLocked(true);	/* 選択状態のロック */
 	}
 	if( GetSelect().IsOne() ){
-		GetCaret().m_cUnderLine.CaretUnderLineOFF(true);
+		GetCaret().EraseHighlight();
 	}
 	m_pCommanderView->GetSelectionInfo().PrintSelectionInfoMsg();
 	return;
@@ -165,7 +165,7 @@ void CViewCommander::Command_BEGIN_SELECT( void )
 /* 矩形範囲選択開始 */
 void CViewCommander::Command_BEGIN_BOXSELECT( bool bSelectingLock )
 {
-	if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
+	if( !m_pCommanderView->ViewSettings().m_sView.m_bFontIs_FIXED_PITCH ){	/* 現在のフォントは固定幅フォントである */
 		return;
 	}
 
@@ -182,6 +182,6 @@ void CViewCommander::Command_BEGIN_BOXSELECT( bool bSelectingLock )
 	m_pCommanderView->GetSelectionInfo().SetBoxSelect(true);	/* 矩形範囲選択中 */
 
 	m_pCommanderView->GetSelectionInfo().PrintSelectionInfoMsg();
-	GetCaret().m_cUnderLine.CaretUnderLineOFF(true);
+	GetCaret().EraseHighlight();
 	return;
 }

@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -52,42 +53,114 @@ enum class EDapProtocolCodecStatus : std::uint8_t {
 	Stopped,
 };
 
-struct DapProtocolCodecResult final {
-	EDapProtocolCodecStatus status = EDapProtocolCodecStatus::NeedsMore;
-	EDapProtocolCodecError error = EDapProtocolCodecError::None;
-	std::size_t completedMessages = 0;
-
+class DapProtocolCodecResult final {
+public:
+	DapProtocolCodecResult() noexcept = default;
+	[[nodiscard]] static DapProtocolCodecResult Completed(std::size_t count) noexcept
+	{
+		return { count ? EDapProtocolCodecStatus::Completed : EDapProtocolCodecStatus::NeedsMore,
+			EDapProtocolCodecError::None, count };
+	}
+	[[nodiscard]] static DapProtocolCodecResult Failed(EDapProtocolCodecError error, std::size_t completed = 0) noexcept
+	{
+		return { EDapProtocolCodecStatus::Failed, error, completed };
+	}
+	[[nodiscard]] static DapProtocolCodecResult Stopped() noexcept
+	{
+		return { EDapProtocolCodecStatus::Stopped, EDapProtocolCodecError::None, 0 };
+	}
+	[[nodiscard]] EDapProtocolCodecStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] EDapProtocolCodecError Error() const noexcept { return m_error; }
+	[[nodiscard]] std::size_t CompletedMessages() const noexcept { return m_completed; }
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EDapProtocolCodecStatus::NeedsMore || status == EDapProtocolCodecStatus::Completed;
+		return m_status == EDapProtocolCodecStatus::NeedsMore || m_status == EDapProtocolCodecStatus::Completed;
 	}
+
+private:
+	DapProtocolCodecResult(EDapProtocolCodecStatus status, EDapProtocolCodecError error, std::size_t completed) noexcept
+		: m_status(status), m_error(error), m_completed(completed) {}
+	EDapProtocolCodecStatus m_status = EDapProtocolCodecStatus::NeedsMore;
+	EDapProtocolCodecError m_error = EDapProtocolCodecError::None;
+	std::size_t m_completed = 0;
 };
 
 //! A decoded DAP request. argumentsJson is absent when the optional member was absent.
-struct DapRequest final {
-	std::uint64_t seq = 0;
-	std::string command;
-	std::optional<std::string> argumentsJson;
-	std::string rawJson;
+class DapRequest final {
+public:
+	DapRequest(std::uint64_t seq, std::string command,
+		std::optional<std::string> argumentsJson, std::string rawJson = {}) noexcept
+		: m_seq(seq)
+		, m_command(std::move(command))
+		, m_argumentsJson(std::move(argumentsJson))
+		, m_rawJson(std::move(rawJson))
+	{}
+
+	[[nodiscard]] std::uint64_t Sequence() const noexcept { return m_seq; }
+	[[nodiscard]] const std::string& Command() const noexcept { return m_command; }
+	[[nodiscard]] const std::optional<std::string>& ArgumentsJson() const noexcept { return m_argumentsJson; }
+	[[nodiscard]] const std::string& RawJson() const noexcept { return m_rawJson; }
+
+private:
+	std::uint64_t m_seq;
+	std::string m_command;
+	std::optional<std::string> m_argumentsJson;
+	std::string m_rawJson;
 };
 
 //! A decoded DAP response. bodyJson is absent when the optional member was absent.
-struct DapResponse final {
-	std::uint64_t seq = 0;
-	std::uint64_t requestSeq = 0;
-	bool success = false;
-	std::string command;
-	std::optional<std::string> message;
-	std::optional<std::string> bodyJson;
-	std::string rawJson;
+class DapResponse final {
+public:
+	DapResponse(std::uint64_t seq, std::uint64_t requestSeq, bool success, std::string command,
+		std::optional<std::string> message, std::optional<std::string> bodyJson, std::string rawJson = {}) noexcept
+		: m_seq(seq)
+		, m_requestSeq(requestSeq)
+		, m_success(success)
+		, m_command(std::move(command))
+		, m_message(std::move(message))
+		, m_bodyJson(std::move(bodyJson))
+		, m_rawJson(std::move(rawJson))
+	{}
+
+	[[nodiscard]] std::uint64_t Sequence() const noexcept { return m_seq; }
+	[[nodiscard]] std::uint64_t RequestSequence() const noexcept { return m_requestSeq; }
+	[[nodiscard]] bool Success() const noexcept { return m_success; }
+	[[nodiscard]] const std::string& Command() const noexcept { return m_command; }
+	[[nodiscard]] const std::optional<std::string>& Message() const noexcept { return m_message; }
+	[[nodiscard]] const std::optional<std::string>& BodyJson() const noexcept { return m_bodyJson; }
+	[[nodiscard]] const std::string& RawJson() const noexcept { return m_rawJson; }
+
+private:
+	std::uint64_t m_seq;
+	std::uint64_t m_requestSeq;
+	bool m_success;
+	std::string m_command;
+	std::optional<std::string> m_message;
+	std::optional<std::string> m_bodyJson;
+	std::string m_rawJson;
 };
 
 //! A decoded DAP event. bodyJson is absent when the optional member was absent.
-struct DapEvent final {
-	std::uint64_t seq = 0;
-	std::string event;
-	std::optional<std::string> bodyJson;
-	std::string rawJson;
+class DapEvent final {
+public:
+	DapEvent(std::uint64_t seq, std::string event,
+		std::optional<std::string> bodyJson, std::string rawJson = {}) noexcept
+		: m_seq(seq)
+		, m_event(std::move(event))
+		, m_bodyJson(std::move(bodyJson))
+		, m_rawJson(std::move(rawJson))
+	{}
+
+	[[nodiscard]] std::uint64_t Sequence() const noexcept { return m_seq; }
+	[[nodiscard]] const std::string& Name() const noexcept { return m_event; }
+	[[nodiscard]] const std::optional<std::string>& BodyJson() const noexcept { return m_bodyJson; }
+	[[nodiscard]] const std::string& RawJson() const noexcept { return m_rawJson; }
+
+private:
+	std::uint64_t m_seq;
+	std::string m_event;
+	std::optional<std::string> m_bodyJson;
+	std::string m_rawJson;
 };
 
 using DapMessage = std::variant<DapRequest, DapResponse, DapEvent>;
@@ -99,10 +172,10 @@ struct DapProtocolCodecLimits final {
 	static constexpr std::size_t kDefaultMaximumMessagesPerFeed = 64U;
 	static constexpr std::size_t kDefaultMaximumJsonDepth = 64U;
 
-	std::size_t maximumHeaderBytes = kDefaultMaximumHeaderBytes;
-	std::size_t maximumBodyBytes = kDefaultMaximumBodyBytes;
-	std::size_t maximumMessagesPerFeed = kDefaultMaximumMessagesPerFeed;
-	std::size_t maximumJsonDepth = kDefaultMaximumJsonDepth;
+	const std::size_t maximumHeaderBytes = kDefaultMaximumHeaderBytes;
+	const std::size_t maximumBodyBytes = kDefaultMaximumBodyBytes;
+	const std::size_t maximumMessagesPerFeed = kDefaultMaximumMessagesPerFeed;
+	const std::size_t maximumJsonDepth = kDefaultMaximumJsonDepth;
 };
 
 /*! 
@@ -137,7 +210,7 @@ public:
 
 private:
 	[[nodiscard]] bool FinishHeader();
-	[[nodiscard]] DapProtocolCodecResult FinishBody(std::vector<DapMessage>& completedMessages);
+	[[nodiscard]] bool FinishBody(std::vector<DapMessage>& completedMessages);
 	void Fail(EDapProtocolCodecError error) noexcept;
 	void ClearPartialInput() noexcept;
 

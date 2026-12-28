@@ -15,13 +15,13 @@ enum class PreviewPaneMode {
 };
 
 //! The editor and preview bounds within the existing central editor region.
-struct PreviewPaneLayout {
-	int editorLeft = 0;
-	int editorRight = 0;
-	int dividerLeft = 0;
-	int dividerRight = 0;
-	int previewLeft = 0;
-	int previewRight = 0;
+struct PreviewPaneLayout final {
+	const int editorLeft;
+	const int editorRight;
+	const int dividerLeft;
+	const int dividerRight;
+	const int previewLeft;
+	const int previewRight;
 
 	[[nodiscard]] constexpr int EditorWidth() const noexcept { return editorRight - editorLeft; }
 	[[nodiscard]] constexpr int PreviewWidth() const noexcept { return previewRight - previewLeft; }

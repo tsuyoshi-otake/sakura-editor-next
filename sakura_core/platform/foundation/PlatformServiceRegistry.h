@@ -10,11 +10,13 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <typeindex>
 #include <unordered_map>
+#include <utility>
 
 namespace platform::foundation {
 
@@ -40,8 +42,8 @@ enum class ServiceLookupOutcome : unsigned char {
 //! null pointer alone.
 template<class T>
 struct ServiceLookupResult {
-	ServiceLookupOutcome outcome = ServiceLookupOutcome::ServiceNotRegistered;
-	T* service = nullptr;
+	const ServiceLookupOutcome outcome = ServiceLookupOutcome::ServiceNotRegistered;
+	T* const service = nullptr;
 
 	[[nodiscard]] constexpr bool Found() const noexcept
 	{
@@ -71,68 +73,65 @@ public:
 			return ServiceRegistrationOutcome::NullService;
 		}
 
-		std::lock_guard lock(m_mutex);
 		const ServiceId stableId(serviceId);
-		if (m_entries.contains(stableId)) {
-			return ServiceRegistrationOutcome::DuplicateServiceId;
-		}
-		m_entries.emplace(stableId, Entry{ std::move(service), std::type_index(typeid(T)) });
-		return ServiceRegistrationOutcome::Registered;
+		// Keep a reference outside the lock. Even a failed allocation must not
+		// run the service destructor while the registry is locked.
+		std::unique_lock lock(m_table->mutex);
+		const auto [position, inserted] = m_table->entries.try_emplace(
+			stableId, service, std::type_index(typeid(T)));
+		return inserted ? ServiceRegistrationOutcome::Registered : ServiceRegistrationOutcome::DuplicateServiceId;
 	}
 
 	template<class T>
 	[[nodiscard]] ServiceLookupResult<T> Lookup(std::string_view serviceId)
 	{
-		if (serviceId.empty()) {
-			return { ServiceLookupOutcome::InvalidServiceId, nullptr };
-		}
+		return Find<T>(serviceId);
+	}
 
-		std::lock_guard lock(m_mutex);
-		const auto found = m_entries.find(ServiceId(serviceId));
-		if (found == m_entries.end()) {
-			return { ServiceLookupOutcome::ServiceNotRegistered, nullptr };
-		}
+	template<class T>
+	[[nodiscard]] ServiceLookupResult<const T> Lookup(std::string_view serviceId) const
+	{
+		return Find<const T>(serviceId);
+	}
+
+	[[nodiscard]] bool Contains(std::string_view serviceId) const
+	{
+		if (serviceId.empty()) return false;
+		const ServiceId key(serviceId);
+		std::shared_lock lock(m_table->mutex);
+		return m_table->entries.contains(key);
+	}
+
+private:
+	struct Entry {
+		Entry(std::shared_ptr<void> owner, std::type_index type) noexcept
+			: service(std::move(owner)), contractType(type) {}
+		const std::shared_ptr<void> service;
+		const std::type_index contractType;
+	};
+
+	class Table final {
+		friend class PlatformServiceRegistry;
+		std::shared_mutex mutex;
+		std::unordered_map<ServiceId, Entry> entries;
+	};
+
+	template<class T>
+	[[nodiscard]] ServiceLookupResult<T> Find(std::string_view serviceId) const
+	{
+		if (serviceId.empty()) return { ServiceLookupOutcome::InvalidServiceId, nullptr };
+		const ServiceId key(serviceId);
+		std::shared_lock lock(m_table->mutex);
+		const auto& entries = std::as_const(m_table->entries);
+		const auto found = entries.find(key);
+		if (found == entries.end()) return { ServiceLookupOutcome::ServiceNotRegistered, nullptr };
 		if (found->second.contractType != std::type_index(typeid(T))) {
 			return { ServiceLookupOutcome::ServiceTypeMismatch, nullptr };
 		}
 		return { ServiceLookupOutcome::Found, static_cast<T*>(found->second.service.get()) };
 	}
 
-	template<class T>
-	[[nodiscard]] ServiceLookupResult<const T> Lookup(std::string_view serviceId) const
-	{
-		if (serviceId.empty()) {
-			return { ServiceLookupOutcome::InvalidServiceId, nullptr };
-		}
-
-		std::lock_guard lock(m_mutex);
-		const auto found = m_entries.find(ServiceId(serviceId));
-		if (found == m_entries.end()) {
-			return { ServiceLookupOutcome::ServiceNotRegistered, nullptr };
-		}
-		if (found->second.contractType != std::type_index(typeid(T))) {
-			return { ServiceLookupOutcome::ServiceTypeMismatch, nullptr };
-		}
-		return { ServiceLookupOutcome::Found, static_cast<const T*>(found->second.service.get()) };
-	}
-
-	[[nodiscard]] bool Contains(std::string_view serviceId) const
-	{
-		if (serviceId.empty()) {
-			return false;
-		}
-		std::lock_guard lock(m_mutex);
-		return m_entries.contains(ServiceId(serviceId));
-	}
-
-private:
-	struct Entry {
-		std::shared_ptr<void> service;
-		std::type_index contractType = std::type_index(typeid(void));
-	};
-
-	mutable std::mutex m_mutex;
-	std::unordered_map<ServiceId, Entry> m_entries;
+	const std::unique_ptr<Table> m_table = std::make_unique<Table>();
 };
 
 } // namespace platform::foundation

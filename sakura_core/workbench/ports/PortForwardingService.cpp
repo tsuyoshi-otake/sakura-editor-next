@@ -7,6 +7,8 @@
 #include "StdAfx.h"
 
 #include "workbench/ports/PortForwardingService.h"
+#include "platform/foundation/ListenerRegistry.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <condition_variable>
@@ -14,11 +16,16 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace workbench::ports {
 namespace {
+
+using PortListenerRegistry = platform::foundation::ListenerRegistry<
+	std::uint64_t, PortForwardingListener, IPortForwardingSubscription>;
 
 constexpr std::size_t kMaximumStableIdBytes = 160;
 constexpr std::size_t kMaximumHostBytes = 255;
@@ -98,14 +105,14 @@ void AppendOperation(std::string& target, const PortOperation& operation)
 
 void AppendOwner(std::string& target, const PortOwner& owner)
 {
-	AppendToken(target, owner.id);
-	AppendNumber(target, owner.generation);
+	AppendToken(target, owner.Id());
+	AppendNumber(target, owner.Generation());
 }
 
 void AppendEndpoint(std::string& target, const PortEndpoint& endpoint)
 {
-	AppendToken(target, endpoint.host);
-	AppendNumber(target, endpoint.port);
+	AppendToken(target, endpoint.Host());
+	AppendNumber(target, endpoint.Port());
 }
 
 void AppendMutation(std::string& target, const PortMutationRequest& request)
@@ -142,49 +149,70 @@ std::string MutationFingerprint(const std::string_view verb, const PortMutationR
 
 } // namespace
 
-struct PortForwardingService::Impl final {
-	struct OwnerGeneration final {
-		std::uint64_t generation{};
-		bool disposed{};
-	};
-	struct CompletedOperation final {
-		std::string fingerprint;
-		PortOperationResult result;
-	};
-	struct PendingNotification final {
-		PortForwardingServiceChange change;
-		std::vector<PortForwardingSubscriptionId> subscriberIds;
+class PortForwardingService::Impl final {
+	friend class PortForwardingService;
+
+	class OwnerGeneration final {
+	public:
+		explicit OwnerGeneration(std::uint64_t generation) noexcept : m_generation(generation) {}
+		[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+		[[nodiscard]] bool Disposed() const noexcept { return m_disposed; }
+		void Retire() noexcept { m_disposed = true; }
+	private:
+		const std::uint64_t m_generation;
+		bool m_disposed = false;
 	};
 
-	mutable std::mutex mutex;
-	PortForwardingServiceLimits limits;
+	struct CompletedOperation final {
+		CompletedOperation(std::string value, PortOperationResult receipt)
+			: fingerprint(std::move(value)), result(receipt) {}
+		const std::string fingerprint;
+		const PortOperationResult result;
+	};
+
+	class PendingNotification final {
+	public:
+		PendingNotification(PortForwardingServiceChange change, PortListenerRegistry& registry)
+			: m_change(std::move(change))
+		{
+			registry.Collect(m_subscriberIds);
+		}
+		[[nodiscard]] const auto& Change() const noexcept { return m_change; }
+		[[nodiscard]] const auto& Recipients() const noexcept { return m_subscriberIds; }
+	private:
+		PortForwardingServiceChange m_change;
+		std::vector<std::uint64_t> m_subscriberIds;
+	};
+
+	std::mutex mutex;
+	const PortForwardingServiceLimits limits;
 	std::map<std::string, PortSnapshot, std::less<>> ports;
 	//! Tombstones retain the newest generation even after disposal, fencing late producer messages.
 	std::map<std::string, OwnerGeneration, std::less<>> owners;
 	std::map<std::string, CompletedOperation, std::less<>> completedOperations;
 	std::deque<std::string> completedOperationOrder;
-	std::map<PortForwardingSubscriptionId, PortForwardingListener> subscriptions;
+	const std::shared_ptr<PortListenerRegistry> subscriptions = std::make_shared<PortListenerRegistry>();
 	std::deque<PendingNotification> pendingNotifications;
 	std::uint64_t revision{ 1 };
 	std::uint64_t droppedNotificationCount{};
-	PortForwardingSubscriptionId nextSubscriptionId{ 1 };
+	std::uint64_t nextSubscriptionId{ 1 };
 	bool drainingNotifications{};
 	std::thread::id notificationDispatchThreadId;
 	std::condition_variable notificationDrained;
 	bool stopped{};
 
-	explicit Impl(PortForwardingServiceLimits initialLimits)
-		: limits(std::move(initialLimits))
-	{
-		if (limits.maximumOwners == 0) limits.maximumOwners = 1;
-		if (limits.maximumPorts == 0) limits.maximumPorts = 1;
-		if (limits.maximumPayloadBytes == 0) limits.maximumPayloadBytes = 1;
-		if (limits.maximumSubscriptions == 0) limits.maximumSubscriptions = 1;
-		if (limits.maximumRememberedOperations == 0) limits.maximumRememberedOperations = 1;
-		if (limits.maximumPendingNotifications == 0) limits.maximumPendingNotifications = 1;
-		if (limits.maximumRevision == 0) limits.maximumRevision = 1;
-	}
+public:
+	explicit Impl(const PortForwardingServiceLimits& requested)
+		: limits{
+			std::max<std::size_t>(1, requested.maximumOwners),
+			std::max<std::size_t>(1, requested.maximumPorts),
+			std::max<std::size_t>(1, requested.maximumPayloadBytes),
+			std::max<std::size_t>(1, requested.maximumSubscriptions),
+			std::max<std::size_t>(1, requested.maximumRememberedOperations),
+			std::max<std::size_t>(1, requested.maximumPendingNotifications),
+			std::max<std::uint64_t>(1, requested.maximumRevision) } {}
 
+private:
 	[[nodiscard]] PortOperationResult Current(const EPortOperationStatus status, const EPortOperationReason reason) const noexcept
 	{
 		return { status, reason, revision };
@@ -194,12 +222,16 @@ struct PortForwardingService::Impl final {
 
 	void RememberLocked(std::string operationId, std::string fingerprint, const PortOperationResult& result)
 	{
-		if (completedOperations.size() == limits.maximumRememberedOperations) {
+		// Allocate the journal node before the append. If either allocation
+		// fails, neither the replay window nor the model has advanced.
+		decltype(completedOperations) staged;
+		staged.try_emplace(operationId, std::move(fingerprint), result);
+		completedOperationOrder.push_back(std::move(operationId));
+		completedOperations.merge(staged);
+		if (completedOperations.size() > limits.maximumRememberedOperations) {
 			completedOperations.erase(completedOperationOrder.front());
 			completedOperationOrder.pop_front();
 		}
-		completedOperationOrder.push_back(operationId);
-		completedOperations.emplace(std::move(operationId), CompletedOperation{ std::move(fingerprint), result });
 	}
 
 	[[nodiscard]] std::optional<PortOperationResult> ReplayOrConflictLocked(const PortOperation& operation,
@@ -208,9 +240,8 @@ struct PortForwardingService::Impl final {
 		const auto found = completedOperations.find(operation.operationId);
 		if (found == completedOperations.end()) return std::nullopt;
 		if (found->second.fingerprint != fingerprint) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OperationIdConflict);
-		auto result = found->second.result;
-		result.status = EPortOperationStatus::Replayed;
-		return result;
+		const auto& receipt = found->second.result;
+		return PortOperationResult{ EPortOperationStatus::Replayed, receipt.Reason(), receipt.Revision() };
 	}
 
 	static void SaturatingIncrement(std::uint64_t& value) noexcept
@@ -218,36 +249,36 @@ struct PortForwardingService::Impl final {
 		if (value != std::numeric_limits<std::uint64_t>::max()) ++value;
 	}
 
-	[[nodiscard]] bool QueueNotificationLocked(const EPortChangeKind kind, const std::optional<std::string>& portId,
+	[[nodiscard]] bool QueueNotificationLocked(const EPortChangeKind kind, std::optional<std::string_view> portId,
 		const EPortForwardingState state) noexcept
 	{
-		try {
-			if (pendingNotifications.size() >= limits.maximumPendingNotifications) {
-				SaturatingIncrement(droppedNotificationCount);
-				return false;
-			}
-			PendingNotification pending{ .change = { .revision = revision, .kind = kind, .portId = portId, .state = state } };
-			pending.subscriberIds.reserve(subscriptions.size());
-			for (const auto& [id, ignored] : subscriptions) {
-				(void)ignored;
-				pending.subscriberIds.push_back(id);
-			}
-			pendingNotifications.push_back(std::move(pending));
-			if (drainingNotifications) return false;
-			drainingNotifications = true;
-			return true;
-		} catch (...) {
+		// Delivery is advisory. Even copying the port ID can fail, so keep all
+		// allocations inside this boundary after the authoritative commit.
+		if (pendingNotifications.size() >= limits.maximumPendingNotifications ||
+			!platform::foundation::CallbackBoundary::Try([&] {
+				PortForwardingServiceChange change{ revision, kind,
+					portId ? std::optional<std::string>(*portId) : std::nullopt, state };
+				pendingNotifications.emplace_back(std::move(change), *subscriptions);
+			})) {
 			SaturatingIncrement(droppedNotificationCount);
 			return false;
 		}
+		if (drainingNotifications) return false;
+		drainingNotifications = true;
+		return true;
 	}
 
 	[[nodiscard]] bool WaitForNotificationDrain() noexcept
 	{
 		std::unique_lock lock(mutex);
 		if (drainingNotifications && notificationDispatchThreadId == std::this_thread::get_id()) return true;
-		try { notificationDrained.wait(lock, [this] { return !drainingNotifications; }); }
-		catch (...) { return drainingNotifications; }
+		try {
+			notificationDrained.wait(lock, [this]() noexcept { return !drainingNotifications; });
+		} catch (const std::system_error&) {
+			// The active dispatcher still owns finalization. Stop reports
+			// deferred completion if the wait primitive failed before drain.
+			return drainingNotifications;
+		}
 		return false;
 	}
 
@@ -259,7 +290,7 @@ struct PortForwardingService::Impl final {
 			notificationDispatchThreadId = std::this_thread::get_id();
 		}
 		for (;;) {
-			PendingNotification pending;
+			std::optional<PendingNotification> pending;
 			{
 				std::lock_guard lock(mutex);
 				if (pendingNotifications.empty()) {
@@ -268,32 +299,39 @@ struct PortForwardingService::Impl final {
 					notificationDrained.notify_all();
 					return;
 				}
-				pending = std::move(pendingNotifications.front());
+				pending.emplace(std::move(pendingNotifications.front()));
 				pendingNotifications.pop_front();
 			}
-			for (const auto id : pending.subscriberIds) {
-				PortForwardingListener listener;
+			for (const auto id : pending->Recipients()) {
+				std::shared_ptr<const PortForwardingListener> target;
 				{
 					std::lock_guard lock(mutex);
-					const auto found = subscriptions.find(id);
-					if (found != subscriptions.end()) listener = found->second;
+					if (stopped) break;
+					target = subscriptions->Acquire(id);
 				}
-				if (!listener) continue;
-				try {
-					listener(pending.change);
-				} catch (...) {
-				}
+				if (!target) continue;
+				// A callback's copy constructor can reenter the model or throw too.
+				(void)platform::foundation::CallbackBoundary::Try([&] {
+					auto listener = *target;
+					listener(pending->Change());
+				});
 			}
 		}
 	}
 
+	template<class Apply>
 	[[nodiscard]] PortOperationResult CommitLocked(const PortOperation& operation, std::string fingerprint,
-		const EPortChangeKind kind, const std::optional<std::string>& portId, const EPortForwardingState state, bool& shouldDrain)
+		EPortChangeKind kind, std::optional<std::string_view> portId, EPortForwardingState state,
+		bool& shouldDrain, Apply&& publish)
 	{
+		static_assert(std::is_nothrow_invocable_v<Apply>);
 		if (!CanAdvanceLocked()) return Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		++revision;
-		const auto result = Current(EPortOperationStatus::Succeeded, EPortOperationReason::None);
+		const PortOperationResult result{ EPortOperationStatus::Succeeded, EPortOperationReason::None, revision + 1 };
 		RememberLocked(operation.operationId, std::move(fingerprint), result);
+		// From this point onward, publication cannot fail. Readers and listeners
+		// observe the same generation, revision, and operation receipt.
+		publish();
+		++revision;
 		shouldDrain = QueueNotificationLocked(kind, portId, state);
 		return result;
 	}
@@ -308,64 +346,81 @@ struct PortForwardingService::Impl final {
 
 	[[nodiscard]] static bool IsFinished(const PortOperationResult& result) noexcept
 	{
-		return result.status != EPortOperationStatus::Rejected || result.reason != EPortOperationReason::None;
+		return result.Status() != EPortOperationStatus::Rejected || result.Reason() != EPortOperationReason::None;
 	}
 
 	[[nodiscard]] PortOperationResult CheckOwnerForDiscoverLocked(const PortOwner& owner) const
 	{
 		if (!owner.IsValid()) return Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidOwner);
-		const auto found = owners.find(owner.id);
+		const auto found = owners.find(owner.Id());
 		if (found == owners.end()) return {};
-		if (owner.generation < found->second.generation) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OwnerGenerationConflict);
-		if (owner.generation == found->second.generation && found->second.disposed) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OwnerDisposed);
+		if (owner.Generation() < found->second.Generation()) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OwnerGenerationConflict);
+		if (owner.Generation() == found->second.Generation() && found->second.Disposed()) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OwnerDisposed);
 		return {};
 	}
 
 	[[nodiscard]] PortOperationResult CheckPortOwnerLocked(const PortSnapshot& port, const PortOwner& owner) const
 	{
 		if (!owner.IsValid()) return Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidOwner);
-		if (port.owner == owner) return {};
-		if (port.owner.id == owner.id) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OwnerGenerationConflict);
+		if (port.Owner() == owner) return {};
+		if (port.Owner().Id() == owner.Id()) return Current(EPortOperationStatus::Conflict, EPortOperationReason::OwnerGenerationConflict);
 		return Current(EPortOperationStatus::Conflict, EPortOperationReason::PortOwnerConflict);
 	}
 
-	void AdoptOwnerGenerationLocked(const PortOwner& owner)
-	{
-		const auto found = owners.find(owner.id);
-		if (found != owners.end() && owner.generation > found->second.generation) {
-			for (auto port = ports.begin(); port != ports.end();) {
-				if (port->second.owner.id == owner.id) port = ports.erase(port);
-				else ++port;
-			}
-		}
-		owners[owner.id] = { owner.generation, false };
-	}
 };
 
 bool PortOwner::IsValid() const noexcept
 {
-	return generation != 0 && PortForwardingService::IsValidStableId(id);
+	return m_generation != 0 && PortForwardingService::IsValidStableId(m_id);
 }
 
 bool PortEndpoint::IsValid() const noexcept
 {
-	return port != 0 && !host.empty() && IsValidBoundedText(host, kMaximumHostBytes);
+	return m_port != 0 && !m_host.empty() && IsValidBoundedText(m_host, kMaximumHostBytes);
+}
+
+PortSnapshot::PortSnapshot(const DiscoverPortRequest& request)
+	: m_portId(request.portId), m_owner(request.owner), m_remoteEndpoint(request.remoteEndpoint),
+	  m_privacy(request.privacy), m_protocol(request.protocol), m_source(request.source),
+	  m_sourceDescription(request.sourceDescription), m_label(request.label),
+	  m_processDescription(request.processDescription), m_closeable(request.closeable) {}
+
+void PortSnapshot::BeginForwarding() noexcept
+{
+	m_error.reset();
+	m_localAddress.reset();
+	m_localPort.reset();
+	m_tunnelId.reset();
+	m_state = EPortForwardingState::Forwarding;
+}
+
+void PortSnapshot::PublishTunnel(std::string tunnelId, std::string address, std::optional<std::uint16_t> port) noexcept
+{
+	m_tunnelId = std::move(tunnelId);
+	m_localAddress = std::move(address);
+	m_localPort = port;
+	m_state = EPortForwardingState::Forwarded;
+}
+
+void PortSnapshot::RecordFailure(PortForwardingError error) noexcept
+{
+	m_error = std::move(error);
+	m_state = EPortForwardingState::Failed;
 }
 
 PortForwardingService::PortForwardingService(PortForwardingServiceLimits limits)
-	: m_impl(new Impl(std::move(limits)))
+	: m_impl(std::make_unique<Impl>(limits))
 {
 }
 
 PortForwardingService::~PortForwardingService()
 {
 	(void)Stop();
-	delete m_impl;
 }
 
 PortOperationResult PortForwardingService::Discover(const DiscoverPortRequest& request)
 {
-	const auto fingerprint = DiscoverFingerprint(request);
+	auto fingerprint = DiscoverFingerprint(request);
 	bool shouldDrain{};
 	PortOperationResult result;
 	{
@@ -388,35 +443,47 @@ PortOperationResult PortForwardingService::Discover(const DiscoverPortRequest& r
 			|| !IsValidBoundedText(*request.processDescription, kMaximumProcessDescriptionBytes))) {
 			return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidProcessDescription);
 		}
-		const auto payloadBytes = request.portId.size() + request.owner.id.size() + request.remoteEndpoint.host.size()
+		const auto payloadBytes = request.portId.size() + request.owner.Id().size() + request.remoteEndpoint.Host().size()
 			+ request.sourceDescription.size() + request.label.value_or("").size()
 			+ request.processDescription.value_or("").size();
 		if (payloadBytes > m_impl->limits.maximumPayloadBytes) return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::PayloadLimitExceeded);
 		if (const auto existing = m_impl->ports.find(request.portId); existing != m_impl->ports.end()
-			&& (existing->second.owner.id != request.owner.id || existing->second.owner.generation >= request.owner.generation)) {
+			&& (existing->second.Owner().Id() != request.owner.Id() || existing->second.Owner().Generation() >= request.owner.Generation())) {
 			return m_impl->Current(EPortOperationStatus::Conflict, EPortOperationReason::PortAlreadyExists);
 		}
-		const auto ownerRecord = m_impl->owners.find(request.owner.id);
+		const auto ownerRecord = m_impl->owners.find(request.owner.Id());
 		if (ownerRecord == m_impl->owners.end() && m_impl->owners.size() >= m_impl->limits.maximumOwners) {
 			return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::OwnerLimitExceeded);
 		}
-		const bool replacesOlderOwner = ownerRecord != m_impl->owners.end() && request.owner.generation > ownerRecord->second.generation;
-		const auto replacedPortCount = static_cast<std::size_t>(std::count_if(m_impl->ports.begin(), m_impl->ports.end(), [&request](const auto& entry) {
-			return entry.second.owner.id == request.owner.id;
-		}));
-		const auto retainedPortCount = m_impl->ports.size() - (replacesOlderOwner ? replacedPortCount : 0);
-		if (retainedPortCount >= m_impl->limits.maximumPorts) {
+		const bool replacesOlderOwner = ownerRecord != m_impl->owners.end() && request.owner.Generation() > ownerRecord->second.Generation();
+		// Most discoveries append to the current owner. Only scan the port
+		// table for a replacement at capacity.
+		if (m_impl->ports.size() >= m_impl->limits.maximumPorts &&
+			(!replacesOlderOwner || std::none_of(m_impl->ports.begin(), m_impl->ports.end(), [&](const auto& entry) {
+				return entry.second.Owner().Id() == request.owner.Id();
+			}))) {
 			return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::PortLimitExceeded);
 		}
 		if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		m_impl->AdoptOwnerGenerationLocked(request.owner);
-		m_impl->ports.emplace(request.portId, PortSnapshot{
-			.portId = request.portId, .owner = request.owner, .remoteEndpoint = request.remoteEndpoint, .privacy = request.privacy,
-			.protocol = request.protocol, .source = request.source, .sourceDescription = request.sourceDescription,
-			.label = request.label, .processDescription = request.processDescription, .closeable = request.closeable,
-		});
-		result = m_impl->CommitLocked(request.operation, fingerprint, EPortChangeKind::Discovered, request.portId,
-			EPortForwardingState::Discovered, shouldDrain);
+		// Allocate both nodes before evicting any part of the old generation.
+		decltype(m_impl->ports) added;
+		added.emplace(request.portId, PortSnapshot(request));
+		decltype(m_impl->owners) registration;
+		if (ownerRecord == m_impl->owners.end() || replacesOlderOwner) {
+			registration.try_emplace(request.owner.Id(), request.owner.Generation());
+		}
+		result = m_impl->CommitLocked(request.operation, std::move(fingerprint), EPortChangeKind::Discovered, request.portId,
+			EPortForwardingState::Discovered, shouldDrain, [&]() noexcept {
+				if (replacesOlderOwner) {
+					for (auto port = m_impl->ports.begin(); port != m_impl->ports.end();) {
+						if (port->second.Owner().Id() == request.owner.Id()) port = m_impl->ports.erase(port);
+						else ++port;
+					}
+					m_impl->owners.erase(ownerRecord);
+				}
+				m_impl->owners.merge(registration);
+				m_impl->ports.merge(added);
+			});
 	}
 	if (shouldDrain) m_impl->DrainNotifications();
 	return result;
@@ -424,7 +491,7 @@ PortOperationResult PortForwardingService::Discover(const DiscoverPortRequest& r
 
 PortOperationResult PortForwardingService::StartForwarding(const PortMutationRequest& request)
 {
-	const auto fingerprint = MutationFingerprint("start", request);
+	auto fingerprint = MutationFingerprint("start", request);
 	bool shouldDrain{};
 	PortOperationResult result;
 	{
@@ -437,17 +504,12 @@ PortOperationResult PortForwardingService::StartForwarding(const PortMutationReq
 		const auto found = m_impl->ports.find(request.portId);
 		if (found == m_impl->ports.end()) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::PortNotFound);
 		if (const auto owner = m_impl->CheckPortOwnerLocked(found->second, request.owner); Impl::IsFinished(owner)) return owner;
-		if (found->second.state != EPortForwardingState::Discovered && found->second.state != EPortForwardingState::Stopped && found->second.state != EPortForwardingState::Failed) {
+		if (found->second.State() != EPortForwardingState::Discovered && found->second.State() != EPortForwardingState::Stopped && found->second.State() != EPortForwardingState::Failed) {
 			return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
 		}
 		if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		found->second.state = EPortForwardingState::Forwarding;
-		found->second.error.reset();
-		found->second.localAddress.reset();
-		found->second.localPort.reset();
-		found->second.tunnelId.reset();
-		result = m_impl->CommitLocked(request.operation, fingerprint, EPortChangeKind::ForwardingStarted, request.portId,
-			EPortForwardingState::Forwarding, shouldDrain);
+		result = m_impl->CommitLocked(request.operation, std::move(fingerprint), EPortChangeKind::ForwardingStarted,
+			request.portId, EPortForwardingState::Forwarding, shouldDrain, [&]() noexcept { found->second.BeginForwarding(); });
 	}
 	if (shouldDrain) m_impl->DrainNotifications();
 	return result;
@@ -478,14 +540,14 @@ PortOperationResult PortForwardingService::CompleteForwarding(const CompletePort
 		const auto found = m_impl->ports.find(request.mutation.portId);
 		if (found == m_impl->ports.end()) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::PortNotFound);
 		if (const auto owner = m_impl->CheckPortOwnerLocked(found->second, request.mutation.owner); Impl::IsFinished(owner)) return owner;
-		if (found->second.state != EPortForwardingState::Forwarding) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
+		if (found->second.State() != EPortForwardingState::Forwarding) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
 		if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		found->second.state = EPortForwardingState::Forwarded;
-		found->second.tunnelId = request.tunnelId;
-		found->second.localAddress = request.localAddress;
-		found->second.localPort = request.localPort;
-		result = m_impl->CommitLocked(request.mutation.operation, fingerprint, EPortChangeKind::Forwarded, request.mutation.portId,
-			EPortForwardingState::Forwarded, shouldDrain);
+		auto tunnel = request.tunnelId;
+		auto address = request.localAddress;
+		result = m_impl->CommitLocked(request.mutation.operation, std::move(fingerprint), EPortChangeKind::Forwarded,
+			request.mutation.portId, EPortForwardingState::Forwarded, shouldDrain, [&]() noexcept {
+				found->second.PublishTunnel(std::move(tunnel), std::move(address), request.localPort);
+			});
 	}
 	if (shouldDrain) m_impl->DrainNotifications();
 	return result;
@@ -495,8 +557,8 @@ PortOperationResult PortForwardingService::FailForwarding(const FailPortForwardi
 {
 	std::string fingerprint("fail-forward;");
 	AppendMutation(fingerprint, request.mutation);
-	AppendNumber(fingerprint, request.error.code);
-	AppendToken(fingerprint, request.error.message);
+	AppendNumber(fingerprint, request.error.Code());
+	AppendToken(fingerprint, request.error.Message());
 	bool shouldDrain{};
 	PortOperationResult result;
 	{
@@ -506,18 +568,19 @@ PortOperationResult PortForwardingService::FailForwarding(const FailPortForwardi
 		if (Impl::IsFinished(result)) return result;
 		if (!request.mutation.owner.IsValid()) return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidOwner);
 		if (!IsValidStableId(request.mutation.portId)) return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidPortId);
-		if (request.error.code == 0 || request.error.message.empty() || !IsValidBoundedText(request.error.message, kMaximumErrorBytes)) {
+		if (request.error.Code() == 0 || request.error.Message().empty() || !IsValidBoundedText(request.error.Message(), kMaximumErrorBytes)) {
 			return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidError);
 		}
 		const auto found = m_impl->ports.find(request.mutation.portId);
 		if (found == m_impl->ports.end()) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::PortNotFound);
 		if (const auto owner = m_impl->CheckPortOwnerLocked(found->second, request.mutation.owner); Impl::IsFinished(owner)) return owner;
-		if (found->second.state != EPortForwardingState::Forwarding) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
+		if (found->second.State() != EPortForwardingState::Forwarding) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
 		if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		found->second.state = EPortForwardingState::Failed;
-		found->second.error = request.error;
-		result = m_impl->CommitLocked(request.mutation.operation, fingerprint, EPortChangeKind::ForwardingFailed, request.mutation.portId,
-			EPortForwardingState::Failed, shouldDrain);
+		auto failure = request.error;
+		result = m_impl->CommitLocked(request.mutation.operation, std::move(fingerprint), EPortChangeKind::ForwardingFailed,
+			request.mutation.portId, EPortForwardingState::Failed, shouldDrain, [&]() noexcept {
+				found->second.RecordFailure(std::move(failure));
+			});
 	}
 	if (shouldDrain) m_impl->DrainNotifications();
 	return result;
@@ -525,7 +588,7 @@ PortOperationResult PortForwardingService::FailForwarding(const FailPortForwardi
 
 PortOperationResult PortForwardingService::RequestStop(const PortMutationRequest& request)
 {
-	const auto fingerprint = MutationFingerprint("request-stop", request);
+	auto fingerprint = MutationFingerprint("request-stop", request);
 	bool shouldDrain{};
 	PortOperationResult result;
 	{
@@ -538,14 +601,14 @@ PortOperationResult PortForwardingService::RequestStop(const PortMutationRequest
 		const auto found = m_impl->ports.find(request.portId);
 		if (found == m_impl->ports.end()) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::PortNotFound);
 		if (const auto owner = m_impl->CheckPortOwnerLocked(found->second, request.owner); Impl::IsFinished(owner)) return owner;
-		if (found->second.state == EPortForwardingState::Discovered || found->second.state == EPortForwardingState::Failed) {
+		if (found->second.State() == EPortForwardingState::Discovered || found->second.State() == EPortForwardingState::Failed) {
 			if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-			found->second.state = EPortForwardingState::Stopped;
-			result = m_impl->CommitLocked(request.operation, fingerprint, EPortChangeKind::Stopped, request.portId, EPortForwardingState::Stopped, shouldDrain);
-		} else if (found->second.state == EPortForwardingState::Forwarding || found->second.state == EPortForwardingState::Forwarded) {
+			result = m_impl->CommitLocked(request.operation, std::move(fingerprint), EPortChangeKind::Stopped, request.portId,
+				EPortForwardingState::Stopped, shouldDrain, [&]() noexcept { found->second.FinishStop(); });
+		} else if (found->second.State() == EPortForwardingState::Forwarding || found->second.State() == EPortForwardingState::Forwarded) {
 			if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-			found->second.state = EPortForwardingState::Stopping;
-			result = m_impl->CommitLocked(request.operation, fingerprint, EPortChangeKind::Stopping, request.portId, EPortForwardingState::Stopping, shouldDrain);
+			result = m_impl->CommitLocked(request.operation, std::move(fingerprint), EPortChangeKind::Stopping, request.portId,
+				EPortForwardingState::Stopping, shouldDrain, [&]() noexcept { found->second.BeginStop(); });
 		} else {
 			return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
 		}
@@ -556,7 +619,7 @@ PortOperationResult PortForwardingService::RequestStop(const PortMutationRequest
 
 PortOperationResult PortForwardingService::CompleteStop(const PortMutationRequest& request)
 {
-	const auto fingerprint = MutationFingerprint("complete-stop", request);
+	auto fingerprint = MutationFingerprint("complete-stop", request);
 	bool shouldDrain{};
 	PortOperationResult result;
 	{
@@ -569,10 +632,10 @@ PortOperationResult PortForwardingService::CompleteStop(const PortMutationReques
 		const auto found = m_impl->ports.find(request.portId);
 		if (found == m_impl->ports.end()) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::PortNotFound);
 		if (const auto owner = m_impl->CheckPortOwnerLocked(found->second, request.owner); Impl::IsFinished(owner)) return owner;
-		if (found->second.state != EPortForwardingState::Stopping) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
+		if (found->second.State() != EPortForwardingState::Stopping) return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::InvalidTransition);
 		if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		found->second.state = EPortForwardingState::Stopped;
-		result = m_impl->CommitLocked(request.operation, fingerprint, EPortChangeKind::Stopped, request.portId, EPortForwardingState::Stopped, shouldDrain);
+		result = m_impl->CommitLocked(request.operation, std::move(fingerprint), EPortChangeKind::Stopped, request.portId,
+			EPortForwardingState::Stopped, shouldDrain, [&]() noexcept { found->second.FinishStop(); });
 	}
 	if (shouldDrain) m_impl->DrainNotifications();
 	return result;
@@ -591,18 +654,19 @@ PortOperationResult PortForwardingService::DisposeOwner(const DisposePortOwnerRe
 		result = m_impl->CheckOperationLocked(request.operation, fingerprint);
 		if (Impl::IsFinished(result)) return result;
 		if (!request.owner.IsValid()) return m_impl->Current(EPortOperationStatus::Rejected, EPortOperationReason::InvalidOwner);
-		const auto owner = m_impl->owners.find(request.owner.id);
-		if (owner == m_impl->owners.end() || owner->second.generation != request.owner.generation || owner->second.disposed) {
+		const auto owner = m_impl->owners.find(request.owner.Id());
+		if (owner == m_impl->owners.end() || owner->second.Generation() != request.owner.Generation() || owner->second.Disposed()) {
 			return m_impl->Current(EPortOperationStatus::NotApplicable, EPortOperationReason::OwnerDisposed);
 		}
 		if (!m_impl->CanAdvanceLocked()) return m_impl->Current(EPortOperationStatus::RevisionExhausted, EPortOperationReason::None);
-		for (auto port = m_impl->ports.begin(); port != m_impl->ports.end();) {
-			if (port->second.owner == request.owner) port = m_impl->ports.erase(port);
-			else ++port;
-		}
-		owner->second.disposed = true;
-		result = m_impl->CommitLocked(request.operation, fingerprint, EPortChangeKind::OwnerDisposed, std::nullopt,
-			EPortForwardingState::Stopped, shouldDrain);
+		result = m_impl->CommitLocked(request.operation, std::move(fingerprint), EPortChangeKind::OwnerDisposed, std::nullopt,
+			EPortForwardingState::Stopped, shouldDrain, [&]() noexcept {
+				for (auto port = m_impl->ports.begin(); port != m_impl->ports.end();) {
+					if (port->second.Owner() == request.owner) port = m_impl->ports.erase(port);
+					else ++port;
+				}
+				owner->second.Retire();
+			});
 	}
 	if (shouldDrain) m_impl->DrainNotifications();
 	return result;
@@ -620,45 +684,36 @@ PortOperationResult PortForwardingService::Stop() noexcept
 			m_impl->owners.clear();
 			m_impl->completedOperations.clear();
 			m_impl->completedOperationOrder.clear();
-			m_impl->subscriptions.clear();
 			m_impl->pendingNotifications.clear();
 			m_impl->stopped = true;
 			if (m_impl->CanAdvanceLocked()) ++m_impl->revision;
 			result = m_impl->Current(EPortOperationStatus::Succeeded, EPortOperationReason::None);
 		}
 	}
-	result.callbackDrainDeferred = m_impl->WaitForNotificationDrain();
-	return result;
+	// Stopped blocks admission and acquisition. Release captures without the model lock.
+	m_impl->subscriptions->Clear();
+	return { result.Status(), result.Reason(), result.Revision(), m_impl->WaitForNotificationDrain() };
 }
 
 PortForwardingServiceSnapshot PortForwardingService::Snapshot() const
 {
 	std::lock_guard lock(m_impl->mutex);
-	PortForwardingServiceSnapshot snapshot{ .revision = m_impl->revision, .stopped = m_impl->stopped,
-		.droppedNotificationCount = m_impl->droppedNotificationCount };
-	snapshot.ports.reserve(m_impl->ports.size());
-	for (const auto& [id, port] : m_impl->ports) {
-		(void)id;
-		snapshot.ports.push_back(port);
-	}
-	return snapshot;
+	std::vector<PortSnapshot> ports;
+	ports.reserve(m_impl->ports.size());
+	for (const auto& entry : m_impl->ports) ports.push_back(entry.second);
+	return { m_impl->revision, m_impl->stopped, m_impl->droppedNotificationCount, std::move(ports) };
 }
 
-std::optional<PortForwardingSubscriptionId> PortForwardingService::Subscribe(PortForwardingListener listener)
+PortForwardingSubscription PortForwardingService::Observe(PortForwardingListener listener)
 {
-	if (!listener) return std::nullopt;
+	if (!listener) return {};
+	const auto target = std::make_shared<const PortForwardingListener>(std::move(listener));
 	std::lock_guard lock(m_impl->mutex);
-	if (m_impl->stopped || m_impl->subscriptions.size() >= m_impl->limits.maximumSubscriptions
-		|| m_impl->nextSubscriptionId == 0) return std::nullopt;
-	const auto id = m_impl->nextSubscriptionId++;
-	m_impl->subscriptions.emplace(id, std::move(listener));
-	return id;
-}
-
-void PortForwardingService::Unsubscribe(const PortForwardingSubscriptionId subscriptionId) noexcept
-{
-	std::lock_guard lock(m_impl->mutex);
-	m_impl->subscriptions.erase(subscriptionId);
+	if (m_impl->stopped || m_impl->nextSubscriptionId == 0) return {};
+	auto connection = PortListenerRegistry::AttachPrepared(
+		m_impl->subscriptions, m_impl->nextSubscriptionId, target, m_impl->limits.maximumSubscriptions);
+	if (connection) ++m_impl->nextSubscriptionId;
+	return connection;
 }
 
 bool PortForwardingService::IsValidStableId(const std::string_view value) noexcept

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/tasks/RemoteTaskCatalog.h"
 
 #include "remote/files/RemoteFiles.h"
@@ -27,16 +28,16 @@ constexpr auto kMaximumBytes = platform::serialization::CJsoncDocument::kMaximum
 bool SameSelection(const Definition& current, const Definition& selected)
 {
 	return current.IsRunnable() && selected.IsRunnable() &&
-		current.generation == selected.generation && current.revision == selected.revision &&
-		current.sourceUri && selected.sourceUri && current.sourceUri->ToString() == selected.sourceUri->ToString() &&
-		current.folderUri && selected.folderUri && current.folderUri->ToString() == selected.folderUri->ToString() &&
-		current.label == selected.label && current.executionKind == selected.executionKind &&
-		current.customType == selected.customType && current.isBackground == selected.isBackground &&
-		current.dependencies == selected.dependencies && current.dependencyOrder == selected.dependencyOrder &&
-		current.command == selected.command && current.arguments == selected.arguments &&
-		current.workingDirectory == selected.workingDirectory && current.environment == selected.environment &&
-		current.group == selected.group && current.presentation == selected.presentation &&
-		current.problemMatchers == selected.problemMatchers;
+		current.Generation() == selected.Generation() && current.Revision() == selected.Revision() &&
+		current.SourceUri() && selected.SourceUri() && current.SourceUri()->ToString() == selected.SourceUri()->ToString() &&
+		current.FolderUri() && selected.FolderUri() && current.FolderUri()->ToString() == selected.FolderUri()->ToString() &&
+		current.Label() == selected.Label() && current.ExecutionKind() == selected.ExecutionKind() &&
+		current.CustomType() == selected.CustomType() && current.IsBackground() == selected.IsBackground() &&
+		current.Dependencies() == selected.Dependencies() && current.DependencyOrder() == selected.DependencyOrder() &&
+		current.Command() == selected.Command() && current.Arguments() == selected.Arguments() &&
+		current.WorkingDirectory() == selected.WorkingDirectory() && current.Environment() == selected.Environment() &&
+		current.Group() == selected.Group() && current.Presentation() == selected.Presentation() &&
+		current.ProblemMatchers() == selected.ProblemMatchers();
 }
 
 std::wstring ParseSource(const RemoteSessionSnapshot& session, const RemoteContent& content,
@@ -85,10 +86,15 @@ std::wstring ParseSource(const RemoteSessionSnapshot& session, const RemoteConte
 struct RemoteTaskCatalog::State final : std::enable_shared_from_this<State> {
 	using Callback = std::function<void(std::wstring)>;
 	struct Request {
+		Request(Callback done, std::uint64_t generation, bool check)
+			: callback(std::move(done)), epoch(generation), validating(check) {}
+	private:
+		friend struct State;
+		friend class RemoteTaskCatalog;
 		Callback callback;
-		std::uint64_t epoch = 0;
-		bool validating = false;
-		RemoteFiles::Id operation = 0;
+		const std::uint64_t epoch;
+		const bool validating;
+		RemoteFiles::Id operation{};
 	};
 	using Pending = std::shared_ptr<Request>;
 
@@ -96,7 +102,7 @@ struct RemoteTaskCatalog::State final : std::enable_shared_from_this<State> {
 
 	bool Current() const
 	{
-		return session.IsConnected() && accepted.generation == session.Snapshot().epoch &&
+		return session.IsConnected() && accepted.Generation() == session.Snapshot().epoch &&
 			version.Matches(session.Snapshot(), kPath);
 	}
 
@@ -105,6 +111,13 @@ struct RemoteTaskCatalog::State final : std::enable_shared_from_this<State> {
 		accepted = {};
 		version = {};
 		size = 0;
+	}
+
+	// Stat and Read can both reject inline. The callback may already have
+	// begun another Load by the time the file service returns its operation.
+	void Track(const Pending& request, RemoteFiles::Id id) noexcept
+	{
+		if (active == request) request->operation = id;
 	}
 
 	void Finish(const Pending& request, std::wstring error)
@@ -147,11 +160,10 @@ struct RemoteTaskCatalog::State final : std::enable_shared_from_this<State> {
 		const auto id = files.Read(kPath, version, kMaximumBytes,
 			[weak = weak_from_this(), request](RemoteContent content) {
 				if (auto self = weak.lock()) {
-					try { self->Read(request, std::move(content)); }
-					catch (...) { self->Finish(request, L"io_error"); }
+					if (!platform::foundation::CallbackBoundary::Try([&] { self->Read(request, std::move(content)); })) { self->Finish(request, L"io_error"); }
 				}
 			});
-		if (active == request) request->operation = id;
+		Track(request, id);
 	}
 
 	void Begin(bool validating, Callback callback)
@@ -161,19 +173,16 @@ struct RemoteTaskCatalog::State final : std::enable_shared_from_this<State> {
 		if (!validating) Invalidate();
 		if (!session.IsConnected()) return callback(L"disconnected");
 		if (!BuildRemoteProjectIdentity(session.Snapshot())) return callback(L"invalid_workspace");
-		const auto request = std::make_shared<Request>(Request{ std::move(callback), session.Snapshot().epoch, validating });
+		const auto request = std::make_shared<Request>(std::move(callback), session.Snapshot().epoch, validating);
 		active = request;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			const auto id = files.Stat(kPath, [weak = weak_from_this(), request](RemoteMetadata metadata) {
 				if (auto self = weak.lock()) {
-					try { self->Stat(request, std::move(metadata)); }
-					catch (...) { self->Finish(request, L"io_error"); }
+					if (!platform::foundation::CallbackBoundary::Try([&] { self->Stat(request, std::move(metadata)); })) { self->Finish(request, L"io_error"); }
 				}
 			});
-			// Rejection may complete inline and reenter Load from the callback.
-			if (active == request) request->operation = id;
-		}
-		catch (...) { Finish(request, L"io_error"); }
+			Track(request, id);
+		})) { Finish(request, L"io_error"); }
 	}
 
 	void Reset() noexcept
@@ -183,16 +192,16 @@ struct RemoteTaskCatalog::State final : std::enable_shared_from_this<State> {
 		Invalidate();
 		auto request = std::exchange(active, {});
 		if (request) {
-			try { (void)files.Cancel(request->operation); }
-			catch (...) {}
-			try { request->callback(L"cancelled"); }
-			catch (...) {}
+			(void)platform::foundation::CallbackBoundary::Try([&] { (void)files.Cancel(request->operation); });
+			(void)platform::foundation::CallbackBoundary::Try([&] { request->callback(L"cancelled"); });
 		}
 		resetting = false;
 	}
 
 	RemoteSession& session;
 	RemoteFiles& files;
+private:
+	friend class RemoteTaskCatalog;
 	SnapshotValue accepted;
 	RemoteVersion version;
 	std::uint64_t revision = 0;
@@ -216,9 +225,9 @@ void RemoteTaskCatalog::Validate(const Definition& selected, std::function<void(
 {
 	if (!callback) return;
 	const auto state = m_state;
-	if (state->active || !state->Current() || !std::ranges::any_of(state->accepted.definitions,
+	if (state->active || !state->Current() || !std::ranges::any_of(state->accepted.Definitions(),
 		[&](const Definition& current) { return SameSelection(current, selected); })) return callback(false);
-	state->Begin(true, [callback = std::move(callback)](std::wstring error) { callback(error.empty()); });
+	state->Begin(true, [callback = std::move(callback)](const std::wstring& error) { callback(error.empty()); });
 }
 
 SnapshotValue RemoteTaskCatalog::Snapshot() const

@@ -9,6 +9,7 @@
 
 #pragma once
 
+
 #include "workbench/problems/MarkerService.h"
 
 #include <chrono>
@@ -30,8 +31,8 @@ class ILogFileSystem;
 inline constexpr std::wstring_view kProblemsSnapshotFileName = L"problems.json";
 
 struct ProblemsSnapshotFileLimits final {
-	std::size_t maximumMarkers{ 10'000 };
-	std::size_t maximumBytes{ 8U << 20 };
+	const std::size_t maximumMarkers{ 10'000 };
+	const std::size_t maximumBytes{ 8U << 20 };
 };
 
 /*!
@@ -59,9 +60,13 @@ class CProblemsSnapshotFileWriter final {
 public:
 	using FailingChanged = std::function<void(bool failing)>;
 
+	struct WritePolicy final {
+		const std::chrono::milliseconds coalesce{ 200 };
+		const ProblemsSnapshotFileLimits limits{};
+	};
+
 	CProblemsSnapshotFileWriter(problems::MarkerService& markers, std::filesystem::path file,
-		std::shared_ptr<ILogFileSystem> files, std::chrono::milliseconds coalesce = std::chrono::milliseconds(200),
-		ProblemsSnapshotFileLimits limits = {}, FailingChanged onFailingChanged = {});
+		std::shared_ptr<ILogFileSystem> files, WritePolicy policy, FailingChanged onFailingChanged);
 	~CProblemsSnapshotFileWriter();
 	CProblemsSnapshotFileWriter(const CProblemsSnapshotFileWriter&) = delete;
 	CProblemsSnapshotFileWriter& operator=(const CProblemsSnapshotFileWriter&) = delete;
@@ -80,10 +85,12 @@ public:
 	static constexpr std::chrono::milliseconds kMaximumRetryDelay{ 30'000 };
 
 private:
-	//! Shared with the marker listener. MarkerService::Unsubscribe does not
+	//! Shared with the marker listener. Disconnecting does not
 	//! wait for a delivery that already copied the listener, so the listener
 	//! holds this state, never the writer.
 	struct State final {
+	private:
+		friend class CProblemsSnapshotFileWriter;
 		std::mutex mutex;
 		std::condition_variable wake;
 		bool dirty{};
@@ -95,15 +102,15 @@ private:
 	problems::MarkerService& m_markers;
 	const std::filesystem::path m_file;
 	const std::shared_ptr<ILogFileSystem> m_files;
-	const std::chrono::milliseconds m_coalesce;
-	const ProblemsSnapshotFileLimits m_limits;
+	const WritePolicy m_policy;
 	const FailingChanged m_onFailingChanged;
 	const std::shared_ptr<State> m_state;
 	//! Worker-written, read under m_state->mutex.
 	bool m_failing{};
 	std::uint64_t m_writtenRevision{};
-	std::optional<problems::MarkerSubscriptionId> m_subscription;
-	std::thread m_worker;
+	problems::MarkerSubscription m_subscription;
+	//! No worker before successful subscription. Joined before state destruction.
+	std::optional<std::jthread> m_worker;
 };
 
 } // namespace workbench::logs

@@ -10,6 +10,7 @@
 #include "config/CConfigurationService.h"
 #include "config/JsoncConfigurationSource.h"
 
+#include <algorithm>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,12 +35,7 @@ using config::JsoncConfigurationSourceRevisions;
 
 ConfigurationTarget Target(const wchar_t* language = nullptr)
 {
-	ConfigurationTarget target;
-	target.profileId = L"default";
-	if (language) {
-		target.languageId = language;
-	}
-	return target;
+	return { L"default", {}, {}, language ? std::optional<std::wstring>(language) : std::nullopt };
 }
 
 ConfigurationSource Source()
@@ -79,22 +75,23 @@ public:
 	ConfigurationBatchResult ReplaceSources(const ConfigurationReplaceSources& request) override
 	{
 		++replaceSourcesCalls;
-		lastRequest = request;
+		lastRequest.emplace(request);
 		return { EConfigurationOutcome::Applied, {}, {} };
 	}
-	ConfigurationSubscription Subscribe(config::ConfigurationListener) override { return {}; }
+	ConfigurationSubscription ObserveChanges(config::ConfigurationListener) override { return {}; }
 
+	[[nodiscard]] int ReplaceCalls() const noexcept { return replaceSourcesCalls; }
+	[[nodiscard]] const auto& LastRequest() const noexcept { return lastRequest; }
+
+private:
 	int replaceSourcesCalls = 0;
-	ConfigurationReplaceSources lastRequest;
+	std::optional<ConfigurationReplaceSources> lastRequest;
 };
 
 const ConfigurationValue& FindEntry(const std::vector<config::ConfigurationEntry>& entries, const char* key)
 {
-	for (const auto& entry : entries) {
-		if (entry.key == key) {
-			return entry.value;
-		}
-	}
+	const auto match = std::ranges::find(entries, key, &config::ConfigurationEntry::key);
+	if (match != entries.end()) return match->value;
 	ADD_FAILURE() << "missing configuration entry: " << key;
 	return entries.front().value;
 }
@@ -113,9 +110,9 @@ TEST(JsoncConfigurationSource, ParsesCommentsTrailingCommasUnicodeAndNestedValue
 )json", Source(), "parse");
 
 	ASSERT_TRUE(parsed.Succeeded());
-	ASSERT_EQ(1U, parsed.replacements.size());
-	EXPECT_EQ("parse", parsed.operationId);
-	const auto& entries = parsed.replacements.front().entries;
+	ASSERT_EQ(1U, parsed.request.replacements.size());
+	EXPECT_EQ("parse", parsed.request.operationId);
+	const auto& entries = parsed.request.replacements.front().Entries();
 	ASSERT_EQ(3U, entries.size());
 	EXPECT_EQ(2, std::get<std::int64_t>(FindEntry(entries, "editor.tabSize").Value()));
 	const auto& guides = std::get<ConfigurationValue::Array>(FindEntry(entries, "editor.guides").Value());
@@ -130,7 +127,7 @@ TEST(JsoncConfigurationSource, ParsesCommentsTrailingCommasUnicodeAndNestedValue
 		std::string("{\"editor.layout\":{\"label\":\"") + "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e" + "\"}}",
 		Source(), "raw-utf8");
 	ASSERT_TRUE(rawUtf8.Succeeded());
-	const auto& rawLayout = std::get<ConfigurationValue::Object>(rawUtf8.replacements.front().entries.front().value.Value());
+	const auto& rawLayout = std::get<ConfigurationValue::Object>(rawUtf8.request.replacements.front().Entries().front().value.Value());
 	EXPECT_EQ(L"\u65e5\u672c\u8a9e", std::get<std::wstring>(rawLayout.at(L"label").Value()));
 }
 
@@ -143,13 +140,13 @@ TEST(JsoncConfigurationSource, MapsLanguageBlocksAndCombinedSelectorsToDistinctL
 })json", Source(), "language-map");
 
 	ASSERT_TRUE(parsed.Succeeded());
-	ASSERT_EQ(4U, parsed.replacements.size());
-	EXPECT_EQ(EConfigurationScope::Profile, parsed.replacements[0].source.scope);
-	ASSERT_TRUE(parsed.replacements[1].source.target.languageId.has_value());
-	EXPECT_EQ(L"cpp", *parsed.replacements[1].source.target.languageId);
-	EXPECT_EQ("settings.json:language:3:cpp", parsed.replacements[1].source.sourceId);
-	EXPECT_EQ(L"javascript", *parsed.replacements[2].source.target.languageId);
-	EXPECT_EQ(L"typescript", *parsed.replacements[3].source.target.languageId);
+	ASSERT_EQ(4U, parsed.request.replacements.size());
+	EXPECT_EQ(EConfigurationScope::Profile, parsed.request.replacements[0].source.scope);
+	ASSERT_TRUE(parsed.request.replacements[1].source.target.languageId.has_value());
+	EXPECT_EQ(L"cpp", *parsed.request.replacements[1].source.target.languageId);
+	EXPECT_EQ("settings.json:language:3:cpp", parsed.request.replacements[1].source.sourceId);
+	EXPECT_EQ(L"javascript", *parsed.request.replacements[2].source.target.languageId);
+	EXPECT_EQ(L"typescript", *parsed.request.replacements[3].source.target.languageId);
 }
 
 TEST(JsoncConfigurationSource, RejectsOverlappingLanguageContributions)
@@ -173,7 +170,7 @@ TEST(JsoncConfigurationSource, AcceptsBomAndRejectsInvalidUtf8InCommentsBeforeSe
 	ASSERT_FALSE(invalid.Parsed());
 	ASSERT_TRUE(invalid.diagnostic.has_value());
 	EXPECT_EQ(EJsoncConfigurationDiagnosticCode::InvalidUtf8, invalid.diagnostic->code);
-	EXPECT_EQ(0, service.replaceSourcesCalls);
+	EXPECT_EQ(0, service.ReplaceCalls());
 }
 
 TEST(JsoncConfigurationSource, CallsBatchServiceExactlyOnceForValidDocument)
@@ -185,12 +182,13 @@ TEST(JsoncConfigurationSource, CallsBatchServiceExactlyOnceForValidDocument)
 
 	EXPECT_TRUE(applied.Parsed());
 	EXPECT_EQ(EConfigurationOutcome::Applied, applied.result.outcome);
-	ASSERT_EQ(1, service.replaceSourcesCalls);
-	EXPECT_EQ("once", service.lastRequest.operationId);
-	ASSERT_EQ(2U, service.lastRequest.replacements.size());
-	ASSERT_TRUE(service.lastRequest.replacements[0].expectedRevision.has_value());
-	EXPECT_EQ(0U, *service.lastRequest.replacements[0].expectedRevision);
-	EXPECT_EQ(0U, *service.lastRequest.replacements[1].expectedRevision);
+	ASSERT_EQ(1, service.ReplaceCalls());
+	ASSERT_TRUE(service.LastRequest());
+	EXPECT_EQ("once", service.LastRequest()->operationId);
+	ASSERT_EQ(2U, service.LastRequest()->replacements.size());
+	ASSERT_TRUE(service.LastRequest()->replacements[0].expectedRevision.has_value());
+	EXPECT_EQ(0U, *service.LastRequest()->replacements[0].expectedRevision);
+	EXPECT_EQ(0U, *service.LastRequest()->replacements[1].expectedRevision);
 }
 
 TEST(JsoncConfigurationSource, RejectsSyntaxDuplicateOversizeAndRootFailuresWithoutServiceCall)
@@ -204,12 +202,12 @@ TEST(JsoncConfigurationSource, RejectsSyntaxDuplicateOversizeAndRootFailuresWith
 		{ oversized, EJsoncConfigurationDiagnosticCode::InputTooLarge },
 	};
 	for (const auto& [input, expected] : invalid) {
-		auto applied = CJsoncConfigurationSource::Apply(service, input, Source(), "invalid-" + std::to_string(service.replaceSourcesCalls));
+		auto applied = CJsoncConfigurationSource::Apply(service, input, Source(), "invalid-" + std::to_string(service.ReplaceCalls()));
 		ASSERT_FALSE(applied.Parsed());
 		ASSERT_TRUE(applied.diagnostic.has_value());
 		EXPECT_EQ(expected, applied.diagnostic->code);
 	}
-	EXPECT_EQ(0, service.replaceSourcesCalls);
+	EXPECT_EQ(0, service.ReplaceCalls());
 }
 
 TEST(JsoncConfigurationSource, PreservesLastEffectiveConfigurationForInvalidDocument)
@@ -238,9 +236,7 @@ TEST(JsoncConfigurationSource, UsesPerSourceBatchCasAndOperationReplay)
 	auto replay = CJsoncConfigurationSource::Apply(service, document, Source(), "batch", Revisions(0));
 	EXPECT_EQ(EConfigurationOutcome::Replayed, replay.result.outcome);
 
-	JsoncConfigurationSourceRevisions stale;
-	stale.baseRevision = 1;
-	stale.languageRevisions.emplace(L"cpp", 0); // The language source is already revision 1.
+	JsoncConfigurationSourceRevisions stale{ 1, { { L"cpp", 0 } } }; // The language source is already revision 1.
 	auto conflict = CJsoncConfigurationSource::Apply(service, document, Source(), "stale", std::move(stale));
 	EXPECT_EQ(EConfigurationOutcome::Conflict, conflict.result.outcome);
 	EXPECT_EQ(6, Integer(service, Target()));
@@ -255,9 +251,7 @@ TEST(JsoncConfigurationSource, ClearsTrackedLanguageOverridesMissingFromNextDocu
 		Source(), "first", Revisions(0));
 	ASSERT_EQ(EConfigurationOutcome::Applied, first.result.outcome);
 
-	JsoncConfigurationSourceRevisions secondRevisions;
-	secondRevisions.baseRevision = 1;
-	secondRevisions.languageRevisions.emplace(L"cpp", 1);
+	JsoncConfigurationSourceRevisions secondRevisions{ 1, { { L"cpp", 1 } } };
 	auto second = CJsoncConfigurationSource::Apply(service,
 		R"json({ "editor.tabSize": 8 })json", Source(), "remove-cpp", std::move(secondRevisions));
 	ASSERT_TRUE(second.Parsed());

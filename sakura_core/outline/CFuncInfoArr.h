@@ -20,6 +20,7 @@
 class CFuncInfo;
 #include <string>
 #include <map>
+#include <memory>
 #include <vector>
 #include "util/design_template.h"
 #include "basis/SakuraBasis.h"
@@ -43,24 +44,34 @@ class CFuncInfoArr {
 public:
 	CFuncInfoArr();	/* CFuncInfoArrクラス構築 */
 	~CFuncInfoArr();	/* CFuncInfoArrクラス消滅 */
-	CFuncInfo* GetAt(size_t nIdx) noexcept;	/* 0<=の指定番号のデータを返す */
-	void AppendData( CFuncInfo* pcFuncInfo );	/* 配列の最後にデータを追加する */
-	void AppendData( CLogicInt nFuncLineCRLF, CLayoutInt nFuncLineLAYOUT, const WCHAR* pszFuncName,
-					 int nInfo, int nDepth = 0 );	/* 配列の最後にデータを追加する 2002.04.01 YAZAKI 深さ導入*/
-	void AppendData( CLogicInt nLogicLine, CLogicInt nLogicCol, CLayoutInt nLayoutLine, CLayoutInt nLayoutCol, const WCHAR*, const WCHAR*, int, int nDepth = 0 );	/* 配列の最後にデータを追加する 2010.03.01 syat 桁導入*/
-	//! Append an item when the parser intentionally has no layout mapping.
-	void AppendDataLogical( CLogicInt nLogicLine, const WCHAR*, int nInfo, int nDepth = 0 );
-	int	GetNum( void ){	return static_cast<int>(m_funcInfoArr.size()); }	/* 配列要素数を返す */
+	// 追加で既存要素の参照は無効にならない。Empty または所有者の破棄で失効する。
+	const CFuncInfo* GetAt(size_t nIdx) const noexcept;
+	// 挿入に失敗した場合も渡された要素を解放し、既存の要素を維持する。
+	void AppendData(std::unique_ptr<CFuncInfo> entry);
+	void AppendData(CLogicInt line, CLogicInt column, CLayoutInt layoutLine, CLayoutInt layoutColumn,
+		const WCHAR* name, const WCHAR* file, int info, int depth = 0);
+	// 行単位の解析では先頭桁を使う。未変換のレイアウト位置は (0, 0)。
+	void AppendData(CLogicInt line, CLayoutInt layoutLine, const WCHAR* name, int info, int depth = 0)
+	{
+		AppendData(line, CLogicInt(1), layoutLine, CLayoutInt(1), name, nullptr, info, depth);
+	}
+	void AppendDataLogical(CLogicInt line, const WCHAR* name, int info, int depth = 0)
+	{
+		AppendData(line, CLogicInt(1), CLayoutInt(0), CLayoutInt(0), name, nullptr, info, depth);
+	}
+	int GetNum() const noexcept { return static_cast<int>(m_funcInfoArr.size()); }
 	void Empty( void );
 	void DUMP( void );
 	void SetAppendText( int info, std::wstring s, bool overwrite );
-	std::wstring GetAppendText( int info );
-	int AppendTextLenMax(){ return m_nAppendTextLenMax; }
+	std::wstring GetAppendText(int info) const;
+	int AppendTextLenMax() const noexcept { return m_nAppendTextLenMax; }
 
-public:
-	SFilePath	m_szFilePath;	/*!< 解析対象ファイル名 */
+	void SetSourcePath(const WCHAR* path) { m_szFilePath = path; }
+	const WCHAR* SourcePath() const { return m_szFilePath.c_str(); }
+
 private:
-	std::vector<CFuncInfo*>	m_funcInfoArr;	/*!< 配列 */
+	SFilePath	m_szFilePath;	/*!< 解析対象ファイル名 */
+	std::vector<std::unique_ptr<CFuncInfo>>	m_funcInfoArr;	/*!< 配列 */
 	std::map<int, std::wstring>	m_AppendTextArr;	// 追加文字列のリスト
 	int			m_nAppendTextLenMax = 0;
 

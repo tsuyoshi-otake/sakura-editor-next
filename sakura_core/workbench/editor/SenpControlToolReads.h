@@ -151,7 +151,7 @@ public:
 		connection because the broker binds it to the connection that made it.
 	*/
 	void DeclareWorkspace(std::uint64_t generation, std::uint64_t revision,
-		std::vector<std::wstring> folders) noexcept;
+		std::vector<std::wstring> folders) noexcept override;
 
 	[[nodiscard]] bool ReadResource(const senp::ContributionOwnerIdentity& owner,
 		std::wstring_view handle, std::uint64_t offset, std::uint32_t length) noexcept override;

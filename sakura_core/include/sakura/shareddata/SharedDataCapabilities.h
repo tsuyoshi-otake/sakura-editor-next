@@ -8,8 +8,12 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 
+class CCharWidthCache;
+struct CommonSetting_Backup;
 struct DLLSHAREDATA;
+struct STypeConfig;
 
 namespace legacy::shareddata {
 
@@ -63,6 +67,18 @@ private:
 	const int m_lockCount;
 };
 
+//! One timer tick observes both the watch policy and its delay before dispatching any UI.
+class SharedDataFileWatchSnapshot final {
+public:
+	constexpr SharedDataFileWatchSnapshot(bool enabled, int delayTicks) noexcept
+		: m_enabled(enabled), m_delayTicks(delayTicks) {}
+	[[nodiscard]] constexpr bool Enabled() const noexcept { return m_enabled; }
+	[[nodiscard]] constexpr int DelayTicks() const noexcept { return m_delayTicks; }
+private:
+	const bool m_enabled;
+	const int m_delayTicks;
+};
+
 //! A value copy of the search settings consumed by command-routing decisions.
 class SharedDataSearchSettingsSnapshot final {
 public:
@@ -107,6 +123,11 @@ private:
 class SharedDataMacroReader final {
 public:
 	[[nodiscard]] SharedDataMacroSnapshot Snapshot() const noexcept;
+	[[nodiscard]] int OnOpened() const noexcept;
+	[[nodiscard]] const wchar_t* PythonDirectory() const noexcept;
+	[[nodiscard]] int OnSave() const noexcept;
+	[[nodiscard]] int OnTypeChanged() const noexcept;
+	[[nodiscard]] std::wstring KeyMacroFileName() const;
 
 private:
 	explicit SharedDataMacroReader(const DLLSHAREDATA* data) noexcept : m_data(data) {}
@@ -143,6 +164,8 @@ class SharedDataWindowEndpointWriter final {
 public:
 	void SetTrayWindow(std::uintptr_t window) noexcept;
 	void SetDebugWindow(std::uintptr_t window) noexcept;
+	//! A closing editor cannot clear a different editor's published endpoint.
+	[[nodiscard]] bool ReleaseDebugWindow(std::uintptr_t owner) noexcept;
 
 private:
 	explicit SharedDataWindowEndpointWriter(DLLSHAREDATA* data) noexcept : m_data(data) {}
@@ -154,6 +177,33 @@ private:
 class SharedDataSettingsReader final {
 public:
 	[[nodiscard]] SharedDataSettingsSnapshot Snapshot() const noexcept;
+	[[nodiscard]] std::wstring PrintSettingName(int index) const;
+	[[nodiscard]] bool OpenInNewWindow() const noexcept;
+	[[nodiscard]] bool UseCommonItemDialog() const noexcept;
+	[[nodiscard]] bool GroupsTabsInOneWindow() const noexcept;
+	[[nodiscard]] bool CloseOnlyCurrentTab() const noexcept;
+	[[nodiscard]] bool MenuKeyParentheses() const noexcept;
+	[[nodiscard]] bool ConfirmExit() const noexcept;
+	[[nodiscard]] bool ConfirmCloseAll() const noexcept;
+	[[nodiscard]] std::wstring MigemoDllPath() const;
+	[[nodiscard]] std::wstring MigemoDictionaryPath() const;
+	[[nodiscard]] bool SkipBlankBookmarkLines() const noexcept;
+	[[nodiscard]] std::wstring PlainTextHeadingMarkers() const;
+	[[nodiscard]] SharedDataFileWatchSnapshot FileWatch() const noexcept;
+	[[nodiscard]] bool WarnIfMissing() const noexcept;
+	[[nodiscard]] std::optional<int> LargeFileWarningMiB() const noexcept;
+	[[nodiscard]] bool AutoMimeDecode() const noexcept;
+	[[nodiscard]] bool IncludeAllFilesOnSave(bool existingPath) const noexcept;
+	[[nodiscard]] bool AllowUnmodifiedOverwrite() const noexcept;
+	[[nodiscard]] bool RequireWritableForEditing() const noexcept;
+	[[nodiscard]] bool StartInInsertMode() const noexcept;
+	//! Read once before prompting. A modal confirmation can dispatch a settings update.
+	[[nodiscard]] CommonSetting_Backup BackupSettings() const noexcept;
+	[[nodiscard]] int RulerBottomSpace() const noexcept;
+	[[nodiscard]] int LineNumberRightSpace() const noexcept;
+	[[nodiscard]] int MiniMapFontSize() const noexcept;
+	[[nodiscard]] int MiniMapFontQuality() const noexcept;
+	[[nodiscard]] const STypeConfig& DefaultType() const noexcept;
 
 private:
 	explicit SharedDataSettingsReader(const DLLSHAREDATA* data) noexcept : m_data(data) {}
@@ -178,6 +228,8 @@ private:
 class SharedDataSearchSettingsReader final {
 public:
 	[[nodiscard]] SharedDataSearchSettingsSnapshot Snapshot() const noexcept;
+	[[nodiscard]] bool ConfirmGrepExit() const noexcept;
+	[[nodiscard]] std::wstring RegexpLibraryPath() const;
 private:
 	explicit SharedDataSearchSettingsReader(const DLLSHAREDATA* data) noexcept : m_data(data) {}
 	const DLLSHAREDATA* m_data;
@@ -207,6 +259,9 @@ private:
 //! A short-lived, mapping-bound set of capability facades. This is not an application context or service locator.
 class SharedDataCapabilities final {
 public:
+	//! Bind only the mapped width table. Selection and GDI initialization
+	//! remain with the font cache and must finish before layout workers start.
+	void BindCharacterWidths(CCharWidthCache& cache) const noexcept;
 	[[nodiscard]] SharedDataHeaderReader Header() const noexcept { return SharedDataHeaderReader(m_data); }
 	[[nodiscard]] SharedDataMacroReader Macro() const noexcept { return SharedDataMacroReader(m_data); }
 	[[nodiscard]] SharedDataMacroWriter MacroWriter() const noexcept { return SharedDataMacroWriter(m_data); }

@@ -10,37 +10,30 @@
 
 namespace markdown {
 
-//! Markdown-facing name for the shared admission-bounded retirement service.
+//! Preview workers retire only jthreads. The shared service owns all slots,
+//! generation checks and joins, and starts on the first operation.
 class MarkdownPreviewWorkerRetirement final {
 public:
+	MarkdownPreviewWorkerRetirement() = delete;
 	using Reservation = workbench::WorkerRetirementService::Reservation;
 
-	static MarkdownPreviewWorkerRetirement& Instance()
-	{
-		static MarkdownPreviewWorkerRetirement retirement;
-		return retirement;
-	}
-
-	[[nodiscard]] std::optional<Reservation> TryReserve() noexcept
+	[[nodiscard]] static std::optional<Reservation> TryReserve() noexcept
 	{
 		return workbench::WorkerRetirementService::Instance().TryReserve();
 	}
 
 	template <typename Lifetime>
-	workbench::WorkerRetirementStatus Retire(std::jthread&& worker,
+	static workbench::WorkerRetirementStatus Retire(std::jthread&& worker,
 		Reservation&& reservation, std::shared_ptr<Lifetime> lifetime) noexcept
 	{
 		return workbench::WorkerRetirementService::Instance().Retire(
 			std::move(worker), std::move(reservation), std::move(lifetime));
 	}
 
-	[[nodiscard]] std::size_t ReservedOrPendingCount() const noexcept
+	[[nodiscard]] static std::size_t ReservedOrPendingCount() noexcept
 	{
 		return workbench::WorkerRetirementService::Instance().ReservedOrPendingCount();
 	}
-
-private:
-	MarkdownPreviewWorkerRetirement() = default;
 };
 
 } // namespace markdown

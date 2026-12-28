@@ -7,12 +7,14 @@
 #pragma once
 
 #include "theme/CThemeService.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/rendering/FrameNativeSurfacePayloadAdapter.h"
 #include "workbench/search/SearchModel.h"
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <memory>
 #include <optional>
 #include <string>
@@ -23,6 +25,7 @@ namespace remote {
 struct RemoteReplaceResult;
 struct RemoteSearchResults;
 class RemoteVersion;
+class RemoteNativeSearch;
 }
 
 namespace workbench::search {
@@ -57,7 +60,7 @@ struct SearchViewTexts final {
 	const std::wstring noWorkspace = L"You have not opened a folder in which to search.";
 	const std::wstring replaceFailed = L"{0} files could not be replaced.";
 	const std::wstring remoteUnavailable = L"Remote search is unavailable.";
-	const std::wstring remoteUnsupported = L"Remote search supports literal text and whole words up to 128 UTF-16 units on one line. Regular expressions are unavailable.";
+	const std::wstring remoteUnsupported = L"Enter a search pattern of up to 128 UTF-16 units.";
 	const std::wstring remoteSkipped = L"{0} entries skipped.";
 	const std::wstring remoteConfirm = L"Replace {0} matches in {1}? This optimistic save checks the file version, but concurrent changes can still be overwritten.";
 	const std::wstring remoteReplacing = L"Replacing in {0}...";
@@ -72,7 +75,7 @@ struct SearchViewTexts final {
 	const std::wstring remoteCancelling = L"Stopping after the pending save is resolved.";
 	const std::wstring remoteCancelled = L"Stopped at {0}. Search again.";
 	const std::wstring remoteNoChange = L"No content changed.";
-	const std::wstring remoteReplaceInvalid = L"Enter up to 4096 characters on one line.";
+	const std::wstring remoteReplaceInvalid = L"Enter a replacement of up to 4096 UTF-16 units.";
 	const std::wstring remoteConflict = L"{0} changed. Search again before replacing.";
 	const std::wstring remoteReplaceUnavailable = L"Remote replace is unavailable.";
 };
@@ -89,7 +92,7 @@ struct SearchRemoteOperations {
 		std::function<void(std::size_t)>)> replace;
 	std::function<bool(std::uint64_t)> cancelReplace;
 	//! An absent confirmation presenter uses the native warning, default No.
-	std::function<bool(HWND, std::wstring_view)> confirmReplace;
+	std::function<bool(cxx::WindowMessage::Handle, std::wstring_view)> confirmReplace;
 };
 
 //! DPI-aware geometry for the native equivalent of VS Code's searchWidget.
@@ -146,7 +149,7 @@ public:
 	CSearchWorkbenchTool(const CSearchWorkbenchTool&) = delete;
 	CSearchWorkbenchTool& operator=(const CSearchWorkbenchTool&) = delete;
 
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
@@ -156,7 +159,12 @@ public:
 	void SetRoot(std::wstring root);
 	//! Local search and replacement stay suspended until ClearRemoteRoot.
 	//! A disconnected projection (epoch zero) must never search the local root.
-	void SetRemoteRoot(std::uint64_t epoch, SearchRemoteOperations operations, RemoteMatchActivationCallback activate);
+	void SetRemoteRoot(std::uint64_t epoch, SearchRemoteOperations operations, RemoteMatchActivationCallback activate,
+		std::weak_ptr<remote::RemoteNativeSearch> native);
+	//! Seed a validated Grep scope without invoking the local Grep agent.
+	//! True means the window accepted the request, not that results are ready.
+	[[nodiscard]] bool RunRemoteGrep(std::uint64_t epoch, SearchQuery query, bool replace);
+	[[nodiscard]] SearchEncoding PinnedEncoding() const noexcept;
 	void ClearRemoteRoot();
 	[[nodiscard]] bool IsRemote() const noexcept;
 	void SetPalette(const theme::ThemePalette& palette);
@@ -172,7 +180,7 @@ public:
 	void FocusReplace();
 	//! Seeds the query box, e.g. from the editor's selection.
 	void SetQueryText(std::wstring text);
-	[[nodiscard]] HWND GetHwnd() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept;
 
 	//! Installs the asynchronous native presentation boundary. The sink owns
 	//! registration and GPU work; this view only publishes retained paint pixels.
@@ -185,13 +193,13 @@ public:
 		HDC sourceDc, const RECT& dirtyRect) noexcept;
 	[[nodiscard]] rendering::FrameNativeSurfacePayloadResult CloseNativeSurface() noexcept;
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
-	static LRESULT CALLBACK EditSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
-	static LRESULT CALLBACK ListSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
+	static LRESULT CALLBACK EditSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
+	static LRESULT CALLBACK ListSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
 
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;

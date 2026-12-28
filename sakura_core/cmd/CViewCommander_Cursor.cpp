@@ -76,19 +76,17 @@ void CViewCommander::Command_MOVECURSORLAYOUT(CLayoutPoint pos, int option)
 		m_pCommanderView->GetSelectionInfo().ChangeSelectAreaByCurrentCursor( pos );
 	}
 	GetCaret().MoveCursor( pos, true );
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	GetCaret().RememberCurrentColumn();
 }
 
 /////////////////////////////////// 以下はコマンド群 (Oct. 17, 2000 jepro note) ///////////////////////////////////////////
 
 /*! カーソル上移動 */
-int CViewCommander::Command_UP( bool bSelect, bool bRepeat, LPARAM lparam1 )
+int CViewCommander::Command_UP( bool bSelect, bool bRepeat, CLayoutInt lines )
 {
-	const auto lines = int(lparam1);
-
 	//	From Here Oct. 24, 2001 genta
 	if( lines != 0 ){
-		GetCaret().Cursor_UPDOWN( CLayoutInt(lines), FALSE );
+		GetCaret().Cursor_UPDOWN( lines, FALSE );
 		return 1;
 	}
 	//	To Here Oct. 24, 2001 genta
@@ -96,12 +94,12 @@ int CViewCommander::Command_UP( bool bSelect, bool bRepeat, LPARAM lparam1 )
 	int		nRepeat = 0;
 
 	/* キーリピート時のスクロールを滑らかにするか */
-	if( !GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScroll_Smooth ){
+	if( !m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedScroll_Smooth ){
 		CLayoutInt i;
 		if( !bRepeat ){
 			i = CLayoutInt(-1);
 		}else{
-			i = -1 * GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScrollLineNum;	/* キーリピート時のスクロール行数 */
+			i = -1 * m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedScrollLineNum;	/* キーリピート時のスクロール行数 */
 		}
 		GetCaret().Cursor_UPDOWN( i, bSelect );
 		nRepeat = -1 * (Int)i;
@@ -109,7 +107,7 @@ int CViewCommander::Command_UP( bool bSelect, bool bRepeat, LPARAM lparam1 )
 	else{
 		++nRepeat;
 		if( GetCaret().Cursor_UPDOWN( CLayoutInt(-1), bSelect )!=0 && bRepeat ){
-			for( int i = 0; i < GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScrollLineNum - 1; ++i ){		/* キーリピート時のスクロール行数 */
+			for( int i = 0; i < m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedScrollLineNum - 1; ++i ){		/* キーリピート時のスクロール行数 */
 				::UpdateWindow( m_pCommanderView->GetHwnd() );	//	YAZAKI
 				GetCaret().Cursor_UPDOWN( CLayoutInt(-1), bSelect );
 				++nRepeat;
@@ -125,19 +123,19 @@ int CViewCommander::Command_DOWN( bool bSelect, bool bRepeat )
 	int		nRepeat;
 	nRepeat = 0;
 	/* キーリピート時のスクロールを滑らかにするか */
-	if( !GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScroll_Smooth ){
+	if( !m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedScroll_Smooth ){
 		CLayoutInt i;
 		if( !bRepeat ){
 			i = CLayoutInt(1);
 		}else{
-			i = GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScrollLineNum;	/* キーリピート時のスクロール行数 */
+			i = m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedScrollLineNum;	/* キーリピート時のスクロール行数 */
 		}
 		GetCaret().Cursor_UPDOWN( i, bSelect );
 		nRepeat = (Int)i;
 	}else{
 		++nRepeat;
 		if( GetCaret().Cursor_UPDOWN(CLayoutInt(1),bSelect)!=0 && bRepeat ){
-			for( int i = 0; i < GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScrollLineNum - 1; ++i ){	/* キーリピート時のスクロール行数 */
+			for( int i = 0; i < m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedScrollLineNum - 1; ++i ){	/* キーリピート時のスクロール行数 */
 				//	ここで再描画。
 				::UpdateWindow( m_pCommanderView->GetHwnd() );	//	YAZAKI
 				GetCaret().Cursor_UPDOWN( CLayoutInt(1), bSelect );
@@ -163,7 +161,7 @@ int CViewCommander::Command_LEFT( bool bSelect, bool bRepeat )
 		bUnderlineDoNotOFF = false;		//選択状態ならアンダーライン消去を行う
 	}
 	bool	bMoveCaretLine = false;
-	int		nRepeat = bRepeat ? GetDllShareData().m_Common.m_sGeneral.m_nRepeatedMoveCaretNum : 1; // 移動する回数
+	int		nRepeat = bRepeat ? m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedMoveCaretNum : 1; // 移動する回数
 	int		nRes = 0;
 	CLayoutPoint ptCaretMove = GetCaret().GetCaretLayoutPos();
 	for( int nRepCount = 0; nRepCount < nRepeat; ++nRepCount ) {
@@ -203,11 +201,11 @@ int CViewCommander::Command_LEFT( bool bSelect, bool bRepeat )
 					it.addDelta();
 				}
 				ptPos.x += it.getColumn() - it.getColumnDelta();
-				ptPos.y --;
+				--ptPos.y;
 			} else {
 				if( 0 < nRepCount ){
 					GetCaret().MoveCursor( ptCaretMove, true, _CARETMARGINRATE, bUnderlineDoNotOFF );
-					GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+					GetCaret().RememberCurrentColumn();
 				}
 				nRes = 0;
 				break; // これ以上左に動けぬ。
@@ -250,7 +248,7 @@ int CViewCommander::Command_LEFT( bool bSelect, bool bRepeat )
 		}
 		if( bMoveCaretLine || nRepeat - 1 == nRepCount ){
 			GetCaret().MoveCursor( ptPos, true, _CARETMARGINRATE, bUnderlineDoNotOFF );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 		ptCaretMove = ptPos;
 		nRes = 1;
@@ -263,12 +261,17 @@ int CViewCommander::Command_LEFT( bool bSelect, bool bRepeat )
 */
 void CViewCommander::Command_RIGHT( bool bSelect, bool bIgnoreCurrentSelection, bool bRepeat )
 {
+	MoveRight(bSelect, bIgnoreCurrentSelection, bRepeat, RightMoveLimit::ViewMode);
+}
+
+void CViewCommander::MoveRight(bool bSelect, bool bIgnoreCurrentSelection, bool bRepeat, RightMoveLimit limit)
+{
 	bool	bUnderlineDoNotOFF = true;	// アンダーラインを消去しない
 	if( bSelect ){
 		bUnderlineDoNotOFF = false;		//選択状態ならアンダーライン消去を行う
 	}
 	bool	bMoveCaretLine = false;
-	int nRepeat = bRepeat ? GetDllShareData().m_Common.m_sGeneral.m_nRepeatedMoveCaretNum : 1; // 移動する回数
+	int nRepeat = bRepeat ? m_pCommanderView->ViewSettings().m_sGeneral.m_nRepeatedMoveCaretNum : 1; // 移動する回数
 	CLayoutPoint ptCaretMove = GetCaret().GetCaretLayoutPos();
 	for( int nRepCount = 0; nRepCount < nRepeat; ++nRepCount ) {
 		// 2003.06.28 Moca [EOF]のみの行にカーソルがあるときに右を押しても選択を解除できない問題に
@@ -327,7 +330,7 @@ void CViewCommander::Command_RIGHT( bool bSelect, bool bIgnoreCurrentSelection, 
 			if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ) {
 				x_max = t_max( x_wrap, GetDocument()->m_cLayoutMgr.GetMaxLineLayout() );
 				on_x_max = STOP;
-			} else if( GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode ) {
+			} else if( limit == RightMoveLimit::ViewMode && m_pCommanderView->ViewSettings().m_sGeneral.m_bIsFreeCursorMode ) {
 				// フリーカーソルモードでは折り返し位置だけをみて、改行文字の位置はみない。
 				if( wrapped ) {
 					if( nextline_exists ){
@@ -384,7 +387,7 @@ void CViewCommander::Command_RIGHT( bool bSelect, bool bIgnoreCurrentSelection, 
 
 		if( bMoveCaretLine || nRepeat - 1 == nRepCount ){
 			GetCaret().MoveCursor( ptTo, true, _CARETMARGINRATE, bUnderlineDoNotOFF );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 		ptCaretMove = ptTo;
 	}
@@ -430,11 +433,7 @@ void CViewCommander::Command_WORDLEFT( bool bSelect )
 	const CLayout* pcLayout;
 	pcLayout = GetDocument()->m_cLayoutMgr.SearchLineByLayoutY( GetCaret().GetCaretLayoutPos().GetY2() );
 	if( nullptr == pcLayout ){
-		bool bIsFreeCursorModeOld = GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode;	/* フリーカーソルモードか */
-		GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode = false;
-		/* カーソル左移動 */
 		Command_LEFT( bSelect, false );
-		GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode = bIsFreeCursorModeOld;	/* フリーカーソルモードか */
 		return;
 	}
 
@@ -447,7 +446,7 @@ void CViewCommander::Command_WORDLEFT( bool bSelect )
 		GetCaret().GetCaretLayoutPos().GetY2(),
 		nIdx,
 		&ptLayoutNew,
-		GetDllShareData().m_Common.m_sGeneral.m_bStopsBothEndsWhenSearchWord
+		m_pCommanderView->ViewSettings().m_sGeneral.m_bStopsBothEndsWhenSearchWord
 	);
 	if( nResult ){
 		/* 行が変わった */
@@ -472,13 +471,9 @@ void CViewCommander::Command_WORDLEFT( bool bSelect )
 			m_pCommanderView->GetSelectionInfo().ChangeSelectAreaByCurrentCursor( ptLayoutNew );
 		}
 		GetCaret().MoveCursor( ptLayoutNew, true, _CARETMARGINRATE, bUnderlineDoNotOFF );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 	}else{
-		bool bIsFreeCursorModeOld = GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode;	/* フリーカーソルモードか */
-		GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode = false;
-		/* カーソル左移動 */
 		Command_LEFT( bSelect, false );
-		GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode = bIsFreeCursorModeOld;	/* フリーカーソルモードか */
 	}
 	return;
 }
@@ -528,7 +523,7 @@ try_again:;
 		nCurLine,
 		nIdx,
 		&ptLayoutNew,
-		GetDllShareData().m_Common.m_sGeneral.m_bStopsBothEndsWhenSearchWord
+		m_pCommanderView->ViewSettings().m_sGeneral.m_bStopsBothEndsWhenSearchWord
 	);
 	if( nResult ){
 		/* 行が変わった */
@@ -551,14 +546,12 @@ try_again:;
 			m_pCommanderView->GetSelectionInfo().ChangeSelectAreaByCurrentCursor( ptLayoutNew );
 		}
 		GetCaret().MoveCursor( ptLayoutNew, true, _CARETMARGINRATE, bUnderlineDoNotOFF );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 	}
 	else{
-		bool	bIsFreeCursorModeOld = GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode;	/* フリーカーソルモードか */
-		GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode = false;
-		/* カーソル右移動 */
-		Command_RIGHT( bSelect, false, false );
-		GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode = bIsFreeCursorModeOld;	/* フリーカーソルモードか */
+		// Cross the line ending instead of entering virtual space. Only
+		// this movement is constrained, even if a redraw reenters dispatch.
+		MoveRight(bSelect, false, false, RightMoveLimit::TextEnd);
 		if( !bTryAgain ){
 			bTryAgain = true;
 			goto try_again;
@@ -576,7 +569,7 @@ try_again:;
 */
 void CViewCommander::Command_GOLINETOP(
 	bool	bSelect,	//!< [in] 選択の有無。true: 選択しながら移動。false: 選択しないで移動。
-	LPARAM	lparam		/*!< [in] マクロから使用する拡張フラグ
+	int	options		/*!< [in] マクロから使用する拡張フラグ
 								  @li 0: キー操作と同一(default)
 								  @li 1: カーソル位置に関係なく行頭に移動(合成可)
 								  @li 4: 選択して移動(合成可)
@@ -587,13 +580,13 @@ void CViewCommander::Command_GOLINETOP(
 	using namespace WCODE;
 
 	// lparamの解釈
-	bool	bLineTopOnly = ((lparam & 1) != 0);
-	if( lparam & 4 ){
+	bool	bLineTopOnly = ((options & 1) != 0);
+	if( options & 4 ){
 		bSelect = true;
 	}
 
 	CLayoutPoint ptCaretPos;
-	if ( lparam & 8 ){
+	if ( options & 8 ){
 		/* 改行単位指定の場合は、物理行頭位置から目的論理位置を求める */
 		GetDocument()->m_cLayoutMgr.LogicToLayout(
 			CLogicPoint(0,GetCaret().GetCaretLogicPos().y),
@@ -613,8 +606,8 @@ void CViewCommander::Command_GOLINETOP(
 
 		nPosY_Layout = ptCaretPos.y - 1;
 		const CLayout*	pcLayout;
-		bool			bZenSpace = m_pCommanderView->m_pTypeData->m_bAutoIndent_ZENSPACE;
-		bool			bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+		bool			bZenSpace = m_pCommanderView->m_pTypeData->Indentation().IncludesFullWidthSpace();
+		bool			bExtEol = m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol;
 		
 		CLogicInt		nLineLen;
 		do {
@@ -632,7 +625,7 @@ void CViewCommander::Command_GOLINETOP(
 				break;
 			}
 		}
-		while (( lparam & 8 ) && (nPosX_Logic >= nLineLen) && (GetDocument()->m_cLayoutMgr.GetLineCount() - 1 > nPosY_Layout) );
+		while (( options & 8 ) && (nPosX_Logic >= nLineLen) && (GetDocument()->m_cLayoutMgr.GetLineCount() - 1 > nPosY_Layout) );
 		
 		if( nPosX_Logic >= nLineLen ){
 			/* 折り返し単位の行頭を探して物理行末まで到達した
@@ -657,9 +650,8 @@ void CViewCommander::Command_GOLINETOP(
 /*! 行末に移動(折り返し単位)
 	@praram nOption	0x08 改行単位(合成可)
 */
-void CViewCommander::Command_GOLINEEND( bool bSelect, int bIgnoreCurrentSelection, LPARAM lParam )
+void CViewCommander::Command_GOLINEEND( bool bSelect, int bIgnoreCurrentSelection, int nOption )
 {
-	auto nOption = int(lParam);
 
 	if( nOption & 4 ){
 		bSelect = true;
@@ -689,7 +681,7 @@ void CViewCommander::Command_GOLINEEND( bool bSelect, int bIgnoreCurrentSelectio
 		while( pcLayout && pcLayoutNext && pcLayoutNext->GetLogicOffset() != 0 ){
 			pcLayout = pcLayoutNext;
 			pcLayoutNext = pcLayoutNext->GetNextLayout();
-			nPosXY.y++;
+			++nPosXY.y;
 		}
 	}
 	nPosXY.x = CLayoutInt(0);
@@ -704,14 +696,14 @@ void CViewCommander::Command_GOLINEEND( bool bSelect, int bIgnoreCurrentSelectio
 		m_pCommanderView->GetSelectionInfo().ChangeSelectAreaByCurrentCursor( nPosXY );
 	}
 	GetCaret().MoveCursor( nPosXY, true );
-	GetCaret().m_nCaretPosX_Prev = nPosXY.x;
+	GetCaret().RememberColumn(nPosXY.x);
 }
 
 /* 半ページアップ */	//Oct. 6, 2000 JEPRO added (実は従来のスクロールダウンそのもの)
 void CViewCommander::Command_HalfPageUp( bool bSelect, CLayoutYInt nScrollNum )
 {
 	if( nScrollNum <= 0 ){
-		nScrollNum = m_pCommanderView->GetTextArea().m_nViewRowNum / 2;
+		nScrollNum = m_pCommanderView->GetTextArea().VisibleRows() / 2;
 	}
 	GetCaret().Cursor_UPDOWN( - (nScrollNum), bSelect );
 	return;
@@ -721,7 +713,7 @@ void CViewCommander::Command_HalfPageUp( bool bSelect, CLayoutYInt nScrollNum )
 void CViewCommander::Command_HalfPageDown( bool bSelect, CLayoutYInt nScrollNum )
 {
 	if( nScrollNum <= 0 ){
-		nScrollNum = m_pCommanderView->GetTextArea().m_nViewRowNum / 2;
+		nScrollNum = m_pCommanderView->GetTextArea().VisibleRows() / 2;
 	}
 	GetCaret().Cursor_UPDOWN( nScrollNum, bSelect );
 	return;
@@ -736,7 +728,7 @@ void CViewCommander::Command_HalfPageDown( bool bSelect, CLayoutYInt nScrollNum 
 */	//Oct. 10, 2000 JEPRO added
 void CViewCommander::Command_1PageUp( bool bSelect, CLayoutYInt nScrollNum )
 {
-//	GetCaret().Cursor_UPDOWN( - m_pCommanderView->GetTextArea().m_nViewRowNum, bSelect );
+//	GetCaret().Cursor_UPDOWN( - m_pCommanderView->GetTextArea().VisibleRows(), bSelect );
 
 // 2001.12.03 hor
 //		メモ帳ライクに、画面に対するカーソル位置はそのままで１ページアップ
@@ -744,7 +736,7 @@ void CViewCommander::Command_1PageUp( bool bSelect, CLayoutYInt nScrollNum )
 		const bool bDrawSwitchOld = m_pCommanderView->SetDrawSwitch(false);
 		CLayoutInt nViewTopLine = m_pCommanderView->GetTextArea().GetViewTopLine();
 		if( nScrollNum <= 0 ){
-			nScrollNum = m_pCommanderView->GetTextArea().m_nViewRowNum - 1;
+			nScrollNum = m_pCommanderView->GetTextArea().VisibleRows() - 1;
 		}
 		auto& caret = GetCaret();
 		auto prevCaretPos = caret.GetCaretLayoutPos();
@@ -772,7 +764,7 @@ void CViewCommander::Command_1PageUp( bool bSelect, CLayoutYInt nScrollNum )
 */
 void CViewCommander::Command_1PageDown( bool bSelect, CLayoutYInt nScrollNum )
 {
-//	GetCaret().Cursor_UPDOWN( m_pCommanderView->GetTextArea().m_nViewRowNum, bSelect );
+//	GetCaret().Cursor_UPDOWN( m_pCommanderView->GetTextArea().VisibleRows(), bSelect );
 
 // 2001.12.03 hor
 //		メモ帳ライクに、画面に対するカーソル位置はそのままで１ページダウン
@@ -780,7 +772,7 @@ void CViewCommander::Command_1PageDown( bool bSelect, CLayoutYInt nScrollNum )
 		const bool bDrawSwitchOld = m_pCommanderView->SetDrawSwitch(false);
 		CLayoutInt nViewTopLine = m_pCommanderView->GetTextArea().GetViewTopLine();
 		if( nScrollNum <= 0 ){
-			nScrollNum = m_pCommanderView->GetTextArea().m_nViewRowNum - 1;
+			nScrollNum = m_pCommanderView->GetTextArea().VisibleRows() - 1;
 		}
 		auto& caret = GetCaret();
 		auto prevCaretPos = caret.GetCaretLayoutPos();
@@ -838,7 +830,7 @@ void CViewCommander::Command_GOFILEEND( bool bSelect )
 	}
 	GetCaret().MoveCursor( GetCaret().GetCaretLayoutPos(), true );	// 2001.12.21 hor Add
 	// 2002.02.16 hor 矩形選択中を除き直前のカーソル位置をリセット
-	if( !(m_pCommanderView->GetSelectionInfo().IsTextSelected() && m_pCommanderView->GetSelectionInfo().IsBoxSelecting()) ) GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	if( !(m_pCommanderView->GetSelectionInfo().IsTextSelected() && m_pCommanderView->GetSelectionInfo().IsBoxSelecting()) ) GetCaret().RememberCurrentColumn();
 
 	// 選択範囲情報メッセージを表示する	// 2009.05.06 ryoji 追加
 	if( bSelect ){
@@ -866,7 +858,7 @@ void CViewCommander::MoveViewTopLine(CLayoutInt nViewTopLine)
 void CViewCommander::Command_CURLINECENTER( void )
 {
 	CLayoutInt		nViewTopLine;
-	nViewTopLine = GetCaret().GetCaretLayoutPos().GetY2() - ( m_pCommanderView->GetTextArea().m_nViewRowNum / 2 );
+	nViewTopLine = GetCaret().GetCaretLayoutPos().GetY2() - ( m_pCommanderView->GetTextArea().VisibleRows() / 2 );
 
 	MoveViewTopLine(nViewTopLine);
 }
@@ -884,7 +876,7 @@ void CViewCommander::Command_CURLINETOP(void)
 void CViewCommander::Command_CURLINEBOTTOM(void)
 {
 	CLayoutInt		nViewTopLine;
-	nViewTopLine = GetCaret().GetCaretLayoutPos().GetY2() - (m_pCommanderView->GetTextArea().m_nViewRowNum);
+	nViewTopLine = GetCaret().GetCaretLayoutPos().GetY2() - (m_pCommanderView->GetTextArea().VisibleRows());
 
 	MoveViewTopLine(nViewTopLine);
 }
@@ -946,14 +938,14 @@ void CViewCommander::Command_WndScrollDown( void )
 {
 	CLayoutInt	nCaretMarginY;
 
-	nCaretMarginY = m_pCommanderView->GetTextArea().m_nViewRowNum / _CARETMARGINRATE;
+	nCaretMarginY = m_pCommanderView->GetTextArea().VisibleRows() / _CARETMARGINRATE;
 	if( nCaretMarginY < 1 )
 		nCaretMarginY = CLayoutInt(1);
 
 	nCaretMarginY += 2;
 
 	bool bCaretOff = false;
-	if( GetCaret().GetCaretLayoutPos().GetY() > m_pCommanderView->GetTextArea().m_nViewRowNum + m_pCommanderView->GetTextArea().GetViewTopLine() - (nCaretMarginY + 1) ){
+	if( GetCaret().GetCaretLayoutPos().GetY() > m_pCommanderView->GetTextArea().VisibleRows() + m_pCommanderView->GetTextArea().GetViewTopLine() - (nCaretMarginY + 1) ){
 		bCaretOff = true;
 	}
 
@@ -965,7 +957,7 @@ void CViewCommander::Command_WndScrollDown( void )
 	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() )
 	{
 		// カーソルが画面外に出た
-		if( GetCaret().GetCaretLayoutPos().GetY() > m_pCommanderView->GetTextArea().m_nViewRowNum + m_pCommanderView->GetTextArea().GetViewTopLine() - nCaretMarginY )
+		if( GetCaret().GetCaretLayoutPos().GetY() > m_pCommanderView->GetTextArea().VisibleRows() + m_pCommanderView->GetTextArea().GetViewTopLine() - nCaretMarginY )
 		{
 			if( GetCaret().GetCaretLayoutPos().GetY() > GetDocument()->m_cLayoutMgr.GetLineCount() - nCaretMarginY )
 				GetCaret().Cursor_UPDOWN( (GetDocument()->m_cLayoutMgr.GetLineCount() - nCaretMarginY) - GetCaret().GetCaretLayoutPos().GetY2(), FALSE );
@@ -974,9 +966,9 @@ void CViewCommander::Command_WndScrollDown( void )
 		}
 	}
 	if( bCaretOff ){
-		GetCaret().m_cUnderLine.CaretUnderLineOFF( true );
+		GetCaret().EraseHighlight();
 	}
-	GetCaret().m_cUnderLine.CaretUnderLineON( true, true );
+	GetCaret().DrawHighlight(true);
 }
 
 //	from CViewCommander_New.cpp
@@ -985,7 +977,7 @@ void CViewCommander::Command_WndScrollUp(void)
 {
 	CLayoutInt	nCaretMarginY;
 
-	nCaretMarginY = m_pCommanderView->GetTextArea().m_nViewRowNum / _CARETMARGINRATE;
+	nCaretMarginY = m_pCommanderView->GetTextArea().VisibleRows() / _CARETMARGINRATE;
 	if( nCaretMarginY < 1 )
 		nCaretMarginY = 1;
 
@@ -1011,9 +1003,9 @@ void CViewCommander::Command_WndScrollUp(void)
 		}
 	}
 	if( bCaretOff ){
-		GetCaret().m_cUnderLine.CaretUnderLineOFF( true );
+		GetCaret().EraseHighlight();
 	}
-	GetCaret().m_cUnderLine.CaretUnderLineON( true, true );
+	GetCaret().DrawHighlight(true);
 }
 
 // 2001/06/20 End
@@ -1057,7 +1049,7 @@ void CViewCommander::Command_GONEXTPARAGRAPH( bool bSelect )
 	}
 	else {
 		//	いま見ているところは空行の1行目
-		if ( GetDllShareData().m_Common.m_sGeneral.m_bStopsBothEndsWhenSearchParagraph ){	//	段落の両端で止まる
+		if ( m_pCommanderView->ViewSettings().m_sGeneral.m_bStopsBothEndsWhenSearchParagraph ){	//	段落の両端で止まる
 		}
 		else {
 			/* 仕上げに、空行じゃないところまで進む */
@@ -1130,7 +1122,7 @@ void CViewCommander::Command_GOPREVPARAGRAPH( bool bSelect )
 	*/
 	if ( nFirstLineIsEmptyLine == true ){
 		//	おしまい。
-		if ( GetDllShareData().m_Common.m_sGeneral.m_bStopsBothEndsWhenSearchParagraph ){	//	段落の両端で止まる
+		if ( m_pCommanderView->ViewSettings().m_sGeneral.m_bStopsBothEndsWhenSearchParagraph ){	//	段落の両端で止まる
 			nCaretPointer++;	//	空行の最上行（段落の末端の次の行）で止まる。
 		}
 		else {
@@ -1187,70 +1179,6 @@ void CViewCommander::Command_AUTOSCROLL()
 	}
 }
 
-void CViewCommander::Command_WHEELUP(LPARAM zDelta)
-{
-	int zDelta2 = (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, false, F_WHEELUP );
-}
-
-void CViewCommander::Command_WHEELDOWN(LPARAM zDelta)
-{
-	int zDelta2 = -1 * (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, false, F_WHEELDOWN );
-}
-
-void CViewCommander::Command_WHEELLEFT(LPARAM zDelta)
-{
-	int zDelta2 = -1 * (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, true, F_WHEELLEFT );
-}
-
-void CViewCommander::Command_WHEELRIGHT(LPARAM zDelta)
-{
-	int zDelta2 = (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, true, F_WHEELRIGHT );
-}
-
-void CViewCommander::Command_WHEELPAGEUP(LPARAM zDelta)
-{
-	int zDelta2 = (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, false, F_WHEELPAGEUP );
-}
-
-void CViewCommander::Command_WHEELPAGEDOWN(LPARAM zDelta)
-{
-	int zDelta2 = -1 * (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, false, F_WHEELPAGEDOWN );
-}
-
-void CViewCommander::Command_WHEELPAGELEFT(LPARAM zDelta)
-{
-	int zDelta2 = -1 * (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, true, F_WHEELPAGELEFT );
-}
-
-void CViewCommander::Command_WHEELPAGERIGHT(LPARAM zDelta)
-{
-	int zDelta2 = (zDelta == 0 ? 120 : int(zDelta));
-	WPARAM wParam = MAKELONG(0, zDelta2);
-	LPARAM lParam = 0;
-	m_pCommanderView->OnMOUSEWHEEL2( wParam, lParam, true, F_WHEELPAGERIGHT );
-}
-
 /*! 次の変更行へ
 	変更行のブロックの先頭行と、変更行のブロックの末尾(次の行頭)に移動する
 */
@@ -1259,14 +1187,14 @@ void CViewCommander::Command_MODIFYLINE_NEXT( bool bSelect )
 	CLogicInt   nYOld = GetCaret().GetCaretLogicPos().y;
 	CLogicPoint ptXY(0, nYOld);
 	const CDocLine* pcDocLine = GetDocument()->m_cDocLineMgr.GetLine(ptXY.GetY2());
-	const int nSaveSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNoModifiedSeq();
+	const int nSaveSeq = GetDocument()->m_cDocEditor.History().GetNoModifiedSeq();
 	bool bModified = false;
 	if( GetDocument()->m_cDocLineMgr.GetLineCount() == 0 ){
 		return;
 	}
 	if( pcDocLine ){
 		bModified = CModifyVisitor().IsLineModified(pcDocLine, nSaveSeq);
-		ptXY.y++;
+		++ptXY.y;
 		pcDocLine = pcDocLine->GetNextLine();
 	}
 	for(int n = 0; n < 2; n++){
@@ -1282,7 +1210,7 @@ void CViewCommander::Command_MODIFYLINE_NEXT( bool bSelect )
 				}
 				return;
 			}
-			ptXY.y++;
+			++ptXY.y;
 			pcDocLine = pcDocLine->GetNextLine();
 		}
 		if( n == 0 && bModified ){
@@ -1316,7 +1244,7 @@ void CViewCommander::Command_MODIFYLINE_NEXT( bool bSelect )
 			pcDocLine = GetDocument()->m_cDocLineMgr.GetLine(ptXY.GetY2());
 			bModified = false;
 		}
-		if( !GetDllShareData().m_Common.m_sSearch.m_bSearchAll ){
+		if( !m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll ){
 			break;
 		}
 	}
@@ -1331,11 +1259,9 @@ void CViewCommander::Command_MODIFYLINE_NEXT( bool bSelect )
 void CViewCommander::Command_MODIFYLINE_PREV( bool bSelect )
 {
 	CLogicInt   nYOld = GetCaret().GetCaretLogicPos().y;
-	CLogicInt   nYOld2 = nYOld;
 	CLogicPoint ptXY(0, nYOld);
 	const CDocLine* pcDocLine = GetDocument()->m_cDocLineMgr.GetLine(ptXY.GetY2());
-	const int nSaveSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNoModifiedSeq();
-	bool bModified = false;
+	const int nSaveSeq = GetDocument()->m_cDocEditor.History().GetNoModifiedSeq();
 	bool bLast = false;
 	if( pcDocLine == nullptr ){
 		// [EOF]
@@ -1344,8 +1270,7 @@ void CViewCommander::Command_MODIFYLINE_PREV( bool bSelect )
 			// 1行もない
 			return;
 		}
-		bModified = CModifyVisitor().IsLineModified(pcDocLineLast, nSaveSeq);
-		ptXY.y--;
+		--ptXY.y;
 		pcDocLine = pcDocLineLast;
 		bLast = true;
 	}
@@ -1362,16 +1287,16 @@ void CViewCommander::Command_MODIFYLINE_PREV( bool bSelect )
 		}
 	}
 	assert( pcDocLine );
-	bModified = CModifyVisitor().IsLineModified(pcDocLine, nSaveSeq);
-	nYOld2 = ptXY.y;
-	ptXY.y--;
-	pcDocLine = pcDocLine->GetPrevLine();
-	if( pcDocLine && !bLast ){
-		bModified = CModifyVisitor().IsLineModified(pcDocLine, nSaveSeq);
-		nYOld2 = ptXY.y;
-		ptXY.y--;
+	// Start at the line before the cursor except at EOF, which already
+	// denotes the position after the last line.
+	if (!bLast && pcDocLine->GetPrevLine()) {
 		pcDocLine = pcDocLine->GetPrevLine();
+		--ptXY.y;
 	}
+	bool bModified = CModifyVisitor().IsLineModified(pcDocLine, nSaveSeq);
+	CLogicInt nYOld2 = ptXY.y;
+	--ptXY.y;
+	pcDocLine = pcDocLine->GetPrevLine();
 	for(int n = 0; n < 2; n++){
 		while( pcDocLine ){
 			bool bModifiedTemp = CModifyVisitor().IsLineModified(pcDocLine, nSaveSeq);
@@ -1387,7 +1312,7 @@ void CViewCommander::Command_MODIFYLINE_PREV( bool bSelect )
 				return;
 			}
 			nYOld2 = ptXY.y;
-			ptXY.y--;
+			--ptXY.y;
 			pcDocLine = pcDocLine->GetPrevLine();
 		}
 		if( n == 0 ){
@@ -1408,7 +1333,7 @@ void CViewCommander::Command_MODIFYLINE_PREV( bool bSelect )
 			pcDocLine = GetDocument()->m_cDocLineMgr.GetLine(ptXY.GetY2());
 			bModified = false;
 		}
-		if( !GetDllShareData().m_Common.m_sSearch.m_bSearchAll ){
+		if( !m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll ){
 			break;
 		}
 		if( n == 0 ){
@@ -1420,7 +1345,7 @@ void CViewCommander::Command_MODIFYLINE_PREV( bool bSelect )
 				if( pcDocLineTemp->GetEol().IsValid() ){
 					pos.x = 0;
 					pos.y = GetDocument()->m_cDocLineMgr.GetLineCount();
-					pos.y++;
+					++pos.y;
 				}else{
 					pos.x = pcDocLine->GetLengthWithoutEOL();
 					pos.y = GetDocument()->m_cDocLineMgr.GetLineCount() - 1;

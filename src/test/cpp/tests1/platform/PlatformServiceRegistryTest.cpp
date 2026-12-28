@@ -7,10 +7,12 @@
 
 #include "pch.h"
 
+#include "platform/foundation/ChangeNotifications.h"
 #include "platform/foundation/PlatformLifecycleCoordinator.h"
 #include "platform/foundation/PlatformServiceRegistry.h"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,21 +21,30 @@ namespace platform::foundation {
 namespace {
 
 struct TestService {
-	int value = 0;
+	const int value;
 };
+
+class TestSubscription {
+public:
+	virtual ~TestSubscription() = default;
+	virtual void Unsubscribe() noexcept = 0;
+	[[nodiscard]] virtual bool IsSubscribed() const noexcept = 0;
+};
+
+using Notifications = ChangeNotifications<int, TestSubscription>;
 
 LifecycleParticipant Participant(std::string serviceId, std::vector<ServiceId> dependencies,
 	std::vector<std::string>& events, bool startSucceeds = true, bool shutdownSucceeds = true)
 {
 	const auto eventId = serviceId;
 	return {
-		.serviceId = std::move(serviceId),
-		.dependencies = std::move(dependencies),
-		.start = [&events, startSucceeds, id = eventId] {
+		std::move(serviceId),
+		std::move(dependencies),
+		[&events, startSucceeds, id = eventId] {
 			events.emplace_back("start:" + id);
 			return startSucceeds;
 		},
-		.shutdown = [&events, shutdownSucceeds, id = eventId] {
+		[&events, shutdownSucceeds, id = eventId] {
 			events.emplace_back("stop:" + id);
 			return shutdownSucceeds;
 		},
@@ -41,6 +52,36 @@ LifecycleParticipant Participant(std::string serviceId, std::vector<ServiceId> d
 }
 
 } // namespace
+
+TEST(ChangeNotifications, OnlyAcceptedCommitsElectADrainerAndReachListeners)
+{
+	Notifications notifications;
+	using Result = Notifications::EnqueueResult;
+	std::vector<int> delivered;
+	auto first = notifications.Observe([&](int revision) {
+		delivered.push_back(revision);
+		if (revision == 3) {
+			EXPECT_EQ(Result::Rejected, notifications.TryEnqueue(4, [] { return false; }));
+			EXPECT_EQ(Result::Queued, notifications.TryEnqueue(5, [] { return true; }));
+		}
+	});
+	ASSERT_TRUE(first);
+	EXPECT_EQ(Result::Rejected, notifications.TryEnqueue(1, [] { return false; }));
+	EXPECT_THROW((void)notifications.TryEnqueue(2, []() -> bool { throw std::runtime_error("commit"); }),
+		std::runtime_error);
+	std::unique_ptr<TestSubscription> second;
+	ASSERT_EQ(Result::Drain, notifications.TryEnqueue(3, [&] {
+		// Registration takes the notification lock, so commit itself must not hold it.
+		second = notifications.Observe([&](int revision) { delivered.push_back(-revision); });
+		return second != nullptr;
+	}));
+	EXPECT_TRUE(delivered.empty());
+	notifications.Drain();
+	EXPECT_EQ((std::vector<int>{ 3, -3, 5, -5 }), delivered);
+	ASSERT_TRUE(notifications.Enqueue(6));
+	notifications.Drain();
+	EXPECT_EQ((std::vector<int>{ 3, -3, 5, -5, 6, -6 }), delivered);
+}
 
 TEST(PlatformServiceRegistry, UnregisteredLookupHasExplicitMissingOutcome)
 {
@@ -155,13 +196,13 @@ TEST(PlatformLifecycleCoordinator, ReentrantRequestsHaveExplicitInProgressOutcom
 	LifecycleRegistrationOutcome nestedRegistration = LifecycleRegistrationOutcome::Registered;
 	LifecycleOperationOutcome nestedShutdown = LifecycleOperationOutcome::ShutdownSucceeded;
 	ASSERT_EQ(LifecycleRegistrationOutcome::Registered, coordinator.Register({
-		.serviceId = "service",
-		.start = [&] {
+		"service", {},
+		[&] {
 			nestedStart = coordinator.Start().outcome;
 			nestedRegistration = coordinator.Register(Participant("late", {}, events));
 			return true;
 		},
-		.shutdown = [&] {
+		[&] {
 			nestedShutdown = coordinator.Shutdown().outcome;
 			return true;
 		},
@@ -172,6 +213,63 @@ TEST(PlatformLifecycleCoordinator, ReentrantRequestsHaveExplicitInProgressOutcom
 	EXPECT_EQ(LifecycleRegistrationOutcome::OperationInProgress, nestedRegistration);
 	EXPECT_EQ(LifecycleOperationOutcome::ShutdownSucceeded, coordinator.Shutdown().outcome);
 	EXPECT_EQ(LifecycleOperationOutcome::OperationInProgress, nestedShutdown);
+	EXPECT_EQ(LifecycleState::Stopped, coordinator.State());
+}
+
+TEST(PlatformLifecycleCoordinator, PreparationFailureLeavesNoStartedServiceAndCanRetry)
+{
+	class StartAction final {
+	public:
+		StartAction(bool& rejectCopy, int& calls) : m_rejectCopy(rejectCopy), m_calls(calls) {}
+		StartAction(StartAction&&) noexcept = default;
+		StartAction(const StartAction& other)
+			: m_rejectCopy(other.m_rejectCopy), m_calls(other.m_calls)
+		{
+			if (m_rejectCopy) throw std::runtime_error("copy");
+		}
+		bool operator()() const { ++m_calls; return true; }
+
+	private:
+		bool& m_rejectCopy;
+		int& m_calls;
+	};
+
+	PlatformLifecycleCoordinator coordinator;
+	std::vector<std::string> events;
+	bool rejectCopy = false;
+	int calls = 0;
+	ASSERT_EQ(LifecycleRegistrationOutcome::Registered, coordinator.Register(Participant("first", {}, events)));
+	ASSERT_EQ(LifecycleRegistrationOutcome::Registered, coordinator.Register({
+		"last", { "first" }, StartAction(rejectCopy, calls), [] { return true; } }));
+	rejectCopy = true;
+	EXPECT_THROW((void)coordinator.Start(), std::runtime_error);
+	EXPECT_TRUE(events.empty());
+	EXPECT_EQ(0, calls);
+	EXPECT_EQ(LifecycleState::Stopped, coordinator.State());
+
+	rejectCopy = false;
+	EXPECT_EQ(LifecycleOperationOutcome::Started, coordinator.Start().outcome);
+	EXPECT_EQ(1, calls);
+	EXPECT_EQ(LifecycleOperationOutcome::ShutdownSucceeded, coordinator.Shutdown().outcome);
+	EXPECT_EQ((std::vector<std::string>{ "start:first", "stop:first" }), events);
+}
+
+TEST(PlatformLifecycleCoordinator, ThrowingShutdownStillAttemptsEveryEarlierService)
+{
+	PlatformLifecycleCoordinator coordinator;
+	std::vector<std::string> events;
+	ASSERT_EQ(LifecycleRegistrationOutcome::Registered, coordinator.Register(Participant("first", {}, events)));
+	ASSERT_EQ(LifecycleRegistrationOutcome::Registered, coordinator.Register({
+		"second", { "first" }, [] { return true; }, []() -> bool { throw 42; } }));
+	ASSERT_EQ(LifecycleRegistrationOutcome::Registered, coordinator.Register({
+		"last", { "second" }, []() -> bool { throw 23; }, [] { return true; } }));
+
+	const auto failed = coordinator.Start();
+	EXPECT_EQ(LifecycleOperationOutcome::StartupFailedRollbackFailed, failed.outcome);
+	EXPECT_EQ("last", failed.failedServiceId);
+	EXPECT_EQ((std::vector<ServiceId>{ "first", "second" }), failed.startedServices);
+	EXPECT_EQ((std::vector<ServiceId>{ "second", "first" }), failed.stoppedServices);
+	EXPECT_EQ((std::vector<std::string>{ "start:first", "stop:first" }), events);
 	EXPECT_EQ(LifecycleState::Stopped, coordinator.State());
 }
 

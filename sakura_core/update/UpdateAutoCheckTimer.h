@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
 	Copyright (C) 2026, Sakura Editor Organization
 
@@ -7,11 +7,8 @@
 #pragma once
 
 #include <chrono>
-#include <condition_variable>
-#include <cstdint>
 #include <functional>
-#include <mutex>
-#include <thread>
+#include <memory>
 
 #include "update/IUpdateService.h"
 
@@ -39,21 +36,15 @@ public:
 	//! Discards the pending item, if any, and joins the worker. Idempotent, and
 	//! safe to call from the destructor of an owner that is shutting a window
 	//! down — the same contract as `UpdateWorkerExecutor::Stop`.
+	//! From a running callback, Stop requests exit without waiting for itself.
+	//! A subsequent call from another thread still waits for worker exit.
 	void Stop() noexcept;
 
 private:
-	void Run();
-
-	mutable std::mutex m_mutex;
-	std::condition_variable m_wake;
-	std::function<void()> m_pending;
-	std::chrono::steady_clock::time_point m_dueTime;
-	//! Bumped by every `PostDelayed`/`Stop`, so the worker can distinguish "the
-	//! item I was waiting for is still the one that is due" from "something
-	//! replaced or cancelled it while I slept".
-	std::uint64_t m_generation = 0;
-	bool m_stopping = false;
-	std::thread m_worker;
+	// A callback can release the public owner. The worker keeps its state
+	// through callback return, including when Stop is requested from inside.
+	class State;
+	const std::shared_ptr<State> m_state;
 };
 
 } // namespace update

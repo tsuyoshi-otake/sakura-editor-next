@@ -22,7 +22,7 @@ struct Metrics {
 };
 
 struct Glyph {
-	std::wstring text;
+	std::wstring text{};
 	int font{}, x{}, baseline{};
 };
 
@@ -34,8 +34,8 @@ struct Stroke {
 //! The result is immutable during paint. Unsupported or incomplete input has
 //! no partial output. The grammar cannot execute macros or read files.
 struct Layout : Metrics {
-	std::vector<Glyph> glyphs;
-	std::vector<Stroke> strokes;
+	std::vector<Glyph> glyphs{};
+	std::vector<Stroke> strokes{};
 };
 
 using Measure = std::function<Metrics(std::wstring_view, int)>;

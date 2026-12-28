@@ -1,6 +1,8 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "cxx/FileHandle.hpp"
+#include "platform/process/ChildProcessLaunch.h"
 #include <gtest/gtest.h>
 #include "senp/SenpChildJob.h"
 #include <algorithm>
@@ -10,6 +12,8 @@
 
 namespace {
 
+using OwnedHandle = cxx::ResourceHolder<&::CloseHandle>;
+
 constexpr DWORD kAllUiRestrictions = JOB_OBJECT_UILIMIT_DESKTOP
 	| JOB_OBJECT_UILIMIT_DISPLAYSETTINGS | JOB_OBJECT_UILIMIT_EXITWINDOWS
 	| JOB_OBJECT_UILIMIT_GLOBALATOMS | JOB_OBJECT_UILIMIT_HANDLES
@@ -17,6 +21,9 @@ constexpr DWORD kAllUiRestrictions = JOB_OBJECT_UILIMIT_DESKTOP
 	| JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS;
 
 struct JobGuard final {
+	JobGuard() = default;
+	JobGuard(const JobGuard&) = delete;
+	JobGuard& operator=(const JobGuard&) = delete;
 	const HANDLE value = ::CreateJobObjectW(nullptr, nullptr);
 	~JobGuard() { if (value) ::CloseHandle(value); }
 };
@@ -146,27 +153,25 @@ TEST(SenpChildJob, RealChildProcessRunsInsideTheConfiguredJob)
 	std::wstring command = L"cmd.exe /c rem";
 	STARTUPINFOW startup{};
 	startup.cb = sizeof(startup);
-	PROCESS_INFORMATION process{};
-	ASSERT_TRUE(::CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
-		CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process));
+	platform::process::ChildProcessLaunch child;
+	ASSERT_EQ(ERROR_SUCCESS, child.Start(nullptr, command.data(), startup,
+		CREATE_SUSPENDED | CREATE_NO_WINDOW));
+	const auto& process = child.Info();
 	if (!::AssignProcessToJobObject(job.value, process.hProcess)) {
 		const DWORD error = ::GetLastError();
 		// Never leave the suspended child behind on a failed assertion.
 		(void)::TerminateProcess(process.hProcess, 1);
-		::CloseHandle(process.hThread);
-		::CloseHandle(process.hProcess);
+		(void)::WaitForSingleObject(process.hProcess, 5000);
 		FAIL() << "AssignProcessToJobObject failed: " << error;
 	}
 
 	BOOL inJob = FALSE;
-	ASSERT_TRUE(::IsProcessInJob(process.hProcess, nullptr, &inJob));
+	ASSERT_TRUE(::IsProcessInJob(process.hProcess, job.value, &inJob));
 	EXPECT_TRUE(inJob);
 	ExpectExtendedLimits(job.value, 512u * 1024u * 1024u);
 
-	::ResumeThread(process.hThread);
+	ASSERT_NE(DWORD(-1), ::ResumeThread(process.hThread));
 	EXPECT_EQ(::WaitForSingleObject(process.hProcess, 10000), WAIT_OBJECT_0);
-	::CloseHandle(process.hThread);
-	::CloseHandle(process.hProcess);
 }
 
 TEST(SenpChildJob, LaunchConfigUsesExecutableDirectoryAndAllowlistedUnicodeEnvironment)
@@ -180,14 +185,17 @@ TEST(SenpChildJob, LaunchConfigUsesExecutableDirectoryAndAllowlistedUnicodeEnvir
 	} marker{ L"B6D_MARKER" };
 	ASSERT_TRUE(::SetEnvironmentVariableW(L"B6D_MARKER", L"marker-value"));
 
-	const auto config = senp::detail::BuildSenpChildLaunchConfig(
+	auto config = senp::detail::BuildSenpChildLaunchConfig(
 		L"C:\\senp\\bin\\sakura-senp-host.exe");
 	EXPECT_EQ(config.workingDirectory, L"C:\\senp\\bin");
 	EXPECT_NE(config.environmentFlags & CREATE_UNICODE_ENVIRONMENT, 0u);
-	ASSERT_FALSE(config.environment.empty());
+	ASSERT_FALSE(config.Environment().empty());
+	const auto environment = config.TakeEnvironment();
+	ASSERT_FALSE(environment.empty());
+	EXPECT_EQ(L'\0', environment.back());
 
 	std::vector<std::wstring> entries;
-	for (const wchar_t* cursor = config.environment.data(); *cursor != L'\0';) {
+	for (const wchar_t* cursor = environment.data(); *cursor != L'\0';) {
 		entries.emplace_back(cursor);
 		cursor += entries.back().size() + 1;
 	}
@@ -229,29 +237,31 @@ TEST(SenpChildJob, ChildHandlesReportNoInheritFlagUntilEnabledForLaunch)
 	HANDLE read = nullptr;
 	HANDLE write = nullptr;
 	ASSERT_TRUE(::CreatePipe(&read, &write, &security, 0));
+	// Keep the original close order on every return, including fatal assertions.
+	OwnedHandle nul;
+	const OwnedHandle writer{ write };
+	const OwnedHandle reader{ read };
+	ASSERT_NE(reader.get(), nullptr);
 	DWORD flags = 0;
-	ASSERT_TRUE(::GetHandleInformation(write, &flags));
+	ASSERT_TRUE(::GetHandleInformation(writer.get(), &flags));
 	EXPECT_EQ(flags & HANDLE_FLAG_INHERIT, 0u);
-	HANDLE nul = ::CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	ASSERT_NE(nul, nullptr);
-	ASSERT_NE(nul, INVALID_HANDLE_VALUE);
-	ASSERT_TRUE(::GetHandleInformation(nul, &flags));
+	nul = cxx::AdoptFileHandle(::CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	ASSERT_NE(nul.get(), nullptr);
+	ASSERT_NE(nul.get(), INVALID_HANDLE_VALUE);
+	ASSERT_TRUE(::GetHandleInformation(nul.get(), &flags));
 	EXPECT_EQ(flags & HANDLE_FLAG_INHERIT, 0u);
 
-	const std::array<HANDLE, 2> childSide{ write, nul };
+	const std::array<HANDLE, 2> childSide{ writer.get(), nul.get() };
 	ASSERT_TRUE(senp::detail::SetChildHandlesInheritable(childSide));
-	ASSERT_TRUE(::GetHandleInformation(write, &flags));
+	ASSERT_TRUE(::GetHandleInformation(writer.get(), &flags));
 	EXPECT_NE(flags & HANDLE_FLAG_INHERIT, 0u);
-	ASSERT_TRUE(::GetHandleInformation(nul, &flags));
+	ASSERT_TRUE(::GetHandleInformation(nul.get(), &flags));
 	EXPECT_NE(flags & HANDLE_FLAG_INHERIT, 0u);
 
 	// The launchers close the child-side handles right after CreateProcessW;
 	// SetHandleInformation on a handle outside the list must fail closed.
 	EXPECT_FALSE(senp::detail::SetChildHandlesInheritable(std::array<HANDLE, 1>{ nullptr }));
-	::CloseHandle(read);
-	::CloseHandle(write);
-	::CloseHandle(nul);
 }
 
 TEST(SenpChildJob, LaunchedChildInheritsOnlyTheAllowlistedEnvironment)
@@ -290,28 +300,20 @@ TEST(SenpChildJob, LaunchedChildInheritsOnlyTheAllowlistedEnvironment)
 	ASSERT_LT(rootLength, root.size());
 	const std::wstring executable = std::wstring(root.data(), rootLength) + L"\\System32\\cmd.exe";
 
-	struct HandleGuard final {
-		explicit HandleGuard(HANDLE& handle) : m_ref(handle) {}
-		~HandleGuard() { if (m_ref != nullptr && m_ref != INVALID_HANDLE_VALUE) ::CloseHandle(m_ref); }
-	private:
-		HANDLE& m_ref;
-	};
 	SECURITY_ATTRIBUTES security{ sizeof(security), nullptr, FALSE };
-	HANDLE outputRead = nullptr;
-	HANDLE outputWrite = nullptr;
-	ASSERT_TRUE(::CreatePipe(&outputRead, &outputWrite, &security, 0));
-	HandleGuard outputReadGuard{ outputRead };
-	HandleGuard outputWriteGuard{ outputWrite };
-	HANDLE nullInput = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	ASSERT_NE(nullInput, nullptr);
-	ASSERT_NE(nullInput, INVALID_HANDLE_VALUE);
-	HandleGuard nullInputGuard{ nullInput };
-	HANDLE nullError = ::CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	ASSERT_NE(nullError, nullptr);
-	ASSERT_NE(nullError, INVALID_HANDLE_VALUE);
-	HandleGuard nullErrorGuard{ nullError };
+	HANDLE read = nullptr;
+	HANDLE write = nullptr;
+	ASSERT_TRUE(::CreatePipe(&read, &write, &security, 0));
+	const OwnedHandle outputRead{ read };
+	OwnedHandle outputWrite{ write };
+	const auto nullInput = cxx::AdoptFileHandle(::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	ASSERT_NE(nullInput.get(), nullptr);
+	ASSERT_NE(nullInput.get(), INVALID_HANDLE_VALUE);
+	const auto nullError = cxx::AdoptFileHandle(::CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	ASSERT_NE(nullError.get(), nullptr);
+	ASSERT_NE(nullError.get(), INVALID_HANDLE_VALUE);
 
 	JobGuard job;
 	ASSERT_NE(job.value, nullptr);
@@ -319,15 +321,16 @@ TEST(SenpChildJob, LaunchedChildInheritsOnlyTheAllowlistedEnvironment)
 
 	std::wstring command = L"\"" + executable + L"\" /d /c set";
 	const auto process = senp::detail::LaunchSenpChildProcess(executable, command,
-		{ nullInput, outputWrite, nullError }, CREATE_NO_WINDOW, job.value);
+		{ nullInput.get(), outputWrite.get(), nullError.get() }, CREATE_NO_WINDOW, job.value);
 	// The launchers close the child-side write end right after the call, so
 	// the parent read end observes EOF once the child exits.
-	::CloseHandle(outputWrite);
-	outputWrite = nullptr;
+	outputWrite.reset(nullptr);
 	ASSERT_TRUE(process.has_value());
 	::CloseHandle(process->hThread);
 	struct ProcessGuard final {
 		explicit ProcessGuard(HANDLE handle) : m_value(handle) {}
+		ProcessGuard(const ProcessGuard&) = delete;
+		ProcessGuard& operator=(const ProcessGuard&) = delete;
 		~ProcessGuard() { (void)::TerminateProcess(m_value, ERROR_TIMEOUT); ::CloseHandle(m_value); }
 	private:
 		const HANDLE m_value;
@@ -341,11 +344,11 @@ TEST(SenpChildJob, LaunchedChildInheritsOnlyTheAllowlistedEnvironment)
 	std::string output;
 	const auto drain = [&]() {
 		DWORD available = 0;
-		while (::PeekNamedPipe(outputRead, nullptr, 0, nullptr, &available, nullptr)
+		while (::PeekNamedPipe(outputRead.get(), nullptr, 0, nullptr, &available, nullptr)
 			&& available != 0) {
 			std::array<char, 4096> buffer{};
 			DWORD bytes = 0;
-			if (!::ReadFile(outputRead, buffer.data(),
+			if (!::ReadFile(outputRead.get(), buffer.data(),
 					std::min<DWORD>(available, static_cast<DWORD>(buffer.size())), &bytes, nullptr)
 				|| bytes == 0) break;
 			output.append(buffer.data(), bytes);

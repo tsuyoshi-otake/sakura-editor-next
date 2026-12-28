@@ -51,8 +51,8 @@ namespace {
 {
 	const auto leftUri = platform::uri::Uri::Parse(left);
 	const auto rightUri = platform::uri::Uri::Parse(right);
-	if (leftUri.value && rightUri.value) {
-		return platform::uri::UriIdentityService::IsEqual(*leftUri.value, *rightUri.value);
+	if (leftUri.Value() && rightUri.Value()) {
+		return platform::uri::UriIdentityService::IsEqual(*leftUri.Value(), *rightUri.Value());
 	}
 	return left == right;
 }
@@ -64,7 +64,7 @@ namespace {
 [[nodiscard]] std::wstring CanonicalResourceUri(std::wstring_view uri)
 {
 	const auto parsed = platform::uri::Uri::Parse(uri);
-	if (parsed.value) return parsed.value->ToString();
+	if (parsed.Value()) return parsed.Value()->ToString();
 	return std::wstring(uri);
 }
 
@@ -72,14 +72,14 @@ namespace {
 [[nodiscard]] int CompareMarkers(const MarkerNavigationMarker& left,
 	const MarkerNavigationMarker& right, EMarkerSortOrder order) noexcept
 {
-	int result = CompareStrings(left.resourceUri, right.resourceUri);
+	int result = CompareStrings(left.ResourceUri(), right.ResourceUri());
 	if (result == 0) {
 		if (order == EMarkerSortOrder::Position) {
-			result = CompareRangesUsingStarts(left.range, right.range);
-			if (result == 0) result = CompareSeverity(left.severity, right.severity);
+			result = CompareRangesUsingStarts(left.Range(), right.Range());
+			if (result == 0) result = CompareSeverity(left.Severity(), right.Severity());
 		} else {
-			result = CompareSeverity(left.severity, right.severity);
-			if (result == 0) result = CompareRangesUsingStarts(left.range, right.range);
+			result = CompareSeverity(left.Severity(), right.Severity());
+			if (result == 0) result = CompareRangesUsingStarts(left.Range(), right.Range());
 		}
 	}
 	return result;
@@ -91,16 +91,6 @@ void SortMarkers(std::vector<MarkerNavigationMarker>& markers, EMarkerSortOrder 
 		[order](const auto& left, const auto& right) {
 			return CompareMarkers(left, right, order) < 0;
 		});
-}
-
-//! upstream `updateMarker` の `equals` 比較項目: resource/range/severity/message。
-[[nodiscard]] bool SameNavigationMarkerContent(const MarkerNavigationMarker& left,
-	const MarkerNavigationMarker& right) noexcept
-{
-	return left.resourceUri == right.resourceUri
-		&& left.range == right.range
-		&& left.severity == right.severity
-		&& left.message == right.message;
 }
 
 [[nodiscard]] std::wstring Utf8ToWide(std::string_view value)
@@ -117,14 +107,6 @@ void SortMarkers(std::vector<MarkerNavigationMarker>& markers, EMarkerSortOrder 
 		return L"\xfffd";
 	}
 	return result;
-}
-
-//! upstream `position.isBeforeOrEqual(range.getStartPosition())`。
-[[nodiscard]] bool IsBeforeOrEqual(MarkerNavigationPosition position,
-	const MarkerRange& range) noexcept
-{
-	if (position.line != range.startLine) return position.line < range.startLine;
-	return position.column <= range.startColumn;
 }
 
 } // namespace
@@ -146,7 +128,7 @@ bool MarkerNavigationRangeContainsPosition(
 
 bool MarkerNavigationRangeIsEmpty(const MarkerRange& range) noexcept
 {
-	return range.startLine == range.endLine && range.startColumn == range.endColumn;
+	return MarkerNavigationPosition{ range.startLine, range.startColumn }.IsAt(range.endLine, range.endColumn);
 }
 
 std::vector<MarkerNavigationMarker> BuildMarkerNavigationMarkers(
@@ -155,19 +137,14 @@ std::vector<MarkerNavigationMarker> BuildMarkerNavigationMarkers(
 	EMarkerSortOrder order)
 {
 	std::vector<MarkerNavigationMarker> markers;
-	for (const auto& resource : snapshot.resources) {
-		const auto resourceUri = resource.resource.ToString();
+	for (const auto& resource : snapshot.Resources()) {
+		const auto resourceUri = resource.Resource().ToString();
 		// upstream `read({resource})` は extUri 等値で絞る。
 		if (resourceUriFilter && !IsResourceEqual(resourceUri, *resourceUriFilter)) continue;
-		for (const auto& marker : resource.markers) {
+		for (const auto& marker : resource.Markers()) {
 			// upstream の severities フィルタは Error|Warning|Info。Hint は対象外。
-			if (marker.severity == EMarkerSeverity::Hint) continue;
-			markers.push_back(MarkerNavigationMarker{
-				.resourceUri = resourceUri,
-				.range = marker.range,
-				.severity = marker.severity,
-				.message = Utf8ToWide(marker.message),
-			});
+			if (marker.Severity() == EMarkerSeverity::Hint) continue;
+			markers.emplace_back(resourceUri, marker.Range(), marker.Severity(), Utf8ToWide(marker.Message()));
 		}
 	}
 	SortMarkers(markers, order);
@@ -199,7 +176,8 @@ bool CMarkerNavigationModel::SetMarkers(std::vector<MarkerNavigationMarker> mark
 {
 	SortMarkers(markers, m_order);
 	if (markers.size() == m_markers.size()
-		&& std::equal(markers.begin(), markers.end(), m_markers.begin(), SameNavigationMarkerContent)) {
+		&& std::equal(markers.begin(), markers.end(), m_markers.begin(),
+			[](const auto& left, const auto& right) { return left.SameContent(right); })) {
 		return false;
 	}
 	m_markers = std::move(markers);
@@ -217,7 +195,7 @@ void CMarkerNavigationModel::InitIndex(std::wstring_view modelUri,
 	// upstream `findIndex(marker => isEqual(marker.resource, model.uri))`。
 	std::ptrdiff_t index = -1;
 	for (std::size_t i = 0; i < m_markers.size(); ++i) {
-		if (IsResourceEqual(m_markers[i].resourceUri, canonicalUri)) {
+		if (IsResourceEqual(m_markers[i].ResourceUri(), canonicalUri)) {
 			index = static_cast<std::ptrdiff_t>(i);
 			break;
 		}
@@ -229,7 +207,7 @@ void CMarkerNavigationModel::InitIndex(std::wstring_view modelUri,
 		std::size_t low = 0, high = m_markers.size();
 		while (low < high) {
 			const std::size_t mid = low + (high - low) / 2;
-			if (CompareStrings(m_markers[mid].resourceUri, canonicalUri) < 0) low = mid + 1;
+			if (CompareStrings(m_markers[mid].ResourceUri(), canonicalUri) < 0) low = mid + 1;
 			else high = mid;
 		}
 		index = static_cast<std::ptrdiff_t>(low);
@@ -242,7 +220,7 @@ void CMarkerNavigationModel::InitIndex(std::wstring_view modelUri,
 		bool found = false;
 		bool wentPast = false;
 		for (std::size_t i = static_cast<std::size_t>(index); i < m_markers.size(); ++i) {
-			MarkerRange range = m_markers[i].range;
+			MarkerRange range = m_markers[i].Range();
 			// upstream は空レンジを model.getWordAtPosition で単語へ拡げる。
 			if (MarkerNavigationRangeIsEmpty(range) && wordAtPosition) {
 				if (const auto word = wordAtPosition({ range.startLine, range.startColumn })) {
@@ -252,14 +230,14 @@ void CMarkerNavigationModel::InitIndex(std::wstring_view modelUri,
 				}
 			}
 			const bool contains = MarkerNavigationRangeContainsPosition(range, position);
-			if (contains || IsBeforeOrEqual(position, range)) {
+			if (contains || position.AtOrBefore(range.startLine, range.startColumn)) {
 				m_nextIndex = static_cast<std::ptrdiff_t>(i);
 				found = true;
 				wentPast = !contains;
 				break;
 			}
 			// upstream は位置判定の後で別リソースへ出た時点で走査を打ち切る。
-			if (m_markers[i].resourceUri != canonicalUri) break;
+			if (m_markers[i].ResourceUri() != canonicalUri) break;
 		}
 
 		if (!found) {
@@ -298,11 +276,7 @@ std::optional<CMarkerNavigationModel::MarkerCoordinate> CMarkerNavigationModel::
 	if (m_nextIndex < 0 || static_cast<std::size_t>(m_nextIndex) >= m_markers.size()) {
 		return std::nullopt;
 	}
-	return MarkerCoordinate{
-		.markerIndex = static_cast<std::size_t>(m_nextIndex),
-		.ordinal = static_cast<std::size_t>(m_nextIndex) + 1,
-		.total = m_markers.size(),
-	};
+	return MarkerCoordinate(static_cast<std::size_t>(m_nextIndex), m_markers.size());
 }
 
 const MarkerNavigationMarker& CMarkerNavigationModel::MarkerAt(std::size_t index) const noexcept

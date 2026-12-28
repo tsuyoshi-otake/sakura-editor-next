@@ -7,6 +7,7 @@
 
 #include "StdAfx.h"
 #include "window/CCustomFrameController.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "CSelectLang.h"
 #include "func/Funccode.h"
 #include "workbench/WorkbenchLayout.h"
@@ -259,7 +260,7 @@ bool AppendUpdateMenuGroup(HMENU menu, CustomFrameUpdateMenuEntry entry) noexcep
 //! conservative estimate is used only to make the explicit work-area clamp agree
 //! with the eventual TrackPopupMenuEx placement; the system still performs its own
 //! final menu placement using TPM_WORKAREA.
-[[nodiscard]] SIZE EstimatePopupMenuSize(HMENU menu, HWND owner, HFONT font, UINT dpi) noexcept
+[[nodiscard]] SIZE EstimatePopupMenuSize(HMENU menu, cxx::WindowMessage::Handle owner, HFONT font, UINT dpi) noexcept
 {
 	const int effectiveDpi = dpi == 0 ? 96 : static_cast<int>(dpi);
 	const int rowHeight = std::max(
@@ -275,7 +276,8 @@ bool AppendUpdateMenuGroup(HMENU menu, CustomFrameUpdateMenuEntry entry) noexcep
 	};
 	if (menu == nullptr) return size;
 
-	HDC dc = owner == nullptr ? ::GetDC(nullptr) : ::GetDC(owner);
+	// A null owner explicitly selects the screen DC. Release against the same handle.
+	HDC dc = ::GetDC(owner);
 	HGDIOBJ previous = nullptr;
 	if (dc != nullptr && font != nullptr) previous = ::SelectObject(dc, font);
 	int measuredHeight = 0;
@@ -322,12 +324,28 @@ bool AppendUpdateMenuGroup(HMENU menu, CustomFrameUpdateMenuEntry entry) noexcep
 	}
 	if (previous != nullptr) ::SelectObject(dc, previous);
 	if (dc != nullptr) {
-		if (owner == nullptr) ::ReleaseDC(nullptr, dc);
-		else ::ReleaseDC(owner, dc);
+		::ReleaseDC(owner, dc);
 	}
 	size.cx = static_cast<LONG>(std::max(static_cast<int>(size.cx), measuredWidth));
 	size.cy = static_cast<LONG>(std::max(static_cast<int>(size.cy), measuredHeight));
 	return size;
+}
+
+// LoadCursor returns a shared system cursor. Keep the resource identifier
+// inside the Win32 call and hand only the borrowed cursor to SetCursor.
+HCURSOR LoadResizeCursor(LRESULT hit) noexcept
+{
+	switch (hit) {
+	case HTTOPLEFT:
+	case HTBOTTOMRIGHT: return ::LoadCursorW(nullptr, IDC_SIZENWSE);
+	case HTTOPRIGHT:
+	case HTBOTTOMLEFT: return ::LoadCursorW(nullptr, IDC_SIZENESW);
+	case HTTOP:
+	case HTBOTTOM: return ::LoadCursorW(nullptr, IDC_SIZENS);
+	case HTLEFT:
+	case HTRIGHT: return ::LoadCursorW(nullptr, IDC_SIZEWE);
+	default: return ::LoadCursorW(nullptr, IDC_ARROW);
+	}
 }
 
 } // namespace
@@ -562,8 +580,8 @@ CustomFramePopupPlacement CalculateCustomFramePopupPlacement(
 	const int width = std::max(0, static_cast<int>(popupSize.cx));
 	const int height = std::max(0, static_cast<int>(popupSize.cy));
 
-	CustomFramePopupPlacement placement{};
-	placement.flags = commonFlags;
+	POINT point{};
+	UINT flags = commonFlags;
 	RECT popup{};
 	if (kind == CustomFramePopupPlacementKind::ActivityBar) {
 		// GlobalCompositeBar's vertical action is anchored at its right/bottom corner.
@@ -584,11 +602,11 @@ CustomFramePopupPlacement CalculateCustomFramePopupPlacement(
 				popup.right = leftCandidate + width;
 			}
 		}
-		if (alignRight) placement.flags |= TPM_RIGHTALIGN;
-		else placement.flags |= TPM_LEFTALIGN;
-		placement.flags |= TPM_BOTTOMALIGN;
+		if (alignRight) flags |= TPM_RIGHTALIGN;
+		else flags |= TPM_LEFTALIGN;
+		flags |= TPM_BOTTOMALIGN;
 		ClampPopupRectToWorkArea(popup, workArea);
-		placement.point = {
+		point = {
 			alignRight ? popup.right : popup.left,
 			popup.bottom,
 		};
@@ -600,16 +618,15 @@ CustomFramePopupPlacement CalculateCustomFramePopupPlacement(
 				anchorScreen.right - gap, anchorScreen.bottom + gap + height)
 			: MakeRect(anchorScreen.left + gap, anchorScreen.bottom + gap,
 				anchorScreen.left + gap + width, anchorScreen.bottom + gap + height);
-		placement.flags |= rightAlign ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
-		placement.flags |= TPM_TOPALIGN;
+		flags |= rightAlign ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+		flags |= TPM_TOPALIGN;
 		ClampPopupRectToWorkArea(popup, workArea);
-		placement.point = {
+		point = {
 			rightAlign ? popup.right : popup.left,
 			popup.top,
 		};
 	}
-	placement.bounds = popup;
-	return placement;
+	return { point, flags, popup };
 }
 
 std::wstring SanitizeCustomFrameAccountMenuText(std::wstring_view text)
@@ -648,59 +665,45 @@ std::wstring SanitizeCustomFrameAccountMenuText(std::wstring_view text)
 CustomFrameAccountMenuProjection ProjectCustomFrameAccountMenu(
 	const CustomFrameAccountMenuModel& model)
 {
-	CustomFrameAccountMenuProjection projection{};
-	projection.state = model.state;
-	switch (model.state) {
+	const auto fallback = [&](CustomFrameAccountMenuState state) {
+		return CustomFrameAccountMenuProjection::Fallback(
+			state, SanitizeCustomFrameAccountMenuText(model.FallbackLabel()));
+	};
+	switch (model.State()) {
 	case CustomFrameAccountMenuState::Absent:
-		projection.fallbackLabel = SanitizeCustomFrameAccountMenuText(model.absentFallback);
-		return projection;
 	case CustomFrameAccountMenuState::Loading:
-		projection.fallbackLabel = SanitizeCustomFrameAccountMenuText(model.loadingFallback);
-		return projection;
 	case CustomFrameAccountMenuState::Unavailable:
-		projection.fallbackLabel = SanitizeCustomFrameAccountMenuText(model.unavailableFallback);
-		return projection;
+		return fallback(model.State());
 	case CustomFrameAccountMenuState::Available:
 		break;
 	default:
-		// A value outside the closed enum is malformed producer data. Preserve an
-		// explicit terminal state and do not treat it as an available snapshot.
-		projection.state = CustomFrameAccountMenuState::Unavailable;
-		projection.fallbackLabel = SanitizeCustomFrameAccountMenuText(model.unavailableFallback);
-		return projection;
+		return fallback(CustomFrameAccountMenuState::Unavailable);
 	}
 
-	projection.parents.reserve(model.parents.size());
-	for (const auto& parent : model.parents) {
-		CustomFrameAccountMenuParent projectedParent;
-		projectedParent.label = SanitizeCustomFrameAccountMenuText(parent.label);
-		if (projectedParent.label.empty()) continue;
-		projectedParent.detailRows.reserve(parent.detailRows.size());
-		for (const auto& detail : parent.detailRows) {
-			const std::wstring sanitizedDetail = SanitizeCustomFrameAccountMenuText(detail);
-			if (!sanitizedDetail.empty()) projectedParent.detailRows.push_back(sanitizedDetail);
+	std::vector<CustomFrameAccountMenuParent> parents;
+	parents.reserve(model.Parents().size());
+	for (const auto& parent : model.Parents()) {
+		auto label = SanitizeCustomFrameAccountMenuText(parent.Label());
+		if (label.empty()) continue;
+		std::vector<std::wstring> details;
+		details.reserve(parent.DetailRows().size());
+		for (const auto& detail : parent.DetailRows()) {
+			auto row = SanitizeCustomFrameAccountMenuText(detail);
+			if (!row.empty()) details.push_back(std::move(row));
 		}
-		// A parent without a read-only detail row is not a useful Account menu
-		// surface. Drop it instead of manufacturing an enabled or empty action.
-		if (!projectedParent.detailRows.empty()) {
-			projection.parents.push_back(std::move(projectedParent));
-		}
+		// An enabled parent without a read-only detail row would be misleading.
+		if (!details.empty()) parents.emplace_back(std::move(label), std::move(details));
 	}
-	if (!projection.parents.empty()) return projection;
-
-	// An Available snapshot with no complete parent is not an empty success. Make
-	// the loss of provider data explicit and use the producer's unavailable copy.
-	projection.state = CustomFrameAccountMenuState::Unavailable;
-	projection.fallbackLabel = SanitizeCustomFrameAccountMenuText(model.unavailableFallback);
-	return projection;
+	if (parents.empty()) return fallback(CustomFrameAccountMenuState::Unavailable);
+	return CustomFrameAccountMenuProjection::Available(std::move(parents));
 }
 
 CustomFrameControl HitTestCustomFrameControl(const CustomFrameLayout& layout, POINT point) noexcept
 {
-	for (const CustomFrameControl control : kTitleControls) {
-		if (Contains(TitleControlRect(layout, control), point)) return control;
-	}
-	return CustomFrameControl::None;
+	const auto control = std::ranges::find_if(kTitleControls, [&](CustomFrameControl candidate) {
+		return Contains(TitleControlRect(layout, candidate), point);
+	});
+	return control == kTitleControls.end() ? CustomFrameControl::None : *control;
 }
 
 UINT CustomFrameControlCommand(CustomFrameControl control) noexcept
@@ -827,19 +830,21 @@ UINT CaptionButtonSystemCommand(LRESULT hit, bool maximized) noexcept
 
 CCustomFrameController::~CCustomFrameController()
 {
-	DestroyResizeOverlays();
 	m_accessibilityLifetime->Invalidate();
+	DestroyResizeOverlays();
 }
 
-void CCustomFrameController::Attach(HWND window, theme::ThemeMode savedMode) noexcept
+void CCustomFrameController::Attach(cxx::WindowMessage::Handle window, theme::ThemeMode savedMode) noexcept
 {
-	DestroyResizeOverlays();
-	if (!m_accessibilityLifetime->IsAlive()) m_accessibilityLifetime = std::make_shared<accessibility::CustomUiAutomationLifetime>();
-	m_window = window;
-	for (auto& slot : m_resizeOverlays) {
-		slot.owner = this;
-		slot.edge = CustomFrameResizeEdge::Top;
+	if (m_window && m_window != window) Detach();
+	else DestroyResizeOverlays();
+	if (!m_accessibilityLifetime->IsAlive() && !platform::foundation::CallbackBoundary::Try([&] {
+		m_accessibilityLifetime = std::make_shared<accessibility::CustomUiAutomationLifetime>();
+	})) {
+		::OutputDebugStringW(L"Sakura Editor NEXT: Cannot attach the frame accessibility provider.\n");
+		return;
 	}
+	m_window = window;
 	m_savedMode = savedMode;
 	m_active = window == nullptr || ::GetActiveWindow() == window;
 	RefreshMetrics();
@@ -848,8 +853,8 @@ void CCustomFrameController::Attach(HWND window, theme::ThemeMode savedMode) noe
 
 void CCustomFrameController::Detach() noexcept
 {
-	DestroyResizeOverlays();
 	m_accessibilityLifetime->Invalidate();
+	DestroyResizeOverlays();
 	m_menuBar.SetMenu(nullptr);
 	m_font.Reset();
 	m_menuFont.Reset();
@@ -889,7 +894,7 @@ void CCustomFrameController::ApplyDwmFrameAppearance() noexcept
 	// WM_NCCALCSIZE. Left alone it uses the system border, which reads brighter than
 	// the workbench chrome; the theme's own border color keeps the outline subdued and
 	// consistent with every seam the window draws for itself.
-	const COLORREF border = m_palette.border.ToColorRef();
+	const COLORREF border = m_palette.Color(theme::ColorRole::Border).ToColorRef();
 	::DwmSetWindowAttribute(m_window, kDwmBorderColor, &border, sizeof(border));
 }
 
@@ -1044,9 +1049,9 @@ void CCustomFrameController::CreateResizeOverlays() noexcept
 	const HINSTANCE instance = reinterpret_cast<HINSTANCE>(
 		::GetWindowLongPtrW(m_window, GWLP_HINSTANCE));
 	if (instance == nullptr || !EnsureResizeOverlayWindowClass(instance)) return;
-	for (auto& slot : m_resizeOverlays) {
-		if (slot.window != nullptr) continue;
-		(void)::CreateWindowExW(
+	for (auto& overlay : m_resizeOverlays) {
+		if (overlay != nullptr) continue;
+		overlay = ::CreateWindowExW(
 			WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY,
 			kResizeOverlayClass,
 			L"",
@@ -1055,7 +1060,7 @@ void CCustomFrameController::CreateResizeOverlays() noexcept
 			m_window,
 			nullptr,
 			instance,
-			&slot);
+			this);
 	}
 }
 
@@ -1071,7 +1076,7 @@ void CCustomFrameController::LayoutResizeOverlays() noexcept
 		ResizeBorder(),
 		::IsZoomed(m_window) != FALSE);
 	for (size_t i = 0; i < m_resizeOverlays.size(); ++i) {
-		const HWND overlay = m_resizeOverlays[i].window;
+		const auto overlay = m_resizeOverlays[i];
 		if (overlay == nullptr) continue;
 		const RECT& rect = bounds[i];
 		if (rect.right <= rect.left || rect.bottom <= rect.top) {
@@ -1086,12 +1091,15 @@ void CCustomFrameController::LayoutResizeOverlays() noexcept
 
 void CCustomFrameController::DestroyResizeOverlays() noexcept
 {
-	for (auto& slot : m_resizeOverlays) {
-		if (slot.window != nullptr) {
-			::DestroyWindow(slot.window);
-			slot.window = nullptr;
+	for (auto& overlay : m_resizeOverlays) {
+		const auto window = std::exchange(overlay, nullptr);
+		if (!window) continue;
+		// Sever the callback before synchronous destruction can send messages.
+		// The native parent still owns the child if immediate teardown fails.
+		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		if (!::DestroyWindow(window)) {
+			::OutputDebugStringW(L"Sakura Editor NEXT: Resize overlay deferred to parent destruction.\n");
 		}
-		slot.owner = nullptr;
 	}
 }
 
@@ -1114,39 +1122,26 @@ int CCustomFrameController::ResizeBorderHeight() const noexcept
 }
 
 LRESULT CALLBACK CCustomFrameController::ResizeOverlayWindowProc(
-	HWND window,
+	cxx::WindowMessage::Handle window,
 	UINT message,
-	WPARAM wParam,
-	LPARAM lParam)
+	cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* slot = static_cast<ResizeOverlaySlot*>(create->lpCreateParams);
-		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(slot));
-		if (slot != nullptr) slot->window = window;
+		if (!create || !create->lpCreateParams) return FALSE;
+		::SetLastError(ERROR_SUCCESS);
+		if (!::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams))
+			&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
 	}
-	auto* slot = reinterpret_cast<ResizeOverlaySlot*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (slot == nullptr || slot->owner == nullptr) {
-		return ::DefWindowProcW(window, message, wParam, lParam);
-	}
+	auto* owner = reinterpret_cast<CCustomFrameController*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (!owner) return ::DefWindowProcW(window, message, wParam, lParam);
 	if (message == WM_NCDESTROY) {
-		slot->window = nullptr;
+		// A child can also be destroyed externally while its frame stays attached.
 		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		std::ranges::replace(owner->m_resizeOverlays, window, cxx::WindowMessage::Handle{});
 		return ::DefWindowProcW(window, message, wParam, lParam);
 	}
-	const auto resizeCursor = [](LRESULT hit) noexcept -> LPCWSTR {
-		switch (hit) {
-		case HTTOPLEFT:
-		case HTBOTTOMRIGHT: return IDC_SIZENWSE;
-		case HTTOPRIGHT:
-		case HTBOTTOMLEFT: return IDC_SIZENESW;
-		case HTTOP:
-		case HTBOTTOM: return IDC_SIZENS;
-		case HTLEFT:
-		case HTRIGHT: return IDC_SIZEWE;
-		default: return IDC_ARROW;
-		}
-	};
 	switch (message) {
 	case WM_ERASEBKGND:
 		return 1;
@@ -1159,17 +1154,17 @@ LRESULT CALLBACK CCustomFrameController::ResizeOverlayWindowProc(
 	case WM_SETCURSOR: {
 		POINT screen{};
 		const LRESULT hit = ::GetCursorPos(&screen)
-			? slot->owner->HitTestScreenPoint(screen)
+			? owner->HitTestScreenPoint(screen)
 			: HTNOWHERE;
-		::SetCursor(::LoadCursorW(nullptr, resizeCursor(hit)));
+		::SetCursor(LoadResizeCursor(hit));
 		return TRUE;
 	}
 	case WM_LBUTTONDOWN: {
 		POINT screen{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		(void)::ClientToScreen(window, &screen);
-		const LRESULT hit = slot->owner->HitTestScreenPoint(screen);
+		const LRESULT hit = owner->HitTestScreenPoint(screen);
 		if (hit >= HTLEFT && hit <= HTBOTTOMRIGHT) {
-			return ::SendMessageW(slot->owner->m_window, WM_NCLBUTTONDOWN, hit,
+			return ::SendMessageW(owner->m_window, WM_NCLBUTTONDOWN, hit,
 				MAKELPARAM(screen.x, screen.y));
 		}
 		return 0;
@@ -1238,14 +1233,13 @@ void CCustomFrameController::SetPressedControl(CustomFrameControl control) noexc
 
 bool CCustomFrameController::HandleTitleControlMouseMessage(
 	UINT message,
-	[[maybe_unused]] WPARAM wParam,
-	LPARAM lParam,
+	POINT clientPoint,
 	LRESULT& result
 ) noexcept
 {
 	if (m_window == nullptr) return false;
 	const auto controlAtCursor = [&]() noexcept {
-		return HitTestCustomFrameControl(m_layout, { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+		return HitTestCustomFrameControl(m_layout, clientPoint);
 	};
 	switch (message) {
 	case WM_MOUSEMOVE: {
@@ -1302,9 +1296,11 @@ void CCustomFrameController::InvokeTitleControl(CustomFrameControl control) noex
 		// A press while the indicator has no rectangle is not reachable through the
 		// mouse path, but the accessibility Invoke path can still arrive here.
 		if (!m_updateIndicatorVisible || !m_updateIndicatorCallback) return;
-		try {
-			m_updateIndicatorCallback();
-		} catch (...) {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			// A command can replace its own binding during synchronous dispatch.
+			const auto callback = m_updateIndicatorCallback;
+			callback();
+		})) {
 			::OutputDebugStringW(L"Sakura Editor NEXT: Update indicator callback threw.\n");
 		}
 		return;
@@ -1357,39 +1353,31 @@ void CCustomFrameController::ShowAccountMenuAt(POINT screenPoint) noexcept
 void CCustomFrameController::ShowAccountMenuAt(POINT screenPoint, bool titleBar) noexcept
 {
 	if (m_window == nullptr) return;
-	CustomFrameAccountMenuModel model;
-	try {
-		if (m_accountMenuModelCallback) {
-			model = m_accountMenuModelCallback();
-		} else {
-			model = m_accountMenuModel;
-		}
-	}
-	catch (...) {
-		// A provider callback is an optional presentation source. Its failure must
-		// not escape this noexcept UI path or turn into an implied sign-in action.
+	const auto lifetime = m_accessibilityLifetime;
+	const auto model = platform::foundation::CallbackBoundary::Invoke([&] {
+		if (!m_accountMenuModelCallback) return m_accountMenuModel;
+		const auto callback = m_accountMenuModelCallback;
+		return callback();
+	}, []() noexcept {
 		::OutputDebugStringW(L"Sakura Editor NEXT: Account menu callback threw.\n");
-		model = {};
-	}
-
-	CustomFrameAccountMenuProjection projection;
-	try {
-		projection = ProjectCustomFrameAccountMenu(model);
-	}
-	catch (...) {
-		// Allocation failure while copying provider presentation data fails closed
-		// to the explicit no-provider row below.
+		return CustomFrameAccountMenuModel{};
+	});
+	// Provider callbacks may close or replace the originating frame.
+	if (!lifetime->IsAlive()) return;
+	const auto projection = platform::foundation::CallbackBoundary::Invoke([&] {
+		return ProjectCustomFrameAccountMenu(model);
+	}, []() noexcept {
 		::OutputDebugStringW(L"Sakura Editor NEXT: Account menu projection failed.\n");
-		projection = {};
-	}
+		return CustomFrameAccountMenuProjection{};
+	});
 
 	ScopedPopupMenu menu(::CreatePopupMenu());
 	if (menu.get() == nullptr) return;
 	bool menuBuilt = true;
-	if (projection.parents.empty()) {
-		const wchar_t* fallback = projection.fallbackLabel.empty()
+	if (projection.Parents().empty()) {
+		const wchar_t* fallback = projection.FallbackLabel().empty()
 			? LS(STR_WORKBENCH_ACCOUNT_NO_PROVIDER)
-			: projection.fallbackLabel.c_str();
+			: projection.FallbackLabel().c_str();
 		if (fallback == nullptr) {
 			// The legacy no-provider resource remains the final localized fallback
 			// for an absent or malformed snapshot. Loading/unavailable producers pass
@@ -1398,13 +1386,13 @@ void CCustomFrameController::ShowAccountMenuAt(POINT screenPoint, bool titleBar)
 		}
 		menuBuilt = ::AppendMenuW(menu.get(), MF_STRING | MF_GRAYED, 0, fallback) != FALSE;
 	} else {
-		for (const auto& parent : projection.parents) {
+		for (const auto& parent : projection.Parents()) {
 			ScopedPopupMenu submenu(::CreatePopupMenu());
 			if (submenu.get() == nullptr) {
 				menuBuilt = false;
 				break;
 			}
-			for (const auto& detail : parent.detailRows) {
+			for (const auto& detail : parent.DetailRows()) {
 				// Account rows are descriptive only. They intentionally have no
 				// command id and cannot initiate sign-in/sign-out or other actions.
 				if (::AppendMenuW(submenu.get(), MF_STRING | MF_GRAYED, 0,
@@ -1415,7 +1403,7 @@ void CCustomFrameController::ShowAccountMenuAt(POINT screenPoint, bool titleBar)
 			}
 			if (!menuBuilt) break;
 			if (::AppendMenuW(menu.get(), MF_POPUP,
-				reinterpret_cast<UINT_PTR>(submenu.get()), parent.label.c_str()) == FALSE) {
+				reinterpret_cast<UINT_PTR>(submenu.get()), parent.Label().c_str()) == FALSE) {
 				menuBuilt = false;
 				break;
 			}
@@ -1481,15 +1469,17 @@ void CCustomFrameController::ShowManageMenuAt(POINT screenPoint, bool rightAlign
 		anchor, popupSize, PopupWorkAreaForPoint(screenPoint), m_dpi,
 		rightAlign ? CustomFramePopupPlacementKind::TitleBar : CustomFramePopupPlacementKind::ActivityBar,
 		rightAlign);
+	const auto lifetime = m_accessibilityLifetime;
 	const UINT command = ::TrackPopupMenuEx(
 		menu, placement.flags, placement.point.x, placement.point.y, m_window, nullptr);
 	::DestroyMenu(menu);
+	if (!lifetime->IsAlive()) return;
 	const auto action = ManageActionFromMenuCommand(command);
 	if (action == CustomFrameManageAction::None || !m_manageMenuActionCallback) return;
-	try {
-		m_manageMenuActionCallback(action);
-	}
-	catch (...) {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		const auto callback = m_manageMenuActionCallback;
+		callback(action);
+	})) {
 		::OutputDebugStringW(L"Sakura Editor NEXT: Manage menu action callback threw.\n");
 	}
 }
@@ -1506,8 +1496,8 @@ void CCustomFrameController::ClearAccessibilityFocus() noexcept
 
 bool CCustomFrameController::HandleWindowMessage(
 	UINT message,
-	WPARAM wParam,
-	LPARAM lParam,
+	cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam,
 	LRESULT& result
 ) noexcept
 {
@@ -1517,12 +1507,18 @@ bool CCustomFrameController::HandleWindowMessage(
 	LRESULT dwmResult = 0;
 	const BOOL dwmHandled = ::DwmDefWindowProc(m_window, message, wParam, lParam, &dwmResult);
 	switch (message) {
-	case WM_GETOBJECT:
-		if (lParam == static_cast<LPARAM>(UiaRootObjectId) || lParam == static_cast<LPARAM>(OBJID_CLIENT)) {
-			result = accessibility::HandleGetObject(*this, wParam, lParam);
-			return true;
-		}
-		return false;
+	case WM_GETOBJECT: {
+		// The object id occupies the low 32 bits even for a 64-bit message.
+		// Pass the SDK representation expected by the provider for each id.
+		const auto id = static_cast<DWORD>(lParam);
+		constexpr auto clientId = static_cast<DWORD>(OBJID_CLIENT);
+		if (id != static_cast<DWORD>(UiaRootObjectId) && id != clientId) return false;
+		const auto request = id == clientId
+			? cxx::WindowMessage::ToLong(OBJID_CLIENT)
+			: cxx::WindowMessage::ToLong(UiaRootObjectId);
+		result = accessibility::HandleGetObject(*this, wParam, request);
+		return true;
+	}
 	case WM_NCCALCSIZE: {
 		// The client is extended over the caption only. Everything else stays with the
 		// system frame, because DWM paints the window border and rounds the corners
@@ -1629,9 +1625,11 @@ bool CCustomFrameController::HandleWindowMessage(
 	case WM_MOUSELEAVE:
 	case WM_LBUTTONDOWN:
 	case WM_LBUTTONUP:
-	case WM_CAPTURECHANGED:
-		if (HandleTitleControlMouseMessage(message, wParam, lParam, result)) return true;
-		return m_menuBar.HandleMouseMessage(m_window, message, wParam, lParam, result);
+	case WM_CAPTURECHANGED: {
+		const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+		if (HandleTitleControlMouseMessage(message, point, result)) return true;
+		return m_menuBar.HandleMouseMessage(m_window, message, point, result);
+	}
 	case WM_DPICHANGED:
 		m_physicalDpi = HIWORD(wParam) == 0 ? 96 : HIWORD(wParam);
 		m_dpi = workbench::ScaleDpi(m_physicalDpi, m_uiScalePercent);

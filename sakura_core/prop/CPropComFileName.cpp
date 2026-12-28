@@ -42,9 +42,6 @@ static const DWORD p_helpids[] = {	//13400
 	0, 0 // 
 };
 
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
-
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
 {
@@ -56,40 +53,16 @@ static bool isImeUndesirable(int id)
 	}
 }
 
-INT_PTR CALLBACK CPropFileName::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+
+INT_PTR CPropFileName::DispatchEvent(const Event& event)
 {
-	WORD		wNotifyCode;
-	WORD		wID;
-	HWND		hwndCtl;
-	switch (uMsg) {
-	case WM_COMMAND:
-		wNotifyCode	= HIWORD(wParam);	/* 通知コード */
-		wID			= LOWORD(wParam);	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
-		switch( wNotifyCode ){
-		case EN_SETFOCUS:
-			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
-			break;
-		case EN_KILLFOCUS:
-			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
-			break;
-		default:
-			break;
-		}
-		break;
-	default:
-		break;
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
+	if (uMsg == WM_COMMAND && isImeUndesirable(LOWORD(wParam))) {
+		const auto control = cxx::WindowMessage::Sender(lParam);
+		if (HIWORD(wParam) == EN_SETFOCUS) ImeSetOpen(control, FALSE, &m_wasImeOpen);
+		if (HIWORD(wParam) == EN_KILLFOCUS) ImeSetOpen(control, m_wasImeOpen, nullptr);
 	}
-
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropFileName::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-
-INT_PTR CPropFileName::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	HWND	hListView;
+	cxx::WindowMessage::Handle	hListView;
 	int		nIndex;
 	WCHAR	szFrom[_MAX_PATH];
 	WCHAR	szTo[_MAX_PATH];
@@ -102,8 +75,6 @@ INT_PTR CPropFileName::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LP
 			LV_COLUMN	col;
 			hListView = GetDlgItem( hwndDlg, IDC_LIST_FNAME );
 
-			// Modified by KEITA for WIN64 2003.9.6
-			::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 			::GetWindowRect( hListView, &rc );
 			col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
 			col.fmt      = LVCFMT_LEFT;
@@ -134,7 +105,7 @@ INT_PTR CPropFileName::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LP
 
 	case WM_NOTIFY:
 		{
-			NMHDR*		pNMHDR = (NMHDR*)lParam;
+			const auto* pNMHDR = event.Notification();
 			int			idCtrl = (int)wParam;
 
 			switch( idCtrl ){
@@ -174,7 +145,7 @@ INT_PTR CPropFileName::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LP
 					return TRUE;
 	//@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 				case PSN_SETACTIVE:
-					m_nPageNum = ID_PROPCOM_PAGENUM_FILENAME;
+					ActivatePage(ID_PROPCOM_PAGENUM_FILENAME);
 					return TRUE;
 				default:
 					break;
@@ -277,18 +248,8 @@ INT_PTR CPropFileName::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LP
 		break;	/* WM_COMMAND */
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -301,7 +262,7 @@ INT_PTR CPropFileName::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LP
 
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
-void CPropFileName::SetData( HWND hwndDlg )
+void CPropFileName::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	int nIndex;
 	int i;
@@ -311,7 +272,7 @@ void CPropFileName::SetData( HWND hwndDlg )
 	::SetDlgItemInt( hwndDlg, IDC_EDIT_SHORTMAXWIDTH, m_Common.m_sFileName.m_nTransformShortMaxWidth, FALSE );
 
 	// ファイル名置換リスト
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_LIST_FNAME );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_LIST_FNAME );
 	ListView_DeleteAllItems( hListView ); // リストを空にする
 
 	// リストにデータをセット
@@ -354,7 +315,7 @@ void CPropFileName::SetData( HWND hwndDlg )
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
 
-int CPropFileName::GetData( HWND hwndDlg )
+void CPropFileName::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	int nIndex;
 	int nCount;
@@ -363,7 +324,7 @@ int CPropFileName::GetData( HWND hwndDlg )
 	m_Common.m_sFileName.m_nTransformShortMaxWidth = ::GetDlgItemInt( hwndDlg, IDC_EDIT_SHORTMAXWIDTH, nullptr, FALSE );
 
 	// ファイル名置換リスト
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_LIST_FNAME );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_LIST_FNAME );
 	m_Common.m_sFileName.m_nTransformFileNameArrNum = ListView_GetItemCount( hListView );
 
 	for( nIndex = 0, nCount = 0; nIndex < MAX_TRANSFORM_FILENAME ; ++nIndex ){
@@ -382,11 +343,9 @@ int CPropFileName::GetData( HWND hwndDlg )
 			m_Common.m_sFileName.m_szTransformFileNameTo[nIndex][0] = L'\0';
 		}
 	}
-
-	return TRUE;
 }
 
-int CPropFileName::SetListViewItem_FILENAME( HWND hListView, int nIndex, LPWSTR szFrom, LPWSTR szTo, bool bInsMode )
+int CPropFileName::SetListViewItem_FILENAME( cxx::WindowMessage::Handle hListView, int nIndex, LPWSTR szFrom, LPWSTR szTo, bool bInsMode )
 {
 	LV_ITEM	Item;
 	int nCount;
@@ -423,13 +382,13 @@ int CPropFileName::SetListViewItem_FILENAME( HWND hListView, int nIndex, LPWSTR 
 	return nIndex;
 }
 
-void CPropFileName::GetListViewItem_FILENAME( HWND hListView, int nIndex, LPWSTR szFrom, LPWSTR szTo )
+void CPropFileName::GetListViewItem_FILENAME( cxx::WindowMessage::Handle hListView, int nIndex, LPWSTR szFrom, LPWSTR szTo )
 {
 	ListView_GetItemText( hListView, nIndex, 0, szFrom, _MAX_PATH );
 	ListView_GetItemText( hListView, nIndex, 1, szTo, _MAX_PATH );
 }
 
-int CPropFileName::MoveListViewItem_FILENAME( HWND hListView, int nIndex, int nIndex2 )
+int CPropFileName::MoveListViewItem_FILENAME( cxx::WindowMessage::Handle hListView, int nIndex, int nIndex2 )
 {
 	WCHAR szFrom[_MAX_PATH];
 	WCHAR szTo[_MAX_PATH];

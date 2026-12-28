@@ -38,43 +38,67 @@ enum class EFileResultStatus : std::uint8_t {
 
 //! 値を返すファイル操作の型付き結果。
 template <class TValue>
-struct FileResult {
-	EFileResultStatus status = EFileResultStatus::Failed;
-	std::optional<TValue> value;
-	std::wstring diagnostic;
-
-	[[nodiscard]] bool Succeeded() const noexcept { return status == EFileResultStatus::Succeeded; }
+class FileResult final {
+public:
+	FileResult() = default;
+	[[nodiscard]] EFileResultStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == EFileResultStatus::Succeeded; }
 	explicit operator bool() const noexcept { return Succeeded(); }
+	[[nodiscard]] const std::optional<TValue>& Value() const & noexcept { return m_value; }
+	//! Transfer a successful result, e.g. the exclusive watch cancellation right.
+	[[nodiscard]] TValue TakeValue() &&
+	{
+		TValue result = std::move(m_value).value();
+		m_value.reset();
+		m_status = EFileResultStatus::Failed;
+		return result;
+	}
+	[[nodiscard]] const std::wstring& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
 
 	[[nodiscard]] static FileResult Success(TValue result)
 	{
-		return { .status = EFileResultStatus::Succeeded, .value = std::move(result) };
+		return FileResult(std::move(result));
 	}
-
 	[[nodiscard]] static FileResult Failure(EFileResultStatus failureStatus, std::wstring message = {})
 	{
-		return { .status = failureStatus, .diagnostic = std::move(message) };
+		return FileResult(failureStatus, std::move(message));
 	}
+
+private:
+	explicit FileResult(TValue&& result)
+		: m_status(EFileResultStatus::Succeeded), m_value(std::move(result)) {}
+	FileResult(EFileResultStatus failure, std::wstring message)
+		: m_status(failure), m_diagnostic(std::move(message)) {}
+
+	EFileResultStatus m_status = EFileResultStatus::Failed;
+	std::optional<TValue> m_value;
+	std::wstring m_diagnostic;
 };
 
 //! 値を持たないファイル操作の型付き結果。
 template <>
-struct FileResult<void> {
-	EFileResultStatus status = EFileResultStatus::Failed;
-	std::wstring diagnostic;
-
-	[[nodiscard]] bool Succeeded() const noexcept { return status == EFileResultStatus::Succeeded; }
+class FileResult<void> final {
+public:
+	FileResult() = default;
+	[[nodiscard]] EFileResultStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == EFileResultStatus::Succeeded; }
 	explicit operator bool() const noexcept { return Succeeded(); }
+	[[nodiscard]] const std::wstring& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
 
-	[[nodiscard]] static FileResult Success()
-	{
-		return { .status = EFileResultStatus::Succeeded };
-	}
-
+	[[nodiscard]] static FileResult Success() { return { EFileResultStatus::Succeeded, {} }; }
 	[[nodiscard]] static FileResult Failure(EFileResultStatus failureStatus, std::wstring message = {})
 	{
-		return { .status = failureStatus, .diagnostic = std::move(message) };
+		return { failureStatus, std::move(message) };
 	}
+
+private:
+	FileResult(EFileResultStatus status, std::wstring message)
+		: m_status(status), m_diagnostic(std::move(message)) {}
+
+	EFileResultStatus m_status = EFileResultStatus::Failed;
+	std::wstring m_diagnostic;
 };
 
 //! プロバイダーが公開する操作。未実装の操作も capability として明示する。
@@ -116,22 +140,38 @@ enum class EFileEntryType : std::uint8_t {
 };
 
 //! stat のスナップショット。uri は常に問い合わせたリソースの正規 URI。
-struct FileStat {
-	platform::uri::Uri uri;
-	EFileEntryType type = EFileEntryType::Other;
-	std::uint64_t size = 0;
+class FileStat final {
+public:
+	FileStat(platform::uri::Uri uri, EFileEntryType type, std::uint64_t size)
+		: m_uri(std::move(uri)), m_type(type), m_size(size) {}
+
+	[[nodiscard]] const platform::uri::Uri& Resource() const noexcept { return m_uri; }
+	[[nodiscard]] EFileEntryType Type() const noexcept { return m_type; }
+	[[nodiscard]] std::uint64_t Size() const noexcept { return m_size; }
+
+private:
+	platform::uri::Uri m_uri;
+	EFileEntryType m_type;
+	std::uint64_t m_size;
 };
 
-//! ディレクトリ列挙結果。uri が子リソースの identity、name は表示用の名前。
-struct DirectoryEntry {
-	platform::uri::Uri uri;
-	std::wstring name;
-	FileStat stat;
+//! 子リソースの URI は stat と共有し、列挙結果と別々に設定できないようにする。
+class DirectoryEntry final {
+public:
+	DirectoryEntry(std::wstring name, FileStat stat) : m_name(std::move(name)), m_stat(std::move(stat)) {}
+
+	[[nodiscard]] const platform::uri::Uri& Resource() const noexcept { return m_stat.Resource(); }
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_name; }
+	[[nodiscard]] const FileStat& Stat() const noexcept { return m_stat; }
+
+private:
+	std::wstring m_name;
+	FileStat m_stat;
 };
 
 //! ファイル全体読み込みの明示的な上限。0 は無効で、呼び出し側は必ず上限を選ぶ。
 struct FileReadOptions {
-	std::size_t maximumBytes = 0;
+	const std::size_t maximumBytes = 0;
 };
 
 //! バイナリのファイル内容。Succeeded 以外では結果値を参照しない。
@@ -175,9 +215,17 @@ private:
 };
 
 //! 同一 native handle から得た内容と版の不可分な読み取り結果。
-struct FileContentSnapshot {
-	FileBytes bytes;
-	FileVersionToken version;
+class FileContentSnapshot final {
+public:
+	FileContentSnapshot(FileBytes bytes, FileVersionToken version)
+		: m_bytes(std::move(bytes)), m_version(std::move(version)) {}
+
+	[[nodiscard]] const FileBytes& Bytes() const noexcept { return m_bytes; }
+	[[nodiscard]] const FileVersionToken& Version() const noexcept { return m_version; }
+
+private:
+	FileBytes m_bytes;
+	FileVersionToken m_version;
 };
 
 enum class EFileConditionalReplaceExpectation : std::uint8_t {
@@ -187,20 +235,28 @@ enum class EFileConditionalReplaceExpectation : std::uint8_t {
 	Missing,
 };
 
-struct FileConditionalReplaceOptions {
-	EFileConditionalReplaceExpectation expectation = EFileConditionalReplaceExpectation::Current;
-	//! expectation == Current の場合は空でない token が必須。Missing では参照しない。
-	FileVersionToken expectedVersion;
+class FileConditionalReplaceOptions final {
+public:
+	//! An unconfigured current-version request is rejected before dispatch.
+	FileConditionalReplaceOptions() = default;
+	[[nodiscard]] EFileConditionalReplaceExpectation Expectation() const noexcept { return m_expectation; }
+	[[nodiscard]] const FileVersionToken& ExpectedVersion() const noexcept { return m_expectedVersion; }
 
 	[[nodiscard]] static FileConditionalReplaceOptions ForCurrent(FileVersionToken version) noexcept
 	{
-		return { .expectation = EFileConditionalReplaceExpectation::Current, .expectedVersion = std::move(version) };
+		return { EFileConditionalReplaceExpectation::Current, std::move(version) };
 	}
-
 	[[nodiscard]] static FileConditionalReplaceOptions ForMissing() noexcept
 	{
-		return { .expectation = EFileConditionalReplaceExpectation::Missing };
+		return { EFileConditionalReplaceExpectation::Missing, {} };
 	}
+
+private:
+	FileConditionalReplaceOptions(EFileConditionalReplaceExpectation expectation, FileVersionToken version) noexcept
+		: m_expectation(expectation), m_expectedVersion(std::move(version)) {}
+
+	EFileConditionalReplaceExpectation m_expectation = EFileConditionalReplaceExpectation::Current;
+	FileVersionToken m_expectedVersion;
 };
 
 //! conditional atomic replace 専用の終端状態。
@@ -211,48 +267,46 @@ enum class EFileConditionalReplaceStatus : std::uint8_t {
 	Failed,
 };
 
-struct FileConditionalReplaceResult {
-	EFileConditionalReplaceStatus status = EFileConditionalReplaceStatus::Failed;
-	//! Succeeded の場合に、実際に publish したファイルの provider 版を持つ。
-	std::optional<FileVersionToken> committedVersion;
-	std::wstring diagnostic;
-
-	[[nodiscard]] bool Succeeded() const noexcept
-	{
-		return status == EFileConditionalReplaceStatus::Succeeded;
-	}
+class FileConditionalReplaceResult final {
+public:
+	FileConditionalReplaceResult() = default;
+	[[nodiscard]] EFileConditionalReplaceStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == EFileConditionalReplaceStatus::Succeeded; }
 	explicit operator bool() const noexcept { return Succeeded(); }
+	//! Succeeded の場合に、実際に publish したファイルの provider 版を持つ。
+	[[nodiscard]] const std::optional<FileVersionToken>& CommittedVersion() const noexcept { return m_committedVersion; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
 
-	[[nodiscard]] static FileConditionalReplaceResult Success(
-		FileVersionToken version,
-		std::wstring message = {})
+	[[nodiscard]] static FileConditionalReplaceResult Success(FileVersionToken version, std::wstring message = {})
 	{
-		return {
-			.status = EFileConditionalReplaceStatus::Succeeded,
-			.committedVersion = std::move(version),
-			.diagnostic = std::move(message),
-		};
+		return { EFileConditionalReplaceStatus::Succeeded, std::move(version), std::move(message) };
 	}
-
 	[[nodiscard]] static FileConditionalReplaceResult Conflict(std::wstring message = {})
 	{
-		return { .status = EFileConditionalReplaceStatus::Conflict, .diagnostic = std::move(message) };
+		return { EFileConditionalReplaceStatus::Conflict, std::nullopt, std::move(message) };
 	}
-
 	[[nodiscard]] static FileConditionalReplaceResult Unsupported(std::wstring message = {})
 	{
-		return { .status = EFileConditionalReplaceStatus::Unsupported, .diagnostic = std::move(message) };
+		return { EFileConditionalReplaceStatus::Unsupported, std::nullopt, std::move(message) };
 	}
-
 	[[nodiscard]] static FileConditionalReplaceResult Failure(std::wstring message = {})
 	{
-		return { .status = EFileConditionalReplaceStatus::Failed, .diagnostic = std::move(message) };
+		return { EFileConditionalReplaceStatus::Failed, std::nullopt, std::move(message) };
 	}
+
+private:
+	FileConditionalReplaceResult(EFileConditionalReplaceStatus status,
+		std::optional<FileVersionToken> committedVersion, std::wstring message)
+		: m_status(status), m_committedVersion(std::move(committedVersion)), m_diagnostic(std::move(message)) {}
+
+	EFileConditionalReplaceStatus m_status = EFileConditionalReplaceStatus::Failed;
+	std::optional<FileVersionToken> m_committedVersion;
+	std::wstring m_diagnostic;
 };
 
 //! rename の明示的なオプション。overwrite=false は既存 target を AlreadyExists で拒否する。
 struct FileRenameOptions {
-	bool overwrite = false;
+	const bool overwrite = false;
 };
 
 //! delete の明示的なオプション。
@@ -260,12 +314,12 @@ struct FileRenameOptions {
 //! useTrash の既定 true は VS Code の files.enableTrash 既定と一致させる。
 //! recursive=false は空でないディレクトリを削除しない。
 struct FileDeleteOptions {
-	bool recursive = false;
-	bool useTrash = true;
+	const bool recursive = false;
+	const bool useTrash = true;
 };
 
 struct FileWatchOptions {
-	bool recursive = false;
+	const bool recursive = false;
 };
 
 //! Watch は advisory。Overflow / RescanRequired 後の完全な再走査は呼び出し側が所有する。
@@ -279,12 +333,21 @@ enum class EFileWatchEventType : std::uint8_t {
 	Disposed,
 };
 
-struct FileWatchEvent {
-	EFileWatchEventType type = EFileWatchEventType::Changed;
+class FileWatchEvent final {
+public:
+	FileWatchEvent(EFileWatchEventType type, platform::uri::Uri uri, std::optional<platform::uri::Uri> previous = {})
+		: m_type(type), m_uri(std::move(uri)), m_previousUri(std::move(previous)) {}
+
+	[[nodiscard]] EFileWatchEventType Type() const noexcept { return m_type; }
 	//! 変更対象、または Overflow / RescanRequired / Disposed 時は watch root の URI。
-	platform::uri::Uri uri;
+	[[nodiscard]] const platform::uri::Uri& Resource() const noexcept { return m_uri; }
 	//! Rename の変更前 URI。その他の event では値を持たない。
-	std::optional<platform::uri::Uri> previousUri;
+	[[nodiscard]] const std::optional<platform::uri::Uri>& PreviousUri() const noexcept { return m_previousUri; }
+
+private:
+	EFileWatchEventType m_type;
+	platform::uri::Uri m_uri;
+	std::optional<platform::uri::Uri> m_previousUri;
 };
 
 //! 1つの watch の排他的な取り消し所有権。

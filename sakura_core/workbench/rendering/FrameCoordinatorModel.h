@@ -6,15 +6,49 @@
 */
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
 namespace workbench::rendering {
 
 using FrameSurfaceId = std::uint64_t;
+
+//! Compact observation of the occupied surface slots. Capture owns the
+//! count, never exposes empty slots, and never allocates. A sample keeps
+//! its original identity even if the owner changes or closes that surface.
+template<typename Sample, std::size_t Capacity>
+class FrameSurfaceSamples final {
+public:
+	FrameSurfaceSamples() noexcept = default;
+
+	template<typename Slot, typename Observe>
+	FrameSurfaceSamples(const std::array<Slot, Capacity>& slots, Observe observe) noexcept
+	{
+		for (const auto& slot : slots) {
+			static_assert(noexcept(observe(slot)));
+			if (auto sample = observe(slot)) {
+				m_samples[m_size++].emplace(*sample);
+			}
+		}
+	}
+
+	[[nodiscard]] std::size_t size() const noexcept { return m_size; }
+	[[nodiscard]] const Sample* At(std::size_t index) const & noexcept
+	{
+		return index < m_size ? &*m_samples[index] : nullptr;
+	}
+	[[nodiscard]] const Sample* At(std::size_t) const && = delete;
+
+private:
+	std::array<std::optional<Sample>, Capacity> m_samples;
+	std::size_t m_size = 0;
+};
 
 enum class EFrameWorkClass : std::uint8_t {
 	Background,
@@ -48,35 +82,37 @@ enum class EFrameOperationStatus : std::uint8_t {
 };
 
 struct FrameSurfaceRequest {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t requestId = 0;
-	std::uint64_t contentGeneration = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	EFrameWorkClass workClass = EFrameWorkClass::Background;
-	bool visible = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t requestId = 0;
+	const std::uint64_t contentGeneration = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const EFrameWorkClass workClass = EFrameWorkClass::Background;
+	const bool visible = false;
 
 	[[nodiscard]] bool IsValid() const noexcept;
 };
 
 struct FrameWorkTicket {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t requestId = 0;
-	std::uint64_t contentGeneration = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	EFrameWorkClass workClass = EFrameWorkClass::Background;
-	bool visible = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t requestId = 0;
+	const std::uint64_t contentGeneration = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const EFrameWorkClass workClass = EFrameWorkClass::Background;
+	const bool visible = false;
 
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==( const FrameWorkTicket& rhs ) const noexcept = default;
+	//! A completion may consume only the exact scheduled work, including
+	//! the visibility and priority captured when the owner admitted it.
+	[[nodiscard]] bool MatchesWork(const FrameWorkTicket& completion) const noexcept;
 };
 
 struct FrameOperationResult {
-	EFrameOperationStatus status = EFrameOperationStatus::Invalid;
-	EFrameSurfacePhase phase = EFrameSurfacePhase::Closed;
+	const EFrameOperationStatus status = EFrameOperationStatus::Invalid;
+	const EFrameSurfacePhase phase = EFrameSurfacePhase::Closed;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -86,45 +122,60 @@ struct FrameOperationResult {
 };
 
 struct FramePublication {
-	FrameWorkTicket ticket;
+	const FrameWorkTicket ticket{};
 };
 
 struct FrameLateSurface {
-	FrameSurfaceId surfaceId = 0;
-	bool hasLastGoodContent = false;
+	const FrameSurfaceId surfaceId = 0;
+	const bool hasLastGoodContent = false;
 };
 
-struct FrameCommitCohort {
-	std::uint64_t windowFrameId = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::vector<FramePublication> publications;
-	std::vector<FrameLateSurface> lateSurfaces;
+//! One commit owns both lists. Moving it to the publication mailbox
+//! transfers their buffers, while consumers only borrow immutable views.
+class FrameCommitCohort final {
+public:
+	FrameCommitCohort(std::uint64_t frame, std::uint64_t layout, std::uint64_t device,
+		std::vector<FramePublication> ready, std::vector<FrameLateSurface> late) noexcept
+		: windowFrameId(frame), layoutEpoch(layout), deviceEpoch(device),
+		  m_publications(std::move(ready)), m_lateSurfaces(std::move(late)) {}
+
+	const std::uint64_t windowFrameId;
+	const std::uint64_t layoutEpoch;
+	const std::uint64_t deviceEpoch;
+
+	[[nodiscard]] std::span<const FramePublication> Publications() const & noexcept { return m_publications; }
+	[[nodiscard]] std::span<const FrameLateSurface> LateSurfaces() const & noexcept { return m_lateSurfaces; }
+	[[nodiscard]] std::span<const FramePublication> Publications() const && = delete;
+	[[nodiscard]] std::span<const FrameLateSurface> LateSurfaces() const && = delete;
+
+private:
+	std::vector<FramePublication> m_publications;
+	std::vector<FrameLateSurface> m_lateSurfaces;
 };
 
 struct FrameSurfaceSnapshot {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	EFrameSurfacePhase phase = EFrameSurfacePhase::Closed;
-	std::size_t pendingDepth = 0;
-	std::uint64_t activeRequestId = 0;
-	std::uint64_t newestRequestId = 0;
-	std::uint64_t publishedRequestId = 0;
-	std::uint32_t aging = 0;
-	bool hasLastGoodContent = false;
-	bool closeRequested = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const EFrameSurfacePhase phase = EFrameSurfacePhase::Closed;
+	const std::size_t pendingDepth = 0;
+	const std::uint64_t activeRequestId = 0;
+	const std::uint64_t newestRequestId = 0;
+	const std::uint64_t publishedRequestId = 0;
+	const std::uint32_t aging = 0;
+	const bool hasLastGoodContent = false;
+	const bool closeRequested = false;
 };
 
 struct FrameCoordinatorTelemetry {
-	std::uint64_t acceptedRequests = 0;
-	std::uint64_t replacedRequests = 0;
-	std::uint64_t staleRequests = 0;
-	std::uint64_t scheduledCpuWork = 0;
-	std::uint64_t supersededWork = 0;
-	std::uint64_t assembledFrames = 0;
-	std::uint64_t publishedSurfaces = 0;
-	std::uint64_t lateSurfaceObservations = 0;
-	std::uint64_t deviceResets = 0;
+	const std::uint64_t acceptedRequests = 0;
+	const std::uint64_t replacedRequests = 0;
+	const std::uint64_t staleRequests = 0;
+	const std::uint64_t scheduledCpuWork = 0;
+	const std::uint64_t supersededWork = 0;
+	const std::uint64_t assembledFrames = 0;
+	const std::uint64_t publishedSurfaces = 0;
+	const std::uint64_t lateSurfaceObservations = 0;
+	const std::uint64_t deviceResets = 0;
 };
 
 //! Pure single-writer scheduling model for one top-level window.
@@ -164,14 +215,17 @@ public:
 
 	[[nodiscard]] std::optional<FrameSurfaceSnapshot> SurfaceSnapshot(
 		FrameSurfaceId surfaceId ) const;
-	[[nodiscard]] const FrameCoordinatorTelemetry& Telemetry() const noexcept
-	{
-		return m_telemetry;
-	}
+	[[nodiscard]] FrameCoordinatorTelemetry Telemetry() const noexcept;
 	[[nodiscard]] std::uint64_t DeviceEpoch() const noexcept { return m_deviceEpoch; }
 
 private:
-	struct SurfaceSlot {
+	class SurfaceSlot final {
+		friend class FrameCoordinatorModel;
+
+		void Open(std::uint64_t epoch) noexcept;
+		void DiscardWork(EFrameSurfacePhase terminal) noexcept;
+		void FinishActive() noexcept;
+		void StartCpu() noexcept;
 		std::uint64_t lifetimeEpoch = 0;
 		EFrameSurfacePhase phase = EFrameSurfacePhase::Closed;
 		std::optional<FrameSurfaceRequest> pending;
@@ -188,12 +242,19 @@ private:
 		EFrameSurfacePhase next );
 	[[nodiscard]] static FrameWorkTicket MakeTicket( const FrameSurfaceRequest& request ) noexcept;
 	[[nodiscard]] static bool IsWorkOutstanding( const SurfaceSlot& slot ) noexcept;
-	void FinishActive( SurfaceSlot& slot );
 
 	std::uint64_t m_deviceEpoch = 1;
 	std::uint64_t m_lastCompletedFrameId = 0;
 	std::unordered_map<FrameSurfaceId, SurfaceSlot> m_surfaces;
-	FrameCoordinatorTelemetry m_telemetry;
+	std::uint64_t m_acceptedRequests = 0;
+	std::uint64_t m_replacedRequests = 0;
+	std::uint64_t m_staleRequests = 0;
+	std::uint64_t m_scheduledCpuWork = 0;
+	std::uint64_t m_supersededWork = 0;
+	std::uint64_t m_assembledFrames = 0;
+	std::uint64_t m_publishedSurfaces = 0;
+	std::uint64_t m_lateSurfaceObservations = 0;
+	std::uint64_t m_deviceResets = 0;
 };
 
 } // namespace workbench::rendering

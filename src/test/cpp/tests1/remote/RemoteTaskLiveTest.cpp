@@ -13,7 +13,7 @@
 #include "remote/identity/RemoteIdentity.h"
 #include "remote/tasks/RemoteTaskWorkspace.h"
 #include "remote/terminal/RemoteTerminalBackend.h"
-#include "terminal/window/CTerminalTool.h"
+#include "terminal/presentation/CTerminalTool.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -30,10 +30,10 @@ using namespace workbench::tasks;
 std::string TaskLog(RemoteTaskWorkspace& tasks)
 {
 	const auto log = tasks.Output().Snapshot();
-	for (const auto& channel : log.channels) {
-		if (channel.channelId == "tasks") return channel.text;
-	}
-	return {};
+	const auto& channels = log.Channels();
+	const auto found = std::ranges::find_if(channels,
+		[](const auto& channel) { return channel.channelId == "tasks"; });
+	return found == channels.end() ? std::string{} : found->text;
 }
 
 struct TaskConnection final {
@@ -48,10 +48,10 @@ struct TaskConnection final {
 		EXPECT_TRUE(session.Snapshot().localCleanupConfirmed);
 	}
 
-	RemoteSession session;
+	RemoteSession session{};
 	RemoteFiles files{ session };
-	std::vector<std::shared_ptr<RemoteTerminalStatus>> statuses;
-	terminal::CTerminalTool tool;
+	std::vector<std::shared_ptr<RemoteTerminalStatus>> statuses{};
+	terminal::CTerminalTool tool{};
 };
 
 void LiveTasks(RemoteKind kind)
@@ -87,21 +87,28 @@ void LiveTasks(RemoteKind kind)
 	ASSERT_EQ(1U, test.candidates.size());
 	ASSERT_EQ(3U, all.candidates.size());
 	const auto& process = build.candidates.front();
-	EXPECT_EQ(L"/usr/bin/python3", process.command);
-	EXPECT_EQ(bound.epoch, process.generation);
-	const auto start = [&](const auto& selected, std::string operation, bool consent, std::wstring expected) {
+	EXPECT_EQ(L"/usr/bin/python3", process.Command());
+	EXPECT_EQ(bound.epoch, process.Generation());
+	const auto start = [&](const auto& selected, std::string operation, bool consent, const std::wstring& expected) {
 		error->reset();
 		tasks.Start(selected, std::move(operation), [consent](const auto&) { return consent; },
 			[error](auto code, const auto& result) {
-				if (code.empty()) EXPECT_TRUE(result.Succeeded() && result.terminalInstanceId.IsValid());
+				if (code.empty()) {
+					EXPECT_TRUE(result.Succeeded());
+					EXPECT_TRUE(result.TerminalId().IsValid());
+				} else {
+					EXPECT_FALSE(result.Succeeded());
+					EXPECT_FALSE(result.TerminalId().IsValid());
+				}
 				*error = std::move(code);
 			});
 		ASSERT_TRUE(Until(session, [&] { return error->has_value(); }, 15s));
 		ASSERT_EQ(expected, **error);
 	};
 	ASSERT_NO_FATAL_FAILURE(start(process, "deny", false, L"cancelled"));
-	auto stale = process;
-	stale.command = L"/bin/false";
+	TaskConfigurationDefinition::Builder alternate(process);
+	alternate.Command(process.ExecutionKind(), L"/bin/false", process.Arguments());
+	const auto stale = std::move(alternate).Build();
 	ASSERT_NO_FATAL_FAILURE(start(stale, "stale", true, L"conflict"));
 	ASSERT_TRUE(connection.statuses.empty());
 
@@ -117,15 +124,15 @@ void LiveTasks(RemoteKind kind)
 	ASSERT_NO_FATAL_FAILURE(start(process, "build", true, L""));
 	ASSERT_NO_FATAL_FAILURE(exitWith(1, 7));
 	// A terminal run snapshot can precede the observer's marker publication.
-	ASSERT_TRUE(Until(session, [&] { return !tasks.Markers().Snapshot().resources.empty(); }, 5s)) << TaskLog(tasks);
+	ASSERT_TRUE(Until(session, [&] { return !tasks.Markers().Snapshot().Resources().empty(); }, 5s)) << TaskLog(tasks);
 	ASSERT_NE(std::string::npos, TaskLog(tasks).find("senext-build-failure")) << TaskLog(tasks);
 	const auto diagnostics = tasks.Markers().Snapshot();
-	ASSERT_EQ(1U, diagnostics.resources.size());
-	const auto& source = diagnostics.resources.front();
-	ASSERT_EQ(1U, source.markers.size());
-	EXPECT_EQ(1U, source.markers.front().range.startLine);
-	EXPECT_EQ(2U, source.markers.front().range.startColumn);
-	const auto relative = RemoteWorkspaceRelativePath(options, source.resource.ToString());
+	ASSERT_EQ(1U, diagnostics.Resources().size());
+	const auto& source = diagnostics.Resources().front();
+	ASSERT_EQ(1U, source.Markers().size());
+	EXPECT_EQ(1U, source.Markers().front().Range().startLine);
+	EXPECT_EQ(2U, source.Markers().front().Range().startColumn);
+	const auto relative = RemoteWorkspaceRelativePath(options, source.Resource().ToString());
 	ASSERT_EQ(std::optional<std::wstring>(L"source/Case.c"), relative);
 	auto content = std::make_shared<std::optional<RemoteContent>>();
 	(void)connection.files.Read(*relative, std::nullopt, 4096, [content](auto file) { *content = std::move(file); });
@@ -138,7 +145,7 @@ void LiveTasks(RemoteKind kind)
 	ASSERT_NO_FATAL_FAILURE(exitWith(2, 0));
 	EXPECT_TRUE(Until(session, [&] { return TaskLog(tasks).find("senext-test-ok") != std::string::npos; }, 5s))
 		<< TaskLog(tasks);
-	const auto interrupt = std::ranges::find(all.candidates, L"Linux interrupt", &TaskConfigurationDefinition::label);
+	const auto interrupt = std::ranges::find(all.candidates, L"Linux interrupt", &TaskConfigurationDefinition::Label);
 	ASSERT_NE(all.candidates.end(), interrupt);
 	ASSERT_NO_FATAL_FAILURE(start(*interrupt, "interrupt", true, L""));
 	ASSERT_TRUE(Until(session, [&] { return TaskLog(tasks).find("senext-interrupt-ready") != std::string::npos; }, 35s));
@@ -155,7 +162,7 @@ void LiveTasks(RemoteKind kind)
 	ASSERT_TRUE(tool.BindRemoteWorkspace(bound));
 	RemoteTaskWorkspace next(session, connection.files, tool.RemoteTaskRuntime(bound.epoch));
 	EXPECT_TRUE(next.Ready());
-	EXPECT_TRUE(next.Markers().Snapshot().resources.empty());
+	EXPECT_TRUE(next.Markers().Snapshot().Resources().empty());
 	EXPECT_TRUE(TaskLog(next).empty());
 	EXPECT_TRUE(next.Select(L"").candidates.empty());
 }

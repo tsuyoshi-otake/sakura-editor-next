@@ -275,6 +275,16 @@ def build(value: str) -> None:
     settings.mkdir(parents=True)
     (settings / "settings.json").write_bytes(
         b'{"editor.minimap.enabled":false,"editor.guides.indentation":false}\n')
+    # Link and FIFO probes stay below a single disposable root.
+    probes = settings.parent / "file-kinds"
+    probes.mkdir()
+    target = probes / "target"
+    target.write_bytes(b"link target\n")
+    target.chmod(0o640)
+    os.link(target, probes / "alias")
+    (probes / "symlink").symlink_to("target")
+    os.mkfifo(probes / "pipe", 0o600)
+    (probes / "pipe").chmod(0o600)
     seed_markdown(settings.parent / "markdown")
     seed_tex(settings.parent / "tex")
     http = root / CONTRACT["httpRoot"]

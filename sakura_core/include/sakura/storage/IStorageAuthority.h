@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace platform::storage {
 
@@ -31,18 +32,30 @@ enum class EStorageAuthorityOpenStatus : std::uint8_t {
 	OrphanedState,
 };
 
-struct StorageAuthorityOpenResult {
-	EStorageAuthorityOpenStatus status = EStorageAuthorityOpenStatus::IoError;
-	std::string diagnostic;
-	//! True only when Open() decoded an existing durable document. Composition
-	//! uses this to reject a surviving store before minting a new profile identity.
-	bool persistedStateFound = false;
+//! Persisted state presence is part of the open receipt, including on
+//! corrupt data or generation rollback. It never follows from success alone.
+class StorageAuthorityOpenResult final {
+public:
+	StorageAuthorityOpenResult() noexcept : StorageAuthorityOpenResult(EStorageAuthorityOpenStatus::IoError) {}
+	explicit StorageAuthorityOpenResult(EStorageAuthorityOpenStatus status) noexcept
+		: StorageAuthorityOpenResult(status, {}) {}
+	StorageAuthorityOpenResult(EStorageAuthorityOpenStatus status,
+		std::string diagnostic, bool found = false) noexcept
+		: m_status(status), m_diagnostic(std::move(diagnostic)), m_persistedStateFound(found) {}
 
+	[[nodiscard]] EStorageAuthorityOpenStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
+	[[nodiscard]] bool PersistedStateFound() const noexcept { return m_persistedStateFound; }
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EStorageAuthorityOpenStatus::Opened
-			|| status == EStorageAuthorityOpenStatus::AlreadyOpen;
+		return m_status == EStorageAuthorityOpenStatus::Opened
+			|| m_status == EStorageAuthorityOpenStatus::AlreadyOpen;
 	}
+
+private:
+	EStorageAuthorityOpenStatus m_status;
+	std::string m_diagnostic;
+	bool m_persistedStateFound;
 };
 
 /*! @brief Control-owned lifecycle port for a stateful authoritative store.

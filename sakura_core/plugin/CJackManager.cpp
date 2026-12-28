@@ -9,54 +9,56 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <algorithm>
 #include "plugin/CJackManager.h"
 
 #include "env/CPropertyManager.h"
 #include "typeprop/CPropTypes.h"
 
-//コンストラクタ
-CJackManager::CJackManager()
-{
-	//ジャック定義一覧
-	//添え字がEJackの値と同じであること。
-	struct tagJackEntry {
-		EJack id;
-		const WCHAR* name;
-	} jackNames[] = {
-		{ PP_COMMAND				, PP_COMMAND_STR		},
+namespace {
+
+// Only the registrations are per-manager state. Readers of plug-in definitions
+// use this process-lifetime catalogue without copying a live plug list.
+constexpr JackDef kJackDefinitions[] = {
+	{ PP_COMMAND				, PP_COMMAND_STR		},
 //		{ PP_INSTALL				, L"Install"			},
 //		{ PP_UNINSTALL				, L"Uninstall"			},
 //		{ PP_APP_START				, L"AppStart"			},
 //		{ PP_APP_END				, L"AppEnd"				},
-		{ PP_EDITOR_START			, L"EditorStart"		},
-		{ PP_EDITOR_END				, L"EditorEnd"			},
-		{ PP_DOCUMENT_OPEN			, L"DocumentOpen"		},
-		{ PP_DOCUMENT_CLOSE			, L"DocumentClose"		},
-		{ PP_DOCUMENT_BEFORE_SAVE	, L"DocumentBeforeSave"	},
-		{ PP_DOCUMENT_AFTER_SAVE	, L"DocumentAfterSave"	},
-		{ PP_OUTLINE				, L"Outline"			},
-		{ PP_SMARTINDENT			, L"SmartIndent"		},
-		{ PP_COMPLEMENT				, L"Complement"			},
-		{ PP_COMPLEMENTGLOBAL		, L"ComplementGlobal"	},
-	};
-
-	m_Jacks.reserve( PP_BUILTIN_JACK_COUNT );
-
-	for (int i = 0; i < PP_BUILTIN_JACK_COUNT; ++i) {
-		assert( i == jackNames[i].id );
-
-		JackDef jack;
-		jack.ppId = jackNames[i].id;
-		jack.szName = jackNames[i].name;
-
-		m_Jacks.push_back( jack );
+	{ PP_EDITOR_START			, L"EditorStart"		},
+	{ PP_EDITOR_END				, L"EditorEnd"			},
+	{ PP_DOCUMENT_OPEN			, L"DocumentOpen"		},
+	{ PP_DOCUMENT_CLOSE			, L"DocumentClose"		},
+	{ PP_DOCUMENT_BEFORE_SAVE	, L"DocumentBeforeSave"	},
+	{ PP_DOCUMENT_AFTER_SAVE	, L"DocumentAfterSave"	},
+	{ PP_OUTLINE				, L"Outline"			},
+	{ PP_SMARTINDENT			, L"SmartIndent"		},
+	{ PP_COMPLEMENT				, L"Complement"			},
+	{ PP_COMPLEMENTGLOBAL		, L"ComplementGlobal"	},
+};
+static_assert(std::size(kJackDefinitions) == PP_BUILTIN_JACK_COUNT);
+constexpr bool JackDefinitionsFollowIdOrder() noexcept
+{
+	for (size_t index = 0; index < std::size(kJackDefinitions); ++index) {
+		if (kJackDefinitions[index].ppId != static_cast<EJack>(index)) return false;
 	}
+	return true;
+}
+static_assert(JackDefinitionsFollowIdOrder());
+
+CPlug* FindCommand(const CPlug::Array& commands, int id)
+{
+	const auto match = std::ranges::find_if(commands, [id](const CPlug* plug) {
+		return plug->GetFunctionCode() == id;
+	});
+	return match == commands.end() ? nullptr : *match;
 }
 
-//ジャック定義一覧を返す
-std::vector<JackDef> CJackManager::GetJackDef() const
+} // namespace
+
+std::span<const JackDef> CJackManager::GetJackDef() noexcept
 {
-	return m_Jacks;
+	return kJackDefinitions;
 }
 
 //プラグをジャックに関連付ける
@@ -71,7 +73,7 @@ ERegisterPlugResult CJackManager::RegisterPlug(
 	}
 
 	//機能IDの昇順になるようにプラグを登録する
-	auto& plugs = m_Jacks[ ppId ].plugs;
+	auto& plugs = m_plugs[ppId];
 	if (const auto plugid = plug->GetFunctionCode();
 		plugs.empty() || plugs.back()->GetFunctionCode() < plugid) {
 		// 末尾に追加
@@ -113,7 +115,8 @@ bool CJackManager::UnRegisterPlug(
 	const CPlug* plug
 )
 {
-	EJack ppId = GetJackFromName( pszJack );
+	const EJack ppId = GetJackFromName( pszJack );
+	if (ppId == PP_NONE) return false;
 
 	switch( ppId ){
 	case PP_OUTLINE:					//アウトライン解析方法を追加
@@ -138,9 +141,9 @@ bool CJackManager::UnRegisterPlug(
 		break;
 	}
 
-	for( unsigned int index=0; index<m_Jacks[ ppId ].plugs.size(); index++ ){
-		if( m_Jacks[ ppId ].plugs[index] == plug ){
-			m_Jacks[ ppId ].plugs.erase( m_Jacks[ ppId ].plugs.begin() + index );
+	for( unsigned int index=0; index<m_plugs[ppId].size(); index++ ){
+		if( m_plugs[ppId][index] == plug ){
+			m_plugs[ppId].erase( m_plugs[ppId].begin() + index );
 			break;
 		}
 	}
@@ -149,16 +152,13 @@ bool CJackManager::UnRegisterPlug(
 }
 
 //ジャック名をジャック番号に変換する
-EJack CJackManager::GetJackFromName(std::wstring_view sName) const
+EJack CJackManager::GetJackFromName(std::wstring_view sName)
 {
-	for (const auto& jack : m_Jacks) {
-		if (jack.szName == sName) {
-			return jack.ppId;
-		}
-	}
-
-	//見つからない
-	return PP_NONE;
+	const auto definitions = GetJackDef();
+	const auto match = std::ranges::find_if(definitions, [sName](const JackDef& jack) {
+		return jack.szName == sName;
+	});
+	return match == definitions.end() ? PP_NONE : match->ppId;
 }
 
 //利用可能なプラグを検索する
@@ -168,7 +168,7 @@ bool CJackManager::GetUsablePlug(
 	CPlug::Array*	plugs		//!< [out] 利用可能プラグのリスト
 )
 {
-	for( auto it = m_Jacks[jack].plugs.begin(); it != m_Jacks[jack].plugs.end(); it++ ){
+	for( auto it = m_plugs[jack].begin(); it != m_plugs[jack].end(); it++ ){
 		if( plugId == 0 || plugId == (*it)->GetFunctionCode() ){
 			plugs->push_back( *it );
 		}
@@ -182,15 +182,15 @@ void CJackManager::InvokePlugins(EJack jack, CEditView* view)
 	CPlug::Array plugs;
 	CWSHIfObj::List params;
 	GetUsablePlug( jack, 0, &plugs );
-	for( CPlug::ArrayIter it = plugs.begin(); it != plugs.end(); it++ ){
-		(*it)->Invoke(view, params);
+	for (auto* plug : plugs) {
+		plug->Invoke(view, params);
 	}
 }
 
 //プラグインコマンドの機能番号を返す
 EFunctionCode CJackManager::GetCommandCode( int index ) const
 {
-	CPlug::Array commands = m_Jacks[ PP_COMMAND ].plugs;
+	const auto& commands = m_plugs[PP_COMMAND];
 
 	if( (unsigned int)index < commands.size() ){
 		return ( commands[index] )->GetFunctionCode();
@@ -202,31 +202,22 @@ EFunctionCode CJackManager::GetCommandCode( int index ) const
 //プラグインコマンドの名前を返す
 int CJackManager::GetCommandName( int funccode, WCHAR* buf, int size ) const
 {
-	for( CPlug::ArrayIter it = m_Jacks[ PP_COMMAND ].plugs.cbegin(); it != m_Jacks[ PP_COMMAND ].plugs.cend(); it++ ){
-		if( ((CPlug*)(*it))->GetFunctionCode() == funccode ){
-			wcsncpy( buf, ((CPlug*)(*it))->m_sLabel.c_str(), size );
-			buf[ size-1 ] = L'\0';
-			return 1;
-		}
-	}
-	return -1;
+	const auto* command = FindCommand(GetPlugs(PP_COMMAND), funccode);
+	if (!command) return -1;
+	auto_strcpy_s(buf, size, command->m_sLabel);
+	return 1;
 }
 
 //プラグインコマンドの数を返す
 int CJackManager::GetCommandCount() const noexcept
 {
-	return int(m_Jacks[ PP_COMMAND ].plugs.size());
+	return int(m_plugs[PP_COMMAND].size());
 }
 
 //IDに合致するコマンドプラグを返す
 CPlug* CJackManager::GetCommandById( int id ) const
 {
-	const CPlug::Array& plugs = GetPlugs( PP_COMMAND );
-	for( CPlug::ArrayIter it = plugs.cbegin(); it != plugs.cend(); it++ ){
-		if( (*it)->GetFunctionCode() == id ){
-			return (*it);
-		}
-	}
+	if (auto* command = FindCommand(GetPlugs(PP_COMMAND), id)) return command;
 	assert_warning(false);	//IDに合致するプラグが登録されていない
 	return nullptr;
 }
@@ -234,5 +225,5 @@ CPlug* CJackManager::GetCommandById( int id ) const
 //プラグを返す
 const CPlug::Array& CJackManager::GetPlugs( EJack jack ) const
 {
-	return m_Jacks[ jack ].plugs;	
+	return m_plugs[jack];
 }

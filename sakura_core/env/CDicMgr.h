@@ -28,26 +28,11 @@ class CNativeW;
 class CDicMgr
 {
 public:
-	/*
-	||  Constructors
-	*/
-	CDicMgr();
-
-	/*
-	||  Attributes & Operations
-	*/
-//	BOOL Open( char* );
-	static BOOL Search( const wchar_t* pszKey, const int nCmpLen,
-						CNativeW** ppcmemKey, CNativeW** ppcmemMean,
-						const WCHAR* pszKeyWordHelpFile, int * pLine );	// 2006.04.10 fon (const int,CMemory**,int*)引数を追加
+	// 一致しなければ出力先は変更しない。呼出側が結果を所有する。
+	static bool Search(const wchar_t* key, int compareLength, CNativeW& matchedKey,
+		CNativeW& meaning, const WCHAR* dictionaryPath, int& line);
 	static int HokanSearch( const wchar_t* pszKey, bool bHokanLoHiCase,
 							vector_ex<std::wstring>& vKouho, int nMaxKouho,
 							const WCHAR* pszKeyWordFile );
-//	BOOL Close( char* );
-
-protected:
-	/*
-	||  実装ヘルパ関数
-	*/
 };
 #endif /* SAKURA_CDICMGR_70378DC4_733D_4F64_8D2A_E23C548E19EB_H_ */

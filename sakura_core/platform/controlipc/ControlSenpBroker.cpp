@@ -29,7 +29,7 @@ ControlIpcFrame Frame(const ControlIpcFrame& request, EControlIpcKind kind,
 {
 	return { { kControlIpcMajorVersion, kControlIpcMinorVersion, kind,
 		EControlIpcFlags::Response | EControlIpcFlags::Terminal,
-		request.header.requestId, request.header.generation }, std::move(payload) };
+		request.Header().RequestId(), request.Header().Generation() }, std::move(payload) };
 }
 
 ControlIpcFrame ErrorFrame(const ControlIpcFrame& request, EControlIpcTerminalStatus status) noexcept
@@ -111,11 +111,11 @@ public:
 		// workspace-revision or account change, so remembering the distinct
 		// scopes this session ever minted would grow without bound.
 		if (m_executor) {
-			m_executor->CancelConnection(m_connection.sessionId, m_connection.clientProcessId);
+			m_executor->CancelConnection(m_connection.SessionId(), m_connection.ClientProcessId());
 			// Unconditional: a connection that declared nothing withdraws
 			// nothing, and tracking whether it did would only add a way for the
 			// declaration to survive the connection that made it.
-			m_executor->WithdrawWorkspace({ m_connection.sessionId, m_connection.clientProcessId });
+			m_executor->WithdrawWorkspace({ m_connection.SessionId(), m_connection.ClientProcessId() });
 		}
 		if (m_grants) m_grants->Close();
 	}
@@ -125,17 +125,16 @@ public:
 	{
 		// The adapter already matched the observed peer, but a session that is
 		// reused for a different connection must fail rather than answer.
-		if (session.sessionId != m_connection.sessionId
-			|| session.clientProcessId != m_connection.clientProcessId) {
-			return { { ErrorFrame(frame, EControlIpcTerminalStatus::AccessDenied) },
-				EControlIpcSessionDecision::Close };
+		if (session != m_connection) {
+			return ControlIpcFrameDispatchResult::Reply(ErrorFrame(frame, EControlIpcTerminalStatus::AccessDenied),
+				EControlIpcSessionDecision::Close);
 		}
-		auto fields = DecodeControlIpcFields(frame.payload);
-		if (fields.outcome != EControlIpcFieldDecodeOutcome::Decoded || fields.fields.size() != 1
-			|| fields.fields.front().tag != static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload)) {
+		auto fields = DecodeControlIpcFields(frame.Payload());
+		if (fields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded || fields.Fields().size() != 1
+			|| fields.Fields().front().Tag() != static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload)) {
 			return Invalid(frame);
 		}
-		auto request = DecodeControlSenpRpcRequest(fields.fields.front().value);
+		auto request = DecodeControlSenpRpcRequest(fields.Fields().front().Value());
 		if (!request) return Invalid(frame);
 		return Reply(frame, Dispatch(*request));
 	}
@@ -168,8 +167,8 @@ private:
 
 	static ControlIpcFrameDispatchResult Invalid(const ControlIpcFrame& frame)
 	{
-		return { { ErrorFrame(frame, EControlIpcTerminalStatus::InvalidRequest) },
-			EControlIpcSessionDecision::KeepOpen };
+		return ControlIpcFrameDispatchResult::Reply(ErrorFrame(frame, EControlIpcTerminalStatus::InvalidRequest),
+			EControlIpcSessionDecision::KeepOpen);
 	}
 
 	ControlIpcFrameDispatchResult Reply(const ControlIpcFrame& frame,
@@ -177,17 +176,17 @@ private:
 	{
 		auto payload = EncodeControlSenpRpcResponse(response);
 		if (!payload || payload->size() > kMaximumPayload) {
-			return { { ErrorFrame(frame, EControlIpcTerminalStatus::InternalError) },
-				EControlIpcSessionDecision::Close };
+			return ControlIpcFrameDispatchResult::Reply(ErrorFrame(frame, EControlIpcTerminalStatus::InternalError),
+				EControlIpcSessionDecision::Close);
 		}
 		auto outer = EncodeControlIpcFields(
 			{ { static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload), std::move(*payload) } });
 		if (!outer || outer->size() > kMaximumPayload) {
-			return { { ErrorFrame(frame, EControlIpcTerminalStatus::InternalError) },
-				EControlIpcSessionDecision::Close };
+			return ControlIpcFrameDispatchResult::Reply(ErrorFrame(frame, EControlIpcTerminalStatus::InternalError),
+				EControlIpcSessionDecision::Close);
 		}
-		return { { Frame(frame, EControlIpcKind::SenpResponse, std::move(*outer)) },
-			EControlIpcSessionDecision::KeepOpen };
+		return ControlIpcFrameDispatchResult::Reply(Frame(frame, EControlIpcKind::SenpResponse, std::move(*outer)),
+			EControlIpcSessionDecision::KeepOpen);
 	}
 
 	//! A status-only terminal answer. Both a refusal and a plain acknowledgement
@@ -337,7 +336,7 @@ private:
 		}
 		if (!m_executor) return Terminal(EControlSenpRpcStatus::Unavailable);
 		const SenpWorkspaceAdoption adoption(
-			SenpConnectionIdentity(m_connection.sessionId, m_connection.clientProcessId),
+			SenpConnectionIdentity(m_connection.SessionId(), m_connection.ClientProcessId()),
 			request.ProfileId(), request.Workspace());
 		return Terminal(m_executor->AdoptWorkspace(adoption));
 	}
@@ -361,7 +360,7 @@ private:
 		if (!platform::profiles::IsOpaqueUserDataProfileId(request.ProfileId())) {
 			return Terminal(EControlSenpRpcStatus::InvalidRequest);
 		}
-		const SenpToolExecutionScope scope(m_connection.sessionId, m_connection.clientProcessId,
+		const SenpToolExecutionScope scope(m_connection.SessionId(), m_connection.ClientProcessId(),
 			request.ProfileId(), ToContributionOwner(request.Owner()));
 		std::erase_if(m_records, [&](const Record& record) { return record.Scope() == scope; });
 		// Connection-scoped, never the registry-wide RevokeOwner: another window
@@ -391,7 +390,7 @@ private:
 		if (issued.Status() != senp::SenpToolGrantIssueStatus::Granted) {
 			return Terminal(ToStatus(issued.Status()));
 		}
-		SenpToolExecutionScope scope(m_connection.sessionId, m_connection.clientProcessId,
+		SenpToolExecutionScope scope(m_connection.SessionId(), m_connection.ClientProcessId(),
 			request.ProfileId(), owner);
 		m_records.emplace_back(issued.GrantId(), scope, capability, issued.ExpiresAt());
 		// The most recent minted ids are remembered so a record the registry
@@ -437,7 +436,7 @@ std::unique_ptr<IControlIpcSessionHandler> CControlSenpBroker::CreateSession(
 {
 	// A connection the transport could not observe cannot bind a grant, so no
 	// session is created rather than one whose scope could never be rechecked.
-	if (!m_grants || session.sessionId == 0 || session.clientProcessId == 0) return {};
+	if (!m_grants || !session.IsObserved()) return {};
 	auto grants = m_grants->OpenSession(session);
 	if (!grants) return {};
 	return std::make_unique<Session>(std::move(grants), m_executor, session, m_clock);

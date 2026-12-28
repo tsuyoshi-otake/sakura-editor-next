@@ -6,8 +6,6 @@
 
 #include <til/unicode.h>
 
-#include "../types/inc/IInputEvent.hpp"
-
 // Throughout portions of this file will be "KKP>" comments,
 // which refer to the kitty keyboard protocol documentation:
 //   https://sw.kovidgoyal.net/kitty/keyboard-protocol/
@@ -42,8 +40,9 @@ void TerminalInput::UseMainScreenBuffer() noexcept
     }
 
     _inAlternateBuffer = false;
-    _kittyAltStack.clear();
-    _kittyFlags = _kittyMainStack.empty() ? 0 : _kittyMainStack.back();
+    // This build has no push/pop requests. There are no saved main-screen
+    // flags to restore when leaving the alternate buffer.
+    ResetKittyKeyboardProtocols();
 }
 
 void TerminalInput::UseAlternateScreenBuffer() noexcept
@@ -54,8 +53,7 @@ void TerminalInput::UseAlternateScreenBuffer() noexcept
     }
 
     _inAlternateBuffer = true;
-    _kittyAltStack.clear();
-    _kittyFlags = 0;
+    ResetKittyKeyboardProtocols();
 }
 
 void TerminalInput::SetInputMode(const Mode mode, const bool enabled) noexcept
@@ -87,11 +85,6 @@ void TerminalInput::SetInputMode(const Mode mode, const bool enabled) noexcept
     }
 }
 
-bool TerminalInput::GetInputMode(const Mode mode) const noexcept
-{
-    return _inputMode.test(mode);
-}
-
 void TerminalInput::ResetInputModes() noexcept
 {
     _inputMode = { Mode::Ansi, Mode::AutoRepeat, Mode::AlternateScroll };
@@ -111,9 +104,7 @@ void TerminalInput::ForceDisableKittyKeyboardProtocol(const bool disable) noexce
     _forceDisableKittyKeyboardProtocol = disable;
     if (disable)
     {
-        _kittyFlags = 0;
-        _kittyMainStack.clear();
-        _kittyAltStack.clear();
+        ResetKittyKeyboardProtocols();
     }
 }
 
@@ -140,57 +131,9 @@ void TerminalInput::SetKittyKeyboardProtocol(uint8_t flags, const KittyKeyboardP
     }
 }
 
-uint8_t TerminalInput::GetKittyFlags() const noexcept
-{
-    return _kittyFlags;
-}
-
-void TerminalInput::PushKittyFlags(const uint8_t flags)
-{
-    if (_forceDisableKittyKeyboardProtocol)
-    {
-        return;
-    }
-
-    auto& stack = _inAlternateBuffer ? _kittyAltStack : _kittyMainStack;
-    // KKP> If a push request is received and the stack is full,
-    // KKP> the oldest entry from the stack must be evicted.
-    if (stack.size() >= KittyStackMaxSize)
-    {
-        stack.erase(stack.begin());
-    }
-    stack.push_back(_kittyFlags);
-    _kittyFlags = flags & KittyKeyboardProtocolFlags::All;
-}
-
-void TerminalInput::PopKittyFlags(size_t count)
-{
-    // NOTE: It's not just an optimization to return early here.
-    if (count == 0)
-    {
-        return;
-    }
-
-    auto& stack = _inAlternateBuffer ? _kittyAltStack : _kittyMainStack;
-
-    if (count >= stack.size())
-    {
-        // KKP> If a pop request is received that empties the stack, all flags are reset.
-        _kittyFlags = 0;
-        stack.clear();
-    }
-    else
-    {
-        _kittyFlags = stack.at(stack.size() - count);
-        stack.erase(stack.end() - count, stack.end());
-    }
-}
-
 void TerminalInput::ResetKittyKeyboardProtocols() noexcept
 {
-    _kittyFlags = 0;
-    _kittyMainStack.clear();
-    _kittyAltStack.clear();
+    _kittyFlags = KittyKeyboardProtocolFlags::None;
 }
 
 TerminalInput::OutputType TerminalInput::MakeUnhandled() noexcept
@@ -1422,7 +1365,12 @@ uint32_t TerminalInput::KeyboardHelper::getKittyUSBaseKey(const SanitizedKeyEven
 
 uint32_t TerminalInput::KeyboardHelper::getKeyboardKey(UINT vkey, DWORD controlKeyState, HKL hkl) noexcept
 {
-    init();
+    if (!_keyboardState)
+    {
+        _keyboardLayout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+        _keyboardState.emplace();
+    }
+    auto& state = *_keyboardState;
 
     if (!hkl)
     {
@@ -1438,43 +1386,37 @@ uint32_t TerminalInput::KeyboardHelper::getKeyboardKey(UINT vkey, DWORD controlK
     const uint8_t shift = WI_IsFlagSet(controlKeyState, SHIFT_PRESSED) ? 0x80 : 0;
     const uint8_t capsLock = WI_IsFlagSet(controlKeyState, CAPSLOCK_ON) ? 0x01 : 0;
 
-    _keyboardState[VK_SHIFT] = shift;
-    _keyboardState[VK_CONTROL] = leftCtrl | rightCtrl;
-    _keyboardState[VK_MENU] = leftAlt | rightAlt;
-    _keyboardState[VK_CAPITAL] = capsLock;
-    _keyboardState[VK_LSHIFT] = shift;
-    _keyboardState[VK_LCONTROL] = leftCtrl;
-    _keyboardState[VK_RCONTROL] = rightCtrl;
-    _keyboardState[VK_LMENU] = leftAlt;
-    _keyboardState[VK_RMENU] = rightAlt;
-    til::at(_keyboardState, vkey) = 0x80; // Momentarily pretend as if the key is set
+    state[VK_SHIFT] = shift;
+    state[VK_CONTROL] = leftCtrl | rightCtrl;
+    state[VK_MENU] = leftAlt | rightAlt;
+    state[VK_CAPITAL] = capsLock;
+    state[VK_LSHIFT] = shift;
+    state[VK_LCONTROL] = leftCtrl;
+    state[VK_RCONTROL] = rightCtrl;
+    state[VK_LMENU] = leftAlt;
+    state[VK_RMENU] = rightAlt;
+    til::at(state, vkey) = 0x80; // Momentarily pretend as if the key is set
 
     CodepointBuffer cb;
-    cb.len = ToUnicodeEx(vkey, 0, &_keyboardState[0], &cb.buf[0], ARRAYSIZE(cb.buf), 0b101, hkl);
+    cb.len = ToUnicodeEx(vkey, 0, &state[0], &cb.buf[0], ARRAYSIZE(cb.buf), 0b101, hkl);
 
-    til::at(_keyboardState, vkey) = 0;
+    til::at(state, vkey) = 0;
 
     return cb.asSingleCodepoint();
 }
 
-void TerminalInput::KeyboardHelper::init() noexcept
+TerminalInput::EncodingHelper::EncodingHelper() noexcept :
+    csiUnicodeKeyCode{},
+    csiAltKeyCodeShifted{},
+    csiAltKeyCodeBase{},
+    csiModifier{},
+    csiEventType{},
+    csiTextAsCodepoint{},
+    csiFinal{},
+    ss3Final{},
+    altPrefix{},
+    plain{}
 {
-    if (!_initialized)
-    {
-        initSlow();
-    }
-}
-
-void TerminalInput::KeyboardHelper::initSlow() noexcept
-{
-    _keyboardLayout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
-    memset(&_keyboardState[0], 0, sizeof(_keyboardState));
-    _initialized = true;
-}
-
-TerminalInput::EncodingHelper::EncodingHelper() noexcept
-{
-    memset(this, 0, sizeof(*this));
 }
 
 bool TerminalInput::EncodingHelper::shiftPressed() const noexcept

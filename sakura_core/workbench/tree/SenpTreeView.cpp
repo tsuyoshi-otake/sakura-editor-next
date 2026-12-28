@@ -2,6 +2,10 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
 #include "workbench/tree/SenpTreeView.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "util/WindowTimer.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/viewcontainer/ViewPaneChrome.h"
 #include "theme/CThemeService.h"
@@ -16,6 +20,8 @@
 #include <vector>
 
 namespace workbench::tree {
+using cxx::WindowMessage;
+using platform::foundation::CallbackBoundary;
 namespace {
 constexpr wchar_t kClass[] = L"SakuraSenpTreeView";
 constexpr UINT kSync = WM_APP + 0x5e8, kInvoke = WM_APP + 0x5e9;
@@ -110,19 +116,28 @@ void Fill(HDC dc, RECT rect, COLORREF color) noexcept
 
 struct CSenpTreeView::Impl final : ISenpTreeObserver {
 	enum class RowKind { Item, Loading, Empty, Retry, More, Unrequested, Stopped };
-	struct Row final {
-		std::wstring id, parent, label;
+	class Row final {
+		friend struct Impl;
+		const std::wstring id, parent;
+		std::wstring label;
 		HTREEITEM handle{};
-		std::uint64_t token{};
-		RowKind kind{ RowKind::Item };
+		const std::uint64_t token;
+		const RowKind kind;
+	public:
+		Row(std::uint64_t identity, RowKind type, std::wstring itemId, std::wstring parentId, std::wstring text)
+			: id(std::move(itemId)), parent(std::move(parentId)), label(std::move(text)), token(identity), kind(type) {}
 	};
 private:
 	friend class CSenpTreeView;
 	SenpTreeViewOptions options;
-	HWND window{}, tree{};
+	// WM_NCCREATE transfers ownership. External destruction releases the
+	// root before the child subclass can report a second destruction.
+	cxx::ResourceHolder<&::DestroyWindow> window;
+	WindowMessage::Handle tree{};
 	std::unordered_map<HTREEITEM, std::unique_ptr<Row>> rows;
 	std::map<std::wstring, HTREEITEM, std::less<>> items;
 	std::set<std::wstring, std::less<>> dirty;
+	sakura::win32::WindowTimer deadlineTimer;
 	controls::COverlayScrollbar scrollbar;
 	theme::CThemeFont font;
 	theme::ThemePalette palette{ theme::CThemeService::PaletteFor(theme::ThemeMode::Dark) };
@@ -133,52 +148,61 @@ private:
 	std::uint64_t armedActionToken{};
 	std::wstring armedAction, pendingActionRow, pendingAction;
 	HTREEITEM hover{};
-	bool closed{}, failed{}, visible{}, synchronizing{}, posted{}, invokePosted{}, observed{}, invokeExpand{};
+	enum class Lifetime { Open, Failed, Closed };
+	Lifetime lifetime{ Lifetime::Open };
+	bool visible{}, synchronizing{}, posted{}, invokePosted{}, observed{}, invokeExpand{};
 public:
 	explicit Impl(SenpTreeViewOptions value) : options(std::move(value)) {}
 	~Impl() { Close(); }
-	bool Usable() const noexcept { return !closed && !failed && window && tree; }
-	theme::ThemeColor Surface() const noexcept { return location == layout::EViewContainerLocation::Panel ? palette.bottomPanel : palette.sideBar; }
+	bool Usable() const noexcept { return lifetime == Lifetime::Open && window && tree; }
+	theme::ThemeColor Surface() const noexcept { return location == layout::EViewContainerLocation::Panel ? palette.Color(theme::ColorRole::BottomPanel) : palette.Color(theme::ColorRole::SideBar); }
 	Row* Find(HTREEITEM item) const noexcept { const auto it = rows.find(item); return it == rows.end() ? nullptr : it->second.get(); }
 	HTREEITEM Handle(std::wstring_view id) const noexcept { const auto it = items.find(id); return it == items.end() ? nullptr : it->second; }
-	void Interaction() { if (options.host.interactionChanged) options.host.interactionChanged(); }
-	void Fault() noexcept
+	void Interaction() { options.host.NotifyInteraction(); }
+	void Finish(Lifetime terminal) noexcept
 	{
-		if (failed || closed) return;
-		failed = true; armed = invoking = 0;
-		if (observed) { options.provider->Unobserve(*this); observed = false; options.provider->Close(); }
-		if (window) ::KillTimer(window, kDeadlineTimer);
+		if (lifetime != Lifetime::Open) return;
+		lifetime = terminal;
+		auto report = options.host.DetachNotifications();
+		armed = invoking = armedActionToken = 0;
+		posted = invokePosted = visible = false;
+		deadlineTimer.Stop();
+		if (std::exchange(observed, false)) {
+			options.provider->Unobserve(*this);
+			options.provider->Close();
+		}
 		scrollbar.Destroy();
-		if (window) ::DestroyWindow(window);
-		if (auto report = std::exchange(options.host.projectionFailed, {})) report();
+		window.reset(nullptr);
+		tree = nullptr;
+		rows.clear(); items.clear(); dirty.clear(); font.Reset();
+		if (terminal == Lifetime::Failed && report) report();
 	}
-	void Close() noexcept
+	void Fault() noexcept { Finish(Lifetime::Failed); }
+	void Close() noexcept { Finish(Lifetime::Closed); }
+	template<class Action>
+	void Project(Action&& update) noexcept
 	{
-		if (closed) return;
-		closed = true;
-		options.host.interactionChanged = {};
-		options.host.projectionFailed = {};
-		if (observed) { options.provider->Unobserve(*this); observed = false; options.provider->Close(); }
-		if (window) ::KillTimer(window, kDeadlineTimer);
-		scrollbar.Destroy();
-		if (window) ::DestroyWindow(window);
-		window = tree = nullptr; rows.clear(); items.clear(); dirty.clear(); font.Reset();
+		if (Usable() && !CallbackBoundary::Try(update)) Fault();
+	}
+	template<class Action>
+	LRESULT Dispatch(Action&& handle) noexcept
+	{
+		return CallbackBoundary::Invoke(handle, [this]() noexcept -> LRESULT { Fault(); return 0; });
 	}
 	bool Initialize()
 	{
-		if (!options.provider || options.provider->Model().IsClosed() || !::IsWindow(options.host.parent)
+		if (!options.provider || options.provider->Model().IsClosed() || !::IsWindow(options.host.Parent())
 			|| options.title.empty() || options.title.size() > 1024) return false;
 		WNDCLASSEXW cls{ sizeof(cls) }; cls.lpfnWndProc = Procedure; cls.hInstance = ::GetModuleHandleW(nullptr);
 		cls.hCursor = ::LoadCursorW(nullptr, IDC_ARROW); cls.lpszClassName = kClass;
 		if (!::RegisterClassExW(&cls) && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
 		INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_TREEVIEW_CLASSES };
 		if (!::InitCommonControlsEx(&controls)) return false;
-		window = ::CreateWindowExW(WS_EX_CONTROLPARENT, kClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-			0, 0, 0, 0, options.host.parent, nullptr, cls.hInstance, this);
-		if (!window) return false;
+		if (!::CreateWindowExW(WS_EX_CONTROLPARENT, kClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+			0, 0, 0, 0, options.host.Parent(), nullptr, cls.hInstance, this) || !window) return false;
 		tree = ::CreateWindowExW(0, WC_TREEVIEWW, options.title.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS
 			| TVS_HASBUTTONS | TVS_LINESATROOT | TVS_FULLROWSELECT | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_INFOTIP | TVS_DISABLEDRAGDROP | TVS_NONEVENHEIGHT,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(1), cls.hInstance, nullptr);
+			0, 0, 0, 0, window, WindowMessage::ChildId(1), cls.hInstance, nullptr);
 		if (!tree || !::SetWindowSubclass(tree, TreeProcedure, kTreeSubclass, reinterpret_cast<DWORD_PTR>(this))) return false;
 		::SendMessageW(tree, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
 		if (!scrollbar.Create(window, tree, [this](int position) {
@@ -186,32 +210,42 @@ public:
 			auto item = TreeView_GetRoot(tree);
 			for (int row = 0; item && row < position; ++row) item = TreeView_GetNextVisible(tree, item);
 			if (item) TreeView_SelectSetFirstVisible(tree, item);
-			scrollbar.Update();
-		})) return false;
+			if (Usable()) scrollbar.Update();
+		}, controls::OverlayScrollbarSource::TargetWindowBar)) return false;
 		observed = options.provider->Observe(*this);
 		if (!observed || !Metrics()) return false;
-		TreeChanged(L""); return true;
+		TreeChanged(L""); return Usable();
 	}
 	bool Metrics()
 	{
 		if (!font.Recreate(theme::ThemeFontKind::Chrome, dpi)) return false;
 		SetWindowFont(tree, font.Get(), FALSE);
 		TreeView_SetItemHeight(tree, Dip(viewcontainer::kViewPaneRowDip, dpi)); TreeView_SetIndent(tree, Dip(kTreeIndentDip, dpi));
-		TreeView_SetBkColor(tree, Surface().ToColorRef()); TreeView_SetTextColor(tree, palette.primaryText.ToColorRef());
+		TreeView_SetBkColor(tree, Surface().ToColorRef()); TreeView_SetTextColor(tree, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		scrollbar.SetDpi(dpi); scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, Surface()));
-		return true;
+		return Usable();
+	}
+	void ScheduleSync() noexcept
+	{
+		if (posted || synchronizing || dirty.empty() || !Usable()) return;
+		posted = ::PostMessageW(window, kSync, 0, 0) != FALSE;
+		if (!posted) Fault();
 	}
 	void TreeChanged(std::wstring_view parentId) noexcept override
 	{
-		if (!Usable()) return;
-		try {
-			if (parentId.empty() || dirty.size() >= kMaximumTreeLoads) { dirty.clear(); dirty.emplace(); }
+		Project([&] {
+			// A nested native notification invalidates any borrowed snapshot.
+			// Finish this dispatch before posting its replacement projection.
+			if (synchronizing || parentId.empty() || dirty.size() >= kMaximumTreeLoads) {
+				dirty.clear();
+				dirty.emplace();
+			}
 			else if (!dirty.contains(L"")) dirty.emplace(parentId);
-			if (!posted) { posted = ::PostMessageW(window, kSync, 0, 0) != FALSE; if (!posted) Fault(); }
-		} catch (...) { Fault(); }
+			ScheduleSync();
+		});
 	}
 	std::wstring Label(const TreeNodeSnapshot& node) const
-	{ return node.item.description.empty() ? node.item.label : node.item.label + L" - " + node.item.description; }
+	{ return node.Item().Description().empty() ? node.Item().Label() : node.Item().Label() + L" - " + node.Item().Description(); }
 	//! The text a failed Retry row appends to the Retry label: a host reason
 	//! resolves through the reason table, a provider message through the exact
 	//! token table, and everything else is the provider's own text.
@@ -230,18 +264,18 @@ public:
 	}
 	std::wstring_view MessageText(const TreeNodeSnapshot& node) const
 	{
-		if (node.reason != TreeFailureReason::ProviderMessage) return FailureText(node.reason);
-		for (const auto& [token, group] : kTokenGroups) if (token == node.message) return TokenText(group);
-		return node.message;
+		if (node.Reason() != TreeFailureReason::ProviderMessage) return FailureText(node.Reason());
+		for (const auto& [token, group] : kTokenGroups) if (token == node.Message()) return TokenText(group);
+		return node.Message();
 	}
 	void Insert(std::unique_ptr<Row> row, HTREEITEM parent, bool hasChildren)
 	{
-		row->token = nextToken++;
 		TVINSERTSTRUCTW insert{}; insert.hParent = parent; insert.hInsertAfter = TVI_LAST;
 		insert.item.mask = TVIF_TEXT | TVIF_CHILDREN;
 		insert.item.pszText = row->label.data(); insert.item.cChildren = hasChildren ? 1 : 0;
 		row->handle = TreeView_InsertItem(tree, &insert);
 		if (!row->handle) { Fault(); return; }
+		if (!Usable()) return;
 		if (row->kind == RowKind::Item) items[row->id] = row->handle;
 		rows.emplace(row->handle, std::move(row));
 	}
@@ -252,31 +286,57 @@ public:
 			if (const auto* row = Find(item); row && row->kind == RowKind::Item) result.push_back(row->id);
 		return result;
 	}
+	bool CurrentProjection() const noexcept { return Usable() && dirty.empty(); }
 	void DeleteChildren(HTREEITEM parent)
 	{
-		while (const auto item = parent == TVI_ROOT ? TreeView_GetRoot(tree) : TreeView_GetChild(tree, parent))
+		while (CurrentProjection()) {
+			const auto item = parent == TVI_ROOT ? TreeView_GetRoot(tree) : TreeView_GetChild(tree, parent);
+			if (!item) return;
 			if (!TreeView_DeleteItem(tree, item)) { Fault(); return; }
+		}
+	}
+	std::wstring StatusLabel(RowKind kind, const TreeNodeSnapshot& node) const
+	{
+		switch (kind) {
+		case RowKind::Loading: return options.loadingText;
+		case RowKind::More: return options.loadMoreText;
+		case RowKind::Retry: {
+			auto label = options.retryText;
+			if (const auto text = MessageText(node); !text.empty()) label += L" - " + std::wstring(text);
+			return label;
+		}
+		case RowKind::Empty: return options.noItemsText;
+		case RowKind::Unrequested: return options.notLoadedText;
+		case RowKind::Stopped: return options.providerUnavailableText;
+		case RowKind::Item: return Label(node);
+		}
+		return {};
 	}
 	void Status(const TreeNodeSnapshot& node, HTREEITEM parent)
 	{
 		for (auto item = parent == TVI_ROOT ? TreeView_GetRoot(tree) : TreeView_GetChild(tree, parent); item;) {
 			const auto next = TreeView_GetNextSibling(tree, item);
-			if (const auto* row = Find(item); row && row->kind != RowKind::Item) TreeView_DeleteItem(tree, item);
+			if (const auto* row = Find(item); row && row->kind != RowKind::Item && !TreeView_DeleteItem(tree, item)) {
+				Fault();
+				return;
+			}
+			if (!CurrentProjection()) return;
 			item = next;
 		}
-		auto row = std::make_unique<Row>(); row->parent = node.item.id;
-		switch (node.state) {
-		case TreeChildrenState::Loading: row->kind = RowKind::Loading; row->label = options.loadingText; break;
-		case TreeChildrenState::Partial: row->kind = RowKind::More; row->label = options.loadMoreText; break;
-		case TreeChildrenState::Failed: row->kind = RowKind::Retry; row->label = options.retryText;
-			if (const auto text = MessageText(node); !text.empty()) row->label += L" - " + std::wstring(text); break;
-		case TreeChildrenState::Empty: row->kind = RowKind::Empty; row->label = options.noItemsText; break;
-		case TreeChildrenState::Unrequested: case TreeChildrenState::Stale: row->kind = RowKind::Unrequested; row->label = options.notLoadedText; break;
-		case TreeChildrenState::Stopped: row->kind = RowKind::Stopped; row->label = options.providerUnavailableText; break;
+		if (!CurrentProjection()) return;
+		RowKind kind;
+		switch (node.State()) {
+		case TreeChildrenState::Loading: kind = RowKind::Loading; break;
+		case TreeChildrenState::Partial: kind = RowKind::More; break;
+		case TreeChildrenState::Failed: kind = RowKind::Retry; break;
+		case TreeChildrenState::Empty:
+			if (parent != TVI_ROOT) return;
+			kind = RowKind::Empty; break;
+		case TreeChildrenState::Unrequested: case TreeChildrenState::Stale: kind = RowKind::Unrequested; break;
+		case TreeChildrenState::Stopped: kind = RowKind::Stopped; break;
 		default: return;
 		}
-		if (node.state == TreeChildrenState::Empty && parent != TVI_ROOT) return;
-		Insert(std::move(row), parent, false);
+		Insert(std::make_unique<Row>(nextToken++, kind, L"", node.Item().Id(), StatusLabel(kind, node)), parent, false);
 	}
 	void RelabelStatusRows()
 	{
@@ -284,22 +344,10 @@ public:
 			if (row->kind == RowKind::Item) continue;
 			const auto* parent = options.provider->Model().Inspect(row->parent);
 			if (!parent) continue;
-			std::wstring label;
-			switch (row->kind) {
-			case RowKind::Loading: label = options.loadingText; break;
-			case RowKind::More: label = options.loadMoreText; break;
-			case RowKind::Retry:
-				label = options.retryText;
-				if (const auto text = MessageText(*parent); !text.empty()) label += L" - " + std::wstring(text);
-				break;
-			case RowKind::Empty: label = options.noItemsText; break;
-			case RowKind::Unrequested: label = options.notLoadedText; break;
-			case RowKind::Stopped: label = options.providerUnavailableText; break;
-			case RowKind::Item: continue;
-			}
-			row->label = std::move(label);
+			row->label = StatusLabel(row->kind, *parent);
 			TVITEMW item{}; item.mask = TVIF_TEXT; item.hItem = handle; item.pszText = row->label.data();
 			if (!TreeView_SetItem(tree, &item)) { Fault(); return; }
+			if (!Usable()) return;
 		}
 		::InvalidateRect(tree, nullptr, FALSE);
 	}
@@ -309,55 +357,70 @@ public:
 		if (!parent) return;
 		const auto parentHandle = id.empty() ? TVI_ROOT : Handle(id);
 		if (!parentHandle) return;
-		if (CurrentChildren(parentHandle) != parent->children) {
+		const auto current = CurrentChildren(parentHandle);
+		if (!CurrentProjection()) return;
+		if (current != parent->Children()) {
 			DeleteChildren(parentHandle);
-			for (const auto& child : parent->children) {
+			if (!CurrentProjection()) return;
+			for (const auto& child : parent->Children()) {
 				const auto* node = options.provider->Model().Inspect(child); if (!node) { Fault(); return; }
-				auto row = std::make_unique<Row>(); row->id = child; row->parent = std::wstring(id); row->label = Label(*node);
-				Insert(std::move(row), parentHandle, node->item.collapsibleState != TreeItemCollapsibleState::None);
-				if (!Usable()) return;
+				auto row = std::make_unique<Row>(nextToken++, RowKind::Item, child, std::wstring(id), Label(*node));
+				Insert(std::move(row), parentHandle, node->Item().CollapsibleState() != TreeItemCollapsibleState::None);
+				if (!CurrentProjection()) return;
 			}
 		}
-		for (const auto& child : parent->children) {
+		for (const auto& child : parent->Children()) {
 			const auto* node = options.provider->Model().Inspect(child);
 			const auto item = Handle(child); auto* row = Find(item);
 			if (!node || !row) { Fault(); return; }
 			row->label = Label(*node);
 			TVITEMW value{}; value.mask = TVIF_TEXT | TVIF_CHILDREN; value.hItem = item; value.pszText = row->label.data();
-			value.cChildren = node->item.collapsibleState != TreeItemCollapsibleState::None ? 1 : 0;
+			value.cChildren = node->Item().CollapsibleState() != TreeItemCollapsibleState::None ? 1 : 0;
 			if (!TreeView_SetItem(tree, &value)) { Fault(); return; }
-			if (node->item.collapsibleState == TreeItemCollapsibleState::None) DeleteChildren(item);
-			else if (node->expanded) SyncBranch(child);
-			TreeView_Expand(tree, item, node->expanded ? TVE_EXPAND : TVE_COLLAPSE);
+			if (!CurrentProjection()) return;
+			if (node->Item().CollapsibleState() == TreeItemCollapsibleState::None) DeleteChildren(item);
+			else if (node->Expanded()) SyncBranch(child);
+			if (!CurrentProjection()) return;
+			TreeView_Expand(tree, item, node->Expanded() ? TVE_EXPAND : TVE_COLLAPSE);
+			if (!CurrentProjection()) return;
 		}
 		Status(*parent, parentHandle);
 	}
 	void Deadline()
 	{
-		::KillTimer(window, kDeadlineTimer);
+		deadlineTimer.Stop();
+		if (!Usable()) return;
 		if (const auto deadline = options.provider->NextDeadline()) {
 			const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - Now()).count();
-			if (!::SetTimer(window, kDeadlineTimer, static_cast<UINT>(std::clamp<std::int64_t>(milliseconds + 1, 1, 30001)), nullptr)) Fault();
+			if (!deadlineTimer.Arm(window, kDeadlineTimer, static_cast<UINT>(std::clamp<std::int64_t>(milliseconds + 1, 1, 30001)), nullptr)) Fault();
 		}
 	}
 	void Synchronize()
 	{
+		if (synchronizing) return;
 		posted = false;
+		const auto batch = std::exchange(dirty, {});
+		synchronizing = true;
+		struct Guard final {
+			Impl& owner;
+			~Guard() { owner.synchronizing = false; owner.ScheduleSync(); }
+		} guard{ *this };
 		const auto first = TreeView_GetFirstVisible(tree); const auto* firstRow = Find(first);
 		const std::wstring anchor = firstRow ? firstRow->id : L"";
-		synchronizing = true;
-		struct Guard final { bool& flag; ~Guard() { flag = false; } } guard{ synchronizing };
-		if (dirty.contains(L"")) SyncBranch(L"");
-		else for (const auto& id : dirty) {
+		if (!CurrentProjection()) return;
+		if (batch.contains(L"")) SyncBranch(L"");
+		else for (const auto& id : batch) {
 			if (!Handle(id)) { SyncBranch(L""); break; }
 			SyncBranch(id);
-			if (const auto* node = options.provider->Model().Inspect(id)) TreeView_Expand(tree, Handle(id), node->expanded ? TVE_EXPAND : TVE_COLLAPSE);
+			if (!CurrentProjection()) return;
+			if (const auto* node = options.provider->Model().Inspect(id)) TreeView_Expand(tree, Handle(id), node->Expanded() ? TVE_EXPAND : TVE_COLLAPSE);
+			if (!CurrentProjection()) return;
 		}
-		dirty.clear();
-		if (!Usable()) return;
+		if (!CurrentProjection()) return;
 		const auto selection = options.provider->Model().Selection();
 		const auto selected = Handle(selection);
 		if (selected != TreeView_GetSelection(tree)) TreeView_SelectItem(tree, selected);
+		if (!CurrentProjection()) return;
 		if (!anchor.empty()) if (auto item = Handle(anchor)) {
 			// Restoring a now-hidden child with TVGN_FIRSTVISIBLE silently
 			// expands its ancestors. Anchor to the collapsed parent instead.
@@ -365,7 +428,10 @@ public:
 				if (!(TreeView_GetItemState(tree, parent, TVIS_EXPANDED) & TVIS_EXPANDED)) item = parent;
 			TreeView_SelectSetFirstVisible(tree, item);
 		}
-			scrollbar.Update(); ::InvalidateRect(tree, nullptr, FALSE); Deadline();
+		if (!CurrentProjection()) return;
+		scrollbar.Update();
+		if (Usable()) ::InvalidateRect(tree, nullptr, FALSE);
+		Deadline();
 	}
 	Row* Hit(POINT point, bool activationOnly) const noexcept
 	{
@@ -373,7 +439,7 @@ public:
 		if (activationOnly && !(hit.flags & (TVHT_ONITEMLABEL | TVHT_ONITEMICON | TVHT_ONITEMRIGHT))) return nullptr;
 		return Find(item);
 	}
-	void QueueInvoke(Row* row, bool explicitExpand = false)
+	void QueueInvoke(const Row* row, bool explicitExpand = false)
 	{
 		if (!row || (row->kind != RowKind::Item && row->kind != RowKind::More && row->kind != RowKind::Retry)) return;
 		invoking = row->token;
@@ -430,8 +496,8 @@ public:
 			else if (kind == RowKind::Retry) (void)options.provider->Retry(parent, Now());
 			else {
 				const auto* node = options.provider->Model().Inspect(id);
-				if (node && node->item.commandId.empty() && (invokeExpand || options.expandOnSingleClick) && node->item.collapsibleState != TreeItemCollapsibleState::None)
-					(void)options.provider->SetExpanded(id, !node->expanded, Now());
+				if (node && node->Item().CommandId().empty() && (invokeExpand || options.expandOnSingleClick) && node->Item().CollapsibleState() != TreeItemCollapsibleState::None)
+					(void)options.provider->SetExpanded(id, !node->Expanded(), Now());
 				else (void)options.provider->Execute(id);
 			}
 			return;
@@ -443,30 +509,33 @@ public:
 		RECT line{}; if (!TreeView_GetItemRect(tree, item, &line, FALSE)) return;
 		RECT text{}; if (!TreeView_GetItemRect(tree, item, &text, TRUE)) return;
 		RECT client{}; ::GetClientRect(tree, &client); line.left = client.left; line.right = client.right;
+		// Resolve allocating action data before selecting owned resources into the caller's DC.
+		const auto actions = Actions(item);
+		if (!Usable()) return;
 		const bool selected = (draw.nmcd.uItemState & CDIS_SELECTED) != 0, focused = ::GetFocus() == tree;
-		Fill(draw.nmcd.hdc, line, (selected ? focused ? palette.accent : palette.raised : hover == item ? palette.raised : Surface()).ToColorRef());
+		Fill(draw.nmcd.hdc, line, (selected ? focused ? palette.Color(theme::ColorRole::Accent) : palette.Color(theme::ColorRole::Raised) : hover == item ? palette.Color(theme::ColorRole::Raised) : Surface()).ToColorRef());
 		const auto oldFont = ::SelectObject(draw.nmcd.hdc, font.Get()); const auto oldMode = ::SetBkMode(draw.nmcd.hdc, TRANSPARENT);
-		const auto main = selected && focused ? palette.highlightText : palette.primaryText;
-		const auto secondary = selected && focused ? palette.highlightText : palette.descriptionText;
+		const auto main = selected && focused ? palette.Color(theme::ColorRole::HighlightText) : palette.Color(theme::ColorRole::PrimaryText);
+		const auto secondary = selected && focused ? palette.Color(theme::ColorRole::HighlightText) : palette.Color(theme::ColorRole::DescriptionText);
 		std::wstring_view label = row->label, description;
 		if (row->kind == RowKind::Item) {
 			if (const auto* node = options.provider->Model().Inspect(row->id)) {
-				label = node->item.label;
-				description = node->item.description;
-				if (node->item.collapsibleState != TreeItemCollapsibleState::None) {
+				label = node->Item().Label();
+				description = node->Item().Description();
+				if (node->Item().CollapsibleState() != TreeItemCollapsibleState::None) {
 					// Match the Explorer's optical size and keep the glyph in the native hit region.
 					const int size = Dip(kTreeIndentDip, dpi);
 					const LONG top = line.top + (line.bottom - line.top - size) / 2;
 					const LONG right = text.left - Dip(kTwistieGapDip, dpi);
 					viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, { right - size, top, right, top + size },
-						node->expanded ? L"chevron-down" : L"chevron-right", main.ToColorRef());
+						node->Expanded() ? L"chevron-down" : L"chevron-right", main.ToColorRef());
 				}
 				// The native label rectangle still owns the row depth and hit testing.
 				text.left += Dip(kTreeContentInsetDip, dpi);
-				if (!node->item.icon.empty()) {
+				if (!node->Item().Icon().empty()) {
 					const int side = Dip(viewcontainer::kViewPaneIconDip, dpi);
 					const LONG top = line.top + (line.bottom - line.top - side) / 2;
-					viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, { text.left, top, text.left + side, top + side }, node->item.icon, main.ToColorRef());
+					viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, { text.left, top, text.left + side, top + side }, node->Item().Icon(), main.ToColorRef());
 					text.left += side + Dip(kLabelGapDip, dpi);
 				}
 			}
@@ -474,7 +543,7 @@ public:
 		text.top = line.top;
 		text.bottom = line.bottom;
 		text.right = client.right - Dip(kRowRightInsetDip, dpi);
-		if (const auto actions = Actions(item); !actions.empty()) {
+		if (!actions.empty()) {
 			for (const auto& [rect, action] : actions)
 				viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, rect, action.Icon(), main.ToColorRef());
 			text.right = actions.front().first.left - Dip(kInlineActionGapDip, dpi);
@@ -496,7 +565,7 @@ public:
 		}
 		::SetTextColor(draw.nmcd.hdc, oldColor); ::SetBkMode(draw.nmcd.hdc, oldMode); ::SelectObject(draw.nmcd.hdc, oldFont);
 	}
-	LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam)
+	LRESULT Message(UINT message, WindowMessage::Word wParam, WindowMessage::Long lParam)
 	{
 		if (message == WM_PAINT || message == WM_PRINTCLIENT) {
 			PAINTSTRUCT paint{}; const auto dc = message == WM_PAINT ? ::BeginPaint(window, &paint) : reinterpret_cast<HDC>(wParam);
@@ -506,7 +575,7 @@ public:
 		if (!Usable()) return ::DefWindowProcW(window, message, wParam, lParam);
 		if (message == kSync) { Synchronize(); return 0; }
 		if (message == kInvoke) { Invoke(); return 0; }
-		if (message == WM_TIMER && wParam == kDeadlineTimer) { ::KillTimer(window, kDeadlineTimer); options.provider->Pump(Now()); Deadline(); return 0; }
+		if (message == WM_TIMER && deadlineTimer.Matches(wParam)) { deadlineTimer.Stop(); options.provider->Pump(Now()); Deadline(); return 0; }
 		if (message == WM_NOTIFY) {
 			const auto* notice = reinterpret_cast<const NMHDR*>(lParam); if (!notice || notice->hwndFrom != tree) return 0;
 			if (notice->code == TVN_DELETEITEMW) {
@@ -525,7 +594,7 @@ public:
 				const auto* row = Find(tip->hItem);
 				if (row && tip->cchTextMax > 0) {
 					const auto* node = row->kind == RowKind::Item ? options.provider->Model().Inspect(row->id) : nullptr;
-					const auto& text = node && !node->item.tooltip.empty() ? node->item.tooltip : row->label;
+					const auto& text = node && !node->Item().Tooltip().empty() ? node->Item().Tooltip() : row->label;
 					::wcsncpy_s(tip->pszText, static_cast<std::size_t>(tip->cchTextMax), text.c_str(), _TRUNCATE);
 				}
 				return 0;
@@ -545,20 +614,41 @@ public:
 		}
 		return ::DefWindowProcW(window, message, wParam, lParam);
 	}
-	static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept
+	static LRESULT CALLBACK Procedure(WindowMessage::Handle window, UINT message, WindowMessage::Word wParam, WindowMessage::Long lParam) noexcept
 	{
 		auto* state = reinterpret_cast<Impl*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
-		if (message == WM_NCCREATE) { state = static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams); state->window = window; ::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state)); }
+		if (message == WM_NCCREATE) {
+			state = static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
+			if (!state) return FALSE;
+			::SetLastError(ERROR_SUCCESS);
+			if (!::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state))
+				&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
+			state->window = window;
+		}
 		if (!state) return ::DefWindowProcW(window, message, wParam, lParam);
-		if (message == WM_NCDESTROY) { state->window = nullptr; ::SetWindowLongPtrW(window, GWLP_USERDATA, 0); if (!state->closed) state->Fault(); return ::DefWindowProcW(window, message, wParam, lParam); }
-		try { return state->Message(message, wParam, lParam); } catch (...) { state->Fault(); return 0; }
+		if (message == WM_DESTROY || message == WM_NCDESTROY) {
+			(void)state->window.release();
+			if (message == WM_NCDESTROY) {
+				::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+				state->Fault();
+			}
+			return ::DefWindowProcW(window, message, wParam, lParam);
+		}
+		if (!state->window) return ::DefWindowProcW(window, message, wParam, lParam);
+		return state->Dispatch([&] { return state->Message(message, wParam, lParam); });
 	}
-	static LRESULT CALLBACK TreeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data) noexcept
+	static LRESULT CALLBACK TreeProcedure(WindowMessage::Handle window, UINT message, WindowMessage::Word wParam,
+		WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data) noexcept
 	{
 		auto& state = *reinterpret_cast<Impl*>(data);
-		if (message == WM_NCDESTROY) { ::RemoveWindowSubclass(window, TreeProcedure, kTreeSubclass); state.tree = nullptr; if (!state.closed) state.Fault(); return ::DefSubclassProc(window, message, wParam, lParam); }
+		if (message == WM_NCDESTROY) {
+			::RemoveWindowSubclass(window, TreeProcedure, kTreeSubclass);
+			state.tree = nullptr;
+			state.Fault();
+			return ::DefSubclassProc(window, message, wParam, lParam);
+		}
 		if (!state.Usable()) return ::DefSubclassProc(window, message, wParam, lParam);
-		try {
+		return state.Dispatch([&]() -> LRESULT {
 			// TVM_EXPAND stops notifying after TVIS_EXPANDEDONCE. Intercept
 			// external/native-accessibility requests before that silent path so
 			// every repetition still updates the authoritative model.
@@ -566,7 +656,7 @@ public:
 				const auto* row = state.Find(reinterpret_cast<HTREEITEM>(lParam));
 				if (!row || row->kind != RowKind::Item || (wParam != TVE_EXPAND && wParam != TVE_COLLAPSE && wParam != TVE_TOGGLE)) return FALSE;
 				const auto* node = state.options.provider->Model().Inspect(row->id); if (!node) return FALSE;
-				const bool expand = wParam == TVE_TOGGLE ? !node->expanded : wParam == TVE_EXPAND;
+				const bool expand = wParam == TVE_TOGGLE ? !node->Expanded() : wParam == TVE_EXPAND;
 				const auto result = state.options.provider->SetExpanded(row->id, expand, Now());
 				return result == TreeResult::Applied || result == TreeResult::Unchanged;
 			}
@@ -614,10 +704,11 @@ public:
 				state.Interaction();
 			}
 			if (message == WM_SETFOCUS || message == WM_KILLFOCUS) { ::InvalidateRect(window, nullptr, FALSE); state.Interaction(); }
+			if (!state.Usable()) return 0;
 			const auto result = ::DefSubclassProc(window, message, wParam, lParam);
-			if (message == WM_MOUSEWHEEL || message == WM_VSCROLL || message == WM_KEYDOWN || message == WM_SIZE) state.scrollbar.Update();
+			if (state.Usable() && (message == WM_MOUSEWHEEL || message == WM_VSCROLL || message == WM_KEYDOWN || message == WM_SIZE)) state.scrollbar.Update();
 			return result;
-		} catch (...) { state.Fault(); return 0; }
+		});
 	}
 };
 
@@ -625,66 +716,83 @@ CSenpTreeView::CSenpTreeView(SenpTreeViewOptions options) : m_impl(std::make_uni
 CSenpTreeView::~CSenpTreeView() = default;
 std::unique_ptr<CSenpTreeView> CSenpTreeView::Create(SenpTreeViewOptions options) noexcept
 {
-	try { auto result = std::unique_ptr<CSenpTreeView>(new CSenpTreeView(std::move(options))); return result->m_impl->Initialize() ? std::move(result) : nullptr; }
-	catch (...) { return {}; }
+	// The local conversion has private constructor access. Copy elision builds
+	// the non-movable view directly in its unique owner's storage.
+	struct Construct final {
+		SenpTreeViewOptions& options;
+		operator CSenpTreeView() && { return CSenpTreeView(std::move(options)); }
+	};
+	return CallbackBoundary::Invoke([&]() -> std::unique_ptr<CSenpTreeView> {
+		auto result = std::make_unique<CSenpTreeView>(Construct{ options });
+		if (!result->m_impl->Initialize()) return {};
+		return result;
+	}, []() noexcept { return std::unique_ptr<CSenpTreeView>{}; });
 }
-HWND CSenpTreeView::Window() const noexcept { return m_impl->window; }
-HWND CSenpTreeView::TreeWindow() const noexcept { return m_impl->tree; }
+WindowMessage::Handle CSenpTreeView::Window() const noexcept { return m_impl->window.get(); }
+WindowMessage::Handle CSenpTreeView::TreeWindow() const noexcept { return m_impl->tree; }
 bool CSenpTreeView::IsUsable() const noexcept { return m_impl->Usable(); }
 void CSenpTreeView::SetLocalizedStatusText(std::wstring loading, std::wstring loadMore,
 	std::wstring retry, std::wstring noItems, std::wstring notLoaded,
 	std::wstring providerUnavailable) noexcept
 {
-	if (!m_impl->Usable()) return;
-	try {
-		auto& options = m_impl->options;
-		options.loadingText = std::move(loading); options.loadMoreText = std::move(loadMore);
-		options.retryText = std::move(retry); options.noItemsText = std::move(noItems);
-		options.notLoadedText = std::move(notLoaded); options.providerUnavailableText = std::move(providerUnavailable);
+	m_impl->Project([&] {
+		m_impl->options.SetLocalizedStatusText(std::move(loading), std::move(loadMore), std::move(retry),
+			std::move(noItems), std::move(notLoaded), std::move(providerUnavailable));
 		m_impl->RelabelStatusRows();
-	} catch (...) { m_impl->Fault(); }
+	});
 }
 void CSenpTreeView::SetLocalizedFailureText(std::array<std::wstring, kTreeFailureReasonCount> reasons,
 	std::array<std::wstring, kTreeTokenTextCount> tokens) noexcept
 {
-	if (!m_impl->Usable()) return;
-	try {
-		m_impl->options.failureTexts = std::move(reasons);
-		m_impl->options.tokenTexts = std::move(tokens);
+	m_impl->Project([&] {
+		m_impl->options.SetLocalizedFailureText(std::move(reasons), std::move(tokens));
 		m_impl->RelabelStatusRows();
-	} catch (...) { m_impl->Fault(); }
+	});
 }
 void CSenpTreeView::Layout(const RECT& bounds, unsigned int dpi) noexcept
 {
-	auto& state = *m_impl; if (!state.Usable()) return;
-	if (dpi > 768 || bounds.right < bounds.left || bounds.bottom < bounds.top
-		|| bounds.right - static_cast<std::int64_t>(bounds.left) > 1000000 || bounds.bottom - static_cast<std::int64_t>(bounds.top) > 1000000) { state.Fault(); return; }
-	try {
+	auto& state = *m_impl;
+	state.Project([&] {
+		if (dpi > 768 || bounds.right < bounds.left || bounds.bottom < bounds.top
+			|| bounds.right - static_cast<std::int64_t>(bounds.left) > 1000000
+			|| bounds.bottom - static_cast<std::int64_t>(bounds.top) > 1000000) { state.Fault(); return; }
 		const auto next = dpi ? dpi : 96;
 		if (state.dpi != next) { state.dpi = next; if (!state.Metrics()) { state.Fault(); return; } }
 		const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
 		if (!::SetWindowPos(state.window, nullptr, bounds.left, bounds.top, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
-			|| !::SetWindowPos(state.tree, nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE)) { state.Fault(); return; }
-		state.scrollbar.Update(); ::InvalidateRect(state.tree, nullptr, FALSE);
-	} catch (...) { state.Fault(); }
+			|| !state.Usable() || !::SetWindowPos(state.tree, nullptr, 0, 0, width, height, SWP_NOZORDER | SWP_NOACTIVATE)) {
+			state.Fault();
+			return;
+		}
+		if (state.Usable()) state.scrollbar.Update();
+		if (state.Usable()) ::InvalidateRect(state.tree, nullptr, FALSE);
+	});
 }
 void CSenpTreeView::SetVisible(bool visible) noexcept
 {
-	auto& state = *m_impl; if (!state.Usable()) return;
-	try { state.visible = visible; state.options.provider->SetVisible(visible, Now()); ::ShowWindow(state.window, visible ? SW_SHOWNOACTIVATE : SW_HIDE); state.Deadline(); }
-	catch (...) { state.Fault(); }
+	auto& state = *m_impl;
+	state.Project([&] {
+		state.visible = visible;
+		state.options.provider->SetVisible(visible, Now());
+		if (state.Usable()) ::ShowWindow(state.window, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+		state.Deadline();
+	});
 }
 void CSenpTreeView::SetPalette(const theme::ThemePalette& palette, layout::EViewContainerLocation location) noexcept
 {
-	auto& state = *m_impl; if (!state.Usable()) return;
-	state.palette = palette; state.location = location;
-	try { if (!state.Metrics()) { state.Fault(); return; } state.scrollbar.Update(); ::InvalidateRect(state.tree, nullptr, FALSE); ::InvalidateRect(state.window, nullptr, FALSE); }
-	catch (...) { state.Fault(); }
+	auto& state = *m_impl;
+	state.Project([&] {
+		state.palette = palette; state.location = location;
+		if (!state.Metrics()) { state.Fault(); return; }
+		state.scrollbar.Update();
+		if (!state.Usable()) return;
+		::InvalidateRect(state.tree, nullptr, FALSE); ::InvalidateRect(state.window, nullptr, FALSE);
+	});
 }
 bool CSenpTreeView::Focus() noexcept
 {
 	if (!m_impl->Usable() || !m_impl->visible || !::IsWindowVisible(m_impl->tree)) return false;
-	::SetFocus(m_impl->tree); return ::GetFocus() == m_impl->tree;
+	::SetFocus(m_impl->tree); return m_impl->Usable() && ::GetFocus() == m_impl->tree;
 }
 bool CSenpTreeView::PreTranslate(MSG&) noexcept { return false; }
 void CSenpTreeView::Close() noexcept { m_impl->Close(); }

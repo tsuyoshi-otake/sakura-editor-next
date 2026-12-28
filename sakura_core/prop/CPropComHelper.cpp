@@ -52,38 +52,19 @@ static const DWORD p_helpids[] = {	//10600
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropHelper::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropHelper::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 /* Helper メッセージ処理 */
-INT_PTR CPropHelper::DispatchEvent(
-	HWND	hwndDlg,	// handle to dialog box
-	UINT	uMsg,		// message
-	WPARAM	wParam,		// first message parameter
-	LPARAM	lParam 		// second message parameter
-)
+INT_PTR CPropHelper::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD		wNotifyCode;
 	WORD		wID;
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Helper */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 		/* 外部ヘルプ１ */
@@ -166,7 +147,6 @@ INT_PTR CPropHelper::DispatchEvent(
 		}
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 //		switch( idCtrl ){
 //		case ???????:
 //			return 0L;
@@ -182,7 +162,7 @@ INT_PTR CPropHelper::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_HELPER;
+				ActivatePage(ID_PROPCOM_PAGENUM_HELPER);
 				return TRUE;
 			default:
 				break;
@@ -199,20 +179,8 @@ INT_PTR CPropHelper::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 
 	case WM_DESTROY:
@@ -229,7 +197,7 @@ INT_PTR CPropHelper::DispatchEvent(
 }
 
 /* ダイアログデータの設定 Helper */
-void CPropHelper::SetData( HWND hwndDlg )
+void CPropHelper::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 補完候補決定キー */
 	::CheckDlgButton( hwndDlg, IDC_CHECK_m_bHokanKey_RETURN, m_Common.m_sHelper.m_bHokanKey_RETURN );	//VK_RETURN 補完決定キーが有効/無効
@@ -254,7 +222,7 @@ void CPropHelper::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 Helper */
-int CPropHelper::GetData( HWND hwndDlg )
+void CPropHelper::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 補完候補決定キー */
 	m_Common.m_sHelper.m_bHokanKey_RETURN = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_m_bHokanKey_RETURN );//VK_RETURN 補完決定キーが有効/無効
@@ -273,6 +241,4 @@ int CPropHelper::GetData( HWND hwndDlg )
 	//migemo dict
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_MIGEMO_DLL, m_Common.m_sHelper.m_szMigemoDll, int(std::size(m_Common.m_sHelper.m_szMigemoDll)));
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_MIGEMO_DICT, m_Common.m_sHelper.m_szMigemoDict, int(std::size(m_Common.m_sHelper.m_szMigemoDict)));
-
-	return TRUE;
 }

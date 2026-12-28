@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <utility>
 
 namespace workbench::scm {
 namespace {
@@ -84,39 +85,33 @@ std::vector<std::wstring> MakeGitHistoryArguments(std::size_t maximumCount)
 std::vector<GitHistoryRef> ParseGitHistoryRefs(std::wstring_view decorations)
 {
 	std::vector<GitHistoryRef> refs;
-	for (const auto part : Split(decorations, L',')) {
+	const auto parts = Split(decorations, L',');
+	refs.reserve(parts.size());
+	for (const auto part : parts) {
 		auto name = Trim(part);
 		if (name.empty()) continue;
-		GitHistoryRef ref;
 		// `HEAD -> main` is one decoration naming the checked-out branch. Upstream
 		// badges that branch as the current one, so the arrow is what carries the
 		// distinction and must not be dropped with the prefix.
 		if (const auto arrow = name.find(L" -> "); arrow != std::wstring_view::npos
 			&& name.substr(0, arrow) == L"HEAD") {
-			ref.kind = EGitHistoryRefKind::Head;
-			ref.name = std::wstring(Trim(name.substr(arrow + 4)));
-			refs.push_back(std::move(ref));
+			refs.emplace_back(EGitHistoryRefKind::Head, std::wstring(Trim(name.substr(arrow + 4))));
 			continue;
 		}
 		if (name.starts_with(L"tag: ")) {
-			ref.kind = EGitHistoryRefKind::Tag;
-			ref.name = std::wstring(Trim(name.substr(5)));
-			refs.push_back(std::move(ref));
+			refs.emplace_back(EGitHistoryRefKind::Tag, std::wstring(Trim(name.substr(5))));
 			continue;
 		}
 		if (name == L"HEAD") {
 			// A detached HEAD decorates the commit by itself.
-			ref.kind = EGitHistoryRefKind::Head;
-			ref.name = L"HEAD";
-			refs.push_back(std::move(ref));
+			refs.emplace_back(EGitHistoryRefKind::Head, L"HEAD");
 			continue;
 		}
 		// git's decoration list carries short names only, so a name with a slash
 		// is a remote-tracking branch (`origin/main`) and one without is local.
-		ref.kind = name.find(L'/') == std::wstring_view::npos
+		const auto kind = name.find(L'/') == std::wstring_view::npos
 			? EGitHistoryRefKind::LocalBranch : EGitHistoryRefKind::RemoteBranch;
-		ref.name = std::wstring(name);
-		refs.push_back(std::move(ref));
+		refs.emplace_back(kind, std::wstring(name));
 	}
 	return refs;
 }
@@ -125,7 +120,9 @@ std::vector<GitHistoryItem> ParseGitHistory(std::string_view bytes)
 {
 	std::vector<GitHistoryItem> items;
 	const std::wstring text = ToWide(bytes);
-	for (auto record : Split(text, kGitHistoryRecordSeparator)) {
+	const auto records = Split(text, kGitHistoryRecordSeparator);
+	items.reserve(records.size());
+	for (auto record : records) {
 		record = Trim(record);
 		if (record.empty()) continue;
 		const auto fields = Split(record, kGitHistoryFieldSeparator);
@@ -133,26 +130,20 @@ std::vector<GitHistoryItem> ParseGitHistory(std::string_view bytes)
 		// with fewer is not a commit we can describe, and guessing which field is
 		// missing would attach a subject to the wrong commit.
 		if (fields.size() < 8) continue;
-		GitHistoryItem item;
-		item.id = std::wstring(Trim(fields[0]));
-		if (item.id.empty()) continue;
+		const auto id = Trim(fields[0]);
+		if (id.empty()) continue;
+		std::vector<std::wstring> parents;
 		for (const auto parent : Split(fields[1], L' ')) {
 			const auto trimmed = Trim(parent);
-			if (!trimmed.empty()) item.parentIds.emplace_back(trimmed);
+			if (!trimmed.empty()) parents.emplace_back(trimmed);
 		}
-		item.refs = ParseGitHistoryRefs(fields[2]);
-		item.authorName = std::wstring(Trim(fields[3]));
-		item.authorEmail = std::wstring(Trim(fields[4]));
-		item.authorTimestamp = ParseTimestamp(fields[5]);
-		// The subject is the last field and is taken verbatim: only its record
-		// separator was removed, so a subject containing a space or a colon
-		// survives unchanged.
-		item.subject = std::wstring(fields[6]);
-		// `%B` keeps git's trailing newline; the clipboard payload upstream copies
-		// does not, and `Trim` is what removes it without touching the blank lines
-		// inside the body.
-		item.message = std::wstring(Trim(fields[7]));
-		items.push_back(std::move(item));
+		// Keep the subject verbatim, including spaces and colons. Trim only
+		// the outer whitespace on %B for the clipboard; blank lines inside
+		// the body belong to the commit message.
+		items.emplace_back(std::wstring(id), std::move(parents),
+			std::wstring(fields[6]), std::wstring(Trim(fields[7])),
+			std::wstring(Trim(fields[3])), std::wstring(Trim(fields[4])),
+			ParseTimestamp(fields[5]), ParseGitHistoryRefs(fields[2]));
 	}
 	return items;
 }
@@ -175,18 +166,13 @@ std::string BuildGitHistoryItemArguments(std::wstring_view historyItemId)
 
 std::optional<std::wstring> ParseGitHistoryItemArguments(std::string_view argumentsJson)
 {
-	std::size_t begin = 0;
-	while (begin < argumentsJson.size() && (argumentsJson[begin] == ' ' || argumentsJson[begin] == '\t'
-		|| argumentsJson[begin] == '\r' || argumentsJson[begin] == '\n')) {
-		++begin;
-	}
-	std::size_t end = argumentsJson.size();
-	while (end > begin && (argumentsJson[end - 1] == ' ' || argumentsJson[end - 1] == '\t'
-		|| argumentsJson[end - 1] == '\r' || argumentsJson[end - 1] == '\n')) {
-		--end;
-	}
-	if (end - begin < 3 || argumentsJson[begin] != '"' || argumentsJson[end - 1] != '"') return std::nullopt;
-	const std::string_view id = argumentsJson.substr(begin + 1, end - begin - 2);
+	constexpr std::string_view whitespace = " \t\r\n";
+	const auto begin = argumentsJson.find_first_not_of(whitespace);
+	if (begin == std::string_view::npos) return std::nullopt;
+	const auto end = argumentsJson.find_last_not_of(whitespace);
+	const auto quoted = argumentsJson.substr(begin, end - begin + 1);
+	if (quoted.size() < 3 || quoted.front() != '"' || quoted.back() != '"') return std::nullopt;
+	const auto id = quoted.substr(1, quoted.size() - 2);
 	const auto hexadecimal = [](char character) {
 		return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f')
 			|| (character >= 'A' && character <= 'F');
@@ -199,7 +185,6 @@ std::vector<ScmGraphRow> BuildScmHistoryGraph(const std::vector<GitHistoryItem>&
 {
 	std::vector<ScmGraphRow> rows;
 	rows.reserve(items.size());
-	std::vector<ScmGraphSwimlane> inputSwimlanes;
 	std::size_t nextColorIndex = 0;
 	const auto takeColor = [&nextColorIndex]() {
 		const std::size_t color = nextColorIndex % kScmGraphColorCount;
@@ -208,10 +193,11 @@ std::vector<ScmGraphRow> BuildScmHistoryGraph(const std::vector<GitHistoryItem>&
 	};
 
 	for (const auto& item : items) {
-		ScmGraphRow row;
-		row.inputSwimlanes = inputSwimlanes;
-
+		const auto inputSwimlanes = ScmGraphRow::InputSwimlanes(rows);
 		std::vector<ScmGraphSwimlane> outputSwimlanes;
+		outputSwimlanes.reserve(inputSwimlanes.size() + item.parentIds.size());
+		std::size_t circleLane = 0;
+		std::size_t circleColorIndex = 0;
 		bool circleFound = false;
 		bool firstParentPlaced = false;
 		for (std::size_t index = 0; index < inputSwimlanes.size(); ++index) {
@@ -219,8 +205,8 @@ std::vector<ScmGraphRow> BuildScmHistoryGraph(const std::vector<GitHistoryItem>&
 			if (lane.id != item.id) { outputSwimlanes.push_back(lane); continue; }
 			if (!circleFound) {
 				circleFound = true;
-				row.circleLane = index;
-				row.circleColorIndex = lane.colorIndex;
+				circleLane = index;
+				circleColorIndex = lane.colorIndex;
 			}
 			// The first lane waiting for this commit continues into its first
 			// parent; any further lane waiting for the same commit is a merge
@@ -232,26 +218,23 @@ std::vector<ScmGraphRow> BuildScmHistoryGraph(const std::vector<GitHistoryItem>&
 				// second copy on the next row to draw the branch's connector into
 				// the shared parent. Removing it leaves the branch line cut off at
 				// the child commit.
-				outputSwimlanes.push_back(ScmGraphSwimlane{ item.parentIds.front(), lane.colorIndex });
+				outputSwimlanes.emplace_back(item.parentIds.front(), lane.colorIndex);
 			}
 		}
 		if (!circleFound) {
 			// Nothing was waiting for this commit, so it starts its own lane at the
 			// right-hand end: a tip that no already-drawn commit descends from.
-			row.circleLane = outputSwimlanes.size();
-			row.circleColorIndex = takeColor();
+			circleLane = outputSwimlanes.size();
+			circleColorIndex = takeColor();
 			if (!item.parentIds.empty()) {
-				firstParentPlaced = true;
-				outputSwimlanes.push_back(ScmGraphSwimlane{ item.parentIds.front(), row.circleColorIndex });
+				outputSwimlanes.emplace_back(item.parentIds.front(), circleColorIndex);
 			}
 		}
 		for (std::size_t parent = 1; parent < item.parentIds.size(); ++parent) {
-			outputSwimlanes.push_back(ScmGraphSwimlane{ item.parentIds[parent], takeColor() });
+			outputSwimlanes.emplace_back(item.parentIds[parent], takeColor());
 		}
 
-		row.outputSwimlanes = outputSwimlanes;
-		inputSwimlanes = std::move(outputSwimlanes);
-		rows.push_back(std::move(row));
+		rows.emplace_back(std::move(outputSwimlanes), circleLane, circleColorIndex);
 	}
 	return rows;
 }

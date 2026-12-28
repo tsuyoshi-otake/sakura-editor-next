@@ -10,6 +10,11 @@
 #pragma once
 
 #include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 
 /*!
  * @brief 画面 DPI スケーリング
@@ -58,105 +63,82 @@ void	DpiUnscaleRect(LPRECT lprc);
 LONG	DpiPointsToPixels(LONG pt, LONG ptMag = 1);
 LONG	DpiPixelsToPoints(LONG px, LONG ptMag = 1);
 
-void ActivateFrameWindow(HWND hwnd);	/* アクティブにする */
+void ActivateFrameWindow(cxx::WindowMessage::Handle hwnd);	/* アクティブにする */
 
 /*
 ||	処理中のユーザー操作を可能にする
 ||	ブロッキングフック(?)(メッセージ配送)
 */
-BOOL BlockingHook( HWND hwndDlgCancel );
+BOOL BlockingHook( cxx::WindowMessage::Handle hwndDlgCancel );
 
 constexpr int GA_ROOTOWNER2 = 100;
 
-HWND MyGetAncestor( HWND hWnd, UINT gaFlags );	// 指定したウィンドウの祖先のハンドルを取得する	// 2007.07.01 ryoji
+cxx::WindowMessage::Handle MyGetAncestor( cxx::WindowMessage::Handle hWnd, UINT gaFlags );	// 指定したウィンドウの祖先のハンドルを取得する	// 2007.07.01 ryoji
 
 namespace apiwrap {
 
 /*!
  * @brief テキスト取得結果構造体
  */
-struct SGetTextResult {
-	//!	取得した文字列バッファ
-	std::wstring buffer;
+class SGetTextResult final {
+public:
+	//! Default construction means failure. An empty control is a success.
+	SGetTextResult() = default;
+	explicit SGetTextResult(std::wstring&& buffer) noexcept
+		: m_buffer(std::move(buffer)), m_succeeded(true) {}
 
-	//!	取得した文字列
-	std::wstring_view text;
+	//! A successful caller-buffer read borrows the terminated text only.
+	//! The caller must keep that buffer alive for as long as the result is used.
+	[[nodiscard]] static SGetTextResult Borrow(std::span<WCHAR> buffer, std::size_t length) noexcept
+	{
+		if (length >= buffer.size() || buffer[length] != L'\0') return {};
+		SGetTextResult result;
+		result.m_borrowed.emplace(buffer.data(), length);
+		result.m_succeeded = true;
+		return result;
+	}
+
+	explicit operator bool() const noexcept { return m_succeeded; }
+	explicit operator const std::wstring&() const noexcept { return m_buffer; }
+	[[nodiscard]] std::wstring_view Text() const noexcept
+	{
+		// Derive the view on access. Short strings can move with their owner.
+		return m_borrowed.value_or(std::wstring_view(m_buffer));
+	}
+	[[nodiscard]] LPCWSTR c_str() const noexcept
+	{
+		assert(m_succeeded);
+		return Text().data();
+	}
 
 private:
-	//!	取得結果
-	bool result = false;
-
-public:
-	//! デフォルトコンストラクタは失敗状態を表す
-	SGetTextResult() = default;
-
-	/*!
-	 * @brief 成功状態を表すコンストラクター
-	 */
-	explicit SGetTextResult(std::wstring&& buffer_)
-		: buffer(std::move(buffer_))
-		, text(buffer)
-		, result(true)
-	{
-	}
-
-	/*!
-	 * @brief 成功状態を表すコンストラクター
-	 *
-	 * @note 取得した文字列への参照を保持する
-	 */
-	explicit SGetTextResult(std::wstring_view text_)
-		: text(text_)
-		, result(true)
-	{
-	}
-
-	/*!
-	 * @brief 成功状態を返す変換演算子
-	 *
-	 * @retval true 取得成功。
-	 * @note テキストが空でもtrue。
-	 */
-	explicit operator bool() const noexcept { return result; }
-
-	/*!
-	 * @brief 取得した文字列バッファを返す変換演算子
-	 */
-	explicit operator const std::wstring&() const noexcept { return buffer; }
-
-	/*!
-	 * @brief 取得した文字列を返す変換演算子
-	 */
-	LPCWSTR c_str() const noexcept
-	{
-		assert(result);
-
-		return text.data();
-	}
+	std::wstring m_buffer;
+	std::optional<std::wstring_view> m_borrowed;
+	bool m_succeeded = false;
 };
 
-void	CheckDlgButton(HWND hDlg, int nIDButton, bool bCheck = true);
-bool	EnableDlgItem(HWND hWndDlg, int nIDDlgItem, bool nEnable = true);
-WORD	GetTrackBarPos(HWND hWndDlg, int nIDDlgItem);
-int		GetUpDownPos(HWND hWndDlg, int nIDDlgItem);
-bool	IsDlgButtonChecked(HWND hDlg, int nIDButton);
-bool	IsDlgItemEnabled(HWND hWndDlg, int nIDDlgItem);
-void	SetTrackBarPos(HWND hWndDlg, int nIDDlgItem, WORD pos, bool bRedraw = true);
-void	SetUpDownPos(HWND hWndDlg, int nIDDlgItem, WORD pos);
+void	CheckDlgButton(cxx::WindowMessage::Handle hDlg, int nIDButton, bool bCheck = true);
+bool	EnableDlgItem(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, bool nEnable = true);
+WORD	GetTrackBarPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem);
+int		GetUpDownPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem);
+bool	IsDlgButtonChecked(cxx::WindowMessage::Handle hDlg, int nIDButton);
+bool	IsDlgItemEnabled(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem);
+void	SetTrackBarPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, WORD pos, bool bRedraw = true);
+void	SetUpDownPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, WORD pos);
 
-SGetTextResult	GetDlgItemTextW(HWND hWndDlg, int nIDDlgItem);
-SGetTextResult	GetDlgItemTextW(HWND hWndDlg, int nIDDlgItem, std::span<WCHAR> buffer);
+SGetTextResult	GetDlgItemTextW(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem);
+SGetTextResult	GetDlgItemTextW(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, std::span<WCHAR> buffer);
 
-bool	SetDlgItemTextW(HWND hWndDlg, int nIDDlgItem, std::wstring_view text);
+bool	SetDlgItemTextW(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, std::wstring_view text);
 
 /*!
  * @brief トラックバーのデータ範囲を変更する
  */
 template<typename T1, typename T2>
   requires std::convertible_to<T1, WORD> && std::convertible_to<T2, WORD>
-inline void SetTrackBarRange(HWND hWndDlg, int nIDDlgItem, T1 minimum, T2 maximum, bool bRedraw)
+inline void SetTrackBarRange(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, T1 minimum, T2 maximum, bool bRedraw)
 {
-	::SendDlgItemMessageW(hWndDlg, nIDDlgItem, TBM_SETRANGE, WPARAM(bRedraw), MAKELPARAM(minimum, maximum));
+	::SendDlgItemMessageW(hWndDlg, nIDDlgItem, TBM_SETRANGE, cxx::WindowMessage::ToWord(bRedraw), MAKELPARAM(minimum, maximum));
 }
 
 /*!
@@ -164,7 +146,7 @@ inline void SetTrackBarRange(HWND hWndDlg, int nIDDlgItem, T1 minimum, T2 maximu
  */
 template<typename T1, typename T2>
   requires std::convertible_to<T1, int> && std::convertible_to<T2, int>
-inline void SetUpDownRange(HWND hWndDlg, int nIDDlgItem, T1 minimum, T2 maximum)
+inline void SetUpDownRange(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, T1 minimum, T2 maximum)
 {
 	const auto min_val = static_cast<int>(minimum);
 	const auto max_val = static_cast<int>(maximum);
@@ -180,17 +162,17 @@ inline void SetUpDownRange(HWND hWndDlg, int nIDDlgItem, T1 minimum, T2 maximum)
 } // namespace apiwrap
 
 //チェックボックス
-inline void CheckDlgButtonBool(HWND hDlg, int nIDButton, bool bCheck)
+inline void CheckDlgButtonBool(cxx::WindowMessage::Handle hDlg, int nIDButton, bool bCheck)
 {
 	apiwrap::CheckDlgButton(hDlg,nIDButton, bCheck);
 }
-inline bool IsDlgButtonCheckedBool(HWND hDlg, int nIDButton)
+inline bool IsDlgButtonCheckedBool(cxx::WindowMessage::Handle hDlg, int nIDButton)
 {
 	return apiwrap::IsDlgButtonChecked(hDlg, nIDButton);
 }
 
 //ダイアログアイテムの有効化
-inline bool DlgItem_Enable(HWND hwndDlg, int nIDDlgItem, bool nEnable)
+inline bool DlgItem_Enable(cxx::WindowMessage::Handle hwndDlg, int nIDDlgItem, bool nEnable)
 {
 	return apiwrap::EnableDlgItem(hwndDlg, nIDDlgItem, nEnable);
 }
@@ -207,8 +189,8 @@ private:
 	using Me = CTextWidthCalc;
 
 public:
-	CTextWidthCalc(HWND hParentDlg, int nID);
-	explicit CTextWidthCalc(HWND hWnd);
+	CTextWidthCalc(cxx::WindowMessage::Handle hParentDlg, int nID);
+	explicit CTextWidthCalc(cxx::WindowMessage::Handle hWnd);
 	explicit CTextWidthCalc(HFONT hFont);
 	explicit CTextWidthCalc(_In_opt_ HDC hDC);
 	CTextWidthCalc(const Me&) = delete;
@@ -218,7 +200,6 @@ public:
 	~CTextWidthCalc() = default;
 
 	void Reset(){ nCx = 0; nExt = 0; }
-	void SetCx(int cx = 0){ nCx = cx; }
 	void SetDefaultExtend(int extCx = 0){ nExt = extCx; }
 	bool SetWidthIfMax(int width);
 	bool SetWidthIfMax(int width, int extCx);
@@ -242,8 +223,8 @@ public:
 	};
 
 private:
-	MemDcHolder		hDC = nullptr;
-	FontHolder		hFont = nullptr;
+	MemDcHolder		hDC;
+	FontHolder		hFont;
 	SelectionHolder	hFontOld;
 
 	int		nCx = 0;
@@ -270,7 +251,8 @@ public:
 	Me& operator = (Me&& other) noexcept;
 	~CFontAutoDeleter() noexcept;
 
-	void	SetFont( const HFONT& hFontOld, const HFONT& hFont, const HWND& hWnd );
+	//! Takes ownership of a newly created, non-stock font.
+	void Adopt(HFONT font) noexcept;
 	void	ReleaseOnDestroy();
 
 	[[nodiscard]] HFONT	GetFont() const { return m_hFont; }
@@ -278,7 +260,7 @@ public:
 private:
 	void	Clear() noexcept;
 
-	FontHolder m_hFont = nullptr;
+	FontHolder m_hFont;
 };
 
 /*!
@@ -296,15 +278,20 @@ private:
 
 	using Me = CDCFont;
 
-public:
-	explicit CDCFont(const LOGFONT& font, HWND hWnd = nullptr)
-		: m_hDC(hWnd)
-		, m_hFontOld(nullptr)
+	static WindowDcHolder AcquireWindowDc(cxx::WindowMessage::Handle window)
 	{
-		m_hDC = ::GetWindowDC( hWnd );
-		m_hFontOld.updateBound(m_hDC.get());
-		m_hFont = ::CreateFontIndirectW(&font);
-		m_hFontOld = ::SelectObject(m_hDC, m_hFont);
+		WindowDcHolder dc(window);
+		dc.reset(::GetWindowDC(window));
+		return dc;
+	}
+
+public:
+	explicit CDCFont(const LOGFONT& font, cxx::WindowMessage::Handle hWnd = nullptr)
+		: m_hDC(AcquireWindowDc(hWnd))
+		, m_hFont(::CreateFontIndirectW(&font))
+		, m_hFontOld(m_hDC.get())
+	{
+		m_hFontOld.reset(::SelectObject(m_hDC, m_hFont));
 	}
 	CDCFont(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
@@ -320,7 +307,7 @@ private:
 	SelectionHolder	m_hFontOld;
 };
 
-HFONT UpdateDialogFont( HWND hwnd, BOOL force = FALSE );
+HFONT UpdateDialogFont( cxx::WindowMessage::Handle hwnd, BOOL force = FALSE );
 
 bool GetSystemAccentColor( COLORREF* pColorOut );
 

@@ -7,21 +7,31 @@
 #include "pch.h"
 #include "window/UiaTestSuite.hpp"
 
-#include "config/system_constants.h"
-#include "cxx/type_of_Nth_lambda_arg.hpp"
-#include "util/window.h"
+#include <sakura/foundation/CallbackBoundary.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <system_error>
+#include <type_traits>
+#include <utility>
 
 namespace cxx {
 
-template<typename TQuery, typename R = cxx::lambda_traits<TQuery>::return_type>
+template<typename TQuery, typename R = std::invoke_result_t<TQuery&>>
 R WaitForQuery(
-	TQuery query,
+	TQuery&& query,
 	std::stop_token st,
 	ULONGLONG timeoutMillis,
 	DWORD intervalMillis = 100
 )
 {
 	const auto startTick = ::GetTickCount64();
+	std::condition_variable_any cancelled;
+	std::mutex waitMutex;
 
 	while (!st.stop_requested()) {
 		// 脱出条件を満たしたら抜ける
@@ -30,14 +40,12 @@ R WaitForQuery(
 
 		// タイムアウトしたら抜ける
 		const auto elapsed = ::GetTickCount64() - startTick;	// 経過時間
-		if (timeoutMillis <= elapsed) return result;
+		if (timeoutMillis <= elapsed) break;
 
-		// 停止要求が来ていたら待機せずに抜ける
-		if (st.stop_requested()) return result;
-
-		// GUI待機なので残り時間を考慮して待機する
-		const auto remaining = timeoutMillis - elapsed;			// 残り時間
-		::Sleep(std::min(intervalMillis, DWORD(remaining)));
+		// テスト終了時はポーリング間隔を待たずに中止できるようにする。
+		const auto delay = std::min<ULONGLONG>(intervalMillis, timeoutMillis - elapsed);
+		std::unique_lock lock(waitMutex);
+		cancelled.wait_for(lock, st, std::chrono::milliseconds(delay), [] { return false; });
 	}
 
 	return {};
@@ -46,6 +54,15 @@ R WaitForQuery(
 } // namespace cxx
 
 namespace uia {
+
+// _bstr_t に SysAllocStringLen の所有権を渡す。文字列の再コピーは不要。
+_bstr_t AutomationString(std::wstring_view value)
+{
+	if (value.size() > (std::numeric_limits<UINT>::max)()) throw std::length_error("UI Automation string");
+	auto* text = ::SysAllocStringLen(value.data(), static_cast<UINT>(value.size()));
+	if (!text) throw std::bad_alloc();
+	return _bstr_t(text, false);
+}
 
 inline cxx::com_pointer<IUIAutomationElement> FindFirst(
 	const cxx::com_pointer<IUIAutomationElement>& pDlg,
@@ -71,7 +88,7 @@ cxx::com_pointer<IUIAutomationCondition> CreatePropertyCondition(
 
 cxx::com_pointer<IUIAutomationElement> ElementFromHandle(
 	IUIAutomation* pAutomation,
-	_In_ HWND hWnd
+	_In_ cxx::WindowMessage::Handle hWnd
 )
 {
 	cxx::com_pointer<IUIAutomationElement> pElement;
@@ -81,7 +98,7 @@ cxx::com_pointer<IUIAutomationElement> ElementFromHandle(
 
 cxx::com_pointer<IUIAutomationElement> FindFirst(
 	IUIAutomation* pAutomation,
-	_In_ HWND hWndDlg,
+	_In_ cxx::WindowMessage::Handle hWndDlg,
 	TreeScope scope,
 	const cxx::com_pointer<IUIAutomationCondition>& pCondition,
 	std::stop_token st = {},
@@ -122,8 +139,48 @@ inline cxx::com_pointer<IUIAutomationCondition> CreateAndCondition(
 } // namespace uia
 
 namespace window {
+namespace {
 
-HWND WaitForDialog(
+// クラス名の文字列と整数アトムを区別し、非同期の検索でも借用ポインタを残さない。
+class WindowQuery final
+{
+public:
+	enum class Kind { Foreground, PopupMenu };
+
+	WindowQuery(LPCWSTR targetClass, std::optional<std::wstring> title, Kind kind)
+		: m_title(std::move(title)), m_kind(kind)
+	{
+		if (IS_INTRESOURCE(targetClass)) m_atom = LOWORD(reinterpret_cast<ULONG_PTR>(targetClass));
+		else m_className.emplace(targetClass);
+	}
+
+	[[nodiscard]] cxx::WindowMessage::Handle operator()() const
+	{
+		// WinMain のテストは別プロセスにダイアログを表示する。
+		const auto name = m_className ? m_className->c_str() : MAKEINTRESOURCEW(m_atom);
+		const auto found = ::FindWindowW(name, m_title ? m_title->c_str() : nullptr);
+		const auto label = m_kind == Kind::PopupMenu ? "popup-menu" : "window";
+		if (!found) std::clog << label << " not found." << std::endl;
+		else if (!::IsWindowVisible(found)) std::clog << label << " is not visible." << std::endl;
+		else if (!::IsWindowEnabled(found)) std::clog << label << " is disabled." << std::endl;
+		else if (m_kind == Kind::Foreground && found != ::GetForegroundWindow()) {
+			std::clog << "window is not foreground." << std::endl;
+		} else {
+			return found;
+		}
+		return nullptr;
+	}
+
+private:
+	std::optional<std::wstring> m_className;
+	ATOM m_atom{};
+	std::optional<std::wstring> m_title;
+	Kind m_kind;
+};
+
+} // namespace
+
+cxx::WindowMessage::Handle WaitForDialog(
 	const std::wstring& title,
 	std::stop_token st,
 	ULONGLONG timeoutMillis
@@ -132,69 +189,33 @@ HWND WaitForDialog(
 	return WaitForWindow(MAKEINTRESOURCEW(dialog::ModalDialogCloser::DIALOG_CLASS), title, st, timeoutMillis);
 }
 
-HWND WaitForPopupMenu(
+cxx::WindowMessage::Handle WaitForPopupMenu(
 	std::stop_token st,
 	ULONGLONG timeoutMillis
 )
 {
-	LPCWSTR targetClass = MAKEINTRESOURCEW(32768);	// 検索対象はポップアップメニュー固定
-	LPCWSTR pszTitle = nullptr;						// ウィンドウキャプションは指定しない
-
-	return cxx::WaitForQuery([targetClass, pszTitle] {
-		// 全プロセスのトップレベルウィンドウを対象に検索する
-		const auto hWndFound = ::FindWindowW(targetClass, pszTitle);
-		if (!hWndFound) {
-			std::clog << "popup-menu not found." << std::endl;
-		} else if (!::IsWindowVisible(hWndFound)) {
-			std::clog << "popup-menu is not visible." << std::endl;
-			return HWND(nullptr);
-		} else if (!::IsWindowEnabled(hWndFound)) {
-			std::clog << "popup-menu is disabled." << std::endl;
-			return HWND(nullptr);
-		}
-		return hWndFound;
-	}, st, timeoutMillis);
+	return cxx::WaitForQuery(WindowQuery{ MAKEINTRESOURCEW(32768), std::nullopt, WindowQuery::Kind::PopupMenu },
+		st, timeoutMillis);
 }
 
-HWND WaitForWindow(
+cxx::WindowMessage::Handle WaitForWindow(
 	LPCWSTR targetClass,
 	const std::optional<std::wstring>& optTitle,
 	std::stop_token st,
 	ULONGLONG timeoutMillis
 )
 {
-	LPCWSTR pszTitle = optTitle.has_value() ? optTitle.value().c_str() : nullptr;
-
-	// ウィンドウがVisibleかつEnabledになるのを待つ
-	return cxx::WaitForQuery([targetClass, pszTitle] {
-		// 全プロセスのトップレベルウィンドウを対象に検索する
-		const auto hWndFound = ::FindWindowW(targetClass, pszTitle);
-		if (!hWndFound) {
-			std::clog << "window not found." << std::endl;
-		} else if (!::IsWindowVisible(hWndFound)) {
-			std::clog << "window is not visible." << std::endl;
-			return HWND(nullptr);
-		} else if (!::IsWindowEnabled(hWndFound)) {
-			std::clog << "window is disabled." << std::endl;
-			return HWND(nullptr);
-		} else if (hWndFound != ::GetForegroundWindow()) {
-			std::clog << "window is not foreground." << std::endl;
-			return HWND(nullptr);
-		}
-		return hWndFound;
-	}, st, timeoutMillis);
+	return cxx::WaitForQuery(WindowQuery{ targetClass, optTitle, WindowQuery::Kind::Foreground }, st, timeoutMillis);
 }
+
+thread_local std::optional<cxx::COleInit> UiaTestSuite::s_apartment;
 
 /*!
  * テストスイートの開始前に1回だけ呼ばれる関数
  */
 /* static */ void UiaTestSuite::SetUpUia()
 {
-	// OLEを初期化する
-	pcOleInit = std::make_unique<cxx::COleInit>();
-
-	// 初期化に失敗した場合はテストを中止する
-	ASSERT_TRUE(pcOleInit);
+	ASSERT_HRESULT_SUCCEEDED(s_apartment.emplace().Result());
 }
 
 /*!
@@ -203,19 +224,19 @@ HWND WaitForWindow(
 /* static */ void UiaTestSuite::TearDownUia()
 {
 	// OLEをシャットダウンする
-	pcOleInit = nullptr;
+	s_apartment.reset();
 }
 
 /* static */ void UiaTestSuite::EmulateInvokeButton(
 	IUIAutomation* pAutomation,
-	_In_ HWND hWndDlg,
+	_In_ cxx::WindowMessage::Handle hWndDlg,
 	std::wstring_view caption,
 	std::stop_token st
 )
 {
 	// ボタンの検索条件を構築する
 	auto pControlTypeCondition = uia::CreatePropertyCondition(pAutomation, UIA_ControlTypePropertyId, UIA_ButtonControlTypeId);
-	auto pNameCondition = uia::CreatePropertyCondition(pAutomation, UIA_NamePropertyId, _bstr_t{ ::SysAllocStringLen(std::data(caption), UINT(std::size(caption))) });
+	auto pNameCondition = uia::CreatePropertyCondition(pAutomation, UIA_NamePropertyId, uia::AutomationString(caption));
 	auto pFinalCondition = uia::CreateAndCondition(pAutomation, pControlTypeCondition, pNameCondition);
 
 	// ボタンを検索する
@@ -232,7 +253,7 @@ HWND WaitForWindow(
 
 /* static */ void UiaTestSuite::EmulateInvokeButton(
 	IUIAutomation* pAutomation,
-	_In_ HWND hWndDlg,
+	_In_ cxx::WindowMessage::Handle hWndDlg,
 	int nIDDlgItem,
 	std::stop_token st
 )
@@ -242,7 +263,7 @@ HWND WaitForWindow(
 
 	// ボタンの検索条件を構築する
 	auto pControlTypeCondition = uia::CreatePropertyCondition(pAutomation, UIA_ControlTypePropertyId, UIA_ButtonControlTypeId);
-	auto pAutomationIdCondition = uia::CreatePropertyCondition(pAutomation, UIA_AutomationIdPropertyId, _bstr_t{ ::SysAllocStringLen(std::data(automationId), UINT(std::size(automationId))) });
+	auto pAutomationIdCondition = uia::CreatePropertyCondition(pAutomation, UIA_AutomationIdPropertyId, uia::AutomationString(automationId));
 	auto pFinalCondition = uia::CreateAndCondition(pAutomation, pControlTypeCondition, pAutomationIdCondition);
 
 	// ボタンを検索する
@@ -259,14 +280,14 @@ HWND WaitForWindow(
 
 /* static */ void UiaTestSuite::EmulateInvokeMenuItem(
 	IUIAutomation* pAutomation,
-	_In_ HWND hWndPopupMenu,
+	_In_ cxx::WindowMessage::Handle hWndPopupMenu,
 	std::wstring_view caption,
 	std::stop_token st
 )
 {
 	// メニュー項目の検索条件を構築する
 	auto pControlTypeCondition = uia::CreatePropertyCondition(pAutomation, UIA_ControlTypePropertyId, UIA_MenuItemControlTypeId);
-	auto pNameCondition = uia::CreatePropertyCondition(pAutomation, UIA_NamePropertyId, _bstr_t{ ::SysAllocStringLen(std::data(caption), UINT(std::size(caption))) });
+	auto pNameCondition = uia::CreatePropertyCondition(pAutomation, UIA_NamePropertyId, uia::AutomationString(caption));
 	auto pFinalCondition = uia::CreateAndCondition(pAutomation, pControlTypeCondition, pNameCondition);
 
 	// メニュー項目を検索する
@@ -281,13 +302,23 @@ HWND WaitForWindow(
 	EmulateInvoke(pItem);
 }
 
-/* static */ std::function<void(IUIAutomation*, HWND, std::stop_token)> UiaTestSuite::EmulateEnterFileName(
+void UiaTestSuite::EmulateSetValue(const IUIAutomationElementPtr& pElement, std::wstring_view val)
+{
+	ASSERT_THAT(pElement, NotNull());
+	IUIAutomationValuePatternPtr pValuePattern;
+	ASSERT_HRESULT_SUCCEEDED(pElement->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(&pValuePattern)));
+	ASSERT_HRESULT_SUCCEEDED(pValuePattern->SetValue(uia::AutomationString(val)));
+}
+
+/* static */ UiaTestSuite::WindowAction UiaTestSuite::EmulateEnterFileName(
 	const std::filesystem::path& path
 )
 {
-	return [path] (IUIAutomation* pAutomation, HWND, std::stop_token st) {
+	return [path] (IUIAutomation* pAutomation, cxx::WindowMessage::Handle dialog, std::stop_token st) {
+		if (st.stop_requested()) return;
 		// ファイル名を入力する
-		EmulateSetValue(uia::GetFocusedElement(pAutomation), path.native());
+		ASSERT_EQ(dialog, ::GetForegroundWindow());
+		ASSERT_NO_FATAL_FAILURE(EmulateSetValue(uia::GetFocusedElement(pAutomation), path.native()));
 
 		// 停止要求が来ていたら抜ける
 		if (st.stop_requested()) {
@@ -295,6 +326,7 @@ HWND WaitForWindow(
 		}
 
 		// Enterキーを押下して閉じる
+		ASSERT_EQ(dialog, ::GetForegroundWindow());
 		EmulateHitEnter();
 	};
 }
@@ -333,9 +365,9 @@ HWND WaitForWindow(
  * @param timeoutMillis タイムアウト時間（ミリ秒）
  * @return ダイアログを閉じるためのスレッド
  */
-std::jthread UiaTestSuite::StartDialogCloser(
+UiaTestSuite::UiaWorker UiaTestSuite::StartDialogCloser(
 	std::wstring_view dialogTitle,
-	const std::function<void(IUIAutomation*, HWND, std::stop_token)>& action,
+	const WindowAction& action,
 	ULONGLONG timeoutMillis
 ) const
 {
@@ -350,7 +382,7 @@ std::jthread UiaTestSuite::StartDialogCloser(
  * @param path ファイルパス
  * @return ファイルを開くダイアログを閉じるためのスレッド
  */
-std::jthread UiaTestSuite::StartEnterOpenFileName(
+UiaTestSuite::UiaWorker UiaTestSuite::StartEnterOpenFileName(
 	const std::filesystem::path& path
 ) const
 {
@@ -363,17 +395,12 @@ std::jthread UiaTestSuite::StartEnterOpenFileName(
  * @param menuLabel メニューラベル
  * @return ポップアップメニューを選択するためのスレッド
  */
-std::jthread UiaTestSuite::StartPopupMenuSelector(
+UiaTestSuite::UiaWorker UiaTestSuite::StartPopupMenuSelector(
 	std::wstring_view menuLabel,
 	ULONGLONG timeoutMillis
 ) const
 {
-	// 閉じるアクションを構築する
-	const auto action = [menuLabel] (IUIAutomation* pAutomation, HWND hWndPopupMenu, std::stop_token st) {
-		EmulateInvokeMenuItem(pAutomation, hWndPopupMenu, menuLabel, st);
-	};
-
-	return StartUiaThread([action, timeoutMillis] (IUIAutomation* pAutomation, std::stop_token st) {
+	return StartUiaThread([label = std::wstring(menuLabel), timeoutMillis] (IUIAutomation* pAutomation, std::stop_token st) {
 		// ポップアップメニューを検索する
 		const auto hWndFound = window::WaitForPopupMenu(st, timeoutMillis);
 		ASSERT_THAT(hWndFound, NotNull());
@@ -384,7 +411,7 @@ std::jthread UiaTestSuite::StartPopupMenuSelector(
 		}
 
 		// 閉じるアクションを実行する
-		action(pAutomation, hWndFound, st);
+		EmulateInvokeMenuItem(pAutomation, hWndFound, label, st);
 	});
 }
 
@@ -394,34 +421,43 @@ std::jthread UiaTestSuite::StartPopupMenuSelector(
  * @param action 実行するアクション
  * @return スレッド
  */
-std::jthread UiaTestSuite::StartUiaThread(
-	const std::function<void(IUIAutomation*, std::stop_token)>& action
-) const
+UiaTestSuite::UiaWorker UiaTestSuite::StartUiaThread(AutomationAction action) const
 {
-	return std::jthread([this, action] (std::stop_token st) {
-		// OLEを初期化する
-		cxx::COleInit oleInit;
-		ASSERT_TRUE(oleInit);
+	// 操作担当が起動できないままモーダル画面に入ると、テストは閉じられなくなる。
+	std::promise<HRESULT> ready;
+	auto startup = ready.get_future();
+	UiaWorker worker(std::move(action), std::move(ready));
+	const auto result = startup.get();
+	if (FAILED(result)) throw std::system_error(result, std::system_category(), "UI Automation startup");
+	return worker;
+}
 
-		// 停止要求が来ていたら抜ける
-		if (st.stop_requested()) {
-			return;
+UiaTestSuite::UiaWorker::UiaWorker(AutomationAction action, std::promise<HRESULT> ready)
+	: m_worker(&Run, std::move(action), std::move(ready))
+{
+}
+
+void UiaTestSuite::UiaWorker::Run(std::stop_token st, AutomationAction action, std::promise<HRESULT> ready)
+{
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		try {
+			cxx::COleInit apartment;
+			IUIAutomationPtr automation = nullptr;
+			auto result = apartment.Result();
+			if (SUCCEEDED(result)) {
+				result = automation.CreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER);
+			}
+			ready.set_value(result);
+			if (FAILED(result) || st.stop_requested()) return;
+			action(automation, st);
+		} catch (const std::exception& e) {
+			FAIL() << "std::exception: " << typeid(e).name() << ": " << e.what();
+		} catch (const _com_error& e) {
+			FAIL() << "_com_error: " << cxx::to_string(e.ErrorMessage());
 		}
-
-		// UI Automationオブジェクトを作成する
-		IUIAutomationPtr pAutomation = nullptr;
-		ASSERT_HRESULT_SUCCEEDED(pAutomation.CreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER));
-
-		// 停止要求が来ていたら抜ける
-		if (st.stop_requested()) {
-			return;
-		}
-
-		// アクションを実行する
-		RunGuiTest([action, pAutomation, st] {
-			action(pAutomation, st);
-		});
-	});
+	})) {
+		FAIL() << "unknown non-std exception";
+	}
 }
 
 /*!
@@ -433,16 +469,17 @@ std::jthread UiaTestSuite::StartUiaThread(
  * @param timeoutMillis タイムアウト時間（ミリ秒）
  * @return ウィンドウを閉じるためのスレッド
  */
-std::jthread UiaTestSuite::StartWindowCloser(
+UiaTestSuite::UiaWorker UiaTestSuite::StartWindowCloser(
 	LPCWSTR targetClass,
 	const std::optional<std::wstring>& optTitle,
-	const std::function<void(IUIAutomation*, HWND, std::stop_token)>& action,
+	const WindowAction& action,
 	ULONGLONG timeoutMillis
 ) const
 {
-	return StartUiaThread([targetClass, optTitle, action, timeoutMillis] (IUIAutomation* pAutomation, std::stop_token st) {
+	return StartUiaThread([query = WindowQuery{ targetClass, optTitle, WindowQuery::Kind::Foreground },
+		action, timeoutMillis] (IUIAutomation* pAutomation, std::stop_token st) {
 		// テスト対象ウィンドウを検索する
-		const auto hWndFound = window::WaitForWindow(targetClass, optTitle, st, timeoutMillis);
+		const auto hWndFound = cxx::WaitForQuery(query, st, timeoutMillis);
 		ASSERT_THAT(hWndFound, NotNull());
 
 		// 停止要求が来ていたら抜ける
@@ -462,15 +499,51 @@ std::jthread UiaTestSuite::StartWindowCloser(
  * @param timeoutMillis タイムアウト時間（ミリ秒）
  * @return ダイアログを閉じるためのスレッド
  */
-std::jthread UiaTestSuite::StartDialogCloser(
+UiaTestSuite::UiaWorker UiaTestSuite::StartDialogCloser(
 	std::wstring_view title,
 	ULONGLONG timeoutMillis
 ) const
 {
-	return StartDialogCloser(title, [] (IUIAutomation* pUIAutomation, HWND hWndDlg, std::stop_token st) {
+	return StartDialogCloser(title, [] (IUIAutomation* pUIAutomation, cxx::WindowMessage::Handle hWndDlg, std::stop_token st) {
 		// OKボタンを押下して閉じる
 		EmulateInvokeButton(pUIAutomation, hWndDlg, IDOK, st);
 	}, timeoutMillis);
+}
+
+TEST(UiaWorkerLifetime, ExplicitJoinCompletesTheActionInItsOwnApartment)
+{
+	HRESULT nestedResult = E_UNEXPECTED;
+	bool cancelled = true;
+	auto worker = UiaTestSuite{}.StartUiaThread([&](IUIAutomation* automation, std::stop_token st) {
+		ASSERT_NE(nullptr, automation);
+		const cxx::COleInit nested;
+		nestedResult = nested.Result();
+		cancelled = st.stop_requested();
+	});
+	worker.join();
+	EXPECT_EQ(S_FALSE, nestedResult);
+	EXPECT_FALSE(cancelled);
+}
+
+TEST(UiaWorkerLifetime, ScopeExitCancelsTheQueryAndJoinsAfterFixtureDestruction)
+{
+	using namespace std::chrono_literals;
+	std::promise<void> entered;
+	auto querying = entered.get_future();
+	unsigned attempts = 0;
+	bool stopped = false;
+	{
+		auto worker = UiaTestSuite{}.StartUiaThread([&](IUIAutomation*, std::stop_token st) {
+			(void)cxx::WaitForQuery([&] {
+				if (++attempts == 1) entered.set_value();
+				return false;
+			}, st, 3000, 3000);
+			stopped = st.stop_requested();
+		});
+		ASSERT_EQ(std::future_status::ready, querying.wait_for(3s));
+	}
+	EXPECT_TRUE(stopped);
+	EXPECT_EQ(1u, attempts);
 }
 
 } // namespace window

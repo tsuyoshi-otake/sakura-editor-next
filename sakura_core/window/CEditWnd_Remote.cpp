@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "window/CEditWnd.h"
 
 #include "CSelectLang.h"
@@ -13,23 +14,25 @@
 #include "theme/CThemeService.h"
 #include "sakura_rc.h"
 #include "doc/CEditDoc.h"
-#include "terminal/window/CTerminalTool.h"
+#include "terminal/presentation/CTerminalTool.h"
 #include "view/CEditView.h"
 #include "remote/config/RemoteSettings.h"
 #include "remote/development/RemoteDevelopment.h"
 #include "remote/development/RemoteReplace.h"
+#include "remote/development/RemoteNativeSearch.h"
 #include "remote/editor/RemoteEditor.h"
 #include "remote/identity/RemoteIdentity.h"
 #include "remote/tasks/RemoteTaskWorkspace.h"
 #include "workbench/commands/WorkbenchCommandRegistry.h"
 #include "workbench/commands/ApiCommandArguments.h"
 #include "workbench/problems/MarkerPositionAdapter.h"
-#include "remote/window/RemoteConnectionDialog.h"
-#include "remote/window/RemoteMarkdownImages.h"
+#include "remote/presentation/RemoteConnectionDialog.h"
+#include "remote/presentation/RemoteGrepDialog.h"
+#include "remote/presentation/RemoteMarkdownImages.h"
 #include "markdown/MarkdownParser.h"
 #include "tex/TexDocument.h"
 #include "tex/TexPreview.h"
-#include "remote/window/RemoteSaveAsDialog.h"
+#include "remote/presentation/RemoteSaveAsDialog.h"
 #include "workbench/editor/CEditDocLegacyEditorBackend.h"
 #include "workbench/IWorkbenchRuntime.h"
 #include "workbench/editor/CEditorServiceLegacyAdapter.h"
@@ -54,7 +57,7 @@ std::wstring RemoteText(UINT id)
 	return std::wstring(CSelectLang::LoadStringW(id));
 }
 
-void ReportRemote(HWND parent, UINT id, std::wstring_view detail = {})
+void ReportRemote(cxx::WindowMessage::Handle parent, UINT id, std::wstring_view detail = {})
 {
 	auto text = RemoteText(id);
 	if (!detail.empty()) text.append(L"\n\n").append(detail.substr(0, 512));
@@ -78,10 +81,18 @@ std::wstring HostLabel(const remote::RemoteConnectionOptions& options)
 struct CEditWnd::RemoteWindow {
 	RemoteWindow(CEditDoc& document, config::IConfigurationService& profile)
 		: editor(document, session, files), settings(session, files, profile) {}
+private:
+	friend class CEditWnd;
 	remote::RemoteSession session;
 	remote::RemoteFiles files{ session };
 	remote::RemoteMarkdownImages markdownImages{ session, files };
 	std::shared_ptr<remote::RemoteTaskWorkspace> tasks;
+	// Modal pickers can dispatch a session timer or another file operation.
+	// Even a new request for the same URI invalidates the original selection.
+	[[nodiscard]] bool MatchesRequest(std::uint64_t ticket, std::wstring_view source) const
+	{
+		return request == ticket && editor.Uri() == source;
+	}
 	bool TaskSourceBusy(bool modified) const
 	{
 		return editor.IsOpen() && editor.Path() == L".vscode/tasks.json"
@@ -89,7 +100,9 @@ struct CEditWnd::RemoteWindow {
 	}
 	remote::RemoteDevelopment development{ session };
 	remote::RemoteEditor editor;
-	remote::RemoteReplace replace{ session, files };
+	const std::shared_ptr<remote::RemoteNativeSearch> search =
+		std::make_shared<remote::RemoteNativeSearch>(session, development, files);
+	remote::RemoteReplace replace{ session, files, search.get() };
 	remote::RemoteSettings settings;
 	std::optional<remote::RemoteProjectIdentity> identity;
 	remote::RemoteFiles::Id reading = 0;
@@ -99,6 +112,7 @@ struct CEditWnd::RemoteWindow {
 	bool online = false;
 	bool provisional = false;
 	bool polling = false;
+public:
 	// Store one immutable receipt on this connection. Never carry a
 	// pointer to the editor, or a close disposition, in a posted message.
 	struct PendingClose {
@@ -117,10 +131,10 @@ struct CEditWnd::RemoteWindow {
 	}
 private:
 	std::optional<PendingClose> closeAfterSave;
-public:
 	bool recoveryEnabled = false;
 	std::wstring label;
 
+public:
 	void Register(workbench::IWorkbenchRuntime& runtime) const
 	{
 		if (!identity) return;
@@ -153,8 +167,7 @@ config::ConfigurationReadSnapshotResult CEditWnd::ReadEditorAppearance(
 {
 	if (m_remoteWindow) {
 		if (m_remoteWindow->settings.Target()) return m_remoteWindow->settings.ReadSnapshot(keys);
-		config::ConfigurationTarget profile;
-		profile.profileId = m_workbenchRuntime->Bootstrap().UserDataProfile().SelectedProfileId();
+		const config::ConfigurationTarget profile{ m_workbenchRuntime->Bootstrap().UserDataProfile().SelectedProfileId() };
 		return m_workbenchRuntime->Configuration().ReadSnapshot(keys, profile);
 	}
 	return m_workbenchRuntime->Configuration().ReadSnapshot(keys, BuildWorkbenchConfigurationTarget());
@@ -169,6 +182,53 @@ const remote::RemoteProjectIdentity* CEditWnd::ConnectedRemote() const noexcept
 {
 	return m_remoteWindow && m_remoteWindow->online && m_remoteWindow->identity
 		? &*m_remoteWindow->identity : nullptr;
+}
+
+CEditWnd::GrepTarget CEditWnd::CurrentGrepTarget() const noexcept
+{
+	if (m_remotePickerOpen) return GrepTarget::Unavailable;
+	if (!m_remoteWindow) {
+		return GetDocument() && GetDocument()->IsRemoteDocument() ? GrepTarget::Unavailable : GrepTarget::Local;
+	}
+	return ConnectedRemote() && m_searchTool && !m_remoteWindow->replace.Busy()
+		&& m_remoteWindow->session.CanSend(L"search") ? GrepTarget::Remote : GrepTarget::Unavailable;
+}
+
+void CEditWnd::ShowRemoteGrep(bool replace, CEditView* source)
+{
+	if (CurrentGrepTarget() != GrepTarget::Remote || !AllowRemoteTransition()) return;
+	const auto window = m_remoteWindow;
+	const auto epoch = window->session.Snapshot().epoch;
+	const auto generation = m_remoteGeneration;
+	const auto current = [&] {
+		return ::IsWindow(GetHwnd()) && window == m_remoteWindow && generation == m_remoteGeneration
+			&& epoch == window->session.Snapshot().epoch && CurrentGrepTarget() == GrepTarget::Remote;
+	};
+
+	// Do not copy the local search or replace history into a Linux request.
+	// Only an attached pane presenting this remote document can supply text.
+	std::wstring initial;
+	if (source && ShowsDocumentEditor() && GetDocument()->FindAttachedView(source)
+		&& RemoteInputMatches(window->editor.Uri())
+		&& (source->GetSelectionInfo().IsTextSelected() || source->ViewSettings().m_sSearch.m_bCaretTextForSearch)) {
+		CNativeW selected;
+		source->GetCurrentTextForSearch(selected, false);
+		if (selected.GetStringLength() > 0) initial = selected.GetStringPtr();
+	}
+	if (!current()) return;
+	auto query = [&] {
+		PickerScope picker(m_remotePickerOpen);
+		return remote::window::PromptRemoteGrep(GetHwnd(), window->session.Snapshot().options,
+			window->label, std::move(initial), replace);
+	}();
+	if (!query || !::IsWindow(GetHwnd())) return;
+
+	// Both the modal loop and view activation can pump session events.
+	// Search owns cancellation, pinned navigation and consent for each write.
+	if (!current() || !ActivateBuiltinWorkbenchView(workbench::layout::ids::view::Search, true)
+		|| !current() || !m_searchTool->RunRemoteGrep(epoch, std::move(*query), replace)) {
+		if (::IsWindow(GetHwnd())) ReportRemote(GetHwnd(), STR_WORKBENCH_SEARCH_REMOTE_UNAVAILABLE);
+	}
 }
 
 std::string_view CEditWnd::RemoteName() const noexcept
@@ -260,7 +320,7 @@ bool CEditWnd::ConnectRemoteFolder(const remote::RemoteProjectIdentity* saved, b
 		return false;
 	}
 	if (GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() || GetDocument()->IsRemoteDocument()
-		|| m_workbenchRuntime->WorkspaceContext().Snapshot().kind != config::EWorkspaceKind::Empty) {
+		|| m_workbenchRuntime->WorkspaceContext().Snapshot().Kind() != config::EWorkspaceKind::Empty) {
 		ReportRemote(GetHwnd(), STR_WORKBENCH_REMOTE_NO_LOCAL);
 		return false;
 	}
@@ -296,7 +356,7 @@ bool CEditWnd::ConnectRemoteFolder(const remote::RemoteProjectIdentity* saved, b
 	const auto process = CProcess::getInstance();
 	const auto profile = process ? process->TryGetResolvedProfileDirectory() : std::nullopt;
 	candidate->recoveryEnabled = profile && candidate->editor.EnableRecovery(*profile);
-	CloseRemoteWindow(false);
+	CloseRemoteWindow(RemoteWindowExit::SwitchFolder);
 	m_remoteWindow = std::move(candidate);
 	ProjectRemoteConnection();
 	PollWorkbenchSessions();
@@ -306,7 +366,7 @@ bool CEditWnd::ConnectRemoteFolder(const remote::RemoteProjectIdentity* saved, b
 void CEditWnd::ShowRemoteGitText(std::wstring resource, std::wstring title, std::wstring_view text)
 {
 	const auto palette = theme::CThemeService::EffectivePalette(
-		m_pShareData->m_Common.m_sWindow.m_bDarkMode ? theme::ThemeMode::Dark : theme::ThemeMode::Light);
+		m_pShareData->CommonSettings().m_sWindow.m_bDarkMode ? theme::ThemeMode::Dark : theme::ThemeMode::Light);
 	if (!m_senpReadonlyEditors || m_senpReadonlyEditors->OpenGit(GetHwnd(), std::move(resource), std::move(title),
 		text, palette, ::GetDpiForWindow(GetHwnd())) != workbench::editor::SenpReadonlyStatus::Succeeded) {
 		ReportRemote(GetHwnd(), STR_WORKBENCH_REMOTE_FAILED);
@@ -408,7 +468,7 @@ void CEditWnd::ProjectRemoteConnection()
 		if (m_portsTool) m_portsTool->Disconnect();
 		if (m_bottomPanelTool) m_bottomPanelTool->SetPortsAvailable(false);
 		m_explorerTool->SetRemoteRoot(window->label, 0, {}, {});
-		if (m_searchTool) m_searchTool->SetRemoteRoot(0, {}, {});
+		if (m_searchTool) m_searchTool->SetRemoteRoot(0, {}, {}, {});
 		return;
 	}
 	using Port = workbench::ports::PortConnection;
@@ -442,7 +502,7 @@ void CEditWnd::ProjectRemoteConnection()
 	BindRemoteTasks();
 	auto& development = window->development;
 	const auto owner = std::weak_ptr(window);
-	const auto showGit = [this, owner](std::wstring_view path, std::wstring query,
+	const auto showGit = [this, owner](std::wstring_view path, std::wstring_view query,
 		std::wstring title, std::wstring_view text) {
 		const auto live = owner.lock();
 		if (!live || live != m_remoteWindow || !live->online || !m_senpReadonlyEditors) return;
@@ -450,7 +510,7 @@ void CEditWnd::ProjectRemoteConnection()
 		if (!uri) return;
 		auto resource = uri->ToString();
 		resource.replace(0, resource.find(L':'), L"git");
-		resource += L"?" + query;
+		resource.append(L"?").append(query);
 		ShowRemoteGitText(std::move(resource), std::move(title), text);
 	};
 	if (m_scmTool) m_scmTool->SetRemoteSource(&development, state.epoch,
@@ -461,14 +521,8 @@ void CEditWnd::ProjectRemoteConnection()
 				diff.path.substr(diff.path.rfind(L'/') + 1) + L" (Git)", diff.patch);
 		}, [this](std::wstring path) { OpenRemoteFile(std::move(path)); }, &state, {
 			.prompt = [this](std::wstring_view title, std::wstring_view placeholder) -> std::optional<std::wstring> {
-				SQuickInputRequest request;
-				request.kind = EQuickInputKind::InputBox;
-				request.title = title;
-				request.placeholder = placeholder;
-				CQuickInputDialog dialog(request);
-				const auto completion = dialog.DoModal(GetHwnd());
-				if (completion.state != EQuickInputState::Accepted) return std::nullopt;
-				return completion.value.value_or(std::wstring{});
+				CQuickInputDialog dialog(SQuickInputRequest::InputBox(title, placeholder));
+				return dialog.DoModal(GetHwnd()).TakeText();
 			},
 			.showText = [owner, showGit](std::wstring_view title, std::wstring_view text) {
 				const auto live = owner.lock();
@@ -558,12 +612,9 @@ void CEditWnd::ProjectRemoteConnection()
 			if (paths.empty() || !receive) return files.WatchDirectories({}, {});
 			files.WatchDirectories(std::move(paths), [owner, receive = std::move(receive)](remote::RemoteChanges changes) {
 				if (auto live = owner.lock(); live && live->online && changes.Succeeded()) {
-					for (const auto& path : changes.paths) {
-						if (path.empty() || path == L".vscode") {
-							live->settings.Reload();
-							break;
-						}
-					}
+					if (std::ranges::any_of(changes.paths, [](const auto& path) {
+						return path.empty() || path == L".vscode";
+					})) live->settings.Reload();
 				}
 				receive(std::move(changes));
 			});
@@ -629,8 +680,18 @@ void CEditWnd::ProjectRemoteConnection()
 			return live && live->replace.Cancel(id);
 		},
 	}, [this](std::wstring_view path, const remote::RemoteVersion& version, std::int64_t line, int column, int) {
-		OpenRemoteFile(std::wstring(path), &version, line, column);
-	});
+		using workbench::search::SearchEncoding;
+		if (!m_searchTool) return;
+		ECodeType code = CODE_AUTODETECT;
+		switch (m_searchTool->PinnedEncoding()) {
+		case SearchEncoding::Auto: break;
+		case SearchEncoding::Utf8: code = CODE_UTF8; break;
+		case SearchEncoding::Utf16LE: code = CODE_UNICODE; break;
+		case SearchEncoding::Utf16BE: code = CODE_UNICODEBE; break;
+		case SearchEncoding::Cp932: code = CODE_SJIS; break;
+		}
+		OpenRemoteFile(std::wstring(path), &version, line, column, code);
+	}, window->search);
 	window->provisional = false;
 	window->Register(*m_workbenchRuntime);
 	(void)ActivateBuiltinWorkbenchView(workbench::layout::ids::view::Explorer, true);
@@ -699,6 +760,7 @@ bool CEditWnd::PollRemoteWindow()
 	window->polling = true;
 	const auto previous = window->session.Snapshot().state;
 	window->session.Poll();
+	if (window == m_remoteWindow) window->search->Poll();
 	if (window == m_remoteWindow && window->recoveryEnabled) {
 		if (const auto failure = window->editor.PollRecovery()) {
 			ReportRemote(GetHwnd(), STR_WORKBENCH_REMOTE_BACKUP_FAILED, failure->message);
@@ -739,7 +801,7 @@ bool CEditWnd::PollRemoteWindow()
 		|| (state.state != State::Failed && state.state != State::Disconnected));
 }
 
-void CEditWnd::CloseRemoteWindow(bool restoreLocal) noexcept
+void CEditWnd::CloseRemoteWindow(RemoteWindowExit next) noexcept
 {
 	auto window = std::move(m_remoteWindow);
 	if (!window) return;
@@ -756,14 +818,25 @@ void CEditWnd::CloseRemoteWindow(bool restoreLocal) noexcept
 		m_terminalTool->SetRemotePortResolver({});
 		m_terminalTool->ReturnToLocalWorkspace();
 	}
-	if (m_explorerTool) m_explorerTool->ClearRemoteRoot();
+	if (m_explorerTool) {
+		if (next == RemoteWindowExit::SwitchFolder) {
+			// The next folder is already accepted. Revoke the old provider before
+			// stopping its services, without publishing a local workspace in between.
+			m_explorerTool->SetRemoteRoot(window->label, 0, {}, {});
+		} else {
+			m_explorerTool->ClearRemoteRoot();
+		}
+	}
+	window->search->Shutdown();
 	window->development.Shutdown();
 	window->markdownImages.Reset();
 	m_texPreview.reset();
 	window->files.Shutdown();
 	window->session.Disconnect();
 	m_cStatusBar.SetRemoteHost({});
-	if (restoreLocal && m_workbenchRuntime && m_bottomPanelTool) (void)InitializeWorkbenchServiceProjection();
+	if (next == RemoteWindowExit::RestoreLocal && m_workbenchRuntime && m_bottomPanelTool) {
+		(void)InitializeWorkbenchServiceProjection();
+	}
 }
 
 void CEditWnd::BindRemoteTasks()
@@ -792,15 +865,14 @@ CEditWnd::PrepareMarkdownResources(markdown::ParseOptions& options)
 {
 	const auto* document = GetDocument();
 	if (!document->IsRemoteDocument()) {
-		options.documentPath = document->m_cDocFile.GetFilePath();
-		options.workspaceRoot = GetSemanticWorkspaceRoot();
+		options.BindLocalDocument(document->m_cDocFile.GetFilePath(), GetSemanticWorkspaceRoot());
 		return {};
 	}
-	options.remoteDocumentPath.emplace();
+	options.BindRemoteDocument();
 	const auto window = m_remoteWindow;
 	if (!window || !window->online || !window->editor.IsOpen()
 		|| window->editor.Uri() != document->GetRemoteResourceUri()) return {};
-	options.remoteDocumentPath = window->editor.Path();
+	options.BindRemoteDocument(std::wstring(window->editor.Path()));
 	return window->markdownImages.Begin(window->editor.Uri());
 }
 
@@ -909,7 +981,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteRemoteTask
 		return { Status::NotApplicable, "Linux task selection or file is busy" };
 	}
 	auto tasks = window->tasks;
-	tasks->Load([this, owner = std::weak_ptr(window), source = std::weak_ptr(tasks), group](std::wstring error) {
+	tasks->Load([this, owner = std::weak_ptr(window), source = std::weak_ptr(tasks), group](std::wstring_view error) {
 		const auto active = owner.lock();
 		if (!active || active != m_remoteWindow || !active->online || source.lock() != active->tasks) return;
 		if (!error.empty()) {
@@ -931,7 +1003,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ConfirmRemoteTask
 	const auto window = m_remoteWindow;
 	auto operation = NextTaskExecutionOperationId();
 	if (!window || !window->online || !window->tasks || !window->tasks->Ready() || !operation
-		|| window->TaskSourceBusy(GetDocument()->m_cDocEditor.IsModified()) || !definition.sourceUri) {
+		|| window->TaskSourceBusy(GetDocument()->m_cDocEditor.IsModified()) || !definition.SourceUri()) {
 		return { Status::Failed, "Linux task selection expired" };
 	}
 	auto tasks = window->tasks;
@@ -943,15 +1015,15 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ConfirmRemoteTask
 	tasks->Start(definition, std::move(*operation), [this, current](const auto& selected) {
 		if (!current()) return false;
 		auto prompt = RemoteText(STR_WORKBENCH_TASK_REMOTE_CONFIRM);
-		prompt.append(L"\n\n").append(selected.sourceUri->ToString()).append(L"\n\n").append(selected.label);
-		prompt.append(selected.executionKind == workbench::tasks::ETaskExecutionKind::Process ? L"\n[process] " : L"\n[bash] ");
-		prompt.append(selected.command);
-		for (const auto& argument : selected.arguments) prompt.append(L"\n    ").append(argument);
-		if (selected.workingDirectory) prompt.append(L"\n\ncwd: ").append(*selected.workingDirectory);
+		prompt.append(L"\n\n").append(selected.SourceUri()->ToString()).append(L"\n\n").append(selected.Label());
+		prompt.append(selected.ExecutionKind() == workbench::tasks::ETaskExecutionKind::Process ? L"\n[process] " : L"\n[bash] ");
+		prompt.append(selected.Command());
+		for (const auto& argument : selected.Arguments()) prompt.append(L"\n    ").append(argument);
+		if (selected.WorkingDirectory()) prompt.append(L"\n\ncwd: ").append(*selected.WorkingDirectory());
 		return ::MessageBoxW(GetHwnd(), prompt.c_str(), RemoteText(STR_WORKBENCH_TASK_REMOTE_TITLE).c_str(),
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES && current()
 			&& !m_remoteWindow->TaskSourceBusy(GetDocument()->m_cDocEditor.IsModified());
-	}, [this, current, definition](std::wstring error, const auto& result) {
+	}, [this, current, definition](std::wstring_view error, const auto& result) {
 		if (!current() || error == L"cancelled" || error == L"disconnected") return;
 		if (error.empty() || error == L"launch_failed") {
 			if (PresentTaskResult(definition, result).status == Status::Failed)
@@ -988,7 +1060,7 @@ bool CEditWnd::PickRemoteFile()
 	}();
 	if (!selected || window != m_remoteWindow || !::IsWindow(GetHwnd())) return false;
 	if (!window->online || !selected->version.Matches(window->session.Snapshot(), selected->path)
-		|| window->request != ticket || window->editor.Uri() != source || input != m_presentedEditorInputId
+		|| !window->MatchesRequest(ticket, source) || input != m_presentedEditorInputId
 		|| revision != GetDocument()->m_cDocLineMgr.GetTextRevision()) {
 		ReportRemote(GetHwnd(), STR_WORKBENCH_REMOTE_OPEN_FILE_CHANGED);
 		return false;
@@ -996,7 +1068,8 @@ bool CEditWnd::PickRemoteFile()
 	return OpenRemoteFile(selected->path, &selected->version);
 }
 
-bool CEditWnd::OpenRemoteFile(std::wstring path, const remote::RemoteVersion* pinned, std::int64_t line, int column)
+bool CEditWnd::OpenRemoteFile(std::wstring path, const remote::RemoteVersion* pinned, std::int64_t line, int column,
+	std::optional<ECodeType> searchEncoding)
 {
 	const auto window = m_remoteWindow;
 	if (!window || !window->online || m_remotePickerOpen || !AllowRemoteTransition()) return false;
@@ -1013,8 +1086,9 @@ bool CEditWnd::OpenRemoteFile(std::wstring path, const remote::RemoteVersion* pi
 	auto relative = path;
 	window->reading = window->files.Read(std::move(relative),
 		pinned ? std::optional(*pinned) : std::nullopt, remote::RemoteEditor::kMaximumBytes,
-		[this, ticket, owner = std::weak_ptr(window), path = std::move(path), uri = std::move(*uri),
-			line, column, revision, input = m_presentedEditorInputId](remote::RemoteContent content) mutable {
+		std::bind_front([this, ticket, owner = std::weak_ptr(window), line, column, revision, searchEncoding,
+			input = m_presentedEditorInputId](std::wstring& target, platform::uri::Uri& resource,
+			remote::RemoteContent content) {
 			auto active = owner.lock();
 			if (!active || active != m_remoteWindow || ticket != active->request) return;
 			active->reading = 0;
@@ -1024,13 +1098,13 @@ bool CEditWnd::OpenRemoteFile(std::wstring path, const remote::RemoteVersion* pi
 				return;
 			}
 			if (!content.Succeeded()) return FinishRemoteOperation(content);
-			const auto result = active->editor.Open(std::move(path), std::move(uri), std::move(content),
-				[this] { return AdoptLoadedLegacyFile(); });
+			const auto result = active->editor.Open(std::move(target), std::move(resource), std::move(content),
+				[this] { return AdoptLoadedLegacyFile(); }, searchEncoding);
 			FinishRemoteOperation(result, RemoteInputChange::Opened);
 			if (result.Succeeded() && line > 0 && line <= INT_MAX && column > 0) {
 				MoveRemoteCaret(static_cast<std::uint32_t>(line - 1), static_cast<std::uint32_t>(column - 1));
 			}
-		});
+		}, std::move(path), std::move(*uri)));
 	return window->reading != 0;
 }
 
@@ -1086,7 +1160,7 @@ bool CEditWnd::SaveRemoteAs()
 	if (!RemoteInputMatches(source)) return false;
 	const auto epoch = window->session.Snapshot().epoch;
 	const auto revision = GetDocument()->m_cDocLineMgr.GetTextRevision();
-	const auto file = GetDocument()->m_cDocFile.m_sFileInfo;
+	const auto file = GetDocument()->m_cDocFile.CaptureFileInfo();
 	const auto eol = GetDocument()->m_cDocEditor.GetNewLineCode().GetType();
 	auto selected = [&] {
 		PickerScope picker(m_remotePickerOpen);
@@ -1097,7 +1171,7 @@ bool CEditWnd::SaveRemoteAs()
 	if (!window->online || window->session.Snapshot().epoch != epoch || window->editor.Uri() != source
 		|| window->reading || window->editor.Busy() || !RemoteInputMatches(source)
 		|| revision != GetDocument()->m_cDocLineMgr.GetTextRevision()
-		|| !file.Matches(GetDocument()->m_cDocFile.m_sFileInfo)
+		|| !file.Matches(GetDocument()->m_cDocFile.CaptureFileInfo())
 		|| eol != GetDocument()->m_cDocEditor.GetNewLineCode().GetType()) {
 		ReportRemote(GetHwnd(), STR_WORKBENCH_REMOTE_SAVE_AS_CHANGED);
 		return false;
@@ -1190,7 +1264,7 @@ bool CEditWnd::ConfirmRemoteClose()
 	}
 	const auto source = std::wstring(window->editor.Uri());
 	const auto revision = GetDocument()->m_cDocLineMgr.GetTextRevision();
-	const auto file = GetDocument()->m_cDocFile.m_sFileInfo;
+	const auto file = GetDocument()->m_cDocFile.CaptureFileInfo();
 	const auto epoch = window->session.Snapshot().epoch;
 	const auto target = m_closeTarget;
 	const auto answer = [&] {
@@ -1201,7 +1275,7 @@ bool CEditWnd::ConfirmRemoteClose()
 	if (window != m_remoteWindow || !::IsWindow(GetHwnd()) || window->editor.Uri() != source
 		|| window->session.Snapshot().epoch != epoch || !RemoteInputMatches(source)
 		|| revision != GetDocument()->m_cDocLineMgr.GetTextRevision()
-		|| !file.Matches(GetDocument()->m_cDocFile.m_sFileInfo)) return false;
+		|| !file.Matches(GetDocument()->m_cDocFile.CaptureFileInfo())) return false;
 	if (answer == IDNO) return true;
 	if (answer == IDYES) (void)SaveRemote(target, true);
 	// Veto this synchronous prepare. Only a successful acknowledgement
@@ -1241,13 +1315,13 @@ bool CEditWnd::SaveRemote(CloseTarget target, bool confirmed)
 	}
 	if (!confirmed) {
 		PickerScope guard(m_remotePickerOpen);
-		const auto file = GetDocument()->m_cDocFile.m_sFileInfo;
+		const auto file = GetDocument()->m_cDocFile.CaptureFileInfo();
 		if (::MessageBoxW(GetHwnd(), RemoteText(STR_WORKBENCH_REMOTE_SAVE_CONFIRM).c_str(),
 			GSTR_APPNAME, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES || window != m_remoteWindow
 			|| !::IsWindow(GetHwnd()) || !window->online || window->session.Snapshot().epoch != epoch
-			|| window->request != ticket || window->editor.Uri() != source
+			|| !window->MatchesRequest(ticket, source)
 			|| revision != GetDocument()->m_cDocLineMgr.GetTextRevision()
-			|| !file.Matches(GetDocument()->m_cDocFile.m_sFileInfo) || !AllowRemoteTransition()) return false;
+			|| !file.Matches(GetDocument()->m_cDocFile.CaptureFileInfo()) || !AllowRemoteTransition()) return false;
 	}
 	m_cStatusBar.SetStatusText(0, SBT_NOBORDERS, RemoteText(STR_WORKBENCH_REMOTE_SAVING).c_str());
 	window->editor.Save(true, [this, owner = std::weak_ptr(window), queueClose](auto result) {

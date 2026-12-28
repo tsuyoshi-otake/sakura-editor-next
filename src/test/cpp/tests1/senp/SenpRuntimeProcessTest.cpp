@@ -7,6 +7,7 @@
 #include "senp/SenpRuntimeService.h"
 #include "senp/SenpManagementService.h"
 #include <atomic>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -34,16 +35,19 @@ protected:
 		if (fixtures.empty()) GTEST_SKIP() << "Run tools/verify-senp-runtime.py to build and verify process fixtures";
 		ASSERT_TRUE(std::filesystem::is_regular_file(fixtures / "senp-host-fixture.exe"));
 	}
-	OperationContext Context() const { return { L"", 4, 2, 0, 1 }; }
+	static OperationContext Context() { return { L"", 4, 2, 0, 1 }; }
 	EffectRuntimeLaunch Launch(std::wstring_view scenario = L"echo") const
 	{
 		return { (fixtures / L"senp-host-fixture.exe").native(),
 			(fixtures / (std::wstring(scenario) + L".wasm")).native(), std::wstring(64, L'0'),
 			L"test.extension", Context(), 9 };
 	}
-	std::optional<InvocationResult> WaitResult(CSenpEffectRuntime& runtime) const
+	// A real Wasm component can spend the full cold-start budget compiling.
+	// Allow the same result-delivery margin as SenpOwnerComposition.
+	static constexpr auto kActivationWait = kMaximumColdStart + 2s;
+	std::optional<InvocationResult> WaitResult(CSenpEffectRuntime& runtime, std::chrono::seconds wait = 12s) const
 	{
-		const auto deadline = Clock::now() + 12s;
+		const auto deadline = Clock::now() + wait;
 		while (Clock::now() < deadline) {
 			if (auto result = runtime.TakeCompleted()) return result;
 			if (runtime.Snapshot().workerExited) return std::nullopt;
@@ -90,7 +94,7 @@ TEST_F(SenpRuntimeProcess, RealWasmV2ActivationEventAndFuelTrapUseTheNativeSessi
 	launch.moduleSha256.assign(hash.begin(), hash.end());
 	CSenpEffectRuntime runtime(std::move(launch));
 	ASSERT_EQ(runtime.Start().status, AdmissionStatus::Accepted);
-	auto activation = WaitResult(runtime);
+	auto activation = WaitResult(runtime, kActivationWait);
 	ASSERT_TRUE(activation);
 	ASSERT_EQ(activation->status, InvocationStatus::EffectsReady);
 	ASSERT_EQ(activation->effects.size(), 1U);
@@ -122,7 +126,7 @@ TEST_F(SenpRuntimeProcess, RealGithubIssuesComponentPublishesTheFilteredPageAndN
 	launch.extensionId = L"sakura-github-pull-requests";
 	CSenpEffectRuntime runtime(std::move(launch));
 	ASSERT_EQ(runtime.Start().status, AdmissionStatus::Accepted);
-	auto activation = WaitResult(runtime);
+	auto activation = WaitResult(runtime, kActivationWait);
 	ASSERT_TRUE(activation);
 	ASSERT_EQ(activation->status, InvocationStatus::EffectsReady);
 	ASSERT_EQ(activation->effects.size(), 2U);
@@ -370,32 +374,32 @@ TEST_F(SenpRuntimeProcess, ContributionOwnerUpdateFailureAndShutdownKeepPhysical
 		return {};
 	};
 	const auto first = prepare(launch);
-	ASSERT_EQ(first.status, OwnerChangeStatus::Accepted);
+	ASSERT_EQ(first.Status(), OwnerChangeStatus::Accepted);
 	const auto started = awaitTransition();
 	ASSERT_TRUE(started);
-	ASSERT_EQ(started->status, OwnerChangeStatus::Activated);
-	ASSERT_TRUE(owners.IsCurrent(first.owner));
+	ASSERT_EQ(started->Status(), OwnerChangeStatus::Activated);
+	ASSERT_TRUE(owners.IsCurrent(first.Owner()));
 	const auto firstPid = latest->Snapshot().processId;
 	ASSERT_NE(firstPid, 0U);
 	auto bad = launch;
 	bad.moduleSha256 = std::wstring(64, L'0');
-	ASSERT_EQ(prepare(std::move(bad)).status, OwnerChangeStatus::Accepted);
+	ASSERT_EQ(prepare(std::move(bad)).Status(), OwnerChangeStatus::Accepted);
 	const auto failed = awaitTransition();
 	ASSERT_TRUE(failed);
-	EXPECT_EQ(failed->status, OwnerChangeStatus::Failed);
-	EXPECT_TRUE(owners.IsCurrent(first.owner));
+	EXPECT_EQ(failed->Status(), OwnerChangeStatus::Failed);
+	EXPECT_TRUE(owners.IsCurrent(first.Owner()));
 	const auto updated = prepare(launch);
-	ASSERT_EQ(updated.status, OwnerChangeStatus::Accepted);
+	ASSERT_EQ(updated.Status(), OwnerChangeStatus::Accepted);
 	const auto activated = awaitTransition();
 	ASSERT_TRUE(activated);
-	ASSERT_EQ(activated->status, OwnerChangeStatus::Activated);
-	EXPECT_FALSE(owners.IsCurrent(first.owner));
-	EXPECT_TRUE(owners.IsCurrent(updated.owner));
+	ASSERT_EQ(activated->Status(), OwnerChangeStatus::Activated);
+	EXPECT_FALSE(owners.IsCurrent(first.Owner()));
+	EXPECT_TRUE(owners.IsCurrent(updated.Owner()));
 	const auto secondPid = latest->Snapshot().processId;
 	EXPECT_NE(firstPid, secondPid);
 	EXPECT_EQ(applied, 2U);
 	ASSERT_TRUE(owners.Revoke(launch.extensionId, StopReason::Disabled));
-	EXPECT_FALSE(owners.IsCurrent(updated.owner));
+	EXPECT_FALSE(owners.IsCurrent(updated.Owner()));
 	EXPECT_TRUE(owners.Close());
 	EXPECT_EQ(owners.Snapshot().retiring, 0U);
 	EXPECT_EQ(owners.Snapshot().cleanupFailed, 0U);
@@ -412,10 +416,10 @@ class V1FakeManagement final : public ISenpManagementService {
 public:
 	void SetExtensions(std::vector<ExtensionDescriptor> extensions)
 	{
-		std::lock_guard lock(m_mutex);
-		m_snapshot.state = EManagementState::Ready;
-		m_snapshot.extensions = std::move(extensions);
-		++m_snapshot.revision;
+		std::lock_guard lock(m_publish);
+		auto next = std::make_shared<const ManagementSnapshot>(EManagementState::Ready,
+			m_snapshot.load()->Revision() + 1, std::move(extensions));
+		m_snapshot.store(std::move(next));
 	}
 
 	// Holds the worker inside its next Revision() poll until Release(), so
@@ -438,15 +442,13 @@ public:
 	void Stop() noexcept override {}
 	[[nodiscard]] ManagementSnapshot Snapshot() const override
 	{
-		std::lock_guard lock(m_mutex);
-		return m_snapshot;
+		return *m_snapshot.load();
 	}
 	[[nodiscard]] std::uint64_t Revision() const override
 	{
 		const auto deadline = Clock::now() + 30s;
 		while (m_hold.load() && Clock::now() < deadline) ::Sleep(1);
-		std::lock_guard lock(m_mutex);
-		return m_snapshot.revision;
+		return m_snapshot.load()->Revision();
 	}
 
 private:
@@ -455,8 +457,10 @@ private:
 		return { EManagementOperationStatus::Unavailable, {} };
 	}
 
-	mutable std::mutex m_mutex;
-	ManagementSnapshot m_snapshot;
+	// Readers take one immutable generation without holding a lock while
+	// copying the potentially large extension catalog.
+	std::mutex m_publish;
+	std::atomic<std::shared_ptr<const ManagementSnapshot>> m_snapshot{ std::make_shared<ManagementSnapshot>() };
 	std::atomic<bool> m_hold{ false };
 };
 
@@ -498,16 +502,11 @@ TEST_F(SenpRuntimeProcess, V1HostOverJobMemoryCapIsRetiredWithDiagnostic)
 	// the diagnostic. Unlike the v2 memory-limit oracle in
 	// FaultyPeersCannotLeaveBlockedIoOrPendingInvocations, a v1 host restarts.
 	V1FakeManagement management;
-	ExtensionDescriptor extension;
-	extension.id = L"ext.memory";
-	extension.enabled = true;
-	extension.contributesIndentDecorations = true;
-	extension.modulePath = (fixtures / L"memory-limit.wasm").native();
-	extension.moduleSha256 = std::wstring(64, L'0');
+	ExtensionDescriptor extension({ .id = L"ext.memory", .modulePath = (fixtures / L"memory-limit.wasm").native(),
+		.moduleSha256 = std::wstring(64, L'0'), .enabled = true, .contributesIndentDecorations = true });
 	management.SetExtensions({ extension });
 
-	detail::SenpRuntimeHooks hooks;
-	hooks.hostExecutable = (fixtures / L"senp-host-fixture.exe").native();
+	const detail::SenpRuntimeHooks hooks((fixtures / L"senp-host-fixture.exe").native());
 	const auto service = senp::CreateWin32SenpRuntimeService(management, hooks);
 	ASSERT_TRUE(service->Start());
 	// One line per crash, each sent only after the previous crash restarted
@@ -553,16 +552,11 @@ TEST_F(SenpRuntimeProcess, NonV1HelloPeerIsRefusedAtOpenAndNeverDecorated)
 	// any `decorate` frame exists (the hello precedes the exchange in code),
 	// and the refused identity is retired like any other failure.
 	V1FakeManagement management;
-	ExtensionDescriptor extension;
-	extension.id = L"ext.hello";
-	extension.enabled = true;
-	extension.contributesIndentDecorations = true;
-	extension.modulePath = (fixtures / L"wrong-hello.wasm").native();
-	extension.moduleSha256 = std::wstring(64, L'0');
+	ExtensionDescriptor extension({ .id = L"ext.hello", .modulePath = (fixtures / L"wrong-hello.wasm").native(),
+		.moduleSha256 = std::wstring(64, L'0'), .enabled = true, .contributesIndentDecorations = true });
 	management.SetExtensions({ extension });
 
-	detail::SenpRuntimeHooks hooks;
-	hooks.hostExecutable = (fixtures / L"senp-host-fixture.exe").native();
+	const detail::SenpRuntimeHooks hooks((fixtures / L"senp-host-fixture.exe").native());
 	const auto service = senp::CreateWin32SenpRuntimeService(management, hooks);
 	ASSERT_TRUE(service->Start());
 	(void)service->RequestIndentDecorations(L"\tvalue", 4, 0);
@@ -584,14 +578,10 @@ TEST_F(SenpRuntimeProcess, NonV1HelloPeerIsRefusedAtOpenAndNeverDecorated)
 }
 
 // A v1 extension backed by the fixture peer in its echo mode.
-ExtensionDescriptor V1EchoExtension(const std::filesystem::path& fixtures, std::wstring id)
+ExtensionDescriptor V1EchoExtension(const std::filesystem::path& fixtures, const std::wstring& id)
 {
-	ExtensionDescriptor extension;
-	extension.id = std::move(id);
-	extension.enabled = true;
-	extension.contributesIndentDecorations = true;
-	extension.modulePath = (fixtures / L"echo.wasm").native();
-	extension.moduleSha256 = std::wstring(64, L'0');
+	ExtensionDescriptor extension({ .id = id, .modulePath = (fixtures / L"echo.wasm").native(),
+		.moduleSha256 = std::wstring(64, L'0'), .enabled = true, .contributesIndentDecorations = true });
 	return extension;
 }
 
@@ -605,8 +595,7 @@ TEST_F(SenpRuntimeProcess, V1BatchedFrameRoundTripsThroughTheRealPipe)
 	// the slot-to-line mapping.
 	V1FakeManagement management;
 	management.SetExtensions({ V1EchoExtension(fixtures, L"ext.echo") });
-	detail::SenpRuntimeHooks hooks;
-	hooks.hostExecutable = (fixtures / L"senp-host-fixture.exe").native();
+	const detail::SenpRuntimeHooks hooks((fixtures / L"senp-host-fixture.exe").native());
 	const auto service = senp::CreateWin32SenpRuntimeService(management, hooks);
 	management.Hold();
 	ASSERT_TRUE(service->Start());
@@ -619,8 +608,8 @@ TEST_F(SenpRuntimeProcess, V1BatchedFrameRoundTripsThroughTheRealPipe)
 		const auto result = WaitDecorations(*service, lines[index]);
 		ASSERT_TRUE(result.has_value()) << index;
 		ASSERT_EQ(result->size(), 1U) << index;
-		EXPECT_EQ(result->front().depth, index) << index;
-		EXPECT_EQ(result->front().visualLength, lines[index].size() + 1) << index;
+		EXPECT_EQ(result->front().Depth(), index) << index;
+		EXPECT_EQ(result->front().VisualLength(), lines[index].size() + 1) << index;
 	}
 	EXPECT_EQ(service->Snapshot().state, ERuntimeState::Ready);
 	service->Stop();
@@ -635,8 +624,7 @@ TEST_F(SenpRuntimeProcess, V1RevisionChangeKeepsTheUnchangedHostProcess)
 	const auto a = V1EchoExtension(fixtures, L"ext.a");
 	const auto b = V1EchoExtension(fixtures, L"ext.b");
 	management.SetExtensions({ a, b });
-	detail::SenpRuntimeHooks hooks;
-	hooks.hostExecutable = (fixtures / L"senp-host-fixture.exe").native();
+	const detail::SenpRuntimeHooks hooks((fixtures / L"senp-host-fixture.exe").native());
 	const auto service = senp::CreateWin32SenpRuntimeService(management, hooks);
 	ASSERT_TRUE(service->Start());
 	const auto first = WaitDecorations(*service, L"\tfirst");

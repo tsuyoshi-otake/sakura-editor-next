@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <memory>
 #include "CShiftJis.h"
 #include "charset/charcode.h"
 #include "charset/codechecker.h"
@@ -46,7 +47,6 @@ int CShiftJis::GetSizeOfChar( const char* pData, int nDataLen, int nIdx )
 int CShiftJis::SjisToUni( const char *pSrc, const int nSrcLen, wchar_t *pDst, bool* pbError )
 {
 	ECharSet echarset;
-	int nclen;
 	const unsigned char *pr, *pr_end;
 	unsigned short *pw;
 	bool berror_tmp, berror=false;
@@ -62,38 +62,27 @@ int CShiftJis::SjisToUni( const char *pSrc, const int nSrcLen, wchar_t *pDst, bo
 	pr_end = reinterpret_cast<const unsigned char*>(pSrc + nSrcLen);
 	pw = reinterpret_cast<unsigned short*>(pDst);
 
-	for( ; (nclen = CheckSjisChar(reinterpret_cast<const char*>(pr), pr_end-pr, &echarset)) != 0; pr += nclen ){
+	while( CheckSjisChar(reinterpret_cast<const char*>(pr), pr_end-pr, &echarset) != 0 ){
 		switch( echarset ){
 		case CHARSET_ASCII7:
-			// 保護コード
-			if( nclen != 1 ){
-				nclen = 1;
-			}
 			// 7-bit ASCII 文字を変換
 			*pw = static_cast<unsigned short>( *pr );
 			pw += 1;
+			++pr;
 			break;
 		case CHARSET_JIS_ZENKAKU:
 		case CHARSET_JIS_HANKATA:
-			// 保護コード
-			if( echarset == CHARSET_JIS_ZENKAKU && nclen != 2 ){
-				nclen = 2;
-			}
-			if( echarset == CHARSET_JIS_HANKATA && nclen != 1 ){
-				nclen = 1;
-			}
 			// 全角文字または半角カタカナ文字を変換
 			pw += _SjisToUni_char( pr, pw, echarset, &berror_tmp );
 			if( berror_tmp == true ){
 				berror = true;
 			}
+			pr += echarset == CHARSET_JIS_ZENKAKU ? 2 : 1;
 			break;
-		default:/* CHARSET_BINARY:*/
-			if( nclen != 1 ){	// 保護コード
-				nclen = 1;
-			}
-			// エラーが見つかった
-			pw += BinToText( pr, nclen, pw );
+		default: // CHARSET_BINARY
+			// 保護コード。未変換の1バイトだけを PUA に写し、次の文字は再判定する。
+			pw += BinToText(pr, 1, pw);
+			++pr;
 		}
 	}
 
@@ -117,7 +106,8 @@ EConvertResult CShiftJis::SJISToUnicode( const CMemory& cSrc, CNativeW* pDstMem 
 	if( &cSrc == pDstMem->_GetMemory() )
 	{
 		// 変換先バッファサイズを設定してメモリ領域確保
-		wchar_t* pDst = new (std::nothrow) wchar_t[nSrcLen];
+		std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nSrcLen] };
+		auto* const pDst = buffer.get();
 		if( pDst == nullptr ){
 			return RESULT_FAILURE;
 		}
@@ -128,8 +118,6 @@ EConvertResult CShiftJis::SJISToUnicode( const CMemory& cSrc, CNativeW* pDstMem 
 		// pDstを更新
 		pDstMem->_GetMemory()->SetRawDataHoldBuffer( pDst, nDstLen*sizeof(wchar_t) );
 
-		// 後始末
-		delete [] pDst;
 	}
 	else
 	{
@@ -226,7 +214,8 @@ EConvertResult CShiftJis::UnicodeToSJIS( const CNativeW& cSrc, CMemory* pDstMem 
 	int nSrcLen = pMem->GetRawLength() / sizeof(wchar_t);
 
 	// 変換先バッファサイズを設定してバッファを確保
-	char* pDst = new (std::nothrow) char[ nSrcLen * 2 ];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[ nSrcLen * 2 ] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -237,8 +226,6 @@ EConvertResult CShiftJis::UnicodeToSJIS( const CNativeW& cSrc, CMemory* pDstMem 
 	// pMemを更新
 	pDstMem->SetRawDataHoldBuffer( pDst, nDstLen );
 
-	// 後始末
-	delete[] pDst;
 
 	// 結果
 	if( berror == true ){
@@ -253,7 +240,6 @@ EConvertResult CShiftJis::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCH
 {
 	CNativeW		cCharBuffer;
 	EConvertResult	res;
-	int				i;
 	unsigned char*	ps;
 	WCHAR*			pd;
 	bool			bbinary=false;
@@ -280,7 +266,7 @@ EConvertResult CShiftJis::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCH
 	ps = reinterpret_cast<unsigned char*>( cCharBuffer._GetMemory()->GetRawPtr() );
 	pd = pDst;
 	if( bbinary == false ){
-		for (i = cCharBuffer._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
+		for (int i = cCharBuffer._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
 			auto_sprintf( pd, L"%02X", *ps);
 		}
 	}else{

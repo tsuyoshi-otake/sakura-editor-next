@@ -757,7 +757,7 @@ docs/formal/models.json              （新規）S38: TLA+ モデル ↔ コー�
 
 ### S28 MD / EXPL / TERM / UPD / SENP クラスタを所有ディレクトリへ物理移動する
 
-- 対象: `sakura_core/window/CEditWnd.cpp`（MD 465 行 / EXPL 327 / TERM 224 / UPD 161 / SENP 278 = 1,455 行）、`sakura_core/markdown/`、`sakura_core/workbench/explorer/`、`sakura_core/terminal/window/CTerminalTool.h`、`sakura_core/workbench/win32/ProblemsOutputPanelProjection.h`、`sakura_core/update/UpdateComposition.h`、`sakura_core/senp/SenpRuntimeService.h`
+- 対象: `sakura_core/window/CEditWnd.cpp`（MD 465 行 / EXPL 327 / TERM 224 / UPD 161 / SENP 278 = 1,455 行）、`sakura_core/markdown/`、`sakura_core/workbench/explorer/`、`sakura_core/terminal/presentation/CTerminalTool.h`、`sakura_core/workbench/win32/ProblemsOutputPanelProjection.h`、`sakura_core/update/UpdateComposition.h`、`sakura_core/senp/SenpRuntimeService.h`
 - 内容: MD → `sakura_core/markdown/MarkdownPreviewHost.h`（新規）、EXPL → `sakura_core/workbench/explorer/ExplorerCommandExecutor.h`（新規）、TERM → 既存 `CTerminalTool` と `ProblemsOutputPanelProjection` へ吸収、UPD → 既存 `UpdateComposition` へ吸収、SENP → `sakura_core/workbench/editor/SenpEditorHost.h`（新規）。いずれも専用テストが既に存在する（`src/test/cpp/tests1/markdown/` 5 本、ExplorerToolTest 系 4 本、TerminalToolTest、WorkbenchUpdateCommandsTest、Senp 系 28 本）。
 - 新しい境界: 各機能の Issue が `CEditWnd.cpp` を開かずに済む。
 - テスト: 新規テスト追加なしで既存テストが通ることを確認。

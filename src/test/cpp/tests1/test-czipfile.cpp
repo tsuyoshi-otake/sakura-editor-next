@@ -5,6 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include <cstdlib>
 #include "io/CZipFile.h"
 #include "ZipArchiveFixture.h"
 
@@ -37,7 +39,7 @@ bool WriteBinaryToFile(BinarySequenceView bin, std::filesystem::path path)
 		return false;
 	}
 
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 		// 内部的なストリームインスタンスを用意する
 		// std::byteでパラメータ化したstd::basic_ofstreamだとMinGWビルドが動作しないので、
 		// あえて標準の1バイト実装を使う
@@ -48,12 +50,9 @@ bool WriteBinaryToFile(BinarySequenceView bin, std::filesystem::path path)
 		}
 
 		os.write(std::bit_cast<const char*>(bin.data()), bin.length());
-	}
-	catch (...) {
-		return false;
-	}
-
-	return true;
+		os.close();
+		return os.good();
+	}, []() noexcept { return false; });
 }
 
 /*!
@@ -81,7 +80,7 @@ std::filesystem::path GetTempFilePathWithExt(std::wstring_view prefix, std::wstr
 
 		tempPath.replace_extension(extension.data());
 
-		if (std::error_code ec; !std::filesystem::exists(tempPath, ec)) {
+		if (std::error_code probeError; !std::filesystem::exists(tempPath, probeError) && !probeError) {
 			return tempPath;
 		}
 	}
@@ -155,25 +154,25 @@ void extract_zip_resource(
 
 	// 取得したzipファイルデータを一時ファイルに書き込む
 	WriteBinaryToFile(bin, tempPath);
-	assert(std::filesystem::exists(tempPath));
+	ASSERT_TRUE(std::filesystem::exists(tempPath));
 
 	extract_zip(tempPath, optOutDir.value_or(GetIniFileName().remove_filename()));
 
 	// 作成した一時ファイルを削除する
 	std::filesystem::remove(tempPath, ec);
 }
-
-/*!
- * @brief CZipFIleのテスト
- */
-TEST(CZipFile, DISABLED_IsNG) // 安定しないので無効化する
+// 他のテストの OleInitialize やプロセス内の暗黙の MTA に左右されないようにする。
+TEST(CZipFile, UninitializedApartment)
 {
-	// IShellDispatchを使うためにOLEを初期化する必要がある
-	// このテストでは初期化を忘れた場合の挙動を確認する
-	CZipFile cZipFile;
-	EXPECT_FALSE(cZipFile.IsOk());
-
-	// この場合、他のメソッドを呼び出すと落ちる。
+	ASSERT_EXIT({
+		APTTYPE apartment;
+		APTTYPEQUALIFIER qualifier;
+		if (::CoGetApartmentType(&apartment, &qualifier) != CO_E_NOTINITIALIZED) std::_Exit(1);
+		CZipFile zip;
+		if (zip.IsOk()) std::_Exit(2);
+		if (zip.SetZip(L"missing.zip")) std::_Exit(3);
+		std::_Exit(0);
+	}, ::testing::ExitedWithCode(0), "");
 }
 
 /*!
@@ -218,6 +217,10 @@ TEST(CZipFile, CZipFIle)
 
 		// プラグイン設定があるかチェックする
 		EXPECT_TRUE(cZipFile.ChkPluginDef(L"plugin.def", folderName));
+		// Each lookup must acquire and release its own Folder interface.
+		std::wstring repeatedFolder;
+		EXPECT_TRUE(cZipFile.ChkPluginDef(L"PLUGIN.DEF", repeatedFolder));
+		EXPECT_EQ(folderName, repeatedFolder);
 
 		// zipファイルを解凍する
 		// 展開自体はWindowsの機能なので、展開後パスの存在チェックのみ行う

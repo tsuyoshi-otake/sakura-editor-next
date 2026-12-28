@@ -29,7 +29,8 @@ class CaptureContextSource final : public ICEditDocWorkingCopyCaptureContextSour
 public:
 	void SetContext(std::optional<CEditDocWorkingCopyCaptureContext> context)
 	{
-		m_context = std::move(context);
+		if (context) m_context.emplace(std::move(*context));
+		else m_context.reset();
 	}
 
 	[[nodiscard]] std::optional<CEditDocWorkingCopyCaptureContext> CurrentCaptureContext() const override
@@ -52,7 +53,9 @@ protected:
 		// bootstrap establishes this cache first; keep the focused native-adapter
 		// fixture under the same prerequisite instead of depending on suite order.
 		SelectCharWidthCache(CWM_FONT_EDIT, CWM_CACHE_SHARE);
-		InitCharWidthCache(GetDllShareData().m_Common.m_sView.m_lf);
+		const auto* const data = pcShareData->GetDllShareDataPtr();
+		ASSERT_NE(nullptr, data);
+		InitCharWidthCache(data->CommonSettings().m_sView.m_lf);
 	}
 
 	static void TearDownTestSuite()
@@ -69,7 +72,7 @@ protected:
 	{
 		auto uri = platform::uri::Uri::Parse(value);
 		EXPECT_TRUE(uri);
-		return uri ? EditorDocumentIdentity{ .resource = std::move(*uri.value) }
+		return uri ? EditorDocumentIdentity::FromResource(std::move(uri).TakeValue())
 			: EditorDocumentIdentity{};
 	}
 
@@ -77,7 +80,7 @@ protected:
 	{
 		auto uri = platform::uri::Uri::FromWindowsPath(value);
 		EXPECT_TRUE(uri);
-		return uri ? EditorDocumentIdentity{ .resource = std::move(*uri.value) }
+		return uri ? EditorDocumentIdentity::FromResource(std::move(uri).TakeValue())
 			: EditorDocumentIdentity{};
 	}
 
@@ -103,17 +106,10 @@ protected:
 	static EditorWorkingCopyRecoveryRequest RecoveryFrom(
 		const EditorWorkingCopyPersistenceSnapshot& snapshot, std::uint64_t generation = 1)
 	{
-		WorkingCopyBackup backup{
-			.scope = { "profile.test", "workspace.test" },
-			.identity = snapshot.identity,
-			.generation = generation,
-			.contentVersion = snapshot.contentVersion,
-			.encoding = snapshot.encoding,
-			.eol = snapshot.eol,
-			.dirty = true,
-			.content = snapshot.content,
-		};
-		backup.checksum = CWorkingCopyPersistenceCodec::ComputeContentChecksum(backup.content);
+		auto backup = std::make_shared<const WorkingCopyBackup>(
+			WorkingCopyPersistenceScope{ "profile.test", "workspace.test" }, snapshot.identity, generation,
+			snapshot.contentVersion, CWorkingCopyPersistenceCodec::ComputeContentChecksum(snapshot.content),
+			snapshot.encoding, snapshot.eol, true, snapshot.content);
 		EditorSessionInputDescriptor input{
 			.inputId = snapshot.inputId,
 			.inputTypeId = snapshot.inputTypeId,
@@ -145,8 +141,8 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, NamedDocumentRoundTripsWithout
 	const auto captured = source.Capture();
 	ASSERT_EQ(EEditorWorkingCopySnapshotStatus::Captured, captured.status);
 	ASSERT_TRUE(captured.snapshot);
-	EXPECT_TRUE(captured.snapshot->identity.canonicalResource);
-	EXPECT_FALSE(captured.snapshot->identity.opaqueId);
+	EXPECT_TRUE(captured.snapshot->identity.CanonicalResource());
+	EXPECT_FALSE(captured.snapshot->identity.OpaqueId());
 	EXPECT_EQ(EWorkingCopyTextEncoding::Utf8WithBom, captured.snapshot->encoding);
 	EXPECT_EQ(EWorkingCopyEol::CrLf, captured.snapshot->eol);
 	EXPECT_EQ(17U, captured.snapshot->contentVersion);
@@ -159,8 +155,8 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, NamedDocumentRoundTripsWithout
 	const auto request = RecoveryFrom(*captured.snapshot);
 	const auto prepared = target.Prepare(request);
 	ASSERT_EQ(EEditorWorkingCopyRecoveryStatus::Prepared, prepared.status);
-	ASSERT_TRUE(prepared.coreIdentity);
-	ASSERT_TRUE(prepared.coreIdentity->resource);
+	ASSERT_TRUE(prepared.CoreIdentity());
+	ASSERT_TRUE(prepared.CoreIdentity()->Resource());
 	EXPECT_EQ(CLogicInt(0), targetDocument->m_cDocLineMgr.GetLineCount());
 
 	static_cast<void>(target.Commit(request));
@@ -191,7 +187,7 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, CaptureProjectsLegacyLogicalTe
 	context.SetContext(CEditDocWorkingCopyCaptureContext{
 		.inputId = "input.document-core-projection",
 		.inputTypeId = "workbench.editor.text",
-		.documentIdentity = { .opaqueId = "untitled.document-core-projection" },
+		.documentIdentity = EditorDocumentIdentity::FromOpaque("untitled.document-core-projection"),
 		.documentRevision = 23,
 	});
 	CEditDocWorkingCopyPersistenceAdapter adapter(*document, context);
@@ -219,12 +215,9 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, InvalidUtf8FailsPrepareWithout
 		.dirty = true,
 		.encoding = EWorkingCopyTextEncoding::Utf8,
 		.eol = EWorkingCopyEol::Lf,
-		.content = "valid",
+		.content = std::string("\xc3\x28", 2),
 	};
-	auto request = RecoveryFrom(snapshot);
-	request.backup.content = std::string("\xc3\x28", 2);
-	request.backup.checksum =
-		CWorkingCopyPersistenceCodec::ComputeContentChecksum(request.backup.content);
+	const auto request = RecoveryFrom(snapshot);
 
 	EXPECT_EQ(EEditorWorkingCopyRecoveryStatus::Failed, adapter.Prepare(request).status);
 	static_cast<void>(adapter.Commit(request));
@@ -239,7 +232,7 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, CapturePreservesNamedAndUntitl
 	context.SetContext(CEditDocWorkingCopyCaptureContext{
 		.inputId = "input.identity",
 		.inputTypeId = "workbench.editor.text",
-		.documentIdentity = { .opaqueId = "untitled.stable.1" },
+		.documentIdentity = EditorDocumentIdentity::FromOpaque("untitled.stable.1"),
 		.documentRevision = 9,
 	});
 
@@ -253,8 +246,8 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, CapturePreservesNamedAndUntitl
 	ASSERT_EQ(EEditorWorkingCopySnapshotStatus::Captured, untitledCapture.status);
 	ASSERT_TRUE(untitledCapture.snapshot);
 	EXPECT_EQ(std::optional<std::string>("untitled.stable.1"),
-		untitledCapture.snapshot->identity.opaqueId);
-	EXPECT_FALSE(untitledCapture.snapshot->identity.canonicalResource);
+		untitledCapture.snapshot->identity.OpaqueId());
+	EXPECT_FALSE(untitledCapture.snapshot->identity.CanonicalResource());
 	EXPECT_TRUE(untitledCapture.snapshot->dirty);
 
 	auto named = NewDocument();
@@ -274,10 +267,10 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, CapturePreservesNamedAndUntitl
 	const auto namedCapture = namedAdapter.Capture();
 	ASSERT_EQ(EEditorWorkingCopySnapshotStatus::Captured, namedCapture.status);
 	ASSERT_TRUE(namedCapture.snapshot);
-	EXPECT_TRUE(namedCapture.snapshot->identity.canonicalResource);
+	EXPECT_TRUE(namedCapture.snapshot->identity.CanonicalResource());
 	EXPECT_EQ(std::optional<std::string>("file:///D:/core/authoritative.txt"),
-		namedCapture.snapshot->identity.canonicalResource);
-	EXPECT_FALSE(namedCapture.snapshot->identity.opaqueId);
+		namedCapture.snapshot->identity.CanonicalResource());
+	EXPECT_FALSE(namedCapture.snapshot->identity.OpaqueId());
 	EXPECT_EQ(EWorkingCopyTextEncoding::Windows1252, namedCapture.snapshot->encoding);
 	EXPECT_EQ(EWorkingCopyEol::Cr, namedCapture.snapshot->eol);
 	EXPECT_TRUE(namedCapture.snapshot->dirty);
@@ -334,6 +327,9 @@ TEST_F(CEditDocWorkingCopyPersistenceAdapterTest, AbortPreparedDiscardsTheStaged
 		.content = "must-not-commit",
 	};
 	const auto request = RecoveryFrom(snapshot);
+	const EditorWorkingCopyRecoveryRequest missing{ request.input, {} };
+	EXPECT_EQ(EEditorWorkingCopyRecoveryStatus::Failed, adapter.Prepare(missing).status);
+	EXPECT_EQ(EEditorWorkingCopyRecoveryCommitStatus::NotPrepared, adapter.Commit(request));
 	EXPECT_EQ(EEditorWorkingCopyRecoveryStatus::Prepared, adapter.Prepare(request).status);
 
 	adapter.AbortPrepared();

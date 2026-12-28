@@ -17,12 +17,15 @@
 */
 #include "StdAfx.h"
 #include "window/CSplitterWnd.h"
-#include "window/CSplitBoxWnd.h"
+#include <utility>
+#include <algorithm>
 #include "window/CEditWnd.h"
 #include "view/CEditView.h"
 #include "env/DLLSHAREDATA.h"
 #include "uiparts/CGraphics.h"
 #include "apiwrap/StdApi.h"
+#include "apiwrap/StdControl.h"
+#include <windowsx.h>
 #include "CSelectLang.h"
 #include "config/system_constants.h"
 #include "apiwrap/DarkMode.h"
@@ -30,25 +33,27 @@
 constexpr auto SPLITTER_FRAME_WIDTH = 3;
 constexpr auto SPLITTER_MARGIN = 2;
 
-//	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
-CSplitterWnd::CSplitterWnd()
-: CWnd(L"::CSplitterWnd")
+// 分割時とサイズ変更時で同じ右下隅の占有条件を使用する。
+static bool ShouldShowSizeBox(CEditWnd& frame, const CommonSetting& settings, cxx::WindowMessage::Handle parent)
 {
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
-
-	for( int v=0; v < MAXCOUNTOFVIEW; v++ ){
-		m_ChildWndArr[v] = nullptr;				/* 子ウィンドウ配列 */
+	if (frame.m_cFuncKeyWnd.GetHwnd() && settings.m_sWindow.m_nFUNCKEYWND_Place == 1) return false;
+	if (frame.m_cTabWnd.GetHwnd() && settings.m_sTabBar.m_eTabPosition == TabPosition_Bottom) return false;
+	if (frame.m_cStatusBar.GetStatusHwnd() || frame.GetMiniMap().GetHwnd()) return false;
+	if (frame.m_cDlgFuncList.GetHwnd()) {
+		const auto side = frame.m_cDlgFuncList.GetDockSide();
+		if (side == DOCKSIDE_RIGHT || side == DOCKSIDE_BOTTOM) return false;
 	}
-	return;
+	WINDOWPLACEMENT placement{};
+	placement.length = sizeof(placement);
+	return ::GetWindowPlacement(parent, &placement) && placement.showCmd != SW_SHOWMAXIMIZED;
 }
 
-CSplitterWnd::~CSplitterWnd()
+CSplitterWnd::CSplitterWnd(CEditWnd& frame)
+	: CWnd(L"::CSplitterWnd"), m_frame(frame)
 {
 }
 
-/* 初期化 */
-HWND CSplitterWnd::Create( HWND hwndParent )
+bool CSplitterWnd::Create()
 {
 	LPCWSTR pszClassName = L"SplitterWndClass";
 
@@ -71,8 +76,8 @@ HWND CSplitterWnd::Create( HWND hwndParent )
 	}
 
 	/* 基底クラスメンバ呼び出し */
-	HWND hWnd = CWnd::Create(
-		hwndParent,
+	const auto hWnd = CWnd::Create(
+		m_frame.GetHwnd(),
 		0, // extended window style
 		pszClassName,	// Pointer to a null-terminated string or is an atom.
 		pszClassName, // pointer to window name
@@ -83,44 +88,24 @@ HWND CSplitterWnd::Create( HWND hwndParent )
 		0, // window height
 		nullptr // handle to menu, or child-window identifier
 	);
+	if (!hWnd) return false;
 	DarkMode::setDarkWndSafe(hWnd);
-	return hWnd;
+	return true;
 }
 
-/* 子ウィンドウの設定
-	@param hwndEditViewArr [in] HWND配列 NULL終端
-*/
-void CSplitterWnd::SetChildWndArr( HWND* hwndEditViewArr )
+// Publish only the prefix of views which have finished native creation.
+// Never retain windows from a previous layout beyond that prefix.
+void CSplitterWnd::RefreshViews()
 {
-	int v=0;
-	for( ; v < MAXCOUNTOFVIEW && hwndEditViewArr[v]; v++ ){
-		m_ChildWndArr[v] = hwndEditViewArr[v];				/* 子ウィンドウ配列 */
+	const int available = (std::min)(m_frame.GetAllViewCount(), MAXCOUNTOFVIEW);
+	int count = 0;
+	while (count < available) {
+		const auto window = m_frame.GetView(count).GetHwnd();
+		if (!window) break;
+		m_ChildWndArr[count++] = window;
 	}
-	m_nChildWndCount = v;
-	// 残りはNULLで埋める
-	for( ; v < MAXCOUNTOFVIEW; v++ ){
-		m_ChildWndArr[v] = nullptr;
-	}
-
-	// 2002/05/11 YAZAKI 不要な処理と思われる
-	/* ウィンドウの分割 */
-//	DoSplit( m_nHSplitPos, m_nVSplitPos );
-//	DoSplit( 0, 0 );
-	return;
-}
-
-/* 分割フレーム描画 */
-void CSplitterWnd::DrawFrame( HDC hdc, RECT* prc )
-{
-	CSplitBoxWnd::Draw3dRect( hdc, prc->left, prc->top, prc->right, prc->bottom,
-		::GetSysColor( COLOR_3DSHADOW ),
-		::GetSysColor( COLOR_3DHILIGHT )
-	);
-	CSplitBoxWnd::Draw3dRect( hdc, prc->left + 1, prc->top + 1, prc->right - 2, prc->bottom - 2,
-		RGB( 0, 0, 0 ),
-		::GetSysColor( COLOR_3DFACE )
-	);
-	return;
+	m_nChildWndCount = count;
+	while (count < MAXCOUNTOFVIEW) m_ChildWndArr[count++] = nullptr;
 }
 
 /* 分割トラッカーの表示 */
@@ -233,8 +218,6 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 //	int					i;
 	BOOL				bVUp;
 	BOOL				bHUp;
-	BOOL				bSizeBox;
-	CEditWnd*			pCEditWnd = &GetEditWnd();
 	bVUp = FALSE;
 	bHUp = FALSE;
 
@@ -246,45 +229,9 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 	if( 0 != nVertical || 0 != nHorizontal ){
 		// 分割指示。まだ未作成なら2つ目以降のビューを作成します
 		// 今のところは分割数に関係なく4つまで一度に作ります。
-		pCEditWnd->CreateEditViewBySplit(2*2);
+		if (!m_frame.CreateEditViewBySplit(MAXCOUNTOFVIEW)) return;
 	}
-	/*
-	|| ファンクションキーを下に表示している場合はサイズボックスを表示しない
-	|| ステータスパーを表示している場合はサイズボックスを表示しない
-	*/
-	if( nullptr == pCEditWnd
-	 ||( nullptr != pCEditWnd->m_cFuncKeyWnd.GetHwnd()
-	  && 1 == m_pShareData->m_Common.m_sWindow.m_nFUNCKEYWND_Place	/* ファンクションキー表示位置／0:上 1:下 */
-	  )
-	){
-		bSizeBox = FALSE;
-	}else if( nullptr != pCEditWnd->m_cTabWnd.GetHwnd()
-		&& m_pShareData->m_Common.m_sTabBar.m_eTabPosition == TabPosition_Bottom ) {
-		bSizeBox = FALSE;
-	}else{
-		bSizeBox = TRUE;
-		/* ステータスパーを表示している場合はサイズボックスを表示しない */
-		if( nullptr != pCEditWnd->m_cStatusBar.GetStatusHwnd() ){
-			bSizeBox = FALSE;
-		}
-	}
-	if( nullptr != pCEditWnd->m_cDlgFuncList.GetHwnd() ){
-		EDockSide eDockSideFL = pCEditWnd->m_cDlgFuncList.GetDockSide();
-		if( eDockSideFL == DOCKSIDE_RIGHT || eDockSideFL == DOCKSIDE_BOTTOM ){
-			bSizeBox = FALSE;
-		}
-	}
-	if( pCEditWnd->GetMiniMap().GetHwnd() ){
-		bSizeBox = FALSE;
-	}
-
-	/* メインウィンドウが最大化されている場合はサイズボックスを表示しない */
-	WINDOWPLACEMENT	wp;
-	wp.length = sizeof( wp );
-	::GetWindowPlacement( GetParentHwnd(), &wp );
-	if( SW_SHOWMAXIMIZED == wp.showCmd ){
-		bSizeBox = FALSE;
-	}
+	const BOOL bSizeBox = ShouldShowSizeBox(m_frame, m_frame.GetShareData()->CommonSettings(), GetParentHwnd());
 
 	int v;
 	for( v=0; v < m_nChildWndCount; v++ ){
@@ -325,7 +272,7 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 //		if( NULL != pcViewArr[2] ) pcViewArr[2]->SplitBoxOnOff( FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 //		if( NULL != pcViewArr[3] ) pcViewArr[3]->SplitBoxOnOff( FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 
-		OnSize( nullptr, 0, 0, 0 );
+		ResizePanes();
 
 		if( nAllSplitRowsOld == 1 && nAllSplitColsOld == 1 ){
 		}else
@@ -397,7 +344,7 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 		if( nullptr != pcViewArr[2] ) pcViewArr[2]->SplitBoxOnOff( FALSE, TRUE, bSizeBox );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 //		if( NULL != pcViewArr[3] ) pcViewArr[3]->SplitBoxOnOff( FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 
-		OnSize( nullptr, 0, 0, 0 );
+		ResizePanes();
 
 		if( nAllSplitRowsOld == 1 && nAllSplitColsOld == 1 ){
 			/* 上下に分割したとき */
@@ -406,7 +353,7 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 				pcViewArr[0]->CopyViewStatus( pcViewArr[2] );
 			}
 			// YAZAKI
-			pcViewArr[2]->GetTextArea().SetViewTopLine( pcViewArr[0]->GetTextArea().GetViewTopLine() + pcViewArr[0]->GetTextArea().m_nViewRowNum );
+			pcViewArr[2]->GetTextArea().SetViewTopLine( pcViewArr[0]->GetTextArea().GetViewTopLine() + pcViewArr[0]->GetTextArea().VisibleRows() );
 		}
 		else if( nAllSplitRowsOld > 1 && nAllSplitColsOld == 1 ){
 		}
@@ -474,7 +421,7 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 //		if( NULL != pcViewArr[2] ) pcViewArr[2]->SplitBoxOnOff( FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 //		if( NULL != pcViewArr[3] ) pcViewArr[3]->SplitBoxOnOff( FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 
-		OnSize( nullptr, 0, 0, 0 );
+		ResizePanes();
 
 		if( nAllSplitRowsOld == 1 && nAllSplitColsOld == 1 ){
 			/* ペインの表示状態を他のビューにコピー */
@@ -526,7 +473,7 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 		if( nullptr != pcViewArr[2] ){ pcViewArr[2]->SplitBoxOnOff( FALSE, FALSE, FALSE );}	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		if( nullptr != pcViewArr[3] ){ pcViewArr[3]->SplitBoxOnOff( FALSE, FALSE, bSizeBox );}	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 
-		OnSize( nullptr, 0, 0, 0 );
+		ResizePanes();
 
 		if( nAllSplitRowsOld == 1 && nAllSplitColsOld == 1 ){
 			/* ペインの表示状態を他のビューにコピー */
@@ -565,7 +512,7 @@ void CSplitterWnd::DoSplit( int nHorizontal, int nVertical )
 		}
 		nActivePane = m_nActivePane;
 	}
-	OnSize( nullptr, 0, 0, 0 );
+	ResizePanes();
 
 	/* アクティブになったことをペインに通知 */
 	if( m_ChildWndArr[nActivePane] != nullptr ){
@@ -779,8 +726,23 @@ int CSplitterWnd::GetLastPane( void )
 	return nPane;
 }
 
+LRESULT CSplitterWnd::DispatchEvent(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param)
+{
+	switch (message) {
+	case WM_SIZE: ResizePanes(); break;
+	case WM_PAINT: Paint(window); break;
+	case WM_MOUSEMOVE: TrackSplit(GET_X_LPARAM(param), GET_Y_LPARAM(param)); break;
+	case WM_LBUTTONDOWN: BeginSplit(GET_X_LPARAM(param), GET_Y_LPARAM(param)); break;
+	case WM_LBUTTONUP: EndSplit(); break;
+	case WM_LBUTTONDBLCLK: ToggleSplit(GET_X_LPARAM(param), GET_Y_LPARAM(param)); break;
+	default: return CWnd::DispatchEvent(window, message, word, param);
+	}
+	return 0;
+}
+
 /* 描画処理 */
-LRESULT CSplitterWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+void CSplitterWnd::Paint(cxx::WindowMessage::Handle hwnd)
 {
 	HDC			hdc;
 	PAINTSTRUCT	ps;
@@ -810,83 +772,33 @@ LRESULT CSplitterWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_un
 		}
 	}
 	::EndPaint(hwnd, &ps);
-	return 0L;
 }
 
 /* ウィンドウサイズの変更処理 */
-LRESULT CSplitterWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+void CSplitterWnd::ResizePanes()
 {
-	CEditWnd*	pCEditWnd = &GetEditWnd();
-	CEditView*	pcViewArr[MAXCOUNTOFVIEW];
+	if (!m_frame.GetHwnd() || GetParentHwnd() != m_frame.GetHwnd()) return;
+	CEditView*	pcViewArr[MAXCOUNTOFVIEW]{};
 	int					i;
 	RECT		rcClient;
 	const int	nFrameWidth = DpiScaleX(SPLITTER_FRAME_WIDTH);
-	BOOL		bSizeBox;
 	for( i = 0; i < m_nChildWndCount; ++i ){
 		pcViewArr[i] = ( CEditView* )::GetWindowLongPtr( m_ChildWndArr[i], GWLP_USERDATA );
 	}
 
-	/*
-	|| ファンクションキーを下に表示している場合はサイズボックスを表示しない
-	|| ステータスパーを表示している場合はサイズボックスを表示しない
-	*/
-	if( nullptr == pCEditWnd
-	 ||( nullptr != pCEditWnd->m_cFuncKeyWnd.GetHwnd()
-	  && 1 == m_pShareData->m_Common.m_sWindow.m_nFUNCKEYWND_Place	/* ファンクションキー表示位置／0:上 1:下 */
-	  )
-	){
-		bSizeBox = FALSE;
-	}else if( nullptr != pCEditWnd->m_cTabWnd.GetHwnd()
-		&& m_pShareData->m_Common.m_sTabBar.m_eTabPosition == TabPosition_Bottom ) {
-		bSizeBox = FALSE;
-	}else{
-		bSizeBox = TRUE;
-		/* ステータスパーを表示している場合はサイズボックスを表示しない */
-		if( nullptr != pCEditWnd->m_cStatusBar.GetStatusHwnd() ){
-			bSizeBox = FALSE;
-		}
-	}
-	if( nullptr != pCEditWnd->m_cDlgFuncList.GetHwnd() ){
-		EDockSide eDockSideFL = pCEditWnd->m_cDlgFuncList.GetDockSide();
-		if( eDockSideFL == DOCKSIDE_RIGHT || eDockSideFL == DOCKSIDE_BOTTOM ){
-			bSizeBox = FALSE;
-		}
-	}
-	if( pCEditWnd->GetMiniMap().GetHwnd() ){
-		bSizeBox = FALSE;
-	}
-
-	/* メインウィンドウが最大化されている場合はサイズボックスを表示しない */
-	WINDOWPLACEMENT	wp;
-	wp.length = sizeof( wp );
-	::GetWindowPlacement( GetParentHwnd(), &wp );
-	if( SW_SHOWMAXIMIZED == wp.showCmd ){
-		bSizeBox = FALSE;
-	}
+	const BOOL bSizeBox = ShouldShowSizeBox(m_frame, m_frame.GetShareData()->CommonSettings(), GetParentHwnd());
 
 	::GetClientRect( GetHwnd(), &rcClient );
 
-	struct ChildPlacement final {
-		HWND window{};
-		int x{};
-		int y{};
-		int width{};
-		int height{};
-	};
+	ApiWrap::ChildWindowLayout<MAXCOUNTOFVIEW> children;
 	struct SplitBoxState final {
 		CEditView* view{};
 		BOOL vert{};
 		BOOL horz{};
 		BOOL sizeBox{};
 	};
-	ChildPlacement placements[MAXCOUNTOFVIEW]{};
 	SplitBoxState splitBoxStates[MAXCOUNTOFVIEW]{};
-	int placementCount = 0;
 	int splitBoxStateCount = 0;
-	const auto addPlacement = [&](HWND window, int x, int y, int width, int height) {
-		if( window == nullptr || placementCount >= MAXCOUNTOFVIEW ) return;
-		placements[placementCount++] = { window, x, y, width, height };
-	};
 	const auto addSplitBoxState = [&](CEditView* view, BOOL vert, BOOL horz, BOOL sizeBox) {
 		if( view == nullptr || splitBoxStateCount >= MAXCOUNTOFVIEW ) return;
 		splitBoxStates[splitBoxStateCount++] = { view, vert, horz, sizeBox };
@@ -894,49 +806,49 @@ LRESULT CSplitterWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 
 	if( m_nAllSplitRows == 1 && m_nAllSplitCols == 1 ){
 		if( m_ChildWndArr[0] != nullptr ){
-			addPlacement( m_ChildWndArr[0], 0, 0, rcClient.right, rcClient.bottom );
+			children.Place( m_ChildWndArr[0], 0, 0, rcClient.right, rcClient.bottom );
 
 			addSplitBoxState( pcViewArr[0], TRUE, TRUE, bSizeBox );		/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 	}else
 	if( m_nAllSplitRows == 2 && m_nAllSplitCols == 1 ){
 		if( m_ChildWndArr[0] != nullptr ){
-			addPlacement( m_ChildWndArr[0], 0, 0, rcClient.right, m_nVSplitPos );
+			children.Place( m_ChildWndArr[0], 0, 0, rcClient.right, m_nVSplitPos );
 			addSplitBoxState( pcViewArr[0], FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 		if( m_ChildWndArr[2] != nullptr ){
-			addPlacement( m_ChildWndArr[2], 0, m_nVSplitPos + nFrameWidth,
+			children.Place( m_ChildWndArr[2], 0, m_nVSplitPos + nFrameWidth,
 				rcClient.right, rcClient.bottom - (m_nVSplitPos + nFrameWidth) );
 			addSplitBoxState( pcViewArr[2], FALSE, TRUE, bSizeBox );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 	}else
 	if( m_nAllSplitRows == 1 && m_nAllSplitCols == 2 ){
 		if( m_ChildWndArr[0] != nullptr ){
-			addPlacement( m_ChildWndArr[0], 0, 0, m_nHSplitPos, rcClient.bottom );
+			children.Place( m_ChildWndArr[0], 0, 0, m_nHSplitPos, rcClient.bottom );
 			addSplitBoxState( pcViewArr[0], FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 		if( m_ChildWndArr[1] != nullptr ){
-			addPlacement( m_ChildWndArr[1], m_nHSplitPos + nFrameWidth, 0,
+			children.Place( m_ChildWndArr[1], m_nHSplitPos + nFrameWidth, 0,
 				rcClient.right - (m_nHSplitPos + nFrameWidth), rcClient.bottom );
 			addSplitBoxState( pcViewArr[1], TRUE, FALSE, bSizeBox );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 	}else{
 		if( m_ChildWndArr[0] != nullptr ){
-			addPlacement( m_ChildWndArr[0], 0, 0, m_nHSplitPos, m_nVSplitPos );
+			children.Place( m_ChildWndArr[0], 0, 0, m_nHSplitPos, m_nVSplitPos );
 			addSplitBoxState( pcViewArr[0], FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 		if( m_ChildWndArr[1] != nullptr ){
-			addPlacement( m_ChildWndArr[1], m_nHSplitPos + nFrameWidth, 0,
+			children.Place( m_ChildWndArr[1], m_nHSplitPos + nFrameWidth, 0,
 				rcClient.right - (m_nHSplitPos + nFrameWidth), m_nVSplitPos );
 			addSplitBoxState( pcViewArr[1], FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 		if( m_ChildWndArr[2] != nullptr ){
-			addPlacement( m_ChildWndArr[2], 0, m_nVSplitPos + nFrameWidth,
+			children.Place( m_ChildWndArr[2], 0, m_nVSplitPos + nFrameWidth,
 				m_nHSplitPos, rcClient.bottom - (m_nVSplitPos + nFrameWidth) );
 			addSplitBoxState( pcViewArr[2], FALSE, FALSE, FALSE );	/* 縦・横の分割ボックスのＯＮ／ＯＦＦ */
 		}
 		if( m_ChildWndArr[3] != nullptr ){
-			addPlacement( m_ChildWndArr[3], m_nHSplitPos + nFrameWidth,
+			children.Place( m_ChildWndArr[3], m_nHSplitPos + nFrameWidth,
 				m_nVSplitPos + nFrameWidth,
 				rcClient.right - (m_nHSplitPos + nFrameWidth),
 				rcClient.bottom - (m_nVSplitPos + nFrameWidth) );
@@ -946,29 +858,7 @@ LRESULT CSplitterWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 
 	// Apply all sibling geometry in one transaction and queue one no-erase
 	// repaint.  A resize must not paint panes against mixed splitter geometry.
-	HDWP defer = placementCount > 0 ? ::BeginDeferWindowPos( placementCount ) : nullptr;
-	bool deferred = defer != nullptr;
-	if( deferred ){
-		for( int index = 0; index < placementCount; ++index ){
-			const auto& placement = placements[index];
-			defer = ::DeferWindowPos( defer, placement.window, nullptr,
-				placement.x, placement.y, placement.width, placement.height,
-				SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW );
-			if( defer == nullptr ){
-				deferred = false;
-				break;
-			}
-		}
-		if( deferred ) deferred = ::EndDeferWindowPos( defer ) != FALSE;
-	}
-	if( !deferred ){
-		for( int index = 0; index < placementCount; ++index ){
-			const auto& placement = placements[index];
-			(void)::SetWindowPos( placement.window, nullptr,
-				placement.x, placement.y, placement.width, placement.height,
-				SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW );
-		}
-	}
+	children.Apply();
 	for( int index = 0; index < splitBoxStateCount; ++index ){
 		const auto& state = splitBoxStates[index];
 		state.view->SplitBoxOnOff( state.vert, state.horz, state.sizeBox );
@@ -977,19 +867,13 @@ LRESULT CSplitterWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 		RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN );
 	//デスクトップがちらつくのでだめ!
 	//::InvalidateRect( GetHwnd(), NULL, TRUE );	//再描画してね。	//@@@ 2003.06.11 MIK
-	return 0L;
 }
 
 /* マウス移動時の処理 */
-LRESULT CSplitterWnd::OnMouseMove( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+void CSplitterWnd::TrackSplit(int xPos, int yPos)
 {
 	int		nHit;
 	RECT	rc;
-	int		xPos;
-	int		yPos;
-
-	xPos = (int)(short)LOWORD(lParam);
-	yPos = (int)(short)HIWORD(lParam);
 
 	nHit = HitTestSplitter( xPos, yPos );
 	switch( nHit ){
@@ -1025,18 +909,12 @@ LRESULT CSplitterWnd::OnMouseMove( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 		DrawSplitter( xPos, yPos, TRUE );
 //		MYTRACE( L"xPos=%d yPos=%d \n", xPos, yPos );
 	}
-	return 0L;
 }
 
 /* マウス左ボタン押下時の処理 */
-LRESULT CSplitterWnd::OnLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+void CSplitterWnd::BeginSplit(int xPos, int yPos)
 {
 	int		nHit;
-	int		xPos;
-	int		yPos;
-
-	xPos = (int)(short)LOWORD(lParam);
-	yPos = (int)(short)HIWORD(lParam);
 
 	::SetFocus( GetParentHwnd() );
 	/* 分割バーへのヒットテスト */
@@ -1048,36 +926,22 @@ LRESULT CSplitterWnd::OnLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]
 	/* 分割トラッカーの表示 */
 	DrawSplitter( xPos, yPos, FALSE );
 
-	return 0L;
 }
 
 /* マウス左ボタン解放時の処理 */
-LRESULT CSplitterWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+void CSplitterWnd::EndSplit()
 {
-	int bDraggingOld;
-	int nX;
-	int nY;
-
 	if( m_bDragging ){
 		/* 分割トラッカーの表示 */
 		DrawSplitter( m_nDragPosX, m_nDragPosY, FALSE );
-		bDraggingOld = m_bDragging;
-		m_bDragging = 0;
+		const int bDraggingOld = std::exchange(m_bDragging, 0);
 		::ReleaseCapture();
 		if( nullptr != m_hcurOld ){
 			::SetCursor( m_hcurOld );
 		}
 		/* ウィンドウの分割 */
-		if( m_nAllSplitRows == 1 ){
-			nY = 0;
-		}else{
-			nY = m_nDragPosY;
-		}
-		if( m_nAllSplitCols == 1 ){
-			nX = 0;
-		}else{
-			nX = m_nDragPosX;
-		}
+		const int nY = m_nAllSplitRows == 1 ? 0 : m_nDragPosY;
+		const int nX = m_nAllSplitCols == 1 ? 0 : m_nDragPosX;
 		if( bDraggingOld == 1 ){
 			DoSplit( m_nHSplitPos, nY );
 		}else
@@ -1088,47 +952,27 @@ LRESULT CSplitterWnd::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 			DoSplit( nX, nY );
 		}
 	}
-	return 0L;
 }
 
 /* マウス左ボタンダブルクリック時の処理 */
-LRESULT CSplitterWnd::OnLButtonDblClk( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+void CSplitterWnd::ToggleSplit(int xPos, int yPos)
 {
-	int nX;
-	int nY;
-	int	nHit;
-	int	xPos;
-	int	yPos;
-
-	xPos = (int)(short)LOWORD(lParam);
-	yPos = (int)(short)HIWORD(lParam);
-
-	nHit = HitTestSplitter( xPos, yPos );
+	const int nHit = HitTestSplitter( xPos, yPos );
 	if( nHit == 1 ){
-		if( m_nAllSplitCols == 1 ){
-			nX = 0;
-		}else{
-			nX = m_nHSplitPos;
-		}
-		DoSplit( nX , 0 );
+		DoSplit(m_nAllSplitCols == 1 ? 0 : m_nHSplitPos, 0);
 	}else
 	if( nHit == 2 ){
-		if( m_nAllSplitRows == 1 ){
-			nY = 0;
-		}else{
-			nY = m_nVSplitPos;
-		}
-		DoSplit( 0 , nY );
+		DoSplit(0, m_nAllSplitRows == 1 ? 0 : m_nVSplitPos);
 	}else
 	if( nHit == 3 ){
 		DoSplit( 0 , 0 );
 	}
-	OnMouseMove( GetHwnd(), 0, 0, MAKELONG( xPos, yPos ) );
-	return 0L;
+	TrackSplit(xPos, yPos);
 }
 
 /* アプリケーション定義のメッセージ(WM_APP <= msg <= 0xBFFF) */
-LRESULT CSplitterWnd::DispatchEvent_WM_APP( [[maybe_unused]] HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam )
+LRESULT CSplitterWnd::DispatchEvent_WM_APP(cxx::WindowMessage::Handle, UINT uMsg,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	int nPosX;
 	int nPosY;

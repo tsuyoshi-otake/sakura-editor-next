@@ -10,6 +10,8 @@
 #include "textmate/TextMateGrammarModel.h"
 #include "textmate/TextMatePlistGrammarLoader.h"
 
+#include <string>
+
 namespace {
 
 using textmate::EPlistDiagnosticCode;
@@ -82,26 +84,50 @@ TEST(TextMatePlistGrammarLoaderTest, Load_ValidGrammar_ProducesScopeNameAndRootP
 	const GrammarCompileResult result = TextMatePlistGrammarLoader::Load(kValidGrammarPlist);
 
 	ASSERT_TRUE(result.Succeeded());
-	EXPECT_EQ(L"source.demo", result.grammar->scopeName);
-	ASSERT_EQ(1u, result.grammar->fileTypes.size());
-	EXPECT_EQ(L"demo", result.grammar->fileTypes[0]);
+	EXPECT_EQ(L"source.demo", result.grammar->ScopeName());
+	ASSERT_EQ(1u, result.grammar->FileTypes().size());
+	EXPECT_EQ(L"demo", result.grammar->FileTypes()[0]);
 
-	const TextMateRule* rootRule = result.grammar->Rule(result.grammar->rootRuleId);
+	const TextMateRule* rootRule = result.grammar->RootRule();
 	ASSERT_NE(nullptr, rootRule);
-	ASSERT_EQ(2u, rootRule->patterns.size());
+	ASSERT_EQ(2u, rootRule->Patterns().size());
 
-	const TextMateRule* keywordRule = PatternRule(*result.grammar, rootRule->patterns, 0);
+	const TextMateRule* keywordRule = PatternRule(*result.grammar, rootRule->Patterns(), 0);
 	ASSERT_NE(nullptr, keywordRule);
 	EXPECT_EQ(ERuleKind::Match, keywordRule->kind);
-	EXPECT_EQ(L"\\bif\\b", keywordRule->matchSource);
+	EXPECT_EQ(L"\\bif\\b", keywordRule->MatchSource());
 
-	ASSERT_EQ(1u, result.grammar->repository.count(L"string"));
-	const TextMateRule* stringRule = result.grammar->Rule(result.grammar->repository.at(L"string"));
+	ASSERT_NE(nullptr, result.grammar->NamedRule(L"string"));
+	const TextMateRule* stringRule = result.grammar->NamedRule(L"string");
 	ASSERT_NE(nullptr, stringRule);
 	EXPECT_EQ(ERuleKind::BeginEnd, stringRule->kind);
-	EXPECT_EQ(L"string.quoted.double.demo", stringRule->name);
-	ASSERT_EQ(1u, stringRule->beginCaptures.size());
-	EXPECT_EQ(L"punctuation.definition.string.begin.demo", stringRule->beginCaptures[0].name);
+	EXPECT_EQ(L"string.quoted.double.demo", stringRule->Name());
+	ASSERT_EQ(1u, stringRule->BeginCaptures().size());
+	EXPECT_EQ(L"punctuation.definition.string.begin.demo", stringRule->BeginCaptures()[0].name);
+}
+
+TEST(TextMatePlistGrammarLoaderTest, Parse_PreservesFlagTypesAndOnlyAcceptsIntegerTruthiness)
+{
+	const auto result = TextMatePlistGrammarLoader::Parse(
+		"<plist><dict>"
+		"<key>boolean</key><false/>"
+		"<key>integer</key><integer>1</integer>"
+		"<key>real</key><real>1</real>"
+		"</dict></plist>");
+	ASSERT_TRUE(result.Succeeded());
+	const auto* boolean = result.value->Find(L"boolean");
+	const auto* integer = result.value->Find(L"integer");
+	const auto* real = result.value->Find(L"real");
+	ASSERT_NE(nullptr, boolean);
+	ASSERT_NE(nullptr, integer);
+	ASSERT_NE(nullptr, real);
+	EXPECT_TRUE(boolean->IsBool());
+	EXPECT_FALSE(boolean->AsTruthy(true));
+	EXPECT_TRUE(integer->IsInteger());
+	EXPECT_TRUE(integer->AsTruthy());
+	EXPECT_TRUE(real->IsDouble());
+	EXPECT_FALSE(real->AsTruthy());
+	EXPECT_EQ(nullptr, result.value->Find(L"absent"));
 }
 
 TEST(TextMatePlistGrammarLoaderTest, Parse_SelfClosingRoot_ProducesEmptyObject)
@@ -198,8 +224,20 @@ TEST(TextMatePlistGrammarLoaderTest, Parse_PredefinedAndNumericEntities_DecodeCo
 	const GrammarCompileResult result = TextMatePlistGrammarLoader::Load(source);
 
 	ASSERT_TRUE(result.Succeeded());
-	ASSERT_EQ(1u, result.grammar->fileTypes.size());
-	EXPECT_EQ(L"a &<b> \"q\" 's' A B", result.grammar->fileTypes[0]);
+	ASSERT_EQ(1u, result.grammar->FileTypes().size());
+	EXPECT_EQ(L"a &<b> \"q\" 's' A B", result.grammar->FileTypes()[0]);
+}
+
+TEST(TextMatePlistGrammarLoaderTest, Parse_NumericReferencesRequireDigitsAndUnicodeScalars)
+{
+	for (const auto* reference : { "&#;", "&#x;", "&#X;", "&#0;", "&#xD800;", "&#1114112;" }) {
+		const auto source = std::string("<plist><dict><key>scopeName</key><string>")
+			+ reference + "</string></dict></plist>";
+		const auto result = TextMatePlistGrammarLoader::Parse(source);
+		EXPECT_FALSE(result.Succeeded()) << reference;
+		ASSERT_TRUE(result.diagnostic.has_value()) << reference;
+		EXPECT_EQ(EPlistDiagnosticCode::MalformedXml, result.diagnostic->code) << reference;
+	}
 }
 
 TEST(TextMatePlistGrammarLoaderTest, Parse_MismatchedEndTag_FailsAsMalformedXml)

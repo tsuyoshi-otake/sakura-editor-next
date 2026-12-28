@@ -24,7 +24,14 @@ public:
 	virtual ConfigurationResult Update(const ConfigurationUpdate& request) = 0;
 	virtual ConfigurationResult ReplaceSource(const ConfigurationReplaceSource& request) = 0;
 	virtual ConfigurationBatchResult ReplaceSources(const ConfigurationReplaceSources& request) = 0;
-	virtual ConfigurationSubscription Subscribe(ConfigurationListener listener) = 0;
+
+	//! A nonempty listener receives changes in commit order. Reentrant or
+	//! concurrent writes enqueue behind the current delivery. Empty listeners
+	//! and exhausted IDs return an inactive token. Allocation failure propagates
+	//! without registering. Reset cancels pending calls. An acquired call can
+	//! finish and must own its captures. Service destruction detaches observers.
+	//! IsActive reports ownership of cleanup until the token is reset or moved.
+	[[nodiscard]] virtual ConfigurationSubscription ObserveChanges(ConfigurationListener listener) = 0;
 };
 
 } // namespace config

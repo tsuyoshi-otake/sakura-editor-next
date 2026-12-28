@@ -16,9 +16,9 @@
 CRecentGrepFolder::CRecentGrepFolder()
 {
 	Create(
-		GetShareData()->m_sSearchKeywords.m_aGrepFolders.dataPtr(),
-		GetShareData()->m_sSearchKeywords.m_aGrepFolders.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sSearchKeywords.m_aGrepFolders._GetSizeRef(),
+		GetShareData()->SearchHistory().m_aGrepFolders.dataPtr(),
+		GetShareData()->SearchHistory().m_aGrepFolders.dataPtr()->GetBufferCount(),
+		&GetShareData()->SearchHistory().m_aGrepFolders._GetSizeRef(),
 		nullptr,
 		MAX_GREPFOLDER,
 		nullptr
@@ -61,7 +61,7 @@ int CRecentGrepFolder::CompareItem( const CGrepFolderString* p1, LPCWSTR p2 ) co
 
 void CRecentGrepFolder::CopyItem( CGrepFolderString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentGrepFolder::ValidateReceiveType( LPCWSTR p ) const

@@ -6,6 +6,8 @@
 #include "window/DocumentBreadcrumbs.h"
 #include "window/DocumentTabActionLayout.h"
 
+#include <limits>
+
 namespace tabbar {
 namespace {
 
@@ -240,8 +242,8 @@ TEST(DocumentBreadcrumbs, UsesWorkspaceRelativeFilesystemSegments)
 {
 	const auto result = breadcrumbs::BuildDocumentBreadcrumbs(
 		LR"(C:\repo\src\main.cpp)", { LR"(C:\repo)" });
-	EXPECT_TRUE(result.workspaceRelative);
-	EXPECT_EQ((std::vector<std::wstring>{ L"src", L"main.cpp" }), result.segments);
+	EXPECT_TRUE(result.IsWorkspaceRelative());
+	EXPECT_EQ((std::vector<std::wstring>{ L"src", L"main.cpp" }), result.Segments());
 }
 
 TEST(DocumentBreadcrumbs, LongestMatchingMultiRootWinsCaseInsensitively)
@@ -249,52 +251,84 @@ TEST(DocumentBreadcrumbs, LongestMatchingMultiRootWinsCaseInsensitively)
 	const auto result = breadcrumbs::BuildDocumentBreadcrumbs(
 		LR"(C:\REPO\packages\editor\main.cpp)",
 		{ LR"(c:\repo)", LR"(c:\repo\packages\editor)" });
-	EXPECT_TRUE(result.workspaceRelative);
-	EXPECT_EQ((std::vector<std::wstring>{ L"main.cpp" }), result.segments);
+	EXPECT_TRUE(result.IsWorkspaceRelative());
+	EXPECT_EQ((std::vector<std::wstring>{ L"main.cpp" }), result.Segments());
 }
 
 TEST(DocumentBreadcrumbs, OutsideWorkspaceNeverDisplaysAbsolutePath)
 {
 	const auto result = breadcrumbs::BuildDocumentBreadcrumbs(
 		LR"(D:\external\notes.txt)", { LR"(C:\repo)" });
-	EXPECT_FALSE(result.workspaceRelative);
-	EXPECT_EQ((std::vector<std::wstring>{ L"notes.txt" }), result.segments);
+	EXPECT_FALSE(result.IsWorkspaceRelative());
+	EXPECT_EQ((std::vector<std::wstring>{ L"notes.txt" }), result.Segments());
+}
+
+TEST(DocumentBreadcrumbs, NormalizedPathOutsideItsApparentRootHasOnlyAFileName)
+{
+	const auto result = breadcrumbs::BuildDocumentBreadcrumbs(
+		LR"(C:\repo\..\outside\notes.txt)", { LR"(C:\repo)" });
+	EXPECT_FALSE(result.IsWorkspaceRelative());
+	EXPECT_EQ((std::vector<std::wstring>{ L"notes.txt" }), result.Segments());
 }
 
 TEST(DocumentBreadcrumbs, UntitledInputHasNoFilesystemBreadcrumbs)
 {
 	const auto result = breadcrumbs::BuildDocumentBreadcrumbs(L"", { LR"(C:\repo)" });
-	EXPECT_FALSE(result.workspaceRelative);
-	EXPECT_TRUE(result.segments.empty());
+	EXPECT_FALSE(result.IsWorkspaceRelative());
+	EXPECT_TRUE(result.Segments().empty());
 }
 
 TEST(LineNumberLayout, UsesVsCodeMinimumAndDecorationDefaults)
 {
 	const auto layout = view::line_number::CalculateWorkbenchLineNumberLayout(42, 8, 96);
-	EXPECT_EQ(5, layout.digitCount);
-	EXPECT_EQ(40, layout.lineNumbersWidth);
-	EXPECT_EQ(10, layout.decorationsWidth);
-	EXPECT_EQ(50, layout.totalWidth);
-	EXPECT_EQ(32, view::line_number::RightAlignedDigitX(layout, 1));
+	EXPECT_EQ(5, layout.Digits());
+	EXPECT_EQ(40, layout.NumberWidth());
+	EXPECT_EQ(10, layout.DecorationsWidth());
+	EXPECT_EQ(50, layout.TotalWidth());
+	EXPECT_EQ(32, layout.RightAlignedDigitX(1));
+}
+
+TEST(LineNumberLayout, DecimalDigitsDoNotOverflowAtTheLargestLogicalLine)
+{
+	using view::line_number::DecimalDigitCount;
+	static_assert(DecimalDigitCount(99) == 2);
+	static_assert(DecimalDigitCount(100) == 3);
+	EXPECT_EQ(9, DecimalDigitCount(999999999));
+	EXPECT_EQ(10, DecimalDigitCount(1000000000));
+	EXPECT_EQ(10, DecimalDigitCount((std::numeric_limits<int>::max)()));
 }
 
 TEST(LineNumberLayout, ExpandsForActualDigitsAndScalesOnlyDecorations)
 {
 	const auto layout = view::line_number::CalculateWorkbenchLineNumberLayout(123456, 9, 144);
-	EXPECT_EQ(6, layout.digitCount);
-	EXPECT_EQ(54, layout.lineNumbersWidth);
-	EXPECT_EQ(15, layout.decorationsWidth);
-	EXPECT_EQ(69, layout.totalWidth);
-	EXPECT_EQ(0, view::line_number::RightAlignedDigitX(layout, 6));
+	EXPECT_EQ(6, layout.Digits());
+	EXPECT_EQ(54, layout.NumberWidth());
+	EXPECT_EQ(15, layout.DecorationsWidth());
+	EXPECT_EQ(69, layout.TotalWidth());
+	EXPECT_EQ(0, layout.RightAlignedDigitX(6));
+}
+
+TEST(LineNumberLayout, LegacySeparatorAndUnnumberedInsetsUseTheSameMeasurement)
+{
+	using view::line_number::LineNumberLayout;
+	const auto legacy = LineNumberLayout::Numbered(4 + 1, 8, 3);
+	EXPECT_EQ(40, legacy.NumberWidth());
+	EXPECT_EQ(43, legacy.TotalWidth());
+	const auto minimap = LineNumberLayout::Unnumbered(4, 8, 3);
+	EXPECT_EQ(0, minimap.Digits());
+	EXPECT_EQ(7, minimap.TotalWidth());
+	const auto overflow = LineNumberLayout::Numbered(10, (std::numeric_limits<int>::max)(), 10);
+	EXPECT_EQ((std::numeric_limits<int>::max)(), overflow.TotalWidth());
+	EXPECT_EQ(0, overflow.RightAlignedDigitX(10));
 }
 
 TEST(LineNumberLayout, TreatsZeroDpiAndEmptyDocumentsDeterministically)
 {
 	const auto layout = view::line_number::CalculateWorkbenchLineNumberLayout(0, 0, 0);
-	EXPECT_EQ(5, layout.digitCount);
-	EXPECT_EQ(1, layout.maxDigitWidth);
-	EXPECT_EQ(10, layout.decorationsWidth);
-	EXPECT_EQ(4, view::line_number::RightAlignedDigitX(layout, 1));
+	EXPECT_EQ(5, layout.Digits());
+	EXPECT_EQ(1, layout.DigitWidth());
+	EXPECT_EQ(10, layout.DecorationsWidth());
+	EXPECT_EQ(4, layout.RightAlignedDigitX(1));
 }
 
 } // namespace

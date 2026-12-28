@@ -24,15 +24,9 @@ TEST(TerminalCaptureIndex, CoalescesCurrentDirtyRangesWithoutCopyingText)
 {
 	auto index = MakeIndex();
 	const auto initial = index.CurrentCursor();
-	TerminalChangeRecord first;
-	first.revision = TerminalContentRevision{ 2 };
-	first.screenEpoch = 1;
-	first.dirtyScreenRanges = { { 7, 9 }, { 2, 3 } };
+	TerminalChangeRecord first{ TerminalContentRevision{ 2 }, 1, { { 7, 9 }, { 2, 3 } }, {}, {}, {}, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(first)));
-	TerminalChangeRecord second;
-	second.revision = TerminalContentRevision{ 3 };
-	second.screenEpoch = 1;
-	second.dirtyScreenRanges = { { 4, 6 }, { 20, 20 } };
+	TerminalChangeRecord second{ TerminalContentRevision{ 3 }, 1, { { 4, 6 }, { 20, 20 } }, {}, {}, {}, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(second)));
 
 	const auto delta = index.ChangesSince(initial);
@@ -46,17 +40,9 @@ TEST(TerminalCaptureIndex, AggregatesContiguousAppendedHistoryOrdinals)
 {
 	auto index = MakeIndex();
 	const auto initial = index.CurrentCursor();
-	TerminalChangeRecord first;
-	first.revision = TerminalContentRevision{ 2 };
-	first.screenEpoch = 1;
-	first.appendedHistoryBeginOrdinal = 100;
-	first.appendedHistoryEndOrdinal = 101;
+	TerminalChangeRecord first{ TerminalContentRevision{ 2 }, 1, {}, 100, 101, {}, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(first)));
-	TerminalChangeRecord second;
-	second.revision = TerminalContentRevision{ 3 };
-	second.screenEpoch = 1;
-	second.appendedHistoryBeginOrdinal = 102;
-	second.appendedHistoryEndOrdinal = 104;
+	TerminalChangeRecord second{ TerminalContentRevision{ 3 }, 1, {}, 102, 104, {}, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(second)));
 
 	const auto delta = index.ChangesSince(initial);
@@ -69,15 +55,9 @@ TEST(TerminalCaptureIndex, ReportsGapWhenTheBoundedJournalEvictsHistory)
 {
 	auto index = MakeIndex({ 1, 16 });
 	const auto initial = index.CurrentCursor();
-	TerminalChangeRecord first;
-	first.revision = TerminalContentRevision{ 2 };
-	first.screenEpoch = 1;
-	first.dirtyScreenRanges = { { 1, 1 } };
+	TerminalChangeRecord first{ TerminalContentRevision{ 2 }, 1, { { 1, 1 } }, {}, {}, {}, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(first)));
-	TerminalChangeRecord second;
-	second.revision = TerminalContentRevision{ 3 };
-	second.screenEpoch = 1;
-	second.dirtyScreenRanges = { { 2, 2 } };
+	TerminalChangeRecord second{ TerminalContentRevision{ 3 }, 1, { { 2, 2 } }, {}, {}, {}, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(second)));
 
 	const auto delta = index.ChangesSince(initial);
@@ -91,10 +71,7 @@ TEST(TerminalCaptureIndex, ScrollbackEvictionInvalidatesAnOlderBaseOrdinal)
 {
 	auto index = MakeIndex();
 	const auto initial = index.CurrentCursor();
-	TerminalChangeRecord change;
-	change.revision = TerminalContentRevision{ 2 };
-	change.screenEpoch = 1;
-	change.evictedThroughOrdinal = 105;
+	TerminalChangeRecord change{ TerminalContentRevision{ 2 }, 1, {}, {}, {}, 105, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(change)));
 
 	const auto delta = index.ChangesSince(initial);
@@ -105,13 +82,11 @@ TEST(TerminalCaptureIndex, ScrollbackEvictionInvalidatesAnOlderBaseOrdinal)
 TEST(TerminalCaptureIndex, ACurrentRevisionWithAnOlderBaseStillReportsAGap)
 {
 	auto index = MakeIndex();
-	TerminalChangeRecord change;
-	change.revision = TerminalContentRevision{ 2 };
-	change.screenEpoch = 1;
-	change.evictedThroughOrdinal = 105;
+	TerminalChangeRecord change{ TerminalContentRevision{ 2 }, 1, {}, {}, {}, 105, {} };
 	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded, index.Record(std::move(change)));
-	auto forgedCurrent = index.CurrentCursor();
-	forgedCurrent.scrollbackBaseOrdinal = 100;
+	const auto current = index.CurrentCursor();
+	const TerminalCaptureCursor forgedCurrent{ current.version, current.runtimeGeneration, current.instanceId,
+		current.instanceGeneration, current.screenEpoch, current.revision, 100 };
 
 	const auto delta = index.ChangesSince(forgedCurrent);
 	EXPECT_EQ(ETerminalCaptureDeltaCode::Gap, delta.code);
@@ -130,12 +105,23 @@ TEST(TerminalCaptureIndex, ANewScreenEpochRequiresBoundedResynchronization)
 	EXPECT_EQ(2u, delta.nextCursor.screenEpoch);
 }
 
+TEST(TerminalCaptureIndex, RejectedRangeCannotPublishAnEvictionOrConsumeTheRevision)
+{
+	auto index = MakeIndex();
+	const auto initial = index.CurrentCursor();
+	EXPECT_EQ(ETerminalCaptureIndexRecordCode::InvalidRecord,
+		index.Record({ { 2 }, 1, { { 9, 2 } }, 0, 0, 105, false }));
+	EXPECT_EQ(initial, index.CurrentCursor());
+	EXPECT_EQ(0u, index.RetainedRecordCount());
+	ASSERT_EQ(ETerminalCaptureIndexRecordCode::Succeeded,
+		index.Record({ { 2 }, 1, { { 2, 9 } }, 0, 0, 0, false }));
+	EXPECT_EQ(ETerminalCaptureDeltaCode::Delta, index.ChangesSince(initial).code);
+}
+
 TEST(TerminalCaptureIndex, RejectsSkippedRevisionWithoutChangingTheCursor)
 {
 	auto index = MakeIndex();
-	TerminalChangeRecord invalid;
-	invalid.revision = TerminalContentRevision{ 3 };
-	invalid.screenEpoch = 1;
+	TerminalChangeRecord invalid{ TerminalContentRevision{ 3 }, 1, {}, {}, {}, {}, {} };
 	EXPECT_EQ(ETerminalCaptureIndexRecordCode::InvalidRecord, index.Record(std::move(invalid)));
 	EXPECT_EQ(1u, index.CurrentCursor().revision.value);
 }

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/files/RemoteFiles.h"
 
 #include <algorithm>
@@ -121,6 +122,9 @@ bool Upload(Step step)
 }
 
 struct Operation {
+	friend class ::remote::RemoteFileOperations;
+	friend class ::remote::RemoteFiles;
+private:
 	Step step;
 	std::wstring path;
 	std::wstring destination;
@@ -148,6 +152,7 @@ struct Operation {
 	RemoteFiles::PageCallback onPage;
 	RemoteFiles::ResultCallback onDelete;
 
+public:
 	Operation(Step initial, std::wstring source) : step(initial), path(std::move(source)) {}
 
 	Resource Key(const std::wstring& relative) const
@@ -184,6 +189,8 @@ struct Operation {
 using Pending = std::shared_ptr<Operation>;
 
 struct DirectoryWatch {
+	friend class ::remote::RemoteFileOperations;
+private:
 	std::uint64_t epoch{};
 	WatchPaths wanted;
 	WatchPaths registered;
@@ -295,9 +302,9 @@ void RemoteFileOperations::PollChanges(WatchClock::time_point now)
 		!m_session.IsConnected() || m_session.Snapshot().epoch != m_watch.epoch) return;
 	// Let the Explorer finish reconciling the previous hints (including
 	// disappearing child directories) before replacing or polling watches.
-	for (const auto& pending : m_pending) {
-		if (pending.second->step == Step::List) return;
-	}
+	if (std::any_of(m_pending.begin(), m_pending.end(), [](const auto& pending) {
+		return pending.second->step == Step::List;
+	})) return;
 	const bool replacing = m_watch.wanted != m_watch.registered;
 	if (!replacing && m_watch.registered.empty()) return;
 	if (!m_session.CanSend(L"watchDirectories") || !m_session.CanSend(L"pollChanges")) {
@@ -579,10 +586,9 @@ bool RemoteFileOperations::Send(const Pending& op)
 	const auto self = shared_from_this();
 	const bool supported = m_session.CanSend(method);
 	if (!Current(*op) || !supported || !m_session.Send(std::move(method), std::move(params), [self, op](RemoteReply reply) {
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			self->Receive(op, std::move(reply));
-		}
-		catch (...) {
+		})) {
 			if (!op->done) self->Invalid(op);
 		}
 	})) {
@@ -743,12 +749,10 @@ void RemoteFileOperations::Finish(const Pending& op, std::wstring code, std::wst
 		}
 	}
 	if (!code.empty() || op->step != Step::Read) Bytes{}.swap(op->bytes);
-	try {
+	// A failing consumer cannot retain the operation or cancel other listeners.
+	(void)platform::foundation::CallbackBoundary::Try([&] {
 		op->Complete({ op->epoch, std::move(code), std::move(message) });
-	}
-	catch (...) {
-		// A failing consumer cannot retain the operation or cancel other listeners.
-	}
+	});
 }
 
 void RemoteFileOperations::InspectUnconfirmed(RemoteFiles::ResultCallback callback)
@@ -813,7 +817,7 @@ void RemoteFileOperations::Shutdown() noexcept
 	m_watch = {};
 	while (!m_pending.empty()) {
 		auto op = m_pending.begin()->second;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			if (Publishing(op->step)) {
 				Finish(op, L"outcome_unknown", L"Service stopped before publication was confirmed.");
 			}
@@ -822,12 +826,10 @@ void RemoteFileOperations::Shutdown() noexcept
 				Finish(op, L"cleanup_failed", L"Service stopped before remote staging cleanup was confirmed.");
 			}
 			else Finish(op, L"cancelled", L"Remote file service stopped.");
-		}
-		catch (...) {
+		})) {
 			m_pending.erase(op->id);
 			if (!op->done) {
-				try { op->Complete({ op->epoch, Publishing(op->step) ? L"outcome_unknown" : L"cancelled", {} }); }
-				catch (...) {}
+				(void)platform::foundation::CallbackBoundary::Try([&] { op->Complete({ op->epoch, Publishing(op->step) ? L"outcome_unknown" : L"cancelled", {} }); });
 			}
 		}
 	}

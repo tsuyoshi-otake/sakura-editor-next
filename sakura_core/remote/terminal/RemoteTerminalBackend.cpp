@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include <optional>
 #include "remote/terminal/RemoteTerminalBackend.h"
 
 #include "remote/identity/RemoteIdentity.h"
@@ -20,6 +22,8 @@
 #include <variant>
 
 namespace remote {
+
+class RemoteTerminalBackend;
 
 using namespace std::chrono_literals;
 using namespace terminal;
@@ -45,13 +49,12 @@ bool SupportsMethods(const RemoteObject& hello, std::initializer_list<std::wstri
 {
 	const auto* methods = Field<Json::Array>(hello, L"capabilities");
 	if (!methods) return false;
-	for (const auto required : requiredMethods) {
-		if (std::none_of(methods->begin(), methods->end(), [required](const auto& v) {
-			const auto* name = std::get_if<std::wstring>(&v.Value());
+	return std::all_of(requiredMethods.begin(), requiredMethods.end(), [methods](std::wstring_view required) {
+		return std::any_of(methods->begin(), methods->end(), [required](const auto& value) {
+			const auto* name = std::get_if<std::wstring>(&value.Value());
 			return name && *name == required;
-		})) return false;
-	}
-	return true;
+		});
+	});
 }
 
 std::wstring EncodeInput(std::span<const std::uint8_t> source)
@@ -66,6 +69,8 @@ std::wstring EncodeInput(std::span<const std::uint8_t> source)
 }
 
 struct IoResult {
+	friend class ::remote::RemoteTerminalBackend;
+private:
 	std::vector<std::uint8_t> data;
 	std::size_t accepted = 0;
 	bool eof = false;
@@ -104,7 +109,7 @@ struct IoResult {
 
 RemoteObject Dimensions(TerminalSize size)
 {
-	return { { L"rows", std::int64_t{ size.rows } }, { L"columns", std::int64_t{ size.columns } } };
+	return { { L"rows", Json(std::int64_t{ size.Rows() }) }, { L"columns", Json(std::int64_t{ size.Columns() }) } };
 }
 
 // terminalTaskOpen carries two JSON strings within the flat v1 envelope. Keep
@@ -151,16 +156,16 @@ bool TaskEnvironmentName(std::wstring_view name)
 
 bool TaskParameters(const TerminalLaunchOptions& options, std::wstring_view root, RemoteObject* params)
 {
-	if (!options.prependPathDirectories.empty() || !options.initialSize.rows || !options.initialSize.columns ||
+	if (!options.PrependPathDirectories().empty() || !options.InitialSize().Rows() || !options.InitialSize().Columns() ||
 		!IsRemoteWorkspaceValid(root)) return false;
-	const auto& executable = options.executablePath;
-	const auto& cwd = options.workingDirectory;
+	const auto& executable = options.ExecutablePath();
+	const auto& cwd = options.WorkingDirectory();
 	const int length = TaskBytes(executable, 4095);
 	const auto control = [](wchar_t c) { return c < 0x20 || (c >= 0x7f && c <= 0x9f); };
 	if (length <= 0 || executable.find(L'\\') != executable.npos || std::ranges::any_of(executable, control)
 		|| TaskBytes(cwd, 4095) <= 0 || std::ranges::any_of(cwd, control) || !IsRemoteWorkspaceValid(cwd)
 		|| !cwd.starts_with(root) || (root != L"/" && cwd.size() > root.size() && cwd[root.size()] != L'/')
-		|| options.arguments.size() > 256 || options.environmentOverrides.size() > 256) return false;
+		|| options.Arguments().size() > 256 || options.EnvironmentOverrides().size() > 256) return false;
 	// Reuse the agent's component rules without rewriting what exec receives.
 	const auto path = executable.starts_with(L"/") ? executable :
 		L"/" + executable.substr(executable.starts_with(L"./") ? 2 : 0);
@@ -169,7 +174,7 @@ bool TaskParameters(const TerminalLaunchOptions& options, std::wstring_view root
 	constexpr int limit = 128 * 1024;
 	int total = length + 1;
 	std::wstring arguments = L"[";
-	for (const auto& argument : options.arguments) {
+	for (const auto& argument : options.Arguments()) {
 		const auto bytes = TaskBytes(argument, 32768);
 		if (bytes < 0 || (total += bytes + 1) > limit) return false;
 		if (params) {
@@ -180,7 +185,9 @@ bool TaskParameters(const TerminalLaunchOptions& options, std::wstring_view root
 	arguments += L']';
 	std::set<std::wstring_view> names;
 	std::wstring environment = L"{";
-	for (const auto& [name, value] : options.environmentOverrides) {
+	for (const auto& variable : options.EnvironmentOverrides()) {
+		const auto& name = variable.Name();
+		const auto& value = variable.Value();
 		if (!TaskEnvironmentName(name) || !names.insert(name).second) return false;
 		if (name == L"PATH" && (!value || value->empty()) && executable.find(L'/') == executable.npos)
 			return false;
@@ -239,16 +246,17 @@ public:
 			if (!TaskParameters(options, m_binding.options.workspace, &params))
 				return TerminalStartResult::Failure(ERROR_INVALID_PARAMETER, L"Invalid Linux task launch options.");
 		}
-		else if (options.executablePath != L"/bin/bash" || !options.arguments.empty() ||
-			!options.workingDirectory.empty() || !options.environmentOverrides.empty() ||
-			!options.prependPathDirectories.empty() || !options.initialSize.rows || !options.initialSize.columns)
+		else if (options.ExecutablePath() != L"/bin/bash" || !options.Arguments().empty() ||
+			!options.WorkingDirectory().empty() || !options.EnvironmentOverrides().empty() ||
+			!options.PrependPathDirectories().empty() || !options.InitialSize().Rows() || !options.InitialSize().Columns())
 			return TerminalStartResult::Failure(ERROR_INVALID_PARAMETER, L"Unsupported Linux terminal launch options.");
 		const std::lock_guard lock(m_mutex);
-		if (m_started || m_closing)
+		if (m_worker || m_closing)
 			return TerminalStartResult::Failure(ERROR_INVALID_STATE, L"The Linux terminal cannot be restarted.");
-		m_size = options.initialSize;
-		m_worker = std::thread([this, params = std::move(params)]() mutable { Run(params); });
-		m_started = true;
+		m_size = options.InitialSize();
+		m_worker.emplace([this](std::stop_token stop, RemoteObject request) {
+			Run(stop, request);
+		}, std::move(params));
 		return TerminalStartResult::Success();
 	}
 
@@ -284,23 +292,13 @@ public:
 		m_input = EncodeInput(source.first((std::min)(source.size(), kInputLimit)));
 		m_status->transfer.Writing(true);
 		m_changed.notify_all();
-		// A positive ACK advances the session writer by exactly that prefix.
-		// Lost ACKs terminate the channel; never replay input on another one.
-		if (!m_changed.wait_for(lock, 12s, [&] { return m_accepted || m_done || m_closing || m_eof; })) {
-			m_cancel.request_stop();
-			return { Status::Failed, 0, ERROR_TIMEOUT };
-		}
-		if (m_accepted) {
-			m_status->transfer.Writing(false);
-			return { Status::Completed, std::exchange(m_accepted, 0), 0 };
-		}
-		return { Status::Failed, 0, m_error ? m_error : ERROR_BROKEN_PIPE };
+		return AwaitAcknowledgement(lock);
 	}
 
 	TerminalBackendOperationResult Resize(TerminalSize size) override
 	{
 		const std::lock_guard lock(m_mutex);
-		if (m_done || m_closing || !m_started || !size.rows || !size.columns)
+		if (m_done || m_closing || !m_worker || !size.Rows() || !size.Columns())
 			return { false, ERROR_INVALID_PARAMETER };
 		m_size = size;
 		m_changed.notify_all();
@@ -313,7 +311,7 @@ public:
 		if (m_done || m_closing) return;
 		m_closing = true;
 		m_status->transfer.Disconnect();
-		if (!m_started) {
+		if (!m_worker) {
 			m_done = true;
 			m_error = ERROR_CANCELLED;
 			m_status->errorCode = m_error;
@@ -335,29 +333,59 @@ public:
 	void ForceTerminate() noexcept override
 	{
 		RequestGracefulClose();
-		m_cancel.request_stop();
+		if (m_worker) m_worker->request_stop();
 		m_changed.notify_all();
 	}
 
 	void Close() noexcept override
 	{
 		RequestGracefulClose();
-		if (!m_worker.joinable()) return;
+		if (!m_worker || !m_worker->joinable()) return;
 		if (WaitForExit(CTerminalSession::kGracefulCloseTimeout).status == TerminalBackendExitStatus::TimedOut)
 			ForceTerminate();
-		m_worker.join();
+		m_worker->join();
 	}
 
 private:
-	void Run(RemoteObject& params) noexcept
+	TerminalBackendWriteResult AwaitAcknowledgement(std::unique_lock<std::mutex>& lock)
+	{
+		using Status = TerminalBackendWriteStatus;
+		// A positive ACK advances the session writer by exactly that prefix.
+		// Lost ACKs terminate the channel; never replay input on another one.
+		if (!m_changed.wait_for(lock, 12s, [&] { return m_accepted || m_done || m_closing || m_eof; })) {
+			if (m_worker) m_worker->request_stop();
+			return { Status::Failed, 0, ERROR_TIMEOUT };
+		}
+		if (m_accepted) {
+			m_status->transfer.Writing(false);
+			return { Status::Completed, std::exchange(m_accepted, 0), 0 };
+		}
+		return { Status::Failed, 0, m_error ? m_error : ERROR_BROKEN_PIPE };
+	}
+	// The handshake may have overlapped RequestGracefulClose. Decide under
+	// the same lock as that request, then notify without holding the lock.
+	void PublishRunning(bool transfers)
+	{
+		{
+			const std::lock_guard lock(m_mutex);
+			if (m_closing) return;
+			if (transfers) m_status->transfer.Bind(m_epoch, m_binding.uid);
+			m_status->phase = Phase::Running;
+		}
+		if (m_status->onReady) {
+			// A missed UI notification must not terminate a live shell.
+			(void)platform::foundation::CallbackBoundary::Try([&] { m_status->onReady(); });
+		}
+	}
+
+	void Run(std::stop_token stop, RemoteObject& params) noexcept
 	{
 		std::unique_ptr<IRemoteTransport> transport;
 		std::uint32_t error = ERROR_GEN_FAILURE;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			transport = m_factory ? m_factory() : CreateRemoteTerminalProcess();
-			if (transport) error = Serve(*transport, m_cancel.get_token(), params);
-		}
-		catch (...) {
+			if (transport) error = Serve(*transport, stop, params);
+		})) {
 			error = ERROR_UNHANDLED_EXCEPTION;
 		}
 		m_status->transfer.Disconnect();
@@ -404,19 +432,7 @@ private:
 		if (!open.Succeeded()) return OpenFailure(open.errorCode);
 		const auto* running = Field<bool>(open.result, L"running");
 		if (!running || !*running) return ERROR_INVALID_DATA;
-		bool becameRunning = false;
-		{
-			const std::lock_guard lock(m_mutex);
-			if (!m_closing) {
-				if (transfers) m_status->transfer.Bind(m_epoch, m_binding.uid);
-				m_status->phase = Phase::Running;
-				becameRunning = true;
-			}
-		}
-		if (becameRunning && m_status->onReady) {
-			// A missed UI notification must not terminate a live shell.
-			try { m_status->onReady(); } catch (...) {}
-		}
+		PublishRunning(transfers);
 		return Pump(transport, stop, transfers);
 	}
 
@@ -494,8 +510,6 @@ private:
 	const Launch m_launch;
 	std::mutex m_mutex;
 	std::condition_variable m_changed;
-	std::stop_source m_cancel;
-	std::thread m_worker;
 	TerminalSize m_size;
 	std::wstring m_input;
 	std::size_t m_accepted = 0;
@@ -503,10 +517,11 @@ private:
 	std::size_t m_offset = 0;
 	std::uint32_t m_error = 0;
 	std::uint32_t m_exitCode = 0;
-	bool m_started = false;
 	bool m_closing = false;
 	bool m_eof = false;
 	bool m_done = false;
+	// Constructed on admission, destroyed before any state read by Run.
+	std::optional<std::jthread> m_worker;
 };
 
 static std::unique_ptr<terminal::ITerminalBackend> CreateBoundBackend(Launch launch,

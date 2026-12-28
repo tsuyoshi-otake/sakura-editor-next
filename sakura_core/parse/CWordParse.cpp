@@ -30,8 +30,9 @@ bool CWordParse::WhereCurrentWord_2(
 {
 	using namespace WCODE;
 
-	CLogicInt nLineLen(cchLine);
-	CLogicInt nIdx(index);
+	if( cchLine > INT_MAX || index > INT_MAX ) return false;
+	CLogicInt nLineLen(static_cast<int>(cchLine));
+	CLogicInt nIdx(static_cast<int>(index));
 
 	*pnIdxFrom = nIdx;
 	*pnIdxTo = nIdx;
@@ -95,17 +96,6 @@ bool CWordParse::WhereCurrentWord_2(
 	return true;
 }
 
-//! 識別子に使用可能な文字かどうか
-inline bool isCSymbol(wchar_t c)
-{
-	//return
-	//	(c==L'_') ||
-	//	(c>=L'0' && c<=L'9') ||
-	//	(c>=L'A' && c<=L'Z') ||
-	//	(c>=L'a' && c<=L'z');
-	return c < gm_keyword_char.size() && gm_keyword_char[c] == CK_CSYM;
-}
-
 //! 全角版、識別子に使用可能な文字かどうか
 inline bool isCSymbolZen(wchar_t c)
 {
@@ -141,7 +131,7 @@ ECharKind CWordParse::WhatKindOfChar(
 		//if( c == TAB             )return CK_TAB;	// タブ
 		//if( IsControlCode(c)     )return CK_CTRL;	// 制御文字
 		//if( c == SPACE           )return CK_SPACE;	// 半角スペース
-		//if( isCSymbol(c)         )return CK_CSYM;	// 識別子に使用可能な文字 (半角英数字、半角アンダースコア)
+		// CK_CSYM (半角英数字、半角アンダースコア) は gm_keyword_char で判定済み。
 		if( IsHankakuKatakana(c) )return CK_KATA;	// 半角のカタカナ
 		if( 0x00C0 <= c && c < 0x0180 && c != 0x00D7 && c != 0x00F7 )return CK_LATIN;
 													// ラテン１補助、ラテン拡張のうちアルファベット風のもの（×÷を除く）
@@ -227,8 +217,7 @@ ECharKind CWordParse::WhatKindOfTwoChars4KW( ECharKind kindPre, ECharKind kindCu
 	if( kindCur == CK_LATIN )kindCur = CK_CSYM;
 	if( kindPre == CK_UDEF )kindPre = CK_CSYM;		// ユーザー定義文字はアルファベットとみなす
 	if( kindCur == CK_UDEF )kindCur = CK_CSYM;
-	if( kindPre == CK_CTRL )kindPre = CK_CTRL;		// 制御文字はそのまま制御文字とみなす
-	if( kindCur == CK_CTRL )kindCur = CK_CTRL;
+	// キーワード境界では制御文字を CK_ETC にまとめず、CK_CTRL のまま比較する。
 
 	if( kindPre == kindCur )return kindCur;			// 同種ならその種別を返す
 
@@ -247,8 +236,9 @@ bool CWordParse::SearchNextWordPosition(
 	BOOL			bStopsBothEnds	//	単語の両端で止まる
 )
 {
-	CLogicInt nLineLen(cchLine);
-	CLogicInt nIdx(index);
+	if( cchLine > INT_MAX || index > INT_MAX ) return false;
+	CLogicInt nLineLen(static_cast<int>(cchLine));
+	CLogicInt nIdx(static_cast<int>(index));
 
 	// 文字種類が変わるまで後方へサーチ
 	// 空白とタブは無視する
@@ -296,8 +286,9 @@ bool CWordParse::SearchNextWordPosition4KW(
 	BOOL			bStopsBothEnds	//	単語の両端で止まる
 )
 {
-	CLogicInt nLineLen(cchLine);
-	CLogicInt nIdx(index);
+	if( cchLine > INT_MAX || index > INT_MAX ) return false;
+	CLogicInt nLineLen(static_cast<int>(cchLine));
+	CLogicInt nIdx(static_cast<int>(index));
 
 	// 文字種類が変わるまで後方へサーチ
 	// 空白とタブは無視する
@@ -341,8 +332,9 @@ bool CWordParse::SearchPrevWordPosition(
 	BOOL bStopsBothEnds
 )
 {
-	CLogicInt nLineLen(cchLine);
-	CLogicInt nIdx(index);
+	if( cchLine > INT_MAX || index > INT_MAX ) return false;
+	CLogicInt nLineLen(static_cast<int>(cchLine));
+	CLogicInt nIdx(static_cast<int>(index));
 
 	/* 現在位置の文字の種類を調べる */
 	ECharKind	nCharKind = CWordParse::WhatKindOfChar( pLine, nLineLen, nIdx );
@@ -387,8 +379,8 @@ bool CWordParse::SearchPrevWordPosition(
 }
 
 struct _url_table_t {
-	std::wstring_view	name;
-	bool				is_mail = false;
+	const std::wstring_view	name;
+	const bool			is_mail = false;
 };
 
 constexpr std::array url_table = {
@@ -521,7 +513,10 @@ BOOL IsURL(
 */
 BOOL IsMailAddress( const wchar_t* pszBuf, int offset, size_t cchBuf, int* pnAddressLength )
 {
-	auto nBufLen = int(cchBuf);
+	// Both offsets are relative to pszBuf. A negative start is valid for
+	// callers passing a pointer inside the same underlying character array.
+	const int end = static_cast<int>(cchBuf);
+	if (!pszBuf || offset >= end) return FALSE;
 
 	struct {
 		bool operator()(const wchar_t ch)
@@ -537,25 +532,14 @@ BOOL IsMailAddress( const wchar_t* pszBuf, int offset, size_t cchBuf, int* pnAdd
 		return FALSE;
 	}
 
-	pszBuf  += offset;
-	nBufLen -= offset;
-	offset   = 0;
-
-	int		j;
-	int		nDotCount;
-	int		nBgn;
-
-
-	j = 0;
-	if(pszBuf[j] != L'.' && IsValidChar(pszBuf[j])){
-		j++;
-	}else{
-		return FALSE;
-	}
+	pszBuf += offset;
+	const int nBufLen = end - offset;
+	if (pszBuf[0] == L'.' || !IsValidChar(pszBuf[0])) return FALSE;
+	int j = 1;
 	while( j < nBufLen - 2 && IsValidChar(pszBuf[j]) ){
 		j++;
 	}
-	if( j == 0 || j >= nBufLen - 2  ){
+	if( j >= nBufLen - 2 ){
 		return FALSE;
 	}
 	if( L'@' != pszBuf[j] ){
@@ -563,12 +547,12 @@ BOOL IsMailAddress( const wchar_t* pszBuf, int offset, size_t cchBuf, int* pnAdd
 	}
 //	nAtPos = j;
 	j++;
-	nDotCount = 0;
+	int nDotCount = 0;
 //	nAlphaCount = 0;
 
 
 	for (;;) {
-		nBgn = j;
+		const int nBgn = j;
 		while( j < nBufLen &&
 			(
 			(pszBuf[j] >= L'a' && pszBuf[j] <= L'z')
@@ -583,7 +567,7 @@ BOOL IsMailAddress( const wchar_t* pszBuf, int offset, size_t cchBuf, int* pnAdd
 		if( 0 == j - nBgn ){
 			return FALSE;
 		}
-		if( L'.' != pszBuf[j] ){
+		if( j == nBufLen || L'.' != pszBuf[j] ){
 			if( 0 == nDotCount ){
 				return FALSE;
 			}else{

@@ -20,6 +20,8 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include <algorithm>
+#include "cxx/WindowMessage.hpp"
 #include "CMenuDrawer.h"
 #include "env/CShareData.h"
 #include "env/DLLSHAREDATA.h"
@@ -93,7 +95,7 @@ CMenuDrawer::CMenuDrawer()
 //	注4. ユーザー用に確保された場所は特にないので各段の空いている後ろの方を使ってください。
 //	注5. アイコンビットマップの有効段数は、CImageListMgr の MAX_Y です。
 
-	static const int tbd[] = {
+	static constexpr int tbd[] = {
 /* ファイル操作系(1段目32個: 1-32) */
 /*  1 */		F_FILENEW					/* , TBSTATE_ENABLED, TBSTYLE_BUTTON, 0, 0 */,	//新規作成
 /*  2 */		F_FILEOPEN					/* , TBSTATE_ENABLED, TBSTYLE_BUTTON, 0, 0 */,	//開く
@@ -620,17 +622,29 @@ CMenuDrawer::CMenuDrawer()
 	constexpr auto tbd_num = int(std::size(tbd));
 
 	// m_tbMyButton[0]にはセパレータが入っているため、アイコン番号とボタン番号は１つずれる
-	const int INDEX_GAP = 1;
+	constexpr int INDEX_GAP = 1;
 	const int myButtonEnd = tbd_num + INDEX_GAP;
 
 	// 定数の整合性確認
 	// アイコン番号
-	assert_warning( tbd[TOOLBAR_ICON_MACRO_INTERNAL      - INDEX_GAP] == F_MACRO_EXTRA );
-	assert_warning( tbd[TOOLBAR_ICON_PLUGCOMMAND_DEFAULT - INDEX_GAP] == F_PLUGCOMMAND );
+	static_assert(tbd[TOOLBAR_ICON_MACRO_INTERNAL - INDEX_GAP] == F_MACRO_EXTRA);
+	static_assert(tbd[TOOLBAR_ICON_PLUGCOMMAND_DEFAULT - INDEX_GAP] == F_PLUGCOMMAND);
 	// コマンド番号
-	assert_warning( tbd[TOOLBAR_BUTTON_F_TOOLBARWRAP     - INDEX_GAP] == F_TOOLBARWRAP );
+	static_assert(tbd[TOOLBAR_BUTTON_F_TOOLBARWRAP - INDEX_GAP] == F_TOOLBARWRAP);
 
-	static_assert(MAX_CUSTMACRO <= MAX_CUSTMACRO_ICO);
+	// sakura.ini の固定番号 353～403 のうち、折り返しを除く全枠が外部マクロ。
+	// 割り当て順と枠数を検査し、登録できる全マクロに専用アイコンがあることを保証する。
+	constexpr int dedicatedMacros = [] {
+		int count = 0;
+		for (int button = 353; button <= 403; ++button) {
+			if (button == TOOLBAR_BUTTON_F_TOOLBARWRAP) continue;
+			if (tbd[button - INDEX_GAP] != F_USERMACRO_0 + count) return -1;
+			++count;
+		}
+		return count;
+	}();
+	static_assert(dedicatedMacros == MAX_CUSTMACRO_ICO);
+	static_assert(dedicatedMacros == MAX_CUSTMACRO);
 
 	m_tbMyButton.resize( tbd_num + INDEX_GAP );
 	SetTBBUTTONVal( &m_tbMyButton[0], -1, F_SEPARATOR, 0, TBSTYLE_SEP, 0, 0 );	//セパレータ	// 2007.11.02 ryoji アイコンの未定義化(-1)
@@ -677,29 +691,16 @@ CMenuDrawer::CMenuDrawer()
 			&m_tbMyButton[i],
 			(F_DUMMY_MAX_CODE < funcCode)? imageIndex : -1,	// 2007.11.02 ryoji アイコンの未定義化(-1)
 			funcCode,
-			(tbd[i] == F_DISABLE)? 0 : TBSTATE_ENABLED,	// F_DISABLE なら DISABLEに	2010/7/11 Uchi
+			(funcCode == F_DISABLE) ? 0 : TBSTATE_ENABLED,	// F_DISABLE なら DISABLEに	2010/7/11 Uchi
 			style, 0, 0
 		);
 	}
 
 	m_nMyButtonFixSize = (int)m_tbMyButton.size();
 	
-	// 2010.06.25 Moca 専用アイコンのない外部マクロがあれば、同じアイコンを共有して登録
-	{
-		const auto nAddFuncs = int(MAX_CUSTMACRO - (int)MAX_CUSTMACRO_ICO);
-		const auto nBaseIndex = (int)m_tbMyButton.size();
-		m_tbMyButton.resize( m_tbMyButton.size() + nAddFuncs );
-		for( int k = 0; k < nAddFuncs; k++ ){
-			const int macroFuncCode = F_USERMACRO_0 + (int)MAX_CUSTMACRO_ICO + k;
-			SetTBBUTTONVal(
-				&m_tbMyButton[k + nBaseIndex],
-				TOOLBAR_ICON_MACRO_INTERNAL - INDEX_GAP,
-				macroFuncCode, TBSTATE_ENABLED, TBSTYLE_BUTTON, 0, 0
-			);
-		}
-	}
-	
-	m_nMyButtonNum = (int)m_tbMyButton.size();
+	// 2010.06.25 Moca 専用アイコンのない外部マクロは共通アイコンで追加登録していた。
+	// 現在は全マクロが固定枠に収まるため、ここで追加するボタンはない。
+	m_nMyButtonNum = m_nMyButtonFixSize;
 	return;
 }
 
@@ -713,16 +714,16 @@ CMenuDrawer::~CMenuDrawer()
 	return;
 }
 
-void CMenuDrawer::Create( HINSTANCE hInstance, HWND hWndOwner, CImageListMgr* pcIcons )
+void CMenuDrawer::Create(HINSTANCE resources, CImageListMgr& icons)
 {
 	using MemDcHolder = cxx::ResourceHolder<&::DeleteDC>;
 	using SelectionHolder = cxx::ResourceHolder<&::SelectObject>;
 
-	m_hInstance = hInstance;
-	m_hWndOwner = hWndOwner;
-	m_pcIcons = pcIcons;
+	m_hInstance = resources;
+	m_pcIcons = &icons;
 	m_dibs.clear();
-	m_dibs.resize(pcIcons->Count());
+	const int count = icons.Count();
+	m_dibs.resize(count);
 
 	BITMAPINFO bminfo = {};
 	BITMAPINFOHEADER& bmih = bminfo.bmiHeader;
@@ -742,13 +743,16 @@ void CMenuDrawer::Create( HINSTANCE hInstance, HWND hWndOwner, CImageListMgr* pc
 	// 仮想デバイスコンテキストをスマートポインターに入れる
 	MemDcHolder hDcHolder{ hdc };
 
-	for (int i = 0; i < pcIcons->Count(); ++i) {
-		DIB& dib = m_dibs[i];
-		if ((dib.hBMP = ::CreateDIBSection(hdc, &bminfo, DIB_RGB_COLORS, std::bit_cast<void**>(&dib.pvBits), nullptr, 0))) {
+	for (int i = 0; i < count; ++i) {
+		void* bits = nullptr;
+		auto& bitmap = m_dibs[i];
+		bitmap = ::CreateDIBSection(hdc, &bminfo, DIB_RGB_COLORS, &bits, nullptr, 0);
+		if (bitmap) {
 			// ビットマップを選択してアイコンを描画する
 			SelectionHolder hBitmapOld{ hdc };
-			hBitmapOld = ::SelectObject(hdc, dib.hBMP);
-			m_pcIcons->DrawToolIcon(hdc, 0, 0, i, true, cx, cy);
+			hBitmapOld = ::SelectObject(hdc, bitmap);
+			if (!hBitmapOld) continue;
+			icons.DrawToolIcon(hdc, 0, 0, i, true, cx, cy);
 
 			// 選択解除されるときにデバイスコンテキストの内容がビットマップにコピーされる
 		}
@@ -760,14 +764,14 @@ void CMenuDrawer::Create( HINSTANCE hInstance, HWND hWndOwner, CImageListMgr* pc
 void CMenuDrawer::ResetContents( void )
 {
 	LOGFONT	lf;
-	m_menuItems.clear();
+	m_accelerators.clear();
 
 	NONCLIENTMETRICS	ncm;
 	memset_raw(&ncm, 0, sizeof(ncm));
 
 	// 以前のプラットフォームに WINVER >= 0x0600 で定義される構造体のフルサイズを渡すと失敗する	// 2007.12.21 ryoji
 	ncm.cbSize = CCSIZEOF_STRUCT( NONCLIENTMETRICS, lfMessageFont );
-	::SystemParametersInfo( SPI_GETNONCLIENTMETRICS, ncm.cbSize, (PVOID)&ncm, 0 );
+	::SystemParametersInfo( SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0 );
 
 	if( nullptr != m_hFontMenu ){
 		::DeleteObject( m_hFontMenu );
@@ -786,7 +790,7 @@ void CMenuDrawer::ResetContents( void )
 		}
 	}
 	m_nMenuHeight = m_nMenuFontHeight + DpiScaleY(4); // margin
-	if (m_pShareData->m_Common.m_sWindow.m_bMenuIcon &&
+	if (m_pShareData->CommonSettings().m_sWindow.m_bMenuIcon &&
 		m_nMenuHeight < 20) {
 		// 最低アイコン分の高さを確保
 			m_nMenuHeight = 20;
@@ -812,12 +816,13 @@ void CMenuDrawer::MyAppendMenu(
 	WCHAR		szLabel[_MAX_PATH * 2+ 30];
 	WCHAR		szKey[10];
 	int			nFlagAdd = 0;
+	int icon = -1;
 
 	if( nForceIconId == -1 ) nForceIconId = int(nFuncId);	//お気に入り	//@@@ 2003.04.08 MIK
 
 	szLabel[0] = L'\0';
 	if( nullptr != pszLabel ){
-		wcsncpy( szLabel, pszLabel, int(std::size(szLabel)) - 1 );
+		auto_strcpy_s(szLabel, pszLabel);
 		szLabel[std::size(szLabel) - 1 ] = L'\0';
 	}
 	wcscpy( szKey, pszKey); 
@@ -825,8 +830,8 @@ void CMenuDrawer::MyAppendMenu(
 		/* メニューラベルの作成 */
 		CKeyBind::GetMenuLabel(
 			m_hInstance,
-			m_pShareData->m_Common.m_sKeyBind.m_nKeyNameArrNum,
-			m_pShareData->m_Common.m_sKeyBind.m_pKeyNameArr,
+			m_pShareData->CommonSettings().m_sKeyBind.m_nKeyNameArrNum,
+			m_pShareData->CommonSettings().m_sKeyBind.m_pKeyNameArr,
 			int(nFuncId),
 			szLabel,
 			szKey,
@@ -834,18 +839,10 @@ void CMenuDrawer::MyAppendMenu(
 			int(std::size(szLabel))
 		 );
 
-		{
-			MyMenuItemInfo item;
-			item.m_nFuncId = int(nFuncId);
-			item.m_cmemLabel.SetString( szLabel );
-			/* 機能のビットマップの情報を覚えておく */
-			item.m_nBitmapIdx = GetIconIdByFuncId( nForceIconId );
-			if( m_pShareData->m_Common.m_sWindow.m_bMenuIcon && item.m_nBitmapIdx != -1 ){
-				nFlagAdd = MF_BITMAP;
-			}
-			m_menuItems.push_back( item );
+		icon = GetIconIdByFuncId(nForceIconId);
+		if (m_pShareData->CommonSettings().m_sWindow.m_bMenuIcon && icon >= 0) {
+			nFlagAdd = MF_BITMAP;
 		}
-	}else{
 	}
 
 	// メニュー項目に関する情報を設定します。
@@ -863,21 +860,22 @@ void CMenuDrawer::MyAppendMenu(
 	if( MF_CHECKED		& ( nFlag | nFlagAdd ) ) mii.fState |= MFS_CHECKED;
 
 	mii.wID = UINT(nFuncId);
-	mii.hSubMenu = (nFlag&MF_POPUP)?((HMENU)nFuncId):nullptr;
+	mii.hSubMenu = (nFlag & MF_POPUP) ? reinterpret_cast<HMENU>(nFuncId) : nullptr;
 	mii.hbmpChecked = nullptr;
 	mii.hbmpUnchecked = nullptr;
-	if (MF_BITMAP & (nFlag | nFlagAdd)) {
+	if ((MF_BITMAP & (nFlag | nFlagAdd)) && icon >= 0
+		&& static_cast<size_t>(icon) < m_dibs.size() && m_dibs[icon]) {
 		mii.fMask |= MIIM_BITMAP;
-		mii.hbmpItem = m_dibs[GetIconIdByFuncId(nForceIconId)].hBMP;
+		mii.hbmpItem = m_dibs[icon].get();
 	}
 	mii.dwItemData = (ULONG_PTR)this;
 	mii.dwTypeData = szLabel;
 	mii.cch = 0;
 
 	// メニュー内の指定された位置に、新しいメニュー項目を挿入します。
-	::InsertMenuItem( hMenu, 0xFFFFFFFF, TRUE, &mii );
-
-	return;
+	if (::InsertMenuItem(hMenu, 0xFFFFFFFF, TRUE, &mii) && nFuncId != 0) {
+		m_accelerators.try_emplace(mii.wID, GetAccelCharFromLabel(szLabel));
+	}
 }
 
 /*
@@ -889,7 +887,7 @@ inline int CMenuDrawer::ToolbarNoToIndex( int nToolbarNo ) const
 		return -1;
 	}
 	// 固定アクセス分のみ直接番号でアクセスさせる。m_nMyButtonNum は使わない
-	if( 0 <= nToolbarNo && nToolbarNo < m_nMyButtonFixSize ){
+	if( nToolbarNo < m_nMyButtonFixSize ){
 		return nToolbarNo;
 	}
 	int nFuncID = nToolbarNo;
@@ -962,15 +960,9 @@ int CMenuDrawer::FindIndexFromCommandId( int idCommand, bool bOnlyFunc ) const
 			return -1;
 	}
 
-	int nIndex = -1;
-	for( int i = 0; i < m_nMyButtonNum; i++ ){
-		if( m_tbMyButton[i].idCommand == idCommand ){
-			nIndex = i;
-			break;
-		}
-	}
-
-	return nIndex;
+	const auto button = std::find_if(m_tbMyButton.begin(), m_tbMyButton.end(),
+		[idCommand](const TBBUTTON& item) { return item.idCommand == idCommand; });
+	return button == m_tbMyButton.end() ? -1 : static_cast<int>(button - m_tbMyButton.begin());
 }
 
 /** インデックスからボタン情報を得る
@@ -991,34 +983,20 @@ TBBUTTON CMenuDrawer::getButton( int nToolbarNo ) const
 
 	// 範囲外なら未定義のボタン情報を作成して返す
 	// （sakura.iniに範囲外インデックスが指定があった場合など、堅牢性のため）
-	static TBBUTTON tbb;
+	TBBUTTON tbb{};
 	SetTBBUTTONVal( &tbb, -1, F_DISABLE, 0, TBSTYLE_BUTTON, 0, 0 );
 	return tbb;
 }
 
-int CMenuDrawer::Find( int nFuncID )
+void CMenuDrawer::ResetPluginIcons()
 {
-	int i;
-	int nItemNum = (int)m_menuItems.size();
-	for( i = 0; i < nItemNum; ++i ){
-		if( nFuncID == m_menuItems[i].m_nFuncId ){
-			break;
-		}
-	}
-	if( i >= nItemNum ){
-		return -1;
-	}else{
-		return i;
-	}
+	if (m_pcIcons) m_pcIcons->ResetExtend();
 }
 
-const WCHAR* CMenuDrawer::GetLabel( int nFuncID )
+void CMenuDrawer::AddPluginToolButton(int command, const wchar_t* iconPath)
 {
-	int i;
-	if( -1 == ( i = Find( nFuncID ) ) ){
-		return nullptr;
-	}
-	return m_menuItems[i].m_cmemLabel.GetStringPtr();
+	const int icon = iconPath && m_pcIcons ? m_pcIcons->Add(iconPath) : TOOLBAR_ICON_PLUGCOMMAND_DEFAULT - 1;
+	AddToolButton(icon, command);
 }
 
 WCHAR CMenuDrawer::GetAccelCharFromLabel(std::wstring_view label) const
@@ -1031,65 +1009,29 @@ WCHAR CMenuDrawer::GetAccelCharFromLabel(std::wstring_view label) const
 }
 
 /*! メニューアクセスキー押下時の処理(WM_MENUCHAR処理) */
-LRESULT CMenuDrawer::OnMenuChar( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam, LPARAM lParam )
+LRESULT CMenuDrawer::OnMenuChar(HMENU menu, wchar_t key) const
 {
-	WCHAR				chUser;
-	HMENU				hmenu;
-	int i;
-	chUser = (WCHAR) LOWORD(wParam);	// character code
-	hmenu = (HMENU) lParam;				// handle to menu
-//	MYTRACE( L"::GetMenuItemCount( %xh )==%d\n", hmenu, ::GetMenuItemCount( hmenu ) );
-
-	//	Oct. 27, 2000 genta
-	if( 0 <= chUser && chUser < ' '){
-		chUser += '@';
+	const auto character = key < L' ' ? static_cast<wchar_t>(key + L'@') : static_cast<wchar_t>(towupper(key));
+	const int count = ::GetMenuItemCount(menu);
+	int first = -1;
+	int following = -1;
+	bool multiple = false;
+	bool afterHighlight = false;
+	for (int i = 0; i < count; ++i) {
+		MENUITEMINFO item{ sizeof(item) };
+		item.fMask = MIIM_ID | MIIM_STATE;
+		if (!::GetMenuItemInfo(menu, i, TRUE, &item)) continue;
+		const auto match = m_accelerators.find(item.wID);
+		if (match == m_accelerators.end() || match->second != character) continue;
+		if (first < 0) first = i;
+		else multiple = true;
+		if (afterHighlight) following = i;
+		afterHighlight = (item.fState & MFS_HILITE) != 0;
+		if (afterHighlight) following = -1;
 	}
-	else {
-		chUser = (WCHAR)towupper( chUser );
-	}
-
-	// 2011.11.18 vector化
-	std::vector<int> vecAccel;
-	size_t nAccelSel = 99999;
-	for( i = 0; i < ::GetMenuItemCount( hmenu ); i++ ){
-		WCHAR	szText[1024];
-		// メニュー項目に関する情報を取得します。
-		MENUITEMINFO mii = { sizeof(MENUITEMINFO) };
-		mii.cbSize = sizeof(MENUITEMINFO);
-		mii.fMask = MIIM_CHECKMARKS | MIIM_DATA | MIIM_ID | MIIM_STATE | MIIM_SUBMENU | MIIM_TYPE;
-		mii.fType = MFT_STRING;
-		wcscpy( szText, L"--unknown--" );
-		mii.dwTypeData = szText;
-		mii.cch = int(std::size(szText)) - 1;
-		if( 0 == ::GetMenuItemInfo( hmenu, i, TRUE, &mii ) ){
-			continue;
-		}
-		const WCHAR* pszLabel;
-		if( nullptr == ( pszLabel = GetLabel( mii.wID ) ) ){
-			continue;
-		}
-		if( chUser == GetAccelCharFromLabel( pszLabel ) ){
-			if( /*-1 == nAccelSel ||*/ MFS_HILITE & mii.fState ){
-				nAccelSel = vecAccel.size();
-			}
-			vecAccel.push_back( i );
-		}
-	}
-//	MYTRACE( L"%d\n", (int)mapAccel.size() );
-	if( 0 == vecAccel.size() ){
-		return  MAKELONG( 0, MNC_IGNORE );
-	}
-	if( 1 == vecAccel.size() ){
-		return  MAKELONG( vecAccel[0], MNC_EXECUTE );
-	}
-//	MYTRACE( L"nAccelSel=%d vecAccel.size()=%d\n", nAccelSel, vecAccel.size() );
-	if( nAccelSel + 1 >= vecAccel.size() ){
-//		MYTRACE( L"vecAccel[0]=%d\n", vecAccel[0] );
-		return  MAKELONG( vecAccel[0], MNC_SELECT );
-	}else{
-//		MYTRACE( L"vecAccel[nAccelSel + 1]=%d\n", vecAccel[nAccelSel + 1] );
-		return  MAKELONG( vecAccel[nAccelSel + 1], MNC_SELECT );
-	}
+	if (first < 0) return MAKELONG(0, MNC_IGNORE);
+	if (!multiple) return MAKELONG(first, MNC_EXECUTE);
+	return MAKELONG(following >= 0 ? following : first, MNC_SELECT);
 }
 
 //	Jul. 21, 2003 genta
@@ -1104,7 +1046,7 @@ void CMenuDrawer::SetTBBUTTONVal(
 	BYTE		fsStyle,
 	DWORD_PTR	dwData,
 	INT_PTR		iString
-) const
+)
 {
 	/*
 typedef struct _TBBUTTON {
@@ -1131,25 +1073,22 @@ typedef struct _TBBUTTON {
 //		全ウィンドウで同じ機能番号の場合、同じICON番号を持つように調整
 void CMenuDrawer::AddToolButton( int iBitmap, int iCommand )
 {
-	TBBUTTON tbb;
-	int 	iCmdNo;
-	int 	i;
 	
-	if (m_pShareData->m_maxTBNum < m_nMyButtonNum) {
-		m_pShareData->m_maxTBNum = m_nMyButtonNum;
-	}
+	m_pShareData->IncludeToolbar(m_nMyButtonNum);
 
 	if (iCommand >= F_PLUGCOMMAND_FIRST && iCommand <= F_PLUGCOMMAND_LAST) {
-		iCmdNo = iCommand - F_PLUGCOMMAND_FIRST;
-		if (m_pShareData->m_PlugCmdIcon[iCmdNo] != 0) {
-			if (m_tbMyButton.size() <= (size_t)(int)m_pShareData->m_PlugCmdIcon[iCmdNo]) {
+		const int iCmdNo = iCommand - F_PLUGCOMMAND_FIRST;
+		if (static_cast<size_t>(iCmdNo) >= std::size(m_pShareData->PluginIcons())) return;
+		const auto icon = m_pShareData->PluginIcons()[iCmdNo];
+		if (icon < 0) return;
+		TBBUTTON tbb{};
+		if (icon != 0) {
+			if (m_tbMyButton.size() <= (size_t)(int)icon) {
 				// このウィンドウで未登録
 				// 空きを詰め込む
 				SetTBBUTTONVal( &tbb,TOOLBAR_ICON_PLUGCOMMAND_DEFAULT-1, 0, 0, TBSTYLE_BUTTON, 0, 0 );
-				for (i = (int)m_tbMyButton.size(); i < m_pShareData->m_PlugCmdIcon[iCmdNo]; i++) {
-					m_tbMyButton.push_back( tbb );
-					m_nMyButtonNum++;
-				}
+				m_tbMyButton.resize(static_cast<size_t>(icon), tbb);
+				m_nMyButtonNum = static_cast<int>(m_tbMyButton.size());
 
 				// 未登録
 				SetTBBUTTONVal( &tbb, iBitmap, iCommand, TBSTATE_ENABLED, TBSTYLE_BUTTON, 0, 0 );
@@ -1159,31 +1098,28 @@ void CMenuDrawer::AddToolButton( int iBitmap, int iCommand )
 			}
 			else {
 				// 再設定
-				SetTBBUTTONVal( &m_tbMyButton[m_pShareData->m_PlugCmdIcon[iCmdNo]],
+				SetTBBUTTONVal( &m_tbMyButton[icon],
 					iBitmap, iCommand, TBSTATE_ENABLED, TBSTYLE_BUTTON, 0, 0 );
 			}
 		}
 		else {
 			// 全体で未登録
-			if (m_tbMyButton.size() < (size_t)m_pShareData->m_maxTBNum) {
+			const auto toolbarSize = m_pShareData->ToolbarSize();
+			if (toolbarSize > 0 && m_tbMyButton.size() < static_cast<size_t>(toolbarSize)) {
 				// 空きを詰め込む
 				SetTBBUTTONVal( &tbb, TOOLBAR_ICON_PLUGCOMMAND_DEFAULT-1, 0, 0, TBSTYLE_BUTTON, 0, 0 );
-				for (i = (int)m_tbMyButton.size(); i < m_pShareData->m_maxTBNum; i++) {
-					m_tbMyButton.push_back( tbb );
-					m_nMyButtonNum++;
-				}
+				m_tbMyButton.resize(static_cast<size_t>(toolbarSize), tbb);
+				m_nMyButtonNum = static_cast<int>(m_tbMyButton.size());
 			}
 			// 新規登録
 			SetTBBUTTONVal( &tbb, iBitmap, iCommand, TBSTATE_ENABLED, TBSTYLE_BUTTON, 0, 0 );
 
-			m_pShareData->m_PlugCmdIcon[iCmdNo] = (short)m_tbMyButton.size();
+			if (!m_pShareData->AssignPluginIcon(iCmdNo, m_tbMyButton.size())) return;
 			//最後から２番目に挿入する。一番最後は番兵で固定。
 			//2010.06.23 Moca 最後に追加に変更
 			m_tbMyButton.push_back( tbb );
 			m_nMyButtonNum++;
 		}
 	}
-	if (m_pShareData->m_maxTBNum < m_nMyButtonNum) {
-		m_pShareData->m_maxTBNum = m_nMyButtonNum;
-	}
+	m_pShareData->IncludeToolbar(m_nMyButtonNum);
 }

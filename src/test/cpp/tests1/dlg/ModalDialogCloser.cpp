@@ -6,6 +6,11 @@
 
 #include "pch.h"
 #include "dlg/ModalDialogCloser.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+
+#include <stdexcept>
+#include <system_error>
+#include <utility>
 
 namespace dialog {
 
@@ -15,53 +20,55 @@ namespace dialog {
  * CBT(Computer-Based Training)フックを使ってウインドウイベントを捕捉する。
  */
 LRESULT CALLBACK ModalDialogCloser::CBTProc(
-  _In_ int    nCode,
-  _In_ WPARAM wParam,
-  _In_ LPARAM lParam
-)
+	int code, cxx::WindowMessage::Word word, cxx::WindowMessage::Long param)
 {
-	static HWND hWnd = nullptr;
-
-	// ダイアログボックスの作成イベントを捕捉する
-	if (const auto pCreateWnd = LPCBT_CREATEWND(lParam);
-		HCBT_CREATEWND == nCode &&
-		pCreateWnd &&
-		pCreateWnd->lpcs &&
-		IS_INTRESOURCE(pCreateWnd->lpcs->lpszClass) &&
-		DIALOG_CLASS == LOWORD(pCreateWnd->lpcs->lpszClass))
-	{
-		hWnd = std::bit_cast<HWND>(wParam);
+	if (code == HCBT_CREATEWND || code == HCBT_ACTIVATE || code == HCBT_DESTROYWND) {
+		if (auto* closer = getInstance()) closer->Observe(code, cxx::WindowMessage::Sender(word), param);
 	}
-	else if (HCBT_ACTIVATE == nCode && hWnd == std::bit_cast<HWND>(wParam)) {
-		auto pThis = getInstance();
-		pThis->m_Action(hWnd);
-	}
-	else if (HCBT_DESTROYWND == nCode && hWnd == std::bit_cast<HWND>(wParam)) {
-		hWnd = nullptr;
-	}
-
-	return ::CallNextHookEx(gm_CbtHook, nCode, wParam, lParam);
+	// CallNextHookEx ignores its hook argument. The action may have unhooked.
+	return ::CallNextHookEx(nullptr, code, word, param);
 }
 
-/* static */ void ModalDialogCloser::CloseDialogByCancel(HWND hWndDlg)
+void ModalDialogCloser::Observe(
+	int code, cxx::WindowMessage::Handle window, cxx::WindowMessage::Long param)
 {
-	::SendMessageW(hWndDlg, WM_COMMAND, MAKELONG(IDCANCEL, BN_CLICKED), 0);
+	if (!window) return;
+	if (code == HCBT_CREATEWND) {
+		const auto* created = reinterpret_cast<const CBT_CREATEWNDW*>(param);
+		if (created && created->lpcs && IS_INTRESOURCE(created->lpcs->lpszClass)
+			&& DIALOG_CLASS == LOWORD(created->lpcs->lpszClass)) {
+			m_pending = window;
+		}
+		return;
+	}
+	if (window != m_pending) return;
+	m_pending = nullptr;
+	if (code == HCBT_DESTROYWND) return;
+	const auto action = m_action;
+	if (!platform::foundation::CallbackBoundary::Try([&] { (*action)(window); })) {
+		if (::IsWindow(window)) CloseDialogByCancel(window);
+		ADD_FAILURE() << "The modal dialog action threw during activation.";
+	}
 }
 
-ModalDialogCloser::ModalDialogCloser(const std::function<void(HWND)>& action) noexcept
-	: m_Action(action)
+void ModalDialogCloser::CloseDialogByCancel(cxx::WindowMessage::Handle dialog)
 {
-	gm_CbtHook = ::SetWindowsHookExW(WH_CBT, &CBTProc, nullptr, ::GetCurrentThreadId());
+	cxx::WindowMessage::Send(dialog, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED));
 }
 
-ModalDialogCloser::ModalDialogCloser() noexcept
+ModalDialogCloser::ModalDialogCloser(Action action)
+	: m_action(std::make_shared<const Action>(std::move(action)))
+{
+	if (!*m_action) throw std::invalid_argument("Missing modal dialog action");
+	m_hook.reset(::SetWindowsHookExW(WH_CBT, &CBTProc, nullptr, ::GetCurrentThreadId()));
+	if (!m_hook) {
+		throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "SetWindowsHookExW");
+	}
+}
+
+ModalDialogCloser::ModalDialogCloser()
 	: ModalDialogCloser(&CloseDialogByCancel)
 {
-}
-
-ModalDialogCloser::~ModalDialogCloser() noexcept
-{
-	gm_CbtHook = nullptr;
 }
 
 } // namespace dialog

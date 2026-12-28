@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "terminal/runtime/TerminalInstance.h"
 
@@ -13,9 +14,11 @@
 #include "terminal/parser/TerminalParser.h"
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <utility>
 
 namespace terminal {
@@ -26,22 +29,11 @@ constexpr wchar_t kDefaultProcessName[] = L"PowerShell";
 std::wstring InitialProcessName(const TerminalLaunchOptions& options)
 {
 	try {
-		const std::filesystem::path executable(options.executablePath);
+		const std::filesystem::path executable(options.ExecutablePath());
 		const auto stem = executable.stem().wstring();
 		return stem.empty() ? std::wstring(kDefaultProcessName) : stem;
-	} catch (...) {
+	} catch (const std::exception&) {
 		return kDefaultProcessName;
-	}
-}
-
-template<typename Callback, typename... Args>
-void InvokeNoThrow(const Callback& callback, Args&&... args) noexcept
-{
-	if (!callback) return;
-	try {
-		callback(std::forward<Args>(args)...);
-	} catch (...) {
-		// Runtime notifications are advisory and must not unwind a session worker.
 	}
 }
 
@@ -105,24 +97,25 @@ struct TerminalInstance::Impl {
 		TerminalCreateRequest requestValue,
 		TerminalInstanceDependencies dependenciesValue,
 		TerminalInstanceEventCallback eventCallbackValue)
-		: coordinate()
+		: coordinate(std::move(dependenciesValue.m_coordinateBase))
 		, request(std::move(requestValue))
-		, dependencies(std::move(dependenciesValue))
+		, createSession(std::move(dependenciesValue.m_createSession))
 		, eventCallback(std::move(eventCallbackValue))
-		, instanceGeneration(instanceGenerationValue)
 		, input(std::make_unique<SakuraTerminalInputAdapter>())
-		, model(std::make_unique<TerminalModel>(request.launch.initialSize.columns, request.launch.initialSize.rows))
+		, model(std::make_unique<TerminalModel>(request.Launch().InitialSize().Columns(), request.Launch().InitialSize().Rows()))
 	{
-		coordinate = dependencies.coordinateBase;
 		coordinate.runtimeGeneration = runtimeGenerationValue;
 		coordinate.instanceGeneration = instanceGenerationValue;
 		coordinate.instanceId = instanceIdValue;
-		coordinate.sessionId = request.sessionId;
-		if (request.windowId) coordinate.windowId = *request.windowId;
-		coordinate.paneId = request.paneId;
-		processName = InitialProcessName(request.launch);
+		coordinate.sessionId = request.SessionId();
+		if (request.WindowId()) coordinate.windowId = *request.WindowId();
+		coordinate.paneId = request.PaneId();
+		// Reserve the string storage for the one durable event before any
+		// worker is admitted. Publishing that event never copies a profile.
+		completionCoordinate = coordinate;
+		processName = InitialProcessName(request.Launch());
 		profileLabel = processName;
-		initialWorkingDirectory = request.launch.workingDirectory;
+		initialWorkingDirectory = request.Launch().WorkingDirectory();
 	}
 
 	TerminalInstanceId Id() const noexcept { return coordinate.instanceId; }
@@ -131,68 +124,53 @@ struct TerminalInstance::Impl {
 	void Publish(
 		const TerminalInstanceEventKind kind,
 		std::optional<TerminalInstanceOutcome> eventOutcome = std::nullopt,
-		std::optional<TerminalJobProcessEvent> jobProcess = std::nullopt) noexcept
+		const TerminalJobProcessEvent* jobProcess = nullptr) noexcept
 	{
+		if (!eventCallback) return;
+		std::optional<TerminalInstanceEvent> event;
 		try {
-			TerminalInstanceEvent event;
-			TerminalInstanceEventCallback callback;
-			{
-				const std::lock_guard lock(stateMutex);
-				if (state == TerminalInstanceState::Retired) return;
-				event.kind = kind;
-				event.coordinate = coordinate;
-				event.state = state;
-				event.sessionState = sessionStateValue;
-				event.errorCode = errorCode;
-				event.outcome = std::move(eventOutcome);
-				event.jobProcess = std::move(jobProcess);
-				callback = eventCallback;
-			}
-			InvokeNoThrow(callback, event);
-		} catch (...) {
-			// Allocation/copy failure cannot make lifecycle ownership disappear.
+			const std::lock_guard lock(stateMutex);
+			if (state == TerminalInstanceState::Retired || (jobProcess && outcome)) return;
+			auto target = kind == TerminalInstanceEventKind::Completed
+				? std::move(completionCoordinate) : coordinate;
+			event.emplace(kind, std::move(target), state, sessionStateValue, errorCode, std::move(eventOutcome),
+				jobProcess ? std::optional(*jobProcess) : std::nullopt);
+		} catch (const std::bad_alloc&) {
+			// Advisory events may lose a string copy. State and outcome remain
+			// available to snapshots, and completion has its own storage.
+			return;
 		}
+		// Invoke the one registered callback outside the lock. Copying its
+		// target can throw even after the lifecycle outcome is committed.
+		(void)platform::foundation::CallbackBoundary::Try([&] { eventCallback(*event); });
 	}
 
 	void PublishOutcome(TerminalInstanceOutcome value) noexcept
 	{
-		bool publish = false;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (!outcomePublished) {
-				if (!CanTransition(state, TerminalInstanceState::Terminalized)) return;
-				state = TerminalInstanceState::Terminalized;
-				outcome = value;
-				outcomePublished = true;
-				publish = true;
-			}
+			if (outcome || !CanTransition(state, TerminalInstanceState::Terminalized)) return;
+			state = TerminalInstanceState::Terminalized;
+			outcome = value;
 		}
-		if (!publish) return;
 		Publish(TerminalInstanceEventKind::StateChanged);
 		Publish(TerminalInstanceEventKind::Completed, std::move(value));
 	}
 
 	void OnJobProcess(const TerminalJobProcessEvent& value) noexcept
 	{
-		{
-			const std::lock_guard lock(stateMutex);
-			if (outcomePublished || state == TerminalInstanceState::Retired) return;
-		}
-		try {
-			Publish(TerminalInstanceEventKind::JobProcess, std::nullopt, value);
-		} catch (...) {
-			// A membership hint is advisory; losing one is the documented contract.
-		}
+		Publish(TerminalInstanceEventKind::JobProcess, std::nullopt, &value);
 	}
 
 	void OnOutputAvailable() noexcept
 	{
 		{
 			const std::lock_guard lock(stateMutex);
-			if (outcomePublished || state == TerminalInstanceState::Retired) return;
+			if (outcome || state == TerminalInstanceState::Retired) return;
 		}
-		if (request.origin == TerminalInstanceOrigin::Task) {
-			try {
+		if (request.Origin() == TerminalInstanceOrigin::Task) {
+			bool publishOutput = false;
+			if (!platform::foundation::CallbackBoundary::Try([&] {
 				const std::lock_guard lock(taskProjectionMutex);
 				if (!taskProjected) {
 					// A task can start before the tab exists, or keep running
@@ -201,10 +179,12 @@ struct TerminalInstance::Impl {
 					(void)DrainOutput(CTerminalSession::DrainMode::DetachedTask);
 					return;
 				}
-			} catch (...) {
+				publishOutput = true;
+			})) {
 				RequestClose(TerminalInstanceCloseReason::HostLost);
 				return;
 			}
+			if (!publishOutput) return;
 		}
 		Publish(TerminalInstanceEventKind::OutputAvailable);
 	}
@@ -214,7 +194,7 @@ struct TerminalInstance::Impl {
 		bool changed = false;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (outcomePublished || state == TerminalInstanceState::Retired) return;
+			if (outcome || state == TerminalInstanceState::Retired) return;
 			if (sessionStateValue != next || errorCode != nextError) changed = true;
 			sessionStateValue = next;
 			errorCode = nextError;
@@ -261,21 +241,27 @@ struct TerminalInstance::Impl {
 		TerminalInstanceOutcome value;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (outcomePublished || state == TerminalInstanceState::Retired) return;
+			if (outcome || state == TerminalInstanceState::Retired) return;
 			sessionStateValue = completion.kind == TerminalSessionCompletionKind::Failed
 				? TerminalSessionState::Failed : TerminalSessionState::Exited;
-			errorCode = completion.errorCode;
-			value.kind = OutcomeForClose(closeReason, completion.kind);
-			if (completion.kind != TerminalSessionCompletionKind::Failed) {
-				value.processExitCode = completion.exitCode;
-			}
-			if (completion.errorCode != 0) value.platformErrorCode = completion.errorCode;
-			value.backendQuiesced = true;
-			value.readerQuiesced = true;
-			value.writerQuiesced = true;
-			value.finalContentRevision = contentRevision;
+			const auto exitCode = completion.kind == TerminalSessionCompletionKind::Failed
+				? std::nullopt : std::optional(completion.exitCode);
+			value = TerminalInstanceOutcome::AfterQuiescence(
+				OutcomeForClose(closeReason, completion.kind), contentRevision, exitCode, completion.errorCode);
+			errorCode = value.PlatformErrorCode().value_or(0);
 		}
 		PublishOutcome(std::move(value));
+	}
+
+	void PublishStartCancelled() noexcept
+	{
+		TerminalContentRevision revision;
+		{
+			const std::lock_guard lock(stateMutex);
+			revision = contentRevision;
+		}
+		PublishOutcome(TerminalInstanceOutcome::AfterQuiescence(
+			TerminalInstanceOutcomeKind::StartCancelled, revision, {}, 0));
 	}
 
 	void RequestClose(const TerminalInstanceCloseReason reason) noexcept
@@ -285,7 +271,7 @@ struct TerminalInstance::Impl {
 		bool publishStartCancelled = false;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (outcomePublished || state == TerminalInstanceState::Retired) return;
+			if (outcome || state == TerminalInstanceState::Retired) return;
 			closeRequested = true;
 			if (closeReason == TerminalInstanceCloseReason::None || reason == TerminalInstanceCloseReason::HostLost
 				|| reason == TerminalInstanceCloseReason::Shutdown) {
@@ -301,16 +287,7 @@ struct TerminalInstance::Impl {
 			sessionToClose = session.get();
 		}
 		if (publishStartCancelled) {
-			TerminalInstanceOutcome outcomeValue;
-			outcomeValue.kind = TerminalInstanceOutcomeKind::StartCancelled;
-			outcomeValue.backendQuiesced = true;
-			outcomeValue.readerQuiesced = true;
-			outcomeValue.writerQuiesced = true;
-			{
-				const std::lock_guard lock(stateMutex);
-				outcomeValue.finalContentRevision = contentRevision;
-			}
-			PublishOutcome(std::move(outcomeValue));
+			PublishStartCancelled();
 			return;
 		}
 		if (publishState) Publish(TerminalInstanceEventKind::StateChanged);
@@ -319,12 +296,13 @@ struct TerminalInstance::Impl {
 
 	TerminalInstanceStartResult Start(std::optional<TerminalLaunchOptions> overrideOptions)
 	{
-		TerminalLaunchOptions options;
-		TerminalRuntimeSessionFactory createSession;
+		// Both the owned launch and the injected factory outlive this attempt.
+		// Never copy a user callable under stateMutex after entering Starting.
+		const auto& options = overrideOptions ? *overrideOptions : request.Launch();
 		bool cancelBeforeFactory = false;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (state == TerminalInstanceState::Terminalized && outcome && outcome->kind == TerminalInstanceOutcomeKind::StartCancelled) {
+			if (state == TerminalInstanceState::Terminalized && outcome && outcome->Kind() == TerminalInstanceOutcomeKind::StartCancelled) {
 				return { TerminalInstanceStartStatus::StartCancelled, ERROR_CANCELLED, L"Terminal instance start was cancelled." };
 			}
 			if (state != TerminalInstanceState::Reserved || startAttempted || startInProgress) {
@@ -337,21 +315,10 @@ struct TerminalInstance::Impl {
 			} else {
 				startInProgress = true;
 				state = TerminalInstanceState::Starting;
-				options = overrideOptions ? std::move(*overrideOptions) : request.launch;
-				createSession = dependencies.createSession;
 			}
 		}
 		if (cancelBeforeFactory) {
-			TerminalInstanceOutcome outcomeValue;
-			outcomeValue.kind = TerminalInstanceOutcomeKind::StartCancelled;
-			outcomeValue.backendQuiesced = true;
-			outcomeValue.readerQuiesced = true;
-			outcomeValue.writerQuiesced = true;
-			{
-				const std::lock_guard lock(stateMutex);
-				outcomeValue.finalContentRevision = contentRevision;
-			}
-			PublishOutcome(std::move(outcomeValue));
+			PublishStartCancelled();
 			return { TerminalInstanceStartStatus::StartCancelled, ERROR_CANCELLED, L"Terminal instance start was cancelled." };
 		}
 
@@ -369,30 +336,10 @@ struct TerminalInstance::Impl {
 		}
 		if (!createSession) return FinishStartFailure(ERROR_INVALID_FUNCTION, L"No terminal session factory is available.", false);
 
-		const std::weak_ptr<Impl> weak = weakSelf;
-		TerminalSessionCallbacks callbacks;
-		if (request.origin == TerminalInstanceOrigin::Task) callbacks.outputRead = std::move(request.taskOutput);
-		callbacks.outputAvailable = [weak] {
-			if (const auto current = weak.lock()) current->OnOutputAvailable();
-		};
-		callbacks.stateChanged = [weak](const TerminalSessionState stateValue, const std::uint32_t error) {
-			if (const auto current = weak.lock()) current->OnSessionStateChanged(stateValue, error);
-		};
-		callbacks.completed = [weak](const TerminalSessionCompletionResult completion) {
-			if (const auto current = weak.lock()) current->OnSessionCompleted(completion);
-		};
-		// Job-membership hints exist only for interactive terminals, whose panel
-		// projects agent presence (#402). Task runs keep the backend worker-free.
-		if (request.origin == TerminalInstanceOrigin::Interactive) {
-			callbacks.jobProcess = [weak](const TerminalJobProcessEvent& value) {
-				if (const auto current = weak.lock()) current->OnJobProcess(value);
-			};
-		}
-
 		std::unique_ptr<CTerminalSession> created;
-		try {
-			created = createSession(std::move(callbacks));
-		} catch (...) {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			created = createSession(MakeSessionCallbacks());
+		})) {
 			return FinishStartFailure(ERROR_UNHANDLED_EXCEPTION, L"Terminal session factory raised an exception.", false);
 		}
 		if (!created) return FinishStartFailure(ERROR_NOT_ENOUGH_MEMORY, L"Terminal session factory returned no session.", false);
@@ -418,12 +365,11 @@ struct TerminalInstance::Impl {
 			return FinishStartFailure(ERROR_CANCELLED, L"Terminal instance start was cancelled.", true);
 		}
 
-		TerminalStartResult startResult;
-		try {
-			startResult = sessionToStart->Start(options);
-		} catch (...) {
-			startResult = TerminalStartResult::Failure(ERROR_UNHANDLED_EXCEPTION, L"Terminal session start raised an exception.");
-		}
+		auto startResult = platform::foundation::CallbackBoundary::Invoke([&] {
+			return sessionToStart->Start(options);
+		}, [] {
+			return TerminalStartResult::Failure(ERROR_UNHANDLED_EXCEPTION, L"Terminal session start raised an exception.");
+		});
 		TerminalSessionState sessionState;
 		bool closeAfterStart = false;
 		{
@@ -437,7 +383,7 @@ struct TerminalInstance::Impl {
 		// A short task may reach EOF while Start is still constructing the
 		// writer. A successful backend launch still has a real instance and
 		// output to project. Only the completion callback owns its outcome.
-		if (request.origin == TerminalInstanceOrigin::Task && startResult.succeeded && !closeAfterStart
+		if (request.Origin() == TerminalInstanceOrigin::Task && startResult.succeeded && !closeAfterStart
 			&& sessionState != TerminalSessionState::Running) {
 			return { TerminalInstanceStartStatus::Started, 0, {} };
 		}
@@ -445,7 +391,7 @@ struct TerminalInstance::Impl {
 		if (startResult.succeeded && !closeAfterStart && sessionState == TerminalSessionState::Running) {
 			{
 				const std::lock_guard lock(stateMutex);
-				if (!outcomePublished && state == TerminalInstanceState::Starting) state = TerminalInstanceState::Running;
+				if (!outcome && state == TerminalInstanceState::Starting) state = TerminalInstanceState::Running;
 			}
 			Publish(TerminalInstanceEventKind::StateChanged);
 			return { TerminalInstanceStartStatus::Started, 0, {} };
@@ -459,14 +405,38 @@ struct TerminalInstance::Impl {
 			}
 			return { TerminalInstanceStartStatus::StartCancelled,
 				startResult.errorCode == 0 ? ERROR_CANCELLED : startResult.errorCode,
-				startResult.diagnostic.empty() ? L"Terminal instance start was cancelled." : startResult.diagnostic };
+				startResult.Diagnostic().empty() ? L"Terminal instance start was cancelled." : std::move(startResult).TakeDiagnostic() };
 		}
 
 		sessionToStart->BeginClose();
 		return FinishStartFailure(
 			startResult.errorCode == 0 ? ERROR_GEN_FAILURE : startResult.errorCode,
-			startResult.diagnostic.empty() ? L"Terminal session start failed." : startResult.diagnostic,
+			startResult.Diagnostic().empty() ? L"Terminal session start failed." : std::move(startResult).TakeDiagnostic(),
 			false);
+	}
+
+	TerminalSessionCallbacks MakeSessionCallbacks()
+	{
+		const std::weak_ptr<Impl> weak = weakSelf;
+		TerminalSessionCallbacks callbacks;
+		if (request.Origin() == TerminalInstanceOrigin::Task) callbacks.outputRead = std::move(request.m_taskOutput);
+		callbacks.outputAvailable = [weak] {
+			if (const auto current = weak.lock()) current->OnOutputAvailable();
+		};
+		callbacks.stateChanged = [weak](const TerminalSessionState stateValue, const std::uint32_t error) {
+			if (const auto current = weak.lock()) current->OnSessionStateChanged(stateValue, error);
+		};
+		callbacks.completed = [weak](const TerminalSessionCompletionResult completion) {
+			if (const auto current = weak.lock()) current->OnSessionCompleted(completion);
+		};
+		// Job-membership hints exist only for interactive terminals, whose panel
+		// projects agent presence (#402). Task runs keep the backend worker-free.
+		if (request.Origin() == TerminalInstanceOrigin::Interactive) {
+			callbacks.jobProcess = [weak](const TerminalJobProcessEvent& value) {
+				if (const auto current = weak.lock()) current->OnJobProcess(value);
+			};
+		}
+		return callbacks;
 	}
 
 	TerminalInstanceStartResult FinishStartFailure(
@@ -474,21 +444,19 @@ struct TerminalInstance::Impl {
 		std::wstring diagnostic,
 		const bool cancelled)
 	{
+		TerminalInstanceOutcome outcomeValue;
 		{
 			const std::lock_guard lock(stateMutex);
 			startInProgress = false;
-			sessionStateValue = cancelled ? sessionStateValue : TerminalSessionState::Failed;
-			errorCode = failureCode;
-		}
-		TerminalInstanceOutcome outcomeValue;
-		outcomeValue.kind = cancelled ? TerminalInstanceOutcomeKind::StartCancelled : TerminalInstanceOutcomeKind::StartFailed;
-		if (failureCode != 0) outcomeValue.platformErrorCode = failureCode;
-		outcomeValue.backendQuiesced = true;
-		outcomeValue.readerQuiesced = true;
-		outcomeValue.writerQuiesced = true;
-		{
-			const std::lock_guard lock(stateMutex);
-			outcomeValue.finalContentRevision = contentRevision;
+			// A fast exit can already have committed the terminal result.
+			// Do not rewrite its session state or diagnostic on the way out.
+			if (!outcome) {
+				if (!cancelled) sessionStateValue = TerminalSessionState::Failed;
+				errorCode = failureCode;
+			}
+			outcomeValue = TerminalInstanceOutcome::AfterQuiescence(
+				cancelled ? TerminalInstanceOutcomeKind::StartCancelled : TerminalInstanceOutcomeKind::StartFailed,
+				contentRevision, {}, failureCode);
 		}
 		PublishOutcome(std::move(outcomeValue));
 		return { cancelled ? TerminalInstanceStartStatus::StartCancelled : TerminalInstanceStartStatus::StartFailed,
@@ -498,33 +466,30 @@ struct TerminalInstance::Impl {
 	TerminalQueueInputResult QueueProtocolInput(std::span<const std::uint8_t> bytes) noexcept
 	{
 		if (bytes.empty()) return TerminalQueueInputResult::Accepted;
-		bool publishRejected = false;
-		TerminalQueueInputResult result = TerminalQueueInputResult::NotRunning;
-		{
-			const std::lock_guard lock(stateMutex);
-			if (!session || outcomePublished || sessionStateValue != TerminalSessionState::Running) return result;
+		const std::lock_guard lock(stateMutex);
+		if (!session || outcome || sessionStateValue != TerminalSessionState::Running) {
+			return TerminalQueueInputResult::NotRunning;
+		}
+		try {
 			if (pendingProtocolInput.empty()) {
-				result = session->QueueInput(bytes, TerminalInputSource::Protocol);
+				const auto result = session->QueueInput(bytes, TerminalInputSource::Protocol);
 				if (result != TerminalQueueInputResult::QueueFull) return result;
 			}
-			if (bytes.size() > CTerminalSession::kInputLimitBytes - pendingProtocolInput.size()) {
-				protocolInputRejected = true;
-				errorCode = ERROR_BUFFER_OVERFLOW;
-				publishRejected = true;
-				result = TerminalQueueInputResult::QueueFull;
-			} else {
-				try {
-					pendingProtocolInput.insert(pendingProtocolInput.end(), bytes.begin(), bytes.end());
-				} catch (...) {
-					protocolInputRejected = true;
-					errorCode = ERROR_NOT_ENOUGH_MEMORY;
-					publishRejected = true;
-					result = TerminalQueueInputResult::QueueFull;
-				}
+			if (bytes.size() <= CTerminalSession::kInputLimitBytes - pendingProtocolInput.size()) {
+				pendingProtocolInput.insert(pendingProtocolInput.end(), bytes.begin(), bytes.end());
+				return TerminalQueueInputResult::QueueFull;
 			}
+			errorCode = ERROR_BUFFER_OVERFLOW;
+		} catch (const std::bad_alloc&) {
+			// The session queue and the pending buffer both allocate. Either
+			// failure rejects this reply without changing prior accepted bytes.
+			errorCode = ERROR_NOT_ENOUGH_MEMORY;
 		}
-		if (publishRejected) Publish(TerminalInstanceEventKind::StateChanged);
-		return result;
+		protocolInputRejected = true;
+		// Parser replies run under modelMutex. Defer the event until DrainOutput
+		// releases it so an observer may safely request a snapshot.
+		protocolRejectionPending = true;
+		return TerminalQueueInputResult::QueueFull;
 	}
 
 	TerminalQueueInputResult FlushPendingProtocolInput() noexcept
@@ -534,18 +499,28 @@ struct TerminalInstance::Impl {
 		{
 			const std::lock_guard lock(stateMutex);
 			if (pendingProtocolInput.empty()) return result;
-			if (!session || outcomePublished) {
+			if (!session || outcome) {
 				pendingProtocolInput.clear();
 				protocolInputRejected = true;
 				errorCode = ERROR_OPERATION_ABORTED;
 				return TerminalQueueInputResult::NotRunning;
 			}
-			result = session->QueueInput(pendingProtocolInput, TerminalInputSource::Protocol);
+			try {
+				result = session->QueueInput(pendingProtocolInput, TerminalInputSource::Protocol);
+			} catch (const std::bad_alloc&) {
+				// The pending bytes still belong to this instance. A subsequent
+				// flush can offer the same bytes without duplication.
+				result = TerminalQueueInputResult::QueueFull;
+				publishState = errorCode != ERROR_NOT_ENOUGH_MEMORY;
+				errorCode = ERROR_NOT_ENOUGH_MEMORY;
+			}
 			if (result == TerminalQueueInputResult::Accepted) {
 				pendingProtocolInput.clear();
-				if (protocolInputRejected || errorCode == ERROR_BUFFER_OVERFLOW) publishState = true;
+				if (protocolInputRejected || errorCode == ERROR_BUFFER_OVERFLOW || errorCode == ERROR_NOT_ENOUGH_MEMORY) {
+					publishState = true;
+				}
 				protocolInputRejected = false;
-				if (errorCode == ERROR_BUFFER_OVERFLOW) errorCode = 0;
+				if (errorCode == ERROR_BUFFER_OVERFLOW || errorCode == ERROR_NOT_ENOUGH_MEMORY) errorCode = 0;
 			} else if (result == TerminalQueueInputResult::NotRunning) {
 				pendingProtocolInput.clear();
 				protocolInputRejected = true;
@@ -557,10 +532,10 @@ struct TerminalInstance::Impl {
 		return result;
 	}
 
-	bool HasUndrainedOutput() const noexcept
+	bool HasUndrainedOutput() noexcept
 	{
 		const std::lock_guard lock(stateMutex);
-		return session && (!outcomePublished || request.origin == TerminalInstanceOrigin::Task)
+		return session && (!outcome || request.Origin() == TerminalInstanceOrigin::Task)
 			&& session->GetQueuedOutputBytes() > 0;
 	}
 
@@ -571,14 +546,14 @@ struct TerminalInstance::Impl {
 		{
 			const std::lock_guard lock(stateMutex);
 			// Task completion can reach the UI before the last coalesced wake.
-			if (!session || (outcomePublished && request.origin != TerminalInstanceOrigin::Task)) return result;
+			if (!session || (outcome && request.Origin() != TerminalInstanceOrigin::Task)) return result;
 			sessionValue = session.get();
-			result.sessionRunning = sessionStateValue == TerminalSessionState::Running;
+			result.m_sessionRunning = sessionStateValue == TerminalSessionState::Running;
 		}
-		result.found = true;
+		result.m_found = true;
 		static_cast<void>(FlushPendingProtocolInput());
 		const auto bytes = sessionValue->DrainOutput(mode);
-		result.bytesDrained = bytes.size();
+		result.m_bytesDrained = bytes.size();
 		bool parserFailed = false;
 		std::wstring beforeTitle;
 		std::uint64_t beforeSynchronizedCommit = 0;
@@ -587,41 +562,45 @@ struct TerminalInstance::Impl {
 			beforeTitle = model->Title();
 			beforeSynchronizedCommit = model->SynchronizedOutputCommitGeneration();
 			if (!bytes.empty()) {
-				try {
+				// The vendored state machine and its response callbacks can fail.
+				// Commit any model changes before requesting close outside the lock.
+				parserFailed = !platform::foundation::CallbackBoundary::Try([&] {
 					parser->Feed(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-				} catch (...) {
-					parserFailed = true;
-				}
+				});
 			}
-			result.synchronizedOutputCommitted =
+			result.m_synchronizedOutputCommitted =
 				model->SynchronizedOutputCommitGeneration() != beforeSynchronizedCommit;
 			const auto currentTitle = model->Title();
 			if (currentTitle != beforeTitle) {
-				result.sequenceChanged = true;
+				result.m_sequenceChanged = true;
 				beforeTitle = currentTitle;
 			}
-			result.scrollbackChange = model->ConsumeScrollbackChange();
-			result.dirtyRows = model->ConsumeDirtyRows();
-			result.clipboardWrite = model->ConsumeClipboardWrite();
-			result.historyAppendedTotal = model->HistoryAppendedTotal();
-			result.historyEvictedTotal = model->HistoryEvictedTotal();
-			result.layoutGeneration = model->LayoutGeneration();
+			result.m_scrollbackChange = model->ConsumeScrollbackChange();
+			result.m_dirtyRows = model->ConsumeDirtyRows();
+			result.m_clipboardWrite = model->ConsumeClipboardWrite();
+			result.m_historyAppendedTotal = model->HistoryAppendedTotal();
+			result.m_historyEvictedTotal = model->HistoryEvictedTotal();
+			result.m_layoutGeneration = model->LayoutGeneration();
 		}
-		if (result.sequenceChanged) {
+		// Commit the new title and claim any notification under the same
+		// lock, then publish to the observer without retaining that lock.
+		const bool notifyRejection = [&] {
 			const std::lock_guard lock(stateMutex);
-			sequenceTitle = beforeTitle;
-		}
+			if (result.SequenceChanged()) sequenceTitle = std::move(beforeTitle);
+			return std::exchange(protocolRejectionPending, false);
+		}();
+		if (notifyRejection) Publish(TerminalInstanceEventKind::StateChanged);
 		static_cast<void>(FlushPendingProtocolInput());
 		{
 			const std::lock_guard lock(stateMutex);
-			result.protocolInputPending = !pendingProtocolInput.empty();
-			result.protocolInputRejected = protocolInputRejected;
-			if (!result.dirtyRows.empty() || result.scrollbackChange.Changed() || result.synchronizedOutputCommitted) {
+			result.m_protocolInputPending = !pendingProtocolInput.empty();
+			result.m_protocolInputRejected = protocolInputRejected;
+			if (!result.m_dirtyRows.empty() || result.m_scrollbackChange.Changed() || result.m_synchronizedOutputCommitted) {
 				AdvanceContentRevision(contentRevision);
 			}
-			result.contentRevision = contentRevision;
+			result.m_contentRevision = contentRevision;
 			if (!pendingResizeRecords.empty()) {
-				result.resizeRecords = std::move(pendingResizeRecords);
+				result.m_resizeRecords = std::move(pendingResizeRecords);
 				pendingResizeRecords.clear();
 			}
 		}
@@ -630,30 +609,30 @@ struct TerminalInstance::Impl {
 		}
 		const auto snapshot = Snapshot();
 		sessionValue->RecordModelDiagnostic({
-			.bytesDrained = result.bytesDrained,
-			.scrollbackAppended = result.scrollbackChange.Appended(),
-			.scrollbackEvicted = result.scrollbackChange.Evicted(),
-			.scrollbackRows = snapshot.scrollbackSize,
-			.scrollbackLimit = snapshot.scrollbackLimit,
-			.dirtyRows = result.dirtyRows.size(),
-			.columns = snapshot.columns,
-			.rows = snapshot.rows,
-			.scrollbackCleared = result.scrollbackChange.Cleared(),
-			.protocolInputPending = result.protocolInputPending,
-			.protocolInputRejected = result.protocolInputRejected,
-			.synchronizedOutputCommitted = result.synchronizedOutputCommitted,
-			.alternateScreen = snapshot.alternateScreen,
+			.bytesDrained = result.BytesDrained(),
+			.scrollbackAppended = result.ScrollbackChange().Appended(),
+			.scrollbackEvicted = result.ScrollbackChange().Evicted(),
+			.scrollbackRows = snapshot.grid.scrollbackSize,
+			.scrollbackLimit = snapshot.grid.scrollbackLimit,
+			.dirtyRows = result.DirtyRows().size(),
+			.columns = snapshot.grid.columns,
+			.rows = snapshot.grid.rows,
+			.scrollbackCleared = result.ScrollbackChange().Cleared(),
+			.protocolInputPending = result.ProtocolInputPending(),
+			.protocolInputRejected = result.ProtocolInputRejected(),
+			.synchronizedOutputCommitted = result.SynchronizedOutputCommitted(),
+			.alternateScreen = snapshot.grid.alternateScreen,
 		});
 		return result;
 	}
 
 	TerminalInstanceResizeResult Resize(const TerminalSize size)
 	{
-		if (size.columns == 0 || size.rows == 0) return { false, ERROR_INVALID_PARAMETER };
+		if (size.Empty()) return { false, ERROR_INVALID_PARAMETER };
 		CTerminalSession* sessionValue = nullptr;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (!session || outcomePublished || sessionStateValue != TerminalSessionState::Running) {
+			if (!session || outcome || sessionStateValue != TerminalSessionState::Running) {
 				return { false, ERROR_INVALID_STATE };
 			}
 			sessionValue = session.get();
@@ -662,7 +641,7 @@ struct TerminalInstance::Impl {
 		bool resizeChangedScrollback = false;
 		{
 			const std::lock_guard lock(modelMutex);
-			model->Resize(size.columns, size.rows);
+			model->Resize(size.Columns(), size.Rows());
 			// Do NOT consume the resize's scrollback change here: the pane's
 			// resize sink and the next drain both apply it (the drain then
 			// carries the ordered steps).  The capture index only needs the
@@ -693,38 +672,17 @@ struct TerminalInstance::Impl {
 		return { true, 0 };
 	}
 
-	TerminalInstanceSnapshot Snapshot() const
+	TerminalInstanceSnapshot Snapshot()
 	{
-		TerminalInstanceSnapshot result;
-		{
-			const std::lock_guard lock(stateMutex);
-			result.coordinate = coordinate;
-			result.origin = request.origin;
-			result.environmentPolicy = request.environmentPolicy;
-			result.taskRunId = request.taskRunId;
-			result.state = state;
-			result.sessionState = sessionStateValue;
-			result.errorCode = errorCode;
-			result.contentRevision = contentRevision;
-			result.processName = processName;
-			result.profileLabel = profileLabel;
-			result.sequenceTitle = sequenceTitle;
-			result.initialWorkingDirectory = initialWorkingDirectory;
-			result.outcome = outcome;
-			result.interactiveInputAccepted = interactiveInputAccepted;
-		}
-		{
-			const std::lock_guard lock(modelMutex);
-			result.columns = model->Columns();
-			result.rows = model->RowCount();
-			result.scrollbackSize = model->ScrollbackSize();
-			result.scrollbackLimit = model->ScrollbackLimit();
-			result.alternateScreen = model->IsAlternateScreen();
-			result.historyAppendedTotal = model->HistoryAppendedTotal();
-			result.historyEvictedTotal = model->HistoryEvictedTotal();
-			result.layoutGeneration = model->LayoutGeneration();
-		}
-		return result;
+		// Copy a single observation. Parser callbacks can acquire stateMutex
+		// from the model path, so use the deadlock-avoiding two-lock operation.
+		const std::scoped_lock lock(modelMutex, stateMutex);
+		return { coordinate, request.TaskRunId(), processName, profileLabel, sequenceTitle, initialWorkingDirectory,
+			{ request.Origin(), request.EnvironmentPolicy(), state, sessionStateValue, errorCode, outcome,
+				interactiveInputAccepted },
+			{ contentRevision, model->Columns(), model->RowCount(), model->ScrollbackSize(), model->ScrollbackLimit(),
+				model->IsAlternateScreen(), model->HistoryAppendedTotal(), model->HistoryEvictedTotal(),
+				model->LayoutGeneration() } };
 	}
 
 	TerminalInstanceCloseWaitResult WaitForClose(const std::chrono::steady_clock::time_point deadline) noexcept
@@ -733,7 +691,7 @@ struct TerminalInstance::Impl {
 		CTerminalSession* sessionValue = nullptr;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (outcomePublished) return { TerminalInstanceCloseWaitStatus::Closed, outcome };
+			if (outcome) return { TerminalInstanceCloseWaitStatus::Closed, outcome };
 			if (startInProgress) return { TerminalInstanceCloseWaitStatus::InProgress, outcome };
 			if (!session) return { TerminalInstanceCloseWaitStatus::InProgress, outcome };
 			sessionValue = session.get();
@@ -747,7 +705,7 @@ struct TerminalInstance::Impl {
 			const auto sessionState = sessionValue->GetState();
 			{
 				const std::lock_guard lock(stateMutex);
-				value.kind = waited.status == TerminalSessionCloseWaitStatus::DeadlineExceeded
+				const auto kind = waited.status == TerminalSessionCloseWaitStatus::DeadlineExceeded
 					&& closeReason == TerminalInstanceCloseReason::Shutdown
 					? TerminalInstanceOutcomeKind::ShutdownDeadlineExceeded
 					: sessionState == TerminalSessionState::Failed
@@ -757,10 +715,7 @@ struct TerminalInstance::Impl {
 					: closeReason == TerminalInstanceCloseReason::HostLost
 					? TerminalInstanceOutcomeKind::HostLost
 					: TerminalInstanceOutcomeKind::Closed;
-				value.backendQuiesced = true;
-				value.readerQuiesced = true;
-				value.writerQuiesced = true;
-				value.finalContentRevision = contentRevision;
+				value = TerminalInstanceOutcome::AfterQuiescence(kind, contentRevision, {}, 0);
 			}
 			PublishOutcome(std::move(value));
 		}
@@ -769,89 +724,58 @@ struct TerminalInstance::Impl {
 		return { status, Outcome() };
 	}
 
-	bool HasOutcome() const noexcept
+	struct Status final {
+		const TerminalInstanceState instance{ TerminalInstanceState::Reserved };
+		const TerminalSessionState session{ TerminalSessionState::Idle };
+		const std::uint32_t error{};
+	};
+
+	// The shared implementation owns synchronization. Read-only handles
+	// obtain a value, without taking ownership of the implementation's locks.
+	Status ReadStatus() noexcept
 	{
 		const std::lock_guard lock(stateMutex);
-		return outcomePublished;
+		return { state, sessionStateValue, errorCode };
 	}
 
-	std::optional<TerminalInstanceOutcome> Outcome() const
+	bool HasOutcome() noexcept
+	{
+		const std::lock_guard lock(stateMutex);
+		return outcome.has_value();
+	}
+
+	std::optional<TerminalInstanceOutcome> Outcome()
 	{
 		const std::lock_guard lock(stateMutex);
 		return outcome;
 	}
 
-	std::optional<TerminalBackendProcessIdentity> GetProcessIdentity() const noexcept
+	// The session is assigned once and remains owned until the implementation
+	// dies. A backend may only be consulted while the instance is still live.
+	const CTerminalSession* ObservableSession() noexcept
 	{
-		CTerminalSession* sessionValue = nullptr;
-		{
-			const std::lock_guard lock(stateMutex);
-			if (!session || outcomePublished
-				|| sessionStateValue == TerminalSessionState::Idle
-				|| sessionStateValue == TerminalSessionState::Exited
-				|| sessionStateValue == TerminalSessionState::Failed) {
-				return std::nullopt;
-			}
-			sessionValue = session.get();
-		}
-		try {
-			return sessionValue->GetProcessIdentity();
-		} catch (...) {
-			return std::nullopt;
-		}
+		const std::lock_guard lock(stateMutex);
+		if (outcome || sessionStateValue == TerminalSessionState::Idle
+			|| sessionStateValue == TerminalSessionState::Exited
+			|| sessionStateValue == TerminalSessionState::Failed) return nullptr;
+		return session.get();
 	}
 
-	std::optional<TerminalBackendJobProcesses> ObserveJobProcesses() const noexcept
-	{
-		CTerminalSession* sessionValue = nullptr;
-		{
-			const std::lock_guard lock(stateMutex);
-			if (!session || outcomePublished
-				|| sessionStateValue == TerminalSessionState::Idle
-				|| sessionStateValue == TerminalSessionState::Exited
-				|| sessionStateValue == TerminalSessionState::Failed) {
-				return std::nullopt;
-			}
-			sessionValue = session.get();
-		}
-		return sessionValue->ObserveJobProcesses();
-	}
-
-	bool OwnsProcess(
-		const std::uint32_t processId, const std::uint64_t creationTime) const noexcept
-	{
-		if (processId == 0 || creationTime == 0) return false;
-		CTerminalSession* sessionValue = nullptr;
-		{
-			const std::lock_guard lock(stateMutex);
-			if (!session || outcomePublished
-				|| sessionStateValue == TerminalSessionState::Idle
-				|| sessionStateValue == TerminalSessionState::Exited
-				|| sessionStateValue == TerminalSessionState::Failed) {
-				return false;
-			}
-			sessionValue = session.get();
-		}
-		try {
-			return sessionValue->OwnsProcess(processId, creationTime);
-		} catch (...) {
-			return false;
-		}
-	}
-
+private:
+	friend class TerminalInstance;
 	std::weak_ptr<Impl> weakSelf;
-	mutable std::mutex stateMutex;
-	mutable std::mutex modelMutex;
+	std::mutex stateMutex;
+	std::mutex modelMutex;
 	std::mutex taskProjectionMutex;
 	bool taskProjected{};
 	TerminalTargetCoordinate coordinate;
+	TerminalTargetCoordinate completionCoordinate;
 	//! Assigned once at construction and never reassigned. Origin, environment
 	//! policy, and task run id are read from here rather than mirrored into
 	//! members of their own.
 	TerminalCreateRequest request;
-	TerminalInstanceDependencies dependencies;
-	TerminalInstanceEventCallback eventCallback;
-	std::uint64_t instanceGeneration{};
+	const TerminalRuntimeSessionFactory createSession;
+	const TerminalInstanceEventCallback eventCallback;
 	TerminalInstanceState state{ TerminalInstanceState::Reserved };
 	TerminalSessionState sessionStateValue{ TerminalSessionState::Idle };
 	TerminalInstanceCloseReason closeReason{ TerminalInstanceCloseReason::None };
@@ -874,10 +798,10 @@ struct TerminalInstance::Impl {
 	std::vector<TerminalPendingResizeRecord> pendingResizeRecords;
 	std::optional<TerminalInstanceOutcome> outcome;
 	bool protocolInputRejected{};
+	bool protocolRejectionPending{};
 	bool startAttempted{};
 	bool startInProgress{};
 	bool closeRequested{};
-	bool outcomePublished{};
 	//! Set once an Interactive write was accepted (keys, paste, send-keys,
 	//! sendText). Protocol replies never set it (#415).
 	bool interactiveInputAccepted{};
@@ -911,19 +835,22 @@ TerminalInstance::~TerminalInstance()
 
 TerminalInstanceStartResult TerminalInstance::Start()
 {
-	return m_impl ? m_impl->Start(std::nullopt)
+	const auto impl = m_impl;
+	return impl ? impl->Start(std::nullopt)
 		: TerminalInstanceStartResult{ TerminalInstanceStartStatus::Unavailable, ERROR_OPERATION_ABORTED, L"Terminal instance is unavailable." };
 }
 
 TerminalInstanceStartResult TerminalInstance::Start(const TerminalLaunchOptions& options)
 {
-	return m_impl ? m_impl->Start(options)
+	const auto impl = m_impl;
+	return impl ? impl->Start(options)
 		: TerminalInstanceStartResult{ TerminalInstanceStartStatus::Unavailable, ERROR_OPERATION_ABORTED, L"Terminal instance is unavailable." };
 }
 
 void TerminalInstance::BeginClose(const TerminalInstanceCloseReason reason) noexcept
 {
-	if (m_impl) m_impl->RequestClose(reason);
+	const auto impl = m_impl;
+	if (impl) impl->RequestClose(reason);
 }
 
 void TerminalInstance::RequestCancel() noexcept
@@ -939,13 +866,15 @@ void TerminalInstance::NotifyHostLost() noexcept
 TerminalInstanceCloseWaitResult TerminalInstance::WaitForClose(
 	const std::chrono::steady_clock::time_point absoluteDeadline) noexcept
 {
-	return m_impl ? m_impl->WaitForClose(absoluteDeadline)
+	const auto impl = m_impl;
+	return impl ? impl->WaitForClose(absoluteDeadline)
 		: TerminalInstanceCloseWaitResult{ TerminalInstanceCloseWaitStatus::Unavailable, std::nullopt };
 }
 
 void TerminalInstance::Close() noexcept
 {
-	BeginClose(TerminalInstanceCloseReason::Explicit);
+	// WaitForClose initiates the close and pins the implementation even if a
+	// synchronous state notification releases the public instance.
 	static_cast<void>(WaitForClose(std::chrono::steady_clock::time_point::max()));
 }
 
@@ -959,43 +888,45 @@ TerminalRuntimeGeneration TerminalInstance::RuntimeGeneration() const noexcept
 	return m_impl ? m_impl->RuntimeGeneration() : TerminalRuntimeGeneration{};
 }
 
+bool TerminalInstance::MatchesTopology(const TerminalTargetCoordinate& target) const noexcept
+{
+	if (!m_impl) return false;
+	const auto& coordinate = m_impl->coordinate;
+	return (!target.sessionId.IsValid() || target.sessionId == coordinate.sessionId)
+		&& (!target.windowId.IsValid() || target.windowId == coordinate.windowId)
+		&& (!target.paneId.IsValid() || target.paneId == coordinate.paneId);
+}
+
 std::uint64_t TerminalInstance::InstanceGeneration() const noexcept
 {
-	if (!m_impl) return 0;
-	return m_impl->instanceGeneration;
+	return m_impl ? m_impl->coordinate.instanceGeneration : 0;
 }
 
 TerminalInstanceOrigin TerminalInstance::Origin() const noexcept
 {
 	if (!m_impl) return TerminalInstanceOrigin::Interactive;
-	return m_impl->request.origin;
+	return m_impl->request.Origin();
 }
 
 TerminalChildEnvironmentPolicy TerminalInstance::EnvironmentPolicy() const noexcept
 {
 	if (!m_impl) return TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim;
-	return m_impl->request.environmentPolicy;
+	return m_impl->request.EnvironmentPolicy();
 }
 
 TerminalInstanceState TerminalInstance::State() const noexcept
 {
-	if (!m_impl) return TerminalInstanceState::Retired;
-	const std::lock_guard lock(m_impl->stateMutex);
-	return m_impl->state;
+	return m_impl ? m_impl->ReadStatus().instance : TerminalInstanceState::Retired;
 }
 
 TerminalSessionState TerminalInstance::SessionState() const noexcept
 {
-	if (!m_impl) return TerminalSessionState::Failed;
-	const std::lock_guard lock(m_impl->stateMutex);
-	return m_impl->sessionStateValue;
+	return m_impl ? m_impl->ReadStatus().session : TerminalSessionState::Failed;
 }
 
 std::uint32_t TerminalInstance::LastError() const noexcept
 {
-	if (!m_impl) return ERROR_OPERATION_ABORTED;
-	const std::lock_guard lock(m_impl->stateMutex);
-	return m_impl->errorCode;
+	return m_impl ? m_impl->ReadStatus().error : ERROR_OPERATION_ABORTED;
 }
 
 std::optional<TerminalInstanceOutcome> TerminalInstance::Outcome() const
@@ -1010,18 +941,25 @@ TerminalInstanceSnapshot TerminalInstance::Snapshot() const
 
 std::optional<TerminalBackendProcessIdentity> TerminalInstance::GetProcessIdentity() const noexcept
 {
-	return m_impl ? m_impl->GetProcessIdentity() : std::nullopt;
+	const auto impl = m_impl;
+	const auto* session = impl ? impl->ObservableSession() : nullptr;
+	return session ? session->GetProcessIdentity() : std::nullopt;
 }
 
 bool TerminalInstance::OwnsProcess(
 	const std::uint32_t processId, const std::uint64_t creationTime) const noexcept
 {
-	return m_impl && m_impl->OwnsProcess(processId, creationTime);
+	if (processId == 0 || creationTime == 0) return false;
+	const auto impl = m_impl;
+	const auto* session = impl ? impl->ObservableSession() : nullptr;
+	return session && session->OwnsProcess(processId, creationTime);
 }
 
 std::optional<TerminalBackendJobProcesses> TerminalInstance::ObserveJobProcesses() const noexcept
 {
-	return m_impl ? m_impl->ObserveJobProcesses() : std::nullopt;
+	const auto impl = m_impl;
+	const auto* session = impl ? impl->ObservableSession() : nullptr;
+	return session ? session->ObserveJobProcesses() : std::nullopt;
 }
 
 const TerminalModel* TerminalInstance::Model() const noexcept
@@ -1046,7 +984,8 @@ SakuraTerminalInputAdapter* TerminalInstance::InputAdapter() noexcept
 
 TerminalInstanceDrainResult TerminalInstance::DrainOutput()
 {
-	return m_impl ? m_impl->DrainOutput() : TerminalInstanceDrainResult{};
+	const auto impl = m_impl;
+	return impl ? impl->DrainOutput() : TerminalInstanceDrainResult{};
 }
 
 bool TerminalInstance::AttachTaskProjection() noexcept
@@ -1060,16 +999,17 @@ bool TerminalInstance::AttachTaskProjection() noexcept
 
 void TerminalInstance::DetachTaskProjection() noexcept
 {
-	if (!m_impl || Origin() != TerminalInstanceOrigin::Task) return;
-	try {
-		const std::lock_guard lock(m_impl->taskProjectionMutex);
-		if (!m_impl->taskProjected) return;
-		m_impl->taskProjected = false;
-		if (m_impl->HasUndrainedOutput()) {
-			(void)m_impl->DrainOutput(CTerminalSession::DrainMode::DetachedTask);
+	const auto impl = m_impl;
+	if (!impl || impl->request.Origin() != TerminalInstanceOrigin::Task) return;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		const std::lock_guard lock(impl->taskProjectionMutex);
+		if (!impl->taskProjected) return;
+		impl->taskProjected = false;
+		if (impl->HasUndrainedOutput()) {
+			(void)impl->DrainOutput(CTerminalSession::DrainMode::DetachedTask);
 		}
-	} catch (...) {
-		m_impl->RequestClose(TerminalInstanceCloseReason::HostLost);
+	})) {
+		impl->RequestClose(TerminalInstanceCloseReason::HostLost);
 	}
 }
 
@@ -1086,7 +1026,7 @@ TerminalQueueInputResult TerminalInstance::QueueInput(
 	CTerminalSession* session = nullptr;
 	{
 		const std::lock_guard lock(m_impl->stateMutex);
-		if (!m_impl->session || m_impl->outcomePublished) return TerminalQueueInputResult::NotRunning;
+		if (!m_impl->session || m_impl->outcome) return TerminalQueueInputResult::NotRunning;
 		session = m_impl->session.get();
 	}
 	const auto result = session->QueueInput(bytes, source);
@@ -1100,7 +1040,8 @@ TerminalQueueInputResult TerminalInstance::QueueInput(
 
 TerminalQueueInputResult TerminalInstance::FlushPendingProtocolInput()
 {
-	return m_impl ? m_impl->FlushPendingProtocolInput() : TerminalQueueInputResult::NotRunning;
+	const auto impl = m_impl;
+	return impl ? impl->FlushPendingProtocolInput() : TerminalQueueInputResult::NotRunning;
 }
 
 bool TerminalInstance::HasPendingProtocolInput() const noexcept
@@ -1113,7 +1054,7 @@ bool TerminalInstance::HasPendingProtocolInput() const noexcept
 bool TerminalInstance::HasQueuedInput() const noexcept
 {
 	if (!m_impl) return false;
-	CTerminalSession* session = nullptr;
+	const CTerminalSession* session = nullptr;
 	{
 		const std::lock_guard lock(m_impl->stateMutex);
 		if (!m_impl->pendingProtocolInput.empty()) return true;

@@ -34,16 +34,17 @@ namespace remote {
 
 //! Durable binding evidence only. Never persist version tokens or session IDs.
 struct RemoteProjectIdentity {
-	RemoteConnectionOptions options;
-	std::wstring uri;
-	std::wstring user;
-	std::uint32_t uid = 0;
-	std::wstring machineId;
-	std::uint64_t device = 0;
-	std::uint64_t inode = 0;
+	RemoteConnectionOptions options{};
+	std::wstring uri{};
+	std::wstring user{};
+	std::uint32_t uid{};
+	std::wstring machineId{};
+	std::uint64_t device{};
+	std::uint64_t inode{};
 
-	[[nodiscard]] bool operator==(const RemoteProjectIdentity& other) const noexcept;
 };
+
+[[nodiscard]] bool operator==(const RemoteProjectIdentity& left, const RemoteProjectIdentity& right) noexcept;
 
 //! No identity until Ready with stable machine, account and root evidence.
 [[nodiscard]] std::optional<RemoteProjectIdentity> BuildRemoteProjectIdentity(

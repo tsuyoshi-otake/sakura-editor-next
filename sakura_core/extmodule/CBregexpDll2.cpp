@@ -8,13 +8,9 @@
 #include "StdAfx.h"
 #include "CBregexpDll2.h"
 
-CBregexpDll2::CBregexpDll2()
-{
-}
+CBregexpDll2::CBregexpDll2() = default;
 
-CBregexpDll2::~CBregexpDll2()
-{
-}
+CBregexpDll2::~CBregexpDll2() = default;
 
 /*!
 	@date 2001.07.05 genta 引数追加。ただし、ここでは使わない。

@@ -41,6 +41,8 @@
 #include "basis/CEol.h"
 #include "macro/CCookieManager.h"
 #include "util/design_template.h"
+#include <functional>
+#include <memory>
 #include <string>
 
 namespace remote { class RemoteEditor; }
@@ -50,6 +52,8 @@ class CEditWnd; // Sep. 10, 2002 genta
 struct EditInfo; // 20050705 aroka
 class CFuncInfoArr;
 class CEditApp;
+class CEditView;
+class CCodeChecker;
 
 /*!
 	文書関連情報の管理
@@ -65,8 +69,18 @@ class CEditDoc
 {
 public:
 	//コンストラクタ・デストラクタ
-	CEditDoc(CEditApp* pcApp);
+	explicit CEditDoc(CEditApp* pcApp);
 	~CEditDoc() override;
+
+	//! Resolve the current frame through the owning app. Headless documents have no frame.
+	[[nodiscard]] CEditWnd* FindEditorWindow() const noexcept;
+	[[nodiscard]] CEditWnd& RequireEditorWindow() const;
+	//! After a modal message loop, resolve only the original pane, never a newly active pane.
+	[[nodiscard]] CEditView* FindAttachedView(const CEditView* source) const noexcept;
+	[[nodiscard]] bool IsGrepMode() const noexcept;
+
+	//! Subscribe the owning application's progress display for this synchronous operation only.
+	void RunWithProgress(CProgressSubject& subject, const std::function<void()>& operation) const;
 
 	//初期化
 	BOOL Create( void );
@@ -82,8 +96,8 @@ public:
 	bool		GetDocumentBomExist() const;				//!< ドキュメントのBOM付加を取得
 	void		SetDocumentEncoding(ECodeType eCharCode, bool bBom);	//!< ドキュメントの文字コードを設定
 	bool IsModificationForbidden( EFunctionCode nCommand ) const;	//!< 指定コマンドによる書き換えが禁止されているかどうか	//Aug. 14, 2000 genta
-	bool IsEditable() const { return !CAppMode::getInstance()->IsViewMode() && !(!m_cDocLocker.IsDocWritable() && GetDllShareData().m_Common.m_sFile.m_bUneditableIfUnwritable); }	//!< 編集可能かどうか
-	void GetSaveInfo(SSaveInfo* pSaveInfo) const;			//!< セーブ情報を取得
+	bool IsEditable() const;	//!< 編集可能かどうか
+	[[nodiscard]] SSaveInfo SaveRequest(SSaveInfo::Target target) const;			//!< セーブ情報を取得
 
 	//状態
 	void GetEditInfo( EditInfo* ) const;	//!< 編集ファイル情報を取得 //2007.10.24 kobake 関数名変更: SetFileInfo→GetEditInfo
@@ -154,11 +168,12 @@ public:
 
 private:
 	friend class remote::RemoteEditor;
+	std::unique_ptr<CCodeChecker> m_codeChecker;
+	CEditApp* const m_editorApp; // The app owns the document and may replace or destroy its window.
 	std::wstring m_remoteResourceUri;
 	bool m_remoteWritePending = false;
 };
 
 CEditDoc* GetDocument() noexcept;
-CEditDoc& GetEditDoc();
 
 #endif /* SAKURA_CEDITDOC_D845B5F3_FD71_4722_B115_63145B804253_H_ */

@@ -47,6 +47,8 @@ struct LocalDebugService::Impl {
 		return active->Start();
 	}
 
+private:
+	friend class LocalDebugService;
 	AdapterFactory create;
 	DebugBreakpoints points;
 	std::vector<std::unique_ptr<LocalDebugSession>> sessions;
@@ -129,14 +131,13 @@ bool LocalDebugService::ToggleBreakpoint(std::wstring path, int line)
 bool LocalDebugService::SelectSession(std::uint64_t id)
 {
 	if (m_impl->closed) return false;
-	for (const auto& session : m_impl->sessions) {
-		if (session->Info().id != id) continue;
-		m_impl->active = session.get();
-		m_impl->message.clear();
-		m_impl->changed = true;
-		return true;
-	}
-	return false;
+	const auto& sessions = m_impl->sessions;
+	const auto selected = std::ranges::find(sessions, id, [](const auto& session) { return session->Info().id; });
+	if (selected == sessions.end()) return false;
+	m_impl->active = selected->get();
+	m_impl->message.clear();
+	m_impl->changed = true;
+	return true;
 }
 
 bool LocalDebugService::SelectFrame(std::int64_t id)

@@ -5,6 +5,7 @@
  */
 
 #include "pch.h"
+#include "platform/process/ChildProcessLaunch.h"
 
 #include <gtest/gtest.h>
 
@@ -52,8 +53,8 @@ using platform::uri::Uri;
 Uri WorkspaceUri(const wchar_t* text)
 {
 	auto parsed = Uri::Parse(text);
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 FileVersionToken Version(std::uint8_t value)
@@ -105,6 +106,16 @@ public:
 		return FileResult<std::unique_ptr<IFileWatch>>::Failure(EFileResultStatus::Unsupported);
 	}
 
+	StagedWorkspaceFileService(const Uri& source, const std::string& document)
+	{
+		reads.emplace(source.ToString(), Snapshot(document));
+	}
+
+	[[nodiscard]] std::string SourceText(const Uri& source) const { return Text(reads.at(source.ToString()).Value()->Bytes()); }
+	[[nodiscard]] bool WasStaged(const Uri& target) const { return writes.contains(target.ToString()); }
+	void Discard(const Uri& target) { writes.erase(target.ToString()); }
+
+private:
 	std::map<std::wstring, FileResult<FileContentSnapshot>, std::less<>> reads;
 	std::map<std::wstring, FileBytes, std::less<>> writes;
 };
@@ -133,6 +144,32 @@ public:
 		return cleanup;
 	}
 
+	[[nodiscard]] static TransitionHost RejectPrepare(EWorkspaceWindowTransitionOutcome reason)
+	{
+		TransitionHost host;
+		host.prepare = reason;
+		return host;
+	}
+
+	[[nodiscard]] static TransitionHost FailLaunch()
+	{
+		TransitionHost host;
+		host.launch = EWorkspaceWindowTransitionOutcome::Failed;
+		return host;
+	}
+
+	[[nodiscard]] static TransitionHost FailClose()
+	{
+		TransitionHost host;
+		host.close = EWorkspaceWindowTransitionOutcome::Failed;
+		return host;
+	}
+
+	void FailCleanup() { cleanup = EWorkspaceWindowTransitionOutcome::Failed; }
+	void OnCleanup(std::function<void()> action) { cleanupAction = std::move(action); }
+	[[nodiscard]] const std::vector<std::string>& Order() const { return order; }
+
+private:
 	EWorkspaceWindowTransitionOutcome prepare = EWorkspaceWindowTransitionOutcome::Succeeded;
 	EWorkspaceWindowTransitionOutcome launch = EWorkspaceWindowTransitionOutcome::Succeeded;
 	EWorkspaceWindowTransitionOutcome close = EWorkspaceWindowTransitionOutcome::Succeeded;
@@ -164,84 +201,83 @@ CFailedEditorProcessShutdown::Operations InjectedShutdownOperations()
 
 TEST(WorkspaceWindowTransitionService, ReplacementPreflightIsTerminalAndCleansManagedTargets)
 {
-	TransitionHost host;
-	host.prepare = EWorkspaceWindowTransitionOutcome::Cancelled;
+	auto host = TransitionHost::RejectPrepare(EWorkspaceWindowTransitionOutcome::Cancelled);
 	auto result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Cancelled, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "cleanup" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "cleanup" }), host.Order());
 
-	host = {};
-	host.prepare = EWorkspaceWindowTransitionOutcome::Failed;
+	host = TransitionHost::RejectPrepare(EWorkspaceWindowTransitionOutcome::Failed);
 	result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "cleanup" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "cleanup" }), host.Order());
 
-	host = {};
-	host.prepare = EWorkspaceWindowTransitionOutcome::Cancelled;
-	host.cleanup = EWorkspaceWindowTransitionOutcome::Failed;
+	host = TransitionHost::RejectPrepare(EWorkspaceWindowTransitionOutcome::Cancelled);
+	host.FailCleanup();
 	result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "cleanup" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "cleanup" }), host.Order());
+
+	// A cancelled preflight must preserve a user-selected recovery file.
+	host = TransitionHost::RejectPrepare(EWorkspaceWindowTransitionOutcome::Cancelled);
+	result = CWorkspaceWindowTransitionService::Execute(
+		CWorkspaceWindowTransitionPlanner::SaveAsReplacement(), host);
+	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Cancelled, result);
+	EXPECT_EQ((std::vector<std::string>{ "prepare" }), host.Order());
 }
 
 TEST(WorkspaceWindowTransitionService, ReplacementLaunchFailureNeverClosesOldWindowAndCleansManagedTarget)
 {
-	TransitionHost host;
-	host.launch = EWorkspaceWindowTransitionOutcome::Failed;
+	auto host = TransitionHost::FailLaunch();
 	auto result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "cleanup" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "cleanup" }), host.Order());
 
-	host = {};
-	host.launch = EWorkspaceWindowTransitionOutcome::Failed; // bounded ready timeout maps to Failed.
-	host.cleanup = EWorkspaceWindowTransitionOutcome::Failed;
+	host = TransitionHost::FailLaunch(); // bounded ready timeout maps to Failed.
+	host.FailCleanup();
 	result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "cleanup" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "cleanup" }), host.Order());
 
-	host = {};
-	host.launch = EWorkspaceWindowTransitionOutcome::Failed;
+	host = TransitionHost::FailLaunch();
 	result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = false }, host);
+		CWorkspaceWindowTransitionPlanner::SaveAsReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch" }), host.Order());
 }
 
 TEST(WorkspaceWindowTransitionService, ReplacementClosesExactlyOnceOnlyAfterReady)
 {
 	TransitionHost host;
 	auto result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Succeeded, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "close" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "close" }), host.Order());
 
-	host = {};
-	host.close = EWorkspaceWindowTransitionOutcome::Failed;
+	host = TransitionHost::FailClose();
 	result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = true, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "close" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "close" }), host.Order());
 }
 
 TEST(WorkspaceWindowTransitionService, DuplicateNeverPreflightsOrClosesTheCurrentWindow)
 {
 	TransitionHost host;
 	auto result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = false, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedDuplicate(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Succeeded, result);
-	EXPECT_EQ((std::vector<std::string>{ "launch" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "launch" }), host.Order());
 
-	host = {};
-	host.launch = EWorkspaceWindowTransitionOutcome::Failed;
+	host = TransitionHost::FailLaunch();
 	result = CWorkspaceWindowTransitionService::Execute(
-		{ .replaceCurrentWindow = false, .deleteStagedTargetOnFailure = true }, host);
+		CWorkspaceWindowTransitionPlanner::ManagedDuplicate(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, result);
-	EXPECT_EQ((std::vector<std::string>{ "launch", "cleanup" }), host.order);
+	EXPECT_EQ((std::vector<std::string>{ "launch", "cleanup" }), host.Order());
 }
 
 TEST(WorkspaceWindowTransitionService, PlannerCoversEmptyFolderAndWorkspaceFlows)
@@ -259,9 +295,8 @@ TEST(WorkspaceWindowTransitionService, PlannerCoversEmptyFolderAndWorkspaceFlows
 	ASSERT_EQ(1U, emptyAdd.folders.size());
 	EXPECT_EQ(added.ToString(), emptyAdd.folders.front().uri.ToString());
 
-	config::WorkspaceContextSnapshot folder;
-	folder.kind = config::EWorkspaceKind::Folder;
-	folder.folders.push_back({ root, L"Project" });
+	const config::WorkspaceContextSnapshot folder{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { root, L"Project" } }, {} };
 	const auto folderAdd = CWorkspaceWindowTransitionPlanner::BuildWorkspaceDocumentEdit(
 		folder, target, { { added, std::nullopt } });
 	EXPECT_EQ(target.ToString(), folderAdd.source.ToString());
@@ -269,10 +304,8 @@ TEST(WorkspaceWindowTransitionService, PlannerCoversEmptyFolderAndWorkspaceFlows
 	EXPECT_EQ(root.ToString(), folderAdd.folders[0].uri.ToString());
 	EXPECT_EQ(added.ToString(), folderAdd.folders[1].uri.ToString());
 
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Workspace;
-	workspace.workspaceConfigUri = configuration;
-	workspace.folders.push_back({ root, L"Project" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Workspace,
+		configuration, { { root, L"Project" } }, {} };
 	const auto workspaceCopy = CWorkspaceWindowTransitionPlanner::BuildWorkspaceDocumentEdit(workspace, target);
 	EXPECT_EQ(configuration.ToString(), workspaceCopy.source.ToString());
 	EXPECT_EQ(target.ToString(), workspaceCopy.target.ToString());
@@ -285,13 +318,17 @@ TEST(WorkspaceWindowTransitionService, PlannerCoversEmptyFolderAndWorkspaceFlows
 	EXPECT_EQ(configuration.ToString(), workspaceInPlace.target.ToString());
 	ASSERT_EQ(2U, workspaceInPlace.folders.size());
 
-	EXPECT_EQ((WorkspaceWindowTransitionRequest{ true, true }).replaceCurrentWindow,
-		CWorkspaceWindowTransitionPlanner::ManagedReplacement().replaceCurrentWindow);
-	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::ManagedReplacement().deleteStagedTargetOnFailure);
-	EXPECT_FALSE(CWorkspaceWindowTransitionPlanner::SaveAsReplacement().deleteStagedTargetOnFailure);
-	EXPECT_FALSE(CWorkspaceWindowTransitionPlanner::ManagedDuplicate().replaceCurrentWindow);
-	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::ManagedDuplicate().deleteStagedTargetOnFailure);
-	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::CloseToEmpty().replaceCurrentWindow);
+	constexpr WorkspaceWindowTransitionRequest open;
+	EXPECT_FALSE(open.ReplacesCurrentWindow());
+	EXPECT_FALSE(open.OwnsTargetUntilReady());
+	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::ManagedReplacement().ReplacesCurrentWindow());
+	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::ManagedReplacement().OwnsTargetUntilReady());
+	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::SaveAsReplacement().ReplacesCurrentWindow());
+	EXPECT_FALSE(CWorkspaceWindowTransitionPlanner::SaveAsReplacement().OwnsTargetUntilReady());
+	EXPECT_FALSE(CWorkspaceWindowTransitionPlanner::ManagedDuplicate().ReplacesCurrentWindow());
+	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::ManagedDuplicate().OwnsTargetUntilReady());
+	EXPECT_TRUE(CWorkspaceWindowTransitionPlanner::CloseToEmpty().ReplacesCurrentWindow());
+	EXPECT_FALSE(CWorkspaceWindowTransitionPlanner::CloseToEmpty().OwnsTargetUntilReady());
 }
 
 TEST(WorkspaceWindowTransitionService, FailedAddHandoffLeavesWorkspaceSourceBytesUntouchedAndCleansStagedTarget)
@@ -302,23 +339,21 @@ TEST(WorkspaceWindowTransitionService, FailedAddHandoffLeavesWorkspaceSourceByte
 	const auto added = WorkspaceUri(L"file:///C:/Added");
 	const std::string sourceDocument = "{\r\n  // retained source\r\n  \"folders\": [ { \"path\": \".\" } ],\r\n  \"settings\": { \"editor.tabSize\": 2 },\r\n}\r\n";
 
-	StagedWorkspaceFileService files;
-	files.reads.emplace(source.ToString(), Snapshot(sourceDocument));
+	StagedWorkspaceFileService files(source, sourceDocument);
 	CWorkspaceEditingService editor(files);
 	const auto edited = editor.ReplaceFolders({ source, target, { { root, L"Project" }, { added, L"Added" } } });
-	ASSERT_EQ(EWorkspaceEditingOutcome::Succeeded, edited.outcome);
-	ASSERT_EQ(1U, files.writes.count(target.ToString()));
-	EXPECT_EQ(sourceDocument, Text(files.reads.at(source.ToString()).value->bytes));
+	ASSERT_EQ(EWorkspaceEditingOutcome::Succeeded, edited.Outcome());
+	ASSERT_TRUE(files.WasStaged(target));
+	EXPECT_EQ(sourceDocument, files.SourceText(source));
 
-	TransitionHost host;
-	host.launch = EWorkspaceWindowTransitionOutcome::Failed; // launch/ready timeout has the same terminal ownership.
-	host.cleanupAction = [&files, &target]() { files.writes.erase(target.ToString()); };
+	auto host = TransitionHost::FailLaunch(); // launch/ready timeout has the same terminal ownership.
+	host.OnCleanup([&files, &target] { files.Discard(target); });
 	const auto transition = CWorkspaceWindowTransitionService::Execute(
 		CWorkspaceWindowTransitionPlanner::ManagedReplacement(), host);
 	EXPECT_EQ(EWorkspaceWindowTransitionOutcome::Failed, transition);
-	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "cleanup" }), host.order);
-	EXPECT_EQ(0U, files.writes.count(target.ToString()));
-	EXPECT_EQ(sourceDocument, Text(files.reads.at(source.ToString()).value->bytes));
+	EXPECT_EQ((std::vector<std::string>{ "prepare", "launch", "cleanup" }), host.Order());
+	EXPECT_FALSE(files.WasStaged(target));
+	EXPECT_EQ(sourceDocument, files.SourceText(source));
 }
 
 TEST(FailedEditorProcessShutdown, JoinsSuspendedSuccessorBeforeReturning)
@@ -330,17 +365,20 @@ TEST(FailedEditorProcessShutdown, JoinsSuspendedSuccessorBeforeReturning)
 	commandLine += L"\" --gtest_filter=FailedEditorProcessShutdown.NoSuchTest";
 	STARTUPINFOW startup{};
 	startup.cb = sizeof(startup);
-	PROCESS_INFORMATION process{};
-	ASSERT_NE(FALSE, ::CreateProcessW(executable, commandLine.data(), nullptr, nullptr, FALSE,
-		CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process));
-	::CloseHandle(process.hThread);
-
+	using Launch = platform::process::ChildProcessLaunch;
+	Launch::Handle process{ nullptr };
+	{
+		Launch child;
+		ASSERT_EQ(ERROR_SUCCESS, child.Start(executable, commandLine.data(), startup,
+			CREATE_SUSPENDED | CREATE_NO_WINDOW));
+		process.reset(child.ReleaseProcess());
+	}
+	// Only the transferred process handle survives the launcher.
 	ASSERT_EQ(EFailedEditorProcessShutdownResult::Stopped,
-		CFailedEditorProcessShutdown::TerminateAndWait(process.hProcess, ERROR_TIMEOUT));
+		CFailedEditorProcessShutdown::TerminateAndWait(process.get(), ERROR_TIMEOUT));
 	DWORD exitCode = 0;
-	ASSERT_NE(FALSE, ::GetExitCodeProcess(process.hProcess, &exitCode));
+	ASSERT_NE(FALSE, ::GetExitCodeProcess(process.get(), &exitCode));
 	EXPECT_EQ(static_cast<DWORD>(ERROR_TIMEOUT), exitCode);
-	::CloseHandle(process.hProcess);
 }
 
 TEST(FailedEditorProcessShutdown, ReportsUnresolvedWhenTerminationAndRecheckCannotProveExit)
@@ -348,7 +386,7 @@ TEST(FailedEditorProcessShutdown, ReportsUnresolvedWhenTerminationAndRecheckCann
 	g_shutdownWaitResults = { WAIT_FAILED, WAIT_TIMEOUT };
 	g_shutdownTerminateResult = FALSE;
 	EXPECT_EQ(EFailedEditorProcessShutdownResult::OwnershipUnresolved,
-		CFailedEditorProcessShutdown::TerminateAndWait(reinterpret_cast<HANDLE>(1), ERROR_TIMEOUT,
+		CFailedEditorProcessShutdown::TerminateAndWait(&g_shutdownWaitResults, ERROR_TIMEOUT,
 			InjectedShutdownOperations()));
 	EXPECT_TRUE(g_shutdownWaitResults.empty());
 }
@@ -358,7 +396,7 @@ TEST(FailedEditorProcessShutdown, ReportsUnresolvedWhenFinalJoinFails)
 	g_shutdownWaitResults = { WAIT_TIMEOUT, WAIT_FAILED };
 	g_shutdownTerminateResult = TRUE;
 	EXPECT_EQ(EFailedEditorProcessShutdownResult::OwnershipUnresolved,
-		CFailedEditorProcessShutdown::TerminateAndWait(reinterpret_cast<HANDLE>(1), ERROR_TIMEOUT,
+		CFailedEditorProcessShutdown::TerminateAndWait(&g_shutdownWaitResults, ERROR_TIMEOUT,
 			InjectedShutdownOperations()));
 	EXPECT_TRUE(g_shutdownWaitResults.empty());
 }
@@ -368,7 +406,7 @@ TEST(FailedEditorProcessShutdown, TerminateFailureStillSucceedsWhenRecheckProves
 	g_shutdownWaitResults = { WAIT_TIMEOUT, WAIT_OBJECT_0 };
 	g_shutdownTerminateResult = FALSE;
 	EXPECT_EQ(EFailedEditorProcessShutdownResult::Stopped,
-		CFailedEditorProcessShutdown::TerminateAndWait(reinterpret_cast<HANDLE>(1), ERROR_TIMEOUT,
+		CFailedEditorProcessShutdown::TerminateAndWait(&g_shutdownWaitResults, ERROR_TIMEOUT,
 			InjectedShutdownOperations()));
 	EXPECT_TRUE(g_shutdownWaitResults.empty());
 }

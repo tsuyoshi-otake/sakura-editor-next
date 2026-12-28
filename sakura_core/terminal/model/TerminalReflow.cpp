@@ -14,33 +14,12 @@ namespace {
 
 const TerminalAttributes g_reflowDefaultAttributes{};
 
-void RebuildReflowRuns( TerminalRow& row, std::size_t columns )
-{
-	row.attributeRuns.clear();
-	for( std::size_t column = 0; column < columns; ) {
-		const auto attributes = row.cellAttributes[column];
-		auto end = column + 1;
-		while( end < columns && row.cellAttributes[end] == attributes ) ++end;
-		row.attributeRuns.push_back({ column, end - column, attributes });
-		column = end;
-	}
-}
-
-TerminalRow MakeReflowRow( std::size_t columns, const TerminalAttributes& attributes )
-{
-	TerminalRow row;
-	row.cells.assign(columns, TerminalCell{});
-	row.cellAttributes.assign(columns, attributes);
-	row.attributeRuns.push_back({ 0, columns, attributes });
-	return row;
-}
-
 } // namespace
 
 std::size_t TerminalRowWrittenEnd( const TerminalRow& row ) noexcept
 {
-	for( std::size_t index = row.cells.size(); index > 0; --index ) {
-		const auto& cell = row.cells[index - 1];
+	for( std::size_t index = row.StoredCells().size(); index > 0; --index ) {
+		const auto& cell = row.StoredCells()[index - 1];
 		if( cell.length != 0 ) {
 			return index - 1 + std::max<std::size_t>(1, cell.width);
 		}
@@ -51,10 +30,10 @@ std::size_t TerminalRowWrittenEnd( const TerminalRow& row ) noexcept
 std::size_t TerminalRowContentEnd( const TerminalRow& row ) noexcept
 {
 	const auto written = TerminalRowWrittenEnd(row);
-	for( auto run = row.attributeRuns.rbegin(); run != row.attributeRuns.rend(); ++run ) {
-		const auto end = run->start + run->length;
+	for( auto run = row.AttributeRuns().rbegin(); run != row.AttributeRuns().rend(); ++run ) {
+		const auto end = run->End();
 		if( end <= written ) break;
-		if( !(run->attributes == g_reflowDefaultAttributes) ) return end;
+		if( !(run->Attributes() == g_reflowDefaultAttributes) ) return end;
 	}
 	return written;
 }
@@ -116,8 +95,8 @@ TerminalReflowRegionMap ReflowTerminalRows(
 			// Runs cover every logical column, including the implicit tail.
 			// Walk them once even on a line that changes color every cell.
 			for( const auto& run : source.attributeRuns ) {
-				if( run.start >= end ) break;
-				streamAttributes.insert(streamAttributes.end(), std::min(run.length, end - run.start), run.attributes);
+				if( run.Start() >= end ) break;
+				streamAttributes.insert(streamAttributes.end(), std::min(run.Length(), end - run.Start()), run.Attributes());
 			}
 			map.oldRowStreamLen[row] = streamCells.size() - map.oldRowStreamBegin[row];
 		}
@@ -127,13 +106,13 @@ TerminalReflowRegionMap ReflowTerminalRows(
 		line.firstNewRow = map.outputRowCount;
 
 		if( streamCells.empty() ) {
-			auto row = MakeReflowRow(newColumns, padAttributes);
+			auto row = TerminalRow(newColumns, padAttributes);
 			row.wrapped = boundary;
 			line.newRowStreamBegin.push_back(0);
 			line.newRowCount = 1;
 			emit(std::move(row));
 		} else {
-			auto out = MakeReflowRow(newColumns, padAttributes);
+			auto out = TerminalRow(newColumns, padAttributes);
 			line.newRowStreamBegin.push_back(0);
 			std::size_t cursor = 0;
 			std::size_t slot = 0;
@@ -152,9 +131,9 @@ TerminalReflowRegionMap ReflowTerminalRows(
 				const std::size_t groupWidth = std::min<std::size_t>(wide ? 2 : 1, newColumns);
 				if( cursor + groupWidth > newColumns ) {
 					out.wrapped = true;
-					RebuildReflowRuns(out, newColumns);
+					out.RebuildAttributeRuns();
 					emit(std::move(out));
-					out = MakeReflowRow(newColumns, padAttributes);
+					out = TerminalRow(newColumns, padAttributes);
 					line.newRowStreamBegin.push_back(slot);
 					cursor = 0;
 				}
@@ -172,7 +151,7 @@ TerminalReflowRegionMap ReflowTerminalRows(
 				slot += group;
 			}
 			out.wrapped = boundary;
-			RebuildReflowRuns(out, newColumns);
+			out.RebuildAttributeRuns();
 			emit(std::move(out));
 			line.newRowCount = map.outputRowCount - line.firstNewRow;
 		}

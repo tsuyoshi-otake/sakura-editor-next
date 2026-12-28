@@ -5,6 +5,7 @@
 #include "terminal/unicode/TerminalGraphemeWidth.h"
 
 #include <algorithm>
+#include <numeric>
 #include <utility>
 
 namespace terminal {
@@ -51,42 +52,36 @@ void AssignHistoryPrefix( std::vector<T>& slot, const std::vector<T>& source, st
 
 std::size_t TerminalScrollbackChange::Appended() const noexcept
 {
-	std::size_t total = 0;
-	for( const auto& step : m_steps ) total += step.appended;
-	return total;
+	return std::accumulate(m_steps.begin(), m_steps.end(), std::size_t{},
+		[](std::size_t total, const Step& step) { return total + step.appended; });
 }
 
 std::size_t TerminalScrollbackChange::Evicted() const noexcept
 {
-	std::size_t total = 0;
-	for( const auto& step : m_steps ) total += step.evicted;
-	return total;
+	return std::accumulate(m_steps.begin(), m_steps.end(), std::size_t{},
+		[](std::size_t total, const Step& step) { return total + step.evicted; });
 }
 
 bool TerminalScrollbackChange::Cleared() const noexcept
 {
-	for( const auto& step : m_steps ) {
-		if( step.cleared ) return true;
-	}
-	return false;
+	return std::ranges::any_of(m_steps, &Step::cleared);
 }
 
 std::shared_ptr<const TerminalReflowLayout> TerminalScrollbackChange::Reflow() const noexcept
 {
-	for( auto it = m_steps.rbegin(); it != m_steps.rend(); ++it ) {
-		if( it->reflow ) return it->reflow;
-	}
-	return {};
+	const auto latest = std::find_if(m_steps.rbegin(), m_steps.rend(),
+		[](const Step& step) { return step.reflow != nullptr; });
+	return latest != m_steps.rend() ? latest->reflow : nullptr;
 }
 
 const TerminalAttributes& TerminalRow::AttributesAt( std::size_t column ) const noexcept
 {
 	if( column < cellAttributes.size() ) return cellAttributes[column];
 	if( column >= Columns() || attributeRuns.empty() ) return g_defaultAttributes;
-	if( attributeRuns.size() == 1 ) return attributeRuns.front().attributes;
+	if( attributeRuns.size() == 1 ) return attributeRuns.front().Attributes();
 	const auto run = std::lower_bound(attributeRuns.begin(), attributeRuns.end(), column,
-		[]( const TerminalAttributeRun& item, std::size_t index ) { return item.start + item.length <= index; });
-	return run != attributeRuns.end() ? run->attributes : g_defaultAttributes;
+		[]( const TerminalAttributeRun& item, std::size_t index ) { return item.End() <= index; });
+	return run != attributeRuns.end() ? run->Attributes() : g_defaultAttributes;
 }
 
 void TerminalRow::AssignHistory( const TerminalRow& source )
@@ -110,18 +105,14 @@ TerminalModel::TerminalModel( std::size_t columns, std::size_t rows, std::size_t
 
 TerminalRow TerminalModel::MakeBlankRow( const TerminalAttributes& attributes ) const
 {
-	TerminalRow row;
-	row.cells.resize(m_columns);
-	row.cellAttributes.resize(m_columns, attributes);
-	row.attributeRuns.push_back({ 0, m_columns, attributes });
-	return row;
+	return { m_columns, attributes };
 }
 
 void TerminalModel::ResetRow( TerminalRow& row, const TerminalAttributes& attributes ) const
 {
 	// The mutable screen retains its column-sized buffers across scrolls.
-	if( row.cells.size() != m_columns ) row.cells.resize(m_columns);
-	if( row.cellAttributes.size() != m_columns ) row.cellAttributes.resize(m_columns);
+	if( row.StoredCells().size() != m_columns ) row.cells.resize(m_columns);
+	if( row.DenseAttributes().size() != m_columns ) row.cellAttributes.resize(m_columns);
 	std::fill(row.cells.begin(), row.cells.end(), TerminalCell{});
 	std::fill(row.cellAttributes.begin(), row.cellAttributes.end(), attributes);
 	row.attributeRuns.clear();
@@ -261,7 +252,7 @@ void TerminalModel::Resize( std::size_t columns, std::size_t rows )
 				row.cells.resize(columns);
 				row.cellAttributes.resize(columns);
 				RepairWideCells(row);
-				RebuildAttributeRuns(row);
+				row.RebuildAttributeRuns();
 			}
 		}
 	}
@@ -397,9 +388,9 @@ int TerminalModel::CodepointWidth( char32_t cp ) noexcept
 
 // An overwrite can displace the lead of a wide glyph at either the first
 // or the second written column. The cell beyond the write keeps its style.
-static void ClearDisplacedContinuation( TerminalRow& row, std::size_t end ) noexcept
+void TerminalRow::ClearDisplacedContinuation( std::size_t end ) noexcept
 {
-	if( end < row.cells.size() && row.cells[end].continuation ) row.cells[end] = {};
+	if( end < cells.size() && cells[end].continuation ) cells[end] = {};
 }
 
 void TerminalModel::Print( char32_t codepoint )
@@ -434,7 +425,7 @@ void TerminalModel::Print( char32_t codepoint )
 						continuation.width = 0;
 					}
 					m_cursorColumn += static_cast<std::size_t>(growth);
-					ClearDisplacedContinuation(row, m_cursorColumn);
+					row.ClearDisplacedContinuation(m_cursorColumn);
 				} else if( growth < 0 ) {
 					ClearCellRange(row, previous + static_cast<std::size_t>(newWidth),
 						previous + static_cast<std::size_t>(oldWidth));
@@ -475,7 +466,7 @@ void TerminalModel::Print( char32_t codepoint )
 			if( !lead.continuation && lead.width == 2 ) lead = {};
 		}
 	}
-	ClearDisplacedContinuation(row, m_cursorColumn + width);
+	row.ClearDisplacedContinuation(m_cursorColumn + width);
 	auto& cell = row.cells[m_cursorColumn];
 	cell = {};
 	cell.width = static_cast<std::uint8_t>(width);
@@ -648,7 +639,7 @@ void TerminalModel::InsertCharacters( std::size_t count )
 		row.cellAttributes[column] = m_attributes;
 	}
 	RepairWideCells(row);
-	RebuildAttributeRuns(row);
+	row.RebuildAttributeRuns();
 	MarkDirty(m_cursorRow);
 }
 
@@ -665,7 +656,7 @@ void TerminalModel::DeleteCharacters( std::size_t count )
 		row.cellAttributes[column] = m_attributes;
 	}
 	RepairWideCells(row);
-	RebuildAttributeRuns(row);
+	row.RebuildAttributeRuns();
 	MarkDirty(m_cursorRow);
 }
 
@@ -761,7 +752,7 @@ void TerminalModel::SetAlternateScreen( bool enabled )
 		m_savedMainSavedCursorRow = m_savedCursorRow;
 		m_savedMainScrollTop = m_scrollTop;
 		m_savedMainScrollBottom = m_scrollBottom;
-		m_savedMainAttributes = m_attributes;
+		m_savedMainAttributes = CurrentAttributes();
 		m_attributes = {};
 		m_rows.clear();
 		m_rowsHead = 0;
@@ -840,7 +831,7 @@ void TerminalModel::SetCellAttributes( TerminalRow& row, std::size_t column, std
 	auto mergeEnd = std::min(row.attributeRuns.size(), firstIndex + replacementCount + 1);
 	for( auto index = mergeBegin; index + 1 < mergeEnd; ) {
 		auto& current = row.attributeRuns[index];
-		auto& next = row.attributeRuns[index + 1];
+		const auto& next = row.attributeRuns[index + 1];
 		if( current.start + current.length == next.start && current.attributes == next.attributes ) {
 			current.length += next.length;
 			row.attributeRuns.erase(row.attributeRuns.begin() + static_cast<std::ptrdiff_t>(index + 1));
@@ -851,15 +842,17 @@ void TerminalModel::SetCellAttributes( TerminalRow& row, std::size_t column, std
 	}
 }
 
-void TerminalModel::RebuildAttributeRuns( TerminalRow& row )
+void TerminalRow::RebuildAttributeRuns()
 {
-	row.attributeRuns.clear();
-	if( row.cellAttributes.size() < m_columns ) row.cellAttributes.resize(m_columns);
-	for( std::size_t column = 0; column < m_columns; ) {
-		const auto attributes = row.cellAttributes[column];
+	// Both live-screen editing and column reflow publish the same maximal
+	// runs over the dense row, including the unwritten tail.
+	attributeRuns.clear();
+	if( cellAttributes.size() < cells.size() ) cellAttributes.resize(cells.size());
+	for( std::size_t column = 0; column < cells.size(); ) {
+		const auto attributes = cellAttributes[column];
 		auto end = column + 1;
-		while( end < m_columns && row.cellAttributes[end] == attributes ) ++end;
-		row.attributeRuns.push_back({ column, end - column, attributes });
+		while( end < cells.size() && cellAttributes[end] == attributes ) ++end;
+		attributeRuns.push_back({ column, end - column, attributes });
 		column = end;
 	}
 }

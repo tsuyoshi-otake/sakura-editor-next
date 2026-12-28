@@ -56,6 +56,7 @@ TEST(TexDocumentLive, BuildsAndNavigatesWithoutOverwritingAdjacentPdfOrReusingIt
 	EXPECT_NE(previous.bytes, built.bytes);
 	EXPECT_EQ(previous.bytes, tex::LoadLocal(path, false, nullptr).bytes);
 	const auto first = tex::RenderPage(built.bytes, 0, nullptr);
+#if defined(_MSC_VER) && __has_include(<winrt/Windows.Data.Pdf.h>)
 	ASSERT_EQ(tex::Status::Ready, first.status);
 	ASSERT_EQ(2u, first.count);
 	ASSERT_EQ(4ULL * first.width * first.height, first.bgra.size());
@@ -65,6 +66,13 @@ TEST(TexDocumentLive, BuildsAndNavigatesWithoutOverwritingAdjacentPdfOrReusingIt
 	EXPECT_EQ(1u, second.number);
 	EXPECT_NE(first.bgra, second.bgra);
 	EXPECT_EQ(tex::Status::PdfInvalid, tex::RenderPage(built.bytes, 2, nullptr).status);
+#else
+	// Compilation and preservation are also supported without the WinRT SDK.
+	// The native preview must report its unavailability without exposing pixels.
+	EXPECT_EQ(tex::Status::RendererUnavailable, first.status);
+	EXPECT_TRUE(first.bgra.empty());
+	EXPECT_EQ(tex::Status::RendererUnavailable, tex::RenderPage(built.bytes, 1, nullptr).status);
+#endif
 	const auto failure = tex::LoadLocal(invalid, true, nullptr);
 	EXPECT_EQ(tex::Status::BuildFailed, failure.status);
 	EXPECT_TRUE(failure.bytes.empty());

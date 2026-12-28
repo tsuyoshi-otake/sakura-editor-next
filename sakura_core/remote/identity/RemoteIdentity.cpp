@@ -120,7 +120,7 @@ std::optional<platform::uri::Uri> RemoteFileUri(
 		path += workspaceRelativePath;
 	}
 	return platform::uri::Uri::FromComponents(L"vscode-remote", std::move(authority),
-		std::move(path), std::nullopt, std::nullopt, true).value;
+		std::move(path), std::nullopt, std::nullopt, true).ToOptional();
 }
 
 std::optional<std::wstring> RemoteWorkspaceRelativePath(
@@ -136,8 +136,8 @@ std::optional<std::wstring> RemoteWorkspaceRelativePath(
 		|| resourceUri.size() - prefix.size() > 3 * kMaximumPathBytes) return std::nullopt;
 
 	const auto parsed = platform::uri::Uri::Parse(resourceUri);
-	if (!parsed || parsed.value->Query() || parsed.value->Fragment()) return std::nullopt;
-	const std::wstring_view path = parsed.value->Path();
+	if (!parsed || parsed.Value()->Query() || parsed.Value()->Fragment()) return std::nullopt;
+	const std::wstring_view path = parsed.Value()->Path();
 	const auto offset = options.workspace.size() + (options.workspace == L"/" ? 0 : 1);
 	if (path.size() <= offset) return std::nullopt;
 	const auto relative = path.substr(offset);
@@ -148,12 +148,12 @@ std::optional<std::wstring> RemoteWorkspaceRelativePath(
 	return std::wstring(relative);
 }
 
-bool RemoteProjectIdentity::operator==(const RemoteProjectIdentity& other) const noexcept
+bool operator==(const RemoteProjectIdentity& left, const RemoteProjectIdentity& right) noexcept
 {
-	return options.kind == other.options.kind && options.target == other.options.target
-		&& options.workspace == other.options.workspace && uri == other.uri
-		&& user == other.user && uid == other.uid && machineId == other.machineId
-		&& device == other.device && inode == other.inode;
+	return left.options.kind == right.options.kind && left.options.target == right.options.target
+		&& left.options.workspace == right.options.workspace && left.uri == right.uri
+		&& left.user == right.user && left.uid == right.uid && left.machineId == right.machineId
+		&& left.device == right.device && left.inode == right.inode;
 }
 
 bool IsValidRemoteProjectIdentity(const RemoteProjectIdentity& identity)

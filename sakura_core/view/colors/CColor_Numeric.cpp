@@ -20,7 +20,7 @@ static int IsNumber( const CStringRef& cStr, int offset );/* 数値ならその�
 
 bool CColor_Numeric::BeginColor(const CStringRef& cStr, int nPos)
 {
-	if(!cStr.IsValid())return false;
+	if (!cStr.IsValid() || nPos < 0 || nPos >= cStr.GetLength()) return false;
 
 	int	nnn;
 
@@ -82,10 +82,19 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 	p = cStr.GetPtr() + offset;
 	q = cStr.GetPtr() + cStr.GetLength();
 
+	// A suffix extends the token by one unit. Decimal points rule out L/l.
+	const auto lengthWithSuffix = [&](bool allowLong) {
+		if (p >= q) return i;
+		const bool floatSuffix = *p == L'F' || *p == L'f';
+		const bool longSuffix = allowLong && (*p == L'L' || *p == L'l');
+		return i + (floatSuffix || longSuffix ? 1 : 0);
+	};
+
 	if( *p == L'0' )  /* 10進数,Cの16進数 */
 	{
 		p++; i++;
-		if( ( p < q ) && ( *p == L'x' ) )  /* Cの16進数 */
+		if (p == q) return i;
+		if (*p == L'x')  /* Cの16進数 */
 		{
 			p++; i++;
 			while( p < q )
@@ -105,14 +114,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 			if( i == 2 ) return 1;
 			
 			/* 接尾語 */
-			if( p < q )
-			{
-				if( *p == L'L' || *p == L'l' || *p == L'F' || *p == L'f' )
-				{
-					p++; i++;
-				}
-			}
-			return i;
+			return lengthWithSuffix(true);
 		}
 		else if( *p >= L'0' && *p <= L'9' )
 		{
@@ -133,7 +135,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 					else if( *p == L'E' || *p == L'e' )
 					{
 						if( f == 1 ) break;  /* 指数部に入っている */
-						if( p + 2 < q )
+						if (q - p > 2)
 						{
 							if( ( *(p + 1) == L'+' || *(p + 1) == L'-' )
 							 && ( *(p + 2) >= L'0' && *(p + 2) <= L'9' ) )
@@ -178,15 +180,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 			}
 			if( *(p - 1)  == L'.' ) return i - 1;  /* 最後が "." なら含めない */
 			/* 接尾語 */
-			if( p < q )
-			{
-				if( (( d == 0 ) && ( *p == L'L' || *p == L'l' ))
-				 || *p == L'F' || *p == L'f' )
-				{
-					p++; i++;
-				}
-			}
-			return i;
+			return lengthWithSuffix(d == 0);
 		}
 		else if( *p == L'.' )
 		{
@@ -206,7 +200,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 					else if( *p == L'E' || *p == L'e' )
 					{
 						if( f == 1 ) break;  /* 指数部に入っている */
-						if( p + 2 < q )
+						if (q - p > 2)
 						{
 							if( ( *(p + 1) == L'+' || *(p + 1) == L'-' )
 							 && ( *(p + 2) >= L'0' && *(p + 2) <= L'9' ) )
@@ -251,14 +245,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 			}
 			if( *(p - 1)  == L'.' ) return i - 1;  /* 最後が "." なら含めない */
 			/* 接尾語 */
-			if( p < q )
-			{
-				if( *p == L'F' || *p == L'f' )
-				{
-					p++; i++;
-				}
-			}
-			return i;
+			return lengthWithSuffix(false);
 		}
 		else if( *p == L'E' || *p == L'e' )
 		{
@@ -292,29 +279,13 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 			}
 			if( i == 2 ) return 1;  /* "0E", 0e" なら "0" が数値 */
 			/* 接尾語 */
-			if( p < q )
-			{
-				if( (( d == 0 ) && ( *p == L'L' || *p == L'l' ))
-				 || *p == L'F' || *p == L'f' )
-				{
-					p++; i++;
-				}
-			}
-			return i;
+			return lengthWithSuffix(true);
 		}
 		else
 		{
 			/* "0" だけが数値 */
 			/*if( *p == L'.' ) return i - 1;*/  /* 最後が "." なら含めない */
-			if( p < q )
-			{
-				if( (( d == 0 ) && ( *p == L'L' || *p == L'l' ))
-				 || *p == L'F' || *p == L'f' )
-				{
-					p++; i++;
-				}
-			}
-			return i;
+			return lengthWithSuffix(true);
 		}
 	}
 
@@ -337,7 +308,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 				else if( *p == L'E' || *p == L'e' )
 				{
 					if( f == 1 ) break;  /* 指数部に入っている */
-					if( p + 2 < q )
+					if (q - p > 2)
 					{
 						if( ( *(p + 1) == L'+' || *(p + 1) == L'-' )
 						 && ( *(p + 2) >= L'0' && *(p + 2) <= L'9' ) )
@@ -382,15 +353,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 		}
 		if( *(p - 1) == L'.' ) return i - 1;  /* 最後が "." なら含めない */
 		/* 接尾語 */
-		if( p < q )
-		{
-			if( (( d == 0 ) && ( *p == L'L' || *p == L'l' ))
-			 || *p == L'F' || *p == L'f' )
-			{
-				p++; i++;
-			}
-		}
-		return i;
+		return lengthWithSuffix(d == 0);
 	}
 
 	else if( *p == L'-' )  /* マイナス */
@@ -412,7 +375,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 				else if( *p == L'E' || *p == L'e' )
 				{
 					if( f == 1 ) break;  /* 指数部に入っている */
-					if( p + 2 < q )
+					if (q - p > 2)
 					{
 						if( ( *(p + 1) == L'+' || *(p + 1) == L'-' )
 						 && ( *(p + 2) >= L'0' && *(p + 2) <= L'9' ) )
@@ -467,15 +430,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 			return i;
 		}  //@@@ 2001.11.09 end MIK
 		/* 接尾語 */
-		if( p < q )
-		{
-			if( (( d == 0 ) && ( *p == L'L' || *p == L'l' ))
-			 || *p == L'F' || *p == L'f' )
-			{
-				p++; i++;
-			}
-		}
-		return i;
+		return lengthWithSuffix(d == 0);
 	}
 
 	else if( *p == L'.' )  /* 小数点 */
@@ -498,7 +453,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 				else if( *p == L'E' || *p == L'e' )
 				{
 					if( f == 1 ) break;  /* 指数部に入っている */
-					if( p + 2 < q )
+					if (q - p > 2)
 					{
 						if( ( *(p + 1) == L'+' || *(p + 1) == L'-' )
 						 && ( *(p + 2) >= L'0' && *(p + 2) <= L'9' ) )
@@ -545,14 +500,7 @@ static int IsNumber(const CStringRef& cStr,/*const wchar_t *buf,*/ int offset/*,
 		if( i == 1 ) return 0;
 		if( *(p - 1)  == L'.' ) return i - 1;  /* 最後が "." なら含めない */
 		/* 接尾語 */
-		if( p < q )
-		{
-			if( *p == L'F' || *p == L'f' )
-			{
-				p++; i++;
-			}
-		}
-		return i;
+		return lengthWithSuffix(false);
 	}
 
 #if 0

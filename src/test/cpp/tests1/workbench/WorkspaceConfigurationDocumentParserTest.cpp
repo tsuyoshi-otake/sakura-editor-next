@@ -22,7 +22,7 @@ platform::uri::Uri ParseUri(const wchar_t* text)
 {
 	auto parsed = platform::uri::Uri::Parse(text);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 TEST(WorkspaceConfigurationDocumentParser, ResolvesRelativeFoldersAndRetainsTypedNonSettingsMembers)

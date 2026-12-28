@@ -10,7 +10,6 @@
 
 #include "CSelectLang.h"
 #include "workbench/IconMetrics.h"
-#include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/CodiconGlyphTable.h"
 
 #include <algorithm>
@@ -41,12 +40,10 @@ bool Contains(const RECT& rect, POINT point) noexcept
 
 int HitTestClientMenuItemBounds(std::span<const RECT> itemBounds, POINT clientPoint) noexcept
 {
-	for (std::size_t index = 0; index < itemBounds.size(); ++index) {
-		if (Contains(itemBounds[index], clientPoint)) {
-			return static_cast<int>(index);
-		}
-	}
-	return -1;
+	const auto hit = std::ranges::find_if(itemBounds, [clientPoint](const auto& bounds) {
+		return Contains(bounds, clientPoint);
+	});
+	return hit == itemBounds.end() ? -1 : static_cast<int>(hit - itemBounds.begin());
 }
 
 int NextClientMenuPopupItem(int activeItem, int hoveredItem) noexcept
@@ -65,45 +62,33 @@ ClientMenuOverflowPlan PlanClientMenuOverflow(
 	int overflowWidth
 ) noexcept
 {
-	ClientMenuOverflowPlan plan{};
 	const int count = static_cast<int>(itemWidths.size());
-	if (count == 0) {
-		return plan;
-	}
+	if (count == 0) return {};
 	const int available = std::max(0, availableWidth);
 	int currentSize = 0;
 	int shown = 0;
-	bool full = false;
 	for (const int width : itemWidths) {
-		if (!full) {
-			if (currentSize + std::max(0, width) > available) {
-				full = true;
-			} else {
-				currentSize += std::max(0, width);
-				++shown;
-			}
-		}
+		const int item = std::max(0, width);
+		if (item > available - currentSize) break;
+		currentSize += item;
+		++shown;
 	}
-	// Upstream collapses to the lone hamburger when
-	// `numMenusShown - 1 <= showableMenus.length / 4`; multiplying through keeps
-	// the boundary exact in integers, including the single-menu corner where a
-	// fitting menu still collapses.
-	if (4 * (shown - 1) <= count) {
+	bool full = shown < count;
+	// Upstream collapses when shown - 1 is at most a quarter of the item count.
+	// Integer division preserves the boundary without overflowing the product.
+	if (shown - 1 <= count / 4) {
 		shown = 0;
 		currentSize = 0;
 		full = true;
 	}
 	if (full) {
 		const int overflow = std::max(0, overflowWidth);
-		while (currentSize + overflow > available && shown > 0) {
+		while (overflow > available - currentSize && shown > 0) {
 			--shown;
 			currentSize -= std::max(0, itemWidths[shown]);
 		}
-		plan.overflowVisible = true;
 	}
-	plan.shownCount = shown;
-	plan.hamburgerOnly = plan.overflowVisible && shown == 0;
-	return plan;
+	return { shown, full, full && shown == 0 };
 }
 
 int ClientMenuBarOverflowWidth(UINT dpi) noexcept
@@ -111,86 +96,64 @@ int ClientMenuBarOverflowWidth(UINT dpi) noexcept
 	return ScaleDip(38, dpi);
 }
 
-struct CClientMenuBar::PopupTrackingState final {
-	CClientMenuBar* menuBar = nullptr;
-	HWND owner = nullptr;
-	int activeItem = -1;
-	int pendingItem = -1;
-	HHOOK hook = nullptr;
-	PopupTrackingState* previous = nullptr;
-};
-
-thread_local CClientMenuBar::PopupTrackingState* CClientMenuBar::s_popupTrackingState = nullptr;
-
+// Nested popup loops use one thread hook and restore the exact outer tracker.
+// Only the innermost loop may request a switch to a sibling menu.
 class CClientMenuBar::PopupTrackingScope final {
 public:
-	PopupTrackingScope(CClientMenuBar& menuBar, HWND owner, int activeItem) noexcept
+	PopupTrackingScope(CClientMenuBar& menuBar, cxx::WindowMessage::Handle owner, int activeItem) noexcept
+		: m_menuBar(menuBar), m_owner(owner), m_activeItem(activeItem), m_previous(s_active)
 	{
-		m_state.menuBar = &menuBar;
-		m_state.owner = owner;
-		m_state.activeItem = activeItem;
-		m_state.previous = s_popupTrackingState;
-		s_popupTrackingState = &m_state;
-		m_state.hook = ::SetWindowsHookExW(
-			WH_MSGFILTER,
-			&CClientMenuBar::PopupMenuMessageFilter,
-			nullptr,
-			::GetCurrentThreadId()
-		);
+		m_hook = m_previous ? m_previous->m_hook : nullptr;
+		if (!m_hook) {
+			m_hook = ::SetWindowsHookExW(WH_MSGFILTER, &Filter, nullptr, ::GetCurrentThreadId());
+			m_ownsHook = m_hook != nullptr;
+		}
+		s_active = this;
 	}
 
 	~PopupTrackingScope()
 	{
-		if (m_state.hook != nullptr) {
-			::UnhookWindowsHookEx(m_state.hook);
-		}
-		s_popupTrackingState = m_state.previous;
+		s_active = m_previous;
+		if (m_ownsHook) ::UnhookWindowsHookEx(m_hook);
 	}
 
-	[[nodiscard]] int PendingItem() const noexcept { return m_state.pendingItem; }
+	PopupTrackingScope(const PopupTrackingScope&) = delete;
+	PopupTrackingScope& operator=(const PopupTrackingScope&) = delete;
+	[[nodiscard]] int PendingItem() const noexcept { return m_pendingItem; }
 
 private:
-	PopupTrackingState m_state;
+	static LRESULT CALLBACK Filter(int code, cxx::WindowMessage::Word word, cxx::WindowMessage::Long param) noexcept
+	{
+		if (code >= 0 && s_active && param) {
+			const auto& message = *reinterpret_cast<const MSG*>(param);
+			if (IsClientMenuMouseMoveFilter(code, message.message) && s_active->TrySwitch()) return 1;
+		}
+		return ::CallNextHookEx(nullptr, code, word, param);
+	}
+
+	bool TrySwitch() noexcept
+	{
+		POINT point{};
+		if (m_pendingItem >= 0 || !::GetCursorPos(&point) || !::ScreenToClient(m_owner, &point)) return false;
+		const int next = NextClientMenuPopupItem(m_activeItem, m_menuBar.HitTestItem(point));
+		if (next < 0) return false;
+		m_pendingItem = next;
+		if (::EndMenu()) return true;
+		m_pendingItem = -1;
+		return false;
+	}
+
+	static thread_local PopupTrackingScope* s_active;
+	CClientMenuBar& m_menuBar;
+	const cxx::WindowMessage::Handle m_owner;
+	const int m_activeItem;
+	PopupTrackingScope* const m_previous;
+	HHOOK m_hook = nullptr;
+	bool m_ownsHook = false;
+	int m_pendingItem = -1;
 };
 
-CClientMenuBar::~CClientMenuBar() noexcept
-{
-	ReleaseCodiconFont();
-}
-
-HFONT CClientMenuBar::AcquireCodiconFont(int height) const noexcept
-{
-	if (height <= 0) return nullptr;
-	const auto faceName = workbench::icons::CCodiconFont::Instance().FaceName();
-	if (faceName.empty() || faceName.size() >= LF_FACESIZE) {
-		ReleaseCodiconFont();
-		return nullptr;
-	}
-	if (m_codiconFont != nullptr && m_codiconFontHeight == height) return m_codiconFont;
-
-	ReleaseCodiconFont();
-	LOGFONTW logFont{};
-	logFont.lfHeight = -height;
-	logFont.lfWeight = FW_NORMAL;
-	logFont.lfCharSet = DEFAULT_CHARSET;
-	logFont.lfOutPrecision = OUT_TT_PRECIS;
-	logFont.lfClipPrecision = CLIP_DEFAULT_PRECIS;
-	logFont.lfQuality = CLEARTYPE_QUALITY;
-	logFont.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
-	std::copy(faceName.begin(), faceName.end(), std::begin(logFont.lfFaceName));
-	logFont.lfFaceName[faceName.size()] = L'\0';
-
-	m_codiconFont = ::CreateFontIndirectW(&logFont);
-	if (m_codiconFont != nullptr) m_codiconFontHeight = height;
-	return m_codiconFont;
-}
-
-void CClientMenuBar::ReleaseCodiconFont() const noexcept
-{
-	if (m_codiconFont != nullptr) ::DeleteObject(m_codiconFont);
-	m_codiconFont = nullptr;
-	m_codiconFontHeight = 0;
-}
+thread_local CClientMenuBar::PopupTrackingScope* CClientMenuBar::PopupTrackingScope::s_active = nullptr;
 
 std::wstring FormatClientMenuDisplayText(std::wstring_view text)
 {
@@ -263,7 +226,7 @@ std::wstring CClientMenuBar::DisplayItemText(int index) const
 	return FormatClientMenuDisplayText(ItemText(index));
 }
 
-int CClientMenuBar::MeasurePreferredWidth(HWND owner, HFONT font, UINT dpi) const noexcept
+int CClientMenuBar::MeasurePreferredWidth(cxx::WindowMessage::Handle owner, HFONT font, UINT dpi) const noexcept
 {
 	if (m_menu == nullptr || owner == nullptr) {
 		return 0;
@@ -291,7 +254,7 @@ int CClientMenuBar::MeasurePreferredWidth(HWND owner, HFONT font, UINT dpi) cons
 	return width;
 }
 
-void CClientMenuBar::UpdateItemLayout(HWND owner, HFONT font, UINT dpi) noexcept
+void CClientMenuBar::UpdateItemLayout(cxx::WindowMessage::Handle owner, HFONT font, UINT dpi) noexcept
 {
 	m_itemBounds.clear();
 	m_numMenusShown = 0;
@@ -345,12 +308,12 @@ void CClientMenuBar::UpdateItemLayout(HWND owner, HFONT font, UINT dpi) noexcept
 }
 
 void CClientMenuBar::Paint(
-	[[maybe_unused]] HWND owner,
+	[[maybe_unused]] cxx::WindowMessage::Handle owner,
 	HDC dc,
 	HFONT font,
 	const theme::ThemePalette& palette,
 	bool active
-) const noexcept
+) noexcept
 {
 	if (m_menu == nullptr || dc == nullptr) {
 		return;
@@ -358,17 +321,17 @@ void CClientMenuBar::Paint(
 	const int overflowIndex = OverflowItemIndex();
 	const UINT dpi = ::GetDeviceCaps(dc, LOGPIXELSX);
 	const HFONT codiconFont = overflowIndex >= 0
-		? AcquireCodiconFont(ScaleDip(kOverflowIconDip, dpi)) : nullptr;
+		? m_codiconFont.Acquire(ScaleDip(kOverflowIconDip, dpi)) : nullptr;
 	const HGDIOBJ oldFont = font == nullptr ? nullptr : ::SelectObject(dc, font);
 	::SetBkMode(dc, TRANSPARENT);
-	::SetTextColor(dc, (active ? palette.primaryText : palette.secondaryText).ToColorRef());
+	::SetTextColor(dc, (active ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef());
 	for (std::size_t index = 0; index < m_itemBounds.size(); ++index) {
 		const int itemIndex = static_cast<int>(index);
 		const bool highlighted = itemIndex == m_hotItem
 			|| itemIndex == m_pressedItem
 			|| (m_keyboardMode && itemIndex == m_keyboardItem);
 		if (highlighted) {
-			const HBRUSH brush = ::CreateSolidBrush(palette.raised.ToColorRef());
+			const HBRUSH brush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Raised).ToColorRef());
 			::FillRect(dc, &m_itemBounds[index], brush);
 			::DeleteObject(brush);
 		}
@@ -385,15 +348,8 @@ void CClientMenuBar::Paint(
 			const auto iconBox = workbench::icons::CenteredIconBounds(
 				{ textRect.left, textRect.top, textRect.right, textRect.bottom },
 				kOverflowIconDip, dpi);
-			RECT glyphRect{ iconBox.left, iconBox.top, iconBox.right, iconBox.bottom };
-			bool painted = false;
-			if (codiconFont != nullptr && codePoint != L'\0') {
-				const wchar_t text[] = { codePoint, L'\0' };
-				::SelectObject(dc, codiconFont);
-				painted = ::DrawTextW(dc, text, 1, &glyphRect,
-					DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX) != 0;
-				::SelectObject(dc, font);
-			}
+			const bool painted = workbench::icons::PaintCodiconGlyph(
+				dc, iconBox, codiconFont, codePoint, ::GetTextColor(dc));
 			if (!painted) {
 				// Degraded fallback: still a visible affordance that opens the popup.
 				static const wchar_t kFallback[] = L"...";
@@ -407,7 +363,7 @@ void CClientMenuBar::Paint(
 			::DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textRect, format);
 		}
 		if (m_keyboardMode && itemIndex == m_keyboardItem) {
-			const HPEN pen = ::CreatePen(PS_SOLID, 1, palette.accent.ToColorRef());
+			const HPEN pen = ::CreatePen(PS_SOLID, 1, palette.Color(theme::ColorRole::Accent).ToColorRef());
 			const HGDIOBJ oldPen = ::SelectObject(dc, pen);
 			const HGDIOBJ oldBrush = ::SelectObject(dc, ::GetStockObject(NULL_BRUSH));
 			::Rectangle(dc, textRect.left, textRect.top, textRect.right, textRect.bottom);
@@ -462,12 +418,12 @@ bool CClientMenuBar::AccessibilityItemEnabled(int index) const noexcept
 	return state != static_cast<UINT>(-1) && (state & (MF_DISABLED | MF_GRAYED)) == 0;
 }
 
-bool CClientMenuBar::InvokeAccessibilityItem(HWND owner, int index) noexcept
+bool CClientMenuBar::InvokeAccessibilityItem(cxx::WindowMessage::Handle owner, int index) noexcept
 {
 	return AccessibilityItemEnabled(index) && OpenItem(owner, index, true);
 }
 
-void CClientMenuBar::SetAccessibilityFocusedItem(HWND owner, int index) noexcept
+void CClientMenuBar::SetAccessibilityFocusedItem(cxx::WindowMessage::Handle owner, int index) noexcept
 {
 	if (!AccessibilityItemEnabled(index)) return;
 	m_keyboardMode = true;
@@ -475,14 +431,14 @@ void CClientMenuBar::SetAccessibilityFocusedItem(HWND owner, int index) noexcept
 	Invalidate(owner);
 }
 
-void CClientMenuBar::Invalidate(HWND owner) const noexcept
+void CClientMenuBar::Invalidate(cxx::WindowMessage::Handle owner) const noexcept
 {
 	if (owner != nullptr && !::IsRectEmpty(&m_bounds)) {
 		::InvalidateRect(owner, &m_bounds, FALSE);
 	}
 }
 
-void CClientMenuBar::SetHotItem(HWND owner, int index) noexcept
+void CClientMenuBar::SetHotItem(cxx::WindowMessage::Handle owner, int index) noexcept
 {
 	if (m_hotItem != index) {
 		m_hotItem = index;
@@ -490,7 +446,16 @@ void CClientMenuBar::SetHotItem(HWND owner, int index) noexcept
 	}
 }
 
-bool CClientMenuBar::OpenItem(HWND owner, int index, bool fromKeyboard, int overflowTriggerIndex) noexcept
+bool CClientMenuBar::PrepareSubmenu(cxx::WindowMessage::Handle owner, int index, HMENU submenu) const noexcept
+{
+	const auto source = m_menu;
+	cxx::WindowMessage::Send<void>(owner, WM_INITMENUPOPUP, submenu, MAKELPARAM(index, FALSE));
+	// Initialization can rebuild the menu synchronously. Do not lend a removed
+	// submenu to the overflow popup or start a modal loop for a stale owner.
+	return ::IsWindow(owner) && source == m_menu && ::GetSubMenu(source, index) == submenu;
+}
+
+bool CClientMenuBar::OpenItem(cxx::WindowMessage::Handle owner, int index, bool fromKeyboard, int overflowTriggerIndex) noexcept
 {
 	if (owner == nullptr || m_menu == nullptr || index < 0
 		|| index >= static_cast<int>(m_itemBounds.size())) {
@@ -515,7 +480,7 @@ bool CClientMenuBar::OpenItem(HWND owner, int index, bool fromKeyboard, int over
 			if (submenu == nullptr) {
 				const UINT itemCommand = ::GetMenuItemID(m_menu, currentItem);
 				if (itemCommand != static_cast<UINT>(-1)) {
-					::SendMessageW(owner, WM_COMMAND, MAKEWPARAM(itemCommand, 0), 0);
+					cxx::WindowMessage::Send<void>(owner, WM_COMMAND, MAKEWPARAM(itemCommand, 0), 0);
 					return true;
 				}
 				return false;
@@ -531,7 +496,7 @@ bool CClientMenuBar::OpenItem(HWND owner, int index, bool fromKeyboard, int over
 			// submenu lazily from that position, so explicitly initialize it with its
 			// real root-menu index before entering the modal popup loop. Without this,
 			// only the first (File) menu receives contents and every later menu is empty.
-			::SendMessageW(owner, WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(submenu), MAKELPARAM(currentItem, FALSE));
+			if (!PrepareSubmenu(owner, currentItem, submenu)) break;
 			PopupTrackingScope tracking(*this, owner, currentItem);
 			command = ::TrackPopupMenuEx(
 				submenu,
@@ -550,7 +515,7 @@ bool CClientMenuBar::OpenItem(HWND owner, int index, bool fromKeyboard, int over
 	}
 	m_pressedItem = -1;
 	if (command != 0) {
-		::SendMessageW(owner, WM_COMMAND, MAKEWPARAM(command, 0), 0);
+		cxx::WindowMessage::Send<void>(owner, WM_COMMAND, MAKEWPARAM(command, 0), 0);
 	}
 	if (!fromKeyboard) {
 		m_keyboardMode = false;
@@ -560,7 +525,7 @@ bool CClientMenuBar::OpenItem(HWND owner, int index, bool fromKeyboard, int over
 	return true;
 }
 
-UINT CClientMenuBar::TrackOverflowPopup(HWND owner, const RECT& anchor, int triggerIndex) noexcept
+UINT CClientMenuBar::TrackOverflowPopup(cxx::WindowMessage::Handle owner, const RECT& anchor, int triggerIndex) noexcept
 {
 	const int count = ::GetMenuItemCount(m_menu);
 	if (m_numMenusShown >= count) {
@@ -583,7 +548,7 @@ UINT CClientMenuBar::TrackOverflowPopup(HWND owner, const RECT& anchor, int trig
 			// other dynamic contents exist. The modal loop's own INITMENUPOPUP
 			// later reports the popup-relative position and only refreshes
 			// enable/check states.
-			::SendMessageW(owner, WM_INITMENUPOPUP, reinterpret_cast<WPARAM>(submenu), MAKELPARAM(index, FALSE));
+			if (!PrepareSubmenu(owner, index, submenu)) continue;
 			if (::AppendMenuW(popup, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu), text.c_str()) == FALSE) {
 				continue;
 			}
@@ -630,7 +595,7 @@ UINT CClientMenuBar::TrackOverflowPopup(HWND owner, const RECT& anchor, int trig
 	return command;
 }
 
-void CClientMenuBar::ClearHiddenItemState(HWND owner) noexcept
+void CClientMenuBar::ClearHiddenItemState(cxx::WindowMessage::Handle owner) noexcept
 {
 	const int rendered = static_cast<int>(m_itemBounds.size());
 	bool invalidated = false;
@@ -652,41 +617,9 @@ void CClientMenuBar::ClearHiddenItemState(HWND owner) noexcept
 	}
 }
 
-LRESULT CALLBACK CClientMenuBar::PopupMenuMessageFilter(int code, WPARAM wParam, LPARAM lParam) noexcept
+bool CClientMenuBar::HandleMouseMessage(cxx::WindowMessage::Handle owner,
+	UINT message, POINT point, LRESULT& result) noexcept
 {
-	(void)wParam; // Reserved by WH_MSGFILTER; MSGF_MENU is delivered in nCode.
-	PopupTrackingState* const state = s_popupTrackingState;
-	if (code >= 0 && state != nullptr && lParam != 0) {
-		const MSG* const message = reinterpret_cast<const MSG*>(lParam);
-		if (IsClientMenuMouseMoveFilter(code, message->message) && state->pendingItem < 0) {
-			POINT point{};
-			if (::GetCursorPos(&point) != FALSE) {
-				::ScreenToClient(state->owner, &point);
-				const int hoveredItem = state->menuBar->HitTestItem(point);
-				const int nextItem = NextClientMenuPopupItem(state->activeItem, hoveredItem);
-				if (nextItem >= 0) {
-					state->pendingItem = nextItem;
-					::EndMenu();
-					return 1;
-				}
-			}
-		}
-	}
-	// The hook handle is intentionally null: the system does not require it for
-	// a thread hook, and a nested menu loop can temporarily replace the active
-	// thread-local state while an earlier hook is still unwinding.
-	return ::CallNextHookEx(nullptr, code, wParam, lParam);
-}
-
-bool CClientMenuBar::HandleMouseMessage(
-	HWND owner,
-	UINT message,
-	[[maybe_unused]] WPARAM wParam,
-	LPARAM lParam,
-	LRESULT& result
-) noexcept
-{
-	POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 	switch (message) {
 	case WM_MOUSEMOVE: {
 		if (!ContainsPoint(point)) {
@@ -761,7 +694,7 @@ int CClientMenuBar::FindMnemonic(wchar_t character) const noexcept
 	return -1;
 }
 
-void CClientMenuBar::CancelKeyboardMode(HWND owner) noexcept
+void CClientMenuBar::CancelKeyboardMode(cxx::WindowMessage::Handle owner) noexcept
 {
 	m_keyboardMode = false;
 	m_keyboardItem = -1;
@@ -770,7 +703,7 @@ void CClientMenuBar::CancelKeyboardMode(HWND owner) noexcept
 	Invalidate(owner);
 }
 
-bool CClientMenuBar::PreTranslateMessage(HWND owner, MSG& message) noexcept
+bool CClientMenuBar::PreTranslateMessage(cxx::WindowMessage::Handle owner, const MSG& message) noexcept
 {
 	if (m_menu == nullptr) {
 		return false;

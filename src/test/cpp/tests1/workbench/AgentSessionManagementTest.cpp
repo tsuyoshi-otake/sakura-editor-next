@@ -8,6 +8,8 @@
 #include "workbench/projects/AgentSessionManagement.h"
 #include "workbench/projects/AgentSessionViewStateService.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <deque>
@@ -29,7 +31,8 @@ using Command = EAgentSessionCommand;
 std::vector<Command> Commands(const std::vector<AgentSessionMenuItem>& menu)
 {
 	std::vector<Command> commands;
-	for (const auto& item : menu) commands.push_back(item.command);
+	std::ranges::transform(menu, std::back_inserter(commands),
+		[](const auto& item) { return item.command; });
 	return commands;
 }
 
@@ -44,10 +47,10 @@ std::vector<Command> SeparatedCommands(const std::vector<AgentSessionMenuItem>& 
 
 //! Shared with the test so results can be scripted after the service owns the store.
 struct StoreScript final {
-	std::deque<ProjectCatalogStoreLoadResult> loads;
-	std::deque<EProjectCatalogStoreSaveStatus> saves;
-	std::vector<std::string> saved;
-	int loadCalls = 0;
+	std::deque<ProjectCatalogStoreLoadResult> loads{};
+	std::deque<EProjectCatalogStoreSaveStatus> saves{};
+	std::vector<std::string> saved{};
+	int loadCalls{};
 };
 
 class ScriptedStore final : public IProjectCatalogStore {

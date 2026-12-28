@@ -689,7 +689,10 @@ constexpr int ucdToCharacterWidth(const int val) noexcept
 
 // Decodes the next codepoint from the given UTF-16 string.
 // Returns the start of the next codepoint. Assumes `it < end`.
-[[msvc::forceinline]] constexpr const wchar_t* utf16NextOrFFFD(const wchar_t* it, const wchar_t* end, char32_t& out)
+#if defined(_MSC_VER)
+[[msvc::forceinline]]
+#endif
+constexpr const wchar_t* utf16NextOrFFFD(const wchar_t* it, const wchar_t* end, char32_t& out)
 {
     __assume(it != nullptr);
     __assume(end != nullptr);
@@ -711,38 +714,6 @@ constexpr int ucdToCharacterWidth(const int val) noexcept
             {
                 c = (c1 << 10) - 0x35FDC00 + c2;
                 ++it;
-            }
-        }
-    }
-
-    out = c;
-    return it;
-}
-
-// Decodes the preceding codepoint from the given UTF-16 string.
-// Returns the start of the preceding codepoint. Assumes `it > beg`.
-[[msvc::forceinline]] constexpr const wchar_t* utf16PrevOrFFFD(const wchar_t* it, const wchar_t* beg, char32_t& out)
-{
-    __assume(it != nullptr);
-    __assume(beg != nullptr);
-
-    char32_t c = *--it;
-
-    // Is any surrogate?
-    if ((c & 0xF800) == 0xD800)
-    {
-        const char32_t c2 = c;
-        c = 0xfffd;
-
-        // Is trailing surrogate and not at begin?
-        if ((c2 & 0x400) != 0 && it != beg)
-        {
-            const char32_t c1 = it[-1];
-            // Is also leading surrogate!
-            if ((c1 & 0xFC00) == 0xD800)
-            {
-                c = (c1 << 10) - 0x35FDC00 + c2;
-                --it;
             }
         }
     }
@@ -774,7 +745,7 @@ CodepointWidthDetector& CodepointWidthDetector::Singleton() noexcept
     return s_codepointWidthDetector;
 }
 
-bool CodepointWidthDetector::GraphemeNext(GraphemeState& s, const std::wstring_view& str) noexcept
+bool CodepointWidthDetector::GraphemeNext(GraphemeState& s, const std::wstring_view& str) const noexcept
 {
     if (_mode == TextMeasurementMode::Graphemes)
     {
@@ -787,22 +758,9 @@ bool CodepointWidthDetector::GraphemeNext(GraphemeState& s, const std::wstring_v
     return _graphemeNextConsole(s, str);
 }
 
-bool CodepointWidthDetector::GraphemePrev(GraphemeState& s, const std::wstring_view& str) noexcept
-{
-    if (_mode == TextMeasurementMode::Graphemes)
-    {
-        return _graphemePrev(s, str);
-    }
-    if (_mode == TextMeasurementMode::Wcswidth)
-    {
-        return _graphemePrevWcswidth(s, str);
-    }
-    return _graphemePrevConsole(s, str);
-}
-
 // Parses the next grapheme cluster from the given string. The algorithm largely follows "UAX #29: Unicode Text Segmentation",
 // but takes some mild liberties. Returns false if the end of the string was reached. Updates `s` with the cluster.
-bool CodepointWidthDetector::_graphemeNext(GraphemeState& s, const std::wstring_view& str) const noexcept
+bool CodepointWidthDetector::_graphemeNext(GraphemeState& s, const std::wstring_view& str) noexcept
 {
     const auto beg = str.data();
     const auto end = beg + str.size();
@@ -896,108 +854,11 @@ bool CodepointWidthDetector::_graphemeNext(GraphemeState& s, const std::wstring_
     return clusterEnd < end;
 }
 
-// Parses the preceding grapheme cluster from the given string. The algorithm largely follows "UAX #29: Unicode Text Segmentation",
-// but takes some mild liberties. Returns false if the end of the string was reached. Updates `s` with the cluster.
-// This code is identical to _graphemeNext() but with the order of operations reversed since we're iterating backwards.
-bool CodepointWidthDetector::_graphemePrev(GraphemeState& s, const std::wstring_view& str) const noexcept
-{
-    const auto beg = str.data();
-    const auto end = beg + str.size();
-    auto clusterEnd = s.beg;
-    auto width = s.width;
-    auto state = s._state;
-    auto trail = s._last;
-
-    // If it's a new string argument, we'll restart at the new string's beginning.
-    clusterEnd = resetIfOutOfRange(beg, end, end, clusterEnd);
-
-    auto clusterBeg = clusterEnd;
-
-    // Skip if we're already at the end.
-    if (clusterEnd > beg)
-    {
-        char32_t cp;
-
-        // If a previous parsing of a grapheme cluster got interrupted because we reached the end of the string,
-        // we'll have stored the parser state in `s._state` so that we can continue parsing within the new string.
-        // The problem is that a `state` of zero is also a valid state parameter for `ucdGraphemeJoins`.
-        // Thus, we're storing `s._state` bit-flipped so that we can differentiate between it being unset (0) and
-        // storing a previous state of 0 (0xffff...).
-        const auto gotState = state != 0;
-        state = ~state;
-        if (gotState)
-        {
-            goto fetchNext;
-        }
-
-        clusterBeg = utf16PrevOrFFFD(clusterBeg, beg, cp);
-        trail = ucdLookup(cp);
-        width = 0;
-        state = 0;
-
-        for (;;)
-        {
-            {
-                auto w = ucdToCharacterWidth(trail);
-                if (w == 3)
-                {
-                    w = _ambiguousWidth;
-                }
-
-                // U+FE0F Variation Selector-16 is used to turn unqualified Emojis into qualified ones.
-                // By convention, this turns them from being ambiguous width (= narrow) into wide ones.
-                // We achieve this here by explicitly giving this codepoint a wide width.
-                // Later down below we'll clamp width back to <= 2.
-                if (cp == 0xFE0F)
-                {
-                    w = 2;
-                }
-
-                width += w;
-            }
-
-            // If we're at the end of the string, we'll break out of the loop, but leave
-            // `state` and `lead` as-is, so that we can continue parsing in the next string.
-            if (clusterBeg <= beg)
-            {
-                break;
-            }
-
-        fetchNext:
-            const auto clusterBegNext = utf16PrevOrFFFD(clusterBeg, beg, cp);
-            const auto lead = ucdLookup(cp);
-
-            state = ucdGraphemeJoins(state, lead, trail);
-            if (ucdGraphemeDone(state))
-            {
-                // We'll later do `state = ~state` which will result in `state == 0`.
-                state = ~0;
-                trail = 0;
-                break;
-            }
-
-            clusterBeg = clusterBegNext;
-            trail = lead;
-        }
-
-        state = ~state;
-        width = width > 2 ? 2 : width;
-
-        s.beg = clusterBeg;
-        s.len = static_cast<int>(clusterEnd - clusterBeg);
-        s.width = width;
-        s._state = state;
-        s._last = trail;
-    }
-
-    return clusterBeg > beg;
-}
-
 // Implements a clustering algorithm that behaves similar to terminals and applications based on `wcswidth`.
 // Such terminals have no actual notion of graphemes or joining characters, but do know zero-width characters.
 // During cursor navigation they'll skip over such zero-width characters to reach the target column.
 // In effect this means, that a non-zero-width character gets clustered with any number of following zero-width characters.
-bool CodepointWidthDetector::_graphemeNextWcswidth(GraphemeState& s, const std::wstring_view& str) const noexcept
+bool CodepointWidthDetector::_graphemeNextWcswidth(GraphemeState& s, const std::wstring_view& str) noexcept
 {
     const auto beg = str.data();
     const auto end = beg + str.size();
@@ -1059,70 +920,8 @@ bool CodepointWidthDetector::_graphemeNextWcswidth(GraphemeState& s, const std::
     return clusterEnd < end;
 }
 
-// Implements a clustering algorithm that behaves similar to terminals and applications based on `wcswidth`.
-// Such terminals have no actual notion of graphemes or joining characters, but do know zero-width characters.
-// During cursor navigation they'll skip over such zero-width characters to reach the target column.
-// In effect this means, that a non-zero-width character gets clustered with any number of following zero-width characters.
-bool CodepointWidthDetector::_graphemePrevWcswidth(GraphemeState& s, const std::wstring_view& str) const noexcept
-{
-    const auto beg = str.data();
-    const auto end = beg + str.size();
-    auto clusterEnd = s.beg;
-
-    // If it's a new string argument, we'll restart at the new string's beginning.
-    clusterEnd = resetIfOutOfRange(beg, end, end, clusterEnd);
-
-    if (clusterEnd <= beg)
-    {
-        return false;
-    }
-
-    auto clusterBeg = clusterEnd;
-    auto width = s.width;
-    int delayedCompletion = 0;
-
-    // In order to conform to the behavior of _graphemePrev(), we need to pretend as if we don't know
-    // whether the cluster is complete yet (with graphemes there may be prepended concatenation marks).
-    // As such, we flag `delayedCompletion` to true which gets stored as `s._state = 1` and return false.
-    // Then, when we get called again with the next input string, we'll finally return false with a `s.len` of 0.
-    if (s._state == 0)
-    {
-        width = 0;
-
-        for (;;)
-        {
-            char32_t cp;
-            clusterBeg = utf16PrevOrFFFD(clusterBeg, beg, cp);
-            const auto val = ucdLookup(cp);
-
-            auto w = ucdToCharacterWidth(val);
-            if (w == 3)
-            {
-                w = _ambiguousWidth;
-            }
-
-            width += w;
-
-            const auto hasWidth = width != 0;
-            const auto atEnd = clusterBeg <= beg;
-
-            if (hasWidth || atEnd)
-            {
-                delayedCompletion = hasWidth && atEnd;
-                break;
-            }
-        }
-    }
-
-    s.beg = clusterBeg;
-    s.len = static_cast<int>(clusterEnd - clusterBeg);
-    s.width = width;
-    s._state = delayedCompletion;
-    return clusterBeg > beg;
-}
-
 // Implements a clustering algorithm that behaves similar to the old conhost.
-// It even asks the text renderer how wide ambiguous width characters are instead of defaulting to 1 (or 2).
+// Without a renderer callback, ambiguous characters use the default narrow width.
 bool CodepointWidthDetector::_graphemeNextConsole(GraphemeState& s, const std::wstring_view& str) noexcept
 {
     const auto beg = str.data();
@@ -1154,7 +953,7 @@ bool CodepointWidthDetector::_graphemeNextConsole(GraphemeState& s, const std::w
         width = ucdToCharacterWidth(val);
         if (width == 3)
         {
-            width = _checkFallbackViaCache(cp);
+            width = _ambiguousWidth;
         }
 
         delayedCompletion = clusterEnd >= end;
@@ -1167,124 +966,7 @@ bool CodepointWidthDetector::_graphemeNextConsole(GraphemeState& s, const std::w
     return delayedCompletion == 0;
 }
 
-// Implements a clustering algorithm that behaves similar to the old conhost.
-// It even asks the text renderer how wide ambiguous width characters are instead of defaulting to 1 (or 2).
-bool CodepointWidthDetector::_graphemePrevConsole(GraphemeState& s, const std::wstring_view& str) noexcept
-{
-    const auto beg = str.data();
-    const auto end = beg + str.size();
-    auto clusterEnd = s.beg;
-
-    // If it's a new string argument, we'll restart at the new string's beginning.
-    clusterEnd = resetIfOutOfRange(beg, end, end, clusterEnd);
-
-    if (clusterEnd <= beg)
-    {
-        return false;
-    }
-
-    auto clusterBeg = clusterEnd;
-    auto width = s.width;
-    int delayedCompletion = 0;
-
-    // In order to conform to the behavior of _graphemePrev(), we need to pretend as if we don't know
-    // whether the cluster is complete yet (with graphemes there may be prepended concatenation marks).
-    // As such, we flag `delayedCompletion` to true which gets stored as `s._state = 1` and return false.
-    // Then, when we get called again with the next input string, we'll finally return false with a `s.len` of 0.
-    if (s._state == 0)
-    {
-        char32_t cp;
-        clusterBeg = utf16PrevOrFFFD(clusterEnd, beg, cp);
-
-        const auto val = ucdLookup(cp);
-        width = ucdToCharacterWidth(val);
-        if (width == 3)
-        {
-            width = _checkFallbackViaCache(cp);
-        }
-
-        delayedCompletion = clusterBeg <= beg;
-    }
-
-    s.beg = clusterBeg;
-    s.len = static_cast<int>(clusterEnd - clusterBeg);
-    s.width = width;
-    s._state = delayedCompletion;
-    return delayedCompletion == 0;
-}
-
-// Call the function specified via SetFallbackMethod() to turn ambiguous (width = 3) into narrow/wide.
-// Caches the results in _fallbackCache.
-int CodepointWidthDetector::_checkFallbackViaCache(const char32_t codepoint) noexcept
-try
-{
-    // Ambiguous glyphs are considered narrow by default. See microsoft/terminal#2066 for more info.
-    if (!_pfnFallbackMethod)
-    {
-        return 1;
-    }
-
-    if (const auto it = _fallbackCache.find(codepoint); it != _fallbackCache.end())
-    {
-        return it->second;
-    }
-
-    wchar_t buf[2];
-    size_t len;
-    if (codepoint <= 0xffff)
-    {
-        buf[0] = static_cast<wchar_t>(codepoint);
-        len = 1;
-    }
-    else
-    {
-        buf[0] = static_cast<wchar_t>((codepoint >> 10) + 0xD7C0);
-        buf[1] = static_cast<wchar_t>((codepoint & 0x3ff) | 0xDC00);
-        len = 2;
-    }
-
-    const int width = _pfnFallbackMethod({ &buf[0], len }) ? 2 : 1;
-    _fallbackCache.insert_or_assign(codepoint, width);
-    return width;
-}
-catch (...)
-{
-    LOG_CAUGHT_EXCEPTION();
-    return 1;
-}
-
-TextMeasurementMode CodepointWidthDetector::GetMode() const noexcept
-{
-    return _mode;
-}
-
-int CodepointWidthDetector::GetAmbiguousWidth() const noexcept
-{
-    return _ambiguousWidth;
-}
-
-void CodepointWidthDetector::SetAmbiguousWidth(const int width) noexcept
-{
-    _ambiguousWidth = width;
-}
-
-// Method Description:
-// - Sets a function that should be used as the fallback mechanism for
-//      determining a particular glyph's width, should the glyph be an ambiguous
-//      width.
-//   A Terminal could hook in a Renderer's IsGlyphWideByFont method as the
-//      fallback to ask the renderer for the glyph's width (for example).
-// Arguments:
-// - pfnFallback - the function to use as the fallback method.
-// Return Value:
-// - <none>
-void CodepointWidthDetector::SetFallbackMethod(std::function<bool(const std::wstring_view&)> pfnFallback) noexcept
-{
-    _pfnFallbackMethod = std::move(pfnFallback);
-}
-
 void CodepointWidthDetector::Reset(const TextMeasurementMode mode) noexcept
 {
     _mode = mode;
-    _fallbackCache.clear();
 }

@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
+#include <list>
+#include <optional>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -22,11 +24,9 @@ namespace {
 [[nodiscard]] bool IsSafeChannel(std::string_view channel, const TmuxWaitChannelLimits& limits) noexcept
 {
 	if (channel.empty() || channel.size() > limits.maximumNameBytes) return false;
-	for (const auto ch : channel) {
-		const auto byte = static_cast<unsigned char>(ch);
-		if (byte == 0 || byte < 0x20 || byte == 0x7f) return false;
-	}
-	return true;
+	return std::ranges::all_of(channel, [](unsigned char byte) {
+		return byte >= 0x20 && byte != 0x7f;
+	});
 }
 
 [[nodiscard]] TmuxWaitResult Result(const TmuxWaitCode code) noexcept
@@ -37,14 +37,57 @@ namespace {
 } // namespace
 
 struct TmuxWaitChannelService::State final {
-	struct Channel final {
+	// Lookups during wake, shutdown and final waiter cleanup must not allocate
+	// a temporary owning string while the channel mutex is held.
+	struct ChannelHash final {
+		using is_transparent = void;
+		std::size_t operator()(std::string_view name) const noexcept
+		{
+			return std::hash<std::string_view>{}(name);
+		}
+	};
+
+	class Channel final {
+	public:
+		// A queued locker owns one stable node throughout the wait. Granting
+		// a lock transfers that node without allocating or scanning tickets.
+		using Ticket = std::list<bool>::iterator;
+		[[nodiscard]] bool CanEnqueueLocked() const noexcept { return m_remainingTickets != 0; }
+		[[nodiscard]] Ticket EnqueueLocked()
+		{
+			const auto ticket = m_queued.emplace(m_queued.end(), false);
+			--m_remainingTickets;
+			return ticket;
+		}
+		void FinishLocked(Ticket ticket) noexcept
+		{
+			if (*ticket) m_granted.erase(ticket);
+			else m_queued.erase(ticket);
+		}
+		void UnlockLocked() noexcept
+		{
+			if (m_queued.empty()) {
+				locked = false;
+				return;
+			}
+			m_queued.front() = true;
+			m_granted.splice(m_granted.end(), m_queued, m_queued.begin());
+		}
+		[[nodiscard]] std::size_t PendingLocked() const noexcept { return m_queued.size(); }
+		[[nodiscard]] bool IsIdleLocked() const noexcept
+		{
+			return !locked && !woken && waiters == 0 && m_queued.empty() && m_granted.empty();
+		}
+
 		bool locked{};
 		bool woken{};
 		std::uint64_t signalGeneration{};
-		std::uint64_t nextLockerTicket{ 1 };
-		std::deque<std::uint64_t> grantedLockerTickets;
-		std::deque<std::uint64_t> lockers;
 		std::size_t waiters{};
+
+	private:
+		std::uint64_t m_remainingTickets{ UINT64_MAX };
+		std::list<bool> m_queued;
+		std::list<bool> m_granted;
 	};
 
 	explicit State(TmuxWaitChannelLimits limitsValue)
@@ -56,16 +99,18 @@ struct TmuxWaitChannelService::State final {
 		if (limits.maximumWait <= std::chrono::seconds::zero()) limits.maximumWait = std::chrono::seconds{ 1 };
 	}
 
+private:
+	friend class TmuxWaitChannelService;
 	TmuxWaitChannelLimits limits;
-	mutable std::mutex mutex;
+	std::mutex mutex;
 	std::condition_variable condition;
-	std::unordered_map<std::string, std::shared_ptr<Channel>> channels;
+	std::unordered_map<std::string, std::shared_ptr<Channel>, ChannelHash, std::equal_to<>> channels;
 	std::size_t waiterCount{};
 	bool stopping{};
 
 	[[nodiscard]] std::shared_ptr<Channel> FindOrCreateLocked(std::string_view name)
 	{
-		const auto found = channels.find(std::string(name));
+		const auto found = channels.find(name);
 		if (found != channels.end()) return found->second;
 		if (channels.size() >= limits.maximumChannels) return nullptr;
 		const auto channel = std::make_shared<Channel>();
@@ -73,13 +118,54 @@ struct TmuxWaitChannelService::State final {
 		return channel;
 	}
 
-	void CleanupLocked(std::string_view name, const std::shared_ptr<Channel>& channel)
+	void CleanupLocked(std::string_view name, const std::shared_ptr<Channel>& channel) noexcept
 	{
-		if (channel->locked || channel->woken || channel->waiters != 0
-			|| !channel->lockers.empty() || !channel->grantedLockerTickets.empty()) return;
-		const auto found = channels.find(std::string(name));
+		if (!channel->IsIdleLocked()) return;
+		const auto found = channels.find(name);
 		if (found != channels.end() && found->second == channel) channels.erase(found);
 	}
+
+	// Shutdown wins over a simultaneous wakeup. Inspect both under the
+	// reacquired lock, while the caller still owns its registration.
+	template<class Ready>
+	TmuxWaitResult WaitLocked(std::unique_lock<std::mutex>& lock,
+		std::chrono::steady_clock::time_point deadline, Ready ready)
+	{
+		const bool woken = condition.wait_until(lock, deadline, [&] { return stopping || ready(); });
+		if (stopping) return Result(TmuxWaitCode::Stopped);
+		return Result(woken ? TmuxWaitCode::Succeeded : TmuxWaitCode::DeadlineExceeded);
+	}
+
+	//! Created and destroyed under mutex, including when wait_until throws.
+	class Registration final {
+	public:
+		enum class Kind { Signal, Locker };
+
+		Registration(State& state, std::string_view name, const std::shared_ptr<Channel>& channel, Kind kind)
+			: m_state(state), m_name(name), m_channel(channel)
+		{
+			if (kind == Kind::Locker) m_ticket.emplace(channel->EnqueueLocked());
+			else ++channel->waiters;
+			++state.waiterCount;
+		}
+		Registration(const Registration&) = delete;
+		Registration& operator=(const Registration&) = delete;
+		~Registration()
+		{
+			if (m_ticket) m_channel->FinishLocked(*m_ticket);
+			else --m_channel->waiters;
+			--m_state.waiterCount;
+			m_state.CleanupLocked(m_name, m_channel);
+		}
+
+		[[nodiscard]] bool GrantedLocked() const noexcept { return m_ticket && **m_ticket; }
+
+	private:
+		State& m_state;
+		const std::string_view m_name;
+		const std::shared_ptr<Channel> m_channel;
+		std::optional<Channel::Ticket> m_ticket;
+	};
 };
 
 TmuxWaitChannelService::TmuxWaitChannelService(TmuxWaitChannelLimits limits)
@@ -114,31 +200,15 @@ TmuxWaitResult TmuxWaitChannelService::Wait(
 		state->CleanupLocked(channelName, channel);
 		return Result(TmuxWaitCode::Succeeded);
 	}
-	const auto observedGeneration = channel->signalGeneration;
-	++channel->waiters;
-	++state->waiterCount;
-	TmuxWaitCode code = TmuxWaitCode::Succeeded;
-	for (;;) {
-		if (state->stopping) {
-			code = TmuxWaitCode::Stopped;
-			break;
-		}
-		if (channel->signalGeneration != observedGeneration) {
-			code = TmuxWaitCode::Succeeded;
-			break;
-		}
-		if (std::chrono::steady_clock::now() >= deadline) {
-			code = TmuxWaitCode::DeadlineExceeded;
-			break;
-		}
-		if (state->condition.wait_until(lock, deadline) == std::cv_status::timeout) {
-			if (channel->signalGeneration == observedGeneration && !state->stopping) code = TmuxWaitCode::DeadlineExceeded;
-		}
+	// A pending signal needs no waiter slot. A genuinely blocking wait and
+	// a contended lock share the same bounded pool across all channel names.
+	if (state->waiterCount >= state->limits.maximumWaiters) {
+		state->CleanupLocked(channelName, channel);
+		return Result(TmuxWaitCode::ResourceExhausted);
 	}
-	--channel->waiters;
-	--state->waiterCount;
-	state->CleanupLocked(channelName, channel);
-	return Result(code);
+	const auto observedGeneration = channel->signalGeneration;
+	const State::Registration registration(*state, channelName, channel, State::Registration::Kind::Signal);
+	return state->WaitLocked(lock, deadline, [&] { return channel->signalGeneration != observedGeneration; });
 }
 
 TmuxWaitResult TmuxWaitChannelService::Signal(const std::string_view channelName)
@@ -172,46 +242,15 @@ TmuxWaitResult TmuxWaitChannelService::Lock(
 	if (state->stopping) return Result(TmuxWaitCode::Stopped);
 	const auto channel = state->FindOrCreateLocked(channelName);
 	if (!channel) return Result(TmuxWaitCode::ResourceExhausted);
-	if (!channel->locked && channel->lockers.empty()) {
+	if (!channel->locked && channel->PendingLocked() == 0) {
 		channel->locked = true;
 		return Result(TmuxWaitCode::Succeeded);
 	}
-	if (state->waiterCount >= state->limits.maximumWaiters) return Result(TmuxWaitCode::ResourceExhausted);
-	if (channel->nextLockerTicket == 0) return Result(TmuxWaitCode::ResourceExhausted);
-	const auto ticket = channel->nextLockerTicket++;
-	channel->lockers.push_back(ticket);
-	++state->waiterCount;
-	TmuxWaitCode code = TmuxWaitCode::Succeeded;
-	for (;;) {
-		if (state->stopping) {
-			code = TmuxWaitCode::Stopped;
-			break;
-		}
-		const auto granted = std::find(channel->grantedLockerTickets.begin(),
-			channel->grantedLockerTickets.end(), ticket);
-		if (granted != channel->grantedLockerTickets.end()) {
-			channel->grantedLockerTickets.erase(granted);
-			code = TmuxWaitCode::Succeeded;
-			break;
-		}
-		if (std::chrono::steady_clock::now() >= deadline) {
-			code = TmuxWaitCode::DeadlineExceeded;
-			break;
-		}
-		if (state->condition.wait_until(lock, deadline) == std::cv_status::timeout) {
-			if (std::find(channel->grantedLockerTickets.begin(),
-				channel->grantedLockerTickets.end(), ticket) == channel->grantedLockerTickets.end() && !state->stopping) {
-				code = TmuxWaitCode::DeadlineExceeded;
-			}
-		}
+	if (state->waiterCount >= state->limits.maximumWaiters || !channel->CanEnqueueLocked()) {
+		return Result(TmuxWaitCode::ResourceExhausted);
 	}
-	if (code != TmuxWaitCode::Succeeded) {
-		const auto found = std::find(channel->lockers.begin(), channel->lockers.end(), ticket);
-		if (found != channel->lockers.end()) channel->lockers.erase(found);
-	}
-	--state->waiterCount;
-	state->CleanupLocked(channelName, channel);
-	return Result(code);
+	const State::Registration registration(*state, channelName, channel, State::Registration::Kind::Locker);
+	return state->WaitLocked(lock, deadline, [&] { return registration.GrantedLocked(); });
 }
 
 TmuxWaitResult TmuxWaitChannelService::Unlock(const std::string_view channelName)
@@ -220,15 +259,10 @@ TmuxWaitResult TmuxWaitChannelService::Unlock(const std::string_view channelName
 	if (!state || !IsSafeChannel(channelName, state->limits)) return Result(TmuxWaitCode::InvalidRequest);
 	std::lock_guard lock(state->mutex);
 	if (state->stopping) return Result(TmuxWaitCode::Stopped);
-	const auto found = state->channels.find(std::string(channelName));
+	const auto found = state->channels.find(channelName);
 	if (found == state->channels.end() || !found->second->locked) return Result(TmuxWaitCode::InvalidRequest);
 	const auto& channel = found->second;
-	if (!channel->lockers.empty()) {
-		channel->grantedLockerTickets.push_back(channel->lockers.front());
-		channel->lockers.pop_front();
-	} else {
-		channel->locked = false;
-	}
+	channel->UnlockLocked();
 	state->condition.notify_all();
 	state->CleanupLocked(channelName, channel);
 	return Result(TmuxWaitCode::Succeeded);
@@ -258,8 +292,7 @@ std::size_t TmuxWaitChannelService::PendingWaiterCountForTesting(const std::stri
 	const auto state = m_state;
 	if (!state) return 0;
 	std::lock_guard lock(state->mutex);
-	const auto found = std::find_if(state->channels.begin(), state->channels.end(),
-		[channelName](const auto& entry) { return entry.first == channelName; });
+	const auto found = state->channels.find(channelName);
 	return found == state->channels.end() ? 0 : found->second->waiters;
 }
 
@@ -268,9 +301,8 @@ std::size_t TmuxWaitChannelService::PendingLockerCountForTesting(const std::stri
 	const auto state = m_state;
 	if (!state) return 0;
 	std::lock_guard lock(state->mutex);
-	const auto found = std::find_if(state->channels.begin(), state->channels.end(),
-		[channelName](const auto& entry) { return entry.first == channelName; });
-	return found == state->channels.end() ? 0 : found->second->lockers.size();
+	const auto found = state->channels.find(channelName);
+	return found == state->channels.end() ? 0 : found->second->PendingLocked();
 }
 
 } // namespace terminal::tmux

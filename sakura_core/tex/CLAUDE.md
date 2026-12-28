@@ -35,7 +35,14 @@ are handled entirely by [the Markdown preview](../markdown/CLAUDE.md).
    trusted sample using the same fonts and packages in a separate folder.
 2. Set `SAKURA_TEX_TEST_FOLDER` to that absolute Windows folder and run
    `tests1.exe --gtest_filter=TexDocument*.*` in the x64 Debug build. Check both
-   pages, out-of-range rejection, diagnostics and byte preservation.
+   pages, out-of-range rejection, diagnostics and byte preservation. On a
+   build without the WinRT PDF SDK, expect RendererUnavailable and no pixels,
+   with the same compilation and file preservation checks.
+   For the graphics lifetime regression, also run the two selectors
+   `TerminalDWriteRenderer.ShapesU23F5AndCachesRealGlyphIndex:TexDocumentLive.*`
+   in one MSVC Release process with the same fixture. Check its exit code
+   after GoogleTest prints its summary. Release the pages and streams before
+   asking COM to release unused resources, retaining the normal unload delay.
 3. The [remote fixture](../../tools/verify-remote-development.md) generates
    `tex/Preview 名.pdf` with two pages. Run `-Scenario workspace-features` on
    each transport. `RemoteTexLiveTest` checks the digest before rendering,

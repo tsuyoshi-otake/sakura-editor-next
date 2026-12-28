@@ -123,11 +123,7 @@ std::size_t LayoutProjection::OffsetAt(std::string_view text, DocumentPosition p
 		while (offset < text.size() && text[offset] != '\n') ++offset;
 		if (offset < text.size()) ++offset;
 	}
-	if (position.Line() != 0) {
-		std::size_t availableLines = 0;
-		for (char character : text) if (character == '\n') ++availableLines;
-		if (position.Line() > availableLines) return text.size();
-	}
+	// The line scan already stops at text.size() for a missing line.
 	std::size_t column = 0;
 	while (offset < text.size() && text[offset] != '\n' && column < position.Column()) {
 		++offset;

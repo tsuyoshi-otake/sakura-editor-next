@@ -23,10 +23,14 @@
 #define SAKURA_CPROPTYPES_2A255D3D_78BC_4B7A_85F7_7BA7ABBF3DF2_H_
 #pragma once
 
+#include "env/CSakuraEnvironment.h"
+#include "prop/PropertyPage.h"
+#include <optional>
+#include <utility>
+#include <vector>
 #include "types/CType.h" // STypeConfig
 
 class CPropTypes;
-class CKeyWordSetMgr;
 
 /*-----------------------------------------------------------------------
 定数
@@ -34,22 +38,27 @@ class CKeyWordSetMgr;
 
 //2007.11.29 kobake 変数の意味を明確にするため、nMethos を テンプレート化。
 template <class TYPE>
-struct TYPE_NAME {
-	TYPE			nMethod;
-	const WCHAR*	pszName;
-};
-
-template <class TYPE>
 struct TYPE_NAME_ID {
-	TYPE		nMethod;
-	int			nNameId;
+	const TYPE nMethod{};
+	const int nNameId = 0;
 };
 
-template <class TYPE>
-struct TYPE_NAME_ID2 {
-	TYPE			nMethod;
-	int				nNameId;
-	WCHAR*			pszName;
+//! Built-in resource ids have static storage. The registry owns the names supplied by plugins.
+//! An open combo stores the id shown to the user, independent of later registry changes.
+class TypeMethodList final {
+public:
+	explicit TypeMethodList(std::span<const TYPE_NAME_ID<int>> builtins,
+		std::span<const WCHAR* const> nativeNames = {}) noexcept
+		: m_builtins(builtins), m_nativeNames(nativeNames) {}
+	void Add(int id, const WCHAR* name);
+	void Remove(int id);
+	[[nodiscard]] int Populate(cxx::WindowMessage::Handle combo, int current) const;
+	[[nodiscard]] static std::optional<int> Selected(cxx::WindowMessage::Handle combo);
+
+private:
+	std::span<const TYPE_NAME_ID<int>> m_builtins;
+	std::span<const WCHAR* const> m_nativeNames;
+	std::vector<std::pair<int, std::wstring>> m_plugins;
 };
 
 //!< プロパティシート番号
@@ -71,151 +80,134 @@ enum PropTypeSheetOrder {
 
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
-class CPropTypes{
+class CPropTypes : protected env::ShareDataClient {
 
 public:
 	//生成と破棄
 	CPropTypes();
 	~CPropTypes();
-	void Create(HINSTANCE hInstApp, HWND hwndParent);	//!< 初期化
+	void Create(HINSTANCE hInstApp, cxx::WindowMessage::Handle hwndParent);	//!< 初期化
 	INT_PTR DoPropertySheet(int nPageNum);		//!< プロパティシートの作成
 
 	//インターフェース	
 	void SetTypeData( const STypeConfig& t ){ m_Types = t; }	//!< タイプ別設定データの設定  Jan. 23, 2005 genta
 	void GetTypeData( STypeConfig& t ) const { t = m_Types; }	//!< タイプ別設定データの取得  Jan. 23, 2005 genta
-	HWND GetHwndParent()const { return m_hwndParent; }
-	int GetPageNum(){ return m_nPageNum; }
+	cxx::WindowMessage::Handle GetHwndParent()const { return m_hwndParent; }
+	int GetPageNum() const noexcept { return m_nPageNum; }
 	bool GetChangeKeyWordSet() const { return m_bChangeKeyWordSet; }
 
-protected:
-	//イベント
-	void OnHelp(HWND hwndParent, int nPageID);	//!< ヘルプ
-
-protected:
-	//各種参照
-	HINSTANCE	m_hInstance = nullptr;	//!< アプリケーションインスタンスのハンドル
-	HWND		m_hwndParent = nullptr;	//!< オーナーウィンドウのハンドル
-	HWND		m_hwndThis = nullptr;		//!< このダイアログのハンドル
-
-	//ダイアログデータ
-	PropTypeSheetOrder	m_nPageNum = ID_PROPTYPE_PAGENUM_SCREEN;
-	DLLSHAREDATA*		m_pShareData;
-	STypeConfig			m_Types;
-
-	// スクリーン用データ	2010/5/10 CPropTypes_P1_Screen.cppから移動
-	static std::vector<TYPE_NAME_ID2<EOutlineType> > m_OlmArr;			//!<アウトライン解析ルール配列
-	static std::vector<TYPE_NAME_ID2<ESmartIndentType> > m_SIndentArr;	//!<スマートインデントルール配列
-
-	// カラー用データ
-	DWORD			m_dwCustColors[16];						//!< フォントDialogカスタムパレット
-	int				m_nSet[ MAX_KEYWORDSET_PER_TYPE ];		//!< keyword set index  2005.01.13 MIK
-	int				m_nCurrentColorType;					//!< 現在選択されている色タイプ
-	CKeyWordSetMgr*	m_pCKeyWordSetMgr;						//!< メモリ削減のためポインタに  Mar. 31, 2003 genta
-	bool			m_bChangeKeyWordSet;
-	int 			m_bgColorSampleLeft;
-	int 			m_bgColorSampleRight;
-	int 			m_fgColorSampleLeft;
-	int 			m_fgColorSampleRight;
-
-	// フォント表示用データ
-	HFONT			m_hTypeFont;							//!< タイプ別フォント表示ハンドル
-	std::shared_ptr<class CViewFont>	m_pViewFont;				//!< 色種別リストのフォント用
-
-	UINT m_uFocusBorderWidth = 1; // cache SPI_GETFOCUSBORDERWIDTH
-	UINT m_uFocusBorderHeight = 1; // cache SPI_GETFOCUSBORDERHEIGHT
-
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                      各プロパティページ                     //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
-	bool Import(HWND hwndDlg);											//!< インポート
-	bool Export(HWND hwndDlg);											//!< エクスポート
-
-	HFONT SetCtrlFont( HWND hwndDlg, int idc_static, const LOGFONT& lf );								//!< コントロールにフォント設定する		// 2013/4/24 Uchi
-	HFONT SetFontLabel( HWND hwndDlg, int idc_static, const LOGFONT& lf, int nps, bool bUse = true );	//!< フォントラベルにフォントとフォント名設定する	// 2013/4/24 Uchi
+private:
+	friend class TypeSettingsPage;
+	friend class CPropTypesColor;
+	friend class CPropTypesScreen;
+	HINSTANCE m_hInstance = nullptr;
+	cxx::WindowMessage::Handle m_hwndParent = nullptr;
+	PropTypeSheetOrder m_nPageNum = ID_PROPTYPE_PAGENUM_SCREEN;
+	STypeConfig m_Types;
+	DWORD m_dwCustColors[16]{};
+	bool m_bChangeKeyWordSet = false;
 };
 
-/*!
-	@brief タイプ別設定プロパティページクラス
+class TypeSettingsPage : public PropertyPage {
+public:
+	explicit TypeSettingsPage(CPropTypes& sheet) noexcept : m_sheet(sheet), m_Types(sheet.m_Types) {}
 
-	プロパティページ毎に定義
-	変数の定義はCPropTypesで行う
-*/
+protected:
+	CPropTypes& m_sheet;
+	STypeConfig& m_Types;
+	[[nodiscard]] HINSTANCE AppInstance() const noexcept { return m_sheet.m_hInstance; }
+	void ActivatePage(PropTypeSheetOrder page) noexcept { m_sheet.m_nPageNum = page; }
+	static void OnHelp(cxx::WindowMessage::Handle hwndParent, int page);
+};
+
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                        スクリーン                           //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-class CPropTypesScreen : public CPropTypes
+class CPropTypesScreen final : public TypeSettingsPage
 {
 public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
+	using TypeSettingsPage::TypeSettingsPage;
+private:
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの取得
 
 public:
 	static void AddOutlineMethod(int nMethod, const WCHAR* szName);	//!<アウトライン解析ルールの追加
 	static void AddSIndentMethod(int nMethod, const WCHAR* szName);	//!<スマートインデントルールの追加
 	static void RemoveOutlineMethod(int nMethod, const WCHAR* szName);	//!<アウトライン解析ルールの追加
 	static void RemoveSIndentMethod(int nMethod, const WCHAR* szName);	//!<スマートインデントルールの追加
-	void CPropTypes_Screen();										//!<スクリーンタブのコンストラクタ
+
+private:
+	BOOL m_wasImeOpen = FALSE;
+	HFONT m_hTypeFont = nullptr;
 };
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                          ウィンドウ                         //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-class CPropTypesWindow : public CPropTypes
+class CPropTypesWindow final : public TypeSettingsPage
 {
 public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
-
-protected:
-	void SetCombobox(HWND hwndWork, const int* nIds, int nCount, int select);
-	void EnableTypesPropInput( HWND hwndDlg );						//!< タイプ別設定のON/OFF
-public:
+	using TypeSettingsPage::TypeSettingsPage;
 private:
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの取得
+
+	static void SetCombobox(cxx::WindowMessage::Handle hwndWork, const int* nIds, int nCount, int select);
+	static void EnableTypesPropInput( cxx::WindowMessage::Handle hwndDlg );						//!< タイプ別設定のON/OFF
+
+	BOOL m_wasImeOpen = FALSE;
 };
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                          カラー                             //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-class CPropTypesColor : public CPropTypes
+class CPropTypesColor final : public TypeSettingsPage
 {
 public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	void SetDataKeyword(HWND hwndDlg);									//!< セット名コンボボックスの値セット
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
-	bool Import(HWND hwndDlg);											//!< インポート
-	bool Export(HWND hwndDlg);											//!< エクスポート
-	static LRESULT APIENTRY ColorList_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData );
+	using TypeSettingsPage::TypeSettingsPage;
+private:
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの設定
+	void SetDataKeyword(cxx::WindowMessage::Handle hwndDlg);									//!< セット名コンボボックスの値セット
+	void GetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの取得
+	bool Import(cxx::WindowMessage::Handle hwndDlg);											//!< インポート
+	bool Export(cxx::WindowMessage::Handle hwndDlg);											//!< エクスポート
+	static LRESULT APIENTRY ColorList_SubclassProc( cxx::WindowMessage::Handle hwnd, UINT uMsg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData );
 
-protected:
 	void DrawColorListItem( DRAWITEMSTRUCT* );				//!< 色種別リスト オーナー描画
-	void EnableTypesPropInput( HWND hwndDlg );				//!< タイプ別設定のカラー設定のON/OFF
-	void RearrangeKeywordSet(HWND hwndDlg);						//!< キーワードセット再配置  Jan. 23, 2005 genta
-	void DrawColorButton(DRAWITEMSTRUCT* pDis, COLORREF cColor);		//!< 色ボタンの描画
-public:
-	static BOOL SelectColor(HWND hwndParent, COLORREF* pColor, DWORD* pCustColors);	//!< 色選択ダイアログ
+	static void EnableTypesPropInput( cxx::WindowMessage::Handle hwndDlg );				//!< タイプ別設定のカラー設定のON/OFF
+	void RearrangeKeywordSet(cxx::WindowMessage::Handle hwndDlg);						//!< キーワードセット再配置  Jan. 23, 2005 genta
+	static void DrawColorButton(DRAWITEMSTRUCT* pDis, COLORREF cColor);		//!< 色ボタンの描画
+	static bool SelectColor(cxx::WindowMessage::Handle hwndParent, ColorInfo& info,
+		SColorAttr::Channel channel, DWORD* pCustColors);	//!< 色選択ダイアログ
+
+private:
+	BOOL m_wasImeOpen = FALSE;
+	int m_nSet[MAX_KEYWORDSET_PER_TYPE]{};
+	int m_nCurrentColorType = 0;
+	int m_bgColorSampleLeft = 0;
+	int m_bgColorSampleRight = 0;
+	int m_fgColorSampleLeft = 0;
+	int m_fgColorSampleRight = 0;
+	std::shared_ptr<class CViewFont> m_pViewFont;
+	UINT m_uFocusBorderWidth = 1;
+	UINT m_uFocusBorderHeight = 1;
 };
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                           支援                              //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-class CPropTypesSupport : public CPropTypes
+class CPropTypesSupport final : public TypeSettingsPage
 {
 public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
+	using TypeSettingsPage::TypeSettingsPage;
+private:
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの取得
 public:
 	static void AddHokanMethod(int nMethod, const WCHAR* szName);	//!<補完種別の追加
 	static void RemoveHokanMethod(int nMethod, const WCHAR* szName);	//!<補完種別の追加
@@ -224,42 +216,36 @@ public:
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                    正規表現キーワード                       //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-class CPropTypesRegex : public CPropTypes
+class CPropTypesRegex final : public TypeSettingsPage
 {
 public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	void SetDataKeywordList(HWND hwndDlg);								//!< ダイアログデータの設定リスト部分
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
-	bool Import(HWND hwndDlg);											//!< インポート
-	bool Export(HWND hwndDlg);											//!< エクスポート
+	using TypeSettingsPage::TypeSettingsPage;
 private:
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの設定
+	void SetDataKeywordList(cxx::WindowMessage::Handle hwndDlg);								//!< ダイアログデータの設定リスト部分
+	void GetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの取得
+	bool Import(cxx::WindowMessage::Handle hwndDlg);											//!< インポート
+	bool Export(cxx::WindowMessage::Handle hwndDlg);											//!< エクスポート
+	int m_previousIndex = -1;
 	BOOL RegexKakomiCheck(const wchar_t *s);	//@@@ 2001.11.17 add MIK
 
-	bool CheckKeywordList(HWND hwndDlg, const WCHAR* szNewKeyWord, int nUpdateItem);
+	bool CheckKeywordList(cxx::WindowMessage::Handle hwndDlg, const WCHAR* szNewKeyWord, int nUpdateItem);
 };
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                     キーワードヘルプ                        //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-class CPropTypesKeyHelp : public CPropTypes
+class CPropTypesKeyHelp final : public TypeSettingsPage
 {
 public:
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);			//!< メッセージ処理
-protected:
-	void SetData(HWND hwndDlg);											//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);											//!< ダイアログデータの取得
-	bool Import(HWND hwndDlg);											//!< インポート
-	bool Export(HWND hwndDlg);											//!< エクスポート
+	using TypeSettingsPage::TypeSettingsPage;
+private:
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);											//!< ダイアログデータの取得
+	bool Import(cxx::WindowMessage::Handle hwndDlg);											//!< インポート
+	bool Export(cxx::WindowMessage::Handle hwndDlg);											//!< エクスポート
 };
 
-template<typename T>
-void InitTypeNameId2( std::vector<TYPE_NAME_ID2<T> >& vec, TYPE_NAME_ID<T>* arr, size_t size )
-{
-	for( size_t i = 0; i < size; i++ ){
-		TYPE_NAME_ID2<T> item = {arr[i].nMethod, arr[i].nNameId, nullptr};
-		vec.push_back( item );
-	}
-}
 #endif /* SAKURA_CPROPTYPES_2A255D3D_78BC_4B7A_85F7_7BA7ABBF3DF2_H_ */

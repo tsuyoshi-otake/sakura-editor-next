@@ -7,12 +7,18 @@
 #include "StdAfx.h"
 
 #include "workbench/account/AccountDiscovery.h"
+#include "platform/foundation/NativeWorkerThread.h"
 
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 #include <picojson/picojson.h>
 
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <limits>
 #include <utility>
 
@@ -101,9 +107,9 @@ bool HasBoundedJsonNesting(std::string_view payload, const std::size_t maximumDe
 	return !inString && !escaped && depth == 0;
 }
 
-const JsonValue* Find(const JsonObject& object, std::string_view key) noexcept
+const JsonValue* Find(const JsonObject& object, const std::string& key) noexcept
 {
-	const auto found = object.find(std::string(key));
+	const auto found = object.find(key);
 	return found == object.end() ? nullptr : &found->second;
 }
 
@@ -129,20 +135,12 @@ bool IsDisplayText(const std::wstring& value, const bool allowEmpty) noexcept
 	});
 }
 
-bool ReadText(const JsonObject& object, std::string_view key, std::wstring& output,
+bool ReadText(const JsonObject& object, const std::string& key, std::wstring& output,
 	const std::size_t maximum, const bool allowEmpty = false)
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || !field->is<std::string>()) return false;
 	if (!DecodeUtf8(field->get<std::string>(), output, maximum) || !IsDisplayText(output, allowEmpty)) return false;
-	return true;
-}
-
-bool ReadBoolean(const JsonObject& object, std::string_view key, bool& output) noexcept
-{
-	const auto* field = Find(object, key);
-	if (field == nullptr || !field->is<bool>()) return false;
-	output = field->get<bool>();
 	return true;
 }
 
@@ -170,36 +168,31 @@ bool ReadAccountState(const JsonObject& object, EGitHubAccountState& output,
 	return true;
 }
 
-bool ParseHostAccount(const std::string& hostKey, const JsonObject& object,
-	const AccountDiscoveryLimits& limits, GitHubCliAccount& account)
+std::optional<GitHubCliAccount> ParseHostAccount(const std::string& hostKey, const JsonObject& object,
+	const AccountDiscoveryLimits& limits)
 {
 	std::wstring host;
 	const auto* hostField = Find(object, "host");
 	if (hostField != nullptr) {
-		if (!ReadText(object, "host", host, limits.maximumStringBytes)) return false;
+		if (!ReadText(object, "host", host, limits.maximumStringBytes)) return std::nullopt;
 	} else if (!DecodeUtf8(hostKey, host, limits.maximumStringBytes) || !IsDisplayText(host, false)) {
-		return false;
+		return std::nullopt;
 	}
 
 	std::wstring login;
 	if (!ReadText(object, "login", login, limits.maximumStringBytes)) {
 		// Older gh builds used `user` in this nested record. Accept it as a
 		// compatibility spelling while retaining the same display-only shape.
-		if (!ReadText(object, "user", login, limits.maximumStringBytes)) return false;
+		if (!ReadText(object, "user", login, limits.maximumStringBytes)) return std::nullopt;
 	}
 	std::wstring protocol;
-	if (!ReadText(object, "gitProtocol", protocol, limits.maximumStringBytes)) return false;
-	bool active = false;
-	if (!ReadBoolean(object, "active", active)) return false;
+	if (!ReadText(object, "gitProtocol", protocol, limits.maximumStringBytes)) return std::nullopt;
+	const auto* active = Find(object, "active");
+	if (!active || !active->is<bool>()) return std::nullopt;
 	EGitHubAccountState state = EGitHubAccountState::Unknown;
-	if (!ReadAccountState(object, state, limits.maximumStringBytes)) return false;
+	if (!ReadAccountState(object, state, limits.maximumStringBytes)) return std::nullopt;
 
-	account.host = std::move(host);
-	account.login = std::move(login);
-	account.gitProtocol = std::move(protocol);
-	account.active = active;
-	account.state = state;
-	return true;
+	return GitHubCliAccount{ std::move(host), std::move(login), std::move(protocol), active->get<bool>(), state };
 }
 
 bool IsStopSignalled(HANDLE stop) noexcept
@@ -207,20 +200,14 @@ bool IsStopSignalled(HANDLE stop) noexcept
 	return stop != nullptr && ::WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
 }
 
-std::string GitOutput(const scm::GitExecutionResult& result)
-{
-	if (result.standardOutput.empty()) return {};
-	return std::string(reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size());
-}
-
 bool DecodeGitValue(const scm::GitExecutionResult& result, const AccountDiscoveryLimits& limits,
 	std::wstring& value)
 {
 	if (!result.Succeeded()) return false;
 	const std::size_t maximumBytes = std::min(limits.maximumStringBytes + 2u, kMaximumStringBytes + 2u);
-	std::string text = GitOutput(result);
+	auto text = result.OutputBytes();
 	if (text.size() > maximumBytes) return false;
-	while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+	while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1);
 	if (text.empty()) {
 		value.clear();
 		return true;
@@ -229,27 +216,31 @@ bool DecodeGitValue(const scm::GitExecutionResult& result, const AccountDiscover
 	return true;
 }
 
-struct GitSourceResult final {
-	EAccountSourceState state{EAccountSourceState::Unavailable};
-	std::optional<AccountGitIdentity> identity;
-	bool cancelled{};
+// Cancellation has no source state to merge. A completed source owns its
+// display payload until the aggregate snapshot takes it.
+template<class Payload>
+class SourceResult final {
+public:
+	explicit SourceResult(EAccountSourceState outcome, Payload payload = {})
+		: state(outcome), m_payload(std::move(payload)) {}
+	const EAccountSourceState state;
+	[[nodiscard]] Payload Take() && { return std::move(m_payload); }
+
+private:
+	Payload m_payload;
 };
 
-struct GhSourceResult final {
-	EAccountSourceState state{EAccountSourceState::Unavailable};
-	std::vector<GitHubCliAccount> accounts;
-	bool cancelled{};
-};
+using GitSourceResult = SourceResult<std::optional<AccountGitIdentity>>;
+using GhSourceResult = SourceResult<std::vector<GitHubCliAccount>>;
 
 bool IsGitCancellation(const scm::GitExecutionResult& result) noexcept
 {
-	return result.status == scm::EGitExecutionStatus::Cancelled;
+	return result.Status() == scm::EGitExecutionStatus::Cancelled;
 }
 
-GitSourceResult ReadGitIdentity(const AccountDiscoveryRequest& request,
+std::optional<GitSourceResult> ReadGitIdentity(const AccountDiscoveryRequest& request,
 	const AccountDiscoveryRunners& runners, HANDLE stop)
 {
-	GitSourceResult source;
 	const auto runGit = runners.runGit ? runners.runGit
 		: GitAccountRunner([](const scm::GitExecutionRequest& gitRequest, HANDLE gitStop) {
 			return scm::RunGit(gitRequest, gitStop);
@@ -261,27 +252,26 @@ GitSourceResult ReadGitIdentity(const AccountDiscoveryRequest& request,
 	std::array<bool, 2> decoded{};
 	for (std::size_t index = 0; index < keys.size(); ++index) {
 		if (IsStopSignalled(stop)) {
-			source.cancelled = true;
-			return source;
+			return std::nullopt;
 		}
-		scm::GitExecutionRequest gitRequest;
-		gitRequest.workingDirectory = request.workingDirectory;
-		gitRequest.arguments = { L"config", L"--get", std::wstring(keys[index]) };
-		gitRequest.policy = scm::EGitRequestPolicy::PassiveRepositoryRead;
-		gitRequest.timeoutMilliseconds = request.timeoutMilliseconds;
-		gitRequest.maximumOutputBytes = request.maximumOutputBytes;
-		try {
-			results[index] = runGit(gitRequest, stop);
-		} catch (...) {
-			results[index].status = scm::EGitExecutionStatus::LaunchFailed;
-		}
+		const scm::GitExecutionRequest gitRequest{
+			.workingDirectory = request.workingDirectory,
+			.arguments = { L"config", L"--get", std::wstring(keys[index]) },
+			.policy = scm::EGitRequestPolicy::PassiveRepositoryRead,
+			.timeoutMilliseconds = request.timeoutMilliseconds,
+			.maximumOutputBytes = request.maximumOutputBytes,
+		};
+		// Each key is independent. A failed lookup must not discard the
+		// other value or turn an unavailable runner into an empty config.
+		results[index] = platform::foundation::CallbackBoundary::Invoke(
+			[&] { return runGit(gitRequest, stop); }, [] {
+				return scm::GitExecutionResult{ scm::EGitExecutionStatus::LaunchFailed };
+			});
 		if (IsGitCancellation(results[index])) {
-			source.cancelled = true;
-			return source;
+			return std::nullopt;
 		}
 		if (IsStopSignalled(stop)) {
-			source.cancelled = true;
-			return source;
+			return std::nullopt;
 		}
 		decoded[index] = DecodeGitValue(results[index], request.limits, values[index]);
 	}
@@ -289,87 +279,65 @@ GitSourceResult ReadGitIdentity(const AccountDiscoveryRequest& request,
 	const bool namePresent = decoded[0] && !values[0].empty();
 	const bool emailPresent = decoded[1] && !values[1].empty();
 	if (namePresent || emailPresent) {
-		source.identity = AccountGitIdentity{ values[0], values[1] };
-		source.state = namePresent && emailPresent ? EAccountSourceState::Ready : EAccountSourceState::Partial;
-		return source;
+		return GitSourceResult{ namePresent && emailPresent ? EAccountSourceState::Ready : EAccountSourceState::Partial,
+			AccountGitIdentity{ std::move(values[0]), std::move(values[1]) } };
 	}
 	const auto isConfigMissing = [](const scm::GitExecutionResult& result) {
-		return result.status == scm::EGitExecutionStatus::Succeeded
-			|| result.status == scm::EGitExecutionStatus::Failed;
+		return result.Status() == scm::EGitExecutionStatus::Succeeded
+			|| result.Status() == scm::EGitExecutionStatus::Failed;
 	};
 	const auto hasNoConfiguredValue = [&decoded, &results, &values](const std::size_t index) {
 		return (decoded[index] && values[index].empty())
-			|| (results[index].status == scm::EGitExecutionStatus::Failed
-				&& results[index].standardOutput.empty());
+			|| (results[index].Status() == scm::EGitExecutionStatus::Failed
+				&& results[index].StandardOutput().empty());
 	};
 	if (hasNoConfiguredValue(0) && hasNoConfiguredValue(1)
 		&& isConfigMissing(results[0]) && isConfigMissing(results[1])) {
-		source.state = EAccountSourceState::Unconfigured;
-	} else if (results[0].status == scm::EGitExecutionStatus::GitUnavailable
-		|| results[1].status == scm::EGitExecutionStatus::GitUnavailable) {
-		source.state = EAccountSourceState::NotInstalled;
-	} else if (!decoded[0] || !decoded[1]) {
-		source.state = EAccountSourceState::Failed;
+		return GitSourceResult{ EAccountSourceState::Unconfigured };
 	}
-	return source;
+	if (results[0].Status() == scm::EGitExecutionStatus::GitUnavailable
+		|| results[1].Status() == scm::EGitExecutionStatus::GitUnavailable) {
+		return GitSourceResult{ EAccountSourceState::NotInstalled };
+	}
+	return GitSourceResult{ !decoded[0] || !decoded[1] ? EAccountSourceState::Failed : EAccountSourceState::Unavailable };
 }
 
-GhSourceResult ReadGitHubAccounts(const AccountDiscoveryRequest& request,
+std::optional<GhSourceResult> ReadGitHubAccounts(const AccountDiscoveryRequest& request,
 	const AccountDiscoveryRunners& runners, HANDLE stop)
 {
-	GhSourceResult source;
 	const auto runGh = runners.runGhAuthStatus ? runners.runGhAuthStatus
 		: GhAuthStatusRunner([](const GhAuthStatusRequest& ghRequest, HANDLE ghStop) {
 			return RunGhAuthStatus(ghRequest, ghStop);
 		});
-	GhAuthStatusRequest ghRequest;
-	ghRequest.workingDirectory = request.workingDirectory;
-	ghRequest.timeoutMilliseconds = request.timeoutMilliseconds;
-	ghRequest.maximumOutputBytes = request.maximumOutputBytes;
-	ghRequest.limits = request.limits;
-	GhAuthStatusResult result;
-	try {
-		result = runGh(ghRequest, stop);
-	} catch (...) {
-		result.status = EAccountCommandStatus::LaunchFailed;
-	}
-	if (result.status == EAccountCommandStatus::Cancelled) {
-		source.cancelled = true;
-		return source;
-	}
-	if (IsStopSignalled(stop)) {
-		source.cancelled = true;
-		return source;
-	}
-	if (result.parseStatus == EGitHubAuthParseStatus::Invalid
-		&& result.accounts.empty()) {
-		source.state = result.status == EAccountCommandStatus::Unavailable
+	const GhAuthStatusRequest ghRequest{ request.workingDirectory, request.timeoutMilliseconds,
+		request.maximumOutputBytes, request.limits };
+	auto result = platform::foundation::CallbackBoundary::Invoke(
+		[&] { return runGh(ghRequest, stop); },
+		[]() noexcept { return GhAuthStatusResult{ EAccountCommandStatus::LaunchFailed }; });
+	if (result.status == EAccountCommandStatus::Cancelled || IsStopSignalled(stop)) return std::nullopt;
+	if (result.ParseStatus() == EGitHubAuthParseStatus::Invalid && result.Empty()) {
+		return GhSourceResult{ result.status == EAccountCommandStatus::Unavailable
 			? EAccountSourceState::NotInstalled
 			: result.status == EAccountCommandStatus::LaunchFailed
-				? EAccountSourceState::Unavailable : EAccountSourceState::Failed;
-		return source;
+				? EAccountSourceState::Unavailable : EAccountSourceState::Failed };
 	}
-	source.accounts = result.accounts;
-	if (result.parseStatus == EGitHubAuthParseStatus::Ready) {
+	EAccountSourceState state = EAccountSourceState::Failed;
+	if (result.ParseStatus() == EGitHubAuthParseStatus::Ready) {
 		if (result.status == EAccountCommandStatus::Succeeded
-			|| (result.status == EAccountCommandStatus::Failed && source.accounts.empty())) {
+			|| (result.status == EAccountCommandStatus::Failed && result.Empty())) {
 			// gh uses a non-zero exit code for an unauthenticated or invalid-token
 			// status even when it returns a valid hosts object. An empty, valid
 			// object is therefore a trustworthy Ready/no-accounts result.
-			source.state = EAccountSourceState::Ready;
+			state = EAccountSourceState::Ready;
 		} else if (result.status == EAccountCommandStatus::Failed) {
-			// Keep records from a non-zero status, but make the degraded command
-			// outcome visible to the aggregate/source state.
-			source.state = EAccountSourceState::Partial;
-		} else {
-			source.state = EAccountSourceState::Failed;
+			// Keep records from a non-zero status, but make the degraded
+			// command outcome visible in the aggregate.
+			state = EAccountSourceState::Partial;
 		}
-	} else if (result.parseStatus == EGitHubAuthParseStatus::Partial) {
-		source.state = EAccountSourceState::Partial;
-	} else {
-		source.state = EAccountSourceState::Failed;
+	} else if (result.ParseStatus() == EGitHubAuthParseStatus::Partial) {
+		state = EAccountSourceState::Partial;
 	}
-	return source;
+	return GhSourceResult{ state, std::move(result).TakeAccounts() };
 }
 
 } // namespace
@@ -401,34 +369,34 @@ bool GhAuthStatusRequest::IsValid() const noexcept
 
 GitHubAuthParseResult ParseGitHubAuthStatus(std::string_view json, AccountDiscoveryLimits limits)
 {
-	GitHubAuthParseResult result;
-	try {
+	// The parser owns partial records until the whole response has been
+	// classified. A thrown parse cannot publish any partially built account.
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> GitHubAuthParseResult {
+		std::vector<GitHubCliAccount> accounts;
 		if (!limits.IsValid() || json.size() > limits.maximumJsonBytes) {
-			result.status = EGitHubAuthParseStatus::Oversized;
-			return result;
+			return { EGitHubAuthParseStatus::Oversized };
 		}
 		if (!IsValidUtf8(json, false, limits.maximumJsonBytes)
-			|| !HasBoundedJsonNesting(json, limits.maximumNestingDepth)) return result;
+			|| !HasBoundedJsonNesting(json, limits.maximumNestingDepth)) return {};
 
 		JsonValue rootValue;
 		std::string parseError;
 		auto position = picojson::parse(rootValue, json.begin(), json.end(), &parseError);
 		while (position != json.end()
 			&& (*position == ' ' || *position == '\t' || *position == '\r' || *position == '\n')) ++position;
-		if (!parseError.empty() || position != json.end() || !rootValue.is<JsonObject>()) return result;
+		if (!parseError.empty() || position != json.end() || !rootValue.is<JsonObject>()) return {};
 		const auto* hostsValue = Find(rootValue.get<JsonObject>(), "hosts");
-		if (hostsValue == nullptr || !hostsValue->is<JsonObject>()) return result;
+		if (hostsValue == nullptr || !hostsValue->is<JsonObject>()) return {};
 		const auto& hosts = hostsValue->get<JsonObject>();
 		if (hosts.size() > limits.maximumHosts) {
-			result.status = EGitHubAuthParseStatus::Oversized;
-			return result;
+			return { EGitHubAuthParseStatus::Oversized };
 		}
 
 		bool malformed = false;
 		std::size_t accountCount = 0;
 		std::vector<const JsonObject::value_type*> orderedHosts;
 		orderedHosts.reserve(hosts.size());
-		for (const auto& entry : hosts) orderedHosts.push_back(&entry);
+		std::ranges::transform(hosts, std::back_inserter(orderedHosts), [](const auto& entry) { return &entry; });
 		std::ranges::sort(orderedHosts, [](const auto* left, const auto* right) {
 			const bool leftIsGitHub = left->first == "github.com";
 			const bool rightIsGitHub = right->first == "github.com";
@@ -443,28 +411,21 @@ GitHubAuthParseResult ParseGitHubAuthStatus(std::string_view json, AccountDiscov
 			}
 			const auto& records = hostValue.get<JsonArray>();
 			if (records.size() > limits.maximumAccounts - std::min(accountCount, limits.maximumAccounts)) {
-				result.status = EGitHubAuthParseStatus::Oversized;
-				result.accounts.clear();
-				return result;
+				return { EGitHubAuthParseStatus::Oversized };
 			}
 			for (const auto& record : records) {
 				++accountCount;
-				GitHubCliAccount account;
-				if (!record.is<JsonObject>()
-					|| !ParseHostAccount(hostKey, record.get<JsonObject>(), limits, account)) {
+				auto account = record.is<JsonObject>()
+					? ParseHostAccount(hostKey, record.get<JsonObject>(), limits) : std::nullopt;
+				if (!account) {
 					malformed = true;
 					continue;
 				}
-				result.accounts.emplace_back(std::move(account));
+				accounts.emplace_back(std::move(*account));
 			}
 		}
-		result.status = malformed ? EGitHubAuthParseStatus::Partial : EGitHubAuthParseStatus::Ready;
-		return result;
-	} catch (...) {
-		result.status = EGitHubAuthParseStatus::Invalid;
-		result.accounts.clear();
-		return result;
-	}
+		return { malformed ? EGitHubAuthParseStatus::Partial : EGitHubAuthParseStatus::Ready, std::move(accounts) };
+	}, [] { return GitHubAuthParseResult{}; });
 }
 
 std::vector<std::wstring> BuildGhAuthStatusArguments()
@@ -475,47 +436,75 @@ std::vector<std::wstring> BuildGhAuthStatusArguments()
 AccountDiscoverySnapshot DiscoverAccounts(const AccountDiscoveryRequest& request,
 	const AccountDiscoveryRunners& runners, HANDLE stop)
 {
-	AccountDiscoverySnapshot snapshot;
-	if (!request.IsValid()) {
-		snapshot.state = EAccountDiscoveryState::Unavailable;
-		return snapshot;
-	}
-	if (IsStopSignalled(stop)) {
-		snapshot.state = EAccountDiscoveryState::Stopped;
-		return snapshot;
-	}
+	if (!request.IsValid()) return { EAccountDiscoveryState::Unavailable };
+	if (IsStopSignalled(stop)) return {};
 
-	const auto git = ReadGitIdentity(request, runners, stop);
-	if (git.cancelled || IsStopSignalled(stop)) {
-		snapshot.state = EAccountDiscoveryState::Stopped;
-		snapshot.gitIdentity = git.identity;
-		return snapshot;
+	auto git = ReadGitIdentity(request, runners, stop);
+	if (!git) return {};
+	const auto gitState = git->state;
+	auto identity = std::move(*git).Take();
+	if (IsStopSignalled(stop)) {
+		return { EAccountDiscoveryState::Stopped, EAccountSourceState::Unavailable,
+			EAccountSourceState::Unavailable, std::move(identity) };
 	}
-	const auto gh = ReadGitHubAccounts(request, runners, stop);
-	if (gh.cancelled || IsStopSignalled(stop)) {
-		snapshot.state = EAccountDiscoveryState::Stopped;
-		snapshot.gitIdentity = git.identity;
-		snapshot.githubAccounts = gh.accounts;
-		return snapshot;
+	auto gh = ReadGitHubAccounts(request, runners, stop);
+	if (!gh) {
+		return { EAccountDiscoveryState::Stopped, EAccountSourceState::Unavailable,
+			EAccountSourceState::Unavailable, std::move(identity) };
 	}
-	snapshot.gitIdentity = git.identity;
-	snapshot.githubAccounts = gh.accounts;
-	snapshot.gitState = git.state;
-	snapshot.githubState = gh.state;
-	if (git.state == EAccountSourceState::Ready && gh.state == EAccountSourceState::Ready) {
-		snapshot.state = EAccountDiscoveryState::Ready;
-	} else if (snapshot.gitIdentity || !snapshot.githubAccounts.empty()
-		|| git.state == EAccountSourceState::Partial || gh.state == EAccountSourceState::Partial
-		|| git.state == EAccountSourceState::Failed || gh.state == EAccountSourceState::Failed
-		|| git.state == EAccountSourceState::Ready || gh.state == EAccountSourceState::Ready) {
-		snapshot.state = EAccountDiscoveryState::Partial;
-	} else {
-		snapshot.state = EAccountDiscoveryState::Unavailable;
+	const auto ghState = gh->state;
+	auto accounts = std::move(*gh).Take();
+	if (IsStopSignalled(stop)) {
+		return { EAccountDiscoveryState::Stopped, EAccountSourceState::Unavailable,
+			EAccountSourceState::Unavailable, std::move(identity), std::move(accounts) };
 	}
-	return snapshot;
+	auto state = EAccountDiscoveryState::Unavailable;
+	if (gitState == EAccountSourceState::Ready && ghState == EAccountSourceState::Ready) {
+		state = EAccountDiscoveryState::Ready;
+	} else if (identity || !accounts.empty()
+		|| gitState == EAccountSourceState::Partial || ghState == EAccountSourceState::Partial
+		|| gitState == EAccountSourceState::Failed || ghState == EAccountSourceState::Failed
+		|| gitState == EAccountSourceState::Ready || ghState == EAccountSourceState::Ready) {
+		state = EAccountDiscoveryState::Partial;
+	}
+	return { state, gitState, ghState, std::move(identity), std::move(accounts) };
 }
 
-AccountDiscoveryService::AccountDiscoveryService(AccountDiscoveryFunction discover,
+// One stable callback context owns the event, the current request and the
+// publication lock until the external stop owner has joined the native worker.
+class AccountDiscoveryService::RefreshWorker final {
+public:
+	RefreshWorker(AccountDiscoveryFunction discover, AccountDiscoveryRequest defaults);
+	~RefreshWorker();
+	RefreshWorker(const RefreshWorker&) = delete;
+	RefreshWorker& operator=(const RefreshWorker&) = delete;
+
+	EAccountRefreshResult RequestRefresh(std::wstring workingDirectory);
+	AccountDiscoverySnapshot Snapshot();
+	bool GitHubCliExecutableMissing();
+	void Stop() noexcept;
+
+private:
+	std::uint64_t NextRevisionLocked() noexcept;
+	void Discover() noexcept;
+	void PublishWorkerResult(AccountDiscoverySnapshot result) noexcept;
+
+	const AccountDiscoveryFunction m_discover;
+	const AccountDiscoveryRequest m_defaults;
+	std::mutex m_mutex;
+	std::condition_variable m_condition;
+	std::optional<AccountDiscoveryRequest> m_request;
+	std::thread::id m_workerId{};
+	HANDLE m_stopEvent{};
+	AccountDiscoverySnapshot m_snapshot;
+	bool m_workerRunning{};
+	bool m_stopJoining{};
+	bool m_stopping{};
+	std::uint64_t m_revision{};
+	platform::foundation::CNativeWorkerThread m_worker;
+};
+
+AccountDiscoveryService::RefreshWorker::RefreshWorker(AccountDiscoveryFunction discover,
 	AccountDiscoveryRequest defaults)
 	: m_discover(discover ? std::move(discover)
 		: AccountDiscoveryFunction([](const AccountDiscoveryRequest& request, HANDLE stop) {
@@ -523,11 +512,10 @@ AccountDiscoveryService::AccountDiscoveryService(AccountDiscoveryFunction discov
 		}))
 	, m_defaults(std::move(defaults))
 {
-	m_snapshot.state = EAccountDiscoveryState::Stopped;
 	m_stopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
 }
 
-AccountDiscoveryService::~AccountDiscoveryService()
+AccountDiscoveryService::RefreshWorker::~RefreshWorker()
 {
 	Stop();
 	if (m_stopEvent != nullptr) {
@@ -536,101 +524,98 @@ AccountDiscoveryService::~AccountDiscoveryService()
 	}
 }
 
-std::uint64_t AccountDiscoveryService::NextRevisionLocked() noexcept
+std::uint64_t AccountDiscoveryService::RefreshWorker::NextRevisionLocked() noexcept
 {
 	if (m_revision != (std::numeric_limits<std::uint64_t>::max)()) ++m_revision;
 	return m_revision;
 }
 
-void AccountDiscoveryService::PublishWorkerResult(AccountDiscoverySnapshot result) noexcept
+void AccountDiscoveryService::RefreshWorker::PublishWorkerResult(AccountDiscoverySnapshot result) noexcept
 {
 	std::lock_guard lock(m_mutex);
 	m_workerRunning = false;
 	if (!m_stopping) {
-		if (result.state == EAccountDiscoveryState::Loading
-			|| result.state == EAccountDiscoveryState::Stopped) {
-			result.state = EAccountDiscoveryState::Unavailable;
+		if (result.m_state == EAccountDiscoveryState::Loading
+			|| result.m_state == EAccountDiscoveryState::Stopped) {
+			result.m_state = EAccountDiscoveryState::Unavailable;
 		}
-		result.revision = NextRevisionLocked();
+		result.m_revision = NextRevisionLocked();
 		m_snapshot = std::move(result);
 	}
 	m_condition.notify_all();
 }
 
-EAccountRefreshResult AccountDiscoveryService::RequestRefresh(std::wstring workingDirectory)
+EAccountRefreshResult AccountDiscoveryService::RefreshWorker::RequestRefresh(std::wstring workingDirectory)
 {
 	std::unique_lock lock(m_mutex);
 	if (m_stopping || m_stopJoining) return EAccountRefreshResult::RejectedStopped;
 	if (m_workerRunning) return EAccountRefreshResult::AlreadyInFlight;
 	if (workingDirectory.empty()) {
-		m_snapshot = {};
-		m_snapshot.state = EAccountDiscoveryState::Unavailable;
-		m_snapshot.revision = NextRevisionLocked();
+		m_snapshot = AccountDiscoverySnapshot{ EAccountDiscoveryState::Unavailable };
+		m_snapshot.m_revision = NextRevisionLocked();
 		return EAccountRefreshResult::InvalidRequest;
 	}
-	if (m_worker.joinable()) {
-		m_worker.join();
+	if (m_worker.Started()) {
+		(void)m_worker.Join();
 		m_workerId = {};
 	}
 	if (m_stopEvent == nullptr || !::ResetEvent(m_stopEvent)) {
-		m_snapshot = {};
-		m_snapshot.state = EAccountDiscoveryState::Unavailable;
-		m_snapshot.revision = NextRevisionLocked();
+		m_snapshot = AccountDiscoverySnapshot{ EAccountDiscoveryState::Unavailable };
+		m_snapshot.m_revision = NextRevisionLocked();
 		return EAccountRefreshResult::Unavailable;
 	}
-	AccountDiscoveryRequest request = m_defaults;
-	request.workingDirectory = std::move(workingDirectory);
-	if (!request.IsValid()) {
-		m_snapshot = {};
-		m_snapshot.state = EAccountDiscoveryState::Unavailable;
-		m_snapshot.revision = NextRevisionLocked();
+	m_request.emplace(std::move(workingDirectory), m_defaults.timeoutMilliseconds,
+		m_defaults.maximumOutputBytes, m_defaults.limits);
+	if (!m_request->IsValid()) {
+		m_snapshot = AccountDiscoverySnapshot{ EAccountDiscoveryState::Unavailable };
+		m_snapshot.m_revision = NextRevisionLocked();
 		return EAccountRefreshResult::InvalidRequest;
 	}
-	m_snapshot = {};
-	m_snapshot.state = EAccountDiscoveryState::Loading;
-	m_snapshot.gitState = EAccountSourceState::Loading;
-	m_snapshot.githubState = EAccountSourceState::Loading;
-	m_snapshot.revision = NextRevisionLocked();
+	m_snapshot = AccountDiscoverySnapshot{ EAccountDiscoveryState::Loading,
+		EAccountSourceState::Loading, EAccountSourceState::Loading };
+	m_snapshot.m_revision = NextRevisionLocked();
 	m_workerRunning = true;
-	try {
-		m_worker = std::thread([this, request = std::move(request), stop = m_stopEvent]() mutable {
-			AccountDiscoverySnapshot result;
-			try {
-				result = m_discover(request, stop);
-			} catch (...) {
-				result.state = EAccountDiscoveryState::Unavailable;
-			}
-			PublishWorkerResult(std::move(result));
-		});
-		m_workerId = m_worker.get_id();
-	} catch (...) {
+	if (!platform::foundation::CallbackBoundary::Try([this] {
+		m_worker = platform::foundation::CNativeWorkerThread::Start<
+			RefreshWorker, &RefreshWorker::Discover>(this);
+	})) {
 		m_workerRunning = false;
 		m_workerId = {};
-		m_snapshot = {};
-		m_snapshot.state = EAccountDiscoveryState::Unavailable;
-		m_snapshot.revision = NextRevisionLocked();
+		m_snapshot = AccountDiscoverySnapshot{ EAccountDiscoveryState::Unavailable };
+		m_snapshot.m_revision = NextRevisionLocked();
 		return EAccountRefreshResult::Unavailable;
 	}
 	return EAccountRefreshResult::Started;
 }
 
-AccountDiscoverySnapshot AccountDiscoveryService::Snapshot() const
+void AccountDiscoveryService::RefreshWorker::Discover() noexcept
+{
+	{
+		std::lock_guard lock(m_mutex);
+		m_workerId = std::this_thread::get_id();
+	}
+	PublishWorkerResult(platform::foundation::CallbackBoundary::Invoke([&] {
+		return m_discover(*m_request, m_stopEvent);
+	}, []() noexcept { return AccountDiscoverySnapshot{ EAccountDiscoveryState::Unavailable }; }));
+}
+
+AccountDiscoverySnapshot AccountDiscoveryService::RefreshWorker::Snapshot()
 {
 	std::lock_guard lock(m_mutex);
 	return m_snapshot;
 }
 
-bool AccountDiscoveryService::GitHubCliExecutableMissing() const
+bool AccountDiscoveryService::RefreshWorker::GitHubCliExecutableMissing()
 {
 	std::lock_guard lock(m_mutex);
-	return m_snapshot.state != EAccountDiscoveryState::Loading
-		&& m_snapshot.state != EAccountDiscoveryState::Stopped
-		&& m_snapshot.githubState == EAccountSourceState::NotInstalled;
+	return m_snapshot.State() != EAccountDiscoveryState::Loading
+		&& m_snapshot.State() != EAccountDiscoveryState::Stopped
+		&& m_snapshot.GitHubState() == EAccountSourceState::NotInstalled;
 }
 
-void AccountDiscoveryService::Stop() noexcept
+void AccountDiscoveryService::RefreshWorker::Stop() noexcept
 {
-	std::thread worker;
+	platform::foundation::CNativeWorkerThread worker;
 	{
 		std::unique_lock lock(m_mutex);
 		if (m_stopJoining) {
@@ -647,8 +632,7 @@ void AccountDiscoveryService::Stop() noexcept
 		m_stopping = true;
 		if (m_stopEvent != nullptr) (void)::SetEvent(m_stopEvent);
 		m_snapshot = {};
-		m_snapshot.state = EAccountDiscoveryState::Stopped;
-		m_snapshot.revision = NextRevisionLocked();
+		m_snapshot.m_revision = NextRevisionLocked();
 		if (m_workerRunning && m_workerId == std::this_thread::get_id()) {
 			// A discovery callback owns no service listener, but an injected test
 			// callback may still request Stop reentrantly. A thread cannot join
@@ -659,7 +643,7 @@ void AccountDiscoveryService::Stop() noexcept
 		}
 		worker = std::move(m_worker);
 	}
-	if (worker.joinable()) worker.join();
+	if (worker.Started()) (void)worker.Join();
 	{
 		std::lock_guard lock(m_mutex);
 		m_workerRunning = false;
@@ -667,6 +651,44 @@ void AccountDiscoveryService::Stop() noexcept
 		m_stopJoining = false;
 	}
 	m_condition.notify_all();
+}
+
+AccountDiscoveryService::AccountDiscoveryService()
+	: AccountDiscoveryService({}, {})
+{
+}
+
+AccountDiscoveryService::AccountDiscoveryService(AccountDiscoveryFunction discover)
+	: AccountDiscoveryService(std::move(discover), {})
+{
+}
+
+AccountDiscoveryService::AccountDiscoveryService(AccountDiscoveryFunction discover,
+	AccountDiscoveryRequest defaults)
+	: m_worker(std::make_unique<RefreshWorker>(std::move(discover), std::move(defaults)))
+{
+}
+
+AccountDiscoveryService::~AccountDiscoveryService() = default;
+
+EAccountRefreshResult AccountDiscoveryService::RequestRefresh(std::wstring workingDirectory)
+{
+	return m_worker->RequestRefresh(std::move(workingDirectory));
+}
+
+AccountDiscoverySnapshot AccountDiscoveryService::Snapshot() const
+{
+	return m_worker->Snapshot();
+}
+
+bool AccountDiscoveryService::GitHubCliExecutableMissing() const
+{
+	return m_worker->GitHubCliExecutableMissing();
+}
+
+void AccountDiscoveryService::Stop() noexcept
+{
+	m_worker->Stop();
 }
 
 } // namespace workbench::account

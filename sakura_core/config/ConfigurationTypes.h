@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -56,15 +57,15 @@ public:
 	using Storage = std::variant<std::monostate, bool, std::int64_t, double, std::wstring, Array, Object>;
 
 	ConfigurationValue() = default;
-	ConfigurationValue(std::nullptr_t) noexcept : m_value(std::monostate{}) {}
-	ConfigurationValue(bool value) : m_value(value) {}
-	ConfigurationValue(std::int64_t value) : m_value(value) {}
-	ConfigurationValue(int value) : m_value(static_cast<std::int64_t>(value)) {}
-	ConfigurationValue(double value) : m_value(value) {}
-	ConfigurationValue(const wchar_t* value) : m_value(std::wstring(value)) {}
-	ConfigurationValue(std::wstring value) : m_value(std::move(value)) {}
-	ConfigurationValue(Array value) : m_value(std::move(value)) {}
-	ConfigurationValue(Object value) : m_value(std::move(value)) {}
+	explicit ConfigurationValue(std::nullptr_t) noexcept : m_value(std::monostate{}) {}
+	explicit ConfigurationValue(bool value) : m_value(value) {}
+	explicit ConfigurationValue(std::int64_t value) : m_value(value) {}
+	explicit ConfigurationValue(int value) : m_value(static_cast<std::int64_t>(value)) {}
+	explicit ConfigurationValue(double value) : m_value(value) {}
+	explicit ConfigurationValue(const wchar_t* value) : m_value(std::wstring(value)) {}
+	explicit ConfigurationValue(std::wstring value) : m_value(std::move(value)) {}
+	explicit ConfigurationValue(Array value) : m_value(std::move(value)) {}
+	explicit ConfigurationValue(Object value) : m_value(std::move(value)) {}
 
 	const Storage& Value() const noexcept { return m_value; }
 	bool IsValid() const noexcept;
@@ -79,10 +80,10 @@ private:
 //! Public target identity. URI values deliberately remain URI values, rather
 //! than filesystem paths, so non-file workspaces are supported as well.
 struct ConfigurationTarget final {
-	std::wstring profileId;
-	std::optional<platform::uri::Uri> workspaceUri;
-	std::optional<platform::uri::Uri> folderUri;
-	std::optional<std::wstring> languageId;
+	const std::wstring profileId;
+	const std::optional<platform::uri::Uri> workspaceUri;
+	const std::optional<platform::uri::Uri> folderUri;
+	const std::optional<std::wstring> languageId;
 };
 
 //! A schema entry. Keys are canonical dotted ASCII identifiers.
@@ -102,129 +103,138 @@ enum class EConfigurationValueKind : std::uint8_t {
 //! while the service lock is held.  The array fields describe a bounded array
 //! whose members are strings when arrayItemsMustBeStrings is set.
 struct ConfigurationValueConstraint final {
-	EConfigurationValueKind kind = EConfigurationValueKind::Any;
-	std::optional<std::size_t> maximumStringLength;
-	std::vector<std::wstring> allowedStringValues;
-	std::optional<std::int64_t> minimumInteger;
-	std::optional<std::int64_t> maximumInteger;
-	std::optional<std::size_t> maximumArrayLength;
-	bool arrayItemsMustBeStrings = false;
-	std::optional<std::size_t> maximumArrayItemStringLength;
+	const EConfigurationValueKind kind = EConfigurationValueKind::Any;
+	const std::optional<std::size_t> maximumStringLength;
+	const std::vector<std::wstring> allowedStringValues;
+	const std::optional<std::int64_t> minimumInteger;
+	const std::optional<std::int64_t> maximumInteger;
+	const std::optional<std::size_t> maximumArrayLength;
+	const bool arrayItemsMustBeStrings = false;
+	const std::optional<std::size_t> maximumArrayItemStringLength;
 };
 
 struct ConfigurationDescriptor final {
-	std::string key;
-	ConfigurationValue defaultValue;
-	std::vector<EConfigurationScope> permittedScopes;
-	ConfigurationValueConstraint valueConstraint;
+	const std::string key;
+	const ConfigurationValue defaultValue;
+	const std::vector<EConfigurationScope> permittedScopes;
+	const ConfigurationValueConstraint valueConstraint;
 };
 
 //! Identifies one replaceable source at a configuration scope.
 struct ConfigurationSource final {
-	EConfigurationScope scope = EConfigurationScope::Application;
-	ConfigurationTarget target;
-	std::string sourceId;
+	const EConfigurationScope scope = EConfigurationScope::Application;
+	const ConfigurationTarget target;
+	const std::string sourceId;
 	// Higher values win within one scope/layer. Equal priorities are ordered by
 	// sourceId, so writes never alter layer precedence as a side effect.
-	std::int32_t priority = 0;
+	const std::int32_t priority = 0;
 };
 
 struct ConfigurationEntry final {
-	std::string key;
-	ConfigurationValue value;
+	const std::string key;
+	const ConfigurationValue value;
 };
 
 //! The write request removes the key when value is empty.
 struct ConfigurationUpdate final {
-	ConfigurationSource source;
-	std::string key;
-	std::optional<ConfigurationValue> value;
-	std::string operationId;
-	std::optional<std::uint64_t> expectedRevision;
+	const ConfigurationSource source;
+	const std::string key;
+	const std::optional<ConfigurationValue> value;
+	const std::string operationId;
+	const std::optional<std::uint64_t> expectedRevision;
 };
 
 struct ConfigurationReplaceSource final {
-	ConfigurationSource source;
-	std::vector<ConfigurationEntry> entries;
-	std::string operationId;
-	std::optional<std::uint64_t> expectedRevision;
+	const ConfigurationSource source;
+	const std::vector<ConfigurationEntry> entries;
+	const std::string operationId;
+	const std::optional<std::uint64_t> expectedRevision;
 };
 
 //! One source replacement within an atomic multi-source transaction. A
 //! settings.json document uses this to commit its base layer and every
 //! language override as one semantic change.
-struct ConfigurationSourceReplacement final {
-	ConfigurationSource source;
-	std::vector<ConfigurationEntry> entries;
-	std::optional<std::uint64_t> expectedRevision;
+class ConfigurationSourceReplacement final {
+public:
+	ConfigurationSourceReplacement(const ConfigurationSource& origin, std::vector<ConfigurationEntry> entries,
+		std::optional<std::uint64_t> expected = {})
+		: source(origin), expectedRevision(expected), m_entries(std::move(entries)) {}
+
+	const ConfigurationSource source;
+	const std::optional<std::uint64_t> expectedRevision;
+	[[nodiscard]] const auto& Entries() const noexcept { return m_entries; }
+
+private:
+	// Keep the vector movable when a parser collects multiple override layers.
+	std::vector<ConfigurationEntry> m_entries;
 };
 
 struct ConfigurationReplaceSources final {
-	std::vector<ConfigurationSourceReplacement> replacements;
-	std::string operationId;
+	const std::vector<ConfigurationSourceReplacement> replacements;
+	const std::string operationId;
 };
 
 struct ConfigurationResult final {
-	EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
-	std::uint64_t revision = 0;
-	std::string diagnostic;
+	const EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
+	const std::uint64_t revision = 0;
+	const std::string diagnostic;
 };
 
 struct ConfigurationSourceRevision final {
-	ConfigurationSource source;
-	std::uint64_t revision = 0;
+	const ConfigurationSource source;
+	const std::uint64_t revision = 0;
 };
 
 //! Terminal result for an all-or-nothing multi-source replacement. Revisions
 //! are returned in request order, including unchanged sources.
 struct ConfigurationBatchResult final {
-	EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
-	std::vector<ConfigurationSourceRevision> revisions;
-	std::string diagnostic;
+	const EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
+	const std::vector<ConfigurationSourceRevision> revisions;
+	const std::string diagnostic;
 };
 
 struct ConfigurationLookupResult final {
-	EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
-	std::optional<ConfigurationValue> value;
-	std::string diagnostic;
+	const EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
+	const std::optional<ConfigurationValue> value;
+	const std::string diagnostic;
 };
 
 //! A coherent set of effective values from one committed service revision.
 //! Values retain the caller's request order, including duplicate keys.
 struct ConfigurationReadSnapshot final {
-	std::uint64_t revision = 0;
-	std::vector<ConfigurationValue> values;
+	const std::uint64_t revision = 0;
+	const std::vector<ConfigurationValue> values;
 };
 
 //! Result of an all-or-nothing multi-key configuration read. A failed read
 //! never returns a partial snapshot.
 struct ConfigurationReadSnapshotResult final {
-	EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
-	std::optional<ConfigurationReadSnapshot> snapshot;
-	std::string diagnostic;
+	const EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
+	const std::shared_ptr<const ConfigurationReadSnapshot> snapshot;
+	const std::string diagnostic;
 };
 
 //! One contribution considered by Inspect, in low-to-high precedence order.
 struct ConfigurationProvenance final {
-	EConfigurationScope scope = EConfigurationScope::Default;
-	std::string sourceId;
-	std::uint64_t revision = 0;
-	ConfigurationValue value;
-	std::int32_t priority = 0;
+	const EConfigurationScope scope = EConfigurationScope::Default;
+	const std::string sourceId;
+	const std::uint64_t revision = 0;
+	const ConfigurationValue value;
+	const std::int32_t priority = 0;
 };
 
 struct ConfigurationInspection final {
-	EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
-	std::optional<ConfigurationValue> effectiveValue;
-	std::vector<ConfigurationProvenance> provenance;
-	std::string diagnostic;
+	const EConfigurationOutcome outcome = EConfigurationOutcome::Unsupported;
+	const std::optional<ConfigurationValue> effectiveValue;
+	const std::vector<ConfigurationProvenance> provenance;
+	const std::string diagnostic;
 };
 
 struct ConfigurationChange final {
-	std::string key;
-	ConfigurationTarget target;
-	ConfigurationValue previousValue;
-	ConfigurationValue effectiveValue;
+	const std::string key;
+	const ConfigurationTarget target;
+	const ConfigurationValue previousValue;
+	const ConfigurationValue effectiveValue;
 };
 
 using ConfigurationListener = std::function<void(const std::vector<ConfigurationChange>&)>;

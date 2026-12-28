@@ -32,10 +32,8 @@ class CFuncInfo;
 //@date 2002.04.01 YAZAKI 深さ導入
 class CFuncInfo {
 	public:
-		CFuncInfo( CLogicInt nFuncLineCRLF, CLogicInt nFuncColCRLF,
-				   CLayoutInt nFuncLineLAYOUT, CLayoutInt nFuncColLAYOUT,
-				   const WCHAR* pszFuncName, const WCHAR* pszFileName,
-				   int nInfo );	/* CFuncInfoクラス構築 */
+		CFuncInfo(CLogicInt line, CLogicInt column, CLayoutInt layoutLine, CLayoutInt layoutColumn,
+			const WCHAR* name, const WCHAR* file, int info, int depth = 0);
 		~CFuncInfo();	/* CFuncInfoクラス消滅 */
 
 		//! クリップボードに追加する要素か？
@@ -44,14 +42,14 @@ class CFuncInfo {
 			return ( FUNCINFO_NOCLIPTEXT != ( m_nInfo & FUNCINFO_NOCLIPTEXT ) );
 		}
 
-//	private:
-		CLogicInt	m_nFuncLineCRLF;	/*!< 関数のある行(CRLF単位) */
-		CLayoutInt	m_nFuncLineLAYOUT;	/*!< 関数のある行(折り返し単位) */
-		CLogicInt	m_nFuncColCRLF;		/*!< 関数のある桁(CRLF単位) */
-		CLayoutInt	m_nFuncColLAYOUT;	/*!< 関数のある桁(折り返し単位) */
-		CNativeW	m_cmemFuncName;	/*!< 関数名 */
-		CNativeW	m_cmemFileName;	/*!< ファイル名 */
-		int			m_nInfo;		/*!< 付加情報 */
-		int			m_nDepth;		/*!< 深さ */
+		// 解析結果は深さを含めて構築時に確定し、公開後は変更しない。
+		const CLogicInt	m_nFuncLineCRLF;	/*!< 関数のある行(CRLF単位) */
+		const CLayoutInt	m_nFuncLineLAYOUT;	/*!< 関数のある行(折り返し単位) */
+		const CLogicInt	m_nFuncColCRLF;		/*!< 関数のある桁(CRLF単位) */
+		const CLayoutInt	m_nFuncColLAYOUT;	/*!< 関数のある桁(折り返し単位) */
+		const CNativeW	m_cmemFuncName;	/*!< 関数名 */
+		const CNativeW	m_cmemFileName;	/*!< ファイル名 */
+		const int			m_nInfo;		/*!< 付加情報 */
+		const int			m_nDepth;		/*!< 深さ */
 };
 #endif /* SAKURA_CFUNCINFO_9A6DFB84_EFEE_4E20_8E60_9F6F4D83B93C_H_ */

@@ -5,18 +5,22 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "util/WindowTimer.h"
+#include "cxx/ResourceHolder.hpp"
 
 #include "workbench/search/CSearchWorkbenchTool.h"
 
 #include "remote/development/RemoteDevelopment.h"
 #include "remote/development/RemoteReplace.h"
+#include "remote/development/RemoteNativeSearch.h"
 #include "remote/identity/RemoteIdentity.h"
 #include "theme/CThemeService.h"
 #include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
 #include "workbench/rendering/LatestOnlyMailbox.h"
-#include "workbench/WorkerRetirementService.h"
+#include "workbench/RetiringWorker.h"
 #include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/CSetiFont.h"
 #include "workbench/IconMetrics.h"
@@ -36,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,11 +62,11 @@ constexpr int kQueryControlId = 1;
 constexpr int kReplaceControlId = 2;
 constexpr int kListControlId = 3;
 
-void ScrollListByWheel(HWND list, WPARAM wParam, int& wheelRemainder)
+void ScrollListByWheel(cxx::WindowMessage::Handle list, int delta, int& wheelRemainder)
 {
 	const int count = static_cast<int>(::SendMessageW(list, LB_GETCOUNT, 0, 0));
 	if (count <= 0) return;
-	const int accumulatedDelta = wheelRemainder + GET_WHEEL_DELTA_WPARAM(wParam);
+	const int accumulatedDelta = wheelRemainder + delta;
 	const int notches = accumulatedDelta / WHEEL_DELTA;
 	wheelRemainder = accumulatedDelta % WHEEL_DELTA;
 	if (notches == 0) return;
@@ -83,7 +88,7 @@ void ScrollListByWheel(HWND list, WPARAM wParam, int& wheelRemainder)
 	const int top = static_cast<int>(::SendMessageW(list, LB_GETTOPINDEX, 0, 0));
 	const int next = static_cast<int>(std::clamp(static_cast<long long>(top) + rows,
 		0LL, static_cast<long long>(count - 1)));
-	if (next != top) (void)::SendMessageW(list, LB_SETTOPINDEX, static_cast<WPARAM>(next), 0);
+	if (next != top) cxx::WindowMessage::Send<void>(list, LB_SETTOPINDEX, next);
 }
 
 //! `.search-widgets-container` from VS Code 1.134.0.
@@ -209,25 +214,7 @@ void DrawSearchIcon(HDC dc, std::wstring_view name, const RECT& rect, COLORREF c
 {
 	if (dc == nullptr || rect.right <= rect.left || rect.bottom <= rect.top) return;
 	const auto icon = icons::ResolveThemeIcon(name, icons::CCodiconFont::Instance().FaceName());
-	if (icon.font && !icon.fontIcon.glyph.empty()) {
-		const HFONT glyphFont = icons::CreateLabelRunGlyphFont(icon.fontIcon.faceName,
-			std::max(1, static_cast<int>(rect.bottom - rect.top)));
-		if (glyphFont != nullptr) {
-			const HGDIOBJ previous = ::SelectObject(dc, glyphFont);
-			const int previousMode = ::SetBkMode(dc, TRANSPARENT);
-			const COLORREF previousColor = ::SetTextColor(dc, color);
-			RECT glyph = rect;
-			::DrawTextW(dc, icon.fontIcon.glyph.c_str(), static_cast<int>(icon.fontIcon.glyph.size()),
-				&glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-			::SetTextColor(dc, previousColor);
-			::SetBkMode(dc, previousMode);
-			::SelectObject(dc, previous);
-			::DeleteObject(glyphFont);
-		}
-		return;
-	}
-	icons::codicons::Draw(dc, icons::IconRect{ rect.left, rect.top, rect.right, rect.bottom },
-		icon.builtin, color);
+	icons::PaintStandaloneIcon(dc, rect, color, icon, std::max(1, static_cast<int>(rect.bottom - rect.top)));
 }
 
 //! The same file icon the Explorer draws, for the same reason the SCM view draws it.
@@ -265,7 +252,7 @@ void FrameRectangle(HDC dc, const RECT& rect, COLORREF color)
 //! Queue a repaint without asking USER to erase the class background first.
 //! Every Search surface paints its own background, so an erase pass only exposes
 //! a blank intermediate frame while child windows are being repositioned.
-void QueueNoEraseInvalidate(HWND window, const RECT* region = nullptr) noexcept
+void QueueNoEraseInvalidate(cxx::WindowMessage::Handle window, const RECT* region = nullptr) noexcept
 {
 	if (window != nullptr) ::InvalidateRect(window, region, FALSE);
 }
@@ -300,51 +287,126 @@ enum class EToggle : std::uint8_t { None, MatchCase, WholeWord, UseRegex, Preser
 
 //! The worker's request. A generation makes a superseded search abandon itself.
 struct WorkerRequest final {
-	std::wstring root;
-	SearchQuery query;
-	std::uint64_t generation = 0;
+	WorkerRequest(std::wstring directory, SearchQuery pattern, std::uint64_t revision) noexcept
+		: root(std::move(directory)), query(std::move(pattern)), generation(revision) {}
+
+	const std::wstring root;
+	const SearchQuery query;
+	const std::uint64_t generation;
 };
 
-//! One completed search held by the depth-one result mailbox.
-struct WorkerResult final {
-	explicit WorkerResult(WorkerRequest value) : request(std::move(value)) {}
-	const WorkerRequest request;
-	SearchResults results;
-};
+// The UI supplies the request and output slot together. The worker writes
+// only while it owns the envelope. A taken result retains its exact request.
+class WorkerResult final {
+public:
+	explicit WorkerResult(std::unique_ptr<const WorkerRequest> request) noexcept : m_request(std::move(request)) {}
+	[[nodiscard]] const WorkerRequest& Request() const noexcept { return *m_request; }
 
-//! Everything shared between the window thread and the search worker.
-struct SharedState final {
-	std::mutex mutex;
-	WorkerRequest pending;
-	bool hasPending = false;
-	std::atomic<std::uint64_t> generation{ 0 };
-	std::atomic<bool> stopping{ false };
-	HANDLE wake{};
-	HANDLE stop{};
-	//! The window is cleared before the tool closes, so a late post is dropped
-	//! rather than delivered to a destroyed HWND.
-	std::mutex windowMutex;
-	HWND window{};
-	workbench::rendering::LatestOnlyMailbox<std::unique_ptr<WorkerResult>> results;
-
-	~SharedState() noexcept
+	template<class Cancellation>
+	void Run(const Cancellation& cancelled) noexcept
 	{
-		if (stop != nullptr) {
-			::CloseHandle(stop);
-			stop = nullptr;
-		}
-		if (wake != nullptr) {
-			::CloseHandle(wake);
-			wake = nullptr;
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			m_results = RunWorkspaceSearch(m_request->root, m_request->query, cancelled);
+		})) m_results.Finish(ESearchCompletion::Cancelled);
+	}
+
+	void Accept(std::unique_ptr<const WorkerRequest>& request, SearchResults& results) && noexcept
+	{
+		request = std::move(m_request);
+		results = std::move(m_results);
+	}
+
+private:
+	std::unique_ptr<const WorkerRequest> m_request;
+	SearchResults m_results;
+};
+
+// One generation fences the submitted search, its pending answer and the
+// remote reply. The worker never holds the gate during filesystem reads.
+class SharedState final {
+public:
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
+
+	[[nodiscard]] bool Open(cxx::WindowMessage::Handle window)
+	{
+		m_wake.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+		m_stop.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+		if (!m_wake || !m_stop) return false;
+		m_window = window;
+		m_results.Open();
+		return true;
+	}
+
+	void Close()
+	{
+		const std::lock_guard lock(m_mutex);
+		m_stopping.store(true, std::memory_order_release);
+		m_window = nullptr;
+		m_pending.reset();
+		m_results.Close();
+		if (m_stop) ::SetEvent(m_stop.get());
+	}
+
+	void Invalidate()
+	{
+		const std::lock_guard lock(m_mutex);
+		m_generation.fetch_add(1, std::memory_order_acq_rel);
+		m_pending.reset();
+		m_results.CancelWakeAndDiscard();
+	}
+
+	[[nodiscard]] bool Submit(const std::wstring& root, const SearchQuery& query, std::uint64_t generation)
+	{
+		auto next = std::make_unique<WorkerResult>(
+			std::make_unique<const WorkerRequest>(root, query.PatternOnly(), generation));
+		const std::lock_guard lock(m_mutex);
+		if (!m_window || generation != Generation()) return false;
+		m_pending = std::move(next);
+		if (::SetEvent(m_wake.get())) return true;
+		m_pending.reset();
+		return false;
+	}
+
+	[[nodiscard]] std::unique_ptr<WorkerResult> Take()
+	{
+		const std::lock_guard lock(m_mutex);
+		auto result = m_results.Take();
+		return result ? std::move(*result) : nullptr;
+	}
+
+	void Run()
+	{
+		const HANDLE handles[]{ m_stop.get(), m_wake.get() };
+		while (::WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+			std::unique_ptr<WorkerResult> result;
+			{
+				const std::lock_guard lock(m_mutex);
+				result = std::move(m_pending);
+			}
+			if (!result) continue;
+			const auto generation = result->Request().generation;
+			result->Run([this, generation] {
+				return m_stopping.load(std::memory_order_acquire) || Generation() != generation;
+			});
+			const std::lock_guard lock(m_mutex);
+			if (!m_window || Generation() != generation) continue;
+			const auto published = m_results.Publish(std::move(result));
+			if (published.wakeRequired && !::PostMessageW(m_window, kResultMessage, 0, 0)) {
+				m_results.CancelWakeAndDiscard();
+			}
 		}
 	}
-};
 
-bool SameSearchPattern(const SearchQuery& left, const SearchQuery& right) noexcept
-{
-	return left.text == right.text && left.matchCase == right.matchCase
-		&& left.wholeWord == right.wholeWord && left.useRegex == right.useRegex;
-}
+private:
+	std::mutex m_mutex;
+	std::unique_ptr<WorkerResult> m_pending;
+	std::atomic<std::uint64_t> m_generation{ 0 };
+	std::atomic<bool> m_stopping{ false };
+	cxx::ResourceHolder<&::CloseHandle> m_wake;
+	cxx::ResourceHolder<&::CloseHandle> m_stop;
+	cxx::WindowMessage::Handle m_window{};
+	workbench::rendering::LatestOnlyMailbox<std::unique_ptr<WorkerResult>> m_results;
+};
 
 bool EnsureClass(HINSTANCE instance);
 
@@ -363,6 +425,8 @@ struct CSearchWorkbenchTool::Impl {
 			const std::wstring path;
 			const std::wstring uri;
 			const std::size_t changes{};
+			const std::size_t selected{};
+			const bool native{};
 		};
 		const std::vector<Expected> expected;
 		const bool batch{};
@@ -371,9 +435,22 @@ struct CSearchWorkbenchTool::Impl {
 		bool stopping{};
 	};
 	struct RemoteSearch {
+	private:
+		friend struct Impl;
+		friend class CSearchWorkbenchTool;
 		Impl* owner{};
 		std::uint64_t epoch{};
 		SearchRemoteOperations operations;
+		std::weak_ptr<remote::RemoteNativeSearch> native;
+		bool usingNative = false;
+		void CancelSearch()
+		{
+			const auto id = std::exchange(operation, 0);
+			if (!id) return;
+			if (usingNative) {
+				if (const auto evaluator = native.lock()) evaluator->Cancel(id);
+			} else if (operations.cancel) operations.cancel(id);
+		}
 		RemoteMatchActivationCallback activate;
 		std::uint64_t operation{};
 		RemoteNotice notice{};
@@ -387,12 +464,19 @@ struct CSearchWorkbenchTool::Impl {
 		bool confirming{};
 		std::wstring writeStatus;
 		bool writeFailed{};
+
+		[[nodiscard]] bool OwnsWrite(const std::shared_ptr<RemoteWrite>& write) const noexcept
+		{
+			return owner && writing == write;
+		}
 	};
+private:
+	friend class CSearchWorkbenchTool;
 	std::shared_ptr<RemoteSearch> remoteSearch;
-	HWND window{};
-	HWND query{};
-	HWND replace{};
-	HWND list{};
+	cxx::WindowMessage::Handle window{};
+	cxx::WindowMessage::Handle query{};
+	cxx::WindowMessage::Handle replace{};
+	cxx::WindowMessage::Handle list{};
 	controls::COverlayScrollbar scrollbar;
 	//! Persistent composition targets. They are UI-thread-owned and only publish
 	//! completed pixels to the native target during WM_PAINT/WM_DRAWITEM.
@@ -402,7 +486,7 @@ struct CSearchWorkbenchTool::Impl {
 	unsigned int dpi{ 96 };
 	theme::CThemeFont font;
 	//! Cached `TEXTMETRICW::tmHeight` for `font`; zero means "not measured yet".
-	mutable int inputLineHeight{};
+	int inputLineHeight{};
 	theme::ThemePalette palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	std::wstring root;
 	SearchQuery model;
@@ -411,12 +495,12 @@ struct CSearchWorkbenchTool::Impl {
 	bool active{};
 	bool closed{};
 	bool searching{};
-	bool debouncePending{};
 	SearchResults results;
 private:
-	std::optional<WorkerRequest> acceptedRequest;
+	sakura::win32::WindowTimer debounceTimer;
+	workbench::RetiringWorker worker;
+	std::unique_ptr<const WorkerRequest> acceptedRequest;
 	std::unique_ptr<const SearchViewTexts> texts = std::make_unique<SearchViewTexts>();
-public:
 	std::unordered_set<std::wstring> collapsedFiles;
 	std::vector<Row> rows;
 	int hoverRow{ -1 };
@@ -430,9 +514,7 @@ public:
 	std::wstring statusText;
 	MatchActivationCallback activateMatch;
 	FilesChangedCallback filesChanged;
-	std::shared_ptr<SharedState> shared = std::make_shared<SharedState>();
-	std::thread worker;
-	std::optional<workbench::WorkerRetirementService::Reservation> workerRetirement;
+	const std::shared_ptr<SharedState> shared = std::make_shared<SharedState>();
 
 	// --- geometry -------------------------------------------------------------
 
@@ -455,10 +537,9 @@ public:
 	//! `Layout` signals by clearing the cache.
 	[[nodiscard]] int InputLineHeight() const noexcept
 	{
-		if (inputLineHeight <= 0) {
-			inputLineHeight = controls::MeasureTextLineHeight(window, font.Get());
-		}
-		return inputLineHeight;
+		// Before the first layout (or after a failed measurement) use the
+		// current font directly. Only layout owns the cache.
+		return inputLineHeight > 0 ? inputLineHeight : controls::MeasureTextLineHeight(window, font.Get());
 	}
 
 	[[nodiscard]] SearchWidgetGeometry Geometry() const noexcept
@@ -528,7 +609,7 @@ public:
 
 	// --- model ----------------------------------------------------------------
 
-	[[nodiscard]] std::wstring TextOf(HWND edit) const
+	[[nodiscard]] static std::wstring TextOf(cxx::WindowMessage::Handle edit)
 	{
 		if (edit == nullptr) return {};
 		const int length = ::GetWindowTextLengthW(edit);
@@ -540,18 +621,18 @@ public:
 
 	void ReadBoxes()
 	{
-		model.text = TextOf(query);
-		model.replaceText = TextOf(replace);
+		model.SetText(TextOf(query));
+		model.SetReplaceText(TextOf(replace));
 	}
 
 	void RebuildRows()
 	{
 		rows.clear();
-		for (std::size_t fileIndex = 0; fileIndex < results.files.size(); ++fileIndex) {
-			const auto& file = results.files[fileIndex];
+		for (std::size_t fileIndex = 0; fileIndex < results.Files().size(); ++fileIndex) {
+			const auto& file = results.Files()[fileIndex];
 			rows.push_back(Row{ true, fileIndex, 0 });
-			if (collapsedFiles.contains(file.fullPath)) continue;
-			for (std::size_t matchIndex = 0; matchIndex < file.matches.size(); ++matchIndex) {
+			if (collapsedFiles.contains(file.FullPath())) continue;
+			for (std::size_t matchIndex = 0; matchIndex < file.Matches().size(); ++matchIndex) {
 				rows.push_back(Row{ false, fileIndex, matchIndex });
 			}
 		}
@@ -560,10 +641,16 @@ public:
 		::SendMessageW(list, WM_SETREDRAW, FALSE, 0);
 		::SendMessageW(list, LB_RESETCONTENT, 0, 0);
 		for (std::size_t index = 0; index < rows.size(); ++index) {
-			::SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L""));
+			const auto inserted = cxx::WindowMessage::Send(list, LB_ADDSTRING, 0, L"");
+			if (inserted < 0 || static_cast<std::size_t>(inserted) != index) {
+				// Never route activation or replacement against a partial projection.
+				cxx::WindowMessage::Send<void>(list, LB_RESETCONTENT);
+				rows.clear();
+				break;
+			}
 		}
 		if (previousTop > 0 && previousTop < static_cast<int>(rows.size())) {
-			::SendMessageW(list, LB_SETTOPINDEX, static_cast<WPARAM>(previousTop), 0);
+			cxx::WindowMessage::Send<void>(list, LB_SETTOPINDEX, previousTop);
 		}
 		::SendMessageW(list, WM_SETREDRAW, TRUE, 0);
 		QueueNoEraseInvalidate(list);
@@ -587,31 +674,32 @@ public:
 			// Invalidation drops the rows while a save is unresolved. Only
 			// a completed search can establish that there were no matches.
 			if (remoteSearch->notice == RemoteNotice::None && !searching && !remoteSearch->pinned
-				&& !model.text.empty()) {
+				&& !model.Text().empty()) {
 				statusText.clear();
 				return;
 			}
-			if (remoteSearch->notice == RemoteNotice::Unsupported || model.text.empty()) {
+			if (remoteSearch->notice == RemoteNotice::Unsupported || model.Text().empty()) {
 				statusText = texts->remoteUnsupported;
 				return;
 			}
 		}
 		if (searching) { statusText = texts->searching; return; }
-		switch (results.completion) {
+		switch (results.Completion()) {
+		case ESearchCompletion::Cancelled: statusText.clear(); return;
 		case ESearchCompletion::NoWorkspace: statusText = texts->noWorkspace; return;
 		case ESearchCompletion::RegexUnavailable: statusText = texts->regexUnavailable; return;
 		case ESearchCompletion::InvalidPattern:
-			statusText = results.failureText.empty() ? texts->invalidPattern : results.failureText;
+			statusText = results.FailureText().empty() ? texts->invalidPattern : results.FailureText();
 			return;
 		default: break;
 		}
-		if (model.text.empty()) { statusText.clear(); return; }
-		statusText = results.files.empty() ? texts->noResults
-			: FormatMessage(texts->resultSummary, std::to_wstring(results.matchCount), std::to_wstring(results.files.size()));
+		if (model.Text().empty()) { statusText.clear(); return; }
+		statusText = results.Files().empty() ? texts->noResults
+			: FormatMessage(texts->resultSummary, std::to_wstring(results.MatchCount()), std::to_wstring(results.Files().size()));
 		if (remoteSearch && remoteSearch->skipped) {
 			statusText += L" - " + FormatMessage(texts->remoteSkipped, std::to_wstring(remoteSearch->skipped), {});
 		}
-		if (results.completion == ESearchCompletion::LimitHit) {
+		if (results.Completion() == ESearchCompletion::LimitHit) {
 			statusText += L" - ";
 			statusText += texts->limitHit;
 		}
@@ -637,22 +725,15 @@ public:
 
 	void InvalidateSearch()
 	{
-		shared->generation.fetch_add(1, std::memory_order_acq_rel);
+		shared->Invalidate();
 		if (remoteSearch) {
 			// Cancel may reply inline. Fence its generation before cancelling.
 			remoteSearch->targets.clear();
 			remoteSearch->pinned.reset();
 			remoteSearch->skipped = 0;
 			remoteSearch->notice = RemoteNotice::None;
-			const auto id = std::exchange(remoteSearch->operation, 0);
-			if (id && remoteSearch->operations.cancel) remoteSearch->operations.cancel(id);
+			remoteSearch->CancelSearch();
 		}
-		{
-			std::lock_guard<std::mutex> guard(shared->mutex);
-			shared->pending = {};
-			shared->hasPending = false;
-		}
-		DropQueuedResults();
 		acceptedRequest.reset();
 		results = {};
 		searching = false;
@@ -663,10 +744,10 @@ public:
 
 	void AcceptResult(std::unique_ptr<WorkerResult> result)
 	{
-		if (!result || closed || remoteSearch || result->request.generation != shared->generation.load(std::memory_order_acquire)
-			|| result->request.root != root || !SameSearchPattern(result->request.query, model)) return;
-		acceptedRequest = result->request;
-		results = std::move(result->results);
+		if (!result || closed || remoteSearch || result->Request().generation != shared->Generation()
+			|| result->Request().root != root || !result->Request().query.SamePattern(model)) return;
+		std::move(*result).Accept(acceptedRequest, results);
+		if (results.Completion() == ESearchCompletion::Cancelled) acceptedRequest.reset();
 		collapsedFiles.clear();
 		searching = false;
 		RebuildRows();
@@ -680,14 +761,18 @@ public:
 			previous->owner = nullptr;
 			if (previous->writing && previous->writing->id && !previous->writing->stopping
 				&& previous->operations.cancelReplace) previous->operations.cancelReplace(previous->writing->id);
-			if (previous->operation && previous->operations.cancel) previous->operations.cancel(previous->operation);
+			previous->CancelSearch();
 		}
 	}
 
 	void StopDebounce()
 	{
-		debouncePending = false;
-		if (window) ::KillTimer(window, kTypeTimer);
+		debounceTimer.Stop();
+	}
+
+	void OnDebounceTimer(UINT_PTR id)
+	{
+		if (debounceTimer.Matches(id)) StartSearch();
 	}
 
 	void SwitchSearchTarget(std::shared_ptr<RemoteSearch> next)
@@ -712,18 +797,20 @@ public:
 
 	void AcceptRemoteResult(std::uint64_t generation, remote::RemoteSearchResults reply)
 	{
-		if (closed || !remoteSearch || !searching || generation != shared->generation.load(std::memory_order_acquire)) return;
+		if (closed || !remoteSearch || !searching || generation != shared->Generation()) return;
 		searching = false;
 		remoteSearch->operation = 0;
-		const auto count = reply.results.files.size();
+		const auto count = reply.results.Files().size();
 		if (reply.epoch != remoteSearch->epoch || !reply.Succeeded()) {
 			remoteSearch->notice = reply.errorCode == L"unsupported" || reply.errorCode == L"invalid_params"
 				? RemoteNotice::Unsupported : RemoteNotice::Unavailable;
-		} else if (reply.paths.size() != count || reply.versions.size() != count) {
+		} else if (reply.paths.size() != count || reply.versions.size() != count
+			|| remoteSearch->usingNative != reply.NativePattern().has_value()
+			|| (reply.NativePattern() && !reply.NativePattern()->SamePattern(remoteSearch->pattern))) {
 			remoteSearch->notice = RemoteNotice::Unavailable;
 		} else {
 			for (std::size_t i = 0; i < count; ++i) {
-				const auto& uri = reply.results.files[i].fullPath;
+				const auto& uri = reply.results.Files()[i].FullPath();
 				if (!uri.starts_with(L"vscode-remote://") || !remote::RemoteFiles::ValidPath(reply.paths[i])
 					|| !remoteSearch->targets.emplace(uri, i).second) {
 					remoteSearch->notice = RemoteNotice::Unavailable;
@@ -747,8 +834,9 @@ public:
 	{
 		const auto target = remoteSearch;
 		if (!target->epoch || !target->operations.search || target->writing) return;
-		if (model.useRegex || model.text.size() > 128
-			|| model.text.find_first_of(L"\r\n") != std::wstring::npos) {
+		const auto evaluator = target->native.lock();
+		target->usingNative = model.RequiresNativeSearch();
+		if ((target->usingNative && !evaluator) || !remote::IsValidRemoteSearchQuery(model.PatternOnly())) {
 			target->notice = RemoteNotice::Unsupported;
 			UpdateStatusText();
 			Repaint();
@@ -762,9 +850,10 @@ public:
 				current->owner->AcceptRemoteResult(generation, std::move(reply));
 			}
 		};
-		target->pattern = SearchQuery{ .text = model.text, .matchCase = model.matchCase, .wholeWord = model.wholeWord };
-		const auto id = target->operations.search(target->pattern, callback);
-		if (target->owner && searching && generation == shared->generation.load(std::memory_order_acquire)) {
+		target->pattern = model.PatternOnly();
+		const auto id = target->usingNative ? evaluator->Search(target->pattern, callback)
+			: target->operations.search(target->pattern, callback);
+		if (target->owner && searching && generation == shared->Generation()) {
 			if (id) target->operation = id;
 			else callback({});
 		}
@@ -776,22 +865,16 @@ public:
 		StopDebounce();
 		ReadBoxes();
 		InvalidateSearch();
-		if (model.text.empty()) return;
-		const std::uint64_t generation = shared->generation.load(std::memory_order_acquire);
+		if (model.Text().empty()) return;
+		const std::uint64_t generation = shared->Generation();
 		if (remoteSearch) {
 			StartRemoteSearch(generation);
 			return;
 		}
-		if (shared->wake == nullptr) return;
-		{
-			std::lock_guard<std::mutex> guard(shared->mutex);
-			shared->pending = WorkerRequest{ root, model, generation };
-			shared->hasPending = true;
-		}
+		if (!shared->Submit(root, model, generation)) return;
 		searching = true;
 		UpdateStatusText();
 		Repaint();
-		::SetEvent(shared->wake);
 	}
 
 	void ScheduleSearch()
@@ -799,29 +882,28 @@ public:
 		if (window == nullptr || closed) return;
 		ReadBoxes();
 		InvalidateSearch();
-		if (model.text.empty()) { StopDebounce(); return; }
-		debouncePending = ::SetTimer(window, kTypeTimer, kTypeDebounceMilliseconds, nullptr) != 0;
-		if (!debouncePending) StartSearch();
+		if (model.Text().empty()) { StopDebounce(); return; }
+		if (!debounceTimer.Arm(window, kTypeTimer, kTypeDebounceMilliseconds)) StartSearch();
 	}
 
 	// --- painting -------------------------------------------------------------
 
-	void PaintBox(HDC dc, const RECT& box, const RECT& editor, HWND edit,
+	void PaintBox(HDC dc, const RECT& box, const RECT& editor, cxx::WindowMessage::Handle edit,
 		std::wstring_view placeholder) const
 	{
 		// `searchWidget.ts` builds these with `InputBox`, whose `defaultInputBoxStyles`
 		// are `input.background` / `input.border`; the focused frame is `focusBorder`,
 		// which `accent` resolves from.
-		FillRectangle(dc, box, palette.inputBackground.ToColorRef());
+		FillRectangle(dc, box, palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 		const bool focused = edit != nullptr && ::GetFocus() == edit;
-		FrameRectangle(dc, box, focused ? palette.accent.ToColorRef() : palette.inputBorder.ToColorRef());
+		FrameRectangle(dc, box, focused ? palette.Color(theme::ColorRole::Accent).ToColorRef() : palette.Color(theme::ColorRole::InputBorder).ToColorRef());
 		if (edit == nullptr || ::GetWindowTextLengthW(edit) > 0 || placeholder.empty()) return;
 		// Upstream's placeholder is the same DOM node as the value, so it cannot
 		// sit anywhere else.  Drawing it in the EDIT's own rectangle keeps the
 		// text from jumping when the first character is typed.
 		RECT text = editor;
 		text.left += Dip(kInputPaddingLeftDip);
-		::SetTextColor(dc, palette.disabledText.ToColorRef());
+		::SetTextColor(dc, palette.Color(theme::ColorRole::DisabledText).ToColorRef());
 		::DrawTextW(dc, placeholder.data(), static_cast<int>(placeholder.size()), &text,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 	}
@@ -829,12 +911,15 @@ public:
 	void PaintToggle(HDC dc, const RECT& rect, std::wstring_view icon, bool checked,
 		bool hovered) const
 	{
-		if (checked) FillRectangle(dc, rect, palette.raised.ToColorRef());
-		if (checked) FrameRectangle(dc, rect, palette.accent.ToColorRef());
-		else if (hovered) FillRectangle(dc, rect, palette.panel.ToColorRef());
+		if (checked) {
+			FillRectangle(dc, rect, palette.Color(theme::ColorRole::Raised).ToColorRef());
+			FrameRectangle(dc, rect, palette.Color(theme::ColorRole::Accent).ToColorRef());
+		} else if (hovered) {
+			FillRectangle(dc, rect, palette.Color(theme::ColorRole::Panel).ToColorRef());
+		}
 		RECT glyph = rect;
 		::InflateRect(&glyph, -Dip(2), -Dip(2));
-		DrawSearchIcon(dc, icon, glyph, palette.primaryText.ToColorRef());
+		DrawSearchIcon(dc, icon, glyph, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 	}
 
 	void PaintWidget(HDC dc)
@@ -842,49 +927,49 @@ public:
 		const SearchWidgetGeometry geometry = Geometry();
 		const RECT queryBox = geometry.queryBox;
 		PaintBox(dc, queryBox, geometry.queryEdit, query, texts->searchPlaceholder);
-		PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 2 : 3), L"case-sensitive", model.matchCase,
+		PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 2 : 3), L"case-sensitive", model.MatchCase(),
 			hoverToggle == EToggle::MatchCase);
-		PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 1 : 2), L"whole-word", model.wholeWord,
+		PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 1 : 2), L"whole-word", model.WholeWord(),
 			hoverToggle == EToggle::WholeWord);
-		if (!remoteSearch) {
-			PaintToggle(dc, InlineToggleRect(queryBox, 1), L"regex", model.useRegex,
+		if (!remoteSearch || !remoteSearch->native.expired()) {
+			PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 0 : 1), L"regex", model.UseRegex(),
 				hoverToggle == EToggle::UseRegex);
 		}
 		if (CanReplace()) {
 			const RECT chevron = ToggleReplaceRect();
-			if (hoverToggle == EToggle::ToggleReplace) FillRectangle(dc, chevron, palette.panel.ToColorRef());
+			if (hoverToggle == EToggle::ToggleReplace) FillRectangle(dc, chevron, palette.Color(theme::ColorRole::Panel).ToColorRef());
 			RECT chevronGlyph = chevron;
 			chevronGlyph.bottom = chevronGlyph.top + Dip(kInputHeightDip);
 			::InflateRect(&chevronGlyph, -Dip(3), -Dip(5));
 			DrawSearchIcon(dc, replaceVisible ? L"chevron-down" : L"chevron-right", chevronGlyph,
-				palette.primaryText.ToColorRef());
+				palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		}
 
 		if (replaceVisible) {
 			const RECT replaceBox = geometry.replaceBox;
 			PaintBox(dc, replaceBox, geometry.replaceEdit, replace, texts->replacePlaceholder);
-			PaintToggle(dc, InlineToggleRect(replaceBox, 1), L"preserve-case", model.preserveCase,
+			PaintToggle(dc, InlineToggleRect(replaceBox, 1), L"preserve-case", model.PreserveCase(),
 				hoverToggle == EToggle::PreserveCase);
 			const RECT replaceAll = ReplaceAllRect();
-			if (hoverToggle == EToggle::ReplaceAll) FillRectangle(dc, replaceAll, palette.panel.ToColorRef());
+			if (hoverToggle == EToggle::ReplaceAll) FillRectangle(dc, replaceAll, palette.Color(theme::ColorRole::Panel).ToColorRef());
 			RECT glyph = replaceAll;
 			::InflateRect(&glyph, -Dip(3), -Dip(3));
 			const bool stopping = remoteSearch && remoteSearch->writing && remoteSearch->operations.cancelReplace;
-			DrawSearchIcon(dc, stopping ? L"close" : L"replace-all", glyph, palette.primaryText.ToColorRef());
+			DrawSearchIcon(dc, stopping ? L"close" : L"replace-all", glyph, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		}
 
 		if (remoteSearch && !remoteSearch->writeStatus.empty()) {
 			auto rect = WriteStatusRect();
-			::SetTextColor(dc, (remoteSearch->writeFailed ? palette.danger : palette.secondaryText).ToColorRef());
+			::SetTextColor(dc, (remoteSearch->writeFailed ? palette.Color(theme::ColorRole::Danger) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef());
 			::DrawTextW(dc, remoteSearch->writeStatus.c_str(), -1, &rect,
 				DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS | DT_EDITCONTROL);
 		}
 		if (statusText.empty()) return;
 		RECT message = MessageRect();
-		::SetTextColor(dc, results.completion == ESearchCompletion::InvalidPattern
-				|| results.completion == ESearchCompletion::RegexUnavailable
-			? palette.danger.ToColorRef()
-			: palette.secondaryText.ToColorRef());
+		::SetTextColor(dc, results.Completion() == ESearchCompletion::InvalidPattern
+				|| results.Completion() == ESearchCompletion::RegexUnavailable
+			? palette.Color(theme::ColorRole::Danger).ToColorRef()
+			: palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 		::DrawTextW(dc, statusText.c_str(), static_cast<int>(statusText.size()), &message,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 	}
@@ -922,17 +1007,17 @@ public:
 	{
 		if (index < 0 || index >= static_cast<int>(rows.size())) return;
 		const Row& row = rows[static_cast<std::size_t>(index)];
-		const auto& file = results.files[row.fileIndex];
+		const auto& file = results.Files()[row.fileIndex];
 		const bool selected = (state & ODS_SELECTED) != 0;
 		const bool hovered = hoverRow == index;
 		const COLORREF background = selected
-			? palette.accent.ToColorRef()
-			: (hovered ? palette.raised.ToColorRef() : palette.sideBar.ToColorRef());
+			? palette.Color(theme::ColorRole::Accent).ToColorRef()
+			: (hovered ? palette.Color(theme::ColorRole::Raised).ToColorRef() : palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		FillRectangle(dc, rect, background);
-		const COLORREF text = selected ? palette.highlightText.ToColorRef()
-			: palette.primaryText.ToColorRef();
-		const COLORREF secondary = selected ? palette.highlightText.ToColorRef()
-			: palette.secondaryText.ToColorRef();
+		const COLORREF text = selected ? palette.Color(theme::ColorRole::HighlightText).ToColorRef()
+			: palette.Color(theme::ColorRole::PrimaryText).ToColorRef();
+		const COLORREF secondary = selected ? palette.Color(theme::ColorRole::HighlightText).ToColorRef()
+			: palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 		if (font.Get()) ::SelectObject(dc, font.Get());
 		::SetBkMode(dc, TRANSPARENT);
 
@@ -944,14 +1029,14 @@ public:
 			RECT glyph = dismiss;
 			::InflateRect(&glyph, -Dip(4), -Dip(4));
 			DrawSearchIcon(dc, L"close", glyph,
-				hoverAction == ERowAction::Dismiss ? palette.accent.ToColorRef() : text);
+				hoverAction == ERowAction::Dismiss ? palette.Color(theme::ColorRole::Accent).ToColorRef() : text);
 			right = dismiss.left;
 			if (replaceVisible) {
 				const RECT replaceAction = RowActionRect(rect, 1);
 				RECT replaceGlyph = replaceAction;
 				::InflateRect(&replaceGlyph, -Dip(4), -Dip(4));
 				DrawSearchIcon(dc, row.isFile ? L"replace-all" : L"replace", replaceGlyph,
-					hoverAction == ERowAction::Replace ? palette.accent.ToColorRef() : text);
+					hoverAction == ERowAction::Replace ? palette.Color(theme::ColorRole::Accent).ToColorRef() : text);
 				right = replaceAction.left;
 			}
 		}
@@ -959,17 +1044,17 @@ public:
 		if (row.isFile) {
 			int x = rect.left + Dip(kRowIndentDip);
 			RECT chevron{ x, rect.top, x + Dip(kIconDip), rect.bottom };
-			DrawSearchIcon(dc, collapsedFiles.contains(file.fullPath) ? L"chevron-right" : L"chevron-down",
+			DrawSearchIcon(dc, collapsedFiles.contains(file.FullPath()) ? L"chevron-right" : L"chevron-down",
 				chevron, text);
 			x = chevron.right + Dip(2);
 			RECT icon{ x, rect.top + (rect.bottom - rect.top - Dip(kIconDip)) / 2,
 				x + Dip(kIconDip), 0 };
 			icon.bottom = icon.top + Dip(kIconDip);
-			DrawResultFileIcon(dc, file.fileName, icon, text);
+			DrawResultFileIcon(dc, file.FileName(), icon, text);
 			x = icon.right + Dip(kIconGapDip);
 			// Reserve the badge and its gutter before fitting the filename and path.
 			SIZE badgeText{};
-			const std::wstring count = std::to_wstring(file.matches.size());
+			const std::wstring count = std::to_wstring(file.Matches().size());
 			::GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &badgeText);
 			const LONG badgeWidth = std::max<LONG>(Dip(kBadgeMinimumWidthDip), badgeText.cx + Dip(8));
 			const LONG badgeRight = hovered ? right - Dip(kRowActionGapDip) : rect.right - Dip(kBadgeRightInsetDip);
@@ -977,30 +1062,30 @@ public:
 				badgeRight, 0 };
 			badge.bottom = badge.top + Dip(kBadgeHeightDip);
 			const int labelRight = badge.left - Dip(kBadgeGapDip);
-			DrawRun(dc, x, rect.top, rect.bottom, labelRight, file.fileName, text, 0, false, DT_END_ELLIPSIS);
-			if (!file.folderLabel.empty()) {
+			DrawRun(dc, x, rect.top, rect.bottom, labelRight, file.FileName(), text, 0, false, DT_END_ELLIPSIS);
+			if (!file.FolderLabel().empty()) {
 				x += Dip(kIconGapDip);
-				DrawRun(dc, x, rect.top, rect.bottom, labelRight, file.folderLabel,
+				DrawRun(dc, x, rect.top, rect.bottom, labelRight, file.FolderLabel(),
 					secondary, 0, false, DT_END_ELLIPSIS);
 			}
-			FillRectangle(dc, badge, palette.activityBarBadgeBackground.ToColorRef());
-			::SetTextColor(dc, palette.activityBarBadgeForeground.ToColorRef());
+			FillRectangle(dc, badge, palette.Color(theme::ColorRole::ActivityBarBadgeBackground).ToColorRef());
+			::SetTextColor(dc, palette.Color(theme::ColorRole::ActivityBarBadgeForeground).ToColorRef());
 			::DrawTextW(dc, count.c_str(), static_cast<int>(count.size()), &badge,
 				DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 			return;
 		}
 
-		const auto& match = file.matches[row.matchIndex];
+		const auto& match = file.Matches()[row.matchIndex];
 		int x = rect.left + Dip(kMatchIndentDip);
-		const std::wstring_view preview = match.preview;
-		const int offset = std::clamp(match.previewOffset, 0, static_cast<int>(preview.size()));
-		const int length = std::clamp(match.previewLength, 0, static_cast<int>(preview.size()) - offset);
+		const std::wstring_view preview = match.Preview();
+		const int offset = std::clamp(match.PreviewOffset(), 0, static_cast<int>(preview.size()));
+		const int length = std::clamp(match.PreviewLength(), 0, static_cast<int>(preview.size()) - offset);
 		DrawRun(dc, x, rect.top, rect.bottom, right, preview.substr(0, static_cast<std::size_t>(offset)),
 			text, 0, false);
-		if (model.replaceText.empty() || !replaceVisible) {
+		if (model.ReplaceText().empty() || !replaceVisible) {
 			DrawRun(dc, x, rect.top, rect.bottom, right,
 				preview.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(length)),
-				text, palette.searchMatchHighlightBackground.ToColorRef(), true);
+				text, palette.Color(theme::ColorRole::SearchMatchHighlightBackground).ToColorRef(), true);
 		} else {
 			// Upstream previews a replacement by striking the matched text through
 			// and showing the replacement immediately after it.
@@ -1008,13 +1093,13 @@ public:
 			const HGDIOBJ previous = strike != nullptr ? ::SelectObject(dc, strike) : nullptr;
 			DrawRun(dc, x, rect.top, rect.bottom, right,
 				preview.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(length)),
-				secondary, palette.searchMatchHighlightBackground.ToColorRef(), true);
+				secondary, palette.Color(theme::ColorRole::SearchMatchHighlightBackground).ToColorRef(), true);
 			if (strike != nullptr) {
 				::SelectObject(dc, previous);
 				::DeleteObject(strike);
 			}
 			DrawRun(dc, x, rect.top, rect.bottom, right, ReplacementPreview(match), text,
-				palette.diffInsertedLineBackground.ToColorRef(), true);
+				palette.Color(theme::ColorRole::DiffInsertedLineBackground).ToColorRef(), true);
 		}
 		DrawRun(dc, x, rect.top, rect.bottom, right,
 			preview.substr(static_cast<std::size_t>(offset + length)), text, 0, false);
@@ -1022,13 +1107,13 @@ public:
 
 	[[nodiscard]] std::wstring ReplacementPreview(const SearchMatch& match) const
 	{
-		if (model.useRegex) return model.replaceText;
-		const int offset = std::clamp(match.previewOffset, 0, static_cast<int>(match.preview.size()));
-		const int length = std::clamp(match.previewLength, 0,
-			static_cast<int>(match.preview.size()) - offset);
-		const std::wstring_view matched(match.preview.data() + offset,
+		if (model.UseRegex()) return model.ReplaceText();
+		const int offset = std::clamp(match.PreviewOffset(), 0, static_cast<int>(match.Preview().size()));
+		const int length = std::clamp(match.PreviewLength(), 0,
+			static_cast<int>(match.Preview().size()) - offset);
+		const std::wstring_view matched(match.Preview().data() + offset,
 			static_cast<std::size_t>(length));
-		return model.preserveCase ? ApplyPreserveCase(model.replaceText, matched) : model.replaceText;
+		return model.PreserveCase() ? ApplyPreserveCase(model.ReplaceText(), matched) : model.ReplaceText();
 	}
 
 	[[nodiscard]] HFONT CreateStrikeoutFont() const
@@ -1047,6 +1132,7 @@ public:
 		const auto contains = [&point](const RECT& rect) { return ::PtInRect(&rect, point) != FALSE; };
 		const RECT queryBox = QueryBoxRect();
 		if (remoteSearch) {
+			if (!remoteSearch->native.expired() && contains(InlineToggleRect(queryBox, 0))) return EToggle::UseRegex;
 			if (contains(InlineToggleRect(queryBox, 1))) return EToggle::WholeWord;
 			if (contains(InlineToggleRect(queryBox, 2))) return EToggle::MatchCase;
 			if (!CanReplace()) return EToggle::None;
@@ -1074,11 +1160,19 @@ public:
 	void InvokeToggle(EToggle toggle)
 	{
 		switch (toggle) {
-		case EToggle::MatchCase: model.matchCase = !model.matchCase; StartSearch(); break;
-		case EToggle::WholeWord: model.wholeWord = !model.wholeWord; StartSearch(); break;
-		case EToggle::UseRegex: model.useRegex = !model.useRegex; StartSearch(); break;
+		case EToggle::MatchCase: model.SetMatchCase(!model.MatchCase()); StartSearch(); break;
+		case EToggle::WholeWord:
+			model.SetWholeWord(!model.WholeWord());
+			if (remoteSearch && model.WholeWord()) model.SetUseRegex(false);
+			StartSearch();
+			break;
+		case EToggle::UseRegex:
+			model.SetUseRegex(!model.UseRegex());
+			if (remoteSearch && model.UseRegex()) model.SetWholeWord(false);
+			StartSearch();
+			break;
 		case EToggle::PreserveCase:
-			model.preserveCase = !model.preserveCase;
+			model.SetPreserveCase(!model.PreserveCase());
 			if (list) ::InvalidateRect(list, nullptr, FALSE);
 			break;
 		case EToggle::ReplaceAll:
@@ -1111,8 +1205,7 @@ public:
 			return ERowAction::None;
 		}
 		RECT row{};
-		if (::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-				reinterpret_cast<LPARAM>(&row)) == LB_ERR) {
+		if (cxx::WindowMessage::Send(list, LB_GETITEMRECT, index, &row) == LB_ERR) {
 			return ERowAction::None;
 		}
 		const RECT dismiss = RowActionRect(row, 0);
@@ -1126,24 +1219,24 @@ public:
 	{
 		if (index < 0 || index >= static_cast<int>(rows.size())) return;
 		const Row& row = rows[static_cast<std::size_t>(index)];
-		const auto& file = results.files[row.fileIndex];
+		const auto& file = results.Files()[row.fileIndex];
 		if (row.isFile) {
-			if (collapsedFiles.contains(file.fullPath)) collapsedFiles.erase(file.fullPath);
-			else collapsedFiles.insert(file.fullPath);
+			if (collapsedFiles.contains(file.FullPath())) collapsedFiles.erase(file.FullPath());
+			else collapsedFiles.insert(file.FullPath());
 			RebuildRows();
 			return;
 		}
-		const auto& match = file.matches[row.matchIndex];
+		const auto& match = file.Matches()[row.matchIndex];
 		if (remoteSearch) {
-			const auto found = remoteSearch->targets.find(file.fullPath);
+			const auto found = remoteSearch->targets.find(file.FullPath());
 			const auto source = remoteSearch->pinned;
 			if (found == remoteSearch->targets.end() || !remoteSearch->activate || !source || remoteSearch->writing) return;
 			const auto target = found->second;
 			const auto activate = remoteSearch->activate;
-			activate(source->paths[target], source->versions[target], match.line, match.column, match.length);
+			activate(source->paths[target], source->versions[target], match.Line(), match.Column(), match.Length());
 			return;
 		}
-		if (activateMatch) activateMatch(file.fullPath, match.line, match.column, match.length);
+		if (activateMatch) activateMatch(file.FullPath(), match.Line(), match.Column(), match.Length());
 	}
 
 	void DismissRow(int index)
@@ -1151,17 +1244,7 @@ public:
 		if (remoteSearch && (remoteSearch->confirming || remoteSearch->writing)) return;
 		if (index < 0 || index >= static_cast<int>(rows.size())) return;
 		const Row row = rows[static_cast<std::size_t>(index)];
-		auto& file = results.files[row.fileIndex];
-		if (row.isFile) {
-			results.matchCount -= file.matches.size();
-			results.files.erase(results.files.begin() + static_cast<std::ptrdiff_t>(row.fileIndex));
-		} else {
-			file.matches.erase(file.matches.begin() + static_cast<std::ptrdiff_t>(row.matchIndex));
-			--results.matchCount;
-			if (file.matches.empty()) {
-				results.files.erase(results.files.begin() + static_cast<std::ptrdiff_t>(row.fileIndex));
-			}
-		}
+		if (!results.Dismiss(row.fileIndex, row.isFile ? std::nullopt : std::optional(row.matchIndex))) return;
 		RebuildRows();
 		UpdateStatusText();
 		Repaint();
@@ -1173,7 +1256,7 @@ public:
 		const auto write = target->writing;
 		if (!write || !write->id || write->stopping || !target->operations.cancelReplace) return;
 		// Cancel can complete inline. A submitted commit still owns its final reply.
-		if (target->operations.cancelReplace(write->id) && target->owner && target->writing == write) {
+		if (target->operations.cancelReplace(write->id) && target->OwnsWrite(write)) {
 			write->stopping = true;
 			SetWriteStatus(texts->remoteCancelling, false);
 		}
@@ -1181,7 +1264,7 @@ public:
 
 	void ShowRemoteProgress(const std::shared_ptr<RemoteWrite>& write, std::size_t done)
 	{
-		if (remoteSearch->writing != write || write->stopping || done >= write->expected.size()) return;
+		if (!remoteSearch->OwnsWrite(write) || write->stopping || done >= write->expected.size()) return;
 		SetWriteStatus(write->batch
 			? FormatMessage(texts->remoteProgress, std::to_wstring(done), std::to_wstring(write->expected.size()))
 			: FormatMessage(texts->remoteReplacing, write->expected.front().path, {}), false);
@@ -1200,7 +1283,8 @@ public:
 			const auto& receipt = reply.Completed()[i];
 			const auto uri = remote::RemoteFileUri(reply.scope, receipt.Path());
 			if (receipt.Path() != expected.path || !uri || uri->ToString() != expected.uri
-				|| receipt.Replaced() != expected.changes) return false;
+				|| (expected.native ? (receipt.Checked() != expected.selected || receipt.Replaced() > expected.selected)
+					: receipt.Replaced() != expected.changes)) return false;
 			total += receipt.Replaced();
 		}
 		if (reply.replaced != total) return false;
@@ -1210,9 +1294,9 @@ public:
 
 	void FinishRemoteReplace(const std::shared_ptr<RemoteWrite>& write, remote::RemoteReplaceResult reply)
 	{
-		if (closed || !remoteSearch || remoteSearch->writing != write) return;
+		if (closed || !remoteSearch || !remoteSearch->OwnsWrite(write)) return;
 		remoteSearch->writing.reset();
-		const bool changedQuery = write->generation != shared->generation.load(std::memory_order_acquire);
+		const bool changedQuery = write->generation != shared->Generation();
 		const bool valid = ValidReceipts(*write, reply);
 		if (valid && reply.Succeeded()) {
 			const auto changed = std::ranges::count_if(reply.Completed(), [](const auto& file) { return file.Replaced() != 0; });
@@ -1253,15 +1337,16 @@ public:
 		ReadBoxes();
 		const auto source = target->pinned;
 		if (!CanReplace() || !source || !replaceVisible || searching || target->epoch != source->epoch
-			|| !SameSearchPattern(target->pattern, model) || results.files.empty()) {
+			|| !target->pattern.SamePattern(model) || results.Files().empty()) {
 			SetWriteStatus(texts->remoteReplaceUnavailable, true);
 			return;
 		}
-		if (model.replaceText.size() > 4096 || model.replaceText.find_first_of(L"\r\n") != std::wstring::npos) {
+		if (!remote::IsValidRemoteSearchQuery(model) ||
+			(target->native.expired() && model.ReplaceText().find_first_of(L"\r\n") != std::wstring::npos)) {
 			SetWriteStatus(texts->remoteReplaceInvalid, true);
 			return;
 		}
-		if (source->results.completion != ESearchCompletion::Complete) {
+		if (source->results.Completion() != ESearchCompletion::Complete) {
 			SetWriteStatus(texts->limitHit, true);
 			return;
 		}
@@ -1271,24 +1356,25 @@ public:
 		if (!row) {
 			batch.epoch = source->epoch;
 			batch.skipped = source->skipped;
+			if (source->NativePattern()) batch.PinNativePattern(*source->NativePattern());
 			batch.results = results;
 		}
 		const auto first = row ? row->fileIndex : 0;
-		const auto end = row ? first + 1 : results.files.size();
+		const auto end = row ? first + 1 : results.Files().size();
 		expected.reserve(end - first);
 		for (auto i = first; i < end; ++i) {
-			const auto& file = results.files[i];
-			const auto found = target->targets.find(file.fullPath);
-			if (found == target->targets.end() || file.matches.empty()) {
+			const auto& file = results.Files()[i];
+			const auto found = target->targets.find(file.FullPath());
+			if (found == target->targets.end() || file.Matches().empty()) {
 				SetWriteStatus(texts->remoteReplaceUnavailable, true);
 				return;
 			}
 			const auto index = found->second;
 			const auto& path = source->paths[index];
-			const auto& original = source->results.files[index].matches;
+			const auto& original = source->results.Files()[index].Matches();
 			if (row) {
 				fileIndex = index;
-				if (row->isFile && file.matches != original) {
+				if (row->isFile && file.Matches() != original) {
 					SetWriteStatus(FormatMessage(texts->remoteReplaceFailed, path, {}), true);
 					return;
 				}
@@ -1299,56 +1385,81 @@ public:
 			}
 			std::size_t changes = 0;
 			auto cursor = original.begin();
-			for (std::size_t j = 0; j < file.matches.size(); ++j) {
+			for (std::size_t j = 0; j < file.Matches().size(); ++j) {
 				if (row && !row->isFile && j != row->matchIndex) continue;
-				const auto& hit = file.matches[j];
+				const auto& hit = file.Matches()[j];
 				cursor = std::find(cursor, original.end(), hit);
-				if (cursor == original.end() || hit.previewOffset < 0 || hit.previewLength <= 0
-					|| hit.previewOffset > static_cast<int>(hit.preview.size()) - hit.previewLength) {
+				if (cursor == original.end() || hit.PreviewOffset() < 0 || hit.PreviewLength() < 0
+					|| (!source->NativePattern() && !hit.PreviewLength()) || hit.PreviewLength() > hit.Length()
+					|| hit.PreviewOffset() > static_cast<int>(hit.Preview().size()) - hit.PreviewLength()) {
 					SetWriteStatus(FormatMessage(texts->remoteConflict, path, {}), true);
 					return;
 				}
 				if (row && !row->isFile) matchIndex = static_cast<std::size_t>(cursor - original.begin());
-				if (ReplacementPreview(hit) != std::wstring_view(hit.preview).substr(hit.previewOffset, hit.previewLength))
+				if (!source->NativePattern() && ReplacementPreview(hit)
+					!= std::wstring_view(hit.Preview()).substr(hit.PreviewOffset(), hit.PreviewLength()))
 					++changes;
 				++cursor;
 			}
-			expected.emplace_back(path, file.fullPath, changes);
+			expected.emplace_back(path, file.FullPath(), changes, matchIndex ? 1 : file.Matches().size(),
+				source->NativePattern().has_value());
 		}
 		const auto write = std::make_shared<RemoteWrite>(std::move(expected), !row);
-		const auto generation = shared->generation.load(std::memory_order_acquire);
+		const auto generation = shared->Generation();
 		const auto edit = model;
 		auto prompt = row
-			? FormatMessage(texts->remoteConfirm, std::to_wstring(matchIndex ? 1 : results.files[first].matches.size()),
+			? FormatMessage(texts->remoteConfirm, std::to_wstring(matchIndex ? 1 : results.Files()[first].Matches().size()),
 				write->expected.front().uri)
-			: FormatMessage(texts->remoteConfirmAll, std::to_wstring(results.matchCount), std::to_wstring(results.files.size()))
+			: FormatMessage(texts->remoteConfirmAll, std::to_wstring(results.MatchCount()), std::to_wstring(results.Files().size()))
 				+ L"\n" + write->expected.front().uri;
-		prompt += L"\n\n" + edit.text + L" \u2192 " + edit.replaceText;
-		if (edit.wholeWord) prompt += L"\n" + texts->wholeWord;
-		if (edit.preserveCase) prompt += L"\n" + texts->preserveCase;
+		prompt += L"\n\n" + edit.Text() + L" \u2192 " + edit.ReplaceText();
+		if (edit.UseRegex()) prompt += L"\n" + texts->useRegex;
+		if (edit.WholeWord()) prompt += L"\n" + texts->wholeWord;
+		if (edit.FileScope()) {
+			const auto& scope = *edit.FileScope();
+			prompt += L"\n./" + scope.Folder();
+			if (!scope.Folder().empty()) prompt += L'/';
+			if (scope.Recursive()) prompt += L"**/";
+			const auto appendMasks = [&prompt](const std::vector<std::wstring>& masks,
+				std::wstring_view prefix, std::wstring_view suffix) {
+				std::ranges::for_each(masks, [&](const auto& mask) {
+					prompt.append(prefix).append(mask).append(suffix);
+				});
+			};
+			appendMasks(scope.IncludeFiles(), L" ", L"");
+			appendMasks(scope.ExcludeFiles(), L" !", L"");
+			appendMasks(scope.ExcludeFolders(), L" !", L"/");
+		}
+		switch (edit.Encoding()) {
+		case SearchEncoding::Auto: break;
+		case SearchEncoding::Utf8: prompt += L"\nUTF-8"; break;
+		case SearchEncoding::Utf16LE: prompt += L"\nUTF-16 LE"; break;
+		case SearchEncoding::Utf16BE: prompt += L"\nUTF-16 BE"; break;
+		case SearchEncoding::Cp932: prompt += L"\nCP932"; break;
+		}
+		if (edit.PreserveCase()) prompt += L"\n" + texts->preserveCase;
 		if (!row && source->skipped) prompt += L"\n" + FormatMessage(texts->remoteSkipped, std::to_wstring(source->skipped), {});
 		target->confirming = true;
 		int decision = 0;
-		try {
+		// A failed confirmation presenter never authorizes a write.
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			decision = target->operations.confirmReplace
 				? (target->operations.confirmReplace(window, prompt) ? IDYES : IDNO)
 				: ::MessageBoxW(window, prompt.c_str(), row ? texts->replaceOne.c_str() : texts->replaceAll.c_str(),
 					MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-		} catch (...) {
-			// A failed confirmation presenter never authorizes a write.
-		}
+		});
 		target->confirming = false;
 		// The modal pump can accept a search, change the connection, or close
 		// the view. Revalidate the whole decision before handing off the write.
 		if (!target->owner || closed || remoteSearch != target || !replaceVisible
-			|| source != target->pinned || generation != shared->generation.load(std::memory_order_acquire)) return;
+			|| source != target->pinned || generation != shared->Generation()) return;
 		if (!decision) SetWriteStatus(texts->remoteReplaceUnavailable, true);
 		if (decision != IDYES) return;
 		ReadBoxes();
 		if (edit != model || (!row && results != batch.results)) return;
 		target->writing = write;
 		InvalidateSearch();
-		write->generation = shared->generation.load(std::memory_order_acquire);
+		write->generation = shared->Generation();
 		ShowRemoteProgress(write, 0);
 		const auto progress = [weak = std::weak_ptr<RemoteSearch>(target), write](std::size_t done) {
 			if (const auto current = weak.lock(); current && current->owner) current->owner->ShowRemoteProgress(write, done);
@@ -1358,11 +1469,12 @@ public:
 				current->owner->FinishRemoteReplace(write, std::move(reply));
 			}
 		};
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			const auto id = target->operations.replace(row ? *source : batch, fileIndex, matchIndex, edit, true, complete, progress);
-			if (target->writing == write) write->id = id;
-			if (!id && target->writing == write) complete({});
-		} catch (...) {
+			if (!target->OwnsWrite(write)) return;
+			write->id = id;
+			if (!id) complete({});
+		})) {
 			// A callback may throw after submitting or even completing the write.
 			// Never infer that it is safe to resubmit from the exception alone.
 			remote::RemoteReplaceResult failure;
@@ -1380,14 +1492,12 @@ public:
 			ReplaceRemote(&row);
 			return;
 		}
-		const auto& file = results.files[row.fileIndex];
+		const auto& file = results.Files()[row.fileIndex];
 		std::vector<SearchFileResult> slice;
 		if (row.isFile) {
 			slice.push_back(file);
 		} else {
-			SearchFileResult single = file;
-			single.matches = { file.matches[row.matchIndex] };
-			slice.push_back(std::move(single));
+			slice.push_back({ file.FullPath(), file.FolderLabel(), file.FileName(), { file.Matches()[row.matchIndex] } });
 		}
 		RunReplace(slice);
 	}
@@ -1398,30 +1508,23 @@ public:
 			ReplaceRemote(nullptr);
 			return;
 		}
-		RunReplace(results.files);
+		RunReplace(results.Files());
 	}
 
 	void RunReplace(const std::vector<SearchFileResult>& slice)
 	{
 		if (remoteSearch) return;
 		ReadBoxes();
-		if (slice.empty() || model.text.empty() || !acceptedRequest || closed
-			|| acceptedRequest->generation != shared->generation.load(std::memory_order_acquire)
-			|| acceptedRequest->root != root || !SameSearchPattern(acceptedRequest->query, model)) return;
+		if (slice.empty() || model.Text().empty() || !acceptedRequest || closed
+			|| acceptedRequest->generation != shared->Generation()
+			|| acceptedRequest->root != root || !acceptedRequest->query.SamePattern(model)) return;
 		const auto outcome = ReplaceMatches(slice, model, {});
-		if (filesChanged && outcome.replacedFiles != 0) {
-			std::vector<std::wstring> changed;
-			changed.reserve(slice.size());
-			for (const auto& file : slice) {
-				if (std::ranges::find(outcome.failedFiles, file.fullPath) == outcome.failedFiles.end()) {
-					changed.push_back(file.fullPath);
-				}
-			}
-			filesChanged(changed);
+		if (filesChanged && !outcome.ChangedFiles().empty()) {
+			filesChanged(outcome.ChangedFiles());
 		}
-		if (!outcome.failedFiles.empty()) {
+		if (!outcome.FailedFiles().empty()) {
 			statusText = FormatMessage(texts->replaceFailed,
-				std::to_wstring(outcome.failedFiles.size()), {});
+				std::to_wstring(outcome.FailedFiles().size()), {});
 			Repaint();
 		}
 		// Re-running the query is how the view learns what the files now contain;
@@ -1438,8 +1541,8 @@ public:
 		const RECT& queryInner = geometry.queryEdit;
 		const RECT& replaceInner = geometry.replaceEdit;
 		const RECT listRect = ListRect();
-		const LPARAM editMargins = MAKELPARAM(static_cast<WORD>(Dip(kInputPaddingLeftDip)), 0);
-		for (HWND edit : { query, replace }) {
+		const cxx::WindowMessage::Long editMargins = MAKELPARAM(static_cast<WORD>(Dip(kInputPaddingLeftDip)), 0);
+		for (cxx::WindowMessage::Handle edit : { query, replace }) {
 			if (edit != nullptr) {
 				// CSS uses `padding-left: 6px`; make the Win32 edit's margin
 				// explicit so its text does not inherit the platform default.
@@ -1447,11 +1550,11 @@ public:
 			}
 		}
 		if (list != nullptr) {
-			::SendMessageW(list, LB_SETITEMHEIGHT, 0, static_cast<LPARAM>(Dip(kRowHeightDip)));
+			cxx::WindowMessage::Send<void>(list, LB_SETITEMHEIGHT, 0, Dip(kRowHeightDip));
 		}
 
 		const UINT commonFlags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
-		const auto moveWindow = [commonFlags](HWND child, const RECT& bounds, UINT visibility) {
+		const auto moveWindow = [commonFlags](cxx::WindowMessage::Handle child, const RECT& bounds, UINT visibility) {
 			if (child == nullptr) return;
 			::SetWindowPos(child, nullptr, bounds.left, bounds.top,
 				std::max(0L, bounds.right - bounds.left),
@@ -1497,73 +1600,24 @@ public:
 
 	void ApplyScrollbarColors()
 	{
-		scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, palette.sideBar));
+		scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::SideBar)));
 	}
 
 	// --- worker ---------------------------------------------------------------
 
-	void Start()
+	[[nodiscard]] bool Start() noexcept
 	{
-		shared->wake = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
-		shared->stop = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		auto retirement = workbench::WorkerRetirementService::Instance().TryReserve();
-		if (!retirement) return;
-		auto state = shared;
-		worker = std::thread([state]() {
-			const HANDLE handles[2] = { state->stop, state->wake };
-			for (;;) {
-				const DWORD wait = ::WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-				if (wait == WAIT_OBJECT_0 || state->stopping.load(std::memory_order_acquire)) return;
-				WorkerRequest request;
-				{
-					std::lock_guard<std::mutex> guard(state->mutex);
-					if (!state->hasPending) continue;
-					request = state->pending;
-					state->hasPending = false;
-				}
-				auto result = std::make_unique<WorkerResult>(request);
-				result->results = RunWorkspaceSearch(request.root, request.query, [state, &request]() {
-					return state->stopping.load(std::memory_order_acquire)
-						|| state->generation.load(std::memory_order_acquire) != request.generation;
-				});
-				std::lock_guard<std::mutex> guard(state->windowMutex);
-				if (state->window == nullptr
-					|| state->generation.load(std::memory_order_acquire) != request.generation) {
-					continue;
-				}
-				const auto published = state->results.Publish(std::move(result));
-				if (published.wakeRequired
-					&& ::PostMessageW(state->window, kResultMessage, 0, 0) == FALSE) {
-					state->results.CancelWakeAndDiscard();
-				}
-			}
-		});
-		workerRetirement.emplace(std::move(*retirement));
+		if (!shared->Open(window)) return false;
+		return worker.TryStart([](const std::shared_ptr<SharedState>& state) { state->Run(); }, shared);
 	}
 
-	void SetWorkerWindow(HWND value)
+	void StopWorker()
 	{
-		std::lock_guard<std::mutex> guard(shared->windowMutex);
-		shared->window = value;
-		if (value == nullptr) shared->results.Close();
-		else shared->results.Open();
-	}
-
-	std::unique_ptr<WorkerResult> TakeLatestResult()
-	{
-		std::lock_guard<std::mutex> guard(shared->windowMutex);
-		auto result = shared->results.Take();
-		return result ? std::move(*result) : nullptr;
-	}
-
-	void DropQueuedResults() noexcept
-	{
-		if (window == nullptr) return;
-		MSG message{};
-		while (::PeekMessageW(&message, window, kResultMessage, kResultMessage, PM_REMOVE) != FALSE) {
-		}
-		std::lock_guard<std::mutex> guard(shared->windowMutex);
-		shared->results.CancelWakeAndDiscard();
+		// A wakeup owns no payload. Closing the mailbox drops pending results
+		// without removing unrelated WM_QUIT messages from the thread queue.
+		shared->Close();
+		(void)nativeSurface.Close();
+		worker.Retire();
 	}
 };
 
@@ -1585,7 +1639,7 @@ bool EnsureClass(HINSTANCE instance)
 CSearchWorkbenchTool::CSearchWorkbenchTool() : m_impl(std::make_unique<Impl>()) {}
 CSearchWorkbenchTool::~CSearchWorkbenchTool() { Close(); }
 
-bool CSearchWorkbenchTool::Create(HWND parent)
+bool CSearchWorkbenchTool::Create(cxx::WindowMessage::Handle parent)
 {
 	if (m_impl->closed || m_impl->window != nullptr || parent == nullptr) return false;
 	auto instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
@@ -1618,12 +1672,14 @@ bool CSearchWorkbenchTool::Create(HWND parent)
 	Impl* const impl = m_impl.get();
 	(void)m_impl->scrollbar.Create(m_impl->window, m_impl->list, [impl](int topRow) {
 		if (impl->list != nullptr) {
-			(void)::SendMessageW(impl->list, LB_SETTOPINDEX, static_cast<WPARAM>(topRow), 0);
+			cxx::WindowMessage::Send<void>(impl->list, LB_SETTOPINDEX, topRow);
 		}
-	});
+	}, controls::OverlayScrollbarSource::TargetWindowBar);
 	m_impl->ApplyScrollbarColors();
-	m_impl->SetWorkerWindow(m_impl->window);
-	m_impl->Start();
+	if (!m_impl->Start()) {
+		Close();
+		return false;
+	}
 	return true;
 }
 
@@ -1636,9 +1692,12 @@ void CSearchWorkbenchTool::Layout(const RECT& contentRect, unsigned int dpi)
 		// A new font means a new text line height, and the boxes are centered on it.
 		m_impl->inputLineHeight = 0;
 	}
-	for (HWND child : { m_impl->query, m_impl->replace, m_impl->list }) {
+	if (m_impl->inputLineHeight <= 0) {
+		m_impl->inputLineHeight = controls::MeasureTextLineHeight(m_impl->window, m_impl->font.Get());
+	}
+	for (cxx::WindowMessage::Handle child : { m_impl->query, m_impl->replace, m_impl->list }) {
 		if (child != nullptr) {
-			::SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(m_impl->font.Get()), FALSE);
+			cxx::WindowMessage::Send<void>(child, WM_SETFONT, m_impl->font.Get(), FALSE);
 		}
 	}
 	::SetWindowPos(m_impl->window, nullptr, contentRect.left, contentRect.top,
@@ -1659,9 +1718,14 @@ bool CSearchWorkbenchTool::PreTranslateMessage(MSG& message)
 {
 	if (!m_impl->active) return false;
 	if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && m_impl->remoteSearch
-		&& m_impl->remoteSearch->writing && (message.hwnd == m_impl->query || message.hwnd == m_impl->replace
-			|| message.hwnd == m_impl->list)) {
-		m_impl->CancelRemoteReplace();
+		&& (m_impl->remoteSearch->writing || m_impl->searching)
+		&& (message.hwnd == m_impl->query || message.hwnd == m_impl->replace || message.hwnd == m_impl->list)) {
+		if (m_impl->remoteSearch->writing) m_impl->CancelRemoteReplace();
+		else {
+			m_impl->StopDebounce();
+			m_impl->InvalidateSearch();
+			m_impl->SetWriteStatus(FormatMessage(m_impl->texts->remoteCancelled, m_impl->model.Text(), {}), false);
+		}
 		return true;
 	}
 	if (message.hwnd == m_impl->query || message.hwnd == m_impl->replace) {
@@ -1698,22 +1762,13 @@ void CSearchWorkbenchTool::Close()
 	if (!m_impl || m_impl->closed) return;
 	m_impl->closed = true;
 	m_impl->ReleaseRemoteSearch();
-	m_impl->SetWorkerWindow(nullptr);
-	m_impl->shared->stopping.store(true, std::memory_order_release);
-	if (m_impl->shared->stop != nullptr) ::SetEvent(m_impl->shared->stop);
-	if (m_impl->shared->wake != nullptr) ::SetEvent(m_impl->shared->wake);
-	m_impl->DropQueuedResults();
-	(void)m_impl->nativeSurface.Close();
-	if (m_impl->worker.joinable() && m_impl->workerRetirement) {
-		(void)workbench::WorkerRetirementService::Instance().Retire(
-			std::move(m_impl->worker), std::move(*m_impl->workerRetirement), m_impl->shared);
-		m_impl->workerRetirement.reset();
-	}
+	m_impl->StopWorker();
 	m_impl->scrollbar.Destroy();
 	m_impl->listBuffer.Reset();
 	m_impl->rootBuffer.Reset();
 	m_impl->rows.clear();
 	m_impl->results = {};
+	m_impl->StopDebounce();
 	if (m_impl->window != nullptr && ::IsWindow(m_impl->window)) ::DestroyWindow(m_impl->window);
 	m_impl->window = nullptr;
 	m_impl->query = nullptr;
@@ -1729,7 +1784,7 @@ void CSearchWorkbenchTool::SetRoot(std::wstring root)
 }
 
 void CSearchWorkbenchTool::SetRemoteRoot(std::uint64_t epoch, SearchRemoteOperations operations,
-	RemoteMatchActivationCallback activate)
+	RemoteMatchActivationCallback activate, std::weak_ptr<remote::RemoteNativeSearch> native)
 {
 	if (m_impl->closed) return;
 	auto target = std::make_shared<Impl::RemoteSearch>();
@@ -1737,7 +1792,38 @@ void CSearchWorkbenchTool::SetRemoteRoot(std::uint64_t epoch, SearchRemoteOperat
 	target->epoch = epoch;
 	target->operations = std::move(operations);
 	target->activate = std::move(activate);
+	target->native = std::move(native);
 	m_impl->SwitchSearchTarget(std::move(target));
+}
+
+bool CSearchWorkbenchTool::RunRemoteGrep(std::uint64_t epoch, SearchQuery query, bool replace)
+{
+	const auto target = m_impl->remoteSearch;
+	if (m_impl->closed || !epoch || !target || target->epoch != epoch || target->native.expired()
+		|| target->writing || target->confirming || !m_impl->query || !m_impl->replace
+		|| !query.FileScope() || !remote::IsValidRemoteSearchQuery(query) || (replace && !m_impl->CanReplace())) return false;
+	m_impl->StopDebounce();
+	m_impl->InvalidateSearch();
+	if (m_impl->remoteSearch != target || !target->owner) return false;
+	m_impl->updatingText = true;
+	const bool shown = ::SetWindowTextW(m_impl->query, query.Text().c_str()) != FALSE
+		&& ::SetWindowTextW(m_impl->replace, query.ReplaceText().c_str()) != FALSE;
+	m_impl->updatingText = false;
+	if (!shown || m_impl->remoteSearch != target || Impl::TextOf(m_impl->query) != query.Text()
+		|| Impl::TextOf(m_impl->replace) != query.ReplaceText()) return false;
+	m_impl->model = std::move(query);
+	if (!m_impl->SetReplaceVisible(replace)) return false;
+	m_impl->StartSearch();
+	if (replace) FocusReplace();
+	else FocusQuery();
+	return true;
+}
+
+SearchEncoding CSearchWorkbenchTool::PinnedEncoding() const noexcept
+{
+	const auto& target = m_impl->remoteSearch;
+	return target && target->pinned && target->pinned->NativePattern()
+		? target->pinned->NativePattern()->Encoding() : SearchEncoding::Auto;
 }
 
 void CSearchWorkbenchTool::ClearRemoteRoot()
@@ -1808,7 +1894,7 @@ void CSearchWorkbenchTool::SetQueryText(std::wstring text)
 	m_impl->StartSearch();
 }
 
-HWND CSearchWorkbenchTool::GetHwnd() const noexcept { return m_impl->window; }
+cxx::WindowMessage::Handle CSearchWorkbenchTool::GetHwnd() const noexcept { return m_impl->window; }
 
 void CSearchWorkbenchTool::SetNativeSurfaceSink(
 	rendering::FrameNativeSurfacePayloadSink sink) noexcept
@@ -1839,8 +1925,8 @@ rendering::FrameNativeSurfacePayloadResult CSearchWorkbenchTool::CloseNativeSurf
 	return m_impl->nativeSurface.Close();
 }
 
-LRESULT CALLBACK CSearchWorkbenchTool::EditSubclassProc(HWND window, UINT message, WPARAM wParam,
-	LPARAM lParam, UINT_PTR id, DWORD_PTR data)
+LRESULT CALLBACK CSearchWorkbenchTool::EditSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data)
 {
 	if (message == WM_NCDESTROY) {
 		::RemoveWindowSubclass(window, &CSearchWorkbenchTool::EditSubclassProc, id);
@@ -1854,8 +1940,8 @@ LRESULT CALLBACK CSearchWorkbenchTool::EditSubclassProc(HWND window, UINT messag
 	return ::DefSubclassProc(window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK CSearchWorkbenchTool::ListSubclassProc(HWND window, UINT message, WPARAM wParam,
-	LPARAM lParam, UINT_PTR id, DWORD_PTR data)
+LRESULT CALLBACK CSearchWorkbenchTool::ListSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data)
 {
 	if (message == WM_NCDESTROY) {
 		::RemoveWindowSubclass(window, &CSearchWorkbenchTool::ListSubclassProc, id);
@@ -1912,7 +1998,7 @@ LRESULT CALLBACK CSearchWorkbenchTool::ListSubclassProc(HWND window, UINT messag
 		case WM_MOUSEWHEEL:
 			// The native bar is hidden under the overlay; LISTBOX then ignores the
 			// wheel even while its rows exceed the viewport.
-			ScrollListByWheel(window, wParam, impl->wheelRemainder);
+			ScrollListByWheel(window, GET_WHEEL_DELTA_WPARAM(wParam), impl->wheelRemainder);
 			impl->scrollbar.Update();
 			return 0;
 		case WM_VSCROLL:
@@ -1929,8 +2015,8 @@ LRESULT CALLBACK CSearchWorkbenchTool::ListSubclassProc(HWND window, UINT messag
 	return ::DefSubclassProc(window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM wParam,
-	LPARAM lParam)
+LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		auto* self = static_cast<CSearchWorkbenchTool*>(
@@ -1952,7 +2038,7 @@ LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPA
 		const int saved = ::SaveDC(dc);
 		if (saved == 0) return 0;
 		const RECT client = impl.ClientRect();
-		FillRectangle(dc, client, impl.palette.sideBar.ToColorRef());
+		FillRectangle(dc, client, impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		if (impl.font.Get() != nullptr) ::SelectObject(dc, impl.font.Get());
 		::SetBkMode(dc, TRANSPARENT);
 		impl.PaintWidget(dc);
@@ -1970,7 +2056,7 @@ LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPA
 		const bool buffered = impl.rootBuffer.Ensure(target, width, height);
 		const HDC dc = buffered ? impl.rootBuffer.Dc() : target;
 		const int saved = ::SaveDC(dc);
-		FillRectangle(dc, buffered ? client : paint.rcPaint, impl.palette.sideBar.ToColorRef());
+		FillRectangle(dc, buffered ? client : paint.rcPaint, impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		if (impl.font.Get() != nullptr) ::SelectObject(dc, impl.font.Get());
 		::SetBkMode(dc, TRANSPARENT);
 		impl.PaintWidget(dc);
@@ -1981,7 +2067,7 @@ LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPA
 		return 0;
 	}
 	case WM_SETCURSOR: {
-		if (reinterpret_cast<HWND>(wParam) != window) break;
+		if (cxx::WindowMessage::Sender(wParam) != window) break;
 		POINT point{};
 		if (::GetCursorPos(&point) == FALSE || ::ScreenToClient(window, &point) == FALSE) break;
 		if (impl.ToggleAt(point) != EToggle::None) {
@@ -2007,7 +2093,7 @@ LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPA
 	case WM_TIMER:
 		if (wParam == kTypeTimer) {
 			// KillTimer leaves already queued messages in the UI queue.
-			if (impl.debouncePending) impl.StartSearch();
+			impl.OnDebounceTimer(wParam);
 			return 0;
 		}
 		break;
@@ -2054,22 +2140,30 @@ LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPA
 	}
 	case WM_CTLCOLOREDIT: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
-		::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
-		::SetBkColor(dc, impl.palette.inputBackground.ToColorRef());
-		::SetDCBrushColor(dc, impl.palette.inputBackground.ToColorRef());
+		::SetTextColor(dc, impl.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+		::SetBkColor(dc, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
+		::SetDCBrushColor(dc, impl.palette.Color(theme::ColorRole::InputBackground).ToColorRef());
 		// The native EDIT is one pixel inside PaintBox.  Keep its solid brush so
 		// deleting text invalidates and clears glyphs on every theme/DPI.
 		return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 	}
 	case WM_CTLCOLORLISTBOX: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
-		::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
-		::SetBkColor(dc, impl.palette.sideBar.ToColorRef());
-		::SetDCBrushColor(dc, impl.palette.sideBar.ToColorRef());
+		::SetTextColor(dc, impl.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+		::SetBkColor(dc, impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
+		::SetDCBrushColor(dc, impl.palette.Color(theme::ColorRole::SideBar).ToColorRef());
 		return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 	}
+	case WM_NCDESTROY:
+		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		impl.window = nullptr;
+		if (!impl.closed) {
+			impl.scrollbar.Detach();
+			self->Close();
+		}
+		break;
 	case kResultMessage: {
-		impl.AcceptResult(impl.TakeLatestResult());
+		impl.AcceptResult(impl.shared->Take());
 		return 0;
 	}
 	default:

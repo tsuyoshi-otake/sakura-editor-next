@@ -57,21 +57,30 @@ inline int CCaret::GetHankakuDy() const
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                      CCaretUnderLine                        //
+//                      キャレットの行・桁ガイド                 //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-/* カーソル行アンダーラインのON */
-void CCaretUnderLine::CaretUnderLineON( bool bDraw, bool bPaintDraw )
+CLayoutInt CaretScrollHistory::Admit(CLayoutInt rows, bool dragging, DWORD now) noexcept
 {
-	if( m_nLockCounter ) return;	//	ロックされていたら何もできない。
-	m_pcEditView->CaretUnderLineON( bDraw, bPaintDraw, m_nUnderLineLockCounter != 0 );
+	const DWORD interval = dragging && rows > 0 ? 30 : 80;
+	Int total(0);
+	for (const auto& [tick, delta] : m_events) {
+		if (now - tick <= interval) total += delta;
+	}
+	const auto accepted = total == 0 ? rows : CLayoutInt(0);
+	m_events[m_next] = { now, static_cast<Int>(accepted) };
+	m_next = (m_next + 1) % m_events.size();
+	return accepted;
 }
 
-/* カーソル行アンダーラインのOFF */
-void CCaretUnderLine::CaretUnderLineOFF( bool bDraw, bool bDrawPaint, bool bResetFlag )
+void CCaret::DrawHighlight(bool repaint) const
 {
-	if( m_nLockCounter ) return;	//	ロックされていたら何もできない。
-	m_pcEditView->CaretUnderLineOFF( bDraw, bDrawPaint, bResetFlag, m_nUnderLineLockCounter != 0 );
+	if (!m_highlightPauseDepth) m_pEditView->CaretUnderLineON(true, repaint, m_mouseSelectionDepth != 0);
+}
+
+void CCaret::EraseHighlight(CaretHighlightErase options) const
+{
+	if (!m_highlightPauseDepth) m_pEditView->CaretUnderLineOFF(options, m_mouseSelectionDepth != 0);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -81,7 +90,6 @@ void CCaretUnderLine::CaretUnderLineOFF( bool bDraw, bool bDrawPaint, bool bRese
 CCaret::CCaret(CEditView* pEditView, const CEditDoc* pEditDoc)
 : m_pEditView(pEditView)
 , m_pEditDoc(pEditDoc)
-, m_cUnderLine(pEditView)
 {
 	ClearCaretPosInfoCache();
 }
@@ -131,15 +139,14 @@ CLayoutInt CCaret::MoveCursor(
 	bool			bVertLineDoNotOFF	//!< [in] カーソル位置縦線を消去しない
 )
 {
-	CTextArea& area = m_pEditView->GetTextArea();
+	const CTextArea& area = m_pEditView->GetTextArea();
 	// スクロール処理
 	CLayoutInt	nScrollRowNum = CLayoutInt(0);
-	CLayoutInt	nScrollColNum = CLayoutInt(0);
 	int		nCaretMarginY;
 	CLayoutInt		nScrollMarginRight;
 	CLayoutInt		nScrollMarginLeft;
 
-	if( 0 >= m_pEditView->GetTextArea().m_nViewColNum ){
+	if( 0 >= m_pEditView->GetTextArea().VisibleColumns() ){
 		return CLayoutInt(0);
 	}
 
@@ -148,7 +155,7 @@ CLayoutInt CCaret::MoveCursor(
 	}
 	else{
 		//	2001/10/20 novice
-		nCaretMarginY = (Int)m_pEditView->GetTextArea().m_nViewRowNum / nCaretMarginRate;
+		nCaretMarginY = (Int)m_pEditView->GetTextArea().VisibleRows() / nCaretMarginRate;
 		if( 1 > nCaretMarginY ){
 			nCaretMarginY = 1;
 		}
@@ -164,14 +171,11 @@ CLayoutInt CCaret::MoveCursor(
 
 	// カーソル行アンダーラインのOFF
 	bool bDrawPaint = ptWk_CaretPos.GetY2() != m_pEditView->m_nOldUnderLineYBg;
-	m_cUnderLine.SetUnderLineDoNotOFF( bUnderLineDoNotOFF );
-	m_cUnderLine.SetVertLineDoNotOFF( bVertLineDoNotOFF );
-	m_cUnderLine.CaretUnderLineOFF( bScroll, bDrawPaint );	//	YAZAKI
-	m_cUnderLine.SetUnderLineDoNotOFF( false );
-	m_cUnderLine.SetVertLineDoNotOFF( false );
-	
+	EraseHighlight({ .draw = bScroll, .repaint = bDrawPaint,
+		.keepRow = bUnderLineDoNotOFF, .keepColumn = bVertLineDoNotOFF });
+
 	// 水平スクロール量（文字数）の算出
-	nScrollColNum = CLayoutInt(0);
+	CLayoutInt nScrollColNum(0);
 	nScrollMarginRight = m_pEditView->GetTextMetrics().GetLayoutXDefault(CKetaXInt(SCROLLMARGIN_RIGHT));
 	nScrollMarginLeft = m_pEditView->GetTextMetrics().GetLayoutXDefault(CKetaXInt(SCROLLMARGIN_LEFT));
 
@@ -180,17 +184,17 @@ CLayoutInt CCaret::MoveCursor(
 		// カーソルが真ん中にあるときに左右にぶれないように
 		CLayoutInt nNoMove = m_pEditView->GetTextMetrics().GetLayoutXDefault(CKetaXInt(SCROLLMARGIN_NOMOVE));
 		CLayoutInt Keta2Width = m_pEditView->GetTextMetrics().GetLayoutXDefault(CKetaXInt(2));
-		CLayoutInt a = ((m_pEditView->GetTextArea().m_nViewColNum) - nNoMove) / 2;
+		CLayoutInt a = ((m_pEditView->GetTextArea().VisibleColumns()) - nNoMove) / 2;
 		CLayoutInt nMin = (Keta2Width <= a ? a : CLayoutInt(0)); // 1だと全角移動に支障があるので2以上
 		nScrollMarginRight = t_min(nScrollMarginRight, nMin);
 		nScrollMarginLeft  = t_min(nScrollMarginLeft,  nMin);
 	}
 	
 	//	Aug. 14, 2005 genta 折り返し幅をLayoutMgrから取得するように
-	if( m_pEditDoc->m_cLayoutMgr.GetMaxLineLayout() > area.m_nViewColNum &&
-		ptWk_CaretPos.GetX() >area.GetViewLeftCol() + area.m_nViewColNum - nScrollMarginRight ){
+	if( m_pEditDoc->m_cLayoutMgr.GetMaxLineLayout() > area.VisibleColumns() &&
+		ptWk_CaretPos.GetX() >area.GetViewLeftCol() + area.VisibleColumns() - nScrollMarginRight ){
 		nScrollColNum =
-			( area.GetViewLeftCol() + area.m_nViewColNum - nScrollMarginRight ) - ptWk_CaretPos.GetX2();
+			( area.GetViewLeftCol() + area.VisibleColumns() - nScrollMarginRight ) - ptWk_CaretPos.GetX2();
 	}
 	else if( 0 < area.GetViewLeftCol() &&
 		ptWk_CaretPos.GetX() < area.GetViewLeftCol() + nScrollMarginLeft
@@ -211,17 +215,17 @@ CLayoutInt CCaret::MoveCursor(
 	//	From Here 2007.07.28 じゅうじ : 表示行数が3行以下の場合の動作改善
 	/* 垂直スクロール量（行数）の算出 */
 										// 画面が３行以下
-	if( m_pEditView->GetTextArea().m_nViewRowNum <= 3 ){
+	if( m_pEditView->GetTextArea().VisibleRows() <= 3 ){
 							// 移動先は、画面のスクロールラインより上か？（up キー）
 		if( ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine() < nCaretMarginY ){
 			if( ptWk_CaretPos.y < nCaretMarginY ){	//１行目に移動
 				nScrollRowNum = m_pEditView->GetTextArea().GetViewTopLine();
 			}
-			else if( m_pEditView->GetTextArea().m_nViewRowNum <= 1 ){	// 画面が１行
+			else if( m_pEditView->GetTextArea().VisibleRows() <= 1 ){	// 画面が１行
 				nScrollRowNum = m_pEditView->GetTextArea().GetViewTopLine() - ptWk_CaretPos.y;
 			}
 #if !(0)	// COMMENTにすると、上下の空きを死守しない為、縦移動はgoodだが、横移動の場合上下にぶれる
-			else if( m_pEditView->GetTextArea().m_nViewRowNum <= 2 ){	// 画面が２行
+			else if( m_pEditView->GetTextArea().VisibleRows() <= 2 ){	// 画面が２行
 				nScrollRowNum = m_pEditView->GetTextArea().GetViewTopLine() - ptWk_CaretPos.y;
 			}
 #endif
@@ -231,12 +235,12 @@ CLayoutInt CCaret::MoveCursor(
 			}
 		}else
 							// 移動先は、画面の最大行数－２より下か？（down キー）
-		if( ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine() >= (m_pEditView->GetTextArea().m_nViewRowNum - nCaretMarginY - 2) ){
+		if( ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine() >= (m_pEditView->GetTextArea().VisibleRows() - nCaretMarginY - 2) ){
 			CLayoutInt ii = m_pEditDoc->m_cLayoutMgr.GetLineCount();
 			if( ii - ptWk_CaretPos.y < nCaretMarginY + 1 &&
-				ii - m_pEditView->GetTextArea().GetViewTopLine() < m_pEditView->GetTextArea().m_nViewRowNum ) {
+				ii - m_pEditView->GetTextArea().GetViewTopLine() < m_pEditView->GetTextArea().VisibleRows() ) {
 			}
-			else if( m_pEditView->GetTextArea().m_nViewRowNum <= 2 ){	// 画面が２行、１行
+			else if( m_pEditView->GetTextArea().VisibleRows() <= 2 ){	// 画面が２行、１行
 				nScrollRowNum = m_pEditView->GetTextArea().GetViewTopLine() - ptWk_CaretPos.y;
 			}else{						// 画面が３行
 				nScrollRowNum = m_pEditView->GetTextArea().GetViewTopLine() - ptWk_CaretPos.y + 1;
@@ -252,57 +256,29 @@ CLayoutInt CCaret::MoveCursor(
 		}
 	}
 	// 移動先は、画面の最大行数－２より下か？（down キー）
-	else if( ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine() >= m_pEditView->GetTextArea().m_nViewRowNum - nCaretMarginY - 2 ){
+	else if( ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine() >= m_pEditView->GetTextArea().VisibleRows() - nCaretMarginY - 2 ){
 		CLayoutInt ii = m_pEditDoc->m_cLayoutMgr.GetLineCount();
 		if( ii - ptWk_CaretPos.y < nCaretMarginY + 1 &&
-			ii - m_pEditView->GetTextArea().GetViewTopLine() < m_pEditView->GetTextArea().m_nViewRowNum ) {
+			ii - m_pEditView->GetTextArea().GetViewTopLine() < m_pEditView->GetTextArea().VisibleRows() ) {
 		}
 		else{
 			nScrollRowNum =
-				-(ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine()) + (m_pEditView->GetTextArea().m_nViewRowNum - nCaretMarginY - 2);
+				-(ptWk_CaretPos.y - m_pEditView->GetTextArea().GetViewTopLine()) + (m_pEditView->GetTextArea().VisibleRows() - nCaretMarginY - 2);
 		}
 	}
 	//	To Here 2007.07.28 じゅうじ
 	if( bScroll ){
 		if( abs( (Int)nScrollRowNum ) < 7 &&
 			( m_pEditView->GetSelectionInfo().IsMouseSelecting() || m_pEditView->m_bDragMode )){
-			struct ScrollRowRecord{
-				Int nScrollRowNum;
-				DWORD dwTime;
-			};
-			static std::array<ScrollRowRecord, 512> s_records{};
-			static size_t s_recordPos = 0;
-			DWORD dwNow = GetTickCount();
-			Int nScrollRowsPerTiming = 0;
-			DWORD dwPerTiming = 80;
-			if( nScrollRowNum > 0 && m_pEditView->m_bDragMode ){
-				dwPerTiming = 30;
-			}
-
-			std::for_each(s_records.begin(), s_records.end(),
-				[ dwNow, dwPerTiming, &nScrollRowsPerTiming ]( ScrollRowRecord rec ){
-					if( ( dwNow - rec.dwTime ) <= dwPerTiming ){
-						nScrollRowsPerTiming += rec.nScrollRowNum;
-					}
-			});
-			if( abs( nScrollRowsPerTiming ) >= 1 ){
-				nScrollRowNum = 0;
-			}
-			auto& rec = s_records[s_recordPos];
-			rec.dwTime = dwNow;
-			rec.nScrollRowNum = nScrollRowNum;
-			++s_recordPos;
-			if( s_recordPos >=  s_records.size() ){
-				s_recordPos = 0;
-			}
+			nScrollRowNum = m_scrollHistory.Admit(nScrollRowNum, m_pEditView->m_bDragMode, ::GetTickCount());
 		}
 		/* スクロール */
-		if( t_abs( nScrollColNum ) >= m_pEditView->GetTextArea().m_nViewColNum ||
-			t_abs( nScrollRowNum ) >= m_pEditView->GetTextArea().m_nViewRowNum ){
+		if( t_abs( nScrollColNum ) >= m_pEditView->GetTextArea().VisibleColumns() ||
+			t_abs( nScrollRowNum ) >= m_pEditView->GetTextArea().VisibleRows() ){
 			m_pEditView->GetTextArea().OffsetViewTopLine(-nScrollRowNum);
 			if( m_pEditView->GetDrawSwitch() ){
 				m_pEditView->InvalidateRect( nullptr );
-				if( GetEditWnd().GetMiniMap().GetHwnd() ){
+				if( m_pEditView->Frame().GetMiniMap().GetHwnd() ){
 					m_pEditView->MiniMapRedraw(true);
 				}
 			}
@@ -337,7 +313,7 @@ CLayoutInt CCaret::MoveCursor(
 
 			if( m_pEditView->GetDrawSwitch() ){
 				m_pEditView->ScrollDraw(nScrollRowNum, nScrollColNum, rcScroll, rcClip, rcClip2);
-				if( GetEditWnd().GetMiniMap().GetHwnd() ){
+				if( m_pEditView->Frame().GetMiniMap().GetHwnd() ){
 					m_pEditView->MiniMapRedraw(false);
 				}
 			}
@@ -365,7 +341,7 @@ CLayoutInt CCaret::MoveCursor(
 		m_pEditView->ReleaseDC( hdc );
 
 		/* アンダーラインの再描画 */
-		m_cUnderLine.CaretUnderLineON(true, bDrawPaint);
+		DrawHighlight(bDrawPaint);
 
 		/* キャレットの行桁位置を表示する */
 		ShowCaretPosInfo();
@@ -384,7 +360,7 @@ CLayoutInt CCaret::MoveCursor(
 
 	// アウトライン表示の選択位置を更新
 	CLayoutPoint poCaret = GetCaretLayoutPos();
-	GetEditWnd().m_cDlgFuncList.NotifyCaretMovement( poCaret.GetY2() + 1, poCaret.GetX2() + 1 );
+	m_pEditView->Frame().m_cDlgFuncList.NotifyCaretMovement( poCaret.GetY2() + 1, poCaret.GetX2() + 1 );
 	m_pEditView->MarkRenderDamage(editor::rendering::EEditViewDamage::Caret);
 
 	return nScrollRowNum;
@@ -409,13 +385,13 @@ CLayoutInt CCaret::MoveCursorToClientPoint( const POINT& ptClientPos, bool test,
 {
 	CLayoutInt		nScrollRowNum;
 	CLayoutPoint	ptLayoutPos;
-	m_pEditView->GetTextArea().ClientToLayout(ptClientPos, &ptLayoutPos);
+	m_pEditView->GetTextArea().ClientToLayout(CMyPoint(ptClientPos), &ptLayoutPos);
 
 	int dx = 0; // ←これでいいらしい
 
 	nScrollRowNum = MoveCursorProperly( ptLayoutPos, true, test, pCaretPosNew, 1000, dx );
 	if( !test ){
-		m_nCaretPosX_Prev = GetCaretLayoutPos().GetX2();
+		RememberCurrentColumn();
 	}
 	return nScrollRowNum;
 }
@@ -456,7 +432,7 @@ BOOL CCaret::GetAdjustCursorPos(
 			}
 			else{
 				// EOFだけの行
-				ptPosXY2.y++;
+				++ptPosXY2.y;
 				ptPosXY2.x = CLayoutInt(0);
 			}
 		}else{
@@ -479,7 +455,7 @@ void CCaret::ShowEditCaret()
 	}
 	//必要なインターフェース
 	const CLayoutMgr* pLayoutMgr=&m_pEditDoc->m_cLayoutMgr;
-	CommonSetting* pCommon=&GetDllShareData().m_Common;
+	const CommonSetting* pCommon = &m_pEditView->ViewSettings();
 	const STypeConfig* pTypes=&m_pEditDoc->m_cDocType.GetDocumentAttribute();
 
 	using namespace WCODE;
@@ -536,7 +512,7 @@ void CCaret::ShowEditCaret()
 		;
 	}else {
 		// 画面外の場合はキャレットを隠す
-		HideCaret_( m_pEditView->GetHwnd() ); // 2002/07/22 novice
+		HideNativeCaret(); // 2002/07/22 novice
 		m_pEditView->SetIMECompFormPos();
 		return;
 	}
@@ -565,7 +541,7 @@ void CCaret::ShowEditCaret()
 				/* 指定された桁に対応する行のデータ内の位置を調べる */
 				nIdxFrom = GetCaretLogicPos().GetX() - pcLayout->GetLogicOffset();
 				if( nIdxFrom >= nLineLen ||
-					WCODE::IsLineDelimiter(pLine[nIdxFrom], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ||
+					WCODE::IsLineDelimiter(pLine[nIdxFrom], m_pEditView->ViewSettings().m_sEdit.m_bEnableExtEol) ||
 					pLine[nIdxFrom] == TAB ){
 					nCaretWidth = GetHankakuDx();
 				}
@@ -597,7 +573,7 @@ void CCaret::ShowEditCaret()
 			/* 指定された桁に対応する行のデータ内の位置を調べる */
 			nIdxFrom = GetCaretLogicPos().GetX() - pcLayout->GetLogicOffset();
 			if( nIdxFrom >= nLineLen ||
-				WCODE::IsLineDelimiter(pLine[nIdxFrom], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ||
+				WCODE::IsLineDelimiter(pLine[nIdxFrom], m_pEditView->ViewSettings().m_sEdit.m_bEnableExtEol) ||
 				pLine[nIdxFrom] == TAB ){
 				nCaretWidth = GetHankakuDx();
 			}else{
@@ -610,10 +586,10 @@ void CCaret::ShowEditCaret()
 	}
 
 	//	キャレット色の取得
-	const ColorInfo* ColorInfoArr = pTypes->m_ColorInfoArr;
-	int nCaretColor = ( ColorInfoArr[COLORIDX_CARET_IME].m_bDisp && m_pEditView->IsImeON() )? COLORIDX_CARET_IME: COLORIDX_CARET;
-	COLORREF crCaret = ColorInfoArr[nCaretColor].m_sColorAttr.m_cTEXT;
-	COLORREF crBack = ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cBACK;
+	const ColorInfo* ColorInfoArr = pTypes->Syntax().Colors();
+	int nCaretColor = ( ColorInfoArr[COLORIDX_CARET_IME].Visible() && m_pEditView->IsImeON() )? COLORIDX_CARET_IME: COLORIDX_CARET;
+	COLORREF crCaret = ColorInfoArr[nCaretColor].Colors().Text();
+	COLORREF crBack = ColorInfoArr[COLORIDX_TEXT].Colors().Background();
 
 	if( !ExistCaretFocus() ){
 		/* キャレットがなかった場合 */
@@ -641,7 +617,7 @@ void CCaret::ShowEditCaret()
 	::SetCaretPos( ptDrawPos.x, ptDrawPos.y );
 
 	/* キャレットの表示 */
-	ShowCaret_( m_pEditView->GetHwnd() ); // 2002/07/22 novice
+	ShowNativeCaret(); // 2002/07/22 novice
 
 	m_crCaret = crCaret;	//	2006.12.07 ryoji
 	m_pEditView->m_crBack2 = crBack;		//	2006.12.07 ryoji
@@ -712,10 +688,10 @@ void CCaret::ShowCaretPosInfo()
 
 	// -- -- -- -- キャレット位置 -> ptCaret -- -- -- -- //
 	//
-	bool bCaretHabaMode = GetDllShareData().m_Common.m_sStatusbar.m_bDispColByChar == 0;
+	bool bCaretHabaMode = m_pEditView->ViewSettings().m_sStatusbar.m_bDispColByChar == 0;
 	CMyPoint ptCaret;
 	//行番号をロジック単位で表示
-	if(pTypes->m_bLineNumIsCRLF){
+	if(pTypes->Layout().UsesLogicalLineNumbers()){
 		if( bCaretHabaMode ){
 			ptCaret.y = GetCaretLogicPos().GetPOINT().y;
 			if( pcLayout ){
@@ -766,15 +742,13 @@ void CCaret::ShowCaretPosInfo()
 			if( nIdx < nLineLen - (pcLayout->GetLayoutEol().GetLen()?1:0) ){
 				//auto_sprintf( szCaretChar, L"%04x", );
 				//任意の文字コードからUnicodeへ変換する		2008/6/9 Uchi
-				CCodeBase* pCode = CCodeFactory::CreateCodeBase(m_pEditDoc->GetDocumentEncoding(), false);
-				CommonSetting_Statusbar* psStatusbar = &GetDllShareData().m_Common.m_sStatusbar;
+				auto pCode = CCodeFactory::CreateCodeBase(m_pEditDoc->GetDocumentEncoding(), false);
+				const auto* psStatusbar = &m_pEditView->ViewSettings().m_sStatusbar;
 				EConvertResult ret = pCode->UnicodeToHex(&pLine[nIdx], nLineLen - nIdx, szCaretChar, psStatusbar);
-				delete pCode;
 				if (ret != RESULT_COMPLETE) {
 					// うまくコードが取れなかった(Unicodeで表示)
 					pCode = CCodeFactory::CreateCodeBase(CODE_UNICODE, false);
 					/* EConvertResult ret = */ pCode->UnicodeToHex(&pLine[nIdx], nLineLen - nIdx, szCaretChar, psStatusbar);
-					delete pCode;
 				}
 			}
 			else{
@@ -866,9 +840,10 @@ void CCaret::ShowCaretPosInfo()
 		auto setStatusText = [&](int nIndex, int nOption, const WCHAR* pszText) {
 			bool ret = statusBar.SetStatusText(nIndex, nOption, pszText);
 			if (ret) {
-				RECT partRect;
-				ApiWrap::StatusBar_GetRect(hWnd, nIndex, &partRect);
-				::UnionRect(&updatedRect, &updatedRect, &partRect);
+				RECT partRect{};
+				if (ApiWrap::StatusBar_GetRect(hWnd, nIndex, partRect)) {
+					::UnionRect(&updatedRect, &updatedRect, &partRect);
+				}
 			}
 		};
 		::SendMessage(hWnd, WM_SETREDRAW, FALSE, 0);
@@ -899,7 +874,7 @@ CLayoutInt CCaret::Cursor_UPDOWN( CLayoutInt nMoveLines, bool bSelect )
 {
 	//必要なインターフェース
 	const CLayoutMgr* const pLayoutMgr = &m_pEditDoc->m_cLayoutMgr;
-	const CommonSetting* const pCommon = &GetDllShareData().m_Common;
+	const CommonSetting* const pCommon = &m_pEditView->ViewSettings();
 
 	const CLayoutPoint ptCaret = GetCaretLayoutPos();
 
@@ -954,7 +929,7 @@ CLayoutInt CCaret::Cursor_UPDOWN( CLayoutInt nMoveLines, bool bSelect )
 				i = nLineLen;
 				break;
 			}
-			if( it.getColumn() + it.getColumnDelta() > m_nCaretPosX_Prev ){
+			if( it.getColumn() + it.getColumnDelta() > m_preferredColumn ){
 				i = it.getIndex();
 				break;
 			}
@@ -970,7 +945,7 @@ CLayoutInt CCaret::Cursor_UPDOWN( CLayoutInt nMoveLines, bool bSelect )
 		if( pCommon->m_sGeneral.m_bIsFreeCursorMode
 			|| m_pEditView->GetSelectionInfo().IsBoxSelecting()
 		) {
-			ptTo.x = m_nCaretPosX_Prev;
+			ptTo.x = m_preferredColumn;
 		}
 	}
 	if( ptTo.x != GetCaretLayoutPos().GetX() ){
@@ -1050,10 +1025,10 @@ void CCaret::CreateEditCaret( COLORREF crCaret, COLORREF crBack, int nWidth, int
 /*!
 	キャレットの表示
 */
-void CCaret::ShowCaret_( HWND hwnd )
+void CCaret::ShowNativeCaret()
 {
 	if ( m_bCaretShowFlag == false ){
-		::ShowCaret( hwnd );
+		::ShowCaret(m_pEditView->GetHwnd());
 		m_bCaretShowFlag = true;
 	}
 }
@@ -1061,10 +1036,10 @@ void CCaret::ShowCaret_( HWND hwnd )
 /*!
 	キャレットの非表示
 */
-void CCaret::HideCaret_( HWND hwnd )
+void CCaret::HideNativeCaret()
 {
 	if ( m_bCaretShowFlag == true ){
-		::HideCaret( hwnd );
+		::HideCaret(m_pEditView->GetHwnd());
 		m_bCaretShowFlag = false;
 	}
 }
@@ -1074,7 +1049,7 @@ void CCaret::CopyCaretStatus(CCaret* pCaret) const
 {
 	pCaret->SetCaretLayoutPos(GetCaretLayoutPos());
 	pCaret->SetCaretLogicPos(GetCaretLogicPos());
-	pCaret->m_nCaretPosX_Prev = m_nCaretPosX_Prev;	/* ビュー左端からのカーソル桁位置（０オリジン）*/
+	pCaret->RememberColumn(PreferredColumn());	/* ビュー左端からのカーソル桁位置（０オリジン）*/
 
 	//※ キャレットのサイズはコピーしない。2002/05/12 YAZAKI
 }
@@ -1088,7 +1063,7 @@ POINT CCaret::CalcCaretDrawPos(const CLayoutPoint& ptCaretPos) const
 	int nPosY;
 	if( nY < 0 ){
 		nPosY = -1;
-	}else if( m_pEditView->GetTextArea().m_nViewRowNum < nY ){
+	}else if( m_pEditView->GetTextArea().VisibleRows() < nY ){
 		nPosY = m_pEditView->GetTextArea().GetAreaBottom() + 1;
 	}else{
 		nPosY = m_pEditView->GetTextArea().GetAreaTop()
@@ -1149,6 +1124,11 @@ CLayoutInt CCaret::MoveCursorProperly(
 	else{
 		/* 移動先の行のデータを取得 */
 		m_pEditDoc->m_cLayoutMgr.GetLineStr( ptNewXY.GetY2(), &nLineLen, &pcLayout );
+		if( !pcLayout ){
+			// GetLineStr leaves the length unset when there is no layout row.
+			if( ptNewXYNew ) *ptNewXYNew = GetCaretLayoutPos();
+			return CLayoutInt(0);
+		}
 
 		int nColWidth = m_pEditView->GetTextMetrics().GetCharPxWidth();
 		CLayoutInt nPosX = CLayoutInt(0);
@@ -1161,7 +1141,7 @@ CLayoutInt CCaret::MoveCursorProperly(
 				break;
 			}
 			if( it.getColumn() + it.getColumnDelta() > ptNewXY.GetX2() ){
-				if (ptNewXY.GetX2() >= (pcLayout ? pcLayout->GetIndent() : CLayoutInt(0)) && ((ptNewXY.GetX2() - it.getColumn()) * nColWidth + dx) * 2 >= it.getColumnDelta() * nColWidth){
+				if (ptNewXY.GetX2() >= pcLayout->GetIndent() && ((ptNewXY.GetX2() - it.getColumn()) * nColWidth + dx) * 2 >= it.getColumnDelta() * nColWidth){
 				//if (ptNewXY.GetX2() >= (pcLayout ? pcLayout->GetIndent() : CLayoutInt(0)) && (it.getColumnDelta() > CLayoutInt(1)) && ((it.getColumn() + it.getColumnDelta() - ptNewXY.GetX2()) <= it.getColumnDelta() / 2)){
 					nPosX += it.getColumnDelta();
 				}
@@ -1180,7 +1160,7 @@ CLayoutInt CCaret::MoveCursorProperly(
 		if( i >= nLineLen ){
 			// 2011.12.26 フリーカーソル/矩形でデータ付きEOFの右側へ移動できるように
 			/* フリーカーソルモードか */
-			if( GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode
+			if( m_pEditView->ViewSettings().m_sGeneral.m_bIsFreeCursorMode
 			  || ( m_pEditView->GetSelectionInfo().IsMouseSelecting() && m_pEditView->GetSelectionInfo().IsBoxSelecting() )	/* マウス範囲選択中 && 矩形範囲選択中 */
 			  || ( m_pEditView->m_bDragMode && m_pEditView->m_bDragBoxData ) /* OLE DropTarget && 矩形データ */
 			){

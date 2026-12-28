@@ -34,9 +34,7 @@ struct CPpaTest : public ::testing::Test, public window::EditorTestSuite, public
 		SetUpEditor();
 
 		// PPA実行情報を初期化する
-		info = std::make_unique<CPPA::PpaExecInfo>();
-		info->m_pcEditView = &pcEditWnd->GetActiveView();
-		info->m_bError = false;
+		info = std::make_unique<CPPA::PpaExecInfo>(pcEditWnd->GetActiveView());
 	}
 
 	/*!
@@ -149,42 +147,42 @@ TEST_F(CPpaTest, GetDeclarations)
  */
 TEST_F(CPpaTest, ppaErrorProc)
 {
-	// 既にエラーフラグが立っていたらメッセージは出さない
-	info->m_bError = true;
-	CPPA::CallErrorProc(*info, int(F_FILENEW) + 1, nullptr);
+	auto report = [](int code, const char* message) {
+		CPPA::PpaExecInfo call(pcEditWnd->GetActiveView());
+		EXPECT_FALSE(call.HasError());
+		CPPA::CallErrorProc(call, code, message);
+		EXPECT_TRUE(call.HasError());
+		// 同じ実行で再度エラーが届いても二重表示しない。
+		CPPA::CallErrorProc(call, code, message);
+	};
 
 	// コマンドエラー
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, int(F_FILENEW) + 1, nullptr), L"関数の実行エラー\nprocedure S_FileNew; index 30101;");
+	EXPECT_ERROUT(report(int(F_FILENEW) + 1, nullptr), L"関数の実行エラー\nprocedure S_FileNew; index 30101;");
 
 	// 関数エラー
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, int(F_GETFILENAME) + 1, nullptr), L"関数の実行エラー\nfunction S_GetFilename: string; index 40001;");
+	EXPECT_ERROUT(report(int(F_GETFILENAME) + 1, nullptr), L"関数の実行エラー\nfunction S_GetFilename: string; index 40001;");
 
 	// 不明な関数エラー
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, 1 + 1, nullptr), L"不明な関数の実行エラー(バグです)\nFunc_ID=1");
+	EXPECT_ERROUT(report(1 + 1, nullptr), L"不明な関数の実行エラー(バグです)\nFunc_ID=1");
 
 	// エラー情報が不正
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, 0, nullptr), L"エラー情報が不正");
+	EXPECT_ERROUT(report(0, nullptr), L"エラー情報が不正");
 
 	// 詳細不明のPPAエラー
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, 0, ""), L"詳細不明のエラー");
+	EXPECT_ERROUT(report(0, ""), L"詳細不明のエラー");
 
 	// 詳細ありのPPAエラー
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, 0, "test"), L"test");
+	EXPECT_ERROUT(report(0, "test"), L"test");
 
 	// 未定義のエラー
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, -1, "test"), L"未定義のエラー\nError_CD=-1\ntest");
+	EXPECT_ERROUT(report(-1, "test"), L"未定義のエラー\nError_CD=-1\ntest");
 
 	// デバッグ情報付きのエラー
-	info->m_cMemDebug = "debug";
-	info->m_bError = false;
-	EXPECT_ERROUT(CPPA::CallErrorProc(*info, 0, nullptr), L"エラー情報が不正\ndebug");
+	CPPA::PpaExecInfo diagnostic(pcEditWnd->GetActiveView());
+	char text[] = "debug";
+	char* value = text;
+	ASSERT_EQ(0, CPPA::CallStrObj(diagnostic, 2, true, &value));
+	EXPECT_ERROUT(CPPA::CallErrorProc(diagnostic, 0, nullptr), L"エラー情報が不正\ndebug");
 }
 
 /*!
@@ -196,10 +194,18 @@ TEST_F(CPpaTest, ppaErrorProc)
 TEST_F(CPpaTest, ppaProc)
 {
 	std::array ppszArgs1 = { "something is wrong." };
-	std::array ppszArgs2 = { LPCSTR(nullptr) };
+	std::array<const char*, 1> ppszArgs2{ nullptr };
 
 	// 正常なマクロ呼出
 	EXPECT_THAT(CPPA::CallProc(*info, F_OKCANCELBOX, ppszArgs1), Eq(0));
+
+	// 変換中に移動し得る短い文字列を複数渡し、行と桁を同時に参照する。
+	std::array position = { "1", "1", "0" };
+	EXPECT_EQ(0, CPPA::CallProc(*info, F_MOVECURSOR, position));
+
+	// 欠落した桁を詰めて、後続引数を桁・選択指定として解釈してはいけない。
+	std::array<const char*, 4> sparse{ "1", nullptr, "1", "0" };
+	EXPECT_EQ(int(F_MOVECURSOR) + 1, CPPA::CallProc(*info, F_MOVECURSOR, sparse));
 
 	// パラメーター不足でエラー
 	EXPECT_THAT(CPPA::CallProc(*info, F_WCHAR, ppszArgs2), Eq(int(F_WCHAR) + 1));
@@ -214,7 +220,7 @@ TEST_F(CPpaTest, ppaProc)
 TEST_F(CPpaTest, ppaIntFunc)
 {
 	std::array ppszArgs1 = { "$I" };
-	std::array ppszArgs2 = { LPCSTR(nullptr) };
+	std::array<const char*, 1> ppszArgs2{ nullptr };
 	std::array ppszArgs3 = { "0" };
 	std::array ppszArgs4 = { "1" };
 
@@ -222,6 +228,10 @@ TEST_F(CPpaTest, ppaIntFunc)
 	int nValue = -1;
 	EXPECT_THAT(CPPA::CallIntFunc(*info, F_ISINSMODE, ppszArgs2, &nValue), Eq(0));
 
+	// 型の付いた引数の欠落時は変換せず、返り値とエラーを確定する。
+	nValue = -1;
+	EXPECT_EQ(int(F_GETLINECOUNT) + 1, CPPA::CallIntFunc(*info, F_GETLINECOUNT, ppszArgs2, &nValue));
+	EXPECT_EQ(0, nValue);
 	EXPECT_THAT(CPPA::CallIntFunc(*info, F_GETLINECOUNT, ppszArgs3, &nValue), Eq(0));
 
 	// パラメーター不足でfalseを返すケース
@@ -243,12 +253,17 @@ TEST_F(CPpaTest, ppaIntFunc)
 TEST_F(CPpaTest, ppaStrFunc)
 {
 	std::array ppszArgs1 = { "$I" };
-	std::array ppszArgs2 = { LPCSTR(nullptr) };
+	std::array<const char*, 1> ppszArgs2{ nullptr };
 	std::array ppszArgs3 = { "0" };
 
 	// 文字列を返すマクロ関数を呼び出す
 	LPSTR pszValue = nullptr;
 	EXPECT_THAT(CPPA::CallStrFunc(*info, F_EXPANDPARAMETER, ppszArgs1, &pszValue), Eq(0));
+	pszValue = nullptr;
+	EXPECT_THAT(CPPA::CallStrFunc(*info, F_EXPANDPARAMETER, ppszArgs3, &pszValue), Eq(0));
+	EXPECT_THAT(pszValue, StrEq("0"));
+	EXPECT_EQ(int(F_EXPANDPARAMETER) + 1, CPPA::CallStrFunc(*info, F_EXPANDPARAMETER, ppszArgs2, &pszValue));
+	EXPECT_THAT(pszValue, StrEq(""));
 
 	// 数値を返すマクロ関数を呼び出す
 	EXPECT_THAT(CPPA::CallStrFunc(*info, F_ISINSMODE, ppszArgs2, &pszValue), Eq(int(F_ISINSMODE) + 1));
@@ -270,7 +285,7 @@ TEST_F(CPpaTest, ppaStrObj)
 {
 	LPSTR pszValue = nullptr;
 	EXPECT_THAT(CPPA::CallStrObj(*info, 2, false, &pszValue), Eq(0));
-	EXPECT_THAT(pszValue, StrEq("debug"));
+	EXPECT_THAT(pszValue, StrEq(""));
 
 	std::string test{ "test" };
 	pszValue = test.data();

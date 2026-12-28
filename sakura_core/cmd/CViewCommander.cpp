@@ -27,8 +27,10 @@
 // 2007.10.25 kobake CViewCommanderクラスに分離
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "CViewCommander.h"
 #include "CViewCommander_inline.h"
+#include <array>
 
 //@@@ 2002.2.2 YAZAKI マクロはCSMacroMgrに統一
 #include "macro/CSMacroMgr.h"
@@ -44,6 +46,12 @@ CViewCommander::CViewCommander(CEditView* pEditView) : m_pCommanderView(pEditVie
 	m_pcSMacroMgr = CEditApp::getInstance()->GetMacroManager();
 }
 
+// A menu command has no control handle. Queue it after the popup is dismissed.
+void CViewCommander::PostMenuCommand(int commandId)
+{
+	if (commandId != 0) ::PostMessageCmd(GetMainWindow(), WM_COMMAND, MAKEWPARAM(commandId, 0), 0);
+}
+
 /*!
 	コマンドコードによる処理振り分け
 
@@ -56,10 +64,10 @@ CViewCommander::CViewCommander(CEditView* pEditView) : m_pCommanderView(pEditVie
 BOOL CViewCommander::HandleCommand(
 	EFunctionCode	nCommand,
 	bool			bRedraw,
-	LPARAM			lparam1,
-	LPARAM			lparam2,
-	LPARAM			lparam3,
-	LPARAM			lparam4,
+	cxx::WindowMessage::Long			lparam1,
+	cxx::WindowMessage::Long			lparam2,
+	cxx::WindowMessage::Long			lparam3,
+	cxx::WindowMessage::Long			lparam4,
 	FileOpenResult*	openResult
 )
 {
@@ -68,7 +76,6 @@ BOOL CViewCommander::HandleCommand(
 	if (openResult) *openResult = FileOpenResult::NotApplicable;
 	BOOL	bRet = TRUE;
 	bool	bRepeat = false;
-	int		nFuncID;
 
 	//	May. 19, 2006 genta 上位16bitに送信元の識別子が入るように変更したので
 	//	下位16ビットのみを取り出す
@@ -80,13 +87,13 @@ BOOL CViewCommander::HandleCommand(
 	if( m_pCommanderView->m_nAutoScrollMode && F_AUTOSCROLL != nCommand ){
 		m_pCommanderView->AutoScrollExit();
 	}
-	m_pCommanderView->GetCaret().m_bClearStatus = true;
+	m_pCommanderView->GetCaret().BeginCommandStatus();
 	// -------------------------------------
 	//	Jan. 10, 2005 genta
 	//	Call message translators
 	// -------------------------------------
 	m_pCommanderView->TranslateCommand_grep( nCommand, bRedraw, lparam1, lparam2, lparam3, lparam4 );
-	m_pCommanderView->TranslateCommand_isearch( nCommand, bRedraw, lparam1, lparam2, lparam3, lparam4 );
+	m_pCommanderView->TranslateCommand_isearch(nCommand, lparam1);
 
 	// 2013.09.23 novice 機能が利用可能か調べる
 	if( !IsFuncEnable( GetDocument(), GetEditWindow()->GetShareData(), nCommand ) ){
@@ -106,13 +113,12 @@ BOOL CViewCommander::HandleCommand(
 		return -1;
 	}
 	/* キーリピート状態 */
-	if( m_bPrevCommand == nCommand ){
+	if( m_previousCommand == nCommand ){
 		bRepeat = true;
 	}
-	m_bPrevCommand = nCommand;
+	m_previousCommand = nCommand;
 	const DLLSHAREDATA* pShareData = GetEditWindow()->GetShareData();
-	if( pShareData->m_sFlags.m_bRecordingKeyMacro &&									/* キーボードマクロの記録中 */
-		pShareData->m_sFlags.m_hwndRecordingKeyMacro == GetMainWindow() &&	/* キーボードマクロを記録中のウィンドウ */
+	if( pShareData->MacroState().IsRecordingOwnedBy(GetMainWindow()) &&	/* キーボードマクロを記録中のウィンドウ */
 		( nCommandFrom & FA_NONRECORD ) != FA_NONRECORD	/* 2007.07.07 genta 記録抑制フラグ off */
 	){
 		/* キーリピート状態をなくする */
@@ -125,8 +131,8 @@ BOOL CViewCommander::HandleCommand(
 		){
 			/* キーマクロのバッファにデータ追加 */
 			//@@@ 2002.1.24 m_CKeyMacroMgrをCEditDocへ移動
-			LPARAM lparams[] = {lparam1, lparam2, lparam3, lparam4};
-			m_pcSMacroMgr->Append( STAND_KEYMACRO, nCommand, lparams, m_pCommanderView );
+			std::array lparams{lparam1, lparam2, lparam3, lparam4};
+			m_pcSMacroMgr->Append( STAND_KEYMACRO, nCommand, lparams.data(), m_pCommanderView );
 		}
 	}
 
@@ -147,7 +153,7 @@ BOOL CViewCommander::HandleCommand(
 		if( !m_pcSMacroMgr->Exec( nCommand - F_USERMACRO_0, G_AppInstance(), m_pCommanderView,
 			nCommandFrom & FA_NONRECORD )){
 			InfoMessage(
-				this->m_pCommanderView->m_hwndParent,
+				this->m_pCommanderView->GetPaneWindow(),
 				LS(STR_ERR_MACRO1),
 				nCommand - F_USERMACRO_0,
 				m_pcSMacroMgr->GetFile( nCommand - F_USERMACRO_0 )
@@ -162,7 +168,7 @@ BOOL CViewCommander::HandleCommand(
 	//	Call mode basis message handler
 	// -------------------------------------
 	m_pCommanderView->PreprocessCommand_hokan(nCommand);
-	if( m_pCommanderView->ProcessCommand_isearch( nCommand, bRedraw, lparam1, lparam2, lparam3, lparam4 ))
+	if( m_pCommanderView->ProcessCommand_isearch(nCommand, lparam1))
 		return TRUE;
 
 	// -------------------------------------
@@ -170,20 +176,18 @@ BOOL CViewCommander::HandleCommand(
 	//	ここより前ではUndoバッファの準備ができていないので
 	//	文書の操作を行ってはいけない
 	//@@@ 2002.2.2 YAZAKI HandleCommand内でHandleCommandを呼び出せない問題に対処（何か副作用がある？）
-	if( nullptr == GetOpeBlk() ){	/* 操作ブロック */
-		auto operationBlock = std::make_unique<COpeBlk>();
-		SetOpeBlk(operationBlock.release());
-	}
-	GetOpeBlk()->AddRef();	//参照カウンタ増加
+	EnsureOpeBlk().AddRef();
 
 	//	Jan. 10, 2005 genta コメント
 	//	ここより後ではswitchの後ろでUndoを正しく登録するため，
 	//	途中で処理の打ち切りを行ってはいけない
 	// -------------------------------------
 
+	// Cursor and box-selection macros use integer option bits, never addresses.
+	const int cursorOptions = static_cast<int>(lparam1);
+	const int boxOptions = static_cast<int>(lparam2);
 	const auto workingCopyDispatch = GetEditWindow()->TryExecuteWorkingCopyFileCommand(
-		SLegacyEditorFunctionCommand(originalCommand, bRedraw,
-			lparam1, lparam2, lparam3, lparam4));
+		SLegacyEditorFunctionCommand(originalCommand, bRedraw, lparam1, lparam2, lparam3));
 	if (workingCopyDispatch.Handled()) {
 		bRet = workingCopyDispatch.LegacyResult();
 	}
@@ -199,22 +203,22 @@ BOOL CViewCommander::HandleCommand(
 	case F_FILENEW_NEWWINDOW:	Command_FILENEW_NEWWINDOW();break;
 	//	Oct. 2, 2001 genta マクロ用機能拡張
 	case F_FILEOPEN: {
-		const auto result = Command_FILEOPEN((const WCHAR*)lparam1);
+		const auto result = Command_FILEOPEN(cxx::WindowMessage::BorrowedText(lparam1));
 		if (openResult) *openResult = result;
 		break;
 	}
-	case F_FILEOPEN2:			Command_FILEOPEN((const WCHAR*)lparam1, (ECodeType)lparam2, lparam3 != 0, (const WCHAR*)lparam4);break;	//ファイルを開く2
-	case F_FILEOPEN_DROPDOWN:	Command_FILEOPEN((const WCHAR*)lparam1);break;			/* ファイルを開く(ドロップダウン) */	//@@@ 2002.06.15 MIK
+	case F_FILEOPEN2:			Command_FILEOPEN(cxx::WindowMessage::BorrowedText(lparam1), (ECodeType)lparam2, lparam3 != 0, cxx::WindowMessage::BorrowedText(lparam4));break;	//ファイルを開く2
+	case F_FILEOPEN_DROPDOWN:	Command_FILEOPEN(cxx::WindowMessage::BorrowedText(lparam1));break;			/* ファイルを開く(ドロップダウン) */	//@@@ 2002.06.15 MIK
 	case F_FILESAVE:			bRet = Command_FILESAVE();break;	/* 上書き保存 */
-	case F_FILESAVEAS_DIALOG:	bRet = Command_FILESAVEAS_DIALOG((const WCHAR*)lparam1, (ECodeType)lparam2, (EEolType)lparam3);break;	/* 名前を付けて保存 */
-	case F_FILESAVEAS:			bRet = Command_FILESAVEAS((const WCHAR*)lparam1,(EEolType)lparam3);break;	/* 名前を付けて保存 */
+	case F_FILESAVEAS_DIALOG:	bRet = Command_FILESAVEAS_DIALOG(cxx::WindowMessage::BorrowedText(lparam1), (ECodeType)lparam2, (EEolType)lparam3);break;	/* 名前を付けて保存 */
+	case F_FILESAVEAS:			bRet = Command_FILESAVEAS(cxx::WindowMessage::BorrowedText(lparam1),(EEolType)lparam3);break;	/* 名前を付けて保存 */
 	case F_FILESAVEALL:			bRet = Command_FILESAVEALL();break;	/* 全ての編集ウィンドウで上書き保存 */ // Jan. 23, 2005 genta
 	case F_FILESAVE_QUIET:		bRet = Command_FILESAVE(false,false); break;	/* 静かに上書き保存 */ // Jan. 24, 2005 genta
 	case F_FILESAVECLOSE:
 		//	Feb. 28, 2004 genta 保存＆閉じる
 		//	保存が不要なら単に閉じる
 		{	// Command_FILESAVE()とは別に保存不要をチェック	//### Command_FILESAVE() は実際に保存した場合だけ true を返すようになった（仕様変更？）
-			if( !GetDllShareData().m_Common.m_sFile.m_bEnableUnmodifiedOverwrite && !GetDocument()->m_cDocEditor.IsModified() ){
+			if( !m_pCommanderView->ViewSettings().m_sFile.m_bEnableUnmodifiedOverwrite && !GetDocument()->m_cDocEditor.IsModified() ){
 				Command_WINCLOSE();
 				break;
 			}
@@ -260,8 +264,8 @@ BOOL CViewCommander::HandleCommand(
 	case F_PROFILEMGR:			Command_PROFILEMGR();break;			// プロファイルマネージャ
 	case F_EXITALLEDITORS:		Command_EXITALLEDITORS();break;		/* 編集の全終了 */	// 2007.02.13 ryoji 追加
 	case F_EXITALL:				Command_EXITALL();break;			/* サクラエディタの全終了 */	//Dec. 26, 2000 JEPRO 追加
-	case F_PUTFILE:				Command_PUTFILE((LPCWSTR)lparam1, (ECodeType)lparam2, (int)lparam3);break;	/* 作業中ファイルの一時出力 */ //maru 2006.12.10
-	case F_INSFILE:				Command_INSFILE((LPCWSTR)lparam1, (ECodeType)lparam2, (int)lparam3);break;	/* キャレット位置にファイル挿入 */ //maru 2006.12.10
+	case F_PUTFILE:				Command_PUTFILE(cxx::WindowMessage::BorrowedText(lparam1), (ECodeType)lparam2, (int)lparam3);break;	/* 作業中ファイルの一時出力 */ //maru 2006.12.10
+	case F_INSFILE:				Command_INSFILE(cxx::WindowMessage::BorrowedText(lparam1), (ECodeType)lparam2, (int)lparam3);break;	/* キャレット位置にファイル挿入 */ //maru 2006.12.10
 
 	/* 編集系 */
 	case F_UNDO:				Command_UNDO();break;				/* 元に戻す(Undo) */
@@ -304,8 +308,8 @@ BOOL CViewCommander::HandleCommand(
 	case F_WORDLEFT:		Command_WORDLEFT( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;				/* 単語の左端に移動 */
 	case F_WORDRIGHT:		Command_WORDRIGHT( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;				/* 単語の右端に移動 */
 	//	0ct. 29, 2001 genta マクロ向け機能拡張
-	case F_GOLINETOP:		Command_GOLINETOP( m_pCommanderView->GetSelectionInfo().IsSelectionLocked(), lparam1  ); break;		//行頭に移動(折り返し単位/改行単位)
-	case F_GOLINEEND:		Command_GOLINEEND( m_pCommanderView->GetSelectionInfo().IsSelectionLocked(), 0, lparam1 ); break;		//行末に移動(折り返し単位)
+	case F_GOLINETOP:		Command_GOLINETOP( m_pCommanderView->GetSelectionInfo().IsSelectionLocked(), cursorOptions  ); break;		//行頭に移動(折り返し単位/改行単位)
+	case F_GOLINEEND:		Command_GOLINEEND( m_pCommanderView->GetSelectionInfo().IsSelectionLocked(), 0, cursorOptions ); break;		//行末に移動(折り返し単位)
 //	case F_ROLLDOWN:		Command_ROLLDOWN( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;				//スクロールダウン
 //	case F_ROLLUP:			Command_ROLLUP( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;					//スクロールアップ
 	case F_HalfPageUp:		Command_HalfPageUp( m_pCommanderView->GetSelectionInfo().IsSelectionLocked(), CLayoutYInt(lparam1) ); break;				//半ページアップ	//Oct. 6, 2000 JEPRO 名称をPC-AT互換機系に変更(ROLL→PAGE) //Oct. 10, 2000 JEPRO 名称変更
@@ -325,23 +329,25 @@ BOOL CViewCommander::HandleCommand(
 	case F_GONEXTPARAGRAPH:	Command_GONEXTPARAGRAPH( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;			//次の段落へ進む
 	case F_GOPREVPARAGRAPH:	Command_GOPREVPARAGRAPH( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;			//前の段落へ戻る
 	case F_AUTOSCROLL:	Command_AUTOSCROLL(); break;	//オートスクロール
-	case F_WHEELUP:			Command_WHEELUP(lparam1); break;
-	case F_WHEELDOWN:		Command_WHEELDOWN(lparam1); break;
-	case F_WHEELLEFT:		Command_WHEELLEFT(lparam1); break;
-	case F_WHEELRIGHT:		Command_WHEELRIGHT(lparam1); break;
-	case F_WHEELPAGEUP:		Command_WHEELPAGEUP(lparam1); break;
-	case F_WHEELPAGEDOWN:	Command_WHEELPAGEDOWN(lparam1); break;
-	case F_WHEELPAGELEFT:	Command_WHEELPAGELEFT(lparam1); break;
-	case F_WHEELPAGERIGHT:	Command_WHEELPAGERIGHT(lparam1); break;
+	case F_WHEELUP:
+	case F_WHEELDOWN:
+	case F_WHEELLEFT:
+	case F_WHEELRIGHT:
+	case F_WHEELPAGEUP:
+	case F_WHEELPAGEDOWN:
+	case F_WHEELPAGELEFT:
+	case F_WHEELPAGERIGHT:
+		m_pCommanderView->ApplyWheelDelta(CEditView::WheelInput::FromCommand(nCommand, lparam1));
+		break;
 	case F_MODIFYLINE_NEXT:	Command_MODIFYLINE_NEXT( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;	// 次の変更行へ
 	case F_MODIFYLINE_PREV:	Command_MODIFYLINE_PREV( m_pCommanderView->GetSelectionInfo().IsSelectionLocked() ); break;	// 前の変更行へ
 
 	/* 選択系 */
 	case F_SELECTWORD:		Command_SELECTWORD();break;						//現在位置の単語選択
 	case F_SELECTALL:		Command_SELECTALL();break;						//すべて選択
-	case F_SELECTLINE:		Command_SELECTLINE( lparam1 );break;			//1行選択	// 2007.10.13 nasukoji
+	case F_SELECTLINE:		Command_SELECTLINE();break;			//1行選択	// 2007.10.13 nasukoji
 	case F_BEGIN_SEL:		Command_BEGIN_SELECT();break;					/* 範囲選択開始 */
-	case F_UP_SEL:			Command_UP( true, bRepeat, lparam1 ); break;	//(範囲選択)カーソル上移動
+	case F_UP_SEL:			Command_UP( true, bRepeat, CLayoutInt(static_cast<int>(lparam1)) ); break;	//(範囲選択)カーソル上移動
 	case F_DOWN_SEL:		Command_DOWN( true, bRepeat ); break;			//(範囲選択)カーソル下移動
 	case F_LEFT_SEL:		Command_LEFT( true, bRepeat ); break;			//(範囲選択)カーソル左移動
 	case F_RIGHT_SEL:		Command_RIGHT( true, false, bRepeat ); break;	//(範囲選択)カーソル右移動
@@ -349,8 +355,8 @@ BOOL CViewCommander::HandleCommand(
 	case F_DOWN2_SEL:		Command_DOWN2( true );break;					//(範囲選択)カーソル下移動(２行ごと)
 	case F_WORDLEFT_SEL:	Command_WORDLEFT( true );break;					//(範囲選択)単語の左端に移動
 	case F_WORDRIGHT_SEL:	Command_WORDRIGHT( true );break;				//(範囲選択)単語の右端に移動
-	case F_GOLINETOP_SEL:	Command_GOLINETOP( true, lparam1 );break;		//(範囲選択)行頭に移動(折り返し単位/改行単位)
-	case F_GOLINEEND_SEL:	Command_GOLINEEND( true, 0, lparam1 );break;	//(範囲選択)行末に移動(折り返し単位)
+	case F_GOLINETOP_SEL:	Command_GOLINETOP( true, cursorOptions );break;		//(範囲選択)行頭に移動(折り返し単位/改行単位)
+	case F_GOLINEEND_SEL:	Command_GOLINEEND( true, 0, cursorOptions );break;	//(範囲選択)行末に移動(折り返し単位)
 //	case F_ROLLDOWN_SEL:	Command_ROLLDOWN( TRUE ); break;				//(範囲選択)スクロールダウン
 //	case F_ROLLUP_SEL:		Command_ROLLUP( TRUE ); break;					//(範囲選択)スクロールアップ
 	case F_HalfPageUp_Sel:	Command_HalfPageUp( true, CLayoutYInt(lparam1) ); break;				//(範囲選択)半ページアップ
@@ -367,35 +373,35 @@ BOOL CViewCommander::HandleCommand(
 	/* 矩形選択系 */
 //	case F_BOXSELALL:		Command_BOXSELECTALL();break;		//矩形ですべて選択
 	case F_BEGIN_BOX:		Command_BEGIN_BOXSELECT( true );break;	/* 矩形範囲選択開始 */
-	case F_UP_BOX:			Sub_BoxSelectLock(lparam1); this->Command_UP( true, bRepeat ); break;		//(矩形選択)カーソル上移動
-	case F_DOWN_BOX:		Sub_BoxSelectLock(lparam1); this->Command_DOWN( true, bRepeat ); break;		//(矩形選択)カーソル下移動
-	case F_LEFT_BOX:		Sub_BoxSelectLock(lparam1); this->Command_LEFT( true, bRepeat ); break;		//(矩形選択)カーソル左移動
-	case F_RIGHT_BOX:		Sub_BoxSelectLock(lparam1); this->Command_RIGHT( true, false, bRepeat ); break;	//(矩形選択)カーソル右移動
-	case F_UP2_BOX:			Sub_BoxSelectLock(lparam1); this->Command_UP2( true ); break;				//(矩形選択)カーソル上移動(２行ごと)
-	case F_DOWN2_BOX:		Sub_BoxSelectLock(lparam1); this->Command_DOWN2( true );break;				//(矩形選択)カーソル下移動(２行ごと)
-	case F_WORDLEFT_BOX:	Sub_BoxSelectLock(lparam1); this->Command_WORDLEFT( true );break;			//(矩形選択)単語の左端に移動
-	case F_WORDRIGHT_BOX:	Sub_BoxSelectLock(lparam1); this->Command_WORDRIGHT( true );break;			//(矩形選択)単語の右端に移動
-	case F_GOLOGICALLINETOP_BOX:Sub_BoxSelectLock(lparam2); this->Command_GOLINETOP( true, 8 | lparam1 );break;	//(矩形選択)行頭に移動(改行単位)
-//	case F_GOLOGICALLINEEND_BOX:Sub_BoxSelectLock(lparam2); this->Command_GOLINEEND( true, 0, 8 | lparam1 );break;	//(矩形選択)行末に移動(改行単位)
-	case F_GOLINETOP_BOX:	Sub_BoxSelectLock(lparam2); this->Command_GOLINETOP( true, lparam1 );break;	//(矩形選択)行頭に移動(折り返し単位/改行単位)
-	case F_GOLINEEND_BOX:	Sub_BoxSelectLock(lparam2); this->Command_GOLINEEND( true, 0, lparam1 );break;	//(矩形選択)行末に移動(折り返し単位/改行単位)
-	case F_HalfPageUp_BOX:	Sub_BoxSelectLock(lparam2); this->Command_HalfPageUp( true, CLayoutYInt(lparam1) ); break;		//(矩形選択)半ページアップ
-	case F_HalfPageDown_BOX:Sub_BoxSelectLock(lparam2); this->Command_HalfPageDown( true, CLayoutYInt(lparam1) ); break;		//(矩形選択)半ページダウン
-	case F_1PageUp_BOX:		Sub_BoxSelectLock(lparam2); this->Command_1PageUp( true, CLayoutYInt(lparam1) ); break;			//(矩形選択)１ページアップ
-	case F_1PageDown_BOX:	Sub_BoxSelectLock(lparam2); this->Command_1PageDown( true, CLayoutYInt(lparam1) ); break;			//(矩形選択)１ページダウン
-	case F_GOFILETOP_BOX:	Sub_BoxSelectLock(lparam1); this->Command_GOFILETOP( true );break;			//(矩形選択)ファイルの先頭に移動
-	case F_GOFILEEND_BOX:	Sub_BoxSelectLock(lparam1); this->Command_GOFILEEND( true );break;			//(矩形選択)ファイルの最後に移動
+	case F_UP_BOX:			Sub_BoxSelectLock(cursorOptions); this->Command_UP( true, bRepeat ); break;		//(矩形選択)カーソル上移動
+	case F_DOWN_BOX:		Sub_BoxSelectLock(cursorOptions); this->Command_DOWN( true, bRepeat ); break;		//(矩形選択)カーソル下移動
+	case F_LEFT_BOX:		Sub_BoxSelectLock(cursorOptions); this->Command_LEFT( true, bRepeat ); break;		//(矩形選択)カーソル左移動
+	case F_RIGHT_BOX:		Sub_BoxSelectLock(cursorOptions); this->Command_RIGHT( true, false, bRepeat ); break;	//(矩形選択)カーソル右移動
+	case F_UP2_BOX:			Sub_BoxSelectLock(cursorOptions); this->Command_UP2( true ); break;				//(矩形選択)カーソル上移動(２行ごと)
+	case F_DOWN2_BOX:		Sub_BoxSelectLock(cursorOptions); this->Command_DOWN2( true );break;				//(矩形選択)カーソル下移動(２行ごと)
+	case F_WORDLEFT_BOX:	Sub_BoxSelectLock(cursorOptions); this->Command_WORDLEFT( true );break;			//(矩形選択)単語の左端に移動
+	case F_WORDRIGHT_BOX:	Sub_BoxSelectLock(cursorOptions); this->Command_WORDRIGHT( true );break;			//(矩形選択)単語の右端に移動
+	case F_GOLOGICALLINETOP_BOX:Sub_BoxSelectLock(boxOptions); this->Command_GOLINETOP( true, 8 | cursorOptions );break;	//(矩形選択)行頭に移動(改行単位)
+//	case F_GOLOGICALLINEEND_BOX:Sub_BoxSelectLock(boxOptions); this->Command_GOLINEEND( true, 0, 8 | cursorOptions );break;	//(矩形選択)行末に移動(改行単位)
+	case F_GOLINETOP_BOX:	Sub_BoxSelectLock(boxOptions); this->Command_GOLINETOP( true, cursorOptions );break;	//(矩形選択)行頭に移動(折り返し単位/改行単位)
+	case F_GOLINEEND_BOX:	Sub_BoxSelectLock(boxOptions); this->Command_GOLINEEND( true, 0, cursorOptions );break;	//(矩形選択)行末に移動(折り返し単位/改行単位)
+	case F_HalfPageUp_BOX:	Sub_BoxSelectLock(boxOptions); this->Command_HalfPageUp( true, CLayoutYInt(lparam1) ); break;		//(矩形選択)半ページアップ
+	case F_HalfPageDown_BOX:Sub_BoxSelectLock(boxOptions); this->Command_HalfPageDown( true, CLayoutYInt(lparam1) ); break;		//(矩形選択)半ページダウン
+	case F_1PageUp_BOX:		Sub_BoxSelectLock(boxOptions); this->Command_1PageUp( true, CLayoutYInt(lparam1) ); break;			//(矩形選択)１ページアップ
+	case F_1PageDown_BOX:	Sub_BoxSelectLock(boxOptions); this->Command_1PageDown( true, CLayoutYInt(lparam1) ); break;			//(矩形選択)１ページダウン
+	case F_GOFILETOP_BOX:	Sub_BoxSelectLock(cursorOptions); this->Command_GOFILETOP( true );break;			//(矩形選択)ファイルの先頭に移動
+	case F_GOFILEEND_BOX:	Sub_BoxSelectLock(cursorOptions); this->Command_GOFILEEND( true );break;			//(矩形選択)ファイルの最後に移動
 
 	/* クリップボード系 */
 	case F_CUT:						Command_CUT();break;					//切り取り(選択範囲をクリップボードにコピーして削除)
-	case F_COPY:					Command_COPY( false, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy );break;			//コピー(選択範囲をクリップボードにコピー)
+	case F_COPY:					Command_COPY( false, m_pCommanderView->ViewSettings().m_sEdit.m_bAddCRLFWhenCopy );break;			//コピー(選択範囲をクリップボードにコピー)
 	case F_COPY_ADDCRLF:			Command_COPY( false, true );break;		//折り返し位置に改行をつけてコピー(選択範囲をクリップボードにコピー)
-	case F_COPY_CRLF:				Command_COPY( false, GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy, EEolType::cr_and_lf );break;	//CRLF改行でコピー(選択範囲をクリップボードにコピー)
+	case F_COPY_CRLF:				Command_COPY( false, m_pCommanderView->ViewSettings().m_sEdit.m_bAddCRLFWhenCopy, EEolType::cr_and_lf );break;	//CRLF改行でコピー(選択範囲をクリップボードにコピー)
 	case F_PASTE:					Command_PASTE( (int)lparam1 );break;				//貼り付け(クリップボードから貼り付け)
-	case F_PASTEBOX:				Command_PASTEBOX( (int)lparam1 );break;				//矩形貼り付け(クリップボードから矩形貼り付け)
-	case F_INSBOXTEXT:				Command_INSBOXTEXT((const wchar_t*)lparam1, (int)lparam2 );break;				//矩形テキスト挿入
-	case F_INSTEXT_W:				Command_INSTEXT( bRedraw, (const wchar_t*)lparam1, (CLogicInt)lparam2, lparam3!=FALSE );break;/* テキストを貼り付け */ // 2004.05.14 Moca 長さを示す引数追加
-	case F_ADDTAIL_W:				Command_ADDTAIL( (const wchar_t*)lparam1, (int)lparam2 );break;	/* 最後にテキストを追加 */
+	case F_PASTEBOX:				Command_PASTEBOX();break;				//矩形貼り付け(クリップボードから矩形貼り付け)
+	case F_INSBOXTEXT:				Command_INSBOXTEXT(cxx::WindowMessage::BorrowedText(lparam1), (int)lparam2 );break;				//矩形テキスト挿入
+	case F_INSTEXT_W:				Command_INSTEXT(bRedraw, { cxx::WindowMessage::BorrowedText(lparam1), (CLogicInt)lparam2 });break;/* テキストを貼り付け */ // 2004.05.14 Moca 長さを示す引数追加
+	case F_ADDTAIL_W:				Command_ADDTAIL( cxx::WindowMessage::BorrowedText(lparam1), (int)lparam2 );break;	/* 最後にテキストを追加 */
 	case F_COPYFNAME:				Command_COPYFILENAME();break;			//このファイル名をクリップボードにコピー / /2002/2/3 aroka
 	case F_COPYPATH:				Command_COPYPATH();break;				//このファイルのパス名をクリップボードにコピー
 	case F_COPYDIRPATH:				Command_COPYDIRPATH();break;				//このファイルのフォルダー名をクリップボードにコピー
@@ -446,12 +452,12 @@ BOOL CViewCommander::HandleCommand(
 	/* 検索系 */
 	case F_SEARCH_DIALOG:		Command_SEARCH_DIALOG();break;												//検索(単語検索ダイアログ)
 	case F_SEARCH_BOX:			Command_SEARCH_BOX();break;		// Jan. 13, 2003 MIK					//検索(ボックス)	// 2006.06.04 yukihane Command_SEARCH_BOX()
-	case F_SEARCH_NEXT:			Command_SEARCH_NEXT( true, bRedraw, false, (HWND)lparam1, (const WCHAR*)lparam2 );break;	//次を検索
-	case F_SEARCH_PREV:			Command_SEARCH_PREV( bRedraw, (HWND)lparam1 );break;						//前を検索
+	case F_SEARCH_NEXT:			Command_SEARCH_NEXT( true, bRedraw, false, cxx::WindowMessage::Sender(lparam1), cxx::WindowMessage::BorrowedText(lparam2) );break;	//次を検索
+	case F_SEARCH_PREV:			Command_SEARCH_PREV( bRedraw, cxx::WindowMessage::Sender(lparam1) );break;						//前を検索
 	case F_REPLACE_DIALOG:	//置換(置換ダイアログ)
 		Command_REPLACE_DIALOG();	//@@@ 2002.2.2 YAZAKI ダイアログ呼び出しと、実行を分離
 		break;
-	case F_REPLACE:				Command_REPLACE( (HWND)lparam1 );break;			//置換実行 @@@ 2002.2.2 YAZAKI
+	case F_REPLACE:				Command_REPLACE( cxx::WindowMessage::Sender(lparam1) );break;			//置換実行 @@@ 2002.2.2 YAZAKI
 	case F_REPLACE_ALL:			Command_REPLACE_ALL();break;		//すべて置換実行(通常) 2002.2.8 hor 2006.04.02 かろと
 	case F_SEARCH_CLEARMARK:	Command_SEARCH_CLEARMARK();break;	//検索マークのクリア
 	case F_GREP_DIALOG:	//Grepダイアログの表示
@@ -476,10 +482,10 @@ BOOL CViewCommander::HandleCommand(
 	case F_TAGJUMPBACK:		Command_TAGJUMPBACK();break;					/* タグジャンプバック機能 */
 	case F_TAGS_MAKE:		Command_TagsMake();break;						//タグファイルの作成	//@@@ 2003.04.13 MIK
 	case F_DIRECT_TAGJUMP:	Command_TagJumpByTagsFileMsg( true );break;				/* ダイレクトタグジャンプ機能 */	//@@@ 2003.04.15 MIK
-	case F_TAGJUMP_KEYWORD:	Command_TagJumpByTagsFileKeyword( (const wchar_t*)lparam1 );break;	/* @@ 2005.03.31 MIK キーワードを指定してダイレクトタグジャンプ機能 */
+	case F_TAGJUMP_KEYWORD:	Command_TagJumpByTagsFileKeyword( cxx::WindowMessage::BorrowedText(lparam1) );break;	/* @@ 2005.03.31 MIK キーワードを指定してダイレクトタグジャンプ機能 */
 	case F_COMPARE:			Command_COMPARE();break;						/* ファイル内容比較 */
 	case F_DIFF_DIALOG:		Command_Diff_Dialog();break;					/* DIFF差分表示(ダイアログ) */	//@@@ 2002.05.25 MIK
-	case F_DIFF:			Command_Diff( (const WCHAR*)lparam1, (int)lparam2 );break;		/* DIFF差分表示 */	//@@@ 2002.05.25 MIK	// 2005.10.03 maru
+	case F_DIFF:			Command_Diff( cxx::WindowMessage::BorrowedText(lparam1), (int)lparam2 );break;		/* DIFF差分表示 */	//@@@ 2002.05.25 MIK	// 2005.10.03 maru
 	case F_DIFF_NEXT:		Command_Diff_Next();break;						/* DIFF差分表示(次へ) */		//@@@ 2002.05.25 MIK
 	case F_DIFF_PREV:		Command_Diff_Prev();break;						/* DIFF差分表示(前へ) */		//@@@ 2002.05.25 MIK
 	case F_DIFF_RESET:		Command_Diff_Reset();break;						/* DIFF差分表示(全解除) */		//@@@ 2002.05.25 MIK
@@ -501,9 +507,9 @@ BOOL CViewCommander::HandleCommand(
 	case F_CHG_CHARSET:		Command_CHG_CHARSET( (ECodeType)lparam1, lparam2 != 0 );break;	//文字コードセット指定	2010/6/14 Uchi
 	// From Here 2003.06.23 Moca
 	// F_CHGMOD_EOL_xxx はマクロに記録されないが、F_CHGMOD_EOLはマクロに記録されるので、マクロ関数を統合できるという手はず
-	case F_CHGMOD_EOL_CRLF:	HandleCommand( F_CHGMOD_EOL, bRedraw, static_cast<LPARAM>(EEolType::cr_and_lf), 0, 0, 0 );break;	//入力する改行コードをCRLFに設定
-	case F_CHGMOD_EOL_LF:	HandleCommand( F_CHGMOD_EOL, bRedraw, static_cast<LPARAM>(EEolType::line_feed), 0, 0, 0 );break;	//入力する改行コードをLFに設定
-	case F_CHGMOD_EOL_CR:	HandleCommand( F_CHGMOD_EOL, bRedraw, static_cast<LPARAM>(EEolType::carriage_return), 0, 0, 0 );break;	//入力する改行コードをCRに設定
+	case F_CHGMOD_EOL_CRLF:	HandleCommand( F_CHGMOD_EOL, bRedraw, cxx::WindowMessage::ToLong(EEolType::cr_and_lf), 0, 0, 0 );break;	//入力する改行コードをCRLFに設定
+	case F_CHGMOD_EOL_LF:	HandleCommand( F_CHGMOD_EOL, bRedraw, cxx::WindowMessage::ToLong(EEolType::line_feed), 0, 0, 0 );break;	//入力する改行コードをLFに設定
+	case F_CHGMOD_EOL_CR:	HandleCommand( F_CHGMOD_EOL, bRedraw, cxx::WindowMessage::ToLong(EEolType::carriage_return), 0, 0, 0 );break;	//入力する改行コードをCRに設定
 	// 2006.09.03 Moca F_CHGMOD_EOLで break 忘れの修正
 	case F_CHGMOD_EOL:		Command_CHGMOD_EOL( (EEolType)lparam1 );break;	//入力する改行コードを設定
 	// To Here 2003.06.23 Moca
@@ -545,7 +551,7 @@ BOOL CViewCommander::HandleCommand(
 	case F_WRAPWINDOWWIDTH:	Command_WRAPWINDOWWIDTH();break;/* 現在のウィンドウ幅で折り返し */	//Oct. 7, 2000 JEPRO WRAPWINDIWWIDTH を WRAPWINDOWWIDTH に変更
 	case F_FAVORITE:		Command_Favorite();break;		//履歴の管理	//@@@ 2003.04.08 MIK
 	//	Jan. 29, 2005 genta 引用符の設定
-	case F_SET_QUOTESTRING:	Command_SET_QUOTESTRING((const WCHAR*)lparam1);	break;
+	case F_SET_QUOTESTRING:	Command_SET_QUOTESTRING(cxx::WindowMessage::BorrowedText(lparam1));	break;
 	case F_TMPWRAPNOWRAP:	HandleCommand( F_TEXTWRAPMETHOD, bRedraw, WRAP_NO_TEXT_WRAP, 0, 0, 0 );break;	// 折り返さない（一時設定）			// 2008.05.30 nasukoji
 	case F_TMPWRAPSETTING:	HandleCommand( F_TEXTWRAPMETHOD, bRedraw, WRAP_SETTING_WIDTH, 0, 0, 0 );break;	// 指定桁で折り返す（一時設定）		// 2008.05.30 nasukoji
 	case F_TMPWRAPWINDOW:	HandleCommand( F_TEXTWRAPMETHOD, bRedraw, WRAP_WINDOW_WIDTH, 0, 0, 0 );break;	// 右端で折り返す（一時設定）		// 2008.05.30 nasukoji
@@ -564,7 +570,7 @@ BOOL CViewCommander::HandleCommand(
 		/* 再帰処理対策 */
 		m_pCommanderView->SetUndoBuffer( true );
 		/* 名前を指定してマクロ実行 */
-		Command_EXECEXTMACRO( (const WCHAR*)lparam1, (const WCHAR*)lparam2 );
+		Command_EXECEXTMACRO( cxx::WindowMessage::BorrowedText(lparam1), cxx::WindowMessage::BorrowedText(lparam2) );
 		return bRet;
 	//	From Here Sept. 20, 2000 JEPRO 名称CMMANDをCOMMANDに変更
 	//	case F_EXECCMMAND:		Command_EXECCMMAND();break;	/* 外部コマンド実行 */
@@ -575,7 +581,7 @@ BOOL CViewCommander::HandleCommand(
 	//	To Here Sept. 20, 2000
 	case F_EXECMD:
 		//Command_EXECCOMMAND((const char*)lparam1);
-		Command_EXECCOMMAND((LPCWSTR)lparam1, (int)lparam2, (LPCWSTR)lparam3);	//	2006.12.03 maru 引数の拡張のため
+		Command_EXECCOMMAND(cxx::WindowMessage::BorrowedText(lparam1), (int)lparam2, cxx::WindowMessage::BorrowedText(lparam3));	//	2006.12.03 maru 引数の拡張のため
 		break;
 
 	/* カスタムメニュー */
@@ -610,21 +616,20 @@ BOOL CViewCommander::HandleCommand(
 	case F_CUSTMENU_24: /* カスタムメニュー24 */
 		/* 再帰処理対策 */
 		m_pCommanderView->SetUndoBuffer( true );
-		nFuncID = Command_CUSTMENU( nCommand - F_CUSTMENU_1 + 1 );
-		if( 0 != nFuncID ){
+		if (const auto nFuncID = Command_CUSTMENU(nCommand - F_CUSTMENU_1 + 1); nFuncID != 0) {
 			/* コマンドコードによる処理振り分け */
 //			HandleCommand( nFuncID, true, 0, 0, 0, 0 );
-			::PostMessageCmd( GetMainWindow(), WM_COMMAND, MAKELONG( nFuncID, 0 ), (LPARAM)nullptr );
+			::PostMessageCmd( GetMainWindow(), WM_COMMAND, MAKELONG( nFuncID, 0 ), 0 );
 		}
 		return bRet;
 
 	/* ウィンドウ系 */
-	case F_SPLIT_V:			cmd::window::Command_SPLIT_V(); break;		//上下に分割
-	case F_SPLIT_H:			cmd::window::Command_SPLIT_H(); break;		//左右に分割
-	case F_SPLIT_VH:		cmd::window::Command_SPLIT_VH(); break;		//縦横に分割
-	case F_WINMAXIMIZE:		cmd::window::Command_WINMAXIMIZE(); break;	//編集ウインドウを最大化
-	case F_WINMINIMIZE:		cmd::window::Command_WINMINIMIZE(); break;	//編集ウインドウを最小化
-	case F_WINRESTORE:		cmd::window::Command_WINRESTORE(); break;	//編集ウインドウを元のサイズに戻す
+	case F_SPLIT_V:			Command_SPLIT_V(); break;		//上下に分割
+	case F_SPLIT_H:			Command_SPLIT_H(); break;		//左右に分割
+	case F_SPLIT_VH:		Command_SPLIT_VH(); break;		//縦横に分割
+	case F_WINMAXIMIZE:		ShowEditorWindow(SW_MAXIMIZE); break;	//編集ウインドウを最大化
+	case F_WINMINIMIZE:		ShowEditorWindow(SW_MINIMIZE); break;	//編集ウインドウを最小化
+	case F_WINRESTORE:		ShowEditorWindow(SW_RESTORE); break;	//編集ウインドウを元のサイズに戻す
 	case F_WINCLOSE:		Command_WINCLOSE();break;	//ウィンドウを閉じる
 	case F_WIN_CLOSEALL:	/* すべてのウィンドウを閉じる */	//Oct. 7, 2000 jepro 「編集ウィンドウの全終了」を左記のように変更
 		//Oct. 17, 2000 JEPRO 名前を変更(F_FILECLOSEALL→F_WIN_CLOSEALL)
@@ -632,15 +637,15 @@ BOOL CViewCommander::HandleCommand(
 		break;
 	case F_BIND_WINDOW:		Command_BIND_WINDOW();break;	//結合して表示 2004.07.14 Kazika 新規追加
 	case F_CASCADE:			Command_CASCADE();break;		//重ねて表示
-	case F_TILE_V:			Command_TILE_V();break;			//上下に並べて表示
-	case F_TILE_H:			Command_TILE_H();break;			//左右に並べて表示
+	case F_TILE_V:			TileEditorWindows(TileDirection::Rows); break;			//上下に並べて表示
+	case F_TILE_H:			TileEditorWindows(TileDirection::Columns); break;			//左右に並べて表示
 	case F_MAXIMIZE_V:		Command_MAXIMIZE_V();break;		//縦方向に最大化
 	case F_MAXIMIZE_H:		Command_MAXIMIZE_H();break;		//横方向に最大化 //2001.02.10 by MIK
 	case F_MINIMIZE_ALL:	Command_MINIMIZE_ALL();break;	/* すべて最小化 */	//	Sept. 17, 2000 jepro 説明の「全て」を「すべて」に統一
 	case F_REDRAW:			Command_REDRAW();break;			/* 再描画 */
 	case F_WIN_OUTPUT:		Command_WIN_OUTPUT();break;		//アウトプットウィンドウ表示
-	case F_TRACEOUT:		Command_TRACEOUT((const wchar_t*)lparam1, (int)lparam2, (int)lparam3);break;		//マクロ用アウトプットウィンドウに表示 maru 2006.04.26
-	case F_TOPMOST:			Command_WINTOPMOST( lparam1 );break;	//常に手前に表示 Moca
+	case F_TRACEOUT:		Command_TRACEOUT(cxx::WindowMessage::BorrowedText(lparam1), (int)lparam2, (int)lparam3);break;		//マクロ用アウトプットウィンドウに表示 maru 2006.04.26
+	case F_TOPMOST:			GetEditWindow()->WindowTopMost(static_cast<int>(lparam1)); break;	//常に手前に表示 Moca
 	case F_WINLIST:			Command_WINLIST( nCommandFrom );break;		/* ウィンドウ一覧ポップアップ表示処理 */	// 2006.03.23 fon // 2006.05.19 genta 引数追加
 	case F_DLGWINLIST:		Command_DLGWINLIST();break;		// ウィンドウ一覧表示
 	case F_GROUPCLOSE:		Command_GROUPCLOSE();break;		/* グループを閉じる */		// 2007.06.20 ryoji 追加
@@ -667,7 +672,7 @@ BOOL CViewCommander::HandleCommand(
 	case F_EXTHELP1:	Command_EXTHELP1();break;		/* 外部ヘルプ１ */
 	case F_EXTHTMLHELP:	/* 外部HTMLヘルプ */
 		//	Jul. 5, 2002 genta
-		Command_EXTHTMLHELP( (const WCHAR*)lparam1, (const WCHAR*)lparam2 );
+		Command_EXTHTMLHELP( cxx::WindowMessage::BorrowedText(lparam1), cxx::WindowMessage::BorrowedText(lparam2) );
 		break;
 	case F_ABOUT:	Command_ABOUT();break;				/* バージョン情報 */	//Dec. 24, 2000 JEPRO 追加
 
@@ -704,13 +709,11 @@ BOOL CViewCommander::HandleCommand(
 /*!
 	@date 2014.07.11 新規追加
 */
-void CViewCommander::Sub_BoxSelectLock(LPARAM lParam) noexcept
+void CViewCommander::Sub_BoxSelectLock(int flags) noexcept
 {
-	auto flags = int(lParam);
-
 	bool bSelLock = false;
 	if( flags == 0x00 ){
-		bSelLock = GetDllShareData().m_Common.m_sEdit.m_bBoxSelectLock;
+		bSelLock = m_pCommanderView->ViewSettings().m_sEdit.m_bBoxSelectLock;
 	}else if( flags == 0x01 ){
 		bSelLock = true;
 	}else if( flags == 0x02 ){
@@ -728,7 +731,7 @@ ptrdiff_t CViewCommander::ConvertEol(const wchar_t* pszText, ptrdiff_t nTextLen,
 	CEol eol = GetDocument()->m_cDocEditor.GetNewLineCode();
 
 	nConvertedTextLen = 0;
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	bool bExtEol = m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol;
 	if( pszConvertedText == nullptr ){
 		for( ptrdiff_t i = 0; i < nTextLen; i++ ){
 			if( WCODE::IsLineDelimiter(pszText[i], bExtEol) ){
@@ -765,9 +768,9 @@ ptrdiff_t CViewCommander::ConvertEol(const wchar_t* pszText, ptrdiff_t nTextLen,
 
 	@date 2010.04.21 ryoji	新規作成（数カ所で用いられていた類似コードの共通化）
 */
-void CViewCommander::AlertNotFound(HWND hwnd, bool bReplaceAll, LPCWSTR format, ...)
+void CViewCommander::AlertNotFound(cxx::WindowMessage::Handle hwnd, bool bReplaceAll, LPCWSTR format, ...)
 {
-	if( GetDllShareData().m_Common.m_sSearch.m_bNOTIFYNOTFOUND
+	if( m_pCommanderView->ViewSettings().m_sSearch.m_bNOTIFYNOTFOUND
 		&& !bReplaceAll
 	){
 		if( nullptr == hwnd ){

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 //! Composition-root adapter; the workbench sees only IWorkbenchLayoutMementoStore.
 namespace workbench::layout {
@@ -49,23 +50,37 @@ public:
 		const workbench::layout::WorkbenchLayoutStateSnapshot& snapshot) override;
 
 private:
-	struct CapturedState final {
-		platform::controlipc::EditorControlStorageCacheCoordinates coordinates;
-		std::optional<std::string> canonicalPayload;
+	// The canonical payload and the revision at which it is valid belong
+	// to the same observation. Only an accepted CAS can advance that pair.
+	class CapturedState final {
+	public:
+		explicit CapturedState(platform::controlipc::EditorControlStorageCacheCoordinates coordinates,
+			std::optional<std::string> payload = {}) noexcept
+			: m_coordinates(std::move(coordinates)), m_payload(std::move(payload)) {}
+		[[nodiscard]] bool Matches(const std::string& payload) const noexcept { return m_payload && *m_payload == payload; }
+		[[nodiscard]] std::uint64_t Revision() const noexcept { return m_coordinates.StorageRevision(); }
+		void RecordCommit(const platform::controlipc::EditorControlStorageApplyResult& result, std::string payload) noexcept
+		{
+			if (!result.Succeeded()) return;
+			m_coordinates.Observe(result);
+			m_payload = std::move(payload);
+		}
+
+	private:
+		platform::controlipc::EditorControlStorageCacheCoordinates m_coordinates;
+		std::optional<std::string> m_payload;
 	};
 
 	[[nodiscard]] std::optional<platform::storage::StorageAddress> Address() const noexcept;
 	[[nodiscard]] bool HasUsableDependencies() const noexcept;
-	[[nodiscard]] bool IsExpectedProfile(
-		const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept;
 	[[nodiscard]] workbench::layout::WorkbenchLayoutMementoLoadResult CoordinateFailure(
 		const platform::controlipc::EditorControlStorageCacheCoordinateResult& result) const;
-	void RememberPersisted(const platform::controlipc::EditorControlStorageApplyResult& result,
-		const std::string& canonicalPayload);
 
 	const std::string m_canonicalProfileId;
 	const workbench::layout::ControlPlatformWorkbenchLayoutMementoStoreDependencies m_dependencies;
-	mutable std::mutex m_mutex;
+	// Load establishes the writer's CAS revision. Keep Save and its one
+	// bounded replay serialized with Load until the revision is committed.
+	std::mutex m_mutex;
 	std::optional<CapturedState> m_captured;
 	//! Sticky until this adapter is discarded: corrupt durable data must not be overwritten.
 	bool m_invalidStoredMemento = false;

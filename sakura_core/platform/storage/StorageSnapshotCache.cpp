@@ -8,7 +8,10 @@
 
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <shared_mutex>
+#include <utility>
 #include <set>
 
 namespace platform::storage {
@@ -30,92 +33,107 @@ constexpr std::size_t kEncodedEntryFixedBytes = kEncodedAddressFixedBytes + size
 
 [[nodiscard]] std::size_t EncodedEntryBytes(const StorageEntry& entry) noexcept
 {
-	return kEncodedEntryFixedBytes + entry.address.scopeId.size() + entry.address.owner.size()
-		+ entry.address.key.size() + entry.value.size();
+	return kEncodedEntryFixedBytes + entry.Address().PartBytes() + entry.Value().size();
 }
 
 [[nodiscard]] bool IsValidEntry(const StorageEntry& entry, std::uint64_t snapshotRevision) noexcept
 {
-	return entry.address.IsValid() && IsValidStorageTarget(entry.target)
-		&& entry.value.size() <= kMaximumStorageStringBytes && IsValidStorageUtf8(entry.value)
-		&& entry.revision != 0 && entry.revision <= snapshotRevision;
+	return entry.Address().IsValid() && IsValidStorageTarget(entry.Target())
+		&& entry.Value().size() <= kMaximumStorageStringBytes && IsValidStorageUtf8(entry.Value())
+		&& entry.Revision() != 0 && entry.Revision() <= snapshotRevision;
 }
 
 } // namespace
+
+// Cache entries and their coordinates share a single publication lock.
+// Keep the byte count in that transaction so small batches need not rescan
+// the full snapshot to enforce the wire limit.
+class CStorageSnapshotCache::State final {
+	friend class CStorageSnapshotCache;
+	std::shared_mutex mutex;
+	std::uint64_t generation{};
+	std::uint64_t revision{};
+	std::size_t encodedBytes = kEncodedSnapshotHeaderBytes;
+	std::map<StorageAddress, StorageEntry> entries;
+};
+
+CStorageSnapshotCache::CStorageSnapshotCache() : m_state(std::make_unique<State>()) {}
+CStorageSnapshotCache::~CStorageSnapshotCache() = default;
 
 void CStorageSnapshotCache::Replace(StorageSnapshot snapshot)
 {
 	std::map<StorageAddress, StorageEntry> entries;
 	std::size_t encodedBytes = kEncodedSnapshotHeaderBytes;
-	bool valid = snapshot.generation != 0 && snapshot.entries.size() <= kMaximumStorageItems;
-	for (auto& entry : snapshot.entries) {
-		if (!valid || !IsValidEntry(entry, snapshot.revision)
+	const auto generation = snapshot.Generation();
+	const auto revision = snapshot.Revision();
+	auto incoming = std::move(snapshot).TakeEntries();
+	bool valid = generation != 0 && incoming.size() <= kMaximumStorageItems;
+	for (auto& entry : incoming) {
+		if (!valid || !IsValidEntry(entry, revision)
 			|| !CheckedAdd(encodedBytes, EncodedEntryBytes(entry), kMaximumStorageSnapshotPayloadBytes)
-			|| !entries.emplace(entry.address, std::move(entry)).second) {
+			|| !entries.emplace(entry.Address(), std::move(entry)).second) {
 			valid = false;
 			break;
 		}
 	}
-	std::unique_lock lock(m_mutex);
+	std::unique_lock lock(m_state->mutex);
 	if (!valid) {
-		m_entries.clear();
-		m_generation = 0;
-		m_revision = 0;
+		m_state->entries.clear();
+		m_state->generation = 0;
+		m_state->revision = 0;
+		m_state->encodedBytes = kEncodedSnapshotHeaderBytes;
 		return;
 	}
-	m_entries = std::move(entries);
-	m_generation = snapshot.generation;
-	m_revision = snapshot.revision;
+	m_state->entries = std::move(entries);
+	m_state->encodedBytes = encodedBytes;
+	m_state->generation = generation;
+	m_state->revision = revision;
 }
 
 EStorageChangeApplyStatus CStorageSnapshotCache::Apply(const StorageChangeBatch& batch)
 {
-	std::unique_lock lock(m_mutex);
-	if (m_generation == 0 || batch.generation == 0 || batch.generation > m_generation) {
+	std::unique_lock lock(m_state->mutex);
+	if (m_state->generation == 0 || batch.Generation() == 0 || batch.Generation() > m_state->generation) {
 		return EStorageChangeApplyStatus::ResyncRequired;
 	}
-	if (batch.generation < m_generation || batch.revision <= m_revision) {
+	if (batch.Generation() < m_state->generation || batch.Revision() <= m_state->revision) {
 		return EStorageChangeApplyStatus::IgnoredStale;
 	}
-	if (batch.baseRevision != m_revision || batch.baseRevision == std::numeric_limits<std::uint64_t>::max()
-		|| batch.revision != batch.baseRevision + 1 || batch.changes.empty()
-		|| batch.changes.size() > kMaximumStorageItems) {
+	if (batch.BaseRevision() != m_state->revision || batch.BaseRevision() == std::numeric_limits<std::uint64_t>::max()
+		|| batch.Revision() != batch.BaseRevision() + 1 || batch.Changes().empty()
+		|| batch.Changes().size() > kMaximumStorageItems) {
 		return EStorageChangeApplyStatus::ResyncRequired;
 	}
 
 	std::set<StorageAddress> addresses;
-	std::size_t projectedEntryCount = m_entries.size();
-	std::size_t projectedPayloadBytes = kEncodedSnapshotHeaderBytes;
-	for (const auto& [address, entry] : m_entries) {
-		(void)address;
-		if (!CheckedAdd(projectedPayloadBytes, EncodedEntryBytes(entry), kMaximumStorageSnapshotPayloadBytes)) {
+	std::size_t projectedEntryCount = m_state->entries.size();
+	std::size_t projectedPayloadBytes = m_state->encodedBytes;
+	std::map<StorageAddress, StorageEntry> replacements;
+	for (const auto& change : batch.Changes()) {
+		if (!change.Address().IsValid() || !IsValidStorageTarget(change.Target())
+			|| !addresses.emplace(change.Address()).second) {
 			return EStorageChangeApplyStatus::ResyncRequired;
 		}
-	}
-	for (const auto& change : batch.changes) {
-		if (!change.address.IsValid() || !IsValidStorageTarget(change.target)
-			|| !addresses.emplace(change.address).second) {
-			return EStorageChangeApplyStatus::ResyncRequired;
-		}
-		const auto existing = m_entries.find(change.address);
-		if (existing != m_entries.end()) {
+		const auto existing = m_state->entries.find(change.Address());
+		if (existing != m_state->entries.end()) {
 			const auto oldBytes = EncodedEntryBytes(existing->second);
 			if (oldBytes > projectedPayloadBytes) {
 				return EStorageChangeApplyStatus::ResyncRequired;
 			}
 			projectedPayloadBytes -= oldBytes;
 		}
-		if (change.entry) {
-			if (change.entry->address != change.address || change.entry->target != change.target
-				|| change.entry->revision != batch.revision || !IsValidEntry(*change.entry, batch.revision)
-				|| !CheckedAdd(projectedPayloadBytes, EncodedEntryBytes(*change.entry),
+		if (change.Entry()) {
+			if (change.Entry()->Address() != change.Address() || change.Entry()->Target() != change.Target()
+				|| change.Entry()->Revision() != batch.Revision() || !IsValidEntry(*change.Entry(), batch.Revision())
+				|| !CheckedAdd(projectedPayloadBytes, EncodedEntryBytes(*change.Entry()),
 					kMaximumStorageSnapshotPayloadBytes)) {
 				return EStorageChangeApplyStatus::ResyncRequired;
 			}
-			if (existing == m_entries.end()) {
+			if (existing == m_state->entries.end()) {
 				++projectedEntryCount;
 			}
-		} else if (existing != m_entries.end()) {
+			replacements.emplace(change.Address(), *change.Entry());
+		} else if (existing != m_state->entries.end()) {
 			--projectedEntryCount;
 		}
 	}
@@ -123,40 +141,38 @@ EStorageChangeApplyStatus CStorageSnapshotCache::Apply(const StorageChangeBatch&
 		return EStorageChangeApplyStatus::ResyncRequired;
 	}
 
-	for (const auto& change : batch.changes) {
-		if (change.entry) {
-			m_entries.insert_or_assign(change.address, *change.entry);
-		} else {
-			m_entries.erase(change.address);
-		}
-	}
-	m_revision = batch.revision;
+	// Node transfer uses the same allocator and a noexcept key comparator.
+	// An allocation failure during staging leaves the old view intact.
+	for (const auto& address : addresses) m_state->entries.erase(address);
+	m_state->entries.merge(replacements);
+	m_state->encodedBytes = projectedPayloadBytes;
+	m_state->revision = batch.Revision();
 	return EStorageChangeApplyStatus::Applied;
 }
 
 std::optional<StorageEntry> CStorageSnapshotCache::Find(const StorageAddress& address) const
 {
-	std::shared_lock lock(m_mutex);
-	const auto entry = m_entries.find(address);
-	return entry == m_entries.end() ? std::nullopt : std::optional<StorageEntry>{ entry->second };
+	std::shared_lock lock(m_state->mutex);
+	const auto entry = m_state->entries.find(address);
+	return entry == m_state->entries.end() ? std::nullopt : std::optional<StorageEntry>{ entry->second };
 }
 
 std::uint64_t CStorageSnapshotCache::GetGeneration() const
 {
-	std::shared_lock lock(m_mutex);
-	return m_generation;
+	std::shared_lock lock(m_state->mutex);
+	return m_state->generation;
 }
 
 std::uint64_t CStorageSnapshotCache::GetRevision() const
 {
-	std::shared_lock lock(m_mutex);
-	return m_revision;
+	std::shared_lock lock(m_state->mutex);
+	return m_state->revision;
 }
 
 bool CStorageSnapshotCache::Matches(std::uint64_t generation, std::uint64_t revision) const
 {
-	std::shared_lock lock(m_mutex);
-	return m_generation == generation && m_revision == revision;
+	std::shared_lock lock(m_state->mutex);
+	return m_state->generation == generation && m_state->revision == revision;
 }
 
 } // namespace platform::storage

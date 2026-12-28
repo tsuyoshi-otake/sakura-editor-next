@@ -9,20 +9,29 @@
 #include <gtest/gtest.h>
 
 #include "workbench/CWorkbenchPanelHost.h"
+#include "cxx/ResourceHolder.hpp"
 #include "CSelectLang.h"
 #include "ScopedLanguageSelection.h"
 #include "sakura_rc.h"
 
+#include <functional>
 #include <memory>
+#include <utility>
 
 namespace {
 
-struct MouseDownRecorder {
-	int count = 0;
-	POINT point{};
+class MouseDownRecorder final {
+public:
+	void Record(POINT point) noexcept { ++m_count; m_point = point; }
+	[[nodiscard]] int Count() const noexcept { return m_count; }
+	[[nodiscard]] POINT Position() const noexcept { return m_point; }
+
+private:
+	int m_count = 0;
+	POINT m_point{};
 };
 
-LRESULT CALLBACK RecordingParentProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK RecordingParentProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
@@ -32,15 +41,14 @@ LRESULT CALLBACK RecordingParentProc(HWND window, UINT message, WPARAM wParam, L
 	auto* recorder = reinterpret_cast<MouseDownRecorder*>(
 		::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if (message == WM_LBUTTONDOWN && recorder != nullptr) {
-		++recorder->count;
-		recorder->point = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+		recorder->Record({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
 		return 0;
 	}
 	if (message == WM_NCDESTROY) ::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
 	return ::DefWindowProcW(window, message, wParam, lParam);
 }
 
-HWND CreateRecordingParent(MouseDownRecorder& recorder)
+cxx::WindowMessage::Handle CreateRecordingParent(MouseDownRecorder& recorder)
 {
 	constexpr wchar_t className[] = L"SakuraWorkbenchPanelHostTestParent";
 	const HINSTANCE instance = ::GetModuleHandleW(nullptr);
@@ -57,26 +65,31 @@ HWND CreateRecordingParent(MouseDownRecorder& recorder)
 
 class RecordingTool final : public workbench::IWorkbenchTool {
 public:
-	bool Create(HWND parent) override { createParent = parent; return parent != nullptr; }
-	void Layout(const RECT& rect, unsigned int dpi) override { lastLayout = rect; lastDpi = dpi; ++layoutCalls; }
-	void Activate() override { ++activateCalls; }
-	void Deactivate() override { ++deactivateCalls; }
-	bool PreTranslateMessage(MSG&) override { ++preTranslateCalls; return true; }
-	void Close() override { ++closeCalls; }
+	using CreateTool = std::function<bool(cxx::WindowMessage::Handle)>;
+	explicit RecordingTool(std::function<void()> close = {}, CreateTool start = {})
+		: m_close(std::move(close)), m_start(std::move(start)) {}
+	bool Create(cxx::WindowMessage::Handle parent) override { return parent && (!m_start || m_start(parent)); }
+	void Layout(const RECT& rect, unsigned int dpi) override { m_layout = rect; m_dpi = dpi; }
+	void Activate() override { ++m_activations; }
+	void Deactivate() override {}
+	bool PreTranslateMessage(MSG&) override { return true; }
+	void Close() override { if (m_close) m_close(); }
 
-	HWND createParent = nullptr;
-	RECT lastLayout{};
-	unsigned int lastDpi = 0;
-	int layoutCalls = 0;
-	int activateCalls = 0;
-	int deactivateCalls = 0;
-	int preTranslateCalls = 0;
-	int closeCalls = 0;
+	const RECT& LastLayout() const noexcept { return m_layout; }
+	unsigned int LastDpi() const noexcept { return m_dpi; }
+	int Activations() const noexcept { return m_activations; }
+
+private:
+	std::function<void()> m_close;
+	CreateTool m_start;
+	RECT m_layout{};
+	unsigned int m_dpi = 0;
+	int m_activations = 0;
 };
 
 class FormattingRectTool final : public workbench::IWorkbenchTool {
 public:
-	bool Create(HWND parent) override
+	bool Create(cxx::WindowMessage::Handle parent) override
 	{
 		m_input = ::CreateWindowExW(0, L"EDIT", L"",
 			WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL,
@@ -86,13 +99,11 @@ public:
 	}
 	void Layout(const RECT&, unsigned int) override
 	{
-		fontAtLayout = reinterpret_cast<HFONT>(
-			::SendMessageW(m_input, WM_GETFONT, 0, 0));
+		m_fontAtLayout = cxx::WindowMessage::Send<HFONT>(m_input, WM_GETFONT);
 		::SetWindowPos(m_input, nullptr, 0, 0, 200, 24,
 			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
 		RECT formatting{ 4, 4, 196, 20 };
-		::SendMessageW(m_input, EM_SETRECTNP, 0,
-			reinterpret_cast<LPARAM>(&formatting));
+		cxx::WindowMessage::Send(m_input, EM_SETRECTNP, 0, &formatting);
 	}
 	void Activate() override {}
 	void Deactivate() override {}
@@ -106,26 +117,71 @@ public:
 	[[nodiscard]] RECT FormattingRect() const
 	{
 		RECT formatting{};
-		::SendMessageW(m_input, EM_GETRECT, 0,
-			reinterpret_cast<LPARAM>(&formatting));
+		cxx::WindowMessage::Send(m_input, EM_GETRECT, 0, &formatting);
 		return formatting;
 	}
 
-	HFONT fontAtLayout{};
-	int fontSetCalls = 0;
+	[[nodiscard]] HFONT FontAtLayout() const noexcept { return m_fontAtLayout; }
+	[[nodiscard]] int FontSetCalls() const noexcept { return m_fontSetCalls; }
 
 private:
-	static LRESULT CALLBACK FontMessageProbe(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR, DWORD_PTR data)
+	HFONT m_fontAtLayout{};
+	int m_fontSetCalls = 0;
+
+	static LRESULT CALLBACK FontMessageProbe(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data)
 	{
 		if (message == WM_SETFONT) {
-			++reinterpret_cast<FormattingRectTool*>(data)->fontSetCalls;
+			++reinterpret_cast<FormattingRectTool*>(data)->m_fontSetCalls;
 		}
 		return ::DefSubclassProc(window, message, wParam, lParam);
 	}
 
-	HWND m_input{};
+	cxx::WindowMessage::Handle m_input{};
 };
+
+TEST(WorkbenchPanelHost, FailedToolCreationReleasesChildrenAndPermitsRetry)
+{
+	int closed = 0;
+	workbench::CWorkbenchPanelHost host(workbench::WorkbenchEdge::Left, 280);
+	const auto instance = ::GetModuleHandleW(nullptr);
+	for (const bool throws : { false, true }) {
+		cxx::WindowMessage::Handle child = nullptr;
+		auto tool = std::make_unique<RecordingTool>([&] { ++closed; },
+			[&](auto parent) {
+				child = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
+					0, 0, 1, 1, parent, nullptr, instance, nullptr);
+				if (throws) throw 7;
+				return false;
+			});
+		EXPECT_FALSE(host.Create(::GetDesktopWindow(), instance, std::move(tool)));
+		ASSERT_NE(nullptr, child);
+		EXPECT_FALSE(::IsWindow(child));
+		EXPECT_EQ(nullptr, host.GetHwnd());
+		EXPECT_EQ(nullptr, host.GetSashHwnd());
+		EXPECT_EQ(workbench::WorkbenchPanelState::Hidden, host.GetState());
+	}
+	EXPECT_EQ(2, closed);
+	ASSERT_TRUE(host.Create(::GetDesktopWindow(), instance,
+		std::make_unique<RecordingTool>([&] { ++closed; })));
+	host.Close();
+	EXPECT_EQ(3, closed);
+}
+
+TEST(WorkbenchPanelHost, CloseInsideCreateCannotPublishADeadPanel)
+{
+	int closed = 0;
+	workbench::CWorkbenchPanelHost host(workbench::WorkbenchEdge::Right, 280);
+	auto tool = std::make_unique<RecordingTool>([&] { ++closed; },
+		[&](auto) { host.Close(); return true; });
+	const auto instance = ::GetModuleHandleW(nullptr);
+	EXPECT_FALSE(host.Create(::GetDesktopWindow(), instance, std::move(tool)));
+	EXPECT_EQ(nullptr, host.GetHwnd());
+	EXPECT_EQ(nullptr, host.GetSashHwnd());
+	EXPECT_FALSE(host.Create(::GetDesktopWindow(), instance, std::make_unique<RecordingTool>()));
+	host.Close();
+	EXPECT_EQ(1, closed);
+}
 
 TEST(WorkbenchPanelHost, UsesHideWithoutClosingOwnedToolAndCommitsOnlyAcceptedResize)
 {
@@ -152,11 +208,11 @@ TEST(WorkbenchPanelHost, UsesHideWithoutClosingOwnedToolAndCommitsOnlyAcceptedRe
 	host.Show();
 	EXPECT_EQ(workbench::WorkbenchPanelState::Visible, host.GetState());
 	EXPECT_EQ(45, host.GetHeaderHeightPixels());
-	EXPECT_EQ(45, recordingTool->lastLayout.top);
-	EXPECT_EQ(500, recordingTool->lastLayout.bottom);
-	EXPECT_EQ(0, recordingTool->activateCalls);
+	EXPECT_EQ(45, recordingTool->LastLayout().top);
+	EXPECT_EQ(500, recordingTool->LastLayout().bottom);
+	EXPECT_EQ(0, recordingTool->Activations());
 	host.ActivateTool();
-	EXPECT_EQ(1, recordingTool->activateCalls);
+	EXPECT_EQ(1, recordingTool->Activations());
 	host.BeginResize();
 	host.UpdateResize(320);
 	EXPECT_EQ(0, callbackCount);
@@ -198,6 +254,58 @@ TEST(WorkbenchPanelHost, RejectedResizeRestoresPriorExtentAndLeavesVisible)
 	EXPECT_EQ(220, host.GetPendingExtentDip());
 	EXPECT_EQ(workbench::WorkbenchPanelState::Visible, host.GetState());
 	host.Close();
+}
+
+TEST(WorkbenchPanelHost, ReentrantResizeCannotReplaceTheOuterCommitOrLeaveAPendingExtent)
+{
+	int calls = 0;
+	workbench::CWorkbenchPanelHost host(workbench::WorkbenchEdge::Left, 280,
+		[&](workbench::WorkbenchEdge, int) {
+			++calls;
+			if (calls == 1) {
+				host.BeginResize();
+				host.UpdateResize(410);
+				EXPECT_FALSE(host.CommitResize());
+				throw 17;
+			}
+			return true;
+		});
+	ASSERT_TRUE(host.Create(::GetDesktopWindow(), ::GetModuleHandleW(nullptr), std::make_unique<RecordingTool>()));
+	host.Show();
+	host.BeginResize();
+	host.UpdateResize(330);
+	EXPECT_FALSE(host.CommitResize());
+	EXPECT_EQ(1, calls);
+	EXPECT_EQ(280, host.GetExtentDip());
+	EXPECT_EQ(280, host.GetPendingExtentDip());
+	EXPECT_EQ(workbench::WorkbenchPanelState::Visible, host.GetState());
+	host.BeginResize();
+	host.UpdateResize(350);
+	EXPECT_TRUE(host.CommitResize());
+	EXPECT_EQ(2, calls);
+	EXPECT_EQ(350, host.GetExtentDip());
+}
+
+TEST(WorkbenchPanelHost, CloseDuringResizeRetiresTheRequestAndClosesAFaultingToolOnce)
+{
+	int closed = 0;
+	workbench::CWorkbenchPanelHost host(workbench::WorkbenchEdge::Left, 280,
+		[&](workbench::WorkbenchEdge, int) { host.Close(); return true; });
+	auto tool = std::make_unique<RecordingTool>([&] { ++closed; host.Close(); throw 19; });
+	ASSERT_TRUE(host.Create(::GetDesktopWindow(), ::GetModuleHandleW(nullptr), std::move(tool)));
+	host.Show();
+	const auto window = host.GetHwnd();
+	const auto sash = host.GetSashHwnd();
+	host.BeginResize();
+	host.UpdateResize(330);
+	EXPECT_FALSE(host.CommitResize());
+	EXPECT_EQ(280, host.GetExtentDip());
+	EXPECT_EQ(280, host.GetPendingExtentDip());
+	EXPECT_EQ(workbench::WorkbenchPanelState::Hidden, host.GetState());
+	EXPECT_FALSE(::IsWindow(window));
+	EXPECT_FALSE(::IsWindow(sash));
+	host.Close();
+	EXPECT_EQ(1, closed);
 }
 
 TEST(WorkbenchPanelHost, CancelResizeDoesNotCallModelCommit)
@@ -242,11 +350,11 @@ TEST(WorkbenchPanelHost, GivesBottomToolTheCompleteClientForItsOwnedHeader)
 	host.Layout(RECT{ 0, 0, 640, 260 }, 192);
 
 	EXPECT_EQ(0, host.GetHeaderHeightPixels());
-	EXPECT_EQ(0, recordingTool->lastLayout.left);
-	EXPECT_EQ(0, recordingTool->lastLayout.top);
-	EXPECT_EQ(640, recordingTool->lastLayout.right);
-	EXPECT_EQ(260, recordingTool->lastLayout.bottom);
-	EXPECT_EQ(192U, recordingTool->lastDpi);
+	EXPECT_EQ(0, recordingTool->LastLayout().left);
+	EXPECT_EQ(0, recordingTool->LastLayout().top);
+	EXPECT_EQ(640, recordingTool->LastLayout().right);
+	EXPECT_EQ(260, recordingTool->LastLayout().bottom);
+	EXPECT_EQ(192U, recordingTool->LastDpi());
 	host.Close();
 }
 
@@ -335,25 +443,26 @@ TEST(WorkbenchPanelHost, AppliesChromeFontBeforeToolLayoutEstablishesNativeGeome
 
 	host.Layout(RECT{ 0, 0, 360, 500 }, 96);
 
-	ASSERT_NE(nullptr, formattingTool->fontAtLayout);
+	ASSERT_NE(nullptr, formattingTool->FontAtLayout());
 	const RECT formatting = formattingTool->FormattingRect();
 	EXPECT_EQ(4, formatting.left);
 	EXPECT_EQ(4, formatting.top);
 	EXPECT_EQ(196, formatting.right);
 	EXPECT_EQ(20, formatting.bottom);
-	const int initialFontSetCalls = formattingTool->fontSetCalls;
+	const int initialFontSetCalls = formattingTool->FontSetCalls();
 	EXPECT_GT(initialFontSetCalls, 0);
 	host.Layout(RECT{ 0, 0, 320, 500 }, 96);
-	EXPECT_EQ(initialFontSetCalls, formattingTool->fontSetCalls);
+	EXPECT_EQ(initialFontSetCalls, formattingTool->FontSetCalls());
 	host.Layout(RECT{ 0, 0, 320, 500 }, 144);
-	EXPECT_EQ(initialFontSetCalls + 1, formattingTool->fontSetCalls);
+	EXPECT_EQ(initialFontSetCalls + 1, formattingTool->FontSetCalls());
 	host.Close();
 }
 
 TEST(WorkbenchPanelHost, SashOverlaysAdjacentChildrenAndForwardsInitialPress)
 {
 	MouseDownRecorder recorder;
-	const HWND parent = CreateRecordingParent(recorder);
+	const cxx::ResourceHolder<&::DestroyWindow> owner{ CreateRecordingParent(recorder) };
+	const auto parent = owner.get();
 	ASSERT_NE(nullptr, parent);
 	workbench::CWorkbenchPanelHost host(workbench::WorkbenchEdge::Left, 280);
 	auto tool = std::make_unique<RecordingTool>();
@@ -362,7 +471,7 @@ TEST(WorkbenchPanelHost, SashOverlaysAdjacentChildrenAndForwardsInitialPress)
 	host.Show();
 	host.LayoutSash(RECT{ 360, 0, 361, 500 });
 
-	const HWND sash = host.GetSashHwnd();
+	const auto sash = host.GetSashHwnd();
 	ASSERT_NE(nullptr, sash);
 	EXPECT_NE(0L, ::GetWindowLongPtrW(sash, GWL_STYLE) & WS_VISIBLE);
 	RECT sashBounds{};
@@ -376,15 +485,14 @@ TEST(WorkbenchPanelHost, SashOverlaysAdjacentChildrenAndForwardsInitialPress)
 	EXPECT_LE(corners[0].x, 360);
 	EXPECT_GT(corners[1].x, 360);
 
-	(void)::SendMessageW(sash, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(0, 12));
-	EXPECT_EQ(1, recorder.count);
-	EXPECT_EQ(corners[0].x, recorder.point.x);
-	EXPECT_EQ(12, recorder.point.y);
+	(void)cxx::WindowMessage::Send(sash, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(0, 12));
+	EXPECT_EQ(1, recorder.Count());
+	EXPECT_EQ(corners[0].x, recorder.Position().x);
+	EXPECT_EQ(12, recorder.Position().y);
 
 	host.Hide();
 	EXPECT_EQ(0L, ::GetWindowLongPtrW(sash, GWL_STYLE) & WS_VISIBLE);
 	host.Close();
-	::DestroyWindow(parent);
 }
 
 } // namespace

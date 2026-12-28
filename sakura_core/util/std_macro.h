@@ -10,8 +10,6 @@
 #define SAKURA_STD_MACRO_ED0953D9_582D_40D6_8190_3FFA9344819D_H_
 #pragma once
 
-#define SAFE_DELETE(p) { delete p; p=nullptr; }
-
 /*
 	2007.10.18 kobake
 	テンプレート式 min とか max とか。
@@ -38,15 +36,6 @@ template <class T>
 T t_abs(T t)
 {
 	return t>=T(0)?t:T(-t);
-}
-
-template <class T>
-T t_unit(T t)
-{
-	return
-		t>T(0)?1:
-		t<T(0)?-1:
-		0;
 }
 
 #define sizeof_raw(V)  sizeof(V)

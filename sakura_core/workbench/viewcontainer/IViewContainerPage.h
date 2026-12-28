@@ -12,24 +12,43 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace workbench::viewcontainer {
 
 //! Opaque native values are interpreted only by the page implementation.
 using ViewContainerNativeHandle = std::uintptr_t;
 
-struct ViewContainerPageHost final {
-	std::string id;
-	layout::EViewContainerLocation location{ layout::EViewContainerLocation::Sidebar };
-	ViewContainerNativeHandle nativeParent{};
+class ViewContainerPageHost final {
+public:
+	ViewContainerPageHost(std::string id, layout::EViewContainerLocation location,
+		ViewContainerNativeHandle nativeParent) noexcept
+		: m_id(std::move(id)), m_location(location), m_nativeParent(nativeParent) {}
 
-	[[nodiscard]] bool operator==(const ViewContainerPageHost&) const noexcept = default;
+	[[nodiscard]] const std::string& Id() const noexcept { return m_id; }
+	[[nodiscard]] layout::EViewContainerLocation Location() const noexcept { return m_location; }
+	[[nodiscard]] ViewContainerNativeHandle NativeParent() const noexcept { return m_nativeParent; }
+	[[nodiscard]] bool IsValid() const noexcept
+	{
+		return layout::WorkbenchContributionRegistry::IsValidStableId(m_id)
+			&& layout::SupportedViewContainerLocations{ m_location }.IsValid() && m_nativeParent != 0;
+	}
+
+private:
+	friend bool operator==(const ViewContainerPageHost&, const ViewContainerPageHost&) noexcept = default;
+	std::string m_id;
+	layout::EViewContainerLocation m_location;
+	ViewContainerNativeHandle m_nativeParent;
 };
 
-struct ViewContainerFocusToken final {
-	ViewContainerNativeHandle value{};
+class ViewContainerFocusToken final {
+public:
+	explicit constexpr ViewContainerFocusToken(ViewContainerNativeHandle value) noexcept : m_value(value) {}
+	[[nodiscard]] constexpr ViewContainerNativeHandle Value() const noexcept { return m_value; }
 
-	[[nodiscard]] bool operator==(const ViewContainerFocusToken&) const noexcept = default;
+private:
+	friend constexpr bool operator==(const ViewContainerFocusToken&, const ViewContainerFocusToken&) noexcept = default;
+	ViewContainerNativeHandle m_value;
 };
 
 enum class EViewContainerFocusCaptureStatus : std::uint8_t {
@@ -39,8 +58,8 @@ enum class EViewContainerFocusCaptureStatus : std::uint8_t {
 };
 
 struct ViewContainerFocusCaptureResult final {
-	EViewContainerFocusCaptureStatus status{ EViewContainerFocusCaptureStatus::Failed };
-	std::optional<ViewContainerFocusToken> token;
+	const EViewContainerFocusCaptureStatus status{ EViewContainerFocusCaptureStatus::Failed };
+	const std::optional<ViewContainerFocusToken> token;
 };
 
 enum class EViewContainerPageDetachStatus : std::uint8_t {

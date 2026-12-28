@@ -24,6 +24,8 @@
 #include "sakura_rc.h"	// F_FILE_RCNTFILE_SUBMENU など、メインメニュー移行で参照するリソースID
 
 #include <array>
+#include <cwchar>
+#include <string_view>
 
 std::uint64_t CShareData_IO::MainMenuModelFingerprint( const CommonSetting_MainMenu& mainmenu ) noexcept
 {
@@ -47,13 +49,13 @@ std::uint64_t CShareData_IO::MainMenuModelFingerprint( const CommonSetting_MainM
 		? mainmenu.m_nMainMenuNum : 0;
 	for( int index = 0; index < itemCount; ++index ){
 		const CMainMenu& item = mainmenu.m_cMainMenuTbl[index];
-		append( static_cast<std::uint32_t>(item.m_nType) );
-		append( static_cast<std::uint32_t>(item.m_nFunc) );
-		append( static_cast<std::uint32_t>(item.m_nLevel) );
-		append( static_cast<std::uint16_t>(item.m_sKey[0]) );
-		append( static_cast<std::uint16_t>(item.m_sKey[1]) );
+		append( static_cast<std::uint32_t>(item.Type()) );
+		append( static_cast<std::uint32_t>(item.Command()) );
+		append( static_cast<std::uint32_t>(item.Level()) );
+		append( static_cast<std::uint16_t>(item.Key()[0]) );
+		append( static_cast<std::uint16_t>(item.Key()[1]) );
 		for( int character = 0; character <= MAX_MAIN_MENU_NAME_LEN; ++character ){
-			const std::uint16_t value = static_cast<std::uint16_t>(item.m_sName[character]);
+			const std::uint16_t value = static_cast<std::uint16_t>(item.Name()[character]);
 			append( value );
 			if( value == 0 ) break;
 		}
@@ -118,6 +120,9 @@ bool CShareData_IO::ShareData_IO_2( bool bRead )
 {
 	//MY_RUNNINGTIMER( cRunningTimer, "CShareData_IO::ShareData_IO_2" );
 	CShareData* pcShare = CShareData::getInstance();
+	// すべてのセクションで同じ共有マッピングを使う。言語変換の前後でも取り直さない。
+	auto* const pShareData = pcShare ? pcShare->GetDllShareDataPtr() : nullptr;
+	if (!pShareData) throw std::domain_error("DLLSHAREDATA is not initialized");
 
 	CDataProfile	cProfile;
 
@@ -140,7 +145,6 @@ bool CShareData_IO::ShareData_IO_2( bool bRead )
 			LANGID langId = GetUserDefaultUILanguage();
 			// Windowsの表示言語が日本語でない場合は言語設定を英語にする
 			if (langId != MAKELANGID( LANG_JAPANESE, SUBLANG_JAPANESE_JAPAN )) {
-				DLLSHAREDATA* pShareData = &GetDllShareData();
 				wcscpy(pShareData->m_Common.m_sWindow.m_szLanguageDll, L"sakura_lang_en_US.dll");
 				cProfile.IOProfileData(L"Common", L"szLanguageDll", StringBufferW(pShareData->m_Common.m_sWindow.m_szLanguageDll));
 				std::vector<std::wstring> values;
@@ -157,12 +161,10 @@ bool CShareData_IO::ShareData_IO_2( bool bRead )
 		DWORD mH, mL, lH, lL;
 		mH = mL = lH = lL = 0;	// ※ 古～い ini だと "szVersion" は無い
 		if( cProfile.IOProfileData(L"Other", L"szVersion", StringBufferW(iniVer)) )
-			swscanf( iniVer, L"%u.%u.%u.%u", &mH, &mL, &lH, &lL );
+			swscanf_s( iniVer, L"%lu.%lu.%lu.%lu", &mH, &mL, &lH, &lL );
 		DWORD dwMS = (DWORD)MAKELONG(mL, mH);
 		DWORD dwLS = (DWORD)MAKELONG(lL, lH);
-		DLLSHAREDATA* pShareData = &GetDllShareData();
-		if( pShareData->m_sVersion.m_dwProductVersionMS > dwMS
-			|| (pShareData->m_sVersion.m_dwProductVersionMS == dwMS && pShareData->m_sVersion.m_dwProductVersionLS > dwLS) )
+		if (pShareData->m_sVersion.IsNewerThan(dwMS, dwLS))
 		{
 			WCHAR szBkFileName[std::size(szIniFileName) + 4];
 			::wcsncpy_s(szBkFileName, szIniFileName, _TRUNCATE);
@@ -172,42 +174,41 @@ bool CShareData_IO::ShareData_IO_2( bool bRead )
 	}
 //	MYTRACE( L"Iniファイル処理 0 所要時間(ミリ秒) = %d\n", cRunningTimer.Read() );
 
-	CMenuDrawer* pcMenuDrawer = new CMenuDrawer; // 2010/7/4 Uchi
+	auto menuDrawer = std::make_unique<CMenuDrawer>();
 
 	if( bRead ){
-		DLLSHAREDATA* pShareData = &GetDllShareData();
 		cProfile.IOProfileData(L"Common", L"szLanguageDll", StringBufferW(pShareData->m_Common.m_sWindow.m_szLanguageDll));
 		CSelectLang::ChangeLang( pShareData->m_Common.m_sWindow.m_szLanguageDll );
 		pcShare->RefreshString();
 	}
 
 	// Feb. 12, 2006 D.S.Koba
-	ShareData_IO_Mru( cProfile );
-	ShareData_IO_Keys( cProfile );
-	ShareData_IO_Grep( cProfile );
-	ShareData_IO_Folders( cProfile );
-	ShareData_IO_Cmd( cProfile );
-	ShareData_IO_Nickname( cProfile );
-	ShareData_IO_Common( cProfile );
-	ShareData_IO_Plugin( cProfile, pcMenuDrawer );		// Move here	2010/6/24 Uchi
-	ShareData_IO_Toolbar( cProfile, pcMenuDrawer );
-	ShareData_IO_CustMenu( cProfile );
-	ShareData_IO_Font( cProfile );
-	ShareData_IO_KeyBind( cProfile );
-	ShareData_IO_Print( cProfile );
-	ShareData_IO_Types( cProfile );
-	ShareData_IO_KeyWords( cProfile );
-	ShareData_IO_Macro( cProfile );
-	ShareData_IO_Statusbar( cProfile );		// 2008/6/21 Uchi
-	ShareData_IO_MainMenu( cProfile );		// 2010/5/15 Uchi
-	ShareData_IO_Other( cProfile );
+	ShareData_IO_Mru( cProfile, pShareData->m_sHistory );
+	ShareData_IO_Keys( cProfile, pShareData->m_sSearchKeywords );
+	ShareData_IO_Grep( cProfile, pShareData->m_sSearchKeywords );
+	ShareData_IO_Folders( cProfile, *pShareData );
+	ShareData_IO_Cmd( cProfile, pShareData->m_sHistory );
+	ShareData_IO_Nickname( cProfile, pShareData->m_Common.m_sFileName );
+	ShareData_IO_Common( cProfile, pShareData->m_Common );
+	ShareData_IO_Plugin( cProfile, pShareData->m_Common, *menuDrawer );		// Move here	2010/6/24 Uchi
+	const auto& plugins = pShareData->m_Common.m_sPlugin;
+	ShareData_IO_Toolbar( cProfile, pShareData->m_Common.m_sToolBar, *menuDrawer, plugins );
+	IO_CustMenu( cProfile, pShareData->m_Common.m_sCustomMenu, false, plugins );
+	ShareData_IO_Font( cProfile, pShareData->m_Common.m_sView );
+	IO_KeyBind( cProfile, pShareData->m_Common.m_sKeyBind, false, plugins );
+	ShareData_IO_Print( cProfile, *pShareData );
+	ShareData_IO_Types( cProfile, *pShareData );
+	ShareData_IO_KeyWords( cProfile, pShareData->m_Common.m_sSpecialKeyword );
+	ShareData_IO_Macro( cProfile, pShareData->m_Common.m_sMacro );
+	ShareData_IO_Statusbar( cProfile, pShareData->m_Common.m_sStatusbar );		// 2008/6/21 Uchi
+	ShareData_IO_MainMenu( cProfile, pShareData->m_Common.m_sMainMenu, plugins );		// 2010/5/15 Uchi
+	ShareData_IO_Other( cProfile, *pShareData );
 
-	delete pcMenuDrawer;					// 2010/7/4 Uchi
-	pcMenuDrawer = nullptr;
+	menuDrawer.reset();
 
 	if( !bRead ){
 		// 2014.12.08 sakura.iniの読み取り専用
-		if( !GetDllShareData().m_Common.m_sOthers.m_bIniReadOnly ){
+		if( !pShareData->m_Common.m_sOthers.m_bIniReadOnly ){
 			cProfile.WriteProfile( szIniFileName, L" sakura.ini テキストエディタ設定ファイル" );
 		}
 	}
@@ -224,90 +225,103 @@ bool CShareData_IO::ShareData_IO_2( bool bRead )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。読み込み時の初期化を修正
 */
-void CShareData_IO::ShareData_IO_Mru( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Mru( CDataProfile& cProfile, SShare_History& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"MRU";
 	int			i;
 	int			nSize;
-	EditInfo*	pfiWork;
 	WCHAR		szKeyName[64];
 
-	cProfile.IOProfileData( pszSecName, L"_MRU_Counts", pShare->m_sHistory.m_nMRUArrNum );
-	SetValueLimit( pShare->m_sHistory.m_nMRUArrNum, MAX_MRU );
-	nSize = pShare->m_sHistory.m_nMRUArrNum;
+	cProfile.IOProfileData( pszSecName, L"_MRU_Counts", sectionData.m_nMRUArrNum );
+	SetValueLimit( sectionData.m_nMRUArrNum, MAX_MRU );
+	nSize = sectionData.m_nMRUArrNum;
 	for( i = 0; i < nSize; ++i ){
-		pfiWork = &pShare->m_sHistory.m_fiMRUArr[i];
-		if( cProfile.IsReadingMode() ){
-			pfiWork->m_nTypeId = -1;
-		}
+		auto& record = sectionData.m_fiMRUArr[i];
+		auto origin = record.ViewOrigin();
+		auto caret = record.Caret();
+		auto encoding = record.Encoding();
+		auto typeId = cProfile.IsReadingMode() ? -1 : record.TypeId();
+		WCHAR path[EditInfo::PathCapacity]{};
+		WCHAR marks[MAX_MARKLINES_LEN + 1]{};
+		::wcscpy_s(path, record.Path());
+		::wcscpy_s(marks, record.Bookmarks());
 		auto_sprintf( szKeyName, L"MRU[%02d].nViewTopLine", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pfiWork->m_nViewTopLine );
+		cProfile.IOProfileData( pszSecName, szKeyName, origin.y );
 		auto_sprintf( szKeyName, L"MRU[%02d].nViewLeftCol", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pfiWork->m_nViewLeftCol );
+		cProfile.IOProfileData( pszSecName, szKeyName, origin.x );
 		auto_sprintf( szKeyName, L"MRU[%02d].nX", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pfiWork->m_ptCursor.x );
+		cProfile.IOProfileData( pszSecName, szKeyName, caret.x );
 		auto_sprintf( szKeyName, L"MRU[%02d].nY", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pfiWork->m_ptCursor.y );
+		cProfile.IOProfileData( pszSecName, szKeyName, caret.y );
 		auto_sprintf( szKeyName, L"MRU[%02d].nCharCode", i );
-		cProfile.IOProfileData(pszSecName, szKeyName, pfiWork->m_nCharCode);
+		cProfile.IOProfileData(pszSecName, szKeyName, encoding);
 		auto_sprintf( szKeyName, L"MRU[%02d].szPath", i );
-		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(pfiWork->m_szPath));
+		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(path));
 		auto_sprintf( szKeyName, L"MRU[%02d].szMark2", i );
-		if( !cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(pfiWork->m_szMarkLines)) ){
+		if( !cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(marks)) ){
 			if( cProfile.IsReadingMode() ){
 				auto_sprintf( szKeyName, L"MRU[%02d].szMark", i ); // 旧ver互換
-				cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(pfiWork->m_szMarkLines));
+				cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(marks));
 			}
 		}
 		auto_sprintf( szKeyName, L"MRU[%02d].nType", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pfiWork->m_nTypeId );
+		cProfile.IOProfileData( pszSecName, szKeyName, typeId );
+		// Keep the previous value when an entry is absent. Pre-type profiles
+		// always use -1. The view and caret are independent coordinate spaces.
+		if (cProfile.IsReadingMode()) {
+			auto updated = record;
+			if (updated.TrySetPath(path)) {
+				updated.SetViewOrigin(origin);
+				updated.SetCaret(caret);
+				updated.SetEncoding(encoding, record.HasBom());
+				updated.SetTypeId(typeId);
+				updated.SetBookmarks(marks);
+				record = updated;
+			}
+		}
 		//お気に入り	//@@@ 2003.04.08 MIK
 		auto_sprintf( szKeyName, L"MRU[%02d].bFavorite", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sHistory.m_bMRUArrFavorite[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_bMRUArrFavorite[i] );
 	}
 	//@@@ 2001.12.26 YAZAKI 残りのm_fiMRUArrを初期化。
 	if ( cProfile.IsReadingMode() ){
 		EditInfo	fiInit;
 		//	残りをfiInitで初期化しておく。
-		fiInit.m_nCharCode = CODE_DEFAULT;
-		fiInit.m_nViewLeftCol = CLayoutInt(0);
-		fiInit.m_nViewTopLine = CLayoutInt(0);
-		fiInit.m_ptCursor.Set(CLogicInt(0), CLogicInt(0));
-		fiInit.m_szPath[0] = L'\0';
-		fiInit.m_szMarkLines[0] = L'\0';	// 2002.01.16 hor
+		fiInit.SetEncoding(CODE_DEFAULT, false);
+		fiInit.SetViewOrigin({ 0, 0 });
+		fiInit.SetCaret({ 0, 0 });
 		for( ; i < MAX_MRU; ++i){
-			pShare->m_sHistory.m_fiMRUArr[i] = fiInit;
-			pShare->m_sHistory.m_bMRUArrFavorite[i] = false;	//お気に入り	//@@@ 2003.04.08 MIK
+			sectionData.m_fiMRUArr[i] = fiInit;
+			sectionData.m_bMRUArrFavorite[i] = false;	//お気に入り	//@@@ 2003.04.08 MIK
 		}
 	}
 
-	cProfile.IOProfileData( pszSecName, L"_MRUFOLDER_Counts", pShare->m_sHistory.m_nOPENFOLDERArrNum );
-	SetValueLimit( pShare->m_sHistory.m_nOPENFOLDERArrNum, MAX_OPENFOLDER );
-	nSize = pShare->m_sHistory.m_nOPENFOLDERArrNum;
+	cProfile.IOProfileData( pszSecName, L"_MRUFOLDER_Counts", sectionData.m_nOPENFOLDERArrNum );
+	SetValueLimit( sectionData.m_nOPENFOLDERArrNum, MAX_OPENFOLDER );
+	nSize = sectionData.m_nOPENFOLDERArrNum;
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"MRUFOLDER[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sHistory.m_szOPENFOLDERArr[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_szOPENFOLDERArr[i] );
 		//お気に入り	//@@@ 2003.04.08 MIK
 		wcscat( szKeyName, L".bFavorite" );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sHistory.m_bOPENFOLDERArrFavorite[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_bOPENFOLDERArrFavorite[i] );
 	}
 	//読み込み時は残りを初期化
 	if ( cProfile.IsReadingMode() ){
 		for (; i< MAX_OPENFOLDER; ++i){
 			// 2005.04.05 D.S.Koba
-			pShare->m_sHistory.m_szOPENFOLDERArr[i][0] = L'\0';
-			pShare->m_sHistory.m_bOPENFOLDERArrFavorite[i] = false;	//お気に入り	//@@@ 2003.04.08 MIK
+			sectionData.m_szOPENFOLDERArr[i][0] = L'\0';
+			sectionData.m_bOPENFOLDERArrFavorite[i] = false;	//お気に入り	//@@@ 2003.04.08 MIK
 		}
 	}
 	
-	cProfile.IOProfileData( pszSecName, L"_ExceptMRU_Counts", pShare->m_sHistory.m_aExceptMRU._GetSizeRef() );
-	pShare->m_sHistory.m_aExceptMRU.SetSizeLimit();
-	nSize = pShare->m_sHistory.m_aExceptMRU.size();
+	cProfile.IOProfileData( pszSecName, L"_ExceptMRU_Counts", sectionData.m_aExceptMRU._GetSizeRef() );
+	sectionData.m_aExceptMRU.SetSizeLimit();
+	nSize = sectionData.m_aExceptMRU.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"ExceptMRU[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sHistory.m_aExceptMRU[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aExceptMRU[i] );
 	}
 }
 
@@ -317,29 +331,28 @@ void CShareData_IO::ShareData_IO_Mru( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。読み込み時の初期化を修正
 */
-void CShareData_IO::ShareData_IO_Keys( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Keys( CDataProfile& cProfile, SShare_SearchKeywords& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Keys";
 	int		i;
 	int		nSize;
 	WCHAR	szKeyName[64];
 
-	cProfile.IOProfileData( pszSecName, L"_SEARCHKEY_Counts", pShare->m_sSearchKeywords.m_aSearchKeys._GetSizeRef() );
-	pShare->m_sSearchKeywords.m_aSearchKeys.SetSizeLimit();
-	nSize = pShare->m_sSearchKeywords.m_aSearchKeys.size();
+	cProfile.IOProfileData( pszSecName, L"_SEARCHKEY_Counts", sectionData.m_aSearchKeys._GetSizeRef() );
+	sectionData.m_aSearchKeys.SetSizeLimit();
+	nSize = sectionData.m_aSearchKeys.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"SEARCHKEY[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sSearchKeywords.m_aSearchKeys[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aSearchKeys[i] );
 	}
 
-	cProfile.IOProfileData( pszSecName, L"_REPLACEKEY_Counts", pShare->m_sSearchKeywords.m_aReplaceKeys._GetSizeRef() );
-	pShare->m_sSearchKeywords.m_aReplaceKeys.SetSizeLimit();
-	nSize = pShare->m_sSearchKeywords.m_aReplaceKeys.size();
+	cProfile.IOProfileData( pszSecName, L"_REPLACEKEY_Counts", sectionData.m_aReplaceKeys._GetSizeRef() );
+	sectionData.m_aReplaceKeys.SetSizeLimit();
+	nSize = sectionData.m_aReplaceKeys.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"REPLACEKEY[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sSearchKeywords.m_aReplaceKeys[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aReplaceKeys[i] );
 	}
 }
 
@@ -349,47 +362,46 @@ void CShareData_IO::ShareData_IO_Keys( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。読み込み時の初期化を修正
 */
-void CShareData_IO::ShareData_IO_Grep( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Grep( CDataProfile& cProfile, SShare_SearchKeywords& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Grep";
 	int		i;
 	int		nSize;
 	WCHAR	szKeyName[64];
 
-	cProfile.IOProfileData( pszSecName, L"_GREPFILE_Counts", pShare->m_sSearchKeywords.m_aGrepFiles._GetSizeRef() );
-	pShare->m_sSearchKeywords.m_aGrepFiles.SetSizeLimit();
-	nSize = pShare->m_sSearchKeywords.m_aGrepFiles.size();
+	cProfile.IOProfileData( pszSecName, L"_GREPFILE_Counts", sectionData.m_aGrepFiles._GetSizeRef() );
+	sectionData.m_aGrepFiles.SetSizeLimit();
+	nSize = sectionData.m_aGrepFiles.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"GREPFILE[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sSearchKeywords.m_aGrepFiles[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aGrepFiles[i] );
 	}
 
-	cProfile.IOProfileData( pszSecName, L"_GREPFOLDER_Counts", pShare->m_sSearchKeywords.m_aGrepFolders._GetSizeRef() );
-	pShare->m_sSearchKeywords.m_aGrepFolders.SetSizeLimit();
-	nSize = pShare->m_sSearchKeywords.m_aGrepFolders.size();
+	cProfile.IOProfileData( pszSecName, L"_GREPFOLDER_Counts", sectionData.m_aGrepFolders._GetSizeRef() );
+	sectionData.m_aGrepFolders.SetSizeLimit();
+	nSize = sectionData.m_aGrepFolders.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"GREPFOLDER[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sSearchKeywords.m_aGrepFolders[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aGrepFolders[i] );
 	}
 
 	/* 除外ファイルパターン */
-	cProfile.IOProfileData(pszSecName, L"_GREPEXCLUDEFILE_Counts", pShare->m_sSearchKeywords.m_aExcludeFiles._GetSizeRef());
-	pShare->m_sSearchKeywords.m_aExcludeFiles.SetSizeLimit();
-	nSize = pShare->m_sSearchKeywords.m_aExcludeFiles.size();
+	cProfile.IOProfileData(pszSecName, L"_GREPEXCLUDEFILE_Counts", sectionData.m_aExcludeFiles._GetSizeRef());
+	sectionData.m_aExcludeFiles.SetSizeLimit();
+	nSize = sectionData.m_aExcludeFiles.size();
 	for (i = 0; i < nSize; ++i) {
 		auto_sprintf(szKeyName, L"GREPEXCLUDEFILE[%02d]", i);
-		cProfile.IOProfileData(pszSecName, szKeyName, pShare->m_sSearchKeywords.m_aExcludeFiles[i]);
+		cProfile.IOProfileData(pszSecName, szKeyName, sectionData.m_aExcludeFiles[i]);
 	}
 
 	/* 除外フォルダーパターン */
-	cProfile.IOProfileData(pszSecName, L"_GREPEXCLUDEFOLDER_Counts", pShare->m_sSearchKeywords.m_aExcludeFolders._GetSizeRef());
-	pShare->m_sSearchKeywords.m_aExcludeFolders.SetSizeLimit();
-	nSize = pShare->m_sSearchKeywords.m_aExcludeFolders.size();
+	cProfile.IOProfileData(pszSecName, L"_GREPEXCLUDEFOLDER_Counts", sectionData.m_aExcludeFolders._GetSizeRef());
+	sectionData.m_aExcludeFolders.SetSizeLimit();
+	nSize = sectionData.m_aExcludeFolders.size();
 	for (i = 0; i < nSize; ++i) {
 		auto_sprintf(szKeyName, L"GREPEXCLUDEFOLDER[%02d]", i);
-		cProfile.IOProfileData(pszSecName, szKeyName, pShare->m_sSearchKeywords.m_aExcludeFolders[i]);
+		cProfile.IOProfileData(pszSecName, szKeyName, sectionData.m_aExcludeFolders[i]);
 	}
 }
 
@@ -399,15 +411,14 @@ void CShareData_IO::ShareData_IO_Grep( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_Folders( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Folders( CDataProfile& cProfile, DLLSHAREDATA& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Folders";
 	/* マクロ用フォルダー */
-	cProfile.IOProfileData( pszSecName, L"szMACROFOLDER", pShare->m_Common.m_sMacro.m_szMACROFOLDER );
+	cProfile.IOProfileData( pszSecName, L"szMACROFOLDER", sectionData.m_Common.m_sMacro.m_szMACROFOLDER );
 	/* 設定インポート用フォルダー */
-	cProfile.IOProfileData( pszSecName, L"szIMPORTFOLDER", pShare->m_sHistory.m_szIMPORTFOLDER );
+	cProfile.IOProfileData( pszSecName, L"szIMPORTFOLDER", sectionData.m_sHistory.m_szIMPORTFOLDER );
 }
 
 /*!
@@ -416,28 +427,27 @@ void CShareData_IO::ShareData_IO_Folders( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。読み込み時の初期化を修正
 */
-void CShareData_IO::ShareData_IO_Cmd( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Cmd( CDataProfile& cProfile, SShare_History& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Cmd";
 	int		i;
 	WCHAR	szKeyName[64];
 
-	cProfile.IOProfileData( pszSecName, L"nCmdArrNum", pShare->m_sHistory.m_aCommands._GetSizeRef() );
-	pShare->m_sHistory.m_aCommands.SetSizeLimit();
-	int nSize = pShare->m_sHistory.m_aCommands.size();
+	cProfile.IOProfileData( pszSecName, L"nCmdArrNum", sectionData.m_aCommands._GetSizeRef() );
+	sectionData.m_aCommands.SetSizeLimit();
+	int nSize = sectionData.m_aCommands.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"szCmdArr[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sHistory.m_aCommands[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aCommands[i] );
 	}
 
-	cProfile.IOProfileData( pszSecName, L"nCurDirArrNum", pShare->m_sHistory.m_aCurDirs._GetSizeRef() );
-	pShare->m_sHistory.m_aCurDirs.SetSizeLimit();
-	nSize = pShare->m_sHistory.m_aCurDirs.size();
+	cProfile.IOProfileData( pszSecName, L"nCurDirArrNum", sectionData.m_aCurDirs._GetSizeRef() );
+	sectionData.m_aCurDirs.SetSizeLimit();
+	nSize = sectionData.m_aCurDirs.size();
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"szCurDirArr[%02d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sHistory.m_aCurDirs[i] );
+		cProfile.IOProfileData( pszSecName, szKeyName, sectionData.m_aCurDirs[i] );
 	}
 }
 
@@ -447,30 +457,29 @@ void CShareData_IO::ShareData_IO_Cmd( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。読み込み時の初期化を修正
 */
-void CShareData_IO::ShareData_IO_Nickname( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Nickname( CDataProfile& cProfile, CommonSetting_FileName& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Nickname";
 	int		i;
 	WCHAR	szKeyName[64];
 
-	cProfile.IOProfileData( pszSecName, L"bShortPath", pShare->m_Common.m_sFileName.m_bTransformShortPath );
-	cProfile.IOProfileData( pszSecName, L"nShortPathMaxWidth", pShare->m_Common.m_sFileName.m_nTransformShortMaxWidth );
-	cProfile.IOProfileData( pszSecName, L"ArrNum", pShare->m_Common.m_sFileName.m_nTransformFileNameArrNum );
-	SetValueLimit( pShare->m_Common.m_sFileName.m_nTransformFileNameArrNum, MAX_TRANSFORM_FILENAME );
-	int nSize = pShare->m_Common.m_sFileName.m_nTransformFileNameArrNum;
+	cProfile.IOProfileData( pszSecName, L"bShortPath", sectionData.m_bTransformShortPath );
+	cProfile.IOProfileData( pszSecName, L"nShortPathMaxWidth", sectionData.m_nTransformShortMaxWidth );
+	cProfile.IOProfileData( pszSecName, L"ArrNum", sectionData.m_nTransformFileNameArrNum );
+	SetValueLimit( sectionData.m_nTransformFileNameArrNum, MAX_TRANSFORM_FILENAME );
+	int nSize = sectionData.m_nTransformFileNameArrNum;
 	for( i = 0; i < nSize; ++i ){
 		auto_sprintf( szKeyName, L"From%02d", i );
-		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(pShare->m_Common.m_sFileName.m_szTransformFileNameFrom[i]));
+		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(sectionData.m_szTransformFileNameFrom[i]));
 		auto_sprintf( szKeyName, L"To%02d", i );
-		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(pShare->m_Common.m_sFileName.m_szTransformFileNameTo[i]));
+		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(sectionData.m_szTransformFileNameTo[i]));
 	}
 	// 読み込み時，残りをNULLで再初期化
 	if( cProfile.IsReadingMode() ){
 		for( ; i < MAX_TRANSFORM_FILENAME; i++ ){
-			pShare->m_Common.m_sFileName.m_szTransformFileNameFrom[i][0] = L'\0';
-			pShare->m_Common.m_sFileName.m_szTransformFileNameTo[i][0]   = L'\0';
+			sectionData.m_szTransformFileNameFrom[i][0] = L'\0';
+			sectionData.m_szTransformFileNameTo[i][0]   = L'\0';
 		}
 	}
 }
@@ -510,13 +519,11 @@ static bool ShareData_IO_RECT( CDataProfile& cProfile, const WCHAR* pszSecName, 
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile, CommonSetting& common )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Common";
 	// 2005.04.07 D.S.Koba
-	CommonSetting& common = pShare->m_Common;
 	CommonSetting_Workbench& workbench = common.m_sWorkbench;
 
 	cProfile.IOProfileData( pszSecName, L"nCaretType"				, common.m_sGeneral.m_nCaretType );
@@ -543,9 +550,16 @@ void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile )
 	cProfile.IOProfileData( pszSecName, L"nHorizontalScrollByWheel"	, common.m_sGeneral.m_nHorizontalScrollByWheel );	// 2009.01.17 nasukoji
 	cProfile.IOProfileData( pszSecName, L"bCloseAllConfirm"		, common.m_sGeneral.m_bCloseAllConfirm );	/* [すべて閉じる]で他に編集用のウィンドウがあれば確認する */	// 2006.12.25 ryoji
 	cProfile.IOProfileData( pszSecName, L"bExitConfirm"			, common.m_sGeneral.m_bExitConfirm );
-	cProfile.IOProfileData( pszSecName, L"bSearchRegularExp"	, common.m_sSearch.m_sSearchOption.bRegularExp );
-	cProfile.IOProfileData( pszSecName, L"bSearchLoHiCase"		, common.m_sSearch.m_sSearchOption.bLoHiCase );
-	cProfile.IOProfileData( pszSecName, L"bSearchWordOnly"		, common.m_sSearch.m_sSearchOption.bWordOnly );
+	{
+		auto& options = common.m_sSearch.m_sSearchOption;
+		bool regex = options.UsesRegex();
+		bool matchCase = options.MatchCase();
+		bool wholeWords = options.WholeWords();
+		cProfile.IOProfileData(pszSecName, L"bSearchRegularExp", regex);
+		cProfile.IOProfileData(pszSecName, L"bSearchLoHiCase", matchCase);
+		cProfile.IOProfileData(pszSecName, L"bSearchWordOnly", wholeWords);
+		if (cProfile.IsReadingMode()) options = SSearchOption(regex, matchCase, wholeWords);
+	}
 	cProfile.IOProfileData( pszSecName, L"bSearchConsecutiveAll"		, common.m_sSearch.m_bConsecutiveAll );	// 2007.01.16 ryoji
 	cProfile.IOProfileData( pszSecName, L"bSearchNOTIFYNOTFOUND"	, common.m_sSearch.m_bNOTIFYNOTFOUND );
 	// 2002.01.26 hor
@@ -585,7 +599,7 @@ void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile )
 		nCharChars = int(&common.m_sBackup.m_szBackUpFolder[nDummy] - CNativeW::GetCharPrev( common.m_sBackup.m_szBackUpFolder, nDummy, &common.m_sBackup.m_szBackUpFolder[nDummy] ));
 		if( 1 == nCharChars && common.m_sBackup.m_szBackUpFolder[nDummy - 1] == '\\' ){
 		}else{
-			wcscat( common.m_sBackup.m_szBackUpFolder, L"\\" );
+			wcscat_s( common.m_sBackup.m_szBackUpFolder, L"\\" );
 		}
 	}
 	cProfile.IOProfileData( pszSecName, L"szBackUpFolder", common.m_sBackup.m_szBackUpFolder );
@@ -597,7 +611,7 @@ void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile )
 		nCharChars = int(&common.m_sBackup.m_szBackUpFolder[nDummy] - CNativeW::GetCharPrev( common.m_sBackup.m_szBackUpFolder, nDummy, &common.m_sBackup.m_szBackUpFolder[nDummy] ) );
 		if( 1 == nCharChars && common.m_sBackup.m_szBackUpFolder[nDummy - 1] == '\\' ){
 		}else{
-			wcscat( common.m_sBackup.m_szBackUpFolder, L"\\" );
+			wcscat_s( common.m_sBackup.m_szBackUpFolder, L"\\" );
 		}
 	}
 	
@@ -672,9 +686,9 @@ void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile )
 		//	profile still holding that shipped default is upgraded.
 		constexpr const wchar_t* numberedCaption =
 			L"${w?【Grep】$h$:【アウトプット】$:$f$n$}${U?(更新)$}${R?(ビューモード)$:(上書き禁止)$}${M?【キーマクロの記録中】$}";
-		constexpr const wchar_t* currentCaption =
-			L"${w?【Grep】$h$:【アウトプット】$:$f$}${U?(更新)$}${R?(ビューモード)$:(上書き禁止)$}${M?【キーマクロの記録中】$}";
 		if( 0 == wcscmp( common.m_sTabBar.m_szTabWndCaption, numberedCaption ) ){
+			constexpr const wchar_t* currentCaption =
+				L"${w?【Grep】$h$:【アウトプット】$:$f$}${U?(更新)$}${R?(ビューモード)$:(上書き禁止)$}${M?【キーマクロの記録中】$}";
 			wcscpy_s( common.m_sTabBar.m_szTabWndCaption, currentCaption );
 		}
 	}
@@ -873,66 +887,30 @@ void CShareData_IO::ShareData_IO_Common( CDataProfile& cProfile )
 }
 
 // プラグインコマンドを名前から機能番号へ変換
-EFunctionCode GetPlugCmdInfoByName(
-	const WCHAR*	pszFuncName			//!< [in]  プラグインコマンド名
-)
+static EFunctionCode GetPlugCmdInfoByName(const CommonSetting_Plugin& plugins, const WCHAR* name)
 {
-	CommonSetting_Plugin& plugin = GetDllShareData().m_Common.m_sPlugin;
-	WCHAR		sPluginName[MAX_PLUGIN_ID+1];
-	const WCHAR* psCmdName;
-	size_t		nLen;
-	int			i;
-	int			nId;
-	int			nNo;
+	if (!name) return F_INVALID;
+	const auto slash = wcschr(name, L'/');
+	if (!slash) return F_INVALID;
 
-	if (pszFuncName == nullptr) {
-		return F_INVALID;
+	const std::wstring_view id(name, static_cast<size_t>(slash - name));
+	const int command = _wtoi(slash + 1);
+	if (command <= 0 || command >= MAX_PLUG_CMD) return F_INVALID;
+	for (int i = 0; i < MAX_PLUGIN; ++i) {
+		if (id == plugins.m_PluginTable[i].m_szId)
+			return CPlug::GetPluginFunctionCode(i, command);
 	}
-	if ((psCmdName = wcschr(pszFuncName, L'/')) == nullptr) {
-		return F_INVALID;
-	}
-	nLen = MAX_PLUGIN_ID < (psCmdName - pszFuncName) ? MAX_PLUGIN_ID : (psCmdName - pszFuncName);
-	wcsncpy( sPluginName, pszFuncName, nLen);
-	sPluginName[nLen] = L'\0'; 
-	psCmdName++;
-
-	nId = -1;
-	for (i = 0; i < MAX_PLUGIN; i++) {
-		PluginRec& pluginrec = plugin.m_PluginTable[i];
-		if (wcscmp( pluginrec.m_szId, sPluginName ) == 0) {
-			nId = i;
-			break;
-		}
-	}
-	nNo = _wtoi( psCmdName );
-
-	if (nId < 0 || nNo <= 0 || nNo >= MAX_PLUG_CMD) {
-		// プラグインがない/番号がおかしい
-		return F_INVALID;
-	}
-	
-	return CPlug::GetPluginFunctionCode( nId, nNo );
+	return F_INVALID;
 }
 
 // プラグインコマンドを機能番号から名前へ変換
-bool GetPlugCmdInfoByFuncCode(
-	EFunctionCode	eFuncCode,				//!< [in]  機能コード
-	WCHAR*			pszFuncName				//!< [out] 機能名．この先にはMAX_PLUGIN_ID + 20文字のメモリが必要．
-)
+template<size_t N>
+static bool GetPlugCmdInfoByFuncCode(const CommonSetting_Plugin& plugins, EFunctionCode code, WCHAR (&name)[N])
 {
-	CommonSetting_Plugin& plugin = GetDllShareData().m_Common.m_sPlugin;
-
-	if (eFuncCode < F_PLUGCOMMAND_FIRST || eFuncCode > F_PLUGCOMMAND_LAST) {
-		return false;
-	}
-
-	PluginId nID = CPlug::GetPluginId( eFuncCode );
-	PlugId nNo = CPlug::GetPlugId( eFuncCode );
-	if (nID < 0 || nNo < 0) {
-		return false;
-	}
-	auto_sprintf(pszFuncName, L"%ls/%02d", plugin.m_PluginTable[nID].m_szId, nNo);
-	return true;
+	const PluginId id = CPlug::GetPluginId(code);
+	const PlugId command = CPlug::GetPlugId(code);
+	if (id < 0 || id >= MAX_PLUGIN || command < 0 || command >= MAX_PLUG_CMD) return false;
+	return swprintf_s(name, N, L"%ls/%02d", plugins.m_PluginTable[id].m_szId, command) >= 0;
 }
 
 /*! プラグイン名or機能番号文字列をEFunctionCodeにする
@@ -940,14 +918,14 @@ bool GetPlugCmdInfoByFuncCode(
 	@param[in]	pszFuncName		プラグイン名or機能番号文字列
 	@return 機能コード
 */
-static EFunctionCode GetFunctionStrToFunctionCode(const WCHAR* pszFuncName)
+static EFunctionCode GetFunctionStrToFunctionCode(const CommonSetting_Plugin& plugins, const WCHAR* pszFuncName)
 {
 	EFunctionCode n;
 	if (pszFuncName == nullptr) {
 		n = F_DEFAULT;
 	}else if (wcschr(pszFuncName, L'/') != nullptr) {
 		// Plugin名
-		n = GetPlugCmdInfoByName(pszFuncName);
+		n = GetPlugCmdInfoByName(plugins, pszFuncName);
 	}else if (WCODE::Is09(pszFuncName[0]) 
 	  && (pszFuncName[1] == L'\0' || WCODE::Is09(pszFuncName[1]))) {
 		n = (EFunctionCode)_wtol(pszFuncName);
@@ -967,14 +945,12 @@ static EFunctionCode GetFunctionStrToFunctionCode(const WCHAR* pszFuncName)
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。読み込み時の初期化を修正
 */
-void CShareData_IO::ShareData_IO_Toolbar( CDataProfile& cProfile, CMenuDrawer* pcMenuDrawer )
+void CShareData_IO::ShareData_IO_Toolbar( CDataProfile& cProfile, CommonSetting_ToolBar& toolbar, const CMenuDrawer& menuDrawer, const CommonSetting_Plugin& plugins )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Toolbar";
 	int		i;
 	WCHAR	szKeyName[64];
-	CommonSetting_ToolBar& toolbar = pShare->m_Common.m_sToolBar;
 
 	EFunctionCode	eFunc;
 	WCHAR			szText[MAX_PLUGIN_ID+20];
@@ -997,12 +973,12 @@ void CShareData_IO::ShareData_IO_Toolbar( CDataProfile& cProfile, CMenuDrawer* p
 			}
 			else {
 				// Plugin
-				eFunc = GetPlugCmdInfoByName( szText );
+				eFunc = GetPlugCmdInfoByName(plugins, szText);
 				if ( eFunc == F_INVALID ) {
 					toolbar.m_nToolBarButtonIdxArr[i] = -1;		// 未解決
 				}
 				else {
-					toolbar.m_nToolBarButtonIdxArr[i] = pcMenuDrawer->FindToolbarNoFromCommandId( eFunc, false );
+					toolbar.m_nToolBarButtonIdxArr[i] = menuDrawer.FindToolbarNoFromCommandId( eFunc, false );
 				}
 			}
 		}
@@ -1017,7 +993,7 @@ void CShareData_IO::ShareData_IO_Toolbar( CDataProfile& cProfile, CMenuDrawer* p
 				if (eFunc == F_DEFAULT) {
 					cProfile.IOProfileData( pszSecName, szKeyName, nInvalid );	
 				}
-				else if (GetPlugCmdInfoByFuncCode( eFunc, szText )) {
+				else if (GetPlugCmdInfoByFuncCode( plugins, eFunc, szText )) {
 					cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szText));	
 				}
 				else {
@@ -1035,17 +1011,6 @@ void CShareData_IO::ShareData_IO_Toolbar( CDataProfile& cProfile, CMenuDrawer* p
 }
 
 /*!
-	@brief 共有データのCustMenuセクションの入出力
-	@param[in,out]	cProfile	INIファイル入出力クラス
-
-	@date 2010.08.21 Moca 旧ShareData_IO_CustMenuをIO_CustMenuに変更
-*/
-void CShareData_IO::ShareData_IO_CustMenu( CDataProfile& cProfile )
-{
-	IO_CustMenu( cProfile, GetDllShareData().m_Common.m_sCustomMenu, false );
-}
-
-/*!
 	@brief CustMenuの入出力
 	@param[in,out]	cProfile	INIファイル入出力クラス
 	@param[in,out]	menu	入出力対象
@@ -1053,13 +1018,12 @@ void CShareData_IO::ShareData_IO_CustMenu( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::IO_CustMenu( CDataProfile& cProfile, CommonSetting_CustomMenu& menu, bool bOutCmdName)
+void CShareData_IO::IO_CustMenu( CDataProfile& cProfile, CommonSetting_CustomMenu& menu, bool bOutCmdName, const CommonSetting_Plugin& plugins)
 {
 	const WCHAR* pszSecName = L"CustMenu";
 	int		i, j;
 	WCHAR	szKeyName[64];
 	wchar_t	szFuncName[1024];
-	EFunctionCode n;
 
 	for( i = 0; i < MAX_CUSTOM_MENU; ++i ){
 		auto_sprintf( szKeyName, L"szCMN[%02d]", i );
@@ -1075,17 +1039,16 @@ void CShareData_IO::IO_CustMenu( CDataProfile& cProfile, CommonSetting_CustomMen
 			auto_sprintf( szKeyName, L"nCMIF[%02d][%02d]", i, j );
 			if (cProfile.IsReadingMode()) {
 				cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szFuncName));
-				n = GetFunctionStrToFunctionCode(szFuncName);
-				menu.m_nCustMenuItemFuncArr[i][j] = n;
+				menu.m_nCustMenuItemFuncArr[i][j] = GetFunctionStrToFunctionCode(plugins, szFuncName);
 			}
 			else {
-				if (GetPlugCmdInfoByFuncCode( menu.m_nCustMenuItemFuncArr[i][j], szFuncName)) {
+				if (GetPlugCmdInfoByFuncCode( plugins, menu.m_nCustMenuItemFuncArr[i][j], szFuncName)) {
 					// Plugin
 					cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szFuncName));
 				}
 				else {
 					if (bOutCmdName) {
-						WCHAR	*p = CSMacroMgr::GetFuncInfoByID(
+						const WCHAR* const p = CSMacroMgr::GetFuncInfoByID(
 							G_AppInstance(),
 							menu.m_nCustMenuItemFuncArr[i][j],
 							szFuncName,
@@ -1115,25 +1078,14 @@ void CShareData_IO::IO_CustMenu( CDataProfile& cProfile, CommonSetting_CustomMen
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_Font( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Font( CDataProfile& cProfile, CommonSetting_View& view )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Font";
-	CommonSetting_View& view = pShare->m_Common.m_sView;
 	ShareData_IO_Sub_LogFont( cProfile, pszSecName, L"lf", L"nPointSize", L"lfFaceName",
 		view.m_lf, view.m_nPointSize );
 
 	cProfile.IOProfileData( pszSecName, L"bFontIs_FIXED_PITCH", view.m_bFontIs_FIXED_PITCH );
-}
-
-/*!
-	@brief 共有データのKeyBindセクションの入出力
-*/
-void CShareData_IO::ShareData_IO_KeyBind( CDataProfile& cProfile )
-{
-	DLLSHAREDATA* pShare = &GetDllShareData();
-	IO_KeyBind( cProfile, pShare->m_Common.m_sKeyBind, false );	// add Parameter 2008/5/24
 }
 
 /*!
@@ -1146,7 +1098,7 @@ void CShareData_IO::ShareData_IO_KeyBind( CDataProfile& cProfile )
 	@date 2012.11.20 aroka 引数を CommonSetting_KeyBind に変更
 	@date 2012.11.25 aroka マウスコードの固定と重複排除
 */
-void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& sKeyBind, bool bOutCmdName)
+void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& sKeyBind, bool bOutCmdName, const CommonSetting_Plugin& plugins)
 {
 	const WCHAR*	szSecName = L"KeyBind";
 	int		i;
@@ -1177,83 +1129,60 @@ void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& s
 		if( cProfile.IsReadingMode() ){
 			if (bOldVer) {
 				KEYDATA& keydata = sKeyBind.m_pKeyNameArr[i];
-				wcscpy_s( szKeyName, keydata.m_szKeyName );
+				wcscpy_s( szKeyName, keydata.Name() );
 				if( cProfile.IOProfileData(szSecName, szKeyName, StringBufferW(szKeyData)) ){
 					int buf[8];
 					scan_ints( szKeyData, L"%d,%d,%d,%d,%d,%d,%d,%d", buf );
-					keydata.m_nFuncCodeArr[0]	= (EFunctionCode)buf[0];
-					keydata.m_nFuncCodeArr[1]	= (EFunctionCode)buf[1];
-					keydata.m_nFuncCodeArr[2]	= (EFunctionCode)buf[2];
-					keydata.m_nFuncCodeArr[3]	= (EFunctionCode)buf[3];
-					keydata.m_nFuncCodeArr[4]	= (EFunctionCode)buf[4];
-					keydata.m_nFuncCodeArr[5]	= (EFunctionCode)buf[5];
-					keydata.m_nFuncCodeArr[6]	= (EFunctionCode)buf[6];
-					keydata.m_nFuncCodeArr[7]	= (EFunctionCode)buf[7];
+					for (size_t state = 0; state < 8; ++state) {
+						keydata.Assign(state, static_cast<EFunctionCode>(buf[state]));
+					}
 				}
 			}
 			else {		// 新バージョン(キー割り当てのImport,export の合わせた)	2008/5/25 Uchi
-				KEYDATA tmpKeydata;
+				KEYDATA tmpKeydata{};
 				auto_sprintf(szKeyName, L"KeyBind[%03d]", i);
 				if( cProfile.IOProfileData(szSecName, szKeyName, StringBufferW(szKeyData)) ){
-					wchar_t	*p;
-					wchar_t	*pn;
-					int		nRes;
+					auto* cursor = szKeyData;
+					const auto nextField = [&cursor]() noexcept -> const wchar_t* {
+						auto* const separator = std::wcschr(cursor, L',');
+						if (!separator) return nullptr;
+						*separator = L'\0';
+						const auto* const field = cursor;
+						cursor = separator + 1;
+						return field;
+					};
 
-					p = szKeyData;
 					// keycode取得
-					int keycode;
-					pn = wcschr(p,',');
-					if (pn == nullptr)	continue;
-					*pn = 0;
-					nRes = scan_ints(p, L"%04x", &keycode);
-					if (nRes!=1)	continue;
-					tmpKeydata.m_nKeyCode = (short)keycode;
-					p = pn+1;
+					const auto* const code = nextField();
+					if (!code) continue;
+					int keycode{};
+					const int nRes = scan_ints(code, L"%04x", &keycode);
+					if (nRes != 1 || !CommonSetting_KeyBind::IsKeyCode(keycode) || keycode == 0) continue;
+					tmpKeydata.SetKeyCode(static_cast<short>(keycode));
 
-					//後に続くトークン 
-					for (int j = 0; j < 8; j++) {
-						EFunctionCode n;
+					//後に続くトークン
+					int state = 0;
+					for (; state < 8; ++state) {
+						const auto* const command = nextField();
+						if (!command) break;
 						//機能名を数値に置き換える。(数値の機能名もあるかも)
 						//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
-						pn = wcschr(p,',');
-						if (pn == nullptr)	break;
-						*pn = 0;
-						n = GetFunctionStrToFunctionCode(p);
-						tmpKeydata.m_nFuncCodeArr[j] = n;
-						p = pn+1;
+						tmpKeydata.Assign(state, GetFunctionStrToFunctionCode(plugins, command));
 					}
-					// KeyName
-					wcsncpy(tmpKeydata.m_szKeyName, p, int(std::size(tmpKeydata.m_szKeyName))-1);
-					tmpKeydata.m_szKeyName[std::size(tmpKeydata.m_szKeyName)-1] = '\0';
-
-					if( tmpKeydata.m_nKeyCode <= 0 ){ // マウスコードは先頭に固定されている KeyCodeが同じなのでKeyNameで判別
-// 互換性のため残したと書かれているが現状の共有データ構造と矛盾していて不正コードになってるので無効化しておく。
-// ・sKeyBind.m_pKeyNameArrのサイズは 0x101 で im + 0x0100 にアクセスしてはいけない。
-// ・tmpKeydata.m_nKeyCodeは設定ファイルから読む値で、負数にすることができる。
-// ・tmpKeydata.m_nKeyCodeを負数にするには 0x8000 以上の値を指定すればよい。（一般的なキーコードとしては不正値。）
-// ・どう直すのが適切か不明なので、一旦コードブロックを無効化しておく。
-#if 0
-						// 2013.10.23 syat マウスのキーコードを拡張仮想キーコードに変更。以下は互換性のため残す。
-						for( int im=0; im< jpVKEXNamesLen; im++ ){
-							if( wcscmp( tmpKeydata.m_szKeyName, jpVKEXNames[im] ) == 0 ){
-								wcscpy( tmpKeydata.m_szKeyName, sKeyBind.m_pKeyNameArr[im].m_szKeyName );
-								sKeyBind.m_pKeyNameArr[im + 0x0100] = tmpKeydata;
-							}
-						}
-#endif
-					}
-					else{
+					if (state != 8) continue; // 不完全なレコードで既存の割り当てを上書きしない
+					tmpKeydata.SetName(cursor);
+					{
 						// 割り当て済みキーコードは上書き
-						int idx = sKeyBind.m_VKeyToKeyNameArr[tmpKeydata.m_nKeyCode];
-						if( idx != KEYNAME_SIZE ){
-							wcscpy( tmpKeydata.m_szKeyName, sKeyBind.m_pKeyNameArr[idx].m_szKeyName );
+						int idx = sKeyBind.m_VKeyToKeyNameArr[tmpKeydata.KeyCode()];
+						if( idx < KEYNAME_SIZE ){
+							tmpKeydata.SetName(sKeyBind.m_pKeyNameArr[idx].Name());
 							sKeyBind.m_pKeyNameArr[idx] = tmpKeydata;
 						}else{// 未割り当てキーコードは末尾に追加
 							if( nKeyNameArrUsed >= KEYNAME_SIZE ){}
 							else{
-								wcscpy( tmpKeydata.m_szKeyName, sKeyBind.m_pKeyNameArr[nKeyNameArrUsed].m_szKeyName );
+								tmpKeydata.SetName(sKeyBind.m_pKeyNameArr[nKeyNameArrUsed].Name());
 								sKeyBind.m_pKeyNameArr[nKeyNameArrUsed] = tmpKeydata;
-								sKeyBind.m_VKeyToKeyNameArr[tmpKeydata.m_nKeyCode] = (BYTE)nKeyNameArrUsed++;
+								sKeyBind.m_VKeyToKeyNameArr[tmpKeydata.KeyCode()] = (BYTE)nKeyNameArrUsed++;
 							}
 						}
 					}
@@ -1261,25 +1190,25 @@ void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& s
 			}
 		}else{
 		//	auto_sprintf( szKeyData, L"%d,%d,%d,%d,%d,%d,%d,%d",
-		//		keydata.m_nFuncCodeArr[0],
-		//		keydata.m_nFuncCodeArr[1],
-		//		keydata.m_nFuncCodeArr[2],
-		//		keydata.m_nFuncCodeArr[3],
-		//		keydata.m_nFuncCodeArr[4],
-		//		keydata.m_nFuncCodeArr[5],
-		//		keydata.m_nFuncCodeArr[6],
-		//		keydata.m_nFuncCodeArr[7]
+		//		keydata.Function(0),
+		//		keydata.Function(1),
+		//		keydata.Function(2),
+		//		keydata.Function(3),
+		//		keydata.Function(4),
+		//		keydata.Function(5),
+		//		keydata.Function(6),
+		//		keydata.Function(7)
 		//	);
 		//	cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData));
 
 // start 新バージョン	2008/5/25 Uchi
-			KEYDATA& keydata = sKeyBind.m_pKeyNameArr[i];
+			const KEYDATA& keydata = sKeyBind.m_pKeyNameArr[i];
 			auto_sprintf(szKeyName, L"KeyBind[%03d]", i);
-			auto_sprintf(szKeyData, L"%04x", keydata.m_nKeyCode);
+			auto_sprintf(szKeyData, L"%04x", keydata.KeyCode());
 			for(int j = 0; j < 8; j++)
 			{
 				WCHAR	szFuncName[256];
-				if (GetPlugCmdInfoByFuncCode( keydata.m_nFuncCodeArr[j], szFuncName )) {
+				if (GetPlugCmdInfoByFuncCode( plugins, keydata.Function(j), szFuncName )) {
 					// Plugin
 					auto_sprintf( szWork, L",%ls", szFuncName );
 				}
@@ -1287,9 +1216,9 @@ void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& s
 					if (bOutCmdName) {
 						//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
 						// 2010.06.30 Moca 日本語名を取得しないように
-						WCHAR	*p = CSMacroMgr::GetFuncInfoByID(
+						const WCHAR* const p = CSMacroMgr::GetFuncInfoByID(
 							nullptr,
-							keydata.m_nFuncCodeArr[j],
+							keydata.Function(j),
 							szFuncName,
 							nullptr
 						);
@@ -1297,20 +1226,20 @@ void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& s
 							auto_sprintf(szWork, L",%ls", p);
 						}
 						else {
-							auto_sprintf(szWork, L",%d", keydata.m_nFuncCodeArr[j]);
+							auto_sprintf(szWork, L",%d", keydata.Function(j));
 						}
 					}
 					else {
-						auto_sprintf(szWork, L",%d", keydata.m_nFuncCodeArr[j]);
+						auto_sprintf(szWork, L",%d", keydata.Function(j));
 					}
 				}
 				wcscat(szKeyData, szWork);
 			}
 
-			if( 0x0100 <= keydata.m_nKeyCode ){
-				auto_sprintf(szWork, L",%s", jpVKEXNames[ keydata.m_nKeyCode - 0x0100 ]);
+			if( 0x0100 <= keydata.KeyCode() ){
+				auto_sprintf(szWork, L",%s", jpVKEXNames[ keydata.KeyCode() - 0x0100 ]);
 			}else{
-				auto_sprintf(szWork, L",%s", keydata.m_szKeyName);
+				auto_sprintf(szWork, L",%s", keydata.Name());
 			}
 			wcscat(szKeyData, szWork);
 			cProfile.IOProfileData(szSecName, szKeyName, StringBufferW(szKeyData));
@@ -1329,9 +1258,8 @@ void CShareData_IO::IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& s
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_Print( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Print( CDataProfile& cProfile, DLLSHAREDATA& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Print";
 	int		i, j;
@@ -1339,7 +1267,7 @@ void CShareData_IO::ShareData_IO_Print( CDataProfile& cProfile )
 	WCHAR	szKeyData[1024];
 	for( i = 0; i < MAX_PRINTSETTINGARR; ++i ){
 		// 2005.04.07 D.S.Koba
-		PRINTSETTING& printsetting = pShare->m_PrintSettingArr[i];
+		PRINTSETTING& printsetting = sectionData.m_PrintSettingArr[i];
 		auto_sprintf( szKeyName, L"PS[%02d].nInts", i );
 		static const WCHAR* pszForm = L"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d";
 		if( cProfile.IsReadingMode() ){
@@ -1381,12 +1309,12 @@ void CShareData_IO::ShareData_IO_Print( CDataProfile& cProfile )
 				printsetting.m_nPrintPaperSize		,
 				printsetting.m_bPrintWordWrap?1:0,
 				printsetting.m_bPrintLineNumber?1:0,
-				printsetting.m_bHeaderUse[0]?1:0,
-				printsetting.m_bHeaderUse[1]?1:0,
-				printsetting.m_bHeaderUse[2]?1:0,
-				printsetting.m_bFooterUse[0]?1:0,
-				printsetting.m_bFooterUse[1]?1:0,
-				printsetting.m_bFooterUse[2]?1:0
+				printsetting.EnabledPositions(true)[0]?1:0,
+				printsetting.EnabledPositions(true)[1]?1:0,
+				printsetting.EnabledPositions(true)[2]?1:0,
+				printsetting.EnabledPositions(false)[0]?1:0,
+				printsetting.EnabledPositions(false)[1]?1:0,
+				printsetting.EnabledPositions(false)[2]?1:0
 			);
 			cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData));
 		}
@@ -1453,57 +1381,47 @@ void CShareData_IO::ShareData_IO_Print( CDataProfile& cProfile )
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 	@date 2010/04/17 Uchi ループ内をShareData_IO_Type_Oneに分離。
 */
-void CShareData_IO::ShareData_IO_Types( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Types( CDataProfile& cProfile, DLLSHAREDATA& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 	int		i;
 	WCHAR	szKey[32];
 	
-	int nCountOld = pShare->m_nTypesCount;
-	if( !cProfile.IOProfileData( L"Other", L"nTypesCount", pShare->m_nTypesCount ) ){
-		pShare->m_nTypesCount = 30; // 旧バージョン読み込み用
+	int nCountOld = sectionData.m_nTypesCount;
+	if( !cProfile.IOProfileData( L"Other", L"nTypesCount", sectionData.m_nTypesCount ) ){
+		sectionData.m_nTypesCount = 30; // 旧バージョン読み込み用
 	}
-	SetValueLimit( pShare->m_nTypesCount, 1, MAX_TYPES );
+	SetValueLimit( sectionData.m_nTypesCount, 1, MAX_TYPES );
 	// 注：コントロールプロセス専用
-	std::vector<STypeConfig*>& types = CShareData::getInstance()->GetTypeSettings();
-	const auto settings = legacy::shareddata::OpenSharedDataCapabilities(*pShare).Settings().Snapshot();
-	for( i = settings.TypeCount(); i < nCountOld; i++ ){
-		delete types[i];
-		types[i] = nullptr;
-	}
-	types.resize(pShare->m_nTypesCount);
-	for( i = nCountOld; i < pShare->m_nTypesCount; i++ ){
-		types[i] = new STypeConfig();
-		*types[i] = *types[0]; // 基本をコピー
+	auto& types = CShareData::getInstance()->GetTypeSettings();
+	types.resize(sectionData.m_nTypesCount);
+	for( i = nCountOld; i < sectionData.m_nTypesCount; i++ ){
+		types[i] = std::make_unique<STypeConfig>(*types[0]); // 基本をコピー
 		auto_sprintf( types[i]->m_szTypeName, LS(STR_TRAY_TYPE_NAME), i );
 		types[i]->m_nIdx = i;
 		types[i]->m_id = i;
 	}
 
-	for( i = 0; i < pShare->m_nTypesCount; ++i ){
+	for( i = 0; i < sectionData.m_nTypesCount; ++i ){
 		auto_sprintf( szKey, L"Types(%d)", i );
 		STypeConfig& type = *(types[i]);
 		ShareData_IO_Type_One(cProfile, type, szKey);
 		if( cProfile.IsReadingMode() ){
 			type.m_nIdx = i;
 			if( i == 0 ){
-				pShare->m_TypeBasis = type;
+				sectionData.m_TypeBasis = type;
 			}
-			wcscpy(pShare->m_TypeMini[i].m_szTypeExts, type.m_szTypeExts);
-			wcscpy(pShare->m_TypeMini[i].m_szTypeName, type.m_szTypeName);
-			pShare->m_TypeMini[i].m_id = type.m_id;
-			pShare->m_TypeMini[i].m_encoding = type.m_encoding;
+			sectionData.m_TypeMini[i].UpdateFrom(type);
 		}
 	}
 	if( cProfile.IsReadingMode() ){
 		// Id重複チェック、更新
-		for( i = 0; i < pShare->m_nTypesCount - 1; i++ ){
-			STypeConfig& type = *(types[i]);
-			for( int k = i + 1; k < pShare->m_nTypesCount; k++ ){
+		for( i = 0; i < sectionData.m_nTypesCount - 1; i++ ){
+			const STypeConfig& type = *(types[i]);
+			for( int k = i + 1; k < sectionData.m_nTypesCount; k++ ){
 				STypeConfig& type2 = *(types[k]);
 				if( type.m_id == type2.m_id ){
 					type2.m_id = (::GetTickCount() & 0x3fffffff) + k * 0x10000;
-					pShare->m_TypeMini[k].m_id = type2.m_id;
+					sectionData.m_TypeMini[k].UpdateFrom(type2);
 				}
 			}
 		}
@@ -1765,10 +1683,18 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 	cProfile.IOProfileData( pszSecName, L"szExtHtmlHelp"		, types.m_szExtHtmlHelp );
 	cProfile.IOProfileData( pszSecName, L"bTypeHtmlHelpIsSingle", types.m_bHtmlHelpIsSingle ); // 2012.06.30 Fix m_bHokanLoHiCase -> m_bHtmlHelpIsSingle
 
-	cProfile.IOProfileData( pszSecName, L"bPriorCesu8"		, types.m_encoding.m_bPriorCesu8 );
-	cProfile.IOProfileData(pszSecName, L"eDefaultCodetype", types.m_encoding.m_eDefaultCodetype );
-	cProfile.IOProfileData(pszSecName, L"eDefaultEoltype", types.m_encoding.m_eDefaultEoltype );
-	cProfile.IOProfileData( pszSecName, L"bDefaultBom"		, types.m_encoding.m_bDefaultBom );
+	{
+		const auto previous = types.m_encoding;
+		auto priorCesu8 = previous.PrefersCesu8();
+		auto code = previous.DefaultCode();
+		auto eol = previous.DefaultEol();
+		auto bom = previous.DefaultBom();
+		cProfile.IOProfileData(pszSecName, L"bPriorCesu8", priorCesu8);
+		cProfile.IOProfileData(pszSecName, L"eDefaultCodetype", code);
+		cProfile.IOProfileData(pszSecName, L"eDefaultEoltype", eol);
+		cProfile.IOProfileData(pszSecName, L"bDefaultBom", bom);
+		if (cProfile.IsReadingMode()) types.m_encoding = { priorCesu8, code, eol, bom };
+	}
 
 	cProfile.IOProfileData( pszSecName, L"bAutoIndent"			, types.m_bAutoIndent );
 	cProfile.IOProfileData( pszSecName, L"bAutoIndent_ZENSPACE"	, types.m_bAutoIndent_ZENSPACE );
@@ -1801,7 +1727,6 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 
 //@@@ 2001.11.17 add start MIK
 	{	//正規表現キーワード
-		WCHAR	*p;
 		cProfile.IOProfileData( pszSecName, L"bUseRegexKeyword", types.m_bUseRegexKeyword );/* 正規表現キーワード使用するか？ */
 		wchar_t* pKeyword = types.m_RegexKeywordList;
 		int nPos = 0;
@@ -1811,24 +1736,18 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 			auto_sprintf( szKeyName, L"RxKey[%03d]", j );
 			if( cProfile.IsReadingMode() )
 			{
-				types.m_RegexKeywordArr[j].m_nColorIndex = COLORIDX_REGEX1;
+				types.m_RegexKeywordArr[j] = RegexKeywordInfo(COLORIDX_REGEX1);
 				if( cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData)) )
 				{
-					p = wcschr(szKeyData, L',');
-					if( p )
+					if (auto* p = wcschr(szKeyData, L','))
 					{
 						*p = L'\0';
-						types.m_RegexKeywordArr[j].m_nColorIndex = GetColorIndexByName( szKeyData );	//@@@ 2002.04.30
-						if( types.m_RegexKeywordArr[j].m_nColorIndex == -1 )	//名前でない
-							types.m_RegexKeywordArr[j].m_nColorIndex = _wtoi(szKeyData);
+						auto color = GetColorIndexByName(szKeyData);
+						if (color == -1) color = _wtoi(szKeyData);
+						if (0 <= color && color < COLORIDX_LAST) types.m_RegexKeywordArr[j] = RegexKeywordInfo(color);
 						p++;
 						if( 0 < nKeywordSize - nPos - 1 ){
 							::wcsncpy_s(&pKeyword[nPos], nKeywordSize - nPos, p, _TRUNCATE);
-						}
-						if( types.m_RegexKeywordArr[j].m_nColorIndex < 0
-						 || types.m_RegexKeywordArr[j].m_nColorIndex >= COLORIDX_LAST )
-						{
-							types.m_RegexKeywordArr[j].m_nColorIndex = COLORIDX_REGEX1;
 						}
 						if( pKeyword[nPos] ){
 							nPos += int(wcslen(&pKeyword[nPos]) + 1);
@@ -1843,7 +1762,7 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 			else if(pKeyword[nPos])
 			{
 				auto_sprintf( szKeyData, L"%ls,%ls",
-					GetColorNameByIndex( types.m_RegexKeywordArr[j].m_nColorIndex ),
+					GetColorNameByIndex( types.m_RegexKeywordArr[j].ColorIndex() ),
 					&pKeyword[nPos]);
 				cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData));
 				nPos += (int)wcslen(&pKeyword[nPos]) + 1;
@@ -1868,7 +1787,6 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 
 //@@@ 2006.04.10 fon ADD-start
 	{	/* キーワード辞書 */
-		WCHAR	*pH, *pT;	/* <pH>keyword<pT> */
 		cProfile.IOProfileData( pszSecName, L"bUseKeyWordHelp", types.m_bUseKeyWordHelp );	/* キーワード辞書選択を使用するか？ */
 //		cProfile.IOProfileData( pszSecName, L"nKeyHelpNum", types.m_nKeyHelpNum );				/* 登録辞書数 */
 		cProfile.IOProfileData( pszSecName, L"bUseKeyHelpAllSearch", types.m_bUseKeyHelpAllSearch );	/* ヒットした次の辞書も検索(&A) */
@@ -1879,33 +1797,31 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 			auto_sprintf( szKeyName, L"KDct[%02d]", j );
 			/* 読み出し */
 			if( cProfile.IsReadingMode() ){
-				types.m_KeyHelpArr[j].m_bUse = false;
-				types.m_KeyHelpArr[j].m_szAbout[0] = L'\0';
-				types.m_KeyHelpArr[j].m_szPath[0] = L'\0';
+				// Accept old, partial records. The first two commas separate
+				// the enabled flag and description. The path may contain commas.
+				bool enabled = false;
+				const WCHAR* description = L"";
+				const WCHAR* path = L"";
 				if( cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData)) ){
-					pH = szKeyData;
-					if( nullptr != (pT=wcschr(pH, L',')) ){
-						*pT = L'\0';
-						types.m_KeyHelpArr[j].m_bUse = (_wtoi( pH )!=0);
-						pH = pT+1;
-						if( nullptr != (pT=wcschr(pH, L',')) ){
-							*pT = L'\0';
-							wcsncpy_s( types.m_KeyHelpArr[j].m_szAbout, pH, _TRUNCATE );
-							pH = pT+1;
-							if( L'\0' != (*pH) ){
-								types.m_KeyHelpArr[j].m_szPath = pH;
-								types.m_nKeyHelpNum = j+1;	// iniに保存せずに、読み出せたファイル分を辞書数とする
-							}
+					if( auto* first = wcschr(szKeyData, L',') ){
+						*first = L'\0';
+						enabled = _wtoi(szKeyData) != 0;
+						if( auto* second = wcschr(first + 1, L',') ){
+							*second = L'\0';
+							description = first + 1;
+							path = second + 1;
+							if( *path ) types.m_nKeyHelpNum = j + 1;
 						}
 					}
 				}
+				types.m_KeyHelpArr[j].Configure(enabled, description, path);
 			}/* 書き込み */
 			else{
-				if(types.m_KeyHelpArr[j].m_szPath[0] != L'\0'){
+				if(types.m_KeyHelpArr[j].Path()[0] != L'\0'){
 					auto_sprintf( szKeyData, L"%d,%s,%s",
-						types.m_KeyHelpArr[j].m_bUse?1:0,
-						types.m_KeyHelpArr[j].m_szAbout,
-						types.m_KeyHelpArr[j].m_szPath.c_str()
+						types.m_KeyHelpArr[j].Enabled()?1:0,
+						types.m_KeyHelpArr[j].Description(),
+						types.m_KeyHelpArr[j].Path().c_str()
 					);
 					cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData));
 				}
@@ -1915,7 +1831,7 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 		if( cProfile.IsReadingMode() ){
 			SFilePath tmp;
 			if(cProfile.IOProfileData( pszSecName, L"szKeyWordHelpFile", tmp )){
-				types.m_KeyHelpArr[0].m_szPath = tmp;
+				types.m_KeyHelpArr[0].SetPath(tmp);
 			}
 		}
 	}
@@ -1938,14 +1854,12 @@ void CShareData_IO::ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& 
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_KeyWords( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_KeyWords( CDataProfile& cProfile, CommonSetting_SpecialKeyword& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR*		pszSecName = L"KeyWords";
 	WCHAR			szKeyName[64];
-	WCHAR			szKeyData[1024];
-	CKeyWordSetMgr*	pCKeyWordSetMgr = &pShare->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr;
+	CKeyWordSetMgr*	pCKeyWordSetMgr = &sectionData.m_CKeyWordSetMgr;
 	int				nKeyWordSetNum = pCKeyWordSetMgr->m_nKeyWordSetNum;
 
 	cProfile.IOProfileData( pszSecName, L"nCurrentKeyWordSetIdx"	, pCKeyWordSetMgr->m_nCurrentKeyWordSetIdx );
@@ -1957,6 +1871,7 @@ void CShareData_IO::ShareData_IO_KeyWords( CDataProfile& cProfile )
 			// 初期設定されているため、先に削除しないと固定メモリの確保に失敗する可能性がある
 			pCKeyWordSetMgr->ResetAllKeyWordSet();
 			for( int i = 0; i < nKeyWordSetNum; ++i ){
+				WCHAR szKeyData[1024]{};
 				bool bKEYWORDCASE = false;
 				int nKeyWordNum = 0;
 				//値の取得
@@ -2008,30 +1923,34 @@ void CShareData_IO::ShareData_IO_KeyWords( CDataProfile& cProfile )
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_Macro( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Macro( CDataProfile& cProfile, CommonSetting_Macro& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Macro";
 	int		i;	
 	WCHAR	szKeyName[64];
 	for( i = 0; i < MAX_CUSTMACRO; ++i ){
-		MacroRec& macrorec = pShare->m_Common.m_sMacro.m_MacroTable[i];
-		//	Oct. 4, 2001 genta あまり意味がなさそうなので削除：3行
-		// 2002.02.08 hor 未定義値を無視
-		if( !cProfile.IsReadingMode() && macrorec.m_szName[0] == L'\0' && macrorec.m_szFile[0] == L'\0' ) continue;
-		auto_sprintf( szKeyName, L"Name[%03d]", i );
-		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(macrorec.m_szName));
-		auto_sprintf( szKeyName, L"File[%03d]", i );
-		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(macrorec.m_szFile));
-		auto_sprintf( szKeyName, L"ReloadWhenExecute[%03d]", i );
-		cProfile.IOProfileData( pszSecName, szKeyName, macrorec.m_bReloadWhenExecute );
+		auto& record = sectionData.m_MacroTable[i];
+		if (!cProfile.IsReadingMode() && !*record.Name() && !record.IsEnabled()) continue;
+		// Retain defaults when an older profile omits one field.
+		WCHAR name[MACRONAME_MAX]{};
+		WCHAR file[_MAX_PATH + 1]{};
+		auto_strcpy_s(name, record.Name());
+		auto_strcpy_s(file, record.File());
+		bool reload = record.ReloadWhenExecute();
+		auto_sprintf(szKeyName, L"Name[%03d]", i);
+		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(name));
+		auto_sprintf(szKeyName, L"File[%03d]", i);
+		cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(file));
+		auto_sprintf(szKeyName, L"ReloadWhenExecute[%03d]", i);
+		cProfile.IOProfileData(pszSecName, szKeyName, reload);
+		if (cProfile.IsReadingMode()) record = MacroRec::From(name, file, reload);
 	}
-	cProfile.IOProfileData( pszSecName, L"nMacroOnOpened", pShare->m_Common.m_sMacro.m_nMacroOnOpened );	/* オープン後自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
-	cProfile.IOProfileData( pszSecName, L"nMacroOnTypeChanged", pShare->m_Common.m_sMacro.m_nMacroOnTypeChanged );	/* タイプ変更後自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
-	cProfile.IOProfileData( pszSecName, L"nMacroOnSave", pShare->m_Common.m_sMacro.m_nMacroOnSave );	/* 保存前自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
-	cProfile.IOProfileData( pszSecName, L"nMacroCancelTimer", pShare->m_Common.m_sMacro.m_nMacroCancelTimer );	// マクロ停止ダイアログ表示待ち時間	// 2011.08.04 syat
-	cProfile.IOProfileData( pszSecName, L"nMacroPythonDirectory", pShare->m_Common.m_sMacro.m_szPythonDirectory);
+	cProfile.IOProfileData( pszSecName, L"nMacroOnOpened", sectionData.m_nMacroOnOpened );	/* オープン後自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
+	cProfile.IOProfileData( pszSecName, L"nMacroOnTypeChanged", sectionData.m_nMacroOnTypeChanged );	/* タイプ変更後自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
+	cProfile.IOProfileData( pszSecName, L"nMacroOnSave", sectionData.m_nMacroOnSave );	/* 保存前自動実行マクロ番号 */	//@@@ 2006.09.01 ryoji
+	cProfile.IOProfileData( pszSecName, L"nMacroCancelTimer", sectionData.m_nMacroCancelTimer );	// マクロ停止ダイアログ表示待ち時間	// 2011.08.04 syat
+	cProfile.IOProfileData( pszSecName, L"nMacroPythonDirectory", sectionData.m_szPythonDirectory);
 }
 
 /*!
@@ -2040,10 +1959,9 @@ void CShareData_IO::ShareData_IO_Macro( CDataProfile& cProfile )
 
 	@date 2008/6/21 Uchi
 */
-void CShareData_IO::ShareData_IO_Statusbar( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Statusbar( CDataProfile& cProfile, CommonSetting_Statusbar& statusbar )
 {
 	const WCHAR* pszSecName = L"Statusbar";
-	CommonSetting_Statusbar& statusbar = GetDllShareData().m_Common.m_sStatusbar;
 
 	// 表示文字コードの指定
 	cProfile.IOProfileData( pszSecName, L"DispUnicodeInSjis"			, statusbar.m_bDispUniInSjis);		// SJISで文字コード値をUnicodeで表示する
@@ -2061,11 +1979,10 @@ void CShareData_IO::ShareData_IO_Statusbar( CDataProfile& cProfile )
 
 	@date 2009/11/30 syat
 */
-void CShareData_IO::ShareData_IO_Plugin( CDataProfile& cProfile, CMenuDrawer* pcMenuDrawer )
+void CShareData_IO::ShareData_IO_Plugin( CDataProfile& cProfile, CommonSetting& common, CMenuDrawer& menuDrawer )
 {
 	const WCHAR* pszSecName = L"Plugin";
-	CommonSetting& common = GetDllShareData().m_Common;
-	CommonSetting_Plugin& plugin = GetDllShareData().m_Common.m_sPlugin;
+	CommonSetting_Plugin& plugin = common.m_sPlugin;
 
 	cProfile.IOProfileData( pszSecName, L"EnablePlugin", plugin.m_bEnablePlugin);		// プラグインを使用する
 
@@ -2091,7 +2008,7 @@ void CShareData_IO::ShareData_IO_Plugin( CDataProfile& cProfile, CMenuDrawer* pc
 		// Command 仮設定	// 2010/7/4 Uchi
 		if (pluginrec.m_szId[0] != '\0' && pluginrec.m_nCmdNum >0) {
 			for (j = 1; j <= pluginrec.m_nCmdNum; j++) {
-				pcMenuDrawer->AddToolButton( CMenuDrawer::TOOLBAR_ICON_PLUGCOMMAND_DEFAULT, CPlug::GetPluginFunctionCode(i, j) );
+				menuDrawer.AddToolButton( CMenuDrawer::TOOLBAR_ICON_PLUGCOMMAND_DEFAULT, CPlug::GetPluginFunctionCode(i, j) );
 			}
 		}
 	}
@@ -2099,12 +2016,17 @@ void CShareData_IO::ShareData_IO_Plugin( CDataProfile& cProfile, CMenuDrawer* pc
 
 struct SMainMenuAddItemInfo
 {
-	int m_nVer;
-	EFunctionCode m_nAddFuncCode;
-	EFunctionCode m_nPrevFuncCode;
-	wchar_t m_cAccKey;
-	bool m_bAddPrevSeparete;
-	bool m_bAddNextSeparete;
+	constexpr SMainMenuAddItemInfo(int version, EFunctionCode addition, EFunctionCode previous,
+		wchar_t key, bool before, bool after) noexcept
+		: m_nVer(version), m_nAddFuncCode(addition), m_nPrevFuncCode(previous), m_cAccKey(key),
+		  m_bAddPrevSeparete(before), m_bAddNextSeparete(after) {}
+
+	const int m_nVer;
+	const EFunctionCode m_nAddFuncCode;
+	const EFunctionCode m_nPrevFuncCode;
+	const wchar_t m_cAccKey;
+	const bool m_bAddPrevSeparete;
+	const bool m_bAddNextSeparete;
 };
 
 namespace {
@@ -2155,46 +2077,26 @@ bool CShareData_IO::MergeMainMenuOpenRecent( CommonSetting_MainMenu& mainmenu ) 
 	const int nCapacity = int(std::size(mainmenu.m_cMainMenuTbl));
 	const int nNum = mainmenu.m_nMainMenuNum < nCapacity ? mainmenu.m_nMainMenuNum : nCapacity;
 	for( int i = 0; i + 3 < nNum; i++ ){
-		const int nLevel = pcMenuTbl[i].m_nLevel;
-		if( pcMenuTbl[i].m_nType != T_NODE
-		 || pcMenuTbl[i].m_nFunc != EFunctionCode(F_FILE_RCNTFILE_SUBMENU) ) continue;
-		if( pcMenuTbl[i+1].m_nType != T_SPECIAL
-		 || pcMenuTbl[i+1].m_nFunc != F_FILE_USED_RECENTLY
-		 || pcMenuTbl[i+1].m_nLevel != nLevel + 1 ) continue;
-		if( pcMenuTbl[i+2].m_nType != T_NODE
-		 || pcMenuTbl[i+2].m_nFunc != EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)
-		 || pcMenuTbl[i+2].m_nLevel != nLevel ) continue;
-		if( pcMenuTbl[i+3].m_nType != T_SPECIAL
-		 || pcMenuTbl[i+3].m_nFunc != F_FOLDER_USED_RECENTLY
-		 || pcMenuTbl[i+3].m_nLevel != nLevel + 1 ) continue;
+		const int nLevel = pcMenuTbl[i].Level();
+		if( pcMenuTbl[i].Type() != T_NODE
+		 || pcMenuTbl[i].Command() != EFunctionCode(F_FILE_RCNTFILE_SUBMENU) ) continue;
+		if( pcMenuTbl[i+1].Type() != T_SPECIAL
+		 || pcMenuTbl[i+1].Command() != F_FILE_USED_RECENTLY
+		 || pcMenuTbl[i+1].Level() != nLevel + 1 ) continue;
+		if( pcMenuTbl[i+2].Type() != T_NODE
+		 || pcMenuTbl[i+2].Command() != EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)
+		 || pcMenuTbl[i+2].Level() != nLevel ) continue;
+		if( pcMenuTbl[i+3].Type() != T_SPECIAL
+		 || pcMenuTbl[i+3].Command() != F_FOLDER_USED_RECENTLY
+		 || pcMenuTbl[i+3].Level() != nLevel + 1 ) continue;
 
 		// 「最近使用した項目を開く」ポップアップ本体。名前は空にしてストリングテーブルを使う。
-		pcMenuTbl[i].m_nFunc    = EFunctionCode(F_FILE_OPENRECENT_SUBMENU);
-		pcMenuTbl[i].m_sName[0] = L'\0';
-		pcMenuTbl[i].m_sKey[0]  = L'R';
-		pcMenuTbl[i].m_sKey[1]  = L'\0';
+		pcMenuTbl[i] = CMainMenu::Create(T_NODE, EFunctionCode(F_FILE_OPENRECENT_SUBMENU), nLevel, L'R');
 
-		// VS Codeはフォルダー/ワークスペースを先に、続いてファイルを並べる。
-		pcMenuTbl[i+1].m_nType    = T_SPECIAL;
-		pcMenuTbl[i+1].m_nFunc    = F_FOLDER_USED_RECENTLY;
-		pcMenuTbl[i+1].m_nLevel   = nLevel + 1;
-		pcMenuTbl[i+1].m_sName[0] = L'\0';
-		pcMenuTbl[i+1].m_sKey[0]  = L'\0';
-		pcMenuTbl[i+1].m_sKey[1]  = L'\0';
-
-		pcMenuTbl[i+2].m_nType    = T_SEPARATOR;
-		pcMenuTbl[i+2].m_nFunc    = F_SEPARATOR;
-		pcMenuTbl[i+2].m_nLevel   = nLevel + 1;
-		pcMenuTbl[i+2].m_sName[0] = L'\0';
-		pcMenuTbl[i+2].m_sKey[0]  = L'\0';
-		pcMenuTbl[i+2].m_sKey[1]  = L'\0';
-
-		pcMenuTbl[i+3].m_nType    = T_SPECIAL;
-		pcMenuTbl[i+3].m_nFunc    = F_FILE_USED_RECENTLY;
-		pcMenuTbl[i+3].m_nLevel   = nLevel + 1;
-		pcMenuTbl[i+3].m_sName[0] = L'\0';
-		pcMenuTbl[i+3].m_sKey[0]  = L'\0';
-		pcMenuTbl[i+3].m_sKey[1]  = L'\0';
+		// フォルダー/ワークスペースを先に、続いてファイルを並べる。
+		pcMenuTbl[i+1] = CMainMenu::Create(T_SPECIAL, F_FOLDER_USED_RECENTLY, nLevel + 1);
+		pcMenuTbl[i+2] = CMainMenu::Create(T_SEPARATOR, F_SEPARATOR, nLevel + 1);
+		pcMenuTbl[i+3] = CMainMenu::Create(T_SPECIAL, F_FILE_USED_RECENTLY, nLevel + 1);
 		return true;
 	}
 	return false;
@@ -2227,10 +2129,12 @@ bool CShareData_IO::MigrateMainMenuV7DefaultToV8( CommonSetting_MainMenu& mainme
 	// any customization, including outside File, makes this a no-op.
 	constexpr std::uint64_t kKnownV7DefaultFingerprint = UINT64_C(812474938483209018);
 	struct ShapeItem {
-		EMainMenuType type;
-		EFunctionCode function;
-		int level;
-		WCHAR accessKey;
+		constexpr ShapeItem(EMainMenuType kind, EFunctionCode command, int depth, WCHAR key) noexcept
+			: type(kind), function(command), level(depth), accessKey(key) {}
+		const EMainMenuType type;
+		const EFunctionCode function;
+		const int level;
+		const WCHAR accessKey;
 	};
 	constexpr std::array oldShape{
 		ShapeItem{ T_NODE, EFunctionCode(F_FILE_TOPMENU), 0, L'F' },
@@ -2331,9 +2235,9 @@ bool CShareData_IO::MigrateMainMenuV7DefaultToV8( CommonSetting_MainMenu& mainme
 	for (int index = 0; index < oldCount; ++index) {
 		const CMainMenu& item = mainmenu.m_cMainMenuTbl[index];
 		const ShapeItem& expected = oldShape[static_cast<std::size_t>(index)];
-		if (item.m_nType != expected.type || item.m_nFunc != expected.function
-			|| item.m_nLevel != expected.level || item.m_sKey[0] != expected.accessKey
-			|| item.m_sKey[1] != L'\0' || item.m_sName[0] != L'\0') return false;
+		if (item.Type() != expected.type || item.Command() != expected.function
+			|| item.Level() != expected.level || item.Key()[0] != expected.accessKey
+			|| item.Key()[1] != L'\0' || item.Name()[0] != L'\0') return false;
 	}
 	const int delta = newCount - oldCount;
 	if (mainmenu.m_nMainMenuNum + delta > int(std::size(mainmenu.m_cMainMenuTbl))) return false;
@@ -2343,12 +2247,7 @@ bool CShareData_IO::MigrateMainMenuV7DefaultToV8( CommonSetting_MainMenu& mainme
 	for (int index = 0; index < newCount; ++index) {
 		CMainMenu& item = mainmenu.m_cMainMenuTbl[index];
 		const ShapeItem& source = newShape[static_cast<std::size_t>(index)];
-		item.m_nType = source.type;
-		item.m_nFunc = source.function;
-		item.m_nLevel = source.level;
-		item.m_sKey[0] = source.accessKey;
-		item.m_sKey[1] = L'\0';
-		item.m_sName[0] = L'\0';
+		item = CMainMenu::Create(source.type, source.function, source.level, source.accessKey);
 	}
 	mainmenu.m_nMainMenuNum += delta;
 	for (int top = 0; top < MAX_MAINMENU_TOP; ++top) {
@@ -2380,28 +2279,28 @@ bool CShareData_IO::RemoveMainMenuRedundantRecentFolderSubmenu( CommonSetting_Ma
 
 	bool bHasCombinedOpenRecent = false;
 	for( int i = 0; i + 1 < nNum; i++ ){
-		if( pcMenuTbl[i].m_nType != T_NODE
-		 || pcMenuTbl[i].m_nFunc != EFunctionCode(F_FILE_OPENRECENT_SUBMENU) ) continue;
-		if( pcMenuTbl[i+1].m_nType != T_SPECIAL
-		 || pcMenuTbl[i+1].m_nFunc != F_RECENT_WORKSPACE_LIST
-		 || pcMenuTbl[i+1].m_nLevel != pcMenuTbl[i].m_nLevel + 1 ) continue;
+		if( pcMenuTbl[i].Type() != T_NODE
+		 || pcMenuTbl[i].Command() != EFunctionCode(F_FILE_OPENRECENT_SUBMENU) ) continue;
+		if( pcMenuTbl[i+1].Type() != T_SPECIAL
+		 || pcMenuTbl[i+1].Command() != F_RECENT_WORKSPACE_LIST
+		 || pcMenuTbl[i+1].Level() != pcMenuTbl[i].Level() + 1 ) continue;
 		bHasCombinedOpenRecent = true;
 		break;
 	}
 	if( !bHasCombinedOpenRecent ) return false;
 
 	for( int i = 0; i + 1 < nNum; i++ ){
-		const int nLevel = pcMenuTbl[i].m_nLevel;
-		if( pcMenuTbl[i].m_nType != T_NODE
-		 || pcMenuTbl[i].m_nFunc != EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)
-		 || pcMenuTbl[i].m_sName[0] != L'\0' ) continue;
-		if( pcMenuTbl[i+1].m_nType != T_SPECIAL
-		 || pcMenuTbl[i+1].m_nFunc != F_FOLDER_USED_RECENTLY
-		 || pcMenuTbl[i+1].m_nLevel != nLevel + 1
-		 || pcMenuTbl[i+1].m_sName[0] != L'\0' ) continue;
+		const int nLevel = pcMenuTbl[i].Level();
+		if( pcMenuTbl[i].Type() != T_NODE
+		 || pcMenuTbl[i].Command() != EFunctionCode(F_FILE_RCNTFLDR_SUBMENU)
+		 || pcMenuTbl[i].Name()[0] != L'\0' ) continue;
+		if( pcMenuTbl[i+1].Type() != T_SPECIAL
+		 || pcMenuTbl[i+1].Command() != F_FOLDER_USED_RECENTLY
+		 || pcMenuTbl[i+1].Level() != nLevel + 1
+		 || pcMenuTbl[i+1].Name()[0] != L'\0' ) continue;
 		// The list must be the node's only child; anything else the user put in
 		// there would be destroyed rather than migrated.
-		if( i + 2 < nNum && pcMenuTbl[i+2].m_nLevel > nLevel ) continue;
+		if( i + 2 < nNum && pcMenuTbl[i+2].Level() > nLevel ) continue;
 
 		for( int nSource = i + 2; nSource < nNum; nSource++ ){
 			pcMenuTbl[nSource - 2] = pcMenuTbl[nSource];
@@ -2437,14 +2336,14 @@ bool CShareData_IO::AddMainMenuItemIfMissing(
 	const int capacity = int(std::size(mainmenu.m_cMainMenuTbl));
 	if (mainmenu.m_nMainMenuNum < 0 || mainmenu.m_nMainMenuNum > capacity) return false;
 	for (int i = 0; i < mainmenu.m_nMainMenuNum; ++i) {
-		if (menuTable[i].m_nFunc == EFunctionCode(addFuncCode)) return false;
+		if (menuTable[i].Command() == EFunctionCode(addFuncCode)) return false;
 	}
 
 	const int separatorCount = (addPreviousSeparator ? 1 : 0) + (addNextSeparator ? 1 : 0);
 	if (mainmenu.m_nMainMenuNum + separatorCount >= capacity) return false;
 	for (int previous = 0; previous < mainmenu.m_nMainMenuNum; ++previous) {
-		if (menuTable[previous].m_nFunc != EFunctionCode(prevFuncCode)
-			|| menuTable[previous].m_nLevel <= 0) {
+		if (menuTable[previous].Command() != EFunctionCode(prevFuncCode)
+			|| menuTable[previous].Level() <= 0) {
 			continue;
 		}
 		for (int index = mainmenu.m_nMainMenuNum - 1; previous <= index; --index) {
@@ -2456,35 +2355,16 @@ bool CShareData_IO::AddMainMenuItemIfMissing(
 			}
 		}
 
-		CMainMenu* menu = &menuTable[previous + 1];
-		const int level = menuTable[previous].m_nLevel;
+		int next = previous + 1;
+		const int level = menuTable[previous].Level();
 		if (addPreviousSeparator) {
-			menu->m_nType = T_SEPARATOR;
-			menu->m_nFunc = F_SEPARATOR;
-			menu->m_nLevel = level;
-			menu->m_sName[0] = L'\0';
-			menu->m_sKey[0] = L'\0';
-			menu->m_sKey[1] = L'\0';
-			++menu;
-			++mainmenu.m_nMainMenuNum;
+			menuTable[next++] = CMainMenu::Create(T_SEPARATOR, F_SEPARATOR, level);
 		}
-		menu->m_nType = T_LEAF;
-		menu->m_nFunc = EFunctionCode(addFuncCode);
-		menu->m_nLevel = level;
-		menu->m_sName[0] = L'\0';
-		menu->m_sKey[0] = accessKey;
-		menu->m_sKey[1] = L'\0';
-		++mainmenu.m_nMainMenuNum;
+		menuTable[next++] = CMainMenu::Create(T_LEAF, EFunctionCode(addFuncCode), level, accessKey);
 		if (addNextSeparator) {
-			++menu;
-			menu->m_nType = T_SEPARATOR;
-			menu->m_nFunc = F_SEPARATOR;
-			menu->m_nLevel = level;
-			menu->m_sName[0] = L'\0';
-			menu->m_sKey[0] = L'\0';
-			menu->m_sKey[1] = L'\0';
-			++mainmenu.m_nMainMenuNum;
+			menuTable[next++] = CMainMenu::Create(T_SEPARATOR, F_SEPARATOR, level);
 		}
+		mainmenu.m_nMainMenuNum += next - (previous + 1);
 		return true;
 	}
 	return false;
@@ -2499,20 +2379,19 @@ int CShareData_IO::ResolveMainMenuReadVersion(
 	return hasStoredVersion ? storedVersion : 0;
 }
 
-void CShareData_IO::ShareData_IO_MainMenu( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_MainMenu( CDataProfile& cProfile, CommonSetting_MainMenu& mainmenu, const CommonSetting_Plugin& plugins )
 {
-	IO_MainMenu( cProfile, GetDllShareData().m_Common.m_sMainMenu, false );		// 2010/5/15 Uchi
+	IO_MainMenu( cProfile, mainmenu, false, plugins );		// 2010/5/15 Uchi
 
 	// 2015.02.26 Moca メインメニュー自動更新
 	const WCHAR*	pszSecName = L"MainMenu";
-	int& nVersion = GetDllShareData().m_Common.m_sMainMenu.m_nVersion;
+	int& nVersion = mainmenu.m_nVersion;
 	// ※メニュー定義を追加したらnCurrentVerを修正
 	const int nCurrentVer = 9;
 	nVersion = nCurrentVer;
 	const bool hasStoredVersion = cProfile.IOProfileData(pszSecName, L"nMainMenuVer", nVersion);
 	nVersion = ResolveMainMenuReadVersion(cProfile.IsReadingMode(), hasStoredVersion, nVersion, nCurrentVer);
 	if( cProfile.IsReadingMode() && nVersion < nCurrentVer ){
-		CommonSetting_MainMenu& mainmenu = GetDllShareData().m_Common.m_sMainMenu;
 		const int storedVersion = nVersion;
 		if (!hasStoredVersion) {
 			// A fresh profile starts from the current resource rather than a
@@ -2541,10 +2420,9 @@ void CShareData_IO::ShareData_IO_MainMenu( CDataProfile& cProfile )
 	@date 2010/5/15 Uchi
 	@date 2014.11.21 Moca pData追加。データのみのタイプを追加
 */
-void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstring>* pData, CommonSetting_MainMenu& mainmenu, bool bOutCmdName)
+void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstring>* pData, CommonSetting_MainMenu& mainmenu, bool bOutCmdName, const CommonSetting_Plugin& plugins)
 {
 	const WCHAR*	pszSecName = L"MainMenu";
-	CMainMenu*		pcMenu;
 	WCHAR	szKeyName[64];
 	WCHAR	szFuncName[MAX_PLUGIN_ID+20];
 	EFunctionCode n;
@@ -2552,13 +2430,13 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 	WCHAR	szLine[1024];
 	WCHAR*	p = nullptr;
 	WCHAR*	pn;
-	std::vector<std::wstring>& data = *pData;
-	int dataNum = 0;
+	// A profile has no resource vector. A resource begins with the key-display flag.
+	if (pData && pData->empty()) return;
 
 	if (cProfile.IsReadingMode()) {
 		int menuNum = 0;
 		if( pData ){
-			menuNum = (int)data.size() - 1;
+			menuNum = static_cast<int>((std::min)(pData->size() - 1, size_t{ MAX_MAINMENU }));
 		}else{
 			cProfile.IOProfileData( pszSecName, L"nMainMenuNum", menuNum);
 		}
@@ -2573,7 +2451,7 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 	}
 	
 	if( pData ){
-		mainmenu.m_bMainMenuKeyParentheses = (_wtoi(data[dataNum++].c_str()) != 0);
+		mainmenu.m_bMainMenuKeyParentheses = (_wtoi(pData->front().c_str()) != 0);
 	}else{
 		cProfile.IOProfileData( pszSecName, L"bKeyParentheses", mainmenu.m_bMainMenuKeyParentheses );
 	}
@@ -2586,23 +2464,18 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 	nIdx = 0;
 	for (int i = 0; i < mainmenu.m_nMainMenuNum; i++) {
 		//メインメニューテーブル
-		pcMenu = &mainmenu.m_cMainMenuTbl[i];
+		auto* const pcMenu = &mainmenu.m_cMainMenuTbl[i];
 
 		auto_sprintf( szKeyName, L"MM[%03d]", i );
 		if (cProfile.IsReadingMode()) {
 			// 読み込み時初期化
-			pcMenu->m_nType    = T_NODE;
-			pcMenu->m_nFunc    = F_INVALID;
-			pcMenu->m_nLevel   = 0;
-			pcMenu->m_sName[0] = L'\0';
-			pcMenu->m_sKey[0]  = L'\0';
-			pcMenu->m_sKey[1]  = L'\0';
+			*pcMenu = CMainMenu::Create(T_NODE, F_INVALID, 0);
 
 			// 読み出し
 			if( pData ){
-				wcscpy(szLine, data[dataNum++].c_str());
+				wcsncpy_s(szLine, (*pData)[i + 1].c_str(), _TRUNCATE);
 			}else{
-				cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szLine));
+				if (!cProfile.IOProfileData(pszSecName, szKeyName, StringBufferW(szLine))) continue;
 			}
 
 			// レベル
@@ -2627,7 +2500,7 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 			p = pn;
 			pn = wcschr( p, L',' );
 			if (pn != nullptr)		*pn++ = L'\0';
-			n = GetFunctionStrToFunctionCode(p);
+			n = GetFunctionStrToFunctionCode(plugins, p);
 			pcMenu->m_nFunc = n;
 			if (pn == nullptr) {
 				continue;
@@ -2635,6 +2508,7 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 
 			// アクセスキー
 			p = pn;
+			if (*p == L'\0') continue;
 			if ( *p == L',' ) {
 				// Key なし or ,
 				if ( p[1] == L',') {
@@ -2651,10 +2525,10 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 
 			// 表示名
 			p++;
-			wcscpy_s( pcMenu->m_sName, MAX_MAIN_MENU_NAME_LEN+1, p );
+			wcsncpy_s(pcMenu->m_sName, p, _TRUNCATE);
 		}
 		else {
-			if (GetPlugCmdInfoByFuncCode( pcMenu->m_nFunc, szFuncName )) {
+			if (GetPlugCmdInfoByFuncCode( plugins, pcMenu->m_nFunc, szFuncName )) {
 				// Plugin
 			}
 			else {
@@ -2697,9 +2571,8 @@ void CShareData_IO::IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstrin
 
 	@date 2005-04-07 D.S.Koba ShareData_IO_2から分離。
 */
-void CShareData_IO::ShareData_IO_Other( CDataProfile& cProfile )
+void CShareData_IO::ShareData_IO_Other( CDataProfile& cProfile, DLLSHAREDATA& sectionData )
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
 
 	const WCHAR* pszSecName = L"Other";	//セクションを1個作成した。2003.05.12 MIK
 	int		i;	
@@ -2707,51 +2580,45 @@ void CShareData_IO::ShareData_IO_Other( CDataProfile& cProfile )
 
 	/* **** その他のダイアログ **** */
 	/* 外部コマンド実行の「標準出力を得る」 */
-	if(!cProfile.IOProfileData( pszSecName, L"nExecFlgOpt"	, pShare->m_nExecFlgOpt ) ){ //	2006.12.03 maru オプション拡張
-		cProfile.IOProfileData( pszSecName, L"bGetStdout"		, pShare->m_nExecFlgOpt );
+	if(!cProfile.IOProfileData( pszSecName, L"nExecFlgOpt"	, sectionData.m_nExecFlgOpt ) ){ //	2006.12.03 maru オプション拡張
+		cProfile.IOProfileData( pszSecName, L"bGetStdout"		, sectionData.m_nExecFlgOpt );
 	}
 
 	/* 指定行へジャンプの「改行単位の行番号」か「折り返し単位の行番号」か */
-	cProfile.IOProfileData( pszSecName, L"bLineNumIsCRLF"	, pShare->m_bLineNumIsCRLF_ForJump );
+	cProfile.IOProfileData( pszSecName, L"bLineNumIsCRLF"	, sectionData.m_bLineNumIsCRLF_ForJump );
 	
 	/* DIFF差分表示 */	//@@@ 2002.05.27 MIK
-	cProfile.IOProfileData( pszSecName, L"nDiffFlgOpt"	, pShare->m_nDiffFlgOpt );
+	cProfile.IOProfileData( pszSecName, L"nDiffFlgOpt"	, sectionData.m_nDiffFlgOpt );
 	
 	/* CTAGS */	//@@@ 2003.05.12 MIK
-	cProfile.IOProfileData( pszSecName, L"nTagsOpt"		, pShare->m_nTagsOpt );
-	cProfile.IOProfileData(pszSecName, L"szTagsCmdLine", StringBufferW(pShare->m_szTagsCmdLine));
+	cProfile.IOProfileData( pszSecName, L"nTagsOpt"		, sectionData.m_nTagsOpt );
+	cProfile.IOProfileData(pszSecName, L"szTagsCmdLine", StringBufferW(sectionData.m_szTagsCmdLine));
 	
-	//From Here 2005.04.03 MIK キーワード指定タグジャンプ
-	cProfile.IOProfileData( pszSecName, L"_TagJumpKeyword_Counts", pShare->m_sTagJump.m_aTagJumpKeywords._GetSizeRef() );
-	pShare->m_sHistory.m_aCommands.SetSizeLimit();
-	int nSize = pShare->m_sTagJump.m_aTagJumpKeywords.size();
-	for( i = 0; i < nSize; ++i ){
-		auto_sprintf( szKeyName, L"TagJumpKeyword[%02d]", i );
-		if( i >= nSize ){
-			pShare->m_sTagJump.m_aTagJumpKeywords[i][0] = L'\0';
-		}
-		cProfile.IOProfileData( pszSecName, szKeyName, pShare->m_sTagJump.m_aTagJumpKeywords[i] );
+	// Clamp the persisted count on the history it actually describes before
+	// indexing its fixed-size array. A previous command history is unrelated.
+	auto& jumps = sectionData.m_sTagJump;
+	auto& keywords = jumps.m_aTagJumpKeywords;
+	cProfile.IOProfileData(pszSecName, L"_TagJumpKeyword_Counts", keywords._GetSizeRef());
+	keywords.SetSizeLimit();
+	for (i = 0; i < keywords.size(); ++i) {
+		auto_sprintf(szKeyName, L"TagJumpKeyword[%02d]", i);
+		cProfile.IOProfileData(pszSecName, szKeyName, keywords[i]);
 	}
-	cProfile.IOProfileData( pszSecName, L"m_bTagJumpICase"		, pShare->m_sTagJump.m_bTagJumpICase );
-	cProfile.IOProfileData( pszSecName, L"m_bTagJumpAnyWhere"	, pShare->m_sTagJump.m_bTagJumpPartialMatch);
-	//From Here 2005.04.03 MIK キーワード指定タグジャンプの
+	cProfile.IOProfileData(pszSecName, L"m_bTagJumpICase", jumps.m_bTagJumpICase);
+	cProfile.IOProfileData(pszSecName, L"m_bTagJumpAnyWhere", jumps.m_bTagJumpPartialMatch);
 
 	//	MIK バージョン情報（書き込みのみ）
 	if( ! cProfile.IsReadingMode() ){
 		WCHAR	iniVer[256];
-		auto_sprintf( iniVer, L"%d.%d.%d.%d", 
-					HIWORD( pShare->m_sVersion.m_dwProductVersionMS ),
-					LOWORD( pShare->m_sVersion.m_dwProductVersionMS ),
-					HIWORD( pShare->m_sVersion.m_dwProductVersionLS ),
-					LOWORD( pShare->m_sVersion.m_dwProductVersionLS ) );
+		sectionData.m_sVersion.Format(iniVer);
 		cProfile.IOProfileData(pszSecName, L"szVersion", StringBufferW(iniVer));
 
 		// 共有メモリバージョン	2010/5/20 Uchi
 		int		nStructureVersion;
-		nStructureVersion = int(pShare->m_vStructureVersion);
+		nStructureVersion = int(sectionData.m_vStructureVersion);
 		cProfile.IOProfileData( pszSecName, L"vStructureVersion", nStructureVersion );
 	}
-	cProfile.IOProfileData( pszSecName, L"bIniReadOnly", pShare->m_Common.m_sOthers.m_bIniReadOnly );
+	cProfile.IOProfileData( pszSecName, L"bIniReadOnly", sectionData.m_Common.m_sOthers.m_bIniReadOnly );
 }
 
 /*!
@@ -2776,36 +2643,36 @@ void CShareData_IO::IO_ColorSet( CDataProfile* pcProfile, const WCHAR* pszSecNam
 			if( pcProfile->IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData)) ){
 				int buf[5];
 				scan_ints( szKeyData, pszForm, buf);
-				pColorInfoArr[j].m_bDisp                  = (buf[0]!=0);
-				pColorInfoArr[j].m_sFontAttr.m_bBoldFont  = (buf[1]!=0);
-				pColorInfoArr[j].m_sColorAttr.m_cTEXT     = buf[2];
-				pColorInfoArr[j].m_sColorAttr.m_cBACK     = buf[3];
-				pColorInfoArr[j].m_sFontAttr.m_bUnderLine = (buf[4]!=0);
+				pColorInfoArr[j].ApplyStyle({
+					buf[0] != 0,
+					{ buf[1] != 0, buf[4] != 0 },
+					{ static_cast<COLORREF>(buf[2]), static_cast<COLORREF>(buf[3]) }
+				});
 			}
 			else{
 				// 2006.12.07 ryoji
 				// sakura Ver1.5.13.1 以前のiniファイルを読んだときにキャレットがテキスト背景色と同じになると
 				// ちょっと困るのでキャレット色が読めないときはキャレット色をテキスト色と同じにする
 				if( COLORIDX_CARET == j )
-					pColorInfoArr[j].m_sColorAttr.m_cTEXT = pColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cTEXT;
+					pColorInfoArr[j].SetColor(SColorAttr::Channel::Text, pColorInfoArr[COLORIDX_TEXT].Colors().Text());
 			}
 			// 2006.12.18 ryoji
 			// 矛盾設定があれば修復する
 			unsigned int fAttribute = g_ColorAttributeArr[j].fAttribute;
 			if( 0 != (fAttribute & COLOR_ATTRIB_FORCE_DISP) )
-				pColorInfoArr[j].m_bDisp = true;
+				pColorInfoArr[j].SetVisible(true);
 			if( 0 != (fAttribute & COLOR_ATTRIB_NO_BOLD) )
-				pColorInfoArr[j].m_sFontAttr.m_bBoldFont = false;
+				pColorInfoArr[j].SetBold(false);
 			if( 0 != (fAttribute & COLOR_ATTRIB_NO_UNDERLINE) )
-				pColorInfoArr[j].m_sFontAttr.m_bUnderLine = false;
+				pColorInfoArr[j].SetUnderline(false);
 		}
 		else{
 			auto_sprintf( szKeyData, pszForm,
-				pColorInfoArr[j].m_bDisp?1:0,
-				pColorInfoArr[j].m_sFontAttr.m_bBoldFont?1:0,
-				pColorInfoArr[j].m_sColorAttr.m_cTEXT,
-				pColorInfoArr[j].m_sColorAttr.m_cBACK,
-				pColorInfoArr[j].m_sFontAttr.m_bUnderLine?1:0
+				pColorInfoArr[j].Visible()?1:0,
+				pColorInfoArr[j].Font().Bold()?1:0,
+				pColorInfoArr[j].Colors().Text(),
+				pColorInfoArr[j].Colors().Background(),
+				pColorInfoArr[j].Font().Underline()?1:0
 			);
 			pcProfile->IOProfileData(pszSecName, szKeyName, StringBufferW(szKeyData));
 		}

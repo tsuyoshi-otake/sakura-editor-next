@@ -69,14 +69,30 @@ const DWORD p_helpids[] = {	//12000
 	0, 0
 };	//@@@ 2002.01.07 add end MIK
 
-static void SetGrepFolder( HWND hwndCtrl, LPCWSTR folder );
+namespace {
+void AppendGrepFolder(std::wstring& folders, std::wstring_view folder)
+{
+	if (!folders.empty()) folders += L';';
+	const bool quote = folder.find(L';') != std::wstring_view::npos;
+	if (quote) folders += L'"';
+	folders.append(folder);
+	if (quote) folders += L'"';
+}
+
+void SetGrepFolder(cxx::WindowMessage::Handle combo, LPCWSTR folder)
+{
+	std::wstring folders;
+	AppendGrepFolder(folders, folder);
+	::SetWindowTextW(combo, folders.c_str());
+}
+}
 
 CDlgGrep::CDlgGrep()
+	: m_bEnableThisText(true)
+	, m_bSelectOnceThisText(false)
+	, m_bSubFolder(FALSE)				// サブフォルダーからも検索する
+	, m_bFromThisText(FALSE)			// この編集中のテキストから検索する
 {
-	m_bEnableThisText = true;
-	m_bSelectOnceThisText = false;
-	m_bSubFolder = FALSE;				// サブフォルダーからも検索する
-	m_bFromThisText = FALSE;			// この編集中のテキストから検索する
 	m_sSearchOption.Reset();			// 検索オプション
 	m_nGrepCharSet = CODE_SJIS;			// 文字コードセット
 	m_nGrepOutputLineType = 1;			// 行を出力/該当部分/否マッチ行 を出力
@@ -187,117 +203,90 @@ CNativeW CDlgGrep::GetPackedGFileString() const
 
 	@date 2013.03.24 novice 新規作成
 */
-BOOL CDlgGrep::OnCbnDropDown( HWND hwndCtl, int wID )
+BOOL CDlgGrep::OnCbnDropDown(ControlSource control)
 {
-	switch( wID ){
-	case IDC_COMBO_TEXT:
-		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aSearchKeys.size();
-			for( int i = 0; i < nSize; ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aSearchKeys[i] );
-			}
+	if (ApiWrap::Combo_GetCount(control.sender) == 0) {
+		const auto fill = [&](const auto& entries) {
+			for (const auto& entry : entries) ApiWrap::Combo_AddString(control.sender, entry);
+		};
+		const auto& histories = m_pShareData->SearchHistory();
+		switch (control.id) {
+		case IDC_COMBO_TEXT: fill(histories.m_aSearchKeys); break;
+		case IDC_COMBO_FILE: fill(histories.m_aGrepFiles); break;
+		case IDC_COMBO_FOLDER: fill(histories.m_aGrepFolders); break;
+		case IDC_COMBO_EXCLUDE_FILE: fill(histories.m_aExcludeFiles); break;
+		case IDC_COMBO_EXCLUDE_FOLDER: fill(histories.m_aExcludeFolders); break;
+		default: break;
 		}
-		break;
-	case IDC_COMBO_FILE:
-		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aGrepFiles.size();
-			for( int i = 0; i < nSize; ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aGrepFiles[i] );
-			}
-		}
-		break;
-	case IDC_COMBO_FOLDER:
-		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aGrepFolders.size();
-			for( int i = 0; i < nSize; ++i ){
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aGrepFolders[i] );
-			}
-		}
-		break;
-	case IDC_COMBO_EXCLUDE_FILE:
-		if (::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size();
-			for (int i = 0; i < nSize; ++i) {
-				ApiWrap::Combo_AddString(hwndCtl, m_pShareData->m_sSearchKeywords.m_aExcludeFiles[i]);
-			}
-		}
-		break;
-	case IDC_COMBO_EXCLUDE_FOLDER:
-		if (::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size();
-			for (int i = 0; i < nSize; ++i) {
-				ApiWrap::Combo_AddString(hwndCtl, m_pShareData->m_sSearchKeywords.m_aExcludeFolders[i]);
-			}
-		}
-		break;
-	default:
-		break;
 	}
-	return CDialog::OnCbnDropDown( hwndCtl, wID );
+	return CDialog::OnCbnDropDown(control);
 }
 
 /* モーダルダイアログの表示 */
-int CDlgGrep::DoModal( HINSTANCE hInstance, HWND hwndParent, const WCHAR* pszCurrentFilePath )
+bool CDlgGrep::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, const WCHAR* currentFile)
 {
-	m_bSubFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSubFolder;			// Grep: サブフォルダーも検索
-	m_sSearchOption = m_pShareData->m_Common.m_sSearch.m_sSearchOption;		// 検索オプション
-	m_nGrepCharSet = m_pShareData->m_Common.m_sSearch.m_nGrepCharSet;			// 文字コードセット
-	m_nGrepOutputLineType = m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
-	m_nGrepOutputStyle = m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle;	// Grep: 出力形式
-	m_bGrepOutputFileOnly = m_pShareData->m_Common.m_sSearch.m_bGrepOutputFileOnly;
-	m_bGrepOutputBaseFolder = m_pShareData->m_Common.m_sSearch.m_bGrepOutputBaseFolder;
-	m_bGrepSeparateFolder = m_pShareData->m_Common.m_sSearch.m_bGrepSeparateFolder;
+	if (GetHwnd()) return false;
+	m_bGrepOutputFileOnly = m_pShareData->CommonSettings().m_sSearch.m_bGrepOutputFileOnly;
+	m_bGrepOutputBaseFolder = m_pShareData->CommonSettings().m_sSearch.m_bGrepOutputBaseFolder;
+	m_bGrepSeparateFolder = m_pShareData->CommonSettings().m_sSearch.m_bGrepSeparateFolder;
+	PrepareSearch(currentFile);
+	return CDialog::DoModal(instance, parent, IDD_GREP) == TRUE;
+}
+
+void CDlgGrep::PrepareSearch(const WCHAR* currentFile)
+{
+	m_bSubFolder = m_pShareData->CommonSettings().m_sSearch.m_bGrepSubFolder;			// Grep: サブフォルダーも検索
+	m_sSearchOption = m_pShareData->CommonSettings().m_sSearch.m_sSearchOption;		// 検索オプション
+	m_nGrepCharSet = m_pShareData->CommonSettings().m_sSearch.m_nGrepCharSet;			// 文字コードセット
+	m_nGrepOutputLineType = m_pShareData->CommonSettings().m_sSearch.m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
+	m_nGrepOutputStyle = m_pShareData->CommonSettings().m_sSearch.m_nGrepOutputStyle;	// Grep: 出力形式
 
 	// 2013.05.21 コンストラクタからDoModalに移動
 	// m_strText は呼び出し元で設定済み
-	if( m_szFile[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFiles.size() ){
-		wcscpy( m_szFile, m_pShareData->m_sSearchKeywords.m_aGrepFiles[0] );		/* 検索ファイル */
+	if( m_szFile[0] == L'\0' && m_pShareData->SearchHistory().m_aGrepFiles.size() ){
+		wcscpy_s( m_szFile, m_pShareData->SearchHistory().m_aGrepFiles[0] );		/* 検索ファイル */
 	}
-	if( m_szFolder[0] == L'\0' && m_pShareData->m_sSearchKeywords.m_aGrepFolders.size() ){
-		wcscpy( m_szFolder, m_pShareData->m_sSearchKeywords.m_aGrepFolders[0] );	/* 検索フォルダー */
+	if( m_szFolder[0] == L'\0' && m_pShareData->SearchHistory().m_aGrepFolders.size() ){
+		wcscpy_s( m_szFolder, m_pShareData->SearchHistory().m_aGrepFolders[0] );	/* 検索フォルダー */
 	}
 	
 	/* 除外ファイル */
 	if (m_szExcludeFile[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-			wcscpy(m_szExcludeFile, m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0]);
+		if (m_pShareData->SearchHistory().m_aExcludeFiles.size()) {
+			wcscpy_s( m_szExcludeFile, m_pShareData->SearchHistory().m_aExcludeFiles[0]);
 		}
 		else {
 			/* ユーザーの利便性向上のために除外ファイルに対して初期値を設定する */
-			wcscpy(m_szExcludeFile, DEFAULT_EXCLUDE_FILE_PATTERN);	/* 除外ファイル */
+			wcscpy_s( m_szExcludeFile, DEFAULT_EXCLUDE_FILE_PATTERN);	/* 除外ファイル */
 
 			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFiles.push_back(DEFAULT_EXCLUDE_FILE_PATTERN);
+			m_pShareData->SearchHistory().m_aExcludeFiles.push_back(DEFAULT_EXCLUDE_FILE_PATTERN);
 		}
 	}
 
 	/* 除外フォルダー */
 	if (m_szExcludeFolder[0] == L'\0') {
-		if (m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-			wcscpy(m_szExcludeFolder, m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0]);
+		if (m_pShareData->SearchHistory().m_aExcludeFolders.size()) {
+			wcscpy_s( m_szExcludeFolder, m_pShareData->SearchHistory().m_aExcludeFolders[0]);
 		}
 		else {
 			/* ユーザーの利便性向上のために除外フォルダーに対して初期値を設定する */
-			wcscpy(m_szExcludeFolder, DEFAULT_EXCLUDE_FOLDER_PATTERN);	/* 除外フォルダー */
+			wcscpy_s( m_szExcludeFolder, DEFAULT_EXCLUDE_FOLDER_PATTERN);	/* 除外フォルダー */
 			
 			/* 履歴に残して後で選択できるようにする */
-			m_pShareData->m_sSearchKeywords.m_aExcludeFolders.push_back(DEFAULT_EXCLUDE_FOLDER_PATTERN);
+			m_pShareData->SearchHistory().m_aExcludeFolders.push_back(DEFAULT_EXCLUDE_FOLDER_PATTERN);
 		}
 	}
 
-	if( pszCurrentFilePath ){	// 2010.01.10 ryoji
-		wcscpy(m_szCurrentFilePath, pszCurrentFilePath);
+	if( currentFile ){	// 2010.01.10 ryoji
+		wcscpy_s( m_szCurrentFilePath, currentFile);
 	}
-
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_GREP, (LPARAM)nullptr );
 }
 
-BOOL CDlgGrep::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgGrep::OnInitDialog()
 {
-	_SetHwnd( hwndDlg );
-
 	/* カレントフォルダーが初期値 */
-	if((m_szFolder[0] == L'\0' || m_pShareData->m_Common.m_sSearch.m_bGrepDefaultFolder) &&
+	if((m_szFolder[0] == L'\0' || m_pShareData->CommonSettings().m_sSearch.m_bGrepDefaultFolder) &&
 		m_szCurrentFilePath[0] != L'\0'
 	){
 		SplitPath_FolderAndFile( m_szCurrentFilePath, m_szFolder, nullptr );
@@ -326,40 +315,30 @@ BOOL CDlgGrep::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	//	Dec, 2, 2002 genta アイコン読み込み方法変更
 	hIconBig   = GetAppIcon( m_hInstance, ICON_DEFAULT_GREP, FN_GREP_ICON, false );
 	hIconSmall = GetAppIcon( m_hInstance, ICON_DEFAULT_GREP, FN_GREP_ICON, true );
-	::SendMessageAny( GetHwnd(), WM_SETICON, ICON_SMALL, (LPARAM)hIconSmall );
-	::SendMessageAny( GetHwnd(), WM_SETICON, ICON_BIG, (LPARAM)hIconBig );
+	cxx::WindowMessage::Send(GetHwnd(), WM_SETICON, ICON_SMALL, hIconSmall);
+	cxx::WindowMessage::Send(GetHwnd(), WM_SETICON, ICON_BIG, hIconBig);
 
-	// 2002/09/22 Moca Add
-	int i;
-	/* 文字コードセット選択コンボボックス初期化 */
-	CCodeTypesForCombobox cCodeTypes;
-	for( i = 0; i < cCodeTypes.GetCount(); ++i ){
-		int idx = ApiWrap::Combo_AddString( GetItemHwnd( IDC_COMBO_CHARSET ), cCodeTypes.GetName(i) );
-		ApiWrap::Combo_SetItemData( GetItemHwnd( IDC_COMBO_CHARSET ), idx, cCodeTypes.GetCode(i) );
-	}
 	//	2007.02.09 bosagami
-	HWND hFolder = GetItemHwnd( IDC_COMBO_FOLDER );
-	DragAcceptFiles(hFolder, true);
-	::SetWindowSubclass(hFolder, &OnFolderProc, 0, 0);
+	auto hFolder = GetItemHwnd( IDC_COMBO_FOLDER );
+	if (::SetWindowSubclass(hFolder, &OnFolderProc, IDC_COMBO_FOLDER, 0)) {
+		::DragAcceptFiles(hFolder, TRUE);
+	}
 
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT), &m_cRecentSearch);
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_FILE), &m_cRecentGrepFile);
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_FOLDER), &m_cRecentGrepFolder);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT), m_cRecentSearch);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_FILE), m_cRecentGrepFile);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_FOLDER), m_cRecentGrepFolder);
 
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_EXCLUDE_FILE), &m_cRecentExcludeFile);
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_EXCLUDE_FOLDER), &m_cRecentExcludeFolder);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_EXCLUDE_FILE), m_cRecentExcludeFile);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_EXCLUDE_FOLDER), m_cRecentExcludeFolder);
 
-	BOOL bRet = CDialog::OnInitDialog( hwndDlg, wParam, lParam );
+	BOOL bRet = CDialog::OnInitDialog();
 	if( !bRet ) return bRet;
 
 	// フォント設定	2012/11/27 Uchi
 	const int nItemIds[] = { IDC_COMBO_TEXT, IDC_COMBO_FILE, IDC_COMBO_FOLDER, IDC_COMBO_EXCLUDE_FILE, IDC_COMBO_EXCLUDE_FOLDER };
 	m_cFontDeleters.resize( int(std::size(nItemIds)) );
 	for( size_t i2 = 0; i2 < int(std::size(nItemIds)); ++i2 ){
-		HWND hwndItem = GetItemHwnd( nItemIds[i2] );
-		HFONT hFontOld = (HFONT)::SendMessageAny( hwndItem, WM_GETFONT, 0, 0 );
-		HFONT hFont = SetMainFont( hwndItem );
-		m_cFontDeleters[i2].SetFont( hFontOld, hFont, hwndItem );
+		SetMainFont(nItemIds[i2], m_cFontDeleters[i2]);
 	}
 
 	return bRet;
@@ -370,20 +349,20 @@ BOOL CDlgGrep::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	@date 2007.02.09 bosagami 新規作成
 	@date 2007.09.02 genta ディレクトリチェックを強化
 */
-LRESULT CALLBACK CDlgGrep::OnFolderProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR uIdSubclass, [[maybe_unused]] DWORD_PTR dwRefData)
+LRESULT CALLBACK CDlgGrep::OnFolderProc(cxx::WindowMessage::Handle hwnd, UINT msg,
+	cxx::WindowMessage::Word wparam, cxx::WindowMessage::Long lparam, UINT_PTR uIdSubclass, DWORD_PTR)
 {
 	switch (msg) {
 	case WM_DROPFILES:
 	{
-		//	From Here 2007.09.02 genta 
 		SFilePath sPath;
-		if( DragQueryFile((HDROP)wparam, 0, nullptr, 0 ) > std::size(sPath) - 1 ){
-			// skip if the length of the path exceeds buffer capacity
-			::DragFinish((HDROP)wparam);
-			return 0;
+		{
+			cxx::ResourceHolder<&::DragFinish> drop{ reinterpret_cast<HDROP>(wparam) };
+			if (!drop) return 0;
+			const auto size = ::DragQueryFileW(drop.get(), 0, nullptr, 0);
+			if (size == 0 || size >= static_cast<UINT>(std::size(sPath))) return 0;
+			if (::DragQueryFileW(drop.get(), 0, sPath, static_cast<UINT>(std::size(sPath))) != size) return 0;
 		}
-		DragQueryFile((HDROP)wparam, 0, sPath, std::size(sPath) - 1);
-		::DragFinish((HDROP)wparam);
 
 		//ファイルパスの解決
 		CSakuraEnvironment::ResolvePath(sPath);
@@ -393,15 +372,15 @@ LRESULT CALLBACK CDlgGrep::OnFolderProc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
 		if( IsFileExists( sPath, true )){	//	第2引数がtrueだとディレクトリは対象外
 			SFilePath szWork;
 			SplitPath_FolderAndFile( sPath, szWork, nullptr );
-			wcscpy( sPath, szWork );
+			wcscpy_s( sPath, szWork );
 		}
 
 		SetGrepFolder(hwnd, sPath);
 		return 0;
 	}
-	case WM_DESTROY:
+	case WM_NCDESTROY:
 		::RemoveWindowSubclass(hwnd, &OnFolderProc, uIdSubclass);
-		return 0;
+		break;
 	default:
 		break;
 	}
@@ -446,7 +425,7 @@ BOOL CDlgGrep::OnBnClicked( int wID )
 		return TRUE;
 	case IDC_BUTTON_FOLDER_UP:
 		{
-			HWND hwnd = GetItemHwnd( IDC_COMBO_FOLDER );
+			const auto hwnd = GetItemHwnd(IDC_COMBO_FOLDER);
 			const int nMaxPath = MAX_GREP_PATH;
 			WCHAR szFolder[nMaxPath];
 			::GetWindowText( hwnd, szFolder, int(std::size(szFolder)) );
@@ -454,29 +433,14 @@ BOOL CDlgGrep::OnBnClicked( int wID )
 			CGrepAgent::CreateFolders( szFolder, vPaths );
 			if( 0 < vPaths.size() ){
 				// 最後のパスが操作対象
-				wcsncpy( szFolder, vPaths.rbegin()->c_str(), nMaxPath );
-				szFolder[nMaxPath-1] = L'\0';
+				auto_strcpy_s(szFolder, vPaths.back());
 				if( DirectoryUp( szFolder ) ){
 					*(vPaths.rbegin()) = szFolder;
-					szFolder[0] = L'\0';
-					for( int i = 0 ; i < (int)vPaths.size(); i++ ){
-						WCHAR szFolderItem[nMaxPath];
-						wcsncpy( szFolderItem, vPaths[i].c_str(), nMaxPath );
-						szFolderItem[nMaxPath-1] = L'\0';
-						if( wcschr( szFolderItem, L';' ) ){
-							szFolderItem[0] = L'"';
-							wcsncpy( szFolderItem + 1, vPaths[i].c_str(), nMaxPath - 1 );
-							szFolderItem[nMaxPath-1] = L'\0';
-							wcscat( szFolderItem, L"\"" );
-							szFolderItem[nMaxPath-1] = L'\0';
-						}
-						if( i ){
-							wcscat( szFolder, L";" );
-							szFolder[nMaxPath-1] = L'\0';
-						}
-						wcscat_s( szFolder, nMaxPath, szFolderItem );
+					std::wstring folders;
+					for (const auto& path : vPaths) AppendGrepFolder(folders, path);
+					if( folders.size() < std::size(szFolder) ){
+						::SetWindowText(hwnd, folders.c_str());
 					}
-					::SetWindowText( hwnd, szFolder );
 				}
 			}
 		}
@@ -537,15 +501,14 @@ BOOL CDlgGrep::OnBnClicked( int wID )
 		{
 			if( IsDlgButtonChecked( GetHwnd(), IDC_CHECK_CP ) ){
 				::EnableWindow( GetItemHwnd( IDC_CHECK_CP ), FALSE );
-				HWND combo = GetItemHwnd( IDC_COMBO_CHARSET );
-				CCodePage::AddComboCodePages(GetHwnd(), combo, -1);
+				CCodePage::AddComboCodePages(GetItemHwnd(IDC_COMBO_CHARSET), CODE_NONE);
 			}
 		}
 		return TRUE;
 	case IDC_CHK_DEFAULTFOLDER:
 		/* フォルダーの初期値をカレントフォルダーにする */
 		{
-			m_pShareData->m_Common.m_sSearch.m_bGrepDefaultFolder = ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_DEFAULTFOLDER );
+			m_pShareData->EditCommonSettings().m_sSearch.m_bGrepDefaultFolder = ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_DEFAULTFOLDER );
 		}
 		return TRUE;
 	case IDC_RADIO_OUTPUTSTYLE3:
@@ -571,17 +534,17 @@ BOOL CDlgGrep::OnBnClicked( int wID )
 	case IDCANCEL:
 //		::EndDialog( hwndDlg, FALSE );
 		if (m_bSelectOnceThisText) {
-			if (m_pShareData->m_sSearchKeywords.m_aGrepFiles.size()) {
-				wcsncpy_s(m_szFile, std::size(m_szFile), m_pShareData->m_sSearchKeywords.m_aGrepFiles[0], _TRUNCATE);	/* 検索ファイル */
+			if (m_pShareData->SearchHistory().m_aGrepFiles.size()) {
+				wcsncpy_s(m_szFile, std::size(m_szFile), m_pShareData->SearchHistory().m_aGrepFiles[0], _TRUNCATE);	/* 検索ファイル */
 			}
-			if (m_pShareData->m_sSearchKeywords.m_aGrepFolders.size()) {
-				wcsncpy_s(m_szFolder, std::size(m_szFolder), m_pShareData->m_sSearchKeywords.m_aGrepFolders[0], _TRUNCATE);	/* 検索フォルダー */
+			if (m_pShareData->SearchHistory().m_aGrepFolders.size()) {
+				wcsncpy_s(m_szFolder, std::size(m_szFolder), m_pShareData->SearchHistory().m_aGrepFolders[0], _TRUNCATE);	/* 検索フォルダー */
 			}
-			if (m_pShareData->m_sSearchKeywords.m_aExcludeFiles.size()) {
-				wcsncpy_s(m_szExcludeFile, std::size(m_szExcludeFile), m_pShareData->m_sSearchKeywords.m_aExcludeFiles[0], _TRUNCATE);	/* 除外ファイル */
+			if (m_pShareData->SearchHistory().m_aExcludeFiles.size()) {
+				wcsncpy_s(m_szExcludeFile, std::size(m_szExcludeFile), m_pShareData->SearchHistory().m_aExcludeFiles[0], _TRUNCATE);	/* 除外ファイル */
 			}
-			if (m_pShareData->m_sSearchKeywords.m_aExcludeFolders.size()) {
-				wcsncpy_s(m_szExcludeFolder, std::size(m_szExcludeFolder), m_pShareData->m_sSearchKeywords.m_aExcludeFolders[0], _TRUNCATE);	/* 除外フォルダー */
+			if (m_pShareData->SearchHistory().m_aExcludeFolders.size()) {
+				wcsncpy_s(m_szExcludeFolder, std::size(m_szExcludeFolder), m_pShareData->SearchHistory().m_aExcludeFolders[0], _TRUNCATE);	/* 除外フォルダー */
 			}
 		}
 		CloseDialog( FALSE );
@@ -621,40 +584,23 @@ void CDlgGrep::SetData( void )
 	SetDataFromThisText( m_bFromThisText != FALSE );
 
 	/* 英大文字と英小文字を区別する */
-	::CheckDlgButton( GetHwnd(), IDC_CHK_LOHICASE, m_sSearchOption.bLoHiCase );
+	::CheckDlgButton( GetHwnd(), IDC_CHK_LOHICASE, m_sSearchOption.MatchCase() );
 
 	// 2001/06/23 N.Nakatani 現時点ではGrepでは単語単位の検索はサポートできていません
 	// 2002/03/07 テストサポート
 	/* 一致する単語のみ検索する */
-	::CheckDlgButton( GetHwnd(), IDC_CHK_WORD, m_sSearchOption.bWordOnly );
+	::CheckDlgButton( GetHwnd(), IDC_CHK_WORD, m_sSearchOption.WholeWords() );
 //	::EnableWindow( GetItemHwnd( IDC_CHK_WORD ) , false );	//チェックボックスを使用不可にすも
 
 	/* 文字コード自動判別 */
 //	::CheckDlgButton( GetHwnd(), IDC_CHK_KANJICODEAUTODETECT, m_bKanjiCode_AutoDetect );
 
-	// 2002/09/22 Moca Add
-	/* 文字コードセット */
-	{
-		int		nIdx, nCurIdx = -1;
-		ECodeType nCharSet;
-		HWND	hWndCombo = GetItemHwnd( IDC_COMBO_CHARSET );
-		nCurIdx = ApiWrap::Combo_GetCurSel( hWndCombo );
-		CCodeTypesForCombobox cCodeTypes;
-		for( nIdx = 0; nIdx < cCodeTypes.GetCount(); nIdx++ ){
-			nCharSet = (ECodeType)ApiWrap::Combo_GetItemData( hWndCombo, nIdx );
-			if( nCharSet == m_nGrepCharSet ){
-				nCurIdx = nIdx;
-			}
-		}
-		if( nCurIdx != -1 ){
-			ApiWrap::Combo_SetCurSel( hWndCombo, nCurIdx );
-		}else{
-			::CheckDlgButton( GetHwnd(), IDC_CHECK_CP, TRUE );
-			::EnableWindow( GetItemHwnd( IDC_CHECK_CP ), FALSE );
-			nCurIdx = CCodePage::AddComboCodePages(GetHwnd(), hWndCombo, m_nGrepCharSet);
-			if( nCurIdx == -1 ){
-				ApiWrap::Combo_SetCurSel( hWndCombo, 0 );
-			}
+	const auto encoding = GetItemHwnd(IDC_COMBO_CHARSET);
+	if (!CCodePage::InitializeEncodingCombo(encoding, m_nGrepCharSet, true)) {
+		::CheckDlgButton(GetHwnd(), IDC_CHECK_CP, TRUE);
+		::EnableWindow(GetItemHwnd(IDC_CHECK_CP), FALSE);
+		if (CCodePage::AddComboCodePages(encoding, m_nGrepCharSet) == CB_ERR) {
+			ApiWrap::Combo_SetCurSel(encoding, 0);
 		}
 	}
 
@@ -689,7 +635,7 @@ void CDlgGrep::SetData( void )
 	// 処理フロー及び判定条件の見直し。必ず正規表現のチェックと
 	// 無関係にCheckRegexpVersionを通過するようにした。
 	if( CheckRegexpVersion( GetHwnd(), IDC_STATIC_JRE32VER, false )
-		&& m_sSearchOption.bRegularExp){
+		&& m_sSearchOption.UsesRegex()){
 		/* 英大文字と英小文字を区別する */
 		::CheckDlgButton( GetHwnd(), IDC_CHK_REGULAREXP, 1 );
 		//	正規表現のときも選択できるように。
@@ -716,7 +662,7 @@ void CDlgGrep::SetData( void )
 	CheckDlgButtonBool( GetHwnd(), IDC_CHECK_SEP_FOLDER, m_bGrepSeparateFolder );
 
 	// フォルダーの初期値をカレントフォルダーにする
-	::CheckDlgButton( GetHwnd(), IDC_CHK_DEFAULTFOLDER, m_pShareData->m_Common.m_sSearch.m_bGrepDefaultFolder );
+	::CheckDlgButton( GetHwnd(), IDC_CHK_DEFAULTFOLDER, m_pShareData->CommonSettings().m_sSearch.m_bGrepDefaultFolder );
 
 	return;
 }
@@ -774,25 +720,22 @@ int CDlgGrep::GetData( void )
 	m_bFromThisText = ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_FROMTHISTEXT );
 
 	/* 英大文字と英小文字を区別する */
-	m_sSearchOption.bLoHiCase = (0!=::IsDlgButtonChecked( GetHwnd(), IDC_CHK_LOHICASE ));
+	const bool matchCase = (0!=::IsDlgButtonChecked( GetHwnd(), IDC_CHK_LOHICASE ));
 
 	//2001/06/23 N.Nakatani
 	/* 単語単位で検索 */
-	m_sSearchOption.bWordOnly = (0!=::IsDlgButtonChecked( GetHwnd(), IDC_CHK_WORD ));
+	const bool wholeWords = (0!=::IsDlgButtonChecked( GetHwnd(), IDC_CHK_WORD ));
 
 	/* 正規表現 */
-	m_sSearchOption.bRegularExp = (0!=::IsDlgButtonChecked( GetHwnd(), IDC_CHK_REGULAREXP ));
+	const bool regex = (0!=::IsDlgButtonChecked( GetHwnd(), IDC_CHK_REGULAREXP ));
+	m_sSearchOption = SSearchOption(regex, matchCase, wholeWords);
 
 	/* 文字コード自動判別 */
 //	m_bKanjiCode_AutoDetect = ::IsDlgButtonChecked( GetHwnd(), IDC_CHK_KANJICODEAUTODETECT );
 
-	/* 文字コードセット */
-	{
-		int		nIdx;
-		HWND	hWndCombo = GetItemHwnd( IDC_COMBO_CHARSET );
-		nIdx = ApiWrap::Combo_GetCurSel( hWndCombo );
-		m_nGrepCharSet = (ECodeType)ApiWrap::Combo_GetItemData( hWndCombo, nIdx );
-	}
+	const auto encoding = CCodePage::SelectedEncoding(GetItemHwnd(IDC_COMBO_CHARSET));
+	if (encoding == CODE_NONE) return FALSE;
+	m_nGrepCharSet = encoding;
 
 	/* 行を出力/該当部分/否マッチ行 を出力 */
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_OUTPUTLINE ) ){
@@ -846,12 +789,12 @@ int CDlgGrep::GetData( void )
 	/* 除外フォルダー */
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_EXCLUDE_FOLDER, m_szExcludeFolder, std::size(m_szExcludeFolder));
 
-	m_pShareData->m_Common.m_sSearch.m_nGrepCharSet = m_nGrepCharSet;			// 文字コード自動判別
-	m_pShareData->m_Common.m_sSearch.m_nGrepOutputLineType = m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
-	m_pShareData->m_Common.m_sSearch.m_nGrepOutputStyle = m_nGrepOutputStyle;	// Grep: 出力形式
-	m_pShareData->m_Common.m_sSearch.m_bGrepOutputFileOnly = m_bGrepOutputFileOnly;
-	m_pShareData->m_Common.m_sSearch.m_bGrepOutputBaseFolder = m_bGrepOutputBaseFolder;
-	m_pShareData->m_Common.m_sSearch.m_bGrepSeparateFolder = m_bGrepSeparateFolder;
+	m_pShareData->EditCommonSettings().m_sSearch.m_nGrepCharSet = m_nGrepCharSet;			// 文字コード自動判別
+	m_pShareData->EditCommonSettings().m_sSearch.m_nGrepOutputLineType = m_nGrepOutputLineType;	// 行を出力/該当部分/否マッチ行 を出力
+	m_pShareData->EditCommonSettings().m_sSearch.m_nGrepOutputStyle = m_nGrepOutputStyle;	// Grep: 出力形式
+	m_pShareData->EditCommonSettings().m_sSearch.m_bGrepOutputFileOnly = m_bGrepOutputFileOnly;
+	m_pShareData->EditCommonSettings().m_sSearch.m_bGrepOutputBaseFolder = m_bGrepOutputBaseFolder;
+	m_pShareData->EditCommonSettings().m_sSearch.m_bGrepSeparateFolder = m_bGrepSeparateFolder;
 
 	if( m_szFile[0] != '\0' ) {
 		CGrepEnumKeys enumKeys;
@@ -869,7 +812,7 @@ int CDlgGrep::GetData( void )
 		//	Jun. 16, 2003 Moca
 		//	検索パターンが指定されていない場合のメッセージ表示をやめ、
 		//	「*.*」が指定されたものと見なす．
-		wcscpy( m_szFile, L"*.*" );
+		wcscpy_s( m_szFile, L"*.*" );
 	}
 	if( m_szFolder[0] == L'\0' ){
 		WarningMessage(	GetHwnd(), LS(STR_DLGGREP4) );
@@ -914,7 +857,7 @@ int CDlgGrep::GetData( void )
 			wcscat( szFolder, szFolderItem );
 			nFolderLen = (int)wcslen( szFolder );
 		}
-		wcscpy( m_szFolder, szFolder );
+		wcscpy_s( m_szFolder, szFolder );
 	}
 
 //@@@ 2002.2.2 YAZAKI CShareData.AddToSearchKeyArr()追加に伴う変更
@@ -923,14 +866,14 @@ int CDlgGrep::GetData( void )
 		// From Here Jun. 26, 2001 genta
 		//	正規表現ライブラリの差し替えに伴う処理の見直し
 		int nFlag = 0;
-		nFlag |= m_sSearchOption.bLoHiCase ? 0x01 : 0x00;
-		if( m_sSearchOption.bRegularExp  && !CheckRegexpSyntax( m_strText.c_str(), GetHwnd(), true, nFlag) ){
+		nFlag |= m_sSearchOption.MatchCase() ? 0x01 : 0x00;
+		if( m_sSearchOption.UsesRegex()  && !CheckRegexpSyntax( m_strText.c_str(), GetHwnd(), true, nFlag) ){
 			return FALSE;
 		}
 		// To Here Jun. 26, 2001 genta 正規表現ライブラリ差し替え
 		if( m_strText.size() < _MAX_PATH ){
 			CSearchKeywordManager().AddToSearchKeyArr( m_strText.c_str() );
-			m_pShareData->m_Common.m_sSearch.m_sSearchOption = m_sSearchOption;		// 検索オプション
+			m_pShareData->EditCommonSettings().m_sSearch.m_sSearchOption = m_sSearchOption;		// 検索オプション
 		}
 	}else{
 		// 2014.07.01 空キーも登録する
@@ -953,7 +896,7 @@ int CDlgGrep::GetData( void )
 		CSearchKeywordManager().AddToExcludeFolderArr(m_szExcludeFolder);
 
 		// Grep：サブフォルダーも検索
-		m_pShareData->m_Common.m_sSearch.m_bGrepSubFolder = m_bSubFolder;
+		m_pShareData->EditCommonSettings().m_sSearch.m_bGrepSubFolder = m_bSubFolder;
 	}
 
 	return TRUE;
@@ -965,14 +908,3 @@ LPVOID CDlgGrep::GetHelpIdTable(void)
 	return (LPVOID)p_helpids;
 }
 //@@@ 2002.01.18 add end
-
-static void SetGrepFolder( HWND hwndCtrl, LPCWSTR folder )
-{
-	if( wcschr( folder, L';') ){
-		std::wstring strQuoteFolder;
-		strQuoteFolder = std::wstring(L"\"") + folder + std::wstring(L"\"");
-		::SetWindowText( hwndCtrl, strQuoteFolder.c_str() );
-	}else{
-		::SetWindowText( hwndCtrl, folder );
-	}
-}

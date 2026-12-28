@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include <gtest/gtest.h>
 
 #include "platform/process/InheritedHandleList.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,20 +32,28 @@ struct ScopedHandle final {
 	HANDLE handle{};
 };
 
-struct ScopedEnvironmentVariable final {
-	explicit ScopedEnvironmentVariable(const wchar_t* name) : name(name)
+class ScopedEnvironmentVariable final {
+public:
+	explicit ScopedEnvironmentVariable(const wchar_t* name) : m_name(name)
 	{
 		std::array<wchar_t, 32768> buffer{};
+		::SetLastError(ERROR_SUCCESS);
 		const DWORD length = ::GetEnvironmentVariableW(name, buffer.data(),
 			static_cast<DWORD>(buffer.size()));
-		if (length != 0 && length < buffer.size()) original.assign(buffer.data(), length);
+		if (length < buffer.size() && (length != 0 || ::GetLastError() != ERROR_ENVVAR_NOT_FOUND)) {
+			m_original.emplace(buffer.data(), length);
+		}
 	}
+	ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+	ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
 	~ScopedEnvironmentVariable()
 	{
-		::SetEnvironmentVariableW(name.c_str(), original.empty() ? nullptr : original.c_str());
+		::SetEnvironmentVariableW(m_name.c_str(), m_original ? m_original->c_str() : nullptr);
 	}
-	std::wstring name;
-	std::wstring original;
+
+private:
+	const std::wstring m_name;
+	std::optional<std::wstring> m_original;
 };
 
 constexpr wchar_t kUnrelatedHandleVariable[] = L"SAKURA_IHL_UNRELATED_HANDLE";
@@ -167,12 +177,10 @@ TEST(InheritedHandleList, RealChildInheritsOnlyTheListedHandles)
 	std::wstring commandLine = L"\"" + executable
 		+ L"\" --gtest_filter=InheritedHandleListChild.UnrelatedHandleIsNotInherited"
 		  L" --gtest_color=no --gtest_brief=1";
-	PROCESS_INFORMATION process{};
-	ASSERT_TRUE(::CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr,
-		list.InheritHandles(), CREATE_NO_WINDOW | list.AdditionalCreationFlags(),
-		nullptr, nullptr, list.LaunchStartupInfo(), &process));
-	ScopedHandle processHandle(process.hProcess);
-	ScopedHandle threadHandle(process.hThread);
+	platform::process::ChildProcessLaunch child;
+	ASSERT_EQ(DWORD{ERROR_SUCCESS}, child.Start(executable.c_str(), commandLine.data(), list,
+		CREATE_NO_WINDOW, nullptr));
+	const auto& process = child.Info();
 	// The child-side handles are inherited now; close the parent's copies like
 	// the launchers do.
 	::CloseHandle(write.handle);

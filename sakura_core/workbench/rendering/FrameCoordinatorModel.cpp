@@ -30,16 +30,6 @@ constexpr std::uint32_t kMaximumAging = 2048;
 	return 0;
 }
 
-[[nodiscard]] bool Matches( const FrameSurfaceRequest& request, const FrameWorkTicket& ticket ) noexcept
-{
-	return request.surfaceId == ticket.surfaceId
-		&& request.surfaceLifetimeEpoch == ticket.surfaceLifetimeEpoch
-		&& request.requestId == ticket.requestId
-		&& request.contentGeneration == ticket.contentGeneration
-		&& request.layoutEpoch == ticket.layoutEpoch
-		&& request.deviceEpoch == ticket.deviceEpoch;
-}
-
 } // namespace
 
 bool FrameSurfaceRequest::IsValid() const noexcept
@@ -54,9 +44,59 @@ bool FrameWorkTicket::IsValid() const noexcept
 		&& contentGeneration != 0 && layoutEpoch != 0 && deviceEpoch != 0;
 }
 
+bool FrameWorkTicket::MatchesWork(const FrameWorkTicket& completion) const noexcept
+{
+	return IsValid() && surfaceId == completion.surfaceId
+		&& surfaceLifetimeEpoch == completion.surfaceLifetimeEpoch
+		&& deviceEpoch == completion.deviceEpoch && layoutEpoch == completion.layoutEpoch
+		&& requestId == completion.requestId && contentGeneration == completion.contentGeneration
+		&& workClass == completion.workClass && visible == completion.visible;
+}
+
 FrameCoordinatorModel::FrameCoordinatorModel( std::uint64_t deviceEpoch ) noexcept
 	: m_deviceEpoch(deviceEpoch == 0 ? 1 : deviceEpoch)
 {
+}
+
+FrameCoordinatorTelemetry FrameCoordinatorModel::Telemetry() const noexcept
+{
+	return {
+		.acceptedRequests = m_acceptedRequests,
+		.replacedRequests = m_replacedRequests,
+		.staleRequests = m_staleRequests,
+		.scheduledCpuWork = m_scheduledCpuWork,
+		.supersededWork = m_supersededWork,
+		.assembledFrames = m_assembledFrames,
+		.publishedSurfaces = m_publishedSurfaces,
+		.lateSurfaceObservations = m_lateSurfaceObservations,
+		.deviceResets = m_deviceResets,
+	};
+}
+
+void FrameCoordinatorModel::SurfaceSlot::DiscardWork(EFrameSurfacePhase terminal) noexcept
+{
+	pending.reset();
+	active.reset();
+	phase = terminal;
+	aging = 0;
+	hasLastGoodContent = false;
+	closeRequested = false;
+}
+
+void FrameCoordinatorModel::SurfaceSlot::Open(std::uint64_t epoch) noexcept
+{
+	DiscardWork(EFrameSurfacePhase::Idle);
+	lifetimeEpoch = epoch;
+	newestRequestId = 0;
+	publishedRequestId = 0;
+}
+
+void FrameCoordinatorModel::SurfaceSlot::StartCpu() noexcept
+{
+	active.emplace(MakeTicket(*pending));
+	pending.reset();
+	phase = EFrameSurfacePhase::CpuRunning;
+	aging = 0;
 }
 
 FrameOperationResult FrameCoordinatorModel::RegisterSurface(
@@ -73,9 +113,7 @@ FrameOperationResult FrameCoordinatorModel::RegisterSurface(
 	if( !inserted && surfaceLifetimeEpoch <= slot.lifetimeEpoch ) {
 		return { EFrameOperationStatus::Stale, slot.phase };
 	}
-	slot = {};
-	slot.lifetimeEpoch = surfaceLifetimeEpoch;
-	slot.phase = EFrameSurfacePhase::Idle;
+	slot.Open(surfaceLifetimeEpoch);
 	return { EFrameOperationStatus::Succeeded, slot.phase };
 }
 
@@ -105,11 +143,7 @@ FrameOperationResult FrameCoordinatorModel::CloseSurface(
 		slot.phase = EFrameSurfacePhase::Withdrawn;
 		return { EFrameOperationStatus::Busy, slot.phase };
 	}
-	slot.active.reset();
-	slot.phase = EFrameSurfacePhase::Closed;
-	slot.aging = 0;
-	slot.hasLastGoodContent = false;
-	slot.closeRequested = false;
+	slot.DiscardWork(EFrameSurfacePhase::Closed);
 	return { EFrameOperationStatus::Succeeded, slot.phase };
 }
 
@@ -124,12 +158,7 @@ FrameOperationResult FrameCoordinatorModel::FinalizeCloseSurface(
 	if( surfaceLifetimeEpoch != slot.lifetimeEpoch ) {
 		return { EFrameOperationStatus::Stale, slot.phase };
 	}
-	slot.pending.reset();
-	slot.active.reset();
-	slot.phase = EFrameSurfacePhase::Closed;
-	slot.aging = 0;
-	slot.hasLastGoodContent = false;
-	slot.closeRequested = false;
+	slot.DiscardWork(EFrameSurfacePhase::Closed);
 	return { EFrameOperationStatus::Succeeded, slot.phase };
 }
 
@@ -153,16 +182,16 @@ FrameOperationResult FrameCoordinatorModel::Request( const FrameSurfaceRequest& 
 	}
 	if( request.surfaceLifetimeEpoch != slot.lifetimeEpoch
 		|| request.requestId <= slot.newestRequestId ) {
-		++m_telemetry.staleRequests;
+		++m_staleRequests;
 		return { EFrameOperationStatus::Stale, slot.phase };
 	}
 
 	const bool replaced = slot.pending.has_value();
-	slot.pending = request;
+	slot.pending.emplace(request);
 	slot.newestRequestId = request.requestId;
 	if( !slot.active ) slot.phase = EFrameSurfacePhase::Requested;
-	++m_telemetry.acceptedRequests;
-	if( replaced ) ++m_telemetry.replacedRequests;
+	++m_acceptedRequests;
+	if( replaced ) ++m_replacedRequests;
 	return { replaced ? EFrameOperationStatus::Replaced : EFrameOperationStatus::Succeeded,
 		slot.phase };
 }
@@ -187,11 +216,8 @@ std::optional<FrameWorkTicket> FrameCoordinatorModel::TakeNextCpuWork()
 		if( surfaceId == selectedId || slot.phase != EFrameSurfacePhase::Requested || !slot.pending ) continue;
 		slot.aging = (std::min)(kMaximumAging, slot.aging + kAgingIncrement);
 	}
-	selected->active = MakeTicket(*selected->pending);
-	selected->pending.reset();
-	selected->phase = EFrameSurfacePhase::CpuRunning;
-	selected->aging = 0;
-	++m_telemetry.scheduledCpuWork;
+	selected->StartCpu();
+	++m_scheduledCpuWork;
 	return selected->active;
 }
 
@@ -207,52 +233,26 @@ FrameOperationResult FrameCoordinatorModel::CancelCpu( const FrameWorkTicket& ti
 	}
 	if( ticket.deviceEpoch != m_deviceEpoch || ticket.surfaceLifetimeEpoch != slot.lifetimeEpoch
 		|| slot.phase != EFrameSurfacePhase::CpuRunning || !slot.active
-		|| *slot.active != ticket ) {
+		|| !slot.active->MatchesWork(ticket) ) {
 		return { EFrameOperationStatus::Stale, slot.phase };
 	}
 	slot.phase = EFrameSurfacePhase::Withdrawn;
-	++m_telemetry.supersededWork;
+	++m_supersededWork;
 	return { EFrameOperationStatus::Superseded, slot.phase };
 }
 
 FrameOperationResult FrameCoordinatorModel::CompleteCpu( const FrameWorkTicket& ticket )
 {
-	auto result = Transition(ticket, EFrameSurfacePhase::CpuRunning, EFrameSurfacePhase::CpuReady);
-	if( result.status != EFrameOperationStatus::Succeeded ) return result;
-	auto& slot = m_surfaces.at(ticket.surfaceId);
-	if( slot.pending ) {
-		slot.phase = EFrameSurfacePhase::Withdrawn;
-		++m_telemetry.supersededWork;
-		return { EFrameOperationStatus::Superseded, slot.phase };
-	}
-	return result;
+	return Transition(ticket, EFrameSurfacePhase::CpuRunning, EFrameSurfacePhase::CpuReady);
 }
 
 FrameOperationResult FrameCoordinatorModel::QueueGpu( const FrameWorkTicket& ticket )
 {
-	const auto it = m_surfaces.find(ticket.surfaceId);
-	if( it != m_surfaces.end() && it->second.pending ) {
-		auto result = Transition(ticket, EFrameSurfacePhase::CpuReady, EFrameSurfacePhase::Withdrawn);
-		if( result.status == EFrameOperationStatus::Succeeded ) {
-			++m_telemetry.supersededWork;
-			result.status = EFrameOperationStatus::Superseded;
-		}
-		return result;
-	}
 	return Transition(ticket, EFrameSurfacePhase::CpuReady, EFrameSurfacePhase::GpuQueued);
 }
 
 FrameOperationResult FrameCoordinatorModel::BeginGpu( const FrameWorkTicket& ticket )
 {
-	const auto it = m_surfaces.find(ticket.surfaceId);
-	if( it != m_surfaces.end() && it->second.pending ) {
-		auto result = Transition(ticket, EFrameSurfacePhase::GpuQueued, EFrameSurfacePhase::Withdrawn);
-		if( result.status == EFrameOperationStatus::Succeeded ) {
-			++m_telemetry.supersededWork;
-			result.status = EFrameOperationStatus::Superseded;
-		}
-		return result;
-	}
 	return Transition(ticket, EFrameSurfacePhase::GpuQueued, EFrameSurfacePhase::GpuUpdating);
 }
 
@@ -260,18 +260,10 @@ FrameOperationResult FrameCoordinatorModel::CompleteGpu( const FrameWorkTicket& 
 {
 	const auto it = m_surfaces.find(ticket.surfaceId);
 	if( it != m_surfaces.end() && it->second.phase == EFrameSurfacePhase::Closing
-		&& it->second.active && *it->second.active == ticket ) {
+		&& it->second.active && it->second.active->MatchesWork(ticket) ) {
 		it->second.phase = EFrameSurfacePhase::Withdrawn;
-		++m_telemetry.supersededWork;
+		++m_supersededWork;
 		return { EFrameOperationStatus::Superseded, it->second.phase };
-	}
-	if( it != m_surfaces.end() && it->second.pending ) {
-		auto result = Transition(ticket, EFrameSurfacePhase::GpuUpdating, EFrameSurfacePhase::Withdrawn);
-		if( result.status == EFrameOperationStatus::Succeeded ) {
-			++m_telemetry.supersededWork;
-			result.status = EFrameOperationStatus::Superseded;
-		}
-		return result;
 	}
 	return Transition(ticket, EFrameSurfacePhase::GpuUpdating, EFrameSurfacePhase::Publishable);
 }
@@ -283,10 +275,10 @@ FrameOperationResult FrameCoordinatorModel::RetireWithdrawn( const FrameWorkTick
 		return { EFrameOperationStatus::UnknownSurface, EFrameSurfacePhase::Closed };
 	}
 	auto& slot = it->second;
-	if( slot.phase != EFrameSurfacePhase::Withdrawn || !slot.active || *slot.active != ticket ) {
+	if( slot.phase != EFrameSurfacePhase::Withdrawn || !slot.active || !slot.active->MatchesWork(ticket) ) {
 		return { EFrameOperationStatus::Stale, slot.phase };
 	}
-	FinishActive(slot);
+	slot.FinishActive();
 	return { EFrameOperationStatus::Succeeded, slot.phase };
 }
 
@@ -294,11 +286,11 @@ FrameCommitCohort FrameCoordinatorModel::AssembleCommit(
 	std::uint64_t windowFrameId, std::uint64_t layoutEpoch,
 	std::size_t maximumPublications )
 {
-	FrameCommitCohort cohort{ .windowFrameId = windowFrameId, .layoutEpoch = layoutEpoch,
-		.deviceEpoch = m_deviceEpoch };
 	if( windowFrameId == 0 || layoutEpoch == 0 || windowFrameId <= m_lastCompletedFrameId ) {
-		return cohort;
+		return { windowFrameId, layoutEpoch, m_deviceEpoch, {}, {} };
 	}
+	std::vector<FramePublication> publications;
+	std::vector<FrameLateSurface> lateSurfaces;
 
 	std::vector<FrameSurfaceId> orderedIds;
 	orderedIds.reserve(m_surfaces.size());
@@ -312,19 +304,20 @@ FrameCommitCohort FrameCoordinatorModel::AssembleCommit(
 			&& slot.active && !slot.pending
 			&& slot.active->layoutEpoch == layoutEpoch
 			&& slot.active->deviceEpoch == m_deviceEpoch;
-		if( publishable && cohort.publications.size() < maximumPublications ) {
-			cohort.publications.push_back({ *slot.active });
+		if( publishable && publications.size() < maximumPublications ) {
+			publications.push_back({ *slot.active });
 			continue;
 		}
 		if( IsWorkOutstanding(slot) ) {
 			const bool visible = (slot.pending && slot.pending->visible)
 				|| (slot.active && slot.active->visible);
-			if( visible ) cohort.lateSurfaces.push_back({ surfaceId, slot.hasLastGoodContent });
+			if( visible ) lateSurfaces.push_back({ surfaceId, slot.hasLastGoodContent });
 		}
 	}
-	++m_telemetry.assembledFrames;
-	m_telemetry.lateSurfaceObservations += cohort.lateSurfaces.size();
-	return cohort;
+	++m_assembledFrames;
+	m_lateSurfaceObservations += lateSurfaces.size();
+	return { windowFrameId, layoutEpoch, m_deviceEpoch,
+		std::move(publications), std::move(lateSurfaces) };
 }
 
 FrameOperationResult FrameCoordinatorModel::CompleteCommit( const FrameCommitCohort& cohort )
@@ -335,8 +328,8 @@ FrameOperationResult FrameCoordinatorModel::CompleteCommit( const FrameCommitCoh
 		return { EFrameOperationStatus::Stale, EFrameSurfacePhase::Closed };
 	}
 	std::unordered_set<FrameSurfaceId> seen;
-	seen.reserve(cohort.publications.size());
-	for( const auto& publication : cohort.publications ) {
+	seen.reserve(cohort.Publications().size());
+	for( const auto& publication : cohort.Publications() ) {
 		if( publication.ticket.layoutEpoch != cohort.layoutEpoch
 			|| publication.ticket.deviceEpoch != cohort.deviceEpoch
 			|| !seen.insert(publication.ticket.surfaceId).second ) {
@@ -348,17 +341,17 @@ FrameOperationResult FrameCoordinatorModel::CompleteCommit( const FrameCommitCoh
 		}
 		const auto& slot = it->second;
 		if( slot.phase != EFrameSurfacePhase::Publishable || !slot.active
-			|| *slot.active != publication.ticket || slot.pending ) {
+			|| !slot.active->MatchesWork(publication.ticket) || slot.pending ) {
 			return { EFrameOperationStatus::Stale, slot.phase };
 		}
 	}
 
-	for( const auto& publication : cohort.publications ) {
+	for( const auto& publication : cohort.Publications() ) {
 		auto& slot = m_surfaces.at(publication.ticket.surfaceId);
 		slot.publishedRequestId = publication.ticket.requestId;
 		slot.hasLastGoodContent = true;
-		FinishActive(slot);
-		++m_telemetry.publishedSurfaces;
+		slot.FinishActive();
+		++m_publishedSurfaces;
 	}
 	m_lastCompletedFrameId = cohort.windowFrameId;
 	return { EFrameOperationStatus::Succeeded, EFrameSurfacePhase::Idle };
@@ -377,14 +370,9 @@ FrameOperationResult FrameCoordinatorModel::ResetDevice( std::uint64_t newDevice
 	for( auto& [surfaceId, slot] : m_surfaces ) {
 		(void)surfaceId;
 		if( slot.phase == EFrameSurfacePhase::Closed ) continue;
-		slot.pending.reset();
-		slot.active.reset();
-		slot.phase = slot.closeRequested ? EFrameSurfacePhase::Closed : EFrameSurfacePhase::Idle;
-		slot.aging = 0;
-		slot.hasLastGoodContent = false;
-		slot.closeRequested = false;
+		slot.DiscardWork(slot.closeRequested ? EFrameSurfacePhase::Closed : EFrameSurfacePhase::Idle);
 	}
-	++m_telemetry.deviceResets;
+	++m_deviceResets;
 	return { EFrameOperationStatus::Succeeded, EFrameSurfacePhase::Idle };
 }
 
@@ -424,8 +412,15 @@ FrameOperationResult FrameCoordinatorModel::Transition(
 		return { EFrameOperationStatus::Closed, slot.phase };
 	}
 	if( ticket.surfaceLifetimeEpoch != slot.lifetimeEpoch || slot.phase != expected
-		|| !slot.active || *slot.active != ticket ) {
+		|| !slot.active || !slot.active->MatchesWork(ticket) ) {
 		return { EFrameOperationStatus::Stale, slot.phase };
+	}
+	// Only a validated active ticket may be superseded. A stale callback
+	// must never withdraw the newer work occupying the same slot.
+	if( slot.pending ) {
+		slot.phase = EFrameSurfacePhase::Withdrawn;
+		++m_supersededWork;
+		return { EFrameOperationStatus::Superseded, slot.phase };
 	}
 	slot.phase = next;
 	return { EFrameOperationStatus::Succeeded, slot.phase };
@@ -450,17 +445,14 @@ bool FrameCoordinatorModel::IsWorkOutstanding( const SurfaceSlot& slot ) noexcep
 	return slot.pending.has_value() || slot.active.has_value();
 }
 
-void FrameCoordinatorModel::FinishActive( SurfaceSlot& slot )
+void FrameCoordinatorModel::SurfaceSlot::FinishActive() noexcept
 {
-	slot.active.reset();
-	if( slot.closeRequested ) {
-		slot.pending.reset();
-		slot.closeRequested = false;
-		slot.hasLastGoodContent = false;
-		slot.phase = EFrameSurfacePhase::Closed;
+	if( closeRequested ) {
+		DiscardWork(EFrameSurfacePhase::Closed);
 		return;
 	}
-	slot.phase = slot.pending ? EFrameSurfacePhase::Requested : EFrameSurfacePhase::Idle;
+	active.reset();
+	phase = pending ? EFrameSurfacePhase::Requested : EFrameSurfacePhase::Idle;
 }
 
 } // namespace workbench::rendering

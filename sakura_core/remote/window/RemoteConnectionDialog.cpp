@@ -5,7 +5,12 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "remote/window/RemoteConnectionDialog.h"
+#include "cxx/WindowMessage.hpp"
+#include "remote/presentation/RemotePickerDialog.h"
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
+#include "util/WindowTimer.h"
+#include "remote/presentation/RemoteConnectionDialog.h"
 
 #include "CSelectLang.h"
 #include "remote/identity/RemoteIdentity.h"
@@ -95,7 +100,7 @@ enum Id {
 
 enum class Phase { Editing, Connecting, Browsing, Listing, Opening, Changing, Cancelling };
 
-std::wstring Read(HWND control)
+std::wstring Read(cxx::WindowMessage::Handle control)
 {
 	std::wstring value(static_cast<std::size_t>(::GetWindowTextLengthW(control)) + 1, L'\0');
 	value.resize(::GetWindowTextW(control, value.data(), static_cast<int>(value.size())));
@@ -109,7 +114,7 @@ public:
 	Picker(RemoteSession& session, RemoteConnectionOptions options, bool fixed)
 		: m_session(session), m_initial(std::move(options)), m_fixed(fixed) {}
 
-	static INT_PTR CALLBACK Procedure(HWND window, UINT message, WPARAM wp, LPARAM lp)
+	static INT_PTR CALLBACK Procedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp)
 	{
 		auto* self = reinterpret_cast<Picker*>(::GetWindowLongPtrW(window, DWLP_USER));
 		if (message == WM_INITDIALOG) {
@@ -118,13 +123,13 @@ public:
 			::SetWindowLongPtrW(window, DWLP_USER, lp);
 		}
 		if (!self) return FALSE;
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> INT_PTR {
 			switch (message) {
 			case WM_INITDIALOG:
 				if (!self->Create()) ::EndDialog(window, IDCANCEL);
 				return FALSE;
 			case WM_TIMER:
-				if (wp != kPoll) break;
+				if (!self->m_poll.Matches(wp)) break;
 				self->Poll();
 				return TRUE;
 			case WM_CLOSE:
@@ -134,20 +139,20 @@ public:
 				self->Command(LOWORD(wp), HIWORD(wp));
 				return TRUE;
 			case WM_DESTROY:
-				::KillTimer(window, kPoll);
+				self->m_poll.Stop();
 				::SetWindowLongPtrW(window, DWLP_USER, 0);
 				break;
 			}
-		} catch (...) {
+			return FALSE;
+		}, [&]() -> INT_PTR {
 			// DoModal owns cleanup even if an allocation or a control callback failed.
 			::EndDialog(window, IDCANCEL);
 			return TRUE;
-		}
-		return FALSE;
+		});
 	}
 
 private:
-	HWND Item(int id) const { return ::GetDlgItem(m_window, id); }
+	cxx::WindowMessage::Handle Item(int id) const { return ::GetDlgItem(m_window, id); }
 	void Report(std::wstring_view message) const
 	{
 		const std::wstring owned(message);
@@ -167,7 +172,7 @@ private:
 				rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, m_window,
 				reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
 			if (!control) return false;
-			::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(m_font.Get()), TRUE);
+			::SendMessageW(control, WM_SETFONT, cxx::WindowMessage::ToWord(m_font.Get()), TRUE);
 			return true;
 		};
 		constexpr DWORD edit = WS_TABSTOP | ES_AUTOHSCROLL;
@@ -191,8 +196,8 @@ private:
 			|| !add(IDCANCEL, L"BUTTON", LS(STR_WORKBENCH_QUICK_INPUT_CANCEL), WS_TABSTOP, 235, 217, 77, 17)) {
 			return false;
 		}
-		::SendMessageW(Item(Kind), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"WSL"));
-		::SendMessageW(Item(Kind), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"SSH"));
+		::SendMessageW(Item(Kind), CB_ADDSTRING, 0, cxx::WindowMessage::ToLong(L"WSL"));
+		::SendMessageW(Item(Kind), CB_ADDSTRING, 0, cxx::WindowMessage::ToLong(L"SSH"));
 		::SendMessageW(Item(Kind), CB_SETCURSEL, m_initial.kind == RemoteKind::Ssh ? 1 : 0, 0);
 		::SendMessageW(Item(Target), EM_SETLIMITTEXT, 256, 0);
 		::SendMessageW(Item(Path), EM_SETLIMITTEXT, 4097, 0);
@@ -282,13 +287,13 @@ private:
 			::SetFocus(Item(Path));
 			return;
 		}
-		if (!::SetTimer(m_window, kPoll, 50, nullptr)) {
+		if (!m_poll.Arm(m_window, kPoll, 50)) {
 			Report(LS(STR_WORKBENCH_REMOTE_PICKER_FAILED));
 			return;
 		}
 		m_directory = options.workspace;
 		if (!(browse ? m_session.BeginBrowse(options) : m_session.Connect(options))) {
-			::KillTimer(m_window, kPoll);
+			m_poll.Stop();
 			const auto& failed = m_session.Snapshot();
 			ShowFailure(failed.errorCode, failed.diagnostic);
 			return;
@@ -323,8 +328,8 @@ private:
 		m_directory = std::move(directory);
 		::SetWindowTextW(Item(Path), m_directory.c_str());
 		RemoteObject params{
-			{ L"path", m_directory.substr(1) },
-			{ L"limit", static_cast<std::int64_t>(RemoteDirectoryPage::Limit) },
+			{ L"path", Value(m_directory.substr(1)) },
+			{ L"limit", Value(static_cast<std::int64_t>(RemoteDirectoryPage::Limit)) },
 		};
 		if (!cursor.empty()) params.emplace(L"cursor", std::move(cursor));
 		auto slot = std::make_shared<std::optional<RemoteReply>>();
@@ -362,13 +367,17 @@ private:
 			Report(LS(STR_WORKBENCH_REMOTE_PICKER_FAILED));
 			return;
 		}
-		const HWND list = Item(Folders);
-		for (const auto& name : m_page->Names()) {
-			if (::SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str())) < 0) {
-				ResetPage();
-				Report(LS(STR_WORKBENCH_REMOTE_PICKER_FAILED));
-				return;
-			}
+		const auto list = Item(Folders);
+		const auto& names = m_page->Names();
+		// The list index must follow page order. Do not send further items
+		// after the first failure, even if the control accepts later names.
+		const bool inserted = std::accumulate(names.begin(), names.end(), true, [list](bool ok, const auto& name) {
+			return ok && ::SendMessageW(list, LB_ADDSTRING, 0, cxx::WindowMessage::ToLong(name.c_str())) >= 0;
+		});
+		if (!inserted) {
+			ResetPage();
+			Report(LS(STR_WORKBENCH_REMOTE_PICKER_FAILED));
+			return;
 		}
 		if (const auto dc = ::GetDC(list)) {
 			const auto previous = ::SelectObject(dc, m_font.Get());
@@ -398,7 +407,7 @@ private:
 		const auto& state = m_session.Snapshot();
 		if (m_phase == Phase::Cancelling || m_phase == Phase::Changing) {
 			if (state.state != State::Disconnected && state.state != State::Failed) return;
-			::KillTimer(m_window, kPoll);
+			m_poll.Stop();
 			if (m_phase == Phase::Cancelling) {
 				::EndDialog(m_window, IDCANCEL);
 				return;
@@ -409,7 +418,7 @@ private:
 			return;
 		}
 		if (state.state == State::Failed || state.state == State::Disconnected) {
-			::KillTimer(m_window, kPoll);
+			m_poll.Stop();
 			m_phase = Phase::Editing;
 			m_reply.reset();
 			ResetPage();
@@ -500,7 +509,8 @@ private:
 	RemoteSession& m_session;
 	RemoteConnectionOptions m_initial;
 	bool m_fixed;
-	HWND m_window{};
+	cxx::WindowMessage::Handle m_window{};
+	sakura::win32::WindowTimer m_poll;
 	theme::CThemeFont m_font;
 	bool m_initialized = false;
 	Phase m_phase = Phase::Editing;
@@ -510,7 +520,7 @@ private:
 };
 } // namespace
 
-bool RemoteConnectionDialog::DoModal(HWND owner, RemoteSession& session, RemoteConnectionOptions initial, bool lockTarget)
+bool RemoteConnectionDialog::DoModal(cxx::WindowMessage::Handle owner, RemoteSession& session, RemoteConnectionOptions initial, bool lockTarget)
 {
 	const auto state = session.Snapshot().state;
 	if ((state != State::Disconnected && state != State::Failed)
@@ -519,18 +529,8 @@ bool RemoteConnectionDialog::DoModal(HWND owner, RemoteSession& session, RemoteC
 		|| (lockTarget && !IsValidRemoteTarget(initial.kind, initial.target))) return false;
 	// The system dialog manager owns the modal pump, keyboard navigation,
 	// owner re-enabling and window destruction, including a WM_QUIT exit.
-	struct alignas(DWORD) Template {
-		DLGTEMPLATE main{};
-		WORD menu = 0;
-		WORD windowClass = 0;
-		WORD title = 0;
-	} dialog;
-	dialog.main.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
-	dialog.main.cx = 320;
-	dialog.main.cy = 242;
 	Picker picker(session, std::move(initial), lockTarget);
-	const auto result = ::DialogBoxIndirectParamW(::GetModuleHandleW(nullptr), &dialog.main, owner,
-		&Picker::Procedure, reinterpret_cast<LPARAM>(&picker));
+	const auto result = RemotePickerDialog::Show(owner, 320, &Picker::Procedure, picker);
 	if (result == IDOK && session.IsConnected()) return true;
 	if (session.Snapshot().state != State::Disconnected && session.Snapshot().state != State::Failed) {
 		session.Disconnect();

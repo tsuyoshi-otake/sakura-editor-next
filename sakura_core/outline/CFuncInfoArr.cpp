@@ -17,24 +17,11 @@
 #include "outline/CFuncInfoArr.h"
 #include "outline/CFuncInfo.h"
 
-/* CFuncInfoArrクラス構築 */
-CFuncInfoArr::CFuncInfoArr()
-{
-	return;
-}
+CFuncInfoArr::CFuncInfoArr() = default;
+CFuncInfoArr::~CFuncInfoArr() = default;
 
-/* CFuncInfoArrクラス消滅 */
-CFuncInfoArr::~CFuncInfoArr()
+void CFuncInfoArr::Empty()
 {
-	Empty();
-	return;
-}
-
-void CFuncInfoArr::Empty( void )
-{
-	for( auto* p : m_funcInfoArr ){
-		delete p;
-	}
 	m_funcInfoArr.clear();
 	m_AppendTextArr.clear();
 	m_nAppendTextLenMax = 0;
@@ -43,18 +30,17 @@ void CFuncInfoArr::Empty( void )
 
 /* 0<=の指定番号のデータを返す */
 /* データがない場合はNULLを返す */
-CFuncInfo* CFuncInfoArr::GetAt(size_t nIdx) noexcept
+const CFuncInfo* CFuncInfoArr::GetAt(size_t nIdx) const noexcept
 {
 	if (m_funcInfoArr.size() <= nIdx) {
 		return nullptr;
 	}
-	return m_funcInfoArr[nIdx];
+	return m_funcInfoArr[nIdx].get();
 }
 
-/*! 配列の最後にデータを追加する */
-void CFuncInfoArr::AppendData( CFuncInfo* pcFuncInfo )
+void CFuncInfoArr::AppendData(std::unique_ptr<CFuncInfo> entry)
 {
-	m_funcInfoArr.push_back( pcFuncInfo );
+	m_funcInfoArr.push_back(std::move(entry));
 }
 
 /*! 配列の最後にデータを追加する
@@ -72,42 +58,8 @@ void CFuncInfoArr::AppendData(
 	int				nDepth				//!< 深さ
 )
 {
-	CFuncInfo* pcFuncInfo = new CFuncInfo( nFuncLineCRLF, nFuncColCRLF, nFuncLineLAYOUT, nFuncColLAYOUT,
-		pszFuncName, pszFileName, nInfo );
-	pcFuncInfo->m_nDepth = nDepth;
-	AppendData( pcFuncInfo );
-	return;
-}
-
-void CFuncInfoArr::AppendDataLogical(
-	CLogicInt nLogicLine,
-	const WCHAR* pszFuncName,
-	int nInfo,
-	int nDepth )
-{
-	AppendData(
-		nLogicLine,
-		// The legacy five-argument parser overload uses column 1.  Keep that
-		// logical position when layout conversion is intentionally deferred.
-		CLogicInt(1),
-		CLayoutInt(0),
-		CLayoutInt(0),
-		pszFuncName,
-		nullptr,
-		nInfo,
-		nDepth );
-}
-
-void CFuncInfoArr::AppendData(
-	CLogicInt		nFuncLineCRLF,		//!< 関数のある行(CRLF単位)
-	CLayoutInt		nFuncLineLAYOUT,	//!< 関数のある行(折り返し単位)
-	const WCHAR*	pszFuncName,		//!< 関数名
-	int				nInfo,				//!< 付加情報
-	int				nDepth				//!< 深さ
-)
-{
-	AppendData(nFuncLineCRLF,CLogicInt(1),nFuncLineLAYOUT,CLayoutInt(1),pszFuncName,nullptr,nInfo,nDepth);
-	return;
+	AppendData(std::make_unique<CFuncInfo>(nFuncLineCRLF, nFuncColCRLF, nFuncLineLAYOUT,
+		nFuncColLAYOUT, pszFuncName, pszFileName, nInfo, nDepth));
 }
 
 void CFuncInfoArr::DUMP( void )
@@ -145,12 +97,8 @@ void CFuncInfoArr::SetAppendText( int info, std::wstring s, bool overwrite )
 	}
 }
 
-std::wstring CFuncInfoArr::GetAppendText( int info )
+std::wstring CFuncInfoArr::GetAppendText(int info) const
 {
-	// キーが存在する場合、値を返す
-	if( m_AppendTextArr.find( info ) != m_AppendTextArr.end() ){
-		return m_AppendTextArr[info];
-	}
-	// キーが存在しない場合、空文字列を返す
-	return {};
+	const auto found = m_AppendTextArr.find(info);
+	return found != m_AppendTextArr.end() ? found->second : std::wstring{};
 }

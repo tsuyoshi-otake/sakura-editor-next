@@ -28,24 +28,15 @@ using Arguments = std::vector<std::wstring>;
 
 [[nodiscard]] GitExecutionResult Ok(std::string_view standardOutput = {})
 {
-	GitExecutionResult result;
-	result.status = EGitExecutionStatus::Succeeded;
-	result.exitCode = 0;
-	result.standardOutput.assign(standardOutput.begin(), standardOutput.end());
-	return result;
+	return { EGitExecutionStatus::Succeeded, 0, { standardOutput.begin(), standardOutput.end() } };
 }
 
 [[nodiscard]] GitExecutionResult Failure(std::string_view standardError, std::string_view standardOutput = {})
 {
-	GitExecutionResult result;
-	// A non-zero exit is still `Failed` only when the process never ran; a git
-	// that ran and refused reports `Succeeded` with a non-zero exit code, which
-	// is exactly the case every classifier below must handle.
-	result.status = EGitExecutionStatus::Succeeded;
-	result.exitCode = 1;
-	result.standardOutput.assign(standardOutput.begin(), standardOutput.end());
-	result.standardError.assign(standardError);
-	return result;
+	// Exercise a runner reporting process completion with a non-zero exit:
+	// the command still failed and must retain its own error message.
+	return { EGitExecutionStatus::Succeeded, 1,
+		{ standardOutput.begin(), standardOutput.end() }, std::string(standardError) };
 }
 
 //! Records every invocation and answers from a scripted queue.
@@ -61,25 +52,24 @@ public:
 	std::vector<std::optional<std::size_t>> confirmations;
 	std::vector<std::optional<std::size_t>> picks;
 
-	[[nodiscard]] GitSyncCommandContext Context()
+	[[nodiscard]] GitSyncCommandContext Context(GitSyncConfiguration configuration = {})
 	{
-		GitSyncCommandContext context;
-		context.run = [this](const Arguments& arguments) {
+		auto run = [this](const Arguments& arguments) {
 			invocations.push_back(arguments);
 			if (invocations.size() <= responses.size()) {
 				return responses[invocations.size() - 1];
 			}
 			return Ok();
 		};
-		context.message = [this](std::wstring_view message) { messages.emplace_back(message); };
-		context.confirm = [this](const GitPrompt& prompt) -> std::optional<std::size_t> {
+		auto notify = [this](std::wstring_view message) { messages.emplace_back(message); };
+		auto confirm = [this](const GitPrompt& prompt) -> std::optional<std::size_t> {
 			prompts.push_back(prompt);
 			if (prompts.size() <= confirmations.size()) {
 				return confirmations[prompts.size() - 1];
 			}
 			return std::size_t{ 0 };
 		};
-		context.pickRemote = [this](const std::vector<GitRemotePickItem>& items, std::wstring_view placeholder)
+		auto pickRemote = [this](const std::vector<GitRemotePickItem>& items, std::wstring_view placeholder)
 			-> std::optional<std::size_t> {
 			placeholders.emplace_back(placeholder);
 			(void)items;
@@ -88,29 +78,20 @@ public:
 			}
 			return std::size_t{ 0 };
 		};
-		return context;
+		return { .run = std::move(run), .pickRemote = std::move(pickRemote), .confirm = std::move(confirm),
+			.message = std::move(notify), .configuration = configuration };
 	}
 };
 
 [[nodiscard]] GitRemote Remote(std::wstring name, std::wstring fetchUrl, std::wstring pushUrl)
 {
-	GitRemote remote;
-	remote.name = std::move(name);
-	remote.fetchUrl = std::move(fetchUrl);
-	remote.pushUrl = std::move(pushUrl);
-	remote.isReadOnly = remote.pushUrl.empty() || remote.pushUrl == L"no_push";
-	return remote;
+	return { std::move(name), std::move(fetchUrl), std::move(pushUrl) };
 }
 
-[[nodiscard]] GitSyncRepositoryState TrackedState()
+[[nodiscard]] GitSyncRepositoryState TrackedState(std::wstring branch = L"main", int ahead = 1,
+	std::vector<GitRemote> remotes = { Remote(L"origin", L"https://example.invalid/r.git", L"https://example.invalid/r.git") })
 {
-	GitSyncRepositoryState state;
-	state.headName = L"main";
-	state.upstreamRemote = L"origin";
-	state.upstreamName = L"main";
-	state.ahead = 1;
-	state.remotes.push_back(Remote(L"origin", L"https://example.invalid/r.git", L"https://example.invalid/r.git"));
-	return state;
+	return { L"main", L"origin", std::move(branch), ahead, 0, std::move(remotes) };
 }
 
 } // namespace
@@ -131,10 +112,10 @@ TEST(GitSyncCommands, ParseGitRemotesCollapsesTheFetchAndPushRowsIntoOneRemote)
 		"origin\thttps://example.invalid/push.git (push)\n");
 
 	ASSERT_EQ(1U, remotes.size());
-	EXPECT_EQ(L"origin", remotes[0].name);
-	EXPECT_EQ(L"https://example.invalid/fetch.git", remotes[0].fetchUrl);
-	EXPECT_EQ(L"https://example.invalid/push.git", remotes[0].pushUrl);
-	EXPECT_FALSE(remotes[0].isReadOnly);
+	EXPECT_EQ(L"origin", remotes[0].Name());
+	EXPECT_EQ(L"https://example.invalid/fetch.git", remotes[0].FetchUrl());
+	EXPECT_EQ(L"https://example.invalid/push.git", remotes[0].PushUrl());
+	EXPECT_FALSE(remotes[0].IsReadOnly());
 }
 
 TEST(GitSyncCommands, ParseGitRemotesKeepsRemoteOrderAndSeparatesNames)
@@ -146,8 +127,18 @@ TEST(GitSyncCommands, ParseGitRemotesKeepsRemoteOrderAndSeparatesNames)
 		"upstream\thttps://example.invalid/u.git (push)\n");
 
 	ASSERT_EQ(2U, remotes.size());
-	EXPECT_EQ(L"origin", remotes[0].name);
-	EXPECT_EQ(L"upstream", remotes[1].name);
+	EXPECT_EQ(L"origin", remotes[0].Name());
+	EXPECT_EQ(L"upstream", remotes[1].Name());
+
+	// Non-adjacent rows update just their own direction, preserving the
+	// position of a remote even when the final push URL disables pushing.
+	const auto updated = ParseGitRemotes(
+		"origin\tfirst (push)\nupstream\tother (fetch)\norigin\tsecond (fetch)\norigin\tno_push (push)\n");
+	ASSERT_EQ(2U, updated.size());
+	EXPECT_EQ(L"origin", updated[0].Name());
+	EXPECT_EQ(L"second", updated[0].FetchUrl());
+	EXPECT_TRUE(updated[0].IsReadOnly());
+	EXPECT_EQ(L"upstream", updated[1].Name());
 }
 
 TEST(GitSyncCommands, ParseGitRemotesTreatsAMissingPushUrlAsReadOnly)
@@ -156,8 +147,8 @@ TEST(GitSyncCommands, ParseGitRemotesTreatsAMissingPushUrlAsReadOnly)
 	const auto remotes = ParseGitRemotes("mirror\thttps://example.invalid/m.git (fetch)\n");
 
 	ASSERT_EQ(1U, remotes.size());
-	EXPECT_TRUE(remotes[0].isReadOnly);
-	EXPECT_TRUE(remotes[0].pushUrl.empty());
+	EXPECT_TRUE(remotes[0].IsReadOnly());
+	EXPECT_TRUE(remotes[0].PushUrl().empty());
 }
 
 TEST(GitSyncCommands, ParseGitRemotesTreatsTheNoPushSentinelAsReadOnly)
@@ -167,7 +158,7 @@ TEST(GitSyncCommands, ParseGitRemotesTreatsTheNoPushSentinelAsReadOnly)
 		"blocked\tno_push (push)\n");
 
 	ASSERT_EQ(1U, remotes.size());
-	EXPECT_TRUE(remotes[0].isReadOnly);
+	EXPECT_TRUE(remotes[0].IsReadOnly());
 }
 
 TEST(GitSyncCommands, ParseGitRemotesGivesAnUntypedRowBothUrls)
@@ -175,9 +166,9 @@ TEST(GitSyncCommands, ParseGitRemotesGivesAnUntypedRowBothUrls)
 	const auto remotes = ParseGitRemotes("plain\thttps://example.invalid/p.git\n");
 
 	ASSERT_EQ(1U, remotes.size());
-	EXPECT_EQ(L"https://example.invalid/p.git", remotes[0].fetchUrl);
-	EXPECT_EQ(L"https://example.invalid/p.git", remotes[0].pushUrl);
-	EXPECT_FALSE(remotes[0].isReadOnly);
+	EXPECT_EQ(L"https://example.invalid/p.git", remotes[0].FetchUrl());
+	EXPECT_EQ(L"https://example.invalid/p.git", remotes[0].PushUrl());
+	EXPECT_FALSE(remotes[0].IsReadOnly());
 }
 
 TEST(GitSyncCommands, FindGitRemoteAnswersNullForAnAbsentOrEmptyName)
@@ -185,7 +176,7 @@ TEST(GitSyncCommands, FindGitRemoteAnswersNullForAnAbsentOrEmptyName)
 	const std::vector<GitRemote> remotes{ Remote(L"origin", L"f", L"p") };
 
 	ASSERT_NE(nullptr, FindGitRemote(remotes, L"origin"));
-	EXPECT_EQ(L"origin", FindGitRemote(remotes, L"origin")->name);
+	EXPECT_EQ(L"origin", FindGitRemote(remotes, L"origin")->Name());
 	EXPECT_EQ(nullptr, FindGitRemote(remotes, L"upstream"));
 	EXPECT_EQ(nullptr, FindGitRemote(remotes, L""));
 }
@@ -196,10 +187,7 @@ TEST(GitSyncCommands, FindGitRemoteAnswersNullForAnAbsentOrEmptyName)
 
 TEST(GitSyncCommands, BuildGitFetchArgumentsPrefersANamedRemoteOverAll)
 {
-	GitFetchOptions options;
-	options.remote = L"origin";
-	options.ref = L"main";
-	options.all = true;
+	const GitFetchOptions options{ .remote = L"origin", .ref = L"main", .all = true };
 
 	// `--all` is in an `else if`, so naming a remote suppresses it.
 	EXPECT_EQ(Arguments({ L"fetch", L"origin", L"main" }), BuildGitFetchArguments(options));
@@ -207,27 +195,21 @@ TEST(GitSyncCommands, BuildGitFetchArgumentsPrefersANamedRemoteOverAll)
 
 TEST(GitSyncCommands, BuildGitFetchArgumentsEmitsAllAndPrune)
 {
-	GitFetchOptions options;
-	options.all = true;
-	options.prune = true;
+	const GitFetchOptions options{ .all = true, .prune = true };
 
 	EXPECT_EQ(Arguments({ L"fetch", L"--all", L"--prune" }), BuildGitFetchArguments(options));
 }
 
 TEST(GitSyncCommands, BuildGitFetchArgumentsIgnoresARefWithNoRemote)
 {
-	GitFetchOptions options;
-	options.ref = L"main";
+	const GitFetchOptions options{ .ref = L"main" };
 
 	EXPECT_EQ(Arguments({ L"fetch" }), BuildGitFetchArguments(options));
 }
 
 TEST(GitSyncCommands, BuildGitPullArgumentsKeepsUpstreamsFlagOrder)
 {
-	GitPullOptions options;
-	options.tags = true;
-	options.unshallow = true;
-	options.autoStash = true;
+	const GitPullOptions options{ .tags = true, .unshallow = true, .autoStash = true };
 
 	EXPECT_EQ(
 		Arguments({ L"pull", L"--tags", L"--unshallow", L"--autostash", L"-r", L"origin", L"main" }),
@@ -244,11 +226,7 @@ TEST(GitSyncCommands, BuildGitPullArgumentsOmitsAHalfNamedRefspec)
 
 TEST(GitSyncCommands, BuildGitPushArgumentsKeepsUpstreamsFlagOrder)
 {
-	GitPushOptions options;
-	options.remote = L"origin";
-	options.name = L"main:main";
-	options.setUpstream = true;
-	options.followTags = true;
+	const GitPushOptions options{ .remote = L"origin", .name = L"main:main", .setUpstream = true, .followTags = true };
 
 	EXPECT_EQ(
 		Arguments({ L"push", L"-u", L"--follow-tags", L"origin", L"main:main" }),
@@ -257,16 +235,12 @@ TEST(GitSyncCommands, BuildGitPushArgumentsKeepsUpstreamsFlagOrder)
 
 TEST(GitSyncCommands, BuildGitPushArgumentsPairsForceIfIncludesWithForceWithLease)
 {
-	GitPushOptions options;
-	options.forcePushMode = EGitForcePushMode::ForceWithLeaseIfIncludes;
 
-	EXPECT_EQ(Arguments({ L"push", L"--force-with-lease", L"--force-if-includes" }), BuildGitPushArguments(options));
+	EXPECT_EQ(Arguments({ L"push", L"--force-with-lease", L"--force-if-includes" }), BuildGitPushArguments({ .forcePushMode = EGitForcePushMode::ForceWithLeaseIfIncludes }));
 
-	options.forcePushMode = EGitForcePushMode::ForceWithLease;
-	EXPECT_EQ(Arguments({ L"push", L"--force-with-lease" }), BuildGitPushArguments(options));
+	EXPECT_EQ(Arguments({ L"push", L"--force-with-lease" }), BuildGitPushArguments({ .forcePushMode = EGitForcePushMode::ForceWithLease }));
 
-	options.forcePushMode = EGitForcePushMode::Force;
-	EXPECT_EQ(Arguments({ L"push", L"--force" }), BuildGitPushArguments(options));
+	EXPECT_EQ(Arguments({ L"push", L"--force" }), BuildGitPushArguments({ .forcePushMode = EGitForcePushMode::Force }));
 }
 
 TEST(GitSyncCommands, BuildGitPushArgumentsOmitsEmptyOperands)
@@ -463,8 +437,7 @@ TEST(GitSyncCommands, DescribeGitSyncFailurePrefersTheLastLineWhenGitAlsoWroteSt
 
 TEST(GitSyncCommands, DescribeGitSyncFailureDefersToTheSharedRendererWhenGitNeverRan)
 {
-	GitExecutionResult result;
-	result.status = EGitExecutionStatus::GitUnavailable;
+	const GitExecutionResult result{ EGitExecutionStatus::GitUnavailable };
 
 	const auto failure = DescribeGitSyncFailure(EGitSyncFailureReason::Other, result);
 
@@ -481,9 +454,9 @@ TEST(GitSyncCommands, DescribeGitSyncFailureDefersToTheSharedRendererWhenGitNeve
 	EXPECT_EQ(L"Git missing: install it and restart.", DescribeGitFailure(result, localized));
 	EXPECT_EQ(1, resolverCalls);
 
-	result.status = EGitExecutionStatus::LaunchFailed;
+	const GitExecutionResult failedLaunch{ EGitExecutionStatus::LaunchFailed };
 	resolverCalls = 0;
-	EXPECT_EQ(L"Git could not be started.", DescribeGitFailure(result, localized));
+	EXPECT_EQ(L"Git could not be started.", DescribeGitFailure(failedLaunch, localized));
 	EXPECT_EQ(0, resolverCalls);
 }
 
@@ -509,12 +482,7 @@ TEST(GitSyncCommands, SplitGitUpstreamSplitsAtTheFirstSlash)
 
 TEST(GitSyncCommands, BuildGitSyncRepositoryStateCarriesTheDivergenceAndUpstream)
 {
-	GitScmState scm;
-	scm.repository = true;
-	scm.branch = L"main";
-	scm.upstream = L"origin/main";
-	scm.ahead = 2;
-	scm.behind = 3;
+	const GitScmState scm{ true, L"main", {}, L"origin/main", 2, 3, {} };
 
 	const auto state = BuildGitSyncRepositoryState(scm, { Remote(L"origin", L"f", L"p") });
 
@@ -524,13 +492,17 @@ TEST(GitSyncCommands, BuildGitSyncRepositoryStateCarriesTheDivergenceAndUpstream
 	EXPECT_EQ(2, state.ahead);
 	EXPECT_EQ(3, state.behind);
 	EXPECT_TRUE(state.HasUpstream());
+	EXPECT_EQ(2, BuildGitSyncRepositoryState(scm, {}, true).ahead);
+	const GitScmState tracked{ true, L"main", {}, L"origin/main", 0, 3, {} };
+	EXPECT_EQ(1, BuildGitSyncRepositoryState(tracked, {}, true).ahead);
+	EXPECT_EQ(0, BuildGitSyncRepositoryState(tracked, {}).ahead);
+	const GitScmState untracked{ true, L"main", {}, {}, 0, 3, {} };
+	EXPECT_EQ(0, BuildGitSyncRepositoryState(untracked, {}, true).ahead);
 }
 
 TEST(GitSyncCommands, BuildGitSyncRepositoryStateLeavesANonRepositoryEmpty)
 {
-	GitScmState scm;
-	scm.branch = L"main";
-	scm.upstream = L"origin/main";
+	const GitScmState scm{ false, L"main", {}, L"origin/main", 0, 0, {} };
 
 	const auto state = BuildGitSyncRepositoryState(scm, { Remote(L"origin", L"f", L"p") });
 
@@ -540,9 +512,7 @@ TEST(GitSyncCommands, BuildGitSyncRepositoryStateLeavesANonRepositoryEmpty)
 
 TEST(GitSyncCommands, BuildGitSyncRepositoryStateTreatsADetachedHeadAsUntracked)
 {
-	GitScmState scm;
-	scm.repository = true;
-	scm.commit = L"1234567";
+	const GitScmState scm{ true, {}, L"1234567", {}, 0, 0, {} };
 
 	const auto state = BuildGitSyncRepositoryState(scm, {});
 
@@ -556,12 +526,12 @@ TEST(GitSyncCommands, BuildGitSyncRepositoryStateTreatsADetachedHeadAsUntracked)
 
 TEST(GitSyncCommands, BuildFetchRemotePickItemsMovesTheUpstreamRemoteToTheFront)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"main";
-	state.upstreamRemote = L"upstream";
-	state.upstreamName = L"main";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
-	state.remotes.push_back(Remote(L"upstream", L"u-fetch", L"u-push"));
+	const GitSyncRepositoryState state{
+		.headName = L"main",
+		.upstreamRemote = L"upstream",
+		.upstreamName = L"main",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push"), Remote(L"upstream", L"u-fetch", L"u-push") },
+	};
 
 	const auto items = BuildFetchRemotePickItems(state);
 
@@ -575,8 +545,9 @@ TEST(GitSyncCommands, BuildFetchRemotePickItemsMovesTheUpstreamRemoteToTheFront)
 
 TEST(GitSyncCommands, SuppliedTextResolverLocalizesFetchAllRemoteLabel)
 {
-	GitSyncRepositoryState state;
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
+	const GitSyncRepositoryState state{
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push") },
+	};
 	const GitRefTextResolver text = [](std::string_view key, std::wstring_view) -> std::wstring {
 		if (key == "GitFetchAllRemotes") return L"Localized fetch all";
 		return std::wstring{};
@@ -591,10 +562,10 @@ TEST(GitSyncCommands, BuildPublishRemotePickItemsOffersEveryRemoteIncludingARead
 {
 	// Upstream's publish pick does not filter by push URL, so the row stays and
 	// git reports the refusal instead of the remote silently disappearing.
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
-	state.remotes.push_back(Remote(L"mirror", L"m-fetch", L""));
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push"), Remote(L"mirror", L"m-fetch", L"") },
+	};
 
 	const auto items = BuildPublishRemotePickItems(state);
 
@@ -656,8 +627,10 @@ TEST(GitSyncCommands, RunGitFetchDoesNotAskWhenThereIsOnlyOneRemote)
 
 TEST(GitSyncCommands, RunGitFetchAsksWhichRemoteWhenThereIsMoreThanOne)
 {
-	auto state = TrackedState();
-	state.remotes.push_back(Remote(L"upstream", L"u-fetch", L"u-push"));
+	const auto state = TrackedState(L"main", 1, {
+		Remote(L"origin", L"https://example.invalid/r.git", L"https://example.invalid/r.git"),
+		Remote(L"upstream", L"u-fetch", L"u-push"),
+	});
 
 	FakeGit git;
 	git.picks.push_back(std::size_t{ 1 });
@@ -674,8 +647,10 @@ TEST(GitSyncCommands, RunGitFetchAsksWhichRemoteWhenThereIsMoreThanOne)
 
 TEST(GitSyncCommands, RunGitFetchReachesTheAllScopeThroughTheFetchAllRow)
 {
-	auto state = TrackedState();
-	state.remotes.push_back(Remote(L"upstream", L"u-fetch", L"u-push"));
+	const auto state = TrackedState(L"main", 1, {
+		Remote(L"origin", L"https://example.invalid/r.git", L"https://example.invalid/r.git"),
+		Remote(L"upstream", L"u-fetch", L"u-push"),
+	});
 
 	FakeGit git;
 	git.picks.push_back(std::size_t{ 2 });
@@ -688,8 +663,10 @@ TEST(GitSyncCommands, RunGitFetchReachesTheAllScopeThroughTheFetchAllRow)
 
 TEST(GitSyncCommands, RunGitFetchCancelsOnADismissedPick)
 {
-	auto state = TrackedState();
-	state.remotes.push_back(Remote(L"upstream", L"u-fetch", L"u-push"));
+	const auto state = TrackedState(L"main", 1, {
+		Remote(L"origin", L"https://example.invalid/r.git", L"https://example.invalid/r.git"),
+		Remote(L"upstream", L"u-fetch", L"u-push"),
+	});
 
 	FakeGit git;
 	git.picks.push_back(std::nullopt);
@@ -701,8 +678,7 @@ TEST(GitSyncCommands, RunGitFetchCancelsOnADismissedPick)
 TEST(GitSyncCommands, RunGitFetchAppliesPruneOnFetchWithoutDoublingAnExplicitPrune)
 {
 	FakeGit git;
-	auto context = git.Context();
-	context.configuration.pruneOnFetch = true;
+	const auto context = git.Context({ .pruneOnFetch = true });
 
 	EXPECT_TRUE(RunGitFetch(context, TrackedState(), EGitFetchScope::Prune).Succeeded());
 
@@ -743,8 +719,7 @@ TEST(GitSyncCommands, AutoStashAppliesToPullAndSyncOnlyDuringIntegration)
 		for (const bool rebase : { false, true }) {
 			FakeGit git;
 			git.responses = { Ok(), Ok("git version 2.27.0.windows.1\n"), Ok(), Ok() };
-			auto context = git.Context();
-			context.configuration.autoStash = true;
+			const auto context = git.Context({ .autoStash = true });
 			const auto result = sync ? RunGitSync(context, TrackedState(), rebase)
 				: RunGitPull(context, TrackedState(), rebase);
 			ASSERT_TRUE(result.Succeeded());
@@ -765,8 +740,7 @@ TEST(GitSyncCommands, AutoStashNeverPopsAnUnownedStashOnOldOrUnrecognizedGit)
 	for (const auto* version : { "git version 2.26.3\n", "unknown\n" }) {
 		FakeGit git;
 		git.responses = { Ok(), Ok(version), Ok("M  staged.txt\n") };
-		auto context = git.Context();
-		context.configuration.autoStash = true;
+		const auto context = git.Context({ .autoStash = true });
 		const auto result = RunGitPull(context, TrackedState(), false);
 		EXPECT_EQ(EGitSyncFailureReason::DirtyWorkTree, result.failure.reason);
 		EXPECT_EQ(EGitSyncRecovery::CleanWorkingTree, result.failure.recovery);
@@ -777,8 +751,7 @@ TEST(GitSyncCommands, AutoStashNeverPopsAnUnownedStashOnOldOrUnrecognizedGit)
 	}
 	FakeGit git;
 	git.responses = { Ok(), Ok("git version 2.9.1\n"), Ok() };
-	auto context = git.Context();
-	context.configuration.autoStash = true;
+	const auto context = git.Context({ .autoStash = true });
 	ASSERT_TRUE(RunGitPull(context, TrackedState(), false).Succeeded());
 	ASSERT_EQ(4U, git.invocations.size());
 	EXPECT_EQ(Arguments({ L"pull", L"--tags", L"origin", L"main" }), git.invocations.back());
@@ -790,8 +763,7 @@ TEST(GitSyncCommands, AutoStashUnresolvedOrUnreadableIndexPreventsSyncPush)
 		FakeGit git;
 		git.responses = { Ok(), Ok("git version 2.44.0\n"), Ok(),
 			conflict ? Ok("100644 deadbeef 1\tconflict.txt") : Failure("could not read index") };
-		auto context = git.Context();
-		context.configuration.autoStash = true;
+		const auto context = git.Context({ .autoStash = true });
 		const auto result = RunGitSync(context, TrackedState(), true);
 		EXPECT_EQ(EGitSyncCommandStatus::Failed, result.status);
 		ASSERT_EQ(4U, git.invocations.size());
@@ -847,9 +819,7 @@ protected:
 
 	GitExecutionResult Git(const std::filesystem::path& directory, const Arguments& args) const
 	{
-		GitExecutionRequest request;
-		request.workingDirectory = directory.wstring();
-		request.arguments = {
+		Arguments arguments{
 			L"-c", L"user.name=SakuraTest", L"-c", L"user.email=test.invalid",
 			L"-c", L"core.hooksPath=" + (m_root / L"no-hooks").wstring(),
 			L"-c", L"core.autocrlf=false", L"-c", L"commit.gpgSign=false",
@@ -857,15 +827,15 @@ protected:
 			L"-c", L"merge.autoStash=false", L"-c", L"rebase.autoStash=false",
 			L"-c", L"protocol.allow=never", L"-c", L"protocol.file.allow=always",
 		};
-		request.arguments.insert(request.arguments.end(), args.begin(), args.end());
-		return RunGit(request, nullptr);
+		arguments.insert(arguments.end(), args.begin(), args.end());
+		return RunGit({ .workingDirectory = directory.wstring(), .arguments = std::move(arguments) }, nullptr);
 	}
 
 	std::string Output(const std::filesystem::path& directory, const Arguments& args) const
 	{
 		const auto result = Git(directory, args);
-		EXPECT_TRUE(result.Succeeded()) << result.standardError;
-		return { result.standardOutput.begin(), result.standardOutput.end() };
+		EXPECT_TRUE(result.Succeeded()) << result.StandardError();
+		return std::string(result.OutputBytes());
 	}
 
 	void Write(const std::filesystem::path& directory, const std::string& contents) const
@@ -882,16 +852,15 @@ protected:
 		ASSERT_TRUE(Git(m_seed, { L"push", m_remote.wstring(), L"HEAD:refs/heads/main" }).Succeeded());
 	}
 
-	GitSyncCommandContext Context()
+	GitSyncCommandContext Context(bool autoStash = false)
 	{
-		GitSyncCommandContext context;
-		context.configuration.confirmSync = false;
-		context.configuration.ignoreRebaseWarning = true;
-		context.run = [this](const Arguments& args) {
-			if (args.front() == L"push") ++m_pushes;
-			return Git(m_checkout, args);
+		return {
+			.run = [this](const Arguments& args) {
+				if (args.front() == L"push") ++m_pushes;
+				return Git(m_checkout, args);
+			},
+			.configuration = { .confirmSync = false, .ignoreRebaseWarning = true, .autoStash = autoStash },
 		};
-		return context;
 	}
 
 	std::filesystem::path m_root;
@@ -904,19 +873,18 @@ protected:
 
 TEST_F(GitAutoStashIntegration, PullUsesOnlyOptedInAutoStashAndPreservesPriorStashOnFailure)
 {
-	auto context = Context();
+	const auto defaults = Context();
 	ASSERT_NO_FATAL_FAILURE(Write(m_checkout, "start\n1\n2\n3\n4\n5\n6\n7\n8\nlocal\n"));
 	const auto before = Output(m_checkout, { L"diff" });
 	ASSERT_FALSE(before.empty());
-	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, TrackedState(), false).status);
-	context.configuration.autoStash = false;
-	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, TrackedState(), true).status);
+	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(defaults, TrackedState(), false).status);
+	const auto disabled = Context(false);
+	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(disabled, TrackedState(), true).status);
 	EXPECT_EQ(before, Output(m_checkout, { L"diff" }));
 	EXPECT_EQ(m_prior, Output(m_checkout, { L"rev-parse", L"refs/stash" }));
 
-	context.configuration.autoStash = true;
-	auto missing = TrackedState();
-	missing.upstreamName = L"missing";
+	const auto context = Context(true);
+	const auto missing = TrackedState(L"missing");
 	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, missing, false).status);
 	EXPECT_EQ(before, Output(m_checkout, { L"diff" }));
 	const auto result = RunGitPull(context, TrackedState(), false);
@@ -928,8 +896,7 @@ TEST_F(GitAutoStashIntegration, PullUsesOnlyOptedInAutoStashAndPreservesPriorSta
 
 TEST_F(GitAutoStashIntegration, RebaseSyncRestoresTrackedEditsBeforePushing)
 {
-	auto context = Context();
-	context.configuration.autoStash = true;
+	const auto context = Context(true);
 	std::ofstream(m_checkout / L"extra.txt") << "local commit";
 	ASSERT_TRUE(Git(m_checkout, { L"add", L"-f", L"extra.txt" }).Succeeded());
 	ASSERT_TRUE(Git(m_checkout, { L"commit", L"-m", L"local" }).Succeeded());
@@ -945,8 +912,7 @@ TEST_F(GitAutoStashIntegration, RebaseSyncRestoresTrackedEditsBeforePushing)
 
 TEST_F(GitAutoStashIntegration, RestoreConflictKeepsLocalAndEarlierStashesAndStopsSync)
 {
-	auto context = Context();
-	context.configuration.autoStash = true;
+	const auto context = Context(true);
 	const std::string local = "local\n1\n2\n3\n4\n5\n6\n7\n8\nend\n";
 	ASSERT_NO_FATAL_FAILURE(Write(m_checkout, local));
 	const auto result = RunGitSync(context, TrackedState(), false);
@@ -978,8 +944,7 @@ TEST(GitSyncCommands, RunGitPullAsksBeforePullingIntoAPossiblyRebasedBranch)
 TEST(GitSyncCommands, RunGitPullFetchesEveryRemoteFirstWhenFetchOnPullIsSet)
 {
 	FakeGit git;
-	auto context = git.Context();
-	context.configuration.fetchOnPull = true;
+	const auto context = git.Context({ .fetchOnPull = true });
 
 	EXPECT_TRUE(RunGitPull(context, TrackedState(), true).Succeeded());
 
@@ -999,9 +964,10 @@ TEST(GitSyncCommands, RunGitPushSendsTheExplicitRefspecForATrackedBranch)
 
 TEST(GitSyncCommands, RunGitPushOffersToPublishWhenGitReportsNoUpstream)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push") },
+	};
 
 	FakeGit git;
 	git.responses.push_back(Failure("fatal: The current branch topic has no upstream branch.\n"));
@@ -1019,9 +985,10 @@ TEST(GitSyncCommands, RunGitPushOffersToPublishWhenGitReportsNoUpstream)
 
 TEST(GitSyncCommands, RunGitPushDoesNotPublishWhenTheConfirmationIsDismissed)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push") },
+	};
 
 	FakeGit git;
 	git.responses.push_back(Failure("fatal: The current branch topic has no upstream branch.\n"));
@@ -1033,8 +1000,9 @@ TEST(GitSyncCommands, RunGitPushDoesNotPublishWhenTheConfirmationIsDismissed)
 
 TEST(GitSyncCommands, RunGitPushDeclinesADetachedHead)
 {
-	GitSyncRepositoryState state;
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
+	const GitSyncRepositoryState state{
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push") },
+	};
 
 	FakeGit git;
 	const auto result = RunGitPush(git.Context(), state);
@@ -1070,8 +1038,7 @@ TEST(GitSyncCommands, RunGitSyncCancelsWithoutTouchingGitWhenTheConfirmationIsDe
 
 TEST(GitSyncCommands, RunGitSyncSkipsThePushHalfForAReadOnlyRemote)
 {
-	auto state = TrackedState();
-	state.remotes[0] = Remote(L"origin", L"o-fetch", L"");
+	const auto state = TrackedState(L"main", 1, { Remote(L"origin", L"o-fetch", L"") });
 
 	FakeGit git;
 	const auto result = RunGitSync(git.Context(), state, false);
@@ -1086,8 +1053,7 @@ TEST(GitSyncCommands, RunGitSyncSkipsThePushHalfForAReadOnlyRemote)
 
 TEST(GitSyncCommands, RunGitSyncSkipsThePushHalfWhenTheBranchIsNotAhead)
 {
-	auto state = TrackedState();
-	state.ahead = 0;
+	const auto state = TrackedState(L"main", 0);
 
 	FakeGit git;
 	const auto result = RunGitSync(git.Context(), state, false);
@@ -1098,9 +1064,10 @@ TEST(GitSyncCommands, RunGitSyncSkipsThePushHalfWhenTheBranchIsNotAhead)
 
 TEST(GitSyncCommands, RunGitSyncDegradesToAPushWhenTheBranchHasNoUpstream)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push") },
+	};
 
 	FakeGit git;
 	EXPECT_TRUE(RunGitSync(git.Context(), state, false).Succeeded());
@@ -1123,8 +1090,7 @@ TEST(GitSyncCommands, RunGitSyncDeclinesADetachedHead)
 TEST(GitSyncCommands, RunGitSyncCarriesFollowTagsWhenConfigured)
 {
 	FakeGit git;
-	auto context = git.Context();
-	context.configuration.followTagsWhenSync = true;
+	const auto context = git.Context({ .followTagsWhenSync = true });
 
 	EXPECT_TRUE(RunGitSync(context, TrackedState(), true).Succeeded());
 
@@ -1148,9 +1114,10 @@ TEST(GitSyncCommands, RunGitSyncStopsAtAFailedPullWithoutPushing)
 
 TEST(GitSyncCommands, RunGitPublishPushesWithUpstreamToTheOnlyRemote)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push") },
+	};
 
 	FakeGit git;
 	EXPECT_TRUE(RunGitPublish(git.Context(), state).Succeeded());
@@ -1162,10 +1129,10 @@ TEST(GitSyncCommands, RunGitPublishPushesWithUpstreamToTheOnlyRemote)
 
 TEST(GitSyncCommands, RunGitPublishAsksWhichRemoteWhenThereIsMoreThanOne)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
-	state.remotes.push_back(Remote(L"origin", L"o-fetch", L"o-push"));
-	state.remotes.push_back(Remote(L"fork", L"f-fetch", L"f-push"));
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+		.remotes = { Remote(L"origin", L"o-fetch", L"o-push"), Remote(L"fork", L"f-fetch", L"f-push") },
+	};
 
 	FakeGit git;
 	git.picks.push_back(std::size_t{ 1 });
@@ -1180,8 +1147,9 @@ TEST(GitSyncCommands, RunGitPublishAsksWhichRemoteWhenThereIsMoreThanOne)
 
 TEST(GitSyncCommands, RunGitPublishWarnsWhenThereIsNoRemoteAtAll)
 {
-	GitSyncRepositoryState state;
-	state.headName = L"topic";
+	const GitSyncRepositoryState state{
+		.headName = L"topic",
+	};
 
 	FakeGit git;
 	const auto result = RunGitPublish(git.Context(), state);
@@ -1194,7 +1162,7 @@ TEST(GitSyncCommands, RunGitPublishWarnsWhenThereIsNoRemoteAtAll)
 
 TEST(GitSyncCommands, EveryCommandFailsClosedWithoutAnInvoker)
 {
-	GitSyncCommandContext context;
+	const GitSyncCommandContext context{};
 
 	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitFetch(context, TrackedState(), EGitFetchScope::Default).status);
 	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, TrackedState(), false).status);

@@ -5,6 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/commands/WorkbenchCommandRegistry.h"
 #include "workbench/commands/ExplorerCommandIds.h"
@@ -12,6 +14,8 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
+#include <mutex>
 #include <utility>
 
 namespace workbench::commands {
@@ -25,10 +29,10 @@ constexpr char kLocalWorkbenchReady[] = "workbenchReady && !remoteName";
 constexpr char kLinuxOrLocalReady[] = "workbenchReady && (!remoteName || remoteName == 'wsl' || remoteName == 'ssh-remote')";
 
 struct DebugCommandSpec {
-	std::string_view id;
-	std::string_view title;
-	std::string_view enablement;
-	std::uint32_t titleId{};
+	const std::string_view id;
+	const std::string_view title;
+	const std::string_view enablement;
+	const std::uint32_t titleId{};
 };
 
 // F5 starts only when inactive, but the palette may launch another session.
@@ -541,19 +545,23 @@ WorkbenchCommandDescriptor MakeApiCommandDescriptor(std::string id, std::string 
 	};
 }
 
-WorkbenchCommandDescriptor MakeGitDescriptor(std::string id, std::string title)
+enum class GitProvider { Local, Both, Remote };
+
+WorkbenchCommandDescriptor MakeGitDescriptor(std::string id, std::string title, GitProvider provider = GitProvider::Local)
 {
 	const auto slot = id + ".palette";
 	// A remote refresh must be able to obtain the first provider snapshot.
 	// Other entries start local-only until a Linux executor is bound.
 	const bool refresh = id == "git.refresh";
-	const auto when = std::string(kGitRepositoryWhenClause) + (refresh ? " || remoteName" : " && !remoteName");
+	const auto enabled = std::string(kGitRepositoryWhenClause)
+		+ (refresh ? " || remoteName" : provider == GitProvider::Remote ? " && remoteName" : "");
+	const auto when = !refresh && provider == GitProvider::Local ? enabled + " && !remoteName" : enabled;
 	return {
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
 		when,
-		refresh ? when : std::string(kGitRepositoryWhenClause),
+		enabled,
 		EWorkbenchCommandExecutorTarget::Editor,
 		{
 			{ EWorkbenchCommandSurface::CommandPalette, slot, std::nullopt },
@@ -758,7 +766,7 @@ WorkbenchCommandDescriptor MakeUpdateMenuDescriptor(
 //! simplification as the Explorer palette retitle.
 //!
 WorkbenchCommandDescriptor MakeTerminalTargetCommandDescriptor(
-	std::string id, std::string title, bool terminalMenu, bool keybinding)
+	std::string id, std::string title, bool terminalMenu, bool keybinding, bool remoteTask = false)
 {
 	// Rearranging existing terminals does not start a local task or shell.
 	const bool topology = id == kTerminalUnsplitCommandId || id == kTerminalJoinCommandId;
@@ -770,7 +778,7 @@ WorkbenchCommandDescriptor MakeTerminalTargetCommandDescriptor(
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		topology ? "workbenchReady" : kLocalWorkbenchReady,
+		topology || remoteTask ? "workbenchReady" : kLocalWorkbenchReady,
 		"workbenchReady",
 		EWorkbenchCommandExecutorTarget::Terminal,
 		std::move(bindings),
@@ -783,9 +791,10 @@ std::uint32_t ResolveBuiltinWorkbenchCommandTitleResourceId(std::string_view com
 {
 	// This is presentation metadata only: the registry never loads language resources,
 	// so model-only callers still observe stable identifiers and fallback titles.
-	for (const auto& command : kDebugCommands) {
-		if (commandId == command.id) return command.titleId;
-	}
+	const auto debug = std::ranges::find_if(kDebugCommands, [commandId](const auto& command) {
+		return commandId == command.id;
+	});
+	if (debug != std::end(kDebugCommands)) return debug->titleId;
 	static constexpr std::pair<std::string_view, std::uint32_t> kTitles[] = {
 		{"workbench.action.toggleSidebarVisibility", STR_WORKBENCH_COMMAND_TOGGLE_SIDEBAR},
 		{"workbench.action.toggleMaximizedPanel", STR_WORKBENCH_COMMAND_TOGGLE_MAXIMIZED_PANEL},
@@ -899,130 +908,261 @@ bool WorkbenchCommandRegistry::IsValidCommandId(std::string_view value) noexcept
 	return !value.empty() && value.size() <= kMaxWorkbenchCommandIdLength && value.find('\0') == std::string_view::npos;
 }
 
-WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::Register(
-	WorkbenchCommandDescriptor descriptor, WorkbenchCommandExecutor executor)
-{
-	if (!IsValidDescriptor(descriptor)) {
-		return { EWorkbenchCommandRegistrationStatus::Invalid, Revision() };
-	}
-	std::lock_guard lock(m_mutex);
-	const auto conflicts = [&](const WorkbenchCommandDescriptor& requested) {
-		for (const auto& [id, entry] : m_entries) {
-			(void)id;
-			for (const auto& registered : entry.descriptor.surfaceBindings) {
-				for (const auto& binding : requested.surfaceBindings) {
-					if (registered.surface == binding.surface && registered.slotId == binding.slotId) return true;
-					if (registered.legacyFunctionCode && binding.legacyFunctionCode
-						&& *registered.legacyFunctionCode == *binding.legacyFunctionCode) return true;
+class WorkbenchCommandRegistry::Entry final {
+public:
+	enum class Title { Builtin, Supplied };
+
+	// Resolve presentation metadata at construction. No lookup can change a
+	// published descriptor, including when the selected language changes.
+	Entry(const WorkbenchCommandDescriptor& source, WorkbenchCommandExecutor local,
+		WorkbenchCommandArgumentExecutor arguments, WorkbenchCommandExecutor remote = {},
+		WorkbenchCommandArgumentExecutor remoteArguments = {}, Title title = Title::Builtin)
+		: descriptor{ source.id, source.title, source.owner, source.whenClause, source.enablementClause,
+			source.executorTarget, source.surfaceBindings,
+			source.titleResourceId || title == Title::Supplied ? source.titleResourceId
+				: ResolveBuiltinWorkbenchCommandTitleResourceId(source.id) }
+		, executor(std::move(local)), argumentExecutor(std::move(arguments))
+		, remoteExecutor(std::move(remote)), remoteArgumentExecutor(std::move(remoteArguments)) {}
+
+	const WorkbenchCommandDescriptor descriptor;
+
+private:
+	friend class WorkbenchCommandRegistry;
+
+	//! At most one of the two is ever bound. A command with neither is the
+	//! sanctioned typed Unsupported boundary.
+	WorkbenchCommandExecutor executor;
+	WorkbenchCommandArgumentExecutor argumentExecutor;
+	//! Exclusive dispatch for a remote window. Never retry a local executor.
+	WorkbenchCommandExecutor remoteExecutor;
+	WorkbenchCommandArgumentExecutor remoteArgumentExecutor;
+};
+
+// Each index pins the immutable entry that owns its string views. Preallocate
+// all nodes before locking, then commit all three indexes as one revision.
+// Retired callbacks may reenter the registry, so release them after unlocking.
+class WorkbenchCommandRegistry::Catalog final {
+	using Record = std::shared_ptr<const Entry>;
+	using Slot = std::pair<EWorkbenchCommandSurface, std::string_view>;
+	using Commands = std::map<std::string_view, Record, std::less<>>;
+	using Slots = std::map<Slot, Record>;
+	using Aliases = std::map<std::int32_t, Record>;
+	using Status = EWorkbenchCommandRegistrationStatus;
+
+public:
+	[[nodiscard]] WorkbenchCommandRegistrationResult Publish(std::vector<Entry> batch)
+	{
+		Commands commands;
+		Slots slots;
+		Aliases aliases;
+		for (auto& candidate : batch) {
+			if (!IsValidDescriptor(candidate.descriptor)) return { Status::Invalid, Revision() };
+			const auto record = std::make_shared<const Entry>(std::move(candidate));
+			const auto& descriptor = record->descriptor;
+			if (!commands.emplace(descriptor.id, record).second) return { Status::Conflict, Revision() };
+			for (const auto& binding : descriptor.surfaceBindings) {
+				if (!slots.emplace(Slot{ binding.surface, binding.slotId }, record).second) {
+					return { Status::Conflict, Revision() };
+				}
+				// A menu and a keybinding for the same command may share an alias.
+				if (binding.legacyFunctionCode) {
+					const auto [it, inserted] = aliases.emplace(*binding.legacyFunctionCode, record);
+					if (!inserted && it->second != record) return { Status::Conflict, Revision() };
 				}
 			}
 		}
-		return false;
-	};
-	if (m_entries.contains(descriptor.id) || conflicts(descriptor)) {
-		return { EWorkbenchCommandRegistrationStatus::Conflict, m_revision };
+
+		std::lock_guard lock(m_mutex);
+		if (Overlaps(m_commands, commands) || Overlaps(m_slots, slots) || Overlaps(m_aliases, aliases)) {
+			return { Status::Conflict, m_revision };
+		}
+		m_commands.merge(commands);
+		m_slots.merge(slots);
+		m_aliases.merge(aliases);
+		return { Status::Succeeded, ++m_revision };
 	}
-	const std::string commandId = descriptor.id;
-	m_entries.emplace(commandId, Entry{ std::move(descriptor), std::move(executor), {} });
-	return { EWorkbenchCommandRegistrationStatus::Succeeded, ++m_revision };
+
+	[[nodiscard]] WorkbenchCommandRegistrationResult Remove(const WorkbenchCommandOwner& owner)
+	{
+		Commands retired;
+		std::lock_guard lock(m_mutex);
+		for (auto it = m_commands.begin(); it != m_commands.end();) {
+			const auto& descriptor = it->second->descriptor;
+			if (!(descriptor.owner == owner)) {
+				++it;
+				continue;
+			}
+			for (const auto& binding : descriptor.surfaceBindings) {
+				m_slots.erase(Slot{ binding.surface, binding.slotId });
+				if (binding.legacyFunctionCode) m_aliases.erase(*binding.legacyFunctionCode);
+			}
+			retired.insert(m_commands.extract(it++));
+		}
+		if (retired.empty()) return { Status::NotApplicable, m_revision };
+		return { Status::Succeeded, ++m_revision };
+	}
+
+	[[nodiscard]] Record Retain(std::string_view id)
+	{
+		std::lock_guard lock(m_mutex);
+		const auto found = m_commands.find(id);
+		return found != m_commands.end() ? found->second : nullptr;
+	}
+
+	[[nodiscard]] Record Resolve(EWorkbenchCommandSurface surface, std::string_view slotId)
+	{
+		std::lock_guard lock(m_mutex);
+		const auto found = m_slots.find(Slot{ surface, slotId });
+		return found != m_slots.end() ? found->second : nullptr;
+	}
+
+	[[nodiscard]] Record Resolve(std::int32_t functionCode)
+	{
+		std::lock_guard lock(m_mutex);
+		const auto found = m_aliases.find(functionCode);
+		return found != m_aliases.end() ? found->second : nullptr;
+	}
+
+	[[nodiscard]] std::vector<Record> Snapshot(EWorkbenchCommandSurface surface)
+	{
+		std::lock_guard lock(m_mutex);
+		std::vector<Record> records;
+		records.reserve(m_commands.size());
+		for (const auto& [id, record] : m_commands) {
+			const auto& bindings = record->descriptor.surfaceBindings;
+			if (std::any_of(bindings.begin(), bindings.end(), [surface](const auto& binding) {
+				return binding.surface == surface;
+			})) records.push_back(record);
+		}
+		return records;
+	}
+
+	[[nodiscard]] std::uint64_t Revision() noexcept
+	{
+		std::lock_guard lock(m_mutex);
+		return m_revision;
+	}
+
+private:
+	template<class Index>
+	static bool Overlaps(const Index& existing, const Index& additions)
+	{
+		return std::any_of(additions.begin(), additions.end(), [&](const auto& item) {
+			return existing.contains(item.first);
+		});
+	}
+
+	std::mutex m_mutex;
+	std::uint64_t m_revision{};
+	Commands m_commands;
+	Slots m_slots;
+	Aliases m_aliases;
+};
+
+WorkbenchCommandRegistry::WorkbenchCommandRegistry() : m_catalog(std::make_unique<Catalog>()) {}
+WorkbenchCommandRegistry::~WorkbenchCommandRegistry() = default;
+
+WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::Register(
+	const WorkbenchCommandDescriptor& descriptor, WorkbenchCommandExecutor executor)
+{
+	std::vector<Entry> batch;
+	batch.push_back(Entry{ descriptor, std::move(executor), {}, {}, {}, Entry::Title::Supplied });
+	return RegisterAtomicBatch(std::move(batch));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterWithArguments(
-	WorkbenchCommandDescriptor descriptor, WorkbenchCommandArgumentExecutor executor)
+	const WorkbenchCommandDescriptor& descriptor, WorkbenchCommandArgumentExecutor executor)
 {
-	if (!IsValidDescriptor(descriptor)) {
-		return { EWorkbenchCommandRegistrationStatus::Invalid, Revision() };
-	}
 	std::vector<Entry> batch;
-	batch.push_back(Entry{ std::move(descriptor), {}, std::move(executor) });
+	batch.push_back(Entry{ descriptor, {}, std::move(executor) });
 	return RegisterAtomicBatch(std::move(batch));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterBuiltinCommands(
-	WorkbenchBuiltinCommandExecutors executors)
+	const WorkbenchBuiltinCommandExecutors& executors)
 {
 	std::vector<Entry> builtins{
-		Entry{ MakeToggleSidebarDescriptor(), std::move(executors.toggleSidebarVisibility), {} },
-		Entry{ MakeToggleMaximizedPanelDescriptor(), std::move(executors.toggleMaximizedPanel), {} },
+		Entry{ MakeToggleSidebarDescriptor(), executors.toggleSidebarVisibility, {} },
+		Entry{ MakeToggleMaximizedPanelDescriptor(), executors.toggleMaximizedPanel, {} },
 		Entry{ MakeActivityBarLocationDescriptor(
 			"workbench.action.activityBarLocation.default", "Move Activity Bar to Side"),
-			std::move(executors.activityBarLocationDefault), {} },
+			executors.activityBarLocationDefault, {} },
 		Entry{ MakeActivityBarLocationDescriptor(
 			"workbench.action.activityBarLocation.top", "Move Activity Bar to Top"),
-			std::move(executors.activityBarLocationTop), {} },
+			executors.activityBarLocationTop, {} },
 		Entry{ MakeActivityBarLocationDescriptor(
 			"workbench.action.activityBarLocation.bottom", "Move Activity Bar to Bottom"),
-			std::move(executors.activityBarLocationBottom), {} },
-		Entry{ MakeExplorerDescriptor(), std::move(executors.showExplorer), {} },
-		Entry{ MakeExtensionsDescriptor(), std::move(executors.showExtensions), {} },
-		Entry{ MakeProblemsDescriptor(), std::move(executors.showProblems), {} },
-		Entry{ MakeOutputDescriptor(), std::move(executors.toggleOutput), {} },
+			executors.activityBarLocationBottom, {} },
+		Entry{ MakeExplorerDescriptor(), executors.showExplorer, {} },
+		Entry{ MakeExtensionsDescriptor(), executors.showExtensions, {} },
+		Entry{ MakeProblemsDescriptor(), executors.showProblems, {} },
+		Entry{ MakeOutputDescriptor(), executors.toggleOutput, {} },
 		Entry{ {
 			"workbench.action.remote.showMenu", "Remote: Show Remote Menu", kBuiltinOwner,
 			"workbenchReady", "workbenchReady", EWorkbenchCommandExecutorTarget::Layout,
 			{{ EWorkbenchCommandSurface::CommandPalette, "workbench.action.remote.showMenu.palette", std::nullopt }}
-		}, std::move(executors.remoteMenu), {} },
-		Entry{ MakeShowCommandsDescriptor(), std::move(executors.showCommands), {} },
-		Entry{ MakeOpenSettingsDescriptor(), std::move(executors.openSettings), {} },
-		Entry{ MakeOpenFolderDescriptor(), std::move(executors.openFolder), {} },
-		Entry{ MakeOpenGlobalKeybindingsDescriptor(), std::move(executors.openGlobalKeybindings), {} },
-		Entry{ MakeColorThemeDescriptor(), std::move(executors.selectTheme), {} },
-		Entry{ MakeNewUntitledFileDescriptor(), std::move(executors.newUntitledFile), {} },
-		Entry{ MakeNewWindowDescriptor(), std::move(executors.newWindow), {} },
+		}, executors.remoteMenu, {} },
+		Entry{ MakeShowCommandsDescriptor(), executors.showCommands, {} },
+		Entry{ MakeOpenSettingsDescriptor(), executors.openSettings, {} },
+		Entry{ MakeOpenFolderDescriptor(), executors.openFolder, {} },
+		Entry{ MakeOpenGlobalKeybindingsDescriptor(), executors.openGlobalKeybindings, {} },
+		Entry{ MakeColorThemeDescriptor(), executors.selectTheme, {} },
+		Entry{ MakeNewUntitledFileDescriptor(), executors.newUntitledFile, {} },
+		Entry{ MakeNewWindowDescriptor(), executors.newWindow, {} },
 		Entry{ MakeOpenFileDescriptor(static_cast<bool>(executors.remoteOpenFile)),
-			std::move(executors.openFile), {}, std::move(executors.remoteOpenFile) },
-		Entry{ MakeOpenWorkspaceDescriptor(), std::move(executors.openWorkspace), {} },
-		Entry{ MakeOpenRecentDescriptor(), std::move(executors.openRecent), {} },
-		Entry{ MakeClearRecentFilesDescriptor(), std::move(executors.clearRecentFiles), {} },
-		Entry{ MakeAddRootFolderDescriptor(), std::move(executors.addRootFolder), {} },
-		Entry{ MakeSaveWorkspaceAsDescriptor(), std::move(executors.saveWorkspaceAs), {} },
-		Entry{ MakeDuplicateWorkspaceDescriptor(), std::move(executors.duplicateWorkspaceInNewWindow), {} },
-		Entry{ MakeSaveDescriptor(), std::move(executors.save), {} },
+			executors.openFile, {}, executors.remoteOpenFile },
+		Entry{ MakeOpenWorkspaceDescriptor(), executors.openWorkspace, {} },
+		Entry{ MakeOpenRecentDescriptor(), executors.openRecent, {} },
+		Entry{ MakeClearRecentFilesDescriptor(), executors.clearRecentFiles, {} },
+		Entry{ MakeAddRootFolderDescriptor(), executors.addRootFolder, {} },
+		Entry{ MakeSaveWorkspaceAsDescriptor(), executors.saveWorkspaceAs, {} },
+		Entry{ MakeDuplicateWorkspaceDescriptor(), executors.duplicateWorkspaceInNewWindow, {} },
+		Entry{ MakeSaveDescriptor(), executors.save, {} },
 		Entry{ MakeSaveAsDescriptor(static_cast<bool>(executors.remoteSaveAs)),
-			std::move(executors.saveAs), {}, std::move(executors.remoteSaveAs) },
-		Entry{ MakeSaveAllDescriptor(), std::move(executors.saveAll), {} },
-		Entry{ MakeRevertDescriptor(), std::move(executors.revert), {} },
-		Entry{ MakeCloseActiveEditorDescriptor(), std::move(executors.closeActiveEditor), {} },
-		Entry{ MakeCloseFolderDescriptor(), std::move(executors.closeFolder), {} },
-		Entry{ MakeCloseWindowDescriptor(), std::move(executors.closeWindow), {} },
-		Entry{ MakeQuitDescriptor(), std::move(executors.quit), {} },
-		Entry{ MakeShowNotificationsDescriptor(), std::move(executors.showNotifications), {} },
-		Entry{ MakeHideNotificationsDescriptor(), std::move(executors.hideNotifications), {} },
-		Entry{ MakeToggleStatusbarDescriptor(), std::move(executors.toggleStatusbarVisibility), {} },
+			executors.saveAs, {}, executors.remoteSaveAs },
+		Entry{ MakeSaveAllDescriptor(), executors.saveAll, {} },
+		Entry{ MakeRevertDescriptor(), executors.revert, {} },
+		Entry{ MakeCloseActiveEditorDescriptor(), executors.closeActiveEditor, {} },
+		Entry{ MakeCloseFolderDescriptor(), executors.closeFolder, {} },
+		Entry{ MakeCloseWindowDescriptor(), executors.closeWindow, {} },
+		Entry{ MakeQuitDescriptor(), executors.quit, {} },
+		Entry{ MakeShowNotificationsDescriptor(), executors.showNotifications, {} },
+		Entry{ MakeHideNotificationsDescriptor(), executors.hideNotifications, {} },
+		Entry{ MakeToggleStatusbarDescriptor(), executors.toggleStatusbarVisibility, {} },
 		Entry{ MakeDocumentPreviewDescriptor("latex-workshop.build", "LaTeX Workshop: Build LaTeX project", false),
-			std::move(executors.texBuild), {} },
+			executors.texBuild, {} },
 		Entry{ MakeDocumentPreviewDescriptor("latex-workshop.view", "LaTeX Workshop: View LaTeX PDF", false),
-			std::move(executors.texView), {} },
+			executors.texView, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.showPreview", "Markdown: Open Preview", false),
-			std::move(executors.markdownShowPreview), {} },
+			executors.markdownShowPreview, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.showPreviewToSide", "Markdown: Open Preview to the Side", true),
-			std::move(executors.markdownShowPreviewToSide), {} },
+			executors.markdownShowPreviewToSide, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.showLockedPreviewToSide", "Markdown: Open Locked Preview to the Side", false),
-			std::move(executors.markdownShowLockedPreviewToSide), {} },
+			executors.markdownShowLockedPreviewToSide, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.showSource", "Markdown: Show Source", false),
-			std::move(executors.markdownShowSource), {} },
+			executors.markdownShowSource, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.showPreviewSecuritySelector", "Markdown: Change Preview Security Settings", false),
-			std::move(executors.markdownShowPreviewSecuritySelector), {} },
+			executors.markdownShowPreviewSecuritySelector, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.preview.refresh", "Markdown: Refresh Preview", false),
-			std::move(executors.markdownPreviewRefresh), {} },
+			executors.markdownPreviewRefresh, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.preview.toggleLock", "Markdown: Toggle Locked Preview", false),
-			std::move(executors.markdownPreviewToggleLock), {} },
+			executors.markdownPreviewToggleLock, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.reopenAsPreview", "Markdown: Reopen with Preview", false),
-			std::move(executors.markdownReopenAsPreview), {} },
+			executors.markdownReopenAsPreview, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.reopenAsSource", "Markdown: Reopen with Text Editor", false),
-			std::move(executors.markdownReopenAsSource), {} },
+			executors.markdownReopenAsSource, {} },
 		Entry{ MakeDocumentPreviewDescriptor("markdown.togglePreview", "Markdown: Toggle Preview", true),
-			std::move(executors.markdownTogglePreview), {} },
+			executors.markdownTogglePreview, {} },
 		// Titles are upstream's own `ApiCommand` descriptions, verbatim.
 		Entry{ MakeApiCommandDescriptor("vscode.diff",
 				   "Opens the provided resources in the diff editor to compare their contents.",
 				   static_cast<bool>(executors.remoteVscodeDiff)),
-			{}, std::move(executors.vscodeDiff), {}, std::move(executors.remoteVscodeDiff) },
+			{}, executors.vscodeDiff, {}, executors.remoteVscodeDiff },
 		Entry{ MakeApiCommandDescriptor("vscode.open", "Opens the provided resource in the editor.",
 				   static_cast<bool>(executors.remoteVscodeOpen)),
-			{}, std::move(executors.vscodeOpen), {}, std::move(executors.remoteVscodeOpen) },
+			{}, executors.vscodeOpen, {}, executors.remoteVscodeOpen },
 		Entry{ MakeApiCommandDescriptor("vscode.openFolder", "Opens a folder as a workspace."),
-			{}, std::move(executors.vscodeOpenFolder) },
+			{}, executors.vscodeOpenFolder },
 	};
 	for (const auto& command : kDebugCommands) {
 		const std::string id(command.id);
@@ -1047,7 +1187,7 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterBuiltinComm
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterGitCommands(
-	WorkbenchGitCommandExecutors executors)
+	const WorkbenchGitCommandExecutors& executors)
 {
 	// Command IDs, contribution shapes, and enablement follow upstream. The
 	// descriptor keeps its English fallback while the composition root resolves
@@ -1062,66 +1202,62 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterGitCommands
 	// `command.fetchAll`, `command.pull`, `command.pullRebase`, `command.push`,
 	// `command.sync`, `command.syncRebase`, `command.publish`), prefixed with the
 	// `Git` category `package.json` declares for every one of them.
+	// Only these explicit dual-provider bindings may dispatch to Linux.
+	// Resource arguments supplied by a local extension must never name Linux operands.
+	const auto gitCommand = [&](std::string id, std::string title, WorkbenchCommandExecutor local,
+		WorkbenchCommandArgumentExecutor arguments) {
+		WorkbenchCommandExecutor remote;
+		if (const auto& run = executors.remoteGit) remote = [run, id] { return run(id); };
+		const auto provider = remote ? GitProvider::Both : GitProvider::Local;
+		return Entry{ MakeGitDescriptor(std::move(id), std::move(title), provider),
+			std::move(local), std::move(arguments), std::move(remote) };
+	};
 	std::vector<Entry> commands{
 		Entry{ MakeGitAlwaysAvailableDescriptor("git.init", "Git: Initialize Repository"),
-			{}, std::move(executors.init) },
-		Entry{ MakeGitAlwaysAvailableDescriptor("git.clone", "Git: Clone"), std::move(executors.clone), {} },
+			{}, executors.init },
+		Entry{ MakeGitAlwaysAvailableDescriptor("git.clone", "Git: Clone"), executors.clone, {} },
 		Entry{ MakeGitAlwaysAvailableDescriptor("git.cloneRecursive", "Git: Clone (Recursive)"),
-			std::move(executors.cloneRecursive), {} },
-		Entry{ MakeGitDescriptor("git.checkout", "Git: Checkout to..."), std::move(executors.checkout), {} },
+			executors.cloneRecursive, {} },
+		gitCommand("git.checkout", "Git: Checkout to...", executors.checkout, {}),
 		Entry{ MakeGitDescriptor("git.checkoutDetached", "Git: Checkout to (Detached)..."),
-			std::move(executors.checkoutDetached), {} },
-		Entry{ MakeGitDescriptor("git.branch", "Git: Create Branch..."), std::move(executors.branch), {} },
-		Entry{ MakeGitDescriptor("git.branchFrom", "Git: Create Branch From..."), std::move(executors.branchFrom), {} },
-		Entry{ MakeGitDescriptor("git.openChange", "Git: Open Changes"), {}, std::move(executors.openChange) },
-		Entry{ MakeGitDescriptor("git.stage", "Git: Stage Changes"), {}, std::move(executors.stage) },
-		Entry{ MakeGitDescriptor("git.stageAll", "Git: Stage All Changes"), std::move(executors.stageAll), {} },
-		Entry{ MakeGitDescriptor("git.unstage", "Git: Unstage Changes"), {}, std::move(executors.unstage) },
-		Entry{ MakeGitDescriptor("git.unstageAll", "Git: Unstage All Changes"), std::move(executors.unstageAll), {} },
-		Entry{ MakeGitDescriptor("git.clean", "Git: Discard Changes"), {}, std::move(executors.clean) },
-		Entry{ MakeGitDescriptor("git.cleanAll", "Git: Discard All Changes"), std::move(executors.cleanAll), {} },
-		Entry{ MakeGitDescriptor("git.commit", "Git: Commit"), {}, std::move(executors.commit) },
-		Entry{ MakeGitDescriptor("git.commitAmend", "Git: Amend Commit"), std::move(executors.commitAmend), {} },
-		Entry{ MakeGitDescriptor("git.undoCommit", "Git: Undo Last Commit"), std::move(executors.undoCommit), {} },
+			executors.checkoutDetached, {} },
+		gitCommand("git.branch", "Git: Create Branch...", executors.branch, {}),
+		Entry{ MakeGitDescriptor("git.branchFrom", "Git: Create Branch From..."), executors.branchFrom, {} },
+		gitCommand("git.openChange", "Git: Open Changes", {}, executors.openChange),
+		gitCommand("git.stage", "Git: Stage Changes", {}, executors.stage),
+		Entry{ MakeGitDescriptor("git.stageAll", "Git: Stage All Changes"), executors.stageAll, {} },
+		gitCommand("git.unstage", "Git: Unstage Changes", {}, executors.unstage),
+		Entry{ MakeGitDescriptor("git.unstageAll", "Git: Unstage All Changes"), executors.unstageAll, {} },
+		Entry{ MakeGitDescriptor("git.clean", "Git: Discard Changes"), {}, executors.clean },
+		Entry{ MakeGitDescriptor("git.cleanAll", "Git: Discard All Changes"), executors.cleanAll, {} },
+		gitCommand("git.commit", "Git: Commit", {}, executors.commit),
+		Entry{ MakeGitDescriptor("git.commitAmend", "Git: Amend Commit"), executors.commitAmend, {} },
+		Entry{ MakeGitDescriptor("git.undoCommit", "Git: Undo Last Commit"), executors.undoCommit, {} },
 		Entry{ MakeGitDiffEditorDescriptor("git.stageSelectedRanges", "Git: Stage Selected Ranges"),
-			std::move(executors.stageSelectedRanges), {} },
+			executors.stageSelectedRanges, {} },
 		Entry{ MakeGitDiffEditorDescriptor("git.unstageSelectedRanges", "Git: Unstage Selected Ranges"),
-			std::move(executors.unstageSelectedRanges), {} },
-		Entry{ MakeGitDescriptor("git.fetch", "Git: Fetch"), std::move(executors.fetch), {} },
-		Entry{ MakeGitDescriptor("git.fetchPrune", "Git: Fetch (Prune)"), std::move(executors.fetchPrune), {} },
-		Entry{ MakeGitDescriptor("git.fetchAll", "Git: Fetch from All Remotes"), std::move(executors.fetchAll), {} },
-		Entry{ MakeGitDescriptor("git.pull", "Git: Pull"), std::move(executors.pull), {} },
-		Entry{ MakeGitDescriptor("git.pullRebase", "Git: Pull (Rebase)"), std::move(executors.pullRebase), {} },
-		Entry{ MakeGitDescriptor("git.push", "Git: Push"), std::move(executors.push), {} },
-		Entry{ MakeGitDescriptor("git.sync", "Git: Sync"), std::move(executors.sync), {} },
-		Entry{ MakeGitDescriptor("git.syncRebase", "Git: Sync (Rebase)"), std::move(executors.syncRebase), {} },
-		Entry{ MakeGitDescriptor("git.publish", "Git: Publish Branch..."), std::move(executors.publish), {} },
-		Entry{ MakeGitDescriptor("git.refresh", "Git: Refresh"), std::move(executors.refresh), {} },
+			executors.unstageSelectedRanges, {} },
+		gitCommand("git.fetch", "Git: Fetch", executors.fetch, {}),
+		Entry{ MakeGitDescriptor("git.fetchPrune", "Git: Fetch (Prune)"), executors.fetchPrune, {} },
+		Entry{ MakeGitDescriptor("git.fetchAll", "Git: Fetch from All Remotes"), executors.fetchAll, {} },
+		gitCommand("git.pull", "Git: Pull", executors.pull, {}),
+		gitCommand("git.pullRebase", "Git: Pull (Rebase)", executors.pullRebase, {}),
+		gitCommand("git.push", "Git: Push", executors.push, {}),
+		gitCommand("git.sync", "Git: Sync", executors.sync, {}),
+		gitCommand("git.syncRebase", "Git: Sync (Rebase)", executors.syncRebase, {}),
+		Entry{ MakeGitDescriptor("git.publish", "Git: Publish Branch..."), executors.publish, {} },
+		gitCommand("git.refresh", "Git: Refresh", executors.refresh, {}),
 		Entry{ MakeGitAlwaysAvailableDescriptor("git.showOutput", "Git: Show Git Output"),
-			std::move(executors.showOutput), {} },
+			executors.showOutput, {} },
 		Entry{ MakeGitDescriptor("git.copyCommitId", "Git: Copy Commit Hash"), {},
-			std::move(executors.copyCommitId) },
+			executors.copyCommitId },
 		Entry{ MakeGitDescriptor("git.copyCommitMessage", "Git: Copy Commit Message"), {},
-			std::move(executors.copyCommitMessage) },
+			executors.copyCommitMessage },
 	};
 	if (const auto& run = executors.remoteGit) {
-		// Only these palette commands have both providers. Resource arguments
-		// supplied by the local extension must never name Linux operands.
-		for (auto& entry : commands) {
-			auto& descriptor = entry.descriptor;
-			const auto& id = descriptor.id;
-			if (id != "git.refresh" && id != "git.checkout" && id != "git.branch"
-				&& id != "git.stage" && id != "git.unstage" && id != "git.commit" && id != "git.openChange"
-				&& id != "git.fetch" && id != "git.pull" && id != "git.pullRebase" && id != "git.push"
-				&& id != "git.sync" && id != "git.syncRebase") continue;
-			if (id != "git.refresh") descriptor.whenClause = descriptor.enablementClause;
-			entry.remoteExecutor = [run, id] { return run(id); };
-		}
 		const auto addRemote = [&](std::string id, std::string title) {
-			auto descriptor = MakeGitDescriptor(id, std::move(title));
-			descriptor.enablementClause += " && remoteName";
-			descriptor.whenClause = descriptor.enablementClause;
-			commands.push_back(Entry{ std::move(descriptor), {}, {}, [run, id] { return run(id); } });
+			commands.push_back(Entry{ MakeGitDescriptor(id, std::move(title), GitProvider::Remote),
+				{}, {}, [run, id] { return run(id); } });
 		};
 		addRemote("git.commitStaged", "Git: Commit Staged");
 		addRemote("git.openHEADFile", "Git: Open File (HEAD)");
@@ -1133,7 +1269,7 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterGitCommands
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterExplorerCommands(
-	WorkbenchExplorerCommandExecutors executors)
+	const WorkbenchExplorerCommandExecutors& executors)
 {
 	// IDs, contribution shapes, and command semantics follow upstream. The native
 	// composition resolves each registered title through Sakura's selected language
@@ -1143,50 +1279,60 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterExplorerCom
 	// and "Delete Permanently" from `fileActions.contribution.ts`, "Copy Path"/
 	// "Copy Relative Path" from `fileConstants.ts`'s commands, and the Windows
 	// branch of `REVEAL_IN_OS_LABEL` from the electron-browser contribution.
-	// Every entry is resource-scoped, so each binds the argument executor.
+	// Bind the ID, label and operation together. An absent executor stays
+	// unsupported even when the other removal operation is available.
+	const auto removal = [&executors](EExplorerRemoval operation) {
+		const bool permanent = operation == EExplorerRemoval::Permanent;
+		const auto& handler = permanent ? executors.removePermanently : executors.moveFileToTrash;
+		WorkbenchCommandArgumentExecutor invoke;
+		if (handler) {
+			invoke = [handler, operation](std::string_view arguments) { return handler(arguments, operation); };
+		}
+		return Entry{ MakeExplorerResourceDescriptor(
+				std::string(permanent ? kDeleteFileCommandId : kMoveFileToTrashCommandId),
+				permanent ? "Delete Permanently" : "Delete", EExplorerCommandSurfaces::MenuAndKey),
+			{}, std::move(invoke) };
+	};
+
 	std::vector<Entry> commands{
 		Entry{ MakeExplorerViewTitleDescriptor(
 				std::string(kCreateFileFromExplorerCommandId), "New File..."),
-			std::move(executors.createFileFromExplorer), {} },
+			executors.createFileFromExplorer, {} },
 		Entry{ MakeExplorerViewTitleDescriptor(
 				std::string(kCreateFolderFromExplorerCommandId), "New Folder..."),
-			std::move(executors.createFolderFromExplorer), {} },
+			executors.createFolderFromExplorer, {} },
 		Entry{ MakeExplorerViewTitleDescriptor(
 				std::string(kRefreshFilesExplorerCommandId), "Refresh Explorer"),
-			std::move(executors.refreshFilesExplorer), {} },
+			executors.refreshFilesExplorer, {} },
 		Entry{ MakeExplorerViewTitleDescriptor(
 				std::string(kCollapseExplorerFoldersCommandId), "Collapse Folders in Explorer"),
-			std::move(executors.collapseExplorerFolders), {} },
+			executors.collapseExplorerFolders, {} },
 		Entry{ MakeExplorerResourceDescriptor("explorer.newFile", "New File...",
 				EExplorerCommandSurfaces::MenuOnly),
-			{}, std::move(executors.newFile) },
+			{}, executors.newFile },
 		Entry{ MakeExplorerResourceDescriptor("explorer.newFolder", "New Folder...",
 				EExplorerCommandSurfaces::MenuOnly),
-			{}, std::move(executors.newFolder) },
+			{}, executors.newFolder },
 		Entry{ MakeExplorerResourceDescriptor("renameFile", "Rename...",
 				EExplorerCommandSurfaces::MenuAndKey),
-			{}, std::move(executors.renameFile) },
-		Entry{ MakeExplorerResourceDescriptor("moveFileToTrash", "Delete",
-				EExplorerCommandSurfaces::MenuAndKey),
-			{}, std::move(executors.moveFileToTrash) },
-		Entry{ MakeExplorerResourceDescriptor("deleteFile", "Delete Permanently",
-				EExplorerCommandSurfaces::MenuAndKey),
-			{}, std::move(executors.deleteFile) },
+			{}, executors.renameFile },
+		removal(EExplorerRemoval::RecycleBin),
+		removal(EExplorerRemoval::Permanent),
 		Entry{ MakeExplorerResourceDescriptor("copyFilePath", "Copy Path",
 				EExplorerCommandSurfaces::MenuKeyAndPalette),
-			{}, std::move(executors.copyFilePath) },
+			{}, executors.copyFilePath },
 		Entry{ MakeExplorerResourceDescriptor("copyRelativeFilePath", "Copy Relative Path",
 				EExplorerCommandSurfaces::MenuKeyAndPalette),
-			{}, std::move(executors.copyRelativeFilePath) },
+			{}, executors.copyRelativeFilePath },
 		Entry{ MakeExplorerResourceDescriptor("revealFileInOS", "Reveal in File Explorer",
 				EExplorerCommandSurfaces::MenuKeyAndPalette),
-			{}, std::move(executors.revealFileInOS) },
+			{}, executors.revealFileInOS },
 	};
 	return RegisterAtomicBatch(std::move(commands));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterUpdateCommands(
-	WorkbenchUpdateCommandExecutors executors)
+	const WorkbenchUpdateCommandExecutors& executors)
 {
 	// Command IDs, state gates, and menu shape follow upstream. User-facing titles
 	// are selected at render time from the language resource. The trailing `(1)` on
@@ -1209,22 +1355,22 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterUpdateComma
 				   "update.showUpdateInfo", "Show Update Info", kBuiltinOwner,
 				   "workbenchReady", "workbenchReady", EWorkbenchCommandExecutorTarget::Editor,
 				   { { EWorkbenchCommandSurface::CommandPalette, "update.showUpdateInfo.palette", std::nullopt } } },
-			std::move(executors.showUpdateInfo), {} },
+			executors.showUpdateInfo, {} },
 
 		Entry{ MakeUpdateMenuDescriptor("update.check", "Check for Updates...", "idle", true),
-			std::move(executors.checkForUpdates), {} },
+			executors.checkForUpdates, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.checking", "Checking for Updates...", "checking for updates", false),
 			{}, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.downloadNow", "Download Update (1)", "available for download", true),
-			std::move(executors.downloadUpdate), {} },
+			executors.downloadUpdate, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.downloading", "Downloading Update...", "downloading", false),
 			{}, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.install", "Install Update... (1)", "downloaded", true),
-			std::move(executors.applyUpdate), {} },
+			executors.applyUpdate, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.updating", "Installing Update...", "updating", false), {}, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.cancelling", "Cancelling Update...", "cancelling", false), {}, {} },
 		Entry{ MakeUpdateMenuDescriptor("update.restart", "Restart to Update (1)", "ready", true),
-			std::move(executors.quitAndInstall), {} },
+			executors.quitAndInstall, {} },
 
 		// The title-bar entry itself. No executor: `Execute` delegates it to
 		// whichever of the three actionable commands the current state selects.
@@ -1239,47 +1385,49 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterUpdateComma
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterTaskCommands(
-	WorkbenchTaskCommandExecutors executors)
+	const WorkbenchTaskCommandExecutors& executors)
 {
 	// Command IDs, contribution shapes, and titles follow upstream's
 	// `abstractTaskService.ts` and `task.contribution.ts`. `runTask` and
 	// `build` reach the Terminal menu; every command reaches the Command
 	// Palette; only `build` binds `Ctrl+Shift+B`, carried here as the integer
 	// compatibility alias the native keybinding table dispatches.
-	std::vector<Entry> commands{
-		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTasksRunTaskCommandId), "Tasks: Run Task", true, false),
-			std::move(executors.runTask), {} },
-		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTasksBuildCommandId), "Tasks: Run Build Task", true, true),
-			std::move(executors.build), {} },
-		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTasksTestCommandId), "Tasks: Run Test Task", false, false),
-			std::move(executors.test), {} },
-		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTasksShowLogCommandId), "Tasks: Show Task Log", false, false),
-			std::move(executors.showLog), {} },
-	};
-	if (const auto& run = executors.remoteTask) {
-		for (auto& entry : commands) {
-			entry.descriptor.whenClause = "workbenchReady";
-			entry.remoteExecutor = [run, id = entry.descriptor.id] { return run(id); };
+	const auto task = [&](std::string_view command, std::string title, bool menu, bool keybinding,
+		const WorkbenchCommandExecutor& local) {
+		WorkbenchCommandExecutor remote;
+		if (const auto& run = executors.remoteTask) {
+			remote = [run, id = std::string(command)] { return run(id); };
 		}
-	}
+		// Choose the scope from the host capability before transferring its
+		// callable to Entry. Palette visibility and dispatch must agree.
+		const auto descriptor = MakeTerminalTargetCommandDescriptor(std::string(command),
+			std::move(title), menu, keybinding, static_cast<bool>(executors.remoteTask));
+		return Entry{ descriptor, local, {}, std::move(remote) };
+	};
+	std::vector<Entry> commands{
+		task(kTasksRunTaskCommandId, "Tasks: Run Task", true, false, executors.runTask),
+		task(kTasksBuildCommandId, "Tasks: Run Build Task", true, true, executors.build),
+		task(kTasksTestCommandId, "Tasks: Run Test Task", false, false, executors.test),
+		task(kTasksShowLogCommandId, "Tasks: Show Task Log", false, false, executors.showLog),
+	};
 	return RegisterAtomicBatch(std::move(commands));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterTerminalCommands(
-	WorkbenchTerminalCommandExecutors executors)
+	const WorkbenchTerminalCommandExecutors& executors)
 {
 	// Upstream terminalActions.ts registers both actions in the Terminal category.
 	std::vector<Entry> commands{
 		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTerminalUnsplitCommandId), "Terminal: Unsplit Terminal", false, false),
-			std::move(executors.unsplit), {} },
+			executors.unsplit, {} },
 		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTerminalJoinCommandId), "Terminal: Join Terminals...", false, false),
-			std::move(executors.join), {} },
+			executors.join, {} },
 	};
 	return RegisterAtomicBatch(std::move(commands));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterProblemsViewCommands(
-	WorkbenchProblemsViewCommandExecutors executors)
+	const WorkbenchProblemsViewCommandExecutors& executors)
 {
 	// IDs, titles, and surfaces follow upstream `markers.ts` and
 	// `markers.contribution.ts`. Upstream's ProblemsPanelContext entries map to
@@ -1337,61 +1485,61 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterProblemsVie
 	};
 	std::vector<Entry> commands{
 		Entry{ descriptor("problems.action.open", "Open", keyBinding("problems.action.open")),
-			std::move(executors.open), {} },
+			executors.open, {} },
 		Entry{ descriptor("problems.action.openToSide", "Open to the Side",
-			keyBinding("problems.action.openToSide")), std::move(executors.openToSide), {} },
+			keyBinding("problems.action.openToSide")), executors.openToSide, {} },
 		Entry{ descriptor("problems.action.copy", "Copy", contextMenu("problems.action.copy", true)),
-			std::move(executors.copy), {} },
+			executors.copy, {} },
 		Entry{ descriptor("problems.action.copyMessage", "Copy Message",
-			contextMenu("problems.action.copyMessage", false)), std::move(executors.copyMessage), {} },
+			contextMenu("problems.action.copyMessage", false)), executors.copyMessage, {} },
 		Entry{ descriptor("problems.action.copyRelatedInformationMessage", "Copy Message",
 			contextMenu("problems.action.copyRelatedInformationMessage", false)),
-			std::move(executors.copyRelatedInformationMessage), {} },
+			executors.copyRelatedInformationMessage, {} },
 		Entry{ descriptor("problems.action.clearFilterText", "Clear filters text",
-			keyBinding("problems.action.clearFilterText")), std::move(executors.clearFilterText), {} },
+			keyBinding("problems.action.clearFilterText")), executors.clearFilterText, {} },
 		Entry{ descriptor("problems.action.focusFilter", "Focus problems filter",
-			keyBinding("problems.action.focusFilter")), std::move(executors.focusFilter), {} },
+			keyBinding("problems.action.focusFilter")), executors.focusFilter, {} },
 		Entry{ descriptor("problems.action.focusProblemsFromFilter", "Focus problems view",
 			keyBinding("problems.action.focusProblemsFromFilter")),
-			std::move(executors.focusProblemsFromFilter), {} },
+			executors.focusProblemsFromFilter, {} },
 		Entry{ descriptor("problems.action.showMultilineMessage",
 			"Problems: Show message in multiple lines",
 			{ { EWorkbenchCommandSurface::CommandPalette,
 				"problems.action.showMultilineMessage.palette", std::nullopt } }),
-			std::move(executors.showMultilineMessage), {} },
+			executors.showMultilineMessage, {} },
 		Entry{ descriptor("problems.action.showSinglelineMessage",
 			"Problems: Show message in single line",
 			{ { EWorkbenchCommandSurface::CommandPalette,
 				"problems.action.showSinglelineMessage.palette", std::nullopt } }),
-			std::move(executors.showSinglelineMessage), {} },
+			executors.showSinglelineMessage, {} },
 		Entry{ descriptor("problems.action.showQuickFixes", "Show fixes",
-			keyBinding("problems.action.showQuickFixes")), std::move(executors.showQuickFixes), {} },
+			keyBinding("problems.action.showQuickFixes")), executors.showQuickFixes, {} },
 		Entry{ descriptor(std::string(kMarkersView) + "toggleErrors", "Show Errors",
-			viewAction(kMarkersView, "toggleErrors")), std::move(executors.toggleErrors), {} },
+			viewAction(kMarkersView, "toggleErrors")), executors.toggleErrors, {} },
 		Entry{ descriptor(std::string(kMarkersView) + "toggleWarnings", "Show Warnings",
-			viewAction(kMarkersView, "toggleWarnings")), std::move(executors.toggleWarnings), {} },
+			viewAction(kMarkersView, "toggleWarnings")), executors.toggleWarnings, {} },
 		Entry{ descriptor(std::string(kMarkersView) + "toggleInfos", "Show Infos",
-			viewAction(kMarkersView, "toggleInfos")), std::move(executors.toggleInfos), {} },
+			viewAction(kMarkersView, "toggleInfos")), executors.toggleInfos, {} },
 		Entry{ descriptor(std::string(kMarkersView) + "toggleActiveFile", "Show Active File Only",
-			viewAction(kMarkersView, "toggleActiveFile")), std::move(executors.toggleActiveFile), {} },
+			viewAction(kMarkersView, "toggleActiveFile")), executors.toggleActiveFile, {} },
 		Entry{ descriptor(std::string(kMarkersView) + "toggleExcludedFiles", "Show Excluded Files",
 			viewAction(kMarkersView, "toggleExcludedFiles")),
-			std::move(executors.toggleExcludedFiles), {} },
+			executors.toggleExcludedFiles, {} },
 		Entry{ descriptor(std::string(kMarkersTreeView) + "collapseAll", "Collapse All",
-			viewAction(kMarkersTreeView, "collapseAll")), std::move(executors.collapseAll), {} },
+			viewAction(kMarkersTreeView, "collapseAll")), executors.collapseAll, {} },
 		Entry{ descriptor(std::string(kMarkersTableView) + "viewAsTree", "View as Tree",
-			viewAction(kMarkersTableView, "viewAsTree")), std::move(executors.viewAsTree), {} },
+			viewAction(kMarkersTableView, "viewAsTree")), executors.viewAsTree, {} },
 		Entry{ descriptor(std::string(kMarkersTableView) + "viewAsTable", "View as Table",
-			viewAction(kMarkersTableView, "viewAsTable")), std::move(executors.viewAsTable), {} },
+			viewAction(kMarkersTableView, "viewAsTable")), executors.viewAsTable, {} },
 		Entry{ descriptor("workbench.actions.view.toggleProblems",
 			"Toggle Problems (Errors, Warnings, Infos)",
 			{ { EWorkbenchCommandSurface::CommandPalette,
 				"workbench.actions.view.toggleProblems.palette", std::nullopt } }),
-			std::move(executors.toggleProblems), {} },
+			executors.toggleProblems, {} },
 		Entry{ descriptor("workbench.action.showErrorsWarnings",
 			"Focus Problems (Errors, Warnings, Infos)",
 			keyBinding("workbench.action.showErrorsWarnings")),
-			std::move(executors.showErrorsWarnings), {} },
+			executors.showErrorsWarnings, {} },
 		// Upstream `gotoError.ts`: the InFiles pair contributes to
 		// `MenuId.MenubarGoMenu` group `6_problem_nav` with the short menu
 		// titles "Next &&Problem"/"Previous &&Problem"; this registry carries
@@ -1404,26 +1552,26 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterProblemsVie
 			"Go to Next Problem in Files (Error, Warning, Info)",
 			"editor.action.marker.nextInFiles.goMenu",
 			kLegacyMarkerNextInFilesFunctionCode),
-			std::move(executors.markerNextInFiles), {} },
+			executors.markerNextInFiles, {} },
 		Entry{ markerDescriptor("editor.action.marker.prevInFiles",
 			"Go to Previous Problem in Files (Error, Warning, Info)",
 			"editor.action.marker.prevInFiles.goMenu",
 			kLegacyMarkerPrevInFilesFunctionCode),
-			std::move(executors.markerPrevInFiles), {} },
+			executors.markerPrevInFiles, {} },
 		Entry{ markerDescriptor("editor.action.marker.next",
 			"Go to Next Problem (Error, Warning, Info)", {},
 			kLegacyMarkerNextFunctionCode),
-			std::move(executors.markerNext), {} },
+			executors.markerNext, {} },
 		Entry{ markerDescriptor("editor.action.marker.prev",
 			"Go to Previous Problem (Error, Warning, Info)", {},
 			kLegacyMarkerPrevFunctionCode),
-			std::move(executors.markerPrev), {} },
+			executors.markerPrev, {} },
 	};
 	return RegisterAtomicBatch(std::move(commands));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterOutputViewCommands(
-	WorkbenchOutputViewCommandExecutors executors)
+	const WorkbenchOutputViewCommandExecutors& executors)
 {
 	// IDs, titles, and surfaces follow upstream `output.contribution.ts`. The
 	// channel selector itself is a `SubmenuItemAction`, not a command, so the
@@ -1456,87 +1604,39 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterOutputViewC
 				"workbench.output.action.clearOutput", std::nullopt },
 				{ EWorkbenchCommandSurface::CommandPalette,
 					"workbench.output.action.clearOutput.palette", std::nullopt } }),
-			std::move(executors.clearOutput), {} },
+			executors.clearOutput, {} },
 		// Upstream's registered title is `Toggle Auto Scrolling`; the toggled
 		// `outputScrollLock` state only swaps the tooltip to
 		// `Turn Auto Scrolling On`.
 		Entry{ descriptor("workbench.output.action.toggleAutoScroll",
 			"Toggle Auto Scrolling",
 			viewAction("workbench.output.action.toggleAutoScroll")),
-			std::move(executors.toggleAutoScroll), {} },
+			executors.toggleAutoScroll, {} },
 		Entry{ descriptor("workbench.action.openActiveLogOutputFile",
 			"Open Output in Editor",
 			viewAction("workbench.action.openActiveLogOutputFile")),
-			std::move(executors.openActiveLogOutputFile), {} },
+			executors.openActiveLogOutputFile, {} },
 		Entry{ descriptor("workbench.action.saveActiveLogOutputAs", "Save Output As...",
 			viewAction("workbench.action.saveActiveLogOutputAs")),
-			std::move(executors.saveActiveLogOutputAs), {} },
+			executors.saveActiveLogOutputAs, {} },
 		Entry{ descriptor("workbench.action.showOutputChannels",
 			"Output: Show Output Channels...",
 			{ { EWorkbenchCommandSurface::CommandPalette,
 				"workbench.action.showOutputChannels.palette", std::nullopt } }),
-			std::move(executors.showOutputChannels), {} },
+			executors.showOutputChannels, {} },
 		Entry{ descriptor("workbench.actions.workbench.panel.output.clearFilterText",
 			"Clear filters text",
 			{ { EWorkbenchCommandSurface::Keybinding,
 				"workbench.actions.workbench.panel.output.clearFilterText.key",
 				std::nullopt } }),
-			std::move(executors.clearFilterText), {} },
+			executors.clearFilterText, {} },
 	};
 	return RegisterAtomicBatch(std::move(commands));
 }
 
-WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterAtomicBatch(std::vector<Entry> builtins)
+WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterAtomicBatch(std::vector<Entry> batch)
 {
-	// Resource identifiers are presentation metadata for bundled commands. Assign
-	// them at this common registration boundary so every built-in family (core,
-	// Git, Explorer, and update) participates without making extension commands
-	// or the registry itself depend on the currently selected language.
-	for (auto& entry : builtins) {
-		if (entry.descriptor.titleResourceId == 0) {
-			entry.descriptor.titleResourceId =
-				ResolveBuiltinWorkbenchCommandTitleResourceId(entry.descriptor.id);
-		}
-	}
-	std::lock_guard lock(m_mutex);
-	const auto conflicts = [&](const WorkbenchCommandDescriptor& requested) {
-		for (const auto& [id, entry] : m_entries) {
-			(void)id;
-			for (const auto& registered : entry.descriptor.surfaceBindings) {
-				for (const auto& binding : requested.surfaceBindings) {
-					if (registered.surface == binding.surface && registered.slotId == binding.slotId) return true;
-					if (registered.legacyFunctionCode && binding.legacyFunctionCode
-						&& *registered.legacyFunctionCode == *binding.legacyFunctionCode) return true;
-				}
-			}
-		}
-		return false;
-	};
-	for (const auto& entry : builtins) {
-		if (m_entries.contains(entry.descriptor.id) || conflicts(entry.descriptor)) {
-			return { EWorkbenchCommandRegistrationStatus::Conflict, m_revision };
-		}
-	}
-	for (std::size_t left = 0; left < builtins.size(); ++left) {
-		for (std::size_t right = left + 1; right < builtins.size(); ++right) {
-			for (const auto& leftBinding : builtins[left].descriptor.surfaceBindings) {
-				for (const auto& rightBinding : builtins[right].descriptor.surfaceBindings) {
-					if (leftBinding.surface == rightBinding.surface && leftBinding.slotId == rightBinding.slotId) {
-						return { EWorkbenchCommandRegistrationStatus::Conflict, m_revision };
-					}
-					if (leftBinding.legacyFunctionCode && rightBinding.legacyFunctionCode
-						&& *leftBinding.legacyFunctionCode == *rightBinding.legacyFunctionCode) {
-						return { EWorkbenchCommandRegistrationStatus::Conflict, m_revision };
-					}
-				}
-			}
-		}
-	}
-	for (auto& entry : builtins) {
-		const std::string commandId = entry.descriptor.id;
-		m_entries.emplace(commandId, std::move(entry));
-	}
-	return { EWorkbenchCommandRegistrationStatus::Succeeded, ++m_revision };
+	return m_catalog->Publish(std::move(batch));
 }
 
 WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::DisposeOwner(const WorkbenchCommandOwner& owner)
@@ -1544,68 +1644,43 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::DisposeOwner(const 
 	if (!owner.IsValid()) {
 		return { EWorkbenchCommandRegistrationStatus::Invalid, Revision() };
 	}
-	std::lock_guard lock(m_mutex);
-	bool removed = false;
-	for (auto iterator = m_entries.begin(); iterator != m_entries.end();) {
-		if (iterator->second.descriptor.owner == owner) {
-			iterator = m_entries.erase(iterator);
-			removed = true;
-		} else {
-			++iterator;
-		}
-	}
-	return removed ? WorkbenchCommandRegistrationResult{ EWorkbenchCommandRegistrationStatus::Succeeded, ++m_revision }
-		: WorkbenchCommandRegistrationResult{ EWorkbenchCommandRegistrationStatus::NotApplicable, m_revision };
+	return m_catalog->Remove(owner);
 }
 
 std::optional<WorkbenchCommandDescriptor> WorkbenchCommandRegistry::Find(std::string_view commandId) const
 {
-	std::lock_guard lock(m_mutex);
-	const auto found = m_entries.find(commandId);
-	return found == m_entries.end() ? std::nullopt : std::optional<WorkbenchCommandDescriptor>(found->second.descriptor);
+	const auto record = m_catalog->Retain(commandId);
+	if (!record) return std::nullopt;
+	return record->descriptor;
 }
 
 std::optional<ResolvedWorkbenchCommandSurface> WorkbenchCommandRegistry::ResolveSurface(
 	EWorkbenchCommandSurface surface, std::string_view slotId) const
 {
-	std::lock_guard lock(m_mutex);
-	for (const auto& [id, entry] : m_entries) {
-		for (const auto& binding : entry.descriptor.surfaceBindings) {
-			if (binding.surface == surface && binding.slotId == slotId) {
-				return ResolvedWorkbenchCommandSurface{ id, binding };
-			}
-		}
-	}
-	return std::nullopt;
+	const auto record = m_catalog->Resolve(surface, slotId);
+	if (!record) return std::nullopt;
+	const auto& bindings = record->descriptor.surfaceBindings;
+	const auto match = std::ranges::find_if(bindings, [surface, slotId](const auto& binding) {
+		return binding.surface == surface && binding.slotId == slotId;
+	});
+	if (match == bindings.end()) return std::nullopt;
+	return ResolvedWorkbenchCommandSurface{ record->descriptor.id, *match };
 }
 
 std::optional<std::string> WorkbenchCommandRegistry::ResolveLegacyFunctionCode(std::int32_t functionCode) const
 {
-	std::lock_guard lock(m_mutex);
-	for (const auto& [id, entry] : m_entries) {
-		for (const auto& binding : entry.descriptor.surfaceBindings) {
-			if (binding.legacyFunctionCode && *binding.legacyFunctionCode == functionCode) {
-				return id;
-			}
-		}
-	}
-	return std::nullopt;
+	const auto record = m_catalog->Resolve(functionCode);
+	if (!record) return std::nullopt;
+	return record->descriptor.id;
 }
 
 std::vector<WorkbenchCommandDescriptor> WorkbenchCommandRegistry::EnumerateSurface(
 	EWorkbenchCommandSurface surface) const
 {
-	std::lock_guard lock(m_mutex);
+	const auto records = m_catalog->Snapshot(surface);
 	std::vector<WorkbenchCommandDescriptor> descriptors;
-	descriptors.reserve(m_entries.size());
-	for (const auto& [id, entry] : m_entries) {
-		(void)id;
-		const auto hasSurface = std::any_of(entry.descriptor.surfaceBindings.begin(),
-			entry.descriptor.surfaceBindings.end(), [surface](const WorkbenchCommandSurfaceBinding& binding) {
-				return binding.surface == surface;
-			});
-		if (hasSurface) descriptors.push_back(entry.descriptor);
-	}
+	descriptors.reserve(records.size());
+	for (const auto& record : records) descriptors.push_back(record->descriptor);
 	return descriptors;
 }
 
@@ -1618,16 +1693,14 @@ WorkbenchCommandExecutionResult WorkbenchCommandRegistry::Execute(std::string_vi
 WorkbenchCommandExecutionResult WorkbenchCommandRegistry::Execute(std::string_view commandId,
 	const WorkbenchContextKeySnapshot& context, std::string_view argumentsJson) const noexcept
 {
-	Entry entry;
-	{
-		std::lock_guard lock(m_mutex);
-		const auto found = m_entries.find(commandId);
-		if (found == m_entries.end()) {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> WorkbenchCommandExecutionResult {
+		const auto retained = m_catalog->Retain(commandId);
+		if (!retained) {
 			return { EWorkbenchCommandExecutionStatus::UnknownCommand, "unknown command" };
 		}
-		entry = found->second;
-	}
-	try {
+		// Copy only the selected callback, outside the catalog lock and within
+		// the invocation boundary. A target's copy constructor may reenter or throw.
+		const auto& entry = *retained;
 		if (!WorkbenchWhenClauseEvaluator::Evaluate(entry.descriptor.whenClause, context)) {
 			return { EWorkbenchCommandExecutionStatus::NotApplicable, "when clause did not match" };
 		}
@@ -1635,13 +1708,15 @@ WorkbenchCommandExecutionResult WorkbenchCommandRegistry::Execute(std::string_vi
 			return { EWorkbenchCommandExecutionStatus::Disabled, "enablement clause did not match" };
 		}
 		if (entry.remoteArgumentExecutor && WorkbenchWhenClauseEvaluator::Evaluate("remoteName", context)) {
-			return entry.remoteArgumentExecutor(argumentsJson);
+			const auto execute = entry.remoteArgumentExecutor;
+			return execute(argumentsJson);
 		}
 		if (entry.remoteExecutor && WorkbenchWhenClauseEvaluator::Evaluate("remoteName", context)) {
 			if (!argumentsJson.empty() && argumentsJson != "[]") {
 				return { EWorkbenchCommandExecutionStatus::Unsupported, "remote commands do not accept local operands" };
 			}
-			return entry.remoteExecutor();
+			const auto execute = entry.remoteExecutor;
+			return execute();
 		}
 		// The title-bar indicator is a delegating command, exactly as upstream's
 		// `updateTitleBarEntry.ts` is: its `run` picks `update.downloadNow`,
@@ -1658,12 +1733,14 @@ WorkbenchCommandExecutionResult WorkbenchCommandRegistry::Execute(std::string_vi
 			return { EWorkbenchCommandExecutionStatus::Unsupported, "executor target is not bound" };
 		}
 		if (entry.argumentExecutor) {
-			return entry.argumentExecutor(argumentsJson);
+			const auto execute = entry.argumentExecutor;
+			return execute(argumentsJson);
 		}
-		return entry.executor();
-	} catch (...) {
+		const auto execute = entry.executor;
+		return execute();
+	}, [&]() -> WorkbenchCommandExecutionResult {
 		return { EWorkbenchCommandExecutionStatus::Failed, "executor threw" };
-	}
+	});
 }
 
 WorkbenchCommandExecutionResult WorkbenchCommandRegistry::ExecuteUpdateIndicator(
@@ -1682,8 +1759,7 @@ WorkbenchCommandExecutionResult WorkbenchCommandRegistry::ExecuteUpdateIndicator
 
 std::uint64_t WorkbenchCommandRegistry::Revision() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_revision;
+	return m_catalog->Revision();
 }
 
 } // namespace workbench::commands

@@ -34,7 +34,7 @@ inline constexpr wchar_t kGitUnavailableFallback[] =
 [[nodiscard]] inline std::wstring DescribeGitFailure(
 	const GitExecutionResult& result, const GitRefTextResolver& text = {})
 {
-	switch (result.status) {
+	switch (result.Status()) {
 	case EGitExecutionStatus::GitUnavailable:
 		if (text) {
 			auto localized = text("GitUnavailable", {});
@@ -56,7 +56,7 @@ inline constexpr wchar_t kGitUnavailableFallback[] =
 	default:
 		break;
 	}
-	auto message = DecodeGitOutput(result.standardError);
+	auto message = DecodeGitOutput(result.StandardError());
 	while (!message.empty() && (message.back() == L'\n' || message.back() == L'\r')) {
 		message.pop_back();
 	}

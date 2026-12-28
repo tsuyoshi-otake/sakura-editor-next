@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <memory>
 #include "CConvert_Trim.h"
 #include "convert_util.h"
 #include "basis/CEol.h"
@@ -28,12 +29,9 @@ bool CConvert_Trim::DoConvert(CNativeW* pcData)
 {
 	const wchar_t*	pLine;
 	int			nLineLen;
-	wchar_t*	pDes;
 	int			nBgn;
-	int			i,j;
 	int			nPosDes;
 	CEol		cEol;
-	int			nCharChars;
 
 	nBgn = 0;
 	nPosDes = 0;
@@ -47,23 +45,19 @@ bool CConvert_Trim::DoConvert(CNativeW* pcData)
 	if( 0 >= nPosDes ){
 		return true;
 	}
-	pDes = new wchar_t[nPosDes + 1];
+	auto pDes = std::make_unique_for_overwrite<wchar_t[]>(nPosDes + 1);
 	nBgn = 0;
 	nPosDes = 0;
 	// LTRIM
 	if( m_bLeft ){
 		while( nullptr != ( pLine = GetNextLineW( pcData->GetStringPtr(), pcData->GetStringLength(), &nLineLen, &nBgn, &cEol, m_bExtEol ) ) ){ // 2002/2/10 aroka CMemory変更
 			if( 0 < nLineLen ){
-				for( i = 0; i <= nLineLen; ++i ){
-					if( WCODE::IsBlank(pLine[i]) ){
-						continue;
-					}else{
-						break;
-					}
-				}
-				if(nLineLen-i>0){
-					wmemcpy( &pDes[nPosDes], &pLine[i], nLineLen );
-					nPosDes+=nLineLen-i;
+				int start = 0;
+				while (start < nLineLen && WCODE::IsBlank(pLine[start])) ++start;
+				const int count = nLineLen - start;
+				if (count > 0) {
+					wmemcpy(&pDes[nPosDes], pLine + start, count);
+					nPosDes += count;
 				}
 			}
 			wmemcpy( &pDes[nPosDes], cEol.GetValue2(), cEol.GetLen() );
@@ -75,17 +69,15 @@ bool CConvert_Trim::DoConvert(CNativeW* pcData)
 		while( nullptr != ( pLine = GetNextLineW( pcData->GetStringPtr(), pcData->GetStringLength(), &nLineLen, &nBgn, &cEol, m_bExtEol ) ) ){ // 2002/2/10 aroka CMemory変更
 			if( 0 < nLineLen ){
 				// 2005.10.11 ryoji 右から遡るのではなく左から探すように修正（"ａ@" の右２バイトが全角空白と判定される問題の対処）
-				i = j = 0;
-				while( i < nLineLen ){
-					nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
-					if( !WCODE::IsBlank(pLine[i]) ){
-						j = i + nCharChars;
-					}
-					i += nCharChars;
+				int end = 0;
+				for (int i = 0; i < nLineLen;) {
+					const int units = CNativeW::GetSizeOfChar(pLine, nLineLen, i);
+					if (!WCODE::IsBlank(pLine[i])) end = i + units;
+					i += units;
 				}
-				if(j>0){
-					wmemcpy( &pDes[nPosDes], &pLine[0], j );
-					nPosDes+=j;
+				if (end > 0) {
+					wmemcpy(&pDes[nPosDes], pLine, end);
+					nPosDes += end;
 				}
 			}
 			wmemcpy( &pDes[nPosDes], cEol.GetValue2(), cEol.GetLen() );
@@ -94,8 +86,6 @@ bool CConvert_Trim::DoConvert(CNativeW* pcData)
 	}
 	pDes[nPosDes] = L'\0';
 
-	pcData->SetString( pDes, nPosDes );
-	delete [] pDes;
-	pDes = nullptr;
+	pcData->SetString( pDes.get(), nPosDes );
 	return true;
 }

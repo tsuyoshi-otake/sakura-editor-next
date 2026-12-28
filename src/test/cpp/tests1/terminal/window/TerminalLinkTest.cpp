@@ -1,7 +1,9 @@
 /*! @file */
 #include "pch.h"
-#include "terminal/window/TerminalLink.h"
-#include "terminal/window/CTerminalWnd.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include "terminal/presentation/TerminalLink.h"
+#include "terminal/presentation/CTerminalWnd.h"
 
 #include <Windows.h>
 #include <string_view>
@@ -22,12 +24,12 @@ TEST(TerminalLink, DetectsExactHttpTargetsAndExcludesSurroundingPunctuation)
 	Print(model, U"Visit (https://example.com/a_(b)?x=1&y=2#part), http://localhost:3000/test.");
 	const auto link = terminal::DetectTerminalWebLink(model, { 0, 10 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(L"https://example.com/a_(b)?x=1&y=2#part", link->uri);
-	EXPECT_EQ(7U, link->start.column);
-	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 0, link->end.column }));
+	EXPECT_EQ(L"https://example.com/a_(b)?x=1&y=2#part", link->Uri());
+	EXPECT_EQ(7U, link->Start().column);
+	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 0, link->End().column }));
 	const auto second = terminal::DetectTerminalWebLink(model, { 0, 50 });
 	ASSERT_TRUE(second);
-	EXPECT_EQ(L"http://localhost:3000/test", second->uri);
+	EXPECT_EQ(L"http://localhost:3000/test", second->Uri());
 	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 0, 1 }));
 }
 
@@ -66,9 +68,9 @@ TEST(TerminalLink, JoinsSoftWrapsIncludingScrollback)
 	ASSERT_GT(model.ScrollbackSize(), 0U);
 	const auto link = terminal::DetectTerminalWebLink(model, { 2, 5 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(L"https://example.com/path/to/resource?query=value#fragment", link->uri);
-	EXPECT_EQ(0U, link->start.row);
-	EXPECT_GT(link->end.row, 2U);
+	EXPECT_EQ(L"https://example.com/path/to/resource?query=value#fragment", link->Uri());
+	EXPECT_EQ(0U, link->Start().row);
+	EXPECT_GT(link->End().row, 2U);
 }
 
 TEST(TerminalLink, DoesNotJoinHardLineBreaks)
@@ -77,7 +79,7 @@ TEST(TerminalLink, DoesNotJoinHardLineBreaks)
 	Print(model, U"https://example.com/\r\nseparate");
 	const auto link = terminal::DetectTerminalWebLink(model, { 0, 4 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(L"https://example.com/", link->uri);
+	EXPECT_EQ(L"https://example.com/", link->Uri());
 	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 1, 2 }));
 }
 
@@ -87,8 +89,8 @@ TEST(TerminalLink, MapsWideGraphemesAndContinuationCells)
 	Print(model, U"\u65e5\u672c https://example.com/\u65e5\u672c\u8a9e");
 	const auto link = terminal::DetectTerminalWebLink(model, { 0, 6 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(5U, link->start.column);
-	EXPECT_EQ(L"https://example.com/\u65e5\u672c\u8a9e", link->uri);
+	EXPECT_EQ(5U, link->Start().column);
+	EXPECT_EQ(L"https://example.com/\u65e5\u672c\u8a9e", link->Uri());
 	EXPECT_EQ(link, terminal::DetectTerminalWebLink(model, { 0, 26 }));
 	EXPECT_EQ(link, terminal::DetectTerminalWebLink(model, { 0, 27 }));
 	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 0, 1 }));
@@ -100,10 +102,10 @@ TEST(TerminalLink, SupportsUppercaseSchemesIpv6AndAdjacentLinks)
 	Print(model, U"[HTTPS://[::1]:8080/a] <http://example.com/b>");
 	const auto first = terminal::DetectTerminalWebLink(model, { 0, 3 });
 	ASSERT_TRUE(first);
-	EXPECT_EQ(L"HTTPS://[::1]:8080/a", first->uri);
+	EXPECT_EQ(L"HTTPS://[::1]:8080/a", first->Uri());
 	const auto second = terminal::DetectTerminalWebLink(model, { 0, 27 });
 	ASSERT_TRUE(second);
-	EXPECT_EQ(L"http://example.com/b", second->uri);
+	EXPECT_EQ(L"http://example.com/b", second->Uri());
 }
 
 TEST(TerminalLink, RejectsUnsupportedMalformedAndOutOfRangeTargets)
@@ -137,7 +139,7 @@ TEST(TerminalLink, AlternateScreenDoesNotReadMainScreenHistory)
 	Print(model, U"http://localhost:3000/new");
 	const auto link = terminal::DetectTerminalWebLink(model, { 0, 5 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(L"http://localhost:3000/new", link->uri);
+	EXPECT_EQ(L"http://localhost:3000/new", link->Uri());
 }
 
 TEST(TerminalLink, QuotesUnicodePunctuationAndCombiningTextKeepCellBoundaries)
@@ -146,8 +148,8 @@ TEST(TerminalLink, QuotesUnicodePunctuationAndCombiningTextKeepCellBoundaries)
 	Print(model, U"e\u0301: \u300chttps://example.com/path\u300d \"http://localhost:8000/\"");
 	const auto link = terminal::DetectTerminalWebLink(model, { 0, 7 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(L"https://example.com/path", link->uri);
-	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, link->end));
+	EXPECT_EQ(L"https://example.com/path", link->Uri());
+	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, link->End()));
 	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 0, 0 }));
 }
 
@@ -157,10 +159,10 @@ protected:
 	{
 		parent = ::CreateWindowExW(0, L"STATIC", L"Terminal link test", WS_OVERLAPPED,
 			0, 0, 900, 500, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(nullptr, parent);
+		ASSERT_TRUE(parent);
 		ASSERT_TRUE(window.Create(parent, ::GetModuleHandleW(nullptr)));
 		window.Layout({ 0, 0, 800, 400 }, 96);
-		window.SetResizeSink([this](terminal::TerminalSize size) { model.Resize(size.columns, size.rows); });
+		window.SetResizeSink([this](terminal::TerminalSize size) { model.Resize(size.Columns(), size.Rows()); });
 		Print(model, U"https://example.com/test");
 		window.SetModel(&model);
 		window.SetLinkOpener([this](std::wstring_view uri) { opened.emplace_back(uri); return openSucceeds; });
@@ -172,22 +174,22 @@ protected:
 	void TearDown() override
 	{
 		window.Close();
-		if( parent ) ::DestroyWindow(parent);
+		parent.reset(nullptr);
 	}
-	void Down( WPARAM keys = MK_CONTROL, int x = 7, int y = 7 )
+	void Down( cxx::WindowMessage::Word keys = MK_CONTROL, int x = 7, int y = 7 )
 	{
-		::SendMessageW(window.GetHwnd(), WM_LBUTTONDOWN, keys | MK_LBUTTON, MAKELPARAM(x, y));
+		cxx::WindowMessage::Send<void>(window.GetHwnd(), WM_LBUTTONDOWN, keys | MK_LBUTTON, MAKELPARAM(x, y));
 	}
-	void Up( WPARAM keys = MK_CONTROL, int x = 7, int y = 7 )
+	void Up( cxx::WindowMessage::Word keys = MK_CONTROL, int x = 7, int y = 7 )
 	{
-		::SendMessageW(window.GetHwnd(), WM_LBUTTONUP, keys, MAKELPARAM(x, y));
+		cxx::WindowMessage::Send<void>(window.GetHwnd(), WM_LBUTTONUP, keys, MAKELPARAM(x, y));
 	}
 	void MouseReporting()
 	{
 		model.SetMode(1000, true);
 		model.SetMode(1006, true);
 	}
-	HWND parent{};
+	cxx::ResourceHolder<&::DestroyWindow> parent{ nullptr };
 	terminal::TerminalModel model{ 80, 24 };
 	terminal::CTerminalWnd window;
 	std::vector<std::wstring> opened;
@@ -289,9 +291,9 @@ TEST_F(TerminalLinkWindow, FailedOpenerCompletesGestureAndDoesNotRetry)
 TEST_F(TerminalLinkWindow, OpensWrappedContinuationThroughNativeGridCoordinates)
 {
 	model.Reset();
-	model.Resize(12, window.GetTerminalSize().rows);
+	model.Resize(12, window.GetTerminalSize().Rows());
 	Print(model, U"https://example.com/long/path");
-	const int rowHeight = 390 / window.GetTerminalSize().rows;
+	const int rowHeight = 390 / window.GetTerminalSize().Rows();
 	Down(MK_CONTROL, 7, 7 + rowHeight);
 	Up(MK_CONTROL, 7, 7 + rowHeight);
 	ASSERT_EQ(1U, opened.size());

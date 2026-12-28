@@ -211,13 +211,14 @@ class PrepareOutputProviderArtifactTests(unittest.TestCase):
             ],
             cwd=ROOT,
             capture_output=True,
-            text=True,
             timeout=30,
             check=False,
         )
         self.assertEqual(1, completed.returncode)
-        compact_stderr = "".join(completed.stderr.split())
-        self.assertIn("Selectorexactnessself-testfailed", compact_stderr)
+        # Windows PowerShell can localize the error envelope in the system
+        # code page even when Python uses UTF-8. Only the ASCII marker is fixed.
+        compact_stderr = b"".join(completed.stderr.split())
+        self.assertIn(b"Selectorexactnessself-testfailed", compact_stderr)
 
 
 if __name__ == "__main__":

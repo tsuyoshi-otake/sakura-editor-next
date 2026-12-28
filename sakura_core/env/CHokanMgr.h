@@ -26,20 +26,15 @@
 
 	@date 2003.06.25 Moca ファイル内からの補完機能を追加
 */
-class CHokanMgr final : public CDialog
+class CHokanMgr final : public CModelessViewDialog
 {
 public:
-	/*
-	||  Constructors
-	*/
-	CHokanMgr();
-	~CHokanMgr();
-
-	HWND DoModeless(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);/* モードレスダイアログの表示 */
+	[[nodiscard]] cxx::WindowMessage::Handle DoModeless(HINSTANCE instance,
+		cxx::WindowMessage::Handle parent, CEditView& source);
 	void Hide( void );
 	/* 初期化 */
 	size_t Search(
-		POINT*			ppoWin,
+		const POINT*	ppoWin,
 		int				nWinHeight,
 		int				nColumnWidth,
 		const wchar_t*	pszCurWord,
@@ -55,33 +50,24 @@ public:
 		bool 			bHokanLoHiCase,
 		vector_ex<std::wstring>& 	vKouho
 	);
-//	void SetCurKouhoStr( void );
 	BOOL DoHokan(int nVKey);
-	void ChangeView(LPARAM pcEditView);/* モードレス時：対象となるビューの変更 */
 
-	INT_PTR DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;
-	BOOL OnInitDialog( HWND, WPARAM wParam, LPARAM lParam ) override;
-	BOOL OnDestroy( void ) override;
-	BOOL OnSize( WPARAM wParam, LPARAM lParam ) override;
-	BOOL OnLbnSelChange( HWND hwndCtl, int wID ) override;
+	INT_PTR DispatchEvent(cxx::WindowMessage::Handle dialog, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value) override;
+	BOOL OnMinMaxInfo(MINMAXINFO& limits) override;
+	BOOL OnSize(bool maximized) override;
+	BOOL OnLbnSelChange(ControlSource control) override;
 
-	int KeyProc(WPARAM wParam, LPARAM lParam);
+	int KeyProc(cxx::WindowMessage::Word key, cxx::WindowMessage::Long keyData);
 
 //	2001/06/18 asa-o
 	void ShowTip();	// 補完ウィンドウで選択中の単語にキーワードヘルプの表示
 
 	static bool AddKouhoUnique(vector_ex<std::wstring>&, const std::wstring&);
 
-	CNativeW		m_cmemCurWord;
-	vector_ex<std::wstring>	m_vKouho;
-	int				m_nKouhoNum;
-
-	int				m_nCurKouhoIdx;
-
-	POINT			m_poWin;
-	int				m_nWinHeight;
-	int				m_nColumnWidth;
-	int				m_bTimerFlag;
+private:
+	[[nodiscard]] CEditView* ResolveCompletionTarget(const CEditView* expected) const noexcept;
+	POINT m_poWin{};
 
 protected:
 	/*

@@ -67,7 +67,7 @@ void CDocLocker::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 //! 書き込めるか検査
 void CDocLocker::CheckWritable(bool bMsg)
 {
-	CEditDoc* pcDoc = GetListeningDoc();
+	const CEditDoc* pcDoc = GetListeningDoc();
 
 	// ファイルが存在しない場合 (「開く」で新しくファイルを作成した扱い) は、以下の処理は行わない
 	if( !fexist(pcDoc->m_cDocFile.GetFilePath()) ){
@@ -82,7 +82,7 @@ void CDocLocker::CheckWritable(bool bMsg)
 	}
 
 	// 書き込めるか検査
-	CDocFile& cDocFile = pcDoc->m_cDocFile;
+	const CDocFile& cDocFile = pcDoc->m_cDocFile;
 	m_bIsDocWritable = cDocFile.IsFileWritable();
 	if(!m_bIsDocWritable && bMsg){
 		// 排他されている場合だけメッセージを出す

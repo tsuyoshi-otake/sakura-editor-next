@@ -17,9 +17,9 @@
 CRecentSearch::CRecentSearch()
 {
 	Create(
-		GetShareData()->m_sSearchKeywords.m_aSearchKeys.dataPtr(),
-		GetShareData()->m_sSearchKeywords.m_aSearchKeys.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sSearchKeywords.m_aSearchKeys._GetSizeRef(),
+		GetShareData()->SearchHistory().m_aSearchKeys.dataPtr(),
+		GetShareData()->SearchHistory().m_aSearchKeys.dataPtr()->GetBufferCount(),
+		&GetShareData()->SearchHistory().m_aSearchKeys._GetSizeRef(),
 		nullptr,
 		MAX_SEARCHKEY,
 		nullptr
@@ -62,7 +62,7 @@ int CRecentSearch::CompareItem( const CSearchString* p1, LPCWSTR p2 ) const
 
 void CRecentSearch::CopyItem( CSearchString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentSearch::ValidateReceiveType( LPCWSTR p ) const

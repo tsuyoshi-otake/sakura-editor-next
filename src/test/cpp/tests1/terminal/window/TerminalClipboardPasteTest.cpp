@@ -5,17 +5,27 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "../../FixtureTree.h"
+#include "cxx/WindowMessage.hpp"
 
-#include "terminal/window/TerminalClipboardPaste.h"
-#include "terminal/window/RemotePasteCapture.h"
-#include "terminal/window/CTerminalWnd.h"
+#include "terminal/presentation/TerminalClipboardPaste.h"
+#include "terminal/presentation/RemotePasteCapture.h"
+#include "terminal/model/TerminalModel.h"
+#include "terminal/presentation/CTerminalWnd.h"
 #include "terminal/input/SakuraTerminalInputAdapter.h"
 #include "cxx/com_pointer.hpp"
 #include "cxx/ResourceHolder.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
 #include <utility>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -30,6 +40,47 @@ namespace {
 using Format = terminal::RemotePasteFormat;
 using Capture = terminal::TerminalRemotePasteStatus;
 using Bytes = std::vector<std::uint8_t>;
+using ImageFormat = terminal::TerminalPasteImageFormat;
+namespace fs = std::filesystem;
+
+class PasteDirectory final {
+public:
+	PasteDirectory() = default;
+	PasteDirectory(const PasteDirectory&) = delete;
+	PasteDirectory& operator=(const PasteDirectory&) = delete;
+	~PasteDirectory()
+	{
+		if (m_path.empty()) return;
+		const auto error = fixture_tree::Remove(m_path);
+		EXPECT_FALSE(error) << error.message();
+	}
+
+	bool Create()
+	{
+		std::wstring home(32768, L'\0');
+		const auto count = ::GetEnvironmentVariableW(L"USERPROFILE", home.data(), static_cast<DWORD>(home.size()));
+		if (!count || count >= home.size()) return false;
+		home.resize(count);
+		const auto root = fs::path(home) / L"tmp";
+		if (!root.is_absolute()) return false;
+		fs::create_directories(root);
+		auto directory = root / (L"sakura-paste-test-" + std::to_wstring(::GetCurrentProcessId()) +
+			L"-" + std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()));
+		if (!fs::create_directory(directory)) return false;
+		m_path = std::move(directory);
+		return true;
+	}
+	[[nodiscard]] const fs::path& Path() const noexcept { return m_path; }
+
+private:
+	fs::path m_path;
+};
+
+Bytes ReadImage(const fs::path& path)
+{
+	std::ifstream input(path, std::ios::binary);
+	return Bytes(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
 
 // Every clipboard fixture is a private allocation. No test opens, replaces,
 // empties or restores the desktop clipboard.
@@ -37,20 +88,54 @@ class PasteBlock final {
 public:
 	PasteBlock(const void* data, std::size_t size) : m_data(::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size))
 	{
-		if (!m_data) return;
-		if (auto* memory = ::GlobalLock(m_data)) {
-			std::memcpy(memory, data, size);
-			::GlobalUnlock(m_data);
+		if (!m_data.get()) return;
+		auto* memory = ::GlobalLock(m_data.get());
+		if (!memory) {
+			m_data.reset(nullptr);
+			return;
 		}
+		const cxx::ResourceHolder<&::GlobalUnlock> unlock(m_data.get());
+		if (size) std::memcpy(memory, data, size);
 	}
 	explicit PasteBlock(const Bytes& data) : PasteBlock(data.data(), data.size()) {}
-	~PasteBlock() { if (m_data) ::GlobalFree(m_data); }
 	PasteBlock(const PasteBlock&) = delete;
 	PasteBlock& operator=(const PasteBlock&) = delete;
-	HGLOBAL Get() const noexcept { return m_data; }
-	HGLOBAL Release() noexcept { return std::exchange(m_data, nullptr); }
+	[[nodiscard]] HGLOBAL Get() const noexcept { return m_data.get(); }
+	[[nodiscard]] UINT LockCount() const noexcept { return ::GlobalFlags(m_data.get()) & GMEM_LOCKCOUNT; }
+	[[nodiscard]] HGLOBAL Release() noexcept { return m_data.release(); }
+
 private:
-	HGLOBAL m_data{};
+	cxx::ResourceHolder<&::GlobalFree> m_data;
+};
+
+// The reader owns the malformed block throughout fallback. Record the lock
+// count before throwing so unwinding cannot repair a premature second read.
+class FailingImageReader final {
+public:
+	explicit FailingImageReader(const Bytes& malformed) : m_block(malformed) {}
+	[[nodiscard]] bool Ready() const noexcept { return m_block.Get() != nullptr; }
+	[[nodiscard]] const std::vector<ImageFormat>& Requests() const noexcept { return m_requests; }
+	[[nodiscard]] std::optional<UINT> LocksAtFallback() const noexcept { return m_locksAtFallback; }
+
+	HGLOBAL operator()(ImageFormat format)
+	{
+		m_requests.push_back(format);
+		switch (format) {
+		case ImageFormat::Png:
+			return nullptr;
+		case ImageFormat::DibV5:
+			return m_block.Get();
+		case ImageFormat::Dib:
+			m_locksAtFallback = m_block.LockCount();
+			throw std::runtime_error("clipboard source");
+		}
+		throw std::logic_error("unexpected clipboard format");
+	}
+
+private:
+	const PasteBlock m_block;
+	std::vector<ImageFormat> m_requests;
+	std::optional<UINT> m_locksAtFallback;
 };
 
 template<class Header>
@@ -88,7 +173,7 @@ Bytes FileDrop(const std::vector<std::wstring>& paths)
 void ExpectPixels(Bytes& png, UINT width, UINT height, const Bytes& bgra)
 {
 	struct Apartment {
-		HRESULT result = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const HRESULT result = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 		~Apartment() { if (SUCCEEDED(result)) ::CoUninitialize(); }
 	} apartment;
 	ASSERT_TRUE(SUCCEEDED(apartment.result) || apartment.result == RPC_E_CHANGED_MODE);
@@ -113,6 +198,92 @@ void ExpectPixels(Bytes& png, UINT width, UINT height, const Bytes& bgra)
 }
 
 } // namespace
+
+TEST(TerminalClipboardPaste, RejectsMissingOwnerBeforeOpeningTheClipboard)
+{
+	EXPECT_FALSE(terminal::WriteTerminalClipboardText(nullptr, L"no owner"));
+}
+
+TEST(TerminalClipboardPaste, StagedPngOwnsItsPathAndReleasesBorrowedMemory)
+{
+	PasteDirectory directory;
+	ASSERT_TRUE(directory.Create());
+	const Bytes source{ 0x89, 'P', 'N', 'G', 13, 10, 26, 10 };
+	std::optional<std::wstring> saved;
+	{
+		const PasteBlock block(source);
+		ASSERT_TRUE(block.Get());
+		saved = terminal::SaveTerminalPasteImage(fs::path(directory.Path()), [&](ImageFormat format) {
+			EXPECT_EQ(ImageFormat::Png, format);
+			return block.Get();
+		});
+		ASSERT_TRUE(saved);
+		EXPECT_EQ(0U, block.LockCount());
+	}
+	const fs::path path(*saved);
+	EXPECT_EQ(directory.Path(), path.parent_path());
+	EXPECT_EQ(L".png", path.extension());
+	EXPECT_TRUE(path.filename().wstring().starts_with(L"paste-"));
+	const auto staged = ReadImage(path);
+	ASSERT_GE(staged.size(), source.size());
+	EXPECT_TRUE(std::equal(source.begin(), source.end(), staged.begin()));
+}
+
+TEST(TerminalClipboardPaste, FailedDibAndReaderExceptionDiscardTheReservation)
+{
+	PasteDirectory directory;
+	ASSERT_TRUE(directory.Create());
+	BITMAPINFOHEADER header{};
+	header.biSize = sizeof(header);
+	header.biWidth = 1;
+	header.biHeight = 1;
+	header.biBitCount = 24;
+	header.biPlanes = 1;
+	header.biClrUsed = 0x40000000u;
+	FailingImageReader reader(Dib(header, { 0, 0, 0, 0 }));
+	ASSERT_TRUE(reader.Ready());
+	EXPECT_THROW((void)terminal::SaveTerminalPasteImage(directory.Path(), std::ref(reader)), std::runtime_error);
+	EXPECT_EQ((std::vector<ImageFormat>{ ImageFormat::Png, ImageFormat::DibV5, ImageFormat::Dib }), reader.Requests());
+	EXPECT_EQ(std::optional<UINT>{ 0U }, reader.LocksAtFallback());
+	EXPECT_TRUE(fs::is_empty(directory.Path()));
+	const PasteBlock truncated(Bytes{ 1, 2 });
+	ASSERT_TRUE(truncated.Get());
+	EXPECT_FALSE(terminal::SaveTerminalPasteImage(directory.Path(), [&](ImageFormat format) {
+		return format == ImageFormat::Dib ? truncated.Get() : nullptr;
+	}));
+	EXPECT_EQ(0U, truncated.LockCount());
+	EXPECT_TRUE(fs::is_empty(directory.Path()));
+}
+
+TEST(TerminalClipboardPaste, StagedDibReleasesTheBorrowedBlockBeforeReturn)
+{
+	struct Apartment {
+		const HRESULT result = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		~Apartment() { if (SUCCEEDED(result)) ::CoUninitialize(); }
+	} apartment;
+	ASSERT_TRUE(SUCCEEDED(apartment.result) || apartment.result == RPC_E_CHANGED_MODE);
+	PasteDirectory directory;
+	ASSERT_TRUE(directory.Create());
+	BITMAPINFOHEADER header{};
+	header.biSize = sizeof(header);
+	header.biWidth = 1;
+	header.biHeight = 1;
+	header.biBitCount = 24;
+	header.biPlanes = 1;
+	std::optional<std::wstring> saved;
+	{
+		const PasteBlock block(Dib(header, { 16, 32, 64, 0 }));
+		ASSERT_TRUE(block.Get());
+		saved = terminal::SaveTerminalPasteImage(directory.Path(), [&](ImageFormat format) {
+			return format == ImageFormat::Dib ? block.Get() : nullptr;
+		});
+		ASSERT_TRUE(saved);
+		EXPECT_EQ(0U, block.LockCount());
+	}
+	auto image = ReadImage(*saved);
+	ASSERT_FALSE(image.empty());
+	ExpectPixels(image, 1, 1, { 16, 32, 64, 255 });
+}
 
 TEST(TerminalClipboardPaste, RemoteDibV5PreservesStraightAlphaAndPngBytesOutliveTheSource)
 {
@@ -264,7 +435,7 @@ TEST(TerminalClipboardPaste, RemotePaneResetCancelsAFileCaptureAndFencesIncomple
 	ASSERT_TRUE(viewport.CanPasteRemoteFiles());
 	PasteBlock drop(FileDrop({ L"\\\\host\\share\\file" }));
 	ASSERT_NE(nullptr, drop.Get());
-	(void)::SendMessageW(window, WM_DROPFILES, reinterpret_cast<WPARAM>(drop.Release()), 0);
+	(void)::SendMessageW(window, WM_DROPFILES, cxx::WindowMessage::ToWord(drop.Release()), 0);
 	ASSERT_EQ((std::vector<Capture>{ Capture::Capturing }), events);
 	EXPECT_NE(0u, id);
 	viewport.ResetSessionInputState();

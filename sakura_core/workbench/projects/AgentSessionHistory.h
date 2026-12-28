@@ -35,11 +35,12 @@ enum class EAgentSessionProvider : std::uint8_t {
 //! can be placed in a shell command line without quoting.
 struct AgentSessionRecord final {
 	EAgentSessionProvider provider{ EAgentSessionProvider::ClaudeCode };
-	std::wstring id;
-	std::wstring title;	//! normalized display title; empty when the agent recorded none
+	std::wstring id{};
+	std::wstring title{};	//! normalized display title; empty when the agent recorded none
 	std::int64_t lastActivityUnixSeconds{};	//! 0 = unknown
 
-	[[nodiscard]] bool operator==(const AgentSessionRecord&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRecord&, const AgentSessionRecord&) noexcept = default;
 };
 
 inline constexpr std::size_t kMaximumAgentSessionIdLength = 128;
@@ -163,8 +164,8 @@ enum class ECodexRenameReply : std::uint8_t {
 //! session file: the id a new entry must name as its parent (nullopt when the
 //! file holds only the header) and every id already used.
 struct PiSessionChain final {
-	std::optional<std::string> lastEntryId;
-	std::vector<std::string> entryIds;
+	std::optional<std::string> lastEntryId{};
+	std::vector<std::string> entryIds{};
 };
 //! nullopt unless `file` is a complete Pi session for `sessionId`: it ends
 //! with '\n', its first line is the `session` header with that id, and every

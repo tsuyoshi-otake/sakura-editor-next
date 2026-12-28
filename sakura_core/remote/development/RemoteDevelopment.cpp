@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/development/RemoteDevelopment.h"
 
 #include "remote/identity/RemoteIdentity.h"
@@ -18,6 +19,7 @@
 #include <charconv>
 #include <limits>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace remote {
@@ -94,11 +96,12 @@ bool Status(const RemoteObject& result, RemoteGitStatus& status)
 	std::size_t rows = 0;
 	if (!CountStatusRows(porcelain, rows)) return false;
 	auto state = workbench::scm::ParsePorcelainV2(porcelain);
-	if (!state.repository || state.changes.size() != rows) return false;
-	for (const auto& change : state.changes) {
-		if (!RemoteFiles::ValidPath(change.path) ||
-			(!change.originalPath.empty() && !RemoteFiles::ValidPath(change.originalPath))) return false;
-	}
+	if (!state.IsRepository() || state.Changes().size() != rows) return false;
+	const auto& changes = state.Changes();
+	if (!std::all_of(changes.begin(), changes.end(), [](const auto& change) {
+		return RemoteFiles::ValidPath(change.Path()) &&
+			(change.OriginalPath().empty() || RemoteFiles::ValidPath(change.OriginalPath()));
+	})) return false;
 	status.state = std::move(state);
 	status.truncated = *truncated;
 	return true;
@@ -125,6 +128,78 @@ bool Match(const RemoteObject& hit, workbench::search::SearchMatch& match)
 	match = { *line, static_cast<int>(*column), static_cast<int>(*length), *preview,
 		static_cast<int>(*offset), static_cast<int>(*length) };
 	return true;
+}
+
+using workbench::search::SearchEncoding;
+using workbench::search::SearchFileScope;
+
+std::wstring_view EncodingName(SearchEncoding encoding) noexcept
+{
+	switch (encoding) {
+	case SearchEncoding::Auto: return L"auto";
+	case SearchEncoding::Utf8: return L"utf8";
+	case SearchEncoding::Utf16LE: return L"utf16le";
+	case SearchEncoding::Utf16BE: return L"utf16be";
+	case SearchEncoding::Cp932: return L"cp932";
+	}
+	return {};
+}
+
+bool ValidMasks(const std::vector<std::wstring>& masks) noexcept
+{
+	return masks.size() <= 32 && std::ranges::all_of(masks, [](const auto& mask) {
+		return !mask.empty() && mask.size() <= 255 && mask.find_first_of(L"\r\n/\\") == mask.npos
+			&& mask.find(L'\0') == mask.npos && ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+				mask.data(), static_cast<int>(mask.size()), nullptr, 0, nullptr, nullptr) > 0;
+	});
+}
+
+// Verify the requested case-sensitive POSIX scope on the receiving side.
+// A '?' consumes one Unicode scalar, including a supplementary character.
+bool MatchesMask(std::wstring_view name, std::wstring_view mask) noexcept
+{
+	const auto next = [name](std::size_t at) {
+		return at + ((name[at] >= 0xd800 && name[at] <= 0xdbff) ? 2 : 1);
+	};
+	std::size_t i = 0, j = 0, star = mask.npos, resume = 0;
+	while (i < name.size()) {
+		if (j < mask.size() && mask[j] == L'*') {
+			star = ++j;
+			resume = i;
+		} else if (j < mask.size() && mask[j] == L'?') {
+			i = next(i);
+			++j;
+		} else if (j < mask.size() && mask[j] == name[i]) {
+			++i;
+			++j;
+		} else if (star != mask.npos && resume < name.size()) {
+			resume = next(resume);
+			i = resume;
+			j = star;
+		} else return false;
+	}
+	return mask.find_first_not_of(L'*', j) == mask.npos;
+}
+
+bool InScope(std::wstring_view path, const SearchFileScope& scope)
+{
+	const auto& folder = scope.Folder();
+	if (!folder.empty()) {
+		if (!path.starts_with(folder) || path.size() <= folder.size() || path[folder.size()] != L'/') return false;
+		path.remove_prefix(folder.size() + 1);
+	}
+	const auto matches = [](const auto& masks, std::wstring_view name) {
+		return std::ranges::any_of(masks, [name](const auto& mask) { return MatchesMask(name, mask); });
+	};
+	for (;;) {
+		const auto slash = path.find(L'/');
+		const auto name = path.substr(0, slash);
+		if (name == L".git") return false;
+		if (slash == path.npos) return (scope.IncludeFiles().empty() || matches(scope.IncludeFiles(), name))
+			&& !matches(scope.ExcludeFiles(), name);
+		if (!scope.Recursive() || matches(scope.ExcludeFolders(), name)) return false;
+		path.remove_prefix(slash + 1);
+	}
 }
 
 bool ValidQuery(std::wstring_view text)
@@ -176,10 +251,10 @@ std::optional<RevisionTarget> ResolveRevisionTarget(
 	const RemoteConnectionOptions& options, std::wstring_view resource)
 {
 	const auto uri = platform::uri::Uri::Parse(resource);
-	if (!uri || uri.value->Scheme() != workbench::scm::kGitUriScheme || uri.value->Fragment() ||
-		!uri.value->Query() || !uri.value->HasAuthority()) return std::nullopt;
-	auto target = workbench::scm::ParseGitUriQuery(*uri.value->Query());
-	if (!target || target->path != uri.value->Path() || !RevisionRef(target->ref)) return std::nullopt;
+	if (!uri || uri.Value()->Scheme() != workbench::scm::kGitUriScheme || uri.Value()->Fragment() ||
+		!uri.Value()->Query() || !uri.Value()->HasAuthority()) return std::nullopt;
+	auto target = workbench::scm::ParseGitUriQuery(*uri.Value()->Query());
+	if (!target || target->path != uri.Value()->Path() || !RevisionRef(target->ref)) return std::nullopt;
 	// Preserve the original escaped path. Reconstructing from a decoded path
 	// here would accept encoded separators and other noncanonical spellings.
 	const auto file = L"vscode-remote" + std::wstring(resource.substr(
@@ -242,9 +317,9 @@ bool BranchName(std::wstring_view name)
 enum class Operation { Read, NativeProjection, Authorize, GitList, GitMutation };
 
 struct GitInvocation {
-	std::wstring method;
-	RemoteObject params;
-	Operation operation = Operation::GitMutation;
+	std::wstring method{};
+	RemoteObject params{};
+	Operation operation{ Operation::GitMutation };
 };
 
 bool Command(const RemoteGitRequest& request, GitInvocation& call)
@@ -329,9 +404,14 @@ struct RemoteDevelopment::Impl final : std::enable_shared_from_this<Impl> {
 	explicit Impl(RemoteSession& owner) : session(owner) {}
 	using Completion = std::function<void(RemoteReply)>;
 	struct Pending {
-		std::uint64_t epoch{};
+		Pending(std::uint64_t generation, std::wstring session, Operation request, Completion callback)
+			: epoch(generation), sessionId(std::move(session)), operation(request), complete(std::move(callback)) {}
+	private:
+		friend struct Impl;
+		friend class RemoteDevelopment;
+		const std::uint64_t epoch{};
 		std::wstring sessionId;
-		Operation operation = Operation::Read;
+		const Operation operation;
 		Completion complete;
 	};
 
@@ -403,8 +483,8 @@ struct RemoteDevelopment::Impl final : std::enable_shared_from_this<Impl> {
 		if (reply.errorCode == L"authorization_required") reply.errorCode = L"trust_required";
 		if (op.epoch == authorizedEpoch && (reply.errorCode == L"trust_required" ||
 			reply.errorCode == L"stale_session" || reply.errorCode == L"not_repository")) authorizedEpoch = 0;
-		try { op.complete(std::move(reply)); }
-		catch (...) { /* A detached view cannot prevent delivery of other terminal outcomes. */ }
+		/* A detached view cannot prevent delivery of other terminal outcomes. */
+		(void)platform::foundation::CallbackBoundary::Try([&] { op.complete(std::move(reply)); });
 	}
 
 	bool Cancel(Id id)
@@ -417,6 +497,8 @@ struct RemoteDevelopment::Impl final : std::enable_shared_from_this<Impl> {
 
 	RemoteSession& session;
 	std::uint64_t authorizedEpoch{};
+private:
+	friend class RemoteDevelopment;
 	std::wstring authorizedSession;
 	std::wstring authorizedRoot;
 	Id next = 0;
@@ -513,7 +595,7 @@ std::wstring RemoteGitRevisionUri(const RemoteConnectionOptions& options,
 	if (query.empty()) return {};
 	const auto git = platform::uri::Uri::FromComponents(std::wstring(workbench::scm::kGitUriScheme),
 		file->Authority(), file->Path(), std::move(query), std::nullopt, true);
-	return git ? git.value->ToString() : std::wstring{};
+	return git ? git.Value()->ToString() : std::wstring{};
 }
 
 RemoteDevelopment::Id RemoteDevelopment::GitRevision(std::wstring_view resourceUri,
@@ -634,13 +716,13 @@ RemoteDevelopment::Id RemoteDevelopment::GitDiff(std::wstring relativePath, bool
 }
 
 RemoteSearchWords::RemoteSearchWords(const workbench::search::SearchQuery& query)
-	: m_sensitive(query.matchCase)
+	: m_sensitive(query.MatchCase())
 {
 	// The native word parser consults the current editor profile and font
 	// metrics. A headless service without that profile cannot infer them.
-	if (!query.wholeWord || query.useRegex || !ValidQuery(query.text) || !GetDllShareDataPtr()) return;
+	if (!query.WholeWord() || query.UseRegex() || !ValidQuery(query.Text()) || !GetDllShareDataPtr()) return;
 	std::vector<std::pair<const wchar_t*, CLogicInt>> terms;
-	CSearchAgent::CreateWordList(terms, query.text.c_str(), static_cast<int>(query.text.size()));
+	CSearchAgent::CreateWordList(terms, query.Text().c_str(), static_cast<int>(query.Text().size()));
 	m_terms.reserve(terms.size());
 	for (const auto& [text, length] : terms) m_terms.emplace_back(text, static_cast<int>(length));
 }
@@ -689,6 +771,98 @@ bool RemoteSearchWords::Matches(std::wstring_view line, std::size_t offset, std:
 	return found == line.data() + offset && foundLength == static_cast<int>(length);
 }
 
+bool IsValidRemoteSearchQuery(const workbench::search::SearchQuery& query) noexcept
+{
+	const auto validText = [](const std::wstring& text, std::size_t limit) noexcept {
+		return text.size() <= limit && text.find(L'\0') == text.npos &&
+			(text.empty() || ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+				static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr) > 0);
+	};
+	if (query.Text().empty() || !validText(query.Text(), 128) || !validText(query.ReplaceText(), 4096)
+		|| EncodingName(query.Encoding()).empty()) return false;
+	if (!query.FileScope()) return true;
+	const auto& scope = *query.FileScope();
+	std::wstring_view folder = scope.Folder();
+	if (!RemoteFiles::ValidPath(folder, true) || !ValidMasks(scope.IncludeFiles())
+		|| !ValidMasks(scope.ExcludeFiles()) || !ValidMasks(scope.ExcludeFolders())) return false;
+	while (!folder.empty()) {
+		const auto slash = folder.find(L'/');
+		if (folder.substr(0, slash) == L".git") return false;
+		if (slash == folder.npos) break;
+		folder.remove_prefix(slash + 1);
+	}
+	return true;
+}
+
+RemoteDevelopment::Id RemoteDevelopment::SearchCandidates(const workbench::search::SearchQuery& query,
+	CandidateCallback callback)
+{
+	if (!callback) return 0;
+	const auto self = m_impl;
+	if (!IsValidRemoteSearchQuery(query) || !query.ReplaceText().empty() || query.PreserveCase()) {
+		callback({ self->session.Snapshot().epoch, L"invalid_params", L"Invalid native search." }, {}, false, 0);
+		return 0;
+	}
+	const auto masks = [](const std::vector<std::wstring>& items) {
+		// Masks cannot contain CR/LF. Keep the v1 search envelope flat.
+		std::wstring list;
+		for (const auto& item : items) {
+			if (!list.empty()) list.push_back(L'\n');
+			list += item;
+		}
+		return Value(std::move(list));
+	};
+	auto scope = query.FileScope().value_or(SearchFileScope({}, {}, {}, {}, true));
+	RemoteObject params{
+		{ L"mode", Value(std::wstring(L"nativeCandidates")) },
+		{ L"encoding", Value(std::wstring(EncodingName(query.Encoding()))) },
+		{ L"folder", Value(scope.Folder()) }, { L"recursive", Value(scope.Recursive()) },
+		{ L"include", masks(scope.IncludeFiles()) }, { L"exclude", masks(scope.ExcludeFiles()) },
+		{ L"excludeFolders", masks(scope.ExcludeFolders()) }
+	};
+	return self->Start(L"search", std::move(params), [owner = &self->session, scope = std::move(scope),
+		callback = std::move(callback)](RemoteReply reply) {
+		std::vector<RemoteEntry> files;
+		const auto* listed = Field<Value::Array>(reply.result, L"files");
+		const auto* partial = Field<bool>(reply.result, L"truncated");
+		const auto* skipped = Field<std::int64_t>(reply.result, L"skipped");
+		const auto decode = [&]() -> bool {
+			if (!listed || listed->size() > 16384 || !partial || !skipped || *skipped < 0 || *skipped > 16384)
+				return false;
+			const auto& session = owner->Snapshot();
+			std::set<std::wstring_view> unique;
+			std::int64_t available = 64 << 20;
+			files.reserve(listed->size());
+			for (const auto& value : *listed) {
+				const auto* object = std::get_if<RemoteObject>(&value.Value());
+				if (!object) return false;
+				const auto* path = Field<std::wstring>(*object, L"path");
+				const auto* token = Field<std::wstring>(*object, L"version");
+				const auto* size = Field<std::int64_t>(*object, L"size");
+				if (!path || !RemoteFiles::ValidPath(*path) || !InScope(*path, scope) || !unique.insert(*path).second
+					|| !token || token->size() != 64 || token->find_first_not_of(L"0123456789abcdef") != token->npos
+					|| !size || *size < 0 || *size > (2 << 20) || *size > available) return false;
+				available -= *size;
+				auto& entry = files.emplace_back();
+				entry.path = *path;
+				entry.size = static_cast<std::uint64_t>(*size);
+				entry.type = L"file";
+				entry.version.m_root = session.canonicalPath;
+				entry.version.m_session = session.sessionId;
+				entry.version.m_epoch = session.epoch;
+				entry.version.m_path = *path;
+				entry.version.m_token = *token;
+			}
+			return true;
+		};
+		if (!reply.Succeeded()) return callback(Outcome(reply), {}, false, 0);
+		bool valid = false;
+		if (!platform::foundation::CallbackBoundary::Try([&] { valid = decode(); }) || !valid)
+			return callback(Invalid(reply), {}, false, 0);
+		callback(Outcome(reply), std::move(files), *partial, static_cast<std::size_t>(*skipped));
+	});
+}
+
 RemoteDevelopment::Id RemoteDevelopment::Search(workbench::search::SearchQuery query,
 	std::function<void(RemoteSearchResults)> callback)
 {
@@ -696,10 +870,11 @@ RemoteDevelopment::Id RemoteDevelopment::Search(workbench::search::SearchQuery q
 	auto self = m_impl;
 	std::wstring validation;
 	RemoteSearchWords words(query);
-	if (query.useRegex || query.preserveCase || !query.replaceText.empty()) validation = L"unsupported";
-	else if (!ValidQuery(query.text)) validation = L"invalid_params";
-	else if (query.wholeWord && words.Empty()) validation = L"unsupported";
-	RemoteObject params{ { L"query", Value(std::move(query.text)) }, { L"caseSensitive", Value(query.matchCase) },
+	if (query.UseRegex() || query.Encoding() != SearchEncoding::Auto || query.FileScope() ||
+		query.PreserveCase() || !query.ReplaceText().empty()) validation = L"unsupported";
+	else if (!ValidQuery(query.Text())) validation = L"invalid_params";
+	else if (query.WholeWord() && words.Empty()) validation = L"unsupported";
+	RemoteObject params{ { L"query", Value(std::move(query).TakeText()) }, { L"caseSensitive", Value(query.MatchCase()) },
 		{ L"limit", Value(static_cast<std::int64_t>(kMaxMatches)) } };
 	if (validation.empty() && !words.Empty()) words.AddTo(params);
 	return self->Start(L"search", std::move(params), [owner = &self->session, words = std::move(words),
@@ -715,7 +890,7 @@ RemoteDevelopment::Id RemoteDevelopment::Search(workbench::search::SearchQuery q
 				static_cast<std::uint64_t>(*skipped) > (std::numeric_limits<std::size_t>::max)()) return false;
 			output.skipped = static_cast<std::size_t>(*skipped);
 			auto& results = output.results;
-			if (*truncated) results.completion = workbench::search::ESearchCompletion::LimitHit;
+			if (*truncated) results.Finish(workbench::search::ESearchCompletion::LimitHit);
 			std::map<std::wstring, std::size_t> groups;
 			for (const auto& hit : *hits) {
 				const auto* object = std::get_if<RemoteObject>(&hit.Value());
@@ -726,10 +901,10 @@ RemoteDevelopment::Id RemoteDevelopment::Search(workbench::search::SearchQuery q
 				if (!path || !RemoteFiles::ValidPath(*path) || !token || token->size() != 64 ||
 					token->find_first_not_of(L"0123456789abcdef") != token->npos || !Match(*object, match)) return false;
 				if (!words.Empty()) {
-					if (!GetDllShareDataPtr() || (match.column > 1 && !match.previewOffset)) return false;
-					if (!words.Matches(match.preview, match.previewOffset, match.length)) continue;
+					if (!GetDllShareDataPtr() || (match.Column() > 1 && !match.PreviewOffset())) return false;
+					if (!words.Matches(match.Preview(), match.PreviewOffset(), match.Length())) continue;
 				}
-				const auto [it, added] = groups.try_emplace(*path, results.files.size());
+				const auto [it, added] = groups.try_emplace(*path, results.Files().size());
 				if (added) {
 					const auto uri = RemoteFileUri(scope.options, *path);
 					if (!uri) return false;
@@ -742,13 +917,12 @@ RemoteDevelopment::Id RemoteDevelopment::Search(workbench::search::SearchQuery q
 					output.paths.push_back(*path);
 					output.versions.push_back(std::move(version));
 					const auto slash = path->rfind(L'/');
-					results.files.push_back({ uri->ToString(),
+					results.AddFile({ uri->ToString(),
 						slash == path->npos ? std::wstring() : path->substr(0, slash),
 						slash == path->npos ? *path : path->substr(slash + 1), {} });
 				}
 				else if (output.versions[it->second].m_token != *token) return false;
-				results.files[it->second].matches.emplace_back(std::move(match));
-				++results.matchCount;
+				results.AppendMatch(it->second, std::move(match));
 			}
 			return true;
 		};
@@ -756,7 +930,7 @@ RemoteDevelopment::Id RemoteDevelopment::Search(workbench::search::SearchQuery q
 			output = {};
 			static_cast<RemoteFileResult&>(output) = Invalid(reply);
 		}
-		if (output.errorCode == L"cancelled") output.results.completion = workbench::search::ESearchCompletion::Cancelled;
+		if (output.errorCode == L"cancelled") output.results.Finish(workbench::search::ESearchCompletion::Cancelled);
 		callback(std::move(output));
 	}, std::move(validation));
 }
@@ -776,13 +950,12 @@ void RemoteDevelopment::Shutdown() noexcept
 	for (auto& [id, operation] : remaining) {
 		// Detach all callbacks before invoking UI code, including callbacks
 		// that throw or shut down another consumer recursively.
-		try {
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			if (operation.operation == Operation::GitMutation) {
 				operation.complete({ operation.epoch, id, {}, L"outcome_unknown", L"Git completion was not confirmed." });
 			}
 			else operation.complete({ operation.epoch, id, {}, L"cancelled", L"Remote service stopped." });
-		}
-		catch (...) {}
+		});
 	}
 }
 

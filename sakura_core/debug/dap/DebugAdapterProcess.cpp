@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "debug/dap/DebugAdapterProcess.h"
 
 #include "cxx/ResourceHolder.hpp"
@@ -166,11 +167,35 @@ private:
 
 class DebugAdapterProcess::Connection final {
 public:
-	~Connection()
+	~Connection() { (void)StopTree(); }
+
+	bool StopTree() noexcept
 	{
-		// Kill on close covers both a crashed adapter and any surviving descendants.
+		if (!m_job) return true;
+		// Exiting the adapter alone does not release a debuggee's working directory.
+		// Keep the job observable until all descendants have exited, with the same
+		// one-second close budget. Kill-on-close remains the last resort.
+		const auto deadline = ::GetTickCount64() + 1000;
+		bool empty = !m_process;
+		if (m_process && ::TerminateJobObject(m_job.get(), 1)) {
+			DWORD delay = 1;
+			for (;;) {
+				JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+				if (!::QueryInformationJobObject(m_job.get(), JobObjectBasicAccountingInformation,
+					&info, sizeof(info), nullptr)) break;
+				if (info.ActiveProcesses == 0) {
+					empty = true;
+					break;
+				}
+				const auto now = ::GetTickCount64();
+				if (now >= deadline) break;
+				const DWORD jitter = ::GetCurrentThreadId() % 3;
+				::Sleep(std::min<DWORD>(delay + jitter, static_cast<DWORD>(deadline - now)));
+				delay = std::min<DWORD>(32, delay * 2);
+			}
+		}
 		m_job.reset(nullptr);
-		if (m_process) (void)::WaitForSingleObject(m_process.get(), 1000);
+		return empty;
 	}
 
 	bool Launch(const std::wstring& python)
@@ -203,14 +228,10 @@ public:
 		startup.StartupInfo.hStdOutput = output.get();
 		startup.StartupInfo.hStdError = error.get();
 		startup.lpAttributeList = list;
-		PROCESS_INFORMATION process{};
 		auto command = L"\"" + python + L"\" -I -m debugpy.adapter";
 		const auto directory = python.substr(0, python.find_last_of(L"\\/") + 1);
-		if (!::CreateProcessW(python.c_str(), command.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, directory.c_str(), &startup.StartupInfo, &process)) return false;
-		m_process.reset(process.hProcess);
-		::CloseHandle(process.hThread);
-		return true;
+		return platform::process::ChildProcessLaunch::Redirected(m_process,
+			python.c_str(), command.data(), startup, directory.c_str(), nullptr);
 	}
 
 	bool Send(std::string_view bytes) { return m_input.Push(bytes); }
@@ -283,8 +304,8 @@ bool DebugAdapterProcess::StartLocked(const std::wstring& path)
 
 bool DebugAdapterProcess::Fail(const wchar_t* reason) noexcept
 {
-	m_error = reason;
 	m_connection.reset();
+	m_error.store(reason);
 	return false;
 }
 
@@ -319,13 +340,15 @@ bool DebugAdapterProcess::Poll(std::string& bytes)
 void DebugAdapterProcess::Close() noexcept
 {
 	std::scoped_lock lock(m_mutex);
+	if (m_connection && !m_connection->StopTree()) {
+		m_error.store(L"Could not confirm shutdown of the Python debug process tree.");
+	}
 	m_connection.reset();
 }
 
 std::wstring DebugAdapterProcess::Error() const
 {
-	std::scoped_lock lock(m_mutex);
-	return m_error;
+	return m_error.load();
 }
 
 } // namespace debug::dap

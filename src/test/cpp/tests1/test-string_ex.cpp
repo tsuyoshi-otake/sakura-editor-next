@@ -55,6 +55,62 @@ TEST(string_ex, auto_strchrW)
 	ASSERT_EQ(&test_data[1], auto_strchr(test_data, test_data[1]));
 }
 
+TEST(string_ex, BoundedPrintfCountsElementsAndProtectsAdjacentStorage)
+{
+	char narrow[] = "#.....!";
+	auto* const destination = narrow + 1;
+	EXPECT_EQ(4, auto_sprintf_s(destination, 5, "%s-%d", "ab", 7));
+	EXPECT_STREQ("ab-7", destination);
+	EXPECT_EQ(-1, auto_sprintf_s(destination, 5, "%s-%d", "xyz", 8));
+	EXPECT_STREQ("xyz-", destination);
+	EXPECT_EQ('\0', narrow[5]);
+	EXPECT_EQ('#', narrow[0]);
+	EXPECT_EQ('!', narrow[6]);
+
+	wchar_t wide[] = L"#.....!";
+	const std::span<WCHAR> part{ wide + 1, 5 };
+	const std::wstring label = L"ab";
+	EXPECT_EQ(4, auto_sprintf_s(part, L"%ls:%d", label.c_str(), 1));
+	EXPECT_STREQ(L"ab:1", part.data());
+	EXPECT_EQ(-1, auto_sprintf_s(part, L"%ls:%d", label.c_str(), 23));
+	EXPECT_STREQ(L"ab:2", part.data());
+	EXPECT_EQ(L'\0', wide[5]);
+	EXPECT_EQ(L'#', wide[0]);
+	EXPECT_EQ(L'!', wide[6]);
+}
+
+TEST(string_ex, BoundedPrintfPreservesArraySpanAndExplicitCountCalls)
+{
+	char narrow[8]{};
+	EXPECT_EQ(3, auto_sprintf_s(narrow, "%s%d", "ab", 7));
+	EXPECT_STREQ("ab7", narrow);
+	EXPECT_EQ(1, auto_sprintf_s(std::span<ACHAR>{ narrow }, "%%"));
+	EXPECT_STREQ("%", narrow);
+
+	wchar_t wide[8]{};
+	EXPECT_EQ(7, auto_sprintf_s(wide, std::size(wide), L"%d.%d.%d.%d", 1, 2, 3, 4));
+	EXPECT_STREQ(L"1.2.3.4", wide);
+	EXPECT_EQ(5, auto_sprintf_s(wide, L"%ls%ls%ls%ls%ls", L"a", L"b", L"c", L"d", L"e"));
+	EXPECT_STREQ(L"abcde", wide);
+	EXPECT_EQ(5, auto_sprintf_s(wide, std::size(wide), L"%*.*ls", 5, 3, L"abcd"));
+	EXPECT_STREQ(L"  abc", wide);
+	EXPECT_EQ(-1, auto_sprintf_s(wide, 1, L"%ls", L"z"));
+	EXPECT_EQ(L'\0', wide[0]);
+	EXPECT_EQ(L' ', wide[1]);
+}
+
+TEST(string_ex, WideCharacterSearchBorrowsTheMatchingPosition)
+{
+	wchar_t data[] = L"abc";
+	const wchar_t* const readOnly = data;
+	EXPECT_EQ(nullptr, auto_strchr(readOnly, L'd'));
+	EXPECT_EQ(data + 3, auto_strchr(readOnly, L'\0'));
+	wchar_t* const match = auto_strchr(data, L'b');
+	ASSERT_EQ(data + 1, match);
+	*match = L'd';
+	EXPECT_EQ(match, auto_strchr(readOnly, L'd'));
+}
+
 /*!
 	@brief 旧コード互換用。使わないでください。
 
@@ -64,8 +120,12 @@ TEST(string_ex, auto_strchrW)
 TEST(string_ex, auto_sprintfA)
 {
 	char szText[_MAX_PATH];
-	auto_sprintf(szText, "%s-%d", "test", 101);
+	EXPECT_EQ(8, auto_sprintf(szText, "%s-%d", "test", 101));
 	ASSERT_STREQ("test-101", szText);
+
+	char shortText[5]{};
+	EXPECT_EQ(-1, auto_sprintf(shortText, "%s-%d", "test", 101));
+	EXPECT_STREQ("test", shortText);
 }
 
 /*!
@@ -98,6 +158,23 @@ TEST(string_ex, strprintf)
 /*!
 	@brief 独自定義のフォーマット関数(C-Style風)。
  */
+TEST(string_ex, strprintfReusesReservedCapacityAndKeepsInteriorNulls)
+{
+	std::wstring wide;
+	wide.reserve(512);
+	EXPECT_EQ(3, strprintf(wide, L"A%lcB", 0));
+	EXPECT_EQ(std::wstring(L"A\0B", 3), wide);
+	EXPECT_EQ(5, strprintf(wide, L"%ls", L"again"));
+	EXPECT_EQ(L"again", wide);
+
+	std::string narrow;
+	narrow.reserve(512);
+	EXPECT_EQ(3, strprintf(narrow, "A%cB", 0));
+	EXPECT_EQ(std::string("A\0B", 3), narrow);
+	EXPECT_EQ(0, strprintf(narrow, "%s", ""));
+	EXPECT_TRUE(narrow.empty());
+}
+
 TEST(string_ex, strprintfWOutputToArg)
 {
 	std::wstring text(1024, L'\0');
@@ -223,10 +300,10 @@ TEST(string_ex, strprintfA_small_output)
 TEST(string_ex, wcstou8s)
 {
 	// wcs→u8変換ができること
-	ASSERT_STREQ(wcstou8s(L"This is 運命").data(), (LPCSTR)u8"This is 運命");
+	ASSERT_STREQ(wcstou8s(L"This is 運命").data(), reinterpret_cast<const char*>(u8"This is 運命"));
 
 	// 空文字列も問題なく変換できること
-	ASSERT_STREQ(wcstou8s(L"").data(), (LPCSTR)u8"");
+	ASSERT_STREQ(wcstou8s(L"").data(), reinterpret_cast<const char*>(u8""));
 }
 
 /*!
@@ -235,10 +312,10 @@ TEST(string_ex, wcstou8s)
 TEST(string_ex, u8stowcs)
 {
 	// u8→wcs変換ができること
-	ASSERT_STREQ(u8stowcs((LPCSTR)u8"This is 運命").data(), L"This is 運命");
+	ASSERT_STREQ(u8stowcs(reinterpret_cast<const char*>(u8"This is 運命")).data(), L"This is 運命");
 
 	// 空文字列も問題なく変換できること
-	ASSERT_STREQ(u8stowcs((LPCSTR)u8"").data(), L"");
+	ASSERT_STREQ(u8stowcs(reinterpret_cast<const char*>(u8"")).data(), L"");
 }
 
 /*!

@@ -49,17 +49,17 @@ void ExpectEquivalent(std::wstring_view text)
 	const auto rust = rust_candidate::Parse(text);
 	ASSERT_EQ(static_cast<bool>(cpp), static_cast<bool>(rust));
 	if (!cpp) {
-		EXPECT_EQ(CandidateStatus(cpp.error), rust.status);
+		EXPECT_EQ(CandidateStatus(cpp.Error()), rust.status);
 		return;
 	}
 	ASSERT_TRUE(rust.value);
-	EXPECT_EQ(cpp.value->Scheme(), rust.value->scheme);
-	EXPECT_EQ(cpp.value->Authority(), rust.value->authority);
-	EXPECT_EQ(cpp.value->Path(), rust.value->path);
-	EXPECT_EQ(cpp.value->Query(), rust.value->query);
-	EXPECT_EQ(cpp.value->Fragment(), rust.value->fragment);
-	EXPECT_EQ(cpp.value->HasAuthority(), rust.value->hasAuthority);
-	EXPECT_EQ(cpp.value->ToString(), rust.value->serialized);
+	EXPECT_EQ(cpp.Value()->Scheme(), rust.value->scheme);
+	EXPECT_EQ(cpp.Value()->Authority(), rust.value->authority);
+	EXPECT_EQ(cpp.Value()->Path(), rust.value->path);
+	EXPECT_EQ(cpp.Value()->Query(), rust.value->query);
+	EXPECT_EQ(cpp.Value()->Fragment(), rust.value->fragment);
+	EXPECT_EQ(cpp.Value()->HasAuthority(), rust.value->hasAuthority);
+	EXPECT_EQ(cpp.Value()->ToString(), rust.value->serialized);
 	EXPECT_EQ(SakuraUriCandidateStatus::Ok, rust.status);
 }
 
@@ -77,17 +77,17 @@ void ExpectComponentsEquivalent(
 		std::move(query), std::move(fragment), hasAuthority);
 	ASSERT_EQ(static_cast<bool>(cpp), static_cast<bool>(rust));
 	if (!cpp) {
-		EXPECT_EQ(CandidateStatus(cpp.error), rust.status);
+		EXPECT_EQ(CandidateStatus(cpp.Error()), rust.status);
 		return;
 	}
 	ASSERT_TRUE(rust.value);
-	EXPECT_EQ(cpp.value->Scheme(), rust.value->scheme);
-	EXPECT_EQ(cpp.value->Authority(), rust.value->authority);
-	EXPECT_EQ(cpp.value->Path(), rust.value->path);
-	EXPECT_EQ(cpp.value->Query(), rust.value->query);
-	EXPECT_EQ(cpp.value->Fragment(), rust.value->fragment);
-	EXPECT_EQ(cpp.value->HasAuthority(), rust.value->hasAuthority);
-	EXPECT_EQ(cpp.value->ToString(), rust.value->serialized);
+	EXPECT_EQ(cpp.Value()->Scheme(), rust.value->scheme);
+	EXPECT_EQ(cpp.Value()->Authority(), rust.value->authority);
+	EXPECT_EQ(cpp.Value()->Path(), rust.value->path);
+	EXPECT_EQ(cpp.Value()->Query(), rust.value->query);
+	EXPECT_EQ(cpp.Value()->Fragment(), rust.value->fragment);
+	EXPECT_EQ(cpp.Value()->HasAuthority(), rust.value->hasAuthority);
+	EXPECT_EQ(cpp.Value()->ToString(), rust.value->serialized);
 	EXPECT_EQ(SakuraUriCandidateStatus::Ok, rust.status);
 }
 
@@ -119,47 +119,54 @@ SakuraUriCandidateBufferV1 Buffer(std::vector<std::uint16_t>& storage) noexcept
 	return buffer;
 }
 
-struct OutputStorage {
-	std::vector<std::uint16_t> scheme;
-	std::vector<std::uint16_t> authority;
-	std::vector<std::uint16_t> path;
-	std::vector<std::uint16_t> query;
-	std::vector<std::uint16_t> fragment;
-	std::vector<std::uint16_t> serialized;
+class OutputStorage final {
+public:
+	OutputStorage(const SakuraUriCandidateMeasureV1& measure, std::uint16_t fill)
+		: m_scheme(static_cast<std::size_t>(measure.scheme_length), fill),
+		  m_authority(static_cast<std::size_t>(measure.authority_length), fill),
+		  m_path(static_cast<std::size_t>(measure.path_length), fill),
+		  m_query(static_cast<std::size_t>(measure.query_length), fill),
+		  m_fragment(static_cast<std::size_t>(measure.fragment_length), fill),
+		  m_serialized(static_cast<std::size_t>(measure.serialized_length), fill),
+		  m_fill(fill) {}
+
+	[[nodiscard]] SakuraUriCandidateBuffersV1 Buffers() & noexcept
+	{
+		SakuraUriCandidateBuffersV1 buffers{};
+		buffers.struct_size = sizeof(buffers);
+		buffers.abi_version = SAKURA_URI_CANDIDATE_ABI_VERSION_V1;
+		buffers.scheme = Buffer(m_scheme);
+		buffers.authority = Buffer(m_authority);
+		buffers.path = Buffer(m_path);
+		buffers.query = Buffer(m_query);
+		buffers.fragment = Buffer(m_fragment);
+		buffers.serialized = Buffer(m_serialized);
+		return buffers;
+	}
+
+	void ExpectUnchanged() const
+	{
+		const auto unchanged = [this](const auto& values) {
+			return std::all_of(values.begin(), values.end(),
+				[this](std::uint16_t value) { return value == m_fill; });
+		};
+		EXPECT_TRUE(unchanged(m_scheme));
+		EXPECT_TRUE(unchanged(m_authority));
+		EXPECT_TRUE(unchanged(m_path));
+		EXPECT_TRUE(unchanged(m_query));
+		EXPECT_TRUE(unchanged(m_fragment));
+		EXPECT_TRUE(unchanged(m_serialized));
+	}
+
+private:
+	std::vector<std::uint16_t> m_scheme;
+	std::vector<std::uint16_t> m_authority;
+	std::vector<std::uint16_t> m_path;
+	std::vector<std::uint16_t> m_query;
+	std::vector<std::uint16_t> m_fragment;
+	std::vector<std::uint16_t> m_serialized;
+	const std::uint16_t m_fill;
 };
-
-OutputStorage FilledStorage(const SakuraUriCandidateMeasureV1& measure, std::uint16_t fill)
-{
-	return {
-		std::vector<std::uint16_t>(static_cast<std::size_t>(measure.scheme_length), fill),
-		std::vector<std::uint16_t>(static_cast<std::size_t>(measure.authority_length), fill),
-		std::vector<std::uint16_t>(static_cast<std::size_t>(measure.path_length), fill),
-		std::vector<std::uint16_t>(static_cast<std::size_t>(measure.query_length), fill),
-		std::vector<std::uint16_t>(static_cast<std::size_t>(measure.fragment_length), fill),
-		std::vector<std::uint16_t>(static_cast<std::size_t>(measure.serialized_length), fill),
-	};
-}
-
-SakuraUriCandidateBuffersV1 Buffers(OutputStorage& storage) noexcept
-{
-	SakuraUriCandidateBuffersV1 buffers{};
-	buffers.struct_size = sizeof(buffers);
-	buffers.abi_version = SAKURA_URI_CANDIDATE_ABI_VERSION_V1;
-	buffers.scheme = Buffer(storage.scheme);
-	buffers.authority = Buffer(storage.authority);
-	buffers.path = Buffer(storage.path);
-	buffers.query = Buffer(storage.query);
-	buffers.fragment = Buffer(storage.fragment);
-	buffers.serialized = Buffer(storage.serialized);
-	return buffers;
-}
-
-bool AllEqual(const std::vector<std::uint16_t>& values, std::uint16_t expected)
-{
-	return std::all_of(values.begin(), values.end(), [expected](std::uint16_t value) {
-		return value == expected;
-	});
-}
 
 TEST(UriRustCandidate, MatchesFrozenParseAndSerializationCorpus)
 {
@@ -241,21 +248,16 @@ TEST(UriRustCandidate, CapacityFailureDoesNotPartiallyWriteAnyDestination)
 	ASSERT_GT(measure.serialized_length, 0u);
 
 	constexpr std::uint16_t poison = 0x5a5a;
-	auto storage = FilledStorage(measure, poison);
-	storage.serialized.pop_back();
-	const auto buffers = Buffers(storage);
+	OutputStorage storage(measure, poison);
+	auto buffers = storage.Buffers();
+	--buffers.serialized.capacity;
 	auto output = Measure();
 	output.scheme_length = 77;
 	EXPECT_EQ(SakuraUriCandidateStatus::InvalidCapacity,
 		sakura_uri_candidate_parse_write_v1(&input, &buffers, &output));
 	EXPECT_EQ(std::numeric_limits<std::uint64_t>::max(), output.scheme_length);
 	EXPECT_EQ(std::numeric_limits<std::uint32_t>::max(), output.has_query);
-	EXPECT_TRUE(AllEqual(storage.scheme, poison));
-	EXPECT_TRUE(AllEqual(storage.authority, poison));
-	EXPECT_TRUE(AllEqual(storage.path, poison));
-	EXPECT_TRUE(AllEqual(storage.query, poison));
-	EXPECT_TRUE(AllEqual(storage.fragment, poison));
-	EXPECT_TRUE(AllEqual(storage.serialized, poison));
+	storage.ExpectUnchanged();
 }
 
 TEST(UriRustCandidate, InvalidAbiAndOverlappingOutputsFailClosed)
@@ -272,16 +274,14 @@ TEST(UriRustCandidate, InvalidAbiAndOverlappingOutputsFailClosed)
 	auto measure = Measure();
 	ASSERT_EQ(SakuraUriCandidateStatus::Ok,
 		sakura_uri_candidate_parse_measure_v1(&input, &measure));
-	auto storage = FilledStorage(measure, 0x4242);
-	auto buffers = Buffers(storage);
-	ASSERT_FALSE(storage.scheme.empty());
-	buffers.authority.data = storage.scheme.data();
-	buffers.authority.capacity = static_cast<std::uint64_t>(storage.scheme.size());
+	OutputStorage storage(measure, 0x4242);
+	auto buffers = storage.Buffers();
+	ASSERT_GT(buffers.scheme.capacity, 0u);
+	buffers.authority = buffers.scheme;
 	output = Measure();
 	EXPECT_EQ(SakuraUriCandidateStatus::InvalidArgument,
 		sakura_uri_candidate_parse_write_v1(&input, &buffers, &output));
-	EXPECT_TRUE(AllEqual(storage.scheme, 0x4242));
-	EXPECT_TRUE(AllEqual(storage.authority, 0x4242));
+	storage.ExpectUnchanged();
 	EXPECT_EQ(std::numeric_limits<std::uint64_t>::max(), output.serialized_length);
 }
 

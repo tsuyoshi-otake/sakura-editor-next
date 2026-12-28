@@ -206,4 +206,32 @@ TEST(StaticString, test001)
 	EXPECT_THAT(static_cast<size_t>(std::distance(constPath.begin(), constPath.end())), Eq(constPath.length()));
 }
 
+TEST(StaticString, PrintfReservesTheTerminatorAndReturnsTheCrtResult)
+{
+	StaticString<6> values[2]{};
+	values[1] = L"guard";
+	EXPECT_EQ(5, ::swprintf_s(values[0], L"%ls-%02d", L"ab", 3));
+	EXPECT_STREQ(L"ab-03", values[0].c_str());
+	EXPECT_EQ(-1, ::swprintf_s(values[0], L"%ls-%02d", L"abc", 4));
+	EXPECT_EQ(L'\0', values[0].data()[5]);
+	EXPECT_STREQ(L"abc-0", values[0].c_str());
+	EXPECT_STREQ(L"guard", values[1].c_str());
+
+	StaticString<1> one;
+	EXPECT_EQ(-1, ::swprintf_s(one, L"%ls", L"x"));
+	EXPECT_TRUE(one.empty());
+	EXPECT_EQ(0, ::swprintf_s(one, L""));
+}
+
+TEST(StaticString, PrintfKeepsTheNativeWideArrayOverload)
+{
+	wchar_t native[10]{};
+	StaticString<10> fixed;
+	constexpr wchar_t format[] = L"%u.%u.%u.%u%ls%ls";
+	EXPECT_EQ(9, ::swprintf_s(native, format, 1u, 2u, 3u, 4u, L"X", L"Y"));
+	EXPECT_EQ(9, ::swprintf_s(fixed, format, 1u, 2u, 3u, 4u, L"X", L"Y"));
+	EXPECT_STREQ(L"1.2.3.4XY", native);
+	EXPECT_STREQ(native, fixed.c_str());
+}
+
 } // namespace basis

@@ -1,10 +1,9 @@
 #include "StdAfx.h"
-#include "terminal/window/TerminalPaneLayout.h"
+#include "terminal/presentation/TerminalPaneLayout.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <numeric>
 
 namespace terminal {
 namespace {
@@ -133,11 +132,11 @@ TerminalPaneLayoutResult CalculateTerminalPaneLayout( const TerminalPaneLayoutIn
 		if( i + 1 < paneCount ) {
 			const auto divider = baseDivider + (static_cast<std::int64_t>(i) < extraDivider ? 1 : 0);
 			if( vertical ) {
-				result.paneDividers.push_back({ result.panesBounds.left, static_cast<LONG>(cursor),
-					result.panesBounds.right, static_cast<LONG>(cursor + divider) });
+				result.paneDividers.push_back({ { result.panesBounds.left, static_cast<LONG>(cursor),
+					result.panesBounds.right, static_cast<LONG>(cursor + divider) }, std::nullopt });
 			} else {
-				result.paneDividers.push_back({ static_cast<LONG>(cursor), result.panesBounds.top,
-					static_cast<LONG>(cursor + divider), result.panesBounds.bottom });
+				result.paneDividers.push_back({ { static_cast<LONG>(cursor), result.panesBounds.top,
+					static_cast<LONG>(cursor + divider), result.panesBounds.bottom }, std::nullopt });
 			}
 			cursor += divider;
 		}
@@ -148,18 +147,23 @@ TerminalPaneLayoutResult CalculateTerminalPaneLayout( const TerminalPaneLayoutIn
 namespace {
 
 std::int64_t MinimumTreeExtent( std::span<const TerminalPaneLayoutTreeNode> nodes,
-	std::size_t nodeIndex, bool vertical, unsigned int dpi ) noexcept
+	std::size_t nodeIndex, bool vertical, unsigned int dpi, std::vector<std::int64_t>& minimums ) noexcept
 {
 	const auto minimumPane = static_cast<std::int64_t>(Dip(80, dpi));
 	if( nodeIndex >= nodes.size() ) return minimumPane;
+	auto& cached = minimums[nodeIndex];
+	if( cached >= 0 ) return cached;
 	const auto& node = nodes[nodeIndex];
-	if( node.children.empty() ) return minimumPane;
+	if( node.Children().empty() ) {
+		cached = minimumPane;
+		return cached;
+	}
 
-	const bool splitsAlongAxis = node.orientation
+	const bool splitsAlongAxis = node.Orientation()
 		== (vertical ? TerminalPaneOrientation::Vertical : TerminalPaneOrientation::Horizontal);
 	std::int64_t extent = 0;
-	for( const auto child : node.children ) {
-		const auto childExtent = MinimumTreeExtent(nodes, child, vertical, dpi);
+	for( const auto child : node.Children() ) {
+		const auto childExtent = MinimumTreeExtent(nodes, child, vertical, dpi, minimums);
 		if( splitsAlongAxis ) {
 			extent = std::min<std::int64_t>(std::numeric_limits<std::int64_t>::max() - childExtent,
 				extent) + childExtent;
@@ -167,15 +171,16 @@ std::int64_t MinimumTreeExtent( std::span<const TerminalPaneLayoutTreeNode> node
 			extent = std::max(extent, childExtent);
 		}
 	}
-	if( splitsAlongAxis && node.children.size() > 1 ) {
+	if( splitsAlongAxis && node.Children().size() > 1 ) {
 		const auto divider = static_cast<std::int64_t>(Dip(4, dpi));
-		const auto dividerCount = static_cast<std::int64_t>(node.children.size() - 1);
+		const auto dividerCount = static_cast<std::int64_t>(node.Children().size() - 1);
 		if( dividerCount > 0 && extent <= std::numeric_limits<std::int64_t>::max() - divider * dividerCount ) {
 			extent += divider * dividerCount;
 		} else {
 			extent = std::numeric_limits<std::int64_t>::max();
 		}
 	}
+	cached = extent;
 	return extent;
 }
 
@@ -213,35 +218,38 @@ TerminalPaneLayoutResult CalculateTerminalPaneTreeLayout( const TerminalPaneTree
 	}
 	result.panesBounds = { static_cast<LONG>(paneLeft), input.content.top,
 		static_cast<LONG>(paneRight), input.content.bottom };
-	result.orientation = input.nodes[input.root].orientation;
+	result.orientation = input.nodes[input.root].Orientation();
 
 	const auto dividerDefault = static_cast<std::int64_t>(Dip(4, input.dpi));
+	// Every subtree needs at most one measurement per axis for this layout.
+	std::vector<std::int64_t> widths(input.nodes.size(), -1);
+	std::vector<std::int64_t> heights(input.nodes.size(), -1);
 	const auto layoutNode = [&](auto&& self, std::size_t nodeIndex, const RECT& bounds) -> void {
 		if( nodeIndex >= input.nodes.size() ) return;
 		const auto& node = input.nodes[nodeIndex];
-		if( node.children.empty() ) {
+		if( node.Children().empty() ) {
 			result.panes.push_back(bounds);
 			return;
 		}
-		if( node.children.size() == 1 ) {
-			self(self, node.children.front(), bounds);
+		if( node.Children().size() == 1 ) {
+			self(self, node.Children().front(), bounds);
 			return;
 		}
 
-		const bool vertical = node.orientation == TerminalPaneOrientation::Vertical;
+		const bool vertical = node.Orientation() == TerminalPaneOrientation::Vertical;
 		const auto primaryExtent = vertical
 			? static_cast<std::int64_t>(bounds.bottom) - bounds.top
 			: static_cast<std::int64_t>(bounds.right) - bounds.left;
-		const auto dividerCount = static_cast<std::int64_t>(node.children.size() - 1);
+		const auto dividerCount = static_cast<std::int64_t>(node.Children().size() - 1);
 		const auto totalDivider = std::min<std::int64_t>(primaryExtent, dividerCount * dividerDefault);
 		const auto baseDivider = dividerCount == 0 ? 0 : totalDivider / dividerCount;
 		const auto extraDivider = dividerCount == 0 ? 0 : totalDivider % dividerCount;
 		const auto available = primaryExtent - totalDivider;
 
-		bool weighted = node.weights.size() == node.children.size();
+		bool weighted = node.Weights().size() == node.Children().size();
 		std::int64_t weightSum = 0;
 		if( weighted ) {
-			for( const auto weight : node.weights ) {
+			for( const auto weight : node.Weights() ) {
 				if( weight <= 0 || weightSum > std::numeric_limits<std::int64_t>::max() - weight ) {
 					weighted = false;
 					break;
@@ -252,28 +260,27 @@ TerminalPaneLayoutResult CalculateTerminalPaneTreeLayout( const TerminalPaneTree
 		}
 
 		std::vector<std::int64_t> minimums;
-		minimums.reserve(node.children.size());
+		minimums.reserve(node.Children().size());
 		std::int64_t totalMinimum = 0;
-		for( const auto child : node.children ) {
-			const auto minimum = MinimumTreeExtent(input.nodes, child, vertical, input.dpi);
+		for( const auto child : node.Children() ) {
+			const auto minimum = MinimumTreeExtent(input.nodes, child, vertical, input.dpi, vertical ? heights : widths);
 			minimums.push_back(minimum);
 			if( totalMinimum <= std::numeric_limits<std::int64_t>::max() - minimum ) totalMinimum += minimum;
 			else totalMinimum = std::numeric_limits<std::int64_t>::max();
 		}
 		const bool canHonorMinimum = totalMinimum <= available;
 		const auto distributable = canHonorMinimum ? available - totalMinimum : available;
-		const auto denominator = weighted ? weightSum : static_cast<std::int64_t>(node.children.size());
+		const auto denominator = weighted ? weightSum : static_cast<std::int64_t>(node.Children().size());
 		std::vector<RECT> childBounds;
-		childBounds.reserve(node.children.size());
+		childBounds.reserve(node.Children().size());
 		std::int64_t cursor = vertical ? bounds.top : bounds.left;
 		std::int64_t allocated = 0;
-		for( std::size_t index = 0; index < node.children.size(); ++index ) {
+		std::int64_t allocatedWeight = 0;
+		for( std::size_t index = 0; index < node.Children().size(); ++index ) {
 			std::int64_t variableExtent = distributable - allocated;
-			if( index + 1 < node.children.size() ) {
-				const auto numerator = weighted
-					? std::accumulate(node.weights.begin(), node.weights.begin() + index + 1, std::int64_t{})
-					: static_cast<std::int64_t>(index + 1);
-				variableExtent = ProportionalExtent(distributable, numerator, denominator) - allocated;
+			if( index + 1 < node.Children().size() ) {
+				allocatedWeight += weighted ? node.Weights()[index] : 1;
+				variableExtent = ProportionalExtent(distributable, allocatedWeight, denominator) - allocated;
 			}
 			variableExtent = std::max<std::int64_t>(0, variableExtent);
 			const auto fullExtent = (canHonorMinimum ? minimums[index] : 0) + variableExtent;
@@ -286,25 +293,22 @@ TerminalPaneLayoutResult CalculateTerminalPaneTreeLayout( const TerminalPaneTree
 			}
 			cursor += fullExtent;
 			allocated += variableExtent;
-			if( index + 1 < node.children.size() ) {
+			if( index + 1 < node.Children().size() ) {
 				cursor += baseDivider + (static_cast<std::int64_t>(index) < extraDivider ? 1 : 0);
 			}
 		}
 
-		for( std::size_t index = 0; index < node.children.size(); ++index ) {
-			self(self, node.children[index], childBounds[index]);
-			if( index + 1 >= node.children.size() ) continue;
+		for( std::size_t index = 0; index < node.Children().size(); ++index ) {
+			self(self, node.Children()[index], childBounds[index]);
+			if( index + 1 >= node.Children().size() ) continue;
 			RECT divider{};
 			if( vertical ) {
 				divider = { bounds.left, childBounds[index].bottom, bounds.right, childBounds[index + 1].top };
 			} else {
 				divider = { childBounds[index].right, bounds.top, childBounds[index + 1].left, bounds.bottom };
 			}
-			result.paneDividers.push_back(divider);
-			result.paneDividerNodes.push_back(nodeIndex);
-			result.paneDividerChildren.push_back(index);
-			result.paneDividerFirstPanes.push_back(childBounds[index]);
-			result.paneDividerSecondPanes.push_back(childBounds[index + 1]);
+			result.paneDividers.push_back({ divider,
+				TerminalPaneDragTarget{ nodeIndex, index, childBounds[index], childBounds[index + 1] } });
 		}
 	};
 

@@ -9,6 +9,8 @@
 
 #include "senp/SenpTextResource.h"
 
+#include <algorithm>
+#include <numeric>
 #include <Windows.h>
 
 #include <limits>
@@ -189,9 +191,8 @@ bool IsCoherentRequest(const ControlSenpRpcRequest& request) noexcept
 		// staleness check pass against a workspace that was never captured.
 		if (request.Workspace().Generation() <= 0 || request.Workspace().Revision() <= 0) return false;
 		if (request.Workspace().Folders().size() > kControlSenpRpcMaximumWorkspaceFolders) return false;
-		for (const auto& folder : request.Workspace().Folders()) {
-			if (folder.empty()) return false;
-		}
+		const auto& folders = request.Workspace().Folders();
+		if (std::any_of(folders.begin(), folders.end(), [](const auto& folder) { return folder.empty(); })) return false;
 		return request.Owner() == ControlSenpRpcOwner{} && request.GrantId().empty()
 			&& request.Capabilities() == 0 && !hasRead && !hasTool && request.Arguments().empty()
 			&& !hasResource && request.Offset() == 0 && request.Length() == 0;
@@ -291,8 +292,8 @@ senp::ContributionOwnerIdentity ToContributionOwner(const ControlSenpRpcOwner& o
 
 ControlSenpRpcOwner FromContributionOwner(const senp::ContributionOwnerIdentity& owner)
 {
-	return ControlSenpRpcOwner(owner.extensionId, owner.packageDigest, owner.generation,
-		owner.workspaceRevision, owner.accountGeneration);
+	return ControlSenpRpcOwner(owner.ExtensionId(), owner.PackageDigest(), owner.Generation(),
+		owner.WorkspaceRevision(), owner.AccountGeneration());
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeControlSenpRpcRequest(const ControlSenpRpcRequest& request)
@@ -324,10 +325,10 @@ std::optional<std::vector<std::uint8_t>> EncodeControlSenpRpcRequest(const Contr
 	Put<std::uint64_t>(bytes, static_cast<std::uint64_t>(request.Workspace().Generation()));
 	Put<std::uint64_t>(bytes, static_cast<std::uint64_t>(request.Workspace().Revision()));
 	Put<std::uint32_t>(bytes, static_cast<std::uint32_t>(request.Workspace().Folders().size()));
-	for (const auto& folder : request.Workspace().Folders()) {
-		if (!PutWide(bytes, folder)) return std::nullopt;
-	}
-	if (bytes.size() > kMaximumPayload) return std::nullopt;
+	const auto& folders = request.Workspace().Folders();
+	const bool encoded = std::accumulate(folders.begin(), folders.end(), true,
+		[&bytes](bool ok, const auto& folder) { return ok && PutWide(bytes, folder); });
+	if (!encoded || bytes.size() > kMaximumPayload) return std::nullopt;
 	return bytes;
 }
 

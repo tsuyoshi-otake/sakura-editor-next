@@ -34,8 +34,8 @@ namespace workbench::icons {
 	（キャッシュ）であって、描画側は破棄しない。
 */
 struct SLabelRunFontProvider {
-	std::function<HFONT(std::wstring_view faceName, int height)> acquire;
-	std::function<void(HFONT)> release;
+	const std::function<HFONT(std::wstring_view faceName, int height)> acquire;
+	const std::function<void(HFONT)> release;
 };
 
 //! アイコンフォントを 1 つ作る。返した `HFONT` は呼び出し側の所有物。
@@ -66,17 +66,48 @@ struct SLabelRunFontProvider {
 	};
 }
 
+//! Paint one resolved icon. A cached provider lends the font. A temporary
+//! font is released only after restoring the previous GDI object.
+inline void PaintResolvedIcon(HDC dc, const RECT& bounds, COLORREF color, const SResolvedThemeIcon& icon,
+	int glyphHeight, const SLabelRunFontProvider& fonts, UINT flags = DT_NOCLIP)
+{
+	const auto* glyph = icon.Font();
+	if (!glyph) {
+		codicons::Draw(dc, { bounds.left, bounds.top, bounds.right, bounds.bottom }, icon.Builtin(), color);
+		return;
+	}
+	const HFONT font = fonts.acquire ? fonts.acquire(glyph->FaceName(), glyphHeight) : nullptr;
+	if (!font) return;
+	const HGDIOBJ previous = ::SelectObject(dc, font);
+	const COLORREF previousColor = ::SetTextColor(dc, color);
+	RECT target = bounds;
+	::DrawTextW(dc, glyph->Glyph().data(), 1, &target, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | flags);
+	::SetTextColor(dc, previousColor);
+	::SelectObject(dc, previous);
+	if (fonts.release) fonts.release(font);
+}
+
+//! Standalone glyphs use an owned font and a transparent background.
+//! A row of label runs instead inherits the host DC background and cache.
+inline void PaintStandaloneIcon(HDC dc, const RECT& bounds, COLORREF color, const SResolvedThemeIcon& icon,
+	int height, UINT flags = DT_NOCLIP)
+{
+	const auto previous = ::SetBkMode(dc, TRANSPARENT);
+	PaintResolvedIcon(dc, bounds, color, icon, height, OwnedGlyphFontProvider(), flags);
+	::SetBkMode(dc, previous);
+}
+
 //! アイコン断片は 1 辺 `iconSide` の正方形、テキスト断片はその実測幅。
 [[nodiscard]] inline int MeasureLabelRuns(HDC dc, const std::vector<SLabelRun>& runs, int iconSide)
 {
 	int width = 0;
 	for (const auto& run : runs) {
-		if (run.icon) {
+		if (run.IsIcon()) {
 			width += iconSide;
 			continue;
 		}
 		SIZE extent{};
-		if (::GetTextExtentPoint32W(dc, run.text.c_str(), static_cast<int>(run.text.size()), &extent)) {
+		if (::GetTextExtentPoint32W(dc, run.Text().c_str(), static_cast<int>(run.Text().size()), &extent)) {
 			width += extent.cx;
 		}
 	}
@@ -106,7 +137,7 @@ inline void DrawLabelRuns(
 	::SetTextColor(dc, color);
 	for (const auto& run : runs) {
 		if (cursor >= right) break;
-		if (run.icon) {
+		if (run.IsIcon()) {
 			const int side = std::min<int>(iconSide, static_cast<int>(right - cursor));
 			if (side <= 0) break;
 			const IconRect box{
@@ -115,30 +146,16 @@ inline void DrawLabelRuns(
 				static_cast<int>(cursor) + side,
 				bounds.top + (height - side) / 2 + side,
 			};
-			if (run.resolved.font) {
-				const HFONT glyphFont = fonts.acquire
-					? fonts.acquire(run.resolved.fontIcon.faceName, std::max(1, box.Height()))
-					: nullptr;
-				if (glyphFont != nullptr && !run.resolved.fontIcon.glyph.empty()) {
-					const HGDIOBJ previous = ::SelectObject(dc, glyphFont);
-					RECT glyph{ box.left, box.top, box.right, box.bottom };
-					::DrawTextW(dc, run.resolved.fontIcon.glyph.c_str(),
-						static_cast<int>(run.resolved.fontIcon.glyph.size()), &glyph,
-						DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-					::SelectObject(dc, previous);
-				}
-				if (glyphFont != nullptr && fonts.release) fonts.release(glyphFont);
-			} else {
-				codicons::Draw(dc, box, run.resolved.builtin, color);
-			}
+			const RECT target{ box.left, box.top, box.right, box.bottom };
+			PaintResolvedIcon(dc, target, color, run.Icon(), std::max(1, box.Height()), fonts);
 			cursor += side;
 			continue;
 		}
-		if (run.text.empty()) continue;
+		if (run.Text().empty()) continue;
 		SIZE extent{};
-		(void)::GetTextExtentPoint32W(dc, run.text.c_str(), static_cast<int>(run.text.size()), &extent);
+		(void)::GetTextExtentPoint32W(dc, run.Text().c_str(), static_cast<int>(run.Text().size()), &extent);
 		RECT textRect{ cursor, bounds.top, right, bounds.bottom };
-		::DrawTextW(dc, run.text.c_str(), static_cast<int>(run.text.size()), &textRect,
+		::DrawTextW(dc, run.Text().c_str(), static_cast<int>(run.Text().size()), &textRect,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 		cursor = std::min<LONG>(right, cursor + extent.cx);
 	}

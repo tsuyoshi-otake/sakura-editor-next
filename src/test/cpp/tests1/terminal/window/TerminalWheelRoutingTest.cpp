@@ -1,6 +1,8 @@
 /*! @file */
 #include "pch.h"
-#include "terminal/window/CTerminalWnd.h"
+#include "cxx/WindowMessage.hpp"
+#include "terminal/model/TerminalModel.h"
+#include "terminal/presentation/CTerminalWnd.h"
 #include "terminal/input/SakuraTerminalInputAdapter.h"
 
 #include <Windows.h>
@@ -31,7 +33,7 @@ protected:
 		ASSERT_NE(nullptr, parent);
 		ASSERT_TRUE(window.Create(parent, ::GetModuleHandleW(nullptr)));
 		window.Layout({ 0, 0, 800, 400 }, 96);
-		window.SetResizeSink([this](terminal::TerminalSize size) { model.Resize(size.columns, size.rows); });
+		window.SetResizeSink([this](terminal::TerminalSize size) { model.Resize(size.Columns(), size.Rows()); });
 		window.SetModel(&model);
 		window.SetInputAdapter(&inputAdapter);
 		window.SetInputSink([this](std::span<const std::uint8_t> bytes) {
@@ -44,7 +46,7 @@ protected:
 		window.Close();
 		if( parent ) ::DestroyWindow(parent);
 	}
-	void Wheel( int delta, WPARAM keys = 0 )
+	void Wheel( int delta, cxx::WindowMessage::Word keys = 0 )
 	{
 		::SendMessageW(window.GetHwnd(), WM_MOUSEWHEEL, MAKEWPARAM(keys, delta), 0);
 	}
@@ -64,7 +66,7 @@ protected:
 		::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
 		return lines;
 	}
-	HWND parent{};
+	cxx::WindowMessage::Handle parent{};
 	terminal::TerminalModel model{ 80, 24 };
 	terminal::SakuraTerminalInputAdapter inputAdapter;
 	terminal::CTerminalWnd window;

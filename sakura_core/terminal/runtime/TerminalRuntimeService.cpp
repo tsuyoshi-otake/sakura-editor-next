@@ -6,6 +6,7 @@
 */
 #include "StdAfx.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include "terminal/runtime/TerminalRuntimeService.h"
 
 #include "terminal/input/SakuraTerminalInputAdapter.h"
@@ -14,9 +15,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
+#include <iterator>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,13 +29,6 @@
 
 namespace terminal {
 namespace {
-
-TerminalSize NormalizeSize(TerminalSize size) noexcept
-{
-	size.columns = (std::max)(std::uint16_t{ 1 }, size.columns);
-	size.rows = (std::max)(std::uint16_t{ 1 }, size.rows);
-	return size;
-}
 
 bool IsValidOperation(const HarnessOperationId& operationId) noexcept
 {
@@ -66,14 +64,8 @@ TerminalRuntimeOperationCode MapTopologyCode(
 TerminalTopologyResult MapTopologyResult(
 	const runtime::topology::TerminalTopologyResult& source) noexcept
 {
-	TerminalTopologyResult result;
-	result.code = MapTopologyCode(source.code);
-	result.revision = source.revision;
-	result.sessionId = source.sessionId;
-	result.windowId = source.windowId;
-	result.paneId = source.paneId;
-	result.instanceId = source.instanceId;
-	return result;
+	return { MapTopologyCode(source.code), source.revision, source.sessionId, source.windowId,
+		source.paneId, source.instanceId };
 }
 
 bool IsDeadlineExpired(const std::chrono::steady_clock::time_point deadline) noexcept
@@ -83,32 +75,18 @@ bool IsDeadlineExpired(const std::chrono::steady_clock::time_point deadline) noe
 }
 
 struct WindowLocation final {
-	runtime::topology::TerminalSessionId sessionId;
-	runtime::topology::TerminalWindowSnapshot window;
+	const runtime::topology::TerminalSessionId sessionId;
+	const runtime::topology::TerminalWindowSnapshot window;
 };
 
 std::optional<WindowLocation> FindWindow(
 	const runtime::topology::TerminalCollectionSnapshot& snapshot,
 	const TerminalWindowId id)
 {
-	for (const auto& session : snapshot.sessions) {
-		for (const auto& window : session.windows) {
-			if (window.id == id) return WindowLocation{ session.id, window };
-		}
-	}
-	return std::nullopt;
-}
-
-std::optional<runtime::topology::TerminalPaneSnapshot> FindPaneForInstance(
-	const runtime::topology::TerminalCollectionSnapshot& snapshot,
-	const TerminalInstanceId id)
-{
-	for (const auto& session : snapshot.sessions) {
-		for (const auto& window : session.windows) {
-			for (const auto& pane : window.panes) {
-				if (pane.instanceId == id) return pane;
-			}
-		}
+	for (const auto& session : snapshot.Sessions()) {
+		const auto& windows = session.Windows();
+		const auto found = std::ranges::find(windows, id, &runtime::topology::TerminalWindowSnapshot::Id);
+		if (found != windows.end()) return WindowLocation{ session.Id(), *found };
 	}
 	return std::nullopt;
 }
@@ -139,7 +117,9 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		}
 	};
 
-	struct CaptureState final {
+	class CaptureState final {
+		friend struct Impl;
+		friend class CTerminalRuntimeService;
 		std::uint64_t screenEpoch{ 1 };
 		//! Last reflow layout generation the index recorded; cursors from a
 		//  different generation are stale because reflow renumbered the rows.
@@ -147,41 +127,49 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		std::uint64_t lastHistoryAppendedTotal{};
 		std::uint64_t lastHistoryEvictedTotal{};
 		std::optional<TerminalCaptureIndex> index;
-	};
 
-	struct Subscriber final {
-		std::uint64_t id{};
-		TerminalRuntimeEventCallback callback;
+		void CommitHistory(std::uint64_t appended, std::uint64_t evicted) noexcept
+		{
+			lastHistoryAppendedTotal = appended;
+			lastHistoryEvictedTotal = evicted;
+		}
 	};
 
 	// Exit and explicit topology removal can arrive in either order. Until
 	// both have happened, keep the final frame or the closing session alive.
 	// Late waiters need only the result, not the parser, queues and model.
-	struct InstanceRecord final {
+	class InstanceRecord final {
+		friend struct Impl;
+		friend class CTerminalRuntimeService;
 		std::shared_ptr<TerminalInstance> instance;
+		// Publish the capture index and its instance in a single insertion.
+		// Late close waiters retain neither the index nor its history.
+		std::unique_ptr<CaptureState> capture{ std::make_unique<CaptureState>() };
 		std::optional<TerminalInstanceOutcome> outcome;
 		bool removed{};
+
+	public:
+		explicit InstanceRecord(std::shared_ptr<TerminalInstance> live) : instance(std::move(live)) {}
 	};
 
-	TerminalRuntimeServiceDependencies dependencies;
+private:
+	friend class CTerminalRuntimeService;
+	const TerminalRuntimeServiceDependencies dependencies;
 	TerminalRuntimeGeneration runtimeGeneration;
-	mutable std::mutex mutex;
+	std::mutex mutex;
 	runtime::topology::TerminalCollectionModel collection;
 	std::unordered_map<TerminalInstanceId, InstanceRecord, IdHash<TerminalInstanceId>> instances;
-	std::unordered_map<TerminalInstanceId, CaptureState, IdHash<TerminalInstanceId>> captures;
-	std::vector<Subscriber> subscribers;
+	using Routes = std::vector<EventRoute>;
+	std::shared_ptr<const Routes> subscribers;
 	std::uint64_t nextInstanceId{ 1 };
 	std::uint64_t nextInstanceGeneration{ 1 };
-	std::uint64_t nextSubscriberId{ 1 };
 	bool closing{};
+public:
 
 	Impl(TerminalRuntimeServiceDependencies dependenciesValue, TerminalRuntimeGeneration generation)
 		: dependencies(std::move(dependenciesValue))
 		, runtimeGeneration(generation.IsValid() ? generation : TerminalRuntimeGeneration{ 1 })
 	{
-		if (dependencies.scrollbackLimit > TerminalModel::kMaxScrollbackLines) {
-			dependencies.scrollbackLimit = TerminalModel::kMaxScrollbackLines;
-		}
 	}
 
 	[[nodiscard]] TerminalRuntimeOperationCode ValidateTargetLocked(
@@ -195,23 +183,32 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		if (target.instanceGeneration != 0 && target.instanceGeneration != instance->InstanceGeneration()) {
 			return TerminalRuntimeOperationCode::TopologyChanged;
 		}
-		const auto snapshot = instance->Snapshot();
-		if (target.sessionId.IsValid() && target.sessionId != snapshot.coordinate.sessionId) {
-			return TerminalRuntimeOperationCode::TargetMissing;
-		}
-		if (target.windowId.IsValid() && target.windowId != snapshot.coordinate.windowId) {
-			return TerminalRuntimeOperationCode::TargetMissing;
-		}
-		if (target.paneId.IsValid() && target.paneId != snapshot.coordinate.paneId) {
-			return TerminalRuntimeOperationCode::TargetMissing;
-		}
-		return TerminalRuntimeOperationCode::Succeeded;
+		return instance->MatchesTopology(target) ? TerminalRuntimeOperationCode::Succeeded
+			: TerminalRuntimeOperationCode::TargetMissing;
 	}
 
 	[[nodiscard]] std::shared_ptr<TerminalInstance> FindLocked(const TerminalInstanceId id) const
 	{
 		const auto found = instances.find(id);
 		return found == instances.end() || found->second.removed ? nullptr : found->second.instance;
+	}
+
+	// The per-instance generation is mandatory for a coordinate supplied by
+	// the bridge. Same-runtime ID lookups already carry the local identity.
+	[[nodiscard]] std::shared_ptr<TerminalInstance> PinInstance(
+		const TerminalInstanceId id, const TerminalTargetCoordinate* target = nullptr) noexcept
+	{
+		if (!id.IsValid() || (target && (target->instanceId != id || target->instanceGeneration == 0))) return {};
+		try {
+			const std::lock_guard lock(mutex);
+			auto instance = FindLocked(id);
+			if (target && ValidateTargetLocked(*target, instance) != TerminalRuntimeOperationCode::Succeeded) {
+				return {};
+			}
+			return instance;
+		} catch (const std::system_error&) {
+			return {};
+		}
 	}
 
 	[[nodiscard]] std::optional<TerminalInstanceId> AllocateInstanceIdLocked()
@@ -235,9 +232,8 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 	[[nodiscard]] std::optional<std::uint64_t> AllocateInstanceGenerationLocked()
 	{
 		if (nextInstanceGeneration == 0) return std::nullopt;
-		const auto result = nextInstanceGeneration++;
-		if (nextInstanceGeneration == 0) nextInstanceGeneration = 0;
-		return result;
+		// Unsigned wrap leaves the exhausted zero sentinel for the next request.
+		return nextInstanceGeneration++;
 	}
 
 	void EnsureCollectionInstanceIdLocked() noexcept
@@ -250,197 +246,173 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		std::optional<TerminalWindowId> windowId,
 		TerminalPaneId paneId,
 		const HarnessOperationId& operationId,
-		TerminalInstanceOrigin origin = TerminalInstanceOrigin::Interactive,
-		TerminalChildEnvironmentPolicy environmentPolicy = TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim,
-		const std::optional<TerminalLaunchOptions>& launch = std::nullopt) const
+		const std::optional<TerminalLaunchOptions>& launch) const
 	{
-		TerminalCreateRequest request;
-		request.operationId = operationId;
-		request.origin = origin;
-		request.environmentPolicy = environmentPolicy;
-		request.sessionId = sessionId;
-		request.windowId = windowId;
-		request.paneId = paneId;
-		if (launch) request.launch = *launch;
-		else request.launch.initialSize = NormalizeSize(dependencies.defaultSize);
-		if (request.launch.workingDirectory.empty()) {
-			request.launch.workingDirectory = dependencies.defaultWorkingDirectory;
-		}
-		return request;
+		auto options = launch.value_or(TerminalLaunchOptions{});
+		if (!launch) options.SetContext(dependencies.defaultWorkingDirectory, dependencies.defaultSize);
+		options.PrepareContext(dependencies.defaultWorkingDirectory);
+		return TerminalCreateRequest::Interactive(operationId, sessionId, windowId, paneId, std::move(options));
 	}
 
-	[[nodiscard]] TerminalCreateRequest PrepareCreateRequest(TerminalCreateRequest request) const
+	void PrepareCreateRequest(TerminalCreateRequest& request) const
 	{
-		request.launch.initialSize = NormalizeSize(request.launch.initialSize);
-		if (request.origin == TerminalInstanceOrigin::Task && dependencies.createTaskSession) return request;
-		if (request.launch.executablePath.empty() && dependencies.resolveLaunch) {
-			try {
-				if (const auto resolved = dependencies.resolveLaunch(
-					request.launch.initialSize, request.launch.workingDirectory)) {
-					request.launch = *resolved;
-				}
-			} catch (...) {
-				request.launch.executablePath.clear();
-			}
+		request.m_launch.PrepareContext({});
+		if (request.Origin() == TerminalInstanceOrigin::Task && dependencies.createTaskSession) return;
+		if (request.m_launch.ExecutablePath().empty() && dependencies.resolveLaunch) {
+			auto resolved = platform::foundation::CallbackBoundary::Invoke([&] {
+				return dependencies.resolveLaunch(request.m_launch.InitialSize(), request.m_launch.WorkingDirectory());
+			}, []() noexcept { return std::optional<TerminalLaunchOptions>{}; });
+			if (resolved) request.m_launch = std::move(*resolved);
 		}
-		request.launch.initialSize = NormalizeSize(request.launch.initialSize);
-		if (request.launch.workingDirectory.empty()) {
-			request.launch.workingDirectory = dependencies.defaultWorkingDirectory;
+		request.m_launch.PrepareContext(dependencies.defaultWorkingDirectory);
+		if (dependencies.decorateLaunch && !platform::foundation::CallbackBoundary::Try([&] {
+			dependencies.decorateLaunch(request, request.m_launch);
+		})) {
+			// Partially decorated launches cannot reach the backend. Keep the
+			// reserved identity and publish the usual StartFailed outcome.
+			request.m_launch.InvalidateCommand();
 		}
-		if (dependencies.decorateLaunch) {
-			try {
-				dependencies.decorateLaunch(request, request.launch);
-			} catch (...) {
-				request.launch.executablePath.clear();
-			}
-		}
-		return request;
 	}
 
 	[[nodiscard]] TerminalCreateResult CreateOwnedInstance(
 		const TerminalInstanceId id,
 		TerminalCreateRequest request)
 	{
-		TerminalCreateResult result;
-		result.instanceId = id;
 		std::shared_ptr<TerminalInstance> instance;
 		std::uint64_t generation{};
 		try {
 			std::lock_guard lock(mutex);
 			if (closing || !id.IsValid() || instances.find(id) != instances.end()) {
-				result.code = closing ? TerminalRuntimeOperationCode::ServerStopping
-					: TerminalRuntimeOperationCode::InternalError;
-				return result;
+				return { closing ? TerminalRuntimeOperationCode::ServerStopping
+					: TerminalRuntimeOperationCode::InternalError, id };
 			}
 			const auto generated = AllocateInstanceGenerationLocked();
 			if (!generated) {
-				result.code = TerminalRuntimeOperationCode::ResourceExhausted;
-				return result;
+				return { TerminalRuntimeOperationCode::ResourceExhausted, id };
 			}
 			generation = *generated;
 			if (nextInstanceId != 0 && id.value >= nextInstanceId) {
 				nextInstanceId = id.value == (std::numeric_limits<std::uint64_t>::max)()
 					? 0 : id.value + 1;
 			}
-		} catch (...) {
-			result.code = TerminalRuntimeOperationCode::InternalError;
-			result.instanceId = {};
-			return result;
+		} catch (const std::system_error&) {
+			return { TerminalRuntimeOperationCode::InternalError };
 		}
-		request.instanceId = id;
-		request.instanceGeneration = generation;
+		request.m_instanceId = id;
+		request.m_instanceGeneration = generation;
 		try {
-			request = PrepareCreateRequest(std::move(request));
-		} catch (...) {
-			result.code = TerminalRuntimeOperationCode::InternalError;
-			result.instanceId = {};
-			return result;
-		}
-		try {
+			PrepareCreateRequest(request);
 			const auto weak = weak_from_this();
 			TerminalRuntimeSessionFactory factory;
-			if (request.origin == TerminalInstanceOrigin::Task && dependencies.createTaskSession) {
-				if (request.environmentPolicy != TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim ||
-					request.launch.executablePath.empty() || request.launch.workingDirectory.empty() ||
-					!request.launch.prependPathDirectories.empty()) {
+			const bool dedicated = request.Origin() == TerminalInstanceOrigin::Task && dependencies.createTaskSession;
+			if (dedicated) {
+				if (request.EnvironmentPolicy() != TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim ||
+					request.m_launch.ExecutablePath().empty() || request.m_launch.WorkingDirectory().empty() ||
+					!request.m_launch.PrependPathDirectories().empty()) {
 					return { TerminalRuntimeOperationCode::InvalidRequest };
 				}
-				factory = [start = dependencies.createTaskSession, id](TerminalSessionCallbacks callbacks) {
-					return start(id, std::move(callbacks));
-				};
-			} else {
-				factory = dependencies.createSession;
 			}
+			// A user-provided callable can also throw from its copy constructor.
+			// This is still before publication, so there is no instance to close.
+			if (!platform::foundation::CallbackBoundary::Try([&] {
+				if (dedicated) {
+					factory = [start = dependencies.createTaskSession, id](TerminalSessionCallbacks callbacks) {
+						return start(id, std::move(callbacks));
+					};
+				} else {
+					factory = dependencies.createSession;
+				}
+			})) return { TerminalRuntimeOperationCode::InternalError };
 			instance = std::make_shared<TerminalInstance>(id, runtimeGeneration, generation,
-				request, TerminalInstanceDependencies{ std::move(factory), dependencies.coordinateBase },
+				std::move(request), TerminalInstanceDependencies{ std::move(factory), dependencies.coordinateBase },
 				[weak](const TerminalInstanceEvent& event) {
 					if (const auto service = weak.lock()) service->Dispatch(event);
 				});
+			InstanceRecord record{ instance };
 			std::lock_guard lock(mutex);
 			if (closing || instances.find(id) != instances.end()) {
-				result.code = closing ? TerminalRuntimeOperationCode::ServerStopping
-					: TerminalRuntimeOperationCode::InternalError;
-				return result;
+				return { closing ? TerminalRuntimeOperationCode::ServerStopping
+					: TerminalRuntimeOperationCode::InternalError, id };
 			}
-			instances.emplace(id, InstanceRecord{ instance });
-			captures.emplace(id, CaptureState{});
-		} catch (...) {
-			result.code = TerminalRuntimeOperationCode::InternalError;
-			result.instanceId = {};
-			return result;
+			instances.emplace(id, std::move(record));
+		} catch (const std::exception&) {
+			return { TerminalRuntimeOperationCode::InternalError };
 		}
 
 		const auto start = instance->Start();
-		result.instanceGeneration = generation;
-		result.outcome = instance->Outcome();
+		auto code = TerminalRuntimeOperationCode::InternalError;
 		switch (start.status) {
 		case TerminalInstanceStartStatus::Started:
-			result.code = TerminalRuntimeOperationCode::Succeeded;
+			code = TerminalRuntimeOperationCode::Succeeded;
 			break;
 		case TerminalInstanceStartStatus::StartCancelled:
-			result.code = TerminalRuntimeOperationCode::Cancelled;
+			code = TerminalRuntimeOperationCode::Cancelled;
 			break;
 		case TerminalInstanceStartStatus::StartFailed:
-			result.code = TerminalRuntimeOperationCode::InternalError;
+			code = TerminalRuntimeOperationCode::InternalError;
 			break;
 		case TerminalInstanceStartStatus::AlreadyStarted:
-			result.code = TerminalRuntimeOperationCode::AlreadyTerminal;
+			code = TerminalRuntimeOperationCode::AlreadyTerminal;
 			break;
 		case TerminalInstanceStartStatus::Unavailable:
-			result.code = TerminalRuntimeOperationCode::InternalError;
+			code = TerminalRuntimeOperationCode::InternalError;
 			break;
 		}
-		return result;
+		return { code, id, generation, instance->Outcome() };
 	}
 
-	[[nodiscard]] TerminalCreateResult CreateInstance(TerminalCreateRequest request)
+	[[nodiscard]] TerminalCreateResult CreateInstance(const TerminalCreateRequest& request)
 	{
-		TerminalCreateResult result;
-		if (!IsValidOperation(request.operationId)) {
-			result.code = TerminalRuntimeOperationCode::InvalidRequest;
-			return result;
+		if (!IsValidOperation(request.OperationId())) {
+			return { TerminalRuntimeOperationCode::InvalidRequest };
 		}
 		std::optional<TerminalInstanceId> id;
 		{
 			std::lock_guard lock(mutex);
 			if (closing) {
-				result.code = TerminalRuntimeOperationCode::ServerStopping;
-				return result;
+				return { TerminalRuntimeOperationCode::ServerStopping };
 			}
 			id = AllocateInstanceIdLocked();
 		}
 		if (!id) {
-			result.code = TerminalRuntimeOperationCode::ResourceExhausted;
-			return result;
+			return { TerminalRuntimeOperationCode::ResourceExhausted };
 		}
-		return CreateOwnedInstance(*id, std::move(request));
+		TerminalCreateRequest owned;
+		if (!platform::foundation::CallbackBoundary::Try([&] { owned = request; })) {
+			return { TerminalRuntimeOperationCode::InternalError };
+		}
+		return CreateOwnedInstance(*id, std::move(owned));
 	}
 
 	void Dispatch(const TerminalInstanceEvent& event) noexcept
 	{
 		std::shared_ptr<TerminalInstance> retired;
-		std::vector<TerminalRuntimeEventCallback> callbacks;
+		std::shared_ptr<const Routes> routes;
 		try {
 			std::lock_guard lock(mutex);
-			if (event.kind == TerminalInstanceEventKind::Completed && event.outcome) {
+			if (event.kind != TerminalInstanceEventKind::TopologyChanged) {
 				const auto found = instances.find(event.coordinate.instanceId);
-				if (found != instances.end()) {
-					auto& record = found->second;
+				// A close racing creation can destroy a reservation before
+				// insertion. It never owned a published instance or an event.
+				if (found == instances.end()) return;
+				auto& record = found->second;
+				if (!record.instance || record.instance->InstanceGeneration() != event.coordinate.instanceGeneration) return;
+				if (event.kind == TerminalInstanceEventKind::Completed && event.outcome) {
 					record.outcome = event.outcome;
 					if (record.removed) retired = std::move(record.instance);
 				}
 			}
-			callbacks.reserve(subscribers.size());
-			for (const auto& subscriber : subscribers) callbacks.push_back(subscriber.callback);
-		} catch (...) {
+			routes = subscribers;
+		} catch (const std::system_error&) {
 			return;
 		}
-		for (const auto& callback : callbacks) {
-			if (!callback) continue;
-			try {
-				callback(event);
-			} catch (...) {
-			}
+		if (!routes) return;
+		for (const auto& route : *routes) {
+			const auto listener = route.lock();
+			if (!listener) continue;
+			// Listener failures are independent. Completion has already been
+			// committed and every remaining live listener still gets its turn.
+			(void)platform::foundation::CallbackBoundary::Try([&] { listener->Deliver(event); });
 		}
 	}
 
@@ -450,28 +422,44 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 	void PublishTopologyChanged(const runtime::topology::TerminalTopologyResult& result) noexcept
 	{
 		if (!result.Succeeded() || !result.changed) return;
-		TerminalInstanceEvent event;
-		event.kind = TerminalInstanceEventKind::TopologyChanged;
-		event.coordinate = dependencies.coordinateBase;
-		event.coordinate.runtimeGeneration = runtimeGeneration;
-		if (result.sessionId) event.coordinate.sessionId = *result.sessionId;
-		Dispatch(event);
+		try {
+			auto coordinate = dependencies.coordinateBase;
+			coordinate.runtimeGeneration = runtimeGeneration;
+			if (result.sessionId) coordinate.sessionId = *result.sessionId;
+			Dispatch({ TerminalInstanceEventKind::TopologyChanged, std::move(coordinate) });
+		} catch (const std::bad_alloc&) {
+			// Topology is committed. Observers can still read CollectionSnapshot.
+			return;
+		}
+	}
+
+	// Once closing is set no insertion is permitted. Records stay in the
+	// map for late waiters. Completion may still release the live instance,
+	// so pin just that owner under the lock and call out without the lock.
+	template<class Action>
+	void ForEachClosingInstance(Action action) noexcept
+	{
+		for (const auto& entry : instances) {
+			std::shared_ptr<TerminalInstance> instance;
+			{
+				const std::lock_guard lock(mutex);
+				instance = entry.second.instance;
+			}
+			if (instance && !action(*instance)) return;
+		}
 	}
 
 	void BeginCloseAll() noexcept
 	{
-		std::vector<std::shared_ptr<TerminalInstance>> values;
 		{
 			std::lock_guard lock(mutex);
 			if (closing) return;
 			closing = true;
-			for (const auto& entry : instances) {
-				if (entry.second.instance) values.push_back(entry.second.instance);
-			}
 		}
-		for (const auto& instance : values) {
-			if (instance) instance->BeginClose(TerminalInstanceCloseReason::Shutdown);
-		}
+		ForEachClosingInstance([](TerminalInstance& instance) noexcept {
+			instance.BeginClose(TerminalInstanceCloseReason::Shutdown);
+			return true;
+		});
 	}
 
 	void BeginCloseInstance(
@@ -494,7 +482,7 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 			if (found == instances.end() || found->second.removed) return;
 			auto& record = found->second;
 			record.removed = true;
-			captures.erase(id);
+			record.capture.reset();
 			instance = record.outcome ? std::move(record.instance) : record.instance;
 		}
 		// Never call the backend or destroy its last owner under the service lock.
@@ -505,24 +493,18 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		const std::chrono::steady_clock::time_point deadline) noexcept
 	{
 		BeginCloseAll();
-		std::vector<std::shared_ptr<TerminalInstance>> values;
-		{
-			std::lock_guard lock(mutex);
-			for (const auto& entry : instances) {
-				if (entry.second.instance) values.push_back(entry.second.instance);
-			}
-		}
-		bool deadlineExceeded = false;
-		for (const auto& instance : values) {
-			if (!instance) continue;
-			const auto wait = instance->WaitForClose(deadline);
+		TerminalRuntimeCloseResult result{ TerminalRuntimeCloseWaitStatus::Closed };
+		ForEachClosingInstance([&](TerminalInstance& instance) noexcept {
+			const auto wait = instance.WaitForClose(deadline);
 			if (wait.status == TerminalInstanceCloseWaitStatus::InProgress) {
-				return { TerminalRuntimeCloseWaitStatus::InProgress };
+				result.status = TerminalRuntimeCloseWaitStatus::InProgress;
+			} else if (wait.status == TerminalInstanceCloseWaitStatus::DeadlineExceeded) {
+				result.status = TerminalRuntimeCloseWaitStatus::DeadlineExceeded;
 			}
-			if (wait.status == TerminalInstanceCloseWaitStatus::DeadlineExceeded) deadlineExceeded = true;
-		}
-		return { deadlineExceeded ? TerminalRuntimeCloseWaitStatus::DeadlineExceeded
-			: TerminalRuntimeCloseWaitStatus::Closed };
+			// A forced but complete exit can be followed by another instance.
+			return result.IsQuiescent();
+		});
+		return result;
 	}
 
 	// Records one change at `revision`.  History ordinals come from the
@@ -544,83 +526,69 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 			// A column reflow renumbered retained rows: every cursor from an
 			// older layout is stale, so the index restarts on a new screen
 			// epoch whose ordinals address the new layout.
-			++state.screenEpoch;
-			state.layoutEpoch = layoutGeneration;
+			const auto screenEpoch = state.screenEpoch + 1;
 			const auto current = state.index->CurrentCursor().revision;
 			if (revision.value != current.value + 1
-				|| state.index->ResetScreen(state.screenEpoch, evictedTotal + 1)
+				|| state.index->ResetScreen(screenEpoch, evictedTotal + 1)
 					!= ETerminalCaptureIndexRecordCode::Succeeded) {
-				rebuildIndex();
+				state.index.emplace(runtimeGeneration, id, instance->InstanceGeneration(),
+					screenEpoch, revision, evictedTotal + 1);
 			}
+			state.screenEpoch = screenEpoch;
+			state.layoutEpoch = layoutGeneration;
 			// The epoch marker makes the new retained set the baseline; the
 			// resize's own pushes need no appended range of their own.
-			state.lastHistoryAppendedTotal = appendedTotal;
-			state.lastHistoryEvictedTotal = evictedTotal;
+			state.CommitHistory(appendedTotal, evictedTotal);
 			return;
 		}
-		TerminalChangeRecord record;
-		record.revision = revision;
-		record.screenEpoch = state.screenEpoch;
-		AppendDirtyRanges(record.dirtyScreenRanges, dirtyRows);
-		const auto appended = appendedTotal - state.lastHistoryAppendedTotal;
-		if (appended != 0) {
-			record.appendedHistoryBeginOrdinal = state.lastHistoryAppendedTotal + 1;
-			record.appendedHistoryEndOrdinal = appendedTotal;
-		}
-		const auto evicted = evictedTotal - state.lastHistoryEvictedTotal;
-		if (evicted != 0) record.evictedThroughOrdinal = evictedTotal;
-		if (fullInvalidation) record.fullInvalidation = true;
-		state.lastHistoryAppendedTotal = appendedTotal;
-		state.lastHistoryEvictedTotal = evictedTotal;
-		if (state.index->Record(std::move(record)) != ETerminalCaptureIndexRecordCode::Succeeded) {
+		std::vector<TerminalRowRange> dirty;
+		AppendDirtyRanges(dirty, dirtyRows);
+		const bool appended = appendedTotal != state.lastHistoryAppendedTotal;
+		const bool evicted = evictedTotal != state.lastHistoryEvictedTotal;
+		if (state.index->Record({ revision, state.screenEpoch, std::move(dirty),
+			appended ? state.lastHistoryAppendedTotal + 1 : 0, appended ? appendedTotal : 0,
+			evicted ? evictedTotal : 0, fullInvalidation }) != ETerminalCaptureIndexRecordCode::Succeeded) {
 			rebuildIndex();
 		}
+		state.CommitHistory(appendedTotal, evictedTotal);
 	}
 
 	void RecordDrain(const TerminalInstanceId id, const TerminalInstanceDrainResult& drain)
 	{
-		if (!drain.found || !drain.contentRevision.IsValid()) return;
+		if (!drain.Found() || !drain.ContentRevision().IsValid()) return;
 		std::lock_guard lock(mutex);
-		auto instance = FindLocked(id);
-		if (!instance) return;
-		auto capture = captures.find(id);
-		if (capture == captures.end()) return;
-		auto& state = capture->second;
+		const auto entry = instances.find(id);
+		if (entry == instances.end() || !entry->second.capture) return;
+		const auto& instance = entry->second.instance;
+		auto& state = *entry->second.capture;
 		if (!state.index) {
 			// The index starts on the current retained set; every append and
 			// eviction at or before this drain is baseline.
-			state.lastHistoryAppendedTotal = drain.historyAppendedTotal;
-			state.lastHistoryEvictedTotal = drain.historyEvictedTotal;
-			state.layoutEpoch = drain.layoutGeneration;
 			state.index.emplace(runtimeGeneration, id, instance->InstanceGeneration(),
-				state.screenEpoch, drain.contentRevision, drain.historyEvictedTotal + 1);
+				state.screenEpoch, drain.ContentRevision(), drain.HistoryEvictedTotal() + 1);
+			state.CommitHistory(drain.HistoryAppendedTotal(), drain.HistoryEvictedTotal());
+			state.layoutEpoch = drain.LayoutGeneration();
 			return;
 		}
-		for (const auto& resize : drain.resizeRecords) {
+		for (const auto& resize : drain.ResizeRecords()) {
 			static const std::vector<std::size_t> noDirtyRows;
 			RecordCaptureChange(state, id, instance, resize.droppedPriorRecords, resize.revision,
 				resize.layoutGeneration, resize.historyAppendedTotal,
 				resize.historyEvictedTotal, noDirtyRows);
 		}
 		const auto current = state.index->CurrentCursor().revision;
-		if (drain.contentRevision.value <= current.value) return;
-		RecordCaptureChange(state, id, instance, drain.scrollbackChange.Cleared(), drain.contentRevision,
-			drain.layoutGeneration, drain.historyAppendedTotal, drain.historyEvictedTotal,
-			drain.dirtyRows);
+		if (drain.ContentRevision().value <= current.value) return;
+		RecordCaptureChange(state, id, instance, drain.ScrollbackChange().Cleared(), drain.ContentRevision(),
+			drain.LayoutGeneration(), drain.HistoryAppendedTotal(), drain.HistoryEvictedTotal(),
+			drain.DirtyRows());
 	}
 
 	[[nodiscard]] TerminalCaptureCursor MakeCursor(const TerminalInstanceId id,
 		const TerminalInstanceSnapshot& snapshot, const CaptureState& state) const noexcept
 	{
 		if (state.index) return state.index->CurrentCursor();
-		TerminalCaptureCursor cursor;
-		cursor.runtimeGeneration = runtimeGeneration;
-		cursor.instanceId = id;
-		cursor.instanceGeneration = snapshot.coordinate.instanceGeneration;
-		cursor.screenEpoch = state.screenEpoch;
-		cursor.revision = snapshot.contentRevision;
-		cursor.scrollbackBaseOrdinal = snapshot.historyEvictedTotal + 1;
-		return cursor;
+		return { 1, runtimeGeneration, id, snapshot.Coordinate().instanceGeneration, state.screenEpoch,
+			snapshot.grid.contentRevision, snapshot.grid.historyEvictedTotal + 1 };
 	}
 };
 
@@ -631,10 +599,19 @@ CTerminalRuntimeService::CTerminalRuntimeService(
 {
 }
 
-CTerminalRuntimeService::CTerminalRuntimeService(
-	TerminalRuntimeSessionFactory createSession,
-	TerminalRuntimeGeneration runtimeGeneration)
-	: CTerminalRuntimeService(TerminalRuntimeServiceDependencies{ std::move(createSession) }, runtimeGeneration)
+CTerminalRuntimeService::CTerminalRuntimeService()
+	: CTerminalRuntimeService(TerminalRuntimeServiceDependencies{})
+{
+}
+
+CTerminalRuntimeService::CTerminalRuntimeService(TerminalRuntimeSessionFactory createSession)
+	: CTerminalRuntimeService(TerminalRuntimeServiceDependencies{
+		std::move(createSession), {}, {}, {}, {}, {}, { 80, 24 } })
+{
+}
+
+CTerminalRuntimeService::CTerminalRuntimeService(TerminalRuntimeServiceDependencies dependencies)
+	: CTerminalRuntimeService(std::move(dependencies), TerminalRuntimeGeneration{ 1 })
 {
 }
 
@@ -652,7 +629,9 @@ bool CTerminalRuntimeService::HasDedicatedTaskSessionFactory() const noexcept
 
 TerminalCreateResult CTerminalRuntimeService::CreateInstance(const TerminalCreateRequest& request)
 {
-	return m_impl ? m_impl->CreateInstance(request)
+	// Launch hooks run synchronously and may release their last public owner.
+	const auto impl = m_impl;
+	return impl ? impl->CreateInstance(request)
 		: TerminalCreateResult{ TerminalRuntimeOperationCode::ServerStopping };
 }
 
@@ -661,35 +640,29 @@ TerminalTopologyResult CTerminalRuntimeService::CreateSession(const TerminalSess
 	if (!m_impl || !IsValidOperation(request.operationId)) {
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		m_impl->EnsureCollectionInstanceIdLocked();
-		runtime::topology::TerminalCollectionSessionCreateRequest topologyRequest;
-		topologyRequest.name = request.name;
-		topologyRequest.createInitialWindow = true;
-		topologyResult = m_impl->collection.CreateSession(topologyRequest);
-	}
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	m_impl->EnsureCollectionInstanceIdLocked();
+	const runtime::topology::TerminalCollectionSessionCreateRequest topologyRequest{ request.name, {}, {}, true };
+	const auto topologyResult = m_impl->collection.CreateSession(topologyRequest);
+	topologyLock.unlock();
 	const auto result = MapTopologyResult(topologyResult);
 	if (!topologyResult.Succeeded() || !topologyResult.sessionId || !topologyResult.windowId
 		|| !topologyResult.paneId || !topologyResult.instanceId) return result;
-	auto createRequest = m_impl->BuildLaunchRequest(*topologyResult.sessionId, *topologyResult.windowId,
-		*topologyResult.paneId, request.operationId, TerminalInstanceOrigin::Interactive,
-		TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim, request.launch);
-	const auto create = m_impl->CreateOwnedInstance(*topologyResult.instanceId, std::move(createRequest));
-	TerminalTopologyResult completed = result;
-	completed.instanceId = topologyResult.instanceId;
+	const auto impl = m_impl;
+	auto createRequest = impl->BuildLaunchRequest(*topologyResult.sessionId, *topologyResult.windowId,
+		*topologyResult.paneId, request.operationId, request.launch);
+	const auto create = impl->CreateOwnedInstance(*topologyResult.instanceId, std::move(createRequest));
 	if (!create.Succeeded()) {
-		m_impl->BeginCloseInstance(*topologyResult.instanceId, TerminalInstanceCloseReason::Explicit);
+		impl->BeginCloseInstance(*topologyResult.instanceId, TerminalInstanceCloseReason::Explicit);
 		{
-			std::lock_guard lock(m_impl->mutex);
-			static_cast<void>(m_impl->collection.CloseSession(*topologyResult.sessionId));
+			std::lock_guard lock(impl->mutex);
+			static_cast<void>(impl->collection.CloseSession({ *topologyResult.sessionId, {} }));
 		}
-		completed.code = create.code;
 	}
-	m_impl->PublishTopologyChanged(topologyResult);
-	return completed;
+	impl->PublishTopologyChanged(topologyResult);
+	return { create.Succeeded() ? result.code : create.code, result.revision,
+		result.sessionId, result.windowId, result.paneId, result.instanceId };
 }
 
 TerminalTopologyResult CTerminalRuntimeService::CreateTerminalWindow(const TerminalWindowCreateRequest& request)
@@ -697,36 +670,30 @@ TerminalTopologyResult CTerminalRuntimeService::CreateTerminalWindow(const Termi
 	if (!m_impl || !IsValidOperation(request.operationId) || !request.sessionId.IsValid()) {
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		m_impl->EnsureCollectionInstanceIdLocked();
-		runtime::topology::TerminalCollectionWindowCreateRequest topologyRequest;
-		topologyRequest.sessionId = request.sessionId;
-		topologyRequest.name = request.name;
-		topologyRequest.detached = request.detached;
-		topologyResult = m_impl->collection.CreateTerminalWindow(topologyRequest);
-	}
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	m_impl->EnsureCollectionInstanceIdLocked();
+	const runtime::topology::TerminalCollectionWindowCreateRequest topologyRequest{
+		request.sessionId, request.name, {}, request.detached };
+	const auto topologyResult = m_impl->collection.CreateTerminalWindow(topologyRequest);
+	topologyLock.unlock();
 	const auto result = MapTopologyResult(topologyResult);
 	if (!topologyResult.Succeeded() || !topologyResult.sessionId || !topologyResult.windowId
 		|| !topologyResult.paneId || !topologyResult.instanceId) return result;
-	auto createRequest = m_impl->BuildLaunchRequest(*topologyResult.sessionId, *topologyResult.windowId,
-		*topologyResult.paneId, request.operationId, TerminalInstanceOrigin::Interactive,
-		TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim, request.launch);
-	const auto create = m_impl->CreateOwnedInstance(*topologyResult.instanceId, std::move(createRequest));
-	TerminalTopologyResult completed = result;
-	completed.instanceId = topologyResult.instanceId;
+	const auto impl = m_impl;
+	auto createRequest = impl->BuildLaunchRequest(*topologyResult.sessionId, *topologyResult.windowId,
+		*topologyResult.paneId, request.operationId, request.launch);
+	const auto create = impl->CreateOwnedInstance(*topologyResult.instanceId, std::move(createRequest));
 	if (!create.Succeeded()) {
-		m_impl->BeginCloseInstance(*topologyResult.instanceId, TerminalInstanceCloseReason::Explicit);
+		impl->BeginCloseInstance(*topologyResult.instanceId, TerminalInstanceCloseReason::Explicit);
 		{
-			std::lock_guard lock(m_impl->mutex);
-			static_cast<void>(m_impl->collection.CloseWindow(*topologyResult.sessionId, *topologyResult.windowId));
+			std::lock_guard lock(impl->mutex);
+			static_cast<void>(impl->collection.CloseWindow({ *topologyResult.sessionId, *topologyResult.windowId, {} }));
 		}
-		completed.code = create.code;
 	}
-	m_impl->PublishTopologyChanged(topologyResult);
-	return completed;
+	impl->PublishTopologyChanged(topologyResult);
+	return { create.Succeeded() ? result.code : create.code, result.revision,
+		result.sessionId, result.windowId, result.paneId, result.instanceId };
 }
 
 TerminalTopologyResult CTerminalRuntimeService::SplitPane(const TerminalPaneSplitRequest& request)
@@ -734,44 +701,34 @@ TerminalTopologyResult CTerminalRuntimeService::SplitPane(const TerminalPaneSpli
 	if (!m_impl || !IsValidOperation(request.operationId) || !request.paneId.IsValid()) {
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
-	runtime::topology::TerminalPaneSnapshot source;
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		m_impl->EnsureCollectionInstanceIdLocked();
-		const auto found = m_impl->collection.FindPane(request.paneId);
-		if (!found) return { TerminalRuntimeOperationCode::TargetMissing,
-			m_impl->collection.Revision() };
-		source = *found;
-		runtime::topology::TerminalCollectionPaneSplitRequest topologyRequest;
-		topologyRequest.sessionId = source.sessionId;
-		topologyRequest.windowId = source.windowId;
-		topologyRequest.paneId = request.paneId;
-		topologyRequest.orientation = request.orientation;
-		topologyRequest.detached = request.detached;
-		topologyResult = m_impl->collection.SplitPane(topologyRequest);
-	}
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	m_impl->EnsureCollectionInstanceIdLocked();
+	const auto found = m_impl->collection.FindPane(request.paneId);
+	if (!found) return { TerminalRuntimeOperationCode::TargetMissing,
+		m_impl->collection.Revision() };
+	const runtime::topology::TerminalCollectionPaneSplitRequest topologyRequest{
+		found->sessionId, found->windowId, request.paneId, request.orientation, {}, request.detached };
+	const auto topologyResult = m_impl->collection.SplitPane(topologyRequest);
+	topologyLock.unlock();
 	const auto result = MapTopologyResult(topologyResult);
 	if (!topologyResult.Succeeded() || !topologyResult.sessionId || !topologyResult.windowId
 		|| !topologyResult.paneId || !topologyResult.instanceId) return result;
-	auto createRequest = m_impl->BuildLaunchRequest(*topologyResult.sessionId, *topologyResult.windowId,
-		*topologyResult.paneId, request.operationId, TerminalInstanceOrigin::Interactive,
-		TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim, request.launch);
-	const auto create = m_impl->CreateOwnedInstance(*topologyResult.instanceId, std::move(createRequest));
-	TerminalTopologyResult completed = result;
-	completed.instanceId = topologyResult.instanceId;
+	const auto impl = m_impl;
+	auto createRequest = impl->BuildLaunchRequest(*topologyResult.sessionId, *topologyResult.windowId,
+		*topologyResult.paneId, request.operationId, request.launch);
+	const auto create = impl->CreateOwnedInstance(*topologyResult.instanceId, std::move(createRequest));
 	if (!create.Succeeded()) {
-		m_impl->BeginCloseInstance(*topologyResult.instanceId, TerminalInstanceCloseReason::Explicit);
+		impl->BeginCloseInstance(*topologyResult.instanceId, TerminalInstanceCloseReason::Explicit);
 		{
-			std::lock_guard lock(m_impl->mutex);
-			static_cast<void>(m_impl->collection.ClosePane(*topologyResult.sessionId,
-				*topologyResult.windowId, *topologyResult.paneId));
+			std::lock_guard lock(impl->mutex);
+			static_cast<void>(impl->collection.ClosePane({ *topologyResult.sessionId,
+				*topologyResult.windowId, *topologyResult.paneId, {} }));
 		}
-		completed.code = create.code;
 	}
-	m_impl->PublishTopologyChanged(topologyResult);
-	return completed;
+	impl->PublishTopologyChanged(topologyResult);
+	return { create.Succeeded() ? result.code : create.code, result.revision,
+		result.sessionId, result.windowId, result.paneId, result.instanceId };
 }
 
 TerminalTopologyResult CTerminalRuntimeService::SelectWindow(const TerminalWindowSelectRequest& request)
@@ -779,15 +736,14 @@ TerminalTopologyResult CTerminalRuntimeService::SelectWindow(const TerminalWindo
 	if (!m_impl || !IsValidOperation(request.operationId) || !request.windowId.IsValid()) {
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		const auto window = FindWindow(m_impl->collection.Snapshot(), request.windowId);
-		if (!window) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
-		topologyResult = m_impl->collection.SelectWindow(window->sessionId, request.windowId);
-	}
-	m_impl->PublishTopologyChanged(topologyResult);
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	const auto window = FindWindow(m_impl->collection.Snapshot(), request.windowId);
+	if (!window) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
+	const auto topologyResult = m_impl->collection.SelectWindow({ window->sessionId, request.windowId, {} });
+	topologyLock.unlock();
+	const auto impl = m_impl;
+	impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
 }
 
@@ -796,15 +752,14 @@ TerminalTopologyResult CTerminalRuntimeService::SelectPane(const TerminalPaneSel
 	if (!m_impl || !IsValidOperation(request.operationId) || !request.paneId.IsValid()) {
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		const auto pane = m_impl->collection.FindPane(request.paneId);
-		if (!pane) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
-		topologyResult = m_impl->collection.SelectPane(request.paneId);
-	}
-	m_impl->PublishTopologyChanged(topologyResult);
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	const auto pane = m_impl->collection.FindPane(request.paneId);
+	if (!pane) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
+	const auto topologyResult = m_impl->collection.SelectPane({ request.paneId, {}, {}, {} });
+	topologyLock.unlock();
+	const auto impl = m_impl;
+	impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
 }
 
@@ -814,17 +769,16 @@ TerminalTopologyResult CTerminalRuntimeService::ClosePane(const TerminalPaneClos
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
 	std::optional<TerminalInstanceId> instanceId;
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		const auto pane = m_impl->collection.FindPane(request.paneId);
-		if (!pane) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
-		instanceId = pane->instanceId;
-		topologyResult = m_impl->collection.ClosePane(pane->sessionId, pane->windowId, pane->id);
-	}
-	if (topologyResult.Succeeded() && instanceId) m_impl->CloseRemovedPane(*instanceId);
-	m_impl->PublishTopologyChanged(topologyResult);
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	const auto pane = m_impl->collection.FindPane(request.paneId);
+	if (!pane) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
+	instanceId = pane->instanceId;
+	const auto topologyResult = m_impl->collection.ClosePane({ pane->sessionId, pane->windowId, pane->id, {} });
+	topologyLock.unlock();
+	const auto impl = m_impl;
+	if (topologyResult.Succeeded() && instanceId) impl->CloseRemovedPane(*instanceId);
+	impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
 }
 
@@ -834,19 +788,19 @@ TerminalTopologyResult CTerminalRuntimeService::CloseWindow(const TerminalWindow
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
 	std::vector<TerminalInstanceId> instanceIds;
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		const auto window = FindWindow(m_impl->collection.Snapshot(), request.windowId);
-		if (!window) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
-		for (const auto& pane : window->window.panes) instanceIds.push_back(pane.instanceId);
-		topologyResult = m_impl->collection.CloseWindow(window->sessionId, request.windowId);
-	}
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	const auto window = FindWindow(m_impl->collection.Snapshot(), request.windowId);
+	if (!window) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
+	std::ranges::transform(window->window.Panes(), std::back_inserter(instanceIds),
+		&runtime::topology::TerminalPaneSnapshot::instanceId);
+	const auto topologyResult = m_impl->collection.CloseWindow({ window->sessionId, request.windowId, {} });
+	topologyLock.unlock();
+	const auto impl = m_impl;
 	if (topologyResult.Succeeded()) {
-		for (const auto id : instanceIds) m_impl->CloseRemovedPane(id);
+		for (const auto id : instanceIds) impl->CloseRemovedPane(id);
 	}
-	m_impl->PublishTopologyChanged(topologyResult);
+	impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
 }
 
@@ -856,30 +810,28 @@ TerminalTopologyResult CTerminalRuntimeService::CloseSession(const TerminalSessi
 		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
 	std::vector<TerminalInstanceId> instanceIds;
-	runtime::topology::TerminalTopologyResult topologyResult;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
-		const auto session = m_impl->collection.FindSession(request.sessionId);
-		if (!session) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
-		for (const auto& window : session->windows) {
-			for (const auto& pane : window.panes) instanceIds.push_back(pane.instanceId);
-		}
-		topologyResult = m_impl->collection.CloseSession(request.sessionId);
+	std::unique_lock topologyLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalRuntimeOperationCode::ServerStopping };
+	const auto session = m_impl->collection.FindSession(request.sessionId);
+	if (!session) return { TerminalRuntimeOperationCode::TargetMissing, m_impl->collection.Revision() };
+	for (const auto& window : session->Windows()) {
+		std::ranges::transform(window.Panes(), std::back_inserter(instanceIds),
+			&runtime::topology::TerminalPaneSnapshot::instanceId);
 	}
+	const auto topologyResult = m_impl->collection.CloseSession({ request.sessionId, {} });
+	topologyLock.unlock();
+	const auto impl = m_impl;
 	if (topologyResult.Succeeded()) {
-		for (const auto id : instanceIds) m_impl->CloseRemovedPane(id);
+		for (const auto id : instanceIds) impl->CloseRemovedPane(id);
 	}
-	m_impl->PublishTopologyChanged(topologyResult);
+	impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
 }
 
 TerminalInputResult CTerminalRuntimeService::QueueInputBatch(const TerminalInputBatch& batch)
 {
-	TerminalInputResult result;
 	if (!m_impl || !batch.operationId.IsValid() || !batch.target.instanceId.IsValid()) {
-		result.code = TerminalInputResultCode::InvalidInput;
-		return result;
+		return { TerminalInputResultCode::InvalidInput };
 	}
 	std::shared_ptr<TerminalInstance> instance;
 	SakuraTerminalInputAdapter* adapter{};
@@ -887,219 +839,148 @@ TerminalInputResult CTerminalRuntimeService::QueueInputBatch(const TerminalInput
 	{
 		std::lock_guard lock(m_impl->mutex);
 		if (m_impl->closing) {
-			result.code = TerminalInputResultCode::BrokerStopping;
-			return result;
+			return { TerminalInputResultCode::BrokerStopping };
 		}
 		instance = m_impl->FindLocked(batch.target.instanceId);
 		const auto validation = m_impl->ValidateTargetLocked(batch.target, instance);
 		if (validation != TerminalRuntimeOperationCode::Succeeded) {
-			result.code = validation == TerminalRuntimeOperationCode::TopologyChanged
-				? TerminalInputResultCode::StaleGeneration : TerminalInputResultCode::TargetMissing;
-			return result;
+			return { validation == TerminalRuntimeOperationCode::TopologyChanged
+				? TerminalInputResultCode::StaleGeneration : TerminalInputResultCode::TargetMissing };
 		}
 		adapter = instance ? instance->InputAdapter() : nullptr;
 		const auto* model = instance ? instance->Model() : nullptr;
 		if (model) bracketedPaste = model->Modes().bracketedPaste;
 	}
 	if (!instance || !adapter) {
-		result.code = TerminalInputResultCode::NotRunning;
-		return result;
+		return { TerminalInputResultCode::NotRunning };
 	}
 	TerminalInputBatchCommitter committer;
-	result = committer.EncodeAndCommit(batch, *adapter, bracketedPaste,
+	const auto result = committer.EncodeAndCommit(batch, *adapter, bracketedPaste,
 		std::chrono::steady_clock::now(), [instance](const std::span<const std::uint8_t> bytes) {
 			return instance->QueueInput(bytes);
 		});
-	result.contentRevision = instance->Snapshot().contentRevision;
-	result.errorCode = instance->LastError();
-	return result;
+	const auto revision = instance->Snapshot().grid.contentRevision;
+	return { result.code, instance->LastError(), revision };
 }
 
 TerminalCaptureResult CTerminalRuntimeService::Capture(const TerminalCaptureRequest& request)
 {
-	TerminalCaptureResult result;
 	if (!m_impl || !request.operationId.IsValid() || !request.target.instanceId.IsValid()) {
-		result.code = TerminalCaptureResultCode::InvalidRequest;
-		return result;
+		return { TerminalCaptureResultCode::InvalidRequest };
 	}
-	std::shared_ptr<TerminalInstance> instance;
-	TerminalInstanceSnapshot snapshot;
+	std::unique_lock captureLock(m_impl->mutex);
+	if (m_impl->closing) return { TerminalCaptureResultCode::NotRunning };
+	const auto instance = m_impl->FindLocked(request.target.instanceId);
+	const auto validation = m_impl->ValidateTargetLocked(request.target, instance);
+	if (validation != TerminalRuntimeOperationCode::Succeeded) {
+		return { validation == TerminalRuntimeOperationCode::TopologyChanged
+			? TerminalCaptureResultCode::StaleCursor : TerminalCaptureResultCode::TargetMissing };
+	}
+	const auto snapshot = instance->Snapshot();
+	if (snapshot.activity.state == TerminalInstanceState::Reserved || snapshot.activity.state == TerminalInstanceState::Starting) {
+		return { TerminalCaptureResultCode::NotRunning };
+	}
+	const auto& capture = *m_impl->instances.at(request.target.instanceId).capture;
+	const auto recordedLayoutEpoch = capture.layoutEpoch;
+	const bool hasIndex = capture.index.has_value();
+	const auto next = m_impl->MakeCursor(request.target.instanceId, snapshot, capture);
+	const auto earliest = hasIndex ? capture.index->EarliestCursor() : next;
 	std::optional<TerminalCaptureDelta> delta;
-	bool hasIndex{};
-	std::uint64_t recordedLayoutEpoch{};
-	TerminalCaptureCursor earliest;
-	TerminalCaptureCursor next;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing) {
-			result.code = TerminalCaptureResultCode::NotRunning;
-			return result;
-		}
-		instance = m_impl->FindLocked(request.target.instanceId);
-		const auto validation = m_impl->ValidateTargetLocked(request.target, instance);
-		if (validation != TerminalRuntimeOperationCode::Succeeded) {
-			result.code = validation == TerminalRuntimeOperationCode::TopologyChanged
-				? TerminalCaptureResultCode::StaleCursor : TerminalCaptureResultCode::TargetMissing;
-			return result;
-		}
-		snapshot = instance->Snapshot();
-		if (snapshot.state == TerminalInstanceState::Reserved || snapshot.state == TerminalInstanceState::Starting) {
-			result.code = TerminalCaptureResultCode::NotRunning;
-			return result;
-		}
-		auto& capture = m_impl->captures[request.target.instanceId];
-		recordedLayoutEpoch = capture.layoutEpoch;
-		if (capture.index) {
-			hasIndex = true;
-			earliest = capture.index->EarliestCursor();
-			next = capture.index->CurrentCursor();
-			if (request.since) delta = capture.index->ChangesSince(*request.since);
-		} else {
-			earliest = m_impl->MakeCursor(request.target.instanceId, snapshot, capture);
-			next = earliest;
-		}
-		result.coordinates.runtimeGeneration = m_impl->runtimeGeneration;
-		result.coordinates.instanceId = request.target.instanceId;
-		result.coordinates.instanceGeneration = instance->InstanceGeneration();
-		result.coordinates.screenEpoch = capture.screenEpoch;
-		result.coordinates.revision = snapshot.contentRevision;
-		result.coordinates.scrollbackBaseOrdinal = snapshot.historyEvictedTotal + 1;
-		result.earliestCursor = earliest;
-		result.nextCursor = next;
-	}
-	result.alternateScreen = snapshot.alternateScreen;
+	if (hasIndex && request.since) delta.emplace(capture.index->ChangesSince(*request.since));
+	const TerminalCaptureCoordinates coordinates{ m_impl->runtimeGeneration, request.target.instanceId,
+		instance->InstanceGeneration(), capture.screenEpoch, snapshot.grid.contentRevision,
+		snapshot.grid.historyEvictedTotal + 1 };
+	captureLock.unlock();
+
+	// A stale or empty delta still describes this exact observation. Never
+	// return rows with cursors copied from a different model revision.
+	const auto empty = [&](TerminalCaptureResultCode code, bool gap, bool resync) {
+		return TerminalCaptureResult{ code, coordinates, {}, earliest, next, snapshot.grid.alternateScreen, gap, resync };
+	};
 	if (request.since) {
 		const auto& since = *request.since;
 		if (since.version != 1 || since.runtimeGeneration != m_impl->runtimeGeneration
 			|| since.instanceId != request.target.instanceId
-			|| since.instanceGeneration != result.coordinates.instanceGeneration) {
-			result.code = TerminalCaptureResultCode::StaleCursor;
-			result.gap = true;
-			result.resyncSnapshot = true;
-			return result;
+			|| since.instanceGeneration != coordinates.instanceGeneration) {
+			return empty(TerminalCaptureResultCode::StaleCursor, true, true);
 		}
 		// A column reflow after the last recorded drain renumbered every
 		// retained row, so a cursor taken before it is stale even though the
 		// index has not observed the new layout yet.
-		if (hasIndex && snapshot.layoutGeneration != recordedLayoutEpoch) {
-			result.code = TerminalCaptureResultCode::StaleCursor;
-			result.gap = true;
-			result.resyncSnapshot = true;
-			return result;
+		if (hasIndex && snapshot.grid.layoutGeneration != recordedLayoutEpoch) {
+			return empty(TerminalCaptureResultCode::StaleCursor, true, true);
 		}
-		if (since == result.nextCursor) {
-			result.code = TerminalCaptureResultCode::Succeeded;
-			return result;
+		if (since == next) {
+			return empty(TerminalCaptureResultCode::Succeeded, false, false);
 		}
 		if (hasIndex) {
 			if (!delta || delta->code == ETerminalCaptureDeltaCode::InvalidCursor
 				|| delta->code == ETerminalCaptureDeltaCode::Gap) {
-				result.code = TerminalCaptureResultCode::StaleCursor;
-				if (delta) {
-					result.gap = delta->gap;
-					result.resyncSnapshot = delta->resyncSnapshot;
-				}
-				return result;
+				return empty(TerminalCaptureResultCode::StaleCursor, delta && delta->gap, delta && delta->resyncSnapshot);
 			}
 		}
-		if (!hasIndex && since.revision != result.nextCursor.revision) {
-			result.code = TerminalCaptureResultCode::StaleCursor;
-			result.gap = true;
-			result.resyncSnapshot = true;
-			return result;
+		if (!hasIndex && since.revision != next.revision) {
+			return empty(TerminalCaptureResultCode::StaleCursor, true, true);
 		}
 	}
 
 	const auto* model = instance->Model();
 	if (!model) {
-		result.code = TerminalCaptureResultCode::TargetMissing;
-		return result;
+		return empty(TerminalCaptureResultCode::TargetMissing, false, false);
 	}
-	TerminalCaptureExtractionRequest extraction;
-	extraction.startLine = request.startLine;
-	extraction.endLine = request.endLine;
+	auto startLine = request.startLine;
+	std::optional<std::vector<TerminalRowRange>> selectedRanges;
 	if (request.since && delta && delta->code == ETerminalCaptureDeltaCode::Delta) {
-		extraction.selectedRanges = delta->dirtyScreenRanges;
+		selectedRanges = delta->dirtyScreenRanges;
 		if (delta->appendedHistoryBeginOrdinal != 0) {
 			const auto historySize = model->ScrollbackSize();
-			const auto base = result.coordinates.scrollbackBaseOrdinal;
+			const auto base = coordinates.scrollbackBaseOrdinal;
 			if (base == 0 || delta->appendedHistoryBeginOrdinal < base
 				|| delta->appendedHistoryEndOrdinal < delta->appendedHistoryBeginOrdinal) {
-				result.code = TerminalCaptureResultCode::StaleCursor;
-				result.gap = true;
-				result.resyncSnapshot = true;
-				return result;
+				return empty(TerminalCaptureResultCode::StaleCursor, true, true);
 			}
 			const auto firstIndex = delta->appendedHistoryBeginOrdinal - base;
 			const auto lastIndex = delta->appendedHistoryEndOrdinal - base;
 			if (lastIndex >= historySize
 				|| historySize > static_cast<std::size_t>((std::numeric_limits<std::int64_t>::max)())) {
-				result.code = TerminalCaptureResultCode::StaleCursor;
-				result.gap = true;
-				result.resyncSnapshot = true;
-				return result;
+				return empty(TerminalCaptureResultCode::StaleCursor, true, true);
 			}
 			const auto history = static_cast<std::int64_t>(historySize);
 			const auto firstRow = static_cast<std::int64_t>(firstIndex) - history;
-			extraction.selectedRanges->push_back({
+			selectedRanges->push_back({
 				firstRow, static_cast<std::int64_t>(lastIndex) - history });
 			// Appended history lives at negative coordinates; without an
 			// explicit startLine the extraction window must be widened to
 			// reach it, or the appended rows are clamped away.
-			if (!request.startLine) extraction.startLine = firstRow;
+			if (!request.startLine) startLine = firstRow;
 		}
 	}
-	extraction.joinWrappedLines = request.joinWrappedLines;
-	extraction.limits = request.limits;
-	extraction.deadline = request.deadline;
-	const auto extracted = ExtractTerminalCapture(*model, extraction);
-	result.code = extracted.code;
-	result.lines = extracted.lines;
-	result.alternateScreen = extracted.alternateScreen;
-	result.truncated = extracted.truncated;
-	result.truncationReason = extracted.truncationReason;
-	return result;
+	auto extracted = ExtractTerminalCapture(*model, { startLine, request.endLine, std::move(selectedRanges),
+		request.joinWrappedLines, request.limits, request.deadline });
+	const auto alternate = extracted.AlternateScreen();
+	const auto truncated = extracted.Truncated();
+	const auto reason = extracted.TruncationReason();
+	return { extracted.Code(), coordinates, std::move(extracted).TakeLines(), earliest, next,
+		alternate, false, false, truncated, reason };
 }
 
 TerminalSnapshotResult CTerminalRuntimeService::Snapshot(const TerminalSnapshotRequest& request) const
 {
-	TerminalSnapshotResult result;
 	if (!m_impl || !request.target.instanceId.IsValid()) {
-		result.code = TerminalRuntimeOperationCode::InvalidRequest;
-		return result;
+		return { TerminalRuntimeOperationCode::InvalidRequest, {} };
 	}
 	std::lock_guard lock(m_impl->mutex);
 	const auto instance = m_impl->FindLocked(request.target.instanceId);
 	const auto validation = m_impl->ValidateTargetLocked(request.target, instance);
-	if (validation != TerminalRuntimeOperationCode::Succeeded) {
-		result.code = validation;
-		return result;
-	}
-	result.code = TerminalRuntimeOperationCode::Succeeded;
-	result.snapshot = instance->Snapshot();
-	return result;
+	if (validation != TerminalRuntimeOperationCode::Succeeded) return { validation, {} };
+	return { TerminalRuntimeOperationCode::Succeeded, instance->Snapshot() };
 }
 
 std::optional<TerminalBackendProcessIdentity> CTerminalRuntimeService::GetProcessIdentity(
 	const TerminalTargetCoordinate& target) const noexcept
 {
-	if (!m_impl || !target.instanceId.IsValid() || target.instanceGeneration == 0) {
-		return std::nullopt;
-	}
-	try {
-		std::shared_ptr<TerminalInstance> instance;
-		{
-			std::lock_guard lock(m_impl->mutex);
-			instance = m_impl->FindLocked(target.instanceId);
-			if (m_impl->ValidateTargetLocked(target, instance)
-				!= TerminalRuntimeOperationCode::Succeeded) {
-				return std::nullopt;
-			}
-		}
-		return instance ? instance->GetProcessIdentity() : std::nullopt;
-	} catch (...) {
-		return std::nullopt;
-	}
+	const auto instance = m_impl ? m_impl->PinInstance(target.instanceId, &target) : nullptr;
+	return instance ? instance->GetProcessIdentity() : std::nullopt;
 }
 
 bool CTerminalRuntimeService::OwnsProcess(
@@ -1107,40 +988,16 @@ bool CTerminalRuntimeService::OwnsProcess(
 	const std::uint32_t processId,
 	const std::uint64_t creationTime) const noexcept
 {
-	if (!m_impl || !target.instanceId.IsValid() || target.instanceGeneration == 0
-		|| processId == 0 || creationTime == 0) {
-		return false;
-	}
-	try {
-		std::shared_ptr<TerminalInstance> instance;
-		{
-			std::lock_guard lock(m_impl->mutex);
-			instance = m_impl->FindLocked(target.instanceId);
-			if (m_impl->ValidateTargetLocked(target, instance)
-				!= TerminalRuntimeOperationCode::Succeeded) {
-				return false;
-			}
-		}
-		return instance && instance->OwnsProcess(processId, creationTime);
-	} catch (...) {
-		return false;
-	}
+	if (!m_impl || processId == 0 || creationTime == 0) return false;
+	const auto instance = m_impl->PinInstance(target.instanceId, &target);
+	return instance && instance->OwnsProcess(processId, creationTime);
 }
 
 std::optional<TerminalBackendProcessIdentity> CTerminalRuntimeService::GetProcessIdentity(
 	const TerminalInstanceId id) const noexcept
 {
-	if (!m_impl || !id.IsValid()) return std::nullopt;
-	try {
-		std::shared_ptr<TerminalInstance> instance;
-		{
-			std::lock_guard lock(m_impl->mutex);
-			instance = m_impl->FindLocked(id);
-		}
-		return instance ? instance->GetProcessIdentity() : std::nullopt;
-	} catch (...) {
-		return std::nullopt;
-	}
+	const auto instance = m_impl ? m_impl->PinInstance(id) : nullptr;
+	return instance ? instance->GetProcessIdentity() : std::nullopt;
 }
 
 bool CTerminalRuntimeService::OwnsProcess(
@@ -1148,102 +1005,86 @@ bool CTerminalRuntimeService::OwnsProcess(
 	const std::uint32_t processId,
 	const std::uint64_t creationTime) const noexcept
 {
-	if (!m_impl || !id.IsValid() || processId == 0 || creationTime == 0) return false;
-	try {
-		std::shared_ptr<TerminalInstance> instance;
-		{
-			std::lock_guard lock(m_impl->mutex);
-			instance = m_impl->FindLocked(id);
-		}
-		return instance && instance->OwnsProcess(processId, creationTime);
-	} catch (...) {
-		return false;
-	}
+	if (!m_impl || processId == 0 || creationTime == 0) return false;
+	const auto instance = m_impl->PinInstance(id);
+	return instance && instance->OwnsProcess(processId, creationTime);
 }
 
 TerminalResizeResult CTerminalRuntimeService::Resize(const TerminalResizeRequest& request)
 {
-	TerminalResizeResult result;
 	if (!m_impl || !request.operationId.IsValid() || !request.target.instanceId.IsValid()
-		|| request.size.columns == 0 || request.size.rows == 0) {
-		result.code = TerminalRuntimeOperationCode::InvalidRequest;
-		return result;
+		|| request.size.Empty()) {
+		return { TerminalRuntimeOperationCode::InvalidRequest };
 	}
 	if (IsDeadlineExpired(request.deadline)) {
-		result.code = TerminalRuntimeOperationCode::DeadlineExceeded;
-		return result;
+		return { TerminalRuntimeOperationCode::DeadlineExceeded };
 	}
 	std::shared_ptr<TerminalInstance> instance;
 	{
 		std::lock_guard lock(m_impl->mutex);
 		if (m_impl->closing) {
-			result.code = TerminalRuntimeOperationCode::ServerStopping;
-			return result;
+			return { TerminalRuntimeOperationCode::ServerStopping };
 		}
 		instance = m_impl->FindLocked(request.target.instanceId);
 		const auto validation = m_impl->ValidateTargetLocked(request.target, instance);
 		if (validation != TerminalRuntimeOperationCode::Succeeded) {
-			result.code = validation;
-			return result;
+			return { validation };
 		}
 	}
-	result.code = instance->Resize(request.size).succeeded
-		? TerminalRuntimeOperationCode::Succeeded : TerminalRuntimeOperationCode::NotRunning;
-	return result;
+	return { instance->Resize(request.size).succeeded
+		? TerminalRuntimeOperationCode::Succeeded : TerminalRuntimeOperationCode::NotRunning };
 }
 
 TerminalInstanceDrainResult CTerminalRuntimeService::DrainOutput(const TerminalInstanceId id)
 {
-	if (!m_impl || !id.IsValid()) return {};
+	const auto impl = m_impl;
+	if (!impl || !id.IsValid()) return {};
 	std::shared_ptr<TerminalInstance> instance;
 	{
-		std::lock_guard lock(m_impl->mutex);
-		instance = m_impl->FindLocked(id);
+		std::lock_guard lock(impl->mutex);
+		instance = impl->FindLocked(id);
 	}
 	if (!instance) return {};
-	const auto result = instance->DrainOutput();
-	m_impl->RecordDrain(id, result);
+	auto result = instance->DrainOutput();
+	impl->RecordDrain(id, result);
 	return result;
 }
 
-TerminalSubscription CTerminalRuntimeService::Subscribe(TerminalRuntimeEventCallback callback)
+bool CTerminalRuntimeService::RegisterListener(EventRoute route)
 {
-	if (!m_impl || !callback) return {};
-	std::uint64_t id{};
-	{
-		std::lock_guard lock(m_impl->mutex);
-		if (m_impl->closing || m_impl->nextSubscriberId == 0) return {};
-		id = m_impl->nextSubscriberId++;
-		m_impl->subscribers.push_back({ id, std::move(callback) });
+	if (!m_impl || route.expired()) return false;
+	std::lock_guard lock(m_impl->mutex);
+	if (m_impl->closing) return false;
+	// Only registration allocates. Publish a complete immutable snapshot so
+	// output and post-quiescence delivery cannot fail to copy a route list.
+	auto next = std::make_shared<Impl::Routes>();
+	if (const auto& current = m_impl->subscribers) {
+		next->reserve(current->size() + 1);
+		std::ranges::copy_if(*current, std::back_inserter(*next),
+			[](const auto& entry) { return !entry.expired(); });
 	}
-	const std::weak_ptr<Impl> weak = m_impl;
-	return TerminalSubscription([weak, id] {
-		if (const auto impl = weak.lock()) {
-			std::lock_guard lock(impl->mutex);
-			const auto found = std::remove_if(impl->subscribers.begin(), impl->subscribers.end(),
-				[id](const Impl::Subscriber& subscriber) { return subscriber.id == id; });
-			impl->subscribers.erase(found, impl->subscribers.end());
-		}
-	});
+	next->emplace_back(std::move(route));
+	m_impl->subscribers = std::move(next);
+	return true;
 }
 
 void CTerminalRuntimeService::BeginClose() noexcept
 {
-	if (m_impl) m_impl->BeginCloseAll();
+	const auto impl = m_impl;
+	if (impl) impl->BeginCloseAll();
 }
 
 TerminalRuntimeCloseResult CTerminalRuntimeService::WaitForClose(
 	const std::chrono::steady_clock::time_point absoluteDeadline) noexcept
 {
-	return m_impl ? m_impl->WaitForCloseAll(absoluteDeadline)
+	const auto impl = m_impl;
+	return impl ? impl->WaitForCloseAll(absoluteDeadline)
 		: TerminalRuntimeCloseResult{ TerminalRuntimeCloseWaitStatus::Unavailable };
 }
 
 std::shared_ptr<TerminalInstance> CTerminalRuntimeService::AcquireProjection(const TerminalInstanceId id) noexcept
 {
-	if (!m_impl) return nullptr;
-	std::lock_guard lock(m_impl->mutex);
-	return m_impl->FindLocked(id);
+	return m_impl ? m_impl->PinInstance(id) : nullptr;
 }
 
 TerminalInstance* CTerminalRuntimeService::Instance(const TerminalInstanceId id) noexcept
@@ -1262,12 +1103,7 @@ const TerminalInstance* CTerminalRuntimeService::Instance(const TerminalInstance
 void CTerminalRuntimeService::BeginCloseInstance(
 	const TerminalInstanceId id, const TerminalInstanceCloseReason reason) noexcept
 {
-	if (!m_impl) return;
-	std::shared_ptr<TerminalInstance> instance;
-	{
-		std::lock_guard lock(m_impl->mutex);
-		instance = m_impl->FindLocked(id);
-	}
+	const auto instance = AcquireProjection(id);
 	if (instance) instance->BeginClose(reason);
 }
 

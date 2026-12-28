@@ -11,8 +11,7 @@
 
 //2007.09.13 kobake 作成
 #include <array>
-#include <mutex>
-#include "cxx/ResourceHolder.hpp"
+#include <memory>
 #include "parse/CWordParse.h"
 #include "util/StaticType.h"
 #include "util/std_macro.h"
@@ -56,10 +55,12 @@ extern const std::array<unsigned char, 128> gm_keyword_char;
 //Nov. 27, 2010 syat   速度改善のためテーブルに変更
 [[nodiscard]] inline bool IS_KEYWORD_CHAR(wchar_t wc)
 {
-	if(static_cast<std::size_t>(wc) < gm_keyword_char.size() && (gm_keyword_char[wc] == CK_CSYM||gm_keyword_char[wc] == CK_UDEF) )
-		return true;
-	else
+	const auto index = static_cast<std::size_t>(wc);
+	if (index >= gm_keyword_char.size()) {
 		return false;
+	}
+	const auto category = gm_keyword_char[index];
+	return category == CK_CSYM || category == CK_UDEF;
 }
 
 //UNICODE判定関数群
@@ -200,11 +201,31 @@ namespace WCODE
 
 // 文字幅の動的計算用キャッシュ関連
 struct SCharWidthCache {
+	// Inspect only during setup or after layout workers have stopped.
+	[[nodiscard]] const auto& HalfFaceName() const noexcept { return m_lfFaceName1; }
+	[[nodiscard]] const auto& FullFaceName() const noexcept { return m_lfFaceName2; }
+	[[nodiscard]] const auto& PixelWidths() const noexcept { return m_nCharPxWidthCache; }
+	[[nodiscard]] int OverflowMarker() const noexcept { return m_nCharWidthCacheTest; }
+
+private:
+	friend class CCharWidthCache;
+	friend class CharWidthCache; // Fixture seeds a stale mapped entry before selection.
+
+	// The mapped layout remains two names, 65536 shorts and the overflow
+	// marker. Only CCharWidthCache resets it, before it admits measurements.
+	void ResetForFonts(const wchar_t* half, const wchar_t* full)
+	{
+		m_lfFaceName1 = half;
+		m_lfFaceName2 = full;
+		m_nCharPxWidthCache.fill(0);
+		m_nCharWidthCacheTest = 0x12345678;
+	}
+
 	// 文字半角全角キャッシュ
 	StaticString<LF_FACESIZE> m_lfFaceName1;
 	StaticString<LF_FACESIZE> m_lfFaceName2;
-	std::array<short, 0x10000> m_nCharPxWidthCache;
-	int			m_nCharWidthCacheTest;				//cache溢れ検出
+	std::array<short, 0x10000> m_nCharPxWidthCache{};
+	int			m_nCharWidthCacheTest{};				//cache溢れ検出
 };
 
 enum ECharWidthFontMode {
@@ -224,22 +245,19 @@ enum ECharWidthCacheMode {
 	1文字当たり2バイトで文字のピクセル幅を保存しておく。
 */
 class CCharWidthCache {
-private:
-	using FontHolder = cxx::ResourceHolder<&::DeleteObject, HFONT>;
-	using MemDcHolder = cxx::ResourceHolder<&::DeleteDC>;
-	using SelectionHolder = cxx::ResourceHolder<&::SelectObject>;
-
 public:
-	CCharWidthCache() = default;
+	CCharWidthCache();
 	CCharWidthCache(const CCharWidthCache&) = delete;
 	CCharWidthCache& operator=(const CCharWidthCache&) = delete;
-	virtual ~CCharWidthCache() = default;
+	virtual ~CCharWidthCache();
 
-	// 再初期化
+	// 選択・初期化・クリアはレイアウトのワーカーを開始する前に完了する。
+	// Init は計測用フォントと選択中の幅テーブルを同時に初期化する。
 	void Init(const LOGFONT& lf, const LOGFONT& lfFull, HDC hdcOrg);
-	void SelectCache(SCharWidthCache* pCache) { m_pCache = pCache; }
+	void SelectCache(SCharWidthCache* cache) noexcept;
 	void Clear();
-	[[nodiscard]] bool GetMultiFont() const noexcept { return m_bMultiFont; }
+	[[nodiscard]] bool GetMultiFont() const noexcept;
+	[[nodiscard]] bool IsInitialized() const noexcept;
 
 	//!文字が半角かどうかを取得(DLLSHARE/フォント依存)
 	virtual bool CalcHankakuByFont(wchar_t c);
@@ -249,22 +267,12 @@ public:
 	virtual int CalcPxWidthByFont2(const wchar_t* pc2) const;
 
 private:
-	void DeleteLocalData();
-	int QueryPixelWidth(wchar_t c) const;
-	[[nodiscard]] HDC SelectHDC(wchar_t c) const;
-
-	MemDcHolder m_hdc1 = nullptr;
-	MemDcHolder m_hdc2 = nullptr;
-	FontHolder m_hFont1 = nullptr;
-	FontHolder m_hFont2 = nullptr;
-	SelectionHolder m_hFont1Old{ m_hdc1 };
-	SelectionHolder m_hFont2Old{ m_hdc2 };
-	bool m_bMultiFont = false;
-	SIZE m_han_size{};
-
+	// The measurement DC and its serialization belong together. The selected
+	// table is borrowed from either the per-mode owner or mapped shared data.
+	class FontMeasurements;
+	std::unique_ptr<FontMeasurements> m_measurements;
 	SCharWidthCache* m_pCache = nullptr;
-
-	mutable std::mutex m_mtx{};
+	bool m_tableInitialized = false;
 };
 
 // キャッシュの初期化関数群

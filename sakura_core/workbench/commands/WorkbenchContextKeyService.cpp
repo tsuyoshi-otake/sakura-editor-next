@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/commands/WorkbenchContextKeyService.h"
 
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -42,17 +44,17 @@ bool IsTruthy(const std::optional<WorkbenchContextValue>& value) noexcept
 }
 
 struct RegexAtom {
-	char literal{};
-	bool any{};
-	bool zeroOrMore{};
+	const char literal{};
+	const bool any{};
+	const bool zeroOrMore{};
 };
 
 //! A deliberately bounded regex subset avoids std::regex backtracking on a command hot path.
-bool SafeRegexSearch(std::string_view subject, std::string_view expression)
+std::optional<bool> SafeRegexSearch(std::string_view subject, std::string_view expression)
 {
 	if (subject.size() > kMaxWorkbenchContextValueLength || expression.empty()
 		|| expression.size() > 256) {
-		return false;
+		return std::nullopt;
 	}
 	bool anchoredStart = expression.front() == '^';
 	if (anchoredStart) expression.remove_prefix(1);
@@ -65,12 +67,12 @@ bool SafeRegexSearch(std::string_view subject, std::string_view expression)
 		char character = expression[index++];
 		bool any = character == '.';
 		if (character == '\\') {
-			if (index >= expression.size()) return false;
+			if (index >= expression.size()) return std::nullopt;
 			character = expression[index++];
 			any = false;
 		} else if (character == '*' || character == '+' || character == '?' || character == '[' || character == ']'
 			|| character == '(' || character == ')' || character == '|' || character == '{' || character == '}') {
-			return false;
+			return std::nullopt;
 		}
 		bool zeroOrMore = index < expression.size() && expression[index] == '*';
 		if (zeroOrMore) ++index;
@@ -94,7 +96,7 @@ bool SafeRegexSearch(std::string_view subject, std::string_view expression)
 		previous.swap(current);
 		matched = matched || previous.back();
 	}
-	if (anchoredEnd) return previous.back();
+	if (anchoredEnd) return static_cast<bool>(previous.back());
 	return matched;
 }
 
@@ -119,9 +121,18 @@ enum class EToken : std::uint8_t {
 	Invalid,
 };
 
-struct Token {
-	EToken kind = EToken::Invalid;
-	std::string value;
+class Token final {
+public:
+	Token() noexcept : m_kind(EToken::Invalid) {}
+	Token(EToken kind, std::string value) noexcept
+		: m_kind(kind), m_value(std::move(value)) {}
+	[[nodiscard]] EToken Kind() const noexcept { return m_kind; }
+	[[nodiscard]] std::string_view Text() const noexcept { return m_value; }
+	[[nodiscard]] std::string TakeText() && noexcept { return std::move(m_value); }
+
+private:
+	EToken m_kind;
+	std::string m_value;
 };
 
 class Lexer final {
@@ -236,7 +247,7 @@ public:
 	[[nodiscard]] bool Parse()
 	{
 		const auto result = ParseOr(0);
-		return m_valid && result && m_current.kind == EToken::End;
+		return m_valid && result && m_current.Kind() == EToken::End;
 	}
 
 private:
@@ -247,7 +258,7 @@ private:
 	[[nodiscard]] bool ParseOr(std::size_t depth)
 	{
 		bool value = ParseAnd(depth + 1);
-		while (m_current.kind == EToken::Or) {
+		while (m_current.Kind() == EToken::Or) {
 			Advance();
 			const bool right = ParseAnd(depth + 1);
 			value = value || right;
@@ -258,7 +269,7 @@ private:
 	[[nodiscard]] bool ParseAnd(std::size_t depth)
 	{
 		bool value = ParseNot(depth + 1);
-		while (m_current.kind == EToken::And) {
+		while (m_current.Kind() == EToken::And) {
 			Advance();
 			const bool right = ParseNot(depth + 1);
 			value = value && right;
@@ -272,7 +283,7 @@ private:
 			m_valid = false;
 			return false;
 		}
-		if (m_current.kind == EToken::Not) {
+		if (m_current.Kind() == EToken::Not) {
 			Advance();
 			return !ParseNot(depth + 1);
 		}
@@ -285,7 +296,7 @@ private:
 		if (!m_valid) {
 			return false;
 		}
-		const EToken operation = m_current.kind;
+		const EToken operation = m_current.Kind();
 		if (operation != EToken::Equal && operation != EToken::NotEqual && operation != EToken::Matches
 			&& operation != EToken::Less && operation != EToken::LessEqual
 			&& operation != EToken::Greater && operation != EToken::GreaterEqual) {
@@ -300,10 +311,11 @@ private:
 		if (operation == EToken::Matches) {
 			const auto* subject = left ? std::get_if<std::string>(&*left) : nullptr;
 			const auto* pattern = std::get_if<std::string>(&*right);
-			if (subject == nullptr || pattern == nullptr || pattern->size() > kMaxWorkbenchContextValueLength) {
-				return false;
-			}
-			return SafeRegexSearch(*subject, *pattern);
+			// A malformed pattern invalidates the entire clause, even under ! or ||.
+			const auto match = pattern ? SafeRegexSearch(subject ? *subject : std::string_view{}, *pattern)
+				: std::nullopt;
+			if (!match) m_valid = false;
+			return subject && match.value_or(false);
 		}
 		if (operation == EToken::Less || operation == EToken::LessEqual
 			|| operation == EToken::Greater || operation == EToken::GreaterEqual) {
@@ -328,21 +340,24 @@ private:
 			m_valid = false;
 			return std::nullopt;
 		}
-		switch (m_current.kind) {
+		switch (m_current.Kind()) {
 		case EToken::Identifier: {
-			const std::string key = std::move(m_current.value);
+			const auto found = m_context.values.find(m_current.Text());
 			Advance();
-			const auto found = m_context.values.find(key);
+			if (found != m_context.values.end() && !IsBoundedValue(found->second)) {
+				m_valid = false;
+				return std::nullopt;
+			}
 			return found == m_context.values.end() ? std::nullopt : Value(found->second);
 		}
 		case EToken::Boolean: {
-			const bool value = m_current.value == "true";
+			const bool value = m_current.Text() == "true";
 			Advance();
 			return WorkbenchContextValue(value);
 		}
 		case EToken::Integer: {
 			std::int64_t value{};
-			const auto text = m_current.value;
+			const auto text = m_current.Text();
 			const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
 			if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
 				m_valid = false;
@@ -352,14 +367,14 @@ private:
 			return WorkbenchContextValue(value);
 		}
 		case EToken::String: {
-			std::string value = std::move(m_current.value);
+			std::string value = std::move(m_current).TakeText();
 			Advance();
 			return WorkbenchContextValue(std::move(value));
 		}
 		case EToken::LeftParenthesis: {
 			Advance();
 			const bool value = ParseOr(depth + 1);
-			if (m_current.kind != EToken::RightParenthesis) {
+			if (m_current.Kind() != EToken::RightParenthesis) {
 				m_valid = false;
 				return std::nullopt;
 			}
@@ -404,53 +419,51 @@ bool WorkbenchContextKeyService::IsReservedCoreKey(std::string_view key) noexcep
 
 WorkbenchContextMutationResult WorkbenchContextKeyService::SetCoreProjection(
 	const layout::WorkbenchLayoutStateSnapshot& snapshot)
-
 {
-	return SetCoreProjection(snapshot, {}, {}, false);
+	return SetCoreProjection(snapshot, {});
 }
 
 WorkbenchContextMutationResult WorkbenchContextKeyService::SetCoreProjection(
 	const layout::WorkbenchLayoutStateSnapshot& snapshot,
 	const config::WorkspaceContextSnapshot& workspace)
 {
-	return SetCoreProjection(snapshot, workspace, {}, false);
+	return SetCoreProjection(snapshot, workspace, {});
 }
 
 WorkbenchContextMutationResult WorkbenchContextKeyService::SetCoreProjection(
 	const layout::WorkbenchLayoutStateSnapshot& snapshot,
 	const config::WorkspaceContextSnapshot& workspace,
-	WorkbenchEditorCommandContext editor,
-	bool recentlyOpenedAvailable,
-	WorkbenchScmCommandContext scm,
-	WorkbenchUpdateCommandContext update)
+	const WorkbenchCommandProjection& context)
 {
+	const auto& editor = context.editor;
 	WorkbenchContextKeyMap values;
-	const auto sidebar = std::find_if(snapshot.parts.begin(), snapshot.parts.end(), [](const auto& part) {
-		return part.partId == layout::ids::part::Sidebar;
+	const auto sidebar = std::find_if(snapshot.Parts().begin(), snapshot.Parts().end(), [](const auto& part) {
+		return part.PartId() == layout::ids::part::Sidebar;
 	});
 	values.emplace("workbenchReady", true);
-	values.emplace("workbench.sidebarVisible", sidebar != snapshot.parts.end() && sidebar->visible);
+	values.emplace("workbench.sidebarVisible", sidebar != snapshot.Parts().end() && sidebar->Visible());
 
 	std::optional<std::string> activeView;
-	if (snapshot.activeContainers.sideBar) {
-		const auto container = std::find_if(snapshot.containers.begin(), snapshot.containers.end(), [&](const auto& candidate) {
-			return candidate.containerId == *snapshot.activeContainers.sideBar;
+	const auto& activeSidebarId = snapshot.ActiveContainers().At(layout::EWorkbenchViewContainerLocation::SideBar);
+	if (activeSidebarId) {
+		const auto container = std::find_if(snapshot.Containers().begin(), snapshot.Containers().end(), [&](const auto& candidate) {
+			return candidate.ContainerId() == *activeSidebarId;
 		});
-		if (container != snapshot.containers.end() && container->activeViewId) {
-			activeView = *container->activeViewId;
+		if (container != snapshot.Containers().end() && container->ActiveViewId()) {
+			activeView = *container->ActiveViewId();
 		}
 	}
 	values.emplace("workbench.activeView", activeView.value_or(std::string()));
-	values.emplace("workbench.explorerActive", snapshot.activeContainers.sideBar
-		&& *snapshot.activeContainers.sideBar == layout::ids::viewContainer::Explorer);
+	values.emplace("workbench.explorerActive", activeSidebarId
+		&& *activeSidebarId == layout::ids::viewContainer::Explorer);
 	const char* workbenchState = "empty";
-	switch (workspace.kind) {
+	switch (workspace.Kind()) {
 	case config::EWorkspaceKind::Empty: break;
 	case config::EWorkspaceKind::Folder: workbenchState = "folder"; break;
 	case config::EWorkspaceKind::Workspace: workbenchState = "workspace"; break;
 	}
 	values.emplace("workbenchState", std::string(workbenchState));
-	values.emplace("workspaceFolderCount", static_cast<std::int64_t>(workspace.folders.size()));
+	values.emplace("workspaceFolderCount", static_cast<std::int64_t>(workspace.Folders().size()));
 	values.emplace("editorHasActiveEditor", editor.hasActiveEditor);
 	values.emplace("editorIsDirty", editor.activeEditorDirty);
 	values.emplace("isInDiffEditor", editor.inDiffEditor);
@@ -459,30 +472,32 @@ WorkbenchContextMutationResult WorkbenchContextKeyService::SetCoreProjection(
 	values.emplace("remoteName", std::string(editor.remoteName));
 	values.emplace("inDebugMode", editor.debugState == "initializing" || editor.debugState == "running"
 		|| editor.debugState == "stopped");
-	values.emplace("workbench.recentlyOpenedAvailable", recentlyOpenedAvailable);
-	values.emplace("gitOpenRepositoryCount", scm.gitOpenRepositoryCount);
+	values.emplace("workbench.recentlyOpenedAvailable", context.recentlyOpenedAvailable);
+	values.emplace("gitOpenRepositoryCount", context.scm.gitOpenRepositoryCount);
 	// An absent value becomes upstream's `RawContextKey` default rather than an
 	// empty string: every `update.*` surface is gated on an exact state match,
 	// so publishing `""` would silently hide all of them instead of showing the
 	// uninitialized surface, and the two are different facts.
-	values.emplace("updateState", update.updateState.empty()
-		? std::string("uninitialized") : update.updateState);
+	values.emplace("updateState", context.update.updateState.empty()
+		? std::string("uninitialized") : context.update.updateState);
 
-	std::lock_guard lock(m_mutex);
-	if (m_coreValues == values) {
-		return { EWorkbenchContextMutationStatus::NotApplicable, m_revision };
+	std::lock_guard lock(m_writeMutex);
+	const auto current = m_published.load();
+	const auto revision = current ? current->revision : 0;
+	if (current && current->values == values) {
+		return { EWorkbenchContextMutationStatus::NotApplicable, revision };
 	}
-	m_coreValues = std::move(values);
-	return { EWorkbenchContextMutationStatus::Succeeded, ++m_revision };
+	if (revision == (std::numeric_limits<std::uint64_t>::max)()) {
+		return { EWorkbenchContextMutationStatus::Conflict, revision };
+	}
+	m_published.store(std::make_shared<const WorkbenchContextKeySnapshot>(revision + 1, std::move(values)));
+	return { EWorkbenchContextMutationStatus::Succeeded, revision + 1 };
 }
 
 WorkbenchContextKeySnapshot WorkbenchContextKeyService::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	WorkbenchContextKeySnapshot snapshot;
-	snapshot.revision = m_revision;
-	snapshot.values = m_coreValues;
-	return snapshot;
+	const auto snapshot = m_published.load();
+	return snapshot ? *snapshot : WorkbenchContextKeySnapshot{};
 }
 
 bool WorkbenchWhenClauseEvaluator::Evaluate(std::string_view expression,
@@ -494,11 +509,11 @@ bool WorkbenchWhenClauseEvaluator::Evaluate(std::string_view expression,
 	if (expression.size() > kMaxWorkbenchContextValueLength) {
 		return false;
 	}
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 		return Parser(expression, context).Parse();
-	} catch (...) {
+	}, [&]() -> bool {
 		return false;
-	}
+	});
 }
 
 } // namespace workbench::commands

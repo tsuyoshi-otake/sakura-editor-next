@@ -8,6 +8,9 @@
 
 #include "StdAfx.h"
 #include "module.h"
+#include <cstdint>
+#include <cstring>
+#include <utility>
 #include "util/os.h"
 #include "util/file.h"
 #include <Shlwapi.h>	// 2006.06.17 ryoji
@@ -147,49 +150,51 @@ HICON GetAppIcon( HINSTANCE hInst, int nResource, const WCHAR* szFile, bool bSma
 	return hIcon;
 }
 
-struct VS_VERSION_INFO_HEAD {
-	WORD	wLength;
-	WORD	wValueLength;
-	WORD	bText;
-	WCHAR	szKey[16];
-	VS_FIXEDFILEINFO Value;
-};
+namespace {
+
+// Let Windows locate the aligned VS_FIXEDFILEINFO. Its offset is part of
+// the resource's wire format, not a C++ structure layout.
+std::pair<DWORD, DWORD> ReadProductVersion(HINSTANCE module, int resourceId)
+{
+	const auto resource = ::FindResourceW(module, MAKEINTRESOURCEW(resourceId), RT_VERSION);
+	if (!resource) return {};
+	const DWORD size = ::SizeofResource(module, resource);
+	if (size < sizeof(VS_FIXEDFILEINFO)) return {};
+	const auto loaded = ::LoadResource(module, resource);
+	if (!loaded) return {};
+	const auto* data = ::LockResource(loaded);
+	if (!data) return {};
+
+	WORD length{};
+	std::memcpy(&length, data, sizeof(length));
+	if (length < sizeof(VS_FIXEDFILEINFO) || length > size) return {};
+	void* root = nullptr;
+	UINT bytes = 0;
+	if (!::VerQueryValueW(data, L"\\", &root, &bytes) || !root || bytes < sizeof(VS_FIXEDFILEINFO)) return {};
+	const auto offset = reinterpret_cast<std::uintptr_t>(root) - reinterpret_cast<std::uintptr_t>(data);
+	if (offset > length - sizeof(VS_FIXEDFILEINFO)) return {};
+	VS_FIXEDFILEINFO fixed{};
+	std::memcpy(&fixed, root, sizeof(fixed));
+	if (fixed.dwSignature != VS_FFI_SIGNATURE) return {};
+	return { fixed.dwProductVersionMS, fixed.dwProductVersionLS };
+}
+
+} // namespace
 
 /*! リソースから製品バージョンの取得
 	@date 2004.05.13 Moca 一度取得したらキャッシュする
 */
-void GetAppVersionInfo(
-	HINSTANCE	hInstance,
-	int			nVersionResourceID,
-	DWORD*		pdwProductVersionMS,
-	DWORD*		pdwProductVersionLS
-)
+void GetAppVersionInfo(HINSTANCE module, int resourceId, DWORD* versionMS, DWORD* versionLS)
 {
-	HRSRC					hRSRC;
-	HGLOBAL					hgRSRC;
-	VS_VERSION_INFO_HEAD*	pVVIH;
-	/* リソースから製品バージョンの取得 */
-	*pdwProductVersionMS = 0;
-	*pdwProductVersionLS = 0;
-	static bool bLoad = false;
-	static DWORD dwVersionMS = 0;
-	static DWORD dwVersionLS = 0;
-	if( hInstance == nullptr && bLoad ){
-		*pdwProductVersionMS = dwVersionMS;
-		*pdwProductVersionLS = dwVersionLS;
+	// The executable's version is immutable. A different resource or a
+	// separately loaded module must not use the executable's cached value.
+	if (!module && resourceId == VS_VERSION_INFO) {
+		static const auto version = ReadProductVersion(nullptr, VS_VERSION_INFO);
+		*versionMS = version.first;
+		*versionLS = version.second;
 		return;
 	}
-	if( nullptr != ( hRSRC = ::FindResource( hInstance, MAKEINTRESOURCE(nVersionResourceID), RT_VERSION ) )
-	 && nullptr != ( hgRSRC = ::LoadResource( hInstance, hRSRC ) )
-	 && nullptr != ( pVVIH = (VS_VERSION_INFO_HEAD*)::LockResource( hgRSRC ) )
-	){
-		*pdwProductVersionMS = pVVIH->Value.dwProductVersionMS;
-		*pdwProductVersionLS = pVVIH->Value.dwProductVersionLS;
-		if( hInstance == nullptr ){
-			dwVersionMS = pVVIH->Value.dwProductVersionMS;
-			dwVersionLS = pVVIH->Value.dwProductVersionLS;
-			bLoad = true;
-		}
-	}
-	return;
+	const auto version = ReadProductVersion(module, resourceId);
+	*versionMS = version.first;
+	*versionLS = version.second;
 }

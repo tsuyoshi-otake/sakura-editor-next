@@ -13,6 +13,7 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
 #include "CDlgKeywordSelect.h"
 #include "env/DLLSHAREDATA.h"
 #include "env/CKeyWordSetMgr.h"
@@ -49,122 +50,54 @@ static const int keyword_select_target_combo[ KEYWORD_SELECT_NUM ] = {
 	IDC_COMBO10
 };
 
-CDlgKeywordSelect::CDlgKeywordSelect()
+bool CDlgKeywordSelect::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+	std::span<int, KEYWORD_SELECT_NUM> sets)
 {
-	m_pCKeyWordSetMgr = &(m_pShareData->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr);
-
-	return;
+	if (GetHwnd()) return false;
+	std::copy(sets.begin(), sets.end(), m_sets.begin());
+	if (CDialog::DoModal(instance, parent, IDD_DIALOG_KEYWORD_SELECT) != IDOK) return false;
+	std::copy(m_sets.begin(), m_sets.end(), sets.begin());
+	return true;
 }
 
-CDlgKeywordSelect::~CDlgKeywordSelect()
+BOOL CDlgKeywordSelect::OnBnClicked(int id)
 {
-	return;
+	if (id == IDOK && !GetData()) return CDialog::OnBnClicked(IDCANCEL);
+	return CDialog::OnBnClicked(id);
 }
 
-/* !モーダルダイアログの表示
-*/
-int CDlgKeywordSelect::DoModal( HINSTANCE hInstance, HWND hwndParent, int* pnSet )
+void CDlgKeywordSelect::SetData()
 {
-	int i;
-
-	for( i = 0; i < KEYWORD_SELECT_NUM; i++ ){
-		m_nSet[ i ] = pnSet[ i ];
-	}
-
-	(void)CDialog::DoModal( hInstance, hwndParent, IDD_DIALOG_KEYWORD_SELECT, (LPARAM)nullptr );
-
-	for( i = 0; i < KEYWORD_SELECT_NUM; i++ ){
-		pnSet[ i ] = m_nSet[ i ];
-	}
-
-	return TRUE;
-}
-
-/*! 初期化処理
-*/
-BOOL CDlgKeywordSelect::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
-{
-	_SetHwnd( hwndDlg );
-
-	return CDialog::OnInitDialog( hwndDlg, wParam, lParam );
-}
-
-BOOL CDlgKeywordSelect::OnBnClicked( int wID )
-{
-	switch( wID ){
-	case IDOK:
-		GetData();
-		break;
-	case IDCANCEL:
-		break;
-	default:
-		break;
-	}
-	return CDialog::OnBnClicked( wID );
-}
-
-/*! ダイアログデータの設定
-*/
-void CDlgKeywordSelect::SetData( void )
-{
-	HWND	hwndCombo;
-	int		i;
-	int		index;
-
-	for( index = 0; index < KEYWORD_SELECT_NUM; index++ )
-	{
-		hwndCombo = GetItemHwnd( keyword_select_target_combo[ index ] );
-
-		/* コンボボックスを空にする */
-		ApiWrap::Combo_ResetContent( hwndCombo );
-		
-		/* 一行目は空白 */
-		ApiWrap::Combo_AddString( hwndCombo, L" " );
-
-		if( m_pCKeyWordSetMgr->m_nKeyWordSetNum > 0 )
-		{
-			for( i = 0; i < m_pCKeyWordSetMgr->m_nKeyWordSetNum; i++ )
-			{
-				ApiWrap::Combo_AddString( hwndCombo, m_pCKeyWordSetMgr->GetTypeName( i ) );
-			}
-
-			if( -1 == m_nSet[ index ] )
-			{
-				/* セット名コンボボックスのデフォルト選択 */
-				ApiWrap::Combo_SetCurSel( hwndCombo, 0 );
-			}
-			else
-			{
-				/* セット名コンボボックスのデフォルト選択 */
-				ApiWrap::Combo_SetCurSel( hwndCombo, m_nSet[ index ] + 1 );
-			}
+	const auto& keywords = m_pShareData->CommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr;
+	for (int index = 0; index < KEYWORD_SELECT_NUM; ++index) {
+		const auto combo = GetItemHwnd(keyword_select_target_combo[index]);
+		ApiWrap::Combo_ResetContent(combo);
+		if (!combo || ApiWrap::Combo_AddString(combo, L" ") != 0) {
+			CloseDialog(IDCANCEL);
+			return;
 		}
+		int count = 0;
+		while (const auto* name = keywords.GetTypeName(count)) {
+			if (ApiWrap::Combo_AddString(combo, name) != count + 1) {
+				CloseDialog(IDCANCEL);
+				return;
+			}
+			++count;
+		}
+		const auto set = m_sets[index];
+		ApiWrap::Combo_SetCurSel(combo, set >= 0 && set < count ? set + 1 : 0);
 	}
 }
 
-/*! ダイアログデータの設定
-*/
-int CDlgKeywordSelect::GetData( void )
+int CDlgKeywordSelect::GetData()
 {
-	HWND	hwndCombo;
-	int		index;
-	int		n;
-
-	for( index = 0; index < KEYWORD_SELECT_NUM; index++ )
-	{
-		hwndCombo = GetItemHwnd( keyword_select_target_combo[ index ] );
-
-		n = ApiWrap::Combo_GetCurSel( hwndCombo );
-		if( CB_ERR == n || 0 == n )
-		{
-			m_nSet[ index ] = -1;
-		}
-		else
-		{
-			m_nSet[ index ] = n - 1;
-		}
+	const auto& keywords = m_pShareData->CommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr;
+	for (int index = 0; index < KEYWORD_SELECT_NUM; ++index) {
+		const auto combo = GetItemHwnd(keyword_select_target_combo[index]);
+		const auto row = ApiWrap::Combo_GetCurSel(combo);
+		if (!combo || (row > 0 && !keywords.GetTypeName(row - 1))) return FALSE;
+		m_sets[index] = row > 0 ? row - 1 : -1;
 	}
-
 	return TRUE;
 }
 

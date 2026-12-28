@@ -30,14 +30,8 @@ ControlPlatformEndpointSnapshot Snapshot(
 	const CControlPlatformEndpoint& endpoint, std::uint64_t generation,
 	ControlPlatformEndpointLifecycle lifecycle = ControlPlatformEndpointLifecycle::Accepting)
 {
-	return {
-		.controlProcessId = ::GetCurrentProcessId(),
-		.generation = generation,
-		.lifecycle = lifecycle,
-		.profileHash = endpoint.ProfileHash(),
-		.pipeName = BuildControlPipeName(endpoint.ProfileHash()),
-		.profileId = kProfileAuthorityId,
-	};
+	return { ::GetCurrentProcessId(), generation, lifecycle, endpoint.ProfileHash(),
+		BuildControlPipeName(endpoint.ProfileHash()), kProfileAuthorityId };
 }
 
 } // namespace
@@ -52,14 +46,14 @@ TEST(ControlPlatformEndpointDiscoveryReader, PrePublicationReadFailsAndLaterPubl
 	CControlPlatformEndpointDiscoveryReader reader(profile, profileHash);
 
 	const auto notPublished = reader.ReadDetailed({ .minimumGeneration = 0, .requireLiveControlProcess = true });
-	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::NotPublished, notPublished.disposition);
-	EXPECT_FALSE(notPublished.snapshot.has_value());
+	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::NotPublished, notPublished.Disposition());
+	EXPECT_FALSE(notPublished.Snapshot().has_value());
 	ASSERT_TRUE(control.Publish(Snapshot(control, 3), diagnostic)) << diagnostic.c_str();
 
 	const auto discovered = reader.Read({ .minimumGeneration = 3, .requireLiveControlProcess = true });
 	ASSERT_TRUE(discovered.has_value());
-	EXPECT_EQ(3u, discovered->generation);
-	EXPECT_EQ(profileHash, discovered->profileHash);
+	EXPECT_EQ(3u, discovered->Generation());
+	EXPECT_EQ(profileHash, discovered->ProfileHash());
 }
 
 TEST(ControlPlatformEndpointDiscoveryReader, InvalidPathHashDescriptorDoesNotPinEitherMapping)
@@ -78,9 +72,9 @@ TEST(ControlPlatformEndpointDiscoveryReader, InvalidPathHashDescriptorDoesNotPin
 	CControlPlatformEndpointDiscoveryReader mismatched(profile, otherHash);
 	CControlPlatformEndpointDiscoveryReader malformed(profile, L"not-a-canonical-profile-hash");
 	CControlPlatformEndpointDiscoveryReader empty({}, otherHash);
-	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, mismatched.ReadDetailed({}).disposition);
-	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, malformed.ReadDetailed({}).disposition);
-	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, empty.ReadDetailed({}).disposition);
+	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, mismatched.ReadDetailed({}).Disposition());
+	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, malformed.ReadDetailed({}).Disposition());
+	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, empty.ReadDetailed({}).Disposition());
 
 	control.Close();
 	otherControl.Close();
@@ -104,7 +98,7 @@ TEST(ControlPlatformEndpointDiscoveryReader, StoppedMappingIsReleasedAndReplacem
 	ASSERT_TRUE(control.Publish(
 		Snapshot(control, 5, ControlPlatformEndpointLifecycle::Stopped), diagnostic)) << diagnostic.c_str();
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::NotAccepting,
-		reader.ReadDetailed({ .minimumGeneration = 4, .requireLiveControlProcess = true }).disposition);
+		reader.ReadDetailed({ .minimumGeneration = 4, .requireLiveControlProcess = true }).Disposition());
 	control.Close();
 
 	CControlPlatformEndpoint replacement;
@@ -112,7 +106,7 @@ TEST(ControlPlatformEndpointDiscoveryReader, StoppedMappingIsReleasedAndReplacem
 	ASSERT_TRUE(replacement.Publish(Snapshot(replacement, 6), diagnostic)) << diagnostic.c_str();
 	const auto discovered = reader.Read({ .minimumGeneration = 6, .requireLiveControlProcess = true });
 	ASSERT_TRUE(discovered.has_value());
-	EXPECT_EQ(6u, discovered->generation);
+	EXPECT_EQ(6u, discovered->Generation());
 }
 
 TEST(ControlPlatformEndpointDiscoveryReader, RequirementsAreHonoredAndCloseIsTerminalAndIdempotent)
@@ -128,12 +122,12 @@ TEST(ControlPlatformEndpointDiscoveryReader, RequirementsAreHonoredAndCloseIsTer
 	EXPECT_FALSE(reader.Read({ .minimumGeneration = 9, .requireLiveControlProcess = false }).has_value());
 	const auto accepted = reader.Read({ .minimumGeneration = 8, .requireLiveControlProcess = true });
 	ASSERT_TRUE(accepted.has_value());
-	EXPECT_EQ(8u, accepted->generation);
+	EXPECT_EQ(8u, accepted->Generation());
 
 	reader.Close();
 	reader.Close();
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::Closed,
-		reader.ReadDetailed({ .minimumGeneration = 0, .requireLiveControlProcess = false }).disposition);
+		reader.ReadDetailed({ .minimumGeneration = 0, .requireLiveControlProcess = false }).Disposition());
 	control.Close();
 	CControlPlatformEndpoint replacement;
 	EXPECT_TRUE(replacement.CreateForControl(profile, diagnostic)) << diagnostic.c_str();

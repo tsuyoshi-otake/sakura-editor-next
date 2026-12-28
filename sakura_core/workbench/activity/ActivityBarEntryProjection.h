@@ -46,13 +46,13 @@ struct ActivityBarProjectionOptions {
 		which Sakura has no side bar page for yet. Rendering their icons would put buttons on
 		the Activity Bar that open nothing, so the composition passes only what it can show.
 	*/
-	std::span<const std::string_view> renderableBuiltins;
+	const std::span<const std::string_view> renderableBuiltins;
 	//! Resolves a container's display title at presentation time. Empty means registry fallback.
-	ActivityBarTitleResolver titleResolver;
+	const ActivityBarTitleResolver titleResolver;
 	//! Requested ViewContainer location. Only Sidebar and AuxiliaryBar are Activity Bar hosts.
-	layout::EViewContainerLocation location = layout::EViewContainerLocation::Sidebar;
+	const layout::EViewContainerLocation location = layout::EViewContainerLocation::Sidebar;
 	//! Live/persisted placement and order. Null uses contribution defaults during bootstrap.
-	const layout::WorkbenchLayoutStateSnapshot* layoutState = nullptr;
+	const layout::WorkbenchLayoutStateSnapshot* const layoutState = nullptr;
 };
 
 /*!

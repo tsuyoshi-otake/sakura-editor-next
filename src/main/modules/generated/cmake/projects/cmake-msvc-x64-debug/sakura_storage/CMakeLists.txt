@@ -29,6 +29,7 @@ target_link_libraries(sakura_security PUBLIC advapi32 crypt32 wintrust)
 
 add_library(sakura_storage STATIC
   "${SAKURA_REPO_ROOT}/sakura_core/platform/storage/CAtomicFileStorageService.cpp"
+  "${SAKURA_REPO_ROOT}/sakura_core/platform/storage/StorageChangePublisher.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/platform/storage/StorageSnapshotCache.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/platform/storage/StorageTypes.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/include/sakura/storage/IStorageAuthority.h"

@@ -7,6 +7,7 @@
 // 2008.11.10 変換ロジックを書き直す
 
 #include "StdAfx.h"
+#include <memory>
 #include "CUtf8.h"
 #include "charset/codechecker.h"
 #include "basis/CEol.h"
@@ -78,9 +79,7 @@ int CUtf8::Utf8ToUni( const char* pSrc, const int nSrcLen, wchar_t* pDst, bool b
 			pw += _Utf8ToUni_char( pr, nclen, pw, bCESU8Mode );
 			pr += nclen;
 		}else{
-			if( nclen != 1 ){	// 保護コード
-				nclen = 1;
-			}
+			// 保護コード。元の1バイトだけを PUA に写し、次の文字は再判定する。
 			pw += BinToText( pr, 1, pw );
 			++pr;
 		}
@@ -93,9 +92,6 @@ int CUtf8::Utf8ToUni( const char* pSrc, const int nSrcLen, wchar_t* pDst, bool b
 // 2007.08.13 kobake 作成
 EConvertResult CUtf8::_UTF8ToUnicode( const CMemory& cSrc, CNativeW* pDstMem, bool bCESU8Mode/*, bool decodeMime*/ )
 {
-	// エラー状態
-	bool bError = false;
-
 	// データ取得
 	int nSrcLen = cSrc.GetRawLength();
 	const char* pSrc = reinterpret_cast<const char*>( cSrc.GetRawPtr() );
@@ -103,7 +99,8 @@ EConvertResult CUtf8::_UTF8ToUnicode( const CMemory& cSrc, CNativeW* pDstMem, bo
 	if( &cSrc == pDstMem->_GetMemory() )
 	{
 		// 必要なバッファサイズを調べて確保する
-		wchar_t* pDst = new (std::nothrow) wchar_t[nSrcLen];
+		std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nSrcLen] };
+		auto* const pDst = buffer.get();
 		if( pDst == nullptr ){
 			return RESULT_FAILURE;
 		}
@@ -114,8 +111,6 @@ EConvertResult CUtf8::_UTF8ToUnicode( const CMemory& cSrc, CNativeW* pDstMem, bo
 		// pDstMem を更新
 		pDstMem->_GetMemory()->SetRawDataHoldBuffer( pDst, nDstLen*sizeof(wchar_t) );
 
-		// 後始末
-		delete [] pDst;
 	}
 	else
 	{
@@ -133,11 +128,9 @@ EConvertResult CUtf8::_UTF8ToUnicode( const CMemory& cSrc, CNativeW* pDstMem, bo
 		pDstMem->_GetMemory()->ShrinkBuffer();
 	}
 
-	if( bError == false ){
-		return RESULT_COMPLETE;
-	}else{
-		return RESULT_LOSESOME;
-	}
+	// Utf8ToUni preserves invalid bytes as PUA characters. Only allocation
+	// failure aborts this path; successfully decoded bytes are retained.
+	return RESULT_COMPLETE;
 }
 
 /*!
@@ -201,7 +194,8 @@ EConvertResult CUtf8::_UnicodeToUTF8( const CNativeW& cSrc, CMemory* pDstMem, bo
 	int nSrcLen = cSrc.GetStringLength();
 
 	// 必要なバッファサイズを調べてメモリを確保
-	char* pDst = new (std::nothrow) char[nSrcLen * 3];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[nSrcLen * 3] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -211,9 +205,6 @@ EConvertResult CUtf8::_UnicodeToUTF8( const CNativeW& cSrc, CMemory* pDstMem, bo
 
 	// pDstMem を更新
 	pDstMem->SetRawDataHoldBuffer( pDst, nDstLen );
-
-	// 後始末
-	delete [] pDst;
 
 	if( bError == false ){
 		return RESULT_COMPLETE;
@@ -227,7 +218,6 @@ EConvertResult CUtf8::_UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR*
 {
 	CNativeW		cBuff;
 	EConvertResult	res;
-	int				i;
 	WCHAR*			pd;
 	unsigned char*	ps;
 	bool			bbinary=false;
@@ -266,7 +256,7 @@ EConvertResult CUtf8::_UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR*
 	ps = reinterpret_cast<unsigned char*>( cBuff._GetMemory()->GetRawPtr() );
 	pd = pDst;
 	if( bbinary == false ){
-		for (i = cBuff._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
+		for (int i = cBuff._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
 			auto_sprintf( pd, L"%02X", *ps);
 		}
 	}else{

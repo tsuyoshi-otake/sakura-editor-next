@@ -26,6 +26,9 @@ struct FormatInfo {
 	const EEncodingTrait trait;
 	const size_t width;
 	const bool bigEndian;
+
+	constexpr FormatInfo(const char* label, EEncodingTrait encoding, size_t unitBytes, bool isBigEndian) noexcept
+		: name(label), trait(encoding), width(unitBytes), bigEndian(isBigEndian) {}
 };
 
 inline constexpr std::array kFormats{
@@ -43,6 +46,9 @@ constexpr const FormatInfo& Info(Format format)
 struct KindInfo {
 	const std::string_view name;
 	const EEolType kind;
+
+	constexpr KindInfo(std::string_view label, EEolType ending) noexcept
+		: name(label), kind(ending) {}
 };
 
 inline constexpr std::array kKinds{
@@ -86,6 +92,9 @@ struct Record {
 	const size_t offset;
 	const size_t width;
 	const EEolType kind;
+
+	constexpr Record(size_t byteOffset, size_t byteWidth, EEolType ending) noexcept
+		: offset(byteOffset), width(byteWidth), kind(ending) {}
 };
 
 inline std::string ToString(const std::vector<Record>& records)
@@ -109,12 +118,12 @@ inline std::string ToString(const std::vector<Record>& records)
 struct Case {
 	const std::string id;
 	const std::string cls;
-	const Format format;
-	const bool extendedEol;
-	const size_t start;
+	const Format format{};
+	const bool extendedEol{};
+	const size_t start{};
 	const std::string bytes;
 	const std::vector<Record> records;
-	const bool hasTail;
+	const bool hasTail{};
 
 	std::string Describe() const
 	{

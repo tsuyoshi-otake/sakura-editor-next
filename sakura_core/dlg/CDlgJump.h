@@ -18,7 +18,12 @@
 #define SAKURA_CDLGJUMP_13AD9DC8_92E0_43AB_81D4_A0FBA28EE2D8_H_
 #pragma once
 
+#include <optional>
 #include "dlg/CDialog.h"
+#include "cxx/WindowMessage.hpp"
+
+class CEditDoc;
+class CEditView;
 
 //! 指定行へのジャンプダイアログボックス
 class CDlgJump final : public CDialog
@@ -31,7 +36,7 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, CEditView& source);	/* モーダルダイアログの表示 */
 
 	int			m_nLineNum;		/*!< 行番号 */
 	BOOL		m_bPLSQL;		/*!< PL/SQLソースの有効行か */
@@ -41,14 +46,24 @@ protected:
 	/*
 	||  実装ヘルパ関数
 	*/
-	BOOL OnCbnSelChange(HWND hwndCtl, int wID) override;
+	BOOL OnCbnSelChange(ControlSource control) override;
 	BOOL OnBnClicked(int wID) override;
-	BOOL OnEnSetFocus(HWND hwndCtl, int wID) override;
-	BOOL OnEnKillFocus(HWND hwndCtl, int wID) override;
+	BOOL OnEnSetFocus(ControlSource control) override;
+	BOOL OnEnKillFocus(ControlSource control) override;
 
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
 	void SetData( void ) override;	/* ダイアログデータの設定 */
 	int GetData( void ) override;	/* ダイアログデータの取得 */
+private:
+	// The dialog owns the invocation until the modal call returns. The view
+	// pointer is an identity only and must still be resolved by the document.
+	struct Invocation final {
+		Invocation(CEditDoc& doc, const CEditView& view) noexcept : document(doc), source(&view) {}
+		CEditDoc& document;
+		const CEditView* const source;
+	};
+	std::optional<Invocation> m_invocation;
+	BOOL m_imeOpenBeforeFocus{};
 };
 
 #endif /* SAKURA_CDLGJUMP_13AD9DC8_92E0_43AB_81D4_A0FBA28EE2D8_H_ */

@@ -6,12 +6,9 @@
 */
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
-#include <deque>
 #include <functional>
-#include <mutex>
-#include <thread>
+#include <memory>
 
 #include "update/IUpdateService.h"
 
@@ -40,23 +37,20 @@ public:
 
 	//! Stops accepting work and joins the worker. Idempotent, and safe to call
 	//! from the destructor of an owner that is shutting a window down.
+	//! From a running callback, Stop requests exit without waiting for itself.
+	//! A subsequent call from another thread still waits for worker exit.
 	void Stop() noexcept;
 
 	//! Blocks until the queue is empty and no item is executing. Present for
-	//! tests and for orderly shutdown; production code never needs to wait.
+	//! tests and orderly shutdown. On the worker itself waiting would deadlock,
+	//! so a callback cannot use Drain to wait for its own completion.
 	void Drain();
 
 private:
-	void Run();
-
-	mutable std::mutex m_mutex;
-	std::condition_variable m_posted;
-	std::condition_variable m_drained;
-	std::deque<std::function<void()>> m_queue;
-	std::size_t m_maximumQueuedItems;
-	bool m_stopping = false;
-	bool m_executing = false;
-	std::thread m_worker;
+	// A callback can release the public owner. The worker keeps its state
+	// through callback return, including when Stop is requested from inside.
+	class State;
+	const std::shared_ptr<State> m_state;
 };
 
 //! Runs the work on the calling thread, immediately. Used by tests so every

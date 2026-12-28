@@ -7,13 +7,14 @@
 
 #include "terminal/tmux/TmuxCli.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace platform::harnessbridge {
@@ -40,8 +41,8 @@ enum class EHarnessBridgePayloadDecodeOutcome : std::uint8_t {
 };
 
 struct HarnessBridgePayloadDecodeResult final {
-	EHarnessBridgePayloadDecodeOutcome outcome = EHarnessBridgePayloadDecodeOutcome::Malformed;
-	std::vector<std::string> argv;
+	const EHarnessBridgePayloadDecodeOutcome outcome = EHarnessBridgePayloadDecodeOutcome::Malformed;
+	const std::vector<std::string> argv;
 };
 
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeTmuxArgv(
@@ -49,10 +50,19 @@ struct HarnessBridgePayloadDecodeResult final {
 [[nodiscard]] HarnessBridgePayloadDecodeResult DecodeHarnessBridgeTmuxArgv(
 	std::span<const std::uint8_t> bytes);
 
-struct HarnessBridgeTmuxResponse final {
-	std::int32_t exitCode = 1;
-	std::string stdoutText;
-	std::string stderrText;
+class HarnessBridgeTmuxResponse final {
+public:
+	HarnessBridgeTmuxResponse(std::int32_t exitCode, std::string output, std::string diagnostic)
+		: m_exitCode(exitCode), m_stdoutText(std::move(output)), m_stderrText(std::move(diagnostic)) {}
+	[[nodiscard]] std::int32_t ExitCode() const noexcept { return m_exitCode; }
+	[[nodiscard]] const std::string& StdoutText() const noexcept { return m_stdoutText; }
+	[[nodiscard]] const std::string& StderrText() const noexcept { return m_stderrText; }
+	[[nodiscard]] auto TakeOutput() && noexcept {
+		return std::pair{ std::move(m_stdoutText), std::move(m_stderrText) };
+	}
+private:
+	std::int32_t m_exitCode;
+	std::string m_stdoutText, m_stderrText;
 };
 
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeTmuxResponse(
@@ -110,9 +120,9 @@ struct HarnessBridgeTmuxResponse final {
 	std::span<const std::uint8_t> bytes, std::optional<HarnessRunResult>& run) noexcept;
 
 struct HarnessBridgeOperationDispatcherOptions final {
-	std::size_t maximumResponseBytes = kHarnessBridgeMaximumPayloadBytes;
-	terminal::tmux::TmuxCompatibilityProfile tmuxProfile;
-	terminal::tmux::TmuxDispatcherLimits tmuxLimits;
+	const std::size_t maximumResponseBytes = kHarnessBridgeMaximumPayloadBytes;
+	const terminal::tmux::TmuxCompatibilityProfile tmuxProfile;
+	const terminal::tmux::TmuxDispatcherLimits tmuxLimits;
 };
 
 //! Dispatches only protocol DTOs; runtime/editor types stay behind injected ports.
@@ -121,7 +131,7 @@ public:
 	CHarnessBridgeOperationDispatcher(
 		CHarnessBridgeBroker* broker,
 		terminal::tmux::ITmuxRuntimePort* tmuxRuntime,
-		HarnessBridgeOperationDispatcherOptions options = {});
+		const HarnessBridgeOperationDispatcherOptions& options);
 
 	[[nodiscard]] HarnessBridgeOperationResponseDto Dispatch(
 		const HarnessBridgeSessionContext& session,
@@ -138,13 +148,13 @@ private:
 		EHarnessBrokerStatus status) noexcept;
 	[[nodiscard]] static EHarnessTerminalStatus MapTmuxFailure(std::string_view diagnostic) noexcept;
 	[[nodiscard]] static EHarnessTerminalStatus MapBrokerStatus(EHarnessBrokerStatus status) noexcept;
-	[[nodiscard]] bool Cancelled(std::uint64_t generation) const noexcept;
 
 	CHarnessBridgeBroker* m_broker;
 	terminal::tmux::ITmuxRuntimePort* m_tmuxRuntime;
-	HarnessBridgeOperationDispatcherOptions m_options;
-	mutable std::mutex m_mutex;
-	std::uint64_t m_cancelGeneration = 0;
+	const HarnessBridgeOperationDispatcherOptions m_options;
+	//! One generation fence per dispatcher. Cancellation covers operations
+	//! already admitted here, never an operation admitted after the fence.
+	std::atomic<std::uint64_t> m_cancelGeneration{ 0 };
 };
 
 } // namespace platform::harnessbridge

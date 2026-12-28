@@ -21,9 +21,14 @@
 */
 #include "StdAfx.h"
 #include "dlg/CDialog.h"
+#include <algorithm>
+#include <bit>
+#include <climits>
 #include "CEditApp.h"
-#include "env/CShareData.h"
+#include "CSelectLang.h"
+#include "cxx/WindowMessage.hpp"
 #include "env/DLLSHAREDATA.h"
+#include "view/CEditView.h"
 #include "parse/CWordParse.h"
 #include "recent/CRecent.h"
 #include "util/os.h"
@@ -34,32 +39,35 @@
 #include "apiwrap/StdControl.h"
 #include "apiwrap/DarkMode.h"
 
-/* ダイアログプロシージャ */
-INT_PTR CALLBACK MyDialogProc(
-	HWND hwndDlg,	// handle to dialog box
-	UINT uMsg,		// message
-	WPARAM wParam,	// first message parameter
-	LPARAM lParam 	// second message parameter
-)
+// Establish the association before a derived hook runs. Defer other messages
+// until the controls are ready, as when the base used to set DWLP_USER.
+INT_PTR CALLBACK CDialog::DialogProc(cxx::WindowMessage::Handle dialog, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long value)
 {
-	CDialog* pCDialog;
-	switch( uMsg ){
-	case WM_INITDIALOG:
-		pCDialog = ( CDialog* )lParam;
-		if( nullptr != pCDialog ){
-			return pCDialog->DispatchEvent( hwndDlg, uMsg, wParam, lParam );
-		}else{
+	if (message == WM_INITDIALOG) {
+		auto* const owner = std::bit_cast<CDialog*>(value);
+		if (!owner) return FALSE;
+		::SetLastError(ERROR_SUCCESS);
+		if (!::SetWindowLongPtrW(dialog, DWLP_USER, value) && ::GetLastError() != ERROR_SUCCESS) {
+			if (owner->m_bModal) ::EndDialog(dialog, -1);
+			else ::DestroyWindow(dialog);
 			return FALSE;
 		}
-	default:
-		// Modified by KEITA for WIN64 2003.9.6
-		pCDialog = ( CDialog* )::GetWindowLongPtr( hwndDlg, DWLP_USER );
-		if( nullptr != pCDialog ){
-			return pCDialog->DispatchEvent( hwndDlg, uMsg, wParam, lParam );
-		}else{
-			return FALSE;
-		}
+		owner->m_hWnd = dialog;
+		owner->m_receiveNotifications = false;
+		return owner->DispatchEvent(dialog, message, word, value);
 	}
+
+	auto* const owner = std::bit_cast<CDialog*>(::GetWindowLongPtrW(dialog, DWLP_USER));
+	if (!owner) return FALSE;
+	if (message == WM_NCDESTROY) {
+		// CDlgCancel may release its final owner during this callback.
+		::SetWindowLongPtrW(dialog, DWLP_USER, 0);
+		if (owner->m_hWnd == dialog) owner->m_hWnd = nullptr;
+	} else if (!owner->m_receiveNotifications) {
+		return FALSE;
+	}
+	return owner->DispatchEvent(dialog, message, word, value);
 }
 
 /*!	コンストラクタ
@@ -67,18 +75,9 @@ INT_PTR CALLBACK MyDialogProc(
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
 CDialog::CDialog(bool bSizable, bool bCheckShareData)
-{
-//	MYTRACE( L"CDialog::CDialog()\n" );
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = GetDllShareDataPtr();
-
-	m_bSizable = bSizable;
-
-	// 共有データが取得できなかったら異常
-	if (bCheckShareData) {
-		GetDllShareData();
-	}
-}
+	: ShareDataClient(bCheckShareData ? ShareDataRequirement::Required : ShareDataRequirement::Optional)
+	, m_bSizable(bSizable)
+{}
 
 CDialog::~CDialog()
 {
@@ -87,97 +86,109 @@ CDialog::~CDialog()
 	return;
 }
 
-//! モーダルダイアログの表示
-/*!
-	@param hInstance [in] アプリケーションインスタンスのハンドル
-	@param hwndParent [in] オーナーウィンドウのハンドル
-
-	@date 2011.04.10 nasukoji	各国語メッセージリソース対応
-*/
-INT_PTR CDialog::DoModal( HINSTANCE hInstance, HWND hwndParent, int nDlgTemplete, LPARAM lParam )
+void CDialog::PrepareDialog(HINSTANCE instance, cxx::WindowMessage::Handle parent, bool modal) noexcept
 {
-	m_bInited = FALSE;
-	m_bModal = TRUE;
-	m_hInstance = hInstance;	/* アプリケーションインスタンスのハンドル */
-	m_hwndParent = hwndParent;	/* オーナーウィンドウのハンドル */
-	m_lParam = lParam;
-	m_hLangRsrcInstance = CSelectLang::getLangRsrcInstance();		// メッセージリソースDLLのインスタンスハンドル
-	return ::DialogBoxParam(
-		m_hLangRsrcInstance,
-		MAKEINTRESOURCE( nDlgTemplete ),
-		m_hwndParent,
-		MyDialogProc,
-		(LPARAM)this
-	);
+	m_bModal = modal;
+	m_hInstance = instance;
+	m_hwndParent = parent;
 }
 
-//! モードレスダイアログの表示
-/*!
-	@param hInstance [in] アプリケーションインスタンスのハンドル
-	@param hwndParent [in] オーナーウィンドウのハンドル
-
-	@date 2011.04.10 nasukoji	各国語メッセージリソース対応
-*/
-HWND CDialog::DoModeless( HINSTANCE hInstance, HWND hwndParent, int nDlgTemplete, LPARAM lParam, int nCmdShow )
+// Resource-backed dialogs use the language module. An indirect template
+// belongs to the caller's module.
+INT_PTR CDialog::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+	int resource)
 {
-	m_bInited = FALSE;
-	m_bModal = FALSE;
-	m_hInstance = hInstance;	/* アプリケーションインスタンスのハンドル */
-	m_hwndParent = hwndParent;	/* オーナーウィンドウのハンドル */
-	m_lParam = lParam;
-	m_hLangRsrcInstance = CSelectLang::getLangRsrcInstance();		// メッセージリソースDLLのインスタンスハンドル
-	m_hWnd = ::CreateDialogParam(
-		m_hLangRsrcInstance,
-		MAKEINTRESOURCE( nDlgTemplete ),
-		m_hwndParent,
-		MyDialogProc,
-		(LPARAM)this
-	);
-	if( nullptr != m_hWnd ){
-		::ShowWindow( m_hWnd, nCmdShow );
+	PrepareDialog(instance, parent, true);
+	return ::DialogBoxParamW(CSelectLang::getLangRsrcInstance(), MAKEINTRESOURCEW(resource),
+		parent, DialogProc, cxx::WindowMessage::ToLong(this));
+}
+
+cxx::WindowMessage::Handle CDialog::DoModeless(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+	int resource, int show)
+{
+	PrepareDialog(instance, parent, false);
+	const auto created = ::CreateDialogParamW(CSelectLang::getLangRsrcInstance(), MAKEINTRESOURCEW(resource),
+		parent, DialogProc, cxx::WindowMessage::ToLong(this));
+	return ShowModeless(created, show);
+}
+
+cxx::WindowMessage::Handle CDialog::DoModeless(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+	LPCDLGTEMPLATE layout, int show)
+{
+	PrepareDialog(instance, parent, false);
+	const auto created = ::CreateDialogIndirectParamW(instance, layout, parent,
+		DialogProc, cxx::WindowMessage::ToLong(this));
+	return ShowModeless(created, show);
+}
+
+cxx::WindowMessage::Handle CDialog::ShowModeless(cxx::WindowMessage::Handle created, int show)
+{
+	// An initialization or show callback can already have closed the dialog.
+	if (!created || created != m_hWnd) return nullptr;
+	::ShowWindow(created, show);
+	return m_hWnd == created ? created : nullptr;
+}
+
+void CModelessViewDialog::ChangeView(CEditView& source) noexcept
+{
+	m_sourceDocument = source.GetDocument();
+	m_sourceView = &source;
+	if (!BoundView()) ClearView();
+}
+
+CEditView* CModelessViewDialog::BoundView() const noexcept
+{
+	return m_sourceDocument ? m_sourceDocument->FindAttachedView(m_sourceView) : nullptr;
+}
+
+void CModelessViewDialog::ClearView() noexcept
+{
+	m_sourceDocument = nullptr;
+	m_sourceView = nullptr;
+}
+
+cxx::WindowMessage::Handle CModelessViewDialog::ShowForView(HINSTANCE instance,
+	cxx::WindowMessage::Handle parent, int resource, int show)
+{
+	const auto window = BoundView() ? CDialog::DoModeless(instance, parent, resource, show) : nullptr;
+	if (!window) ClearView();
+	return window;
+}
+
+void CModelessViewDialog::RefreshHistoryCombo(int id, const std::wstring& text)
+{
+	const auto combo = GetItemHwnd(id);
+	if (!combo) return;
+	// Preserve selection in the edit field when only the drop-down history changes.
+	// CB_RESETCONTENT would also clear the edit field.
+	for (int remaining = ApiWrap::Combo_GetCount(combo); remaining > 0; --remaining) {
+		if (ApiWrap::Combo_DeleteString(combo, 0) == CB_ERR) break;
 	}
-	return m_hWnd;
-}
-
-HWND CDialog::DoModeless( HINSTANCE hInstance, HWND hwndParent, LPCDLGTEMPLATE lpTemplate, LPARAM lParam, int nCmdShow )
-{
-	m_bInited = FALSE;
-	m_bModal = FALSE;
-	m_hInstance = hInstance;	/* アプリケーションインスタンスのハンドル */
-	m_hwndParent = hwndParent;	/* オーナーウィンドウのハンドル */
-	m_lParam = lParam;
-	m_hWnd = ::CreateDialogIndirectParam(
-		m_hInstance,
-		lpTemplate,
-		m_hwndParent,
-		MyDialogProc,
-		(LPARAM)this
-	);
-	if( nullptr != m_hWnd ){
-		::ShowWindow( m_hWnd, nCmdShow );
+	std::wstring current;
+	if (!ApiWrap::Wnd_GetText(combo, current) || current != text) {
+		ApiWrap::Wnd_SetText(combo, text.c_str());
 	}
-	return m_hWnd;
 }
 
-void CDialog::CloseDialog( INT_PTR nModalRetVal )
+BOOL CModelessViewDialog::OnDestroy()
 {
-	if( nullptr != m_hWnd ){
-		if( m_bModal ){
-			::EndDialog( m_hWnd, nModalRetVal );
-		}else{
-			::DestroyWindow( m_hWnd );
-		}
-		m_hWnd = nullptr;
-	}
-	return;
+	ClearView();
+	return CDialog::OnDestroy();
 }
 
-BOOL CDialog::OnInitDialog( HWND hwndDlg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+void CDialog::CloseDialog(INT_PTR result)
 {
-	m_hWnd = hwndDlg;
-	// Modified by KEITA for WIN64 2003.9.6
-	::SetWindowLongPtr( m_hWnd, DWLP_USER, lParam );
+	if (!m_hWnd) return;
+	// Destruction clears the binding. A synchronous DestroyWindow can also
+	// release the final dialog owner, so do not touch the object afterwards.
+	if (m_bModal) ::EndDialog(m_hWnd, result);
+	else ::DestroyWindow(m_hWnd);
+}
 
+BOOL CDialog::OnInitDialog()
+{
+	EnableDialogNotifications();
+	const auto hwndDlg = GetHwnd();
 	m_hFontDialog = UpdateDialogFont( hwndDlg );
 
 	// --- Dark Mode ---
@@ -193,8 +204,46 @@ BOOL CDialog::OnInitDialog( HWND hwndDlg, [[maybe_unused]] WPARAM wParam, LPARAM
 
 	SetDialogPosSize();
 
-	m_bInited = TRUE;
 	return TRUE;
+}
+
+void CDialog::RestoreSavedBounds(RECT bounds) noexcept
+{
+	// Keep the legacy "not saved" marker. Compute in a wider type because
+	// these coordinates come from a settings file, not necessarily a window.
+	if (bounds.left == 0 && bounds.bottom == 0) return;
+	const auto width = static_cast<long long>(bounds.right) - bounds.left;
+	const auto height = static_cast<long long>(bounds.bottom) - bounds.top;
+	if (width <= 0 || width > INT_MAX || height <= 0 || height > INT_MAX) return;
+	m_xPos = bounds.left;
+	m_yPos = bounds.top;
+	m_nWidth = static_cast<int>(width);
+	m_nHeight = static_cast<int>(height);
+}
+
+void CDialog::SaveBounds(RECT& bounds) const noexcept
+{
+	// OnDestroy captures the normal placement before clearing the window.
+	// Leave the last valid settings intact when no size could be recovered.
+	if (m_nWidth <= 0 || m_nHeight <= 0) return;
+	const auto right = static_cast<long long>(m_xPos) + m_nWidth;
+	const auto bottom = static_cast<long long>(m_yPos) + m_nHeight;
+	if (right > LONG_MAX || bottom > LONG_MAX) return;
+	bounds = { m_xPos, m_yPos, static_cast<LONG>(right), static_cast<LONG>(bottom) };
+}
+
+void CDialog::FitToWorkspace(const RECT& monitor, const RECT& work) noexcept
+{
+	// 左・上のタスクバー分を加算して調整後に引くと、ワークスペースでの
+	// 最小座標はモニタの原点になる。上下左右の空きは可動範囲から除く。
+	// 収まらない場合も幅と高さを保存し、左端・上端を優先する。
+	const auto fit = [](int position, int extent, LONG origin, LONG start, LONG end) {
+		const auto range = std::max(0LL, static_cast<long long>(end) - start - 2 - extent);
+		const auto fitted = std::clamp<long long>(position, origin, origin + range);
+		return static_cast<int>(std::min(fitted, static_cast<long long>(LONG_MAX) - extent));
+	};
+	m_xPos = fit(m_xPos, m_nWidth, monitor.left, work.left, work.right);
+	m_yPos = fit(m_yPos, m_nHeight, monitor.top, work.top, work.bottom);
 }
 
 void CDialog::SetDialogPosSize()
@@ -238,64 +287,7 @@ void CDialog::SetDialogPosSize()
 			rc.bottom = m_yPos + m_nHeight;
 
 			GetMonitorWorkRect(&rc, &rcWork, &rcMonitor);
-			
-			// １ドットの空きを入れる
-			rcWork.top += 1;
-			rcWork.bottom -= 1;
-			rcWork.left += 1;
-			rcWork.right -= 1;
-
-			// ワークスペース座標のオフセットを求める
-			// タスクバーが左や上にある場合にこの考慮が必要
-			LONG xOffset = rcWork.left - rcMonitor.left;
-			LONG yOffset = rcWork.top - rcMonitor.top;
-
-			// ワークスペース座標のオフセットを加算
-			rc.left += xOffset;
-			rc.right += xOffset;
-			rc.top += yOffset;
-			rc.bottom += yOffset;
-
-			// ワークスペース領域に収まるようにウィンドウ位置調整
-			LONG workHeight = rcWork.bottom - rcWork.top;
-			LONG workWidth = rcWork.right - rcWork.left;
-			if( rc.bottom > rcWork.bottom ){
-				if( m_nHeight > workHeight ){
-					rc.top = rcWork.top;
-					rc.bottom = rc.top + m_nHeight;
-				}else {
-					rc.bottom = rcWork.bottom;
-					rc.top = rc.bottom - m_nHeight;
-				}
-			}
-			if( rc.right > rcWork.right ){
-				if( m_nWidth > workWidth ){
-					rc.left = rc.left;
-					rc.right = rc.left + m_nHeight;
-				}else {
-					rc.right = rcWork.right;
-					rc.left = rc.right - m_nWidth;
-				}
-			}
-			if( rc.top < rcWork.top ){
-				rc.top = rcWork.top;
-				rc.bottom = rc.top + m_nHeight;
-			}
-			if( rc.left < rcWork.left ){
-				rc.left = rcWork.left;
-				rc.right = rc.left + m_nWidth;
-			}
-
-			// ワークスペース座標のオフセットを引いて元に戻す
-			rc.left -= xOffset;
-			rc.right -= xOffset;
-			rc.top -= yOffset;
-			rc.bottom -= yOffset;
-
-			m_xPos = rc.left;
-			m_yPos = rc.top;
-			m_nWidth = rc.right - rc.left;
-			m_nHeight = rc.bottom - rc.top;
+			FitToWorkspace(rcMonitor, rcWork);
 		}
 
 		WINDOWPLACEMENT cWindowPlacement;
@@ -326,10 +318,7 @@ BOOL CDialog::OnDestroy( void )
 		m_nHeight = -1;
 	}
 	/* 破棄 */
-	if( nullptr != m_hwndSizeBox ){
-		::DestroyWindow( m_hwndSizeBox );
-		m_hwndSizeBox = nullptr;
-	}
+	m_sizeBox.reset(nullptr);
 	m_hWnd = nullptr;
 	return TRUE;
 }
@@ -347,115 +336,88 @@ BOOL CDialog::OnBnClicked( int wID )
 	return FALSE;
 }
 
-BOOL CDialog::OnSize()
+BOOL CDialog::OnSize(bool maximized)
 {
-	return CDialog::OnSize( 0, 0 );
+	if (!m_sizeBox) return FALSE;
+	RECT rc{};
+	if (!::GetClientRect(m_hWnd, &rc)) return FALSE;
+	const auto width = ::GetSystemMetrics(SM_CXVSCROLL);
+	const auto height = ::GetSystemMetrics(SM_CYHSCROLL);
+	::SetWindowPos(m_sizeBox.get(), nullptr, rc.right - rc.left - width, rc.bottom - rc.top - height,
+		width, height, SWP_NOOWNERZORDER | SWP_NOZORDER);
+	// SetWindowPos と ShowWindow の同期通知で破棄され得る。操作ごとに取得し直す。
+	const auto withSizeBox = [this](const auto& action) {
+		if (const auto box = m_sizeBox.get()) action(box);
+	};
+	withSizeBox([maximized](auto box) { ::ShowWindow(box, maximized ? SW_HIDE : SW_SHOW); });
+	withSizeBox([](auto box) { ::InvalidateRect(box, nullptr, TRUE); });
+	return FALSE;
 }
 
-BOOL CDialog::OnSize( WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+BOOL CDialog::LimitResize(MINMAXINFO& limits, POINT initial, POINT maxScale) noexcept
 {
-	RECT	rc;
-	::GetWindowRect( m_hWnd, &rc );
+	if (initial.x < 0 || initial.y < 0) return FALSE;
+	limits.ptMinTrackSize = initial;
+	limits.ptMaxTrackSize = { initial.x * maxScale.x, initial.y * maxScale.y };
+	return FALSE; // Preserve default WM_GETMINMAXINFO processing.
+}
 
-	/* サイズボックスの移動 */
-	if( nullptr != m_hwndSizeBox ){
-		::GetClientRect( m_hWnd, &rc );
-//		::SetWindowPos( m_hwndSizeBox, NULL,
-//	Sept. 17, 2000 JEPRO_16thdot アイコンの16dot目が表示されるように次行を変更する必要ある？
-//	Jan. 12, 2001 JEPRO (directed by stonee) 15を16に変更するとアウトライン解析のダイアログの右下にある
-//	グリップサイズに`遊び'ができてしまい(移動する！)、ダイアログを大きくできないという障害が発生するので
-//	変更しないことにした(要するに原作版に戻しただけ)
-//			rc.right - rc.left - 15, rc.bottom - rc.top - 15,
-//			13, 13,
-//			SWP_NOOWNERZORDER | SWP_NOZORDER
-//		);
+void CDialog::CreateSizeBox()
+{
+	if (!m_hWnd || m_sizeBox) return;
+	m_sizeBox.reset(::CreateWindowExW(WS_EX_CONTROLPARENT, WC_SCROLLBARW, nullptr,
+		WS_VISIBLE | WS_CHILD | SBS_SIZEBOX | SBS_SIZEGRIP, 0, 0, 0, 0,
+		m_hWnd, nullptr, CSelectLang::getLangRsrcInstance(), nullptr));
+	if (m_sizeBox) ::ShowWindow(m_sizeBox.get(), SW_SHOW);
+}
 
-//	Jan. 12, 2001 Stonee (suggested by genta)
-//		"13"という固定値ではなくシステムから取得したスクロールバーサイズを使うように修正
-		::SetWindowPos( m_hwndSizeBox, nullptr,
-		rc.right - rc.left - GetSystemMetrics(SM_CXVSCROLL), //<-- stonee
-		rc.bottom - rc.top - GetSystemMetrics(SM_CYHSCROLL), //<-- stonee
-		GetSystemMetrics(SM_CXVSCROLL), //<-- stonee
-		GetSystemMetrics(SM_CYHSCROLL), //<-- stonee
-		SWP_NOOWNERZORDER | SWP_NOZORDER
-		);
+// Coordinates in mouse messages are signed, including on secondary monitors.
+POINT CDialog::MessagePoint(cxx::WindowMessage::Long packed) noexcept
+{
+	return { static_cast<short>(LOWORD(packed)), static_cast<short>(HIWORD(packed)) };
+}
 
-		//	SizeBox問題テスト
-		if( wParam == SIZE_MAXIMIZED ){
-			::ShowWindow( m_hwndSizeBox, SW_HIDE );
-		}else{
-			::ShowWindow( m_hwndSizeBox, SW_SHOW );
+INT_PTR CDialog::DispatchEvent(cxx::WindowMessage::Handle, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long value)
+{
+	switch (message) {
+	case WM_INITDIALOG: return OnInitDialog();
+	case WM_DESTROY: return OnDestroy();
+	case WM_PARENTNOTIFY:
+		if (LOWORD(word) == WM_DESTROY && m_sizeBox.get() == cxx::WindowMessage::Sender(value)) {
+			// The native parent can remove a child before the dialog closes.
+			(void)m_sizeBox.release();
 		}
-		::InvalidateRect( m_hwndSizeBox, nullptr, TRUE );
-	}
-	return FALSE;
-}
-
-BOOL CDialog::OnMove( [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
-{
-	return TRUE;
-}
-
-void CDialog::CreateSizeBox( void )
-{
-	/* サイズボックス */
-	m_hwndSizeBox = ::CreateWindowEx(
-		WS_EX_CONTROLPARENT,								/* no extended styles */
-		WC_SCROLLBAR,										/* scroll bar control class */
-		nullptr,												/* text for window title bar */
-		WS_VISIBLE | WS_CHILD | SBS_SIZEBOX | SBS_SIZEGRIP, /* scroll bar styles */
-		0,													/* horizontal position */
-		0,													/* vertical position */
-		0,													/* width of the scroll bar */
-		0,													/* default height */
-		m_hWnd/*hdlg*/, 									/* handle of main window */
-		(HMENU) nullptr,										/* no menu for a scroll bar */
-		CSelectLang::getLangRsrcInstance(),					/* instance owning this window */
-		(LPVOID) nullptr										/* pointer not needed */
-	);
-	::ShowWindow( m_hwndSizeBox, SW_SHOW );
-}
-
-/* ダイアログのメッセージ処理 */
-INT_PTR CDialog::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-//	DEBUG_TRACE( L"CDialog::DispatchEvent() uMsg == %xh\n", uMsg );
-	switch( uMsg ){
-	case WM_INITDIALOG:	return OnInitDialog( hwndDlg, wParam, lParam );
-	case WM_DESTROY:	return OnDestroy();
-	case WM_COMMAND:	return OnCommand( wParam, lParam );
-	case WM_NOTIFY:		return OnNotify( (NMHDR*)lParam );
-	case WM_SIZE:
-		m_hWnd = hwndDlg;
-		return OnSize( wParam, lParam );
+		return FALSE;
+	case WM_COMMAND: return OnCommand(LOWORD(word), HIWORD(word), cxx::WindowMessage::Sender(value));
+	case WM_NOTIFY: return value ? OnNotify(std::bit_cast<NMHDR*>(value)) : FALSE;
+	case WM_SIZE: return OnSize(word == SIZE_MAXIMIZED);
+	case WM_GETMINMAXINFO: return value ? OnMinMaxInfo(*std::bit_cast<MINMAXINFO*>(value)) : FALSE;
+	case WM_DRAWITEM: return value ? OnDrawItem(*std::bit_cast<const DRAWITEMSTRUCT*>(value)) : FALSE;
+	case WM_CTLCOLORLISTBOX:
+		if (!word || !value) return FALSE;
+		return cxx::WindowMessage::ToLong(OnListBoxColor(cxx::WindowMessage::Sender(value), std::bit_cast<HDC>(word)));
+	case WM_TIMER: return OnTimer(word);
+	case WM_ACTIVATE:
+		switch (LOWORD(word)) {
+		case WA_ACTIVE:
+		case WA_CLICKACTIVE: return OnActivate(true);
+		case WA_INACTIVE: return OnActivate(false);
+		default: return FALSE;
+		}
+	case WM_HELP: return value ? OnPopupHelp(*std::bit_cast<const HELPINFO*>(value)) : FALSE;
+	case WM_CONTEXTMENU: return OnContextMenu(cxx::WindowMessage::Sender(word), MessagePoint(value));
+	// Keep the historical default responses for messages with no derived handlers.
 	case WM_MOVE:
-		m_hWnd = hwndDlg;
-		return OnMove( wParam, lParam );
-	case WM_DRAWITEM:	return OnDrawItem( wParam, lParam );
-	case WM_TIMER:		return OnTimer( hwndDlg, uMsg, wParam, lParam );
-	case WM_KEYDOWN:	return OnKeyDown( wParam, lParam );
-	case WM_KILLFOCUS:	return OnKillFocus( wParam, lParam );
-	case WM_ACTIVATE:	return OnActivate( wParam, lParam );	//@@@ 2003.04.08 MIK
-	case WM_VKEYTOITEM:	return OnVKeyToItem( wParam, lParam );
-	case WM_CHARTOITEM:	return OnCharToItem( wParam, lParam );
-	case WM_HELP:		return OnPopupHelp( wParam, lParam );	//@@@ 2002.01.18 add
-	case WM_CONTEXTMENU:return OnContextMenu( wParam, lParam );	//@@@ 2002.01.18 add
-	default:
-		break;
+	case WM_KEYDOWN: return TRUE;
+	case WM_VKEYTOITEM:
+	case WM_CHARTOITEM: return -1;
+	default: return FALSE;
 	}
-	return FALSE;
 }
 
-BOOL CDialog::OnCommand( WPARAM wParam, LPARAM lParam )
+BOOL CDialog::OnCommand(int wID, int wNotifyCode, cxx::WindowMessage::Handle hwndCtl)
 {
-	WORD	wNotifyCode;
-	WORD	wID;
-	HWND	hwndCtl;
-	wNotifyCode = HIWORD(wParam);	/* 通知コード */
-	wID			= LOWORD(wParam);	/* 項目ID、 コントロールID、 またはアクセラレータID */
-	hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
-	WCHAR	szClass[32];
-
 	// IDOK と IDCANCEL はボタンからでなくても同じ扱い
 	// MSDN [Windows Management] "Dialog Box Programming Considerations"
 	if( wID == IDOK || wID == IDCANCEL ){
@@ -463,8 +425,13 @@ BOOL CDialog::OnCommand( WPARAM wParam, LPARAM lParam )
 	}
 
 	// 通知元がコントロールだった場合の処理
-	if( hwndCtl ){
-		::GetClassName(hwndCtl, szClass, int(std::size(szClass)));
+	if (hwndCtl) {
+		// A delayed notification from a destroyed or unrelated control cannot
+		// mutate another dialog which happens to use the same resource ID.
+		if (!m_hWnd || !::IsChild(m_hWnd, hwndCtl) || LOWORD(::GetDlgCtrlID(hwndCtl)) != wID) return FALSE;
+		const ControlSource control{ hwndCtl, wID };
+		WCHAR szClass[32];
+		if (!::GetClassNameW(hwndCtl, szClass, int(std::size(szClass)))) return FALSE;
 		if( ::lstrcmpi(szClass, L"Button") == 0 ){
 			switch( wNotifyCode ){
 			/* ボタン／チェックボックスがクリックされた */
@@ -480,15 +447,15 @@ BOOL CDialog::OnCommand( WPARAM wParam, LPARAM lParam )
 			}
 		}else if( ::lstrcmpi(szClass, L"Edit") == 0 ){
 			switch( wNotifyCode ){
-			case EN_CHANGE:		return OnEnChange( hwndCtl, wID );
-			case EN_SETFOCUS:	return OnEnSetFocus( hwndCtl, wID );
-			case EN_KILLFOCUS:	return OnEnKillFocus( hwndCtl, wID );
+			case EN_CHANGE:		return OnEnChange(control);
+			case EN_SETFOCUS:	return OnEnSetFocus(control);
+			case EN_KILLFOCUS:	return OnEnKillFocus(control);
 			default:
 				break;
 			}
 		}else if( ::lstrcmpi(szClass, L"ListBox") == 0 ){
 			switch( wNotifyCode ){
-			case LBN_SELCHANGE:	return OnLbnSelChange( hwndCtl, wID );
+			case LBN_SELCHANGE:	return OnLbnSelChange(control);
 			case LBN_DBLCLK:	return OnLbnDblclk( wID );
 			default:
 				break;
@@ -496,12 +463,12 @@ BOOL CDialog::OnCommand( WPARAM wParam, LPARAM lParam )
 		}else if( ::lstrcmpi(szClass, L"ComboBox") == 0 ){
 			switch( wNotifyCode ){
 			/* コンボボックス用メッセージ */
-			case CBN_SELCHANGE:	return OnCbnSelChange( hwndCtl, wID );
+			case CBN_SELCHANGE:	return OnCbnSelChange(control);
 			// @@2005.03.31 MIK タグジャンプDialogで使うので追加
-			case CBN_EDITCHANGE:	return OnCbnEditChange( hwndCtl, wID );
-			case CBN_DROPDOWN:	return OnCbnDropDown( hwndCtl, wID );
-		//	case CBN_CLOSEUP:	return OnCbnCloseUp( hwndCtl, wID );
-			case CBN_SELENDOK:	return OnCbnSelEndOk( hwndCtl, wID );
+			case CBN_EDITCHANGE:	return OnCbnEditChange(control);
+			case CBN_DROPDOWN:	return OnCbnDropDown(control);
+		//	case CBN_CLOSEUP:	return OnCbnCloseUp(control);
+			case CBN_SELENDOK:	return OnCbnSelEndOk(control);
 			default:
 				break;
 			}
@@ -512,16 +479,16 @@ BOOL CDialog::OnCommand( WPARAM wParam, LPARAM lParam )
 }
 
 //@@@ 2002.01.18 add start
-BOOL CDialog::OnPopupHelp( [[maybe_unused]] WPARAM wPara, LPARAM lParam )
+BOOL CDialog::OnPopupHelp(const HELPINFO& help)
 {
-	HELPINFO *p = (HELPINFO *)lParam;
-	MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)GetHelpIdTable() );	// 2006.10.10 ryoji MyWinHelpに変更に変更
+	MyWinHelp(static_cast<cxx::WindowMessage::Handle>(help.hItemHandle), HELP_WM_HELP,
+		cxx::WindowMessage::ToWord(GetHelpIdTable()));
 	return TRUE;
 }
 
-BOOL CDialog::OnContextMenu( [[maybe_unused]] WPARAM wPara, [[maybe_unused]] LPARAM lParam )
+BOOL CDialog::OnContextMenu(cxx::WindowMessage::Handle, POINT)
 {
-	MyWinHelp( m_hWnd, HELP_CONTEXTMENU, (ULONG_PTR)GetHelpIdTable() );	// 2006.10.10 ryoji MyWinHelpに変更に変更
+	MyWinHelp(m_hWnd, HELP_CONTEXTMENU, cxx::WindowMessage::ToWord(GetHelpIdTable()));
 	return TRUE;
 }
 
@@ -535,8 +502,9 @@ LPVOID CDialog::GetHelpIdTable(void)
 }
 //@@@ 2002.01.18 add end
 
-BOOL CDialog::OnCbnSelEndOk( HWND hwndCtl, [[maybe_unused]] int wID )
+BOOL CDialog::OnCbnSelEndOk(ControlSource control)
 {
+	const auto hwndCtl = control.sender;
 	//コンボボックスのリストを表示したまま文字列を編集し、Enterキーを
 	//押すと文字列が消える現象の対策。
 	//Enterキーを押してこの関数に入ったら、リストを非表示にしてしまう。
@@ -546,24 +514,23 @@ BOOL CDialog::OnCbnSelEndOk( HWND hwndCtl, [[maybe_unused]] int wID )
 
 	//文字列を退避
 	int nLength = ::GetWindowTextLength( hwndCtl );
-	LPWSTR sBuf = new WCHAR[nLength + 1];
-	::GetWindowText( hwndCtl, sBuf, nLength+1 );
+	auto sBuf = std::make_unique<WCHAR[]>(static_cast<size_t>(nLength) + 1);
+	::GetWindowText( hwndCtl, sBuf.get(), nLength+1 );
 	sBuf[nLength] = L'\0';
 
 	//リストを非表示にする
 	ApiWrap::Combo_ShowDropdown( hwndCtl, FALSE );
 
 	//文字列を復元・全選択
-	::SetWindowText( hwndCtl, sBuf );
+	::SetWindowText( hwndCtl, sBuf.get() );
 	ApiWrap::Combo_SetEditSel( hwndCtl, 0, -1 );
-	delete[] sBuf;
 
 	return TRUE;
 }
 
-BOOL CDialog::OnCbnDropDown( HWND hwndCtl, [[maybe_unused]] int wID )
+BOOL CDialog::OnCbnDropDown(ControlSource control)
 {
-	return OnCbnDropDown( hwndCtl, false );
+	return OnCbnDropDown(control.sender, false);
 }
 /** コンボボックスのドロップダウン時処理
 
@@ -571,47 +538,36 @@ BOOL CDialog::OnCbnDropDown( HWND hwndCtl, [[maybe_unused]] int wID )
 	ドロップダウンリストの幅をアイテム文字列の最大表示幅に合わせる
 
 	@param hwndCtl [in]		コンボボックスのウィンドウハンドル
-	@param wID [in]			コンボボックスのID
+	@param scrollBar [in] スクロールバー幅を加える
 
 	@author ryoji
 	@date 2009.03.29 新規作成
 */
-BOOL CDialog::OnCbnDropDown( HWND hwndCtl, bool scrollBar )
+BOOL CDialog::OnCbnDropDown(cxx::WindowMessage::Handle hwndCtl, bool scrollBar)
 {
-	HDC hDC;
-	HFONT hFont;
 	LONG nWidth;
 	RECT rc;
 	SIZE sizeText;
-	int nTextLen;
-	int iItem;
-	int nItem;
 	const int nMargin = 8;
 	int nScrollWidth = scrollBar ? ::GetSystemMetrics( SM_CXVSCROLL ) + 2 : 2;
 
-	hDC = ::GetDC( hwndCtl );
-	if( nullptr == hDC )
-		return FALSE;
-	hFont = (HFONT)::SendMessageAny( hwndCtl, WM_GETFONT, 0, (LPARAM)nullptr );
-	hFont = (HFONT)::SelectObject( hDC, hFont );
-	nItem = ApiWrap::Combo_GetCount( hwndCtl );
-	::GetWindowRect( hwndCtl, &rc );
+	if (!hwndCtl || !::GetWindowRect(hwndCtl, &rc)) return FALSE;
+	cxx::ResourceHolder<&::ReleaseDC> dc(hwndCtl);
+	dc.reset(::GetDC(hwndCtl));
+	if (!dc) return FALSE;
+	cxx::ResourceHolder<&::SelectObject> restore(dc.get());
+	const auto font = std::bit_cast<HFONT>(::SendMessageAny(hwndCtl, WM_GETFONT, 0, 0));
+	if (font) restore.reset(::SelectObject(dc.get(), font));
+	const auto nItem = ApiWrap::Combo_GetCount(hwndCtl);
 	nWidth = rc.right - rc.left - nMargin + nScrollWidth;
-	for( iItem = 0; iItem < nItem; iItem++ ){
-		nTextLen = ApiWrap::Combo_GetLBTextLen( hwndCtl, iItem );
-		if( 0 < nTextLen ) {
-			WCHAR* pszText = new WCHAR[nTextLen + 1];
-			ApiWrap::Combo_GetLBText( hwndCtl, iItem, pszText );
-			if( ::GetTextExtentPoint32( hDC, pszText, nTextLen, &sizeText ) ){
-				if ( nWidth < sizeText.cx + nScrollWidth )
-					nWidth = sizeText.cx + nScrollWidth;
-			}
-			delete []pszText;
+	std::wstring item;
+	for (int iItem = 0; iItem < nItem; ++iItem) {
+		if (!ApiWrap::Combo_GetLBText(hwndCtl, iItem, item) || item.empty()) continue;
+		if (::GetTextExtentPoint32(dc.get(), item.data(), static_cast<int>(item.size()), &sizeText)) {
+			nWidth = std::max(nWidth, sizeText.cx + nScrollWidth);
 		}
 	}
 	ApiWrap::Combo_SetDroppedWidth( hwndCtl, nWidth + nMargin );
-	::SelectObject( hDC, hFont );
-	::ReleaseDC( hwndCtl, hDC );
 	return TRUE;
 }
 
@@ -637,20 +593,18 @@ bool CDialog::DirectoryUp( WCHAR* szDir )
 }
 
 // コントロールに画面のフォントを設定	2012/11/27 Uchi
-HFONT CDialog::SetMainFont( HWND hTarget )
+void CDialog::SetMainFont(int id, CFontAutoDeleter& owner)
 {
-	if (hTarget == nullptr)	return nullptr;
+	const auto hTarget = GetItemHwnd(id);
+	if (!hTarget) return;
 
-	HFONT	hFont;
-	LOGFONT	lf;
-
-	// 設定するフォントの高さを取得
-	hFont = (HFONT)::SendMessage(hTarget, WM_GETFONT, 0, 0);
-	GetObject(hFont, sizeof(lf), &lf);
-	LONG nfHeight = lf.lfHeight;
+	LOGFONT lf{};
+	const auto previous = std::bit_cast<HFONT>(::SendMessageW(hTarget, WM_GETFONT, 0, 0));
+	if (!previous || !::GetObjectW(previous, sizeof(lf), &lf)) return;
+	const LONG nfHeight = lf.lfHeight;
 
 	// LOGFONTの作成
-	lf = m_pShareData->m_Common.m_sView.m_lf;
+	lf = m_pShareData->CommonSettings().m_sView.m_lf;
 	lf.lfHeight			= nfHeight;
 	lf.lfWidth			= 0;
 	lf.lfEscapement		= 0;
@@ -667,16 +621,18 @@ HFONT CDialog::SetMainFont( HWND hTarget )
 	//wcsncpy( lf.lfFaceName, lf.lfFaceName, int(std::size(lf.lfFaceName)));	// 画面のフォントに設定	2012/11/27 Uchi
 
 	// フォントを作成
-	hFont = ::CreateFontIndirect(&lf);
-	if (hFont) {
-		// フォントの設定
-		::SendMessage(hTarget, WM_SETFONT, (WPARAM)hFont, MAKELPARAM(FALSE, 0));
+	if (const auto font = ::CreateFontIndirectW(&lf)) {
+		owner.Adopt(font);
+		::SendMessageW(hTarget, WM_SETFONT, cxx::WindowMessage::ToWord(font), FALSE);
 	}
-	return hFont;
 }
 
-void CDialog::ResizeItem( HWND hTarget, const POINT& ptDlgDefault, const POINT& ptDlgNew, const RECT& rcItemDefault, EAnchorStyle anchor, bool bUpdate)
+void CDialog::ResizeItem(const SAnchorList& control, const POINT& ptDlgDefault, const POINT& ptDlgNew,
+	const RECT& rcItemDefault, bool bUpdate)
 {
+	const auto hTarget = GetItemHwnd(control.id);
+	if (!hTarget) return;
+	const auto anchor = control.anchor;
 	POINT pt;
 	int height, width;
 	pt.x = rcItemDefault.left;
@@ -740,9 +696,9 @@ void CDialog::GetItemClientRect( int wID, RECT& rc )
 /*! コンボボックスのリストアイテムを関連付けられた履歴と共に削除する
  */
 static void DeleteRecentItem(
-	HWND		hwndCombo,	//!< コンボボックスのハンドル
+	cxx::WindowMessage::Handle hwndCombo,	//!< コンボボックスのハンドル
 	int			nIndex,		//!< 選択中のリストアイテムのインデックス
-	CRecent*	pRecent		//!< コンボに関連付けられた履歴
+	CRecent&	recent		//!< コンボに関連付けられた履歴
 )
 {
 	// アイテムインデックスは0以上の整数である必要がある
@@ -776,47 +732,49 @@ static void DeleteRecentItem(
 		ApiWrap::Combo_DeleteString( hwndCombo, nIndex );
 
 		// 履歴項目を削除
-		int nRecentIndex = pRecent->FindItemByText( cItemText.GetStringPtr() );
+		int nRecentIndex = recent.FindItemByText( cItemText.GetStringPtr() );
 		if( 0 <= nRecentIndex ){
-			pRecent->DeleteItem(nRecentIndex);
+			recent.DeleteItem(nRecentIndex);
 		}
 	}
 }
 
 //! コンボボックスのエディットの単語削除処理を行う
-static int DeletePreviousWord(wchar_t* text, int length, int curPos)
+static int DeletePreviousWord(wchar_t* text, int length, int curPos, bool stopAtBothEnds)
 {
 	if (curPos == 0) {
 		// カーソル位置が既に先頭なので何もしない
 		return 0;
 	}
 	CLogicInt prevWordStartPos;
-	CWordParse::SearchPrevWordPosition(text, CLogicInt(length), CLogicInt(curPos), &prevWordStartPos,
-		GetDllShareData().m_Common.m_sGeneral.m_bStopsBothEndsWhenSearchWord);
+	CWordParse::SearchPrevWordPosition(text, CLogicInt(length), CLogicInt(curPos), &prevWordStartPos, stopAtBothEnds);
 	assert(prevWordStartPos < curPos);
 	// null文字ごと前方へ移動する
 	std::copy(text + curPos, text + length + 1, text + prevWordStartPos);
 	return prevWordStartPos;
 }
 
-LRESULT CALLBACK CDialog::SubEditProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
-	                         UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
+LRESULT CALLBACK CDialog::SubEditProc(cxx::WindowMessage::Handle hwnd, UINT uMsg,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
 {
-	HWND hwndCombo = GetParent(hwnd);
+	// SetComboBoxDeleter borrows this list until the edit control is destroyed.
+	auto* const recent = std::bit_cast<CRecent*>(dwRefData);
+	if (!recent) return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+	const auto hwndCombo = GetParent(hwnd);
 	switch( uMsg ){
 	case WM_KEYDOWN:
 		if( wParam == VK_DELETE ){
 			BOOL bShow = ApiWrap::Combo_GetDroppedState(hwndCombo);
 			int nIndex = ApiWrap::Combo_GetCurSel(hwndCombo);
 			if( bShow && 0 <= nIndex ){
-				DeleteRecentItem(hwndCombo, nIndex, (CRecent*)dwRefData);
+				DeleteRecentItem(hwndCombo, nIndex, *recent);
 			}
 		}
 		break;
 	case WM_CHAR:
 		// ASCII 削除文字。Ctrl + Backspace が入力された。
 		if (wParam == 0x7f) {
-			DWORD selStart, selEnd;
+			DWORD selStart = 0, selEnd = 0;
 			ApiWrap::Combo_GetEditSel(hwndCombo, selStart, selEnd);
 			if (selStart != selEnd) {
 				// テキストが選択されているため、通常の削除動作を行う。
@@ -826,11 +784,13 @@ LRESULT CALLBACK CDialog::SubEditProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 			}
 
 			// 単語削除する
+			const bool stopAtBothEnds = recent->GetShareData()->CommonSettings().m_sGeneral.m_bStopsBothEndsWhenSearchWord != FALSE;
 			const int length = ::GetWindowTextLength(hwndCombo);
+			if (length == INT_MAX || selStart > static_cast<DWORD>(length)) return 0;
 			auto text = std::make_unique<wchar_t[]>(length + 1);
-			::GetWindowText(hwndCombo, text.get(), length + 1);
+			if (::GetWindowText(hwndCombo, text.get(), length + 1) != length) return 0;
 
-			const int pos = DeletePreviousWord(text.get(), length, selStart);
+			const int pos = DeletePreviousWord(text.get(), length, static_cast<int>(selStart), stopAtBothEnds);
 
 			::SetWindowText(hwndCombo, text.get());
 			ApiWrap::Combo_SetEditSel(hwndCombo, pos, pos);
@@ -846,12 +806,12 @@ LRESULT CALLBACK CDialog::SubEditProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 	return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
 
-void CDialog::SetComboBoxDeleter(HWND hwndCtl, CRecent* pRecent)
+void CDialog::SetComboBoxDeleter(cxx::WindowMessage::Handle hwndCtl, CRecent& recent)
 {
-	if (!pRecent || (::GetWindowLongPtr(hwndCtl, GWL_STYLE) & 0b11) == CBS_DROPDOWNLIST)
+	if (!hwndCtl || (::GetWindowLongPtr(hwndCtl, GWL_STYLE) & 0b11) == CBS_DROPDOWNLIST)
 		return;
 	COMBOBOXINFO info = { sizeof(COMBOBOXINFO) };
 	if (!::GetComboBoxInfo(hwndCtl, &info))
 		return;
-	::SetWindowSubclass(info.hwndItem, &SubEditProc, 0, (DWORD_PTR)pRecent);
+	::SetWindowSubclass(info.hwndItem, &SubEditProc, 0, std::bit_cast<DWORD_PTR>(&recent));
 }

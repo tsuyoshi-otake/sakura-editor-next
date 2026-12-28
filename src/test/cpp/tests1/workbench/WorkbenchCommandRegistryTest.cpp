@@ -20,11 +20,13 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -54,7 +56,8 @@ TEST(WorkbenchCommandRegistryLocalization, ExtensionsUsesTheLocalizedCommandTitl
 const WorkbenchCommandOwner kContributorGenerationOne{ "sakura.test.contributor", 1 };
 const WorkbenchCommandOwner kContributorGenerationTwo{ "sakura.test.contributor", 2 };
 
-WorkbenchCommandDescriptor SampleDescriptor(std::string id = "sakura.test.contributor.run")
+WorkbenchCommandDescriptor SampleDescriptor(std::string id = "sakura.test.contributor.run",
+	std::string slot = "sakura.test.contributor.run.palette")
 {
 	return {
 		std::move(id),
@@ -63,7 +66,7 @@ WorkbenchCommandDescriptor SampleDescriptor(std::string id = "sakura.test.contri
 		"workbenchReady",
 		"contributor.enabled",
 		EWorkbenchCommandExecutorTarget::Editor,
-		{ { EWorkbenchCommandSurface::CommandPalette, "sakura.test.contributor.run.palette", std::nullopt } },
+		{ { EWorkbenchCommandSurface::CommandPalette, std::move(slot), std::nullopt } },
 	};
 }
 
@@ -82,22 +85,30 @@ WorkbenchCommandDescriptor NativePaletteDescriptor()
 
 WorkbenchContextKeySnapshot EnabledContext()
 {
-	WorkbenchContextKeySnapshot context;
-	context.values.emplace("workbenchReady", true);
-	context.values.emplace("contributor.enabled", true);
-	context.values.emplace("resource.langId", std::string("cpp"));
-	return context;
+	return { .values = {
+		{ "workbenchReady", true },
+		{ "contributor.enabled", true },
+		{ "resource.langId", std::string("cpp") },
+	} };
+}
+
+WorkbenchContextKeySnapshot WithContextValues(const WorkbenchContextKeySnapshot& base,
+	workbench::commands::WorkbenchContextKeyMap changes)
+{
+	auto values = base.values;
+	for (auto& [key, value] : changes) values.insert_or_assign(key, std::move(value));
+	return { .revision = base.revision, .values = std::move(values) };
 }
 
 WorkbenchContextKeySnapshot EnabledFileCommandContext(std::string workbenchState = "folder")
 {
-	auto context = EnabledContext();
-	context.values.insert_or_assign("editorHasActiveEditor", true);
-	context.values.insert_or_assign("editorIsDirty", true);
-	context.values.insert_or_assign("workbenchState", std::move(workbenchState));
-	context.values.insert_or_assign("workspaceFolderCount", std::int64_t{ 1 });
-	context.values.insert_or_assign("workbench.recentlyOpenedAvailable", true);
-	return context;
+	return WithContextValues(EnabledContext(), {
+		{ "editorHasActiveEditor", true },
+		{ "editorIsDirty", true },
+		{ "workbenchState", std::move(workbenchState) },
+		{ "workspaceFolderCount", std::int64_t{ 1 } },
+		{ "workbench.recentlyOpenedAvailable", true },
+	});
 }
 
 } // namespace
@@ -105,9 +116,10 @@ WorkbenchContextKeySnapshot EnabledFileCommandContext(std::string workbenchState
 TEST(WorkbenchContextKeyService, ProjectsLayoutKeysAsOneCoreSnapshot)
 {
 	WorkbenchLayoutStateSnapshot layout;
-	layout.parts = { { std::string(workbench::layout::ids::part::Sidebar), true, EWorkbenchPartPosition::Left, 300 } };
-	layout.activeContainers.sideBar = std::string(workbench::layout::ids::viewContainer::Explorer);
-	layout.containers = { { std::string(workbench::layout::ids::viewContainer::Explorer),
+	layout.EditParts() = { { std::string(workbench::layout::ids::part::Sidebar), true, EWorkbenchPartPosition::Left, 300 } };
+	layout.Selections().Select(workbench::layout::EWorkbenchViewContainerLocation::SideBar,
+		std::string(workbench::layout::ids::viewContainer::Explorer));
+	layout.EditContainers() = { { std::string(workbench::layout::ids::viewContainer::Explorer),
 		workbench::layout::EWorkbenchViewContainerLocation::SideBar, 0, true,
 		std::string(workbench::layout::ids::view::Explorer) } };
 
@@ -121,6 +133,58 @@ TEST(WorkbenchContextKeyService, ProjectsLayoutKeysAsOneCoreSnapshot)
 	EXPECT_EQ(WorkbenchContextValue(true), snapshot.values.at("workbench.sidebarVisible"));
 	EXPECT_EQ(WorkbenchContextValue(std::string(workbench::layout::ids::view::Explorer)), snapshot.values.at("workbench.activeView"));
 	EXPECT_EQ(WorkbenchContextValue(true), snapshot.values.at("workbench.explorerActive"));
+}
+
+TEST(WorkbenchContextKeyService, RepeatedProjectionKeepsTheRevisionAndPastReadsRemainStable)
+{
+	static_assert(!std::is_copy_assignable_v<WorkbenchContextKeySnapshot>);
+	WorkbenchContextKeyService service;
+	const auto initial = service.Snapshot();
+	EXPECT_EQ(0U, initial.revision);
+	EXPECT_TRUE(initial.values.empty());
+	const auto first = service.SetCoreProjection({}, {}, { .editor = { .remoteName = "wsl" } });
+	ASSERT_TRUE(first.Succeeded());
+	const auto remote = service.Snapshot();
+	const auto unchanged = service.SetCoreProjection({}, {}, { .editor = { .remoteName = "wsl" } });
+	EXPECT_EQ(EWorkbenchContextMutationStatus::NotApplicable, unchanged.status);
+	EXPECT_EQ(first.revision, unchanged.revision);
+	const auto changed = service.SetCoreProjection({}, {}, {});
+	ASSERT_TRUE(changed.Succeeded());
+	const auto local = service.Snapshot();
+	EXPECT_EQ(first.revision + 1, changed.revision);
+	EXPECT_EQ(changed.revision, local.revision);
+	EXPECT_EQ(WorkbenchContextValue(std::string()), local.values.at("remoteName"));
+	EXPECT_EQ(first.revision, remote.revision);
+	EXPECT_EQ(WorkbenchContextValue(std::string("wsl")), remote.values.at("remoteName"));
+}
+
+TEST(WorkbenchContextKeyService, OmittingSourcesReplacesAllOfTheirKeysInOneRevision)
+{
+	WorkbenchContextKeyService service;
+	const auto projected = service.SetCoreProjection({}, {}, {
+		.editor = { .hasActiveEditor = true, .debugState = "running", .remoteName = "ssh-remote" },
+		.recentlyOpenedAvailable = true,
+		.scm = { .gitOpenRepositoryCount = 2 },
+		.update = { .updateState = "ready" },
+	});
+	ASSERT_TRUE(projected.Succeeded());
+	const auto before = service.Snapshot();
+	const auto cleared = service.SetCoreProjection({});
+	ASSERT_TRUE(cleared.Succeeded());
+	EXPECT_EQ(projected.revision + 1, cleared.revision);
+	const auto after = service.Snapshot();
+	EXPECT_EQ(WorkbenchContextValue(true), before.values.at("workbench.recentlyOpenedAvailable"));
+	EXPECT_EQ(WorkbenchContextValue(std::int64_t{2}), before.values.at("gitOpenRepositoryCount"));
+	EXPECT_EQ(WorkbenchContextValue(std::string("ready")), before.values.at("updateState"));
+	EXPECT_EQ(WorkbenchContextValue(std::string("ssh-remote")), before.values.at("remoteName"));
+	EXPECT_EQ(WorkbenchContextValue(false), after.values.at("workbench.recentlyOpenedAvailable"));
+	EXPECT_EQ(WorkbenchContextValue(std::int64_t{0}), after.values.at("gitOpenRepositoryCount"));
+	EXPECT_EQ(WorkbenchContextValue(std::string("uninitialized")), after.values.at("updateState"));
+	EXPECT_EQ(WorkbenchContextValue(std::string()), after.values.at("remoteName"));
+	EXPECT_EQ(WorkbenchContextValue(false), after.values.at("inDebugMode"));
+	const auto same = service.SetCoreProjection({}, {}, { .update = { .updateState = "" } });
+	EXPECT_EQ(EWorkbenchContextMutationStatus::NotApplicable, same.status);
+	EXPECT_EQ(cleared.revision, same.revision);
 }
 
 TEST(WorkbenchContextKeyService, RecognizesReservedCoreNamespace)
@@ -140,13 +204,19 @@ TEST(WorkbenchWhenClauseEvaluator, SupportsBoundedBooleanComparisonAndRegexSubse
 	EXPECT_TRUE(WorkbenchWhenClauseEvaluator::Evaluate("resource.langId =~ '^c..$'", context));
 	EXPECT_TRUE(WorkbenchWhenClauseEvaluator::Evaluate("!missing && resource.langId != 'text'", context));
 	EXPECT_FALSE(WorkbenchWhenClauseEvaluator::Evaluate("resource.langId =~ '['", context));
+	EXPECT_FALSE(WorkbenchWhenClauseEvaluator::Evaluate("!(resource.langId =~ '[')", context));
+	EXPECT_FALSE(WorkbenchWhenClauseEvaluator::Evaluate("true || resource.langId =~ '['", context));
+	EXPECT_TRUE(WorkbenchWhenClauseEvaluator::Evaluate("!(resource.langId =~ '^x')", context));
+	const auto overlong = WithContextValues(context, {
+		{ "resource.langId", std::string(workbench::commands::kMaxWorkbenchContextValueLength + 1, 'x') },
+	});
+	EXPECT_FALSE(WorkbenchWhenClauseEvaluator::Evaluate("true || resource.langId", overlong));
 	EXPECT_FALSE(WorkbenchWhenClauseEvaluator::Evaluate("workbenchReady &&", context));
 }
 
 TEST(WorkbenchWhenClauseEvaluator, ComparesIntegerContextKeysWithoutChangingBooleanOrStringSemantics)
 {
-	auto context = EnabledContext();
-	context.values.emplace("workspaceFolderCount", std::int64_t{ 2 });
+	const auto context = WithContextValues(EnabledContext(), { { "workspaceFolderCount", std::int64_t{ 2 } } });
 
 	EXPECT_TRUE(WorkbenchWhenClauseEvaluator::Evaluate("workspaceFolderCount == 2", context));
 	EXPECT_TRUE(WorkbenchWhenClauseEvaluator::Evaluate("workspaceFolderCount != 1", context));
@@ -245,12 +315,13 @@ TEST(WorkbenchCommandRegistry, ActivityBarLocationCommandsUseExactIdsPaletteSlot
 		};
 	};
 
-	workbench::commands::WorkbenchBuiltinCommandExecutors executors;
-	executors.activityBarLocationDefault = executor(0);
-	executors.activityBarLocationTop = executor(1);
-	executors.activityBarLocationBottom = executor(2);
+	const workbench::commands::WorkbenchBuiltinCommandExecutors executors{
+		.activityBarLocationDefault = executor(0),
+		.activityBarLocationTop = executor(1),
+		.activityBarLocationBottom = executor(2),
+	};
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded,
-		registry.RegisterBuiltinCommands(std::move(executors)).status);
+		registry.RegisterBuiltinCommands(executors).status);
 
 	const std::array<std::pair<std::string_view, std::string_view>, 3> expected = {{
 		{ "workbench.action.activityBarLocation.default", "Move Activity Bar to Side" },
@@ -322,27 +393,28 @@ TEST(WorkbenchCommandRegistry, FileCommandsRegisterStableIdsAliasesSurfacesAndOn
 				EWorkbenchCommandExecutionStatus::Succeeded, {} };
 		};
 	};
-	workbench::commands::WorkbenchBuiltinCommandExecutors executors;
-	executors.newUntitledFile = executor(expected[0].Id());
-	executors.newWindow = executor(expected[1].Id());
-	executors.openFile = executor(expected[2].Id());
-	executors.openFolder = executor(expected[3].Id());
-	executors.openWorkspace = executor(expected[4].Id());
-	executors.openRecent = executor(expected[5].Id());
-	executors.addRootFolder = executor(expected[6].Id());
-	executors.saveWorkspaceAs = executor(expected[7].Id());
-	executors.duplicateWorkspaceInNewWindow = executor(expected[8].Id());
-	executors.save = executor(expected[9].Id());
-	executors.saveAs = executor(expected[10].Id());
-	executors.saveAll = executor(expected[11].Id());
-	executors.closeActiveEditor = executor(expected[12].Id());
-	executors.closeFolder = executor(expected[13].Id());
-	executors.closeWindow = executor(expected[14].Id());
-	executors.quit = executor(expected[15].Id());
+	const workbench::commands::WorkbenchBuiltinCommandExecutors executors{
+		.openFolder = executor(expected[3].Id()),
+		.newUntitledFile = executor(expected[0].Id()),
+		.newWindow = executor(expected[1].Id()),
+		.openFile = executor(expected[2].Id()),
+		.openWorkspace = executor(expected[4].Id()),
+		.openRecent = executor(expected[5].Id()),
+		.addRootFolder = executor(expected[6].Id()),
+		.saveWorkspaceAs = executor(expected[7].Id()),
+		.duplicateWorkspaceInNewWindow = executor(expected[8].Id()),
+		.save = executor(expected[9].Id()),
+		.saveAs = executor(expected[10].Id()),
+		.saveAll = executor(expected[11].Id()),
+		.closeActiveEditor = executor(expected[12].Id()),
+		.closeFolder = executor(expected[13].Id()),
+		.closeWindow = executor(expected[14].Id()),
+		.quit = executor(expected[15].Id()),
+	};
 
 	WorkbenchCommandRegistry registry;
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded,
-		registry.RegisterBuiltinCommands(std::move(executors)).status);
+		registry.RegisterBuiltinCommands(executors).status);
 	const auto context = EnabledFileCommandContext();
 	std::set<std::int32_t> aliases;
 	for (const auto& command : expected) {
@@ -410,7 +482,7 @@ TEST(WorkbenchCommandRegistry, LinuxOpenFileUsesOnlyTheConnectedPickerWithOrWith
 	EXPECT_EQ(id, *alias);
 	for (const auto name : { "wsl", "ssh-remote" }) {
 		for (const bool active : { false, true }) {
-			ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .hasActiveEditor = active, .remoteName = name }).status);
+			ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .editor = { .hasActiveEditor = active, .remoteName = name } }).status);
 			const auto context = service.Snapshot();
 			const auto palette = workbench::editor::SearchRegisteredCommandPalette(registry, L"", {}, &context);
 			EXPECT_EQ(1, std::count_if(palette.begin(), palette.end(), [&](const auto& item) { return item.id == id; }));
@@ -428,7 +500,7 @@ TEST(WorkbenchCommandRegistry, LinuxOpenFileUsesOnlyTheConnectedPickerWithOrWith
 			EXPECT_EQ(0, local);
 		}
 	}
-	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .remoteName = "other" }).status);
+	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .editor = { .remoteName = "other" } }).status);
 	EXPECT_EQ(Status::NotApplicable, registry.Execute(id, service.Snapshot()).status);
 	EXPECT_EQ(12, remote);
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, {}).status);
@@ -466,7 +538,7 @@ TEST(WorkbenchCommandRegistry, LinuxSaveAsRoutesOnlyTheExplicitPickerAcrossPalet
 	for (const auto name : { "wsl", "ssh-remote" }) {
 		SCOPED_TRACE(name);
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-			{ .hasActiveEditor = true, .remoteName = name }).status);
+			{ .editor = { .hasActiveEditor = true, .remoteName = name } }).status);
 		const auto context = service.Snapshot();
 		const auto palette = workbench::editor::SearchRegisteredCommandPalette(registry, L"", {}, &context);
 		EXPECT_EQ(1, std::count_if(palette.begin(), palette.end(), [&](const auto& item) { return item.id == id; }));
@@ -486,16 +558,16 @@ TEST(WorkbenchCommandRegistry, LinuxSaveAsRoutesOnlyTheExplicitPickerAcrossPalet
 		EXPECT_EQ(result, registry.Execute(id, context).status);
 		EXPECT_EQ(before + 5, remoteCalls);
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded,
-			service.SetCoreProjection({}, {}, { .remoteName = name }).status);
+			service.SetCoreProjection({}, {}, { .editor = { .remoteName = name } }).status);
 		EXPECT_EQ(Status::Disabled, registry.Execute(id, service.Snapshot()).status);
 		EXPECT_EQ(before + 5, remoteCalls);
 		EXPECT_EQ(0, localCalls);
 	}
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-		{ .hasActiveEditor = true, .remoteName = "other" }).status);
+		{ .editor = { .hasActiveEditor = true, .remoteName = "other" } }).status);
 	EXPECT_EQ(Status::NotApplicable, registry.Execute(id, service.Snapshot()).status);
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded,
-		service.SetCoreProjection({}, {}, { .hasActiveEditor = true }).status);
+		service.SetCoreProjection({}, {}, { .editor = { .hasActiveEditor = true } }).status);
 	EXPECT_EQ(Status::Succeeded, registry.Execute(*alias, service.Snapshot()).status);
 	EXPECT_EQ(1, localCalls);
 	EXPECT_EQ(10, remoteCalls);
@@ -518,7 +590,7 @@ TEST(WorkbenchCommandRegistry, LinuxSaveAsWithoutProviderIsUnavailableEvenByLega
 	ASSERT_TRUE(alias);
 	for (const auto name : { "wsl", "ssh-remote" }) {
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-			{ .hasActiveEditor = true, .remoteName = name }).status);
+			{ .editor = { .hasActiveEditor = true, .remoteName = name } }).status);
 		const auto context = service.Snapshot();
 		const auto palette = workbench::editor::SearchRegisteredCommandPalette(registry, L"", {}, &context);
 		EXPECT_FALSE(std::any_of(palette.begin(), palette.end(), [&](const auto& item) { return item.id == *alias; }));
@@ -544,16 +616,20 @@ TEST(WorkbenchCommandRegistry, LinuxTasksAreOptInAndNeverAcceptLocalArguments)
 	};
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded,
 		registry.RegisterTaskCommands({ local, local, local, local, linuxTask }).status);
+	WorkbenchCommandRegistry localOnly;
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded,
+		localOnly.RegisterTaskCommands({ local, local, local, local, {} }).status);
 	WorkbenchContextKeyService service;
-	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, {}, false, {}).status);
+	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, {}).status);
 	ASSERT_EQ(Status::Succeeded, registry.Execute(kTasksBuildCommandId, service.Snapshot()).status);
 	for (const auto name : { "ssh-remote", "wsl" }) {
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-			{ .remoteName = name }, false, {}).status);
+			{ .editor = { .remoteName = name } }).status);
 		const auto snapshot = service.Snapshot();
 		const auto palette = workbench::editor::SearchRegisteredCommandPalette(registry, L"", {}, &snapshot);
 		for (const auto id : { kTasksRunTaskCommandId, kTasksBuildCommandId, kTasksTestCommandId, kTasksShowLogCommandId }) {
 			called.clear();
+			EXPECT_EQ(Status::NotApplicable, localOnly.Execute(id, snapshot, "[]").status);
 			EXPECT_TRUE(std::any_of(palette.begin(), palette.end(), [&](const auto& item) { return item.id == id; }));
 			EXPECT_EQ(Status::Unsupported, registry.Execute(id, snapshot, R"(["local"])").status);
 			EXPECT_TRUE(called.empty());
@@ -569,21 +645,22 @@ TEST(WorkbenchCommandRegistry, LinuxGitDiffUsesOnlyTheExplicitRemoteArgumentHand
 	using namespace workbench::commands;
 	using Status = EWorkbenchCommandExecutionStatus;
 	WorkbenchCommandRegistry registry;
-	WorkbenchBuiltinCommandExecutors executors;
 	int local = 0;
 	std::string seen;
-	executors.vscodeDiff = [&](std::string_view) {
-		++local;
-		return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+	const WorkbenchBuiltinCommandExecutors executors{
+		.vscodeDiff = [&](std::string_view) {
+			++local;
+			return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+		},
+		.remoteVscodeDiff = [&](std::string_view args) {
+			seen = args;
+			return WorkbenchCommandExecutionResult{ Status::Unsupported, {} };
+		},
 	};
-	executors.remoteVscodeDiff = [&](std::string_view args) {
-		seen = args;
-		return WorkbenchCommandExecutionResult{ Status::Unsupported, {} };
-	};
-	ASSERT_TRUE(registry.RegisterBuiltinCommands(std::move(executors)).Succeeded());
+	ASSERT_TRUE(registry.RegisterBuiltinCommands(executors).Succeeded());
 	WorkbenchContextKeyService service;
 	for (const auto name : { "wsl", "ssh-remote" }) {
-		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .remoteName = name }).status);
+		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .editor = { .remoteName = name } }).status);
 		seen.clear();
 		const auto json = R"(["git:///a","file:///C:/test.txt"])";
 		EXPECT_EQ(Status::Unsupported, registry.Execute("vscode.diff", service.Snapshot(), json).status);
@@ -601,21 +678,22 @@ TEST(WorkbenchCommandRegistry, LinuxGitOpenUsesOnlyTheExplicitRemoteArgumentHand
 	using namespace workbench::commands;
 	using Status = EWorkbenchCommandExecutionStatus;
 	WorkbenchCommandRegistry registry;
-	WorkbenchBuiltinCommandExecutors executors;
 	int local = 0;
 	std::string seen;
-	executors.vscodeOpen = [&](std::string_view) {
-		++local;
-		return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+	const WorkbenchBuiltinCommandExecutors executors{
+		.vscodeOpen = [&](std::string_view) {
+			++local;
+			return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+		},
+		.remoteVscodeOpen = [&](std::string_view args) {
+			seen = args;
+			return WorkbenchCommandExecutionResult{ Status::Unsupported, {} };
+		},
 	};
-	executors.remoteVscodeOpen = [&](std::string_view args) {
-		seen = args;
-		return WorkbenchCommandExecutionResult{ Status::Unsupported, {} };
-	};
-	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterBuiltinCommands(std::move(executors)).status);
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterBuiltinCommands(executors).status);
 	WorkbenchContextKeyService service;
 	for (const auto name : { "wsl", "ssh-remote" }) {
-		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .remoteName = name }).status);
+		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .editor = { .remoteName = name } }).status);
 		seen.clear();
 		const auto json = R"(["file:///C:/test.txt"])";
 		EXPECT_EQ(Status::Unsupported, registry.Execute("vscode.open", service.Snapshot(), json).status);
@@ -634,29 +712,29 @@ TEST(WorkbenchCommandRegistry, LinuxGitRequiresItsProviderAndCannotInvokeLocalEx
 	using Status = EWorkbenchCommandExecutionStatus;
 	WorkbenchCommandRegistry registry;
 	std::string called;
-	WorkbenchGitCommandExecutors git;
-	git.stage = [&](std::string_view) {
-		called = "local";
-		return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+	const WorkbenchGitCommandExecutors git{
+		.stage = [&](std::string_view) {
+			called = "local";
+			return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+		},
+		.remoteGit = [&](std::string_view id) {
+			called = id;
+			return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
+		},
 	};
-	git.remoteGit = [&](std::string_view id) {
-		called = id;
-		return WorkbenchCommandExecutionResult{ Status::Succeeded, {} };
-	};
-	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterGitCommands(std::move(git)).status);
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterGitCommands(git).status);
 	WorkbenchContextKeyService service;
-	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, {}, false,
-		{ .gitOpenRepositoryCount = 1 }).status);
+	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .scm = { .gitOpenRepositoryCount = 1 } }).status);
 	EXPECT_EQ(Status::Succeeded, registry.Execute("git.stage", service.Snapshot()).status);
 	EXPECT_EQ("local", called);
 	EXPECT_EQ(Status::NotApplicable, registry.Execute("git.stash", service.Snapshot()).status);
 	for (const auto name : { "ssh-remote", "wsl" }) {
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-			{ .remoteName = name }, false, {}).status);
+			{ .editor = { .remoteName = name } }).status);
 		EXPECT_EQ(Status::NotApplicable, registry.Execute("git.stage", service.Snapshot()).status);
 		EXPECT_EQ(Status::Succeeded, registry.Execute("git.refresh", service.Snapshot()).status);
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-			{ .remoteName = name }, false, { .gitOpenRepositoryCount = 1 }).status);
+			{ .editor = { .remoteName = name }, .scm = { .gitOpenRepositoryCount = 1 } }).status);
 		const auto snapshot = service.Snapshot();
 		called.clear();
 		EXPECT_EQ(Status::NotApplicable, registry.Execute("git.clean", snapshot).status);
@@ -679,25 +757,27 @@ TEST(WorkbenchCommandRegistry, RemoteNameScopesLocalExecutorsAndTheLivePaletteTo
 	int calls{};
 	const auto run = [&] { ++calls; return WorkbenchCommandExecutionResult{ Status::Succeeded, {} }; };
 	const auto arguments = [&](std::string_view) { return run(); };
-	WorkbenchBuiltinCommandExecutors builtins;
-	builtins.openFolder = run;
-	builtins.save = run;
-	builtins.saveAs = run;
-	builtins.saveAll = run;
-	builtins.revert = run;
-	builtins.closeFolder = run;
-	builtins.closeActiveEditor = run;
-	builtins.newWindow = run;
-	builtins.debugCommand = arguments;
-	builtins.vscodeOpen = arguments;
-	builtins.vscodeDiff = arguments;
-	builtins.vscodeOpenFolder = arguments;
-	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterBuiltinCommands(std::move(builtins)).status);
-	WorkbenchGitCommandExecutors git;
-	git.refresh = run;
-	git.clone = run;
-	git.stage = arguments;
-	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterGitCommands(std::move(git)).status);
+	const WorkbenchBuiltinCommandExecutors builtins{
+		.openFolder = run,
+		.newWindow = run,
+		.save = run,
+		.saveAs = run,
+		.saveAll = run,
+		.revert = run,
+		.closeActiveEditor = run,
+		.closeFolder = run,
+		.debugCommand = arguments,
+		.vscodeDiff = arguments,
+		.vscodeOpen = arguments,
+		.vscodeOpenFolder = arguments,
+	};
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterBuiltinCommands(builtins).status);
+	const WorkbenchGitCommandExecutors git{
+		.clone = run,
+		.stage = arguments,
+		.refresh = run,
+	};
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterGitCommands(git).status);
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterTaskCommands({ .build = run }).status);
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterExplorerCommands({
 		.createFileFromExplorer = run, .createFolderFromExplorer = run,
@@ -709,8 +789,9 @@ TEST(WorkbenchCommandRegistry, RemoteNameScopesLocalExecutorsAndTheLivePaletteTo
 	for (const auto name : { "wsl", "ssh-remote" }) {
 		SCOPED_TRACE(name);
 		ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-			{ .hasActiveEditor = true, .activeEditorCanRevert = true, .debugState = "stopped", .remoteName = name },
-			false, { .gitOpenRepositoryCount = 1 }).status);
+			{ .editor = { .hasActiveEditor = true, .activeEditorCanRevert = true,
+				.debugState = "stopped", .remoteName = name },
+			  .scm = { .gitOpenRepositoryCount = 1 } }).status);
 		const auto context = service.Snapshot();
 		EXPECT_EQ(WorkbenchContextValue(std::string(name)), context.values.at("remoteName"));
 		const auto palette = workbench::editor::SearchRegisteredCommandPalette(registry, L"", {}, &context);
@@ -746,12 +827,11 @@ TEST(WorkbenchCommandRegistry, RemoteNameScopesLocalExecutorsAndTheLivePaletteTo
 		EXPECT_EQ(Status::Succeeded, registry.Execute(kCreateFolderFromExplorerCommandId, context).status);
 		EXPECT_EQ(Status::Succeeded, registry.Execute(kRefreshFilesExplorerCommandId, context).status);
 		EXPECT_EQ(Status::Succeeded, registry.Execute(kCollapseExplorerFoldersCommandId, context).status);
-		auto noRepository = context;
-		noRepository.values.insert_or_assign("gitOpenRepositoryCount", std::int64_t{0});
+		const auto noRepository = WithContextValues(context, { { "gitOpenRepositoryCount", std::int64_t{0} } });
 		EXPECT_EQ(Status::Succeeded, registry.Execute("git.refresh", noRepository).status);
 	}
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded,
-		service.SetCoreProjection({}, {}, { .hasActiveEditor = true }).status);
+		service.SetCoreProjection({}, {}, { .editor = { .hasActiveEditor = true } }).status);
 	const auto local = service.Snapshot();
 	EXPECT_EQ(WorkbenchContextValue(std::string()), local.values.at("remoteName"));
 	EXPECT_EQ(Status::Succeeded, registry.Execute("git.clone", local).status);
@@ -796,18 +876,18 @@ TEST(WorkbenchCommandRegistry, DebugCommandsDispatchStableIdsOnlyForApplicableSe
 	check("editor.debug.action.toggleBreakpoint", Status::Disabled);
 
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-		{ .hasActiveEditor = true, .debugState = "initializing" }).status);
+		{ .editor = { .hasActiveEditor = true, .debugState = "initializing" } }).status);
 	check("workbench.action.debug.start", Status::Disabled);
 	check("workbench.action.debug.stop", Status::Succeeded);
 	check("editor.debug.action.toggleBreakpoint", Status::Succeeded);
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-		{ .hasActiveEditor = true, .inDiffEditor = true, .debugState = "running" }).status);
+		{ .editor = { .hasActiveEditor = true, .inDiffEditor = true, .debugState = "running" } }).status);
 	check("editor.debug.action.toggleBreakpoint", Status::Disabled);
 	check("workbench.action.debug.start", Status::Succeeded);
 	check("workbench.action.debug.continue", Status::Disabled);
 	check("workbench.action.debug.restart", Status::Succeeded);
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {},
-		{ .debugState = "stopped" }).status);
+		{ .editor = { .debugState = "stopped" } }).status);
 	check("workbench.action.debug.continue", Status::Succeeded);
 	outcome = Status::Failed;
 	check("workbench.action.debug.stop", Status::Failed);
@@ -822,9 +902,9 @@ TEST(WorkbenchCommandPalette, DebugTitlesAndBindingsShareIdsWithoutLegacyAliases
 	WorkbenchCommandRegistry registry;
 	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.RegisterBuiltinCommands().status);
 	struct Expected {
-		std::string_view id;
-		std::string_view title;
-		std::uint32_t resource;
+		const std::string_view id;
+		const std::string_view title;
+		const std::uint32_t resource{};
 	};
 	constexpr Expected commands[] = {
 		{ "workbench.view.debug", "View: Show Run and Debug", STR_WORKBENCH_COMMAND_DEBUG_VIEW },
@@ -871,7 +951,7 @@ TEST(WorkbenchCommandRegistry, RevertRequiresAnEligibleFileAndCanReloadACleanEdi
 
 	WorkbenchContextKeyService service;
 	const auto execute = [&](workbench::commands::WorkbenchEditorCommandContext editor) {
-		EXPECT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, editor).status);
+		EXPECT_EQ(EWorkbenchContextMutationStatus::Succeeded, service.SetCoreProjection({}, {}, { .editor = editor }).status);
 		return registry.Execute(id, service.Snapshot()).status;
 	};
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Disabled, execute({}));
@@ -939,10 +1019,11 @@ TEST(WorkbenchCommandRegistry, OpenRecentRemainsEnabledForEmptyHistoryWhileOther
 		},
 	}).status);
 
-	auto empty = EnabledContext();
-	empty.values.insert_or_assign("workbenchState", std::string("empty"));
-	empty.values.insert_or_assign("workspaceFolderCount", std::int64_t{ 0 });
-	empty.values.insert_or_assign("editorHasActiveEditor", false);
+	const auto empty = WithContextValues(EnabledContext(), {
+		{ "workbenchState", std::string("empty") },
+		{ "workspaceFolderCount", std::int64_t{ 0 } },
+		{ "editorHasActiveEditor", false },
+	});
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::NotApplicable,
 		registry.Execute("workbench.action.openRecent", empty).status);
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Disabled,
@@ -956,8 +1037,7 @@ TEST(WorkbenchCommandRegistry, OpenRecentRemainsEnabledForEmptyHistoryWhileOther
 	EXPECT_EQ(0, closeFolderCalls);
 
 	for (const std::string_view state : { "folder", "workspace" }) {
-		auto nonEmpty = EnabledFileCommandContext(std::string(state));
-		nonEmpty.values.insert_or_assign("workbench.recentlyOpenedAvailable", false);
+		const auto nonEmpty = WithContextValues(EnabledFileCommandContext(std::string(state)), { { "workbench.recentlyOpenedAvailable", false } });
 		EXPECT_EQ(EWorkbenchCommandExecutionStatus::NotApplicable,
 			registry.Execute("workbench.action.openRecent", nonEmpty).status);
 		EXPECT_EQ(EWorkbenchCommandExecutionStatus::Succeeded,
@@ -989,19 +1069,15 @@ TEST(WorkbenchCommandRegistry, FileFunctionSourceAllocationsAndDynamicRangeDoNot
 TEST(WorkbenchContextKeyService, ProjectsWorkspaceAndEditorStateInTheSameImmutableSnapshot)
 {
 	WorkbenchLayoutStateSnapshot layout;
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Workspace;
 	const auto firstFolder = platform::uri::Uri::FromWindowsPath(L"C:\\workspace-one");
 	const auto secondFolder = platform::uri::Uri::FromWindowsPath(L"C:\\workspace-two");
-	ASSERT_TRUE(firstFolder.value.has_value());
-	ASSERT_TRUE(secondFolder.value.has_value());
-	workspace.folders = {
-		{ *firstFolder.value, L"" },
-		{ *secondFolder.value, L"" },
-	};
+	ASSERT_TRUE(firstFolder.Value().has_value());
+	ASSERT_TRUE(secondFolder.Value().has_value());
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Workspace,
+		std::nullopt, { { *firstFolder.Value(), L"" }, { *secondFolder.Value(), L"" } }, {} };
 
 	WorkbenchContextKeyService service;
-	const auto mutation = service.SetCoreProjection(layout, workspace, { true, true });
+	const auto mutation = service.SetCoreProjection(layout, workspace, { .editor = { true, true } });
 	const auto snapshot = service.Snapshot();
 
 	ASSERT_EQ(EWorkbenchContextMutationStatus::Succeeded, mutation.status);
@@ -1059,12 +1135,13 @@ TEST(WorkbenchCommandPalette, EnumeratesEveryRegisteredPaletteBindingAndDispatch
 	ASSERT_EQ(1U, idFiltered.size());
 	EXPECT_EQ("workbench.action.output.toggleOutput", idFiltered.front().id);
 
-	workbench::commands::WorkbenchCommandExecutionResult accepted;
+	std::optional<WorkbenchCommandExecutionResult> accepted;
 	EXPECT_TRUE(workbench::editor::DispatchRegisteredCommandPaletteSelection(registry,
 		L"sakura.test.nativePaletteCommand", [&registry, &accepted](std::string_view commandId) {
-			accepted = registry.Execute(commandId, EnabledContext());
+			accepted.emplace(registry.Execute(commandId, EnabledContext()));
 		}));
-	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Succeeded, accepted.status);
+	ASSERT_TRUE(accepted.has_value());
+	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Succeeded, accepted->status);
 	EXPECT_EQ(1, nativePaletteCalls);
 
 	std::string acceptedCommand;
@@ -1499,9 +1576,9 @@ TEST(WorkbenchCommandRegistry, TerminalCommandsRegisterPaletteOnlyAndDispatchThe
 TEST(WorkbenchCommandRegistry, TerminalCommandBatchDoesNotPartiallyRegisterOnConflict)
 {
 	WorkbenchCommandRegistry registry;
-	auto existing = SampleDescriptor(std::string(workbench::commands::kTerminalJoinCommandId));
-	existing.surfaceBindings[0].slotId = "existing.terminal.join.palette";
-	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.Register(std::move(existing)).status);
+	const auto existing = SampleDescriptor(std::string(workbench::commands::kTerminalJoinCommandId),
+		"existing.terminal.join.palette");
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.Register(existing).status);
 	const auto revision = registry.Revision();
 	EXPECT_EQ(EWorkbenchCommandRegistrationStatus::Conflict, registry.RegisterTerminalCommands().status);
 	EXPECT_EQ(revision, registry.Revision());
@@ -1524,6 +1601,103 @@ TEST(WorkbenchCommandRegistry, DuplicateAndExactOwnerGenerationDisposalAreTermin
 	EXPECT_FALSE(registry.Find("sakura.test.contributor.run").has_value());
 }
 
+TEST(WorkbenchCommandRegistry, SelfDisposalAndReuseResolveAllSurfacesToTheNewGeneration)
+{
+	static_assert(!std::is_copy_assignable_v<WorkbenchCommandDescriptor>);
+	static_assert(!std::is_copy_assignable_v<WorkbenchCommandExecutionResult>);
+	WorkbenchCommandRegistry registry;
+	const auto descriptor = [](const WorkbenchCommandOwner& owner, std::string id, std::string slot) {
+		return WorkbenchCommandDescriptor{
+			std::move(id), "Contributor", owner, "workbenchReady", "contributor.enabled",
+			EWorkbenchCommandExecutorTarget::Editor, {
+				{ EWorkbenchCommandSurface::Menu, slot, 1234 },
+				{ EWorkbenchCommandSurface::Keybinding, slot, 1234 },
+			},
+		};
+	};
+	const auto original = descriptor(kContributorGenerationOne, "test.invoke", "test.slot");
+	const auto replacement = descriptor(kContributorGenerationTwo, "test.invoke", "test.slot");
+	const auto first = registry.Register(original, [&] {
+		EXPECT_TRUE(registry.DisposeOwner(original.owner).Succeeded());
+		EXPECT_FALSE(registry.Find(original.id));
+		EXPECT_FALSE(registry.ResolveSurface(EWorkbenchCommandSurface::Menu, "test.slot"));
+		EXPECT_FALSE(registry.ResolveLegacyFunctionCode(1234));
+		EXPECT_TRUE(registry.Register(replacement, [] {
+			return WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Succeeded, "second" };
+		}).Succeeded());
+		return WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Succeeded, "first" };
+	});
+	ASSERT_TRUE(first.Succeeded());
+	const auto rejected = registry.Register(descriptor(kContributorGenerationTwo, "other.invoke", "other.slot"));
+	EXPECT_EQ(EWorkbenchCommandRegistrationStatus::Conflict, rejected.status);
+	EXPECT_EQ(first.revision, rejected.revision);
+	EXPECT_FALSE(registry.ResolveSurface(EWorkbenchCommandSurface::Menu, "other.slot"));
+	EXPECT_EQ("first", registry.Execute(original.id, EnabledContext()).Detail());
+	EXPECT_EQ(first.revision + 2, registry.Revision());
+	EXPECT_EQ(EWorkbenchCommandRegistrationStatus::NotApplicable, registry.DisposeOwner(original.owner).status);
+	const auto current = registry.Find(original.id);
+	ASSERT_TRUE(current);
+	EXPECT_EQ(replacement.owner, current->owner);
+	for (const auto surface : { EWorkbenchCommandSurface::Menu, EWorkbenchCommandSurface::Keybinding }) {
+		const auto slot = registry.ResolveSurface(surface, "test.slot");
+		ASSERT_TRUE(slot);
+		EXPECT_EQ(original.id, slot->commandId);
+	}
+	EXPECT_EQ(original.id, registry.ResolveLegacyFunctionCode(1234));
+	EXPECT_EQ("second", registry.Execute(original.id, EnabledContext()).Detail());
+}
+
+TEST(WorkbenchCommandRegistry, CallbackRetirementCanReadTheCommittedRevision)
+{
+	class Observer final {
+	public:
+		Observer(WorkbenchCommandRegistry& registry, std::optional<std::uint64_t>& observed)
+			: m_registry(registry), m_observed(observed) {}
+		~Observer() { m_observed.emplace(m_registry.Revision()); }
+	private:
+		WorkbenchCommandRegistry& m_registry;
+		std::optional<std::uint64_t>& m_observed;
+	};
+
+	std::optional<std::uint64_t> observed;
+	WorkbenchCommandRegistry registry;
+	ASSERT_TRUE(registry.Register(SampleDescriptor(), [observer = std::make_shared<Observer>(registry, observed)] {
+		return WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Succeeded, {} };
+	}).Succeeded());
+	EXPECT_FALSE(observed);
+	const auto disposed = registry.DisposeOwner(kContributorGenerationOne);
+	ASSERT_TRUE(disposed.Succeeded());
+	ASSERT_TRUE(observed);
+	EXPECT_EQ(disposed.revision, *observed);
+}
+
+TEST(WorkbenchCommandRegistry, CallbackCopyFailureIsTypedAndDoesNotConsumeRegistration)
+{
+	class Executor final {
+	public:
+		explicit Executor(bool& fail) : m_fail(fail) {}
+		Executor(const Executor& other) : m_fail(other.m_fail) {
+			if (std::exchange(m_fail, false)) throw 17;
+		}
+		WorkbenchCommandExecutionResult operator()() const {
+			return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
+		}
+	private:
+		bool& m_fail;
+	};
+
+	bool fail = false;
+	WorkbenchCommandRegistry registry;
+	const auto command = SampleDescriptor();
+	const auto registered = registry.Register(command, Executor(fail));
+	ASSERT_TRUE(registered.Succeeded());
+	fail = true;
+	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Failed, registry.Execute(command.id, EnabledContext()).status);
+	EXPECT_EQ(registered.revision, registry.Revision());
+	EXPECT_FALSE(fail);
+	EXPECT_TRUE(registry.Execute(command.id, EnabledContext()).Succeeded());
+}
+
 TEST(WorkbenchCommandRegistry, DisabledCommandNeverInvokesExecutorAndUnknownUnsupportedAndThrownAreTyped)
 {
 	WorkbenchCommandRegistry registry;
@@ -1534,8 +1708,7 @@ TEST(WorkbenchCommandRegistry, DisabledCommandNeverInvokesExecutorAndUnknownUnsu
 			return workbench::commands::WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Succeeded, {} };
 		}).status);
 
-	auto disabled = EnabledContext();
-	disabled.values.insert_or_assign("contributor.enabled", false);
+	const auto disabled = WithContextValues(EnabledContext(), { { "contributor.enabled", false } });
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Disabled, registry.Execute("sakura.test.contributor.run", disabled).status);
 	EXPECT_EQ(0, calls);
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::UnknownCommand, registry.Execute("missing.command", EnabledContext()).status);
@@ -1566,9 +1739,9 @@ TEST(WorkbenchCommandRegistry, DisabledCommandNeverInvokesExecutorAndUnknownUnsu
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Failed,
 		failedBuiltin.Execute("workbench.action.output.toggleOutput", EnabledContext()).status);
 
-	auto throwing = SampleDescriptor("sakura.test.contributor.throwing");
-	throwing.surfaceBindings[0].slotId = "sakura.test.contributor.throwing.palette";
-	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.Register(std::move(throwing), []() -> workbench::commands::WorkbenchCommandExecutionResult {
+	const auto throwing = SampleDescriptor("sakura.test.contributor.throwing",
+		"sakura.test.contributor.throwing.palette");
+	ASSERT_EQ(EWorkbenchCommandRegistrationStatus::Succeeded, registry.Register(throwing, []() -> workbench::commands::WorkbenchCommandExecutionResult {
 		throw std::runtime_error("test");
 	}).status);
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::Failed, registry.Execute("sakura.test.contributor.throwing", EnabledContext()).status);
@@ -1653,11 +1826,9 @@ namespace {
 
 WorkbenchContextKeySnapshot GitRepositoryContext()
 {
-	auto context = EnabledContext();
 	// `git.*` is gated on `gitOpenRepositoryCount != 0`, which the core context
 	// projection owns because this product's Git provider is native.
-	context.values.insert_or_assign("gitOpenRepositoryCount", std::int64_t{ 1 });
-	return context;
+	return WithContextValues(EnabledContext(), { { "gitOpenRepositoryCount", std::int64_t{ 1 } } });
 }
 
 WorkbenchCommandExecutionResult Succeeded()
@@ -1761,8 +1932,7 @@ TEST(WorkbenchCommandRegistry, AnUnboundGitCommandIsUnsupportedRatherThanASilent
 	}
 	// With the count published as zero the whole batch is out of scope, not
 	// merely disabled.
-	auto noRepository = EnabledContext();
-	noRepository.values.insert_or_assign("gitOpenRepositoryCount", std::int64_t{ 0 });
+	const auto noRepository = WithContextValues(EnabledContext(), { { "gitOpenRepositoryCount", std::int64_t{ 0 } } });
 	EXPECT_EQ(EWorkbenchCommandExecutionStatus::NotApplicable,
 		registry.Execute("git.stage", noRepository).status);
 
@@ -1979,6 +2149,24 @@ TEST(ApiCommandArguments, OpenNeedsOnlyItsResourceAndRefusesAnythingElse)
 	EXPECT_FALSE(ParseApiOpenArguments(R"(["a",{"override":1}])").has_value());
 	EXPECT_FALSE(ParseApiOpenArguments(R"(["a","b"])").has_value());
 	EXPECT_FALSE(ParseApiOpenArguments(R"(["a",{},"b","c"])").has_value());
+}
+
+TEST(ApiCommandArguments, EscapedLimitAndOmittedOptionsAreBoundedIndependently)
+{
+	std::string encoded;
+	for (std::size_t i = 0; i < workbench::commands::kMaximumApiCommandStringLength; ++i) {
+		encoded += R"(\u0061)";
+	}
+	const auto parsed = ParseApiOpenArguments("[  \"" + encoded + R"(",{"\u006fverride":false},"x"])");
+	ASSERT_TRUE(parsed);
+	EXPECT_EQ(workbench::commands::kMaximumApiCommandStringLength, parsed->resourceUri.size());
+	EXPECT_EQ(false, parsed->overrideEditor);
+	EXPECT_EQ(L"x", parsed->label);
+	EXPECT_FALSE(ParseApiOpenArguments(R"(["file",{} ,")" + encoded + R"(\u0061"])"));
+	EXPECT_FALSE(ParseApiDiffArguments(R"(["a","b",")" + encoded + R"(x"])"));
+	EXPECT_FALSE(ParseApiOpenArguments(R"(["file",{"override":true,"override":false}])"));
+	EXPECT_FALSE(ParseApiOpenArguments(R"(["file",{},])"));
+	EXPECT_FALSE(ParseApiDiffArguments(R"(["a","b",])"));
 }
 
 TEST(ApiCommandArguments, AnOverLongStringIsRefusedRatherThanTruncated)

@@ -6,6 +6,7 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "accessibility/CustomUiAutomationProvider.h"
 #include "theme/CThemeService.h"
 #include "workbench/editor/EmptyEditorSurfaceModel.h"
@@ -28,12 +29,12 @@ public:
 	using CommandCallback = std::function<void(std::string_view commandId)>;
 
 	explicit CEmptyEditorSurface(CommandCallback onCommand = {});
-	~CEmptyEditorSurface();
+	~CEmptyEditorSurface() override;
 	CEmptyEditorSurface(const CEmptyEditorSurface&) = delete;
 	CEmptyEditorSurface& operator=(const CEmptyEditorSurface&) = delete;
 
-	[[nodiscard]] bool Create(HWND parent, HINSTANCE instance);
-	[[nodiscard]] bool Create(HWND parent, HINSTANCE instance, CommandCallback onCommand);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, HINSTANCE instance);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, HINSTANCE instance, CommandCallback onCommand);
 	//! Safe to call repeatedly, including after its parent has already destroyed it.
 	void Destroy() noexcept;
 	void Layout(const RECT& bounds, unsigned int dpi);
@@ -46,14 +47,14 @@ public:
 	void SetActionEnabled(EmptyEditorSurfaceAction action, bool enabled) noexcept;
 	[[nodiscard]] bool Invoke(EmptyEditorSurfaceAction action) noexcept;
 	[[nodiscard]] bool PreTranslateMessage(MSG& message) noexcept;
-	[[nodiscard]] HWND GetHwnd() const noexcept { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_window; }
 	[[nodiscard]] bool IsVisible() const noexcept { return m_window != nullptr && ::IsWindowVisible(m_window) != FALSE; }
 	[[nodiscard]] const EmptyEditorSurfaceModel& GetModel() const noexcept { return m_model; }
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
-	[[nodiscard]] HWND AccessibilityWindow() const noexcept override { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle AccessibilityWindow() const noexcept override { return m_window; }
 	[[nodiscard]] std::shared_ptr<accessibility::CustomUiAutomationLifetime> AccessibilityLifetime() const noexcept override { return m_accessibilityLifetime; }
 	[[nodiscard]] std::wstring AccessibilityName() const override { return L"Sakura Editor NEXT"; }
 	[[nodiscard]] std::wstring AccessibilityAutomationId() const override { return L"Sakura.EmptyEditorSurface"; }
@@ -66,21 +67,21 @@ private:
 	[[nodiscard]] bool AccessibilityInvoke(int nodeId) noexcept override;
 	void AccessibilitySetFocus(int nodeId) noexcept override;
 
-	[[nodiscard]] LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+	[[nodiscard]] LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	void UpdateClientLayout(unsigned int dpi) noexcept;
 	void Paint() noexcept;
 	//! Draws the action rows into an already cleared device context.
 	void PaintContent(HDC target) noexcept;
 	void Invalidate() const noexcept;
 	[[nodiscard]] bool InvokeRequest(std::optional<EmptyEditorSurfaceAction> action) noexcept;
-	[[nodiscard]] bool HandleNavigationKey(WPARAM key) noexcept;
+	[[nodiscard]] bool HandleNavigationKey(cxx::WindowMessage::Word key) noexcept;
 	void SetHoverFromPoint(POINT point) noexcept;
 
 	EmptyEditorSurfaceModel m_model;
 	theme::ThemePalette m_palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont m_font;
 	CommandCallback m_onCommand;
-	HWND m_window = nullptr;
+	cxx::WindowMessage::Handle m_window = nullptr;
 	//! Module the window class and window were created from.
 	HINSTANCE m_instance = nullptr;
 	std::optional<EmptyEditorSurfaceAction> m_captureAction;

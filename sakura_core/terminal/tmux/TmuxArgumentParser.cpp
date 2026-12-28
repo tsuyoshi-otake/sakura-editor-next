@@ -9,14 +9,17 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
+#include <stdexcept>
+#include <utility>
 
 namespace terminal::tmux {
 namespace {
 
 struct CommandName final {
-	std::string_view name;
-	TmuxCommandKind kind;
-	std::string_view canonical;
+	const std::string_view name;
+	const TmuxCommandKind kind;
+	const std::string_view canonical;
 };
 
 constexpr std::array kCommandNames{
@@ -55,19 +58,16 @@ constexpr std::array kCommandNames{
 
 [[nodiscard]] bool IsControlFree(std::string_view value) noexcept
 {
-	for (const auto ch : value) {
+	return std::none_of(value.begin(), value.end(), [](char ch) noexcept {
 		const auto byte = static_cast<unsigned char>(ch);
-		if (byte == 0 || byte < 0x20 || byte == 0x7f) return false;
-	}
-	return true;
+		return byte < 0x20 || byte == 0x7f;
+	});
 }
 
-[[nodiscard]] TmuxParseResult Error(TmuxParseCode code, std::string_view diagnostic) noexcept
+template<std::size_t N>
+[[nodiscard]] TmuxParseResult Error(TmuxParseCode code, const char (&diagnostic)[N]) noexcept
 {
-	TmuxParseResult result;
-	result.code = code;
-	result.diagnosticCode.assign(diagnostic.data(), diagnostic.size());
-	return result;
+	return { code, std::string_view(diagnostic, N - 1) };
 }
 
 [[nodiscard]] bool IsOption(std::string_view token) noexcept
@@ -76,7 +76,7 @@ constexpr std::array kCommandNames{
 }
 
 [[nodiscard]] bool ReadOptionValue(const std::vector<std::string>& argv, std::size_t& index,
-	std::string_view token, std::string_view shortName, std::optional<std::string>& value) noexcept
+	std::string_view token, std::string_view shortName, std::optional<std::string>& value)
 {
 	if (token == shortName) {
 		if (++index >= argv.size()) return false;
@@ -92,7 +92,7 @@ constexpr std::array kCommandNames{
 
 [[nodiscard]] bool ReadOptionValue(const std::vector<std::string>& argv, std::size_t& index,
 	std::string_view token, std::string_view shortName, std::optional<std::string>& value,
-	bool& matched) noexcept
+	bool& matched)
 {
 	if (token == shortName || (token.size() > shortName.size() && token.substr(0, shortName.size()) == shortName)) {
 		matched = true;
@@ -110,55 +110,43 @@ constexpr std::array kCommandNames{
 	return false;
 }
 
-[[nodiscard]] bool SetClusterFlags(std::string_view token, std::string_view allowed, TmuxCommand& command) noexcept
+} // namespace
+
+bool TmuxCommand::SetClusterFlags(std::string_view token, std::string_view allowed) noexcept
 {
 	if (token.size() < 3 || token.front() != '-' || token[1] == '-') return false;
 	for (const auto ch : token.substr(1)) {
 		if (allowed.find(ch) == std::string_view::npos) return false;
 		switch (ch) {
-		case 'a': command.all = true; break;
-		case 'd': command.detached = true; break;
-		case 'h': command.horizontal = true; break;
-		case 'v': command.vertical = true; break;
-		case 'j': command.joinWrapped = true; break;
-		case 'J': command.joinWrapped = true; break;
-		case 'l': command.literal = true; break;
-		case 'p': command.print = true; break;
-		case 'P': command.printResult = true; break;
-		case 's': command.sessionsOnly = true; break;
-		case 'S': command.signal = true; break;
-		case 'L': command.lock = true; break;
-		case 'U': command.unlock = true; break;
+		case 'a': m_all = true; break;
+		case 'd': m_detached = true; break;
+		case 'h': m_horizontal = true; break;
+		case 'v': m_vertical = true; break;
+		case 'j': m_joinWrapped = true; break;
+		case 'J': m_joinWrapped = true; break;
+		case 'l': m_literal = true; break;
+		case 'p': m_print = true; break;
+		case 'P': m_printResult = true; break;
+		case 's': m_sessionsOnly = true; break;
+		case 'S': m_signal = true; break;
+		case 'L': m_lock = true; break;
+		case 'U': m_unlock = true; break;
 		default: return false;
 		}
 	}
 	return true;
 }
 
-[[nodiscard]] bool IsNamedKeyCandidate(std::string_view value) noexcept
+TmuxParseResult TmuxCommand::ParseCommandOptions(const std::vector<std::string>& argv)
 {
-	static constexpr std::array names{
-		"Enter", "Escape", "Tab", "BSpace", "Space", "Up", "Down", "Left", "Right",
-		"Home", "End", "PageUp", "PageDown", "Insert", "Delete",
-		"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-	};
-	if (std::find(names.begin(), names.end(), value) != names.end()) return true;
-	return value.size() == 3 && value[0] == 'C' && value[1] == '-' &&
-		((value[2] >= 'a' && value[2] <= 'z') || value[2] == '@' || value[2] == '[' ||
-			value[2] == '\\' || value[2] == ']' || value[2] == '^' || value[2] == '_' || value[2] == '?');
-}
-
-[[nodiscard]] TmuxParseResult ParseCommandOptions(const std::vector<std::string>& argv,
-	TmuxCommand& command) noexcept
-{
-	const auto kind = command.kind;
+	const auto kind = m_kind;
 	bool operandsOnly = false;
 	for (std::size_t index = 1; index < argv.size(); ++index) {
 		const auto& token = argv[index];
 		if (!IsControlFree(token)) return Error(TmuxParseCode::InvalidUsage, "invalid-argument");
 		if (operandsOnly || !IsOption(token)) {
 			if (token == ";") return Error(TmuxParseCode::UnsupportedSurface, "command-list-unsupported");
-			command.operands.push_back(token);
+			m_operands.push_back(token);
 			continue;
 		}
 		if (token == "--") {
@@ -172,88 +160,88 @@ constexpr std::array kCommandNames{
 		case TmuxCommandKind::ListPanes:
 		case TmuxCommandKind::ListSessions:
 		case TmuxCommandKind::ListWindows:
-			if (kind == TmuxCommandKind::ListPanes && SetClusterFlags(token, "as", command)) break;
-			if (kind == TmuxCommandKind::ListWindows && SetClusterFlags(token, "a", command)) break;
-			if (ReadOptionValue(argv, index, token, "-F", command.format, matched) && matched) break;
+			if (kind == TmuxCommandKind::ListPanes && SetClusterFlags(token, "as")) break;
+			if (kind == TmuxCommandKind::ListWindows && SetClusterFlags(token, "a")) break;
+			if (ReadOptionValue(argv, index, token, "-F", m_format, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-format");
-			if (ReadOptionValue(argv, index, token, "-f", command.filter, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-f", m_filter, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-filter");
 			if (kind != TmuxCommandKind::ListSessions
-				&& ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+				&& ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
-			if (kind == TmuxCommandKind::ListWindows && SetFlag(token, "-a", command.all)) break;
-			if (kind == TmuxCommandKind::ListPanes && SetFlag(token, "-a", command.all)) break;
-			if (kind == TmuxCommandKind::ListPanes && SetFlag(token, "-s", command.sessionsOnly)) break;
+			if (kind == TmuxCommandKind::ListWindows && SetFlag(token, "-a", m_all)) break;
+			if (kind == TmuxCommandKind::ListPanes && SetFlag(token, "-a", m_all)) break;
+			if (kind == TmuxCommandKind::ListPanes && SetFlag(token, "-s", m_sessionsOnly)) break;
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::SendKeys:
-			if (ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
-			if (ReadOptionValue(argv, index, token, "-N", command.length, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-N", m_length, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-repeat");
-			if (SetFlag(token, "-l", command.literal)) break;
-			if (SetClusterFlags(token, "l", command)) break;
+			if (SetFlag(token, "-l", m_literal)) break;
+			if (SetClusterFlags(token, "l")) break;
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::CapturePane:
-			if (SetClusterFlags(token, "pJ", command)) break;
-			if (SetFlag(token, "-p", command.print)) break;
-			if (SetFlag(token, "-J", command.joinWrapped)) break;
-			if (ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+			if (SetClusterFlags(token, "pJ")) break;
+			if (SetFlag(token, "-p", m_print)) break;
+			if (SetFlag(token, "-J", m_joinWrapped)) break;
+			if (ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
-			if (ReadOptionValue(argv, index, token, "-S", command.startLine, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-S", m_startLine, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-start");
-			if (ReadOptionValue(argv, index, token, "-E", command.endLine, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-E", m_endLine, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-end");
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::DisplayMessage:
-			if (SetClusterFlags(token, "p", command)) break;
-			if (SetFlag(token, "-p", command.print)) break;
-			if (ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+			if (SetClusterFlags(token, "p")) break;
+			if (SetFlag(token, "-p", m_print)) break;
+			if (ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
-			if (ReadOptionValue(argv, index, token, "-F", command.format, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-F", m_format, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-format");
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::NewSession:
-			if (SetClusterFlags(token, "d", command)) break;
-			if (SetFlag(token, "-d", command.detached)) break;
-			if (ReadOptionValue(argv, index, token, "-s", command.sessionName, matched) && matched) break;
+			if (SetClusterFlags(token, "d")) break;
+			if (SetFlag(token, "-d", m_detached)) break;
+			if (ReadOptionValue(argv, index, token, "-s", m_sessionName, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-session-name");
-			if (ReadOptionValue(argv, index, token, "-c", command.directory, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-c", m_directory, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-directory");
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::NewWindow:
-			if (SetClusterFlags(token, "dP", command)) break;
-			if (SetFlag(token, "-d", command.detached)) break;
-			if (SetFlag(token, "-P", command.printResult)) break;
-			if (ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+			if (SetClusterFlags(token, "dP")) break;
+			if (SetFlag(token, "-d", m_detached)) break;
+			if (SetFlag(token, "-P", m_printResult)) break;
+			if (ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
-			if (ReadOptionValue(argv, index, token, "-n", command.windowName, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-n", m_windowName, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-window-name");
-			if (ReadOptionValue(argv, index, token, "-c", command.directory, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-c", m_directory, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-directory");
-			if (ReadOptionValue(argv, index, token, "-F", command.format, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-F", m_format, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-format");
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::SplitWindow:
-			if (SetClusterFlags(token, "hvdP", command)) break;
-			if (SetFlag(token, "-h", command.horizontal)) break;
-			if (SetFlag(token, "-v", command.vertical)) break;
-			if (SetFlag(token, "-d", command.detached)) break;
-			if (SetFlag(token, "-P", command.printResult)) break;
-			if (ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+			if (SetClusterFlags(token, "hvdP")) break;
+			if (SetFlag(token, "-h", m_horizontal)) break;
+			if (SetFlag(token, "-v", m_vertical)) break;
+			if (SetFlag(token, "-d", m_detached)) break;
+			if (SetFlag(token, "-P", m_printResult)) break;
+			if (ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
-			if (ReadOptionValue(argv, index, token, "-c", command.directory, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-c", m_directory, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-directory");
-			if (ReadOptionValue(argv, index, token, "-l", command.length, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-l", m_length, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-length");
-			if (ReadOptionValue(argv, index, token, "-p", command.percentage, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-p", m_percentage, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-percentage");
-			if (ReadOptionValue(argv, index, token, "-F", command.format, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-F", m_format, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-format");
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
@@ -263,37 +251,37 @@ constexpr std::array kCommandNames{
 		case TmuxCommandKind::KillPane:
 		case TmuxCommandKind::KillWindow:
 		case TmuxCommandKind::KillSession:
-			if (ReadOptionValue(argv, index, token, "-t", command.target, matched) && matched) break;
+			if (ReadOptionValue(argv, index, token, "-t", m_target, matched) && matched) break;
 			if (matched) return Error(TmuxParseCode::InvalidUsage, "missing-target");
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 
 		case TmuxCommandKind::WaitFor:
-			if (SetClusterFlags(token, "SLU", command)) break;
-			if (SetFlag(token, "-S", command.signal)) break;
-			if (SetFlag(token, "-L", command.lock)) break;
-			if (SetFlag(token, "-U", command.unlock)) break;
+			if (SetClusterFlags(token, "SLU")) break;
+			if (SetFlag(token, "-S", m_signal)) break;
+			if (SetFlag(token, "-L", m_lock)) break;
+			if (SetFlag(token, "-U", m_unlock)) break;
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 		case TmuxCommandKind::Version:
 			return Error(TmuxParseCode::UnsupportedSurface, "unsupported-option");
 		}
 	}
-	if (command.signal && (command.lock || command.unlock) || command.lock && command.unlock) {
+	if (m_signal && (m_lock || m_unlock) || m_lock && m_unlock) {
 		return Error(TmuxParseCode::InvalidUsage, "conflicting-wait-operation");
 	}
-	if (command.kind == TmuxCommandKind::CapturePane && !command.print) {
+	if (m_kind == TmuxCommandKind::CapturePane && !m_print) {
 		return Error(TmuxParseCode::UnsupportedSurface, "capture-print-required");
 	}
-	if (command.kind == TmuxCommandKind::DisplayMessage && !command.print) {
+	if (m_kind == TmuxCommandKind::DisplayMessage && !m_print) {
 		return Error(TmuxParseCode::UnsupportedSurface, "display-print-required");
 	}
-	if (command.kind == TmuxCommandKind::NewSession && !command.detached) {
+	if (m_kind == TmuxCommandKind::NewSession && !m_detached) {
 		return Error(TmuxParseCode::UnsupportedSurface, "attach-unsupported");
 	}
-	if (command.kind == TmuxCommandKind::SplitWindow && command.horizontal && command.vertical) {
+	if (m_kind == TmuxCommandKind::SplitWindow && m_horizontal && m_vertical) {
 		return Error(TmuxParseCode::InvalidUsage, "conflicting-orientation");
 	}
-	if (command.kind == TmuxCommandKind::SendKeys && command.length) {
-		const auto& value = *command.length;
+	if (m_kind == TmuxCommandKind::SendKeys && m_length) {
+		const auto& value = *m_length;
 		if (value.empty() || value.size() > 3 || value.find_first_not_of("0123456789") != std::string::npos) {
 			return Error(TmuxParseCode::InvalidUsage, "invalid-repeat");
 		}
@@ -302,33 +290,34 @@ constexpr std::array kCommandNames{
 		if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
 			return Error(TmuxParseCode::InvalidUsage, "invalid-repeat");
 		}
-		command.repeatCount = repeat;
+		m_repeatCount = repeat;
 	}
-	if (command.kind == TmuxCommandKind::WaitFor) {
-		if (command.operands.size() != 1 || command.operands.front().empty()) {
+	if (m_kind == TmuxCommandKind::WaitFor) {
+		if (m_operands.size() != 1 || m_operands.front().empty()) {
 			return Error(TmuxParseCode::InvalidUsage, "missing-channel");
 		}
-		command.channel = command.operands.front();
-		command.operands.clear();
+		m_channel = m_operands.front();
+		m_operands.clear();
 	}
-	if (command.kind == TmuxCommandKind::SendKeys && !command.literal) {
-		for (const auto& operand : command.operands) {
-			if (!IsNamedKeyCandidate(operand) && operand.empty()) return Error(TmuxParseCode::InvalidUsage, "empty-key");
-		}
+	if (m_kind == TmuxCommandKind::SendKeys && !m_literal &&
+		std::any_of(m_operands.begin(), m_operands.end(), [](const auto& operand) { return operand.empty(); })) {
+		return Error(TmuxParseCode::InvalidUsage, "empty-key");
 	}
 	return { TmuxParseCode::Succeeded, {} };
 }
 
-} // namespace
-
 TmuxParseResult ParseTmuxArguments(const std::vector<std::string>& argv, TmuxCommand& command) noexcept
 {
+	// Allocating helpers unwind to this boundary. A rejected option must not
+	// expose an actionable prefix or retain operands from an earlier parse.
+	command = {};
 	try {
-		command = {};
 		if (argv.empty()) return Error(TmuxParseCode::InvalidUsage, "missing-command");
+		TmuxCommand staged;
 		if (argv.size() == 1 && argv.front() == "-V") {
-			command.kind = TmuxCommandKind::Version;
-			command.canonicalName = "-V";
+			staged.m_kind = TmuxCommandKind::Version;
+			staged.m_canonicalName = "-V";
+			command = std::move(staged);
 			return { TmuxParseCode::Succeeded, {} };
 		}
 		if (argv.front().empty() || argv.front().front() == '-') {
@@ -337,12 +326,15 @@ TmuxParseResult ParseTmuxArguments(const std::vector<std::string>& argv, TmuxCom
 		const auto found = std::find_if(kCommandNames.begin(), kCommandNames.end(),
 			[&argv](const auto& item) { return item.name == argv.front(); });
 		if (found == kCommandNames.end()) return Error(TmuxParseCode::UnsupportedSurface, "unknown-command");
-		command.kind = found->kind;
-		command.canonicalName.assign(found->canonical.data(), found->canonical.size());
-		return ParseCommandOptions(argv, command);
-	} catch (...) {
-		command = {};
-		return Error(TmuxParseCode::InvalidUsage, "internal-error");
+		staged.m_kind = found->kind;
+		staged.m_canonicalName.assign(found->canonical.data(), found->canonical.size());
+		const auto parsed = staged.ParseCommandOptions(argv);
+		if (parsed.code == TmuxParseCode::Succeeded) command = std::move(staged);
+		return parsed;
+	} catch (const std::bad_alloc&) {
+		return { TmuxParseCode::InvalidUsage, "internal-error" };
+	} catch (const std::length_error&) {
+		return { TmuxParseCode::InvalidUsage, "internal-error" };
 	}
 }
 

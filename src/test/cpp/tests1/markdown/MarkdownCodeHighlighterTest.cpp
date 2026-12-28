@@ -18,8 +18,8 @@ namespace {
 
 bool HasKind(const CodeHighlightResult& result, CodeTokenKind kind)
 {
-	return std::any_of(result.tokens.begin(), result.tokens.end(),
-		[kind](const CodeHighlightToken& token) { return token.kind == kind; });
+	return std::any_of(result.Tokens().begin(), result.Tokens().end(),
+		[kind](const CodeHighlightToken& token) { return token.Kind() == kind; });
 }
 
 bool HasTokenText(
@@ -28,30 +28,42 @@ bool HasTokenText(
 	CodeTokenKind kind,
 	std::wstring_view text)
 {
-	return std::any_of(result.tokens.begin(), result.tokens.end(),
+	return std::any_of(result.Tokens().begin(), result.Tokens().end(),
 		[=](const CodeHighlightToken& token) {
-			return token.kind == kind
-				&& source.substr(token.start, token.length) == text;
+			return token.Kind() == kind
+				&& source.substr(token.Start(), token.Length()) == text;
 		});
 }
 
 void ExpectValidTokens(const CodeHighlightResult& result, std::size_t sourceLength)
 {
 	std::size_t previousEnd = 0;
-	for (const auto& token : result.tokens) {
-		EXPECT_GT(token.length, 0U);
-		EXPECT_GE(token.start, previousEnd);
-		EXPECT_LE(token.start, sourceLength);
-		EXPECT_LE(token.length, sourceLength - std::min(token.start, sourceLength));
-		previousEnd = token.start + token.length;
+	for (const auto& token : result.Tokens()) {
+		EXPECT_GT(token.Length(), 0U);
+		EXPECT_GE(token.Start(), previousEnd);
+		EXPECT_LE(token.Start(), sourceLength);
+		EXPECT_LE(token.Length(), sourceLength - std::min(token.Start(), sourceLength));
+		previousEnd = token.Start() + token.Length();
 	}
+}
+
+TEST(MarkdownCodeHighlighter, TokenIdentityIncludesKindAndCompleteSourceExtent)
+{
+	const CodeHighlightToken token{ CodeTokenKind::Keyword, 2, 3 };
+	EXPECT_EQ(5u, token.End());
+	EXPECT_EQ(token, (CodeHighlightToken{ CodeTokenKind::Keyword, 2, 3 }));
+	EXPECT_NE(token, (CodeHighlightToken{ CodeTokenKind::Type, 2, 3 }));
+	EXPECT_NE(token, (CodeHighlightToken{ CodeTokenKind::Keyword, 1, 4 }));
+	EXPECT_NE(token, (CodeHighlightToken{ CodeTokenKind::Keyword, 2, 4 }));
+	constexpr auto last = (std::numeric_limits<std::size_t>::max)();
+	EXPECT_EQ(last, (CodeHighlightToken{ CodeTokenKind::Keyword, last - 1, 3 }).End());
 }
 
 TEST(MarkdownCodeHighlighter, NormalizesFenceLanguageAliases)
 {
 	struct AliasFixture {
-		std::wstring_view input;
-		std::wstring_view expected;
+		const std::wstring_view input;
+		const std::wstring_view expected;
 	};
 	constexpr std::array fixtures{
 		AliasFixture{L" shell ", L"sh"},
@@ -78,44 +90,48 @@ TEST(MarkdownCodeHighlighter, NormalizesFenceLanguageAliases)
 TEST(MarkdownCodeHighlighter, HighlightsEverySupportedNativeLanguageFixture)
 {
 	struct SyntaxFixture {
-		std::wstring_view language;
-		std::wstring_view source;
-		std::array<CodeTokenKind, 3> expectedKinds;
+		constexpr SyntaxFixture(std::wstring_view languageId, std::wstring_view code,
+			CodeTokenKind first, CodeTokenKind second, CodeTokenKind third) noexcept
+			: language(languageId), source(code), expectedKinds{ first, second, third } {}
+		const std::wstring_view language;
+		const std::wstring_view source;
+		const std::array<CodeTokenKind, 3> expectedKinds;
 	};
 	constexpr std::array fixtures{
 		SyntaxFixture{L"c", L"int value = 1; // note",
-			{CodeTokenKind::Type, CodeTokenKind::Number, CodeTokenKind::Comment}},
+			CodeTokenKind::Type, CodeTokenKind::Number, CodeTokenKind::Comment},
 		SyntaxFixture{L"cpp", L"class Item { const char* value = \"x\"; };",
-			{CodeTokenKind::Keyword, CodeTokenKind::Type, CodeTokenKind::String}},
+			CodeTokenKind::Keyword, CodeTokenKind::Type, CodeTokenKind::String},
 		SyntaxFixture{L"cs", L"string Value() { return @\"x\"; }",
-			{CodeTokenKind::Type, CodeTokenKind::Keyword, CodeTokenKind::String}},
+			CodeTokenKind::Type, CodeTokenKind::Keyword, CodeTokenKind::String},
 		SyntaxFixture{L"js", L"const ready = true; // note",
-			{CodeTokenKind::Keyword, CodeTokenKind::Literal, CodeTokenKind::Comment}},
+			CodeTokenKind::Keyword, CodeTokenKind::Literal, CodeTokenKind::Comment},
 		SyntaxFixture{L"ts", L"interface Item { value: number; enabled: false; }",
-			{CodeTokenKind::Keyword, CodeTokenKind::Type, CodeTokenKind::Literal}},
+			CodeTokenKind::Keyword, CodeTokenKind::Type, CodeTokenKind::Literal},
 		SyntaxFixture{L"jsx", L"<Button title=\"x\">{true}</Button>",
-			{CodeTokenKind::Tag, CodeTokenKind::Attribute, CodeTokenKind::String}},
+			CodeTokenKind::Tag, CodeTokenKind::Attribute, CodeTokenKind::String},
 		SyntaxFixture{L"json", L"{ \"ready\": true, \"count\": 1 }",
-			{CodeTokenKind::String, CodeTokenKind::Literal, CodeTokenKind::Number}},
+			CodeTokenKind::String, CodeTokenKind::Literal, CodeTokenKind::Number},
 		SyntaxFixture{L"python", L"def value():\n    return \"x\" # note",
-			{CodeTokenKind::Keyword, CodeTokenKind::String, CodeTokenKind::Comment}},
+			CodeTokenKind::Keyword, CodeTokenKind::String, CodeTokenKind::Comment},
 		SyntaxFixture{L"sh", L"if [ \"$value\" ]; then echo ok; fi # note",
-			{CodeTokenKind::Keyword, CodeTokenKind::String, CodeTokenKind::Comment}},
+			CodeTokenKind::Keyword, CodeTokenKind::String, CodeTokenKind::Comment},
 		SyntaxFixture{L"powershell", L"function Test { $value = \"x\" # note\n}",
-			{CodeTokenKind::Keyword, CodeTokenKind::Variable, CodeTokenKind::Comment}},
+			CodeTokenKind::Keyword, CodeTokenKind::Variable, CodeTokenKind::Comment},
 		SyntaxFixture{L"css", L".item { color: #fff; width: 10px; }",
-			{CodeTokenKind::Attribute, CodeTokenKind::Literal, CodeTokenKind::Number}},
+			CodeTokenKind::Attribute, CodeTokenKind::Literal, CodeTokenKind::Number},
 		SyntaxFixture{L"html", L"<div class=\"x\">&amp;</div><!-- note -->",
-			{CodeTokenKind::Tag, CodeTokenKind::Attribute, CodeTokenKind::Comment}},
+			CodeTokenKind::Tag, CodeTokenKind::Attribute, CodeTokenKind::Comment},
 		SyntaxFixture{L"markdown", L"# Title\nUse **bold**, [link](a.md), and `code`.",
-			{CodeTokenKind::Heading, CodeTokenKind::Link, CodeTokenKind::Code}},
+			CodeTokenKind::Heading, CodeTokenKind::Link, CodeTokenKind::Code},
 	};
 
 	for (const auto& fixture : fixtures) {
 		const auto result = HighlightMarkdownCode(fixture.language, fixture.source);
-		EXPECT_EQ(CodeHighlightTerminalState::Completed, result.terminalState)
+		EXPECT_EQ(fixture.language, result.Language());
+		EXPECT_EQ(CodeHighlightTerminalState::Completed, result.TerminalState())
 			<< "language=" << testing::PrintToString(fixture.language);
-		EXPECT_EQ(fixture.source.size(), result.scannedLength);
+		EXPECT_EQ(fixture.source.size(), result.ScannedLength());
 		ExpectValidTokens(result, fixture.source.size());
 		for (const auto kind : fixture.expectedKinds) {
 			EXPECT_TRUE(HasKind(result, kind))
@@ -125,8 +141,8 @@ TEST(MarkdownCodeHighlighter, HighlightsEverySupportedNativeLanguageFixture)
 	}
 
 	const auto plain = HighlightMarkdownCode(L"plain", L"int value = 1;");
-	EXPECT_EQ(CodeHighlightTerminalState::Completed, plain.terminalState);
-	EXPECT_TRUE(plain.tokens.empty());
+	EXPECT_EQ(CodeHighlightTerminalState::Completed, plain.TerminalState());
+	EXPECT_TRUE(plain.Tokens().empty());
 }
 
 TEST(MarkdownCodeHighlighter, ReportsUtf16OffsetsWithoutChangingInput)
@@ -141,11 +157,11 @@ TEST(MarkdownCodeHighlighter, ReportsUtf16OffsetsWithoutChangingInput)
 
 	EXPECT_EQ(original, source);
 	EXPECT_TRUE(HasTokenText(result, source, CodeTokenKind::Type, L"int"));
-	const auto type = std::find_if(result.tokens.begin(), result.tokens.end(),
-		[](const CodeHighlightToken& token) { return token.kind == CodeTokenKind::Type; });
-	ASSERT_NE(result.tokens.end(), type);
-	EXPECT_EQ(3U, type->start);
-	EXPECT_EQ(3U, type->length);
+	const auto type = std::find_if(result.Tokens().begin(), result.Tokens().end(),
+		[](const CodeHighlightToken& token) { return token.Kind() == CodeTokenKind::Type; });
+	ASSERT_NE(result.Tokens().end(), type);
+	EXPECT_EQ(3U, type->Start());
+	EXPECT_EQ(3U, type->Length());
 	ExpectValidTokens(result, source.size());
 }
 
@@ -153,20 +169,20 @@ TEST(MarkdownCodeHighlighter, UnterminatedQuotesAndCommentsReachExplicitTerminal
 {
 	const std::wstring cppString = L"const char* value = \"unterminated";
 	const auto stringResult = HighlightMarkdownCode(L"cpp", cppString);
-	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedString, stringResult.terminalState);
-	EXPECT_EQ(cppString.size(), stringResult.scannedLength);
+	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedString, stringResult.TerminalState());
+	EXPECT_EQ(cppString.size(), stringResult.ScannedLength());
 	EXPECT_TRUE(HasKind(stringResult, CodeTokenKind::String));
 
 	const std::wstring cComment = L"/* unterminated";
 	const auto commentResult = HighlightMarkdownCode(L"c", cComment);
-	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedComment, commentResult.terminalState);
-	EXPECT_EQ(cComment.size(), commentResult.scannedLength);
+	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedComment, commentResult.TerminalState());
+	EXPECT_EQ(cComment.size(), commentResult.ScannedLength());
 	EXPECT_TRUE(HasKind(commentResult, CodeTokenKind::Comment));
 
 	const std::wstring powershellComment = L"<# unterminated";
 	const auto powershellResult = HighlightMarkdownCode(L"powershell", powershellComment);
-	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedComment, powershellResult.terminalState);
-	EXPECT_EQ(powershellComment.size(), powershellResult.scannedLength);
+	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedComment, powershellResult.TerminalState());
+	EXPECT_EQ(powershellComment.size(), powershellResult.ScannedLength());
 }
 
 TEST(MarkdownCodeHighlighter, TokenLimitIsBoundedAndStillScansToTheEnd)
@@ -179,10 +195,16 @@ TEST(MarkdownCodeHighlighter, TokenLimitIsBoundedAndStillScansToTheEnd)
 
 	const auto result = HighlightMarkdownCode(L"cpp", source, maximumTokens);
 
-	EXPECT_EQ(CodeHighlightTerminalState::TokenLimitReached, result.terminalState);
-	EXPECT_LE(result.tokens.size(), maximumTokens);
-	EXPECT_EQ(source.size(), result.scannedLength);
+	EXPECT_EQ(CodeHighlightTerminalState::TokenLimitReached, result.TerminalState());
+	EXPECT_LE(result.Tokens().size(), maximumTokens);
+	EXPECT_EQ(source.size(), result.ScannedLength());
 	ExpectValidTokens(result, source.size());
+
+	const auto noTokens = HighlightMarkdownCode(L"cpp", source, 0);
+	EXPECT_TRUE(noTokens.Tokens().empty());
+	EXPECT_EQ(CodeHighlightTerminalState::TokenLimitReached, noTokens.TerminalState());
+	EXPECT_EQ(source.size(), noTokens.ScannedLength());
+	EXPECT_GT(noTokens.WorkUnits(), 0U);
 }
 
 TEST(MarkdownCodeHighlighter, MaliciousLongLinesRemainLinearAndTerminate)
@@ -191,19 +213,19 @@ TEST(MarkdownCodeHighlighter, MaliciousLongLinesRemainLinearAndTerminate)
 	const std::wstring unmatchedLinks(length, L'[');
 	const auto markdownResult = HighlightMarkdownCode(L"markdown", unmatchedLinks, 64);
 	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedConstruct,
-		markdownResult.terminalState);
-	EXPECT_EQ(unmatchedLinks.size(), markdownResult.scannedLength);
-	EXPECT_LE(markdownResult.workUnits, unmatchedLinks.size() * 8 + 128);
-	EXPECT_LE(markdownResult.tokens.size(), 64U);
+		markdownResult.TerminalState());
+	EXPECT_EQ(unmatchedLinks.size(), markdownResult.ScannedLength());
+	EXPECT_LE(markdownResult.WorkUnits(), unmatchedLinks.size() * 8 + 128);
+	EXPECT_LE(markdownResult.Tokens().size(), 64U);
 
 	std::wstring unterminatedString;
 	unterminatedString.reserve(length);
 	unterminatedString.push_back(L'"');
 	unterminatedString.append(length - 1, L'x');
 	const auto stringResult = HighlightMarkdownCode(L"cpp", unterminatedString, 64);
-	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedString, stringResult.terminalState);
-	EXPECT_EQ(unterminatedString.size(), stringResult.scannedLength);
-	EXPECT_LE(stringResult.workUnits, unterminatedString.size() * 8 + 128);
+	EXPECT_EQ(CodeHighlightTerminalState::UnterminatedString, stringResult.TerminalState());
+	EXPECT_EQ(unterminatedString.size(), stringResult.ScannedLength());
+	EXPECT_LE(stringResult.WorkUnits(), unterminatedString.size() * 8 + 128);
 }
 
 } // namespace

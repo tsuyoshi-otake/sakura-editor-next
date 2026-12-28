@@ -8,41 +8,25 @@
 
 #include "workbench/editor/EditorCoreService.h"
 
+#include "platform/foundation/ChangeNotifications.h"
+#include "workbench/editor/DocumentRegistry.h"
+#include "workbench/editor/EditorGroupModel.h"
+
+#include <iterator>
 #include <algorithm>
-#include <atomic>
+#include <deque>
+#include <exception>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <type_traits>
 #include <string_view>
 #include <utility>
 
 namespace workbench::editor {
 namespace {
-
-struct SubscriptionSlot {
-	explicit SubscriptionSlot(EditorCoreChangeCallback listener)
-		: callback(std::move(listener))
-	{
-	}
-
-	std::atomic_bool active = true;
-	EditorCoreChangeCallback callback;
-};
-
-class EditorCoreSubscription final : public IEditorCoreSubscription {
-public:
-	EditorCoreSubscription(std::weak_ptr<EditorCoreSubscriptionState> state, std::uint64_t subscriptionId) noexcept
-		: m_state(std::move(state))
-		, m_subscriptionId(subscriptionId)
-	{
-	}
-
-	~EditorCoreSubscription() override { Unsubscribe(); }
-	void Unsubscribe() noexcept override;
-	[[nodiscard]] bool IsSubscribed() const noexcept override;
-
-private:
-	std::weak_ptr<EditorCoreSubscriptionState> m_state;
-	std::uint64_t m_subscriptionId = 0;
-};
 
 void AppendField(std::string& output, std::string_view field)
 {
@@ -63,7 +47,7 @@ void AppendIdentity(std::string& output, const EditorDocumentIdentity& identity)
 {
 	std::wstring comparisonKey;
 	if (identity.TryComparisonKey(comparisonKey)) {
-		AppendField(output, identity.resource ? "resource" : "opaque");
+		AppendField(output, identity.Resource() ? "resource" : "opaque");
 		AppendWideField(output, comparisonKey);
 	} else {
 		AppendField(output, "invalid");
@@ -79,9 +63,6 @@ void AppendOperation(std::string& output, const EditorOperationMetadata& operati
 		AppendField(output, "any-revision");
 	}
 }
-
-void DeliverNotification(const std::shared_ptr<EditorCoreSubscriptionState>& state,
-	const EditorCoreChangeBatch& batch);
 
 bool HasBoundedResourceComponents(const platform::uri::Uri& uri) noexcept
 {
@@ -108,77 +89,10 @@ bool IsValidOperationId(const EditorOperationMetadata& operation) noexcept
 
 } // namespace
 
-struct EditorCoreSubscriptionState {
-	std::mutex mutex;
-	bool closed = false;
-	std::uint64_t nextSubscriptionId = 1;
-	//! map preserves subscription-registration order.
-	std::map<std::uint64_t, std::shared_ptr<SubscriptionSlot>> slots;
-};
-
-namespace {
-
-void EditorCoreSubscription::Unsubscribe() noexcept
-{
-	try {
-		const auto state = m_state.lock();
-		if (!state || m_subscriptionId == 0) {
-			m_subscriptionId = 0;
-			return;
-		}
-		std::scoped_lock lock(state->mutex);
-		if (const auto slot = state->slots.find(m_subscriptionId); slot != state->slots.end()) {
-			slot->second->active.store(false, std::memory_order_release);
-			state->slots.erase(slot);
-		}
-		m_subscriptionId = 0;
-	} catch (...) {
-		m_subscriptionId = 0;
-	}
-}
-
-bool EditorCoreSubscription::IsSubscribed() const noexcept
-{
-	try {
-		const auto state = m_state.lock();
-		if (!state || m_subscriptionId == 0) return false;
-		std::scoped_lock lock(state->mutex);
-		if (state->closed) return false;
-		const auto slot = state->slots.find(m_subscriptionId);
-		return slot != state->slots.end() && slot->second->active.load(std::memory_order_acquire);
-	} catch (...) {
-		return false;
-	}
-}
-
-void DeliverNotification(const std::shared_ptr<EditorCoreSubscriptionState>& state,
-	const EditorCoreChangeBatch& batch)
-{
-	std::vector<std::shared_ptr<SubscriptionSlot>> listeners;
-	{
-		std::scoped_lock lock(state->mutex);
-		if (state->closed) return;
-		listeners.reserve(state->slots.size());
-		for (const auto& [subscriptionId, slot] : state->slots) {
-			(void)subscriptionId;
-			listeners.push_back(slot);
-		}
-	}
-
-	for (const auto& listener : listeners) {
-		if (!listener->active.load(std::memory_order_acquire)) continue;
-		try {
-			listener->callback(batch);
-		} catch (...) {
-			// User callbacks are an observer boundary: one failure cannot suppress later listeners.
-		}
-	}
-}
-
-} // namespace
-
 bool EditorDocumentIdentity::IsValid() const noexcept
 {
+	const auto& resource = Resource();
+	const auto& opaqueId = OpaqueId();
 	if (resource.has_value() == opaqueId.has_value()) return false;
 	return resource ? HasBoundedResourceComponents(*resource)
 		: IsValidEditorExternalId(*opaqueId, kMaxEditorOpaqueDocumentIdLength);
@@ -186,31 +100,38 @@ bool EditorDocumentIdentity::IsValid() const noexcept
 
 bool EditorDocumentIdentity::TryComparisonKey(std::wstring& key) const noexcept
 {
+	key.clear();
+	if (!IsValid()) return false;
 	try {
-		key.clear();
-		if (!IsValid()) return false;
+		// Build off to the side. An invalid URI or an allocation failure must never
+		// leave a prefix that could be mistaken for a valid identity.
+		std::wstring candidate;
+		const auto& resource = Resource();
+		const auto& opaqueId = OpaqueId();
 		if (resource) {
-			constexpr std::size_t kResourcePrefixLength = 9;
+			constexpr std::wstring_view prefix = L"resource:";
 			// Remote targets and POSIX paths are exact, including a leading
 			// "/A:" component. The generic key would fold it as a drive letter.
 			auto resourceKey = resource->Scheme() == L"vscode-remote" ? resource->ToString()
 				: platform::uri::UriIdentityService::MakeComparisonKey(*resource);
-			if (resourceKey.size() > kMaxEditorResourceComparisonKeyLength - kResourcePrefixLength) return false;
-			key.reserve(kResourcePrefixLength + resourceKey.size());
-			key.assign(L"resource:");
-			key.append(resourceKey);
-			return true;
+			if (resourceKey.size() > kMaxEditorResourceComparisonKeyLength - prefix.size()) return false;
+			candidate.reserve(prefix.size() + resourceKey.size());
+			candidate.assign(prefix);
+			candidate.append(resourceKey);
+		} else {
+			constexpr std::wstring_view prefix = L"opaque:";
+			candidate.reserve(prefix.size() + opaqueId->size());
+			candidate.assign(prefix);
+			std::ranges::transform(*opaqueId, std::back_inserter(candidate),
+				[](unsigned char value) { return static_cast<wchar_t>(value); });
 		}
-		if (opaqueId) {
-			key.reserve(7 + opaqueId->size());
-			key.assign(L"opaque:");
-			for (const unsigned char value : *opaqueId) key.push_back(static_cast<wchar_t>(value));
-			return true;
-		}
-	} catch (...) {
-		key.clear();
+		key.swap(candidate);
+		return true;
+	} catch (const std::bad_alloc&) {
+		return false;
+	} catch (const std::length_error&) {
+		return false;
 	}
-	return false;
 }
 
 bool EditorInputDescriptor::IsValid() const noexcept
@@ -223,435 +144,374 @@ bool ResolvedEditorDocument::IsValid() const noexcept
 	return identity.IsValid();
 }
 
+// The group, reference graph, revision and replay results have one commit point.
+// Only detached snapshots and post-commit batches leave the model lock.
+class EditorCoreService::Model final {
+	using Notifications = platform::foundation::ChangeNotifications<EditorCoreChangeBatch, IEditorCoreSubscription>;
+	class CompletedOperation final {
+	public:
+		explicit CompletedOperation(std::string fingerprint) : m_fingerprint(std::move(fingerprint)) {}
+
+	private:
+		friend class Model;
+		const std::string m_fingerprint;
+		std::optional<EditorOperationResult> m_result;
+	};
+	using Replay = std::map<std::string, CompletedOperation>;
+
+public:
+	explicit Model(std::uint64_t generation, std::size_t maximum)
+		: m_generation(generation == 0 ? 1 : generation)
+		, m_maxCompletedOperations(std::max<std::size_t>(1, maximum)) {}
+
+	[[nodiscard]] EditorCoreSnapshot Snapshot()
+	{
+		std::scoped_lock lock(m_mutex);
+		return { .generation = m_generation, .revision = m_revision, .group = m_group.Snapshot(),
+			.documents = m_documents.Snapshot() };
+	}
+
+	[[nodiscard]] std::unique_ptr<IEditorCoreSubscription> Observe(EditorCoreChangeCallback callback) noexcept
+	{
+		return m_notifications.Observe(std::move(callback));
+	}
+
+	// A request has already been validated and reserved in the replay table.
+	// Only Publish can expose a successful revision to readers and listeners.
+	class Change final {
+	public:
+		explicit Change(Model& model) noexcept : m_model(model) {}
+		[[nodiscard]] const DocumentRegistry& Documents() const noexcept { return m_model.m_documents; }
+		[[nodiscard]] const EditorGroupModel& Group() const noexcept { return m_model.m_group; }
+		[[nodiscard]] bool ShouldDrain() const noexcept { return m_drain; }
+		[[nodiscard]] EditorOperationResult Failed(EEditorOperationReason reason) const noexcept
+		{
+			return m_model.Failed(reason);
+		}
+		[[nodiscard]] EditorOperationResult NotApplicable(EEditorOperationReason reason) const noexcept
+		{
+			return { .status = EEditorOperationStatus::NotApplicable, .reason = reason, .revision = m_model.m_revision };
+		}
+
+		// Acquire only after validating the source. Until adoption, even a failed
+		// batch copy must release this reference without allocating another snapshot.
+		template<class Adopt>
+		[[nodiscard]] EditorOperationResult WithInput(const std::wstring& key,
+			const std::optional<ResolvedEditorDocument>& resolved, Adopt&& adopt)
+		{
+			auto& registry = m_model.m_documents;
+			const auto acquired = resolved ? std::optional{ registry.AcquireInput(*resolved) } : registry.AcquireExistingInput(key);
+			if (!acquired) return Failed(EEditorOperationReason::DocumentNotResolved);
+			if (acquired->authoritativeStateConflict) return Failed(EEditorOperationReason::DocumentStateConflict);
+			PendingInput pending(registry, key);
+			auto result = adopt(*acquired);
+			if (result.status == EEditorOperationStatus::Succeeded) pending.Accept();
+			else if (!pending.Release()) return Failed(EEditorOperationReason::DocumentStateConflict);
+			return result;
+		}
+
+		template<class Commit>
+		[[nodiscard]] EditorOperationResult Publish(std::vector<EditorCoreChange> changes,
+			EditorOperationResult rejected, Commit&& commit)
+		{
+			const auto nextRevision = m_model.m_revision + 1;
+			EditorOperationResult result{
+				.status = EEditorOperationStatus::Succeeded,
+				.revision = nextRevision,
+				.changeBatch = std::make_shared<const EditorCoreChangeBatch>(m_model.m_generation,
+					m_model.m_revision, nextRevision, std::move(changes)),
+			};
+			// Prepare the notification before commit. The return value and replay
+			// retain a single immutable batch without post-commit allocations.
+			const auto outcome = m_model.m_notifications.TryEnqueue(*result.changeBatch, [&] {
+				if (!commit(m_model.m_documents, m_model.m_group)) return false;
+				m_model.m_revision = nextRevision;
+				return true;
+			});
+			if (outcome == Notifications::EnqueueResult::Rejected) return rejected;
+			m_drain = outcome == Notifications::EnqueueResult::Drain;
+			return result;
+		}
+
+	private:
+		class PendingInput final {
+		public:
+			PendingInput(DocumentRegistry& registry, const std::wstring& key) noexcept : m_registry(&registry), m_key(key) {}
+			PendingInput(const PendingInput&) = delete;
+			PendingInput& operator=(const PendingInput&) = delete;
+			~PendingInput() { (void)Release(); }
+			void Accept() noexcept { m_registry = nullptr; }
+			[[nodiscard]] bool Release() noexcept
+			{
+				auto* registry = std::exchange(m_registry, nullptr);
+				return !registry || registry->ReleaseInput(m_key);
+			}
+		private:
+			DocumentRegistry* m_registry;
+			const std::wstring& m_key;
+		};
+
+		Model& m_model;
+		bool m_drain = false;
+	};
+
+	template<class Request, class Validate, class Apply>
+	[[nodiscard]] EditorOperationResult Execute(const Request& request, Validate&& validate, Apply&& apply)
+	{
+		static_assert(std::is_nothrow_move_constructible_v<EditorOperationResult>);
+		static_assert(std::is_nothrow_copy_constructible_v<EditorOperationResult>);
+		const auto& operation = request.operation;
+		std::unique_lock lock(m_mutex);
+		if (!IsValidOperationId(operation)) return Failed(EEditorOperationReason::InvalidOperationId);
+		const auto invalid = validate();
+		if (invalid != EEditorOperationReason::None) return Failed(invalid);
+
+		auto fingerprint = Fingerprint(request);
+		const auto found = m_completed.find(operation.operationId);
+		if (found != m_completed.end()) {
+			if (found->second.m_fingerprint != fingerprint) return Failed(EEditorOperationReason::OperationIdConflict);
+			const auto& result = *found->second.m_result;
+			return { result.status, result.reason, result.revision, true, result.changeBatch };
+		}
+
+		// Reserve replay storage before applying effects. No model writer can
+		// observe the reserved slot until the terminal result has been installed.
+		const auto entry = m_completed.try_emplace(operation.operationId, std::move(fingerprint)).first;
+		try {
+			m_order.push_back(entry);
+		} catch (const std::exception&) {
+			m_completed.erase(entry);
+			throw;
+		}
+		Change change(*this);
+		const auto result = [&]() -> EditorOperationResult {
+			if ((operation.expectedModelRevision && *operation.expectedModelRevision != m_revision)
+				|| m_revision == std::numeric_limits<std::uint64_t>::max()) {
+				return Failed(EEditorOperationReason::RevisionConflict);
+			}
+			try {
+				return apply(change);
+			} catch (const std::exception&) {
+				// PendingInput has already returned any reference acquired during preparation.
+				return Failed(EEditorOperationReason::InvalidInput);
+			}
+		}();
+		entry->second.m_result.emplace(result);
+		if (m_order.size() > m_maxCompletedOperations) {
+			m_completed.erase(m_order.front());
+			m_order.pop_front();
+		}
+		lock.unlock();
+		if (change.ShouldDrain()) m_notifications.Drain();
+		return result;
+	}
+
+	template<class Request, class Apply>
+	[[nodiscard]] EditorOperationResult Execute(const Request& request, Apply&& apply)
+	{
+		return Execute(request, [&] {
+			return IsValidEditorExternalId(request.inputId, kMaxEditorInputIdLength)
+				? EEditorOperationReason::None : EEditorOperationReason::InvalidInput;
+		}, std::forward<Apply>(apply));
+	}
+
+private:
+	[[nodiscard]] EditorOperationResult Failed(EEditorOperationReason reason) const noexcept
+	{
+		return { .status = EEditorOperationStatus::Failed, .reason = reason, .revision = m_revision };
+	}
+	const std::uint64_t m_generation;
+	const std::size_t m_maxCompletedOperations;
+	std::mutex m_mutex;
+	std::uint64_t m_revision = 0;
+	DocumentRegistry m_documents;
+	EditorGroupModel m_group;
+	Replay m_completed;
+	std::deque<Replay::iterator> m_order;
+	Notifications m_notifications;
+};
+
 EditorCoreService::EditorCoreService(std::uint64_t generation, std::size_t maxCompletedOperations)
-	: m_generation(generation == 0 ? 1 : generation)
-	, m_maxCompletedOperations(std::max<std::size_t>(1, maxCompletedOperations))
-	, m_subscriptionState(std::make_shared<EditorCoreSubscriptionState>())
+	: m_model(std::make_unique<Model>(generation, maxCompletedOperations))
 {
 }
 
-EditorCoreService::~EditorCoreService()
-{
-	{
-		std::scoped_lock lock(m_subscriptionState->mutex);
-		m_subscriptionState->closed = true;
-		for (const auto& [subscriptionId, slot] : m_subscriptionState->slots) {
-			(void)subscriptionId;
-			slot->active.store(false, std::memory_order_release);
-		}
-		m_subscriptionState->slots.clear();
-	}
-	std::scoped_lock notificationLock(m_notificationMutex);
-	m_notificationQueue.clear();
-}
+EditorCoreService::~EditorCoreService() = default;
 
 EditorCoreSnapshot EditorCoreService::Snapshot() const
 {
-	std::scoped_lock lock(m_mutex);
-	return {
-		.generation = m_generation,
-		.revision = m_revision,
-		.group = m_group.Snapshot(),
-		.documents = m_documents.Snapshot(),
-	};
+	return m_model->Snapshot();
 }
 
 EditorOperationResult EditorCoreService::ResolveDocument(const ResolveDocumentRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
+	std::wstring key;
+	return m_model->Execute(request, [&] {
+		return request.resolvedDocument && TryValidatedIdentityKey(request.resolvedDocument->identity, key)
+			? EEditorOperationReason::None : EEditorOperationReason::DocumentNotResolved;
+	}, [&](Model::Change& change) {
+		const auto& document = *request.resolvedDocument;
+		std::vector<EditorCoreChange> changes;
+		if (!change.Documents().Find(key)) {
+			changes.push_back({ .kind = EEditorCoreChangeKind::DocumentAdded, .documentKey = key,
+				.documentRevision = document.documentRevision, .dirty = document.dirty });
 		}
-		std::wstring resolvedDocumentKey;
-		if (!request.resolvedDocument || !request.resolvedDocument->IsValid()
-			|| !TryValidatedIdentityKey(request.resolvedDocument->identity, resolvedDocumentKey)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentNotResolved, .revision = m_revision };
-		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			// This model cannot publish a distinct next revision, so no mutation may begin.
-			result = RevisionConflictResult();
-		} else {
-			const auto acquired = m_documents.AcquireResolver(*request.resolvedDocument);
-			if (acquired.authoritativeStateConflict) {
-				result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentStateConflict, .revision = m_revision };
-			} else {
-				std::vector<EditorCoreChange> changes;
-				if (acquired.added) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentAdded,
-					.documentKey = acquired.document.documentKey, .documentRevision = acquired.document.documentRevision,
-					.dirty = acquired.document.dirty });
-				changes.push_back({ .kind = EEditorCoreChangeKind::DocumentResolved,
-					.documentKey = acquired.document.documentKey, .documentRevision = acquired.document.documentRevision,
-					.dirty = acquired.document.dirty });
-				batch = Commit(std::move(changes));
-				result = { .status = EEditorOperationStatus::Succeeded, .revision = batch->revision, .changeBatch = batch };
-			}
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+		changes.push_back({ .kind = EEditorCoreChangeKind::DocumentResolved, .documentKey = key,
+			.documentRevision = document.documentRevision, .dirty = document.dirty });
+		return change.Publish(std::move(changes), change.Failed(EEditorOperationReason::DocumentStateConflict),
+			[&](DocumentRegistry& registry, EditorGroupModel&) {
+				return !registry.AcquireResolver(document).authoritativeStateConflict;
+			});
+	});
 }
 
 EditorOperationResult EditorCoreService::ReleaseDocument(const ReleaseDocumentRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
+	std::wstring key;
+	return m_model->Execute(request, [&] {
+		return TryValidatedIdentityKey(request.identity, key) ? EEditorOperationReason::None : EEditorOperationReason::InvalidInput;
+	}, [&](Model::Change& change) {
+		const auto document = change.Documents().Find(key);
+		if (!document || !document->resolverReferenceCount) return change.NotApplicable(EEditorOperationReason::ResolverNotFound);
+		std::vector<EditorCoreChange> changes;
+		changes.push_back({ .kind = EEditorCoreChangeKind::DocumentResolverReleased, .documentKey = key,
+			.documentRevision = document->documentRevision, .dirty = document->dirty });
+		if (document->resolverReferenceCount == 1 && !document->inputReferenceCount) {
+			changes.push_back({ .kind = EEditorCoreChangeKind::DocumentReleased, .documentKey = key,
+				.documentRevision = document->documentRevision, .dirty = document->dirty });
 		}
-		std::wstring documentKey;
-		if (!TryValidatedIdentityKey(request.identity, documentKey)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = RevisionConflictResult();
-		} else if (const auto released = m_documents.ReleaseResolver(documentKey); !released) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::ResolverNotFound, .revision = m_revision };
-		} else {
-			std::vector<EditorCoreChange> changes;
-			changes.push_back({ .kind = EEditorCoreChangeKind::DocumentResolverReleased,
-				.documentKey = released->document.documentKey, .documentRevision = released->document.documentRevision,
-				.dirty = released->document.dirty });
-			if (released->disposed) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentReleased,
-				.documentKey = released->document.documentKey, .documentRevision = released->document.documentRevision,
-				.dirty = released->document.dirty });
-			batch = Commit(std::move(changes));
-			result = { .status = EEditorOperationStatus::Succeeded, .revision = batch->revision, .changeBatch = batch };
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+		return change.Publish(std::move(changes), change.NotApplicable(EEditorOperationReason::ResolverNotFound),
+			[&](DocumentRegistry& registry, EditorGroupModel&) { return registry.ReleaseResolver(key); });
+	});
 }
 
 EditorOperationResult EditorCoreService::OpenResolvedInput(const OpenResolvedInputRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
-		}
-		std::wstring inputDocumentKey;
-		if (!request.input.IsValid() || !TryValidatedIdentityKey(request.input.documentIdentity, inputDocumentKey)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
+	std::wstring key;
+	return m_model->Execute(request, [&] {
+		if (!request.input.IsValid() || !TryValidatedIdentityKey(request.input.documentIdentity, key)) {
+			return EEditorOperationReason::InvalidInput;
 		}
 		if (request.resolvedDocument) {
-			std::wstring key;
-			if (!request.resolvedDocument->IsValid() || !TryValidatedIdentityKey(request.resolvedDocument->identity, key)
-				|| inputDocumentKey != key) {
-				return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentNotResolved, .revision = m_revision };
+			std::wstring resolved;
+			if (!TryValidatedIdentityKey(request.resolvedDocument->identity, resolved) || key != resolved) {
+				return EEditorOperationReason::DocumentNotResolved;
 			}
 		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = RevisionConflictResult();
-		} else if (m_group.Contains(request.input.inputId)) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::InputAlreadyOpen, .revision = m_revision };
-		} else {
-			std::optional<DocumentRegistry::AcquireResult> acquired;
-			if (request.resolvedDocument) {
-				acquired = m_documents.AcquireInput(*request.resolvedDocument);
-			} else {
-				acquired = m_documents.AcquireExistingInput(inputDocumentKey);
-			}
-			if (!acquired) {
-				result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentNotResolved, .revision = m_revision };
-			} else if (acquired->authoritativeStateConflict) {
-				result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentStateConflict, .revision = m_revision };
-			} else {
-				bool opened = false;
-				try {
-					opened = m_group.Open(request.input, acquired->document.documentKey, request.activate);
-				} catch (...) {
-					// Allocation failure while opening must not leak the acquired input reference.
-				}
-				if (!opened) {
-					// This cannot follow the validation above; retain an explicit terminal result if the model changes.
-					m_documents.ReleaseInput(acquired->document.documentKey);
-					result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-				} else {
-					std::vector<EditorCoreChange> changes;
-					if (acquired->added) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentAdded,
-						.documentKey = acquired->document.documentKey, .documentRevision = acquired->document.documentRevision,
-						.dirty = acquired->document.dirty });
-					changes.push_back({ .kind = EEditorCoreChangeKind::InputOpened, .inputId = request.input.inputId,
-						.documentKey = acquired->document.documentKey });
-					// The input ID was proven absent while holding m_mutex, so selecting this newly added
-					// input necessarily changes the active selection. An inactive open never changes it.
-					if (request.activate) {
-						changes.push_back({ .kind = EEditorCoreChangeKind::ActiveInputChanged,
-							.activeInputId = request.input.inputId });
-					}
-					batch = Commit(std::move(changes));
-					result = { .status = EEditorOperationStatus::Succeeded, .reason = EEditorOperationReason::None,
-						.revision = batch->revision, .changeBatch = batch };
-				}
-			}
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+		return EEditorOperationReason::None;
+	}, [&](Model::Change& change) {
+		if (change.Group().Contains(request.input.inputId)) return change.NotApplicable(EEditorOperationReason::InputAlreadyOpen);
+		return change.WithInput(key, request.resolvedDocument, [&](const DocumentRegistry::AcquireResult& acquired) {
+			std::vector<EditorCoreChange> changes;
+			if (acquired.added) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentAdded,
+				.documentKey = key, .documentRevision = acquired.documentRevision, .dirty = acquired.dirty });
+			changes.push_back({ .kind = EEditorCoreChangeKind::InputOpened, .inputId = request.input.inputId, .documentKey = key });
+			// The input ID was proven absent. An inactive open never changes the selection.
+			if (request.activate) changes.push_back({ .kind = EEditorCoreChangeKind::ActiveInputChanged,
+				.activeInputId = request.input.inputId });
+			return change.Publish(std::move(changes), change.Failed(EEditorOperationReason::InvalidInput),
+				[&](DocumentRegistry&, EditorGroupModel& group) { return group.Open(request.input, key, request.activate); });
+		});
+	});
 }
 
 EditorOperationResult EditorCoreService::ShowInput(const ShowInputRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
-		}
-		if (!IsValidEditorExternalId(request.inputId, kMaxEditorInputIdLength)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = RevisionConflictResult();
-		} else if (!m_group.Contains(request.inputId)) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::InputNotFound, .revision = m_revision };
-		} else if (!m_group.Show(request.inputId)) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::AlreadyActive, .revision = m_revision };
-		} else {
-			batch = Commit({ { .kind = EEditorCoreChangeKind::ActiveInputChanged, .activeInputId = request.inputId } });
-			result = { .status = EEditorOperationStatus::Succeeded, .reason = EEditorOperationReason::None,
-				.revision = batch->revision, .changeBatch = batch };
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+	return m_model->Execute(request, [&](Model::Change& change) {
+		if (!change.Group().Contains(request.inputId)) return change.NotApplicable(EEditorOperationReason::InputNotFound);
+		return change.Publish({ { .kind = EEditorCoreChangeKind::ActiveInputChanged, .activeInputId = request.inputId } },
+			change.NotApplicable(EEditorOperationReason::AlreadyActive),
+			[&](DocumentRegistry&, EditorGroupModel& group) { return group.Show(request.inputId); });
+	});
 }
 
 EditorOperationResult EditorCoreService::SetDocumentState(const SetDocumentStateRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
-		}
-		if (!IsValidEditorExternalId(request.inputId, kMaxEditorInputIdLength)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = RevisionConflictResult();
-		} else if (const auto documentKey = m_group.DocumentKeyFor(request.inputId); !documentKey) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::InputNotFound, .revision = m_revision };
-		} else if (!m_documents.Find(*documentKey)) {
-			result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentNotFound, .revision = m_revision };
-		} else if (!m_documents.SetState(*documentKey, request.dirty, request.documentRevision)) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::NoDocumentStateChange, .revision = m_revision };
-		} else {
-			batch = Commit({ { .kind = EEditorCoreChangeKind::DocumentStateChanged, .inputId = request.inputId,
-				.documentKey = *documentKey, .documentRevision = request.documentRevision, .dirty = request.dirty } });
-			result = { .status = EEditorOperationStatus::Succeeded, .reason = EEditorOperationReason::None,
-				.revision = batch->revision, .changeBatch = batch };
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+	return m_model->Execute(request, [&](Model::Change& change) {
+		const auto key = change.Group().DocumentKeyFor(request.inputId);
+		if (!key) return change.NotApplicable(EEditorOperationReason::InputNotFound);
+		if (!change.Documents().Find(*key)) return change.Failed(EEditorOperationReason::DocumentNotFound);
+		return change.Publish({ { .kind = EEditorCoreChangeKind::DocumentStateChanged, .inputId = request.inputId,
+			.documentKey = *key, .documentRevision = request.documentRevision, .dirty = request.dirty } },
+			change.NotApplicable(EEditorOperationReason::NoDocumentStateChange),
+			[&](DocumentRegistry& registry, EditorGroupModel&) {
+				return registry.SetState(*key, request.dirty, request.documentRevision);
+			});
+	});
 }
 
 EditorOperationResult EditorCoreService::ReplaceInputDocument(const ReplaceInputDocumentRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
+	std::wstring targetKey;
+	return m_model->Execute(request, [&] {
+		return IsValidEditorExternalId(request.inputId, kMaxEditorInputIdLength) && request.resolvedDocument
+			&& TryValidatedIdentityKey(request.resolvedDocument->identity, targetKey)
+			? EEditorOperationReason::None : EEditorOperationReason::InvalidInput;
+	}, [&](Model::Change& change) {
+		const auto sourceKey = change.Group().DocumentKeyFor(request.inputId);
+		if (!sourceKey) return change.NotApplicable(EEditorOperationReason::InputNotFound);
+		const auto source = change.Documents().Find(*sourceKey);
+		// A visible input without an owned reference cannot safely be transferred.
+		if (!source || !source->inputReferenceCount) return change.Failed(EEditorOperationReason::DocumentNotFound);
+		if (*sourceKey == targetKey) {
+			if (source->documentRevision != request.resolvedDocument->documentRevision
+				|| source->dirty != request.resolvedDocument->dirty) return change.Failed(EEditorOperationReason::DocumentStateConflict);
+			return change.NotApplicable(EEditorOperationReason::NoDocumentStateChange);
 		}
-		std::wstring targetDocumentKey;
-		if (!IsValidEditorExternalId(request.inputId, kMaxEditorInputIdLength) || !request.resolvedDocument
-			|| !request.resolvedDocument->IsValid()
-			|| !TryValidatedIdentityKey(request.resolvedDocument->identity, targetDocumentKey)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = RevisionConflictResult();
-		} else if (const auto sourceDocumentKey = m_group.DocumentKeyFor(request.inputId); !sourceDocumentKey) {
-			result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::InputNotFound, .revision = m_revision };
-		} else if (const auto sourceDocument = m_documents.Find(*sourceDocumentKey); !sourceDocument) {
-			result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentNotFound, .revision = m_revision };
-		} else if (sourceDocument->inputReferenceCount == 0) {
-			// A visible input without a registry input reference is an invariant violation; do not begin
-			// a cross-document transfer from it because that could not be rolled back safely.
-			result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentNotFound, .revision = m_revision };
-		} else {
-			const auto targetDocument = m_documents.Find(targetDocumentKey);
-			const bool targetStateMatches = !targetDocument
-				|| (targetDocument->documentRevision == request.resolvedDocument->documentRevision
-					&& targetDocument->dirty == request.resolvedDocument->dirty);
-			if (!targetStateMatches) {
-				result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentStateConflict, .revision = m_revision };
-			} else if (*sourceDocumentKey == targetDocumentKey) {
-				result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::NoDocumentStateChange, .revision = m_revision };
-			} else {
-				// Materialize every notification value before either reference graph or visible group changes.
-				std::vector<EditorCoreChange> changes;
-				changes.reserve(targetDocument ? 2U : 3U);
-				if (!targetDocument) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentAdded,
-					.documentKey = targetDocumentKey, .documentRevision = request.resolvedDocument->documentRevision,
-					.dirty = request.resolvedDocument->dirty });
-				changes.push_back({ .kind = EEditorCoreChangeKind::InputDocumentReplaced, .inputId = request.inputId,
-					.documentKey = targetDocumentKey });
-				const bool sourceWillDispose = sourceDocument->inputReferenceCount == 1
-					&& sourceDocument->resolverReferenceCount == 0;
-				if (sourceWillDispose) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentReleased,
-					.documentKey = *sourceDocumentKey, .documentRevision = sourceDocument->documentRevision,
-					.dirty = sourceDocument->dirty });
-
-				std::optional<DocumentRegistry::AcquireResult> acquired;
-				try {
-					acquired = m_documents.AcquireInput(*request.resolvedDocument);
-				} catch (...) {
-					// Acquire guarantees no mutation before an allocation failure can escape.
-				}
-				if (!acquired) {
-					result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-				} else if (acquired->authoritativeStateConflict) {
-					result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::DocumentStateConflict, .revision = m_revision };
-				} else {
-					bool replaced = false;
-					try {
-						replaced = m_group.ReplaceDocument(request.inputId, request.resolvedDocument->identity, targetDocumentKey);
-					} catch (...) {
-						// All mutable model state remains unchanged until EditorGroupModel has prepared its replacement.
-					}
-					if (!replaced) {
-						// This rollback does not allocate and therefore cannot leave a partially acquired target reference.
-						(void)m_documents.ReleaseInputReferenceWithoutSnapshot(acquired->document.documentKey);
-						result = { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-					} else {
-						// The source input reference was validated while holding m_mutex, so this non-allocating
-						// release cannot fail and no post-replacement rollback path remains.
-						(void)m_documents.ReleaseInputReferenceWithoutSnapshot(*sourceDocumentKey);
-						batch = Commit(std::move(changes));
-						result = { .status = EEditorOperationStatus::Succeeded, .reason = EEditorOperationReason::None,
-							.revision = batch->revision, .changeBatch = batch };
-					}
-				}
+		return change.WithInput(targetKey, request.resolvedDocument, [&](const DocumentRegistry::AcquireResult& acquired) {
+			std::vector<EditorCoreChange> changes;
+			if (acquired.added) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentAdded,
+				.documentKey = targetKey, .documentRevision = acquired.documentRevision, .dirty = acquired.dirty });
+			changes.push_back({ .kind = EEditorCoreChangeKind::InputDocumentReplaced, .inputId = request.inputId,
+				.documentKey = targetKey });
+			if (source->inputReferenceCount == 1 && !source->resolverReferenceCount) {
+				changes.push_back({ .kind = EEditorCoreChangeKind::DocumentReleased, .documentKey = *sourceKey,
+					.documentRevision = source->documentRevision, .dirty = source->dirty });
 			}
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+			return change.Publish(std::move(changes), change.Failed(EEditorOperationReason::InvalidInput),
+				[&](DocumentRegistry& registry, EditorGroupModel& group) {
+					if (!group.ReplaceDocument(request.inputId, request.resolvedDocument->identity, targetKey)) return false;
+					// The source reference was validated under the same lock. No further allocation or rejection follows.
+					(void)registry.ReleaseInput(*sourceKey);
+					return true;
+				});
+		});
+	});
 }
 
 EditorOperationResult EditorCoreService::CloseInput(const CloseInputRequest& request)
 {
-	std::optional<EditorCoreChangeBatch> batch;
-	EditorOperationResult result;
-	bool drainNotifications = false;
-	{
-		std::scoped_lock lock(m_mutex);
-		if (!IsValidOperationId(request.operation)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
+	return m_model->Execute(request, [&](Model::Change& change) {
+		// Compute the active-neighbor policy once on a detached group. All dependent
+		// notification values and the registry release are ready before publishing it.
+		auto remaining = change.Group();
+		const auto closed = remaining.Close(request.inputId);
+		if (!closed) return change.NotApplicable(EEditorOperationReason::InputNotFound);
+		const auto document = change.Documents().Find(closed->documentKey);
+		if (!document || !document->inputReferenceCount) return change.Failed(EEditorOperationReason::DocumentNotFound);
+		const auto& before = change.Group().ActiveInputId();
+		const auto& after = remaining.ActiveInputId();
+		std::vector<EditorCoreChange> changes;
+		if (before != after) changes.push_back({ .kind = EEditorCoreChangeKind::ActiveInputChanged, .activeInputId = after });
+		changes.push_back({ .kind = EEditorCoreChangeKind::InputClosed, .inputId = closed->descriptor.inputId,
+			.documentKey = closed->documentKey });
+		if (document->inputReferenceCount == 1 && !document->resolverReferenceCount) {
+			changes.push_back({ .kind = EEditorCoreChangeKind::DocumentReleased, .documentKey = closed->documentKey,
+				.documentRevision = document->documentRevision, .dirty = document->dirty });
 		}
-		if (!IsValidEditorExternalId(request.inputId, kMaxEditorInputIdLength)) {
-			return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidInput, .revision = m_revision };
-		}
-		const auto fingerprint = Fingerprint(request);
-		bool handled = false;
-		result = CheckCompletedOrConflict(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (request.operation.expectedModelRevision && *request.operation.expectedModelRevision != m_revision) {
-			result = RevisionConflictResult();
-		} else if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = RevisionConflictResult();
-		} else {
-			const auto before = m_group.Snapshot().activeInputId;
-			const auto closed = m_group.Close(request.inputId);
-			if (!closed) {
-				result = { .status = EEditorOperationStatus::NotApplicable, .reason = EEditorOperationReason::InputNotFound, .revision = m_revision };
-			} else {
-				const auto released = m_documents.ReleaseInput(closed->documentKey);
-				const auto after = m_group.Snapshot().activeInputId;
-				std::vector<EditorCoreChange> changes;
-				if (before != after) changes.push_back({ .kind = EEditorCoreChangeKind::ActiveInputChanged, .activeInputId = after });
-				changes.push_back({ .kind = EEditorCoreChangeKind::InputClosed, .inputId = closed->descriptor.inputId,
-					.documentKey = closed->documentKey });
-				if (released && released->disposed) changes.push_back({ .kind = EEditorCoreChangeKind::DocumentReleased,
-					.documentKey = released->document.documentKey, .documentRevision = released->document.documentRevision,
-					.dirty = released->document.dirty });
-				batch = Commit(std::move(changes));
-				result = { .status = EEditorOperationStatus::Succeeded, .reason = EEditorOperationReason::None,
-					.revision = batch->revision, .changeBatch = batch };
-			}
-		}
-		RememberCompleted(request.operation.operationId, fingerprint, result);
-		if (batch) drainNotifications = EnqueueNotification(*batch);
-	}
-	if (drainNotifications) DrainNotifications();
-	return result;
+		return change.Publish(std::move(changes), change.Failed(EEditorOperationReason::DocumentNotFound),
+			[&](DocumentRegistry& registry, EditorGroupModel& group) noexcept {
+				static_assert(std::is_nothrow_move_assignable_v<EditorGroupModel>);
+				if (!registry.ReleaseInput(closed->documentKey)) return false;
+				group = std::move(remaining);
+				return true;
+			});
+	});
 }
 
-std::unique_ptr<IEditorCoreSubscription> EditorCoreService::Subscribe(EditorCoreChangeCallback callback)
+std::unique_ptr<IEditorCoreSubscription> EditorCoreService::Observe(EditorCoreChangeCallback callback) noexcept
 {
-	if (!callback) return nullptr;
-	std::scoped_lock lock(m_subscriptionState->mutex);
-	if (m_subscriptionState->closed) return nullptr;
-	const auto id = m_subscriptionState->nextSubscriptionId++;
-	m_subscriptionState->slots.emplace(id, std::make_shared<SubscriptionSlot>(std::move(callback)));
-	return std::make_unique<EditorCoreSubscription>(m_subscriptionState, id);
+	return m_model->Observe(std::move(callback));
 }
 
 std::string EditorCoreService::Fingerprint(const OpenResolvedInputRequest& request)
@@ -735,75 +595,6 @@ std::string EditorCoreService::Fingerprint(const CloseInputRequest& request)
 	AppendOperation(result, request.operation);
 	AppendField(result, request.inputId);
 	return result;
-}
-
-EditorOperationResult EditorCoreService::CheckCompletedOrConflict(
-	const EditorOperationMetadata& operation, const std::string& fingerprint, bool& handled) const
-{
-	handled = true;
-	if (!IsValidEditorExternalId(operation.operationId, kMaxEditorOperationIdLength)) {
-		return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::InvalidOperationId, .revision = m_revision };
-	}
-	if (const auto completed = m_completedOperations.find(operation.operationId); completed != m_completedOperations.end()) {
-		if (completed->second.fingerprint == fingerprint) {
-			auto replay = completed->second.result;
-			replay.replayed = true;
-			return replay;
-		}
-		return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::OperationIdConflict, .revision = m_revision };
-	}
-	handled = false;
-	return {};
-}
-
-EditorOperationResult EditorCoreService::RevisionConflictResult() const
-{
-	return { .status = EEditorOperationStatus::Failed, .reason = EEditorOperationReason::RevisionConflict, .revision = m_revision };
-}
-
-EditorCoreChangeBatch EditorCoreService::Commit(std::vector<EditorCoreChange> changes)
-{
-	const auto baseRevision = m_revision;
-	++m_revision;
-	return { .generation = m_generation, .baseRevision = baseRevision, .revision = m_revision, .changes = std::move(changes) };
-}
-
-void EditorCoreService::RememberCompleted(const std::string& operationId, std::string fingerprint,
-	const EditorOperationResult& result)
-{
-	if (operationId.empty()) return;
-	m_completedOperations.emplace(operationId, CompletedOperation{ .fingerprint = std::move(fingerprint), .result = result });
-	m_completedOperationOrder.push_back(operationId);
-	while (m_completedOperationOrder.size() > m_maxCompletedOperations) {
-		m_completedOperations.erase(m_completedOperationOrder.front());
-		m_completedOperationOrder.pop_front();
-	}
-}
-
-bool EditorCoreService::EnqueueNotification(const EditorCoreChangeBatch& batch)
-{
-	std::scoped_lock lock(m_notificationMutex);
-	m_notificationQueue.push_back(batch);
-	if (m_dispatchingNotifications) return false;
-	m_dispatchingNotifications = true;
-	return true;
-}
-
-void EditorCoreService::DrainNotifications()
-{
-	for (;;) {
-		EditorCoreChangeBatch batch;
-		{
-			std::scoped_lock lock(m_notificationMutex);
-			if (m_notificationQueue.empty()) {
-				m_dispatchingNotifications = false;
-				return;
-			}
-			batch = std::move(m_notificationQueue.front());
-			m_notificationQueue.pop_front();
-		}
-		DeliverNotification(m_subscriptionState, batch);
-	}
 }
 
 } // namespace workbench::editor

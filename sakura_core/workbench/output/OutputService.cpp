@@ -9,7 +9,14 @@
 #include "workbench/output/OutputService.h"
 #include "workbench/output/OutputServiceNotificationDispatcher.h"
 
+#include <iterator>
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
+
 #include <algorithm>
+#include <exception>
+#include <system_error>
+#include <type_traits>
 #include <condition_variable>
 #include <deque>
 #include <limits>
@@ -75,11 +82,9 @@ bool IsValidBoundedText(const std::string_view value, const std::size_t maximumB
 
 std::uint64_t CharacterCount(const std::string_view value) noexcept
 {
-	std::uint64_t count{};
-	for (const unsigned char valueByte : value) {
-		if ((valueByte & 0xc0) != 0x80) ++count;
-	}
-	return count;
+	return static_cast<std::uint64_t>(std::ranges::count_if(value, [](unsigned char valueByte) {
+		return (valueByte & 0xc0) != 0x80;
+	}));
 }
 
 std::size_t LeadingBoundary(const std::string_view value, std::size_t byteCount) noexcept
@@ -131,8 +136,8 @@ void AppendToken(std::string& target, const std::string_view value)
 
 void AppendOwner(std::string& target, const OutputOwner& owner)
 {
-	AppendToken(target, owner.ownerId);
-	AppendToken(target, std::to_string(owner.generation));
+	AppendToken(target, owner.Id());
+	AppendToken(target, std::to_string(owner.Generation()));
 }
 
 void AppendOperation(std::string& target, const OutputOperation& operation)
@@ -157,37 +162,119 @@ bool IsValidMetadata(const OutputChannelMetadata& metadata) noexcept
 	return IsValidMetadataValue(metadata.languageId) && IsValidMetadataValue(metadata.source);
 }
 
-bool IsSameOwner(const OutputOwner& left, const OutputOwner& right) noexcept
-{
-	return left == right;
-}
-
 } // namespace
 
 struct OutputService::Impl final {
-	struct Channel final {
-		std::string id;
-		std::string label;
-		OutputOwner owner;
-		EOutputChannelKind kind{ EOutputChannelKind::Output };
-		OutputChannelMetadata metadata;
-		bool visible{};
-		bool lastShowPreservedFocus{};
-		std::uint64_t droppedCharacterCount{};
-		std::string text;
-		std::deque<OutputLogEntry> logEntries;
-		std::string projectedText;
+private:
+	friend class OutputService;
+	// The immutable registration and the retained content have one lifetime.
+	// Content operations update the bounded model and its projection together.
+	class Channel final {
+	public:
+		explicit Channel(const OutputCreateChannelRequest& request)
+			: id(request.channelId), label(request.label), owner(request.owner),
+			  kind(request.kind), metadata(request.metadata) {}
+
+		const std::string id;
+		const std::string label;
+		const OutputOwner owner;
+		const EOutputChannelKind kind;
+		const OutputChannelMetadata metadata;
+		void Show(bool preserveFocus) noexcept
+		{
+			m_visible = true;
+			m_lastShowPreservedFocus = preserveFocus;
+		}
+		void Hide() noexcept { m_visible = false; }
+		[[nodiscard]] bool IsVisible() const noexcept { return m_visible; }
+
+		[[nodiscard]] bool ContainsExactly(std::string_view value) const noexcept
+		{
+			return m_dropped == 0 && m_text == value;
+		}
+
+		[[nodiscard]] bool Empty() const noexcept { return ContainsExactly({}) && m_entries.empty(); }
+
+		void Clear() noexcept
+		{
+			m_text.clear();
+			m_entries.clear();
+			m_projection.clear();
+			m_dropped = 0;
+		}
+
+		void Write(std::string_view value, bool replace, std::size_t maximumBytes)
+		{
+			if (replace) {
+				m_text = value;
+				m_dropped = 0;
+			} else {
+				m_text += value;
+			}
+			KeepSuffix(m_text, maximumBytes, m_dropped);
+			m_projection = m_text;
+		}
+
+		void AppendLog(const std::vector<OutputLogEntry>& entries, const OutputServiceLimits& channelLimits)
+		{
+			// End insertion never needs to relocate or assign an immutable entry.
+			// Roll back the entire incoming batch if copying an entry fails.
+			const auto previousSize = m_entries.size();
+			try {
+				std::ranges::copy(entries, std::back_inserter(m_entries));
+			} catch (const std::exception&) {
+				while (m_entries.size() > previousSize) m_entries.pop_back();
+				throw;
+			}
+			while (m_entries.size() > channelLimits.maximumLogEntriesPerChannel) {
+				DiscardFirstLogEntry();
+			}
+			auto bytes = std::accumulate(m_entries.begin(), m_entries.end(), std::size_t{},
+				[](std::size_t size, const auto& entry) { return size + RenderLogEntry(entry).size(); });
+			while (bytes > channelLimits.maximumTextBytesPerChannel && !m_entries.empty()) {
+				bytes -= DiscardFirstLogEntry();
+			}
+			m_projection.clear();
+			m_projection.reserve(bytes);
+			for (const auto& entry : m_entries) m_projection += RenderLogEntry(entry);
+		}
+
+		void AppendSnapshotTo(std::vector<OutputChannelSnapshot>& destination) const
+		{
+			// SnapshotLocked reserves the complete vector before materializing
+			// channels, so large immutable strings never move through temporaries.
+			destination.emplace_back(id, label, owner, kind, metadata, m_visible, m_lastShowPreservedFocus,
+				m_dropped, m_text, std::vector<OutputLogEntry>(m_entries.begin(), m_entries.end()), m_projection);
+		}
+
+	private:
+		std::size_t DiscardFirstLogEntry()
+		{
+			const auto rendered = RenderLogEntry(m_entries.front());
+			SaturatingAdd(m_dropped, CharacterCount(rendered));
+			m_entries.pop_front();
+			return rendered.size();
+		}
+
+		bool m_visible{};
+		bool m_lastShowPreservedFocus{};
+		std::uint64_t m_dropped{};
+		std::string m_text;
+		std::deque<OutputLogEntry> m_entries;
+		std::string m_projection;
 	};
 	struct CompletedOperation final {
-		std::string fingerprint;
-		OutputOperationResult result;
+		const std::string fingerprint;
+		const OutputOperationResult result;
 	};
 	struct OwnerGeneration final {
 		std::uint64_t generation{};
 		bool disposed{};
 	};
 	struct AcceptedCommitSubscription final {
-		std::shared_ptr<OutputAcceptedCommitListener> listener;
+		explicit AcceptedCommitSubscription(OutputAcceptedCommitListener callback) noexcept
+			: listener(std::move(callback)) {}
+		const OutputAcceptedCommitListener listener;
 		std::uint64_t nextSequence{ 1 };
 		EOutputAcceptedCommitFeedState state{ EOutputAcceptedCommitFeedState::Live };
 		bool gapPending{};
@@ -198,8 +285,8 @@ struct OutputService::Impl final {
 		bool callbackInFlight{};
 	};
 
-	mutable std::mutex mutex;
-	OutputServiceLimits limits;
+	std::mutex mutex;
+	const OutputServiceLimits limits;
 	std::condition_variable notificationDrained;
 	OutputServiceNotificationDispatcher notificationDispatcher;
 	std::map<std::string, Channel, std::less<>> channels;
@@ -208,7 +295,7 @@ struct OutputService::Impl final {
 	std::optional<std::string> activeChannelId;
 	std::map<std::string, CompletedOperation, std::less<>> completedOperations;
 	std::deque<std::string> completedOperationOrder;
-	std::deque<OutputAcceptedCommit> acceptedCommitJournal;
+	std::deque<std::shared_ptr<const OutputAcceptedCommit>> acceptedCommitJournal;
 	std::map<OutputAcceptedCommitSubscriptionId, std::shared_ptr<AcceptedCommitSubscription>> acceptedCommitSubscriptions;
 	std::uint64_t revision{ 1 };
 	std::uint64_t acceptedCommitSequence{};
@@ -218,6 +305,7 @@ struct OutputService::Impl final {
 	bool stopped{};
 	OutputProviderHealthSnapshot health;
 
+public:
 	explicit Impl(OutputServiceLimits initialLimits)
 		: limits(NormalizeLimits(std::move(initialLimits)))
 		, notificationDispatcher(mutex, notificationDrained,
@@ -274,7 +362,7 @@ struct OutputService::Impl final {
 			completedOperationOrder.pop_front();
 		}
 		completedOperationOrder.push_back(operationId);
-		completedOperations.emplace(std::move(operationId), CompletedOperation{ std::move(fingerprint), result });
+		completedOperations.try_emplace(std::move(operationId), std::move(fingerprint), result);
 	}
 
 	[[nodiscard]] std::optional<OutputOperationResult> ReplayOrConflictLocked(const OutputOperation& operation,
@@ -335,11 +423,11 @@ struct OutputService::Impl final {
 		if (sequence != std::numeric_limits<std::uint64_t>::max()) ++sequence;
 	}
 
-	[[nodiscard]] const OutputAcceptedCommit* FindAcceptedCommitLocked(const std::uint64_t sequence) const noexcept
+	[[nodiscard]] std::shared_ptr<const OutputAcceptedCommit> FindAcceptedCommitLocked(const std::uint64_t sequence) const noexcept
 	{
 		const auto found = std::lower_bound(acceptedCommitJournal.begin(), acceptedCommitJournal.end(), sequence,
-			[](const OutputAcceptedCommit& commit, const std::uint64_t value) { return commit.sequence < value; });
-		return found != acceptedCommitJournal.end() && found->sequence == sequence ? &*found : nullptr;
+			[](const auto& commit, const std::uint64_t value) { return commit->sequence < value; });
+		return found != acceptedCommitJournal.end() && (*found)->sequence == sequence ? *found : nullptr;
 	}
 
 	void PruneAcceptedCommitJournalLocked() noexcept
@@ -356,7 +444,7 @@ struct OutputService::Impl final {
 			acceptedCommitJournal.clear();
 			return;
 		}
-		while (!acceptedCommitJournal.empty() && acceptedCommitJournal.front().sequence < minimumNextSequence) {
+		while (!acceptedCommitJournal.empty() && acceptedCommitJournal.front()->sequence < minimumNextSequence) {
 			acceptedCommitJournal.pop_front();
 		}
 	}
@@ -386,19 +474,13 @@ struct OutputService::Impl final {
 		}
 		std::optional<std::uint64_t> evictedSequence;
 		if (acceptedCommitJournal.size() >= limits.maximumAcceptedCommitFeedEntries) {
-			evictedSequence = acceptedCommitJournal.front().sequence;
+			evictedSequence = acceptedCommitJournal.front()->sequence;
 			acceptedCommitJournal.pop_front();
 		}
 		acceptedCommitSequence = sequence;
 		try {
-			acceptedCommitJournal.push_back(OutputAcceptedCommit{
-				.sequence = sequence,
-				.kind = kind,
-				.data = request,
-				.result = result,
-				.postCommitRevision = result.revision,
-			});
-		} catch (...) {
+			acceptedCommitJournal.push_back(std::make_shared<const OutputAcceptedCommit>(sequence, kind, request, result));
+		} catch (const std::exception&) {
 			// The model commit is already accepted. Make every affected live
 			// subscriber resnapshot rather than silently losing this sequence.
 			const auto firstMissing = evictedSequence.value_or(sequence);
@@ -431,7 +513,7 @@ struct OutputService::Impl final {
 				return !notificationDispatcher.IsDrainingLocked() && !drainingAcceptedCommits;
 			});
 		}
-		catch (...) {
+		catch (const std::system_error&) {
 			return notificationDispatcher.IsDrainingLocked() || drainingAcceptedCommits;
 		}
 		return false;
@@ -442,25 +524,11 @@ struct OutputService::Impl final {
 		notificationDispatcher.Drain();
 	}
 
-	void RebuildLogProjection(Channel& channel)
-	{
-		std::size_t projectedBytes{};
-		for (const auto& entry : channel.logEntries) projectedBytes += RenderLogEntry(entry).size();
-		while (projectedBytes > limits.maximumTextBytesPerChannel && !channel.logEntries.empty()) {
-			const auto rendered = RenderLogEntry(channel.logEntries.front());
-			SaturatingAdd(channel.droppedCharacterCount, CharacterCount(rendered));
-			projectedBytes -= rendered.size();
-			channel.logEntries.pop_front();
-		}
-		channel.projectedText.clear();
-		channel.projectedText.reserve(projectedBytes);
-		for (const auto& entry : channel.logEntries) channel.projectedText += RenderLogEntry(entry);
-	}
 
 	void SelectFallbackLocked()
 	{
 		if (activeChannelId && channels.contains(*activeChannelId)) return;
-		const auto visible = std::find_if(channels.begin(), channels.end(), [](const auto& value) { return value.second.visible; });
+		const auto visible = std::find_if(channels.begin(), channels.end(), [](const auto& value) { return value.second.IsVisible(); });
 		if (visible != channels.end()) {
 			activeChannelId = visible->first;
 		} else if (!channels.empty()) {
@@ -480,152 +548,69 @@ struct OutputService::Impl final {
 		for (;;) {
 			std::shared_ptr<AcceptedCommitSubscription> subscription;
 			OutputAcceptedCommitSubscriptionId subscriptionId{};
-			OutputAcceptedCommitEvent event;
-			std::shared_ptr<OutputAcceptedCommitListener> listener;
-			bool haveEvent{};
+			std::optional<OutputAcceptedCommitEvent> event;
 			{
-				std::lock_guard lock(mutex);
+				std::unique_lock lock(mutex);
 				for (const auto& [id, candidate] : acceptedCommitSubscriptions) {
 					if (!candidate || candidate->callbackInFlight) continue;
 					if (candidate->state == EOutputAcceptedCommitFeedState::Gap) continue;
-					if (candidate->state == EOutputAcceptedCommitFeedState::Stopped) {
-						subscriptionId = id;
-						subscription = candidate;
-						candidate->callbackInFlight = true;
-						event.state = EOutputAcceptedCommitFeedState::Stopped;
-						event.cursor.sequence = acceptedCommitSequence;
-						listener = candidate->listener;
-						haveEvent = true;
-						break;
-					}
-					const auto makeGapEvent = [&]() noexcept {
-						event = {};
-						event.state = EOutputAcceptedCommitFeedState::Gap;
-						event.cursor.sequence = candidate->gapToSequence;
-						event.missingFromSequence = candidate->gapFromSequence;
-						event.missingToSequence = candidate->gapToSequence;
+					const auto publishGap = [&]() noexcept {
+						event.emplace(OutputAcceptedCommitEvent::Gap(candidate->gapFromSequence, candidate->gapToSequence));
 						candidate->gapPending = false;
 						candidate->state = EOutputAcceptedCommitFeedState::Gap;
-						candidate->callbackInFlight = true;
 					};
-					const auto makeStoppedEvent = [&]() noexcept {
-						candidate->state = EOutputAcceptedCommitFeedState::Stopped;
-						candidate->stopPending = false;
-						candidate->callbackInFlight = true;
-						subscriptionId = id;
-						subscription = candidate;
-						event.state = EOutputAcceptedCommitFeedState::Stopped;
-						event.cursor.sequence = acceptedCommitSequence;
-						listener = candidate->listener;
-						haveEvent = true;
-					};
-
-					if (candidate->gapPending) {
-						if (candidate->nextSequence < candidate->gapFromSequence) {
-							const auto* commit = FindAcceptedCommitLocked(candidate->nextSequence);
-							if (commit) {
-								try {
-									event = {};
-									event.state = EOutputAcceptedCommitFeedState::Live;
-									event.commit = *commit;
-									event.cursor.sequence = commit->sequence;
-									if (candidate->nextSequence == std::numeric_limits<std::uint64_t>::max()) candidate->sequenceExhausted = true;
-									else AdvanceSequence(candidate->nextSequence);
-									candidate->callbackInFlight = true;
-									subscriptionId = id;
-									subscription = candidate;
-									listener = candidate->listener;
-									haveEvent = true;
-									break;
-								} catch (...) {
-									candidate->gapFromSequence = candidate->nextSequence;
-									candidate->gapToSequence = acceptedCommitSequence;
-									makeGapEvent();
-									subscriptionId = id;
-									subscription = candidate;
-									listener = candidate->listener;
-									haveEvent = true;
-									break;
-								}
+					if (candidate->state == EOutputAcceptedCommitFeedState::Stopped) {
+						event.emplace(OutputAcceptedCommitEvent::Stopped(acceptedCommitSequence));
+					} else if (candidate->gapPending && candidate->nextSequence >= candidate->gapFromSequence) {
+						// Earlier retained commits drain before the first missing sequence.
+						publishGap();
+					} else if (candidate->gapPending || (!candidate->sequenceExhausted
+						&& candidate->nextSequence <= acceptedCommitSequence)) {
+						auto commit = FindAcceptedCommitLocked(candidate->nextSequence);
+						if (commit) {
+							event.emplace(OutputAcceptedCommitEvent::Live(std::move(commit)));
+							if (candidate->nextSequence == std::numeric_limits<std::uint64_t>::max()) {
+								candidate->sequenceExhausted = true;
+							} else {
+								AdvanceSequence(candidate->nextSequence);
 							}
-							// A prior sequence disappeared without a recorded gap. Widen
-							// the explicit gap rather than delivering an out-of-order event.
+						} else {
 							candidate->gapFromSequence = candidate->nextSequence;
 							candidate->gapToSequence = std::max(candidate->gapToSequence, acceptedCommitSequence);
+							publishGap();
 						}
-						makeGapEvent();
-						subscriptionId = id;
-						subscription = candidate;
-						listener = candidate->listener;
-						haveEvent = true;
-						break;
-					}
-					if (candidate->sequenceExhausted) {
-						if (candidate->stopPending) {
-							makeStoppedEvent();
-							break;
-						}
+					} else if (candidate->stopPending) {
+						candidate->state = EOutputAcceptedCommitFeedState::Stopped;
+						candidate->stopPending = false;
+						event.emplace(OutputAcceptedCommitEvent::Stopped(acceptedCommitSequence));
+					} else {
 						continue;
 					}
-
-					const auto* commit = FindAcceptedCommitLocked(candidate->nextSequence);
-					if (commit) {
-						try {
-							event = {};
-							event.state = EOutputAcceptedCommitFeedState::Live;
-							event.commit = *commit;
-							event.cursor.sequence = commit->sequence;
-							if (candidate->nextSequence == std::numeric_limits<std::uint64_t>::max()) candidate->sequenceExhausted = true;
-							else AdvanceSequence(candidate->nextSequence);
-							candidate->callbackInFlight = true;
-							subscriptionId = id;
-							subscription = candidate;
-							listener = candidate->listener;
-							haveEvent = true;
-							break;
-						} catch (...) {
-							candidate->gapPending = false;
-							candidate->gapFromSequence = candidate->nextSequence;
-							candidate->gapToSequence = acceptedCommitSequence;
-							makeGapEvent();
-							subscriptionId = id;
-							subscription = candidate;
-							listener = candidate->listener;
-							haveEvent = true;
-							break;
-						}
-					}
-					if (candidate->nextSequence <= acceptedCommitSequence) {
-						candidate->gapPending = true;
-						candidate->gapFromSequence = candidate->nextSequence;
-						candidate->gapToSequence = acceptedCommitSequence;
-						makeGapEvent();
-						subscriptionId = id;
-						subscription = candidate;
-						listener = candidate->listener;
-						haveEvent = true;
-						break;
-					}
-					if (candidate->stopPending) {
-						makeStoppedEvent();
-						break;
-					}
+					candidate->callbackInFlight = true;
+					subscriptionId = id;
+					subscription = candidate;
+					break;
 				}
-				if (!haveEvent) {
+				if (!event) {
+					// Never allocate a second map at the noexcept stop boundary.
+					// A capture can unsubscribe another entry while being retired.
+					while (stopped && !acceptedCommitSubscriptions.empty()) {
+						{
+							auto retired = acceptedCommitSubscriptions.extract(acceptedCommitSubscriptions.begin());
+							lock.unlock();
+						}
+						lock.lock();
+					}
 					drainingAcceptedCommits = false;
 					acceptedCommitDispatchThreadId = {};
-					if (stopped) acceptedCommitSubscriptions.clear();
 					notificationDrained.notify_all();
 					return;
 				}
 			}
-			const auto terminalEvent = event.state != EOutputAcceptedCommitFeedState::Live;
-			try {
-				if (listener && *listener) (*listener)(event);
-			} catch (...) {
-				// Feed listeners are observers. One faulty listener cannot stop
-				// accepted commits from reaching other subscriptions.
-			}
+			const auto terminalEvent = event->state != EOutputAcceptedCommitFeedState::Live;
+			// One retained subscription owns the whole callback lifetime,
+			// including a concurrent disconnect or a reentrant Stop.
+			(void)platform::foundation::CallbackBoundary::Try([&] { subscription->listener(*event); });
 			{
 				std::lock_guard lock(mutex);
 				if (subscription) {
@@ -642,14 +627,53 @@ struct OutputService::Impl final {
 
 	[[nodiscard]] OutputServiceSnapshot SnapshotLocked() const
 	{
-		OutputServiceSnapshot snapshot{ .revision = revision, .stopped = stopped,
-			.droppedNotificationCount = notificationDispatcher.DroppedNotificationCountLocked(), .activeChannelId = activeChannelId };
-		snapshot.channels.reserve(channels.size());
-		for (const auto& [id, channel] : channels) {
-			(void)id;
-			snapshot.channels.push_back({ .channelId = channel.id, .label = channel.label, .owner = channel.owner, .kind = channel.kind, .metadata = channel.metadata, .visible = channel.visible, .lastShowPreservedFocus = channel.lastShowPreservedFocus, .droppedCharacterCount = channel.droppedCharacterCount, .text = channel.text, .logEntries = std::vector<OutputLogEntry>(channel.logEntries.begin(), channel.logEntries.end()), .projectedText = channel.projectedText });
+		std::vector<OutputChannelSnapshot> result;
+		result.reserve(channels.size());
+		for (const auto& item : channels) item.second.AppendSnapshotTo(result);
+		return { revision, stopped, notificationDispatcher.DroppedNotificationCountLocked(), activeChannelId, std::move(result) };
+	}
+
+	template <typename Request, typename Fingerprint, typename Mutate>
+	OutputOperationResult Apply(const Request& request, Fingerprint makeFingerprint, Mutate mutate)
+	{
+		bool drain{};
+		bool acceptedCommitDrain{};
+		OutputOperationResult result;
+		{
+			std::lock_guard lock(mutex);
+			RecordMutationAttemptLocked();
+			if (stopped) {
+				result = Current(EOutputOperationStatus::Stopped, EOutputOperationReason::None);
+			} else if (!IsValidOutputOperationId(request.operation.operationId)) {
+				result = Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOperationId);
+			} else {
+				const auto fingerprint = makeFingerprint(request);
+				if (const auto replay = ReplayOrConflictLocked(request.operation, fingerprint)) {
+					result = *replay;
+				} else if (request.operation.expectedRevision && *request.operation.expectedRevision != revision) {
+					result = Current(EOutputOperationStatus::StaleRevision, EOutputOperationReason::ExpectedRevisionMismatch);
+				} else {
+					result = mutate(*this, fingerprint, drain, acceptedCommitDrain);
+				}
+			}
+			RecordPublicResultLocked(result, true);
 		}
-		return snapshot;
+		if (drain) DrainNotifications();
+		if (acceptedCommitDrain) DrainAcceptedCommits();
+		return result;
+	}
+
+	OutputOperationResult ValidateOwnedChannel(const OutputOwner& owner, const std::string& channelId,
+		const EOutputChannelKind expectedKind, Channel*& channel)
+	{
+		if (!owner.IsValid()) return Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner);
+		if (!IsValidOutputStableId(channelId)) return Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
+		const auto found = channels.find(channelId);
+		if (found == channels.end()) return Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound);
+		if (found->second.owner != owner) return Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict);
+		if (found->second.kind != expectedKind) return Current(EOutputOperationStatus::Rejected, EOutputOperationReason::ChannelKindMismatch);
+		channel = &found->second;
+		return Current(EOutputOperationStatus::Succeeded, EOutputOperationReason::None);
 	}
 
 	template <typename Request>
@@ -668,18 +692,17 @@ struct OutputService::Impl final {
 
 bool OutputOwner::IsValid() const noexcept
 {
-	return generation != 0 && IsValidOutputStableId(ownerId);
+	return m_generation != 0 && IsValidOutputStableId(m_id);
 }
 
 OutputService::OutputService(OutputServiceLimits limits)
-	: m_impl(new Impl(std::move(limits)))
+	: m_impl(std::make_unique<Impl>(std::move(limits)))
 {
 }
 
 OutputService::~OutputService()
 {
 	(void)Stop();
-	delete m_impl;
 }
 
 bool IsValidOutputStableId(const std::string_view value) noexcept
@@ -697,54 +720,10 @@ bool IsValidOutputOperationId(const std::string_view value) noexcept
 
 namespace {
 
-template <typename ImplType, typename Request, typename Fingerprint, typename Mutate>
-OutputOperationResult Apply(ImplType& impl, const Request& request, Fingerprint makeFingerprint, Mutate mutate)
-{
-	bool drain{};
-	bool acceptedCommitDrain{};
-	OutputOperationResult result;
-	{
-		std::lock_guard lock(impl.mutex);
-		impl.RecordMutationAttemptLocked();
-		if (impl.stopped) {
-			result = impl.Current(EOutputOperationStatus::Stopped, EOutputOperationReason::None);
-		} else if (!IsValidOutputOperationId(request.operation.operationId)) {
-			result = impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOperationId);
-		} else {
-			const auto fingerprint = makeFingerprint(request);
-			if (const auto replay = impl.ReplayOrConflictLocked(request.operation, fingerprint)) {
-				result = *replay;
-			} else if (request.operation.expectedRevision && *request.operation.expectedRevision != impl.revision) {
-				result = impl.Current(EOutputOperationStatus::StaleRevision, EOutputOperationReason::ExpectedRevisionMismatch);
-			} else {
-				result = mutate(impl, fingerprint, drain, acceptedCommitDrain);
-			}
-		}
-		impl.RecordPublicResultLocked(result, true);
-	}
-	if (drain) impl.DrainNotifications();
-	if (acceptedCommitDrain) impl.DrainAcceptedCommits();
-	return result;
-}
-
 template <typename Channel>
 bool IsOwnedChannel(const Channel& channel, const OutputOwner& owner) noexcept
 {
-	return IsSameOwner(channel.owner, owner);
-}
-
-template <typename ImplType, typename Channel>
-OutputOperationResult ValidateOwnedChannel(ImplType& impl, const OutputOwner& owner, const std::string& channelId,
-	const EOutputChannelKind expectedKind, Channel*& channel)
-{
-	if (!owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner);
-	if (!IsValidOutputStableId(channelId)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
-	const auto found = impl.channels.find(channelId);
-	if (found == impl.channels.end()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound);
-	if (!IsOwnedChannel(found->second, owner)) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict);
-	if (found->second.kind != expectedKind) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::ChannelKindMismatch);
-	channel = &found->second;
-	return impl.Current(EOutputOperationStatus::Succeeded, EOutputOperationReason::None);
+	return channel.owner == owner;
 }
 
 std::string CreateFingerprint(const OutputCreateChannelRequest& request)
@@ -771,12 +750,12 @@ std::string ChannelFingerprint(const char* verb, const OutputChannelMutationRequ
 
 OutputOperationResult OutputService::CreateChannel(const OutputCreateChannelRequest& request)
 {
-	return Apply(*m_impl, request, CreateFingerprint, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, CreateFingerprint, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner);
 		if (!IsValidOutputStableId(request.channelId)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
 		if (request.label.empty() || request.label.size() > kMaximumLabelBytes || !IsValidUtf8(request.label, false)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidLabel);
 		if (!IsValidMetadata(request.metadata)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidMetadata);
-		const auto existingGeneration = impl.activeOwnerGenerations.find(request.owner.ownerId);
+		const auto existingGeneration = impl.activeOwnerGenerations.find(request.owner.Id());
 		if (existingGeneration == impl.activeOwnerGenerations.end()
 			&& impl.activeOwnerGenerations.size() >= impl.limits.maximumOwners) {
 			return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::OwnerLimitExceeded);
@@ -784,21 +763,21 @@ OutputOperationResult OutputService::CreateChannel(const OutputCreateChannelRequ
 		bool adoptsNewGeneration = false;
 		std::size_t replacedOwnerChannels = 0;
 		if (existingGeneration != impl.activeOwnerGenerations.end()) {
-			if (request.owner.generation < existingGeneration->second.generation
-				|| (request.owner.generation == existingGeneration->second.generation && existingGeneration->second.disposed)) {
+			if (request.owner.Generation() < existingGeneration->second.generation
+				|| (request.owner.Generation() == existingGeneration->second.generation && existingGeneration->second.disposed)) {
 				return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict);
 			}
-			adoptsNewGeneration = request.owner.generation > existingGeneration->second.generation;
+			adoptsNewGeneration = request.owner.Generation() > existingGeneration->second.generation;
 			if (adoptsNewGeneration) {
 				replacedOwnerChannels = static_cast<std::size_t>(std::count_if(
 					impl.channels.begin(), impl.channels.end(), [&request](const auto& entry) {
-						return entry.second.owner.ownerId == request.owner.ownerId;
+						return entry.second.owner.Id() == request.owner.Id();
 					}));
 			}
 		}
 		const auto existingChannel = impl.channels.find(request.channelId);
 		if (existingChannel != impl.channels.end()
-			&& !(adoptsNewGeneration && existingChannel->second.owner.ownerId == request.owner.ownerId)) {
+			&& !(adoptsNewGeneration && existingChannel->second.owner.Id() == request.owner.Id())) {
 			return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::InvalidChannelId);
 		}
 		if (impl.channels.size() - replacedOwnerChannels >= impl.limits.maximumChannels) {
@@ -807,14 +786,14 @@ OutputOperationResult OutputService::CreateChannel(const OutputCreateChannelRequ
 		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
 		if (adoptsNewGeneration) {
 			for (auto channel = impl.channels.begin(); channel != impl.channels.end();) {
-				if (channel->second.owner.ownerId == request.owner.ownerId) channel = impl.channels.erase(channel);
+				if (channel->second.owner.Id() == request.owner.Id()) channel = impl.channels.erase(channel);
 				else ++channel;
 			}
 			impl.activeChannelId.reset();
 			impl.SelectFallbackLocked();
 		}
-		impl.activeOwnerGenerations.insert_or_assign(request.owner.ownerId, Impl::OwnerGeneration{ .generation = request.owner.generation });
-		impl.channels.emplace(request.channelId, Impl::Channel{ .id = request.channelId, .label = request.label, .owner = request.owner, .kind = request.kind, .metadata = request.metadata });
+		impl.activeOwnerGenerations.insert_or_assign(request.owner.Id(), Impl::OwnerGeneration{ .generation = request.owner.Generation() });
+		impl.channels.try_emplace(request.channelId, request);
 		impl.SelectFallbackLocked();
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::CreateChannel, request, fingerprint,
 			EOutputChangeKind::ChannelCreated, request.channelId, drain, acceptedCommitDrain);
@@ -823,12 +802,12 @@ OutputOperationResult OutputService::CreateChannel(const OutputCreateChannelRequ
 
 OutputOperationResult OutputService::AppendOutput(const OutputTextMutationRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { return TextFingerprint("append-output", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, [](const auto& value) { return TextFingerprint("append-output", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!IsValidBoundedText(request.text, impl.limits.maximumPayloadBytes)) return impl.Current(EOutputOperationStatus::Rejected, request.text.size() > impl.limits.maximumPayloadBytes ? EOutputOperationReason::PayloadLimitExceeded : EOutputOperationReason::InvalidPayload);
-		Impl::Channel* channel{}; const auto valid = ValidateOwnedChannel(impl, request.owner, request.channelId, EOutputChannelKind::Output, channel); if (!valid.Succeeded()) return valid;
+		Impl::Channel* channel{}; const auto valid = impl.ValidateOwnedChannel(request.owner, request.channelId, EOutputChannelKind::Output, channel); if (!valid.Succeeded()) return valid;
 		if (request.text.empty()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None);
 		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
-		channel->text += request.text; KeepSuffix(channel->text, impl.limits.maximumTextBytesPerChannel, channel->droppedCharacterCount); channel->projectedText = channel->text;
+		channel->Write(request.text, false, impl.limits.maximumTextBytesPerChannel);
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::AppendOutput, request, fingerprint,
 			EOutputChangeKind::ContentAppended, request.channelId, drain, acceptedCommitDrain);
 	});
@@ -836,12 +815,12 @@ OutputOperationResult OutputService::AppendOutput(const OutputTextMutationReques
 
 OutputOperationResult OutputService::ReplaceOutput(const OutputTextMutationRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { return TextFingerprint("replace-output", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, [](const auto& value) { return TextFingerprint("replace-output", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!IsValidBoundedText(request.text, impl.limits.maximumPayloadBytes)) return impl.Current(EOutputOperationStatus::Rejected, request.text.size() > impl.limits.maximumPayloadBytes ? EOutputOperationReason::PayloadLimitExceeded : EOutputOperationReason::InvalidPayload);
-		Impl::Channel* channel{}; const auto valid = ValidateOwnedChannel(impl, request.owner, request.channelId, EOutputChannelKind::Output, channel); if (!valid.Succeeded()) return valid;
-		if (channel->text == request.text && channel->droppedCharacterCount == 0) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None);
+		Impl::Channel* channel{}; const auto valid = impl.ValidateOwnedChannel(request.owner, request.channelId, EOutputChannelKind::Output, channel); if (!valid.Succeeded()) return valid;
+		if (channel->ContainsExactly(request.text)) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None);
 		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
-		channel->text = request.text; channel->droppedCharacterCount = 0; KeepSuffix(channel->text, impl.limits.maximumTextBytesPerChannel, channel->droppedCharacterCount); channel->projectedText = channel->text;
+		channel->Write(request.text, true, impl.limits.maximumTextBytesPerChannel);
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::ReplaceOutput, request, fingerprint,
 			EOutputChangeKind::ContentReplaced, request.channelId, drain, acceptedCommitDrain);
 	});
@@ -849,7 +828,7 @@ OutputOperationResult OutputService::ReplaceOutput(const OutputTextMutationReque
 
 OutputOperationResult OutputService::AppendLog(const OutputLogMutationRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) {
+	return m_impl->Apply(request, [](const auto& value) {
 		std::string fingerprint("append-log;"); AppendOperation(fingerprint, value.operation); AppendOwner(fingerprint, value.owner); AppendToken(fingerprint, value.channelId); for (const auto& entry : value.entries) { AppendToken(fingerprint, std::to_string(static_cast<unsigned>(entry.level))); AppendToken(fingerprint, entry.message); AppendToken(fingerprint, entry.source.value_or("")); } return fingerprint;
 	}, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (request.entries.empty()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None);
@@ -860,11 +839,9 @@ OutputOperationResult OutputService::AppendLog(const OutputLogMutationRequest& r
 			if (!IsValidBoundedText(entry.message, impl.limits.maximumPayloadBytes) || entry.message.empty() || !IsValidMetadataValue(entry.source)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidPayload);
 			if (payloadBytes > impl.limits.maximumPayloadBytes) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::PayloadLimitExceeded);
 		}
-		Impl::Channel* channel{}; const auto valid = ValidateOwnedChannel(impl, request.owner, request.channelId, EOutputChannelKind::Log, channel); if (!valid.Succeeded()) return valid;
+		Impl::Channel* channel{}; const auto valid = impl.ValidateOwnedChannel(request.owner, request.channelId, EOutputChannelKind::Log, channel); if (!valid.Succeeded()) return valid;
 		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
-		channel->logEntries.insert(channel->logEntries.end(), request.entries.begin(), request.entries.end());
-		while (channel->logEntries.size() > impl.limits.maximumLogEntriesPerChannel) { channel->droppedCharacterCount += CharacterCount(RenderLogEntry(channel->logEntries.front())); channel->logEntries.pop_front(); }
-		impl.RebuildLogProjection(*channel);
+		channel->AppendLog(request.entries, impl.limits);
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::AppendLog, request, fingerprint,
 			EOutputChangeKind::ContentAppended, request.channelId, drain, acceptedCommitDrain);
 	});
@@ -872,13 +849,13 @@ OutputOperationResult OutputService::AppendLog(const OutputLogMutationRequest& r
 
 OutputOperationResult OutputService::Clear(const OutputChannelMutationRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { return ChannelFingerprint("clear", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, [](const auto& value) { return ChannelFingerprint("clear", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner);
 		if (!IsValidOutputStableId(request.channelId)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
 		const auto found = impl.channels.find(request.channelId); if (found == impl.channels.end()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound); if (!IsOwnedChannel(found->second, request.owner)) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict);
-		auto& channel = found->second; if (channel.text.empty() && channel.logEntries.empty() && channel.droppedCharacterCount == 0) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None);
+		auto& channel = found->second; if (channel.Empty()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None);
 		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
-		channel.text.clear(); channel.logEntries.clear(); channel.projectedText.clear(); channel.droppedCharacterCount = 0;
+		channel.Clear();
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::Clear, request, fingerprint,
 			EOutputChangeKind::ContentCleared, request.channelId, drain, acceptedCommitDrain);
 	});
@@ -886,10 +863,12 @@ OutputOperationResult OutputService::Clear(const OutputChannelMutationRequest& r
 
 OutputOperationResult OutputService::Show(const OutputShowChannelRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { std::string fingerprint("show;"); AppendOperation(fingerprint, value.operation); AppendOwner(fingerprint, value.owner); AppendToken(fingerprint, value.channelId); AppendToken(fingerprint, value.preserveFocus ? "1" : "0"); return fingerprint; }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, [](const auto& value) { std::string fingerprint("show;"); AppendOperation(fingerprint, value.operation); AppendOwner(fingerprint, value.owner); AppendToken(fingerprint, value.channelId); AppendToken(fingerprint, value.preserveFocus ? "1" : "0"); return fingerprint; }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner); if (!IsValidOutputStableId(request.channelId)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
 		const auto found = impl.channels.find(request.channelId); if (found == impl.channels.end()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound); if (!IsOwnedChannel(found->second, request.owner)) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict);
-		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None); found->second.visible = true; found->second.lastShowPreservedFocus = request.preserveFocus; impl.activeChannelId = request.channelId;
+		if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
+		found->second.Show(request.preserveFocus);
+		impl.activeChannelId = request.channelId;
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::Show, request, fingerprint,
 			EOutputChangeKind::ChannelShown, request.channelId, drain, acceptedCommitDrain);
 	});
@@ -897,11 +876,12 @@ OutputOperationResult OutputService::Show(const OutputShowChannelRequest& reques
 
 OutputOperationResult OutputService::Hide(const OutputChannelMutationRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { return ChannelFingerprint("hide", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, [](const auto& value) { return ChannelFingerprint("hide", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner); if (!IsValidOutputStableId(request.channelId)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
 		const auto found = impl.channels.find(request.channelId); if (found == impl.channels.end()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound); if (!IsOwnedChannel(found->second, request.owner)) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict);
-		if (!found->second.visible) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None); if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
-		found->second.visible = false; if (impl.activeChannelId && *impl.activeChannelId == request.channelId) { impl.activeChannelId.reset(); impl.SelectFallbackLocked(); }
+		if (!found->second.IsVisible()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::None); if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
+		found->second.Hide();
+		if (impl.activeChannelId && *impl.activeChannelId == request.channelId) { impl.activeChannelId.reset(); impl.SelectFallbackLocked(); }
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::Hide, request, fingerprint,
 			EOutputChangeKind::ChannelHidden, request.channelId, drain, acceptedCommitDrain);
 	});
@@ -909,7 +889,7 @@ OutputOperationResult OutputService::Hide(const OutputChannelMutationRequest& re
 
 OutputOperationResult OutputService::Dispose(const OutputChannelMutationRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { return ChannelFingerprint("dispose", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+	return m_impl->Apply(request, [](const auto& value) { return ChannelFingerprint("dispose", value); }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
 		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner); if (!IsValidOutputStableId(request.channelId)) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidChannelId);
 		const auto found = impl.channels.find(request.channelId); if (found == impl.channels.end()) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound); if (!IsOwnedChannel(found->second, request.owner)) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict); if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
 		impl.channels.erase(found); if (impl.activeChannelId && *impl.activeChannelId == request.channelId) { impl.activeChannelId.reset(); impl.SelectFallbackLocked(); }
@@ -920,9 +900,9 @@ OutputOperationResult OutputService::Dispose(const OutputChannelMutationRequest&
 
 OutputOperationResult OutputService::DisposeOwner(const OutputDisposeOwnerRequest& request)
 {
-	return Apply(*m_impl, request, [](const auto& value) { std::string fingerprint("dispose-owner;"); AppendOperation(fingerprint, value.operation); AppendOwner(fingerprint, value.owner); return fingerprint; }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
-		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner); const auto active = impl.activeOwnerGenerations.find(request.owner.ownerId); if (active == impl.activeOwnerGenerations.end() || active->second.disposed) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound); if (active->second.generation != request.owner.generation) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict); if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
-		for (auto iterator = impl.channels.begin(); iterator != impl.channels.end();) { if (IsSameOwner(iterator->second.owner, request.owner)) iterator = impl.channels.erase(iterator); else ++iterator; }
+	return m_impl->Apply(request, [](const auto& value) { std::string fingerprint("dispose-owner;"); AppendOperation(fingerprint, value.operation); AppendOwner(fingerprint, value.owner); return fingerprint; }, [&](Impl& impl, const std::string& fingerprint, bool& drain, bool& acceptedCommitDrain) {
+		if (!request.owner.IsValid()) return impl.Current(EOutputOperationStatus::Rejected, EOutputOperationReason::InvalidOwner); const auto active = impl.activeOwnerGenerations.find(request.owner.Id()); if (active == impl.activeOwnerGenerations.end() || active->second.disposed) return impl.Current(EOutputOperationStatus::NotApplicable, EOutputOperationReason::ChannelNotFound); if (active->second.generation != request.owner.Generation()) return impl.Current(EOutputOperationStatus::Conflict, EOutputOperationReason::OwnerGenerationConflict); if (impl.revision == std::numeric_limits<std::uint64_t>::max()) return impl.Current(EOutputOperationStatus::RevisionExhausted, EOutputOperationReason::None);
+		for (auto iterator = impl.channels.begin(); iterator != impl.channels.end();) { if (iterator->second.owner == request.owner) iterator = impl.channels.erase(iterator); else ++iterator; }
 		active->second.disposed = true; impl.activeChannelId.reset(); impl.SelectFallbackLocked();
 		return impl.FinalizeAcceptedCommitLocked(EOutputAcceptedCommitKind::DisposeOwner, request, fingerprint,
 			EOutputChangeKind::OwnerDisposed, std::nullopt, drain, acceptedCommitDrain);
@@ -931,6 +911,7 @@ OutputOperationResult OutputService::DisposeOwner(const OutputDisposeOwnerReques
 
 OutputOperationResult OutputService::Stop() noexcept
 {
+	OutputServiceNotificationDispatcher::RetiredListeners retired;
 	OutputOperationResult result;
 	bool acceptedCommitDrain{};
 	{
@@ -939,7 +920,12 @@ OutputOperationResult OutputService::Stop() noexcept
 		if (m_impl->stopped) {
 			result = m_impl->Current(EOutputOperationStatus::Succeeded, EOutputOperationReason::None);
 		} else {
-			m_impl->channels.clear(); m_impl->activeOwnerGenerations.clear(); m_impl->activeChannelId.reset(); m_impl->completedOperations.clear(); m_impl->completedOperationOrder.clear(); m_impl->notificationDispatcher.StopLocked();
+			m_impl->channels.clear();
+			m_impl->activeOwnerGenerations.clear();
+			m_impl->activeChannelId.reset();
+			m_impl->completedOperations.clear();
+			m_impl->completedOperationOrder.clear();
+			retired = m_impl->notificationDispatcher.StopLocked();
 			m_impl->StopAcceptedCommitSubscriptionsLocked(acceptedCommitDrain);
 			m_impl->stopped = true;
 			// At the terminal counter value we cannot publish another revision, but Stop still must close the service.
@@ -948,6 +934,7 @@ OutputOperationResult OutputService::Stop() noexcept
 		}
 		m_impl->RecordPublicResultLocked(result, false);
 	}
+	retired.reset();
 	if (acceptedCommitDrain) m_impl->DrainAcceptedCommits();
 	result.callbackDrainDeferred = m_impl->WaitForNotificationDrain();
 	return result;
@@ -977,14 +964,9 @@ OutputServiceSnapshot OutputService::Snapshot() const
 	return m_impl->SnapshotLocked();
 }
 
-std::optional<OutputServiceSubscriptionId> OutputService::Subscribe(OutputServiceListener listener)
+OutputSubscription OutputService::Observe(OutputServiceListener listener)
 {
-	return m_impl->notificationDispatcher.Subscribe(std::move(listener));
-}
-
-void OutputService::Unsubscribe(const OutputServiceSubscriptionId subscriptionId) noexcept
-{
-	m_impl->notificationDispatcher.Unsubscribe(subscriptionId);
+	return m_impl->notificationDispatcher.Observe(std::move(listener));
 }
 
 std::optional<OutputAcceptedCommitBootstrap> OutputService::SubscribeAcceptedCommits(OutputAcceptedCommitListener listener)
@@ -992,34 +974,34 @@ std::optional<OutputAcceptedCommitBootstrap> OutputService::SubscribeAcceptedCom
 	if (!listener) return std::nullopt;
 	std::shared_ptr<Impl::AcceptedCommitSubscription> subscription;
 	try {
-		subscription = std::make_shared<Impl::AcceptedCommitSubscription>();
-		subscription->listener = std::make_shared<OutputAcceptedCommitListener>(std::move(listener));
+		subscription = std::make_shared<Impl::AcceptedCommitSubscription>(std::move(listener));
 		std::lock_guard lock(m_impl->mutex);
 		if (m_impl->stopped || m_impl->acceptedCommitSubscriptions.size() >= m_impl->limits.maximumSubscriptions
 			|| m_impl->nextAcceptedCommitSubscriptionId == 0) return std::nullopt;
 		const auto subscriptionId = m_impl->nextAcceptedCommitSubscriptionId++;
 		const auto cursor = OutputAcceptedCommitCursor{ .sequence = m_impl->acceptedCommitSequence };
-		const auto snapshot = m_impl->SnapshotLocked();
+		// Prepare the fallible snapshot before publishing the registration.
+		// Once admitted, the receipt must be transferable without a copy.
+		static_assert(std::is_nothrow_move_constructible_v<OutputAcceptedCommitBootstrap>);
+		auto snapshot = m_impl->SnapshotLocked();
 		subscription->nextSequence = cursor.sequence;
 		if (subscription->nextSequence == std::numeric_limits<std::uint64_t>::max()) subscription->sequenceExhausted = true;
 		else Impl::AdvanceSequence(subscription->nextSequence);
 		m_impl->acceptedCommitSubscriptions.emplace(subscriptionId, subscription);
 		m_impl->PruneAcceptedCommitJournalLocked();
-		return OutputAcceptedCommitBootstrap{
-			.snapshot = snapshot,
-			.cursor = cursor,
-			.state = EOutputAcceptedCommitFeedState::Live,
-			.subscriptionId = subscriptionId,
-		};
-	} catch (...) {
+		return OutputAcceptedCommitBootstrap{ std::move(snapshot), cursor, subscriptionId };
+	} catch (const std::exception&) {
 		return std::nullopt;
 	}
 }
 
 void OutputService::UnsubscribeAcceptedCommits(const OutputAcceptedCommitSubscriptionId subscriptionId) noexcept
 {
+	// Release a disconnected listener only after the journal is consistent
+	// and unlocked. Capture destructors may inspect the service.
+	decltype(m_impl->acceptedCommitSubscriptions)::node_type retired;
 	std::lock_guard lock(m_impl->mutex);
-	m_impl->acceptedCommitSubscriptions.erase(subscriptionId);
+	retired = m_impl->acceptedCommitSubscriptions.extract(subscriptionId);
 	m_impl->PruneAcceptedCommitJournalLocked();
 }
 

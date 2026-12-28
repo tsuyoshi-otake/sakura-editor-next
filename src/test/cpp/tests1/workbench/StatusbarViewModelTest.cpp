@@ -34,6 +34,28 @@ TEST(StatusbarViewModel, HiddenStateUsesStableIdsAndSurvivesEntryRefresh)
 	EXPECT_TRUE(model.IsVisible("status.notifications"));
 }
 
+TEST(StatusbarViewModel, PublishedVisibilityIsStableAcrossRefreshAndRejectedRestore)
+{
+	StatusbarViewModel model;
+	ASSERT_TRUE(model.SetEntries({ { "status.host", L"Remote" } }));
+	ASSERT_TRUE(model.RestoreHiddenIds({ "status.zoom", "status.host" }));
+	const auto before = model.Snapshot();
+	ASSERT_FALSE(model.RestoreHiddenIds({ "status.host", "status.host" }));
+	EXPECT_EQ(before.HiddenIds(), model.Snapshot().HiddenIds());
+	ASSERT_TRUE(model.Toggle("status.host"));
+	ASSERT_TRUE(model.SetEntries({ { "status.host", L"Changed", EStatusbarEntryAlignment::Right, false } }));
+	const auto after = model.Snapshot();
+	ASSERT_EQ(1u, before.Entries().size());
+	ASSERT_EQ(1u, after.Entries().size());
+	EXPECT_EQ(L"Remote", before.Entries().front().Name());
+	EXPECT_EQ(EStatusbarEntryAlignment::Right, after.Entries().front().Alignment());
+	EXPECT_EQ(std::vector<std::string>({ "status.host", "status.zoom" }), before.HiddenIds());
+	EXPECT_FALSE(before.IsVisible("status.host"));
+	EXPECT_TRUE(after.IsVisible("status.host"));
+	EXPECT_FALSE(after.IsVisible("status.host", after.Entries().front().ProviderVisible()));
+	EXPECT_FALSE(after.IsVisible("status.zoom"));
+}
+
 TEST(StatusbarViewModel, RejectsDuplicateStableIdsAndHonorsProviderVisibility)
 {
 	StatusbarViewModel model;
@@ -53,6 +75,9 @@ TEST(StatusbarVisibilityMementoCodec, RoundTripsCanonicalHiddenIdsAndRejectsInva
 	ASSERT_TRUE(decoded.has_value());
 	EXPECT_EQ(hidden, *decoded);
 
+	EXPECT_FALSE(StatusbarVisibilityMementoCodec::Encode({ std::string(513, 'x') }).has_value());
+	EXPECT_FALSE(StatusbarVisibilityMementoCodec::Decode(R"(["ok",23])").has_value());
+	EXPECT_FALSE(StatusbarVisibilityMementoCodec::Decode(R"(["ok","invalid\u0000id"])").has_value());
 	EXPECT_FALSE(StatusbarVisibilityMementoCodec::Encode({ "duplicate", "duplicate" }).has_value());
 	EXPECT_FALSE(StatusbarVisibilityMementoCodec::Decode("[\"duplicate\",\"duplicate\"]").has_value());
 	EXPECT_FALSE(StatusbarVisibilityMementoCodec::Decode("{\"hidden\":[]}").has_value());

@@ -7,6 +7,8 @@
 #pragma once
 
 #include "workbench/rendering/FramePresentationOwner.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 
 #include <Windows.h>
 
@@ -14,6 +16,8 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
 namespace workbench::rendering {
@@ -42,9 +46,11 @@ enum class EFrameNativeSurfacePayloadStatus : std::uint8_t {
 };
 
 struct FrameNativeSurfacePayloadResult final {
-	EFrameNativeSurfacePayloadStatus status = EFrameNativeSurfacePayloadStatus::Invalid;
+	// A completed operation keeps its own outcome even across a reentrant
+	// replacement of the registration or the pending payload.
+	const EFrameNativeSurfacePayloadStatus status = EFrameNativeSurfacePayloadStatus::Invalid;
 
-	[[nodiscard]] bool Accepted() const noexcept
+	[[nodiscard]] constexpr bool Accepted() const noexcept
 	{
 		return status == EFrameNativeSurfacePayloadStatus::Registered
 			|| status == EFrameNativeSurfacePayloadStatus::Updated
@@ -65,24 +71,32 @@ struct FrameNativeSurfacePayloadResult final {
 //! registration sink. `displayEpoch` fences payloads against a newer display
 //! or compositor observation supplied by the caller.
 struct FrameNativeSurfacePayloadTarget final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t displayEpoch = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	HWND targetWindow = nullptr;
-	LONG x = 0;
-	LONG y = 0;
-	bool visible = false;
-	bool minimized = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t displayEpoch = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint32_t width = 0;
+	const std::uint32_t height = 0;
+	const cxx::WindowMessage::Handle targetWindow = nullptr;
+	const LONG x = 0;
+	const LONG y = 0;
+	const bool visible = false;
+	const bool minimized = false;
 
-	[[nodiscard]] bool IsValidIdentity() const noexcept
-	{
-		return surfaceId != 0 && surfaceLifetimeEpoch != 0
-			&& deviceEpoch != 0 && displayEpoch != 0 && layoutEpoch != 0;
-	}
+	[[nodiscard]] FramePresentationSurfaceSpec Presentation() const noexcept;
+	[[nodiscard]] bool IsValidIdentity() const noexcept;
+
+	//! Clock and visual offsets may change without reflowing a retained surface.
+	[[nodiscard]] bool SharesLayout(const FrameNativeSurfacePayloadTarget& other) const noexcept;
+	[[nodiscard]] bool SameProjection(const FrameNativeSurfacePayloadTarget& other) const noexcept;
+	[[nodiscard]] FrameNativeSurfacePayloadTarget WithVisibility(
+		bool isVisible, bool isMinimized) const noexcept;
+	//! A changed extent advances the layout fence once. Exhaustion leaves
+	//! the last valid projection and its pending frame intact.
+	[[nodiscard]] std::optional<FrameNativeSurfacePayloadTarget> Resized(
+		std::uint32_t newWidth, std::uint32_t newHeight) const noexcept;
+	[[nodiscard]] std::optional<FrameNativeSurfacePayloadTarget> NextLayout() const noexcept;
 };
 
 //! Asynchronous presentation callbacks. They must enqueue and return; the
@@ -133,20 +147,20 @@ public:
 	[[nodiscard]] FrameNativeSurfacePayloadResult CapturePending(
 		HDC sourceDc, const RECT& dirtyRect) noexcept;
 	//! Publishes the most recently captured immutable payload. The sink must be
-	//! nonblocking; a rejected payload remains available for a later retry.
+	//! nonblocking. A rejected payload remains available for a later retry
+	//! unless a reentrant capture, discard or close has superseded it.
 	[[nodiscard]] FrameNativeSurfacePayloadResult PublishPending() noexcept;
 	[[nodiscard]] FrameNativeSurfacePayloadResult Submit(
 		HDC sourceDc, const RECT& dirtyRect) noexcept;
+	//! Detach before notification. If the sink throws, the return status is
+	//! SinkRejected and the retired registration still stays closed locally.
 	[[nodiscard]] FrameNativeSurfacePayloadResult Close() noexcept;
 	//! Discards the currently captured payload without calling the sink.
-	void DiscardPending() noexcept
-	{
-		m_pendingFrame.reset();
-	}
-	[[nodiscard]] bool HasPending() const noexcept { return m_pendingFrame != nullptr; }
+	void DiscardPending() noexcept;
+	[[nodiscard]] bool HasPending() const noexcept;
 
-	[[nodiscard]] bool HasTarget() const noexcept { return m_hasTarget; }
-	[[nodiscard]] bool IsRegistered() const noexcept { return m_registered; }
+	[[nodiscard]] bool HasTarget() const noexcept { return m_target.has_value(); }
+	[[nodiscard]] bool IsRegistered() const noexcept;
 	[[nodiscard]] std::uint64_t NextRequestId() const noexcept
 	{
 		return m_requestId == (std::numeric_limits<std::uint64_t>::max)()
@@ -158,15 +172,12 @@ private:
 		kFrameMaximumNativeSurfaceDimension;
 	static constexpr std::size_t kMaximumPayloadBytes = 64u * 1024u * 1024u;
 
-	void CloseRegistered() noexcept;
-	void ResetStaging() noexcept;
+	class SinkBinding;
 	[[nodiscard]] bool EnsureStaging(std::uint32_t width, std::uint32_t height) noexcept;
 	[[nodiscard]] bool ResolveDirtyRect(const RECT& requested,
 		std::uint32_t width, std::uint32_t height, RECT& dirty) const noexcept;
 	[[nodiscard]] FrameNativeSurfaceRegistration MakeRegistration(
 		const FrameNativeSurfacePayloadTarget& target) const noexcept;
-	[[nodiscard]] bool EnsureRegistration(
-		const FrameNativeSurfaceRegistration& registration) noexcept;
 	[[nodiscard]] static bool SameRegistration(
 		const FrameNativeSurfaceRegistration& left,
 		const FrameNativeSurfaceRegistration& right) noexcept;
@@ -174,19 +185,17 @@ private:
 		const FrameNativeSurfacePayloadTarget& target,
 		EFrameNativeSurfacePayloadStatus visibleStatus) noexcept;
 
-	FrameNativeSurfacePayloadSink m_sink;
-	FrameNativeSurfacePayloadTarget m_target{};
-	bool m_hasTarget = false;
-	bool m_registered = false;
-	FrameNativeSurfaceRegistration m_registration{};
+	std::shared_ptr<SinkBinding> m_binding;
+	std::optional<FrameNativeSurfacePayloadTarget> m_target;
+	bool m_destroying = false;
 	FrameSurfaceId m_lastSurfaceId = 0;
 	std::uint64_t m_lastLifetimeEpoch = 0;
 	std::uint64_t m_requestId = 0;
-	std::shared_ptr<const FrameNativeSurfaceFrame> m_pendingFrame;
-	HDC m_stagingDc = nullptr;
-	HBITMAP m_stagingBitmap = nullptr;
-	HGDIOBJ m_stagingOriginalBitmap = nullptr;
-	void* m_stagingBits = nullptr;
+	// Reverse destruction restores the selected object before deleting the DIB.
+	cxx::ResourceHolder<&::DeleteDC> m_stagingDc;
+	cxx::ResourceHolder<&::DeleteObject, HBITMAP> m_stagingBitmap;
+	cxx::ResourceHolder<&::SelectObject> m_stagingOriginalBitmap{ nullptr };
+	std::span<const std::uint8_t> m_stagingPixels;
 	std::uint32_t m_stagingWidth = 0;
 	std::uint32_t m_stagingHeight = 0;
 	std::uint32_t m_stagingPitch = 0;

@@ -91,23 +91,23 @@ enum class ETraceKind : std::uint8_t {
 };
 
 struct TraceStep final {
-	ETraceKind kind{};
-	TraceRequest request;
+	const ETraceKind kind{};
+	const TraceRequest request;
 };
 
 struct TraceDefinition final {
-	std::uint64_t seed{};
-	OutputOwner owner;
-	OutputOwner replacementOwner;
-	std::string outputChannelId;
-	std::string logChannelId;
-	std::string shortText;
-	std::string longText;
-	std::string utf8BoundaryText;
-	std::string replacementText;
-	std::string oversizedText;
-	std::vector<OutputLogEntry> logEntries;
-	std::vector<TraceStep> steps;
+	const std::uint64_t seed{};
+	const OutputOwner owner;
+	const OutputOwner replacementOwner;
+	const std::string outputChannelId;
+	const std::string logChannelId;
+	const std::string shortText;
+	const std::string longText;
+	const std::string utf8BoundaryText;
+	const std::string replacementText;
+	const std::string oversizedText;
+	const std::vector<OutputLogEntry> logEntries;
+	const std::vector<TraceStep> steps;
 };
 
 struct MeasurementStatistics final {
@@ -132,18 +132,19 @@ struct QpcSample final {
 };
 
 struct BenchmarkSettings final {
-	std::filesystem::path outputPath;
-	std::uint64_t seed{ kDefaultSeed };
-	std::uint64_t affinityMask{ 1 };
-	std::size_t warmupBlocks{ 2 };
-	std::size_t measuredBlocks{ 10 };
-	std::size_t snapshotIterations{ 256 };
-	std::size_t lifecycleIterations{ kDefaultLifecycleIterations };
-	std::string configuration;
-	std::optional<std::string> expectedProvider;
+	const std::filesystem::path outputPath;
+	const std::uint64_t seed{ kDefaultSeed };
+	const std::uint64_t affinityMask{ 1 };
+	const std::size_t warmupBlocks{ 2 };
+	const std::size_t measuredBlocks{ 10 };
+	const std::size_t snapshotIterations{ 256 };
+	const std::size_t lifecycleIterations{ kDefaultLifecycleIterations };
+	const std::string configuration;
+	const std::optional<std::string> expectedProvider;
 };
 
-struct JsonLinesWriter final {
+class JsonLinesWriter final {
+public:
 	explicit JsonLinesWriter(const std::filesystem::path& path)
 		: stream(path, std::ios::binary | std::ios::trunc)
 	{
@@ -157,6 +158,7 @@ struct JsonLinesWriter final {
 		if (!stream) throw std::runtime_error("benchmark output cannot be written");
 	}
 
+private:
 	std::ofstream stream;
 };
 
@@ -274,8 +276,8 @@ std::uint64_t HashString(std::uint64_t hash, const std::string& value)
 
 std::uint64_t HashOwner(std::uint64_t hash, const OutputOwner& owner)
 {
-	hash = HashString(hash, owner.ownerId);
-	return HashInteger(hash, owner.generation);
+	hash = HashString(hash, owner.Id());
+	return HashInteger(hash, owner.Generation());
 }
 
 std::uint64_t HashOperation(std::uint64_t hash, const OutputOperation& operation)
@@ -309,7 +311,7 @@ std::uint64_t HashMetadata(std::uint64_t hash, const OutputChannelMetadata& meta
 
 std::uint64_t HashTraceRequest(std::uint64_t hash, const TraceRequest& request)
 {
-	return std::visit([hash](const auto& value) mutable {
+	return std::visit([&hash](const auto& value) {
 		using Value = std::decay_t<decltype(value)>;
 		if constexpr (std::is_same_v<Value, OutputCreateChannelRequest>) {
 			hash = HashInteger(hash, std::uint8_t{ 1 });
@@ -485,75 +487,75 @@ std::string MakeLongText(const std::uint64_t seed)
 
 TraceDefinition MakeTrace(const std::uint64_t seed)
 {
-	TraceDefinition trace;
-	trace.seed = seed;
-	trace.owner = { .ownerId = Token("bench.owner", seed, 1), .generation = 1 };
-	trace.replacementOwner = { .ownerId = trace.owner.ownerId, .generation = 2 };
-	trace.outputChannelId = Token("bench.output", seed, 1);
-	trace.logChannelId = Token("bench.log", seed, 1);
-	trace.shortText = "short." + Hex(seed);
-	trace.longText = MakeLongText(seed);
-	trace.utf8BoundaryText = "utf8.boundary.";
-	trace.utf8BoundaryText.append("\xe3\x81\x82", 3);
-	trace.utf8BoundaryText.append("\xf0\x9f\x98\x80", 4);
-	trace.utf8BoundaryText.append("." + Hex(seed));
-	trace.replacementText = "replacement." + Hex(seed);
-	trace.oversizedText.assign(4'200, 'x');
-	trace.logEntries = {
+	OutputOwner owner = { Token("bench.owner", seed, 1), 1 };
+	OutputOwner replacementOwner = { owner.Id(), 2 };
+	std::string outputChannelId = Token("bench.output", seed, 1);
+	std::string logChannelId = Token("bench.log", seed, 1);
+	std::string shortText = "short." + Hex(seed);
+	std::string longText = MakeLongText(seed);
+	std::string utf8BoundaryText = "utf8.boundary.";
+	utf8BoundaryText.append("\xe3\x81\x82", 3);
+	utf8BoundaryText.append("\xf0\x9f\x98\x80", 4);
+	utf8BoundaryText.append("." + Hex(seed));
+	std::string replacementText = "replacement." + Hex(seed);
+	std::string oversizedText(4'200, 'x');
+	std::vector<OutputLogEntry> logEntries = {
 		{ .level = EOutputLogLevel::Info, .message = "info." + Hex(seed), .source = std::string("issue-274") },
 		{ .level = EOutputLogLevel::Warning, .message = "warning." + Hex(seed), .source = std::nullopt },
 		{ .level = EOutputLogLevel::Error, .message = "error." + Hex(seed), .source = std::string("issue-274") },
 	};
 
-	const auto operation = [&trace](std::string_view suffix, const std::uint64_t index) {
-		return Token(std::string("bench.op.") + std::string(suffix), trace.seed, index);
+	const auto operation = [seed](std::string_view suffix, const std::uint64_t index) {
+		return Token(std::string("bench.op.") + std::string(suffix), seed, index);
 	};
-	trace.steps = {
-		{ ETraceKind::CreateOutput, CreateRequest(operation("create-output", 1), trace.owner,
-			trace.outputChannelId, EOutputChannelKind::Output, "Bench Output") },
-		{ ETraceKind::CreateLog, CreateRequest(operation("create-log", 2), trace.owner,
-			trace.logChannelId, EOutputChannelKind::Log, "Bench Log") },
-		{ ETraceKind::AppendShort, TextRequest(operation("append-short", 3), trace.owner,
-			trace.outputChannelId, trace.shortText) },
-		{ ETraceKind::AppendLong, TextRequest(operation("append-long", 4), trace.owner,
-			trace.outputChannelId, trace.longText) },
-		{ ETraceKind::AppendUtf8Boundary, TextRequest(operation("append-utf8", 5), trace.owner,
-			trace.outputChannelId, trace.utf8BoundaryText) },
-		{ ETraceKind::ReplaceOutput, TextRequest(operation("replace-output", 6), trace.owner,
-			trace.outputChannelId, trace.replacementText) },
-		{ ETraceKind::AppendLog, LogRequest(operation("append-log", 7), trace.owner,
-			trace.logChannelId, trace.logEntries) },
-		{ ETraceKind::ClearLog, ChannelRequest(operation("clear-log", 8), trace.owner,
-			trace.logChannelId) },
-		{ ETraceKind::ShowOutput, ShowRequest(operation("show-output", 9), trace.owner,
-			trace.outputChannelId, true) },
-		{ ETraceKind::HideOutput, ChannelRequest(operation("hide-output", 10), trace.owner,
-			trace.outputChannelId) },
-		{ ETraceKind::CreateReplacement, CreateRequest(operation("create-replacement", 11), trace.replacementOwner,
-			trace.outputChannelId, EOutputChannelKind::Output, "Replacement Output") },
-		{ ETraceKind::OldOwnerFenced, TextRequest(operation("old-owner-fenced", 12), trace.owner,
-			trace.outputChannelId, "old-owner") },
-		{ ETraceKind::NotApplicableEmpty, TextRequest(operation("not-applicable-empty", 13), trace.replacementOwner,
-			trace.outputChannelId, "") },
-		{ ETraceKind::DisposeOutput, ChannelRequest(operation("dispose-output", 14), trace.replacementOwner,
-			trace.outputChannelId) },
-		{ ETraceKind::DisposeOwner, DisposeOwnerRequest(operation("dispose-owner", 15), trace.replacementOwner) },
-		{ ETraceKind::ReplayCreateOutput, CreateRequest(operation("create-output", 1), trace.owner,
-			trace.outputChannelId, EOutputChannelKind::Output, "Bench Output") },
-		{ ETraceKind::OperationIdConflict, CreateRequest(operation("create-output", 1), trace.owner,
-			trace.outputChannelId, EOutputChannelKind::Output, "Conflict Label") },
-		{ ETraceKind::StaleRevision, TextRequest(operation("stale-revision", 16), trace.replacementOwner,
-			trace.outputChannelId, "stale", 1) },
+	std::vector<TraceStep> steps = {
+		{ ETraceKind::CreateOutput, CreateRequest(operation("create-output", 1), owner,
+			outputChannelId, EOutputChannelKind::Output, "Bench Output") },
+		{ ETraceKind::CreateLog, CreateRequest(operation("create-log", 2), owner,
+			logChannelId, EOutputChannelKind::Log, "Bench Log") },
+		{ ETraceKind::AppendShort, TextRequest(operation("append-short", 3), owner,
+			outputChannelId, shortText) },
+		{ ETraceKind::AppendLong, TextRequest(operation("append-long", 4), owner,
+			outputChannelId, longText) },
+		{ ETraceKind::AppendUtf8Boundary, TextRequest(operation("append-utf8", 5), owner,
+			outputChannelId, utf8BoundaryText) },
+		{ ETraceKind::ReplaceOutput, TextRequest(operation("replace-output", 6), owner,
+			outputChannelId, replacementText) },
+		{ ETraceKind::AppendLog, LogRequest(operation("append-log", 7), owner,
+			logChannelId, logEntries) },
+		{ ETraceKind::ClearLog, ChannelRequest(operation("clear-log", 8), owner,
+			logChannelId) },
+		{ ETraceKind::ShowOutput, ShowRequest(operation("show-output", 9), owner,
+			outputChannelId, true) },
+		{ ETraceKind::HideOutput, ChannelRequest(operation("hide-output", 10), owner,
+			outputChannelId) },
+		{ ETraceKind::CreateReplacement, CreateRequest(operation("create-replacement", 11), replacementOwner,
+			outputChannelId, EOutputChannelKind::Output, "Replacement Output") },
+		{ ETraceKind::OldOwnerFenced, TextRequest(operation("old-owner-fenced", 12), owner,
+			outputChannelId, "old-owner") },
+		{ ETraceKind::NotApplicableEmpty, TextRequest(operation("not-applicable-empty", 13), replacementOwner,
+			outputChannelId, "") },
+		{ ETraceKind::DisposeOutput, ChannelRequest(operation("dispose-output", 14), replacementOwner,
+			outputChannelId) },
+		{ ETraceKind::DisposeOwner, DisposeOwnerRequest(operation("dispose-owner", 15), replacementOwner) },
+		{ ETraceKind::ReplayCreateOutput, CreateRequest(operation("create-output", 1), owner,
+			outputChannelId, EOutputChannelKind::Output, "Bench Output") },
+		{ ETraceKind::OperationIdConflict, CreateRequest(operation("create-output", 1), owner,
+			outputChannelId, EOutputChannelKind::Output, "Conflict Label") },
+		{ ETraceKind::StaleRevision, TextRequest(operation("stale-revision", 16), replacementOwner,
+			outputChannelId, "stale", 1) },
 		{ ETraceKind::RejectedOwner, TextRequest(operation("rejected-owner", 17), {},
-			trace.outputChannelId, "rejected") },
-		{ ETraceKind::RejectedPayload, TextRequest(operation("rejected-payload", 18), trace.replacementOwner,
-			trace.outputChannelId, trace.oversizedText) },
-		{ ETraceKind::Stop, OutputDisposeOwnerRequest{ .operation = Operation(operation("stop", 19)), .owner = trace.replacementOwner } },
-		{ ETraceKind::RepeatedStop, OutputDisposeOwnerRequest{ .operation = Operation(operation("repeated-stop", 20)), .owner = trace.replacementOwner } },
-		{ ETraceKind::PostStopAppend, TextRequest(operation("post-stop", 21), trace.replacementOwner,
-			trace.outputChannelId, "post-stop") },
+			outputChannelId, "rejected") },
+		{ ETraceKind::RejectedPayload, TextRequest(operation("rejected-payload", 18), replacementOwner,
+			outputChannelId, oversizedText) },
+		{ ETraceKind::Stop, OutputDisposeOwnerRequest{ .operation = Operation(operation("stop", 19)), .owner = replacementOwner } },
+		{ ETraceKind::RepeatedStop, OutputDisposeOwnerRequest{ .operation = Operation(operation("repeated-stop", 20)), .owner = replacementOwner } },
+		{ ETraceKind::PostStopAppend, TextRequest(operation("post-stop", 21), replacementOwner,
+			outputChannelId, "post-stop") },
 	};
-	return trace;
+	return { seed, std::move(owner), std::move(replacementOwner), std::move(outputChannelId),
+		std::move(logChannelId), std::move(shortText), std::move(longText), std::move(utf8BoundaryText),
+		std::move(replacementText), std::move(oversizedText), std::move(logEntries), std::move(steps) };
 }
 
 OutputServiceLimits MeasurementLimits()
@@ -578,9 +580,8 @@ std::unique_ptr<IOutputService> CreateSelectedProvider(const OutputServiceLimits
 		throw std::runtime_error("compile-selected Output provider factory failed");
 	}
 	const auto expectedKind = DefaultOutputProviderKind();
-	const auto& factoryHealth = result.health;
-	if (result.kind != expectedKind
-		|| factoryHealth.kind != expectedKind
+	const auto& factoryHealth = result.Health();
+	if (factoryHealth.kind != expectedKind
 		|| factoryHealth.factoryStatus != EOutputProviderFactoryStatus::Created
 		|| factoryHealth.initializationStage != EOutputProviderInitializationStage::Ready
 		|| factoryHealth.lifecycle != EOutputProviderLifecycle::Ready
@@ -590,8 +591,9 @@ std::unique_ptr<IOutputService> CreateSelectedProvider(const OutputServiceLimits
 		|| factoryHealth.testOverrideActive) {
 		throw std::runtime_error("Output provider factory health disagrees with the compile-selected provider");
 	}
-	if (!result.provider) throw std::runtime_error("Output provider factory returned no provider");
-	const auto providerHealth = result.provider->Health();
+	auto provider = std::move(result).TakeProvider();
+	if (!provider) throw std::runtime_error("Output provider factory returned no provider");
+	const auto providerHealth = provider->Health();
 	if (providerHealth.kind != expectedKind
 		|| providerHealth.factoryStatus != EOutputProviderFactoryStatus::Created
 		|| providerHealth.initializationStage != EOutputProviderInitializationStage::Ready
@@ -602,7 +604,7 @@ std::unique_ptr<IOutputService> CreateSelectedProvider(const OutputServiceLimits
 		|| providerHealth.testOverrideActive) {
 		throw std::runtime_error("Output provider health disagrees with factory health");
 	}
-	return std::move(result.provider);
+	return provider;
 }
 
 const char* ProviderName(const EOutputProviderKind kind) noexcept
@@ -656,17 +658,17 @@ std::uint64_t ApplyProcessAffinity(const std::uint64_t requestedMask)
 
 std::uint64_t HashSnapshot(const OutputServiceSnapshot& snapshot)
 {
-	std::uint64_t hash = HashInteger(1469598103934665603ULL, snapshot.revision);
-	hash = HashInteger(hash, static_cast<std::uint8_t>(snapshot.stopped));
-	hash = HashInteger(hash, snapshot.droppedNotificationCount);
-	if (snapshot.activeChannelId) {
+	std::uint64_t hash = HashInteger(1469598103934665603ULL, snapshot.Revision());
+	hash = HashInteger(hash, static_cast<std::uint8_t>(snapshot.Stopped()));
+	hash = HashInteger(hash, snapshot.DroppedNotificationCount());
+	if (snapshot.ActiveChannelId()) {
 		hash = HashInteger(hash, std::uint8_t{ 1 });
-		hash = HashString(hash, *snapshot.activeChannelId);
+		hash = HashString(hash, *snapshot.ActiveChannelId());
 	} else {
 		hash = HashInteger(hash, std::uint8_t{ 0 });
 	}
-	hash = HashInteger(hash, snapshot.channels.size());
-	for (const auto& channel : snapshot.channels) {
+	hash = HashInteger(hash, snapshot.Channels().size());
+	for (const auto& channel : snapshot.Channels()) {
 		hash = HashString(hash, channel.channelId);
 		hash = HashString(hash, channel.label);
 		hash = HashOwner(hash, channel.owner);
@@ -762,63 +764,70 @@ OutputServiceSnapshot PrepareSnapshotState(IOutputService& service, const TraceD
 	return service.Snapshot();
 }
 
-struct NormalLifecycle final {
+// Listeners capture this instance. Construct the complete batch in place
+// before timing begins and keep each listener bound to a stable address.
+class NormalLifecycle final {
+public:
+	NormalLifecycle(const NormalLifecycle&) = delete;
+	NormalLifecycle& operator=(const NormalLifecycle&) = delete;
+
+	NormalLifecycle() : service(CreateSelectedProvider(MeasurementLimits()))
+	{
+		throwingSubscription = service->Observe([](const OutputServiceChange&) {
+			throw std::runtime_error("benchmark listener exception");
+		});
+		if (!throwingSubscription) throw std::runtime_error("throwing listener subscription failed");
+		recordingSubscription = service->Observe([this](const OutputServiceChange&) {
+			++callbackDepth;
+			++outcome.callbackCount;
+			outcome.maximumCallbackDepth = std::max(
+				outcome.maximumCallbackDepth, callbackDepth);
+			--callbackDepth;
+		});
+		if (!recordingSubscription) {
+			throwingSubscription.reset();
+			throw std::runtime_error("recording listener subscription failed");
+		}
+	}
+
+	void Execute(const TraceDefinition& trace)
+	{
+		for (const auto& step : trace.steps) {
+			const auto result = ExecuteStep(*service, step);
+			RecordResult(outcome, result);
+		}
+	}
+
+	const TraceOutcome& Finalize()
+	{
+		outcome.snapshotDigest = HashSnapshot(service->Snapshot());
+		outcome.droppedNotificationCount = service->Snapshot().DroppedNotificationCount();
+		const auto finalSnapshot = service->Snapshot();
+		if (!finalSnapshot.Stopped()) throw std::runtime_error("normal workload did not stop the provider");
+		if (outcome.callbackCount == 0 || outcome.maximumCallbackDepth != 1) {
+			throw std::runtime_error("normal workload listener accounting failed");
+		}
+		if (outcome.statusCounts[StatusIndex(EOutputOperationStatus::Succeeded)] == 0
+			|| outcome.statusCounts[StatusIndex(EOutputOperationStatus::Replayed)] == 0
+			|| outcome.statusCounts[StatusIndex(EOutputOperationStatus::NotApplicable)] == 0
+			|| outcome.statusCounts[StatusIndex(EOutputOperationStatus::Rejected)] == 0
+			|| outcome.statusCounts[StatusIndex(EOutputOperationStatus::Conflict)] == 0
+			|| outcome.statusCounts[StatusIndex(EOutputOperationStatus::StaleRevision)] == 0
+			|| outcome.statusCounts[StatusIndex(EOutputOperationStatus::Stopped)] == 0) {
+			throw std::runtime_error("normal workload did not cover every result status");
+		}
+		recordingSubscription.reset();
+		throwingSubscription.reset();
+		return outcome;
+	}
+
+private:
 	std::unique_ptr<IOutputService> service;
 	TraceOutcome outcome;
 	std::uint64_t callbackDepth{};
-	std::optional<OutputServiceSubscriptionId> throwingSubscription;
-	std::optional<OutputServiceSubscriptionId> recordingSubscription;
+	OutputSubscription throwingSubscription;
+	OutputSubscription recordingSubscription;
 };
-
-void PrepareNormalLifecycle(NormalLifecycle& lifecycle)
-{
-	lifecycle.service = CreateSelectedProvider(MeasurementLimits());
-	lifecycle.throwingSubscription = lifecycle.service->Subscribe([](const OutputServiceChange&) {
-		throw std::runtime_error("benchmark listener exception");
-	});
-	if (!lifecycle.throwingSubscription) throw std::runtime_error("throwing listener subscription failed");
-	lifecycle.recordingSubscription = lifecycle.service->Subscribe([&lifecycle](const OutputServiceChange&) {
-		++lifecycle.callbackDepth;
-		++lifecycle.outcome.callbackCount;
-		lifecycle.outcome.maximumCallbackDepth = std::max(
-			lifecycle.outcome.maximumCallbackDepth, lifecycle.callbackDepth);
-		--lifecycle.callbackDepth;
-	});
-	if (!lifecycle.recordingSubscription) {
-		lifecycle.service->Unsubscribe(*lifecycle.throwingSubscription);
-		throw std::runtime_error("recording listener subscription failed");
-	}
-}
-
-void ExecuteNormalLifecycle(NormalLifecycle& lifecycle, const TraceDefinition& trace)
-{
-	for (const auto& step : trace.steps) {
-		const auto result = ExecuteStep(*lifecycle.service, step);
-		RecordResult(lifecycle.outcome, result);
-	}
-}
-
-void FinalizeNormalLifecycle(NormalLifecycle& lifecycle)
-{
-	lifecycle.outcome.snapshotDigest = HashSnapshot(lifecycle.service->Snapshot());
-	lifecycle.outcome.droppedNotificationCount = lifecycle.service->Snapshot().droppedNotificationCount;
-	const auto finalSnapshot = lifecycle.service->Snapshot();
-	if (!finalSnapshot.stopped) throw std::runtime_error("normal workload did not stop the provider");
-	if (lifecycle.outcome.callbackCount == 0 || lifecycle.outcome.maximumCallbackDepth != 1) {
-		throw std::runtime_error("normal workload listener accounting failed");
-	}
-	if (lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::Succeeded)] == 0
-		|| lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::Replayed)] == 0
-		|| lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::NotApplicable)] == 0
-		|| lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::Rejected)] == 0
-		|| lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::Conflict)] == 0
-		|| lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::StaleRevision)] == 0
-		|| lifecycle.outcome.statusCounts[StatusIndex(EOutputOperationStatus::Stopped)] == 0) {
-		throw std::runtime_error("normal workload did not cover every result status");
-	}
-	lifecycle.service->Unsubscribe(*lifecycle.recordingSubscription);
-	lifecycle.service->Unsubscribe(*lifecycle.throwingSubscription);
-}
 
 void MergeOutcome(TraceOutcome& total, const TraceOutcome& part)
 {
@@ -840,21 +849,15 @@ QpcSample MeasureNormalBlock(
 	TraceOutcome& outcome)
 {
 	outcome = {};
-	std::vector<NormalLifecycle> lifecycles;
-	lifecycles.reserve(lifecycleIterations);
-	for (std::size_t index = 0; index < lifecycleIterations; ++index) {
-		lifecycles.emplace_back();
-		PrepareNormalLifecycle(lifecycles.back());
-	}
+	std::vector<NormalLifecycle> lifecycles(lifecycleIterations);
 	QpcSample sample{ .frequency = ReadQpcFrequency() };
 	sample.begin = ReadQpc();
 	for (auto& lifecycle : lifecycles) {
-		ExecuteNormalLifecycle(lifecycle, trace);
+		lifecycle.Execute(trace);
 	}
 	sample.end = ReadQpc();
 	for (auto& lifecycle : lifecycles) {
-		FinalizeNormalLifecycle(lifecycle);
-		MergeOutcome(outcome, lifecycle.outcome);
+		MergeOutcome(outcome, lifecycle.Finalize());
 	}
 	return sample;
 }
@@ -876,16 +879,16 @@ QpcSample MeasureSnapshotBlock(
 	}
 	sample.end = ReadQpc();
 	outcome.snapshotDigest = digest;
-	outcome.droppedNotificationCount = service.Snapshot().droppedNotificationCount;
+	outcome.droppedNotificationCount = service.Snapshot().DroppedNotificationCount();
 	return sample;
 }
 
-struct DropScenario final {
-	QpcSample sample;
-	TraceOutcome outcome;
+struct MeasuredScenario final {
+	const QpcSample sample;
+	const TraceOutcome outcome;
 };
 
-DropScenario MeasureDropBlock(const TraceDefinition& trace)
+MeasuredScenario MeasureDropBlock(const TraceDefinition& trace)
 {
 	OutputServiceLimits limits = MeasurementLimits();
 	limits.maximumPendingNotifications = 1;
@@ -897,7 +900,7 @@ DropScenario MeasureDropBlock(const TraceDefinition& trace)
 	bool releaseCallback{};
 	std::uint64_t blockerCallbacks{};
 
-	const auto blocker = service->Subscribe([&](const OutputServiceChange&) {
+	auto blocker = service->Observe([&](const OutputServiceChange&) {
 		std::unique_lock lock(gateMutex);
 		++blockerCallbacks;
 		if (blockerCallbacks == 1) {
@@ -908,7 +911,7 @@ DropScenario MeasureDropBlock(const TraceDefinition& trace)
 	});
 	if (!blocker) throw std::runtime_error("drop blocker subscription failed");
 	std::uint64_t removedCallbacks{};
-	const auto toUnsubscribe = service->Subscribe([&removedCallbacks](const OutputServiceChange&) {
+	auto toUnsubscribe = service->Observe([&removedCallbacks](const OutputServiceChange&) {
 		++removedCallbacks;
 	});
 	if (!toUnsubscribe) throw std::runtime_error("drop unsubscribe subscription failed");
@@ -924,14 +927,14 @@ DropScenario MeasureDropBlock(const TraceDefinition& trace)
 			lock.unlock();
 			gateCondition.notify_all();
 			creator.join();
-			service->Unsubscribe(*blocker);
-			service->Unsubscribe(*toUnsubscribe);
+			blocker.reset();
+			toUnsubscribe.reset();
 			(void)service->Stop();
 			throw std::runtime_error("drop blocker callback did not start");
 		}
 	}
 
-	service->Unsubscribe(*toUnsubscribe);
+	toUnsubscribe.reset();
 	QpcSample sample{ .frequency = ReadQpcFrequency() };
 	sample.begin = ReadQpc();
 	const auto append = service->AppendOutput(TextRequest(
@@ -955,18 +958,13 @@ DropScenario MeasureDropBlock(const TraceDefinition& trace)
 	outcome.callbackCount = blockerCallbacks;
 	outcome.maximumCallbackDepth = 1;
 	outcome.snapshotDigest = HashSnapshot(service->Snapshot());
-	outcome.droppedNotificationCount = service->Snapshot().droppedNotificationCount;
+	outcome.droppedNotificationCount = service->Snapshot().DroppedNotificationCount();
 	if (removedCallbacks != 0) throw std::runtime_error("unsubscribed listener was invoked");
 	if (outcome.droppedNotificationCount == 0) throw std::runtime_error("drop workload did not drop a notification");
 	return { .sample = sample, .outcome = outcome };
 }
 
-struct CallbackStopScenario final {
-	QpcSample sample;
-	TraceOutcome outcome;
-};
-
-CallbackStopScenario MeasureCallbackStopBlock(const TraceDefinition& trace)
+MeasuredScenario MeasureCallbackStopBlock(const TraceDefinition& trace)
 {
 	const auto service = CreateSelectedProvider(MeasurementLimits());
 	TraceOutcome outcome{};
@@ -974,7 +972,7 @@ CallbackStopScenario MeasureCallbackStopBlock(const TraceDefinition& trace)
 	std::optional<OutputOperationResult> callbackStop;
 	std::optional<OutputOperationResult> repeatedCallbackStop;
 	std::uint64_t callbackCount{};
-	const auto subscription = service->Subscribe([&](const OutputServiceChange&) {
+	const auto subscription = service->Observe([&](const OutputServiceChange&) {
 		std::lock_guard lock(resultMutex);
 		++callbackCount;
 		if (callbackCount == 1) {
@@ -998,7 +996,7 @@ CallbackStopScenario MeasureCallbackStopBlock(const TraceDefinition& trace)
 	outcome.callbackCount = callbackCount;
 	outcome.maximumCallbackDepth = 1;
 	outcome.snapshotDigest = HashSnapshot(service->Snapshot());
-	outcome.droppedNotificationCount = service->Snapshot().droppedNotificationCount;
+	outcome.droppedNotificationCount = service->Snapshot().DroppedNotificationCount();
 	if (!callbackStop->callbackDrainDeferred || !repeatedCallbackStop->callbackDrainDeferred
 		|| externalRetry.callbackDrainDeferred) {
 		throw std::runtime_error("callback Stop drain contract was not observed");
@@ -1105,34 +1103,41 @@ void WriteSummary(
 
 BenchmarkSettings ReadSettings()
 {
-	BenchmarkSettings settings;
+	const BenchmarkSettings defaults{};
 	const auto output = GetEnvironment("SAKURA_OUTPUT_BENCHMARK_OUTPUT");
 	if (output.empty()) throw std::runtime_error("SAKURA_OUTPUT_BENCHMARK_OUTPUT is required");
-	settings.outputPath = std::filesystem::path(output);
-	settings.seed = ParseUnsigned(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_SEED"),
+	const auto seed = ParseUnsigned(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_SEED"),
 		"SAKURA_OUTPUT_BENCHMARK_SEED", kDefaultSeed);
-	settings.affinityMask = ParseUnsigned(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_AFFINITY_MASK"),
+	const auto affinityMask = ParseUnsigned(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_AFFINITY_MASK"),
 		"SAKURA_OUTPUT_BENCHMARK_AFFINITY_MASK", 1);
-	if (settings.affinityMask == 0) {
+	if (affinityMask == 0) {
 		throw std::runtime_error("SAKURA_OUTPUT_BENCHMARK_AFFINITY_MASK must be nonzero");
 	}
-	settings.warmupBlocks = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_WARMUP_BLOCKS"),
-		"SAKURA_OUTPUT_BENCHMARK_WARMUP_BLOCKS", settings.warmupBlocks, kMaximumWarmupBlocks);
-	settings.measuredBlocks = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_BLOCKS"),
-		"SAKURA_OUTPUT_BENCHMARK_BLOCKS", settings.measuredBlocks, kMaximumBlocks);
-	settings.snapshotIterations = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_SNAPSHOT_ITERATIONS"),
-		"SAKURA_OUTPUT_BENCHMARK_SNAPSHOT_ITERATIONS", settings.snapshotIterations, kMaximumSnapshotIterations);
-	settings.lifecycleIterations = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_LIFECYCLES"),
-		"SAKURA_OUTPUT_BENCHMARK_LIFECYCLES", settings.lifecycleIterations, kMaximumLifecycleIterations);
-	settings.configuration = GetEnvironment("SAKURA_OUTPUT_BENCHMARK_CONFIGURATION");
+	const auto warmupBlocks = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_WARMUP_BLOCKS"),
+		"SAKURA_OUTPUT_BENCHMARK_WARMUP_BLOCKS", defaults.warmupBlocks, kMaximumWarmupBlocks);
+	const auto measuredBlocks = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_BLOCKS"),
+		"SAKURA_OUTPUT_BENCHMARK_BLOCKS", defaults.measuredBlocks, kMaximumBlocks);
+	const auto snapshotIterations = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_SNAPSHOT_ITERATIONS"),
+		"SAKURA_OUTPUT_BENCHMARK_SNAPSHOT_ITERATIONS", defaults.snapshotIterations, kMaximumSnapshotIterations);
+	const auto lifecycleIterations = ParseBoundedSize(GetEnvironment("SAKURA_OUTPUT_BENCHMARK_LIFECYCLES"),
+		"SAKURA_OUTPUT_BENCHMARK_LIFECYCLES", defaults.lifecycleIterations, kMaximumLifecycleIterations);
+	const auto configuration = GetEnvironment("SAKURA_OUTPUT_BENCHMARK_CONFIGURATION");
 	const auto compiledConfiguration = std::string(CompiledConfiguration());
-	if (!settings.configuration.empty() && settings.configuration != compiledConfiguration) {
+	if (!configuration.empty() && configuration != compiledConfiguration) {
 		throw std::runtime_error("SAKURA_OUTPUT_BENCHMARK_CONFIGURATION does not match the compiled configuration");
 	}
-	settings.configuration = compiledConfiguration;
 	const auto expectedProvider = GetEnvironment("SAKURA_OUTPUT_BENCHMARK_EXPECTED_PROVIDER");
-	if (!expectedProvider.empty()) settings.expectedProvider = expectedProvider;
-	return settings;
+	return {
+		.outputPath = std::filesystem::path(output),
+		.seed = seed,
+		.affinityMask = ApplyProcessAffinity(affinityMask),
+		.warmupBlocks = warmupBlocks,
+		.measuredBlocks = measuredBlocks,
+		.snapshotIterations = snapshotIterations,
+		.lifecycleIterations = lifecycleIterations,
+		.configuration = compiledConfiguration,
+		.expectedProvider = expectedProvider.empty() ? std::nullopt : std::optional(expectedProvider),
+	};
 }
 
 void ValidateProviderExpectation(const BenchmarkSettings& settings)
@@ -1144,8 +1149,7 @@ void ValidateProviderExpectation(const BenchmarkSettings& settings)
 
 void RunMeasurement()
 {
-	auto settings = ReadSettings();
-	settings.affinityMask = ApplyProcessAffinity(settings.affinityMask);
+	const auto settings = ReadSettings();
 	ValidateProviderExpectation(settings);
 	const auto trace = MakeTrace(settings.seed);
 	const auto parent = settings.outputPath.parent_path();
@@ -1253,9 +1257,7 @@ TEST(OutputServiceProviderMeasurement, StatisticsUseStableMedianAndUpperPercenti
 
 TEST(OutputServiceProviderMeasurement, MetadataSchemaIsPayloadFree)
 {
-	BenchmarkSettings settings;
-	settings.configuration = "Debug";
-	settings.seed = kDefaultSeed;
+	const BenchmarkSettings settings{ .configuration = "Debug" };
 	const auto trace = MakeTrace(kDefaultSeed);
 	std::ostringstream stream;
 	stream << "{\"schemaVersion\":" << kSchemaVersion

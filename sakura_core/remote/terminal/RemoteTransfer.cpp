@@ -140,16 +140,18 @@ bool Busy(Phase phase)
 bool ValidTransferLeafName(std::wstring_view name) noexcept
 {
 	if (name.empty() || name.size() > kMaximumTransferNameBytes || name == L"." || name == L"..") return false;
-	for (const auto ch : name) {
-		if (ch < 32 || (0x7f <= ch && ch <= 0x9f) || ch == L'/' || ch == L'\\') return false;
-	}
+	if (std::any_of(name.begin(), name.end(), [](wchar_t ch) {
+		return ch < 32 || (0x7f <= ch && ch <= 0x9f) || ch == L'/' || ch == L'\\';
+	})) return false;
 	const auto count = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
 		name.data(), static_cast<int>(name.size()), nullptr, 0, nullptr, nullptr);
 	return count > 0 && static_cast<std::size_t>(count) <= kMaximumTransferNameBytes;
 }
 
 struct RemoteTransfer::Impl {
-	mutable std::mutex mutex;
+private:
+	friend class RemoteTransfer;
+	std::mutex mutex;
 	RemoteTransferSnapshot snapshot;
 	RemoteTransferStamp stamp;
 	std::uint32_t uid{};

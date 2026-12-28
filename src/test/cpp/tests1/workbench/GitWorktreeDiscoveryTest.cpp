@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/FileHandle.hpp"
 
 #include "workbench/worktree/GitWorktreeDiscoverySource.h"
 #include "workbench/worktree/GitWorktreePorcelainParser.h"
@@ -85,21 +86,13 @@ GitWorktreeParseResult Parse(const std::string& output,
 
 GitWorktreeCommandResult Success(std::string output)
 {
-	GitWorktreeCommandResult result;
-	result.status = EGitWorktreeCommandStatus::Succeeded;
-	result.exitCode = 0;
-	result.standardOutput.assign(output.begin(), output.end());
-	return result;
+	return { EGitWorktreeCommandStatus::Succeeded, 0, std::vector<std::uint8_t>(output.begin(), output.end()) };
 }
 
 GitWorktreeCommandResult Command(EGitWorktreeCommandStatus status,
 	int exitCode = -1, std::string error = {})
 {
-	GitWorktreeCommandResult result;
-	result.status = status;
-	result.exitCode = exitCode;
-	result.standardError = std::move(error);
-	return result;
+	return { status, exitCode, {}, std::move(error) };
 }
 
 std::string OneMainRecord()
@@ -115,42 +108,54 @@ public:
 
 	std::uint32_t Next(std::uint32_t maximumInclusive) noexcept override
 	{
-		maximums.push_back(maximumInclusive);
+		m_maximums.push_back(maximumInclusive);
 		if (m_index >= m_values.size()) return 0;
 		return (std::min)(m_values[m_index++], maximumInclusive);
 	}
 
-	std::vector<std::uint32_t> maximums;
+	[[nodiscard]] const std::vector<std::uint32_t>& Maximums() const noexcept { return m_maximums; }
 
 private:
+	std::vector<std::uint32_t> m_maximums;
 	std::vector<std::uint32_t> m_values;
 	std::size_t m_index = 0;
+};
+
+//! Tests wait on named transitions without taking ownership of the worker events.
+class TestEvent final {
+public:
+	[[nodiscard]] DWORD Wait(DWORD timeout) const noexcept { return ::WaitForSingleObject(m_event.get(), timeout); }
+	void Signal() const noexcept { (void)::SetEvent(m_event.get()); }
+
+private:
+	cxx::ResourceHolder<&::CloseHandle> m_event{ ::CreateEventW(nullptr, TRUE, FALSE, nullptr) };
 };
 
 class FakeRunner final : public IGitWorktreeListRunner {
 public:
 	struct Action final {
-		GitWorktreeCommandResult result;
-		bool waitForCancellation = false;
-		bool holdAfterCancellation = false;
-		bool throwException = false;
-		bool throwBadAlloc = false;
+		const GitWorktreeCommandResult result;
+		const bool waitForCancellation = false;
+		const bool holdAfterCancellation = false;
+		const bool throwException = false;
+		const bool throwBadAlloc = false;
 	};
 
-	explicit FakeRunner(std::vector<Action> actions) : m_actions(std::move(actions))
-	{
-		entered = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		cancellationObserved = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		release = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		completed = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	}
+	explicit FakeRunner(std::vector<Action> actions) : m_actions(std::move(actions)) {}
 
-	~FakeRunner() override
+	[[nodiscard]] DWORD WaitForEntry() const noexcept { return m_entered.Wait(1000); }
+	[[nodiscard]] DWORD WaitForCancellation() const noexcept { return m_cancellationObserved.Wait(1000); }
+	[[nodiscard]] DWORD WaitForCompletion() const noexcept { return m_completed.Wait(1000); }
+	void Release() const noexcept { m_release.Signal(); }
+	void OnRun(std::function<void()> callback)
 	{
-		if (entered != nullptr) ::CloseHandle(entered);
-		if (cancellationObserved != nullptr) ::CloseHandle(cancellationObserved);
-		if (release != nullptr) ::CloseHandle(release);
-		if (completed != nullptr) ::CloseHandle(completed);
+		std::lock_guard lock(m_mutex);
+		m_onRun.swap(callback);
+	}
+	[[nodiscard]] std::vector<GitWorktreeListRequest> Requests()
+	{
+		std::lock_guard lock(m_mutex);
+		return m_requests;
 	}
 
 	GitWorktreeCommandResult RunListPorcelainZ(const GitWorktreeListRequest& request,
@@ -160,16 +165,17 @@ public:
 		int observed = maximumActive.load();
 		while (active > observed && !maximumActive.compare_exchange_weak(observed, active)) {}
 		const std::size_t index = calls.fetch_add(1);
-		Action action;
+		std::function<void()> callback;
 		{
 			std::lock_guard lock(m_mutex);
-			requests.push_back(request);
-			action = index < m_actions.size()
-				? m_actions[index]
-				: Action{ Command(EGitWorktreeCommandStatus::InvalidRequest), false };
+			m_requests.push_back(request);
+			callback = m_onRun;
 		}
-		(void)::SetEvent(entered);
-		if (onRun) onRun();
+		const Action missing{ Command(EGitWorktreeCommandStatus::InvalidRequest) };
+		const auto& action = index < m_actions.size() ? m_actions[index] : missing;
+		auto result = action.result;
+		m_entered.Signal();
+		if (callback) callback();
 		if (action.throwException) {
 			--activeCalls;
 			throw std::runtime_error("injected runner failure");
@@ -177,10 +183,10 @@ public:
 		if (action.waitForCancellation) {
 			const DWORD wait = ::WaitForSingleObject(cancellation, 2000);
 			if (wait == WAIT_OBJECT_0) {
-				(void)::SetEvent(cancellationObserved);
-				if (action.holdAfterCancellation) (void)::WaitForSingleObject(release, 2000);
+				m_cancellationObserved.Signal();
+				if (action.holdAfterCancellation) (void)m_release.Wait(2000);
 			}
-			action.result = wait == WAIT_OBJECT_0
+			result = wait == WAIT_OBJECT_0
 				? Command(EGitWorktreeCommandStatus::Cancelled)
 				: Command(EGitWorktreeCommandStatus::TimedOut);
 		}
@@ -190,33 +196,42 @@ public:
 		}
 		--activeCalls;
 		++completions;
-		(void)::SetEvent(completed);
-		return action.result;
+		m_completed.Signal();
+		return result;
 	}
 
-	HANDLE entered = nullptr;
-	HANDLE cancellationObserved = nullptr;
-	HANDLE release = nullptr;
-	HANDLE completed = nullptr;
-	std::function<void()> onRun;
+	[[nodiscard]] std::size_t Calls() const noexcept { return calls.load(); }
+	[[nodiscard]] std::size_t Completions() const noexcept { return completions.load(); }
+	[[nodiscard]] int ActiveCalls() const noexcept { return activeCalls.load(); }
+	[[nodiscard]] int MaximumActive() const noexcept { return maximumActive.load(); }
+
+private:
+	TestEvent m_entered;
+	TestEvent m_cancellationObserved;
+	TestEvent m_release;
+	TestEvent m_completed;
+	std::function<void()> m_onRun;
 	std::atomic<std::size_t> calls{ 0 };
 	std::atomic<std::size_t> completions{ 0 };
 	std::atomic<int> activeCalls{ 0 };
 	std::atomic<int> maximumActive{ 0 };
-	std::vector<GitWorktreeListRequest> requests;
-
-private:
+	std::vector<GitWorktreeListRequest> m_requests;
 	std::mutex m_mutex;
-	std::vector<Action> m_actions;
+	const std::vector<Action> m_actions;
 };
 
 class FakeDiscoveryRuntime final : public IGitWorktreeDiscoveryRuntime {
 public:
-	FakeDiscoveryRuntime()
-	{
-		joinEntered = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		releaseJoin = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	}
+	void BlockNextJoin() noexcept { blockNextJoin.store(true); }
+	void FailStaging(EGitWorktreeDiscoveryStagingPoint point) noexcept { failStagingPoint.store(static_cast<int>(point) + 1); }
+	void FailCreate(int call) noexcept { failCreateCall.store(call); }
+	void FailStart() noexcept { failNextStart.store(true); }
+	void RejectStart() noexcept { returnEmptyWorker.store(true); }
+	[[nodiscard]] int CreateCalls() const noexcept { return createCalls.load(); }
+	[[nodiscard]] int StartCalls() const noexcept { return startCalls.load(); }
+	[[nodiscard]] int JoinCalls() const noexcept { return joinCalls.load(); }
+	[[nodiscard]] DWORD WaitForJoin() const noexcept { return m_joinEntered.Wait(1000); }
+	void ReleaseJoin() const noexcept { m_releaseJoin.Signal(); }
 
 	bool FailStagingAt(EGitWorktreeDiscoveryStagingPoint point) noexcept override
 	{
@@ -224,12 +239,6 @@ public:
 		if (failStagingPoint.load() != expected) return false;
 		failStagingPoint.store(0);
 		return true;
-	}
-
-	~FakeDiscoveryRuntime() override
-	{
-		if (joinEntered != nullptr) ::CloseHandle(joinEntered);
-		if (releaseJoin != nullptr) ::CloseHandle(releaseJoin);
 	}
 
 	HANDLE CreateManualResetEvent() noexcept override
@@ -242,43 +251,40 @@ public:
 		return ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	}
 
-	std::thread StartWorker(std::function<void()> worker) override
+	std::unique_ptr<Worker> StartWorker(std::function<void()> worker) override
 	{
 		++startCalls;
 		if (failNextStart.exchange(false)) throw std::runtime_error("injected worker start failure");
-		return std::thread(std::move(worker));
+		if (returnEmptyWorker.exchange(false)) return {};
+		return std::make_unique<Worker>(std::move(worker));
 	}
 
-	void JoinWorker(std::thread& worker) noexcept override
+	void JoinWorker(Worker& worker) noexcept override
 	{
-		if (!worker.joinable()) return;
 		++joinCalls;
 		if (blockNextJoin.exchange(false)) {
-			(void)::SetEvent(joinEntered);
-			(void)::WaitForSingleObject(releaseJoin, 2000);
+			m_joinEntered.Signal();
+			(void)m_releaseJoin.Wait(2000);
 		}
-		worker.join();
+		worker.Join();
 	}
 
-	HANDLE joinEntered = nullptr;
-	HANDLE releaseJoin = nullptr;
+private:
+	TestEvent m_joinEntered;
+	TestEvent m_releaseJoin;
 	std::atomic<int> createCalls{ 0 };
 	std::atomic<int> startCalls{ 0 };
 	std::atomic<int> joinCalls{ 0 };
 	std::atomic<int> failCreateCall{ 0 };
 	std::atomic<int> failStagingPoint{ 0 };
 	std::atomic<bool> failNextStart{ false };
+	std::atomic<bool> returnEmptyWorker{ false };
 	std::atomic<bool> blockNextJoin{ false };
 };
 
 GitWorktreeDiscoveryLimits OneAttemptLimits()
 {
-	GitWorktreeDiscoveryLimits limits;
-	limits.retry.maximumAttempts = 1;
-	limits.retry.initialDelay = 0ms;
-	limits.retry.maximumDelay = 0ms;
-	limits.retry.maximumJitter = 0ms;
-	return limits;
+	return { .retry = { .maximumAttempts = 1, .initialDelay = 0ms, .maximumDelay = 0ms, .maximumJitter = 0ms } };
 }
 
 TEST(GitWorktreePorcelainParser, ParsesMainAndLinkedWorktrees)
@@ -287,12 +293,12 @@ TEST(GitWorktreePorcelainParser, ParsesMainAndLinkedWorktrees)
 	AddBranchRecord(output, "C:/repo", kHeadA, "main");
 	AddBranchRecord(output, "C:/repo-linked", kHeadB, "feature/linked");
 	const auto parsed = Parse(output);
-	ASSERT_TRUE(parsed.Succeeded()) << parsed.diagnostic;
-	ASSERT_EQ(2U, parsed.records.size());
-	EXPECT_EQ(L"C:\\repo", parsed.records[0].path);
-	EXPECT_EQ("refs/heads/main", parsed.records[0].branch);
-	EXPECT_EQ(L"C:\\repo-linked", parsed.records[1].path);
-	EXPECT_EQ("refs/heads/feature/linked", parsed.records[1].branch);
+	ASSERT_TRUE(parsed.Succeeded()) << parsed.Diagnostic();
+	ASSERT_EQ(2U, parsed.Records().size());
+	EXPECT_EQ(L"C:\\repo", parsed.Records()[0].Path());
+	EXPECT_EQ("refs/heads/main", parsed.Records()[0].Branch());
+	EXPECT_EQ(L"C:\\repo-linked", parsed.Records()[1].Path());
+	EXPECT_EQ("refs/heads/feature/linked", parsed.Records()[1].Branch());
 }
 
 TEST(GitWorktreePorcelainParser, RejectsMalformedTruncatedUnknownAndDuplicateFields)
@@ -301,15 +307,18 @@ TEST(GitWorktreePorcelainParser, RejectsMalformedTruncatedUnknownAndDuplicateFie
 	AddField(missingHead, "worktree C:/repo");
 	AddField(missingHead, "branch refs/heads/main");
 	EndRecord(missingHead);
-	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(missingHead).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(missingHead).Status());
 
 	std::string truncated = OneMainRecord();
 	truncated.pop_back();
-	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(truncated).status);
+	const auto partial = Parse(truncated);
+	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, partial.Status());
+	EXPECT_EQ(truncated.size(), partial.ByteOffset());
+	EXPECT_TRUE(partial.Records().empty());
 
 	std::string unknown;
 	AddBranchRecord(unknown, "C:/repo", kHeadA, "main", { "future-field value" });
-	EXPECT_EQ(EGitWorktreeParseStatus::UnknownField, Parse(unknown).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::UnknownField, Parse(unknown).Status());
 
 	std::string duplicate;
 	AddField(duplicate, "worktree C:/repo");
@@ -317,34 +326,24 @@ TEST(GitWorktreePorcelainParser, RejectsMalformedTruncatedUnknownAndDuplicateFie
 	AddField(duplicate, std::string("HEAD ") + std::string(kHeadA));
 	AddField(duplicate, "detached");
 	EndRecord(duplicate);
-	EXPECT_EQ(EGitWorktreeParseStatus::DuplicateField, Parse(duplicate).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::DuplicateField, Parse(duplicate).Status());
 }
 
 TEST(GitWorktreePorcelainParser, RejectsOversizedInputFieldRecordFieldCountAndRecordCount)
 {
 	const auto valid = OneMainRecord();
-	GitWorktreeParserLimits limits;
-	limits.maximumInputBytes = valid.size() - 1;
-	EXPECT_EQ(EGitWorktreeParseStatus::InputLimitExceeded, Parse(valid, limits).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::InputLimitExceeded, Parse(valid, { .maximumInputBytes = valid.size() - 1 }).Status());
 
-	limits = {};
-	limits.maximumFieldBytes = 10;
-	EXPECT_EQ(EGitWorktreeParseStatus::FieldLimitExceeded, Parse(valid, limits).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::FieldLimitExceeded, Parse(valid, { .maximumFieldBytes = 10 }).Status());
 
-	limits = {};
-	limits.maximumRecordBytes = valid.size() - 2;
-	EXPECT_EQ(EGitWorktreeParseStatus::RecordLimitExceeded, Parse(valid, limits).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::RecordLimitExceeded, Parse(valid, { .maximumRecordBytes = valid.size() - 2 }).Status());
 
-	limits = {};
-	limits.maximumFieldsPerRecord = 2;
-	EXPECT_EQ(EGitWorktreeParseStatus::FieldCountLimitExceeded, Parse(valid, limits).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::FieldCountLimitExceeded, Parse(valid, { .maximumFieldsPerRecord = 2 }).Status());
 
 	std::string two;
 	AddBranchRecord(two, "C:/repo", kHeadA, "main");
 	AddDetachedRecord(two, "C:/linked", kHeadB);
-	limits = {};
-	limits.maximumRecords = 1;
-	EXPECT_EQ(EGitWorktreeParseStatus::RecordLimitExceeded, Parse(two, limits).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::RecordLimitExceeded, Parse(two, { .maximumRecords = 1 }).Status());
 }
 
 TEST(GitWorktreePorcelainParser, ParsesDetachedLockedAndPrunableStates)
@@ -352,14 +351,16 @@ TEST(GitWorktreePorcelainParser, ParsesDetachedLockedAndPrunableStates)
 	std::string output;
 	AddDetachedRecord(output, "C:/detached", kHeadA, { "locked reason text", "prunable stale metadata" });
 	const auto parsed = Parse(output);
-	ASSERT_TRUE(parsed.Succeeded()) << parsed.diagnostic;
-	ASSERT_EQ(1U, parsed.records.size());
-	EXPECT_TRUE(parsed.records[0].detached);
-	EXPECT_FALSE(parsed.records[0].branch.has_value());
-	EXPECT_TRUE(parsed.records[0].locked);
-	EXPECT_EQ("reason text", parsed.records[0].lockReason);
-	EXPECT_TRUE(parsed.records[0].prunable);
-	EXPECT_EQ("stale metadata", parsed.records[0].pruneReason);
+	ASSERT_TRUE(parsed.Succeeded()) << parsed.Diagnostic();
+	ASSERT_EQ(1U, parsed.Records().size());
+	EXPECT_TRUE(parsed.Records()[0].Detached());
+	EXPECT_FALSE(parsed.Records()[0].Branch().has_value());
+	EXPECT_TRUE(parsed.Records()[0].Locked());
+	ASSERT_TRUE(parsed.Records()[0].LockReason());
+	EXPECT_EQ("reason text", *parsed.Records()[0].LockReason());
+	EXPECT_TRUE(parsed.Records()[0].Prunable());
+	ASSERT_TRUE(parsed.Records()[0].PruneReason());
+	EXPECT_EQ("stale metadata", *parsed.Records()[0].PruneReason());
 }
 
 TEST(GitWorktreePorcelainParser, ParsesBareWorktreeWithoutCheckoutFields)
@@ -367,14 +368,15 @@ TEST(GitWorktreePorcelainParser, ParsesBareWorktreeWithoutCheckoutFields)
 	std::string output;
 	AddBareRecord(output, "C:/bare-repository", { "locked maintenance" });
 	const auto parsed = Parse(output);
-	ASSERT_TRUE(parsed.Succeeded()) << parsed.diagnostic;
-	ASSERT_EQ(1U, parsed.records.size());
-	EXPECT_TRUE(parsed.records[0].bare);
-	EXPECT_TRUE(parsed.records[0].head.empty());
-	EXPECT_FALSE(parsed.records[0].branch.has_value());
-	EXPECT_FALSE(parsed.records[0].detached);
-	EXPECT_TRUE(parsed.records[0].locked);
-	EXPECT_EQ("maintenance", parsed.records[0].lockReason);
+	ASSERT_TRUE(parsed.Succeeded()) << parsed.Diagnostic();
+	ASSERT_EQ(1U, parsed.Records().size());
+	EXPECT_TRUE(parsed.Records()[0].Bare());
+	EXPECT_TRUE(parsed.Records()[0].Head().empty());
+	EXPECT_FALSE(parsed.Records()[0].Branch().has_value());
+	EXPECT_FALSE(parsed.Records()[0].Detached());
+	EXPECT_TRUE(parsed.Records()[0].Locked());
+	ASSERT_TRUE(parsed.Records()[0].LockReason());
+	EXPECT_EQ("maintenance", *parsed.Records()[0].LockReason());
 }
 
 TEST(GitWorktreePorcelainParser, NormalizesSeparatorsDotSegmentsDriveCaseAndTrailingSeparator)
@@ -382,10 +384,10 @@ TEST(GitWorktreePorcelainParser, NormalizesSeparatorsDotSegmentsDriveCaseAndTrai
 	std::string output;
 	AddBranchRecord(output, "c:\\Root\\one\\..\\TWO\\.\\", kHeadA, "main");
 	const auto parsed = Parse(output);
-	ASSERT_TRUE(parsed.Succeeded()) << parsed.diagnostic;
-	ASSERT_EQ(1U, parsed.records.size());
-	EXPECT_EQ(L"C:\\Root\\TWO", parsed.records[0].path);
-	EXPECT_EQ(L"c:\\root\\two", parsed.records[0].identity);
+	ASSERT_TRUE(parsed.Succeeded()) << parsed.Diagnostic();
+	ASSERT_EQ(1U, parsed.Records().size());
+	EXPECT_EQ(L"C:\\Root\\TWO", parsed.Records()[0].Path());
+	EXPECT_EQ(L"c:\\root\\two", parsed.Records()[0].Identity());
 }
 
 TEST(GitWorktreePorcelainParser, DeduplicatesCaseAliasedWindowsPathsInFirstSeenOrder)
@@ -394,9 +396,9 @@ TEST(GitWorktreePorcelainParser, DeduplicatesCaseAliasedWindowsPathsInFirstSeenO
 	AddBranchRecord(output, "C:/Repo/linked", kHeadA, "main");
 	AddBranchRecord(output, "c:\\repo\\.\\LINKED\\", kHeadA, "main");
 	const auto parsed = Parse(output);
-	ASSERT_TRUE(parsed.Succeeded()) << parsed.diagnostic;
-	ASSERT_EQ(1U, parsed.records.size());
-	EXPECT_EQ(L"C:\\Repo\\linked", parsed.records[0].path);
+	ASSERT_TRUE(parsed.Succeeded()) << parsed.Diagnostic();
+	ASSERT_EQ(1U, parsed.Records().size());
+	EXPECT_EQ(L"C:\\Repo\\linked", parsed.Records()[0].Path());
 }
 
 TEST(GitWorktreePorcelainParser, ConflictingCaseAliasFailsClosed)
@@ -404,7 +406,16 @@ TEST(GitWorktreePorcelainParser, ConflictingCaseAliasFailsClosed)
 	std::string output;
 	AddBranchRecord(output, "C:/Repo/linked", kHeadA, "main");
 	AddBranchRecord(output, "c:/repo/LINKED", kHeadB, "main");
-	EXPECT_EQ(EGitWorktreeParseStatus::AmbiguousIdentity, Parse(output).status);
+	const auto conflict = Parse(output);
+	EXPECT_EQ(EGitWorktreeParseStatus::AmbiguousIdentity, conflict.Status());
+	EXPECT_TRUE(conflict.Records().empty());
+
+	std::string flags;
+	AddBranchRecord(flags, "C:/Repo/linked", kHeadA, "main");
+	AddBranchRecord(flags, "c:/repo/LINKED", kHeadA, "main", { "locked" });
+	const auto lockConflict = Parse(flags);
+	EXPECT_EQ(EGitWorktreeParseStatus::AmbiguousIdentity, lockConflict.Status());
+	EXPECT_TRUE(lockConflict.Records().empty());
 }
 
 TEST(GitWorktreePorcelainParser, RejectsInvalidUtf8DevicePathsAmbiguousComponentsAndHead)
@@ -415,27 +426,27 @@ TEST(GitWorktreePorcelainParser, RejectsInvalidUtf8DevicePathsAmbiguousComponent
 	AddField(invalidUtf8, std::string("HEAD ") + std::string(kHeadA));
 	AddField(invalidUtf8, "detached");
 	EndRecord(invalidUtf8);
-	EXPECT_EQ(EGitWorktreeParseStatus::InvalidUtf8, Parse(invalidUtf8).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::InvalidUtf8, Parse(invalidUtf8).Status());
 
 	std::string device;
 	AddDetachedRecord(device, "\\\\?\\C:\\repo", kHeadA);
-	EXPECT_EQ(EGitWorktreeParseStatus::InvalidPath, Parse(device).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::InvalidPath, Parse(device).Status());
 
 	std::string ambiguous;
 	AddDetachedRecord(ambiguous, "C:/repo./linked", kHeadA);
-	EXPECT_EQ(EGitWorktreeParseStatus::InvalidPath, Parse(ambiguous).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::InvalidPath, Parse(ambiguous).Status());
 
 	std::string badHead;
 	AddDetachedRecord(badHead, "C:/repo", "1234");
-	EXPECT_EQ(EGitWorktreeParseStatus::InvalidHead, Parse(badHead).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::InvalidHead, Parse(badHead).Status());
 
 	std::string emptyBranch;
 	AddBranchRecord(emptyBranch, "C:/repo", kHeadA, "");
-	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(emptyBranch).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(emptyBranch).Status());
 
 	std::string invalidBranch;
 	AddBranchRecord(invalidBranch, "C:/repo", kHeadA, "topic..name");
-	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(invalidBranch).status);
+	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, Parse(invalidBranch).Status());
 }
 
 TEST(GitWorktreePorcelainParser, NormalizesUncRootAndUnicodeIdentityAliases)
@@ -458,30 +469,30 @@ TEST(GitWorktreeDiscoverySource, SuccessfulRefreshPropagatesTypedRecordsAndReque
 	auto jitter = std::make_shared<FakeJitter>();
 	GitWorktreeDiscoverySource source(runner, jitter, OneAttemptLimits());
 	const auto refresh = source.Refresh(L"C:\\repo");
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, refresh.admission);
-	const auto result = refresh.completion.get();
-	ASSERT_TRUE(result.Succeeded()) << result.diagnostic;
-	ASSERT_EQ(1U, result.records.size());
-	EXPECT_EQ(1U, result.attempts);
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, refresh.Admission());
+	const auto result = refresh.Completion().get();
+	ASSERT_TRUE(result.Succeeded()) << result.Diagnostic();
+	ASSERT_EQ(1U, result.Records().size());
+	EXPECT_EQ(1U, result.Attempts());
 	EXPECT_EQ(EGitWorktreeCancelStatus::NoInFlight, source.CancelCurrent());
-	ASSERT_EQ(1U, runner->requests.size());
-	EXPECT_EQ(L"C:\\repo", runner->requests[0].repositoryPath);
-	EXPECT_EQ(OneAttemptLimits().maximumOutputBytes, runner->requests[0].maximumOutputBytes);
+	const auto requests = runner->Requests();
+	ASSERT_EQ(1U, requests.size());
+	EXPECT_EQ(L"C:\\repo", requests[0].repositoryPath);
+	EXPECT_EQ(OneAttemptLimits().maximumOutputBytes, requests[0].maximumOutputBytes);
 	EXPECT_EQ(EGitWorktreeStopStatus::Stopped, source.Stop());
 }
 
 TEST(GitWorktreeDiscoverySource, NonzeroExitAndBoundedStderrAreObservable)
 {
-	auto limits = OneAttemptLimits();
-	limits.maximumDiagnosticBytes = 8;
+	const GitWorktreeDiscoveryLimits limits{ .maximumDiagnosticBytes = 8, .retry = OneAttemptLimits().retry };
 	auto runner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{ {
 		Command(EGitWorktreeCommandStatus::Failed, 128, "fatal: repository unavailable") } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), limits);
-	const auto result = source.Refresh(L"C:\\repo").completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::CommandFailed, result.outcome);
-	EXPECT_EQ(128, result.exitCode);
-	EXPECT_EQ("fatal: r", result.diagnostic);
-	EXPECT_EQ(1U, result.attempts);
+	const auto result = source.Refresh(L"C:\\repo").Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::CommandFailed, result.Outcome());
+	EXPECT_EQ(128, result.ExitCode());
+	EXPECT_EQ("fatal: r", result.Diagnostic());
+	EXPECT_EQ(1U, result.Attempts());
 }
 
 TEST(GitWorktreeDiscoverySource, TimeoutIsAnExplicitTerminalOutcome)
@@ -490,21 +501,20 @@ TEST(GitWorktreeDiscoverySource, TimeoutIsAnExplicitTerminalOutcome)
 		Command(EGitWorktreeCommandStatus::TimedOut) } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::TimedOut,
-		source.Refresh(L"C:\\repo").completion.get().outcome);
+		source.Refresh(L"C:\\repo").Completion().get().Outcome());
 }
 
 TEST(GitWorktreeDiscoverySource, OversizedRunnerOutputFailsBeforeParsing)
 {
-	auto limits = OneAttemptLimits();
-	limits.maximumOutputBytes = 32;
-	limits.parser.maximumInputBytes = 32;
-	limits.parser.maximumRecordBytes = 32;
-	limits.parser.maximumFieldBytes = 32;
+	const GitWorktreeDiscoveryLimits limits{
+		.maximumOutputBytes = 32, .parser = { .maximumInputBytes = 32, .maximumRecordBytes = 32, .maximumFieldBytes = 32 },
+		.retry = OneAttemptLimits().retry,
+	};
 	auto oversized = Success(std::string(33, 'x'));
 	auto runner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{ { std::move(oversized) } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), limits);
 	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::OutputLimitExceeded,
-		source.Refresh(L"C:\\repo").completion.get().outcome);
+		source.Refresh(L"C:\\repo").Completion().get().Outcome());
 }
 
 TEST(GitWorktreeDiscoverySource, MalformedCommandOutputMapsToTypedParseFailureWithoutRetry)
@@ -513,10 +523,10 @@ TEST(GitWorktreeDiscoverySource, MalformedCommandOutputMapsToTypedParseFailureWi
 	malformed.pop_back();
 	auto runner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{ { Success(malformed) } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), {});
-	const auto result = source.Refresh(L"C:\\repo").completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::ParseFailed, result.outcome);
-	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, result.parseStatus);
-	EXPECT_EQ(1U, runner->calls.load());
+	const auto result = source.Refresh(L"C:\\repo").Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::ParseFailed, result.Outcome());
+	EXPECT_EQ(EGitWorktreeParseStatus::MalformedRecord, result.ParseStatus());
+	EXPECT_EQ(1U, runner->Calls());
 }
 
 TEST(GitWorktreeDiscoverySource, CancellationCompletesOnceAndReleasesTheRunner)
@@ -525,13 +535,13 @@ TEST(GitWorktreeDiscoverySource, CancellationCompletesOnceAndReleasesTheRunner)
 		Command(EGitWorktreeCommandStatus::Succeeded), true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto refresh = source.Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 	EXPECT_EQ(EGitWorktreeCancelStatus::CancellationRequested, source.CancelCurrent());
-	const auto result = refresh.completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, result.outcome);
-	EXPECT_EQ(1U, runner->calls.load());
-	EXPECT_EQ(1U, runner->completions.load());
-	EXPECT_EQ(0, runner->activeCalls.load());
+	const auto result = refresh.Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, result.Outcome());
+	EXPECT_EQ(1U, runner->Calls());
+	EXPECT_EQ(1U, runner->Completions());
+	EXPECT_EQ(0, runner->ActiveCalls());
 	EXPECT_EQ(EGitWorktreeCancelStatus::NoInFlight, source.CancelCurrent());
 }
 
@@ -541,22 +551,22 @@ TEST(GitWorktreeDiscoverySource, CancellationFinalizationSurvivesInjectedAllocat
 		Success(OneMainRecord()), false, false, false, true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	EGitWorktreeCancelStatus callbackStatus = EGitWorktreeCancelStatus::NoInFlight;
-	runner->onRun = [&] { callbackStatus = source.CancelCurrent(); };
+	runner->OnRun([&] { callbackStatus = source.CancelCurrent(); });
 
 	const auto refresh = source.Refresh(L"C:\\repo");
-	auto sharedCompletion = refresh.completion;
-	const auto& result = refresh.completion.get();
+	auto sharedCompletion = refresh.Completion();
+	const auto& result = refresh.Completion().get();
 	EXPECT_EQ(EGitWorktreeCancelStatus::CancellationRequested, callbackStatus);
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, result.outcome);
-	EXPECT_EQ(refresh.operationId, result.operationId);
-	EXPECT_EQ(1U, result.attempts);
-	EXPECT_TRUE(result.records.empty());
-	EXPECT_FALSE(result.parseStatus.has_value());
-	EXPECT_TRUE(result.diagnostic.empty());
-	EXPECT_EQ(-1, result.exitCode);
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, result.Outcome());
+	EXPECT_EQ(refresh.OperationId(), result.OperationId());
+	EXPECT_EQ(1U, result.Attempts());
+	EXPECT_TRUE(result.Records().empty());
+	EXPECT_FALSE(result.ParseStatus().has_value());
+	EXPECT_TRUE(result.Diagnostic().empty());
+	EXPECT_EQ(-1, result.ExitCode());
 	ASSERT_EQ(std::future_status::ready, sharedCompletion.wait_for(0ms));
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, sharedCompletion.get().outcome);
-	EXPECT_EQ(0, runner->activeCalls.load());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, sharedCompletion.get().Outcome());
+	EXPECT_EQ(0, runner->ActiveCalls());
 	EXPECT_EQ(EGitWorktreeCancelStatus::NoInFlight, source.CancelCurrent());
 	EXPECT_EQ(EGitWorktreeStopStatus::Stopped, source.Stop());
 	EXPECT_EQ(EGitWorktreeStopStatus::AlreadyStopped, source.Stop());
@@ -568,13 +578,13 @@ TEST(GitWorktreeDiscoverySource, StopDuringInFlightPublishesStoppedAndJoinsBefor
 		Command(EGitWorktreeCommandStatus::Succeeded), true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto refresh = source.Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 	EXPECT_EQ(EGitWorktreeStopStatus::Stopped, source.Stop());
-	EXPECT_EQ(0, runner->activeCalls.load());
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refresh.completion.get().outcome);
+	EXPECT_EQ(0, runner->ActiveCalls());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refresh.Completion().get().Outcome());
 	const auto rejected = source.Refresh(L"C:\\repo");
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedStopped, rejected.admission);
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, rejected.completion.get().outcome);
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedStopped, rejected.Admission());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, rejected.Completion().get().Outcome());
 	EXPECT_EQ(EGitWorktreeStopStatus::AlreadyStopped, source.Stop());
 }
 
@@ -584,17 +594,17 @@ TEST(GitWorktreeDiscoverySource, ConcurrentStopCallersWaitForJoinAndTerminalComp
 		Command(EGitWorktreeCommandStatus::Succeeded), true, true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto refresh = source.Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 
 	std::atomic<bool> firstReturned{ false };
 	std::atomic<bool> firstObservedTerminal{ false };
 	EGitWorktreeStopStatus firstStatus{};
 	std::thread firstStop([&] {
 		firstStatus = source.Stop();
-		firstObservedTerminal.store(refresh.completion.wait_for(0ms) == std::future_status::ready);
+		firstObservedTerminal.store(refresh.Completion().wait_for(0ms) == std::future_status::ready);
 		firstReturned.store(true);
 	});
-	EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->cancellationObserved, 1000));
+	EXPECT_EQ(WAIT_OBJECT_0, runner->WaitForCancellation());
 
 	std::atomic<bool> releaseReached{ false };
 	std::atomic<bool> firstReturnedBeforeRelease{ false };
@@ -602,10 +612,10 @@ TEST(GitWorktreeDiscoverySource, ConcurrentStopCallersWaitForJoinAndTerminalComp
 		::Sleep(50);
 		firstReturnedBeforeRelease.store(firstReturned.load());
 		releaseReached.store(true);
-		(void)::SetEvent(runner->release);
+		runner->Release();
 	});
 	const auto secondStatus = source.Stop();
-	const bool secondObservedTerminal = refresh.completion.wait_for(0ms) == std::future_status::ready;
+	const bool secondObservedTerminal = refresh.Completion().wait_for(0ms) == std::future_status::ready;
 	releaser.join();
 	firstStop.join();
 
@@ -615,9 +625,9 @@ TEST(GitWorktreeDiscoverySource, ConcurrentStopCallersWaitForJoinAndTerminalComp
 	EXPECT_TRUE(secondObservedTerminal);
 	EXPECT_EQ(EGitWorktreeStopStatus::Stopped, firstStatus);
 	EXPECT_EQ(EGitWorktreeStopStatus::AlreadyStopped, secondStatus);
-	ASSERT_EQ(std::future_status::ready, refresh.completion.wait_for(0ms));
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refresh.completion.get().outcome);
-	EXPECT_EQ(0, runner->activeCalls.load());
+	ASSERT_EQ(std::future_status::ready, refresh.Completion().wait_for(0ms));
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refresh.Completion().get().Outcome());
+	EXPECT_EQ(0, runner->ActiveCalls());
 }
 
 TEST(GitWorktreeDiscoverySource, StopFromRunnerCallbackAvoidsSelfJoin)
@@ -626,13 +636,13 @@ TEST(GitWorktreeDiscoverySource, StopFromRunnerCallbackAvoidsSelfJoin)
 		Success(OneMainRecord()), false, false, false, true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	EGitWorktreeStopStatus callbackStatus{};
-	runner->onRun = [&] { callbackStatus = source.Stop(); };
+	runner->OnRun([&] { callbackStatus = source.Stop(); });
 
 	const auto refresh = source.Refresh(L"C:\\repo");
-	const auto& result = refresh.completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, result.outcome);
-	EXPECT_EQ(1U, result.attempts);
-	EXPECT_TRUE(result.diagnostic.empty());
+	const auto& result = refresh.Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, result.Outcome());
+	EXPECT_EQ(1U, result.Attempts());
+	EXPECT_TRUE(result.Diagnostic().empty());
 	EXPECT_EQ(EGitWorktreeStopStatus::StopRequestedFromWorker, callbackStatus);
 	// Worker-origin Stop only requests cancellation.  The first external
 	// caller owns the terminal cleanup and therefore reports Stopped.
@@ -648,13 +658,13 @@ TEST(GitWorktreeDiscoverySource, RefreshReapAndStopShareOneQuiescenceBarrier)
 	auto source = std::make_unique<GitWorktreeDiscoverySource>(
 		runner, std::make_shared<FakeJitter>(), OneAttemptLimits(), runtime);
 	const auto first = source->Refresh(L"C:\\repo");
-	ASSERT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, first.completion.get().outcome);
+	ASSERT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, first.Completion().get().Outcome());
 	ASSERT_EQ(EGitWorktreeCancelStatus::NoInFlight, source->CancelCurrent());
 
-	runtime->blockNextJoin.store(true);
+	runtime->BlockNextJoin();
 	std::optional<GitWorktreeRefresh> refreshDuringReap;
 	std::thread reaper([&] { refreshDuringReap = source->Refresh(L"C:\\repo"); });
-	EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runtime->joinEntered, 1000));
+	EXPECT_EQ(WAIT_OBJECT_0, runtime->WaitForJoin());
 
 	std::atomic<bool> stopReturned{ false };
 	EGitWorktreeStopStatus stopStatus{};
@@ -671,7 +681,7 @@ TEST(GitWorktreeDiscoverySource, RefreshReapAndStopShareOneQuiescenceBarrier)
 		::Sleep(1);
 	}
 	const bool stopReturnedBeforeRelease = stopReturned.load();
-	(void)::SetEvent(runtime->releaseJoin);
+	runtime->ReleaseJoin();
 	stopper.join();
 	reaper.join();
 	source.reset();
@@ -680,12 +690,12 @@ TEST(GitWorktreeDiscoverySource, RefreshReapAndStopShareOneQuiescenceBarrier)
 	EXPECT_FALSE(stopReturnedBeforeRelease);
 	EXPECT_EQ(EGitWorktreeStopStatus::Stopped, stopStatus);
 	ASSERT_TRUE(refreshDuringReap.has_value());
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedStopped, refreshDuringReap->admission);
-	ASSERT_EQ(std::future_status::ready, refreshDuringReap->completion.wait_for(0ms));
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refreshDuringReap->completion.get().outcome);
-	EXPECT_EQ(1U, runner->calls.load());
-	EXPECT_EQ(0, runner->activeCalls.load());
-	EXPECT_EQ(1, runtime->joinCalls.load());
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedStopped, refreshDuringReap->Admission());
+	ASSERT_EQ(std::future_status::ready, refreshDuringReap->Completion().wait_for(0ms));
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refreshDuringReap->Completion().get().Outcome());
+	EXPECT_EQ(1U, runner->Calls());
+	EXPECT_EQ(0, runner->ActiveCalls());
+	EXPECT_EQ(1, runtime->JoinCalls());
 }
 
 TEST(GitWorktreeDiscoverySource, ConcurrentRefreshesDeduplicateOneInFlightOperation)
@@ -704,27 +714,27 @@ TEST(GitWorktreeDiscoverySource, ConcurrentRefreshesDeduplicateOneInFlightOperat
 		});
 	}
 	(void)::SetEvent(start);
-	EXPECT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	EXPECT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 	for (auto& caller : callers) caller.join();
 	::CloseHandle(start);
 
 	const auto started = std::find_if(refreshes.begin(), refreshes.end(), [](const auto& refresh) {
-		return refresh.admission == EGitWorktreeRefreshAdmission::Started;
+		return refresh.Admission() == EGitWorktreeRefreshAdmission::Started;
 	});
 	ASSERT_NE(refreshes.end(), started);
 	EXPECT_EQ(1U, std::count_if(refreshes.begin(), refreshes.end(), [](const auto& refresh) {
-		return refresh.admission == EGitWorktreeRefreshAdmission::Started;
+		return refresh.Admission() == EGitWorktreeRefreshAdmission::Started;
 	}));
 	EXPECT_EQ(15U, std::count_if(refreshes.begin(), refreshes.end(), [](const auto& refresh) {
-		return refresh.admission == EGitWorktreeRefreshAdmission::JoinedInFlight;
+		return refresh.Admission() == EGitWorktreeRefreshAdmission::JoinedInFlight;
 	}));
-	for (const auto& refresh : refreshes) EXPECT_EQ(started->operationId, refresh.operationId);
+	for (const auto& refresh : refreshes) EXPECT_EQ(started->OperationId(), refresh.OperationId());
 	EXPECT_EQ(EGitWorktreeCancelStatus::CancellationRequested, source.CancelCurrent());
 	for (const auto& refresh : refreshes) {
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, refresh.completion.get().outcome);
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, refresh.Completion().get().Outcome());
 	}
-	EXPECT_EQ(1U, runner->calls.load());
-	EXPECT_EQ(1, runner->maximumActive.load());
+	EXPECT_EQ(1U, runner->Calls());
+	EXPECT_EQ(1, runner->MaximumActive());
 }
 
 TEST(GitWorktreeDiscoverySource, DifferentConcurrentRepositoryIsRejectedWithoutSharingCompletion)
@@ -733,21 +743,21 @@ TEST(GitWorktreeDiscoverySource, DifferentConcurrentRepositoryIsRejectedWithoutS
 		Command(EGitWorktreeCommandStatus::Succeeded), true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto first = source.Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 
 	const auto different = source.Refresh(L"D:\\other");
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedDifferentRequest, different.admission);
-	EXPECT_EQ(0U, different.operationId);
-	ASSERT_EQ(std::future_status::ready, different.completion.wait_for(0ms));
-	const auto differentResult = different.completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::BusyDifferentRequest, differentResult.outcome);
-	EXPECT_TRUE(differentResult.records.empty());
-	EXPECT_EQ(1U, runner->calls.load());
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedDifferentRequest, different.Admission());
+	EXPECT_EQ(0U, different.OperationId());
+	ASSERT_EQ(std::future_status::ready, different.Completion().wait_for(0ms));
+	const auto differentResult = different.Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::BusyDifferentRequest, differentResult.Outcome());
+	EXPECT_TRUE(differentResult.Records().empty());
+	EXPECT_EQ(1U, runner->Calls());
 
 	EXPECT_EQ(EGitWorktreeCancelStatus::CancellationRequested, source.CancelCurrent());
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, first.completion.get().outcome);
-	EXPECT_EQ(1U, runner->completions.load());
-	EXPECT_EQ(1, runner->maximumActive.load());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, first.Completion().get().Outcome());
+	EXPECT_EQ(1U, runner->Completions());
+	EXPECT_EQ(1, runner->MaximumActive());
 }
 
 TEST(GitWorktreeDiscoverySource, RetriesUseBoundedExponentialBackoffAndInjectedJitter)
@@ -758,20 +768,18 @@ TEST(GitWorktreeDiscoverySource, RetriesUseBoundedExponentialBackoffAndInjectedJ
 		{ Success(OneMainRecord()) },
 	});
 	auto jitter = std::make_shared<FakeJitter>(std::vector<std::uint32_t>{ 3, 7 });
-	GitWorktreeDiscoveryLimits limits;
-	limits.retry.maximumAttempts = 3;
-	limits.retry.initialDelay = 10ms;
-	limits.retry.maximumDelay = 50ms;
-	limits.retry.maximumJitter = 10ms;
+	const GitWorktreeDiscoveryLimits limits{
+		.retry = { .maximumAttempts = 3, .initialDelay = 10ms, .maximumDelay = 50ms, .maximumJitter = 10ms },
+	};
 	GitWorktreeDiscoverySource source(runner, jitter, limits);
-	const auto result = source.Refresh(L"C:\\repo").completion.get();
-	ASSERT_TRUE(result.Succeeded()) << result.diagnostic;
-	EXPECT_EQ(3U, result.attempts);
-	ASSERT_EQ(2U, result.retryDelays.size());
-	EXPECT_EQ(13ms, result.retryDelays[0]);
-	EXPECT_EQ(27ms, result.retryDelays[1]);
-	EXPECT_EQ(3U, runner->calls.load());
-	EXPECT_EQ((std::vector<std::uint32_t>{ 10, 10 }), jitter->maximums);
+	const auto result = source.Refresh(L"C:\\repo").Completion().get();
+	ASSERT_TRUE(result.Succeeded()) << result.Diagnostic();
+	EXPECT_EQ(3U, result.Attempts());
+	ASSERT_EQ(2U, result.RetryDelays().size());
+	EXPECT_EQ(13ms, result.RetryDelays()[0]);
+	EXPECT_EQ(27ms, result.RetryDelays()[1]);
+	EXPECT_EQ(3U, runner->Calls());
+	EXPECT_EQ((std::vector<std::uint32_t>{ 10, 10 }), jitter->Maximums());
 }
 
 TEST(GitWorktreeDiscoverySource, CancellationInterruptsRetryBackoff)
@@ -780,19 +788,17 @@ TEST(GitWorktreeDiscoverySource, CancellationInterruptsRetryBackoff)
 		{ Command(EGitWorktreeCommandStatus::Failed, 1, "retry") },
 		{ Success(OneMainRecord()) },
 	});
-	GitWorktreeDiscoveryLimits limits;
-	limits.retry.maximumAttempts = 2;
-	limits.retry.initialDelay = 5000ms;
-	limits.retry.maximumDelay = 5000ms;
-	limits.retry.maximumJitter = 0ms;
+	const GitWorktreeDiscoveryLimits limits{
+		.retry = { .maximumAttempts = 2, .initialDelay = 5000ms, .maximumDelay = 5000ms, .maximumJitter = 0ms },
+	};
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), limits);
 	const auto refresh = source.Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->completed, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForCompletion());
 	EXPECT_EQ(EGitWorktreeCancelStatus::CancellationRequested, source.CancelCurrent());
-	const auto result = refresh.completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, result.outcome);
-	EXPECT_EQ(1U, result.attempts);
-	EXPECT_EQ(1U, runner->calls.load());
+	const auto result = refresh.Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Cancelled, result.Outcome());
+	EXPECT_EQ(1U, result.Attempts());
+	EXPECT_EQ(1U, runner->Calls());
 }
 
 TEST(GitWorktreeDiscoverySource, RunnerExceptionPreservesAttemptObservability)
@@ -800,35 +806,32 @@ TEST(GitWorktreeDiscoverySource, RunnerExceptionPreservesAttemptObservability)
 	auto runner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{ {
 		Command(EGitWorktreeCommandStatus::Succeeded), false, false, true } });
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
-	const auto result = source.Refresh(L"C:\\repo").completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, result.outcome);
-	EXPECT_EQ(1U, result.attempts);
-	EXPECT_EQ(0, runner->activeCalls.load());
+	const auto result = source.Refresh(L"C:\\repo").Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, result.Outcome());
+	EXPECT_EQ(1U, result.Attempts());
+	EXPECT_EQ(0, runner->ActiveCalls());
 }
 
 TEST(GitWorktreeDiscoverySource, RetryDelaySaturatesAtMaximumWithoutOverflow)
 {
 	FakeJitter jitter({ 20 });
-	GitWorktreeRetryPolicy policy;
-	policy.initialDelay = 40ms;
-	policy.maximumDelay = 50ms;
-	policy.maximumJitter = 20ms;
+	const GitWorktreeRetryPolicy policy{ .initialDelay = 40ms, .maximumDelay = 50ms, .maximumJitter = 20ms };
 	EXPECT_EQ(50ms, ComputeGitWorktreeRetryDelay(31, policy, jitter));
-	EXPECT_TRUE(jitter.maximums.empty());
+	EXPECT_TRUE(jitter.Maximums().empty());
 }
 
 TEST(GitWorktreeDiscoverySource, InvalidConstructionAndEmptyPathCompleteSynchronously)
 {
 	GitWorktreeDiscoverySource missingRunner(nullptr, std::make_shared<FakeJitter>(), {});
 	const auto rejected = missingRunner.Refresh(L"C:\\repo");
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInvalidRequest, rejected.admission);
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest, rejected.completion.get().outcome);
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInvalidRequest, rejected.Admission());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest, rejected.Completion().get().Outcome());
 
 	auto runner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{});
 	GitWorktreeDiscoverySource emptyPath(runner, std::make_shared<FakeJitter>(), {});
 	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest,
-		emptyPath.Refresh(L"").completion.get().outcome);
-	EXPECT_EQ(0U, runner->calls.load());
+		emptyPath.Refresh(L"").Completion().get().Outcome());
+	EXPECT_EQ(0U, runner->Calls());
 }
 
 TEST(GitWorktreeDiscoverySource, StagingFailuresRemainTypedIdleAndDoNotConsumeOperationId)
@@ -839,22 +842,22 @@ TEST(GitWorktreeDiscoverySource, StagingFailuresRemainTypedIdleAndDoNotConsumeOp
 		auto runner = std::make_shared<FakeRunner>(
 			std::vector<FakeRunner::Action>{ { Success(OneMainRecord()) } });
 		auto runtime = std::make_shared<FakeDiscoveryRuntime>();
-		runtime->failStagingPoint.store(static_cast<int>(point) + 1);
+		runtime->FailStaging(point);
 		GitWorktreeDiscoverySource source(
 			runner, std::make_shared<FakeJitter>(), OneAttemptLimits(), runtime);
 
 		const auto failed = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, failed.admission);
-		EXPECT_EQ(0U, failed.operationId);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, failed.completion.get().outcome);
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, failed.Admission());
+		EXPECT_EQ(0U, failed.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, failed.Completion().get().Outcome());
 		EXPECT_EQ(EGitWorktreeCancelStatus::NoInFlight, source.CancelCurrent());
-		EXPECT_EQ(0U, runner->calls.load());
-		EXPECT_EQ(0, runtime->createCalls.load());
+		EXPECT_EQ(0U, runner->Calls());
+		EXPECT_EQ(0, runtime->CreateCalls());
 
 		const auto recovered = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, recovered.admission);
-		EXPECT_EQ(1U, recovered.operationId);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, recovered.completion.get().outcome);
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, recovered.Admission());
+		EXPECT_EQ(1U, recovered.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, recovered.Completion().get().Outcome());
 	}
 }
 
@@ -864,43 +867,51 @@ TEST(GitWorktreeDiscoverySource, ResourceStagingFailuresRollBackBeforePublicatio
 		auto runner = std::make_shared<FakeRunner>(
 			std::vector<FakeRunner::Action>{ { Success(OneMainRecord()) } });
 		auto runtime = std::make_shared<FakeDiscoveryRuntime>();
-		runtime->failCreateCall.store(1);
+		runtime->FailCreate(1);
 		GitWorktreeDiscoverySource source(
 			runner, std::make_shared<FakeJitter>(), OneAttemptLimits(), runtime);
 
 		const auto failed = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, failed.admission);
-		EXPECT_EQ(0U, failed.operationId);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, failed.completion.get().outcome);
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, failed.Admission());
+		EXPECT_EQ(0U, failed.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, failed.Completion().get().Outcome());
 		EXPECT_EQ(EGitWorktreeCancelStatus::NoInFlight, source.CancelCurrent());
-		EXPECT_EQ(0U, runner->calls.load());
-		EXPECT_EQ(1, runtime->createCalls.load());
-		EXPECT_EQ(0, runtime->startCalls.load());
+		EXPECT_EQ(0U, runner->Calls());
+		EXPECT_EQ(1, runtime->CreateCalls());
+		EXPECT_EQ(0, runtime->StartCalls());
 
 		const auto recovered = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, recovered.admission);
-		EXPECT_EQ(1U, recovered.operationId);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, recovered.completion.get().outcome);
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, recovered.Admission());
+		EXPECT_EQ(1U, recovered.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, recovered.Completion().get().Outcome());
 	}
 
 	{
 		auto runner = std::make_shared<FakeRunner>(
 			std::vector<FakeRunner::Action>{ { Success(OneMainRecord()) } });
 		auto runtime = std::make_shared<FakeDiscoveryRuntime>();
-		runtime->failNextStart.store(true);
+		runtime->FailStart();
 		GitWorktreeDiscoverySource source(
 			runner, std::make_shared<FakeJitter>(), OneAttemptLimits(), runtime);
 
 		const auto failed = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, failed.admission);
-		EXPECT_EQ(0U, failed.operationId);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, failed.completion.get().outcome);
-		EXPECT_EQ(0U, runner->calls.load());
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, failed.Admission());
+		EXPECT_EQ(0U, failed.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, failed.Completion().get().Outcome());
+		EXPECT_EQ(0U, runner->Calls());
+
+		runtime->RejectStart();
+		const auto empty = source.Refresh(L"C:\\repo");
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInternalFailure, empty.Admission());
+		EXPECT_EQ(0U, empty.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InternalFailure, empty.Completion().get().Outcome());
+		EXPECT_EQ(EGitWorktreeCancelStatus::NoInFlight, source.CancelCurrent());
+		EXPECT_EQ(0U, runner->Calls());
 
 		const auto recovered = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, recovered.admission);
-		EXPECT_EQ(1U, recovered.operationId);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, recovered.completion.get().outcome);
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, recovered.Admission());
+		EXPECT_EQ(1U, recovered.OperationId());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, recovered.Completion().get().Outcome());
 	}
 }
 
@@ -911,14 +922,14 @@ TEST(GitWorktreeDiscoverySource, StartupUsesOnlyCancellationEventAndNoSetEventGa
 	auto runtime = std::make_shared<FakeDiscoveryRuntime>();
 	// A second event creation would fail.  Startup must not need a start gate;
 	// the worker's first m_mutex lock is the publication barrier.
-	runtime->failCreateCall.store(2);
+	runtime->FailCreate(2);
 	GitWorktreeDiscoverySource source(
 		runner, std::make_shared<FakeJitter>(), OneAttemptLimits(), runtime);
 
 	const auto refresh = source.Refresh(L"C:\\repo");
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, refresh.admission);
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, refresh.completion.get().outcome);
-	EXPECT_EQ(1, runtime->createCalls.load());
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, refresh.Admission());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, refresh.Completion().get().Outcome());
+	EXPECT_EQ(1, runtime->CreateCalls());
 }
 
 TEST(GitWorktreeDiscoverySource, OverlongRepositoryPathFailsBeforeRunnerAdmission)
@@ -927,21 +938,19 @@ TEST(GitWorktreeDiscoverySource, OverlongRepositoryPathFailsBeforeRunnerAdmissio
 	boundary[0] = L'C';
 	boundary[1] = L':';
 	boundary[2] = L'\\';
-	GitWorktreeListRequest request;
-	request.repositoryPath = boundary;
-	EXPECT_TRUE(IsValidGitWorktreeListRequest(request));
-	request.repositoryPath.push_back(L'a');
+	EXPECT_TRUE(IsValidGitWorktreeListRequest({ boundary }));
+	const GitWorktreeListRequest request{ boundary + L"a" };
 	EXPECT_FALSE(IsValidGitWorktreeListRequest(request));
 	GitWorktreeListRunner productionRunner;
 	EXPECT_EQ(EGitWorktreeCommandStatus::InvalidRequest,
-		productionRunner.RunListPorcelainZ(request, nullptr).status);
+		productionRunner.RunListPorcelainZ(request, nullptr).Status());
 
 	auto runner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{});
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto rejected = source.Refresh(request.repositoryPath);
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInvalidRequest, rejected.admission);
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest, rejected.completion.get().outcome);
-	EXPECT_EQ(0U, runner->calls.load());
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInvalidRequest, rejected.Admission());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest, rejected.Completion().get().Outcome());
+	EXPECT_EQ(0U, runner->Calls());
 }
 
 TEST(GitWorktreeDiscoverySource, DestructorCancelsAndJoinsActiveDiscovery)
@@ -951,12 +960,12 @@ TEST(GitWorktreeDiscoverySource, DestructorCancelsAndJoinsActiveDiscovery)
 	auto source = std::make_unique<GitWorktreeDiscoverySource>(
 		runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto refresh = source->Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 	source.reset();
-	ASSERT_EQ(std::future_status::ready, refresh.completion.wait_for(0ms));
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refresh.completion.get().outcome);
-	EXPECT_EQ(0, runner->activeCalls.load());
-	EXPECT_EQ(1U, runner->completions.load());
+	ASSERT_EQ(std::future_status::ready, refresh.Completion().wait_for(0ms));
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, refresh.Completion().get().Outcome());
+	EXPECT_EQ(0, runner->ActiveCalls());
+	EXPECT_EQ(1U, runner->Completions());
 }
 
 TEST(GitWorktreeDiscoverySource, DestructorFinalizesAfterInjectedAllocationFailure)
@@ -966,90 +975,84 @@ TEST(GitWorktreeDiscoverySource, DestructorFinalizesAfterInjectedAllocationFailu
 	auto source = std::make_unique<GitWorktreeDiscoverySource>(
 		runner, std::make_shared<FakeJitter>(), OneAttemptLimits());
 	const auto refresh = source->Refresh(L"C:\\repo");
-	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(runner->entered, 1000));
+	ASSERT_EQ(WAIT_OBJECT_0, runner->WaitForEntry());
 	source.reset();
 
-	ASSERT_EQ(std::future_status::ready, refresh.completion.wait_for(0ms));
-	const auto& result = refresh.completion.get();
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, result.outcome);
-	EXPECT_EQ(1U, result.attempts);
-	EXPECT_TRUE(result.diagnostic.empty());
-	EXPECT_EQ(0, runner->activeCalls.load());
-	EXPECT_EQ(0U, runner->completions.load());
+	ASSERT_EQ(std::future_status::ready, refresh.Completion().wait_for(0ms));
+	const auto& result = refresh.Completion().get();
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Stopped, result.Outcome());
+	EXPECT_EQ(1U, result.Attempts());
+	EXPECT_TRUE(result.Diagnostic().empty());
+	EXPECT_EQ(0, runner->ActiveCalls());
+	EXPECT_EQ(0U, runner->Completions());
 }
 
 TEST(GitWorktreeDiscoverySource, ProductionLimitCeilingsAcceptBoundaryAndRejectEachOverflow)
 {
-	GitWorktreeDiscoveryLimits ceiling;
-	ceiling.commandTimeoutMilliseconds = kGitWorktreeMaximumCommandTimeoutMilliseconds;
-	ceiling.maximumOutputBytes = kGitWorktreeMaximumOutputBytes;
-	ceiling.maximumDiagnosticBytes = kGitWorktreeMaximumDiagnosticBytes;
-	ceiling.parser.maximumInputBytes = kGitWorktreeMaximumOutputBytes;
-	ceiling.parser.maximumRecordBytes = kGitWorktreeMaximumParserRecordBytes;
-	ceiling.parser.maximumFieldBytes = kGitWorktreeMaximumParserFieldBytes;
-	ceiling.parser.maximumFieldsPerRecord = kGitWorktreeMaximumParserFieldsPerRecord;
-	ceiling.parser.maximumRecords = kGitWorktreeMaximumParserRecords;
-	ceiling.retry.maximumAttempts = kGitWorktreeMaximumRetryAttempts;
-	ceiling.retry.initialDelay = kGitWorktreeMaximumRetryDelay;
-	ceiling.retry.maximumDelay = kGitWorktreeMaximumRetryDelay;
-	ceiling.retry.maximumJitter = kGitWorktreeMaximumRetryDelay;
+	enum class Overflow {
+		None, Timeout, Output, Diagnostic, Input, Record, Field, Fields, Records, Attempts, InitialDelay, Delay, Jitter,
+	};
+	const auto boundary = [](Overflow overflow) -> GitWorktreeDiscoveryLimits {
+		return {
+			.commandTimeoutMilliseconds = kGitWorktreeMaximumCommandTimeoutMilliseconds + (overflow == Overflow::Timeout ? 1u : 0u),
+			.maximumOutputBytes = kGitWorktreeMaximumOutputBytes + (overflow == Overflow::Output),
+			.maximumDiagnosticBytes = kGitWorktreeMaximumDiagnosticBytes + (overflow == Overflow::Diagnostic),
+			.parser = {
+				.maximumInputBytes = kGitWorktreeMaximumOutputBytes + (overflow == Overflow::Input),
+				.maximumRecordBytes = kGitWorktreeMaximumParserRecordBytes + (overflow == Overflow::Record),
+				.maximumFieldBytes = kGitWorktreeMaximumParserFieldBytes + (overflow == Overflow::Field),
+				.maximumFieldsPerRecord = kGitWorktreeMaximumParserFieldsPerRecord + (overflow == Overflow::Fields),
+				.maximumRecords = kGitWorktreeMaximumParserRecords + (overflow == Overflow::Records),
+			},
+			.retry = {
+				.maximumAttempts = kGitWorktreeMaximumRetryAttempts + (overflow == Overflow::Attempts ? 1u : 0u),
+				.initialDelay = kGitWorktreeMaximumRetryDelay + (overflow == Overflow::InitialDelay ? 1ms : 0ms),
+				.maximumDelay = kGitWorktreeMaximumRetryDelay + (overflow == Overflow::Delay ? 1ms : 0ms),
+				.maximumJitter = kGitWorktreeMaximumRetryDelay + (overflow == Overflow::Jitter ? 1ms : 0ms),
+			},
+		};
+	};
+	const auto ceiling = boundary(Overflow::None);
 	ASSERT_TRUE(IsValidGitWorktreeDiscoveryLimits(ceiling));
 	auto exactRunner = std::make_shared<FakeRunner>(
 		std::vector<FakeRunner::Action>{ { Success(OneMainRecord()) } });
 	GitWorktreeDiscoverySource exactSource(exactRunner, std::make_shared<FakeJitter>(), ceiling);
 	const auto exactRefresh = exactSource.Refresh(L"C:\\repo");
-	EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, exactRefresh.admission);
-	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, exactRefresh.completion.get().outcome);
+	EXPECT_EQ(EGitWorktreeRefreshAdmission::Started, exactRefresh.Admission());
+	EXPECT_EQ(EGitWorktreeDiscoveryOutcome::Succeeded, exactRefresh.Completion().get().Outcome());
 
 	auto rejectedRunner = std::make_shared<FakeRunner>(std::vector<FakeRunner::Action>{});
-	auto rejects = [&](auto mutate) {
-		auto invalid = ceiling;
-		mutate(invalid);
+	for (const auto overflow : { Overflow::Timeout, Overflow::Output, Overflow::Diagnostic,
+		Overflow::Input, Overflow::Record, Overflow::Field, Overflow::Fields, Overflow::Records,
+		Overflow::Attempts, Overflow::InitialDelay, Overflow::Delay, Overflow::Jitter }) {
+		SCOPED_TRACE(static_cast<int>(overflow));
+		const auto invalid = boundary(overflow);
 		EXPECT_FALSE(IsValidGitWorktreeDiscoveryLimits(invalid));
 		GitWorktreeDiscoverySource source(rejectedRunner, std::make_shared<FakeJitter>(), invalid);
 		const auto refresh = source.Refresh(L"C:\\repo");
-		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInvalidRequest, refresh.admission);
-		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest, refresh.completion.get().outcome);
-	};
-	rejects([](auto& value) { ++value.commandTimeoutMilliseconds; });
-	rejects([](auto& value) { ++value.maximumOutputBytes; });
-	rejects([](auto& value) { ++value.maximumDiagnosticBytes; });
-	rejects([](auto& value) { ++value.parser.maximumInputBytes; });
-	rejects([](auto& value) { ++value.parser.maximumRecordBytes; });
-	rejects([](auto& value) { ++value.parser.maximumFieldBytes; });
-	rejects([](auto& value) { ++value.parser.maximumFieldsPerRecord; });
-	rejects([](auto& value) { ++value.parser.maximumRecords; });
-	rejects([](auto& value) { ++value.retry.maximumAttempts; });
-	rejects([](auto& value) { value.retry.maximumDelay += 1ms; });
-	rejects([](auto& value) { value.retry.maximumJitter += 1ms; });
-	EXPECT_EQ(0U, rejectedRunner->calls.load());
+		EXPECT_EQ(EGitWorktreeRefreshAdmission::RejectedInvalidRequest, refresh.Admission());
+		EXPECT_EQ(EGitWorktreeDiscoveryOutcome::InvalidRequest, refresh.Completion().get().Outcome());
+	}
+	EXPECT_EQ(0U, rejectedRunner->Calls());
 
-	GitWorktreeListRequest request;
-	request.repositoryPath = L"C:\\repo";
-	request.timeoutMilliseconds = kGitWorktreeMaximumCommandTimeoutMilliseconds;
-	request.maximumOutputBytes = kGitWorktreeMaximumOutputBytes;
+	const GitWorktreeListRequest request{ L"C:\\repo", kGitWorktreeMaximumCommandTimeoutMilliseconds,
+		kGitWorktreeMaximumOutputBytes };
 	EXPECT_TRUE(IsValidGitWorktreeListRequest(request));
-	++request.timeoutMilliseconds;
-	EXPECT_FALSE(IsValidGitWorktreeListRequest(request));
-	request.timeoutMilliseconds = kGitWorktreeMaximumCommandTimeoutMilliseconds;
-	++request.maximumOutputBytes;
-	EXPECT_FALSE(IsValidGitWorktreeListRequest(request));
+	EXPECT_FALSE(IsValidGitWorktreeListRequest({ request.repositoryPath,
+		request.timeoutMilliseconds + 1, request.maximumOutputBytes }));
+	EXPECT_FALSE(IsValidGitWorktreeListRequest({ request.repositoryPath,
+		request.timeoutMilliseconds, request.maximumOutputBytes + 1 }));
 }
 
 TEST(GitWorktreeListRunner, RejectsOverCeilingRequestBeforeGitExecution)
 {
 	GitWorktreeListRunner runner;
-	GitWorktreeListRequest request;
-	request.repositoryPath = L"C:\\repo";
-	request.timeoutMilliseconds = kGitWorktreeMaximumCommandTimeoutMilliseconds + 1;
-	request.maximumOutputBytes = kGitWorktreeMaximumOutputBytes;
-	EXPECT_EQ(EGitWorktreeCommandStatus::InvalidRequest,
-		runner.RunListPorcelainZ(request, nullptr).status);
-
-	request.timeoutMilliseconds = kGitWorktreeMaximumCommandTimeoutMilliseconds;
-	request.maximumOutputBytes = kGitWorktreeMaximumOutputBytes + 1;
-	EXPECT_EQ(EGitWorktreeCommandStatus::InvalidRequest,
-		runner.RunListPorcelainZ(request, nullptr).status);
+	const GitWorktreeListRequest tooSlow{ L"C:\\repo", kGitWorktreeMaximumCommandTimeoutMilliseconds + 1,
+		kGitWorktreeMaximumOutputBytes };
+	EXPECT_EQ(EGitWorktreeCommandStatus::InvalidRequest, runner.RunListPorcelainZ(tooSlow, nullptr).Status());
+	const GitWorktreeListRequest tooLarge{ L"C:\\repo", kGitWorktreeMaximumCommandTimeoutMilliseconds,
+		kGitWorktreeMaximumOutputBytes + 1 };
+	EXPECT_EQ(EGitWorktreeCommandStatus::InvalidRequest, runner.RunListPorcelainZ(tooLarge, nullptr).Status());
 }
 
 TEST(GitWorktreeListRunner, RealGitSmokeUsesSupportedReadOnlyNulContract)
@@ -1063,14 +1066,13 @@ TEST(GitWorktreeListRunner, RealGitSmokeUsesSupportedReadOnlyNulContract)
 	directory.resize(separator);
 
 	auto runner = std::make_shared<GitWorktreeListRunner>();
-	auto limits = OneAttemptLimits();
-	limits.commandTimeoutMilliseconds = 5000;
+	const GitWorktreeDiscoveryLimits limits{ .commandTimeoutMilliseconds = 5000, .retry = OneAttemptLimits().retry };
 	GitWorktreeDiscoverySource source(runner, std::make_shared<FakeJitter>(), limits);
-	const auto result = source.Refresh(directory).completion.get();
-	ASSERT_TRUE(result.Succeeded()) << result.diagnostic;
-	EXPECT_FALSE(result.records.empty());
-	EXPECT_TRUE(std::all_of(result.records.begin(), result.records.end(), [](const auto& record) {
-		return !record.path.empty() && !record.identity.empty();
+	const auto result = source.Refresh(directory).Completion().get();
+	ASSERT_TRUE(result.Succeeded()) << result.Diagnostic();
+	EXPECT_FALSE(result.Records().empty());
+	EXPECT_TRUE(std::all_of(result.Records().begin(), result.Records().end(), [](const auto& record) {
+		return !record.Path().empty() && !record.Identity().empty();
 	}));
 }
 

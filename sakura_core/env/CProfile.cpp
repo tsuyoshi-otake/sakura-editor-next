@@ -20,7 +20,9 @@
 #include "env/CProfile.h"
 
 #include <algorithm>
+#include <exception>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,27 +90,28 @@ bool CProfile::ReadProfile(
 	const std::optional<std::filesystem::path>& optProfilePath
 ) noexcept
 {
-	if (optProfilePath.has_value()) {
-		m_ProfilePath = optProfilePath.value();
-	}
+	try {
+		if (optProfilePath.has_value()) {
+			m_ProfilePath = optProfilePath.value();
+		}
 
-	CTextInputStream in(m_ProfilePath.c_str());
-	if(!in){
-		return false;
-	}
+		CTextInputStream in(m_ProfilePath.c_str());
+		if(!in){
+			return false;
+		}
 
-	try{
 		std::wstring line;
 
 		while (in) {
 			//1行読込
 			in.ReadLineW(line);
+			if (std::ferror(in.GetFp())) return false;
 
 			//解析
 			_ReadOneline(line);
 		}
 	}
-	catch( ... ){
+	catch (const std::exception&) {
 		return false;
 	}
 
@@ -129,59 +132,41 @@ bool CProfile::ReadProfile(
 */
 bool CProfile::ReadProfileRes( const WCHAR* pName, const WCHAR* pType, std::vector<std::wstring>* pData )
 {
-	static const BYTE UTF8_BOM[]={0xEF,0xBB,0xBF};
-	HRSRC		hRsrc;
-	HGLOBAL		hGlobal;
-	size_t		nSize;
-	char*		psMMres;
-	char*		p;
-	char		sLine[300+1];
-	char*		pn;
-	size_t		lnsz;
-	std::wstring line;
-	CMemory cmLine;
-	CNativeW cmLineW;
-	//m_strProfileName = L"-Res-";
-
-	if (( hRsrc = ::FindResource( nullptr, pName, pType )) != nullptr
-	 && ( hGlobal = ::LoadResource( nullptr, hRsrc )) != nullptr
-	 && ( psMMres = (char *)::LockResource(hGlobal)) != nullptr
-	 && ( nSize = (size_t)::SizeofResource( nullptr, hRsrc )) != 0) {
-		p    = psMMres;
-		if (nSize >= sizeof(UTF8_BOM) && memcmp( p, UTF8_BOM, sizeof(UTF8_BOM) )==0) {
-			// Skip BOM
-			p += sizeof(UTF8_BOM);
-		}
-		for (; p < psMMres + nSize ; p = pn) {
-			// 1行切り取り（長すぎた場合切捨て）
-			pn = strpbrk(p, "\n");
-			if (pn == nullptr) {
-				// 最終行
-				pn = psMMres + nSize;
-			}
-			else {
-				pn++;
-			}
-			lnsz = (pn-p)<=300 ? (pn-p) : 300;
-			memcpy(sLine, p, lnsz);
-			sLine[lnsz] = '\0';
-			if (sLine[lnsz-1] == '\n')	sLine[--lnsz] = '\0';
-			if (sLine[lnsz-1] == '\r')	sLine[--lnsz] = '\0';
-			
-			// UTF-8 -> UNICODE
-			cmLine.SetRawDataHoldBuffer( sLine, lnsz );
-			CUtf8::UTF8ToUnicode( cmLine, &cmLineW );
-			line = cmLineW.GetStringPtr();
-
-			if( pData ){
-				pData->push_back(line);
-			}else{
-				//解析
-				_ReadOneline(line);
-			}
-		}
-	}
+	const auto resource = ::FindResource(nullptr, pName, pType);
+	if (!resource) return true; // Missing optional resources leave the profile unchanged.
+	const auto loaded = ::LoadResource(nullptr, resource);
+	if (!loaded) return true;
+	const auto* bytes = static_cast<const char*>(::LockResource(loaded));
+	const auto length = ::SizeofResource(nullptr, resource);
+	if (bytes && length) ReadProfileResourceBytes({ bytes, length }, pData);
 	return true;
+}
+
+void CProfile::ReadProfileResourceBytes(std::string_view bytes, std::vector<std::wstring>* lines)
+{
+	constexpr std::string_view bom = "\xEF\xBB\xBF";
+	if (bytes.starts_with(bom)) bytes.remove_prefix(bom.size()); // Skip BOM
+	CMemory raw;
+	CNativeW text;
+	while (!bytes.empty()) {
+		// 1行切り取り（長すぎた場合切捨て）。リソースの末尾には NUL を仮定しない。
+		const auto end = bytes.find_first_of("\n\0", 0, 2);
+		const auto consumed = end == std::string_view::npos || bytes[end] == '\0' ? bytes.size() : end + 1;
+		auto line = bytes.substr(0, (std::min)(consumed, size_t{300}));
+		bytes.remove_prefix(consumed);
+		if (line.ends_with('\n')) line.remove_suffix(1);
+		if (line.ends_with('\r')) line.remove_suffix(1);
+
+		// UTF-8 -> UNICODE
+		std::wstring_view converted;
+		if (!line.empty()) {
+			raw.SetRawDataHoldBuffer(line.data(), line.size());
+			CUtf8::UTF8ToUnicode(raw, &text);
+			if (text.IsValid()) converted = text.GetStringPtr();
+		}
+		if (lines) lines->emplace_back(converted);
+		else _ReadOneline(converted); // 解析
+	}
 }
 
 /*! Profileをファイルへ書き出す
@@ -205,14 +190,16 @@ bool CProfile::WriteProfile(
 		m_ProfilePath = optProfilePath.value();
 	}
 
-	if (m_ProfilePath.empty()) {
+	if (!m_ProfilePath.has_filename() || m_ProfilePath.filename() == L"." || m_ProfilePath.filename() == L"..") {
 		return false;
 	}
 
-	if (std::error_code ec; !std::filesystem::exists( m_ProfilePath.parent_path(), ec)) {
-		std::filesystem::create_directories(m_ProfilePath.parent_path());
+	if (m_ProfilePath.has_parent_path()) {
+		std::error_code ec;
+		std::filesystem::create_directories(m_ProfilePath.parent_path(), ec);
+		if (ec) return false;
 	}
-    
+
 	std::vector<std::wstring> lines;
 	if (optComment.has_value()) {
 		lines.emplace_back(L";" + optComment.value());		// //->;	2008/5/24 Uchi
@@ -229,34 +216,26 @@ bool CProfile::WriteProfile(
 	}
 
 	// 別ファイルに書き込んでから置き換える（プロセス強制終了などへの安全対策）
-	SFilePath szMirrorFile;
 	SFilePath szPath;
-	LPWSTR lpszName = nullptr;
-	if (const auto nLen = ::GetFullPathNameW(m_ProfilePath.c_str(), int(std::size(szPath)), szPath, &lpszName);
-		nLen < std::size(szPath) &&
-		lpszName - szPath + 11 < std::ssize(szMirrorFile)	// path\preuuuu.TMP
-	)
-	{
-		*lpszName = L'\0';
-		szMirrorFile = GetTempFilePath(L"sak", std::filesystem::path{ szPath });
+	const auto length = ::GetFullPathNameW(m_ProfilePath.c_str(), int(std::size(szPath)), szPath, nullptr);
+	if (length == 0 || length >= std::size(szPath)) return false;
+
+	const std::filesystem::path destination{ szPath.c_str() };
+	if (!destination.has_filename()) return false;
+	auto directory = destination;
+	directory.remove_filename(); // Keep the trailing separator required by GetTempFilePath.
+	const auto staged = GetTempFilePath(L"sak", directory);
+	if (staged.empty()) return false;
+
+	// 一時ファイルは置換に成功した時だけ出力先の所有になる。
+	const auto discard = [](const wchar_t* path) { ::DeleteFileW(path); };
+	std::unique_ptr<const wchar_t, decltype(discard)> cleanup(staged.c_str(), discard);
+	if (!_WriteFile(staged, lines)) return false;
+	if (!::ReplaceFileW(destination.c_str(), staged.c_str(), nullptr, 0, nullptr, nullptr)) {
+		// 初回作成時に他プロセスが作ったファイルを上書きしない。
+		if (::GetLastError() != ERROR_FILE_NOT_FOUND || !::MoveFileW(staged.c_str(), destination.c_str())) return false;
 	}
-
-	if( !_WriteFile(szMirrorFile.empty() ? m_ProfilePath : std::filesystem::path{ szMirrorFile }, lines))
-		return false;
-
-	if( szMirrorFile[0] ){
-		if (!::ReplaceFile(m_ProfilePath.c_str(), szMirrorFile, nullptr, 0, nullptr, nullptr)) {
-			if (fexist(m_ProfilePath.c_str())) {
-				if (!::DeleteFile(m_ProfilePath.c_str())) {
-					return false;
-				}
-			}
-			if (!::MoveFile(szMirrorFile, m_ProfilePath.c_str())) {
-				return false;
-			}
-		}
-	}
-
+	(void)cleanup.release();
 	return true;
 }
 
@@ -284,9 +263,9 @@ bool CProfile::_WriteFile(
 		out.WriteString(L"\n");
 	}
 
+	const bool written = std::fflush(out.GetFp()) == 0 && !std::ferror(out.GetFp());
 	out.Close();
-
-	return true;
+	return written;
 }
 
 /*! エントリ値をProfileから読み込む

@@ -5,22 +5,27 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/viewcontainer/CViewContainerPages.h"
-#include "debug/window/DebugWorkbenchTool.h"
+#include "debug/presentation/DebugWorkbenchTool.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "CSelectLang.h"
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 namespace workbench::viewcontainer {
+
+using platform::foundation::CallbackBoundary;
 
 namespace {
 
 constexpr wchar_t kPageWindowClass[] = L"SakuraEditorNext.ViewContainerPage";
 constexpr COLORREF kDefaultPageBackground = RGB(0x25, 0x25, 0x26);
 
-void PaintPageBackground(HWND window, HDC dc, const RECT& bounds) noexcept
+void PaintPageBackground(cxx::WindowMessage::Handle window, HDC dc, const RECT& bounds) noexcept
 {
 	const LONG_PTR encoded = ::GetWindowLongPtrW(window, GWLP_USERDATA);
 	const COLORREF color = encoded == 0 ? kDefaultPageBackground
@@ -32,7 +37,7 @@ void PaintPageBackground(HWND window, HDC dc, const RECT& bounds) noexcept
 	}
 }
 
-void ShowPageWindow(HWND window, bool visible)
+void ShowPageWindow(cxx::WindowMessage::Handle window, bool visible)
 {
 	if (window == nullptr || !::IsWindow(window)) return;
 	if (::IsWindowVisible(window) == (visible != FALSE)) return;
@@ -46,26 +51,26 @@ void ShowPageWindow(HWND window, bool visible)
 		RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
-void RedrawVisiblePage(HWND window)
+void RedrawVisiblePage(cxx::WindowMessage::Handle window)
 {
 	if (window == nullptr || !::IsWindow(window) || !::IsWindowVisible(window)) return;
 	::RedrawWindow(window, nullptr, nullptr,
 		RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_NOERASE);
 }
 
-[[nodiscard]] bool ReparentWindow(HWND window, HWND parent) noexcept
+[[nodiscard]] bool ReparentWindow(cxx::WindowMessage::Handle window, cxx::WindowMessage::Handle parent) noexcept
 {
 	if (window == nullptr || !::IsWindow(window) || parent == nullptr || !::IsWindow(parent)) {
 		return false;
 	}
 	if (::GetParent(window) == parent) return true;
 	::SetLastError(ERROR_SUCCESS);
-	const HWND previous = ::SetParent(window, parent);
+	const auto previous = ::SetParent(window, parent);
 	return (previous != nullptr || ::GetLastError() == ERROR_SUCCESS)
 		&& ::GetParent(window) == parent;
 }
 
-LRESULT CALLBACK PageWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK PageWindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_ERASEBKGND:
@@ -120,10 +125,13 @@ public:
 
 	~PageAdapter() override
 	{
-		Cleanup();
+		(void)Retire();
 	}
 
-	[[nodiscard]] bool CreateNative(HWND parkingParent) noexcept
+	// The factory keeps sole ownership until creation and binding both
+	// succeed. A partial native page follows the same terminal path as a
+	// fully initialized one, including a callback throwing during Create.
+	[[nodiscard]] bool CreateNative(cxx::WindowMessage::Handle parkingParent)
 	{
 		if (m_created || m_closeInvoked || parkingParent == nullptr || !::IsWindow(parkingParent)) {
 			return false;
@@ -144,60 +152,47 @@ public:
 		if (m_window == nullptr) return false;
 		::SetWindowLongPtrW(m_window, GWLP_USERDATA,
 			static_cast<LONG_PTR>(m_owner.m_pageBackground) + 1);
-		try {
-			switch (m_kind) {
-			case PageKind::Explorer:
-				m_explorer = std::make_unique<explorer::CExplorerTool>();
-				m_outline = std::make_unique<outline::COutlineWorkbenchTool>(m_owner.m_dialog);
-				if (!m_explorer->Create(m_window) || !m_outline->Create(m_window)) {
-					Cleanup();
-					return false;
-				}
-				break;
-			case PageKind::SourceControl:
-				m_scm = std::make_unique<scm::CScmWorkbenchTool>();
-				if (!m_scm->Create(m_window)) {
-					Cleanup();
-					return false;
-				}
-				break;
-			case PageKind::Search:
-				m_search = std::make_unique<search::CSearchWorkbenchTool>();
-				if (!m_search->Create(m_window)) {
-					Cleanup();
-					return false;
-				}
-				break;
-			case PageKind::Extensions:
-				m_extensions = std::make_unique<extensions::CExtensionsWorkbenchTool>();
-				if (!m_extensions->Create(m_window)) {
-					Cleanup();
-					return false;
-				}
-				break;
-			case PageKind::RunAndDebug:
-				if (!m_owner.m_runAndDebug || m_owner.m_runAndDebug->GetHwnd()) {
-					Cleanup();
-					return false;
-				}
-				m_debug = m_owner.m_runAndDebug;
-				if (!m_debug->Create(m_window)) {
-					Cleanup();
-					return false;
-				}
-				break;
+		switch (m_kind) {
+		case PageKind::Explorer:
+			m_explorer = std::make_unique<explorer::CExplorerTool>();
+			m_outline = std::make_unique<outline::COutlineWorkbenchTool>(m_owner.m_dialog);
+			if (!m_explorer->Create(m_window) || !m_outline->Create(m_window)) {
+				return false;
 			}
-		} catch (...) {
-			Cleanup();
-			return false;
+			break;
+		case PageKind::SourceControl:
+			m_scm = std::make_unique<scm::CScmWorkbenchTool>();
+			if (!m_scm->Create(m_window)) {
+				return false;
+			}
+			break;
+		case PageKind::Search:
+			m_search = std::make_unique<search::CSearchWorkbenchTool>();
+			if (!m_search->Create(m_window)) {
+				return false;
+			}
+			break;
+		case PageKind::Extensions:
+			m_extensions = std::make_unique<extensions::CExtensionsWorkbenchTool>();
+			if (!m_extensions->Create(m_window)) {
+				return false;
+			}
+			break;
+		case PageKind::RunAndDebug:
+			if (!m_owner.m_runAndDebug || m_owner.m_runAndDebug->GetHwnd()) {
+				return false;
+			}
+			m_debug = m_owner.m_runAndDebug;
+			if (!m_debug->Create(m_window)) {
+				return false;
+			}
+			break;
 		}
 		ApplyVisible(false);
-		if (!m_frameSurface.Open("workbench.window.detached", false).Accepted()) {
-			Cleanup();
-			return false;
-		}
+		if (m_owner.m_closed || !::IsWindow(m_window) || ::GetParent(m_window) != parkingParent
+			|| !m_frameSurface.Open("workbench.window.detached", false).Accepted()) return false;
+		if (!m_owner.Bind(m_kind, *this)) return false;
 		m_created = true;
-		m_owner.Bind(m_kind, this);
 		return true;
 	}
 
@@ -216,7 +211,7 @@ public:
 	[[nodiscard]] ViewContainerFocusCaptureResult CaptureFocusToken() noexcept override
 	{
 		if (!m_attachedHost) return { EViewContainerFocusCaptureStatus::NoFocus, std::nullopt };
-		const HWND focused = ::GetFocus();
+		const cxx::WindowMessage::Handle focused = ::GetFocus();
 		if (focused == nullptr || !OwnsWindow(focused)) {
 			return { EViewContainerFocusCaptureStatus::NoFocus, std::nullopt };
 		}
@@ -231,7 +226,7 @@ public:
 			return EViewContainerPageDetachStatus::Failed;
 		}
 		ApplyVisible(false);
-		const HWND previousHost = reinterpret_cast<HWND>(host.nativeParent);
+		const cxx::WindowMessage::Handle previousHost = reinterpret_cast<cxx::WindowMessage::Handle>(host.NativeParent());
 		if (previousHost != nullptr && ::IsWindow(previousHost)) {
 			::InvalidateRect(previousHost, nullptr, FALSE);
 		}
@@ -244,8 +239,8 @@ public:
 	{
 		if (!m_created || m_attachedHost) return EViewContainerPageReparentStatus::Failed;
 		if (nativeParent == m_nativeParent) return EViewContainerPageReparentStatus::Reparented;
-		HWND target = nativeParent == 0 ? m_parkingParent
-			: reinterpret_cast<HWND>(nativeParent);
+		cxx::WindowMessage::Handle target = nativeParent == 0 ? m_parkingParent
+			: reinterpret_cast<cxx::WindowMessage::Handle>(nativeParent);
 		if (target == nullptr || !::IsWindow(target)) return EViewContainerPageReparentStatus::Failed;
 		if (!ReparentWindow(m_window, target)) return EViewContainerPageReparentStatus::Failed;
 		m_nativeParent = nativeParent;
@@ -255,17 +250,18 @@ public:
 	[[nodiscard]] EViewContainerPageAttachStatus Attach(
 		const ViewContainerPageHost& host) noexcept override
 	{
-		if (!m_created || m_attachedHost || host.nativeParent == 0
-			|| host.nativeParent != m_nativeParent) {
+		if (!m_created || m_attachedHost || host.NativeParent() == 0
+			|| host.NativeParent() != m_nativeParent || !::IsWindow(m_window)
+			|| ::GetParent(m_window) != reinterpret_cast<cxx::WindowMessage::Handle>(host.NativeParent())) {
 			return EViewContainerPageAttachStatus::Failed;
 		}
-		std::optional<ViewContainerPageHost> staged;
+		// The host contains only owned value data. A failed string copy leaves
+		// the optional empty and the pool can still restore its previous host.
 		try {
-			staged.emplace(host);
-		} catch (...) {
+			m_attachedHost.emplace(host);
+		} catch (const std::exception&) {
 			return EViewContainerPageAttachStatus::Failed;
 		}
-		m_attachedHost = std::move(staged);
 		ApplyVisible(m_visible && m_layoutValid);
 		return EViewContainerPageAttachStatus::Attached;
 	}
@@ -273,7 +269,7 @@ public:
 	[[nodiscard]] EViewContainerFocusRestoreStatus RestoreFocusToken(
 		const ViewContainerFocusToken token) noexcept override
 	{
-		const HWND target = reinterpret_cast<HWND>(token.value);
+		const cxx::WindowMessage::Handle target = reinterpret_cast<cxx::WindowMessage::Handle>(token.Value());
 		if (!m_attachedHost || target == nullptr || !::IsWindow(target) || !OwnsWindow(target)) {
 			return EViewContainerFocusRestoreStatus::Failed;
 		}
@@ -284,12 +280,7 @@ public:
 
 	[[nodiscard]] EViewContainerPageCloseStatus Close() noexcept override
 	{
-		if (m_closeInvoked) return EViewContainerPageCloseStatus::Closed;
-		m_closeInvoked = true;
-		const bool frameClosed = !m_frameSurface.IsOpen() || m_frameSurface.Close().Accepted();
-		Cleanup();
-		return frameClosed ? EViewContainerPageCloseStatus::Closed
-			: EViewContainerPageCloseStatus::Failed;
+		return Retire();
 	}
 
 	void SetVisible(const bool visible) noexcept
@@ -303,12 +294,12 @@ public:
 
 	void SynchronizeFrame(const std::optional<ViewContainerPageState>& state) noexcept
 	{
-		if (!state || state->state != EViewContainerPageStableState::Attached || !state->host) {
+		if (!state || state->State() != EViewContainerPageStableState::Attached || !state->Host()) {
 			(void)m_frameSurface.SetVisible(false);
 			(void)m_frameSurface.SetHost("workbench.window.detached");
 			return;
 		}
-		(void)m_frameSurface.SetHost(state->host->id);
+		(void)m_frameSurface.SetHost(state->Host()->Id());
 		(void)m_frameSurface.SetVisible(m_visible && m_layoutValid);
 	}
 
@@ -354,22 +345,22 @@ public:
 		m_layoutValid = true;
 	}
 
-	[[nodiscard]] bool OwnsWindow(HWND target) const noexcept
+	[[nodiscard]] bool OwnsWindow(cxx::WindowMessage::Handle target) const noexcept
 	{
 		if (target == nullptr || !::IsWindow(target)) return false;
-		const auto owns = [target](HWND root) noexcept {
+		const auto owns = [target](cxx::WindowMessage::Handle root) noexcept {
 			return root != nullptr && ::IsWindow(root)
 				&& (target == root || ::IsChild(root, target));
 		};
 		return owns(m_window);
 	}
 
-	[[nodiscard]] HWND PrimaryWindow() const noexcept
+	[[nodiscard]] cxx::WindowMessage::Handle PrimaryWindow() const noexcept
 	{
 		return m_window;
 	}
 
-	[[nodiscard]] HWND ContentWindow() const noexcept
+	[[nodiscard]] cxx::WindowMessage::Handle ContentWindow() const noexcept
 	{
 		switch (m_kind) {
 		case PageKind::Explorer: return m_explorer ? m_explorer->GetHwnd() : nullptr;
@@ -400,6 +391,36 @@ public:
 	}
 
 private:
+	[[nodiscard]] EViewContainerPageCloseStatus Retire() noexcept
+	{
+		if (m_closeInvoked) return EViewContainerPageCloseStatus::Closed;
+		m_closeInvoked = true;
+		m_created = false;
+		m_owner.Unbind(m_kind, *this);
+		m_attachedHost.reset();
+		m_nativeParent = 0;
+		bool closed = !m_frameSurface.IsOpen() || m_frameSurface.Close().Accepted();
+		const auto retire = [&closed](auto& owned) {
+			if (auto child = std::move(owned)) {
+				if (!CallbackBoundary::Try([&] { child->Close(); })) closed = false;
+			}
+		};
+		retire(m_outline);
+		retire(m_search);
+		retire(m_extensions);
+		// The parent owns Debug. Revoke the borrow before asking it to close
+		// its native child, but never destroy the parent's service object.
+		if (auto* debug = std::exchange(m_debug, nullptr)) {
+			if (!CallbackBoundary::Try([&] { debug->Close(); })) closed = false;
+		}
+		retire(m_scm);
+		retire(m_explorer);
+		const auto window = std::exchange(m_window, nullptr);
+		if (window && ::IsWindow(window) && !::DestroyWindow(window)) closed = false;
+		return closed ? EViewContainerPageCloseStatus::Closed
+			: EViewContainerPageCloseStatus::Failed;
+	}
+
 	void ApplyVisible(const bool visible) noexcept
 	{
 		if (!visible) ShowPageWindow(m_window, false);
@@ -409,27 +430,6 @@ private:
 			m_outline->SetVisible(visible && m_owner.m_outlineExpanded);
 		}
 		if (visible) ShowPageWindow(m_window, true);
-	}
-
-	void Cleanup() noexcept
-	{
-		m_owner.Unbind(m_kind, this);
-		m_attachedHost.reset();
-		m_nativeParent = 0;
-		if (m_outline) m_outline->Close();
-		if (m_search) m_search->Close();
-		if (m_extensions) m_extensions->Close();
-		if (auto* debug = std::exchange(m_debug, nullptr)) debug->Close();
-		if (m_scm) m_scm->Close();
-		if (m_explorer) m_explorer->Close();
-		m_outline.reset();
-		m_search.reset();
-		m_extensions.reset();
-		m_scm.reset();
-		m_explorer.reset();
-		if (m_window != nullptr && ::IsWindow(m_window)) ::DestroyWindow(m_window);
-		m_window = nullptr;
-		m_created = false;
 	}
 
 	CViewContainerPages& m_owner;
@@ -442,8 +442,8 @@ private:
 	std::unique_ptr<extensions::CExtensionsWorkbenchTool> m_extensions;
 	::debug::window::DebugWorkbenchTool* m_debug = nullptr;
 	std::optional<ViewContainerPageHost> m_attachedHost;
-	HWND m_window = nullptr;
-	HWND m_parkingParent = nullptr;
+	cxx::WindowMessage::Handle m_window = nullptr;
+	cxx::WindowMessage::Handle m_parkingParent = nullptr;
 	ViewContainerNativeHandle m_nativeParent{};
 	bool m_visible = false;
 	bool m_layoutValid = true;
@@ -461,15 +461,17 @@ bool ContributedViewContainerPageHost::Initialize(
 	const std::span<const std::string> containerIds) noexcept
 {
 	if (m_usable) return false;
-	for (const auto& containerId : containerIds) {
-		const auto acquired = m_pool.Acquire(containerId);
-		if (!acquired.Succeeded()
-			|| dynamic_cast<IViewContainerPageProjection*>(acquired.page) == nullptr) {
-			// No physical host may advertise a contribution that cannot project a
-			// native root. Retire every retained product before reporting failure.
-			(void)m_pool.Shutdown();
-			return false;
-		}
+	const bool ready = std::accumulate(containerIds.begin(), containerIds.end(), true,
+		[&](bool previousReady, const auto& containerId) {
+			if (!previousReady) return false;
+			const auto acquired = m_pool.Acquire(containerId);
+			return acquired.Succeeded() && dynamic_cast<IViewContainerPageProjection*>(acquired.page) != nullptr;
+		});
+	if (!ready) {
+		// No physical host may advertise a contribution that cannot project a
+		// native root. Retire every retained product before reporting failure.
+		(void)m_pool.Shutdown();
+		return false;
 	}
 	m_usable = true;
 	return true;
@@ -554,18 +556,18 @@ CViewContainerPages::CViewContainerPages(CDlgFuncList& dialog, ::debug::window::
 	, m_pool(m_registry)
 	, m_contributedPages(m_pool)
 {
-	m_pages.push_back({ std::string(pageIds::Explorer), STR_WORKBENCH_EXPLORER_TITLE,
-		PageKind::Explorer, nullptr });
-	m_pages.push_back({ std::string(pageIds::SourceControl), STR_WORKBENCH_SOURCE_CONTROL_TITLE,
-		PageKind::SourceControl, nullptr });
-	m_pages.push_back({ std::string(pageIds::Search), STR_WORKBENCH_SEARCH_TITLE,
-		PageKind::Search, nullptr });
+	m_pages.emplace_back(std::string(pageIds::Explorer), STR_WORKBENCH_EXPLORER_TITLE,
+		PageKind::Explorer);
+	m_pages.emplace_back(std::string(pageIds::SourceControl), STR_WORKBENCH_SOURCE_CONTROL_TITLE,
+		PageKind::SourceControl);
+	m_pages.emplace_back(std::string(pageIds::Search), STR_WORKBENCH_SEARCH_TITLE,
+		PageKind::Search);
 	if (m_runAndDebug) {
-		m_pages.push_back({ std::string(pageIds::RunAndDebug), STR_WORKBENCH_DEBUG_TITLE,
-			PageKind::RunAndDebug, nullptr });
+		m_pages.emplace_back(std::string(pageIds::RunAndDebug), STR_WORKBENCH_DEBUG_TITLE,
+			PageKind::RunAndDebug);
 	}
-	m_pages.push_back({ std::string(pageIds::Extensions), STR_WORKBENCH_EXTENSIONS_TITLE,
-		PageKind::Extensions, nullptr });
+	m_pages.emplace_back(std::string(pageIds::Extensions), STR_WORKBENCH_EXTENSIONS_TITLE,
+		PageKind::Extensions);
 }
 
 CViewContainerPages::~CViewContainerPages()
@@ -628,6 +630,23 @@ CViewContainerPages::PreparedContributedPages::operator=(
 	return *this;
 }
 
+// A factory copy, native creation, transfer or destruction may reenter the
+// catalog. The outermost operation owns its iterators and native pages until
+// it returns. Close revokes admission immediately and drains on scope exit.
+class CViewContainerPages::Transition final {
+public:
+	explicit Transition(CViewContainerPages& pages) noexcept : m_pages(pages) { m_pages.m_transition = this; }
+	Transition(const Transition&) = delete;
+	Transition& operator=(const Transition&) = delete;
+	~Transition()
+	{
+		if (m_pages.m_closed) m_pages.FinishClose();
+		m_pages.m_transition = nullptr;
+	}
+private:
+	CViewContainerPages& m_pages;
+};
+
 CViewContainerPages::PreparedContributedPages CViewContainerPages::PrepareContributedPages(
 	std::vector<ViewContainerPageDescriptor> descriptors) noexcept
 {
@@ -635,13 +654,15 @@ CViewContainerPages::PreparedContributedPages CViewContainerPages::PrepareContri
 		return { this, m_contributionRevision, m_created,
 			EViewContainerPageRegistrationStatus::NotApplicable, 0, {}, {}, {}, std::nullopt };
 	}
-	if (m_closed || m_removingContributions) {
+	const auto failed = [this]() noexcept -> PreparedContributedPages {
 		return { this, m_contributionRevision, m_created,
 			EViewContainerPageRegistrationStatus::Failed, 0, {}, {}, {}, std::nullopt };
-	}
-	try {
+	};
+	if (m_closed || m_transition) return failed();
+	const Transition transition(*this);
+	return CallbackBoundary::Invoke([&]() -> PreparedContributedPages {
 		for (const auto& descriptor : descriptors) {
-			if (Find(descriptor.containerId) != nullptr) {
+			if (Find(descriptor.ContainerId()) != nullptr) {
 				return { this, m_contributionRevision, m_created,
 					EViewContainerPageRegistrationStatus::DuplicateContainerId,
 					0, {}, {}, {}, std::nullopt };
@@ -650,14 +671,15 @@ CViewContainerPages::PreparedContributedPages CViewContainerPages::PrepareContri
 		auto pendingContributions = m_pendingContributions;
 		pendingContributions.insert(pendingContributions.end(),
 			descriptors.begin(), descriptors.end());
+		if (m_closed) return failed();
 		auto contributedPageIds = m_contributedPageIds;
 		auto registeredPageIds = m_registeredPageIds;
 		if (m_created) {
 			contributedPageIds.reserve(contributedPageIds.size() + descriptors.size());
 			registeredPageIds.reserve(registeredPageIds.size() + descriptors.size());
 			for (const auto& descriptor : descriptors) {
-				contributedPageIds.push_back(descriptor.containerId);
-				registeredPageIds.push_back(descriptor.containerId);
+				contributedPageIds.push_back(descriptor.ContainerId());
+				registeredPageIds.push_back(descriptor.ContainerId());
 			}
 		}
 
@@ -677,21 +699,19 @@ CViewContainerPages::PreparedContributedPages CViewContainerPages::PrepareContri
 					0, {}, {}, {}, std::nullopt };
 			}
 		}
+		if (m_closed) return failed();
 		return { this, m_contributionRevision, m_created,
 			EViewContainerPageRegistrationStatus::Registered, added,
 			std::move(pendingContributions), std::move(contributedPageIds),
 			std::move(registeredPageIds), std::move(registryBatch) };
-	} catch (...) {
-		return { this, m_contributionRevision, m_created,
-			EViewContainerPageRegistrationStatus::Failed, 0, {}, {}, {}, std::nullopt };
-	}
+	}, failed);
 }
 
 bool CViewContainerPages::CanCommit(const PreparedContributedPages& prepared) const noexcept
 {
 	if (prepared.m_owner != this || prepared.m_consumed
 		|| prepared.m_baseRevision != m_contributionRevision || !prepared.Succeeded()
-		|| m_closed || m_removingContributions || prepared.m_preparedAfterCreate != m_created) {
+		|| m_closed || m_transition || prepared.m_preparedAfterCreate != m_created) {
 		return false;
 	}
 	return prepared.m_status == EViewContainerPageRegistrationStatus::NotApplicable
@@ -700,7 +720,7 @@ bool CViewContainerPages::CanCommit(const PreparedContributedPages& prepared) co
 }
 
 ViewContainerPageRegistrationResult CViewContainerPages::Commit(
-	PreparedContributedPages&& prepared) noexcept
+	PreparedContributedPages& prepared) noexcept
 {
 	if (!CanCommit(prepared)) {
 		return { EViewContainerPageRegistrationStatus::Failed, 0 };
@@ -710,7 +730,7 @@ ViewContainerPageRegistrationResult CViewContainerPages::Commit(
 		return { EViewContainerPageRegistrationStatus::NotApplicable, 0 };
 	}
 	if (m_created) {
-		const auto registered = m_registry.Commit(std::move(*prepared.m_registryBatch));
+		const auto registered = m_registry.Commit(*prepared.m_registryBatch);
 		if (!registered.Succeeded()) {
 			return { EViewContainerPageRegistrationStatus::Failed, 0 };
 		}
@@ -727,36 +747,49 @@ ViewContainerPageRegistrationResult CViewContainerPages::RegisterContributedPage
 {
 	auto prepared = PrepareContributedPages(std::move(descriptors));
 	if (!prepared.Succeeded()) return { prepared.Status(), 0 };
-	return Commit(std::move(prepared));
+	return Commit(prepared);
 }
 
 bool CViewContainerPages::RemoveContributedPages(
 	const std::span<const std::string> containerIds) noexcept
 {
-	if (m_removingContributions) return false;
-	for (const auto& id : containerIds) {
-		if (std::ranges::find(m_pendingContributions, id,
-			&ViewContainerPageDescriptor::containerId) == m_pendingContributions.end()) return false;
-	}
+	if (m_closed || m_transition) return false;
+	if (!std::ranges::all_of(containerIds, [&](const auto& id) {
+		return std::ranges::find(m_pendingContributions, id,
+			&ViewContainerPageDescriptor::ContainerId) != m_pendingContributions.end();
+	})) return false;
 	if (containerIds.empty()) return true;
-	m_removingContributions = true;
+	const Transition transition(*this);
 	++m_contributionRevision;
 	// Revoke all registration authority before invoking native page callbacks.
 	for (const auto& id : containerIds) {
 		(void)m_registry.Remove(id);
 		std::erase(m_contributedPageIds, id);
 		std::erase(m_registeredPageIds, id);
-		std::erase_if(m_pendingContributions, [&](const auto& entry) { return entry.containerId == id; });
+		std::erase_if(m_pendingContributions, [&](const auto& entry) { return entry.ContainerId() == id; });
 	}
 	for (const auto& id : containerIds) (void)m_pool.Release(id);
-	m_removingContributions = false;
 	return true;
 }
 
-bool CViewContainerPages::Create(HWND owner)
+bool CViewContainerPages::Create(cxx::WindowMessage::Handle owner)
 {
-	if (m_closed || m_created || owner == nullptr) return false;
+	if (m_closed || m_created || m_transition || !owner || !::IsWindow(owner)) return false;
+	const Transition transition(*this);
 	m_owner = owner;
+	const bool initialized = CallbackBoundary::Invoke([&] { return InitializePages(); },
+		[]() noexcept { return false; });
+	if (!initialized || m_closed || !::IsWindow(owner)) {
+		Close();
+		return false;
+	}
+	m_created = true;
+	++m_contributionRevision;
+	return true;
+}
+
+bool CViewContainerPages::InitializePages()
+{
 	const layout::SupportedViewContainerLocations sideBars{
 		layout::EViewContainerLocation::Sidebar,
 		layout::EViewContainerLocation::AuxiliaryBar,
@@ -771,39 +804,37 @@ bool CViewContainerPages::Create(HWND owner)
 	m_contributedPageIds.reserve(m_pendingContributions.size());
 	for (const auto& descriptor : m_pendingContributions) {
 		descriptors.push_back(descriptor);
-		m_contributedPageIds.push_back(descriptor.containerId);
+		m_contributedPageIds.push_back(descriptor.ContainerId());
 	}
 	std::vector<std::string> registeredPageIds;
 	registeredPageIds.reserve(descriptors.size());
-	for (const auto& descriptor : descriptors) registeredPageIds.push_back(descriptor.containerId);
-	if (!m_registry.RegisterBatch(std::move(descriptors)).Succeeded()) {
-		Close();
-		return false;
-	}
+	for (const auto& descriptor : descriptors) registeredPageIds.push_back(descriptor.ContainerId());
+	if (m_closed || !m_registry.RegisterBatch(std::move(descriptors)).Succeeded()) return false;
 	m_registeredPageIds = std::move(registeredPageIds);
 	for (const auto& page : m_pages) {
-		if (!m_pool.Acquire(page.id).Succeeded()) {
-			Close();
-			return false;
-		}
+		if (!m_pool.Acquire(page.id).Succeeded() || m_closed) return false;
 	}
-	if (!m_contributedPages.Initialize(m_contributedPageIds)) {
-		Close();
-		return false;
-	}
+	if (!m_contributedPages.Initialize(m_contributedPageIds) || m_closed) return false;
 	ApplySearchTexts();
-	m_created = true;
-	++m_contributionRevision;
-	return true;
+	return !m_closed;
 }
 
 void CViewContainerPages::Close()
 {
 	if (m_closed) return;
 	m_closed = true;
-	m_contributedPages.Close();
-	(void)m_pool.Shutdown();
 	m_created = false;
+	if (!m_transition) FinishClose();
+}
+
+void CViewContainerPages::FinishClose() noexcept
+{
+	m_contributedPages.Close();
+	for (const auto& id : m_registeredPageIds) (void)m_registry.Remove(id);
+	m_registeredPageIds.clear();
+	m_contributedPageIds.clear();
+	m_pendingContributions.clear();
+	(void)m_pool.Shutdown();
 	m_owner = nullptr;
 }
 
@@ -821,34 +852,32 @@ const CViewContainerPages::Page* CViewContainerPages::Find(std::string_view cont
 	return found == m_pages.end() ? nullptr : &*found;
 }
 
-HWND CViewContainerPages::PageWindow(const Page& page) const noexcept
+cxx::WindowMessage::Handle CViewContainerPages::PageWindow(const Page& page) const noexcept
 {
-	return page.adapter ? page.adapter->PrimaryWindow() : nullptr;
+	return page.Adapter() ? page.Adapter()->PrimaryWindow() : nullptr;
 }
 
 std::unique_ptr<IViewContainerPage> CViewContainerPages::CreatePage(const PageKind kind) noexcept
 {
-	try {
+	return CallbackBoundary::Invoke([&]() -> std::unique_ptr<IViewContainerPage> {
 		auto page = std::make_unique<PageAdapter>(*this, kind);
 		if (!page->CreateNative(m_owner)) return {};
 		return page;
-	} catch (...) {
-		return {};
-	}
+	}, []() noexcept { return std::unique_ptr<IViewContainerPage>{}; });
 }
 
-void CViewContainerPages::Bind(const PageKind kind, PageAdapter* adapter) noexcept
+bool CViewContainerPages::Bind(const PageKind kind, PageAdapter& adapter) noexcept
 {
 	const auto found = std::find_if(m_pages.begin(), m_pages.end(),
 		[kind](const Page& page) { return page.kind == kind; });
-	if (found != m_pages.end()) found->adapter = adapter;
+	return found != m_pages.end() && found->Bind(adapter);
 }
 
-void CViewContainerPages::Unbind(const PageKind kind, const PageAdapter* adapter) noexcept
+void CViewContainerPages::Unbind(const PageKind kind, const PageAdapter& adapter) noexcept
 {
 	const auto found = std::find_if(m_pages.begin(), m_pages.end(),
 		[kind](const Page& page) { return page.kind == kind; });
-	if (found != m_pages.end() && found->adapter == adapter) found->adapter = nullptr;
+	if (found != m_pages.end()) found->Unbind(adapter);
 }
 
 ViewContainerPagePoolAttachResult CViewContainerPages::Attach(
@@ -859,12 +888,15 @@ ViewContainerPagePoolAttachResult CViewContainerPages::Attach(
 			EViewContainerPageTransitionStage::None, EViewContainerPageTransitionStage::None,
 			std::nullopt, EViewContainerPageCleanupOwner::None };
 	}
+	if (m_transition) return { EViewContainerPagePoolAttachStatus::InternalFailure };
+	const Transition transition(*this);
 	auto result = m_pool.Attach(containerId, host);
-	if (Page* page = Find(containerId); page != nullptr && page->adapter != nullptr
-		&& result.finalState) {
+	if (m_closed) return { EViewContainerPagePoolAttachStatus::PoolClosed };
+	if (Page* page = Find(containerId); page != nullptr && page->Adapter() != nullptr
+		&& result.FinalState()) {
 		// Rendering metadata follows the pool's terminal state; it never participates in
 		// the allocation-safe native compensation transaction above.
-		page->adapter->SynchronizeFrame(result.finalState);
+		page->Adapter()->SynchronizeFrame(result.FinalState());
 	}
 	return result;
 }
@@ -877,10 +909,13 @@ ViewContainerPagePoolDetachResult CViewContainerPages::Detach(
 			EViewContainerPageTransitionStage::None, EViewContainerPageTransitionStage::None,
 			std::nullopt, EViewContainerPageCleanupOwner::None };
 	}
+	if (m_transition) return { EViewContainerPagePoolDetachStatus::InternalFailure };
+	const Transition transition(*this);
 	auto result = m_pool.Detach(containerId);
-	if (Page* page = Find(containerId); page != nullptr && page->adapter != nullptr
-		&& result.finalState) {
-		page->adapter->SynchronizeFrame(result.finalState);
+	if (m_closed) return { EViewContainerPagePoolDetachStatus::PoolClosed };
+	if (Page* page = Find(containerId); page != nullptr && page->Adapter() != nullptr
+		&& result.FinalState()) {
+		page->Adapter()->SynchronizeFrame(result.FinalState());
 	}
 	return result;
 }
@@ -889,8 +924,8 @@ void CViewContainerPages::SetPageVisible(std::string_view containerId, bool visi
 {
 	if (!IsUsable()) return;
 	Page* page = Find(containerId);
-	if (page != nullptr && page->adapter != nullptr) {
-		page->adapter->SetVisible(visible);
+	if (page != nullptr && page->Adapter() != nullptr) {
+		page->Adapter()->SetVisible(visible);
 	} else {
 		m_contributedPages.SetVisible(containerId, visible);
 	}
@@ -900,9 +935,25 @@ void CViewContainerPages::NotifyPageLayout(std::string_view containerId)
 {
 	if (!IsUsable()) return;
 	Page* page = Find(containerId);
-	if (page == nullptr || page->adapter == nullptr
-		|| !page->adapter->FrameSurface().IsOpen()) return;
-	(void)page->adapter->FrameSurface().NotifyLayout();
+	if (page == nullptr || page->Adapter() == nullptr
+		|| !page->Adapter()->FrameSurface().IsOpen()) return;
+	(void)page->Adapter()->FrameSurface().NotifyLayout();
+}
+
+CViewContainerPages::FrameSurfaceProjection CViewContainerPages::ProjectFrame(
+	const Page& page, rendering::FrameSurfaceAdapterSnapshot snapshot) const
+{
+	RECT client{ 0, 0, 1, 1 };
+	const auto window = PageWindow(page);
+	if (window && ::IsWindow(window)) {
+		RECT measured{};
+		if (::GetClientRect(window, &measured)) client = measured;
+	}
+	return {
+		snapshot,
+		static_cast<std::uint32_t>(std::max<LONG>(1, client.right - client.left)),
+		static_cast<std::uint32_t>(std::max<LONG>(1, client.bottom - client.top)),
+	};
 }
 
 std::vector<CViewContainerPages::FrameSurfaceProjection>
@@ -911,18 +962,8 @@ CViewContainerPages::FrameSurfaceProjections() const
 	std::vector<FrameSurfaceProjection> projections;
 	projections.reserve(m_pages.size());
 	for (const auto& page : m_pages) {
-		if (page.adapter == nullptr || !page.adapter->FrameSurface().IsOpen()) continue;
-		RECT client{ 0, 0, 1, 1 };
-		const HWND window = PageWindow(page);
-		if (window != nullptr && ::IsWindow(window)) {
-			RECT measured{};
-			if (::GetClientRect(window, &measured)) client = measured;
-		}
-		projections.push_back(FrameSurfaceProjection{
-			.surface = page.adapter->FrameSurface().Snapshot(),
-			.width = static_cast<std::uint32_t>(std::max<LONG>(1, client.right - client.left)),
-			.height = static_cast<std::uint32_t>(std::max<LONG>(1, client.bottom - client.top)),
-		});
+		if (page.Adapter() == nullptr || !page.Adapter()->FrameSurface().IsOpen()) continue;
+		projections.push_back(ProjectFrame(page, page.Adapter()->FrameSurface().Snapshot()));
 	}
 	return projections;
 }
@@ -931,21 +972,12 @@ std::vector<CViewContainerPages::FrameSurfaceProjection>
 CViewContainerPages::CommitGdiFrame()
 {
 	std::vector<FrameSurfaceProjection> committed;
+	committed.reserve(m_pages.size());
 	for (auto& page : m_pages) {
-		if (page.adapter == nullptr) continue;
-		const auto snapshot = page.adapter->FrameSurface().CommitGdiFrame();
+		if (page.Adapter() == nullptr) continue;
+		const auto snapshot = page.Adapter()->FrameSurface().CommitGdiFrame();
 		if (!snapshot.has_value()) continue;
-		RECT client{ 0, 0, 1, 1 };
-		const HWND window = PageWindow(page);
-		if (window != nullptr && ::IsWindow(window)) {
-			RECT measured{};
-			if (::GetClientRect(window, &measured)) client = measured;
-		}
-		committed.push_back(FrameSurfaceProjection{
-			.surface = *snapshot,
-			.width = static_cast<std::uint32_t>(std::max<LONG>(1, client.right - client.left)),
-			.height = static_cast<std::uint32_t>(std::max<LONG>(1, client.bottom - client.top)),
-		});
+		committed.push_back(ProjectFrame(page, *snapshot));
 	}
 	return committed;
 }
@@ -959,7 +991,7 @@ bool CViewContainerPages::SupportsLocation(const std::string_view containerId,
 	const layout::EViewContainerLocation location) const noexcept
 {
 	const auto* descriptor = m_registry.Find(containerId);
-	return descriptor != nullptr && descriptor->supportedLocations.Contains(location);
+	return descriptor != nullptr && descriptor->Supports(location);
 }
 
 std::vector<std::string> CViewContainerPages::PageIds() const
@@ -967,23 +999,23 @@ std::vector<std::string> CViewContainerPages::PageIds() const
 	return m_registeredPageIds;
 }
 
-HWND CViewContainerPages::AttachedHost(std::string_view containerId) const noexcept
+cxx::WindowMessage::Handle CViewContainerPages::AttachedHost(std::string_view containerId) const noexcept
 {
 	const auto state = m_pool.State(containerId);
-	if (state.status != EViewContainerPageStateStatus::Found || !state.state
-		|| state.state->state != EViewContainerPageStableState::Attached
-		|| !state.state->host) {
+	if (state.status != EViewContainerPageStateStatus::Found || !state.Snapshot()
+		|| state.Snapshot()->State() != EViewContainerPageStableState::Attached
+		|| !state.Snapshot()->Host()) {
 		return nullptr;
 	}
-	return reinterpret_cast<HWND>(state.state->host->nativeParent);
+	return reinterpret_cast<cxx::WindowMessage::Handle>(state.Snapshot()->Host()->NativeParent());
 }
 
 bool CViewContainerPages::IsMessageTarget(
-	const std::string_view containerId, HWND target) const noexcept
+	const std::string_view containerId, cxx::WindowMessage::Handle target) const noexcept
 {
 	const Page* page = Find(containerId);
-	return page != nullptr && page->adapter != nullptr && AttachedHost(containerId) != nullptr
-		&& page->adapter->OwnsWindow(target);
+	return page != nullptr && page->Adapter() != nullptr && AttachedHost(containerId) != nullptr
+		&& page->Adapter()->OwnsWindow(target);
 }
 
 void CViewContainerPages::ActivatePage(const std::string_view containerId) noexcept
@@ -1048,7 +1080,7 @@ bool CViewContainerPages::PreTranslatePage(
 		return page != nullptr && page->PreTranslateMessage(message);
 	}
 	if (containerId != pageIds::Explorer) return false;
-	const auto belongsTo = [&message](HWND root) noexcept {
+	const auto belongsTo = [&message](cxx::WindowMessage::Handle root) noexcept {
 		return root != nullptr && (message.hwnd == root || ::IsChild(root, message.hwnd));
 	};
 	if (IsOutlineExpanded()) {
@@ -1101,18 +1133,18 @@ void CViewContainerPages::LayoutPage(
 	const RECT* excludedHostChrome) noexcept
 {
 	Page* page = Find(containerId);
-	if (page != nullptr && page->adapter != nullptr) {
-		page->adapter->Layout(bounds, excludedHostChrome);
+	if (page != nullptr && page->Adapter() != nullptr) {
+		page->Adapter()->Layout(bounds, excludedHostChrome);
 	}
 }
 
 void CViewContainerPages::SetPalette(const theme::ThemePalette& palette)
 {
-	const COLORREF background = palette.sideBar.ToColorRef();
+	const COLORREF background = palette.Color(theme::ColorRole::SideBar).ToColorRef();
 	if (m_pageBackground != background) {
 		m_pageBackground = background;
 		for (const auto& page : m_pages) {
-			if (const HWND window = PageWindow(page); window != nullptr) {
+			if (const cxx::WindowMessage::Handle window = PageWindow(page); window != nullptr) {
 				::SetWindowLongPtrW(window, GWLP_USERDATA,
 					static_cast<LONG_PTR>(background) + 1);
 				RedrawVisiblePage(window);
@@ -1120,51 +1152,48 @@ void CViewContainerPages::SetPalette(const theme::ThemePalette& palette)
 		}
 	}
 	if (auto* explorer = Explorer()) {
-		explorer::ExplorerPalette explorerPalette;
-		explorerPalette.background = palette.sideBar.ToColorRef();
-		explorerPalette.text = palette.primaryText.ToColorRef();
-		explorerPalette.secondaryText = palette.secondaryText.ToColorRef();
-		explorerPalette.border = palette.border.ToColorRef();
-		if (theme::CThemeService::IsHighContrastActive()) {
-			explorerPalette.focus = palette.accent.ToColorRef();
-			explorerPalette.inactiveSelection = explorerPalette.background;
-			explorerPalette.hover = palette.raised.ToColorRef();
-			explorerPalette.selectionText = palette.highlightText.ToColorRef();
-			explorerPalette.selectionOutline = explorerPalette.selectionText;
-			explorerPalette.inactiveSelectionOutline = explorerPalette.text;
-		} else {
-			explorerPalette.focus = palette.listActiveSelectionBackground.ToColorRef();
+		const bool highContrast = theme::CThemeService::IsHighContrastActive();
+		const auto scrollbarColors = controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::SideBar));
+		const explorer::ExplorerPalette explorerPalette{
+			.background = palette.Color(theme::ColorRole::SideBar).ToColorRef(),
+			.text = palette.Color(theme::ColorRole::PrimaryText).ToColorRef(),
+			.secondaryText = palette.Color(theme::ColorRole::SecondaryText).ToColorRef(),
+			.border = palette.Color(theme::ColorRole::Border).ToColorRef(),
+			.focus = highContrast ? palette.Color(theme::ColorRole::Accent).ToColorRef() : palette.Color(theme::ColorRole::ListActiveSelectionBackground).ToColorRef(),
 			// list.inactiveSelectionBackground is not projected by ThemePalette yet.
 			// Use the registered default for the active kind until it is projected.
-			explorerPalette.inactiveSelection = theme::CThemeService::IsActiveColorThemeLightKind()
-				? RGB(0xE4, 0xE6, 0xF1) : RGB(0x37, 0x37, 0x3D);
-			explorerPalette.hover = theme::CompositeThemeColor(palette.listHoverBackground, palette.sideBar).ToColorRef();
-			explorerPalette.selectionText = palette.listActiveSelectionForeground.ToColorRef();
-			explorerPalette.selectionOutline = palette.listFocusAndSelectionOutline.ToColorRef();
-		}
-		explorerPalette.button = palette.buttonBackground.ToColorRef();
-		explorerPalette.buttonHover = palette.buttonHoverBackground.ToColorRef();
-		explorerPalette.buttonText = palette.buttonForeground.ToColorRef();
-		const auto scrollbarColors = controls::ResolveOverlayScrollbarColors(palette, palette.sideBar);
-		explorerPalette.scrollbarThumb = scrollbarColors.thumb;
-		explorerPalette.scrollbarThumbHover = scrollbarColors.thumbHover;
-		explorerPalette.scrollbarThumbActive = scrollbarColors.thumbActive;
-		explorerPalette.scrollbarTrackHover = scrollbarColors.trackHover;
-		// Indexed by `decorations::EFileDecorationColor`; index 0 is `None` and is
-		// never drawn, so it is filled with the row's own text color rather than a
-		// color that would silently become visible if it ever were.
-		explorerPalette.decorationColors = {
-			palette.primaryText.ToColorRef(),
-			palette.gitAddedResourceForeground.ToColorRef(),
-			palette.gitModifiedResourceForeground.ToColorRef(),
-			palette.gitDeletedResourceForeground.ToColorRef(),
-			palette.gitRenamedResourceForeground.ToColorRef(),
-			palette.gitStageModifiedResourceForeground.ToColorRef(),
-			palette.gitStageDeletedResourceForeground.ToColorRef(),
-			palette.gitUntrackedResourceForeground.ToColorRef(),
-			palette.gitIgnoredResourceForeground.ToColorRef(),
-			palette.gitConflictingResourceForeground.ToColorRef(),
-			palette.gitSubmoduleResourceForeground.ToColorRef(),
+			.inactiveSelection = highContrast ? palette.Color(theme::ColorRole::SideBar).ToColorRef()
+				: theme::CThemeService::IsActiveColorThemeLightKind() ? RGB(0xE4, 0xE6, 0xF1) : RGB(0x37, 0x37, 0x3D),
+			.hover = highContrast ? palette.Color(theme::ColorRole::Raised).ToColorRef()
+				: theme::CompositeThemeColor(palette.Color(theme::ColorRole::ListHoverBackground), palette.Color(theme::ColorRole::SideBar)).ToColorRef(),
+			.selectionText = highContrast ? palette.Color(theme::ColorRole::HighlightText).ToColorRef()
+				: palette.Color(theme::ColorRole::ListActiveSelectionForeground).ToColorRef(),
+			.selectionOutline = highContrast ? palette.Color(theme::ColorRole::HighlightText).ToColorRef()
+				: palette.Color(theme::ColorRole::ListFocusAndSelectionOutline).ToColorRef(),
+			.inactiveSelectionOutline = highContrast ? std::optional(palette.Color(theme::ColorRole::PrimaryText).ToColorRef()) : std::nullopt,
+			.button = palette.Color(theme::ColorRole::ButtonBackground).ToColorRef(),
+			.buttonHover = palette.Color(theme::ColorRole::ButtonHoverBackground).ToColorRef(),
+			.buttonText = palette.Color(theme::ColorRole::ButtonForeground).ToColorRef(),
+			.scrollbarThumb = scrollbarColors.Thumb(false, false),
+			.scrollbarThumbHover = scrollbarColors.Thumb(true, false),
+			.scrollbarThumbActive = scrollbarColors.Thumb(false, true),
+			.scrollbarTrackHover = scrollbarColors.Track(true),
+			// Indexed by `decorations::EFileDecorationColor`; index 0 is `None` and is
+			// never drawn, so it is filled with the row's own text color rather than a
+			// color that would silently become visible if it ever were.
+			.decorationColors = {
+				palette.Color(theme::ColorRole::PrimaryText).ToColorRef(),
+				palette.Color(theme::ColorRole::GitAddedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitModifiedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitDeletedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitRenamedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitStageModifiedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitStageDeletedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitUntrackedResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitIgnoredResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitConflictingResourceForeground).ToColorRef(),
+				palette.Color(theme::ColorRole::GitSubmoduleResourceForeground).ToColorRef(),
+			},
 		};
 		explorer->SetPalette(explorerPalette);
 	}
@@ -1260,37 +1289,37 @@ void CViewContainerPages::ApplySearchTexts()
 explorer::CExplorerTool* CViewContainerPages::Explorer() const noexcept
 {
 	const Page* page = Find(pageIds::Explorer);
-	return page && page->adapter ? page->adapter->Explorer() : nullptr;
+	return page && page->Adapter() ? page->Adapter()->Explorer() : nullptr;
 }
 
 outline::COutlineWorkbenchTool* CViewContainerPages::Outline() const noexcept
 {
 	const Page* page = Find(pageIds::Explorer);
-	return page && page->adapter ? page->adapter->Outline() : nullptr;
+	return page && page->Adapter() ? page->Adapter()->Outline() : nullptr;
 }
 
 scm::CScmWorkbenchTool* CViewContainerPages::SourceControl() const noexcept
 {
 	const Page* page = Find(pageIds::SourceControl);
-	return page && page->adapter ? page->adapter->SourceControl() : nullptr;
+	return page && page->Adapter() ? page->Adapter()->SourceControl() : nullptr;
 }
 
 search::CSearchWorkbenchTool* CViewContainerPages::Search() const noexcept
 {
 	const Page* page = Find(pageIds::Search);
-	return page && page->adapter ? page->adapter->Search() : nullptr;
+	return page && page->Adapter() ? page->Adapter()->Search() : nullptr;
 }
 
 extensions::CExtensionsWorkbenchTool* CViewContainerPages::Extensions() const noexcept
 {
 	const Page* page = Find(pageIds::Extensions);
-	return page && page->adapter ? page->adapter->Extensions() : nullptr;
+	return page && page->Adapter() ? page->Adapter()->Extensions() : nullptr;
 }
 
 ::debug::window::DebugWorkbenchTool* CViewContainerPages::RunAndDebug() const noexcept
 {
 	const Page* page = Find(pageIds::RunAndDebug);
-	return page && page->adapter ? m_runAndDebug : nullptr;
+	return page && page->Adapter() ? m_runAndDebug : nullptr;
 }
 
 } // namespace workbench::viewcontainer

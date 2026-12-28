@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace senp {
@@ -71,10 +72,17 @@ using QueryJobInformationFn = BOOL(WINAPI*)(HANDLE, JOBOBJECTINFOCLASS, LPVOID, 
 //! directory (the executable's own directory, never the editor's cwd) and an
 //! explicit allowlisted Unicode environment block instead of inheriting the
 //! whole editor environment.
-struct SenpChildLaunchConfig final {
+class SenpChildLaunchConfig final {
+public:
+	SenpChildLaunchConfig(std::wstring directory, std::vector<wchar_t> block, DWORD flags) noexcept
+		: workingDirectory(std::move(directory)), environmentFlags(flags), m_environment(std::move(block)) {}
+	[[nodiscard]] std::span<const wchar_t> Environment() const noexcept { return m_environment; }
+	//! Only the process launcher consumes the mutable block required by Win32.
+	[[nodiscard]] std::vector<wchar_t> TakeEnvironment() noexcept { return std::move(m_environment); }
 	const std::wstring workingDirectory;
-	std::vector<wchar_t> environment;
-	const DWORD environmentFlags = 0;
+	const DWORD environmentFlags;
+private:
+	std::vector<wchar_t> m_environment;
 };
 
 //! Computes the shared SENP child launch environment for `executablePath`:

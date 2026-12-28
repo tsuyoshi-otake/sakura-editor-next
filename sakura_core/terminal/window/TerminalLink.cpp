@@ -1,6 +1,6 @@
 /*! @file */
 #include "StdAfx.h"
-#include "terminal/window/TerminalLink.h"
+#include "terminal/presentation/TerminalLink.h"
 #include "terminal/model/TerminalReflow.h"
 
 #include <algorithm>
@@ -106,7 +106,7 @@ std::optional<TerminalWebLink> DetectTerminalWebLink( const TerminalModel& model
 	std::size_t inspected = 0;
 	while( firstRow > 0 ) {
 		const auto* previous = GetTerminalRow(model, firstRow - 1);
-		if( !previous || !previous->wrapped ) break;
+		if( !previous || !previous->Wrapped() ) break;
 		if( ++inspected > kTerminalLinkScanLimit ) return std::nullopt;
 		--firstRow;
 	}
@@ -121,7 +121,7 @@ std::optional<TerminalWebLink> DetectTerminalWebLink( const TerminalModel& model
 		inspected += row->Columns();
 		// A wrapped row joins up to its last written cell (R5): the gap a
 		// wide cell leaves at the right edge does not reach the URI text.
-		const auto end = row->wrapped ? TerminalRowWrittenEnd(*row) : row->Columns();
+		const auto end = row->Wrapped() ? TerminalRowWrittenEnd(*row) : row->Columns();
 		for( std::size_t column = 0; column < end; ++column ) {
 			const auto& cell = row->CellAt(column);
 			if( cell.continuation ) continue;
@@ -131,7 +131,7 @@ std::optional<TerminalWebLink> DetectTerminalWebLink( const TerminalModel& model
 			text.append(cellText);
 			positions.insert(positions.end(), cellText.size(), { rowIndex, column });
 		}
-		if( !row->wrapped ) break;
+		if( !row->Wrapped() ) break;
 		// Even a malformed chain of empty rows has a fixed work bound.
 		if( rowIndex - firstRow >= kTerminalLinkScanLimit ) return std::nullopt;
 	}

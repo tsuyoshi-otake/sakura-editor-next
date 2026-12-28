@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/SenpOwnerProjection.h"
 
 #include <algorithm>
@@ -65,7 +66,7 @@ bool CSenpOwnerProjection::RegisterTree(std::wstring viewId, std::vector<std::ws
 	if (m_closed || m_pumping || viewId.empty() || m_trees.contains(viewId)) return false;
 	tree::SenpTreeProviderOptions options{
 		std::move(viewId),
-		{ m_owner.generation, m_owner.workspaceRevision, m_owner.accountGeneration },
+		{ m_owner.Generation(), m_owner.WorkspaceRevision(), m_owner.AccountGeneration() },
 		std::move(commands), m_runtime, std::move(itemActions),
 	};
 	auto provider = std::make_shared<tree::SenpTreeProvider>(std::move(options));
@@ -106,99 +107,90 @@ ESenpOwnerProjectionStatus CSenpOwnerProjection::Pump(const senp::CSenpRuntimeSe
 	if (m_closed) return ESenpOwnerProjectionStatus::Closed;
 	if (m_pumping) return ESenpOwnerProjectionStatus::Busy;
 	m_pumping = true;
-	const auto drained = m_coordinator->Drain(now);
-	if (drained.Status() == ESenpEffectDrainStatus::Rejected || drained.Status() == ESenpEffectDrainStatus::Closed) {
-		m_pumping = false;
-		FinishClose();
-		return drained.Status() == ESenpEffectDrainStatus::Rejected
-			? ESenpOwnerProjectionStatus::Rejected : ESenpOwnerProjectionStatus::Closed;
-	}
-	bool applied = drained.Status() == ESenpEffectDrainStatus::Applied;
-	try {
-	if (m_workspace) {
-		const auto admission = m_coordinator->SubmitWorkspace(*m_workspace,
-			now + senp::CSenpRuntimeSession::kMaximumLifetime);
-		if (admission.Status() == senp::AdmissionStatus::Accepted) {
-			if (!RecordRoot(admission.Context(), RootKind::Workspace))
+	const auto status = platform::foundation::CallbackBoundary::Invoke([&] {
+		const auto drained = m_coordinator->Drain(now);
+		if (drained.Status() == ESenpEffectDrainStatus::Rejected || drained.Status() == ESenpEffectDrainStatus::Closed) {
+			return drained.Status() == ESenpEffectDrainStatus::Rejected
+				? ESenpOwnerProjectionStatus::Rejected : ESenpOwnerProjectionStatus::Closed;
+		}
+		if (m_closeRequested) return ESenpOwnerProjectionStatus::Closed;
+		bool applied = drained.Status() == ESenpEffectDrainStatus::Applied;
+		if (m_workspace) {
+			const auto admission = m_coordinator->SubmitWorkspace(*m_workspace,
+				now + senp::CSenpRuntimeSession::kMaximumLifetime);
+			if (admission.Status() == senp::AdmissionStatus::Accepted) {
+				if (!RecordRoot(admission.Context(), RootKind::Workspace))
+					m_coordinator->Cancel(admission.Context());
+				m_workspace.reset();
+				applied = true;
+			} else if (admission.Status() != senp::AdmissionStatus::Busy) {
+				// The payload was validated when it was queued, so a refusal here is
+				// the owner generation ending rather than a bad snapshot. Dropping it
+				// keeps a retired owner from retrying the same event every turn; the
+				// window republishes into the owner that replaces this one.
+				m_workspace.reset();
+			}
+		}
+		while (!m_documentQueue.empty()) {
+			auto resource = std::move(m_documentQueue.front());
+			m_documentQueue.erase(m_documentQueue.begin());
+			const auto admission = m_coordinator->SubmitDocument(resource,
+				now + senp::CSenpRuntimeSession::kMaximumLifetime);
+			if (admission.Status() == senp::AdmissionStatus::Busy) {
+				m_documentQueue.insert(m_documentQueue.begin(), std::move(resource));
+				break;
+			}
+			if (admission.Status() != senp::AdmissionStatus::Accepted
+				|| !m_target.BeginDocument(resource, admission.Context())) {
+				if (admission.Status() == senp::AdmissionStatus::Accepted) m_coordinator->Cancel(admission.Context());
+				return ESenpOwnerProjectionStatus::Rejected;
+			}
+			if (m_closeRequested) {
 				m_coordinator->Cancel(admission.Context());
-			m_workspace.reset();
+				return ESenpOwnerProjectionStatus::Closed;
+			}
+			if (!m_documents.emplace(admission.Context().operationId,
+				std::make_pair(admission.Context(), std::move(resource))).second) {
+				m_coordinator->Cancel(admission.Context());
+				return ESenpOwnerProjectionStatus::Rejected;
+			}
 			applied = true;
-		} else if (admission.Status() != senp::AdmissionStatus::Busy) {
-			// The payload was validated when it was queued, so a refusal here is
-			// the owner generation ending rather than a bad snapshot. Dropping it
-			// keeps a retired owner from retrying the same event every turn; the
-			// window republishes into the owner that replaces this one.
-			m_workspace.reset();
 		}
-	}
-	while (!m_documentQueue.empty()) {
-		auto resource = std::move(m_documentQueue.front());
-		m_documentQueue.erase(m_documentQueue.begin());
-		const auto admission = m_coordinator->SubmitDocument(resource,
-			now + senp::CSenpRuntimeSession::kMaximumLifetime);
-		if (admission.Status() == senp::AdmissionStatus::Busy) {
-			m_documentQueue.insert(m_documentQueue.begin(), std::move(resource));
-			break;
+		while (m_toolCompletions.size() < senp::CSenpRuntimeSession::kMaximumPending) {
+			auto terminal = m_target.TakeToolRead();
+			if (m_closeRequested) return ESenpOwnerProjectionStatus::Closed;
+			if (!terminal) break;
+			const auto found = m_toolReads.find(terminal->m_completion.readId);
+			if (found == m_toolReads.end() || !SameContext(found->second, terminal->m_context)) {
+				return ESenpOwnerProjectionStatus::Rejected;
+			}
+			m_toolCompletions.push_back(std::move(*terminal));
 		}
-		if (admission.Status() != senp::AdmissionStatus::Accepted
-			|| !m_target.BeginDocument(resource, admission.Context())) {
-			if (admission.Status() == senp::AdmissionStatus::Accepted) m_coordinator->Cancel(admission.Context());
-			m_pumping = false;
-			FinishClose();
-			return ESenpOwnerProjectionStatus::Rejected;
+		while (!m_toolCompletions.empty()) {
+			auto& terminal = m_toolCompletions.front();
+			const auto admission = m_coordinator->SubmitDerived(terminal.m_context,
+				terminal.m_completion, now + senp::CSenpRuntimeSession::kMaximumLifetime);
+			if (admission.Status() == senp::AdmissionStatus::Busy) break;
+			if (admission.Status() != senp::AdmissionStatus::Accepted) {
+				return ESenpOwnerProjectionStatus::Rejected;
+			}
+			m_toolReads.erase(terminal.m_completion.readId);
+			m_toolCompletions.erase(m_toolCompletions.begin());
+			applied = true;
 		}
-		if (m_closeRequested) {
-			m_coordinator->Cancel(admission.Context());
-			m_pumping = false;
-			FinishClose();
-			return ESenpOwnerProjectionStatus::Closed;
+		for (const auto& [id, provider] : m_trees) {
+			if (m_closeRequested) return ESenpOwnerProjectionStatus::Closed;
+			provider->Pump(now);
 		}
-		if (!m_documents.emplace(admission.Context().operationId,
-			std::make_pair(admission.Context(), std::move(resource))).second) {
-			m_coordinator->Cancel(admission.Context());
-			m_pumping = false;
-			FinishClose();
-			return ESenpOwnerProjectionStatus::Rejected;
-		}
-		applied = true;
-	}
-	while (m_toolCompletions.size() < senp::CSenpRuntimeSession::kMaximumPending) {
-		auto terminal = m_target.TakeToolRead();
-		if (!terminal) break;
-		const auto found = m_toolReads.find(terminal->m_completion.readId);
-		if (found == m_toolReads.end() || !SameContext(found->second, terminal->m_context)) {
-			m_pumping = false;
-			FinishClose();
-			return ESenpOwnerProjectionStatus::Rejected;
-		}
-		m_toolCompletions.push_back(std::move(*terminal));
-	}
-	while (!m_toolCompletions.empty()) {
-		auto& terminal = m_toolCompletions.front();
-		const auto admission = m_coordinator->SubmitDerived(terminal.m_context,
-			terminal.m_completion, now + senp::CSenpRuntimeSession::kMaximumLifetime);
-		if (admission.Status() == senp::AdmissionStatus::Busy) break;
-		if (admission.Status() != senp::AdmissionStatus::Accepted) {
-			m_pumping = false;
-			FinishClose();
-			return ESenpOwnerProjectionStatus::Rejected;
-		}
-		m_toolReads.erase(terminal.m_completion.readId);
-		m_toolCompletions.erase(m_toolCompletions.begin());
-		applied = true;
-	}
-	for (const auto& [id, provider] : m_trees) provider->Pump(now);
-	} catch (...) {
-		m_pumping = false;
-		FinishClose();
-		return ESenpOwnerProjectionStatus::Rejected;
-	}
+		return applied ? ESenpOwnerProjectionStatus::Applied : ESenpOwnerProjectionStatus::Idle;
+	}, []() noexcept { return ESenpOwnerProjectionStatus::Rejected; });
+	// All exits release the pump before revoking providers or the target.
 	m_pumping = false;
-	if (m_closeRequested) {
+	if (status == ESenpOwnerProjectionStatus::Rejected || status == ESenpOwnerProjectionStatus::Closed || m_closeRequested) {
 		FinishClose();
-		return ESenpOwnerProjectionStatus::Closed;
+		return status == ESenpOwnerProjectionStatus::Rejected ? status : ESenpOwnerProjectionStatus::Closed;
 	}
-	return applied ? ESenpOwnerProjectionStatus::Applied : ESenpOwnerProjectionStatus::Idle;
+	return status;
 }
 
 ESenpEffectTargetStatus CSenpOwnerProjection::Apply(const senp::effect::OperationContext& context,
@@ -340,7 +332,7 @@ bool CSenpOwnerProjection::Failed(const senp::effect::OperationContext& context,
 	// one status line. HostUnavailable, ProtocolError, and a terminal for a
 	// context this projection never admitted are owner terminals instead.
 	const auto found = m_roots.find(context.requestGeneration);
-	if (found == m_roots.end() || context.ownerGeneration != m_owner.generation) return false;
+	if (found == m_roots.end() || context.ownerGeneration != m_owner.Generation()) return false;
 	const bool invocationTerminal = status == senp::InvocationStatus::Cancelled
 		|| status == senp::InvocationStatus::TimedOut || status == senp::InvocationStatus::Rejected;
 	if (!invocationTerminal) return false;

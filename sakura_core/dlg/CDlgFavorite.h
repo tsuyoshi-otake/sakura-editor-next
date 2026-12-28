@@ -17,6 +17,7 @@
 #pragma once
 
 #include "dlg/CDialog.h"
+#include <vector>
 #include "recent/CRecentFile.h"
 #include "recent/CRecentFolder.h"
 #include "recent/CRecentExceptMru.h"
@@ -36,26 +37,25 @@ public:
 	||  Constructors
 	*/
 	CDlgFavorite();
-	~CDlgFavorite();
+	~CDlgFavorite() override;
 
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);	/* モーダルダイアログの表示 */
 
 protected:
 	/*
 	||  実装ヘルパ関数
 	*/
-	BOOL	OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL	OnInitDialog() override;
 	BOOL	OnDestroy( void ) override;
 	BOOL	OnBnClicked(int wID) override;
 	BOOL	OnNotify(NMHDR* pNMHDR) override;
-	BOOL	OnActivate( WPARAM wParam, LPARAM lParam ) override;
+	BOOL	OnActivate(bool active) override;
 	LPVOID	GetHelpIdTable( void ) override;
-	INT_PTR DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;	// 標準以外のメッセージを捕捉する
-	BOOL	OnSize( WPARAM wParam, LPARAM lParam ) override;
-	BOOL	OnMinMaxInfo( LPARAM lParam );
+	BOOL	OnSize(bool maximized) override;
+	BOOL	OnMinMaxInfo(MINMAXINFO& limits) override;
 
 	void	SetData( void ) override;	/* ダイアログデータの設定 */
 	int		GetData( void ) override;	/* ダイアログデータの取得 */
@@ -84,50 +84,52 @@ private:
 	CRecentCmd			m_cRecentCmd;
 	CRecentCurDir		m_cRecentCurDir;
 
-	enum {
-		// ! 管理数
-		FAVORITE_INFO_MAX = 10 // 管理数 +1(番兵)
-	};
+	// 履歴は上のメンバーが所有し、各タブは構築時に対応する一つの履歴に結び付く。
+	static constexpr int FAVORITE_INFO_MAX = 9;
+	enum class HistoryKind { RecentPath, Path, EditableText };
 
 	struct FavoriteInfo {
-		CRecent*	m_pRecent;			//オブジェクトへのポインタ
-		std::wstring	m_strCaption;	//キャプション
-		const WCHAR*	m_pszCaption;	//キャプション
-		int			m_nId;				//コントロールのID
-		bool		m_bHaveFavorite;	//お気に入りを持っているか？
-		bool		m_bHaveView;		//表示数変更機能をもっているか？
-		bool		m_bFilePath;		//ファイル/フォルダーか？
-		bool		m_bEditable;		//編集可能
-		bool		m_bAddExcept;		//除外へ追加
-		int			m_nViewCount;		//カレントの表示数
-		FavoriteInfo():
-			m_pRecent(nullptr)
-			,m_pszCaption(nullptr)
-			,m_nId(0)
-			,m_bHaveFavorite(false)
-			,m_bHaveView(false)
-			,m_bFilePath(false)
-			,m_bEditable(false)
-			,m_bAddExcept(false)
-			,m_nViewCount(0)
-		{};
-	};
-	struct ListViewSortInfo {
-		HWND	hListView; //!< リストビューの HWND
-		int		nSortColumn; //!< ソート列 -1で未指定
-		bool	bSortAscending; //!< ソートが昇順
+		CRecent& m_recent;
+		const std::wstring m_strCaption;
+		const int m_nId;
+		const HistoryKind m_kind;
+
+		FavoriteInfo(CRecent& recent, const wchar_t* caption, int id, HistoryKind kind)
+			: m_recent(recent), m_strCaption(caption), m_nId(id), m_kind(kind), m_nViewCount(0)
+		{}
+
+		bool HasFavorites() const noexcept { return m_kind == HistoryKind::RecentPath; }
+		bool IsFilePath() const noexcept { return m_kind != HistoryKind::EditableText; }
+		bool IsEditable() const noexcept { return m_kind == HistoryKind::EditableText; }
+
+		void Capture();
+		[[nodiscard]] bool Changed() const;
+		[[nodiscard]] int RecordIndex(cxx::WindowMessage::Handle list, int row) const;
+		[[nodiscard]] bool MatchesEditTarget(cxx::WindowMessage::Handle list, int row,
+			int record, const std::wstring& original) const;
+		[[nodiscard]] int Size() const noexcept { return static_cast<int>(m_rows.size()); }
+		[[nodiscard]] int ViewCount() const noexcept { return m_nViewCount; }
+		[[nodiscard]] const std::wstring& Text(int index) const { return m_rows.at(index); }
+		void Sort(cxx::WindowMessage::Handle list, int column);
+		void RestoreOrder(cxx::WindowMessage::Handle list);
+
+	private:
+		[[nodiscard]] bool Matches(int index) const;
+		static int CALLBACK Compare(cxx::WindowMessage::Long first, cxx::WindowMessage::Long second,
+			cxx::WindowMessage::Long context);
+		int m_nViewCount;
+		std::vector<std::wstring> m_rows;
+		int m_column = -1;
+		bool m_ascending = false;
 	};
 
 	FavoriteInfo        m_aFavoriteInfo[FAVORITE_INFO_MAX];
-	ListViewSortInfo    m_aListViewInfo[FAVORITE_INFO_MAX];
 	POINT				m_ptDefaultSize;
 	RECT				m_rcListDefault;
 	RECT				m_rcItems[10];
 
 	int		m_nCurrentTab;
-	int		m_nExceptTab;
 	WCHAR	m_szMsg[1024];
 
-	static void  ListViewSort(ListViewSortInfo& info, const CRecent* pRecent, int column, bool bReverse);
 };
 #endif /* SAKURA_CDLGFAVORITE_D3C5AE69_3DBD_4C29_9918_BCC0D3BE61FE_H_ */

@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -60,29 +61,30 @@ enum class EEditorWorkingCopyOperationReason : std::uint8_t {
 
 //! Bounded external request identity plus optional optimistic core revision.
 struct EditorWorkingCopyOperationMetadata {
-	std::string operationId;
-	std::optional<std::uint64_t> expectedModelRevision;
+	const std::string operationId{};
+	const std::optional<std::uint64_t> expectedModelRevision;
 };
 
 //! A non-sensitive working-copy projection. The canonical document identity is the only document locator.
 struct EditorWorkingCopySnapshot {
-	EditorDocumentIdentity identity;
-	std::uint64_t version = 0;
-	EEditorWorkingCopyState state = EEditorWorkingCopyState::Saved;
-	std::vector<std::string> inputIds;
+	const EditorDocumentIdentity identity;
+	const std::uint64_t version = 0;
+	const EEditorWorkingCopyState state = EEditorWorkingCopyState::Saved;
+	const std::vector<std::string> inputIds;
 };
 
 struct EditorWorkingCopyCoordinatorSnapshot {
-	std::uint64_t coreRevision = 0;
-	std::vector<EditorWorkingCopySnapshot> workingCopies;
+	const std::uint64_t coreRevision = 0;
+	const std::vector<EditorWorkingCopySnapshot> workingCopies;
 };
 
 struct EditorWorkingCopyOperationResult {
-	EEditorWorkingCopyOperationStatus status = EEditorWorkingCopyOperationStatus::Failed;
-	EEditorWorkingCopyOperationReason reason = EEditorWorkingCopyOperationReason::None;
-	std::uint64_t coreRevision = 0;
-	bool replayed = false;
-	std::optional<EditorWorkingCopySnapshot> workingCopy;
+	const EEditorWorkingCopyOperationStatus status = EEditorWorkingCopyOperationStatus::Failed;
+	const EEditorWorkingCopyOperationReason reason = EEditorWorkingCopyOperationReason::None;
+	const std::uint64_t coreRevision = 0;
+	const bool replayed = false;
+	//! Replays retain exactly the projection produced by the first completion.
+	const std::shared_ptr<const EditorWorkingCopySnapshot> workingCopy;
 };
 
 //! Selects whether an ordinary Save may acquire a target for an untitled working copy.
@@ -102,39 +104,39 @@ enum class EEditorWorkingCopyLineEnding : std::uint8_t {
 
 //! Typed, bounded save intent. These values cross the workbench/backend boundary without legacy LPARAMs.
 struct EditorWorkingCopySaveOptions {
-	EEditorWorkingCopySaveTargetPolicy targetPolicy = EEditorWorkingCopySaveTargetPolicy::AcquireIfMissing;
+	const EEditorWorkingCopySaveTargetPolicy targetPolicy = EEditorWorkingCopySaveTargetPolicy::AcquireIfMissing;
 	//! Suppresses only non-essential native feedback (for example Save All's warning beep).
-	bool suppressFeedback = false;
+	const bool suppressFeedback = false;
 	//! Requests a physical write even when the accepted content version is already clean.
 	//! This preserves the legacy unmodified-overwrite setting without weakening normal Save no-op semantics.
-	bool forceWrite = false;
+	const bool forceWrite = false;
 	//! UTF-8 dialog seed when Save As must acquire a target. Empty means no seed; the coordinator bounds it at 4096 bytes.
-	std::string suggestedTarget;
+	const std::string suggestedTarget;
 	//! An absent encoding preserves native/default selection. A present value must be non-empty canonical UTF-8 (<=64 bytes).
-	std::optional<std::string> encodingId;
-	EEditorWorkingCopyLineEnding lineEnding = EEditorWorkingCopyLineEnding::Preserve;
+	const std::optional<std::string> encodingId;
+	const EEditorWorkingCopyLineEnding lineEnding = EEditorWorkingCopyLineEnding::Preserve;
 };
 
 struct SaveWorkingCopyRequest {
-	EditorWorkingCopyOperationMetadata operation;
-	std::string inputId;
-	EditorWorkingCopySaveOptions options;
+	const EditorWorkingCopyOperationMetadata operation;
+	const std::string inputId;
+	const EditorWorkingCopySaveOptions options;
 };
 
 //! A missing target asks the platform adapter to acquire one (for example through the native Save As dialog).
 //! When supplied, the backend must either save to the same canonical identity or return an identity mismatch.
 struct SaveWorkingCopyAsRequest {
-	EditorWorkingCopyOperationMetadata operation;
-	std::string inputId;
-	std::optional<EditorDocumentIdentity> targetIdentity;
-	EditorWorkingCopySaveOptions options;
+	const EditorWorkingCopyOperationMetadata operation;
+	const std::string inputId;
+	const std::optional<EditorDocumentIdentity> targetIdentity;
+	const EditorWorkingCopySaveOptions options;
 };
 
 struct RevertWorkingCopyRequest {
-	EditorWorkingCopyOperationMetadata operation;
-	std::string inputId;
+	const EditorWorkingCopyOperationMetadata operation;
+	const std::string inputId;
 	//! Explicit reopen requests a decoder. Ordinary Revert uses the last loaded encoding.
-	std::optional<std::string> encodingId;
+	const std::optional<std::string> encodingId{};
 };
 
 //! Specifies what the native document adapter does after the core has accepted an input close.
@@ -146,20 +148,20 @@ enum class EEditorWorkingCopyCloseDisposition : std::uint8_t {
 };
 
 struct CloseWorkingCopyRequest {
-	EditorWorkingCopyOperationMetadata operation;
-	std::string inputId;
+	const EditorWorkingCopyOperationMetadata operation;
+	const std::string inputId;
 	//! Legacy grep/output shutdown may suppress only the native confirmation UI.
 	//! Core validation, durable cleanup, and terminal completion remain mandatory.
-	bool suppressConfirmation = false;
+	const bool suppressConfirmation = false;
 	//! The default preserves ordinary File Close behaviour. Window teardown opts into DisposeWindow explicitly.
-	EEditorWorkingCopyCloseDisposition disposition = EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument;
+	const EEditorWorkingCopyCloseDisposition disposition = EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument;
 };
 
 //! External edit notification. version is the authoritative working-copy version after the edit.
 struct SetWorkingCopyDirtyRequest {
-	EditorWorkingCopyOperationMetadata operation;
-	std::string inputId;
-	std::uint64_t version = 0;
+	const EditorWorkingCopyOperationMetadata operation;
+	const std::string inputId;
+	const std::uint64_t version = 0;
 };
 
 } // namespace workbench::editor

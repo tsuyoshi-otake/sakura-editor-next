@@ -17,6 +17,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace markdown {
@@ -34,16 +35,36 @@ enum class ERemoteImageFetchOutcome : std::uint8_t {
 	EmptyBody,
 };
 
-struct RemoteImageFetchResult final {
-	ERemoteImageFetchOutcome outcome = ERemoteImageFetchOutcome::RequestFailed;
-	std::shared_ptr<const std::vector<std::uint8_t>> bytes;
-	std::wstring mediaType;
-	std::wstring finalUrl;
+//! Bytes and their interpretation are one result. LRU hits share the same
+//! immutable buffer and carry the media type of that exact response.
+class RemoteImageFetchResult final {
+public:
+	RemoteImageFetchResult() noexcept : RemoteImageFetchResult(ERemoteImageFetchOutcome::RequestFailed) {}
+	explicit RemoteImageFetchResult(ERemoteImageFetchOutcome failure) noexcept
+		: m_outcome(failure == ERemoteImageFetchOutcome::Loaded ? ERemoteImageFetchOutcome::EmptyBody : failure) {}
 
-	explicit operator bool() const noexcept
+	[[nodiscard]] static RemoteImageFetchResult FromBody(std::vector<std::uint8_t> bytes,
+		std::wstring mediaType, std::wstring finalUrl = {})
 	{
-		return outcome == ERemoteImageFetchOutcome::Loaded && bytes && !bytes->empty();
+		if (bytes.empty()) return RemoteImageFetchResult{ ERemoteImageFetchOutcome::EmptyBody };
+		return RemoteImageFetchResult(std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes)),
+			std::move(mediaType), std::move(finalUrl));
 	}
+	[[nodiscard]] ERemoteImageFetchOutcome Outcome() const noexcept { return m_outcome; }
+	[[nodiscard]] const auto& Bytes() const noexcept { return m_bytes; }
+	[[nodiscard]] const auto& MediaType() const noexcept { return m_mediaType; }
+	[[nodiscard]] const auto& FinalUrl() const noexcept { return m_finalUrl; }
+	[[nodiscard]] std::size_t Size() const noexcept { return m_bytes ? m_bytes->size() : 0; }
+	explicit operator bool() const noexcept { return m_outcome == ERemoteImageFetchOutcome::Loaded && Size() != 0; }
+
+private:
+	RemoteImageFetchResult(std::shared_ptr<const std::vector<std::uint8_t>> bytes, std::wstring type, std::wstring url) noexcept
+		: m_outcome(ERemoteImageFetchOutcome::Loaded), m_bytes(std::move(bytes)), m_mediaType(std::move(type)), m_finalUrl(std::move(url)) {}
+
+	ERemoteImageFetchOutcome m_outcome;
+	std::shared_ptr<const std::vector<std::uint8_t>> m_bytes;
+	std::wstring m_mediaType;
+	std::wstring m_finalUrl;
 };
 
 class IMarkdownRemoteImageFetcher {

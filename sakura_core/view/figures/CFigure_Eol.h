@@ -21,7 +21,7 @@ public:
 	Me& operator = (const Me&) = delete;
 	CFigure_Eol(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	~CFigure_Eol()
+	~CFigure_Eol() override
 	{
 		if (m_hPen) {
 			::DeleteObject(m_hPen);
@@ -43,7 +43,7 @@ public:
 
 private:
 	HPEN m_hPen = nullptr;
-	COLORREF m_clrPen;
+	COLORREF m_clrPen = CLR_INVALID;
 };
 
 #endif /* SAKURA_CFIGURE_EOL_C51A4502_29AE_4D38_8056_5B0CFCC3686B_H_ */

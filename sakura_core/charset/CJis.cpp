@@ -7,6 +7,7 @@
 // 2008.11.10  変換ロジックを書き直す
 
 #include "StdAfx.h"
+#include <memory>
 #include <mbstring.h>
 #include "charset/CJis.h"
 #include "charset/charcode.h"
@@ -62,7 +63,6 @@ int CJis::_JisToUni_block( const unsigned char* pSrc, const int nSrcLen, unsigne
 	unsigned short* pw;
 	unsigned char chankata;
 	unsigned char czenkaku[2];
-	unsigned int ctemp;
 	bool berror=false;
 	int nret;
 
@@ -110,7 +110,7 @@ int CJis::_JisToUni_block( const unsigned char* pSrc, const int nSrcLen, unsigne
 		for( ; pr < pSrc+nSrcLen-1; pr += 2 ){
 			if( IsJisZen(reinterpret_cast<const char*>(pr)) ){
 				// JIS -> SJIS
-				ctemp = _mbcjistojms_j( (static_cast<unsigned int>(pr[0]) << 8) | pr[1] );
+				const auto ctemp = _mbcjistojms_j( (static_cast<unsigned int>(pr[0]) << 8) | pr[1] );
 				if( ctemp != 0 ){
 				// 変換に成功。
 					// SJIS → Unicode
@@ -265,7 +265,8 @@ EConvertResult CJis::JISToUnicode(const CMemory& cSrc, CNativeW* pDstMem, bool b
 	}
 
 	// 変換先バッファを取得
-	wchar_t* pDst = new (std::nothrow) wchar_t[nsrclen * 3 + 1];
+	std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nsrclen * 3 + 1] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -276,7 +277,6 @@ EConvertResult CJis::JISToUnicode(const CMemory& cSrc, CNativeW* pDstMem, bool b
 	// pDstMem にセット
 	pDstMem->_GetMemory()->SetRawDataHoldBuffer( pDst, nDstLen * sizeof(wchar_t) );
 
-	delete [] pDst;
 
 	if( berror == false ){
 		return RESULT_COMPLETE;
@@ -342,7 +342,7 @@ int CJis::UniToJis( const wchar_t* pSrc, const int nSrcLen, char* pDst, bool* pb
 	unsigned char* pw;
 	ECharSet echarset, echarset_cur, echarset_tmp;
 	unsigned char cbuf[4];
-	int nlen, nclen;
+	int nclen;
 	bool berror=false, berror_tmp;
 
 	if( nSrcLen < 1 ){
@@ -359,7 +359,7 @@ int CJis::UniToJis( const wchar_t* pSrc, const int nSrcLen, char* pDst, bool* pb
 
 	while( (nclen = CheckUtf16leChar(reinterpret_cast<const wchar_t*>(pr), pr_end-pr, &echarset_tmp, 0)) > 0 ){
 		// Unicode -> SJIS
-		nlen = MyWideCharToMultiByte_JP( pr, nclen, &cbuf[0] );
+		const int nlen = MyWideCharToMultiByte_JP( pr, nclen, &cbuf[0] );
 		if( nlen < 1 ){
 			// Unicode -> SJIS に失敗
 			berror = true;
@@ -394,7 +394,6 @@ int CJis::UniToJis( const wchar_t* pSrc, const int nSrcLen, char* pDst, bool* pb
 			}else{
 				// エラー回避コード
 				echarset = CHARSET_ASCII7;
-				nlen = 1;
 			}
 
 			// const char CJis::JISESCDATA_ASCII[]				= "\x1b" "(B";  // ☆
@@ -405,15 +404,15 @@ int CJis::UniToJis( const wchar_t* pSrc, const int nSrcLen, char* pDst, bool* pb
 				// エスケープシーケンス文字列を出力
 				switch( echarset ){
 				case CHARSET_JIS_HANKATA:
-					strncpy( reinterpret_cast<char*>(pw), JISESCDATA_JISX0201Katakana, 3 );
+					memcpy( pw, JISESCDATA_JISX0201Katakana, 3 );
 					pw += 3;
 					break;
 				case CHARSET_JIS_ZENKAKU:
-					strncpy( reinterpret_cast<char*>(pw), JISESCDATA_JISX0208_1983, 3 );
+					memcpy( pw, JISESCDATA_JISX0208_1983, 3 );
 					pw += 3;
 					break;
 				default: // case CHARSET_ASCII7:
-					strncpy( reinterpret_cast<char*>(pw), JISESCDATA_ASCII7, 3 );
+					memcpy( pw, JISESCDATA_ASCII7, 3 );
 					pw += 3;
 					break;
 				}
@@ -431,7 +430,7 @@ int CJis::UniToJis( const wchar_t* pSrc, const int nSrcLen, char* pDst, bool* pb
 	// CHARSET_ASCII7 でデータが終了しない場合は、変換データの最後に
 	// CHARSET_ASCII7 のエスケープシーケンスを出力
 	if( echarset_cur != CHARSET_ASCII7 ){
-		strncpy( reinterpret_cast<char*>(pw), JISESCDATA_ASCII7, 3 );
+		memcpy( pw, JISESCDATA_ASCII7, 3 );
 		pw += 3;
 	}
 
@@ -451,7 +450,8 @@ EConvertResult CJis::UnicodeToJIS(const CNativeW& cSrc, CMemory* pDstMem)
 	int nSrcLen = cSrc.GetStringLength();
 
 	// 必要なバッファ容量を確認してバッファを確保
-	char* pDst = new (std::nothrow) char[nSrcLen * 8];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[nSrcLen * 8] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -462,7 +462,6 @@ EConvertResult CJis::UnicodeToJIS(const CNativeW& cSrc, CMemory* pDstMem)
 	// pDstMem をセット
 	pDstMem->SetRawDataHoldBuffer( pDst, nDstLen );
 
-	delete [] pDst;
 
 	if( berror ){
 		return RESULT_LOSESOME;
@@ -476,9 +475,7 @@ EConvertResult CJis::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR* p
 {
 	CNativeW		cCharBuffer;
 	EConvertResult	res;
-	int				i;
 	WCHAR*			pd;
-	unsigned char*	ps;
 
 	// 2008/6/21 Uchi
 	if (psStatusbar->m_bDispUniInJis) {
@@ -499,7 +496,8 @@ EConvertResult CJis::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR* p
 	bool	bInEsc;
 	bInEsc = false;
 	pd = pDst;
-	for (i = cCharBuffer._GetMemory()->GetRawLength(), ps = (unsigned char*)cCharBuffer._GetMemory()->GetRawPtr(); i >0; i--, ps ++) {
+	const auto* ps = reinterpret_cast<const unsigned char*>(cCharBuffer._GetMemory()->GetRawPtr());
+	for (int i = cCharBuffer._GetMemory()->GetRawLength(); i > 0; --i, ++ps) {
 		if (*ps == 0x1B) {
 			bInEsc = true;
 		}

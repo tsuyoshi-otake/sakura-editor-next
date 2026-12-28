@@ -28,6 +28,7 @@
 */
 #include "pch.h"
 
+#include <algorithm>
 #include <gtest/gtest.h>
 
 #include "markdown/MermaidDiagram.h"
@@ -49,10 +50,8 @@ BuildOutcome Build(std::wstring_view source, Diagram* diagram)
 
 [[nodiscard]] const DiagramNode* FindNode(const Diagram& diagram, std::wstring_view id)
 {
-	for (const auto& node : diagram.nodes) {
-		if (node.id == id) return &node;
-	}
-	return nullptr;
+	const auto found = std::ranges::find(diagram.Nodes(), id, &DiagramNode::Id);
+	return found == diagram.Nodes().end() ? nullptr : &*found;
 }
 
 } // namespace
@@ -68,17 +67,17 @@ TEST(MermaidDiagram, ParsesNodesShapesAndLabels)
 		L"  C --> E((Circle))\n"
 		L"  C --> F{{Hexagon}}\n",
 		&diagram));
-	ASSERT_EQ(6u, diagram.nodes.size());
-	EXPECT_EQ(5u, diagram.edges.size());
-	EXPECT_EQ(L"Start", FindNode(diagram, L"A")->label);
-	EXPECT_EQ(NodeShape::Rectangle, FindNode(diagram, L"A")->shape);
-	EXPECT_EQ(NodeShape::Rounded, FindNode(diagram, L"B")->shape);
-	EXPECT_EQ(NodeShape::Rhombus, FindNode(diagram, L"C")->shape);
-	EXPECT_EQ(NodeShape::Stadium, FindNode(diagram, L"D")->shape);
-	EXPECT_EQ(NodeShape::Circle, FindNode(diagram, L"E")->shape);
-	EXPECT_EQ(NodeShape::Hexagon, FindNode(diagram, L"F")->shape);
+	ASSERT_EQ(6u, diagram.Nodes().size());
+	EXPECT_EQ(5u, diagram.Edges().size());
+	EXPECT_EQ(L"Start", FindNode(diagram, L"A")->Label());
+	EXPECT_EQ(NodeShape::Rectangle, FindNode(diagram, L"A")->Shape());
+	EXPECT_EQ(NodeShape::Rounded, FindNode(diagram, L"B")->Shape());
+	EXPECT_EQ(NodeShape::Rhombus, FindNode(diagram, L"C")->Shape());
+	EXPECT_EQ(NodeShape::Stadium, FindNode(diagram, L"D")->Shape());
+	EXPECT_EQ(NodeShape::Circle, FindNode(diagram, L"E")->Shape());
+	EXPECT_EQ(NodeShape::Hexagon, FindNode(diagram, L"F")->Shape());
 	// A node first mentioned bare keeps the shape a later statement gives it.
-	EXPECT_EQ(L"Round", FindNode(diagram, L"B")->label);
+	EXPECT_EQ(L"Round", FindNode(diagram, L"B")->Label());
 }
 
 TEST(MermaidDiagram, ReadsEveryLinkForm)
@@ -93,19 +92,19 @@ TEST(MermaidDiagram, ReadsEveryLinkForm)
 		L"E ==> F\n"
 		L"F === G\n",
 		&diagram));
-	ASSERT_EQ(6u, diagram.edges.size());
-	EXPECT_EQ(EdgeStyle::Solid, diagram.edges[0].style);
-	EXPECT_TRUE(diagram.edges[0].arrow);
-	EXPECT_EQ(EdgeStyle::Solid, diagram.edges[1].style);
-	EXPECT_FALSE(diagram.edges[1].arrow);
-	EXPECT_EQ(EdgeStyle::Dotted, diagram.edges[2].style);
-	EXPECT_TRUE(diagram.edges[2].arrow);
-	EXPECT_EQ(EdgeStyle::Dotted, diagram.edges[3].style);
-	EXPECT_FALSE(diagram.edges[3].arrow);
-	EXPECT_EQ(EdgeStyle::Thick, diagram.edges[4].style);
-	EXPECT_TRUE(diagram.edges[4].arrow);
-	EXPECT_EQ(EdgeStyle::Thick, diagram.edges[5].style);
-	EXPECT_FALSE(diagram.edges[5].arrow);
+	ASSERT_EQ(6u, diagram.Edges().size());
+	EXPECT_EQ(EdgeStyle::Solid, diagram.Edges()[0].Style());
+	EXPECT_TRUE(diagram.Edges()[0].Arrow());
+	EXPECT_EQ(EdgeStyle::Solid, diagram.Edges()[1].Style());
+	EXPECT_FALSE(diagram.Edges()[1].Arrow());
+	EXPECT_EQ(EdgeStyle::Dotted, diagram.Edges()[2].Style());
+	EXPECT_TRUE(diagram.Edges()[2].Arrow());
+	EXPECT_EQ(EdgeStyle::Dotted, diagram.Edges()[3].Style());
+	EXPECT_FALSE(diagram.Edges()[3].Arrow());
+	EXPECT_EQ(EdgeStyle::Thick, diagram.Edges()[4].Style());
+	EXPECT_TRUE(diagram.Edges()[4].Arrow());
+	EXPECT_EQ(EdgeStyle::Thick, diagram.Edges()[5].Style());
+	EXPECT_FALSE(diagram.Edges()[5].Arrow());
 }
 
 TEST(MermaidDiagram, ReadsBothEdgeLabelForms)
@@ -118,23 +117,23 @@ TEST(MermaidDiagram, ReadsBothEdgeLabelForms)
 		L"C -. maybe .-> D\n"
 		L"D == heavy ==> E\n",
 		&diagram));
-	ASSERT_EQ(4u, diagram.edges.size());
-	EXPECT_EQ(L"yes", diagram.edges[0].label);
-	EXPECT_EQ(L"no", diagram.edges[1].label);
-	EXPECT_EQ(L"maybe", diagram.edges[2].label);
-	EXPECT_EQ(L"heavy", diagram.edges[3].label);
+	ASSERT_EQ(4u, diagram.Edges().size());
+	EXPECT_EQ(L"yes", diagram.Edges()[0].Label());
+	EXPECT_EQ(L"no", diagram.Edges()[1].Label());
+	EXPECT_EQ(L"maybe", diagram.Edges()[2].Label());
+	EXPECT_EQ(L"heavy", diagram.Edges()[3].Label());
 }
 
 TEST(MermaidDiagram, ChainsNodesInOneStatement)
 {
 	Diagram diagram;
 	ASSERT_EQ(BuildOutcome::Supported, Build(L"graph TD\nA-->B-->C", &diagram));
-	ASSERT_EQ(3u, diagram.nodes.size());
-	ASSERT_EQ(2u, diagram.edges.size());
-	EXPECT_EQ(0u, diagram.edges[0].from);
-	EXPECT_EQ(1u, diagram.edges[0].to);
-	EXPECT_EQ(1u, diagram.edges[1].from);
-	EXPECT_EQ(2u, diagram.edges[1].to);
+	ASSERT_EQ(3u, diagram.Nodes().size());
+	ASSERT_EQ(2u, diagram.Edges().size());
+	EXPECT_EQ(0u, diagram.Edges()[0].From());
+	EXPECT_EQ(1u, diagram.Edges()[0].To());
+	EXPECT_EQ(1u, diagram.Edges()[1].From());
+	EXPECT_EQ(2u, diagram.Edges()[1].To());
 }
 
 TEST(MermaidDiagram, RanksByLongestPath)
@@ -143,27 +142,27 @@ TEST(MermaidDiagram, RanksByLongestPath)
 	ASSERT_EQ(BuildOutcome::Supported, Build(
 		L"flowchart TD\nA --> B\nB --> C\nA --> C\n", &diagram));
 	// C must sit below B, not beside it, because the longest path to it is two.
-	EXPECT_LT(FindNode(diagram, L"A")->y, FindNode(diagram, L"B")->y);
-	EXPECT_LT(FindNode(diagram, L"B")->y, FindNode(diagram, L"C")->y);
+	EXPECT_LT(FindNode(diagram, L"A")->Y(), FindNode(diagram, L"B")->Y());
+	EXPECT_LT(FindNode(diagram, L"B")->Y(), FindNode(diagram, L"C")->Y());
 }
 
 TEST(MermaidDiagram, MapsDirectionOntoTheFlowAxis)
 {
 	Diagram down;
 	ASSERT_EQ(BuildOutcome::Supported, Build(L"flowchart TD\nA --> B", &down));
-	EXPECT_LT(FindNode(down, L"A")->y, FindNode(down, L"B")->y);
+	EXPECT_LT(FindNode(down, L"A")->Y(), FindNode(down, L"B")->Y());
 
 	Diagram up;
 	ASSERT_EQ(BuildOutcome::Supported, Build(L"flowchart BT\nA --> B", &up));
-	EXPECT_GT(FindNode(up, L"A")->y, FindNode(up, L"B")->y);
+	EXPECT_GT(FindNode(up, L"A")->Y(), FindNode(up, L"B")->Y());
 
 	Diagram right;
 	ASSERT_EQ(BuildOutcome::Supported, Build(L"flowchart LR\nA --> B", &right));
-	EXPECT_LT(FindNode(right, L"A")->x, FindNode(right, L"B")->x);
+	EXPECT_LT(FindNode(right, L"A")->X(), FindNode(right, L"B")->X());
 
 	Diagram left;
 	ASSERT_EQ(BuildOutcome::Supported, Build(L"flowchart RL\nA --> B", &left));
-	EXPECT_GT(FindNode(left, L"A")->x, FindNode(left, L"B")->x);
+	EXPECT_GT(FindNode(left, L"A")->X(), FindNode(left, L"B")->X());
 }
 
 TEST(MermaidDiagram, KeepsSiblingsApartAndInsideTheExtent)
@@ -175,16 +174,16 @@ TEST(MermaidDiagram, KeepsSiblingsApartAndInsideTheExtent)
 	const auto* c = FindNode(diagram, L"C");
 	const auto* d = FindNode(diagram, L"D");
 	ASSERT_NE(nullptr, b);
-	EXPECT_EQ(b->y, c->y);
-	EXPECT_EQ(c->y, d->y);
+	EXPECT_EQ(b->Y(), c->Y());
+	EXPECT_EQ(c->Y(), d->Y());
 	// No overlap along the rank.
-	EXPECT_LE(b->x + b->width, c->x);
-	EXPECT_LE(c->x + c->width, d->x);
-	for (const auto& node : diagram.nodes) {
-		EXPECT_GE(node.x, 0);
-		EXPECT_GE(node.y, 0);
-		EXPECT_LE(node.x + node.width, diagram.width);
-		EXPECT_LE(node.y + node.height, diagram.height);
+	EXPECT_LE(b->X() + b->Width(), c->X());
+	EXPECT_LE(c->X() + c->Width(), d->X());
+	for (const auto& node : diagram.Nodes()) {
+		EXPECT_GE(node.X(), 0);
+		EXPECT_GE(node.Y(), 0);
+		EXPECT_LE(node.X() + node.Width(), diagram.Width());
+		EXPECT_LE(node.Y() + node.Height(), diagram.Height());
 	}
 }
 
@@ -193,15 +192,13 @@ TEST(MermaidDiagram, RoutesRankSpanningEdgesThroughWaypoints)
 	Diagram diagram;
 	ASSERT_EQ(BuildOutcome::Supported, Build(
 		L"flowchart TD\nA --> B\nB --> C\nA --> C", &diagram));
-	for (const auto& edge : diagram.edges) {
-		ASSERT_GE(edge.points.size(), 2u);
+	for (const auto& edge : diagram.Edges()) {
+		ASSERT_GE(edge.Points().size(), 2u);
 	}
 	// The A->C edge skips a rank, so it gains a waypoint rather than cutting
 	// straight through the rank B occupies.
-	std::size_t spanning = 0;
-	for (const auto& edge : diagram.edges) {
-		if (edge.points.size() > 2) ++spanning;
-	}
+	const auto spanning = static_cast<std::size_t>(std::ranges::count_if(diagram.Edges(),
+		[](const auto& edge) { return edge.Points().size() > 2; }));
 	EXPECT_EQ(1u, spanning);
 }
 
@@ -210,8 +207,8 @@ TEST(MermaidDiagram, TerminatesOnACycle)
 	Diagram diagram;
 	EXPECT_EQ(BuildOutcome::Supported, Build(
 		L"flowchart TD\nA --> B\nB --> C\nC --> A", &diagram));
-	EXPECT_EQ(3u, diagram.nodes.size());
-	EXPECT_EQ(3u, diagram.edges.size());
+	EXPECT_EQ(3u, diagram.Nodes().size());
+	EXPECT_EQ(3u, diagram.Edges().size());
 }
 
 TEST(MermaidDiagram, IgnoresCommentsAndSemicolons)
@@ -219,8 +216,8 @@ TEST(MermaidDiagram, IgnoresCommentsAndSemicolons)
 	Diagram diagram;
 	ASSERT_EQ(BuildOutcome::Supported, Build(
 		L"flowchart TD\n%% a comment\nA --> B; B --> C\n", &diagram));
-	EXPECT_EQ(3u, diagram.nodes.size());
-	EXPECT_EQ(2u, diagram.edges.size());
+	EXPECT_EQ(3u, diagram.Nodes().size());
+	EXPECT_EQ(2u, diagram.Edges().size());
 }
 
 TEST(MermaidDiagram, FailsClosedOnUnsupportedInput)
@@ -243,18 +240,35 @@ TEST(MermaidDiagram, FailsClosedOnUnsupportedInput)
 	EXPECT_EQ(BuildOutcome::UnsupportedSyntax, Build(L"", &diagram));
 }
 
+TEST(MermaidDiagram, InvalidReplacementLeavesTheCompletedRouteIntact)
+{
+	Diagram diagram;
+	ASSERT_EQ(BuildOutcome::Supported, Build(L"flowchart LR\nA -->|yes| B", &diagram));
+	ASSERT_EQ(1u, diagram.Edges().size());
+	const auto center = diagram.Edges().front().LabelCenter();
+	EXPECT_EQ(BuildOutcome::UnsupportedSyntax, Build(L"flowchart TD\nX --> Y\nY -->|unterminated", &diagram));
+	EXPECT_EQ(BuildOutcome::LimitExceeded, BuildFlowchart(L"flowchart TD\nX --> Y",
+		LayoutMetrics{}, BuildLimits{ .maximumEdges = 0 }, FixedWidth, &diagram));
+	ASSERT_EQ(2u, diagram.Nodes().size());
+	ASSERT_EQ(1u, diagram.Edges().size());
+	EXPECT_EQ(Direction::LeftRight, diagram.Flow());
+	EXPECT_EQ(L"A", diagram.Nodes()[0].Id());
+	EXPECT_EQ(L"yes", diagram.Edges()[0].Label());
+	EXPECT_EQ(center.x, diagram.Edges()[0].LabelCenter().x);
+	EXPECT_EQ(center.y, diagram.Edges()[0].LabelCenter().y);
+}
+
 TEST(MermaidDiagram, ReportsLimitsInsteadOfTruncating)
 {
 	std::wstring source = L"flowchart TD\n";
 	for (int index = 0; index < 40; ++index) {
 		source += L"N" + std::to_wstring(index) + L" --> N" + std::to_wstring(index + 1) + L"\n";
 	}
-	BuildLimits limits;
-	limits.maximumNodes = 8;
+	const BuildLimits limits{ .maximumNodes = 8 };
 	Diagram diagram;
 	EXPECT_EQ(BuildOutcome::LimitExceeded,
 		BuildFlowchart(source, LayoutMetrics{}, limits, FixedWidth, &diagram));
-	EXPECT_TRUE(diagram.nodes.empty());
+	EXPECT_TRUE(diagram.Nodes().empty());
 }
 
 } // namespace markdown::mermaid

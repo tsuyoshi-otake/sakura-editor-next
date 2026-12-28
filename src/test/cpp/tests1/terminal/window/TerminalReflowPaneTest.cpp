@@ -5,9 +5,10 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
 
-#include "terminal/window/CTerminalWnd.h"
-#include "terminal/window/TerminalRenderMapping.h"
+#include "terminal/presentation/CTerminalWnd.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
 
 #include <Windows.h>
 #include <string>
@@ -27,7 +28,7 @@ void Print( terminal::TerminalModel& model, std::u32string_view text )
 std::wstring RowText( const terminal::TerminalRow& row )
 {
 	std::wstring text;
-	for( const auto& cell : row.cells ) {
+	for( const auto& cell : row.StoredCells() ) {
 		if( cell.continuation ) continue;
 		if( cell.length != 0 ) text.append(cell.Text());
 	}
@@ -42,9 +43,9 @@ protected:
 			0, 0, 900, 500, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 		ASSERT_NE(nullptr, parent);
 		ASSERT_TRUE(window.Create(parent, ::GetModuleHandleW(nullptr)));
-		window.SetResizeSink([this](terminal::TerminalSize size) { model.Resize(size.columns, size.rows); });
+		window.SetResizeSink([this](terminal::TerminalSize size) { model.Resize(size.Columns(), size.Rows()); });
 		window.Layout({ 0, 0, 800, 400 }, 96);
-		model.Resize(window.GetTerminalSize().columns, window.GetTerminalSize().rows);
+		model.Resize(window.GetTerminalSize().Columns(), window.GetTerminalSize().Rows());
 		window.SetModel(&model);
 	}
 	void TearDown() override
@@ -89,7 +90,7 @@ protected:
 		for( int scroll = 0; scroll < wheels; ++scroll )
 			::SendMessageW(window.GetHwnd(), WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
 	}
-	HWND parent{};
+	cxx::WindowMessage::Handle parent{};
 	terminal::TerminalModel model{ 80, 24 };
 	terminal::CTerminalWnd window;
 };
@@ -106,7 +107,7 @@ TEST_F(TerminalReflowPane, ScrolledAnchorKeepsTheSameTextAcrossReflow)
 	const auto topText = TopViewportText();
 	ASSERT_FALSE(topText.empty());
 
-	const auto columns = window.GetTerminalSize().columns;
+	const auto columns = window.GetTerminalSize().Columns();
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, 400 }, 96);
 	ASSERT_NE(columns, model.Columns());
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
@@ -124,7 +125,7 @@ TEST_F(TerminalReflowPane, LiveBottomPaneStaysAtBottomAcrossReflow)
 	FillScreen();
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
 	ASSERT_EQ(0u, window.GetViewportDiagnostic().scrollOffset);
-	const auto columns = window.GetTerminalSize().columns;
+	const auto columns = window.GetTerminalSize().Columns();
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, 400 }, 96);
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
 	EXPECT_EQ(0u, window.GetViewportDiagnostic().scrollOffset);
@@ -141,14 +142,14 @@ TEST_F(TerminalReflowPane, SelectionTextKeepsTheSameTextAcrossReflow)
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
 	const auto diagnostic = window.GetViewportDiagnostic();
 	const int rowHeight = 390 / static_cast<int>(diagnostic.visibleRows);
-	const int cellWidth = 800 / static_cast<int>(window.GetTerminalSize().columns);
+	const int cellWidth = 800 / static_cast<int>(window.GetTerminalSize().Columns());
 	// Drag over a wrapped line's screen rows.
 	DragSelect(cellWidth, rowHeight, cellWidth * 30, rowHeight * 3);
 	ASSERT_TRUE(window.HasSelection());
 	const auto before = window.SelectedText();
 	ASSERT_FALSE(before.empty());
 
-	const auto columns = window.GetTerminalSize().columns;
+	const auto columns = window.GetTerminalSize().Columns();
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, 400 }, 96);
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
 	ASSERT_TRUE(window.HasSelection());
@@ -167,7 +168,7 @@ TEST_F(TerminalReflowPane, OrderedResizesApplyEachRenumberingInOrder)
 	const auto topText = TopViewportText();
 	ASSERT_FALSE(topText.empty());
 
-	const auto columns = window.GetTerminalSize().columns;
+	const auto columns = window.GetTerminalSize().Columns();
 	// Two column changes plus output, then a single consume/apply.
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, 400 }, 96);
 	window.Layout({ 0, 0, static_cast<int>(columns / 4) * 10, 400 }, 96);
@@ -191,8 +192,8 @@ TEST_F(TerminalReflowPane, RowsAndColumnsShrinkKeepsTheScrolledTop)
 	const auto topText = TopViewportText();
 	ASSERT_FALSE(topText.empty());
 
-	const auto columns = window.GetTerminalSize().columns;
-	const auto rows = window.GetTerminalSize().rows;
+	const auto columns = window.GetTerminalSize().Columns();
+	const auto rows = window.GetTerminalSize().Rows();
 	// Narrower and shorter in one layout step: a single resize changes both.
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, static_cast<int>(rows / 2) * 15 }, 96);
 	ASSERT_NE(columns, model.Columns());
@@ -207,7 +208,7 @@ TEST_F(TerminalReflowPane, RowsAndColumnsShrinkKeepsTheScrolledTop)
 // must map to a boundary after the same cell, not clamp inside the row.
 TEST_F(TerminalReflowPane, SelectionEndingAtTheRightEdgeKeepsItsLastCell)
 {
-	const auto columns = window.GetTerminalSize().columns;
+	const auto columns = window.GetTerminalSize().Columns();
 	std::u32string line;
 	for( std::size_t column = 0; column < columns; ++column )
 		line.push_back(U'A' + static_cast<char32_t>(column % 26));
@@ -239,12 +240,12 @@ TEST_F(TerminalReflowPane, AlternateScreenReflowResetsTheSelection)
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
 	const auto diagnostic = window.GetViewportDiagnostic();
 	const int rowHeight = 390 / static_cast<int>(diagnostic.visibleRows);
-	const int cellWidth = 800 / static_cast<int>(window.GetTerminalSize().columns);
+	const int cellWidth = 800 / static_cast<int>(window.GetTerminalSize().Columns());
 	DragSelect(cellWidth, rowHeight, cellWidth * 30, rowHeight * 3);
 	ASSERT_TRUE(window.HasSelection());
 
 	model.SetAlternateScreen(true);
-	const auto columns = window.GetTerminalSize().columns;
+	const auto columns = window.GetTerminalSize().Columns();
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, 400 }, 96);
 	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
 	EXPECT_FALSE(window.HasSelection());
@@ -260,13 +261,13 @@ TEST_F(TerminalReflowPane, DroppedEndpointClampsToTheRetainedEnd)
 		Print(model, U"L" + std::u32string(1, U'0' + static_cast<char32_t>(line)) + U"line\r\n");
 	const auto diagnostic = window.GetViewportDiagnostic();
 	const int rowHeight = 390 / static_cast<int>(diagnostic.visibleRows);
-	const int cellWidth = 800 / static_cast<int>(window.GetTerminalSize().columns);
+	const int cellWidth = 800 / static_cast<int>(window.GetTerminalSize().Columns());
 	// Anchor on L5 (screen row 5), drag down to a row the shrink will drop.
 	DragSelect(cellWidth, rowHeight * 5 + rowHeight / 2,
 		cellWidth * 4, rowHeight * 15 + rowHeight / 2);
 	ASSERT_TRUE(window.HasSelection());
-	const auto columns = window.GetTerminalSize().columns;
-	const auto rows = window.GetTerminalSize().rows;
+	const auto columns = window.GetTerminalSize().Columns();
+	const auto rows = window.GetTerminalSize().Rows();
 	// Narrower and shorter together: reflow plus a shrink that drops the
 	// rows below the cursor, taking the active endpoint's row with them.
 	window.Layout({ 0, 0, static_cast<int>(columns / 2) * 10, static_cast<int>(rows / 3) * 15 }, 96);

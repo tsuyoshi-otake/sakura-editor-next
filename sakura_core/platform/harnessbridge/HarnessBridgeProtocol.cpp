@@ -2,6 +2,7 @@
 #include <sakura/harnessbridge/HarnessBridgeProtocol.h>
 
 #include <algorithm>
+#include <limits>
 #include <cstring>
 
 namespace platform::harnessbridge {
@@ -45,16 +46,16 @@ bool IsValidFlags(const HarnessBridgeFrameHeader& frameHeader) noexcept
 {
 	constexpr auto directions = EHarnessBridgeFrameFlags::Request
 		| EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Event;
-	const auto raw = static_cast<std::uint16_t>(frameHeader.flags);
+	const auto raw = static_cast<std::uint16_t>(frameHeader.Flags());
 	if ((raw & ~static_cast<std::uint16_t>(EHarnessBridgeFrameFlags::Request
 		| EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Event
 		| EHarnessBridgeFrameFlags::Terminal | EHarnessBridgeFrameFlags::More))) return false;
-	const auto direction = frameHeader.flags & directions;
+	const auto direction = frameHeader.Flags() & directions;
 	const auto directionRaw = static_cast<std::uint16_t>(direction);
 	if (directionRaw == 0 || (directionRaw & (directionRaw - 1)) != 0) return false;
-	if (static_cast<std::uint16_t>(frameHeader.flags & EHarnessBridgeFrameFlags::Terminal)
-		&& static_cast<std::uint16_t>(frameHeader.flags & EHarnessBridgeFrameFlags::More)) return false;
-	if (static_cast<std::uint16_t>(frameHeader.flags & EHarnessBridgeFrameFlags::Terminal)
+	if (static_cast<std::uint16_t>(frameHeader.Flags() & EHarnessBridgeFrameFlags::Terminal)
+		&& static_cast<std::uint16_t>(frameHeader.Flags() & EHarnessBridgeFrameFlags::More)) return false;
+	if (static_cast<std::uint16_t>(frameHeader.Flags() & EHarnessBridgeFrameFlags::Terminal)
 		&& direction != EHarnessBridgeFrameFlags::Response) return false;
 	return true;
 }
@@ -75,31 +76,28 @@ std::size_t MaximumFieldBytes(const std::uint16_t tag) noexcept
 
 HarnessBridgeEncodeResult EncodeHarnessBridgeFrame(const HarnessBridgeFrame& frame)
 {
-	HarnessBridgeEncodeResult result;
-	if (frame.header.majorVersion != kHarnessBridgeMajorVersion
-		|| frame.header.requestId == 0
-		|| !IsKnownKind(static_cast<std::uint16_t>(frame.header.kind))
-		|| !IsValidFlags(frame.header)
-		|| (frame.header.bridgeEpoch == 0 && frame.header.kind != EHarnessBridgeFrameKind::Hello)) {
-		result.outcome = EHarnessBridgeEncodeOutcome::InvalidHeader;
-		return result;
+	if (frame.Header().MajorVersion() != kHarnessBridgeMajorVersion
+		|| frame.Header().RequestId() == 0
+		|| !IsKnownKind(static_cast<std::uint16_t>(frame.Header().Kind()))
+		|| !IsValidFlags(frame.Header())
+		|| (frame.Header().BridgeEpoch() == 0 && frame.Header().Kind() != EHarnessBridgeFrameKind::Hello)) {
+		return { EHarnessBridgeEncodeOutcome::InvalidHeader, {} };
 	}
-	if (frame.payload.size() > kHarnessBridgeMaximumFrameBytes - kHarnessBridgeHeaderBytes) {
-		result.outcome = EHarnessBridgeEncodeOutcome::PayloadTooLarge;
-		return result;
+	if (frame.Payload().size() > kHarnessBridgeMaximumFrameBytes - kHarnessBridgeHeaderBytes) {
+		return { EHarnessBridgeEncodeOutcome::PayloadTooLarge, {} };
 	}
-	result.bytes.reserve(kHarnessBridgeLengthPrefixBytes + kHarnessBridgeHeaderBytes + frame.payload.size());
-	PutLe<std::uint32_t>(result.bytes, static_cast<std::uint32_t>(kHarnessBridgeHeaderBytes + frame.payload.size()));
-	PutLe<std::uint32_t>(result.bytes, kHarnessBridgeMagic);
-	PutLe<std::uint16_t>(result.bytes, frame.header.majorVersion);
-	PutLe<std::uint16_t>(result.bytes, frame.header.minorVersion);
-	PutLe<std::uint16_t>(result.bytes, static_cast<std::uint16_t>(frame.header.kind));
-	PutLe<std::uint16_t>(result.bytes, static_cast<std::uint16_t>(frame.header.flags));
-	PutLe<std::uint64_t>(result.bytes, frame.header.requestId);
-	PutLe<std::uint64_t>(result.bytes, frame.header.bridgeEpoch);
-	result.bytes.insert(result.bytes.end(), frame.payload.begin(), frame.payload.end());
-	result.outcome = EHarnessBridgeEncodeOutcome::Encoded;
-	return result;
+	std::vector<std::uint8_t> bytes;
+	bytes.reserve(kHarnessBridgeLengthPrefixBytes + kHarnessBridgeHeaderBytes + frame.Payload().size());
+	PutLe<std::uint32_t>(bytes, static_cast<std::uint32_t>(kHarnessBridgeHeaderBytes + frame.Payload().size()));
+	PutLe<std::uint32_t>(bytes, kHarnessBridgeMagic);
+	PutLe<std::uint16_t>(bytes, frame.Header().MajorVersion());
+	PutLe<std::uint16_t>(bytes, frame.Header().MinorVersion());
+	PutLe<std::uint16_t>(bytes, static_cast<std::uint16_t>(frame.Header().Kind()));
+	PutLe<std::uint16_t>(bytes, static_cast<std::uint16_t>(frame.Header().Flags()));
+	PutLe<std::uint64_t>(bytes, frame.Header().RequestId());
+	PutLe<std::uint64_t>(bytes, frame.Header().BridgeEpoch());
+	bytes.insert(bytes.end(), frame.Payload().begin(), frame.Payload().end());
+	return { EHarnessBridgeEncodeOutcome::Encoded, std::move(bytes) };
 }
 
 CHarnessBridgeFrameDecoder::CHarnessBridgeFrameDecoder(const std::size_t maximumFrameBytes) noexcept
@@ -107,84 +105,53 @@ CHarnessBridgeFrameDecoder::CHarnessBridgeFrameDecoder(const std::size_t maximum
 {
 }
 
-HarnessBridgeDecodeResult CHarnessBridgeFrameDecoder::Feed(const std::span<const std::uint8_t> bytes)
+HarnessBridgeDecodeResult CHarnessBridgeFrameDecoder::Feed(std::span<const std::uint8_t> bytes)
 {
-	HarnessBridgeDecodeResult result;
-	if (m_failed) {
-		result.outcome = EHarnessBridgeDecodeOutcome::MalformedFrame;
-		return result;
+	using Outcome = EHarnessBridgeDecodeOutcome;
+	if (m_failed) return { Outcome::MalformedFrame, {} };
+	std::vector<HarnessBridgeFrame> frames;
+	const auto fail = [&](Outcome reason) {
+		m_failed = true;
+		m_buffer.clear();
+		return HarnessBridgeDecodeResult{ reason, std::move(frames) };
+	};
+	// Buffer only the frame being decoded. Coalesced input never has to be
+	// shifted down after each complete frame. Earlier receipts survive a
+	// malformed suffix, and the decoder stays failed until an explicit reset.
+	const auto fill = [&](std::size_t required) {
+		if (m_buffer.size() >= required) return true;
+		if (bytes.empty()) return false;
+		const auto part = bytes.first((std::min)(required - m_buffer.size(), bytes.size()));
+		m_buffer.insert(m_buffer.end(), part.begin(), part.end());
+		bytes = bytes.subspan(part.size());
+		return m_buffer.size() == required;
+	};
+	while (fill(kHarnessBridgeLengthPrefixBytes)) {
+		const auto size = GetLe<std::uint32_t>(m_buffer.data());
+		if (!size) return fail(Outcome::ZeroLengthFrame);
+		if (size < kHarnessBridgeHeaderBytes || size > m_maximumFrameBytes
+			|| size > (std::numeric_limits<std::size_t>::max)() - kHarnessBridgeLengthPrefixBytes)
+			return fail(Outcome::OversizeFrame);
+		if (!fill(kHarnessBridgeLengthPrefixBytes + size)) break;
+		const auto* raw = m_buffer.data() + kHarnessBridgeLengthPrefixBytes;
+		if (GetLe<std::uint32_t>(raw) != kHarnessBridgeMagic) return fail(Outcome::MalformedFrame);
+		const HarnessBridgeFrameHeader header{
+			GetLe<std::uint16_t>(raw + 4), GetLe<std::uint16_t>(raw + 6),
+			static_cast<EHarnessBridgeFrameKind>(GetLe<std::uint16_t>(raw + 8)),
+			static_cast<EHarnessBridgeFrameFlags>(GetLe<std::uint16_t>(raw + 10)),
+			GetLe<std::uint64_t>(raw + 12), GetLe<std::uint64_t>(raw + 20),
+		};
+		if (header.MajorVersion() != kHarnessBridgeMajorVersion) return fail(Outcome::UnsupportedMajorVersion);
+		if (!IsKnownKind(static_cast<std::uint16_t>(header.Kind()))) return fail(Outcome::UnknownKind);
+		if (static_cast<std::uint16_t>(header.Flags()) & 0xffe0u) return fail(Outcome::UnknownRequiredFlags);
+		if (header.RequestId() == 0) return fail(Outcome::InvalidRequestId);
+		if (!header.BridgeEpoch() && header.Kind() != EHarnessBridgeFrameKind::Hello) return fail(Outcome::InvalidEpoch);
+		if (!IsValidFlags(header)) return fail(Outcome::InvalidDirection);
+		frames.emplace_back(header, std::vector<std::uint8_t>(raw + kHarnessBridgeHeaderBytes, raw + size));
+		m_buffer.clear();
 	}
-	m_buffer.insert(m_buffer.end(), bytes.begin(), bytes.end());
-	while (true) {
-		if (m_buffer.size() < kHarnessBridgeLengthPrefixBytes) {
-			result.outcome = result.frames.empty() ? EHarnessBridgeDecodeOutcome::NeedMoreData : EHarnessBridgeDecodeOutcome::Decoded;
-			return result;
-		}
-		const auto frameBytes = GetLe<std::uint32_t>(m_buffer.data());
-		if (frameBytes == 0) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::ZeroLengthFrame;
-			return result;
-		}
-		if (frameBytes < kHarnessBridgeHeaderBytes || frameBytes > m_maximumFrameBytes) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::OversizeFrame;
-			return result;
-		}
-		const std::size_t totalBytes = kHarnessBridgeLengthPrefixBytes + frameBytes;
-		if (m_buffer.size() < totalBytes) {
-			result.outcome = result.frames.empty() ? EHarnessBridgeDecodeOutcome::NeedMoreData : EHarnessBridgeDecodeOutcome::Decoded;
-			return result;
-		}
-		const auto* header = m_buffer.data() + kHarnessBridgeLengthPrefixBytes;
-		if (GetLe<std::uint32_t>(header) != kHarnessBridgeMagic) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::MalformedFrame;
-			return result;
-		}
-		HarnessBridgeFrame frame;
-		frame.header.majorVersion = GetLe<std::uint16_t>(header + 4);
-		frame.header.minorVersion = GetLe<std::uint16_t>(header + 6);
-		frame.header.kind = static_cast<EHarnessBridgeFrameKind>(GetLe<std::uint16_t>(header + 8));
-		frame.header.flags = static_cast<EHarnessBridgeFrameFlags>(GetLe<std::uint16_t>(header + 10));
-		frame.header.requestId = GetLe<std::uint64_t>(header + 12);
-		frame.header.bridgeEpoch = GetLe<std::uint64_t>(header + 20);
-		if (frame.header.majorVersion != kHarnessBridgeMajorVersion) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::UnsupportedMajorVersion;
-			return result;
-		}
-		if (!IsKnownKind(static_cast<std::uint16_t>(frame.header.kind))) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::UnknownKind;
-			return result;
-		}
-		const auto flags = static_cast<std::uint16_t>(frame.header.flags);
-		if (flags & 0xffe0u) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::UnknownRequiredFlags;
-			return result;
-		}
-		if (frame.header.requestId == 0) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::InvalidRequestId;
-			return result;
-		}
-		if (frame.header.bridgeEpoch == 0 && frame.header.kind != EHarnessBridgeFrameKind::Hello) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::InvalidEpoch;
-			return result;
-		}
-		if (!IsValidFlags(frame.header)) {
-			m_failed = true;
-			result.outcome = EHarnessBridgeDecodeOutcome::InvalidDirection;
-			return result;
-		}
-		const auto payloadSize = frameBytes - kHarnessBridgeHeaderBytes;
-		frame.payload.assign(header + kHarnessBridgeHeaderBytes, header + kHarnessBridgeHeaderBytes + payloadSize);
-		result.frames.push_back(std::move(frame));
-		m_buffer.erase(m_buffer.begin(), m_buffer.begin() + static_cast<std::ptrdiff_t>(totalBytes));
-	}
+	const auto outcome = frames.empty() ? Outcome::NeedMoreData : Outcome::Decoded;
+	return { outcome, std::move(frames) };
 }
 
 void CHarnessBridgeFrameDecoder::Reset() noexcept
@@ -199,12 +166,12 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeFields(const Harness
 	std::vector<std::uint8_t> result;
 	std::vector<std::uint16_t> tags;
 	for (const auto& field : fields) {
-		if (!IsSingletonTag(field.tag) || field.value.size() > MaximumFieldBytes(field.tag)
-			|| std::find(tags.begin(), tags.end(), field.tag) != tags.end()) return std::nullopt;
-		tags.push_back(field.tag);
-		PutLe<std::uint16_t>(result, field.tag);
-		PutLe<std::uint32_t>(result, static_cast<std::uint32_t>(field.value.size()));
-		result.insert(result.end(), field.value.begin(), field.value.end());
+		if (!IsSingletonTag(field.Tag()) || field.Value().size() > MaximumFieldBytes(field.Tag())
+			|| std::find(tags.begin(), tags.end(), field.Tag()) != tags.end()) return std::nullopt;
+		tags.push_back(field.Tag());
+		PutLe<std::uint16_t>(result, field.Tag());
+		PutLe<std::uint32_t>(result, static_cast<std::uint32_t>(field.Value().size()));
+		result.insert(result.end(), field.Value().begin(), field.Value().end());
 		if (result.size() > kHarnessBridgeMaximumFrameBytes - kHarnessBridgeHeaderBytes) return std::nullopt;
 	}
 	return result;
@@ -212,33 +179,25 @@ std::optional<std::vector<std::uint8_t>> EncodeHarnessBridgeFields(const Harness
 
 HarnessBridgeFieldDecodeResult DecodeHarnessBridgeFields(const std::span<const std::uint8_t> bytes)
 {
-	HarnessBridgeFieldDecodeResult result;
+	using Outcome = EHarnessBridgeFieldDecodeOutcome;
+	HarnessBridgeFields fields;
 	std::size_t offset = 0;
 	while (offset < bytes.size()) {
-		if (result.fields.size() >= kHarnessBridgeMaximumFieldCount || bytes.size() - offset < 6) {
-			result.outcome = result.fields.size() >= kHarnessBridgeMaximumFieldCount
-				? EHarnessBridgeFieldDecodeOutcome::TooManyFields
-				: EHarnessBridgeFieldDecodeOutcome::MalformedField;
-			return result;
-		}
+		if (fields.size() >= kHarnessBridgeMaximumFieldCount) return { Outcome::TooManyFields, std::move(fields) };
+		if (bytes.size() - offset < 6) return { Outcome::MalformedField, std::move(fields) };
 		const auto tag = GetLe<std::uint16_t>(bytes.data() + offset);
 		const auto size = GetLe<std::uint32_t>(bytes.data() + offset + 2);
 		offset += 6;
-		if (!IsSingletonTag(tag)) { result.outcome = EHarnessBridgeFieldDecodeOutcome::InvalidTag; return result; }
-		if (size > MaximumFieldBytes(tag) || size > bytes.size() - offset) {
-			result.outcome = size > MaximumFieldBytes(tag)
-				? EHarnessBridgeFieldDecodeOutcome::FieldTooLarge
-				: EHarnessBridgeFieldDecodeOutcome::MalformedField;
-			return result;
-		}
-		if (std::find_if(result.fields.begin(), result.fields.end(), [tag](const auto& field) { return field.tag == tag; }) != result.fields.end()) {
-			result.outcome = EHarnessBridgeFieldDecodeOutcome::DuplicateTag;
-			return result;
-		}
-		result.fields.push_back({ tag, std::vector<std::uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(offset), bytes.begin() + static_cast<std::ptrdiff_t>(offset + size)) });
+		if (!IsSingletonTag(tag)) return { Outcome::InvalidTag, std::move(fields) };
+		if (size > MaximumFieldBytes(tag)) return { Outcome::FieldTooLarge, std::move(fields) };
+		if (size > bytes.size() - offset) return { Outcome::MalformedField, std::move(fields) };
+		if (std::ranges::any_of(fields, [tag](const auto& field) { return field.Tag() == tag; }))
+			return { Outcome::DuplicateTag, std::move(fields) };
+		const auto value = bytes.subspan(offset, size);
+		fields.emplace_back(tag, std::vector<std::uint8_t>(value.begin(), value.end()));
 		offset += size;
 	}
-	return result;
+	return { Outcome::Decoded, std::move(fields) };
 }
 
 bool AddHarnessBridgeBytesField(HarnessBridgeFields& fields, const EHarnessBridgeFieldTag tag,
@@ -261,7 +220,7 @@ bool AddHarnessBridgeUtf8Field(HarnessBridgeFields& fields, const EHarnessBridge
 const HarnessBridgeField* FindHarnessBridgeField(const HarnessBridgeFields& fields, const EHarnessBridgeFieldTag tag) noexcept
 {
 	const auto numericTag = static_cast<std::uint16_t>(tag);
-	const auto it = std::find_if(fields.begin(), fields.end(), [numericTag](const auto& field) { return field.tag == numericTag; });
+	const auto it = std::find_if(fields.begin(), fields.end(), [numericTag](const auto& field) { return field.Tag() == numericTag; });
 	return it == fields.end() ? nullptr : &*it;
 }
 
@@ -271,11 +230,11 @@ std::optional<std::string> GetHarnessBridgeUtf8Field(const HarnessBridgeFields& 
 	if (failure) *failure = EHarnessBridgeFieldDecodeOutcome::Decoded;
 	const auto* field = FindHarnessBridgeField(fields, tag);
 	if (!field) return std::nullopt;
-	if (field->value.size() > kHarnessBridgeMaximumUtf8Bytes || !IsValidHarnessBridgeUtf8(field->value)) {
+	if (field->Value().size() > kHarnessBridgeMaximumUtf8Bytes || !IsValidHarnessBridgeUtf8(field->Value())) {
 		if (failure) *failure = EHarnessBridgeFieldDecodeOutcome::InvalidUtf8;
 		return std::nullopt;
 	}
-	return std::string(field->value.begin(), field->value.end());
+	return std::string(field->Value().begin(), field->Value().end());
 }
 
 bool IsValidHarnessBridgeUtf8(const std::span<const std::uint8_t> bytes) noexcept

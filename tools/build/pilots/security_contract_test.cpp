@@ -42,8 +42,8 @@ bool InitializesProtectedCurrentUserAttributes()
 }
 
 struct TestCase {
-	std::string_view name;
-	bool (*run)();
+	const std::string_view name;
+	bool (*const run)();
 };
 
 constexpr std::array kTests{

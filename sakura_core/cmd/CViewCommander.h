@@ -10,12 +10,12 @@
 #pragma once
 
 #include "basis/CEol.h"
+#include "cxx/WindowMessage.hpp"
 #include "types/CType.h"
 
 class CEditView;
 enum EFunctionCode;
 class CEditDoc;
-struct DLLSHAREDATA;
 class COpeBlk;
 class CCaret;
 class CEditWnd;
@@ -32,9 +32,9 @@ public:
 	//外部依存
 	CEditDoc* GetDocument();
 	CEditWnd* GetEditWindow();
-	HWND GetMainWindow();
+	cxx::WindowMessage::Handle GetMainWindow();
 	COpeBlk* GetOpeBlk();
-	void SetOpeBlk(COpeBlk* p);
+	COpeBlk& EnsureOpeBlk();
 	const CLayoutRange& GetSelect() const;
 	CCaret& GetCaret();
 
@@ -42,11 +42,9 @@ private:
 	CEditView*		m_pCommanderView;
 	CSMacroMgr*		m_pcSMacroMgr;
 
-public:
 	/* キーリピート状態 */
-	int				m_bPrevCommand = 0;
+	int m_previousCommand = 0;
 
-private:
 	enum EIndentType {
 		INDENT_NONE,
 		INDENT_TAB,
@@ -57,13 +55,15 @@ private:
 public:
 	enum class FileOpenResult { NotApplicable, Cancelled, Failed, Succeeded };
 
+	void ResetCommandRepeat() noexcept { m_previousCommand = 0; }
+
 	BOOL HandleCommand(
 		EFunctionCode	nCommand,
 		bool			bRedraw,
-		LPARAM			lparam1,
-		LPARAM			lparam2,
-		LPARAM			lparam3,
-		LPARAM			lparam4,
+		cxx::WindowMessage::Long			lparam1,
+		cxx::WindowMessage::Long			lparam2,
+		cxx::WindowMessage::Long			lparam3,
+		cxx::WindowMessage::Long			lparam4,
 		FileOpenResult*	openResult = nullptr
 	);
 
@@ -84,12 +84,10 @@ public:
 	bool Command_FILESAVE( bool warnbeep = true, bool askname = true );
 	bool Command_FILESAVEAS_DIALOG(const WCHAR*, ECodeType, EEolType);		/* 名前を付けて保存 */
 	BOOL Command_FILESAVEAS( const WCHAR* filename, EEolType eEolType);	/* 名前を付けて保存 */
-	BOOL Command_FILESAVEALL( void );					/* 全て上書き保存 */ // Jan. 23, 2005 genta
+	static BOOL Command_FILESAVEALL( void );					/* 全て上書き保存 */ // Jan. 23, 2005 genta
 	void Command_FILECLOSE( void );						/* 開じて(無題) */	//Oct. 17, 2000 jepro 「ファイルを閉じる」というキャプションを変更
 	/* 閉じて開く*/
-	// Mar. 30, 2003 genta 引数追加
-	void Command_FILECLOSE_OPEN( LPCWSTR filename = nullptr,
-		ECodeType nCharCode = CODE_AUTODETECT, bool bViewMode = false );
+	void Command_FILECLOSE_OPEN();
 
 	bool Command_FILE_REOPEN( ECodeType nCharCode, bool bNoConfirm );		/* 再オープン */	//Dec. 4, 2002 genta 引数追加
 
@@ -147,7 +145,7 @@ public:
 	//	Oct. 24, 2001 genta 機能拡張のため引数追加
 	void Command_MOVECURSOR(CLogicPoint pos, int option);
 	void Command_MOVECURSORLAYOUT(CLayoutPoint pos, int option);
-	int Command_UP( bool bSelect, bool bRepeat, LPARAM lparam1 = 0 );			/* カーソル上移動 */
+	int Command_UP( bool bSelect, bool bRepeat, CLayoutInt lines = CLayoutInt(0) );			/* カーソル上移動 */
 	int Command_DOWN( bool bSelect, bool bRepeat );			/* カーソル下移動 */
 	int  Command_LEFT(bool bSelect, bool bRepeat);			/* カーソル左移動 */
 	void Command_RIGHT( bool bSelect, bool bIgnoreCurrentSelection, bool bRepeat );	/* カーソル右移動 */
@@ -156,8 +154,8 @@ public:
 	void Command_WORDLEFT( bool bSelect );			/* 単語の左端に移動 */
 	void Command_WORDRIGHT( bool bSelect );			/* 単語の右端に移動 */
 	//	Oct. 29, 2001 genta マクロ向け機能拡張
-	void Command_GOLINETOP( bool bSelect, LPARAM lparam );	/* 行頭に移動（折り返し単位） */
-	void Command_GOLINEEND(bool bSelect, int bIgnoreCurrentSelection, LPARAM nOption);		/* 行末に移動（折り返し単位） */
+	void Command_GOLINETOP( bool bSelect, int options );	/* 行頭に移動（折り返し単位） */
+	void Command_GOLINEEND(bool bSelect, int bIgnoreCurrentSelection, int nOption);		/* 行末に移動（折り返し単位） */
 //	void Command_ROLLDOWN( int );			/* スクロールダウン */
 //	void Command_ROLLUP( int );				/* スクロールアップ */
 	void Command_HalfPageUp( bool bSelect, CLayoutYInt );			//半ページアップ	//Oct. 6, 2000 JEPRO 名称をPC-AT互換機系に変更(ROLL→PAGE) //Oct. 10, 2000 JEPRO 名称変更
@@ -177,21 +175,13 @@ public:
 	void Command_GONEXTPARAGRAPH( bool bSelect );	// 次の段落へ進む
 	void Command_GOPREVPARAGRAPH( bool bSelect );	// 前の段落へ戻る
 	void Command_AUTOSCROLL();		// オートスクロール
-	void Command_WHEELUP(LPARAM zDelta);
-	void Command_WHEELDOWN(LPARAM zDelta);
-	void Command_WHEELLEFT(LPARAM zDelta);
-	void Command_WHEELRIGHT(LPARAM zDelta);
-	void Command_WHEELPAGEUP(LPARAM zDelta);
-	void Command_WHEELPAGEDOWN(LPARAM zDelta);
-	void Command_WHEELPAGELEFT(LPARAM zDelta);
-	void Command_WHEELPAGERIGHT(LPARAM zDelta);
 	void Command_MODIFYLINE_NEXT( bool bSelect );	// 次の変更行へ
 	void Command_MODIFYLINE_PREV( bool bSelect );	// 前の変更行へ
 
 	/* 選択系 */
 	bool Command_SELECTWORD( CLayoutPoint* pptCaretPos = nullptr );		/* 現在位置の単語選択 */
 	void Command_SELECTALL( void );			/* すべて選択 */
-	void Command_SELECTLINE(LPARAM lparam1);	/* 1行選択 */	// 2007.10.13 nasukoji
+	void Command_SELECTLINE();	/* 1行選択 */	// 2007.10.13 nasukoji
 	void Command_BEGIN_SELECT( void );		/* 範囲選択開始 */
 
 	/* 矩形選択系 */
@@ -203,14 +193,20 @@ public:
 	void Command_CUT( void );						/* 切り取り（選択範囲をクリップボードにコピーして削除）*/
 	void Command_COPY( bool bIgnoreLockAndDisable, bool bAddCRLFWhenCopy, EEolType neweol = EEolType::none );/* コピー(選択範囲をクリップボードにコピー) */
 	void Command_PASTE( int option );						/* 貼り付け（クリップボードから貼り付け）*/
-	void Command_PASTEBOX( LPARAM option );					/* 矩形貼り付け（クリップボードから矩形貼り付け）*/
+	void Command_PASTEBOX();					/* 矩形貼り付け（クリップボードから矩形貼り付け）*/
 	//<< 2002/03/29 Azumaiya
 	/* 矩形貼り付け（引数渡しでの張り付け）*/
 	void Command_PASTEBOX( const wchar_t *szPaste, size_t nPasteSize );
 	//>> 2002/03/29 Azumaiya
 	void Command_INSBOXTEXT(const wchar_t *pszPaste, int nPasteSize); // 矩形貼り付け
-	void Command_INSTEXT( bool bRedraw, const wchar_t* pszText, ptrdiff_t nTextLen, bool bNoWaitCursor,
-		bool bLinePaste = false, bool bFastMode = false, const CLogicRange*	psDelRangeLogicFast = nullptr ); // 2004.05.14 Moca テキストを貼り付け '\0'対応
+	// 文字列と高速置換用の論理範囲を呼び出し中だけ借用する。
+	struct TextInsertion final {
+		const wchar_t* const text = L"";
+		const ptrdiff_t length = 0; // 負値は NUL 終端。明示した長さの途中にある NUL は保持する。
+		const bool linePaste = false;
+		const CLogicRange* const fastSelection = nullptr;
+	};
+	void Command_INSTEXT(bool redraw, const TextInsertion& input);
 	void Command_ADDTAIL( const wchar_t* pszData, int nDataLen);	/* 最後にテキストを追加 */
 	void Command_COPYFILENAME( void );				/* このファイル名をクリップボードにコピー */ //2002/2/3 aroka
 	void Command_COPYPATH( void );					/* このファイルのパス名をクリップボードにコピー */
@@ -221,7 +217,7 @@ public:
 	void Command_COPYLINESWITHLINENUMBER( void );	/* 選択範囲内全行行番号付きコピー */
 	void Command_COPY_COLOR_HTML(bool bLineNumber = false);	//選択範囲内全行行番号付きコピー
 	void Command_COPY_COLOR_HTML_LINENUMBER( void );		//選択範囲内色付きHTMLコピー
-	CColorStrategy* GetColorStrategyHTML(const CStringRef&	cStringLine, int iLogic, const CColorStrategyPool*	pool, CColorStrategy**	ppStrategy, CColorStrategy** pStrategyFound, bool& bChange);
+	static CColorStrategy* GetColorStrategyHTML(const CStringRef&	cStringLine, int iLogic, const CColorStrategyPool*	pool, CColorStrategy**	ppStrategy, CColorStrategy** pStrategyFound, bool& bChange);
 	void Command_CREATEKEYBINDLIST( void );			// キー割り当て一覧をコピー //Sept. 15, 2000 JEPRO	Command_の作り方がわからないので殺してある
 
 	/* 挿入系 */
@@ -261,10 +257,10 @@ public:
 	/* 検索系 */
 	void Command_SEARCH_BOX( void );					/* 検索(ボックス) */	// 2006.06.04 yukihane
 	void Command_SEARCH_DIALOG( void );					/* 検索(単語検索ダイアログ) */
-	void Command_SEARCH_NEXT(bool bChangeCurRegexp, bool bRedraw, bool bReplaceAll, HWND hwndParent, const WCHAR* pszNotFoundMessage, CLogicRange*	pcSelectLogic = nullptr); /* 次を検索 */
-	void Command_SEARCH_PREV(bool bReDraw, HWND hwndParent);		/* 前を検索 */
+	void Command_SEARCH_NEXT(bool bChangeCurRegexp, bool bRedraw, bool bReplaceAll, cxx::WindowMessage::Handle hwndParent, const WCHAR* pszNotFoundMessage, CLogicRange*	pcSelectLogic = nullptr); /* 次を検索 */
+	void Command_SEARCH_PREV(bool bReDraw, cxx::WindowMessage::Handle hwndParent);		/* 前を検索 */
 	void Command_REPLACE_DIALOG( void );				/* 置換(置換ダイアログ) */
-	void Command_REPLACE( HWND hwndParent );			/* 置換(実行) 2002/04/08 YAZAKI 親ウィンドウを指定するように変更 */
+	void Command_REPLACE( cxx::WindowMessage::Handle hwndParent );			/* 置換(実行) 2002/04/08 YAZAKI 親ウィンドウを指定するように変更 */
 	void Command_REPLACE_ALL();							/* すべて置換(実行) */
 	void Command_SEARCH_CLEARMARK( void );				/* 検索マークのクリア */
 	void Command_JUMP_SRCHSTARTPOS( void );				/* 検索開始位置へ戻る */	// 02/06/26 ai
@@ -321,7 +317,7 @@ public:
 	void Command_TYPE_LIST( void );			/* タイプ別設定一覧 */
 	void Command_CHANGETYPE( int nTypePlusOne );	// タイプ別設定一時適用
 	void Command_OPTION_TYPE( void );		/* タイプ別設定 */
-	void Command_OPTION( void );			/* 共通設定 */
+	static void Command_OPTION( void );			/* 共通設定 */
 	void Command_FONT( void );				/* フォント設定 */
 	void Command_SETFONTSIZE(int fontSize, int shift, int mode);	/* フォントサイズ設定 */
 	void Command_WRAPWINDOWWIDTH( void );	/* 現在のウィンドウ幅で折り返し */	//Oct. 7, 2000 JEPRO WRAPWINDIWWIDTH を WRAPWINDOWWIDTH に変更
@@ -357,15 +353,12 @@ public:
 	void Command_FILECLOSEALL( void );	/* すべてのウィンドウを閉じる */	//Oct. 7, 2000 jepro 「編集ウィンドウの全終了」という説明を左記のように変更
 	void Command_BIND_WINDOW( void );	/* 結合して表示 */	//2004.07.14 Kazika 新規追加
 	void Command_CASCADE( void );		/* 重ねて表示 */
-	void Command_TILE_V( void );		/* 上下に並べて表示 */
-	void Command_TILE_H( void );		/* 左右に並べて表示 */
 	void Command_MAXIMIZE_V( void );	/* 縦方向に最大化 */
 	void Command_MAXIMIZE_H( void );	/* 横方向に最大化 */  //2001.02.10 by MIK
-	void Command_MINIMIZE_ALL( void );	/* すべて最小化 */
+	static void Command_MINIMIZE_ALL( void );	/* すべて最小化 */
 	void Command_REDRAW( void );		/* 再描画 */
 	void Command_WIN_OUTPUT( void );	//アウトプットウィンドウ表示
-	void Command_TRACEOUT(const wchar_t* outputstr, int nLen, int nFlgOpt);	//マクロ用アウトプットウィンドウに表示 maru 2006.04.26
-	void Command_WINTOPMOST(LPARAM lparam);		// 常に手前に表示 2004.09.21 Moca
+	static void Command_TRACEOUT(const wchar_t* outputstr, int nLen, int nFlgOpt);	//マクロ用アウトプットウィンドウに表示 maru 2006.04.26
 	void Command_WINLIST( int nCommandFrom );		/* ウィンドウ一覧ポップアップ表示処理 */	// 2006.03.23 fon // 2006.05.19 genta 引数追加
 	void Command_DLGWINLIST( void );	// ウィンドウ一覧ダイアログ // 2015.03.07 Moca
 	void Command_GROUPCLOSE( void );	/* グループを閉じる */		// 2007.06.20 ryoji
@@ -394,26 +387,22 @@ public:
 	/* その他 */
 
 private:
+	void PostMenuCommand(int commandId);
+	enum class RightMoveLimit { ViewMode, TextEnd };
+	void MoveRight(bool bSelect, bool bIgnoreCurrentSelection, bool bRepeat, RightMoveLimit limit);
+	void Command_SPLIT_V();		/* 上下に分割 */
+	void Command_SPLIT_H();		/* 左右に分割 */
+	void Command_SPLIT_VH();	/* 縦横に分割 */
+	void ShowEditorWindow(int showCommand);
+	enum class TileDirection { Rows, Columns };
+	void TileEditorWindows(TileDirection direction);
 	void MoveViewTopLine(CLayoutInt nViewTopLine);
-	void AlertNotFound(HWND hwnd, bool bReplaceAll, LPCWSTR format, ...);
+	void AlertNotFound(cxx::WindowMessage::Handle hwnd, bool bReplaceAll, LPCWSTR format, ...);
 	void DelCharForOverwrite(const wchar_t* pszInput, int nLen);	// 上書き用の一文字削除	// 2009.04.11 ryoji
 	bool Sub_PreProcTagJumpByTagsFile( WCHAR* szCurrentPath, int count ); // タグジャンプの前処理
 public:
 	ptrdiff_t ConvertEol(const wchar_t* pszText, ptrdiff_t nTextLen, wchar_t* pszConvertedText);
-	void Sub_BoxSelectLock(LPARAM flags) noexcept;
+	void Sub_BoxSelectLock(int flags) noexcept;
 };
-
-
-namespace cmd::window {
-
-void	Command_SPLIT_V();				/* 上下に分割 */
-void	Command_SPLIT_H();				/* 左右に分割 */
-void	Command_SPLIT_VH();				/* 縦横に分割 */
-
-void	Command_WINMAXIMIZE();			/* ウィンドウを最大化 */
-void	Command_WINMINIMIZE();			/* ウィンドウを最小化 */
-void	Command_WINRESTORE();			/* ウィンドウを元のサイズに戻す */
-
-} // namespace cmd::window
 
 #endif /* SAKURA_CVIEWCOMMANDER_2790DAD1_148B_4DC5_8BCB_A2CE3D595F50_H_ */

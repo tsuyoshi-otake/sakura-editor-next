@@ -26,10 +26,10 @@ enum class EWorkbenchLayoutMementoLoadStatus : std::uint8_t {
 };
 
 struct WorkbenchLayoutMementoLoadResult final {
-	EWorkbenchLayoutMementoLoadStatus status = EWorkbenchLayoutMementoLoadStatus::Failed;
-	std::optional<WorkbenchLayoutStateSnapshot> snapshot;
+	const EWorkbenchLayoutMementoLoadStatus status = EWorkbenchLayoutMementoLoadStatus::Failed;
+	const std::optional<WorkbenchLayoutStateSnapshot> snapshot;
 	//! Diagnostics deliberately exclude profile paths, storage addresses, and durable payload values.
-	std::wstring diagnostic;
+	const std::wstring diagnostic;
 
 	[[nodiscard]] bool Loaded() const noexcept
 	{
@@ -49,8 +49,8 @@ enum class EWorkbenchLayoutMementoSaveStatus : std::uint8_t {
 };
 
 struct WorkbenchLayoutMementoSaveResult final {
-	EWorkbenchLayoutMementoSaveStatus status = EWorkbenchLayoutMementoSaveStatus::Failed;
-	std::wstring diagnostic;
+	const EWorkbenchLayoutMementoSaveStatus status = EWorkbenchLayoutMementoSaveStatus::Failed;
+	const std::wstring diagnostic;
 };
 
 /*! 

@@ -21,10 +21,10 @@ bool Identifier(std::string_view value, bool extension = false) noexcept
 }
 bool Valid(const TextResourceScope& scope) noexcept
 {
-	return Identifier(scope.profileId) && Identifier(scope.extensionId, true) && Identifier(scope.grantId)
-		&& scope.packageDigest.size() == 64 && std::all_of(scope.packageDigest.begin(), scope.packageDigest.end(), [](char c) {
+	return Identifier(scope.ProfileId()) && Identifier(scope.ExtensionId(), true) && Identifier(scope.GrantId())
+		&& scope.PackageDigest().size() == 64 && std::all_of(scope.PackageDigest().begin(), scope.PackageDigest().end(), [](char c) {
 			return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-		}) && scope.ownerGeneration > 0 && scope.workspaceRevision >= 0 && scope.accountGeneration >= 0 && scope.revision >= 0;
+		}) && scope.OwnerGeneration() > 0 && scope.WorkspaceRevision() >= 0 && scope.AccountGeneration() >= 0 && scope.Revision() >= 0;
 }
 std::uint64_t NextStoreId()
 {
@@ -36,26 +36,37 @@ std::uint64_t NextStoreId()
 	throw std::overflow_error("Text resource store identities exhausted.");
 }
 }
-struct SenpTextResourceStore::Impl {
+class SenpTextResourceStore::Impl final {
+	friend class SenpTextResourceStore;
 	using Page = std::array<char, kChunkBytes>;
-	struct Entry final {
-		TextResourceScope scope;
+	struct OwnerUsage final {
+		std::size_t resources{}, allocated{};
+	};
+	using OwnerKey = std::pair<std::string, std::string>;
+	using Owners = std::map<OwnerKey, OwnerUsage>;
+	// A map node outlives every resource charged to it. Keep its iterator so
+	// expiry and release never allocate a copy of the owner key in noexcept.
+	class Entry final {
+		friend class Impl;
+		friend class SenpTextResourceStore;
+	public:
+		Entry(TextResourceScope grant, Owners::iterator account)
+			: scope(std::move(grant)), owner(account) {}
+	private:
+		const TextResourceScope scope;
+		const Owners::iterator owner;
 		std::vector<std::unique_ptr<Page>> pages;
 		std::size_t size{};
 		TextResourceState state{ TextResourceState::Loading };
 		TextResourceEnd end{ TextResourceEnd::None };
 	};
-	struct OwnerUsage final {
-		std::size_t resources{}, allocated{};
-	};
-	using OwnerKey = std::pair<std::string, std::string>;
+	Owners owners;
 	std::map<std::wstring, Entry, std::less<>> entries;
-	std::map<OwnerKey, OwnerUsage> owners;
 	const std::uint64_t instance{ NextStoreId() };
 	std::uint64_t next{ 1 };
 	std::size_t bytes{}, allocated{};
 	bool closed{};
-	static OwnerKey Key(const TextResourceScope& scope) { return { scope.profileId, scope.extensionId }; }
+	static OwnerKey Key(const TextResourceScope& scope) { return { scope.ProfileId(), scope.ExtensionId() }; }
 	auto Find(const TextResourceScope& scope, std::wstring_view handle) noexcept {
 		auto entry = entries.find(handle);
 		return entry != entries.end() && entry->second.scope == scope ? entry : entries.end();
@@ -67,13 +78,11 @@ struct SenpTextResourceStore::Impl {
 	}
 	void Clear(Entry& entry) noexcept {
 		bytes -= entry.size; allocated -= entry.pages.size() * kChunkBytes;
-		const auto owner = owners.find(Key(entry.scope));
-		if (owner != owners.end()) {
-			owner->second.allocated -= entry.pages.size() * kChunkBytes;
-			if (!owner->second.resources && !owner->second.allocated) owners.erase(owner);
-		}
+		entry.owner->second.allocated -= entry.pages.size() * kChunkBytes;
 		entry.pages.clear(); entry.size = 0;
 	}
+public:
+	Impl() = default;
 };
 
 SenpTextResourceStore::SenpTextResourceStore() : m_impl(std::make_unique<Impl>()) {}
@@ -85,14 +94,23 @@ TextResourceCreated SenpTextResourceStore::Create(TextResourceScope scope)
 	if (!Valid(scope)) return {};
 	if (self.entries.size() == kResources || self.next == (std::numeric_limits<std::uint64_t>::max)())
 		return { TextResourceResult::LimitReached, {} };
-	// The owner node is an allocation too: prepare it before any counter moves.
-	auto owner = self.owners.find(Impl::Key(scope));
-	if (owner == self.owners.end()) owner = self.owners.emplace(Impl::Key(scope), Impl::OwnerUsage{}).first;
+	auto handle = L"text:" + std::to_wstring(self.instance) + L":" + std::to_wstring(self.next);
+	const auto [owner, inserted] = self.owners.try_emplace(Impl::Key(scope));
 	if (owner->second.resources == kOwnerResources) return { TextResourceResult::LimitReached, {} };
-	TextResourceCreated result{ TextResourceResult::Accepted, L"text:" + std::to_wstring(self.instance) + L":" + std::to_wstring(self.next++) };
-	self.entries.emplace(result.handle, Impl::Entry{ std::move(scope) });
+	// Reserve both nodes before publishing a handle or advancing a counter.
+	// A throwing entry allocation must not strand an empty owner record.
+	try {
+		if (!self.entries.try_emplace(handle, std::move(scope), owner).second) {
+			if (inserted) self.owners.erase(owner);
+			return { TextResourceResult::LimitReached, {} };
+		}
+	} catch (const std::exception&) {
+		if (inserted) self.owners.erase(owner);
+		throw;
+	}
+	++self.next;
 	++owner->second.resources;
-	return result;
+	return { TextResourceResult::Accepted, std::move(handle) };
 }
 TextResourceResult SenpTextResourceStore::Append(const TextResourceScope& scope, std::wstring_view handle,
 	std::size_t offset, std::string_view bytes)
@@ -107,9 +125,9 @@ TextResourceResult SenpTextResourceStore::Append(const TextResourceScope& scope,
 	if (bytes.empty() || bytes.size() > kChunkBytes) return TextResourceResult::Invalid;
 	const auto pages = (entry.size + bytes.size() + kChunkBytes - 1) / kChunkBytes;
 	const auto additional = pages - entry.pages.size();
-	const auto owner = self.owners.find(Impl::Key(scope));
+	const auto owner = entry.owner;
 	if (bytes.size() > kResourceBytes - entry.size || additional * kChunkBytes > kTotalBytes - self.allocated
-		|| owner == self.owners.end() || additional * kChunkBytes > kOwnerBytes - owner->second.allocated) {
+		|| additional * kChunkBytes > kOwnerBytes - owner->second.allocated) {
 		Impl::Finish(entry, TextResourceEnd::LimitExceeded); return TextResourceResult::LimitReached;
 	}
 	// Prepare all allocations before changing bytes or ownership counters.
@@ -145,25 +163,26 @@ TextResourceChunk SenpTextResourceStore::Read(const TextResourceScope& scope, st
 	std::size_t offset, std::size_t count) const
 {
 	const auto& self = *m_impl;
-	TextResourceChunk result;
-	if (self.closed) { result.result = TextResourceResult::Closed; result.state = TextResourceState::Closed; return result; }
+	if (self.closed) return { TextResourceResult::Closed, TextResourceState::Closed, TextResourceEnd::None, {}, 0, 0, 0, {} };
 	const auto found = self.entries.find(handle);
-	if (found == self.entries.end() || found->second.scope != scope) { result.result = TextResourceResult::NotFound; return result; }
+	if (found == self.entries.end() || found->second.scope != scope)
+		return TextResourceChunk::Refused(TextResourceResult::NotFound, {}, 0);
 	const auto& entry = found->second;
-	result.handle = found->first; result.revision = entry.scope.revision;
-	result.state = entry.state; result.end = entry.end; result.length = entry.size; result.offset = offset;
-	if (entry.state == TextResourceState::Expired) { result.result = TextResourceResult::Expired; return result; }
-	if (!count || count > kChunkBytes || offset > entry.size) return result;
-	result.result = TextResourceResult::Accepted;
-	result.bytes.resize((std::min)(count, entry.size - offset));
+	const auto receipt = [&](TextResourceResult status, std::string bytes) {
+		return TextResourceChunk{ status, entry.state, entry.end, found->first, entry.scope.Revision(),
+			offset, entry.size, std::move(bytes) };
+	};
+	if (entry.state == TextResourceState::Expired) return receipt(TextResourceResult::Expired, {});
+	if (!count || count > kChunkBytes || offset > entry.size) return receipt(TextResourceResult::Invalid, {});
+	std::string bytes((std::min)(count, entry.size - offset), '\0');
 	std::size_t copied{};
-	while (copied < result.bytes.size()) {
+	while (copied < bytes.size()) {
 		const auto position = offset + copied;
-		const auto size = (std::min)(result.bytes.size() - copied, kChunkBytes - position % kChunkBytes);
-		std::copy_n(entry.pages[position / kChunkBytes]->data() + position % kChunkBytes, size, result.bytes.data() + copied);
+		const auto size = (std::min)(bytes.size() - copied, kChunkBytes - position % kChunkBytes);
+		std::copy_n(entry.pages[position / kChunkBytes]->data() + position % kChunkBytes, size, bytes.data() + copied);
 		copied += size;
 	}
-	return result;
+	return receipt(TextResourceResult::Accepted, std::move(bytes));
 }
 TextResourceResult SenpTextResourceStore::Expire(const TextResourceScope& scope, std::wstring_view handle) noexcept
 {
@@ -180,10 +199,11 @@ TextResourceResult SenpTextResourceStore::Release(const TextResourceScope& scope
 	if (self.closed) return TextResourceResult::Closed;
 	auto found = self.Find(scope, handle);
 	if (found == self.entries.end()) return TextResourceResult::NotFound;
-	const auto owner = self.owners.find(Impl::Key(scope));
-	if (owner != self.owners.end() && owner->second.resources) --owner->second.resources;
-	// Clear erases the owner node once both counters reach zero.
-	self.Clear(found->second); self.entries.erase(found); return TextResourceResult::Accepted;
+	const auto owner = found->second.owner;
+	self.Clear(found->second);
+	self.entries.erase(found);
+	if (--owner->second.resources == 0) self.owners.erase(owner);
+	return TextResourceResult::Accepted;
 }
 void SenpTextResourceStore::Close() noexcept
 {
@@ -194,14 +214,15 @@ TextResourceUsage SenpTextResourceStore::Usage() const noexcept
 	const auto& self = *m_impl; return { self.entries.size(), self.bytes, self.allocated, self.closed };
 }
 
-TextDecodedChunk SenpTextResourceDecoder::Decode(std::size_t offset, std::string_view bytes, bool final)
+TextDecodedChunk SenpTextResourceDecoder::Decode(std::size_t offset, std::string_view bytes, bool endOfInput)
 {
 	if (m_closed) return { TextDecodeResult::Closed, {} };
 	if (offset != m_offset) return { TextDecodeResult::Stale, {} };
 	if (bytes.size() > SenpTextResourceStore::kChunkBytes) return {};
 	if (bytes.size() > SenpTextResourceStore::kResourceBytes - m_offset) { Close(); return { TextDecodeResult::LimitReached, {} }; }
 	std::string input = m_pending; input.append(bytes);
-	TextDecodedChunk result{ TextDecodeResult::Accepted, {} }; result.text.reserve(input.size());
+	std::wstring text;
+	text.reserve(input.size());
 	bool previousCr = m_previousCr;
 	std::size_t cursor{};
 	while (cursor < input.size()) {
@@ -215,7 +236,7 @@ TextDecodedChunk SenpTextResourceDecoder::Decode(std::size_t offset, std::string
 			invalid |= unit < 0x80 || unit > 0xbf || (i == 1 && ((lead == 0xe0 && unit < 0xa0)
 				|| (lead == 0xed && unit > 0x9f) || (lead == 0xf0 && unit < 0x90) || (lead == 0xf4 && unit > 0x8f)));
 		}
-		if (invalid || (available < length && final)) { Close(); return { TextDecodeResult::InvalidUtf8, {} }; }
+		if (invalid || (available < length && endOfInput)) { Close(); return { TextDecodeResult::InvalidUtf8, {} }; }
 		if (available < length) break;
 		std::uint32_t point = length == 1 ? lead : lead & (0x7f >> length);
 		for (std::size_t i = 1; i < length; ++i) point = (point << 6) | (static_cast<unsigned char>(input[cursor + i]) & 0x3f);
@@ -228,13 +249,13 @@ TextDecodedChunk SenpTextResourceDecoder::Decode(std::size_t offset, std::string
 		else if ((point >= 0x80 && point <= 0x9f) || point == 0x61c || point == 0x200e || point == 0x200f
 			|| (point >= 0x202a && point <= 0x202e) || (point >= 0x2066 && point <= 0x2069)
 			|| point == 0x2028 || point == 0x2029) point = 0xfffd;
-		if (point <= 0xffff) result.text.push_back(static_cast<wchar_t>(point));
-		else { point -= 0x10000; result.text.push_back(static_cast<wchar_t>(0xd800 + (point >> 10)));
-			result.text.push_back(static_cast<wchar_t>(0xdc00 + (point & 0x3ff))); }
+		if (point <= 0xffff) text.push_back(static_cast<wchar_t>(point));
+		else { point -= 0x10000; text.push_back(static_cast<wchar_t>(0xd800 + (point >> 10)));
+			text.push_back(static_cast<wchar_t>(0xdc00 + (point & 0x3ff))); }
 	}
 	m_pending = input.substr(cursor); m_previousCr = previousCr; m_offset += bytes.size();
-	if (final) Close();
-	return result;
+	if (endOfInput) Close();
+	return { TextDecodeResult::Accepted, std::move(text) };
 }
 void SenpTextResourceDecoder::Close() noexcept { m_closed = true; m_pending.clear(); }
 

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "theme/CThemeService.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/scm/GitDiffModel.h"
 #include "workbench/scm/GitHistoryModel.h"
@@ -33,7 +34,7 @@ struct RemoteSessionSnapshot;
 
 namespace workbench::scm {
 
-struct GitOutputSink;
+class GitOutputSink;
 
 //! Native UI services for a verified Linux repository. These callbacks run
 //! on the owning UI thread. None of them may resolve paths on Windows.
@@ -62,7 +63,7 @@ enum class EScmWheelRoute : unsigned char {
 	return bounds.top <= y && y < bounds.bottom;
 }
 
-//! Resolves the SCM frame's semantic wheel owner without touching HWND state.
+//! Resolves the SCM frame's semantic wheel owner without touching native window state.
 //! The native window uses the same result to route headers to their sibling list
 //! and to terminate every non-scrollable state explicitly.
 [[nodiscard]] constexpr EScmWheelRoute ResolveScmWheelRoute(
@@ -127,7 +128,7 @@ public:
 	CScmWorkbenchTool(const CScmWorkbenchTool&) = delete;
 	CScmWorkbenchTool& operator=(const CScmWorkbenchTool&) = delete;
 
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
@@ -199,18 +200,18 @@ public:
 	//! together. Upstream clears it after a successful commit
 	//! (`repository.inputBox.value = ''`), which is the only caller here.
 	void SetCommitMessage(std::wstring value);
-	[[nodiscard]] HWND GetHwnd() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept;
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
 	//! Paints the commit box's placeholder, which `EM_SETCUEBANNER` cannot:
 	//! that message is documented for single-line edit controls only, and
 	//! upstream's box grows to `scm.inputMaxLineCount` lines.
-	static LRESULT CALLBACK InputSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
-	static LRESULT CALLBACK ListSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
+	static LRESULT CALLBACK InputSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
+	static LRESULT CALLBACK ListSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
 
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;

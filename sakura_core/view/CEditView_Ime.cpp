@@ -24,9 +24,11 @@
 #include "StdAfx.h"
 #include "CEditView.h"
 #include <algorithm>
+#include <cwchar>
 #include "charset/CShiftJis.h"
 #include "doc/CEditDoc.h"
 #include "window/CEditWnd.h"
+#include "util/os.h"
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                           IME                               //
@@ -38,28 +40,11 @@
 */
 bool CEditView::IsImeON( void )
 {
-	bool bRet;
-	HIMC	hIme;
-	DWORD	conv, sent;
-
-	//	From here Nov. 26, 2006 genta
-	hIme = ImmGetContext( GetHwnd() );
-	if( ImmGetOpenStatus( hIme ) != FALSE ){
-		ImmGetConversionStatus( hIme, &conv, &sent );
-		if(( conv & IME_CMODE_NOCONVERSION ) == 0 ){
-			bRet = true;
-		}
-		else {
-			bRet = false;
-		}
-	}
-	else {
-		bRet = false;
-	}
-	ImmReleaseContext( GetHwnd(), hIme );
-	//	To here Nov. 26, 2006 genta
-
-	return bRet;
+	const cxx::InputMethodContext input(GetHwnd());
+	DWORD conversion = 0;
+	DWORD sentence = 0;
+	return input.IsOpen() && ::ImmGetConversionStatus(input.Get(), &conversion, &sentence)
+		&& (conversion & IME_CMODE_NOCONVERSION) == 0;
 }
 
 /* IME編集エリアの位置を変更 */
@@ -72,19 +57,12 @@ void CEditView::SetIMECompFormPos( void )
 	// composition window position.
 	//
 	//
-	HIMC hIMC = ::ImmGetContext( GetHwnd() );
-	if ( hIMC ){
-		if ( ::ImmGetOpenStatus( hIMC ) ){
-			POINT point;
-			::GetCaretPos( &point );
-			COMPOSITIONFORM CompForm;
-			CompForm.dwStyle = CFS_POINT;
-			CompForm.ptCurrentPos.x = (long) point.x;
-			CompForm.ptCurrentPos.y = (long) point.y + GetCaret().GetCaretSize().cy - GetTextMetrics().GetHankakuHeight();
-			::ImmSetCompositionWindow( hIMC, &CompForm );
-		}
-		::ImmReleaseContext( GetHwnd() , hIMC );
-	}
+	const cxx::InputMethodContext input(GetHwnd());
+	COMPOSITIONFORM form{};
+	if (!input.IsOpen() || !::GetCaretPos(&form.ptCurrentPos)) return;
+	form.dwStyle = CFS_POINT;
+	form.ptCurrentPos.y += GetCaret().GetCaretSize().cy - GetTextMetrics().GetHankakuHeight();
+	::ImmSetCompositionWindow(input.Get(), &form);
 }
 
 /* IME編集エリアの表示フォントを変更 */
@@ -97,11 +75,11 @@ void CEditView::SetIMECompFormFont( void )
 	// composition window position.
 	//
 	//
-	HIMC	hIMC = ::ImmGetContext( GetHwnd() );
-	if ( hIMC ){
-		::ImmSetCompositionFont( hIMC, const_cast<LOGFONT *>(&(GetEditWnd().GetLogfont())) );
+	const cxx::InputMethodContext input(GetHwnd());
+	if (input.Get()) {
+		auto font = Frame().GetLogfont();
+		::ImmSetCompositionFont(input.Get(), &font);
 	}
-	::ImmReleaseContext( GetHwnd() , hIMC );
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -255,17 +233,15 @@ LRESULT CEditView::SetReconvertStruct(PRECONVERTSTRING pReconv, bool bDocumentFe
 		nInsertCompLen = (int)wcslen(m_szComposition);
 		if( 0 == nInsertCompLen ){
 			// 2回呼ばれるので、m_szCompositionに覚えておく
-			HWND hwnd = GetHwnd();
-			HIMC hIMC = ::ImmGetContext( hwnd );
-			if( !hIMC ){
+			const cxx::InputMethodContext input(GetHwnd());
+			if (!input.Get()) {
 				return 0;
 			}
 			wmemset(m_szComposition, L'\0', int(std::size(m_szComposition)));
-			LONG immRet = ::ImmGetCompositionString(hIMC, GCS_COMPSTR, m_szComposition, int(std::size(m_szComposition)));
+			LONG immRet = ::ImmGetCompositionString(input.Get(), GCS_COMPSTR, m_szComposition, int(std::size(m_szComposition)));
 			if( immRet == IMM_ERROR_NODATA || immRet == IMM_ERROR_GENERAL ){
 				m_szComposition[0] = L'\0';
 			}
-			::ImmReleaseContext( hwnd, hIMC );
 			nInsertCompLen = (int)wcslen(m_szComposition);
 		}
 	}
@@ -275,30 +251,12 @@ LRESULT CEditView::SetReconvertStruct(PRECONVERTSTRING pReconv, bool bDocumentFe
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 	//行の中で再変換のAPIにわたすとする文字列の長さ
-	int         cbReconvLenWithNull; // byte
-	DWORD       dwReconvTextLen;    // CHARs
-	DWORD       dwReconvTextInsLen; // CHARs
-	DWORD       dwCompStrOffset;    // byte
-	DWORD       dwCompStrLen;       // CHARs
-	DWORD       dwInsByteCount = 0; // byte
-	const void* pszReconv; 
-	const void* pszInsBuffer;
+	const auto dwReconvTextInsLen = static_cast<DWORD>(nReconvLen + nInsertCompLen);
+	const auto cbReconvLenWithNull = (dwReconvTextInsLen + 1) * sizeof(wchar_t);
+	const auto prefixLength = static_cast<size_t>(ptSelect.x - nReconvIndex);
+	const auto dwCompStrOffset = static_cast<DWORD>(prefixLength * sizeof(wchar_t));
+	const auto dwCompStrLen = static_cast<DWORD>(nSelectedLen + nInsertCompLen);
 
-	const WCHAR* pszCompInsStr = L"";
-	int nCompInsStr   = 0;
-	if( nInsertCompLen ){
-		pszCompInsStr = m_szComposition;
-		nCompInsStr   = (int)wcslen( pszCompInsStr );
-	}
-	dwInsByteCount      = nCompInsStr * sizeof(wchar_t);
-	dwReconvTextLen     = nReconvLen;
-	dwReconvTextInsLen  = dwReconvTextLen + nCompInsStr;                 //reconv文字列長。文字単位。
-	cbReconvLenWithNull = (dwReconvTextInsLen + 1) * sizeof(wchar_t);    //reconvデータ長。バイト単位。
-	dwCompStrOffset     = (Int)(ptSelect.x - nReconvIndex) * sizeof(wchar_t);    //compオフセット。バイト単位。
-	dwCompStrLen        = nSelectedLen + nCompInsStr;                            //comp文字列長。文字単位。
-	pszReconv           = reinterpret_cast<const void*>(pLine + nReconvIndex);   //reconv文字列へのポインタ。
-	pszInsBuffer        = pszCompInsStr;
-	
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                        構造体設定                           //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -313,7 +271,7 @@ LRESULT CEditView::SetReconvertStruct(PRECONVERTSTRING pReconv, bool bDocumentFe
 			return 0;
 		}
 		else if( 0 == dwOrgSize ){
-			pReconv->dwSize = sizeof(*pReconv) + cbReconvLenWithNull;
+			pReconv->dwSize = static_cast<DWORD>(sizeof(*pReconv) + cbReconvLenWithNull);
 		}
 		pReconv->dwVersion         = 0;
 		pReconv->dwStrLen          = dwReconvTextInsLen;	//文字単位
@@ -324,25 +282,19 @@ LRESULT CEditView::SetReconvertStruct(PRECONVERTSTRING pReconv, bool bDocumentFe
 		pReconv->dwTargetStrOffset = dwCompStrOffset;	//バイト単位
 		
 		// 2004.01.28 Moca ヌル終端の修正
-		WCHAR* p = (WCHAR*)(pReconv + 1);
-		if( dwInsByteCount ){
-			// カーソル位置に、入力中IMEデータを挿入
-			CHAR* pb = (CHAR*)p;
-			CopyMemory(pb, pszReconv, dwCompStrOffset);
-			pb += dwCompStrOffset;
-			CopyMemory(pb, pszInsBuffer, dwInsByteCount);
-			pb += dwInsByteCount;
-			CopyMemory(pb, ((char*)pszReconv) + dwCompStrOffset,
-				dwReconvTextLen*sizeof(wchar_t) - dwCompStrOffset);
-		}else{
-			CopyMemory(p, pszReconv, cbReconvLenWithNull - sizeof(wchar_t));
+		// The payload immediately follows RECONVERTSTRING. Keep offsets in
+		// UTF-16 units until writing the IME's byte-oriented header above.
+		auto* const p = reinterpret_cast<wchar_t*>(pReconv + 1);
+		const auto* const text = pLine + nReconvIndex;
+		if (nInsertCompLen) {
+			std::wmemcpy(p, text, prefixLength);
+			std::wmemcpy(p + prefixLength, m_szComposition, nInsertCompLen);
+			std::wmemcpy(p + prefixLength + nInsertCompLen, text + prefixLength, nReconvLen - prefixLength);
+		} else {
+			std::wmemcpy(p, text, nReconvLen);
 		}
 		// \0があると応答なしになることがある
-		for( DWORD i = 0; i < dwReconvTextInsLen; i++ ){
-			if( p[i] == 0 ){
-				p[i] = L' ';
-			}
-		}
+		std::replace(p, p + dwReconvTextInsLen, L'\0', L' ');
 		p[dwReconvTextInsLen] = L'\0';
 	}
 	

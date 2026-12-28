@@ -41,8 +41,8 @@ enum class EFrameCoordinatorRuntimeStatus : std::uint8_t {
 };
 
 struct FrameCoordinatorRuntimeResult {
-	EFrameCoordinatorRuntimeStatus status = EFrameCoordinatorRuntimeStatus::Invalid;
-	EFrameCoordinatorRuntimeState state = EFrameCoordinatorRuntimeState::Failed;
+	const EFrameCoordinatorRuntimeStatus status = EFrameCoordinatorRuntimeStatus::Invalid;
+	const EFrameCoordinatorRuntimeState state = EFrameCoordinatorRuntimeState::Failed;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -55,34 +55,34 @@ struct FrameCoordinatorRuntimeOptions {
 	// This bounds Register/Close/Request/Reset commands.  Request commands are
 	// replaced in place for the same surface, so the queue is latest-only per
 	// surface while remaining globally bounded.
-	std::size_t maxControlQueueDepth = 64;
+	const std::size_t maxControlQueueDepth = 64;
 	// CPU work is pulled by a bounded worker pool.  The owner never invokes
 	// consumer code, so one slow surface cannot stall scheduling or teardown.
-	std::size_t maxCpuWorkQueueDepth = 64;
+	const std::size_t maxCpuWorkQueueDepth = 64;
 	// Software publication is deliberately bounded per explicit tick.  No
 	// periodic timer is created by this runtime.
-	std::size_t maxPublicationsPerTick = 64;
+	const std::size_t maxPublicationsPerTick = 64;
 	// Native presentation resources are created and destroyed on the same owner
 	// thread as the coordinator. A null target is a valid GDI-fallback bridge;
 	// it never creates or attaches an empty DirectComposition swapchain.
-	FramePresentationOwnerOptions presentationOwner{};
+	const FramePresentationOwnerOptions presentationOwner{};
 	// Cadence is supplied by the event/compositor source. The runtime records
 	// the selected interval but never creates a timer or waits for it.
-	FrameCadenceInput cadence{};
+	const FrameCadenceInput cadence{};
 	// Owner-path admission limits. Interactive work is promoted to the
 	// reserved lane when it reaches the publication boundary.
-	FrameBackpressureOptions backpressure{};
+	const FrameBackpressureOptions backpressure{};
 };
 
 struct FrameGdiSurfaceCommit final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t requestId = 0;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	bool visible = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t requestId = 0;
+	const std::uint32_t width = 0;
+	const std::uint32_t height = 0;
+	const bool visible = false;
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
@@ -98,12 +98,12 @@ struct FrameGdiSurfaceCommit final {
 //! rendered the immutable cohort; the owner then performs one nonblocking
 //! Present1(DXGI_PRESENT_DO_NOT_WAIT) attempt for this surface.
 struct FrameNativePresentationRequest final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t displayEpoch = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t requestId = 0;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t displayEpoch = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t requestId = 0;
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
@@ -114,19 +114,19 @@ struct FrameNativePresentationRequest final {
 };
 
 struct FrameCoordinatorRuntimeSnapshot {
-	EFrameCoordinatorRuntimeState state = EFrameCoordinatorRuntimeState::Failed;
-	bool closeRequested = false;
-	bool ownerThreadRunning = false;
-	std::size_t controlQueueDepth = 0;
-	std::size_t cpuWorkQueueDepth = 0;
-	bool publicationPending = false;
-	bool tickPending = false;
-	std::uint64_t requestedTickCount = 0;
-	std::uint64_t processedTickCount = 0;
-	std::uint64_t replacedPublications = 0;
-	std::uint64_t processedDeviceFailures = 0;
-	EFramePresentationOwnerState presentationState = EFramePresentationOwnerState::Created;
-	std::uint64_t presentationDeviceEpoch = 0;
+	const EFrameCoordinatorRuntimeState state = EFrameCoordinatorRuntimeState::Failed;
+	const bool closeRequested = false;
+	const bool ownerThreadRunning = false;
+	const std::size_t controlQueueDepth = 0;
+	const std::size_t cpuWorkQueueDepth = 0;
+	const bool publicationPending = false;
+	const bool tickPending = false;
+	const std::uint64_t requestedTickCount = 0;
+	const std::uint64_t processedTickCount = 0;
+	const std::uint64_t replacedPublications = 0;
+	const std::uint64_t processedDeviceFailures = 0;
+	const EFramePresentationOwnerState presentationState = EFramePresentationOwnerState::Created;
+	const std::uint64_t presentationDeviceEpoch = 0;
 };
 
 class FrameCoordinatorRuntime final {
@@ -207,8 +207,9 @@ public:
 	[[nodiscard]] std::optional<FrameWorkTicket> TakeCpuWork() noexcept;
 	[[nodiscard]] std::shared_ptr<const FrameCommitCohort> TakePublication() noexcept;
 
-	// BeginClose only changes the close state and wakes the owner.  It never
-	// joins.  Call Wait from an external owner/finalizer to join deterministically.
+	// BeginClose stops admission and retires queued payloads outside the lock.
+	// It never joins. An external owner must Wait even on a failed runtime:
+	// both Stopped and Failed are terminal only after owner-side cleanup.
 	[[nodiscard]] FrameCoordinatorRuntimeResult BeginClose() noexcept;
 	[[nodiscard]] FrameCoordinatorRuntimeResult Wait() noexcept;
 
@@ -227,17 +228,10 @@ public:
 	[[nodiscard]] FrameBackpressureSnapshot Backpressure() const noexcept;
 
 private:
-	// Kept visible to the translation-unit helpers that implement the owner
-	// loop.  The pointed-to state is never exposed by the public API.
-	public:
-	struct Shared;
-
-	private:
-	static void OwnerMain(const std::shared_ptr<Shared>& shared) noexcept;
-
+	class Shared;
 	std::shared_ptr<Shared> m_shared;
 	std::thread m_ownerThread;
-	mutable std::mutex m_joinMutex;
+	std::mutex m_joinMutex;
 };
 
 } // namespace workbench::rendering

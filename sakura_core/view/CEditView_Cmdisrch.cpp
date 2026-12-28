@@ -35,14 +35,7 @@
 		SHIFT+文字の後でSPACEを入力するようなケースで
 		SHIFTの解放が遅れても文字が入らなくなることを防ぐため．
 */
-void CEditView::TranslateCommand_isearch(
-	EFunctionCode&	nCommand,
-	[[maybe_unused]] bool&			bRedraw,
-	LPARAM&			lparam1,
-	[[maybe_unused]] LPARAM&			lparam2,
-	[[maybe_unused]] LPARAM&			lparam3,
-	[[maybe_unused]] LPARAM&			lparam4
-)
+void CEditView::TranslateCommand_isearch(EFunctionCode& nCommand, cxx::WindowMessage::Long& lparam1)
 {
 	if (m_nISearchMode <= SEARCH_NONE )
 		return;
@@ -91,14 +84,7 @@ void CEditView::TranslateCommand_isearch(
 
 	@date 2005.01.10 genta 各コマンドに入っていた処理を1カ所に移動
 */
-bool CEditView::ProcessCommand_isearch(
-	int	nCommand,
-	[[maybe_unused]] bool	bRedraw,
-	LPARAM	lparam1,
-	[[maybe_unused]] LPARAM	lparam2,
-	[[maybe_unused]] LPARAM	lparam3,
-	[[maybe_unused]] LPARAM	lparam4
-)
+bool CEditView::ProcessCommand_isearch(EFunctionCode nCommand, cxx::WindowMessage::Long lparam1)
 {
 	switch( nCommand ){
 		//	検索文字列の変更操作
@@ -111,7 +97,7 @@ bool CEditView::ProcessCommand_isearch(
 			return true;
 
 		case F_ISEARCH_ADD_STR:
-			ISearchExec((LPCWSTR)lparam1);
+			ISearchExec(cxx::WindowMessage::BorrowedText(lparam1));
 			return true;
 
 		//	検索モードへの移行
@@ -156,9 +142,7 @@ void CEditView::ISearchEnter( ESearchMode mode, ESearchDirection direction)
 		//再実行
 		m_nISearchDirection =  direction;
 		
-		if ( m_bISearchFirst ){
-			m_bISearchFirst = false;
-		}
+		m_bISearchFirst = false;
 		//ちょっと修正
 		ISearchExec(true);
 
@@ -168,12 +152,10 @@ void CEditView::ISearchEnter( ESearchMode mode, ESearchDirection direction)
 		if(GetSelectionInfo().IsTextSelected())	
 			GetSelectionInfo().DisableSelectArea( true );
 
-		m_sCurSearchOption = GetDllShareData().m_Common.m_sSearch.m_sSearchOption;
+		m_sCurSearchOption = ViewSettings().m_sSearch.m_sSearchOption;
 		switch( mode ) {
 			case SEARCH_NORMAL: // 通常インクリメンタルサーチ
-				m_sCurSearchOption.bRegularExp = false;
-				m_sCurSearchOption.bLoHiCase = false;
-				m_sCurSearchOption.bWordOnly = false;
+				m_sCurSearchOption.Reset();
 				//SendStatusMessage(L"I-Search: ");
 				break;
 			case SEARCH_REGEXP: // 正規表現インクリメンタルサーチ
@@ -182,8 +164,7 @@ void CEditView::ISearchEnter( ESearchMode mode, ESearchDirection direction)
 					SendStatusMessage(LS(STR_EDITVWISRCH_REGEX));
 					return;
 				}
-				m_sCurSearchOption.bRegularExp = true;
-				m_sCurSearchOption.bLoHiCase = false;
+				m_sCurSearchOption = m_sCurSearchOption.ForIncrementalRegex();
 				//SendStatusMessage(L"[RegExp] I-Search: ");
 				break;
 			case SEARCH_MIGEMO: // MIGEMOインクリメンタルサーチ
@@ -206,8 +187,7 @@ void CEditView::ISearchEnter( ESearchMode mode, ESearchDirection direction)
 				}
 				m_pcmigemo->migemo_load_all();
 				if (m_pcmigemo->migemo_is_enable()) {
-					m_sCurSearchOption.bRegularExp = true;
-					m_sCurSearchOption.bLoHiCase = false;
+					m_sCurSearchOption = m_sCurSearchOption.ForIncrementalRegex();
 					//SendStatusMessage(L"[MIGEMO] I-Search: ");
 				}else{
 					WarningBeep();
@@ -257,9 +237,10 @@ void CEditView::ISearchExit()
 	if( m_strCurSearchKey.size() < _MAX_PATH ){
 		CSearchKeywordManager().AddToSearchKeyArr( m_strCurSearchKey.c_str() );
 	}
-	m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
-	GetDllShareData().m_Common.m_sSearch.m_sSearchOption = m_sCurSearchOption;
-	GetEditWnd().m_cToolbar.AcceptSharedSearchKey();
+	auto& settings = Frame().GetShareData()->EditCommonSettings().m_sSearch;
+	m_nCurSearchKeySequence = settings.m_nSearchKeySequence;
+	settings.m_sSearchOption = m_sCurSearchOption;
+	Frame().m_cToolbar.AcceptSharedSearchKey();
 	m_nISearchDirection = SEARCH_BACKWARD;
 	m_nISearchMode = SEARCH_NONE;
 
@@ -354,7 +335,9 @@ void CEditView::ISearchExec(bool bNext)
 		return ;
 	}
 	
-	ISearchWordMake();
+	// An incomplete expression is a miss for this input step. Keep history
+	// and wrap handling, but do not scan the document with an invalid pattern.
+	const bool compiled = ISearchWordMake();
 	
 	CLayoutInt	nLine(0);
 	CLayoutInt	nIdx1(0);
@@ -420,13 +403,13 @@ void CEditView::ISearchExec(bool bNext)
 
 	CLayoutRange sMatchRange;
 
-	int nSearchResult = m_pcEditDoc->m_cLayoutMgr.SearchWord(
+	const int nSearchResult = compiled ? m_pcEditDoc->m_cLayoutMgr.SearchWord(
 		nLine,						// 検索開始レイアウト行
 		nIdx,						// 検索開始データ位置
 		m_nISearchDirection,		// 検索方向
 		&sMatchRange,				// マッチレイアウト範囲
 		m_sSearchPattern
-	);
+	) : 0;
 	if( nSearchResult == 0 ){
 		/*検索結果がない*/
 		msg.AppendString(LS(STR_EDITVWISRCH_NOMATCH));
@@ -450,7 +433,7 @@ void CEditView::ISearchExec(bool bNext)
 		m_sISearchHistory[m_nISearchHistoryCount] = sMatchRange;
 	}
 
-	m_bCurSrchKeyMark = true;
+	m_bCurSrchKeyMark = compiled;
 
 	Redraw();	
 	SendStatusMessage(msg.GetStringPtr());
@@ -469,15 +452,12 @@ void CEditView::ISearchBack(void) {
 		size_t l = m_strCurSearchKey.size();
 		if (l > 0 ){
 			//最後の文字の一つ前
-			wchar_t* p = (wchar_t*)CNativeW::GetCharPrev( m_strCurSearchKey.c_str(), l, &m_strCurSearchKey.c_str()[l] );
+			const auto* p = CNativeW::GetCharPrev( m_strCurSearchKey.c_str(), l, &m_strCurSearchKey.c_str()[l] );
 			size_t new_len = p - m_strCurSearchKey.c_str();
 			m_strCurSearchKey.resize( new_len );
 			//m_szCurSrchKey[l-1] = '\0';
 
-			if ( new_len > 0 ) 
-				ISearchWordMake();
-			else
-				m_bCurSrchKeyMark = false;
+			m_bCurSrchKeyMark = new_len > 0 && ISearchWordMake();
 
 		}else{
 			WarningBeep();
@@ -507,25 +487,16 @@ void CEditView::ISearchBack(void) {
 }
 
 //!	入力文字から、検索文字を生成する。
-void CEditView::ISearchWordMake(void)
+bool CEditView::ISearchWordMake()
 {
-	switch ( m_nISearchMode ) {
-	case SEARCH_NORMAL: // 通常インクリメンタルサーチ
-	case SEARCH_REGEXP: // 正規表現インクリメンタルサーチ
-		m_sSearchPattern.SetPattern(this->GetHwnd(), m_strCurSearchKey.c_str(), m_strCurSearchKey.size(), m_sCurSearchOption, &m_CurRegexp);
-		break;
-	case SEARCH_MIGEMO: // MIGEMOインクリメンタルサーチ
-		{
-			//migemoで捜す
-			std::wstring strMigemoWord = m_pcmigemo->migemo_query_w(m_strCurSearchKey.c_str());
-			
-			/* 検索パターンのコンパイル */
-			const wchar_t* p = strMigemoWord.c_str();
-			m_sSearchPattern.SetPattern(this->GetHwnd(), p, (int)strMigemoWord.size(), m_sCurSearchOption, &m_CurRegexp);
-		}
-		break;
+	switch (m_nISearchMode) {
+	case SEARCH_NORMAL:
+	case SEARCH_REGEXP:
+		return CompileCurrentSearchPattern();
+	case SEARCH_MIGEMO:
+		return CompileSearchPattern(m_pcmigemo->migemo_query_w(m_strCurSearchKey.c_str()));
 	default:
-		break;
+		return false;
 	}
 }
 

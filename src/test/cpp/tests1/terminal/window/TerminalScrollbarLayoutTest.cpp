@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include "terminal/window/TerminalScrollbarLayout.h"
+#include "terminal/presentation/TerminalScrollbarLayout.h"
 
 namespace terminal {
 namespace {

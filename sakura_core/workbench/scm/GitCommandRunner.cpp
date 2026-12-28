@@ -41,13 +41,6 @@ bool HasCoreFsmonitorOverride(const std::vector<std::wstring>& arguments) noexce
 	return false;
 }
 
-GitExecutionResult Terminal(EGitExecutionStatus status)
-{
-	GitExecutionResult result;
-	result.status = status;
-	return result;
-}
-
 EGitExecutionStatus MapStatus(platform::process::EBoundedProcessStatus status) noexcept
 {
 	switch (status) {
@@ -68,11 +61,6 @@ EGitExecutionStatus MapStatus(platform::process::EBoundedProcessStatus status) n
 std::wstring QuoteGitArgument(std::wstring_view value)
 {
 	return platform::process::QuoteWindowsArgument(value);
-}
-
-std::wstring BuildGitCommandLine(std::wstring_view executable, const std::vector<std::wstring>& arguments)
-{
-	return platform::process::BuildWindowsCommandLine(executable, arguments);
 }
 
 std::vector<std::wstring> BuildEffectiveGitArguments(const GitExecutionRequest& request)
@@ -117,9 +105,9 @@ bool IsExecutableGitRequest(const GitExecutionRequest& request) noexcept
 
 GitExecutionResult RunGit(const GitExecutionRequest& request, HANDLE stop)
 {
-	if (!IsExecutableGitRequest(request)) return Terminal(EGitExecutionStatus::InvalidRequest);
+	if (!IsExecutableGitRequest(request)) return {};
 	const auto executable = ResolveGitExecutable();
-	if (executable.empty()) return Terminal(EGitExecutionStatus::GitUnavailable);
+	if (executable.empty()) return GitExecutionResult{ EGitExecutionStatus::GitUnavailable };
 
 	platform::process::BoundedProcessRequest processRequest(
 		executable, request.workingDirectory, BuildEffectiveGitArguments(request));
@@ -132,16 +120,12 @@ GitExecutionResult RunGit(const GitExecutionRequest& request, HANDLE stop)
 	processRequest.SetMaximumStandardOutputBytes(request.maximumOutputBytes);
 	processRequest.SetMaximumStandardErrorBytes(kMaximumGitStandardErrorBytes);
 
-	const auto process = platform::process::RunBoundedProcess(processRequest, stop);
-	GitExecutionResult result;
-	result.status = MapStatus(process.Status());
-	result.exitCode = process.ExitCode();
-	result.standardOutput = process.StandardOutput();
+	auto process = platform::process::RunBoundedProcess(processRequest, stop);
+	std::string error;
 	if (!process.StandardError().empty()) {
-		result.standardError.assign(
-			reinterpret_cast<const char*>(process.StandardError().data()), process.StandardError().size());
+		error.assign(reinterpret_cast<const char*>(process.StandardError().data()), process.StandardError().size());
 	}
-	return result;
+	return { MapStatus(process.Status()), process.ExitCode(), process.TakeStandardOutput(), std::move(error) };
 }
 
 } // namespace workbench::scm

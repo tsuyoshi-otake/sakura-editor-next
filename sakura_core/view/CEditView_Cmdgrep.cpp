@@ -20,17 +20,11 @@
 #include "doc/CEditDoc.h"
 #include "_main/CControlTray.h"
 #include "charset/charcode.h"
-#include "CEditApp.h"
-#include "agent/CGrepAgent.h"
+#include "window/CEditWnd.h"
+#include "cxx/WindowMessage.hpp"
 #include "apiwrap/StdApi.h"
 #include "sakura_rc.h"
 #include <sakura/shareddata/SharedDataCapabilities.h>
-
-[[nodiscard]] bool IsGrepMode() noexcept
-{
-	const auto pcGrepAgent = CEditApp::getInstance()->GetGrepAgent();
-	return pcGrepAgent && pcGrepAgent->m_bGrepMode;
-}
 
 /*!
 	コマンドコードの変換(grep mode時)
@@ -38,17 +32,17 @@
 void CEditView::TranslateCommand_grep(
 	EFunctionCode&	nCommand,
 	[[maybe_unused]] bool&			bRedraw,
-	LPARAM&			lparam1,
-	[[maybe_unused]] LPARAM&			lparam2,
-	[[maybe_unused]] LPARAM&			lparam3,
-	[[maybe_unused]] LPARAM&			lparam4
+	cxx::WindowMessage::Long&			lparam1,
+	[[maybe_unused]] cxx::WindowMessage::Long&			lparam2,
+	[[maybe_unused]] cxx::WindowMessage::Long&			lparam3,
+	[[maybe_unused]] cxx::WindowMessage::Long&			lparam4
 )
 {
-	if (!IsGrepMode())
+	if (!GetDocument()->IsGrepMode())
 		return;
 
 	if( nCommand == F_WCHAR ){
-		const auto searchSettings = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot();
+		const auto searchSettings = legacy::shareddata::OpenSharedDataCapabilities(*Frame().GetShareData()).SearchSettings().Snapshot();
 		//	Jan. 23, 2005 genta 文字判定忘れ
 		if( WCODE::IsLineDelimiter((wchar_t)lparam1, searchSettings.EnablesExtendedEol())
 				&& searchSettings.TagJumpOnReturn() ){

@@ -6,6 +6,7 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "theme/CThemeService.h"
 #include "workbench/explorer/CExplorerTool.h"
 #include "workbench/extensions/CExtensionsWorkbenchTool.h"
@@ -23,6 +24,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 class CDlgFuncList;
@@ -76,7 +78,7 @@ public:
 		const ViewContainerPageHost& host) noexcept = 0;
 	[[nodiscard]] virtual ViewContainerPagePoolDetachResult Detach(
 		std::string_view containerId) noexcept = 0;
-	[[nodiscard]] virtual HWND AttachedHost(std::string_view containerId) const noexcept = 0;
+	[[nodiscard]] virtual cxx::WindowMessage::Handle AttachedHost(std::string_view containerId) const noexcept = 0;
 	[[nodiscard]] virtual bool SupportsLocation(std::string_view containerId,
 		layout::EViewContainerLocation location) const noexcept = 0;
 	[[nodiscard]] virtual std::vector<std::string> PageIds() const = 0;
@@ -93,9 +95,13 @@ public:
 class CViewContainerPages final : public IViewContainerPageHostService {
 public:
 	struct FrameSurfaceProjection final {
-		rendering::FrameSurfaceAdapterSnapshot surface;
-		std::uint32_t width = 1;
-		std::uint32_t height = 1;
+		FrameSurfaceProjection(const rendering::FrameSurfaceAdapterSnapshot& current,
+			std::uint32_t clientWidth, std::uint32_t clientHeight) noexcept
+			: surface(current), width(clientWidth), height(clientHeight) {}
+
+		const rendering::FrameSurfaceAdapterSnapshot surface;
+		const std::uint32_t width;
+		const std::uint32_t height;
 	};
 	//! The window owns the optional debug tool and service through Close().
 	//! The page controls only the tool's native child and its visibility.
@@ -150,25 +156,27 @@ public:
 	[[nodiscard]] PreparedContributedPages PrepareContributedPages(
 		std::vector<ViewContainerPageDescriptor> descriptors) noexcept;
 	[[nodiscard]] bool CanCommit(const PreparedContributedPages& prepared) const noexcept;
+	//! The caller retains the candidate. A failed CanCommit leaves it intact.
+	//! An accepted commit marks it consumed in place, including an empty batch.
 	[[nodiscard]] ViewContainerPageRegistrationResult Commit(
-		PreparedContributedPages&& prepared) noexcept;
+		PreparedContributedPages& prepared) noexcept;
 
 	//! Adds native companion page factories through the transactional API.
 	//! Removes only contributed pages; validates the entire batch before revoking.
 	[[nodiscard]] bool RemoveContributedPages(std::span<const std::string> containerIds) noexcept;
 	[[nodiscard]] ViewContainerPageRegistrationResult RegisterContributedPages(
 		std::vector<ViewContainerPageDescriptor> descriptors) noexcept;
-	[[nodiscard]] bool Create(HWND owner);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle owner);
 	void Close();
 	[[nodiscard]] bool IsUsable() const noexcept override { return m_created && !m_closed; }
-	[[nodiscard]] HWND ParkingParent() const noexcept { return m_owner; }
+	[[nodiscard]] cxx::WindowMessage::Handle ParkingParent() const noexcept { return m_owner; }
 
 	[[nodiscard]] ViewContainerPagePoolAttachResult Attach(std::string_view containerId,
 		const ViewContainerPageHost& host) noexcept override;
 	[[nodiscard]] ViewContainerPagePoolDetachResult Detach(
 		std::string_view containerId) noexcept override;
-	[[nodiscard]] HWND AttachedHost(std::string_view containerId) const noexcept override;
-	[[nodiscard]] bool IsMessageTarget(std::string_view containerId, HWND target) const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle AttachedHost(std::string_view containerId) const noexcept override;
+	[[nodiscard]] bool IsMessageTarget(std::string_view containerId, cxx::WindowMessage::Handle target) const noexcept;
 	//! Routes host-independent page behavior through the retained page instance.
 	//! Physical hosts keep their own chrome and only delegate page content here.
 	void ActivatePage(std::string_view containerId) noexcept override;
@@ -209,6 +217,9 @@ public:
 
 private:
 	class PageAdapter;
+	class Transition;
+	[[nodiscard]] bool InitializePages();
+	void FinishClose() noexcept;
 	enum class PageKind : std::uint8_t {
 		Explorer,
 		SourceControl,
@@ -217,19 +228,40 @@ private:
 		RunAndDebug,
 	};
 
-	struct Page {
-		std::string id;
-		UINT titleResourceId = 0;
-		PageKind kind{ PageKind::Explorer };
-		PageAdapter* adapter = nullptr;
+	class Page final {
+	public:
+		Page(std::string containerId, UINT title, PageKind type)
+			: id(std::move(containerId)), titleResourceId(title), kind(type) {}
+
+		const std::string id;
+		const UINT titleResourceId;
+		const PageKind kind;
+
+		[[nodiscard]] PageAdapter* Adapter() const noexcept { return m_adapter; }
+		[[nodiscard]] bool Bind(PageAdapter& adapter) noexcept
+		{
+			if (m_adapter) return false;
+			m_adapter = &adapter;
+			return true;
+		}
+		void Unbind(const PageAdapter& adapter) noexcept
+		{
+			if (m_adapter == &adapter) m_adapter = nullptr;
+		}
+
+	private:
+		// The pool owns the page. A failing candidate cannot unbind an older page.
+		PageAdapter* m_adapter = nullptr;
 	};
 
+	[[nodiscard]] FrameSurfaceProjection ProjectFrame(const Page& page,
+		rendering::FrameSurfaceAdapterSnapshot snapshot) const;
 	[[nodiscard]] Page* Find(std::string_view containerId) noexcept;
 	[[nodiscard]] const Page* Find(std::string_view containerId) const noexcept;
-	[[nodiscard]] HWND PageWindow(const Page& page) const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle PageWindow(const Page& page) const noexcept;
 	[[nodiscard]] std::unique_ptr<IViewContainerPage> CreatePage(PageKind kind) noexcept;
-	void Bind(PageKind kind, PageAdapter* adapter) noexcept;
-	void Unbind(PageKind kind, const PageAdapter* adapter) noexcept;
+	[[nodiscard]] bool Bind(PageKind kind, PageAdapter& adapter) noexcept;
+	void Unbind(PageKind kind, const PageAdapter& adapter) noexcept;
 	void ApplySearchTexts();
 
 	CDlgFuncList& m_dialog;
@@ -242,12 +274,12 @@ private:
 	std::vector<std::string> m_contributedPageIds;
 	std::vector<std::string> m_registeredPageIds;
 	std::uint64_t m_contributionRevision{};
-	HWND m_owner = nullptr;
+	cxx::WindowMessage::Handle m_owner = nullptr;
 	COLORREF m_pageBackground = RGB(0x25, 0x25, 0x26);
 	bool m_outlineExpanded = true;
 	bool m_created = false;
 	bool m_closed = false;
-	bool m_removingContributions = false;
+	const Transition* m_transition = nullptr;
 };
 
 } // namespace workbench::viewcontainer

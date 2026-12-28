@@ -4,12 +4,13 @@
 */
 #pragma once
 
+#include "platform/foundation/RetirementReapers.h"
+
+#include <algorithm>
 #include <array>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <thread>
 #include <type_traits>
@@ -83,18 +84,14 @@ public:
 
 	static WorkerRetirementService& Instance()
 	{
-		// Process-lifetime service by design. A worker may be blocked in third-party
-		// code after the UI has detached its lifetime. Running static destruction
-		// would turn that external stall into a process-shutdown join.
-		static WorkerRetirementService* const service = new WorkerRetirementService();
-		return *service;
+		return Reapers::Instance();
 	}
 
 	//! Reserves retirement capacity before a worker is started. This never waits.
 	[[nodiscard]] std::optional<Reservation> TryReserve() noexcept
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_reaperCount == 0) return std::nullopt;
+		auto lock = m_reapers.Lock();
+		if (m_reapers.Started() == 0) return std::nullopt;
 		for (std::size_t index = 0; index < m_slots.size(); ++index) {
 			auto& slot = m_slots[index];
 			if (slot.state != ESlotState::Free) continue;
@@ -120,52 +117,36 @@ public:
 
 	[[nodiscard]] std::size_t ReservedOrPendingCount() const noexcept
 	{
-		std::lock_guard lock(m_mutex);
-		std::size_t count = 0;
-		for (const auto& slot : m_slots) {
-			if (slot.state != ESlotState::Free) ++count;
-		}
-		return count;
+		auto lock = m_reapers.Lock();
+		return static_cast<std::size_t>(std::ranges::count_if(m_slots,
+			[](const auto& slot) { return slot.state != ESlotState::Free; }));
 	}
 
 private:
 	enum class ESlotState : std::uint8_t { Free, Reserved, Queued, Joining };
 	using Worker = std::variant<std::monostate, std::thread, std::jthread>;
-	struct Slot final {
+	class Slot final {
+		friend class WorkerRetirementService;
+
 		ESlotState state = ESlotState::Free;
 		std::uint64_t generation = 1;
 		Worker worker;
 		std::shared_ptr<void> lifetime;
 	};
 
-	WorkerRetirementService() noexcept
-	{
-		// Keep this pool much smaller than the admission bound: these threads only
-		// wait for worker termination and do not perform parser or rendering work.
-		for (std::size_t index = 0; index < m_threads.size(); ++index) {
-			try {
-				m_threads[index] = std::jthread(
-					[this](std::stop_token stopToken) { Run(stopToken); });
-				++m_reaperCount;
-			}
-			catch (...) {
-				break;
-			}
-		}
-	}
+	using Reapers = platform::foundation::RetirementReapers<WorkerRetirementService, kReaperThreads>;
+	friend Reapers;
 
-	~WorkerRetirementService()
-	{
-		for (auto& thread : m_threads) thread.request_stop();
-		m_ready.notify_all();
-	}
+	explicit WorkerRetirementService(Reapers& reapers) noexcept : m_reapers(reapers) {}
+	WorkerRetirementService(const WorkerRetirementService&) = delete;
+	WorkerRetirementService& operator=(const WorkerRetirementService&) = delete;
 
 	template <typename WorkerType, typename Lifetime>
 	WorkerRetirementStatus RetireImpl(WorkerType&& worker, Reservation&& reservation,
 		std::shared_ptr<Lifetime> lifetime) noexcept
 	{
 		if (!worker.joinable()) return WorkerRetirementStatus::NotJoinable;
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		if (reservation.m_owner != this || reservation.m_index >= m_slots.size()) {
 			return WorkerRetirementStatus::InvalidReservation;
 		}
@@ -181,13 +162,13 @@ private:
 		m_queue[(m_queueHead + m_queuedCount) % m_queue.size()] = reservation.m_index;
 		++m_queuedCount;
 		reservation.Disarm();
-		m_ready.notify_one();
+		m_reapers.NotifyOne();
 		return WorkerRetirementStatus::Retired;
 	}
 
 	void ReleaseReservation(std::size_t index, std::uint64_t generation) noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		if (index >= m_slots.size()) return;
 		auto& slot = m_slots[index];
 		if (slot.state != ESlotState::Reserved || slot.generation != generation) return;
@@ -213,21 +194,15 @@ private:
 		if (slot.generation == 0) slot.generation = 1;
 	}
 
-	void Run(std::stop_token stopToken) noexcept
+	void ReaperMain(std::stop_token stopToken) noexcept
 	{
 		for (;;) {
 			std::size_t index = 0;
 			Worker worker;
 			std::shared_ptr<void> lifetime;
 			{
-				std::unique_lock lock(m_mutex);
-				m_ready.wait(lock, [this, stopToken] {
-					return stopToken.stop_requested() || m_queuedCount != 0;
-				});
-				if (m_queuedCount == 0) {
-					if (stopToken.stop_requested()) return;
-					continue;
-				}
+				auto lock = m_reapers.Lock();
+				if (!m_reapers.Wait(lock, stopToken, [this] { return m_queuedCount != 0; })) return;
 				index = m_queue[m_queueHead];
 				m_queueHead = (m_queueHead + 1) % m_queue.size();
 				--m_queuedCount;
@@ -240,20 +215,17 @@ private:
 			worker.template emplace<std::monostate>();
 			lifetime.reset();
 			{
-				std::lock_guard lock(m_mutex);
+				auto lock = m_reapers.Lock();
 				ReleaseSlot(m_slots[index]);
 			}
 		}
 	}
 
-	mutable std::mutex m_mutex;
-	std::condition_variable m_ready;
+	Reapers& m_reapers;
 	std::array<Slot, kMaximumWorkers> m_slots{};
 	std::array<std::size_t, kMaximumWorkers> m_queue{};
 	std::size_t m_queueHead = 0;
 	std::size_t m_queuedCount = 0;
-	std::array<std::jthread, kReaperThreads> m_threads{};
-	std::size_t m_reaperCount = 0;
 };
 
 } // namespace workbench

@@ -11,6 +11,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <memory>
 #include "CLatin1.h"
 #include "charset/charcode.h"
 #include "charset/codechecker.h"
@@ -42,7 +43,6 @@ int CLatin1::GetSizeOfChar( [[maybe_unused]] const char* pData, int nDataLen, in
 */
 int CLatin1::Latin1ToUni( const char *pSrc, const int nSrcLen, wchar_t *pDst, bool* pbError )
 {
-	int nret;
 	const unsigned char *pr, *pr_end;
 	unsigned short *pw;
 
@@ -60,7 +60,7 @@ int CLatin1::Latin1ToUni( const char *pSrc, const int nSrcLen, wchar_t *pDst, bo
 	for( ; pr < pr_end; pr++ ){
 		if (*pr >= 0x80 && *pr <=0x9f) {
 			// Windows 拡張部
-			nret = ::MultiByteToWideChar( 1252, 0, reinterpret_cast<const char*>(pr), 1, reinterpret_cast<wchar_t*>(pw), 4 );
+			const int nret = ::MultiByteToWideChar( 1252, 0, reinterpret_cast<const char*>(pr), 1, reinterpret_cast<wchar_t*>(pw), 4 );
 			if( nret == 0 ){
 				*pw = static_cast<unsigned short>( *pr );
 			}
@@ -85,7 +85,8 @@ EConvertResult CLatin1::Latin1ToUnicode( const CMemory& cSrc, CNativeW* pDstMem 
 	const char* pSrc = reinterpret_cast<const char*>( cSrc.GetRawPtr() );
 
 	// 変換先バッファサイズを設定してメモリ領域確保
-	wchar_t* pDst = new (std::nothrow) wchar_t[nSrcLen];
+	std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nSrcLen] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -95,9 +96,6 @@ EConvertResult CLatin1::Latin1ToUnicode( const CMemory& cSrc, CNativeW* pDstMem 
 
 	// pDstMemを更新
 	pDstMem->_GetMemory()->SetRawDataHoldBuffer( pDst, nDstLen*sizeof(wchar_t) );
-
-	// 後始末
-	delete [] pDst;
 
 	if( bError == false ){
 		return RESULT_COMPLETE;
@@ -178,7 +176,8 @@ EConvertResult CLatin1::UnicodeToLatin1( const CNativeW& cSrc, CMemory* pDstMem 
 	int nSrcLen = cSrc.GetStringLength();
 
 	// 変換先バッファサイズを設定してバッファを確保
-	char* pDst = new (std::nothrow) char[ nSrcLen * 2 ];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[ nSrcLen * 2 ] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -189,8 +188,6 @@ EConvertResult CLatin1::UnicodeToLatin1( const CNativeW& cSrc, CMemory* pDstMem 
 	// pDstMemを更新
 	pDstMem->SetRawDataHoldBuffer( pDst, nDstLen );
 
-	// 後始末
-	delete[] pDst;
 
 	// 結果
 	if( berror == true ){
@@ -205,7 +202,6 @@ EConvertResult CLatin1::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR
 {
 	CNativeW		cCharBuffer;
 	EConvertResult	res;
-	int				i;
 	unsigned char*	ps;
 	WCHAR*			pd;
 	bool			bbinary=false;
@@ -232,7 +228,7 @@ EConvertResult CLatin1::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR
 	ps = reinterpret_cast<unsigned char*>( cCharBuffer._GetMemory()->GetRawPtr() );
 	pd = pDst;
 	if( bbinary == false ){
-		for (i = cCharBuffer._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
+		for (int i = cCharBuffer._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
 			auto_sprintf( pd, L"%02x", *ps);
 		}
 	}else{

@@ -23,9 +23,9 @@ using WorkbenchCommandTitleResolver =
 //! Presentation data for commands contributed by the native workbench palette.
 struct WorkbenchCommandPaletteItem {
 	//! Own all text copied from the registry; the overlay can outlive one search result.
-	std::string id;
-	std::wstring label;
-	std::wstring detail;
+	const std::string id{};
+	const std::wstring label;
+	const std::wstring detail;
 };
 
 namespace detail {
@@ -49,15 +49,12 @@ inline std::wstring WidenCommandText(std::string_view text)
 	return widened;
 }
 
-inline bool MatchesCommandPaletteQuery(const WorkbenchCommandPaletteItem& item,
-	std::wstring_view query)
+inline bool MatchesCommandPaletteQuery(std::string_view id, std::wstring_view label,
+	std::wstring_view loweredQuery)
 {
-	if (query.empty()) return true;
-	const auto loweredQuery = LowercaseCommandPaletteText(query);
-	const auto loweredLabel = LowercaseCommandPaletteText(item.label);
-	const auto loweredId = LowercaseCommandPaletteText(WidenCommandText(item.id));
-	return loweredLabel.find(loweredQuery) != std::wstring::npos
-		|| loweredId.find(loweredQuery) != std::wstring::npos;
+	if (loweredQuery.empty()) return true;
+	return LowercaseCommandPaletteText(label).find(loweredQuery) != std::wstring::npos
+		|| LowercaseCommandPaletteText(WidenCommandText(id)).find(loweredQuery) != std::wstring::npos;
 }
 
 inline bool IsStableCommandId(std::wstring_view candidate, std::string_view stableId) noexcept
@@ -81,16 +78,13 @@ inline std::vector<WorkbenchCommandPaletteItem> SearchRegisteredCommandPalette(
 	const auto descriptors = registry.EnumerateSurface(commands::EWorkbenchCommandSurface::CommandPalette);
 	std::vector<WorkbenchCommandPaletteItem> result;
 	result.reserve(descriptors.size());
+	const auto loweredQuery = detail::LowercaseCommandPaletteText(query);
 	for (const auto& descriptor : descriptors) {
 		if (context && !commands::WorkbenchWhenClauseEvaluator::Evaluate(descriptor.whenClause, *context)) continue;
-		WorkbenchCommandPaletteItem item{
-			.id = descriptor.id,
-			.label = titleResolver ? titleResolver(descriptor) : detail::WidenCommandText(descriptor.title),
-			.detail = L"Sakura Editor",
-		};
-		if (item.label.empty()) item.label = detail::WidenCommandText(descriptor.title);
-		if (detail::MatchesCommandPaletteQuery(item, query)) {
-			result.push_back(std::move(item));
+		auto label = titleResolver ? titleResolver(descriptor) : std::wstring{};
+		if (label.empty()) label = detail::WidenCommandText(descriptor.title);
+		if (detail::MatchesCommandPaletteQuery(descriptor.id, label, loweredQuery)) {
+			result.emplace_back(descriptor.id, std::move(label), L"Sakura Editor");
 		}
 	}
 	return result;

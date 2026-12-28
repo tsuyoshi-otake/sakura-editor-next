@@ -9,6 +9,11 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include <algorithm>
+#include <span>
+#include "env/DLLSHAREDATA.h"
 #include "plugin/CPluginManager.h"
 #include "plugin/CJackManager.h"
 #include "plugin/CWSHPlugin.h"
@@ -40,302 +45,212 @@ CPluginManager::CPluginManager()
 //全プラグインを解放する
 void CPluginManager::UnloadAllPlugin()
 {
-	for( CPlugin::ListIter it = m_plugins.begin(); it != m_plugins.end(); it++ ){
-		UnRegisterPlugin( *it );
+	for (const auto& plugin : m_plugins) {
+		UnRegisterPlugin(plugin.get());
 	}
-
-	for( CPlugin::ListIter it = m_plugins.begin(); it != m_plugins.end(); it++ ){
-		delete *it;
-	}
-	
-	// 2010.08.04 Moca m_plugins.claerする
 	m_plugins.clear();
 }
 
-//新規プラグインを追加する
-bool CPluginManager::SearchNewPlugin( CommonSetting& common, HWND hWndOwner )
+namespace {
+
+// Prompts may run nested UI. Keep the page, its draft plugin table and the
+// cancellation decision local to one search or explicit archive selection.
+class PluginInstallation final {
+public:
+	PluginInstallation(CommonSetting& common, cxx::WindowMessage::Handle owner,
+		const std::wstring& base, const std::wstring& executable)
+		: m_plugins(common.m_sPlugin.m_PluginTable)
+		, m_owner(owner), m_base(base), m_executable(executable) {}
+
+	bool Search();
+	bool InstallSelected(const std::wstring& archive);
+
+private:
+	enum class Source { Search, Selection };
+	// モーダル応答や展開処理から戻る度に確認し、破棄された親へは再接続しない。
+	[[nodiscard]] bool OwnerAvailable() noexcept
+	{
+		if (!m_owner) return true;
+		if (!::IsWindow(m_owner)) m_ownerClosed = true;
+		return !m_ownerClosed;
+	}
+	[[nodiscard]] bool CanScan() noexcept { return !m_cancelled && OwnerAvailable(); }
+	[[nodiscard]] bool HasFolder(const wchar_t* name) const
+	{
+		return std::any_of(m_plugins.begin(), m_plugins.end(), [name](const PluginRec& record) {
+			return wmemicmp(name, record.m_szName) == 0;
+		});
+	}
+
+	[[nodiscard]] bool BaseExists() const
+	{
+		WIN32_FIND_DATAW data{};
+		const auto find = ::FindFirstFileW((m_base + L"*").c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE) return false;
+		::FindClose(find);
+		return true;
+	}
+
+	template<typename Visit>
+	bool Scan(const std::wstring& pattern, Visit visit)
+	{
+		if (!CanScan()) return false;
+		WIN32_FIND_DATAW entry{};
+		const auto first = ::FindFirstFileW(pattern.c_str(), &entry);
+		if (first == INVALID_HANDLE_VALUE) return false;
+		cxx::ResourceHolder<&::FindClose> find(first);
+		bool found = false;
+		do {
+			if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) found |= visit(entry);
+		} while (CanScan() && ::FindNextFileW(find.get(), &entry));
+		return found;
+	}
+
+	bool ScanDirectories(const std::wstring& directory);
+	bool ScanArchives(const std::wstring& directory);
+	bool InstallArchive(const std::wstring& archive, const std::wstring& displayName, Source source);
+	int Register(const wchar_t* name, std::wstring& error, bool update);
+
+	std::span<PluginRec, MAX_PLUGIN> m_plugins;
+	const cxx::WindowMessage::Handle m_owner;
+	const std::wstring& m_base;
+	const std::wstring& m_executable;
+	bool m_cancelled = false;
+	bool m_ownerClosed = false;
+};
+
+bool PluginInstallation::Search()
 {
-	DEBUG_TRACE(L"Enter SearchNewPlugin\n");
-
-	HANDLE hFind;
-	CZipFile	cZipFile;
-
-	//プラグインフォルダーの配下を検索
-	WIN32_FIND_DATA wf;
-	hFind = FindFirstFile( (m_sBaseDir + L"*").c_str(), &wf );
-	if (hFind == INVALID_HANDLE_VALUE) {
-		//プラグインフォルダーが存在しない
-		if (!CreateDirectory(m_sBaseDir.c_str(), nullptr)) {
-			InfoMessage( hWndOwner, L"%s", LS(STR_PLGMGR_FOLDER));
-			return true;
-		}
-	}
-	::FindClose(hFind);
-
-	bool	bCancel = false;
-	//プラグインフォルダーの配下を検索
-	bool bFindNewDir = SearchNewPluginDir(common, hWndOwner, m_sBaseDir, bCancel);
-	if (!bCancel && m_sBaseDir != m_sExePluginDir) {
-		bFindNewDir |= SearchNewPluginDir(common, hWndOwner, m_sExePluginDir, bCancel);
-	}
-	if (!bCancel && cZipFile.IsOk()) {
-		bFindNewDir |= SearchNewPluginZip(common, hWndOwner, m_sBaseDir, bCancel);
-		if (!bCancel && m_sBaseDir != m_sExePluginDir) {
-			bFindNewDir |= SearchNewPluginZip(common, hWndOwner, m_sExePluginDir, bCancel);
-		}
+	if (!OwnerAvailable()) return false;
+	CZipFile zip;
+	if (!BaseExists() && !::CreateDirectoryW(m_base.c_str(), nullptr)) {
+		InfoMessage(m_owner, L"%s", LS(STR_PLGMGR_FOLDER));
+		return true;
 	}
 
-	if (bCancel) {
-		InfoMessage( hWndOwner, L"%s", LS(STR_PLGMGR_CANCEL));
+	// Check unpacked folders before archives. Cancellation applies across
+	// both roots, even when the first search already found a plugin.
+	bool found = ScanDirectories(m_base);
+	if (m_base != m_executable) found |= ScanDirectories(m_executable);
+	if (zip.IsOk()) {
+		found |= ScanArchives(m_base);
+		if (m_base != m_executable) found |= ScanArchives(m_executable);
 	}
-	else if (!bFindNewDir) {
-		InfoMessage( hWndOwner, L"%s", LS(STR_PLGMGR_NEWPLUGIN));
+	if (!OwnerAvailable()) return false;
+	if (m_cancelled) {
+		InfoMessage(m_owner, L"%s", LS(STR_PLGMGR_CANCEL));
+	} else if (!found) {
+		InfoMessage(m_owner, L"%s", LS(STR_PLGMGR_NEWPLUGIN));
 	}
-
 	return true;
 }
 
-//新規プラグインを追加する(下請け)
-bool CPluginManager::SearchNewPluginDir( CommonSetting& common, HWND hWndOwner, const std::wstring& sSearchDir, bool& bCancel )
+bool PluginInstallation::ScanDirectories(const std::wstring& directory)
 {
-	DEBUG_TRACE(L"Enter SearchNewPluginDir\n");
-
-	PluginRec* plugin_table = common.m_sPlugin.m_PluginTable;
-	HANDLE hFind;
-
-	WIN32_FIND_DATA wf;
-	hFind = FindFirstFile( (sSearchDir + L"*").c_str(), &wf );
-	if (hFind == INVALID_HANDLE_VALUE) {
-		//プラグインフォルダーが存在しない
-		return false;
-	}
-	bool bFindNewDir = false;
-	do {
-		if( (wf.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == FILE_ATTRIBUTE_DIRECTORY &&
-			(wf.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) == 0 &&
-			wcscmp(wf.cFileName, L".")!=0 && wcscmp(wf.cFileName, L"..")!=0 &&
-			wmemicmp(wf.cFileName, L"unuse") !=0 )
-		{
-			//インストール済みチェック。フォルダー名＝プラグインテーブルの名前ならインストールしない
-			// 2010.08.04 大文字小文字同一視にする
-			bool isNotInstalled = true;
-			for( int iNo=0; iNo < MAX_PLUGIN; iNo++ ){
-				if( wmemicmp( wf.cFileName, plugin_table[iNo].m_szName ) == 0 ){
-					isNotInstalled = false;
-					break;
-				}
-			}
-			if( !isNotInstalled ){ continue; }
-
-			// 2011.08.20 syat plugin.defが存在しないフォルダーは飛ばす
-			if( ! IsFileExists( (sSearchDir + wf.cFileName + L"\\" + PII_FILENAME).c_str(), true ) ){
-				continue;
-			}
-
-			bFindNewDir = true;
-			int nRes = Select3Message( hWndOwner, LS(STR_PLGMGR_INSTALL), wf.cFileName );
-			if (nRes == IDYES) {
-				std::wstring errMsg;
-				int pluginNo = InstallPlugin( common, wf.cFileName, hWndOwner, errMsg );
-				if( pluginNo < 0 ){
-					WarningMessage( hWndOwner, LS(STR_PLGMGR_INSTALL_ERR),
-						wf.cFileName, errMsg.c_str() );
-				}
-			}
-			else if (nRes == IDCANCEL) {
-				bCancel = true;
-				break;	// for loop
+	return Scan(directory + L"*", [&](const WIN32_FIND_DATAW& entry) {
+		const auto* name = entry.cFileName;
+		if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			|| wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0
+			|| wmemicmp(name, L"unuse") == 0 || HasFolder(name)) return false;
+		if (!IsFileExists((directory + name + L"\\" + PII_FILENAME).c_str(), true)) return false;
+		const int answer = Select3Message(m_owner, LS(STR_PLGMGR_INSTALL), name);
+		if (answer == IDCANCEL) {
+			m_cancelled = true;
+		} else if (answer == IDYES && OwnerAvailable()) {
+			std::wstring error;
+			if (Register(name, error, false) < 0 && OwnerAvailable()) {
+				WarningMessage(m_owner, LS(STR_PLGMGR_INSTALL_ERR), name, error.c_str());
 			}
 		}
-	} while( FindNextFile( hFind, &wf ));
-
-	FindClose( hFind );
-	return bFindNewDir;
+		return true;
+	});
 }
 
-//新規プラグインを追加する(下請け)Zip File
-bool CPluginManager::SearchNewPluginZip( CommonSetting& common, HWND hWndOwner, const std::wstring& sSearchDir, bool& bCancel )
+bool PluginInstallation::ScanArchives(const std::wstring& directory)
 {
-	DEBUG_TRACE(L"Enter SearchNewPluginZip\n");
-
-	HANDLE hFind;
-
-	WIN32_FIND_DATA wf;
-	bool		bNewPlugin = false;
-	bool		bFound;
-	CZipFile	cZipFile;
-
-	hFind = INVALID_HANDLE_VALUE;
-
-	// Zip File 検索解凍
-	if (cZipFile.IsOk()) {
-		hFind = FindFirstFile( (sSearchDir + L"*.zip").c_str(), &wf );
-
-		for (bFound = (hFind != INVALID_HANDLE_VALUE); bFound; bFound = (FindNextFile( hFind, &wf ) != 0)) {
-			if( (wf.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN)) == 0)
-			{
-				bNewPlugin |= InstZipPluginSub(common, hWndOwner, sSearchDir + wf.cFileName, wf.cFileName, true, bCancel);
-				if (bCancel) {
-					break;
-				}
-			}
-		}
-	}
-
-	FindClose( hFind );
-	return bNewPlugin;
+	return Scan(directory + L"*.zip", [&](const WIN32_FIND_DATAW& entry) {
+		if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
+		return InstallArchive(directory + entry.cFileName, entry.cFileName, Source::Search);
+	});
 }
 
-//Zipプラグインを導入する
-bool CPluginManager::InstZipPlugin( CommonSetting& common, HWND hWndOwner, const std::wstring& sZipFile, [[maybe_unused]] bool bInSearch )
+bool PluginInstallation::InstallSelected(const std::wstring& archive)
 {
-	DEBUG_TRACE(L"Entry InstZipPlugin\n");
-
-	CZipFile		cZipFile;
-	WCHAR			msg[512];
-
-	// ZIPファイルが扱えるか
-	if (!cZipFile.IsOk()) {
-		wcsncpy_s(msg, std::size(msg), LS(STR_PLGMGR_ERR_ZIP), _TRUNCATE );
-		InfoMessage( hWndOwner, L"%s", msg);
+	if (!OwnerAvailable()) return false;
+	CZipFile zip;
+	if (!zip.IsOk()) {
+		InfoMessage(m_owner, L"%s", LS(STR_PLGMGR_ERR_ZIP));
 		return false;
 	}
-
-	//プラグインフォルダーの存在を確認
-	WIN32_FIND_DATA wf;
-	HANDLE		hFind;
-	if ((hFind = ::FindFirstFile( (m_sBaseDir + L"*").c_str(), &wf )) == INVALID_HANDLE_VALUE) {
-		//プラグインフォルダーが存在しない
-		if (m_sBaseDir == m_sExePluginDir) {
-			InfoMessage( hWndOwner, LS(STR_PLGMGR_ERR_FOLDER));
-			::FindClose(hFind);
+	if (!BaseExists()) {
+		if (m_base == m_executable) {
+			InfoMessage(m_owner, LS(STR_PLGMGR_ERR_FOLDER));
 			return false;
 		}
-		else {
-			if (!CreateDirectory(m_sBaseDir.c_str(), nullptr)) {
-				WarningMessage( hWndOwner, LS(STR_PLGMGR_ERR_CREATEDIR) );
-				::FindClose(hFind);
-				return false;
-			}
+		if (!::CreateDirectoryW(m_base.c_str(), nullptr)) {
+			WarningMessage(m_owner, LS(STR_PLGMGR_ERR_CREATEDIR));
+			return false;
 		}
 	}
-	::FindClose(hFind);
-
-	bool	bCancel;
-	return CPluginManager::InstZipPluginSub( common, hWndOwner, sZipFile, sZipFile, false, bCancel );
+	return InstallArchive(archive, archive, Source::Selection);
 }
 
-//Zipプラグインを導入する(下請け)
-bool CPluginManager::InstZipPluginSub( CommonSetting& common, HWND hWndOwner, const std::wstring& sZipFile, const std::wstring& sDispName, bool bInSearch, bool& bCancel )
+bool PluginInstallation::InstallArchive(
+	const std::wstring& archive, const std::wstring& displayName, Source source)
 {
-	PluginRec*		plugin_table = common.m_sPlugin.m_PluginTable;
-	CZipFile		cZipFile;
-	std::wstring	sFolderName;
-	WCHAR			msg[512];
-	std::wstring	errMsg;
-	bool			bOk = true;
-	bool			bSkip = false;
-	bool			bNewPlugin = false;
-
-	// Plugin フォルダー名の取得,定義ファイルの確認
-	if (bOk && !cZipFile.SetZip(sZipFile)) {
-		auto_snprintf_s(msg, std::size(msg), LS(STR_PLGMGR_INST_ZIP_ACCESS), sDispName.c_str() );
-		bOk = false;
-		bSkip = bInSearch;
+	CZipFile zip;
+	std::wstring folder;
+	const bool searching = source == Source::Search;
+	if (!zip.SetZip(archive)) {
+		if (!searching && OwnerAvailable()) {
+			WarningMessage(m_owner, LS(STR_PLGMGR_INST_ZIP_ACCESS), displayName.c_str());
+		}
+		return false;
 	}
-
-	// Plgin フォルダー名の取得,定義ファイルの確認
-	if (bOk && !cZipFile.ChkPluginDef(PII_FILENAME, sFolderName)) {
-		auto_snprintf_s(msg, std::size(msg), LS(STR_PLGMGR_INST_ZIP_DEF), sDispName.c_str() );
-		bOk = false;
-		bSkip = bInSearch;
+	if (!zip.ChkPluginDef(PII_FILENAME, folder)) {
+		if (!searching && OwnerAvailable()) {
+			WarningMessage(m_owner, LS(STR_PLGMGR_INST_ZIP_DEF), displayName.c_str());
+		}
+		return false;
 	}
+	if (!OwnerAvailable()) return false;
 
-	if (!bInSearch) {
-		// 単独インストール
-		//インストール済みチェック。
-		bool	isNotInstalled = true;
-		int		iNo;
-		if (bOk) {
-			for( iNo=0; iNo < MAX_PLUGIN; iNo++ ){
-				if( wmemicmp( sFolderName.c_str(), plugin_table[iNo].m_szName ) == 0 ){
-					isNotInstalled = false;
-					break;
-				}
-			}
-			if (isNotInstalled) {
-				bNewPlugin = true;
-			}
-			else {
-				if( ConfirmMessage( hWndOwner, LS(STR_PLGMGR_INST_ZIP_ALREADY),
-						sDispName.c_str() ) != IDYES ){
-					// Yesで無いなら終了
-					return false;
-				}
-			}
+	// Existing callers count newly discovered candidates, including a
+	// declined archive. An explicit update is not a new candidate.
+	bool discovered = true;
+	if (searching) {
+		if (fexist((m_base + folder).c_str()) || fexist((m_executable + folder).c_str())) return false;
+		const int answer = Select3Message(m_owner, LS(STR_PLGMGR_INST_ZIP_INST),
+			displayName.c_str(), folder.c_str());
+		if (answer == IDCANCEL) m_cancelled = true;
+		if (answer == IDNO || m_cancelled) return discovered;
+	} else if (HasFolder(folder.c_str())) {
+		discovered = false;
+		if (ConfirmMessage(m_owner, LS(STR_PLGMGR_INST_ZIP_ALREADY), displayName.c_str()) != IDYES) {
+			return false;
 		}
 	}
-	else {
-		// pluginsフォルダー検索中
-		// フォルダー チェック。すでに解凍されていたならインストールしない(前段でインストール済み或は可否を確認済み)
-		if (bOk && (fexist((m_sBaseDir + sFolderName).c_str())
-			|| fexist((m_sExePluginDir + sFolderName).c_str())) ) {
-			bOk = false;
-			bSkip = true;
-		}
-		if (bOk) {
-			bNewPlugin= true;
-			int nRes = Select3Message( hWndOwner, LS(STR_PLGMGR_INST_ZIP_INST),
-				sDispName.c_str(), sFolderName.c_str() );
-			switch (nRes) {
-			case IDCANCEL:
-				bCancel = true;
-				// through
-			case IDNO:
-				bOk = false;
-				bSkip = true;
-				break;
-			default:
-				break;
-			}
-		}
+	if (!OwnerAvailable()) return false;
+	if (!zip.Unzip(m_base)) {
+		if (OwnerAvailable()) WarningMessage(m_owner, LS(STR_PLGMGR_INST_ZIP_UNZIP), displayName.c_str());
+		return discovered;
 	}
-
-	// Zip解凍
-	if (bOk && !cZipFile.Unzip(m_sBaseDir)) {
-		auto_snprintf_s(msg, std::size(msg), LS(STR_PLGMGR_INST_ZIP_UNZIP), sDispName.c_str() );
-		bOk = false;
+	if (!OwnerAvailable()) return false;
+	std::wstring error;
+	if (Register(folder.c_str(), error, true) < 0 && OwnerAvailable()) {
+		WarningMessage(m_owner, LS(STR_PLGMGR_INST_ZIP_ERR), displayName.c_str(), error.c_str());
 	}
-	if (bOk) {
-		int pluginNo = InstallPlugin( common, sFolderName.c_str(), hWndOwner, errMsg, true );
-		if( pluginNo < 0 ){
-			auto_snprintf_s(msg, std::size(msg), LS(STR_PLGMGR_INST_ZIP_ERR), sDispName.c_str(), errMsg.c_str() );
-			bOk = false;
-		}
-	}
-
-	if (!bOk && !bSkip) {
-		// エラーメッセージ出力
-		WarningMessage( hWndOwner, L"%s", msg);
-	}
-
-	return bNewPlugin;
+	return discovered;
 }
 
-//プラグインの初期導入をする
-//	common			共有設定変数
-//	pszPluginName	プラグイン名
-//	hWndOwner		
-//	errorMsg		エラーメッセージを返す
-//	bUodate			すでに登録していた場合、確認せず上書きする
-int CPluginManager::InstallPlugin( CommonSetting& common, const WCHAR* pszPluginName, HWND hWndOwner, std::wstring& errorMsg, bool bUpdate )
+int PluginInstallation::Register(const wchar_t* pszPluginName, std::wstring& errorMsg, bool bUpdate)
 {
 	CDataProfile cProfDef;				//プラグイン定義ファイル
 
 	//プラグイン定義ファイルを読み込む
 	cProfDef.SetReadingMode();
-	if( !cProfDef.ReadProfile( (m_sBaseDir + pszPluginName + L"\\" + PII_FILENAME).c_str() )
-		&& !cProfDef.ReadProfile( (m_sExePluginDir + pszPluginName + L"\\" + PII_FILENAME).c_str() ) ){
+	if( !cProfDef.ReadProfile( (m_base + pszPluginName + L"\\" + PII_FILENAME).c_str() )
+		&& !cProfDef.ReadProfile( (m_executable + pszPluginName + L"\\" + PII_FILENAME).c_str() ) ){
 		errorMsg = LS(STR_PLGMGR_INST_DEF);
 		return -1;
 	}
@@ -363,26 +278,26 @@ int CPluginManager::InstallPlugin( CommonSetting& common, const WCHAR* pszPlugin
 	}
 
 	//ID重複・テーブル空きチェック
-	PluginRec* plugin_table = common.m_sPlugin.m_PluginTable;
 	int nEmpty = -1;
 	bool isDuplicate = false;
 	for( int iNo=0; iNo < MAX_PLUGIN; iNo++ ){
-		if( nEmpty == -1 && plugin_table[iNo].m_state == PLS_NONE ){
+		if( nEmpty == -1 && m_plugins[iNo].m_state == PLS_NONE ){
 			nEmpty = iNo;
 			// break してはいけない。後ろで同一IDがあるかも
 		}
-		if( wcscmp( sId.c_str(), plugin_table[iNo].m_szId ) == 0 ){	//ID一致
+		if( wcscmp( sId.c_str(), m_plugins[iNo].m_szId ) == 0 ){	//ID一致
 			if (!bUpdate) {
 				const WCHAR* msg = LS(STR_PLGMGR_INST_NAME);
 				// 2010.08.04 削除中のIDは元の位置へ追加(復活させる)
-				if( plugin_table[iNo].m_state != PLS_DELETED &&
-				  ConfirmMessage( hWndOwner, msg, static_cast<const WCHAR*>(pszPluginName), static_cast<const WCHAR*>(plugin_table[iNo].m_szName) ) != IDYES ){
+				if( m_plugins[iNo].m_state != PLS_DELETED &&
+				  ConfirmMessage( m_owner, msg, static_cast<const WCHAR*>(pszPluginName), static_cast<const WCHAR*>(m_plugins[iNo].m_szName) ) != IDYES ){
 					errorMsg = LS(STR_PLGMGR_INST_USERCANCEL);
 					return -1;
 				}
 			}
+			if (!OwnerAvailable()) return -1;
 			nEmpty = iNo;
-			isDuplicate = plugin_table[iNo].m_state != PLS_DELETED;
+			isDuplicate = m_plugins[iNo].m_state != PLS_DELETED;
 			break;
 		}
 	}
@@ -392,18 +307,18 @@ int CPluginManager::InstallPlugin( CommonSetting& common, const WCHAR* pszPlugin
 		return -1;
 	}
 
-	wcsncpy( plugin_table[nEmpty].m_szName, pszPluginName, MAX_PLUGIN_NAME );
-	plugin_table[nEmpty].m_szName[ MAX_PLUGIN_NAME-1 ] = '\0';
-	wcsncpy( plugin_table[nEmpty].m_szId, sId.c_str(), MAX_PLUGIN_ID );
-	plugin_table[nEmpty].m_szId[ MAX_PLUGIN_ID-1 ] = '\0';
-	plugin_table[nEmpty].m_state = isDuplicate ? PLS_UPDATED : PLS_INSTALLED;
+	auto_strcpy_s(m_plugins[nEmpty].m_szName, pszPluginName);
+	m_plugins[nEmpty].m_szName[ MAX_PLUGIN_NAME-1 ] = '\0';
+	auto_strcpy_s(m_plugins[nEmpty].m_szId, sId);
+	m_plugins[nEmpty].m_szId[ MAX_PLUGIN_ID-1 ] = '\0';
+	m_plugins[nEmpty].m_state = isDuplicate ? PLS_UPDATED : PLS_INSTALLED;
 
 	// コマンド数の設定	2010/7/11 Uchi
 	int			i;
 	WCHAR		szPlugKey[10];
 	std::wstring		sPlugCmd;
 
-	plugin_table[nEmpty].m_nCmdNum = 0;
+	m_plugins[nEmpty].m_nCmdNum = 0;
 	for (i = 1; i < MAX_PLUG_CMD; i++) {
 		auto_sprintf( szPlugKey, L"C[%d]", i);
 		sPlugCmd.clear();
@@ -411,10 +326,23 @@ int CPluginManager::InstallPlugin( CommonSetting& common, const WCHAR* pszPlugin
 		if (sPlugCmd.empty()) {
 			break;
 		}
-		plugin_table[nEmpty].m_nCmdNum = i;
+		m_plugins[nEmpty].m_nCmdNum = i;
 	}
 
 	return nEmpty;
+}
+
+} // namespace
+
+bool CPluginManager::SearchNewPlugin(CommonSetting& common, cxx::WindowMessage::Handle owner)
+{
+	return PluginInstallation(common, owner, m_sBaseDir, m_sExePluginDir).Search();
+}
+
+bool CPluginManager::InstZipPlugin(
+	CommonSetting& common, cxx::WindowMessage::Handle owner, const std::wstring& archive)
+{
+	return PluginInstallation(common, owner, m_sBaseDir, m_sExePluginDir).InstallSelected(archive);
 }
 
 //全プラグインを読み込む
@@ -422,13 +350,16 @@ bool CPluginManager::LoadAllPlugin(CommonSetting* common)
 {
 	DEBUG_TRACE(L"Enter LoadAllPlugin\n");
 
-	CommonSetting_Plugin& pluginSetting = (common ? common->m_sPlugin : GetDllShareData().m_Common.m_sPlugin);
+	// The dialog may supply its draft plugin table. Localization always
+	// follows the active language in the mapping borrowed by this manager.
+	const auto& activeSettings = m_pShareData->CommonSettings();
+	auto& pluginSetting = common ? common->m_sPlugin : m_pShareData->EditCommonSettings().m_sPlugin;
 
 	if( ! pluginSetting.m_bEnablePlugin ) return true;
 
 	std::wstring szLangName;
 	{
-		std::wstring szDllName = GetDllShareData().m_Common.m_sWindow.m_szLanguageDll;
+		const std::wstring szDllName = activeSettings.m_sWindow.m_szLanguageDll;
 		if( szDllName.empty() ){
 			szLangName = L"ja_JP";
 		}else{
@@ -454,7 +385,7 @@ bool CPluginManager::LoadAllPlugin(CommonSetting* common)
 		if( plugin_table[iNo].m_state == PLS_DELETED ) continue;
 		if( nullptr != GetPlugin( iNo ) ) continue; // 2013.05.31 読み込み済み
 		std::wstring name = plugin_table[iNo].m_szName;
-		CPlugin* plugin = LoadPlugin( m_sBaseDir.c_str(), name.c_str(), szLangName.c_str() );
+		auto plugin = LoadPlugin( m_sBaseDir.c_str(), name.c_str(), szLangName.c_str() );
 		if( !plugin ){
 			plugin = LoadPlugin( m_sExePluginDir.c_str(), name.c_str(), szLangName.c_str() );
 		}
@@ -462,12 +393,12 @@ bool CPluginManager::LoadAllPlugin(CommonSetting* common)
 			// 要検討：plugin.defのidとsakuraw.iniのidの不一致処理
 			assert_warning( 0 == wcscmp( plugin_table[iNo].m_szId, plugin->m_sId.c_str() ) );
 			plugin->m_id = iNo;		//プラグインテーブルの行番号をIDとする
-			m_plugins.push_back( plugin );
+			auto& loaded = m_plugins.emplace_back(std::move(plugin));
 			plugin_table[iNo].m_state = PLS_LOADED;
 			// コマンド数設定
-			plugin_table[iNo].m_nCmdNum = plugin->GetCommandCount();
+			plugin_table[iNo].m_nCmdNum = loaded->GetCommandCount();
 
-			RegisterPlugin( plugin );
+			RegisterPlugin( loaded.get() );
 		}
 	}
 	
@@ -475,16 +406,15 @@ bool CPluginManager::LoadAllPlugin(CommonSetting* common)
 }
 
 //プラグインを読み込む
-CPlugin* CPluginManager::LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* pszPluginName, const WCHAR* pszLangName )
+std::unique_ptr<CPlugin> CPluginManager::LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* pszPluginName, const WCHAR* pszLangName )
 {
 	WCHAR pszBasePath[_MAX_PATH];
 	WCHAR pszPath[_MAX_PATH];
-	std::wstring strMlang;
 	CDataProfile cProfDef;				//プラグイン定義ファイル
 	CDataProfile cProfDefMLang;			//プラグイン定義ファイル(L10N)
 	CDataProfile* pcProfDefMLang = &cProfDefMLang; 
 	CDataProfile cProfOption;			//オプションファイル
-	CPlugin* plugin = nullptr;
+	std::unique_ptr<CPlugin> plugin;
 
 	DEBUG_TRACE(L"Load Plugin %s\n",  pszPluginName );
 
@@ -500,10 +430,9 @@ CPlugin* CPluginManager::LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* psz
 
 	//L10N定義ファイルを読む
 	//プラグイン定義ファイルを読み込む base\pluginname\local\plugin_en_us.def
-	strMlang = pszBasePath;
-	strMlang += L"\\" PII_L10NDIR L"\\" PII_L10NFILEBASE;
-	strMlang += pszLangName;
-	strMlang += PII_L10NFILEEXT;
+	std::wstring strMlang(pszBasePath);
+	strMlang.append(L"\\").append(PII_L10NDIR).append(L"\\");
+	strMlang.append(PII_L10NFILEBASE).append(pszLangName).append(PII_L10NFILEEXT);
 	cProfDefMLang.SetReadingMode();
 	if( !cProfDefMLang.ReadProfile( strMlang.c_str() ) ){
 		//プラグイン定義ファイルが存在しない
@@ -517,9 +446,9 @@ CPlugin* CPluginManager::LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* psz
 	cProfDef.IOProfileData( PII_PLUGIN, PII_PLUGIN_PLUGTYPE, sPlugType );
 
 	if( _wcsicmp( sPlugType.c_str(), L"wsh" ) == 0 ){
-		plugin = new CWSHPlugin( std::wstring(pszBasePath) );
+		plugin = std::make_unique<CWSHPlugin>( std::wstring(pszBasePath) );
 	}else if( _wcsicmp( sPlugType.c_str(), L"dll" ) == 0 ){
-		plugin = new CDllPlugin( std::wstring(pszBasePath) );
+		plugin = std::make_unique<CDllPlugin>( std::wstring(pszBasePath) );
 	}else{
 		return nullptr;
 	}
@@ -540,26 +469,22 @@ CPlugin* CPluginManager::LoadPlugin( const WCHAR* pszPluginDir, const WCHAR* psz
 }
 
 //プラグインをCJackManagerに登録する
-bool CPluginManager::RegisterPlugin( CPlugin* plugin )
+bool CPluginManager::RegisterPlugin( const CPlugin* plugin )
 {
 	CJackManager* pJackMgr = CJackManager::getInstance();
-	CPlug::Array plugs = plugin->GetPlugs();
-
-	for( CPlug::ArrayIter plug = plugs.begin() ; plug != plugs.end(); plug++ ){
-		pJackMgr->RegisterPlug( (*plug)->m_sJack.c_str(), *plug );
+	for (const auto& plug : plugin->GetPlugs()) {
+		pJackMgr->RegisterPlug(plug->m_sJack.c_str(), plug.get());
 	}
 
 	return true;
 }
 
 //プラグインのCJackManagerの登録を解除する
-bool CPluginManager::UnRegisterPlugin( CPlugin* plugin )
+bool CPluginManager::UnRegisterPlugin( const CPlugin* plugin )
 {
 	CJackManager* pJackMgr = CJackManager::getInstance();
-	CPlug::Array plugs = plugin->GetPlugs();
-
-	for( CPlug::ArrayIter plug = plugs.begin() ; plug != plugs.end(); plug++ ){
-		pJackMgr->UnRegisterPlug( (*plug)->m_sJack.c_str(), *plug );
+	for (const auto& plug : plugin->GetPlugs()) {
+		pJackMgr->UnRegisterPlug(plug->m_sJack.c_str(), plug.get());
 	}
 
 	return true;
@@ -568,10 +493,9 @@ bool CPluginManager::UnRegisterPlugin( CPlugin* plugin )
 //プラグインを取得する
 CPlugin* CPluginManager::GetPlugin( int id )
 {
-	for( CPlugin::ListIter plugin = m_plugins.begin() ; plugin != m_plugins.end(); plugin++ ){
-		if( (*plugin)->m_id == id ) return *plugin;
-	}
-	return nullptr;
+	const auto found = std::find_if(m_plugins.begin(), m_plugins.end(),
+		[id](const auto& plugin) { return plugin->m_id == id; });
+	return found == m_plugins.end() ? nullptr : found->get();
 }
 
 //プラグインを削除する

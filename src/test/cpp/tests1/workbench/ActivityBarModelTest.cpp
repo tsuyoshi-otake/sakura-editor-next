@@ -21,17 +21,51 @@ TEST(ActivityBarClickBehavior, OnlyDefaultVerticalPlacementTogglesThePrimarySide
 
 ActivityBarEntry ViewContainer(std::string id)
 {
-	return { .id = std::move(id), .label = L"View", .codicon = L"files" };
+	return { std::move(id), L"View", L"files" };
 }
 
 ActivityBarEntry GlobalAction(std::string id)
 {
-	return {
-		.id = std::move(id),
-		.label = L"Global",
-		.codicon = L"settings-gear",
-		.kind = ActivityBarEntryKind::GlobalAction,
-	};
+	return { std::move(id), L"Global", L"settings-gear", ActivityBarEntryKind::GlobalAction };
+}
+
+TEST(ActivityBarModel, ReprojectionResolvesAvailabilityAndActionKindByIdentity)
+{
+	ActivityBarModel model;
+	model.SetViewport(240, 35, ActivityBarOrientation::Horizontal);
+	model.SetEntries({ ViewContainer("one"), ViewContainer("two") });
+	model.SetSelectedItem("one");
+	model.SetFocusedItem("two");
+	model.SetHoveredItem("two");
+	model.SetPressedItem("two");
+	const auto before = model.GetButton(1);
+	model.SetItemVisible("two", false);
+	EXPECT_TRUE(before.visible);
+	EXPECT_TRUE(before.focused);
+	EXPECT_TRUE(before.pressed);
+	EXPECT_TRUE(before.hovered);
+	EXPECT_FALSE(model.Entries()[1].Visible());
+	EXPECT_FALSE(model.GetButton(1).visible);
+	EXPECT_TRUE(model.GetFocusedItem().empty());
+	model.SetEntries({ ViewContainer("two"), GlobalAction("one") });
+	EXPECT_TRUE(model.GetSelectedItem().empty());
+	EXPECT_TRUE(model.GetButton(1).IsGlobalAction());
+	EXPECT_FALSE(model.GetButton(1).selected);
+	EXPECT_FALSE(model.GetButton(0).pressed);
+	EXPECT_FALSE(model.GetButton(0).hovered);
+	EXPECT_EQ("two", model.HitTest(model.GetOuterInsetPixels(), 10));
+}
+
+TEST(ActivityBarModel, VerticalAndHorizontalLayoutShareTheSameViewportDefaults)
+{
+	ActivityBarModel model;
+	model.SetEntries({ ViewContainer("one") });
+	model.SetViewport(140, 100, ActivityBarOrientation::Horizontal, 0);
+	const auto horizontal = model.GetButton(0);
+	model.SetViewport(140, 100, ActivityBarOrientation::Vertical);
+	EXPECT_NE(horizontal.bounds, model.GetButton(0).bounds);
+	model.SetViewport(140, 100, ActivityBarOrientation::Horizontal);
+	EXPECT_EQ(horizontal, model.GetButton(0));
 }
 
 TEST(ActivityBarModel, VerticalLayoutPinsGlobalActionsToTheBottom)
@@ -89,11 +123,11 @@ TEST(ActivityBarModel, SourceControlBadgeUsesThePublishedCountAndVSCodeNumberFor
 TEST(ActivityBarModel, HorizontalCompactGeometryScalesAtSupportedDpis)
 {
 	struct Expectation {
-		unsigned int dpi;
-		int inset;
-		int item;
-		int height;
-		int icon;
+		const unsigned int dpi;
+		const int inset;
+		const int item;
+		const int height;
+		const int icon;
 	};
 	for (const auto expected : {
 		Expectation{ 96, 4, 26, 35, 16 },
@@ -169,6 +203,61 @@ TEST(ActivityBarModel, OverflowPreservesLogicalDropGapsBesideThePromotedContaine
 	EXPECT_EQ("f", model.HitTest(110, 10));
 	model.SetEntries({});
 	EXPECT_EQ(0U, model.ContainerInsertionIndexAt(110, 10));
+}
+
+TEST(ActivityBarModel, CallbackSurvivesSelfReplacementAndRejectsRecursiveInvocation)
+{
+	CActivityBar bar;
+	bar.SetEntries({ ViewContainer("one") });
+	bar.Layout({ 0, 0, 50, 200 }, 96);
+	int firstCalls = 0;
+	int secondCalls = 0;
+	bar.SetToggleRequestCallback([&](std::string_view id) {
+		++firstCalls;
+		if (firstCalls != 1) return;
+		EXPECT_FALSE(bar.Invoke(id));
+		bar.SetToggleRequestCallback([&](std::string_view next) {
+			++secondCalls;
+			EXPECT_EQ("two", next);
+		});
+		bar.SetEntries({ ViewContainer("two") });
+		EXPECT_EQ("one", id);
+		throw 29;
+	});
+	EXPECT_FALSE(bar.Invoke("one"));
+	EXPECT_EQ(1, firstCalls);
+	EXPECT_EQ(0, secondCalls);
+	EXPECT_FALSE(bar.Invoke("one"));
+	EXPECT_TRUE(bar.Invoke("two"));
+	EXPECT_EQ(1, secondCalls);
+	bar.Destroy();
+	EXPECT_FALSE(bar.Invoke("two"));
+	EXPECT_EQ(1, secondCalls);
+}
+
+TEST(ActivityBarModel, ToggleKeepsItsStateAndReleasesTheRegistrationAfterAThrow)
+{
+	CActivityBar bar;
+	bar.SetEntries({ ViewContainer("one") });
+	bar.Layout({ 0, 0, 50, 200 }, 96);
+	class ThrowOnce final {
+	public:
+		explicit ThrowOnce(int& observed) : m_observed(observed) {}
+		void operator()(std::string_view)
+		{
+			m_observed = ++m_calls;
+			if (m_calls == 1) throw 41;
+		}
+	private:
+		int& m_observed;
+		int m_calls = 0;
+	};
+	int observed = 0;
+	bar.SetToggleRequestCallback(ThrowOnce(observed));
+	EXPECT_FALSE(bar.Invoke("one"));
+	EXPECT_EQ(1, observed);
+	EXPECT_TRUE(bar.Invoke("one"));
+	EXPECT_EQ(2, observed);
 }
 
 TEST(ActivityBarModel, AutomationExposesOnlyDisplayedButtonsAndTheOverflowAction)
@@ -249,13 +338,13 @@ TEST(ActivityBarModel, HorizontalDropGapsUseTheCompactContainerAxis)
 
 TEST(ActivityBarDrag, NativeMouseGesturePublishesAContainerGapWithoutInvokingTheEntry)
 {
-	const HWND parent = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+	const auto parent = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
 		100, 100, 100, 200, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	ASSERT_NE(nullptr, parent);
 	int invokeCount = 0;
-	std::string draggedContainer;
 	POINT dropPoint{};
 	{
+		std::string draggedContainer;
 		CActivityBar bar([&invokeCount](std::string_view) { ++invokeCount; });
 		bar.SetContainerDragCallback([&](const std::string_view containerId, const POINT point) {
 			draggedContainer = containerId;

@@ -25,15 +25,28 @@ class CDocLineMgr;
 class CTsvModeInfo {
 	
 public:
+	[[nodiscard]] int Mode() const noexcept { return m_nTsvMode; }
+	[[nodiscard]] bool IsSeparator(wchar_t ch) const noexcept
+	{
+		return (m_nTsvMode == TSV_MODE_TSV && ch == L'\t')
+			|| (m_nTsvMode == TSV_MODE_CSV && ch == L',');
+	}
+	void SetCharacterWidth(CLayoutInt widest, CLayoutInt basic) noexcept
+	{
+		m_nMaxCharLayoutX = widest < basic ? basic : widest;
+	}
+	void SelectMode(int mode, const CDocLineMgr* lines)
+	{
+		if (m_nTsvMode != mode) Rebuild(mode, lines);
+	}
+	// Loading a different document requires recalculation even in the same mode.
+	void Rebuild(int mode, const CDocLineMgr* lines);
 	void SwapTabLengths(CTsvModeInfo& other) noexcept { m_tabLength.swap(other.m_tabLength); }
-	void CalcTabLength(CDocLineMgr* cDocLineMgr);	// タブ位置を再計算する
-	void CalcTabLength(LPCWSTR pLine);	// タブ位置を再計算する（一行）
-	CLayoutInt GetActualTabLength(CLayoutInt pos, CLayoutInt px) const;	// 指定したレイアウト位置のタブ幅を取得（折り返しは考慮しない）
-
-	int m_nTsvMode;
-	CLayoutInt m_nMaxCharLayoutX;
+	[[nodiscard]] CLayoutInt GetActualTabLength(CLayoutInt pos) const;
 
 private:
+	int m_nTsvMode = TSV_MODE_NONE;
+	CLayoutInt m_nMaxCharLayoutX{ 1 };
 	std::vector<int> m_tabLength;
 };
 #endif /* SAKURA_CTSVMODEINFO_3AD2F099_5EBE_493E_9DD3_FEBAEDDE9513_H_ */

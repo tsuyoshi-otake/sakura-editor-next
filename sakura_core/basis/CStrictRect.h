@@ -18,13 +18,19 @@ public:
 	typedef INT_TYPE	IntType;
 	typedef POINT_TYPE	PointType;
 public:
-	//メンバ変数は公開
-	IntType left;
-	IntType top;
-	IntType right;
-	IntType bottom;
+	// A rectangle is a complete snapshot. Clipped bounds may intentionally
+	// describe an empty area, so only paired selection points are normalized.
+	const IntType left;
+	const IntType top;
+	const IntType right;
+	const IntType bottom;
 
-public:
+	[[nodiscard]] static Me FromCorners(const PointType& first, const PointType& second)
+	{
+		return { t_min(first.GetX2(), second.GetX2()), t_min(first.GetY2(), second.GetY2()),
+			t_max(first.GetX2(), second.GetX2()), t_max(first.GetY2(), second.GetY2()) };
+	}
+
 	//!左上座標 (TopLeft)
 	PointType UpperLeft() const
 	{
@@ -42,13 +48,10 @@ public:
 		return pt.x>=left && pt.x<right && pt.y>=top && pt.y<bottom;
 	}
 
-	Me& UnionStrictRect(const Me& rc1, const Me& rc2)
+	[[nodiscard]] Me United(const Me& other) const
 	{
-		this->left   = t_min(rc1.left  , rc2.left);
-		this->top    = t_min(rc1.top   , rc2.top);
-		this->right  = t_max(rc1.right , rc2.right);
-		this->bottom = t_max(rc1.bottom, rc2.bottom);
-		return *this;
+		return { t_min(left, other.left), t_min(top, other.top),
+			t_max(right, other.right), t_max(bottom, other.bottom) };
 	}
 };
 #endif /* SAKURA_CSTRICTRECT_B41F0F96_8886_4ED1_B6FE_1B4EA70F58D8_H_ */

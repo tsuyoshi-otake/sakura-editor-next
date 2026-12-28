@@ -18,10 +18,15 @@ namespace {
 [[nodiscard]] bool ReadBoundedString(std::string_view text, std::size_t& index, std::wstring& value)
 {
 	json::SkipWhitespace(text, index);
-	if (!json::ReadWideString(text, index, value)) {
-		return false;
-	}
-	return value.size() <= kMaximumApiCommandStringLength;
+	// A UTF-16 code unit takes at most six JSON bytes (a \uXXXX escape).
+	// Limit the decoder's input before it allocates, then check the decoded
+	// length as well. Whitespace outside the two quotes consumes no budget.
+	constexpr std::size_t kMaxEncoded = 2 + 6 * kMaximumApiCommandStringLength;
+	std::size_t consumed = 0;
+	if (!json::ReadWideString(text.substr(index, kMaxEncoded), consumed, value)
+		|| value.size() > kMaximumApiCommandStringLength) return false;
+	index += consumed;
+	return true;
 }
 
 //!
@@ -63,8 +68,8 @@ namespace {
 		value.reset();
 		return true;
 	}
-	std::string key;
-	if (!json::ReadString(text, index, key) || key != "override") {
+	std::wstring key;
+	if (!ReadBoundedString(text, index, key) || key != L"override") {
 		return false;
 	}
 	if (!json::Expect(text, index, ':')) {
@@ -77,6 +82,13 @@ namespace {
 	}
 	value = decoded;
 	return json::Expect(text, index, '}');
+}
+
+// The optional display string is always last, for both commands.
+[[nodiscard]] bool ReadOptionalCaption(std::string_view text, std::size_t index, bool more, std::wstring& caption)
+{
+	if (more && (!ReadBoundedString(text, index, caption) || !json::Expect(text, index, ']'))) return false;
+	return json::AtEnd(text, index);
 }
 
 } // namespace
@@ -101,8 +113,10 @@ std::optional<ApiDiffArguments> ParseApiDiffArguments(std::string_view arguments
 		return std::nullopt;
 	}
 
-	ApiDiffArguments arguments;
-	if (!ReadBoundedString(argumentsJson, index, arguments.originalUri)) {
+	std::wstring original;
+	std::wstring modified;
+	std::wstring title;
+	if (!ReadBoundedString(argumentsJson, index, original)) {
 		return std::nullopt;
 	}
 	bool more = false;
@@ -110,21 +124,14 @@ std::optional<ApiDiffArguments> ParseApiDiffArguments(std::string_view arguments
 		// A comparison needs both sides. One URI is not a shorter `vscode.diff`.
 		return std::nullopt;
 	}
-	if (!ReadBoundedString(argumentsJson, index, arguments.modifiedUri)) {
+	if (!ReadBoundedString(argumentsJson, index, modified)) {
 		return std::nullopt;
 	}
 	if (!ReadSeparatorOrEnd(argumentsJson, index, more)) {
 		return std::nullopt;
 	}
-	if (more) {
-		if (!ReadBoundedString(argumentsJson, index, arguments.title)) {
-			return std::nullopt;
-		}
-		if (!ReadSeparatorOrEnd(argumentsJson, index, more) || more) {
-			return std::nullopt;
-		}
-	}
-	return json::AtEnd(argumentsJson, index) ? std::optional{ std::move(arguments) } : std::nullopt;
+	if (!ReadOptionalCaption(argumentsJson, index, more, title)) return std::nullopt;
+	return std::optional<ApiDiffArguments>(std::in_place, std::move(original), std::move(modified), std::move(title));
 }
 
 std::string BuildApiOpenArguments(const ApiOpenArguments& arguments)
@@ -155,8 +162,10 @@ std::optional<ApiOpenArguments> ParseApiOpenArguments(std::string_view arguments
 		return std::nullopt;
 	}
 
-	ApiOpenArguments arguments;
-	if (!ReadBoundedString(argumentsJson, index, arguments.resourceUri)) {
+	std::wstring resource;
+	std::optional<bool> editorOverride;
+	std::wstring label;
+	if (!ReadBoundedString(argumentsJson, index, resource)) {
 		return std::nullopt;
 	}
 	bool more = false;
@@ -164,22 +173,15 @@ std::optional<ApiOpenArguments> ParseApiOpenArguments(std::string_view arguments
 		return std::nullopt;
 	}
 	if (more) {
-		if (!ReadShowOptions(argumentsJson, index, arguments.overrideEditor)) {
+		if (!ReadShowOptions(argumentsJson, index, editorOverride)) {
 			return std::nullopt;
 		}
 		if (!ReadSeparatorOrEnd(argumentsJson, index, more)) {
 			return std::nullopt;
 		}
 	}
-	if (more) {
-		if (!ReadBoundedString(argumentsJson, index, arguments.label)) {
-			return std::nullopt;
-		}
-		if (!ReadSeparatorOrEnd(argumentsJson, index, more) || more) {
-			return std::nullopt;
-		}
-	}
-	return json::AtEnd(argumentsJson, index) ? std::optional{ std::move(arguments) } : std::nullopt;
+	if (!ReadOptionalCaption(argumentsJson, index, more, label)) return std::nullopt;
+	return std::optional<ApiOpenArguments>(std::in_place, std::move(resource), editorOverride, std::move(label));
 }
 
 } // namespace workbench::commands

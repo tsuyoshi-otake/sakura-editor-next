@@ -41,31 +41,23 @@ static const DWORD p_helpids[] = {	// 2006.10.10 ryoji
 	0, 0
 };
 
-CDlgWinSize::CDlgWinSize()
-{
-	return;
-}
-
-CDlgWinSize::~CDlgWinSize()
-{
-	return;
-}
-
 // !モーダルダイアログの表示
 int CDlgWinSize::DoModal(
 	HINSTANCE		hInstance,
-	HWND			hwndParent,
+	cxx::WindowMessage::Handle hwndParent,
 	EWinSizeMode&	eSaveWinSize,	//!< [in,out] ウィンドウ位置継承
 	EWinSizeMode&	eSaveWinPos,	//!< [in,out] ウィンドウサイズ継承
 	int&			nWinSizeType,	//!< [in,out] ウィンドウの実行時の大きさ
 	RECT&			rc				//!< [in,out] 幅、高さ、左、上
 )
 {
+	if (GetHwnd()) return FALSE;
 	m_eSaveWinSize = eSaveWinSize;
 	m_eSaveWinPos  = eSaveWinPos;
 	m_nWinSizeType = nWinSizeType;
 	m_rc = rc;
-	(void)CDialog::DoModal( hInstance, hwndParent, IDD_WINPOSSIZE, (LPARAM)nullptr );
+	// Both buttons copy the controls back to the parent property page.
+	if (CDialog::DoModal(hInstance, hwndParent, IDD_WINPOSSIZE) == -1) return FALSE;
 	eSaveWinSize = m_eSaveWinSize;
 	eSaveWinPos  = m_eSaveWinPos;
 	nWinSizeType = m_nWinSizeType;
@@ -75,11 +67,9 @@ int CDlgWinSize::DoModal(
 
 /*! 初期化処理
 */
-BOOL CDlgWinSize::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgWinSize::OnInitDialog()
 {
-	const auto hWndDlg = hwndDlg;
-
-	_SetHwnd( hwndDlg );
+	const auto hWndDlg = GetHwnd();
 
 	ApiWrap::Combo_AddString( GetItemHwnd( IDC_COMBO_WINTYPE ), LS( STR_DLGWINSZ_NORMAL ) );	//L"普通"
 	ApiWrap::Combo_AddString( GetItemHwnd( IDC_COMBO_WINTYPE ), LS( STR_DLGWINSZ_MAXIMIZE ) );	//L"最大化"
@@ -92,7 +82,7 @@ BOOL CDlgWinSize::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_WX, -30000, 30000);
 	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_WY, -30000, 30000);
 
-	return CDialog::OnInitDialog( hwndDlg, wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgWinSize::OnBnClicked( int wID )
@@ -118,9 +108,6 @@ BOOL CDlgWinSize::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
-
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
 {
@@ -135,17 +122,17 @@ static bool isImeUndesirable(int id)
 	}
 }
 
-BOOL CDlgWinSize::OnEnSetFocus(HWND hwndCtl, int wID)
+BOOL CDlgWinSize::OnEnSetFocus(ControlSource control)
 {
-	if (isImeUndesirable(wID))
-		ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+	if (isImeUndesirable(control.id))
+		ImeSetOpen(control.sender, FALSE, &m_imeOpenBeforeFocus);
 	return 0;
 }
 
-BOOL CDlgWinSize::OnEnKillFocus(HWND hwndCtl, int wID)
+BOOL CDlgWinSize::OnEnKillFocus(ControlSource control)
 {
-	if (isImeUndesirable(wID))
-		ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+	if (isImeUndesirable(control.id))
+		ImeSetOpen(control.sender, m_imeOpenBeforeFocus, nullptr);
 	return 0;
 }
 

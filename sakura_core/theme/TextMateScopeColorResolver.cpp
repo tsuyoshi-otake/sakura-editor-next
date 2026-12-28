@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -8,6 +8,7 @@
 #include "StdAfx.h"
 #include "theme/TextMateScopeColorResolver.h"
 
+#include <algorithm>
 #include <cwctype>
 
 namespace theme {
@@ -27,11 +28,7 @@ namespace {
 
 [[nodiscard]] int CountDotSegments(std::wstring_view part) noexcept
 {
-	int count = 1;
-	for (const wchar_t c : part) {
-		if (c == L'.') ++count;
-	}
-	return count;
+	return 1 + static_cast<int>(std::ranges::count(part, L'.'));
 }
 
 [[nodiscard]] std::vector<std::wstring_view> SplitOnWhitespace(std::wstring_view selector)
@@ -82,18 +79,18 @@ std::optional<int> TextMateScopeColorResolver::MatchSelectorForTesting(
 ScopeColorMatch TextMateScopeColorResolver::Resolve(
 	const std::vector<std::wstring>& scopePath, const std::vector<ThemeTokenColorRule>& tokenColors) noexcept
 {
-	ScopeColorMatch best;
+	const ThemeTokenColorRule* best = nullptr;
 	int bestScore = -1;
 
 	for (const ThemeTokenColorRule& rule : tokenColors) {
 		int ruleBestScore = -1;
-		if (rule.scopes.empty()) {
+		if (rule.Scopes().empty()) {
 			// VS Code treats a `tokenColors` entry with no `scope` at all as a
 			// theme-wide default (typically the first entry in a theme file);
 			// it matches every scope path at the lowest possible specificity.
 			ruleBestScore = 0;
 		} else {
-			for (const std::wstring& selector : rule.scopes) {
+			for (const std::wstring& selector : rule.Scopes()) {
 				const std::optional<int> score = MatchSelectorForTesting(selector, scopePath);
 				if (score.has_value() && *score > ruleBestScore) ruleBestScore = *score;
 			}
@@ -105,14 +102,11 @@ ScopeColorMatch TextMateScopeColorResolver::Resolve(
 		// when a theme lists two equally-specific rules for the same scope.
 		if (ruleBestScore >= bestScore) {
 			bestScore = ruleBestScore;
-			best.foreground = rule.foreground;
-			best.background = rule.background;
-			best.fontStyle = rule.fontStyle;
-			best.matched = true;
+			best = &rule;
 		}
 	}
 
-	return best;
+	return best ? ScopeColorMatch(*best) : ScopeColorMatch{};
 }
 
 } // namespace theme

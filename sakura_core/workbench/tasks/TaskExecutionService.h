@@ -26,16 +26,33 @@
 namespace workbench::tasks {
 
 //! Caller identity used to make a task start/cancel/close exactly replayable.
-struct TaskExecutionOperation final {
-	std::string operationId;
-	std::optional<std::uint64_t> expectedRevision;
+class TaskExecutionOperation final {
+public:
+	explicit TaskExecutionOperation(std::string id)
+		: TaskExecutionOperation(std::move(id), std::nullopt) {}
+	TaskExecutionOperation(std::string id, std::optional<std::uint64_t> expected)
+		: m_operationId(std::move(id)), m_expectedRevision(expected) {}
+
+	[[nodiscard]] const std::string& Id() const noexcept { return m_operationId; }
+	[[nodiscard]] std::optional<std::uint64_t> ExpectedRevision() const noexcept { return m_expectedRevision; }
+
+private:
+	std::string m_operationId;
+	std::optional<std::uint64_t> m_expectedRevision;
 };
 
 //! Exact accepted Linux folder and live connection epoch. Never compare
 //! authorities or POSIX paths using Windows or generic URI case folding.
-struct TaskRemoteScope final {
+class TaskRemoteScope final {
 	platform::uri::Uri folderUri;
-	std::uint64_t generation{};
+	std::uint64_t generation;
+
+public:
+	TaskRemoteScope(const platform::uri::Uri& root, std::uint64_t epoch)
+		: folderUri(root), generation(epoch) {}
+
+	[[nodiscard]] const platform::uri::Uri& Folder() const noexcept { return folderUri; }
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return generation; }
 
 	[[nodiscard]] bool IsValid() const noexcept;
 	[[nodiscard]] bool Matches(const TaskRemoteScope& other) const noexcept;
@@ -44,21 +61,23 @@ struct TaskRemoteScope final {
 /*! 
 	@brief A launch description passed to the host-owned terminal policy.
 
-	Process tasks map directly to `terminalLaunchOptions.executablePath` and its
+	Process tasks map directly to `terminalLaunchOptions.ExecutablePath()` and its
 	argument vector. Shell tasks deliberately leave that executable path empty:
 	the factory chooses the shell/interpreter and its quoting policy, and receives
 	the command and argument tokens separately. This service never concatenates a
 	command line or assumes PowerShell/cmd.exe.
 */
 struct TaskTerminalLaunchRequest final {
-	ETaskExecutionKind executionKind{ ETaskExecutionKind::Shell };
-	terminal::TerminalLaunchOptions terminalLaunchOptions;
-	std::wstring shellCommand;
-	std::vector<std::wstring> shellArguments;
+	//! The service publishes an expanded command, options and scope together.
+	//! A host still validates the complete request against its own policy.
+	const ETaskExecutionKind executionKind{ ETaskExecutionKind::Shell };
+	const terminal::TerminalLaunchOptions terminalLaunchOptions;
+	const std::wstring shellCommand{};
+	const std::vector<std::wstring> shellArguments{};
 	//! A workspace-derived executable path is data, never a shell script fragment.
-	bool shellCommandIsPath{};
+	const bool shellCommandIsPath{};
 	//! Absent for local tasks. A bound remote task must never enter a local factory.
-	std::optional<TaskRemoteScope> remoteScope;
+	const std::optional<TaskRemoteScope> remoteScope{};
 };
 
 enum class ETaskSessionExitKind : std::uint8_t {
@@ -67,10 +86,22 @@ enum class ETaskSessionExitKind : std::uint8_t {
 	Failed,
 };
 
-struct TaskSessionExit final {
-	ETaskSessionExitKind kind{ ETaskSessionExitKind::Exited };
-	std::uint32_t exitCode{};
-	std::wstring diagnostic;
+//! Completion is published once, with a best-effort diagnostic. A cancelled
+//! session can still carry the process error observed during shutdown.
+class TaskSessionExit final {
+public:
+	explicit TaskSessionExit(ETaskSessionExitKind kind) noexcept : TaskSessionExit(kind, 0) {}
+	TaskSessionExit(ETaskSessionExitKind kind, std::uint32_t code, std::wstring diagnostic = {}) noexcept
+		: m_kind(kind), m_exitCode(code), m_diagnostic(std::move(diagnostic)) {}
+
+	[[nodiscard]] ETaskSessionExitKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] std::uint32_t ExitCode() const noexcept { return m_exitCode; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+
+private:
+	ETaskSessionExitKind m_kind;
+	std::uint32_t m_exitCode;
+	std::wstring m_diagnostic;
 };
 
 struct TaskExecutionSessionCallbacks final {
@@ -83,18 +114,32 @@ struct TaskExecutionSessionCallbacks final {
 	std::function<void(std::span<const std::uint8_t>)> output;
 };
 
-struct TaskExecutionSessionStartResult final {
-	bool succeeded{};
-	std::uint32_t errorCode{};
-	std::wstring diagnostic;
-	//! Only a runtime-backed session can be projected by the native panel.
-	terminal::TerminalInstanceId terminalInstanceId;
-
-	[[nodiscard]] static TaskExecutionSessionStartResult Success() noexcept { return { true, 0, {} }; }
-	[[nodiscard]] static TaskExecutionSessionStartResult Failure(std::uint32_t errorCode, std::wstring diagnostic)
+class TaskExecutionSessionStartResult final {
+public:
+	//! Only a successful runtime-backed session can be projected by the native panel.
+	[[nodiscard]] static TaskExecutionSessionStartResult Success(terminal::TerminalInstanceId instance = {}) noexcept
 	{
-		return { false, errorCode, std::move(diagnostic) };
+		return { true, 0, {}, instance };
 	}
+	[[nodiscard]] static TaskExecutionSessionStartResult Failure(std::uint32_t errorCode, std::wstring diagnostic) noexcept
+	{
+		return { false, errorCode, std::move(diagnostic), {} };
+	}
+
+	[[nodiscard]] bool Succeeded() const noexcept { return m_succeeded; }
+	[[nodiscard]] std::uint32_t ErrorCode() const noexcept { return m_errorCode; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+	[[nodiscard]] terminal::TerminalInstanceId TerminalId() const noexcept { return m_instance; }
+
+private:
+	TaskExecutionSessionStartResult(bool succeeded, std::uint32_t errorCode,
+		std::wstring diagnostic, terminal::TerminalInstanceId instance) noexcept
+		: m_succeeded(succeeded), m_errorCode(errorCode), m_diagnostic(std::move(diagnostic)), m_instance(instance) {}
+
+	bool m_succeeded;
+	std::uint32_t m_errorCode;
+	std::wstring m_diagnostic;
+	terminal::TerminalInstanceId m_instance;
 };
 
 /*! 
@@ -110,20 +155,32 @@ enum class ETaskExecutionSessionCloseKind : std::uint8_t {
 	HostFailure,
 };
 
-struct TaskExecutionSessionCloseResult final {
-	ETaskExecutionSessionCloseKind kind{ ETaskExecutionSessionCloseKind::Closed };
-	std::uint32_t errorCode{};
-	std::wstring diagnostic;
-
-	[[nodiscard]] static TaskExecutionSessionCloseResult Closed() noexcept { return {}; }
-	[[nodiscard]] static TaskExecutionSessionCloseResult TimedOut(std::wstring diagnostic)
+class TaskExecutionSessionCloseResult final {
+public:
+	[[nodiscard]] static TaskExecutionSessionCloseResult Closed() noexcept
+	{
+		return { ETaskExecutionSessionCloseKind::Closed, 0, {} };
+	}
+	[[nodiscard]] static TaskExecutionSessionCloseResult TimedOut(std::wstring diagnostic) noexcept
 	{
 		return { ETaskExecutionSessionCloseKind::TimedOut, 0, std::move(diagnostic) };
 	}
-	[[nodiscard]] static TaskExecutionSessionCloseResult HostFailure(std::uint32_t errorCode, std::wstring diagnostic)
+	[[nodiscard]] static TaskExecutionSessionCloseResult HostFailure(std::uint32_t errorCode, std::wstring diagnostic) noexcept
 	{
 		return { ETaskExecutionSessionCloseKind::HostFailure, errorCode, std::move(diagnostic) };
 	}
+
+	[[nodiscard]] ETaskExecutionSessionCloseKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] std::uint32_t ErrorCode() const noexcept { return m_errorCode; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+
+private:
+	TaskExecutionSessionCloseResult(ETaskExecutionSessionCloseKind kind, std::uint32_t code, std::wstring diagnostic) noexcept
+		: m_kind(kind), m_errorCode(code), m_diagnostic(std::move(diagnostic)) {}
+
+	ETaskExecutionSessionCloseKind m_kind;
+	std::uint32_t m_errorCode;
+	std::wstring m_diagnostic;
 };
 
 enum class ETaskExecutionRunState : std::uint8_t;
@@ -226,14 +283,35 @@ enum class ETaskExecutionOperationReason : std::uint8_t {
 	StopInProgress,
 };
 
-struct TaskExecutionOperationResult final {
+//! The service alone can associate a run, revision and terminal with an
+//! operation. A replay preserves the original failure and terminal identity.
+class TaskExecutionOperationResult final {
+	friend class TaskExecutionService;
+
+	TaskExecutionOperationResult(ETaskExecutionOperationStatus outcome, ETaskExecutionOperationReason cause,
+		std::uint64_t current = 0, std::optional<std::uint64_t> run = std::nullopt, std::uint32_t code = 0,
+		std::wstring message = {}, terminal::TerminalInstanceId instance = {}) noexcept
+		: status(outcome), reason(cause), revision(current), runId(run), errorCode(code),
+		diagnostic(std::move(message)), terminalInstanceId(instance) {}
+
 	ETaskExecutionOperationStatus status{ ETaskExecutionOperationStatus::Rejected };
 	ETaskExecutionOperationReason reason{ ETaskExecutionOperationReason::None };
 	std::uint64_t revision{};
 	std::optional<std::uint64_t> runId;
 	std::uint32_t errorCode{};
 	std::wstring diagnostic;
-	terminal::TerminalInstanceId terminalInstanceId;
+	terminal::TerminalInstanceId terminalInstanceId{};
+
+public:
+	//! Empty result for a request that never reached the service (e.g. disconnection).
+	TaskExecutionOperationResult() = default;
+	[[nodiscard]] ETaskExecutionOperationStatus Status() const noexcept { return status; }
+	[[nodiscard]] ETaskExecutionOperationReason Reason() const noexcept { return reason; }
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return revision; }
+	[[nodiscard]] std::optional<std::uint64_t> RunId() const noexcept { return runId; }
+	[[nodiscard]] std::uint32_t ErrorCode() const noexcept { return errorCode; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return diagnostic; }
+	[[nodiscard]] terminal::TerminalInstanceId TerminalId() const noexcept { return terminalInstanceId; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -242,32 +320,44 @@ struct TaskExecutionOperationResult final {
 	}
 };
 
-struct TaskExecutionStartRequest final {
-	TaskExecutionOperation operation;
-	TaskConfigurationDefinition definition;
-	terminal::TerminalSize initialSize{};
+//! Own the selected definition across asynchronous revalidation. Replacing
+//! the selection requires constructing a new request with its operation.
+class TaskExecutionStartRequest final {
+public:
+	TaskExecutionStartRequest(TaskExecutionOperation operation, TaskConfigurationDefinition definition,
+		terminal::TerminalSize size = {})
+		: m_operation(std::move(operation)), m_definition(std::move(definition)), m_initialSize(size) {}
+
+	[[nodiscard]] const TaskExecutionOperation& Operation() const noexcept { return m_operation; }
+	[[nodiscard]] const TaskConfigurationDefinition& Definition() const noexcept { return m_definition; }
+	[[nodiscard]] terminal::TerminalSize InitialSize() const noexcept { return m_initialSize; }
+
+private:
+	TaskExecutionOperation m_operation;
+	TaskConfigurationDefinition m_definition;
+	terminal::TerminalSize m_initialSize;
 };
 
 struct TaskExecutionRunMutationRequest final {
-	TaskExecutionOperation operation;
-	std::uint64_t runId{};
+	const TaskExecutionOperation operation;
+	const std::uint64_t runId{};
 };
 
 struct TaskExecutionRunSnapshot final {
-	std::uint64_t runId{};
-	std::wstring label;
-	ETaskExecutionKind executionKind{ ETaskExecutionKind::Shell };
-	ETaskExecutionRunState state{ ETaskExecutionRunState::Starting };
-	std::uint32_t exitCode{};
-	std::wstring diagnostic;
+	const std::uint64_t runId{};
+	const std::wstring label;
+	const ETaskExecutionKind executionKind{ ETaskExecutionKind::Shell };
+	const ETaskExecutionRunState state{ ETaskExecutionRunState::Starting };
+	const std::uint32_t exitCode{};
+	const std::wstring diagnostic;
 };
 
 struct TaskExecutionServiceSnapshot final {
-	std::uint64_t revision{};
-	bool stopped{};
+	const std::uint64_t revision{};
+	const bool stopped{};
 	//! Advisory notifications are bounded; snapshots remain authoritative when this is nonzero.
-	std::uint64_t droppedNotificationCount{};
-	std::vector<TaskExecutionRunSnapshot> runs;
+	const std::uint64_t droppedNotificationCount{};
+	const std::vector<TaskExecutionRunSnapshot> runs;
 };
 
 enum class ETaskExecutionChangeKind : std::uint8_t {
@@ -288,17 +378,26 @@ struct TaskExecutionServiceChange final {
 	ETaskExecutionRunState state{ ETaskExecutionRunState::Starting };
 };
 
-using TaskExecutionSubscriptionId = std::uint64_t;
+//! The handle may outlive the service. Disconnecting does not wait for delivery.
+//! Already queued changes retain the listeners present at commit.
+class ITaskExecutionSubscription {
+public:
+	virtual ~ITaskExecutionSubscription() = default;
+};
+using TaskExecutionSubscription = std::unique_ptr<ITaskExecutionSubscription>;
 using TaskExecutionListener = std::function<void(const TaskExecutionServiceChange&)>;
 
 struct TaskExecutionServiceLimits final {
-	std::size_t maximumActiveRuns{ 16 };
-	std::size_t maximumRetainedRuns{ 256 };
-	std::size_t maximumSubscriptions{ 128 };
-	std::size_t maximumRememberedOperations{ 512 };
-	std::size_t maximumPendingNotifications{ 512 };
+	const std::size_t maximumActiveRuns{ 16 };
+	const std::size_t maximumRetainedRuns{ 256 };
+	const std::size_t maximumSubscriptions{ 128 };
+	const std::size_t maximumRememberedOperations{ 512 };
+	const std::size_t maximumPendingNotifications{ 512 };
 	//! One bounded budget shared by every session during a Stop fan-out.
-	std::chrono::milliseconds sessionCloseTimeout{ std::chrono::seconds(2) };
+	const std::chrono::milliseconds sessionCloseTimeout{ std::chrono::seconds(2) };
+	//! A zero count still admits one element. A negative timeout means immediate cleanup.
+	[[nodiscard]] TaskExecutionServiceLimits Effective() const noexcept;
+
 };
 
 /*! 
@@ -310,12 +409,15 @@ struct TaskExecutionServiceLimits final {
 */
 class TaskExecutionService final {
 public:
-	explicit TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory,
-		TaskExecutionServiceLimits limits = {}, TaskRunObserverFactory runObserverFactory = {});
+	//! A host without a problem collector still owns the full session lifetime.
+	explicit TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory);
+	TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory, TaskExecutionServiceLimits limits);
+	//! Bind the observer once, before admitting any runs.
+	TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory,
+		TaskExecutionServiceLimits limits, TaskRunObserverFactory runObserverFactory);
 	~TaskExecutionService();
 
 	TaskExecutionService(const TaskExecutionService&) = delete;
-	TaskExecutionService& operator=(const TaskExecutionService&) = delete;
 
 	[[nodiscard]] TaskExecutionOperationResult Start(const TaskExecutionStartRequest& request);
 	[[nodiscard]] TaskExecutionOperationResult Cancel(const TaskExecutionRunMutationRequest& request);
@@ -324,15 +426,16 @@ public:
 	[[nodiscard]] TaskExecutionOperationResult Stop();
 
 	[[nodiscard]] TaskExecutionServiceSnapshot Snapshot() const;
-	[[nodiscard]] std::optional<TaskExecutionSubscriptionId> Subscribe(TaskExecutionListener listener);
-	void Unsubscribe(TaskExecutionSubscriptionId subscriptionId) noexcept;
+	//! Keep the returned connection while listening. A null handle indicates refusal.
+	[[nodiscard]] TaskExecutionSubscription Observe(TaskExecutionListener listener);
 
 	[[nodiscard]] static bool IsValidOperationId(std::string_view value) noexcept;
 
 private:
 	struct Impl;
 	void ProcessDeferredStop();
-	std::shared_ptr<Impl> m_impl;
+	//! A service owns the same model through Stop, even during reentrant delivery.
+	const std::shared_ptr<Impl> m_impl;
 };
 
 } // namespace workbench::tasks

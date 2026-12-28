@@ -84,6 +84,7 @@ void CRecentImp<T, S>::Terminate()
 	m_pbUserItemFavorite = nullptr;
 
 	m_nArrayCount  = 0;
+	m_nTextMaxLength = 0;
 }
 
 /*
@@ -134,20 +135,6 @@ bool CRecentImp<T, S>::SetFavorite( int nIndex, bool bFavorite )
 	m_pbUserItemFavorite[nIndex] = bFavorite;
 
 	return true;
-}
-
-/*
-	すべてのお気に入り状態を解除する。
-*/
-template <class T, class S>
-void CRecentImp<T, S>::ResetAllFavorite()
-{
-	if( ! IsAvailable() ) return;
-
-	for( int i = 0; i < *m_pnUserItemCount; i++ )
-	{
-		SetFavorite( i, false );
-	}
 }
 
 /*
@@ -484,9 +471,6 @@ int CRecentImp<T, S>::GetOldestItem( int nIndex, bool bFavorite )
 template <class T, class S>
 bool CRecentImp<T, S>::ChangeViewCount( int nViewCount )
 {
-	int	i;
-	int	nIndex;
-
 	//範囲外ならエラー
 	if( ! IsAvailable() ) return false;
 	if( nViewCount < 0 || nViewCount > m_nArrayCount ) return false;
@@ -501,7 +485,7 @@ bool CRecentImp<T, S>::ChangeViewCount( int nViewCount )
 	if( nViewCount >= *m_pnUserItemCount ) return true;
 
 	//最も古いお気に入りを探す。
-	i = GetOldestItem( *m_pnUserItemCount - 1, true );
+	int i = GetOldestItem( *m_pnUserItemCount - 1, true );
 	if( -1 == i ) return true;	//ないので何もしないで終了
 
 	//表示外アイテムを表示内に移動する。
@@ -510,7 +494,7 @@ bool CRecentImp<T, S>::ChangeViewCount( int nViewCount )
 		if( IsFavorite( i ) )
 		{
 			//カレント位置から上に通常アイテムを探す
-			nIndex = GetOldestItem( i - 1, false );
+			const auto nIndex = GetOldestItem( i - 1, false );
 			if( -1 == nIndex ) break;	//もう1個もない
 
 			//見つかったアイテムをカレント位置に移動する

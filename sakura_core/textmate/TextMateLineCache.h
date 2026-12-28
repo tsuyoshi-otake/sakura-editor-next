@@ -6,12 +6,14 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "textmate/TextMateTokenizer.h"
@@ -40,24 +42,14 @@ namespace textmate {
 //! `ApplyEdits` template.
 class TextMateLineCache final {
 public:
-	struct LineEntry final {
-		//! End-of-line rule stack. May be non-null for a line with no tokens
-		//! yet: `AcceptChange` keeps the last old line's state on the last new
-		//! line as the convergence anchor (VS Code
-		//! `TokenizationStateStore.acceptChange`).
-		RuleStackHandle stateAfter;
-		std::vector<TextMateToken> tokens;
-		bool hasTokens = false;
-	};
-
 	struct EnsureResult final {
-		std::size_t tokenized = 0;
+		const std::size_t tokenized = 0;
 		//! The smallest line index that this call *newly* marked invalid
 		//! because the previous line's end state changed. `nullopt` when no
 		//! new invalidation happened. The view uses it to repaint the lines
 		//! below a state-changing edit (VS Code repaints them via
 		//! `onDidChangeTokens`).
-		std::optional<std::size_t> firstNewlyInvalidatedLine;
+		const std::optional<std::size_t> firstNewlyInvalidatedLine;
 	};
 
 	//! Discards every entry and marks the whole document `[0, lineCount)`
@@ -72,8 +64,8 @@ public:
 	//! deletion must still re-validate the line that shifted into place.
 	//! Entries outside the range keep tokens/state and are NOT invalidated.
 	//! When both counts are non-zero the last new entry keeps the last old
-	//! line's `stateAfter` as the convergence anchor; its tokens are cleared
-	//! (`hasTokens == false`).
+	//! line's `StateAfter` as the convergence anchor; its tokens are cleared
+	//! (`HasTokens` returns false).
 	void AcceptChange(std::size_t firstLine, std::size_t oldLineCount, std::size_t newLineCount);
 
 	//! Applies a sequence of edit records (e.g. `CDocLineMgr::CollectTextEdits`
@@ -87,11 +79,9 @@ public:
 	template <typename EditRange>
 	void ApplyEdits(const EditRange& edits, std::size_t currentLineCount)
 	{
-		for (const auto& edit : edits) {
-			if (edit.full) {
-				Reset(currentLineCount);
-				return;
-			}
+		if (std::ranges::any_of(edits, [](const auto& edit) { return edit.full; })) {
+			Reset(currentLineCount);
+			return;
 		}
 		for (const auto& edit : edits) {
 			AcceptChange(
@@ -103,7 +93,7 @@ public:
 	}
 
 	//! Tokens for `line`, including a still-invalid line's previous tokens.
-	//! nullptr only for a line that has never produced tokens (`hasTokens`).
+	//! nullptr only for a line that has never produced tokens (`HasTokens` returns false).
 	[[nodiscard]] const std::vector<TextMateToken>* GetTokens(std::size_t line) const noexcept;
 
 	[[nodiscard]] bool HasTokens(std::size_t line) const noexcept;
@@ -112,10 +102,11 @@ public:
 	[[nodiscard]] std::size_t FirstInvalidLine() const noexcept;
 	[[nodiscard]] std::size_t LineCount() const noexcept { return m_lineCount; }
 	[[nodiscard]] std::size_t StoredLineCount() const noexcept { return m_entries.size(); }
-	[[nodiscard]] const LineEntry& Entry(std::size_t line) const
+	//! Copy the shared handle. The caller can retain a convergence point
+	//! across edits without borrowing a deque element that may be spliced.
+	[[nodiscard]] RuleStackHandle StateAfter(std::size_t line) const noexcept
 	{
-		static const LineEntry unresolved;
-		return line < StoredLineCount() ? m_entries[line] : unresolved;
+		return line < StoredLineCount() ? m_entries[line].State() : RuleStackHandle{};
 	}
 
 	using LineTextFn = std::function<std::wstring_view(std::size_t)>;
@@ -132,6 +123,31 @@ public:
 		const LineTextFn& lineText, const TokenizeFn& tokenize);
 
 private:
+	class LineEntry final {
+	public:
+		[[nodiscard]] const RuleStackHandle& State() const noexcept { return m_state; }
+		[[nodiscard]] const std::vector<TextMateToken>* Tokens() const noexcept
+		{
+			return m_tokens ? &*m_tokens : nullptr;
+		}
+		// AcceptChange retains the final old state as an anchor on the
+		// final new line. It must not reuse the old tokens for changed text.
+		void KeepAnchor(RuleStackHandle state = {}) noexcept
+		{
+			m_state = std::move(state);
+			m_tokens.reset();
+		}
+		void Commit(RuleStackHandle state, std::vector<TextMateToken> tokens) noexcept
+		{
+			m_state = std::move(state);
+			m_tokens.emplace(std::move(tokens));
+		}
+	private:
+		RuleStackHandle m_state;
+		// A resolved blank line has an empty vector, not an absent result.
+		std::optional<std::vector<TextMateToken>> m_tokens;
+	};
+
 	void SpliceStoredLines(std::size_t firstLine, std::size_t oldLineCount, std::size_t newLineCount);
 	void ShiftInvalidRanges(std::size_t firstLine, std::size_t oldEnd, std::size_t newLineCount);
 	// Sorted disjoint half-open ranges, the RangePriorityQueueImpl shape.

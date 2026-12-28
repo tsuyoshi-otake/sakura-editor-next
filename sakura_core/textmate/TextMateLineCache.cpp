@@ -99,17 +99,14 @@ void TextMateLineCache::SpliceStoredLines(std::size_t firstLine, std::size_t old
 	// rest of the replaced range.
 	RuleStackHandle kept;
 	if (oldLineCount > 0 && newLineCount > 0) {
-		kept = std::move(m_entries[firstLine + oldLineCount - 1].stateAfter);
+		kept = StateAfter(firstLine + oldLineCount - 1);
 	}
 
 	// Splice only the difference: reset min(old, new) entries in place, then
 	// erase or insert |old - new| entries. A 1->1 in-line edit moves nothing.
 	const std::size_t common = (std::min)(oldLineCount, newLineCount);
 	for (std::size_t i = 0; i < common; ++i) {
-		auto& entry = m_entries[firstLine + i];
-		entry.stateAfter.reset();
-		entry.tokens.clear();
-		entry.hasTokens = false;
+		m_entries[firstLine + i].KeepAnchor();
 	}
 	if (newLineCount > oldLineCount) {
 		m_entries.insert(m_entries.begin() + static_cast<std::ptrdiff_t>(firstLine + common),
@@ -119,7 +116,7 @@ void TextMateLineCache::SpliceStoredLines(std::size_t firstLine, std::size_t old
 			m_entries.begin() + static_cast<std::ptrdiff_t>(firstLine + oldLineCount));
 	}
 	if (kept) {
-		m_entries[firstLine + newLineCount - 1].stateAfter = std::move(kept);
+		m_entries[firstLine + newLineCount - 1].KeepAnchor(std::move(kept));
 	}
 }
 
@@ -163,12 +160,12 @@ const std::vector<TextMateToken>* TextMateLineCache::GetTokens(std::size_t line)
 	// returns nothing; an invalid line keeps returning its previous ones so
 	// paint does not regress to legacy colors before the tokenizer reaches it
 	// (vscode-textmate behaviour).
-	return entry.hasTokens ? &entry.tokens : nullptr;
+	return entry.Tokens();
 }
 
 bool TextMateLineCache::HasTokens(std::size_t line) const noexcept
 {
-	return line < m_entries.size() && m_entries[line].hasTokens;
+	return GetTokens(line) != nullptr;
 }
 
 bool TextMateLineCache::IsInvalid(std::size_t line) const noexcept
@@ -186,39 +183,38 @@ TextMateLineCache::EnsureResult TextMateLineCache::EnsureResolved(
 	const RuleStackHandle& initialState,
 	const LineTextFn& lineText, const TokenizeFn& tokenize)
 {
-	EnsureResult result;
+	std::size_t tokenized = 0;
+	std::optional<std::size_t> firstNewlyInvalidatedLine;
 	while (budget > 0 && !m_invalid.empty()) {
 		const std::size_t line = m_invalid.front().first;
 		if (line > uptoLine || line >= m_lineCount) break;
 		assert(line <= StoredLineCount());
 		if (line == StoredLineCount()) m_entries.emplace_back();
 
-		const RuleStackHandle previous = line == 0 ? initialState : m_entries[line - 1].stateAfter;
-		const RuleStackHandle storedAfter = m_entries[line].stateAfter;
+		const RuleStackHandle previous = line == 0 ? initialState : m_entries[line - 1].State();
+		const RuleStackHandle storedAfter = m_entries[line].State();
 
 		RuleStackHandle next;
 		auto tokens = tokenize(lineText(line), previous, next);
-		m_entries[line].stateAfter = std::move(next);
-		m_entries[line].tokens = std::move(tokens);
-		m_entries[line].hasTokens = true;
+		m_entries[line].Commit(std::move(next), std::move(tokens));
 		PopFrontInvalidLine();
 		--budget;
-		++result.tokenized;
+		++tokenized;
 
 		// Convergence: when the produced end state is equivalent to the state
 		// previously stored at this same position, line+1 tokenizes
 		// identically to before and is not invalidated. Lines invalidated by
 		// other edits stay invalid either way.
-		const bool converged = storedAfter && m_entries[line].stateAfter
-			&& Equivalent(m_entries[line].stateAfter, storedAfter);
+		const bool converged = storedAfter && m_entries[line].State()
+			&& Equivalent(m_entries[line].State(), storedAfter);
 		if (!converged && line + 1 < m_lineCount && !InvalidContains(line + 1)) {
-			if (!result.firstNewlyInvalidatedLine) {
-				result.firstNewlyInvalidatedLine = line + 1;
+			if (!firstNewlyInvalidatedLine) {
+				firstNewlyInvalidatedLine = line + 1;
 			}
 			AddInvalidRange(line + 1, line + 2);
 		}
 	}
-	return result;
+	return { tokenized, firstNewlyInvalidatedLine };
 }
 
 } // namespace textmate

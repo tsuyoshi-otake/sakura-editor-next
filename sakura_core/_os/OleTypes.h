@@ -16,6 +16,7 @@
 #define SAKURA_OLETYPES_035185FF_696C_4427_A550_9EA1EDF22BD4_H_
 #pragma once
 
+#include <string>
 #include <Windows.h>
 #include <OleAuto.h>
 
@@ -27,47 +28,40 @@ struct SysString
 {
 	BSTR Data;
 
-	SysString()                         { Data = nullptr; }
-	SysString(const SysString &Source)  { Data = ::SysAllocStringLen(Source.Data, SysStringLen(Source.Data)); }
-	SysString(BSTR &Source)             { Data = ::SysAllocStringLen(Source, SysStringLen(Source)); }
-	SysString(const wchar_t *S, size_t L)  { Data = ::SysAllocStringLen(S, UINT(L)); }
-	SysString(const char *S, size_t L)
-	{ 
-		wchar_t *buf = new wchar_t[L + 1];
-		int L2 = ::MultiByteToWideChar(CP_ACP, 0, S, int(L), buf, int(L));
-		Data = ::SysAllocStringLen(buf, L2); 
-		delete[] buf;
-	}
-	~SysString()                        { ::SysFreeString(Data); }
-	SysString& operator = (const SysString& Source) { Data = ::SysAllocStringLen(Source.Data, SysStringLen(Source.Data)); return *this; }
-	int Length()                        { return ::SysStringLen(Data); }
-	void Get(char **S, int *L)
+	SysString() noexcept : Data(nullptr) {}
+	SysString(const SysString& source) : SysString(source.Data, ::SysStringLen(source.Data)) {}
+	explicit SysString(BSTR& source) : SysString(source, ::SysStringLen(source)) {}
+	SysString(const wchar_t* text, size_t length) : Data(::SysAllocStringLen(text, static_cast<UINT>(length))) {}
+	SysString(const char* text, size_t length)
 	{
-		int Len = ::SysStringLen(Data);
-		*S = new char[Len * 2 + 1];
-		*L = ::WideCharToMultiByte(CP_ACP, 0, Data, Len, *S, Len * 2, nullptr, nullptr);
-		(*S)[*L] = 0;
+		std::wstring buf(length, L'\0');
+		const int converted = ::MultiByteToWideChar(CP_ACP, 0, text, static_cast<int>(length),
+			buf.data(), static_cast<int>(length));
+		Data = ::SysAllocStringLen(buf.data(), converted);
 	}
-	void GetW(wchar_t **S, int *L)
+	~SysString() { ::SysFreeString(Data); }
+	SysString& operator=(const SysString& source)
 	{
-		int Len = ::SysStringLen(Data);
-		*S = new wchar_t[Len + 1];
-		*L = Len;
-		wmemcpy(*S, Data, Len);
-		(*S)[Len] = L'\0';
+		if (this != &source) {
+			SysString copy(source);
+			std::swap(Data, copy.Data);
+		}
+		return *this;
 	}
-	void Get(std::string* str)
+	int Length() const noexcept { return static_cast<int>(::SysStringLen(Data)); }
+	std::string ToAnsi() const
 	{
-		char* S;
-		int Len;
-		Get(&S, &Len);
-		str->assign(S, Len);
-		delete [] S;
+		const int length = Length();
+		if (!length) return {};
+		const int bytes = ::WideCharToMultiByte(CP_ACP, 0, Data, length, nullptr, 0, nullptr, nullptr);
+		if (!bytes) return {};
+		std::string result(bytes, '\0');
+		if (::WideCharToMultiByte(CP_ACP, 0, Data, length, result.data(), bytes, nullptr, nullptr) != bytes) return {};
+		return result;
 	}
-	void GetW(std::wstring* str)
+	void GetW(std::wstring* str) const
 	{
-		size_t Len = ::SysStringLen(Data);
-		str->assign(Data, Len);
+		str->assign(Data ? Data : L"", ::SysStringLen(Data));
 	}
 };
 
@@ -78,11 +72,22 @@ struct SysString
 struct Variant
 {
 	VARIANT Data;
-	Variant()                       { ::VariantInit(&Data); }
-	Variant(Variant &Source)        { ::VariantCopyInd(&Data, &Source.Data); }
-	Variant(VARIANT &Source)        { ::VariantCopyInd(&Data, &Source); }
-	~Variant()                      { ::VariantClear(&Data); }
-	Variant& operator = (Variant& Source) { ::VariantCopyInd(&Data, &Source.Data); return *this; }
+
+	//! VT_BSTR 変換後の読み取り専用文字列。次の変換・破棄まで有効。
+	[[nodiscard]] const wchar_t* StringValue() const noexcept
+	{
+		return Data.vt == VT_BSTR && Data.bstrVal ? Data.bstrVal : L"";
+	}
+	Variant() noexcept { ::VariantInit(&Data); }
+	Variant(Variant& source) : Variant(source.Data) {}
+	// VariantCopyInd clears its destination before copying, including VT_BYREF inputs.
+	explicit Variant(VARIANT& source) : Variant() { ::VariantCopyInd(&Data, &source); }
+	~Variant() { ::VariantClear(&Data); }
+	Variant& operator=(Variant& source)
+	{
+		if (this != &source) ::VariantCopyInd(&Data, &source.Data);
+		return *this;
+	}
 	/*! SysStringをVariantにセットする
 	
 		セット後、SysStringの方は中身がNULLになる。
@@ -104,15 +109,10 @@ struct Variant
 		return Data.lVal = i;
 	}
 };
-/*
-#if sizeof(SysString) != 4
-#error "error"
-#endif
+// Wrap requires the native layout on both 32-bit and 64-bit builds.
+static_assert(sizeof(SysString) == sizeof(BSTR) && alignof(SysString) == alignof(BSTR));
+static_assert(sizeof(Variant) == sizeof(VARIANT) && alignof(Variant) == alignof(VARIANT));
 
-#if sizeof(Variant) != 16
-#error "error"
-#endif
-*/
 inline Variant* Wrap(VARIANT *Value)
 {
 	return reinterpret_cast<Variant*>(Value);

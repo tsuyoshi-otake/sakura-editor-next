@@ -5,12 +5,14 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/layout/WorkbenchContributionRegistry.h"
 #include "workbench/layout/WorkbenchIds.h"
 
 #include <algorithm>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,11 +26,6 @@ constexpr std::size_t kMaxOwnerContainers = 16;
 constexpr std::size_t kMaxOwnerViews = 64;
 constexpr std::uint64_t kMaxOwnerGeneration = INT64_MAX;
 
-bool IsBuiltIn(const WorkbenchContributionOwner& owner) noexcept
-{
-	return owner.ownerId.empty() && owner.generation == 0;
-}
-
 //! One extension-contributed container, moved into the reserved order band.
 //!
 //! The fold happens here rather than at each caller so that both registration
@@ -37,16 +34,8 @@ bool IsBuiltIn(const WorkbenchContributionOwner& owner) noexcept
 WorkbenchViewContainerDescriptor Banded(const WorkbenchViewContainerDescriptor& descriptor)
 {
 	if (IsFirstPartyNavigationViewContainer(descriptor.id)) return descriptor;
-	auto banded = descriptor;
-	banded.order = ExtensionViewContainerOrder(descriptor.order);
-	return banded;
-}
-
-void EraseOwner(WorkbenchContributionSnapshot& snapshot, const std::string_view ownerId)
-{
-	std::erase_if(snapshot.viewContainers, [ownerId](const auto& entry) { return entry.owner.ownerId == ownerId; });
-	std::erase_if(snapshot.views, [ownerId](const auto& entry) { return entry.owner.ownerId == ownerId; });
-	std::erase_if(snapshot.owners, [ownerId](const auto& owner) { return owner.ownerId == ownerId; });
+	return { descriptor.id, descriptor.title, descriptor.location, ExtensionViewContainerOrder(descriptor.order),
+		descriptor.icon, descriptor.hideIfEmpty, descriptor.supportedLocations };
 }
 
 bool IsPrintableUtf8(std::string_view value) noexcept
@@ -91,10 +80,10 @@ template<typename T>
 void SortById(std::vector<T>& values)
 {
 	std::sort(values.begin(), values.end(), [](const auto& left, const auto& right) {
-		if constexpr (requires { left.descriptor.Id(); }) {
-			return left.descriptor.Id() < right.descriptor.Id();
+		if constexpr (requires { left.Descriptor().Id(); }) {
+			return left.Descriptor().Id() < right.Descriptor().Id();
 		} else {
-			return left.descriptor.id < right.descriptor.id;
+			return left.Descriptor().id < right.Descriptor().id;
 		}
 	});
 }
@@ -107,21 +96,33 @@ void SortById(std::vector<T>& values)
 
 } // namespace
 
+// Revoke the exact registration, including its generation. Dependent views
+// are retired before their containers. The owner record is erased last.
+void WorkbenchContributionRegistry::EraseOwner(WorkbenchContributionSnapshot& snapshot, const WorkbenchContributionOwner& owner) noexcept
+{
+	const auto target = std::ranges::find(snapshot.owners, owner);
+	if (target == snapshot.owners.end()) return;
+	const auto belongs = [target](const auto& entry) { return entry.Owner() == *target; };
+	std::erase_if(snapshot.views, belongs);
+	std::erase_if(snapshot.viewContainers, belongs);
+	snapshot.owners.erase(target);
+}
+
 WorkbenchContributionRegistry::WorkbenchContributionRegistry()
 {
 	const auto addPart = [this](std::string_view id, std::string_view title, const bool supportsVisibility = true) {
-		m_snapshot.parts.push_back({ { std::string(id), std::string(title), supportsVisibility } });
+		m_snapshot.parts.emplace_back(WorkbenchPartDescriptor{ std::string(id), std::string(title), supportsVisibility });
 	};
 	const auto addContainer = [this](std::string_view id, std::string_view title,
 		const EViewContainerLocation location, const std::int32_t order,
 		SupportedViewContainerLocations supportedLocations, std::string_view icon = {}) {
-		m_snapshot.viewContainers.push_back({ { .id = std::string(id), .title = std::string(title),
+		m_snapshot.viewContainers.emplace_back(WorkbenchViewContainerDescriptor{ .id = std::string(id), .title = std::string(title),
 			.location = location, .order = order, .icon = std::string(icon),
-			.supportedLocations = supportedLocations } });
+			.supportedLocations = supportedLocations });
 	};
 	const auto addView = [this](std::string_view id, std::string_view containerId,
 		std::string_view title, const std::int32_t order) {
-		m_snapshot.views.push_back({ { std::string(id), std::string(containerId), std::string(title), order } });
+		m_snapshot.views.emplace_back(WorkbenchViewDescriptor{ std::string(id), std::string(containerId), std::string(title), order });
 	};
 
 	addPart(ids::part::Titlebar, "Title Bar");
@@ -186,8 +187,8 @@ bool WorkbenchContributionRegistry::RegisterExtensionContributions(
 		++candidate.revision;
 		candidate.viewContainers.reserve(candidate.viewContainers.size() + containers.size());
 		candidate.views.reserve(candidate.views.size() + views.size());
-		for (const auto& descriptor : containers) candidate.viewContainers.push_back({ Banded(descriptor) });
-		for (const auto& descriptor : views) candidate.views.push_back({ descriptor });
+		for (const auto& descriptor : containers) candidate.viewContainers.emplace_back(Banded(descriptor));
+		for (const auto& descriptor : views) candidate.views.emplace_back(descriptor);
 		SortById(candidate.viewContainers);
 		SortById(candidate.views);
 		if (!IsValidContributionSnapshot(candidate)) return false;
@@ -244,47 +245,47 @@ PrepareWorkbenchContributionsResult WorkbenchContributionRegistry::PrepareOwnerR
 	const std::span<const WorkbenchViewDescriptor> views) const noexcept
 {
 	using Status = EWorkbenchContributionChangeStatus;
-	if (!IsValidStableId(replacement.ownerId) || replacement.generation == 0
-		|| replacement.generation > kMaxOwnerGeneration
+	if (!IsValidStableId(replacement.Id()) || replacement.Generation() == 0
+		|| replacement.Generation() > kMaxOwnerGeneration
 		|| containers.size() > kMaxOwnerContainers || views.size() > kMaxOwnerViews
 		|| std::ranges::any_of(views, [](const auto& view) { return view.provider.empty() || view.title.size() > 1024; })
 		|| std::ranges::any_of(containers, [](const auto& container) { return container.title.size() > 1024; })) {
 		return { Status::Invalid, {} };
 	}
-	const auto current = std::ranges::find(m_snapshot.owners, replacement.ownerId, &WorkbenchContributionOwner::ownerId);
-	if ((current == m_snapshot.owners.end() ? 0 : current->generation) != expectedGeneration
-		|| replacement.generation <= m_lastOwnerGeneration) return { Status::Conflict, {} };
+	const auto current = std::ranges::find(m_snapshot.owners, replacement.Id(), &WorkbenchContributionOwner::Id);
+	if ((current == m_snapshot.owners.end() ? 0 : current->Generation()) != expectedGeneration
+		|| replacement.Generation() <= m_lastOwnerGeneration) return { Status::Conflict, {} };
 	if (m_snapshot.revision >= UINT64_MAX - kMaxContributionOwners
 		|| (current == m_snapshot.owners.end() && m_snapshot.owners.size() >= kMaxContributionOwners)) {
 		return { Status::Exhausted, {} };
 	}
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> PrepareWorkbenchContributionsResult {
 		auto change = std::make_unique<PreparedWorkbenchContributions>();
 		change->m_registry = this;
 		change->m_baseRevision = m_snapshot.revision;
-		change->m_lastGeneration = replacement.generation;
+		change->m_lastGeneration = replacement.Generation();
 		change->m_snapshot = m_snapshot;
 		auto& candidate = change->m_snapshot;
-		EraseOwner(candidate, replacement.ownerId);
+		if (current != m_snapshot.owners.end()) EraseOwner(candidate, *current);
 		candidate.owners.push_back(replacement);
-		std::ranges::sort(candidate.owners, {}, &WorkbenchContributionOwner::ownerId);
-		for (const auto& descriptor : containers) candidate.viewContainers.push_back({ Banded(descriptor), replacement });
-		for (const auto& descriptor : views) candidate.views.push_back({ descriptor, replacement });
+		std::ranges::sort(candidate.owners, {}, &WorkbenchContributionOwner::Id);
+		for (const auto& descriptor : containers) candidate.viewContainers.emplace_back(Banded(descriptor), replacement);
+		for (const auto& descriptor : views) candidate.views.emplace_back(descriptor, replacement);
 		SortById(candidate.viewContainers);
 		SortById(candidate.views);
 		++candidate.revision;
 		std::unordered_map<std::string_view, const WorkbenchContributionOwner*> targets;
-		for (const auto& container : candidate.viewContainers) targets.emplace(container.descriptor.id, &container.owner);
+		for (const auto& container : candidate.viewContainers) targets.emplace(container.Descriptor().id, &container.Owner());
 		for (const auto& view : views) {
 			const auto target = targets.find(view.containerId);
-			if (target != targets.end() && !IsBuiltIn(*target->second) && *target->second != replacement)
+			if (target != targets.end() && !target->second->IsBuiltIn() && *target->second != replacement)
 				return { Status::Unsupported, {} };
 		}
 		if (!IsValidContributionSnapshot(candidate)) return { Status::Invalid, {} };
 		return { Status::Prepared, std::move(change) };
-	} catch (...) {
+	}, [&]() -> PrepareWorkbenchContributionsResult {
 		return { Status::Failed, {} };
-	}
+	});
 }
 
 PrepareWorkbenchContributionsResult WorkbenchContributionRegistry::PrepareOwnerDisposal(
@@ -299,11 +300,13 @@ PrepareWorkbenchContributionsResult WorkbenchContributionRegistry::PrepareOwnerD
 		change->m_baseRevision = m_snapshot.revision;
 		change->m_lastGeneration = m_lastOwnerGeneration;
 		change->m_snapshot = m_snapshot;
-		EraseOwner(change->m_snapshot, owner.ownerId);
+		EraseOwner(change->m_snapshot, owner);
 		++change->m_snapshot.revision;
 		if (!IsValidContributionSnapshot(change->m_snapshot)) return { Status::Invalid, {} };
 		return { Status::Prepared, std::move(change) };
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
+		return { Status::Failed, {} };
+	} catch (const std::length_error&) {
 		return { Status::Failed, {} };
 	}
 }
@@ -332,14 +335,14 @@ EWorkbenchContributionChangeStatus WorkbenchContributionRegistry::DisposeOwner(
 	using Status = EWorkbenchContributionChangeStatus;
 	if (!IsOwnerCurrent(owner)) return Status::Conflict;
 	if (m_snapshot.revision == UINT64_MAX) return Status::Exhausted;
-	EraseOwner(m_snapshot, owner.ownerId);
+	EraseOwner(m_snapshot, owner);
 	++m_snapshot.revision;
 	return Status::Committed;
 }
 
 bool WorkbenchContributionRegistry::IsOwnerCurrent(const WorkbenchContributionOwner& owner) const noexcept
 {
-	return !IsBuiltIn(owner) && std::ranges::find(m_snapshot.owners, owner) != m_snapshot.owners.end();
+	return !owner.IsBuiltIn() && std::ranges::find(m_snapshot.owners, owner) != m_snapshot.owners.end();
 }
 
 bool WorkbenchContributionRegistry::IsValidViewContainerDescriptor(
@@ -357,46 +360,50 @@ bool WorkbenchContributionRegistry::IsValidContributionSnapshot(
 	try {
 		if (snapshot.owners.size() > kMaxContributionOwners) return false;
 		std::unordered_map<std::string_view, std::uint64_t> ownerIds;
+		ownerIds.reserve(snapshot.owners.size());
 		for (const auto& owner : snapshot.owners) {
-			if (!IsValidStableId(owner.ownerId) || owner.generation == 0 || owner.generation > kMaxOwnerGeneration
-				|| !ownerIds.emplace(owner.ownerId, owner.generation).second) return false;
+			if (!IsValidStableId(owner.Id()) || owner.Generation() == 0 || owner.Generation() > kMaxOwnerGeneration
+				|| !ownerIds.emplace(owner.Id(), owner.Generation()).second) return false;
 		}
 		const auto validOwner = [&ownerIds](const WorkbenchContributionOwner& owner) {
-			const auto found = ownerIds.find(owner.ownerId);
-			return IsBuiltIn(owner) || (found != ownerIds.end() && found->second == owner.generation);
+			const auto found = ownerIds.find(owner.Id());
+			return owner.IsBuiltIn() || (found != ownerIds.end() && found->second == owner.Generation());
 		};
 		std::unordered_set<std::string_view> partIds;
 		partIds.reserve(snapshot.parts.size());
 		for (const auto& registered : snapshot.parts) {
-			if (!IsValidStableId(registered.descriptor.Id())
-				|| !partIds.emplace(registered.descriptor.Id()).second) return false;
+			if (!IsValidStableId(registered.Descriptor().Id())
+				|| !partIds.emplace(registered.Descriptor().Id()).second) return false;
 		}
 
 		std::unordered_map<std::string_view, const WorkbenchContributionOwner*> containerIds;
 		containerIds.reserve(snapshot.viewContainers.size());
 		for (const auto& registered : snapshot.viewContainers) {
-			if (!IsValidViewContainerDescriptor(registered.descriptor)
-				|| !validOwner(registered.owner)
-				|| !containerIds.emplace(registered.descriptor.id, &registered.owner).second) return false;
+			if (!IsValidViewContainerDescriptor(registered.Descriptor())
+				|| !validOwner(registered.Owner())
+				|| !containerIds.emplace(registered.Descriptor().id, &registered.Owner()).second) return false;
 		}
 
 		std::unordered_set<std::string_view> viewIds;
 		viewIds.reserve(snapshot.views.size());
 		for (const auto& registered : snapshot.views) {
-			if (!IsValidStableId(registered.descriptor.id)
-				|| !validOwner(registered.owner)
-				|| !IsValidStableId(registered.descriptor.containerId)
-				|| (!registered.descriptor.provider.empty()
-					&& !IsValidStableId(registered.descriptor.provider))
-				|| !containerIds.contains(registered.descriptor.containerId)
-				|| !viewIds.emplace(registered.descriptor.id).second) return false;
-			const auto& containerOwner = *containerIds.at(registered.descriptor.containerId);
+			const auto target = containerIds.find(registered.Descriptor().containerId);
+			if (!IsValidStableId(registered.Descriptor().id)
+				|| !validOwner(registered.Owner())
+				|| !IsValidStableId(registered.Descriptor().containerId)
+				|| (!registered.Descriptor().provider.empty()
+					&& !IsValidStableId(registered.Descriptor().provider))
+				|| target == containerIds.end()
+				|| !viewIds.emplace(registered.Descriptor().id).second) return false;
+			const auto& containerOwner = *target->second;
 			// A built-in container may host extension Views. An extension cannot
 			// borrow another owner's container and prevent its independent disposal.
-			if (!IsBuiltIn(containerOwner) && containerOwner != registered.owner) return false;
+			if (!containerOwner.IsBuiltIn() && containerOwner != registered.Owner()) return false;
 		}
 		return true;
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
+		return false;
+	} catch (const std::length_error&) {
 		return false;
 	}
 }

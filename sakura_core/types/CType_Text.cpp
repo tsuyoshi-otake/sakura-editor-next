@@ -7,11 +7,11 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "types/CType.h"
 #include "doc/CEditDoc.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
-#include "env/DLLSHAREDATA.h"
+#include "mem/CNativeW.h"
 #include "outline/CFuncInfo.h"
 #include "outline/CFuncInfoArr.h"
 #include "util/file.h"
@@ -25,23 +25,20 @@
 //Feb. 12, 2001 JEPRO .err エラーメッセージ
 //Nov.  6, 2002 genta docはMS Wordに譲ってここからは外す（関連づけ防止のため）
 //Nov.  6, 2002 genta log を追加
-void CType_Text::InitTypeConfigImp(STypeConfig* pType)
+void CType_Text::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"テキスト" );
-	wcscpy( pType->m_szTypeExts, L"txt,log,1st,err,ps" );
+	defaults.Identify(L"テキスト", L"txt,log,1st,err,ps");
 
 	//設定
-	pType->m_nMaxLineKetas = CKetaXInt(120);					/* 折り返し桁数 */
-	pType->m_eDefaultOutline = OUTLINE_TEXT;					/* アウトライン解析方法 */
-	pType->m_ColorInfoArr[COLORIDX_SSTRING].m_bDisp = false;	//Oct. 17, 2000 JEPRO	シングルクォーテーション文字列を色分け表示しない
-	pType->m_ColorInfoArr[COLORIDX_WSTRING].m_bDisp = false;	//Sept. 4, 2000 JEPRO	ダブルクォーテーション文字列を色分け表示しない
-	pType->m_bKinsokuHead = false;								// 行頭禁則				//@@@ 2002.04.08 MIK
-	pType->m_bKinsokuTail = false;								// 行末禁則				//@@@ 2002.04.08 MIK
-	pType->m_bKinsokuRet  = false;								// 改行文字をぶら下げる	//@@@ 2002.04.13 MIK
-	pType->m_bKinsokuKuto = false;								// 句読点をぶら下げる	//@@@ 2002.04.17 MIK
-	wcscpy( pType->m_szKinsokuHead, L"!%),.:;?]}\xa2°’”‰′″℃、。々〉》」』】〕゛゜ゝゞ・ヽヾ！％），．：；？］｝｡｣､･ﾞﾟ￠" );		/* 行頭禁則 */	//@@@ 2002.04.13 MIK 
-	wcscpy( pType->m_szKinsokuTail, L"$([\\{\xa3\xa5‘“〈《「『【〔＄（［｛｢￡￥" );		/* 行末禁則 */	//@@@ 2002.04.08 MIK 
+	defaults.WrapWidth(CKetaXInt(120));					/* 折り返し桁数 */
+	defaults.OutlineParser(OUTLINE_TEXT);					/* アウトライン解析方法 */
+	defaults.ShowColor(COLORIDX_SSTRING, false);	//Oct. 17, 2000 JEPRO	シングルクォーテーション文字列を色分け表示しない
+	defaults.ShowColor(COLORIDX_WSTRING, false);	//Sept. 4, 2000 JEPRO	ダブルクォーテーション文字列を色分け表示しない
+	// 行頭・行末の禁則文字を保持し、禁則処理とぶら下げは既定で無効にする。
+	defaults.PlainTextWrapping(
+		L"!%),.:;?]}\xa2°’”‰′″℃、。々〉》」』】〕゛゜ゝゞ・ヽヾ！％），．：；？］｝｡｣､･ﾞﾟ￠",
+		L"$([\\{\xa3\xa5‘“〈《「『【〔＄（［｛｢￡￥");
 	// pType->m_szKinsokuKuto（句読点ぶら下げ文字）はここではなく全タイプにデフォルト設定	// 2009.08.07 ryoji 
 
 	//※小さな親切として、C:\～～ や \\～～ などのファイルパスをクリッカブルにする設定を「テキスト」に既定で仕込む
@@ -49,24 +46,10 @@ void CType_Text::InitTypeConfigImp(STypeConfig* pType)
 	//※""で挟まれる設定を複製してちょっと修正すれば、<>や[]に挟まれたものにも対応できる（ユーザーに任せる）
 
 	//正規表現キーワード
-	int keywordPos = 0;
-	wchar_t* pKeyword = pType->m_RegexKeywordList;
-	pType->m_bUseRegexKeyword = true;							// 正規表現キーワードを使うか
-	pType->m_RegexKeywordArr[0].m_nColorIndex = COLORIDX_URL;	// 色指定番号
-	::wcsncpy_s(&pKeyword[keywordPos],			// 正規表現キーワード
-		std::size(pType->m_RegexKeywordList) - keywordPos,
-		L"/(?<=\")(\\b[a-zA-Z]:|\\B\\\\\\\\)[^\"\\r\\n]*/k",			//   ""で挟まれた C:\～, \\～ にマッチするパターン
-		_TRUNCATE
-	);
-	keywordPos += int(wcslen(&pKeyword[keywordPos]) + 1);
-	pType->m_RegexKeywordArr[1].m_nColorIndex = COLORIDX_URL;	// 色指定番号
-	::wcsncpy_s(&pKeyword[keywordPos],			// 正規表現キーワード
-		std::size(pType->m_RegexKeywordList) - keywordPos,
-		L"/(\\b[a-zA-Z]:\\\\|\\B\\\\\\\\)[\\w\\-_.\\\\\\/$%~]*/k",		//   C:\～, \\～ にマッチするパターン
-		_TRUNCATE
-	);
-	keywordPos += int(wcslen(&pKeyword[keywordPos]) + 1);
-	pKeyword[keywordPos] = L'\0';
+	defaults.RegexKeywords({
+		{ COLORIDX_URL, L"/(?<=\")(\\b[a-zA-Z]:|\\B\\\\\\\\)[^\"\\r\\n]*/k" }, // ""で挟まれた C:\～, \\～ にマッチするパターン
+		{ COLORIDX_URL, L"/(\\b[a-zA-Z]:\\\\|\\B\\\\\\\\)[\\w\\-_.\\\\\\/$%~]*/k" }, // C:\～, \\～ にマッチするパターン
+	});
 }
 
 /*!	テキスト・トピックリスト作成
@@ -81,9 +64,9 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 {
 	using namespace WCODE;
 
-	//見出し記号
-	const wchar_t*	pszStarts = GetDllShareData().m_Common.m_sFormat.m_szMidashiKigou;
-	auto nStartsLen = int(wcslen(pszStarts));
+	// The language filename also covers remote documents with no native path.
+	if (!m_pcDocRef) return;
+	const bool bExtEol = IsExtEolEnabled();
 	const auto name = m_pcDocRef->m_cDocType.LanguageFileName();
 	const wchar_t* filePath = name.c_str();
 	const bool isMarkdown = CheckEXT(filePath, L"md")
@@ -92,16 +75,15 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 		|| CheckEXT(filePath, L"mkd");
 	if( isMarkdown ){
 		int currentHeadingDepth = -1;
-		for( CLogicInt line = CLogicInt(0); line < m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++line ){
+		for( CLogicInt line = CLogicInt(0); line < GetLineCount(); ++line ){
 			CLogicInt logicLength;
-			const wchar_t* lineText = m_pcDocRef->m_cDocLineMgr.GetLine(line)->GetDocLineStrWithEOL(&logicLength);
+			const wchar_t* lineText = GetLine(line, &logicLength);
 			if( lineText == nullptr ) break;
 			const int lineLength = static_cast<int>(logicLength);
 			int start = 0;
 			while( start < lineLength && WCODE::IsBlank(lineText[start]) ) ++start;
 			if( start >= lineLength ) continue;
 
-			const bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
 			int end = start;
 			while( end < lineLength && !WCODE::IsLineDelimiter(lineText[end], bExtEol) ) ++end;
 
@@ -129,12 +111,18 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 			}
 
 			CLayoutPoint position;
-			m_pcDocRef->m_cLayoutMgr.LogicToLayout( CLogicPoint(0, line), &position );
+			if (!TryLogicToLayout(CLogicPoint(0, line), &position)) return;
 			pcFuncInfoArr->AppendData(
 				line + CLogicInt(1), position.GetY2() + CLayoutInt(1), displayText.c_str(), 0, depth );
 		}
 		return;
 	}
+
+	// Markdown consumes its own syntax above. Plain-text headings use one
+	// bounded copy of the user's marker list for this pass.
+	const auto markers = legacy::shareddata::RequireSharedDataCapabilities().Settings().PlainTextHeadingMarkers();
+	const int nStartsLen = static_cast<int>(markers.size());
+	const auto* pszStarts = markers.c_str();
 
 	/*	ネストの深さは、nMaxStackレベルまで、ひとつのヘッダーは、最長32文字まで区別
 		（32文字まで同じだったら同じものとして扱います）
@@ -145,11 +133,11 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 	wchar_t szTitle[32];			//	一時領域
 	CLogicInt				nLineCount;
 	bool b278a = false;
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount )
+	for( nLineCount = CLogicInt(0); nLineCount <  GetLineCount(); ++nLineCount )
 	{
 		//行取得
 		CLogicInt		nLineLen;
-		const wchar_t*	pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+		const wchar_t*	pLine = GetLine(nLineCount, &nLineLen);
 		if( nullptr == pLine )break;
 
 		//行頭の空白飛ばし
@@ -163,35 +151,16 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 		if( i >= nLineLen ){
 			continue;
 		}
-		// Markdown's Outline is intentionally based only on ATX headings.  Link
-		// references, image badges and list markers are content, not symbols.
-		if( isMarkdown && pLine[i] != L'#' ){
-			continue;
-		}
-
 		//先頭文字が見出し記号のいずれかであれば、次へ進む
-		int j;
-		int nCharChars;
-		int nCharChars2;
-		nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
-		if( isMarkdown ){
-			// Markdown ATX headings are a language construct and must not depend on
-			// the user's generic plain-text heading-character preference.
-			j = 0;
-		}else{
-			for( j = 0; j < nStartsLen; j += nCharChars2 ){
-				// 2005-09-02 D.S.Koba GetSizeOfChar
-				nCharChars2 = CNativeW::GetSizeOfChar( pszStarts, nStartsLen, j );
-				if( nCharChars == nCharChars2 ){
-					if( 0 == wmemcmp( &pLine[i], &pszStarts[j], nCharChars ) ){
-						break;
-					}
-				}
-			}
+		const int nCharChars = CNativeW::GetSizeOfChar(pLine, nLineLen, i);
+		int j = 0;
+		while (j < nStartsLen) {
+			const int size = CNativeW::GetSizeOfChar(pszStarts, nStartsLen, j);
+			if (size <= 0) return;
+			if (nCharChars == size && wmemcmp(pLine + i, pszStarts + j, size) == 0) break;
+			j += size;
 		}
-		if( !isMarkdown && j >= nStartsLen ){
-			continue;
-		}
+		if (j == nStartsLen) continue;
 
 		//見出し種類の判別 -> szTitle
 		if( pLine[i] == L'(' ){
@@ -222,10 +191,7 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 		else if( IsInRange(pLine[i], L'\u32d0', L'\u32fe') ) wcscpy( szTitle, L"\u32d0" ); // ○ア-○ヲ
 		else if( wcschr(L"〇一二三四五六七八九十百零壱弐参伍", pLine[i]) ) wcscpy( szTitle, L"一" ); //漢数字
 		else if( pLine[i] == L'#' ){
-			// Markdown ATX headings use the number of leading hashes as their
-			// hierarchy.  Treat the complete marker as the heading kind so the
-			// existing topic stack produces the same parent/child structure as
-			// VS Code's Outline view instead of flattening every Markdown heading.
+			// When # is enabled for plain text, retain the existing hash-depth grouping.
 			int markerLength = 1;
 			while( markerLength < 6 && i + markerLength < nLineLen
 				&& pLine[i + markerLength] == L'#' ){
@@ -234,14 +200,14 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 			const int markerEnd = i + markerLength;
 			if( markerEnd < nLineLen
 				&& !WCODE::IsBlank(pLine[markerEnd])
-				&& !WCODE::IsLineDelimiter(pLine[markerEnd], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+				&& !WCODE::IsLineDelimiter(pLine[markerEnd], bExtEol) ){
 				continue;
 			}
 			wmemcpy( szTitle, &pLine[i], markerLength );
 			szTitle[markerLength] = L'\0';
 		}
 		else{
-			wcsncpy( szTitle, &pLine[i], nCharChars );	//	先頭文字をszTitleに保持。
+			wmemcpy( szTitle, &pLine[i], nCharChars );	//	先頭文字をszTitleに保持。
 			szTitle[nCharChars] = L'\0';
 		}
 
@@ -253,7 +219,7 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 		//行文字列から改行を取り除く pLine -> pszText
 		const wchar_t*	pszText = &pLine[i];
 		nLineLen -= i;
-		const bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+
 		for( i = 0; i < nLineLen; ++i ){
 			if( WCODE::IsLineDelimiter(pszText[i], bExtEol) ){
 				break;
@@ -269,10 +235,7 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 		  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 		*/
 		CLayoutPoint ptPos;
-		m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-			CLogicPoint(0, nLineCount),
-			&ptPos
-		);
+		if (!TryLogicToLayout(CLogicPoint(0, nLineCount), &ptPos)) return;
 
 		/* nDepthを計算 */
 		int k;
@@ -317,14 +280,14 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 void CDocOutline::MakeTopicList_wztxt(CFuncInfoArr* pcFuncInfoArr)
 {
 	int levelPrev = 0;
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool bExtEol = IsExtEolEnabled();
 
-	for(CLogicInt nLineCount=CLogicInt(0);nLineCount<m_pcDocRef->m_cDocLineMgr.GetLineCount();nLineCount++)
+	for (CLogicInt nLineCount(0); nLineCount < GetLineCount(); ++nLineCount)
 	{
 		const wchar_t*	pLine;
 		CLogicInt		nLineLen;
 
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+		pLine = GetLine(nLineCount, &nLineLen);
 		if(!pLine)
 		{
 			break;
@@ -341,10 +304,7 @@ void CDocOutline::MakeTopicList_wztxt(CFuncInfoArr* pcFuncInfoArr)
 				;
 
 			CLayoutPoint ptPos;
-			m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-				CLogicPoint(0, nLineCount),
-				&ptPos
-			);
+			if (!TryLogicToLayout(CLogicPoint(0, nLineCount), &ptPos)) return;
 			
 			int level = int(pPos - pLine);
 

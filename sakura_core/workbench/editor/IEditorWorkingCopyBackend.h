@@ -9,6 +9,9 @@
 #include "workbench/editor/EditorWorkingCopyTypes.h"
 
 #include <cstdint>
+#include <optional>
+#include <type_traits>
+#include <utility>
 
 namespace workbench::editor {
 
@@ -21,24 +24,34 @@ enum class EEditorWorkingCopyBackendStatus : std::uint8_t {
 };
 
 struct EditorWorkingCopyBackendRequest {
-	EditorDocumentIdentity identity;
-	std::uint64_t version = 0;
-	bool dirty = false;
-	EditorWorkingCopySaveOptions saveOptions;
-	bool suppressCloseConfirmation = false;
+	const EditorDocumentIdentity identity{};
+	const std::uint64_t version = 0;
+	const bool dirty = false;
+	const EditorWorkingCopySaveOptions saveOptions;
+	const bool suppressCloseConfirmation = false;
 	//! Only meaningful for PrepareClose/CommitClose. The default is the normal File Close flow.
-	EEditorWorkingCopyCloseDisposition closeDisposition = EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument;
-	std::optional<std::string> revertEncodingId;
+	const EEditorWorkingCopyCloseDisposition closeDisposition = EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument;
+	const std::optional<std::string> revertEncodingId{};
 };
 
 //! successfulVersion is the version which may safely be published only after the coordinator revalidates the document.
 struct EditorWorkingCopyBackendResult {
-	EEditorWorkingCopyBackendStatus status = EEditorWorkingCopyBackendStatus::Failed;
-	std::uint64_t successfulVersion = 0;
+	EditorWorkingCopyBackendResult() = default;
+	EditorWorkingCopyBackendResult(EEditorWorkingCopyBackendStatus outcome, std::uint64_t version,
+		std::optional<EditorDocumentIdentity> identity = std::nullopt) noexcept
+		: status(outcome), successfulVersion(version), m_resultingIdentity(std::move(identity)) {}
+
+	const EEditorWorkingCopyBackendStatus status = EEditorWorkingCopyBackendStatus::Failed;
+	const std::uint64_t successfulVersion = 0;
 	//! Set when the save changed identity (notably Untitled Save and Save As).
 	//! The coordinator validates this value before publishing an identity replacement.
-	std::optional<EditorDocumentIdentity> resultingIdentity;
+	[[nodiscard]] const auto& ResultingIdentity() const noexcept { return m_resultingIdentity; }
+
+private:
+	std::optional<EditorDocumentIdentity> m_resultingIdentity;
 };
+
+static_assert(std::is_nothrow_move_constructible_v<EditorWorkingCopyBackendResult>);
 
 //! Opaque, backend-owned ownership token for one staged native revert.
 //!
@@ -48,16 +61,31 @@ struct EditorWorkingCopyBackendResult {
 //! RollbackPreparedRevert.  Tokens intentionally carry no path, content, or
 //! document identity across the boundary.
 struct EditorWorkingCopyRevertTransaction {
-	std::uint64_t value = 0;
+	constexpr EditorWorkingCopyRevertTransaction() noexcept : value{} {}
+	explicit constexpr EditorWorkingCopyRevertTransaction(std::uint64_t sequence) noexcept : value(sequence) {}
+
+	const std::uint64_t value;
 
 	[[nodiscard]] bool IsValid() const noexcept { return value != 0; }
 };
 
 //! PrepareRevert returns both a normal terminal backend result and, on success only, its native transaction token.
-struct EditorWorkingCopyBackendRevertPrepareResult {
-	EditorWorkingCopyBackendResult result;
-	EditorWorkingCopyRevertTransaction transaction;
+class EditorWorkingCopyBackendRevertPrepareResult final {
+public:
+	EditorWorkingCopyBackendRevertPrepareResult() = default;
+	EditorWorkingCopyBackendRevertPrepareResult(EditorWorkingCopyBackendResult result,
+		EditorWorkingCopyRevertTransaction transaction) noexcept
+		: m_result(std::move(result)), m_transaction(transaction) {}
+
+	[[nodiscard]] const EditorWorkingCopyBackendResult& Result() const noexcept { return m_result; }
+	[[nodiscard]] EditorWorkingCopyRevertTransaction Transaction() const noexcept { return m_transaction; }
+
+private:
+	EditorWorkingCopyBackendResult m_result;
+	EditorWorkingCopyRevertTransaction m_transaction;
 };
+
+static_assert(std::is_nothrow_move_constructible_v<EditorWorkingCopyBackendRevertPrepareResult>);
 
 //! ApplyPreparedRevert is a prevalidated, allocation-free native ownership transfer.
 enum class EEditorWorkingCopyBackendRevertApplyStatus : std::uint8_t {
@@ -67,9 +95,9 @@ enum class EEditorWorkingCopyBackendRevertApplyStatus : std::uint8_t {
 };
 
 struct EditorWorkingCopySaveAsBackendRequest {
-	EditorWorkingCopyBackendRequest source;
+	const EditorWorkingCopyBackendRequest source;
 	//! A missing value lets the adapter obtain a target. A present value is an exact canonical target constraint.
-	std::optional<EditorDocumentIdentity> targetIdentity;
+	const std::optional<EditorDocumentIdentity> targetIdentity;
 };
 
 /*!

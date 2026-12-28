@@ -26,9 +26,9 @@ PortMutationRequest PortForwardingController::Mutation(const std::string& portId
 bool PortForwardingController::SetConnection(PortConnection connection)
 {
 	if (m_connection && *m_connection == connection) return true;
-	if (connection.epoch <= m_owner.generation) return false;
+	if (connection.epoch <= m_owner.Generation()) return false;
 	Disconnect();
-	m_owner.generation = connection.epoch;
+	m_owner = PortOwner{ m_owner.Id(), connection.epoch };
 	if (!connection.IsValid()) return false;
 	m_connection.emplace(std::move(connection));
 	return true;
@@ -44,7 +44,7 @@ void PortForwardingController::Disconnect()
 
 std::optional<std::uint16_t> PortForwardingController::ForwardedLocalPort(std::uint16_t remote) const
 {
-	if (!m_connection || m_connection->epoch != m_owner.generation || !remote) return std::nullopt;
+	if (!m_connection || m_connection->epoch != m_owner.Generation() || !remote) return std::nullopt;
 	const auto found = m_leases.find(std::to_string(remote));
 	if (found == m_leases.end()) return std::nullopt;
 	// All leases originate in Forward: explicit user request, TCP, private
@@ -67,7 +67,7 @@ bool PortForwardingController::Forward(std::uint16_t remotePort, std::uint16_t l
 		.remoteEndpoint = { "127.0.0.1", remotePort }, .privacy = EPortPrivacy::ConstantPrivate,
 		.protocol = EPortProtocol::Tcp, .source = EPortSource::User, .sourceDescription = "User",
 	});
-	if ((!discovered.Succeeded() && discovered.reason != EPortOperationReason::PortAlreadyExists)
+	if ((!discovered.Succeeded() && discovered.Reason() != EPortOperationReason::PortAlreadyExists)
 		|| !m_service.StartForwarding(Mutation(id)).Succeeded()) {
 		m_leases.erase(it);
 		return false;

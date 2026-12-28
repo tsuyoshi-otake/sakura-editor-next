@@ -1,4 +1,5 @@
 @echo off
+setlocal
 set platform=%1
 @rem doesn't use
 set configuration=%2
@@ -24,7 +25,10 @@ if "%configuration%" == "Release" (
 	exit /b 1
 )
 
-call %~dp0tools\find-tools.bat
+@rem Cppcheck imports property sheets but cannot evaluate MSBuild path functions.
+@rem Use the same directory as src\main\msbuild\cmake.props for generated headers.
+set "CMakeToolsBuildDir=%~dp0build\%platform%\CMakeTools\"
+call "%~dp0tools\find-tools.bat"
 if not defined CMD_CPPCHECK (
 	echo cppcheck.exe was not found. so skip to run it.
 	exit /b 0

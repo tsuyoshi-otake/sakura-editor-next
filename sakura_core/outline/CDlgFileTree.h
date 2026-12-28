@@ -15,6 +15,7 @@
 #define SAKURA_CDLGFILETREE_58915B5A_6480_4286_AB4F_28A7A6502AEC_H_
 #pragma once
 
+#include <optional>
 #include "dlg/CDialog.h"
 #include "outline/CDlgFuncList.h"
 
@@ -24,12 +25,10 @@
 class CDlgFileTree final : public CDialog
 {
 public:
-	CDlgFileTree();
-
-	int DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);
+	int DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, CDlgFuncList& source);
 
 private:
-	BOOL	OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL	OnInitDialog() override;
 	BOOL	OnBnClicked(int wID) override;
 	BOOL	OnNotify(NMHDR* pNMHDR) override;
 	LPVOID	GetHelpIdTable() override;
@@ -37,19 +36,20 @@ private:
 	int		GetData() override;
 
 	void	SetDataInit();
-	void	SetDataItem(LPARAM nItemIndex);
+	[[nodiscard]] std::optional<std::size_t> TreeItemIndex(HTREEITEM node) const;
+	void SetDataItem(HTREEITEM node);
+	[[nodiscard]] HTREEITEM CopySubtree(HTREEITEM node, HTREEITEM parent, HTREEITEM after);
+	void MoveSubtree(HTREEITEM node, HTREEITEM parent, HTREEITEM after, bool select);
 	void	ChangeEnableItemType();
 	void	ChangeEnableAddInsert();
-	int		GetDataItem(SFileTreeItem& item);
-	bool	GetDataTree(std::vector<SFileTreeItem>& data, HTREEITEM hItem, int nLevel, int nMaxCount);
-	HTREEITEM InsertTreeItem(SFileTreeItem& item, HTREEITEM htiParent, HTREEITEM htiInsert);
+	SFileTreeItem GetDataItem() const;
+	bool	GetDataTree(std::vector<SFileTreeItem>& data, HTREEITEM hItem, int nLevel);
+	HTREEITEM InsertTreeItem(const SFileTreeItem& item, HTREEITEM htiParent, HTREEITEM htiInsert);
 
 private:
-	CDlgFuncList*		m_pcDlgFuncList;
 	CFileTreeSetting	m_fileTreeSetting;
-	std::vector<int>	m_aItemRemoveList;
-	int					m_nDocType;
+	std::vector<std::size_t> m_aItemRemoveList;
 
-	int					m_bInMove;
+	bool m_rebuildingTree = false;
 };
 #endif /* SAKURA_CDLGFILETREE_58915B5A_6480_4286_AB4F_28A7A6502AEC_H_ */

@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "senp/github/GhConnectionLifecycle.h"
 #include "senp/github/GhText.h"
 #include "platform/process/WindowsExecutableResolver.h"
@@ -205,31 +206,23 @@ private:
 		std::shared_ptr<platform::process::IBoundedProcessOutputObserver> outputObserver,
 		HANDLE stop)
 	{
-		std::wstring token;
+		SensitiveToken token;
 		{
 			std::scoped_lock lock(m_mutex);
 			if (m_revoked || !m_platform || m_token.Empty()) {
 				return { platform::process::EBoundedProcessStatus::InvalidRequest, -1, {}, {} };
 			}
-			token = m_token.Text();
+			token = SensitiveToken(std::wstring(m_token.Text()));
 		}
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> GhProcessOutcome {
 			auto invocation = Invocation(m_executable, m_workingDirectory, arguments,
 				m_configurationDirectory, timeoutMilliseconds, maximumOutputBytes,
-				maximumErrorBytes, token, std::move(outputObserver));
-			auto result = m_platform->Run(invocation, stop);
-			::SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
-			return result;
-		} catch (...) {
-			// This catch stays unnarrowed: `token` is a plain std::wstring holding
-			// a live credential, not a RAII SensitiveToken, so nothing zeroes its
-			// backing memory during stack unwinding. Catching only
-			// std::exception would let a non-standard exception type propagate
-			// past this scope with the secret still resident; the unconditional
-			// catch is what makes the explicit SecureZeroMemory below unconditional too.
-			::SecureZeroMemory(token.data(), token.size() * sizeof(wchar_t));
+				maximumErrorBytes, token.Text(), std::move(outputObserver));
+			return m_platform->Run(invocation, stop);
+		}, []() -> GhProcessOutcome {
+			// The scoped credential is cleared on both return paths.
 			return { platform::process::EBoundedProcessStatus::InvalidRequest, -1, {}, {} };
-		}
+		});
 	}
 	std::shared_ptr<const IGhToolPlatform> m_platform;
 	std::wstring m_executable, m_workingDirectory, m_configurationDirectory;
@@ -255,7 +248,7 @@ std::optional<AccountCandidate> SelectAccount(const std::vector<std::uint8_t>& b
 {
 	authenticationRequired = false;
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(Text(bytes));
-	const auto* root = parsed.Succeeded() ? AsObject(*parsed.value) : nullptr;
+	const auto* root = parsed.Succeeded() ? AsObject(*parsed.Document()) : nullptr;
 	if (!root) return std::nullopt;
 	const auto hosts = root->find(L"hosts");
 	const auto* hostObject = hosts == root->end() ? nullptr : std::get_if<Json::Object>(&hosts->second.Value());
@@ -318,7 +311,7 @@ std::optional<SensitiveToken> ParseToken(std::vector<std::uint8_t> bytes)
 std::optional<std::wstring> ParseIdentity(const std::vector<std::uint8_t>& bytes)
 {
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(Text(bytes));
-	const auto* root = parsed.Succeeded() ? AsObject(*parsed.value) : nullptr;
+	const auto* root = parsed.Succeeded() ? AsObject(*parsed.Document()) : nullptr;
 	const auto* login = root ? StringMember(*root, L"login") : nullptr;
 	return login && IsLogin(*login) ? std::optional<std::wstring>(*login) : std::nullopt;
 }

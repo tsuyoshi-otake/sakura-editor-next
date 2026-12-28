@@ -145,11 +145,9 @@ int Utf8ToUniPerCharacterReference(
 			pw += CUtf8Access::DecodeCharacterForTest(pr, nclen, pw, bCESU8Mode);
 			pr += nclen;
 		} else {
-			if (nclen != 1) {
-				nclen = 1;
-			}
-			pw += CUtf8Access::BinToText(pr, 1, pw);
-			++pr;
+			constexpr int binaryBytes = 1;
+			pw += CUtf8Access::BinToText(pr, binaryBytes, pw);
+			pr += binaryBytes;
 		}
 	}
 	return int(pw - reinterpret_cast<unsigned short*>(pDst));
@@ -1014,6 +1012,12 @@ TEST(CpuDispatchTest, RustUtf16ScannersMatchReferenceAtEveryBoundary)
 TEST(CpuDispatchTest, RustUtf16ScannersRejectInvalidFfiSpans)
 {
 	const auto implementations = GetRustUtf16Implementations();
+	// A zero-length span must not touch even an aligned, inaccessible address.
+	std::unique_ptr<void, VirtualAllocationDeleter> inaccessible{
+		::VirtualAlloc(nullptr, sizeof(std::uint16_t), MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS)
+	};
+	ASSERT_NE(nullptr, inaccessible);
+	const auto* empty = static_cast<const std::uint16_t*>(inaccessible.get());
 
 	for (const auto& implementation : implementations) {
 		if (implementation.crOrLf == nullptr) {
@@ -1034,7 +1038,7 @@ TEST(CpuDispatchTest, RustUtf16ScannersRejectInvalidFfiSpans)
 			EXPECT_EQ(SIZE_MAX, scan(nullptr, SIZE_MAX));
 			EXPECT_EQ(SIZE_MAX, scan(alignedDummy.data(), SIZE_MAX));
 			EXPECT_EQ(oversized, scan(alignedDummy.data(), oversized));
-			EXPECT_EQ(0U, scan(reinterpret_cast<const std::uint16_t*>(2), 0));
+			EXPECT_EQ(0U, scan(empty, 0));
 		}
 		for (const auto target : {wchar_t{0}, wchar_t{0xd800}}) {
 			EXPECT_EQ(0U, implementation.findChar(nullptr, 0, target));
@@ -1047,7 +1051,7 @@ TEST(CpuDispatchTest, RustUtf16ScannersRejectInvalidFfiSpans)
 			EXPECT_EQ(SIZE_MAX, implementation.findChar(nullptr, SIZE_MAX, target));
 			EXPECT_EQ(SIZE_MAX, implementation.findChar(alignedDummy.data(), SIZE_MAX, target));
 			EXPECT_EQ(oversized, implementation.findChar(alignedDummy.data(), oversized, target));
-			EXPECT_EQ(0U, implementation.findChar(reinterpret_cast<const std::uint16_t*>(2), 0, target));
+			EXPECT_EQ(0U, implementation.findChar(empty, 0, target));
 		}
 	}
 }
@@ -1421,23 +1425,31 @@ TEST(CpuDispatchTest, RustByteCandidateAbiFailsClosedWithTypedStatus)
 	ASSERT_TRUE(dispatch.capabilities.avx);
 	using AbiFunction = SakuraStatus (*)(
 		const std::uint8_t*, std::uint64_t, std::uint64_t*) noexcept;
-	const std::array<std::pair<CpuDispatch::Isa, AbiFunction>, 3> functions{{
-		{CpuDispatch::Isa::Avx, sakura_byte_find_cr_or_lf_avx128_candidate_v1},
-		{CpuDispatch::Isa::Avx2, sakura_byte_find_cr_or_lf_avx2_candidate_v1},
-		{CpuDispatch::Isa::Avx512, sakura_byte_find_cr_or_lf_avx512bw_candidate_v1},
+	struct ByteEntry final {
+		const CpuDispatch::Isa isa{};
+		const AbiFunction function{};
+		decltype(&RustByteAvx128) const scan{};
+	};
+	const std::array<ByteEntry, 3> functions{{
+		{CpuDispatch::Isa::Avx, sakura_byte_find_cr_or_lf_avx128_candidate_v1, RustByteAvx128},
+		{CpuDispatch::Isa::Avx2, sakura_byte_find_cr_or_lf_avx2_candidate_v1, RustByteAvx2},
+		{CpuDispatch::Isa::Avx512, sakura_byte_find_cr_or_lf_avx512bw_candidate_v1, RustByteAvx512Bw},
 	}};
 	const std::array<std::uint8_t, 2> aligned{0, 0};
 	const auto* const misaligned = aligned.data() + 1;
 	const auto max = std::numeric_limits<std::uint64_t>::max();
 	std::size_t executed = 0;
 
-	for (const auto& [isa, function] : functions) {
+	for (const auto& [isa, function, scan] : functions) {
 		if (CpuDispatch::Testing::GetSupportedFindCrOrLfRust(isa) == nullptr) {
 			continue;
 		}
 		const auto* const name = CpuDispatch::GetIsaName(isa);
 		++executed;
 
+		// The C++ wrapper must propagate a valid hit and map a rejected input to length.
+		EXPECT_EQ(1U, scan("a\n", 2)) << name;
+		EXPECT_EQ(7U, scan(nullptr, 7)) << name;
 		std::uint64_t result = 99;
 		EXPECT_EQ(SakuraStatus::Ok, function(nullptr, 0, &result)) << name;
 		EXPECT_EQ(0U, result) << name;
@@ -2031,17 +2043,15 @@ TEST(CUtf8Test, Utf8ToUniAsciiFastPathIsOutputInvisible)
 	std::mt19937 rng(20260808u);
 	std::uniform_int_distribution<int> anyByte(0, 255);
 	std::string soup(2048, '\0');
-	for (auto& byte : soup) {
-		byte = static_cast<char>(anyByte(rng));
-	}
+	std::ranges::generate(soup, [&] { return static_cast<char>(anyByte(rng)); });
 	corpora.push_back(std::move(soup));
 	std::uniform_int_distribution<int> biased(0, 9);
 	std::string biasedSoup(2048, '\0');
-	for (auto& byte : biasedSoup) {
-		byte = biased(rng) < 7
+	std::ranges::generate(biasedSoup, [&] {
+		return biased(rng) < 7
 			? static_cast<char>(anyByte(rng) % 0x80)
 			: static_cast<char>(anyByte(rng));
-	}
+	});
 	corpora.push_back(std::move(biasedSoup));
 
 	constexpr wchar_t kSentinel = static_cast<wchar_t>(0xCCCC);

@@ -40,10 +40,8 @@ void CMarkMgr::SetMax(int max)
 */
 bool CMarkMgr::CheckCurrent(void) const
 {
-	if( m_nCurpos < Count() )
-		return m_cMarkChain[ m_nCurpos ].IsValid();
-
-	return false;
+	// Every stored mark is valid. After Add the cursor is just past the last mark.
+	return m_nCurpos < Count();
 }
 
 /*!
@@ -54,11 +52,7 @@ bool CMarkMgr::CheckCurrent(void) const
 */
 bool CMarkMgr::CheckPrev(void) const
 {
-	for( int i = m_nCurpos - 1; i >= 0; i-- ){
-		if( m_cMarkChain[ i ].IsValid() )
-			return true;
-	}
-	return false;
+	return m_nCurpos > 0;
 }
 
 /*!
@@ -69,11 +63,7 @@ bool CMarkMgr::CheckPrev(void) const
 */
 bool CMarkMgr::CheckNext(void) const
 {
-	for( int i = m_nCurpos + 1; i < Count(); i++ ){
-		if( m_cMarkChain[ i ].IsValid() )
-			return true;
-	}
-	return false;
+	return m_nCurpos < Count() - 1;
 }
 
 /*!
@@ -84,13 +74,9 @@ bool CMarkMgr::CheckNext(void) const
 */
 bool CMarkMgr::PrevValid(void)
 {
-	for( int i = m_nCurpos - 1; i >= 0; i-- ){
-		if( m_cMarkChain[ i ].IsValid() ){
-			m_nCurpos = i;
-			return true;
-		}
-	}
-	return false;
+	if (!CheckPrev()) return false;
+	--m_nCurpos;
+	return true;
 }
 /*!
 	@brief 現在位置を後の有効な位置まで進める
@@ -100,13 +86,9 @@ bool CMarkMgr::PrevValid(void)
 */
 bool CMarkMgr::NextValid(void)
 {
-	for( int i = m_nCurpos + 1; i < Count(); i++ ){
-		if( m_cMarkChain[ i ].IsValid() ){
-			m_nCurpos = i;
-			return true;
-		}
-	}
-	return false;
+	if (!CheckNext()) return false;
+	++m_nCurpos;
+	return true;
 }
 
 //	From Here Apr. 1, 2001 genta
@@ -135,6 +117,8 @@ void CMarkMgr::Flush(void)
 */
 void CAutoMarkMgr::Add(const CMark& m)
 {
+	// Add accepts a reference to a mark in this same history, including GetCurrent().
+	const auto saved = m;
 	//	現在位置が途中の時
 	if( m_nCurpos < (int)m_cMarkChain.size() ){
 		//	現在位置まで要素を削除
@@ -142,7 +126,7 @@ void CAutoMarkMgr::Add(const CMark& m)
 	}
 
 	//	要素の追加
-	m_cMarkChain.push_back(m);
+	m_cMarkChain.push_back(saved);
 	++m_nCurpos;
 
 	//	規定数を超えてしまうときの対応

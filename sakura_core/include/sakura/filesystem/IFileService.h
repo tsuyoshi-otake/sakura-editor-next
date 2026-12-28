@@ -32,7 +32,7 @@ public:
 	[[nodiscard]] FileResult<FileStat> Stat(const platform::uri::UriParseResult& resource)
 	{
 		return resource
-			? Stat(*resource.value)
+			? Stat(*resource.Value())
 			: FileResult<FileStat>::Failure(EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
 
@@ -40,7 +40,7 @@ public:
 		const platform::uri::UriParseResult& directory)
 	{
 		return directory
-			? Enumerate(*directory.value)
+			? Enumerate(*directory.Value())
 			: FileResult<std::vector<DirectoryEntry>>::Failure(
 				EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
@@ -50,7 +50,7 @@ public:
 		const FileReadOptions& options)
 	{
 		return resource
-			? Read(*resource.value, options)
+			? Read(*resource.Value(), options)
 			: FileResult<FileBytes>::Failure(EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
 
@@ -59,7 +59,7 @@ public:
 		const FileReadOptions& options)
 	{
 		return resource
-			? ReadVersioned(*resource.value, options)
+			? ReadVersioned(*resource.Value(), options)
 			: FileResult<FileContentSnapshot>::Failure(
 				EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
@@ -70,7 +70,7 @@ public:
 		const FileConditionalReplaceOptions& options)
 	{
 		return resource
-			? ConditionalAtomicReplace(*resource.value, bytes, options)
+			? ConditionalAtomicReplace(*resource.Value(), bytes, options)
 			: FileConditionalReplaceResult::Failure(L"filesystem URI is invalid");
 	}
 
@@ -79,7 +79,7 @@ public:
 		const FileWatchOptions& options = {})
 	{
 		return resource
-			? Watch(*resource.value, options)
+			? Watch(*resource.Value(), options)
 			: FileResult<std::unique_ptr<IFileWatch>>::Failure(
 				EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
@@ -87,7 +87,7 @@ public:
 	[[nodiscard]] FileResult<void> MakeDirectory(const platform::uri::UriParseResult& directory)
 	{
 		return directory
-			? MakeDirectory(*directory.value)
+			? MakeDirectory(*directory.Value())
 			: FileResult<void>::Failure(EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
 
@@ -97,7 +97,7 @@ public:
 		const FileRenameOptions& options = {})
 	{
 		return source && target
-			? Rename(*source.value, *target.value, options)
+			? Rename(*source.Value(), *target.Value(), options)
 			: FileResult<void>::Failure(EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
 
@@ -106,7 +106,7 @@ public:
 		const FileDeleteOptions& options = {})
 	{
 		return resource
-			? Delete(*resource.value, options)
+			? Delete(*resource.Value(), options)
 			: FileResult<void>::Failure(EFileResultStatus::InvalidUri, L"filesystem URI is invalid");
 	}
 

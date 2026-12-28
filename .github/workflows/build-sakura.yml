@@ -817,16 +817,7 @@ jobs:
       run: |
         $ErrorActionPreference = 'Stop'
         $test = Join-Path $env:GITHUB_WORKSPACE 'x64\${{ matrix.config }}\tests1.exe'
-        $testOutput = & $test '--gtest_filter=CpuDispatchTest.ConcurrentInitializationAndDiagnosticsAreStable' '--gtest_color=no' 2>&1
-        $testExitCode = $LASTEXITCODE
-        $testOutput | ForEach-Object { Write-Host $_ }
-        if ($testExitCode -ne 0) {
-          throw "rust initialization diagnostics failed with exit code $testExitCode."
-        }
-        $summary = $testOutput -join "`n"
-        if ($summary -notmatch '\[\s+PASSED\s+\]\s+1\s+test\.') {
-          throw 'rust initialization diagnostics did not execute exactly one test.'
-        }
+        .\tools\Invoke-RequiredGTests.ps1 -TestBinary $test -Names 'CpuDispatchTest.ConcurrentInitializationAndDiagnosticsAreStable'
 
     - name: Rust candidate differential tests (cpp production, ${{ matrix.config }})
       if: ${{ !inputs.release_promotion }}
@@ -845,38 +836,7 @@ jobs:
           'CpuDispatchTest.RustUtf16ScannersTouchBothGuardPagesAtEveryShortLength',
           'CpuDispatchTest.FindUtf16CharMatchesReferenceAtLengthsAndPositions'
         )
-        $listedTests = & $test '--gtest_list_tests' '--gtest_color=no'
-        if ($LASTEXITCODE -ne 0) {
-          throw "rust gtest inventory failed with exit code $LASTEXITCODE."
-        }
-        $availableTests = [System.Collections.Generic.HashSet[string]]::new(
-          [System.StringComparer]::Ordinal
-        )
-        $suitePrefix = $null
-        foreach ($line in $listedTests) {
-          if ($line -match '^(\S.*\.)\s*(?:#.*)?$') {
-            $suitePrefix = $Matches[1]
-          } elseif ($null -ne $suitePrefix -and $line -match '^\s{2}([^\s#]+)') {
-            [void]$availableTests.Add("$suitePrefix$($Matches[1])")
-          }
-        }
-        $missingTests = @(
-          $requiredTests | Where-Object { -not $availableTests.Contains($_) }
-        )
-        if ($missingTests.Count -ne 0) {
-          throw "rust focused gtest filter contains missing tests: $($missingTests -join ', ')"
-        }
-        $filter = $requiredTests -join ':'
-        $testOutput = & $test "--gtest_filter=$filter" '--gtest_color=no' 2>&1
-        $testExitCode = $LASTEXITCODE
-        $testOutput | ForEach-Object { Write-Host $_ }
-        if ($testExitCode -ne 0) {
-          throw "rust Rust/FFI/dispatch tests failed with exit code $testExitCode."
-        }
-        $summary = $testOutput -join "`n"
-        if ($summary -notmatch "\[\s+PASSED\s+\]\s+$($requiredTests.Count)\s+tests?\.") {
-          throw "rust focused gtest run did not report all $($requiredTests.Count) required tests."
-        }
+        .\tools\Invoke-RequiredGTests.ps1 -TestBinary $test -Names $requiredTests
 
     - name: Clean up Rust integration test process survivors
       if: ${{ always() && steps.checkout.outcome == 'success' }}

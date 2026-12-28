@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -50,9 +50,9 @@ enum class EPlistDiagnosticCode {
 };
 
 struct PlistParseDiagnostic final {
-	EPlistDiagnosticCode code = EPlistDiagnosticCode::None;
-	std::size_t byteOffset = 0;
-	std::wstring message;
+	const EPlistDiagnosticCode code = EPlistDiagnosticCode::None;
+	const std::size_t byteOffset = 0;
+	const std::wstring message;
 };
 
 class TextMatePlistGrammarLoader final {
@@ -80,8 +80,8 @@ public:
 	//! `TextMateGrammarValue` tree or a precise `PlistParseDiagnostic`
 	//! independent of grammar-compilation diagnostics.
 	struct ParseResult final {
-		std::optional<TextMateGrammarValue> value;
-		std::optional<PlistParseDiagnostic> diagnostic;
+		const std::optional<TextMateGrammarValue> value;
+		const std::optional<PlistParseDiagnostic> diagnostic;
 
 		[[nodiscard]] bool Succeeded() const noexcept { return value.has_value() && !diagnostic.has_value(); }
 	};

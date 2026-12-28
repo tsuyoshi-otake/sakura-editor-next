@@ -74,7 +74,7 @@ uint32_t CRunningTimer::Read() const
 */
 void CRunningTimer::WriteTrace( std::wstring_view msg )
 {
-	WriteTraceFormat( L"%s", msg.data() );
+	WriteTraceInternal(GetTime(), TraceType::Normal, std::wstring(msg));
 }
 
 void CRunningTimer::WriteTrace( int32_t n )
@@ -92,24 +92,18 @@ double CRunningTimer::GetElapsedTimeInSeconds( TimePoint from, TimePoint to )
 	return std::chrono::duration<double>(to - from).count();
 }
 
-void CRunningTimer::WriteTraceInternal( TimePoint currentTime, TraceType traceType, std::wstring_view msg )
+void CRunningTimer::WriteTraceInternal(TimePoint currentTime, TraceType traceType, std::wstring msg)
 {
-	if( m_outputMode == OutputMode::OnExitScope ){
-		// 溜めておいて後でまとめて出力
-		m_pendingTraces.emplace_back( TraceEntry( currentTime, traceType, msg ) );
-	}else{
-		// 溜めずにすぐ出力
-		OutputTrace( currentTime, traceType, msg );
-		m_lastTime = currentTime;
+	if (m_outputMode == OutputMode::OnExitScope) {
+		m_pendingTraces.emplace_back(currentTime, traceType, std::move(msg));
+	} else {
+		TraceEntry(currentTime, traceType, std::move(msg)).WriteTo(*this);
 	}
 }
 
 void CRunningTimer::FlushPendingTraces()
 {
-	for( const auto& p : m_pendingTraces ){
-		OutputTrace( p.m_timePoint, p.m_traceType, p.m_msg );
-		m_lastTime = p.m_timePoint;
-	}
+	for (const auto& trace : m_pendingTraces) trace.WriteTo(*this);
 	m_pendingTraces.clear();
 }
 
@@ -173,13 +167,13 @@ void CRunningTimer::OutputTrace( TimePoint currentTime, TraceType traceType, std
 	}
 }
 
-void CRunningTimer::Output( std::wstring_view fmt, ... ) const
+void CRunningTimer::Output( const wchar_t* fmt, ... )
 {
 	va_list args;
 	va_start( args, fmt );
 
 	std::wstring str;
-	vstrprintf( str, fmt.data(), args );
+	vstrprintf( str, fmt, args );
 
 	va_end( args );
 

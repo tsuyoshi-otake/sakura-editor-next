@@ -7,11 +7,16 @@
 
 #include "pch.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <cstdlib>
+#include <climits>
 
 #include "window/CCustomFrameController.h"
+#include "cxx/ResourceHolder.hpp"
+#include <stdexcept>
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 #include "window/CClientMenuBar.h"
@@ -77,6 +82,18 @@ TEST(CustomFrameOverflow, KeepsEveryMenuVisibleWhileTheirCumulativeWidthFits)
 	const auto exact = PlanClientMenuOverflow(edge, 200, 38);
 	EXPECT_EQ(3, exact.shownCount);
 	EXPECT_TRUE(exact.overflowVisible);
+}
+
+TEST(CustomFrameOverflow, WidthAndOverflowReservationCannotWrapToFitTheStrip)
+{
+	const int widths[] = { INT_MAX - 20, 5, 5, 20 };
+	const auto lastDoesNotFit = PlanClientMenuOverflow(widths, INT_MAX, 10);
+	EXPECT_EQ(3, lastDoesNotFit.shownCount);
+	EXPECT_TRUE(lastDoesNotFit.overflowVisible);
+	EXPECT_FALSE(lastDoesNotFit.hamburgerOnly);
+	const auto reserved = PlanClientMenuOverflow(widths, INT_MAX, INT_MAX);
+	EXPECT_EQ(0, reserved.shownCount);
+	EXPECT_TRUE(reserved.hamburgerOnly);
 }
 
 TEST(CustomFrameOverflow, DropsTrailingMenusUntilTheOverflowButtonAlsoFits)
@@ -150,7 +167,8 @@ TEST(CustomFrameOverflow, StaysDimensionlessAcrossOneToTwoHundredPercentScaling)
 	const int base[] = { 50, 50, 50, 50, 50, 50, 50, 50 };
 	for (const UINT dpi : { 96u, 144u, 192u }) {
 		std::vector<int> widths;
-		for (const int width : base) widths.push_back(::MulDiv(width, dpi, 96));
+		std::ranges::transform(base, std::back_inserter(widths),
+		[dpi](const auto& item) { return ::MulDiv(item, dpi, 96); });
 		const auto plan = PlanClientMenuOverflow(widths, ::MulDiv(270, dpi, 96),
 			ClientMenuBarOverflowWidth(dpi));
 		EXPECT_EQ(4, plan.shownCount) << "dpi = " << dpi;
@@ -258,6 +276,18 @@ TEST(CustomFrame, UsesSixteenDipGlyphsInsideThirtyByThirtyFourDipTitleTargets)
 	}
 }
 
+TEST(CustomFrame, IconGlyphAndVectorViewportUseTheSameOddPixelCenter)
+{
+	using workbench::icons::IconRect;
+	constexpr IconRect bounds{ 11, 20, 38, 40 };
+	constexpr IconRect glyph = workbench::icons::CenteredIconBounds(bounds, 20, 96);
+	constexpr IconRect svg = workbench::icons::codicons::detail::SvgIconLetterboxBounds(bounds);
+	static_assert(glyph == svg);
+	EXPECT_EQ((IconRect{ 14, 20, 34, 40 }), glyph);
+	EXPECT_NE((IconRect{ 15, 20, 35, 40 }), glyph);
+	EXPECT_EQ((IconRect{ 24, 30, 24, 30 }), bounds.CenteredSquare(0));
+}
+
 TEST(CustomFrame, LetterboxesSvgCodiconsInsteadOfStretchingNonSquareBoxes)
 {
 	using workbench::icons::codicons::detail::SvgIconLetterboxBounds;
@@ -297,10 +327,10 @@ TEST(CustomFrame, UsesDpiScaledIconSizesAndHighlightTextForCloseButton)
 	EXPECT_EQ(20, CalculateCustomTitleBarIconSize(34, 96));
 	EXPECT_EQ(40, CalculateCustomTitleBarIconSize(68, 192));
 	auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
-	palette.highlightText = { 1, 2, 3 };
-	EXPECT_EQ(palette.highlightText, CustomTitleBarGlyphColor(palette, true, HTCLOSE, HTCLOSE, HTNOWHERE));
-	EXPECT_EQ(palette.highlightText, CustomTitleBarGlyphColor(palette, true, HTCLOSE, HTNOWHERE, HTCLOSE));
-	EXPECT_EQ(palette.primaryText, CustomTitleBarGlyphColor(palette, true, HTCLOSE, HTNOWHERE, HTNOWHERE));
+	palette = palette.WithColors({ { theme::ColorRole::HighlightText, { 1, 2, 3 } } });
+	EXPECT_EQ(palette.Color(theme::ColorRole::HighlightText), CustomTitleBarGlyphColor(palette, true, HTCLOSE, HTCLOSE, HTNOWHERE));
+	EXPECT_EQ(palette.Color(theme::ColorRole::HighlightText), CustomTitleBarGlyphColor(palette, true, HTCLOSE, HTNOWHERE, HTCLOSE));
+	EXPECT_EQ(palette.Color(theme::ColorRole::PrimaryText), CustomTitleBarGlyphColor(palette, true, HTCLOSE, HTNOWHERE, HTNOWHERE));
 }
 
 TEST(CustomFrame, CaptionButtonsRemainAtRightEdgeWithoutOverlap)
@@ -400,6 +430,58 @@ TEST(CustomFrame, ActivityBarGlobalActionsPresentationDefaultsToVertical)
 	EXPECT_FALSE(controller.AreActivityBarGlobalActionsInTitleBar());
 }
 
+TEST(CustomFrame, RecreatesAnExternallyDestroyedOverlayAndDetachesAllChildren)
+{
+	cxx::ResourceHolder<&::DestroyWindow> parent{ ::CreateWindowExW(0, L"STATIC", L"",
+		WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+	ASSERT_NE(nullptr, parent.get());
+	CCustomFrameController controller;
+	controller.Attach(parent.get(), theme::ThemeMode::Dark);
+	const auto& host = static_cast<const accessibility::ICustomUiAutomationHost&>(controller);
+	const auto lifetime = host.AccessibilityLifetime();
+	ASSERT_TRUE(lifetime->IsAlive());
+	const auto countChildren = [&] {
+		int count = 0;
+		for (auto child = ::GetWindow(parent.get(), GW_CHILD); child; child = ::GetWindow(child, GW_HWNDNEXT)) {
+			++count;
+		}
+		return count;
+	};
+	controller.LayoutResizeOverlays();
+	constexpr int expected = static_cast<int>(CustomFrameResizeEdge::Count);
+	ASSERT_EQ(expected, countChildren());
+	ASSERT_TRUE(::DestroyWindow(::GetWindow(parent.get(), GW_CHILD)));
+	EXPECT_EQ(expected - 1, countChildren());
+	controller.LayoutResizeOverlays();
+	EXPECT_EQ(expected, countChildren());
+	controller.Detach();
+	EXPECT_FALSE(lifetime->IsAlive());
+	EXPECT_EQ(0, countChildren());
+	controller.Attach(parent.get(), theme::ThemeMode::Dark);
+	EXPECT_TRUE(host.AccessibilityLifetime()->IsAlive());
+	EXPECT_NE(lifetime, host.AccessibilityLifetime());
+}
+
+TEST(CustomFrameAccountMenu, ProviderCanDetachAndRemoveItselfBeforeFailing)
+{
+	cxx::ResourceHolder<&::DestroyWindow> parent{ ::CreateWindowExW(0, L"STATIC", L"",
+		WS_OVERLAPPEDWINDOW, 0, 0, 640, 480, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+	ASSERT_NE(nullptr, parent.get());
+	CCustomFrameController controller;
+	controller.Attach(parent.get(), theme::ThemeMode::Dark);
+	int calls = 0;
+	controller.SetAccountMenuModelCallback([&]() -> CustomFrameAccountMenuModel {
+		controller.SetAccountMenuModel({});
+		++calls;
+		controller.Detach();
+		throw std::runtime_error("provider stopped");
+	});
+	// No popup may open against the retired attachment, even on the fallback path.
+	controller.ShowAccountMenuAt({ 4, 6 });
+	EXPECT_EQ(1, calls);
+	EXPECT_FALSE(controller.IsAttached());
+}
+
 TEST(CustomFramePopup, ActivityBarPlacementUsesTheRightBottomAnchorAndHorizontalDpiGap)
 {
 	const RECT anchor{ 42, 187, 42, 187 };
@@ -469,27 +551,25 @@ TEST(CustomFramePopup, TitleBarPlacementOpensBelowAndClampsToTheWorkArea)
 
 TEST(CustomFrameAccountMenu, ProjectsLocalizedParentsAndReadOnlyDetailRows)
 {
-	CustomFrameAccountMenuModel model;
-	model.state = CustomFrameAccountMenuState::Available;
-	model.parents = {
+	const CustomFrameAccountMenuModel model{ CustomFrameAccountMenuState::Available,
+		L"Account information unavailable", {
 		{ L"Alice (GitHub)", { L"alice@example.test", L"Signed in", L"" } },
 		{ L"", { L"discarded" } },
 		{ L"Empty (Provider)", {} },
 		{ L"Bob (Microsoft)", { L"bob@example.test" } },
-	};
-	model.unavailableFallback = L"Account information unavailable";
+	} };
 
 	const auto projection = ProjectCustomFrameAccountMenu(model);
-	ASSERT_EQ(CustomFrameAccountMenuState::Available, projection.state);
-	ASSERT_EQ(2u, projection.parents.size());
+	ASSERT_EQ(CustomFrameAccountMenuState::Available, projection.State());
+	ASSERT_EQ(2u, projection.Parents().size());
 
-	EXPECT_EQ(L"Alice (GitHub)", projection.parents[0].label);
-	ASSERT_EQ(2u, projection.parents[0].detailRows.size());
-	EXPECT_EQ(L"alice@example.test", projection.parents[0].detailRows[0]);
-	EXPECT_EQ(L"Signed in", projection.parents[0].detailRows[1]);
-	EXPECT_EQ(L"Bob (Microsoft)", projection.parents[1].label);
-	ASSERT_EQ(1u, projection.parents[1].detailRows.size());
-	EXPECT_EQ(L"bob@example.test", projection.parents[1].detailRows[0]);
+	EXPECT_EQ(L"Alice (GitHub)", projection.Parents()[0].Label());
+	ASSERT_EQ(2u, projection.Parents()[0].DetailRows().size());
+	EXPECT_EQ(L"alice@example.test", projection.Parents()[0].DetailRows()[0]);
+	EXPECT_EQ(L"Signed in", projection.Parents()[0].DetailRows()[1]);
+	EXPECT_EQ(L"Bob (Microsoft)", projection.Parents()[1].Label());
+	ASSERT_EQ(1u, projection.Parents()[1].DetailRows().size());
+	EXPECT_EQ(L"bob@example.test", projection.Parents()[1].DetailRows()[0]);
 
 	// The native adapter turns every projected detail row into MF_GRAYED with
 	// command id zero; the pure projection carries no action/callback field at all.
@@ -510,45 +590,41 @@ TEST(CustomFrameAccountMenu, SanitizesProviderTextForOneNativeMenuRow)
 
 TEST(CustomFrameAccountMenu, KeepsAbsentLoadingAndUnavailableStatesExplicit)
 {
-	CustomFrameAccountMenuModel model;
-	model.parents = { { L"Account (Provider)", { L"detail" } } };
-	model.absentFallback = L"No provider";
-	model.loadingFallback = L"Loading accounts...";
-	model.unavailableFallback = L"Accounts unavailable";
+	const auto checkFallback = [](CustomFrameAccountMenuState state, const wchar_t* label) {
+		const CustomFrameAccountMenuModel model{ state, label, { { L"Account (Provider)", { L"detail" } } } };
+		EXPECT_TRUE(model.Parents().empty());
+		const auto projection = ProjectCustomFrameAccountMenu(model);
+		EXPECT_EQ(state, projection.State());
+		EXPECT_TRUE(projection.Parents().empty());
+		EXPECT_EQ(label, projection.FallbackLabel());
+	};
+	checkFallback(CustomFrameAccountMenuState::Absent, L"No provider");
+	checkFallback(CustomFrameAccountMenuState::Loading, L"Loading accounts...");
+	checkFallback(CustomFrameAccountMenuState::Unavailable, L"Accounts unavailable");
+}
 
-	model.state = CustomFrameAccountMenuState::Absent;
-	auto projection = ProjectCustomFrameAccountMenu(model);
-	EXPECT_EQ(CustomFrameAccountMenuState::Absent, projection.state);
-	EXPECT_TRUE(projection.parents.empty());
-	EXPECT_EQ(L"No provider", projection.fallbackLabel);
-
-	model.state = CustomFrameAccountMenuState::Loading;
-	projection = ProjectCustomFrameAccountMenu(model);
-	EXPECT_EQ(CustomFrameAccountMenuState::Loading, projection.state);
-	EXPECT_TRUE(projection.parents.empty());
-	EXPECT_EQ(L"Loading accounts...", projection.fallbackLabel);
-
-	model.state = CustomFrameAccountMenuState::Unavailable;
-	projection = ProjectCustomFrameAccountMenu(model);
-	EXPECT_EQ(CustomFrameAccountMenuState::Unavailable, projection.state);
-	EXPECT_TRUE(projection.parents.empty());
-	EXPECT_EQ(L"Accounts unavailable", projection.fallbackLabel);
+TEST(CustomFrameAccountMenu, MalformedStateCannotExposeRowsAndSanitizesItsFallback)
+{
+	const CustomFrameAccountMenuModel model{ static_cast<CustomFrameAccountMenuState>(255),
+		L"Failed & offline", { { L"Invalid", { L"detail" } } } };
+	const auto projection = ProjectCustomFrameAccountMenu(model);
+	EXPECT_EQ(CustomFrameAccountMenuState::Unavailable, projection.State());
+	EXPECT_TRUE(projection.Parents().empty());
+	EXPECT_EQ(L"Failed && offline", projection.FallbackLabel());
 }
 
 TEST(CustomFrameAccountMenu, EmptyAvailableSnapshotFallsBackToUnavailable)
 {
-	CustomFrameAccountMenuModel model;
-	model.state = CustomFrameAccountMenuState::Available;
-	model.parents = {
+	const CustomFrameAccountMenuModel model{ CustomFrameAccountMenuState::Available,
+		L"Accounts unavailable", {
 		{ L"Missing details (Provider)", {} },
 		{ L"", { L"orphan detail" } },
-	};
-	model.unavailableFallback = L"Accounts unavailable";
+	} };
 
 	const auto projection = ProjectCustomFrameAccountMenu(model);
-	EXPECT_EQ(CustomFrameAccountMenuState::Unavailable, projection.state);
-	EXPECT_TRUE(projection.parents.empty());
-	EXPECT_EQ(L"Accounts unavailable", projection.fallbackLabel);
+	EXPECT_EQ(CustomFrameAccountMenuState::Unavailable, projection.State());
+	EXPECT_TRUE(projection.Parents().empty());
+	EXPECT_EQ(L"Accounts unavailable", projection.FallbackLabel());
 }
 
 TEST(CustomFrame, CollapsesActivityBarGlobalActionsWithTheWholeTitleControlRun)

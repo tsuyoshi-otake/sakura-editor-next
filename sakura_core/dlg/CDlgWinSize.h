@@ -26,17 +26,15 @@
 class CDlgWinSize final : public CDialog
 {
 public:
-	CDlgWinSize();
-	~CDlgWinSize();
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, EWinSizeMode& eSaveWinSize,
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, EWinSizeMode& eSaveWinSize,
 				 EWinSizeMode& eSaveWinPos, int& nWinSizeType, RECT& rc );	//!< モーダルダイアログの表示
 
 protected:
 
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnBnClicked(int wID) override;
-	BOOL OnEnSetFocus(HWND hwndCtl, int wID) override;
-	BOOL OnEnKillFocus(HWND hwndCtl, int wID) override;
+	BOOL OnEnSetFocus(ControlSource control) override;
+	BOOL OnEnKillFocus(ControlSource control) override;
 	int  GetData( void ) override;
 	void SetData( void ) override;
 	LPVOID GetHelpIdTable( void ) override;
@@ -44,9 +42,10 @@ protected:
 	void RenewItemState( void );
 
 private:
-	EWinSizeMode	m_eSaveWinSize;	//!< ウィンドウサイズの保存: 0/デフォルト，1/継承，2/指定
-	EWinSizeMode	m_eSaveWinPos;	//!< ウィンドウ位置の保存: 0/デフォルト，1/継承，2/指定
-	int				m_nWinSizeType;	//!< ウィンドウ表示方法: 0/標準，1/最大化，2/最小化
-	RECT			m_rc;
+	BOOL m_imeOpenBeforeFocus = FALSE;
+	EWinSizeMode	m_eSaveWinSize = WINSIZEMODE_SAVE;	//!< ウィンドウサイズの保存: 0/デフォルト，1/継承，2/指定
+	EWinSizeMode	m_eSaveWinPos = WINSIZEMODE_DEF;	//!< ウィンドウ位置の保存: 0/デフォルト，1/継承，2/指定
+	int				m_nWinSizeType = SIZE_RESTORED;	//!< ウィンドウ表示方法: 0/標準，1/最大化，2/最小化
+	RECT			m_rc{};
 };
 #endif /* SAKURA_CDLGWINSIZE_864AE2FE_C5EB_4CF8_9812_197F16568FFE_H_ */

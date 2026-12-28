@@ -66,7 +66,6 @@ public:
 	bool IsViewMode() const noexcept { return m_bViewMode; }
 	bool GetEditInfo(EditInfo* fi) const noexcept { *fi = m_fi; return true; }
 	const EditInfo& GetEditInfoRef() const noexcept { return m_fi; }
-	bool GetGrepInfo(GrepInfo* gi) const noexcept { *gi = m_gi; return true; }
 	const GrepInfo& GetGrepInfoRef() const noexcept { return m_gi; }
 	int GetGroupId() const noexcept { return m_nGroup; }	// 2007.06.26 ryoji
 	LPCWSTR GetMacro() const noexcept { return m_cmMacro.GetStringPtr(); }
@@ -79,22 +78,24 @@ public:
 	bool IsSetWorkspaceConfig() const noexcept { return m_bSetWorkspaceConfig; }
 	bool IsExplorerPreview() const noexcept { return m_bExplorerPreview; }
 	bool IsNewUntitled() const noexcept { return m_bNewUntitled; }
+	[[nodiscard]] bool IsProjectWindow() const noexcept { return m_projectWindow; }
+	[[nodiscard]] bool CanReceiveProject() const noexcept;
 	bool IsParsed() const noexcept { return m_bParsed; }
 	void SetProfileName(LPCWSTR s){
 		m_bSetProfile = true;
 		m_cmProfile.SetString(s);
 	}
 	bool IsProfileMgr() const noexcept { return m_bProfileMgr; }
-	const CLogicPoint& GetCaretLocation() const noexcept { return m_fi.m_ptCursor; }
-	CLayoutPoint GetViewLocation() const noexcept { return { m_fi.m_nViewLeftCol,  m_fi.m_nViewTopLine }; }
-	tagSIZE GetWindowSize() const noexcept { return { m_fi.m_nWindowSizeX, m_fi.m_nWindowSizeY }; }
-	tagPOINT GetWindowOrigin() const noexcept { return { m_fi.m_nWindowOriginX, m_fi.m_nWindowOriginY }; }
-	LPCWSTR GetOpenFile() const noexcept { return m_fi.m_szPath; }
+	const CLogicPoint& GetCaretLocation() const noexcept { return m_fi.Caret(); }
+	CLayoutPoint GetViewLocation() const noexcept { return m_fi.ViewOrigin(); }
+	tagSIZE GetWindowSize() const noexcept { return m_fi.WindowSize(); }
+	tagPOINT GetWindowOrigin() const noexcept { return m_fi.WindowOrigin(); }
+	LPCWSTR GetOpenFile() const noexcept { return m_fi.Path(); }
 	int GetFileNum(void) const noexcept { return static_cast<int>(m_vFiles.size()); }
 	const WCHAR* GetFileName(int i) const noexcept { return i < GetFileNum() ? m_vFiles[i].c_str() : nullptr; }
 	void ClearFile(void) noexcept { m_vFiles.clear(); }
-	LPCWSTR GetDocType() const noexcept { return m_fi.m_szDocType; }
-	ECodeType GetDocCode() const noexcept { return m_fi.m_nCharCode; }
+	LPCWSTR GetDocType() const noexcept { return m_fi.DocType(); }
+	ECodeType GetDocCode() const noexcept { return m_fi.Encoding(); }
 	void ParseKanjiCodeFromFileName( LPWSTR pszExeFileName, int cchExeFileName );
 	void ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse = true );
 
@@ -110,6 +111,7 @@ private:
 	bool		m_bSetWorkspaceConfig;
 	bool		m_bExplorerPreview;
 	bool		m_bNewUntitled = false;
+	bool m_projectWindow = false;
 	bool		m_bParsed;
 	EditInfo	m_fi;				//!
 	GrepInfo	m_gi;				//!

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "platform/foundation/NativeWorkerThreadAbi.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <cstdint>
 #include <exception>
@@ -28,14 +29,16 @@ namespace detail {
 template <class Owner, void (Owner::*Method)()>
 SakuraWorkerBodyOutcome InvokeWorkerBody(void* context) noexcept
 {
-	try {
-		(static_cast<Owner*>(context)->*Method)();
-		return SakuraWorkerBodyOutcome::Completed;
-	} catch (const std::exception&) {
-		return SakuraWorkerBodyOutcome::ThrewException;
-	} catch (...) {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> SakuraWorkerBodyOutcome {
+		try {
+			(static_cast<Owner*>(context)->*Method)();
+			return SakuraWorkerBodyOutcome::Completed;
+		} catch (const std::exception&) {
+			return SakuraWorkerBodyOutcome::ThrewException;
+		}
+	}, [&]() -> SakuraWorkerBodyOutcome {
 		return SakuraWorkerBodyOutcome::ThrewUnknown;
-	}
+	});
 }
 
 } // namespace detail

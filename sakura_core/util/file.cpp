@@ -18,6 +18,7 @@
 
 #include "charset/codechecker.h"
 #include "util/module.h"
+#include "util/string_ex.h"
 #include "util/window.h"
 #include "env/CShareData.h"
 #include "env/DLLSHAREDATA.h"
@@ -177,12 +178,10 @@ bool IsFilePath(
 */
 bool IsLocalDrive( const WCHAR* pszDrive )
 {
-	WCHAR	szDriveType[_MAX_DRIVE+1];	// "A:\ "登録用
-	long	lngRet;
-
 	if( iswalpha(pszDrive[0]) ){
+		WCHAR	szDriveType[_MAX_DRIVE+1];	// "A:\ "登録用
 		auto_sprintf(szDriveType, L"%c:\\", towupper(pszDrive[0]));
-		lngRet = GetDriveType( szDriveType );
+		const UINT lngRet = ::GetDriveTypeW(szDriveType);
 		if( lngRet == DRIVE_REMOVABLE || lngRet == DRIVE_CDROM || lngRet == DRIVE_REMOTE )
 		{
 			return false;
@@ -212,36 +211,21 @@ const WCHAR* GetFileTitlePointer(const WCHAR* pszPath)
 	return pszPath;
 }
 
-/*! fnameが相対パスの場合は、実行ファイルのパスからの相対パスとして開く
-	@author Moca
-	@date 2003.06.23
-	@date 2007.05.20 ryoji 関数名変更（旧：fopen_absexe）、汎用テキストマッピング化
-*/
-FILE* _wfopen_absexe(LPCWSTR fname, LPCWSTR mode)
-{
-	if( _IS_REL_PATH( fname ) ){
-		WCHAR path[_MAX_PATH];
-		GetExedir( path, fname );
-		return _wfopen( path, mode );
-	}
-	return _wfopen( fname, mode );
-}
-
 /*! fnameが相対パスの場合は、INIファイルのパスからの相対パスとして開く
 	@author ryoji
 	@date 2007.05.19 新規作成（_wfopen_absexeベース）
 */
 FILE* _wfopen_absini(LPCWSTR fname, LPCWSTR mode, BOOL bOrExedir/*=TRUE*/ )
 {
-	if( _IS_REL_PATH( fname ) ){
-		WCHAR path[_MAX_PATH];
-		if( bOrExedir )
-			GetInidirOrExedir( path, fname );
-		else
-			GetInidir( path, fname );
-		return _wfopen( path, mode );
+	WCHAR path[_MAX_PATH];
+	if( _IS_REL_PATH(fname) ){
+		if( bOrExedir ) GetInidirOrExedir(path, fname);
+		else GetInidir(path, fname);
+		fname = path;
 	}
-	return _wfopen( fname, mode );
+	FILE* fp = nullptr;
+	_wfopen_s(&fp, fname, mode);
+	return fp;
 }
 
 /* フォルダーの最後が半角かつ'\\'の場合は、取り除く "c:\\"等のルートは取り除かない */
@@ -254,11 +238,9 @@ void CutLastYenFromDirectoryPath( WCHAR* pszFolder )
 		/* ドライブ名:\ */
 	}else{
 		/* フォルダーの最後が半角かつ'\\'の場合は、取り除く */
-		int	nFolderLen;
-		int	nCharChars;
-		nFolderLen = (int)wcslen( pszFolder );
+		const auto nFolderLen = static_cast<int>(wcslen(pszFolder));
 		if( 0 < nFolderLen ){
-			nCharChars = int(&pszFolder[nFolderLen] - CNativeW::GetCharPrev( pszFolder, nFolderLen, &pszFolder[nFolderLen] ));
+			const auto nCharChars = int(&pszFolder[nFolderLen] - CNativeW::GetCharPrev( pszFolder, nFolderLen, &pszFolder[nFolderLen] ));
 			if( 1 == nCharChars && L'\\' == pszFolder[nFolderLen - 1] ){
 				pszFolder[nFolderLen - 1] = L'\0';
 			}
@@ -310,24 +292,20 @@ void SplitPath_FolderAndFile( const WCHAR* pszFilePath, WCHAR* pszFolder, WCHAR*
 	WCHAR	szDir[_MAX_DIR];
 	WCHAR	szFname[_MAX_FNAME];
 	WCHAR	szExt[_MAX_EXT];
-	int		nFolderLen;
-	int		nCharChars;
 	_wsplitpath_s( pszFilePath, szDrive, szDir, szFname, szExt );
 	if( nullptr != pszFolder ){
-		wcscpy( pszFolder, szDrive );
-		wcscat( pszFolder, szDir );
+		if( auto_sprintf_s(pszFolder, _MAX_PATH, L"%ls%ls", szDrive, szDir) < 0 ) pszFolder[0] = L'\0';
 		/* フォルダーの最後が半角かつ'\\'の場合は、取り除く */
-		nFolderLen = (int)wcslen( pszFolder );
+		const auto nFolderLen = static_cast<int>(wcslen(pszFolder));
 		if( 0 < nFolderLen ){
-			nCharChars = int(&pszFolder[nFolderLen] - CNativeW::GetCharPrev( pszFolder, nFolderLen, &pszFolder[nFolderLen] ));
+			const auto nCharChars = int(&pszFolder[nFolderLen] - CNativeW::GetCharPrev( pszFolder, nFolderLen, &pszFolder[nFolderLen] ));
 			if( 1 == nCharChars && L'\\' == pszFolder[nFolderLen - 1] ){
 				pszFolder[nFolderLen - 1] = L'\0';
 			}
 		}
 	}
 	if( nullptr != pszFile ){
-		wcscpy( pszFile, szFname );
-		wcscat( pszFile, szExt );
+		if( auto_sprintf_s(pszFile, _MAX_PATH, L"%ls%ls", szFname, szExt) < 0 ) pszFile[0] = L'\0';
 	}
 	return;
 }
@@ -366,9 +344,8 @@ void Concat_FolderAndFile( const WCHAR* pszDir, const WCHAR* pszTitle, WCHAR* ps
 */
 BOOL GetLongFileName( const WCHAR* pszFilePathSrc, WCHAR* pszFilePathDes )
 {
-	WCHAR* name;
 	WCHAR szBuf[_MAX_PATH + 1];
-	int len = ::GetFullPathName( pszFilePathSrc, _MAX_PATH, szBuf, &name );
+	int len = ::GetFullPathName( pszFilePathSrc, _MAX_PATH, szBuf, nullptr );
 	if( len <= 0 || _MAX_PATH <= len ){
 		len = ::GetLongPathName( pszFilePathSrc, pszFilePathDes, _MAX_PATH );
 		if( len <= 0 || _MAX_PATH < len ){
@@ -378,7 +355,7 @@ BOOL GetLongFileName( const WCHAR* pszFilePathSrc, WCHAR* pszFilePathDes )
 	}
 	len = ::GetLongPathName( szBuf, pszFilePathDes, _MAX_PATH );
 	if( len <= 0 || _MAX_PATH < len ){
-		wcscpy( pszFilePathDes, szBuf );
+		wcscpy_s(pszFilePathDes, _MAX_PATH, szBuf);
 	}
 	return TRUE;
 }
@@ -387,9 +364,8 @@ BOOL GetLongFileName( const WCHAR* pszFilePathSrc, WCHAR* pszFilePathDes )
 BOOL CheckEXT( const WCHAR* pszPath, const WCHAR* pszExt )
 {
 	WCHAR	szExt[_MAX_EXT];
-	WCHAR*	pszWork;
 	_wsplitpath_s( pszPath, nullptr, 0, nullptr, 0, nullptr, 0, szExt, std::size(szExt) );
-	pszWork = szExt;
+	const auto* pszWork = szExt;
 	if( pszWork[0] == L'.' ){
 		pszWork++;
 	}
@@ -476,7 +452,7 @@ int CalcDirectoryDepth(
 std::filesystem::path GetExeFileName()
 {
 	// メモリ確保
-	constexpr const size_t cchPath = decltype(DLLSHAREDATA::m_szIniFile)::BUFFER_COUNT - 1;
+	constexpr const size_t cchPath = SFilePath::BUFFER_COUNT - 1;
 	std::wstring path(cchPath, L'\0');
 
 	// sakura.exe のパスを取得して返却
@@ -510,7 +486,7 @@ void GetExedir(
 
 	// exeフォルダーのフルパス、またはexe基準のファイルパスを取得
 	auto path = GetExeFileName().parent_path().concat(partialPath);
-	::wcsncpy_s(pDir, decltype(DLLSHAREDATA::m_szIniFile)::BUFFER_COUNT, path.c_str(), _TRUNCATE);
+	::wcsncpy_s(pDir, SFilePath::BUFFER_COUNT, path.c_str(), _TRUNCATE);
 }
 
 /*!
@@ -518,7 +494,7 @@ void GetExedir(
  */
 std::filesystem::path GetIniFileName()
 {
-	if (const auto pProcess = CProcess::getInstance(); pProcess != nullptr) {
+	if (const auto* const pProcess = CProcess::getInstance(); pProcess != nullptr) {
 		return pProcess->GetIniFileName();
 	}
 	return GetExeFileName().replace_extension(L".ini");
@@ -548,7 +524,7 @@ void GetInidir(
 
 	// 設定フォルダーのフルパス、またはini基準のファイルパスを取得
 	auto path = GetIniFileName().parent_path().concat(partialPath);
-	::wcsncpy_s(pDir, decltype(DLLSHAREDATA::m_szPrivateIniFile)::BUFFER_COUNT, path.c_str(), _TRUNCATE);
+	::wcsncpy_s(pDir, SFilePath::BUFFER_COUNT, path.c_str(), _TRUNCATE);
 }
 
 /*!
@@ -821,22 +797,11 @@ CommandLine に文字列として D:\Test.ext が与えられた場合、
 / # strrchr( char *s , char c ) とは、文字列 s 中の最後尾の c を探し出す関数。
 / # 文字 c が見つかったら、その位置を返す。
 / # 文字 c が見つからない場合は NULL を返す。 */
-char *sjis_strrchr2( const char *pt , const char ch1 , const char ch2 ){
-	const char *pf = nullptr;
-	while( *pt != '\0' ){	/* 文字列の終端まで調べる。 */
-		if( ( *pt == ch1 ) || ( *pt == ch2 ) )	pf = pt;	/* pf = 検索文字の位置 */
-		if( _IS_SJIS_1(*pt) )	pt++;	/* Shift_JIS の1文字目なら、次の1文字をスキップ */
-		if( *pt != '\0' )		pt++;	/* 次の文字へ */
-	}
-	return	(char *)pf;
-}
-wchar_t* wcsrchr2( const wchar_t *pt , const wchar_t ch1 , const wchar_t ch2 ){
-	const wchar_t *pf = nullptr;
-	while( *pt != L'\0' ){	/* 文字列の終端まで調べる。 */
-		if( ( *pt == ch1 ) || ( *pt == ch2 ) )	pf = pt;	/* pf = 検索文字の位置 */
-		if( *pt != '\0' )		pt++;	/* 次の文字へ */
-	}
-	return	(wchar_t *)pf;
+static wchar_t* wcsrchr2(wchar_t* text, wchar_t first, wchar_t second)
+{
+	const wchar_t delimiters[] = { first, second };
+	const auto index = std::wstring_view(text).find_last_of(delimiters, std::wstring_view::npos, 2);
+	return index == std::wstring_view::npos ? nullptr : text + index;
 }
 
 #define		GetExistPath_NO_DriveLetter	0	/* ドライブレターが無い */
@@ -864,7 +829,7 @@ void GetExistPathW( wchar_t *po , const wchar_t *pi )
 	*pw = L'\0';		/* 文字列終端 */
 
 	dl = GetExistPath_NO_DriveLetter;	/*「ドライブレターが無い」にしておく*/
-	if( *(po+1)==L':' && WCODE::IsAZ(*po) ){	/* 先頭にドライブレターがある。そのドライブが有効かどうか判定する */
+	if( WCODE::IsAZ(*po) && *(po+1)==L':' ){	/* 先頭にドライブレターがある。そのドライブが有効かどうか判定する */
 		wchar_t	drv[4] = L"_:\\";
 		drv[0] = *po;
 		if( _waccess(drv,0) == 0 )	dl = GetExistPath_AV_Drive;		/* 有効 */
@@ -932,10 +897,6 @@ void my_splitpath_w (
 	wchar_t	ppp[_MAX_PATH];		/* パス格納（作業用） */
 	wchar_t	*pd;
 	wchar_t	*pf;
-	wchar_t	*pe;
-	wchar_t	ch;
-	DWORD	attr;
-	int		a_dir;
 
 	if( drv != nullptr )	*drv = L'\0';
 	if( dir != nullptr )	*dir = L'\0';
@@ -955,25 +916,23 @@ void my_splitpath_w (
 		}				/*      ( = ディレクトリ名の先頭位置 ) */
 		/* ここまでで、pd = ディレクトリ名の先頭位置 */
 
-		attr =  GetFileAttributesW(ppp);
-		a_dir = ( attr & FILE_ATTRIBUTE_DIRECTORY ) ?  1 : 0;
+		const DWORD attr = ::GetFileAttributesW(ppp);
+		const bool a_dir = (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
 		if( ! a_dir ){	/* 見つけた物がファイルだった場合。 */
 			pf = wcsrchr(ppp,L'\\');	/* 最末尾の \ を探す。 */
 			if(pf != nullptr)	pf++;		/* 見つかった→  pf=\の次の文字の位置*/
 			else			pf = pd;	/* 見つからない→pf=パス名の先頭位置 */
 			/* ここまでで pf = ファイル名の先頭位置 */
-			pe = wcsrchr(pf,L'.');		/* 最末尾の '.' を探す。 */
+			auto* const pe = wcsrchr(pf,L'.');		/* 最末尾の '.' を探す。 */
 			if( pe != nullptr ){					/* 見つかった(pe = L'.'の位置)*/
 				if( ext != nullptr ){	/* 拡張子を返値として書き込む。 */
-					wcsncpy(ext,pe,_MAX_EXT-1);
-					ext[_MAX_EXT -1] = L'\0';
+					auto_strcpy_s(ext, _MAX_EXT, pe);
 				}
 				*pe = L'\0';	/* 区切り位置を文字列終端にする。pe = 拡張子名の先頭位置。 */
 			}
 			if( fnm != nullptr ){	/* ファイル名を返値として書き込む。 */
-				wcsncpy(fnm,pf,_MAX_FNAME-1);
-				fnm[_MAX_FNAME -1] = L'\0';
+				auto_strcpy_s(fnm, _MAX_FNAME, pf);
 			}
 			*pf = L'\0';	/* ファイル名の先頭位置を文字列終端にする。 */
 		}
@@ -982,7 +941,8 @@ void my_splitpath_w (
 			/* ディレクトリ名の最後の文字が \ ではない場合、\ にする。 */
 
 			/* ↓最後の文字を ch に得る。(ディレクトリ文字列が空の場合 ch=L'\\' となる) */
-			for( ch = L'\\' , pf = pd ; *pf != L'\0' ; pf++ ){
+			wchar_t ch = L'\\';
+			for( pf = pd ; *pf != L'\0' ; pf++ ){
 				ch = *pf;
 			}
 			/* 文字列が空でなく、かつ、最後の文字が \ でなかったならば \ を追加。 */
@@ -991,13 +951,11 @@ void my_splitpath_w (
 			}
 
 			/* ディレクトリ名を返値として書き込む。 */
-			wcsncpy(dir,pd,_MAX_DIR -1);
-			dir[_MAX_DIR -1] = L'\0';
+			auto_strcpy_s(dir, _MAX_DIR, pd);
 		}
 		*pd = L'\0';		/* ディレクトリ名の先頭位置を文字列終端にする。 */
 		if( drv != nullptr ){	/* ドライブレターを返値として書き込む。 */
-			wcsncpy(drv,ppp,_MAX_DRIVE -1);
-			drv[_MAX_DRIVE -1] = L'\0';
+			auto_strcpy_s(drv, _MAX_DRIVE, ppp);
 		}
 	}
 	return;
@@ -1018,8 +976,7 @@ static void FileNameSepExt(const std::filesystem::path& path, std::wstring& outF
 	if (path.has_filename()) {
 		if (path.has_extension()) {
 			outExt = path.extension();
-			outFile = path.filename();
-			outFile = outFile.substr(0, outFile.length() - outExt.length());
+			outFile = path.stem();
 		} else {
 			outExt.clear();
 			outFile = path.filename();

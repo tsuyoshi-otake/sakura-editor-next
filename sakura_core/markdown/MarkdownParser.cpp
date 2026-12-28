@@ -26,17 +26,38 @@ namespace {
 constexpr std::size_t kMaximumInlineDepth = 32;
 constexpr std::size_t kInlineWorkPerCharacter = 64;
 
-struct ParseContext {
-	const ParseOptions& options;
-	std::size_t imageReferences = 0;
-	CpuDispatch::FindUtf16Function findMarkdownInlineSpecial = nullptr;
-	std::size_t findMarkdownInlineSpecialMinimumLength = 64;
-};
+class ParseContext final {
+public:
+	explicit ParseContext(const ParseOptions& options)
+		: m_options(options)
+	{
+		const auto& dispatch = CpuDispatch::Get();
+		vectorScan = dispatch.findMarkdownInlineSpecialUtf16;
+		vectorMinimumLength = dispatch.utf16ScanPolicy.markdownInlineSpecialMinimumLength;
+	}
 
-[[nodiscard]] bool CanDescendInline(const ParseContext& context, std::size_t depth) noexcept
-{
-	return depth < std::min(kMaximumInlineDepth, context.options.limits.maximumInlineDepth);
-}
+	[[nodiscard]] const ParseOptions& Options() const noexcept { return m_options; }
+	[[nodiscard]] bool CanDescendInline(std::size_t depth) const noexcept
+	{
+		return depth < std::min(kMaximumInlineDepth, m_options.limits.maximumInlineDepth);
+	}
+	[[nodiscard]] std::size_t FindMarkdownInlineSpecial(std::wstring_view source, std::size_t start) const noexcept;
+	[[nodiscard]] bool ReserveImage() noexcept
+	{
+		if (m_imageReferences >= m_options.limits.maximumImages) return false;
+		++m_imageReferences;
+		return true;
+	}
+
+	// A tentative image-only line is committed only once its entire syntax matched.
+	void CommitImages(const ParseContext& trial) noexcept { m_imageReferences = trial.m_imageReferences; }
+
+private:
+	const ParseOptions& m_options;
+	std::size_t m_imageReferences{};
+	CpuDispatch::FindUtf16Function vectorScan;
+	std::size_t vectorMinimumLength;
+};
 
 [[nodiscard]] bool IsSpace(wchar_t value) noexcept
 {
@@ -76,9 +97,7 @@ enum class AngleAutolinkKind {
 	const auto at = candidate.find(L'@');
 	if (at == std::wstring_view::npos || at == 0 || at + 1 >= candidate.size()
 		|| candidate.find(L'@', at + 1) != std::wstring_view::npos) return false;
-	for (std::size_t index = 0; index < at; ++index) {
-		if (!IsEmailLocalCharacter(candidate[index])) return false;
-	}
+	if (!std::ranges::all_of(candidate.substr(0, at), IsEmailLocalCharacter)) return false;
 	bool foundPeriod = false;
 	std::size_t labelStart = at + 1;
 	for (std::size_t index = labelStart; index <= candidate.size(); ++index) {
@@ -99,14 +118,9 @@ enum class AngleAutolinkKind {
 {
 	const auto colon = candidate.find(L':');
 	if (colon >= 2 && colon <= 32 && IsAsciiAlpha(candidate.front())) {
-		bool validScheme = true;
-		for (std::size_t index = 1; index < colon; ++index) {
-			if (!IsAsciiAlphaNumeric(candidate[index]) && candidate[index] != L'+'
-				&& candidate[index] != L'.' && candidate[index] != L'-') {
-				validScheme = false;
-				break;
-			}
-		}
+		const bool validScheme = std::ranges::all_of(candidate.substr(1, colon - 1), [](wchar_t ch) {
+			return IsAsciiAlphaNumeric(ch) || ch == L'+' || ch == L'.' || ch == L'-';
+		});
 		bool safeBody = true;
 		for (std::size_t index = colon + 1; index < candidate.size(); ++index) {
 			const auto value = candidate[index];
@@ -143,16 +157,13 @@ enum class AngleAutolinkKind {
 	}
 }
 
-[[nodiscard]] std::size_t FindMarkdownInlineSpecial(
-	std::wstring_view source, std::size_t start, CpuDispatch::FindUtf16Function vectorScan,
-	std::size_t vectorMinimumLength) noexcept
+std::size_t ParseContext::FindMarkdownInlineSpecial(std::wstring_view source, std::size_t start) const noexcept
 {
 	const auto remaining = source.size() - start;
 	std::size_t offset = remaining;
-	std::string_view implementationPath = "scalar";
-	if (remaining >= vectorMinimumLength) {
+	const bool useVectorScan = remaining >= vectorMinimumLength;
+	if (useVectorScan) {
 		offset = vectorScan(source.data() + start, remaining);
-		implementationPath = "simd";
 	} else {
 		for (std::size_t index = 0; index < remaining; ++index) {
 			if (IsMarkdownInlineSpecial(source[start + index])) {
@@ -163,7 +174,7 @@ enum class AngleAutolinkKind {
 	}
 	SAKURA_UTF16_BENCHMARK_RECORD(
 		"markdown", remaining, offset, source.data() + start,
-		CpuDispatch::Get().utf16MarkdownIsa, implementationPath);
+		CpuDispatch::Get().utf16MarkdownIsa, useVectorScan ? "simd" : "scalar");
 	return start + offset;
 }
 
@@ -172,10 +183,9 @@ enum class AngleAutolinkKind {
 {
 	const auto remaining = source.size() - start;
 	std::size_t offset = remaining;
-	std::string_view implementationPath = "scalar";
-	if (remaining >= vectorMinimumLength) {
+	const bool useVectorScan = remaining >= vectorMinimumLength;
+	if (useVectorScan) {
 		offset = vectorScan(source.data() + start, remaining);
-		implementationPath = "simd";
 	} else {
 		for (std::size_t index = 0; index < remaining; ++index) {
 			if (source[start + index] == L'\r' || source[start + index] == L'\n') {
@@ -186,7 +196,7 @@ enum class AngleAutolinkKind {
 	}
 	SAKURA_UTF16_BENCHMARK_RECORD(
 		"crlf", remaining, offset, source.data() + start,
-		CpuDispatch::Get().utf16CrOrLfIsa, implementationPath);
+		CpuDispatch::Get().utf16CrOrLfIsa, useVectorScan ? "simd" : "scalar");
 	return start + offset;
 }
 
@@ -209,11 +219,10 @@ enum class AngleAutolinkKind {
 
 [[nodiscard]] std::wstring ToLowerAscii(std::wstring_view value)
 {
-	std::wstring result;
-	result.reserve(value.size());
-	for (const auto ch : value) {
-		result.push_back(ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch);
-	}
+	std::wstring result(value);
+	std::ranges::transform(result, result.begin(), [](wchar_t ch) {
+		return ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+	});
 	return result;
 }
 
@@ -635,37 +644,47 @@ constexpr struct { const wchar_t* name; unsigned int value; } kEmojiShortcodes[]
 	return result;
 }
 
-struct HtmlAttribute {
-	std::wstring name;
-	std::wstring value;
+class HtmlTag final {
+public:
+	[[nodiscard]] static std::optional<HtmlTag> Parse(std::wstring_view body);
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_name; }
+	[[nodiscard]] bool Closing() const noexcept { return m_closing; }
+	[[nodiscard]] bool SelfClosing() const noexcept { return m_selfClosing; }
+	[[nodiscard]] std::wstring_view Attribute(std::wstring_view name) const noexcept
+	{
+		for (const auto& [key, value] : m_attributes) {
+			if (EqualsAsciiInsensitive(key, name)) return value;
+		}
+		return {};
+	}
+
+private:
+	std::wstring m_name;
+	std::vector<std::pair<std::wstring, std::wstring>> m_attributes;
+	bool m_closing = false;
+	bool m_selfClosing = false;
 };
 
-struct HtmlTag {
-	std::wstring name;
-	std::vector<HtmlAttribute> attributes;
-	bool closing = false;
-	bool selfClosing = false;
-};
-
-[[nodiscard]] bool ParseHtmlTag(std::wstring_view body, HtmlTag* tag)
+std::optional<HtmlTag> HtmlTag::Parse(std::wstring_view body)
 {
+	HtmlTag tag;
 	body = Trim(body);
-	if (body.empty()) return false;
+	if (body.empty()) return std::nullopt;
 	if (body.front() == L'/') {
-		tag->closing = true;
+		tag.m_closing = true;
 		body.remove_prefix(1);
 		body = TrimLeft(body);
 	}
-	if (body.empty() || !IsAsciiAlpha(body.front())) return false;
+	if (body.empty() || !IsAsciiAlpha(body.front())) return std::nullopt;
 	std::size_t nameEnd = 1;
 	while (nameEnd < body.size() && (IsAsciiAlphaNumeric(body[nameEnd]) || body[nameEnd] == L'-')) ++nameEnd;
-	tag->name = ToLowerAscii(body.substr(0, nameEnd));
+	tag.m_name = ToLowerAscii(body.substr(0, nameEnd));
 	body.remove_prefix(nameEnd);
 	while (!body.empty()) {
 		body = TrimLeft(body);
 		if (body.empty()) break;
 		if (body.front() == L'/') {
-			tag->selfClosing = true;
+			tag.m_selfClosing = true;
 			body.remove_prefix(1);
 			continue;
 		}
@@ -678,8 +697,8 @@ struct HtmlTag {
 			&& (IsAsciiAlphaNumeric(body[attributeEnd]) || body[attributeEnd] == L'-' || body[attributeEnd] == L':')) {
 			++attributeEnd;
 		}
-		HtmlAttribute attribute;
-		attribute.name = ToLowerAscii(body.substr(0, attributeEnd));
+		auto key = ToLowerAscii(body.substr(0, attributeEnd));
+		std::wstring_view value;
 		body.remove_prefix(attributeEnd);
 		body = TrimLeft(body);
 		if (!body.empty() && body.front() == L'=') {
@@ -690,31 +709,22 @@ struct HtmlTag {
 				body.remove_prefix(1);
 				const auto valueEnd = body.find(quote);
 				if (valueEnd == std::wstring_view::npos) {
-					attribute.value.assign(body);
+					value = body;
 					body = {};
 				} else {
-					attribute.value.assign(body.substr(0, valueEnd));
+					value = body.substr(0, valueEnd);
 					body.remove_prefix(valueEnd + 1);
 				}
 			} else {
 				std::size_t valueEnd = 0;
 				while (valueEnd < body.size() && !IsSpace(body[valueEnd]) && body[valueEnd] != L'/') ++valueEnd;
-				attribute.value.assign(body.substr(0, valueEnd));
+				value = body.substr(0, valueEnd);
 				body.remove_prefix(valueEnd);
 			}
 		}
-		attribute.value = DecodeEntities(attribute.value);
-		tag->attributes.push_back(std::move(attribute));
+		tag.m_attributes.emplace_back(std::move(key), DecodeEntities(value));
 	}
-	return true;
-}
-
-[[nodiscard]] std::wstring GetAttribute(const HtmlTag& tag, std::wstring_view name)
-{
-	for (const auto& attribute : tag.attributes) {
-		if (EqualsAsciiInsensitive(attribute.name, name)) return attribute.value;
-	}
-	return {};
+	return tag;
 }
 
 [[nodiscard]] bool IsDangerousHtmlContainer(std::wstring_view name) noexcept
@@ -757,9 +767,21 @@ struct HtmlTag {
 	return result;
 }
 
-struct HtmlFrame {
-	HtmlTag tag;
-	std::wstring content;
+class HtmlFrame final {
+public:
+	HtmlFrame() = default;
+	explicit HtmlFrame(HtmlTag tag) : m_tag(std::move(tag)) {}
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_tag.Name(); }
+	[[nodiscard]] bool IsVoid() const noexcept { return m_tag.SelfClosing() || IsVoidHtmlTag(Name()); }
+	void Append(std::wstring_view text) { m_content.append(text); }
+	void Append(wchar_t ch) { m_content.push_back(ch); }
+	void AppendChild(const HtmlFrame& child) { m_content.append(child.Render(Name())); }
+	[[nodiscard]] std::wstring TakeContent() && { return std::move(m_content); }
+
+private:
+	[[nodiscard]] std::wstring Render(std::wstring_view parentName) const;
+	HtmlTag m_tag;
+	std::wstring m_content;
 };
 
 [[nodiscard]] bool IsFenceStart(std::wstring_view line, wchar_t* marker,
@@ -938,14 +960,14 @@ struct HtmlFrame {
 	return L"\n" + marker + L"\n" + decoded + L"\n" + marker + L"\n";
 }
 
-[[nodiscard]] std::wstring RenderHtmlFrame(const HtmlFrame& frame, std::wstring_view parentName)
+std::wstring HtmlFrame::Render(std::wstring_view parentName) const
 {
-	const auto& name = frame.tag.name;
+	const auto& name = Name();
 	if (IsDangerousHtmlContainer(name)) return {};
 	if (name == L"img") {
-		const auto source = GetAttribute(frame.tag, L"src");
+		const auto source = m_tag.Attribute(L"src");
 		if (source.empty()) return {};
-		const auto alt = GetAttribute(frame.tag, L"alt");
+		const auto alt = m_tag.Attribute(L"alt");
 		return L"![" + EscapeMarkdownLabel(alt) + L"](<" + EscapeMarkdownDestination(source) + L">)";
 	}
 	// The Markdown paragraph builder treats two trailing spaces as a hard line
@@ -954,24 +976,24 @@ struct HtmlFrame {
 	if (name == L"br") return L"  \n";
 	if (name == L"hr") return L"\n---\n";
 	if (name == L"meta" || name == L"link" || name == L"input" || name == L"source") return {};
-	if (name == L"strong" || name == L"b") return L"**" + frame.content + L"**";
-	if (name == L"em" || name == L"i") return L"*" + frame.content + L"*";
+	if (name == L"strong" || name == L"b") return L"**" + m_content + L"**";
+	if (name == L"em" || name == L"i") return L"*" + m_content + L"*";
 	if (name == L"del" || name == L"s" || name == L"strike") {
-		return L"~~" + frame.content + L"~~";
+		return L"~~" + m_content + L"~~";
 	}
 	if (name == L"kbd" || name == L"samp" || name == L"var") {
-		return MakeHtmlCodeSpan(frame.content);
+		return MakeHtmlCodeSpan(m_content);
 	}
-	if (name == L"code") return parentName == L"pre" ? frame.content : MakeHtmlCodeSpan(frame.content);
-	if (name == L"pre") return MakeHtmlPreBlock(frame.content);
+	if (name == L"code") return parentName == L"pre" ? m_content : MakeHtmlCodeSpan(m_content);
+	if (name == L"pre") return MakeHtmlPreBlock(m_content);
 	if (name == L"a") {
-		const auto href = GetAttribute(frame.tag, L"href");
-		if (href.empty() || frame.content.find(L"![") != std::wstring::npos) return frame.content;
-		return L"[" + EscapeMarkdownLabel(frame.content) + L"](<" + EscapeMarkdownDestination(href) + L">)";
+		const auto href = m_tag.Attribute(L"href");
+		if (href.empty() || m_content.find(L"![") != std::wstring::npos) return m_content;
+		return L"[" + EscapeMarkdownLabel(m_content) + L"](<" + EscapeMarkdownDestination(href) + L">)";
 	}
 	if (name.size() == 2 && name.front() == L'h' && name[1] >= L'1' && name[1] <= L'6') {
 		const std::wstring prefix(static_cast<std::size_t>(name[1] - L'0'), L'#');
-		auto content = std::wstring_view(frame.content);
+		auto content = std::wstring_view(m_content);
 		while (!content.empty() && std::iswspace(content.front()) != 0) content.remove_prefix(1);
 		while (!content.empty() && std::iswspace(content.back()) != 0) content.remove_suffix(1);
 		// Keep HTML hero images as their own block. Prefixing the generated image
@@ -981,25 +1003,25 @@ struct HtmlFrame {
 		}
 		return L"\n" + PrefixLines(content, prefix + L" ") + L"\n";
 	}
-	if (name == L"blockquote") return L"\n" + PrefixLines(frame.content, L"> ") + L"\n";
-	if (name == L"li") return L"\n" + std::wstring(parentName == L"ol" ? L"1. " : L"- ") + frame.content + L"\n";
-	if (name == L"ul" || name == L"ol") return L"\n" + frame.content + L"\n";
-	if (name == L"dl") return L"\n" + frame.content + L"\n";
-	if (name == L"dt") return L"\n**" + frame.content + L"**\n";
-	if (name == L"dd") return L"\n- " + frame.content + L"\n";
-	if (name == L"td") return std::wstring(1, L'\x001e') + frame.content;
-	if (name == L"th") return std::wstring(1, L'\x001f') + frame.content;
-	if (name == L"tr") return frame.content + std::wstring(1, L'\x001d');
+	if (name == L"blockquote") return L"\n" + PrefixLines(m_content, L"> ") + L"\n";
+	if (name == L"li") return L"\n" + std::wstring(parentName == L"ol" ? L"1. " : L"- ") + m_content + L"\n";
+	if (name == L"ul" || name == L"ol") return L"\n" + m_content + L"\n";
+	if (name == L"dl") return L"\n" + m_content + L"\n";
+	if (name == L"dt") return L"\n**" + m_content + L"**\n";
+	if (name == L"dd") return L"\n- " + m_content + L"\n";
+	if (name == L"td") return std::wstring(1, L'\x001e') + m_content;
+	if (name == L"th") return std::wstring(1, L'\x001f') + m_content;
+	if (name == L"tr") return m_content + std::wstring(1, L'\x001d');
 	if (name == L"caption" && parentName == L"table") {
-		return std::wstring(1, L'\x001b') + frame.content + std::wstring(1, L'\x001c');
+		return std::wstring(1, L'\x001b') + m_content + std::wstring(1, L'\x001c');
 	}
-	if (name == L"thead" || name == L"tbody" || name == L"tfoot") return frame.content;
-	if (name == L"table") return RenderHtmlTable(frame.content);
+	if (name == L"thead" || name == L"tbody" || name == L"tfoot") return m_content;
+	if (name == L"table") return RenderHtmlTable(m_content);
 	if (name == L"p" || name == L"div" || name == L"section" || name == L"article"
 		|| name == L"header" || name == L"footer" || name == L"main" || name == L"center"
 		|| name == L"nav" || name == L"aside" || name == L"address"
 		|| name == L"figure" || name == L"figcaption" || name == L"details" || name == L"summary") {
-		return L"\n" + frame.content + L"\n";
+		return L"\n" + m_content + L"\n";
 	}
 	// Inline semantic wrappers that carry no native CSS equivalent are still
 	// supported as safe text containers. Attributes (including style and event
@@ -1009,18 +1031,16 @@ struct HtmlFrame {
 		|| name == L"dfn" || name == L"ins" || name == L"mark" || name == L"q"
 		|| name == L"small" || name == L"span" || name == L"sub" || name == L"sup"
 		|| name == L"time" || name == L"u") {
-		return frame.content;
+		return m_content;
 	}
 	// Unknown wrappers are stripped. Their text remains inert and visible.
-	return frame.content;
+	return m_content;
 }
 
 [[nodiscard]] std::wstring SanitizeHtmlToMarkdown(
 	std::wstring_view source, std::size_t maximumDepth)
 {
-	HtmlFrame root;
-	std::vector<HtmlFrame> stack;
-	stack.push_back(std::move(root));
+	std::vector<HtmlFrame> stack(1);
 	std::size_t suppressedDepth = 0;
 	std::wstring suppressedRootName;
 	wchar_t fenceMarker = L'\0';
@@ -1040,7 +1060,7 @@ struct HtmlFrame {
 					&& source[nextLine + 1] == L'\n' ? 2 : 1;
 			}
 			if (fenceMarker != L'\0') {
-				stack.back().content.append(source.substr(index, nextLine - index));
+				stack.back().Append(source.substr(index, nextLine - index));
 				if (IsFenceClose(line, fenceMarker, fenceMarkerCount)) {
 					fenceMarker = L'\0';
 					fenceMarkerCount = 0;
@@ -1054,7 +1074,7 @@ struct HtmlFrame {
 			if (IsFenceStart(line, &candidateMarker, &candidateCount, &ignoredInfo)) {
 				fenceMarker = candidateMarker;
 				fenceMarkerCount = candidateCount;
-				stack.back().content.append(source.substr(index, nextLine - index));
+				stack.back().Append(source.substr(index, nextLine - index));
 				index = nextLine;
 				continue;
 			}
@@ -1068,14 +1088,14 @@ struct HtmlFrame {
 			const auto codeEnd = FindClosingBacktickRun(source, index + markerCount,
 				markerCount, &codeSearchBudget, &budgetExceeded);
 			if (codeEnd != std::wstring_view::npos) {
-				stack.back().content.append(source.substr(index, codeEnd - index));
+				stack.back().Append(source.substr(index, codeEnd - index));
 				index = codeEnd;
 				continue;
 			}
 			if (budgetExceeded) {
 				// Literal projection is the fail-closed terminal when adversarial
 				// unmatched delimiters exhaust the linear search allowance.
-				stack.back().content.append(source.substr(index));
+				stack.back().Append(source.substr(index));
 				index = source.size();
 				continue;
 			}
@@ -1092,11 +1112,10 @@ struct HtmlFrame {
 			}
 			const auto suppressedClose = source.find(L'>', index + 1);
 			if (suppressedClose == std::wstring_view::npos) break;
-			HtmlTag suppressedTag;
-			if (ParseHtmlTag(source.substr(index + 1, suppressedClose - index - 1), &suppressedTag)
-				&& !suppressedTag.selfClosing && !IsVoidHtmlTag(suppressedTag.name)) {
-				if (suppressedTag.closing) {
-					if (suppressedDepth > 1 || suppressedTag.name == suppressedRootName) --suppressedDepth;
+			const auto suppressedTag = HtmlTag::Parse(source.substr(index + 1, suppressedClose - index - 1));
+			if (suppressedTag && !suppressedTag->SelfClosing() && !IsVoidHtmlTag(suppressedTag->Name())) {
+				if (suppressedTag->Closing()) {
+					if (suppressedDepth > 1 || suppressedTag->Name() == suppressedRootName) --suppressedDepth;
 					if (suppressedDepth == 0) suppressedRootName.clear();
 				}
 				else ++suppressedDepth;
@@ -1105,7 +1124,7 @@ struct HtmlFrame {
 			continue;
 		}
 		if (source[index] != L'<') {
-			stack.back().content.push_back(source[index++]);
+			stack.back().Append(source[index++]);
 			continue;
 		}
 		const auto close = source.find(L'>', index + 1);
@@ -1113,28 +1132,28 @@ struct HtmlFrame {
 			// No later character can close an HTML tag, so the entire suffix is
 			// inert literal text. Appending it once avoids quadratic rescans of a
 			// hostile suffix containing many '<' characters.
-			stack.back().content.append(source.substr(index));
+			stack.back().Append(source.substr(index));
 			break;
 		}
 		const auto possibleAutolink = source.substr(index + 1, close - index - 1);
 		if (ClassifyAngleAutolink(possibleAutolink) != AngleAutolinkKind::None) {
-			stack.back().content.push_back(L'<');
-			stack.back().content.append(possibleAutolink);
-			stack.back().content.push_back(L'>');
+			stack.back().Append(L'<');
+			stack.back().Append(possibleAutolink);
+			stack.back().Append(L'>');
 			index = close + 1;
 			continue;
 		}
-		HtmlTag tag;
-		if (!ParseHtmlTag(source.substr(index + 1, close - index - 1), &tag)) {
+		auto tag = HtmlTag::Parse(source.substr(index + 1, close - index - 1));
+		if (!tag) {
 			// Declarations and malformed tags are discarded instead of exposed as source.
 			index = close + 1;
 			continue;
 		}
 		index = close + 1;
-		if (tag.closing) {
+		if (tag->Closing()) {
 			std::size_t match = stack.size();
 			for (std::size_t candidate = stack.size(); candidate > 1; --candidate) {
-				if (stack[candidate - 1].tag.name == tag.name) {
+				if (stack[candidate - 1].Name() == tag->Name()) {
 					match = candidate - 1;
 					break;
 				}
@@ -1143,19 +1162,18 @@ struct HtmlFrame {
 			while (stack.size() - 1 >= match) {
 				auto frame = std::move(stack.back());
 				stack.pop_back();
-				stack.back().content.append(RenderHtmlFrame(frame, stack.back().tag.name));
+				stack.back().AppendChild(frame);
 			}
 			continue;
 		}
-		HtmlFrame frame;
-		frame.tag = std::move(tag);
-		if (frame.tag.selfClosing || IsVoidHtmlTag(frame.tag.name)) {
-			stack.back().content.append(RenderHtmlFrame(frame, stack.back().tag.name));
+		HtmlFrame frame(std::move(*tag));
+		if (frame.IsVoid()) {
+			stack.back().AppendChild(frame);
 		} else if (stack.size() - 1 >= maximumDepth) {
 			// Drop the complete over-deep subtree. This keeps hostile nesting bounded
 			// without ever exposing the contents of an over-deep dangerous element.
 			suppressedDepth = 1;
-			suppressedRootName = frame.tag.name;
+			suppressedRootName = frame.Name();
 		} else {
 			stack.push_back(std::move(frame));
 		}
@@ -1163,9 +1181,9 @@ struct HtmlFrame {
 	while (stack.size() > 1) {
 		auto frame = std::move(stack.back());
 		stack.pop_back();
-		stack.back().content.append(RenderHtmlFrame(frame, stack.back().tag.name));
+		stack.back().AppendChild(frame);
 	}
-	return stack.front().content;
+	return std::move(stack.front()).TakeContent();
 }
 
 [[nodiscard]] std::wstring DecodePercentPath(std::wstring_view value)
@@ -1211,9 +1229,20 @@ struct HtmlFrame {
 	return true;
 }
 
+} // namespace
+
+//! Resolution is the only place that can grant a path and its matching root.
+class MarkdownResourceResolver final {
+public:
+	[[nodiscard]] static ResourceReference Resolve(std::wstring_view rawTarget, ResourceUse use, ParseContext& context);
+
+private:
+	static void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view document, std::wstring_view target);
+};
+
 // Resolve names only. The session-bound file service still authorizes the
 // result and rejects symlinks on Linux. Never feed these paths to Win32.
-void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view document,
+void MarkdownResourceResolver::ResolveWorkspaceResource(ResourceReference& result, std::wstring_view document,
 	std::wstring_view target)
 {
 	if (document.empty() || document.starts_with(L'/') || target.empty()) return;
@@ -1227,7 +1256,7 @@ void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view docum
 	}
 	const auto uri = platform::uri::Uri::Parse(encoded);
 	if (!uri) return;
-	auto path = std::wstring_view(uri.value->Path()).substr(1);
+	auto path = std::wstring_view(uri.Value()->Path()).substr(1);
 	if (path.empty() || path.starts_with(L"//") || path.ends_with(L'/')
 		|| path.find_first_of(L"\\:") != path.npos
 		|| std::ranges::any_of(path, [](wchar_t ch) { return ch < 32 || ch == 127; })) return;
@@ -1261,20 +1290,17 @@ void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view docum
 	result.resolvedPath = std::move(relative);
 }
 
-[[nodiscard]] ResourceReference ResolveResource(std::wstring_view rawTarget, ResourceUse use,
+ResourceReference MarkdownResourceResolver::Resolve(std::wstring_view rawTarget, ResourceUse use,
 	ParseContext& context)
 {
 	ResourceReference result;
 	result.use = use;
 	result.original.assign(Trim(rawTarget));
-	if (use == ResourceUse::Image) {
-		if (context.imageReferences >= context.options.limits.maximumImages) {
-			result.disposition = ResourceDisposition::LimitExceeded;
-			return result;
-		}
-		++context.imageReferences;
+	if (use == ResourceUse::Image && !context.ReserveImage()) {
+		result.disposition = ResourceDisposition::LimitExceeded;
+		return result;
 	}
-	const auto& options = context.options;
+	const auto& options = context.Options();
 	auto target = Trim(rawTarget);
 	if (target.size() >= 2 && target.front() == L'<' && target.back() == L'>') {
 		target.remove_prefix(1);
@@ -1317,19 +1343,19 @@ void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view docum
 	auto pathText = target;
 	const auto suffix = pathText.find_first_of(L"?#");
 	if (suffix != std::wstring_view::npos) pathText = pathText.substr(0, suffix);
-	if (options.remoteDocumentPath) {
-		ResolveWorkspaceResource(result, *options.remoteDocumentPath, pathText);
+	if (options.RemoteDocumentPath()) {
+		ResolveWorkspaceResource(result, *options.RemoteDocumentPath(), pathText);
 		return result;
 	}
-	if (options.documentPath.empty()) return result;
+	if (options.DocumentPath().empty()) return result;
 	const auto decoded = DecodePercentPath(pathText);
 	if (decoded.empty()) return result;
-	const auto document = NormalizePath(std::filesystem::path(options.documentPath));
+	const auto document = NormalizePath(std::filesystem::path(options.DocumentPath()));
 	const auto documentDirectory = document.parent_path();
 	std::filesystem::path allowedRoot = documentDirectory;
 	bool documentInWorkspace = false;
-	if (!options.workspaceRoot.empty()) {
-		const auto workspace = NormalizePath(std::filesystem::path(options.workspaceRoot));
+	if (!options.WorkspaceRoot().empty()) {
+		const auto workspace = NormalizePath(std::filesystem::path(options.WorkspaceRoot()));
 		documentInWorkspace = IsPathInside(workspace, document);
 		if (documentInWorkspace) allowedRoot = workspace;
 	}
@@ -1359,16 +1385,18 @@ void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view docum
 	return result;
 }
 
-struct ParsedText {
-	std::wstring text;
-	std::vector<InlineSpan> spans;
-	bool limitExceeded = false;
-};
+namespace {
 
-struct InlineWorkBudget {
-	std::size_t remaining = 0;
-	bool exceeded = false;
+class InlineWorkBudget final {
+public:
+	explicit InlineWorkBudget(std::size_t inputLength) noexcept
+	{
+		constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
+		remaining = inputLength > (maximum - kInlineWorkPerCharacter) / kInlineWorkPerCharacter
+			? maximum : (inputLength + 1) * kInlineWorkPerCharacter;
+	}
 
+	[[nodiscard]] bool Exceeded() const noexcept { return exceeded; }
 	[[nodiscard]] bool Consume(std::size_t count = 1) noexcept
 	{
 		if (count > remaining) {
@@ -1379,14 +1407,31 @@ struct InlineWorkBudget {
 		remaining -= count;
 		return true;
 	}
+private:
+	std::size_t remaining;
+	bool exceeded = false;
 };
 
-[[nodiscard]] std::size_t MakeInlineWorkBudget(std::size_t inputLength) noexcept
-{
-	constexpr auto maximum = (std::numeric_limits<std::size_t>::max)();
-	if (inputLength > (maximum - kInlineWorkPerCharacter) / kInlineWorkPerCharacter) return maximum;
-	return (inputLength + 1) * kInlineWorkPerCharacter;
-}
+class ParsedText final {
+public:
+	[[nodiscard]] static ParsedText Parse(std::wstring_view source, ParseContext& context);
+	[[nodiscard]] bool LimitExceeded() const noexcept { return m_limitExceeded; }
+	[[nodiscard]] std::wstring TakeText() { return std::move(m_text); }
+	[[nodiscard]] std::vector<InlineSpan> TakeSpans() { return std::move(m_spans); }
+
+private:
+	ParsedText() = default;
+	explicit ParsedText(std::wstring_view literal) : m_text(literal), m_limitExceeded(true) {}
+	[[nodiscard]] static ParsedText ParseInlineInternal(std::wstring_view source, ParseContext& context,
+		std::size_t depth, InlineWorkBudget& budget);
+	void AppendNestedText(ParsedText nested);
+	void ApplyInlineDelimiterRemovals(std::vector<std::pair<std::size_t, std::size_t>> removals);
+	void ApplyEmojiShortcodes();
+	void AddBareAutolinks(ParseContext& context);
+	std::wstring m_text;
+	std::vector<InlineSpan> m_spans;
+	bool m_limitExceeded = false;
+};
 
 [[nodiscard]] std::size_t FindMarkerRun(std::wstring_view source, wchar_t marker,
 	std::size_t markerCount, std::size_t start, InlineWorkBudget& budget,
@@ -1488,14 +1533,15 @@ struct InlineWorkBudget {
 	return std::wstring_view::npos;
 }
 
-void AppendNestedText(ParsedText& result, ParsedText nested, std::size_t start)
+void ParsedText::AppendNestedText(ParsedText nested)
 {
-	result.text.append(nested.text);
-	for (auto& span : nested.spans) {
-		span.start += start;
-		result.spans.push_back(std::move(span));
+	const auto start = m_text.size();
+	m_text.append(nested.m_text);
+	for (auto& span : nested.m_spans) {
+		span.Remap([start](std::size_t offset) { return start + offset; });
+		m_spans.push_back(std::move(span));
 	}
-	result.limitExceeded = result.limitExceeded || nested.limitExceeded;
+	m_limitExceeded = m_limitExceeded || nested.m_limitExceeded;
 }
 
 [[nodiscard]] bool MakeAngleAutolinkTarget(std::wstring_view candidate,
@@ -1525,7 +1571,15 @@ void AppendNestedText(ParsedText& result, ParsedText nested, std::size_t start)
 	spans recorded by other inline rules are remapped once at the end.
 */
 ///@{
-struct InlineDelimiter {
+class InlineDelimiter final {
+public:
+	InlineDelimiter(std::size_t position, std::size_t length, wchar_t token, bool opener, bool closer) noexcept
+		: textPos(position), count(length), original(length), marker(token), canOpen(opener), canClose(closer) {}
+
+	static void Resolve(std::vector<InlineDelimiter>& delimiters,
+		std::vector<InlineSpan>& spans, std::vector<std::pair<std::size_t, std::size_t>>& removals);
+
+private:
 	std::size_t textPos = 0;   //!< Offset of the run's first character in the text
 	std::size_t count = 0;     //!< Characters still unconsumed
 	std::size_t original = 0;  //!< Run length before any pairing, for the rule of three
@@ -1571,7 +1625,7 @@ void ClassifyDelimiterRun(std::wstring_view source, std::size_t runStart, std::s
 }
 
 //! Pairs the collected runs, recording the resulting spans and the cut ranges.
-void ResolveInlineDelimiters(std::vector<InlineDelimiter>& delimiters,
+void InlineDelimiter::Resolve(std::vector<InlineDelimiter>& delimiters,
 	std::vector<InlineSpan>& spans, std::vector<std::pair<std::size_t, std::size_t>>& removals)
 {
 	for (std::size_t closerIndex = 0; closerIndex < delimiters.size(); ++closerIndex) {
@@ -1624,13 +1678,12 @@ void ResolveInlineDelimiters(std::vector<InlineDelimiter>& delimiters,
 }
 
 //! Cuts the consumed delimiter characters out and remaps every recorded span.
-void ApplyInlineDelimiterRemovals(ParsedText& result,
-	std::vector<std::pair<std::size_t, std::size_t>> removals)
+void ParsedText::ApplyInlineDelimiterRemovals(std::vector<std::pair<std::size_t, std::size_t>> removals)
 {
 	if (removals.empty()) return;
 	std::sort(removals.begin(), removals.end());
 	std::wstring text;
-	text.reserve(result.text.size());
+	text.reserve(m_text.size());
 	std::vector<std::size_t> cutStart;
 	std::vector<std::size_t> cutEnd;
 	cutStart.reserve(removals.size());
@@ -1638,12 +1691,12 @@ void ApplyInlineDelimiterRemovals(ParsedText& result,
 	std::size_t copied = 0;
 	for (const auto& removal : removals) {
 		if (removal.first < copied) continue;
-		text.append(result.text, copied, removal.first - copied);
+		text.append(m_text, copied, removal.first - copied);
 		cutStart.push_back(removal.first);
 		cutEnd.push_back(removal.first + removal.second);
 		copied = removal.first + removal.second;
 	}
-	if (copied < result.text.size()) text.append(result.text, copied, result.text.size() - copied);
+	if (copied < m_text.size()) text.append(m_text, copied, m_text.size() - copied);
 	const auto map = [&cutStart, &cutEnd](std::size_t offset) noexcept {
 		std::size_t removed = 0;
 		for (std::size_t i = 0; i < cutStart.size(); ++i) {
@@ -1658,19 +1711,16 @@ void ApplyInlineDelimiterRemovals(ParsedText& result,
 		}
 		return offset - removed;
 	};
-	for (auto& span : result.spans) {
-		const auto start = map(span.start);
-		const auto end = map(span.start + span.length);
-		span.start = start;
-		span.length = end > start ? end - start : 0;
+	for (auto& span : m_spans) {
+		span.Remap(map);
 	}
-	result.text = std::move(text);
-	result.spans.erase(
-		std::remove_if(result.spans.begin(), result.spans.end(),
+	m_text = std::move(text);
+	m_spans.erase(
+		std::remove_if(m_spans.begin(), m_spans.end(),
 			[](const InlineSpan& span) {
-				return span.length == 0 && span.kind != InlineKind::Image;
+				return span.Length() == 0 && span.Kind() != InlineKind::Image;
 			}),
-		result.spans.end());
+		m_spans.end());
 }
 ///@}
 
@@ -1683,36 +1733,33 @@ void ApplyInlineDelimiterRemovals(ParsedText& result,
 	math spans are skipped, matching GitHub, which leaves a shortcode inside
 	backticks alone.
 */
-void ApplyEmojiShortcodes(ParsedText& result)
+void ParsedText::ApplyEmojiShortcodes()
 {
-	if (result.text.find(L':') == std::wstring::npos) return;
-	const auto isVerbatim = [&result](std::size_t offset) {
-		for (const auto& span : result.spans) {
-			if ((span.kind == InlineKind::Code || span.kind == InlineKind::Math)
-				&& offset >= span.start && offset < span.start + span.length) {
-				return true;
-			}
-		}
-		return false;
+	if (m_text.find(L':') == std::wstring::npos) return;
+	const auto isVerbatim = [this](std::size_t offset) {
+		return std::ranges::any_of(m_spans, [offset](const auto& span) {
+			return (span.Kind() == InlineKind::Code || span.Kind() == InlineKind::Math)
+				&& offset >= span.Start() && offset - span.Start() < span.Length();
+		});
 	};
 	std::wstring text;
-	text.reserve(result.text.size());
+	text.reserve(m_text.size());
 	// Each edit is (offset in the original text, replaced length, produced length).
 	std::vector<std::array<std::size_t, 3>> edits;
 	std::size_t index = 0;
-	while (index < result.text.size()) {
-		if (result.text[index] != L':' || isVerbatim(index)) {
-			text.push_back(result.text[index++]);
+	while (index < m_text.size()) {
+		if (m_text[index] != L':' || isVerbatim(index)) {
+			text.push_back(m_text[index++]);
 			continue;
 		}
-		const auto closing = result.text.find(L':', index + 1);
+		const auto closing = m_text.find(L':', index + 1);
 		unsigned int codePoint = 0;
 		const std::wstring_view name = closing == std::wstring::npos
 			? std::wstring_view{}
-			: std::wstring_view{ result.text }.substr(index + 1, closing - index - 1);
+			: std::wstring_view{ m_text }.substr(index + 1, closing - index - 1);
 		if (name.empty() || name.find_first_of(L" \t\n") != std::wstring_view::npos
 			|| !LookupEmojiShortcode(name, &codePoint)) {
-			text.push_back(result.text[index++]);
+			text.push_back(m_text[index++]);
 			continue;
 		}
 		const auto before = text.size();
@@ -1735,33 +1782,29 @@ void ApplyEmojiShortcodes(ParsedText& result)
 		}
 		return static_cast<std::size_t>(static_cast<std::ptrdiff_t>(offset) + shift);
 	};
-	for (auto& span : result.spans) {
-		const auto start = map(span.start);
-		const auto end = map(span.start + span.length);
-		span.start = start;
-		span.length = end > start ? end - start : 0;
+	for (auto& span : m_spans) {
+		span.Remap(map);
 	}
-	result.text = std::move(text);
+	m_text = std::move(text);
 }
 
-[[nodiscard]] ParsedText ParseInlineInternal(std::wstring_view source, ParseContext& context,
+ParsedText ParsedText::ParseInlineInternal(std::wstring_view source, ParseContext& context,
 	std::size_t depth, InlineWorkBudget& budget)
 {
 	ParsedText result;
-	result.text.reserve(source.size());
+	result.m_text.reserve(source.size());
 	std::vector<InlineDelimiter> delimiters;
 	for (std::size_t index = 0; index < source.size();) {
-		if (budget.exceeded) {
-			result.text.append(source.substr(index));
-			result.limitExceeded = true;
+		if (budget.Exceeded()) {
+			result.m_text.append(source.substr(index));
+			result.m_limitExceeded = true;
 			break;
 		}
-		const auto special = FindMarkdownInlineSpecial(source, index,
-			context.findMarkdownInlineSpecial, context.findMarkdownInlineSpecialMinimumLength);
+		const auto special = context.FindMarkdownInlineSpecial(source, index);
 		if (special > index) {
 			const auto count = special - index;
 			if (!budget.Consume(count)) continue;
-			result.text.append(source.substr(index, count));
+			result.m_text.append(source.substr(index, count));
 			index = special;
 			continue;
 		}
@@ -1769,7 +1812,7 @@ void ApplyEmojiShortcodes(ParsedText& result)
 			&& source[index + 1] >= L'!' && source[index + 1] <= L'~'
 			&& !IsAsciiAlphaNumeric(source[index + 1])) {
 			if (!budget.Consume(2)) continue;
-			result.text.push_back(source[index + 1]);
+			result.m_text.push_back(source[index + 1]);
 			index += 2;
 			continue;
 		}
@@ -1781,14 +1824,14 @@ void ApplyEmojiShortcodes(ParsedText& result)
 			}
 			const auto close = FindMarkerRun(source, L'`', markerCount, index + markerCount, budget);
 			if (close != std::wstring_view::npos) {
-				const auto start = result.text.size();
+				const auto start = result.m_text.size();
 				auto code = source.substr(index + markerCount, close - index - markerCount);
 				if (code.size() >= 2 && code.front() == L' ' && code.back() == L' ') {
 					code.remove_prefix(1);
 					code.remove_suffix(1);
 				}
-				result.text.append(code);
-				result.spans.push_back({ InlineKind::Code, start, result.text.size() - start, std::nullopt });
+				result.m_text.append(code);
+				result.m_spans.push_back({ InlineKind::Code, start, result.m_text.size() - start, std::nullopt });
 				index = close + markerCount;
 				continue;
 			}
@@ -1801,15 +1844,15 @@ void ApplyEmojiShortcodes(ParsedText& result)
 			std::wstring_view destination;
 			if (labelEnd != std::wstring_view::npos && labelEnd + 1 < source.size()
 				&& ParseDestination(source, labelEnd + 1, &destinationEnd, &destination, budget)) {
-				const auto start = result.text.size();
-				auto label = CanDescendInline(context, depth)
+				const auto start = result.m_text.size();
+				auto label = context.CanDescendInline(depth)
 					? ParseInlineInternal(source.substr(labelStart, labelEnd - labelStart), context, depth + 1, budget)
-					: ParsedText{ std::wstring(source.substr(labelStart, labelEnd - labelStart)), {}, true };
-				AppendNestedText(result, std::move(label), start);
+					: ParsedText(source.substr(labelStart, labelEnd - labelStart));
+				result.AppendNestedText(std::move(label));
 				const auto kind = image ? InlineKind::Image : InlineKind::Link;
 				const auto use = image ? ResourceUse::Image : ResourceUse::Link;
-				result.spans.push_back({ kind, start, result.text.size() - start,
-					ResolveResource(destination, use, context) });
+				result.m_spans.push_back({ kind, start, result.m_text.size() - start,
+					MarkdownResourceResolver::Resolve(destination, use, context) });
 				index = destinationEnd + 1;
 				continue;
 			}
@@ -1820,16 +1863,16 @@ void ApplyEmojiShortcodes(ParsedText& result)
 				if (!budget.Consume()) break;
 				++close;
 			}
-			if (!budget.exceeded && close < source.size()) {
+			if (!budget.Exceeded() && close < source.size()) {
 				const auto candidate = source.substr(index + 1, close - index - 1);
 				std::wstring target;
 				AngleAutolinkKind autolinkKind = AngleAutolinkKind::None;
 				if (MakeAngleAutolinkTarget(candidate, &target, &autolinkKind)) {
 					const auto display = candidate;
-					const auto start = result.text.size();
-					result.text.append(display);
-					result.spans.push_back({ InlineKind::Autolink, start, display.size(),
-						ResolveResource(target, ResourceUse::Link, context) });
+					const auto start = result.m_text.size();
+					result.m_text.append(display);
+					result.m_spans.push_back({ InlineKind::Autolink, start, display.size(),
+						MarkdownResourceResolver::Resolve(target, ResourceUse::Link, context) });
 					index = close + 1;
 					continue;
 				}
@@ -1840,20 +1883,19 @@ void ApplyEmojiShortcodes(ParsedText& result)
 			while (index + runLength < source.size() && source[index + runLength] == source[index]) {
 				++runLength;
 			}
-			if (!CanDescendInline(context, depth)) {
+			if (!context.CanDescendInline(depth)) {
 				// The configured depth limit keeps the run literal rather than
 				// rendering it anyway, so the boundary stays visible.
-				result.limitExceeded = true;
+				result.m_limitExceeded = true;
 			} else if (source[index] != L'~' || runLength <= 2) {
 				// GFM strikethrough is one or two tildes; longer runs are literal.
 				bool canOpen = false;
 				bool canClose = false;
 				ClassifyDelimiterRun(source, index, runLength, source[index], &canOpen, &canClose);
-				delimiters.push_back({ result.text.size(), runLength, runLength,
-					source[index], canOpen, canClose, true });
+				delimiters.emplace_back(result.m_text.size(), runLength, source[index], canOpen, canClose);
 			}
 			(void)budget.Consume(runLength);
-			result.text.append(source.substr(index, runLength));
+			result.m_text.append(source.substr(index, runLength));
 			index += runLength;
 			continue;
 		}
@@ -1862,28 +1904,28 @@ void ApplyEmojiShortcodes(ParsedText& result)
 			const auto close = FindMarkerRun(source, L'$', count, index + count, budget);
 			if (close != std::wstring_view::npos && close > index + count
 				&& !IsSpace(source[index + count]) && !IsSpace(source[close - 1])) {
-				const auto start = result.text.size();
-				result.text.append(source.substr(index + count, close - index - count));
-				result.spans.push_back({ InlineKind::Math, start,
-					result.text.size() - start, std::nullopt });
+				const auto start = result.m_text.size();
+				result.m_text.append(source.substr(index + count, close - index - count));
+				result.m_spans.push_back({ InlineKind::Math, start,
+					result.m_text.size() - start, std::nullopt });
 				index = close + count;
 				continue;
 			}
 		}
 		std::size_t consumed = 0;
-		if (DecodeEntityAt(source, index, result.text, &consumed)) {
+		if (DecodeEntityAt(source, index, result.m_text, &consumed)) {
 			(void)budget.Consume(consumed);
 			index += consumed;
 		} else {
 			(void)budget.Consume();
-			result.text.push_back(source[index++]);
+			result.m_text.push_back(source[index++]);
 		}
 	}
 	std::vector<std::pair<std::size_t, std::size_t>> removals;
-	ResolveInlineDelimiters(delimiters, result.spans, removals);
-	ApplyInlineDelimiterRemovals(result, std::move(removals));
-	ApplyEmojiShortcodes(result);
-	result.limitExceeded = result.limitExceeded || budget.exceeded;
+	InlineDelimiter::Resolve(delimiters, result.m_spans, removals);
+	result.ApplyInlineDelimiterRemovals(std::move(removals));
+	result.ApplyEmojiShortcodes();
+	result.m_limitExceeded = result.m_limitExceeded || budget.Exceeded();
 	return result;
 }
 
@@ -1915,10 +1957,7 @@ void ApplyEmojiShortcodes(ParsedText& result)
 	}
 	if (periods == 0) return false;
 	const auto penultimateStart = previousPeriod == std::wstring_view::npos ? 0 : previousPeriod + 1;
-	for (std::size_t index = penultimateStart; index < domain.size(); ++index) {
-		if (domain[index] == L'_') return false;
-	}
-	return true;
+	return domain.find(L'_', penultimateStart) == std::wstring_view::npos;
 }
 
 [[nodiscard]] std::size_t TrimExtendedUrlEnd(
@@ -1980,15 +2019,15 @@ void ApplyEmojiShortcodes(ParsedText& result)
 	return true;
 }
 
-void AddBareAutolinks(ParsedText& result, ParseContext& context)
+void ParsedText::AddBareAutolinks(ParseContext& context)
 {
-	const std::wstring_view text(result.text);
+	const std::wstring_view text(m_text);
 	std::vector<const InlineSpan*> protectedSpans;
-	protectedSpans.reserve(result.spans.size());
-	for (const auto& span : result.spans) {
-		if (span.kind == InlineKind::Code || span.kind == InlineKind::Link
-			|| span.kind == InlineKind::Image || span.kind == InlineKind::Autolink
-			|| span.kind == InlineKind::Math) protectedSpans.push_back(&span);
+	protectedSpans.reserve(m_spans.size());
+	for (const auto& span : m_spans) {
+		if (span.Kind() == InlineKind::Code || span.Kind() == InlineKind::Link
+			|| span.Kind() == InlineKind::Image || span.Kind() == InlineKind::Autolink
+			|| span.Kind() == InlineKind::Math) protectedSpans.push_back(&span);
 	}
 	std::vector<InlineSpan> autolinks;
 	std::size_t protectedIndex = 0;
@@ -2013,57 +2052,42 @@ void AddBareAutolinks(ParsedText& result, ParseContext& context)
 			continue;
 		}
 		while (protectedIndex < protectedSpans.size()
-			&& protectedSpans[protectedIndex]->start + protectedSpans[protectedIndex]->length <= index) ++protectedIndex;
+			&& protectedSpans[protectedIndex]->Start() + protectedSpans[protectedIndex]->Length() <= index) ++protectedIndex;
 		bool overlaps = false;
 		for (auto candidate = protectedIndex; candidate < protectedSpans.size()
-			&& protectedSpans[candidate]->start < end; ++candidate) {
-			if (protectedSpans[candidate]->start + protectedSpans[candidate]->length > index) {
+			&& protectedSpans[candidate]->Start() < end; ++candidate) {
+			if (protectedSpans[candidate]->Start() + protectedSpans[candidate]->Length() > index) {
 				overlaps = true;
 				break;
 			}
 		}
 		if (!overlaps) {
 			autolinks.push_back({ InlineKind::Autolink, index, end - index,
-				ResolveResource(target, ResourceUse::Link, context) });
+				MarkdownResourceResolver::Resolve(target, ResourceUse::Link, context) });
 		}
 		index = end;
 	}
 	if (autolinks.empty()) return;
 	std::vector<InlineSpan> merged;
-	merged.reserve(result.spans.size() + autolinks.size());
+	merged.reserve(m_spans.size() + autolinks.size());
 	std::size_t existing = 0;
 	std::size_t added = 0;
-	while (existing < result.spans.size() || added < autolinks.size()) {
+	while (existing < m_spans.size() || added < autolinks.size()) {
 		if (added == autolinks.size()
-			|| (existing < result.spans.size() && result.spans[existing].start <= autolinks[added].start)) {
-			merged.push_back(std::move(result.spans[existing++]));
+			|| (existing < m_spans.size() && m_spans[existing].Start() <= autolinks[added].Start())) {
+			merged.push_back(std::move(m_spans[existing++]));
 		} else {
 			merged.push_back(std::move(autolinks[added++]));
 		}
 	}
-	result.spans = std::move(merged);
+	m_spans = std::move(merged);
 }
 
-[[nodiscard]] ParsedText ParseInline(std::wstring_view source, ParseContext& context)
+ParsedText ParsedText::Parse(std::wstring_view source, ParseContext& context)
 {
-	InlineWorkBudget budget{ MakeInlineWorkBudget(source.size()) };
+	InlineWorkBudget budget{ source.size() };
 	auto result = ParseInlineInternal(source, context, 0, budget);
-	AddBareAutolinks(result, context);
-	return result;
-}
-
-[[nodiscard]] Block MakeTextBlock(BlockKind kind, std::wstring_view source, ParseContext& context,
-	int level = 0, std::wstring marker = {}, std::size_t sourceLine = 0)
-{
-	auto parsed = ParseInline(source, context);
-	Block result;
-	result.kind = kind;
-	result.level = level;
-	result.marker = std::move(marker);
-	result.text = std::move(parsed.text);
-	result.inlineSpans = std::move(parsed.spans);
-	if (parsed.limitExceeded) result.fallbackKind = NativeFallbackKind::LimitExceeded;
-	result.sourceLine = sourceLine;
+	result.AddBareAutolinks(context);
 	return result;
 }
 
@@ -2114,22 +2138,20 @@ void AddBareAutolinks(ParsedText& result, ParseContext& context)
 	return count >= 3;
 }
 
-struct HeadingMatch {
-	int level = 0;
-	std::wstring_view text;
+struct HeadingMatch final {
+	const int level{};
+	const std::wstring_view text;
 };
 
-[[nodiscard]] bool ParseHeading(std::wstring_view line, HeadingMatch* match) noexcept
+[[nodiscard]] std::optional<HeadingMatch> ParseHeading(std::wstring_view line) noexcept
 {
 	line = StripUpToThreeSpaces(line);
 	std::size_t hashes = 0;
 	while (hashes < line.size() && hashes < 6 && line[hashes] == L'#') ++hashes;
-	if (hashes == 0 || (hashes < line.size() && !IsSpace(line[hashes]))) return false;
+	if (hashes == 0 || (hashes < line.size() && !IsSpace(line[hashes]))) return std::nullopt;
 	auto content = Trim(line.substr(hashes));
 	while (!content.empty() && content.back() == L'#') content.remove_suffix(1);
-	match->level = static_cast<int>(hashes);
-	match->text = TrimRight(content);
-	return true;
+	return HeadingMatch{ static_cast<int>(hashes), TrimRight(content) };
 }
 
 [[nodiscard]] int ParseSetextLevel(std::wstring_view line) noexcept
@@ -2138,51 +2160,49 @@ struct HeadingMatch {
 	if (line.empty()) return 0;
 	const auto marker = line.front();
 	if (marker != L'=' && marker != L'-') return 0;
-	for (const auto ch : line) if (ch != marker && !IsSpace(ch)) return 0;
+	if (!std::ranges::all_of(line, [marker](wchar_t ch) { return ch == marker || IsSpace(ch); })) return 0;
 	return line.size() >= 3 ? (marker == L'=' ? 1 : 2) : 0;
 }
 
-struct ListMatch {
-	BlockKind kind = BlockKind::Paragraph;
-	int level = 0;
-	std::wstring marker;
-	std::wstring_view text;
-	TaskListState taskListState = TaskListState::NotTask;
+struct ListMatch final {
+	const BlockKind kind{};
+	const int level{};
+	const std::wstring_view marker;
+	const std::wstring_view text;
+	const TaskListState taskListState{};
+
+	[[nodiscard]] std::wstring RenderMarker() const { return std::wstring(marker) + L' '; }
 };
 
-void ParseTaskListMarker(ListMatch* match) noexcept
+[[nodiscard]] TaskListState ParseTaskListMarker(std::wstring_view& text) noexcept
 {
-	if (match->text.size() < 3 || match->text[0] != L'[' || match->text[2] != L']'
-		|| (match->text.size() > 3 && !IsSpace(match->text[3]))) return;
-	if (match->text[1] == L' ') match->taskListState = TaskListState::Unchecked;
-	else if (match->text[1] == L'x' || match->text[1] == L'X') match->taskListState = TaskListState::Checked;
-	else return;
-	match->text = TrimLeft(match->text.substr(3));
+	if (text.size() < 3 || text[0] != L'[' || text[2] != L']'
+		|| (text.size() > 3 && !IsSpace(text[3]))) return TaskListState::NotTask;
+	TaskListState state;
+	if (text[1] == L' ') state = TaskListState::Unchecked;
+	else if (text[1] == L'x' || text[1] == L'X') state = TaskListState::Checked;
+	else return TaskListState::NotTask;
+	text = TrimLeft(text.substr(3));
+	return state;
 }
 
-[[nodiscard]] bool ParseListItem(std::wstring_view line, ListMatch* match)
+[[nodiscard]] std::optional<ListMatch> ParseListItem(std::wstring_view line) noexcept
 {
 	const auto indent = CountIndent(line);
 	line.remove_prefix(indent);
+	const auto match = [indent](BlockKind kind, std::wstring_view marker, std::wstring_view body) {
+		auto text = TrimLeft(body);
+		const auto task = ParseTaskListMarker(text);
+		return ListMatch{ kind, static_cast<int>(indent / 2), marker, text, task };
+	};
 	if (line.size() >= 2 && (line[0] == L'-' || line[0] == L'*' || line[0] == L'+') && IsSpace(line[1])) {
-		match->kind = BlockKind::BulletListItem;
-		match->level = static_cast<int>(indent / 2);
-		match->marker = L"\x2022 ";
-		match->text = TrimLeft(line.substr(2));
-		ParseTaskListMarker(match);
-		return true;
+		return match(BlockKind::BulletListItem, L"\x2022", line.substr(2));
 	}
 	std::size_t numberEnd = 0;
 	while (numberEnd < line.size() && line[numberEnd] >= L'0' && line[numberEnd] <= L'9') ++numberEnd;
 	if (numberEnd == 0 || numberEnd + 1 >= line.size()
-		|| (line[numberEnd] != L'.' && line[numberEnd] != L')') || !IsSpace(line[numberEnd + 1])) return false;
-	match->kind = BlockKind::OrderedListItem;
-	match->level = static_cast<int>(indent / 2);
-	match->marker.assign(line.substr(0, numberEnd + 1));
-	match->marker.push_back(L' ');
-	match->text = TrimLeft(line.substr(numberEnd + 2));
-	ParseTaskListMarker(match);
-	return true;
+		|| (line[numberEnd] != L'.' && line[numberEnd] != L')') || !IsSpace(line[numberEnd + 1])) return std::nullopt;
+	return match(BlockKind::OrderedListItem, line.substr(0, numberEnd + 1), line.substr(numberEnd + 2));
 }
 
 [[nodiscard]] std::vector<std::wstring_view> SplitLines(std::wstring_view source)
@@ -2242,9 +2262,11 @@ void ParseTaskListMarker(ListMatch* match) noexcept
 
 [[nodiscard]] bool ParseTableDelimiter(std::wstring_view line, std::vector<TableAlignment>* alignments)
 {
+	if (line.empty()) return false;
+	// SplitTableCells always emits the final cell, including an empty one.
 	const auto cells = SplitTableCells(line);
-	if (cells.empty()) return false;
 	std::vector<TableAlignment> parsed;
+	parsed.reserve(cells.size());
 	for (const auto& rawCell : cells) {
 		auto cell = Trim(rawCell);
 		const bool left = !cell.empty() && cell.front() == L':';
@@ -2263,40 +2285,12 @@ void ParseTaskListMarker(ListMatch* match) noexcept
 
 [[nodiscard]] TableRow MakeTableRow(std::wstring_view line, bool header, ParseContext& context)
 {
-	TableRow row;
-	row.header = header;
+	std::vector<TableCell> cells;
 	for (const auto& source : SplitTableCells(line)) {
-		auto parsed = ParseInline(source, context);
-		row.cells.push_back({ std::move(parsed.text), std::move(parsed.spans) });
+		auto parsed = ParsedText::Parse(source, context);
+		cells.emplace_back(parsed.TakeText(), parsed.TakeSpans());
 	}
-	return row;
-}
-
-[[nodiscard]] bool TryMakeStandaloneImage(std::wstring_view line, ParseContext& context,
-	std::size_t sourceLine, Block* block)
-{
-	line = Trim(line);
-	if (!line.starts_with(L"![")) return false;
-	InlineWorkBudget budget{ MakeInlineWorkBudget(line.size()) };
-	// A paragraph can contain several images on one line. Charge its image
-	// budget only once the whole line qualifies. Mixed text is parsed inline.
-	auto trial = context;
-	do {
-		if (!line.starts_with(L"![")) return false;
-		const auto labelEnd = FindClosingBracket(line, 2, budget);
-		if (labelEnd == std::wstring_view::npos || labelEnd + 1 >= line.size()) return false;
-		std::size_t destinationEnd = 0;
-		std::wstring_view destination;
-		if (!ParseDestination(line, labelEnd + 1, &destinationEnd, &destination, budget)) return false;
-		block->images.push_back(ImageNode{ DecodeEntities(line.substr(2, labelEnd - 2)),
-			ResolveResource(destination, ResourceUse::Image, trial) });
-		line = TrimLeft(line.substr(destinationEnd + 1));
-	} while (!line.empty());
-	context.imageReferences = trial.imageReferences;
-	block->kind = BlockKind::Image;
-	if (budget.exceeded) block->fallbackKind = NativeFallbackKind::LimitExceeded;
-	block->sourceLine = sourceLine;
-	return true;
+	return TableRow(header, std::move(cells));
 }
 
 [[nodiscard]] bool IsMathBlockLine(std::wstring_view line) noexcept
@@ -2316,12 +2310,10 @@ void ParseTaskListMarker(ListMatch* match) noexcept
 	std::size_t markerCount = 0;
 	if (IsFenceStart(line, &marker, &markerCount) || IsHorizontalRule(line)
 		|| IsMathBlockLine(line) || IsMermaidContainerStart(line)) return true;
-	HeadingMatch heading;
-	if (ParseHeading(line, &heading)) return true;
+	if (ParseHeading(line)) return true;
 	line = StripUpToThreeSpaces(line);
 	if (!line.empty() && (line.front() == L'>' || line.starts_with(L"!["))) return true;
-	ListMatch list;
-	return ParseListItem(line, &list);
+	return ParseListItem(line).has_value();
 }
 
 [[nodiscard]] std::wstring JoinLines(const std::vector<std::wstring_view>& lines,
@@ -2353,7 +2345,90 @@ void ParseTaskListMarker(ListMatch* match) noexcept
 	return false;
 }
 
-void ParseFrontMatterFields(std::wstring_view raw, const ParseOptions& options, Block* block)
+[[nodiscard]] std::size_t CharacterOffsetAfterLines(std::wstring_view source, std::size_t lineCount) noexcept
+{
+	const auto& dispatch = CpuDispatch::Get();
+	const auto vectorScan = dispatch.findCrOrLfUtf16;
+	const auto vectorMinimumLength = dispatch.utf16ScanPolicy.crOrLfMinimumLength;
+	std::size_t offset = 0;
+	for (std::size_t line = 0; line < lineCount && offset < source.size(); ++line) {
+		const auto newline = FindCrOrLf(source, offset, vectorScan, vectorMinimumLength);
+		if (newline == source.size()) return source.size();
+		offset = newline + (source[newline] == L'\r' && newline + 1 < source.size()
+			&& source[newline + 1] == L'\n' ? 2 : 1);
+	}
+	return offset;
+}
+
+class FrontMatterMatch final {
+public:
+	FrontMatterMatch(std::size_t consumed, Block block) : m_consumed(consumed), m_block(std::move(block)) {}
+	[[nodiscard]] std::size_t ConsumedLines() const noexcept { return m_consumed; }
+	[[nodiscard]] Block TakeBlock() && { return std::move(m_block); }
+
+private:
+	std::size_t m_consumed;
+	Block m_block;
+};
+
+} // namespace
+
+class MarkdownBlockParser final {
+public:
+	[[nodiscard]] static Block MakeTextBlock(BlockKind kind, std::wstring_view source, ParseContext& context,
+		int level, std::wstring marker, std::size_t sourceLine);
+	[[nodiscard]] static bool TryMakeStandaloneImage(std::wstring_view line, ParseContext& context,
+		std::size_t sourceLine, Block* block);
+	[[nodiscard]] static std::optional<FrontMatterMatch> ParseInitialFrontMatter(
+		const std::vector<std::wstring_view>& lines, const ParseOptions& options);
+
+private:
+	static void ParseFrontMatterFields(std::wstring_view raw, const ParseOptions& options, Block* block);
+};
+
+Block MarkdownBlockParser::MakeTextBlock(BlockKind kind, std::wstring_view source, ParseContext& context,
+	int level, std::wstring marker, std::size_t sourceLine)
+{
+	auto parsed = ParsedText::Parse(source, context);
+	Block result;
+	result.kind = kind;
+	result.level = level;
+	result.marker = std::move(marker);
+	result.text = parsed.TakeText();
+	result.inlineSpans = parsed.TakeSpans();
+	if (parsed.LimitExceeded()) result.fallbackKind = NativeFallbackKind::LimitExceeded;
+	result.sourceLine = sourceLine;
+	return result;
+}
+
+bool MarkdownBlockParser::TryMakeStandaloneImage(std::wstring_view line, ParseContext& context,
+	std::size_t sourceLine, Block* block)
+{
+	line = Trim(line);
+	if (!line.starts_with(L"![")) return false;
+	InlineWorkBudget budget{ line.size() };
+	// A paragraph can contain several images on one line. Charge its image
+	// budget only once the whole line qualifies. Mixed text is parsed inline.
+	auto trial = context;
+	do {
+		if (!line.starts_with(L"![")) return false;
+		const auto labelEnd = FindClosingBracket(line, 2, budget);
+		if (labelEnd == std::wstring_view::npos || labelEnd + 1 >= line.size()) return false;
+		std::size_t destinationEnd = 0;
+		std::wstring_view destination;
+		if (!ParseDestination(line, labelEnd + 1, &destinationEnd, &destination, budget)) return false;
+		block->images.push_back(ImageNode{ DecodeEntities(line.substr(2, labelEnd - 2)),
+			MarkdownResourceResolver::Resolve(destination, ResourceUse::Image, trial) });
+		line = TrimLeft(line.substr(destinationEnd + 1));
+	} while (!line.empty());
+	context.CommitImages(trial);
+	block->kind = BlockKind::Image;
+	if (budget.Exceeded()) block->fallbackKind = NativeFallbackKind::LimitExceeded;
+	block->sourceLine = sourceLine;
+	return true;
+}
+
+void MarkdownBlockParser::ParseFrontMatterFields(std::wstring_view raw, const ParseOptions& options, Block* block)
 {
 	const auto lines = SplitLines(raw);
 	for (const auto sourceLine : lines) {
@@ -2394,65 +2469,134 @@ void ParseFrontMatterFields(std::wstring_view raw, const ParseOptions& options, 
 	}
 }
 
-struct FrontMatterMatch {
-	bool matched = false;
-	std::size_t consumedLines = 0;
-	Block block;
-};
-
-[[nodiscard]] FrontMatterMatch ParseInitialFrontMatter(
+std::optional<FrontMatterMatch> MarkdownBlockParser::ParseInitialFrontMatter(
 	const std::vector<std::wstring_view>& lines, const ParseOptions& options)
 {
-	FrontMatterMatch match;
-	if (lines.empty() || Trim(lines.front()) != L"---") return match;
+	if (lines.empty() || Trim(lines.front()) != L"---") return std::nullopt;
 	const auto maximumEnd = options.limits.maximumFrontMatterLines == (std::numeric_limits<std::size_t>::max)()
 		? lines.size() : std::min(lines.size(), options.limits.maximumFrontMatterLines + 1);
 	std::size_t closing = 1;
 	while (closing < maximumEnd && Trim(lines[closing]) != L"---") ++closing;
 	bool limitExceeded = false;
 	if (closing >= maximumEnd) {
-		if (maximumEnd >= lines.size()) return match;
+		if (maximumEnd >= lines.size()) return std::nullopt;
 		limitExceeded = true;
 	}
-	match.matched = true;
+	Block block;
 	const auto bodyEnd = limitExceeded ? maximumEnd : closing;
-	match.consumedLines = limitExceeded ? maximumEnd : closing + 1;
-	match.block.kind = BlockKind::FrontMatter;
-	match.block.frontMatterMode = options.frontMatterMode;
-	match.block.sourceLine = 0;
+	const auto consumed = limitExceeded ? maximumEnd : closing + 1;
+	block.kind = BlockKind::FrontMatter;
+	block.frontMatterMode = options.frontMatterMode;
+	block.sourceLine = 0;
 	auto raw = JoinLines(lines, 1, bodyEnd);
-	ParseFrontMatterFields(raw, options, &match.block);
-	if (options.frontMatterMode == FrontMatterMode::CodeBlock) match.block.text = std::move(raw);
-	if (limitExceeded) match.block.fallbackKind = NativeFallbackKind::LimitExceeded;
-	return match;
+	ParseFrontMatterFields(raw, options, &block);
+	if (options.frontMatterMode == FrontMatterMode::CodeBlock) block.text = std::move(raw);
+	if (limitExceeded) block.fallbackKind = NativeFallbackKind::LimitExceeded;
+	return FrontMatterMatch(consumed, std::move(block));
 }
 
-[[nodiscard]] std::size_t CharacterOffsetAfterLines(std::wstring_view source, std::size_t lineCount) noexcept
+Block Block::Paragraph(std::wstring content, std::size_t line)
 {
-	const auto& dispatch = CpuDispatch::Get();
-	const auto vectorScan = dispatch.findCrOrLfUtf16;
-	const auto vectorMinimumLength = dispatch.utf16ScanPolicy.crOrLfMinimumLength;
-	std::size_t offset = 0;
-	for (std::size_t line = 0; line < lineCount && offset < source.size(); ++line) {
-		const auto newline = FindCrOrLf(source, offset, vectorScan, vectorMinimumLength);
-		if (newline == source.size()) return source.size();
-		offset = newline + (source[newline] == L'\r' && newline + 1 < source.size()
-			&& source[newline + 1] == L'\n' ? 2 : 1);
-	}
-	return offset;
+	Block result;
+	result.text = std::move(content);
+	result.sourceLine = line;
+	return result;
 }
 
-} // namespace
+Block Block::StyledParagraph(std::wstring content, std::size_t line, std::vector<InlineSpan> spans)
+{
+	auto result = Paragraph(std::move(content), line);
+	result.inlineSpans = std::move(spans);
+	return result;
+}
+
+Block Block::Title(std::wstring content)
+{
+	auto result = Paragraph(std::move(content));
+	result.kind = BlockKind::Heading;
+	result.level = 1;
+	return result;
+}
+
+Block Block::Table(std::size_t columns, std::vector<TableRow> rows)
+{
+	Block result;
+	result.kind = BlockKind::Table;
+	result.tableAlignments.resize(columns, TableAlignment::Left);
+	result.tableRows = std::move(rows);
+	return result;
+}
+
+void Block::RestrictToText(std::size_t ordinal) noexcept
+{
+	const auto sanitize = [](std::wstring& content) noexcept {
+		std::ranges::replace_if(content, [](wchar_t value) {
+			return (value < 0x20 && value != L'\n' && value != L'\r' && value != L'\t') || value == 0x7f;
+		}, L'\xfffd');
+	};
+	sourceLine = ordinal;
+	sanitize(text);
+	for (auto& span : inlineSpans) span.DenyResource();
+	for (auto& image : images) image.DenySource();
+	for (auto& row : tableRows) {
+		for (auto& cell : row.m_cells) {
+			sanitize(cell.m_text);
+			for (auto& span : cell.m_spans) span.DenyResource();
+		}
+	}
+	for (auto& field : frontMatterFields) {
+		sanitize(field.m_name);
+		sanitize(field.m_value);
+	}
+}
+
+Document Document::PlainText(std::wstring text)
+{
+	Document result;
+	result.blocks.push_back(Block::Paragraph(std::move(text)));
+	return result;
+}
+
+Document Document::Structured(std::vector<Block> content)
+{
+	for (std::size_t index = 0; index < content.size(); ++index) content[index].RestrictToText(index);
+	Document result;
+	result.origin = Origin::Structured;
+	result.blocks = std::move(content);
+	return result;
+}
+
+PreviewCapabilities Document::Capabilities() const noexcept
+{
+	if (origin == Origin::Structured) {
+		return {
+			.localImageProjection = CapabilityStatus::Unsupported,
+			.secureRemoteImageProjection = CapabilityStatus::Unsupported,
+			.scrollPreviewWithEditor = CapabilityStatus::Unsupported,
+			.scrollEditorWithPreview = CapabilityStatus::Unsupported,
+		};
+	}
+	if (origin == Origin::Workspace) return { .linkActivation = CapabilityStatus::Partial };
+	return {};
+}
 
 Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 {
 	Document document;
-	if (options.remoteDocumentPath && !options.remoteDocumentPath->empty())
-		document.capabilities.linkActivation = CapabilityStatus::Partial;
+	// Front matter and regular blocks consume the same parser budget. A prior
+	// input truncation takes precedence when both limits are reached.
+	const auto admitBlock = [&document, maximum = options.limits.maximumBlocks]() noexcept {
+		if (document.blocks.size() < maximum) return true;
+		if (document.completion == ParseCompletion::Complete)
+			document.completion = ParseCompletion::BlockLimitReached;
+		return false;
+	};
+	if (options.RemoteDocumentPath() && !options.RemoteDocumentPath()->empty())
+		document.origin = Document::Origin::Workspace;
 	if (source.size() > options.limits.maximumInputCharacters) {
 		auto cappedLength = options.limits.maximumInputCharacters;
 #if WCHAR_MAX < 0x10ffff
-		if (cappedLength > 0 && cappedLength < source.size()
+		if (cappedLength > 0
 			&& source[cappedLength - 1] >= static_cast<wchar_t>(0xd800)
 			&& source[cappedLength - 1] <= static_cast<wchar_t>(0xdbff)
 			&& source[cappedLength] >= static_cast<wchar_t>(0xdc00)
@@ -2461,22 +2605,15 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 		source = source.substr(0, cappedLength);
 		document.completion = ParseCompletion::InputLimitReached;
 	}
-	const auto& parseDispatch = CpuDispatch::Get();
-	ParseContext context{ options, 0, parseDispatch.findMarkdownInlineSpecialUtf16,
-		parseDispatch.utf16ScanPolicy.markdownInlineSpecialMinimumLength };
+	ParseContext context(options);
 	std::size_t sourceLineOffset = 0;
 	const auto originalLines = SplitLines(source);
-	const auto frontMatter = ParseInitialFrontMatter(originalLines, options);
-	if (frontMatter.matched) {
-		if (document.blocks.size() >= options.limits.maximumBlocks) {
-			if (document.completion == ParseCompletion::Complete) {
-				document.completion = ParseCompletion::BlockLimitReached;
-			}
-			return document;
-		}
-		document.blocks.push_back(frontMatter.block);
-		sourceLineOffset = frontMatter.consumedLines;
-		source.remove_prefix(CharacterOffsetAfterLines(source, frontMatter.consumedLines));
+	auto frontMatter = MarkdownBlockParser::ParseInitialFrontMatter(originalLines, options);
+	if (frontMatter) {
+		if (!admitBlock()) return document;
+		sourceLineOffset = frontMatter->ConsumedLines();
+		document.blocks.push_back(std::move(*frontMatter).TakeBlock());
+		source.remove_prefix(CharacterOffsetAfterLines(source, sourceLineOffset));
 	}
 	const auto sanitized = SanitizeHtmlToMarkdown(source, options.limits.maximumHtmlDepth);
 	const auto lines = SplitLines(sanitized);
@@ -2486,12 +2623,7 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			++index;
 			continue;
 		}
-		if (document.blocks.size() >= options.limits.maximumBlocks) {
-			if (document.completion == ParseCompletion::Complete) {
-				document.completion = ParseCompletion::BlockLimitReached;
-			}
-			break;
-		}
+		if (!admitBlock()) break;
 		wchar_t fenceMarker = L'\0';
 		std::size_t fenceMarkerCount = 0;
 		std::wstring_view fenceInfo;
@@ -2575,17 +2707,16 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			++index;
 			continue;
 		}
-		HeadingMatch heading;
-		if (ParseHeading(line, &heading)) {
-			document.blocks.push_back(MakeTextBlock(BlockKind::Heading, heading.text, context,
-				heading.level, {}, sourceLineOffset + index));
+		if (const auto heading = ParseHeading(line)) {
+			document.blocks.push_back(MarkdownBlockParser::MakeTextBlock(BlockKind::Heading, heading->text, context,
+				heading->level, {}, sourceLineOffset + index));
 			++index;
 			continue;
 		}
 		if (index + 1 < lines.size()) {
 			const auto setextLevel = ParseSetextLevel(lines[index + 1]);
 			if (setextLevel != 0) {
-				document.blocks.push_back(MakeTextBlock(BlockKind::Heading, Trim(line), context,
+				document.blocks.push_back(MarkdownBlockParser::MakeTextBlock(BlockKind::Heading, Trim(line), context,
 					setextLevel, {}, sourceLineOffset + index));
 				index += 2;
 				continue;
@@ -2608,14 +2739,14 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			}
 		}
 		Block image;
-		if (TryMakeStandaloneImage(line, context, sourceLineOffset + index, &image)) {
+		if (MarkdownBlockParser::TryMakeStandaloneImage(line, context, sourceLineOffset + index, &image)) {
 			++index;
 			// CommonMark keeps consecutive image-only lines in one paragraph. The
 			// native preview models that paragraph as a row instead of promoting
 			// every image to an unrelated vertical block.
 			while (index < lines.size() && !Trim(lines[index]).empty()) {
 				Block following;
-				if (!TryMakeStandaloneImage(lines[index], context,
+				if (!MarkdownBlockParser::TryMakeStandaloneImage(lines[index], context,
 					sourceLineOffset + index, &following)) break;
 				for (auto& node : following.images) image.images.push_back(std::move(node));
 				++index;
@@ -2627,7 +2758,7 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 		if (!quote.empty() && quote.front() == L'>') {
 			quote.remove_prefix(1);
 			if (!quote.empty() && quote.front() == L' ') quote.remove_prefix(1);
-			document.blocks.push_back(MakeTextBlock(BlockKind::BlockQuote, quote, context,
+			document.blocks.push_back(MarkdownBlockParser::MakeTextBlock(BlockKind::BlockQuote, quote, context,
 				0, {}, sourceLineOffset + index));
 			++index;
 			continue;
@@ -2659,11 +2790,10 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			document.blocks.push_back(std::move(block));
 			continue;
 		}
-		ListMatch list;
-		if (ParseListItem(line, &list)) {
-			auto block = MakeTextBlock(list.kind, list.text, context,
-				list.level, std::move(list.marker), sourceLineOffset + index);
-			block.taskListState = list.taskListState;
+		if (const auto list = ParseListItem(line)) {
+			auto block = MarkdownBlockParser::MakeTextBlock(list->kind, list->text, context,
+				list->level, list->RenderMarker(), sourceLineOffset + index);
+			block.taskListState = list->taskListState;
 			document.blocks.push_back(std::move(block));
 			++index;
 			continue;
@@ -2697,7 +2827,7 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			++index;
 		}
 		if (!paragraph.empty()) {
-			document.blocks.push_back(MakeTextBlock(BlockKind::Paragraph, paragraph, context, 0, {}, sourceLine));
+			document.blocks.push_back(MarkdownBlockParser::MakeTextBlock(BlockKind::Paragraph, paragraph, context, 0, {}, sourceLine));
 		} else {
 			// Every branch must advance even for malformed input.
 			++index;
@@ -2708,13 +2838,16 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 
 LiveUpdateAction PreviewLiveUpdateModel::Observe(int revision) noexcept
 {
-	if (revision == m_renderedRevision && !m_pending) return LiveUpdateAction::None;
-	if (!m_pending || revision != m_observedRevision) {
-		m_observedRevision = revision;
-		m_pending = true;
-		return LiveUpdateAction::AwaitStableRevision;
+	// Returning to the published revision while an update is pending still
+	// starts a fresh stability interval. Only the idle model can skip it.
+	if (HasPendingUpdate()) {
+		if (revision == m_observedRevision) return LiveUpdateAction::Render;
+	} else if (revision == RenderedRevision()) {
+		return LiveUpdateAction::None;
 	}
-	return LiveUpdateAction::Render;
+	m_observedRevision = revision;
+	m_pending = true;
+	return LiveUpdateAction::AwaitStableRevision;
 }
 
 void PreviewLiveUpdateModel::Commit(int revision) noexcept

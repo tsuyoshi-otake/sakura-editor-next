@@ -81,7 +81,7 @@ void CESI::SetInformation( const char *pS, size_t nLen )
 	　nCodeType が CODE_UNICODE, CODE_UNICODEBE の場合は m_pWcInfo 用の添え字が，
 	それ以外の場合は m_pMbInfo 用の添え字が返却される。
 */
-int CESI::GetIndexById( const ECodeType eCodeType ) const
+int CESI::GetIndexById( const ECodeType eCodeType )
 {
 	int nret;
 	if( CODE_UNICODE == eCodeType ){
@@ -106,20 +106,10 @@ int CESI::GetIndexById( const ECodeType eCodeType ) const
 */
 void CESI::SetEvaluation( const ECodeType eCodeId, const int v1, const int v2 )
 {
-	int nidx;
-	struct tagEncodingInfo *pcEI;
-
-	nidx = GetIndexById( eCodeId );
-	if( eCodeId == CODE_UNICODE || eCodeId == CODE_UNICODEBE ){
-		pcEI = &m_aWcInfo[nidx];
-	}else{
-		pcEI = &m_aMbcInfo[nidx];
-	}
-	pcEI->eCodeID = eCodeId;
-	pcEI->nSpecific = v1;
-	pcEI->nPoints = v2;
-
-	return;
+	const int index = GetIndexById(eCodeId);
+	auto& target = eCodeId == CODE_UNICODE || eCodeId == CODE_UNICODEBE
+		? m_aWcInfo[index] : m_aMbcInfo[index];
+	target = Evaluation(eCodeId, v1, v2);
 }
 
 /*!
@@ -131,19 +121,11 @@ void CESI::SetEvaluation( const ECodeType eCodeId, const int v1, const int v2 )
 */
 void CESI::GetEvaluation( const ECodeType eCodeId, int *pv1, int *pv2 ) const
 {
-	int nidx;
-	const struct tagEncodingInfo *pcEI;
-
-	nidx = GetIndexById( eCodeId );
-	if( eCodeId == CODE_UNICODE || eCodeId == CODE_UNICODEBE ){
-		pcEI = &m_aWcInfo[nidx];
-	}else{
-		pcEI = &m_aMbcInfo[nidx];
-	}
-	*pv1 = pcEI->nSpecific;
-	*pv2 = pcEI->nPoints;
-
-	return;
+	const int index = GetIndexById(eCodeId);
+	const auto& evaluation = eCodeId == CODE_UNICODE || eCodeId == CODE_UNICODEBE
+		? m_aWcInfo[index] : m_aMbcInfo[index];
+	*pv1 = evaluation.Specific();
+	*pv2 = evaluation.Points();
 }
 
 /*!
@@ -154,7 +136,7 @@ void CESI::GetEvaluation( const ECodeType eCodeId, int *pv1, int *pv2 ) const
 */
 void CESI::SortMBCInfo( void )
 {
-	MBCODE_INFO *pei_tmp;
+	const Evaluation* pei_tmp;
 	int i, j;
 
 	/*
@@ -165,7 +147,7 @@ void CESI::SortMBCInfo( void )
 	}
 	for( i = 1; i < NUM_OF_MBCODE; i++ ){
 		for( j = 0; j < NUM_OF_MBCODE - i; j++ ){
-			if( m_apMbcInfo[j]->nPoints < m_apMbcInfo[j+1]->nPoints ){
+			if( m_apMbcInfo[j]->Points() < m_apMbcInfo[j+1]->Points() ){
 				pei_tmp = m_apMbcInfo[j+1];
 				m_apMbcInfo[j+1] = m_apMbcInfo[j];
 				m_apMbcInfo[j] = pei_tmp;
@@ -343,7 +325,7 @@ void CESI::GetEncodingInfo_eucjp( const char* pS, const int nLen )
 void CESI::GetEncodingInfo_utf7( const char* pS, const int nLen )
 {
 	const char *pr, *pr_end, *pr_next;
-	int npoints, nlen_setb;
+	int npoints;
 	bool berror;
 
 	if( nLen < 1 || pS == nullptr ){
@@ -369,7 +351,7 @@ void CESI::GetEncodingInfo_utf7( const char* pS, const int nLen )
 
 		/* セットB 文字列の検査 */
 		bool bNoAddPoint = false;
-		nlen_setb = CheckUtf7BPart( pr, pr_end-pr, &pr_next, &berror, 0, &bNoAddPoint );
+		const int nlen_setb = CheckUtf7BPart( pr, pr_end-pr, &pr_next, &berror, 0, &bNoAddPoint );
 		if( pr+nlen_setb == pr_next && pr_next == pr_end ){
 			// セットＢ文字列の終端文字 '-' が無い、かつ、
 			// 次の読み込み位置が調査データの終端文字上にある場合、エラーを取り消して検査終了
@@ -509,31 +491,10 @@ void CESI::GetEncodingInfo_meta( const char* pS, const int nLen )
 */
 bool CESI::_CheckUtf16Eol( const char* pS, const size_t nLen, const bool bbig_endian )
 {
-	wchar_t wc0;
-	wchar_t wc1;
-
-	if( nLen >= 4 ){
-		if( bbig_endian ){
-			wc0 = (pS[0] << 8) | pS[1];
-			wc1 = (pS[2] << 8) | pS[3];
-		}else{
-			wc0 = pS[0] | (pS[1] << 8);
-			wc1 = pS[2] | (pS[3] << 8);
-		}
-		if( (wc0 == 0x000d && wc1 == 0x000a) || wc0 == 0x000d || wc0 == 0x000a ){
-			return true;
-		}
-	}else if( nLen >= 2 ){
-		if( bbig_endian ){
-			wc0 = (pS[0] << 8) | pS[1];
-		}else{
-			wc0 = pS[0] | (pS[1] << 8);
-		}
-		if( wc0 == 0x000d || wc0 == 0x000a ){
-			return true;
-		}
-	}
-	return false;
+	if (nLen < 2) return false;
+	const auto high = static_cast<unsigned char>(pS[bbig_endian ? 0 : 1]);
+	const auto low = static_cast<unsigned char>(pS[bbig_endian ? 1 : 0]);
+	return high == 0 && (low == 0x0d || low == 0x0a);
 }
 
 /*!
@@ -547,7 +508,6 @@ void CESI::GetEncodingInfo_uni( const char* pS, const int nLen )
 	const char *pr1, *pr2, *pr_end;
 	int nillbytes1, nillbytes2;
 	int nnewlinew1, nnewlinew2;
-	int nret1, nret2;
 	ECharSet echarset1, echarset2;
 
 	if( nLen < 1 || pS == nullptr ){
@@ -570,8 +530,8 @@ void CESI::GetEncodingInfo_uni( const char* pS, const int nLen )
 
 	for( ; ; ){
 
-		nret1 = CheckUtf16leChar( reinterpret_cast<const wchar_t*>(pr1), (pr_end - pr1)/sizeof(wchar_t), &echarset1, 0 );
-		nret2 = CheckUtf16beChar( reinterpret_cast<const wchar_t*>(pr2), (pr_end - pr2)/sizeof(wchar_t), &echarset2, 0 );
+		const int nret1 = CheckUtf16leChar( reinterpret_cast<const wchar_t*>(pr1), (pr_end - pr1)/sizeof(wchar_t), &echarset1, 0 );
+		const int nret2 = CheckUtf16beChar( reinterpret_cast<const wchar_t*>(pr2), (pr_end - pr2)/sizeof(wchar_t), &echarset2, 0 );
 		if( nret1 == 0 && nret2 == 0 ){
 			// LE BE 両方共のチェックが終了した。
 			break;
@@ -673,8 +633,8 @@ void CESI::GuessUtf16Bom( void )
 	int i, j;
 	EBOMType ebom_type;
 
-	i = m_aWcInfo[ESI_WCIDX_UTF16LE].nSpecific;  // UTF-16 LE の改行の個数
-	j = m_aWcInfo[ESI_WCIDX_UTF16BE].nSpecific;  // UTF-16 BE の改行の個数
+	i = m_aWcInfo[ESI_WCIDX_UTF16LE].Specific();  // UTF-16 LE の改行の個数
+	j = m_aWcInfo[ESI_WCIDX_UTF16BE].Specific();  // UTF-16 BE の改行の個数
 	ebom_type = ESI_BOMTYPE_UNKNOWN;
 	if( i > j && j < 1 ){
 		ebom_type = ESI_BOMTYPE_LE;   // LE
@@ -682,7 +642,7 @@ void CESI::GuessUtf16Bom( void )
 		ebom_type = ESI_BOMTYPE_BE;   // BE
 	}
 	if( ebom_type != ESI_BOMTYPE_UNKNOWN ){
-		if( m_aWcInfo[ebom_type].nSpecific - m_aWcInfo[ebom_type].nPoints > 0 ){
+		if( m_aWcInfo[ebom_type].Specific() - m_aWcInfo[ebom_type].Points() > 0 ){
 			// 不正バイトが検出されている場合は、BOM タイプ不明とする。
 			ebom_type = ESI_BOMTYPE_UNKNOWN;
 		}
@@ -703,12 +663,12 @@ void CESI::GuessEucOrSjis( void )
 		// EUC をトップに持ってくる
 		int i;
 		for( i = 0; i < 2; ++i ){
-			if( m_apMbcInfo[i]->eCodeID == CODE_EUC ){
+			if( m_apMbcInfo[i]->Code() == CODE_EUC ){
 				break;
 			}
 		}
 		if( i == 1 ){
-			MBCODE_INFO* ptemp;
+			const Evaluation* ptemp;
 			ptemp = m_apMbcInfo[0];
 			m_apMbcInfo[0] = m_apMbcInfo[1];
 			m_apMbcInfo[1] = ptemp;
@@ -724,15 +684,15 @@ void CESI::GuessEucOrSjis( void )
 void CESI::GuessUtf8OrCesu8( void )
 {
 	if( IsAmbiguousUtf8AndCesu8()
-	 && m_pEncodingConfig->m_bPriorCesu8 ){
+	 && m_pEncodingConfig->PrefersCesu8() ){
 		int i;
 		for( i = 0; i < 2; ++i ){
-			if( m_apMbcInfo[i]->eCodeID == CODE_CESU8 ){
+			if( m_apMbcInfo[i]->Code() == CODE_CESU8 ){
 				break;
 			}
 		}
 		if( i == 1 ){
-			MBCODE_INFO* ptemp;
+			const Evaluation* ptemp;
 			ptemp = m_apMbcInfo[0];
 			m_apMbcInfo[0] = m_apMbcInfo[1];
 			m_apMbcInfo[1] = ptemp;
@@ -953,12 +913,10 @@ ECodeType CESI::AutoDetectByXML( const char* pBuf, int nSize )
 					if( !IsXMLWhiteSpace( pBuf[i] ) ) break;
 					i++;
 				}
-				char quoteChar;
 				if( pBuf[i] != '\'' && pBuf[i] != '\"' ){
 					break;
 				}
-				quoteChar = pBuf[i];
-				i++;
+				const char quoteChar = pBuf[i++];
 				std::string_view sBuf( pBuf, nSize );
 				auto nLen = sBuf.find_first_of( quoteChar, i );
 				if( nLen == std::string_view::npos ){
@@ -1044,12 +1002,11 @@ ECodeType CESI::AutoDetectByHTML( const char* pBuf, int nSize )
 					}
 					while( i < nSize && IsXMLWhiteSpace(pBuf[i]) ){ i++; }	// 2026.06.23 CWE-125 fix: range check before deref (pBuf[nSize] OOB read)
 					if( nSize <= i ){ return CODE_NONE; }
-					char quoteChar = '\0';
 					int nBeginAttVal = i;
 					int nEndAttVal;
 					int nNextPos;
 					if( '\'' == pBuf[i] || '"' == pBuf[i] ){
-						quoteChar = pBuf[i];
+						const char quoteChar = pBuf[i];
 						i++;
 						nBeginAttVal = i;
 						if( nSize <= i ){ return CODE_NONE; }
@@ -1172,26 +1129,24 @@ ECodeType CESI::AutoDetectByCoding( const char* pBuf, int nSize )
 
 	@note 適切な検出が行われた場合は、m_dwStatus に CESI_MB_DETECTED フラグが格納される。
 */
-static ECodeType DetectMBCode( CESI* pcesi )
+ECodeType CESI::DetectMBCode() noexcept
 {
-//	pcesi->m_dwStatus = ESI_NOINFORMATION;
-
-	if( pcesi->GetDataLen() < (pcesi->m_apMbcInfo[0]->nSpecific - pcesi->m_apMbcInfo[0]->nPoints) * 2000 ){
+	if( GetDataLen() < (m_apMbcInfo[0]->Specific() - m_apMbcInfo[0]->Points()) * 2000 ){
 		// 不正バイトの割合が、全体の 0.05% 未満であることを確認。
 		// 全体の0.05%ほどの不正バイトは、無視する。
-		pcesi->SetStatus( ESI_NODETECTED );
+		SetStatus( ESI_NODETECTED );
 		return CODE_NONE;
 	}
-	if( pcesi->m_apMbcInfo[0]->nPoints <= 0 ){
-		pcesi->SetStatus( ESI_NODETECTED );
+	if( m_apMbcInfo[0]->Points() <= 0 ){
+		SetStatus( ESI_NODETECTED );
 		return CODE_NONE;
 	}
 
 	/*
 		判定状況を確認
 	*/
-	pcesi->SetStatus( ESI_MBC_DETECTED );
-	return pcesi->m_apMbcInfo[0]->eCodeID;
+	SetStatus( ESI_MBC_DETECTED );
+	return m_apMbcInfo[0]->Code();
 }
 
 /*!
@@ -1202,29 +1157,27 @@ static ECodeType DetectMBCode( CESI* pcesi )
 	@retval 0               UTF-16 LE/BE ともに検出されなかった
 
 */
-static ECodeType DetectUnicode( CESI* pcesi )
+ECodeType CESI::DetectUnicode() noexcept
 {
-//	pcesi->m_dwStatus = ESI_NOINFORMATION;
-
-	EBOMType ebom_type = pcesi->GetBOMType();
+	EBOMType ebom_type = GetBOMType();
 	int ndatalen;
 	int nlinebreak;
 
 	if( ebom_type == ESI_BOMTYPE_UNKNOWN ){
-		pcesi->SetStatus( ESI_NODETECTED );
+		SetStatus( ESI_NODETECTED );
 		return CODE_NONE;
 	}
 
 	// 1行の平均桁数が200を超えている場合はUnicode未検出とする
-	ndatalen = pcesi->GetDataLen();
-	nlinebreak = pcesi->m_aWcInfo[ebom_type].nSpecific;  // 改行数を nlinebreakに取得
+	ndatalen = GetDataLen();
+	nlinebreak = m_aWcInfo[ebom_type].Specific();  // 改行数を nlinebreakに取得
 	if( static_cast<double>(ndatalen) / nlinebreak > 200 ){
-		pcesi->SetStatus( ESI_NODETECTED );
+		SetStatus( ESI_NODETECTED );
 		return CODE_NONE;
 	}
 
-	pcesi->SetStatus( ESI_WC_DETECTED );
-	return pcesi->m_aWcInfo[ebom_type].eCodeID;
+	SetStatus( ESI_WC_DETECTED );
+	return m_aWcInfo[ebom_type].Code();
 }
 
 /*!
@@ -1249,17 +1202,17 @@ ECodeType CESI::CheckKanjiCode(const char* pBuf, size_t nBufLen) noexcept
 	if( GetMetaName() != CODE_NONE ){
 		return GetMetaName();
 	}
-	auto nret = DetectUnicode( this );
+	auto nret = DetectUnicode();
 	if( nret != CODE_NONE && GetStatus() != ESI_NODETECTED ){
 		return nret;
 	}
-	nret = DetectMBCode( this );
+	nret = DetectMBCode();
 	if( nret != CODE_NONE && GetStatus() != ESI_NODETECTED ){
 		return nret;
 	}
 
 	// デフォルト文字コードを返す
-	return m_pEncodingConfig->m_eDefaultCodetype;
+	return m_pEncodingConfig->DefaultCode();
 }
 
 #ifdef _DEBUG
@@ -1275,13 +1228,13 @@ void CESI::GetDebugInfo( const char* pS, const int nLen, CNativeW* pcmtxtOut )
 	int v1, v2, v3, v4;
 	int i;
 
-	CEditDoc& doc = *CEditWnd::getInstance()->GetDocument();
-	ECodeType ecode_result;
-	CESI cesi( doc.m_cDocType.GetDocumentAttribute().m_encoding );
+	const CEditDoc& doc = *CEditWnd::getInstance()->GetDocument();
+	CESI cesi( doc.m_cDocType.GetDocumentAttribute().Encoding() );
 
 	// テスト実行
-	ecode_result = cesi.CheckKanjiCode(pS, nLen);
-	ecode_result = CODE_ERROR;
+	// Populate the diagnostic scores. The legacy debug report uses the
+	// CODE_ERROR label in its final row independently of those scores.
+	(void)cesi.CheckKanjiCode(pS, nLen);
 
 	//
 	//	判別結果を分析
@@ -1303,13 +1256,13 @@ void CESI::GetDebugInfo( const char* pS, const int nLen, CNativeW* pcmtxtOut )
 
 	pcmtxtOut->AppendString( LS(STR_ESI_DOC_TYPE) );	// "文書種別\r\n"
 
-	auto_sprintf( szWork, L"\t%s\r\n", doc.m_cDocType.GetDocumentAttribute().m_szTypeName );
+	auto_sprintf( szWork, L"\t%s\r\n", doc.m_cDocType.GetDocumentAttribute().Name() );
 	pcmtxtOut->AppendString( szWork );
 
 	pcmtxtOut->AppendString( LS(STR_ESI_DEFAULT_CHARCODE) );	// "デフォルト文字コード\r\n"
 
 	WCHAR szCpName[100];
-	CCodePage::GetNameNormal(szCpName, doc.m_cDocType.GetDocumentAttribute().m_encoding.m_eDefaultCodetype);
+	CCodePage::GetNameNormal(szCpName, doc.m_cDocType.GetDocumentAttribute().Encoding().DefaultCode());
 	auto_sprintf( szWork, L"\t%s\r\n", szCpName );
 	pcmtxtOut->AppendString( szWork );
 
@@ -1341,12 +1294,11 @@ void CESI::GetDebugInfo( const char* pS, const int nLen, CNativeW* pcmtxtOut )
 	pcmtxtOut->AppendString( szWork );
 	pcmtxtOut->AppendString( LS(STR_ESI_MBC_OTHER_UNICODE) );
 	for( i = 0; i < NUM_OF_MBCODE; ++i ){
-		if( !IsValidCodeOrCPType(cesi.m_apMbcInfo[i]->eCodeID) ){
-			cesi.m_apMbcInfo[i]->eCodeID = CODE_SJIS;
-		}
-		cesi.GetEvaluation( cesi.m_apMbcInfo[i]->eCodeID, &v1, &v2 );
+		const auto detected = cesi.m_apMbcInfo[i]->Code();
+		const auto displayed = IsValidCodeOrCPType(detected) ? detected : CODE_SJIS;
+		cesi.GetEvaluation(displayed, &v1, &v2);
 		auto_sprintf( szWork, LS(STR_ESI_OTHER_B_AND_P),	// "\t\t%d.%s\t固有バイト数 %d\tポイント数 %d\r\n"
-			i+1, CCodeTypeName(cesi.m_apMbcInfo[i]->eCodeID).Normal(), v1, v2 );
+			i+1, CCodeTypeName(displayed).Normal(), v1, v2 );
 		pcmtxtOut->AppendString( szWork );
 	}
 	auto_sprintf( szWork, LS(STR_ESI_EUC_ZENKAKU), static_cast<double>(cesi.m_nMbcEucZenHirakata)/cesi.m_nMbcEucZen );	// "\t\t・EUC全角カナかな/EUC全角\t%6.3f\r\n"
@@ -1354,7 +1306,7 @@ void CESI::GetDebugInfo( const char* pS, const int nLen, CNativeW* pcmtxtOut )
 
 	pcmtxtOut->AppendString( LS(STR_ESI_RESULT) );	// "判定結果\r\n"
 
-	auto_sprintf( szWork, L"\t%s\r\n", CCodeTypeName(ecode_result).Normal() );
+	auto_sprintf( szWork, L"\t%s\r\n", CCodeTypeName(CODE_ERROR).Normal() );
 	pcmtxtOut->AppendString( szWork );
 
 	return;

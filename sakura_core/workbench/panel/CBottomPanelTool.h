@@ -8,7 +8,8 @@
 */
 #pragma once
 
-#include "terminal/window/CTerminalTool.h"
+#include "cxx/WindowMessage.hpp"
+#include "terminal/presentation/CTerminalTool.h"
 #include "theme/CThemeService.h"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/layout/WorkbenchIds.h"
@@ -77,17 +78,17 @@ enum class EBottomPanelPageDetachStatus : std::uint8_t {
 };
 
 struct BottomPanelVerticalLayout final {
-	int headerHeight = 0;
-	int contentTop = 0;
-	int contentHeight = 0;
-	int outputSelectorHeight = 0;
+	const int headerHeight = 0;
+	const int contentTop = 0;
+	const int contentHeight = 0;
+	const int outputSelectorHeight = 0;
 };
 
 struct BottomPanelPageLayout final {
 	//! Wrapper coordinates are relative to the physical Panel host.
-	RECT wrapperBounds{};
+	const RECT wrapperBounds{};
 	//! Page-content coordinates are relative to the reparented wrapper.
-	RECT contentBounds{};
+	const RECT contentBounds{};
 };
 
 //! Normalizes the panel's vertical geometry before it reaches child HWNDs.
@@ -124,23 +125,23 @@ struct BottomPanelPageLayout final {
 //! title filter with `.panel > .title .viewpane-filter-container`: 150-200px,
 //! 400px while focused, `margin-right: 10px`.
 struct OutputViewTitleMetrics final {
-	int actionWidth = 0;
-	int actionCount = 0;
-	int selectorWidth = 0;
-	int selectorGap = 0;
-	int filterMinimumWidth = 0;
-	int filterMaximumWidth = 0;
-	int filterMargin = 0;
+	const int actionWidth = 0;
+	const int actionCount = 0;
+	const int selectorWidth = 0;
+	const int selectorGap = 0;
+	const int filterMinimumWidth = 0;
+	const int filterMaximumWidth = 0;
+	const int filterMargin = 0;
 };
 
 //! Horizontal placement inside the view-title region; a zero width hides the
 //! control.
 struct OutputViewTitleLayout final {
-	int filterLeft = 0;
-	int filterWidth = 0;
-	int selectorLeft = 0;
-	int selectorWidth = 0;
-	int actionsLeft = 0;
+	const int filterLeft = 0;
+	const int filterWidth = 0;
+	const int selectorLeft = 0;
+	const int selectorWidth = 0;
+	const int actionsLeft = 0;
 };
 
 //! The width the title needs for every control at its preferred size.
@@ -159,20 +160,20 @@ struct OutputViewTitleLayout final {
 	int left, int right, const OutputViewTitleMetrics& metrics, bool filterInHeader) noexcept
 {
 	right = (std::max)(left, right);
-	OutputViewTitleLayout layout{};
-	layout.actionsLeft = (std::max)(left, right - metrics.actionWidth * metrics.actionCount);
-	const int selectorRight = (std::max)(left, layout.actionsLeft - metrics.selectorGap);
-	layout.selectorWidth = (std::max)(0, (std::min)(metrics.selectorWidth, (selectorRight - left) / (filterInHeader ? 2 : 1)));
-	layout.selectorLeft = selectorRight - layout.selectorWidth;
+	const int actionsLeft = (std::max)(left, right - metrics.actionWidth * metrics.actionCount);
+	const int selectorRight = (std::max)(left, actionsLeft - metrics.selectorGap);
+	const int selectorWidth = (std::max)(0, (std::min)(metrics.selectorWidth,
+		(selectorRight - left) / (filterInHeader ? 2 : 1)));
+	const int selectorLeft = selectorRight - selectorWidth;
 	if (filterInHeader) {
-		const int filterRight = layout.selectorLeft - metrics.filterMargin;
+		const int filterRight = selectorLeft - metrics.filterMargin;
 		const int available = filterRight - left;
 		if (available >= metrics.filterMinimumWidth && available > 0) {
-			layout.filterWidth = (std::min)(available, metrics.filterMaximumWidth);
-			layout.filterLeft = filterRight - layout.filterWidth;
+			const int width = (std::min)(available, metrics.filterMaximumWidth);
+			return { filterRight - width, width, selectorLeft, selectorWidth, actionsLeft };
 		}
 	}
-	return layout;
+	return { 0, 0, selectorLeft, selectorWidth, actionsLeft };
 }
 
 class CBottomPanelTool final : public IWorkbenchTool {
@@ -198,13 +199,16 @@ public:
 		std::function<bool()> isMaximized;
 	};
 
-	explicit CBottomPanelTool(terminal::TerminalTabManagerDependencies terminalDependencies = {},
-		std::shared_ptr<viewcontainer::IViewContainerPageHostService> sharedPages = {});
+	//! Standalone panels own just their terminal. Workbench composition supplies
+	//! the retained page host explicitly for cross-container attachment.
+	explicit CBottomPanelTool(terminal::TerminalTabManagerDependencies terminalDependencies = {});
+	CBottomPanelTool(terminal::TerminalTabManagerDependencies terminalDependencies,
+		std::shared_ptr<viewcontainer::IViewContainerPageHostService> sharedPages);
 	~CBottomPanelTool() override;
 	CBottomPanelTool(const CBottomPanelTool&) = delete;
 	CBottomPanelTool& operator=(const CBottomPanelTool&) = delete;
 
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
@@ -278,7 +282,7 @@ public:
 	//! The panel's cached selection; it follows an accepted activeChannelId when available.
 	[[nodiscard]] std::optional<std::string> SelectedOutputChannelId() const;
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
 	struct Impl;

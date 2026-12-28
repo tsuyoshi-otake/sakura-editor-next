@@ -45,7 +45,7 @@ class CSingleInstance : public TSingleInstance<CSingleInstance>
 {
 public:
 	CSingleInstance() = default;
-	virtual ~CSingleInstance() noexcept = default;
+	virtual ~CSingleInstance() noexcept override = default;
 };
 
 /*!
@@ -67,7 +67,8 @@ TEST(CSingleInstance, CSingleInstance)
 		ASSERT_EQ(&instance, CSingleInstance::getInstance());
 
 		// 2つ目のインスタンスを確保しようとすると例外が発生する
-		ASSERT_THROW({ CSingleInstance instance; }, std::domain_error);
+		ASSERT_THROW({ CSingleInstance duplicate; }, std::domain_error);
+		EXPECT_EQ(&instance, CSingleInstance::getInstance());
 	}
 
 	// インスタンスが破棄された後にgetInstanceするとNULLが返る
@@ -81,7 +82,7 @@ class CInstanceHolder : public TInstanceHolder<CInstanceHolder>
 {
 public:
 	CInstanceHolder() = default;
-	virtual ~CInstanceHolder() noexcept = default;
+	virtual ~CInstanceHolder() noexcept override = default;
 };
 
 /*!

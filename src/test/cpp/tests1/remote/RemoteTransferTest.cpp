@@ -37,9 +37,7 @@ bool Wait(Condition ready, std::chrono::seconds timeout = 5s)
 
 TerminalLaunchOptions Bash()
 {
-	TerminalLaunchOptions launch;
-	launch.executablePath = L"/bin/bash";
-	launch.initialSize = { 100, 28 };
+	TerminalLaunchOptions launch{ L"/bin/bash", {}, {}, { 100, 28 } };
 	return launch;
 }
 
@@ -49,8 +47,8 @@ RemoteTransferRequest Sample()
 }
 
 struct TransferTerminal {
-	std::shared_ptr<TransferScript> script = std::make_shared<TransferScript>();
-	std::shared_ptr<RemoteTerminalStatus> status = std::make_shared<RemoteTerminalStatus>();
+	const std::shared_ptr<TransferScript> script = std::make_shared<TransferScript>();
+	const std::shared_ptr<RemoteTerminalStatus> status = std::make_shared<RemoteTerminalStatus>();
 	std::unique_ptr<ITerminalBackend> backend = CreateRemoteTerminalBackend(BoundTransferProject(), status,
 		[wire = script] { return std::make_unique<TransferChannel>(wire); });
 	RemoteTransfer& transfer = status->transfer;
@@ -116,6 +114,11 @@ TEST(RemoteTransferTest, PublishesExactPathsAndRequiresFreshConfirmationWithoutR
 	ASSERT_TRUE(h.WaitPhase(Phase::PastePending));
 	const auto pending = h.transfer.Snapshot();
 	ASSERT_EQ(2u, pending.paths.size());
+	auto edited = h.transfer.Snapshot();
+	edited.paths.clear();
+	edited.transferId.clear();
+	EXPECT_EQ(pending.paths, h.transfer.Snapshot().paths);
+	EXPECT_EQ(pending.transferId, h.transfer.Snapshot().transferId);
 	const auto prefix = L"/tmp/sakura-terminal-1000/" + std::wstring(pending.transferId.begin(), pending.transferId.end());
 	EXPECT_EQ(prefix + L"/0-test ' A\" \u65e5.txt", pending.paths[0]);
 	EXPECT_EQ(prefix + L"/1-empty.txt", pending.paths[1]);

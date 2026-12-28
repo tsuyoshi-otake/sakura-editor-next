@@ -19,7 +19,6 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -76,38 +75,89 @@ private:
 
 //! Immutable inputs resolved by the legacy process-composition layer before
 //! this UI-independent runtime is started.
-struct ControlPlatformRuntimeOptions {
-	std::filesystem::path profileDirectory;
-	std::filesystem::path storageDirectory;
-	std::wstring legacyProfileAlias;
-	std::size_t maximumCompletedOperations = storage::kMaximumStorageCompletedOperations;
-	ControlIpcNamedPipeOptions pipeOptions;
+class ControlPlatformRuntimeOptions final {
+public:
+	ControlPlatformRuntimeOptions(std::filesystem::path profileDirectory, std::filesystem::path storageDirectory,
+		std::wstring legacyProfileAlias = {}, ControlIpcNamedPipeOptions pipeOptions = {},
+		std::size_t maximumCompletedOperations = storage::kMaximumStorageCompletedOperations)
+		: m_profileDirectory(std::move(profileDirectory)), m_storageDirectory(std::move(storageDirectory)),
+		  m_legacyProfileAlias(std::move(legacyProfileAlias)), m_pipeOptions(std::move(pipeOptions)),
+		  m_maximumCompletedOperations(maximumCompletedOperations) {}
+
+	[[nodiscard]] const std::filesystem::path& ProfileDirectory() const noexcept { return m_profileDirectory; }
+	[[nodiscard]] const std::filesystem::path& StorageDirectory() const noexcept { return m_storageDirectory; }
+	[[nodiscard]] const std::wstring& LegacyProfileAlias() const noexcept { return m_legacyProfileAlias; }
+	[[nodiscard]] const ControlIpcNamedPipeOptions& PipeOptions() const noexcept { return m_pipeOptions; }
+	[[nodiscard]] std::size_t MaximumCompletedOperations() const noexcept { return m_maximumCompletedOperations; }
+
+private:
+	std::filesystem::path m_profileDirectory;
+	std::filesystem::path m_storageDirectory;
+	std::wstring m_legacyProfileAlias;
+	ControlIpcNamedPipeOptions m_pipeOptions;
+	std::size_t m_maximumCompletedOperations;
 };
 
 //! Existing narrow dependency seams are forwarded to their owning components.
 //! A disengaged hostDependencies selects the production host dependencies;
 //! an engaged value must contain both factories.
-struct ControlPlatformRuntimeDependencies {
-	std::shared_ptr<profiles::IProfileAuthorityStoreBackend> profileAuthorityBackend;
-	//! Control composition supplies the concrete authority. The default factory is
-	//! bound by the Control process and is the only route that knows durable I/O.
-	std::function<std::shared_ptr<storage::IStorageAuthority>(
-		const std::filesystem::path&, std::uint64_t, std::size_t)> storageFactory;
-	std::optional<ControlPlatformServiceHostDependencies> hostDependencies;
+class ControlPlatformRuntimeDependencies final {
+public:
+	using StorageFactory = std::function<std::shared_ptr<storage::IStorageAuthority>(
+		const std::filesystem::path&, std::uint64_t, std::size_t)>;
+
+	ControlPlatformRuntimeDependencies() : ControlPlatformRuntimeDependencies(std::shared_ptr<profiles::IProfileAuthorityStoreBackend>{}) {}
+	explicit ControlPlatformRuntimeDependencies(std::shared_ptr<profiles::IProfileAuthorityStoreBackend> backend)
+		: ControlPlatformRuntimeDependencies(std::move(backend), {}) {}
+	ControlPlatformRuntimeDependencies(std::shared_ptr<profiles::IProfileAuthorityStoreBackend> backend,
+		StorageFactory storageFactory, std::optional<ControlPlatformServiceHostDependencies> host = {})
+		: m_backend(std::move(backend)), m_storageFactory(std::move(storageFactory)), m_host(std::move(host)) {}
+
+	[[nodiscard]] const std::shared_ptr<profiles::IProfileAuthorityStoreBackend>& Backend() const noexcept { return m_backend; }
+	[[nodiscard]] const std::optional<ControlPlatformServiceHostDependencies>& Host() const noexcept { return m_host; }
+	//! The default factory is the only route that knows durable I/O.
+	[[nodiscard]] std::shared_ptr<storage::IStorageAuthority> CreateStorage(
+		const ControlPlatformRuntimeOptions& options, std::uint64_t generation) const;
+
+private:
+	std::shared_ptr<profiles::IProfileAuthorityStoreBackend> m_backend;
+	StorageFactory m_storageFactory;
+	std::optional<ControlPlatformServiceHostDependencies> m_host;
 };
 
 //! Phase results stay typed so callers never have to infer a durable failure
 //! from a diagnostic string. identity is present only after authority acquisition
 //! and is published by Identity() only while the complete runtime is Running.
-struct ControlPlatformRuntimeResult {
-	EControlPlatformRuntimeResultCode code = EControlPlatformRuntimeResultCode::UnexpectedFailure;
-	EControlPlatformRuntimeState state = EControlPlatformRuntimeState::Stopped;
-	std::optional<profiles::ProfileAuthorityResult> authorityResult;
-	std::optional<storage::StorageAuthorityOpenResult> storageOpenResult;
-	std::optional<ControlPlatformServiceHostResult> hostResult;
-	std::optional<profiles::ControlUserDataProfileRegistryResult> profileRegistryResult;
-	std::optional<ControlPlatformRuntimeIdentity> identity;
-	std::wstring diagnostic;
+class ControlPlatformRuntimeResult final {
+public:
+	explicit ControlPlatformRuntimeResult(EControlPlatformRuntimeResultCode code,
+		std::optional<storage::StorageAuthorityOpenResult> storageOpenResult = {})
+		: m_code(code), m_storageOpenResult(std::move(storageOpenResult)) {}
+
+	[[nodiscard]] EControlPlatformRuntimeResultCode Code() const noexcept { return m_code; }
+	[[nodiscard]] EControlPlatformRuntimeState State() const noexcept
+	{
+		return m_code == EControlPlatformRuntimeResultCode::Running || m_code == EControlPlatformRuntimeResultCode::AlreadyRunning
+			? EControlPlatformRuntimeState::Running : EControlPlatformRuntimeState::Stopped;
+	}
+	[[nodiscard]] const auto& AuthorityResult() const noexcept { return m_authorityResult; }
+	[[nodiscard]] const auto& StorageOpenResult() const noexcept { return m_storageOpenResult; }
+	[[nodiscard]] const auto& HostResult() const noexcept { return m_hostResult; }
+	[[nodiscard]] const auto& ProfileRegistryResult() const noexcept { return m_profileRegistryResult; }
+	[[nodiscard]] const auto& Identity() const noexcept { return m_identity; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+
+private:
+	// The serialized runtime is the only writer until a complete result is returned.
+	friend class CControlPlatformRuntime;
+	void RecordRollback(ControlPlatformRuntimeResult rollback);
+	EControlPlatformRuntimeResultCode m_code;
+	std::optional<profiles::ProfileAuthorityResult> m_authorityResult;
+	std::optional<storage::StorageAuthorityOpenResult> m_storageOpenResult;
+	std::optional<ControlPlatformServiceHostResult> m_hostResult;
+	std::optional<profiles::ControlUserDataProfileRegistryResult> m_profileRegistryResult;
+	std::optional<ControlPlatformRuntimeIdentity> m_identity;
+	std::wstring m_diagnostic;
 };
 
 /*!
@@ -138,27 +188,11 @@ public:
 
 private:
 	[[nodiscard]] bool HasValidOptions(std::wstring& diagnostic) const;
-	[[nodiscard]] ControlPlatformRuntimeResult Result(EControlPlatformRuntimeResultCode code,
-		std::optional<profiles::ProfileAuthorityResult> authorityResult = std::nullopt,
-		std::optional<storage::StorageAuthorityOpenResult> storageOpenResult = std::nullopt,
-		std::optional<ControlPlatformServiceHostResult> hostResult = std::nullopt,
-		std::wstring diagnostic = {},
-		std::optional<profiles::ControlUserDataProfileRegistryResult> profileRegistryResult = std::nullopt) const;
-	void RollbackStart() noexcept;
 
 	const ControlPlatformRuntimeOptions m_options;
 	const ControlPlatformRuntimeDependencies m_dependencies;
-	mutable std::mutex m_mutex;
-	EControlPlatformRuntimeState m_state = EControlPlatformRuntimeState::Stopped;
-	std::optional<ControlPlatformRuntimeIdentity> m_identity;
-	std::shared_ptr<storage::IStorageAuthority> m_storage;
-	std::shared_ptr<profiles::ControlUserDataProfileRegistry> m_profileRegistry;
-	std::string m_profileRegistryShutdownOperationId;
-	//! Composed before the host so the accepted pipe already carries the
-	//! additive SENP frame handler, and closed after it so no session can
-	//! still reach a grant, a connection or the tool executor.
-	std::unique_ptr<CControlSenpComposition> m_senp;
-	std::unique_ptr<CControlPlatformServiceHost> m_host;
+	class Session;
+	const std::unique_ptr<Session> m_session;
 };
 
 } // namespace platform::controlipc

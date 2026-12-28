@@ -1,5 +1,6 @@
 #pragma once
 
+#include <iterator>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -132,11 +133,8 @@ inline std::string BuildImage(Format format, size_t unitCount, size_t strayBytes
 		for (size_t j = 0; j < textLength; ++j) {
 			units.push_back(palette[(line + j) % palette.size()]);
 		}
-		for (const auto unit : kEols[line % kEols.size()]) {
-			if (unit != 0) {
-				units.push_back(unit);
-			}
-		}
+		std::ranges::copy_if(kEols[line % kEols.size()], std::back_inserter(units),
+			[](auto unit) { return unit != 0; });
 	}
 	while (units.size() + 1 < unitCount) {
 		units.push_back(0x41);

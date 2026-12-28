@@ -30,13 +30,18 @@ namespace workbench::scm {
 //! that renders one must not have to learn a second shape to render the other.
 //!
 struct GitPrompt final {
-	std::wstring message;
-	std::wstring detail;
-	std::vector<std::wstring> choices;
-	bool warning{ true };
-	bool modal{ true };
+	const std::wstring message;
+	const std::wstring detail;
+	const std::vector<std::wstring> choices;
+	const bool warning{ true };
+	const bool modal{ true };
 
-	[[nodiscard]] bool operator==(const GitPrompt&) const = default;
+	[[nodiscard]] bool operator==(const GitPrompt& other) const
+	{
+		return message == other.message && detail == other.detail
+			&& choices == other.choices && warning == other.warning
+			&& modal == other.modal;
+	}
 };
 
 //! Presents a confirmation and returns the chosen index, or nothing on dismissal.

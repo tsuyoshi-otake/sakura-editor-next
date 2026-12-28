@@ -50,6 +50,7 @@ template<typename T>
 	case EControlIpcKind::SecretCapabilityRevokeSessionRequest:
 	case EControlIpcKind::ProfileRequest:
 	case EControlIpcKind::SenpRequest:
+	case EControlIpcKind::ProjectLaunchRequest:
 	case EControlIpcKind::CancelAck:
 	case EControlIpcKind::Error:
 	case EControlIpcKind::SecretGetResponse:
@@ -58,6 +59,7 @@ template<typename T>
 	case EControlIpcKind::SecretCapabilityRevokeSessionResponse:
 	case EControlIpcKind::ProfileResponse:
 	case EControlIpcKind::SenpResponse:
+	case EControlIpcKind::ProjectLaunchResponse:
 		return true;
 	}
 	return false;
@@ -96,6 +98,7 @@ template<typename T>
 	case EControlIpcKind::SecretCapabilityRevokeSessionRequest:
 	case EControlIpcKind::ProfileRequest:
 	case EControlIpcKind::SenpRequest:
+	case EControlIpcKind::ProjectLaunchRequest:
 		return EControlIpcFlags::Request;
 	case EControlIpcKind::HelloAck:
 	case EControlIpcKind::StorageSnapshotResponse:
@@ -108,6 +111,7 @@ template<typename T>
 	case EControlIpcKind::SecretCapabilityRevokeSessionResponse:
 	case EControlIpcKind::ProfileResponse:
 	case EControlIpcKind::SenpResponse:
+	case EControlIpcKind::ProjectLaunchResponse:
 		return EControlIpcFlags::Response;
 	}
 	return EControlIpcFlags::None;
@@ -150,26 +154,28 @@ template<typename T>
 
 [[nodiscard]] EControlIpcDecodeOutcome ValidateHeader(const ControlIpcHeader& header) noexcept
 {
-	if (header.majorVersion != kControlIpcMajorVersion) return EControlIpcDecodeOutcome::UnsupportedMajorVersion;
-	if (!IsKnownKind(header.kind)) return EControlIpcDecodeOutcome::UnknownKind;
-	const auto rawFlags = static_cast<std::uint16_t>(header.flags);
+	if (header.MajorVersion() != kControlIpcMajorVersion) return EControlIpcDecodeOutcome::UnsupportedMajorVersion;
+	if (!IsKnownKind(header.Kind())) return EControlIpcDecodeOutcome::UnknownKind;
+	const auto rawFlags = static_cast<std::uint16_t>(header.Flags());
 	const auto knownFlags = static_cast<std::uint16_t>(EControlIpcFlags::Request | EControlIpcFlags::Response |
 		EControlIpcFlags::Terminal);
 	if ((rawFlags & ~knownFlags) != 0) return EControlIpcDecodeOutcome::UnknownRequiredFlags;
-	const auto expectedDirection = ExpectedDirection(header.kind);
+	const auto expectedDirection = ExpectedDirection(header.Kind());
 	if (expectedDirection == EControlIpcFlags::Request) {
 		// Requests are never terminal and cannot claim the response direction.
-		if (header.flags != EControlIpcFlags::Request) return EControlIpcDecodeOutcome::InvalidFlags;
+		if (header.Flags() != EControlIpcFlags::Request) return EControlIpcDecodeOutcome::InvalidFlags;
 	} else {
 		// A request may have bounded non-terminal response frames before its one terminal
-		// response. Error frames themselves are always terminal.
-		if (!HasFlag(header.flags, EControlIpcFlags::Response) || HasFlag(header.flags, EControlIpcFlags::Request) ||
-			(header.kind == EControlIpcKind::Error && !HasFlag(header.flags, EControlIpcFlags::Terminal))) {
+		// response. Error and Project launch replies are always terminal.
+		const bool terminalOnly = header.Kind() == EControlIpcKind::Error
+			|| header.Kind() == EControlIpcKind::ProjectLaunchResponse;
+		if (!HasFlag(header.Flags(), EControlIpcFlags::Response) || HasFlag(header.Flags(), EControlIpcFlags::Request) ||
+			(terminalOnly && !HasFlag(header.Flags(), EControlIpcFlags::Terminal))) {
 			return EControlIpcDecodeOutcome::InvalidFlags;
 		}
 	}
-	if (header.requestId == 0) return EControlIpcDecodeOutcome::InvalidRequestId;
-	if (header.generation == 0 && header.kind != EControlIpcKind::Hello) {
+	if (header.RequestId() == 0) return EControlIpcDecodeOutcome::InvalidRequestId;
+	if (header.Generation() == 0 && header.Kind() != EControlIpcKind::Hello) {
 		return EControlIpcDecodeOutcome::InvalidGeneration;
 	}
 	return EControlIpcDecodeOutcome::Decoded;
@@ -196,23 +202,23 @@ void SetFailure(EControlIpcFieldDecodeOutcome* failure, EControlIpcFieldDecodeOu
 
 ControlIpcEncodeResult EncodeControlIpcFrame(const ControlIpcFrame& frame)
 {
-	const auto headerStatus = ValidateHeader(frame.header);
+	const auto headerStatus = ValidateHeader(frame.Header());
 	if (headerStatus != EControlIpcDecodeOutcome::Decoded) return { ToEncodeOutcome(headerStatus), {} };
-	if (frame.payload.size() > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes) {
+	if (frame.Payload().size() > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes) {
 		return { EControlIpcEncodeOutcome::PayloadTooLarge, {} };
 	}
-	const auto frameBytes = kControlIpcHeaderBytes + frame.payload.size();
+	const auto frameBytes = kControlIpcHeaderBytes + frame.Payload().size();
 	std::vector<std::uint8_t> bytes;
 	bytes.reserve(kControlIpcLengthPrefixBytes + frameBytes);
 	AppendLittleEndian<std::uint32_t>(bytes, static_cast<std::uint32_t>(frameBytes));
 	AppendLittleEndian<std::uint32_t>(bytes, kControlIpcMagic);
-	AppendLittleEndian<std::uint16_t>(bytes, frame.header.majorVersion);
-	AppendLittleEndian<std::uint16_t>(bytes, frame.header.minorVersion);
-	AppendLittleEndian<std::uint16_t>(bytes, static_cast<std::uint16_t>(frame.header.kind));
-	AppendLittleEndian<std::uint16_t>(bytes, static_cast<std::uint16_t>(frame.header.flags));
-	AppendLittleEndian<std::uint64_t>(bytes, frame.header.requestId);
-	AppendLittleEndian<std::uint64_t>(bytes, frame.header.generation);
-	bytes.insert(bytes.end(), frame.payload.begin(), frame.payload.end());
+	AppendLittleEndian<std::uint16_t>(bytes, frame.Header().MajorVersion());
+	AppendLittleEndian<std::uint16_t>(bytes, frame.Header().MinorVersion());
+	AppendLittleEndian<std::uint16_t>(bytes, static_cast<std::uint16_t>(frame.Header().Kind()));
+	AppendLittleEndian<std::uint16_t>(bytes, static_cast<std::uint16_t>(frame.Header().Flags()));
+	AppendLittleEndian<std::uint64_t>(bytes, frame.Header().RequestId());
+	AppendLittleEndian<std::uint64_t>(bytes, frame.Header().Generation());
+	bytes.insert(bytes.end(), frame.Payload().begin(), frame.Payload().end());
 	return { EControlIpcEncodeOutcome::Encoded, std::move(bytes) };
 }
 
@@ -222,29 +228,29 @@ std::optional<std::vector<std::uint8_t>> EncodeControlIpcFields(const ControlIpc
 	std::array<bool, std::numeric_limits<std::uint16_t>::max() + 1> usedTags{};
 	std::size_t total = 0;
 	for (const auto& field : fields) {
-		if (field.tag == 0 || usedTags[field.tag] || field.value.size() > std::numeric_limits<std::uint32_t>::max() ||
-			field.value.size() > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes ||
-			total > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes - 6 - field.value.size()) return std::nullopt;
-		usedTags[field.tag] = true;
-		total += 6 + field.value.size();
+		if (field.Tag() == 0 || usedTags[field.Tag()] || field.Value().size() > std::numeric_limits<std::uint32_t>::max() ||
+			field.Value().size() > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes ||
+			total > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes - 6 - field.Value().size()) return std::nullopt;
+		usedTags[field.Tag()] = true;
+		total += 6 + field.Value().size();
 	}
 	std::vector<std::uint8_t> bytes;
 	bytes.reserve(total);
 	for (const auto& field : fields) {
-		AppendLittleEndian<std::uint16_t>(bytes, field.tag);
-		AppendLittleEndian<std::uint32_t>(bytes, static_cast<std::uint32_t>(field.value.size()));
-		bytes.insert(bytes.end(), field.value.begin(), field.value.end());
+		AppendLittleEndian<std::uint16_t>(bytes, field.Tag());
+		AppendLittleEndian<std::uint32_t>(bytes, static_cast<std::uint32_t>(field.Value().size()));
+		bytes.insert(bytes.end(), field.Value().begin(), field.Value().end());
 	}
 	return bytes;
 }
 
 ControlIpcFieldDecodeResult DecodeControlIpcFields(std::span<const std::uint8_t> bytes)
 {
-	ControlIpcFieldDecodeResult result;
+	ControlIpcFields decoded;
 	std::size_t offset = 0;
 	while (offset < bytes.size()) {
 		if (bytes.size() - offset < 6) return { EControlIpcFieldDecodeOutcome::MalformedField, {} };
-		if (result.fields.size() == kControlIpcMaximumFieldCount) return { EControlIpcFieldDecodeOutcome::TooManyFields, {} };
+		if (decoded.size() == kControlIpcMaximumFieldCount) return { EControlIpcFieldDecodeOutcome::TooManyFields, {} };
 		const auto tag = ReadLittleEndian<std::uint16_t>(bytes.data() + offset);
 		const auto length = ReadLittleEndian<std::uint32_t>(bytes.data() + offset + 2);
 		offset += 6;
@@ -253,14 +259,11 @@ ControlIpcFieldDecodeResult DecodeControlIpcFields(std::span<const std::uint8_t>
 		if (length > kControlIpcMaximumFrameBytes - kControlIpcHeaderBytes) {
 			return { EControlIpcFieldDecodeOutcome::FieldTooLarge, {} };
 		}
-		ControlIpcField field;
-		field.tag = tag;
-		field.value.assign(bytes.begin() + static_cast<std::ptrdiff_t>(offset),
-			bytes.begin() + static_cast<std::ptrdiff_t>(offset + length));
-		result.fields.push_back(std::move(field));
+		const auto value = bytes.subspan(offset, length);
+		decoded.emplace_back(tag, std::vector<std::uint8_t>(value.begin(), value.end()));
 		offset += length;
 	}
-	return result;
+	return { EControlIpcFieldDecodeOutcome::Decoded, std::move(decoded) };
 }
 
 bool AddUtf8Field(ControlIpcFields& fields, EControlIpcFieldTag tag, std::string_view value)
@@ -281,7 +284,7 @@ std::optional<std::string> GetUtf8Field(const ControlIpcFields& fields, EControl
 	const auto encodedTag = static_cast<std::uint16_t>(tag);
 	const ControlIpcField* found = nullptr;
 	for (const auto& field : fields) {
-		if (field.tag != encodedTag) continue;
+		if (field.Tag() != encodedTag) continue;
 		if (found != nullptr) {
 			SetFailure(failure, EControlIpcFieldDecodeOutcome::DuplicateField);
 			return std::nullopt;
@@ -292,22 +295,22 @@ std::optional<std::string> GetUtf8Field(const ControlIpcFields& fields, EControl
 		SetFailure(failure, EControlIpcFieldDecodeOutcome::MissingField);
 		return std::nullopt;
 	}
-	if (found->value.size() > kControlIpcMaximumUtf8FieldBytes || !IsValidUtf8(found->value)) {
+	if (found->Value().size() > kControlIpcMaximumUtf8FieldBytes || !IsValidUtf8(found->Value())) {
 		SetFailure(failure, EControlIpcFieldDecodeOutcome::InvalidUtf8);
 		return std::nullopt;
 	}
-	return std::string(found->value.begin(), found->value.end());
+	return std::string(found->Value().begin(), found->Value().end());
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeControlIpcError(const ControlIpcError& error)
 {
-	if (!IsKnownTerminalStatus(error.status)) return std::nullopt;
+	if (!IsKnownTerminalStatus(error.Status())) return std::nullopt;
 	ControlIpcFields fields;
 	std::vector<std::uint8_t> status;
 	status.reserve(sizeof(std::uint16_t));
-	AppendLittleEndian<std::uint16_t>(status, static_cast<std::uint16_t>(error.status));
+	AppendLittleEndian<std::uint16_t>(status, static_cast<std::uint16_t>(error.Status()));
 	fields.push_back({ static_cast<std::uint16_t>(EControlIpcFieldTag::TerminalStatus), std::move(status) });
-	if (!AddUtf8Field(fields, EControlIpcFieldTag::Diagnostic, error.diagnostic)) return std::nullopt;
+	if (!AddUtf8Field(fields, EControlIpcFieldTag::Diagnostic, error.Diagnostic())) return std::nullopt;
 	return EncodeControlIpcFields(fields);
 }
 
@@ -315,31 +318,31 @@ std::optional<ControlIpcError> DecodeControlIpcError(std::span<const std::uint8_
 	EControlIpcFieldDecodeOutcome* failure)
 {
 	const auto fields = DecodeControlIpcFields(payload);
-	if (fields.outcome != EControlIpcFieldDecodeOutcome::Decoded) {
-		SetFailure(failure, fields.outcome);
+	if (fields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded) {
+		SetFailure(failure, fields.Outcome());
 		return std::nullopt;
 	}
 	const auto statusTag = static_cast<std::uint16_t>(EControlIpcFieldTag::TerminalStatus);
 	const ControlIpcField* statusField = nullptr;
-	for (const auto& field : fields.fields) {
-		if (field.tag != statusTag) continue;
+	for (const auto& field : fields.Fields()) {
+		if (field.Tag() != statusTag) continue;
 		if (statusField) {
 			SetFailure(failure, EControlIpcFieldDecodeOutcome::DuplicateField);
 			return std::nullopt;
 		}
 		statusField = &field;
 	}
-	if (!statusField || statusField->value.size() != sizeof(std::uint16_t)) {
+	if (!statusField || statusField->Value().size() != sizeof(std::uint16_t)) {
 		SetFailure(failure, EControlIpcFieldDecodeOutcome::MalformedField);
 		return std::nullopt;
 	}
 	const auto status = static_cast<EControlIpcTerminalStatus>(
-		ReadLittleEndian<std::uint16_t>(statusField->value.data()));
+		ReadLittleEndian<std::uint16_t>(statusField->Value().data()));
 	if (!IsKnownTerminalStatus(status)) {
 		SetFailure(failure, EControlIpcFieldDecodeOutcome::MalformedField);
 		return std::nullopt;
 	}
-	const auto diagnostic = GetUtf8Field(fields.fields, EControlIpcFieldTag::Diagnostic, failure);
+	const auto diagnostic = GetUtf8Field(fields.Fields(), EControlIpcFieldTag::Diagnostic, failure);
 	if (!diagnostic) return std::nullopt;
 	return ControlIpcError{ status, std::move(*diagnostic) };
 }
@@ -391,10 +394,12 @@ ControlIpcDecodeResult CControlIpcFrameDecoder::Feed(std::span<const std::uint8_
 			Fail(frameOutcome);
 			break;
 		}
-		result.AppendFrame(std::move(frame));
+		// The payload now belongs to frame. Retire the length prefix before the
+		// batch allocation so a failed append cannot reuse it on a later feed.
 		m_lengthPrefixUsed = 0;
 		m_expectedFrameBytes = 0;
 		m_frameBytes.clear();
+		result.AppendFrame(std::move(frame));
 	}
 	result.SetOutcome(IsFailed() ? m_failure : (result.Frames().empty() ? EControlIpcDecodeOutcome::NeedMoreData : EControlIpcDecodeOutcome::Decoded));
 	return result;
@@ -418,20 +423,23 @@ EControlIpcDecodeOutcome CControlIpcFrameDecoder::GetFailure() const noexcept
 	return m_failure;
 }
 
-EControlIpcDecodeOutcome CControlIpcFrameDecoder::DecodeCompleteFrame(ControlIpcFrame& output) const noexcept
+EControlIpcDecodeOutcome CControlIpcFrameDecoder::DecodeCompleteFrame(ControlIpcFrame& output) noexcept
 {
 	if (m_frameBytes.size() < kControlIpcHeaderBytes) return EControlIpcDecodeOutcome::MalformedFrame;
 	const auto* bytes = m_frameBytes.data();
 	if (ReadLittleEndian<std::uint32_t>(bytes) != kControlIpcMagic) return EControlIpcDecodeOutcome::MalformedFrame;
-	output.header.majorVersion = ReadLittleEndian<std::uint16_t>(bytes + 4);
-	output.header.minorVersion = ReadLittleEndian<std::uint16_t>(bytes + 6);
-	output.header.kind = static_cast<EControlIpcKind>(ReadLittleEndian<std::uint16_t>(bytes + 8));
-	output.header.flags = static_cast<EControlIpcFlags>(ReadLittleEndian<std::uint16_t>(bytes + 10));
-	output.header.requestId = ReadLittleEndian<std::uint64_t>(bytes + 12);
-	output.header.generation = ReadLittleEndian<std::uint64_t>(bytes + 20);
-	const auto validation = ValidateHeader(output.header);
+	const ControlIpcHeader header{
+		ReadLittleEndian<std::uint16_t>(bytes + 4), ReadLittleEndian<std::uint16_t>(bytes + 6),
+		static_cast<EControlIpcKind>(ReadLittleEndian<std::uint16_t>(bytes + 8)),
+		static_cast<EControlIpcFlags>(ReadLittleEndian<std::uint16_t>(bytes + 10)),
+		ReadLittleEndian<std::uint64_t>(bytes + 12), ReadLittleEndian<std::uint64_t>(bytes + 20),
+	};
+	const auto validation = ValidateHeader(header);
 	if (validation != EControlIpcDecodeOutcome::Decoded) return validation;
-	output.payload.assign(m_frameBytes.begin() + static_cast<std::ptrdiff_t>(kControlIpcHeaderBytes), m_frameBytes.end());
+	// Transfer the completed buffer only after validation. Removing the fixed
+	// header in place needs no second allocation in this noexcept operation.
+	m_frameBytes.erase(m_frameBytes.begin(), m_frameBytes.begin() + static_cast<std::ptrdiff_t>(kControlIpcHeaderBytes));
+	output = { header, std::move(m_frameBytes) };
 	return EControlIpcDecodeOutcome::Decoded;
 }
 

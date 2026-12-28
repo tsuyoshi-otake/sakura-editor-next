@@ -16,13 +16,14 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include "types/CType.h" // CTypeConfig
 #include "env/CDocTypeManager.h"
 
 class CDocType{
 public:
 	//生成と破棄
-	CDocType(CEditDoc* pcDoc);
+	explicit CDocType(CEditDoc* pcDoc);
 	
 	//ロック機能	//	Nov. 29, 2000 genta 設定の一時変更時に拡張子による強制的な設定変更を無効にする
 	void LockDocumentType(){ m_nSettingTypeLocked = true; }
@@ -34,6 +35,9 @@ public:
 	void SetDocumentTypeIdx( int id = -1, bool force = false);
 	//! Resolve a Linux filename from the decoded URI without assigning a Win32 path.
 	[[nodiscard]] CTypeConfig InferDocumentType() const;
+	//! Borrowed cache key until the next document change. Distinguishes
+	//! identical filenames in different directories and remote authorities.
+	[[nodiscard]] std::wstring_view LanguageResourceIdentity() const noexcept;
 	//! For syntax and built-in parsers only. Remote resources expose just
 	//! the decoded leaf. Never pass this name to a file or process API.
 	[[nodiscard]] std::wstring LanguageFileName() const;

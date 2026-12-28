@@ -8,7 +8,7 @@
 #include "terminal/runtime/TerminalInputBatch.h"
 
 #include "terminal/input/SakuraTerminalInputAdapter.h"
-#include "terminal/window/TerminalInput.h"
+#include "terminal/input/TerminalInput.h"
 
 #include <limits>
 #include <string>
@@ -101,7 +101,7 @@ TerminalInputResultCode MapEncodeCode(ETerminalInputBatchEncodeCode code) noexce
 
 } // namespace
 
-TerminalInputBatchEncoder::TerminalInputBatchEncoder(TerminalInputBatchLimits limits) noexcept
+TerminalInputBatchEncoder::TerminalInputBatchEncoder(const TerminalInputBatchLimits& limits) noexcept
 	: m_limits(limits)
 {
 }
@@ -111,38 +111,35 @@ TerminalInputBatchEncodingResult TerminalInputBatchEncoder::Encode(
 	SakuraTerminalInputAdapter& adapter,
 	bool bracketedPaste) const
 {
-	TerminalInputBatchEncodingResult result;
+	std::vector<std::uint8_t> bytes;
 	if (!batch.operationId.IsValid() || !batch.target.instanceId.IsValid()
 		|| !batch.target.runtimeGeneration.IsValid() || batch.actions.empty()
 		|| batch.actions.size() > m_limits.maximumActions || batch.repeatCount == 0) {
-		return result;
+		return {};
 	}
 	if (batch.repeatCount > m_limits.maximumRepeatCount) {
-		result.code = ETerminalInputBatchEncodeCode::ResourceExhausted;
-		return result;
+		return { ETerminalInputBatchEncodeCode::ResourceExhausted, {} };
 	}
 
 	std::size_t codeUnits{};
 	for (const auto& action : batch.actions) {
 		if (action.text.size() > m_limits.maximumUtf16CodeUnits - codeUnits) {
-			result.code = ETerminalInputBatchEncodeCode::ResourceExhausted;
-			return result;
+			return { ETerminalInputBatchEncodeCode::ResourceExhausted, {} };
 		}
 		codeUnits += action.text.size();
-		if (!IsValidUtf16(action.text)) return result;
+		if (!IsValidUtf16(action.text)) return {};
 		switch (action.kind) {
 		case TerminalInputActionKind::LiteralText:
 		case TerminalInputActionKind::PasteText:
 			break;
 		case TerminalInputActionKind::NamedKey:
-			if (!action.text.empty()) return result;
+			if (!action.text.empty()) return {};
 			if (!MakeKeyEvent(action.key)) {
-				result.code = ETerminalInputBatchEncodeCode::UnsupportedKey;
-				return result;
+				return { ETerminalInputBatchEncodeCode::UnsupportedKey, {} };
 			}
 			break;
 		default:
-			return result;
+			return {};
 		}
 	}
 
@@ -157,35 +154,30 @@ TerminalInputBatchEncodingResult TerminalInputBatchEncoder::Encode(
 				encoded = EncodeTerminalPaste(ToWide(action.text), bracketedPaste);
 				break;
 			case TerminalInputActionKind::NamedKey: {
-				if (!action.text.empty()) return result;
+				if (!action.text.empty()) return {};
 				const auto event = MakeKeyEvent(action.key);
 				if (!event) {
-					result.code = ETerminalInputBatchEncodeCode::UnsupportedKey;
-					return result;
+					return { ETerminalInputBatchEncodeCode::UnsupportedKey, {} };
 				}
 				const auto adapterResult = adapter.EncodeKey(*event);
 				if (!adapterResult || adapterResult->empty()) {
-					result.code = ETerminalInputBatchEncodeCode::UnsupportedKey;
-					return result;
+					return { ETerminalInputBatchEncodeCode::UnsupportedKey, {} };
 				}
 				encoded = *adapterResult;
 				break;
 			}
 			default:
-				return result;
+				return {};
 			}
-			if (!AppendBounded(result.bytes, encoded, m_limits.maximumEncodedBytes)) {
-				result.bytes.clear();
-				result.code = ETerminalInputBatchEncodeCode::ResourceExhausted;
-				return result;
+			if (!AppendBounded(bytes, encoded, m_limits.maximumEncodedBytes)) {
+				return { ETerminalInputBatchEncodeCode::ResourceExhausted, {} };
 			}
 		}
 	}
-	result.code = ETerminalInputBatchEncodeCode::Succeeded;
-	return result;
+	return { ETerminalInputBatchEncodeCode::Succeeded, std::move(bytes) };
 }
 
-TerminalInputBatchCommitter::TerminalInputBatchCommitter(TerminalInputBatchLimits limits) noexcept
+TerminalInputBatchCommitter::TerminalInputBatchCommitter(const TerminalInputBatchLimits& limits) noexcept
 	: m_encoder(limits)
 {
 }
@@ -197,26 +189,22 @@ TerminalInputResult TerminalInputBatchCommitter::EncodeAndCommit(
 	std::chrono::steady_clock::time_point now,
 	const TerminalInputCommitSink& commit) const
 {
-	TerminalInputResult result;
 	if (batch.deadline != std::chrono::steady_clock::time_point{} && now >= batch.deadline) {
-		result.code = TerminalInputResultCode::DeadlineExceeded;
-		return result;
+		return { TerminalInputResultCode::DeadlineExceeded };
 	}
 	if (!commit) {
-		result.code = TerminalInputResultCode::NotRunning;
-		return result;
+		return { TerminalInputResultCode::NotRunning };
 	}
 	const auto encoded = m_encoder.Encode(batch, adapter, bracketedPaste);
 	if (!encoded.Succeeded()) {
-		result.code = MapEncodeCode(encoded.code);
-		return result;
+		return { MapEncodeCode(encoded.code) };
 	}
 	switch (commit(encoded.bytes)) {
-	case TerminalQueueInputResult::Accepted: result.code = TerminalInputResultCode::Accepted; break;
-	case TerminalQueueInputResult::QueueFull: result.code = TerminalInputResultCode::QueueFull; break;
-	case TerminalQueueInputResult::NotRunning: result.code = TerminalInputResultCode::NotRunning; break;
+	case TerminalQueueInputResult::Accepted: return { TerminalInputResultCode::Accepted };
+	case TerminalQueueInputResult::QueueFull: return { TerminalInputResultCode::QueueFull };
+	case TerminalQueueInputResult::NotRunning: return { TerminalInputResultCode::NotRunning };
 	}
-	return result;
+	return { TerminalInputResultCode::NotRunning };
 }
 
 } // namespace terminal

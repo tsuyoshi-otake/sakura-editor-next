@@ -56,29 +56,47 @@ enum class CallerFamily {
 };
 
 struct DirectImplementation {
-	std::string name;
-	std::string family;
-	std::string isa;
-	CpuDispatch::FindUtf16Function crOrLf;
-	CpuDispatch::FindUtf16Function markdown;
-	CpuDispatch::FindUtf16CharFunction findChar;
+	const std::string name;
+	const std::string family;
+	const std::string isa;
+	const CpuDispatch::FindUtf16Function crOrLf;
+	const CpuDispatch::FindUtf16Function markdown;
+	const CpuDispatch::FindUtf16CharFunction findChar;
 };
 
 struct DirectCase {
-	std::string group;
-	std::string scenario;
-	std::size_t length{};
-	std::size_t alignment{};
-	bool streaming{};
+	const std::string group;
+	const std::string scenario;
+	const std::size_t length{};
+	const std::size_t alignment{};
+	const bool streaming{};
 };
 
-struct CallerCase {
-	CallerFamily family{};
-	std::string corpus;
-	std::wstring text;
-	std::wstring language;
-	std::wstring pattern;
-	int start{};
+class CallerCase final {
+public:
+	CallerCase(CallerFamily family, std::string corpus, std::wstring text,
+		std::wstring language = {}, std::wstring pattern = {}, int start = 0)
+		: m_family(family), m_corpus(std::move(corpus)), m_text(std::move(text)),
+		  m_language(std::move(language)), m_pattern(std::move(pattern)), m_start(start) {}
+
+	[[nodiscard]] CallerCase ForHighlight(std::wstring language) const
+	{
+		return { CallerFamily::MarkdownHighlight, m_corpus + "_highlight", m_text, std::move(language) };
+	}
+	[[nodiscard]] CallerFamily Family() const noexcept { return m_family; }
+	[[nodiscard]] const std::string& Corpus() const noexcept { return m_corpus; }
+	[[nodiscard]] const std::wstring& Text() const noexcept { return m_text; }
+	[[nodiscard]] const std::wstring& Language() const noexcept { return m_language; }
+	[[nodiscard]] const std::wstring& Pattern() const noexcept { return m_pattern; }
+	[[nodiscard]] int Start() const noexcept { return m_start; }
+
+private:
+	CallerFamily m_family;
+	std::string m_corpus;
+	std::wstring m_text;
+	std::wstring m_language;
+	std::wstring m_pattern;
+	int m_start;
 };
 
 class JsonlWriter final {
@@ -623,11 +641,10 @@ std::vector<CallerCase> MakeCallerCases(bool histogramScale)
 
 	const std::size_t parseCount = cases.size();
 	for (std::size_t index = 0; index < parseCount; ++index) {
-		const std::wstring language = cases[index].corpus == "jsonc_minified" ? L"json"
-			: cases[index].corpus == "source_minified" ? L"cpp"
-			: cases[index].corpus == "plain_minified" ? L"plain" : L"markdown";
-		cases.push_back({CallerFamily::MarkdownHighlight,
-			cases[index].corpus + "_highlight", cases[index].text, language});
+		const std::wstring language = cases[index].Corpus() == "jsonc_minified" ? L"json"
+			: cases[index].Corpus() == "source_minified" ? L"cpp"
+			: cases[index].Corpus() == "plain_minified" ? L"plain" : L"markdown";
+		cases.push_back(cases[index].ForHighlight(language));
 	}
 
 	auto addSearch = [&](std::string name, std::wstring text,
@@ -668,37 +685,37 @@ std::vector<CallerCase> MakeCallerCases(bool histogramScale)
 
 std::uint64_t DigestMarkdown(const markdown::Document& document) noexcept
 {
-	std::uint64_t hash = Mix(0U, static_cast<std::uint64_t>(document.completion));
-	hash = Mix(hash, document.blocks.size());
-	for (const auto& block : document.blocks) {
-		hash = Mix(hash, static_cast<std::uint64_t>(block.kind));
-		hash = Mix(hash, block.text.size());
-		hash = Mix(hash, block.inlineSpans.size());
-		hash = Mix(hash, block.tableRows.size());
+	std::uint64_t hash = Mix(0U, static_cast<std::uint64_t>(document.Completion()));
+	hash = Mix(hash, document.Blocks().size());
+	for (const auto& block : document.Blocks()) {
+		hash = Mix(hash, static_cast<std::uint64_t>(block.Kind()));
+		hash = Mix(hash, block.Text().size());
+		hash = Mix(hash, block.InlineSpans().size());
+		hash = Mix(hash, block.TableRows().size());
 	}
 	return hash;
 }
 
 std::uint64_t RunCallerOnce(const CallerCase& testCase, CSearchStringPattern* searchPattern)
 {
-	switch (testCase.family) {
+	switch (testCase.Family()) {
 	case CallerFamily::MarkdownParse:
-		return DigestMarkdown(markdown::ParseMarkdown(testCase.text));
+		return DigestMarkdown(markdown::ParseMarkdown(testCase.Text()));
 	case CallerFamily::MarkdownHighlight: {
 		const auto result = markdown::HighlightMarkdownCode(
-			testCase.language, testCase.text, 4096U);
-		std::uint64_t hash = Mix(0U, result.tokens.size());
-		hash = Mix(hash, result.scannedLength);
-		hash = Mix(hash, result.workUnits);
-		hash = Mix(hash, static_cast<std::uint64_t>(result.terminalState));
+			testCase.Language(), testCase.Text(), 4096U);
+		std::uint64_t hash = Mix(0U, result.Tokens().size());
+		hash = Mix(hash, result.ScannedLength());
+		hash = Mix(hash, result.WorkUnits());
+		hash = Mix(hash, static_cast<std::uint64_t>(result.TerminalState()));
 		return hash;
 	}
 	default: {
 		const wchar_t* const result = CSearchAgent::SearchString(
-			testCase.text.data(), static_cast<int>(testCase.text.size()),
-			testCase.start, *searchPattern);
+			testCase.Text().data(), static_cast<int>(testCase.Text().size()),
+			testCase.Start(), *searchPattern);
 		return result == nullptr ? (std::numeric_limits<std::uint64_t>::max)()
-			: static_cast<std::uint64_t>(result - testCase.text.data());
+			: static_cast<std::uint64_t>(result - testCase.Text().data());
 	}
 	}
 }
@@ -752,9 +769,9 @@ void RunCaller(JsonlWriter& writer, std::uint64_t runId, const LARGE_INTEGER& fr
 		SSearchOption option(false, true, false);
 		CSearchStringPattern pattern;
 		CSearchStringPattern* patternPointer = nullptr;
-		if (testCase.family == CallerFamily::Search) {
-			if (!pattern.SetPattern(nullptr, testCase.pattern.data(),
-				testCase.pattern.size(), option, nullptr)) {
+		if (testCase.Family() == CallerFamily::Search) {
+			if (!pattern.SetPattern(nullptr, testCase.Pattern().data(),
+				testCase.Pattern().size(), option, nullptr)) {
 				throw std::runtime_error("cannot compile generated search pattern");
 			}
 			patternPointer = &pattern;
@@ -772,14 +789,14 @@ void RunCaller(JsonlWriter& writer, std::uint64_t runId, const LARGE_INTEGER& fr
 		line << std::setprecision(17)
 			<< "{\"kind\":\"caller_sample\",\"run_id\":" << runId
 			<< ",\"sample_order\":" << sampleOrder++
-			<< ",\"family\":\"" << CallerFamilyName(testCase.family)
-			<< "\",\"corpus\":\"" << testCase.corpus
+			<< ",\"family\":\"" << CallerFamilyName(testCase.Family())
+			<< "\",\"corpus\":\"" << testCase.Corpus()
 			<< "\",\"backend\":\"" << dispatch.utf16Backend
 			<< "\",\"selected_isa\":\"" << CpuDispatch::GetIsaName(dispatch.isa)
 			<< "\",\"crlf_isa\":\"" << CpuDispatch::GetIsaName(dispatch.utf16CrOrLfIsa)
 			<< "\",\"markdown_isa\":\"" << CpuDispatch::GetIsaName(dispatch.utf16MarkdownIsa)
 			<< "\",\"find_char_isa\":\"" << CpuDispatch::GetIsaName(dispatch.utf16FindCharIsa)
-			<< "\",\"length\":" << testCase.text.size()
+			<< "\",\"length\":" << testCase.Text().size()
 			<< ",\"iterations\":" << iterations
 			<< ",\"duration_ticks\":" << ticks
 			<< ",\"ns_per_iteration\":" << nanoseconds
@@ -799,13 +816,13 @@ void RunHistogramCorpus()
 	#else
 	const auto cases = MakeCallerCases(true);
 	for (const CallerCase& testCase : cases) {
-		Utf16BenchmarkTelemetry::SetCorpusLabel(testCase.corpus);
+		Utf16BenchmarkTelemetry::SetCorpusLabel(testCase.Corpus());
 		SSearchOption option(false, true, false);
 		CSearchStringPattern pattern;
 		CSearchStringPattern* patternPointer = nullptr;
-		if (testCase.family == CallerFamily::Search) {
-			if (!pattern.SetPattern(nullptr, testCase.pattern.data(),
-				testCase.pattern.size(), option, nullptr)) {
+		if (testCase.Family() == CallerFamily::Search) {
+			if (!pattern.SetPattern(nullptr, testCase.Pattern().data(),
+				testCase.Pattern().size(), option, nullptr)) {
 				throw std::runtime_error("cannot compile generated histogram search pattern");
 			}
 			patternPointer = &pattern;

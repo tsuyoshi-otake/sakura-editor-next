@@ -49,7 +49,8 @@ public:
 	//! Empty exactly when the row is a separator.
 	[[nodiscard]] std::string_view CommandId() const noexcept { return m_commandId; }
 
-	[[nodiscard]] bool operator==(const ExplorerContextMenuRow&) const = default;
+	[[nodiscard]]
+	friend bool operator==(const ExplorerContextMenuRow&, const ExplorerContextMenuRow&) = default;
 
 private:
 	ExplorerContextMenuRow(EExplorerContextMenuRowKind kind, std::string_view commandId) noexcept

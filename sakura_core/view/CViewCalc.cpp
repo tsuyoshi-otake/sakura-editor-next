@@ -17,9 +17,9 @@ CLayoutInt CViewCalc::GetTabSpace() const
 	return m_pOwner->m_pcEditDoc->m_cLayoutMgr.GetTabSpace();
 }
 
-CTsvModeInfo& CViewCalc::GetTsvMode() const
+const CTsvModeInfo& CViewCalc::GetTsvMode() const
 {
-	return m_pOwner->m_pcEditDoc->m_cLayoutMgr.m_tsvInfo;
+	return m_pOwner->m_pcEditDoc->m_cLayoutMgr.TabStops();
 }
 
 CPixelXInt CViewCalc::GetCharSpacing() const

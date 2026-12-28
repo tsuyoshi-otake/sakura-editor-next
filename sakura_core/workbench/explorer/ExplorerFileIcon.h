@@ -22,13 +22,13 @@ namespace workbench::explorer {
 namespace detail {
 
 struct FileNameIcon {
-	std::wstring_view name;
-	std::wstring_view icon;
+	const std::wstring_view name;
+	const std::wstring_view icon;
 };
 
 struct FileExtensionIcon {
-	std::wstring_view extension; // without a leading dot
-	std::wstring_view icon;
+	const std::wstring_view extension; // without a leading dot
+	const std::wstring_view icon;
 };
 
 //! Exact file-name hits, compared case-insensitively.

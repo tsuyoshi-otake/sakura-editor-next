@@ -6,13 +6,16 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "theme/CThemeService.h"
 #include "window/CWnd.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 //! One rendered row of a side-by-side diff.
@@ -22,26 +25,45 @@
 //! subtree. The composition root translates one into the other.
 struct SDiffSurfaceRow final {
 	//! True when the row belongs to a changed region on either side.
-	bool changed = false;
+	const bool changed = false;
 	//! 1-based original line number, or 0 when the original side has no line here.
-	int originalLineNumber = 0;
+	const int originalLineNumber = 0;
 	//! 1-based modified line number, or 0 when the modified side has no line here.
-	int modifiedLineNumber = 0;
+	const int modifiedLineNumber = 0;
 };
 
 //! Everything the surface needs to render one comparison.
 struct SDiffSurfaceContent final {
-	//! Editor title, built the same way VS Code builds it: `name (left ↔ right)`.
-	std::wstring title;
-	//! Column captions, e.g. `HEAD` and `Working Tree`.
-	std::wstring originalLabel;
-	std::wstring modifiedLabel;
-	std::vector<std::wstring> originalLines;
-	std::vector<std::wstring> modifiedLines;
-	std::vector<SDiffSurfaceRow> rows;
-	//! True when the line-diff computation stopped at its bound, so the rendered
-	//! alignment is a truncated approximation rather than the complete diff.
-	bool truncated = false;
+	//! Transfer both sides and the matching alignment as one comparison.
+	SDiffSurfaceContent() = default;
+	SDiffSurfaceContent(std::wstring title, std::wstring originalLabel, std::wstring modifiedLabel,
+		std::vector<std::wstring> originalLines, std::vector<std::wstring> modifiedLines,
+		std::vector<SDiffSurfaceRow> rows, bool truncated = false) noexcept
+		: m_title(std::move(title)), m_originalLabel(std::move(originalLabel)), m_modifiedLabel(std::move(modifiedLabel)),
+		  m_originalLines(std::move(originalLines)), m_modifiedLines(std::move(modifiedLines)),
+		  m_rows(std::move(rows)), m_truncated(truncated) {}
+	SDiffSurfaceContent(const SDiffSurfaceContent&) = delete;
+	SDiffSurfaceContent& operator=(const SDiffSurfaceContent&) = delete;
+	SDiffSurfaceContent(SDiffSurfaceContent&&) noexcept = default;
+	SDiffSurfaceContent& operator=(SDiffSurfaceContent&&) noexcept = default;
+
+	[[nodiscard]] const auto& Title() const noexcept { return m_title; }
+	[[nodiscard]] const auto& OriginalLabel() const noexcept { return m_originalLabel; }
+	[[nodiscard]] const auto& ModifiedLabel() const noexcept { return m_modifiedLabel; }
+	[[nodiscard]] const auto& OriginalLines() const noexcept { return m_originalLines; }
+	[[nodiscard]] const auto& ModifiedLines() const noexcept { return m_modifiedLines; }
+	[[nodiscard]] const auto& Rows() const noexcept { return m_rows; }
+	//! True when the bounded diff stopped before the complete alignment was known.
+	[[nodiscard]] bool Truncated() const noexcept { return m_truncated; }
+
+private:
+	std::wstring m_title;
+	std::wstring m_originalLabel;
+	std::wstring m_modifiedLabel;
+	std::vector<std::wstring> m_originalLines;
+	std::vector<std::wstring> m_modifiedLines;
+	std::vector<SDiffSurfaceRow> m_rows;
+	bool m_truncated = false;
 };
 
 //! Typed, native side-by-side diff surface.
@@ -73,7 +95,7 @@ public:
 	CDiffSurface(const CDiffSurface&) = delete;
 	CDiffSurface& operator=(const CDiffSurface&) = delete;
 
-	HWND Open(HINSTANCE hInstance, HWND hwndParent);
+	cxx::WindowMessage::Handle Open(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);
 	void Destroy() noexcept;
 	void Layout(const RECT& bounds, unsigned int dpi);
 	void Show() noexcept;
@@ -83,11 +105,11 @@ public:
 
 	void ShowDiff(SDiffSurfaceContent content);
 	void ClearDiff();
-	[[nodiscard]] bool HasDiff() const noexcept { return m_hasContent; }
+	[[nodiscard]] bool HasDiff() const noexcept { return m_content.has_value(); }
 	//! True when at least one row is selected.
 	[[nodiscard]] bool HasSelection() const noexcept;
 	//!
-	//! @brief The selected rows, as inclusive indices into `SDiffSurfaceContent::rows`.
+	//! @brief The selected rows, as inclusive indices into `SDiffSurfaceContent::Rows()`.
 	//!
 	//! False when nothing is selected, and then neither output is written.
 	//!
@@ -104,11 +126,11 @@ public:
 	//! caller that kept its own copy could describe a comparison the screen has
 	//! already replaced.
 	//!
-	[[nodiscard]] const SDiffSurfaceContent& Content() const noexcept { return m_content; }
-	[[nodiscard]] const std::wstring& Title() const noexcept { return m_content.title; }
+	[[nodiscard]] const SDiffSurfaceContent& Content() const noexcept;
+	[[nodiscard]] const std::wstring& Title() const noexcept { return Content().Title(); }
 	void SetOnCloseRequested(CloseRequestedCallback callback);
 
-	LRESULT DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) override;
+	LRESULT DispatchEvent(cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp) override;
 
 private:
 	static constexpr int kCloseButtonId = 0x5201;
@@ -142,9 +164,9 @@ private:
 
 	const Host m_host;
 	workbench::rendering::CGdiBackBuffer m_buffer;
-	SDiffSurfaceContent m_content;
+	std::optional<SDiffSurfaceContent> m_content;
 	CloseRequestedCallback m_onCloseRequested;
-	HWND m_hwndClose = nullptr;
+	cxx::WindowMessage::Handle m_hwndClose = nullptr;
 	HFONT m_font = nullptr;
 	HFONT m_boldFont = nullptr;
 	//! Fixed-pitch text uses the `Editor` font role, exactly as the diff editor does upstream.
@@ -152,7 +174,6 @@ private:
 	HFONT m_codiconFont = nullptr;
 	int m_codiconFontHeight = 0;
 	int m_rowHeight = 0;
-	bool m_hasContent = false;
 	bool m_focused = false;
 	int m_scrollOffset = 0;
 	int m_contentHeight = 0;

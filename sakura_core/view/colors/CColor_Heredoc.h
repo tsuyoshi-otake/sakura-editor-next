@@ -14,15 +14,14 @@
 class CColor_Heredoc final : public CColorStrategy{
 public:
 	EColorIndexType GetStrategyColor() const override{ return COLORIDX_HEREDOC; }
-	CLayoutColorInfo* GetStrategyColorInfo() const override;
+	std::unique_ptr<CLayoutColorInfo> GetStrategyColorInfo() const override;
 	void InitStrategyStatus() override{ m_nCOMMENTEND = 0; }
 	void SetStrategyColorInfo(const CLayoutColorInfo*) override;
 	bool BeginColor(const CStringRef& cStr, int nPos) override;
-	bool Disp() const override{ return m_pTypeData->m_ColorInfoArr[COLORIDX_HEREDOC].m_bDisp; }
+	bool Disp() const override{ return m_pTypeData->Syntax().Colors()[COLORIDX_HEREDOC].Visible(); }
 	bool EndColor(const CStringRef& cStr, int nPos) override;
 private:
 	std::wstring	m_id;
-	LPCWSTR			m_pszId = nullptr;
 	size_t			m_nSize = 0;
 	size_t			m_nCOMMENTEND = 0;
 };

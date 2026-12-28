@@ -6,6 +6,7 @@
  */
 
 #include "pch.h"
+#include "TestSubscription.h"
 
 #include "config/BuiltinConfigurationDescriptors.h"
 #include "config/CConfigurationNetworkPolicy.h"
@@ -42,7 +43,7 @@ ConfigurationTarget WorkspaceTarget()
 {
 	auto uri = platform::uri::Uri::Parse(L"file:///C:/network-test");
 	EXPECT_TRUE(uri);
-	return { std::wstring(kProfileId), std::move(*uri.value), std::nullopt, std::nullopt };
+	return { std::wstring(kProfileId), std::move(uri).TakeValue(), std::nullopt, std::nullopt };
 }
 
 CConfigurationService Service()
@@ -65,8 +66,8 @@ TEST(ConfigurationNetworkPolicy, ReturnsSafeDefaultsForOneProfile)
 	EXPECT_TRUE(result.snapshot->noProxy.empty());
 	EXPECT_TRUE(result.snapshot->proxyStrictSSL);
 	EXPECT_TRUE(result.snapshot->systemCertificates);
-	ASSERT_TRUE(result.snapshot->requestLimits.timeout.has_value());
-	EXPECT_EQ(std::chrono::seconds(30), *result.snapshot->requestLimits.timeout);
+	ASSERT_TRUE(result.snapshot->requestLimits.Timeout().has_value());
+	EXPECT_EQ(std::chrono::seconds(30), *result.snapshot->requestLimits.Timeout());
 }
 
 // Regression test: the Default profile's selected user-data identity is the literal
@@ -106,8 +107,8 @@ TEST(ConfigurationNetworkPolicy, UsesProfileOverridesAndNeverReadsWorkspaceSourc
 	ASSERT_EQ(2U, result.snapshot->noProxy.size());
 	EXPECT_FALSE(result.snapshot->proxyStrictSSL);
 	EXPECT_FALSE(result.snapshot->systemCertificates);
-	ASSERT_TRUE(result.snapshot->requestLimits.timeout.has_value());
-	EXPECT_EQ(std::chrono::seconds(45), *result.snapshot->requestLimits.timeout);
+	ASSERT_TRUE(result.snapshot->requestLimits.Timeout().has_value());
+	EXPECT_EQ(std::chrono::seconds(45), *result.snapshot->requestLimits.Timeout());
 
 	const auto workspaceUpdate = service.Update({
 		{ EConfigurationScope::Workspace, WorkspaceTarget(), "workspace-settings", 0 },
@@ -126,7 +127,7 @@ TEST(ConfigurationNetworkPolicy, RejectsInvalidValuesAtomicallyAndPreservesLastV
 	CConfigurationNetworkPolicy policy(service, std::wstring(kProfileId));
 	ASSERT_TRUE(policy.Snapshot());
 	int notifications = 0;
-	auto subscription = service.Subscribe([&](const auto&) { ++notifications; });
+	auto subscription = test_support::Observe(service, [&](const auto&) { ++notifications; });
 
 	EXPECT_EQ(EConfigurationOutcome::InvalidValue, service.ReplaceSource({ source, {
 		{ "http.timeout", ConfigurationValue(100) },
@@ -135,8 +136,8 @@ TEST(ConfigurationNetworkPolicy, RejectsInvalidValuesAtomicallyAndPreservesLastV
 	EXPECT_EQ(0, notifications);
 	const auto result = policy.Snapshot();
 	ASSERT_TRUE(result);
-	ASSERT_TRUE(result.snapshot->requestLimits.timeout.has_value());
-	EXPECT_EQ(std::chrono::seconds(40), *result.snapshot->requestLimits.timeout);
+	ASSERT_TRUE(result.snapshot->requestLimits.Timeout().has_value());
+	EXPECT_EQ(std::chrono::seconds(40), *result.snapshot->requestLimits.Timeout());
 	EXPECT_EQ(platform::request::EProxySupport::On, result.snapshot->proxySupport);
 
 	EXPECT_EQ(EConfigurationOutcome::InvalidValue, service.Update({ source, "http.proxy",

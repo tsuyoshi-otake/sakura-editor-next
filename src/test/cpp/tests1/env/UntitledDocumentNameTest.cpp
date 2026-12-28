@@ -11,11 +11,8 @@
 #include <string>
 
 #include "env/CAppNodeManager.h"
+#include "env/EditNodeFixture.h"
 #include "env/CFileNameManager.h"
-#include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
-
-#include "ShareDataTestSuite.hpp"
 
 namespace {
 
@@ -42,51 +39,34 @@ TEST(UntitledDocumentName, AnUnnumberedEditorKeepsTheBareName)
 	EXPECT_EQ(BaseName(), GetUntitledDocumentName(-1));
 }
 
-//! Owns the shared data once, and restores the node array around every test so
-//! one test's windows never leak into the next.
+//! Number allocation is a property of this node array alone. Each test
+//! owns an independent array without attaching to the live editor's mapping.
 class UntitledNumberAllocation : public ::testing::Test
 {
 protected:
-	static void SetUpTestSuite() { env::ShareDataTestSuite::SetUpShareData(); }
-	static void TearDownTestSuite() { env::ShareDataTestSuite::TearDownShareData(); }
-
-	void SetUp() override
-	{
-		nodes = &GetDllShareData().m_sNodes;
-		saved = *nodes;
-		nodes->m_nEditArrNum = 0;
-	}
-
-	void TearDown() override { *nodes = saved; }
-
 	//! Adds an untitled editor holding @a nNumber.
-	EditNode& AddUntitled(int nNumber)
+	const EditNode& AddUntitled(int nNumber)
 	{
-		EditNode& node = nodes->m_pEditArr[nodes->m_nEditArrNum++];
-		node = EditNode{};
-		node.m_nId = nNumber;
-		node.m_szFilePath[0] = 0;
-		return node;
+		return EditNodeFixture::Append(nodes, EditNodeFixture::Node(nullptr, 0, 0, nNumber));
 	}
 
 	//! Adds a saved editor, which owns a path and therefore no untitled number.
-	EditNode& AddSaved(int nNumber)
+	void AddSaved(int nNumber)
 	{
-		EditNode& node = AddUntitled(nNumber);
-		wcscpy_s(node.m_szFilePath, L"C:/work/saved.txt");
-		return node;
+		auto node = EditNodeFixture::Node(nullptr, 0, 0, nNumber);
+		EXPECT_TRUE(node.UpdateTabDetails(L"", L"C:/work/saved.txt", false));
+		EditNodeFixture::Append(nodes, node);
 	}
 
-	SShare_Nodes* nodes = nullptr;
-	SShare_Nodes saved{};
+	SShare_Nodes nodes{};
 };
 
 TEST_F(UntitledNumberAllocation, AnOpenUntitledEditorOwnsItsNumber)
 {
 	AddUntitled(1);
 
-	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(1, nullptr));
-	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(2, nullptr));
+	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(nodes, 1, nullptr));
+	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(nodes, 2, nullptr));
 }
 
 TEST_F(UntitledNumberAllocation, ClosingTheLowestEditorFreesItsNumberAgain)
@@ -95,9 +75,9 @@ TEST_F(UntitledNumberAllocation, ClosingTheLowestEditorFreesItsNumberAgain)
 	//	Untitled-2 stays open makes the next new file Untitled-1, not Untitled-3.
 	AddUntitled(2);
 
-	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(1, nullptr));
-	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(2, nullptr));
-	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(3, nullptr));
+	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(nodes, 1, nullptr));
+	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(nodes, 2, nullptr));
+	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(nodes, 3, nullptr));
 }
 
 TEST_F(UntitledNumberAllocation, ASavedEditorNoLongerHoldsItsNumber)
@@ -106,17 +86,17 @@ TEST_F(UntitledNumberAllocation, ASavedEditorNoLongerHoldsItsNumber)
 	//	to carry goes back into the pool.
 	AddSaved(1);
 
-	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(1, nullptr));
+	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(nodes, 1, nullptr));
 }
 
 TEST_F(UntitledNumberAllocation, AnEditorDoesNotBlockTheNumberItAlreadyHolds)
 {
 	//	The excluded node is the one asking. Without the exclusion an open editor
 	//	would find its own number taken and rename itself on every query.
-	EditNode& self = AddUntitled(1);
+	const EditNode& self = AddUntitled(1);
 
-	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(1, &self));
-	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(1, nullptr));
+	EXPECT_TRUE(CAppNodeManager::IsUntitledNumberFree(nodes, 1, &self));
+	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(nodes, 1, nullptr));
 }
 
 TEST_F(UntitledNumberAllocation, TheFirstGapIsTheNumberTheNextEditorTakes)
@@ -126,10 +106,33 @@ TEST_F(UntitledNumberAllocation, TheFirstGapIsTheNumberTheNextEditorTakes)
 	AddSaved(2);
 
 	int nNumber = 1;
-	while (!CAppNodeManager::IsUntitledNumberFree(nNumber, nullptr)) {
+	while (!CAppNodeManager::IsUntitledNumberFree(nodes, nNumber, nullptr)) {
 		nNumber++;
 	}
 	EXPECT_EQ(2, nNumber);
+	EXPECT_EQ(nNumber, CAppNodeManager::LowestFreeUntitledNumber(nodes, nullptr));
+}
+
+TEST_F(UntitledNumberAllocation, FullListAndExcludedEditorMatchTheFirstGap)
+{
+	for (int number = 1; number <= MAX_EDITWINDOWS; ++number) AddUntitled(number);
+	EXPECT_EQ(MAX_EDITWINDOWS + 1, CAppNodeManager::LowestFreeUntitledNumber(nodes, nullptr));
+	const auto& requester = *nodes.At(MAX_EDITWINDOWS / 2);
+	EXPECT_EQ(requester.GetId(), CAppNodeManager::LowestFreeUntitledNumber(nodes, &requester));
+	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(nodes, requester.GetId(), nullptr));
+}
+
+TEST_F(UntitledNumberAllocation, DuplicatesInvalidIdsAndSavedFilesCannotHideTheFirstGap)
+{
+	AddUntitled(-1);
+	AddUntitled(0);
+	AddUntitled(1);
+	AddUntitled(1);
+	AddSaved(2);
+	AddUntitled(MAX_EDITWINDOWS + 9);
+	EXPECT_EQ(2, CAppNodeManager::LowestFreeUntitledNumber(nodes, nullptr));
+	EXPECT_EQ(2, CAppNodeManager::LowestFreeUntitledNumber(nodes, nodes.At(2)));
+	EXPECT_FALSE(CAppNodeManager::IsUntitledNumberFree(nodes, MAX_EDITWINDOWS + 9, nullptr));
 }
 
 } // namespace

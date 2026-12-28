@@ -6,7 +6,11 @@
 */
 #include "StdAfx.h"
 #include "platform/controlipc/ControlStorageRpc.h"
+#include "platform/controlipc/ControlRpcDispatch.h"
 
+#include <algorithm>
+#include <iterator>
+#include <numeric>
 #include <type_traits>
 #include <utility>
 
@@ -92,73 +96,87 @@ bool IsStatus(std::uint8_t value) noexcept { return value <= static_cast<std::ui
 bool AppendAddress(std::vector<std::uint8_t>& bytes, const storage::StorageAddress& address)
 {
 	if (!address.IsValid()) return false;
-	Append<std::uint8_t>(bytes, static_cast<std::uint8_t>(address.scope));
-	return AppendString(bytes, address.scopeId) && AppendString(bytes, address.owner) && AppendString(bytes, address.key);
+	Append<std::uint8_t>(bytes, static_cast<std::uint8_t>(address.Scope()));
+	return AppendString(bytes, address.ScopeId()) && AppendString(bytes, address.Owner()) && AppendString(bytes, address.Key());
 }
 
 bool ReadAddress(std::span<const std::uint8_t> bytes, std::size_t& offset, storage::StorageAddress& address)
 {
 	std::uint8_t scope = 0;
 	if (!Read(bytes, offset, scope) || !IsScope(scope)) return false;
-	address.scope = static_cast<storage::EStorageScope>(scope);
-	return ReadString(bytes, offset, address.scopeId) && ReadString(bytes, offset, address.owner) &&
-		ReadString(bytes, offset, address.key) && address.IsValid();
+	std::string scopeId, owner, key;
+	if (!ReadString(bytes, offset, scopeId) || !ReadString(bytes, offset, owner) ||
+		!ReadString(bytes, offset, key)) return false;
+	storage::StorageAddress decoded{ static_cast<storage::EStorageScope>(scope), std::move(scopeId), std::move(owner), std::move(key) };
+	if (!decoded.IsValid()) return false;
+	address = std::move(decoded);
+	return true;
 }
 
 bool AppendEntry(std::vector<std::uint8_t>& bytes, const storage::StorageEntry& entry)
 {
-	return AppendAddress(bytes, entry.address) && IsTarget(static_cast<std::uint8_t>(entry.target)) &&
-		(Append<std::uint8_t>(bytes, static_cast<std::uint8_t>(entry.target)), true) && AppendString(bytes, entry.value) &&
-		(Append<std::uint64_t>(bytes, entry.revision), bytes.size() <= kMaximumPayloadBytes);
+	const auto target = static_cast<std::uint8_t>(entry.Target());
+	if (!AppendAddress(bytes, entry.Address()) || !IsTarget(target)) return false;
+	Append<std::uint8_t>(bytes, target);
+	if (!AppendString(bytes, entry.Value())) return false;
+	Append<std::uint64_t>(bytes, entry.Revision());
+	return bytes.size() <= kMaximumPayloadBytes;
 }
 
 bool ReadEntry(std::span<const std::uint8_t> bytes, std::size_t& offset, storage::StorageEntry& entry)
 {
-	std::uint8_t target = 0;
-	return ReadAddress(bytes, offset, entry.address) && Read(bytes, offset, target) && IsTarget(target) &&
-		ReadString(bytes, offset, entry.value) && Read(bytes, offset, entry.revision) &&
-		((entry.target = static_cast<storage::EStorageTarget>(target)), true);
+	storage::StorageAddress address;
+	std::uint8_t target{};
+	std::string value;
+	std::uint64_t revision{};
+	if (!ReadAddress(bytes, offset, address) || !Read(bytes, offset, target) || !IsTarget(target) ||
+		!ReadString(bytes, offset, value) || !Read(bytes, offset, revision)) return false;
+	entry = { std::move(address), static_cast<storage::EStorageTarget>(target), std::move(value), revision };
+	return true;
 }
 
 bool AppendBatch(std::vector<std::uint8_t>& bytes, const storage::StorageChangeBatch& batch)
 {
-	if (batch.changes.size() > kControlStorageRpcMaximumItems) return false;
-	Append<std::uint64_t>(bytes, batch.generation); Append<std::uint64_t>(bytes, batch.baseRevision); Append<std::uint64_t>(bytes, batch.revision);
-	Append<std::uint32_t>(bytes, static_cast<std::uint32_t>(batch.changes.size()));
-	for (const auto& change : batch.changes) {
-		if (!AppendAddress(bytes, change.address) || !IsTarget(static_cast<std::uint8_t>(change.target))) return false;
-		Append<std::uint8_t>(bytes, static_cast<std::uint8_t>(change.target));
-		Append<std::uint8_t>(bytes, change.entry ? 1 : 0);
-		if (change.entry && !AppendEntry(bytes, *change.entry)) return false;
+	if (batch.Changes().size() > kControlStorageRpcMaximumItems) return false;
+	Append<std::uint64_t>(bytes, batch.Generation()); Append<std::uint64_t>(bytes, batch.BaseRevision()); Append<std::uint64_t>(bytes, batch.Revision());
+	Append<std::uint32_t>(bytes, static_cast<std::uint32_t>(batch.Changes().size()));
+	for (const auto& change : batch.Changes()) {
+		if (!AppendAddress(bytes, change.Address()) || !IsTarget(static_cast<std::uint8_t>(change.Target()))) return false;
+		Append<std::uint8_t>(bytes, static_cast<std::uint8_t>(change.Target()));
+		Append<std::uint8_t>(bytes, change.Entry() ? 1 : 0);
+		if (change.Entry() && !AppendEntry(bytes, *change.Entry())) return false;
 	}
 	return bytes.size() <= kMaximumPayloadBytes;
 }
 
 bool ReadBatch(std::span<const std::uint8_t> bytes, std::size_t& offset, storage::StorageChangeBatch& batch)
 {
+	std::uint64_t generation{}, baseRevision{}, revision{};
 	std::uint32_t count = 0;
-	if (!Read(bytes, offset, batch.generation) || !Read(bytes, offset, batch.baseRevision) || !Read(bytes, offset, batch.revision) ||
+	if (!Read(bytes, offset, generation) || !Read(bytes, offset, baseRevision) || !Read(bytes, offset, revision) ||
 		!Read(bytes, offset, count) || count > kControlStorageRpcMaximumItems) return false;
-	batch.changes.reserve(count);
+	std::vector<storage::StorageChange> changes;
+	changes.reserve(count);
 	for (std::uint32_t i = 0; i < count; ++i) {
-		storage::StorageChange change;
-		std::uint8_t target = 0, hasEntry = 0;
-		if (!ReadAddress(bytes, offset, change.address) || !Read(bytes, offset, target) || !IsTarget(target) || !Read(bytes, offset, hasEntry) || hasEntry > 1) return false;
-		change.target = static_cast<storage::EStorageTarget>(target);
+		storage::StorageAddress address;
+		std::uint8_t target{}, hasEntry{};
+		if (!ReadAddress(bytes, offset, address) || !Read(bytes, offset, target) || !IsTarget(target) ||
+			!Read(bytes, offset, hasEntry) || hasEntry > 1) return false;
+		const auto storageTarget = static_cast<storage::EStorageTarget>(target);
+		std::optional<storage::StorageEntry> entry;
 		if (hasEntry) {
-			storage::StorageEntry entry;
-			if (!ReadEntry(bytes, offset, entry)) return false;
-			change.entry = std::move(entry);
+			if (!ReadEntry(bytes, offset, entry.emplace())) return false;
 		}
-		batch.changes.push_back(std::move(change));
+		changes.emplace_back(std::move(address), storageTarget, std::move(entry));
 	}
+	batch = { generation, baseRevision, revision, std::move(changes) };
 	return true;
 }
 
 const ControlIpcField* FindUnique(const ControlIpcFields& fields, EControlIpcFieldTag tag)
 {
 	const ControlIpcField* found = nullptr;
-	for (const auto& field : fields) if (field.tag == static_cast<std::uint16_t>(tag)) {
+	for (const auto& field : fields) if (field.Tag() == static_cast<std::uint16_t>(tag)) {
 		if (found) return nullptr;
 		found = &field;
 	}
@@ -167,9 +185,9 @@ const ControlIpcField* FindUnique(const ControlIpcFields& fields, EControlIpcFie
 
 bool HasDuplicate(const ControlIpcFields& fields, EControlIpcFieldTag tag) noexcept
 {
-	std::size_t count = 0;
-	for (const auto& field : fields) if (field.tag == static_cast<std::uint16_t>(tag) && ++count > 1) return true;
-	return false;
+	const auto matches = [tag](const auto& field) { return field.Tag() == static_cast<std::uint16_t>(tag); };
+	const auto first = std::find_if(fields.begin(), fields.end(), matches);
+	return first != fields.end() && std::any_of(std::next(first), fields.end(), matches);
 }
 
 bool HasSucceededTerminalStatus(const ControlIpcFields& fields)
@@ -177,7 +195,7 @@ bool HasSucceededTerminalStatus(const ControlIpcFields& fields)
 	const auto* field = FindUnique(fields, EControlIpcFieldTag::TerminalStatus);
 	std::size_t offset = 0;
 	std::uint16_t status = 0;
-	return field && field->value.size() == sizeof(status) && Read(field->value, offset, status) &&
+	return field && field->Value().size() == sizeof(status) && Read(field->Value(), offset, status) &&
 		status == static_cast<std::uint16_t>(EControlIpcTerminalStatus::Succeeded);
 }
 
@@ -192,8 +210,8 @@ std::optional<ControlIpcFields> DecodeFields(std::span<const std::uint8_t> paylo
 {
 	if (payload.size() > kMaximumPayloadBytes) return std::nullopt;
 	auto decoded = DecodeControlIpcFields(payload);
-	if (decoded.outcome != EControlIpcFieldDecodeOutcome::Decoded) return std::nullopt;
-	return std::move(decoded.fields);
+	if (decoded.Outcome() != EControlIpcFieldDecodeOutcome::Decoded) return std::nullopt;
+	return std::move(decoded).TakeFields();
 }
 
 std::vector<std::uint8_t> U64(std::uint64_t value) { std::vector<std::uint8_t> out; out.reserve(8); Append(out, value); return out; }
@@ -201,7 +219,7 @@ std::vector<std::uint8_t> U64(std::uint64_t value) { std::vector<std::uint8_t> o
 ControlIpcFrame Response(const ControlIpcFrame& request, EControlIpcKind kind, std::vector<std::uint8_t> payload, std::uint64_t generation)
 {
 	return { { kControlIpcMajorVersion, kControlIpcMinorVersion, kind,
-		EControlIpcFlags::Response | EControlIpcFlags::Terminal, request.header.requestId, generation }, std::move(payload) };
+		EControlIpcFlags::Response | EControlIpcFlags::Terminal, request.Header().RequestId(), generation }, std::move(payload) };
 }
 
 } // namespace
@@ -226,12 +244,15 @@ std::optional<std::string> DecodeControlStorageHello(std::span<const std::uint8_
 
 std::optional<std::vector<std::uint8_t>> EncodeControlStorageSnapshotResponse(const storage::StorageSnapshot& snapshot)
 {
-	if (snapshot.entries.size() > kControlStorageRpcMaximumItems) return std::nullopt;
+	if (snapshot.Entries().size() > kControlStorageRpcMaximumItems) return std::nullopt;
 	std::vector<std::uint8_t> nested;
 	nested.reserve(20);
-	Append<std::uint64_t>(nested, snapshot.generation); Append<std::uint64_t>(nested, snapshot.revision);
-	Append<std::uint32_t>(nested, static_cast<std::uint32_t>(snapshot.entries.size()));
-	for (const auto& entry : snapshot.entries) if (!AppendEntry(nested, entry)) return std::nullopt;
+	Append<std::uint64_t>(nested, snapshot.Generation()); Append<std::uint64_t>(nested, snapshot.Revision());
+	Append<std::uint32_t>(nested, static_cast<std::uint32_t>(snapshot.Entries().size()));
+	const auto& entries = snapshot.Entries();
+	const bool encoded = std::accumulate(entries.begin(), entries.end(), true,
+		[&nested](bool ok, const auto& entry) { return ok && AppendEntry(nested, entry); });
+	if (!encoded) return std::nullopt;
 	ControlIpcFields fields{ SucceededTerminalStatusField(),
 		{ static_cast<std::uint16_t>(EControlIpcFieldTag::StorageSnapshot), std::move(nested) } };
 	return EncodeControlIpcFields(fields);
@@ -241,29 +262,34 @@ std::optional<storage::StorageSnapshot> DecodeControlStorageSnapshotResponse(std
 {
 	auto fields = DecodeFields(payload); if (!fields) return std::nullopt;
 	const auto* nested = FindUnique(*fields, EControlIpcFieldTag::StorageSnapshot);
-	if (!nested || !HasSucceededTerminalStatus(*fields) || nested->value.size() > kMaximumPayloadBytes) return std::nullopt;
-	storage::StorageSnapshot snapshot;
-	std::size_t offset = 0; std::uint32_t count = 0;
-	if (!Read(nested->value, offset, snapshot.generation) || !Read(nested->value, offset, snapshot.revision) || !Read(nested->value, offset, count) || count > kControlStorageRpcMaximumItems) return std::nullopt;
-	snapshot.entries.reserve(count);
-	for (std::uint32_t i = 0; i < count; ++i) { storage::StorageEntry entry; if (!ReadEntry(nested->value, offset, entry)) return std::nullopt; snapshot.entries.push_back(std::move(entry)); }
-	if (offset != nested->value.size()) return std::nullopt;
-	return snapshot;
+	if (!nested || !HasSucceededTerminalStatus(*fields) || nested->Value().size() > kMaximumPayloadBytes) return std::nullopt;
+	std::size_t offset{};
+	std::uint32_t count{};
+	std::uint64_t generation{}, revision{};
+	if (!Read(nested->Value(), offset, generation) || !Read(nested->Value(), offset, revision)
+		|| !Read(nested->Value(), offset, count) || count > kControlStorageRpcMaximumItems) return std::nullopt;
+	std::vector<storage::StorageEntry> entries;
+	entries.reserve(count);
+	for (std::uint32_t i = 0; i < count; ++i) {
+		if (!ReadEntry(nested->Value(), offset, entries.emplace_back())) return std::nullopt;
+	}
+	if (offset != nested->Value().size()) return std::nullopt;
+	return storage::StorageSnapshot{ generation, revision, std::move(entries) };
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeControlStorageApplyRequest(const storage::StorageMutationRequest& request)
 {
-	if (!IsValidExternalIdentifier(request.operationId) || request.mutations.empty() ||
-		request.mutations.size() > kControlStorageRpcMaximumItems) return std::nullopt;
-	std::vector<std::uint8_t> nested; Append<std::uint32_t>(nested, static_cast<std::uint32_t>(request.mutations.size()));
-	for (const auto& mutation : request.mutations) {
-		if (!AppendAddress(nested, mutation.address) || !IsTarget(static_cast<std::uint8_t>(mutation.target))) return std::nullopt;
-		Append<std::uint8_t>(nested, static_cast<std::uint8_t>(mutation.target)); Append<std::uint8_t>(nested, mutation.value ? 1 : 0);
-		if (mutation.value && !AppendString(nested, *mutation.value)) return std::nullopt;
+	if (!IsValidExternalIdentifier(request.OperationId()) || request.Mutations().empty() ||
+		request.Mutations().size() > kControlStorageRpcMaximumItems) return std::nullopt;
+	std::vector<std::uint8_t> nested; Append<std::uint32_t>(nested, static_cast<std::uint32_t>(request.Mutations().size()));
+	for (const auto& mutation : request.Mutations()) {
+		if (!AppendAddress(nested, mutation.Address()) || !IsTarget(static_cast<std::uint8_t>(mutation.Target()))) return std::nullopt;
+		Append<std::uint8_t>(nested, static_cast<std::uint8_t>(mutation.Target())); Append<std::uint8_t>(nested, mutation.Value() ? 1 : 0);
+		if (mutation.Value() && !AppendString(nested, *mutation.Value())) return std::nullopt;
 	}
 	ControlIpcFields fields{ { static_cast<std::uint16_t>(EControlIpcFieldTag::StorageMutation), std::move(nested) } };
-	if (!AddUtf8Field(fields, EControlIpcFieldTag::OperationId, request.operationId)) return std::nullopt;
-	if (request.expectedRevision) fields.push_back({ static_cast<std::uint16_t>(EControlIpcFieldTag::ExpectedRevision), U64(*request.expectedRevision) });
+	if (!AddUtf8Field(fields, EControlIpcFieldTag::OperationId, request.OperationId())) return std::nullopt;
+	if (request.ExpectedRevision()) fields.push_back({ static_cast<std::uint16_t>(EControlIpcFieldTag::ExpectedRevision), U64(*request.ExpectedRevision()) });
 	return EncodeControlIpcFields(fields);
 }
 
@@ -273,32 +299,40 @@ std::optional<storage::StorageMutationRequest> DecodeControlStorageApplyRequest(
 	const auto* nested = FindUnique(*fields, EControlIpcFieldTag::StorageMutation);
 	const auto* operation = FindUnique(*fields, EControlIpcFieldTag::OperationId);
 	const auto* expected = FindUnique(*fields, EControlIpcFieldTag::ExpectedRevision);
-	if (!nested || !operation || HasDuplicate(*fields, EControlIpcFieldTag::ExpectedRevision) || nested->value.size() > kMaximumPayloadBytes) return std::nullopt;
+	if (!nested || !operation || HasDuplicate(*fields, EControlIpcFieldTag::ExpectedRevision) || nested->Value().size() > kMaximumPayloadBytes) return std::nullopt;
 	EControlIpcFieldDecodeOutcome failure; auto operationId = GetUtf8Field(*fields, EControlIpcFieldTag::OperationId, &failure);
 	if (!operationId || !IsValidExternalIdentifier(*operationId)) return std::nullopt;
-	storage::StorageMutationRequest request; request.operationId = std::move(*operationId);
-	if (expected) { std::size_t expectedOffset = 0; std::uint64_t revision = 0; if (expected->value.size() != 8 || !Read(expected->value, expectedOffset, revision)) return std::nullopt; request.expectedRevision = revision; }
-	std::size_t offset = 0; std::uint32_t count = 0;
-	if (!Read(nested->value, offset, count) || count == 0 || count > kControlStorageRpcMaximumItems) return std::nullopt;
-	request.mutations.reserve(count);
-	for (std::uint32_t i = 0; i < count; ++i) {
-		storage::StorageMutation mutation; std::uint8_t target = 0, hasValue = 0;
-		if (!ReadAddress(nested->value, offset, mutation.address) || !Read(nested->value, offset, target) || !IsTarget(target) || !Read(nested->value, offset, hasValue) || hasValue > 1) return std::nullopt;
-		mutation.target = static_cast<storage::EStorageTarget>(target);
-		if (hasValue) { std::string value; if (!ReadString(nested->value, offset, value)) return std::nullopt; mutation.value = std::move(value); }
-		request.mutations.push_back(std::move(mutation));
+	std::optional<std::uint64_t> revision;
+	if (expected) {
+		std::size_t expectedOffset{};
+		if (expected->Value().size() != sizeof(std::uint64_t)
+			|| !Read(expected->Value(), expectedOffset, revision.emplace())) return std::nullopt;
 	}
-	if (offset != nested->value.size()) return std::nullopt;
-	return request;
+	std::size_t offset{};
+	std::uint32_t count{};
+	if (!Read(nested->Value(), offset, count) || count == 0 || count > kControlStorageRpcMaximumItems) return std::nullopt;
+	std::vector<storage::StorageMutation> mutations;
+	mutations.reserve(count);
+	for (std::uint32_t i = 0; i < count; ++i) {
+		storage::StorageAddress address;
+		std::uint8_t target{}, hasValue{};
+		if (!ReadAddress(nested->Value(), offset, address) || !Read(nested->Value(), offset, target) || !IsTarget(target)
+			|| !Read(nested->Value(), offset, hasValue) || hasValue > 1) return std::nullopt;
+		std::optional<std::string> value;
+		if (hasValue && !ReadString(nested->Value(), offset, value.emplace())) return std::nullopt;
+		mutations.emplace_back(std::move(address), static_cast<storage::EStorageTarget>(target), std::move(value));
+	}
+	if (offset != nested->Value().size()) return std::nullopt;
+	return storage::StorageMutationRequest{ std::move(*operationId), revision, std::move(mutations) };
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeControlStorageApplyResponse(const storage::StorageMutationResult& result)
 {
-	if (!IsStatus(static_cast<std::uint8_t>(result.status))) return std::nullopt;
-	std::vector<std::uint8_t> nested; Append<std::uint8_t>(nested, static_cast<std::uint8_t>(result.status)); Append<std::uint8_t>(nested, result.replayed ? 1 : 0); Append<std::uint64_t>(nested, result.revision);
-	if (!AppendString(nested, result.diagnostic)) return std::nullopt;
-	Append<std::uint8_t>(nested, result.changeBatch ? 1 : 0);
-	if (result.changeBatch && !AppendBatch(nested, *result.changeBatch)) return std::nullopt;
+	if (!IsStatus(static_cast<std::uint8_t>(result.Status()))) return std::nullopt;
+	std::vector<std::uint8_t> nested; Append<std::uint8_t>(nested, static_cast<std::uint8_t>(result.Status())); Append<std::uint8_t>(nested, result.Replayed() ? 1 : 0); Append<std::uint64_t>(nested, result.Revision());
+	if (!AppendString(nested, result.Diagnostic())) return std::nullopt;
+	Append<std::uint8_t>(nested, result.ChangeBatch() ? 1 : 0);
+	if (result.ChangeBatch() && !AppendBatch(nested, *result.ChangeBatch())) return std::nullopt;
 	ControlIpcFields fields{ SucceededTerminalStatusField(),
 		{ static_cast<std::uint16_t>(EControlIpcFieldTag::StorageMutation), std::move(nested) } };
 	return EncodeControlIpcFields(fields);
@@ -308,13 +342,21 @@ std::optional<storage::StorageMutationResult> DecodeControlStorageApplyResponse(
 {
 	auto fields = DecodeFields(payload); if (!fields) return std::nullopt;
 	const auto* nested = FindUnique(*fields, EControlIpcFieldTag::StorageMutation);
-	if (!nested || !HasSucceededTerminalStatus(*fields) || nested->value.size() > kMaximumPayloadBytes) return std::nullopt;
-	storage::StorageMutationResult result; std::size_t offset = 0; std::uint8_t status = 0, replayed = 0, hasBatch = 0;
-	if (!Read(nested->value, offset, status) || !IsStatus(status) || !Read(nested->value, offset, replayed) || replayed > 1 || !Read(nested->value, offset, result.revision) || !ReadString(nested->value, offset, result.diagnostic) || !Read(nested->value, offset, hasBatch) || hasBatch > 1) return std::nullopt;
-	result.status = static_cast<storage::EStorageMutationStatus>(status); result.replayed = replayed != 0;
-	if (hasBatch) { storage::StorageChangeBatch batch; if (!ReadBatch(nested->value, offset, batch)) return std::nullopt; result.changeBatch = std::move(batch); }
-	if (offset != nested->value.size()) return std::nullopt;
-	return result;
+	if (!nested || !HasSucceededTerminalStatus(*fields) || nested->Value().size() > kMaximumPayloadBytes) return std::nullopt;
+	std::size_t offset{};
+	std::uint8_t status{}, replayed{}, hasBatch{};
+	std::uint64_t revision{};
+	std::string diagnostic;
+	if (!Read(nested->Value(), offset, status) || !IsStatus(status)
+		|| !Read(nested->Value(), offset, replayed) || replayed > 1 || !Read(nested->Value(), offset, revision)
+		|| !ReadString(nested->Value(), offset, diagnostic) || !Read(nested->Value(), offset, hasBatch) || hasBatch > 1) {
+		return std::nullopt;
+	}
+	std::optional<storage::StorageChangeBatch> batch;
+	if (hasBatch && !ReadBatch(nested->Value(), offset, batch.emplace())) return std::nullopt;
+	if (offset != nested->Value().size()) return std::nullopt;
+	return storage::StorageMutationResult{ static_cast<storage::EStorageMutationStatus>(status), revision,
+		replayed != 0, std::move(diagnostic), std::move(batch) };
 }
 
 std::optional<std::vector<std::uint8_t>> EncodeControlStorageCancelRequest(std::uint64_t requestId)
@@ -328,7 +370,7 @@ std::optional<std::uint64_t> DecodeControlStorageCancelRequest(std::span<const s
 	auto fields = DecodeFields(payload); if (!fields) return std::nullopt;
 	const auto* field = FindUnique(*fields, EControlIpcFieldTag::CancelRequestId);
 	std::size_t offset = 0; std::uint64_t requestId = 0;
-	if (!field || field->value.size() != 8 || !Read(field->value, offset, requestId) || requestId == 0) return std::nullopt;
+	if (!field || field->Value().size() != 8 || !Read(field->Value(), offset, requestId) || requestId == 0) return std::nullopt;
 	return requestId;
 }
 
@@ -339,35 +381,30 @@ CControlStorageRpcSession::CControlStorageRpcSession(ControlStorageRpcSessionIde
 
 bool CControlStorageRpcSession::HasValidIdentity() const noexcept
 {
-	return m_identity.generation != 0 && IsValidExternalIdentifier(m_identity.profileId);
+	return m_identity.Generation() != 0 && IsValidExternalIdentifier(m_identity.ProfileId());
 }
 
 std::uint64_t CControlStorageRpcSession::ResponseGeneration() const noexcept
 {
 	// An invalid local identity must still produce a syntactically valid terminal frame.
-	return m_identity.generation == 0 ? 1 : m_identity.generation;
+	return m_identity.Generation() == 0 ? 1 : m_identity.Generation();
 }
 
 ControlIpcFrame CControlStorageRpcSession::ErrorFor(const ControlIpcFrame& request, EControlIpcTerminalStatus status, std::string_view diagnostic) const noexcept
 {
-	try {
-		auto payload = EncodeControlIpcError({ status, std::string(diagnostic) });
-		return Response(request, EControlIpcKind::Error, payload.value_or(std::vector<std::uint8_t>{}), ResponseGeneration());
-	} catch (...) {
-		return Response(request, EControlIpcKind::Error, {}, ResponseGeneration());
-	}
+	return ControlRpcError(request, status, ResponseGeneration(), diagnostic);
 }
 
 ControlIpcFrame CControlStorageRpcSession::HandleHello(const ControlIpcFrame& request)
 {
 	if (m_handshaken) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "hello already completed");
-	if (request.header.generation != 0) return ErrorFor(request, EControlIpcTerminalStatus::GenerationMismatch, "hello generation must be zero");
-	const auto profileId = DecodeControlStorageHello(request.payload);
+	if (request.Header().Generation() != 0) return ErrorFor(request, EControlIpcTerminalStatus::GenerationMismatch, "hello generation must be zero");
+	const auto profileId = DecodeControlStorageHello(request.Payload());
 	if (!profileId) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "invalid hello payload");
-	if (*profileId != m_identity.profileId) return ErrorFor(request, EControlIpcTerminalStatus::ProfileMismatch, "profile mismatch");
+	if (*profileId != m_identity.ProfileId()) return ErrorFor(request, EControlIpcTerminalStatus::ProfileMismatch, "profile mismatch");
 	ControlIpcFields fields;
 	fields.push_back(SucceededTerminalStatusField());
-	if (!AddUtf8Field(fields, EControlIpcFieldTag::ProfileId, m_identity.profileId)) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "hello acknowledgement failed");
+	if (!AddUtf8Field(fields, EControlIpcFieldTag::ProfileId, m_identity.ProfileId())) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "hello acknowledgement failed");
 	auto payload = EncodeControlIpcFields(fields);
 	if (!payload) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "hello acknowledgement failed");
 	m_handshaken = true;
@@ -376,7 +413,7 @@ ControlIpcFrame CControlStorageRpcSession::HandleHello(const ControlIpcFrame& re
 
 ControlIpcFrame CControlStorageRpcSession::HandleSnapshot(const ControlIpcFrame& request)
 {
-	if (!request.payload.empty()) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "snapshot request payload must be empty");
+	if (!request.Payload().empty()) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "snapshot request payload must be empty");
 	auto payload = EncodeControlStorageSnapshotResponse(m_storage.Snapshot());
 	if (!payload) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "snapshot response exceeds limits");
 	return Response(request, EControlIpcKind::StorageSnapshotResponse, std::move(*payload), ResponseGeneration());
@@ -384,7 +421,7 @@ ControlIpcFrame CControlStorageRpcSession::HandleSnapshot(const ControlIpcFrame&
 
 ControlIpcFrame CControlStorageRpcSession::HandleApply(const ControlIpcFrame& request)
 {
-	const auto apply = DecodeControlStorageApplyRequest(request.payload);
+	const auto apply = DecodeControlStorageApplyRequest(request.Payload());
 	if (!apply) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "invalid storage apply payload");
 	auto payload = EncodeControlStorageApplyResponse(m_storage.Apply(*apply));
 	if (!payload) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "storage response exceeds limits");
@@ -393,24 +430,27 @@ ControlIpcFrame CControlStorageRpcSession::HandleApply(const ControlIpcFrame& re
 
 ControlIpcFrame CControlStorageRpcSession::Process(const ControlIpcFrame& request) noexcept
 {
-	try {
-		if (request.header.flags != EControlIpcFlags::Request || request.header.requestId == 0) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "invalid request header");
-		if (request.header.majorVersion != kControlIpcMajorVersion) return ErrorFor(request, EControlIpcTerminalStatus::UnsupportedVersion, "unsupported major version");
-		if (!HasValidIdentity()) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "invalid session identity");
-		if (request.header.kind == EControlIpcKind::Hello) return HandleHello(request);
+	// An invalid frame cannot enter a service or affect the handshake.
+	if (request.Header().Flags() != EControlIpcFlags::Request || request.Header().RequestId() == 0) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "invalid request header");
+	if (request.Header().MajorVersion() != kControlIpcMajorVersion) return ErrorFor(request, EControlIpcTerminalStatus::UnsupportedVersion, "unsupported major version");
+	if (!HasValidIdentity()) return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "invalid session identity");
+	return foundation::CallbackBoundary::Invoke([&] {
+		if (request.Header().Kind() == EControlIpcKind::Hello) return HandleHello(request);
 		if (!m_handshaken) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "hello required");
-		if (request.header.generation != m_identity.generation) return ErrorFor(request, EControlIpcTerminalStatus::GenerationMismatch, "generation mismatch");
-		switch (request.header.kind) {
+		if (request.Header().Generation() != m_identity.Generation()) return ErrorFor(request, EControlIpcTerminalStatus::GenerationMismatch, "generation mismatch");
+		switch (request.Header().Kind()) {
 		case EControlIpcKind::StorageSnapshotRequest: return HandleSnapshot(request);
 		case EControlIpcKind::StorageApplyRequest: return HandleApply(request);
 		case EControlIpcKind::CancelRequest:
-			if (!DecodeControlStorageCancelRequest(request.payload)) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "invalid cancel payload");
+			if (!DecodeControlStorageCancelRequest(request.Payload())) return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "invalid cancel payload");
 			return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "synchronous session has no pending request");
 		default: return ErrorFor(request, EControlIpcTerminalStatus::InvalidRequest, "unexpected request kind");
 		}
-	} catch (...) {
+	}, [&]() noexcept {
+		// Apply may already have committed. Return exactly one terminal
+		// failure without repeating the operation or serializing exceptions.
 		return ErrorFor(request, EControlIpcTerminalStatus::InternalError, "storage service failure");
-	}
+	});
 }
 
 } // namespace platform::controlipc

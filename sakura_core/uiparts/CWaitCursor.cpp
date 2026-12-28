@@ -17,14 +17,17 @@
 /*!
 	現在のカーソルを保存し、カーソルを砂時計にする
 */
-CWaitCursor::CWaitCursor( HWND hWnd, bool bEnable )
+CWaitCursor::CWaitCursor(cxx::WindowMessage::Handle owner, bool enable)
+	: m_bEnable(enable)
 {
-	m_bEnable = bEnable;
-	if( ! bEnable ) return;
-	SetCapture( hWnd );
-	m_hCursor = ::LoadCursor( nullptr, IDC_WAIT );
-	m_hCursorOld = ::SetCursor( m_hCursor );
-	return;
+	if (!enable) return;
+	// Nested waits on the same window borrow the outer scope's capture.
+	if (owner && ::GetCapture() != owner) {
+		::SetCapture(owner);
+		if (::GetCapture() == owner) m_capture = owner;
+	}
+	m_hCursor = ::LoadCursor(nullptr, IDC_WAIT);
+	if (m_hCursor) m_hCursorOld = ::SetCursor(m_hCursor);
 }
 
 /*!
@@ -32,8 +35,6 @@ CWaitCursor::CWaitCursor( HWND hWnd, bool bEnable )
 */
 CWaitCursor::~CWaitCursor()
 {
-	if( m_bEnable ){
-		ReleaseCapture();
-		::SetCursor( m_hCursorOld );
-	}
+	if (m_capture && ::GetCapture() == m_capture) ::ReleaseCapture();
+	if (m_hCursor && ::GetCursor() == m_hCursor) ::SetCursor(m_hCursorOld);
 }

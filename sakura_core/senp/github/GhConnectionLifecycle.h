@@ -194,7 +194,7 @@ class CGhConnectionLifecycle final {
 public:
 	CGhConnectionLifecycle(std::shared_ptr<IGhConnectionPlatform> platform,
 		CSenpToolGrants& grants, std::wstring profileId, std::wstring configurationDirectory,
-		std::shared_ptr<IGhAccountRevocationSink> revocation = {});
+		const std::shared_ptr<IGhAccountRevocationSink> revocation = {});
 	~CGhConnectionLifecycle();
 	CGhConnectionLifecycle(const CGhConnectionLifecycle&) = delete;
 	CGhConnectionLifecycle& operator=(const CGhConnectionLifecycle&) = delete;

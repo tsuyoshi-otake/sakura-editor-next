@@ -13,10 +13,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace workbench::editor::persistence {
 
+//! The persisted input kind is shared by capture, adoption and the V1 codec.
+inline constexpr std::string_view kWorkingCopyTextInputTypeId = "workbench.editor.text";
 inline constexpr std::uint32_t kWorkingCopyBackupFormatVersion = 1;
 inline constexpr std::uint32_t kEditorSessionManifestFormatVersion = 1;
 inline constexpr std::size_t kMaximumWorkingCopyPersistenceIdBytes = 512;
@@ -44,12 +48,24 @@ inline constexpr std::uint64_t kMaximumWorkingCopyPersistenceGeneration = UINT64
 	Neither field identifies a process, HWND, display title, nor physical storage path.
 	A missing workspaceId denotes the profile-wide logical workspace scope.
 */
-struct WorkingCopyPersistenceScope final {
-	std::string profileId;
-	std::optional<std::string> workspaceId;
-
+class WorkingCopyPersistenceScope final {
+public:
+	WorkingCopyPersistenceScope() = default;
+	explicit WorkingCopyPersistenceScope(std::string profile) noexcept
+		: WorkingCopyPersistenceScope(std::move(profile), std::nullopt) {}
+	WorkingCopyPersistenceScope(std::string profile, std::optional<std::string> workspace) noexcept
+		: m_profile(std::move(profile)), m_workspace(std::move(workspace)) {}
+	[[nodiscard]] const auto& ProfileId() const noexcept { return m_profile; }
+	[[nodiscard]] const auto& WorkspaceId() const noexcept { return m_workspace; }
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const WorkingCopyPersistenceScope&) const noexcept = default;
+	[[nodiscard]] bool operator==(const WorkingCopyPersistenceScope& other) const noexcept
+	{
+		return m_profile == other.m_profile && m_workspace == other.m_workspace;
+	}
+
+private:
+	std::string m_profile;
+	std::optional<std::string> m_workspace;
 };
 
 /*! 
@@ -59,13 +75,26 @@ struct WorkingCopyPersistenceScope final {
 	canonical URI text supplied by a resource service; it is never a display label or
 	filesystem path chosen by this layer.
 */
-struct WorkingCopyPersistenceIdentity final {
-	std::string typeId;
-	std::optional<std::string> canonicalResource;
-	std::optional<std::string> opaqueId;
-
+class WorkingCopyPersistenceIdentity final {
+public:
+	WorkingCopyPersistenceIdentity() = default;
+	WorkingCopyPersistenceIdentity(std::string type, std::optional<std::string> resource,
+		std::optional<std::string> opaque = {}) noexcept
+		: m_type(std::move(type)), m_resource(std::move(resource)), m_opaque(std::move(opaque)) {}
+	[[nodiscard]] const auto& TypeId() const noexcept { return m_type; }
+	[[nodiscard]] const auto& CanonicalResource() const noexcept { return m_resource; }
+	[[nodiscard]] const auto& OpaqueId() const noexcept { return m_opaque; }
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const WorkingCopyPersistenceIdentity&) const noexcept = default;
+	[[nodiscard]] bool operator==(const WorkingCopyPersistenceIdentity& other) const noexcept
+	{
+		return m_type == other.m_type && m_opaque == other.m_opaque
+			&& m_resource == other.m_resource;
+	}
+
+private:
+	std::string m_type;
+	std::optional<std::string> m_resource;
+	std::optional<std::string> m_opaque;
 };
 
 enum class EWorkingCopyTextEncoding : std::uint8_t {
@@ -92,17 +121,26 @@ enum class EWorkingCopyEol : std::uint8_t {
 	integrity or authentication mechanism.
 */
 struct WorkingCopyBackup final {
-	WorkingCopyPersistenceScope scope;
-	WorkingCopyPersistenceIdentity identity;
-	std::uint64_t generation = 0;
-	std::uint64_t contentVersion = 0;
-	std::string checksum;
-	EWorkingCopyTextEncoding encoding = EWorkingCopyTextEncoding::Unknown;
-	EWorkingCopyEol eol = EWorkingCopyEol::Unknown;
-	bool dirty = false;
-	std::string content;
+	const WorkingCopyPersistenceScope scope;
+	const WorkingCopyPersistenceIdentity identity;
+	const std::uint64_t generation = 0;
+	const std::uint64_t contentVersion = 0;
+	const std::string checksum;
+	const EWorkingCopyTextEncoding encoding = EWorkingCopyTextEncoding::Unknown;
+	const EWorkingCopyEol eol = EWorkingCopyEol::Unknown;
+	const bool dirty = false;
+	const std::string content;
 
 	[[nodiscard]] bool IsValid() const noexcept;
+	//! Reject stale generations and metadata before comparing potentially large content.
+	[[nodiscard]] bool operator==(const WorkingCopyBackup& other) const noexcept
+	{
+		return this == &other || (std::tie(generation, contentVersion) == std::tie(other.generation, other.contentVersion)
+			&& encoding == other.encoding && eol == other.eol
+			&& dirty == other.dirty && scope == other.scope
+			&& identity == other.identity && checksum == other.checksum
+			&& content == other.content);
+	}
 };
 
 /*! 
@@ -113,16 +151,21 @@ struct WorkingCopyBackup final {
 	through the optional backupGeneration and the corresponding working-copy identity.
 */
 struct EditorSessionInputDescriptor final {
-	std::string inputId;
+	const std::string inputId;
 	//! Registered editor-input type, independent from the working-copy model type.
-	std::string inputTypeId;
-	WorkingCopyPersistenceIdentity workingCopyIdentity;
-	std::uint32_t stateVersion = 1;
-	std::string state;
-	std::optional<std::uint64_t> backupGeneration;
+	const std::string inputTypeId;
+	const WorkingCopyPersistenceIdentity workingCopyIdentity;
+	const std::uint32_t stateVersion = 1;
+	const std::string state;
+	const std::optional<std::uint64_t> backupGeneration;
 
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const EditorSessionInputDescriptor&) const noexcept = default;
+	[[nodiscard]] bool operator==(const EditorSessionInputDescriptor& other) const noexcept
+	{
+		return backupGeneration == other.backupGeneration && stateVersion == other.stateVersion
+			&& inputId == other.inputId && inputTypeId == other.inputTypeId
+			&& workingCopyIdentity == other.workingCopyIdentity && state == other.state;
+	}
 };
 
 /*! 
@@ -132,11 +175,11 @@ struct EditorSessionInputDescriptor final {
 	window geometry, focus coordinates, process identity, or any backup content bytes.
 */
 struct EditorSessionManifest final {
-	WorkingCopyPersistenceScope scope;
-	std::uint64_t generation = 0;
-	std::string logicalGroupId;
-	std::optional<std::string> activeInputId;
-	std::vector<EditorSessionInputDescriptor> inputs;
+	const WorkingCopyPersistenceScope scope;
+	const std::uint64_t generation = 0;
+	const std::string logicalGroupId;
+	const std::optional<std::string> activeInputId;
+	const std::vector<EditorSessionInputDescriptor> inputs;
 
 	[[nodiscard]] bool IsValid() const noexcept;
 };

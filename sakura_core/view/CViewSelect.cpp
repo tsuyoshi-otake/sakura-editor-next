@@ -5,6 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <cstdint>
+#include <cstdlib>
 #include <limits.h>
 #include "CViewSelect.h"
 #include "CEditView.h"
@@ -40,6 +42,13 @@ void CViewSelect::CopySelectStatus(CViewSelect* pSelect) const
 
 	pSelect->m_ptMouseRollPosOld	= m_ptMouseRollPosOld;	// マウス範囲選択前回位置(XY座標)
 	pSelect->MarkSelectionDamage();
+}
+
+bool CViewSelect::IsNearPreviousClick(CMyPoint point, int toleranceX, int toleranceY) const noexcept
+{
+	const auto dx = static_cast<std::int64_t>(m_ptMouseRollPosOld.x) - point.x;
+	const auto dy = static_cast<std::int64_t>(m_ptMouseRollPosOld.y) - point.y;
+	return std::abs(dx) <= toleranceX && std::abs(dy) <= toleranceY;
 }
 
 void CViewSelect::MarkSelectionDamage() noexcept
@@ -91,8 +100,7 @@ CLayoutRange CViewSelect::ToLayoutRange(const editor::selection::SelectionRange&
 // 現在の選択範囲を非選択状態に戻す
 void CViewSelect::DisableSelectArea( bool bDraw, bool bDrawBracketCursorLine )
 {
-	const CEditView* pView=GetEditView();
-	CEditView* pView2=GetEditView();
+	auto& view = *GetEditView();
 
 	m_sSelectOld = m_sSelect;		//範囲選択(Old)
 	m_sSelect.Clear(-1);
@@ -107,7 +115,7 @@ void CViewSelect::DisableSelectArea( bool bDraw, bool bDrawBracketCursorLine )
 	m_nLastSelectedByteLen = 0;		// 前回選択時の選択バイト数
 
 	// 2002.02.16 hor 直前のカーソル位置をリセット
-	pView2->GetCaret().m_nCaretPosX_Prev=pView->GetCaret().GetCaretLayoutPos().GetX();
+	view.GetCaret().RememberCurrentColumn();
 }
 
 // 現在のカーソル位置によって選択範囲を変更
@@ -197,47 +205,44 @@ void CViewSelect::DrawSelectArea(bool bDrawBracketCursorLine)
 			// 選択色表示の時は、WM_PAINT経由で作画
 			const int nCharWidth = pView->GetTextMetrics().GetCharPxWidth();
 			const CTextArea& area =  pView->GetTextArea();
-			CLayoutRect rcOld; // CLayoutRect
-			TwoPointToRect( &rcOld, m_sSelectOld.GetFrom(), m_sSelectOld.GetTo() );
-			CLayoutRect rcNew; // CLayoutRect
-			TwoPointToRect( &rcNew, m_sSelect.GetFrom(), m_sSelect.GetTo() );
-			CLayoutRect rc; // CLayoutRect ただしtop,bottomだけ使う
+			const auto rcOld = CLayoutRect::FromCorners(m_sSelectOld.GetFrom(), m_sSelectOld.GetTo());
+			const auto rcNew = CLayoutRect::FromCorners(m_sSelect.GetFrom(), m_sSelect.GetTo());
 			CLayoutInt drawLeft = CLayoutInt(0);
 			CLayoutInt drawRight = CLayoutInt(-1);
-			if( !m_sSelect.IsValid() ){
-				rc.top    = rcOld.top;
-				rc.bottom = rcOld.bottom;
-			}else if( !m_sSelectOld.IsValid() ){
-				rc.top    = rcNew.top;
-				rc.bottom = rcNew.bottom;
-			}else if(IsBoxSelecting() && 
-				(m_sSelect.GetTo().x != m_sSelectOld.GetTo().x || m_sSelect.GetFrom().x != m_sSelectOld.GetFrom().x)){
-				rc.UnionStrictRect(rcOld, rcNew);
-			}else if(!IsBoxSelecting() && rcOld.top == rcNew.top && rcOld.bottom == rcNew.bottom){
-				if(m_sSelect.GetFrom() == m_sSelectOld.GetFrom() && m_sSelect.GetTo().x != m_sSelectOld.GetTo().x){
-					// GetToの行が対象
-					rc.top = rc.bottom = m_sSelect.GetTo().GetY2();
-					drawLeft  = t_min(m_sSelect.GetTo().x, m_sSelectOld.GetTo().x);
-					drawRight = t_max(m_sSelect.GetTo().x, m_sSelectOld.GetTo().x)
-						+ pView->GetTextMetrics().GetLayoutXDefault() + 4; // 改行コード幅分余分に取る
-				}else if(m_sSelect.GetTo() == m_sSelectOld.GetTo() && m_sSelect.GetFrom().x != m_sSelectOld.GetFrom().x){
-					// GetFromの行が対象
-					rc.top = rc.bottom = m_sSelect.GetFrom().GetY2();
-					drawLeft  = t_min(m_sSelectOld.GetFrom().x, m_sSelect.GetFrom().x);
-					drawRight = t_max(m_sSelectOld.GetFrom().x, m_sSelect.GetFrom().x)
-						+ pView->GetTextMetrics().GetLayoutXDefault() + 4; // 改行コード幅分余分に取る
-				}else{
-					rc.UnionStrictRect(rcOld, rcNew);
+			struct Rows {
+				const CLayoutInt top;
+				const CLayoutInt bottom;
+			};
+			const auto rc = [&]() -> Rows {
+				if (!m_sSelect.IsValid()) return { rcOld.top, rcOld.bottom };
+				if (!m_sSelectOld.IsValid()) return { rcNew.top, rcNew.bottom };
+				const auto both = rcOld.United(rcNew);
+				if (IsBoxSelecting() && (m_sSelect.GetTo().x != m_sSelectOld.GetTo().x
+					|| m_sSelect.GetFrom().x != m_sSelectOld.GetFrom().x)) {
+					return { both.top, both.bottom };
 				}
-			}else if(rcOld.top == rcNew.top){
-				rc.top    = t_min(rcOld.bottom, rcNew.bottom);
-				rc.bottom = t_max(rcOld.bottom, rcNew.bottom);
-			}else if(rcOld.bottom == rcNew.bottom){
-				rc.top    = t_min(rcOld.top, rcNew.top);
-				rc.bottom = t_max(rcOld.top, rcNew.top);
-			}else{
-				rc.UnionStrictRect(rcOld, rcNew);
-			}
+				if (!IsBoxSelecting() && rcOld.top == rcNew.top && rcOld.bottom == rcNew.bottom) {
+					// When only one endpoint moved, repaint that line plus the EOL width.
+					if (m_sSelect.GetFrom() == m_sSelectOld.GetFrom() && m_sSelect.GetTo().x != m_sSelectOld.GetTo().x) {
+						drawLeft = t_min(m_sSelect.GetTo().x, m_sSelectOld.GetTo().x);
+						drawRight = t_max(m_sSelect.GetTo().x, m_sSelectOld.GetTo().x)
+							+ pView->GetTextMetrics().GetLayoutXDefault() + 4;
+						const auto row = m_sSelect.GetTo().GetY2();
+						return { row, row };
+					}
+					if (m_sSelect.GetTo() == m_sSelectOld.GetTo() && m_sSelect.GetFrom().x != m_sSelectOld.GetFrom().x) {
+						drawLeft = t_min(m_sSelectOld.GetFrom().x, m_sSelect.GetFrom().x);
+						drawRight = t_max(m_sSelectOld.GetFrom().x, m_sSelect.GetFrom().x)
+							+ pView->GetTextMetrics().GetLayoutXDefault() + 4;
+						const auto row = m_sSelect.GetFrom().GetY2();
+						return { row, row };
+					}
+					return { both.top, both.bottom };
+				}
+				if (rcOld.top == rcNew.top) return { t_min(rcOld.bottom, rcNew.bottom), both.bottom };
+				if (rcOld.bottom == rcNew.bottom) return { both.top, t_max(rcOld.top, rcNew.top) };
+				return { both.top, both.bottom };
+			}();
 			CMyRect rcPx;
 			if( pView->IsBkBitmap() ||  drawRight == -1){
 				// 背景表示のクリッピングが甘いので左右を指定しない
@@ -259,16 +264,17 @@ void CViewSelect::DrawSelectArea(bool bDrawBracketCursorLine)
 				PAINTSTRUCT ps;
 				ps.rcPaint = rcUpdate;
 				// DrawSelectAreaLineでの下線OFFの代わり
-				view.GetCaret().m_cUnderLine.CaretUnderLineOFF(true, false);
-				view.GetCaret().m_cUnderLine.Lock();
-				view.OnPaint(hdc, &ps, false);
-				view.GetCaret().m_cUnderLine.UnLock();
+				view.GetCaret().EraseHighlight({ .repaint = false });
+				{
+					const auto pause = view.GetCaret().PauseHighlights();
+					view.OnPaint(hdc, &ps, false);
+				}
 				view.ReleaseDC( hdc );
 				view.CommitGdiPaintBoundary();
 			}
 			// 2010.10.10 0幅選択(解除)状態での、カーソル位置ライン復帰(リージョン外)
 			if( bDrawBracketCursorLine ){
-				view.GetCaret().m_cUnderLine.CaretUnderLineON(true, false);
+				view.GetCaret().DrawHighlight(false);
 			}
 		}
 	}else{
@@ -282,7 +288,7 @@ void CViewSelect::DrawSelectArea(bool bDrawBracketCursorLine)
 		DrawSelectArea2( hdc );
 		// 2011.12.02 選択解除状態での、カーソル位置ライン復帰
 		if( bDrawBracketCursorLine ){
-			pView->GetCaret().m_cUnderLine.CaretUnderLineON(true, false);
+			pView->GetCaret().DrawHighlight(false);
 		}
 		pView->ReleaseDC( hdc );
 		pView->CommitGdiPaintBoundary();
@@ -339,18 +345,18 @@ void CViewSelect::DrawSelectArea2( HDC hdc ) const
 		const int nCharHeight = pView->GetTextMetrics().GetHankakuDy();
 
 		// 2点を対角とする矩形を求める
-		CLayoutRect  rcOld;
-		TwoPointToRect(
-			&rcOld,
-			m_sSelectOld.GetFrom(),	// 範囲選択開始
-			m_sSelectOld.GetTo()	// 範囲選択終了
-		);
-		rcOld.left   = t_max(rcOld.left  , pView->GetTextArea().GetViewLeftCol()  );
-		rcOld.right  = t_max(rcOld.right , pView->GetTextArea().GetViewLeftCol()  );
-		rcOld.right  = t_min(rcOld.right , pView->GetTextArea().GetRightCol() + 1 );
-		rcOld.top    = t_max(rcOld.top   , pView->GetTextArea().GetViewTopLine()  );
-		rcOld.bottom = t_max(rcOld.bottom, pView->GetTextArea().GetViewTopLine() - 1);	// 2010.11.02 ryoji 追加（画面上端よりも上にある矩形選択を解除するとルーラーが反転表示になる問題の修正）
-		rcOld.bottom = t_min(rcOld.bottom, pView->GetTextArea().GetBottomLine()   );
+		const auto clippedSelection = [&](const auto& selection) -> CLayoutRect {
+			const auto bounds = CLayoutRect::FromCorners(selection.GetFrom(), selection.GetTo());
+			const auto& area = pView->GetTextArea();
+			const auto left = area.GetViewLeftCol();
+			const auto top = area.GetViewTopLine();
+			// A box wholly above the viewport must end before its first row,
+			// otherwise clearing it also inverts the ruler (2010.11.02 ryoji).
+			return { t_max(bounds.left, left), t_max(bounds.top, top),
+				t_min(t_max(bounds.right, left), area.GetRightCol() + 1),
+				t_min(t_max(bounds.bottom, top - 1), area.GetBottomLine()) };
+		};
+		const auto rcOld = clippedSelection(m_sSelectOld);
 
 		RECT rcOld2;
 		rcOld2.left		= (pView->GetTextArea().GetAreaLeft() - (Int)pView->GetTextArea().GetViewLeftCol() * nCharWidth) + (Int)rcOld.left  * nCharWidth;
@@ -360,18 +366,7 @@ void CViewSelect::DrawSelectArea2( HDC hdc ) const
 		HRGN hrgnOld = ::CreateRectRgnIndirect( &rcOld2 );
 
 		// 2点を対角とする矩形を求める
-		CLayoutRect  rcNew;
-		TwoPointToRect(
-			&rcNew,
-			m_sSelect.GetFrom(),	// 範囲選択開始
-			m_sSelect.GetTo()		// 範囲選択終了
-		);
-		rcNew.left   = t_max(rcNew.left  , pView->GetTextArea().GetViewLeftCol() );
-		rcNew.right  = t_max(rcNew.right , pView->GetTextArea().GetViewLeftCol() );
-		rcNew.right  = t_min(rcNew.right , pView->GetTextArea().GetRightCol() + 1);
-		rcNew.top    = t_max(rcNew.top   , pView->GetTextArea().GetViewTopLine() );
-		rcNew.bottom = t_max(rcNew.bottom, pView->GetTextArea().GetViewTopLine() - 1);	// 2010.11.02 ryoji 追加（画面上端よりも上にある矩形選択を解除するとルーラーが反転表示になる問題の修正）
-		rcNew.bottom = t_min(rcNew.bottom, pView->GetTextArea().GetBottomLine()  );
+		const auto rcNew = clippedSelection(m_sSelect);
 
 		RECT rcNew2;
 		rcNew2.left		= (pView->GetTextArea().GetAreaLeft() - (Int)pView->GetTextArea().GetViewLeftCol() * nCharWidth) + (Int)rcNew.left  * nCharWidth;
@@ -401,7 +396,7 @@ void CViewSelect::DrawSelectArea2( HDC hdc ) const
 				const CLayout* pBottom = pView->m_pcEditDoc->m_cLayoutMgr.GetBottomLayout();
 				if( pBottom && pBottom->GetLayoutEol().IsNone() ){
 					ptLast.x = 0;
-					ptLast.y++;
+					++ptLast.y;
 				}
 				if(m_sSelect.GetFrom().y>=ptLast.y || m_sSelect.GetTo().y>=ptLast.y ||
 					m_sSelectOld.GetFrom().y>=ptLast.y || m_sSelectOld.GetTo().y>=ptLast.y){
@@ -581,7 +576,7 @@ void CViewSelect::DrawSelectAreaLine(
 	if ( rcClip.right != rcClip.left ){
 		CLayoutRange selectOld = m_sSelect;
 		const_cast<CLayoutRange*>(&m_sSelect)->Clear(-1);
-		pView->GetCaret().m_cUnderLine.CaretUnderLineOFF(true, false, true);
+		pView->GetCaret().EraseHighlight({ .repaint = false, .reset = true });
 		*(const_cast<CLayoutRange*>(&m_sSelect)) = selectOld;
 		
 		// 2006.03.28 Moca 表示域内のみ処理する
@@ -611,8 +606,6 @@ void CViewSelect::GetSelectAreaLineFromRange(
 		CLayoutInt	nSelectFrom = sRange.GetFrom().GetX2();
 		CLayoutInt	nSelectTo   = sRange.GetTo().GetX2();
 		if( IsBoxSelecting() ){		/* 矩形範囲選択中 */
-			nSelectFrom = sRange.GetFrom().GetX2();
-			nSelectTo   = sRange.GetTo().GetX2();
 			// 2006.09.30 Moca From 矩形選択時[EOF]とその右側は反転しないように修正。処理を追加
 			// 2011.12.26 [EOF]単独行以外なら反転する
 			if( view.m_pcEditDoc->m_cLayoutMgr.GetLineCount() <= nLineNum ){
@@ -621,25 +614,12 @@ void CViewSelect::GetSelectAreaLineFromRange(
 			}
 			// 2006.09.30 Moca To
 		}
-		else{
-			if( sRange.IsLineOne() ){
-				nSelectFrom = sRange.GetFrom().GetX2();
-				nSelectTo   = sRange.GetTo().GetX2();
+		else if (!sRange.IsLineOne()) {
+			if (nLineNum != sRange.GetFrom().y) {
+				nSelectFrom = pcLayout ? pcLayout->GetIndent() : CLayoutInt(0);
 			}
-			else{
-				CLayoutInt nX_Layout = CLayoutInt(INT_MAX);
-				if( nLineNum == sRange.GetFrom().y ){
-					nSelectFrom = sRange.GetFrom().GetX2();
-					nSelectTo   = nX_Layout;
-				}
-				else if( nLineNum == sRange.GetTo().GetY2() ){
-					nSelectFrom = pcLayout ? pcLayout->GetIndent() : CLayoutInt(0);
-					nSelectTo   = sRange.GetTo().GetX2();
-				}
-				else{
-					nSelectFrom = pcLayout ? pcLayout->GetIndent() : CLayoutInt(0);
-					nSelectTo   = nX_Layout;
-				}
+			if (nLineNum != sRange.GetTo().y) {
+				nSelectTo = CLayoutInt(INT_MAX);
 			}
 		}
 		// 2006.05.24 Moca 矩形選択/フリーカーソル選択(選択開始/終了行)で
@@ -662,10 +642,10 @@ void CViewSelect::GetSelectAreaLineFromRange(
 	@date 2006.06.06 ryoji 選択範囲の行が実在しない場合の対策を追加
 	@date 2006.06.28 syat バイト数カウントを追加
 */
-void CViewSelect::PrintSelectionInfoMsg() const
+void CViewSelect::PrintSelectionInfoMsg()
 {
-	const CEditView* pView=GetEditView();
-	CEditWnd& editWnd = *const_cast<CEditView*>(pView)->GetCommander().GetEditWindow();
+	auto* pView = GetEditView();
+	CEditWnd& editWnd = pView->Frame();
 
 	//	出力されないなら計算を省略
 	if( ! editWnd.m_cStatusBar.SendStatusMessage2IsEffective() )
@@ -673,7 +653,7 @@ void CViewSelect::PrintSelectionInfoMsg() const
 
 	CLayoutInt nLineCount = pView->m_pcEditDoc->m_cLayoutMgr.GetLineCount();
 	if( ! IsTextSelected() || m_sSelect.GetFrom().y >= nLineCount ){ // 先頭行が実在しない
-		const_cast<CEditView*>(pView)->GetCaret().m_bClearStatus = false;
+		pView->GetCaret().KeepSelectionStatus();
 		if( IsBoxSelecting() ){
 			editWnd.m_cStatusBar.SendStatusMessage2( L"box selecting" );
 		}else if( IsSelectionLocked() ){
@@ -713,10 +693,10 @@ void CViewSelect::PrintSelectionInfoMsg() const
 		CViewSelect* thiz = const_cast<CViewSelect*>( this );	// const外しthis
 
 		// 共通設定・選択文字数を文字単位ではなくバイト単位で表示する
-		BOOL bCountByByteCommon = GetDllShareData().m_Common.m_sStatusbar.m_bDispSelCountByByte;
-		BOOL bCountByByte = ( editWnd.m_nSelectCountMode == SELECT_COUNT_TOGGLE ?
-								bCountByByteCommon :
-								editWnd.m_nSelectCountMode == SELECT_COUNT_BY_BYTE );
+		const auto countMode = editWnd.m_nSelectCountMode;
+		const bool bCountByByte = countMode == SELECT_COUNT_TOGGLE
+			? pView->ViewSettings().m_sStatusbar.m_bDispSelCountByByte != FALSE
+			: countMode == SELECT_COUNT_BY_BYTE;
 
 		//	1行目
 		pcLayout = pView->m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY(m_sSelect.GetFrom().GetY2());
@@ -783,9 +763,8 @@ void CViewSelect::PrintSelectionInfoMsg() const
 					thiz->m_nLastSelectedByteLen = 0;
 				}
 				//  現在の文字コードに変換し、バイト長を取得する
-				CCodeBase* pCode = CCodeFactory::CreateCodeBase(pView->m_pcEditDoc->GetDocumentEncoding(), false);
+				auto pCode = CCodeFactory::CreateCodeBase(pView->m_pcEditDoc->GetDocumentEncoding(), false);
 				pCode->UnicodeToCode( cmemW, &cmemCode );
-				delete pCode;
 
 				if( bSelExtend ){
 					select_sum = m_nLastSelectedByteLen + cmemCode.GetRawLength();
@@ -858,6 +837,6 @@ void CViewSelect::PrintSelectionInfoMsg() const
 		auto_sprintf( msg, L"%d %s (%d lines) selected.", select_sum, ( bCountByByte ? L"bytes" : L"chars" ), select_line );
 #endif
 	}
-	const_cast<CEditView*>(pView)->GetCaret().m_bClearStatus = false;
+	pView->GetCaret().KeepSelectionStatus();
 	editWnd.m_cStatusBar.SendStatusMessage2( msg );
 }

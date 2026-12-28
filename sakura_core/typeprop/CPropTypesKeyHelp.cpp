@@ -13,6 +13,7 @@
 */
 
 #include "StdAfx.h"
+#include <array>
 #include "CPropTypes.h"
 #include "env/CShareData.h"
 #include "typeprop/CImpExpManager.h"	// 2010/4/23 Uchi
@@ -50,7 +51,7 @@ static const DWORD p_helpids[] = {	// 2006.10.10 ryoji
 static WCHAR* strcnv(WCHAR *str);
 #define GetFileName(path) const_cast<WCHAR*>(GetFileTitlePointer(path))
 
-static int nKeyHelpRMenuType[] = {
+static constexpr int nKeyHelpRMenuType[] = {
 	STR_KEYHELP_RMENU_NONE,
 	STR_KEYHELP_RMENU_TOP,
 	STR_KEYHELP_RMENU_BOTTOM,
@@ -60,17 +61,13 @@ static int nKeyHelpRMenuType[] = {
 
 	@date 2006.04.10 fon 新規作成
 */
-INT_PTR CPropTypesKeyHelp::DispatchEvent(
-	HWND		hwndDlg,	// handle to dialog box
-	UINT		uMsg,		// message
-	WPARAM		wParam,		// first message parameter
-	LPARAM		lParam 		// second message parameter
-)
+INT_PTR CPropTypesKeyHelp::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD	wNotifyCode;
 	WORD	wID;
-	HWND	hwndList;
-	NMHDR*	pNMHDR;
+	cxx::WindowMessage::Handle	hwndList;
+	const auto* pNMHDR = event.Notification();
 	int		nIndex, nIndex2;
 	LV_ITEM	lvi;
 	LV_COLUMN	col;
@@ -85,7 +82,6 @@ INT_PTR CPropTypesKeyHelp::DispatchEvent(
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 		/* カラム追加 */
 		::GetWindowRect( hwndList, &rc );
 		/* リストにチェックボックスを追加 */
@@ -124,7 +120,7 @@ INT_PTR CPropTypesKeyHelp::DispatchEvent(
 		}
 
 		/* 初期状態を設定 */
-		SendMessageCmd(hwndDlg, WM_COMMAND, (WPARAM)MAKELONG(IDC_CHECK_KEYHELP,BN_CLICKED), 0 );
+		SendMessageCmd(hwndDlg, WM_COMMAND, MAKEWPARAM(IDC_CHECK_KEYHELP, BN_CLICKED), 0 );
 
 		return TRUE;
 
@@ -444,7 +440,6 @@ INT_PTR CPropTypesKeyHelp::DispatchEvent(
 		break;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 		switch( pNMHDR->code ){
 		case PSN_HELP:
@@ -458,14 +453,14 @@ INT_PTR CPropTypesKeyHelp::DispatchEvent(
 
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPTYPE_PAGENUM_KEYHELP;
+			ActivatePage(ID_PROPTYPE_PAGENUM_KEYHELP);
 			return TRUE;
 
 		case LVN_ITEMCHANGED:	/*リストの項目が変更された際の処理*/
 			if( pNMHDR->hwndFrom == hwndList ){
 				nIndex = ListView_GetNextItem( hwndList, -1, LVNI_ALL | LVNI_SELECTED );
 				if( -1 == nIndex ){	//削除、範囲外でクリック時反映されないバグ修正	//@@@ 2003.06.17 MIK
-					nIndex = ListView_GetNextItem( hwndList, -1, LVNI_ALL | LVNI_FOCUSED );
+					// 選択解除時は編集中の辞書名とパスを保持する。
 					return FALSE;
 				}
 				ListView_GetItemText(hwndList, nIndex, 1, szAbout, int(std::size(szAbout)));
@@ -480,20 +475,15 @@ INT_PTR CPropTypesKeyHelp::DispatchEvent(
 		break;
 
 	case WM_HELP:
-		{	HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}return TRUE;
-
-	case WM_CONTEXTMENU:	/* Context Menu */
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+	case WM_CONTEXTMENU:
+		return event.ShowHelp(p_helpids);
 	default:
 		break;
 	}
 	return FALSE;
 }
 
-void CheckDlgButtonBOOL(HWND hwnd, int id, BOOL bState ){
+void CheckDlgButtonBOOL(cxx::WindowMessage::Handle hwnd, int id, BOOL bState ){
 	CheckDlgButton( hwnd, id, (bState ? BST_CHECKED : BST_UNCHECKED) );
 }
 
@@ -501,15 +491,15 @@ void CheckDlgButtonBOOL(HWND hwnd, int id, BOOL bState ){
 
 	@date 2006.04.10 fon 新規作成
 */
-void CPropTypesKeyHelp::SetData( HWND hwndDlg )
+void CPropTypesKeyHelp::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND	hwndWork;
+	cxx::WindowMessage::Handle	hwndWork;
 	int		i;
 	LV_ITEM	lvi;
 	DWORD	dwStyle;
 
 	/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
-	ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_EDIT_KEYHELP ), std::size( m_Types.m_KeyHelpArr[0].m_szPath ) - 1 );
+	ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_EDIT_KEYHELP ), std::size( m_Types.m_KeyHelpArr[0].Path() ) - 1 );
 
 	// 使用する・使用しない
 	CheckDlgButtonBOOL( hwndDlg, IDC_CHECK_KEYHELP, m_Types.m_bUseKeyWordHelp );
@@ -517,7 +507,7 @@ void CPropTypesKeyHelp::SetData( HWND hwndDlg )
 	CheckDlgButtonBOOL( hwndDlg, IDC_CHECK_KEYHELP_KEYDISP, m_Types.m_bUseKeyHelpKeyDisp );
 	CheckDlgButtonBOOL( hwndDlg, IDC_CHECK_KEYHELP_PREFIX, m_Types.m_bUseKeyHelpPrefix );
 
-	HWND hwndCombo = GetDlgItem(hwndDlg, IDC_COMBO_MENU);
+	auto hwndCombo = GetDlgItem(hwndDlg, IDC_COMBO_MENU);
 	ApiWrap::Combo_ResetContent(hwndCombo);
 	for( i = 0; i < int(std::size(nKeyHelpRMenuType)); i++ ){
 		ApiWrap::Combo_AddString(hwndCombo, LS(nKeyHelpRMenuType[i]));
@@ -533,27 +523,31 @@ void CPropTypesKeyHelp::SetData( HWND hwndDlg )
 	ListView_SetExtendedListViewStyle( hwndWork, dwStyle );
 	/* データ表示 */
 	for(i = 0; i < MAX_KEYHELP_FILE; i++){
-		if( m_Types.m_KeyHelpArr[i].m_szPath[0] == L'\0' ) break;
+		const auto& dictionary = m_Types.Help().Dictionaries()[i];
+		if( dictionary.Path().empty() ) break;
+		// LVITEM requests writable pointers for synchronous item insertion.
+		auto path = dictionary.Path();
+		auto about = std::to_array(dictionary.Description());
 		/* ON-OFF */
 		lvi.mask     = LVIF_TEXT;
 		lvi.iItem    = i;
 		lvi.iSubItem = 0;
-		lvi.pszText = GetFileName(m_Types.m_KeyHelpArr[i].m_szPath);
+		lvi.pszText = GetFileName(path.data());
 		ListView_InsertItem( hwndWork, &lvi );
 		/* 辞書の説明 */
 		lvi.mask     = LVIF_TEXT;
 		lvi.iItem    = i;
 		lvi.iSubItem = 1;
-		lvi.pszText  = m_Types.m_KeyHelpArr[i].m_szAbout;
+		lvi.pszText  = about.data();
 		ListView_SetItem( hwndWork, &lvi );
 		/* 辞書ファイルパス */
 		lvi.mask     = LVIF_TEXT;
 		lvi.iItem    = i;
 		lvi.iSubItem = 2;
-		lvi.pszText  = m_Types.m_KeyHelpArr[i].m_szPath;
+		lvi.pszText  = path.data();
 		ListView_SetItem( hwndWork, &lvi );
 		/* ON/OFFを取得してチェックボックスにセット（とりあえず応急処置） */
-		if(m_Types.m_KeyHelpArr[i].m_bUse){	// ON
+		if(dictionary.Enabled()){	// ON
 			ListView_SetCheckState(hwndWork, i, TRUE);
 		}
 		else{
@@ -568,9 +562,9 @@ void CPropTypesKeyHelp::SetData( HWND hwndDlg )
 
 	@date 2006.04.10 fon 新規作成
 */
-int CPropTypesKeyHelp::GetData( HWND hwndDlg )
+int CPropTypesKeyHelp::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND	hwndList;
+	cxx::WindowMessage::Handle	hwndList;
 	int	nIndex, i;
 	WCHAR	szAbout[DICT_ABOUT_LEN];	/* 辞書の説明(辞書ファイルの1行目から生成) */
 	WCHAR	szPath[_MAX_PATH];			/* ファイルパス */
@@ -595,11 +589,9 @@ int CPropTypesKeyHelp::GetData( HWND hwndDlg )
 				bUse = true;
 			ListView_GetItemText( hwndList, i, 1, szAbout, int(std::size(szAbout)) );
 			ListView_GetItemText( hwndList, i, 2, szPath, int(std::size(szPath)) );
-			m_Types.m_KeyHelpArr[i].m_bUse = bUse;
-			wcscpy(m_Types.m_KeyHelpArr[i].m_szAbout, szAbout);
-			wcscpy(m_Types.m_KeyHelpArr[i].m_szPath, szPath);
+			m_Types.m_KeyHelpArr[i].Configure(bUse, szAbout, szPath);
 		}else{	/* 未登録部分はクリアする */
-			m_Types.m_KeyHelpArr[i].m_szPath[0] = L'\0';
+			m_Types.m_KeyHelpArr[i].SetPath({});
 		}
 	}
 	/* 辞書の冊数を取得 */
@@ -611,13 +603,13 @@ int CPropTypesKeyHelp::GetData( HWND hwndDlg )
 
 	@date 2006.04.10 fon 新規作成
 */
-bool CPropTypesKeyHelp::Import(HWND hwndDlg)
+bool CPropTypesKeyHelp::Import(cxx::WindowMessage::Handle hwndDlg)
 {
 	// インポート
 	GetData( hwndDlg );
 
 	CImpExpKeyHelp  cImpExpKeyHelp( m_Types );
-	if (!cImpExpKeyHelp.ImportUI(m_hInstance, hwndDlg)) {
+	if (!cImpExpKeyHelp.ImportUI(AppInstance(), hwndDlg)) {
 		// インポートをしていない
 		return false;
 	}
@@ -630,13 +622,13 @@ bool CPropTypesKeyHelp::Import(HWND hwndDlg)
 
 	@date 2006.04.10 fon 新規作成
 */
-bool CPropTypesKeyHelp::Export(HWND hwndDlg)
+bool CPropTypesKeyHelp::Export(cxx::WindowMessage::Handle hwndDlg)
 {
 	GetData(hwndDlg);
 	CImpExpKeyHelp	cImpExpKeyHelp( m_Types );
 
 	// エクスポート
-	return cImpExpKeyHelp.ExportUI(m_hInstance, hwndDlg);
+	return cImpExpKeyHelp.ExportUI(AppInstance(), hwndDlg);
 }
 
 /*! 辞書の説明のフォーマット揃え

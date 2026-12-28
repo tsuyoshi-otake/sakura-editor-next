@@ -18,11 +18,12 @@
 
 #include <map>
 #include <list>
+#include <memory>
 #include <string>
 
 #include "util/design_template.h"
 
-class CMacroManagerBase;
+#include "CMacroManagerBase.h"
 
 /*!
 	@brief マクロHandler生成クラス
@@ -42,7 +43,7 @@ class CMacroFactory final : public TSakuraSingleton<CMacroFactory> {
 public:
 	CMacroFactory();
 
-	typedef CMacroManagerBase* (*Creator)(const WCHAR*);
+	using Creator = std::unique_ptr<CMacroManagerBase> (*)(const WCHAR*);
 
 	bool RegisterCreator(Creator f);
 	// Jan. 31, 2004 genta
@@ -50,10 +51,10 @@ public:
 	//bool RegisterExt( const char*, Creator );
 	bool Unregister(Creator f);
 
-	CMacroManagerBase* Create(const WCHAR* ext);
+	std::unique_ptr<CMacroManagerBase> Create(const WCHAR* ext);
 
 private:
-	std::wstring Ext2Key(const WCHAR *ext);
+	static std::wstring Ext2Key(const WCHAR *ext);
 
 	// Jan. 31, 2004 genta
 	// バイナリサイズ削減のため拡張子保持用mapを削除

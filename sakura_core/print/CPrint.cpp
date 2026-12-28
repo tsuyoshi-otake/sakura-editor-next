@@ -18,6 +18,9 @@
 #include "StdAfx.h"
 #include <WinSpool.h>
 #include "CPrint.h"
+#include "cxx/ResourceHolder.hpp"
+#include <cstring>
+#include <utility>
 #include "_main/global.h"
 #include "CSelectLang.h"
 #include "basis/CMyString.h"
@@ -70,10 +73,70 @@ const PAPER_INFO CPrint::m_paperInfoArr[] = {
 
 const int CPrint::m_nPaperInfoArrNum = int(std::size(m_paperInfoArr));
 
-CPrint::CPrint( void )
+namespace {
+
+// The public part of the driver record may predate later DEVMODE fields.
+// Validate the paper fields we actually use and any private trailing bytes.
+DEVMODE* LockPrinterMode(HGLOBAL handle) noexcept
 {
-	return;
+	constexpr auto required = offsetof(DEVMODE, dmPaperWidth) + sizeof(short);
+	const auto size = ::GlobalSize(handle);
+	if (size < required) return nullptr;
+	auto* mode = static_cast<DEVMODE*>(::GlobalLock(handle));
+	if (!mode) return nullptr;
+	if (mode->dmSize >= required && static_cast<std::size_t>(mode->dmSize) + mode->dmDriverExtra <= size) {
+		return mode;
+	}
+	::GlobalUnlock(handle);
+	return nullptr;
 }
+
+} // namespace
+
+bool MYDEVMODE::CaptureNames(std::span<const WCHAR> packed) noexcept
+{
+	if (packed.size_bytes() < sizeof(DEVNAMES)) return false;
+	DEVNAMES header{};
+	std::memcpy(&header, packed.data(), sizeof(header));
+	const auto validName = [&](std::size_t offset, std::size_t capacity) {
+		if (offset < sizeof(header) / sizeof(WCHAR) || offset >= packed.size()) return false;
+		const auto count = (std::min)(capacity, packed.size() - offset);
+		return std::char_traits<WCHAR>::find(packed.data() + offset, count, L'\0') != nullptr;
+	};
+	if (!validName(header.wDriverOffset, std::size(m_szPrinterDriverName))
+		|| !validName(header.wDeviceOffset, std::size(m_szPrinterDeviceName))
+		|| !validName(header.wOutputOffset, std::size(m_szPrinterOutputName))) return false;
+
+	wcscpy_s(m_szPrinterDriverName, packed.data() + header.wDriverOffset);
+	wcscpy_s(m_szPrinterDeviceName, packed.data() + header.wDeviceOffset);
+	wcscpy_s(m_szPrinterOutputName, packed.data() + header.wOutputOffset);
+	DEBUG_TRACE( L" (入力/出力) デバイス ドライバー=[%s]\n", m_szPrinterDriverName );
+	DEBUG_TRACE( L" (入力/出力) デバイス名=[%s]\n", m_szPrinterDeviceName );
+	DEBUG_TRACE( L"物理出力メディア (出力ポート) =[%s]\n", m_szPrinterOutputName );
+	DEBUG_TRACE( L"デフォルトのプリンターか=[%d]\n", header.wDefault );
+	return true;
+}
+
+bool CPrint::CapturePrinter(MYDEVMODE& destination) const
+{
+	const auto* mode = LockPrinterMode(m_hDevMode);
+	if (!mode) return false;
+	const cxx::ResourceHolder<&::GlobalUnlock> unlockMode(m_hDevMode);
+	const auto* names = static_cast<const WCHAR*>(::GlobalLock(m_hDevNames));
+	if (!names) return false;
+	const cxx::ResourceHolder<&::GlobalUnlock> unlockNames(m_hDevNames);
+	if (!destination.CaptureNames({names, ::GlobalSize(m_hDevNames) / sizeof(WCHAR)})) return false;
+
+	// プリンターから得られた、dmFieldsは変更しない
+	// プリンターがサポートしないbitをセットすると、プリンタードライバーによっては、不安定な動きをする場合がある
+	// pMYDEVMODEは、コピーしたいbitで１のものだけセットする
+	// →プリンターから得られた dmFieldsが1でないLength,Width情報に、間違った長さが入っているプリンタードライバーでは、
+	//   縦・横が正しく印刷されない不具合となっていた(2003.07.03 かろと)
+	destination.CapturePaper(*mode);
+	return true;
+}
+
+CPrint::CPrint() = default;
 
 CPrint::~CPrint( void )
 {
@@ -100,9 +163,6 @@ CPrint::~CPrint( void )
 */
 BOOL CPrint::PrintDlg( PRINTDLG *pPD, MYDEVMODE *pMYDEVMODE )
 {
-	DEVMODE*	pDEVMODE;
-	DEVNAMES*	pDEVNAMES;		/* プリンター設定 DEVNAMES用*/
-
 	// デフォルトプリンターが選択されていなければ、選択する
 	if ( m_hDevMode == nullptr ) {
 		if ( !GetDefaultPrinter( pMYDEVMODE ) ) {
@@ -113,13 +173,13 @@ BOOL CPrint::PrintDlg( PRINTDLG *pPD, MYDEVMODE *pMYDEVMODE )
 	//
 	//  現在のプリンター設定の必要部分を変更
 	//
-	pDEVMODE = (DEVMODE*)::GlobalLock( m_hDevMode );
-	pDEVMODE->dmOrientation			= pMYDEVMODE->dmOrientation;
-	pDEVMODE->dmPaperSize			= pMYDEVMODE->dmPaperSize;
-	pDEVMODE->dmPaperLength			= pMYDEVMODE->dmPaperLength;
-	pDEVMODE->dmPaperWidth			= pMYDEVMODE->dmPaperWidth;
-	// PrintDlg()でReAllocされる事を考えて、呼び出す前にUnlock
-	::GlobalUnlock( m_hDevMode );
+	{
+		auto* mode = LockPrinterMode(m_hDevMode);
+		if (!mode) return FALSE;
+		// PrintDlg()でReAllocされる事を考えて、呼び出す前にUnlock
+		const cxx::ResourceHolder<&::GlobalUnlock> unlockMode(m_hDevMode);
+		pMYDEVMODE->ApplyPaper(*mode);
+	}
 
 	/* プリンターダイアログを表示して、プリンターを選択 */
 	pPD->lStructSize = sizeof(*pPD);
@@ -133,47 +193,7 @@ BOOL CPrint::PrintDlg( PRINTDLG *pPD, MYDEVMODE *pMYDEVMODE )
 	m_hDevMode = pPD->hDevMode;
 	m_hDevNames = pPD->hDevNames;
 
-	pDEVMODE = (DEVMODE*)::GlobalLock( m_hDevMode );
-	pDEVNAMES = (DEVNAMES*)::GlobalLock( m_hDevNames );
-
-	// プリンタードライバー名
-	wcscpy_s(
-		pMYDEVMODE->m_szPrinterDriverName,
-		int(std::size(pMYDEVMODE->m_szPrinterDriverName)),
-		(const WCHAR*)pDEVNAMES + pDEVNAMES->wDriverOffset
-	);
-	// プリンターデバイス名
-	wcscpy_s(
-		pMYDEVMODE->m_szPrinterDeviceName,
-		int(std::size(pMYDEVMODE->m_szPrinterDeviceName)),
-		(const WCHAR*)pDEVNAMES + pDEVNAMES->wDeviceOffset
-	);
-	// プリンターポート名
-	wcscpy_s(
-		pMYDEVMODE->m_szPrinterOutputName,
-		int(std::size(pMYDEVMODE->m_szPrinterOutputName)),
-		(const WCHAR*)pDEVNAMES + pDEVNAMES->wOutputOffset
-	);
-
-	// プリンターから得られた、dmFieldsは変更しない
-	// プリンターがサポートしないbitをセットすると、プリンタードライバーによっては、不安定な動きをする場合がある
-	// pMYDEVMODEは、コピーしたいbitで１のものだけセットする
-	// →プリンターから得られた dmFieldsが1でないLength,Width情報に、間違った長さが入っているプリンタードライバーでは、
-	//   縦・横が正しく印刷されない不具合となっていた(2003.07.03 かろと)
-	pMYDEVMODE->dmFields = pDEVMODE->dmFields & (DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERLENGTH | DM_PAPERWIDTH);
-	pMYDEVMODE->dmOrientation		= pDEVMODE->dmOrientation;
-	pMYDEVMODE->dmPaperSize			= pDEVMODE->dmPaperSize;
-	pMYDEVMODE->dmPaperLength		= pDEVMODE->dmPaperLength;
-	pMYDEVMODE->dmPaperWidth		= pDEVMODE->dmPaperWidth;
-
-	DEBUG_TRACE( L" (入力/出力) デバイス ドライバー=[%s]\n", (WCHAR*)pDEVNAMES + pDEVNAMES->wDriverOffset );
-	DEBUG_TRACE( L" (入力/出力) デバイス名=[%s]\n",        (WCHAR*)pDEVNAMES + pDEVNAMES->wDeviceOffset );
-	DEBUG_TRACE( L"物理出力メディア (出力ポート) =[%s]\n", (WCHAR*)pDEVNAMES + pDEVNAMES->wOutputOffset );
-	DEBUG_TRACE( L"デフォルトのプリンターか=[%d]\n",          pDEVNAMES->wDefault );
-
-	::GlobalUnlock( m_hDevMode );
-	::GlobalUnlock( m_hDevNames );
-	return TRUE;
+	return CapturePrinter(*pMYDEVMODE);
 }
 
 /*! @brief デフォルトのプリンターを取得し、MYDEVMODE に設定 
@@ -182,10 +202,6 @@ BOOL CPrint::PrintDlg( PRINTDLG *pPD, MYDEVMODE *pMYDEVMODE )
 */
 BOOL CPrint::GetDefaultPrinter( MYDEVMODE* pMYDEVMODE )
 {
-	PRINTDLG	pd;
-	DEVMODE*	pDEVMODE;
-	DEVNAMES*	pDEVNAMES;		/* プリンター設定 DEVNAMES用*/
-
 	// 2009.08.08 印刷で用紙サイズ、横指定が効かない問題対応 syat
 	//// すでに DEVMODEを取得済みなら、何もしない
 	//if (m_hDevMode != NULL) {
@@ -198,62 +214,20 @@ BOOL CPrint::GetDefaultPrinter( MYDEVMODE* pMYDEVMODE )
 		// PRINTDLG構造体を初期化する（ダイアログは表示しないように）
 		// PrintDlg()でデフォルトプリンターのデバイス名などを取得する
 		//
-		memset_raw ( &pd, 0, sizeof(pd) );
+		PRINTDLG pd{};
 		pd.lStructSize	= sizeof(pd);
 		pd.Flags		= PD_RETURNDEFAULT;
 		if( !::PrintDlg( &pd ) ){
 			pMYDEVMODE->m_bPrinterNotFound = TRUE;	/* プリンターがなかったフラグ */
 			return FALSE;
 		}
-		pMYDEVMODE->m_bPrinterNotFound = FALSE;	/* プリンターがなかったフラグ */
-
-		/* 初期化 */
-		memset_raw( pMYDEVMODE, 0, sizeof(*pMYDEVMODE) );
 		m_hDevMode = pd.hDevMode;
 		m_hDevNames = pd.hDevNames;
 	}
 
 	// MYDEVMODEへのコピー
-	pDEVMODE = (DEVMODE*)::GlobalLock( m_hDevMode );
-	pDEVNAMES = (DEVNAMES*)::GlobalLock( m_hDevNames );
-
-	// プリンタードライバー名
-	wcscpy_s(
-		pMYDEVMODE->m_szPrinterDriverName,
-		int(std::size(pMYDEVMODE->m_szPrinterDriverName)),
-		(const WCHAR*)pDEVNAMES + pDEVNAMES->wDriverOffset
-	);
-	// プリンターデバイス名
-	wcscpy_s(
-		pMYDEVMODE->m_szPrinterDeviceName,
-		int(std::size(pMYDEVMODE->m_szPrinterDeviceName)),
-		(const WCHAR*)pDEVNAMES + pDEVNAMES->wDeviceOffset
-	);
-	// プリンターポート名
-	wcscpy_s(
-		pMYDEVMODE->m_szPrinterOutputName,
-		int(std::size(pMYDEVMODE->m_szPrinterOutputName)),
-		(const WCHAR*)pDEVNAMES + pDEVNAMES->wOutputOffset
-	);
-
-	// プリンターから得られた、dmFieldsは変更しない
-	// プリンターがサポートしないbitをセットすると、プリンタードライバーによっては、不安定な動きをする場合がある
-	// pMYDEVMODEは、コピーしたいbitで１のものだけコピーする
-	// →プリンターから得られた dmFieldsが1でないLength,Width情報に、間違った長さが入っているプリンタードライバーでは、
-	//   縦・横が正しく印刷されない不具合となっていた(2003.07.03 かろと)
-	pMYDEVMODE->dmFields = pDEVMODE->dmFields & (DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERLENGTH | DM_PAPERWIDTH);
-	pMYDEVMODE->dmOrientation		= pDEVMODE->dmOrientation;
-	pMYDEVMODE->dmPaperSize			= pDEVMODE->dmPaperSize;
-	pMYDEVMODE->dmPaperLength		= pDEVMODE->dmPaperLength;
-	pMYDEVMODE->dmPaperWidth		= pDEVMODE->dmPaperWidth;
-
-	DEBUG_TRACE( L" (入力/出力) デバイス ドライバー=[%s]\n", (WCHAR*)pDEVNAMES + pDEVNAMES->wDriverOffset );
-	DEBUG_TRACE( L" (入力/出力) デバイス名=[%s]\n",        (WCHAR*)pDEVNAMES + pDEVNAMES->wDeviceOffset );
-	DEBUG_TRACE( L"物理出力メディア (出力ポート) =[%s]\n", (WCHAR*)pDEVNAMES + pDEVNAMES->wOutputOffset );
-	DEBUG_TRACE( L"デフォルトのプリンターか=[%d]\n",          pDEVNAMES->wDefault );
-
-	::GlobalUnlock( m_hDevMode );
-	::GlobalUnlock( m_hDevNames );
+	if (!CapturePrinter(*pMYDEVMODE)) return FALSE;
+	pMYDEVMODE->m_bPrinterNotFound = FALSE;
 	return TRUE;
 }
 
@@ -265,10 +239,6 @@ HDC CPrint::CreateDC(
 	WCHAR*		pszErrMsg		/* エラーメッセージ格納場所 */
 )
 {
-	HDC			hdc = nullptr;
-	HANDLE		hPrinter = nullptr;
-	DEVMODE*	pDEVMODE;
-
 	// プリンターが選択されていなければ、NULLを返す
 	if ( m_hDevMode == nullptr ) {
 		return nullptr;
@@ -277,6 +247,7 @@ HDC CPrint::CreateDC(
 	//
 	// OpenPrinter()で、デバイス名でプリンターハンドルを取得
 	//
+	HANDLE hPrinter = nullptr;
 	if( !::OpenPrinter(
 		pMYDEVMODE->m_szPrinterDeviceName,		/* プリンターデバイス名 */
 		&hPrinter,					/* プリンターハンドルのポインタ */
@@ -287,14 +258,16 @@ HDC CPrint::CreateDC(
 			LS(STR_ERR_CPRINT01),
 			pMYDEVMODE->m_szPrinterDeviceName	/* プリンターデバイス名 */
 		);
-		goto end_of_func;
+		return nullptr;
 	}
-
-	pDEVMODE = (DEVMODE*)::GlobalLock( m_hDevMode );
-	pDEVMODE->dmOrientation			= pMYDEVMODE->dmOrientation;
-	pDEVMODE->dmPaperSize			= pMYDEVMODE->dmPaperSize;
-	pDEVMODE->dmPaperLength			= pMYDEVMODE->dmPaperLength;
-	pDEVMODE->dmPaperWidth			= pMYDEVMODE->dmPaperWidth;
+	const cxx::ResourceHolder<&::ClosePrinter> closePrinter(hPrinter);
+	auto* pDEVMODE = LockPrinterMode(m_hDevMode);
+	if (!pDEVMODE) {
+		auto_sprintf(pszErrMsg, LS(STR_ERR_CPRINT01), pMYDEVMODE->m_szPrinterDeviceName);
+		return nullptr;
+	}
+	const cxx::ResourceHolder<&::GlobalUnlock> unlockMode(m_hDevMode);
+	pMYDEVMODE->ApplyPaper(*pDEVMODE);
 
 	//
 	//DocumentProperties()でアプリケーション独自のプリンター設定に変更する
@@ -308,7 +281,7 @@ HDC CPrint::CreateDC(
 		DM_OUT_BUFFER | DM_IN_BUFFER
 	);
 	/* 指定デバイスに対するデバイス コンテキストを作成します。 */
-	hdc = ::CreateDC(
+	const auto hdc = ::CreateDC(
 		pMYDEVMODE->m_szPrinterDriverName,	/* プリンタードライバー名 */
 		pMYDEVMODE->m_szPrinterDeviceName,	/* プリンターデバイス名 */
 		pMYDEVMODE->m_szPrinterOutputName,	/* プリンターポート名 */
@@ -318,18 +291,7 @@ HDC CPrint::CreateDC(
 	// pMYDEVMODEは、コピーしたいbitで１のものだけコピーする
 	// →プリンターから得られた dmFieldsが1でないLength,Width情報に、間違った長さが入っているプリンタードライバーでは、
 	//   縦・横が正しく印刷されない不具合となっていた(2003.07.03 かろと)
-	pMYDEVMODE->dmFields = pDEVMODE->dmFields & (DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERLENGTH | DM_PAPERWIDTH);
-	pMYDEVMODE->dmOrientation		= pDEVMODE->dmOrientation;
-	pMYDEVMODE->dmPaperSize			= pDEVMODE->dmPaperSize;
-	pMYDEVMODE->dmPaperLength		= pDEVMODE->dmPaperLength;
-	pMYDEVMODE->dmPaperWidth		= pDEVMODE->dmPaperWidth;
-
-	::GlobalUnlock( m_hDevMode );
-
-end_of_func:;
-	if (hPrinter != nullptr) {
-		::ClosePrinter( hPrinter );
-	}
+	pMYDEVMODE->CapturePaper(*pDEVMODE);
 
 	return hdc;
 }
@@ -400,8 +362,6 @@ BOOL CPrint::GetPaperSize(
 	MYDEVMODE*	pDEVMODE
 )
 {
-	short	nWork;
-
 	if( pDEVMODE->dmFields &  DM_PAPERSIZE ){
 		// 2006.08.14 Moca swich/caseテーブルを廃止して 用紙情報を統合
 		const PAPER_INFO* pi = FindPaperInfo( pDEVMODE->dmPaperSize );
@@ -430,9 +390,7 @@ BOOL CPrint::GetPaperSize(
 	}
 	/* 用紙の方向 */
 	if( DMORIENT_LANDSCAPE == pDEVMODE->dmOrientation ){
-		nWork = *pnPaperAllWidth;
-		*pnPaperAllWidth = *pnPaperAllHeight;
-		*pnPaperAllHeight = nWork;
+		std::swap(*pnPaperAllWidth, *pnPaperAllHeight);
 	}
 	return TRUE;
 }
@@ -506,16 +464,16 @@ void CPrint::PrintClose( HDC hdc )
 }
 
 /* 用紙の名前を取得 */
-WCHAR* CPrint::GetPaperName( int nPaperSize, WCHAR* pszPaperName )
+WCHAR* CPrint::GetPaperName( int nPaperSize, std::span<WCHAR> pszPaperName )
 {
 	// 2006.08.14 Moca 用紙情報の統合
 	const PAPER_INFO* paperInfo = FindPaperInfo( nPaperSize );
 	if( nullptr != paperInfo ){
-		wcscpy( pszPaperName, paperInfo->m_pszName );
+		auto_strcpy_s( pszPaperName, paperInfo->m_pszName );
 	}else{
-		wcscpy( pszPaperName, LS(STR_ERR_CPRINT03) );
+		auto_strcpy_s( pszPaperName, LS(STR_ERR_CPRINT03) );
 	}
-	return pszPaperName;
+	return pszPaperName.data();
 }
 
 /*!
@@ -541,7 +499,7 @@ const PAPER_INFO* CPrint::FindPaperInfo( int id )
 */
 void CPrint::SettingInitialize( PRINTSETTING& pPrintSetting, const WCHAR* settingName )
 {
-	wcscpy( pPrintSetting.m_szPrintSettingName, settingName );			/* 印刷設定の名前 */
+	(void)pPrintSetting.Rename(settingName);			/* 印刷設定の名前 */
 	wcscpy( pPrintSetting.m_szPrintFontFaceHan, L"ＭＳ 明朝" );		/* 印刷フォント */
 	wcscpy( pPrintSetting.m_szPrintFontFaceZen, L"ＭＳ 明朝" );		/* 印刷フォント */
 	pPrintSetting.m_bColorPrint = false;		// カラー印刷			// 2013/4/26 Uchi
@@ -583,7 +541,7 @@ void CPrint::SettingInitialize( PRINTSETTING& pPrintSetting, const WCHAR* settin
 	印字可能桁数の計算
 	@date 2013.05.10 aroka 新規作成
 */
-int CPrint::CalculatePrintableColumns( PRINTSETTING *pPS, int nPaperAllWidth, int nLineNumberColumns )
+int CPrint::CalculatePrintableColumns( const PRINTSETTING *pPS, int nPaperAllWidth, int nLineNumberColumns )
 {
 	int nPrintablePaperWidth = nPaperAllWidth - pPS->m_nPrintMarginLX - pPS->m_nPrintMarginRX;
 	if( nPrintablePaperWidth < 0 ){ return 0; }
@@ -602,7 +560,7 @@ int CPrint::CalculatePrintableColumns( PRINTSETTING *pPS, int nPaperAllWidth, in
 	印字可能行数の計算
 	@date 2013.05.10 aroka 新規作成
 */
-int CPrint::CalculatePrintableLines( PRINTSETTING *pPS, int nPaperAllHeight )
+int CPrint::CalculatePrintableLines( const PRINTSETTING *pPS, int nPaperAllHeight )
 {
 	int nPrintablePaperHeight = nPaperAllHeight - pPS->m_nPrintMarginTY - pPS->m_nPrintMarginBY;
 	if( nPrintablePaperHeight < 0 ){ return 0; }
@@ -620,7 +578,7 @@ int CPrint::CalculatePrintableLines( PRINTSETTING *pPS, int nPaperAllHeight )
 	ヘッダー高さの計算(行送り分こみ)
 	@date 2013.05.16 Uchi 新規作成
 */
-int CPrint::CalcHeaderHeight( PRINTSETTING* pPS )
+int CPrint::CalcHeaderHeight( const PRINTSETTING* pPS )
 {
 	if (pPS->m_szHeaderForm[0][0] == L'\0'
 	 && pPS->m_szHeaderForm[1][0] == L'\0'
@@ -645,7 +603,7 @@ int CPrint::CalcHeaderHeight( PRINTSETTING* pPS )
 	フッター高さの計算(行送り分こみ)
 	@date 2013.05.16 Uchi 新規作成
 */
-int CPrint::CalcFooterHeight( PRINTSETTING* pPS )
+int CPrint::CalcFooterHeight( const PRINTSETTING* pPS )
 {
 	if (pPS->m_szFooterForm[0][0] == L'\0'
 	 && pPS->m_szFooterForm[1][0] == L'\0'

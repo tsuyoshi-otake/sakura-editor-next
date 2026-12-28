@@ -11,6 +11,7 @@
 
 #include "remote/identity/RemoteIdentity.h"
 
+#include <iterator>
 #include <algorithm>
 #include <charconv>
 #include <cwctype>
@@ -144,13 +145,13 @@ std::optional<platform::uri::Uri> ResolveAbsoluteFile(
 	}
 	if (fileLocation == EProblemMatcherFileLocation::Absolute) {
 		auto parsed = platform::uri::Uri::FromWindowsPath(captured);
-		return parsed ? std::optional<platform::uri::Uri>(std::move(*parsed.value)) : std::nullopt;
+		return std::move(parsed).ToOptional();
 	}
 
 	if (!workspaceRoot) return std::nullopt;
 	auto rootPath = workspaceRoot->ToWindowsPath();
 	if (!rootPath) return std::nullopt;
-	std::wstring joined = *rootPath.value;
+	std::wstring joined = *rootPath.Value();
 	while (!joined.empty() && (joined.back() == L'\\' || joined.back() == L'/')) joined.pop_back();
 	std::wstring relative(captured);
 	std::replace(relative.begin(), relative.end(), L'/', L'\\');
@@ -159,14 +160,127 @@ std::optional<platform::uri::Uri> ResolveAbsoluteFile(
 	joined.push_back(L'\\');
 	joined += relative;
 	auto parsed = platform::uri::Uri::FromWindowsPath(joined);
-	return parsed ? std::optional<platform::uri::Uri>(std::move(*parsed.value)) : std::nullopt;
+	return std::move(parsed).ToOptional();
 }
+
+//! A run collects diagnostics by comparison key, then publishes one complete
+//! request per resource. Retain the first URI spelling even for Windows aliases.
+class RequestsByResource final {
+public:
+	void Add(const platform::uri::Uri& resource, problems::ProblemMarker marker)
+	{
+		auto found = m_groups.try_emplace(problems::MarkerService::ResourceKey(resource), resource).first;
+		found->second.Add(std::move(marker));
+	}
+
+	[[nodiscard]] std::vector<problems::ReplaceMarkersRequest> Finish(const ProblemMatcherRunContext& context) &&
+	{
+		// Comparison keys can be length-prefixed. Order by the canonical URI,
+		// computing it only once per group, before moving the collected payload.
+		std::vector<std::pair<std::wstring, Group*>> ordered;
+		ordered.reserve(m_groups.size());
+		std::ranges::transform(m_groups, std::back_inserter(ordered), [](auto& item) {
+			return std::pair<std::wstring, Group*>{ item.second.CanonicalUri(), &item.second };
+		});
+		std::sort(ordered.begin(), ordered.end(),
+			[](const auto& left, const auto& right) { return left.first < right.first; });
+		std::vector<problems::ReplaceMarkersRequest> result;
+		result.reserve(ordered.size());
+		for (const auto& item : ordered) std::move(*item.second).Publish(context, result);
+		return result;
+	}
+
+private:
+	class Group final {
+	public:
+		explicit Group(const platform::uri::Uri& resource) : m_resource(resource) {}
+		void Add(problems::ProblemMarker marker) { m_markers.push_back(std::move(marker)); }
+		[[nodiscard]] std::wstring CanonicalUri() const { return m_resource.ToString(); }
+		void Publish(const ProblemMatcherRunContext& context, std::vector<problems::ReplaceMarkersRequest>& result) &&
+		{
+			result.emplace_back(problems::MarkerCollectionIdentity{ context.owner, context.collectionId },
+				std::move(m_resource), std::nullopt, std::move(m_markers));
+		}
+	private:
+		platform::uri::Uri m_resource;
+		std::vector<problems::ProblemMarker> m_markers;
+	};
+
+	std::map<std::wstring, Group, std::less<>> m_groups;
+};
 
 //! Field values accumulated while walking a multiline pattern chain. Each successfully matched
 //! pattern instance overwrites only the fields it actually captures, so an earlier pattern's
 //! `file`/`line` survives into a later pattern that only captures `severity`/`code`/`message`.
-struct AccumulatedFields final {
-	std::optional<platform::uri::Uri> fileUri;
+class AccumulatedFields final {
+public:
+	[[nodiscard]] EProblemMatchStatus Capture(const ProblemMatcherDefinition& definition,
+		const ProblemMatcherPattern& fieldDefinition, const std::wsmatch& match, const ProblemMatcherRunContext& context)
+	{
+		const auto captured = [&match](const int groupIndex) { return match[groupIndex].str(); };
+
+		if (fieldDefinition.file) {
+			auto resolved = ResolveAbsoluteFile(definition.fileLocation, captured(*fieldDefinition.file), context.workspaceRoot);
+			if (!resolved) return EProblemMatchStatus::InvalidFileLocation;
+			fileUri = std::move(resolved);
+		}
+		if (fieldDefinition.line) {
+			const auto value = ParsePositiveInteger(captured(*fieldDefinition.line));
+			if (!value) return EProblemMatchStatus::InvalidLineOrColumnValue;
+			line = value;
+		}
+		if (fieldDefinition.column && (match[*fieldDefinition.column].matched
+			|| !context.workspaceRoot || context.workspaceRoot->Scheme() != L"vscode-remote")) {
+			const auto value = ParsePositiveInteger(captured(*fieldDefinition.column));
+			if (!value) return EProblemMatchStatus::InvalidLineOrColumnValue;
+			column = value;
+		}
+		if (fieldDefinition.endLine) {
+			const auto value = ParsePositiveInteger(captured(*fieldDefinition.endLine));
+			if (!value) return EProblemMatchStatus::InvalidLineOrColumnValue;
+			endLine = value;
+		}
+		if (fieldDefinition.endColumn) {
+			const auto value = ParsePositiveInteger(captured(*fieldDefinition.endColumn));
+			if (!value) return EProblemMatchStatus::InvalidLineOrColumnValue;
+			endColumn = value;
+		}
+		if (fieldDefinition.severity) {
+			const auto value = ParseSeverityWord(captured(*fieldDefinition.severity));
+			if (!value) return EProblemMatchStatus::InvalidSeverityValue;
+			severity = value;
+		}
+		if (fieldDefinition.code) {
+			code = EncodeUtf8(captured(*fieldDefinition.code));
+		}
+		if (fieldDefinition.message) {
+			message = EncodeUtf8(captured(*fieldDefinition.message));
+		}
+		return EProblemMatchStatus::Ok;
+	}
+
+	[[nodiscard]] bool Append(const ProblemMatcherDefinition& definition, const ProblemMatcherEngineLimits& limits, RequestsByResource& grouped, std::size_t& totalMarkers) const
+	{
+		if (fileUri && line && message) {
+			const std::uint32_t startLine = *line - 1;
+			const std::uint32_t startColumn = column ? (*column - 1) : 0;
+			const std::uint32_t lastLine = endLine ? (*endLine - 1) : startLine;
+			const std::uint32_t lastColumn = endColumn ? (*endColumn - 1)
+				: (lastLine == startLine ? startColumn + 1 : startColumn);
+
+			if (++totalMarkers > limits.maximumMarkersPerRun) return false;
+			grouped.Add(*fileUri, {
+				{ startLine, startColumn, lastLine, lastColumn },
+				severity.value_or(definition.defaultSeverity), *message, code,
+				definition.source ? std::optional<std::string>(EncodeUtf8(*definition.source)) : std::nullopt,
+				{},
+			});
+		}
+		return true;
+	}
+
+private:
+	std::optional<platform::uri::Uri> fileUri{};
 	std::optional<std::uint32_t> line;
 	std::optional<std::uint32_t> column;
 	std::optional<std::uint32_t> endLine;
@@ -174,11 +288,6 @@ struct AccumulatedFields final {
 	std::optional<problems::EMarkerSeverity> severity;
 	std::optional<std::string> code;
 	std::optional<std::string> message;
-};
-
-struct CompiledPattern final {
-	const ProblemMatcherPattern* definition{};
-	std::wregex regex;
 };
 
 } // namespace
@@ -234,62 +343,35 @@ std::optional<platform::uri::Uri> ResolveRemoteTaskFile(
 
 ProblemMatcherLookupResult BuiltinProblemMatchers::Resolve(const std::wstring_view name, const bool remotePty)
 {
-	ProblemMatcherDefinition definition;
-	definition.defaultSeverity = problems::EMarkerSeverity::Error;
-	definition.fileLocation = EProblemMatcherFileLocation::Absolute;
+	// The built-ins agree on the first four captures. GCC has no code,
+	// so its message is group five. GCC and tsc are relative to the folder.
+	const auto builtin = [](std::wstring owner, std::wstring source, EProblemMatcherFileLocation location,
+		std::wstring expression, std::optional<int> code, int message) -> ProblemMatcherLookupResult {
+		return { EProblemMatcherLookupStatus::Found, ProblemMatcherDefinition{
+			.owner = std::move(owner),
+			.source = std::move(source),
+			.fileLocation = location,
+			.patterns = { ProblemMatcherPattern{
+				.regexp = std::move(expression), .file = 1, .line = 2, .column = 3,
+				.severity = 4, .code = code, .message = message } },
+		} };
+	};
 
 	if (name == L"$msCompile") {
-		definition.owner = L"msCompile";
-		definition.source = L"msCompile";
-		ProblemMatcherPattern pattern;
-		pattern.regexp =
-			LR"(^(?:\d+>)?(.*?)\((\d+)(?:,(\d+))?\)\s*:\s*(error|warning|info)\s+([A-Za-z]+\d+)\s*:\s*(.*)$)";
-		pattern.file = 1;
-		pattern.line = 2;
-		pattern.column = 3;
-		pattern.severity = 4;
-		pattern.code = 5;
-		pattern.message = 6;
-		definition.patterns = { pattern };
-		return { EProblemMatcherLookupStatus::Found, std::move(definition) };
+		return builtin(L"msCompile", L"msCompile", EProblemMatcherFileLocation::Absolute,
+			LR"(^(?:\d+>)?(.*?)\((\d+)(?:,(\d+))?\)\s*:\s*(error|warning|info)\s+([A-Za-z]+\d+)\s*:\s*(.*)$)", 5, 6);
 	}
-
 	if (name == L"$gcc") {
-		definition.owner = L"gcc";
-		definition.source = L"gcc";
-		// Upstream's gcc matcher declares no fileLocation, which defaults to
-		// relative to the workspace folder.
-		definition.fileLocation = EProblemMatcherFileLocation::Relative;
-		ProblemMatcherPattern pattern;
-		pattern.regexp = remotePty
-			? LR"(^(.*?):(\d+):(\d+):\s*(?:fatal )?(warning|error)\s*:\s*(.*)$)"
-			: LR"(^(.*?):(\d+):(\d+):\s*(warning|error)\s*:\s*(.*)$)";
-		pattern.file = 1;
-		pattern.line = 2;
-		pattern.column = 3;
-		pattern.severity = 4;
-		pattern.message = 5;
-		definition.patterns = { pattern };
-		return { EProblemMatcherLookupStatus::Found, std::move(definition) };
+		return builtin(L"gcc", L"gcc", EProblemMatcherFileLocation::Relative,
+			remotePty
+				? LR"(^(.*?):(\d+):(\d+):\s*(?:fatal )?(warning|error)\s*:\s*(.*)$)"
+				: LR"(^(.*?):(\d+):(\d+):\s*(warning|error)\s*:\s*(.*)$)", std::nullopt, 5);
 	}
-
 	if (name == L"$tsc") {
-		definition.owner = L"typescript";
-		definition.source = L"ts";
-		// Upstream's tsc matcher resolves files relative to the workspace folder.
-		definition.fileLocation = EProblemMatcherFileLocation::Relative;
-		ProblemMatcherPattern pattern;
-		pattern.regexp = remotePty
-			? LR"(^(.*?)[(:](\d+)[,:](\d+)(?:\):|\s+-)\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)"
-			: LR"(^(.*?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)";
-		pattern.file = 1;
-		pattern.line = 2;
-		pattern.column = 3;
-		pattern.severity = 4;
-		pattern.code = 5;
-		pattern.message = 6;
-		definition.patterns = { pattern };
-		return { EProblemMatcherLookupStatus::Found, std::move(definition) };
+		return builtin(L"typescript", L"ts", EProblemMatcherFileLocation::Relative,
+			remotePty
+				? LR"(^(.*?)[(:](\d+)[,:](\d+)(?:\):|\s+-)\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)"
+				: LR"(^(.*?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)", 5, 6);
 	}
 
 	return { EProblemMatcherLookupStatus::UnknownName, std::nullopt };
@@ -318,17 +400,15 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 		if (!hasFile || !hasLine || !hasMessage) return { EProblemMatchStatus::MissingRequiredCaptureField };
 	}
 
-	std::vector<CompiledPattern> compiled;
+	std::vector<std::wregex> compiled;
 	compiled.reserve(definition.patterns.size());
 	for (const auto& pattern : definition.patterns) {
-		CompiledPattern entry;
-		entry.definition = &pattern;
 		try {
-			entry.regex = std::wregex(pattern.regexp, std::regex::ECMAScript);
+			compiled.emplace_back(pattern.regexp, std::regex::ECMAScript);
 		} catch (const std::regex_error&) {
 			return { EProblemMatchStatus::InvalidRegexp };
 		}
-		const auto groupCount = static_cast<std::size_t>(entry.regex.mark_count());
+		const auto groupCount = static_cast<std::size_t>(compiled.back().mark_count());
 		const auto checkIndex = [groupCount](const std::optional<int>& field) {
 			return field && (*field < 1 || static_cast<std::size_t>(*field) > groupCount);
 		};
@@ -337,19 +417,15 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 			|| checkIndex(pattern.code) || checkIndex(pattern.message)) {
 			return { EProblemMatchStatus::InvalidGroupIndex };
 		}
-		compiled.push_back(std::move(entry));
 	}
 
-	std::map<std::wstring, problems::ReplaceMarkersRequest, std::less<>> grouped;
+	RequestsByResource grouped;
 	std::size_t totalMarkers{};
 	std::size_t patternIndex{};
 	AccumulatedFields state;
 
 	const auto emitFieldError = [](const EProblemMatchStatus status, const std::size_t lineIndex) {
-		ProblemMatchOutcome outcome;
-		outcome.status = status;
-		outcome.failingLineIndex = lineIndex;
-		return outcome;
+		return ProblemMatchOutcome{ status, lineIndex, {} };
 	};
 
 	for (std::size_t lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
@@ -362,9 +438,8 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 		}
 
 		for (;;) {
-			const auto& compiledPattern = compiled[patternIndex];
 			std::wsmatch match;
-			if (!std::regex_search(line, match, compiledPattern.regex)) {
+			if (!std::regex_search(line, match, compiled[patternIndex])) {
 				if (patternIndex != 0) {
 					patternIndex = 0;
 					state = AccumulatedFields{};
@@ -373,81 +448,12 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 				break;
 			}
 
-			const auto& fieldDefinition = *compiledPattern.definition;
-			const auto captured = [&match](const int groupIndex) { return match[groupIndex].str(); };
-
-			if (fieldDefinition.file) {
-				auto resolved = ResolveAbsoluteFile(definition.fileLocation, captured(*fieldDefinition.file), context.workspaceRoot);
-				if (!resolved) return emitFieldError(EProblemMatchStatus::InvalidFileLocation, lineIndex);
-				state.fileUri = std::move(resolved);
-			}
-			if (fieldDefinition.line) {
-				const auto value = ParsePositiveInteger(captured(*fieldDefinition.line));
-				if (!value) return emitFieldError(EProblemMatchStatus::InvalidLineOrColumnValue, lineIndex);
-				state.line = value;
-			}
-			if (fieldDefinition.column && (match[*fieldDefinition.column].matched
-				|| !context.workspaceRoot || context.workspaceRoot->Scheme() != L"vscode-remote")) {
-				const auto value = ParsePositiveInteger(captured(*fieldDefinition.column));
-				if (!value) return emitFieldError(EProblemMatchStatus::InvalidLineOrColumnValue, lineIndex);
-				state.column = value;
-			}
-			if (fieldDefinition.endLine) {
-				const auto value = ParsePositiveInteger(captured(*fieldDefinition.endLine));
-				if (!value) return emitFieldError(EProblemMatchStatus::InvalidLineOrColumnValue, lineIndex);
-				state.endLine = value;
-			}
-			if (fieldDefinition.endColumn) {
-				const auto value = ParsePositiveInteger(captured(*fieldDefinition.endColumn));
-				if (!value) return emitFieldError(EProblemMatchStatus::InvalidLineOrColumnValue, lineIndex);
-				state.endColumn = value;
-			}
-			if (fieldDefinition.severity) {
-				const auto value = ParseSeverityWord(captured(*fieldDefinition.severity));
-				if (!value) return emitFieldError(EProblemMatchStatus::InvalidSeverityValue, lineIndex);
-				state.severity = value;
-			}
-			if (fieldDefinition.code) {
-				state.code = EncodeUtf8(captured(*fieldDefinition.code));
-			}
-			if (fieldDefinition.message) {
-				state.message = EncodeUtf8(captured(*fieldDefinition.message));
-			}
-
-			const bool isLastPattern = (patternIndex + 1 == compiled.size());
-			if (isLastPattern) {
-				if (state.fileUri && state.line && state.message) {
-					const std::uint32_t startLine = *state.line - 1;
-					const std::uint32_t startColumn = state.column ? (*state.column - 1) : 0;
-					const std::uint32_t endLine = state.endLine ? (*state.endLine - 1) : startLine;
-					const std::uint32_t endColumn = state.endColumn ? (*state.endColumn - 1)
-						: (endLine == startLine ? startColumn + 1 : startColumn);
-
-					problems::ProblemMarker marker;
-					marker.range = { startLine, startColumn, endLine, endColumn };
-					marker.severity = state.severity.value_or(definition.defaultSeverity);
-					marker.message = *state.message;
-					marker.code = state.code;
-					marker.source = definition.source ? std::optional<std::string>(EncodeUtf8(*definition.source)) : std::nullopt;
-
-					if (++totalMarkers > limits.maximumMarkersPerRun) {
-						return emitFieldError(EProblemMatchStatus::MaximumMarkersExceeded, lineIndex);
-					}
-
-					const auto key = problems::MarkerService::ResourceKey(*state.fileUri);
-					auto found = grouped.find(key);
-					if (found == grouped.end()) {
-						// `platform::uri::Uri` has no default constructor, so the request is
-						// aggregate-initialized rather than default-constructed and assigned.
-						problems::ReplaceMarkersRequest request{
-							{ context.owner, context.collectionId },
-							*state.fileUri,
-							std::nullopt,
-							{},
-						};
-						found = grouped.emplace(key, std::move(request)).first;
-					}
-					found->second.markers.push_back(std::move(marker));
+			const auto& fieldDefinition = definition.patterns[patternIndex];
+			const auto status = state.Capture(definition, fieldDefinition, match, context);
+			if (status != EProblemMatchStatus::Ok) return emitFieldError(status, lineIndex);
+			if (patternIndex + 1 == compiled.size()) {
+				if (!state.Append(definition, limits, grouped, totalMarkers)) {
+					return emitFieldError(EProblemMatchStatus::MaximumMarkersExceeded, lineIndex);
 				}
 
 				if (fieldDefinition.loop) {
@@ -464,20 +470,7 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 		}
 	}
 
-	ProblemMatchOutcome outcome;
-	outcome.status = EProblemMatchStatus::Ok;
-	outcome.replacements.reserve(grouped.size());
-	for (auto& [key, request] : grouped) {
-		outcome.replacements.push_back(std::move(request));
-	}
-	// ResourceKey can be length-prefixed and is not a sort key.
-	// Order the emitted requests by their canonical URI instead,
-	// which is both deterministic and the order a reader expects.
-	std::sort(outcome.replacements.begin(), outcome.replacements.end(),
-		[](const problems::ReplaceMarkersRequest& left, const problems::ReplaceMarkersRequest& right) {
-			return left.resource.ToString() < right.resource.ToString();
-		});
-	return outcome;
+	return { EProblemMatchStatus::Ok, std::nullopt, std::move(grouped).Finish(context) };
 }
 
 } // namespace workbench::tasks

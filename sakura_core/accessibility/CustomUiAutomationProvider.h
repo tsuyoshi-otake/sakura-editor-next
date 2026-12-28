@@ -6,7 +6,7 @@
 */
 #pragma once
 
-#include <Windows.h>
+#include "cxx/WindowMessage.hpp"
 #include <UIAutomation.h>
 
 #include <string>
@@ -28,16 +28,16 @@ private:
 
 //! Snapshot of an app-owned element in a custom Win32 surface.
 //! Node identifiers are stable for the lifetime of their owning surface.
-struct CustomUiAutomationNode {
-	int id = -1;
-	std::wstring name;
-	std::wstring automationId;
-	CONTROLTYPEID controlType = UIA_CustomControlTypeId;
-	RECT bounds{}; // Client coordinates of AccessibilityWindow().
-	bool enabled = true;
-	bool focused = false;
-	bool invoke = false;
-	std::optional<bool> expanded;
+struct CustomUiAutomationNode final {
+	const int id = -1;
+	const std::wstring name;
+	const std::wstring automationId;
+	const CONTROLTYPEID controlType = UIA_CustomControlTypeId;
+	const RECT bounds{}; // Client coordinates of AccessibilityWindow().
+	const bool enabled = true;
+	const bool focused = false;
+	const bool invoke = false;
+	const std::optional<bool> expanded;
 };
 
 //! Pure visibility rule shared by UI Automation and MSAA providers.
@@ -47,7 +47,7 @@ struct CustomUiAutomationNode {
 class ICustomUiAutomationHost {
 public:
 	virtual ~ICustomUiAutomationHost() = default;
-	[[nodiscard]] virtual HWND AccessibilityWindow() const noexcept = 0;
+	[[nodiscard]] virtual cxx::WindowMessage::Handle AccessibilityWindow() const noexcept = 0;
 	[[nodiscard]] virtual std::shared_ptr<CustomUiAutomationLifetime> AccessibilityLifetime() const noexcept = 0;
 	[[nodiscard]] virtual std::wstring AccessibilityName() const = 0;
 	[[nodiscard]] virtual std::wstring AccessibilityAutomationId() const = 0;
@@ -71,7 +71,7 @@ public:
 
 //! Handles UIA and OBJID_CLIENT WM_GETOBJECT requests. OBJID_CLIENT is exposed through
 //! IAccessible so legacy MSAA clients see the same virtual tree as UI Automation.
-[[nodiscard]] LRESULT HandleGetObject(ICustomUiAutomationHost& host, WPARAM wParam, LPARAM lParam) noexcept;
+[[nodiscard]] LRESULT HandleGetObject(ICustomUiAutomationHost& host, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam) noexcept;
 
 //! Best-effort UIA events. These are no-ops when UIA is unavailable or the host has no HWND.
 void RaiseFocusChanged(ICustomUiAutomationHost& host, int nodeId) noexcept;

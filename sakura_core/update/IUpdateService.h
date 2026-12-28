@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,29 +29,61 @@ namespace update {
 //! installer it describes, which is what lets a new process work out, from disk
 //! alone, that an update is already downloaded, already staged, or was tried and
 //! failed.
-struct UpdateManifest final {
-	//! The build the staged installer would move this installation to.
-	UpdateVersion version;
-	std::wstring tagName;
-	//! Full path to the staged `sakura_install*-x64.exe`.
-	std::wstring installerPath;
-	//! The directory Setup must reinstall into, captured at staging time so the
-	//! exiting process does not have to re-read the registry while shutting down.
-	std::wstring installDirectory;
-	std::uint64_t sizeBytes = 0;
-	//! Lowercase hex; empty when the release carried no digest.
-	std::wstring sha256;
-	//! Kept so a session that starts with an already-staged update can still
-	//! offer `update.showUpdateInfo` without re-fetching the feed.
-	std::wstring releaseUrl;
-	//! Set by `update.restart` and cleared if the quit is cancelled. The last
-	//! process to exit runs the installer only when this is set.
-	bool applyOnExit = false;
-	//! Populated when a previous attempt failed, so the next session can explain
-	//! itself instead of silently offering the same update again.
-	std::wstring lastFailure;
+//! Staging captures the selected installation directory and release URL.
+//! Restart changes only the pending action. The payload identity cannot be
+//! edited independently of the build that was verified.
+class UpdateManifest final {
+public:
+	UpdateManifest(UpdateVersion version, std::wstring tagName, std::wstring installerPath,
+		std::wstring installDirectory, std::uint64_t sizeBytes, std::wstring sha256, std::wstring releaseUrl,
+		bool applyOnExit = false, std::wstring lastFailure = {})
+		: m_version(version), m_tagName(std::move(tagName)), m_installerPath(std::move(installerPath)),
+		  m_installDirectory(std::move(installDirectory)), m_sizeBytes(sizeBytes), m_sha256(std::move(sha256)),
+		  m_releaseUrl(std::move(releaseUrl)), m_applyOnExit(applyOnExit), m_lastFailure(std::move(lastFailure)) {}
 
-	[[nodiscard]] bool operator==(const UpdateManifest&) const = default;
+	[[nodiscard]] UpdateVersion Version() const noexcept { return m_version; }
+	[[nodiscard]] const std::wstring& TagName() const noexcept { return m_tagName; }
+	[[nodiscard]] const std::wstring& InstallerPath() const noexcept { return m_installerPath; }
+	[[nodiscard]] const std::wstring& InstallDirectory() const noexcept { return m_installDirectory; }
+	[[nodiscard]] std::uint64_t SizeBytes() const noexcept { return m_sizeBytes; }
+	[[nodiscard]] const std::wstring& Sha256() const noexcept { return m_sha256; }
+	[[nodiscard]] const std::wstring& ReleaseUrl() const noexcept { return m_releaseUrl; }
+	[[nodiscard]] bool ApplyOnExit() const noexcept { return m_applyOnExit; }
+	[[nodiscard]] const std::wstring& LastFailure() const noexcept { return m_lastFailure; }
+
+	[[nodiscard]] static UpdateManifest Staged(const Update& candidate, std::wstring installerPath,
+		std::wstring installDirectory)
+	{
+		return { candidate.Version(), candidate.TagName(), std::move(installerPath), std::move(installDirectory),
+			candidate.SizeBytes(), candidate.Sha256().value_or(std::wstring{}), candidate.ReleaseUrl() };
+	}
+	[[nodiscard]] Update Restore(std::wstring assetName) && noexcept
+	{
+		std::optional<std::wstring> digest;
+		if (!m_sha256.empty()) digest.emplace(std::move(m_sha256));
+		return { m_version, std::move(m_tagName), std::move(assetName), {}, m_sizeBytes, std::move(digest), std::move(m_releaseUrl) };
+	}
+
+	void ArmForExit() noexcept { m_applyOnExit = true; }
+	void AbortRestart() noexcept { m_applyOnExit = false; }
+	void RecordLaunchFailure(std::wstring reason) noexcept
+	{
+		m_applyOnExit = false;
+		m_lastFailure = std::move(reason);
+	}
+
+	friend bool operator==(const UpdateManifest&, const UpdateManifest&) = default;
+
+private:
+	UpdateVersion m_version;
+	std::wstring m_tagName;
+	std::wstring m_installerPath;
+	std::wstring m_installDirectory;
+	std::uint64_t m_sizeBytes;
+	std::wstring m_sha256;
+	std::wstring m_releaseUrl;
+	bool m_applyOnExit;
+	std::wstring m_lastFailure;
 };
 
 //! Where downloads live and what is known about them. The Win32 implementation
@@ -84,14 +117,20 @@ public:
 };
 
 //! Whether this installation can update itself, and where to.
-struct UpdateInstallTarget final {
-	EUpdateType type = EUpdateType::Archive;
-	//! Where Setup has to install: the running copy's own directory when it is
-	//! itself an installation, otherwise the `InstallLocation` recorded in the
-	//! uninstall key. Empty for `Archive`.
-	std::wstring installDirectory;
+//! An Archive has no installation directory. Setup captures the actual
+//! installation selected by the process or the uninstall registry entry.
+class UpdateInstallTarget final {
+public:
+	UpdateInstallTarget(EUpdateType type = EUpdateType::Archive, std::wstring installDirectory = {})
+		: m_type(type), m_installDirectory(std::move(installDirectory)) {}
 
-	[[nodiscard]] bool operator==(const UpdateInstallTarget&) const = default;
+	[[nodiscard]] EUpdateType Type() const noexcept { return m_type; }
+	[[nodiscard]] const std::wstring& InstallDirectory() const noexcept { return m_installDirectory; }
+	friend bool operator==(const UpdateInstallTarget&, const UpdateInstallTarget&) = default;
+
+private:
+	EUpdateType m_type;
+	std::wstring m_installDirectory;
 };
 
 //! Decides whether an update can be installed and where. `Setup` when the
@@ -153,7 +192,15 @@ public:
 	virtual void PostDelayed(std::chrono::milliseconds delay, std::function<void()> work) = 0;
 };
 
-using UpdateServiceSubscriptionId = std::uint64_t;
+//! An observer can outlive the update service. Releasing its handle or
+//! destroying the service cancels deliveries not yet acquired. Neither
+//! waits for an already acquired callback, which may release its own handle.
+class IUpdateSubscription {
+public:
+	virtual ~IUpdateSubscription() = default;
+};
+
+using UpdateSubscription = std::unique_ptr<IUpdateSubscription>;
 using UpdateServiceListener = std::function<void(const UpdateState&)>;
 
 //! Upstream `IUpdateService`, minus the members that only exist for providers
@@ -180,10 +227,10 @@ public:
 	//! Only meaningful while `downloading`.
 	virtual void CancelUpdate() = 0;
 
-	//! Returns nothing when the subscription bound is reached, so a leaking
-	//! caller fails loudly instead of growing the listener list without limit.
-	[[nodiscard]] virtual std::optional<UpdateServiceSubscriptionId> Subscribe(UpdateServiceListener listener) = 0;
-	virtual void Unsubscribe(UpdateServiceSubscriptionId subscriptionId) noexcept = 0;
+	//! Invokes observers in registration order, outside the state lock.
+	//! Registrations made during delivery start with the next state change.
+	//! An empty listener or a full subscription list returns an empty handle.
+	[[nodiscard]] virtual UpdateSubscription Observe(UpdateServiceListener listener) = 0;
 };
 
 } // namespace update

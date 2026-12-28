@@ -6,43 +6,26 @@
 */
 #include "StdAfx.h"
 #include "platform/controlipc/ControlStorageRpcServerAdapter.h"
+#include "platform/controlipc/ControlRpcDispatch.h"
 
-#include <shared_mutex>
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 
 namespace platform::controlipc {
 namespace {
 
-ControlIpcFrame ServerStoppingResponse(const ControlIpcFrame& request, std::uint64_t generation) noexcept
-{
-	try {
-		const auto payload = EncodeControlIpcError({ EControlIpcTerminalStatus::ServerStopping, "storage RPC server is stopping" });
-		return { { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Error,
-			EControlIpcFlags::Response | EControlIpcFlags::Terminal, request.header.requestId, generation },
-			payload.value_or(std::vector<std::uint8_t>{}) };
-	} catch (...) {
-		return { { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Error,
-			EControlIpcFlags::Response | EControlIpcFlags::Terminal, request.header.requestId, generation }, {} };
-	}
-}
-
 void ValidateIdentity(const ControlStorageRpcSessionIdentity& identity)
 {
 	// The storage RPC codec is the authoritative validation for the externally
 	// visible profile identifier. Validate before creating gate/session state.
-	if (identity.generation == 0 || !EncodeControlStorageHello(identity.profileId)) {
+	if (identity.Generation() == 0 || !EncodeControlStorageHello(identity.ProfileId())) {
 		throw std::invalid_argument("Control storage RPC server identity is invalid");
 	}
 }
 
 } // namespace
 
-struct CControlStorageRpcServerAdapter::Gate final {
-	mutable std::shared_mutex mutex;
-	EControlStorageRpcServerAdapterState state = EControlStorageRpcServerAdapterState::Accepting;
-};
+struct CControlStorageRpcServerAdapter::Gate final : ControlRpcDispatchGate<EControlStorageRpcServerAdapterState> {};
 
 class CControlStorageRpcServerAdapter::SessionHandler final : public IControlIpcSessionHandler {
 public:
@@ -65,11 +48,10 @@ private:
 ControlIpcFrameDispatchResult CControlStorageRpcServerAdapter::SessionHandler::HandleFrame(
 	const ControlIpcSessionContext&, const ControlIpcFrame& frame)
 {
-	// The shared lock makes a frame accepted before shutdown linearize before the
-	// state transition. Shutdown waits for such calls to settle before closing.
-	std::shared_lock lock(m_gate->mutex);
-	if (m_gate->state != EControlStorageRpcServerAdapterState::Accepting) {
-		return { { ServerStoppingResponse(frame, m_session.GetIdentity().generation) }, EControlIpcSessionDecision::Close };
+	const Gate::Admission admission(*m_gate);
+	if (!admission) {
+		return { { ControlRpcError(frame, EControlIpcTerminalStatus::ServerStopping,
+			m_session.GetIdentity().Generation(), "storage RPC server is stopping") }, EControlIpcSessionDecision::Close };
 	}
 	return { { m_session.Process(frame) }, EControlIpcSessionDecision::KeepOpen };
 }
@@ -95,23 +77,17 @@ CControlStorageRpcServerAdapter::~CControlStorageRpcServerAdapter()
 
 bool CControlStorageRpcServerAdapter::BeginStopping() noexcept
 {
-	std::unique_lock lock(m_gate->mutex);
-	if (m_gate->state != EControlStorageRpcServerAdapterState::Accepting) return false;
-	m_gate->state = EControlStorageRpcServerAdapterState::Stopping;
-	return true;
+	return m_gate->BeginStopping();
 }
 
 void CControlStorageRpcServerAdapter::Stop() noexcept
 {
-	std::unique_lock lock(m_gate->mutex);
-	if (m_gate->state == EControlStorageRpcServerAdapterState::Stopped) return;
-	m_gate->state = EControlStorageRpcServerAdapterState::Stopped;
+	m_gate->Stop();
 }
 
 EControlStorageRpcServerAdapterState CControlStorageRpcServerAdapter::State() const noexcept
 {
-	std::shared_lock lock(m_gate->mutex);
-	return m_gate->state;
+	return m_gate->Current();
 }
 
 bool CControlStorageRpcServerAdapter::IsAccepting() const noexcept
@@ -122,8 +98,8 @@ bool CControlStorageRpcServerAdapter::IsAccepting() const noexcept
 std::unique_ptr<IControlIpcSessionHandler> CControlStorageRpcServerAdapter::CreateSession(
 	const ControlIpcSessionContext&)
 {
-	std::shared_lock lock(m_gate->mutex);
-	if (m_gate->state != EControlStorageRpcServerAdapterState::Accepting) return nullptr;
+	const Gate::Admission admission(*m_gate);
+	if (!admission) return nullptr;
 	return std::make_unique<SessionHandler>(m_identity, m_storage, m_gate);
 }
 

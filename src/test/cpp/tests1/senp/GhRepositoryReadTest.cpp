@@ -2,6 +2,7 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
 #include "senp/github/GhRepositoryRead.h"
+#include <stdexcept>
 
 #include <memory>
 #include <string>
@@ -32,6 +33,7 @@ public:
 	GhProcessOutcome RunAuthenticated(const std::vector<std::wstring>& arguments,
 		std::uint32_t timeout, std::size_t output, std::size_t error, HANDLE) override
 	{
+		if (m_throw) throw std::runtime_error("read failed");
 		m_arguments = arguments;
 		m_timeoutMilliseconds = timeout;
 		m_maximumOutputBytes = output;
@@ -45,7 +47,8 @@ public:
 		return RunAuthenticated(arguments, timeout, output, error, stop);
 	}
 	void Revoke() noexcept override {}
-	void Set(EBoundedProcessStatus status, std::string output)
+	void ThrowOnRead() noexcept { m_throw = true; }
+	void Set(EBoundedProcessStatus status, const std::string& output)
 	{
 		m_outcome = { status, status == EBoundedProcessStatus::Succeeded ? 0 : 1,
 			Bytes(output), {} };
@@ -55,6 +58,7 @@ public:
 	[[nodiscard]] std::size_t MaximumOutputBytes() const noexcept { return m_maximumOutputBytes; }
 	[[nodiscard]] std::size_t MaximumErrorBytes() const noexcept { return m_maximumErrorBytes; }
 private:
+	bool m_throw{};
 	GhProcessOutcome m_outcome{ EBoundedProcessStatus::Failed, 1, {}, {} };
 	std::vector<std::wstring> m_arguments;
 	std::uint32_t m_timeoutMilliseconds = 0;
@@ -148,6 +152,19 @@ TEST(GhRepositoryRead, BuildsValidatedQueryAndConditionalHeaderThroughThePolicy)
 		fixture.Policy().PrepareRepositoryRead(fixture.Probe(), Request({}, L"etag\r\ninjected")).Status());
 }
 
+TEST(GhRepositoryRead, ThrowingReadKeepsTheAdmittedPageWithoutPartialContent)
+{
+	Fixture fixture;
+	fixture.CredentialValue().ThrowOnRead();
+	auto account = fixture.Account();
+	auto result = fixture.Reader().Read(account, fixture.Probe(), Request({ { L"page", L"2" } }), nullptr);
+	EXPECT_EQ(GhRepositoryResponseStatus::Failed, result.Status());
+	EXPECT_EQ(2u, result.CurrentPage());
+	EXPECT_TRUE(result.Body().empty());
+	EXPECT_FALSE(result.TakeDocument());
+	EXPECT_FALSE(result.NextPage());
+}
+
 TEST(GhRepositoryRead, ReturnsOneJsonPageWithEtagAndOnlyTheNextPageNumber)
 {
 	Fixture fixture;
@@ -167,12 +184,12 @@ TEST(GhRepositoryRead, ReturnsOneJsonPageWithEtagAndOnlyTheNextPageNumber)
 	// The validating parse's DOM travels with the page so projection parses
 	// nothing a second time.
 	auto document = result.TakeDocument();
-	ASSERT_TRUE(document.has_value());
+	ASSERT_NE(nullptr, document.get());
 	const auto* array = std::get_if<platform::serialization::JsoncValue::Array>(&document->Value());
 	ASSERT_NE(nullptr, array);
 	ASSERT_EQ(1U, array->size());
 	EXPECT_NE(nullptr, std::get_if<platform::serialization::JsoncValue::Object>(&array->front().Value()));
-	EXPECT_FALSE(result.TakeDocument().has_value());
+	EXPECT_EQ(nullptr, result.TakeDocument().get());
 }
 
 TEST(GhRepositoryRead, NormalizesNotModifiedEvenWhenTheCliReturnsNonzero)

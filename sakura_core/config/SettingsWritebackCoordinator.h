@@ -10,11 +10,13 @@
 #include "config/ConfigurationFileSourceController.h"
 #include "config/editing/CJsoncConfigurationEditor.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace config {
 
@@ -22,9 +24,9 @@ namespace config {
 //! owns the post-write resnapshot.  Callers cannot publish a document without
 //! immediately reconciling the semantic configuration model from the file.
 struct SettingsWritebackRequest final {
-	editing::ConfigurationDocumentEditRequest edit;
-	std::string documentKey;
-	ConfigurationSource source;
+	const editing::ConfigurationDocumentEditRequest edit;
+	const std::string documentKey;
+	const ConfigurationSource source;
 };
 
 enum class ESettingsWritebackStatus : std::uint8_t {
@@ -44,11 +46,18 @@ enum class ESettingsWritebackStatus : std::uint8_t {
 //! Stable category-only result.  It deliberately carries the underlying typed
 //! outcomes but no URI, path, key, or serialized setting value.
 struct SettingsWritebackResult final {
-	ESettingsWritebackStatus status = ESettingsWritebackStatus::Failed;
-	std::size_t attempts = 0;
-	editing::ConfigurationDocumentEditResult edit;
-	std::optional<ConfigurationFileSourceControllerResult> resnapshot;
-	std::string diagnostic;
+	SettingsWritebackResult() = default;
+	SettingsWritebackResult(ESettingsWritebackStatus outcome, std::string diagnostic,
+		std::size_t count = 0, editing::ConfigurationDocumentEditResult edited = {},
+		std::optional<ConfigurationFileSourceControllerResult> snapshot = std::nullopt) noexcept
+		: status(outcome), attempts(count), m_edit(std::move(edited)),
+		  m_resnapshot(std::move(snapshot)), m_diagnostic(std::move(diagnostic)) {}
+
+	const ESettingsWritebackStatus status = ESettingsWritebackStatus::Failed;
+	const std::size_t attempts = 0;
+	[[nodiscard]] const editing::ConfigurationDocumentEditResult& Edit() const noexcept { return m_edit; }
+	[[nodiscard]] const std::optional<ConfigurationFileSourceControllerResult>& Resnapshot() const noexcept { return m_resnapshot; }
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -56,6 +65,13 @@ struct SettingsWritebackResult final {
 			|| status == ESettingsWritebackStatus::NoChange
 			|| status == ESettingsWritebackStatus::Replayed;
 	}
+
+private:
+	// Callback recovery can transfer an already committed write without
+	// allocating to copy either diagnostic or the nested JSONC failure.
+	editing::ConfigurationDocumentEditResult m_edit;
+	std::optional<ConfigurationFileSourceControllerResult> m_resnapshot;
+	std::string m_diagnostic;
 };
 
 //! Serial, bounded bridge between JSONC-preserving writeback and the existing
@@ -89,8 +105,10 @@ private:
 
 	CConfigurationFileSourceController& m_fileSources;
 	editing::CJsoncConfigurationEditor m_editor;
-	mutable std::mutex m_mutex;
-	bool m_stopped = false;
+	// Only Write and Stop serialize. An observer invoked by the resnapshot
+	// can inspect the terminal flag while the writer owns this transaction.
+	std::mutex m_mutex;
+	std::atomic_bool m_stopped{false};
 };
 
 } // namespace config

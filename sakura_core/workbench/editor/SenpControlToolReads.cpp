@@ -160,8 +160,8 @@ bool CSenpControlToolReads::Start(const senp::ContributionOwnerIdentity& owner,
 	if (read.arguments.size() > platform::controlipc::kControlSenpRpcMaximumArguments) return false;
 	// The broker's own coherence rules would refuse a request shaped like this,
 	// so the boundary fails here instead of dispatching something unencodable.
-	if (owner.extensionId.empty() || owner.generation <= 0 || owner.workspaceRevision < 0
-		|| owner.accountGeneration < 0 || m_options.SenpProfileId().empty()) {
+	if (owner.ExtensionId().empty() || owner.Generation() <= 0 || owner.WorkspaceRevision() < 0
+		|| owner.AccountGeneration() < 0 || m_options.SenpProfileId().empty()) {
 		return false;
 	}
 	try {
@@ -375,8 +375,8 @@ bool CSenpControlToolReads::ReadResource(const senp::ContributionOwnerIdentity& 
 		|| length > platform::controlipc::kControlSenpRpcMaximumResourceChunkBytes) {
 		return false;
 	}
-	if (owner.extensionId.empty() || owner.generation <= 0 || owner.workspaceRevision < 0
-		|| owner.accountGeneration < 0 || m_options.SenpProfileId().empty()) {
+	if (owner.ExtensionId().empty() || owner.Generation() <= 0 || owner.WorkspaceRevision() < 0
+		|| owner.AccountGeneration() < 0 || m_options.SenpProfileId().empty()) {
 		return false;
 	}
 	try {
@@ -593,7 +593,7 @@ void CSenpControlToolReads::FailOwner(const senp::ContributionOwnerIdentity& own
 		auto outstanding = std::move(entry->outstanding);
 		entry->outstanding.clear();
 		if (entry->retired) return;
-		for (auto& read : outstanding) PublishLocked(*entry, read.readId, status, message);
+		for (const auto& read : outstanding) PublishLocked(*entry, read.readId, status, message);
 	} catch (const std::exception&) {
 	}
 }
@@ -624,12 +624,9 @@ void CSenpControlToolReads::Dispatched(const senp::ContributionOwnerIdentity& ow
 		std::lock_guard<std::mutex> lock(m_state->m_mutex);
 		auto* entry = FindLocked(owner);
 		if (!entry) return;
-		for (auto& read : entry->outstanding) {
-			if (read.readId == readId) {
-				read.epoch = epoch;
-				return;
-			}
-		}
+		const auto match = std::ranges::find_if(entry->outstanding,
+			[&](const auto& read) { return read.readId == readId; });
+		if (match != entry->outstanding.end()) match->epoch = epoch;
 	} catch (const std::exception&) {
 	}
 }
@@ -665,11 +662,8 @@ void CSenpControlToolReads::Refuse(const Command& command,
 			// end or a length here would describe a resource the control side
 			// did not describe, and the surface reads none of them once the
 			// result is not Accepted.
-			senp::TextResourceChunk chunk;
-			chunk.result = *result;
-			chunk.handle = command.resourceHandle;
-			chunk.offset = static_cast<std::size_t>(command.resourceOffset);
-			answer.chunk = std::move(chunk);
+			answer.chunk = senp::TextResourceChunk::Refused(*result, command.resourceHandle,
+				static_cast<std::size_t>(command.resourceOffset));
 		}
 		Answer(command.owner, std::move(answer));
 	} catch (const std::exception&) {
@@ -930,22 +924,18 @@ void CSenpControlToolReads::Fetch(Command command) noexcept
 		Refuse(command, senp::TextResourceResult::Invalid);
 		return;
 	}
-	senp::TextResourceChunk chunk;
 	// The chunk as the store answered it. The codec has already refused a state
 	// or an end outside its enumeration and a chunk reaching past its resource,
 	// so nothing is reinterpreted here - only carried.
-	chunk.result = senp::TextResourceResult::Accepted;
-	chunk.state = static_cast<senp::TextResourceState>(answer.Response().ResourceState());
-	chunk.end = static_cast<senp::TextResourceEnd>(answer.Response().ResourceEnd());
-	chunk.handle = answer.Response().ResourceHandle();
-	chunk.revision = answer.Response().ResourceRevision();
-	chunk.offset = static_cast<std::size_t>(answer.Response().ResourceOffset());
-	chunk.length = static_cast<std::size_t>(answer.Response().ResourceLength());
-	chunk.bytes = answer.Response().ResourceBytes();
 	SenpToolResourceAnswer settled;
 	settled.handle = command.resourceHandle;
 	settled.offset = command.resourceOffset;
-	settled.chunk = std::move(chunk);
+	settled.chunk.emplace(senp::TextResourceResult::Accepted,
+		static_cast<senp::TextResourceState>(answer.Response().ResourceState()),
+		static_cast<senp::TextResourceEnd>(answer.Response().ResourceEnd()),
+		answer.Response().ResourceHandle(), answer.Response().ResourceRevision(),
+		static_cast<std::size_t>(answer.Response().ResourceOffset()),
+		static_cast<std::size_t>(answer.Response().ResourceLength()), answer.Response().ResourceBytes());
 	Answer(command.owner, std::move(settled));
 }
 

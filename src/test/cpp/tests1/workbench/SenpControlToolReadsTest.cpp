@@ -6,6 +6,7 @@
 */
 #include "pch.h"
 
+#include <iterator>
 #include <sakura/controlipc/ControlIpcSecurity.h>
 #include "workbench/editor/SenpControlToolReads.h"
 #include "platform/controlipc/ControlStorageRpc.h"
@@ -42,9 +43,9 @@ constexpr std::uint64_t kGeneration = 7;
 constexpr wchar_t kSenpProfile[] = L"github-profile";
 constexpr wchar_t kExtension[] = L"sakura.github-pull-requests";
 
-senp::ContributionOwnerIdentity Owner()
+senp::ContributionOwnerIdentity Owner(std::int64_t generation = 7)
 {
-	return { kExtension, std::wstring(64, L'a'), 7, 11, 13 };
+	return { kExtension, std::wstring(64, L'a'), generation, 11, 13 };
 }
 
 senp::ContributionOwnerIdentity OtherOwner()
@@ -397,7 +398,7 @@ ControlIpcFrame Answer(const ControlIpcFrame& request, platform::controlipc::ECo
 	return { { platform::controlipc::kControlIpcMajorVersion,
 		platform::controlipc::kControlIpcMinorVersion, kind,
 		platform::controlipc::EControlIpcFlags::Response | platform::controlipc::EControlIpcFlags::Terminal,
-		request.header.requestId, kGeneration }, std::move(payload) };
+		request.Header().RequestId(), kGeneration }, std::move(payload) };
 }
 
 class CBrokerChannel final : public platform::controlipc::IControlPlatformClientChannel {
@@ -413,7 +414,7 @@ public:
 	platform::controlipc::ControlIpcTransportResult Exchange(const ControlIpcFrame& request,
 		std::vector<ControlIpcFrame>& responses, std::chrono::milliseconds) override
 	{
-		if (request.header.kind == platform::controlipc::EControlIpcKind::Hello) {
+		if (request.Header().Kind() == platform::controlipc::EControlIpcKind::Hello) {
 			if (!m_broker->BeginHello()) {
 				return { false, platform::controlipc::EControlIpcTransportDisconnectReason::IoError, 0,
 					L"severed" };
@@ -424,12 +425,12 @@ public:
 				std::move(*hello)));
 			return { true, platform::controlipc::EControlIpcTransportDisconnectReason::None, 0, L"" };
 		}
-		auto fields = platform::controlipc::DecodeControlIpcFields(request.payload);
-		if (fields.outcome != platform::controlipc::EControlIpcFieldDecodeOutcome::Decoded
-			|| fields.fields.size() != 1) {
+		auto fields = platform::controlipc::DecodeControlIpcFields(request.Payload());
+		if (fields.Outcome() != platform::controlipc::EControlIpcFieldDecodeOutcome::Decoded
+			|| fields.Fields().size() != 1) {
 			return { false, platform::controlipc::EControlIpcTransportDisconnectReason::IoError, 0, L"" };
 		}
-		auto decoded = platform::controlipc::DecodeControlSenpRpcRequest(fields.fields.front().value);
+		auto decoded = platform::controlipc::DecodeControlSenpRpcRequest(fields.Fields().front().Value());
 		if (!decoded) {
 			return { false, platform::controlipc::EControlIpcTransportDisconnectReason::IoError, 0, L"" };
 		}
@@ -550,11 +551,9 @@ constexpr std::chrono::milliseconds kSettle{ 5000 };
 std::vector<ControlSenpRpcRequest> Declarations(const Broker& broker)
 {
 	std::vector<ControlSenpRpcRequest> declarations;
-	for (const auto& request : broker.Requests()) {
-		if (request.Operation() == EControlSenpRpcOperation::AdoptWorkspace) {
-			declarations.push_back(request);
-		}
-	}
+	std::ranges::copy_if(broker.Requests(), std::back_inserter(declarations), [](const auto& request) {
+		return request.Operation() == EControlSenpRpcOperation::AdoptWorkspace;
+	});
 	return declarations;
 }
 
@@ -867,8 +866,7 @@ TEST(SenpControlToolReads, RefusesEveryReadItCannotAccountFor)
 	EXPECT_FALSE(reads.Start(Owner(), context, { L"issues:open:1", L"github", L"", {} }));
 	// The broker's coherence rules reject a generation of zero, so the boundary
 	// refuses here instead of putting an unencodable request on the wire.
-	senp::ContributionOwnerIdentity ungeneration = Owner();
-	ungeneration.generation = 0;
+	const auto ungeneration = Owner(0);
 	EXPECT_FALSE(reads.Start(ungeneration, context, Read(L"issues:open:1")));
 	EXPECT_EQ(0U, reads.OutstandingReads());
 
@@ -896,12 +894,10 @@ TEST(SenpControlToolReads, BoundsTheOwnerScopesAndReadsItWillHold)
 	EXPECT_FALSE(reads.Start(Owner(), context, Read(L"issues:overflow")));
 
 	for (std::size_t index = 1; index < CSenpControlToolReads::MaximumOwners(); ++index) {
-		senp::ContributionOwnerIdentity owner = Owner();
-		owner.generation = static_cast<std::int64_t>(index) + 100;
+		const auto owner = Owner(static_cast<std::int64_t>(index) + 100);
 		ASSERT_TRUE(reads.Start(owner, Context(L"tool.1", 1), Read(L"issues:open:1")));
 	}
-	senp::ContributionOwnerIdentity overflow = Owner();
-	overflow.generation = 999;
+	const auto overflow = Owner(999);
 	EXPECT_FALSE(reads.Start(overflow, Context(L"tool.1", 1), Read(L"issues:open:1")));
 	EXPECT_EQ(senp::CSenpRuntimeSession::kMaximumPending + CSenpControlToolReads::MaximumOwners() - 1,
 		reads.OutstandingReads());
@@ -1234,14 +1230,14 @@ TEST(SenpControlToolReads, CarriesEachTextResourceChunkWholeFromTheControlStore)
 	EXPECT_EQ(L"log-1", loading->Handle());
 	EXPECT_EQ(0U, loading->Offset());
 	ASSERT_TRUE(loading->Chunk());
-	EXPECT_EQ(senp::TextResourceResult::Accepted, loading->Chunk()->result);
-	EXPECT_EQ(senp::TextResourceState::Loading, loading->Chunk()->state);
-	EXPECT_EQ(senp::TextResourceEnd::None, loading->Chunk()->end);
-	EXPECT_EQ(L"log-1", loading->Chunk()->handle);
-	EXPECT_EQ(11, loading->Chunk()->revision);
-	EXPECT_EQ(0U, loading->Chunk()->offset);
-	EXPECT_EQ(15U, loading->Chunk()->length);
-	EXPECT_EQ("run step", loading->Chunk()->bytes);
+	EXPECT_EQ(senp::TextResourceResult::Accepted, loading->Chunk()->Result());
+	EXPECT_EQ(senp::TextResourceState::Loading, loading->Chunk()->State());
+	EXPECT_EQ(senp::TextResourceEnd::None, loading->Chunk()->End());
+	EXPECT_EQ(L"log-1", loading->Chunk()->Handle());
+	EXPECT_EQ(11, loading->Chunk()->Revision());
+	EXPECT_EQ(0U, loading->Chunk()->Offset());
+	EXPECT_EQ(15U, loading->Chunk()->Length());
+	EXPECT_EQ("run step", loading->Chunk()->Bytes());
 	// One answer per read: a second drain would hand the same chunk to whatever
 	// asked next.
 	EXPECT_FALSE(reads.TakeResource(Owner()));
@@ -1252,11 +1248,11 @@ TEST(SenpControlToolReads, CarriesEachTextResourceChunkWholeFromTheControlStore)
 	ASSERT_TRUE(complete);
 	EXPECT_EQ(8U, complete->Offset());
 	ASSERT_TRUE(complete->Chunk());
-	EXPECT_EQ(senp::TextResourceState::Complete, complete->Chunk()->state);
-	EXPECT_EQ(senp::TextResourceEnd::Complete, complete->Chunk()->end);
-	EXPECT_EQ(8U, complete->Chunk()->offset);
-	EXPECT_EQ(15U, complete->Chunk()->length);
-	EXPECT_EQ(" output", complete->Chunk()->bytes);
+	EXPECT_EQ(senp::TextResourceState::Complete, complete->Chunk()->State());
+	EXPECT_EQ(senp::TextResourceEnd::Complete, complete->Chunk()->End());
+	EXPECT_EQ(8U, complete->Chunk()->Offset());
+	EXPECT_EQ(15U, complete->Chunk()->Length());
+	EXPECT_EQ(" output", complete->Chunk()->Bytes());
 
 	// The read is grant-scoped and names only what the closed operation set
 	// admits for it: no read identity, no tool, no arguments.
@@ -1288,8 +1284,7 @@ TEST(SenpControlToolReads, HoldsOneResourceReadPerOwnerUntilItsAnswerIsDrained)
 	EXPECT_FALSE(reads.ReadResource(Owner(), L"log-1", 0, 0));
 	EXPECT_FALSE(reads.ReadResource(Owner(), L"log-1", 0,
 		platform::controlipc::kControlSenpRpcMaximumResourceChunkBytes + 1));
-	senp::ContributionOwnerIdentity ungeneration = Owner();
-	ungeneration.generation = 0;
+	const auto ungeneration = Owner(0);
 	EXPECT_FALSE(reads.ReadResource(ungeneration, L"log-1", 0, 64));
 
 	ASSERT_TRUE(reads.ReadResource(Owner(), L"log-1", 0, 64));
@@ -1329,10 +1324,10 @@ TEST(SenpControlToolReads, AnswersAResourceReadTheControlSideRefusedWithoutInven
 	// The refusal the control side gave, in the store's own vocabulary, and
 	// nothing besides: no state, length, revision or bytes were answered, so
 	// none are filled in on its behalf.
-	EXPECT_EQ(senp::TextResourceResult::Closed, answer->Chunk()->result);
-	EXPECT_EQ(0U, answer->Chunk()->length);
-	EXPECT_EQ(0, answer->Chunk()->revision);
-	EXPECT_TRUE(answer->Chunk()->bytes.empty());
+	EXPECT_EQ(senp::TextResourceResult::Closed, answer->Chunk()->Result());
+	EXPECT_EQ(0U, answer->Chunk()->Length());
+	EXPECT_EQ(0, answer->Chunk()->Revision());
+	EXPECT_TRUE(answer->Chunk()->Bytes().empty());
 	// A refusal is an answer, so it is not retried.
 	EXPECT_EQ(1, broker->ResourceReads());
 }
@@ -1353,7 +1348,7 @@ TEST(SenpControlToolReads, RemintsTheGrantForAResourceReadTheControlSideCallsExp
 	// Bounded retries, each on a freshly minted grant, and then the refusal the
 	// control side kept giving rather than a generic one: a surface told the
 	// resource expired re-resolves it, where a failure is only reported.
-	EXPECT_EQ(senp::TextResourceResult::Expired, answer->Chunk()->result);
+	EXPECT_EQ(senp::TextResourceResult::Expired, answer->Chunk()->Result());
 	EXPECT_EQ(static_cast<int>(CSenpControlToolReads::MaximumAttempts()), broker->ResourceReads());
 	EXPECT_EQ(static_cast<int>(CSenpControlToolReads::MaximumAttempts()), broker->Issued());
 }

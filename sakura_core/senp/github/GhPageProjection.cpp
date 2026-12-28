@@ -5,6 +5,7 @@
 
 #include <sakura/serialization/JsoncDocument.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -22,7 +23,7 @@ namespace {
 using platform::serialization::CJsoncDocument;
 using platform::serialization::JsoncValue;
 
-class ProjectionField;
+struct ProjectionField;
 using ProjectionFields = std::span<const ProjectionField>;
 
 /*!
@@ -34,19 +35,9 @@ using ProjectionFields = std::span<const ProjectionField>;
 	not "keep everything" - it keeps an array of scalars as it is, and reduces an
 	object to `{}`, which is how a presence marker survives without its payload.
 */
-class ProjectionField final {
-public:
-	constexpr ProjectionField(std::wstring_view name, ProjectionFields members = {}) noexcept
-		: m_name(name), m_members(members)
-	{
-	}
-
-	[[nodiscard]] constexpr std::wstring_view Name() const noexcept { return m_name; }
-	[[nodiscard]] constexpr ProjectionFields Members() const noexcept { return m_members; }
-
-private:
-	std::wstring_view m_name;
-	ProjectionFields m_members;
+struct ProjectionField final {
+	const std::wstring_view name;
+	const ProjectionFields members{};
 };
 
 constexpr std::array<ProjectionField, 1> kUser{ { { L"login" } } };
@@ -150,10 +141,8 @@ constexpr std::array<ShapeProjection, 14> kShapes{ {
 
 const ShapeProjection* FindShape(const std::wstring_view shape) noexcept
 {
-	for (const auto& entry : kShapes) {
-		if (entry.Shape() == shape) return &entry;
-	}
-	return nullptr;
+	const auto found = std::ranges::find(kShapes, shape, &ShapeProjection::Shape);
+	return found == kShapes.end() ? nullptr : &*found;
 }
 
 JsoncValue Project(const JsoncValue& value, ProjectionFields fields)
@@ -161,9 +150,9 @@ JsoncValue Project(const JsoncValue& value, ProjectionFields fields)
 	if (const auto* object = std::get_if<JsoncValue::Object>(&value.Value())) {
 		JsoncValue::Object kept;
 		for (const auto& field : fields) {
-			const auto member = object->find(field.Name());
+			const auto member = object->find(field.name);
 			if (member == object->end()) continue;
-			kept.emplace(member->first, Project(member->second, field.Members()));
+			kept.emplace(member->first, Project(member->second, field.members));
 		}
 		return JsoncValue(std::move(kept));
 	}
@@ -196,8 +185,12 @@ bool AppendQuoted(const std::wstring& value, std::string& output)
 	output.push_back('"');
 	std::wstring pending;
 	const auto flush = [&pending, &output] { return AppendNarrowed(std::exchange(pending, {}), output); };
+	const auto escape = [&](const char* text) {
+		if (!flush()) return false;
+		output.append(text);
+		return true;
+	};
 	for (const auto character : value) {
-		const auto escape = [&](const char* text) { return flush() && (output.append(text), true); };
 		switch (character) {
 		case L'"': if (!escape("\\\"")) return false; continue;
 		case L'\\': if (!escape("\\\\")) return false; continue;
@@ -301,7 +294,7 @@ std::optional<std::string> ProjectRepositoryPage(const std::wstring_view shape, 
 try {
 	auto parsed = CJsoncDocument::ParseStrict(body);
 	if (!parsed.Succeeded()) return std::nullopt;
-	return ProjectRepositoryPageImpl(shape, std::move(*parsed.value));
+	return ProjectRepositoryPageImpl(shape, std::move(parsed).TakeDocument());
 } catch (const std::exception&) {
 	return std::nullopt;
 }

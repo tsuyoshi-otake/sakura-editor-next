@@ -5,7 +5,10 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/CTerminalTool.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "util/WindowTimer.h"
+#include "terminal/presentation/CTerminalTool.h"
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 
@@ -14,15 +17,15 @@
 #include "remote/terminal/RemoteTransfer.h"
 #include "terminal/DefaultTerminalLaunchProfileService.h"
 #include "terminal/input/TerminalShortcutPreset.h"
-#include "terminal/window/TerminalClipboardPaste.h"
-#include "terminal/window/TerminalDragDrop.h"
-#include "terminal/window/TerminalDropOverlay.h"
-#include "terminal/window/TerminalGroupLayout.h"
-#include "terminal/window/TerminalHeaderLayout.h"
-#include "terminal/window/TerminalPaneLayout.h"
-#include "terminal/window/TerminalTabPresentation.h"
-#include "terminal/window/TerminalAgentPresence.h"
-#include "terminal/window/CTerminalWnd.h"
+#include "terminal/presentation/TerminalClipboardPaste.h"
+#include "terminal/presentation/TerminalDragDrop.h"
+#include "TerminalDropOverlay.h"
+#include "terminal/presentation/TerminalGroupLayout.h"
+#include "terminal/presentation/TerminalHeaderLayout.h"
+#include "terminal/presentation/TerminalPaneLayout.h"
+#include "terminal/presentation/TerminalTabPresentation.h"
+#include "terminal/presentation/TerminalAgentPresence.h"
+#include "terminal/presentation/CTerminalWnd.h"
 #include "workbench/IconMetrics.h"
 #include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/LabelRunPainter.h"
@@ -31,7 +34,9 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
+#include <numeric>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -115,10 +120,54 @@ bool EnsureToolClass( HINSTANCE instance )
 	return ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-struct NotificationGate {
+class NotificationGate {
+	friend class ::terminal::CTerminalTool;
+	friend bool IsAgentPresenceHint( const NotificationGate&, const TerminalTabEvent& );
+	// Posting and detaching share the same fence. PostMessage never calls
+	// the receiver synchronously, so a retiring window cannot be recycled
+	// between selecting a wake destination and queueing its message.
+	void PostEvent(UINT_PTR source, const TerminalTabEvent& event);
+
+	[[nodiscard]] UINT_PTR CurrentAuthority()
+	{
+		const std::lock_guard lock(mutex);
+		return authority;
+	}
+
+	[[nodiscard]] bool AcceptsCommandFrom(UINT_PTR source)
+	{
+		const std::lock_guard lock(mutex);
+		return alive && authority == source;
+	}
+
+	void ClearWakes() noexcept
+	{
+		stateWakePending = false;
+		topologyWakePending = false;
+		outputWakePending.clear();
+		jobWakePending.clear();
+	}
+
+	void Detach(cxx::WindowMessage::Handle retired)
+	{
+		const std::lock_guard lock(mutex);
+		if (window != retired) return;
+		window = nullptr;
+		ClearWakes();
+	}
+
+	void Close()
+	{
+		const std::lock_guard lock(mutex);
+		alive = false;
+		window = nullptr;
+		ClearWakes();
+		agentProcessIds.clear();
+	}
+
 	std::mutex mutex;
 	UINT_PTR authority{};
-	HWND window{};
+	cxx::WindowMessage::Handle window{};
 	bool alive{ true };
 	bool stateWakePending{};
 	//! One coalesced wake for any number of runtime topology changes (#403).
@@ -136,7 +185,9 @@ using TransferPhase = remote::RemoteTransferPhase;
 
 //! One capture or published batch at a time per remote panel. The status
 //! object belongs to a single PTY lifetime, including across tab-id reuse.
-struct RemotePaste {
+class RemotePaste {
+	friend class ::terminal::CTerminalTool;
+	friend struct RemotePanel;
 	std::shared_ptr<remote::RemoteTerminalStatus> source;
 	std::uint64_t tabId{};
 	std::uint64_t captureId{};
@@ -187,6 +238,8 @@ struct RemotePaste {
 //! The Linux runtime is private to a single binding. Its instances cannot be
 //! enumerated, addressed or injected into by the Windows Harness Bridge.
 struct RemotePanel {
+private:
+	friend class ::terminal::CTerminalTool;
 	remote::RemoteSessionSnapshot connection;
 	std::optional<remote::RemoteProjectIdentity> identity;
 	std::shared_ptr<CTerminalRuntimeService> runtime;
@@ -198,8 +251,8 @@ struct RemotePanel {
 	std::shared_ptr<remote::RemoteTerminalStatus> starting;
 	std::unordered_map<std::uint64_t, std::shared_ptr<remote::RemoteTerminalStatus>> taskSources;
 	struct TaskTab {
-		TerminalInstanceId instanceId;
-		std::wstring label;
+		const TerminalInstanceId instanceId;
+		const std::wstring label;
 	};
 	std::unordered_map<std::uint64_t, TaskTab> taskTabs;
 	std::unordered_map<std::uint64_t, std::shared_ptr<remote::RemoteTerminalStatus>> tabs;
@@ -299,21 +352,49 @@ bool IsAgentPresenceHint( const NotificationGate& gate, const TerminalTabEvent& 
 			!= tracked->second.end();
 }
 
+void NotificationGate::PostEvent(UINT_PTR source, const TerminalTabEvent& event)
+{
+	const std::lock_guard lock(mutex);
+	if (!alive || source != authority || !window) return;
+	const auto post = [&](UINT message) {
+		return ::PostMessageW(window, message, cxx::WindowMessage::ToWord(event.tabId),
+			cxx::WindowMessage::ToLong(source)) != FALSE;
+	};
+	const auto postTab = [&](auto& pending, UINT message) {
+		const auto [position, inserted] = pending.insert(event.tabId);
+		if (inserted && !post(message)) pending.erase(position);
+	};
+	switch (event.kind) {
+	case TerminalTabEventKind::OutputAvailable:
+		postTab(outputWakePending, kOutputAvailableMessage);
+		break;
+	case TerminalTabEventKind::JobProcess:
+		if (IsAgentPresenceHint(*this, event)) postTab(jobWakePending, kJobProcessMessage);
+		break;
+	case TerminalTabEventKind::TopologyChanged:
+		if (!topologyWakePending) topologyWakePending = post(kTopologyChangedMessage);
+		break;
+	default:
+		if (!stateWakePending) stateWakePending = post(kStateChangedMessage);
+		break;
+	}
+}
+
 std::wstring FormatProfileLabel( const TerminalProfile& profile )
 {
-	std::wstring label = L"PowerShell " + std::to_wstring(profile.version.major) + L"."
-		+ std::to_wstring(profile.version.minor) + L"." + std::to_wstring(profile.version.patch);
-	if( profile.channel == TerminalChannel::Preview ) {
+	std::wstring label = L"PowerShell " + std::to_wstring(profile.Version().Major()) + L"."
+		+ std::to_wstring(profile.Version().Minor()) + L"." + std::to_wstring(profile.Version().Patch());
+	if( profile.Channel() == TerminalChannel::Preview ) {
 		label += L" (";
 		label += LS(STR_TERMINAL_PROFILE_PREVIEW);
 		label += L")";
-	} else if( profile.channel == TerminalChannel::Legacy ) {
+	} else if( profile.Channel() == TerminalChannel::Legacy ) {
 		label += L" (";
 		label += LS(STR_TERMINAL_PROFILE_LEGACY);
 		label += L")";
 	}
 	label += L"  -  ";
-	label += profile.path;
+	label += profile.Path();
 	return label;
 }
 
@@ -346,29 +427,9 @@ void DrawTerminalTabIcon( HDC dc, const RECT& bounds, COLORREF color )
 	if( IsEmptyRect(bounds) ) return;
 	const auto icon = workbench::icons::ResolveThemeIcon(
 		L"terminal", workbench::icons::CCodiconFont::Instance().FaceName());
-	if( !icon.font ) {
-		workbench::icons::codicons::Draw(dc,
-			workbench::icons::IconRect{ bounds.left, bounds.top, bounds.right, bounds.bottom },
-			icon.builtin, color);
-		return;
-	}
 	const int side = std::max(1, std::min(static_cast<int>(bounds.right - bounds.left),
 		static_cast<int>(bounds.bottom - bounds.top)));
-	const HFONT glyphFont = workbench::icons::CreateLabelRunGlyphFont(icon.fontIcon.faceName, side);
-	if( glyphFont == nullptr || icon.fontIcon.glyph.empty() ) {
-		if( glyphFont != nullptr ) ::DeleteObject(glyphFont);
-		return;
-	}
-	const HGDIOBJ oldFont = ::SelectObject(dc, glyphFont);
-	const int oldBkMode = ::SetBkMode(dc, TRANSPARENT);
-	const COLORREF oldColor = ::SetTextColor(dc, color);
-	RECT glyph = bounds;
-	::DrawTextW(dc, icon.fontIcon.glyph.c_str(), static_cast<int>(icon.fontIcon.glyph.size()), &glyph,
-		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-	::SetTextColor(dc, oldColor);
-	::SetBkMode(dc, oldBkMode);
-	::SelectObject(dc, oldFont);
-	::DeleteObject(glyphFont);
+	workbench::icons::PaintStandaloneIcon(dc, bounds, color, icon, side);
 }
 
 void DrawHeaderIcon( HDC dc, const RECT& bounds, TerminalHeaderTarget target, bool maximized,
@@ -483,16 +544,16 @@ void DrawHeaderIcon( HDC dc, const RECT& bounds, TerminalHeaderTarget target, bo
 struct CTerminalTool::Impl {
 	explicit Impl( TerminalTabManagerDependencies dependencies )
 		: gate(std::make_shared<NotificationGate>())
-	{
-		profileService = dependencies.launchProfiles
+		, profileService(dependencies.launchProfiles
 			? dependencies.launchProfiles
-			: std::make_shared<CDefaultTerminalLaunchProfileService>();
-		if( !dependencies.createSession ) {
+			: std::make_shared<CDefaultTerminalLaunchProfileService>())
+	{
+		if( !dependencies.runtimeService && !dependencies.createSession ) {
 			dependencies.createSession = [](TerminalSessionCallbacks callbacks) {
 				return std::make_unique<CTerminalSession>(CreateConPtyTerminalBackend(), std::move(callbacks));
 			};
 		}
-		if( !dependencies.resolveLaunch ) {
+		if( !dependencies.runtimeService && !dependencies.resolveLaunch ) {
 			const auto profiles = profileService;
 			dependencies.resolveLaunch = [profiles](TerminalSize size, std::wstring_view workingDirectory) {
 				return profiles->Resolve(size, workingDirectory);
@@ -506,58 +567,24 @@ struct CTerminalTool::Impl {
 	{
 		const std::weak_ptr<NotificationGate> weakGate = gate;
 		return std::make_unique<TerminalTabManager>(std::move(dependencies), [weakGate, authority](const TerminalTabEvent& event) {
-			const auto gate = weakGate.lock();
-			if( !gate ) return;
-			HWND target = nullptr;
-			bool post = false;
-			{
-				const std::lock_guard lock(gate->mutex);
-				if( gate->alive && gate->authority == authority ) {
-					target = gate->window;
-					if( event.kind == TerminalTabEventKind::OutputAvailable ) {
-						post = gate->outputWakePending.insert(event.tabId).second;
-					} else if( event.kind == TerminalTabEventKind::JobProcess ) {
-						post = IsAgentPresenceHint(*gate, event)
-							&& gate->jobWakePending.insert(event.tabId).second;
-					} else if( event.kind == TerminalTabEventKind::TopologyChanged ) {
-						post = !gate->topologyWakePending;
-						gate->topologyWakePending = true;
-					} else if( !gate->stateWakePending ) {
-						gate->stateWakePending = true;
-						post = true;
-					}
-				}
-			}
-			if( !target || !post ) return;
-			const UINT message = event.kind == TerminalTabEventKind::OutputAvailable
-				? kOutputAvailableMessage
-				: event.kind == TerminalTabEventKind::JobProcess ? kJobProcessMessage
-				: event.kind == TerminalTabEventKind::TopologyChanged ? kTopologyChangedMessage
-				: kStateChangedMessage;
-			if( ::PostMessageW(target, message, static_cast<WPARAM>(event.tabId), static_cast<LPARAM>(authority)) ) return;
-			const std::lock_guard lock(gate->mutex);
-			if( gate->authority != authority ) return;
-			if( event.kind == TerminalTabEventKind::OutputAvailable ) {
-				gate->outputWakePending.erase(event.tabId);
-			} else if( event.kind == TerminalTabEventKind::JobProcess ) {
-				gate->jobWakePending.erase(event.tabId);
-			} else if( event.kind == TerminalTabEventKind::TopologyChanged ) {
-				gate->topologyWakePending = false;
-			} else {
-				gate->stateWakePending = false;
-			}
+			if (const auto gate = weakGate.lock()) gate->PostEvent(authority, event);
 		});
 	}
 
+private:
+	// The panel alone owns registrations and the corresponding drag/transfer state.
+	friend class CTerminalTool;
 	std::shared_ptr<NotificationGate> gate;
 	std::shared_ptr<CDefaultTerminalLaunchProfileService> profileService;
 	std::unique_ptr<TerminalTabManager> manager;
 	std::shared_ptr<RemotePanel> remotePanel;
 	TerminalRemotePortResolver remotePorts;
-	HWND pasteButton{};
-	HWND cancelTransferButton{};
+	cxx::WindowMessage::Handle pasteButton{};
+	cxx::WindowMessage::Handle cancelTransferButton{};
 	LONG transferButtonsWidth{};
-	UINT transferTimerInterval{};
+	sakura::win32::WindowTimer transferTimer;
+	sakura::win32::WindowTimer dropHoverTimer;
+	sakura::win32::WindowTimer dragScrollTimer;
 	std::wstring accessibleRemoteStatus;
 	UINT_PTR nextAuthority{};
 	std::unique_ptr<TerminalTabManager> suspendedLocal;
@@ -576,7 +603,14 @@ struct CTerminalTool::Impl {
 	// A terminal session belongs to exactly one group; only the selected group
 	// owns native viewport HWNDs at a time. The ordered groups and each group's
 	// recursive split tree live in groupLayout, the HWND-free model.
-	struct TerminalPane final {
+	class TerminalPane final {
+		friend struct Impl;
+		friend class CTerminalTool;
+	public:
+		TerminalPane( std::uint64_t id, std::unique_ptr<CTerminalWnd> renderer )
+			: tabId(id), window(std::move(renderer)), needsFullRepaint(true) {}
+
+	private:
 		std::uint64_t tabId{};
 		// Outlive the window's borrowed pointers, including during a delayed
 		// tmux close notification and across a replacement of the same tab.
@@ -593,7 +627,9 @@ struct CTerminalTool::Impl {
 		}
 	};
 
-	struct WorkspaceProjectionState final {
+	class WorkspaceProjectionState final {
+		friend struct Impl;
+		friend class CTerminalTool;
 		TerminalDetachedTabProjection tabs;
 		TerminalGroupLayout groupLayout;
 		std::wstring workingDirectory;
@@ -614,17 +650,18 @@ struct CTerminalTool::Impl {
 	std::vector<TerminalPane> panes;
 	TerminalPaneLayoutResult paneLayout;
 	bool destroyingPaneRenderers{};
-	HWND window{};
+	cxx::WindowMessage::Handle window{};
 	HINSTANCE instance{};
 	unsigned int dpi{ kDefaultDpi };
 	RECT bounds{};
-	HWND headerHost{};
+	cxx::WindowMessage::Handle headerHost{};
 	RECT hostedHeaderBounds{};
 	unsigned int hostedHeaderDpi{ kDefaultDpi };
 	std::wstring workingDirectory;
 	bool active{};
 	bool closed{};
-	bool protocolInputRetryScheduled{};
+	sakura::win32::WindowTimer protocolInputRetryTimer;
+	sakura::win32::WindowTimer synchronizedOutputTimer;
 	std::optional<std::size_t> draggingPaneDivider;
 	//! Where a dragged terminal would land (#415 Phase 6). Row and ListEnd are
 	//! list drops (upstream moveGroup / moveGroupToEnd), Pane is a pane edge
@@ -632,7 +669,7 @@ struct CTerminalTool::Impl {
 	enum class TerminalDropKind : std::uint8_t { None, Pane, Row, ListEnd };
 	struct TerminalDropState final {
 		TerminalDropKind kind{ TerminalDropKind::None };
-		std::optional<TerminalPaneDropTarget> pane;
+		std::optional<TerminalPaneDropTarget> pane{};
 		std::uint64_t rowTabId{};
 	};
 	TerminalDragGesture terminalDrag;
@@ -666,6 +703,7 @@ struct CTerminalTool::Impl {
 	std::unordered_map<std::wstring, WorkspaceProjectionState> workspaceRegistry;
 	std::wstring currentWorkspaceIdentityKey;
 
+public:
 	TerminalPane* FindPane( std::uint64_t tabId ) noexcept
 	{
 		const auto found = std::find_if(panes.begin(), panes.end(), [tabId](const TerminalPane& pane) {
@@ -751,7 +789,7 @@ struct CTerminalTool::Impl {
 		}
 	}
 
-	void DestroyPaneRenderers() noexcept
+	void DestroyPaneRenderers( std::optional<std::uint64_t> onlyTab = std::nullopt ) noexcept
 	{
 		// Destroying the focused child transfers focus to this host synchronously.
 		// Do not let the host's WM_SETFOCUS re-enter LayoutChildren against a child
@@ -760,14 +798,26 @@ struct CTerminalTool::Impl {
 		destroyingPaneRenderers = true;
 		for( auto& pane : panes ) {
 			if( !pane.window ) continue;
-			if( remotePanel && remotePanel->paste.tabId == pane.tabId ) FenceTransfer();
+			const bool ownsTransfer = remotePanel && remotePanel->paste.tabId == pane.tabId;
+			if( ownsTransfer ) FenceTransfer();
+			if( onlyTab && pane.tabId != *onlyTab ) {
+				// A modal confirmation or capture may span a split edit. Keep
+				// the input fence and cancel capture without resetting the
+				// surviving VT input, selection or presentation lifetime.
+				if( ownsTransfer && remotePanel->paste.captureId ) pane.window->CancelRemoteFilePaste();
+				continue;
+			}
 			pane.window->SetNativeFrameReadySink({});
 			pane.window->SetFocusSink(nullptr);
 			pane.window->SetPaneGrabHandler({});
 			pane.Bind(nullptr);
 			pane.window->Close();
 		}
-		panes.clear();
+		if( onlyTab ) {
+			std::erase_if(panes, [id = *onlyTab](const TerminalPane& pane) { return pane.tabId == id; });
+		} else {
+			panes.clear();
+		}
 		paneLayout = {};
 		destroyingPaneRenderers = wasDestroying;
 	}
@@ -877,7 +927,7 @@ struct CTerminalTool::Impl {
 				[this, tabId](POINT screenPoint) { GrabTerminalPane(tabId, screenPoint); } });
 		}
 		candidate->SetPalette(palette);
-		TerminalPane pane{ tabId, nullptr, std::move(candidate), true, 0 };
+		TerminalPane pane{ tabId, std::move(candidate) };
 		pane.Bind(std::move(projection));
 		panes.push_back(std::move(pane));
 		AttachNativeFrameBridge(panes.back());
@@ -887,15 +937,12 @@ struct CTerminalTool::Impl {
 	bool RebuildPaneRenderers()
 	{
 		DestroyPaneRenderers();
-		const auto* group = groupLayout.ActiveGroup();
-		if( !group ) return true;
-		for( const auto tabId : group->tabIds ) {
-			if( !CreatePaneRenderer(tabId) ) {
-				DestroyPaneRenderers();
-				return false;
-			}
+		if( !groupLayout.ActiveGroup() ) return true;
+		if( !groupLayout.VisitActivePanes([this](auto tabId) { return CreatePaneRenderer(tabId); }) ) {
+			DestroyPaneRenderers();
+			return false;
 		}
-		for( const auto& tab : manager->Snapshot() ) HandleOutput(tab.id);
+		for( const auto& tab : manager->Snapshot() ) HandleOutput(tab.Id());
 		return true;
 	}
 
@@ -929,16 +976,13 @@ struct CTerminalTool::Impl {
 	void PrepareProjectionDetach() noexcept
 	{
 		static_cast<void>(CancelTerminalDrag());
-		if( window ) {
-			::KillTimer(window, kSynchronizedOutputTimer);
-			::KillTimer(window, kProtocolInputRetryTimer);
-		}
+		synchronizedOutputTimer.Stop();
+		protocolInputRetryTimer.Stop();
 		for( auto& pane : panes ) {
 			if( pane.window ) pane.window->ResetSessionInputState();
 		}
 		DestroyPaneRenderers();
 		terminalTabsFocused = false;
-		protocolInputRetryScheduled = false;
 		draggingPaneDivider.reset();
 	}
 
@@ -951,10 +995,7 @@ struct CTerminalTool::Impl {
 		tabCommandIds.clear();
 		const std::lock_guard lock(gate->mutex);
 		gate->authority = authority;
-		gate->stateWakePending = false;
-		gate->topologyWakePending = false;
-		gate->outputWakePending.clear();
-		gate->jobWakePending.clear();
+		gate->ClearWakes();
 		gate->agentProcessIds.clear();
 	}
 
@@ -983,12 +1024,8 @@ struct CTerminalTool::Impl {
 		if( binding->identity ) binding->connection = connected;
 		// Resolve only the negotiated Linux profile. Never inherit the local
 		// executable, directory, child environment or Harness launch decorator.
-		TerminalRuntimeServiceDependencies runtimeDependencies;
-		runtimeDependencies.resolveLaunch = [](TerminalSize size, std::wstring_view) {
-			TerminalLaunchOptions launch;
-			launch.executablePath = L"/bin/bash";
-			launch.initialSize = size;
-			return std::optional<TerminalLaunchOptions>(std::move(launch));
+		auto boundResolveLaunch = [](TerminalSize size, std::wstring_view) {
+			return std::optional<TerminalLaunchOptions>(TerminalLaunchOptions{ L"/bin/bash", {}, {}, size });
 		};
 		const auto authority = ++nextAuthority;
 		const std::weak_ptr<NotificationGate> weakGate = gate;
@@ -1010,7 +1047,7 @@ struct CTerminalTool::Impl {
 				const std::lock_guard lock(gate->mutex);
 				if( gate->alive && gate->authority == authority && gate->window && !gate->stateWakePending ) {
 					gate->stateWakePending = ::PostMessageW(gate->window, kStateChangedMessage,
-						0, static_cast<LPARAM>(authority)) != FALSE;
+						0, cxx::WindowMessage::ToLong(authority)) != FALSE;
 				}
 			};
 			auto backend = backendFactory ? backendFactory(owner->connection, status)
@@ -1027,18 +1064,19 @@ struct CTerminalTool::Impl {
 			else owner->starting = std::move(status);
 			return session;
 		};
-		runtimeDependencies.createSession = [create, factory = std::move(factory)](TerminalSessionCallbacks callbacks) {
+		auto boundCreateSession = [create, factory = std::move(factory)](TerminalSessionCallbacks callbacks) {
 			return create({}, std::move(callbacks), factory);
 		};
-		runtimeDependencies.createTaskSession = [create, factory = std::move(taskFactory)](
+		auto boundCreateTaskSession = [create, factory = std::move(taskFactory)](
 			TerminalInstanceId task, TerminalSessionCallbacks callbacks) {
 			return task ? create(task, std::move(callbacks), factory) : nullptr;
 		};
+		TerminalRuntimeServiceDependencies runtimeDependencies{
+			std::move(boundCreateSession), std::move(boundResolveLaunch), {},
+			std::move(boundCreateTaskSession), {}, {}, { 80, 24 } };
 		binding->runtime = std::make_shared<CTerminalRuntimeService>(
 			std::move(runtimeDependencies), TerminalRuntimeGeneration{ authority });
-		TerminalTabManagerDependencies linuxDependencies;
-		linuxDependencies.runtimeService = binding->runtime;
-		auto replacement = MakeManager(std::move(linuxDependencies), authority);
+		auto replacement = MakeManager({ binding->runtime, {} }, authority);
 		replacement->ContinueTabIdsAfter(*manager);
 		static_cast<void>(replacement->SetScrollbackLimit(
 			suspendedLocal ? suspendedLocal->ScrollbackLimit() : manager->ScrollbackLimit()));
@@ -1163,9 +1201,9 @@ struct CTerminalTool::Impl {
 				return result;
 			}
 			const auto tabs = manager->Snapshot();
-			const auto found = std::ranges::find(tabs, *id, &TerminalTabSnapshot::id);
-			if( found == tabs.end() || found->state == TerminalSessionState::Failed ) {
-				result.errorCode = found == tabs.end() ? ERROR_GEN_FAILURE : found->errorCode;
+			const auto found = std::ranges::find(tabs, *id, &TerminalTabSnapshot::Id);
+			if( found == tabs.end() || found->State() == TerminalSessionState::Failed ) {
+				result.errorCode = found == tabs.end() ? ERROR_GEN_FAILURE : found->ErrorCode();
 				result.failureOutcome = TerminalWorkspaceSwitchOutcome::StartFailed;
 				return result;
 			}
@@ -1196,26 +1234,14 @@ struct CTerminalTool::Impl {
 		if( const auto focused = FocusedTabId() ) {
 			if( const auto* pane = FindPane(*focused); pane && pane->window ) return pane->window->GetTerminalSize();
 		}
-		for( const auto& pane : panes ) {
-			if( pane.window ) return pane.window->GetTerminalSize();
-		}
-		return { 120, 30 };
+		const auto visible = std::ranges::find_if(panes, [](const auto& pane) { return pane.window != nullptr; });
+		return visible != panes.end() ? visible->window->GetTerminalSize() : TerminalSize{ 120, 30 };
 	}
 
 	TerminalSize SizeForTab( std::uint64_t tabId ) const noexcept
 	{
 		if( const auto* pane = FindPane(tabId); pane && pane->window ) return pane->window->GetTerminalSize();
 		return CurrentSize();
-	}
-
-	void BindPaneModels()
-	{
-		for( auto& pane : panes ) {
-			if( !pane.window ) continue;
-			pane.Bind(manager->AcquireProjection(pane.tabId));
-			static_cast<void>(pane.window->NotifyFrameContent());
-			pane.needsFullRepaint = true;
-		}
 	}
 
 	//! VS Code drops the active-terminal entry and the Split/Kill title actions
@@ -1261,10 +1287,10 @@ struct CTerminalTool::Impl {
 
 	std::optional<std::uint64_t> FocusedTabId() const noexcept
 	{
-		const HWND focused = ::GetFocus();
+		const cxx::WindowMessage::Handle focused = ::GetFocus();
 		for( const auto& pane : panes ) {
 			if( !pane.window ) continue;
-			const HWND paneWindow = pane.window->GetHwnd();
+			const cxx::WindowMessage::Handle paneWindow = pane.window->GetHwnd();
 			if( pane.tabId != 0 && (focused == paneWindow || (paneWindow && focused && ::IsChild(paneWindow, focused)) ) ) return pane.tabId;
 		}
 		if( const auto activeId = manager->ActiveTabId(); activeId
@@ -1275,26 +1301,26 @@ struct CTerminalTool::Impl {
 
 	bool IsTerminalTabsNarrow() const noexcept
 	{
-		if( IsEmptyRect(paneLayout.tabsBounds) ) return false;
-		return paneLayout.tabsBounds.right - paneLayout.tabsBounds.left <= ScaleDip(80, dpi);
+		if( IsEmptyRect(paneLayout.TabsBounds()) ) return false;
+		return paneLayout.TabsBounds().right - paneLayout.TabsBounds().left <= ScaleDip(80, dpi);
 	}
 
-	TerminalTabPresentationSnapshot PresentationSnapshot( const TerminalTabSnapshot& tab ) const
+	static TerminalTabPresentationSnapshot PresentationSnapshot( const TerminalTabSnapshot& tab )
 	{
 		std::wstring status;
-		if( tab.taskOutcome ) {
-			if( tab.taskOutcome->kind == TerminalInstanceOutcomeKind::Exited && tab.taskOutcome->processExitCode ) {
-				status = L" [" + std::to_wstring(*tab.taskOutcome->processExitCode) + L"]";
+		if( tab.TaskOutcome() ) {
+			if( tab.TaskOutcome()->Kind() == TerminalInstanceOutcomeKind::Exited && tab.TaskOutcome()->ProcessExitCode() ) {
+				status = L" [" + std::to_wstring(*tab.TaskOutcome()->ProcessExitCode()) + L"]";
 			} else {
 				status = tab.Failed() ? L" [!]" : L" [\u00D7]";
 			}
 		}
 		return TerminalTabPresentationSnapshot(
-			tab.processName,
-			tab.profileLabel,
-			tab.sequenceTitle,
-			tab.initialWorkingDirectory,
-			tab.taskLabel,
+			tab.ProcessName(),
+			tab.ProfileLabel(),
+			tab.SequenceTitle(),
+			tab.InitialWorkingDirectory(),
+			tab.TaskLabel(),
 			std::move(status));
 	}
 
@@ -1309,7 +1335,7 @@ struct CTerminalTool::Impl {
 	{
 		auto title = ResolveTerminalTabDropdownPresentation(
 			tabPresentationSettings, PresentationSnapshot(tab)).title;
-		if( title.empty() ) title = tab.profileLabel;
+		if( title.empty() ) title = tab.ProfileLabel();
 		return title;
 	}
 
@@ -1323,7 +1349,7 @@ struct CTerminalTool::Impl {
 		std::unordered_map<std::uint64_t, std::size_t> indexById;
 		indexById.reserve(tabs.size());
 		for( std::size_t index = 0; index < tabs.size(); ++index ) {
-			indexById.emplace(tabs[index].id, index);
+			indexById.emplace(tabs[index].Id(), index);
 		}
 		std::vector<TerminalTabSnapshot> ordered;
 		ordered.reserve(tabs.size());
@@ -1350,10 +1376,10 @@ struct CTerminalTool::Impl {
 		rows.reserve(tabs.size());
 		for( const auto& tab : tabs ) {
 			TerminalListRow row;
-			row.splitPosition = groupLayout.SplitPositionOf(tab.id);
+			row.splitPosition = groupLayout.SplitPositionOf(tab.Id());
 			const auto presentation = TabPresentation(tab);
 			auto title = presentation.title;
-			if( title.empty() ) title = tab.profileLabel;
+			if( title.empty() ) title = tab.ProfileLabel();
 			if( title.empty() ) title = LS(STR_TERMINAL_FALLBACK_LABEL);
 			row.label = std::wstring(TerminalSplitPrefix(row.splitPosition)) + title;
 			row.description = presentation.description;
@@ -1369,7 +1395,7 @@ struct CTerminalTool::Impl {
 		if( !focused ) return {};
 		const auto tabs = manager->Snapshot();
 		const auto found = std::find_if(tabs.begin(), tabs.end(), [focused](const auto& tab) {
-			return tab.id == *focused;
+			return tab.Id() == *focused;
 		});
 		return found == tabs.end() ? std::wstring{} : TabTitle(*found);
 	}
@@ -1380,18 +1406,18 @@ struct CTerminalTool::Impl {
 		const auto tabs = manager->Snapshot();
 		const auto focused = FocusedTabId();
 		const auto found = std::find_if(tabs.begin(), tabs.end(), [focused](const auto& tab) {
-			return focused && tab.id == *focused;
+			return focused && tab.Id() == *focused;
 		});
 		if( found != tabs.end() ) {
 			// Keep the compact header in sync with the tab list. In particular, a
 			// recognized Agent CLI title must remain visible when the tab list is
 			// hidden by the single-terminal policy.
 			if( auto title = TabTitle(*found); !title.empty() ) return title;
-			if( !found->profileLabel.empty() ) return found->profileLabel;
+			if( !found->ProfileLabel().empty() ) return found->ProfileLabel();
 		}
 		if( profileService ) {
 			if( const auto selected = profileService->SelectedProfile() ) {
-				const auto stem = std::filesystem::path(selected->path).stem().wstring();
+				const auto stem = std::filesystem::path(selected->Path()).stem().wstring();
 				if( !stem.empty() ) return stem;
 			}
 		}
@@ -1456,12 +1482,6 @@ struct CTerminalTool::Impl {
 			&& renderer->CanPasteRemoteFiles() && !pane->projection->HasQueuedInput();
 	}
 
-	void StopTransferTimer() noexcept
-	{
-		if( window && transferTimerInterval ) ::KillTimer(window, kRemoteTransferTimer);
-		transferTimerInterval = 0;
-	}
-
 	void RefreshTransfer()
 	{
 		if( !remotePanel ) return;
@@ -1472,13 +1492,14 @@ struct CTerminalTool::Impl {
 			|| snapshot.errorCode != paste.snapshot.errorCode || snapshot.completedBytes != paste.snapshot.completedBytes;
 		paste.snapshot = std::move(snapshot);
 		if( !paste.Active() ) {
-			StopTransferTimer();
+			transferTimer.Stop();
 			paste.source.reset();
 		} else {
 			// No idle polling. A published batch needs only a lease-expiry check.
 			const UINT interval = paste.Pending() ? 1000 : 120;
-			if( interval != transferTimerInterval && ::SetTimer(window, kRemoteTransferTimer, interval, nullptr) ) {
-				transferTimerInterval = interval;
+			if( interval != transferTimer.Interval() ) {
+				// A failed interval update leaves the previous poll registered.
+				(void)transferTimer.Arm(window, kRemoteTransferTimer, interval);
 			}
 		}
 		if( changed ) {
@@ -1538,13 +1559,12 @@ struct CTerminalTool::Impl {
 			|| paste.inputRevision != renderer->RemoteInputRevision()
 			|| paste.stamp.epoch != remotePanel->connection.epoch )
 			return reject(STR_TERMINAL_TRANSFER_NOT_READY);
-		if( !::SetTimer(window, kRemoteTransferTimer, 120, nullptr) ) return reject(STR_TERMINAL_TRANSFER_FAILED);
-		transferTimerInterval = 120;
+		if( !transferTimer.Arm(window, kRemoteTransferTimer, 120) ) return reject(STR_TERMINAL_TRANSFER_FAILED);
 		bool began = false;
-		try { began = paste.source->transfer.Begin(paste.stamp, std::move(captured.request)); }
-		catch( ... ) { /* No admission. Never reread or resubmit a clipboard payload. */ }
+		/* No admission. Never reread or resubmit a clipboard payload. */
+		(void)platform::foundation::CallbackBoundary::Try([&] { began = paste.source->transfer.Begin(paste.stamp, std::move(captured.request)); });
 		if( !began ) {
-			StopTransferTimer();
+			transferTimer.Stop();
 			return reject(STR_TERMINAL_TRANSFER_FAILED);
 		}
 		RefreshTransfer();
@@ -1566,7 +1586,7 @@ struct CTerminalTool::Impl {
 
 	void EndRemoteTransfer()
 	{
-		StopTransferTimer();
+		transferTimer.Stop();
 		if( !remotePanel || !remotePanel->paste.source ) return;
 		auto& paste = remotePanel->paste;
 		FenceTransfer();
@@ -1615,14 +1635,20 @@ struct CTerminalTool::Impl {
 			return refused();
 		const auto revision = renderer->RemoteInputRevision();
 		auto text = panel->Label() + L"   #" + std::to_wstring(tabId) + L"\n\n" + LS(STR_TERMINAL_TRANSFER_CONFIRM);
-		for( const auto& path : paste.snapshot.paths ) text += L"\n" + path;
+		text = std::accumulate(paste.snapshot.paths.begin(), paste.snapshot.paths.end(), std::move(text),
+			[](std::wstring message, const auto& path) {
+				message.push_back(L'\n');
+				message.append(path);
+				return message;
+			});
 		paste.confirming = true;
 		bool accepted = false;
-		try {
+		/* A failed prompt never grants consent. */
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			const auto confirm = panelActions.confirmRemotePaste;
 			accepted = confirm ? confirm(text) : ::MessageBoxW(window, text.c_str(), LS(STR_TERMINAL_TRANSFER_PASTE),
 				MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
-		} catch( ... ) { /* A failed prompt never grants consent. */ }
+		});
 		paste.confirming = false;
 		// The modal loop can pump timer, focus, process-exit and workspace
 		// changes. The fresh stamp and ID are checked atomically by the PTY.
@@ -1637,7 +1663,7 @@ struct CTerminalTool::Impl {
 		transferButtonsWidth = 0;
 		const auto area = RemoteStatusRect();
 		const auto id = FocusedTabId();
-		const auto place = [&](HWND& button, UINT command, int label, int dip, bool show) {
+		const auto place = [&](cxx::WindowMessage::Handle& button, UINT command, int label, int dip, bool show) {
 			if( !show || area.bottom <= area.top ) {
 				if( button && (::GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) ) ::ShowWindow(button, SW_HIDE);
 				return;
@@ -1647,7 +1673,7 @@ struct CTerminalTool::Impl {
 					0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(command)), instance, nullptr);
 			}
 			if( !button ) return;
-			::SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(chromeFont.Get()), FALSE);
+			cxx::WindowMessage::Send<void>(button, WM_SETFONT, chromeFont.Get(), FALSE);
 			const auto width = std::min<LONG>(ScaleDip(dip, dpi), std::max<LONG>(0, area.right - transferButtonsWidth));
 			transferButtonsWidth += width;
 			::SetWindowPos(button, nullptr, area.right - transferButtonsWidth, area.top, width,
@@ -1670,8 +1696,8 @@ struct CTerminalTool::Impl {
 			::NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, window, OBJID_CLIENT, CHILDID_SELF);
 		}
 		if( !remotePanel ) return;
-		const RECT bounds = RemoteStatusRect();
-		::InvalidateRect(window, &bounds, FALSE);
+		const RECT statusBounds = RemoteStatusRect();
+		::InvalidateRect(window, &statusBounds, FALSE);
 	}
 
 	RECT ContentRect() const noexcept
@@ -1686,8 +1712,8 @@ struct CTerminalTool::Impl {
 	std::optional<std::size_t> HitTestPaneDivider( int x, int y ) const noexcept
 	{
 		const POINT point{ x, y };
-		for( std::size_t index = 0; index < paneLayout.paneDividers.size(); ++index ) {
-			if( ::PtInRect(&paneLayout.paneDividers[index], point) != FALSE ) return index;
+		for( std::size_t index = 0; index < paneLayout.PaneDividers().size(); ++index ) {
+			if( ::PtInRect(&paneLayout.PaneDividers()[index].bounds, point) != FALSE ) return index;
 		}
 		return std::nullopt;
 	}
@@ -1695,16 +1721,14 @@ struct CTerminalTool::Impl {
 	void SetPaneDividerFromMouse( std::size_t dividerIndex, int x, int y )
 	{
 		const auto groupIndex = groupLayout.ActiveGroupIndex();
-		if( !groupIndex || dividerIndex >= paneLayout.paneDividerNodes.size()
-			|| dividerIndex >= paneLayout.paneDividerChildren.size()
-			|| dividerIndex >= paneLayout.paneDividerFirstPanes.size()
-			|| dividerIndex >= paneLayout.paneDividerSecondPanes.size() ) return;
-		const auto nodeIndex = paneLayout.paneDividerNodes[dividerIndex];
-		const auto childPosition = paneLayout.paneDividerChildren[dividerIndex];
+		const auto* target = paneLayout.DragTarget(dividerIndex);
+		if( !groupIndex || !target ) return;
+		const auto nodeIndex = target->nodeIndex;
+		const auto childPosition = target->childPosition;
 		const auto orientation = groupLayout.NodeOrientation(*groupIndex, nodeIndex);
 		if( !orientation ) return;
-		const RECT& firstPane = paneLayout.paneDividerFirstPanes[dividerIndex];
-		const RECT& secondPane = paneLayout.paneDividerSecondPanes[dividerIndex];
+		const RECT& firstPane = target->firstPane;
+		const RECT& secondPane = target->secondPane;
 		const bool vertical = *orientation == TerminalPaneOrientation::Vertical;
 		const LONG combined = vertical
 			? std::max<LONG>(1, secondPane.bottom - firstPane.top - (secondPane.top - firstPane.bottom))
@@ -1730,7 +1754,7 @@ struct CTerminalTool::Impl {
 		if( !group ) {
 			if( panes.size() == 1 && panes.front().window ) {
 				paneLayout = CalculateTerminalPaneLayout({ content, dpi, 1, {}, false });
-				panes.front().window->Layout(paneLayout.panes.front(), dpi);
+				panes.front().window->Layout(paneLayout.Panes().front(), dpi);
 			}
 			return;
 		}
@@ -1742,9 +1766,9 @@ struct CTerminalTool::Impl {
 			std::span<const TerminalPaneLayoutTreeNode>(group->nodes), group->root, showTabs,
 			tabPresentationSettings.location });
 		ClampTerminalTabsFirstVisible();
-		const auto count = std::min(panes.size(), paneLayout.panes.size());
+		const auto count = std::min(panes.size(), paneLayout.Panes().size());
 		for( std::size_t index = 0; index < count; ++index ) {
-			if( panes[index].window ) panes[index].window->Layout(paneLayout.panes[index], dpi);
+			if( panes[index].window ) panes[index].window->Layout(paneLayout.Panes()[index], dpi);
 		}
 		if( terminalDrag.Phase() == TerminalDragPhase::Dragging ) {
 			// Hover activation or a runtime topology change moved the panes under
@@ -1772,9 +1796,9 @@ struct CTerminalTool::Impl {
 		}
 		const auto previousBitmap = ::SelectObject(memory, bitmap);
 		RECT localHeader{ 0, 0, width, height };
-		FillSolidRect(memory, localHeader, (drawTitle ? palette.canvas : palette.bottomPanel).ToColorRef());
+		FillSolidRect(memory, localHeader, (drawTitle ? palette.Color(theme::ColorRole::Canvas) : palette.Color(theme::ColorRole::BottomPanel)).ToColorRef());
 		::SetBkMode(memory, TRANSPARENT);
-		::SetTextColor(memory, palette.primaryText.ToColorRef());
+		::SetTextColor(memory, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 
 		if( chromeFont.Get() == nullptr || chromeFont.Dpi() != effectiveDpi ) {
 			static_cast<void>(chromeFont.Recreate(theme::ThemeFontKind::Chrome, effectiveDpi));
@@ -1788,7 +1812,7 @@ struct CTerminalTool::Impl {
 				DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 			RECT underline = layout.underline;
 			::OffsetRect(&underline, -layout.header.left, -layout.header.top);
-			FillSolidRect(memory, underline, palette.accent.ToColorRef());
+			FillSolidRect(memory, underline, palette.Color(theme::ColorRole::Accent).ToColorRef());
 		}
 
 		constexpr std::array actionTargets{
@@ -1809,13 +1833,13 @@ struct CTerminalTool::Impl {
 			if( IsEmptyRect(targetRect) ) continue;
 			const bool enabled = IsHeaderTargetEnabled(target);
 			const bool highlighted = enabled && (target == hotTarget || target == pressedTarget);
-			if( highlighted ) FillSolidRect(memory, targetRect, palette.raised.ToColorRef());
+			if( highlighted ) FillSolidRect(memory, targetRect, palette.Color(theme::ColorRole::Raised).ToColorRef());
 
-			COLORREF iconColor = enabled ? palette.secondaryText.ToColorRef() : palette.border.ToColorRef();
+			COLORREF iconColor = enabled ? palette.Color(theme::ColorRole::SecondaryText).ToColorRef() : palette.Color(theme::ColorRole::Border).ToColorRef();
 			if( highlighted ) {
 				iconColor = target == TerminalHeaderTarget::Kill
-					? palette.danger.ToColorRef()
-					: palette.primaryText.ToColorRef();
+					? palette.Color(theme::ColorRole::Danger).ToColorRef()
+					: palette.Color(theme::ColorRole::PrimaryText).ToColorRef();
 			}
 			if( target == TerminalHeaderTarget::Profile ) {
 				RECT iconRect = targetRect;
@@ -1824,7 +1848,7 @@ struct CTerminalTool::Impl {
 				RECT labelRect = targetRect;
 				labelRect.left = iconRect.right + ScaleDip(2, effectiveDpi);
 				labelRect.right -= ScaleDip(2, effectiveDpi);
-				::SetTextColor(memory, enabled ? palette.primaryText.ToColorRef() : palette.secondaryText.ToColorRef());
+				::SetTextColor(memory, enabled ? palette.Color(theme::ColorRole::PrimaryText).ToColorRef() : palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 				const auto label = HeaderProfileLabel();
 				::DrawTextW(memory, label.c_str(), -1, &labelRect,
 					DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -1847,7 +1871,7 @@ struct CTerminalTool::Impl {
 		if( !dc ) return;
 		RECT client{};
 		::GetClientRect(window, &client);
-		FillSolidRect(dc, paint.rcPaint, palette.canvas.ToColorRef());
+		FillSolidRect(dc, paint.rcPaint, palette.Color(theme::ColorRole::Canvas).ToColorRef());
 		if( panelActions.renderHeader ) {
 			PaintHeaderTo(dc, client, dpi, panelActions.renderPanelActions, true, 30);
 		}
@@ -1856,27 +1880,27 @@ struct CTerminalTool::Impl {
 			rect.left += ScaleDip(8, dpi);
 			rect.right = std::max(rect.left, rect.right - transferButtonsWidth);
 			const auto previous = ::SelectObject(dc, chromeFont.Get());
-			::SetTextColor(dc, palette.primaryText.ToColorRef());
+			::SetTextColor(dc, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 			::SetBkMode(dc, TRANSPARENT);
 			const auto label = remotePanel->Status(FocusedTabId());
 			::DrawTextW(dc, label.c_str(), -1, &rect,
 				DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 			if( previous ) ::SelectObject(dc, previous);
 		}
-		for( const auto& divider : paneLayout.paneDividers ) {
-			FillSolidRect(dc, divider, palette.border.ToColorRef());
+		for( const auto& divider : paneLayout.PaneDividers() ) {
+			FillSolidRect(dc, divider.bounds, palette.Color(theme::ColorRole::Border).ToColorRef());
 		}
-		if( !IsEmptyRect(paneLayout.tabsDivider) ) FillSolidRect(dc, paneLayout.tabsDivider, palette.border.ToColorRef());
+		if( !IsEmptyRect(paneLayout.TabsDivider()) ) FillSolidRect(dc, paneLayout.TabsDivider(), palette.Color(theme::ColorRole::Border).ToColorRef());
 		PaintTerminalTabs(dc);
 		::EndPaint(window, &paint);
 	}
 
 	std::size_t TerminalTabCapacity() const noexcept
 	{
-		if( IsEmptyRect(paneLayout.tabsBounds) ) return 0;
+		if( IsEmptyRect(paneLayout.TabsBounds()) ) return 0;
 		const LONG rowHeight = std::max(1, ScaleDip(kTerminalTabsRowHeightDip, dpi));
 		return static_cast<std::size_t>(std::max<LONG>(0,
-			(paneLayout.tabsBounds.bottom - paneLayout.tabsBounds.top) / rowHeight));
+			(paneLayout.TabsBounds().bottom - paneLayout.TabsBounds().top) / rowHeight));
 	}
 
 	void ClampTerminalTabsFirstVisible() noexcept
@@ -1894,7 +1918,7 @@ struct CTerminalTool::Impl {
 	{
 		const auto tabs = OrderedListTabs();
 		const auto found = std::find_if(tabs.begin(), tabs.end(), [tabId](const TerminalTabSnapshot& tab) {
-			return tab.id == tabId;
+			return tab.Id() == tabId;
 		});
 		const auto capacity = TerminalTabCapacity();
 		if( found == tabs.end() || capacity == 0 ) {
@@ -1926,7 +1950,7 @@ struct CTerminalTool::Impl {
 
 	RECT TerminalTabRow( std::size_t index ) const noexcept
 	{
-		RECT row = paneLayout.tabsBounds;
+		RECT row = paneLayout.TabsBounds();
 		if( IsEmptyRect(row) || index < terminalTabsFirstVisible ) return {};
 		const LONG rowHeight = std::max(1, ScaleDip(kTerminalTabsRowHeightDip, dpi));
 		const auto top = static_cast<long long>(row.top)
@@ -1939,22 +1963,22 @@ struct CTerminalTool::Impl {
 
 	std::optional<std::uint64_t> TerminalTabAtPoint( const POINT& point ) const
 	{
-		if( ::PtInRect(&paneLayout.tabsBounds, point) == FALSE ) return std::nullopt;
+		if( ::PtInRect(&paneLayout.TabsBounds(), point) == FALSE ) return std::nullopt;
 		const auto tabs = OrderedListTabs();
 		for( std::size_t index = 0; index < tabs.size(); ++index ) {
 			const RECT row = TerminalTabRow(index);
-			if( ::PtInRect(&row, point) != FALSE ) return tabs[index].id;
+			if( ::PtInRect(&row, point) != FALSE ) return tabs[index].Id();
 		}
 		return std::nullopt;
 	}
 
 	void PaintTerminalTabs( HDC dc )
 	{
-		if( !dc || IsEmptyRect(paneLayout.tabsBounds) ) return;
+		if( !dc || IsEmptyRect(paneLayout.TabsBounds()) ) return;
 		// upstream list.dropBackground: the whole list when the drop would move
 		// the group to the end, else the row the pointer is over.
-		FillSolidRect(dc, paneLayout.tabsBounds, (terminalDrop.kind == TerminalDropKind::ListEnd
-			? palette.listDropBackground : palette.bottomPanel).ToColorRef());
+		FillSolidRect(dc, paneLayout.TabsBounds(), (terminalDrop.kind == TerminalDropKind::ListEnd
+			? palette.Color(theme::ColorRole::ListDropBackground) : palette.Color(theme::ColorRole::BottomPanel)).ToColorRef());
 		if( chromeFont.Get() == nullptr || chromeFont.Dpi() != dpi ) {
 			static_cast<void>(chromeFont.Recreate(theme::ThemeFontKind::Chrome, dpi));
 		}
@@ -1969,17 +1993,17 @@ struct CTerminalTool::Impl {
 			const auto& row = rows[index];
 			const RECT rowRect = TerminalTabRow(index);
 			if( IsEmptyRect(rowRect) ) break;
-			const bool selected = focused && row.tab.id == *focused;
-			if( terminalDrop.kind == TerminalDropKind::Row && row.tab.id == terminalDrop.rowTabId ) {
-				FillSolidRect(dc, rowRect, palette.listDropBackground.ToColorRef());
+			const bool selected = focused && row.tab.Id() == *focused;
+			if( terminalDrop.kind == TerminalDropKind::Row && row.tab.Id() == terminalDrop.rowTabId ) {
+				FillSolidRect(dc, rowRect, palette.Color(theme::ColorRole::ListDropBackground).ToColorRef());
 			} else if( selected ) {
-				FillSolidRect(dc, rowRect, palette.raised.ToColorRef());
+				FillSolidRect(dc, rowRect, palette.Color(theme::ColorRole::Raised).ToColorRef());
 			}
 
 			RECT marker = rowRect;
 			marker.right = std::min<LONG>(rowRect.right, marker.left + markerWidth);
 			const bool split = row.splitPosition != TerminalSplitPosition::None;
-			FillSolidRect(dc, marker, (selected ? palette.accent : (split ? palette.secondaryText : palette.border)).ToColorRef());
+			FillSolidRect(dc, marker, (selected ? palette.Color(theme::ColorRole::Accent) : (split ? palette.Color(theme::ColorRole::SecondaryText) : palette.Color(theme::ColorRole::Border))).ToColorRef());
 
 			RECT label = rowRect;
 			label.left = std::min<LONG>(label.right, label.left + horizontalPadding);
@@ -1994,25 +2018,25 @@ struct CTerminalTool::Impl {
 			};
 			if( geometry.Icon().Width() > 0 ) {
 				DrawTerminalTabIcon(dc, toNativeRect(geometry.Icon()),
-					(selected ? palette.primaryText : palette.secondaryText).ToColorRef());
+					(selected ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef());
 			}
 			if( geometry.Title().Width() > 0 ) {
 				RECT titleRect = toNativeRect(geometry.Title());
 				::SetTextColor(dc, row.tab.Failed()
-					? palette.danger.ToColorRef()
-					: (selected ? palette.primaryText : palette.secondaryText).ToColorRef());
+					? palette.Color(theme::ColorRole::Danger).ToColorRef()
+					: (selected ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef());
 				::DrawTextW(dc, row.label.c_str(), -1, &titleRect,
 					DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 			}
 			if( geometry.Description().Width() > 0 && !row.description.empty() ) {
 				RECT descriptionRect = toNativeRect(geometry.Description());
-				::SetTextColor(dc, palette.descriptionText.ToColorRef());
+				::SetTextColor(dc, palette.Color(theme::ColorRole::DescriptionText).ToColorRef());
 				::DrawTextW(dc, row.description.c_str(), -1, &descriptionRect,
 					DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 			}
 			if( geometry.Status().Width() > 0 && row.tab.Failed() ) {
 				RECT statusRect = toNativeRect(geometry.Status());
-				::SetTextColor(dc, palette.danger.ToColorRef());
+				::SetTextColor(dc, palette.Color(theme::ColorRole::Danger).ToColorRef());
 				::DrawTextW(dc, L"!", 1, &statusRect,
 					DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 			}
@@ -2024,13 +2048,13 @@ struct CTerminalTool::Impl {
 		bool& needsFullRepaint, ULONGLONG& synchronizedSince )
 	{
 		const bool synchronized = model && model->Modes().synchronizedOutput;
-		renderer.ApplyScrollbackChange(result.scrollbackChange,
-			!synchronized || result.synchronizedOutputCommitted);
+		renderer.ApplyScrollbackChange(result.output.ScrollbackChange(),
+			!synchronized || result.output.SynchronizedOutputCommitted());
 		// DrainOutput has already consumed one bounded model publication. Keep
 		// terminal bytes and dirty-row damage in their existing paths; only the
 		// frame projection is latest-only until the enclosing post-paint boundary.
 		static_cast<void>(renderer.NotifyFrameContent());
-		if( result.synchronizedOutputCommitted ) {
+		if( result.output.SynchronizedOutputCommitted() ) {
 			// A single drain may close one synchronized frame and immediately open
 			// another. Paint the completed boundary even though the final mode is on.
 			renderer.InvalidateAll();
@@ -2038,16 +2062,14 @@ struct CTerminalTool::Impl {
 			if( synchronized ) synchronizedSince = ::GetTickCount64();
 		}
 		if( synchronized ) {
-			if( synchronizedSince == 0 ) {
-				synchronizedSince = ::GetTickCount64();
-				// SetTimer restarts an existing timer, so arm it only on entry. Re-arming
-				// every 16 ms output drain can postpone the fallback forever.
-				if( window ) ::SetTimer(window, kSynchronizedOutputTimer,
-					static_cast<UINT>(kSynchronizedOutputMaximumMilliseconds), nullptr);
-			} else if( result.synchronizedOutputCommitted && window ) {
-				// A committed frame starts a distinct bounded synchronization window.
-				::SetTimer(window, kSynchronizedOutputTimer,
-					static_cast<UINT>(kSynchronizedOutputMaximumMilliseconds), nullptr);
+			if( synchronizedSince == 0 ) synchronizedSince = ::GetTickCount64();
+			// All panes share the periodic preview. A second pane or a new frame
+			// must not reset the deadline of an already waiting pane.
+			if( !synchronizedOutputTimer.Matches(kSynchronizedOutputTimer)
+				&& !synchronizedOutputTimer.Arm(window, kSynchronizedOutputTimer,
+					static_cast<UINT>(kSynchronizedOutputMaximumMilliseconds)) ) {
+				renderer.InvalidateAll();
+				needsFullRepaint = false;
 			}
 			return;
 		}
@@ -2055,17 +2077,17 @@ struct CTerminalTool::Impl {
 			synchronizedSince = 0;
 			renderer.InvalidateAll();
 			needsFullRepaint = false;
-			if( !HasSynchronizedOutput() && window ) {
-				::KillTimer(window, kSynchronizedOutputTimer);
+			if( !HasSynchronizedOutput() ) {
+				synchronizedOutputTimer.Stop();
 			}
 			return;
 		}
-		if( result.synchronizedOutputCommitted ) return;
+		if( result.output.SynchronizedOutputCommitted() ) return;
 		if( needsFullRepaint ) {
 			renderer.InvalidateAll();
 			needsFullRepaint = false;
 		} else {
-			renderer.InvalidateDirtyRows(result.dirtyRows);
+			renderer.InvalidateDirtyRows(result.output.DirtyRows());
 		}
 	}
 
@@ -2073,15 +2095,15 @@ struct CTerminalTool::Impl {
 	{
 		const auto result = manager->DrainOutput(tabId);
 		if( !result.found ) return;
-		if( result.protocolInputPending ) ScheduleProtocolInputRetry();
-		if( result.sequenceChanged ) {
+		if( result.output.ProtocolInputPending() ) ScheduleProtocolInputRetry();
+		if( result.output.SequenceChanged() ) {
 			InvalidateTabs();
 			InvalidateTerminalTabs();
 			OnAgentTitleChanged(tabId);
 		}
 		// OSC 52 write from the application (for example a TUI's own selection
 		// copy). Best effort: a busy clipboard drops it, as in xterm.js.
-		if( result.clipboardWrite ) WriteTerminalClipboardText(window, *result.clipboardWrite);
+		if( result.output.ClipboardWrite() ) WriteTerminalClipboardText(window, *result.output.ClipboardWrite());
 		if( auto* pane = FindPane(tabId); pane && pane->window ) {
 			PaintTerminalOutput(*pane->window, manager->Model(tabId), result,
 				pane->needsFullRepaint, pane->synchronizedOutputSince);
@@ -2091,22 +2113,23 @@ struct CTerminalTool::Impl {
 
 	void ScheduleProtocolInputRetry()
 	{
-		if( protocolInputRetryScheduled || !window ) return;
-		protocolInputRetryScheduled = ::SetTimer(window, kProtocolInputRetryTimer, kProtocolInputRetryMilliseconds, nullptr) != 0;
+		if( protocolInputRetryTimer.Matches(kProtocolInputRetryTimer) || !window ) return;
+		if( !protocolInputRetryTimer.Arm(window, kProtocolInputRetryTimer, kProtocolInputRetryMilliseconds) ) {
+			// Give the manager a chance to flush now. It retains any remaining
+			// bytes and reports them on subsequent output drains.
+			RetryPendingProtocolInput();
+		}
 	}
 
 	void RetryPendingProtocolInput()
 	{
 		bool pending = false;
 		for( const auto& tab : manager->Snapshot() ) {
-			if( !manager->HasPendingProtocolInput(tab.id) ) continue;
-			const auto result = manager->FlushPendingProtocolInput(tab.id);
-			pending = pending || result == TerminalQueueInputResult::QueueFull || manager->HasPendingProtocolInput(tab.id);
+			if( !manager->HasPendingProtocolInput(tab.Id()) ) continue;
+			const auto result = manager->FlushPendingProtocolInput(tab.Id());
+			pending = pending || result == TerminalQueueInputResult::QueueFull || manager->HasPendingProtocolInput(tab.Id());
 		}
-		if( !pending && window ) {
-			::KillTimer(window, kProtocolInputRetryTimer);
-			protocolInputRetryScheduled = false;
-		}
+		if( !pending ) protocolInputRetryTimer.Stop();
 	}
 
 	void ScheduleOutputFrame( std::uint64_t tabId )
@@ -2128,12 +2151,11 @@ struct CTerminalTool::Impl {
 	void NotifyAgentPresence() noexcept
 	{
 		if( !agentPresenceSink ) return;
-		try {
+		// The Projects projection is advisory; it must not unwind the panel.
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			const auto sink = agentPresenceSink;
 			sink();
-		} catch( ... ) {
-			// The Projects projection is advisory; it must not unwind the panel.
-		}
+		});
 	}
 
 	//! Hands the observed agent PIDs to the worker-side hint filter.
@@ -2161,7 +2183,7 @@ struct CTerminalTool::Impl {
 		const auto tabs = manager->Snapshot();
 		std::vector<std::uint64_t> live;
 		live.reserve(tabs.size());
-		for( const auto& tab : tabs ) live.push_back(tab.id);
+		std::ranges::transform(tabs, std::back_inserter(live), &TerminalTabSnapshot::Id);
 		bool changed = agentPresence.Retain(live);
 		{
 			const std::lock_guard lock(gate->mutex);
@@ -2170,8 +2192,8 @@ struct CTerminalTool::Impl {
 			});
 		}
 		for( const auto& tab : tabs ) {
-			if( agentPresence.ApplyTitle(tab.id, tab.sequenceTitle) ) changed = true;
-			if( observe && ObserveAgentProcesses(tab.id) ) changed = true;
+			if( agentPresence.ApplyTitle(tab.Id(), tab.SequenceTitle()) ) changed = true;
+			if( observe && ObserveAgentProcesses(tab.Id()) ) changed = true;
 		}
 		return changed;
 	}
@@ -2180,8 +2202,8 @@ struct CTerminalTool::Impl {
 	{
 		if( remotePanel ) return;
 		const auto tabs = manager->Snapshot();
-		const auto found = std::find_if(tabs.begin(), tabs.end(), [tabId](const TerminalTabSnapshot& tab) { return tab.id == tabId; });
-		if( found != tabs.end() && agentPresence.ApplyTitle(tabId, found->sequenceTitle) ) NotifyAgentPresence();
+		const auto found = std::find_if(tabs.begin(), tabs.end(), [tabId](const TerminalTabSnapshot& tab) { return tab.Id() == tabId; });
+		if( found != tabs.end() && agentPresence.ApplyTitle(tabId, found->SequenceTitle()) ) NotifyAgentPresence();
 	}
 
 	void ConsumeOutputWake( std::uint64_t tabId )
@@ -2204,10 +2226,10 @@ struct CTerminalTool::Impl {
 
 	bool PaneHasKeyboardFocus() const noexcept
 	{
-		const HWND focused = ::GetFocus();
+		const auto focused = ::GetFocus();
 		if( !focused ) return false;
 		return std::any_of(panes.begin(), panes.end(), [focused](const TerminalPane& pane) {
-			const HWND paneWindow = pane.window ? pane.window->GetHwnd() : nullptr;
+			const auto paneWindow = pane.window ? pane.window->GetHwnd() : nullptr;
 			return paneWindow && (focused == paneWindow || ::IsChild(paneWindow, focused));
 		});
 	}
@@ -2286,11 +2308,11 @@ struct CTerminalTool::Impl {
 		if( ReconcileAgentPresence(false) ) NotifyAgentPresence();
 	}
 
-	void ShowContextMenu( int x, int y, HWND owner = nullptr, bool terminalContext = true )
+	void ShowContextMenu( int x, int y, cxx::WindowMessage::Handle owner = nullptr, bool terminalContext = true )
 	{
 		const HMENU menu = ::CreatePopupMenu();
 		if( !menu ) return;
-		const HWND menuOwner = owner ? owner : window;
+		const cxx::WindowMessage::Handle menuOwner = owner ? owner : window;
 		const auto focusedId = FocusedTabId();
 		POINT clientPoint{ x, y };
 		if( window ) ::ScreenToClient(window, &clientPoint);
@@ -2314,11 +2336,11 @@ struct CTerminalTool::Impl {
 			for( const auto& tab : tabs ) {
 				const UINT command = kCommandTabFirst + static_cast<UINT>(tabCommandIds.size());
 				UINT flags = MF_STRING;
-				if( focusedId && tab.id == *focusedId ) flags |= MF_CHECKED;
+				if( focusedId && tab.Id() == *focusedId ) flags |= MF_CHECKED;
 				std::wstring label = TabTitle(tab);
 				if( label.empty() ) label = LS(STR_TERMINAL_FALLBACK_LABEL);
 				::AppendMenuW(sessionsMenu, flags, command, label.c_str());
-				tabCommandIds.push_back(tab.id);
+				tabCommandIds.push_back(tab.Id());
 			}
 			if( tabCommandIds.empty() ) {
 				::AppendMenuW(sessionsMenu, MF_STRING | MF_GRAYED, kCommandTabFirst, LS(STR_TERMINAL_NO_SESSIONS));
@@ -2358,10 +2380,10 @@ struct CTerminalTool::Impl {
 				const auto selected = profileService->SelectedProfile();
 				for( const auto& profile : profileService->Profiles() ) {
 					const UINT command = kCommandProfileFirst + static_cast<UINT>(profileCommandPaths.size());
-					const bool checked = selected && _wcsicmp(selected->path.c_str(), profile.path.c_str()) == 0;
+					const bool checked = selected && _wcsicmp(selected->Path().c_str(), profile.Path().c_str()) == 0;
 					::AppendMenuW(profilesMenu, MF_STRING | (checked ? MF_CHECKED : 0), command,
 						FormatProfileLabel(profile).c_str());
-					profileCommandPaths.push_back(profile.path);
+					profileCommandPaths.push_back(profile.Path());
 				}
 				if( profileCommandPaths.empty() ) {
 					::AppendMenuW(profilesMenu, MF_STRING | MF_GRAYED, kCommandProfileFirst, LS(STR_TERMINAL_NO_POWERSHELL_PROFILE));
@@ -2376,19 +2398,23 @@ struct CTerminalTool::Impl {
 		// that window's WM_COMMAND handler does not know these IDs. Take the chosen
 		// ID back synchronously and dispatch it here so every owner reaches the same
 		// terminal commands.
-		const auto authority = gate->authority;
+		// TrackPopupMenu runs a nested message loop. Keep the original gate
+		// alive even if a close or authority switch happens during the menu.
+		const auto menuGate = gate;
+		const auto authority = menuGate->CurrentAuthority();
 		const UINT command = static_cast<UINT>(::TrackPopupMenu(menu,
 			TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, x, y, 0, menuOwner, nullptr));
 		::DestroyMenu(menu);
+		if( !command || !menuGate->AcceptsCommandFrom(authority) ) return;
 		if( command == kCommandPastePaths || command == kCommandCancelTransfer ) {
-			if( gate->authority != authority || !transferSource || !remotePanel
+			if( !transferSource || !remotePanel
 				|| remotePanel->paste.source != transferSource || remotePanel->paste.snapshot.transferId != transferId
 				|| remotePanel->paste.captureId != captureId ) return;
 			if( command == kCommandPastePaths ) ConfirmTransfer();
 			else CancelTransfer();
 			return;
 		}
-		if( command != 0 && gate->authority == authority ) ExecuteContextMenuCommand(command, contextId);
+		ExecuteContextMenuCommand(command, contextId);
 	}
 
 	void ExecuteContextMenuCommand( UINT command, std::optional<std::uint64_t> contextId )
@@ -2430,10 +2456,10 @@ struct CTerminalTool::Impl {
 		}
 	}
 
-	void ShowHeaderMenu( TerminalHeaderTarget target, HWND owner = nullptr,
+	void ShowHeaderMenu( TerminalHeaderTarget target, cxx::WindowMessage::Handle owner = nullptr,
 		const RECT* externalBounds = nullptr, unsigned int externalDpi = 0 )
 	{
-		const HWND source = owner ? owner : window;
+		const cxx::WindowMessage::Handle source = owner ? owner : window;
 		if( !source ) return;
 		const TerminalHeaderLayout layout = externalBounds
 			? CalculateTerminalHeaderLayout(*externalBounds, externalDpi, false, 34, HeaderActionVisibility())
@@ -2444,7 +2470,7 @@ struct CTerminalTool::Impl {
 		ShowContextMenu(point.x, point.y, source, false);
 	}
 
-	void ExecuteHeaderTarget( TerminalHeaderTarget target, HWND owner = nullptr,
+	void ExecuteHeaderTarget( TerminalHeaderTarget target, cxx::WindowMessage::Handle owner = nullptr,
 		const RECT* externalBounds = nullptr, unsigned int externalDpi = 0 )
 	{
 		if( !IsHeaderTargetEnabled(target) ) return;
@@ -2483,7 +2509,7 @@ struct CTerminalTool::Impl {
 		}
 	}
 
-	bool HandleHostedHeaderMessage( UINT message, WPARAM wParam, LPARAM lParam,
+	bool HandleHostedHeaderMessage( UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam,
 		const RECT& headerBounds, unsigned int headerDpi )
 	{
 		static_cast<void>(wParam);
@@ -2566,7 +2592,7 @@ struct CTerminalTool::Impl {
 		}
 	}
 
-	LRESULT HandleMessage( UINT message, WPARAM wParam, LPARAM lParam )
+	LRESULT HandleMessage( UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 	{
 		if( message >= kOutputAvailableMessage && message <= kTopologyChangedMessage
 			&& static_cast<UINT_PTR>(lParam) != gate->authority ) return 0;
@@ -2578,7 +2604,7 @@ struct CTerminalTool::Impl {
 			return 0;
 		case WM_COMMAND:
 			if( HIWORD(wParam) == BN_CLICKED && lParam ) {
-				const auto source = reinterpret_cast<HWND>(lParam);
+				const auto source = cxx::WindowMessage::Sender(lParam);
 				if( source == pasteButton && LOWORD(wParam) == kCommandPastePaths ) {
 					ConfirmTransfer();
 					return 0;
@@ -2685,7 +2711,7 @@ struct CTerminalTool::Impl {
 			return 0;
 		case WM_CAPTURECHANGED:
 			draggingPaneDivider.reset();
-			if( reinterpret_cast<HWND>(lParam) != window ) static_cast<void>(CancelTerminalDrag());
+			if( cxx::WindowMessage::Sender(lParam) != window ) static_cast<void>(CancelTerminalDrag());
 			if( pressedTarget != TerminalHeaderTarget::None ) {
 				pressedTarget = TerminalHeaderTarget::None;
 				InvalidateTabs();
@@ -2704,13 +2730,12 @@ struct CTerminalTool::Impl {
 			POINT point{};
 			::GetCursorPos(&point);
 			::ScreenToClient(window, &point);
-			if( HitTestPaneDivider(point.x, point.y) ) {
-				const auto divider = HitTestPaneDivider(point.x, point.y);
+			if( const auto divider = HitTestPaneDivider(point.x, point.y) ) {
 				bool vertical = false;
-				if( divider && *divider < paneLayout.paneDividerNodes.size() ) {
+				if( const auto* target = paneLayout.DragTarget(*divider) ) {
 					const auto activeIndex = groupLayout.ActiveGroupIndex();
 					const auto orientation = activeIndex
-						? groupLayout.NodeOrientation(*activeIndex, paneLayout.paneDividerNodes[*divider])
+						? groupLayout.NodeOrientation(*activeIndex, target->nodeIndex)
 						: std::nullopt;
 					if( orientation ) vertical = *orientation == TerminalPaneOrientation::Vertical;
 				}
@@ -2726,16 +2751,16 @@ struct CTerminalTool::Impl {
 				if( tabs.empty() ) return 0;
 				const auto focused = FocusedTabId();
 				auto index = std::find_if(tabs.begin(), tabs.end(), [focused](const TerminalTabSnapshot& tab) {
-					return focused && tab.id == *focused;
+					return focused && tab.Id() == *focused;
 				});
 				const auto current = index == tabs.end() ? std::size_t{} : static_cast<std::size_t>(index - tabs.begin());
 				if( wParam == VK_RETURN ) {
 					terminalTabsFocused = false;
-					static_cast<void>(SelectTerminal(tabs[current].id, true));
+					static_cast<void>(SelectTerminal(tabs[current].Id(), true));
 				} else {
 					const auto direction = wParam == VK_UP ? tabs.size() - 1 : 1u;
 					const auto next = (current + direction) % tabs.size();
-					static_cast<void>(SelectTerminal(tabs[next].id, false));
+					static_cast<void>(SelectTerminal(tabs[next].Id(), false));
 				}
 				return 0;
 			}
@@ -2743,7 +2768,7 @@ struct CTerminalTool::Impl {
 		case WM_MOUSEWHEEL: {
 			POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 			::ScreenToClient(window, &point);
-			if( ::PtInRect(&paneLayout.tabsBounds, point) != FALSE ) {
+			if( ::PtInRect(&paneLayout.TabsBounds(), point) != FALSE ) {
 				ScrollTerminalTabs(GET_WHEEL_DELTA_WPARAM(wParam));
 				return 0;
 			}
@@ -2762,10 +2787,11 @@ struct CTerminalTool::Impl {
 			return 0;
 		case WM_TIMER:
 			if( wParam == kRemoteTransferTimer ) {
-				if( transferTimerInterval ) RefreshTransfer();
+				if( transferTimer.Matches(wParam) ) RefreshTransfer();
 				return 0;
 			}
-			if( wParam == kSynchronizedOutputTimer ) {
+			if( synchronizedOutputTimer.Matches(wParam) ) {
+				if( !HasSynchronizedOutput() ) synchronizedOutputTimer.Stop();
 				// Broken or very long synchronized updates still present a bounded-rate
 				// preview instead of freezing indefinitely.
 				for( auto& pane : panes ) {
@@ -2776,7 +2802,7 @@ struct CTerminalTool::Impl {
 				}
 				return 0;
 			}
-			if( wParam == kProtocolInputRetryTimer ) {
+			if( protocolInputRetryTimer.Matches(wParam) ) {
 				RetryPendingProtocolInput();
 				return 0;
 			}
@@ -2851,13 +2877,13 @@ struct CTerminalTool::Impl {
 		// failed silent task and invoke the host outside the projection loop.
 		std::optional<std::uint64_t> reveal;
 		for( const auto& snapshot : manager->Snapshot() ) {
-			if( !snapshot.taskOutcome ) continue;
+			if( !snapshot.TaskOutcome() ) continue;
 			switch( manager->TakeTaskCompletionAction(snapshot) ) {
 			case TerminalTabManager::TaskCompletionAction::Close:
-				static_cast<void>(DeleteTerminal(snapshot.id));
+				static_cast<void>(DeleteTerminal(snapshot.Id()));
 				break;
 			case TerminalTabManager::TaskCompletionAction::Reveal:
-				reveal = snapshot.id;
+				reveal = snapshot.Id();
 				break;
 			case TerminalTabManager::TaskCompletionAction::None:
 				break;
@@ -2960,21 +2986,45 @@ struct CTerminalTool::Impl {
 		return restarted;
 	}
 
+	// A tab ID alone cannot validate a borrowed model. Validate every
+	// surviving binding after the manager and the group have chosen their
+	// successor, before draining any output into the retained viewports.
+	bool RemainingPaneBindingsMatch( const std::vector<std::uint64_t>& expected ) const noexcept
+	{
+		const auto* group = groupLayout.ActiveGroup();
+		if( !active || closed || !HasVisibleContentBounds() || !group ||
+			group->tabIds != expected || panes.size() != expected.size() ) return false;
+		return std::equal(panes.begin(), panes.end(), expected.begin(), [this](const TerminalPane& pane, std::uint64_t id) {
+			if( pane.tabId != id || !pane.window || !pane.projection ) return false;
+			const auto viewport = pane.window->GetHwnd();
+			return viewport && ::GetParent(viewport) == window && (::GetWindowLongPtrW(viewport, GWL_STYLE) & WS_VISIBLE)
+				&& pane.projection == manager->AcquireProjection(id)
+				&& pane.window->Model() == pane.projection->Model();
+		});
+	}
+
 	bool DeleteTerminal( std::uint64_t tabId )
 	{
 		const auto tabs = manager->Snapshot();
-		if( std::none_of(tabs.begin(), tabs.end(), [tabId](const TerminalTabSnapshot& tab) { return tab.id == tabId; }) ) return false;
+		if( std::none_of(tabs.begin(), tabs.end(), [tabId](const TerminalTabSnapshot& tab) { return tab.Id() == tabId; }) ) return false;
 		const bool wasActive = manager->ActiveTabId() == tabId;
 		std::vector<std::uint64_t> remainingInGroup;
 		std::size_t removedIndex = 0;
-		if( const auto owner = groupLayout.FindGroup(tabId) ) {
+		const auto owner = groupLayout.FindGroup(tabId);
+		if( owner ) {
 			remainingInGroup = groupLayout.GroupAt(*owner)->tabIds;
 			const auto found = std::find(remainingInGroup.begin(), remainingInGroup.end(), tabId);
 			removedIndex = static_cast<std::size_t>(found - remainingInGroup.begin());
 			if( found != remainingInGroup.end() ) remainingInGroup.erase(found);
 		}
 		if( remotePanel && remotePanel->paste.tabId == tabId ) EndRemoteTransfer();
-		DestroyPaneRenderers();
+		const bool closingSibling = window && active && !closed && !destroyingPaneRenderers
+			&& HasVisibleContentBounds() && owner && owner == groupLayout.ActiveGroupIndex()
+			&& !remainingInGroup.empty() && panes.size() == remainingInGroup.size() + 1
+			&& removedIndex < panes.size() && panes[removedIndex].tabId == tabId;
+		const bool removedFocus = closingSibling && PaneHasKeyboardFocus() && FocusedTabId() == tabId;
+		if( closingSibling ) DestroyPaneRenderers(tabId);
+		else DestroyPaneRenderers();
 		if( !manager->DeleteTab(tabId) ) {
 			if( window ) static_cast<void>(RebuildPaneRenderers());
 			return false;
@@ -2999,8 +3049,23 @@ struct CTerminalTool::Impl {
 		if( successor ) static_cast<void>(manager->SelectTab(*successor));
 		if( const auto activeId = manager->ActiveTabId() ) groupLayout.SetActiveGroup(groupLayout.FindGroup(*activeId));
 		if( window ) {
-			static_cast<void>(RebuildPaneRenderers());
+			const bool retained = closingSibling && owner == groupLayout.ActiveGroupIndex()
+				&& RemainingPaneBindingsMatch(remainingInGroup);
+			if( retained ) {
+				// Match the normal rebuild drain, retaining each pane's own
+				// synchronized-output clock and pending input retry.
+				for( const auto& tab : manager->Snapshot() ) HandleOutput(tab.Id());
+			} else {
+				static_cast<void>(RebuildPaneRenderers());
+			}
 			LayoutChildren();
+			// DestroyWindow can return keyboard focus to the tool. Restore it
+			// only from this host, never from another pane or the editor.
+			if( retained && removedFocus && active && !terminalTabsFocused && ::GetFocus() == window ) {
+				if( const auto id = manager->ActiveTabId() ) {
+					if( auto* pane = FindPane(*id); pane && pane->window ) pane->window->Focus();
+				}
+			}
 		}
 		InvalidateTabs();
 		InvalidateTerminalTabs();
@@ -3030,7 +3095,7 @@ struct CTerminalTool::Impl {
 	//! rebuilt once. A leaf whose terminal fails collapses out of its tree;
 	//! the rest still installs.
 	[[nodiscard]] TerminalRestoreResult RestoreTerminalGroupLayout(
-		std::vector<TerminalRestoreGroup> groups,
+		std::span<const TerminalRestoreGroup> groups,
 		std::optional<std::pair<std::size_t, std::size_t>> activeLeaf )
 	{
 		TerminalRestoreResult result;
@@ -3057,19 +3122,19 @@ struct CTerminalTool::Impl {
 				if( leaf.reuseFirstPrompt && !leaf.input.empty() && !reusedTabId ) {
 					auto tabs = OrderedListTabs();
 					std::stable_partition(tabs.begin(), tabs.end(),
-						[](const TerminalTabSnapshot& tab) { return tab.active; });
+						[](const TerminalTabSnapshot& tab) { return tab.Active(); });
 					for( const auto& tab : tabs ) {
 						if( !IsTerminalAtFirstPrompt(tab, leaf.workingDirectory)
-							|| agentPresence.Presence(tab.id) ) continue;
-						if( manager->QueueInput(tab.id, bytes) != TerminalQueueInputResult::Accepted ) {
+							|| agentPresence.Presence(tab.Id()) ) continue;
+						if( manager->QueueInput(tab.Id(), bytes) != TerminalQueueInputResult::Accepted ) {
 							continue;
 						}
 						// The reused shell leaves its own group for the
 						// restored tree; an emptied group is erased, so no
 						// stray single-pane group is left behind.
-						static_cast<void>(groupLayout.RemoveTab(tab.id));
-						reusedTabId = tab.id;
-						placed = tab.id;
+						static_cast<void>(groupLayout.RemoveTab(tab.Id()));
+						reusedTabId = tab.Id();
+						placed = tab.Id();
 						break;
 					}
 				}
@@ -3107,7 +3172,7 @@ struct CTerminalTool::Impl {
 						|| !result.leafTabIds[groupIndex][*node.leaf] ) return std::nullopt;
 					const auto tabId = *result.leafTabIds[groupIndex][*node.leaf];
 					group.tabIds.push_back(tabId);
-					group.nodes.push_back(TerminalPaneLayoutTreeNode{ .leafId = tabId });
+					group.nodes.push_back(TerminalPaneLayoutTreeNode::Leaf(tabId));
 					return group.nodes.size() - 1;
 				}
 				std::vector<std::size_t> children;
@@ -3121,12 +3186,8 @@ struct CTerminalTool::Impl {
 				}
 				if( children.empty() ) return std::nullopt;
 				if( children.size() == 1 ) return children.front();
-				group.nodes.push_back(TerminalPaneLayoutTreeNode{
-					.leafId = 0,
-					.children = std::move(children),
-					.weights = std::move(weights),
-					.orientation = node.orientation,
-				});
+				group.nodes.push_back(TerminalPaneLayoutTreeNode::Split(
+					node.orientation, std::move(children), std::move(weights)));
 				return group.nodes.size() - 1;
 			};
 			const auto root = spec.root < spec.nodes.size() ? emit(spec.root) : std::nullopt;
@@ -3158,10 +3219,11 @@ struct CTerminalTool::Impl {
 		}
 		if( !target ) {
 			for( const auto& leafIds : result.leafTabIds ) {
-				for( const auto& tabId : leafIds ) {
-					if( tabId ) { target = *tabId; break; }
+				const auto first = std::ranges::find_if(leafIds, [](const auto& id) { return id.has_value(); });
+				if( first != leafIds.end() ) {
+					target = **first;
+					break;
 				}
-				if( target ) break;
 			}
 		}
 		if( target ) {
@@ -3197,10 +3259,10 @@ struct CTerminalTool::Impl {
 					return result;
 				}
 				const auto tabs = manager->Snapshot();
-				const auto found = std::ranges::find(tabs, *id, &TerminalTabSnapshot::id);
-				if( found == tabs.end() || found->state == TerminalSessionState::Failed ) {
+				const auto found = std::ranges::find(tabs, *id, &TerminalTabSnapshot::Id);
+				if( found == tabs.end() || found->State() == TerminalSessionState::Failed ) {
 					result.outcome = TerminalWorkspaceSwitchOutcome::StartFailed;
-					result.errorCode = found == tabs.end() ? ERROR_GEN_FAILURE : found->errorCode;
+					result.errorCode = found == tabs.end() ? ERROR_GEN_FAILURE : found->ErrorCode();
 					return result;
 				}
 				result.outcome = TerminalWorkspaceSwitchOutcome::Created;
@@ -3215,7 +3277,7 @@ struct CTerminalTool::Impl {
 		}
 
 		auto oldState = DetachCurrentProjection();
-		result.savedTabCount = oldState.tabs.tabs.size();
+		result.savedTabCount = oldState.tabs.Tabs().size();
 		WorkspaceProjectionState targetState;
 		std::wstring targetWorkingDirectory = request.newWorkingDirectory;
 		if( const auto found = workspaceRegistry.find(request.newWorkspaceIdentityKey);
@@ -3241,7 +3303,7 @@ struct CTerminalTool::Impl {
 		}
 
 		auto failedTarget = DetachCurrentProjection();
-		if( !failedTarget.tabs.tabs.empty() || failedTarget.groupLayout.GroupCount() != 0 ) {
+		if( !failedTarget.tabs.Tabs().empty() || failedTarget.groupLayout.GroupCount() != 0 ) {
 			StoreWorkspaceProjection(request.newWorkspaceIdentityKey, std::move(failedTarget));
 		}
 		const bool restoreRenderers = oldState.renderersMaterialized;
@@ -3291,10 +3353,10 @@ struct CTerminalTool::Impl {
 			return result;
 		}
 		const auto tabs = manager->Snapshot();
-		const auto replacement = std::ranges::find(tabs, *replacementId, &TerminalTabSnapshot::id);
-		if( replacement == tabs.end() || replacement->state == TerminalSessionState::Failed ) {
+		const auto replacement = std::ranges::find(tabs, *replacementId, &TerminalTabSnapshot::Id);
+		if( replacement == tabs.end() || replacement->State() == TerminalSessionState::Failed ) {
 			result.outcome = TerminalWorkspaceResetOutcome::RestartFailed;
-			result.errorCode = replacement == tabs.end() ? ERROR_GEN_FAILURE : replacement->errorCode;
+			result.errorCode = replacement == tabs.end() ? ERROR_GEN_FAILURE : replacement->ErrorCode();
 			return result;
 		}
 		result.outcome = TerminalWorkspaceResetOutcome::Restarted;
@@ -3408,7 +3470,7 @@ struct CTerminalTool::Impl {
 		const auto boundPanes = std::count_if(panes.begin(), panes.end(), [](const TerminalPane& pane) {
 			return pane.tabId != 0 && pane.window;
 		});
-		return !IsEmptyRect(paneLayout.tabsBounds) || boundPanes >= 2;
+		return !IsEmptyRect(paneLayout.TabsBounds()) || boundPanes >= 2;
 	}
 
 	[[nodiscard]] static SIZE TerminalDragThreshold() noexcept
@@ -3469,10 +3531,8 @@ struct CTerminalTool::Impl {
 		terminalDrop = {};
 		terminalDropHoverTabId = 0;
 		terminalDragAutoScroll = 0;
-		if( window ) {
-			::KillTimer(window, kTerminalDropHoverTimer);
-			::KillTimer(window, kTerminalDragAutoScrollTimer);
-		}
+		dropHoverTimer.Stop();
+		dragScrollTimer.Stop();
 		dragSourceOverlay.Hide();
 		dragTargetOverlay.Hide();
 		if( wasActive && window && ::GetCapture() == window ) ::ReleaseCapture();
@@ -3483,10 +3543,10 @@ struct CTerminalTool::Impl {
 	[[nodiscard]] std::vector<TerminalPaneBounds> PaneDropBounds() const
 	{
 		std::vector<TerminalPaneBounds> result;
-		const auto count = std::min(panes.size(), paneLayout.panes.size());
+		const auto count = std::min(panes.size(), paneLayout.Panes().size());
 		result.reserve(count);
 		for( std::size_t index = 0; index < count; ++index ) {
-			if( panes[index].tabId != 0 && panes[index].window ) result.push_back({ panes[index].tabId, paneLayout.panes[index] });
+			if( panes[index].tabId != 0 && panes[index].window ) result.push_back({ panes[index].tabId, paneLayout.Panes()[index] });
 		}
 		return result;
 	}
@@ -3513,7 +3573,7 @@ struct CTerminalTool::Impl {
 		}
 		TerminalDropState next;
 		std::optional<std::uint64_t> rowUnderPoint;
-		if( ::PtInRect(&paneLayout.tabsBounds, point) != FALSE ) {
+		if( ::PtInRect(&paneLayout.TabsBounds(), point) != FALSE ) {
 			rowUnderPoint = TerminalTabAtPoint(point);
 			if( !rowUnderPoint ) {
 				next.kind = TerminalDropKind::ListEnd;
@@ -3533,7 +3593,7 @@ struct CTerminalTool::Impl {
 		terminalDrop = next;
 
 		if( next.kind == TerminalDropKind::Pane ) {
-			if( !dragTargetOverlay.Show(window, instance, ClientToScreenRect(next.pane->overlay), palette.terminalDropBackground) ) {
+			if( !dragTargetOverlay.Show(window, instance, ClientToScreenRect(next.pane->overlay), palette.Color(theme::ColorRole::TerminalDropBackground)) ) {
 				dragTargetOverlay.Hide();
 			}
 		} else {
@@ -3541,10 +3601,9 @@ struct CTerminalTool::Impl {
 		}
 		const auto* sourcePane = FindPane(source);
 		const auto sourceIndex = sourcePane ? static_cast<std::size_t>(sourcePane - panes.data()) : panes.size();
-		if( sourceIndex < paneLayout.panes.size() ) {
-			auto dim = palette.bottomPanel;
-			dim.alpha = kTerminalDragSourceDimAlpha;
-			if( !dragSourceOverlay.Show(window, instance, ClientToScreenRect(paneLayout.panes[sourceIndex]), dim) ) {
+		if( sourceIndex < paneLayout.Panes().size() ) {
+			const auto dim = palette.Color(theme::ColorRole::BottomPanel).WithAlpha(kTerminalDragSourceDimAlpha);
+			if( !dragSourceOverlay.Show(window, instance, ClientToScreenRect(paneLayout.Panes()[sourceIndex]), dim) ) {
 				dragSourceOverlay.Hide();
 			}
 		} else {
@@ -3556,23 +3615,25 @@ struct CTerminalTool::Impl {
 		// group's panes can take the drop.
 		const std::uint64_t hover = rowUnderPoint ? *rowUnderPoint : 0;
 		if( hover != terminalDropHoverTabId ) {
-			terminalDropHoverTabId = hover;
-			::KillTimer(window, kTerminalDropHoverTimer);
-			if( hover != 0 && manager->ActiveTabId() != hover ) {
-				::SetTimer(window, kTerminalDropHoverTimer, kTerminalDropHoverActivateMilliseconds, nullptr);
+			dropHoverTimer.Stop();
+			terminalDropHoverTabId = 0;
+			if( hover != 0 && manager->ActiveTabId() != hover
+				&& dropHoverTimer.Arm(window, kTerminalDropHoverTimer, kTerminalDropHoverActivateMilliseconds) ) {
+				terminalDropHoverTabId = hover;
 			}
 		}
 
 		int scroll = 0;
 		if( rowUnderPoint || next.kind == TerminalDropKind::ListEnd ) {
 			const LONG band = std::max(1, ScaleDip(kTerminalTabsRowHeightDip, dpi) / 2);
-			if( point.y < paneLayout.tabsBounds.top + band ) scroll = -1;
-			else if( point.y >= paneLayout.tabsBounds.bottom - band ) scroll = 1;
+			if( point.y < paneLayout.TabsBounds().top + band ) scroll = -1;
+			else if( point.y >= paneLayout.TabsBounds().bottom - band ) scroll = 1;
 		}
 		if( scroll != terminalDragAutoScroll ) {
-			terminalDragAutoScroll = scroll;
-			::KillTimer(window, kTerminalDragAutoScrollTimer);
-			if( scroll != 0 ) ::SetTimer(window, kTerminalDragAutoScrollTimer, kTerminalDragAutoScrollMilliseconds, nullptr);
+			dragScrollTimer.Stop();
+			terminalDragAutoScroll = scroll != 0
+				&& dragScrollTimer.Arm(window, kTerminalDragAutoScrollTimer, kTerminalDragAutoScrollMilliseconds)
+				? scroll : 0;
 		}
 
 		::SetCursor(::LoadCursor(nullptr, next.kind == TerminalDropKind::None ? IDC_NO : IDC_SIZEALL));
@@ -3580,7 +3641,8 @@ struct CTerminalTool::Impl {
 
 	void ActivateHoveredDropRow()
 	{
-		::KillTimer(window, kTerminalDropHoverTimer);
+		if( !dropHoverTimer.Matches(kTerminalDropHoverTimer) ) return;
+		dropHoverTimer.Stop();
 		if( terminalDrag.Phase() != TerminalDragPhase::Dragging || terminalDropHoverTabId == 0 ) return;
 		// SelectTerminal rebuilds the panes when the group changes; LayoutChildren
 		// then re-resolves the drop under the unchanged pointer.
@@ -3590,7 +3652,7 @@ struct CTerminalTool::Impl {
 	void AutoScrollTerminalDrag()
 	{
 		if( terminalDrag.Phase() != TerminalDragPhase::Dragging || terminalDragAutoScroll == 0 ) {
-			::KillTimer(window, kTerminalDragAutoScrollTimer);
+			dragScrollTimer.Stop();
 			return;
 		}
 		const auto capacity = TerminalTabCapacity();
@@ -3695,9 +3757,9 @@ struct CTerminalTool::Impl {
 		std::vector<std::uint64_t> result;
 		const auto activeId = manager->ActiveTabId();
 		for( const auto& tab : OrderedListTabs() ) {
-			const auto group = groupLayout.FindGroup(tab.id);
-			if( tab.id != activeId && group && groupLayout.GroupAt(*group)->tabIds.size() == 1 ) {
-				result.push_back(tab.id);
+			const auto group = groupLayout.FindGroup(tab.Id());
+			if( tab.Id() != activeId && group && groupLayout.GroupAt(*group)->tabIds.size() == 1 ) {
+				result.push_back(tab.Id());
 			}
 		}
 		return result;
@@ -3826,7 +3888,7 @@ struct CTerminalTool::Impl {
 
 	bool FocusTerminalTabs()
 	{
-		if( IsEmptyRect(paneLayout.tabsBounds) || !window ) return false;
+		if( IsEmptyRect(paneLayout.TabsBounds()) || !window ) return false;
 		terminalTabsFocused = true;
 		::SetFocus(window);
 		InvalidateTerminalTabs();
@@ -3836,7 +3898,7 @@ struct CTerminalTool::Impl {
 	bool IsPaneMessage( const MSG& message ) const noexcept
 	{
 		return std::any_of(panes.begin(), panes.end(), [&message](const TerminalPane& pane) {
-			const HWND paneWindow = pane.window ? pane.window->GetHwnd() : nullptr;
+			const cxx::WindowMessage::Handle paneWindow = pane.window ? pane.window->GetHwnd() : nullptr;
 			return paneWindow && (message.hwnd == paneWindow || ::IsChild(paneWindow, message.hwnd));
 		});
 	}
@@ -3846,7 +3908,7 @@ struct CTerminalTool::Impl {
 		return message.hwnd == window || IsPaneMessage(message);
 	}
 
-	bool HandleWorkbenchTerminalKeybinding( MSG& message )
+	bool HandleWorkbenchTerminalKeybinding( const MSG& message )
 	{
 		if( !IsTerminalUiMessage(message)
 			|| (message.message != WM_KEYDOWN && message.message != WM_SYSKEYDOWN) ) return false;
@@ -3855,8 +3917,8 @@ struct CTerminalTool::Impl {
 		const bool alt = (static_cast<ULONG_PTR>(message.lParam) & (1ULL << 29)) != 0;
 		if( remotePanel && remotePanel->paste.CanCancel() && FocusedTabId() == remotePanel->paste.tabId
 			&& !control && !alt && (message.wParam == VK_APPS || (shift && message.wParam == VK_F10)) ) {
-			const auto bounds = RemoteStatusRect();
-			POINT origin{ bounds.left, bounds.bottom };
+			const auto statusBounds = RemoteStatusRect();
+			POINT origin{ statusBounds.left, statusBounds.bottom };
 			::ClientToScreen(window, &origin);
 			ShowContextMenu(origin.x, origin.y, window, false);
 			return true;
@@ -3888,7 +3950,7 @@ CTerminalTool::~CTerminalTool()
 	Close();
 }
 
-bool CTerminalTool::Create( HWND parent )
+bool CTerminalTool::Create( cxx::WindowMessage::Handle parent )
 {
 	if( m_impl->closed || m_impl->window || parent == nullptr ) return false;
 	m_impl->instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
@@ -3995,24 +4057,15 @@ bool CTerminalTool::PreTranslateMessage( MSG& message )
 void CTerminalTool::Close()
 {
 	if( !m_impl || m_impl->closed ) return;
-	{
-		const std::lock_guard lock(m_impl->gate->mutex);
-		m_impl->gate->alive = false;
-		m_impl->gate->window = nullptr;
-		m_impl->gate->stateWakePending = false;
-		m_impl->gate->topologyWakePending = false;
-		m_impl->gate->outputWakePending.clear();
-		m_impl->gate->jobWakePending.clear();
-		m_impl->gate->agentProcessIds.clear();
-	}
+	m_impl->gate->Close();
 	m_impl->agentPresenceSink = {};
 	m_impl->taskFailureRevealSink = {};
 	m_impl->ReturnToLocalWorkspace(false);
 	static_cast<void>(m_impl->CancelTerminalDrag());
 	m_impl->dragSourceOverlay.Destroy();
 	m_impl->dragTargetOverlay.Destroy();
-	if( m_impl->window ) ::KillTimer(m_impl->window, kSynchronizedOutputTimer);
-	if( m_impl->window ) ::KillTimer(m_impl->window, kProtocolInputRetryTimer);
+	m_impl->synchronizedOutputTimer.Stop();
+	m_impl->protocolInputRetryTimer.Stop();
 	m_impl->DetachNativeFrameRuntime();
 	m_impl->DestroyPaneRenderers();
 	m_impl->groupLayout.Clear();
@@ -4105,7 +4158,7 @@ void CTerminalTool::SetPanelActions( TerminalPanelActions actions )
 	m_impl->InvalidateTabs();
 }
 
-void CTerminalTool::SetPanelHeaderHost( HWND host )
+void CTerminalTool::SetPanelHeaderHost( cxx::WindowMessage::Handle host )
 {
 	if( m_impl->headerHost && ::GetCapture() == m_impl->headerHost && m_impl->headerHost != host ) {
 		::ReleaseCapture();
@@ -4123,7 +4176,7 @@ void CTerminalTool::PaintPanelHeader( HDC dc, const RECT& bounds, unsigned int d
 	m_impl->PaintHeaderTo(dc, bounds, m_impl->hostedHeaderDpi, false, false, 34);
 }
 
-bool CTerminalTool::HandlePanelHeaderMessage( UINT message, WPARAM wParam, LPARAM lParam,
+bool CTerminalTool::HandlePanelHeaderMessage( UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam,
 	const RECT& bounds, unsigned int dpi )
 {
 	if( m_impl->closed ) return false;
@@ -4142,8 +4195,8 @@ bool CTerminalTool::EnsureSessionStarted()
 	// AddTab deliberately retains a Failed tab so the user can see/restart it.
 	// Do not mistake that visible tab identifier for a successful first launch.
 	const auto tabs = m_impl->manager->Snapshot();
-	const auto found = std::find_if(tabs.begin(), tabs.end(), [id](const auto& tab) { return tab.id == *id; });
-	return found != tabs.end() && (found->state == TerminalSessionState::Running || found->taskOutcome);
+	const auto found = std::find_if(tabs.begin(), tabs.end(), [id](const auto& tab) { return tab.Id() == *id; });
+	return found != tabs.end() && (found->State() == TerminalSessionState::Running || found->TaskOutcome());
 }
 
 std::optional<std::uint64_t> CTerminalTool::AddTerminal()
@@ -4186,12 +4239,12 @@ std::optional<TerminalInputTarget> CTerminalTool::RunInFirstPromptTerminalOrAdd(
 	// the caller is not notified of what the refresh finds.
 	static_cast<void>(m_impl->ReconcileAgentPresence(true));
 	auto tabs = m_impl->OrderedListTabs();
-	std::stable_partition(tabs.begin(), tabs.end(), [](const TerminalTabSnapshot& tab) { return tab.active; });
+	std::stable_partition(tabs.begin(), tabs.end(), [](const TerminalTabSnapshot& tab) { return tab.Active(); });
 	const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
 	for( const auto& tab : tabs ) {
-		if( !IsTerminalAtFirstPrompt(tab, directory) || m_impl->agentPresence.Presence(tab.id) ) continue;
-		if( m_impl->manager->QueueInput(tab.id, bytes) == TerminalQueueInputResult::Accepted ) {
-			return TerminalInputTarget{ tab.id, true };
+		if( !IsTerminalAtFirstPrompt(tab, directory) || m_impl->agentPresence.Presence(tab.Id()) ) continue;
+		if( m_impl->manager->QueueInput(tab.Id(), bytes) == TerminalQueueInputResult::Accepted ) {
+			return TerminalInputTarget{ tab.Id(), true };
 		}
 	}
 	const auto id = AddTerminalWithInput(directory, input);
@@ -4210,7 +4263,9 @@ TerminalRestoreResult CTerminalTool::RestoreTerminalGroupLayout(
 	std::optional<std::pair<std::size_t, std::size_t>> activeLeaf )
 {
 	if( m_impl->remotePanel ) return {};
-	return m_impl->RestoreTerminalGroupLayout(std::move(groups), activeLeaf);
+	// Keep an immutable, owned snapshot across callbacks during restoration.
+	const auto snapshot = std::move(groups);
+	return m_impl->RestoreTerminalGroupLayout(snapshot, activeLeaf);
 }
 
 void CTerminalTool::SetShortcutPreset( TerminalShortcutPreset preset )
@@ -4337,14 +4392,14 @@ std::vector<TerminalAgentPresenceRecord> CTerminalTool::AgentPresence( bool refr
 	const auto tabs = m_impl->OrderedListTabs();
 	const auto projection = m_impl->manager->ProjectionSnapshot();
 	for( const auto& tab : tabs ) {
-		const auto kind = m_impl->agentPresence.Presence(tab.id);
+		const auto kind = m_impl->agentPresence.Presence(tab.Id());
 		if( !kind ) continue;
 		const auto record = std::find_if(projection.begin(), projection.end(),
-			[&tab](const TerminalTabProjectionRecord& value) { return value.tabId == tab.id; });
+			[&tab](const TerminalTabProjectionRecord& value) { return value.TabId() == tab.Id(); });
 		if( record == projection.end() ) continue;
-		result.push_back({ tab.id, record->instanceId, *kind,
-			m_impl->agentPresence.SessionTitle(tab.id),
-			m_impl->agentPresence.StartedUnixSeconds(tab.id).value_or(0) });
+		result.push_back({ tab.Id(), record->InstanceId(), *kind,
+			m_impl->agentPresence.SessionTitle(tab.Id()),
+			m_impl->agentPresence.StartedUnixSeconds(tab.Id()).value_or(0) });
 	}
 	return result;
 }
@@ -4389,12 +4444,12 @@ CTerminalWnd* CTerminalTool::RendererForTab( std::uint64_t tabId ) const noexcep
 
 bool CTerminalTool::HasTerminalTabsList() const noexcept
 {
-	return !m_impl->closed && !IsEmptyRect(m_impl->paneLayout.tabsBounds);
+	return !m_impl->closed && !IsEmptyRect(m_impl->paneLayout.TabsBounds());
 }
 
 RECT CTerminalTool::TerminalTabsBounds() const noexcept
 {
-	return m_impl->closed ? RECT{} : m_impl->paneLayout.tabsBounds;
+	return m_impl->closed ? RECT{} : m_impl->paneLayout.TabsBounds();
 }
 
 bool CTerminalTool::HasStartedAnySession() const noexcept
@@ -4433,11 +4488,11 @@ void CTerminalTool::DiscardWorkspaceProjection( std::wstring_view workspaceIdent
 		|| workspaceIdentityKey == m_impl->currentWorkspaceIdentityKey ) return;
 	const auto found = m_impl->workspaceRegistry.find(std::wstring(workspaceIdentityKey));
 	if( found == m_impl->workspaceRegistry.end()
-		|| !found->second.tabs.tabs.empty() || found->second.groupLayout.GroupCount() != 0 ) return;
+		|| !found->second.tabs.Tabs().empty() || found->second.groupLayout.GroupCount() != 0 ) return;
 	m_impl->workspaceRegistry.erase(found);
 }
 
-HWND CTerminalTool::GetHwnd() const noexcept
+cxx::WindowMessage::Handle CTerminalTool::GetHwnd() const noexcept
 {
 	return m_impl->window;
 }
@@ -4447,7 +4502,7 @@ bool CTerminalTool::IsTerminalInstanceMessage( const MSG& message ) const noexce
 	return m_impl && m_impl->IsPaneMessage(message);
 }
 
-LRESULT CALLBACK CTerminalTool::WindowProc( HWND window, UINT message, WPARAM wParam, LPARAM lParam )
+LRESULT CALLBACK CTerminalTool::WindowProc( cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	if( message == WM_NCCREATE ) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
@@ -4460,10 +4515,10 @@ LRESULT CALLBACK CTerminalTool::WindowProc( HWND window, UINT message, WPARAM wP
 	auto* impl = reinterpret_cast<Impl*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if( impl ) {
 		if( message == WM_NCDESTROY ) {
-			{
-				const std::lock_guard lock(impl->gate->mutex);
-				if( impl->gate->window == window ) impl->gate->window = nullptr;
-			}
+			impl->gate->Detach(window);
+			impl->transferTimer.Stop();
+			impl->dropHoverTimer.Stop();
+			impl->dragScrollTimer.Stop();
 			impl->window = nullptr;
 			::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
 			return ::DefWindowProcW(window, message, wParam, lParam);

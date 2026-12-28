@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/CWorkbenchPanelHost.h"
 #include "workbench/icons/CCodiconFont.h"
@@ -17,9 +18,12 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <type_traits>
 
 namespace workbench {
 namespace {
+
+using platform::foundation::CallbackBoundary;
 
 constexpr wchar_t kPanelHostClass[] = L"SakuraWorkbenchPanelHost";
 constexpr wchar_t kPanelSashClass[] = L"SakuraWorkbenchPanelSash";
@@ -31,7 +35,17 @@ constexpr int kHeaderActionTrailingDip = 4;
 constexpr int kHeaderMenuControlId = 0x7f01;
 constexpr UINT_PTR kHeaderMenuSubclassId = 1;
 
-BOOL CALLBACK ApplyChromeFont(HWND window, LPARAM parameter)
+[[nodiscard]] bool IsHostWindow(cxx::WindowMessage::Handle window, const CWorkbenchPanelHost* owner) noexcept
+{
+	return window && ::GetWindowLongPtrW(window, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(owner);
+}
+
+[[nodiscard]] bool ContainsFocus(cxx::WindowMessage::Handle panel, cxx::WindowMessage::Handle focus) noexcept
+{
+	return focus == panel || (focus && ::IsChild(panel, focus));
+}
+
+BOOL CALLBACK ApplyChromeFont(cxx::WindowMessage::Handle window, cxx::WindowMessage::Long parameter)
 {
 	const auto font = reinterpret_cast<HFONT>(parameter);
 	if (GetWindowFont(window) != font) {
@@ -89,7 +103,7 @@ CWorkbenchPanelHost::CWorkbenchPanelHost(WorkbenchEdge edge, int extentDip, Comm
 	: m_edge(edge)
 	, m_extentDip(ClampExtent(extentDip))
 	, m_pendingExtentDip(m_extentDip)
-	, m_commitExtent(std::move(commitExtent))
+	, m_commitExtent(commitExtent ? std::make_shared<const CommitExtentCallback>(std::move(commitExtent)) : nullptr)
 {
 }
 
@@ -98,51 +112,49 @@ CWorkbenchPanelHost::~CWorkbenchPanelHost()
 	Close();
 }
 
-bool CWorkbenchPanelHost::Create(HWND parent, HINSTANCE instance, std::unique_ptr<IWorkbenchTool> tool)
+bool CWorkbenchPanelHost::Create(cxx::WindowMessage::Handle parent, HINSTANCE instance, std::unique_ptr<IWorkbenchTool> tool)
 {
-	if (m_closed || m_window != nullptr || parent == nullptr || instance == nullptr || !tool) return false;
+	if (m_closed || m_window || m_sashWindow || m_tool || !parent || !instance || !tool) return false;
 	if (!EnsureWindowClass(instance) || !EnsureSashWindowClass(instance)) return false;
 
 	// The side bar title, title actions and page HWNDs share one presentation
 	// boundary. Buffering individual pages can still expose the previous title
 	// or a partially moved stack. The bottom panel owns its own presentation.
 	const DWORD extendedStyle = m_edge == WorkbenchEdge::Bottom ? 0 : WS_EX_COMPOSITED;
-	m_window = ::CreateWindowExW(extendedStyle, kPanelHostClass, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+	const auto window = ::CreateWindowExW(extendedStyle, kPanelHostClass, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
 		0, 0, 0, 0, parent, nullptr, instance, this);
-	if (m_window == nullptr) return false;
-	m_headerMenuButton = ::CreateWindowExW(0, L"BUTTON", LS(STR_WORKBENCH_PANEL_MORE_ACTIONS),
+	if (!IsHostWindow(window, this)) return false;
+	const auto button = ::CreateWindowExW(0, L"BUTTON", LS(STR_WORKBENCH_PANEL_MORE_ACTIONS),
 		WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
 		0, 0, 0, 0, m_window,
 		reinterpret_cast<HMENU>(static_cast<INT_PTR>(kHeaderMenuControlId)), instance, nullptr);
-	if (m_headerMenuButton == nullptr
-		|| ::SetWindowSubclass(m_headerMenuButton, HeaderMenuButtonSubclassProc,
-			kHeaderMenuSubclassId, reinterpret_cast<DWORD_PTR>(this)) == FALSE) {
-		if (m_headerMenuButton != nullptr) ::DestroyWindow(m_headerMenuButton);
-		m_headerMenuButton = nullptr;
-		::DestroyWindow(m_window);
-		m_window = nullptr;
+	if (!IsHostWindow(window, this)) return false;
+	if (!button || !::SetWindowSubclass(button, HeaderMenuButtonSubclassProc,
+			kHeaderMenuSubclassId, reinterpret_cast<DWORD_PTR>(this))) {
+		::DestroyWindow(window);
 		return false;
 	}
-	m_tool = std::move(tool);
-	if (!m_tool->Create(m_window)) {
-		m_tool.reset();
-		::DestroyWindow(m_window);
-		m_window = nullptr;
-		m_headerMenuButton = nullptr;
-		return false;
+	m_headerMenuButton = button;
+	// Do not publish a partially constructed tool. Create can synchronously
+	// close the frame, throw, or return false after creating native children.
+	std::shared_ptr<IWorkbenchTool> pending;
+	const bool ready = CallbackBoundary::Invoke([&] {
+		pending = std::move(tool);
+		return pending->Create(window);
+	}, []() noexcept { return false; });
+	if (ready && IsHostWindow(window, this)) {
+		const auto sash = ::CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY,
+			kPanelSashClass, L"", WS_CHILD | WS_CLIPSIBLINGS,
+			0, 0, 0, 0, parent, nullptr, instance, this);
+		if (IsHostWindow(sash, this) && IsHostWindow(window, this)) {
+			m_tool = std::move(pending);
+			return true;
+		}
+		if (IsHostWindow(sash, this)) ::DestroyWindow(sash);
 	}
-	m_sashWindow = ::CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY,
-		kPanelSashClass, L"", WS_CHILD | WS_CLIPSIBLINGS,
-		0, 0, 0, 0, parent, nullptr, instance, this);
-	if (m_sashWindow == nullptr) {
-		m_tool->Close();
-		m_tool.reset();
-		::DestroyWindow(m_window);
-		m_window = nullptr;
-		m_headerMenuButton = nullptr;
-		return false;
-	}
-	return true;
+	if (pending) (void)CallbackBoundary::Try([&] { pending->Close(); });
+	if (IsHostWindow(window, this)) ::DestroyWindow(window);
+	return false;
 }
 
 void CWorkbenchPanelHost::Layout(const RECT& bounds, unsigned int dpi)
@@ -166,10 +178,11 @@ void CWorkbenchPanelHost::Layout(const RECT& bounds, unsigned int dpi)
 
 void CWorkbenchPanelHost::Show()
 {
-	if (m_closed || m_window == nullptr || m_state != WorkbenchPanelState::Hidden) return;
+	if (m_closed || !m_tool || !m_window || m_state != WorkbenchPanelState::Hidden) return;
 	m_state = WorkbenchPanelState::Visible;
-	::ShowWindow(m_window, SW_SHOWNA);
-	LayoutTool();
+	const auto window = m_window;
+	::ShowWindow(window, SW_SHOWNA);
+	if (IsHostWindow(window, this)) LayoutTool();
 }
 
 void CWorkbenchPanelHost::Hide()
@@ -177,27 +190,30 @@ void CWorkbenchPanelHost::Hide()
 	if (m_closed || m_window == nullptr || m_state == WorkbenchPanelState::Hidden) return;
 	m_state = WorkbenchPanelState::Hidden;
 	m_pendingExtentDip = m_extentDip;
-	m_tool->Deactivate();
-	::ShowWindow(m_window, SW_HIDE);
-	if (m_sashWindow != nullptr) ::ShowWindow(m_sashWindow, SW_HIDE);
+	const auto window = m_window;
+	const auto tool = m_tool;
+	tool->Deactivate();
+	if (!IsHostWindow(window, this) || m_state != WorkbenchPanelState::Hidden) return;
+	::ShowWindow(window, SW_HIDE);
+	if (IsHostWindow(window, this) && m_state == WorkbenchPanelState::Hidden && m_sashWindow) {
+		::ShowWindow(m_sashWindow, SW_HIDE);
+	}
 }
 
 void CWorkbenchPanelHost::ActivateTool()
 {
 	if (m_closed || m_window == nullptr || m_tool == nullptr || m_state == WorkbenchPanelState::Hidden) return;
-	const HWND focus = ::GetFocus();
-	if (focus == m_window || (focus != nullptr && ::IsChild(m_window, focus))) {
-		m_tool->Activate();
+	const auto window = m_window;
+	const auto tool = m_tool;
+	if (ContainsFocus(window, ::GetFocus())) {
+		tool->Activate();
 		return;
 	}
-	::SetFocus(m_window);
-	// WM_SETFOCUS synchronously owns normal activation. If focus could not enter
-	// the host subtree, retain one explicit fallback instead of silently doing
-	// nothing. This keeps each successful focus transition single-dispatch.
-	const HWND resultingFocus = ::GetFocus();
-	if (resultingFocus != m_window && (resultingFocus == nullptr || !::IsChild(m_window, resultingFocus))) {
-		m_tool->Activate();
-	}
+	::SetFocus(window);
+	// WM_SETFOCUS synchronously owns normal activation. Only retry when a
+	// live, visible host could not transfer focus into the tool's subtree.
+	if (IsHostWindow(window, this) && m_state != WorkbenchPanelState::Hidden
+		&& !ContainsFocus(window, ::GetFocus())) tool->Activate();
 }
 
 void CWorkbenchPanelHost::SetPalette(const theme::ThemePalette& palette)
@@ -215,7 +231,8 @@ void CWorkbenchPanelHost::SetTitle(std::wstring title)
 
 void CWorkbenchPanelHost::SetHeaderMenu(std::vector<HeaderMenuItem> items)
 {
-	m_headerMenu = std::move(items);
+	if (m_closed) return;
+	m_headerMenu = items.empty() ? nullptr : std::make_shared<const HeaderMenu>(std::move(items));
 	LayoutHeaderMenuButton();
 	if (m_window != nullptr) ::InvalidateRect(m_window, nullptr, FALSE);
 }
@@ -258,7 +275,7 @@ void CWorkbenchPanelHost::LayoutSash(const RECT& visibleBoundary)
 		hit.bottom += extra - extra / 2;
 	}
 	RECT parentClient{};
-	const HWND parent = ::GetParent(m_sashWindow);
+	const cxx::WindowMessage::Handle parent = ::GetParent(m_sashWindow);
 	if (parent == nullptr || !::GetClientRect(parent, &parentClient)) {
 		::ShowWindow(m_sashWindow, SW_HIDE);
 		return;
@@ -278,7 +295,7 @@ void CWorkbenchPanelHost::LayoutSash(const RECT& visibleBoundary)
 
 void CWorkbenchPanelHost::BeginResize()
 {
-	if (!m_closed && m_state == WorkbenchPanelState::Visible) {
+	if (!m_closed && !m_committingExtent && m_state == WorkbenchPanelState::Visible) {
 		m_pendingExtentDip = m_extentDip;
 		m_state = WorkbenchPanelState::DragResizing;
 	}
@@ -296,14 +313,20 @@ bool CWorkbenchPanelHost::CommitResize()
 	if (m_extentDip == m_pendingExtentDip) return true;
 
 	const int requestedExtentDip = m_pendingExtentDip;
+	const int previousExtentDip = m_extentDip;
+	const auto commit = m_commitExtent;
 	bool accepted = true;
-	if (m_commitExtent) {
-		try {
-			accepted = m_commitExtent(m_edge, requestedExtentDip);
-		}
-		catch (...) {
-			accepted = false;
-		}
+	if (commit) {
+		const auto window = m_window;
+		const auto edge = m_edge;
+		m_committingExtent = true;
+		accepted = CallbackBoundary::Invoke([&] { return (*commit)(edge, requestedExtentDip); },
+			[]() noexcept { return false; });
+		// The owner may have destroyed the host or projected a newer extent.
+		// Do not touch a dead host or overwrite that authoritative projection.
+		if (!IsHostWindow(window, this)) return false;
+		m_committingExtent = false;
+		if (m_extentDip != previousExtentDip) return accepted && m_extentDip == requestedExtentDip;
 	}
 	if (!accepted) {
 		m_pendingExtentDip = m_extentDip;
@@ -324,22 +347,27 @@ void CWorkbenchPanelHost::CancelResize()
 
 bool CWorkbenchPanelHost::PreTranslateMessage(MSG& message)
 {
-	return !m_closed && m_tool != nullptr && m_state != WorkbenchPanelState::Hidden && m_tool->PreTranslateMessage(message);
+	const auto tool = m_tool;
+	return !m_closed && tool && m_state != WorkbenchPanelState::Hidden && tool->PreTranslateMessage(message);
 }
 
 void CWorkbenchPanelHost::Close()
 {
 	if (m_closed) return;
 	m_closed = true;
+	m_committingExtent = false;
+	m_pendingExtentDip = m_extentDip;
+	m_state = WorkbenchPanelState::Hidden;
 	m_headerPressed = false;
 	m_headerDragging = false;
 	if (m_sashWindow != nullptr) {
 		::DestroyWindow(m_sashWindow);
 		m_sashWindow = nullptr;
 	}
-	if (m_tool) {
-		m_tool->Close();
-		m_tool.reset();
+	if (auto tool = std::move(m_tool)) {
+		// A fault in the hosted tool cannot transfer ownership of the native
+		// children back to a now-closed host or skip their teardown.
+		(void)CallbackBoundary::Try([&] { tool->Close(); });
 	}
 	if (m_headerMenuButton != nullptr && ::IsWindow(m_headerMenuButton)) {
 		::DestroyWindow(m_headerMenuButton);
@@ -349,15 +377,16 @@ void CWorkbenchPanelHost::Close()
 		::DestroyWindow(m_window);
 		m_window = nullptr;
 	}
-	m_headerMenu.clear();
+	m_headerMenu.reset();
+	m_headerDrag.reset();
+	m_commitExtent.reset();
 	m_headerMenuHovered = false;
 	m_headerMenuTrackingMouse = false;
 	ReleaseCodiconFont();
 	m_backBuffer.Reset();
-	m_state = WorkbenchPanelState::Hidden;
 }
 
-LRESULT CWorkbenchPanelHost::HandleSashMessage(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CWorkbenchPanelHost::HandleSashMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_ERASEBKGND:
@@ -373,10 +402,10 @@ LRESULT CWorkbenchPanelHost::HandleSashMessage(UINT message, WPARAM wParam, LPAR
 		return TRUE;
 	case WM_LBUTTONDOWN: {
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-		const HWND parent = ::GetParent(m_sashWindow);
+		const cxx::WindowMessage::Handle parent = ::GetParent(m_sashWindow);
 		if (parent != nullptr) {
 			(void)::MapWindowPoints(m_sashWindow, parent, &point, 1);
-			return ::SendMessageW(parent, WM_LBUTTONDOWN, wParam, MAKELPARAM(point.x, point.y));
+			return cxx::WindowMessage::Send(parent, WM_LBUTTONDOWN, wParam, MAKELPARAM(point.x, point.y));
 		}
 		return 0;
 	}
@@ -385,26 +414,13 @@ LRESULT CWorkbenchPanelHost::HandleSashMessage(UINT message, WPARAM wParam, LPAR
 	}
 }
 
-LRESULT CALLBACK CWorkbenchPanelHost::SashWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CWorkbenchPanelHost::SashWindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
-	if (message == WM_NCCREATE) {
-		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		::SetWindowLongPtrW(window, GWLP_USERDATA,
-			reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-	}
-	auto* self = reinterpret_cast<CWorkbenchPanelHost*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (self == nullptr) return ::DefWindowProcW(window, message, wParam, lParam);
-	if (message == WM_NCCREATE) self->m_sashWindow = window;
-	if (message == WM_NCDESTROY) {
-		self->m_sashWindow = nullptr;
-		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-		return ::DefWindowProcW(window, message, wParam, lParam);
-	}
-	return self->HandleSashMessage(message, wParam, lParam);
+	return DispatchChild(Child::Sash, window, message, wParam, lParam);
 }
 
-LRESULT CALLBACK CWorkbenchPanelHost::HeaderMenuButtonSubclassProc(HWND window,
-	UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data)
+LRESULT CALLBACK CWorkbenchPanelHost::HeaderMenuButtonSubclassProc(cxx::WindowMessage::Handle window,
+	UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data)
 {
 	auto* self = reinterpret_cast<CWorkbenchPanelHost*>(data);
 	if (message == WM_NCDESTROY) {
@@ -467,27 +483,35 @@ int CWorkbenchPanelHost::GetHeaderHeightPixels() const noexcept
 	return ScaleDip(kHeaderHeightDip, m_dpi);
 }
 
-LRESULT CALLBACK CWorkbenchPanelHost::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK CWorkbenchPanelHost::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
-	if (message == WM_NCCREATE) {
-		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* host = static_cast<CWorkbenchPanelHost*>(create->lpCreateParams);
-		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(host));
-		if (host != nullptr) host->m_window = window;
-	}
-	auto* host = reinterpret_cast<CWorkbenchPanelHost*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (host != nullptr) {
-		if (message == WM_NCDESTROY) {
-			host->m_window = nullptr;
-			::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-			return ::DefWindowProcW(window, message, wParam, lParam);
-		}
-		return host->HandleMessage(message, wParam, lParam);
-	}
-	return ::DefWindowProcW(window, message, wParam, lParam);
+	return DispatchChild(Child::Panel, window, message, wParam, lParam);
 }
 
-LRESULT CWorkbenchPanelHost::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CWorkbenchPanelHost::DispatchChild(Child child, cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
+{
+	auto* host = reinterpret_cast<CWorkbenchPanelHost*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (message == WM_NCCREATE) {
+		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+		host = create ? static_cast<CWorkbenchPanelHost*>(create->lpCreateParams) : nullptr;
+		if (!host || host->m_closed) return FALSE;
+		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(host));
+		if (!IsHostWindow(window, host)) return FALSE;
+		(child == Child::Panel ? host->m_window : host->m_sashWindow) = window;
+	}
+	if (!host) return ::DefWindowProcW(window, message, wParam, lParam);
+	if (message == WM_NCDESTROY) {
+		auto& slot = child == Child::Panel ? host->m_window : host->m_sashWindow;
+		if (slot == window) slot = nullptr;
+		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		return ::DefWindowProcW(window, message, wParam, lParam);
+	}
+	return child == Child::Panel
+		? host->HandleMessage(message, wParam, lParam)
+		: host->HandleSashMessage(message, wParam, lParam);
+}
+
+LRESULT CWorkbenchPanelHost::HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	switch (message) {
 	case WM_DRAWITEM: {
@@ -510,11 +534,13 @@ LRESULT CWorkbenchPanelHost::HandleMessage(UINT message, WPARAM wParam, LPARAM l
 	case WM_PAINT:
 		Paint();
 		return 0;
-	case WM_DPICHANGED:
+	case WM_DPICHANGED: {
+		const auto window = m_window;
 		m_dpi = HIWORD(wParam);
 		LayoutTool();
-		::InvalidateRect(m_window, nullptr, FALSE);
+		if (IsHostWindow(window, this)) ::InvalidateRect(window, nullptr, FALSE);
 		return 0;
+	}
 	case WM_LBUTTONDOWN: {
 		const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		if (!m_headerDrag || !IsHeaderPoint(point)) break;
@@ -555,17 +581,14 @@ LRESULT CWorkbenchPanelHost::HandleMessage(UINT message, WPARAM wParam, LPARAM l
 		}
 		break;
 	case WM_SETFOCUS:
-		if (!m_closed && m_tool && m_state != WorkbenchPanelState::Hidden) m_tool->Activate();
-		return 0;
-	case WM_KILLFOCUS:
-		// Focus normally moves from this host to the hosted control. That remains an
-		// active panel; only deactivate once focus leaves the complete subtree.
-		if (!m_closed && m_tool && m_state != WorkbenchPanelState::Hidden
-			&& reinterpret_cast<HWND>(wParam) != m_window
-			&& !::IsChild(m_window, reinterpret_cast<HWND>(wParam))) {
-			m_tool->Deactivate();
+	case WM_KILLFOCUS: {
+		const auto tool = m_tool;
+		if (!m_closed && tool && m_state != WorkbenchPanelState::Hidden) {
+			if (message == WM_SETFOCUS) tool->Activate();
+			else if (!ContainsFocus(m_window, cxx::WindowMessage::Sender(wParam))) tool->Deactivate();
 		}
 		return 0;
+	}
 	default:
 		break;
 	}
@@ -594,32 +617,36 @@ void CWorkbenchPanelHost::EndHeaderDrag(bool deliver, POINT clientPoint)
 	if (!m_headerPressed) return;
 	m_headerPressed = false;
 	m_headerDragging = false;
-	if (::GetCapture() == m_window) ::ReleaseCapture();
-	if (!deliver || !m_headerDrag || m_window == nullptr) return;
+	const auto window = m_window;
+	const auto edge = m_edge;
+	const auto drag = m_headerDrag;
+	if (::GetCapture() == window) ::ReleaseCapture();
+	if (!deliver || !drag || !window || ::GetWindowLongPtrW(window, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(this)
+		|| m_headerDrag != drag || m_closed) return;
 	POINT screenPoint = clientPoint;
-	if (::ClientToScreen(m_window, &screenPoint) == FALSE) return;
-	try {
-		m_headerDrag(m_edge, screenPoint);
-	}
-	catch (...) {
-		// A rejected move must never destabilize the host that raised it.
-	}
+	if (!::ClientToScreen(window, &screenPoint)) return;
+	// The gesture has already surrendered capture. A rejected move has no
+	// local state to publish, even if it replaced its own callback.
+	(void)CallbackBoundary::Try([&] { (*drag)(edge, screenPoint); });
 }
 
 void CWorkbenchPanelHost::LayoutTool()
 {
 	if (m_closed || m_tool == nullptr || m_window == nullptr) return;
+	const auto window = m_window;
+	const auto tool = m_tool;
 	RECT client{};
-	::GetClientRect(m_window, &client);
+	if (!::GetClientRect(window, &client)) return;
 	LayoutHeaderMenuButton();
+	if (!IsHostWindow(window, this)) return;
 	client.top = std::min(client.bottom, client.top + GetHeaderHeightPixels());
 	// Font metrics are layout input. Applying WM_SETFONT after a tool has laid out
 	// its children lets native controls reset geometry such as EDIT's formatting
 	// rectangle after the tool established it.
 	if (m_font.Get() != nullptr) {
-		::EnumChildWindows(m_window, ApplyChromeFont, reinterpret_cast<LPARAM>(m_font.Get()));
+		::EnumChildWindows(window, ApplyChromeFont, cxx::WindowMessage::ToLong(m_font.Get()));
 	}
-	m_tool->Layout(client, m_dpi);
+	if (IsHostWindow(window, this)) tool->Layout(client, m_dpi);
 }
 
 void CWorkbenchPanelHost::LayoutHeaderMenuButton()
@@ -628,7 +655,7 @@ void CWorkbenchPanelHost::LayoutHeaderMenuButton()
 	RECT client{};
 	::GetClientRect(m_window, &client);
 	const int headerHeight = GetHeaderHeightPixels();
-	const bool visible = headerHeight > 0 && !m_headerMenu.empty();
+	const bool visible = headerHeight > 0 && m_headerMenu != nullptr;
 	if (!visible) {
 		::ShowWindow(m_headerMenuButton, SW_HIDE);
 		return;
@@ -676,17 +703,17 @@ void CWorkbenchPanelHost::Paint()
 	const int headerHeight = GetHeaderHeightPixels();
 	header.bottom = std::min(header.bottom, header.top + headerHeight);
 	const theme::ThemeColor surface = m_edge == WorkbenchEdge::Bottom
-		? m_palette.bottomPanel
-		: m_edge == WorkbenchEdge::Left ? m_palette.sideBar : m_palette.panel;
+		? m_palette.Color(theme::ColorRole::BottomPanel)
+		: m_edge == WorkbenchEdge::Left ? m_palette.Color(theme::ColorRole::SideBar) : m_palette.Color(theme::ColorRole::Panel);
 	const HBRUSH background = ::CreateSolidBrush(surface.ToColorRef());
 	::FillRect(dc, &client, background);
 	::DeleteObject(background);
 	if (headerHeight > 0) {
-		const HBRUSH headerBrush = ::CreateSolidBrush(m_palette.raised.ToColorRef());
+		const HBRUSH headerBrush = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::Raised).ToColorRef());
 		::FillRect(dc, &header, headerBrush);
 		::DeleteObject(headerBrush);
 		::SetBkMode(dc, TRANSPARENT);
-		::SetTextColor(dc, m_palette.primaryText.ToColorRef());
+		::SetTextColor(dc, m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		const HGDIOBJ previousFont = m_font.Get() == nullptr ? nullptr : ::SelectObject(dc, m_font.Get());
 		const wchar_t* title = !m_title.empty() ? m_title.c_str()
 			: m_edge == WorkbenchEdge::Left ? L"EXPLORER" : L"OUTLINE";
@@ -713,9 +740,9 @@ void CWorkbenchPanelHost::PaintHeaderMenuButton(const DRAWITEMSTRUCT& draw)
 	const bool focused = (draw.itemState & ODS_FOCUS) != 0
 		&& (draw.itemState & ODS_NOFOCUSRECT) == 0;
 	const COLORREF background = enabled && (pressed || m_headerMenuHovered)
-		? m_palette.listHoverBackground.ToColorRef() : m_palette.raised.ToColorRef();
+		? m_palette.Color(theme::ColorRole::ListHoverBackground).ToColorRef() : m_palette.Color(theme::ColorRole::Raised).ToColorRef();
 	const COLORREF foreground = enabled
-		? m_palette.primaryText.ToColorRef() : m_palette.disabledText.ToColorRef();
+		? m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef() : m_palette.Color(theme::ColorRole::DisabledText).ToColorRef();
 	const HBRUSH fill = ::CreateSolidBrush(background);
 	if (fill != nullptr) {
 		::FillRect(draw.hDC, &draw.rcItem, fill);
@@ -739,7 +766,7 @@ void CWorkbenchPanelHost::PaintHeaderMenuButton(const DRAWITEMSTRUCT& draw)
 	if (!focused) return;
 	RECT focus = draw.rcItem;
 	::InflateRect(&focus, -ScaleDip(2, m_dpi), -ScaleDip(2, m_dpi));
-	const HBRUSH border = ::CreateSolidBrush(m_palette.listFocusAndSelectionOutline.ToColorRef());
+	const HBRUSH border = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::ListFocusAndSelectionOutline).ToColorRef());
 	if (border != nullptr) {
 		::FrameRect(draw.hDC, &focus, border);
 		::DeleteObject(border);
@@ -748,30 +775,28 @@ void CWorkbenchPanelHost::PaintHeaderMenuButton(const DRAWITEMSTRUCT& draw)
 
 void CWorkbenchPanelHost::ShowHeaderMenu()
 {
-	if (m_headerMenuButton == nullptr || m_headerMenu.empty()) return;
-	const HMENU menu = ::CreatePopupMenu();
-	if (menu == nullptr) return;
-	for (std::size_t index = 0; index < m_headerMenu.size(); ++index) {
-		const auto& item = m_headerMenu[index];
+	const auto items = m_headerMenu;
+	const auto window = m_window;
+	if (m_headerMenuButton == nullptr || !items || !window) return;
+	const std::unique_ptr<std::remove_pointer_t<HMENU>, decltype(&::DestroyMenu)> menu(::CreatePopupMenu(), ::DestroyMenu);
+	if (!menu) return;
+	for (std::size_t index = 0; index < items->size(); ++index) {
+		const auto& item = (*items)[index];
 		const UINT flags = MF_STRING | (item.enabled ? MF_ENABLED : MF_GRAYED);
-		(void)::AppendMenuW(menu, flags, static_cast<UINT_PTR>(index + 1), item.title.c_str());
+		if (!::AppendMenuW(menu.get(), flags, static_cast<UINT_PTR>(index + 1), item.title.c_str())) return;
 	}
 	RECT anchor{};
-	::GetWindowRect(m_headerMenuButton, &anchor);
-	const UINT chosen = ::TrackPopupMenuEx(menu,
+	if (!::GetWindowRect(m_headerMenuButton, &anchor)) return;
+	const UINT chosen = ::TrackPopupMenuEx(menu.get(),
 		TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_RIGHTALIGN,
-		anchor.right, anchor.bottom, m_window, nullptr);
-	::DestroyMenu(menu);
-	if (chosen == 0 || static_cast<std::size_t>(chosen) > m_headerMenu.size()) return;
-	const auto& item = m_headerMenu[static_cast<std::size_t>(chosen) - 1];
-	if (!item.enabled || !item.invoke) return;
-	auto invoke = item.invoke;
-	try {
-		invoke();
-	}
-	catch (...) {
-		// A contributed title command cannot unwind through the Part window proc.
-	}
+		anchor.right, anchor.bottom, window, nullptr);
+	// The popup pumps messages. Only the exact menu that supplied the command
+	// may dispatch it, even when the replacement has the same titles and size.
+	if (chosen == 0 || static_cast<std::size_t>(chosen) > items->size()
+		|| ::GetWindowLongPtrW(window, GWLP_USERDATA) != reinterpret_cast<LONG_PTR>(this)
+		|| m_headerMenu != items || m_closed) return;
+	const auto& item = (*items)[static_cast<std::size_t>(chosen) - 1];
+	if (item.enabled && item.invoke) (void)CallbackBoundary::Try(item.invoke);
 }
 
 int CWorkbenchPanelHost::ClampExtent(int extentDip) noexcept

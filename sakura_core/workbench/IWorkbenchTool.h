@@ -8,7 +8,7 @@
 
 #include "workbench/WorkbenchLayout.h"
 
-#include <Windows.h>
+#include "cxx/WindowMessage.hpp"
 
 #include <cstdint>
 
@@ -29,7 +29,9 @@ class IWorkbenchTool {
 public:
 	virtual ~IWorkbenchTool() = default;
 
-	virtual bool Create(HWND parent) = 0;
+	//! The parent is borrowed. Close must also release partial initialization
+	//! if the tool failed before the host published it.
+	virtual bool Create(cxx::WindowMessage::Handle parent) = 0;
 	virtual void Layout(const RECT& contentRect, unsigned int dpi) = 0;
 	virtual void Activate() = 0;
 	virtual void Deactivate() = 0;

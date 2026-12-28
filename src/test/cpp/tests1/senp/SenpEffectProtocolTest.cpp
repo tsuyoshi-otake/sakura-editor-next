@@ -47,7 +47,7 @@ TEST(SenpEffectProtocol, SharedFixturesAgreeOnGrammarBoundsAndTypedRoundTrips)
 	while (std::getline(input, line)) {
 		const auto fixture = platform::serialization::CJsoncDocument::ParseStrict(line);
 		ASSERT_TRUE(fixture.Succeeded());
-		const auto& fields = std::get<Json::Object>(fixture.value->Value());
+		const auto& fields = std::get<Json::Object>(fixture.Document()->Value());
 		SCOPED_TRACE(Utf8(std::get<std::wstring>(fields.at(L"name").Value())));
 		auto wire = Utf8(std::get<std::wstring>(fields.at(L"input").Value()));
 		if (const auto fill = fields.find(L"fill"); fill != fields.end()) {
@@ -79,6 +79,20 @@ TEST(SenpEffectProtocol, AcceptsPeerSerializedFixturesWhenRequested)
 	std::string line; std::size_t count = 0;
 	while (std::getline(input, line)) { SCOPED_TRACE(count); ASSERT_TRUE(Decode(line)); ++count; }
 	EXPECT_EQ(27U, count);
+}
+
+TEST(SenpEffectProtocol, EffectsKeepWireOrderAndARejectedItemDiscardsTheFrame)
+{
+	Envelope message{ 2, 1, 1, EffectsMessage{ { L"op", 1, 0, 0, 1 },
+		{ InvalidateTree{ L"tree" }, OpenDocument{ L"action" }, ReleaseResource{ L"log" } } } };
+	const auto encoded = Encode(message);
+	ASSERT_TRUE(encoded);
+	const auto decoded = Decode(*encoded);
+	ASSERT_TRUE(decoded);
+	EXPECT_EQ(message, *decoded);
+
+	std::get<EffectsMessage>(message.body).effects[1] = OpenDocument{};
+	EXPECT_FALSE(Encode(message));
 }
 
 TEST(SenpEffectProtocol, RejectsFrameLimitInvalidUnicodeAndInvalidOutgoingFields)

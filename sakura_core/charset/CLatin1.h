@@ -52,7 +52,7 @@ inline int CLatin1::_UniToLatin1_char( const unsigned short* pSrc, unsigned char
 	BOOL blost;
 
 	if( eCharset == CHARSET_UNI_NORMAL ){
-		if ((pSrc[0] >= 0 && pSrc[0] <= 0x7f) || (pSrc[0] >= 0xa0 && pSrc[0] <= 0xff)) {
+		if (pSrc[0] <= 0x7f || (pSrc[0] >= 0xa0 && pSrc[0] <= 0xff)) {
 			// ISO 58859-1の範囲
 			pDst[0] = (unsigned char)pSrc[0];
 			nret = 1;

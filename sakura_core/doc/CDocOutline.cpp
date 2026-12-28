@@ -19,14 +19,18 @@
 
 #include "StdAfx.h"
 #include <string.h>
-#include <limits>
 #include <memory>
+#include <optional>
+#include <string_view>
+#include <vector>
 #include <utility>
 #include "doc/CDocOutline.h"
 #include "doc/CEditDoc.h"
 #include "doc/logic/CDocLine.h"
+#include "docplus/CBookmarkManager.h"
+#include "util/MessageBoxF.h"
 #include "workbench/outline/OutlineDocumentSnapshot.h"
-#include "_main/global.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "outline/CFuncInfoArr.h"
 #include "outline/CFuncInfo.h"
 #include "charset/charcode.h"
@@ -35,83 +39,114 @@
 #include "CSelectLang.h"
 #include "config/system_constants.h"
 
-/*! ルールファイルの1行を管理する構造体
-
-	@date 2002.04.01 YAZAKI
-	@date 2007.11.29 kobake 名前変更: oneRule→SOneRule
-*/
-struct SOneRule {
-	wchar_t szMatch[256];
-	int		nLength;
-	wchar_t szText[256]; // RegexReplace時の置換後文字列
-	wchar_t szGroupName[256];
-	int		nLv;
-	int		nRegexOption;
-	int		nRegexMode; // 0 ==「Mode=Regex」, 1 == 「Mode=RegexReplace」
-};
-
 namespace {
+
+// Rule files separate a replacement from its group with " /// ". An
+// explicitly empty replacement is distinct from a rule that only matches.
+class OutlineRule final {
+public:
+	OutlineRule(std::wstring_view pattern, std::wstring_view group, int level,
+		int options, const wchar_t* replacement)
+		: m_pattern(pattern.substr(0, kTextLimit))
+		, m_group(group.substr(0, kTextLimit))
+		, m_level(level)
+		, m_options(options)
+	{
+		if (replacement) m_replacement.emplace(std::wstring_view(replacement).substr(0, kTextLimit));
+	}
+
+	[[nodiscard]] bool IsRoot() const noexcept { return m_pattern.empty(); }
+	[[nodiscard]] const wchar_t* Group() const noexcept { return m_group.c_str(); }
+	[[nodiscard]] int Level() const noexcept { return m_level; }
+	[[nodiscard]] bool MatchesPrefix(std::wstring_view text) const noexcept
+	{
+		return !IsRoot() && text.starts_with(m_pattern);
+	}
+
+	[[nodiscard]] bool Compile(CBregexp& regex) const
+	{
+		return regex.Compile(m_pattern.c_str(), m_replacement ? m_replacement->c_str() : nullptr, m_options);
+	}
+
+	[[nodiscard]] std::wstring Diagnostic() const
+	{
+		return m_replacement ? m_pattern + L"\n" + *m_replacement : m_pattern;
+	}
+
+	[[nodiscard]] bool Match(CBregexp& regex, const wchar_t* line, int length,
+		std::optional<std::wstring>& replacement) const
+	{
+		if (IsRoot()) return false;
+		if (!m_replacement) return regex.Match(line, length, 0);
+		if (regex.Replace(line, length, 0) <= 0) return false;
+		// Keep only the replacement, not the prefix or suffix of the line.
+		const int count = regex.GetStringLen() - length + regex.GetMatchLen();
+		replacement.emplace(regex.GetString() + regex.GetIndex(), count);
+		return true;
+	}
+
+private:
+	// Retain the legacy 256-wide-character buffers' payload limit.
+	static constexpr std::size_t kTextLimit = 255;
+	std::wstring m_pattern;
+	std::wstring m_group;
+	int m_level;
+	int m_options;
+	std::optional<std::wstring> m_replacement;
+};
 
 class LiveDocumentSource final : public CDocOutlineDocumentSource {
 public:
-	explicit LiveDocumentSource( CEditDoc* document ) noexcept
+	LiveDocumentSource(CEditDoc& document, legacy::shareddata::SharedDataCapabilities settings) noexcept
 		: m_document(document)
+		, m_lineSettings(settings.SearchSettings())
+		, m_settings(settings.Settings())
 	{
 	}
 
 	[[nodiscard]] CLogicInt GetLineCount() const noexcept override
 	{
-		return m_document != nullptr ? m_document->m_cDocLineMgr.GetLineCount() : CLogicInt(0);
+		return m_document.m_cDocLineMgr.GetLineCount();
 	}
 
 	[[nodiscard]] const wchar_t* GetLine( CLogicInt line, CLogicInt* length ) const noexcept override
 	{
-		if( length != nullptr ) *length = CLogicInt(0);
-		if( m_document == nullptr ) return nullptr;
-		const auto* docLine = m_document->m_cDocLineMgr.GetLine(line);
-		return docLine != nullptr ? docLine->GetDocLineStrWithEOL(length) : nullptr;
+		const auto* docLine = m_document.m_cDocLineMgr.GetLine(line);
+		if( length != nullptr ) *length = docLine ? docLine->GetLengthWithEOL() : CLogicInt(0);
+		return docLine ? docLine->GetPtr() : nullptr;
 	}
 
 	[[nodiscard]] bool TryLogicToLayout( const CLogicPoint& logic, CLayoutPoint* layout ) const noexcept override
 	{
 		if( layout == nullptr ) return false;
 		*layout = CLayoutPoint(0, 0);
-		if( m_document == nullptr ) return false;
-		m_document->m_cLayoutMgr.LogicToLayout(logic, layout);
+		m_document.m_cLayoutMgr.LogicToLayout(logic, layout);
 		return true;
 	}
 
 	[[nodiscard]] const wchar_t* GetFilePath() const noexcept override
 	{
-		return m_document != nullptr ? m_document->m_cDocFile.GetFilePath() : L"";
-	}
-
-	[[nodiscard]] const wchar_t* GetOutlineRuleFileName() const noexcept override
-	{
-		return m_document != nullptr
-			? m_document->m_cDocType.GetDocumentAttribute().m_szOutlineRuleFilename
-			: L"";
+		return m_document.m_cDocFile.GetFilePath();
 	}
 
 	[[nodiscard]] int GetNewLineLength() const noexcept override
 	{
-		return m_document != nullptr ? m_document->m_cDocEditor.m_cNewLineCode.GetLen() : 0;
+		return m_document.m_cDocEditor.GetNewLineCode().GetLen();
 	}
 
 	[[nodiscard]] bool IsBookmarked( CLogicInt line ) const noexcept override
 	{
-		return m_document != nullptr
-			&& CBookmarkGetter(m_document->m_cDocLineMgr.GetLine(line)).IsBookmarked();
+		return CBookmarkGetter(m_document.m_cDocLineMgr.GetLine(line)).IsBookmarked();
 	}
 
 	[[nodiscard]] bool IsExtEolEnabled() const noexcept override
 	{
-		return GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+		return m_lineSettings.Snapshot().EnablesExtendedEol();
 	}
 
 	[[nodiscard]] bool ShouldMarkBlankLines() const noexcept override
 	{
-		return GetDllShareData().m_Common.m_sOutline.m_bMarkUpBlankLineEnable != FALSE;
+		return m_settings.SkipBlankBookmarkLines();
 	}
 
 	[[nodiscard]] const wchar_t* GetCppAnonymousName() const noexcept override
@@ -130,7 +165,11 @@ public:
 	}
 
 private:
-	CEditDoc* m_document = nullptr;
+	// The document and its readers share the editor lifetime. Read values at
+	// the start of each pass so subsequent setting changes apply on the next.
+	CEditDoc& m_document;
+	const legacy::shareddata::SharedDataSearchSettingsReader m_lineSettings;
+	const legacy::shareddata::SharedDataSettingsReader m_settings;
 };
 
 class SnapshotDocumentSource final : public CDocOutlineDocumentSource {
@@ -148,15 +187,11 @@ public:
 	[[nodiscard]] const wchar_t* GetLine( CLogicInt line, CLogicInt* length ) const noexcept override
 	{
 		if( length != nullptr ) *length = CLogicInt(0);
-		if( line < 0 || static_cast<std::size_t>(line) >= m_snapshot.lineSpans.size() ) return nullptr;
-		const auto span = m_snapshot.lineSpans[static_cast<std::size_t>(line)];
-		if( span.offset > m_snapshot.textWithEol.size()
-			|| span.length > m_snapshot.textWithEol.size() - span.offset
-			|| span.length > static_cast<std::size_t>((std::numeric_limits<int>::max)())
-			|| span.offset + span.length >= m_snapshot.textWithEol.size()
-			|| m_snapshot.textWithEol[span.offset + span.length] != L'\0' ) return nullptr;
-		if( length != nullptr ) *length = CLogicInt(span.length);
-		return m_snapshot.textWithEol.data() + span.offset;
+		if( line < 0 ) return nullptr;
+		const auto view = m_snapshot.Line(static_cast<std::size_t>(line));
+		if( !view ) return nullptr;
+		if( length != nullptr ) *length = CLogicInt(static_cast<int>(view->size()));
+		return view->data();
 	}
 
 	[[nodiscard]] bool TryLogicToLayout(
@@ -170,12 +205,7 @@ public:
 
 	[[nodiscard]] const wchar_t* GetFilePath() const noexcept override
 	{
-		return m_snapshot.filePath.c_str();
-	}
-
-	[[nodiscard]] const wchar_t* GetOutlineRuleFileName() const noexcept override
-	{
-		return L"";
+		return m_snapshot.metadata.filePath.c_str();
 	}
 
 	[[nodiscard]] int GetNewLineLength() const noexcept override
@@ -191,7 +221,7 @@ public:
 
 	[[nodiscard]] bool IsExtEolEnabled() const noexcept override
 	{
-		return m_snapshot.extendedLineDelimiters;
+		return m_snapshot.metadata.extendedLineDelimiters;
 	}
 
 	[[nodiscard]] bool ShouldMarkBlankLines() const noexcept override
@@ -201,17 +231,17 @@ public:
 
 	[[nodiscard]] const wchar_t* GetCppAnonymousName() const noexcept override
 	{
-		return m_snapshot.cppAnonymousName.c_str();
+		return m_snapshot.metadata.cppAnonymousName.c_str();
 	}
 
 	[[nodiscard]] const wchar_t* GetCppDefinitionPosition() const noexcept override
 	{
-		return m_snapshot.cppDefinitionPosition.c_str();
+		return m_snapshot.metadata.cppDefinitionPosition.c_str();
 	}
 
 	[[nodiscard]] const wchar_t* GetJavaDefinitionPosition() const noexcept override
 	{
-		return m_snapshot.javaDefinitionPosition.c_str();
+		return m_snapshot.metadata.javaDefinitionPosition.c_str();
 	}
 
 private:
@@ -222,7 +252,8 @@ private:
 
 CDocOutline::CDocOutline( CEditDoc* pcDoc )
 	: m_pcDocRef(pcDoc)
-	, m_source(std::make_unique<LiveDocumentSource>(pcDoc))
+	, m_source(pcDoc ? std::make_unique<LiveDocumentSource>(*pcDoc,
+		legacy::shareddata::RequireSharedDataCapabilities()) : nullptr)
 {
 }
 
@@ -256,11 +287,6 @@ bool CDocOutline::TryLogicToLayout( const CLogicPoint& logic, CLayoutPoint* layo
 const wchar_t* CDocOutline::GetFilePath() const noexcept
 {
 	return m_source != nullptr ? m_source->GetFilePath() : L"";
-}
-
-const wchar_t* CDocOutline::GetOutlineRuleFileName() const noexcept
-{
-	return m_source != nullptr ? m_source->GetOutlineRuleFileName() : L"";
 }
 
 int CDocOutline::GetNewLineLength() const noexcept
@@ -303,6 +329,8 @@ bool CDocOutline::IsCancellationRequested() const noexcept
 	return m_cancellationCheck && m_cancellationCheck();
 }
 
+namespace {
+
 /*! ルールファイルを読み込み、ルール構造体の配列を作成する
 
 	@date 2002.04.01 YAZAKI
@@ -310,13 +338,15 @@ bool CDocOutline::IsCancellationRequested() const noexcept
 	@date 2013.06.02 _wfopen_absini,fgetwsをCTextInputStream_AbsIniに変更。UTF-8対応。Regex対応
 	@date 2014.06.20 RegexReplace 正規表現置換モード追加
 */
-int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, int nMaxCount, bool& bRegex, std::wstring& title )
+std::vector<OutlineRule> ReadRuleFile(const wchar_t* pszFilename, bool& bRegex, std::wstring& title)
 {
+	constexpr std::size_t kMaxRules = 1024;
+	std::vector<OutlineRule> rules;
 	// 2003.06.23 Moca 相対パスは実行ファイルからのパスとして開く
 	// 2007.05.19 ryoji 相対パスは設定ファイルからのパスを優先
 	CTextInputStream_AbsIni	file = CTextInputStream_AbsIni( pszFilename );
 	if( !file.Good() ){
-		return 0;
+		return {};
 	}
 	std::wstring	strLine;
 	wchar_t			szLine[LINEREADBUFSIZE];
@@ -326,7 +356,6 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 	const wchar_t*	pszWork;
 	wchar_t	cComment = L';';
 	auto nDelimitLen = int(wcslen(pszDelimit));
-	int nCount = 0;
 	bRegex = false;
 	bool bRegexReplace = false;
 	title.clear();
@@ -338,7 +367,7 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 	// RegexMode /// GroupName,Lv=1
 	// 正規表現置換モード
 	// RegexReplace /// TitleReplace /// GroupName
-	while( file.Good() && nCount < nMaxCount ){
+	while( file.Good() && rules.size() < kMaxRules ){
 		strLine = file.ReadLineW();
 		pszWork = wcsstr( strLine.c_str(), pszDelimit );
 		if( nullptr != pszWork && 0 < strLine.length() && strLine[0] != cComment ){
@@ -363,7 +392,7 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 				// regexのときは,区切りにしない
 				pszToken = szLine;
 				if( szLine[0] == L'\0' ){
-					if( 0 < nCount ){
+					if( !rules.empty() ){
 						// 空のKey は無視
 						pszToken = nullptr;
 					}else{
@@ -373,7 +402,7 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 				}
 				if( bRegexReplace && pszToken ){
 					const wchar_t* pszGroupDel = wcsstr( pszWork, pszDelimit );
-					if( nullptr != pszGroupDel && 0 < pszWork[0] != L'\0' ){
+					if( nullptr != pszGroupDel && pszWork[0] != L'\0' ){
 						// pszWork = 「titleRep /// group」
 						// pszGroupDel = 「 /// group」
 						int nTitleLen = int(pszGroupDel - pszWork); // Len == 0 OK
@@ -389,7 +418,7 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 				}
 			}else{
 				pszToken = wcstok_s( szLine, pszKeySeps, &context );
-				if( nCount == 0 && pszToken == nullptr ){
+				if( rules.empty() && pszToken == nullptr ){
 					pszToken = szLine;
 					bTopDummy = true;
 				}
@@ -399,17 +428,9 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 			if( p ){
 				nLv = _wtoi( p + 4 );
 			}
-			while( nullptr != pszToken ){
-				wcsncpy( pcOneRule[nCount].szMatch, pszToken, 255 );
-				wcsncpy_s( pcOneRule[nCount].szText, _countof(pcOneRule[0].szText), pszTextReplace, _TRUNCATE );
-				wcsncpy( pcOneRule[nCount].szGroupName, pszWork, 255 );
-				pcOneRule[nCount].szMatch[255] = L'\0';
-				pcOneRule[nCount].szGroupName[255] = L'\0';
-				pcOneRule[nCount].nLv = nLv;
-				pcOneRule[nCount].nLength = (int)wcslen(pcOneRule[nCount].szMatch);
-				pcOneRule[nCount].nRegexOption = regexOption;
-				pcOneRule[nCount].nRegexMode = bRegexRep2 ? 1 : 0; // 文字列が正しい時だけReplaceMode
-				nCount++;
+			// A comma-separated line may fill the remaining slots on its own.
+			while (pszToken && rules.size() < kMaxRules) {
+				rules.emplace_back(pszToken, pszWork, nLv, regexOption, bRegexRep2 ? pszTextReplace : nullptr);
 				if( bTopDummy || bRegex ){
 					pszToken = nullptr;
 				}else{
@@ -460,8 +481,10 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 		}
 	}
 	file.Close();
-	return nCount;
+	return rules;
 }
+
+} // namespace
 
 /*! ルールファイルを元に、トピックリストを作成
 
@@ -470,13 +493,13 @@ int CDocOutline::ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule, in
 		最大値以上は追加せずに無視する
 	@date 2007.11.29 kobake SOneRule test[1024] でスタックが溢れていたのを修正
 */
-void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstring& sTitleOverride )
+void CDocOutline::MakeFuncList_RuleFile(CFuncInfoArr* pcFuncInfoArr, const wchar_t* ruleFile,
+	std::wstring& sTitleOverride)
 {
-	/* ルールファイルの内容をバッファに読み込む */
-	auto test = std::make_unique<SOneRule[]>(1024);	// 1024個許可。 2007.11.29 kobake スタック使いすぎなので、ヒープに確保するように修正。
-	bool bRegex;
+	bool bRegex = false;
 	std::wstring title;
-	int nCount = ReadRuleFile(GetOutlineRuleFileName(), test.get(), 1024, bRegex, title );
+	const auto rules = ReadRuleFile(ruleFile, bRegex, title);
+	const auto nCount = static_cast<int>(rules.size());
 	if ( nCount < 1 ){
 		return;
 	}
@@ -491,46 +514,25 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 	int			nDepth = 0;				//	いまのアイテムの深さを表す数値。
 	wchar_t		pszStack[nMaxStack][256];
 	wchar_t		nLvStack[nMaxStack];
-	wchar_t		szTitle[256];			//	一時領域
-	CBregexp*	pRegex = nullptr;
+	std::unique_ptr<CBregexp[]> pRegex;
 	if( bRegex ){
-		pRegex = new CBregexp[nCount];
+		pRegex = std::make_unique<CBregexp[]>(nCount);
 		for( int i = 0; i < nCount; i++ ){
-			if( 0 == test[i].nLength ){
-				continue;
-			}
-			if( !InitRegexp( nullptr, pRegex[i], true ) ){
-				delete [] pRegex;
-				return;
-			}
-			if( test[i].nRegexMode == 1 ){
-				if( !pRegex[i].Compile(test[i].szMatch, test[i].szText, test[i].nRegexOption) ){
-					std::wstring str = test[i].szMatch;
-					str += L"\n";
-					str += test[i].szText;
-					ErrorMessage( nullptr, LS(STR_DOCOUTLINE_REGEX),
-						str.c_str(),
-						pRegex[i].GetLastMessage()
-					);
-					delete [] pRegex;
-					return;
-				}
-			}else if( !pRegex[i].Compile(test[i].szMatch, test[i].nRegexOption) ){
-				ErrorMessage( nullptr, LS(STR_DOCOUTLINE_REGEX),
-					test[i].szMatch,
-					pRegex[i].GetLastMessage()
-				);
-				delete [] pRegex;
+			if (rules[i].IsRoot()) continue;
+			if (!InitRegexp(nullptr, pRegex[i], true)) return;
+			if (!rules[i].Compile(pRegex[i])) {
+				ErrorMessage(nullptr, LS(STR_DOCOUTLINE_REGEX),
+					rules[i].Diagnostic().c_str(), pRegex[i].GetLastMessage());
 				return;
 			}
 		}
 	}
 	// 1つめが空行だった場合は、ルート要素とする
 	// 項目名はグループ名
-	if( test[0].nLength == 0 ){
-		const wchar_t* g = test[0].szGroupName;
+	if (rules.front().IsRoot()) {
+		const wchar_t* g = rules.front().Group();
 		wcscpy(pszStack[0], g);
-		nLvStack[0] = wchar_t(test[0].nLv);
+		nLvStack[0] = wchar_t(rules.front().Level());
 		const wchar_t *p = wcschr(g, L',');
 		int len;
 		if( p != nullptr ){
@@ -543,6 +545,7 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 		pcFuncInfoArr->AppendData( CLogicInt(1), CLayoutInt(1), mem.GetStringPtr(), FUNCINFO_NOCLIPTEXT, nDepth );
 		nDepth = 1;
 	}
+	const bool bExtEol = IsExtEolEnabled();
 	for( CLogicInt nLineCount = CLogicInt(0); nLineCount < GetLineCount(); ++nLineCount )
 	{
 		//行取得
@@ -552,57 +555,26 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 			break;
 		}
 
-		//行頭の空白飛ばし
-		int		i = 0;
-		if( !bRegex ){
-			for( i = 0; i < nLineLen; ++i ){
-				if( pLine[i] == L' ' || pLine[i] == L'\t' || pLine[i] == L'　'){
-					continue;
-				}
-				break;
+		int i = 0;
+		int j = 0;
+		std::optional<std::wstring> replacement;
+		const int length = static_cast<int>(nLineLen);
+		if (pRegex) {
+			// Regex rules see the complete line, including indentation.
+			for (; j < nCount; ++j) {
+				if (rules[j].Match(pRegex[j], pLine, length, replacement)) break;
 			}
-			if( i >= nLineLen ){
-				continue;
-			}
-		}
-
-		//先頭文字が見出し記号のいずれかであれば、次へ進む
-		const wchar_t*		pszText = nullptr;
-		std::wstring strText;
-		int		j;
-		for( j = 0; j < nCount; j++ ){
-			if( bRegex ){
-				if( test[j].nRegexMode == 0 ){
-					if( 0 < test[j].nLength && pRegex[j].Match( pLine, nLineLen, 0 ) ){
-						wcscpy( szTitle, test[j].szGroupName );
-						break;
-					}
-				}else{
-					if( 0 < test[j].nLength && 0 < pRegex[j].Replace( pLine, nLineLen, 0 ) ){
-						// pLine = "ABC123DEF"
-						// testのszMatch = "\d+"
-						// testのszText = "$&456"
-						// GetString() = "ABC123456DEF"
-						// pszText = "123456"
-						int nIndex = pRegex[j].GetIndex();
-						int nMatchLen = pRegex[j].GetMatchLen();
-						int nTextLen = pRegex[j].GetStringLen() - nLineLen + nMatchLen;
-						strText.assign( pRegex[j].GetString() + nIndex, nTextLen );
-						pszText = strText.c_str();
-						wcscpy( szTitle, test[j].szGroupName );
-						break;
-					}
-				}
-			}else{
-				if ( 0 < test[j].nLength && 0 == wcsncmp( &pLine[i], test[j].szMatch, test[j].nLength ) ){
-					wcscpy( szTitle, test[j].szGroupName );
-					break;
-				}
+		} else {
+			// Prefix rules skip spaces only once, before matching the ordered list.
+			while (i < length && (pLine[i] == L' ' || pLine[i] == L'\t' || pLine[i] == L'　')) ++i;
+			if (i == length) continue;
+			const std::wstring_view titleLine(pLine + i, length - i);
+			for (; j < nCount; ++j) {
+				if (rules[j].MatchesPrefix(titleLine)) break;
 			}
 		}
-		if( j >= nCount ){
-			continue;
-		}
+		if (j >= nCount) continue;
+		const auto* szTitle = rules[j].Group();
 		if( 0 == wcscmp( szTitle, L"Except" ) ){
 			continue;
 		}
@@ -612,10 +584,11 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 
 		//行文字列から改行を取り除く pLine -> pszText
 		// 正規表現置換のときは設定済み
+		std::wstring strText;
+		const auto* pszText = replacement ? replacement->c_str() : nullptr;
 		if( nullptr == pszText ){
 			pszText = &pLine[i];
 			nLineLen -= i;
-			const bool bExtEol = IsExtEolEnabled();
 			for( i = 0; i < nLineLen; ++i ){
 				if( WCODE::IsLineDelimiter(pszText[i], bExtEol) ){
 					break;
@@ -632,10 +605,7 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 		  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 		*/
 		CLayoutPoint ptPos;
-		TryLogicToLayout(
-			CLogicPoint(0, nLineCount),
-			&ptPos
-		);
+		if( !TryLogicToLayout(CLogicPoint(0, nLineCount), &ptPos) ) continue;
 
 		/* nDepthを計算 */
 		int k;
@@ -655,7 +625,7 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 			//	いままでに同じ見出しが存在しなかった。
 			//	Lvが高い場合は、一致するまでさかのぼる
 			for ( k = nDepth - 1; 0 <= k ; k-- ){
-				if ( nLvStack[k] <= test[j].nLv ){
+				if ( nLvStack[k] <= rules[j].Level() ){
 					k++;
 					break;
 				}
@@ -664,7 +634,7 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 				k = 0;
 			}
 			wcscpy(pszStack[k], szTitle);
-			nLvStack[k] = wchar_t(test[j].nLv);
+			nLvStack[k] = wchar_t(rules[j].Level());
 			nDepth = k;
 		}else{
 			// 2002.11.03 Moca 最大値を超えるとバッファオーバーランするから規制する
@@ -677,7 +647,6 @@ void CDocOutline::MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr, std::wstri
 			nDepth++;
 		}
 	}
-	delete [] pRegex;
 	return;
 }
 
@@ -694,7 +663,8 @@ void CDocOutline::MakeFuncList_BookMark( CFuncInfoArr* pcFuncInfoArr )
 	CLogicInt		nLineLen;
 	CLogicInt		nLineCount;
 	int		leftspace, pos_wo_space, k;
-	BOOL	bMarkUpBlankLineEnable = ShouldMarkBlankLines();	//! 空行をマーク対象にするフラグ 20020119 aroka
+	const bool skipBlankLines = ShouldMarkBlankLines();
+	const bool bExtEol = IsExtEolEnabled();
 	int		nNewLineLen	= GetNewLineLength();
 	CLogicInt	nLineLast	= GetLineCount();
 	int		nCharChars;
@@ -706,7 +676,7 @@ void CDocOutline::MakeFuncList_BookMark( CFuncInfoArr* pcFuncInfoArr )
 			break;
 		}
 		// Jan, 16, 2002 hor
-		if( bMarkUpBlankLineEnable ){// 20020119 aroka
+		if( skipBlankLines ){// 20020119 aroka
 			if( nLineLen<=nNewLineLen && nLineCount< nLineLast ){
 			  continue;
 			}
@@ -718,7 +688,7 @@ void CDocOutline::MakeFuncList_BookMark( CFuncInfoArr* pcFuncInfoArr )
 			break;
 		}
 		
-		if( bMarkUpBlankLineEnable ){// 20020119 aroka
+		if( skipBlankLines ){// 20020119 aroka
 			if(( leftspace >= nLineLen-nNewLineLen && nLineCount< nLineLast )||
 				( leftspace >= nLineLen )) {
 				continue;
@@ -726,7 +696,6 @@ void CDocOutline::MakeFuncList_BookMark( CFuncInfoArr* pcFuncInfoArr )
 		}// RTrim
 		// 2005.10.11 ryoji 右から遡るのではなく左から探すように修正（"ａ@" の右２バイトが全角空白と判定される問題の対処）
 		k = pos_wo_space = leftspace;
-		bool bExtEol = IsExtEolEnabled();
 		while( k < nLineLen ){
 			nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, k );
 			if( 1 == nCharChars ){
@@ -743,7 +712,7 @@ void CDocOutline::MakeFuncList_BookMark( CFuncInfoArr* pcFuncInfoArr )
 		std::wstring strText( &pLine[leftspace], pos_wo_space - leftspace );
 
 		CLayoutPoint ptXY;
-		TryLogicToLayout( CLogicPoint(CLogicInt(0), nLineCount), &ptXY );
+		if( !TryLogicToLayout(CLogicPoint(0, nLineCount), &ptXY) ) continue;
 		pcFuncInfoArr->AppendData( nLineCount+CLogicInt(1), ptXY.GetY2()+CLayoutInt(1), strText.c_str(), 0 );
 	}
 	return;

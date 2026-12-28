@@ -11,17 +11,17 @@
 #include "doc/logic/CDocLineMgr.h"
 #include "doc/logic/CDocLine.h"
 
-bool CFuncListManager::IsLineFuncList(const CDocLine* pcDocLine, bool bFlag) const
+bool CFuncListManager::IsLineFuncList(const CDocLine* pcDocLine, bool bFlag)
 {
-	return pcDocLine->m_sMark.m_cFuncList.GetFuncListMark() != bFlag;
+	return pcDocLine->GetMarks().FunctionList() != bFlag;
 }
-bool CFuncListManager::GetLineFuncList(const CDocLine* pcDocLine) const
+bool CFuncListManager::GetLineFuncList(const CDocLine* pcDocLine)
 {
-	return pcDocLine->m_sMark.m_cFuncList.GetFuncListMark();
+	return pcDocLine->GetMarks().FunctionList();
 }
 void CFuncListManager::SetLineFuncList(CDocLine* pcDocLine, bool bFlag)
 {
-	pcDocLine->m_sMark.m_cFuncList = bFlag;
+	pcDocLine->SetFunctionListMark(bFlag);
 }
 
 /*! 差分検索
@@ -33,32 +33,32 @@ bool CFuncListManager::SearchFuncListMark(
 	CLogicInt			nLineNum,		//!< 検索開始行
 	ESearchDirection	bPrevOrNext,	//!< 検索方向
 	CLogicInt*			pnLineNum 		//!< マッチ行
-) const
+)
 {
 	CLogicInt	nLinePos = nLineNum;
 
 	if( bPrevOrNext == SEARCH_BACKWARD ){
 		//後方検索(↑)
-		nLinePos--;
+		--nLinePos;
 		const CDocLine*	pDocLine = pcDocLineMgr->GetLine( nLinePos );
 		while( pDocLine ){
 			if( GetLineFuncList(pDocLine) ){
 				*pnLineNum = nLinePos;				/* マッチ行 */
 				return true;
 			}
-			nLinePos--;
+			--nLinePos;
 			pDocLine = pDocLine->GetPrevLine();
 		}
 	}else{
 		//前方検索(↓)
-		nLinePos++;
+		++nLinePos;
 		const CDocLine*	pDocLine = pcDocLineMgr->GetLine( nLinePos );
 		while( pDocLine ){
 			if( GetLineFuncList(pDocLine) ){
 				*pnLineNum = nLinePos;				/* マッチ行 */
 				return true;
 			}
-			nLinePos++;
+			++nLinePos;
 			pDocLine = pDocLine->GetNextLine();
 		}
 	}

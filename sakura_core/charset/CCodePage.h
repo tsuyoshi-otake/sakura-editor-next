@@ -14,6 +14,8 @@
 #pragma once
 
 #include "CCodeBase.h"
+#include "cxx/WindowMessage.hpp"
+#include <span>
 #include <vector>
 #include <utility>
 #include <string>
@@ -36,12 +38,14 @@ enum EEncodingTrait
 */
 class CCodePage : public CCodeBase{
 public:
-	CCodePage(int codepageEx) : m_nCodePageEx(codepageEx) { }
+	explicit CCodePage(int codepageEx) : m_nCodePageEx(codepageEx) { }
 	
 	//CCodeBaseインターフェース
 	EConvertResult CodeToUnicode(const CMemory& cSrc, CNativeW* pDst) override{ return CPToUnicode(cSrc, pDst, m_nCodePageEx); }	//!< 特定コード → UNICODE    変換
 	EConvertResult UnicodeToCode(const CNativeW& cSrc, CMemory* pDst) override{ return UnicodeToCP(cSrc, pDst, m_nCodePageEx); }	//!< UNICODE    → 特定コード 変換
-	EConvertResult UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR* pDst, const CommonSetting_Statusbar* psStatusbar) override;			//!< UNICODE → Hex 変換
+	// 文字コード表示用 UNICODE → Hex 変換
+	// コードページ固有の表記はないので CCodeBase の Unicode 表記を使う。
+	using CCodeBase::UnicodeToHex;
 
 public:
 	//実装
@@ -52,11 +56,16 @@ public:
 	
 	//GUI用補助関数
 	static CCodePage::CodePageList& GetCodePageList();
-	static int GetNameNormal(LPWSTR outName, int charcodeEx);
-	static int GetNameShort(LPWSTR outName, int charcodeEx);
-	static int GetNameLong(LPWSTR outName, int charcodeEx);
-	static int GetNameBracket(LPWSTR outName, int charcodeEx);
-	static int AddComboCodePages(HWND hwnd, HWND combo, int nSelCode);
+	static int GetNameNormal(std::span<WCHAR> outName, int charcodeEx);
+	static int GetNameShort(std::span<WCHAR> outName, int charcodeEx);
+	static int GetNameLong(std::span<WCHAR> outName, int charcodeEx);
+	static int GetNameBracket(std::span<WCHAR> outName, int charcodeEx);
+	//! Populate built-in choices. False means that the requested code was not selected.
+	static bool InitializeEncodingCombo(cxx::WindowMessage::Handle combo, ECodeType requested, bool includeAutoDetect);
+	static int AddComboCodePages(cxx::WindowMessage::Handle combo, int nSelCode);
+	//! CODE_NONE when no valid item is selected.
+	static ECodeType SelectedEncoding(cxx::WindowMessage::Handle combo);
+	static void UpdateBomCheck(cxx::WindowMessage::Handle check, ECodeType selected, ECodeType original, bool originalBom);
 	
 	//CP補助情報
 	static EEncodingTrait GetEncodingTrait(int charcodeEx);

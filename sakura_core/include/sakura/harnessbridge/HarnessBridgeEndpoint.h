@@ -22,20 +22,20 @@ enum class EHarnessBridgeLifecycle : std::uint32_t {
 };
 
 struct HarnessEditorEndpointDescriptor final {
-	std::uint16_t descriptorVersion = kHarnessBridgeEndpointDescriptorVersion;
-	std::wstring endpointHash;
-	std::wstring profileId;
-	std::array<std::uint8_t, 16> editorId{};
-	std::array<std::uint8_t, 16> bridgeId{};
-	std::uint64_t profileGeneration = 0;
-	std::uint64_t bridgeEpoch = 0;
-	std::uint64_t runtimeGeneration = 0;
-	EHarnessBridgeLifecycle lifecycle = EHarnessBridgeLifecycle::Starting;
-	std::uint32_t serverPid = 0;
-	std::uint64_t serverProcessCreationTime = 0;
-	std::wstring pipeName;
-	std::uint16_t protocolMajor = 1;
-	std::uint16_t protocolMinor = 0;
+	const std::uint16_t descriptorVersion = kHarnessBridgeEndpointDescriptorVersion;
+	const std::wstring endpointHash;
+	const std::wstring profileId;
+	const std::array<std::uint8_t, 16> editorId{};
+	const std::array<std::uint8_t, 16> bridgeId{};
+	const std::uint64_t profileGeneration = 0;
+	const std::uint64_t bridgeEpoch = 0;
+	const std::uint64_t runtimeGeneration = 0;
+	const EHarnessBridgeLifecycle lifecycle = EHarnessBridgeLifecycle::Starting;
+	const std::uint32_t serverPid = 0;
+	const std::uint64_t serverProcessCreationTime = 0;
+	const std::wstring pipeName;
+	const std::uint16_t protocolMajor = 1;
+	const std::uint16_t protocolMinor = 0;
 };
 
 enum class EHarnessBridgeEndpointDisposition : std::uint8_t {
@@ -53,14 +53,14 @@ enum class EHarnessBridgeEndpointDisposition : std::uint8_t {
 };
 
 struct HarnessBridgeEndpointReadRequirements final {
-	std::wstring expectedEndpointHash;
-	std::uint64_t minimumBridgeEpoch = 0;
-	bool requireLiveServer = true;
+	const std::wstring expectedEndpointHash;
+	const std::uint64_t minimumBridgeEpoch = 0;
+	const bool requireLiveServer = true;
 };
 
 struct HarnessBridgeEndpointReadResult final {
-	EHarnessBridgeEndpointDisposition disposition = EHarnessBridgeEndpointDisposition::Closed;
-	std::optional<HarnessEditorEndpointDescriptor> descriptor;
+	const EHarnessBridgeEndpointDisposition disposition = EHarnessBridgeEndpointDisposition::Closed;
+	const std::optional<HarnessEditorEndpointDescriptor> descriptor;
 };
 
 class CHarnessBridgeEndpointPublisher final {
@@ -78,7 +78,7 @@ public:
 private:
 	HANDLE m_mapping = nullptr;
 	void* m_block = nullptr;
-	HarnessEditorEndpointDescriptor m_descriptor;
+	std::optional<HarnessEditorEndpointDescriptor> m_descriptor;
 };
 
 class CHarnessBridgeEndpointReader final {

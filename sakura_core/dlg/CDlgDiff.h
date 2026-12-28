@@ -17,6 +17,7 @@
 #pragma once
 
 #include "dlg/CDialog.h"
+#include "dlg/ComparisonTargets.h"
 #include "basis/CMyString.h"
 #include "charset/charset.h"
 
@@ -37,38 +38,42 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam, const WCHAR* pszPath );	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const WCHAR* pszPath);	/* モーダルダイアログの表示 */
+
+	[[nodiscard]] const EditInfo& Destination() const noexcept { return m_destination; }
+	[[nodiscard]] cxx::WindowMessage::Handle DestinationWindow() const noexcept { return m_window; }
+	[[nodiscard]] int Options() const noexcept { return m_nDiffFlgOpt; }
 
 protected:
 	/*
 	||  実装ヘルパ関数
 	*/
 	BOOL	OnBnClicked(int wID) override;
-	BOOL	OnLbnSelChange( HWND hwndCtl, int wID ) override;
+	BOOL	OnLbnSelChange(ControlSource control) override;
 	BOOL	OnLbnDblclk( int wID ) override;
-	BOOL	OnEnChange( HWND hwndCtl, int wID ) override;
+	BOOL	OnEnChange(ControlSource control) override;
 	LPVOID	GetHelpIdTable(void) override;
-	INT_PTR DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;	// 標準以外のメッセージを捕捉する
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnDestroy( void ) override;
-	BOOL OnSize( WPARAM wParam, LPARAM lParam ) override;
-	BOOL OnMinMaxInfo( LPARAM lParam );
+	BOOL OnSize(bool maximized) override;
+	BOOL OnMinMaxInfo(MINMAXINFO& limits) override;
 
 	void	SetData( void ) override;	/* ダイアログデータの設定 */
 	int		GetData( void ) override;	/* ダイアログデータの取得 */
 
 private:
+	[[nodiscard]] bool CommitSelectedEditor(cxx::WindowMessage::Handle list,
+		cxx::WindowMessage::Handle window, const EditInfo& info);
+
 	int			m_nIndexSave = 0;		// 最後に選択されていた番号
 	POINT		m_ptDefaultSize = {-1, -1};
 	RECT		m_rcItems[22];
 
-public:
-	SFilePath	m_szFile1;			// 自ファイル
-	SFilePath	m_szFile2;			// 相手ファイル
-	bool		m_bIsModifiedDst = false;	// 相手ファイル更新中
-	ECodeType	m_nCodeTypeDst = CODE_ERROR;		// 相手ファイルの文字コード
-	bool		m_bBomDst = false;	// 相手ファイルのBOM
-	int			m_nDiffFlgOpt = 0;	// DIFFオプション
-	HWND		m_hWnd_Dst = nullptr;		// 相手ウインドウハンドル
+	dialog::ComparisonTargets m_targets;
+	SFilePath m_szFile1;
+	SFilePath m_szFile2;
+	EditInfo m_destination;
+	cxx::WindowMessage::Handle m_window = nullptr;
+	int m_nDiffFlgOpt = 0;
 };
 #endif /* SAKURA_CDLGDIFF_57739DBD_0797_4F83_9DB0_F4D51A54157F_H_ */

@@ -19,19 +19,19 @@ namespace update {
 //! Everything the silent reinstall needs to know.
 struct InstallerInvocation final {
 	//! The staged `sakura_install<version>-x64.exe`.
-	std::wstring installerPath;
+	const std::wstring installerPath;
 	//! `InstallLocation` from the uninstall key. Empty means "let Setup choose",
 	//! which is refused below rather than silently installing somewhere else.
-	std::wstring installDirectory;
+	const std::wstring installDirectory;
 	//! Where Setup writes its own log, so a failed update can be explained after
 	//! the fact instead of only being observed as "it did not update".
-	std::wstring logPath;
+	const std::wstring logPath;
 	//! Whether Setup should start the editor again when it finishes. This is the
 	//! whole "restart and come back" behaviour; see `ShouldRelaunchAfterUpdate`
 	//! in `installer/sakura-common.iss`.
-	bool relaunchAfterInstall = true;
+	const bool relaunchAfterInstall = true;
 
-	[[nodiscard]] bool operator==(const InstallerInvocation&) const = default;
+	friend bool operator==(const InstallerInvocation&, const InstallerInvocation&) = default;
 };
 
 //! The switch that `installer/sakura-common.iss` reads through

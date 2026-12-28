@@ -10,10 +10,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace terminal {
@@ -27,41 +30,127 @@ enum class TerminalSessionState {
 	Failed,
 };
 
-struct TerminalSize {
-	std::uint16_t columns = 120;
-	std::uint16_t rows = 30;
+//! Preserve zero dimensions for validation at external boundaries. UI and
+//! runtime projections explicitly choose a minimum one-cell grid.
+class TerminalSize final {
+public:
+	constexpr TerminalSize() noexcept = default;
+	constexpr TerminalSize(std::uint16_t columns, std::uint16_t rows) noexcept : m_columns(columns), m_rows(rows) {}
+	[[nodiscard]] constexpr std::uint16_t Columns() const noexcept { return m_columns; }
+	[[nodiscard]] constexpr std::uint16_t Rows() const noexcept { return m_rows; }
+	[[nodiscard]] constexpr bool Empty() const noexcept { return m_columns == 0 || m_rows == 0; }
+	[[nodiscard]] constexpr TerminalSize WithMinimumCell() const noexcept
+	{
+		return { m_columns ? m_columns : std::uint16_t{ 1 }, m_rows ? m_rows : std::uint16_t{ 1 } };
+	}
+
+private:
+	std::uint16_t m_columns{ 120 };
+	std::uint16_t m_rows{ 30 };
 };
 
 //! One explicit environment mutation for a terminal child. A missing value
 //! removes the variable. Names are compared case-insensitively on Windows.
-struct TerminalEnvironmentOverride {
-	std::wstring name;
-	std::optional<std::wstring> value;
+class TerminalEnvironmentOverride final {
+public:
+	TerminalEnvironmentOverride(std::wstring name, std::optional<std::wstring> value)
+		: m_name(std::move(name)), m_value(std::move(value)) {}
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_name; }
+	[[nodiscard]] const std::optional<std::wstring>& Value() const noexcept { return m_value; }
+
+private:
+	std::wstring m_name;
+	std::optional<std::wstring> m_value;
 };
 
-struct TerminalLaunchOptions {
-	std::wstring executablePath;
-	std::vector<std::wstring> arguments;
-	std::wstring workingDirectory;
-	TerminalSize initialSize;
+//! A request can begin without an executable while a profile is being
+//! resolved. The profile supplies one command and its ordered argument list.
+//! The runtime decorates its own copy before passing a const view to Start.
+class TerminalLaunchOptions final {
+public:
+	TerminalLaunchOptions() = default;
+	TerminalLaunchOptions(std::wstring executable, std::vector<std::wstring> arguments,
+		std::wstring workingDirectory, TerminalSize size)
+		: m_executablePath(std::move(executable)), m_arguments(std::move(arguments)),
+		  m_workingDirectory(std::move(workingDirectory)), m_initialSize(size) {}
+
+	[[nodiscard]] const std::wstring& ExecutablePath() const noexcept { return m_executablePath; }
+	[[nodiscard]] const std::vector<std::wstring>& Arguments() const noexcept { return m_arguments; }
+	[[nodiscard]] const std::wstring& WorkingDirectory() const noexcept { return m_workingDirectory; }
+	[[nodiscard]] TerminalSize InitialSize() const noexcept { return m_initialSize; }
+	[[nodiscard]] const std::vector<TerminalEnvironmentOverride>& EnvironmentOverrides() const noexcept
+	{
+		return m_environmentOverrides;
+	}
+	[[nodiscard]] const std::vector<std::wstring>& PrependPathDirectories() const noexcept
+	{
+		return m_prependPathDirectories;
+	}
+
+	void SetCommand(std::wstring executable, std::vector<std::wstring> arguments) noexcept
+	{
+		m_executablePath = std::move(executable);
+		m_arguments = std::move(arguments);
+	}
+	void InvalidateCommand() noexcept { m_executablePath.clear(); }
+	void SetContext(std::wstring directory, TerminalSize size) noexcept
+	{
+		m_workingDirectory = std::move(directory);
+		m_initialSize = size;
+	}
+	void PrepareContext(std::wstring_view defaultDirectory)
+	{
+		if (m_workingDirectory.empty() && !defaultDirectory.empty()) m_workingDirectory.assign(defaultDirectory);
+		m_initialSize = m_initialSize.WithMinimumCell();
+	}
+
 	//! Applied only to this ConPTY child and its descendants. The Sakura host
 	//! process environment is never mutated.
-	std::vector<TerminalEnvironmentOverride> environmentOverrides;
+	void ReplaceEnvironment(std::vector<TerminalEnvironmentOverride> overrides) noexcept
+	{
+		m_environmentOverrides = std::move(overrides);
+	}
+	void AppendEnvironment(std::vector<TerminalEnvironmentOverride> overrides)
+	{
+		m_environmentOverrides.insert(m_environmentOverrides.end(),
+			std::make_move_iterator(overrides.begin()), std::make_move_iterator(overrides.end()));
+	}
+	void OverrideEnvironment(TerminalEnvironmentOverride mutation)
+	{
+		m_environmentOverrides.push_back(std::move(mutation));
+	}
 	//! Absolute installation-owned directories prepended to the child PATH
 	//! after overrides are applied. Empty, relative, and semicolon-containing
 	//! entries are rejected before CreateProcess.
-	std::vector<std::wstring> prependPathDirectories;
+	void PrependChildPath(std::wstring directory) { m_prependPathDirectories.push_back(std::move(directory)); }
+
+private:
+	std::wstring m_executablePath;
+	std::vector<std::wstring> m_arguments;
+	std::wstring m_workingDirectory;
+	TerminalSize m_initialSize;
+	std::vector<TerminalEnvironmentOverride> m_environmentOverrides;
+	std::vector<std::wstring> m_prependPathDirectories;
 };
 
-struct TerminalStartResult {
-	bool succeeded = false;
-	std::uint32_t errorCode = 0;
-	std::wstring diagnostic;
+class TerminalStartResult final {
+public:
+	TerminalStartResult() noexcept = default;
+	TerminalStartResult( bool started, std::uint32_t code, std::wstring diagnostic ) noexcept
+		: succeeded(started), errorCode(code), m_diagnostic(std::move(diagnostic)) {}
+
+	const bool succeeded = false;
+	const std::uint32_t errorCode = 0;
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
 
 	static TerminalStartResult Success();
 	static TerminalStartResult Failure( std::uint32_t errorCode, std::wstring diagnostic );
 	//! A close request interrupted Start; no I/O workers were left running.
 	static TerminalStartResult Aborted();
+
+private:
+	std::wstring m_diagnostic;
 };
 
 enum class TerminalBackendReadStatus {
@@ -72,9 +161,9 @@ enum class TerminalBackendReadStatus {
 };
 
 struct TerminalBackendReadResult {
-	TerminalBackendReadStatus status = TerminalBackendReadStatus::Timeout;
-	std::size_t bytesTransferred = 0;
-	std::uint32_t errorCode = 0;
+	const TerminalBackendReadStatus status = TerminalBackendReadStatus::Timeout;
+	const std::size_t bytesTransferred = 0;
+	const std::uint32_t errorCode = 0;
 };
 
 enum class TerminalBackendWriteStatus {
@@ -84,21 +173,24 @@ enum class TerminalBackendWriteStatus {
 };
 
 struct TerminalBackendWriteResult {
-	TerminalBackendWriteStatus status = TerminalBackendWriteStatus::Completed;
-	std::size_t bytesTransferred = 0;
-	std::uint32_t errorCode = 0;
+	const TerminalBackendWriteStatus status = TerminalBackendWriteStatus::Completed;
+	const std::size_t bytesTransferred = 0;
+	const std::uint32_t errorCode = 0;
 };
 
 struct TerminalBackendOperationResult {
-	bool succeeded = false;
-	std::uint32_t errorCode = 0;
+	const bool succeeded = false;
+	const std::uint32_t errorCode = 0;
 };
 
 //! Immutable identity of the root process created by a terminal backend.
 //! Creation time prevents PID reuse from authorizing a later process.
 struct TerminalBackendProcessIdentity {
-	std::uint32_t processId = 0;
-	std::uint64_t creationTime = 0;
+	constexpr TerminalBackendProcessIdentity( std::uint32_t pid, std::uint64_t created ) noexcept
+		: processId(pid), creationTime(created) {}
+
+	const std::uint32_t processId;
+	const std::uint64_t creationTime;
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
@@ -115,9 +207,9 @@ enum class TerminalBackendExitStatus {
 };
 
 struct TerminalBackendExitResult {
-	TerminalBackendExitStatus status = TerminalBackendExitStatus::TimedOut;
-	std::uint32_t exitCode = 0;
-	std::uint32_t errorCode = 0;
+	const TerminalBackendExitStatus status = TerminalBackendExitStatus::TimedOut;
+	const std::uint32_t exitCode = 0;
+	const std::uint32_t errorCode = 0;
 };
 
 enum class TerminalJobProcessEventKind : std::uint8_t {
@@ -131,12 +223,12 @@ enum class TerminalJobProcessEventKind : std::uint8_t {
 //! `ObserveJobProcesses` instead of keeping process truth from these events.
 //! The process ID is never an identity or an authorization.
 struct TerminalJobProcessEvent {
-	TerminalJobProcessEventKind kind = TerminalJobProcessEventKind::Started;
-	std::uint32_t processId = 0;
+	TerminalJobProcessEventKind kind{ TerminalJobProcessEventKind::Started };
+	std::uint32_t processId{};
 	//! Final path component of the image (for example `claude.exe`) for
 	//! `Started`; empty when the process had already exited or could not be
 	//! opened, and always empty for `Exited`.
-	std::wstring imageFileName;
+	std::wstring imageFileName{};
 };
 
 //! Runs on a backend worker. It must only copy, filter, and post/coalesce; it
@@ -145,17 +237,17 @@ using TerminalJobProcessListener = std::function<void(const TerminalJobProcessEv
 
 //! One process currently inside a terminal's job object.
 struct TerminalBackendJobProcess {
-	std::uint32_t processId = 0;
+	std::uint32_t processId{};
 	//! FILETIME as an unsigned 100 ns count; orders processes by creation.
-	std::uint64_t creationTime = 0;
-	std::wstring imageFileName;
+	std::uint64_t creationTime{};
+	std::wstring imageFileName{};
 };
 
 //! Bounded snapshot of a terminal's job membership. `truncated` reports that
 //! the job held more processes than `kMaximumObservedJobProcesses`.
 struct TerminalBackendJobProcesses {
-	std::vector<TerminalBackendJobProcess> processes;
-	bool truncated = false;
+	std::vector<TerminalBackendJobProcess> processes{};
+	bool truncated{};
 };
 
 inline constexpr std::size_t kMaximumObservedJobProcesses = 64;
@@ -223,16 +315,27 @@ enum class TerminalInputSource : std::uint8_t {
 //! Opt-in, metadata-only PTY trace. Set SAKURA_TERMINAL_TRACE_DIR to enable the
 //! production default. Trace files contain byte counts and SHA-256 digests, but
 //! never terminal contents, command lines, or working-directory text.
-struct TerminalDiagnosticOptions {
+class TerminalDiagnosticOptions final {
+public:
 	static constexpr std::size_t kDefaultMaximumFileBytes = 8u * 1024u * 1024u;
 	static constexpr std::size_t kDefaultMaximumQueuedEvents = 4096u;
 
-	std::wstring directory;
-	std::size_t maximumFileBytes{ kDefaultMaximumFileBytes };
-	std::size_t maximumQueuedEvents{ kDefaultMaximumQueuedEvents };
+	TerminalDiagnosticOptions() = default;
+	explicit TerminalDiagnosticOptions(std::wstring directory)
+		: TerminalDiagnosticOptions(std::move(directory), kDefaultMaximumFileBytes, kDefaultMaximumQueuedEvents) {}
+	TerminalDiagnosticOptions(std::wstring directory, std::size_t fileBytes, std::size_t queuedEvents)
+		: m_directory(std::move(directory)), m_maximumFileBytes(fileBytes), m_maximumQueuedEvents(queuedEvents) {}
 
 	[[nodiscard]] static TerminalDiagnosticOptions FromEnvironment() noexcept;
-	[[nodiscard]] bool Enabled() const noexcept { return !directory.empty(); }
+	[[nodiscard]] bool Enabled() const noexcept { return !m_directory.empty(); }
+	[[nodiscard]] const std::wstring& Directory() const noexcept { return m_directory; }
+	[[nodiscard]] std::size_t MaximumFileBytes() const noexcept { return m_maximumFileBytes; }
+	[[nodiscard]] std::size_t MaximumQueuedEvents() const noexcept { return m_maximumQueuedEvents; }
+
+private:
+	std::wstring m_directory;
+	std::size_t m_maximumFileBytes{ kDefaultMaximumFileBytes };
+	std::size_t m_maximumQueuedEvents{ kDefaultMaximumQueuedEvents };
 };
 
 //! UI/model-side summary paired with the corresponding bounded PTY drain.
@@ -276,7 +379,7 @@ enum class TerminalSessionCloseWaitStatus {
 };
 
 struct TerminalSessionCloseResult {
-	TerminalSessionCloseWaitStatus status = TerminalSessionCloseWaitStatus::Closed;
+	const TerminalSessionCloseWaitStatus status = TerminalSessionCloseWaitStatus::Closed;
 
 	[[nodiscard]] constexpr bool IsQuiescent() const noexcept
 	{
@@ -294,12 +397,12 @@ enum class TerminalSessionCompletionKind {
 };
 
 struct TerminalSessionCompletionResult {
-	TerminalSessionCompletionKind kind = TerminalSessionCompletionKind::Closed;
+	const TerminalSessionCompletionKind kind = TerminalSessionCompletionKind::Closed;
 	//! Observed root-process exit code when `kind` is Exited or Closed and the
 	//! backend could observe one before its handles were released.
-	std::uint32_t exitCode = 0;
+	const std::uint32_t exitCode = 0;
 	//! Nonzero only for Failed.
-	std::uint32_t errorCode = 0;
+	const std::uint32_t errorCode = 0;
 };
 
 struct TerminalSessionCallbacks {
@@ -315,7 +418,7 @@ struct TerminalSessionCallbacks {
 	std::function<void(TerminalSessionCompletionResult)> completed;
 	//! Job-membership hints (#402). Optional: when empty the backend creates no
 	//! notification worker. Runs on a backend worker, like the callbacks above.
-	TerminalJobProcessListener jobProcess;
+	TerminalJobProcessListener jobProcess{};
 	//! Optional task diagnostics tap. Synchronous on the reader, before the
 	//! output wake and before completion. The byte span is borrowed.
 	std::function<void(std::span<const std::uint8_t>)> outputRead;
@@ -331,10 +434,11 @@ public:
 	static constexpr auto kGracefulCloseTimeout = std::chrono::milliseconds(1500);
 	static constexpr auto kForcedCloseTimeout = std::chrono::milliseconds(250);
 
-	explicit CTerminalSession(
-		std::unique_ptr<ITerminalBackend> backend,
-		TerminalSessionCallbacks callbacks = {},
-		TerminalDiagnosticOptions diagnostics = TerminalDiagnosticOptions::FromEnvironment() );
+	explicit CTerminalSession( std::unique_ptr<ITerminalBackend> backend );
+	CTerminalSession( std::unique_ptr<ITerminalBackend> backend, TerminalSessionCallbacks callbacks );
+	//! Passing explicit options bypasses the process trace environment.
+	CTerminalSession( std::unique_ptr<ITerminalBackend> backend, TerminalSessionCallbacks callbacks,
+		TerminalDiagnosticOptions diagnostics );
 	//! Requests close without waiting.  This is safe for UI-owned destruction;
 	//! the pre-admitted lifecycle worker and fixed retirement reaper own joins.
 	~CTerminalSession();
@@ -358,7 +462,7 @@ public:
 
 	TerminalQueueInputResult QueueInput(
 		std::span<const std::uint8_t> bytes,
-		TerminalInputSource source = TerminalInputSource::Interactive );
+		TerminalInputSource source );
 	bool RequestResize( TerminalSize size );
 	enum class DrainMode { Frame, DetachedTask };
 	//! A detached task has no window to receive follow-up wakes. Transfer its

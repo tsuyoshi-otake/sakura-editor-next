@@ -21,8 +21,11 @@
 #pragma once
 
 #include "env/DLLSHAREDATA.h"
+#include "env/CSakuraEnvironment.h"
 
-class CRecent{
+//! The list and its backing arrays borrow one mapping for their entire
+//! lifetime. CShareData must outlive the list, including Terminate().
+class CRecent : private env::ShareDataClient {
 public:
 	virtual ~CRecent(){}
 
@@ -58,10 +61,7 @@ public:
 	virtual bool	UpdateView() = 0;
 
 	// 共有メモリアクセス
-	DLLSHAREDATA*	GetShareData()
-	{
-		return &GetDllShareData();
-	}
+	[[nodiscard]] DLLSHAREDATA* GetShareData() const noexcept { return m_pShareData; }
 };
 
 #endif /* SAKURA_CRECENT_F4D70310_9FAF_4F07_9431_2B011A47142D_H_ */

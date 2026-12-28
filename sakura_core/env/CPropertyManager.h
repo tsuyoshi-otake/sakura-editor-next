@@ -9,6 +9,7 @@
 #define SAKURA_CPROPERTYMANAGER_E2156683_CAC9_4255_82A2_749A0D1D383A_H_
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "prop/CPropCommon.h"
 #include "typeprop/CPropTypes.h"
 
@@ -17,20 +18,20 @@ class CMenuDrawer;
 
 class CPropertyManager{
 public:
-	void Create( HWND, CImageListMgr*, CMenuDrawer* );
+	void Create( cxx::WindowMessage::Handle, CImageListMgr*, CMenuDrawer* );
 
 	/*
 	|| その他
 	*/
-	bool OpenPropertySheet( HWND hWnd, int nPageNum, bool bTrayProc );	/* 共通設定 */
-	bool OpenPropertySheetTypes( HWND hWnd, int nPageNum, CTypeConfig nSettingType );	/* タイプ別設定 */
+	bool OpenPropertySheet( cxx::WindowMessage::Handle hWnd, int nPageNum, bool bTrayProc );	/* 共通設定 */
+	bool OpenPropertySheetTypes( cxx::WindowMessage::Handle hWnd, int nPageNum, CTypeConfig nSettingType );	/* タイプ別設定 */
 
 private:
-	HWND			m_hwndOwner;
-	CImageListMgr*	m_pImageList;
-	CMenuDrawer*	m_pMenuDrawer;
+	cxx::WindowMessage::Handle m_hwndOwner = nullptr;
+	CImageListMgr*	m_pImageList = nullptr;
+	CMenuDrawer*	m_pMenuDrawer = nullptr;
 
-	int				m_nPropComPageNum;
-	int				m_nPropTypePageNum;
+	int				m_nPropComPageNum = -1;
+	int				m_nPropTypePageNum = -1;
 };
 #endif /* SAKURA_CPROPERTYMANAGER_E2156683_CAC9_4255_82A2_749A0D1D383A_H_ */

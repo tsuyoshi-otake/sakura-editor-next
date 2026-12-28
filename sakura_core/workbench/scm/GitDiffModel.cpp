@@ -110,21 +110,21 @@ GitDiffEndpoint FromWorkingTree(std::wstring_view path)
 //!
 std::optional<GitDiffEndpoint> ResolveOriginal(const GitDiffRow& row)
 {
-	switch (row.status) {
+	switch (row.Status()) {
 	case EGitFileStatus::IndexModified:
 	case EGitFileStatus::IndexRenamed:
 	case EGitFileStatus::IntentToRename:
 	case EGitFileStatus::TypeChanged:
 		// `toGitUri(resource.original, 'HEAD')` — the pre-rename name, because
 		// that is the only name HEAD knows the content under.
-		return FromRepository(L"HEAD", row.originalPath);
+		return FromRepository(L"HEAD", row.OriginalPath());
 	case EGitFileStatus::Modified:
 		// `toGitUri(resource.resourceUri, '~')`, then `sanitizeRef`.
-		return FromRepository(row.stagedInIndex ? std::wstring_view{} : std::wstring_view{ L"HEAD" }, row.path);
+		return FromRepository(row.StagedInIndex() ? std::wstring_view{} : std::wstring_view{ L"HEAD" }, row.Path());
 	case EGitFileStatus::DeletedByUs:
 	case EGitFileStatus::DeletedByThem:
 		// `~1` is the merge base.
-		return FromRepository(L":1", row.path);
+		return FromRepository(L":1", row.Path());
 	default:
 		return std::nullopt;
 	}
@@ -133,23 +133,23 @@ std::optional<GitDiffEndpoint> ResolveOriginal(const GitDiffRow& row)
 //! Upstream's `getRightResource`.
 std::optional<GitDiffEndpoint> ResolveModified(const GitDiffRow& row)
 {
-	switch (row.status) {
+	switch (row.Status()) {
 	case EGitFileStatus::IndexModified:
 	case EGitFileStatus::IndexAdded:
 	case EGitFileStatus::IndexCopied:
 	case EGitFileStatus::IndexRenamed:
 		// `toGitUri(resource.resourceUri, '')` — the index, under the new name.
-		return FromRepository({}, row.path);
+		return FromRepository({}, row.Path());
 	case EGitFileStatus::IndexDeleted:
 	case EGitFileStatus::Deleted:
 		// A deleted file has no right-hand text at all, so upstream puts HEAD
 		// there and leaves the left side empty: the click opens the content that
 		// was removed rather than comparing against a file that is gone.
-		return FromRepository(L"HEAD", row.path);
+		return FromRepository(L"HEAD", row.Path());
 	case EGitFileStatus::DeletedByUs:
-		return FromRepository(L":3", row.path);
+		return FromRepository(L":3", row.Path());
 	case EGitFileStatus::DeletedByThem:
-		return FromRepository(L":2", row.path);
+		return FromRepository(L":2", row.Path());
 	case EGitFileStatus::Modified:
 	case EGitFileStatus::Untracked:
 	case EGitFileStatus::IntentToAdd:
@@ -161,7 +161,7 @@ std::optional<GitDiffEndpoint> ResolveModified(const GitDiffRow& row)
 		// staged rename's new name. Porcelain v2 already reports the new name in
 		// the change's own path, so that lookup would only ever find the same
 		// string; the divergence is recorded in this directory's CLAUDE.md.
-		return FromWorkingTree(row.path);
+		return FromWorkingTree(row.Path());
 	default:
 		return std::nullopt;
 	}
@@ -179,17 +179,9 @@ constexpr int kMaxEditDistance = 2000;
 
 } // namespace
 
-GitDiffRow MakeGitDiffRow(const GitChange& change, EGitFileStatus status, bool stagedInIndex)
+GitDiffRow::GitDiffRow(const GitChange& change, EGitFileStatus status, bool stagedInIndex)
+	: m_status(status), m_path(change.Path()), m_originalPath(change.OriginalPath()), m_stagedInIndex(stagedInIndex)
 {
-	GitDiffRow row;
-	row.status = status;
-	row.path = change.path;
-	// Upstream's `Resource.original` is the raw resource URI, which equals the
-	// rendered one whenever there was no rename. Normalizing here means no caller
-	// has to remember which statuses carry a second path.
-	row.originalPath = change.originalPath.empty() ? change.path : change.originalPath;
-	row.stagedInIndex = stagedInIndex;
-	return row;
 }
 
 std::wstring BuildGitDiffTitle(EGitFileStatus status, std::wstring_view path, const GitDiffTextResolver& text)
@@ -238,18 +230,7 @@ std::wstring BuildGitDiffTitle(EGitFileStatus status, std::wstring_view path, co
 
 GitDiffInput ResolveGitDiffInput(const GitDiffRow& row, const GitDiffTextResolver& text)
 {
-	GitDiffInput input;
-	input.original = ResolveOriginal(row);
-	input.modified = ResolveModified(row);
-	input.title = BuildGitDiffTitle(row.status, row.path, text);
-	if (input.original) {
-		input.kind = EGitDiffCommandKind::Diff;
-	} else if (input.modified) {
-		input.kind = EGitDiffCommandKind::Open;
-	} else {
-		input.kind = EGitDiffCommandKind::None;
-	}
-	return input;
+	return { ResolveOriginal(row), ResolveModified(row), BuildGitDiffTitle(row.Status(), row.Path(), text) };
 }
 
 std::vector<std::wstring> BuildGitShowArguments(const GitDiffEndpoint& endpoint)
@@ -283,9 +264,8 @@ std::optional<GitUriParams> ParseGitUriQuery(std::wstring_view query)
 	std::size_t index = 0;
 	if (!commands::json::Expect(utf8, index, '{')) return std::nullopt;
 
-	GitUriParams params;
-	bool sawPath = false;
-	bool sawRef = false;
+	std::optional<std::wstring> path;
+	std::optional<std::wstring> ref;
 	while (true) {
 		std::string key;
 		commands::json::SkipWhitespace(utf8, index);
@@ -293,12 +273,10 @@ std::optional<GitUriParams> ParseGitUriQuery(std::wstring_view query)
 		if (!commands::json::Expect(utf8, index, ':')) return std::nullopt;
 		commands::json::SkipWhitespace(utf8, index);
 		if (key == "path") {
-			if (sawPath || !commands::json::ReadWideString(utf8, index, params.path)) return std::nullopt;
-			sawPath = true;
+			if (path || !commands::json::ReadWideString(utf8, index, path.emplace())) return std::nullopt;
 		}
 		else if (key == "ref") {
-			if (sawRef || !commands::json::ReadWideString(utf8, index, params.ref)) return std::nullopt;
-			sawRef = true;
+			if (ref || !commands::json::ReadWideString(utf8, index, ref.emplace())) return std::nullopt;
 		}
 		else {
 			// `submoduleOf` is upstream's third member. Nothing here can act on
@@ -316,7 +294,8 @@ std::optional<GitUriParams> ParseGitUriQuery(std::wstring_view query)
 	if (!commands::json::Expect(utf8, index, '}')) return std::nullopt;
 	if (!commands::json::AtEnd(utf8, index)) return std::nullopt;
 	// An empty ref is the index; an empty path names no file at all.
-	return sawPath && !params.path.empty() ? std::optional{ std::move(params) } : std::nullopt;
+	if (!path || path->empty()) return std::nullopt;
+	return std::optional<GitUriParams>(std::in_place, std::move(*path), std::move(ref).value_or(L""));
 }
 
 std::wstring BuildGitDiffEndpointUri(const GitDiffEndpoint& endpoint, std::wstring_view repositoryRoot)
@@ -326,7 +305,7 @@ std::wstring BuildGitDiffEndpointUri(const GitDiffEndpoint& endpoint, std::wstri
 	const auto file = platform::uri::Uri::FromWindowsPath(absolute);
 	if (!file) return {};
 	if (endpoint.source == EGitDiffSource::WorkingTree) {
-		return file.value->ToString();
+		return file.Value()->ToString();
 	}
 	const auto query = BuildGitUriQuery({ absolute, endpoint.ref });
 	if (query.empty()) return {};
@@ -334,9 +313,9 @@ std::wstring BuildGitDiffEndpointUri(const GitDiffEndpoint& endpoint, std::wstri
 	// both sides of a comparison still name the same file to anything that reads
 	// the path, and the query carries what the provider actually reads.
 	const auto gitUri = platform::uri::Uri::FromComponents(std::wstring(kGitUriScheme),
-		file.value->Authority(), file.value->Path(), query, file.value->Fragment(),
-		file.value->HasAuthority());
-	return gitUri ? gitUri.value->ToString() : std::wstring{};
+		file.Value()->Authority(), file.Value()->Path(), query, file.Value()->Fragment(),
+		file.Value()->HasAuthority());
+	return gitUri ? gitUri.Value()->ToString() : std::wstring{};
 }
 
 std::optional<GitDiffEndpoint> ResolveGitDiffEndpointUri(std::wstring_view uri, std::wstring_view repositoryRoot)
@@ -347,16 +326,16 @@ std::optional<GitDiffEndpoint> ResolveGitDiffEndpointUri(std::wstring_view uri, 
 	std::wstring absolute;
 	std::wstring ref;
 	EGitDiffSource source = EGitDiffSource::WorkingTree;
-	if (parsed.value->Scheme() == kGitUriScheme) {
+	if (parsed.Value()->Scheme() == kGitUriScheme) {
 		// A `git:` URI with no query at all carries no ref and no path. It is not
 		// an index reference with an empty ref; it names nothing.
-		const auto& query = parsed.value->Query();
+		const auto& query = parsed.Value()->Query();
 		if (!query.has_value()) return std::nullopt;
-		auto params = ParseGitUriQuery(*query);
+		const auto params = ParseGitUriQuery(*query);
 		if (!params.has_value()) return std::nullopt;
 		source = EGitDiffSource::Repository;
-		absolute = std::move(params->path);
-		ref = std::move(params->ref);
+		absolute = params->path;
+		ref = params->ref;
 		// A ref forms the first half of a single <rev>:<path> argument. Only
 		// the explicit index stages may carry their own colon. A range or an
 		// option is never a request for one file. Preserve HEAD~N and HEAD^.
@@ -366,17 +345,17 @@ std::optional<GitDiffEndpoint> ResolveGitDiffEndpointUri(std::wstring_view uri, 
 			|| ref.find(L"..") != std::wstring::npos
 			|| std::ranges::any_of(ref, [](wchar_t c) { return c < 32 || c == 127; })) return std::nullopt;
 		const auto file = platform::uri::Uri::FromWindowsPath(absolute);
-		if (!file || NormalizeForComparison(file.value->Authority()) != NormalizeForComparison(parsed.value->Authority()))
+		if (!file || NormalizeForComparison(file.Value()->Authority()) != NormalizeForComparison(parsed.Value()->Authority()))
 			return std::nullopt;
-		const auto projectedPath = NormalizeForComparison(parsed.value->Path());
-		const auto actualPath = NormalizeForComparison(file.value->Path());
+		const auto projectedPath = NormalizeForComparison(parsed.Value()->Path());
+		const auto actualPath = NormalizeForComparison(file.Value()->Path());
 		// VS Code's quick diff provider optionally appends .git for language detection.
 		if (projectedPath != actualPath && projectedPath != actualPath + L".GIT") return std::nullopt;
 	}
 	else {
-		const auto windowsPath = parsed.value->ToWindowsPath();
+		const auto windowsPath = parsed.Value()->ToWindowsPath();
 		if (!windowsPath) return std::nullopt;
-		absolute = *windowsPath.value;
+		absolute = *windowsPath.Value();
 	}
 
 	auto relative = RelativeRepositoryPath(repositoryRoot, absolute);
@@ -403,7 +382,7 @@ std::vector<std::wstring> SplitGitDiffLines(std::wstring_view text)
 
 GitLineDiff ComputeGitLineDiff(const std::vector<std::wstring>& original, const std::vector<std::wstring>& modified)
 {
-	GitLineDiff diff;
+	std::vector<GitLineRangeMapping> changes;
 	const int originalCount = static_cast<int>(original.size());
 	const int modifiedCount = static_cast<int>(modified.size());
 
@@ -419,7 +398,7 @@ GitLineDiff ComputeGitLineDiff(const std::vector<std::wstring>& original, const 
 
 	const int count = originalCount - suffix - prefix;
 	const int other = modifiedCount - suffix - prefix;
-	if (count == 0 && other == 0) return diff;
+	if (count == 0 && other == 0) return {};
 
 	const auto atOriginal = [&](int index) -> const std::wstring& { return original[prefix + index]; };
 	const auto atModified = [&](int index) -> const std::wstring& { return modified[prefix + index]; };
@@ -428,14 +407,14 @@ GitLineDiff ComputeGitLineDiff(const std::vector<std::wstring>& original, const 
 	// directly keeps the common "added a block of lines" case exact even when the
 	// block is larger than the edit-distance bound below.
 	const auto emit = [&](int originalStart, int originalEnd, int modifiedStart, int modifiedEnd) {
-		diff.changes.push_back({
+		changes.push_back({
 			GitLineRange{ prefix + originalStart + 1, prefix + originalEnd + 1 },
 			GitLineRange{ prefix + modifiedStart + 1, prefix + modifiedEnd + 1 },
 		});
 	};
 	if (count == 0 || other == 0) {
 		emit(0, count, 0, other);
-		return diff;
+		return { std::move(changes), false };
 	}
 
 	const int maximum = std::min(count + other, kMaxEditDistance);
@@ -482,9 +461,8 @@ GitLineDiff ComputeGitLineDiff(const std::vector<std::wstring>& original, const 
 		// The bound was reached before the two sides met. Reporting one region
 		// that covers everything still unmatched is true — those lines did change
 		// — while `hitTimeout` says the subdivision is missing.
-		diff.hitTimeout = true;
 		emit(0, count, 0, other);
-		return diff;
+		return { std::move(changes), true };
 	}
 
 	// Backtrack the trace into single edits, newest first.
@@ -549,7 +527,7 @@ GitLineDiff ComputeGitLineDiff(const std::vector<std::wstring>& original, const 
 		}
 	}
 	if (open) emit(originalStart, originalEnd, modifiedStart, modifiedEnd);
-	return diff;
+	return { std::move(changes), false };
 }
 
 std::vector<GitDiffViewRow> BuildGitDiffViewRows(

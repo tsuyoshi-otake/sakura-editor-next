@@ -32,13 +32,13 @@ int CalcDirectoryDepth(const WCHAR* path);
 bool IsLocalDrive( const WCHAR* pszDrive );
 
 //※サクラ依存
-FILE *_wfopen_absexe(LPCWSTR fname, LPCWSTR mode); // 2003.06.23 Moca
 FILE *_wfopen_absini(LPCWSTR fname, LPCWSTR mode, BOOL bOrExedir = TRUE); // 2007.05.19 ryoji
 
 //パス文字列処理
 void CutLastYenFromDirectoryPath( WCHAR* pszFolder );			/* フォルダーの最後が半角かつ'\\'の場合は、取り除く "c:\\"等のルートは取り除かない*/
 void AddLastYenFromDirectoryPath(std::span<WCHAR> folder);			/* フォルダーの最後が半角かつ'\\'でない場合は、付加する */
 std::wstring AddLastYenPath(std::wstring_view path);
+// Each non-null output holds at least _MAX_PATH WCHARs.
 void SplitPath_FolderAndFile( const WCHAR* pszFilePath, WCHAR* pszFolder, WCHAR* pszFile );	/* ファイルのフルパスを、フォルダーとファイル名に分割 */
 void Concat_FolderAndFile( const WCHAR* pszDir, const WCHAR* pszTitle, WCHAR* pszPath );/* フォルダー、ファイル名から、結合したパスを作成 */
 BOOL GetLongFileName( const WCHAR* pszFilePathSrc, WCHAR* pszFilePathDes );					/* ロングファイル名を取得する */
@@ -61,43 +61,33 @@ std::filesystem::path GetTempFilePath(std::wstring_view prefix, const std::optio
 //ファイル時刻
 class CFileTime{
 public:
-	CFileTime() : m_systime{} { ClearFILETIME(); }
-	CFileTime(const FILETIME& ftime) : m_systime{} { SetFILETIME(ftime); }
-	//設定
-	void ClearFILETIME(){ m_ftime.dwLowDateTime = m_ftime.dwHighDateTime = 0; m_bModified = true; }
-	void SetFILETIME(const FILETIME& ftime){ m_ftime = ftime; m_bModified = true; }
-	//取得
-	const FILETIME& GetFILETIME() const{ return m_ftime; }
-	const SYSTEMTIME& GetSYSTEMTIME() const
+	CFileTime() = default;
+	explicit CFileTime(const FILETIME& ftime) noexcept : m_ftime(ftime) {}
+
+	void ClearFILETIME() noexcept { m_ftime = {}; }
+	void SetFILETIME(const FILETIME& ftime) noexcept { m_ftime = ftime; }
+	[[nodiscard]] const FILETIME& GetFILETIME() const noexcept { return m_ftime; }
+
+	//! UTC is authoritative for comparisons. A display operation takes one independent local snapshot.
+	[[nodiscard]] SYSTEMTIME GetSYSTEMTIME() const noexcept
 	{
-		//キャッシュ更新 -> m_systime, m_bModified
-		if(m_bModified){
-			m_bModified = false;
-			FILETIME ftimeLocal;
-			if(!::FileTimeToLocalFileTime( &m_ftime, &ftimeLocal ) || !::FileTimeToSystemTime( &ftimeLocal, &m_systime )){
-				memset(&m_systime,0,sizeof(m_systime)); //失敗時ゼロクリア
-			}
-		}
-		return m_systime;
+		FILETIME local{};
+		SYSTEMTIME result{};
+		if (!::FileTimeToLocalFileTime(&m_ftime, &local) || !::FileTimeToSystemTime(&local, &result)) return {};
+		return result;
 	}
-	const SYSTEMTIME* operator->() const{ return &GetSYSTEMTIME(); }
-	//判定
-	bool IsZero() const
+	[[nodiscard]] bool IsZero() const noexcept
 	{
 		return m_ftime.dwLowDateTime == 0 && m_ftime.dwHighDateTime == 0;
 	}
-protected:
+
 private:
-	FILETIME m_ftime;
-	//キャッシュ
-	mutable SYSTEMTIME	m_systime;
-	mutable bool		m_bModified;
+	FILETIME m_ftime{};
 };
 bool GetLastWriteTimestamp( const WCHAR* filename, CFileTime* pcFileTime ); //	Oct. 22, 2005 genta
 
 //文字列分割
 void my_splitpath_w ( const wchar_t *comln , wchar_t *drv,wchar_t *dir,wchar_t *fnm,wchar_t *ext );
-#define my_splitpath_t my_splitpath_w
 
 int FileMatchScoreSepExt( std::wstring_view file1, std::wstring_view file2 );
 

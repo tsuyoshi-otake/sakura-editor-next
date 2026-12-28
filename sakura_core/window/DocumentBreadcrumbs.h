@@ -12,13 +12,25 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace breadcrumbs {
 
-struct DocumentBreadcrumbs final {
-	std::vector<std::wstring> segments;
-	bool workspaceRelative = false;
+class DocumentBreadcrumbs final {
+public:
+	DocumentBreadcrumbs() = default;
+	explicit DocumentBreadcrumbs(std::wstring name) : m_segments{ std::move(name) } {}
+	explicit DocumentBreadcrumbs(std::vector<std::wstring> relative)
+		: m_segments(std::move(relative)), m_workspaceRelative(!m_segments.empty()) {}
+
+	[[nodiscard]] bool IsWorkspaceRelative() const noexcept { return m_workspaceRelative; }
+	[[nodiscard]] const std::vector<std::wstring>& Segments() const & noexcept { return m_segments; }
+	[[nodiscard]] std::vector<std::wstring> Segments() && noexcept { return std::move(m_segments); }
+
+private:
+	std::vector<std::wstring> m_segments;
+	bool m_workspaceRelative = false;
 };
 
 namespace detail {
@@ -63,28 +75,25 @@ namespace detail {
 [[nodiscard]] inline DocumentBreadcrumbs BuildDocumentBreadcrumbs(
 	std::wstring_view documentPath, const std::vector<std::wstring>& workspaceRoots)
 {
-	DocumentBreadcrumbs result;
-	if (documentPath.empty()) return result;
+	if (documentPath.empty()) return {};
+	const auto document = std::filesystem::path(documentPath).lexically_normal();
+	auto fileName = document.filename().wstring();
+	if (fileName.empty()) return {};
 
-	const std::filesystem::path document = std::filesystem::path(documentPath).lexically_normal();
-	const auto fileName = document.filename().wstring();
-	if (fileName.empty()) return result;
-	result.segments.push_back(fileName);
-
+	std::vector<std::wstring> best;
 	size_t bestRootLength = 0;
 	for (const auto& workspaceRootText : workspaceRoots) {
 		if (workspaceRootText.empty()) continue;
 		const auto workspaceRoot = std::filesystem::path(workspaceRootText).lexically_normal();
+		const size_t rootLength = workspaceRoot.native().size();
+		if (rootLength < bestRootLength) continue;
 		auto candidate = detail::RelativeWindowsPathSegments(document, workspaceRoot);
 		if (candidate.empty()) continue;
-		const size_t rootLength = workspaceRoot.native().size();
-		if (rootLength >= bestRootLength) {
-			bestRootLength = rootLength;
-			result.segments = std::move(candidate);
-			result.workspaceRelative = true;
-		}
+		bestRootLength = rootLength;
+		best = std::move(candidate);
 	}
-	return result;
+	if (best.empty()) return DocumentBreadcrumbs(std::move(fileName));
+	return DocumentBreadcrumbs(std::move(best));
 }
 
 } // namespace breadcrumbs

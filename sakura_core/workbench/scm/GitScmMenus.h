@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -27,18 +28,32 @@ namespace workbench::scm {
 //! Palette, and `WorkbenchCommandDescriptor::title` carries the prefixed form
 //! for exactly that surface, so a menu must not reuse it.
 //!
-struct GitMenuItem final {
-	//! Upstream's own command id. Empty only for a separator.
-	std::string commandId;
-	//! Upstream's bare title. Empty only for a separator.
-	std::wstring title;
-	//! True when this row is the rule between two of upstream's menu groups.
-	bool separator{};
-	//! JSON payload passed to the command route. Context menus use `[]`; the
-	//! commit action button uses this to carry upstream's post-commit command.
-	std::string argumentsJson{ "[]" };
+class GitMenuItem final {
+public:
+	GitMenuItem(std::string command, std::wstring title, bool separator = false, std::string arguments = "[]")
+		: m_command(std::move(command)), m_title(std::move(title)), m_separator(separator),
+		m_arguments(std::move(arguments)) {}
 
-	[[nodiscard]] bool operator==(const GitMenuItem&) const = default;
+	//! Upstream command id and bare title are empty only for separators.
+	[[nodiscard]] const std::string& CommandId() const noexcept { return m_command; }
+	[[nodiscard]] const std::wstring& Title() const noexcept { return m_title; }
+	[[nodiscard]] bool Separator() const noexcept { return m_separator; }
+	//! Context menus use [] while commit actions carry a post-commit command.
+	[[nodiscard]] const std::string& ArgumentsJson() const noexcept { return m_arguments; }
+	[[nodiscard]] bool SameInvocation(const GitMenuItem& other) const noexcept
+	{
+		return m_command == other.m_command && m_arguments == other.m_arguments;
+	}
+	[[nodiscard]] bool operator==(const GitMenuItem& other) const noexcept
+	{
+		return SameInvocation(other) && m_title == other.m_title && m_separator == other.m_separator;
+	}
+
+private:
+	std::string m_command;
+	std::wstring m_title;
+	bool m_separator;
+	std::string m_arguments;
 };
 
 //!
@@ -85,17 +100,29 @@ struct GitMenuItem final {
 //! while a repository operation is running and that is the same condition that
 //! disables the box.
 //!
-struct GitActionButton final {
-	//! Upstream's `$(check) Commit`, kept in `renderLabelWithIcons` syntax so the
-	//! native renderer draws the same Codicon it does.
-	std::wstring title;
-	std::string commandId;
-	bool enabled{ true };
-	//! Upstream's `secondaryCommands`, already flattened with separators between
-	//! its groups, so a renderer appends rows without knowing the grouping.
-	std::vector<GitMenuItem> secondaryCommands;
+class GitActionButton final {
+public:
+	GitActionButton(std::wstring title, std::string command, bool enabled,
+		std::vector<GitMenuItem> secondary = {})
+		: m_title(std::move(title)), m_command(std::move(command)), m_enabled(enabled), m_secondary(std::move(secondary)) {}
 
-	[[nodiscard]] bool operator==(const GitActionButton&) const = default;
+	//! Icon syntax survives localization so the native renderer can draw it.
+	[[nodiscard]] const std::wstring& Title() const noexcept { return m_title; }
+	[[nodiscard]] const std::string& CommandId() const noexcept { return m_command; }
+	[[nodiscard]] bool Enabled() const noexcept { return m_enabled; }
+	//! The model flattens the secondary groups and inserts their separators.
+	[[nodiscard]] const std::vector<GitMenuItem>& SecondaryCommands() const noexcept { return m_secondary; }
+	[[nodiscard]] bool operator==(const GitActionButton& other) const
+	{
+		return m_enabled == other.m_enabled && m_command == other.m_command
+			&& m_title == other.m_title && m_secondary == other.m_secondary;
+	}
+
+private:
+	std::wstring m_title;
+	std::string m_command;
+	bool m_enabled;
+	std::vector<GitMenuItem> m_secondary;
 };
 
 //!
@@ -110,12 +137,16 @@ struct GitActionButton final {
 struct GitToolbarAction final {
 	//! `$(check)`, `$(refresh)`, ... Never empty: a toolbar action upstream draws
 	//! as an icon must not fall back to a text button here.
-	std::wstring icon;
+	const std::wstring icon;
 	//! Upstream's bare title, which is the tooltip on an icon-only action.
-	std::wstring tooltip;
-	std::string commandId;
+	const std::wstring tooltip;
+	const std::string commandId;
 
-	[[nodiscard]] bool operator==(const GitToolbarAction&) const = default;
+	[[nodiscard]] bool operator==(const GitToolbarAction& other) const
+	{
+		return icon == other.icon && tooltip == other.tooltip
+			&& commandId == other.commandId;
+	}
 };
 
 //!
@@ -195,7 +226,8 @@ struct GitToolbarAction final {
 [[nodiscard]] std::vector<GitMenuItem> BuildGitHistoryItemContextMenu(const ScmTextResolver& text = {});
 
 //! Nothing when upstream contributes no button for this state.
-[[nodiscard]] std::optional<GitActionButton> BuildGitCommitActionButton(bool hasChanges, bool enabled);
+[[nodiscard]] std::optional<GitActionButton> BuildGitCommitActionButton(
+	bool hasChanges, bool enabled, const ScmTextResolver& text = {});
 
 //! Map a published group id (`merge`, `index`, `workingTree`, `untracked`) back
 //! to its group. Nothing for an id no built-in Git group publishes.

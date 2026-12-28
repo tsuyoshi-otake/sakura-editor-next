@@ -3,6 +3,8 @@
 #include "pch.h"
 #include "senp/github/SenpGitHubToolExecutor.h"
 
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 
@@ -55,15 +57,15 @@ public:
 		std::shared_ptr<platform::process::IBoundedProcessOutputObserver> observer, HANDLE) override
 	{
 		m_arguments = arguments;
-		for (const auto& chunk : m_streamed) {
-			if (observer && !observer->OnOutput(EBoundedProcessStream::StandardOutput, chunk)) {
-				return { EBoundedProcessStatus::ObserverRejected, -1, {}, {} };
-			}
+		if (observer && !std::ranges::all_of(m_streamed, [&observer](const auto& chunk) {
+				return observer->OnOutput(EBoundedProcessStream::StandardOutput, chunk);
+			})) {
+			return { EBoundedProcessStatus::ObserverRejected, -1, {}, {} };
 		}
 		return { m_streamStatus, m_streamStatus == EBoundedProcessStatus::Succeeded ? 0 : 1, {}, {} };
 	}
 	void Revoke() noexcept override {}
-	void Set(std::string response)
+	void Set(const std::string& response)
 	{
 		m_outcome = { EBoundedProcessStatus::Succeeded, 0, Bytes(response), {} };
 	}
@@ -71,7 +73,8 @@ public:
 	{
 		m_streamStatus = status;
 		m_streamed.clear();
-		for (const auto& chunk : chunks) m_streamed.push_back(Bytes(chunk));
+		std::ranges::transform(chunks, std::back_inserter(m_streamed),
+			[](const auto& chunk) { return Bytes(chunk); });
 	}
 	[[nodiscard]] const std::vector<std::wstring>& Arguments() const noexcept { return m_arguments; }
 private:
@@ -164,9 +167,14 @@ private:
 		GhSelectedRepository(L"repo-identity-1", L"origin", L"github.com", L"owner", L"repo") };
 };
 
-ContributionOwnerIdentity Owner()
+struct OwnerValues final {
+	const std::wstring packageDigest = Digest();
+	const std::int64_t workspaceRevision = 2;
+	const std::int64_t accountGeneration = 1;
+};
+ContributionOwnerIdentity Owner(const OwnerValues& values = {})
 {
-	return { L"sakura.github-pull-requests", Digest(), 3, 2, 1 };
+	return { L"sakura.github-pull-requests", values.packageDigest, 3, values.workspaceRevision, values.accountGeneration };
 }
 
 SenpToolExecutionScope Scope()
@@ -351,7 +359,8 @@ TEST(SenpGitHubToolExecutor, AdmitsEveryShapeTheShippedExtensionsEmit)
 		// Every shape is ASCII by construction, so the trace narrows one code
 		// unit at a time rather than converting through a locale.
 		std::string named;
-		for (const auto character : expectation.Shape()) named.push_back(static_cast<char>(character));
+		std::ranges::transform(expectation.Shape(), std::back_inserter(named),
+			[](const auto& item) { return static_cast<char>(item); });
 		SCOPED_TRACE(named);
 		std::vector<effect::Field> arguments{ { L"shape", expectation.Shape() } };
 		if (!expectation.Id().empty()) arguments.push_back({ L"id", expectation.Id() });
@@ -576,7 +585,7 @@ TEST(SenpGitHubToolExecutor, AnswersTheAdoptedAccountGenerationWithoutAnExecutio
 	EXPECT_EQ(EControlSenpAccountState::Connected, response.AccountState());
 	// This is exactly the number a read's owner has to carry, which is why the
 	// editor has to be able to ask for it before it builds one.
-	EXPECT_EQ(Owner().accountGeneration, response.AccountGeneration());
+	EXPECT_EQ(Owner().AccountGeneration(), response.AccountGeneration());
 	EXPECT_EQ(EControlSenpRpcStatus::Succeeded, fixture.Executor().StartRead(Scope(), IssueList()));
 }
 
@@ -631,8 +640,7 @@ TEST(SenpGitHubToolExecutor, PublishesTheFailedProbeReasonWithoutAccountAuthorit
 TEST(SenpGitHubToolExecutor, RefusesAReadBeforeAnAccountOrWorkspaceExists)
 {
 	Fixture fixture;
-	auto unadoptedOwner = Owner();
-	unadoptedOwner.accountGeneration = 0;
+	const auto unadoptedOwner = Owner({ .accountGeneration = 0 });
 	const SenpToolExecutionScope unadopted(7, 1234, L"profile-1", unadoptedOwner);
 	EXPECT_EQ(EControlSenpRpcStatus::NotConnected,
 		fixture.Executor().StartRead(unadopted, IssueList()));
@@ -647,8 +655,7 @@ TEST(SenpGitHubToolExecutor, RefusesAReadBeforeAnAccountOrWorkspaceExists)
 TEST(SenpGitHubToolExecutor, RefusesAnOwnerWithoutAnArchiveDigest)
 {
 	Fixture fixture;
-	auto shortDigestOwner = Owner();
-	shortDigestOwner.packageDigest = L"sha256:ab";
+	const auto shortDigestOwner = Owner({ .packageDigest = L"sha256:ab" });
 	const SenpToolExecutionScope scope(7, 1234, L"profile-1", shortDigestOwner);
 	EXPECT_EQ(EControlSenpRpcStatus::InvalidRequest, fixture.Executor().StartRead(scope, IssueList()));
 }
@@ -726,8 +733,7 @@ TEST(SenpGitHubToolExecutor, CancellingAConnectionLeavesAnotherConnectionIntact)
 	// workspace-revision change reissues the owner, and the retired one's
 	// scope stays until the connection ends.
 	const auto scope = Scope();
-	auto olderOwner = Owner();
-	olderOwner.workspaceRevision = 1;
+	const auto olderOwner = Owner({ .workspaceRevision = 1 });
 	const SenpToolExecutionScope retired(7, 1234, L"profile-1", olderOwner);
 	const SenpToolExecutionScope other(8, 5678, L"profile-1", Owner());
 	const auto first = fixture.Fetch(scope, IssueList());
@@ -765,8 +771,7 @@ TEST(SenpGitHubToolExecutor, ReleasingAScopeDropsOnlyThatScopesWork)
 	const auto scope = Scope();
 	// A second owner on the same connection, and the same owner on another
 	// connection: ReleaseScope must leave both intact.
-	auto older = Owner();
-	older.workspaceRevision = 1;
+	const auto older = Owner({ .workspaceRevision = 1 });
 	const SenpToolExecutionScope sibling(7, 1234, L"profile-1", older);
 	const SenpToolExecutionScope foreign(8, 5678, L"profile-1", Owner());
 
@@ -835,8 +840,7 @@ TEST(SenpGitHubToolExecutor, ReclaimsAnIdleScopeBeforeRefusingANewOne)
 	// idle and must not count against the global scope cap.
 	for (std::int64_t index = 0;
 		index < static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes()); ++index) {
-		auto owner = Owner();
-		owner.workspaceRevision = 2 + index;
+		const auto owner = Owner({ .workspaceRevision = 2 + index });
 		const SenpToolExecutionScope scope(7, 1234, L"profile-1", owner);
 		const auto completed = fixture.Fetch(scope, IssueList());
 		ASSERT_TRUE(completed) << index;
@@ -848,8 +852,7 @@ TEST(SenpGitHubToolExecutor, ReclaimsAnIdleScopeBeforeRefusingANewOne)
 	}
 	// The next owner identity still gets a scope: the cap bounds live scopes,
 	// not how many identities a connection has ever seen.
-	auto owner = Owner();
-	owner.workspaceRevision = 2 + static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes());
+	const auto owner = Owner({ .workspaceRevision = 2 + static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes()) });
 	const SenpToolExecutionScope scope(7, 1234, L"profile-1", owner);
 	EXPECT_EQ(EControlSenpRpcStatus::Succeeded, fixture.Executor().StartRead(scope, IssueList()));
 }
@@ -861,14 +864,12 @@ TEST(SenpGitHubToolExecutor, ActiveScopesStillBoundTheGlobalCap)
 	// idle: the cap must still refuse once every slot holds real work.
 	for (std::int64_t index = 0;
 		index < static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes()); ++index) {
-		auto owner = Owner();
-		owner.workspaceRevision = 2 + index;
+		const auto owner = Owner({ .workspaceRevision = 2 + index });
 		const SenpToolExecutionScope scope(7, 1234, L"profile-1", owner);
 		const auto completed = fixture.Fetch(scope, IssueList());
 		ASSERT_TRUE(completed) << index;
 	}
-	auto owner = Owner();
-	owner.workspaceRevision = 2 + static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes());
+	const auto owner = Owner({ .workspaceRevision = 2 + static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes()) });
 	const SenpToolExecutionScope scope(7, 1234, L"profile-1", owner);
 	EXPECT_EQ(EControlSenpRpcStatus::ResourceExhausted,
 		fixture.Executor().StartRead(scope, IssueList()));
@@ -1095,21 +1096,20 @@ TEST(SenpGitHubToolExecutor, RetiringOwnersReleasesTheirScopesThroughTheBroker)
 				platform::controlipc::EControlIpcFlags::Request, requestId++, 7 },
 			fields.value_or(std::vector<std::uint8_t>{}) };
 		const auto result = session->HandleFrame(connection, frame);
-		if (result.responseFrames.size() != 1) return ControlSenpRpcResponse{};
+		if (result.ResponseFrames().size() != 1) return ControlSenpRpcResponse{};
 		const auto outer = platform::controlipc::DecodeControlIpcFields(
-			result.responseFrames.front().payload);
-		if (outer.outcome != platform::controlipc::EControlIpcFieldDecodeOutcome::Decoded
-			|| outer.fields.size() != 1) {
+			result.ResponseFrames().front().Payload());
+		if (outer.Outcome() != platform::controlipc::EControlIpcFieldDecodeOutcome::Decoded
+			|| outer.Fields().size() != 1) {
 			return ControlSenpRpcResponse{};
 		}
-		return platform::controlipc::DecodeControlSenpRpcResponse(outer.fields.front().value)
+		return platform::controlipc::DecodeControlSenpRpcResponse(outer.Fields().front().Value())
 			.value_or(ControlSenpRpcResponse{});
 	};
 
 	for (std::int64_t index = 0;
 		index <= static_cast<std::int64_t>(CSenpGitHubToolExecutor::MaximumScopes()); ++index) {
-		auto owner = Owner();
-		owner.workspaceRevision = 2 + index;
+		const auto owner = Owner({ .workspaceRevision = 2 + index });
 		const auto wireOwner = platform::controlipc::FromContributionOwner(owner);
 
 		ControlSenpRpcRequest issue;
@@ -1249,8 +1249,7 @@ TEST(SenpGitHubToolExecutor, RevokeAccountDropsOnlyTheSupersededGenerationsWork)
 	Fixture fixture;
 	fixture.Profiles().AddProfile(L"profile-2");
 	const auto ownerAt = [](const std::int64_t generation) {
-		auto owner = Owner();
-		owner.accountGeneration = generation;
+		const auto owner = Owner({ .accountGeneration = generation });
 		return owner;
 	};
 	const SenpToolExecutionScope first(7, 1234, L"profile-1", ownerAt(1));

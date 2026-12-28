@@ -18,6 +18,8 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
+#include "cxx/WindowMessage.hpp"
 #include "CKeyMacroMgr.h"
 #include "CMacro.h"
 #include "macro/CSMacroMgr.h"// 2002/2/10 aroka
@@ -29,32 +31,13 @@
 #include "CSelectLang.h"
 #include "mem/CNativeW.h"
 
-CKeyMacroMgr::CKeyMacroMgr()
-{
-	return;
-}
-
-CKeyMacroMgr::~CKeyMacroMgr()
-{
-	/* キーマクロのバッファをクリアする */
-	ClearAll();
-	return;
-}
+CKeyMacroMgr::CKeyMacroMgr() = default;
+CKeyMacroMgr::~CKeyMacroMgr() = default;
 
 /*! キーマクロのバッファをクリアする */
 void CKeyMacroMgr::ClearAll( void )
 {
-	CMacro* p = m_pTop;
-	CMacro* del_p;
-	while (p){
-		del_p = p;
-		p = p->GetNext();
-		delete del_p;
-	}
-//	m_nKeyMacroDataArrNum = 0;	2002.2.2 YAZAKI
-	m_pTop = nullptr;
-	m_pBot = nullptr;
-	return;
+	m_commands.clear();
 }
 
 /*! キーマクロのバッファにデータ追加
@@ -63,30 +46,13 @@ void CKeyMacroMgr::ClearAll( void )
 */
 void CKeyMacroMgr::Append(
 	EFunctionCode	nFuncID,
-	const LPARAM*	lParams,
-	CEditView*		pcEditView
+	const cxx::WindowMessage::Long*	lParams,
+	const CEditView*	pcEditView
 )
 {
-	CMacro* macro = new CMacro( nFuncID );
-	macro->AddLParam( lParams, pcEditView );
-	Append(macro);
-}
-
-/*! キーマクロのバッファにデータ追加
-	CMacroを指定して追加する版
-*/
-void CKeyMacroMgr::Append( CMacro* macro )
-{
-	if (m_pTop){
-		m_pBot->SetNext(macro);
-		m_pBot = macro;
-	}
-	else {
-		m_pTop = macro;
-		m_pBot = m_pTop;
-	}
-//	m_nKeyMacroDataArrNum++;	2002.2.2 YAZAKI
-	return;
+	CMacro command(nFuncID);
+	command.AddLParam(lParams, pcEditView);
+	m_commands.push_back(std::move(command));
 }
 
 /*! キーボードマクロの保存
@@ -103,10 +69,8 @@ BOOL CKeyMacroMgr::SaveKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath ) con
 	out.WriteF(LS(STR_ERR_DLGKEYMACMGR1));
 
 	//マクロ内容
-	CMacro* p = m_pTop;
-	while (p){
-		p->Save( hInstance, out );
-		p = p->GetNext();
+	for (const auto& command : m_commands) {
+		command.Save(hInstance, out);
 	}
 
 	out.Close();
@@ -121,17 +85,10 @@ BOOL CKeyMacroMgr::SaveKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath ) con
 */
 bool CKeyMacroMgr::ExecKeyMacro( CEditView* pcEditView, int flags ) const
 {
-	CMacro* p = m_pTop;
-	int macroflag = flags | FA_FROMMACRO;
-	bool bRet = true;
-	while (p){
-		if( !p->Exec(pcEditView, macroflag) ){
-			bRet = false;
-			break;
-		}
-		p = p->GetNext();
-	}
-	return bRet;
+	const int macroFlags = flags | FA_FROMMACRO;
+	return std::ranges::all_of(m_commands, [pcEditView, macroFlags](const CMacro& command) {
+		return command.Exec(pcEditView, macroFlags);
+	});
 }
 
 /*! キーボードマクロの読み込み
@@ -152,8 +109,6 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 	WCHAR	szFuncNameJapanese[256];
 	EFunctionCode	nFuncID;
 	int		i;
-	int		nBgn, nEnd;
-	CMacro* macro = nullptr;
 
 	//	Jun. 16, 2002 genta
 	m_nReady = true;	//	エラーがあればfalseになる
@@ -173,14 +128,14 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 				break;
 			}
 		}
-		nBgn = i;
+		const int nameStart = i;
 		//	Jun. 16, 2002 genta 空行を無視する
-		if( nBgn == nLineLen || szLine[nBgn] == L'\0' ){
+		if( nameStart == nLineLen || szLine[nameStart] == L'\0' ){
 			continue;
 		}
 		// コメント行の検出
 		//# パフォーマンス：'/'のときだけ２文字目をテスト
-		if( szLine[nBgn] == L'/' && nBgn + 1 < nLineLen && szLine[nBgn + 1] == L'/' ){
+		if( szLine[nameStart] == L'/' && nameStart + 1 < nLineLen && szLine[nameStart + 1] == L'/' ){
 			continue;
 		}
 
@@ -188,11 +143,10 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 		szFuncName[0]='\0';// 初期化
 		for( ; i < nLineLen; ++i ){
 			//# バッファオーバーランチェック
-			if( szLine[i] == L'(' && (i - nBgn)< int(std::size(szFuncName)) ){
-				wmemcpy( szFuncName, &szLine[nBgn], i - nBgn );
-				szFuncName[i - nBgn] = L'\0';
+			if( szLine[i] == L'(' && (i - nameStart)< int(std::size(szFuncName)) ){
+				wmemcpy( szFuncName, &szLine[nameStart], i - nameStart );
+				szFuncName[i - nameStart] = L'\0';
 				++i;
-				nBgn = i;
 				break;
 			}
 		}
@@ -202,7 +156,7 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 		//@@@ 2002.2.2 YAZAKI マクロをCSMacroMgrに統一
 		nFuncID = CSMacroMgr::GetFuncInfoByName( hInstance, szFuncName, szFuncNameJapanese );
 		if( -1 != nFuncID ){
-			macro = new CMacro( nFuncID );
+			CMacro macro(nFuncID);
 			// Jun. 16, 2002 genta プロトタイプチェック用に追加
 			int nArgs;
 			const MacroFuncInfo* mInfo= CSMacroMgr::GetFuncInfoByID( nFuncID );
@@ -223,14 +177,7 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 					);
 					m_nReady = false;
 				}
-				VARTYPE type = VT_EMPTY;
-				if( nArgs < 4 ){
-					type = mInfo->m_varArguments[nArgs];
-				}else{
-					if(  mInfo->m_pData && nArgs < mInfo->m_pData->m_nArgMinSize ){
-						type = mInfo->m_pData->m_pVarArgEx[nArgs - 4];
-					}
-				}
+				const VARTYPE type = mInfo->DeclaredArgumentType(nArgs);
 
 				//	Skip Space
 				while( szLine[i] == L' ' || szLine[i] == L'\t' )
@@ -258,7 +205,8 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 					}
 					WCHAR cQuote = szLine[i];
 					++i;
-					nBgn = nEnd = i;	//	nBgnは引数の先頭の文字
+					const int nBgn = i;	//	nBgnは引数の先頭の文字
+					int nEnd = i;
 					//	Jun. 16, 2002 genta
 					//	行末の検出のため，ループ回数を1増やした
 					for( ; i <= nLineLen; ++i ){		//	最後の文字+1までスキャン
@@ -320,7 +268,7 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 								nBegin = k;
 								if( 0 < k - n - 2 ){
 									wchar_t hex[5];
-									wcsncpy( hex, &p[n+2], k - n - 2 );
+									wmemcpy( hex, &p[n+2], k - n - 2 );
 									hex[k - n - 2] = L'\0';
 									wchar_t* pEnd = nullptr;
 									wchar_t c = static_cast<wchar_t>(wcstol(hex, &pEnd, 16));
@@ -337,7 +285,7 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 						}
 					}
 					cmemWork.Replace( L"\\\1", L"\\" ); // 一時置換を\に戻す(最後でないといけない)
-					macro->AddStringParam( cmemWork.GetStringPtr(), cmemWork.GetStringLength() );	//	引数を文字列として追加
+					macro.AddStringParam( cmemWork.GetStringPtr(), cmemWork.GetStringLength() );	//	引数を文字列として追加
 				}
  				else if ( Is09(szLine[i]) || szLine[i] == L'-' ){	//	数字で始まったら数字列だ(-記号も含む)。
 					// Jun. 16, 2002 genta プロトタイプチェック
@@ -357,7 +305,8 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 						m_nReady = false;
 						break;
 					}
-					nBgn = nEnd = i;	//	nBgnは引数の先頭の文字
+					const int nBgn = i;	//	nBgnは引数の先頭の文字
+					int nEnd = i;
 					//	行末の検出のため，ループ回数を1増やした
 					for( i = nBgn + 1; i <= nLineLen; ++i ){		//	最後の文字+1までスキャン
 						if( Is09(szLine[i]) ){	// まだ数値
@@ -377,7 +326,7 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 					//	数字の中にquotationは入っていないよ
 					//cmemWork.Replace( L"\\\'", L"\'" );
 					//cmemWork.Replace( L"\\\\", L"\\" );
-					macro->AddIntParam( _wtoi(cmemWork.GetStringPtr()) );	//	引数を数字として追加
+					macro.AddIntParam( _wtoi(cmemWork.GetStringPtr()) );	//	引数を数字として追加
 				}
 				//	Jun. 16, 2002 genta
 				else if( szLine[i] == L')' ){
@@ -387,7 +336,6 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 				else {
 					//	Parse Error:文法エラーっぽい。
 					//	Jun. 16, 2002 genta
-					nBgn = nEnd = i;
 					::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, MACRO_ERROR_TITLE,
 						LS(STR_ERR_DLGKEYMACMGR7), line, i + 1 );
 					m_nReady = false;
@@ -406,12 +354,10 @@ BOOL CKeyMacroMgr::LoadKeyMacro( HINSTANCE hInstance, const WCHAR* pszPath )
 			}
 			//	Jun. 16, 2002 genta
 			if( !m_nReady ){
-				//	どこかでエラーがあったらしい
-				delete macro;
 				break;
 			}
 			/* キーマクロのバッファにデータ追加 */
-			Append( macro );
+			m_commands.push_back(std::move(macro));
 		}
 		else {
 			::MYMESSAGEBOX( nullptr, MB_OK | MB_ICONSTOP | MB_TOPMOST, MACRO_ERROR_TITLE,
@@ -457,10 +403,10 @@ BOOL CKeyMacroMgr::LoadKeyMacroStr( HINSTANCE hInstance, const WCHAR* pszCode )
 	@date 2004-01-31 genta RegisterExtの廃止のためRegisterCreatorに置き換え
 		そのため，過ったオブジェクト生成を行わないために拡張子チェックは必須．
 */
-CMacroManagerBase* CKeyMacroMgr::Creator(const WCHAR* ext)
+std::unique_ptr<CMacroManagerBase> CKeyMacroMgr::Creator(const WCHAR* ext)
 {
 	if( wcscmp( ext, L"mac" ) == 0 ){
-		return new CKeyMacroMgr;
+		return std::make_unique<CKeyMacroMgr>();
 	}
 	return nullptr;
 }

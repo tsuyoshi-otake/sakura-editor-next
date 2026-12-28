@@ -243,6 +243,33 @@ files over 2 MiB, decoding errors and NUL-containing data. Hitting a scan,
 result or frame size cap returns partial results with `truncated=true`.
 A timeout or unresolved version conflict is an error.
 
+### Version-pinned candidates for Windows search
+
+The alternative `search` request has exactly these flat fields.
+
+| Field | Value |
+| --- | --- |
+| `mode` | `nativeCandidates` |
+| `folder` | A root-relative Linux directory, empty for the root. No `.git` component. |
+| `recursive` | Whether to descend below that directory. |
+| `include`, `exclude`, `excludeFolders` | Empty string or up to 32 LF-separated basename masks per field. Each mask has 1–255 UTF-16 units. No slash, backslash, NUL or line break. Case-sensitive `*` and `?` are the only wildcards. |
+| `encoding` | `auto`, `utf8`, `utf16le`, `utf16be` or explicit `cp932`. |
+
+The reply is `{files,skipped,truncated}`. Each entry contains only `path`,
+`size` and `version`. The same safe walk, 10-second scan deadline, 16,384
+entry limit, 64 MiB cumulative scan budget, 2 MiB per file and frame cap
+apply. UTF-16 requires a BOM. Auto never guesses a legacy code page. The
+CP932 mode excludes BOM-marked Unicode and NUL-containing files. Windows
+checks lossless round trips before accepting any decoded text.
+
+The client validates the scope, versions, sizes and uniqueness. It then
+reads one candidate at a time using the pinned read API. Windows runs the
+native expression and replacement engine on the decoded input. Neither
+the expression nor replacement text travels in this request. No result
+from a partial scan or a search over 256 hits can authorize publication.
+The write path independently reads the same version and replays the exact
+ordered selection before staging. Cancellation never retries a submitted save.
+
 ### Isolated Git operations
 
 | Method | Parameters | Result |

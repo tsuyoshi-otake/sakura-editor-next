@@ -24,6 +24,7 @@
 
 #include "StdAfx.h"
 #include "CViewCommander.h"
+#include "cxx/WindowMessage.hpp"
 #include "CViewCommander_inline.h"
 
 #include "dlg/CDlgCancel.h"// 2002/2/8 hor
@@ -60,7 +61,7 @@ void CViewCommander::Command_SEARCH_DIALOG( void )
 	}
 	/* 検索ダイアログの表示 */
 	if( nullptr == GetEditWindow()->m_cDlgFind.GetHwnd() ){
-		GetEditWindow()->m_cDlgFind.DoModeless( G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)&GetEditWindow()->GetActiveView() );
+		GetEditWindow()->m_cDlgFind.DoModeless(G_AppInstance(), m_pCommanderView->GetHwnd(), GetEditWindow()->GetActiveView());
 	}
 	else{
 		/* アクティブにする */
@@ -79,7 +80,7 @@ void CViewCommander::Command_SEARCH_NEXT(
 	bool			bChangeCurRegexp,
 	bool			bRedraw,
 	bool			bReplaceAll,
-	HWND			hwndParent,
+	cxx::WindowMessage::Handle hwndParent,
 	const WCHAR*	pszNotFoundMessage,
 	CLogicRange*	pcSelectLogic		//!< [out] 選択範囲のロジック版。マッチ範囲を返す。すべて置換/高速モードで使用
 )
@@ -203,14 +204,14 @@ re_do:;
 			nIdx,							// 検索開始データ位置
 			SEARCH_FORWARD,					// 前方検索
 			&sRangeA,						// マッチレイアウト範囲
-			m_pCommanderView->m_sSearchPattern
+			m_pCommanderView->CurrentSearchPattern()
 		);
 	}else{
 		nSearchResult = CSearchAgent(&GetDocument()->m_cDocLineMgr).SearchWord(
 			CLogicPoint(nIdx, nLineNumLogic),
 			SEARCH_FORWARD,					// 前方検索
 			pcSelectLogic,
-			m_pCommanderView->m_sSearchPattern
+			m_pCommanderView->CurrentSearchPattern()
 		);
 	}
 	if( nSearchResult ){
@@ -247,7 +248,7 @@ re_do:;
 		if ( !bReplaceAll ) m_pCommanderView->AddCurrentLineToHistory();	// 2002.02.16 hor すべて置換のときは不要
 		if( nullptr == pcSelectLogic ){
 			GetCaret().MoveCursor( sRangeA.GetFrom(), bRedraw );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}else{
 			GetCaret().MoveCursorFastMode( pcSelectLogic->GetFrom() );
 		}
@@ -266,7 +267,7 @@ re_do:;
 
 			/* カーソル移動 */
 			GetCaret().MoveCursor( sRangeA.GetFrom(), bRedraw );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 
 			if( bRedraw ){
 				/* 選択領域描画 */
@@ -285,7 +286,7 @@ re_do:;
 
 end_of_func:;
 // From Here 2002.01.26 hor 先頭（末尾）から再検索
-	if(GetDllShareData().m_Common.m_sSearch.m_bSearchAll){
+	if(m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll){
 		if(!bFound	&&		// 見つからなかった
 			bRedo	&&		// 最初の検索
 			!bReplaceAll	// 全て置換の実行中じゃない
@@ -331,7 +332,7 @@ end_of_func:;
 }
 
 /* 前を検索 */
-void CViewCommander::Command_SEARCH_PREV( bool bReDraw, HWND hwndParent )
+void CViewCommander::Command_SEARCH_PREV( bool bReDraw, cxx::WindowMessage::Handle hwndParent )
 {
 	bool		bSelecting;
 	bool		bSelectingLock_Old = false;
@@ -382,7 +383,7 @@ void CViewCommander::Command_SEARCH_PREV( bool bReDraw, HWND hwndParent )
 	if( nullptr == pcLayout ){
 		// pcLayoutはNULLとなるのは、[EOF]から前検索した場合
 		// １行前に移動する処理
-		nLineNum--;
+		--nLineNum;
 		if( nLineNum < 0 ){
 			goto end_of_func;
 		}
@@ -408,7 +409,7 @@ re_do:;							//	hor
 		nIdx,									// 検索開始データ位置
 		SEARCH_BACKWARD,						// 後方検索
 		&sRangeA,								// マッチレイアウト範囲
-		m_pCommanderView->m_sSearchPattern
+		m_pCommanderView->CurrentSearchPattern()
 	) ){
 		if( bSelecting ){
 			/* 現在のカーソル位置によって選択範囲を変更 */
@@ -428,7 +429,7 @@ re_do:;							//	hor
 		//	Sep. 8, 2000 genta
 		m_pCommanderView->AddCurrentLineToHistory();
 		GetCaret().MoveCursor( sRangeA.GetFrom(), bReDraw );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 		bFound = TRUE;
 	}else{
 		if( bSelecting ){
@@ -439,7 +440,7 @@ re_do:;							//	hor
 
 			/* カーソル移動 */
 			GetCaret().MoveCursor( sRangeA.GetFrom(), bReDraw );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 			/* 選択領域描画 */
 			m_pCommanderView->GetSelectionInfo().DrawSelectArea();
 		}else{
@@ -450,7 +451,7 @@ re_do:;							//	hor
 	}
 end_of_func:;
 // From Here 2002.01.26 hor 先頭（末尾）から再検索
-	if(GetDllShareData().m_Common.m_sSearch.m_bSearchAll){
+	if(m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll){
 		if(!bFound	&&	// 見つからなかった
 			bRedo		// 最初の検索
 		){
@@ -497,9 +498,9 @@ void CViewCommander::Command_REPLACE_DIALOG( void )
 	if( 0 < cmemCurText.GetStringLength() ){
 		GetEditWindow()->m_cDlgReplace.m_strText = cmemCurText.GetStringPtr();
 	}
-	if( 0 < GetDllShareData().m_sSearchKeywords.m_aReplaceKeys.size() ){
-		if( GetEditWindow()->m_cDlgReplace.m_nReplaceKeySequence < GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence ){
-			GetEditWindow()->m_cDlgReplace.m_strText2 = GetDllShareData().m_sSearchKeywords.m_aReplaceKeys[0];	// 2006.08.23 ryoji 前回の置換後文字列を引き継ぐ
+	if( 0 < GetEditWindow()->GetShareData()->SearchHistory().m_aReplaceKeys.size() ){
+		if( GetEditWindow()->m_cDlgReplace.m_nReplaceKeySequence < m_pCommanderView->ViewSettings().m_sSearch.m_nReplaceKeySequence ){
+			GetEditWindow()->m_cDlgReplace.m_strText2 = GetEditWindow()->GetShareData()->SearchHistory().m_aReplaceKeys[0];	// 2006.08.23 ryoji 前回の置換後文字列を引き継ぐ
 		}
 	}
 	
@@ -516,7 +517,7 @@ void CViewCommander::Command_REPLACE_DIALOG( void )
 	/* 置換ダイアログの表示 */
 	//	From Here Jul. 2, 2001 genta 置換ウィンドウの2重開きを抑止
 	if( !::IsWindow( GetEditWindow()->m_cDlgReplace.GetHwnd() ) ){
-		GetEditWindow()->m_cDlgReplace.DoModeless( G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)m_pCommanderView, bSelected );
+		GetEditWindow()->m_cDlgReplace.DoModeless(G_AppInstance(), m_pCommanderView->GetHwnd(), *m_pCommanderView, bSelected);
 	}
 	else {
 		/* アクティブにする */
@@ -533,7 +534,7 @@ void CViewCommander::Command_REPLACE_DIALOG( void )
 	@date 2003.05.17 かろと 長さ０マッチの無限置換回避など
 	@date 2011.12.18 Moca オプション・検索キーをDllShareDataからm_cDlgReplace/EditViewベースに変更。文字列長制限の撤廃
 */
-void CViewCommander::Command_REPLACE( HWND hwndParent )
+void CViewCommander::Command_REPLACE( cxx::WindowMessage::Handle hwndParent )
 {
 	// m_sSearchOption選択のための先に適用
 	if( !m_pCommanderView->ChangeCurRegexp(false) ){
@@ -588,8 +589,8 @@ void CViewCommander::Command_REPLACE( HWND hwndParent )
 	/* 次を検索 */
 	Command_SEARCH_NEXT( true, true, false, hwndParent, nullptr );
 
-	BOOL	bRegularExp = m_pCommanderView->m_sCurSearchOption.bRegularExp;
-	int 	nFlag       = m_pCommanderView->m_sCurSearchOption.bLoHiCase ? 0x01 : 0x00;
+	BOOL	bRegularExp = m_pCommanderView->m_sCurSearchOption.UsesRegex();
+	int 	nFlag       = m_pCommanderView->m_sCurSearchOption.MatchCase() ? 0x01 : 0x00;
 
 	/* テキストが選択されているか */
 	if( m_pCommanderView->GetSelectionInfo().IsTextSelected() ){
@@ -617,13 +618,13 @@ void CViewCommander::Command_REPLACE( HWND hwndParent )
 			lineHome.x = CLogicXInt(0); // 行頭
 			CLayoutRange selectFix;
 			GetDocument()->m_cLayoutMgr.LogicToLayout(lineHome, selectFix.GetFromPointer());
-			lineHome.y++; // 次行の行頭
+			++lineHome.y; // 次行の行頭
 			GetDocument()->m_cLayoutMgr.LogicToLayout(lineHome, selectFix.GetToPointer());
 			GetCaret().GetAdjustCursorPos(selectFix.GetToPointer());
 			m_pCommanderView->GetSelectionInfo().SetSelectArea(selectFix);
 			m_pCommanderView->GetSelectionInfo().DrawSelectArea();
 			GetCaret().MoveCursor(selectFix.GetFrom(), false);
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 		/* コマンドコードによる処理振り分け */
 		/* テキストを貼り付け */
@@ -631,7 +632,7 @@ void CViewCommander::Command_REPLACE( HWND hwndParent )
 			Command_PASTE(0);
 		} else if( nReplaceTarget == 3 ){
 			// 行削除
-			Command_INSTEXT( false, L"", CLogicInt(0), TRUE );
+			Command_INSTEXT(false, { L"", CLogicInt(0) });
 		} else if ( bRegularExp ) { /* 検索／置換  1==正規表現 */
 			// 先読みに対応するために物理行末までを使うように変更 2005/03/27 かろと
 			// 2002/01/19 novice 正規表現による文字列置換
@@ -695,11 +696,11 @@ void CViewCommander::Command_REPLACE( HWND hwndParent )
 					m_pCommanderView->GetSelectionInfo().SetSelectionRangeTo(newSelectionTo);
 				}
 				// 置換後文字列への書き換え(行末から検索文字列末尾までの文字を除く)
-				Command_INSTEXT( false, cRegexp.GetString(), cRegexp.GetStringLen() - colDiff, TRUE );
+				Command_INSTEXT(false, { cRegexp.GetString(), cRegexp.GetStringLen() - colDiff });
 				// To Here Jun. 6, 2005 かろと
 			}
 		}else{
-			Command_INSTEXT( false, cMemRepKey.GetStringPtr(), cMemRepKey.GetStringLength(), TRUE );
+			Command_INSTEXT(false, { cMemRepKey.GetStringPtr(), cMemRepKey.GetStringLength() });
 		}
 
 		// 挿入後の検索開始位置を調整
@@ -738,7 +739,7 @@ void CViewCommander::Command_REPLACE_ALL()
 	//2002.02.10 hor
 	BOOL nPaste			= GetEditWindow()->m_cDlgReplace.m_nPaste;
 	BOOL nReplaceTarget	= GetEditWindow()->m_cDlgReplace.m_nReplaceTarget;
-	BOOL bRegularExp	= m_pCommanderView->m_sCurSearchOption.bRegularExp;
+	BOOL bRegularExp	= m_pCommanderView->m_sCurSearchOption.UsesRegex();
 	BOOL bSelectedArea	= GetEditWindow()->m_cDlgReplace.m_bSelectedArea;
 	BOOL bConsecutiveAll = GetEditWindow()->m_cDlgReplace.m_bConsecutiveAll;	/* 「すべて置換」は置換の繰返し */	// 2007.01.16 ryoji
 	if( nPaste && nReplaceTarget == 3 ){
@@ -789,7 +790,7 @@ void CViewCommander::Command_REPLACE_ALL()
 
 	/* 進捗表示&中止ダイアログの作成 */
 	CDlgCancel	cDlgCancel;
-	HWND		hwndCancel = cDlgCancel.DoModeless( G_AppInstance(), m_pCommanderView->GetHwnd(), IDD_REPLACERUNNING );
+	const auto hwndCancel = cDlgCancel.DoModeless( G_AppInstance(), m_pCommanderView->GetHwnd(), IDD_REPLACERUNNING );
 	::EnableWindow( m_pCommanderView->GetHwnd(), FALSE );
 	::EnableWindow( ::GetParent( m_pCommanderView->GetHwnd() ), FALSE );
 	::EnableWindow( ::GetParent( ::GetParent( m_pCommanderView->GetHwnd() ) ), FALSE );
@@ -803,7 +804,7 @@ void CViewCommander::Command_REPLACE_ALL()
 	//>> 2002/03/26 Azumaiya
 
 	/* プログレスバー初期化 */
-	HWND		hwndProgress = ::GetDlgItem( hwndCancel, IDC_PROGRESS_REPLACE );
+	const auto hwndProgress = ::GetDlgItem( hwndCancel, IDC_PROGRESS_REPLACE );
 	ApiWrap::Progress_SetRange( hwndProgress, 0, nAllLineNum + 1 );
 	int			nNewPos = 0;
 	int			nOldPos = -1;
@@ -811,10 +812,13 @@ void CViewCommander::Command_REPLACE_ALL()
 
 	/* 置換個数初期化 */
 	int			nReplaceNum = 0;
-	HWND		hwndStatic = ::GetDlgItem( hwndCancel, IDC_STATIC_KENSUU );
-	WCHAR szLabel[64];
-	_itow( nReplaceNum, szLabel, 10 );
-	::SendMessage( hwndStatic, WM_SETTEXT, 0, (LPARAM)szLabel );
+	const auto hwndStatic = ::GetDlgItem( hwndCancel, IDC_STATIC_KENSUU );
+	const auto showReplacementCount = [hwndStatic](int count) {
+		WCHAR label[64];
+		_itow_s(count, label, std::size(label), 10);
+		ApiWrap::Wnd_SetText(hwndStatic, label);
+	};
+	showReplacementCount(nReplaceNum);
 
 	CLayoutRange sRangeA;	//選択範囲
 	CLogicPoint ptColLineP;
@@ -870,7 +874,7 @@ void CViewCommander::Command_REPLACE_ALL()
 	if( nPaste != 0 )
 	{
 		// クリップボードからデータを取得。
-		if ( !m_pCommanderView->MyGetClipboardData( cmemClip, &bColumnSelect, GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste? &bLineSelect: nullptr ) )
+		if ( !m_pCommanderView->MyGetClipboardData( cmemClip, &bColumnSelect, m_pCommanderView->ViewSettings().m_sEdit.m_bEnableLineModePaste? &bLineSelect: nullptr ) )
 		{
 			ErrorBeep();
 			m_pCommanderView->SetDrawSwitch(bDrawSwitchOld);
@@ -882,7 +886,7 @@ void CViewCommander::Command_REPLACE_ALL()
 		}
 
 		// 矩形貼り付けが許可されていて、クリップボードのデータが矩形選択のとき。
-		if ( GetDllShareData().m_Common.m_sEdit.m_bAutoColumnPaste && bColumnSelect )
+		if ( m_pCommanderView->ViewSettings().m_sEdit.m_bAutoColumnPaste && bColumnSelect )
 		{
 			// マウスによる範囲選択中
 			if( m_pCommanderView->GetSelectionInfo().IsMouseSelecting() )
@@ -896,7 +900,7 @@ void CViewCommander::Command_REPLACE_ALL()
 			}
 
 			// 現在のフォントは固定幅フォントである
-			if( !GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH )
+			if( !m_pCommanderView->ViewSettings().m_sView.m_bFontIs_FIXED_PITCH )
 			{
 				m_pCommanderView->SetDrawSwitch(bDrawSwitchOld);
 				::EnableWindow( m_pCommanderView->GetHwnd(), TRUE );
@@ -923,27 +927,25 @@ void CViewCommander::Command_REPLACE_ALL()
 	// 行コピー（MSDEVLineSelect形式）のテキストで末尾が改行になっていなければ改行を追加する
 	// ※レイアウト折り返しの行コピーだった場合は末尾が改行になっていない
 	if( bLineSelect ){
-		if( !WCODE::IsLineDelimiter(szREPLACEKEY[nREPLACEKEY - 1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+		if( !WCODE::IsLineDelimiter(szREPLACEKEY[nREPLACEKEY - 1], m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol) ){
 			cmemClip.AppendString(GetDocument()->m_cDocEditor.GetNewLineCode().GetValue2());
 			nREPLACEKEY = cmemClip.GetStringLength();
 			szREPLACEKEY = cmemClip.GetStringPtr();
 		}
 	}
 
-	if( GetDllShareData().m_Common.m_sEdit.m_bConvertEOLPaste ){
+	if( m_pCommanderView->ViewSettings().m_sEdit.m_bConvertEOLPaste ){
 		auto nConvertedTextLen = ConvertEol(szREPLACEKEY, nREPLACEKEY, nullptr);
-		wchar_t	*pszConvertedText = new wchar_t[nConvertedTextLen];
-		ConvertEol(szREPLACEKEY, nREPLACEKEY, pszConvertedText);
-		cmemClip.SetString(pszConvertedText, nConvertedTextLen);
+		auto pszConvertedText = std::make_unique_for_overwrite<wchar_t[]>(nConvertedTextLen);
+		ConvertEol(szREPLACEKEY, nREPLACEKEY, pszConvertedText.get());
+		cmemClip.SetString(pszConvertedText.get(), nConvertedTextLen);
 		nREPLACEKEY = cmemClip.GetStringLength();
 		szREPLACEKEY = cmemClip.GetStringPtr();
-		delete [] pszConvertedText;
 	}
 
 	// 取得にステップがかかりそうな変数などを、一時変数化する。
 	// とはいえ、これらの操作をすることによって得をするクロック数は合わせても 1 ループで数十だと思います。
 	// 数百クロック毎ループのオーダーから考えてもそんなに得はしないように思いますけど・・・。
-	BOOL &bCANCEL = cDlgCancel.m_bCANCEL;
 	CDocLineMgr& rDocLineMgr = GetDocument()->m_cDocLineMgr;
 	CLayoutMgr& rLayoutMgr = GetDocument()->m_cLayoutMgr;
 
@@ -976,7 +978,7 @@ void CViewCommander::Command_REPLACE_ALL()
 			cMemRepKey2 = std::move(cmemClip);
 		}
 		// 正規表現オプションの設定2006.04.01 かろと
-		int nFlag = (m_pCommanderView->m_sCurSearchOption.bLoHiCase ? CBregexp::optCaseSensitive : CBregexp::optNothing);
+		int nFlag = (m_pCommanderView->m_sCurSearchOption.MatchCase() ? CBregexp::optCaseSensitive : CBregexp::optNothing);
 		nFlag |= (bConsecutiveAll ? CBregexp::optNothing : CBregexp::optGlobal);	// 2007.01.16 ryoji
 		cRegexp.Compile(m_pCommanderView->m_strCurSearchKey.c_str(), cMemRepKey2.GetStringPtr(), nFlag);
 	}
@@ -996,7 +998,7 @@ void CViewCommander::Command_REPLACE_ALL()
 		|| ( bFastMode && cSelectLogic.IsValid() ) )
 	{
 		/* キャンセルされたか */
-		if( bCANCEL )
+		if (cDlgCancel.IsCanceled())
 		{
 			break;
 		}
@@ -1037,8 +1039,7 @@ void CViewCommander::Command_REPLACE_ALL()
 				ApiWrap::Progress_SetPos( hwndProgress, nNewPos );
 				nOldPos = nNewPos;
 			}
-			_itow( nReplaceNum, szLabel, 10 );
-			::SendMessage( hwndStatic, WM_SETTEXT, 0, (LPARAM)szLabel );
+			showReplacementCount(nReplaceNum);
 		}
 
 		// From Here 2001.12.03 hor
@@ -1216,7 +1217,7 @@ void CViewCommander::Command_REPLACE_ALL()
 				lineHome.x = CLogicXInt(0); // 行頭
 				CLayoutRange selectFix;
 				GetDocument()->m_cLayoutMgr.LogicToLayout(lineHome, selectFix.GetFromPointer());
-				lineHome.y++; // 次行の行頭
+				++lineHome.y; // 次行の行頭
 				GetDocument()->m_cLayoutMgr.LogicToLayout(lineHome, selectFix.GetToPointer());
 				GetCaret().GetAdjustCursorPos(selectFix.GetToPointer());
 				m_pCommanderView->GetSelectionInfo().SetSelectArea(selectFix);
@@ -1234,7 +1235,7 @@ void CViewCommander::Command_REPLACE_ALL()
 				** →m_nSelectXXXが-1の時に m_pCommanderView->ReplaceData_CEditViewを直接たたくと動作不良となるため
 				**   直接たたくのやめた。2003.05.18 by かろと
 				*/
-				Command_INSTEXT( false, szREPLACEKEY, nREPLACEKEY, TRUE, bLineSelect );
+				Command_INSTEXT(false, { szREPLACEKEY, static_cast<ptrdiff_t>(nREPLACEKEY), bLineSelect });
 			}
 			else
 			{
@@ -1247,7 +1248,7 @@ void CViewCommander::Command_REPLACE_ALL()
 			++nReplaceNum;
 		}
 		else if( nReplaceTarget == 3 ){
-			Command_INSTEXT( false, L"", CLogicInt(0), true, false, bFastMode, bFastMode ? &cSelectLogic : nullptr );
+			Command_INSTEXT(false, { L"", CLogicInt(0), false, bFastMode ? &cSelectLogic : nullptr });
 			++nReplaceNum;
 		}
 		// 2002/01/19 novice 正規表現による文字列置換
@@ -1345,7 +1346,7 @@ void CViewCommander::Command_REPLACE_ALL()
 				}
 
 				// 置換後文字列への書き換え(行末から検索文字列末尾までの文字を除く)
-				Command_INSTEXT( false, cRegexp.GetString(), cRegexp.GetStringLen() - exTail, true, false, bFastMode, bFastMode ? &cSelectLogic : nullptr );
+				Command_INSTEXT(false, { cRegexp.GetString(), cRegexp.GetStringLen() - exTail, false, bFastMode ? &cSelectLogic : nullptr });
 				// To Here Jun. 6, 2005 かろと
 			}
 		}
@@ -1354,7 +1355,7 @@ void CViewCommander::Command_REPLACE_ALL()
 			/* 本当は元コードを使うべきなんでしょうが、無駄な処理を避けるために直接たたく。
 			** →m_nSelectXXXが-1の時に m_pCommanderView->ReplaceData_CEditViewを直接たたくと動作不良となるため直接たたくのやめた。2003.05.18 かろと
 			*/
-			Command_INSTEXT( false, szREPLACEKEY, nREPLACEKEY, true, false, bFastMode, bFastMode ? &cSelectLogic : nullptr );
+			Command_INSTEXT(false, { szREPLACEKEY, static_cast<ptrdiff_t>(nREPLACEKEY), false, bFastMode ? &cSelectLogic : nullptr });
 			++nReplaceNum;
 		}
 
@@ -1453,12 +1454,11 @@ void CViewCommander::Command_REPLACE_ALL()
 		}
 		rLayoutMgr.LogicToLayout( ptLastLogic, &ptLast );
 		GetCaret().MoveCursor( ptLast, true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();	// 2009.07.25 ryoji
+		GetCaret().RememberCurrentColumn();	// 2009.07.25 ryoji
 	}
 	//>> 2002/03/26 Azumaiya
 
-	_itow( nReplaceNum, szLabel, 10 );
-	::SendMessage( hwndStatic, WM_SETTEXT, 0, (LPARAM)szLabel );
+	showReplacementCount(nReplaceNum);
 
 	if( !cDlgCancel.IsCanceled() ){
 		nNewPos = nAllLineNum;
@@ -1505,7 +1505,7 @@ void CViewCommander::Command_REPLACE_ALL()
 			m_pCommanderView->GetSelectionInfo().SetSelectArea( sRangeA );	// 2009.07.25 ryoji
 		}
 		GetCaret().MoveCursor( sRangeA.GetTo(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();	// 2009.07.25 ryoji
+		GetCaret().RememberCurrentColumn();	// 2009.07.25 ryoji
 	}
 	// To Here 2001.12.03 hor
 
@@ -1529,18 +1529,17 @@ void CViewCommander::Command_SEARCH_CLEARMARK( void )
 		m_pCommanderView->GetCurrentTextForSearch( cmemCurText, false );
 
 		m_pCommanderView->m_strCurSearchKey = cmemCurText.GetStringPtr();
-		if( m_pCommanderView->m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence ){
-			m_pCommanderView->m_sCurSearchOption = GetDllShareData().m_Common.m_sSearch.m_sSearchOption;
+		if( m_pCommanderView->m_nCurSearchKeySequence < m_pCommanderView->ViewSettings().m_sSearch.m_nSearchKeySequence ){
+			m_pCommanderView->m_sCurSearchOption = m_pCommanderView->ViewSettings().m_sSearch.m_sSearchOption;
 		}
-		m_pCommanderView->m_sCurSearchOption.bRegularExp = false;		//正規表現使わない
-		m_pCommanderView->m_sCurSearchOption.bWordOnly = false;		//単語で検索しない
+		m_pCommanderView->m_sCurSearchOption = m_pCommanderView->m_sCurSearchOption.AsLiteral();
 
 		// 共有データへ登録
 		if( cmemCurText.GetStringLength() < _MAX_PATH ){
 			CSearchKeywordManager().AddToSearchKeyArr( cmemCurText.GetStringPtr() );
-			GetDllShareData().m_Common.m_sSearch.m_sSearchOption = m_pCommanderView->m_sCurSearchOption;
+			GetEditWindow()->GetShareData()->EditCommonSettings().m_sSearch.m_sSearchOption = m_pCommanderView->m_sCurSearchOption;
 		}
-		m_pCommanderView->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+		m_pCommanderView->m_nCurSearchKeySequence = m_pCommanderView->ViewSettings().m_sSearch.m_nSearchKeySequence;
 		m_pCommanderView->m_bCurSearchUpdate = true;
 
 		m_pCommanderView->ChangeCurRegexp(false); // 2002.11.11 Moca 正規表現で検索した後，色分けができていなかった

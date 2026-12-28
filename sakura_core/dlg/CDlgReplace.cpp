@@ -20,6 +20,7 @@
 #include "StdAfx.h"
 #include "dlg/CDlgReplace.h"
 #include "view/CEditView.h"
+#include "doc/CEditDoc.h"
 #include "util/shell.h"
 #include "util/window.h"
 #include "apiwrap/StdApi.h"
@@ -59,6 +60,8 @@ const DWORD p_helpids[] = {	//11900
 };	//@@@ 2002.01.07 add end MIK
 
 CDlgReplace::CDlgReplace()
+	: m_nReplaceKeySequence(0)
+	, m_bNOTIFYNOTFOUND(TRUE)
 {
 	m_sSearchOption.Reset();	// 検索オプション
 	m_bConsecutiveAll = FALSE;	// 「すべて置換」は置換の繰返し	// 2007.01.16 ryoji
@@ -75,49 +78,45 @@ CDlgReplace::CDlgReplace()
 
 	@date 2013.03.24 novice 新規作成
 */
-BOOL CDlgReplace::OnCbnDropDown( HWND hwndCtl, int wID )
+BOOL CDlgReplace::OnCbnDropDown(ControlSource control)
 {
-	switch( wID ){
+	switch( control.id ){
 	case IDC_COMBO_TEXT:
-		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aSearchKeys.size();
+		if ( ::SendMessage(control.sender, CB_GETCOUNT, 0L, 0L) == 0) {
+			int nSize = m_pShareData->SearchHistory().m_aSearchKeys.size();
 			for (int i = 0; i < nSize; ++i) {
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aSearchKeys[i] );
+				ApiWrap::Combo_AddString( control.sender, m_pShareData->SearchHistory().m_aSearchKeys[i] );
 			}
 		}
 		break;
 	case IDC_COMBO_TEXT2:
-		if ( ::SendMessage(hwndCtl, CB_GETCOUNT, 0L, 0L) == 0) {
-			int nSize = m_pShareData->m_sSearchKeywords.m_aReplaceKeys.size();
+		if ( ::SendMessage(control.sender, CB_GETCOUNT, 0L, 0L) == 0) {
+			int nSize = m_pShareData->SearchHistory().m_aReplaceKeys.size();
 			for (int i = 0; i < nSize; ++i) {
-				ApiWrap::Combo_AddString( hwndCtl, m_pShareData->m_sSearchKeywords.m_aReplaceKeys[i] );
+				ApiWrap::Combo_AddString( control.sender, m_pShareData->SearchHistory().m_aReplaceKeys[i] );
 			}
 		}
 		break;
 	default:
 		break;
 	}
-	return CDialog::OnCbnDropDown( hwndCtl, wID );
+	return CDialog::OnCbnDropDown(control);
 }
 
 /* モードレスダイアログの表示 */
-HWND CDlgReplace::DoModeless( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam, BOOL bSelected )
+cxx::WindowMessage::Handle CDlgReplace::DoModeless( HINSTANCE hInstance, cxx::WindowMessage::Handle parent, CEditView& source, BOOL bSelected )
 {
-	m_sSearchOption = m_pShareData->m_Common.m_sSearch.m_sSearchOption;		// 検索オプション
-	m_bConsecutiveAll = m_pShareData->m_Common.m_sSearch.m_bConsecutiveAll;	// 「すべて置換」は置換の繰返し	// 2007.01.16 ryoji
-	m_bSelectedArea = m_pShareData->m_Common.m_sSearch.m_bSelectedArea;		// 選択範囲内置換
-	m_bNOTIFYNOTFOUND = m_pShareData->m_Common.m_sSearch.m_bNOTIFYNOTFOUND;	// 検索／置換  見つからないときメッセージを表示
+	if (GetHwnd()) return nullptr;
+	m_sSearchOption = m_pShareData->CommonSettings().m_sSearch.m_sSearchOption;		// 検索オプション
+	m_bConsecutiveAll = m_pShareData->CommonSettings().m_sSearch.m_bConsecutiveAll;	// 「すべて置換」は置換の繰返し	// 2007.01.16 ryoji
+	m_bSelectedArea = m_pShareData->CommonSettings().m_sSearch.m_bSelectedArea;		// 選択範囲内置換
+	m_bNOTIFYNOTFOUND = m_pShareData->CommonSettings().m_sSearch.m_bNOTIFYNOTFOUND;	// 検索／置換  見つからないときメッセージを表示
 	m_bSelected = bSelected;
-	m_ptEscCaretPos_PHY = ((CEditView*)lParam)->GetCaret().GetCaretLogicPos();	// 検索/置換開始時のカーソル位置退避
-	((CEditView*)lParam)->m_bSearch = TRUE;							// 検索/置換開始位置の登録有無			02/07/28 ai
-	return CDialog::DoModeless( hInstance, hwndParent, IDD_REPLACE, lParam, SW_SHOW );
-}
-
-/* モードレス時：置換・検索対象となるビューの変更 */
-void CDlgReplace::ChangeView( LPARAM pcEditView )
-{
-	m_lParam = pcEditView;
-	return;
+	ChangeView(source);
+	if (!BoundView()) return nullptr;
+	m_ptEscCaretPos_PHY = source.GetCaret().GetCaretLogicPos();	// 検索/置換開始時のカーソル位置退避
+	source.m_bSearch = TRUE;							// 検索/置換開始位置の登録有無			02/07/28 ai
+	return ShowForView(hInstance, parent, IDD_REPLACE, SW_SHOW);
 }
 
 /* ダイアログデータの設定 */
@@ -127,11 +126,11 @@ void CDlgReplace::SetData( void )
 	SetCombosList();
 
 	/* 英大文字と英小文字を区別する */
-	::CheckDlgButton( GetHwnd(), IDC_CHK_LOHICASE, m_sSearchOption.bLoHiCase );
+	::CheckDlgButton( GetHwnd(), IDC_CHK_LOHICASE, m_sSearchOption.MatchCase() );
 
 	// 2001/06/23 N.Nakatani
 	/* 単語単位で探す */
-	::CheckDlgButton( GetHwnd(), IDC_CHK_WORD, m_sSearchOption.bWordOnly );
+	::CheckDlgButton( GetHwnd(), IDC_CHK_WORD, m_sSearchOption.WholeWords() );
 
 	/* 「すべて置換」は置換の繰返し */	// 2007.01.16 ryoji
 	::CheckDlgButton( GetHwnd(), IDC_CHECK_CONSECUTIVEALL, m_bConsecutiveAll );
@@ -141,7 +140,7 @@ void CDlgReplace::SetData( void )
 	// 処理フロー及び判定条件の見直し。必ず正規表現のチェックと
 	// 無関係にCheckRegexpVersionを通過するようにした。
 	if( CheckRegexpVersion( GetHwnd(), IDC_STATIC_JRE32VER, false )
-		&& m_sSearchOption.bRegularExp){
+		&& m_sSearchOption.UsesRegex()){
 		/* 英大文字と英小文字を区別する */
 		::CheckDlgButton( GetHwnd(), IDC_CHK_REGULAREXP, 1 );
 
@@ -161,10 +160,10 @@ void CDlgReplace::SetData( void )
 	::CheckDlgButton( GetHwnd(), IDC_CHECK_NOTIFYNOTFOUND, m_bNOTIFYNOTFOUND );
 
 	/* 置換 ダイアログを自動的に閉じる */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_bAutoCloseDlgReplace, m_pShareData->m_Common.m_sSearch.m_bAutoCloseDlgReplace );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_bAutoCloseDlgReplace, m_pShareData->CommonSettings().m_sSearch.m_bAutoCloseDlgReplace );
 
 	/* 先頭（末尾）から再検索 2002.01.26 hor */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_SEARCHALL, m_pShareData->m_Common.m_sSearch.m_bSearchAll );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_SEARCHALL, m_pShareData->CommonSettings().m_sSearch.m_bSearchAll );
 
 	// From Here 2001.12.03 hor
 	// クリップボードから貼り付ける？
@@ -193,53 +192,38 @@ void CDlgReplace::SetData( void )
 //	2010/5/26 Uchi
 void CDlgReplace::SetCombosList( void )
 {
-	HWND	hwndCombo;
-
-	/* 検索文字列 */
-	hwndCombo = GetItemHwnd( IDC_COMBO_TEXT );
-	while (ApiWrap::Combo_GetCount(hwndCombo) > 0) {
-		ApiWrap::Combo_DeleteString( hwndCombo, 0);
-	}
-	std::wstring strText;
-	if( !ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_TEXT, strText ) || strText != m_strText ) {
-		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_COMBO_TEXT, m_strText.c_str() );
-	}
-
-	/* 置換後文字列 */
-	hwndCombo = GetItemHwnd( IDC_COMBO_TEXT2 );
-	while (ApiWrap::Combo_GetCount(hwndCombo) > 0) {
-		ApiWrap::Combo_DeleteString( hwndCombo, 0);
-	}
-	std::wstring strText2;
-	if( !ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_TEXT2, strText2 ) || strText2 != m_strText2 ) {
-		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_COMBO_TEXT2, m_strText2.c_str() );
-	}
+	RefreshHistoryCombo(IDC_COMBO_TEXT, m_strText);
+	RefreshHistoryCombo(IDC_COMBO_TEXT2, m_strText2);
 }
 
 /* ダイアログデータの取得 */
 /* 0==条件未入力  0より大きい==正常   0より小さい==入力エラー */
 int CDlgReplace::GetData( void )
 {
+	// Read the sequence numbers from the dialog's mapping after each history
+	// operation. The history manager increments them when it accepts an entry.
+	auto& search = m_pShareData->EditCommonSettings().m_sSearch;
 	/* 英大文字と英小文字を区別する */
-	m_sSearchOption.bLoHiCase = (0!=IsDlgButtonChecked( GetHwnd(), IDC_CHK_LOHICASE ));
+	const bool matchCase = (0!=IsDlgButtonChecked( GetHwnd(), IDC_CHK_LOHICASE ));
 
 	// 2001/06/23 N.Nakatani
 	/* 単語単位で探す */
-	m_sSearchOption.bWordOnly = (0!=IsDlgButtonChecked( GetHwnd(), IDC_CHK_WORD ));
+	const bool wholeWords = (0!=IsDlgButtonChecked( GetHwnd(), IDC_CHK_WORD ));
 
 	/* 「すべて置換」は置換の繰返し */	// 2007.01.16 ryoji
 	m_bConsecutiveAll = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_CONSECUTIVEALL );
 
 	/* 正規表現 */
-	m_sSearchOption.bRegularExp = (0!=IsDlgButtonChecked( GetHwnd(), IDC_CHK_REGULAREXP ));
+	const bool regex = (0!=IsDlgButtonChecked( GetHwnd(), IDC_CHK_REGULAREXP ));
+	m_sSearchOption = SSearchOption(regex, matchCase, wholeWords);
 	/* 選択範囲内置換 */
 	m_bSelectedArea = ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_SELECTEDAREA );
 	/* 検索／置換  見つからないときメッセージを表示 */
 	m_bNOTIFYNOTFOUND = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_NOTIFYNOTFOUND );
 
-	m_pShareData->m_Common.m_sSearch.m_bConsecutiveAll = m_bConsecutiveAll;	// 1==「すべて置換」は置換の繰返し	// 2007.01.16 ryoji
-	m_pShareData->m_Common.m_sSearch.m_bSelectedArea = m_bSelectedArea;		// 選択範囲内置換
-	m_pShareData->m_Common.m_sSearch.m_bNOTIFYNOTFOUND = m_bNOTIFYNOTFOUND;	// 検索／置換  見つからないときメッセージを表示
+	search.m_bConsecutiveAll = m_bConsecutiveAll;	// 1==「すべて置換」は置換の繰返し	// 2007.01.16 ryoji
+	search.m_bSelectedArea = m_bSelectedArea;		// 選択範囲内置換
+	search.m_bNOTIFYNOTFOUND = m_bNOTIFYNOTFOUND;	// 検索／置換  見つからないときメッセージを表示
 
 	/* 検索文字列 */
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_TEXT, m_strText );
@@ -252,18 +236,18 @@ int CDlgReplace::GetData( void )
 	}
 
 	/* 置換 ダイアログを自動的に閉じる */
-	m_pShareData->m_Common.m_sSearch.m_bAutoCloseDlgReplace = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_bAutoCloseDlgReplace );
+	search.m_bAutoCloseDlgReplace = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_bAutoCloseDlgReplace );
 
 	/* 先頭（末尾）から再検索 2002.01.26 hor */
-	m_pShareData->m_Common.m_sSearch.m_bSearchAll = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_SEARCHALL );
+	search.m_bSearchAll = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_SEARCHALL );
 
 	if( 0 < m_strText.size() ){
 		/* 正規表現？ */
 		// From Here Jun. 26, 2001 genta
 		//	正規表現ライブラリの差し替えに伴う処理の見直し
 		int nFlag = 0x00;
-		nFlag |= m_sSearchOption.bLoHiCase ? 0x01 : 0x00;
-		if( m_sSearchOption.bRegularExp && !CheckRegexpSyntax( m_strText.c_str(), GetHwnd(), true, nFlag ) ){
+		nFlag |= m_sSearchOption.MatchCase() ? 0x01 : 0x00;
+		if( m_sSearchOption.UsesRegex() && !CheckRegexpSyntax( m_strText.c_str(), GetHwnd(), true, nFlag ) ){
 			return -1;
 		}
 		// To Here Jun. 26, 2001 genta 正規表現ライブラリ差し替え
@@ -272,24 +256,25 @@ int CDlgReplace::GetData( void )
 		//@@@ 2002.2.2 YAZAKI CShareData.AddToSearchKeyArr()追加に伴う変更
 		if( m_strText.size() < _MAX_PATH ){
 			CSearchKeywordManager().AddToSearchKeyArr( m_strText.c_str() );
-			m_pShareData->m_Common.m_sSearch.m_sSearchOption = m_sSearchOption;		// 検索オプション
+			search.m_sSearchOption = m_sSearchOption;		// 検索オプション
 		}
 		// 2011.12.18 viewに直接設定
-		CEditView*	pcEditView = (CEditView*)m_lParam;
+		auto* const pcEditView = BoundView();
+		if (!pcEditView) return -1;
 		if( pcEditView->m_strCurSearchKey == m_strText && pcEditView->m_sCurSearchOption == m_sSearchOption ){
 		}else{
 			pcEditView->m_strCurSearchKey = m_strText;
 			pcEditView->m_sCurSearchOption = m_sSearchOption;
 			pcEditView->m_bCurSearchUpdate = true;
 		}
-		pcEditView->m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+		pcEditView->m_nCurSearchKeySequence = search.m_nSearchKeySequence;
 
 		/* 置換後文字列 */
 		//@@@ 2002.2.2 YAZAKI CShareData.AddToReplaceKeyArr()追加に伴う変更
 		if( m_strText2.size() < _MAX_PATH ){
 			CSearchKeywordManager().AddToReplaceKeyArr( m_strText2.c_str() );
 		}
-		m_nReplaceKeySequence = GetDllShareData().m_Common.m_sSearch.m_nReplaceKeySequence;
+		m_nReplaceKeySequence = search.m_nReplaceKeySequence;
 
 		// From Here 2001.12.03 hor
 		// クリップボードから貼り付ける？
@@ -321,9 +306,9 @@ int CDlgReplace::GetData( void )
 	}
 }
 
-BOOL CDlgReplace::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgReplace::OnInitDialog()
 {
-	_SetHwnd( hwndDlg );
+	const auto hwndDlg = GetHwnd();
 	//	Jun. 26, 2001 genta
 	//	この位置で正規表現の初期化をする必要はない
 	//	他との一貫性を保つため削除
@@ -349,20 +334,16 @@ BOOL CDlgReplace::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_ALLAREA, TRUE );
 	}
 
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT), &m_cRecentSearch);
-	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT2), &m_cRecentReplace);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT), m_cRecentSearch);
+	SetComboBoxDeleter(GetItemHwnd(IDC_COMBO_TEXT2), m_cRecentReplace);
 
-	BOOL bRet = CDialog::OnInitDialog( hwndDlg, wParam, lParam );
+	BOOL bRet = CDialog::OnInitDialog();
 	if( !bRet ) return bRet;
 
 	// フォント設定	2012/11/27 Uchi
-	HFONT hFontOld = (HFONT)::SendMessageAny( GetItemHwnd( IDC_COMBO_TEXT ), WM_GETFONT, 0, 0 );
-	HFONT hFont = SetMainFont( GetItemHwnd( IDC_COMBO_TEXT ) );
-	m_cFontText.SetFont( hFontOld, hFont, GetItemHwnd( IDC_COMBO_TEXT ) );
+	SetMainFont(IDC_COMBO_TEXT, m_cFontText);
 
-	hFontOld = (HFONT)::SendMessageAny( GetItemHwnd( IDC_COMBO_TEXT2 ), WM_GETFONT, 0, 0 );
-	hFont = SetMainFont( GetItemHwnd( IDC_COMBO_TEXT2 ) );
-	m_cFontText2.SetFont( hFontOld, hFont, GetItemHwnd( IDC_COMBO_TEXT2 ) );
+	SetMainFont(IDC_COMBO_TEXT2, m_cFontText2);
 
 	return bRet;
 }
@@ -371,13 +352,14 @@ BOOL CDlgReplace::OnDestroy()
 {
 	m_cFontText.ReleaseOnDestroy();
 	m_cFontText2.ReleaseOnDestroy();
-	return CDialog::OnDestroy();
+	return CModelessViewDialog::OnDestroy();
 }
 
 BOOL CDlgReplace::OnBnClicked( int wID )
 {
 	int			nRet;
-	CEditView*	pcEditView = (CEditView*)m_lParam;
+	auto* const pcEditView = BoundView();
+	if (!pcEditView) return wID == IDCANCEL ? CDialog::OnBnClicked(wID) : FALSE;
 
 	switch( wID ){
 	case IDC_CHK_PASTE:
@@ -499,7 +481,7 @@ BOOL CDlgReplace::OnBnClicked( int wID )
 
 			/* コマンドコードによる処理振り分け */
 			/* 前を検索 */
-			pcEditView->GetCommander().HandleCommand( F_SEARCH_PREV, true, (LPARAM)GetHwnd(), 0, 0, 0 );
+			pcEditView->GetCommander().HandleCommand( F_SEARCH_PREV, true, cxx::WindowMessage::ToLong(GetHwnd()), 0, 0, 0 );
 			/* 再描画（0文字幅マッチでキャレットを表示するため） */
 			pcEditView->Redraw();	// 前回0文字幅マッチの消去にも必要
 		}else if(nRet == 0){
@@ -518,7 +500,7 @@ BOOL CDlgReplace::OnBnClicked( int wID )
 
 			/* コマンドコードによる処理振り分け */
 			/* 次を検索 */
-			pcEditView->GetCommander().HandleCommand( F_SEARCH_NEXT, true, (LPARAM)GetHwnd(), 0, 0, 0 );
+			pcEditView->GetCommander().HandleCommand( F_SEARCH_NEXT, true, cxx::WindowMessage::ToLong(GetHwnd()), 0, 0, 0 );
 			/* 再描画（0文字幅マッチでキャレットを表示するため） */
 			pcEditView->Redraw();	// 前回0文字幅マッチの消去にも必要
 		}else if(nRet == 0){
@@ -530,7 +512,7 @@ BOOL CDlgReplace::OnBnClicked( int wID )
 		nRet = GetData();
 		if( 0 < nRet ){
 			pcEditView->GetCommander().HandleCommand( F_BOOKMARK_PATTERN, false, 0, 0, 0, 0 );
-			::SendMessage(GetHwnd(),WM_NEXTDLGCTL,(WPARAM)GetItemHwnd( IDC_COMBO_TEXT ),TRUE);
+			::SendMessageW(GetHwnd(), WM_NEXTDLGCTL, cxx::WindowMessage::ToWord(GetItemHwnd(IDC_COMBO_TEXT)), TRUE);
 		}
 		return TRUE;
 
@@ -547,7 +529,7 @@ BOOL CDlgReplace::OnBnClicked( int wID )
 			/* 置換 */
 			//@@@ 2002.2.2 YAZAKI 置換コマンドをCEditViewに新設
 			//@@@ 2002/04/08 YAZAKI 親ウィンドウのハンドルを渡すように変更。
-			pcEditView->GetCommander().HandleCommand( F_REPLACE, true, (LPARAM)GetHwnd(), 0, 0, 0 );
+			pcEditView->GetCommander().HandleCommand( F_REPLACE, true, cxx::WindowMessage::ToLong(GetHwnd()), 0, 0, 0 );
 			/* 再描画 */
 			pcEditView->GetCommander().HandleCommand( F_REDRAW, true, 0, 0, 0, 0 );
 		}else if(nRet == 0){
@@ -578,7 +560,7 @@ BOOL CDlgReplace::OnBnClicked( int wID )
 					::EndDialog( GetHwnd(), 0 );
 				}else{
 					/* 置換 ダイアログを自動的に閉じる */
-					if( m_pShareData->m_Common.m_sSearch.m_bAutoCloseDlgReplace ){
+					if( m_pShareData->CommonSettings().m_sSearch.m_bAutoCloseDlgReplace ){
 						::DestroyWindow( GetHwnd() );
 					}
 				}
@@ -599,15 +581,16 @@ BOOL CDlgReplace::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-BOOL CDlgReplace::OnActivate( WPARAM wParam, LPARAM lParam )
+BOOL CDlgReplace::OnActivate(bool)
 {
 	// 0文字幅マッチ描画のON/OFF	// 2009.11.29 ryoji
-	CEditView*	pcEditView = (CEditView*)m_lParam;
+	auto* const pcEditView = BoundView();
+	if (!pcEditView) return FALSE;
 	CLayoutRange cRangeSel = pcEditView->GetSelectionInfo().GetSelectionRange();
 	if( cRangeSel.IsValid() && cRangeSel.IsLineOne() && cRangeSel.IsOne() )
 		pcEditView->InvalidateRect(nullptr);	// アクティブ化／非アクティブ化が完了してから再描画
 
-	return CDialog::OnActivate(wParam, lParam);
+	return FALSE;
 }
 
 //@@@ 2002.01.18 add start

@@ -6,19 +6,15 @@
 */
 #pragma once
 
+#include <utility>
 #include <sakura/storage/IStorageAuthority.h>
 
 #include <cstddef>
-#include <deque>
 #include <memory>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <string>
 
 namespace platform::storage {
-
-struct StorageSubscriptionState;
 
 /*!
 	@brief Authoritative storage semantics without durable I/O.
@@ -29,10 +25,12 @@ struct StorageSubscriptionState;
 */
 class CInMemoryStorageService final : public IStorageAuthority {
 public:
-	explicit CInMemoryStorageService(
-		std::uint64_t generation = 1,
-		std::size_t maxCompletedOperations = 4096,
-		std::uint64_t initialRevision = 0) noexcept;
+	explicit CInMemoryStorageService(std::uint64_t generation = 1,
+		std::size_t maxCompletedOperations = kMaximumStorageCompletedOperations)
+		: CInMemoryStorageService(generation, maxCompletedOperations, 0) {}
+	//! Seed the revision explicitly to model an authority close to exhaustion.
+	CInMemoryStorageService(std::uint64_t generation, std::size_t maxCompletedOperations,
+		std::uint64_t initialRevision);
 	~CInMemoryStorageService() override;
 
 	// The in-memory implementation is a test/legacy authority. It starts in an
@@ -44,39 +42,24 @@ public:
 
 	[[nodiscard]] StorageMutationResult Apply(const StorageMutationRequest& request) override;
 	[[nodiscard]] StorageSnapshot Snapshot() const override;
-	[[nodiscard]] std::unique_ptr<IStorageChangeSubscription> Subscribe(
-		StorageChangeCallback callback) override;
+	[[nodiscard]] StorageChangeWatch WatchChanges(StorageChangeCallback callback) override;
 	[[nodiscard]] std::optional<StorageEntry> Find(const StorageAddress& address) const;
 
 	//! Models a new authoritative connection generation while retaining state. Zero means exhausted.
 	[[nodiscard]] std::uint64_t RestartGeneration() noexcept;
 
 private:
-	struct CompletedOperation {
-		StorageMutationRequest request;
-		StorageMutationResult result;
-	};
+	class State;
 
 	[[nodiscard]] StorageMutationResult ValidateRequest(const StorageMutationRequest& request) const;
+	// Only a new committed mutation can transfer responsibility for draining
+	// queued notifications. The caller releases the state lock before delivery.
+	using Commit = std::pair<StorageMutationResult, bool>;
+	[[nodiscard]] Commit ApplyLocked(const StorageMutationRequest& request);
 	void RememberCompleted(const StorageMutationRequest& request, const StorageMutationResult& result);
-	//! Called with m_mutex held; establishes revision-ordered callback delivery.
-	[[nodiscard]] bool EnqueueNotification(const StorageChangeBatch& batch);
-	void DrainNotifications();
 
-	mutable std::mutex m_mutex;
-	bool m_open = true;
-	std::uint64_t m_generation = 1;
-	std::uint64_t m_revision = 0;
-	std::size_t m_snapshotPayloadBytes = 20;
-	std::size_t m_maxCompletedOperations = 4096;
-	std::map<StorageAddress, StorageEntry> m_entries;
-	std::map<std::string, CompletedOperation> m_completedOperations;
-	std::deque<std::string> m_completedOperationOrder;
-
-	std::shared_ptr<StorageSubscriptionState> m_subscriptionState;
-	std::mutex m_notificationMutex;
-	std::deque<StorageChangeBatch> m_notificationQueue;
-	bool m_dispatchingNotifications = false;
+	const std::unique_ptr<State> m_state;
+	ChangePublisher m_changes;
 };
 
 } // namespace platform::storage

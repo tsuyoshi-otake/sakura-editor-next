@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/ResourceHolder.hpp"
+
+#include <type_traits>
 
 #include "RemoteLiveFixture.h"
 #include "sakura_rc.h"
@@ -29,7 +32,7 @@ using Value = platform::serialization::JsoncValue;
 
 const RemoteConnectionOptions kTarget{ RemoteKind::Wsl, L"Test-Distro", L"/work" };
 
-std::string Success(int id, std::string body)
+std::string Success(int id, const std::string& body)
 {
 	return R"({"v":1,"id":)" + std::to_string(id) + R"(,"ok":true,"result":)" + body + "}\n";
 }
@@ -48,14 +51,14 @@ std::string Folder(int id, const std::string& name)
 // A fixture channel cannot reconnect, read a real profile or launch a child.
 struct Script {
 	std::vector<std::string> replies{ Hello(), Folder(2, "/work") };
-	std::vector<std::string> sent;
-	std::mutex mutex;
-	std::atomic<int> opened = 0;
-	std::atomic<int> closed = 0;
-	std::atomic<bool> idleLoss = false;
-	int blockAt = 0;
-	bool confirmClose = true;
-	std::thread::id worker;
+	std::vector<std::string> sent{};
+	std::mutex mutex{};
+	std::atomic<int> opened{};
+	std::atomic<int> closed{};
+	std::atomic<bool> idleLoss{};
+	int blockAt{};
+	bool confirmClose{ true };
+	std::thread::id worker{};
 
 	std::vector<std::string> Requests()
 	{
@@ -118,6 +121,11 @@ TEST(RemoteSessionTest, NoImplicitLaunchInvalidTargetsOrLocalWorkspaceFallback)
 {
 	auto script = std::make_shared<Script>();
 	RemoteSession session(Fixture(script));
+	static_assert(std::is_same_v<decltype(session.Snapshot()), const RemoteSessionSnapshot&>);
+	EXPECT_EQ(RemoteSessionState::Disconnected, session.Snapshot().state);
+	EXPECT_EQ(0u, session.Snapshot().epoch);
+	EXPECT_TRUE(session.Snapshot().localCleanupConfirmed);
+	EXPECT_TRUE(session.Snapshot().options.workspace.empty());
 	EXPECT_FALSE(session.Poll());
 	EXPECT_FALSE(session.IsConnected());
 	EXPECT_FALSE(session.Send(L"stat", {}, [](RemoteReply) {}));
@@ -170,6 +178,14 @@ TEST(RemoteSessionTest, NegotiatesOnceOnWorkerAndCompletesRequestsInOrderOnOwner
 	EXPECT_FALSE(session.Send(L"stat", {}, [](RemoteReply) {}));
 	ASSERT_TRUE(WaitState(session, RemoteSessionState::Ready));
 	EXPECT_TRUE(session.IsConnected());
+	// Editing a disconnected copy for a different workspace must never
+	// retarget the established session or grant a new epoch.
+	auto edited = session.Snapshot();
+	edited.options.workspace = L"/other";
+	edited.sessionId.clear();
+	++edited.epoch;
+	EXPECT_EQ(kTarget.workspace, session.Snapshot().options.workspace);
+	EXPECT_NE(edited.epoch, session.Snapshot().epoch);
 	EXPECT_EQ(L"agent-1", session.Snapshot().sessionId);
 	EXPECT_EQ(L"/work", session.Snapshot().canonicalPath);
 	EXPECT_NE(owner, script->worker);
@@ -292,8 +308,9 @@ TEST(RemoteSessionTest, PackagedApplicationContainsBothTestedAgentResources)
 	path.resize(count);
 	const auto binary = std::filesystem::path(path).parent_path() / L"sakura.exe";
 	if (!std::filesystem::is_regular_file(binary)) GTEST_SKIP() << "Application not built alongside tests1";
-	const auto app = ::LoadLibraryExW(binary.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-	ASSERT_NE(nullptr, app);
+	cxx::ResourceHolder<&::FreeLibrary> app{
+		::LoadLibraryExW(binary.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE) };
+	ASSERT_NE(nullptr, app.get());
 	const auto bytes = [](HMODULE module, int id) -> std::string_view {
 		const auto resource = ::FindResourceW(module, MAKEINTRESOURCEW(id), RT_RCDATA);
 		if (!resource) return {};
@@ -305,13 +322,13 @@ TEST(RemoteSessionTest, PackagedApplicationContainsBothTestedAgentResources)
 	std::size_t total{};
 	for (int id : { IDR_SAKURA_REMOTE_AGENT, IDR_SAKURA_REMOTE_PTY }) {
 		const auto expected = bytes(::GetModuleHandleW(nullptr), id);
-		const auto actual = bytes(app, id);
+		const auto actual = bytes(app.get(), id);
 		EXPECT_FALSE(expected.empty());
 		EXPECT_TRUE(expected == actual) << "Application and test resource differ, id " << id;
 		total += actual.size();
 	}
 	EXPECT_LT(total, kRemoteFrameBytes);
-	EXPECT_TRUE(::FreeLibrary(app));
+	EXPECT_TRUE(::FreeLibrary(app.release()));
 }
 
 TEST(RemoteSessionTest, RejectsInvalidHandshakeWithoutReplay)

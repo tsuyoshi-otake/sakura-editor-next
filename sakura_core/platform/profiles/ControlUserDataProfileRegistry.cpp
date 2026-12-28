@@ -7,158 +7,228 @@
 #include "StdAfx.h"
 #include "platform/profiles/ControlUserDataProfileRegistry.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/storage/StorageTypes.h>
+
+#include <mutex>
+#include <utility>
 
 namespace platform::profiles {
 namespace {
 
-bool SameDurableContent(const UserDataProfileRegistrySnapshot& left, const UserDataProfileRegistrySnapshot& right)
-{
-	if (left.defaultProfileId != right.defaultProfileId || left.profiles != right.profiles
-		|| left.workspaceAssociations.size() != right.workspaceAssociations.size()
-		|| left.emptyWindowAssociations != right.emptyWindowAssociations) return false;
-	for (std::size_t index = 0; index < left.workspaceAssociations.size(); ++index) {
-		const auto& leftAssociation = left.workspaceAssociations[index];
-		const auto& rightAssociation = right.workspaceAssociations[index];
-		if (leftAssociation.second != rightAssociation.second
-			|| !::platform::uri::UriIdentityService::IsEqual(leftAssociation.first, rightAssociation.first)) return false;
-	}
-	return true;
-}
+using foundation::CallbackBoundary;
+using Status = ControlUserDataProfileRegistryStatus;
+using Result = ControlUserDataProfileRegistryResult;
+using Mutation = ControlUserDataProfileRegistryMutation;
 
 } // namespace
 
+// A version owns both the live model and the adapter referring to it.
+// Publishing is a single non-throwing pointer swap. No allocation, parsing or
+// snapshot validation is required to recover from a rejected or throwing CAS.
+class ControlUserDataProfileRegistry::Session final {
+	friend class ControlUserDataProfileRegistry;
+
+	class Version final {
+		friend class Session;
+		friend class ControlUserDataProfileRegistry;
+	public:
+		explicit Version(storage::IStorageService& store) : durable(registry, store) {}
+		Version(const Version& source, storage::IStorageService& store)
+			: registry(source.registry.CopyForMutation()), durable(registry, store) {}
+
+	private:
+		UserDataProfileRegistry registry;
+		DurableUserDataProfileRegistryService durable;
+	};
+
+public:
+	explicit Session(std::shared_ptr<storage::IStorageService> storageService)
+		: store(std::move(storageService)), live(std::make_unique<Version>(*store)) {}
+
+private:
+	[[nodiscard]] DurableUserDataProfileRegistryResult StorageFailure() const noexcept
+	{
+		return { DurableUserDataProfileRegistryStatus::StorageFailure, storageRevision, live->registry.Revision() };
+	}
+
+	[[nodiscard]] std::uint64_t RevisionAfterWrite(const DurableUserDataProfileRegistryResult& outcome) const noexcept
+	{
+		// A codec or merge rejection never reached storage. Its zero placeholder
+		// cannot replace the last observed global revision used for shutdown CAS.
+		using Durable = DurableUserDataProfileRegistryStatus;
+		switch (outcome.Status()) {
+		case Durable::InvalidArgument:
+		case Durable::DuplicateProfileId:
+		case Durable::DuplicateDisplayName:
+		case Durable::AssociationConflict:
+			return storageRevision;
+		default:
+			return outcome.StorageRevision();
+		}
+	}
+
+	// Operation inputs are borrowed only for this synchronous, serialized
+	// edit. No captured request or pending version survives the call.
+	template<class Edit>
+	Result Stage(Mutation mutation, Status failure, Edit&& edit)
+	{
+		std::lock_guard lock(mutex);
+		if (!started) return { Status::NotRunning, storageRevision };
+		if (!IsValidMutation(mutation)) return { Status::InvalidOperationId, storageRevision };
+		std::optional<UserDataProfileOperationResult> operation;
+		return CallbackBoundary::Invoke([&]() -> Result {
+			auto candidate = std::make_unique<Version>(*live, *store);
+			std::optional<DurableUserDataProfileRegistryResult> durable;
+			const auto status = edit(*candidate, mutation, operation, durable);
+			if (durable) storageRevision = RevisionAfterWrite(*durable);
+			Result receipt{ status, storageRevision, std::move(operation), std::move(durable) };
+			if (receipt.Succeeded()) live.swap(candidate);
+			return receipt;
+		}, [&]() noexcept {
+			// A throwing persistence operation still reports the completed
+			// local operation, but never publishes the staged registry.
+			return Result{ failure, storageRevision, std::move(operation), StorageFailure() };
+		});
+	}
+
+	template<class Apply>
+	Result Mutate(Mutation mutation, Apply&& apply)
+	{
+		return Stage(std::move(mutation), Status::PersistFailed,
+			[&](Version& candidate, Mutation& request, auto& operation, auto& durable) {
+				operation = apply(candidate.registry);
+				if (!operation->Changed()) return Status::OperationRejected;
+				if (candidate.registry.Snapshot().SameContent(live->registry.Snapshot())) {
+					return Status::AppliedTransient;
+				}
+				durable = candidate.durable.Save(std::move(request).TakeOperationId(), request.ExpectedStorageRevision());
+				return durable->Succeeded() ? Status::Applied : PersistStatus(*durable);
+			});
+	}
+
+	std::mutex mutex;
+	const std::shared_ptr<storage::IStorageService> store;
+	std::unique_ptr<Version> live;
+	bool started = false;
+	std::uint64_t storageRevision = 0;
+};
+
 ControlUserDataProfileRegistry::ControlUserDataProfileRegistry(std::shared_ptr<::platform::storage::IStorageService> storage)
-	: m_storage(std::move(storage)), m_durable(m_registry, *m_storage)
+	: m_session(std::make_unique<Session>(std::move(storage)))
 {
 }
 
+ControlUserDataProfileRegistry::~ControlUserDataProfileRegistry() = default;
+
 bool ControlUserDataProfileRegistry::IsValidMutation(const ControlUserDataProfileRegistryMutation& mutation) noexcept
 {
-	return !mutation.operationId.empty()
-		&& mutation.operationId.size() <= ::platform::storage::kMaximumStorageOperationIdBytes
-		&& ::platform::storage::IsValidStorageUtf8(mutation.operationId, false);
+	return !mutation.OperationId().empty()
+		&& mutation.OperationId().size() <= ::platform::storage::kMaximumStorageOperationIdBytes
+		&& ::platform::storage::IsValidStorageUtf8(mutation.OperationId(), false);
 }
 
 ControlUserDataProfileRegistryStatus ControlUserDataProfileRegistry::PersistStatus(
 	const DurableUserDataProfileRegistryResult& result) noexcept
 {
-	return result.status == DurableUserDataProfileRegistryStatus::Conflict
+	return result.Status() == DurableUserDataProfileRegistryStatus::Conflict
 		? ControlUserDataProfileRegistryStatus::PersistConflict
 		: ControlUserDataProfileRegistryStatus::PersistFailed;
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Start()
 {
-	std::lock_guard lock(m_mutex);
-	if (m_started) return { ControlUserDataProfileRegistryStatus::AlreadyStarted, m_storageRevision };
-	const auto loaded = m_durable.Load();
-	m_storageRevision = loaded.storageRevision;
-	if (loaded.status != DurableUserDataProfileRegistryStatus::Loaded
-		&& loaded.status != DurableUserDataProfileRegistryStatus::NotFound) {
-		return { ControlUserDataProfileRegistryStatus::LoadFailed, m_storageRevision, std::nullopt, loaded };
-	}
-	m_started = true;
-	return { ControlUserDataProfileRegistryStatus::Started, m_storageRevision, std::nullopt, loaded };
+	auto& session = *m_session;
+	std::lock_guard lock(session.mutex);
+	if (session.started) return { Status::AlreadyStarted, session.storageRevision };
+	const auto loaded = CallbackBoundary::Invoke([&] {
+		return session.live->durable.Load();
+	}, [&]() noexcept { return session.StorageFailure(); });
+	session.storageRevision = loaded.StorageRevision();
+	session.started = loaded.Status() == DurableUserDataProfileRegistryStatus::Loaded
+		|| loaded.Status() == DurableUserDataProfileRegistryStatus::NotFound;
+	return { session.started ? Status::Started : Status::LoadFailed, session.storageRevision, std::nullopt, loaded };
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Stop(ControlUserDataProfileRegistryMutation shutdownSave)
 {
-	std::lock_guard lock(m_mutex);
-	if (!m_started) return { ControlUserDataProfileRegistryStatus::AlreadyStopped, m_storageRevision };
-	if (!IsValidMutation(shutdownSave)) {
-		m_started = false;
-		return { ControlUserDataProfileRegistryStatus::InvalidOperationId, m_storageRevision };
-	}
-	const auto saved = m_durable.Save(std::move(shutdownSave.operationId), shutdownSave.expectedStorageRevision);
-	m_storageRevision = saved.storageRevision;
-	m_started = false;
-	return { saved.Succeeded() ? ControlUserDataProfileRegistryStatus::Stopped : PersistStatus(saved),
-		m_storageRevision, std::nullopt, saved };
-}
-
-ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Mutate(ControlUserDataProfileRegistryMutation mutation,
-	const std::function<UserDataProfileOperationResult()>& apply)
-{
-	std::lock_guard lock(m_mutex);
-	if (!m_started) return { ControlUserDataProfileRegistryStatus::NotRunning, m_storageRevision };
-	if (!IsValidMutation(mutation)) return { ControlUserDataProfileRegistryStatus::InvalidOperationId, m_storageRevision };
-	const auto before = m_registry.Snapshot(true);
-	const auto durableBefore = m_registry.Snapshot();
-	const auto operation = apply();
-	if (!operation.Changed()) return { ControlUserDataProfileRegistryStatus::OperationRejected, m_storageRevision, operation };
-	if (SameDurableContent(m_registry.Snapshot(), durableBefore)) {
-		return { ControlUserDataProfileRegistryStatus::AppliedTransient, m_storageRevision, operation };
-	}
-	const auto saved = m_durable.Save(std::move(mutation.operationId), mutation.expectedStorageRevision);
-	m_storageRevision = saved.storageRevision;
-	if (!saved.Succeeded()) {
-		(void)m_registry.ReplaceSnapshot(before);
-		return { PersistStatus(saved), m_storageRevision, operation, saved };
-	}
-	return { ControlUserDataProfileRegistryStatus::Applied, m_storageRevision, operation, saved };
+	auto& session = *m_session;
+	std::lock_guard lock(session.mutex);
+	if (!session.started) return { Status::AlreadyStopped, session.storageRevision };
+	// Close admission before the one and only shutdown save. Even a throwing
+	// storage provider cannot leave a retained registry usable after Close.
+	session.started = false;
+	if (!IsValidMutation(shutdownSave)) return { Status::InvalidOperationId, session.storageRevision };
+	const auto saved = CallbackBoundary::Invoke([&] {
+		return session.live->durable.Save(std::move(shutdownSave).TakeOperationId(), shutdownSave.ExpectedStorageRevision());
+	}, [&]() noexcept { return session.StorageFailure(); });
+	session.storageRevision = session.RevisionAfterWrite(saved);
+	return { saved.Succeeded() ? Status::Stopped : PersistStatus(saved), session.storageRevision, std::nullopt, saved };
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::CreateNamed(
 	UserDataProfileCreateRequest request, ControlUserDataProfileRegistryMutation mutation)
 {
-	request.kind = UserDataProfileKind::Normal;
-	return Mutate(std::move(mutation), [this, request = std::move(request)]() mutable { return m_registry.Create(std::move(request)); });
+	return m_session->Mutate(std::move(mutation), [&](UserDataProfileRegistry& candidate) {
+		return candidate.Create(std::move(request).ForCreation(UserDataProfileKind::Normal));
+	});
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::CreateTransient(
 	UserDataProfileCreateRequest request, ControlUserDataProfileRegistryMutation mutation)
 {
-	request.kind = UserDataProfileKind::Transient;
-	return Mutate(std::move(mutation), [this, request = std::move(request)]() mutable { return m_registry.Create(std::move(request)); });
+	return m_session->Mutate(std::move(mutation), [&](UserDataProfileRegistry& candidate) {
+		return candidate.Create(std::move(request).ForCreation(UserDataProfileKind::Transient));
+	});
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Rename(UserDataProfileId profileId, std::wstring displayName,
 	ControlUserDataProfileRegistryMutation mutation)
 {
-	return Mutate(std::move(mutation), [this, profileId = std::move(profileId), displayName = std::move(displayName)]() mutable {
-		return m_registry.Rename(profileId, std::move(displayName));
+	return m_session->Mutate(std::move(mutation), [&](UserDataProfileRegistry& candidate) {
+		return candidate.Rename(profileId, std::move(displayName));
 	});
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Delete(UserDataProfileId profileId,
 	ControlUserDataProfileRegistryMutation mutation)
 {
-	return Mutate(std::move(mutation), [this, profileId = std::move(profileId)] { return m_registry.Remove(profileId); });
+	return m_session->Mutate(std::move(mutation), [&](UserDataProfileRegistry& candidate) {
+		return candidate.Remove(profileId);
+	});
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::AssociateWorkspace(UserDataProfileId profileId, WorkspaceUri workspace,
 	ControlUserDataProfileRegistryMutation mutation)
 {
-	return Mutate(std::move(mutation), [this, profileId = std::move(profileId), workspace = std::move(workspace)]() mutable {
-		return m_registry.AssociateWorkspace(profileId, std::move(workspace));
+	return m_session->Mutate(std::move(mutation), [&](UserDataProfileRegistry& candidate) {
+		return candidate.AssociateWorkspace(profileId, std::move(workspace));
 	});
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::AssociateEmptyWindow(UserDataProfileId profileId, EmptyWindowId windowId,
 	ControlUserDataProfileRegistryMutation mutation)
 {
-	return Mutate(std::move(mutation), [this, profileId = std::move(profileId), windowId = std::move(windowId)]() mutable {
-		return m_registry.AssociateEmptyWindow(profileId, std::move(windowId));
+	return m_session->Mutate(std::move(mutation), [&](UserDataProfileRegistry& candidate) {
+		return candidate.AssociateEmptyWindow(profileId, std::move(windowId));
 	});
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::ImportPortableDocument(std::string_view document,
 	ControlUserDataProfileRegistryMutation mutation)
 {
-	std::lock_guard lock(m_mutex);
-	if (!m_started) return { ControlUserDataProfileRegistryStatus::NotRunning, m_storageRevision };
-	if (!IsValidMutation(mutation)) return { ControlUserDataProfileRegistryStatus::InvalidOperationId, m_storageRevision };
-	const auto imported = m_durable.ImportPortableDocument(document, std::move(mutation.operationId), mutation.expectedStorageRevision);
-	m_storageRevision = imported.storageRevision;
-	return { imported.Succeeded() ? ControlUserDataProfileRegistryStatus::Imported : ControlUserDataProfileRegistryStatus::ImportRejected,
-		m_storageRevision, std::nullopt, imported };
+	return m_session->Stage(std::move(mutation), Status::ImportRejected,
+		[document](Session::Version& candidate, Mutation& request, auto&, auto& durable) {
+			durable = candidate.durable.ImportPortableDocument(
+				document, std::move(request).TakeOperationId(), request.ExpectedStorageRevision());
+			return durable->Succeeded() ? Status::Imported : Status::ImportRejected;
+		});
 }
 
 std::string ControlUserDataProfileRegistry::ExportPortableDocument() const
 {
-	std::lock_guard lock(m_mutex);
-	return m_started ? m_durable.ExportPortableDocument() : std::string{};
+	std::lock_guard lock(m_session->mutex);
+	return m_session->started ? m_session->live->durable.ExportPortableDocument() : std::string{};
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::SwitchTo(const UserDataProfileId& profileId) const
@@ -168,30 +238,27 @@ ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::SwitchTo(co
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Resolve(const UserDataProfileResolveRequest& request) const
 {
-	std::lock_guard lock(m_mutex);
-	if (!m_started) return { ControlUserDataProfileRegistryStatus::NotRunning, m_storageRevision };
-	const auto resolved = m_durable.Resolve(request);
-	return { resolved.Resolved() ? ControlUserDataProfileRegistryStatus::Resolved : ControlUserDataProfileRegistryStatus::ProfileNotFound,
-		m_storageRevision, std::nullopt, std::nullopt, resolved };
+	std::lock_guard lock(m_session->mutex);
+	if (!m_session->started) return { Status::NotRunning, m_session->storageRevision };
+	auto resolved = m_session->live->durable.Resolve(request);
+	return { resolved.Resolved() ? Status::Resolved : Status::ProfileNotFound,
+		m_session->storageRevision, std::nullopt, std::nullopt, std::move(resolved) };
 }
 
 ControlUserDataProfileRegistryResult ControlUserDataProfileRegistry::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	if (!m_started) return { ControlUserDataProfileRegistryStatus::NotRunning, m_storageRevision };
-	ControlUserDataProfileRegistryResult result;
-	result.status = ControlUserDataProfileRegistryStatus::Resolved;
-	result.storageRevision = m_storageRevision;
+	std::lock_guard lock(m_session->mutex);
+	if (!m_session->started) return { Status::NotRunning, m_session->storageRevision };
 	// Include live transient profiles here. They are intentionally absent only
 	// from durable export, not from a control-authoritative editor snapshot.
-	result.snapshot = m_registry.Snapshot(true);
-	return result;
+	return { Status::Resolved, m_session->storageRevision, std::nullopt, std::nullopt,
+		std::nullopt, m_session->live->registry.Snapshot(true) };
 }
 
 std::uint64_t ControlUserDataProfileRegistry::StorageRevision() const
 {
-	std::lock_guard lock(m_mutex);
-	return m_storageRevision;
+	std::lock_guard lock(m_session->mutex);
+	return m_session->storageRevision;
 }
 
 } // namespace platform::profiles

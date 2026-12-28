@@ -10,6 +10,7 @@
 #include "workbench/problems/ProblemsStatusbarProjection.h"
 
 #include <string_view>
+#include <utility>
 
 namespace workbench::problems {
 namespace {
@@ -36,18 +37,18 @@ namespace {
 
 ProblemsStatusCounts CountProblemsStatusMarkers(const ProblemsSnapshot& snapshot) noexcept
 {
-	ProblemsStatusCounts counts;
-	for (const auto& resource : snapshot.resources) {
-		for (const auto& marker : resource.markers) {
-			switch (marker.severity) {
-			case EMarkerSeverity::Error: ++counts.errors; break;
-			case EMarkerSeverity::Warning: ++counts.warnings; break;
-			case EMarkerSeverity::Information: ++counts.infos; break;
+	std::uint32_t errors = 0, warnings = 0, infos = 0;
+	for (const auto& resource : snapshot.Resources()) {
+		for (const auto& marker : resource.Markers()) {
+			switch (marker.Severity()) {
+			case EMarkerSeverity::Error: ++errors; break;
+			case EMarkerSeverity::Warning: ++warnings; break;
+			case EMarkerSeverity::Information: ++infos; break;
 			default: break; // Hint は upstream の unknowns で表示対象外。
 			}
 		}
 	}
-	return counts;
+	return { errors, warnings, infos };
 }
 
 std::wstring PackMarkerCount(std::uint32_t count, std::wstring_view manyProblemsText)
@@ -125,12 +126,11 @@ std::optional<CurrentProblemStatus> FindCurrentProblemStatus(
 	const auto markers = BuildMarkerNavigationMarkers(
 		snapshot, std::optional<std::wstring>(resourceUri), EMarkerSortOrder::Severity);
 	for (const auto& marker : markers) {
-		if (!MarkerNavigationRangeContainsPosition(marker.range, position)) continue;
-		CurrentProblemStatus status{ .severity = marker.severity };
-		status.text = SeverityIconText(marker.severity);
-		status.text += L' ';
-		status.text += FirstMessageLine(marker.message);
-		return status;
+		if (!MarkerNavigationRangeContainsPosition(marker.Range(), position)) continue;
+		std::wstring text(SeverityIconText(marker.Severity()));
+		text += L' ';
+		text += FirstMessageLine(marker.Message());
+		return CurrentProblemStatus{ marker.Severity(), std::move(text) };
 	}
 	return std::nullopt;
 }

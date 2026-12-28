@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "doc/CEditDoc.h" /// 2003/07/20 genta
 #include "doc/layout/CLayoutMgr.h"
 #include "doc/layout/CLayout.h"/// 2002/2/10 aroka
@@ -134,6 +135,14 @@ static bool _GetKeywordLength(
 //                      部品ステータス                         //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
+void CLayoutMgr::SLayoutWork::BeginLine()
+{
+	cLineStr = pcDocLine->GetStringRefWithEOL();
+	eKinsokuType = KINSOKU_TYPE_NONE;
+	nBgn = nPos = nWordBgn = nWordLen = CLogicInt(0);
+	nPosX = nIndent = CLayoutInt(0);
+}
+
 CLayout* CLayoutMgr::SLayoutWork::_CreateLayout(CLayoutMgr* mgr)
 {
 	const bool traceCost = bTraceStartupCost;
@@ -171,7 +180,7 @@ bool CLayoutMgr::_DoKinsokuSkip(SLayoutWork* pWork, PF_OnLine pfOnLine)
 			{
 				int	nEol = pWork->pcDocLine->GetEol().GetLen();
 
-				if( ! (m_pTypeConfig->m_bKinsokuRet && (pWork->nPos == pWork->cLineStr.GetLength() - nEol) && nEol ) )	//改行文字をぶら下げる		//@@@ 2002.04.14 MIK
+				if( ! (m_pTypeConfig->Wrapping().HangNewline() && (pWork->nPos == pWork->cLineStr.GetLength() - nEol) && nEol ) )	//改行文字をぶら下げる		//@@@ 2002.04.14 MIK
 				{
 					(this->*pfOnLine)(pWork);
 				}
@@ -294,13 +303,13 @@ void CLayoutMgr::_MakeOneLine(SLayoutWork* pWork, PF_OnLine pfOnLine)
 
 	const int lineLength = pWork->cLineStr.GetLength();
 	const CLayoutInt maxLineLayout = GetMaxLineLayout();
-	const bool csvMode = m_tsvInfo.m_nTsvMode == TSV_MODE_CSV;
-	const bool enableExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
-	const bool wordWrap = m_pTypeConfig->m_bWordWrap;
-	const bool kinsokuKuto = m_pTypeConfig->m_bKinsokuKuto;
-	const bool kinsokuHead = m_pTypeConfig->m_bKinsokuHead;
-	const bool kinsokuTail = m_pTypeConfig->m_bKinsokuTail;
-	const bool kinsokuRet = m_pTypeConfig->m_bKinsokuRet;
+	const bool csvMode = m_tsvInfo.Mode() == TSV_MODE_CSV;
+	const bool enableExtEol = m_enableExtendedEol;
+	const bool wordWrap = m_pTypeConfig->Wrapping().WordWrap();
+	const bool kinsokuKuto = m_pTypeConfig->Wrapping().HangPunctuation();
+	const bool kinsokuHead = m_pTypeConfig->Wrapping().AvoidLineStart();
+	const bool kinsokuTail = m_pTypeConfig->Wrapping().AvoidLineEnd();
+	const bool kinsokuRet = m_pTypeConfig->Wrapping().HangNewline();
 
 	int	nEol = pWork->pcDocLine->GetEol().GetLen(); //########そのうち不要になる
 	int nEol_1 = nEol - 1;
@@ -412,7 +421,7 @@ void CLayoutMgr::_OnLine1(SLayoutWork* pWork)
 	pWork->exInfoPrev.SetColorInfo(CColorStrategy::GetStrategyColorInfoSafe(pWork->pcColorStrategy));
 	pWork->nBgn = pWork->nPos;
 	// 2004.03.28 Moca pWork->nPosXはインデント幅を含むように変更(TAB位置調整のため)
-	pWork->nPosX = pWork->nIndent = (this->*m_getIndentOffset)( pWork->pLayout );
+	pWork->nPosX = pWork->nIndent = ContinuationIndent( pWork->pLayout );
 }
 
 /*!
@@ -426,6 +435,7 @@ void CLayoutMgr::_DoLayout(bool bBlockingHook)
 {
 	MY_RUNNINGTIMER( cRunningTimer, L"CLayoutMgr::_DoLayout" );
 	CStartupLayoutPhaseTimer startupLayoutTimer;
+	m_enableExtendedEol = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol();
 	++m_layoutGeneration;
 	const bool isStartupDocumentLayout = CStartupTrace::IsStartupDocumentPending();
 	if (isStartupDocumentLayout) {
@@ -562,14 +572,7 @@ void CLayoutMgr::_DoLayoutSub(CDocLine* pDocLineBegin, const CDocLine* pDocLineE
 	ULONGLONG prevTime = GetTickCount64() + userInterfaceInterval;
 
 	while( pWork->pcDocLine != pDocLineEnd ){
-		pWork->cLineStr		= pWork->pcDocLine->GetStringRefWithEOL();
-		pWork->eKinsokuType	= KINSOKU_TYPE_NONE;	//@@@ 2002.04.20 MIK
-		pWork->nBgn			= CLogicInt(0);
-		pWork->nPos			= CLogicInt(0);
-		pWork->nWordBgn		= CLogicInt(0);
-		pWork->nWordLen		= CLogicInt(0);
-		pWork->nPosX		= CLayoutInt(0);	// 表示上のX位置
-		pWork->nIndent		= CLayoutInt(0);	// インデント幅
+		pWork->BeginLine();
 
 		_MakeOneLine(pWork, &CLayoutMgr::_OnLine1);
 
@@ -581,7 +584,7 @@ void CLayoutMgr::_DoLayoutSub(CDocLine* pDocLineBegin, const CDocLine* pDocLineE
 		}
 
 		// 次の行へ
-		pWork->nCurLine++;
+		++pWork->nCurLine;
 		pWork->pcDocLine = pWork->pcDocLine->GetNextLine();
 
 		// 処理中のユーザー操作を可能にする
@@ -609,8 +612,7 @@ void CLayoutMgr::_DoLayoutSub(CDocLine* pDocLineBegin, const CDocLine* pDocLineE
 	m_nLineTypeBot = CColorStrategy::GetStrategyColorSafe(pWork->pcColorStrategy);
 	m_cLayoutExInfoBot.SetColorInfo(CColorStrategy::GetStrategyColorInfoSafe(pWork->pcColorStrategy));
 
-	m_nPrevReferLine = CLayoutInt(0);
-	m_pLayoutPrevRefer = nullptr;
+	m_cursor->Reset();
 
 	if( nListenerCount != 0 ){
 		if( nLineIndex == 0 ){
@@ -646,11 +648,11 @@ void CLayoutMgr::_OnLine2(SLayoutWork* pWork)
 
 	pWork->nBgn = pWork->nPos;
 	// 2004.03.28 Moca pWork->nPosXはインデント幅を含むように変更(TAB位置調整のため)
-	pWork->nPosX = pWork->nIndent = (this->*m_getIndentOffset)( pWork->pLayout );
+	pWork->nPosX = pWork->nIndent = ContinuationIndent( pWork->pLayout );
 	if( ( pWork->ptDelLogicalFrom.GetY2() == pWork->nCurLine && pWork->ptDelLogicalFrom.GetX2() < pWork->nPos ) ||
 		( pWork->ptDelLogicalFrom.GetY2() < pWork->nCurLine )
 	){
-		(pWork->nModifyLayoutLinesNew)++;
+		++pWork->nModifyLayoutLinesNew;
 	}
 }
 
@@ -712,14 +714,7 @@ CLayoutInt CLayoutMgr::DoLayout_Range(
 	}
 
 	while( nullptr != pWork->pcDocLine ){
-		pWork->cLineStr		= pWork->pcDocLine->GetStringRefWithEOL();
-		pWork->eKinsokuType	= KINSOKU_TYPE_NONE;	//@@@ 2002.04.20 MIK
-		pWork->nBgn			= CLogicInt(0);
-		pWork->nPos			= CLogicInt(0);
-		pWork->nWordBgn		= CLogicInt(0);
-		pWork->nWordLen		= CLogicInt(0);
-		pWork->nPosX		= CLayoutInt(0);			// 表示上のX位置
-		pWork->nIndent		= CLayoutInt(0);			// インデント幅
+		pWork->BeginLine();
 
 		_MakeOneLine(pWork, &CLayoutMgr::_OnLine2);
 
@@ -729,8 +724,8 @@ CLayoutInt CLayoutMgr::DoLayout_Range(
 			_OnLine2(pWork);
 		}
 
-		nLineNumWork++;
-		pWork->nCurLine++;
+		++nLineNumWork;
+		++pWork->nCurLine;
 
 		/* 目的の行数(nLineNum)に達したか、または通り過ぎた（＝行数が増えた）か確認 */
 		//@@@ 2002.09.23 YAZAKI 最適化
@@ -766,10 +761,7 @@ CLayoutInt CLayoutMgr::DoLayout_Range(
 	// 2009.08.28 nasukoji	テキストが編集されたら最大幅を算出する
 	CalculateTextWidth_Range(pctwArg);
 
-// 1999.12.22 レイアウト情報がなくなる訳ではないので
-//	m_nPrevReferLine = 0;
-//	m_pLayoutPrevRefer = NULL;
-//	m_pLayoutCurrent = NULL;
+	// 削除前に設定した直前の行は残るため、ここでは参照位置を維持する。
 
 	return pWork->nModifyLayoutLinesNew;
 }
@@ -856,7 +848,7 @@ bool CLayoutMgr::PrepareRevertLayout(CLayoutMgr& staged, CDocLineMgr& stagedLine
 	// Use a separate pool and a single synchronous pass. No progress listeners,
 	// blocking hook or worker threads can call back into the live document.
 	staged._Prepare(*this, &stagedLines);
-	staged.m_tsvInfo.CalcTabLength(&stagedLines);
+	staged.m_tsvInfo.Rebuild(staged.m_tsvInfo.Mode(), &stagedLines);
 	staged._DoLayoutSub(stagedLines.GetDocLineTop(), nullptr, 0, stagedLines.GetLineCount(), nullptr);
 	if (m_pcEditDoc->m_nTextWrapMethodCur == WRAP_NO_TEXT_WRAP) {
 		staged.CalculateTextWidth(FALSE);
@@ -882,8 +874,8 @@ void CLayoutMgr::SwapRevertLayout(CLayoutMgr& staged) noexcept
 	swap(m_layoutGeneration, staged.m_layoutGeneration);
 	swap(m_lastFullLayoutCompleted, staged.m_lastFullLayoutCompleted);
 	swap(m_freshLoadLayoutComplete, staged.m_freshLoadLayoutComplete);
-	swap(m_nPrevReferLine, staged.m_nPrevReferLine);
-	swap(m_pLayoutPrevRefer, staged.m_pLayoutPrevRefer);
+	m_cursor.swap(staged.m_cursor);
+	swap(m_enableExtendedEol, staged.m_enableExtendedEol);
 	swap(m_nEOFLine, staged.m_nEOFLine);
 	swap(m_nEOFColumn, staged.m_nEOFColumn);
 	swap(m_nTextWidth, staged.m_nTextWidth);
@@ -907,6 +899,7 @@ void CLayoutMgr::_Prepare( const CLayoutMgr& other, CDocLineMgr* lines )
 	m_nTabSpace				= other.m_nTabSpace;
 	m_nCharLayoutXPerKeta	= other.m_nCharLayoutXPerKeta;
 	m_nSpacing				= other.m_nSpacing;
+	m_enableExtendedEol = other.m_enableExtendedEol;
 	m_pszKinsokuHead_1		= other.m_pszKinsokuHead_1;
 	m_pszKinsokuTail_1		= other.m_pszKinsokuTail_1;
 	m_pszKinsokuKuto_1		= other.m_pszKinsokuKuto_1;

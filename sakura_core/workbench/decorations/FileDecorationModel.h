@@ -57,12 +57,16 @@ enum class EFileDecorationColor : std::uint8_t {
 };
 
 //! One provider's decoration for one resource, mirroring `vscode.FileDecoration`.
-struct FileDecoration final {
+class FileDecoration final {
+public:
+	FileDecoration(std::wstring badge, std::wstring tooltip, EFileDecorationColor color, bool propagate = true) noexcept
+		: m_badge(std::move(badge)), m_tooltip(std::move(tooltip)), m_color(color), m_propagate(propagate) {}
+
 	//! `FileDecoration.badge`. Upstream allows one or two characters; Git uses one.
-	std::wstring badge;
+	[[nodiscard]] const std::wstring& Badge() const noexcept { return m_badge; }
 	//! `FileDecoration.tooltip`, unlocalized.
-	std::wstring tooltip;
-	EFileDecorationColor color{ EFileDecorationColor::None };
+	[[nodiscard]] const std::wstring& Tooltip() const noexcept { return m_tooltip; }
+	[[nodiscard]] EFileDecorationColor Color() const noexcept { return m_color; }
 	/*!
 		@brief `FileDecoration.propagate`, upstream's `IDecorationData.bubble`.
 
@@ -70,18 +74,31 @@ struct FileDecoration final {
 		resource. The Git extension clears it for deleted resources alone, so a
 		folder is never colored by a file that no longer exists in it.
 	*/
-	bool propagate{ true };
+	[[nodiscard]] bool Propagates() const noexcept { return m_propagate; }
+	friend bool operator==(const FileDecoration&, const FileDecoration&) = default;
 
-	[[nodiscard]] bool operator==(const FileDecoration&) const = default;
+private:
+	std::wstring m_badge;
+	std::wstring m_tooltip;
+	EFileDecorationColor m_color;
+	bool m_propagate;
 };
 
 //! One decorated resource, keyed by its native path.
-struct FileDecorationEntry final {
-	//! An absolute Windows path. Separators may be either slash; case is ignored.
-	std::wstring path;
-	FileDecoration decoration;
+class FileDecorationEntry final {
+public:
+	FileDecorationEntry(std::wstring path, FileDecoration decoration) noexcept
+		: m_path(std::move(path)), m_decoration(std::move(decoration)) {}
 
-	[[nodiscard]] bool operator==(const FileDecorationEntry&) const = default;
+	//! An absolute Windows path. Separators may be either slash; case is ignored.
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+	[[nodiscard]] const FileDecoration& Decoration() const noexcept { return m_decoration; }
+	friend bool operator==(const FileDecorationEntry&, const FileDecorationEntry&) = default;
+
+private:
+	friend class FileDecorationTable;
+	std::wstring m_path;
+	FileDecoration m_decoration;
 };
 
 /*!
@@ -93,12 +110,12 @@ struct FileDecorationEntry final {
 	because the letters belong to resources this row is not.
 */
 struct ResolvedFileDecoration final {
-	EFileDecorationColor color{ EFileDecorationColor::None };
-	std::wstring badge;
-	std::wstring tooltip;
-	bool containsChildren{};
+	const EFileDecorationColor color{ EFileDecorationColor::None };
+	const std::wstring badge;
+	const std::wstring tooltip;
+	const bool containsChildren{};
 
-	[[nodiscard]] bool operator==(const ResolvedFileDecoration&) const = default;
+	friend bool operator==(const ResolvedFileDecoration&, const ResolvedFileDecoration&) = default;
 };
 
 //! Upstream's `localize('bubbleTitle', "Contains emphasized items")`, unlocalized.
@@ -114,24 +131,10 @@ namespace detail {
 }
 
 //! Case-insensitive, separator-insensitive path comparison with no trailing separator.
-[[nodiscard]] inline std::wstring FoldPath(std::wstring_view path)
+inline void FoldPath(std::wstring& path) noexcept
 {
-	std::wstring folded;
-	folded.reserve(path.size());
-	for (const wchar_t value : path) folded.push_back(FoldPathChar(value));
-	while (folded.size() > 1 && folded.back() == L'\\') folded.pop_back();
-	return folded;
-}
-
-//! True when `candidate` names a strict descendant of the folder `directory`.
-[[nodiscard]] inline bool IsDescendant(std::wstring_view directory, std::wstring_view candidate) noexcept
-{
-	if (directory.empty() || candidate.size() <= directory.size()) return false;
-	if (candidate.compare(0, directory.size(), directory) != 0) return false;
-	// A separator must actually follow, or `C:\foo` would swallow `C:\foobar`.
-	// A drive root already ends in one, and popping it would make every path on
-	// the drive its own sibling rather than its descendant.
-	return directory.back() == L'\\' || candidate[directory.size()] == L'\\';
+	for (auto& value : path) value = FoldPathChar(value);
+	while (path.size() > 1 && path.back() == L'\\') path.pop_back();
 }
 
 } // namespace detail
@@ -153,20 +156,16 @@ public:
 	//! `onDidChangeFileDecorations` carries the new set, never a delta.
 	void Replace(std::vector<FileDecorationEntry> entries)
 	{
-		m_entries.clear();
-		m_entries.reserve(entries.size());
-		for (auto& entry : entries) {
-			if (entry.path.empty()) continue;
-			m_entries.push_back({ detail::FoldPath(entry.path), std::move(entry.decoration) });
-		}
-		std::stable_sort(m_entries.begin(), m_entries.end(),
-			[](const Entry& left, const Entry& right) { return left.key < right.key; });
+		// Normalize and sort the incoming publication itself. The previous table
+		// remains visible until every key and duplicate has been resolved.
+		std::erase_if(entries, [](const auto& entry) { return entry.Path().empty(); });
+		for (auto& entry : entries) detail::FoldPath(entry.m_path);
+		std::ranges::stable_sort(entries, {}, &FileDecorationEntry::Path);
 		// A path published twice keeps the first entry, which is the one the
 		// provider's own walk reached first.
-		m_entries.erase(
-			std::unique(m_entries.begin(), m_entries.end(),
-				[](const Entry& left, const Entry& right) { return left.key == right.key; }),
-			m_entries.end());
+		const auto duplicates = std::ranges::unique(entries, {}, &FileDecorationEntry::Path);
+		entries.erase(duplicates.begin(), duplicates.end());
+		m_entries.swap(entries);
 	}
 
 	void Clear() noexcept { m_entries.clear(); }
@@ -186,50 +185,32 @@ public:
 	[[nodiscard]] std::optional<ResolvedFileDecoration> Resolve(
 		std::wstring_view path, bool includeChildren) const
 	{
-		const std::wstring key = detail::FoldPath(path);
-		if (key.empty()) return std::nullopt;
+		if (path.empty()) return std::nullopt;
+		std::wstring key;
+		key.reserve(path.size() + 1);
+		key.assign(path);
+		detail::FoldPath(key);
 
-		const FileDecoration* own = Find(key);
-		const FileDecoration* child = includeChildren ? FirstPropagatingDescendant(key) : nullptr;
-		if (own == nullptr && child == nullptr) return std::nullopt;
-
-		ResolvedFileDecoration resolved;
-		resolved.color = own != nullptr ? own->color : child->color;
-		if (child != nullptr) {
-			resolved.containsChildren = true;
-			resolved.tooltip = kContainsChildrenTooltip;
-		} else {
-			resolved.badge = own->badge;
-			resolved.tooltip = own->tooltip;
+		const auto found = std::ranges::lower_bound(m_entries, key, {}, &FileDecorationEntry::Path);
+		const auto* own = found != m_entries.end() && found->Path() == key ? &found->Decoration() : nullptr;
+		if (includeChildren) {
+			// Search the directory prefix, not its bare name. A sibling such as
+			// "repo.txt" sorts between "repo" and "repo\\child".
+			const auto directorySize = key.size();
+			if (key.back() != L'\\') key += L'\\';
+			auto cursor = std::ranges::lower_bound(m_entries, key, {}, &FileDecorationEntry::Path);
+			for (; cursor != m_entries.end() && cursor->Path().starts_with(key); ++cursor) {
+				if (cursor->Path().size() <= directorySize || !cursor->Decoration().Propagates()) continue;
+				return ResolvedFileDecoration{ own ? own->Color() : cursor->Decoration().Color(),
+					{}, std::wstring(kContainsChildrenTooltip), true };
+			}
 		}
-		return resolved;
+		if (!own) return std::nullopt;
+		return ResolvedFileDecoration{ own->Color(), own->Badge(), own->Tooltip(), false };
 	}
 
 private:
-	struct Entry final {
-		std::wstring key;
-		FileDecoration decoration;
-	};
-
-	[[nodiscard]] const FileDecoration* Find(const std::wstring& key) const
-	{
-		const auto found = std::lower_bound(m_entries.begin(), m_entries.end(), key,
-			[](const Entry& entry, const std::wstring& value) { return entry.key < value; });
-		if (found == m_entries.end() || found->key != key) return nullptr;
-		return &found->decoration;
-	}
-
-	[[nodiscard]] const FileDecoration* FirstPropagatingDescendant(const std::wstring& key) const
-	{
-		auto cursor = std::upper_bound(m_entries.begin(), m_entries.end(), key,
-			[](const std::wstring& value, const Entry& entry) { return value < entry.key; });
-		for (; cursor != m_entries.end() && detail::IsDescendant(key, cursor->key); ++cursor) {
-			if (cursor->decoration.propagate) return &cursor->decoration;
-		}
-		return nullptr;
-	}
-
-	std::vector<Entry> m_entries;
+	std::vector<FileDecorationEntry> m_entries;
 };
 
 } // namespace workbench::decorations

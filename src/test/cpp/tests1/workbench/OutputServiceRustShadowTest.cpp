@@ -49,8 +49,20 @@ struct RustApplyResponse final {
 }
 
 struct PendingRequest final {
+	PendingRequest() = default;
+	PendingRequest(const PendingRequest&) = delete;
+	PendingRequest& operator=(const PendingRequest&) = delete;
+
 	SakuraOutputShadowRequestV1 raw{};
-	std::vector<SakuraOutputShadowLogEntryV1> logEntries;
+	void SetLogEntries(std::vector<SakuraOutputShadowLogEntryV1> entries)
+	{
+		m_logEntries = std::move(entries);
+		raw.log_entries = m_logEntries.empty() ? nullptr : m_logEntries.data();
+		raw.log_entry_count = static_cast<std::uint64_t>(m_logEntries.size());
+	}
+
+private:
+	std::vector<SakuraOutputShadowLogEntryV1> m_logEntries;
 };
 
 void FillCommon(
@@ -76,8 +88,8 @@ void FillCommon(
 		? SAKURA_OUTPUT_SHADOW_REQUEST_HAS_EXPECTED_REVISION
 		: 0;
 	pending.raw.expected_revision = operation.expectedRevision.value_or(0);
-	pending.raw.owner_id = Span(owner.ownerId);
-	pending.raw.owner_generation = owner.generation;
+	pending.raw.owner_id = Span(owner.Id());
+	pending.raw.owner_generation = owner.Generation();
 	pending.raw.channel_id = Span(channelId);
 }
 
@@ -107,7 +119,8 @@ void FillLog(PendingRequest& pending, const OutputLogMutationRequest& request)
 {
 	FillCommon(pending, SAKURA_OUTPUT_SHADOW_OP_APPEND_LOG, request.operation,
 		request.owner, request.channelId);
-	pending.logEntries.reserve(request.entries.size());
+	std::vector<SakuraOutputShadowLogEntryV1> entries;
+	entries.reserve(request.entries.size());
 	for (const auto& entry : request.entries) {
 		SakuraOutputShadowLogEntryV1 raw{};
 		raw.struct_size = sizeof(raw);
@@ -119,10 +132,9 @@ void FillLog(PendingRequest& pending, const OutputLogMutationRequest& request)
 			raw.flags = SAKURA_OUTPUT_SHADOW_LOG_SOURCE_PRESENT;
 			raw.source = Span(*entry.source);
 		}
-		pending.logEntries.push_back(raw);
+		entries.push_back(raw);
 	}
-	pending.raw.log_entries = pending.logEntries.empty() ? nullptr : pending.logEntries.data();
-	pending.raw.log_entry_count = static_cast<std::uint64_t>(pending.logEntries.size());
+	pending.SetLogEntries(std::move(entries));
 }
 
 void FillChannel(
@@ -301,11 +313,11 @@ public:
 			return SakuraOutputShadowStatus::InternalError;
 		}
 		const auto parsed = DecodeOutputServiceRustSnapshotV1(bytes);
-		if (!parsed || parsed->revision != info.revision
-			|| parsed->stopped != (info.stopped != 0)
-			|| parsed->droppedNotificationCount != info.dropped_notification_count
-			|| parsed->channels.size() != info.channel_count
-			|| parsed->activeChannelId.has_value() != (info.active_channel_present != 0)) {
+		if (!parsed || parsed->Revision() != info.revision
+			|| parsed->Stopped() != (info.stopped != 0)
+			|| parsed->DroppedNotificationCount() != info.dropped_notification_count
+			|| parsed->Channels().size() != info.channel_count
+			|| parsed->ActiveChannelId().has_value() != (info.active_channel_present != 0)) {
 			return SakuraOutputShadowStatus::InternalError;
 		}
 		snapshot = *parsed;
@@ -340,7 +352,7 @@ private:
 
 OutputOwner Owner(std::string id, const std::uint64_t generation = 1)
 {
-	return { .ownerId = std::move(id), .generation = generation };
+	return { std::move(id), generation };
 }
 
 OutputOperation Operation(std::string id, const std::optional<std::uint64_t> revision = std::nullopt)
@@ -401,14 +413,14 @@ OutputDisposeOwnerRequest DisposeOwner(std::string operationId, OutputOwner owne
 
 void ExpectSnapshotsEqual(const OutputServiceSnapshot& expected, const OutputServiceSnapshot& actual)
 {
-	ASSERT_EQ(expected.revision, actual.revision);
-	ASSERT_EQ(expected.stopped, actual.stopped);
-	ASSERT_EQ(expected.droppedNotificationCount, actual.droppedNotificationCount);
-	ASSERT_EQ(expected.activeChannelId, actual.activeChannelId);
-	ASSERT_EQ(expected.channels.size(), actual.channels.size());
-	for (std::size_t index = 0; index < expected.channels.size(); ++index) {
-		const auto& left = expected.channels[index];
-		const auto& right = actual.channels[index];
+	ASSERT_EQ(expected.Revision(), actual.Revision());
+	ASSERT_EQ(expected.Stopped(), actual.Stopped());
+	ASSERT_EQ(expected.DroppedNotificationCount(), actual.DroppedNotificationCount());
+	ASSERT_EQ(expected.ActiveChannelId(), actual.ActiveChannelId());
+	ASSERT_EQ(expected.Channels().size(), actual.Channels().size());
+	for (std::size_t index = 0; index < expected.Channels().size(); ++index) {
+		const auto& left = expected.Channels()[index];
+		const auto& right = actual.Channels()[index];
 		EXPECT_EQ(left.channelId, right.channelId);
 		EXPECT_EQ(left.label, right.label);
 		EXPECT_EQ(left.owner, right.owner);
@@ -750,6 +762,8 @@ TEST(OutputServiceRustCandidate, LiveCandidateCoversEveryAcceptedCommitKind)
 		.channelId = logChannel,
 		.entries = {
 			{ .level = EOutputLogLevel::Warning, .message = "warning", .source = std::string("tests") },
+			// Even an absent source must cross the ABI as a valid empty span.
+			{ .level = EOutputLogLevel::Info, .message = "no source" },
 		},
 	};
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, authority.AppendLog(appendLog).status);
@@ -775,7 +789,7 @@ TEST(OutputServiceRustCandidate, LiveCandidateCoversEveryAcceptedCommitKind)
 	EXPECT_EQ(10U, diagnostics.appliedCommitCount);
 	EXPECT_EQ(EOutputServiceRustCandidateFault::None, diagnostics.fault);
 	EXPECT_TRUE(candidate.VerifySnapshot());
-	EXPECT_TRUE(authority.Snapshot().channels.empty());
+	EXPECT_TRUE(authority.Snapshot().Channels().empty());
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, authority.Stop().status);
 	candidate.ShutdownAfterOutputServiceStop();
 }
@@ -827,14 +841,20 @@ TEST(OutputServiceRustCandidate, LiveFeedTracksOnlyFreshAcceptedCommits)
 	EXPECT_EQ(3U, accepted.lastOperationRevision);
 	ASSERT_TRUE(candidate.VerifySnapshot());
 	const auto authoritativeSnapshot = authority.Snapshot();
-	ASSERT_EQ(1U, authoritativeSnapshot.channels.size());
-	EXPECT_EQ("accepted", authoritativeSnapshot.channels.front().text);
+	ASSERT_EQ(1U, authoritativeSnapshot.Channels().size());
+	EXPECT_EQ("accepted", authoritativeSnapshot.Channels().front().text);
 
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, authority.Stop().status);
 	EXPECT_TRUE(candidate.VerifySnapshot());
 	EXPECT_EQ(EOutputServiceRustCandidateState::Stopped, candidate.Diagnostics().state);
 	candidate.ShutdownAfterOutputServiceStop();
-	EXPECT_EQ(EOutputServiceRustCandidateState::Stopped, candidate.Diagnostics().state);
+	const auto stopped = candidate.Diagnostics();
+	EXPECT_EQ(EOutputServiceRustCandidateState::Stopped, stopped.state);
+	EXPECT_EQ(EOutputServiceRustCandidateFault::None, stopped.fault);
+	EXPECT_FALSE(candidate.VerifySnapshot());
+	candidate.ShutdownAfterOutputServiceStop();
+	EXPECT_EQ(stopped.lastOperationRevision, candidate.Diagnostics().lastOperationRevision);
+	EXPECT_EQ(stopped.lastCursor, candidate.Diagnostics().lastCursor);
 }
 
 TEST(OutputServiceRustCandidate, NonFreshBootstrapFaultsWithoutRetainingFeedOwnership)
@@ -861,8 +881,8 @@ TEST(OutputServiceRustCandidate, NonFreshBootstrapFaultsWithoutRetainingFeedOwne
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		authority.AppendOutput(Text("bootstrap-later", owner, "bootstrap.output", "cpp-only")).status);
 	EXPECT_EQ(0U, candidate.Diagnostics().appliedCommitCount);
-	ASSERT_EQ(1U, authority.Snapshot().channels.size());
-	EXPECT_EQ("cpp-only", authority.Snapshot().channels.front().text);
+	ASSERT_EQ(1U, authority.Snapshot().Channels().size());
+	EXPECT_EQ("cpp-only", authority.Snapshot().Channels().front().text);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, authority.Stop().status);
 	candidate.ShutdownAfterOutputServiceStop();
 }
@@ -953,8 +973,8 @@ TEST(OutputServiceRustCandidate, BoundedFeedGapIsTerminalAndNeverResynchronizes)
 		authority.AppendOutput(Text("gap-after-terminal", owner, "gap.output", " later")).status);
 	EXPECT_EQ(0U, candidate.Diagnostics().appliedCommitCount);
 	const auto authoritySnapshot = authority.Snapshot();
-	ASSERT_EQ(1U, authoritySnapshot.channels.size());
-	EXPECT_EQ("accepted by C++ later", authoritySnapshot.channels.front().text);
+	ASSERT_EQ(1U, authoritySnapshot.Channels().size());
+	EXPECT_EQ("accepted by C++ later", authoritySnapshot.Channels().front().text);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, authority.Stop().status);
 	candidate.ShutdownAfterOutputServiceStop();
 }
@@ -985,9 +1005,9 @@ TEST(OutputServiceRustCandidate, SnapshotMismatchFaultsWithoutChangingCppAuthori
 	EXPECT_EQ(2U, mismatch.lastCursor);
 	EXPECT_EQ(2U, mismatch.appliedCommitCount);
 	const auto authoritySnapshot = authority.Snapshot();
-	ASSERT_EQ(1U, authoritySnapshot.channels.size());
-	EXPECT_EQ("cdef", authoritySnapshot.channels.front().text);
-	EXPECT_EQ(2U, authoritySnapshot.channels.front().droppedCharacterCount);
+	ASSERT_EQ(1U, authoritySnapshot.Channels().size());
+	EXPECT_EQ("cdef", authoritySnapshot.Channels().front().text);
+	EXPECT_EQ(2U, authoritySnapshot.Channels().front().droppedCharacterCount);
 
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		authority.AppendOutput(Text("mismatch-after-terminal", owner, "mismatch.output", "z")).status);

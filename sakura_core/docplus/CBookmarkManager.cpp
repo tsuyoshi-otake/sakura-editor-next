@@ -11,8 +11,8 @@
 #include "agent/CSearchAgent.h"
 #include "extmodule/CBregexp.h"
 
-bool CBookmarkGetter::IsBookmarked() const{ return m_pcDocLine->m_sMark.m_cBookmarked; }
-void CBookmarkSetter::SetBookmark(bool bFlag){ m_pcDocLine->m_sMark.m_cBookmarked = bFlag; }
+bool CBookmarkGetter::IsBookmarked() const{ return m_pcDocLine->GetMarks().Bookmarked(); }
+void CBookmarkSetter::SetBookmark(bool bFlag){ m_pcDocLine->SetBookmark(bFlag); }
 
 //!ブックマークの全解除
 /*
@@ -42,27 +42,27 @@ bool CBookmarkManager::SearchBookMark(
 
 	// 後方検索
 	if( bPrevOrNext == SEARCH_BACKWARD ){
-		nLinePos--;
+		--nLinePos;
 		pDocLine = m_pcDocLineMgr->GetLine( nLinePos );
 		while( pDocLine ){
 			if(CBookmarkGetter(pDocLine).IsBookmarked()){
 				*pnLineNum = nLinePos;				/* マッチ行 */
 				return true;
 			}
-			nLinePos--;
+			--nLinePos;
 			pDocLine = pDocLine->GetPrevLine();
 		}
 	}
 	// 前方検索
 	else{
-		nLinePos++;
+		++nLinePos;
 		pDocLine = m_pcDocLineMgr->GetLine( nLinePos );
 		while( nullptr != pDocLine ){
 			if(CBookmarkGetter(pDocLine).IsBookmarked()){
 				*pnLineNum = nLinePos;				/* マッチ行 */
 				return true;
 			}
-			nLinePos++;
+			++nLinePos;
 			pDocLine = pDocLine->GetNextLine();
 		}
 	}
@@ -76,10 +76,7 @@ bool CBookmarkManager::SearchBookMark(
 */
 void CBookmarkManager::SetBookMarks( wchar_t* pMarkLines )
 {
-	CDocLine*	pCDocLine;
-	wchar_t *p;
-	wchar_t delim[] = L", ";
-	p = pMarkLines;
+	auto* p = pMarkLines;
 	if( p[0] == L':' ){
 		if( p[1] == L'0' ){
 			// ver2 形式 [0-9a-v] 0-31(終端バージョン) [w-zA-Z\+\-] 0-31
@@ -110,9 +107,8 @@ void CBookmarkManager::SetBookMarks( wchar_t* pMarkLines )
 				}
 				if( bSeparete ){
 					nLineNum += nLineTemp;
-					pCDocLine = m_pcDocLineMgr->GetLine( CLogicInt(nLineNum) );
-					if( pCDocLine ){
-						CBookmarkSetter(pCDocLine).SetBookmark(true);
+					if (auto* line = m_pcDocLineMgr->GetLine(CLogicInt(nLineNum))) {
+						CBookmarkSetter(line).SetBookmark(true);
 					}
 					nLineNum++;
 					nLineTemp = 0;
@@ -126,12 +122,12 @@ void CBookmarkManager::SetBookMarks( wchar_t* pMarkLines )
 		}
 	}else{
 		// 旧形式 行番号,区切り
-		wchar_t *context{ nullptr };
-		while(wcstok_s(p, delim, &context) != nullptr) {
-			while(wcschr(delim, *p) != nullptr)p++;
-			pCDocLine=m_pcDocLineMgr->GetLine( CLogicInt(_wtol(p)) );
-			if(pCDocLine)CBookmarkSetter(pCDocLine).SetBookmark(true);
-			p += wcslen(p) + 1;
+		constexpr wchar_t delim[] = L", ";
+		wchar_t* context = nullptr;
+		for (auto* number = wcstok_s(p, delim, &context); number; number = wcstok_s(nullptr, delim, &context)) {
+			if (auto* line = m_pcDocLineMgr->GetLine(CLogicInt(_wtol(number)))) {
+				CBookmarkSetter(line).SetBookmark(true);
+			}
 		}
 	}
 }
@@ -193,10 +189,10 @@ LPCWSTR CBookmarkManager::GetBookMarks()
 			}
 			auto nBuff2Len = int(wcslen(szBuff2));
 			if( nBuff2Len + nTextLen > MAX_MARKLINES_LEN ) break;	//2002.01.17
-			wcscpy( szText + nTextLen, szBuff2 );
+			wmemcpy(szText + nTextLen, szBuff2, nBuff2Len + 1);
 			nTextLen += nBuff2Len;
 		}
-		nLinePos++;
+		++nLinePos;
 		pCDocLine = pCDocLine->GetNextLine();
 	}
 	return szText; // Feb. 17, 2003 genta
@@ -216,7 +212,7 @@ void CBookmarkManager::MarkSearchWord(
 	int			nLineLen;
 
 	/* 1==正規表現 */
-	if( sSearchOption.bRegularExp ){
+	if( sSearchOption.UsesRegex() ){
 		CBregexp*	pRegexp = pattern.GetRegexp();
 		pDocLine = m_pcDocLineMgr->GetLine( CLogicInt(0) );
 		while( pDocLine ){
@@ -231,7 +227,7 @@ void CBookmarkManager::MarkSearchWord(
 		}
 	}
 	/* 1==単語のみ検索 */
-	else if( sSearchOption.bWordOnly ){
+	else if( sSearchOption.WholeWords() ){
 		const wchar_t*	pszPattern = pattern.GetKey();
 		const int	nPatternLen = pattern.GetLen();
 		// 検索語を単語に分割して searchWordsに格納する。
@@ -243,7 +239,7 @@ void CBookmarkManager::MarkSearchWord(
 			if(!CBookmarkGetter(pDocLine).IsBookmarked()){
 				pLine = pDocLine->GetDocLineStrWithEOL(&nLineLen);
 				int nMatchLen;
-				if( CSearchAgent::SearchStringWord(pLine, nLineLen, 0, searchWords, sSearchOption.bLoHiCase, &nMatchLen) ){
+				if( CSearchAgent::SearchStringWord(pLine, nLineLen, 0, searchWords, sSearchOption.MatchCase(), &nMatchLen) ){
 					CBookmarkSetter(pDocLine).SetBookmark(true);
 				}
 			}

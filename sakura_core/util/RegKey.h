@@ -14,14 +14,10 @@ class CRegKey
 	using Me = CRegKey;
 
 protected:
-	HKEY _root;
-	HKEY _key;
+	HKEY _root = nullptr;
+	HKEY _key = nullptr;
 public:
-	CRegKey()
-	{
-		_root = nullptr;
-		_key = nullptr;
-	}
+	CRegKey() = default;
 
 	CRegKey(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
@@ -76,7 +72,7 @@ public:
 		DWORD dwType = REG_SZ;
 		DWORD nError = 0;
 		DWORD getChars = nMaxChar;
-		if ((nError = RegQueryValueEx(_key, valueName, nullptr, &dwType, (LPBYTE)buffer, &getChars)) != 0)
+		if ((nError = RegQueryValueEx(_key, valueName, nullptr, &dwType, reinterpret_cast<BYTE*>(buffer), &getChars)) != 0)
 		{
 			return nError;
 		}
@@ -91,7 +87,7 @@ public:
 		DWORD dwType = REG_BINARY;
 		DWORD nError = 0;
 		DWORD getChars = nMaxChar;
-		if ((nError = RegQueryValueEx(_key, valueName, nullptr, &dwType, (LPBYTE)buffer, &getChars)) != 0)
+		if ((nError = RegQueryValueEx(_key, valueName, nullptr, &dwType, buffer, &getChars)) != 0)
 		{
 			return nError;
 		}
@@ -105,10 +101,10 @@ public:
 	{
 		if(nMaxChar == -1)
 		{
-			nMaxChar = (DWORD)wcslen(buffer) * sizeof(WCHAR);
+			nMaxChar = static_cast<DWORD>(wcslen(buffer)) * sizeof(WCHAR);
 		}
 		DWORD nError = 0;
-		if ((nError = RegSetValueEx(_key, valueName, 0, REG_SZ, (LPBYTE)buffer, nMaxChar)) != 0)
+		if ((nError = RegSetValueEx(_key, valueName, 0, REG_SZ, reinterpret_cast<const BYTE*>(buffer), nMaxChar)) != 0)
 		{
 			return nError;
 		}
@@ -117,7 +113,7 @@ public:
 	int SetValue(const WCHAR* valueName, const BYTE* buffer, int nMaxChar, DWORD dwType)
 	{
 		DWORD nError = 0;
-		if ((nError = RegSetValueEx(_key, valueName, 0, dwType, (LPBYTE)buffer, nMaxChar)) != 0)
+		if ((nError = RegSetValueEx(_key, valueName, 0, dwType, buffer, nMaxChar)) != 0)
 		{
 			return nError;
 		}

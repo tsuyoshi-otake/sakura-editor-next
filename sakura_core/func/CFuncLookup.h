@@ -19,22 +19,32 @@
 #define SAKURA_CFUNCLOOKUP_9470508D_849D_463F_B507_7843D4D85B4A_H_
 #pragma once
 
-#include <Windows.h>
+#include "cxx/WindowMessage.hpp"
+#include <functional>
+#include <optional>
+#include <string_view>
+#include <type_traits>
 #include "_main/global.h"
 #include "config/maxdata.h"
 #include "func/Funccode.h"
-struct MacroRec;// 2007.11.02 ryoji
-struct CommonSetting;// 2002/2/10 aroka
+struct CommonSetting;
 
-//! マクロ情報
+//! Shared settings store the name, file and reload policy in this order.
+//! Commit a complete row so UI text buffers cannot alias the live table.
 struct MacroRec {
-	WCHAR	m_szName[MACRONAME_MAX];	//!< 表示名
-	WCHAR	m_szFile[_MAX_PATH+1];	//!< ファイル名(ディレクトリを含まない)
-	bool	m_bReloadWhenExecute;	//	実行時に読み込みなおすか（デフォルトon）
-	
-	bool IsEnabled() const { return m_szFile[0] != L'\0'; }
-	const WCHAR* GetTitle() const { return m_szName[0] == L'\0' ? m_szFile: m_szName; }	// 2007.11.02 ryoji 追加
+	[[nodiscard]] static MacroRec From(std::wstring_view name, std::wstring_view file, bool reload) noexcept;
+	[[nodiscard]] const wchar_t* Name() const noexcept { return m_szName; }
+	[[nodiscard]] const wchar_t* File() const noexcept { return m_szFile; }
+	[[nodiscard]] bool ReloadWhenExecute() const noexcept { return m_bReloadWhenExecute; }
+	[[nodiscard]] bool IsEnabled() const noexcept { return m_szFile[0] != L'\0'; }
+	[[nodiscard]] const wchar_t* GetTitle() const noexcept { return *m_szName ? m_szName : m_szFile; }
+
+private:
+	WCHAR m_szName[MACRONAME_MAX]{};
+	WCHAR m_szFile[_MAX_PATH + 1]{};
+	bool m_bReloadWhenExecute = false;
 };
+static_assert(std::is_standard_layout_v<MacroRec> && std::is_trivially_copyable_v<MacroRec>);
 
 /*!
 	@brief 表示用文字列等の取得
@@ -44,36 +54,28 @@ struct MacroRec {
 class CFuncLookup {
 
 public:
-	//	Oct. 15, 2001 genta 引数追加
-	// 2007.11.02 ryoji 引数変更（CSMacroMgr->MacroRec）
-//	CFuncLookup( HINSTANCE hInst, MacroRec* pMacroRec, CommonSetting* pCom )
-//		: m_pMacroRec( pMacroRec ), m_pCommon( pCom ) {}
-	CFuncLookup() : m_pMacroRec( nullptr ){}
-
-	void Init( MacroRec* pMacroRec, CommonSetting* pCom ){
-		m_pMacroRec = pMacroRec;
-		m_pCommon = pCom;
-	}
+	// Built-in commands are available before binding. Macro and custom menu
+	// names come from the same settings draft or document mapping.
+	void Bind(const CommonSetting& settings) noexcept { m_settings = std::cref(settings); }
+	void Bind(CommonSetting&&) = delete;
 
 	EFunctionCode Pos2FuncCode( int category, int position, bool bGetUnavailable = true ) const;	// 2007.10.31 ryoji bGetUnavailableパラメータ追加
 	bool Pos2FuncName( int category, int position, WCHAR* ptr, size_t size ) const;
 	bool Funccode2Name( int funccode, WCHAR* ptr, size_t size ) const ;
-	const WCHAR* Category2Name( int category ) const;
+	static const WCHAR* Category2Name( int category );
 	const WCHAR* Custmenu2Name( int index, LPWSTR buf, size_t size ) const;
 
-	void SetCategory2Combo( HWND hComboBox ) const ;
-	void SetListItem( HWND hListBox, int category ) const;
+	static void SetCategory2Combo(cxx::WindowMessage::Handle combo);
+	void SetListItem(cxx::WindowMessage::Handle list, int category) const;
 	
-	int GetCategoryCount(void) const {
+	[[nodiscard]] static int GetCategoryCount() noexcept {
 		return nsFuncCode::nFuncKindNum + 3;	//分類＋外部マクロ＋カスタムメニュー＋プラグイン
 	}
 	
-	int GetItemCount(int category) const;
+	static int GetItemCount(int category);
 
 private:
-	MacroRec* m_pMacroRec;	//!< マクロ情報	// 2007.11.02 ryoji メンバ変更（CSMacroMgr->MacroRec）
-	
-	CommonSetting* m_pCommon;	//! 共通設定データ領域へのポインタ
+	std::optional<std::reference_wrapper<const CommonSetting>> m_settings;
 };
 
 /* [EOF] */

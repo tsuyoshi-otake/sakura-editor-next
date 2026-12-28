@@ -9,6 +9,7 @@
 #pragma once
 
 #include "theme/CThemeService.h"
+#include "cxx/WindowMessage.hpp"
 
 #include <Windows.h>
 
@@ -30,16 +31,14 @@ public:
 	//! alpha of 0 shows nothing). The window is created on first use, owned by
 	//! `anchor`'s top-level window. An empty rectangle hides the overlay.
 	//! Returns false when the window could not be created.
-	bool Show( HWND anchor, HINSTANCE instance, const RECT& screenRect, theme::ThemeColor color );
+	bool Show( cxx::WindowMessage::Handle anchor, HINSTANCE instance, const RECT& screenRect, theme::ThemeColor color );
 	void Hide() noexcept;
 	void Destroy() noexcept;
 	[[nodiscard]] bool IsVisible() const noexcept;
-	[[nodiscard]] HWND GetHwnd() const noexcept;
-	//! The rectangle last shown, in screen coordinates; empty while hidden.
-	[[nodiscard]] RECT ShownRect() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept;
 
 private:
-	HWND m_window{};
+	cxx::WindowMessage::Handle m_window{};
 	RECT m_shown{};
 	COLORREF m_color{};
 	BYTE m_alpha{};

@@ -6,6 +6,7 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "window/CCustomTitleBar.h"
 #include "CSelectLang.h"
 
@@ -16,7 +17,6 @@
 
 #include "window/CCustomFrameController.h"
 #include "workbench/IconMetrics.h"
-#include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/CodiconsActivityIcons.h"
 #include "workbench/icons/CodiconGlyphTable.h"
 
@@ -42,8 +42,8 @@ void PaintButtonBackground(
 		return;
 	}
 	const COLORREF color = hit == HTCLOSE
-		? palette.danger.ToColorRef()
-		: palette.raised.ToColorRef();
+		? palette.Color(theme::ColorRole::Danger).ToColorRef()
+		: palette.Color(theme::ColorRole::Raised).ToColorRef();
 	Fill(dc, rect, color);
 }
 
@@ -72,43 +72,15 @@ void PaintTitleControlBackground(
 ) noexcept
 {
 	if (control == pressedControl) {
-		Fill(dc, rect, palette.accent.ToColorRef());
+		Fill(dc, rect, palette.Color(theme::ColorRole::Accent).ToColorRef());
 	} else if (control == hotControl) {
-		Fill(dc, rect, palette.raised.ToColorRef());
+		Fill(dc, rect, palette.Color(theme::ColorRole::Raised).ToColorRef());
 	}
 }
 
 [[nodiscard]] wchar_t CodiconGlyph(std::wstring_view name) noexcept
 {
 	return workbench::icons::FindCodiconGlyph(name).value_or(L'\0');
-}
-
-[[nodiscard]] bool PaintFontGlyph(
-	HDC dc,
-	const workbench::icons::IconRect& box,
-	HFONT font,
-	wchar_t glyph,
-	COLORREF color
-) noexcept
-{
-	if (dc == nullptr || font == nullptr || glyph == L'\0' || box.Width() <= 0 || box.Height() <= 0) {
-		return false;
-	}
-	const int saved = ::SaveDC(dc);
-	if (saved == 0) return false;
-	const HGDIOBJ oldFont = ::SelectObject(dc, font);
-	if (oldFont == nullptr || oldFont == HGDI_ERROR) {
-		::RestoreDC(dc, saved);
-		return false;
-	}
-	::SetBkMode(dc, TRANSPARENT);
-	::SetTextColor(dc, color);
-	RECT glyphRect{ box.left, box.top, box.right, box.bottom };
-	const wchar_t text[] = { glyph, L'\0' };
-	const int drawn = ::DrawTextW(dc, text, 1, &glyphRect,
-		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-	::RestoreDC(dc, saved);
-	return drawn != 0;
 }
 
 void PaintGlyph(
@@ -142,7 +114,7 @@ void PaintGlyph(
 	const UINT dpi = static_cast<UINT>(std::max(96, ::GetDeviceCaps(dc, LOGPIXELSX)));
 	const auto box = workbench::icons::CenteredIconBounds(
 		{ rect.left, rect.top, rect.right, rect.bottom }, workbench::icons::kStatusIconDip, dpi);
-	if (PaintFontGlyph(dc, box, codiconFont, CodiconGlyph(glyphName), color)) return;
+	if (workbench::icons::PaintCodiconGlyph(dc, box, codiconFont, CodiconGlyph(glyphName), color)) return;
 	workbench::icons::codicons::Draw(dc, box, icon, color);
 }
 
@@ -191,7 +163,7 @@ void PaintTitleControlGlyph(
 	const UINT dpi = static_cast<UINT>(std::max(96, ::GetDeviceCaps(dc, LOGPIXELSX)));
 	const auto box = workbench::icons::CenteredIconBounds(
 		{ rect.left, rect.top, rect.right, rect.bottom }, workbench::icons::kStatusIconDip, dpi);
-	if (PaintFontGlyph(dc, box, codiconFont, CodiconGlyph(glyphName), color)) return;
+	if (workbench::icons::PaintCodiconGlyph(dc, box, codiconFont, CodiconGlyph(glyphName), color)) return;
 	workbench::icons::codicons::Draw(dc, box, icon, color);
 }
 
@@ -217,7 +189,7 @@ void PaintUpdateIndicator(
 	const RECT pill = CustomFrameUpdateIndicatorPillRect(rect, dpi);
 	if (::IsRectEmpty(&pill)) return;
 	const COLORREF fill =
-		(highlighted ? palette.buttonHoverBackground : palette.buttonBackground).ToColorRef();
+		(highlighted ? palette.Color(theme::ColorRole::ButtonHoverBackground) : palette.Color(theme::ColorRole::ButtonBackground)).ToColorRef();
 	const int saved = ::SaveDC(dc);
 	if (saved == 0) return;
 	// `RoundRect` strokes its outline with the current pen, so the pen has to carry the
@@ -235,7 +207,7 @@ void PaintUpdateIndicator(
 	const std::wstring label = CustomFrameControlName(CustomFrameControl::Update);
 	if (font != nullptr) (void)::SelectObject(dc, font);
 	::SetBkMode(dc, TRANSPARENT);
-	::SetTextColor(dc, palette.buttonForeground.ToColorRef());
+	::SetTextColor(dc, palette.Color(theme::ColorRole::ButtonForeground).ToColorRef());
 	RECT textRect = pill;
 	::DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &textRect,
 		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -258,45 +230,6 @@ void PaintTitleControlFocus(HDC dc, const RECT& rect, COLORREF color) noexcept
 }
 
 } // namespace
-
-CCustomTitleBar::~CCustomTitleBar() noexcept
-{
-	ReleaseCodiconFont();
-}
-
-HFONT CCustomTitleBar::AcquireCodiconFont(int height) const noexcept
-{
-	if (height <= 0) return nullptr;
-	const auto faceName = workbench::icons::CCodiconFont::Instance().FaceName();
-	if (faceName.empty() || faceName.size() >= LF_FACESIZE) {
-		ReleaseCodiconFont();
-		return nullptr;
-	}
-	if (m_codiconFont != nullptr && m_codiconFontHeight == height) return m_codiconFont;
-
-	ReleaseCodiconFont();
-	LOGFONTW logFont{};
-	logFont.lfHeight = -height;
-	logFont.lfWeight = FW_NORMAL;
-	logFont.lfCharSet = DEFAULT_CHARSET;
-	logFont.lfOutPrecision = OUT_TT_PRECIS;
-	logFont.lfClipPrecision = CLIP_DEFAULT_PRECIS;
-	logFont.lfQuality = CLEARTYPE_QUALITY;
-	logFont.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
-	std::copy(faceName.begin(), faceName.end(), std::begin(logFont.lfFaceName));
-	logFont.lfFaceName[faceName.size()] = L'\0';
-
-	m_codiconFont = ::CreateFontIndirectW(&logFont);
-	if (m_codiconFont != nullptr) m_codiconFontHeight = height;
-	return m_codiconFont;
-}
-
-void CCustomTitleBar::ReleaseCodiconFont() const noexcept
-{
-	if (m_codiconFont != nullptr) ::DeleteObject(m_codiconFont);
-	m_codiconFont = nullptr;
-	m_codiconFontHeight = 0;
-}
 
 std::wstring CustomFrameControlName(CustomFrameControl control)
 {
@@ -348,12 +281,12 @@ theme::ThemeColor CustomTitleBarGlyphColor(
 ) noexcept
 {
 	return hit == HTCLOSE && (hotHit == HTCLOSE || pressedHit == HTCLOSE)
-		? palette.highlightText
-		: (active ? palette.primaryText : palette.secondaryText);
+		? palette.Color(theme::ColorRole::HighlightText)
+		: (active ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText));
 }
 
 void CCustomTitleBar::Paint(
-	HWND owner,
+	cxx::WindowMessage::Handle owner,
 	HDC dc,
 	const CustomFrameLayout& layout,
 	const theme::ThemePalette& palette,
@@ -364,15 +297,15 @@ void CCustomTitleBar::Paint(
 	CustomFrameControl hotControl,
 	CustomFrameControl pressedControl,
 	CustomFrameControl focusedControl
-) const noexcept
+) noexcept
 {
 	if (owner == nullptr || dc == nullptr) {
 		return;
 	}
 	const UINT dpi = static_cast<UINT>(std::max(96, ::GetDeviceCaps(dc, LOGPIXELSX)));
-	const HFONT codiconFont = AcquireCodiconFont(
+	const HFONT codiconFont = m_codiconFont.Acquire(
 		workbench::icons::ScaleDip(workbench::icons::kStatusIconDip, dpi));
-	Fill(dc, layout.title, palette.titleBar.ToColorRef());
+	Fill(dc, layout.title, palette.Color(theme::ColorRole::TitleBar).ToColorRef());
 	PaintButtonBackground(dc, layout.minimizeButton, HTMINBUTTON, hotHit, pressedHit, palette);
 	PaintButtonBackground(dc, layout.maximizeButton, HTMAXBUTTON, hotHit, pressedHit, palette);
 	PaintButtonBackground(dc, layout.closeButton, HTCLOSE, hotHit, pressedHit, palette);
@@ -396,20 +329,20 @@ void CCustomTitleBar::Paint(
 			if (control == focusedControl) {
 				const RECT pill = CustomFrameUpdateIndicatorPillRect(rect, dpi);
 				if (!::IsRectEmpty(&pill)) {
-					PaintTitleControlFocus(dc, pill, palette.buttonForeground.ToColorRef());
+					PaintTitleControlFocus(dc, pill, palette.Color(theme::ColorRole::ButtonForeground).ToColorRef());
 				}
 			}
 			continue;
 		}
 		PaintTitleControlBackground(dc, rect, control, hotControl, pressedControl, palette);
 		const COLORREF controlColor = control == pressedControl
-			? palette.highlightText.ToColorRef()
-			: (active ? palette.primaryText : palette.secondaryText).ToColorRef();
+			? palette.Color(theme::ColorRole::HighlightText).ToColorRef()
+			: (active ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef();
 		PaintTitleControlGlyph(dc, rect, control, controlColor, codiconFont);
-		if (control == focusedControl) PaintTitleControlFocus(dc, rect, palette.accent.ToColorRef());
+		if (control == focusedControl) PaintTitleControlFocus(dc, rect, palette.Color(theme::ColorRole::Accent).ToColorRef());
 	}
 
-	const COLORREF glyphColor = (active ? palette.primaryText : palette.secondaryText).ToColorRef();
+	const COLORREF glyphColor = (active ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef();
 	PaintGlyph(dc, layout.minimizeButton, HTMINBUTTON, glyphColor, 1, false, codiconFont);
 	PaintGlyph(dc, layout.maximizeButton, HTMAXBUTTON, glyphColor, 1, ::IsZoomed(owner) != FALSE, codiconFont);
 	PaintGlyph(dc, layout.closeButton, HTCLOSE,
@@ -433,7 +366,7 @@ void CCustomTitleBar::Paint(
 	if (titleLength > 0 && !::IsRectEmpty(&layout.captionText)) {
 		const HGDIOBJ oldFont = font == nullptr ? nullptr : ::SelectObject(dc, font);
 		::SetBkMode(dc, TRANSPARENT);
-		::SetTextColor(dc, (active ? palette.primaryText : palette.secondaryText).ToColorRef());
+		::SetTextColor(dc, (active ? palette.Color(theme::ColorRole::PrimaryText) : palette.Color(theme::ColorRole::SecondaryText)).ToColorRef());
 		RECT textRect = layout.captionText;
 		::DrawTextW(dc, title.data(), titleLength, &textRect,
 			DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -442,7 +375,7 @@ void CCustomTitleBar::Paint(
 		}
 	}
 
-	const HPEN borderPen = ::CreatePen(PS_SOLID, 1, palette.border.ToColorRef());
+	const HPEN borderPen = ::CreatePen(PS_SOLID, 1, palette.Color(theme::ColorRole::Border).ToColorRef());
 	const HGDIOBJ oldPen = ::SelectObject(dc, borderPen);
 	::MoveToEx(dc, layout.title.left, layout.title.bottom - 1, nullptr);
 	::LineTo(dc, layout.title.right, layout.title.bottom - 1);

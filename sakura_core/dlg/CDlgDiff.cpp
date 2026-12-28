@@ -19,9 +19,9 @@
 */
 
 #include "StdAfx.h"
+#include "env/DLLSHAREDATA.h"
 #include "dlg/CDlgDiff.h"
 #include "dlg/CDlgOpenFile.h"
-#include "window/CEditWnd.h"
 #include "func/Funccode.h"
 #include "util/shell.h"
 #include "util/string_ex2.h"
@@ -94,16 +94,14 @@ CDlgDiff::CDlgDiff()
 }
 
 /* モーダルダイアログの表示 */
-int CDlgDiff::DoModal(
-	HINSTANCE			hInstance,
-	HWND				hwndParent,
-	LPARAM				lParam,
-	const WCHAR*		pszPath		//自ファイル
-)
+int CDlgDiff::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const WCHAR* pszPath)
 {
-	wcscpy(m_szFile1, pszPath);
+	m_window = nullptr;
+	m_destination = {};
+	m_szFile2[0] = 0;
+	wcscpy_s(m_szFile1, pszPath);
 
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_DIFF, lParam );
+	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_DIFF );
 }
 
 BOOL CDlgDiff::OnBnClicked( int wID )
@@ -122,14 +120,13 @@ BOOL CDlgDiff::OnBnClicked( int wID )
 			wcscpy( szPath, m_szFile2 );
 			/* ファイルオープンダイアログの初期化 */
 			cDlgOpenFile.Create(
-				m_hInstance,
 				GetHwnd(),
 				L"*.*",
 				m_szFile1 /*m_szFile2*/
 			);
 			if( cDlgOpenFile.DoModal_GetOpenFileName( szPath ) )
 			{
-				wcscpy( m_szFile2, szPath );
+				wcscpy_s( m_szFile2, szPath );
 				ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_DIFF_DST, m_szFile2 );
 				//外部ファイルを選択状態に
 				::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST1, TRUE );
@@ -171,7 +168,7 @@ BOOL CDlgDiff::OnBnClicked( int wID )
 		{
 			//	Aug. 9, 2003 genta
 			//	ListBoxが選択されていなかったら，先頭のファイルを選択する．
-			HWND hwndList = GetItemHwnd( IDC_LIST_DIFF_FILES );
+			auto hwndList = GetItemHwnd( IDC_LIST_DIFF_FILES );
 			if( ApiWrap::List_GetCurSel( hwndList ) == LB_ERR )
 			{
 				ApiWrap::List_SetCurSel( hwndList, m_nIndexSave );
@@ -198,7 +195,7 @@ BOOL CDlgDiff::OnBnClicked( int wID )
 void CDlgDiff::SetData( void )
 {
 	//オプション
-	m_nDiffFlgOpt = m_pShareData->m_nDiffFlgOpt;
+	m_nDiffFlgOpt = m_pShareData->DiffOptions();
 	if( m_nDiffFlgOpt & 0x0001 ) ::CheckDlgButton( GetHwnd(), IDC_CHECK_DIFF_OPT_CASE,   TRUE );
 	if( m_nDiffFlgOpt & 0x0002 ) ::CheckDlgButton( GetHwnd(), IDC_CHECK_DIFF_OPT_SPACE,  TRUE );
 	if( m_nDiffFlgOpt & 0x0004 ) ::CheckDlgButton( GetHwnd(), IDC_CHECK_DIFF_OPT_SPCCHG, TRUE );
@@ -224,115 +221,20 @@ void CDlgDiff::SetData( void )
 	if( m_nDiffFlgOpt & 0x0040 ) ::CheckDlgButton( GetHwnd(), IDC_CHECK_DIFF_EXEC_STATE, TRUE );
 
 	/* 見つからないときメッセージを表示 */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_NOTIFYNOTFOUND, m_pShareData->m_Common.m_sSearch.m_bNOTIFYNOTFOUND );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_NOTIFYNOTFOUND, m_pShareData->CommonSettings().m_sSearch.m_bNOTIFYNOTFOUND );
 	
 	/* 先頭（末尾）から再検索 */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_SEARCHALL, m_pShareData->m_Common.m_sSearch.m_bSearchAll );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_SEARCHALL, m_pShareData->CommonSettings().m_sSearch.m_bSearchAll );
 
-	/* 編集中のファイル一覧を作成する */
-	{
-		HWND		hwndList;
-		int			nRowNum;
-		EditNode	*pEditNode;
-		EditInfo	*pFileInfo;
-		int			i;
-		int			nItem;
-		WCHAR		szName[512];
-		int			count = 0;
-		int			selIndex = 0;
-		ECodeType	code;
-		int			selCode = CODE_NONE;
-
-		// 自分の文字コードを取得
-		::SendMessageAny( CEditWnd::getInstance()->GetHwnd(), MYWM_GETFILEINFO, 0, 0 );
-		pFileInfo = &m_pShareData->m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-		code = pFileInfo->m_nCharCode;
-
-		/* リストのハンドル取得 */
-		hwndList = GetItemHwnd( IDC_LIST_DIFF_FILES );
-
-		/* 現在開いている編集窓のリストをメニューにする */
-		nRowNum = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNode, TRUE );
-		if( nRowNum > 0 )
-		{
-			// 水平スクロール幅は実際に表示する文字列の幅を計測して決める	// 2009.09.26 ryoji
-			CTextWidthCalc calc(hwndList);
-			int score = 0;
-			WCHAR		szFile1[_MAX_PATH];
-			SplitPath_FolderAndFile(m_szFile1, nullptr, szFile1);
-			for( i = 0; i < nRowNum; i++ )
-			{
-				/* トレイからエディタへの編集ファイル名要求通知 */
-				::SendMessageAny( pEditNode[i].GetHwnd(), MYWM_GETFILEINFO, 0, 0 );
-				pFileInfo = (EditInfo*)&m_pShareData->m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-
-				/* 自分ならスキップ */
-				if ( pEditNode[i].GetHwnd() == CEditWnd::getInstance()->GetHwnd() )
-				{
-					// 同じ形式にしておく。ただしアクセスキー番号はなし
-					CFileNameManager::getInstance()->GetMenuFullLabel_WinListNoEscape( szName, int(std::size(szName)), pFileInfo, pEditNode[i].m_nId, -1, calc.GetDC() );
-					ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_DIFF_SRC, szName );
-					continue;
-				}
-
-				// 番号はウィンドウ一覧と同じ番号を使う
-				CFileNameManager::getInstance()->GetMenuFullLabel_WinListNoEscape( szName, int(std::size(szName)), pFileInfo, pEditNode[i].m_nId, i, calc.GetDC() );
-
-				/* リストに登録する */
-				nItem = ApiWrap::List_AddString( hwndList, szName );
-				ApiWrap::List_SetItemData( hwndList, nItem, pEditNode[i].GetHwnd() );
-				count++;
-
-				// 横幅を計算する
-				calc.SetTextWidthIfMax(szName);
-
-				// ファイル名一致のスコアを計算する
-				WCHAR szFile2[_MAX_PATH];
-				SplitPath_FolderAndFile( pFileInfo->m_szPath, nullptr, szFile2 );
-				int scoreTemp = FileMatchScoreSepExt( szFile1, szFile2 );
-				if( score < scoreTemp ||
-					(selCode != code && code == pFileInfo->m_nCharCode && score == scoreTemp) ){
-					// スコアのいいものを選択. 同じなら文字コードが同じものを選択
-					score = scoreTemp;
-					selIndex = nItem;
-					selCode = pFileInfo->m_nCharCode;
-				}
-			}
-
-			delete [] pEditNode;
-			// 2002/11/01 Moca 追加 リストビューの横幅を設定。これをやらないと水平スクロールバーが使えない
-			ApiWrap::List_SetHorizontalExtent( hwndList, calc.GetCx() + 8 );
-
-			/* 最初を選択 */
-			//List_SetCurSel( hwndList, 0 );
-		}
-
-		//	From Here 2004.02.22 じゅうじ
-		//	開いているファイルがある場合には初期状態でそちらを優先
-		if( count == 0 )
-		{
-			/* 相手ファイルの選択 */
-			::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST1, TRUE );
-			::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST2, FALSE );
-			/* その他の編集中リストはなし */
-			::EnableWindow( GetItemHwnd( IDC_RADIO_DIFF_DST2 ), FALSE );
-			::EnableWindow( GetItemHwnd( IDC_LIST_DIFF_FILES ), FALSE );
-		}
-		else
-		{
-			/* 相手ファイルの選択 */
-			::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST1, FALSE );
-			::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST2, TRUE );
-			//	ListBoxが選択されていなかったら，先頭のファイルを選択する．
-			if( ApiWrap::List_GetCurSel( hwndList ) == LB_ERR )
-			{
-			    ApiWrap::List_SetCurSel( hwndList, selIndex );
-			}
-		}
-		//	To Here 2004.02.22 じゅうじ
-		//	Feb. 28, 2004 genta 一番上を選択位置とする．
-		m_nIndexSave = selIndex;
-	}
+	const auto list = GetItemHwnd(IDC_LIST_DIFF_FILES);
+	const int selected = m_targets.Populate(list, GetItemHwnd(IDC_STATIC_DIFF_SRC),
+		m_hwndParent, m_szFile1, dialog::ComparisonTargets::Match::FileNameAndEncoding);
+	const bool hasEditors = selected != LB_ERR;
+	m_nIndexSave = hasEditors ? selected : 0;
+	::CheckDlgButton(GetHwnd(), IDC_RADIO_DIFF_DST1, !hasEditors);
+	::CheckDlgButton(GetHwnd(), IDC_RADIO_DIFF_DST2, hasEditors);
+	::EnableWindow(GetItemHwnd(IDC_RADIO_DIFF_DST2), hasEditors);
+	::EnableWindow(list, hasEditors);
 
 	return;
 }
@@ -354,95 +256,68 @@ int CDlgDiff::GetData( void )
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_DIFF_FILE2      ) == BST_CHECKED ) m_nDiffFlgOpt |= 0x0020;
 	//DIFF差分が見つからないときにメッセージを表示 2003.05.12 MIK
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_DIFF_EXEC_STATE ) == BST_CHECKED ) m_nDiffFlgOpt |= 0x0040;
-	m_pShareData->m_nDiffFlgOpt = m_nDiffFlgOpt;
+	m_pShareData->SetDiffOptions(m_nDiffFlgOpt);
 
-	//相手ファイル名
-	m_szFile2[0] = L'\0';
-	m_hWnd_Dst = nullptr;
-	m_bIsModifiedDst = false;
-	if( ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_DIFF_DST1 ) == BST_CHECKED )
-	{
-		ApiWrap::DlgItem_GetText( GetHwnd(), IDC_EDIT_DIFF_DST, m_szFile2, std::size(m_szFile2) );
-		//	2004.05.19 MIK 外部ファイルが指定されていない場合はキャンセル
-		//相手ファイルが指定されてなければキャンセル
-		if( m_szFile2[0] == '\0' ) ret = FALSE;
-	}
-	else if( ::IsDlgButtonChecked( GetHwnd(), IDC_RADIO_DIFF_DST2 ) == BST_CHECKED )
-	{
-		HWND		hwndList;
-		int			nItem;
-		EditInfo	*pFileInfo;
-
-		/* リストから相手のウインドウハンドルを取得 */
-		hwndList = GetItemHwnd( IDC_LIST_DIFF_FILES );
-		nItem = ApiWrap::List_GetCurSel( hwndList );
-		if( nItem != LB_ERR )
-		{
-			m_hWnd_Dst = (HWND)ApiWrap::List_GetItemData( hwndList, nItem );
-
-			/* トレイからエディタへの編集ファイル名要求通知 */
-			::SendMessageAny( m_hWnd_Dst, MYWM_GETFILEINFO, 0, 0 );
-			pFileInfo = (EditInfo*)&m_pShareData->m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-
-			wcscpy( m_szFile2, pFileInfo->m_szPath );
-			m_bIsModifiedDst = pFileInfo->m_bIsModified;
-			m_nCodeTypeDst = pFileInfo->m_nCharCode;
-			m_bBomDst = pFileInfo->m_bBom;
-		}
-		else
-		{
+	// A path-based target has unknown encoding until the file is opened.
+	if (IsDlgButtonCheckedBool(GetHwnd(), IDC_RADIO_DIFF_DST1)) {
+		std::wstring path;
+		ret = ApiWrap::DlgItem_GetText(GetHwnd(), IDC_EDIT_DIFF_DST, path)
+			&& !path.empty() && m_destination.TrySetPath(path);
+		m_destination.SetEncoding(CODE_ERROR, false);
+	} else if (IsDlgButtonCheckedBool(GetHwnd(), IDC_RADIO_DIFF_DST2)) {
+		const auto list = GetItemHwnd(IDC_LIST_DIFF_FILES);
+		const auto window = m_targets.Selected(list);
+		if (window) {
+			const auto info = legacy::shareddata::win32::ReadWindowEditInfo(window);
+			// The synchronous query can process messages, including a close or
+			// a different selection. Commit only the row that answered.
+			ret = CommitSelectedEditor(list, window, info);
+		} else {
 			ret = FALSE;
 		}
-	}
-	else
-	{
+	} else {
 		ret = FALSE;
 	}
 
 	/* 見つからないときメッセージを表示 */
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_NOTIFYNOTFOUND ) == BST_CHECKED )
-		m_pShareData->m_Common.m_sSearch.m_bNOTIFYNOTFOUND = TRUE;
+		m_pShareData->EditCommonSettings().m_sSearch.m_bNOTIFYNOTFOUND = TRUE;
 	else
-		m_pShareData->m_Common.m_sSearch.m_bNOTIFYNOTFOUND = FALSE;
+		m_pShareData->EditCommonSettings().m_sSearch.m_bNOTIFYNOTFOUND = FALSE;
 
 	/* 先頭（末尾）から再検索 */
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_SEARCHALL ) == BST_CHECKED )
-		m_pShareData->m_Common.m_sSearch.m_bSearchAll = TRUE;
+		m_pShareData->EditCommonSettings().m_sSearch.m_bSearchAll = TRUE;
 	else
-		m_pShareData->m_Common.m_sSearch.m_bSearchAll = FALSE;
-
-	//相手ファイルが指定されてなければキャンセル
-	//	2004.02.21 MIK 相手が無題だと比較できないので判定削除
-	//if( m_szFile2[0] == '\0' ) ret = FALSE;
+		m_pShareData->EditCommonSettings().m_sSearch.m_bSearchAll = FALSE;
 
 	return ret;
 }
 
-BOOL CDlgDiff::OnLbnSelChange( HWND hwndCtl, int wID )
+bool CDlgDiff::CommitSelectedEditor(cxx::WindowMessage::Handle list,
+	cxx::WindowMessage::Handle window, const EditInfo& info)
 {
-	HWND	hwndList;
+	if (m_targets.Selected(list) != window) return false;
+	m_destination = info;
+	m_window = window;
+	return true;
+}
 
-	hwndList = GetItemHwnd( IDC_LIST_DIFF_FILES );
-
-	if( hwndList == hwndCtl )
-	{
+BOOL CDlgDiff::OnLbnSelChange(ControlSource control)
+{
+	if (control.id == IDC_LIST_DIFF_FILES && control.sender == GetItemHwnd(control.id)) {
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST1, FALSE );
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST2, TRUE );
 		return TRUE;
 	}
 
 	/* 基底クラスメンバ */
-	return CDialog::OnLbnSelChange( hwndCtl, wID );
+	return CDialog::OnLbnSelChange(control);
 }
 
-BOOL CDlgDiff::OnEnChange( HWND hwndCtl, int wID )
+BOOL CDlgDiff::OnEnChange(ControlSource control)
 {
-	HWND	hwndEdit;
-
-	hwndEdit = GetItemHwnd( IDC_EDIT_DIFF_DST );
-
-	if( hwndEdit == hwndCtl )
-	{
+	if (control.id == IDC_EDIT_DIFF_DST && control.sender == GetItemHwnd(control.id)) {
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST1, TRUE );
 		::CheckDlgButton( GetHwnd(), IDC_RADIO_DIFF_DST2, FALSE );
 		//	Feb. 28, 2004 genta 選択解除前に前回の位置を記憶して選択解除
@@ -455,7 +330,7 @@ BOOL CDlgDiff::OnEnChange( HWND hwndCtl, int wID )
 	}
 
 	/* 基底クラスメンバ */
-	return CDialog::OnEnChange( hwndCtl, wID );
+	return CDialog::OnEnChange(control);
 }
 
 LPVOID CDlgDiff::GetHelpIdTable( void )
@@ -463,21 +338,9 @@ LPVOID CDlgDiff::GetHelpIdTable( void )
 	return (LPVOID)p_helpids;
 }
 
-INT_PTR CDlgDiff::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgDiff::OnInitDialog()
 {
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-
-	if( wMsg == WM_GETMINMAXINFO ){
-		return OnMinMaxInfo( lParam );
-	}
-	return result;
-}
-
-BOOL CDlgDiff::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
-{
-	_SetHwnd(hwndDlg);
-
+	const auto hwndDlg = GetHwnd();
 	CreateSizeBox();
 	CDialog::OnSize();
 	
@@ -498,33 +361,22 @@ BOOL CDlgDiff::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		GetItemClientRect( anchorList[i].id, m_rcItems[i] );
 	}
 
-	RECT rcDialog = GetDllShareData().m_Common.m_sOthers.m_rcDiffDialog;
-	if( rcDialog.left != 0 ||
-		rcDialog.bottom != 0 ){
-		m_xPos = rcDialog.left;
-		m_yPos = rcDialog.top;
-		m_nWidth = rcDialog.right - rcDialog.left;
-		m_nHeight = rcDialog.bottom - rcDialog.top;
-	}
+	RestoreSavedBounds(m_pShareData->CommonSettings().m_sOthers.m_rcDiffDialog);
 
-	return CDialog::OnInitDialog( hwndDlg, wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgDiff::OnDestroy( void )
 {
 	CDialog::OnDestroy();
-	RECT& rect = GetDllShareData().m_Common.m_sOthers.m_rcDiffDialog;
-	rect.left = m_xPos;
-	rect.top = m_yPos;
-	rect.right = rect.left + m_nWidth;
-	rect.bottom = rect.top + m_nHeight;
+	SaveBounds(m_pShareData->EditCommonSettings().m_sOthers.m_rcDiffDialog);
 	return TRUE;
 }
 
-BOOL CDlgDiff::OnSize( WPARAM wParam, LPARAM lParam )
+BOOL CDlgDiff::OnSize(bool maximized)
 {
 	/* 基底クラスメンバ */
-	CDialog::OnSize( wParam, lParam );
+	CDialog::OnSize(maximized);
 
 	RECT  rc;
 	POINT ptNew;
@@ -533,28 +385,19 @@ BOOL CDlgDiff::OnSize( WPARAM wParam, LPARAM lParam )
 	ptNew.y = rc.bottom - rc.top;
 
 	for( int i = 0; i < int(std::size(anchorList)); i++){
-		ResizeItem( GetItemHwnd(anchorList[i].id), m_ptDefaultSize, ptNew, m_rcItems[i], anchorList[i].anchor );
+		ResizeItem(anchorList[i], m_ptDefaultSize, ptNew, m_rcItems[i]);
 	}
 	::InvalidateRect( GetHwnd(), nullptr, TRUE );
 	return TRUE;
 }
 
-BOOL CDlgDiff::OnMinMaxInfo( LPARAM lParam )
+BOOL CDlgDiff::OnMinMaxInfo(MINMAXINFO& limits)
 {
-	LPMINMAXINFO lpmmi = (LPMINMAXINFO) lParam;
-	if( m_ptDefaultSize.x < 0 ){
-		return 0;
-	}
-	lpmmi->ptMinTrackSize.x = m_ptDefaultSize.x;
-	lpmmi->ptMinTrackSize.y = m_ptDefaultSize.y;
-	lpmmi->ptMaxTrackSize.x = m_ptDefaultSize.x*2;
-	lpmmi->ptMaxTrackSize.y = m_ptDefaultSize.y*2;
-	return 0;
+	return LimitResize(limits, m_ptDefaultSize, { 2, 2 });
 }
 
-BOOL CDlgDiff::OnLbnDblclk( [[maybe_unused]] int wID )
+BOOL CDlgDiff::OnLbnDblclk(int wID)
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_DIFF_FILES );
-	if( ApiWrap::List_GetCurSel( hwndList ) == LB_ERR ) return FALSE;
+	if (wID != IDC_LIST_DIFF_FILES || !m_targets.Selected(GetItemHwnd(wID))) return FALSE;
 	return OnBnClicked(IDOK);
 }

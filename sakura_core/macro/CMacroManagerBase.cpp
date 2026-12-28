@@ -16,37 +16,48 @@
 #include "cmd/CViewCommander_inline.h"
 #include "cmd/COpeBlk.h"
 
-// CMacroBeforeAfter
+#include "window/CEditWnd.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include <exception>
 
-void CMacroBeforeAfter::ExecKeyMacroBefore( [[maybe_unused]] class CEditView* pcEditView, [[maybe_unused]] int flags )
+bool CMacroManagerBase::InvokeInView(CEditView& view, const std::function<bool()>& invoke)
 {
-	COpeBlk* opeBlk = pcEditView->m_cCommander.GetOpeBlk();
-	if( opeBlk ){
-		m_nOpeBlkCount = opeBlk->GetRefCount();
-	}else{
-		m_nOpeBlkCount = 0;
-	}
-	m_bDrawSwitchOld = pcEditView->GetDrawSwitch();
-}
+	// The frame owns all of its split views for the lifetime of this synchronous
+	// command. A callback can activate a different pane or re-enter this manager.
+	class RestoreDrawing final {
+	public:
+		explicit RestoreDrawing(CEditView& active)
+			: m_frame(active.Frame()), m_enabled(active.GetDrawSwitch()) {}
+		RestoreDrawing(const RestoreDrawing&) = delete;
+		RestoreDrawing& operator=(const RestoreDrawing&) = delete;
+		~RestoreDrawing() { m_frame.SetDrawSwitchOfAllViews(m_enabled); }
 
-void CMacroBeforeAfter::ExecKeyMacroAfter( class CEditView* pcEditView, [[maybe_unused]] int flags, [[maybe_unused]] bool bRet )
-{
-	if( 0 < m_nOpeBlkCount ){
-		COpeBlk* opeBlk = pcEditView->m_cCommander.GetOpeBlk();
-		if( opeBlk == nullptr ){
-			pcEditView->m_cCommander.SetOpeBlk(new COpeBlk());
-		}
-		if( pcEditView->m_cCommander.GetOpeBlk()->GetRefCount() != m_nOpeBlkCount ){
-			pcEditView->m_cCommander.GetOpeBlk()->SetRefCount( m_nOpeBlkCount );
-		}
-	}else{
-		COpeBlk* opeBlk = pcEditView->m_cCommander.GetOpeBlk();
-		if( opeBlk ){
-			opeBlk->SetRefCount(1); // 強制的にリセットするため1を指定
-			pcEditView->SetUndoBuffer();
-		}
+	private:
+		CEditWnd& m_frame;
+		const bool m_enabled;
+	};
+	const RestoreDrawing drawing(view);
+
+	auto& commander = view.GetCommander();
+	const auto* const before = commander.GetOpeBlk();
+	const int depth = before ? before->GetRefCount() : 0;
+
+	// Finishing an operation may allocate. Do it outside a destructor, after
+	// unwinding the callback, then propagate the callback's original exception.
+	bool result = false;
+	const auto failure = platform::foundation::CallbackBoundary::Invoke([&] {
+		result = invoke();
+		return std::exception_ptr{};
+	}, []() noexcept { return std::current_exception(); });
+
+	if (depth > 0) {
+		commander.EnsureOpeBlk().SetRefCount(depth);
+	} else if (auto* const current = commander.GetOpeBlk()) {
+		current->SetRefCount(1);
+		view.SetUndoBuffer();
 	}
-	GetEditWnd().SetDrawSwitchOfAllViews(m_bDrawSwitchOld);
+	if (failure) std::rethrow_exception(failure);
+	return result;
 }
 
 // CMacroManagerBase
@@ -61,7 +72,6 @@ CMacroManagerBase::~CMacroManagerBase()
 
 void CMacroManagerBase::ExecKeyMacro2( class CEditView* pcEditView, int flags )
 {
-	ExecKeyMacroBefore(pcEditView, flags);
-	bool b = ExecKeyMacro(pcEditView, flags);
-	ExecKeyMacroAfter(pcEditView, flags, b);
+	if (!pcEditView) return;
+	InvokeInView(*pcEditView, [&] { return ExecKeyMacro(pcEditView, flags); });
 }

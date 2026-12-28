@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "senp/github/GhLogResource.h"
 #include "senp/github/GhText.h"
 
@@ -48,19 +49,6 @@ private:
 	SinkFailure m_failure{ SinkFailure::None };
 };
 
-class ResourceCompletion final {
-public:
-	ResourceCompletion(SenpTextResourceStore& store, const TextResourceScope& scope,
-		std::wstring_view handle) noexcept : m_store(store), m_scope(scope), m_handle(handle) {}
-	~ResourceCompletion() { (void)m_store.Finish(m_scope, m_handle, TextResourceEnd::Failed); }
-	ResourceCompletion(const ResourceCompletion&) = delete;
-	ResourceCompletion& operator=(const ResourceCompletion&) = delete;
-private:
-	SenpTextResourceStore& m_store;
-	const TextResourceScope& m_scope;
-	std::wstring_view m_handle;
-};
-
 GhLogResourceStatus PreparedStatus(const GhRepositoryReadStatus status) noexcept
 {
 	switch (status) {
@@ -103,39 +91,40 @@ GhLogResourceResult CGhLogResource::Download(GhAuthenticatedAccount& account,
 	const GhJobLogRequest& request, HANDLE stop) const
 {
 	std::wstring handle;
-	try {
-		if (scope.accountGeneration <= 0 || scope.accountGeneration != account.AccountGeneration()
+	std::shared_ptr<TextResourceObserver> observer;
+	auto status = platform::foundation::CallbackBoundary::Invoke([&]() -> GhLogResourceStatus {
+		if (scope.AccountGeneration() <= 0 || scope.AccountGeneration() != account.AccountGeneration()
 			|| !EqualsInsensitive(account.Identity().Hostname(), request.Hostname())) {
-			return { GhLogResourceStatus::InvalidRequest, {}, 0 };
+			return GhLogResourceStatus::InvalidRequest;
 		}
 		const auto prepared = m_policy.PrepareJobLog(probe, request);
 		if (prepared.Status() != GhRepositoryReadStatus::Succeeded) {
-			return { PreparedStatus(prepared.Status()), {}, 0 };
+			return PreparedStatus(prepared.Status());
 		}
-		const auto created = m_store.Create(scope);
+		auto created = m_store.Create(scope);
 		if (created.result != TextResourceResult::Accepted) {
-			return { GhLogResourceStatus::ResourceUnavailable, {}, 0 };
+			return GhLogResourceStatus::ResourceUnavailable;
 		}
-		handle = created.handle;
-		const ResourceCompletion completion(m_store, scope, handle);
-		auto observer = std::make_shared<TextResourceObserver>(m_store, scope, handle);
+		handle = std::move(created).Handle();
+		observer = std::make_shared<TextResourceObserver>(m_store, scope, handle);
 		const auto outcome = account.Credential().RunAuthenticatedStreaming(prepared.Arguments(),
 			kLogTimeoutMilliseconds, SenpTextResourceStore::kResourceBytes, kErrorBytes,
 			observer, stop);
-		auto status = ProcessStatus(outcome.Status());
-		if (observer->Failure() == SinkFailure::LimitExceeded) {
-			status = GhLogResourceStatus::LimitExceeded;
-		} else if (observer->Failure() == SinkFailure::ResourceUnavailable) {
-			status = GhLogResourceStatus::ResourceUnavailable;
-		}
-		const auto finish = m_store.Finish(scope, handle, ResourceEnd(status));
-		if (finish != TextResourceResult::Accepted && finish != TextResourceResult::Terminal) {
-			status = GhLogResourceStatus::ResourceUnavailable;
-		}
-		return { status, handle, observer->AcceptedBytes() };
-	} catch (...) {
-		return { GhLogResourceStatus::Failed, std::move(handle), 0 };
+		return ProcessStatus(outcome.Status());
+	}, []() noexcept { return GhLogResourceStatus::Failed; });
+	if (handle.empty()) return { status, {}, 0 };
+	// Creation transfers finalization to this path even if the producer
+	// throws after an accepted prefix. Report exactly the bytes in the store.
+	if (observer && observer->Failure() == SinkFailure::LimitExceeded) {
+		status = GhLogResourceStatus::LimitExceeded;
+	} else if (observer && observer->Failure() == SinkFailure::ResourceUnavailable) {
+		status = GhLogResourceStatus::ResourceUnavailable;
 	}
+	const auto finish = m_store.Finish(scope, handle, ResourceEnd(status));
+	if (finish != TextResourceResult::Accepted && finish != TextResourceResult::Terminal) {
+		status = GhLogResourceStatus::ResourceUnavailable;
+	}
+	return { status, std::move(handle), observer ? observer->AcceptedBytes() : 0 };
 }
 
 } // namespace senp::github

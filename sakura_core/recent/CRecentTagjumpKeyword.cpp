@@ -16,10 +16,11 @@
 
 CRecentTagjumpKeyword::CRecentTagjumpKeyword()
 {
+	auto& keywords = GetShareData()->TagJumps().m_aTagJumpKeywords;
 	Create(
-		GetShareData()->m_sTagJump.m_aTagJumpKeywords.dataPtr(),
-		GetShareData()->m_sTagJump.m_aTagJumpKeywords.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sTagJump.m_aTagJumpKeywords._GetSizeRef(),
+		keywords.dataPtr(),
+		keywords.dataPtr()->GetBufferCount(),
+		&keywords._GetSizeRef(),
 		nullptr,
 		MAX_TAGJUMP_KEYWORD,
 		nullptr
@@ -62,7 +63,7 @@ int CRecentTagjumpKeyword::CompareItem( const CTagjumpKeywordString* p1, LPCWSTR
 
 void CRecentTagjumpKeyword::CopyItem( CTagjumpKeywordString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentTagjumpKeyword::ValidateReceiveType( LPCWSTR p ) const

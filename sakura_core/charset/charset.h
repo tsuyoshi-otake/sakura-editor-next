@@ -81,7 +81,6 @@ inline bool IsValidCodePageEx(int code)
 		|| ::IsValidCodePage(code);
 }
 
-void InitCodeSet();
 inline bool IsValidCodeOrCPType(int code)
 {
 	return IsValidCodeType(code) || CODE_CPACP == code || CODE_CPOEM == code || (CODE_CODEMAX <= code && IsValidCodePageEx(code));
@@ -115,13 +114,12 @@ private:
 //                      コンボボックス                         //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-class CCodeTypesForCombobox {
+class CCodeTypesForCombobox final {
 public:
-	CCodeTypesForCombobox();
-
-	size_t		GetCount() const noexcept;
-	ECodeType	GetCode(size_t nIndex) const;
-	LPCWSTR		GetName(size_t nIndex) const;
+	CCodeTypesForCombobox() = delete;
+	[[nodiscard]] static size_t GetCount() noexcept;
+	[[nodiscard]] static ECodeType GetCode(size_t nIndex);
+	[[nodiscard]] static LPCWSTR GetName(size_t nIndex);
 };
 
 #endif /* SAKURA_CHARSET_CD85F6F9_5224_44A2_9BC4_5F631B467701_H_ */

@@ -26,7 +26,7 @@ namespace {
 
 PortOwner Owner(const char* id, const std::uint64_t generation = 1)
 {
-	return { .id = id, .generation = generation };
+	return { id, generation };
 }
 
 PortOperation Operation(std::string id, const std::optional<std::uint64_t> expectedRevision = std::nullopt)
@@ -36,21 +36,23 @@ PortOperation Operation(std::string id, const std::optional<std::uint64_t> expec
 
 PortEndpoint Endpoint(std::string host, const std::uint16_t port)
 {
-	return { .host = std::move(host), .port = port };
+	return { std::move(host), port };
 }
 
-DiscoverPortRequest DiscoverRequest(std::string operationId, PortOwner owner, std::string portId, const std::uint16_t port = 3000)
+DiscoverPortRequest DiscoverRequest(std::string operationId, PortOwner owner, std::string portId, const std::uint16_t port = 3000,
+	std::string host = "127.0.0.1", EPortPrivacy privacy = EPortPrivacy::Private,
+	std::string description = "Auto Forwarded", std::string label = "Development server")
 {
 	return {
 		.operation = Operation(std::move(operationId)),
 		.owner = std::move(owner),
 		.portId = std::move(portId),
-		.remoteEndpoint = Endpoint("127.0.0.1", port),
-		.privacy = EPortPrivacy::Private,
+		.remoteEndpoint = Endpoint(std::move(host), port),
+		.privacy = privacy,
 		.protocol = EPortProtocol::Http,
 		.source = EPortSource::AutoForward,
-		.sourceDescription = "Auto Forwarded",
-		.label = std::string("Development server"),
+		.sourceDescription = std::move(description),
+		.label = std::move(label),
 		.processDescription = std::string("node server.js"),
 	};
 }
@@ -63,36 +65,36 @@ PortMutationRequest Mutation(std::string operationId, PortOwner owner, std::stri
 
 PortSnapshot FindPort(const PortForwardingServiceSnapshot& snapshot, const std::string_view portId)
 {
-	const auto found = std::find_if(snapshot.ports.begin(), snapshot.ports.end(), [portId](const PortSnapshot& port) {
-		return port.portId == portId;
+	const auto found = std::find_if(snapshot.Ports().begin(), snapshot.Ports().end(), [portId](const PortSnapshot& port) {
+		return port.PortId() == portId;
 	});
-	EXPECT_NE(snapshot.ports.end(), found);
-	return found == snapshot.ports.end() ? PortSnapshot{} : *found;
+	EXPECT_NE(snapshot.Ports().end(), found);
+	return found == snapshot.Ports().end() ? PortSnapshot{} : *found;
 }
 
 TEST(PortForwardingService, DiscoversBoundedMetadataAndReturnsStablePortIdOrder)
 {
 	PortForwardingService service;
-	ASSERT_EQ(EPortOperationStatus::Succeeded, service.Discover(DiscoverRequest("discover-z", Owner("extension.z"), "z.port", 8080)).status);
-	ASSERT_EQ(EPortOperationStatus::Succeeded, service.Discover(DiscoverRequest("discover-a", Owner("extension.a"), "a.port", 3000)).status);
+	ASSERT_EQ(EPortOperationStatus::Succeeded, service.Discover(DiscoverRequest("discover-z", Owner("extension.z"), "z.port", 8080)).Status());
+	ASSERT_EQ(EPortOperationStatus::Succeeded, service.Discover(DiscoverRequest("discover-a", Owner("extension.a"), "a.port", 3000)).Status());
 
 	const auto snapshot = service.Snapshot();
-	ASSERT_EQ(2U, snapshot.ports.size());
-	EXPECT_EQ("a.port", snapshot.ports[0].portId);
-	EXPECT_EQ("z.port", snapshot.ports[1].portId);
+	ASSERT_EQ(2U, snapshot.Ports().size());
+	EXPECT_EQ("a.port", snapshot.Ports()[0].PortId());
+	EXPECT_EQ("z.port", snapshot.Ports()[1].PortId());
 	const auto& port = FindPort(snapshot, "a.port");
-	EXPECT_EQ(3000, port.remoteEndpoint.port);
-	EXPECT_EQ(EPortPrivacy::Private, port.privacy);
-	EXPECT_EQ(EPortProtocol::Http, port.protocol);
-	EXPECT_EQ(EPortSource::AutoForward, port.source);
-	EXPECT_EQ("Auto Forwarded", port.sourceDescription);
-	EXPECT_EQ("Development server", *port.label);
-	EXPECT_EQ("node server.js", *port.processDescription);
-	EXPECT_TRUE(port.closeable);
-	EXPECT_EQ(EPortForwardingState::Discovered, port.state);
-	EXPECT_FALSE(port.tunnelId);
-	EXPECT_FALSE(port.localAddress);
-	EXPECT_FALSE(port.localPort);
+	EXPECT_EQ(3000, port.RemoteEndpoint().Port());
+	EXPECT_EQ(EPortPrivacy::Private, port.Privacy());
+	EXPECT_EQ(EPortProtocol::Http, port.Protocol());
+	EXPECT_EQ(EPortSource::AutoForward, port.Source());
+	EXPECT_EQ("Auto Forwarded", port.SourceDescription());
+	EXPECT_EQ("Development server", *port.Label());
+	EXPECT_EQ("node server.js", *port.ProcessDescription());
+	EXPECT_TRUE(port.Closeable());
+	EXPECT_EQ(EPortForwardingState::Discovered, port.State());
+	EXPECT_FALSE(port.TunnelId());
+	EXPECT_FALSE(port.LocalAddress());
+	EXPECT_FALSE(port.LocalPort());
 }
 
 TEST(PortForwardingService, DrivesOnlyExplicitForwardingAndStopTransitions)
@@ -101,7 +103,7 @@ TEST(PortForwardingService, DrivesOnlyExplicitForwardingAndStopTransitions)
 	const auto owner = Owner("extension.lifecycle");
 	ASSERT_TRUE(service.Discover(DiscoverRequest("discover", owner, "lifecycle.port")).Succeeded());
 	ASSERT_TRUE(service.StartForwarding(Mutation("start", owner, "lifecycle.port")).Succeeded());
-	EXPECT_EQ(EPortOperationStatus::NotApplicable, service.CompleteStop(Mutation("early-stop", owner, "lifecycle.port")).status);
+	EXPECT_EQ(EPortOperationStatus::NotApplicable, service.CompleteStop(Mutation("early-stop", owner, "lifecycle.port")).Status());
 
 	const CompletePortForwardingRequest complete{
 		.mutation = Mutation("complete", owner, "lifecycle.port"),
@@ -111,42 +113,41 @@ TEST(PortForwardingService, DrivesOnlyExplicitForwardingAndStopTransitions)
 	};
 	ASSERT_TRUE(service.CompleteForwarding(complete).Succeeded());
 	const auto forwarded = FindPort(service.Snapshot(), "lifecycle.port");
-	EXPECT_EQ(EPortForwardingState::Forwarded, forwarded.state);
-	EXPECT_EQ("tunnel.lifecycle", *forwarded.tunnelId);
-	EXPECT_EQ("https://127.0.0.1:5443", *forwarded.localAddress);
-	EXPECT_EQ(5443, *forwarded.localPort);
+	EXPECT_EQ(EPortForwardingState::Forwarded, forwarded.State());
+	EXPECT_EQ("tunnel.lifecycle", *forwarded.TunnelId());
+	EXPECT_EQ("https://127.0.0.1:5443", *forwarded.LocalAddress());
+	EXPECT_EQ(5443, *forwarded.LocalPort());
 
 	ASSERT_TRUE(service.RequestStop(Mutation("request-stop", owner, "lifecycle.port")).Succeeded());
-	EXPECT_EQ(EPortForwardingState::Stopping, FindPort(service.Snapshot(), "lifecycle.port").state);
+	EXPECT_EQ(EPortForwardingState::Stopping, FindPort(service.Snapshot(), "lifecycle.port").State());
 	ASSERT_TRUE(service.CompleteStop(Mutation("complete-stop", owner, "lifecycle.port")).Succeeded());
-	EXPECT_EQ(EPortForwardingState::Stopped, FindPort(service.Snapshot(), "lifecycle.port").state);
-	EXPECT_TRUE(IsTerminalPortForwardingState(FindPort(service.Snapshot(), "lifecycle.port").state));
+	EXPECT_EQ(EPortForwardingState::Stopped, FindPort(service.Snapshot(), "lifecycle.port").State());
+	EXPECT_TRUE(IsTerminalPortForwardingState(FindPort(service.Snapshot(), "lifecycle.port").State()));
 }
 
 TEST(PortForwardingService, RejectsInvalidVscodeProjectionMetadataWithoutPartialState)
 {
 	PortForwardingService service;
 
-	auto invalidEndpoint = DiscoverRequest("invalid-endpoint", Owner("extension.invalid"), "invalid.endpoint");
-	invalidEndpoint.remoteEndpoint.host.clear();
-	EXPECT_EQ(EPortOperationReason::InvalidEndpoint, service.Discover(invalidEndpoint).reason);
+	auto invalidEndpoint = DiscoverRequest("invalid-endpoint", Owner("extension.invalid"), "invalid.endpoint", 3000, "");
+	EXPECT_EQ(EPortOperationReason::InvalidEndpoint, service.Discover(invalidEndpoint).Reason());
 
-	auto invalidPrivacy = DiscoverRequest("invalid-privacy", Owner("extension.invalid"), "invalid.privacy");
-	invalidPrivacy.privacy = static_cast<EPortPrivacy>(0xff);
-	EXPECT_EQ(EPortOperationReason::InvalidPrivacy, service.Discover(invalidPrivacy).reason);
+	auto invalidPrivacy = DiscoverRequest("invalid-privacy", Owner("extension.invalid"), "invalid.privacy",
+		3000, "127.0.0.1", static_cast<EPortPrivacy>(0xff));
+	EXPECT_EQ(EPortOperationReason::InvalidPrivacy, service.Discover(invalidPrivacy).Reason());
 
-	auto invalidSource = DiscoverRequest("invalid-source", Owner("extension.invalid"), "invalid.source");
-	invalidSource.sourceDescription.clear();
-	EXPECT_EQ(EPortOperationReason::InvalidSourceDescription, service.Discover(invalidSource).reason);
-	EXPECT_TRUE(service.Snapshot().ports.empty());
+	auto invalidSource = DiscoverRequest("invalid-source", Owner("extension.invalid"), "invalid.source",
+		3000, "127.0.0.1", EPortPrivacy::Private, "");
+	EXPECT_EQ(EPortOperationReason::InvalidSourceDescription, service.Discover(invalidSource).Reason());
+	EXPECT_TRUE(service.Snapshot().Ports().empty());
 
 	const auto owner = Owner("extension.valid");
 	ASSERT_TRUE(service.Discover(DiscoverRequest("discover-valid", owner, "valid.port")).Succeeded());
 	ASSERT_TRUE(service.StartForwarding(Mutation("start-valid", owner, "valid.port")).Succeeded());
 	EXPECT_EQ(EPortOperationReason::InvalidLocalAddress,
 		service.CompleteForwarding({ .mutation = Mutation("complete-invalid", owner, "valid.port"),
-			.tunnelId = "tunnel.valid", .localAddress = "" }).reason);
-	EXPECT_EQ(EPortForwardingState::Forwarding, FindPort(service.Snapshot(), "valid.port").state);
+			.tunnelId = "tunnel.valid", .localAddress = "" }).Reason());
+	EXPECT_EQ(EPortForwardingState::Forwarding, FindPort(service.Snapshot(), "valid.port").State());
 }
 
 TEST(PortForwardingService, RecordsFailureAsATerminalSnapshotAndAllowsAnExplicitNewForwardAttempt)
@@ -155,37 +156,34 @@ TEST(PortForwardingService, RecordsFailureAsATerminalSnapshotAndAllowsAnExplicit
 	const auto owner = Owner("extension.failure");
 	ASSERT_TRUE(service.Discover(DiscoverRequest("discover", owner, "failure.port")).Succeeded());
 	ASSERT_TRUE(service.StartForwarding(Mutation("start", owner, "failure.port")).Succeeded());
-	ASSERT_TRUE(service.FailForwarding({ .mutation = Mutation("failed", owner, "failure.port"), .error = { .code = 10061, .message = "Connection refused" } }).Succeeded());
+	ASSERT_TRUE(service.FailForwarding({ .mutation = Mutation("failed", owner, "failure.port"), .error = { 10061, "Connection refused" } }).Succeeded());
 	const auto failed = FindPort(service.Snapshot(), "failure.port");
-	EXPECT_EQ(EPortForwardingState::Failed, failed.state);
-	ASSERT_TRUE(failed.error);
-	EXPECT_EQ(10061U, failed.error->code);
-	EXPECT_TRUE(IsTerminalPortForwardingState(failed.state));
+	EXPECT_EQ(EPortForwardingState::Failed, failed.State());
+	ASSERT_TRUE(failed.Error());
+	EXPECT_EQ(10061U, failed.Error()->Code());
+	EXPECT_TRUE(IsTerminalPortForwardingState(failed.State()));
 
 	ASSERT_TRUE(service.StartForwarding(Mutation("retry", owner, "failure.port")).Succeeded());
 	const auto retrying = FindPort(service.Snapshot(), "failure.port");
-	EXPECT_EQ(EPortForwardingState::Forwarding, retrying.state);
-	EXPECT_FALSE(retrying.error);
+	EXPECT_EQ(EPortForwardingState::Forwarding, retrying.State());
+	EXPECT_FALSE(retrying.Error());
 }
 
 TEST(PortForwardingService, EnforcesPayloadAndPortLimitsWithoutPartialState)
 {
-	PortForwardingServiceLimits limits;
-	limits.maximumPorts = 1;
-	limits.maximumPayloadBytes = 20;
+	const PortForwardingServiceLimits limits{ .maximumPorts = 1, .maximumPayloadBytes = 20 };
 	PortForwardingService service(limits);
-	auto oversized = DiscoverRequest("oversized", Owner("owner"), "port");
-	oversized.label = "This label exceeds the configured total payload limit";
-	EXPECT_EQ(EPortOperationStatus::Rejected, service.Discover(oversized).status);
-	EXPECT_EQ(EPortOperationReason::PayloadLimitExceeded, service.Discover(DiscoverRequest("oversized-2", Owner("owner"), "other")).reason);
-	EXPECT_TRUE(service.Snapshot().ports.empty());
+	const auto oversized = DiscoverRequest("oversized", Owner("owner"), "port", 3000,
+		"127.0.0.1", EPortPrivacy::Private, "Auto Forwarded", "This label exceeds the configured total payload limit");
+	EXPECT_EQ(EPortOperationStatus::Rejected, service.Discover(oversized).Status());
+	EXPECT_EQ(EPortOperationReason::PayloadLimitExceeded, service.Discover(DiscoverRequest("oversized-2", Owner("owner"), "other")).Reason());
+	EXPECT_TRUE(service.Snapshot().Ports().empty());
 
-	PortForwardingServiceLimits oneLimit;
-	oneLimit.maximumPorts = 1;
+	const PortForwardingServiceLimits oneLimit{ .maximumPorts = 1 };
 	PortForwardingService onePort(oneLimit);
 	ASSERT_TRUE(onePort.Discover(DiscoverRequest("first", Owner("first"), "first")).Succeeded());
-	EXPECT_EQ(EPortOperationReason::PortLimitExceeded, onePort.Discover(DiscoverRequest("second", Owner("second"), "second")).reason);
-	EXPECT_EQ(1U, onePort.Snapshot().ports.size());
+	EXPECT_EQ(EPortOperationReason::PortLimitExceeded, onePort.Discover(DiscoverRequest("second", Owner("second"), "second")).Reason());
+	EXPECT_EQ(1U, onePort.Snapshot().Ports().size());
 }
 
 TEST(PortForwardingService, FencesStaleReplayedAndConflictingOperations)
@@ -194,13 +192,13 @@ TEST(PortForwardingService, FencesStaleReplayedAndConflictingOperations)
 	const auto owner = Owner("extension.fence", 3);
 	ASSERT_TRUE(service.Discover(DiscoverRequest("discover", owner, "fence.port")).Succeeded());
 	const auto before = service.Snapshot();
-	EXPECT_EQ(EPortOperationStatus::StaleRevision, service.StartForwarding(Mutation("stale", owner, "fence.port", before.revision - 1)).status);
-	ASSERT_EQ(EPortOperationStatus::Succeeded, service.StartForwarding(Mutation("start", owner, "fence.port")).status);
-	EXPECT_EQ(EPortOperationStatus::Replayed, service.StartForwarding(Mutation("start", owner, "fence.port")).status);
-	EXPECT_EQ(EPortOperationStatus::Conflict, service.StartForwarding(Mutation("start", owner, "different.port")).status);
-	EXPECT_EQ(EPortOperationStatus::Conflict, service.StartForwarding(Mutation("late-generation", Owner("extension.fence", 2), "fence.port")).status);
+	EXPECT_EQ(EPortOperationStatus::StaleRevision, service.StartForwarding(Mutation("stale", owner, "fence.port", before.Revision() - 1)).Status());
+	ASSERT_EQ(EPortOperationStatus::Succeeded, service.StartForwarding(Mutation("start", owner, "fence.port")).Status());
+	EXPECT_EQ(EPortOperationStatus::Replayed, service.StartForwarding(Mutation("start", owner, "fence.port")).Status());
+	EXPECT_EQ(EPortOperationStatus::Conflict, service.StartForwarding(Mutation("start", owner, "different.port")).Status());
+	EXPECT_EQ(EPortOperationStatus::Conflict, service.StartForwarding(Mutation("late-generation", Owner("extension.fence", 2), "fence.port")).Status());
 	EXPECT_EQ(EPortOperationReason::OwnerGenerationConflict,
-		service.StartForwarding(Mutation("late-generation-2", Owner("extension.fence", 2), "fence.port")).reason);
+		service.StartForwarding(Mutation("late-generation-2", Owner("extension.fence", 2), "fence.port")).Reason());
 }
 
 TEST(PortForwardingService, ReplacesOnlyWithANewerOwnerGenerationAndDisposalFencesLateWork)
@@ -211,21 +209,20 @@ TEST(PortForwardingService, ReplacesOnlyWithANewerOwnerGenerationAndDisposalFenc
 	ASSERT_TRUE(service.Discover(DiscoverRequest("old-b", oldOwner, "old.b")).Succeeded());
 	ASSERT_TRUE(service.Discover(DiscoverRequest("new", Owner("extension.replace", 2), "old.a")).Succeeded());
 	const auto replaced = service.Snapshot();
-	ASSERT_EQ(1U, replaced.ports.size());
-	EXPECT_EQ("old.a", replaced.ports.front().portId);
-	EXPECT_EQ(2U, replaced.ports.front().owner.generation);
-	EXPECT_EQ(EPortOperationStatus::Conflict, service.Discover(DiscoverRequest("late", oldOwner, "late")).status);
+	ASSERT_EQ(1U, replaced.Ports().size());
+	EXPECT_EQ("old.a", replaced.Ports().front().PortId());
+	EXPECT_EQ(2U, replaced.Ports().front().Owner().Generation());
+	EXPECT_EQ(EPortOperationStatus::Conflict, service.Discover(DiscoverRequest("late", oldOwner, "late")).Status());
 
 	ASSERT_TRUE(service.DisposeOwner({ .operation = Operation("dispose"), .owner = Owner("extension.replace", 2) }).Succeeded());
-	EXPECT_TRUE(service.Snapshot().ports.empty());
-	EXPECT_EQ(EPortOperationReason::OwnerDisposed, service.Discover(DiscoverRequest("late-current", Owner("extension.replace", 2), "late-current")).reason);
+	EXPECT_TRUE(service.Snapshot().Ports().empty());
+	EXPECT_EQ(EPortOperationReason::OwnerDisposed, service.Discover(DiscoverRequest("late-current", Owner("extension.replace", 2), "late-current")).Reason());
 	ASSERT_TRUE(service.Discover(DiscoverRequest("newer", Owner("extension.replace", 3), "newer")).Succeeded());
 }
 
 TEST(PortForwardingService, RetainsDisposedOwnerFencesWithinAnExplicitLifetimeCapacity)
 {
-	PortForwardingServiceLimits limits;
-	limits.maximumOwners = 1;
+	const PortForwardingServiceLimits limits{ .maximumOwners = 1 };
 	PortForwardingService service(limits);
 	const auto original = Owner("extension.original", 4);
 	ASSERT_TRUE(service.Discover(DiscoverRequest("discover-original", original, "original.port")).Succeeded());
@@ -234,52 +231,97 @@ TEST(PortForwardingService, RetainsDisposedOwnerFencesWithinAnExplicitLifetimeCa
 	// A disposed identity still occupies the bounded registry; accepting another
 	// ID by evicting it would allow a late generation-four producer to revive.
 	const auto capacity = service.Discover(DiscoverRequest("discover-other", Owner("extension.other"), "other.port"));
-	EXPECT_EQ(EPortOperationStatus::Rejected, capacity.status);
-	EXPECT_EQ(EPortOperationReason::OwnerLimitExceeded, capacity.reason);
+	EXPECT_EQ(EPortOperationStatus::Rejected, capacity.Status());
+	EXPECT_EQ(EPortOperationReason::OwnerLimitExceeded, capacity.Reason());
 	EXPECT_EQ(EPortOperationReason::OwnerDisposed,
-		service.Discover(DiscoverRequest("late-original", original, "late.port")).reason);
+		service.Discover(DiscoverRequest("late-original", original, "late.port")).Reason());
 	EXPECT_EQ(EPortOperationStatus::Succeeded,
-		service.Discover(DiscoverRequest("newer-original", Owner("extension.original", 5), "newer.port")).status);
+		service.Discover(DiscoverRequest("newer-original", Owner("extension.original", 5), "newer.port")).Status());
 }
 
 TEST(PortForwardingService, DeliversOrderedNotificationsOutsideTheLockAndContainsListenerFaults)
 {
-	PortForwardingService service;
+	PortForwardingService service({ .maximumSubscriptions = 4 });
 	std::vector<std::uint64_t> revisions;
-	ASSERT_TRUE(service.Subscribe([&](const PortForwardingServiceChange& change) { revisions.push_back(change.revision); }));
-	ASSERT_TRUE(service.Subscribe([](const PortForwardingServiceChange&) { throw std::runtime_error("expected listener fault"); }));
+	const auto recording = service.Observe([&](const PortForwardingServiceChange& change) { revisions.push_back(change.Revision()); });
+	ASSERT_TRUE(recording);
+	const auto faulting = service.Observe([](const PortForwardingServiceChange&) { throw std::runtime_error("expected listener fault"); });
+	ASSERT_TRUE(faulting);
 	EPortOperationStatus nestedStatus = EPortOperationStatus::Rejected;
-	ASSERT_TRUE(service.Subscribe([&](const PortForwardingServiceChange& change) {
-		if (change.portId && *change.portId == "one") {
-			nestedStatus = service.Discover(DiscoverRequest("nested", Owner("nested"), "nested")).status;
+	unsigned int revokedCalls{};
+	unsigned int replacementCalls{};
+	PortForwardingSubscription pending;
+	const auto nested = service.Observe([&](const PortForwardingServiceChange& change) {
+		if (change.PortId() && *change.PortId() == "one") {
+			nestedStatus = service.Discover(DiscoverRequest("nested", Owner("nested"), "nested")).Status();
+			// Both notifications are committed. Neither has acquired this callback.
+			pending.reset();
+			pending = service.Observe([&](const auto&) { ++replacementCalls; });
 		}
-	}));
+	});
+	ASSERT_TRUE(nested);
+	pending = service.Observe([&](const auto&) { ++revokedCalls; });
+	ASSERT_TRUE(pending);
+	EXPECT_FALSE(service.Observe([](const auto&) {}));
 	ASSERT_TRUE(service.Discover(DiscoverRequest("one", Owner("one"), "one")).Succeeded());
+	ASSERT_TRUE(pending);
+	EXPECT_EQ(0U, revokedCalls);
+	EXPECT_EQ(0U, replacementCalls);
 	ASSERT_TRUE(service.Discover(DiscoverRequest("two", Owner("two"), "two")).Succeeded());
+	EXPECT_EQ(1U, replacementCalls);
 	EXPECT_EQ(EPortOperationStatus::Succeeded, nestedStatus);
 	ASSERT_EQ(3U, revisions.size());
 	EXPECT_LT(revisions[0], revisions[1]);
 	EXPECT_LT(revisions[1], revisions[2]);
 }
 
+TEST(PortForwardingService, NotificationOverflowKeepsTheCommittedOwnerAndReplayReceipt)
+{
+	PortForwardingService service({ .maximumOwners = 1, .maximumPorts = 1, .maximumPendingNotifications = 1 });
+	const auto replacement = DiscoverRequest("replace", Owner("producer", 2), "new");
+	std::vector<std::uint64_t> revisions;
+	const auto listener = service.Observe([&](const auto& change) {
+		revisions.push_back(change.Revision());
+		if (change.PortId() != "old" || change.Kind() != EPortChangeKind::Discovered) return;
+		EXPECT_TRUE(service.StartForwarding(Mutation("start", Owner("producer"), "old")).Succeeded());
+		EXPECT_TRUE(service.Discover(replacement).Succeeded());
+		throw 23;
+	});
+	ASSERT_TRUE(listener);
+	ASSERT_TRUE(service.Discover(DiscoverRequest("discover", Owner("producer"), "old")).Succeeded());
+	const auto snapshot = service.Snapshot();
+	ASSERT_EQ(1u, snapshot.Ports().size());
+	EXPECT_EQ(Owner("producer", 2), snapshot.Ports().front().Owner());
+	EXPECT_EQ("new", snapshot.Ports().front().PortId());
+	EXPECT_EQ(1u, snapshot.DroppedNotificationCount());
+	EXPECT_EQ((std::vector<std::uint64_t>{ 2, 3 }), revisions);
+	const auto replay = service.Discover(replacement);
+	EXPECT_EQ(EPortOperationStatus::Replayed, replay.Status());
+	EXPECT_EQ(snapshot.Revision(), replay.Revision());
+	EXPECT_EQ(snapshot.Revision(), service.Snapshot().Revision());
+	EXPECT_FALSE(service.Stop().CallbackDrainDeferred());
+}
+
 TEST(PortForwardingService, ExhaustedRevisionCannotPartiallyCommitAndStopIsTerminal)
 {
-	PortForwardingServiceLimits exhaustedLimits;
-	exhaustedLimits.maximumRevision = 1;
+	const PortForwardingServiceLimits exhaustedLimits{ .maximumRevision = 1 };
 	PortForwardingService exhausted(exhaustedLimits);
-	EXPECT_EQ(EPortOperationStatus::RevisionExhausted, exhausted.Discover(DiscoverRequest("discover", Owner("owner"), "port")).status);
-	EXPECT_TRUE(exhausted.Snapshot().ports.empty());
+	EXPECT_EQ(EPortOperationStatus::RevisionExhausted, exhausted.Discover(DiscoverRequest("discover", Owner("owner"), "port")).Status());
+	EXPECT_TRUE(exhausted.Snapshot().Ports().empty());
 
+	PortForwardingSubscription connection;
 	PortForwardingService service;
-	ASSERT_TRUE(service.Subscribe([](const PortForwardingServiceChange&) {}));
+	EXPECT_FALSE(service.Observe({}));
+	connection = service.Observe([](const PortForwardingServiceChange&) {});
+	ASSERT_TRUE(connection);
 	ASSERT_TRUE(service.Discover(DiscoverRequest("discover", Owner("owner"), "port")).Succeeded());
-	ASSERT_EQ(EPortOperationStatus::Succeeded, service.Stop().status);
+	ASSERT_EQ(EPortOperationStatus::Succeeded, service.Stop().Status());
 	const auto stopped = service.Snapshot();
-	EXPECT_TRUE(stopped.stopped);
-	EXPECT_TRUE(stopped.ports.empty());
-	EXPECT_EQ(EPortOperationStatus::Stopped, service.Discover(DiscoverRequest("after", Owner("owner"), "after")).status);
-	EXPECT_FALSE(service.Subscribe([](const PortForwardingServiceChange&) {}));
-	EXPECT_EQ(EPortOperationStatus::Succeeded, service.Stop().status);
+	EXPECT_TRUE(stopped.Stopped());
+	EXPECT_TRUE(stopped.Ports().empty());
+	EXPECT_EQ(EPortOperationStatus::Stopped, service.Discover(DiscoverRequest("after", Owner("owner"), "after")).Status());
+	EXPECT_FALSE(service.Observe([](const PortForwardingServiceChange&) {}));
+	EXPECT_EQ(EPortOperationStatus::Succeeded, service.Stop().Status());
 }
 
 TEST(PortForwardingService, ExternalAndRepeatedStopWaitForTheStartedListenerDispatch)
@@ -290,13 +332,14 @@ TEST(PortForwardingService, ExternalAndRepeatedStopWaitForTheStartedListenerDisp
 	std::condition_variable callbackChanged;
 	bool entered{};
 	bool release{};
-	ASSERT_TRUE(service.Subscribe([&](const PortForwardingServiceChange& change) {
-		if (change.kind != EPortChangeKind::Discovered) return;
+	auto subscription = service.Observe([&](const PortForwardingServiceChange& change) {
+		if (change.Kind() != EPortChangeKind::Discovered) return;
 		std::unique_lock lock(callbackMutex);
 		entered = true;
 		callbackChanged.notify_all();
 		callbackChanged.wait(lock, [&] { return release; });
-	}));
+	});
+	ASSERT_TRUE(subscription);
 	std::promise<PortOperationResult> discoverPromise;
 	auto discoverFuture = discoverPromise.get_future();
 	std::thread discoverer([&] { discoverPromise.set_value(service.Discover(DiscoverRequest("discover", Owner("owner"), "port"))); });
@@ -304,6 +347,8 @@ TEST(PortForwardingService, ExternalAndRepeatedStopWaitForTheStartedListenerDisp
 		std::unique_lock lock(callbackMutex);
 		EXPECT_TRUE(callbackChanged.wait_for(lock, 2s, [&] { return entered; }));
 	}
+	// Release is non-draining. Both Stop calls below still wait for the acquired callback.
+	subscription.reset();
 	std::promise<PortOperationResult> firstPromise;
 	std::promise<PortOperationResult> secondPromise;
 	std::promise<void> firstStartedPromise;
@@ -332,25 +377,26 @@ TEST(PortForwardingService, ExternalAndRepeatedStopWaitForTheStartedListenerDisp
 	discoverer.join();
 	first.join();
 	second.join();
-	EXPECT_EQ(EPortOperationStatus::Succeeded, discover.status);
-	EXPECT_EQ(EPortOperationStatus::Succeeded, firstStop.status);
-	EXPECT_EQ(EPortOperationStatus::Succeeded, secondStop.status);
-	EXPECT_FALSE(firstStop.callbackDrainDeferred);
-	EXPECT_FALSE(secondStop.callbackDrainDeferred);
+	EXPECT_EQ(EPortOperationStatus::Succeeded, discover.Status());
+	EXPECT_EQ(EPortOperationStatus::Succeeded, firstStop.Status());
+	EXPECT_EQ(EPortOperationStatus::Succeeded, secondStop.Status());
+	EXPECT_FALSE(firstStop.CallbackDrainDeferred());
+	EXPECT_FALSE(secondStop.CallbackDrainDeferred());
 }
 
 TEST(PortForwardingService, ReentrantListenerStopDefersItsOwnDrainWithoutDeadlock)
 {
 	PortForwardingService service;
 	std::optional<PortOperationResult> stopResult;
-	ASSERT_TRUE(service.Subscribe([&](const PortForwardingServiceChange&) {
+	const auto subscription = service.Observe([&](const PortForwardingServiceChange&) {
 		if (!stopResult) stopResult = service.Stop();
-	}));
-	EXPECT_EQ(EPortOperationStatus::Succeeded, service.Discover(DiscoverRequest("discover", Owner("owner"), "port")).status);
+	});
+	ASSERT_TRUE(subscription);
+	EXPECT_EQ(EPortOperationStatus::Succeeded, service.Discover(DiscoverRequest("discover", Owner("owner"), "port")).Status());
 	ASSERT_TRUE(stopResult);
-	EXPECT_EQ(EPortOperationStatus::Succeeded, stopResult->status);
-	EXPECT_TRUE(stopResult->callbackDrainDeferred);
-	EXPECT_TRUE(service.Snapshot().stopped);
+	EXPECT_EQ(EPortOperationStatus::Succeeded, stopResult->Status());
+	EXPECT_TRUE(stopResult->CallbackDrainDeferred());
+	EXPECT_TRUE(service.Snapshot().Stopped());
 }
 
 } // namespace

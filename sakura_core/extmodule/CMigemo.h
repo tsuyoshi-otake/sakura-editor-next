@@ -24,6 +24,7 @@ Migemo はローマ字のまま日本語をインクリメンタル検索する�
 #pragma once
 
 #include "basis/primitive.h"
+#include "basis/CMyString.h"
 
 #include "extmodule/CDllHandler.h"
 #include "util/design_template.h"
@@ -51,6 +52,8 @@ private:
 	 */
 	migemo* m_migemo = nullptr;
 
+	// CDllImp borrows the previous candidate until it has checked the next one.
+	SFilePath m_resolvedDll;
 	bool	m_bUtf8 = false;
 
 protected:
@@ -60,8 +63,6 @@ private:
 	bool InitDllImp() override;
 	bool DeinitDllImp(void) override;
 
-	std::string_view _migemo_query(const std::string& query) noexcept;
-	void _migemo_release(std::string_view found) noexcept;
 	int _migemo_load(int dict_id, const std::filesystem::path& dict_file) noexcept;
 
 public:

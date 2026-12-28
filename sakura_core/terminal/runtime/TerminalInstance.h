@@ -102,7 +102,7 @@ public:
 	[[nodiscard]] bool HasUndrainedOutput() const noexcept;
 	[[nodiscard]] TerminalQueueInputResult QueueInput(
 		std::span<const std::uint8_t> bytes,
-		TerminalInputSource source = TerminalInputSource::Interactive);
+		const TerminalInputSource source = TerminalInputSource::Interactive);
 	[[nodiscard]] TerminalQueueInputResult FlushPendingProtocolInput();
 	[[nodiscard]] bool HasPendingProtocolInput() const noexcept;
 	//! Includes the session writer's in-flight chunk until the backend
@@ -113,6 +113,10 @@ public:
 	void RecordViewportDiagnostic(const TerminalViewportDiagnosticSnapshot& snapshot) noexcept;
 
 private:
+	friend class CTerminalRuntimeService;
+	//! Match the supplied optional topology fields against the immutable
+	//! reservation without copying titles or locking a renderer's model.
+	[[nodiscard]] bool MatchesTopology(const TerminalTargetCoordinate& target) const noexcept;
 	struct Impl;
 	std::shared_ptr<Impl> m_impl;
 };

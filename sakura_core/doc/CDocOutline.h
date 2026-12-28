@@ -16,7 +16,6 @@
 
 class CEditDoc;
 class CFuncInfoArr;
-struct SOneRule;
 enum EOutlineType;
 
 namespace workbench::outline {
@@ -38,7 +37,6 @@ public:
 		const CLogicPoint& logic,
 		CLayoutPoint* layout ) const noexcept = 0;
 	[[nodiscard]] virtual const wchar_t* GetFilePath() const noexcept = 0;
-	[[nodiscard]] virtual const wchar_t* GetOutlineRuleFileName() const noexcept = 0;
 	[[nodiscard]] virtual int GetNewLineLength() const noexcept = 0;
 	[[nodiscard]] virtual bool IsBookmarked( CLogicInt line ) const noexcept = 0;
 	[[nodiscard]] virtual bool IsExtEolEnabled() const noexcept = 0;
@@ -59,10 +57,9 @@ public:
 	CDocOutline& operator=(CDocOutline&&) noexcept;
 	CDocOutline(const CDocOutline&) = delete;
 	CDocOutline& operator=(const CDocOutline&) = delete;
-	void	MakeFuncList_C( CFuncInfoArr* pcFuncInfoArr,
-							EOutlineType& nOutlineType,
-						    const WCHAR* pszFileName,
-							bool bVisibleMemberFunc = true );					//!< C/C++関数リスト作成
+	enum class MemberDeclarations { Include, Skip };
+	// C/C++ automatic mode uses the same source as the parsed text.
+	void MakeFuncList_C(CFuncInfoArr* entries, EOutlineType& type, MemberDeclarations members);
 	void	MakeFuncList_PLSQL( CFuncInfoArr* pcFuncInfoArr );					//!< PL/SQL関数リスト作成
 	void	MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr );					//!< テキスト・トピックリスト作成
 	void	MakeFuncList_Java( CFuncInfoArr* pcFuncInfoArr );					//!< Java関数リスト作成
@@ -75,10 +72,9 @@ public:
 	void	MakeTopicList_wztxt( CFuncInfoArr* pcFuncInfoArr );					//!< 階層付きテキスト アウトライン解析 // 2003.05.20 zenryaku
 	void	MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml);			//!< HTML アウトライン解析 // 2003.05.20 zenryaku
 	void	MakeTopicList_tex(CFuncInfoArr* pcFuncInfoArr);						//!< TeX アウトライン解析 // 2003.07.20 naoh
-	void	MakeFuncList_RuleFile( CFuncInfoArr* pcFuncInfoArr,
-								   std::wstring& sTitleOverride );				//!< ルールファイルを使ってリスト作成 2002.04.01 YAZAKI
-	int		ReadRuleFile( const WCHAR* pszFilename, SOneRule* pcOneRule,
-						  int nMaxCount, bool& bRegex, std::wstring& title );	//!< ルールファイル読込 2002.04.01 YAZAKI
+	// File access is requested only by the live outline command. Snapshot
+	// parsers obtain no path for external rules from their text source.
+	void MakeFuncList_RuleFile(CFuncInfoArr* entries, const wchar_t* ruleFile, std::wstring& title);
 	void	MakeFuncList_BookMark( CFuncInfoArr* );								//!< ブックマークリスト作成 //2001.12.03 hor
 
 	// Parser-facing value accessors.  They are backed either by the live document
@@ -88,7 +84,6 @@ public:
 	[[nodiscard]] const wchar_t* GetLine( CLogicInt line, CLogicInt* length ) const noexcept;
 	[[nodiscard]] bool TryLogicToLayout( const CLogicPoint& logic, CLayoutPoint* layout ) const noexcept;
 	[[nodiscard]] const wchar_t* GetFilePath() const noexcept;
-	[[nodiscard]] const wchar_t* GetOutlineRuleFileName() const noexcept;
 	[[nodiscard]] int GetNewLineLength() const noexcept;
 	[[nodiscard]] bool IsBookmarked( CLogicInt line ) const noexcept;
 	[[nodiscard]] bool IsExtEolEnabled() const noexcept;

@@ -30,6 +30,7 @@ list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/security/Auth
 list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/security/CurrentUserSecurityAttributes.cpp")
 list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/serialization/JsoncDocument.cpp")
 list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/CAtomicFileStorageService.cpp")
+list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/StorageChangePublisher.cpp")
 list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/StorageSnapshotCache.cpp")
 list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/StorageTypes.cpp")
 list(REMOVE_ITEM SOURCES "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraHarnessCli.cpp")
@@ -235,6 +236,7 @@ if(NOT TARGET sakura_harnessbridge)
     "${CMAKE_SOURCE_DIR}/sakura_core/include/sakura/harnessbridge/HarnessBridgeSecurity.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/include/sakura/harnessbridge/HarnessBridgeServiceHost.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/include/sakura/harnessbridge/HarnessBridgeTransport.h"
+    "${CMAKE_SOURCE_DIR}/sakura_core/platform/harnessbridge/HarnessBridgeAuthenticationHash.h"
   )
   target_include_directories(sakura_harnessbridge PUBLIC "${CMAKE_SOURCE_DIR}/sakura_core/include")
   target_compile_features(sakura_harnessbridge PRIVATE cxx_std_20)
@@ -313,6 +315,7 @@ endif()
 if(NOT TARGET sakura_storage)
   add_library(sakura_storage STATIC
     "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/CAtomicFileStorageService.cpp"
+    "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/StorageChangePublisher.cpp"
     "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/StorageSnapshotCache.cpp"
     "${CMAKE_SOURCE_DIR}/sakura_core/platform/storage/StorageTypes.cpp"
     "${CMAKE_SOURCE_DIR}/sakura_core/include/sakura/storage/IStorageAuthority.h"
@@ -343,6 +346,7 @@ if(NOT TARGET sakura_terminal_cli)
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraCliTypes.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraHarnessCli.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraTmuxCli.h"
+    "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraCliInvocation.h"
   )
   target_include_directories(sakura_terminal_cli PUBLIC "${CMAKE_SOURCE_DIR}/sakura_core")
   target_compile_features(sakura_terminal_cli PRIVATE cxx_std_20)
@@ -363,6 +367,7 @@ if(NOT TARGET sakura_terminal_tmux_core)
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/tmux/TmuxCommandDispatcher.cpp"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/tmux/TmuxFormatEvaluator.cpp"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/tmux/TmuxTargetResolver.cpp"
+    "${CMAKE_SOURCE_DIR}/sakura_core/terminal/contract/TerminalTargetTypes.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/tmux/TmuxArgumentParser.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/tmux/TmuxCli.h"
     "${CMAKE_SOURCE_DIR}/sakura_core/terminal/tmux/TmuxCommandDispatcher.h"

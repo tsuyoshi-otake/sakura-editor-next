@@ -12,6 +12,7 @@
 #include "doc/CDocListener.h"
 #include "cmd/COpeBuf.h"
 
+#include <memory>
 #include <string_view>
 
 class CEditDoc;
@@ -20,7 +21,8 @@ class CNativeW;
 
 class CDocEditor : public CDocListenerEx{
 public:
-	CDocEditor(CEditDoc* pcDoc);
+	explicit CDocEditor(CEditDoc& document);
+	~CDocEditor() override;
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         イベント                            //
@@ -68,21 +70,40 @@ public:
 	}
 
 	//! クリップボードから貼り付け可能か？
-	bool IsEnablePaste( void ) const;
+	static bool IsEnablePaste( void );
 
-public:
-	CEditDoc*		m_pcDocRef;
+	// The document owns the blocks. A replay borrows one until the next
+	// history mutation and reports the dirty state only on success.
+	enum class HistoryStep { Undo, Redo };
+	[[nodiscard]] const COpeBuf& History() const noexcept { return m_cOpeBuf; }
+	[[nodiscard]] COpeBlk* StepHistory(HistoryStep step, bool& modified);
+	void ResetHistory() { m_cOpeBuf.ClearAll(); }
+	void RecordSavedRevision() noexcept;
+	void InvalidateSavedRevision() noexcept;
+	// Applying and rolling back a prepared document are the same exchange.
+	// Neither path publishes a redraw before the caller accepts the change.
+	void SwapRevertState(COpeBuf& history, EEolType& eol, bool& modified) noexcept;
+
+	// 編集中は文書が操作を所有し、最外の操作完了時にだけ履歴へ渡す。
+	COpeBlk* CurrentOperation() const noexcept { return m_operation.get(); }
+	COpeBlk& EnsureOperation();
+	int FinishOperation();	//!< 履歴に移した操作数。ネスト中または空なら0。
+	void ExcludeOperationFromRedraw() noexcept { ++m_redrawExclusions; }
+	int RedrawExclusions() const noexcept { return m_redrawExclusions; }
+private:
+	CEditDoc& m_document;
+
 	CEol 			m_cNewLineCode;				//!< Enter押下時に挿入する改行コード種別
 	COpeBuf			m_cOpeBuf;					//!< アンドゥバッファ
-	COpeBlk*		m_pcOpeBlk;					//!< 操作ブロック
-	int				m_nOpeBlkRedawCount;		//!< OpeBlkの再描画非対象数
+	std::unique_ptr<COpeBlk> m_operation;
+	int m_redrawExclusions = 0;
 	bool			m_bInsMode;					//!< 挿入・上書きモード Oct. 2, 2005 genta
 	bool			m_bIsDocModified;
 };
 
 class CDocEditAgent{
 public:
-	CDocEditAgent(CDocLineMgr* pcDocLineMgr) : m_pcDocLineMgr(pcDocLineMgr) { }
+	explicit CDocEditAgent(CDocLineMgr* pcDocLineMgr) : m_pcDocLineMgr(pcDocLineMgr) { }
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                           操作                              //

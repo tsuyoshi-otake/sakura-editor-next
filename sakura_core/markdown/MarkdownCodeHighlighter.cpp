@@ -10,6 +10,7 @@
 #include "util/CpuDispatch.h"
 #include "util/Utf16BenchmarkTelemetry.h"
 
+#include <cassert>
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -62,9 +63,7 @@ using ActionTable = std::array<NormalAction, 128>;
 constexpr ActionTable MakeBaseActionTable()
 {
 	ActionTable table{};
-	for (auto& action : table) {
-		action = NormalAction::Skip;
-	}
+	table.fill(NormalAction::Skip);
 	for (unsigned char value = 'a'; value <= 'z'; ++value) {
 		table[value] = NormalAction::Identifier;
 	}
@@ -148,6 +147,7 @@ constexpr ActionTable MakeCssActionTable()
 	return table;
 }
 
+constexpr ActionTable kBaseActions = MakeBaseActionTable();
 constexpr ActionTable kCLikeActions = MakeCLikeActionTable();
 constexpr ActionTable kCsharpActions = MakeCsharpActionTable();
 constexpr ActionTable kJavascriptActions = MakeJavascriptActionTable(false);
@@ -257,51 +257,58 @@ static_assert(IsSorted(kShellKeywords));
 static_assert(IsSorted(kPowershellKeywords));
 
 struct LanguageSpec {
-	LanguageId id = LanguageId::Plain;
-	const ActionTable* actions = nullptr;
-	std::span<const std::wstring_view> keywords;
-	std::span<const std::wstring_view> additionalKeywords;
-	std::span<const std::wstring_view> types;
-	std::span<const std::wstring_view> literals;
-	bool caseInsensitiveKeywords = false;
-	bool pythonTripleStrings = false;
-	bool shellSingleQuote = false;
-	bool allowDollarInIdentifier = false;
+	using Words = std::span<const std::wstring_view>;
+	constexpr LanguageSpec(LanguageId language, const ActionTable& table, Words primary,
+		Words additional, Words typeNames, Words constants) noexcept
+		: id(language), actions(table), keywords(primary), additionalKeywords(additional),
+		  types(typeNames), literals(constants) {}
+
+	const LanguageId id;
+	const ActionTable& actions;
+	const std::span<const std::wstring_view> keywords;
+	const std::span<const std::wstring_view> additionalKeywords;
+	const std::span<const std::wstring_view> types;
+	const std::span<const std::wstring_view> literals;
+
+	[[nodiscard]] bool AllowDollarInIdentifier() const noexcept
+	{
+		return id == LanguageId::Js || id == LanguageId::Ts || id == LanguageId::Jsx;
+	}
 };
 
 LanguageSpec GetLanguageSpec(LanguageId id)
 {
 	switch (id) {
 	case LanguageId::C:
-		return { id, &kCLikeActions, kCKeywords, kNoWords, kCtypes, kNoWords };
+		return { id, kCLikeActions, kCKeywords, kNoWords, kCtypes, kNoWords };
 	case LanguageId::Cpp:
-		return { id, &kCLikeActions, kCppKeywords, kNoWords, kCppTypes, kNoWords };
+		return { id, kCLikeActions, kCppKeywords, kNoWords, kCppTypes, kNoWords };
 	case LanguageId::Cs:
-		return { id, &kCsharpActions, kCsharpKeywords, kNoWords, kCsharpTypes, kNoWords };
+		return { id, kCsharpActions, kCsharpKeywords, kNoWords, kCsharpTypes, kNoWords };
 	case LanguageId::Js:
-		return { id, &kJavascriptActions, kJavascriptKeywords, kNoWords, kNoWords,
-			kJavascriptLiterals, false, false, false, true };
+		return { id, kJavascriptActions, kJavascriptKeywords, kNoWords, kNoWords,
+			kJavascriptLiterals };
 	case LanguageId::Ts:
-		return { id, &kJavascriptActions, kJavascriptKeywords, kTypescriptKeywords,
-			kTypescriptTypes, kJavascriptLiterals, false, false, false, true };
+		return { id, kJavascriptActions, kJavascriptKeywords, kTypescriptKeywords,
+			kTypescriptTypes, kJavascriptLiterals };
 	case LanguageId::Jsx:
-		return { id, &kJsxActions, kJavascriptKeywords, kTypescriptKeywords,
-			kTypescriptTypes, kJavascriptLiterals, false, false, false, true };
+		return { id, kJsxActions, kJavascriptKeywords, kTypescriptKeywords,
+			kTypescriptTypes, kJavascriptLiterals };
 	case LanguageId::Json:
-		return { id, &kJsonActions, kNoWords, kNoWords, kNoWords, kJsonLiterals };
+		return { id, kJsonActions, kNoWords, kNoWords, kNoWords, kJsonLiterals };
 	case LanguageId::Python:
-		return { id, &kPythonActions, kPythonKeywords, kNoWords, kNoWords,
-			kPythonLiterals, false, true };
+		return { id, kPythonActions, kPythonKeywords, kNoWords, kNoWords,
+			kPythonLiterals };
 	case LanguageId::Sh:
-		return { id, &kShellActions, kShellKeywords, kNoWords, kNoWords, kNoWords,
-			false, false, true };
+		return { id, kShellActions, kShellKeywords, kNoWords, kNoWords, kNoWords };
 	case LanguageId::PowerShell:
-		return { id, &kPowershellActions, kPowershellKeywords, kNoWords, kNoWords,
-			kNoWords, true };
+		return { id, kPowershellActions, kPowershellKeywords, kNoWords, kNoWords,
+			kNoWords };
 	case LanguageId::Css:
-		return { id, &kCssActions, kNoWords, kNoWords, kNoWords, kNoWords };
+		return { id, kCssActions, kNoWords, kNoWords, kNoWords, kNoWords };
 	default:
-		return {};
+		// Plain text, HTML and Markdown have their own dispatch paths.
+		return { id, kBaseActions, kNoWords, kNoWords, kNoWords, kNoWords };
 	}
 }
 
@@ -365,9 +372,9 @@ public:
 		: m_source(source)
 		, m_maximumTokens(maximumTokens)
 		, m_dispatch(CpuDispatch::Get())
+		, m_language(std::move(language))
 	{
-		m_result.language = std::move(language);
-		m_result.tokens.reserve(std::min(maximumTokens, std::size_t{256}));
+		m_tokens.reserve(std::min(maximumTokens, std::size_t{256}));
 	}
 
 	[[nodiscard]] std::wstring_view Source() const noexcept { return m_source; }
@@ -468,25 +475,25 @@ public:
 		if (start >= end) {
 			return;
 		}
-		if (!m_result.tokens.empty()) {
-			auto& previous = m_result.tokens.back();
-			const std::size_t previousEnd = previous.start + previous.length;
+		if (!m_tokens.empty()) {
+			auto& previous = m_tokens.back();
+			const std::size_t previousEnd = previous.End();
 			if (start < previousEnd) {
 				start = previousEnd;
 				if (start >= end) {
 					return;
 				}
 			}
-			if (previous.kind == kind && previousEnd == start) {
-				previous.length += end - start;
+			if (previous.Kind() == kind && previousEnd == start) {
+				previous = { kind, previous.Start(), end - previous.Start() };
 				return;
 			}
 		}
-		if (m_result.tokens.size() >= m_maximumTokens) {
+		if (m_tokens.size() >= m_maximumTokens) {
 			m_tokenLimitReached = true;
 			return;
 		}
-		m_result.tokens.push_back({ kind, start, end - start });
+		m_tokens.push_back({ kind, start, end - start });
 	}
 
 	void MarkTerminal(CodeHighlightTerminalState terminalState) noexcept
@@ -499,17 +506,16 @@ public:
 	void RecordWork(std::size_t units = 1) noexcept
 	{
 		const std::size_t available =
-			std::numeric_limits<std::size_t>::max() - m_result.workUnits;
-		m_result.workUnits += std::min(units, available);
+			std::numeric_limits<std::size_t>::max() - m_workUnits;
+		m_workUnits += std::min(units, available);
 	}
 
 	CodeHighlightResult Finish()
 	{
-		m_result.scannedLength = m_position;
-		m_result.terminalState = m_tokenLimitReached
+		const auto state = m_tokenLimitReached
 			? CodeHighlightTerminalState::TokenLimitReached
 			: m_terminalState;
-		return std::move(m_result);
+		return { std::move(m_language), std::move(m_tokens), state, m_position, m_workUnits };
 	}
 
 private:
@@ -517,7 +523,9 @@ private:
 	std::size_t m_position = 0;
 	std::size_t m_maximumTokens = 0;
 	const CpuDispatch::Dispatch& m_dispatch;
-	CodeHighlightResult m_result;
+	std::wstring m_language;
+	std::vector<CodeHighlightToken> m_tokens;
+	std::size_t m_workUnits = 0;
 	CodeHighlightTerminalState m_terminalState = CodeHighlightTerminalState::Completed;
 	bool m_tokenLimitReached = false;
 };
@@ -551,7 +559,7 @@ private:
 [[nodiscard]] NormalAction GetAction(const LanguageSpec& spec, wchar_t value) noexcept
 {
 	if (static_cast<std::uint32_t>(value) < 128) {
-		return (*spec.actions)[static_cast<std::size_t>(value)];
+		return spec.actions[static_cast<std::size_t>(value)];
 	}
 	return NormalAction::Identifier;
 }
@@ -636,10 +644,10 @@ void ScanQuotedString(
 void ScanString(LexerContext& context, const LanguageSpec& spec, wchar_t quote)
 {
 	const std::size_t start = context.Position();
-	const bool tripleQuote = spec.pythonTripleStrings
+	const bool tripleQuote = spec.id == LanguageId::Python
 		&& context.At(start + 1) == quote
 		&& context.At(start + 2) == quote;
-	const bool shellSingleQuote = spec.shellSingleQuote && quote == L'\'';
+	const bool shellSingleQuote = spec.id == LanguageId::Sh && quote == L'\'';
 	const wchar_t escapeCharacter = shellSingleQuote ? L'\0' : L'\\';
 	ScanQuotedString(
 		context,
@@ -649,7 +657,7 @@ void ScanString(LexerContext& context, const LanguageSpec& spec, wchar_t quote)
 		escapeCharacter,
 		false,
 		tripleQuote,
-		spec.shellSingleQuote);
+		spec.id == LanguageId::Sh);
 }
 
 void ScanNumber(LexerContext& context)
@@ -701,17 +709,17 @@ void ScanIdentifier(LexerContext& context, const LanguageSpec& spec)
 	const std::size_t start = context.Position();
 	context.Advance();
 	while (IsIdentifierContinue(
-		context.At(context.Position()), spec.allowDollarInIdentifier)) {
+		context.At(context.Position()), spec.AllowDollarInIdentifier())) {
 		context.Advance();
 	}
 	const std::wstring_view word =
 		context.Source().substr(start, context.Position() - start);
-	if (ContainsWord(spec.literals, word, spec.caseInsensitiveKeywords)) {
+	if (ContainsWord(spec.literals, word, spec.id == LanguageId::PowerShell)) {
 		context.Emit(CodeTokenKind::Literal, start, context.Position());
-	} else if (ContainsWord(spec.types, word, spec.caseInsensitiveKeywords)) {
+	} else if (ContainsWord(spec.types, word, spec.id == LanguageId::PowerShell)) {
 		context.Emit(CodeTokenKind::Type, start, context.Position());
-	} else if (ContainsWord(spec.keywords, word, spec.caseInsensitiveKeywords)
-		|| ContainsWord(spec.additionalKeywords, word, spec.caseInsensitiveKeywords)) {
+	} else if (ContainsWord(spec.keywords, word, spec.id == LanguageId::PowerShell)
+		|| ContainsWord(spec.additionalKeywords, word, spec.id == LanguageId::PowerShell)) {
 		context.Emit(CodeTokenKind::Keyword, start, context.Position());
 	} else if (spec.id == LanguageId::Css) {
 		std::size_t lookahead = context.Position();
@@ -1324,9 +1332,7 @@ std::wstring NormalizeMarkdownCodeLanguage(std::wstring_view language)
 		language.remove_suffix(1);
 	}
 	std::wstring normalized(language);
-	for (wchar_t& value : normalized) {
-		value = FoldAscii(value);
-	}
+	std::ranges::transform(normalized, normalized.begin(), FoldAscii);
 
 	if (normalized.empty() || normalized == L"plain" || normalized == L"plaintext"
 		|| normalized == L"text" || normalized == L"txt") return L"plain";
@@ -1377,7 +1383,15 @@ CodeHighlightResult HighlightMarkdownCode(
 		LexGeneric(context, GetLanguageSpec(languageId));
 		break;
 	}
-	return context.Finish();
+	auto result = context.Finish();
+	// A token cap limits publication only. Every language, including the
+	// plain-text fast path, must account for work and reach the source end.
+	assert(result.ScannedLength() == source.size());
+	assert(source.empty() || result.WorkUnits() != 0);
+	assert(result.Tokens().size() <= maximumTokens);
+	assert(result.TerminalState() != CodeHighlightTerminalState::TokenLimitReached
+		|| result.Tokens().size() == maximumTokens);
+	return result;
 }
 
 } // namespace markdown

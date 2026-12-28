@@ -1,6 +1,9 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "MessageDeadline.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
 #include <gtest/gtest.h>
 #include "workbench/viewcontainer/SenpViewContainer.h"
 #include "workbench/viewcontainer/ViewContainerPagePool.h"
@@ -9,6 +12,8 @@
 #include <oleacc.h>
 #include <wrl/client.h>
 #include <UIAutomation.h>
+#include <algorithm>
+#include <iterator>
 
 namespace workbench::viewcontainer {
 namespace {
@@ -27,11 +32,11 @@ public:
 	explicit NativeViewTestBody(SenpViewBodyHost host) : m_host(std::move(host))
 	{
 		m_window = ::CreateWindowExW(0, L"EDIT", L"Retained issue body\r\nSecond line\r\nThird line", WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL,
-			0, 0, 0, 0, m_host.parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+			0, 0, 0, 0, m_host.Parent(), nullptr, ::GetModuleHandleW(nullptr), nullptr);
 		if (m_window) ::SetWindowSubclass(m_window, Procedure, 1, reinterpret_cast<DWORD_PTR>(this));
 	}
 	~NativeViewTestBody() override { Close(); }
-	HWND Window() const noexcept override { return m_window; }
+	cxx::WindowMessage::Handle Window() const noexcept override { return m_window; }
 	void Layout(const RECT& bounds, unsigned int) noexcept override
 	{ ::SetWindowPos(m_window, nullptr, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOZORDER); }
 	void SetVisible(bool visible) noexcept override { if (m_window) ::ShowWindow(m_window, visible ? SW_SHOWNOACTIVATE : SW_HIDE); }
@@ -39,20 +44,20 @@ public:
 	EViewContainerLocation Location() const noexcept { return m_location; }
 	bool Focus() noexcept override { ::SetFocus(m_window); return ::GetFocus() == m_window; }
 	bool PreTranslate(MSG&) noexcept override { return false; }
-	void Close() noexcept override { m_host.interactionChanged = {}; m_host.projectionFailed = {}; if (m_window) ::DestroyWindow(m_window); m_window = nullptr; }
+	void Close() noexcept override { m_host = {}; if (m_window) ::DestroyWindow(m_window); m_window = nullptr; }
 private:
-	static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data)
+	static LRESULT CALLBACK Procedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data)
 	{
 		auto& body = *reinterpret_cast<NativeViewTestBody*>(data);
 		const auto result = ::DefSubclassProc(window, message, wParam, lParam);
 		if (message == WM_NCDESTROY) { body.m_window = nullptr; ::RemoveWindowSubclass(window, Procedure, 1); }
-		if ((message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_MOUSEMOVE || message == WM_MOUSELEAVE) && body.m_host.interactionChanged) {
+		if (message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_MOUSEMOVE || message == WM_MOUSELEAVE) {
 			if (message == WM_MOUSEMOVE) { TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, window, 0 }; ::TrackMouseEvent(&track); }
-			body.m_host.interactionChanged();
+			body.m_host.NotifyInteraction();
 		}
 		return result;
 	}
-	HWND m_window{};
+	cxx::WindowMessage::Handle m_window{};
 	SenpViewBodyHost m_host;
 	EViewContainerLocation m_location{ EViewContainerLocation::Sidebar };
 };
@@ -60,7 +65,8 @@ private:
 class SenpViewContainer : public testing::Test {
 protected:
 	HRESULT com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-	HWND window{}, left{}, right{};
+	cxx::ResourceHolder<&::DestroyWindow> window;
+	cxx::WindowMessage::Handle left{}, right{};
 	std::shared_ptr<CSenpViewContainers> owner;
 	ViewContainerPageRegistry pages;
 	std::unique_ptr<ViewContainerPagePool> pool;
@@ -69,6 +75,7 @@ protected:
 	int factories{};
 	std::vector<NativeViewTestBody*> nativeBodies;
 	bool allowFocus{ true };
+	bool failFocus{}, closeOnFocus{};
 	bool probeDone{}, longTitles{};
 	unsigned int probeOperation{};
 	static constexpr UINT kProbeMessage = WM_APP + 0x296;
@@ -82,39 +89,67 @@ protected:
 		ASSERT_TRUE(SUCCEEDED(com) || com == RPC_E_CHANGED_MODE);
 		window = ::CreateWindowExW(0, L"STATIC", L"SENP native ViewContainer verification", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			100, 80, 820, 700, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(nullptr, window);
+		ASSERT_NE(nullptr, window.get());
 		left = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 380, 620, window, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 		right = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 400, 0, 380, 620, window, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+		ASSERT_NE(nullptr, left);
+		ASSERT_NE(nullptr, right);
 	}
-	SenpViewContainerOptions Options()
+	enum class SetupFault { None, MissingFactory, ThrowingFactory, DuplicateId, InvalidTitle, FailureInFactory };
+	SenpViewContainerOptions Options(SetupFault fault = SetupFault::None)
 	{
-		SenpViewContainerOptions options;
-		options.parkingParent = window; options.owner = { "test.github", 1 };
+		std::vector<WorkbenchViewContainerDescriptor> containers;
+		std::vector<SenpNativeViewDefinition> views;
 		for (const auto* id : { "test.issues", "test.actions" })
-			options.containers.push_back({ id, id, EViewContainerLocation::Sidebar, 0, "github", false,
+			containers.push_back({ id, id, EViewContainerLocation::Sidebar, 0, "github", false,
 				{ EViewContainerLocation::Sidebar, EViewContainerLocation::AuxiliaryBar, EViewContainerLocation::Panel } });
-		for (const auto* id : { "test.issueList", "test.pullRequests", "test.runs" }) {
-			SenpNativeViewDefinition view;
-			view.descriptor = { id, id == std::string_view("test.runs") ? "test.actions" : "test.issues", id, static_cast<int>(options.views.size()), true, true, "test.native" };
-			if (longTitles) view.descriptor.title = "A long native View title that must ellipsize before its title actions and retain its accessible name";
-			view.createBody = [this](SenpViewBodyHost host) {
+		constexpr auto firstViewId = "test.issueList";
+		for (const auto* id : { firstViewId, "test.pullRequests", "test.runs" }) {
+			const bool invalidTitle = views.size() == 1 && fault == SetupFault::InvalidTitle;
+			const auto title = invalidTitle ? "\xc3\x28" : longTitles
+				? "A long native View title that must ellipsize before its title actions and retain its accessible name"
+				: id;
+			const bool duplicate = views.size() == 1 && fault == SetupFault::DuplicateId;
+			WorkbenchViewDescriptor descriptor{ duplicate ? firstViewId : id,
+				id == std::string_view("test.runs") ? "test.actions" : "test.issues",
+				title, static_cast<int>(views.size()), true, true, "test.native" };
+			SenpViewBodyFactory factory = [this](SenpViewBodyHost host) {
 				++factories; auto body = std::make_unique<NativeViewTestBody>(std::move(host));
 				nativeBodies.push_back(body.get()); return body;
 			};
-			view.actions = { { "test.refresh", L"Refresh", L"refresh", true }, { "test.disabled", L"Disabled", L"close", false } };
-			options.views.push_back(std::move(view));
+			if (views.empty() && fault == SetupFault::FailureInFactory) {
+				factory = [](SenpViewBodyHost host) {
+					auto report = host.DetachNotifications();
+					report();
+					return std::make_unique<NativeViewTestBody>(std::move(host));
+				};
+			}
+			if (views.size() == 1) {
+				if (fault == SetupFault::MissingFactory) factory = {};
+				if (fault == SetupFault::ThrowingFactory) factory = [](SenpViewBodyHost) -> std::unique_ptr<ISenpViewBody> {
+					throw std::runtime_error("body creation failure");
+				};
+			}
+			views.push_back({ std::move(descriptor), std::move(factory),
+				{ { "test.refresh", L"Refresh", L"refresh", true }, { "test.disabled", L"Disabled", L"close", false } } });
 		}
-		options.requestFocus = [this](std::string_view id) { focusedView = id; return allowFocus; };
-		options.execute = [this](std::string_view id, std::string_view action) { commandView = id; command = action; return true; };
-		return options;
+		const auto requestFocus = [this](std::string_view id) {
+			if (failFocus) throw std::runtime_error("focus failure");
+			if (closeOnFocus) owner->Close();
+			focusedView = id;
+			return allowFocus;
+		};
+		return { window, { "test.github", 1 }, std::move(containers), std::move(views), requestFocus,
+			[this](std::string_view id, std::string_view action) { commandView = id; command = action; return true; } };
 	}
 	void Create(bool visible = false)
 	{
 		auto options = Options();
 		WorkbenchContributionRegistry registry;
 		std::vector<WorkbenchViewDescriptor> views;
-		for (const auto& view : options.views) views.push_back(view.descriptor);
-		ASSERT_TRUE(registry.RegisterExtensionContributions(options.containers, views));
+		views.reserve(options.Views().size());
+		std::ranges::transform(options.Views(), std::back_inserter(views), &SenpNativeViewDefinition::Descriptor);
+		ASSERT_TRUE(registry.RegisterExtensionContributions(options.Containers(), views));
 		model = std::make_unique<WorkbenchLayoutStateService>(registry.Snapshot());
 		owner = CSenpViewContainers::Create(std::move(options));
 		ASSERT_NE(nullptr, owner);
@@ -144,7 +179,7 @@ protected:
 		::SetWindowSubclass(::GetParent(page.pane), ProbeProcedure, kFrameProbeId, reinterpret_cast<DWORD_PTR>(this));
 		::SetWindowSubclass(page.pane, ProbeProcedure, kFrameProbeId, reinterpret_cast<DWORD_PTR>(this));
 	}
-	static LRESULT CALLBACK ProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data)
+	static LRESULT CALLBACK ProbeProcedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data)
 	{
 		auto& fixture = *reinterpret_cast<SenpViewContainer*>(data);
 		if (message == WM_PAINT) ++fixture.paints;
@@ -164,39 +199,57 @@ protected:
 			auto palette = theme::CThemeService::PaletteFor(themeId == 1 ? theme::ThemeMode::Light : theme::ThemeMode::Dark);
 			if (themeId == 2) palette = theme::CThemeService::HighContrastPalette();
 			for (const auto* id : { "test.issues", "test.actions" }) {
-				fixture.Projection(id)->SetProjectionPalette(palette);
-				fixture.Projection(id)->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, dpi);
+				auto* projection = fixture.Projection(id);
+				if (!projection) {
+					ADD_FAILURE() << "Missing projection for " << id;
+					return 0;
+				}
+				projection->SetProjectionPalette(palette);
+				projection->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, dpi);
 			}
 			fixture.CommitFrame();
 			return fixture.owner->IsUsable();
 		}
 		case 2: {
 			auto changed = fixture.model->MoveView({ { "probe.move." + std::to_string(++fixture.probeOperation) }, "test.issueList", lParam ? "test.actions" : "test.issues", 0 });
-			const bool applied = fixture.owner->ApplyLayout(changed.snapshot) == ESenpViewProjectionStatus::Applied;
+			const bool applied = fixture.owner->ApplyLayout(changed.Snapshot()) == ESenpViewProjectionStatus::Applied;
 			fixture.CommitFrame();
 			return applied;
 		}
 		case 3: {
-			const HWND issueHost = lParam ? fixture.right : fixture.left;
-			const HWND actionHost = lParam ? fixture.left : fixture.right;
-			const bool attached = fixture.pool->Attach("test.issues", { "probe.issues", lParam ? EViewContainerLocation::AuxiliaryBar : EViewContainerLocation::Sidebar, reinterpret_cast<ViewContainerNativeHandle>(issueHost) }).Succeeded()
-				&& fixture.pool->Attach("test.actions", { "probe.actions", lParam ? EViewContainerLocation::Sidebar : EViewContainerLocation::AuxiliaryBar, reinterpret_cast<ViewContainerNativeHandle>(actionHost) }).Succeeded();
+			// Keep a Part's location and native host together when swapping the two Views.
+			const auto destination = [&](std::string id, bool auxiliary) {
+				return ViewContainerPageHost{ std::move(id),
+					auxiliary ? EViewContainerLocation::AuxiliaryBar : EViewContainerLocation::Sidebar,
+					reinterpret_cast<ViewContainerNativeHandle>(auxiliary ? fixture.right : fixture.left) };
+			};
+			const bool attached = fixture.pool->Attach("test.issues", destination("probe.issues", lParam != 0)).Succeeded()
+				&& fixture.pool->Attach("test.actions", destination("probe.actions", lParam == 0)).Succeeded();
 			fixture.CommitFrame();
 			return attached;
 		}
 		case 4: fixture.probeDone = true; return 1;
-		case 5: return reinterpret_cast<LRESULT>(fixture.owner->Snapshot("test.issueList")->body);
-		case 6: return reinterpret_cast<LRESULT>(fixture.owner->Snapshot("test.pullRequests")->header);
-		case 7: return reinterpret_cast<LRESULT>(fixture.owner->Snapshot("test.issueList")->header);
+		case 5:
+		case 6:
+		case 7: {
+			const auto page = fixture.owner->Snapshot(wParam == 6 ? "test.pullRequests" : "test.issueList");
+			if (!page) {
+				ADD_FAILURE() << "View pane was unavailable";
+				return 0;
+			}
+			return reinterpret_cast<LRESULT>(wParam == 5 ? page->body : page->header);
+		}
 		default: return 0;
 		}
 	}
 	void TearDown() override
 	{
 		pool.reset(); if (owner) owner->Close(); owner.reset();
-		if (::IsWindow(window)) ::DestroyWindow(window);
+		const auto previous = window.get();
+		if (::IsWindow(previous)) window.reset(nullptr);
+		else (void)window.release();
 		Pump();
-		EXPECT_FALSE(::IsWindow(window)); EXPECT_FALSE(::IsWindow(left)); EXPECT_FALSE(::IsWindow(right));
+		EXPECT_FALSE(::IsWindow(previous)); EXPECT_FALSE(::IsWindow(left)); EXPECT_FALSE(::IsWindow(right));
 		if (SUCCEEDED(com)) ::CoUninitialize();
 	}
 };
@@ -205,30 +258,115 @@ TEST(ViewPaneStackLayout, SharesSurplusAndKeepsEveryCollapsedHeaderReachable)
 {
 	const std::array<ViewPaneSize, 3> sizes{ { { false, 180, 120 }, { true, 900, 120 }, { false, 300, 120 } } };
 	const auto layout = BuildViewPaneStackLayout(sizes, 600, 22);
-	ASSERT_TRUE(layout.valid); EXPECT_EQ(600, layout.contentHeight);
-	EXPECT_EQ(22, layout.panes[1].bottom - layout.panes[1].top);
-	EXPECT_GT(layout.panes[2].bottom - layout.panes[2].headerBottom, layout.panes[0].bottom - layout.panes[0].headerBottom);
+	ASSERT_TRUE(layout.Valid());
+	ASSERT_EQ(sizes.size(), layout.Panes().size());
+	EXPECT_EQ(600, layout.ContentHeight());
+	EXPECT_EQ(22, layout.Panes()[1].Bottom() - layout.Panes()[1].Top());
+	EXPECT_GT(layout.Panes()[2].Bottom() - layout.Panes()[2].HeaderBottom(), layout.Panes()[0].Bottom() - layout.Panes()[0].HeaderBottom());
 	const auto narrow = BuildViewPaneStackLayout(sizes, 10, 22);
-	EXPECT_EQ(306, narrow.contentHeight);
-	EXPECT_FALSE(BuildViewPaneStackLayout(sizes, -1, 22).valid);
-	EXPECT_FALSE(BuildViewPaneStackLayout(sizes, 600, 0).valid);
+	EXPECT_EQ(306, narrow.ContentHeight());
+	EXPECT_FALSE(BuildViewPaneStackLayout(sizes, -1, 22).Valid());
+	EXPECT_FALSE(BuildViewPaneStackLayout(sizes, 600, 0).Valid());
+}
+
+TEST(ViewPaneStackLayout, ExposesOnlyCompleteContiguousPanesWhenAllBodiesAreCollapsed)
+{
+	constexpr std::array<ViewPaneSize, 2> sizes{ { { true, 180, 120 }, { true, 40, 0 } } };
+	constexpr auto layout = BuildViewPaneStackLayout(sizes, 600, 22);
+	ASSERT_TRUE(layout.Valid());
+	ASSERT_EQ(2u, layout.Panes().size());
+	EXPECT_EQ(0, layout.Panes().front().Top());
+	EXPECT_EQ(0, layout.Panes().front().BodyHeight());
+	EXPECT_EQ(layout.Panes().front().Bottom(), layout.Panes().back().Top());
+	EXPECT_EQ(44, layout.ContentHeight());
+	EXPECT_EQ(layout.ContentHeight(), layout.Panes().back().Bottom());
+
+	const std::array<ViewPaneSize, 2> invalid{ { { false, 10, 0 }, { true, -1, 0 } } };
+	const auto rejected = BuildViewPaneStackLayout(invalid, 600, 22);
+	EXPECT_FALSE(rejected.Valid());
+	EXPECT_TRUE(rejected.Panes().empty());
+	EXPECT_EQ(0, rejected.ContentHeight());
 }
 
 TEST_F(SenpViewContainer, InvalidBatchAndMissingBodyNeverPublishPartialResources)
 {
-	auto options = Options(); options.views[1].createBody = {};
+	auto options = Options(SetupFault::InvalidTitle);
+	EXPECT_EQ(nullptr, CSenpViewContainers::Create(std::move(options)));
+	EXPECT_EQ(0, factories);
+	options = Options(SetupFault::MissingFactory);
 	EXPECT_EQ(nullptr, CSenpViewContainers::Create(std::move(options))); EXPECT_EQ(0, factories);
-	options = Options(); options.views[1].createBody = [](SenpViewBodyHost) -> std::unique_ptr<ISenpViewBody> { throw std::runtime_error("body creation failure"); };
+	options = Options(SetupFault::ThrowingFactory);
 	EXPECT_EQ(nullptr, CSenpViewContainers::Create(std::move(options))); EXPECT_EQ(1, factories);
 	int children{}; for (auto child = ::GetWindow(window, GW_CHILD); child; child = ::GetWindow(child, GW_HWNDNEXT)) ++children;
 	EXPECT_EQ(2, children);
-	options = Options(); options.views[1].descriptor.id = options.views[0].descriptor.id;
+	options = Options(SetupFault::DuplicateId);
 	EXPECT_EQ(nullptr, CSenpViewContainers::Create(std::move(options)));
+}
+
+TEST_F(SenpViewContainer, DetachedBodyStopsInteractionsAndReportsFailureOnce)
+{
+	int interactions{}, failures{};
+	SenpViewBodyHost host{ window, [&] { ++interactions; }, [&] { ++failures; } };
+	host.NotifyInteraction();
+	auto report = host.DetachNotifications();
+	ASSERT_TRUE(report);
+	host.NotifyInteraction();
+	EXPECT_FALSE(host.DetachNotifications());
+	report();
+	EXPECT_EQ(1, interactions);
+	EXPECT_EQ(1, failures);
+}
+
+TEST_F(SenpViewContainer, TitleCommandRejectsAnotherPanesControl)
+{
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	const auto first = owner->Snapshot("test.issueList").value();
+	const auto second = owner->Snapshot("test.pullRequests").value();
+	const auto foreign = ::GetDlgItem(second.pane, 2);
+	ASSERT_NE(nullptr, foreign);
+	::SendMessageW(first.pane, WM_COMMAND, MAKEWPARAM(2, BN_CLICKED), cxx::WindowMessage::ToLong(foreign));
+	EXPECT_TRUE(command.empty());
+	::SendMessageW(first.pane, WM_COMMAND, MAKEWPARAM(2, BN_CLICKED), 0);
+	EXPECT_EQ("test.refresh", command);
+	EXPECT_EQ(first.viewId, commandView);
+}
+
+TEST_F(SenpViewContainer, SynchronousBodyFailureRollsBackTheProvisionalViews)
+{
+	auto options = Options(SetupFault::FailureInFactory);
+	EXPECT_FALSE(CSenpViewContainers::Create(std::move(options)));
+	int children{};
+	for (auto child = ::GetWindow(window, GW_CHILD); child; child = ::GetWindow(child, GW_HWNDNEXT)) ++children;
+	EXPECT_EQ(2, children);
+}
+
+TEST_F(SenpViewContainer, ThrowingFocusCallbackFaultsOnlyItsCohort)
+{
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	const auto first = owner->Snapshot("test.issueList").value();
+	failFocus = true;
+	::SendMessageW(first.header, WM_KEYDOWN, VK_LEFT, 0);
+	EXPECT_FALSE(owner->IsUsable());
+	EXPECT_FALSE(owner->FocusView(first.viewId));
+	owner->Close();
+	EXPECT_FALSE(::IsWindow(first.header));
+}
+
+TEST_F(SenpViewContainer, CloseInsideFocusCallbackDiscardsThePendingGesture)
+{
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	const auto first = owner->Snapshot("test.issueList").value();
+	closeOnFocus = true;
+	::SendMessageW(first.header, WM_KEYDOWN, VK_LEFT, 0);
+	EXPECT_FALSE(owner->IsUsable());
+	EXPECT_FALSE(::IsWindow(first.header));
+	EXPECT_EQ(first.viewId, focusedView);
 }
 
 TEST_F(SenpViewContainer, CollapseAndVisibilityRetainIndependentNativeBodyState)
 {
-	Create(); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create());
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	const auto second = owner->Snapshot("test.pullRequests").value();
 	::SendMessageW(first.body, EM_SETSEL, 3, 11);
@@ -236,51 +374,60 @@ TEST_F(SenpViewContainer, CollapseAndVisibilityRetainIndependentNativeBodyState)
 	EXPECT_FALSE((::GetWindowLongPtrW(first.body, GWL_STYLE) & WS_VISIBLE) != 0);
 	EXPECT_FALSE(owner->Snapshot(second.viewId)->collapsed);
 	ASSERT_TRUE(owner->SetCollapsed(first.viewId, false));
-	DWORD start{}, end{}; ::SendMessageW(first.body, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+	DWORD start{}, end{}; ::SendMessageW(first.body, EM_GETSEL, cxx::WindowMessage::ToWord(&start), cxx::WindowMessage::ToLong(&end));
 	EXPECT_EQ(3, start); EXPECT_EQ(11, end); EXPECT_EQ(first.body, owner->Snapshot(first.viewId)->body);
 	auto hidden = model->SetViewVisibility({ { "hide" }, first.viewId, false }); ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, hidden.status);
-	EXPECT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(hidden.snapshot));
+	EXPECT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(hidden.Snapshot()));
 	EXPECT_FALSE(owner->Snapshot(first.viewId)->visible); EXPECT_TRUE(owner->Snapshot(second.viewId)->visible);
 	auto restored = model->SetViewVisibility({ { "show" }, first.viewId, true }); ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, restored.status);
-	EXPECT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(restored.snapshot));
+	EXPECT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(restored.Snapshot()));
 	EXPECT_EQ(first.body, owner->Snapshot(first.viewId)->body); EXPECT_EQ(3, factories);
 }
 
 TEST_F(SenpViewContainer, RealLayoutViewMoveSurvivesClosingItsOriginalContainer)
 {
-	Create(); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create());
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	const auto oldParent = ::GetParent(first.pane);
 	ASSERT_TRUE(owner->SetCollapsed(first.viewId, true));
 	auto moved = model->MoveView({ { "move" }, first.viewId, "test.actions", 5 }); ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, moved.status);
-	ASSERT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(moved.snapshot));
+	ASSERT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(moved.Snapshot()));
 	EXPECT_NE(oldParent, ::GetParent(first.pane)); EXPECT_TRUE(owner->Snapshot(first.viewId)->collapsed);
 	EXPECT_EQ(EViewContainerPagePoolCloseStatus::Closed, pool->Close("test.issues").status);
 	EXPECT_TRUE(::IsWindow(first.body)); EXPECT_TRUE(owner->SetCollapsed(first.viewId, false));
 	EXPECT_EQ(first.body, owner->Snapshot(first.viewId)->body);
 	auto descriptors = owner->PageDescriptors(); owner->Close();
 	EXPECT_FALSE(::IsWindow(first.body)); EXPECT_FALSE(::IsWindow(first.pane));
-	for (auto& descriptor : descriptors) EXPECT_EQ(nullptr, descriptor.factory());
+	for (auto& descriptor : descriptors) EXPECT_EQ(nullptr, descriptor.Create());
 }
 
 TEST_F(SenpViewContainer, InvalidAndConflictingSnapshotsKeepExistingParents)
 {
-	Create(); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create());
+	ASSERT_NE(nullptr, owner);
 	const auto pane = owner->Snapshot("test.issueList")->pane;
 	const auto parent = ::GetParent(pane);
 	auto invalid = model->Snapshot();
-	invalid.views.push_back(*std::ranges::find(invalid.views, "test.issueList", &WorkbenchViewState::viewId));
+	const auto issue = std::ranges::find(invalid.Views(), "test.issueList", &WorkbenchViewState::ViewId);
+	ASSERT_NE(invalid.Views().end(), issue);
+	invalid.EditViews().push_back(*issue);
 	EXPECT_EQ(ESenpViewProjectionStatus::Invalid, owner->ApplyLayout(invalid));
-	invalid = model->Snapshot(); std::ranges::find(invalid.views, "test.issueList", &WorkbenchViewState::viewId)->containerId = "other.extension";
+	invalid = model->Snapshot();
+	auto moved = std::ranges::find(invalid.EditViews(), "test.issueList", &WorkbenchViewState::ViewId);
+	ASSERT_NE(invalid.EditViews().end(), moved);
+	*moved = { moved->ViewId(), "other.extension", moved->Order(), moved->Visible() };
 	EXPECT_EQ(ESenpViewProjectionStatus::Unsupported, owner->ApplyLayout(invalid));
-	invalid = model->Snapshot(); ++invalid.generation;
+	invalid = model->Snapshot();
+	invalid.SetSource(invalid.Generation() + 1, invalid.Revision());
 	EXPECT_EQ(ESenpViewProjectionStatus::Conflict, owner->ApplyLayout(invalid));
 	EXPECT_EQ(parent, ::GetParent(pane)); EXPECT_TRUE(owner->IsUsable());
 }
 
 TEST_F(SenpViewContainer, HeaderKeyboardAndBodyFocusRouteToTheActualView)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	const auto second = owner->Snapshot("test.pullRequests").value();
 	ASSERT_TRUE(owner->FocusView(first.viewId)); Pump(); EXPECT_EQ(first.viewId, focusedView);
@@ -302,7 +449,8 @@ TEST_F(SenpViewContainer, HeaderKeyboardAndBodyFocusRouteToTheActualView)
 
 TEST_F(SenpViewContainer, RetainedPagePoolMoveRestoresTheSameFocusedChild)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	ASSERT_TRUE(owner->FocusView(first.viewId)); Pump();
 	auto* page = pool->Acquire("test.issues").page;
@@ -315,13 +463,14 @@ TEST_F(SenpViewContainer, RetainedPagePoolMoveRestoresTheSameFocusedChild)
 
 TEST_F(SenpViewContainer, TitleActionsRespectEnabledStateAndRestoreFocusWhenRemoved)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	::SetFocus(first.header); Pump();
 	const auto refresh = ::GetDlgItem(first.pane, 2);
 	ASSERT_TRUE(::IsWindowVisible(refresh));
 	::SendMessageW(refresh, BM_CLICK, 0, 0); EXPECT_EQ("test.refresh", command); EXPECT_EQ(first.viewId, commandView);
-	command.clear(); ::SendMessageW(first.pane, WM_COMMAND, MAKEWPARAM(3, BN_CLICKED), reinterpret_cast<LPARAM>(::GetDlgItem(first.pane, 3)));
+	command.clear(); ::SendMessageW(first.pane, WM_COMMAND, MAKEWPARAM(3, BN_CLICKED), cxx::WindowMessage::ToLong(::GetDlgItem(first.pane, 3)));
 	EXPECT_TRUE(command.empty());
 	::SetFocus(refresh); ASSERT_EQ(refresh, ::GetFocus());
 	EXPECT_EQ(ESenpViewProjectionStatus::Applied, owner->SetTitleActions(first.viewId, {})); EXPECT_EQ(first.header, ::GetFocus());
@@ -330,7 +479,8 @@ TEST_F(SenpViewContainer, TitleActionsRespectEnabledStateAndRestoreFocusWhenRemo
 
 TEST_F(SenpViewContainer, TitleActionButtonsExistFromTheirFirstUseAndKeepTheirOrder)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	// The two declared actions have their buttons; an unused slot has none.
 	const auto one = ::GetDlgItem(first.pane, 2), two = ::GetDlgItem(first.pane, 3);
@@ -354,7 +504,8 @@ TEST_F(SenpViewContainer, TitleActionButtonsExistFromTheirFirstUseAndKeepTheirOr
 
 TEST_F(SenpViewContainer, LayoutReservesItsRepaintAndShowsAPageOnlyAtItsFinalGeometry)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	const auto root = ::GetParent(first.pane);
 	ASSERT_NE(nullptr, root);
@@ -385,7 +536,8 @@ TEST_F(SenpViewContainer, LayoutReservesItsRepaintAndShowsAPageOnlyAtItsFinalGeo
 
 TEST_F(SenpViewContainer, PanelPlacementUpdatesBodyThemeContextWithoutReplacingIt)
 {
-	Create(); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create());
+	ASSERT_NE(nullptr, owner);
 	const auto body = owner->Snapshot("test.issueList")->body;
 	ASSERT_EQ(3, nativeBodies.size());
 	ASSERT_TRUE(pool->Attach("test.issues", { "panel", EViewContainerLocation::Panel, reinterpret_cast<ViewContainerNativeHandle>(right) }).Succeeded());
@@ -397,9 +549,10 @@ TEST_F(SenpViewContainer, PanelPlacementUpdatesBodyThemeContextWithoutReplacingI
 
 TEST_F(SenpViewContainer, MsaaHeaderReportsNameCollapseStateAndCachedLifetime)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
-	const WPARAM client = ::GetCurrentProcessId();
+	const cxx::WindowMessage::Word client = ::GetCurrentProcessId();
 	const auto reference = ::SendMessageW(first.header, WM_GETOBJECT, client, OBJID_CLIENT);
 	ASSERT_GT(reference, 0);
 	ComPtr<IAccessible> accessible;
@@ -414,7 +567,8 @@ TEST_F(SenpViewContainer, MsaaHeaderReportsNameCollapseStateAndCachedLifetime)
 
 TEST_F(SenpViewContainer, UiaExpandCollapsePatternTracksStateAndRevokesCachedProvider)
 {
-	Create(true); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	ComPtr<IUIAutomation> automation;
 	ASSERT_HRESULT_SUCCEEDED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
@@ -435,7 +589,8 @@ TEST_F(SenpViewContainer, UiaExpandCollapsePatternTracksStateAndRevokesCachedPro
 
 TEST_F(SenpViewContainer, DpiNarrowClientsAndUnexpectedNativeDestructionEndExplicitly)
 {
-	Create(); ASSERT_NE(nullptr, owner);
+	ASSERT_NO_FATAL_FAILURE(Create());
+	ASSERT_NE(nullptr, owner);
 	const auto first = owner->Snapshot("test.issueList").value();
 	for (const auto dpi : { 96u, 144u, 192u }) {
 		Projection("test.issues")->LayoutProjection({ 0, 0, 90, 260 }, { 0, 0, 90, 260 }, dpi);
@@ -453,14 +608,16 @@ TEST_F(SenpViewContainer, DISABLED_VisualCaptureProbe)
 {
 	wchar_t enabled[2]{};
 	if (::GetEnvironmentVariableW(L"SAKURA_SENP_VIEW_PROBE", enabled, 2) != 1 || enabled[0] != L'1') GTEST_SKIP() << "Use tools/verify-senp-view-rendering.ps1";
-	longTitles = true; Create(true); ASSERT_NE(nullptr, owner);
+	longTitles = true;
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
+	::tests1::MessageDeadline deadline(120000);
+	ASSERT_TRUE(deadline.Valid());
 	ASSERT_TRUE(::SetWindowSubclass(window, ProbeProcedure, 296, reinterpret_cast<DWORD_PTR>(this)));
-	const auto deadline = ::GetTickCount64() + 120000;
-	while (!probeDone && ::GetTickCount64() < deadline && owner->IsUsable()) {
-		(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+	while (!probeDone && owner->IsUsable() && deadline.Wait(50)) {
 		Pump();
 	}
-	::RemoveWindowSubclass(window, ProbeProcedure, 296);
+	EXPECT_TRUE(::RemoveWindowSubclass(window, ProbeProcedure, 296));
 	EXPECT_TRUE(probeDone); EXPECT_TRUE(owner->IsUsable());
 }
 

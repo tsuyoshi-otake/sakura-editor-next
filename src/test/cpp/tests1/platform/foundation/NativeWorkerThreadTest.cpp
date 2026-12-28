@@ -18,6 +18,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 #include <utility>
 
 namespace platform::foundation {
@@ -128,9 +129,9 @@ struct SelfReleasingWorker {
 		completion.set_value();
 	}
 
-	std::future<std::unique_ptr<SelfReleasingWorker>> ownership;
-	std::promise<void> released;
-	CNativeWorkerThread worker;
+	std::future<std::unique_ptr<SelfReleasingWorker>> ownership{};
+	std::promise<void> released{};
+	CNativeWorkerThread worker{};
 };
 
 TEST(NativeWorkerThread, JoinsTheWorkerWhenTheOwnerHoldingItIsDestroyed)
@@ -241,9 +242,9 @@ TEST(NativeWorkerThread, ConcurrentJoinsConsumeOnlyOneTokenCopy)
 	using Outcome = SakuraWorkerBodyOutcome;
 	constexpr int callerCount = 4;
 	struct Attempt {
-		std::uint64_t token;
-		Status status;
-		Outcome outcome;
+		std::uint64_t token{};
+		Status status{};
+		Outcome outcome{};
 	};
 
 	ThrowingWorker owner;
@@ -251,11 +252,26 @@ TEST(NativeWorkerThread, ConcurrentJoinsConsumeOnlyOneTokenCopy)
 	ASSERT_EQ(Status::Ok, ::sakura_worker_thread_start_v2(
 		&detail::InvokeWorkerBody<ThrowingWorker, &ThrowingWorker::ThrowStandardException>, &owner, &issued));
 	std::barrier gate(callerCount);
-	std::array<Attempt, callerCount> attempts;
+	std::array<Attempt, callerCount> attempts{};
 	{
-		std::array<std::jthread, callerCount> callers;
-		for (std::size_t i = 0; i < callers.size(); ++i) {
-			callers[i] = std::jthread([&, i] {
+		std::vector<std::jthread> callers;
+		callers.reserve(callerCount);
+		// If construction throws, remove the missing participants before
+		// joining the admitted callers. Otherwise the first join never returns.
+		class Admission final {
+		public:
+			Admission(std::barrier<>& barrier, const std::vector<std::jthread>& started)
+				: m_gate(barrier), m_started(started) {}
+			~Admission()
+			{
+				for (auto n = m_started.size(); n < callerCount; ++n) m_gate.arrive_and_drop();
+			}
+		private:
+			std::barrier<>& m_gate;
+			const std::vector<std::jthread>& m_started;
+		} admission(gate, callers);
+		for (std::size_t i = 0; i < attempts.size(); ++i) {
+			callers.emplace_back([&, i] {
 				auto& attempt = attempts[i];
 				attempt.token = issued;
 				attempt.outcome = Outcome::Completed;

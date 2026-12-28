@@ -38,15 +38,15 @@ void CViewCommander::Command_WordDeleteToStart( void )
 	}
 
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
-		CMoveCaretOpe*	pcOpe = new CMoveCaretOpe();
+		CLogicPoint before;
 		GetDocument()->m_cLayoutMgr.LayoutToLogic(
 			GetSelect().GetTo(),
-			&pcOpe->m_ptCaretPos_PHY_Before
+			&before
 		);
-		pcOpe->m_ptCaretPos_PHY_After = pcOpe->m_ptCaretPos_PHY_Before;	// 操作後のキャレット位置
+		auto pcOpe = std::make_unique<CMoveCaretOpe>(before);
 
 		// 操作の追加
-		GetOpeBlk()->AppendOpe( pcOpe );
+		GetOpeBlk()->AppendOpe(std::move(pcOpe));
 	}
 
 	// 削除
@@ -71,14 +71,14 @@ void CViewCommander::Command_WordDeleteToEnd( void )
 		return;
 	}
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
-		CMoveCaretOpe*	pcOpe = new CMoveCaretOpe();
+		CLogicPoint before;
 		GetDocument()->m_cLayoutMgr.LayoutToLogic(
 			GetSelect().GetFrom(),
-			&pcOpe->m_ptCaretPos_PHY_Before
+			&before
 		);
-		pcOpe->m_ptCaretPos_PHY_After = pcOpe->m_ptCaretPos_PHY_Before;	// 操作後のキャレット位置
+		auto pcOpe = std::make_unique<CMoveCaretOpe>(before);
 		/* 操作の追加 */
-		GetOpeBlk()->AppendOpe( pcOpe );
+		GetOpeBlk()->AppendOpe(std::move(pcOpe));
 	}
 	/* 削除 */
 	m_pCommanderView->DeleteData( true );
@@ -299,9 +299,9 @@ void CViewCommander::Command_CUT_LINE( void )
 
 	// 2007.10.04 ryoji 処理簡素化
 	m_pCommanderView->CopyCurLine(
-		GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy,
+		m_pCommanderView->ViewSettings().m_sEdit.m_bAddCRLFWhenCopy,
 		EEolType::none,
-		GetDllShareData().m_Common.m_sEdit.m_bEnableLineModePaste
+		m_pCommanderView->ViewSettings().m_sEdit.m_bEnableLineModePaste
 	);
 	Command_DELETE_LINE();
 	return;
@@ -336,7 +336,7 @@ void CViewCommander::Command_DELETE_LINE( void )
 		// 2003-04-30 かろと
 		// 行削除した後、フリーカーソルでないのにカーソル位置が行端より右になる不具合対応
 		// フリーカーソルモードでない場合は、カーソル位置を調整する
-		if( !GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode ) {
+		if( !m_pCommanderView->ViewSettings().m_sGeneral.m_bIsFreeCursorMode ) {
 			CLogicInt nIndex;
 
 			CLayoutInt tmp;
@@ -344,18 +344,18 @@ void CViewCommander::Command_DELETE_LINE( void )
 			ptCaretPos_OLD.x=tmp;
 
 			if (ptCaretPos_OLD.x > 0) {
-				ptCaretPos_OLD.x--;
+				--ptCaretPos_OLD.x;
 			} else {
 				ptCaretPos_OLD.x = m_pCommanderView->LineIndexToColumn( pcLayout, nIndex );
 			}
 		}
 		/* 操作前の位置へカーソルを移動 */
 		GetCaret().MoveCursor( ptCaretPos_OLD, true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 		if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			/* 操作の追加 */
 			GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -386,7 +386,7 @@ void CViewCommander::Command_DUPLICATELINE( void )
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 		/* 操作の追加 */
 		GetOpeBlk()->AppendOpe(
-			new CMoveCaretOpe(
+			std::make_unique<CMoveCaretOpe>(
 				GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 			)
 		);
@@ -400,7 +400,7 @@ void CViewCommander::Command_DUPLICATELINE( void )
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 		/* 操作の追加 */
 		GetOpeBlk()->AppendOpe(
-			new CMoveCaretOpe(
+			std::make_unique<CMoveCaretOpe>(
 				GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 			)
 		);
@@ -442,12 +442,12 @@ void CViewCommander::Command_DUPLICATELINE( void )
 
 	/* カーソルを移動 */
 	GetCaret().MoveCursor( ptCaretPosOld, true );
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	GetCaret().RememberCurrentColumn();
 
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 		/* 操作の追加 */
 		GetOpeBlk()->AppendOpe(
-			new CMoveCaretOpe(
+			std::make_unique<CMoveCaretOpe>(
 				GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 			)
 		);

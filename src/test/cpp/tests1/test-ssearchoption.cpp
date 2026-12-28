@@ -40,17 +40,13 @@ TEST(SSearchOption, operatorNotEqual)
 {
 	SSearchOption value, other;
 
-	value.bRegularExp = true;
+	value = SSearchOption(true, false, false);
 	ASSERT_NE(value, other);
-	value.bRegularExp = false;
-
-	value.bLoHiCase = true;
+	value = SSearchOption(false, true, false);
 	ASSERT_NE(value, other);
-	value.bLoHiCase = false;
-
-	value.bWordOnly = true;
+	value = SSearchOption(false, false, true);
 	ASSERT_NE(value, other);
-	value.bWordOnly = false;
+	value.Reset();
 
 	ASSERT_EQ(value, other);
 }
@@ -68,7 +64,7 @@ TEST(SSearchOption, operatorEqualAndNotEqual)
 	EXPECT_FALSE(v1 != v2);
 
 	// 初期値と値を変えた値の比較(不一致になる)
-	v2.bWordOnly = true;
+	v2 = SSearchOption(false, false, true);
 	EXPECT_FALSE(v1 == v2);
 	EXPECT_TRUE(v1 != v2);
 }
@@ -86,3 +82,13 @@ TEST(SSearchOption, Reset)
 
 }
 
+
+TEST(SSearchOption, SearchModesOnlyOverrideTheirOwnFlags)
+{
+	const SSearchOption options(true, true, true);
+	EXPECT_EQ(SSearchOption(false, true, false), options.AsLiteral());
+	EXPECT_EQ(SSearchOption(true, false, true), options.ForIncrementalRegex());
+	EXPECT_TRUE(options.UsesRegex());
+	EXPECT_TRUE(options.MatchCase());
+	EXPECT_TRUE(options.WholeWords());
+}

@@ -24,7 +24,7 @@ class CDllPlug final
 {
 public:
 	CDllPlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel )
-		: CPlug( plugin, id, sJack, sHandler, sLabel )
+		: CPlug( plugin, id, std::move(sJack), std::move(sHandler), std::move(sLabel) )
 		, m_handler( nullptr )
 	{
 	}
@@ -37,12 +37,12 @@ class CDllPlugin final
 {
 	//コンストラクタ
 public:
-	CDllPlugin( const std::wstring& sBaseDir ) : CPlugin( sBaseDir ), CDllImp() {
+	explicit CDllPlugin( const std::wstring& sBaseDir ) : CPlugin( sBaseDir ), CDllImp() {
 	}
 
 	//デストラクタ
 public:
-	~CDllPlugin(void);
+	~CDllPlugin(void) override;
 
 	//実装
 public:
@@ -50,10 +50,7 @@ public:
 	bool ReadPluginOption( [[maybe_unused]] CDataProfile *cProfile ) override{
 		return true;
 	}
-	CPlug* CreatePlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel ) override;
-	CPlug::Array GetPlugs() const override{
-		return m_plugs;
-	}
+	std::unique_ptr<CPlug> CreatePlug( CPlugin& plugin, PlugId id, std::wstring sJack, std::wstring sHandler, std::wstring sLabel ) override;
 	bool InvokePlug( CEditView* view, CPlug& plug, CWSHIfObj::List& params ) override;
 
 	bool InitDllImp() override {

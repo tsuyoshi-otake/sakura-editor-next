@@ -22,13 +22,7 @@ namespace {
 FileDecorationEntry Entry(
 	std::wstring path, std::wstring badge, EFileDecorationColor color, bool propagate = true)
 {
-	FileDecorationEntry entry;
-	entry.path = std::move(path);
-	entry.decoration.badge = std::move(badge);
-	entry.decoration.tooltip = L"Modified";
-	entry.decoration.color = color;
-	entry.decoration.propagate = propagate;
-	return entry;
+	return { std::move(path), { std::move(badge), L"Modified", color, propagate } };
 }
 
 FileDecorationTable TableOf(std::vector<FileDecorationEntry> entries)
@@ -86,6 +80,22 @@ TEST(FileDecorationTable, SiblingPrefixIsNotADescendant)
 	const auto table = TableOf({ Entry(LR"(C:\repobar\a.txt)", L"M", EFileDecorationColor::GitModified) });
 
 	EXPECT_FALSE(table.Resolve(LR"(C:\repo)", true).has_value());
+}
+
+TEST(FileDecorationTable, PrefixSiblingDoesNotHideDescendantsOrAffectTheNextPublication)
+{
+	auto table = TableOf({
+		Entry(LR"(C:\repo.txt)", L"M", EFileDecorationColor::GitModified),
+		Entry(LR"(C:\repo\a)", L"D", EFileDecorationColor::GitDeleted, false),
+		Entry(LR"(C:\repo\b)", L"U", EFileDecorationColor::GitUntracked),
+	});
+	const auto previous = table.Resolve(LR"(C:/REPO/)", true);
+	ASSERT_TRUE(previous);
+	EXPECT_TRUE(previous->containsChildren);
+	EXPECT_EQ(EFileDecorationColor::GitUntracked, previous->color);
+	table.Replace({ Entry(LR"(C:\repo.txt)", L"M", EFileDecorationColor::GitModified) });
+	EXPECT_FALSE(table.Resolve(LR"(C:\repo)", true));
+	EXPECT_EQ(kContainsChildrenTooltip, previous->tooltip);
 }
 
 TEST(FileDecorationTable, ANonPropagatingDescendantLeavesTheAncestorUndecorated)
@@ -182,15 +192,15 @@ TEST(BuildGitFileDecorationEntries, ProjectsFileUrisOntoNativePaths)
 	const auto entries = BuildGitFileDecorationEntries(decorations);
 	ASSERT_EQ(2u, entries.size());
 
-	EXPECT_EQ(LR"(C:\repo\a.txt)", entries[0].path);
-	EXPECT_EQ(L"M", entries[0].decoration.badge);
-	EXPECT_EQ(decorations::EFileDecorationColor::GitModified, entries[0].decoration.color);
-	EXPECT_TRUE(entries[0].decoration.propagate);
-	EXPECT_EQ(L"Modified", entries[0].decoration.tooltip);
+	EXPECT_EQ(LR"(C:\repo\a.txt)", entries[0].Path());
+	EXPECT_EQ(L"M", entries[0].Decoration().Badge());
+	EXPECT_EQ(decorations::EFileDecorationColor::GitModified, entries[0].Decoration().Color());
+	EXPECT_TRUE(entries[0].Decoration().Propagates());
+	EXPECT_EQ(L"Modified", entries[0].Decoration().Tooltip());
 
-	EXPECT_EQ(LR"(C:\repo\gone.txt)", entries[1].path);
-	EXPECT_EQ(decorations::EFileDecorationColor::GitDeleted, entries[1].decoration.color);
-	EXPECT_FALSE(entries[1].decoration.propagate);
+	EXPECT_EQ(LR"(C:\repo\gone.txt)", entries[1].Path());
+	EXPECT_EQ(decorations::EFileDecorationColor::GitDeleted, entries[1].Decoration().Color());
+	EXPECT_FALSE(entries[1].Decoration().Propagates());
 }
 
 } // namespace

@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "CMainStatusBar.h"
 #include "window/CEditWnd.h"
 #include "CEditApp.h"
@@ -22,7 +23,6 @@
 #include <algorithm>
 #include <array>
 #include <cwctype>
-#include <new>
 #include <set>
 #include <string_view>
 #include <vector>
@@ -41,7 +41,6 @@ constexpr std::string_view kProblemsVisibilityStatusId = "status.problemsVisibil
 constexpr std::string_view kCurrentProblemStatusId = "statusbar.currentProblem";
 constexpr std::string_view kRemoteShowMenuCommand = "workbench.action.remote.showMenu";
 constexpr std::string_view kShowNotificationsCommand = "notifications.showList";
-constexpr std::string_view kHideNotificationsCommand = "notifications.hideList";
 constexpr std::string_view kToggleStatusbarCommand = "workbench.action.toggleStatusbarVisibility";
 constexpr std::string_view kToggleProblemsCommand = "workbench.actions.view.toggleProblems";
 constexpr std::string_view kOpenSettingsCommand = "workbench.action.openSettings";
@@ -101,9 +100,15 @@ void FillSolidRect(HDC dc, const RECT& rect, COLORREF color) noexcept
 	return buffer;
 }
 
-CMainStatusBar::CMainStatusBar(CEditWnd* pOwner)
-: m_pOwner(pOwner)
+CMainStatusBar::CMainStatusBar(CEditWnd& owner) noexcept
+	: m_owner(owner)
 {
+}
+
+CMainStatusBar::~CMainStatusBar()
+{
+	// The frame's splitter and function-key bar may already be gone.
+	ReleaseStatusWindows();
 }
 
 //	キーワード：ステータスバー順序
@@ -130,12 +135,13 @@ void CMainStatusBar::CreateStatusBar()
 		// leaves the notifications bell visibly detached from the window edge.
 		WS_CHILD/* | WS_VISIBLE*/,	// 2007.03.08 ryoji WS_VISIBLE 除去
 		0, 0, 0, 0, // X, Y, nWidth, nHeight
-		m_pOwner->GetHwnd(),
-		(HMENU)IDW_STATUSBAR,
+		m_owner.GetHwnd(),
+		cxx::WindowMessage::ChildId(IDW_STATUSBAR),
 		CEditApp::getInstance()->GetAppInstance(),
 		nullptr
 	);
 
+	if (!m_hwndStatusBar) return;
 	InstallPaletteSubclass();
 
 	/* プログレスバー */
@@ -164,53 +170,51 @@ void CMainStatusBar::CreateStatusBar()
 		m_hwndStatusBar, nullptr,
 		CEditApp::getInstance()->GetAppInstance(), nullptr);
 
-	if( nullptr != m_pOwner->m_cFuncKeyWnd.GetHwnd() ){
-		m_pOwner->m_cFuncKeyWnd.SizeBox_ONOFF( FALSE );
+	if( nullptr != m_owner.m_cFuncKeyWnd.GetHwnd() ){
+		m_owner.m_cFuncKeyWnd.SizeBox_ONOFF( FALSE );
 	}
 
 	//スプリッターの、サイズボックスの位置を変更
-	m_pOwner->m_cSplitterWnd.DoSplit( -1, -1);
+	if (m_owner.m_cSplitterWnd.GetHwnd()) m_owner.m_cSplitterWnd.DoSplit(-1, -1);
+}
+
+void CMainStatusBar::ResetPaintState() noexcept
+{
+	if (m_hwndTooltip && ::IsWindow(m_hwndTooltip)) ::DestroyWindow(m_hwndTooltip);
+	m_hwndTooltip = nullptr;
+	m_statusbarTooltipTools.clear();
+	m_statusbarHitTargets.clear();
+	// WM_DRAWITEM may synchronously tear down the control. The active paint
+	// restores its DC before releasing the selected resources in that case.
+	if (!m_painting) {
+		m_pendingHitTargets.clear();
+		m_backBuffer.Reset();
+		m_iconFontCache.clear();
+	}
+}
+
+void CMainStatusBar::ReleaseStatusWindows() noexcept
+{
+	if (m_hwndProgressBar) ::DestroyWindow(m_hwndProgressBar);
+	m_hwndProgressBar = nullptr;
+	if (m_hwndStatusBar) {
+		::RemoveWindowSubclass(m_hwndStatusBar, StatusBarSubclassProc, kSakuraStatusBarSubclassId);
+		::DestroyWindow(m_hwndStatusBar);
+		m_hwndStatusBar = nullptr;
+	}
+	ResetPaintState();
 }
 
 /* ステータスバー破棄 */
 void CMainStatusBar::DestroyStatusBar()
 {
-	if( nullptr != m_hwndProgressBar ){
-		::DestroyWindow( m_hwndProgressBar );
-		m_hwndProgressBar = nullptr;
-	}
-	// フォントは DC へ選択したままにしていない（PaintStatusBar が毎回元へ戻す）ので、
-	// ここで破棄してよい。
-	ReleaseIconFonts();
-	m_backBuffer.Reset();
-	m_statusbarTooltipTools.clear();
-	if (m_hwndTooltip != nullptr && ::IsWindow(m_hwndTooltip)) {
-		::DestroyWindow(m_hwndTooltip);
-	}
-	m_hwndTooltip = nullptr;
-	if (m_hwndStatusBar != nullptr) {
-		::RemoveWindowSubclass(m_hwndStatusBar, StatusBarSubclassProc, kSakuraStatusBarSubclassId);
-		::DestroyWindow(m_hwndStatusBar);
-	}
-	m_hwndStatusBar = nullptr;
-
-	if( nullptr != m_pOwner->m_cFuncKeyWnd.GetHwnd() ){
-		bool bSizeBox;
-		if( GetDllShareData().m_Common.m_sWindow.m_nFUNCKEYWND_Place == 0 ){	/* ファンクションキー表示位置／0:上 1:下 */
-			/* サイズボックスの表示／非表示切り替え */
-			bSizeBox = false;
-		}
-		else{
-			bSizeBox = true;
-			/* ステータスパーを表示している場合はサイズボックスを表示しない */
-			if( nullptr != m_hwndStatusBar ){
-				bSizeBox = false;
-			}
-		}
-		m_pOwner->m_cFuncKeyWnd.SizeBox_ONOFF( bSizeBox );
+	ReleaseStatusWindows();
+	if( nullptr != m_owner.m_cFuncKeyWnd.GetHwnd() ){
+		// Only a bottom function-key bar takes the grip from the closed status bar.
+		m_owner.m_cFuncKeyWnd.SizeBox_ONOFF(m_owner.GetShareData()->CommonSettings().m_sWindow.m_nFUNCKEYWND_Place != 0);
 	}
 	//スプリッターの、サイズボックスの位置を変更
-	m_pOwner->m_cSplitterWnd.DoSplit( -1, -1 );
+	if (m_owner.m_cSplitterWnd.GetHwnd()) m_owner.m_cSplitterWnd.DoSplit(-1, -1);
 }
 
 void CMainStatusBar::SetPalette(const theme::ThemePalette& palette) noexcept
@@ -246,17 +250,6 @@ void CMainStatusBar::SetStatusbarViewSnapshot(workbench::statusbar::StatusbarVie
 	if (m_hwndStatusBar != nullptr) ::InvalidateRect(m_hwndStatusBar, nullptr, FALSE);
 }
 
-void CMainStatusBar::SetNotificationState(
-	std::size_t pendingCount, std::size_t unreadCount, bool centerVisible)
-{
-	if (m_notificationPendingCount == pendingCount && m_notificationUnreadCount == unreadCount
-		&& m_notificationCenterVisible == centerVisible) return;
-	m_notificationPendingCount = pendingCount;
-	m_notificationUnreadCount = unreadCount;
-	m_notificationCenterVisible = centerVisible;
-	if (m_hwndStatusBar != nullptr) ::InvalidateRect(m_hwndStatusBar, nullptr, FALSE);
-}
-
 void CMainStatusBar::SetProblemsStatus(ProblemsStatusbarState state)
 {
 	if (m_problemsStatus == state) return;
@@ -280,9 +273,7 @@ void CMainStatusBar::SetRepositoryStatus(RepositoryStatusbarState state)
 
 bool CMainStatusBar::IsStatusbarEntryVisible(std::string_view id, bool providerVisible) const noexcept
 {
-	if (!providerVisible || !workbench::statusbar::StatusbarViewModel::IsValidId(id)) return false;
-	return std::find(m_statusbarViewSnapshot.hiddenIds.begin(), m_statusbarViewSnapshot.hiddenIds.end(), id)
-		== m_statusbarViewSnapshot.hiddenIds.end();
+	return m_statusbarViewSnapshot.IsVisible(id, providerVisible);
 }
 
 int CMainStatusBar::ReservedRightWidth() const noexcept
@@ -298,33 +289,23 @@ std::string_view CMainStatusBar::LegacyEntryIdForPart(int part) noexcept
 	return kLegacyStatusbarIds[static_cast<std::size_t>(part)];
 }
 
-HFONT CMainStatusBar::AcquireIconFont(std::wstring_view faceName, int height) const noexcept
+HFONT CMainStatusBar::AcquireIconFont(std::wstring_view faceName, int height) noexcept
 {
-	for (const auto& cached : m_iconFontCache) {
-		if (cached.height == height && cached.faceName == faceName) return cached.font;
-	}
+	const auto existing = std::ranges::find_if(m_iconFontCache, [faceName, height](const auto& font) {
+		return font.Matches(faceName, height);
+	});
+	if (existing != m_iconFontCache.end()) return existing->Get();
 
 	// `workbench/icons/LabelRunPainter.h` が唯一の LOGFONTW 組み立て規則。ここで
 	// 別の複製を持つと、ホバーと違う書体でグリフが描かれかねない。空の書体名・
 	// 高さ 0 以下・LF_FACESIZE を超える書体名はそちら側で弾かれる（fail-closed）。
-	const HFONT font = workbench::icons::CreateLabelRunGlyphFont(faceName, height);
-	if (font == nullptr) return nullptr;
-	try {
-		m_iconFontCache.push_back({ std::wstring(faceName), height, font });
-	}
-	catch (const std::bad_alloc&) {
-		::DeleteObject(font);
-		return nullptr;
-	}
-	return font;
-}
-
-void CMainStatusBar::ReleaseIconFonts() const noexcept
-{
-	for (const auto& cached : m_iconFontCache) {
-		if (cached.font != nullptr) ::DeleteObject(cached.font);
-	}
-	m_iconFontCache.clear();
+	cxx::ResourceHolder<&::DeleteObject, HFONT> font{ workbench::icons::CreateLabelRunGlyphFont(faceName, height) };
+	if (!font) return nullptr;
+	const auto handle = font.get();
+	const bool cached = platform::foundation::CallbackBoundary::Try([&] {
+		m_iconFontCache.emplace_back(faceName, height, std::move(font));
+	});
+	return cached ? handle : nullptr;
 }
 
 void CMainStatusBar::InstallPaletteSubclass() noexcept
@@ -339,8 +320,8 @@ void CMainStatusBar::InstallPaletteSubclass() noexcept
 	::InvalidateRect(m_hwndStatusBar, nullptr, FALSE);
 }
 
-LRESULT CALLBACK CMainStatusBar::StatusBarSubclassProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
-	UINT_PTR subclassId, DWORD_PTR referenceData)
+LRESULT CALLBACK CMainStatusBar::StatusBarSubclassProc(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR subclassId, DWORD_PTR referenceData) noexcept
 {
 	auto* self = reinterpret_cast<CMainStatusBar*>(referenceData);
 	switch (message) {
@@ -349,7 +330,6 @@ LRESULT CALLBACK CMainStatusBar::StatusBarSubclassProc(HWND window, UINT message
 	case WM_PRINTCLIENT:
 		if (self != nullptr && reinterpret_cast<HDC>(wParam) != nullptr) {
 			self->PaintStatusBar(reinterpret_cast<HDC>(wParam));
-			self->SyncStatusbarTooltips();
 			return 0;
 		}
 		break;
@@ -358,7 +338,6 @@ LRESULT CALLBACK CMainStatusBar::StatusBarSubclassProc(HWND window, UINT message
 			PAINTSTRUCT paint{};
 			const HDC dc = ::BeginPaint(window, &paint);
 			self->PaintStatusBar(dc);
-			self->SyncStatusbarTooltips();
 			::EndPaint(window, &paint);
 			return 0;
 		}
@@ -367,43 +346,32 @@ LRESULT CALLBACK CMainStatusBar::StatusBarSubclassProc(HWND window, UINT message
 		::InvalidateRect(window, nullptr, FALSE);
 		break;
 	case WM_LBUTTONUP:
-		if (self != nullptr && self->InvokeBuiltinItemAt(
-			{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) })) {
-			return 0;
-		}
-		break;
 	case WM_CONTEXTMENU:
-		if (self != nullptr) {
-			self->ShowContextMenu({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+		if (self && platform::foundation::CallbackBoundary::Invoke([&] {
+			const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+			if (message == WM_LBUTTONUP) return self->InvokeBuiltinItemAt(point);
+			self->ShowContextMenu(point);
+			return true;
+		}, []() noexcept { return true; })) {
+			// A failed command is consumed, never replayed by the native bar.
 			return 0;
 		}
 		break;
 	case WM_SETCURSOR:
 		if (self != nullptr) {
 			POINT point{};
-			if (::GetCursorPos(&point) && ::ScreenToClient(window, &point)) {
-				for (const auto& target : self->m_statusbarHitTargets) {
-					// 通知は状態で show/hide が入れ替わるため command を持たないが、
-					// 押せば必ず何かが起きる。それ以外は command を持つ項目だけを
-					// クリック可能に見せる。
-					const bool clickable = target.id == kNotificationStatusId || !target.command.empty();
-					if (clickable && ::PtInRect(&target.bounds, point)) {
-						::SetCursor(::LoadCursor(nullptr, IDC_HAND));
-						return TRUE;
-					}
-				}
+			if (::GetCursorPos(&point) && ::ScreenToClient(window, &point) && self->CommandAt(point)) {
+				::SetCursor(::LoadCursor(nullptr, IDC_HAND));
+				return TRUE;
 			}
 		}
 		break;
 	case WM_NCDESTROY:
 		::RemoveWindowSubclass(window, StatusBarSubclassProc, subclassId);
 		if (self != nullptr && self->m_hwndStatusBar == window) {
-			self->m_backBuffer.Reset();
 			self->m_hwndStatusBar = nullptr;
-			if (self->m_hwndTooltip != nullptr && ::IsWindow(self->m_hwndTooltip)) {
-				::DestroyWindow(self->m_hwndTooltip);
-			}
-			self->m_hwndTooltip = nullptr;
+			self->m_hwndProgressBar = nullptr;
+			self->ResetPaintState();
 		}
 		break;
 	default:
@@ -412,28 +380,67 @@ LRESULT CALLBACK CMainStatusBar::StatusBarSubclassProc(HWND window, UINT message
 	return ::DefSubclassProc(window, message, wParam, lParam);
 }
 
-void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
+// Owner-draw, painting and a tracked menu can run nested window procedures.
+bool CMainStatusBar::OwnsStatusWindow(cxx::WindowMessage::Handle window) const noexcept
 {
-	if (dc == nullptr || m_hwndStatusBar == nullptr) return;
+	return window == m_hwndStatusBar && ::IsWindow(window);
+}
+
+void CMainStatusBar::PaintStatusBar(HDC dc) noexcept
+{
+	const auto window = m_hwndStatusBar;
+	if (!dc || !window || m_painting) return;
 
 	RECT client{};
-	::GetClientRect(m_hwndStatusBar, &client);
+	if (!::GetClientRect(window, &client)) return;
 	const int width = client.right - client.left;
 	const int height = client.bottom - client.top;
 	if (width <= 0 || height <= 0) return;
 
 	const bool buffered = m_backBuffer.Ensure(dc, width, height);
-	HDC target = buffered ? m_backBuffer.Dc() : dc;
+	const HDC target = buffered ? m_backBuffer.Dc() : dc;
+	const int saved = ::SaveDC(target);
+	if (!saved) return;
 
+	m_painting = true;
+	const bool drawn = platform::foundation::CallbackBoundary::Try([&] {
+		DrawStatusBar(target, client, m_pendingHitTargets);
+	});
+	::RestoreDC(target, saved);
+	m_painting = false;
+	if (!OwnsStatusWindow(window)) {
+		m_pendingHitTargets.clear();
+		m_backBuffer.Reset();
+		m_iconFontCache.clear();
+		return;
+	}
+
+	if (drawn && (!buffered || m_backBuffer.Present(dc, client))) {
+		m_statusbarHitTargets.swap(m_pendingHitTargets);
+		m_pendingHitTargets.clear();
+		if (!platform::foundation::CallbackBoundary::Try([&] { SyncStatusbarTooltips(); })) {
+			UnregisterStatusbarTooltips();
+		}
+	} else if (!buffered) {
+		// A direct partial draw no longer corresponds to any complete layout.
+		m_statusbarHitTargets.clear();
+		UnregisterStatusbarTooltips();
+	}
+	m_pendingHitTargets.clear();
+}
+
+void CMainStatusBar::DrawStatusBar(HDC target, const RECT& client, std::vector<StatusbarHitTarget>& targets)
+{
+	const int width = client.right - client.left;
+	const int height = client.bottom - client.top;
 	// Match the VS Code workbench status treatment: the complete bar carries
 	// the active accent, while every label and line icon uses its paired
 	// high-contrast foreground.
-	FillSolidRect(target, client, m_palette.accent.ToColorRef());
+	FillSolidRect(target, client, m_palette.Color(theme::ColorRole::Accent).ToColorRef());
 	::SetBkMode(target, TRANSPARENT);
 	::SetTextColor(target, GetTextColor());
 	const HFONT font = reinterpret_cast<HFONT>(::SendMessageW(m_hwndStatusBar, WM_GETFONT, 0, 0));
-	const HGDIOBJ oldFont = font == nullptr ? nullptr : ::SelectObject(target, font);
-	m_statusbarHitTargets.clear();
+	if (font) (void)::SelectObject(target, font);
 
 	const UINT dpi = static_cast<UINT>(::GetDpiForWindow(m_hwndStatusBar));
 	const int itemInset = workbench::icons::ScaleDip(workbench::icons::kStatusItemInsetDip, dpi);
@@ -481,7 +488,7 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 		if (right > leftCursor) {
 			const RECT itemRect{ leftCursor, 0, right, height };
 			drawLabelRuns(runs, itemRect, remoteIconSide);
-			m_statusbarHitTargets.push_back({
+			targets.push_back({
 				std::string(kRemoteHostStatusId), itemRect, std::string(kRemoteShowMenuCommand) });
 			leftCursor = right;
 		}
@@ -491,8 +498,8 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 	if (IsStatusbarEntryVisible("status.scm")) {
 		const int scmIconSide = InlineStatusIconSide(height, dpi);
 		for (const auto& command : m_scmCommands) {
-			if (command.title.empty()) break;
-			const std::wstring title = u8stowcs(command.title);
+			if (command.Title().empty()) break;
+			const std::wstring title = u8stowcs(command.Title());
 			const auto runs = workbench::icons::ParseLabelWithIcons(
 				title, workbench::icons::CCodiconFont::Instance().FaceName());
 			const int itemWidth = workbench::icons::StatusItemPartWidthPixels(
@@ -501,7 +508,7 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 			if (right <= scmWidth) break;
 			const RECT itemRect{ scmWidth, 0, right, height };
 			drawLabelRuns(runs, itemRect, scmIconSide);
-			m_statusbarHitTargets.push_back({ "status.scm", itemRect, command.command });
+			targets.push_back({ "status.scm", itemRect, command.Id() });
 			scmWidth = right;
 		}
 	}
@@ -518,7 +525,7 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 		if (right > scmWidth) {
 			const RECT itemRect{ scmWidth, 0, right, height };
 			drawLabelRuns(runs, itemRect, iconSide);
-			m_statusbarHitTargets.push_back({
+			targets.push_back({
 				std::string(kRepositoryStatusId), itemRect, {}, {}, m_repositoryStatus.tooltip });
 			scmWidth = right;
 		}
@@ -539,7 +546,7 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 		if (right > scmWidth) {
 			const RECT itemRect{ scmWidth, 0, right, height };
 			drawLabelRuns(runs, itemRect, iconSide);
-			m_statusbarHitTargets.push_back({
+			targets.push_back({
 				std::string(kProblemsStatusId), itemRect,
 				std::string(kToggleProblemsCommand), {}, m_problemsStatus.problemsTooltip });
 			scmWidth = right;
@@ -557,9 +564,9 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 		const int right = std::min(width, scmWidth + itemWidth);
 		if (right > scmWidth) {
 			const RECT itemRect{ scmWidth, 0, right, height };
-			FillSolidRect(target, itemRect, m_palette.warning.ToColorRef());
+			FillSolidRect(target, itemRect, m_palette.Color(theme::ColorRole::Warning).ToColorRef());
 			drawLabelRuns(runs, itemRect, iconSide);
-			m_statusbarHitTargets.push_back({
+			targets.push_back({
 				std::string(kProblemsVisibilityStatusId), itemRect,
 				std::string(kOpenSettingsCommand),
 				std::string(kProblemsVisibilityCommandArguments),
@@ -580,7 +587,7 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 		if (right > scmWidth) {
 			const RECT itemRect{ scmWidth, 0, right, height };
 			drawLabelRuns(runs, itemRect, iconSide);
-			m_statusbarHitTargets.push_back({ std::string(kCurrentProblemStatusId), itemRect });
+			targets.push_back({ std::string(kCurrentProblemStatusId), itemRect });
 			scmWidth = right;
 		}
 	}
@@ -590,7 +597,7 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 	// ステータスバー自身のクライアント矩形を使う。
 	RECT messageRect = client;
 	if (partCount > 0) {
-		(void)::SendMessageW(m_hwndStatusBar, SB_GETRECT, 0, reinterpret_cast<LPARAM>(&messageRect));
+		(void)::SendMessageW(m_hwndStatusBar, SB_GETRECT, 0, cxx::WindowMessage::ToLong(&messageRect));
 	}
 	messageRect.left = std::max<LONG>(messageRect.left, scmWidth);
 	// The final right-aligned entry owns the full client edge.  The notification
@@ -608,27 +615,31 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 
 	for (int part = 0; part < partCount; ++part) {
 		RECT partRect{};
-		if (::SendMessageW(m_hwndStatusBar, SB_GETRECT, part, reinterpret_cast<LPARAM>(&partRect)) == FALSE) continue;
+		if (::SendMessageW(m_hwndStatusBar, SB_GETRECT, part, cxx::WindowMessage::ToLong(&partRect)) == FALSE) continue;
 		if (part == 0) partRect = messageRect;
 		const auto entryId = LegacyEntryIdForPart(part);
 		if (!entryId.empty()) {
 			if (!IsStatusbarEntryVisible(entryId)) continue;
-			m_statusbarHitTargets.push_back({ std::string(entryId), partRect });
+			targets.push_back({ std::string(entryId), partRect });
 		}
 		const LRESULT textInfo = ::SendMessageW(m_hwndStatusBar, SB_GETTEXTLENGTHW, part, 0);
 		const UINT textLength = LOWORD(textInfo);
 		const UINT style = HIWORD(textInfo);
 		std::vector<wchar_t> text(static_cast<size_t>(textLength) + 1, L'\0');
 		const LRESULT itemData = ::SendMessageW(m_hwndStatusBar, SB_GETTEXTW, part,
-			reinterpret_cast<LPARAM>(text.data()));
+			cxx::WindowMessage::ToLong(text.data()));
 		if ((style & SBT_OWNERDRAW) != 0) {
 			DRAWITEMSTRUCT drawItem{ ODT_STATIC, 0, static_cast<UINT>(part), ODA_DRAWENTIRE, 0,
 				m_hwndStatusBar, target, partRect, static_cast<ULONG_PTR>(itemData) };
 			// A part must not change the text, font or clipping of its neighbours.
 			const int saved = ::SaveDC(target);
-			::SendMessageW(::GetParent(m_hwndStatusBar), WM_DRAWITEM,
-				static_cast<WPARAM>(::GetDlgCtrlID(m_hwndStatusBar)), reinterpret_cast<LPARAM>(&drawItem));
-			if (saved) ::RestoreDC(target, saved);
+			if (saved) {
+				const auto window = m_hwndStatusBar;
+				::SendMessageW(::GetParent(window), WM_DRAWITEM,
+					cxx::WindowMessage::ToWord(::GetDlgCtrlID(window)), cxx::WindowMessage::ToLong(&drawItem));
+				::RestoreDC(target, saved);
+				if (!OwnsStatusWindow(window)) return;
+			}
 		} else if (textLength != 0) {
 			// Each part already reserves the full adjacent gap. Keep half before the
 			// label and leave the other half after it so exact GDI extents do not
@@ -641,8 +652,9 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 
 	if (notificationRect.right > notificationRect.left) {
 		const int side = InlineStatusIconSide(notificationRect.bottom - notificationRect.top, dpi);
-		const auto glyph = workbench::icons::FindCodiconGlyph(
-			m_notificationUnreadCount == 0 ? L"bell" : L"bell-dot");
+		// The notification center is unavailable. Keep the stable rightmost
+		// entry and route its command through the workbench like other entries.
+		const auto glyph = workbench::icons::FindCodiconGlyph(L"bell");
 		const auto& codiconFont = workbench::icons::CCodiconFont::Instance();
 		const HFONT glyphFont = codiconFont.IsAvailable()
 			? AcquireIconFont(codiconFont.FaceName(), std::max(1, side)) : nullptr;
@@ -654,72 +666,81 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 				DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
 			::SelectObject(target, previousFont);
 		}
-		m_statusbarHitTargets.push_back({ std::string(kNotificationStatusId), notificationRect });
+		targets.emplace_back(std::string(kNotificationStatusId), notificationRect, std::string(kShowNotificationsCommand));
 	}
+}
 
-	if (oldFont != nullptr) ::SelectObject(target, oldFont);
-	if (buffered) (void)m_backBuffer.Present(dc, client);
+const CMainStatusBar::StatusbarHitTarget* CMainStatusBar::CommandAt(POINT point) const noexcept
+{
+	const auto hit = std::ranges::find_if(m_statusbarHitTargets, [point](const auto& target) {
+		return !target.command.empty() && target.Contains(point);
+	});
+	return hit == m_statusbarHitTargets.end() ? nullptr : &*hit;
 }
 
 bool CMainStatusBar::InvokeBuiltinItemAt(POINT point) const
 {
 	if (!m_workbenchCommandCallback) return false;
-	for (const auto& target : m_statusbarHitTargets) {
-		if (!::PtInRect(&target.bounds, point)) continue;
-		if (target.id == kNotificationStatusId) {
-			// 通知だけは表示状態で show/hide が入れ替わるので、公開された 1 本の
-			// コマンドではなく現在の状態から決める。
-			m_workbenchCommandCallback(
-				m_notificationCenterVisible ? kHideNotificationsCommand : kShowNotificationsCommand, {});
-			return true;
-		}
-		if (!target.command.empty()) {
-			m_workbenchCommandCallback(target.command, target.argumentsJson);
-			return true;
+	const auto* target = CommandAt(point);
+	if (!target) return false;
+	// The callback may repaint twice or detach itself synchronously.
+	// Its views must not depend on a vector slot or the installed handler.
+	const auto command = target->command;
+	const auto arguments = target->argumentsJson;
+	const auto invoke = m_workbenchCommandCallback;
+	invoke(command, arguments);
+	return true;
+}
+
+void CMainStatusBar::UnregisterStatusbarTooltips() noexcept
+{
+	// Tool ids are local to the bar and assigned consecutively. Keep the
+	// backing strings alive until their registrations have been removed.
+	if (m_hwndTooltip && ::IsWindow(m_hwndTooltip)) {
+		TOOLINFOW tool{};
+		tool.cbSize = sizeof(tool);
+		tool.hwnd = m_hwndStatusBar;
+		for (std::size_t index = 0; index < m_statusbarTooltipTools.size(); ++index) {
+			tool.uId = index + 1;
+			::SendMessageW(m_hwndTooltip, TTM_DELTOOLW, 0, cxx::WindowMessage::ToLong(&tool));
 		}
 	}
-	return false;
+	m_statusbarTooltipTools.clear();
 }
 
 void CMainStatusBar::SyncStatusbarTooltips()
 {
+	if (!m_hwndTooltip || !::IsWindow(m_hwndTooltip)) return;
 	std::vector<StatusbarTooltipTool> tools;
 	for (const auto& target : m_statusbarHitTargets) {
-		if (!target.tooltip.empty()) {
-			tools.push_back({ target.bounds, target.tooltip });
-		}
+		if (!target.tooltip.empty()) tools.emplace_back(target.bounds, target.tooltip);
 	}
 	if (tools == m_statusbarTooltipTools) return;
-	m_statusbarTooltipTools = std::move(tools);
-	if (m_hwndTooltip == nullptr || !::IsWindow(m_hwndTooltip)) return;
+	UnregisterStatusbarTooltips();
+	m_statusbarTooltipTools.swap(tools);
 
 	TOOLINFOW tool{};
 	tool.cbSize = sizeof(tool);
-	while (::SendMessageW(m_hwndTooltip, TTM_GETTOOLCOUNT, 0, 0) > 0) {
-		// TTM_ENUMTOOLS はインデックス指定なので uId を知らなくても取り出せる。
-		if (!::SendMessageW(m_hwndTooltip, TTM_ENUMTOOLSW, 0,
-				reinterpret_cast<LPARAM>(&tool))) break;
-		::SendMessageW(m_hwndTooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
-	}
-	tool = {};
-	tool.cbSize = sizeof(tool);
 	tool.uFlags = TTF_SUBCLASS;
 	tool.hwnd = m_hwndStatusBar;
-	for (std::size_t i = 0; i < m_statusbarTooltipTools.size(); ++i) {
-		const auto& entry = m_statusbarTooltipTools[i];
-		tool.uId = i + 1;
-		tool.rect = entry.bounds;
-		tool.lpszText = const_cast<LPWSTR>(entry.text.c_str());
-		::SendMessageW(m_hwndTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+	for (std::size_t index = 0; index < m_statusbarTooltipTools.size(); ++index) {
+		auto& entry = m_statusbarTooltipTools[index];
+		tool.uId = index + 1;
+		entry.Bind(tool);
+		if (!cxx::WindowMessage::Send<bool>(m_hwndTooltip, TTM_ADDTOOLW, 0, &tool)) {
+			UnregisterStatusbarTooltips();
+			return;
+		}
 	}
 }
 
 std::optional<std::string> CMainStatusBar::EntryIdAt(POINT clientPoint) const
 {
-	for (const auto& target : m_statusbarHitTargets) {
-		if (::PtInRect(&target.bounds, clientPoint)) return target.id;
-	}
-	return std::nullopt;
+	const auto hit = std::ranges::find_if(m_statusbarHitTargets, [clientPoint](const auto& target) {
+		return target.Contains(clientPoint);
+	});
+	if (hit == m_statusbarHitTargets.end()) return std::nullopt;
+	return hit->id;
 }
 
 void CMainStatusBar::ShowContextMenu(POINT screenPoint)
@@ -734,49 +755,51 @@ void CMainStatusBar::ShowContextMenu(POINT screenPoint)
 	(void)::ScreenToClient(m_hwndStatusBar, &clientPoint);
 	const auto clickedId = EntryIdAt(clientPoint);
 
-	const HMENU menu = ::CreatePopupMenu();
-	if (menu == nullptr) return;
+	cxx::ResourceHolder<&::DestroyMenu> menu{ ::CreatePopupMenu() };
+	if (!menu) return;
 	constexpr UINT kHideStatusbarMenu = 1;
 	constexpr UINT kHideClickedMenu = 2;
 	constexpr UINT kFirstEntryMenu = 100;
 	::AppendMenuW(menu, MF_STRING, kHideStatusbarMenu, L"ステータス バーを非表示");
 	::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-	std::vector<const workbench::statusbar::StatusbarEntry*> menuEntries;
+	// TrackPopupMenu can pump a new provider snapshot. Preserve the command
+	// ids shown to the user instead of retaining pointers into that snapshot.
+	std::vector<std::string> menuEntries;
 	std::set<std::string, std::less<>> seen;
-	for (const auto& entry : m_statusbarViewSnapshot.entries) {
-		if (!entry.providerVisible || entry.name.empty() || !seen.insert(entry.id).second) continue;
+	for (const auto& entry : m_statusbarViewSnapshot.Entries()) {
+		if (!entry.ProviderVisible() || entry.Name().empty() || !seen.insert(entry.Id()).second) continue;
 		const UINT command = kFirstEntryMenu + static_cast<UINT>(menuEntries.size());
-		const UINT flags = MF_STRING | (IsStatusbarEntryVisible(entry.id) ? MF_CHECKED : MF_UNCHECKED);
-		::AppendMenuW(menu, flags, command, entry.name.c_str());
-		menuEntries.push_back(&entry);
+		const UINT flags = MF_STRING | (IsStatusbarEntryVisible(entry.Id()) ? MF_CHECKED : MF_UNCHECKED);
+		::AppendMenuW(menu, flags, command, entry.Name().c_str());
+		menuEntries.push_back(entry.Id());
 	}
 
-	const workbench::statusbar::StatusbarEntry* clickedEntry = nullptr;
-	if (clickedId) {
-		const auto found = std::find_if(m_statusbarViewSnapshot.entries.begin(), m_statusbarViewSnapshot.entries.end(),
-			[&clickedId](const auto& entry) { return entry.id == *clickedId; });
-		if (found != m_statusbarViewSnapshot.entries.end() && IsStatusbarEntryVisible(found->id)) clickedEntry = &*found;
-	}
-	if (clickedEntry != nullptr) {
-		::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-		const std::wstring label = L"'" + clickedEntry->name + L"' を非表示";
-		::AppendMenuW(menu, MF_STRING, kHideClickedMenu, label.c_str());
+	bool canHideClicked = false;
+	if (clickedId && IsStatusbarEntryVisible(*clickedId)) {
+		const auto found = std::find_if(m_statusbarViewSnapshot.Entries().begin(), m_statusbarViewSnapshot.Entries().end(),
+			[&clickedId](const auto& entry) { return entry.Id() == *clickedId; });
+		if (found != m_statusbarViewSnapshot.Entries().end()) {
+			::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+			const std::wstring label = L"'" + found->Name() + L"' を非表示";
+			::AppendMenuW(menu, MF_STRING, kHideClickedMenu, label.c_str());
+			canHideClicked = true;
+		}
 	}
 
+	const auto window = m_hwndStatusBar;
 	const UINT selected = ::TrackPopupMenu(menu,
 		TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, screenPoint.x, screenPoint.y, 0,
-		m_pOwner->GetHwnd(), nullptr);
-	::DestroyMenu(menu);
+		m_owner.GetHwnd(), nullptr);
+	menu.reset(nullptr);
+	if (!selected || !OwnsStatusWindow(window)) return;
 	if (selected == kHideStatusbarMenu) {
-		if (m_workbenchCommandCallback) m_workbenchCommandCallback(kToggleStatusbarCommand, {});
-	} else if (selected == kHideClickedMenu && clickedEntry != nullptr) {
-		if (m_statusbarVisibilityCallback) m_statusbarVisibilityCallback(clickedEntry->id, true);
+		if (const auto invoke = m_workbenchCommandCallback) invoke(kToggleStatusbarCommand, {});
+	} else if (selected == kHideClickedMenu && canHideClicked && clickedId) {
+		if (const auto change = m_statusbarVisibilityCallback) change(*clickedId, true);
 	} else if (selected >= kFirstEntryMenu && selected - kFirstEntryMenu < menuEntries.size()) {
-		const auto& entry = *menuEntries[selected - kFirstEntryMenu];
-		if (m_statusbarVisibilityCallback) {
-			m_statusbarVisibilityCallback(entry.id, IsStatusbarEntryVisible(entry.id));
-		}
+		const auto& id = menuEntries[selected - kFirstEntryMenu];
+		if (const auto change = m_statusbarVisibilityCallback) change(id, IsStatusbarEntryVisible(id));
 	}
 }
 
@@ -853,13 +876,13 @@ bool CMainStatusBar::SetStatusText(int nIndex, int nOption, const WCHAR* pszText
 			break;
 		}
 		if( prevTextLen > 0 ){
-			ApiWrap::StatusBar_GetText( m_hwndStatusBar, nIndex, prev );
+			if (!ApiWrap::StatusBar_GetText(m_hwndStatusBar, nIndex, prev)) break;
 			// 設定済みの文字列と設定する文字列を比較して異なる場合は、SB_SETTEXT メッセージを発行
 			bDraw = wcscmp(prev, pszText) != 0;
 		}
 		else {
-			// 設定する文字列長が0の場合は設定する文字列長が0より大きい場合のみ設定する（既に空文字なら空文字を設定する必要は無い為）
-			bDraw = textLen > 0;
+			// 長さが一致し、既に空文字なら空文字を再設定する必要はない。
+			bDraw = false;
 		}
 	}while (false);
 	if (bDraw) {
@@ -873,13 +896,13 @@ void CMainStatusBar::ShowProgressBar(bool bShow) const {
 	if (m_hwndStatusBar && m_hwndProgressBar) {
 		// プログレスバーを表示するステータスバー上の領域を取得
 		RECT rcProgressArea = {};
-		ApiWrap::StatusBar_GetRect(m_hwndStatusBar, 0, &rcProgressArea);
+		const bool located = ApiWrap::StatusBar_GetRect(m_hwndStatusBar, 0, rcProgressArea);
 		if (bShow) {
 			::ShowWindow(m_hwndProgressBar, SW_SHOW);
 		} else {
 			::ShowWindow(m_hwndProgressBar, SW_HIDE);
 		}
 		// プログレスバー表示領域を再描画
-		::InvalidateRect(m_hwndStatusBar, &rcProgressArea, FALSE);
+		::InvalidateRect(m_hwndStatusBar, located ? &rcProgressArea : nullptr, FALSE);
 	}
 }

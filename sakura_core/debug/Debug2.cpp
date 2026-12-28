@@ -7,7 +7,7 @@
 #include "StdAfx.h"
 #include "debug/Debug2.h"
 
-void debug_exit()
+[[noreturn]] void debug_exit()
 {
 	::exit( 1 );
 }

@@ -1,6 +1,8 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "../senp/TestExtensionPackages.h"
+#include "cxx/ResourceHolder.hpp"
 #include <gtest/gtest.h>
 
 #include "env/ShareDataTestSuite.hpp"
@@ -36,10 +38,10 @@ public:
 	explicit Body(viewcontainer::SenpViewBodyHost host) : m_host(std::move(host))
 	{
 		m_window = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 1, 1,
-			m_host.parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+			m_host.Parent(), nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	}
 	~Body() override { Close(); }
-	HWND Window() const noexcept override { return m_window; }
+	cxx::WindowMessage::Handle Window() const noexcept override { return m_window.get(); }
 	void Layout(const RECT& bounds, unsigned int) noexcept override
 	{
 		if (m_window) (void)::SetWindowPos(m_window, nullptr, bounds.left, bounds.top,
@@ -57,11 +59,11 @@ public:
 	void Close() noexcept override
 	{
 		m_host = {};
-		if (m_window) { ::DestroyWindow(m_window); m_window = nullptr; }
+		m_window.reset(nullptr);
 	}
 private:
 	viewcontainer::SenpViewBodyHost m_host;
-	HWND m_window{};
+	cxx::ResourceHolder<&::DestroyWindow> m_window;
 };
 
 class RuntimeLifecycle final {
@@ -175,14 +177,14 @@ public:
 		if (!CanCommit()) return false;
 		m_state->SetOwner(std::move(m_owner));
 		m_state->SetBindings(std::move(m_bindings));
-		m_generation = m_state->Owner()->generation;
+		m_generation = m_state->Owner()->Generation();
 		m_committed = true;
 		return true;
 	}
 	bool Pump() noexcept override
 	{
 		if (!m_committed || m_closed || !m_state->Owner()
-			|| m_state->Owner()->generation != m_generation) return false;
+			|| m_state->Owner()->Generation() != m_generation) return false;
 		EXPECT_TRUE(m_owners.IsCurrent(*m_state->Owner()));
 		++m_state->pumped;
 		return true;
@@ -191,7 +193,7 @@ public:
 	{
 		if (m_closed) return;
 		m_closed = true;
-		if (!m_committed || !m_state->Owner() || m_state->Owner()->generation != m_generation) return;
+		if (!m_committed || !m_state->Owner() || m_state->Owner()->Generation() != m_generation) return;
 		m_state->ResetOwner();
 		m_state->ClearBindings();
 		++m_state->cleared;
@@ -207,6 +209,74 @@ private:
 	bool m_closed{};
 };
 
+// A test changes a package by replacing complete declarations, just as a
+// management revision supplies a newly decoded manifest.
+void ReplaceRuntimeCommand(senp::RuntimeContribution& runtime, std::size_t index, senp::CommandContribution command)
+{
+	auto commands = runtime.Commands();
+	commands.at(index) = std::move(command);
+	runtime = { runtime.SchemaVersion(), runtime.Abi(), runtime.ActivationEvents(), runtime.Capabilities(),
+		runtime.Compatible(), std::move(commands), runtime.ViewTitle(), runtime.ViewItemContext() };
+}
+
+void ReplaceTitleActions(senp::RuntimeContribution& runtime, std::vector<senp::ViewTitleMenuContribution> actions)
+{
+	runtime = { runtime.SchemaVersion(), runtime.Abi(), runtime.ActivationEvents(), runtime.Capabilities(),
+		runtime.Compatible(), runtime.Commands(), std::move(actions), runtime.ViewItemContext() };
+}
+
+void ReplaceItemActions(senp::RuntimeContribution& runtime, std::vector<senp::ViewItemMenuContribution> actions)
+{
+	runtime = { runtime.SchemaVersion(), runtime.Abi(), runtime.ActivationEvents(), runtime.Capabilities(),
+		runtime.Compatible(), runtime.Commands(), runtime.ViewTitle(), std::move(actions) };
+}
+
+struct ViewChange final {
+	const std::optional<std::wstring> id;
+	const std::optional<std::wstring> container;
+	const std::optional<std::wstring> title;
+	const std::optional<std::wstring> provider;
+};
+
+void ChangeView(senp::ViewContribution& view, const ViewChange& change)
+{
+	view = { change.id.value_or(view.Id()), change.container.value_or(view.ContainerId()),
+		change.title.value_or(view.Title()), change.provider.value_or(view.Provider()), view.Order() };
+}
+
+void ChangeFirstView(senp::ExtensionDescriptor& extension, const ViewChange& change)
+{
+	auto views = extension.Views();
+	ChangeView(views.front(), change);
+	senp::test::Revise(extension, { .views = std::move(views) });
+}
+
+void ChangeContainerIcon(senp::ExtensionDescriptor& extension, std::wstring icon)
+{
+	auto containers = extension.ViewContainers();
+	auto& container = containers.front();
+	container = { container.Id(), container.Title(), std::move(icon), container.Order() };
+	senp::test::Revise(extension, { .containers = std::move(containers) });
+}
+
+void RenameView(senp::ExtensionDescriptor& extension, const std::wstring& containerId, const std::wstring& viewId)
+{
+	auto containers = extension.ViewContainers();
+	auto& container = containers.front();
+	container = { containerId, container.Title(), container.Icon(), container.Order() };
+	auto views = extension.Views();
+	for (auto& view : views) ChangeView(view, { .id = viewId, .container = containerId });
+	senp::test::Revise(extension, { .containers = std::move(containers), .views = std::move(views) });
+}
+
+template<class Change>
+void ChangeRuntime(senp::ExtensionDescriptor& extension, Change&& change)
+{
+	auto runtime = extension.Runtime();
+	change(runtime);
+	senp::test::Revise(extension, { .runtime = std::move(runtime) });
+}
+
 class SenpOwnerPublicationTest : public testing::Test, public env::ShareDataTestSuite {
 protected:
 	static void SetUpTestSuite() { SetUpShareData(); }
@@ -216,9 +286,9 @@ protected:
 	{
 		m_owner = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 640, 480,
 			nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(nullptr, m_owner);
+		ASSERT_NE(nullptr, m_owner.get());
 	}
-	void TearDown() override { if (m_owner) ::DestroyWindow(m_owner); }
+	void TearDown() override { m_owner.reset(nullptr); }
 
 	SenpOwnerPublicationOptions Options(std::shared_ptr<TargetState> target) const
 	{
@@ -245,35 +315,32 @@ protected:
 			.moduleSha256 = std::wstring(64, L'a'), .extensionId = L"sample.extension",
 			.context = { .workspaceRevision = 7, .accountGeneration = 9 } };
 	}
-	static senp::ManagementSnapshot Packages()
+	static senp::test::PackageCatalog Packages()
 	{
-		senp::ExtensionDescriptor extension;
-		extension.id = L"sample.extension"; extension.enabled = true;
-		extension.modulePath = L"module.wasm"; extension.moduleSha256 = std::wstring(64, L'a');
-		extension.archiveSha256 = std::wstring(64, L'b');
-		extension.runtime.schemaVersion = 2;
-		extension.runtime.abi = L"sakura:senp/extension@3.0.0";
-		extension.runtime.activationEvents = { L"onView:sample.projects" };
-		extension.runtime.capabilities = {};
-		extension.runtime.commands = { { L"sample.open", L"Open" } };
-		extension.viewContainers = { { L"sample.senp", L"Sample", L"$(github)", 10 } };
-		extension.views = { { L"sample.projects", L"sample.senp", L"Projects", L"senp.tree", 10 } };
-		return { senp::EManagementState::Ready, 1, { std::move(extension) } };
+		senp::ExtensionDescriptor extension({ .id = L"sample.extension", .modulePath = L"module.wasm",
+			.moduleSha256 = std::wstring(64, L'a'), .archiveSha256 = std::wstring(64, L'b'), .enabled = true },
+			{}, {}, { { L"sample.senp", L"Sample", L"$(github)", 10 } },
+			{ { L"sample.projects", L"sample.senp", L"Projects", L"senp.tree", 10 } },
+			{ 2, L"sakura:senp/extension@3.0.0", { L"onView:sample.projects" },
+				{}, true, { { L"sample.open", L"Open" } } });
+		return senp::test::PackageCatalog(std::move(extension));
 	}
-	static senp::ManagementSnapshot PackagesWithRefresh()
+	static senp::test::PackageCatalog PackagesWithRefresh()
 	{
 		auto snapshot = Packages();
-		auto& runtime = snapshot.extensions.front().runtime;
-		runtime.commands.push_back({ L"sample.refresh", L"Refresh", L"$(refresh)" });
-		runtime.ViewTitle() = { { L"sample.refresh", { L"sample.projects" } } };
+		ChangeRuntime(snapshot.First(), [](auto& runtime) {
+			runtime.AddCommand({ L"sample.refresh", L"Refresh", L"$(refresh)" });
+			ReplaceTitleActions(runtime, { { L"sample.refresh", { L"sample.projects" } } });
+		});
 		return snapshot;
 	}
-	static senp::ManagementSnapshot PackagesWithLogs()
+	static senp::test::PackageCatalog PackagesWithLogs()
 	{
 		auto snapshot = Packages();
-		auto& runtime = snapshot.extensions.front().runtime;
-		runtime.commands.push_back({ L"sample.logs", L"View logs", L"resources/icons/light/logs.svg" });
-		runtime.ViewItemContext() = { { L"sample.logs", {}, { L"job" }, {} } };
+		ChangeRuntime(snapshot.First(), [](auto& runtime) {
+			runtime.AddCommand({ L"sample.logs", L"View logs", L"resources/icons/light/logs.svg" });
+			ReplaceItemActions(runtime, { { L"sample.logs", {}, { L"job" }, {} } });
+		});
 		return snapshot;
 	}
 	//! The pane whose header (control 1) carries the View title; its title
@@ -290,7 +357,7 @@ protected:
 		return pane; // null: no container published that View
 	}
 
-	HWND m_owner{};
+	cxx::ResourceHolder<&::DestroyWindow> m_owner;
 };
 
 TEST_F(SenpOwnerPublicationTest, WindowPackagesKeepDeclarationsDormantAndRetireBeforeRemovingPages)
@@ -298,7 +365,7 @@ TEST_F(SenpOwnerPublicationTest, WindowPackagesKeepDeclarationsDormantAndRetireB
 	layout::WorkbenchContributionRegistry catalog;
 	// A removed foreign generation must remain in the allocation history.
 	auto foreign = catalog.PrepareOwnerReplacement({ "foreign.extension", 100 }, 0, {}, {});
-	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(foreign.change)));
+	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(foreign).TakeChange()));
 	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.DisposeOwner({ "foreign.extension", 100 }));
 	CDlgFuncList dialog; viewcontainer::CViewContainerPages pages(dialog);
 	ASSERT_TRUE(pages.Create(m_owner));
@@ -307,32 +374,32 @@ TEST_F(SenpOwnerPublicationTest, WindowPackagesKeepDeclarationsDormantAndRetireB
 	runtime->onStop = [&] { EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_GT(target->revoked, 0); };
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[&](const auto& descriptor, const auto& owner) {
-			++factories; EXPECT_EQ(descriptor.id, owner.extensionId);
-			EXPECT_GT(owner.generation, 0); EXPECT_EQ(7, owner.workspaceRevision); EXPECT_EQ(9, owner.accountGeneration);
+			++factories; EXPECT_EQ(descriptor.Id(), owner.ExtensionId());
+			EXPECT_GT(owner.Generation(), 0); EXPECT_EQ(7, owner.WorkspaceRevision()); EXPECT_EQ(9, owner.AccountGeneration());
 			return std::make_unique<Target>(target);
 		}, [](std::string_view) { return true; },
-		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = Packages();
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
-	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_EQ(101U, catalog.Snapshot().owners.front().generation);
+	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_EQ(101U, catalog.Snapshot().Owners().front().Generation());
 	EXPECT_EQ(SenpExtensionActivationState::Dormant, extensions.State(L"sample.extension"));
 	ASSERT_TRUE(extensions.Poll(Clock::now())); EXPECT_EQ(0, factories); EXPECT_EQ(0, runtime->starts);
-	const auto revision = catalog.Snapshot().revision;
+	const auto revision = catalog.Snapshot().Revision();
 	ASSERT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
 	ASSERT_TRUE(extensions.Poll(Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Active, extensions.State(L"sample.extension"));
-	EXPECT_EQ(1, factories); EXPECT_EQ(1, runtime->starts); EXPECT_EQ(revision, catalog.Snapshot().revision);
+	EXPECT_EQ(1, factories); EXPECT_EQ(1, runtime->starts); EXPECT_EQ(revision, catalog.Snapshot().Revision());
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	EXPECT_EQ(1, factories);
-	snapshot.revision++; snapshot.extensions.front().enabled = false;
+	snapshot.NextRevision(); senp::test::Revise(snapshot.First(), { .enabled = false });
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	EXPECT_EQ(1, runtime->stops); EXPECT_EQ(1, target->revoked); EXPECT_FALSE(pages.Contains("sample.senp"));
 	ASSERT_TRUE(extensions.Poll(Clock::now())); EXPECT_EQ(1, runtime->destroyed);
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
-	snapshot.revision++; snapshot.extensions.front().enabled = true;
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
+	snapshot.NextRevision(); senp::test::Revise(snapshot.First(), { .enabled = true });
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
-	EXPECT_EQ(102U, catalog.Snapshot().owners.front().generation); EXPECT_EQ(1, factories);
+	EXPECT_EQ(102U, catalog.Snapshot().Owners().front().Generation()); EXPECT_EQ(1, factories);
 	EXPECT_EQ(SenpExtensionActivationState::Dormant, extensions.State(L"sample.extension"));
 	EXPECT_TRUE(extensions.Close()); EXPECT_FALSE(pages.Contains("sample.senp"));
 	EXPECT_EQ(SenpWindowExtensionsStatus::Stopped, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
@@ -352,12 +419,12 @@ TEST_F(SenpOwnerPublicationTest, WindowPackagesCarryAnImagePathContainerIconVerb
 		CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 			[&](const auto&, const auto&) { return std::make_unique<Target>(target); },
 			[](std::string_view) { return true; },
-			[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); });
+			[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); }, SenpGitHubCliDiagnosticQuery{});
 		auto snapshot = Packages();
-		snapshot.extensions.front().viewContainers.front().icon = std::move(icon);
+		ChangeContainerIcon(snapshot.First(), std::move(icon));
 		const auto status = extensions.Synchronize(snapshot, 7, 9, Clock::now());
-		for (const auto& registered : catalog.Snapshot().viewContainers) {
-			if (registered.descriptor.id == "sample.senp") published = registered.descriptor.icon;
+		for (const auto& registered : catalog.Snapshot().ViewContainers()) {
+			if (registered.Descriptor().id == "sample.senp") published = registered.Descriptor().icon;
 		}
 		EXPECT_TRUE(extensions.Close()); pages.Close();
 		return status;
@@ -384,14 +451,14 @@ TEST_F(SenpOwnerPublicationTest, WindowPackagesCarryAnImagePathContainerIconVerb
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[&](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); });
+		[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = Packages();
-	snapshot.extensions.front().viewContainers.front().icon = L"../explorer.svg";
+	ChangeContainerIcon(snapshot.First(), L"../explorer.svg");
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto exclusion = extensions.Exclusion(L"sample.extension");
 	ASSERT_TRUE(exclusion.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, exclusion->kind);
-	EXPECT_EQ(L"icon", exclusion->reason);
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, exclusion->Kind());
+	EXPECT_EQ(L"icon", exclusion->Reason());
 	EXPECT_FALSE(extensions.Exclusion(L"other.extension").has_value());
 	EXPECT_TRUE(extensions.Close()); pages.Close();
 }
@@ -406,7 +473,7 @@ TEST_F(SenpOwnerPublicationTest, ViewTitleActionsReachOnlyTheBoundRuntime)
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[target](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = PackagesWithRefresh();
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto pane = FindPane(L"Projects");
@@ -451,13 +518,13 @@ TEST_F(SenpOwnerPublicationTest, ViewTitleActionsReachOnlyTheBoundRuntime)
 	// The title bar is part of the declaration; changing it is a structural edit.
 	// The conflict excludes this package's update but retains its live cohort and
 	// still applies the rest of the snapshot (#352).
-	const auto revision = catalog.Snapshot().revision;
-	snapshot.revision++; snapshot.extensions.front().runtime.ViewTitle().clear();
+	const auto revision = catalog.Snapshot().Revision();
+	snapshot.NextRevision(); ChangeRuntime(snapshot.First(), [](auto& runtime) { ReplaceTitleActions(runtime, {}); });
 	EXPECT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto conflict = extensions.Exclusion(L"sample.extension");
 	ASSERT_TRUE(conflict.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, conflict->kind);
-	EXPECT_EQ(revision, catalog.Snapshot().revision); EXPECT_EQ(0, runtime->stops);
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, conflict->Kind());
+	EXPECT_EQ(revision, catalog.Snapshot().Revision()); EXPECT_EQ(0, runtime->stops);
 	EXPECT_EQ(SenpExtensionActivationState::Active, extensions.State(L"sample.extension"));
 	EXPECT_TRUE(extensions.Close()); pages.Close(); ::DestroyWindow(host);
 	EXPECT_EQ(1, invoked());
@@ -473,9 +540,9 @@ TEST_F(SenpOwnerPublicationTest, ViewTitleActionsTheNativeTitleBarCannotShowAreR
 		CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 			[&](const auto&, const auto&) { return std::make_unique<Target>(target); },
 			[](std::string_view) { return true; },
-			[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); });
+			[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); }, SenpGitHubCliDiagnosticQuery{});
 		auto snapshot = PackagesWithRefresh();
-		mutate(snapshot.extensions.front().runtime);
+		ChangeRuntime(snapshot.First(), mutate);
 		// One package this window cannot compose is excluded, never the window.
 		const auto status = extensions.Synchronize(snapshot, 7, 9, Clock::now());
 		EXPECT_FALSE(pages.Contains("sample.senp") && status != SenpWindowExtensionsStatus::Synchronized);
@@ -490,30 +557,30 @@ TEST_F(SenpOwnerPublicationTest, ViewTitleActionsTheNativeTitleBarCannotShowAreR
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Unsupported, L"icon" }) }),
 		run([](auto& runtime) {
-			runtime.commands[1] = senp::CommandContribution(L"sample.refresh", L"Refresh", L"$(Refresh)");
+			ReplaceRuntimeCommand(runtime, 1, senp::CommandContribution(L"sample.refresh", L"Refresh", L"$(Refresh)"));
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"menu" }) }),
 		run([](auto& runtime) {
-			runtime.ViewTitle()[0] = senp::ViewTitleMenuContribution(L"sample.refresh", { L"sample.other" });
+			ReplaceTitleActions(runtime, { senp::ViewTitleMenuContribution(L"sample.refresh", { L"sample.other" }) });
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"menu" }) }),
 		run([](auto& runtime) {
-			runtime.ViewTitle()[0] = senp::ViewTitleMenuContribution(L"sample.missing", { L"sample.projects" });
+			ReplaceTitleActions(runtime, { senp::ViewTitleMenuContribution(L"sample.missing", { L"sample.projects" }) });
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"menu" }) }),
 		run([](auto& runtime) {
-			runtime.ViewTitle().push_back({ L"sample.refresh", { L"sample.projects" } });
+			runtime.AddViewTitle({ L"sample.refresh", { L"sample.projects" } });
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Unsupported, L"actions" }) }),
 		run([](auto& runtime) {
 			for (int i = 0; i != 8; ++i) {
 				const auto id = L"sample.extra" + std::to_wstring(i);
-				runtime.commands.push_back({ id, L"Extra", L"$(refresh)" });
-				runtime.ViewTitle().push_back({ id, { L"sample.projects" } });
+				runtime.AddCommand({ id, L"Extra", L"$(refresh)" });
+				runtime.AddViewTitle({ id, { L"sample.projects" } });
 			}
 		}));
 }
@@ -528,18 +595,19 @@ TEST_F(SenpOwnerPublicationTest, InlineItemActionsDrawOnlyBundledIconsAndAreNotA
 		CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 			[&](const auto&, const auto&) { return std::make_unique<Target>(target); },
 			[](std::string_view) { return true; },
-			[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); });
+			[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); }, SenpGitHubCliDiagnosticQuery{});
 		auto snapshot = PackagesWithLogs();
-		mutate(snapshot.extensions.front().runtime);
+		ChangeRuntime(snapshot.First(), mutate);
 		const auto status = extensions.Synchronize(snapshot, 7, 9, Clock::now());
 		EXPECT_FALSE(pages.Contains("sample.senp") && status != SenpWindowExtensionsStatus::Synchronized);
 		const auto exclusion = extensions.Exclusion(L"sample.extension");
 		// Row actions belong to each runtime generation, so a changed set is not
 		// a structural edit of the declaration the way a title action is.
 		if (status == SenpWindowExtensionsStatus::Synchronized && !exclusion) {
-			snapshot.revision++;
-			snapshot.extensions.front().runtime.ViewItemContext().front()
-				= senp::ViewItemMenuContribution(L"sample.logs", {}, { L"completed" }, {});
+			snapshot.NextRevision();
+			ChangeRuntime(snapshot.First(), [](auto& runtime) {
+				ReplaceItemActions(runtime, { { L"sample.logs", {}, { L"completed" }, {} } });
+			});
 			EXPECT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 		}
 		EXPECT_TRUE(extensions.Close()); pages.Close();
@@ -549,42 +617,42 @@ TEST_F(SenpOwnerPublicationTest, InlineItemActionsDrawOnlyBundledIconsAndAreNotA
 		std::optional<SenpWindowExtensionExclusion>{} };
 	EXPECT_EQ(composed, run([](auto&) {}));
 	EXPECT_EQ(composed, run([](auto& runtime) {
-		runtime.commands[1] = senp::CommandContribution(L"sample.logs", L"View logs", L"$(output)");
+		ReplaceRuntimeCommand(runtime, 1, senp::CommandContribution(L"sample.logs", L"View logs", L"$(output)"));
 	}));
 	// A ThemeIcon that is not a lower-case bundled codicon cannot draw.
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Unsupported, L"icon" }) }),
 		run([](auto& runtime) {
-			runtime.commands[1] = senp::CommandContribution(L"sample.logs", L"View logs", L"$(Output)");
+			ReplaceRuntimeCommand(runtime, 1, senp::CommandContribution(L"sample.logs", L"View logs", L"$(Output)"));
 		}));
 	// A package image path draws only when it names a compiled-in icon.
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Unsupported, L"icon" }) }),
 		run([](auto& runtime) {
-			runtime.commands[1] = senp::CommandContribution(L"sample.logs", L"View logs", L"resources/unknown.svg");
+			ReplaceRuntimeCommand(runtime, 1, senp::CommandContribution(L"sample.logs", L"View logs", L"resources/unknown.svg"));
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"menu" }) }),
 		run([](auto& runtime) {
-			runtime.ViewItemContext()[0] = senp::ViewItemMenuContribution(L"sample.logs", { L"sample.other" }, { L"job" }, {});
+			ReplaceItemActions(runtime, { senp::ViewItemMenuContribution(L"sample.logs", { L"sample.other" }, { L"job" }, {}) });
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"menu" }) }),
 		run([](auto& runtime) {
-			runtime.ViewItemContext()[0] = senp::ViewItemMenuContribution(L"sample.missing", {}, { L"job" }, {});
+			ReplaceItemActions(runtime, { senp::ViewItemMenuContribution(L"sample.missing", {}, { L"job" }, {}) });
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Invalid, L"menu" }) }),
 		run([](auto& runtime) {
-			runtime.ViewItemContext().push_back({ L"sample.logs", { L"sample.projects" }, { L"step" }, {} });
+			runtime.AddViewItemContext({ L"sample.logs", { L"sample.projects" }, { L"step" }, {} });
 		}));
 	EXPECT_EQ((std::pair{ SenpWindowExtensionsStatus::Synchronized,
 		std::optional(SenpWindowExtensionExclusion{ SenpWindowExtensionExclusionKind::Unsupported, L"actions" }) }),
 		run([](auto& runtime) {
 			for (int i = 0; i != 8; ++i) {
 				const auto id = L"sample.act" + std::to_wstring(i);
-				runtime.commands.push_back({ id, L"Act", L"$(output)" });
-				runtime.ViewItemContext().push_back({ id, { L"sample.projects" }, {}, { L"job" } });
+				runtime.AddCommand({ id, L"Act", L"$(output)" });
+				runtime.AddViewItemContext({ id, { L"sample.projects" }, {}, { L"job" } });
 			}
 		}));
 }
@@ -596,7 +664,7 @@ TEST(SenpWindowExtensionsGeneration, CatalogSuggestionIsNonReservingAndExhaustsA
 	auto candidate = catalog.PrepareOwnerReplacement({ "last.extension", INT64_MAX }, 0, {}, {});
 	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Prepared, candidate.status);
 	EXPECT_EQ(1U, catalog.NextOwnerGeneration());
-	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(candidate.change)));
+	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(candidate).TakeChange()));
 	EXPECT_EQ(0U, catalog.NextOwnerGeneration());
 	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.DisposeOwner({ "last.extension", INT64_MAX }));
 	EXPECT_EQ(0U, catalog.NextOwnerGeneration());
@@ -611,61 +679,59 @@ TEST_F(SenpOwnerPublicationTest, WindowPackageConflictsPreserveLiveRuntimeAndRol
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[target](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = Packages();
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	ASSERT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
 	ASSERT_TRUE(extensions.Poll(Clock::now()));
-	const auto revision = catalog.Snapshot().revision;
-	snapshot.revision++; snapshot.extensions.front().views.front().title = L"Changed";
+	const auto revision = catalog.Snapshot().Revision();
+	snapshot.NextRevision(); ChangeFirstView(snapshot.First(), { .title = L"Changed" });
 	// A structural update conflicts: the old cohort stays live, the update is
 	// excluded with a reason, and the snapshot still applies (#352).
 	EXPECT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
-	EXPECT_EQ(revision, catalog.Snapshot().revision); EXPECT_EQ(0, runtime->stops);
+	EXPECT_EQ(revision, catalog.Snapshot().Revision()); EXPECT_EQ(0, runtime->stops);
 	EXPECT_EQ(SenpExtensionActivationState::Active, extensions.State(L"sample.extension"));
 	const auto conflict = extensions.Exclusion(L"sample.extension");
 	ASSERT_TRUE(conflict.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, conflict->kind);
-	snapshot.extensions.front().views.front().title = L"Projects";
-	snapshot.extensions.front().views.front().provider = L"unknown.provider";
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, conflict->Kind());
+	ChangeFirstView(snapshot.First(), { .title = L"Projects" });
+	ChangeFirstView(snapshot.First(), { .provider = L"unknown.provider" });
 	// An unsupported package is excluded per package; its old cohort is not
 	// retained (only a structural conflict is), while the window still applies
 	// the snapshot for every other package.
-	snapshot.revision++;
+	snapshot.NextRevision();
 	EXPECT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto unsupported = extensions.Exclusion(L"sample.extension");
 	ASSERT_TRUE(unsupported.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, unsupported->kind);
-	EXPECT_EQ(L"provider", unsupported->reason);
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, unsupported->Kind());
+	EXPECT_EQ(L"provider", unsupported->Reason());
 	EXPECT_EQ(1, runtime->stops); EXPECT_EQ(1, target->revoked);
 	EXPECT_FALSE(pages.Contains("sample.senp"));
 	EXPECT_FALSE(extensions.State(L"sample.extension").has_value());
-	snapshot.extensions.front().views.front().provider = L"senp.tree";
-	snapshot.revision++;
+	ChangeFirstView(snapshot.First(), { .provider = L"senp.tree" });
+	snapshot.NextRevision();
 	EXPECT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	EXPECT_FALSE(extensions.Exclusion(L"sample.extension").has_value());
 	EXPECT_TRUE(pages.Contains("sample.senp"));
 	EXPECT_EQ(SenpExtensionActivationState::Dormant, extensions.State(L"sample.extension"));
-	auto added = snapshot.extensions.front(); added.id = L"added.extension";
-	added.viewContainers.front().id = L"added.container";
-	added.views.front().id = L"added.view"; added.views.front().containerId = L"added.container";
-	snapshot.extensions.push_back(added);
+	auto added = snapshot.First(); senp::test::Revise(added, { .id = L"added.extension" });
+	RenameView(added, L"added.container", L"added.view");
+	snapshot.Add(added);
 	// Ordered after the successful new cohort: page collision exercises
 	// per-package rollback of a refused registration.
-	auto rejected = added; rejected.id = L"zzz.extension";
-	rejected.viewContainers.front().id = L"reserved.page";
-	rejected.views.front().id = L"rejected.view"; rejected.views.front().containerId = L"reserved.page";
-	snapshot.extensions.push_back(rejected);
-	snapshot.revision++;
+	auto rejected = added; senp::test::Revise(rejected, { .id = L"zzz.extension" });
+	RenameView(rejected, L"reserved.page", L"rejected.view");
+	snapshot.Add(rejected);
+	snapshot.NextRevision();
 	ASSERT_TRUE(pages.RegisterContributedPages({ { "reserved.page", { layout::EViewContainerLocation::Sidebar },
 		[]() -> std::unique_ptr<viewcontainer::IViewContainerPage> { return {}; } } }).Succeeded());
 	EXPECT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto registration = extensions.Exclusion(L"zzz.extension");
 	ASSERT_TRUE(registration.has_value());
-	EXPECT_EQ(L"registration", registration->reason);
+	EXPECT_EQ(L"registration", registration->Reason());
 	EXPECT_TRUE(pages.Contains("added.container")); EXPECT_TRUE(pages.Contains("reserved.page"));
 	EXPECT_FALSE(pages.Contains("zzz.extension")); EXPECT_TRUE(pages.Contains("sample.senp"));
-	EXPECT_EQ(2U, catalog.Snapshot().owners.size());
+	EXPECT_EQ(2U, catalog.Snapshot().Owners().size());
 	EXPECT_EQ(1, runtime->stops); EXPECT_EQ(1, runtime->starts);
 	ASSERT_TRUE(extensions.Poll(Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Dormant, extensions.State(L"sample.extension"));
@@ -678,24 +744,30 @@ TEST_F(SenpOwnerPublicationTest, OneUnsupportedPackageNeverStopsTheWindow)
 	// stands for a real defect class, and each must exclude only itself (#352).
 	const auto cases = std::to_array<std::pair<std::function<void(senp::ExtensionDescriptor&)>,
 		SenpWindowExtensionExclusion>>({
-		{ [](auto& extension) { extension.runtime.compatible = false; },
+		{ [](auto& extension) { const auto& value = extension.Runtime();
+			senp::test::Revise(extension, { .runtime = senp::RuntimeContribution{ value.SchemaVersion(), value.Abi(), value.ActivationEvents(), value.Capabilities(),
+				false, value.Commands(), value.ViewTitle(), value.ViewItemContext() } }); },
 			{ SenpWindowExtensionExclusionKind::Incompatible, L"runtime" } },
-		{ [](auto& extension) { extension.views.front().provider = L"unknown.provider"; },
+		{ [](auto& extension) { ChangeFirstView(extension, { .provider = L"unknown.provider" }); },
 			{ SenpWindowExtensionExclusionKind::Unsupported, L"provider" } },
 		{ [](auto& extension) {
-			for (int i = 0; i != 9; ++i) {
-				const auto id = L"dev.act" + std::to_wstring(i);
-				extension.runtime.commands.push_back({ id, L"Act", L"$(add)" });
-				extension.runtime.ViewTitle().push_back({ id, { L"dev.view" } });
-			} },
+			ChangeRuntime(extension, [](auto& declaration) {
+				for (int i = 0; i != 9; ++i) {
+					const auto id = L"dev.act" + std::to_wstring(i);
+					declaration.AddCommand({ id, L"Act", L"$(add)" });
+					declaration.AddViewTitle({ id, { L"dev.view" } });
+				}
+			}); },
 			{ SenpWindowExtensionExclusionKind::Unsupported, L"actions" } },
 		{ [](auto& extension) {
-			extension.runtime.commands.push_back({ L"dev.refresh", L"Refresh", L"$(Refresh)" });
-			extension.runtime.ViewTitle().push_back({ L"dev.refresh", { L"dev.view" } }); },
+			ChangeRuntime(extension, [](auto& declaration) {
+				declaration.AddCommand({ L"dev.refresh", L"Refresh", L"$(Refresh)" });
+				declaration.AddViewTitle({ L"dev.refresh", { L"dev.view" } });
+			}); },
 			{ SenpWindowExtensionExclusionKind::Unsupported, L"icon" } },
-		{ [](auto& extension) { extension.views.front().containerId = L"foreign.container"; },
+		{ [](auto& extension) { ChangeFirstView(extension, { .container = L"foreign.container" }); },
 			{ SenpWindowExtensionExclusionKind::Unsupported, L"container" } },
-		{ [](auto& extension) { extension.views.front().id = L"sample.projects"; },
+		{ [](auto& extension) { ChangeFirstView(extension, { .id = L"sample.projects" }); },
 			{ SenpWindowExtensionExclusionKind::Conflict, L"registration" } },
 	});
 	for (const auto& [mutate, expected] : cases) {
@@ -706,19 +778,19 @@ TEST_F(SenpOwnerPublicationTest, OneUnsupportedPackageNeverStopsTheWindow)
 		std::vector<std::wstring> factories;
 		CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 			[&](const auto& descriptor, const auto&) {
-				factories.push_back(descriptor.id);
+				factories.push_back(descriptor.Id());
 				return std::make_unique<Target>(target);
 			},
 			[](std::string_view) { return true; },
-			[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+			[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 		auto snapshot = Packages();
-		auto dev = snapshot.extensions.front();
-		dev.id = L"dev.extension";
-		dev.viewContainers.front().id = L"dev.container";
-		dev.views.front().id = L"dev.view"; dev.views.front().containerId = L"dev.container";
-		dev.runtime.activationEvents = { L"onView:dev.view" };
+		auto dev = snapshot.First();
+		senp::test::Revise(dev, { .id = L"dev.extension" });
+		RenameView(dev, L"dev.container", L"dev.view");
+		senp::test::Revise(dev, { .runtime = senp::RuntimeContribution{ 2, dev.Runtime().Abi(), { L"onView:dev.view" }, {}, true, dev.Runtime().Commands(),
+		dev.Runtime().ViewTitle(), dev.Runtime().ViewItemContext() } });
 		mutate(dev);
-		snapshot.extensions.push_back(std::move(dev));
+		snapshot.Add(std::move(dev));
 		ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 		// The good package composes and activates; the excluded one is neither
 		// registered nor ever offered to the activation/authority path.
@@ -749,36 +821,36 @@ TEST_F(SenpOwnerPublicationTest, AStructuralConflictRetainsItsCohortWhileOthersA
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[target](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = Packages();
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	ASSERT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
 	ASSERT_TRUE(extensions.Poll(Clock::now()));
 	ASSERT_EQ(SenpExtensionActivationState::Active, extensions.State(L"sample.extension"));
-	const auto owners0 = catalog.Snapshot().owners;
-	const auto found0 = std::ranges::find(owners0, "sample.extension", &layout::WorkbenchContributionOwner::ownerId);
+	const auto owners0 = catalog.Snapshot().Owners();
+	const auto found0 = std::ranges::find(owners0, "sample.extension", &layout::WorkbenchContributionOwner::Id);
 	ASSERT_NE(owners0.end(), found0);
-	const auto owner = found0->generation;
+	const auto owner = found0->Generation();
 
 	// The same snapshot both conflicts on one package and adds another: the
 	// conflict keeps its previous cohort and reports itself, while the new
 	// package registers and can activate (#352).
-	snapshot.revision++;
-	snapshot.extensions.front().views.front().title = L"Changed";
-	auto added = Packages().extensions.front();
-	added.id = L"added.extension";
-	added.viewContainers.front().id = L"added.container";
-	added.views.front().id = L"added.view"; added.views.front().containerId = L"added.container";
-	added.runtime.activationEvents = { L"onView:added.view" };
-	snapshot.extensions.push_back(added);
+	snapshot.NextRevision();
+	ChangeFirstView(snapshot.First(), { .title = L"Changed" });
+	auto added = Packages().First();
+	senp::test::Revise(added, { .id = L"added.extension" });
+	RenameView(added, L"added.container", L"added.view");
+	senp::test::Revise(added, { .runtime = senp::RuntimeContribution{ 2, added.Runtime().Abi(), { L"onView:added.view" }, {}, true, added.Runtime().Commands(),
+		added.Runtime().ViewTitle(), added.Runtime().ViewItemContext() } });
+	snapshot.Add(added);
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto conflict = extensions.Exclusion(L"sample.extension");
 	ASSERT_TRUE(conflict.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, conflict->kind);
-	const auto owners1 = catalog.Snapshot().owners;
-	const auto found1 = std::ranges::find(owners1, "sample.extension", &layout::WorkbenchContributionOwner::ownerId);
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, conflict->Kind());
+	const auto owners1 = catalog.Snapshot().Owners();
+	const auto found1 = std::ranges::find(owners1, "sample.extension", &layout::WorkbenchContributionOwner::Id);
 	ASSERT_NE(owners1.end(), found1);
-	EXPECT_EQ(owner, found1->generation);
+	EXPECT_EQ(owner, found1->Generation());
 	EXPECT_EQ(0, runtime->stops);
 	EXPECT_EQ(SenpExtensionActivationState::Active, extensions.State(L"sample.extension"));
 	EXPECT_TRUE(pages.Contains("added.container"));
@@ -797,7 +869,7 @@ TEST_F(SenpOwnerPublicationTest, ARefusedLivePackageLosesItsRuntimeBeforeItsDecl
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[target](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = Packages();
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	ASSERT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
@@ -807,7 +879,7 @@ TEST_F(SenpOwnerPublicationTest, ARefusedLivePackageLosesItsRuntimeBeforeItsDecl
 	// exist exactly as long as the declaration does.
 	const auto parked = [&] {
 		int count = 0;
-		for (HWND child = ::GetWindow(pages.ParkingParent(), GW_CHILD); child != nullptr;
+		for (auto child = ::GetWindow(pages.ParkingParent(), GW_CHILD); child != nullptr;
 			child = ::GetWindow(child, GW_HWNDNEXT)) ++count;
 		return count;
 	};
@@ -815,13 +887,13 @@ TEST_F(SenpOwnerPublicationTest, ARefusedLivePackageLosesItsRuntimeBeforeItsDecl
 	ASSERT_LT(0, live);
 	// Once the package's catalog owner is no longer current, its unchanged
 	// declaration cannot re-register: Register refuses it with Conflict.
-	const auto owners = catalog.Snapshot().owners;
-	const auto current = std::ranges::find(owners, "sample.extension", &layout::WorkbenchContributionOwner::ownerId);
+	const auto owners = catalog.Snapshot().Owners();
+	const auto current = std::ranges::find(owners, "sample.extension", &layout::WorkbenchContributionOwner::Id);
 	ASSERT_NE(owners.end(), current);
 	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.DisposeOwner(*current));
 	int parkedAtRevoke = -1;
 	target->onRevoke = [&] { parkedAtRevoke = parked(); };
-	snapshot.revision++;
+	snapshot.NextRevision();
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto exclusion = extensions.Exclusion(L"sample.extension");
 	ASSERT_TRUE(exclusion.has_value());
@@ -845,42 +917,37 @@ TEST_F(SenpOwnerPublicationTest, DuplicateAndOverflowingPackagesExcludeOnlyThems
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[&](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); });
+		[](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}); }, SenpGitHubCliDiagnosticQuery{});
 	auto snapshot = Packages();
 	// Two enabled packages claim one ID; neither may compose under it.
-	auto duplicate = snapshot.extensions.front();
-	duplicate.id = L"dup.extension";
-	duplicate.viewContainers.front().id = L"dup.container";
-	duplicate.views.front().id = L"dup.view"; duplicate.views.front().containerId = L"dup.container";
-	snapshot.extensions.push_back(duplicate);
-	snapshot.extensions.push_back(duplicate);
+	auto duplicate = snapshot.First();
+	senp::test::Revise(duplicate, { .id = L"dup.extension" });
+	RenameView(duplicate, L"dup.container", L"dup.view");
+	snapshot.Add(duplicate);
+	snapshot.Add(duplicate);
 	for (int i = 0; i != 64; ++i) {
-		auto extra = snapshot.extensions.front();
-		extra.id = L"extra.extension-" + std::to_wstring(i);
-		extra.viewContainers.front().id = L"extra.container-" + std::to_wstring(i);
-		for (auto& view : extra.views) {
-			view.id = L"extra.view-" + std::to_wstring(i);
-			view.containerId = extra.viewContainers.front().id;
-		}
-		snapshot.extensions.push_back(std::move(extra));
+		auto extra = snapshot.First();
+		senp::test::Revise(extra, { .id = L"extra.extension-" + std::to_wstring(i) });
+		RenameView(extra, L"extra.container-" + std::to_wstring(i), L"extra.view-" + std::to_wstring(i));
+		snapshot.Add(std::move(extra));
 	}
 	// Both "dup.extension" claimants are excluded, so "sample.extension" and
 	// extra 0..62 are the 64 packages that compose; extra 63 is over the bound.
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 	const auto ambiguous = extensions.Exclusion(L"dup.extension");
 	ASSERT_TRUE(ambiguous.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Invalid, ambiguous->kind);
-	EXPECT_EQ(L"duplicate", ambiguous->reason);
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Invalid, ambiguous->Kind());
+	EXPECT_EQ(L"duplicate", ambiguous->Reason());
 	EXPECT_FALSE(pages.Contains("dup.container"));
 	EXPECT_FALSE(extensions.State(L"dup.extension").has_value());
 	EXPECT_FALSE(extensions.Exclusion(L"sample.extension").has_value());
 	const auto overflow = extensions.Exclusion(L"extra.extension-63");
 	ASSERT_TRUE(overflow.has_value());
-	EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, overflow->kind);
-	EXPECT_EQ(L"limit", overflow->reason);
+	EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, overflow->Kind());
+	EXPECT_EQ(L"limit", overflow->Reason());
 	EXPECT_FALSE(extensions.Exclusion(L"extra.extension-62").has_value());
 	EXPECT_TRUE(pages.Contains("sample.senp"));
-	EXPECT_EQ(64U, catalog.Snapshot().owners.size());
+	EXPECT_EQ(64U, catalog.Snapshot().Owners().size());
 	EXPECT_TRUE(extensions.Close()); pages.Close();
 }
 
@@ -894,12 +961,12 @@ TEST_F(SenpOwnerPublicationTest, WindowCloseRetainsFailedRuntimeCleanupWithoutPo
 	CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 		[target](const auto&, const auto&) { return std::make_unique<Target>(target); },
 		[](std::string_view) { return true; },
-		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+		[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 	ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(Packages(), 7, 9, Clock::now()));
 	ASSERT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
 	ASSERT_TRUE(extensions.Poll(Clock::now()));
 	EXPECT_FALSE(extensions.Close()); EXPECT_EQ(1, runtime->joins); EXPECT_EQ(0, runtime->destroyed);
-	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	for (int i = 0; i != 3; ++i) EXPECT_FALSE(extensions.Poll(Clock::now()));
 	EXPECT_EQ(1, runtime->joins);
 	EXPECT_EQ(SenpExtensionActivationState::Stopped, extensions.RequestView(L"sample.projects", true, Clock::now()));
@@ -918,18 +985,18 @@ TEST_F(SenpOwnerPublicationTest, WindowDeclarationConflictsCannotSuppressAuthori
 		CSenpWindowExtensions extensions(catalog, pages, L"host.exe",
 			[target](const auto&, const auto&) { return std::make_unique<Target>(target); },
 			[](std::string_view) { return true; },
-			[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); });
+			[runtime](auto launch) { return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{}, runtime); }, SenpGitHubCliDiagnosticQuery{});
 		auto snapshot = Packages();
 		ASSERT_EQ(SenpWindowExtensionsStatus::Synchronized, extensions.Synchronize(snapshot, 7, 9, Clock::now()));
 		ASSERT_EQ(SenpExtensionActivationState::Preparing, extensions.RequestView(L"sample.projects", false, Clock::now()));
 		ASSERT_TRUE(extensions.Poll(Clock::now()));
-		++snapshot.revision;
-		if (accountChanged) snapshot.extensions.front().views.front().title = L"Conflicting update";
+		snapshot.NextRevision();
+		if (accountChanged) ChangeFirstView(snapshot.First(), { .title = L"Conflicting update" });
 		else {
-			snapshot.extensions.front().enabled = false;
-			auto unsupported = Packages().extensions.front(); unsupported.id = L"unsupported.extension";
-			unsupported.views.front().provider = L"unknown.provider";
-			snapshot.extensions.push_back(unsupported);
+			senp::test::Revise(snapshot.First(), { .enabled = false });
+			auto unsupported = Packages().First(); senp::test::Revise(unsupported, { .id = L"unsupported.extension" });
+			ChangeFirstView(unsupported, { .provider = L"unknown.provider" });
+			snapshot.Add(unsupported);
 		}
 		// A scope change or a disable revokes the old cohort outright: the
 		// conflict is reported on the row but nothing unauthorized is retained,
@@ -938,17 +1005,17 @@ TEST_F(SenpOwnerPublicationTest, WindowDeclarationConflictsCannotSuppressAuthori
 			extensions.Synchronize(snapshot, 7, accountChanged ? 10 : 9, Clock::now()));
 		EXPECT_EQ(1, runtime->stops); EXPECT_EQ(1, target->revoked);
 		EXPECT_FALSE(extensions.State(L"sample.extension").has_value());
-		EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().owners.empty());
+		EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 		if (accountChanged) {
 			const auto exclusion = extensions.Exclusion(L"sample.extension");
 			ASSERT_TRUE(exclusion.has_value());
-			EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, exclusion->kind);
+			EXPECT_EQ(SenpWindowExtensionExclusionKind::Conflict, exclusion->Kind());
 		} else {
 			EXPECT_FALSE(extensions.Exclusion(L"sample.extension").has_value());
 			const auto excluded = extensions.Exclusion(L"unsupported.extension");
 			ASSERT_TRUE(excluded.has_value());
-			EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, excluded->kind);
-			EXPECT_EQ(L"provider", excluded->reason);
+			EXPECT_EQ(SenpWindowExtensionExclusionKind::Unsupported, excluded->Kind());
+			EXPECT_EQ(L"provider", excluded->Reason());
 		}
 		// Retained runtime slots still own their physical cleanup.
 		ASSERT_TRUE(extensions.Poll(Clock::now()));
@@ -966,7 +1033,7 @@ TEST_F(SenpOwnerPublicationTest, NativeDeclarationsPublishBeforeRuntimeAndSurviv
 	int activations{};
 	CSenpViewDeclarations declarations(catalog, pages,
 		[&](std::wstring_view, bool) { ++activations; return SenpExtensionActivationState::Preparing; },
-		[](std::string_view) { return true; });
+		[](std::string_view) { return true; }, SenpGitHubCliDiagnosticQuery{});
 	const std::vector<layout::WorkbenchViewContainerDescriptor> containers{
 		{ "sample.senp", "Sample", layout::EViewContainerLocation::Sidebar, 10, "", false,
 			{ layout::EViewContainerLocation::Sidebar } } };
@@ -974,9 +1041,9 @@ TEST_F(SenpOwnerPublicationTest, NativeDeclarationsPublishBeforeRuntimeAndSurviv
 		{ "sample.projects", "sample.senp", "Projects", 10, true, true, "senp.tree" } };
 	ASSERT_EQ(SenpViewDeclarationStatus::Registered, declarations.Register({ "sample.extension", 100 }, containers, views));
 	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_EQ(0, activations);
-	const auto revision = catalog.Snapshot().revision;
+	const auto revision = catalog.Snapshot().Revision();
 	EXPECT_EQ(SenpViewDeclarationStatus::Unchanged, declarations.Register({ "sample.extension", 101 }, containers, views));
-	EXPECT_EQ(revision, catalog.Snapshot().revision);
+	EXPECT_EQ(revision, catalog.Snapshot().Revision());
 	senp::CSenpContributionOwners owners([](senp::EffectRuntimeLaunch launch) {
 		return std::make_unique<Runtime>(std::move(launch), std::vector<senp::effect::Effect>{});
 	});
@@ -988,23 +1055,23 @@ TEST_F(SenpOwnerPublicationTest, NativeDeclarationsPublishBeforeRuntimeAndSurviv
 				{ { views.front(), { "sample.open" } } }, std::make_unique<Target>(target),
 				[&](const auto& owner, auto trees) { return declarations.Bind(owner, std::move(trees)); }));
 		}, Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.Status());
 	owners.Poll(Clock::now()); ASSERT_TRUE(hub.Pump(Clock::now()));
-	ASSERT_TRUE(owners.IsCurrent(change.owner));
+	ASSERT_TRUE(owners.IsCurrent(change.Owner()));
 	ASSERT_TRUE(declarations.Pump(L"sample.extension", SenpExtensionActivationState::Active));
-	EXPECT_EQ(revision, catalog.Snapshot().revision);
+	EXPECT_EQ(revision, catalog.Snapshot().Revision());
 	EXPECT_TRUE(owners.Revoke(L"sample.extension", senp::effect::StopReason::Disabled));
 	ASSERT_TRUE(declarations.Pump(L"sample.extension", SenpExtensionActivationState::Disabled));
-	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_EQ(revision, catalog.Snapshot().revision);
-	EXPECT_EQ(100U, catalog.Snapshot().owners.front().generation);
+	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_EQ(revision, catalog.Snapshot().Revision());
+	EXPECT_EQ(100U, catalog.Snapshot().Owners().front().Generation());
 	EXPECT_EQ(1, target->revoked);
 	hub.Close();
 	ASSERT_TRUE(declarations.Remove(L"sample.extension"));
-	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	ASSERT_EQ(SenpViewDeclarationStatus::Registered, declarations.Register({ "sample.extension", 101 }, containers, views));
 	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_EQ(0, activations);
 	declarations.Close();
-	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	EXPECT_EQ(SenpViewDeclarationStatus::Stopped, declarations.Register({ "sample.extension", 102 }, containers, views));
 	pages.Close();
 }
@@ -1017,7 +1084,7 @@ TEST_F(SenpOwnerPublicationTest, WorkspaceSnapshotsSeedLateCommitsAndThenReachTh
 	ASSERT_TRUE(pages.Create(m_owner));
 	CSenpViewDeclarations declarations(catalog, pages,
 		[](std::wstring_view, bool) { return SenpExtensionActivationState::Preparing; },
-		[](std::string_view) { return true; });
+		[](std::string_view) { return true; }, SenpGitHubCliDiagnosticQuery{});
 	const std::vector<layout::WorkbenchViewContainerDescriptor> containers{
 		{ "sample.senp", "Sample", layout::EViewContainerLocation::Sidebar, 10, "", false,
 			{ layout::EViewContainerLocation::Sidebar } } };
@@ -1046,7 +1113,7 @@ TEST_F(SenpOwnerPublicationTest, WorkspaceSnapshotsSeedLateCommitsAndThenReachTh
 				{ { views.front(), { "sample.open" } } }, std::make_unique<Target>(target),
 				[&](const auto& owner, auto trees) { return declarations.Bind(owner, std::move(trees)); }));
 		}, Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.Status());
 	owners.Poll(Clock::now());
 	ASSERT_TRUE(hub.Pump(Clock::now()));
 	ASSERT_EQ(1U, lifecycle->Events().size());
@@ -1078,26 +1145,31 @@ TEST_F(SenpOwnerPublicationTest, NativeDeclarationConflictsPreserveCatalogAndOth
 	ASSERT_TRUE(pages.Create(m_owner));
 	CSenpViewDeclarations declarations(catalog, pages,
 		[](std::wstring_view, bool) { return SenpExtensionActivationState::Preparing; },
-		[](std::string_view) { return true; });
+		[](std::string_view) { return true; }, SenpGitHubCliDiagnosticQuery{});
 	std::vector<layout::WorkbenchViewContainerDescriptor> containers{
 		{ "sample.senp", "Sample", layout::EViewContainerLocation::Sidebar, 10, "", false,
 			{ layout::EViewContainerLocation::Sidebar } } };
 	std::vector<layout::WorkbenchViewDescriptor> views{
 		{ "sample.projects", "sample.senp", "Projects", 10, true, true, "senp.tree" } };
 	ASSERT_EQ(SenpViewDeclarationStatus::Registered, declarations.Register({ "sample.extension", 1 }, containers, views));
-	const auto revision = catalog.Snapshot().revision;
-	views.front().title = "Changed declaration";
-	EXPECT_EQ(SenpViewDeclarationStatus::Conflict, declarations.Register({ "sample.extension", 2 }, containers, views));
-	EXPECT_EQ(SenpViewDeclarationStatus::Failed, declarations.Register({ "foreign.extension", 2 }, containers, views));
+	const auto revision = catalog.Snapshot().Revision();
+	const std::vector<layout::WorkbenchViewDescriptor> changedViews{
+		{ "sample.projects", "sample.senp", "Changed declaration", 10, true, true, "senp.tree" } };
+	EXPECT_EQ(SenpViewDeclarationStatus::Conflict, declarations.Register({ "sample.extension", 2 }, containers, changedViews));
+	EXPECT_EQ(SenpViewDeclarationStatus::Failed, declarations.Register({ "foreign.extension", 2 }, containers, changedViews));
 	ASSERT_TRUE(pages.RegisterContributedPages({ { "reserved.page", { layout::EViewContainerLocation::Sidebar },
 		[]() -> std::unique_ptr<viewcontainer::IViewContainerPage> { return {}; } } }).Succeeded());
-	containers.front().id = "reserved.page"; views.front().id = "reserved.view"; views.front().containerId = "reserved.page";
-	EXPECT_EQ(SenpViewDeclarationStatus::Failed, declarations.Register({ "foreign.extension", 2 }, containers, views));
-	EXPECT_EQ(revision, catalog.Snapshot().revision); EXPECT_EQ(1U, catalog.Snapshot().owners.size());
+	const std::vector<layout::WorkbenchViewContainerDescriptor> reservedContainers{
+		{ "reserved.page", "Sample", layout::EViewContainerLocation::Sidebar, 10, "", false,
+			{ layout::EViewContainerLocation::Sidebar } } };
+	const std::vector<layout::WorkbenchViewDescriptor> reservedViews{
+		{ "reserved.view", "reserved.page", "Changed declaration", 10, true, true, "senp.tree" } };
+	EXPECT_EQ(SenpViewDeclarationStatus::Failed, declarations.Register({ "foreign.extension", 2 }, reservedContainers, reservedViews));
+	EXPECT_EQ(revision, catalog.Snapshot().Revision()); EXPECT_EQ(1U, catalog.Snapshot().Owners().size());
 	EXPECT_TRUE(pages.Contains("sample.senp")); EXPECT_TRUE(pages.Contains("reserved.page"));
 	declarations.Close();
 	EXPECT_FALSE(pages.Contains("sample.senp")); EXPECT_TRUE(pages.Contains("reserved.page"));
-	EXPECT_TRUE(catalog.Snapshot().owners.empty()); pages.Close();
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty()); pages.Close();
 }
 
 TEST_F(SenpOwnerPublicationTest, AtomicallyPublishesCatalogPagesAndQueuedActivation)
@@ -1116,7 +1188,7 @@ TEST_F(SenpOwnerPublicationTest, AtomicallyPublishesCatalogPagesAndQueuedActivat
 		[&](const auto& candidate, const auto* previous) {
 			return hub.Prepare(candidate, previous, Options(target));
 		}, Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.Status());
 	EXPECT_FALSE(pages.Contains("sample.senp"));
 
 	owners.Poll(Clock::now());
@@ -1126,31 +1198,31 @@ TEST_F(SenpOwnerPublicationTest, AtomicallyPublishesCatalogPagesAndQueuedActivat
 	EXPECT_FALSE(pages.RemoveContributedPages(invalidRemoval));
 	EXPECT_TRUE(pages.Contains("sample.senp"));
 	const auto snapshot = catalog.Snapshot();
-	ASSERT_EQ(1U, snapshot.owners.size());
-	EXPECT_EQ("sample.extension", snapshot.owners[0].ownerId);
-	EXPECT_EQ(static_cast<std::uint64_t>(change.owner.generation), snapshot.owners[0].generation);
-	const auto view = std::ranges::find_if(snapshot.views,
-		[](const auto& item) { return item.descriptor.id == "sample.projects"; });
-	ASSERT_NE(snapshot.views.end(), view);
-	EXPECT_EQ("senp.tree", view->descriptor.provider);
+	ASSERT_EQ(1U, snapshot.Owners().size());
+	EXPECT_EQ("sample.extension", snapshot.Owners()[0].Id());
+	EXPECT_EQ(static_cast<std::uint64_t>(change.Owner().Generation()), snapshot.Owners()[0].Generation());
+	const auto view = std::ranges::find_if(snapshot.Views(),
+		[](const auto& item) { return item.Descriptor().id == "sample.projects"; });
+	ASSERT_NE(snapshot.Views().end(), view);
+	EXPECT_EQ("senp.tree", view->Descriptor().provider);
 	auto terminal = owners.TakeTransition();
 	ASSERT_TRUE(terminal);
-	EXPECT_EQ(senp::OwnerChangeStatus::Activated, terminal->status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Activated, terminal->Status());
 
 	ASSERT_TRUE(owners.Revoke(L"sample.extension", senp::effect::StopReason::Updated));
 	owners.Poll(Clock::now());
 	EXPECT_EQ(1, target->revoked);
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	EXPECT_FALSE(pages.Contains("sample.senp"));
 	auto reenabled = owners.Prepare(Launch(), std::wstring(64, L'b'),
 		[&](const auto& candidate, const auto* previous) {
 			return hub.Prepare(candidate, previous, Options(target));
 		}, Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, reenabled.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, reenabled.Status());
 	owners.Poll(Clock::now());
 	auto activatedAgain = owners.TakeTransition();
 	ASSERT_TRUE(activatedAgain);
-	EXPECT_EQ(senp::OwnerChangeStatus::Activated, activatedAgain->status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Activated, activatedAgain->Status());
 	EXPECT_TRUE(pages.Contains("sample.senp"));
 	EXPECT_TRUE(owners.Revoke(L"sample.extension", senp::effect::StopReason::Shutdown));
 	EXPECT_FALSE(pages.Contains("sample.senp"));
@@ -1173,18 +1245,18 @@ TEST_F(SenpOwnerPublicationTest, RevisionConflictPublishesNeitherCandidate)
 		[&](const auto& candidate, const auto* previous) {
 			return hub.Prepare(candidate, previous, Options(target));
 		}, Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, change.Status());
 	auto other = catalog.PrepareOwnerReplacement({ "other.extension", 1 }, 0, {}, {});
 	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Prepared, other.status);
-	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(other.change)));
+	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(other).TakeChange()));
 
 	owners.Poll(Clock::now());
 	EXPECT_FALSE(pages.Contains("sample.senp"));
-	EXPECT_TRUE(std::ranges::none_of(catalog.Snapshot().owners,
-		[](const auto& owner) { return owner.ownerId == "sample.extension"; }));
+	EXPECT_TRUE(std::ranges::none_of(catalog.Snapshot().Owners(),
+		[](const auto& owner) { return owner.Id() == "sample.extension"; }));
 	auto terminal = owners.TakeTransition();
 	ASSERT_TRUE(terminal);
-	EXPECT_EQ(senp::OwnerChangeStatus::Failed, terminal->status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Failed, terminal->Status());
 	EXPECT_EQ(1, target->revoked);
 	pages.Close();
 }
@@ -1204,7 +1276,7 @@ TEST_F(SenpOwnerPublicationTest, DeclaredBindingsRetainCatalogAcrossReplacementF
 	auto declaration = catalog.PrepareOwnerReplacement(declarationOwner, 0,
 		std::span(&container, 1), std::span(&view, 1));
 	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Prepared, declaration.status);
-	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(declaration.change)));
+	ASSERT_EQ(layout::EWorkbenchContributionChangeStatus::Committed, catalog.Commit(std::move(declaration).TakeChange()));
 	CDlgFuncList dialog;
 	viewcontainer::CViewContainerPages pages(dialog);
 	CSenpOwnerPublicationHub hub(owners, catalog, pages);
@@ -1221,10 +1293,10 @@ TEST_F(SenpOwnerPublicationTest, DeclaredBindingsRetainCatalogAcrossReplacementF
 			}, Clock::now());
 	};
 	auto initial = prepare(L'b');
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, initial.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, initial.Status());
 	EXPECT_FALSE(state->Owner());
 	owners.Poll(Clock::now());
-	ASSERT_TRUE(owners.IsCurrent(initial.owner));
+	ASSERT_TRUE(owners.IsCurrent(initial.Owner()));
 	EXPECT_EQ(0, state->pumped);
 	ASSERT_TRUE(hub.Pump(Clock::now()));
 	EXPECT_EQ(1, state->pumped);
@@ -1234,24 +1306,24 @@ TEST_F(SenpOwnerPublicationTest, DeclaredBindingsRetainCatalogAcrossReplacementF
 	ASSERT_TRUE(owners.TakeTransition());
 
 	auto rejected = prepare(L'c');
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, rejected.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, rejected.Status());
 	state->permitCommit = false;
 	owners.Poll(Clock::now());
 	auto failed = owners.TakeTransition();
 	ASSERT_TRUE(failed);
-	EXPECT_EQ(senp::OwnerChangeStatus::Failed, failed->status);
-	EXPECT_TRUE(owners.IsCurrent(initial.owner));
+	EXPECT_EQ(senp::OwnerChangeStatus::Failed, failed->Status());
+	EXPECT_TRUE(owners.IsCurrent(initial.Owner()));
 	EXPECT_EQ(originalProvider, state->Bindings().front().Provider());
 	EXPECT_EQ(0, state->cleared);
 	EXPECT_TRUE(catalog.IsOwnerCurrent(declarationOwner));
 
 	state->permitCommit = true;
 	auto replacement = prepare(L'd');
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, replacement.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, replacement.Status());
 	owners.Poll(Clock::now());
-	ASSERT_TRUE(owners.IsCurrent(replacement.owner));
+	ASSERT_TRUE(owners.IsCurrent(replacement.Owner()));
 	ASSERT_TRUE(state->Owner());
-	EXPECT_EQ(replacement.owner, *state->Owner());
+	EXPECT_EQ(replacement.Owner(), *state->Owner());
 	EXPECT_NE(originalProvider, state->Bindings().front().Provider());
 	EXPECT_EQ(0, state->cleared);
 	EXPECT_EQ(2, target->revoked);
@@ -1263,8 +1335,8 @@ TEST_F(SenpOwnerPublicationTest, DeclaredBindingsRetainCatalogAcrossReplacementF
 	EXPECT_EQ(1, state->cleared);
 	EXPECT_EQ(3, target->revoked);
 	EXPECT_TRUE(catalog.IsOwnerCurrent(declarationOwner));
-	EXPECT_EQ(1, std::ranges::count_if(catalog.Snapshot().views,
-		[](const auto& item) { return item.descriptor.id == "sample.projects"; }));
+	EXPECT_EQ(1, std::ranges::count_if(catalog.Snapshot().Views(),
+		[](const auto& item) { return item.Descriptor().id == "sample.projects"; }));
 	EXPECT_TRUE(owners.Close());
 	hub.Close();
 	EXPECT_EQ(1, state->cleared);

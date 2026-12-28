@@ -4,6 +4,7 @@
 
 #include "workbench/SenpExtensionActivation.h"
 #include "workbench/SenpViewDeclarations.h"
+#include <utility>
 
 namespace workbench {
 
@@ -19,9 +20,14 @@ enum class SenpWindowExtensionExclusionKind : std::uint8_t {
 //! cohort. `reason` is a short untranslated token in the style of the package
 //! tool's `invalidCode`; the Extensions View localizes only the label.
 struct SenpWindowExtensionExclusion final {
-	SenpWindowExtensionExclusionKind kind;
-	std::wstring reason;
-	[[nodiscard]] bool operator==(const SenpWindowExtensionExclusion&) const = default;
+	SenpWindowExtensionExclusion(SenpWindowExtensionExclusionKind kind, std::wstring reason)
+		: m_kind(kind), m_reason(std::move(reason)) {}
+	[[nodiscard]] SenpWindowExtensionExclusionKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] const std::wstring& Reason() const noexcept { return m_reason; }
+private:
+	friend bool operator==(const SenpWindowExtensionExclusion&, const SenpWindowExtensionExclusion&) = default;
+	SenpWindowExtensionExclusionKind m_kind;
+	std::wstring m_reason;
 };
 
 using SenpWindowOwnerTargetFactory = std::function<std::unique_ptr<ISenpOwnerProjectionTarget>(
@@ -32,12 +38,14 @@ using SenpWindowOwnerTargetFactory = std::function<std::unique_ptr<ISenpOwnerPro
 //! Injected native callbacks must not pump messages or destroy this object.
 class CSenpWindowExtensions final {
 public:
+	//! Supply the window's diagnostic source explicitly. An empty query
+	//! denotes a window without GitHub CLI diagnostics.
 	CSenpWindowExtensions(layout::WorkbenchContributionRegistry& catalog,
 		viewcontainer::CViewContainerPages& pages,
 		std::wstring hostExecutable, SenpWindowOwnerTargetFactory createTarget,
 		std::function<bool(std::string_view)> requestFocus,
 		senp::EffectRuntimeFactory runtimeFactory,
-		SenpGitHubCliDiagnosticQuery githubCliDiagnostic = {});
+		SenpGitHubCliDiagnosticQuery githubCliDiagnostic);
 	~CSenpWindowExtensions();
 	CSenpWindowExtensions(const CSenpWindowExtensions&) = delete;
 	CSenpWindowExtensions& operator=(const CSenpWindowExtensions&) = delete;

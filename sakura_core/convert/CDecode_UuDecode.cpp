@@ -17,8 +17,8 @@ bool CDecode_UuDecode::DoDecode( const CNativeW& pcSrc, CMemory* pcDst )
 {
 	const WCHAR *psrc, *pline;
 	int nsrclen;
-	char *pw, *pw_base;
-	int nlinelen, ncuridx;
+	int nlinelen = 0; // GetNextLineW leaves the length untouched at end of input.
+	int ncuridx;
 	CEol ceol;
 	bool bsuccess = false;
 
@@ -31,7 +31,8 @@ bool CDecode_UuDecode::DoDecode( const CNativeW& pcSrc, CMemory* pcDst )
 		return false;
 	}
 	pcDst->AllocBuffer( (nsrclen / 4) * 3 + 10 );
-	pw_base = pw = reinterpret_cast<char *>( pcDst->GetRawPtr() );
+	auto* pw = reinterpret_cast<char*>(pcDst->GetRawPtr());
+	const char* const pw_base = pw;
 
 	// 先頭の改行・空白文字をスキップ
 	for( ncuridx = 0; ncuridx < nsrclen; ++ncuridx ){

@@ -39,6 +39,23 @@ namespace {
 
 } // namespace
 
+TEST(ThemeIconResolver, ParsedRunsOwnTheirFaceAndModifierAcrossSourceChanges)
+{
+	std::wstring face = L"codicon";
+	std::wstring label = L"$(loading~spin) ok";
+	const auto runs = ParseLabelWithIcons(label, face);
+	face.clear();
+	label.clear();
+	ASSERT_EQ(2u, runs.size());
+	ASSERT_TRUE(runs[0].IsIcon());
+	const auto* font = runs[0].Icon().Font();
+	ASSERT_NE(nullptr, font);
+	EXPECT_EQ(L"codicon", font->FaceName());
+	EXPECT_EQ(1u, font->Glyph().size());
+	EXPECT_EQ(L"spin", runs[0].Modifier());
+	EXPECT_EQ(L" ok", runs[1].Text());
+}
+
 TEST(ThemeIconResolverLabel, EmptyLabelProducesNoRuns)
 {
 	EXPECT_TRUE(Runs(L"").empty());
@@ -48,55 +65,55 @@ TEST(ThemeIconResolverLabel, PlainTextStaysOneTextRun)
 {
 	const auto runs = Runs(L"CPU: 46%");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_FALSE(runs[0].icon);
-	EXPECT_EQ(L"CPU: 46%", runs[0].text);
+	EXPECT_FALSE(runs[0].IsIcon());
+	EXPECT_EQ(L"CPU: 46%", runs[0].Text());
 }
 
 TEST(ThemeIconResolverLabel, LeadingIconSplitsIntoIconThenText)
 {
 	const auto runs = Runs(L"$(gear) Settings");
 	ASSERT_EQ(2u, runs.size());
-	EXPECT_TRUE(runs[0].icon);
-	EXPECT_EQ(codicons::Icon::Gear, runs[0].resolved.builtin);
-	EXPECT_FALSE(runs[1].icon);
-	EXPECT_EQ(L" Settings", runs[1].text);
+	EXPECT_TRUE(runs[0].IsIcon());
+	EXPECT_EQ(codicons::Icon::Gear, runs[0].Icon().Builtin());
+	EXPECT_FALSE(runs[1].IsIcon());
+	EXPECT_EQ(L" Settings", runs[1].Text());
 }
 
 TEST(ThemeIconResolverLabel, EveryIconInTheLabelSurvivesInItsOriginalPosition)
 {
 	const auto runs = Runs(L"$(warning) first $(info) second");
 	ASSERT_EQ(4u, runs.size());
-	EXPECT_TRUE(runs[0].icon);
-	EXPECT_FALSE(runs[1].icon);
-	EXPECT_EQ(L" first ", runs[1].text);
-	EXPECT_TRUE(runs[2].icon);
-	EXPECT_FALSE(runs[3].icon);
-	EXPECT_EQ(L" second", runs[3].text);
+	EXPECT_TRUE(runs[0].IsIcon());
+	EXPECT_FALSE(runs[1].IsIcon());
+	EXPECT_EQ(L" first ", runs[1].Text());
+	EXPECT_TRUE(runs[2].IsIcon());
+	EXPECT_FALSE(runs[3].IsIcon());
+	EXPECT_EQ(L" second", runs[3].Text());
 }
 
 TEST(ThemeIconResolverLabel, IconInTheMiddleKeepsTheTextOnBothSides)
 {
 	const auto runs = Runs(L"before $(close) after");
 	ASSERT_EQ(3u, runs.size());
-	EXPECT_EQ(L"before ", runs[0].text);
-	EXPECT_TRUE(runs[1].icon);
-	EXPECT_EQ(L" after", runs[2].text);
+	EXPECT_EQ(L"before ", runs[0].Text());
+	EXPECT_TRUE(runs[1].IsIcon());
+	EXPECT_EQ(L" after", runs[2].Text());
 }
 
 TEST(ThemeIconResolverLabel, TrailingIconNeedsNoTextAfterIt)
 {
 	const auto runs = Runs(L"done $(check)");
 	ASSERT_EQ(2u, runs.size());
-	EXPECT_EQ(L"done ", runs[0].text);
-	EXPECT_TRUE(runs[1].icon);
+	EXPECT_EQ(L"done ", runs[0].Text());
+	EXPECT_TRUE(runs[1].IsIcon());
 }
 
 TEST(ThemeIconResolverLabel, AdjacentIconsProduceTwoIconRunsWithNoEmptyTextBetween)
 {
 	const auto runs = Runs(L"$(check)$(close)");
 	ASSERT_EQ(2u, runs.size());
-	EXPECT_TRUE(runs[0].icon);
-	EXPECT_TRUE(runs[1].icon);
+	EXPECT_TRUE(runs[0].IsIcon());
+	EXPECT_TRUE(runs[1].IsIcon());
 }
 
 // ThemeIcon.fromString と同じく modifier は id から切り離す。id 解決には使わないが、
@@ -105,10 +122,10 @@ TEST(ThemeIconResolverLabel, ModifierIsSeparatedFromTheIconIdAndKept)
 {
 	const auto runs = Runs(L"$(loading~spin) usage");
 	ASSERT_EQ(2u, runs.size());
-	ASSERT_TRUE(runs[0].icon);
-	EXPECT_EQ(codicons::Icon::Loading, runs[0].resolved.builtin);
-	EXPECT_EQ(L"spin", runs[0].modifier);
-	EXPECT_EQ(L" usage", runs[1].text);
+	ASSERT_TRUE(runs[0].IsIcon());
+	EXPECT_EQ(codicons::Icon::Loading, runs[0].Icon().Builtin());
+	EXPECT_EQ(L"spin", runs[0].Modifier());
+	EXPECT_EQ(L" usage", runs[1].Text());
 }
 
 // 上流の正規表現は (\\)?\$\(...\)。直前の \ はエスケープで、リテラルの "$(name)" を出す。
@@ -116,8 +133,8 @@ TEST(ThemeIconResolverLabel, BackslashEscapesTheIconSyntaxIntoLiteralText)
 {
 	const auto runs = Runs(L"\\$(gear) literal");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_FALSE(runs[0].icon);
-	EXPECT_EQ(L"$(gear) literal", runs[0].text);
+	EXPECT_FALSE(runs[0].IsIcon());
+	EXPECT_EQ(L"$(gear) literal", runs[0].Text());
 }
 
 // 名前が [A-Za-z0-9-]+ に合わないものは記法ではない。上流でも素の文字として残る。
@@ -125,38 +142,38 @@ TEST(ThemeIconResolverLabel, NameOutsideTheAllowedCharacterSetStaysLiteralText)
 {
 	const auto runs = Runs(L"$(not a name) x");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_FALSE(runs[0].icon);
-	EXPECT_EQ(L"$(not a name) x", runs[0].text);
+	EXPECT_FALSE(runs[0].IsIcon());
+	EXPECT_EQ(L"$(not a name) x", runs[0].Text());
 }
 
 TEST(ThemeIconResolverLabel, EmptyIconNameStaysLiteralText)
 {
 	const auto runs = Runs(L"$() x");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_EQ(L"$() x", runs[0].text);
+	EXPECT_EQ(L"$() x", runs[0].Text());
 }
 
 TEST(ThemeIconResolverLabel, UnterminatedIconSyntaxStaysLiteralTextWithoutThrowing)
 {
 	const auto runs = Runs(L"$(gear");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_FALSE(runs[0].icon);
-	EXPECT_EQ(L"$(gear", runs[0].text);
+	EXPECT_FALSE(runs[0].IsIcon());
+	EXPECT_EQ(L"$(gear", runs[0].Text());
 }
 
 TEST(ThemeIconResolverLabel, ModifierWithoutABodyIsNotAModifierAndBreaksTheMatch)
 {
 	const auto runs = Runs(L"$(gear~) x");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_FALSE(runs[0].icon);
-	EXPECT_EQ(L"$(gear~) x", runs[0].text);
+	EXPECT_FALSE(runs[0].IsIcon());
+	EXPECT_EQ(L"$(gear~) x", runs[0].Text());
 }
 
 TEST(ThemeIconResolverLabel, DollarWithoutAParenthesisIsOrdinaryText)
 {
 	const auto runs = Runs(L"$367.31");
 	ASSERT_EQ(1u, runs.size());
-	EXPECT_EQ(L"$367.31", runs[0].text);
+	EXPECT_EQ(L"$367.31", runs[0].Text());
 }
 
 // 以下 2 件は同梱フォントが登録できなかったときの縮退経路。通常経路は
@@ -165,11 +182,11 @@ TEST(ThemeIconResolverLabel, WithoutTheBundledFontUsesCanonicalVectorsForCommonB
 {
 	const auto runs = Runs(L"$(source-control)$(warning)$(error)$(info)$(chevron-right)");
 	ASSERT_EQ(5u, runs.size());
-	EXPECT_EQ(codicons::Icon::SourceControl, runs[0].resolved.builtin);
-	EXPECT_EQ(codicons::Icon::Warning, runs[1].resolved.builtin);
-	EXPECT_EQ(codicons::Icon::Error, runs[2].resolved.builtin);
-	EXPECT_EQ(codicons::Icon::Info, runs[3].resolved.builtin);
-	EXPECT_EQ(codicons::Icon::ChevronRight, runs[4].resolved.builtin);
+	EXPECT_EQ(codicons::Icon::SourceControl, runs[0].Icon().Builtin());
+	EXPECT_EQ(codicons::Icon::Warning, runs[1].Icon().Builtin());
+	EXPECT_EQ(codicons::Icon::Error, runs[2].Icon().Builtin());
+	EXPECT_EQ(codicons::Icon::Info, runs[3].Icon().Builtin());
+	EXPECT_EQ(codicons::Icon::ChevronRight, runs[4].Icon().Builtin());
 }
 
 // 取り込んでいないベクター名は代替の点へ落ちる。リテラルの "$(name)" を漏らすより
@@ -178,9 +195,9 @@ TEST(ThemeIconResolverLabel, WithoutTheBundledFontANameOutsideTheVectorSubsetFal
 {
 	const auto runs = Runs(L"$(rocket)");
 	ASSERT_EQ(1u, runs.size());
-	ASSERT_TRUE(runs[0].icon);
-	EXPECT_FALSE(runs[0].resolved.font);
-	EXPECT_EQ(codicons::Icon::RecordSmall, runs[0].resolved.builtin);
+	ASSERT_TRUE(runs[0].IsIcon());
+	EXPECT_FALSE(runs[0].Icon().Font());
+	EXPECT_EQ(codicons::Icon::RecordSmall, runs[0].Icon().Builtin());
 }
 
 // 実 VS Code は codicon.ttf を丸ごと同梱し、`$(name)` をその 1 書体のグリフとして描く。
@@ -189,10 +206,10 @@ TEST(ThemeIconResolverBundledFont, BuiltinNameResolvesToAGlyphOfTheBundledFont)
 {
 	const auto runs = FontRuns(L"$(rocket)");
 	ASSERT_EQ(1u, runs.size());
-	ASSERT_TRUE(runs[0].icon);
-	ASSERT_TRUE(runs[0].resolved.font);
-	EXPECT_EQ(L"codicon", runs[0].resolved.fontIcon.faceName);
-	EXPECT_EQ(std::wstring(1, L'\uEB44'), runs[0].resolved.fontIcon.glyph);
+	ASSERT_TRUE(runs[0].IsIcon());
+	ASSERT_TRUE(runs[0].Icon().Font());
+	EXPECT_EQ(L"codicon", runs[0].Icon().Font()->FaceName());
+	EXPECT_EQ(std::wstring(1, L'\uEB44'), runs[0].Icon().Font()->Glyph());
 }
 
 // codicon.csv には無いが codiconsLibrary.ts にはある別名。
@@ -200,8 +217,8 @@ TEST(ThemeIconResolverBundledFont, AliasOnlyNameZapResolves)
 {
 	const auto runs = FontRuns(L"$(zap)");
 	ASSERT_EQ(1u, runs.size());
-	ASSERT_TRUE(runs[0].resolved.font);
-	EXPECT_EQ(std::wstring(1, L'\uEA86'), runs[0].resolved.fontIcon.glyph);
+	ASSERT_TRUE(runs[0].Icon().Font());
+	EXPECT_EQ(std::wstring(1, L'\uEA86'), runs[0].Icon().Font()->Glyph());
 }
 
 // modifier は id から切り離してから引く。`$(loading~spin)` は loading のグリフ。
@@ -209,9 +226,9 @@ TEST(ThemeIconResolverBundledFont, ModifierIsStrippedBeforeTheGlyphLookup)
 {
 	const auto runs = FontRuns(L"$(loading~spin)");
 	ASSERT_EQ(1u, runs.size());
-	ASSERT_TRUE(runs[0].resolved.font);
-	EXPECT_EQ(std::wstring(1, L'\uEB19'), runs[0].resolved.fontIcon.glyph);
-	EXPECT_EQ(L"spin", runs[0].modifier);
+	ASSERT_TRUE(runs[0].Icon().Font());
+	EXPECT_EQ(std::wstring(1, L'\uEB19'), runs[0].Icon().Font()->Glyph());
+	EXPECT_EQ(L"spin", runs[0].Modifier());
 }
 
 // 上流 VS Code の Codicon にも無い名前は、同梱フォントでも解決できない。
@@ -219,9 +236,9 @@ TEST(ThemeIconResolverBundledFont, NameAbsentFromTheLibraryStillFallsBackToTheSu
 {
 	const auto runs = FontRuns(L"$(no-such-codicon-name)");
 	ASSERT_EQ(1u, runs.size());
-	ASSERT_TRUE(runs[0].icon);
-	EXPECT_FALSE(runs[0].resolved.font);
-	EXPECT_EQ(codicons::Icon::RecordSmall, runs[0].resolved.builtin);
+	ASSERT_TRUE(runs[0].IsIcon());
+	EXPECT_FALSE(runs[0].Icon().Font());
+	EXPECT_EQ(codicons::Icon::RecordSmall, runs[0].Icon().Builtin());
 }
 
 TEST(CodiconGlyphTable, FindAnswersNulloptForANameTheLibraryDoesNotDeclare)

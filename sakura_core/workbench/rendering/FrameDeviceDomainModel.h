@@ -36,9 +36,9 @@ enum class EFrameDeviceTransitionStatus : std::uint8_t {
 };
 
 struct FrameDeviceTransitionResult {
-	EFrameDeviceTransitionStatus status = EFrameDeviceTransitionStatus::InvalidState;
-	EFrameDeviceState state = EFrameDeviceState::Closed;
-	std::uint64_t deviceEpoch = 0;
+	const EFrameDeviceTransitionStatus status = EFrameDeviceTransitionStatus::InvalidState;
+	const EFrameDeviceState state = EFrameDeviceState::Closed;
+	const std::uint64_t deviceEpoch = 0;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -47,15 +47,15 @@ struct FrameDeviceTransitionResult {
 };
 
 struct FrameDeviceDomainTelemetry {
-	std::uint64_t lossDetections = 0;
-	std::uint64_t duplicateLossSignals = 0;
-	std::uint64_t staleSignals = 0;
-	std::uint64_t hardwareRecreationAttempts = 0;
-	std::uint64_t hardwareRecoveries = 0;
-	std::uint64_t warpCreationAttempts = 0;
-	std::uint64_t warpRecoveries = 0;
-	std::uint64_t softwareFallbacks = 0;
-	std::uint64_t hardwareProbeAttempts = 0;
+	const std::uint64_t lossDetections = 0;
+	const std::uint64_t duplicateLossSignals = 0;
+	const std::uint64_t staleSignals = 0;
+	const std::uint64_t hardwareRecreationAttempts = 0;
+	const std::uint64_t hardwareRecoveries = 0;
+	const std::uint64_t warpCreationAttempts = 0;
+	const std::uint64_t warpRecoveries = 0;
+	const std::uint64_t softwareFallbacks = 0;
+	const std::uint64_t hardwareProbeAttempts = 0;
 };
 
 //! Pure single-writer device-domain recovery model.
@@ -90,7 +90,7 @@ public:
 	{
 		return m_nextHardwareProbeDeadlineMilliseconds;
 	}
-	[[nodiscard]] const FrameDeviceDomainTelemetry& Telemetry() const noexcept { return m_telemetry; }
+	[[nodiscard]] FrameDeviceDomainTelemetry Telemetry() const noexcept;
 
 private:
 	[[nodiscard]] FrameDeviceTransitionResult Result(EFrameDeviceTransitionStatus status) const noexcept;
@@ -103,7 +103,15 @@ private:
 	std::uint64_t m_nextHardwareProbeDeadlineMilliseconds = 0;
 	EFrameDeviceFailureBoundary m_lastFailureBoundary = EFrameDeviceFailureBoundary::Present;
 	long m_lastFailureCode = 0;
-	FrameDeviceDomainTelemetry m_telemetry;
+	std::uint64_t m_lossDetections = 0;
+	std::uint64_t m_duplicateLossSignals = 0;
+	std::uint64_t m_staleSignals = 0;
+	std::uint64_t m_hardwareRecreationAttempts = 0;
+	std::uint64_t m_hardwareRecoveries = 0;
+	std::uint64_t m_warpCreationAttempts = 0;
+	std::uint64_t m_warpRecoveries = 0;
+	std::uint64_t m_softwareFallbacks = 0;
+	std::uint64_t m_hardwareProbeAttempts = 0;
 };
 
 } // namespace workbench::rendering

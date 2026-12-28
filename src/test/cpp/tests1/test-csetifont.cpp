@@ -8,6 +8,7 @@
 #include "workbench/icons/CSetiFont.h"
 #include "workbench/icons/SetiFileIcon.h"
 
+#include <algorithm>
 #include <string>
 
 // vs-seti addresses its artwork by code point in one font, so a resolved glyph
@@ -83,10 +84,8 @@ TEST(CSetiFont, EveryStyleInTheThemeTableHasARealGlyphInTheRegisteredFont)
 {
 	const auto& font = CSetiFont::Instance();
 	ASSERT_TRUE(font.IsAvailable());
-	std::size_t missing = 0;
-	for (const auto& style : seti::kIconStyles) {
-		if (!HasRealGlyph(font.FaceName(), style.character)) ++missing;
-	}
+	const auto missing = std::ranges::count_if(seti::kIconStyles,
+		[&font](const auto& item) { return !HasRealGlyph(font.FaceName(), item.character); });
 	EXPECT_EQ(0u, missing) << missing << " of " << std::size(seti::kIconStyles)
 		<< " Seti styles resolve to .notdef in the embedded font";
 }

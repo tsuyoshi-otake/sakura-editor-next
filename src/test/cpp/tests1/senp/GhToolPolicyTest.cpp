@@ -15,7 +15,6 @@ namespace {
 using namespace senp::github;
 using platform::process::EBoundedProcessStatus;
 
-constexpr wchar_t kEnvironmentChildRole[] = L"SAKURA_GH_POLICY_ENV_CHILD";
 constexpr wchar_t kEnvironmentSecret[] = L"SAKURA_GH_POLICY_AMBIENT_SECRET";
 
 std::vector<std::uint8_t> Bytes(const std::string_view value)
@@ -91,15 +90,54 @@ std::wstring CurrentDirectory()
 	return path;
 }
 
+platform::process::BoundedProcessRequest EnvironmentProbe()
+{
+	auto executable = std::filesystem::path(CurrentExecutable()).replace_filename(L"bounded-process-test-child.exe");
+	platform::process::BoundedProcessRequest request(executable.wstring(), CurrentDirectory(), {
+		L"--require-absent", kEnvironmentSecret, L"CLICOLOR_FORCE", L"GIT_DIR",
+		L"GIT_CONFIG_COUNT", L"GIT_CONFIG_PARAMETERS" });
+	request.SetTimeoutMilliseconds(3000);
+	return request;
+}
+
+class ScopedAmbientVariables final {
+public:
+	void Set(const wchar_t* name, const wchar_t* value)
+	{
+		const DWORD size = ::GetEnvironmentVariableW(name, nullptr, 0);
+		std::optional<std::wstring> previous;
+		if (size) {
+			previous.emplace(size, L'\0');
+			const auto length = ::GetEnvironmentVariableW(name, previous->data(), size);
+			ASSERT_LT(length, size);
+			previous->resize(length);
+		}
+		else ASSERT_EQ(ERROR_ENVVAR_NOT_FOUND, ::GetLastError());
+		m_original.emplace_back(name, std::move(previous));
+		ASSERT_TRUE(::SetEnvironmentVariableW(name, value));
+	}
+
+	~ScopedAmbientVariables()
+	{
+		for (const auto& [name, value] : m_original) {
+			EXPECT_TRUE(::SetEnvironmentVariableW(name, value ? value->c_str() : nullptr));
+		}
+	}
+private:
+	std::vector<std::pair<const wchar_t*, std::optional<std::wstring>>> m_original;
+};
+
 } // namespace
 
 TEST(GhToolPolicyEnvironmentChild, ObservesTheSanitizedProcessEnvironment)
 {
-	if (::GetEnvironmentVariableW(kEnvironmentChildRole, nullptr, 0) == 0) return;
-	for (const wchar_t* name : { kEnvironmentSecret, L"CLICOLOR_FORCE", L"GIT_DIR",
-		L"GIT_CONFIG_COUNT", L"GIT_CONFIG_PARAMETERS" }) {
-		if (::GetEnvironmentVariableW(name, nullptr, 0) != 0) ::ExitProcess(9);
-	}
+	// Negative control. The child must report a variable that crosses the
+	// boundary even if none of the other policy names are set on this host.
+	auto request = EnvironmentProbe();
+	request.SetEnvironmentOverrides({ { kEnvironmentSecret, L"test-marker" } });
+	const auto result = platform::process::RunBoundedProcess(request, nullptr);
+	EXPECT_EQ(EBoundedProcessStatus::Failed, result.Status());
+	EXPECT_EQ(9, result.ExitCode());
 }
 
 TEST(GhToolPolicy, ReportsMissingMalformedAndUnsupportedVersionsExplicitly)
@@ -342,25 +380,17 @@ TEST(GhToolPolicy, RequiresAnAvailableProbeAndPreservesEveryProcessTerminal)
 
 TEST(GhToolPolicy, BoundedRunnerRemovesAmbientNamesCaseInsensitively)
 {
-	ASSERT_TRUE(::SetEnvironmentVariableW(kEnvironmentSecret, L"must-not-cross-boundary"));
-	ASSERT_TRUE(::SetEnvironmentVariableW(L"CLICOLOR_FORCE", L"1"));
-	ASSERT_TRUE(::SetEnvironmentVariableW(L"GIT_DIR", L"C:\\elsewhere"));
-	ASSERT_TRUE(::SetEnvironmentVariableW(L"GIT_CONFIG_COUNT", L"1"));
-	ASSERT_TRUE(::SetEnvironmentVariableW(L"GIT_CONFIG_PARAMETERS", L"'gh.some=x'"));
-	platform::process::BoundedProcessRequest request(CurrentExecutable(), CurrentDirectory(), {
-		L"--gtest_filter=GhToolPolicyEnvironmentChild.ObservesTheSanitizedProcessEnvironment",
-		L"--gtest_color=no",
-	});
-	request.SetEnvironmentOverrides({ { kEnvironmentChildRole, L"1" } });
+	ScopedAmbientVariables ambient;
+	ASSERT_NO_FATAL_FAILURE(ambient.Set(kEnvironmentSecret, L"must-not-cross-boundary"));
+	ASSERT_NO_FATAL_FAILURE(ambient.Set(L"CLICOLOR_FORCE", L"1"));
+	ASSERT_NO_FATAL_FAILURE(ambient.Set(L"GIT_DIR", L"C:\\elsewhere"));
+	ASSERT_NO_FATAL_FAILURE(ambient.Set(L"GIT_CONFIG_COUNT", L"1"));
+	ASSERT_NO_FATAL_FAILURE(ambient.Set(L"GIT_CONFIG_PARAMETERS", L"'gh.some=x'"));
+	auto request = EnvironmentProbe();
 	auto removals = GhAmbientEnvironmentRemovals();
 	removals.push_back(L"sakura_gh_policy_ambient_secret");
 	request.SetEnvironmentRemovals(std::move(removals));
-	request.SetTimeoutMilliseconds(3000);
 	const auto result = platform::process::RunBoundedProcess(request, nullptr);
-	for (const wchar_t* name : { kEnvironmentSecret, L"CLICOLOR_FORCE", L"GIT_DIR",
-		L"GIT_CONFIG_COUNT", L"GIT_CONFIG_PARAMETERS" }) {
-		ASSERT_TRUE(::SetEnvironmentVariableW(name, nullptr));
-	}
 	EXPECT_EQ(EBoundedProcessStatus::Succeeded, result.Status());
 	EXPECT_EQ(0, result.ExitCode());
 }

@@ -6,6 +6,9 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
+#include "util/WindowTimer.h"
+
 #include <windows.h>
 
 #include <array>
@@ -20,9 +23,12 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "cxx/ResourceHolder.hpp"
 #include "MarkdownCodeHighlighter.h"
 #include "MarkdownParser.h"
 #include "MarkdownMath.h"
@@ -35,6 +41,10 @@
 #include "workbench/rendering/FrameNativeSurfacePayloadAdapter.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
+
+namespace platform::request {
+class IRequestCancellation;
+}
 
 namespace theme {
 struct ThemePalette;
@@ -84,14 +94,14 @@ public:
 	CMarkdownPreviewWnd(const CMarkdownPreviewWnd&) = delete;
 	CMarkdownPreviewWnd& operator=(const CMarkdownPreviewWnd&) = delete;
 
-	[[nodiscard]] bool Create(HWND parent);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent);
 	void Close() noexcept;
 	void SetDocument(Document document);
 	//! Queues one immutable UI-thread snapshot. Parsing and highlighting run only
 	//! on the persistent worker; a custom window message commits the latest key.
 	[[nodiscard]] bool QueueDocument(std::wstring source, ParseOptions options,
 		bool truncated, PreviewRenderKey key,
-		std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages = {});
+		const std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages = {});
 	//! Trusted host-owned, bounded, I/O-free producer. Captures immutable values
 	//! only; the existing worker owns invocation and retirement after Close.
 	[[nodiscard]] bool QueuePreparedDocument(std::function<Document()> prepare, PreviewRenderKey key);
@@ -158,7 +168,7 @@ public:
 	//! Routes native copy keys through the owning document command and feedback.
 	void SetCopyCommand(std::function<void()> callback);
 
-	[[nodiscard]] HWND GetHwnd() const noexcept { return m_hWnd; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_hWnd; }
 	[[nodiscard]] bool IsCreated() const noexcept { return m_hWnd != nullptr; }
 	[[nodiscard]] PreviewViewportSnapshot ViewportSnapshot() const noexcept {
 		return { m_scrollY, m_maxScroll, m_lines.size(), m_layoutBuild.has_value() || m_deferredCompletion.has_value() };
@@ -195,7 +205,13 @@ private:
 		Rule,
 	};
 
-	struct Colors {
+	class Colors final {
+	public:
+		Colors() = default;
+		explicit Colors(const theme::ThemePalette& palette);
+
+	private:
+		friend class CMarkdownPreviewWnd;
 		COLORREF background = RGB(255, 255, 255);
 		COLORREF codeBackground = RGB(245, 245, 245);
 		COLORREF border = RGB(190, 190, 190);
@@ -206,63 +222,103 @@ private:
 		COLORREF selectionText = RGB(255, 255, 255);
 	};
 
-	struct Equation {
-		std::size_t start{};
-		math::Layout layout;
+	//! Own only the handles created for this palette. Stock fallbacks are borrowed.
+	class PaintResources final {
+	public:
+		void Rebuild(const Colors& colors, int ruleWidth, int thickWidth) noexcept;
+		[[nodiscard]] HBRUSH Background() const noexcept;
+		[[nodiscard]] HBRUSH Raised() const noexcept;
+		[[nodiscard]] HBRUSH Border() const noexcept;
+		[[nodiscard]] HBRUSH Arrow() const noexcept;
+		[[nodiscard]] HPEN Rule() const noexcept;
+		[[nodiscard]] HPEN Edge(mermaid::EdgeStyle style) const noexcept;
+
+	private:
+		using Brush = cxx::ResourceHolder<&::DeleteObject, HBRUSH>;
+		using Pen = cxx::ResourceHolder<&::DeleteObject, HPEN>;
+		Brush m_background{ nullptr };
+		Brush m_raised{ nullptr };
+		Brush m_border{ nullptr };
+		Brush m_arrow{ nullptr };
+		Pen m_rule{ nullptr };
+		Pen m_solid{ nullptr };
+		Pen m_dotted{ nullptr };
+		Pen m_thick{ nullptr };
 	};
 
-	struct RenderLine {
+	struct Equation {
+		std::size_t start{};
+		math::Layout layout{};
+	};
+
+	class RenderLine final : public PreviewScrollRow {
+	public:
+		using PreviewScrollRow::PreviewScrollRow;
+		[[nodiscard]] const math::Layout* EquationAt(std::size_t start) const noexcept;
+
+	private:
+		friend class CMarkdownPreviewWnd;
 		std::wstring text;
 		std::vector<InlineStyleRun> styleRuns;
 		int left = 0;
-		int top = 0;
 		int height = 0;
 		FontKind font = FontKind::Body;
 		LineKind kind = LineKind::Text;
 		std::size_t imageIndex = std::numeric_limits<std::size_t>::max();
 		std::size_t diagramIndex = std::numeric_limits<std::size_t>::max();
 		int width = 0;
-		std::size_t sourceLine = 0;
 		std::vector<CodeHighlightToken> codeTokens;
 		std::size_t textOffset = std::wstring::npos;
-		std::size_t blockIndex = std::wstring::npos;
+		std::size_t blockIndex{ std::wstring::npos };
 		std::size_t blockOffset{};
 		std::size_t markerLength{};
-		std::vector<Equation> equations;
+		std::vector<Equation> equations{};
 		int equationBaseline{};
-		[[nodiscard]] const math::Layout* EquationAt(std::size_t start) const noexcept;
 	};
 
-	struct CachedImage {
-		std::wstring path;
-		std::wstring allowedRoot;
+	class CachedImage final {
+		// Published and in-progress layouts can retain the same decoded pixels.
+		using SharedBitmap = std::shared_ptr<std::remove_pointer_t<HBITMAP>>;
+	public:
+		CachedImage(const ResourceReference& resource, SharedBitmap decoded, int pixelWidth, int pixelHeight)
+			: path(resource.ImageIdentity())
+			, allowedRoot(resource.AllowedRoot()), bitmap(std::move(decoded))
+			, width(bitmap ? pixelWidth : 0), height(bitmap ? pixelHeight : 0) {}
+
+		[[nodiscard]] int Width() const noexcept { return width; }
+		[[nodiscard]] int Height() const noexcept { return height; }
+		[[nodiscard]] std::size_t Pixels() const noexcept {
+			return static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+		}
+
 		[[nodiscard]] bool Matches(const ResourceReference& resource) const noexcept
 		{
-			if (resource.disposition == ResourceDisposition::ResolvedLocal) {
-				return _wcsicmp(path.c_str(), resource.resolvedPath.c_str()) == 0
-					&& _wcsicmp(allowedRoot.c_str(), resource.allowedRoot.c_str()) == 0;
+			if (resource.Disposition() == ResourceDisposition::ResolvedLocal) {
+				return _wcsicmp(path.c_str(), resource.ResolvedPath().c_str()) == 0
+					&& _wcsicmp(allowedRoot.c_str(), resource.AllowedRoot().c_str()) == 0;
 			}
-			return path == (resource.disposition == ResourceDisposition::ResolvedHttps
-				? resource.original : resource.resolvedPath);
+			return path == resource.ImageIdentity();
 		}
-		std::shared_ptr<void> bitmap;
-		int width = 0;
-		int height = 0;
+		[[nodiscard]] HBITMAP Handle() const noexcept { return bitmap.get(); }
 
-		[[nodiscard]] HBITMAP Handle() const noexcept
-		{
-			return reinterpret_cast<HBITMAP>(bitmap.get());
-		}
-
-		static std::shared_ptr<void> Adopt(HBITMAP handle)
-		{
-			return std::shared_ptr<void>(handle, [](void* value) noexcept {
-				if (value != nullptr) ::DeleteObject(reinterpret_cast<HGDIOBJ>(value));
-			});
-		}
+	private:
+		std::wstring path;
+		std::wstring allowedRoot;
+		SharedBitmap bitmap;
+		int width;
+		int height;
 	};
 
-	struct WrappedTextBuildState {
+	class WrappedTextBuildState final {
+	public:
+		[[nodiscard]] std::size_t Size() const noexcept;
+		[[nodiscard]] wchar_t At(std::size_t offset) const noexcept;
+		[[nodiscard]] std::size_t FindBreak(std::size_t offset) const noexcept;
+		[[nodiscard]] std::wstring CopyRange(std::size_t offset, std::size_t length) const;
+		void Advance(std::size_t next) noexcept;
+
+	private:
+		friend class CMarkdownPreviewWnd;
 		// Stable document blocks are observed by view so beginning a 2 MiB
 		// paragraph cannot monopolize the UI thread merely by copying it. Temporary
 		// synthetic blocks opt into ownedText before the first quantum runs.
@@ -289,12 +345,30 @@ private:
 	//! UI-thread-owned immutable-layout transaction.  The currently published
 	//! vectors remain paintable while this staging generation advances through
 	//! short message-queue slices.
-	struct LayoutBuildState {
+	class LayoutBuildState final {
+	public:
+		LayoutBuildState() = default;
+		LayoutBuildState(std::uint64_t revision, int width, int padding,
+			std::optional<PreviewScrollAnchor> anchor, const std::vector<CachedImage>& cache, std::size_t pixels)
+			: generation(revision), clientWidth(width), top(padding),
+			  scrollAnchor(anchor), images(cache), decodedImagePixels(pixels) {}
+
+		void FinishBlock() noexcept
+		{
+			++nextBlock;
+			wrappedText.reset();
+			blockTextOffset = 0;
+			blockSourceLineOffset = 0;
+			blockStage = 0;
+		}
+
+	private:
+		friend class CMarkdownPreviewWnd;
 		std::uint64_t generation = 0;
 		int clientWidth = 0;
 		int top = 0;
 		std::size_t nextBlock = 0;
-		std::size_t mathBudget = 64U * 1024U;
+		std::size_t mathBudget{ 64U * 1024U };
 		std::optional<PreviewScrollAnchor> scrollAnchor;
 		std::vector<RenderLine> lines;
 		std::wstring selectionText;
@@ -307,43 +381,97 @@ private:
 		unsigned int blockStage = 0;
 	};
 
-	struct PreviewWorkItem {
+	class WorkerState;
+	class PreviewWorkItem final {
+	public:
+		PreviewWorkItem(PreviewRenderKey renderKey, std::wstring text, ParseOptions parsing, bool clipped,
+			std::shared_ptr<IMarkdownRemoteImageFetcher> fetcher)
+			: key(renderKey), source(std::move(text)), options(std::move(parsing)),
+			  truncated(clipped), workspaceImages(std::move(fetcher)) {}
+		PreviewWorkItem(PreviewRenderKey renderKey, std::function<Document()> producer)
+			: key(renderKey), prepare(std::move(producer)) {}
+
+	private:
+		friend class WorkerState;
 		PreviewRenderKey key;
 		std::wstring source;
 		ParseOptions options;
 		bool truncated = false;
 		std::function<Document()> prepare;
-		std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages;
+		std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages{};
 	};
 
-	struct PreviewWorkCompletion {
+	class PreviewWorkCompletion final {
+	public:
+		PreviewWorkCompletion(PreviewRenderKey renderKey, bool clipped)
+			: key(renderKey), truncated(clipped) {}
+
+		// A failed publication retains only the request identity. Drop even
+		// partially populated resources before re-entering the scheduler lock.
+		void Fail()
+		{
+			*this = PreviewWorkCompletion(key, truncated);
+			failed = true;
+		}
+
+	private:
+		friend class WorkerState;
+		friend class CMarkdownPreviewWnd;
 		PreviewRenderKey key;
 		Document document;
 		std::vector<std::optional<CodeHighlightResult>> codeHighlights;
 		std::vector<std::vector<InlineStyleRun>> inlineStyleRuns;
 		std::vector<CachedImage> decodedImages;
 		std::size_t decodedImagePixels = 0;
-		bool truncated = false;
+		bool truncated;
 		bool failed = false;
 	};
 
 	//! Worker-owned state. It outlives the native window when cancellation is
 	//! slow, so the UI-side preview object never has to wait for parsing to stop.
-	struct WorkerState {
-		std::mutex mutex;
-		std::condition_variable condition;
-		MarkdownPreviewAsyncState asyncState;
-		std::optional<PreviewWorkItem> pendingWork;
-		std::optional<PreviewWorkCompletion> completedWork;
-		bool completionWakePosted = false;
-		HWND completionTarget = nullptr;
-		std::uint64_t lifetimeEpoch = 1;
-		std::shared_ptr<IMarkdownRemoteImageFetcher> remoteImageFetcher;
+	class WorkerState final {
+	public:
+		WorkerState(cxx::WindowMessage::Handle target, std::shared_ptr<IMarkdownRemoteImageFetcher> fetcher);
+		[[nodiscard]] bool Queue(PreviewWorkItem work);
+		void Run(std::stop_token stopToken) noexcept;
+		[[nodiscard]] std::optional<PreviewWorkCompletion> TakeCompletion(std::uint64_t epoch);
+		[[nodiscard]] bool IsAttached() noexcept;
+		void Close() noexcept;
+
+	private:
+		[[nodiscard]] bool Prepare(const PreviewWorkItem& work, const std::stop_token& stop,
+			PreviewWorkCompletion& completion);
+		[[nodiscard]] bool PrepareImages(const Block& block, const PreviewWorkItem& work,
+			const platform::request::IRequestCancellation& cancellation, PreviewWorkCompletion& completion);
+		std::mutex m_mutex;
+		std::condition_variable m_condition;
+		MarkdownPreviewAsyncState m_asyncState;
+		std::optional<PreviewWorkItem> m_pendingWork;
+		std::optional<PreviewWorkCompletion> m_completedWork;
+		bool m_completionWakePosted = false;
+		cxx::WindowMessage::Handle m_completionTarget;
+		std::uint64_t m_lifetimeEpoch = 1;
+		const std::shared_ptr<IMarkdownRemoteImageFetcher> m_remoteImageFetcher;
 	};
 
-	static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
-	LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+	//! Construct the thread last. A live worker always has a reserved join owner.
+	class PreviewWorker final {
+	public:
+		PreviewWorker(MarkdownPreviewWorkerRetirement::Reservation reservation,
+			cxx::WindowMessage::Handle target, std::shared_ptr<IMarkdownRemoteImageFetcher> fetcher);
+		~PreviewWorker();
+		[[nodiscard]] const std::shared_ptr<WorkerState>& State() const noexcept { return m_state; }
 
+	private:
+		MarkdownPreviewWorkerRetirement::Reservation m_retirement;
+		std::shared_ptr<WorkerState> m_state;
+		std::jthread m_thread;
+	};
+
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle hwnd, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+
+	void RetryBackpressuredFrame(std::uint64_t generation);
 	void RebuildFonts();
 	void DeleteFonts() noexcept;
 	void RebuildLayout();
@@ -361,19 +489,19 @@ private:
 	void DrawSelection(HDC dc, const RenderLine& line, int top) const;
 	[[nodiscard]] int TextPositionX(HDC dc, const RenderLine& line, std::size_t position) const;
 	[[nodiscard]] std::size_t HitText(POINT point, std::wstring* workspacePath = nullptr) const;
-	[[nodiscard]] bool HandleSelectionMessage(UINT message, WPARAM wParam, LPARAM lParam);
+	[[nodiscard]] bool HandleSelectionMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	void ResetTextSelection() noexcept;
 	void EndTextSelection() noexcept;
 	void AppendWrappedText(HDC dc, const Block& block, FontKind font, LineKind kind,
 		int left, int availableWidth, int* top, int continuationLeft = -1,
 		int continuationWidth = 0, const CodeHighlightResult* codeHighlight = nullptr,
 		std::size_t codeSourceOffset = 0);
-	void BeginWrappedText(LayoutBuildState& build, const Block& block, FontKind font,
+	static void BeginWrappedText(LayoutBuildState& build, const Block& block, FontKind font,
 		LineKind kind, int left, int availableWidth, int continuationLeft = -1,
 		int continuationWidth = 0, std::size_t codeSourceOffset = 0,
 		bool retainText = false,
-		const std::vector<InlineStyleRun>* preparedRuns = nullptr);
-	void BeginWrappedTextView(LayoutBuildState& build, std::wstring_view text,
+		const std::vector<InlineStyleRun>* preparedRuns = nullptr, std::wstring_view displayMarker = {});
+	static void BeginWrappedTextView(LayoutBuildState& build, std::wstring_view text,
 		std::size_t sourceLine, FontKind font, LineKind kind, int left,
 		int availableWidth, std::size_t codeSourceOffset = 0);
 	[[nodiscard]] bool ContinueWrappedText(HDC dc, LayoutBuildState& build,
@@ -406,19 +534,21 @@ private:
 	//! Measured width of one already-laid-out line, honouring its style runs.
 	[[nodiscard]] int MeasureRenderLine(HDC dc, const RenderLine& line) const;
 	void RebuildPaintResources();
-	void DeletePaintResources() noexcept;
 	void DeleteImages() noexcept;
 	static void DeleteCachedImages(std::vector<CachedImage>& images) noexcept;
-	static void WorkerMain(std::shared_ptr<WorkerState> state, std::stop_token stopToken) noexcept;
-	void StopWorker() noexcept;
-	void CommitCompletedWork(WPARAM completionState, LPARAM completionEpoch);
+	[[nodiscard]] bool QueueWork(PreviewWorkItem work);
+	void CommitCompletedWork(const WorkerState* sender, std::uint64_t epoch);
+	[[nodiscard]] bool AdoptPreparation(PreviewWorkCompletion&& completion);
+	void NotifyPreparation(PreviewRenderKey key, bool succeeded) noexcept;
+	void DetachWindow() noexcept;
+	void SwapLayoutBuffers(LayoutBuildState& build) noexcept;
 	[[nodiscard]] std::size_t GetOrLoadImage(const ResourceReference& resource);
 
 	[[nodiscard]] HFONT GetFont(FontKind kind, unsigned int style = 0, bool inlineCode = false) const noexcept;
 	[[nodiscard]] int GetLineHeight(HDC dc, FontKind kind) const;
 	[[nodiscard]] int ScaleDip(int dip) const noexcept;
 
-	HWND m_hWnd = nullptr;
+	cxx::WindowMessage::Handle m_hWnd = nullptr;
 	Document m_document;
 	std::wstring m_selectionText;
 	std::size_t m_selectionAnchor{}, m_selectionCaret{};
@@ -431,24 +561,12 @@ private:
 	unsigned int m_dpi = 96;
 	bool m_hasEditorFont = false;
 	bool m_sourceTruncated = false;
-	bool m_renderFailed = false;
 	Colors m_colors;
 	std::array<HFONT, math::kFontSizes.size()> m_mathFonts{};
 	std::array<HFONT, 16> m_bodyFonts{};
 	std::array<std::array<HFONT, 16>, 6> m_headingFonts{};
 	std::array<HFONT, 16> m_codeFonts{};
-	HBRUSH m_backgroundBrush = nullptr;
-	HBRUSH m_codeBackgroundBrush = nullptr;
-	HBRUSH m_quoteBrush = nullptr;
-	HBRUSH m_noticeBrush = nullptr;
-	//! Grid rules for GFM tables, in the theme's border colour.
-	HBRUSH m_borderBrush = nullptr;
-	HPEN m_rulePen = nullptr;
-	//! Diagram strokes, one per Mermaid link style.
-	HPEN m_diagramPen = nullptr;
-	HPEN m_diagramDottedPen = nullptr;
-	HPEN m_diagramThickPen = nullptr;
-	HBRUSH m_diagramArrowBrush = nullptr;
+	PaintResources m_paint;
 	std::vector<RenderLine> m_lines;
 	std::vector<CachedImage> m_images;
 	//! Worker-prepared image generation used to seed a new immutable layout.
@@ -469,8 +587,6 @@ private:
 	bool m_transientLayout = false;
 	bool m_suppressSizeLayout = false;
 	bool m_layoutDirty = false;
-	//! Old image handles remain valid during a transient document swap and are released at commit.
-	bool m_imagesDirty = false;
 	bool m_fontResourcesDirty = false;
 	std::optional<std::size_t> m_revealSourceLine;
 	std::optional<std::size_t> m_lastNotifiedSourceLine;
@@ -479,10 +595,10 @@ private:
 	std::wstring m_pressedWorkspacePath;
 	std::optional<PreviewWorkCompletion> m_deferredCompletion;
 	std::shared_ptr<IMarkdownRemoteImageFetcher> m_remoteImageFetcher;
-	std::shared_ptr<WorkerState> m_workerState;
-	std::function<void(PreviewRenderKey, bool)> m_preparationCallback;
-	std::jthread m_worker;
-	std::optional<MarkdownPreviewWorkerRetirement::Reservation> m_workerRetirement;
+	using PreparationCallback = std::function<void(PreviewRenderKey, bool)>;
+	std::shared_ptr<const PreparationCallback> m_preparationCallback;
+	//! Clear the UI owner before releasing any captures in pending work.
+	std::unique_ptr<PreviewWorker> m_worker;
 	std::vector<std::optional<CodeHighlightResult>> m_codeHighlights;
 	//! Width-independent inline normalization prepared by the parser worker.
 	std::vector<std::vector<InlineStyleRun>> m_inlineStyleRuns;
@@ -491,7 +607,7 @@ private:
 	workbench::rendering::FrameNativeSurfacePayloadAdapter m_nativeSurface;
 	std::optional<NativeSurfaceTarget> m_nativeSurfaceTarget;
 	std::function<bool(const NativeSurfaceTarget&)> m_backpressured;
-	UINT_PTR m_presentationTimer{};
+	sakura::win32::WindowTimer m_presentationTimer;
 	//! The shared VS Code-style overlay bar presents this window's explicit pixel model.
 	workbench::controls::COverlayScrollbar m_overlayScrollbar;
 	workbench::controls::OverlayScrollbarColors m_overlayColors;

@@ -50,19 +50,13 @@ void CViewCommander::Command_JUMP_SRCHSTARTPOS(void)
 */
 void CViewCommander::Command_JUMP_DIALOG( void )
 {
-	if( !GetEditWindow()->m_cDlgJump.DoModal(
-		G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)GetDocument()
-	) ){
-		return;
-	}
+	GetEditWindow()->m_cDlgJump.DoModal(G_AppInstance(), *m_pCommanderView);
 }
 
 /* 指定行ヘジャンプ */
 void CViewCommander::Command_JUMP( void )
 {
-	const wchar_t*	pLine;
 	int			nMode;
-	int			bValidLine;
 	int			nCurrentLine;
 	int			nCommentBegin = 0;
 
@@ -77,7 +71,7 @@ void CViewCommander::Command_JUMP( void )
 
 	if( !GetEditWindow()->m_cDlgJump.m_bPLSQL ){	/* PL/SQLソースの有効行か */
 		/* 行番号の表示 false=折り返し単位／true=改行単位 */
-		if( GetDllShareData().m_bLineNumIsCRLF_ForJump ){
+		if( GetEditWindow()->GetShareData()->JumpUsesLogicalLines() ){
 			if( CLogicInt(0) >= nLineNum ){
 				nLineNum = CLogicInt(1);
 			}
@@ -118,7 +112,7 @@ void CViewCommander::Command_JUMP( void )
 	nLineCount = GetEditWindow()->m_cDlgJump.m_nPLSQL_E1 - 1;
 
 	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-	if( !m_pCommanderView->m_pTypeData->m_bLineNumIsCRLF ){ //レイアウト単位
+	if( !m_pCommanderView->m_pTypeData->Layout().UsesLogicalLineNumbers() ){ //レイアウト単位
 		/*
 		  カーソル位置変換
 		  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
@@ -135,10 +129,9 @@ void CViewCommander::Command_JUMP( void )
 
 	for( ; nLineCount <  GetDocument()->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
 		CLogicInt	nLineLen;
-		CLogicInt	nBgn = CLogicInt(0);
 		CLogicInt	i;
-		pLine = GetDocument()->m_cDocLineMgr.GetLine(CLogicInt(nLineCount))->GetDocLineStrWithEOL(&nLineLen);
-		bValidLine = FALSE;
+		const auto* pLine = CDocLine::GetDocLineStrWithEOL_Safe(GetDocument()->m_cDocLineMgr.GetLine(CLogicInt(nLineCount)), &nLineLen);
+		bool bValidLine = false;
 		for( i = CLogicInt(0); i < nLineLen; ++i ){
 			if( L' ' != pLine[i] &&
 				WCODE::TAB != pLine[i]
@@ -146,11 +139,11 @@ void CViewCommander::Command_JUMP( void )
 				break;
 			}
 		}
-		nBgn = i;
-		for( i = nBgn; i < nLineLen; ++i ){
+		const CLogicInt nBgn = i;
+		for( ; i < nLineLen; ++i ){
 			/* シングルクォーテーション文字列読み込み中 */
 			if( 20 == nMode ){
-				bValidLine = TRUE;
+				bValidLine = true;
 				if( L'\'' == pLine[i] ){
 					if( i > 0 && L'\\' == pLine[i - 1] ){
 					}else{
@@ -162,7 +155,7 @@ void CViewCommander::Command_JUMP( void )
 			}else
 			/* ダブルクォーテーション文字列読み込み中 */
 			if( 21 == nMode ){
-				bValidLine = TRUE;
+				bValidLine = true;
 				if( L'"' == pLine[i] ){
 					if( i > 0 && L'\\' == pLine[i - 1] ){
 					}else{
@@ -176,7 +169,7 @@ void CViewCommander::Command_JUMP( void )
 			if( 8 == nMode ){
 				if( i < nLineLen - 1 && L'*' == pLine[i] &&  L'/' == pLine[i + 1] ){
 					if( /*nCommentBegin != nLineCount &&*/ nCommentBegin != 0){
-						bValidLine = TRUE;
+						bValidLine = true;
 					}
 					++i;
 					nMode = 0;
@@ -189,12 +182,12 @@ void CViewCommander::Command_JUMP( void )
 				/* 空白やタブ記号等を飛ばす */
 				if( L'\t' == pLine[i] ||
 					L' ' == pLine[i] ||
-					WCODE::IsLineDelimiter( pLine[i], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol )
+					WCODE::IsLineDelimiter( pLine[i], m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol )
 				){
 					continue;
 				}else
 				if( i < nLineLen - 1 && L'-' == pLine[i] &&  L'-' == pLine[i + 1] ){
-					bValidLine = TRUE;
+					bValidLine = true;
 					break;
 				}else
 				if( i < nLineLen - 1 && L'/' == pLine[i] &&  L'*' == pLine[i + 1] ){
@@ -211,18 +204,18 @@ void CViewCommander::Command_JUMP( void )
 					nMode = 21;
 					continue;
 				}else{
-					bValidLine = TRUE;
+					bValidLine = true;
 				}
 			}
 		}
 		/* コメント読み込み中 */
 		if( 8 == nMode ){
 			if( nCommentBegin != 0){
-				bValidLine = TRUE;
+				bValidLine = true;
 			}
 			/* コメントブロック内の改行だけの行 */
-			if( WCODE::IsLineDelimiter(pLine[nBgn], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
-				bValidLine = FALSE;
+			if( WCODE::IsLineDelimiter(pLine[nBgn], m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol) ){
+				bValidLine = false;
 			}
 		}
 		if( bValidLine ){
@@ -265,7 +258,7 @@ void CViewCommander::Command_BOOKMARK_SET(void)
 			CLayoutPoint(CLayoutInt(0), m_pCommanderView->GetSelectionInfo().GetSelectionRange().GetTo().y  ),
 			&ptTo
 		);
-		for(CLogicInt nY=ptFrom.GetY2();nY<=ptTo.y;nY++){
+		for(CLogicInt nY=ptFrom.GetY2();nY<=ptTo.y;++nY){
 			pCDocLine=GetDocument()->m_cDocLineMgr.GetLine( nY );
 			if(pCDocLine){
 				CBookmarkSetter cBookmark(pCDocLine);
@@ -308,7 +301,7 @@ re_do:;								// hor
 		m_pCommanderView->MoveCursorSelecting( ptLayout, m_pCommanderView->GetSelectionInfo().IsSelectionLocked() );
 	}
     // 2002.01.26 hor
-	if(GetDllShareData().m_Common.m_sSearch.m_bSearchAll){
+	if(m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll){
 		if(!bFound	&&		// 見つからなかった
 			bRedo			// 最初の検索
 		){
@@ -349,7 +342,7 @@ re_do:;								// hor
 		m_pCommanderView->MoveCursorSelecting( ptLayout, m_pCommanderView->GetSelectionInfo().IsSelectionLocked() );
 	}
     // 2002.01.26 hor
-	if(GetDllShareData().m_Common.m_sSearch.m_bSearchAll){
+	if(m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll){
 		if(!bFound	&&	// 見つからなかった
 			bRedo		// 最初の検索
 		){
@@ -386,7 +379,7 @@ void CViewCommander::Command_BOOKMARK_PATTERN( void )
 	if( !m_pCommanderView->ChangeCurRegexp(false) ) return;
 	
 	CBookmarkManager(&GetDocument()->m_cDocLineMgr).MarkSearchWord(
-		m_pCommanderView->m_sSearchPattern
+		m_pCommanderView->CurrentSearchPattern()
 	);
 	// 2002.01.16 hor 分割したビューも更新
 	GetEditWindow()->Views_Redraw();
@@ -410,7 +403,7 @@ void CViewCommander::Command_FUNCLIST_NEXT(void)
 			}
 			return;
 		}
-		if( !GetDllShareData().m_Common.m_sSearch.m_bSearchAll ){
+		if( !m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll ){
 			break;
 		}
 		ptXY.y=-1;
@@ -438,7 +431,7 @@ void CViewCommander::Command_FUNCLIST_PREV(void)
 			}
 			return;
 		}
-		if( !GetDllShareData().m_Common.m_sSearch.m_bSearchAll ){
+		if( !m_pCommanderView->ViewSettings().m_sSearch.m_bSearchAll ){
 			break;
 		}
 		ptXY.y= GetDocument()->m_cDocLineMgr.GetLineCount();

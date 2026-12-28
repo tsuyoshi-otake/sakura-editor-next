@@ -24,6 +24,7 @@
 
 #include <Windows.h>
 #include <cstdint>
+#include <sakura/foundation/CallbackBoundary.h>
 #include <deque>
 #include <memory_resource>
 #include <memory>
@@ -36,15 +37,22 @@
 
 class CBregexp; // 2002/2/10 aroka
 
+//! A synchronous replacement borrows both line buffers. The agent may move
+//! text out of the insertion buffer and writes removed text into the undo buffer.
 struct DocLineReplaceArg {
-	CLogicRange		sDelRange;			//!< [in] 削除範囲。ロジック単位。
-	COpeLineData*	pcmemDeleted;		//!< [out] 削除されたデータを保存
-	COpeLineData*	pInsData;			//!< [in,out] 挿入するデータ(中身が移動する)
-	CLogicInt		nDeletedLineNum;	//!< [out] 削除した行の総数
-	CLogicInt		nInsLineNum;		//!< [out] 挿入によって増えた行の数
-	CLogicPoint		ptNewPos;			//!< [out] 挿入された部分の次の位置
-	int				nDelSeq;			//!< [in] 削除行のOpeシーケンス
-	int				nInsSeq;			//!< [out] 挿入行の元のシーケンス
+	const CLogicRange sDelRange;
+	COpeLineData* const pcmemDeleted = nullptr;
+	COpeLineData* const pInsData = nullptr;
+	const int nDelSeq = 0;
+};
+
+//! Only a completed edit publishes new counts, the next caret position and the
+//! original modification sequence at the insertion point.
+struct DocLineReplaceResult {
+	const CLogicInt nDeletedLineNum{};
+	const CLogicInt nInsLineNum{};
+	const CLogicPoint ptNewPos;
+	const int nInsSeq{};
 };
 
 //! 論理行単位で記録される1回分のテキスト変更。`firstLine` は先頭の変更行で、
@@ -52,11 +60,11 @@ struct DocLineReplaceArg {
 //! `full` は正確な範囲を記述できない変更 (一括ロード/リロード/復元経路) を示し、
 //! 利用側は「全て変わった」として扱わなければならない。
 struct DocTextEdit {
-	const std::uint64_t	revision;
-	const CLogicInt		firstLine;
-	const CLogicInt		oldLineCount;
-	const CLogicInt		newLineCount;
-	const bool			full;
+	const std::uint64_t	revision{};
+	const CLogicInt		firstLine{};
+	const CLogicInt		oldLineCount{};
+	const CLogicInt		newLineCount{};
+	const bool			full{};
 };
 
 /*-----------------------------------------------------------------------
@@ -75,8 +83,12 @@ public:
 	//行データへのアクセス
 	const CDocLine* GetLine( CLogicInt nLine ) const;						//!< 指定行を取得
 	CDocLine* GetLine( CLogicInt nLine ){
-		return const_cast<CDocLine*>(const_cast<CDocLine*>(static_cast<const CDocLineMgr*>(this)->GetLine( nLine )));
+		return const_cast<CDocLine*>(static_cast<const CDocLineMgr*>(this)->GetLine( nLine ));
 	}
+	//! GetLine が成功した行の次から順に読む。読み出し前と終端では nullptr。
+	const CDocLine* ReadNextLine() const noexcept;
+	//! 順送り位置を変えずに、指定行が現在の検索起点ならその行を返す。
+	const CDocLine* GetCachedLine( CLogicInt nLine ) const noexcept;
 	const CDocLine* GetDocLineTop() const { return m_pDocLineTop; }		//!< 先頭行を取得
 	CDocLine* GetDocLineTop() { return m_pDocLineTop; }		//!< 先頭行を取得
 	const CDocLine* GetDocLineBottom() const { return m_pDocLineBot; }	//!< 最終行を取得
@@ -133,13 +145,14 @@ public:
 	static void AppendBoundedEditRecord( Log& log, const typename Log::value_type& record,
 		std::size_t capacity ) noexcept
 	{
-		try {
-			log.push_back( record );
-			while( log.size() > capacity ) log.pop_front();
-		}
-		catch( ... ) {
-			log.clear();
-		}
+		static_assert(noexcept(log.clear()));
+		// Revision advancement has already happened. On failure discard the
+		// entire history so CollectTextEdits can never publish a partial delta.
+		const bool appended = platform::foundation::CallbackBoundary::Try([&] {
+			log.push_back(record);
+			while (log.size() > capacity) log.pop_front();
+		});
+		if (!appended) log.clear();
 	}
 	//! CollectTextEdits の抜け判定: 空、または先頭記録が `sinceRevision+1`
 	//! より新しいログからは差分を再構成できない。
@@ -164,7 +177,6 @@ protected:
 	// -- -- チェーン関数 -- -- // 2007.10.11 kobake 作成
 	void _PushBottom(CDocLine* pDocLineNew);             //!< 最下部に挿入
 	void _InsertBeforePos(CDocLine* pDocLineNew, CDocLine* pPos); //!< pPosの直前に挿入
-	void _InsertAfterPos(CDocLine* pDocLineNew, CDocLine* pPos); //!< pPosの直後に挿入
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                        メンバ変数                           //
@@ -180,11 +192,9 @@ private:
 	std::deque<DocTextEdit>	m_textEditLog;	//!< 上限64件
 	bool					m_inDocMutation = false;	//!< ScopedDocMutation の生存中だけ true
 
-public:
-	//$$ kobake注: 以下、絶対に切り離したい（最低切り離せなくても、変数の意味をコメントで明確に記すべき）変数群
-	mutable CDocLine*	m_pDocLineCurrent;	//!< 順アクセス時の現在位置
-	mutable CLogicInt	m_nPrevReferLine;
-	mutable CDocLine*	m_pCodePrevRefer;
+	// 行リストごとに検索起点と順送り位置を所有し、復元時はリストと一緒に交換する。
+	class ReadCursor;
+	std::unique_ptr<ReadCursor> m_cursor;
 
 	DISALLOW_COPY_AND_ASSIGN(CDocLineMgr);
 };

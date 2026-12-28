@@ -30,8 +30,8 @@ const WCHAR* CFormatManager::MyGetDateFormat( const SYSTEMTIME& systime, WCHAR* 
 		systime,
 		pszDest,
 		nDestLen,
-		m_pShareData->m_Common.m_sFormat.m_nDateFormatType,
-		m_pShareData->m_Common.m_sFormat.m_szDateFormat
+		m_pShareData->CommonSettings().m_sFormat.m_nDateFormatType,
+		m_pShareData->CommonSettings().m_sFormat.m_szDateFormat
 	);
 }
 
@@ -63,8 +63,8 @@ const WCHAR* CFormatManager::MyGetTimeFormat( const SYSTEMTIME& systime, WCHAR* 
 		systime,
 		pszDest,
 		nDestLen,
-		m_pShareData->m_Common.m_sFormat.m_nTimeFormatType,
-		m_pShareData->m_Common.m_sFormat.m_szTimeFormat
+		m_pShareData->CommonSettings().m_sFormat.m_nTimeFormatType,
+		m_pShareData->CommonSettings().m_sFormat.m_szTimeFormat
 	);
 }
 

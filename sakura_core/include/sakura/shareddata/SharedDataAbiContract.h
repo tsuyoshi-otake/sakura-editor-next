@@ -73,19 +73,19 @@ private:
 //! Do not update these values to hide an accidental mapping-layout drift.
 [[nodiscard]] constexpr SharedDataAbiLayout FrozenSharedDataAbiLayout() noexcept
 {
-#if INTPTR_MAX == INT64_MAX
-	return { 3241904, 8, 0, 4, 8, 16, 148352, 148368, 422824, 422840, 423360,
-		423880, 555084, 555148, 559148, 559152, 2659404, 2659408, 2739052,
-		2755372, 2781324, 2781328, 2935432, 2952656, 3241364, 3241368,
-		3241372, 3241892, 3241896 };
-#elif INTPTR_MAX == INT32_MAX
-	return { 3240448, 4, 0, 4, 8, 16, 148348, 148360, 421784, 421792, 422312,
-		422832, 554036, 554100, 558100, 558104, 2658356, 2658360, 2738004,
-		2754324, 2780276, 2780280, 2934384, 2951204, 3239912, 3239916,
-		3239920, 3240440, 3240444 };
-#else
-#error DLLSHAREDATA ABI is only frozen for 32-bit and 64-bit Windows targets.
-#endif
+	static_assert(INTPTR_MAX == INT64_MAX || INTPTR_MAX == INT32_MAX,
+		"DLLSHAREDATA ABI is only frozen for 32-bit and 64-bit Windows targets.");
+	if constexpr (INTPTR_MAX == INT64_MAX) {
+		return { 3241904, 8, 0, 4, 8, 16, 148352, 148368, 422824, 422840, 423360,
+			423880, 555084, 555148, 559148, 559152, 2659404, 2659408, 2739052,
+			2755372, 2781324, 2781328, 2935432, 2952656, 3241364, 3241368,
+			3241372, 3241892, 3241896 };
+	} else {
+		return { 3240448, 4, 0, 4, 8, 16, 148348, 148360, 421784, 421792, 422312,
+			422832, 554036, 554100, 558100, 558104, 2658356, 2658360, 2738004,
+			2754324, 2780276, 2780280, 2934384, 2951204, 3239912, 3239916,
+			3239920, 3240440, 3240444 };
+	}
 }
 
 [[nodiscard]] constexpr bool MatchesFrozenSharedDataAbiLayout(const SharedDataAbiLayout& actual) noexcept

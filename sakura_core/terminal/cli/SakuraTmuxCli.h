@@ -17,6 +17,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace terminal::cli {
@@ -29,15 +30,24 @@ inline constexpr std::chrono::milliseconds kSakuraTmuxDefaultOperationTimeout =
 inline constexpr std::chrono::milliseconds kSakuraTmuxMaximumOperationTimeout =
 	std::chrono::seconds(30);
 
-struct SakuraTmuxEnvironment final {
-	std::wstring endpoint;
-	std::wstring target;
-	std::wstring capability;
+class SakuraTmuxEnvironment final {
+public:
+	SakuraTmuxEnvironment() = default;
+	SakuraTmuxEnvironment(std::wstring endpoint, std::wstring target, std::wstring capability) noexcept
+		: m_endpoint(std::move(endpoint)), m_target(std::move(target)), m_capability(std::move(capability)) {}
 
 	[[nodiscard]] bool IsComplete() const noexcept
 	{
-		return !endpoint.empty() && !target.empty() && !capability.empty();
+		return !m_endpoint.empty() && !m_target.empty() && !m_capability.empty();
 	}
+	[[nodiscard]] const std::wstring& Endpoint() const noexcept { return m_endpoint; }
+	[[nodiscard]] const std::wstring& Target() const noexcept { return m_target; }
+	[[nodiscard]] const std::wstring& Capability() const noexcept { return m_capability; }
+
+private:
+	std::wstring m_endpoint;
+	std::wstring m_target;
+	std::wstring m_capability;
 };
 
 //! Narrow bridge seam used by the pure CLI core and by standalone tests.

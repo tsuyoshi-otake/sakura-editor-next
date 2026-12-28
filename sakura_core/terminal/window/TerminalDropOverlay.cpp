@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "terminal/window/TerminalDropOverlay.h"
+#include "cxx/WindowMessage.hpp"
+#include "TerminalDropOverlay.h"
 
 namespace terminal {
 
@@ -13,7 +14,7 @@ namespace {
 
 constexpr wchar_t kTerminalDropOverlayClass[] = L"SakuraTerminalDropOverlay";
 
-LRESULT CALLBACK DropOverlayProc( HWND window, UINT message, WPARAM wParam, LPARAM lParam )
+LRESULT CALLBACK DropOverlayProc( cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 {
 	switch( message ) {
 	case WM_NCHITTEST:
@@ -57,15 +58,15 @@ TerminalDropOverlay::~TerminalDropOverlay()
 	Destroy();
 }
 
-bool TerminalDropOverlay::Show( HWND anchor, HINSTANCE instance, const RECT& screenRect, theme::ThemeColor color )
+bool TerminalDropOverlay::Show( cxx::WindowMessage::Handle anchor, HINSTANCE instance, const RECT& screenRect, theme::ThemeColor color )
 {
-	if( screenRect.right <= screenRect.left || screenRect.bottom <= screenRect.top || color.alpha == 0 ) {
+	if( screenRect.right <= screenRect.left || screenRect.bottom <= screenRect.top || color.Alpha() == 0 ) {
 		Hide();
 		return true;
 	}
 	if( !m_window ) {
 		if( !anchor || !EnsureDropOverlayClass(instance) ) return false;
-		const HWND owner = ::GetAncestor(anchor, GA_ROOT);
+		const auto owner = ::GetAncestor(anchor, GA_ROOT);
 		m_window = ::CreateWindowExW(
 			WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
 			kTerminalDropOverlayClass, L"", WS_POPUP, 0, 0, 0, 0, owner, nullptr, instance, nullptr);
@@ -79,8 +80,8 @@ bool TerminalDropOverlay::Show( HWND anchor, HINSTANCE instance, const RECT& scr
 		::SetWindowLongPtrW(m_window, GWLP_USERDATA, static_cast<LONG_PTR>(rgb));
 		::InvalidateRect(m_window, nullptr, TRUE);
 	}
-	if( color.alpha != m_alpha ) {
-		m_alpha = color.alpha;
+	if( color.Alpha() != m_alpha ) {
+		m_alpha = color.Alpha();
 		::SetLayeredWindowAttributes(m_window, 0, m_alpha, LWA_ALPHA);
 	}
 	if( ::EqualRect(&m_shown, &screenRect) != FALSE && IsVisible() ) return true;
@@ -109,14 +110,9 @@ bool TerminalDropOverlay::IsVisible() const noexcept
 	return m_window && ::IsWindowVisible(m_window) != FALSE;
 }
 
-HWND TerminalDropOverlay::GetHwnd() const noexcept
+cxx::WindowMessage::Handle TerminalDropOverlay::GetHwnd() const noexcept
 {
 	return m_window;
-}
-
-RECT TerminalDropOverlay::ShownRect() const noexcept
-{
-	return m_shown;
 }
 
 } // namespace terminal

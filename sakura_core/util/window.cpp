@@ -5,10 +5,11 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "env/CSakuraEnvironment.h"
+#include "CSelectLang.h"
 #include <limits.h>
+#include <limits>
 #include "window.h"
 #include <sstream>
 #include "apiwrap/StdApi.h"
@@ -32,7 +33,7 @@
 CDPI::CDPI() noexcept
 {
 	using MemDcHolder = cxx::ResourceHolder<&::DeleteDC>;
-	MemDcHolder hDC = ::CreateCompatibleDC(nullptr);
+	MemDcHolder hDC{ ::CreateCompatibleDC(nullptr) };
 
 	m_DpiX = ::GetDeviceCaps(hDC, LOGPIXELSX);
 	m_DpiY = ::GetDeviceCaps(hDC, LOGPIXELSY);
@@ -76,48 +77,31 @@ LONG DpiPixelsToPoints(LONG px, LONG ptMag) { return CDPI::Instance().PixelsToPo
 	@date 2007.10.22 ryoji フラグ値としてGA_ROOTOWNER2（本関数固有）を追加
 	@date 2008.04.09 ryoji GA_ROOTOWNER2 は可能な限り祖先を遡るように動作修正
 */
-HWND MyGetAncestor( HWND hWnd, UINT gaFlags )
+cxx::WindowMessage::Handle MyGetAncestor( cxx::WindowMessage::Handle hWnd, UINT gaFlags )
 {
-	HWND hwndAncestor;
-	HWND hwndDesktop = ::GetDesktopWindow();
-	HWND hwndWk;
-
-	if( hWnd == hwndDesktop )
-		return nullptr;
-
-	switch( gaFlags )
-	{
-	case GA_PARENT:	// 親ウィンドウを返す（オーナーは返さない）
-		hwndAncestor = ( (DWORD)::GetWindowLongPtr( hWnd, GWL_STYLE ) & WS_CHILD )? ::GetParent( hWnd ): hwndDesktop;
+	const auto desktop = ::GetDesktopWindow();
+	if (hWnd == desktop) return nullptr;
+	const auto isChild = [](cxx::WindowMessage::Handle window) {
+		return (::GetWindowLongPtr(window, GWL_STYLE) & WS_CHILD) != 0;
+	};
+	auto hwndAncestor = hWnd;
+	switch (gaFlags) {
+	case GA_PARENT:
+		return isChild(hWnd) ? ::GetParent(hWnd) : desktop;
+	case GA_ROOT:
+		while (isChild(hwndAncestor)) hwndAncestor = ::GetParent(hwndAncestor);
 		break;
-
-	case GA_ROOT:	// 親子関係を遡って直近上位のトップレベルウィンドウを返す
-		hwndAncestor = hWnd;
-		while( (DWORD)::GetWindowLongPtr( hwndAncestor, GWL_STYLE ) & WS_CHILD )
-			hwndAncestor = ::GetParent( hwndAncestor );
+	case GA_ROOTOWNER:
+	case GA_ROOTOWNER2:
+		for (;;) {
+			auto parent = ::GetParent(hwndAncestor);
+			if (!parent && gaFlags == GA_ROOTOWNER2) parent = ::GetWindow(hwndAncestor, GW_OWNER);
+			if (!parent || parent == hwndAncestor) break;
+			hwndAncestor = parent;
+		}
 		break;
-
-	case GA_ROOTOWNER:	// 親子関係と所有関係をGetParent()で遡って所有されていないトップレベルウィンドウを返す
-		hwndWk = hWnd;
-		do{
-			hwndAncestor = hwndWk;
-			hwndWk = ::GetParent( hwndAncestor );
-		}while( hwndWk != nullptr );
-		break;
-
-	case GA_ROOTOWNER2:	// 所有関係をGetWindow()で遡って所有されていないトップレベルウィンドウを返す
-		hwndWk = hWnd;
-		do{
-			hwndAncestor = hwndWk;
-			hwndWk = ::GetParent( hwndAncestor );
-			if( hwndWk == nullptr )
-				hwndWk = ::GetWindow( hwndAncestor, GW_OWNER );
-		}while( hwndWk != nullptr );
-		break;
-
 	default:
-		hwndAncestor = nullptr;
-		break;
+		return nullptr;
 	}
 
 	return hwndAncestor;
@@ -129,7 +113,7 @@ HWND MyGetAncestor( HWND hWnd, UINT gaFlags )
 
 	@date 2003.07.04 genta 一回の呼び出しで複数メッセージを処理するように
 */
-BOOL BlockingHook( HWND hwndDlgCancel )
+BOOL BlockingHook( cxx::WindowMessage::Handle hwndDlgCancel )
 {
 	MSG		msg;
 	BOOL	ret;
@@ -151,33 +135,23 @@ BOOL BlockingHook( HWND hwndDlgCancel )
 	@date 2007.11.07 ryoji 対象がdisableのときは最近のポップアップをフォアグラウンド化する．
 		（モーダルダイアログやメッセージボックスを表示しているようなとき）
 */
-void ActivateFrameWindow( HWND hwnd )
+void ActivateFrameWindow( cxx::WindowMessage::Handle hwnd )
 {
 	// 編集ウィンドウでタブまとめ表示の場合は表示位置を復元する
-	DLLSHAREDATA* pShareData = &GetDllShareData();
-	if( pShareData->m_Common.m_sTabBar.m_bDispTabWnd && !pShareData->m_Common.m_sTabBar.m_bDispTabWndMultiWin ) {
-		if( IsSakuraMainWindow( hwnd ) ){
-			if( pShareData->m_sFlags.m_bEditWndChanging )
-				return;	// 切替の最中(busy)は要求を無視する
-			pShareData->m_sFlags.m_bEditWndChanging = TRUE;	// 編集ウィンドウ切替中ON	2007.04.03 ryoji
+	const auto data = legacy::shareddata::RequireSharedDataCapabilities();
+	const bool adjust = data.Settings().GroupsTabsInOneWindow() && IsSakuraMainWindow(hwnd);
+	if (adjust) {
+		if (data.Macro().Snapshot().IsEditWindowChanging()) return;
+		data.MacroWriter().SetEditWindowChanging(true);
 
-			// 対象ウィンドウのスレッドに位置合わせを依頼する	// 2007.04.03 ryoji
-			DWORD_PTR dwResult;
-			::SendMessageTimeout(
-				hwnd,
-				MYWM_TAB_WINDOW_NOTIFY,
-				TWNT_WNDPL_ADJUST,
-				(LPARAM)nullptr,
-				SMTO_ABORTIFHUNG | SMTO_BLOCK,
-				10000,
-				&dwResult
-			);
-		}
+		// The receiving UI thread adjusts the placement before activation.
+		DWORD_PTR result{};
+		::SendMessageTimeout(hwnd, MYWM_TAB_WINDOW_NOTIFY, TWNT_WNDPL_ADJUST,
+			0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 10000, &result);
 	}
 
 	// 対象がdisableのときは最近のポップアップをフォアグラウンド化する
-	HWND hwndActivate;
-	hwndActivate = ::IsWindowEnabled( hwnd )? hwnd: ::GetLastActivePopup( hwnd );
+	const auto hwndActivate = ::IsWindowEnabled( hwnd )? hwnd: ::GetLastActivePopup( hwnd );
 	if( ::IsIconic( hwnd ) ){
 		::ShowWindow( hwnd, SW_RESTORE );
 	}
@@ -190,10 +164,8 @@ void ActivateFrameWindow( HWND hwnd )
 	::SetForegroundWindow( hwndActivate );
 	::BringWindowToTop( hwndActivate );
 
-	if( pShareData )
-		pShareData->m_sFlags.m_bEditWndChanging = FALSE;	// 編集ウィンドウ切替中OFF	2007.04.03 ryoji
-
-	return;
+	// A nested activation of a popup must not release the outer tab switch.
+	if (adjust) data.MacroWriter().SetEditWindowChanging(false);
 }
 
 /*!
@@ -214,7 +186,7 @@ namespace apiwrap {
  * 
  * @note BS_AUTOCHECKBOX か BS_AUTORADIOBUTTON を付与しておくこと。
  */
-void CheckDlgButton(HWND hDlg, int nIDButton, bool bCheck)
+void CheckDlgButton(cxx::WindowMessage::Handle hDlg, int nIDButton, bool bCheck)
 {
 	const auto uCheck = bCheck ? BST_CHECKED : BST_UNCHECKED;
 	::CheckDlgButton(hDlg,nIDButton, uCheck);
@@ -223,7 +195,7 @@ void CheckDlgButton(HWND hDlg, int nIDButton, bool bCheck)
 /*!
  * @brief コントロールの有効／無効を切り替える
  */
-bool EnableDlgItem(HWND hWndDlg, int nIDDlgItem, bool nEnable)
+bool EnableDlgItem(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, bool nEnable)
 {
 	bool ret = false;
 	if (const auto hWndCtl = ::GetDlgItem(hWndDlg, nIDDlgItem)) {
@@ -235,52 +207,43 @@ bool EnableDlgItem(HWND hWndDlg, int nIDDlgItem, bool nEnable)
 /*!
  * @brief ダイアログボックス項目のテキストを取得する
  */
-SGetTextResult GetDlgItemTextW(HWND hWndDlg, int nIDDlgItem)
+static std::optional<int> DialogTextLength(cxx::WindowMessage::Handle dialog, int id)
 {
-	// コントロールが存在しない場合は失敗とする
-	if (!::GetDlgItem(hWndDlg, nIDDlgItem)) return SGetTextResult{};
+	const auto item = ::GetDlgItem(dialog, id);
+	if (!item) return std::nullopt;
+	const auto length = cxx::WindowMessage::Send(item, WM_GETTEXTLENGTH);
+	if (length < 0 || length >= (std::numeric_limits<int>::max)()) return std::nullopt;
+	return static_cast<int>(length);
+}
 
-	// 必要な文字数を確認する
-	const auto cchRequired = static_cast<int>(::SendDlgItemMessageW(hWndDlg, nIDDlgItem, WM_GETTEXTLENGTH, 0L, 0L));
-	if (!cchRequired) return SGetTextResult{ std::wstring() };
+SGetTextResult GetDlgItemTextW(cxx::WindowMessage::Handle dialog, int id)
+{
+	const auto length = DialogTextLength(dialog, id);
+	if (!length) return {};
+	if (!*length) return SGetTextResult{ std::wstring{} };
 
-	// バッファを確保する
-	std::wstring buffer(cchRequired, L'\0');
-
-	// 文字列を取得する
-	const auto actualCopied = ::GetDlgItemTextW(hWndDlg, nIDDlgItem, std::data(buffer), cchRequired + 1);
-	buffer.resize(actualCopied);
-
-	// バッファを所有権ごと呼出元に返す
+	std::wstring buffer(static_cast<std::size_t>(*length) + 1, L'\0');
+	const auto copied = ::GetDlgItemTextW(dialog, id, buffer.data(), *length + 1);
+	if (copied > static_cast<UINT>(*length)) return {};
+	buffer.resize(copied);
 	return SGetTextResult{ std::move(buffer) };
 }
 
-/*!
- * @brief ダイアログボックス項目のテキストを取得する
- */
-SGetTextResult	GetDlgItemTextW(HWND hWndDlg, int nIDDlgItem, std::span<WCHAR> buffer)
+SGetTextResult GetDlgItemTextW(cxx::WindowMessage::Handle dialog, int id, std::span<WCHAR> buffer)
 {
-	// コントロールが存在しない場合は失敗とする
-	if (!::GetDlgItem(hWndDlg, nIDDlgItem)) return SGetTextResult{};
-
-	// 必要な文字数を確認する
-	const auto cchRequired = static_cast<int>(::SendDlgItemMessageW(hWndDlg, nIDDlgItem, WM_GETTEXTLENGTH, 0L, 0L));
-	if (!cchRequired) return SGetTextResult{ std::wstring() };
-
-	// バッファが足りない場合は失敗とする
-	if (std::ssize(buffer) <= cchRequired) return SGetTextResult{};
-
-	// 文字列を取得する
-	const auto actualCopied = ::GetDlgItemTextW(hWndDlg, nIDDlgItem, std::data(buffer), static_cast<int>(std::ssize(buffer)));
-
-	// バッファ参照を呼出元に返す
-	return SGetTextResult{ std::wstring_view(std::data(buffer), actualCopied) };
+	const auto length = DialogTextLength(dialog, id);
+	if (!length) return {};
+	if (!*length) return SGetTextResult{ std::wstring{} };
+	if (std::ssize(buffer) <= *length) return {};
+	const auto capacity = std::min<std::size_t>(buffer.size(), (std::numeric_limits<int>::max)());
+	const auto copied = ::GetDlgItemTextW(dialog, id, buffer.data(), static_cast<int>(capacity));
+	return SGetTextResult::Borrow(buffer, copied);
 }
 
 /*!
  * @brief トラックバーの現在位置を取得する
  */
-WORD GetTrackBarPos(HWND hWndDlg, int nIDDlgItem)
+WORD GetTrackBarPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem)
 {
 	return WORD(::SendDlgItemMessageW(hWndDlg, nIDDlgItem, TBM_GETPOS, 0L, 0L));
 }
@@ -288,7 +251,7 @@ WORD GetTrackBarPos(HWND hWndDlg, int nIDDlgItem)
 /*!
  * @brief アップダウンコントロールの現在位置を取得する
  */
-int GetUpDownPos(HWND hWndDlg, int nIDDlgItem)
+int GetUpDownPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem)
 {
 	return int(::SendDlgItemMessageW(hWndDlg, nIDDlgItem, UDM_GETPOS, 0L, 0L));
 }
@@ -300,7 +263,7 @@ int GetUpDownPos(HWND hWndDlg, int nIDDlgItem)
  *
  * @note BS_AUTOCHECKBOX か BS_AUTORADIOBUTTON を付与しておくこと。
  */
-bool IsDlgButtonChecked(HWND hDlg, int nIDButton)
+bool IsDlgButtonChecked(cxx::WindowMessage::Handle hDlg, int nIDButton)
 {
 	const auto uChecked = ::IsDlgButtonChecked(hDlg, nIDButton);
 	return uChecked & BST_CHECKED;
@@ -309,7 +272,7 @@ bool IsDlgButtonChecked(HWND hDlg, int nIDButton)
 /*!
  * @brief コントロールの有効かどうか調べる
  */
-bool IsDlgItemEnabled(HWND hWndDlg, int nIDDlgItem)
+bool IsDlgItemEnabled(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem)
 {
 	bool ret = false;
 	if (const auto hWndCtl = ::GetDlgItem(hWndDlg, nIDDlgItem)) {
@@ -321,28 +284,30 @@ bool IsDlgItemEnabled(HWND hWndDlg, int nIDDlgItem)
 /*!
  * @brief ダイアログボックス項目のテキストを設定する
  */
-bool SetDlgItemTextW(HWND hWndDlg, int nIDDlgItem, std::wstring_view text)
+bool SetDlgItemTextW(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, std::wstring_view text)
 {
 	// コントロールが存在しない場合は失敗とする
 	if (!::GetDlgItem(hWndDlg, nIDDlgItem)) return false;
 
-	return ::SetDlgItemTextW(hWndDlg, nIDDlgItem, std::data(text));
+	// Win32 requires a terminator. The view may be a prefix of a longer string.
+	const std::wstring terminated(text);
+	return ::SetDlgItemTextW(hWndDlg, nIDDlgItem, terminated.c_str()) != FALSE;
 }
 
 /*!
  * @brief トラックバーの現在位置を変更する
  */
-void SetTrackBarPos(HWND hWndDlg, int nIDDlgItem, WORD pos, bool bRedraw)
+void SetTrackBarPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, WORD pos, bool bRedraw)
 {
-	::SendDlgItemMessageW(hWndDlg, nIDDlgItem, TBM_SETPOS, WPARAM(bRedraw), LPARAM(pos));
+	::SendDlgItemMessageW(hWndDlg, nIDDlgItem, TBM_SETPOS, cxx::WindowMessage::ToWord(bRedraw), cxx::WindowMessage::ToLong(pos));
 }
 
 /*!
  * @brief アップダウンコントロールの現在位置を変更する
  */
-void SetUpDownPos(HWND hWndDlg, int nIDDlgItem, WORD pos)
+void SetUpDownPos(cxx::WindowMessage::Handle hWndDlg, int nIDDlgItem, WORD pos)
 {
-	::SendDlgItemMessageW(hWndDlg, nIDDlgItem, UDM_SETPOS, 0L, LPARAM(pos));
+	::SendDlgItemMessageW(hWndDlg, nIDDlgItem, UDM_SETPOS, 0L, cxx::WindowMessage::ToLong(pos));
 }
 
 } // namespace apiwrap
@@ -350,7 +315,7 @@ void SetUpDownPos(HWND hWndDlg, int nIDDlgItem, WORD pos)
 /*!
  * @brief コントロールに設定されたフォントで初期化する
  */
-CTextWidthCalc::CTextWidthCalc(HWND hParent, int nID)
+CTextWidthCalc::CTextWidthCalc(cxx::WindowMessage::Handle hParent, int nID)
 	: CTextWidthCalc(::GetDlgItem(hParent, nID))
 {
 }
@@ -358,7 +323,7 @@ CTextWidthCalc::CTextWidthCalc(HWND hParent, int nID)
 /*!
  * @brief ウインドウに設定されたフォントで初期化する
  */
-CTextWidthCalc::CTextWidthCalc(HWND hWnd)
+CTextWidthCalc::CTextWidthCalc(cxx::WindowMessage::Handle hWnd)
 	: CTextWidthCalc(GetWindowFont(hWnd))
 {
 }
@@ -367,7 +332,7 @@ CTextWidthCalc::CTextWidthCalc(HWND hWnd)
  * @brief 指定したフォントで初期化する
  */
 CTextWidthCalc::CTextWidthCalc(HFONT font)
-	: CTextWidthCalc(HDC(nullptr))
+	: CTextWidthCalc(static_cast<HDC>(nullptr))
 {
 	if (LOGFONT lf{}; ::GetObjectW(font, sizeof(lf), &lf)) {
 		hFont = ::CreateFontIndirectW(&lf);
@@ -438,6 +403,7 @@ CFontAutoDeleter::CFontAutoDeleter(const Me& other)
 
 CFontAutoDeleter& CFontAutoDeleter::operator = (const Me& other)
 {
+	if (this == &other) return *this;
 	Clear();
 
 	if (const auto& hFont = other.m_hFont) {
@@ -474,15 +440,9 @@ void CFontAutoDeleter::Clear() noexcept
 	m_hFont = nullptr;
 }
 
-void CFontAutoDeleter::SetFont(
-	const HFONT& hFontOld [[maybe_unused]],
-	const HFONT& hFont,
-	const HWND& hWnd [[maybe_unused]]
-)
+void CFontAutoDeleter::Adopt(HFONT font) noexcept
 {
-	Clear();
-
-	m_hFont = hFont;
+	if (font != m_hFont.get()) m_hFont = font;
 }
 
 /*! ウィンドウのリリース(WM_DESTROY用)
@@ -542,10 +502,10 @@ HFONT GetSystemBasedFont( LONG nLogicalHeight )
 	@param[in]	hwnd	設定先のウィンドウハンドル
 	@param[in]	hFont	フォントハンドル
 */
-BOOL CALLBACK SetFontRecursiveProc( HWND hwnd, LPARAM hFont )
+BOOL CALLBACK SetFontRecursiveProc( cxx::WindowMessage::Handle hwnd, cxx::WindowMessage::Long hFont )
 {
-	SendMessageAny( hwnd, WM_SETFONT, (WPARAM)hFont, (LPARAM)FALSE );
-	EnumChildWindows( hwnd, SetFontRecursiveProc, (LPARAM)hFont );
+	// EnumChildWindows already enumerates descendants at every depth.
+	cxx::WindowMessage::Send<void>(hwnd, WM_SETFONT, hFont, FALSE);
 	return TRUE;
 }
 
@@ -554,10 +514,11 @@ BOOL CALLBACK SetFontRecursiveProc( HWND hwnd, LPARAM hFont )
 	@param[in]	hwnd	設定先のウィンドウハンドル
 	@param[in]	hFont	フォントハンドル
 */
-void SetFontRecursive( HWND hwnd, HFONT hFont )
+void SetFontRecursive( cxx::WindowMessage::Handle hwnd, HFONT hFont )
 {
-	SendMessageAny( hwnd, WM_SETFONT, (WPARAM)hFont, (LPARAM)FALSE );
-	EnumChildWindows( hwnd, SetFontRecursiveProc, (LPARAM)hFont );
+	if (!hwnd) return;
+	cxx::WindowMessage::Send<void>(hwnd, WM_SETFONT, hFont, FALSE);
+	::EnumChildWindows(hwnd, SetFontRecursiveProc, cxx::WindowMessage::ToLong(hFont));
 }
 
 /*!
@@ -566,9 +527,9 @@ void SetFontRecursive( HWND hwnd, HFONT hFont )
 	@param[in]	force		強制設定有無(TRUE:必ず設定 FALSE:日本語の場合は設定しそれ以外では設定しない)
 	@return		ダイアログボックスに設定されたフォントハンドル(破棄禁止)
 */
-HFONT UpdateDialogFont( HWND hwnd, BOOL force )
+HFONT UpdateDialogFont( cxx::WindowMessage::Handle hwnd, BOOL force )
 {
-	HFONT hFontDialog = (HFONT)::SendMessageAny( hwnd, WM_GETFONT, 0, (LPARAM)nullptr );
+	auto hFontDialog = cxx::WindowMessage::Send<HFONT>(hwnd, WM_GETFONT);
 
 	if( !force && wcsncmp_literal( CSelectLang::getDefaultLangString(), _T("Japanese") ) != 0 ){
 		return hFontDialog;

@@ -47,16 +47,11 @@ CDlgTagsMake::CDlgTagsMake()
 }
 
 /* モーダルダイアログの表示 */
-int CDlgTagsMake::DoModal(
-	HINSTANCE		hInstance,
-	HWND			hwndParent,
-	LPARAM			lParam,
-	const WCHAR*	pszPath		//パス
-)
+int CDlgTagsMake::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const WCHAR* pszPath)
 {
 	wcscpy( m_szPath, pszPath );
 
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_TAG_MAKE, lParam );
+	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_TAG_MAKE );
 }
 
 BOOL CDlgTagsMake::OnBnClicked( int wID )
@@ -69,13 +64,13 @@ BOOL CDlgTagsMake::OnBnClicked( int wID )
 		return TRUE;
 
 	case IDC_BUTTON_TAG_MAKE_REF:	/* 参照 */
-		SelectFolder( GetHwnd() );
+		SelectFolder();
 		return TRUE;
 
 	case IDC_BUTTON_FOLDER_UP:
 		{
 			WCHAR szDir[_MAX_PATH];
-			HWND hwnd = GetItemHwnd( IDC_EDIT_TAG_MAKE_FOLDER );
+			const auto hwnd = GetItemHwnd(IDC_EDIT_TAG_MAKE_FOLDER);
 			::GetWindowText( hwnd, szDir, int(std::size(szDir)) );
 			if( DirectoryUp( szDir ) ){
 				::SetWindowText( hwnd, szDir );
@@ -99,19 +94,15 @@ BOOL CDlgTagsMake::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-/*!
-	フォルダーを選択する
-	
-	@param hwndDlg [in] ダイアログボックスのウィンドウハンドル
-*/
-void CDlgTagsMake::SelectFolder( HWND hwndDlg )
+void CDlgTagsMake::SelectFolder()
 {
+	const auto hwndDlg = GetHwnd();
 	WCHAR	szPath[_MAX_PATH + 1];
 
 	/* フォルダー */
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_TAG_MAKE_FOLDER, szPath, _MAX_PATH );
 
-	if( SelectDir( hwndDlg, LS(STR_DLGTAGMAK_SELECTDIR), szPath, szPath ) )
+	if (SelectDir(hwndDlg, LS(STR_DLGTAGMAK_SELECTDIR), szPath, szPath) && GetHwnd() == hwndDlg)
 	{
 		//末尾に\\マークを追加する．
 		::PathAddBackslashW( szPath );
@@ -128,13 +119,13 @@ void CDlgTagsMake::SetData( void )
 	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_TAG_MAKE_FOLDER, m_szPath );
 
 	//オプション
-	m_nTagsOpt = m_pShareData->m_nTagsOpt;
+	m_nTagsOpt = m_pShareData->TagOptions();
 	if( m_nTagsOpt & 0x0001 ) ::CheckDlgButton( GetHwnd(), IDC_CHECK_TAG_MAKE_RECURSE, TRUE );
 
 	//コマンドライン
-	ApiWrap::Combo_LimitText( GetItemHwnd( IDC_EDIT_TAG_MAKE_CMDLINE ), int(std::size(m_pShareData->m_szTagsCmdLine)) );
-	wcscpy( m_szTagsCmdLine, m_pShareData->m_szTagsCmdLine );
-	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_TAG_MAKE_CMDLINE, m_pShareData->m_szTagsCmdLine );
+	ApiWrap::Combo_LimitText( GetItemHwnd( IDC_EDIT_TAG_MAKE_CMDLINE ), int(std::size(m_pShareData->TagCommandLine())) );
+	wcscpy( m_szTagsCmdLine, m_pShareData->TagCommandLine() );
+	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_TAG_MAKE_CMDLINE, m_pShareData->TagCommandLine() );
 
 	return;
 }
@@ -154,13 +145,10 @@ int CDlgTagsMake::GetData( void )
 	//CTAGSオプション
 	m_nTagsOpt = 0;
 	if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_TAG_MAKE_RECURSE ) == BST_CHECKED ) m_nTagsOpt |= 0x0001;
-	m_pShareData->m_nTagsOpt = m_nTagsOpt;
 
 	//コマンドライン
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_EDIT_TAG_MAKE_CMDLINE, m_szTagsCmdLine, int(std::size(m_szTagsCmdLine)) );
-	wcscpy( m_pShareData->m_szTagsCmdLine, m_szTagsCmdLine );
-
-	return TRUE;
+	return m_pShareData->SetTagOptions(m_nTagsOpt, m_szTagsCmdLine) ? TRUE : FALSE;
 }
 
 LPVOID CDlgTagsMake::GetHelpIdTable( void )

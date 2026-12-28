@@ -15,6 +15,9 @@
 #define SAKURA_CGREPENUMFILEBASE_6B85547E_13E4_4183_AE06_B4D6395ABC88_H_
 #pragma once
 
+#include <algorithm>
+#include <memory>
+#include <string>
 #include <vector>
 #include <windows.h>
 #include <string.h>
@@ -23,19 +26,24 @@
 #include "grep/CGrepEnumKeys.h"
 #include "util/string_ex.h"
 
-typedef std::pair< LPWSTR, DWORD > PairGrepEnumItem;
+typedef std::pair< std::wstring, DWORD > PairGrepEnumItem;
 typedef std::vector< PairGrepEnumItem > VPGrepEnumItem;
 
 class CGrepEnumOptions {
 public:
-	CGrepEnumOptions()
-		:m_bIgnoreHidden(false)
-		,m_bIgnoreReadOnly(false)
-		,m_bIgnoreSystem(false)
+	CGrepEnumOptions() = default;
+	CGrepEnumOptions(bool hidden, bool readOnly, bool system) noexcept
+		: m_excludedAttributes((hidden ? FILE_ATTRIBUTE_HIDDEN : 0)
+			| (readOnly ? FILE_ATTRIBUTE_READONLY : 0)
+			| (system ? FILE_ATTRIBUTE_SYSTEM : 0))
 	{}
-	bool	m_bIgnoreHidden;
-	bool	m_bIgnoreReadOnly;
-	bool	m_bIgnoreSystem;
+
+	bool Ignores(DWORD attributes) const noexcept {
+		return (attributes & m_excludedAttributes) != 0;
+	}
+
+private:
+	DWORD m_excludedAttributes = 0;
 };
 
 class CGrepEnumFileBase {
@@ -50,27 +58,16 @@ public:
 	Me& operator = (const Me&) = delete;
 	CGrepEnumFileBase(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	virtual ~CGrepEnumFileBase(){
-		ClearItems();
-	}
+	virtual ~CGrepEnumFileBase() = default;
 
-	void ClearItems( void ){
-		for( int i = 0; i < GetCount(); i++ ){
-			LPWSTR lp = m_vpItems[ i ].first;
-			m_vpItems[ i ].first = nullptr;
-			delete [] lp;
-		}
+	void ClearItems(){
 		m_vpItems.clear();
-		return;
 	}
 
-	BOOL IsExist( LPCWSTR lpFileName ){
-		for( int i = 0; i < GetCount(); i++ ){
-			if( wcscmp( m_vpItems[ i ].first, lpFileName ) == 0 ){
-				return TRUE;
-			}
-		}
-		return FALSE;
+	BOOL IsExist( LPCWSTR lpFileName ) const {
+		return std::ranges::any_of(m_vpItems, [lpFileName](const PairGrepEnumItem& item) {
+			return item.first == lpFileName;
+		}) ? TRUE : FALSE;
 	}
 
 	virtual BOOL IsValid( WIN32_FIND_DATA& w32fd, LPCWSTR pFile = nullptr ){
@@ -86,7 +83,7 @@ public:
 
 	LPCWSTR GetFileName( int i ){
 		if( i < 0 || i >= GetCount() ) return nullptr;
-		return m_vpItems[ i ].first;
+		return m_vpItems[i].first.c_str();
 	}
 
 	DWORD GetFileSizeLow( int i ){
@@ -94,75 +91,42 @@ public:
 		return m_vpItems[ i ].second;
 	}
 
-	int Enumerates( LPCWSTR lpBaseFolder, VGrepEnumKeys& vecKeys, CGrepEnumOptions& option, CGrepEnumFileBase* pExceptItems = nullptr ){
+	int Enumerates( LPCWSTR lpBaseFolder, const VGrepEnumKeys& vecKeys, const CGrepEnumOptions& option, CGrepEnumFileBase* pExceptItems = nullptr ){
 		int found = 0;
 
-		const auto cchBaseFolder = lpBaseFolder ? wcsnlen_s(lpBaseFolder, 4096 - 1) : 0; // FIXME: パス長の上限は暫定値。
-		for( int i = 0; i < (int)vecKeys.size(); i++ ){
-			const auto baseLen = cchBaseFolder;
-			LPWSTR lpPath = new WCHAR[ baseLen + wcslen( vecKeys[ i ] ) + 2 ];
-			if( nullptr == lpPath ) break;
-			wcscpy( lpPath, lpBaseFolder );
-			wcscpy( lpPath + baseLen, L"\\" );
-			wcscpy( lpPath + baseLen + 1, vecKeys[ i ] );
-			// vecKeys[ i ] ==> "subdir\*.h" 等の場合に後で(ファイル|フォルダー)名に "subdir\" を連結する
-			const WCHAR* keyDirYen = wcsrchr( vecKeys[ i ], L'\\' );
-			const WCHAR* keyDirSlash = wcsrchr( vecKeys[ i ], L'/' );
-			const WCHAR* keyDir;
-			if( keyDirYen == nullptr ){
-				keyDir = keyDirSlash;
-			}else if( keyDirSlash == nullptr ){
-				keyDir = keyDirYen;
-			}else if( keyDirYen < keyDirSlash ){
-				keyDir = keyDirSlash;
-			}else{
-				keyDir = keyDirYen;
-			}
-			const auto nKeyDirLen = keyDir ? keyDir - vecKeys[ i ] + 1 : 0;
+		if( !lpBaseFolder ) return 0;
+		const std::wstring base = std::wstring(lpBaseFolder) + L'\\';
+		for (const auto& key : vecKeys) {
+			const std::wstring pattern = base + key;
+			// 区切りがなければ対象はファイル名だけ。
+			const auto separator = key.find_last_of(L"\\/");
+			const auto nKeyDirLen = separator == std::wstring::npos ? 0 : separator + 1;
 
 			WIN32_FIND_DATA w32fd;
-			HANDLE handle = ::FindFirstFile( lpPath, &w32fd );
+			HANDLE handle = ::FindFirstFile( pattern.c_str(), &w32fd );
 			if( INVALID_HANDLE_VALUE != handle ){
+				const std::unique_ptr<void, decltype(&::FindClose)> search(handle, &::FindClose);
 				do{
-					if( !::PathMatchSpec(w32fd.cFileName, vecKeys[ i ] + nKeyDirLen) ){
+					if( !::PathMatchSpec(w32fd.cFileName, key.c_str() + nKeyDirLen) ){
 						continue;
 					}
-					if( option.m_bIgnoreHidden && (w32fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) ){
+					if (option.Ignores(w32fd.dwFileAttributes)) {
 						continue;
 					}
-					if( option.m_bIgnoreReadOnly && (w32fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ){
-						continue;
-					}
-					if( option.m_bIgnoreSystem && (w32fd.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) ){
-						continue;
-					}
-					LPWSTR lpName = new WCHAR[ nKeyDirLen + wcslen( w32fd.cFileName ) + 1 ];
-					wcsncpy( lpName, vecKeys[ i ], nKeyDirLen );
-					wcscpy( lpName + nKeyDirLen, w32fd.cFileName );
-					LPWSTR lpFullPath = new WCHAR[ baseLen + wcslen(lpName) + 2 ];
-					wcscpy( lpFullPath, lpBaseFolder );
-					wcscpy( lpFullPath + baseLen, L"\\" );
-					wcscpy( lpFullPath + baseLen + 1, lpName );
-					if( IsValid( w32fd, lpName ) ){
-						if( pExceptItems && pExceptItems->IsExist( lpFullPath ) ){
-						}else{
-							m_vpItems.emplace_back( lpName, w32fd.nFileSizeLow );
-							found++; // 2011.11.19
-							if( pExceptItems && nKeyDirLen ){
-								// フォルダーを含んだパスなら検索済みとして除外指定に追加する
-								pExceptItems->m_vpItems.emplace_back( lpFullPath, w32fd.nFileSizeLow );
-							}else{
-								delete [] lpFullPath;
-							}
-							continue;
+					std::wstring name(key, 0, nKeyDirLen);
+					name += w32fd.cFileName;
+					if( !IsValid(w32fd, name.c_str()) ) continue;
+					if( pExceptItems ){
+						auto fullPath = base + name;
+						if( pExceptItems->IsExist(fullPath.c_str()) ) continue;
+						if( nKeyDirLen ){
+							pExceptItems->m_vpItems.emplace_back(std::move(fullPath), w32fd.nFileSizeLow);
 						}
 					}
-					delete [] lpName;
-					delete [] lpFullPath;
-				}while( ::FindNextFile( handle, &w32fd ) );
-				::FindClose( handle );
+					m_vpItems.emplace_back(std::move(name), w32fd.nFileSizeLow);
+					++found;
+				}while( ::FindNextFile( search.get(), &w32fd ) );
 			}
-			delete [] lpPath;
 		}
 		return found;
 	}

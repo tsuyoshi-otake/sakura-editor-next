@@ -1,17 +1,23 @@
 /*! @file */
 #include "StdAfx.h"
 #include "terminal/PowerShellLocator.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cwctype>
 #include <future>
-#include <tuple>
+#include <iterator>
+#include <ranges>
+#include <system_error>
+#include <unordered_set>
 #include <windows.h>
 #include <winver.h>
 
 #include "platform/Windows11Platform.h"
+#include "platform/process/ChildProcessLaunch.h"
+#include "platform/process/InheritedHandleList.h"
 #include "platform/process/WindowsExecutableResolver.h"
 
 
@@ -32,7 +38,7 @@ std::wstring Lower( std::wstring value )
 
 bool IsLegacyPath( EPowerShellSource source, const std::wstring& path, const PowerShellVersion& version )
 {
-	if( source == EPowerShellSource::LegacySystem || version.major <= 5 ) return true;
+	if( source == EPowerShellSource::LegacySystem || version.Major() <= 5 ) return true;
 	const auto lower = Lower(path);
 	const auto slash = lower.find_last_of(L"\\/");
 	return lower.substr(slash == std::wstring::npos ? 0 : slash + 1) == L"powershell.exe";
@@ -78,134 +84,152 @@ std::wstring ReadAppPath( HKEY hive, const wchar_t* executable )
 
 std::optional<PowerShellVersion> PowerShellVersion::Parse( const std::wstring& text )
 {
-	PowerShellVersion result;
-	const auto firstDigit = std::find_if( text.begin(), text.end(), []( wchar_t c ) { return c >= L'0' && c <= L'9'; } );
-	if( firstDigit == text.end() ) return std::nullopt;
-	size_t position = static_cast<size_t>(firstDigit - text.begin());
-	unsigned int* fields[] = { &result.major, &result.minor, &result.patch, &result.revision };
-	for( unsigned int* field : fields ) {
-		if( position >= text.size() || !std::iswdigit(text[position]) ) break;
-		unsigned int value = 0;
-		while( position < text.size() && std::iswdigit(text[position]) ) {
-			value = value > 99999999 ? value : value * 10 + static_cast<unsigned int>(text[position++] - L'0');
+	const auto firstDigit = std::find_if(text.begin(), text.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+	if (firstDigit == text.end()) return std::nullopt;
+	auto position = static_cast<std::size_t>(firstDigit - text.begin());
+	std::array<unsigned int, 4> parts{};
+	for (auto& part : parts) {
+		if (position >= text.size() || !std::iswdigit(text[position])) break;
+		while (position < text.size() && std::iswdigit(text[position])) {
+			// Keep bounded numeric precision but always consume the whole field.
+			const auto digit = static_cast<unsigned int>(text[position++] - L'0');
+			if (part <= 99999999) part = part * 10 + digit;
 		}
-		*field = value;
-		if( position >= text.size() || text[position] != L'.' ) break;
+		if (position >= text.size() || text[position] != L'.') break;
 		++position;
 	}
-	result.preview = IsPreviewText(text);
-	return result;
+	return PowerShellVersion(parts[0], parts[1], parts[2], parts[3], IsPreviewText(text));
 }
 
-bool PowerShellVersion::operator<( const PowerShellVersion& other ) const
+PowerShellDiscoveryResult::PowerShellDiscoveryResult(std::vector<TerminalProfile> candidates)
+	: m_candidates(std::move(candidates))
 {
-	return std::tie(major, minor, patch, revision) < std::tie(other.major, other.minor, other.patch, other.revision);
+	// Group before sorting to retain the provider's input order for each
+	// channel, including aliases that have already been de-duplicated.
+	const auto preview = std::stable_partition(m_candidates.begin(), m_candidates.end(),
+		[](const auto& profile) { return profile.Channel() == TerminalChannel::Stable; });
+	const auto legacy = std::stable_partition(preview, m_candidates.end(),
+		[](const auto& profile) { return profile.Channel() == TerminalChannel::Preview; });
+	const auto newestFirst = [](const auto& left, const auto& right) { return right.Version() < left.Version(); };
+	std::sort(m_candidates.begin(), preview, newestFirst);
+	std::sort(preview, legacy, newestFirst);
+	std::sort(legacy, m_candidates.end(), newestFirst);
+
+	auto preferred = std::find_if(m_candidates.begin(), m_candidates.end(),
+		[](const auto& profile) { return profile.ExplicitlyConfigured(); });
+	if (preferred == m_candidates.end()) {
+		preferred = preview != m_candidates.begin() ? m_candidates.begin() : legacy;
+	}
+	m_defaultIndex = static_cast<std::size_t>(preferred - m_candidates.begin());
 }
 
 PowerShellLocator::PowerShellLocator( IPowerShellLocatorProvider& provider ) : m_provider(provider) {}
 
 PowerShellDiscoveryResult PowerShellLocator::Discover()
 {
-	struct DiscoveredPath {
-		EPowerShellSource source;
-		EPowerShellCandidateTrust trust;
-		std::wstring canonicalPath;
-		std::wstring dedupeKey;
-		PowerShellFileStamp stamp;
-		std::wstring versionText;
-		bool explicitlyConfigured = false;
-		bool needsProbe = false;
+	class DiscoveredPath final {
+	public:
+		DiscoveredPath(EPowerShellSource source, const PowerShellCandidatePath& origin,
+			std::wstring canonicalPath, std::wstring key, PowerShellFileStamp stamp,
+			IPowerShellLocatorProvider& provider, VersionCache& cache)
+			: m_source(source), m_explicit(origin.ExplicitlyConfigured()), m_path(std::move(canonicalPath)),
+			  m_key(std::move(key)), m_stamp(stamp)
+		{
+			// A missing version means a probe is outstanding. An empty string is
+			// a completed lookup with no usable version, including untrusted PATH.
+			const auto cached = cache.find(m_key);
+			if (cached != cache.end()) {
+				if (const auto* version = cached->second.VersionAt(m_stamp)) {
+					m_version = *version;
+					return;
+				}
+			}
+			auto productVersion = provider.GetProductVersion(m_path);
+			if (origin.AllowsVersionProbe() && (!productVersion || productVersion->empty())) return;
+			Complete(cache, std::move(productVersion));
+		}
+
+		void Complete(VersionCache& cache, std::optional<std::wstring> version)
+		{
+			m_version = std::move(version).value_or(L"");
+			cache.insert_or_assign(m_key, CacheValue(m_stamp, *m_version));
+		}
+
+		[[nodiscard]] bool NeedsProbe() const noexcept { return !m_version.has_value(); }
+		[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+		[[nodiscard]] std::optional<TerminalProfile> Profile() &&
+		{
+			if (!m_version) return std::nullopt;
+			const auto version = PowerShellVersion::Parse(*m_version);
+			if (!version) return std::nullopt;
+			const auto channel = IsLegacyPath(m_source, m_path, *version) ? TerminalChannel::Legacy
+				: (version->IsPreview() || IsPreviewText(m_path) ? TerminalChannel::Preview : TerminalChannel::Stable);
+			return TerminalProfile(std::move(m_path), *version, m_source, channel, m_explicit);
+		}
+
+	private:
+		EPowerShellSource m_source;
+		bool m_explicit;
+		std::wstring m_path;
+		std::wstring m_key;
+		PowerShellFileStamp m_stamp;
+		std::optional<std::wstring> m_version;
 	};
 
-	PowerShellDiscoveryResult result;
-	std::vector<PowerShellCandidate> stable, preview, legacy;
 	std::vector<DiscoveredPath> discovered;
-	std::unordered_map<std::wstring, bool> seen;
-	for( const auto source : kSourceOrder ) {
-		for( const auto& candidatePath : m_provider.GetCandidatePaths(source) ) {
-			if( seen.size() >= kCandidateLimit ) break;
-			const std::wstring canonicalPath = m_provider.CanonicalizePath(candidatePath.path);
-			const std::wstring dedupeKey = Lower(canonicalPath);
-			if( canonicalPath.empty() || !seen.emplace(dedupeKey, true).second ) continue;
-			if( !m_provider.IsAmd64Executable(canonicalPath) ) {
-				seen.erase(dedupeKey);
-				continue;
-			}
-			const auto stamp = m_provider.GetFileStamp(canonicalPath);
-			if( !stamp ) {
-				seen.erase(dedupeKey);
-				continue;
-			}
-			// UserProfile is intentionally first in kSourceOrder.  Therefore when
-			// an alias to the same canonical executable is found later, the
-			// surviving record retains this explicit-selection bit.
-			DiscoveredPath item{ source, candidatePath.trust, canonicalPath, dedupeKey, *stamp, L"",
-				candidatePath.trust == EPowerShellCandidateTrust::ExplicitConfiguration };
-			const auto cached = m_cache.find(dedupeKey);
-			if( cached != m_cache.end() && cached->second.stamp == *stamp ) {
-				item.versionText = cached->second.versionText;
-			} else {
-				auto productVersion = m_provider.GetProductVersion(canonicalPath);
-				item.versionText = productVersion.value_or(L"");
-				item.needsProbe = item.versionText.empty()
-					&& item.trust != EPowerShellCandidateTrust::AutoDiscoveredPath;
-				if( !item.needsProbe ) m_cache[dedupeKey] = { *stamp, item.versionText };
-			}
-			discovered.push_back(std::move(item));
+	std::unordered_set<std::wstring> seen;
+	for (const auto source : kSourceOrder) {
+		for (const auto& candidate : m_provider.GetCandidatePaths(source)) {
+			if (seen.size() >= kCandidateLimit) break;
+			auto path = m_provider.CanonicalizePath(candidate.Path());
+			auto key = Lower(path);
+			if (path.empty() || seen.contains(key) || !m_provider.IsAmd64Executable(path)) continue;
+			const auto stamp = m_provider.GetFileStamp(path);
+			if (!stamp) continue;
+			// Commit only valid paths. The explicit profile is visited before
+			// any installation alias, so its priority survives de-duplication.
+			seen.insert(key);
+			discovered.emplace_back(source, candidate, std::move(path), std::move(key), *stamp, m_provider, m_cache);
 		}
-		if( seen.size() >= kCandidateLimit ) break;
+		if (seen.size() >= kCandidateLimit) break;
 	}
 
 	std::vector<std::size_t> probeIndices;
-	for( std::size_t index = 0; index < discovered.size(); ++index ) {
-		if( discovered[index].needsProbe ) probeIndices.push_back(index);
-	}
+	std::ranges::copy_if(std::views::iota(std::size_t{}, discovered.size()), std::back_inserter(probeIndices),
+		[&discovered](std::size_t index) { return discovered[index].NeedsProbe(); });
 	for( std::size_t batch = 0; batch < probeIndices.size(); batch += kMaxConcurrentVersionProbes ) {
 		const std::size_t count = std::min<std::size_t>(kMaxConcurrentVersionProbes, probeIndices.size() - batch);
-		std::vector<std::future<std::optional<std::wstring>>> probes;
-		probes.reserve(count);
+		std::array<std::future<std::optional<std::wstring>>, kMaxConcurrentVersionProbes> probes;
 		for( std::size_t offset = 0; offset < count; ++offset ) {
-			const auto path = discovered[probeIndices[batch + offset]].canonicalPath;
-			probes.push_back(std::async(std::launch::async, [this, path] {
-				return m_provider.ProbeVersion(path, kVersionProbeTimeoutMs);
-			}));
+			const auto& path = discovered[probeIndices[batch + offset]].Path();
+			try {
+				probes[offset] = std::async(std::launch::async, [this, path] {
+					return m_provider.ProbeVersion(path, kVersionProbeTimeoutMs);
+				});
+			} catch( const std::system_error& ) {
+				// An unavailable worker leaves this slot empty for this discovery.
+				continue;
+			}
 		}
 		for( std::size_t offset = 0; offset < count; ++offset ) {
 			auto& item = discovered[probeIndices[batch + offset]];
-			try {
-				item.versionText = probes[offset].get().value_or(L"");
-			} catch( ... ) {
-				item.versionText.clear();
-			}
-			m_cache[item.dedupeKey] = { item.stamp, item.versionText };
+			if( !probes[offset].valid() ) continue;
+			// A provider exception is transient. Do not turn it into a permanent
+			// negative cache entry for this executable's unchanged file stamp.
+			std::optional<std::wstring> version;
+			if (!platform::foundation::CallbackBoundary::Try([&] {
+				version = probes[offset].get();
+			})) continue;
+			item.Complete(m_cache, std::move(version));
 		}
 	}
 
-	for( const auto& item : discovered ) {
-			const auto version = PowerShellVersion::Parse(item.versionText);
-			if( !version ) continue;
-			const bool isLegacy = IsLegacyPath(item.source, item.canonicalPath, *version);
-			const bool isPreview = version->preview || IsPreviewText(item.canonicalPath);
-			PowerShellCandidate candidate{ item.canonicalPath, *version, item.source,
-				isLegacy ? EPowerShellChannel::Legacy : (isPreview ? EPowerShellChannel::Preview : EPowerShellChannel::Stable),
-				item.explicitlyConfigured };
-			if( candidate.channel == EPowerShellChannel::Stable ) stable.push_back(candidate);
-			else if( candidate.channel == EPowerShellChannel::Preview ) preview.push_back(candidate);
-			else legacy.push_back(candidate);
+	std::vector<PowerShellCandidate> candidates;
+	candidates.reserve(discovered.size());
+	for (auto& item : discovered) {
+		if (auto profile = std::move(item).Profile()) candidates.push_back(std::move(*profile));
 	}
-	auto newestFirst = []( const PowerShellCandidate& left, const PowerShellCandidate& right ) { return right.version < left.version; };
-	std::sort(stable.begin(), stable.end(), newestFirst);
-	std::sort(preview.begin(), preview.end(), newestFirst);
-	std::sort(legacy.begin(), legacy.end(), newestFirst);
-	result.candidates.insert(result.candidates.end(), stable.begin(), stable.end());
-	result.candidates.insert(result.candidates.end(), preview.begin(), preview.end());
-	result.candidates.insert(result.candidates.end(), legacy.begin(), legacy.end());
-	const auto explicitProfile = std::find_if(result.candidates.begin(), result.candidates.end(),
-		[](const PowerShellCandidate& candidate) { return candidate.explicitlyConfigured; });
-	if( explicitProfile != result.candidates.end() ) result.defaultCandidate = *explicitProfile;
-	else if( !stable.empty() ) result.defaultCandidate = stable.front();
-	else if( !legacy.empty() ) result.defaultCandidate = legacy.front();
-	return result;
+	return PowerShellDiscoveryResult(std::move(candidates));
 }
 
 TerminalProfileCatalog::TerminalProfileCatalog( ITerminalProfileProvider& provider )
@@ -219,8 +243,8 @@ void TerminalProfileCatalog::EnsureDiscovered()
 	m_discovery = m_provider.DiscoverProfiles();
 	if( !m_selectedPath.empty() ) {
 		const auto selected = Lower(m_selectedPath);
-		const bool stillAvailable = std::any_of(m_discovery->candidates.begin(), m_discovery->candidates.end(),
-			[&](const TerminalProfile& profile) { return Lower(profile.path) == selected; });
+		const bool stillAvailable = std::any_of(m_discovery->Candidates().begin(), m_discovery->Candidates().end(),
+			[&](const TerminalProfile& profile) { return Lower(profile.Path()) == selected; });
 		if( !stillAvailable ) m_selectedPath.clear();
 	}
 }
@@ -228,7 +252,7 @@ void TerminalProfileCatalog::EnsureDiscovered()
 std::vector<TerminalProfile> TerminalProfileCatalog::Profiles()
 {
 	EnsureDiscovered();
-	return m_discovery->candidates;
+	return m_discovery->Candidates();
 }
 
 std::optional<TerminalProfile> TerminalProfileCatalog::ResolveProfile()
@@ -236,21 +260,22 @@ std::optional<TerminalProfile> TerminalProfileCatalog::ResolveProfile()
 	EnsureDiscovered();
 	if( !m_selectedPath.empty() ) {
 		const auto selected = Lower(m_selectedPath);
-		const auto found = std::find_if(m_discovery->candidates.begin(), m_discovery->candidates.end(),
-			[&](const TerminalProfile& profile) { return Lower(profile.path) == selected; });
-		if( found != m_discovery->candidates.end() ) return *found;
+		const auto found = std::find_if(m_discovery->Candidates().begin(), m_discovery->Candidates().end(),
+			[&](const TerminalProfile& profile) { return Lower(profile.Path()) == selected; });
+		if( found != m_discovery->Candidates().end() ) return *found;
 	}
-	return m_discovery->defaultCandidate;
+	if (const auto* preferred = m_discovery->DefaultCandidate()) return *preferred;
+	return std::nullopt;
 }
 
 bool TerminalProfileCatalog::SelectProfile( std::wstring_view canonicalPath )
 {
 	EnsureDiscovered();
 	const auto selected = Lower(std::wstring(canonicalPath));
-	const auto found = std::find_if(m_discovery->candidates.begin(), m_discovery->candidates.end(),
-		[&](const TerminalProfile& profile) { return Lower(profile.path) == selected; });
-	if( found == m_discovery->candidates.end() ) return false;
-	m_selectedPath = found->path;
+	const auto found = std::find_if(m_discovery->Candidates().begin(), m_discovery->Candidates().end(),
+		[&](const TerminalProfile& profile) { return Lower(profile.Path()) == selected; });
+	if( found == m_discovery->Candidates().end() ) return false;
+	m_selectedPath = found->Path();
 	return true;
 }
 
@@ -349,72 +374,47 @@ std::optional<std::wstring> NativePowerShellLocatorProvider::ProbeVersion( const
 	HANDLE read = nullptr;
 	HANDLE write = nullptr;
 	if( !::CreatePipe(&read, &write, &security, 0) ) return std::nullopt;
-	if( !::SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) ) {
-		::CloseHandle(read);
-		::CloseHandle(write);
-		return std::nullopt;
-	}
+	using Launch = platform::process::ChildProcessLaunch;
+	Launch::Handle readEnd{ read };
+	Launch::Handle writeEnd{ write };
+	if( !::SetHandleInformation(read, HANDLE_FLAG_INHERIT, 0) ) return std::nullopt;
 	HANDLE nullInput = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if( nullInput == INVALID_HANDLE_VALUE ) {
-		::CloseHandle(read);
-		::CloseHandle(write);
-		return std::nullopt;
-	}
+	if( nullInput == INVALID_HANDLE_VALUE ) return std::nullopt;
+	Launch::Handle input{ nullInput };
 
-	SIZE_T attributeBytes = 0;
-	::InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
-	std::vector<std::byte> attributeStorage(attributeBytes);
-	STARTUPINFOEXW startup{};
-	startup.StartupInfo.cb = sizeof(startup);
-	startup.lpAttributeList = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-	if( !::InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attributeBytes) ) {
-		::CloseHandle(nullInput);
-		::CloseHandle(read);
-		::CloseHandle(write);
-		return std::nullopt;
-	}
-	const HANDLE inheritedHandles[] = { write, nullInput };
-	if( !::UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-		const_cast<HANDLE*>(inheritedHandles), sizeof(inheritedHandles), nullptr, nullptr) ) {
-		::DeleteProcThreadAttributeList(startup.lpAttributeList);
-		::CloseHandle(nullInput);
-		::CloseHandle(read);
-		::CloseHandle(write);
-		return std::nullopt;
-	}
-
+	platform::process::InheritedHandleList handles;
+	auto& startup = handles.StartupInfo();
+	startup.dwFlags = STARTF_USESTDHANDLES;
+	startup.hStdOutput = write;
+	startup.hStdError = write;
+	startup.hStdInput = nullInput;
+	// Both the write end and NUL must reach the child. A partial list is
+	// not a usable probe, even if building that list succeeded.
+	if( !handles.Prepare() || handles.Handles().size() != 2 ) return std::nullopt;
 	std::wstring command = L"\"" + path + L"\" -NoLogo -NoProfile -NonInteractive -Command \"$PSVersionTable.PSVersion.ToString()\"";
-	startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-	startup.StartupInfo.hStdOutput = write;
-	startup.StartupInfo.hStdError = write;
-	startup.StartupInfo.hStdInput = nullInput;
-	PROCESS_INFORMATION process{};
-	const bool started = ::CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE,
-		CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &startup.StartupInfo, &process) != FALSE;
-	::DeleteProcThreadAttributeList(startup.lpAttributeList);
-	::CloseHandle(nullInput);
-	::CloseHandle(write);
-	if( !started ) { ::CloseHandle(read); return std::nullopt; }
-	const DWORD wait = ::WaitForSingleObject(process.hProcess, timeoutMs);
+	Launch child;
+	if( child.Start(path.c_str(), command.data(), handles, CREATE_NO_WINDOW, nullptr) != ERROR_SUCCESS ) {
+		return std::nullopt;
+	}
+	input.reset(nullptr);
+	writeEnd.reset(nullptr);
+	const HANDLE process = child.Info().hProcess;
+	const DWORD wait = ::WaitForSingleObject(process, timeoutMs);
 	if( wait != WAIT_OBJECT_0 ) {
-		::TerminateProcess(process.hProcess, 1);
-		::WaitForSingleObject(process.hProcess, 250);
-		::CloseHandle(read);
-		::CloseHandle(process.hThread);
-		::CloseHandle(process.hProcess);
+		::TerminateProcess(process, 1);
+		::WaitForSingleObject(process, 250);
 		return std::nullopt;
 	}
 	std::string bytes;
 	char buffer[256];
 	while( bytes.size() < 4096 ) {
 		DWORD available = 0;
-		if( !::PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr) || available == 0 ) break;
+		if( !::PeekNamedPipe(readEnd.get(), nullptr, 0, nullptr, &available, nullptr) || available == 0 ) break;
 		DWORD readCount = 0;
 		const DWORD toRead = std::min<DWORD>(available, static_cast<DWORD>(sizeof(buffer)));
-		if( !::ReadFile(read, buffer, toRead, &readCount, nullptr) || readCount == 0 ) break;
+		if( !::ReadFile(readEnd.get(), buffer, toRead, &readCount, nullptr) || readCount == 0 ) break;
 		bytes.append(buffer, readCount);
 	}
-	::CloseHandle(read); ::CloseHandle(process.hThread); ::CloseHandle(process.hProcess);
 	if( bytes.empty() ) return std::nullopt;
 	return std::wstring(bytes.begin(), bytes.end()); // PowerShell emits ASCII digits and punctuation here.
 }

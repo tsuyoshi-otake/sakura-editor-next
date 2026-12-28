@@ -5,6 +5,7 @@
 	解決される。その本体は codicons パッケージが生成する `dist/codiconsLibrary.ts` で
 	あり、このヘッダーはその `register(<name>, <codepoint>)` を 1 対 1 で写したもの
 	である。**手で編集しないこと。**
+	生成手順: CODICONS-ATTRIBUTION.md、tools/generate-codicon-glyph-table.py
 
 	生成元: npm `@vscode/codicons@0.0.46-24` の `dist/codiconsLibrary.ts`。
 	同じパッケージの `dist/codicon.ttf` を sakura.exe へ埋め込んでいるので、ここに
@@ -31,8 +32,11 @@ namespace workbench::icons {
 
 //! codicon.ttf が定義するアイコン 1 件。name は昇順に並ぶ（下の static_assert で保証）。
 struct SCodiconGlyphEntry {
-	std::wstring_view name;  //!< `$(name)` の name。[a-z0-9-]+
-	wchar_t character;       //!< そのアイコンのコードポイント（すべて BMP の私用領域）
+	constexpr SCodiconGlyphEntry(std::wstring_view glyphName, wchar_t codePoint) noexcept
+		: name(glyphName), character(codePoint) {}
+
+	const std::wstring_view name;  //!< `$(name)` の name。[a-z0-9-]+
+	const wchar_t character;       //!< そのアイコンのコードポイント（すべて BMP の私用領域）
 };
 
 //! `codiconsLibrary` の全 746 件。名前の昇順（wchar_t の辞書順）。
@@ -786,9 +790,18 @@ inline constexpr SCodiconGlyphEntry kCodiconGlyphs[] = {
 };
 
 // 二分探索の前提。生成器が壊れたら実行時ではなくコンパイル時に落とす。
-static_assert(std::is_sorted(std::begin(kCodiconGlyphs), std::end(kCodiconGlyphs),
-	[](const SCodiconGlyphEntry& lhs, const SCodiconGlyphEntry& rhs) noexcept { return lhs.name < rhs.name; }),
-	"kCodiconGlyphs must stay sorted by name; FindCodiconGlyph binary-searches it.");
+consteval bool HasValidCodiconGlyphs()
+{
+	static_assert(std::size(kCodiconGlyphs) == 746);
+	for (std::size_t i = 0; i < std::size(kCodiconGlyphs); ++i) {
+		const auto& entry = kCodiconGlyphs[i];
+		if (entry.name.empty() || entry.character < 0xE000 || entry.character > 0xF8FF) return false;
+		if (i && kCodiconGlyphs[i - 1].name >= entry.name) return false;
+	}
+	return true;
+}
+
+static_assert(HasValidCodiconGlyphs(), "Expected 746 sorted unique Codicon names with BMP private-use glyphs.");
 
 /*!
 	@brief アイコン名から同梱 codicon.ttf のコードポイントを引く
@@ -797,7 +810,7 @@ static_assert(std::is_sorted(std::begin(kCodiconGlyphs), std::end(kCodiconGlyphs
 	                     向こうでも解決できないので、呼び出し側は自分のフォールバックへ
 	                     落ちてよい。
 */
-[[nodiscard]] inline std::optional<wchar_t> FindCodiconGlyph(std::wstring_view name) noexcept
+[[nodiscard]] inline constexpr std::optional<wchar_t> FindCodiconGlyph(std::wstring_view name) noexcept
 {
 	const auto found = std::lower_bound(std::begin(kCodiconGlyphs), std::end(kCodiconGlyphs), name,
 		[](const SCodiconGlyphEntry& entry, std::wstring_view key) noexcept { return entry.name < key; });

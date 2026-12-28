@@ -62,24 +62,12 @@ TYPE_NAME_ID<ETabPosition> TabPosArr[] = {
 #endif
 };
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg[in] ダイアログボックスのWindow Handle
-	@param uMsg[in] メッセージ
-	@param wParam[in] パラメータ1
-	@param lParam[in] パラメータ2
-*/
-INT_PTR CALLBACK CPropTab::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropTab::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 /* メッセージ処理 */
-INT_PTR CPropTab::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CPropTab::DispatchEvent(const Event& event)
 {
-	NMHDR*		pNMHDR;
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
+	const auto* pNMHDR = event.Notification();
 //	int			idCtrl;
 
 	switch( uMsg ){
@@ -87,15 +75,12 @@ INT_PTR CPropTab::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM 
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Tab */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 
 		return TRUE;
 	case WM_NOTIFY:
 //		idCtrl = (int)wParam;
-		pNMHDR = (NMHDR*)lParam;
 //		switch( idCtrl ){
 //		default:
 			switch( pNMHDR->code ){
@@ -108,7 +93,7 @@ INT_PTR CPropTab::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM 
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_TAB;
+				ActivatePage(ID_PROPCOM_PAGENUM_TAB);
 				return TRUE;
 			default:
 				break;
@@ -152,20 +137,8 @@ INT_PTR CPropTab::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM 
 		break;
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 
 	case WM_DESTROY:
@@ -182,9 +155,9 @@ INT_PTR CPropTab::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM 
 }
 
 /* ダイアログデータの設定 */
-void CPropTab::SetData( HWND hwndDlg )
+void CPropTab::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	::SendMessage(hwndDlg, WM_SETREDRAW, (WPARAM)FALSE, 0);
+	::SendMessage(hwndDlg, WM_SETREDRAW, cxx::WindowMessage::ToWord(FALSE), 0);
 
 	//	Feb. 11, 2007 genta「ウィンドウ」シートより移動
 	::CheckDlgButton( hwndDlg, IDC_CHECK_DispTabWnd, m_Common.m_sTabBar.m_bDispTabWnd );	//@@@ 2003.05.31 MIK
@@ -196,7 +169,7 @@ void CPropTab::SetData( HWND hwndDlg )
 	ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_TABWND_CAPTION ), int(std::size(m_Common.m_sTabBar.m_szTabWndCaption)) - 1 );
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_TABWND_CAPTION, m_Common.m_sTabBar.m_szTabWndCaption );
 
-	HWND hwndCombo = ::GetDlgItem( hwndDlg, IDC_CHECK_DispTabClose );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_CHECK_DispTabClose );
 	ApiWrap::Combo_ResetContent( hwndCombo );
 	int nSelPos = 0;
 	for( int i = 0; i < int(std::size(DispTabCloseArr)); ++i ){
@@ -229,11 +202,11 @@ void CPropTab::SetData( HWND hwndDlg )
 
 	EnableTabPropInput(hwndDlg);
 
-	::SendMessage(hwndDlg, WM_SETREDRAW, (WPARAM)TRUE, 0);
+	::SendMessage(hwndDlg, WM_SETREDRAW, cxx::WindowMessage::ToWord(TRUE), 0);
 }
 
 /* ダイアログデータの取得 */
-int CPropTab::GetData( HWND hwndDlg )
+void CPropTab::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	//	Feb. 11, 2007 genta「ウィンドウ」シートより移動
 	m_Common.m_sTabBar.m_bDispTabWnd = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DispTabWnd );
@@ -246,7 +219,7 @@ int CPropTab::GetData( HWND hwndDlg )
 		( ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DispTabWndMultiWin ) == BST_CHECKED ) ? FALSE : TRUE;
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_TABWND_CAPTION, m_Common.m_sTabBar.m_szTabWndCaption, int(std::size(m_Common.m_sTabBar.m_szTabWndCaption)) );
 
-	HWND hwndCombo = ::GetDlgItem( hwndDlg, IDC_CHECK_DispTabClose );
+	auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_CHECK_DispTabClose );
 	int nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
 	m_Common.m_sTabBar.m_bDispTabClose = DispTabCloseArr[nSelPos].nMethod;
 
@@ -259,15 +232,13 @@ int CPropTab::GetData( HWND hwndDlg )
 	m_Common.m_sTabBar.m_bTab_CloseOneWin = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_CloseOneWin );
 	m_Common.m_sTabBar.m_bChgWndByWheel = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_ChgWndByWheel );	// 2007.04.03 ryoji
 	m_Common.m_sTabBar.m_bNewWindow = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_OpenNewWin );  // 2009.06.17
-
-	return TRUE;
 }
 
 /*! 「タブバー」シート上のアイテムの有効・無効を適切に設定する
 
 	@date 2007.02.12 genta 新規作成
 */
-void CPropTab::EnableTabPropInput(HWND hwndDlg)
+void CPropTab::EnableTabPropInput(cxx::WindowMessage::Handle hwndDlg)
 {
 	BOOL bTabWnd = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DispTabWnd );
 	BOOL bMultiWin = FALSE;

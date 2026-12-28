@@ -67,7 +67,7 @@ WorkbenchContextKeySnapshot UpdateContext(std::string state)
 	const WorkbenchLayoutStateSnapshot layout;
 	WorkbenchContextKeyService service;
 	const auto result = service.SetCoreProjection(
-		layout, {}, {}, false, {}, WorkbenchUpdateCommandContext{ std::move(state) });
+		layout, {}, { .update = WorkbenchUpdateCommandContext{ std::move(state) } });
 	EXPECT_TRUE(result.Succeeded());
 	return service.Snapshot();
 }
@@ -93,13 +93,13 @@ private:
 
 WorkbenchUpdateCommandExecutors BoundExecutors(ExecutorLog& log)
 {
-	WorkbenchUpdateCommandExecutors executors;
-	executors.checkForUpdates = log.Bind("checkForUpdates");
-	executors.downloadUpdate = log.Bind("downloadUpdate");
-	executors.applyUpdate = log.Bind("applyUpdate");
-	executors.quitAndInstall = log.Bind("quitAndInstall");
-	executors.showUpdateInfo = log.Bind("showUpdateInfo");
-	return executors;
+	return {
+		.checkForUpdates = log.Bind("checkForUpdates"),
+		.downloadUpdate = log.Bind("downloadUpdate"),
+		.applyUpdate = log.Bind("applyUpdate"),
+		.quitAndInstall = log.Bind("quitAndInstall"),
+		.showUpdateInfo = log.Bind("showUpdateInfo"),
+	};
 }
 
 EWorkbenchCommandExecutionStatus StatusOf(
@@ -333,8 +333,7 @@ TEST(WorkbenchUpdateCommands, ResolvesTheIndicatorToUpstreamsThreeCommandsAndToN
 	WorkbenchContextKeySnapshot empty;
 	EXPECT_FALSE(ResolveUpdateIndicatorCommand(empty).has_value());
 
-	WorkbenchContextKeySnapshot wrongType;
-	wrongType.values.emplace("updateState", true);
+	const WorkbenchContextKeySnapshot wrongType{ .values = { { "updateState", true } } };
 	EXPECT_FALSE(ResolveUpdateIndicatorCommand(wrongType).has_value());
 }
 
@@ -351,7 +350,7 @@ TEST(WorkbenchUpdateCommands, LetsAStaleIndicatorPressDoNothingRatherThanGuessAn
 			 "downloading", "updating", "overwriting", "cancelling", "restarting" }) {
 		const auto result = registry.ExecuteUpdateIndicator(UpdateContext(state));
 		EXPECT_EQ(EWorkbenchCommandExecutionStatus::NotApplicable, result.status) << state;
-		EXPECT_EQ("update state is not actionable", result.detail) << state;
+		EXPECT_EQ("update state is not actionable", result.Detail()) << state;
 	}
 	EXPECT_TRUE(log.Ran().empty());
 

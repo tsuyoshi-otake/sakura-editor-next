@@ -8,23 +8,47 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace {
 
 class FakeProvider final : public terminal::IPowerShellLocatorProvider {
 public:
-	std::map<terminal::EPowerShellSource, std::vector<std::wstring>> candidates;
-	std::map<std::wstring, std::wstring> productVersions;
-	std::map<std::wstring, std::wstring> probeVersions;
-	std::map<std::wstring, terminal::PowerShellFileStamp> stamps;
-	std::map<std::wstring, std::wstring> canonicalPaths;
-	std::vector<unsigned int> probeTimeouts;
-	std::map<std::wstring, bool> amd64;
-	unsigned int metadataCalls = 0;
-	std::atomic<unsigned int> activeProbes = 0;
-	std::atomic<unsigned int> maxActiveProbes = 0;
-	unsigned int probeDelayMs = 0;
-	std::mutex probeMutex;
+	void AddCandidate(terminal::EPowerShellSource source, std::wstring path)
+	{
+		candidates[source].push_back(std::move(path));
+	}
+	void Install(terminal::EPowerShellSource source, const std::wstring& path, std::wstring version)
+	{
+		AddCandidate(source, path);
+		productVersions[path] = std::move(version);
+	}
+	void ReplaceFile(const std::wstring& path, terminal::PowerShellFileStamp stamp, std::wstring version)
+	{
+		stamps.insert_or_assign(path, stamp);
+		productVersions[path] = std::move(version);
+	}
+	void RejectArchitecture(const std::wstring& path) { amd64[path] = false; }
+	void Alias(const std::wstring& path, const std::wstring& destination) { canonicalPaths[path] = destination; }
+	void ProbeReturns(const std::wstring& path, std::wstring version)
+	{
+		std::lock_guard lock(probeMutex);
+		probeVersions[path] = std::move(version);
+	}
+	void DelayProbes(unsigned int milliseconds) { probeDelayMs = milliseconds; }
+	[[nodiscard]] unsigned int MetadataCalls() const noexcept { return metadataCalls; }
+	[[nodiscard]] unsigned int ActiveProbes() const noexcept { return activeProbes.load(); }
+	[[nodiscard]] unsigned int PeakProbes() const noexcept { return maxActiveProbes.load(); }
+	[[nodiscard]] std::vector<unsigned int> ProbeTimeouts()
+	{
+		std::lock_guard lock(probeMutex);
+		return probeTimeouts;
+	}
+	void FailNextProbe()
+	{
+		std::lock_guard lock(probeMutex);
+		failNextProbe = true;
+	}
 
 	std::vector<std::wstring> GetCandidates( terminal::EPowerShellSource source ) override { return candidates[source]; }
 	std::wstring CanonicalizePath( const std::wstring& path ) override {
@@ -41,17 +65,38 @@ public:
 		const auto active = activeProbes.fetch_add(1) + 1;
 		auto observed = maxActiveProbes.load();
 		while( observed < active && !maxActiveProbes.compare_exchange_weak(observed, active) ) {}
-		std::optional<std::wstring> result;
-		{
+		struct ProbeLease final {
+			explicit ProbeLease(std::atomic<unsigned int>& count) : active(count) {}
+			~ProbeLease() { active.fetch_sub(1); }
+		private:
+			std::atomic<unsigned int>& active;
+		} lease(activeProbes);
+		const auto [result, failed] = [&] {
 			std::lock_guard lock(probeMutex);
+			const bool fail = std::exchange(failNextProbe, false);
 			probeTimeouts.push_back(timeoutMs);
 			const auto it = probeVersions.find(path);
-			if( it != probeVersions.end() ) result = it->second;
-		}
+			return std::pair{ it == probeVersions.end() ? std::nullopt : std::optional(it->second), fail };
+		}();
 		if( probeDelayMs != 0 ) std::this_thread::sleep_for(std::chrono::milliseconds(probeDelayMs));
-		activeProbes.fetch_sub(1);
+		if( failed ) throw 1;
 		return result;
 	}
+
+private:
+	std::map<terminal::EPowerShellSource, std::vector<std::wstring>> candidates;
+	std::map<std::wstring, std::wstring> productVersions;
+	std::map<std::wstring, std::wstring> probeVersions;
+	std::map<std::wstring, terminal::PowerShellFileStamp> stamps;
+	std::map<std::wstring, std::wstring> canonicalPaths;
+	std::vector<unsigned int> probeTimeouts;
+	std::map<std::wstring, bool> amd64;
+	unsigned int metadataCalls = 0;
+	std::atomic<unsigned int> activeProbes = 0;
+	std::atomic<unsigned int> maxActiveProbes = 0;
+	unsigned int probeDelayMs = 0;
+	std::mutex probeMutex;
+	bool failNextProbe = false;
 };
 
 class ScopedTestFile final {
@@ -110,27 +155,45 @@ private:
 
 class FakeProfileProvider final : public terminal::ITerminalProfileProvider {
 public:
-	terminal::PowerShellDiscoveryResult discovery;
-	int discoverCalls = 0;
-	int invalidations = 0;
+	void Offer(std::vector<terminal::TerminalProfile> profiles)
+	{
+		m_discovery = terminal::PowerShellDiscoveryResult(std::move(profiles));
+	}
+	[[nodiscard]] int DiscoverCalls() const noexcept { return m_discoverCalls; }
+	[[nodiscard]] int Invalidations() const noexcept { return m_invalidations; }
 
-	terminal::PowerShellDiscoveryResult DiscoverProfiles() override { ++discoverCalls; return discovery; }
-	void InvalidateProfileCache() noexcept override { ++invalidations; }
+	terminal::PowerShellDiscoveryResult DiscoverProfiles() override { ++m_discoverCalls; return m_discovery; }
+	void InvalidateProfileCache() noexcept override { ++m_invalidations; }
+
+private:
+	terminal::PowerShellDiscoveryResult m_discovery;
+	int m_discoverCalls = 0;
+	int m_invalidations = 0;
 };
+
+TEST(PowerShellLocator, LongVersionFieldsStillAdvanceToTheNextComponent)
+{
+	const auto version = terminal::PowerShellVersion::Parse(L"7.123456789123456789.3.4-preview");
+	ASSERT_TRUE(version);
+	EXPECT_EQ(7u, version->Major());
+	EXPECT_EQ(123456789u, version->Minor());
+	EXPECT_EQ(3u, version->Patch());
+	EXPECT_EQ(4u, version->Revision());
+	EXPECT_TRUE(version->IsPreview());
+}
 
 TEST(PowerShellLocator, ExplicitOlderProfileWinsOverNewerStable)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::UserProfile] = { L"C:\\Users\\A Name\\pwsh.exe" };
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { L"C:\\Program Files\\PowerShell\\7\\pwsh.exe", L"c:\\users\\a name\\PWSH.exe" };
-	provider.productVersions[L"C:\\Users\\A Name\\pwsh.exe"] = L"7.4.0";
-	provider.productVersions[L"C:\\Program Files\\PowerShell\\7\\pwsh.exe"] = L"7.5.0";
+	provider.Install(terminal::EPowerShellSource::UserProfile, L"C:\\Users\\A Name\\pwsh.exe", L"7.4.0");
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, L"C:\\Program Files\\PowerShell\\7\\pwsh.exe", L"7.5.0");
+	provider.AddCandidate(terminal::EPowerShellSource::ProgramFiles, L"c:\\users\\a name\\PWSH.exe");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_EQ(2u, result.candidates.size());
-	ASSERT_TRUE(result.defaultCandidate.has_value());
-	EXPECT_EQ(L"C:\\Users\\A Name\\pwsh.exe", result.defaultCandidate->path);
-	EXPECT_TRUE(result.defaultCandidate->explicitlyConfigured);
+	ASSERT_EQ(2u, result.Candidates().size());
+	ASSERT_TRUE(result.DefaultCandidate());
+	EXPECT_EQ(L"C:\\Users\\A Name\\pwsh.exe", result.DefaultCandidate()->Path());
+	EXPECT_TRUE(result.DefaultCandidate()->ExplicitlyConfigured());
 }
 
 TEST(PowerShellLocator, CanonicalDuplicateRetainsExplicitProfilePriority)
@@ -138,136 +201,146 @@ TEST(PowerShellLocator, CanonicalDuplicateRetainsExplicitProfilePriority)
 	FakeProvider provider;
 	const std::wstring explicitAlias = L"C:\\Tools\\pwsh.exe";
 	const std::wstring installedPath = L"C:\\Program Files\\PowerShell\\7\\pwsh.exe";
-	provider.candidates[terminal::EPowerShellSource::UserProfile] = { explicitAlias };
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { installedPath };
-	provider.canonicalPaths[explicitAlias] = installedPath;
-	provider.productVersions[installedPath] = L"7.6.3";
+	provider.AddCandidate(terminal::EPowerShellSource::UserProfile, explicitAlias);
+	provider.Alias(explicitAlias, installedPath);
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, installedPath, L"7.6.3");
 
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_EQ(1u, result.candidates.size());
-	EXPECT_EQ(installedPath, result.candidates.front().path);
-	EXPECT_TRUE(result.candidates.front().explicitlyConfigured);
-	ASSERT_TRUE(result.defaultCandidate.has_value());
-	EXPECT_EQ(installedPath, result.defaultCandidate->path);
+	ASSERT_EQ(1u, result.Candidates().size());
+	EXPECT_EQ(installedPath, result.Candidates().front().Path());
+	EXPECT_TRUE(result.Candidates().front().ExplicitlyConfigured());
+	EXPECT_EQ(terminal::EPowerShellSource::UserProfile, result.Candidates().front().Source());
+	ASSERT_TRUE(result.DefaultCandidate());
+	EXPECT_EQ(installedPath, result.DefaultCandidate()->Path());
 }
 
 TEST(PowerShellLocator, InvalidExplicitProfileFallsBackToHighestStable)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::UserProfile] = { L"x86-explicit.exe" };
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { L"stable.exe" };
-	provider.amd64[L"x86-explicit.exe"] = false;
-	provider.productVersions[L"stable.exe"] = L"7.6.3";
+	provider.AddCandidate(terminal::EPowerShellSource::UserProfile, L"x86-explicit.exe");
+	provider.RejectArchitecture(L"x86-explicit.exe");
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, L"stable.exe", L"7.6.3");
 
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_TRUE(result.defaultCandidate.has_value());
-	EXPECT_EQ(L"stable.exe", result.defaultCandidate->path);
-	EXPECT_FALSE(result.defaultCandidate->explicitlyConfigured);
+	ASSERT_TRUE(result.DefaultCandidate());
+	EXPECT_EQ(L"stable.exe", result.DefaultCandidate()->Path());
+	EXPECT_FALSE(result.DefaultCandidate()->ExplicitlyConfigured());
 }
 
 TEST(PowerShellLocator, PicksHighestStableWhileLeavingPreviewSelectable)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { L"stable.exe", L"preview.exe" };
-	provider.productVersions[L"stable.exe"] = L"PowerShell 7.4.2";
-	provider.productVersions[L"preview.exe"] = L"7.5.0-preview.3";
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, L"stable.exe", L"PowerShell 7.4.2");
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, L"preview.exe", L"7.5.0-preview.3");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_TRUE(result.defaultCandidate.has_value());
-	EXPECT_EQ(L"stable.exe", result.defaultCandidate->path);
-	ASSERT_EQ(2u, result.candidates.size());
-	EXPECT_EQ(terminal::EPowerShellChannel::Preview, result.candidates[1].channel);
+	ASSERT_TRUE(result.DefaultCandidate());
+	EXPECT_EQ(L"stable.exe", result.DefaultCandidate()->Path());
+	ASSERT_EQ(2u, result.Candidates().size());
+	EXPECT_EQ(terminal::EPowerShellChannel::Preview, result.Candidates()[1].Channel());
 }
 
 TEST(PowerShellLocator, UsesLegacyOnlyWhenNoStableExists)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { L"preview.exe" };
-	provider.candidates[terminal::EPowerShellSource::LegacySystem] = { L"legacy.exe" };
-	provider.productVersions[L"preview.exe"] = L"7.5.0-preview.1";
-	provider.productVersions[L"legacy.exe"] = L"5.1.19041.1";
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, L"preview.exe", L"7.5.0-preview.1");
+	provider.Install(terminal::EPowerShellSource::LegacySystem, L"legacy.exe", L"5.1.19041.1");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_TRUE(result.defaultCandidate.has_value());
-	EXPECT_EQ(L"legacy.exe", result.defaultCandidate->path);
-	EXPECT_EQ(terminal::EPowerShellChannel::Legacy, result.defaultCandidate->channel);
+	ASSERT_TRUE(result.DefaultCandidate());
+	EXPECT_EQ(L"legacy.exe", result.DefaultCandidate()->Path());
+	EXPECT_EQ(terminal::EPowerShellChannel::Legacy, result.DefaultCandidate()->Channel());
 }
 
 TEST(PowerShellLocator, NeverTreatsWindowsPowerShellAsPowerShell7Stable)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::UserProfile] = { L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" };
-	provider.productVersions[provider.candidates[terminal::EPowerShellSource::UserProfile].front()] = L"10.0.26100.1";
+	provider.Install(terminal::EPowerShellSource::UserProfile,
+		L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", L"10.0.26100.1");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_TRUE(result.defaultCandidate.has_value());
-	EXPECT_EQ(terminal::EPowerShellChannel::Legacy, result.defaultCandidate->channel);
+	ASSERT_TRUE(result.DefaultCandidate());
+	EXPECT_EQ(terminal::EPowerShellChannel::Legacy, result.DefaultCandidate()->Channel());
 }
 
 TEST(PowerShellLocator, RecognizesPreviewFromInstallPathWhenMetadataLacksSuffix)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { L"C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe" };
-	provider.productVersions[provider.candidates[terminal::EPowerShellSource::ProgramFiles].front()] = L"7.7.0.0";
+	provider.Install(terminal::EPowerShellSource::ProgramFiles,
+		L"C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe", L"7.7.0.0");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_EQ(1u, result.candidates.size());
-	EXPECT_EQ(terminal::EPowerShellChannel::Preview, result.candidates.front().channel);
-	EXPECT_FALSE(result.defaultCandidate.has_value());
+	ASSERT_EQ(1u, result.Candidates().size());
+	EXPECT_EQ(terminal::EPowerShellChannel::Preview, result.Candidates().front().Channel());
+	EXPECT_FALSE(result.DefaultCandidate());
 }
 
 TEST(PowerShellLocator, RejectsNonAmd64Executables)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::ProgramFiles] = { L"arm64.exe", L"amd64.exe" };
-	provider.amd64[L"arm64.exe"] = false;
-	provider.productVersions[L"amd64.exe"] = L"7.4.0";
+	provider.AddCandidate(terminal::EPowerShellSource::ProgramFiles, L"arm64.exe");
+	provider.RejectArchitecture(L"arm64.exe");
+	provider.Install(terminal::EPowerShellSource::ProgramFiles, L"amd64.exe", L"7.4.0");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	ASSERT_EQ(1u, result.candidates.size());
-	EXPECT_EQ(L"amd64.exe", result.candidates.front().path);
+	ASSERT_EQ(1u, result.Candidates().size());
+	EXPECT_EQ(L"amd64.exe", result.Candidates().front().Path());
 }
 
 TEST(PowerShellLocator, CapsCandidatesAndBoundsUnknownVersionProbe)
 {
 	FakeProvider provider;
-	for( int i = 0; i != 40; ++i ) provider.candidates[terminal::EPowerShellSource::ProgramFiles].push_back(L"candidate" + std::to_wstring(i) + L".exe");
-	provider.probeVersions[L"candidate0.exe"] = L"7.4.0";
+	for( int i = 0; i != 40; ++i ) provider.AddCandidate(terminal::EPowerShellSource::ProgramFiles, L"candidate" + std::to_wstring(i) + L".exe");
+	provider.ProbeReturns(L"candidate0.exe", L"7.4.0");
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	EXPECT_LE(provider.metadataCalls, terminal::PowerShellLocator::kCandidateLimit);
-	ASSERT_FALSE(provider.probeTimeouts.empty());
-	for( const auto timeout : provider.probeTimeouts ) EXPECT_EQ(2000u, timeout);
+	EXPECT_LE(provider.MetadataCalls(), terminal::PowerShellLocator::kCandidateLimit);
+	ASSERT_FALSE(provider.ProbeTimeouts().empty());
+	for( const auto timeout : provider.ProbeTimeouts() ) EXPECT_EQ(2000u, timeout);
+}
+
+TEST(PowerShellLocator, ProbeExceptionDoesNotPoisonTheFileStampCache)
+{
+	FakeProvider provider;
+	provider.AddCandidate(terminal::EPowerShellSource::ProgramFiles, L"probe.exe");
+	provider.ProbeReturns(L"probe.exe", L"7.6.2");
+	provider.FailNextProbe();
+	terminal::PowerShellLocator locator(provider);
+	EXPECT_TRUE(locator.Discover().Candidates().empty());
+	EXPECT_EQ(1u, locator.Discover().Candidates().size());
+	EXPECT_EQ(1u, locator.Discover().Candidates().size());
+	EXPECT_EQ(2u, provider.ProbeTimeouts().size());
+	EXPECT_EQ(0u, provider.ActiveProbes());
 }
 
 TEST(PowerShellLocator, RunsAtMostTwoUnknownVersionProbesConcurrently)
 {
 	FakeProvider provider;
-	provider.probeDelayMs = 20;
+	provider.DelayProbes(20);
 	for( int i = 0; i != 6; ++i ) {
 		const auto path = L"probe" + std::to_wstring(i) + L".exe";
-		provider.candidates[terminal::EPowerShellSource::ProgramFiles].push_back(path);
-		provider.probeVersions[path] = L"7.6." + std::to_wstring(i);
+		provider.AddCandidate(terminal::EPowerShellSource::ProgramFiles, path);
+		provider.ProbeReturns(path, L"7.6." + std::to_wstring(i));
 	}
 	terminal::PowerShellLocator locator(provider);
 	const auto result = locator.Discover();
-	EXPECT_EQ(6u, result.candidates.size());
-	EXPECT_GE(provider.maxActiveProbes.load(), 1u);
-	EXPECT_LE(provider.maxActiveProbes.load(), terminal::PowerShellLocator::kMaxConcurrentVersionProbes);
+	EXPECT_EQ(6u, result.Candidates().size());
+	EXPECT_GE(provider.PeakProbes(), 1u);
+	EXPECT_LE(provider.PeakProbes(), terminal::PowerShellLocator::kMaxConcurrentVersionProbes);
 }
 
 TEST(PowerShellLocator, DoesNotProbeUntrustedPathCandidateWithoutMetadata)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::Path] = { L"untrusted-path.exe" };
-	provider.probeVersions[L"untrusted-path.exe"] = L"7.6.3";
+	provider.AddCandidate(terminal::EPowerShellSource::Path, L"untrusted-path.exe");
+	provider.ProbeReturns(L"untrusted-path.exe", L"7.6.3");
 	terminal::PowerShellLocator locator(provider);
 
 	const auto result = locator.Discover();
-	EXPECT_TRUE(result.candidates.empty());
-	EXPECT_TRUE(provider.probeTimeouts.empty());
+	EXPECT_TRUE(result.Candidates().empty());
+	EXPECT_TRUE(provider.ProbeTimeouts().empty());
 }
 
 TEST(WindowsExecutableResolver, RejectsEmptyPathEntryInsteadOfCurrentDirectory)
@@ -336,29 +409,26 @@ TEST(WindowsExecutableResolver, FindsExistingAbsolutePathCandidate)
 TEST(PowerShellLocator, CachesVersionByPathStampAndVersion)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::Path] = { L"cached.exe" };
-	provider.productVersions[L"cached.exe"] = L"7.4.0";
+	provider.Install(terminal::EPowerShellSource::Path, L"cached.exe", L"7.4.0");
 	terminal::PowerShellLocator locator(provider);
 	locator.Discover(); locator.Discover();
-	EXPECT_EQ(1u, provider.metadataCalls);
+	EXPECT_EQ(1u, provider.MetadataCalls());
 }
 
 TEST(PowerShellLocator, RefreshesCachedVersionWhenFileStampChanges)
 {
 	FakeProvider provider;
-	provider.candidates[terminal::EPowerShellSource::Path] = { L"cached.exe" };
-	provider.productVersions[L"cached.exe"] = L"7.4.0";
-	provider.stamps[L"cached.exe"] = { 100, 1 };
+	provider.AddCandidate(terminal::EPowerShellSource::Path, L"cached.exe");
+	provider.ReplaceFile(L"cached.exe", { 100, 1 }, L"7.4.0");
 	terminal::PowerShellLocator locator(provider);
 	locator.Discover();
-	provider.stamps[L"cached.exe"] = { 101, 2 };
-	provider.productVersions[L"cached.exe"] = L"7.6.3";
+	provider.ReplaceFile(L"cached.exe", { 101, 2 }, L"7.6.3");
 	const auto refreshed = locator.Discover();
-	EXPECT_EQ(2u, provider.metadataCalls);
-	ASSERT_TRUE(refreshed.defaultCandidate.has_value());
-	EXPECT_EQ(7u, refreshed.defaultCandidate->version.major);
-	EXPECT_EQ(6u, refreshed.defaultCandidate->version.minor);
-	EXPECT_EQ(3u, refreshed.defaultCandidate->version.patch);
+	EXPECT_EQ(2u, provider.MetadataCalls());
+	ASSERT_TRUE(refreshed.DefaultCandidate());
+	EXPECT_EQ(7u, refreshed.DefaultCandidate()->Version().Major());
+	EXPECT_EQ(6u, refreshed.DefaultCandidate()->Version().Minor());
+	EXPECT_EQ(3u, refreshed.DefaultCandidate()->Version().Patch());
 }
 
 TEST(TerminalProfileCatalog, UsesStableByDefaultAndAllowsExplicitPreviewSelection)
@@ -368,14 +438,13 @@ TEST(TerminalProfileCatalog, UsesStableByDefaultAndAllowsExplicitPreviewSelectio
 		terminal::TerminalChannel::Stable };
 	const terminal::TerminalProfile preview{ L"preview.exe", { 7, 7, 0, 0, true }, terminal::EPowerShellSource::ProgramFiles,
 		terminal::TerminalChannel::Preview };
-	provider.discovery.candidates = { stable, preview };
-	provider.discovery.defaultCandidate = stable;
+	provider.Offer({ stable, preview });
 	terminal::TerminalProfileCatalog catalog(provider);
 
-	ASSERT_EQ(L"stable.exe", catalog.ResolveProfile()->path);
+	ASSERT_EQ(L"stable.exe", catalog.ResolveProfile()->Path());
 	EXPECT_TRUE(catalog.SelectProfile(L"PREVIEW.EXE"));
-	ASSERT_EQ(L"preview.exe", catalog.ResolveProfile()->path);
-	EXPECT_EQ(1, provider.discoverCalls);
+	ASSERT_EQ(L"preview.exe", catalog.ResolveProfile()->Path());
+	EXPECT_EQ(1, provider.DiscoverCalls());
 }
 
 TEST(TerminalProfileCatalog, RedetectPreservesAvailableSelectionAndFallsBackWhenRemoved)
@@ -385,18 +454,16 @@ TEST(TerminalProfileCatalog, RedetectPreservesAvailableSelectionAndFallsBackWhen
 		terminal::TerminalChannel::Stable };
 	const terminal::TerminalProfile preview{ L"preview.exe", { 7, 7, 0, 0, true }, terminal::EPowerShellSource::ProgramFiles,
 		terminal::TerminalChannel::Preview };
-	provider.discovery.candidates = { stable, preview };
-	provider.discovery.defaultCandidate = stable;
+	provider.Offer({ stable, preview });
 	terminal::TerminalProfileCatalog catalog(provider);
-	ASSERT_TRUE(catalog.SelectProfile(preview.path));
+	ASSERT_TRUE(catalog.SelectProfile(preview.Path()));
 
 	catalog.Redetect();
-	ASSERT_EQ(preview.path, catalog.ResolveProfile()->path);
-	provider.discovery.candidates = { stable };
-	provider.discovery.defaultCandidate = stable;
+	ASSERT_EQ(preview.Path(), catalog.ResolveProfile()->Path());
+	provider.Offer({ stable });
 	catalog.Redetect();
-	ASSERT_EQ(stable.path, catalog.ResolveProfile()->path);
-	EXPECT_EQ(2, provider.invalidations);
+	ASSERT_EQ(stable.Path(), catalog.ResolveProfile()->Path());
+	EXPECT_EQ(2, provider.Invalidations());
 }
 
 } // namespace

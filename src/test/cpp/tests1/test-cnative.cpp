@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include <stdexcept>
+#include <type_traits>
 #include "pch.h"
 #include "charset/charcode.h"
 #include "mem/CNativeW.h"
@@ -54,6 +55,8 @@ TEST(CStringRef, CStringRef)
  */
 TEST(CNativeW, ConstructWithoutParam)
 {
+	static_assert(!std::is_convertible_v<const wchar_t*, CNativeW>);
+	static_assert(!std::is_convertible_v<const char*, CNativeA>);
 	CNativeW value;
 	ASSERT_EQ(NULL, value.GetStringPtr());
 	EXPECT_EQ(0, value.GetStringLength());
@@ -71,6 +74,7 @@ TEST(CNativeW, ConstructWithStringWithLength)
 	constexpr const wchar_t sz[] = L"test";
 	constexpr auto cch = std::size(sz) - 1;
 	CNativeW value(sz, cch);
+	EXPECT_EQ(value._GetMemory()->GetRawCapacity() / sizeof(wchar_t), static_cast<size_t>(value.capacity()));
 	ASSERT_STREQ(sz, value.GetStringPtr());
 	EXPECT_EQ(cch, value.GetStringLength());
 	EXPECT_LE(cch, value.capacity());
@@ -242,6 +246,15 @@ TEST(CNativeW, AssignString)
 	EXPECT_LE(cch, value.capacity());
 }
 
+TEST(CNativeW, StringPointersIntoTheBufferAreCopiedBeforeReplacementAndAppend)
+{
+	CNativeW value(L"abcdefg");
+	value = value.GetStringPtr() + 2;
+	ASSERT_STREQ(L"cdefg", value.GetStringPtr());
+	value += value.GetStringPtr() + 1;
+	EXPECT_STREQ(L"cdefgdefg", value.GetStringPtr());
+}
+
 /*!
  * @brief 代入演算子(NULL指定)の仕様
  * @remark バッファを確保している場合は解放される
@@ -281,8 +294,8 @@ TEST(CNativeW, AppendChar)
 	CNativeW value;
 	value += sz[0];
 	ASSERT_STREQ(sz, value.GetStringPtr());
-	EXPECT_EQ(1, value.GetStringLength());
-	EXPECT_LE(1, value.capacity());
+	EXPECT_EQ(static_cast<int>(cch), value.GetStringLength());
+	EXPECT_LE(static_cast<int>(cch), value.capacity());
 }
 
 /*!

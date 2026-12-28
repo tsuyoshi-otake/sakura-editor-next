@@ -8,6 +8,8 @@
 #include "CAppMode.h"
 #include "window/CEditWnd.h"
 #include "env/CSakuraEnvironment.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 
 void CAppMode::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 {
@@ -22,26 +24,25 @@ void CAppMode::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 //! デバッグモニタモードに設定
 void CAppMode::SetDebugModeON()
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
-	if( pShare->m_sHandles.m_hwndDebug ){
-		if( IsSakuraMainWindow( pShare->m_sHandles.m_hwndDebug ) ){
-			return;
-		}
-	}
-	pShare->m_sHandles.m_hwndDebug = CEditWnd::getInstance()->GetHwnd();
-	this->_SetDebugMode(true);
+	const auto shared = legacy::shareddata::RequireSharedDataCapabilities();
+	const auto previous = shared.WindowEndpoints().Snapshot().DebugWindow();
+	if (IsSakuraMainWindow(cxx::WindowMessage::Sender(previous))) return;
+
+	auto& editor = *CEditWnd::getInstance();
+	shared.WindowEndpointWriter().SetDebugWindow(cxx::WindowMessage::ToWord(editor.GetHwnd()));
+	m_bDebugMode = true;
 	this->SetViewMode(false);	// ビューモード	// 2001/06/23 N.Nakatani アウトプット窓への出力テキストの追加F_ADDTAIL_Wが抑止されるのでとりあえずビューモードは辞めました
-	CEditWnd::getInstance()->UpdateCaption();
+	editor.UpdateCaption();
 }
 
 // 2005.06.24 Moca
 //! デバックモニタモードの解除
 void CAppMode::SetDebugModeOFF()
 {
-	DLLSHAREDATA* pShare = &GetDllShareData();
-	if( pShare->m_sHandles.m_hwndDebug == CEditWnd::getInstance()->GetHwnd() ){
-		pShare->m_sHandles.m_hwndDebug = nullptr;
-		this->_SetDebugMode(false);
-		CEditWnd::getInstance()->UpdateCaption();
-	}
+	const auto shared = legacy::shareddata::RequireSharedDataCapabilities();
+	auto& editor = *CEditWnd::getInstance();
+	const auto owner = cxx::WindowMessage::ToWord(editor.GetHwnd());
+	if (!shared.WindowEndpointWriter().ReleaseDebugWindow(owner)) return;
+	m_bDebugMode = false;
+	editor.UpdateCaption();
 }

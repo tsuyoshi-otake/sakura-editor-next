@@ -69,28 +69,33 @@ const char* const kMinimalGrammarJson = R"json(
 }
 )json";
 
-std::unique_ptr<textmate::Grammar> LoadMinimalGrammar()
+std::shared_ptr<const textmate::Grammar> LoadMinimalGrammar()
 {
 	auto result = TextMateJsonGrammarLoader::Load(kMinimalGrammarJson);
 	if (!result.Succeeded()) return nullptr;
-	return std::move(result.grammar);
+	return result.grammar;
 }
 
 //! Counting driver: wraps `TextMateTokenizer::TokenizeLine` so tests can
 //! measure how many lines a policy re-tokenized.
-struct CountingHarness final {
-	explicit CountingHarness(const textmate::Grammar& grammar) : tokenizer(grammar) {}
+class CountingHarness final {
+public:
+	explicit CountingHarness(const textmate::Grammar& grammar) : m_tokenizer(grammar) {}
 
 	std::vector<TextMateToken> Tokenize(std::wstring_view text, const RuleStackHandle& prev, RuleStackHandle& next)
 	{
-		++calls;
-		auto result = tokenizer.TokenizeLine(text, prev, next);
-		return std::move(result.tokens);
+		++m_calls;
+		return m_tokenizer.TokenizeLine(text, prev, next);
 	}
 
-	std::vector<std::wstring> lines;
-	TextMateTokenizer tokenizer;
-	std::size_t calls = 0;
+	[[nodiscard]] auto Oracle(const std::vector<std::wstring>& source);
+	[[nodiscard]] RuleStackHandle InitialState() const { return m_tokenizer.InitialState(); }
+	[[nodiscard]] std::size_t CallCount() const noexcept { return m_calls; }
+	void ResetCount() noexcept { m_calls = 0; }
+
+private:
+	TextMateTokenizer m_tokenizer;
+	std::size_t m_calls = 0;
 };
 
 TextMateLineCache::LineTextFn LineText(const std::vector<std::wstring>& lines)
@@ -137,19 +142,24 @@ std::vector<std::pair<std::vector<TextMateToken>, RuleStackHandle>> TokenizeFrom
 	for (const auto& line : lines) {
 		RuleStackHandle next;
 		auto r = tokenizer.TokenizeLine(line, state, next);
-		result.emplace_back(std::move(r.tokens), next);
+		result.emplace_back(std::move(r), next);
 		state = next;
 	}
 	return result;
+}
+
+auto CountingHarness::Oracle(const std::vector<std::wstring>& source)
+{
+	return TokenizeFromScratch(m_tokenizer, source);
 }
 
 bool TokensEqual(const std::vector<TextMateToken>& a, const std::vector<TextMateToken>& b)
 {
 	if (a.size() != b.size()) return false;
 	for (std::size_t i = 0; i < a.size(); ++i) {
-		if (a[i].utf16Start != b[i].utf16Start
-			|| a[i].utf16End != b[i].utf16End
-			|| a[i].scopes != b[i].scopes) return false;
+		if (a[i].Utf16Start() != b[i].Utf16Start()
+			|| a[i].Utf16End() != b[i].Utf16End()
+			|| a[i].Scopes() != b[i].Scopes()) return false;
 	}
 	return true;
 }
@@ -170,11 +180,11 @@ protected:
 		ASSERT_FALSE(source.empty()) << "bundled C grammar unreadable: " << path;
 		auto result = TextMateJsonGrammarLoader::Load(source);
 		ASSERT_TRUE(result.Succeeded()) << "bundled C grammar failed to parse";
-		m_grammar = std::move(result.grammar);
+		m_grammar = result.grammar;
 	}
 
-	std::unique_ptr<textmate::Grammar> m_grammar; //!< real bundled C grammar (bounded uses only)
-	std::unique_ptr<textmate::Grammar> m_mini;    //!< minimal in-test grammar (default)
+	std::shared_ptr<const textmate::Grammar> m_grammar; //!< real bundled C grammar (bounded uses only)
+	std::shared_ptr<const textmate::Grammar> m_mini;    //!< minimal in-test grammar (default)
 };
 
 // ---- invalidation / convergence ----
@@ -182,46 +192,46 @@ protected:
 TEST_F(TextMateLineCacheTest, EditAtLine5000RetokenizesOnlyOneLine)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeBlankLines(10000);
+	auto sourceLines = MakeBlankLines(10000);
 
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	ASSERT_EQ(cache.EnsureResolved(9999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness)).tokenized, 10000u);
-	ASSERT_EQ(harness.calls, 10000u);
-	const std::size_t baseline = harness.calls; // legacy policy: this many calls after every edit
+	cache.Reset(sourceLines.size());
+	ASSERT_EQ(cache.EnsureResolved(9999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness)).tokenized, 10000u);
+	ASSERT_EQ(harness.CallCount(), 10000u);
+	const std::size_t baseline = harness.CallCount(); // legacy policy: this many calls after every edit
 
 	// Edit line 5000 without changing its end state.
-	harness.lines[5000] = L"int renamed = 1;";
-	harness.calls = 0;
+	sourceLines[5000] = L"int renamed = 1;";
+	harness.ResetCount();
 	cache.AcceptChange(5000, 1, 1);
 	EXPECT_TRUE(cache.IsInvalid(5000));
-	EXPECT_EQ(cache.EnsureResolved(9999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness)).tokenized, 1u);
-	EXPECT_EQ(harness.calls, 1u);
+	EXPECT_EQ(cache.EnsureResolved(9999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness)).tokenized, 1u);
+	EXPECT_EQ(harness.CallCount(), 1u);
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
-	EXPECT_LT(harness.calls, baseline);
+	EXPECT_LT(harness.CallCount(), baseline);
 }
 
 
 TEST_F(TextMateLineCacheTest, UnclosedBlockCommentDoesNotConvergeFalsely)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeBlankLines(1000);
+	auto sourceLines = MakeBlankLines(1000);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
-	harness.lines[500] = L"/* unclosed comment start";
-	harness.calls = 0;
+	sourceLines[500] = L"/* unclosed comment start";
+	harness.ResetCount();
 	cache.AcceptChange(500, 1, 1);
 	// The comment opens a frame: every line below has a different end state, so
 	// re-tokenization must run past the edit to end of document (no false
 	// convergence at line 501).
-	auto r = cache.EnsureResolved(999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 500u);
+	auto r = cache.EnsureResolved(999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 500u);
 	EXPECT_EQ(r.firstNewlyInvalidatedLine, std::optional<std::size_t>(501));
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 
@@ -229,32 +239,32 @@ TEST_F(TextMateLineCacheTest, UnclosedBlockCommentDoesNotConvergeFalsely)
 	// inside-comment state, so the new plain states differ all the way down:
 	// VS Code's model re-tokenizes those 400 lines too (their colors really
 	// change back).
-	harness.lines[600] = L"*/ int after = 2;";
-	harness.calls = 0;
+	sourceLines[600] = L"*/ int after = 2;";
+	harness.ResetCount();
 	cache.AcceptChange(600, 1, 1);
-	cache.EnsureResolved(999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 400u);
+	cache.EnsureResolved(999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 400u);
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 }
 
 TEST_F(TextMateLineCacheTest, TwoPendingEditsBothRetokenize)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeBlankLines(10000);
+	auto sourceLines = MakeBlankLines(10000);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(9999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(9999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
-	harness.lines[5000] = L"int a = 1;";
-	harness.lines[3000] = L"int b = 2;";
+	sourceLines[5000] = L"int a = 1;";
+	sourceLines[3000] = L"int b = 2;";
 	cache.AcceptChange(5000, 1, 1);
 	cache.AcceptChange(3000, 1, 1);
-	harness.calls = 0;
-	cache.EnsureResolved(9999, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 2u);
+	harness.ResetCount();
+	cache.EnsureResolved(9999, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 2u);
 	EXPECT_FALSE(cache.IsInvalid(3000));
 	EXPECT_FALSE(cache.IsInvalid(5000));
 	// Line 5000's tokens must be for the NEW text (guards the frontier=size bug).
@@ -266,63 +276,63 @@ TEST_F(TextMateLineCacheTest, TwoPendingEditsBothRetokenize)
 TEST_F(TextMateLineCacheTest, MultiLineSameCountReplaceRetokenizesAllLines)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(600);
+	auto sourceLines = MakeCLines(600);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(599, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(599, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
-	harness.lines[500] = L"int x = 1;";
-	harness.lines[501] = L"/* opened */ int y = 2;"; // opens AND closes a comment
-	harness.lines[502] = L"int z = 3;";
+	sourceLines[500] = L"int x = 1;";
+	sourceLines[501] = L"/* opened */ int y = 2;"; // opens AND closes a comment
+	sourceLines[502] = L"int z = 3;";
 	cache.AcceptChange(500, 3, 3); // delta == 0
-	harness.calls = 0;
-	cache.EnsureResolved(599, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 3u);
+	harness.ResetCount();
+	cache.EnsureResolved(599, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 3u);
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 }
 
 TEST_F(TextMateLineCacheTest, InsertAndDeleteLinesRealignTail)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(600);
+	auto sourceLines = MakeCLines(600);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(599, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(599, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
 	// Insert 3 lines at 400.
-	harness.lines.insert(harness.lines.begin() + 400, { L"int i1 = 0;", L"int i2 = 0;", L"int i3 = 0;" });
+	sourceLines.insert(sourceLines.begin() + 400, { L"int i1 = 0;", L"int i2 = 0;", L"int i3 = 0;" });
 	cache.AcceptChange(400, 0, 3);
 	EXPECT_EQ(cache.LineCount(), 603u);
-	harness.calls = 0;
-	cache.EnsureResolved(602, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	harness.ResetCount();
+	cache.EnsureResolved(602, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	// 3 new lines + the first old tail line proving convergence.
-	EXPECT_EQ(harness.calls, 4u);
+	EXPECT_EQ(harness.CallCount(), 4u);
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 
 	// Delete them again. The first shifted-up tail line is re-validated once
 	// and the stored state proves convergence for everything below.
-	harness.lines.erase(harness.lines.begin() + 400, harness.lines.begin() + 403);
+	sourceLines.erase(sourceLines.begin() + 400, sourceLines.begin() + 403);
 	cache.AcceptChange(400, 3, 0);
 	EXPECT_EQ(cache.LineCount(), 600u);
-	harness.calls = 0;
-	cache.EnsureResolved(599, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 1u);
+	harness.ResetCount();
+	cache.EnsureResolved(599, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 1u);
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 }
 
 TEST_F(TextMateLineCacheTest, InvalidLineKeepsPaintingOldTokens)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(460);
+	auto sourceLines = MakeCLines(460);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(459, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(459, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
 	const auto* before = cache.GetTokens(451);
 	ASSERT_NE(nullptr, before);
@@ -330,10 +340,10 @@ TEST_F(TextMateLineCacheTest, InvalidLineKeepsPaintingOldTokens)
 
 	// An unclosed comment at 100 propagates invalidity as resolution advances:
 	// stop at 450 so 451 is marked invalid but not yet re-tokenized.
-	harness.lines[100] = L"/* unclosed";
+	sourceLines[100] = L"/* unclosed";
 	cache.AcceptChange(100, 1, 1);
-	cache.EnsureResolved(450, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.EnsureResolved(450, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	EXPECT_TRUE(cache.IsInvalid(451));
 	const auto* after = cache.GetTokens(451);
 	ASSERT_NE(nullptr, after);
@@ -347,15 +357,15 @@ TEST_F(TextMateLineCacheTest, InvalidLineKeepsPaintingOldTokens)
 TEST_F(TextMateLineCacheTest, BudgetSplitsResolutionAcrossCalls)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(300);
+	auto sourceLines = MakeCLines(300);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
+	cache.Reset(sourceLines.size());
 	EXPECT_EQ(cache.StoredLineCount(), 0u);
-	EXPECT_EQ(cache.EnsureResolved(299, 128, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness)).tokenized, 128u);
+	EXPECT_EQ(cache.EnsureResolved(299, 128, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness)).tokenized, 128u);
 	EXPECT_EQ(cache.StoredLineCount(), 128u);
 	EXPECT_EQ(cache.FirstInvalidLine(), 128u);
-	EXPECT_FALSE(cache.Entry(299).hasTokens);
+	EXPECT_FALSE(cache.HasTokens(299));
 	EXPECT_EQ(cache.GetTokens(299), nullptr);
 
 	// Edits in the unvisited suffix must not allocate through the edit.
@@ -364,8 +374,8 @@ TEST_F(TextMateLineCacheTest, BudgetSplitsResolutionAcrossCalls)
 	cache.AcceptChange(200, 1, 0);
 	EXPECT_EQ(cache.StoredLineCount(), 128u);
 	EXPECT_EQ(cache.LineCount(), 300u);
-	EXPECT_EQ(cache.EnsureResolved(299, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness)).tokenized, 172u);
+	EXPECT_EQ(cache.EnsureResolved(299, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness)).tokenized, 172u);
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 
 	// Replace across the cached boundary. The remaining suffix still has
@@ -373,14 +383,14 @@ TEST_F(TextMateLineCacheTest, BudgetSplitsResolutionAcrossCalls)
 	cache.Reset(1'000'000);
 	EXPECT_EQ(cache.StoredLineCount(), 0u);
 	EXPECT_TRUE(cache.IsInvalid(999'999));
-	cache.EnsureResolved(299, 128, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.EnsureResolved(299, 128, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	cache.AcceptChange(100, 999'900, 200);
 	EXPECT_EQ(cache.LineCount(), 300u);
 	EXPECT_EQ(cache.StoredLineCount(), 100u);
 	EXPECT_EQ(cache.FirstInvalidLine(), 100u);
-	EXPECT_EQ(cache.EnsureResolved(299, 200, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness)).tokenized, 200u);
+	EXPECT_EQ(cache.EnsureResolved(299, 200, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness)).tokenized, 200u);
 	EXPECT_TRUE(cache.HasTokens(299));
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 }
@@ -390,18 +400,18 @@ TEST_F(TextMateLineCacheTest, TypingInsideLineLeavesNextLineValid)
 	// R8: a 1->1 in-line edit whose end state is unchanged must tokenize
 	// exactly one line; the next line keeps its valid flag.
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(300);
+	auto sourceLines = MakeCLines(300);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(299, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(299, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
-	harness.lines[200] = L"int value_200 = 777;";
-	harness.calls = 0;
+	sourceLines[200] = L"int value_200 = 777;";
+	harness.ResetCount();
 	cache.AcceptChange(200, 1, 1);
-	cache.EnsureResolved(299, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 1u);
+	cache.EnsureResolved(299, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 1u);
 	EXPECT_FALSE(cache.IsInvalid(201));
 }
 
@@ -410,37 +420,30 @@ TEST_F(TextMateLineCacheTest, CommentOpenMarksNextLineInvalidAndRepaintReported)
 	// R8/R14: typing `/*` changes the line's end state, so the next line is
 	// invalidated in the same call and EnsureResolved reports the transition.
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(300);
+	auto sourceLines = MakeCLines(300);
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(299, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(299, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
-	harness.lines[200] = L"/* comment begins";
-	harness.calls = 0;
+	sourceLines[200] = L"/* comment begins";
+	harness.ResetCount();
 	cache.AcceptChange(200, 1, 1);
-	auto r = cache.EnsureResolved(200, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
-	EXPECT_EQ(harness.calls, 1u);
+	auto r = cache.EnsureResolved(200, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
+	EXPECT_EQ(harness.CallCount(), 1u);
 	EXPECT_TRUE(cache.IsInvalid(201));
 	EXPECT_EQ(r.firstNewlyInvalidatedLine, std::optional<std::size_t>(201));
 }
 
 // ---- ApplyEdits ----
 
-struct SimpleEdit {
-	bool full = false;
-	CLogicInt firstLine = CLogicInt(0);
-	CLogicInt oldLineCount = CLogicInt(0);
-	CLogicInt newLineCount = CLogicInt(0);
-};
-
 TEST(TextMateLineCacheEdits, FullRecordResetsToCurrentLineCount)
 {
 	TextMateLineCache cache;
 	cache.Reset(10);
-	std::vector<SimpleEdit> edits{ SimpleEdit{false, CLogicInt(2), CLogicInt(1), CLogicInt(1)},
-		SimpleEdit{true, CLogicInt(0), CLogicInt(0), CLogicInt(0)} };
+	const std::vector<DocTextEdit> edits{ DocTextEdit{ 1, CLogicInt(2), CLogicInt(1), CLogicInt(1), false },
+		DocTextEdit{ 2, CLogicInt(0), CLogicInt(0), CLogicInt(0), true } };
 	// A full record discards earlier records and resizes to the real document.
 	cache.ApplyEdits(edits, 7);
 	EXPECT_EQ(cache.LineCount(), 7u);
@@ -457,7 +460,7 @@ void AssertCacheInvariants(const TextMateLineCache& cache)
 	for (std::size_t i = 0; i < cache.LineCount(); ++i) {
 		if (!cache.IsInvalid(i)) {
 			EXPECT_TRUE(cache.HasTokens(i)) << "valid line without tokens: " << i;
-			EXPECT_TRUE(cache.Entry(i).stateAfter != nullptr)
+			EXPECT_TRUE(cache.StateAfter(i) != nullptr)
 				<< "valid line without stateAfter: " << i;
 		}
 	}
@@ -469,11 +472,11 @@ void AssertCacheInvariants(const TextMateLineCache& cache)
 TEST_F(TextMateLineCacheTest, PendingRangeBeforeNewMarkIsMergedNotDropped)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(10);
+	auto sourceLines = MakeCLines(10);
 	TextMateLineCache cache;
 	cache.Reset(10);
-	cache.EnsureResolved(2, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.EnsureResolved(2, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	// invalid == { [3,10) }
 	cache.AcceptChange(5, 1, 1); // -> { [3,5), [6,10) }
 	cache.AcceptChange(5, 1, 1); // marks [5,6) -- must merge back to { [3,10) }
@@ -481,14 +484,14 @@ TEST_F(TextMateLineCacheTest, PendingRangeBeforeNewMarkIsMergedNotDropped)
 	EXPECT_TRUE(cache.IsInvalid(4));
 	EXPECT_TRUE(cache.IsInvalid(5));
 	AssertCacheInvariants(cache);
-	cache.EnsureResolved(9, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.EnsureResolved(9, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
-	const auto oracle = TokenizeFromScratch(harness.tokenizer, harness.lines);
+	const auto oracle = harness.Oracle(sourceLines);
 	for (std::size_t i = 0; i < 10; ++i) {
 		ASSERT_NE(nullptr, cache.GetTokens(i));
 		EXPECT_TRUE(TokensEqual(*cache.GetTokens(i), oracle[i].first)) << i;
-		EXPECT_TRUE(textmate::Equivalent(cache.Entry(i).stateAfter, oracle[i].second)) << i;
+		EXPECT_TRUE(textmate::Equivalent(cache.StateAfter(i), oracle[i].second)) << i;
 	}
 }
 
@@ -497,11 +500,11 @@ TEST_F(TextMateLineCacheTest, PendingRangeBeforeNewMarkIsMergedNotDropped)
 TEST_F(TextMateLineCacheTest, InvalidRangeMergeShapes)
 {
 	CountingHarness harness(*m_mini);
-	harness.lines = MakeCLines(10);
+	auto sourceLines = MakeCLines(10);
 	TextMateLineCache cache;
 	cache.Reset(10);
-	cache.EnsureResolved(9, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.EnsureResolved(9, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 
 	cache.AcceptChange(2, 1, 1); // {2}
 	cache.AcceptChange(5, 1, 1); // {2},{5}
@@ -537,10 +540,10 @@ TEST_F(TextMateLineCacheTest, InvalidRangeMergeShapes)
 	EXPECT_EQ(cache.FirstInvalidLine(), 2u);
 	AssertCacheInvariants(cache);
 
-	cache.EnsureResolved(9, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.EnsureResolved(9, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
-	const auto oracle = TokenizeFromScratch(harness.tokenizer, harness.lines);
+	const auto oracle = harness.Oracle(sourceLines);
 	for (std::size_t i = 0; i < 10; ++i) {
 		ASSERT_NE(nullptr, cache.GetTokens(i));
 		EXPECT_TRUE(TokensEqual(*cache.GetTokens(i), oracle[i].first)) << i;
@@ -553,7 +556,7 @@ TEST(TextMateLineCacheEdits, InconsistentDeltaResetsAndFailsClosed)
 	cache.Reset(10);
 	// The records' net delta (+5) does not match the real line count (10->4),
 	// so the cache cannot reconstruct: it resets to the reported count.
-	std::vector<SimpleEdit> edits{ SimpleEdit{false, CLogicInt(1), CLogicInt(0), CLogicInt(5)} };
+	const std::vector<DocTextEdit> edits{ DocTextEdit{ 1, CLogicInt(1), CLogicInt(0), CLogicInt(5), false } };
 	cache.ApplyEdits(edits, 4);
 	EXPECT_EQ(cache.LineCount(), 4u);
 	EXPECT_EQ(cache.FirstInvalidLine(), 0u);
@@ -561,85 +564,60 @@ TEST(TextMateLineCacheEdits, InconsistentDeltaResetsAndFailsClosed)
 
 // ---- Equivalent ----
 
+namespace {
+using Frame = textmate::TextMateRuleStackFrame;
+
+struct FrameFixture final {
+	const std::shared_ptr<textmate::Grammar> grammar = std::make_shared<textmate::Grammar>();
+	const textmate::TextMateRule rule{ *grammar, 0, textmate::ERuleKind::BeginEnd };
+
+	[[nodiscard]] RuleStackHandle Make(std::wstring_view name = L"n", RuleStackHandle parent = {},
+		std::wstring end = {}) const
+	{
+		const Frame::Context context{ *grammar, rule, name };
+		return std::make_shared<const Frame>(std::move(parent), context, std::move(end));
+	}
+};
+} // namespace
+
 TEST(TextMateStateEquivalent, IndependentlyBuiltSameContextAreEqual)
 {
-	static textmate::TextMateRule ruleStub;
-	auto makeFrame = [] {
-		auto frame = std::make_shared<textmate::TextMateRuleStackFrame>();
-		frame->rule = &ruleStub;
-		frame->name = L"comment.block.c";
-		frame->endOrWhileSource = L"\\*/";
-		return frame;
-	};
-	auto root1 = std::make_shared<textmate::TextMateRuleStackFrame>();
-	auto root2 = std::make_shared<textmate::TextMateRuleStackFrame>();
-	auto f1 = makeFrame(); f1->parent = root1;
-	auto f2 = makeFrame(); f2->parent = root2;
+	const FrameFixture fixture;
+	const auto f1 = fixture.Make(L"comment.block.c", fixture.Make(L""), L"\\*/");
+	const auto f2 = fixture.Make(L"comment.block.c", fixture.Make(L""), L"\\*/");
 	EXPECT_TRUE(textmate::Equivalent(f1, f2));
 }
 
 TEST(TextMateStateEquivalent, DifferentEndSourceDiffers)
 {
-	static textmate::TextMateRule ruleStub;
-	auto mk = [](std::wstring endSource) {
-		auto f = std::make_shared<textmate::TextMateRuleStackFrame>();
-		f->rule = &ruleStub; f->endOrWhileSource = std::move(endSource);
-		return f;
-	};
-	EXPECT_FALSE(textmate::Equivalent(mk(L"<<-EOF"), mk(L"<<-END"))); // two heredocs
+	const FrameFixture fixture;
+	EXPECT_FALSE(textmate::Equivalent(fixture.Make(L"", {}, L"<<-EOF"), fixture.Make(L"", {}, L"<<-END")));
 }
 
 TEST(TextMateStateEquivalent, DifferentNameOrParentDiffers)
 {
-	static textmate::TextMateRule ruleStub;
-	auto mk = [] {
-		auto f = std::make_shared<textmate::TextMateRuleStackFrame>();
-		f->rule = &ruleStub; f->name = L"n"; return f;
-	};
-	auto a = mk(); auto b = mk();
-	EXPECT_TRUE(textmate::Equivalent(a, b));
-	b->name = L"other";
-	EXPECT_FALSE(textmate::Equivalent(a, b));
-	auto c = mk(); c->parent = a;
-	EXPECT_FALSE(textmate::Equivalent(a, c));
+	const FrameFixture fixture;
+	const auto a = fixture.Make();
+	EXPECT_TRUE(textmate::Equivalent(a, fixture.Make()));
+	EXPECT_FALSE(textmate::Equivalent(a, fixture.Make(L"other")));
+	EXPECT_FALSE(textmate::Equivalent(a, fixture.Make(L"n", a)));
 }
 
-// M1: every compared field distinguishes frames. Two frames equal in all
-// fields except the named one must compare unequal -- killing mutants that
-// drop any single comparison in `Equivalent`.
+// M1: vary exactly one field in each independently constructed context.
 TEST(TextMateStateEquivalent, EachComparedFieldDistinguishes)
 {
-	static textmate::TextMateRule ruleA, ruleB;
-	static textmate::Grammar grammarA, grammarB;
-	auto mk = [] {
-		auto f = std::make_shared<textmate::TextMateRuleStackFrame>();
-		f->rule = &ruleA;
-		f->owningGrammar = &grammarA;
-		f->name = L"same.name";
-		f->contentName = L"same.content";
-		f->isWhileRule = false;
-		f->endOrWhileSource = L"same-end";
-		return f;
+	const FrameFixture a, b;
+	const auto mk = [](const textmate::Grammar& owner, const textmate::TextMateRule& rule,
+		bool isWhile = false, std::wstring_view content = L"same.content") {
+		const Frame::Context context{ owner, rule, L"same.name", content, isWhile };
+		return std::make_shared<const Frame>(nullptr, context, L"same-end");
 	};
-	const auto base = mk();
-	EXPECT_TRUE(textmate::Equivalent(base, mk())); // control: all fields equal
-
-	{
-		auto f = mk(); f->rule = &ruleB;
-		EXPECT_FALSE(textmate::Equivalent(base, f)) << "field: rule";
-	}
-	{
-		auto f = mk(); f->owningGrammar = &grammarB;
-		EXPECT_FALSE(textmate::Equivalent(base, f)) << "field: owningGrammar";
-	}
-	{
-		auto f = mk(); f->isWhileRule = true;
-		EXPECT_FALSE(textmate::Equivalent(base, f)) << "field: isWhileRule";
-	}
-	{
-		auto f = mk(); f->contentName = L"other.content";
-		EXPECT_FALSE(textmate::Equivalent(base, f)) << "field: contentName";
-	}
+	const auto base = mk(*a.grammar, a.rule);
+	EXPECT_TRUE(textmate::Equivalent(base, mk(*a.grammar, a.rule)));
+	EXPECT_FALSE(textmate::Equivalent(base, mk(*a.grammar, b.rule))) << "field: rule";
+	EXPECT_FALSE(textmate::Equivalent(base, mk(*b.grammar, a.rule))) << "field: owningGrammar";
+	EXPECT_FALSE(textmate::Equivalent(base, mk(*a.grammar, a.rule, true))) << "field: isWhileRule";
+	EXPECT_FALSE(textmate::Equivalent(base, mk(*a.grammar, a.rule, false, L"other.content"))) << "field: contentName";
 }
 
 // ---- ApplyEdits `full` record ----
@@ -658,13 +636,12 @@ TEST(TextMateLineCacheEdits, FullRecordResetsWithoutLineCountChange)
 	auto lineText = LineText(lines);
 	auto tokenize = [&tokenizer](std::wstring_view text, const RuleStackHandle& prev,
 		RuleStackHandle& next) {
-		auto r = tokenizer.TokenizeLine(text, prev, next);
-		return std::move(r.tokens);
+		return tokenizer.TokenizeLine(text, prev, next);
 	};
 	cache.EnsureResolved(9, 100000, tokenizer.InitialState(), lineText, tokenize);
 	ASSERT_EQ(cache.FirstInvalidLine(), 10u); // fully resolved
 
-	std::vector<SimpleEdit> edits{ SimpleEdit{true, CLogicInt(0), CLogicInt(0), CLogicInt(0)} };
+	const std::vector<DocTextEdit> edits{ DocTextEdit{ 1, CLogicInt(0), CLogicInt(0), CLogicInt(0), true } };
 	cache.ApplyEdits(edits, 10); // same line count -- delta cannot hide `full`
 
 	EXPECT_EQ(cache.FirstInvalidLine(), 0u);
@@ -689,18 +666,10 @@ void Replace(CDocLineMgr& mgr, CLogicPoint from, CLogicPoint to,
 {
 	COpeLineData ins;
 	for (const wchar_t* s : insLines) {
-		CLineData line;
-		line.cmemLine = s;
-		line.nSeq = 1;
-		ins.push_back(line);
+		ins.emplace_back(s, 1);
 	}
-	DocLineReplaceArg arg{};
-	arg.sDelRange = CLogicRange(from, to);
-	arg.pcmemDeleted = nullptr;
-	arg.pInsData = ins.empty() ? nullptr : &ins;
-	arg.nDelSeq = 1;
-	arg.nInsSeq = -1;
-	CSearchAgent(&mgr).ReplaceData(&arg, false);
+	(void)CSearchAgent(&mgr).ReplaceData(
+		{ CLogicRange(from, to), nullptr, ins.empty() ? nullptr : &ins, 1 }, false);
 }
 
 std::vector<std::wstring> DocLines(const CDocLineMgr& mgr)
@@ -720,19 +689,19 @@ TEST_F(TextMateLineCacheTest, ApplyEditsFromRealReplaceDataMarksExpectedLines)
 	CountingHarness harness(*m_mini);
 	CDocLineMgr mgr;
 	FillDoc(mgr, MakeCLines(50));
-	harness.lines = DocLines(mgr);
+	auto sourceLines = DocLines(mgr);
 
 	TextMateLineCache cache;
-	cache.Reset(harness.lines.size());
-	cache.EnsureResolved(49, 100000, harness.tokenizer.InitialState(),
-		LineText(harness.lines), Tokenizer(harness));
+	cache.Reset(sourceLines.size());
+	cache.EnsureResolved(49, 100000, harness.InitialState(),
+		LineText(sourceLines), Tokenizer(harness));
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 
 	// A real in-line ReplaceData on line 20: records one precise edit, applies
 	// it, and only line 20 becomes invalid.
 	const std::uint64_t seen = mgr.GetTextRevision();
 	Replace(mgr, CLogicPoint(0, 20), CLogicPoint(3, 20), { L"int edited_20 = 5" });
-	harness.lines = DocLines(mgr);
+	sourceLines = DocLines(mgr);
 	std::vector<DocTextEdit> edits;
 	ASSERT_TRUE(mgr.CollectTextEdits(seen, edits));
 	ASSERT_EQ(edits.size(), 1u);
@@ -740,8 +709,8 @@ TEST_F(TextMateLineCacheTest, ApplyEditsFromRealReplaceDataMarksExpectedLines)
 	EXPECT_EQ(static_cast<int>(edits[0].oldLineCount), 1);
 	EXPECT_EQ(static_cast<int>(edits[0].newLineCount), 1);
 	EXPECT_FALSE(edits[0].full);
-	cache.ApplyEdits(edits, harness.lines.size());
-	EXPECT_EQ(cache.LineCount(), harness.lines.size());
+	cache.ApplyEdits(edits, sourceLines.size());
+	EXPECT_EQ(cache.LineCount(), sourceLines.size());
 	EXPECT_TRUE(cache.IsInvalid(20));
 	EXPECT_FALSE(cache.IsInvalid(19));
 	EXPECT_FALSE(cache.IsInvalid(21));
@@ -770,8 +739,7 @@ void RunRandomRealEdits(const textmate::Grammar& grammar, int iterations)
 		return i < lines.size() ? std::wstring_view(lines[i]) : std::wstring_view{};
 	};
 	auto tokenize = [&tokenizer](std::wstring_view text, const RuleStackHandle& prev, RuleStackHandle& next) {
-		auto result = tokenizer.TokenizeLine(text, prev, next);
-		return std::move(result.tokens);
+		return tokenizer.TokenizeLine(text, prev, next);
 	};
 	cache.EnsureResolved(lines.size() - 1, 100000, tokenizer.InitialState(), lineText, tokenize);
 
@@ -865,8 +833,7 @@ void RunRandomRealEdits(const textmate::Grammar& grammar, int iterations)
 		const auto oracle = TokenizeFromScratch(tokenizer, lines);
 		ASSERT_EQ(oracle.size(), lines.size());
 		for (std::size_t i = 0; i < lines.size(); ++i) {
-			const auto& entry = cache.Entry(i);
-			const bool stateOk = textmate::Equivalent(entry.stateAfter, oracle[i].second);
+			const bool stateOk = textmate::Equivalent(cache.StateAfter(i), oracle[i].second);
 			const auto* tokens = cache.GetTokens(i);
 			const bool tokensOk = tokens != nullptr && TokensEqual(*tokens, oracle[i].first);
 			if (!stateOk || !tokensOk) {
@@ -882,11 +849,11 @@ void RunRandomRealEdits(const textmate::Grammar& grammar, int iterations)
 						(int)e.firstLine, (int)e.oldLineCount, (int)e.newLineCount);
 				std::fprintf(stderr, "cache tokens (%zu):", tokens ? tokens->size() : SIZE_MAX);
 				if (tokens) for (const auto& t : *tokens) {
-					std::fprintf(stderr, " [%zu,%zu)", t.utf16Start, t.utf16End);
+					std::fprintf(stderr, " [%zu,%zu)", t.Utf16Start(), t.Utf16End());
 				}
 				std::fprintf(stderr, "\noracle tokens (%zu):", oracle[i].first.size());
 				for (const auto& t : oracle[i].first)
-					std::fprintf(stderr, " [%zu,%zu)", t.utf16Start, t.utf16End);
+					std::fprintf(stderr, " [%zu,%zu)", t.Utf16Start(), t.Utf16End());
 				std::fprintf(stderr, "\n");
 				FAIL();
 			}
@@ -930,8 +897,7 @@ TEST_F(TextMateLineCacheTest, RandomRealEditsWithBudgetOneMatchOracle)
 		return i < lines.size() ? std::wstring_view(lines[i]) : std::wstring_view{};
 	};
 	auto tokenize = [&tokenizer](std::wstring_view text, const RuleStackHandle& prev, RuleStackHandle& next) {
-		auto result = tokenizer.TokenizeLine(text, prev, next);
-		return std::move(result.tokens);
+		return tokenizer.TokenizeLine(text, prev, next);
 	};
 	cache.EnsureResolved(lines.size() - 1, 100000, tokenizer.InitialState(), lineText, tokenize);
 
@@ -968,7 +934,7 @@ TEST_F(TextMateLineCacheTest, RandomRealEditsWithBudgetOneMatchOracle)
 		cache.EnsureResolved(lines.size() - 1, 100000, tokenizer.InitialState(), lineText, tokenize);
 		const auto oracle = TokenizeFromScratch(tokenizer, lines);
 		for (std::size_t i = 0; i < lines.size(); ++i) {
-			EXPECT_TRUE(textmate::Equivalent(cache.Entry(i).stateAfter, oracle[i].second))
+			EXPECT_TRUE(textmate::Equivalent(cache.StateAfter(i), oracle[i].second))
 				<< "seed=" << kSeed << " iter=" << iteration << " line=" << i;
 			ASSERT_NE(nullptr, cache.GetTokens(i));
 			EXPECT_TRUE(TokensEqual(*cache.GetTokens(i), oracle[i].first))
@@ -981,7 +947,7 @@ TEST_F(TextMateLineCacheTest, RandomRealEditsWithBudgetOneMatchOracle)
 	cache.EnsureResolved(lines.size() - 1, 100000, tokenizer.InitialState(), lineText, tokenize);
 	const auto oracle = TokenizeFromScratch(tokenizer, lines);
 	for (std::size_t i = 0; i < lines.size(); ++i) {
-		EXPECT_TRUE(textmate::Equivalent(cache.Entry(i).stateAfter, oracle[i].second))
+		EXPECT_TRUE(textmate::Equivalent(cache.StateAfter(i), oracle[i].second))
 			<< "seed=" << kSeed << " line=" << i;
 		ASSERT_NE(nullptr, cache.GetTokens(i));
 		EXPECT_TRUE(TokensEqual(*cache.GetTokens(i), oracle[i].first)) << "seed=" << kSeed << " line=" << i;

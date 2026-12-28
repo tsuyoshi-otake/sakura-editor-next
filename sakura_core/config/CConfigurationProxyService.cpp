@@ -54,16 +54,13 @@ bool IsDeadlineExceeded(std::optional<std::chrono::steady_clock::time_point> dea
 
 wchar_t Lower(wchar_t value) noexcept
 {
-	return value <= 0x7f ? static_cast<wchar_t>(std::towlower(value)) : static_cast<wchar_t>(std::towlower(value));
+	return static_cast<wchar_t>(std::towlower(value));
 }
 
 std::wstring Lowered(std::wstring_view value)
 {
-	std::wstring result;
-	result.reserve(value.size());
-	for (const auto character : value) {
-		result.push_back(Lower(character));
-	}
+	std::wstring result(value);
+	std::transform(result.begin(), result.end(), result.begin(), Lower);
 	return result;
 }
 
@@ -167,114 +164,115 @@ bool IsDomain(std::wstring_view value) noexcept
 }
 
 struct Endpoint final {
-	std::wstring host;
-	std::uint16_t port = 0;
-	bool ipv6 = false;
+	Endpoint(std::wstring canonicalHost, std::uint16_t effectivePort, bool isIpv6)
+		: host(std::move(canonicalHost)), port(effectivePort), ipv6(isIpv6) {}
+	const std::wstring host;
+	const std::uint16_t port;
+	const bool ipv6;
 };
 
-bool ParseAuthority(std::wstring_view authority, std::wstring_view scheme, Endpoint& endpoint) noexcept
+std::optional<Endpoint> ParseAuthority(std::wstring_view authority, std::wstring_view scheme)
 {
 	if (authority.empty() || authority.size() > kMaximumHostLength + 8 || authority.find(L'@') != std::wstring_view::npos) {
-		return false;
+		return std::nullopt;
 	}
 	std::wstring_view host;
 	std::optional<std::uint16_t> port;
 	if (authority.front() == L'[') {
 		const auto close = authority.find(L']');
 		if (close == std::wstring_view::npos || close == 1) {
-			return false;
+			return std::nullopt;
 		}
 		host = authority.substr(1, close - 1);
 		if (!IsIpv6(host)) {
-			return false;
+			return std::nullopt;
 		}
 		const auto tail = authority.substr(close + 1);
 		if (!tail.empty() && (tail.front() != L':' || !ParsePort(tail.substr(1), port))) {
-			return false;
+			return std::nullopt;
 		}
-		endpoint.ipv6 = true;
 	} else {
 		const auto colon = authority.find(L':');
 		if (colon != std::wstring_view::npos) {
 			if (authority.find(L':', colon + 1) != std::wstring_view::npos || !ParsePort(authority.substr(colon + 1), port)) {
-				return false;
+				return std::nullopt;
 			}
 			host = authority.substr(0, colon);
 		} else {
 			host = authority;
 		}
 		if (!(IsIpv4(host) || IsDomain(host))) {
-			return false;
+			return std::nullopt;
 		}
 	}
 	if (host.empty()) {
-		return false;
+		return std::nullopt;
 	}
-	endpoint.host = Lowered(host);
-	endpoint.port = port.value_or(scheme == L"https" ? 443 : scheme == L"http" ? 80 : 0);
-	return endpoint.port != 0;
+	const auto effectivePort = port.value_or(scheme == L"https" ? 443 : scheme == L"http" ? 80 : 0);
+	if (effectivePort == 0) return std::nullopt;
+	return std::optional<Endpoint>(std::in_place, Lowered(host), effectivePort, authority.front() == L'[');
 }
 
-bool ParseTarget(std::wstring_view value, Endpoint& endpoint)
+std::optional<Endpoint> ParseTarget(std::wstring_view value)
 {
 	const auto parsed = platform::uri::Uri::Parse(value);
-	if (!parsed || !parsed.value->HasAuthority() || (parsed.value->Scheme() != L"http" && parsed.value->Scheme() != L"https")) {
-		return false;
+	if (!parsed || !parsed.Value()->HasAuthority() || (parsed.Value()->Scheme() != L"http" && parsed.Value()->Scheme() != L"https")) {
+		return std::nullopt;
 	}
-	return ParseAuthority(parsed.value->Authority(), parsed.value->Scheme(), endpoint);
+	return ParseAuthority(parsed.Value()->Authority(), parsed.Value()->Scheme());
 }
 
 enum class ENoProxyKind : std::uint8_t { Exact, DomainSuffix, WildcardSuffix, Global };
 
 struct NoProxyPattern final {
-	ENoProxyKind kind = ENoProxyKind::Exact;
-	std::wstring host;
-	std::optional<std::uint16_t> port;
-	bool ipv6 = false;
+	const ENoProxyKind kind = ENoProxyKind::Exact;
+	const std::wstring host;
+	const std::optional<std::uint16_t> port;
+	const bool ipv6 = false;
 };
 
-bool ParseNoProxyPattern(std::wstring_view value, NoProxyPattern& pattern) noexcept
+[[nodiscard]] std::optional<NoProxyPattern> ParseNoProxyPattern(std::wstring_view value)
 {
 	if (value.empty() || value.size() > 256 || value.find_first_of(L"/\\?#@ \t\r\n") != std::wstring_view::npos) {
-		return false;
+		return std::nullopt;
 	}
 	if (value == L"*") {
-		pattern.kind = ENoProxyKind::Global;
-		return true;
+		return std::optional<NoProxyPattern>(std::in_place, ENoProxyKind::Global,
+			std::wstring{}, std::nullopt, false);
 	}
+	std::optional<std::uint16_t> port;
 	std::wstring_view host = value;
 	if (value.front() == L'[') {
 		const auto close = value.find(L']');
 		if (close == std::wstring_view::npos || close == 1 || !IsIpv6(value.substr(1, close - 1))) {
-			return false;
+			return std::nullopt;
 		}
 		const auto tail = value.substr(close + 1);
-		if (!tail.empty() && (tail.front() != L':' || !ParsePort(tail.substr(1), pattern.port))) {
-			return false;
+		if (!tail.empty() && (tail.front() != L':' || !ParsePort(tail.substr(1), port))) {
+			return std::nullopt;
 		}
-		pattern.host = Lowered(value.substr(1, close - 1));
-		pattern.ipv6 = true;
-		return true;
+		return std::optional<NoProxyPattern>(std::in_place, ENoProxyKind::Exact,
+			Lowered(value.substr(1, close - 1)), port, true);
 	}
 	const auto colon = value.find(L':');
 	if (colon != std::wstring_view::npos) {
-		if (value.find(L':', colon + 1) != std::wstring_view::npos || !ParsePort(value.substr(colon + 1), pattern.port)) {
-			return false;
+		if (value.find(L':', colon + 1) != std::wstring_view::npos || !ParsePort(value.substr(colon + 1), port)) {
+			return std::nullopt;
 		}
 		host = value.substr(0, colon);
 	}
+	auto kind = ENoProxyKind::Exact;
 	if (host.starts_with(L"*.")) {
-		pattern.kind = ENoProxyKind::WildcardSuffix;
+		kind = ENoProxyKind::WildcardSuffix;
 		host.remove_prefix(2);
 	} else if (host.starts_with(L".")) {
-		pattern.kind = ENoProxyKind::DomainSuffix;
+		kind = ENoProxyKind::DomainSuffix;
 		host.remove_prefix(1);
 	}
 	if (!(IsIpv4(host) || IsDomain(host)) || host == L"*") {
-		return false;
+		return std::nullopt;
 	}
-	pattern.host = Lowered(host);
-	return true;
+	return std::optional<NoProxyPattern>(std::in_place, kind, Lowered(host), port, false);
 }
 
 bool EndsWithDomain(std::wstring_view host, std::wstring_view suffix) noexcept
@@ -314,25 +312,24 @@ bool Matches(const Endpoint& endpoint, const NoProxyPattern& pattern) noexcept
 //! Direct case has already returned.
 bool IsValidSystemProxySelection(const ProxySelection& selection) noexcept
 {
-	if (selection.outcome != EProxySelectionOutcome::Selected) {
+	if (selection.Outcome() != EProxySelectionOutcome::Selected) {
 		return false;
 	}
-	if (selection.mode == EProxyMode::Direct) {
-		return !selection.proxyUrl.has_value();
+	if (selection.Mode() == EProxyMode::Direct) {
+		return !selection.ProxyUrl().has_value();
 	}
-	if (selection.bypassed) {
+	if (selection.Bypassed()) {
 		return false;
 	}
-	if (selection.mode != EProxyMode::Manual || !selection.proxyUrl.has_value()) {
+	if (selection.Mode() != EProxyMode::Manual || !selection.ProxyUrl().has_value()) {
 		return false;
 	}
-	const auto parsed = platform::uri::Uri::Parse(*selection.proxyUrl);
-	if (!parsed || !parsed.value->HasAuthority() || parsed.value->Query().has_value() || parsed.value->Fragment().has_value()
-		|| (!parsed.value->Path().empty() && parsed.value->Path() != L"/")) {
+	const auto parsed = platform::uri::Uri::Parse(*selection.ProxyUrl());
+	if (!parsed || !parsed.Value()->HasAuthority() || parsed.Value()->Query().has_value() || parsed.Value()->Fragment().has_value()
+		|| (!parsed.Value()->Path().empty() && parsed.Value()->Path() != L"/")) {
 		return false;
 	}
-	Endpoint endpoint;
-	return ParseTarget(*selection.proxyUrl, endpoint);
+	return ParseTarget(*selection.ProxyUrl()).has_value();
 }
 
 } // namespace
@@ -368,15 +365,12 @@ ProxySelection CConfigurationProxyService::SelectProxy(
 	// The dynamic form reads exactly one coherent configuration snapshot; the
 	// detached form owns the already validated snapshot and performs no settings
 	// read. Both forms share the exact selection path below.
-	std::optional<ConfigurationNetworkPolicyResult> dynamicPolicy;
+	const auto dynamicPolicy = m_networkPolicy ? m_networkPolicy->Snapshot() : ConfigurationNetworkPolicyResult{};
 	const ConfigurationNetworkPolicySnapshot* policySnapshot = nullptr;
-	if (m_networkPolicy != nullptr) {
-		dynamicPolicy = m_networkPolicy->Snapshot();
-		if (!*dynamicPolicy || !dynamicPolicy->snapshot.has_value()) {
-			return Unsupported();
-		}
-		policySnapshot = &*dynamicPolicy->snapshot;
-	} else if (m_networkPolicySnapshot.has_value()) {
+	if (m_networkPolicy) {
+		if (!dynamicPolicy) return Unsupported();
+		policySnapshot = &*dynamicPolicy.snapshot;
+	} else if (m_networkPolicySnapshot) {
 		policySnapshot = &*m_networkPolicySnapshot;
 	}
 	if (IsCancelled(cancellation) || IsDeadlineExceeded(deadline) || policySnapshot == nullptr) {
@@ -392,17 +386,17 @@ ProxySelection CConfigurationProxyService::SelectProxy(
 		return Direct();
 	}
 
-	Endpoint target;
-	if (!ParseTarget(request.targetUrl, target)) {
+	const auto target = ParseTarget(request.targetUrl);
+	if (!target) {
 		return Unsupported();
 	}
 	bool bypassed = false;
 	for (const auto& rawPattern : policySnapshot->noProxy) {
-		NoProxyPattern pattern;
-		if (!ParseNoProxyPattern(rawPattern, pattern)) {
+		const auto pattern = ParseNoProxyPattern(rawPattern);
+		if (!pattern) {
 			return Unsupported();
 		}
-		if (Matches(target, pattern)) {
+		if (Matches(*target, *pattern)) {
 			bypassed = true;
 		}
 	}
@@ -438,13 +432,13 @@ ProxySelection CConfigurationProxyService::SelectProxy(
 	if (IsCancelled(cancellation) || IsDeadlineExceeded(deadline)) {
 		return Unsupported();
 	}
-	if (system.outcome == ESystemProxyResolutionOutcome::Selected) {
-		if (!IsValidSystemProxySelection(system.selection)) {
+	if (system.Outcome() == ESystemProxyResolutionOutcome::Selected) {
+		if (!IsValidSystemProxySelection(system.Selection())) {
 			return Unsupported();
 		}
-		return system.selection;
+		return system.Selection();
 	}
-	if (system.outcome == ESystemProxyResolutionOutcome::NoProxyRequired) {
+	if (system.Outcome() == ESystemProxyResolutionOutcome::NoProxyRequired) {
 		// The system authoritatively reports that no proxy applies to this
 		// target. VS Code's Electron `session.resolveProxy` reports this same
 		// fact as the literal DIRECT and simply connects; it has no failure
@@ -459,7 +453,7 @@ ProxySelection CConfigurationProxyService::SelectProxy(
 		}
 		return Direct();
 	}
-	if (system.outcome == ESystemProxyResolutionOutcome::Unavailable
+	if (system.Outcome() == ESystemProxyResolutionOutcome::Unavailable
 		&& support == EProxySupport::Fallback && policySnapshot->proxyUrl.has_value()) {
 		// A genuine inability to resolve stays fail-closed except for this one
 		// configured-fallback escape hatch; every other case below falls

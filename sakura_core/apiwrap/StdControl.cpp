@@ -9,138 +9,151 @@
 #include "StdApi.h"
 
 #include <windowsx.h>
+#include <climits>
+#include <type_traits>
 
 namespace ApiWrap{
 
-	/*!
-		@brief Window テキストを取得する
-		@param[in]  hWnd	ウィンドウハンドル
-		@param[out] strText	ウィンドウテキストを受け取る変数
-		@return		成功した場合 true
-		@return		失敗した場合 false
-	*/
-	bool Wnd_GetText( HWND hWnd, std::wstring& strText )
-	{
-		// バッファをクリアしておく
-		strText.clear();
+namespace {
 
-		// GetWindowTextLength() はウィンドウテキスト取得に必要なバッファサイズを返す。
-		// 条件によっては必要なサイズより大きな値を返すことがある模様
-		// https://docs.microsoft.com/en-us/windows/desktop/api/winuser/nf-winuser-getwindowtextlengthw
-		const int cchRequired = ::GetWindowTextLength( hWnd );
-		if( cchRequired < 0 ){
-			// ドキュメントには失敗した場合、あるいはテキストが空の場合には 0 を返すとある。
-			// 0 の場合はエラーかどうか判断できないのでテキストの取得処理を続行する。
-			// 仕様上は負の場合はありえないが、念の為エラーチェックしておく。
-			return false;
-		}else if( cchRequired == 0 ){
-			// GetWindowTextLength はエラーの場合、またはテキストが空の場合は 0 を返す
-			if( GetLastError() != 0 ){
-				return false;
-			}
-			return true;
-		}
-
-		// ウィンドウテキストを取得するのに必要なバッファを確保する
-		strText.resize( cchRequired + 1 );
-
-		// GetWindowText() はコピーした文字数を返す。
-		// https://docs.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowtextw
-		const int actualCopied = ::GetWindowText( hWnd, strText.data(), (int)strText.capacity() );
-		if( actualCopied < 0 ){
-			// 仕様上は負の場合はありえないが、念の為エラーチェックしておく。
-			return false;
-		}
-		else if( actualCopied == 0 ){
-			// GetWindowText はエラーの場合、またはテキストが空の場合は 0 を返す
-			if( GetLastError() != 0 ){
-				return false;
-			}
-		}
-		else if( (int)strText.capacity() <= actualCopied ){
-			// GetWindowText() の仕様上はありえないはず
-			return false;
-		}
-
-		// データサイズを反映する
-		strText.assign( strText.data(), actualCopied );
-
-		return true;
+// The native count excludes the terminator. Publish only what the control
+// actually copied, including when the initial estimate was too large.
+template<class Text, class Read>
+bool ReadString(Text& text, int length, Read read)
+{
+	if constexpr (std::is_same_v<Text, CNativeW>) text.Clear();
+	else text.clear();
+	if (length < 0 || length == INT_MAX) return false;
+	const int count = length + 1;
+	WCHAR* data;
+	if constexpr (std::is_same_v<Text, CNativeW>) {
+		text.AllocStringBuffer(count);
+		data = text.GetStringPtr();
+	} else {
+		text.resize(count);
+		data = text.data();
 	}
 
-	/*!
-		@brief リストアイテムのテキストを取得する
-		@param[in]  hList		リストコントロールのウインドウハンドル
-		@param[in]  nIndex		リストアイテムのインデックス
-		@param[out] strText		アイテムテキストを受け取る変数
-		@return		成功した場合 true
-		@return		失敗した場合 false
-	*/
-	bool List_GetText( HWND hList, int nIndex, std::wstring& strText )
+	const auto copied = read(data, count);
+	const bool valid = copied >= 0 && copied < count;
+	const auto size = valid ? static_cast<size_t>(copied) : 0;
+	data[size] = L'\0';
+	if constexpr (std::is_same_v<Text, CNativeW>) text._SetStringLength(size);
+	else text.resize(size);
+	return valid;
+}
+
+template<class Text>
+bool ReadWindow(cxx::WindowMessage::Handle window, Text& text)
+{
+	// A zero result means either an empty title or failure. Ignore stale
+	// thread errors left by unrelated calls before either native operation.
+	::SetLastError(ERROR_SUCCESS);
+	const auto length = ::GetWindowTextLengthW(window);
+	const bool failed = !window || (!length && ::GetLastError() != ERROR_SUCCESS);
+	return ReadString(text, failed ? -1 : length, [window](WCHAR* data, int count) {
+		::SetLastError(ERROR_SUCCESS);
+		const auto copied = ::GetWindowTextW(window, data, count);
+		return !copied && ::GetLastError() != ERROR_SUCCESS ? -1 : copied;
+	});
+}
+
+// Neither LB_GETTEXT nor CB_GETLBTEXT accepts a buffer size. Query the
+// matching control synchronously and reject an invalid or short destination.
+template<UINT Length, UINT Copy>
+class ItemText final {
+public:
+	ItemText(cxx::WindowMessage::Handle control, size_t index) : m_control(control), m_index(index) {}
+	template<class Text>
+	bool Read(Text& text) const
 	{
-		// バッファをクリアしておく
-		strText.clear();
-
-		const int cchRequired = ListBox_GetTextLen( hList, nIndex );
-		if( cchRequired < 0 ){
-			// LB_ERR(-1)とその他のエラーは区別しない
-			return false;
-		}else if( cchRequired == 0 ){
-			return true;
-		}
-
-		// アイテムテキストを設定するのに必要なバッファを確保する
-		strText.resize(cchRequired + 1);
-
-		// ListBox_GetText() はコピーした文字数を返す。
-		const int actualCopied = ListBox_GetText( hList, nIndex, strText.data() );
-		if( actualCopied < 0 ){
-			// LB_ERR(-1)とその他のエラーは区別しない
-			return false;
-		}
-		else if( (int)strText.capacity() <= actualCopied ){
-			// ListBox_GetText() の仕様上はありえないはず
-			return false;
-		}
-
-		// データサイズを反映する
-		strText.assign( strText.data(), actualCopied );
-
-		return true;
+		return ReadString(text, Required(), [this](WCHAR* data, int) { return CopyTo(data); });
 	}
 
-	int List_GetText(HWND hwndList, size_t nIndex, std::span<WCHAR> buffer) noexcept
+	int Read(std::span<WCHAR> text) const noexcept
 	{
-		const auto nCount = ListBox_GetTextLen(hwndList, nIndex);
-		if (nCount < 0) {
-			return LB_ERR;
-		}
-		if (std::ssize(buffer) <= nCount) {
-			return LB_ERRSPACE;
-		}
-		return ListBox_GetText(hwndList, nIndex, std::data(buffer));
+		static_assert(LB_ERR == CB_ERR && LB_ERRSPACE == CB_ERRSPACE);
+		const auto length = Required();
+		if (length < 0) return LB_ERR;
+		if (static_cast<size_t>(length) >= text.size()) return LB_ERRSPACE;
+		const auto copied = CopyTo(text.data());
+		if (copied < 0 || copied > length) return LB_ERR;
+		text[copied] = L'\0';
+		return copied;
 	}
 
-	int List_GetText(HWND hwndList, size_t nIndex, WCHAR* pszText, size_t cchText) noexcept
+private:
+	[[nodiscard]] int Required() const
 	{
-		return List_GetText(hwndList, nIndex, std::span(pszText, cchText));
+		if (!m_control || m_index > INT_MAX) return -1;
+		const auto length = cxx::WindowMessage::Send(m_control, Length, m_index);
+		return length < 0 || length >= INT_MAX ? -1 : static_cast<int>(length);
+	}
+	[[nodiscard]] int CopyTo(WCHAR* destination) const
+	{
+		return cxx::WindowMessage::Send<int>(m_control, Copy, m_index, destination);
+	}
+	const cxx::WindowMessage::Handle m_control;
+	const size_t m_index;
+};
+
+class TreeRedrawPause final {
+public:
+	explicit TreeRedrawPause(cxx::WindowMessage::Handle tree) : m_tree(tree)
+	{
+		cxx::WindowMessage::Send<void>(m_tree, WM_SETREDRAW, FALSE);
+	}
+	~TreeRedrawPause() { cxx::WindowMessage::Send<void>(m_tree, WM_SETREDRAW, TRUE); }
+	TreeRedrawPause(const TreeRedrawPause&) = delete;
+	TreeRedrawPause& operator=(const TreeRedrawPause&) = delete;
+private:
+	const cxx::WindowMessage::Handle m_tree;
+};
+
+} // namespace
+
+	bool Wnd_GetText(cxx::WindowMessage::Handle window, std::wstring& text)
+	{
+		return ReadWindow(window, text);
 	}
 
-	/*!
-		@brief ダイアログアイテムのテキストを取得する
-		@param[in]  hDlg		ウィンドウハンドル
-		@param[in]  nIDDlgItem	ダイアログアイテムのID
-		@param[out] strText		アイテムテキストを受け取る変数
-		@return		成功した場合 true
-		@return		失敗した場合 false
-	*/
-	bool DlgItem_GetText( HWND hDlg, int nIDDlgItem, std::wstring& strText )
+	bool Wnd_GetText(cxx::WindowMessage::Handle window, CNativeW& text)
+	{
+		return ReadWindow(window, text);
+	}
+
+	bool List_GetText(cxx::WindowMessage::Handle list, int index, std::wstring& text)
+	{
+		return ItemText<LB_GETTEXTLEN, LB_GETTEXT>(list, index).Read(text);
+	}
+
+	int List_GetText(cxx::WindowMessage::Handle list, size_t index, std::span<WCHAR> text) noexcept
+	{
+		return ItemText<LB_GETTEXTLEN, LB_GETTEXT>(list, index).Read(text);
+	}
+
+	bool Combo_GetLBText(cxx::WindowMessage::Handle combo, int index, std::wstring& text)
+	{
+		return ItemText<CB_GETLBTEXTLEN, CB_GETLBTEXT>(combo, index).Read(text);
+	}
+
+	bool Combo_GetLBText(cxx::WindowMessage::Handle combo, int index, CNativeW& text)
+	{
+		return ItemText<CB_GETLBTEXTLEN, CB_GETLBTEXT>(combo, index).Read(text);
+	}
+
+	int Combo_GetLBText(cxx::WindowMessage::Handle combo, int index, std::span<WCHAR> text) noexcept
+	{
+		return ItemText<CB_GETLBTEXTLEN, CB_GETLBTEXT>(combo, index).Read(text);
+	}
+
+	bool DlgItem_GetText( cxx::WindowMessage::Handle hDlg, int nIDDlgItem, std::wstring& strText )
 	{
 		// バッファをクリアしておく
 		strText.clear();
 
 		// アイテムのハンドルを取得する
-		HWND hWnd = ::GetDlgItem( hDlg, nIDDlgItem );
+		const auto hWnd = ::GetDlgItem( hDlg, nIDDlgItem );
 		if( hWnd == nullptr ){
 			return false;
 		}
@@ -148,36 +161,45 @@ namespace ApiWrap{
 		return Wnd_GetText( hWnd, strText );
 	}
 
-	UINT DlgItem_GetText(HWND hwndDlg, int nIDDlgItem, WCHAR* pszText, size_t nMaxCount) noexcept
+	UINT DlgItem_GetText(cxx::WindowMessage::Handle hwndDlg, int nIDDlgItem, WCHAR* pszText, size_t nMaxCount) noexcept
 	{
-		return ::GetDlgItemTextW(hwndDlg, nIDDlgItem, pszText, int(nMaxCount));
+		if (!pszText || !nMaxCount || nMaxCount > INT_MAX) return 0;
+		return ::GetDlgItemTextW(hwndDlg, nIDDlgItem, pszText, static_cast<int>(nMaxCount));
 	}
 
-	bool TreeView_GetItemTextVector(HWND hwndTree, TVITEM& item, std::vector<WCHAR>& vecStr)
+	bool TreeView_GetItemTextVector(cxx::WindowMessage::Handle hwndTree, TVITEM& item, std::vector<WCHAR>& vecStr)
 	{
-		BOOL ret = FALSE;
-		int nBufferSize = 64;
-		while( FALSE == ret ){
-			nBufferSize *= 2;
-			if( 0x10000 < nBufferSize ){
-				break;
+		// A successful TVM_GETITEM can still truncate its text. Grow only
+		// for a full buffer, bounded by the existing 64K-character limit.
+		for (int size = 128; size <= 0x10000; size *= 2) {
+			vecStr.resize(size);
+			item.pszText = vecStr.data();
+			item.cchTextMax = size;
+			if (!cxx::WindowMessage::Send<bool>(hwndTree, TVM_GETITEMW, 0, &item)) break;
+			if (!item.pszText || item.pszText == LPSTR_TEXTCALLBACKW) break;
+			const size_t length = wcsnlen(item.pszText, size);
+			if (length + 1 >= vecStr.size()) continue;
+			if (item.pszText != vecStr.data()) {
+				wmemmove(vecStr.data(), item.pszText, length + 1);
+				item.pszText = vecStr.data();
 			}
-			vecStr.resize(nBufferSize);
-			item.pszText = &vecStr[0];
-			item.cchTextMax = (int)vecStr.size();
-			ret = TreeView_GetItem(hwndTree, &item);
+			return true;
 		}
-		return FALSE != ret;
+		item.pszText = nullptr;
+		item.cchTextMax = 0;
+		vecStr.clear();
+		return false;
 	}
 
 	// TreeView 全開･全閉
-	void TreeView_ExpandAll(HWND hwndTree, bool bExpand, int nMaxDepth)
+	void TreeView_ExpandAll(cxx::WindowMessage::Handle hwndTree, bool bExpand, int nMaxDepth)
 	{
 		HTREEITEM	htiCur;
 		HTREEITEM	htiItem;
 		HTREEITEM	htiNext;
 
-		::SendMessageAny(hwndTree, WM_SETREDRAW, (WPARAM)FALSE, 0);
+		if (!hwndTree || nMaxDepth <= 0) return;
+		const TreeRedrawPause pause(hwndTree);
 
 		htiCur = htiItem = TreeView_GetSelection( hwndTree );
 		if (!bExpand && htiCur != nullptr) {
@@ -194,7 +216,7 @@ namespace ApiWrap{
 
 		std::vector<HTREEITEM> tree;
 		HTREEITEM item = TreeView_GetRoot(hwndTree);
-		while( 0 < tree.size() || item != nullptr ){
+		while (!tree.empty() || item != nullptr) {
 			while(item != nullptr && (int)tree.size() < nMaxDepth ){
 				// 先に展開してからGetChildしないと、ファイルツリーのサブアイテムが展開されない
 				TreeView_Expand(hwndTree, item, bExpand ? TVE_EXPAND : TVE_COLLAPSE);
@@ -218,6 +240,5 @@ namespace ApiWrap{
 			TreeView_SelectSetFirstVisible( hwndTree, htiCur );
 		}
 
-		::SendMessageAny(hwndTree, WM_SETREDRAW, (WPARAM)TRUE, 0);
 	}
 }

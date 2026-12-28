@@ -15,13 +15,36 @@
 namespace workbench::outline {
 
 //! Stable identity and monotonically increasing content version for one document.
-struct OutlineDocumentVersion {
-	std::uint64_t identity = 0;
-	std::uint64_t version = 0;
+class OutlineDocumentVersion final {
+public:
+	constexpr OutlineDocumentVersion() noexcept = default;
+	constexpr OutlineDocumentVersion( std::uint64_t identity, std::uint64_t version ) noexcept
+		: m_identity(identity), m_version(version) {}
 
-	[[nodiscard]] constexpr bool IsValid() const noexcept { return identity != 0; }
+	[[nodiscard]] constexpr bool IsValid() const noexcept { return m_identity != 0; }
+	[[nodiscard]] constexpr std::uint64_t Identity() const noexcept { return m_identity; }
+	[[nodiscard]] constexpr std::uint64_t Version() const noexcept { return m_version; }
+
+	// An exhausted identity space disables new parses. Never wrap and accept
+	// a stale completion belonging to a previous document.
+	[[nodiscard]] static constexpr OutlineDocumentVersion Fresh( std::uint64_t& lastIdentity ) noexcept
+	{
+		if( lastIdentity == (std::numeric_limits<std::uint64_t>::max)() ) return {};
+		return { ++lastIdentity, 0 };
+	}
+
+	[[nodiscard]] constexpr OutlineDocumentVersion Edited( std::uint64_t& lastIdentity ) const noexcept
+	{
+		if( !IsValid() ) return {};
+		if( m_version == (std::numeric_limits<std::uint64_t>::max)() ) return Fresh(lastIdentity);
+		return { m_identity, m_version + 1 };
+	}
 
 	friend bool operator==( const OutlineDocumentVersion&, const OutlineDocumentVersion& ) noexcept = default;
+
+private:
+	std::uint64_t m_identity = 0;
+	std::uint64_t m_version = 0;
 };
 
 enum class OutlineRefreshRequestStatus : std::uint8_t {
@@ -35,8 +58,8 @@ enum class OutlineRefreshRequestStatus : std::uint8_t {
 };
 
 struct OutlineRefreshRequest {
-	OutlineRefreshRequestStatus status = OutlineRefreshRequestStatus::InvalidDocument;
-	std::uint64_t generation = 0;
+	const OutlineRefreshRequestStatus status = OutlineRefreshRequestStatus::InvalidDocument;
+	const std::uint64_t generation = 0;
 };
 
 enum class OutlineRefreshCompletion : std::uint8_t {
@@ -48,21 +71,21 @@ enum class OutlineRefreshCompletion : std::uint8_t {
 };
 
 struct OutlineRefreshSnapshot {
-	bool visible = true;
-	bool closed = false;
-	bool hasCommittedModel = false;
-	bool refreshInFlight = false;
-	bool hiddenRefreshPending = false;
-	OutlineDocumentVersion committedVersion{};
-	OutlineDocumentVersion inFlightVersion{};
-	OutlineDocumentVersion pendingVersion{};
-	std::uint64_t activeGeneration = 0;
-	std::uint64_t startedCount = 0;
-	std::uint64_t committedCount = 0;
-	std::uint64_t failedCount = 0;
-	std::uint64_t staleCount = 0;
-	std::uint64_t cachedCount = 0;
-	std::uint64_t deduplicatedCount = 0;
+	const bool visible = true;
+	const bool closed = false;
+	const bool hasCommittedModel = false;
+	const bool refreshInFlight = false;
+	const bool hiddenRefreshPending = false;
+	const OutlineDocumentVersion committedVersion{};
+	const OutlineDocumentVersion inFlightVersion{};
+	const OutlineDocumentVersion pendingVersion{};
+	const std::uint64_t activeGeneration = 0;
+	const std::uint64_t startedCount = 0;
+	const std::uint64_t committedCount = 0;
+	const std::uint64_t failedCount = 0;
+	const std::uint64_t staleCount = 0;
+	const std::uint64_t cachedCount = 0;
+	const std::uint64_t deduplicatedCount = 0;
 };
 
 //! O(1) refresh coordinator for the retained Outline View.
@@ -205,8 +228,8 @@ private:
 };
 
 struct OutlineChildLayout {
-	RECT bounds{};
-	bool usesWindowBorder = false;
+	const RECT bounds{};
+	const bool usesWindowBorder = false;
 
 	friend bool operator==( const OutlineChildLayout& left, const OutlineChildLayout& right ) noexcept
 	{

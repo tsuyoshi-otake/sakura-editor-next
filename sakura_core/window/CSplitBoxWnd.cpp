@@ -14,7 +14,9 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "window/CSplitBoxWnd.h"
+#include "view/CEditView.h"
 #include "uiparts/CGraphics.h"
 #include "apiwrap/StdApi.h"
 #include "apiwrap/DarkMode.h"
@@ -25,26 +27,23 @@
 namespace {
 
 //! エディターのスクロールバーと同じ太さを、親ウィンドウの DPI で求める (#447)。
-int ScrollbarThicknessFor( HWND hwnd ) noexcept
+int ScrollbarThicknessFor( cxx::WindowMessage::Handle hwnd ) noexcept
 {
 	return workbench::controls::OverlayScrollbarThickness( ::GetDpiForWindow( hwnd ) );
 }
 
 } // namespace
 
-CSplitBoxWnd::CSplitBoxWnd()
-: CWnd(L"::CSplitBoxWnd")
-{
-	m_bVertical = TRUE;	/* 垂直分割ボックスか */
-	return;
-}
-
-CSplitBoxWnd::~CSplitBoxWnd()
+CSplitBoxWnd::CSplitBoxWnd(const CEditView& view, Orientation orientation)
+	: CWnd(L"::CSplitBoxWnd")
+	, m_view(view)
+	, m_bVertical(orientation == Orientation::Vertical)
 {
 }
 
-HWND CSplitBoxWnd::Create( HINSTANCE hInstance, HWND hwndParent, int bVertical )
+cxx::WindowMessage::Handle CSplitBoxWnd::Create(HINSTANCE hInstance)
 {
+	const auto hwndParent = m_view.GetHwnd();
 	int			nCyHScroll;
 	int			nCxVScroll;
 	RECT		rc;
@@ -52,7 +51,7 @@ HWND CSplitBoxWnd::Create( HINSTANCE hInstance, HWND hwndParent, int bVertical )
 	LPCWSTR		pszClassName;
 
 	/* ウィンドウクラス作成 */
-	if( bVertical ){
+	if( m_bVertical ){
 		pszClassName = L"VSplitBoxWnd";
 		hCursor = ::LoadCursor( nullptr, IDC_SIZENS );
 	}
@@ -70,13 +69,12 @@ HWND CSplitBoxWnd::Create( HINSTANCE hInstance, HWND hwndParent, int bVertical )
 		pszClassName// Pointer to a null-terminated string or is an atom.
 	);
 
-	m_bVertical = bVertical;
 	/* システムマトリックスの取得 */
 	nCyHScroll = ScrollbarThicknessFor( hwndParent );	/* 水平スクロールバーの高さ */
 	nCxVScroll = nCyHScroll;	/* 垂直スクロールバーの幅 */
 
-	/* 親ウィンドウのクライアント領域のサイズを取得 */
-	::GetClientRect( GetParentHwnd(), &rc );
+	// CWnd has no parent handle until Create succeeds.
+	if (!::GetClientRect(hwndParent, &rc)) return nullptr;
 
 	/* 基底クラスメンバ呼び出し */
 	return CWnd::Create(
@@ -85,38 +83,12 @@ HWND CSplitBoxWnd::Create( HINSTANCE hInstance, HWND hwndParent, int bVertical )
 		pszClassName,	// Pointer to a null-terminated string or is an atom.
 		pszClassName, // pointer to window name
 		WS_CHILD | WS_VISIBLE, // window style
-		bVertical ? ( rc.right - nCxVScroll ):( 0 ), // horizontal position of window
-		bVertical ? ( 0 ):( rc.bottom - nCyHScroll ), // vertical position of window
-		bVertical ? ( nCxVScroll ):( 7 ), // window width
-		bVertical ? ( 7 ):( nCyHScroll ), // window height
+		m_bVertical ? ( rc.right - nCxVScroll ):( 0 ), // horizontal position of window
+		m_bVertical ? ( 0 ):( rc.bottom - nCyHScroll ), // vertical position of window
+		m_bVertical ? ( nCxVScroll ):( 7 ), // window width
+		m_bVertical ? ( 7 ):( nCyHScroll ), // window height
 		nullptr // handle to menu, or child-window identifier
 	);
-}
-
-/* 描画処理 */
-void CSplitBoxWnd::Draw3dRect( HDC hdc, int x, int y, int cx, int cy,
-	COLORREF clrTopLeft, COLORREF clrBottomRight )
-{
-	RECT	rc;
-	::SetRect( &rc, x, y, x + cx - 1, y + 1 );
-	::MyFillRect( hdc, rc, clrTopLeft );
-	::SetRect( &rc, x, y, x + 1, y + cy - 1 );
-	::MyFillRect( hdc, rc, clrTopLeft );
-
-	::SetRect( &rc, x + cx - 1, y, x + cx, y + cy );
-	::MyFillRect( hdc, rc, clrBottomRight );
-	::SetRect( &rc, x, y + cy - 1, x + cx, y + cy );
-	::MyFillRect( hdc, rc, clrBottomRight );
-	return;
-}
-
-void CSplitBoxWnd::FillSolidRect( HDC hdc, int x, int y, int cx, int cy, COLORREF clr )
-{
-	RECT	rc;
-	::SetBkColor( hdc, clr );
-	::SetRect( &rc, x, y, x + cx, y + cy );
-	::ExtTextOut( hdc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr );
-	return;
 }
 
 // WM_PAINT
@@ -125,16 +97,16 @@ void CSplitBoxWnd::FillSolidRect( HDC hdc, int x, int y, int cx, int cy, COLORRE
 	レガシーな 3D エッジではなくワークベンチのテーマ色で平坦に描き、
 	中央にサッシと同じ 1px のグリップ線だけを置く。
 */
-LRESULT CSplitBoxWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CSplitBoxWnd::OnPaint( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	PAINTSTRUCT	ps;
 	const auto hdc = ::BeginPaint(hwnd, &ps);
 
-	const auto mode = GetDllShareData().m_Common.m_sWindow.m_bDarkMode
+	const auto mode = m_view.ViewSettings().m_sWindow.m_bDarkMode
 		? theme::ThemeMode::Dark : theme::ThemeMode::Light;
 	const auto palette = theme::CThemeService::EffectivePalette( mode );
-	const COLORREF cBack = palette.canvas.ToColorRef();
-	const COLORREF cGrip = palette.border.ToColorRef();
+	const COLORREF cBack = palette.Color(theme::ColorRole::Canvas).ToColorRef();
+	const COLORREF cGrip = palette.Color(theme::ColorRole::Border).ToColorRef();
 
 	RECT rcClient{};
 	::GetClientRect(hwnd, &rcClient);
@@ -155,12 +127,11 @@ LRESULT CSplitBoxWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_un
 }
 
 //WM_LBUTTONDOWN
-LRESULT CSplitBoxWnd::OnLButtonDown( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CSplitBoxWnd::OnLButtonDown( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	HDC			hdc;
 	RECT		rc;
 	RECT		rc2;
-	int			nCyHScroll;
 	HBRUSH		hBrush;
 	HBRUSH		hBrushOld;
 	::SetCapture( hwnd );
@@ -175,7 +146,7 @@ LRESULT CSplitBoxWnd::OnLButtonDown( HWND hwnd, [[maybe_unused]] UINT uMsg, [[ma
 		::SetROP2( hdc, R2_XORPEN );
 		::SetBkMode( hdc, TRANSPARENT );
 		::GetClientRect( ::GetParent( GetParentHwnd() ), &rc );
-		nCyHScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 水平スクロールバーの高さ */
+		const int nCyHScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 水平スクロールバーの高さ */
 		rc.bottom -= nCyHScroll;
 
 		rc2.left = -1;
@@ -213,15 +184,11 @@ LRESULT CSplitBoxWnd::OnLButtonDown( HWND hwnd, [[maybe_unused]] UINT uMsg, [[ma
 }
 
 //WM_MOUSEMOVE
-LRESULT CSplitBoxWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CSplitBoxWnd::OnMouseMove( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	HDC			hdc;
-	int			xPos;
-	int			yPos;
 	RECT		rc;
 	RECT		rc2;
-	int			nCyHScroll;
-	int			nCxVScroll;
 	POINT		po;
 	POINT		po_top;
 	HBRUSH		hBrush;
@@ -231,10 +198,10 @@ LRESULT CSplitBoxWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 	}
 	if( m_bVertical ){
 		::GetClientRect( ::GetParent( GetParentHwnd() ), &rc );
-		nCyHScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 水平スクロールバーの高さ */
+		const int nCyHScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 水平スクロールバーの高さ */
 		rc.bottom -= nCyHScroll;
 
-		::GetCursorPos( &po );
+		if (!::GetCursorPos(&po)) return 0L;
 
 		po_top.x = 0;
 		po_top.y = 0;
@@ -251,11 +218,9 @@ LRESULT CSplitBoxWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 		}
 
 		::ScreenToClient( ::GetParent( GetParentHwnd() ), &po );
-		xPos = po.x;
-		yPos = po.y;
 
-		if( yPos != m_nDragPosY ){
-//			MYTRACE( L"xPos=%d yPos=%d\n", xPos, yPos );
+		if( po.y != m_nDragPosY ){
+//			MYTRACE( L"xPos=%d yPos=%d\n", po.x, po.y );
 
 			hdc = ::GetDC( ::GetParent( GetParentHwnd() ) );
 			::SetBkColor( hdc, RGB(0, 0, 0) );
@@ -284,10 +249,10 @@ LRESULT CSplitBoxWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 		}
 	}else{
 		::GetClientRect( ::GetParent( GetParentHwnd() ), &rc );
-		nCxVScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 垂直スクロールバーの幅 */
+		const int nCxVScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 垂直スクロールバーの幅 */
 		rc.right -= nCxVScroll;
 
-		::GetCursorPos( &po );
+		if (!::GetCursorPos(&po)) return 0L;
 
 		po_top.x = 0;
 		po_top.y = 0;
@@ -304,11 +269,9 @@ LRESULT CSplitBoxWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 		}
 
 		::ScreenToClient( ::GetParent( GetParentHwnd() ), &po );
-		xPos = po.x;
-		yPos = po.y;
 
-		if( xPos != m_nDragPosX ){
-//			MYTRACE( L"xPos=%d yPos=%d\n", xPos, yPos );
+		if( po.x != m_nDragPosX ){
+//			MYTRACE( L"xPos=%d yPos=%d\n", po.x, po.y );
 
 			hdc = ::GetDC( ::GetParent( GetParentHwnd() ) );
 			::SetBkColor( hdc, RGB(0, 0, 0) );
@@ -341,13 +304,11 @@ LRESULT CSplitBoxWnd::OnMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 }
 
 //WM_LBUTTONUP
-LRESULT CSplitBoxWnd::OnLButtonUp( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CSplitBoxWnd::OnLButtonUp( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	HDC			hdc;
 	RECT		rc;
 	RECT		rc2;
-	int			nCyHScroll;
-	int			nCxVScroll;
 	HBRUSH		hBrush;
 	HBRUSH		hBrushOld;
 	if( hwnd != ::GetCapture() ){
@@ -355,7 +316,7 @@ LRESULT CSplitBoxWnd::OnLButtonUp( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 	}
 	if( m_bVertical ){
 		::GetClientRect( ::GetParent( GetParentHwnd() ), &rc );
-		nCyHScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 水平スクロールバーの高さ */
+		const int nCyHScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 水平スクロールバーの高さ */
 		rc.bottom -= nCyHScroll;
 
 		hdc = ::GetDC( ::GetParent( GetParentHwnd() ) );
@@ -376,11 +337,11 @@ LRESULT CSplitBoxWnd::OnLButtonUp( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 		::ReleaseDC( ::GetParent( GetParentHwnd() ), hdc );
 
 		/* 親ウィンドウに、メッセージをポストする */
-		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, (WPARAM)0, (LPARAM)m_nDragPosY );
+		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, 0, cxx::WindowMessage::ToLong(m_nDragPosY) );
 
 	}else{
 		::GetClientRect( ::GetParent( GetParentHwnd() ), &rc );
-		nCxVScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 垂直スクロールバーの幅 */
+		const int nCxVScroll = ScrollbarThicknessFor( GetParentHwnd() );	/* 垂直スクロールバーの幅 */
 		rc.right -= nCxVScroll;
 
 		hdc = ::GetDC( ::GetParent( GetParentHwnd() ) );
@@ -402,14 +363,14 @@ LRESULT CSplitBoxWnd::OnLButtonUp( HWND hwnd, [[maybe_unused]] UINT uMsg, [[mayb
 		::ReleaseDC( GetParentHwnd(), hdc );
 
 		/* 親ウィンドウに、メッセージをポストする */
-		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, (WPARAM)m_nDragPosX, (LPARAM)0 );
+		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, cxx::WindowMessage::ToWord(m_nDragPosX), 0 );
 	}
 	::ReleaseCapture();
 	return 0L;
 }
 
 //WM_LBUTTONDBLCLK
-LRESULT CSplitBoxWnd::OnLButtonDblClk( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CSplitBoxWnd::OnLButtonDblClk( [[maybe_unused]] cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	RECT		rc;
 	int			nCyHScroll;
@@ -419,7 +380,7 @@ LRESULT CSplitBoxWnd::OnLButtonDblClk( [[maybe_unused]] HWND hwnd, [[maybe_unuse
 		rc.bottom -= nCyHScroll;
 
 		/* 親ウィンドウに、メッセージをポストする */
-		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, (WPARAM)0, (LPARAM)(rc.bottom / 2) );
+		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, 0, cxx::WindowMessage::ToLong(rc.bottom / 2) );
 	}
 	else{
 		::GetClientRect( GetParentHwnd(), &rc );
@@ -427,7 +388,7 @@ LRESULT CSplitBoxWnd::OnLButtonDblClk( [[maybe_unused]] HWND hwnd, [[maybe_unuse
 		rc.bottom -= nCyHScroll;
 
 		/* 親ウィンドウに、メッセージをポストする */
-		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, (WPARAM)(rc.right / 2), (LPARAM)0 );
+		::PostMessageAny( GetParentHwnd(), MYWM_DOSPLIT, cxx::WindowMessage::ToWord(rc.right / 2), 0 );
 	}
 	return 0L;
 }

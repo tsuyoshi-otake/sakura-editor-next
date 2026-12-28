@@ -19,11 +19,13 @@ using SenpViewTitleActions = std::map<std::string, std::vector<viewcontainer::Se
 //! catalog. The window stops activation/runtime ownership before Remove/Close.
 class CSenpViewDeclarations final {
 public:
+	//! Supply the window's diagnostic source explicitly. An empty query
+	//! denotes a window without GitHub CLI diagnostics.
 	CSenpViewDeclarations(layout::WorkbenchContributionRegistry& catalog,
 		viewcontainer::CViewContainerPages& pages,
 		SenpDeclaredViewActivation requestActivation,
 		std::function<bool(std::string_view)> requestFocus,
-		SenpGitHubCliDiagnosticQuery githubCliDiagnostic = {});
+		SenpGitHubCliDiagnosticQuery githubCliDiagnostic);
 	~CSenpViewDeclarations();
 	CSenpViewDeclarations(const CSenpViewDeclarations&) = delete;
 	CSenpViewDeclarations& operator=(const CSenpViewDeclarations&) = delete;

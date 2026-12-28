@@ -1,6 +1,8 @@
 /*! @file */
 #include <sakura/harnessbridge/HarnessBridgeCapability.h>
 
+#include "platform/harnessbridge/HarnessBridgeAuthenticationHash.h"
+
 #include <Windows.h>
 #include <bcrypt.h>
 
@@ -8,7 +10,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -58,45 +62,51 @@ bool SameOptionalTarget(const HarnessCapabilityContext& left,
 	return true;
 }
 
-std::optional<std::array<std::uint8_t, 32>> ComputeHmac(
-	const std::array<std::uint8_t, 32>& secret, const std::span<const std::uint8_t> transcript) noexcept
-{
-	try {
-		BCRYPT_ALG_HANDLE algorithm = nullptr;
-		if (!BCRYPT_SUCCESS(::BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM,
-			nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG))) return std::nullopt;
-		struct AlgorithmCloser final {
-			BCRYPT_ALG_HANDLE value;
-			~AlgorithmCloser() { if (value != nullptr) (void)::BCryptCloseAlgorithmProvider(value, 0); }
-		} algorithmCloser{ algorithm };
+} // namespace
 
-		DWORD objectBytes = 0;
-		DWORD resultBytes = 0;
-		if (!BCRYPT_SUCCESS(::BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
-			reinterpret_cast<PUCHAR>(&objectBytes), sizeof(objectBytes), &resultBytes, 0))) {
-			return std::nullopt;
-		}
-		std::vector<std::uint8_t> object(objectBytes);
-		BCRYPT_HASH_HANDLE hash = nullptr;
-		if (!BCRYPT_SUCCESS(::BCryptCreateHash(algorithm, &hash, object.data(), objectBytes,
-			const_cast<PUCHAR>(secret.data()), static_cast<ULONG>(secret.size()), 0))) return std::nullopt;
-		struct HashCloser final {
-			BCRYPT_HASH_HANDLE value;
-			~HashCloser() { if (value != nullptr) (void)::BCryptDestroyHash(value); }
-		} hashCloser{ hash };
-		if (!transcript.empty() && !BCRYPT_SUCCESS(::BCryptHashData(hash,
-			const_cast<PUCHAR>(transcript.data()), static_cast<ULONG>(transcript.size()), 0))) return std::nullopt;
-		std::array<std::uint8_t, 32> digest{};
-		if (!BCRYPT_SUCCESS(::BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0))) {
-			return std::nullopt;
-		}
-		return digest;
-	} catch (...) {
-		return std::nullopt;
-	}
+HarnessCapabilityContext HarnessCapabilityContext::ForTerminalJob(const HarnessBridgeTargetDescriptor& target)
+{
+	return ForProcess(target, 0, 0);
 }
 
-} // namespace
+HarnessCapabilityContext HarnessCapabilityContext::ForProcess(const HarnessBridgeTargetDescriptor& target,
+	const std::uint32_t pid, const std::uint64_t creationTime)
+{
+	return { target.bridgeEpoch, target.runtimeGeneration, target.sessionId, target.paneId, pid, creationTime,
+		target.profileId, target.profileGeneration, target.editorId, target.instanceGeneration,
+		target.windowId, target.instanceId };
+}
+
+HarnessCapabilityCredential::~HarnessCapabilityCredential() { ClearSecret(); }
+void HarnessCapabilityCredential::ClearSecret() noexcept
+{
+	::SecureZeroMemory(m_secret.data(), m_secret.size());
+}
+
+//! Every access to a grant and its credential is serialized with revocation.
+//! Erasure and destruction of the registry both wipe the owned secret.
+class CHarnessBridgeCapabilityStore::Registry final {
+	friend class CHarnessBridgeCapabilityStore;
+
+	class Record final {
+		friend class CHarnessBridgeCapabilityStore;
+		HarnessCapabilityContext context;
+		HarnessCapabilityCredential credential;
+		std::chrono::steady_clock::time_point expiresAt;
+	public:
+		Record(const HarnessCapabilityContext& scope, const HarnessCapabilityCredential& issued,
+			std::chrono::steady_clock::time_point expiry)
+			: context(scope), credential(issued), expiresAt(expiry) {}
+		Record(const Record&) = delete;
+		Record& operator=(const Record&) = delete;
+	};
+
+	std::mutex mutex;
+	std::map<HarnessOpaqueId, Record> records;
+};
+
+CHarnessBridgeCapabilityStore::CHarnessBridgeCapabilityStore() : m_registry(std::make_unique<Registry>()) {}
+CHarnessBridgeCapabilityStore::~CHarnessBridgeCapabilityStore() = default;
 
 std::optional<HarnessCapabilityCredential> CHarnessBridgeCapabilityStore::Issue(
 	const HarnessCapabilityContext& context, const EHarnessGrant grants,
@@ -104,49 +114,39 @@ std::optional<HarnessCapabilityCredential> CHarnessBridgeCapabilityStore::Issue(
 {
 	if (!ValidContext(context) || grants == EHarnessGrant::None
 		|| (static_cast<std::uint32_t>(grants) & ~kKnownGrants) != 0) return std::nullopt;
-	std::lock_guard lock(m_mutex);
-	if (m_records.size() >= 1024) return std::nullopt;
-	HarnessCapabilityCredential credential;
-	if (!FillRandom(credential.id.value) || !FillRandom(credential.secret)) return std::nullopt;
-	credential.grants = grants;
-	Record record;
-	record.credential = credential;
-	record.context = context;
-	record.expiresAt = expiresAt == std::chrono::steady_clock::time_point{}
+	std::lock_guard lock(m_registry->mutex);
+	if (m_registry->records.size() >= 1024) return std::nullopt;
+	HarnessOpaqueId id;
+	std::array<std::uint8_t, 32> secret{};
+	detail::SecretGuard clearLocal{ secret };
+	if (!FillRandom(id.value) || !id.IsValid() || !FillRandom(secret)) return std::nullopt;
+	const HarnessCapabilityCredential credential{ id, secret, grants };
+	const auto expiry = expiresAt == std::chrono::steady_clock::time_point{}
 		? std::chrono::steady_clock::now() + std::chrono::minutes(5) : expiresAt;
-	m_records.emplace(credential.id, std::move(record));
+	if (!m_registry->records.try_emplace(credential.id, context, credential, expiry).second) return std::nullopt;
 	return credential;
 }
 
 void CHarnessBridgeCapabilityStore::Revoke(const HarnessOpaqueId& id) noexcept
 {
-	std::lock_guard lock(m_mutex);
-	const auto it = m_records.find(id);
-	if (it == m_records.end()) return;
-	std::fill(it->second.credential.secret.begin(), it->second.credential.secret.end(), std::uint8_t{ 0 });
-	m_records.erase(it);
+	std::lock_guard lock(m_registry->mutex);
+	m_registry->records.erase(id);
 }
 
 void CHarnessBridgeCapabilityStore::RevokeAll() noexcept
 {
-	std::lock_guard lock(m_mutex);
-	for (auto& [id, record] : m_records) {
-		(void)id;
-		record.revoked = true;
-		std::fill(record.credential.secret.begin(), record.credential.secret.end(), std::uint8_t{ 0 });
-	}
-	m_records.clear();
+	std::lock_guard lock(m_registry->mutex);
+	m_registry->records.clear();
 }
 
 EHarnessCapabilityCheck CHarnessBridgeCapabilityStore::Check(
 	const HarnessCapabilityCredential& credential, const HarnessCapabilityContext& context,
 	const EHarnessGrant required, const std::chrono::steady_clock::time_point now) const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	const auto it = m_records.find(credential.id);
-	if (it == m_records.end() || !credential.id.IsValid()) return EHarnessCapabilityCheck::Invalid;
+	std::lock_guard lock(m_registry->mutex);
+	const auto it = m_registry->records.find(credential.id);
+	if (it == m_registry->records.end() || !credential.id.IsValid()) return EHarnessCapabilityCheck::Invalid;
 	const auto& record = it->second;
-	if (record.revoked) return EHarnessCapabilityCheck::Revoked;
 	if (record.expiresAt != std::chrono::steady_clock::time_point{} && now >= record.expiresAt) return EHarnessCapabilityCheck::Expired;
 	if (record.context.bridgeEpoch != context.bridgeEpoch || record.context.runtimeGeneration != context.runtimeGeneration) return EHarnessCapabilityCheck::WrongEpoch;
 	if (record.context.sessionId != context.sessionId || record.context.paneId != context.paneId
@@ -158,7 +158,7 @@ EHarnessCapabilityCheck CHarnessBridgeCapabilityStore::Check(
 	}
 	if (record.context.processId != context.processId || record.context.processCreationTime != context.processCreationTime) return EHarnessCapabilityCheck::WrongProcess;
 	if (!HasGrant(record.credential.grants, required) || !HasGrant(credential.grants, required)) return EHarnessCapabilityCheck::MissingGrant;
-	if (!ConstantTimeEqual(record.credential.secret, credential.secret)) return EHarnessCapabilityCheck::Invalid;
+	if (!ConstantTimeEqual(record.credential.Secret(), credential.Secret())) return EHarnessCapabilityCheck::Invalid;
 	return EHarnessCapabilityCheck::Granted;
 }
 
@@ -166,13 +166,13 @@ std::optional<std::array<std::uint8_t, 32>> CHarnessBridgeCapabilityStore::Compu
 	const HarnessOpaqueId& id, const std::span<const std::uint8_t> transcript,
 	const std::chrono::steady_clock::time_point now) const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	const auto it = m_records.find(id);
-	if (it == m_records.end() || !id.IsValid() || it->second.revoked
+	std::lock_guard lock(m_registry->mutex);
+	const auto it = m_registry->records.find(id);
+	if (it == m_registry->records.end() || !id.IsValid()
 		|| (it->second.expiresAt != std::chrono::steady_clock::time_point{} && now >= it->second.expiresAt)) {
 		return std::nullopt;
 	}
-	return ComputeHmac(it->second.credential.secret, transcript);
+	return detail::AuthenticationHash{}.Compute(it->second.credential.Secret(), transcript);
 }
 
 EHarnessCapabilityCheck CHarnessBridgeCapabilityStore::CheckAuthentication(
@@ -181,11 +181,10 @@ EHarnessCapabilityCheck CHarnessBridgeCapabilityStore::CheckAuthentication(
 	const std::span<const std::uint8_t> transcript, const std::span<const std::uint8_t> digest,
 	const std::chrono::steady_clock::time_point now) const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	const auto it = m_records.find(id);
-	if (it == m_records.end() || !id.IsValid()) return EHarnessCapabilityCheck::Invalid;
+	std::lock_guard lock(m_registry->mutex);
+	const auto it = m_registry->records.find(id);
+	if (it == m_registry->records.end() || !id.IsValid()) return EHarnessCapabilityCheck::Invalid;
 	const auto& record = it->second;
-	if (record.revoked) return EHarnessCapabilityCheck::Revoked;
 	if (record.expiresAt != std::chrono::steady_clock::time_point{} && now >= record.expiresAt) return EHarnessCapabilityCheck::Expired;
 	if (record.context.bridgeEpoch != context.bridgeEpoch || record.context.runtimeGeneration != context.runtimeGeneration) return EHarnessCapabilityCheck::WrongEpoch;
 	if (record.context.sessionId != context.sessionId || record.context.paneId != context.paneId
@@ -201,15 +200,15 @@ EHarnessCapabilityCheck CHarnessBridgeCapabilityStore::CheckAuthentication(
 	}
 	if (!HasGrant(record.credential.grants, required) || !HasGrant(record.credential.grants, presentedGrants)) return EHarnessCapabilityCheck::MissingGrant;
 	if (digest.size() != 32) return EHarnessCapabilityCheck::Invalid;
-	const auto expected = ComputeHmac(record.credential.secret, transcript);
+	const auto expected = detail::AuthenticationHash{}.Compute(record.credential.Secret(), transcript);
 	if (!expected || !ConstantTimeEqual(*expected, digest)) return EHarnessCapabilityCheck::Invalid;
 	return EHarnessCapabilityCheck::Granted;
 }
 
 std::size_t CHarnessBridgeCapabilityStore::Size() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_records.size();
+	std::lock_guard lock(m_registry->mutex);
+	return m_registry->records.size();
 }
 
 } // namespace platform::harnessbridge

@@ -15,7 +15,7 @@
 #include <memory>
 #include "config/system_constants.h"
 
-void CPropertyManager::Create( HWND hwndOwner, CImageListMgr* pImageList, CMenuDrawer* pMenuDrawer )
+void CPropertyManager::Create( cxx::WindowMessage::Handle hwndOwner, CImageListMgr* pImageList, CMenuDrawer* pMenuDrawer )
 {
 	m_hwndOwner = hwndOwner;
 	m_pImageList = pImageList;
@@ -26,38 +26,42 @@ void CPropertyManager::Create( HWND hwndOwner, CImageListMgr* pImageList, CMenuD
 }
 
 /*! 共通設定 プロパティシート */
-bool CPropertyManager::OpenPropertySheet( HWND hWnd, int nPageNum, bool bTrayProc )
+bool CPropertyManager::OpenPropertySheet( cxx::WindowMessage::Handle hWnd, int nPageNum, bool bTrayProc )
 {
 	bool bRet;
-	CPropCommon* pcPropCommon = new CPropCommon();
+	auto pcPropCommon = std::make_unique<CPropCommon>();
 	pcPropCommon->Create( m_hwndOwner, m_pImageList, m_pMenuDrawer );
 
 	// 2002.12.11 Moca この部分で行われていたデータのコピーをCPropCommonに移動・関数化
 	// 共通設定の一時設定領域にSharaDataをコピーする
-	pcPropCommon->InitData();
+	if (!pcPropCommon->InitData()) return false;
 
 	if( nPageNum != -1 ){
 		m_nPropComPageNum = nPageNum;
 	}
 
 	/* プロパティシートの作成 */
-	if( pcPropCommon->DoPropertySheet( m_nPropComPageNum, bTrayProc ) ){
+	if (pcPropCommon->DoPropertySheet(m_nPropComPageNum, bTrayProc) > 0) {
 
 		// 2002.12.11 Moca この部分で行われていたデータのコピーをCPropCommonに移動・関数化
 		// ShareData に 設定を適用・コピーする
 		// 2007.06.20 ryoji グループ化に変更があったときはグループIDをリセットする
-		BOOL bGroup = (GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd && !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin);
+		const bool grouped = pcPropCommon->AppliedTabsGrouped();
 
 		// 印刷中にキーワードを上書きしないように
-		CShareDataLockCounter* pLock = nullptr;
-		CShareDataLockCounter::WaitLock( pcPropCommon->m_hwndParent, &pLock );
+		const auto lock = CShareDataLockCounter::Acquire(pcPropCommon->ParentWindow());
+		if (!lock) {
+			m_nPropComPageNum = pcPropCommon->GetPageNum();
+			return false;
+		}
 
-		pcPropCommon->ApplyData();
+		// 共通設定の反映後に個別の型の更新に失敗しても、反映済みの設定は通知する。
+		bRet = pcPropCommon->ApplyData();
 		// note: 基本的にここで適用しないで、MYWM_CHANGESETTINGからたどって適用してください。
 		// 自ウィンドウには最後に通知されます。大抵は、OnChangeSetting にあります。
 		// ここでしか適用しないと、ほかのウィンドウが変更されません。
 
-		if( bGroup != (GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd && !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin ) ){
+		if (grouped != pcPropCommon->AppliedTabsGrouped()) {
 			CAppNodeManager::getInstance()->ResetGroupId();
 		}
 
@@ -68,13 +72,11 @@ bool CPropertyManager::OpenPropertySheet( HWND hWnd, int nPageNum, bool bTrayPro
 		/* 全編集ウィンドウへメッセージをポストする */
 		CAppNodeGroupHandle(0).SendMessageToAllEditors(
 			MYWM_CHANGESETTING,
-			(WPARAM)0,
-			(LPARAM)PM_CHANGESETTING_ALL,
+			0,
+			PM_CHANGESETTING_ALL,
 			hWnd
 		);
 
-		delete pLock;
-		bRet = true;
 	}else{
 		bRet = false;
 	}
@@ -82,20 +84,20 @@ bool CPropertyManager::OpenPropertySheet( HWND hWnd, int nPageNum, bool bTrayPro
 	// 最後にアクセスしたシートを覚えておく
 	m_nPropComPageNum = pcPropCommon->GetPageNum();
 
-	delete pcPropCommon;
 
 	return bRet;
 }
 
 /*! タイプ別設定 プロパティシート */
-bool CPropertyManager::OpenPropertySheetTypes( HWND hWnd, int nPageNum, CTypeConfig nSettingType )
+bool CPropertyManager::OpenPropertySheetTypes( cxx::WindowMessage::Handle hWnd, int nPageNum, CTypeConfig nSettingType )
 {
 	bool bRet;
-	CPropTypes* pcPropTypes = new CPropTypes();
+	auto pcPropTypes = std::make_unique<CPropTypes>();
 	pcPropTypes->Create( G_AppInstance(), m_hwndOwner );
 
 	auto pType = std::make_unique<STypeConfig>();
-	CDocTypeManager().GetTypeConfig(nSettingType, *pType);
+	CDocTypeManager types;
+	if (!types.GetTypeConfig(nSettingType, *pType)) return false;
 	pcPropTypes->SetTypeData(*pType);
 	// Mar. 31, 2003 genta メモリ削減のためポインタに変更しProperySheet内で取得するように
 
@@ -104,36 +106,41 @@ bool CPropertyManager::OpenPropertySheetTypes( HWND hWnd, int nPageNum, CTypeCon
 	}
 
 	/* プロパティシートの作成 */
-	if( pcPropTypes->DoPropertySheet( m_nPropTypePageNum ) ){
+	if (pcPropTypes->DoPropertySheet(m_nPropTypePageNum) > 0) {
 		// 2013.06.10 Moca 印刷終了まで待機する
-		CShareDataLockCounter* pLock = nullptr;
-		CShareDataLockCounter::WaitLock( pcPropTypes->GetHwndParent(), &pLock );
+		const auto lock = CShareDataLockCounter::Acquire(pcPropTypes->GetHwndParent());
+		if (!lock) {
+			m_nPropTypePageNum = pcPropTypes->GetPageNum();
+			return false;
+		}
 
 		pcPropTypes->GetTypeData(*pType);
 
-		CDocTypeManager().SetTypeConfig(nSettingType, *pType);
+		if (!types.SetTypeConfig(nSettingType, *pType)) {
+			m_nPropTypePageNum = pcPropTypes->GetPageNum();
+			return false;
+		}
 
 		/* アクセラレータテーブルの再作成 */
-		// ::SendMessageAny( GetDllShareData().m_sHandles.m_hwndTray, MYWM_CHANGESETTING,  (WPARAM)0, (LPARAM)PM_CHANGESETTING_ALL );
+		// ::SendMessageAny( GetDllShareData().Endpoints().m_hwndTray, MYWM_CHANGESETTING,  0, PM_CHANGESETTING_ALL );
 
 		/* 設定変更を反映させる */
 		/* 全編集ウィンドウへメッセージをポストする */
 		CAppNodeGroupHandle(0).SendMessageToAllEditors(
 			MYWM_CHANGESETTING,
-			(WPARAM)nSettingType.GetIndex(),
-			(LPARAM)PM_CHANGESETTING_TYPE,
+			cxx::WindowMessage::ToWord(nSettingType.GetIndex()),
+			PM_CHANGESETTING_TYPE,
 			hWnd
 		);
 		if( pcPropTypes->GetChangeKeyWordSet() ){
 			CAppNodeGroupHandle(0).SendMessageToAllEditors(
 				WM_COMMAND,
-				(WPARAM)MAKELONG( F_REDRAW, 0 ),
-				(LPARAM)0,
+				MAKELONG( F_REDRAW, 0 ),
+				0,
 				hWnd
 			);
 		}
 
-		delete pLock;
 		bRet = true;
 	}else{
 		bRet = false;
@@ -142,7 +149,6 @@ bool CPropertyManager::OpenPropertySheetTypes( HWND hWnd, int nPageNum, CTypeCon
 	// 最後にアクセスしたシートを覚えておく
 	m_nPropTypePageNum = pcPropTypes->GetPageNum();
 
-	delete pcPropTypes;
 
 	return bRet;
 }

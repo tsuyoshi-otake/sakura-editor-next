@@ -119,7 +119,13 @@ public:
 		if (context.ownerGeneration == m_toolContext.ownerGeneration
 			&& context.requestGeneration == m_toolContext.requestGeneration) ++m_toolCancels;
 	}
+	std::optional<SenpToolReadTerminal> TakeToolRead() noexcept override
+	{
+		if (m_onRead) m_onRead();
+		return {};
+	}
 	void Revoke() noexcept override { ++m_revokes; }
+	void OnRead(std::function<void()> callback) { m_onRead = std::move(callback); }
 	void Reject() noexcept { m_accept = false; }
 	void OnBegin(std::function<void()> callback) { m_onBegin = std::move(callback); }
 	[[nodiscard]] int Begins() const noexcept { return m_begins; }
@@ -135,6 +141,7 @@ public:
 	[[nodiscard]] const senp::effect::PublishDocument& Document() const noexcept { return m_document; }
 private:
 	bool m_accept{ true };
+	std::function<void()> m_onRead;
 	std::function<void()> m_onBegin;
 	int m_begins{}, m_publishes{}, m_failures{}, m_revokes{};
 	std::wstring m_resource;
@@ -158,8 +165,8 @@ public:
 			.moduleSha256 = std::wstring(64, L'a'), .extensionId = L"sample.extension",
 			.context = { .workspaceRevision = 7, .accountGeneration = 9 } }, std::wstring(64, L'b'),
 			[this](const auto&, const auto*) { return std::make_unique<Publication>(m_port); }, Clock::now());
-		EXPECT_EQ(senp::OwnerChangeStatus::Accepted, result.status);
-		m_owners.Poll(Clock::now()); (void)m_owners.TakeTransition(); return result.owner;
+		EXPECT_EQ(senp::OwnerChangeStatus::Accepted, result.Status());
+		m_owners.Poll(Clock::now()); (void)m_owners.TakeTransition(); return result.Owner();
 	}
 	[[nodiscard]] senp::CSenpContributionOwners& Owners() noexcept { return m_owners; }
 	[[nodiscard]] Runtime& Process() noexcept { return *m_runtime; }
@@ -248,6 +255,21 @@ TEST(SenpOwnerProjection, DocumentFailureTerminatesAndForeignEffectRevokesCohort
 	EXPECT_FALSE(projection.IsCurrent()); EXPECT_EQ(1, target.Revokes());
 }
 
+TEST(SenpOwnerProjection, CloseDuringToolReadDrainRejectsReentryAndRevokesOnce)
+{
+	Fixture fixture; const auto owner = fixture.Activate(); Target target;
+	CSenpOwnerProjection projection(fixture.Owners(), owner, target); fixture.Port().Bind(projection);
+	target.OnRead([&] {
+		EXPECT_EQ(ESenpOwnerProjectionStatus::Busy, projection.Pump(Clock::now()));
+		projection.Close();
+		EXPECT_EQ(0, target.Revokes());
+	});
+	EXPECT_EQ(ESenpOwnerProjectionStatus::Closed, projection.Pump(Clock::now()));
+	EXPECT_EQ(1, target.Revokes());
+	EXPECT_EQ(ESenpOwnerProjectionStatus::Closed, projection.Pump(Clock::now()));
+	EXPECT_EQ(1, target.Revokes());
+}
+
 TEST(SenpOwnerProjection, ReentrantCloseFromDocumentBeginDefersRevocation)
 {
 	Fixture fixture; const auto owner = fixture.Activate(); Target target;
@@ -296,7 +318,7 @@ TEST(SenpOwnerProjection, InvalidationDeliveredDuringDrainReloadsInsteadOfFailin
 	fixture.Process().Next({ page(L"Before") });
 	tree->SetVisible(true, Clock::now()); fixture.Owners().Poll(Clock::now());
 	EXPECT_EQ(ESenpOwnerProjectionStatus::Applied, projection.Pump(Clock::now()));
-	ASSERT_EQ(tree::TreeChildrenState::Complete, tree->Model().Node(L"")->state);
+	ASSERT_EQ(tree::TreeChildrenState::Complete, tree->Model().Node(L"")->State());
 
 	// An extension answers a workspace change (and its own activation) by
 	// invalidating its views. The invalidation reaches the provider inside the
@@ -308,13 +330,13 @@ TEST(SenpOwnerProjection, InvalidationDeliveredDuringDrainReloadsInsteadOfFailin
 	fixture.Process().Next({ page(L"After") });
 	fixture.Owners().Poll(Clock::now());
 	EXPECT_EQ(ESenpOwnerProjectionStatus::Applied, projection.Pump(Clock::now()));
-	EXPECT_EQ(tree::TreeChildrenState::Loading, tree->Model().Node(L"")->state);
+	EXPECT_EQ(tree::TreeChildrenState::Loading, tree->Model().Node(L"")->State());
 	ASSERT_EQ(3U, fixture.Process().Events().size());
 	EXPECT_TRUE(std::holds_alternative<senp::effect::WorkspaceChanged>(fixture.Process().Events()[1]));
 	EXPECT_TRUE(std::holds_alternative<senp::effect::TreeRequest>(fixture.Process().Events()[2]));
 	fixture.Owners().Poll(Clock::now());
 	EXPECT_EQ(ESenpOwnerProjectionStatus::Applied, projection.Pump(Clock::now()));
-	EXPECT_EQ(tree::TreeChildrenState::Complete, tree->Model().Node(L"")->state);
+	EXPECT_EQ(tree::TreeChildrenState::Complete, tree->Model().Node(L"")->State());
 	projection.Close(); EXPECT_EQ(1, target.Revokes());
 }
 
@@ -377,7 +399,7 @@ TEST(SenpOwnerProjection, CommandProtocolErrorAndUnknownContextsStayOwnerTermina
 	EXPECT_FALSE(projection.IsCurrent());
 	EXPECT_TRUE(target.FailedCommands().empty());
 	// The publication hub turns a rejected projection into an owner revocation.
-	ASSERT_TRUE(fixture.Owners().Revoke(owner.extensionId, senp::effect::StopReason::ProtocolError));
+	ASSERT_TRUE(fixture.Owners().Revoke(owner.ExtensionId(), senp::effect::StopReason::ProtocolError));
 	EXPECT_FALSE(fixture.Owners().IsCurrent(owner));
 	projection.Close();
 }
@@ -388,8 +410,8 @@ TEST(SenpOwnerProjection, TerminalForANeverAdmittedContextRetiresTheOwner)
 	CSenpOwnerProjection projection(fixture.Owners(), owner, target); fixture.Port().Bind(projection);
 	// A terminal naming a lineage this owner never minted cannot be an
 	// invocation result; it fails closed as an owner terminal.
-	senp::effect::OperationContext foreign{ L"s1:o77", owner.generation, owner.workspaceRevision,
-		owner.accountGeneration, 77 };
+	senp::effect::OperationContext foreign{ L"s1:o77", owner.Generation(), owner.WorkspaceRevision(),
+		owner.AccountGeneration(), 77 };
 	fixture.Process().PushResult({ foreign, false, senp::InvocationStatus::TimedOut });
 	fixture.Owners().Poll(Clock::now());
 	EXPECT_FALSE(fixture.Owners().IsCurrent(owner));

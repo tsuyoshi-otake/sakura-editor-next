@@ -23,10 +23,10 @@ namespace {
 using namespace std::chrono_literals;
 
 struct FakeBackendState final {
-	std::mutex mutex;
-	std::condition_variable condition;
-	terminal::TerminalStartResult startResult = terminal::TerminalStartResult::Success();
-	terminal::TerminalLaunchOptions launch;
+	std::mutex mutex{};
+	std::condition_variable condition{};
+	terminal::TerminalStartResult startResult{ terminal::TerminalStartResult::Success() };
+	terminal::TerminalLaunchOptions launch{};
 	bool closed{};
 	std::size_t startCalls{};
 };
@@ -102,12 +102,8 @@ terminal::TerminalRuntimeSessionFactory Factory(const std::shared_ptr<FakeBacken
 
 terminal::TerminalCreateRequest CreateRequest(const std::uint8_t operation)
 {
-	terminal::TerminalCreateRequest request;
-	request.operationId = Operation(operation);
-	request.sessionId = terminal::TerminalSessionId{ 1 };
-	request.launch.executablePath = L"fake-terminal.exe";
-	request.launch.initialSize = { 80, 24 };
-	return request;
+	terminal::TerminalLaunchOptions launch{ L"fake-terminal.exe", {}, {}, { 80, 24 } };
+	return terminal::TerminalCreateRequest::Interactive(Operation(operation), { 1 }, {}, {}, std::move(launch));
 }
 
 void Print(terminal::TerminalModel& model, std::u32string_view text)
@@ -122,23 +118,19 @@ terminal::TerminalCaptureRequest CaptureRequest(
 	const terminal::TerminalTargetCoordinate& target, std::uint8_t operation,
 	std::optional<terminal::TerminalCaptureCursor> since = std::nullopt)
 {
-	terminal::TerminalCaptureRequest request;
-	request.operationId = Operation(operation);
-	request.target = target;
-	request.since = since;
-	return request;
+	return { Operation(operation), target, {}, {}, false, since };
 }
 
 struct CaptureFixture final {
-	std::shared_ptr<FakeBackendState> backend = std::make_shared<FakeBackendState>();
+	const std::shared_ptr<FakeBackendState> backend = std::make_shared<FakeBackendState>();
 	terminal::CTerminalRuntimeService service{ Factory(backend) };
-	terminal::TerminalInstanceId id;
-	terminal::TerminalTargetCoordinate target;
+	terminal::TerminalInstanceId id{};
+	terminal::TerminalTargetCoordinate target{};
 
 	~CaptureFixture()
 	{
 		if (id.IsValid()) {
-			service.BeginCloseInstance(id);
+			service.BeginCloseInstance(id, terminal::TerminalInstanceCloseReason::Explicit);
 			static_cast<void>(service.WaitForInstanceClose(
 				id, std::chrono::steady_clock::now() + 2s));
 		}
@@ -150,7 +142,7 @@ struct CaptureFixture final {
 		id = created.instanceId;
 		const auto* instance = service.Instance(id);
 		if (instance == nullptr) return false;
-		target = instance->Snapshot().coordinate;
+		target = instance->Snapshot().Coordinate();
 		return true;
 	}
 	terminal::TerminalModel* Model() { return service.Model(id); }
@@ -194,9 +186,9 @@ TEST(TerminalReflowCapture, PanelConsumeKeepsIncrementalCaptureExact)
 	std::vector<std::u16string> historyTexts;
 	std::vector<std::u16string> screenTexts;
 	for (const auto& line : delta.lines) {
-		if (line.text.empty()) continue;
-		if (line.firstRow < 0) historyTexts.push_back(line.text);
-		else screenTexts.push_back(line.text);
+		if (line.Text().empty()) continue;
+		if (line.FirstRow() < 0) historyTexts.push_back(line.Text());
+		else screenTexts.push_back(line.Text());
 	}
 	ASSERT_EQ(2u, historyTexts.size());
 	EXPECT_EQ(u"rowV1", historyTexts[0]);

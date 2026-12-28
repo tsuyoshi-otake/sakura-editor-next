@@ -7,9 +7,12 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include <time.h>
 #include "agent/CBackupAgent.h"
 #include "window/CEditWnd.h"
+#include "doc/CEditDoc.h"
+#include "env/CommonSetting.h"
 #include "util/format.h" //GetDateTimeFormat
 #include "CSelectLang.h"
 
@@ -21,37 +24,32 @@
 */
 ECallbackResult CBackupAgent::OnPreBeforeSave(SSaveInfo* pSaveInfo)
 {
-	CEditDoc* pcDoc = GetListeningDoc();
+	if (!fexist(pSaveInfo->Path())) return CALLBACK_CONTINUE;
 
-	//新しくファイルを作る場合は何もしない
-	if(!fexist(pSaveInfo->cFilePath))return CALLBACK_CONTINUE;
+	const auto settings = legacy::shareddata::RequireSharedDataCapabilities().Settings().BackupSettings();
+	if (!settings.m_bBackUp) return CALLBACK_CONTINUE;
 
-	//共通設定：保存時にバックアップを作成する
-	if( GetDllShareData().m_Common.m_sBackup.m_bBackUp ){
-		//	Jun.  5, 2004 genta ファイル名を与えるように．戻り値に応じた処理を追加．
-		// ファイル保存前にバックアップ処理
-		int nBackupResult = 0;
-		{
-			pcDoc->m_cDocFileOperation.DoFileUnlock();	//バックアップ作成前にロックを解除する #####スマートじゃないよ！
-			nBackupResult = MakeBackUp( pSaveInfo->cFilePath );
-			pcDoc->m_cDocFileOperation.DoFileLock();	//バックアップ作成後にロックを戻す #####スマートじゃないよ！
-		}
-		switch( nBackupResult ){
-		case 2:	//	中断指示
-			return CALLBACK_INTERRUPT;
-		case 3: //	ファイルエラー
-			if( IDYES != ::MYMESSAGEBOX(
-				CEditWnd::getInstance()->GetHwnd(),
-				MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
-				LS(STR_BACKUP_ERR_TITLE),
-				LS(STR_BACKUP_ERR_MSG)
-			)){
-				return CALLBACK_INTERRUPT;
-			}
-			break;
-		default:
-			break;
-		}
+	auto& doc = *GetListeningDoc();
+	const auto owner = doc.RequireEditorWindow().GetHwnd();
+	BackupResult result;
+	{
+		// 先にファイルのロックを戻してから、保存を続けるか確認する。
+		class UnlockForBackup final {
+		public:
+			explicit UnlockForBackup(CDocFileOperation& file) : m_file(file) { m_file.DoFileUnlock(); }
+			~UnlockForBackup() { m_file.DoFileLock(); }
+			UnlockForBackup(const UnlockForBackup&) = delete;
+			UnlockForBackup& operator=(const UnlockForBackup&) = delete;
+		private:
+			CDocFileOperation& m_file;
+		} unlock(doc.m_cDocFileOperation);
+		result = MakeBackUp(pSaveInfo->Path(), settings, owner);
+	}
+	if (result == BackupResult::Cancelled) return CALLBACK_INTERRUPT;
+	if (result == BackupResult::CopyFailed &&
+		IDYES != ::MYMESSAGEBOX(owner, MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+			LS(STR_BACKUP_ERR_TITLE), LS(STR_BACKUP_ERR_MSG))) {
+		return CALLBACK_INTERRUPT;
 	}
 	return CALLBACK_CONTINUE;
 }
@@ -68,38 +66,35 @@ ECallbackResult CBackupAgent::OnPreBeforeSave(SSaveInfo* pSaveInfo)
 
 	@param target_file [in] バックアップ元パス名
 
-	@retval 0 バックアップ作成失敗．
-	@retval 1 バックアップ作成成功．
-	@retval 2 バックアップ作成失敗．保存中断指示．
-	@retval 3 ファイル操作エラーによるバックアップ作成失敗．
+	@param bup_setting [in] 確認前に取得した設定
+	@param owner [in] 保存対象の文書を所有するウィンドウ
+	@return 作成結果。コピー失敗時の保存継続確認は呼び出し元で行う。
 
 	@todo Advanced modeでの世代管理
 */
-int CBackupAgent::MakeBackUp(
-	const WCHAR* target_file
+CBackupAgent::BackupResult CBackupAgent::MakeBackUp(
+	const WCHAR* target_file,
+	const CommonSetting_Backup& bup_setting,
+	cxx::WindowMessage::Handle owner
 )
 {
-	int		nRet;
-
 	/* バックアップソースの存在チェック */
 	//	Aug. 21, 2005 genta 書き込みアクセス権がない場合も
 	//	ファイルがない場合と同様に何もしない
 	if( (_waccess( target_file, 2 )) == -1 ){
-		return 0;
+		return BackupResult::Skipped;
 	}
 
-	const CommonSetting_Backup& bup_setting = GetDllShareData().m_Common.m_sBackup;
-
 	WCHAR	szPath[_MAX_PATH]; // バックアップ先パス名
-	if( !FormatBackUpPath( szPath, int(std::size(szPath)), target_file ) ){
+	if( !FormatBackUpPath(szPath, std::size(szPath), target_file, bup_setting) ){
 		int nMsgResult = ::TopConfirmMessage(
-			CEditWnd::getInstance()->GetHwnd(),
+			owner,
 			LS(STR_BACKUP_ERR_PATH_CRETE)
 		);
 		if( nMsgResult == IDYES ){
-			return 0;//	保存継続
+			return BackupResult::Skipped;//	保存継続
 		}
-		return 2;// 保存中断
+		return BackupResult::Cancelled;// 保存中断
 	}
 
 	//@@@ 2002.03.23 start ネットワーク・リムーバブルドライブの場合はごみ箱に放り込まない
@@ -111,9 +106,10 @@ int CBackupAgent::MakeBackUp(
 
 	if( bup_setting.m_bBackUpDialog ){	/* バックアップの作成前に確認 */
 		ConfirmBeep();
+		int nRet;
 		if( bup_setting.m_bBackUpDustBox && !dustflag ){	//共通設定：バックアップファイルをごみ箱に放り込む	//@@@ 2001.12.11 add start MIK	//2002.03.23
 			nRet = ::MYMESSAGEBOX(
-				CEditWnd::getInstance()->GetHwnd(),
+				owner,
 				MB_YESNO/*CANCEL*/ | MB_ICONQUESTION | MB_TOPMOST,
 				LS(STR_BACKUP_CONFORM_TITLE1),
 				LS(STR_BACKUP_CONFORM_MSG1),
@@ -123,7 +119,7 @@ int CBackupAgent::MakeBackUp(
 		}
 		else{	//@@@ 2001.12.11 add end MIK
 			nRet = ::MYMESSAGEBOX(
-				CEditWnd::getInstance()->GetHwnd(),
+				owner,
 				MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST,
 				LS(STR_BACKUP_CONFORM_TITLE2),
 				LS(STR_BACKUP_CONFORM_MSG2),
@@ -133,9 +129,9 @@ int CBackupAgent::MakeBackUp(
 		}	//@@@ 2001.12.11 add MIK
 		//	Jun.  5, 2005 genta 戻り値変更
 		if( IDNO == nRet ){
-			return 0;//	保存継続
+			return BackupResult::Skipped;//	保存継続
 		}else if( IDCANCEL == nRet ){
-			return 2;// 保存中断
+			return BackupResult::Cancelled;// 保存中断
 		}
 	}
 
@@ -147,7 +143,6 @@ int CBackupAgent::MakeBackUp(
 		int				i;
 
 		//	ファイル検索用
-		HANDLE			hFind;
 		WIN32_FIND_DATA	fData;
 
 		WCHAR*	pBase = szPath + wcslen( szPath ) - 2;	//	2: 拡張子の最後の2桁の意味
@@ -158,7 +153,7 @@ int CBackupAgent::MakeBackUp(
 			//	ファイル名をセット
 			auto_sprintf( pBase, L"%02d", i );
 
-			hFind = ::FindFirstFile( szPath, &fData );
+			const auto hFind = ::FindFirstFile( szPath, &fData );
 			if( hFind == INVALID_HANDLE_VALUE ){
 				//	検索に失敗した == ファイルは存在しない
 				break;
@@ -179,10 +174,10 @@ int CBackupAgent::MakeBackUp(
 			//	ファイル名をセット
 			auto_sprintf( pBase, L"%02d", i );
 			if( ::DeleteFile( szPath ) == 0 ){
-				::MessageBox( CEditWnd::getInstance()->GetHwnd(), szPath, LS(STR_BACKUP_ERR_DELETE), MB_OK );
+				::MessageBox( owner, szPath, LS(STR_BACKUP_ERR_DELETE), MB_OK );
 				//	Jun.  5, 2005 genta 戻り値変更
 				//	失敗しても保存は継続
-				return 0;
+				return BackupResult::Skipped;
 				//	失敗した場合
 				//	後で考える
 			}
@@ -206,10 +201,10 @@ int CBackupAgent::MakeBackUp(
 			if( ::MoveFile( szPath, szNewPath ) == 0 ){
 				//	失敗した場合
 				//	後で考える
-				::MessageBox( CEditWnd::getInstance()->GetHwnd(), szPath, LS(STR_BACKUP_ERR_MOVE), MB_OK );
+				::MessageBox( owner, szPath, LS(STR_BACKUP_ERR_MOVE), MB_OK );
 				//	Jun.  5, 2005 genta 戻り値変更
 				//	失敗しても保存は継続
-				return 0;
+				return BackupResult::Skipped;
 			}
 		}
 	}
@@ -232,17 +227,18 @@ int CBackupAgent::MakeBackUp(
 	if( hFind == INVALID_HANDLE_VALUE ){
 		//	検索に失敗した == ファイルは存在しない
 		::CreateDirectory( szPath2, nullptr );
+	} else {
+		::FindClose( hFind );
 	}
-	::FindClose( hFind );
 
 	if( ::CopyFile( target_file, szPath, FALSE ) ){
 		/* 正常終了 */
 		//@@@ 2001.12.11 start MIK
 		if( bup_setting.m_bBackUpDustBox && !dustflag ){	//@@@ 2002.03.23 ネットワーク・リムーバブルドライブでない
-			WCHAR	szDustPath[_MAX_PATH+1];
+			WCHAR	szDustPath[_MAX_PATH+1]{}; // SHFileOperation expects a double-null-terminated list.
 			::wcscpy_s(szDustPath, szPath);
 			SHFILEOPSTRUCT	fos;
-			fos.hwnd   = CEditWnd::getInstance()->GetHwnd();
+			fos.hwnd   = owner;
 			fos.wFunc  = FO_DELETE;
 			fos.pFrom  = szDustPath;
 			fos.pTo    = nullptr;
@@ -250,20 +246,17 @@ int CBackupAgent::MakeBackUp(
 			fos.fAnyOperationsAborted = true; //false;
 			fos.hNameMappings = nullptr;
 			fos.lpszProgressTitle = nullptr; //"バックアップファイルをごみ箱に移動しています...";
-			if( ::SHFileOperation(&fos) == 0 ){
-				/* 正常終了 */
-			}else{
-				/* エラー終了 */
-			}
+			// The copy is complete. A failed recycle operation leaves that copy on disk.
+			::SHFileOperation(&fos);
 		}
 		//@@@ 2001.12.11 end MIK
 	}else{
 		/* エラー終了 */
 		//	Jun.  5, 2005 genta 戻り値変更
-		return 3;
+		return BackupResult::CopyFailed;
 	}
 	//	Jun.  5, 2005 genta 戻り値変更
-	return 1;
+	return BackupResult::Created;
 }
 
 /*! バックアップパスの作成
@@ -286,7 +279,8 @@ int CBackupAgent::MakeBackUp(
 bool CBackupAgent::FormatBackUpPath(
 	WCHAR*			szNewPath,
 	size_t 			newPathCount,
-	const WCHAR*	target_file
+	const WCHAR*	target_file,
+	const CommonSetting_Backup& bup_setting
 )
 {
 	auto newPath = std::span(szNewPath, newPathCount);
@@ -295,9 +289,6 @@ bool CBackupAgent::FormatBackUpPath(
 	WCHAR	szDir[_MAX_DIR];
 	WCHAR	szFname[_MAX_FNAME];
 	WCHAR	szExt[_MAX_EXT];
-	WCHAR*	psNext;
-
-	const CommonSetting_Backup& bup_setting = GetDllShareData().m_Common.m_sBackup;
 
 	/* パスの分解 */
 	_wsplitpath_s( target_file, szDrive, szDir, szFname, szExt );
@@ -306,9 +297,11 @@ bool CBackupAgent::FormatBackUpPath(
 	  && (!bup_setting.m_bBackUpFolderRM || !IsLocalDrive( target_file ))) {	/* 指定フォルダーにバックアップを作成する */	// m_bBackUpFolderRM 追加	2010/5/27 Uchi
 		WCHAR selDir[_MAX_PATH];
 		CFileNameManager::ExpandMetaToFolder( bup_setting.m_szBackUpFolder, selDir, int(std::size(selDir)) );
-		if (GetFullPathName(selDir, _MAX_PATH, szNewPath, &psNext) == 0) {
+		const auto length = ::GetFullPathNameW(selDir, static_cast<DWORD>(newPathCount), szNewPath, nullptr);
+		if (length >= newPathCount) return false;
+		if (length == 0) {
 			// うまく取れなかった
-			wcscpy( szNewPath, selDir );
+			auto_strcpy_s(newPath, selDir);
 		}
 		/* フォルダーの最後が半角かつ'\\'でない場合は、付加する */
 		AddLastYenFromDirectoryPath(newPath);
@@ -375,25 +368,26 @@ bool CBackupAgent::FormatBackUpPath(
 			{
 				CFileTime ctimeLastWrite;
 				GetLastWriteTimestamp( target_file, &ctimeLastWrite );
+				const auto written = ctimeLastWrite.GetSYSTEMTIME();
 
 				szTime[0] = L'\0';
 				if( bup_setting.GetBackupOpt(BKUP_YEAR) ){	/* バックアップファイル名：日付の年 */
-					auto_sprintf(szTime,L"%d",ctimeLastWrite->wYear);
+					auto_sprintf(szTime,L"%d",written.wYear);
 				}
 				if( bup_setting.GetBackupOpt(BKUP_MONTH) ){	/* バックアップファイル名：日付の月 */
-					auto_sprintf(szTime,L"%ls%02d",szTime,ctimeLastWrite->wMonth);
+					auto_sprintf(szTime,L"%ls%02d",szTime,written.wMonth);
 				}
 				if( bup_setting.GetBackupOpt(BKUP_DAY) ){	/* バックアップファイル名：日付の日 */
-					auto_sprintf(szTime,L"%ls%02d",szTime,ctimeLastWrite->wDay);
+					auto_sprintf(szTime,L"%ls%02d",szTime,written.wDay);
 				}
 				if( bup_setting.GetBackupOpt(BKUP_HOUR) ){	/* バックアップファイル名：日付の時 */
-					auto_sprintf(szTime,L"%ls%02d",szTime,ctimeLastWrite->wHour);
+					auto_sprintf(szTime,L"%ls%02d",szTime,written.wHour);
 				}
 				if( bup_setting.GetBackupOpt(BKUP_MIN) ){	/* バックアップファイル名：日付の分 */
-					auto_sprintf(szTime,L"%ls%02d",szTime,ctimeLastWrite->wMinute);
+					auto_sprintf(szTime,L"%ls%02d",szTime,written.wMinute);
 				}
 				if( bup_setting.GetBackupOpt(BKUP_SEC) ){	/* バックアップファイル名：日付の秒 */
-					auto_sprintf(szTime,L"%ls%02d",szTime,ctimeLastWrite->wSecond);
+					auto_sprintf(szTime,L"%ls%02d",szTime,written.wSecond);
 				}
 				if( -1 == auto_snprintf_s( pBase, nBaseCount, L"%s_%ls%s", szFname, szTime, szExt ) ){
 					return false;

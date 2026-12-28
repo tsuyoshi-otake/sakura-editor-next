@@ -6,6 +6,7 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "platform/VirtualStoreMigration.h"
 
@@ -19,17 +20,14 @@
 #include <limits>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace platform {
 namespace {
 
 std::wstring NormalizeSeparators(std::wstring value)
 {
-	for (auto& character : value) {
-		if (character == L'/') {
-			character = L'\\';
-		}
-	}
+	std::replace(value.begin(), value.end(), L'/', L'\\');
 	return value;
 }
 
@@ -56,12 +54,7 @@ bool IsSafeRelativePath(const std::filesystem::path& path)
 	if (path.empty() || path.has_root_name() || path.has_root_directory()) {
 		return false;
 	}
-	for (const auto& component : path) {
-		if (component == L"..") {
-			return false;
-		}
-	}
-	return true;
+	return std::none_of(path.begin(), path.end(), [](const auto& component) { return component == L".."; });
 }
 
 bool IsSafeProfileName(std::wstring_view profileName)
@@ -73,12 +66,9 @@ bool IsSafeProfileName(std::wstring_view profileName)
 		return false;
 	}
 	constexpr std::wstring_view invalidCharacters = L"<>:\"/\\|?*";
-	for (const wchar_t character : profileName) {
-		if (character < L' ' || invalidCharacters.find(character) != std::wstring_view::npos) {
-			return false;
-		}
-	}
-	return true;
+	return std::none_of(profileName.begin(), profileName.end(), [invalidCharacters](wchar_t character) {
+		return character < L' ' || invalidCharacters.find(character) != std::wstring_view::npos;
+	});
 }
 
 class WindowsMigrationPathProvider final : public IVirtualStoreMigrationPathProvider {
@@ -293,15 +283,12 @@ VirtualStoreMigrationRequest BuildVirtualStoreMigrationRequest(
 	IVirtualStoreMigrationPathProvider& pathProvider
 )
 {
-	VirtualStoreMigrationRequest request;
-	request.legacyIniPath = BuildLegacyVirtualStoreIniPath(
+	auto legacy = BuildLegacyVirtualStoreIniPath(
 		pathProvider.GetLocalAppDataPath(), legacyExecutablePath);
-	request.destinationIniPath = pathProvider.GetCurrentUserSakuraIniPath();
-	request.backupIniPath = request.destinationIniPath.empty()
-		? std::wstring{}
-		: request.destinationIniPath + L".virtualstore.bak";
-	request.migrationRecordPath = pathProvider.GetMigrationRecordPath();
-	return request;
+	auto destination = pathProvider.GetCurrentUserSakuraIniPath();
+	auto backup = destination.empty() ? std::wstring{} : destination + L".virtualstore.bak";
+	return { std::move(legacy), std::move(destination), std::move(backup),
+		pathProvider.GetMigrationRecordPath() };
 }
 
 VirtualStoreMigrationResult MigrateVirtualStoreIni(
@@ -309,7 +296,9 @@ VirtualStoreMigrationResult MigrateVirtualStoreIni(
 	IVirtualStoreMigrationFileSystem& fileSystem
 ) noexcept
 {
-	try {
+	// A provider may throw after a non-overwriting copy. Keep any completed
+	// backup or destination and let a later invocation inspect it normally.
+	return foundation::CallbackBoundary::Invoke([&] {
 		if (request.legacyIniPath.empty()
 			|| request.destinationIniPath.empty()
 			|| request.backupIniPath.empty()
@@ -345,10 +334,7 @@ VirtualStoreMigrationResult MigrateVirtualStoreIni(
 			return VirtualStoreMigrationResult::Failed;
 		}
 		return VirtualStoreMigrationResult::Copied;
-	}
-	catch (...) {
-		return VirtualStoreMigrationResult::Failed;
-	}
+	}, []() noexcept { return VirtualStoreMigrationResult::Failed; });
 }
 
 VirtualStoreMigrationResult MigrateVirtualStoreIniForCurrentUser(
@@ -356,15 +342,12 @@ VirtualStoreMigrationResult MigrateVirtualStoreIniForCurrentUser(
 	const std::wstring& profileName
 ) noexcept
 {
-	try {
+	return foundation::CallbackBoundary::Invoke([&] {
 		WindowsMigrationPathProvider pathProvider(executablePath, profileName);
 		const auto request = BuildVirtualStoreMigrationRequest(executablePath, pathProvider);
 		WindowsMigrationFileSystem fileSystem;
 		return MigrateVirtualStoreIni(request, fileSystem);
-	}
-	catch (...) {
-		return VirtualStoreMigrationResult::Failed;
-	}
+	}, []() noexcept { return VirtualStoreMigrationResult::Failed; });
 }
 
 } // namespace platform

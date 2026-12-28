@@ -9,6 +9,8 @@
 
 #include "charset/CCodeFactory.h"
 
+#include <sstream>
+
 namespace basis {
 
 /*!
@@ -32,6 +34,11 @@ TEST(CEol, CEol)
 	// EEolTypeは変な値でも格納できる
 	const auto eBadValue = static_cast<EEolType>(100);
 	EXPECT_THAT(static_cast<int>(eBadValue), Eq(100));
+	std::ostringstream diagnostic;
+	::PrintTo(cEol.GetType(), &diagnostic);
+	diagnostic << ' ';
+	::PrintTo(eBadValue, &diagnostic);
+	EXPECT_EQ("LF EEolType(100)", diagnostic.str());
 
 	// CEolは変な値を格納できない（入れようとした場合CRLFになる）
 	cEol = eBadValue;
@@ -102,8 +109,8 @@ TEST_P(DetectEolTest, test)
 	pCode->UnicodeToCode(line, &m);
 
 	switch (eCodeType) {
-	case CODE_UTF16LE: cEol.SetTypeByStringForFile_uni(LPCSTR(m.GetRawPtr()), size_t(m.GetRawLength())); break;
-	case CODE_UTF16BE: cEol.SetTypeByStringForFile_unibe(LPCSTR(m.GetRawPtr()), size_t(m.GetRawLength())); break;
+	case CODE_UTF16LE: cEol.SetTypeByStringForFile_uni(reinterpret_cast<const char*>(m.GetRawPtr()), size_t(m.GetRawLength())); break;
+	case CODE_UTF16BE: cEol.SetTypeByStringForFile_unibe(reinterpret_cast<const char*>(m.GetRawPtr()), size_t(m.GetRawLength())); break;
 	default: FAIL(); break;
 	}
 

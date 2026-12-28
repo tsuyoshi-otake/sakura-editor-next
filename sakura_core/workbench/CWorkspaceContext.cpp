@@ -21,7 +21,7 @@ namespace {
 
 [[nodiscard]] std::wstring StripTrailingSeparators(std::wstring path)
 {
-	while (path.size() > 3 && !path.empty() && IsSeparator(path.back())) path.pop_back();
+	while (path.size() > 3 && IsSeparator(path.back())) path.pop_back();
 	return path;
 }
 

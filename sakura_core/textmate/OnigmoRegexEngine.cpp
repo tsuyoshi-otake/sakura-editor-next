@@ -47,27 +47,6 @@ bool EnsureOnigmoInitialized() noexcept
 	return initialized;
 }
 
-[[nodiscard]] std::size_t ByteOffsetToUtf16(const Utf8LineBuffer& line, std::size_t byteOffset) noexcept
-{
-	if (byteOffset >= line.byteToUtf16Offset.size()) {
-		return line.byteToUtf16Offset.empty() ? 0 : line.byteToUtf16Offset.back();
-	}
-	return line.byteToUtf16Offset[byteOffset];
-}
-
-//! Inverse of the above: the *first* byte offset whose entry equals
-//! `utf16Offset`. `byteToUtf16Offset` is monotonically non-decreasing by
-//! construction (see `TextMateUtf8.cpp`), and the tokenizer only ever asks
-//! for offsets that are themselves boundary values produced by this same
-//! table (0, a line's UTF-16 length, or a previous match's own boundary), so
-//! the searched-for value is always present exactly.
-[[nodiscard]] std::size_t Utf16OffsetToByteOffset(const Utf8LineBuffer& line, std::size_t utf16Offset) noexcept
-{
-	const auto it = std::lower_bound(line.byteToUtf16Offset.begin(), line.byteToUtf16Offset.end(), utf16Offset);
-	if (it == line.byteToUtf16Offset.end()) return line.bytes.size();
-	return static_cast<std::size_t>(std::distance(line.byteToUtf16Offset.begin(), it));
-}
-
 } // namespace
 
 OnigmoPattern::OnigmoPattern(OnigmoPattern&& other) noexcept : m_regex(other.m_regex)
@@ -124,19 +103,21 @@ std::unique_ptr<OnigmoPattern> OnigmoPattern::Compile(std::string_view utf8Patte
 		return nullptr;
 	}
 
-	return std::unique_ptr<OnigmoPattern>(new OnigmoPattern(regex));
+	// Own the compiled regex before allocating its heap wrapper.
+	return std::make_unique<OnigmoPattern>(OnigmoPattern(regex));
 }
 
 std::optional<OnigmoMatchResult> OnigmoPattern::Search(const Utf8LineBuffer& line, std::size_t utf16SearchStart) const
 {
 	if (!m_regex) return std::nullopt;
 
-	const std::size_t byteStart = Utf16OffsetToByteOffset(line, utf16SearchStart);
-	const auto* stringBegin = reinterpret_cast<const OnigUChar*>(line.bytes.data());
-	const auto* stringEnd = stringBegin + line.bytes.size();
+	const std::size_t byteStart = line.ByteOffsetOf(utf16SearchStart);
+	const auto* stringBegin = reinterpret_cast<const OnigUChar*>(line.Bytes().data());
+	const auto* stringEnd = stringBegin + line.Bytes().size();
 	const auto* searchStart = stringBegin + byteStart;
 
-	OnigRegion* region = onig_region_new();
+	const auto release = [](OnigRegion* region) noexcept { onig_region_free(region, 1); };
+	const std::unique_ptr<OnigRegion, decltype(release)> region(onig_region_new(), release);
 	if (!region) return std::nullopt;
 
 	// vscode-textmate/vscode-oniguruma always search the full remaining
@@ -144,26 +125,20 @@ std::optional<OnigmoMatchResult> OnigmoPattern::Search(const Utf8LineBuffer& lin
 	// [searchStart, end)); `begin`/`end`/`while`/`match` all rely on this so
 	// a pattern can match anywhere at or after the cursor, not only exactly
 	// at it.
-	const OnigPosition matchStart = onig_search(m_regex, stringBegin, stringEnd, searchStart, stringEnd, region, ONIG_OPTION_NONE);
-	if (matchStart < 0) {
-		onig_region_free(region, 1);
-		return std::nullopt;
-	}
+	const OnigPosition matchStart = onig_search(m_regex, stringBegin, stringEnd, searchStart, stringEnd, region.get(), ONIG_OPTION_NONE);
+	if (matchStart < 0 || region->num_regs <= 0) return std::nullopt;
 
-	OnigmoMatchResult result;
-	result.groups.reserve(static_cast<std::size_t>(region->num_regs));
+	std::vector<OnigmoCaptureGroup> groups;
+	groups.reserve(static_cast<std::size_t>(region->num_regs));
 	for (int i = 0; i < region->num_regs; ++i) {
-		OnigmoCaptureGroup group;
-		if (region->beg[i] != ONIG_REGION_NOTPOS && region->end[i] != ONIG_REGION_NOTPOS) {
-			group.participated = true;
-			group.utf16Begin = ByteOffsetToUtf16(line, static_cast<std::size_t>(region->beg[i]));
-			group.utf16End = ByteOffsetToUtf16(line, static_cast<std::size_t>(region->end[i]));
+		if (region->beg[i] == ONIG_REGION_NOTPOS || region->end[i] == ONIG_REGION_NOTPOS) {
+			groups.emplace_back();
+			continue;
 		}
-		result.groups.push_back(group);
+		groups.emplace_back(true, line.Utf16OffsetOf(static_cast<std::size_t>(region->beg[i])),
+			line.Utf16OffsetOf(static_cast<std::size_t>(region->end[i])));
 	}
-
-	onig_region_free(region, 1);
-	return result;
+	return OnigmoMatchResult(std::move(groups));
 }
 
 } // namespace textmate

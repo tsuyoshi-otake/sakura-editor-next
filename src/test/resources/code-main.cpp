@@ -8,6 +8,9 @@
 #include "pch.h"
 #include "testing/StartEditorProcess.hpp"
 
+#include <array>
+#include <bit>
+
 /*!
  * テストモジュールのエントリポイント
  */
@@ -46,18 +49,19 @@ int wmain(int argc, wchar_t **argv)
 	::SetThreadUILanguage(langId);	// スレッドのUI言語を変更
 
 	// コードページを導出
-	UINT codePage = CP_SJIS;
 	const auto lcid = MAKELCID(langId, SORT_DEFAULT);
+	std::array<WCHAR, LOCALE_NAME_MAX_LENGTH> localeName{};
+	const auto len = ::LCIDToLocaleName(lcid, localeName.data(), static_cast<int>(localeName.size()), 0);
+	if (len <= 0) return EXIT_FAILURE;
 
-	std::wstring localeName{ LOCALE_NAME_MAX_LENGTH, L'\0' };
-	const auto len = ::LCIDToLocaleName(lcid, std::data(localeName), LOCALE_NAME_MAX_LENGTH, 0);
-	localeName.resize(len);
-
-	const auto count = ::GetLocaleInfoEx(localeName.c_str(), LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, LPWSTR(&codePage), sizeof(DWORD) / sizeof(WCHAR));
-	assert(sizeof(DWORD) / sizeof(WCHAR) == count);
+	alignas(DWORD) std::array<WCHAR, sizeof(DWORD) / sizeof(WCHAR)> encodedCodePage{};
+	const auto count = ::GetLocaleInfoEx(localeName.data(), LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+		encodedCodePage.data(), static_cast<int>(encodedCodePage.size()));
+	if (count != static_cast<int>(encodedCodePage.size())) return EXIT_FAILURE;
+	const auto codePage = std::bit_cast<DWORD>(encodedCodePage);
 
 	// Cロケールも日本語に固定
-	::_wsetlocale(LC_ALL, std::format(L"{}.{}", localeName, codePage).c_str());
+	::_wsetlocale(LC_ALL, std::format(L"{}.{}", localeName.data(), codePage).c_str());
 
 	return RUN_ALL_TESTS();
 }

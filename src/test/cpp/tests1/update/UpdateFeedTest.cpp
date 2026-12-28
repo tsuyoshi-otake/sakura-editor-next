@@ -99,23 +99,23 @@ TEST(UpdateFeed, BuildsTheStableOnlyEndpointAndThePackagesOwnAssetName)
 TEST(UpdateFeed, AcceptsANewerStableReleaseWithAMatchingInstallerAsset)
 {
 	const auto result = ParseGitHubReleaseFeed(kNewerRelease, Request());
-	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, result.outcome);
-	ASSERT_TRUE(result.update.has_value());
-	EXPECT_EQ((UpdateVersion{ 3, 1, 0, 7300 }), result.update->version);
-	EXPECT_EQ(L"v3.1.0-build.7300", result.update->tagName);
-	EXPECT_EQ(L"sakura_install3-1-0-7300-x64.exe", result.update->assetName);
-	EXPECT_EQ(4218368u, result.update->sizeBytes);
+	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, result.Outcome());
+	ASSERT_TRUE(result.Candidate().has_value());
+	EXPECT_EQ((UpdateVersion{ 3, 1, 0, 7300 }), result.Candidate()->Version());
+	EXPECT_EQ(L"v3.1.0-build.7300", result.Candidate()->TagName());
+	EXPECT_EQ(L"sakura_install3-1-0-7300-x64.exe", result.Candidate()->AssetName());
+	EXPECT_EQ(4218368u, result.Candidate()->SizeBytes());
 	EXPECT_EQ(
 		L"https://github.com/tsuyoshi-otake/sakura-editor-next/releases/download/v3.1.0-build.7300/sakura_install3-1-0-7300-x64.exe",
-		result.update->downloadUrl);
+		result.Candidate()->DownloadUrl());
 	EXPECT_EQ(
 		L"https://github.com/tsuyoshi-otake/sakura-editor-next/releases/tag/v3.1.0-build.7300",
-		result.update->releaseUrl);
-	EXPECT_EQ(L"What changed.", result.update->releaseNotes);
-	ASSERT_TRUE(result.update->sha256.has_value());
+		result.Candidate()->ReleaseUrl());
+	EXPECT_EQ(L"What changed.", result.Candidate()->ReleaseNotes());
+	ASSERT_TRUE(result.Candidate()->Sha256().has_value());
 	// The digest is normalized to lowercase hex so the verifier compares like with like.
-	EXPECT_EQ(L"8d45e72d30a2294a4d8ae5b9c82c1df424af2fb1c2deeb36264611d6ac5f5109", *result.update->sha256);
-	EXPECT_TRUE(result.diagnostic.empty());
+	EXPECT_EQ(L"8d45e72d30a2294a4d8ae5b9c82c1df424af2fb1c2deeb36264611d6ac5f5109", *result.Candidate()->Sha256());
+	EXPECT_TRUE(result.Diagnostic().empty());
 }
 
 TEST(UpdateFeed, ExcludesPrereleasesAndDraftsEvenWhenTheyAreTheOnlyReleases)
@@ -135,9 +135,9 @@ TEST(UpdateFeed, ExcludesPrereleasesAndDraftsEvenWhenTheyAreTheOnlyReleases)
 	// stable release exists; it is deliberately not "no stable one, so take this".
 	for (const auto& feed : { prerelease, draft }) {
 		const auto result = ParseGitHubReleaseFeed(feed, Request());
-		EXPECT_EQ(EUpdateFeedOutcome::NoUpdateAvailable, result.outcome);
-		EXPECT_FALSE(result.update.has_value());
-		EXPECT_EQ(L"No stable release has been published yet.", result.diagnostic);
+		EXPECT_EQ(EUpdateFeedOutcome::NoUpdateAvailable, result.Outcome());
+		EXPECT_FALSE(result.Candidate().has_value());
+		EXPECT_EQ(L"No stable release has been published yet.", result.Diagnostic());
 	}
 }
 
@@ -151,10 +151,10 @@ TEST(UpdateFeed, TakesTheNewestEligibleEntryFromAListingArray)
 	])json";
 
 	const auto result = ParseGitHubReleaseFeed(listing, Request());
-	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, result.outcome);
-	ASSERT_TRUE(result.update.has_value());
-	EXPECT_EQ(7310u, result.update->version.revision);
-	EXPECT_EQ(L"https://example.invalid/newest.exe", result.update->downloadUrl);
+	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, result.Outcome());
+	ASSERT_TRUE(result.Candidate().has_value());
+	EXPECT_EQ(7310u, result.Candidate()->Version().Revision());
+	EXPECT_EQ(L"https://example.invalid/newest.exe", result.Candidate()->DownloadUrl());
 }
 
 TEST(UpdateFeed, ReportsAnUpToDateInstallationForAReleaseThatIsNotNewer)
@@ -164,8 +164,8 @@ TEST(UpdateFeed, ReportsAnUpToDateInstallationForAReleaseThatIsNotNewer)
 		"assets": [ { "name": "sakura_install3-1-0-7221-x64.exe", "browser_download_url": "https://example.invalid/a.exe", "size": 10 } ]
 	})json";
 	const auto result = ParseGitHubReleaseFeed(sameBuild, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::NoUpdateAvailable, result.outcome);
-	EXPECT_EQ(L"This is the latest version of Sakura Editor NEXT.", result.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::NoUpdateAvailable, result.Outcome());
+	EXPECT_EQ(L"This is the latest version of Sakura Editor NEXT.", result.Diagnostic());
 }
 
 TEST(UpdateFeed, RefusesToSubstituteAnotherAssetWhenThisArchitecturesInstallerIsMissing)
@@ -175,16 +175,16 @@ TEST(UpdateFeed, RefusesToSubstituteAnotherAssetWhenThisArchitecturesInstallerIs
 		"assets": [ { "name": "sakura_install3-1-0-7300-arm64.exe", "browser_download_url": "https://example.invalid/arm64.exe", "size": 10 } ]
 	})json";
 	const auto result = ParseGitHubReleaseFeed(otherArchitectureOnly, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, result.outcome);
-	EXPECT_FALSE(result.update.has_value());
+	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, result.Outcome());
+	EXPECT_FALSE(result.Candidate().has_value());
 	EXPECT_EQ(
 		L"The release v3.1.0-build.7300 carries no sakura_install3-1-0-7300-x64.exe.",
-		result.diagnostic);
+		result.Diagnostic());
 
 	constexpr std::string_view noAssetsMember = R"json({ "tag_name": "v3.1.0-build.7300" })json";
 	const auto missing = ParseGitHubReleaseFeed(noAssetsMember, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, missing.outcome);
-	EXPECT_EQ(L"The release v3.1.0-build.7300 lists no assets.", missing.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, missing.Outcome());
+	EXPECT_EQ(L"The release v3.1.0-build.7300 lists no assets.", missing.Diagnostic());
 }
 
 TEST(UpdateFeed, RefusesAnAssetThatIsUnfinishedUnsizedOrNotServedOverHttps)
@@ -194,28 +194,28 @@ TEST(UpdateFeed, RefusesAnAssetThatIsUnfinishedUnsizedOrNotServedOverHttps)
 		"assets": [ { "name": "sakura_install3-1-0-7300-x64.exe", "state": "open", "browser_download_url": "https://example.invalid/a.exe", "size": 10 } ]
 	})json";
 	const auto pending = ParseGitHubReleaseFeed(uploading, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, pending.outcome);
+	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, pending.Outcome());
 	EXPECT_EQ(
 		L"The installer sakura_install3-1-0-7300-x64.exe has not finished uploading.",
-		pending.diagnostic);
+		pending.Diagnostic());
 
 	constexpr std::string_view plainHttp = R"json({
 		"tag_name": "v3.1.0-build.7300",
 		"assets": [ { "name": "sakura_install3-1-0-7300-x64.exe", "browser_download_url": "http://example.invalid/a.exe", "size": 10 } ]
 	})json";
 	const auto insecure = ParseGitHubReleaseFeed(plainHttp, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, insecure.outcome);
+	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, insecure.Outcome());
 	EXPECT_EQ(
 		L"The installer sakura_install3-1-0-7300-x64.exe has no HTTPS download address.",
-		insecure.diagnostic);
+		insecure.Diagnostic());
 
 	constexpr std::string_view zeroSize = R"json({
 		"tag_name": "v3.1.0-build.7300",
 		"assets": [ { "name": "sakura_install3-1-0-7300-x64.exe", "browser_download_url": "https://example.invalid/a.exe", "size": 0 } ]
 	})json";
 	const auto unsized = ParseGitHubReleaseFeed(zeroSize, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, unsized.outcome);
-	EXPECT_EQ(L"The installer sakura_install3-1-0-7300-x64.exe reports no size.", unsized.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::NoEligibleAsset, unsized.Outcome());
+	EXPECT_EQ(L"The installer sakura_install3-1-0-7300-x64.exe reports no size.", unsized.Diagnostic());
 }
 
 TEST(UpdateFeed, AcceptsAReleaseWhoseAssetCarriesNoUsableDigestButKeepsTheDigestAbsent)
@@ -225,9 +225,9 @@ TEST(UpdateFeed, AcceptsAReleaseWhoseAssetCarriesNoUsableDigestButKeepsTheDigest
 		"assets": [ { "name": "sakura_install3-1-0-7300-x64.exe", "browser_download_url": "https://example.invalid/a.exe", "size": 10 } ]
 	})json";
 	const auto absent = ParseGitHubReleaseFeed(noDigest, Request());
-	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, absent.outcome);
-	ASSERT_TRUE(absent.update.has_value());
-	EXPECT_FALSE(absent.update->sha256.has_value());
+	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, absent.Outcome());
+	ASSERT_TRUE(absent.Candidate().has_value());
+	EXPECT_FALSE(absent.Candidate()->Sha256().has_value());
 
 	// A digest this verifier cannot compare must not be reported as one it can:
 	// another algorithm, a truncated hash, and a non-hex body all yield no digest.
@@ -235,41 +235,41 @@ TEST(UpdateFeed, AcceptsAReleaseWhoseAssetCarriesNoUsableDigestButKeepsTheDigest
 		{ "tag_name": "v3.1.0-build.7301", "assets": [ { "name": "sakura_install3-1-0-7301-x64.exe", "browser_download_url": "https://example.invalid/a.exe", "size": 10, "digest": "sha512:8d45e72d30a2294a4d8ae5b9c82c1df424af2fb1c2deeb36264611d6ac5f5109" } ] }
 	])json";
 	const auto wrongAlgorithm = ParseGitHubReleaseFeed(unusableDigests, Request());
-	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, wrongAlgorithm.outcome);
-	EXPECT_FALSE(wrongAlgorithm.update->sha256.has_value());
+	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, wrongAlgorithm.Outcome());
+	EXPECT_FALSE(wrongAlgorithm.Candidate()->Sha256().has_value());
 
 	constexpr std::string_view shortDigest = R"json({
 		"tag_name": "v3.1.0-build.7302",
 		"assets": [ { "name": "sakura_install3-1-0-7302-x64.exe", "browser_download_url": "https://example.invalid/a.exe", "size": 10, "digest": "sha256:8d45e7" } ]
 	})json";
 	const auto truncated = ParseGitHubReleaseFeed(shortDigest, Request());
-	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, truncated.outcome);
-	EXPECT_FALSE(truncated.update->sha256.has_value());
+	ASSERT_EQ(EUpdateFeedOutcome::UpdateAvailable, truncated.Outcome());
+	EXPECT_FALSE(truncated.Candidate()->Sha256().has_value());
 }
 
 TEST(UpdateFeed, ReportsAMalformedListingInsteadOfPartiallyTrustingIt)
 {
 	const auto broken = ParseGitHubReleaseFeed("{ \"tag_name\": ", Request());
-	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, broken.outcome);
-	EXPECT_EQ(L"The release listing could not be read.", broken.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, broken.Outcome());
+	EXPECT_EQ(L"The release listing could not be read.", broken.Diagnostic());
 
 	const auto notAnObject = ParseGitHubReleaseFeed("\"v3.1.0-build.7300\"", Request());
-	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, notAnObject.outcome);
-	EXPECT_EQ(L"The release listing was not in the expected shape.", notAnObject.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, notAnObject.Outcome());
+	EXPECT_EQ(L"The release listing was not in the expected shape.", notAnObject.Diagnostic());
 
 	const auto wrongTypes = ParseGitHubReleaseFeed(
 		R"json({ "tag_name": "v3.1.0-build.7300", "prerelease": "yes" })json", Request());
-	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, wrongTypes.outcome);
-	EXPECT_EQ(L"The release listing was not in the expected shape.", wrongTypes.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, wrongTypes.Outcome());
+	EXPECT_EQ(L"The release listing was not in the expected shape.", wrongTypes.Diagnostic());
 
 	const auto nonObjectEntry = ParseGitHubReleaseFeed(R"json([ 42 ])json", Request());
-	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, nonObjectEntry.outcome);
+	EXPECT_EQ(EUpdateFeedOutcome::InvalidResponse, nonObjectEntry.Outcome());
 }
 
 TEST(UpdateFeed, RefusesAnOversizedListingBeforeParsingIt)
 {
 	const std::string oversized(platform::serialization::CJsoncDocument::kMaximumInputBytes + 1, ' ');
 	const auto result = ParseGitHubReleaseFeed(oversized, Request());
-	EXPECT_EQ(EUpdateFeedOutcome::ResponseTooLarge, result.outcome);
-	EXPECT_EQ(L"The release listing was larger than this editor will parse.", result.diagnostic);
+	EXPECT_EQ(EUpdateFeedOutcome::ResponseTooLarge, result.Outcome());
+	EXPECT_EQ(L"The release listing was larger than this editor will parse.", result.Diagnostic());
 }

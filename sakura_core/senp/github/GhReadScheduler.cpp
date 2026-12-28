@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -51,10 +52,13 @@ bool GhReadResourceKey::Valid() const noexcept
 		|| request.Repository().empty() || request.Repository().size() > 100
 		|| request.ResourceSegments().empty() || request.ResourceSegments().size() > 16
 		|| request.Query().size() > 16) return false;
-	std::size_t characters{};
-	for (const auto& segment : request.ResourceSegments()) characters += segment.size();
-	for (const auto& [name, value] : request.Query()) characters += name.size() + value.size();
-	return characters <= 4096;
+	const auto& segments = request.ResourceSegments();
+	const auto& query = request.Query();
+	const auto characters = std::accumulate(segments.begin(), segments.end(), std::uint64_t{},
+		[](std::uint64_t total, const auto& segment) { return SaturatingAdd(total, segment.size()); });
+	return std::accumulate(query.begin(), query.end(), characters, [](std::uint64_t total, const auto& item) {
+		return SaturatingAdd(SaturatingAdd(total, item.first.size()), item.second.size());
+	}) <= 4096;
 }
 
 bool GhReadResourceKey::SameResource(const GhReadResourceKey& other) const noexcept
@@ -183,9 +187,8 @@ public:
 
 	std::size_t SubscriptionCount() const noexcept
 	{
-		std::size_t count{};
-		for (const auto& entry : entries) count += entry->subscriptions.size();
-		return count;
+		return std::accumulate(entries.begin(), entries.end(), std::size_t{},
+			[](std::size_t count, const auto& entry) { return count + entry->subscriptions.size(); });
 	}
 
 	static std::size_t VisibleCount(const Entry& entry) noexcept
@@ -236,7 +239,7 @@ public:
 		return lane && lane->cooldownUntil > now ? std::optional<std::uint64_t>(lane->cooldownUntil) : std::nullopt;
 	}
 
-	void CancelIfUnobserved(Entry& entry) noexcept
+	static void CancelIfUnobserved(Entry& entry) noexcept
 	{
 		if (VisibleCount(entry) != 0) return;
 		if (entry.phase == GhReadPhase::Running) {

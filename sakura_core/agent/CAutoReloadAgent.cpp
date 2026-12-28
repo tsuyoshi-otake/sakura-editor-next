@@ -7,7 +7,8 @@
 */
 #include "StdAfx.h"
 #include "agent/CAutoReloadAgent.h"
-// #include "doc/CEditDoc.h"	//  in under CEditWnd.h
+#include "doc/CEditDoc.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "window/CEditWnd.h"
 #include "dlg/CDlgFileUpdateQuery.h"
 #include "CSelectLang.h"
@@ -20,6 +21,7 @@
 CAutoReloadAgent::CAutoReloadAgent()
 : m_eWatchUpdate( WU_QUERY )
 , m_nPauseCount(0)
+, m_nDelayCount(0)
 {
 }
 
@@ -27,51 +29,26 @@ CAutoReloadAgent::CAutoReloadAgent()
 //                        セーブ前後                           //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-void CAutoReloadAgent::OnBeforeSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
+void CAutoReloadAgent::OnAfterSave(const SSaveInfo& sSaveInfo)
 {
-	//	Sep. 7, 2003 genta
-	//	保存が完了するまではファイル更新の通知を抑制する
-	PauseWatching();
-}
-
-void CAutoReloadAgent::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
-{
-	//	Sep. 7, 2003 genta
-	//	ファイル更新の通知を元に戻す
-	ResumeWatching();
-
 	// 名前を付けて保存から再ロードが除去された分の不足処理を追加（ANSI版との差異）	// 2009.08.12 ryoji
-	if(!sSaveInfo.bOverwriteMode){
-		m_eWatchUpdate = WU_QUERY;	// 「名前を付けて保存」で対象ファイルが変更されたので更新監視方法をデフォルトに戻す
+	if(!sSaveInfo.IsOverwrite()){
+		ResetWatchMode();	// 「名前を付けて保存」で対象ファイルが変更されたので更新監視方法をデフォルトに戻す
 	}
-}
-
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                        ロード前後                           //
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-
-void CAutoReloadAgent::OnAfterLoad([[maybe_unused]] const SLoadInfo& sLoadInfo)
-{
-	//pcDoc->m_cDocFile.m_sFileInfo.cFileTime.SetFILETIME(ftime); //#####既に設定済みのはず
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                         各種判定                            //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-bool CAutoReloadAgent::_ToDoChecking() const
+bool CAutoReloadAgent::CanCheckActiveDocument() const
 {
-	const CommonSetting_File& setting = GetDllShareData().m_Common.m_sFile;
-	if(IsPausing())return false;
-	if(!setting.m_bCheckFileTimeStamp)return false;	//更新の監視設定
-	if(m_eWatchUpdate==WU_NONE)return false;
-	if(setting.m_nFileShareMode!=SHAREMODE_NOT_EXCLUSIVE)return false; // ファイルの排他制御モード
-	HWND hwndActive = ::GetActiveWindow();
-	if(hwndActive==nullptr)return false;	/* アクティブ？ */
-	if(hwndActive!=CEditWnd::getInstance()->GetHwnd())return false;
-	if(!GetListeningDoc()->m_cDocFile.GetFilePathClass().IsValidPath())return false;
-	if(GetListeningDoc()->m_cDocFile.IsFileTimeZero()) return false;	/* 現在編集中のファイルのタイムスタンプ */
-	if(GetEditWnd().m_pPrintPreview ) return false;	// 印刷プレビュー中	2013/5/8 Uchi
-	return true;
+	if (IsPausing() || m_eWatchUpdate == WU_NONE) return false;
+	const auto active = ::GetActiveWindow();
+	if (!active) return false;
+	const auto* const doc = GetListeningDoc();
+	const auto& frame = doc->RequireEditorWindow();
+	return active == frame.GetHwnd() && !frame.m_pPrintPreview
+		&& doc->m_cDocFile.GetFilePathClass().IsValidPath() && !doc->m_cDocFile.IsFileTimeZero();
 }
 
 bool CAutoReloadAgent::_IsFileUpdatedByOther(FILETIME* pNewFileTime) const
@@ -92,13 +69,14 @@ bool CAutoReloadAgent::_IsFileUpdatedByOther(FILETIME* pNewFileTime) const
 /* ファイルのタイムスタンプのチェック処理 */
 void CAutoReloadAgent::CheckFileTimeStamp()
 {
+	const auto watch = legacy::shareddata::RequireSharedDataCapabilities().Settings().FileWatch();
 	// 未編集で再ロード時の遅延
 	if (m_eWatchUpdate == WU_AUTOLOAD) {
-		if (++m_nDelayCount < GetDllShareData().m_Common.m_sFile.m_nAutoloadDelay)	return;
+		if (++m_nDelayCount < watch.DelayTicks())	return;
 		m_nDelayCount = 0;
 	}
 
-	if(!_ToDoChecking())return;
+	if (!watch.Enabled() || !CanCheckActiveDocument()) return;
 
 	CEditDoc* pcDoc = GetListeningDoc();
 
@@ -113,33 +91,31 @@ void CAutoReloadAgent::CheckFileTimeStamp()
 		{
 			//ファイル更新のお知らせ -> ステータスバー
 			WCHAR szText[40];
-			const CFileTime& ctime = pcDoc->m_cDocFile.GetFileTime();
-			auto_sprintf( szText, LS(STR_AUTORELOAD_NOFITY), ctime->wHour, ctime->wMinute, ctime->wSecond );
-			GetEditWnd().SendStatusMessage( szText );
+			const auto modified = pcDoc->m_cDocFile.GetFileSysTime();
+			auto_sprintf( szText, LS(STR_AUTORELOAD_NOFITY), modified.wHour, modified.wMinute, modified.wSecond );
+			pcDoc->RequireEditorWindow().SendStatusMessage( szText );
 		}
 		break;
 	case WU_AUTOLOAD:		//以後未編集で再ロード
 		if (!pcDoc->m_cDocEditor.IsModified()) {
-			PauseWatching(); // 更新監視の抑制
+			const WatchPause pause(*this);
 
 			/* 同一ファイルの再オープン */
 			pcDoc->m_cDocFileOperation.ReloadCurrentFile( pcDoc->m_cDocFile.GetCodeSet() );
 			m_eWatchUpdate = WU_AUTOLOAD;
 
-			ResumeWatching(); //監視再開
 			break;
 		}
 		// through
 	default:
 		{
-			PauseWatching(); // 更新監視の抑制
+			const WatchPause pause(*this);
 
 			CDlgFileUpdateQuery dlg( pcDoc->m_cDocFile.GetFilePath(), pcDoc->m_cDocEditor.IsModified() );
 			EFileUpdateQuery result = (EFileUpdateQuery)dlg.DoModal(
 				G_AppInstance(),
-				CEditWnd::getInstance()->GetHwnd(),
-				IDD_FILEUPDATEQUERY,
-				0
+				pcDoc->RequireEditorWindow().GetHwnd(),
+				IDD_FILEUPDATEQUERY
 			);
 
 			switch( result ){
@@ -166,7 +142,6 @@ void CAutoReloadAgent::CheckFileTimeStamp()
 				break;
 			}
 
-			ResumeWatching(); //監視再開
 		}
 		break;
 	}

@@ -25,6 +25,7 @@
 #include "config/system_constants.h"
 #include "config/app_constants.h"
 #include "recent/CRecentCmd.h"
+#include <utility>
 
 /*
 	指定ファイルの指定位置にタグジャンプする。
@@ -43,29 +44,29 @@ bool CEditView::TagJumpSub(
 	bool*			pbJumpToSelf	//!< [out] オプションNULL可。自分にジャンプしたか
 )
 {
-	HWND	hwndOwner = nullptr;
+	cxx::WindowMessage::Handle hwndOwner = nullptr;
 	POINT	poCaret;
 	// 2004/06/21 novice タグジャンプ機能追加
-	TagJump	tagJump;
+	CLogicPoint sourcePosition;
 
 	if( pbJumpToSelf ){
 		*pbJumpToSelf = false;
 	}
 
 	// 参照元ウィンドウ保存
-	tagJump.hwndReferer = CEditWnd::getInstance()->GetHwnd();
+	const auto sourceWindow = Frame().GetHwnd();
 
 	//	Feb. 17, 2007 genta 実行ファイルからの相対指定の場合は
 	//	予め絶対パスに変換する．(キーワードヘルプジャンプで用いる)
 	// 2007.05.19 ryoji 相対パスは設定ファイルからのパスを優先
 	WCHAR	szJumpToFile[1024];
-	HWND hwndTarget = nullptr;
 	constexpr auto& szTargetPrefix = L":HWND:[";
 	constexpr auto cchTargetPrefix = int(std::size(szTargetPrefix)) - 1;
 	if( 0 == wcsncmp(pszFileName, szTargetPrefix, cchTargetPrefix) ){
-		if( 0 >= ::swscanf_s(pszFileName + cchTargetPrefix, L"%zx", (size_t*)&hwndTarget) || !IsSakuraMainWindow(hwndTarget) ){
-			return false;
-		}
+		size_t address = 0;
+		if (::swscanf_s(pszFileName + cchTargetPrefix, L"%zx", &address) != 1) return false;
+		hwndOwner = cxx::WindowMessage::Sender(address);
+		if (!IsSakuraMainWindow(hwndOwner)) return false;
 	}else{
 		if( bRelFromIni && _IS_REL_PATH( pszFileName ) ){
 			GetInidirOrExedir( szJumpToFile, pszFileName );
@@ -91,20 +92,17 @@ bool CEditView::TagJumpSub(
 	/* カーソル位置変換 */
 	GetDocument()->m_cLayoutMgr.LayoutToLogic(
 		GetCaret().GetCaretLayoutPos(),
-		&tagJump.point
+		&sourcePosition
 	);
 
 	// タグジャンプ情報の保存
-	CTagJumpManager().PushTagJump(&tagJump);
+	Frame().GetShareData()->TagJumps().Push({sourceWindow, sourcePosition});
 
 	/* 指定ファイルが開かれているか調べる */
 	/* 開かれている場合は開いているウィンドウのハンドルも返す */
 	/* ファイルを開いているか */
-	if( hwndTarget || CShareData::getInstance()->IsPathOpened( szJumpToFile, &hwndOwner ) )
+	if( hwndOwner || CShareData::getInstance()->IsPathOpened( szJumpToFile, &hwndOwner ) )
 	{
-		if( hwndTarget ){
-			hwndOwner = hwndTarget;
-		}
 		// 2004.05.13 Moca マイナス値は無効
 		if( 0 < ptJumpTo.y ){
 			/* カーソルを移動させる */
@@ -114,12 +112,13 @@ bool CEditView::TagJumpSub(
 			}else{
 				poCaret.x = 0;
 			}
-			GetDllShareData().m_sWorkBuffer.m_LogicPoint.Set(CLogicInt(poCaret.x), CLogicInt(poCaret.y));
+			// MYWM_SETCARETPOS reads this frame's shared slot synchronously.
+			Frame().GetShareData()->Exchange().Caret().Set(CLogicInt(poCaret.x), CLogicInt(poCaret.y));
 			::SendMessageAny( hwndOwner, MYWM_SETCARETPOS, 0, 0 );
 		}
 		/* アクティブにする */
 		ActivateFrameWindow( hwndOwner );
-		if( tagJump.hwndReferer == hwndOwner ){
+		if( sourceWindow == hwndOwner ){
 			if( pbJumpToSelf ){
 				*pbJumpToSelf = true;
 			}
@@ -130,11 +129,8 @@ bool CEditView::TagJumpSub(
 		EditInfo	inf;
 		bool		bSuccess;
 
-		wcscpy( inf.m_szPath, szJumpToFile );
-		inf.m_ptCursor.Set(CLogicInt(ptJumpTo.x - 1), CLogicInt(ptJumpTo.y - 1));
-		inf.m_nViewLeftCol = CLayoutInt(-1);
-		inf.m_nViewTopLine = CLayoutInt(-1);
-		inf.m_nCharCode    = CODE_AUTODETECT;
+		if (!inf.TrySetPath(szJumpToFile)) return false;
+		inf.SetCaret({ CLogicInt(ptJumpTo.x - 1), CLogicInt(ptJumpTo.y - 1) });
 
 		bSuccess = CControlTray::OpenNewEditor2(
 			G_AppInstance(),
@@ -202,7 +198,6 @@ open_c:;
 	WCHAR	szDir[_MAX_DIR];
 	WCHAR	szFname[_MAX_FNAME];
 	WCHAR	szExt[_MAX_EXT];
-	HWND	hwndOwner;
 
 	_wsplitpath_s( GetDocument()->m_cDocFile.GetFilePath(), szDrive, szDir, szFname, szExt );
 
@@ -225,8 +220,8 @@ open_c:;
 	/* 指定ファイルが開かれているか調べる */
 	/* 開かれている場合は開いているウィンドウのハンドルも返す */
 	/* ファイルを開いているか */
-	if( CShareData::getInstance()->IsPathOpened( szPath, &hwndOwner ) ){
-	}else{
+	cxx::WindowMessage::Handle hwndOwner = nullptr;
+	if (!CShareData::getInstance()->IsPathOpened(szPath, &hwndOwner)) {
 		/* 文字コードはこのファイルに合わせる */
 		SLoadInfo sLoadInfo;
 		sLoadInfo.cFilePath = szPath;
@@ -240,8 +235,7 @@ open_c:;
 			true
 		);
 		/* ファイルを開いているか */
-		if( CShareData::getInstance()->IsPathOpened( szPath, &hwndOwner ) ){
-		}else{
+		if (!CShareData::getInstance()->IsPathOpened(szPath, &hwndOwner)) {
 			// 2011.01.12 ryoji エラーは表示しないでおく
 			// ファイルサイズが大きすぎて読むかどうか問い合わせているような場合でもエラー表示になるのは変
 			// OpenNewEditor()または起動された側のメッセージ表示で十分と思われる
@@ -256,7 +250,7 @@ open_c:;
 // 2004/06/21 novice タグジャンプ機能追加
 // 2004/07/09 genta/Moca タグジャンプバックの登録が取り除かれていたが、
 //            こちらでも従来どおり登録する
-	TagJump	tagJump;
+	CLogicPoint sourcePosition;
 	/*
 	  カーソル位置変換
 	  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
@@ -265,11 +259,11 @@ open_c:;
 	*/
 	GetDocument()->m_cLayoutMgr.LayoutToLogic(
 		GetCaret().GetCaretLayoutPos(),
-		&tagJump.point
+		&sourcePosition
 	);
-	tagJump.hwndReferer = CEditWnd::getInstance()->GetHwnd();
+	const auto sourceWindow = Frame().GetHwnd();
 	// タグジャンプ情報の保存
-	CTagJumpManager().PushTagJump(&tagJump);
+	Frame().GetShareData()->TagJumps().Push({sourceWindow, sourcePosition});
 	return TRUE;
 }
 
@@ -319,37 +313,37 @@ CEditView::TOGGLE_WRAP_ACTION CEditView::GetWrapMode( CKetaXInt* _newKetas )
 		c)　└→ウィンドウ幅
 	*/
 	
-	if (GetDocument()->m_cLayoutMgr.GetMaxLineKetas() == ViewColNumToWrapColNum( GetTextArea().m_nViewColNum ) ){
+	if (GetDocument()->m_cLayoutMgr.GetMaxLineKetas() == ViewColNumToWrapColNum( GetTextArea().VisibleColumns() ) ){
 		// a)
 		newKetas = CKetaXInt(MAXLINEKETAS);
 		return TGWRAP_FULL;
 	}
-	else if( MINLINEKETAS > GetTextArea().m_nViewColNum - GetWrapOverhang() ){ // 2)
+	else if( MINLINEKETAS > GetTextArea().VisibleColumns() - GetWrapOverhang() ){ // 2)
 		// 3)
 		if( GetDocument()->m_cLayoutMgr.GetMaxLineKetas() != MAXLINEKETAS ){
 			// 4)
 			newKetas = CKetaXInt(MAXLINEKETAS);
 			return TGWRAP_FULL;
 		}
-		else if( m_pTypeData->m_nMaxLineKetas == MAXLINEKETAS ){ // 5)
+		else if( m_pTypeData->Layout().WrapWidth() == MAXLINEKETAS ){ // 5)
 			// 6)
 			return TGWRAP_NONE;
 		}
 		else { // 7)
-			newKetas = m_pTypeData->m_nMaxLineKetas;
+			newKetas = m_pTypeData->Layout().WrapWidth();
 			return TGWRAP_PROP;
 		}
 	}
 	else { // 8)
 		if( GetDocument()->m_cLayoutMgr.GetMaxLineKetas() == MAXLINEKETAS && // 9)
-			m_pTypeData->m_nMaxLineKetas != MAXLINEKETAS ){
+			m_pTypeData->Layout().WrapWidth() != MAXLINEKETAS ){
 			// a)
-			newKetas = m_pTypeData->m_nMaxLineKetas;
+			newKetas = m_pTypeData->Layout().WrapWidth();
 			return TGWRAP_PROP;
 		}
 		else {	// b) c)
 			//	現在のウィンドウ幅
-			newKetas = ViewColNumToWrapColNum( GetTextArea().m_nViewColNum );
+			newKetas = ViewColNumToWrapColNum( GetTextArea().VisibleColumns() );
 			return TGWRAP_WINDOW;
 		}
 	}
@@ -370,31 +364,34 @@ BOOL CEditView::ChangeCurRegexp( bool bRedrawIfChanged )
 {
 	bool	bChangeState = false;
 
-	if( (GetDllShareData().m_Common.m_sSearch.m_bInheritKeyOtherView
-			&& m_nCurSearchKeySequence < GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence)
-		|| 0 == m_strCurSearchKey.size() ){
-		// 履歴の検索キーに更新
-		m_strCurSearchKey = GetDllShareData().m_sSearchKeywords.m_aSearchKeys[0];		// 検索文字列
-		m_sCurSearchOption = GetDllShareData().m_Common.m_sSearch.m_sSearchOption;// 検索／置換  オプション
-		m_nCurSearchKeySequence = GetDllShareData().m_Common.m_sSearch.m_nSearchKeySequence;
+	const auto& shared = *Frame().GetShareData();
+	const auto& settings = shared.CommonSettings().m_sSearch;
+	if( (settings.m_bInheritKeyOtherView && m_nCurSearchKeySequence < settings.m_nSearchKeySequence)
+		|| m_strCurSearchKey.empty() ){
+		// 履歴の検索キーとそのオプションは同じフレームの設定を使う。
+		m_strCurSearchKey = shared.SearchHistory().m_aSearchKeys[0];
+		m_sCurSearchOption = settings.m_sSearchOption;
+		m_nCurSearchKeySequence = settings.m_nSearchKeySequence;
 		bChangeState = true;
 	}else if( m_bCurSearchUpdate ){
 		bChangeState = true;
 	}
 	m_bCurSearchUpdate = false;
 	if( bChangeState ){
-		if( !m_sSearchPattern.SetPattern(this->GetHwnd(), m_strCurSearchKey.c_str(), m_strCurSearchKey.size(),
-			m_sCurSearchOption, &m_CurRegexp) ){
-				m_bCurSrchKeyMark = false;
-				return FALSE;
+		if (!CompileCurrentSearchPattern()) {
+			m_bCurSrchKeyMark = false;
+			return FALSE;
 		}
 		m_bCurSrchKeyMark = true;
 		if( bRedrawIfChanged ){
 			Redraw();
 		}
-		GetEditWnd().m_cToolbar.AcceptSharedSearchKey();
+		Frame().m_cToolbar.AcceptSharedSearchKey();
 		return TRUE;
 	}
+	// A failed compile left no searchable pattern. Only a subsequent
+	// successful compile can enable highlighting again.
+	if (!m_sSearchPattern.GetKey()) return FALSE;
 	if( ! m_bCurSrchKeyMark ){
 		m_bCurSrchKeyMark = true;
 		// 検索文字列のマークだけ設定
@@ -456,20 +453,37 @@ void CEditView::CopyCurLine(
 void CEditView::DrawBracketCursorLine(bool bDraw)
 {
 	if( bDraw ){
-		GetCaret().m_cUnderLine.CaretUnderLineON(true, true);
+		GetCaret().DrawHighlight(true);
 		DrawBracketPair(false);
 		SetBracketPairPos(true);
 		DrawBracketPair(true);
 	}
 }
 
-HWND CEditView::StartProgress()
+CEditView::EditProgress::EditProgress(CEditView& view, bool enabled)
+	: m_control(enabled ? view.Frame().m_cStatusBar.GetProgressHwnd() : nullptr)
 {
-	HWND hwndProgress = GetEditWnd().m_cStatusBar.GetProgressHwnd();
-	if( nullptr != hwndProgress ){
-		::ShowWindow( hwndProgress, SW_SHOW );
-		ApiWrap::Progress_SetRange( hwndProgress, 0, 101 );
-		ApiWrap::Progress_SetPos( hwndProgress, 0 );
+	if (m_control) {
+		::ShowWindow(m_control, SW_SHOW);
+		ApiWrap::Progress_SetRange(m_control, 0, 101);
+		ApiWrap::Progress_SetPos(m_control, 0);
 	}
-	return hwndProgress;
+}
+
+void CEditView::EditProgress::Update(int completed, int total)
+{
+	if (!m_control || total <= 0) return;
+	const int position = ::MulDiv(completed, 100, total);
+	if (position == m_position) return;
+	m_position = position;
+	// Step back from one past the position to bypass the control's forward animation.
+	ApiWrap::Progress_SetPos(m_control, position + 1);
+	ApiWrap::Progress_SetPos(m_control, position);
+}
+
+void CEditView::EditProgress::Finish() noexcept
+{
+	if (const auto control = std::exchange(m_control, nullptr)) {
+		::ShowWindow(control, SW_HIDE);
+	}
 }

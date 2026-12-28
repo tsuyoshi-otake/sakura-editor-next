@@ -110,18 +110,11 @@ bool CControlPlatformWorkbenchLayoutMementoStore::HasUsableDependencies() const 
 		&& m_dependencies.operationIdFactory;
 }
 
-bool CControlPlatformWorkbenchLayoutMementoStore::IsExpectedProfile(
-	const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept
-{
-	return !m_canonicalProfileId.empty() && coordinates.profileId == m_canonicalProfileId
-		&& coordinates.generation != 0;
-}
-
 WorkbenchLayoutMementoLoadResult CControlPlatformWorkbenchLayoutMementoStore::CoordinateFailure(
 	const platform::controlipc::EditorControlStorageCacheCoordinateResult& result) const
 {
 	using platform::controlipc::EEditorControlStorageCacheCoordinateCode;
-	switch (result.code) {
+	switch (result.Code()) {
 	case EEditorControlStorageCacheCoordinateCode::Resynchronizing:
 	case EEditorControlStorageCacheCoordinateCode::DegradedUnavailable:
 	case EEditorControlStorageCacheCoordinateCode::Stopping:
@@ -149,37 +142,37 @@ WorkbenchLayoutMementoLoadResult CControlPlatformWorkbenchLayoutMementoStore::Lo
 	}
 
 	const auto before = m_dependencies.storageCacheCoordinates();
-	if (before.code != platform::controlipc::EEditorControlStorageCacheCoordinateCode::Ready || !before.coordinates) {
+	if (!before.IsReady()) {
 		return CoordinateFailure(before);
 	}
-	if (!IsExpectedProfile(*before.coordinates)) {
+	if (!before.Coordinates()->IsForProfile(m_canonicalProfileId)) {
 		return { EWorkbenchLayoutMementoLoadStatus::Failed, std::nullopt,
 			L"control-platform storage cache identity did not match the workbench" };
 	}
 
 	const auto entry = m_dependencies.find(*Address());
 	const auto after = m_dependencies.storageCacheCoordinates();
-	if (after.code != platform::controlipc::EEditorControlStorageCacheCoordinateCode::Ready || !after.coordinates) {
+	if (!after.IsReady()) {
 		return CoordinateFailure(after);
 	}
-	if (!IsExpectedProfile(*after.coordinates)) {
+	if (!after.Coordinates()->IsForProfile(m_canonicalProfileId)) {
 		return { EWorkbenchLayoutMementoLoadStatus::Failed, std::nullopt,
 			L"control-platform storage cache identity did not match the workbench" };
 	}
-	if (*before.coordinates != *after.coordinates) {
+	if (*before.Coordinates() != *after.Coordinates()) {
 		return { EWorkbenchLayoutMementoLoadStatus::Unavailable, std::nullopt,
 			L"control-platform storage cache changed during memento load" };
 	}
 
-	m_captured = CapturedState{ *after.coordinates, std::nullopt };
+	m_captured.emplace(*after.Coordinates());
 	if (!entry) return { EWorkbenchLayoutMementoLoadStatus::NotFound, std::nullopt, {} };
-	if (entry->address != *Address() || entry->target != platform::storage::EStorageTarget::Machine) {
+	if (entry->Address() != *Address() || entry->Target() != platform::storage::EStorageTarget::Machine) {
 		m_invalidStoredMemento = true;
 		return { EWorkbenchLayoutMementoLoadStatus::InvalidStoredMemento, std::nullopt,
 			L"stored workbench layout memento has an invalid storage target" };
 	}
 
-	const auto decoded = CWorkbenchLayoutMementoCodec::Decode(entry->value);
+	const auto decoded = CWorkbenchLayoutMementoCodec::Decode(entry->Value());
 	if (!decoded.Succeeded()) {
 		m_invalidStoredMemento = true;
 		return { EWorkbenchLayoutMementoLoadStatus::InvalidStoredMemento, std::nullopt,
@@ -187,24 +180,14 @@ WorkbenchLayoutMementoLoadResult CControlPlatformWorkbenchLayoutMementoStore::Lo
 	}
 	// Compare future snapshots against the codec's deterministic representation,
 	// not incidental JSON whitespace in an otherwise valid older payload.
-	const auto canonical = CWorkbenchLayoutMementoCodec::Encode(*decoded.snapshot);
+	auto canonical = CWorkbenchLayoutMementoCodec::Encode(*decoded.Snapshot());
 	if (!canonical.Succeeded()) {
 		m_invalidStoredMemento = true;
 		return { EWorkbenchLayoutMementoLoadStatus::InvalidStoredMemento, std::nullopt,
 			L"stored workbench layout memento could not be canonicalized" };
 	}
-	m_captured->canonicalPayload = canonical.payload;
-	return { EWorkbenchLayoutMementoLoadStatus::Loaded, std::move(decoded.snapshot), {} };
-}
-
-void CControlPlatformWorkbenchLayoutMementoStore::RememberPersisted(
-	const platform::controlipc::EditorControlStorageApplyResult& result, const std::string& canonicalPayload)
-{
-	if (!m_captured) return;
-	if (result.storageResult && result.storageResult->revision > m_captured->coordinates.storageRevision) {
-		m_captured->coordinates.storageRevision = result.storageResult->revision;
-	}
-	m_captured->canonicalPayload = canonicalPayload;
+	m_captured.emplace(*after.Coordinates(), std::move(canonical).Payload());
+	return { EWorkbenchLayoutMementoLoadStatus::Loaded, std::move(decoded).Snapshot(), {} };
 }
 
 WorkbenchLayoutMementoSaveResult CControlPlatformWorkbenchLayoutMementoStore::Save(
@@ -218,11 +201,11 @@ WorkbenchLayoutMementoSaveResult CControlPlatformWorkbenchLayoutMementoStore::Sa
 		return { EWorkbenchLayoutMementoSaveStatus::Failed, L"invalid stored workbench layout memento must not be overwritten" };
 	}
 
-	const auto encoded = CWorkbenchLayoutMementoCodec::Encode(snapshot);
+	auto encoded = CWorkbenchLayoutMementoCodec::Encode(snapshot);
 	if (!encoded.Succeeded()) {
 		return { EWorkbenchLayoutMementoSaveStatus::Failed, L"workbench layout memento encoding failed" };
 	}
-	if (m_captured->canonicalPayload && *m_captured->canonicalPayload == encoded.payload) {
+	if (m_captured->Matches(encoded.Payload())) {
 		return { EWorkbenchLayoutMementoSaveStatus::NotDirty, {} };
 	}
 
@@ -231,23 +214,17 @@ WorkbenchLayoutMementoSaveResult CControlPlatformWorkbenchLayoutMementoStore::Sa
 		return { EWorkbenchLayoutMementoSaveStatus::Failed, L"workbench layout memento operation identity is invalid" };
 	}
 	const platform::storage::StorageMutationRequest request{
-		.operationId = operationId,
-		.expectedRevision = m_captured->coordinates.storageRevision,
-		.mutations = { { *Address(), platform::storage::EStorageTarget::Machine, encoded.payload } },
+		operationId,
+		m_captured->Revision(),
+		{ { *Address(), platform::storage::EStorageTarget::Machine, encoded.Payload() } },
 	};
 
 	const auto first = m_dependencies.apply(request);
-	if (first.code == platform::controlipc::EEditorControlStorageApplyCode::RetryWithSameOperationId) {
+	if (first.Code() == platform::controlipc::EEditorControlStorageApplyCode::RetryWithSameOperationId) {
 		const auto second = m_dependencies.apply(request);
-		if (second.code == platform::controlipc::EEditorControlStorageApplyCode::Succeeded
-			|| second.code == platform::controlipc::EEditorControlStorageApplyCode::NotApplicable) {
-			RememberPersisted(second, encoded.payload);
-		}
-		return SaveResultFor(second.code, true);
+		m_captured->RecordCommit(second, std::move(encoded).Payload());
+		return SaveResultFor(second.Code(), true);
 	}
-	if (first.code == platform::controlipc::EEditorControlStorageApplyCode::Succeeded
-		|| first.code == platform::controlipc::EEditorControlStorageApplyCode::NotApplicable) {
-		RememberPersisted(first, encoded.payload);
-	}
-	return SaveResultFor(first.code, false);
+	m_captured->RecordCommit(first, std::move(encoded).Payload());
+	return SaveResultFor(first.Code(), false);
 }

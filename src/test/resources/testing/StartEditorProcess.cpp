@@ -6,6 +6,10 @@
  */
 
 #include "pch.h"
+#include <functional>
+#include <variant>
+#include <type_traits>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "testing/StartEditorProcess.hpp"
 
@@ -121,7 +125,7 @@ std::string_view SehExceptionCodeName(DWORD code) noexcept
 	}
 }
 
-void DumpSehException(EXCEPTION_POINTERS* ep)
+void DumpSehException(const EXCEPTION_POINTERS* ep)
 {
 	if (!ep || !ep->ExceptionRecord) {
 		std::cerr << "no SEH exception info\n";
@@ -140,17 +144,6 @@ void DumpSehException(EXCEPTION_POINTERS* ep)
 		<< std::dec << "\n";
 }
 
-// 未処理例外フィルター: SEH例外またはC++例外をダンプし、スタックトレースを出力
-// コンパイルオプション(/EHaなど)によってはC++例外もこのフィルターで捕捉される
-LONG OnUnhandledException(EXCEPTION_POINTERS* ep)
-{
-	DumpSehException(ep);
-	if (ep && ep->ContextRecord) {
-		PrintStackTraceFromContext(*ep->ContextRecord);
-	}
-	return EXCEPTION_EXECUTE_HANDLER;
-}
-
 void DumpCppException(std::exception_ptr eptr)
 {
 	if (!eptr) {
@@ -158,40 +151,58 @@ void DumpCppException(std::exception_ptr eptr)
 		return;
 	}
 
-	try {
-		std::rethrow_exception(eptr);
-	}
-	catch (const _com_error& e) {
-		std::wcerr << L"_com_error\n";
-		std::wcerr << L"  HRESULT      : 0x" << std::hex
-			<< static_cast<unsigned long>(e.Error()) << std::dec << L"\n";
-		std::wcerr << L"  ErrorMessage : " << e.ErrorMessage() << L"\n";
-		if (e.Description().length() > 0) {
-			std::wcerr << L"  Description  : " << static_cast<const wchar_t*>(e.Description()) << L"\n";
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		try {
+			std::rethrow_exception(eptr);
 		}
-		if (e.Source().length() > 0) {
-			std::wcerr << L"  Source       : " << static_cast<const wchar_t*>(e.Source()) << L"\n";
+		catch (const _com_error& e) {
+			std::wcerr << L"_com_error\n";
+			std::wcerr << L"  HRESULT      : 0x" << std::hex
+				<< static_cast<unsigned long>(e.Error()) << std::dec << L"\n";
+			std::wcerr << L"  ErrorMessage : " << e.ErrorMessage() << L"\n";
+			if (e.Description().length() > 0) {
+				std::wcerr << L"  Description  : " << static_cast<const wchar_t*>(e.Description()) << L"\n";
+			}
+			if (e.Source().length() > 0) {
+				std::wcerr << L"  Source       : " << static_cast<const wchar_t*>(e.Source()) << L"\n";
+			}
 		}
-	}
-	catch (const std::exception& e) {
-		std::cerr << "std::exception: " << e.what() << "\n";
-	}
-	catch (...) {
+		catch (const std::exception& e) {
+			std::cerr << "std::exception: " << e.what() << "\n";
+		}
+	})) {
 		std::cerr << "unknown C++ exception\n";
 	}
+}
+
+// The SEH filter borrows the fault record. Terminate owns its captured
+// context. MSVC cannot unwind a temporary with a destructor inside __try.
+using FailureContext = std::variant<EXCEPTION_POINTERS*, std::reference_wrapper<CONTEXT>>;
+static_assert(std::is_trivially_destructible_v<FailureContext>);
+
+// 未処理例外フィルター: SEH例外またはC++例外をダンプし、スタックトレースを出力
+// コンパイルオプション(/EHaなど)によってはC++例外もこのフィルターで捕捉される
+LONG OnUnhandledException(const FailureContext& failure)
+{
+	CONTEXT* context = nullptr;
+	if (const auto* captured = std::get_if<std::reference_wrapper<CONTEXT>>(&failure)) {
+		if (auto cppEp = std::current_exception()) DumpCppException(cppEp);
+		context = &captured->get();
+	} else {
+		const auto* const ep = std::get<EXCEPTION_POINTERS*>(failure);
+		DumpSehException(ep);
+		if (ep) context = ep->ContextRecord;
+	}
+	if (context) PrintStackTraceFromContext(*context);
+	return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // C++例外ハンドラー: set_terminate で登録する
 [[noreturn]] void OnTerminate()
 {
-	if (auto cppEp = std::current_exception()) {
-		DumpCppException(cppEp);
-	}
-
 	CONTEXT ctx{};
 	::RtlCaptureContext(&ctx);
-	PrintStackTraceFromContext(ctx);
-
+	OnUnhandledException(std::ref(ctx));
 	std::abort();
 }
 

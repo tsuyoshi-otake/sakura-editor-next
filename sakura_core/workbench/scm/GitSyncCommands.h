@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -30,15 +31,26 @@ namespace workbench::scm {
 //! `getRemotes` from the push URL alone, and every parser here does the same, so
 //! a remote can never be described as writable merely because nobody looked.
 //!
-struct GitRemote final {
-	std::wstring name;
-	std::wstring fetchUrl;
-	std::wstring pushUrl;
-	//! `pushUrl === undefined || pushUrl === 'no_push'`, exactly as upstream
-	//! computes it for https://github.com/microsoft/vscode/issues/45271.
-	bool isReadOnly{ false };
+class GitRemote final {
+public:
+	GitRemote(std::wstring name, std::wstring fetchUrl, std::wstring pushUrl)
+		: m_name(std::move(name)), m_fetch(std::move(fetchUrl)), m_push(std::move(pushUrl)) {}
 
-	[[nodiscard]] bool operator==(const GitRemote&) const = default;
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_name; }
+	[[nodiscard]] const std::wstring& FetchUrl() const noexcept { return m_fetch; }
+	[[nodiscard]] const std::wstring& PushUrl() const noexcept { return m_push; }
+	//! https://github.com/microsoft/vscode/issues/45271
+	[[nodiscard]] bool IsReadOnly() const noexcept { return m_push.empty() || m_push == L"no_push"; }
+
+	[[nodiscard]] bool operator==(const GitRemote& other) const noexcept
+	{
+		return m_name == other.m_name && m_fetch == other.m_fetch && m_push == other.m_push;
+	}
+
+private:
+	std::wstring m_name;
+	std::wstring m_fetch;
+	std::wstring m_push;
 };
 
 //! `git remote --verbose`, which is upstream's `getRemotesGit`.
@@ -68,31 +80,31 @@ struct GitRemote final {
 //!
 struct GitSyncConfiguration final {
 	//! `git.confirmSync`. True upstream, which is why syncing asks first.
-	bool confirmSync{ true };
+	const bool confirmSync{ true };
 	//! `git.rebaseWhenSync`. False upstream; `git.syncRebase` is the explicit route.
-	bool rebaseWhenSync{ false };
+	const bool rebaseWhenSync{ false };
 	//! `git.followTagsWhenSync`. False upstream, so the sync push omits `--follow-tags`.
-	bool followTagsWhenSync{ false };
+	const bool followTagsWhenSync{ false };
 	//! `git.pullTags`. True upstream, so the pull carries `--tags`.
-	bool pullTags{ true };
+	const bool pullTags{ true };
 	//! `git.fetchOnPull`. False upstream; true fetches every remote before pulling.
-	bool fetchOnPull{ false };
+	const bool fetchOnPull{ false };
 	//! `git.pruneOnFetch`. False upstream. `_fetch` applies it only when the caller
 	//! did not already ask for a prune.
-	bool pruneOnFetch{ false };
+	const bool pruneOnFetch{ false };
 	//! `git.ignoreRebaseWarning`. False upstream, which is what makes the
 	//! "might have been rebased" question appear at all.
-	bool ignoreRebaseWarning{ false };
+	const bool ignoreRebaseWarning{ false };
 	//! Resource-scoped `git.autoStash`. False upstream.
-	bool autoStash{ false };
+	const bool autoStash{ false };
 	//! `git.allowForcePush`. False upstream, so a force push is refused outright.
-	bool allowForcePush{ false };
+	const bool allowForcePush{ false };
 	//! `git.useForcePushWithLease`. True upstream.
-	bool useForcePushWithLease{ true };
+	const bool useForcePushWithLease{ true };
 	//! `git.useForcePushIfIncludes`. True upstream.
-	bool useForcePushIfIncludes{ true };
+	const bool useForcePushIfIncludes{ true };
 	//! `git.confirmForcePush`. True upstream.
-	bool confirmForcePush{ true };
+	const bool confirmForcePush{ true };
 	//!
 	//! @brief `git.supportCancellation`. False upstream.
 	//!
@@ -100,9 +112,18 @@ struct GitSyncConfiguration final {
 	//! notification. There is no progress/cancellation surface on this path, so
 	//! the default is the only supported value; see this subsystem's `CLAUDE.md`.
 	//!
-	bool supportCancellation{ false };
+	const bool supportCancellation{ false };
 
-	[[nodiscard]] bool operator==(const GitSyncConfiguration&) const = default;
+	[[nodiscard]] bool operator==(const GitSyncConfiguration& other) const
+	{
+		return confirmSync == other.confirmSync && rebaseWhenSync == other.rebaseWhenSync
+			&& followTagsWhenSync == other.followTagsWhenSync && pullTags == other.pullTags
+			&& fetchOnPull == other.fetchOnPull && pruneOnFetch == other.pruneOnFetch
+			&& ignoreRebaseWarning == other.ignoreRebaseWarning && autoStash == other.autoStash
+			&& allowForcePush == other.allowForcePush && useForcePushWithLease == other.useForcePushWithLease
+			&& useForcePushIfIncludes == other.useForcePushIfIncludes && confirmForcePush == other.confirmForcePush
+			&& supportCancellation == other.supportCancellation;
+	}
 };
 
 //! Upstream's `ForcePushMode`.
@@ -116,37 +137,50 @@ enum class EGitForcePushMode : std::uint8_t {
 //! `Git.fetch`'s options, in the shape it reads them.
 struct GitFetchOptions final {
 	//! Empty means "no remote argument", which is `git fetch` against the default.
-	std::wstring remote;
+	const std::wstring remote;
 	//! Only meaningful with a remote, exactly as upstream nests it.
-	std::wstring ref;
+	const std::wstring ref;
 	//! `--all`. Ignored when a remote was named, as upstream's `else if` does.
-	bool all{ false };
-	bool prune{ false };
+	const bool all{ false };
+	const bool prune{ false };
 
-	[[nodiscard]] bool operator==(const GitFetchOptions&) const = default;
+	[[nodiscard]] bool operator==(const GitFetchOptions& other) const
+	{
+		return remote == other.remote && ref == other.ref
+			&& all == other.all && prune == other.prune;
+	}
 };
 
 //! `Git.pull`'s options.
 struct GitPullOptions final {
-	bool tags{ false };
-	bool unshallow{ false };
+	const bool tags{ false };
+	const bool unshallow{ false };
 	//! `--autostash` after confirming support for both merge and rebase pulls.
-	bool autoStash{ false };
+	const bool autoStash{ false };
 
-	[[nodiscard]] bool operator==(const GitPullOptions&) const = default;
+	[[nodiscard]] bool operator==(const GitPullOptions& other) const
+	{
+		return tags == other.tags && unshallow == other.unshallow
+			&& autoStash == other.autoStash;
+	}
 };
 
 //! `Git.push`'s parameters, as one value.
 struct GitPushOptions final {
-	std::wstring remote;
+	const std::wstring remote;
 	//! A refspec such as `main:main`, or a plain branch name for a publish.
-	std::wstring name;
-	bool setUpstream{ false };
-	bool followTags{ false };
-	EGitForcePushMode forcePushMode{ EGitForcePushMode::None };
-	bool tags{ false };
+	const std::wstring name;
+	const bool setUpstream{ false };
+	const bool followTags{ false };
+	const EGitForcePushMode forcePushMode{ EGitForcePushMode::None };
+	const bool tags{ false };
 
-	[[nodiscard]] bool operator==(const GitPushOptions&) const = default;
+	[[nodiscard]] bool operator==(const GitPushOptions& other) const
+	{
+		return remote == other.remote && name == other.name
+			&& setUpstream == other.setUpstream && followTags == other.followTags
+			&& forcePushMode == other.forcePushMode && tags == other.tags;
+	}
 };
 
 [[nodiscard]] std::vector<std::wstring> BuildGitFetchArguments(const GitFetchOptions& options);
@@ -252,13 +286,17 @@ enum class EGitSyncRecovery : std::uint8_t {
 
 //! A failed git operation, described once for every caller of it.
 struct GitSyncFailure final {
-	EGitSyncFailureReason reason{ EGitSyncFailureReason::None };
-	EGitSyncRecovery recovery{ EGitSyncRecovery::None };
+	const EGitSyncFailureReason reason{ EGitSyncFailureReason::None };
+	const EGitSyncRecovery recovery{ EGitSyncRecovery::None };
 	//! Upstream's own sentence where its error handler has one, and git's stderr
 	//! through `DescribeGitFailure` where it does not.
-	std::wstring message;
+	const std::wstring message;
 
-	[[nodiscard]] bool operator==(const GitSyncFailure&) const = default;
+	[[nodiscard]] bool operator==(const GitSyncFailure& other) const
+	{
+		return reason == other.reason && recovery == other.recovery
+			&& message == other.message;
+	}
 };
 
 //! `Git.fetch`'s own `catch`, then the generic `getGitErrorCode` classifier.
@@ -293,27 +331,34 @@ struct GitSyncFailure final {
 struct GitSyncRepositoryState final {
 	//! `HEAD.name`. Empty in a detached HEAD, where upstream leaves it undefined
 	//! and every command below declines rather than guessing a branch.
-	std::wstring headName;
+	const std::wstring headName;
 	//! `HEAD.upstream.remote` / `HEAD.upstream.name`. Both empty when the branch
 	//! has no upstream, which is the state `git.publish` exists for.
-	std::wstring upstreamRemote;
-	std::wstring upstreamName;
-	int ahead{};
-	int behind{};
-	std::vector<GitRemote> remotes;
+	const std::wstring upstreamRemote;
+	const std::wstring upstreamName;
+	const int ahead{};
+	const int behind{};
+	const std::vector<GitRemote> remotes;
 
 	//! True when HEAD is a named branch that tracks something.
 	[[nodiscard]] bool HasUpstream() const noexcept { return !headName.empty() && !upstreamRemote.empty(); }
-	[[nodiscard]] bool operator==(const GitSyncRepositoryState&) const = default;
+	[[nodiscard]] bool operator==(const GitSyncRepositoryState& other) const
+	{
+		return headName == other.headName && upstreamRemote == other.upstreamRemote
+			&& upstreamName == other.upstreamName && ahead == other.ahead
+			&& behind == other.behind && remotes == other.remotes;
+	}
 };
 
 //! Splits `origin/main` at its **first** slash, as upstream's `getBranch` does.
 //! False when the value carries no slash, and then neither output is written.
 [[nodiscard]] bool SplitGitUpstream(std::wstring_view upstream, std::wstring& remote, std::wstring& name);
 
-//! Derives the state above from the published SCM state and the parsed remotes.
+//! Derives the state above from the published SCM state and parsed remotes.
+//! Commit & Sync can precede the asynchronous refresh. A successful commit on
+//! a tracked branch establishes an ahead count of at least one in this command.
 [[nodiscard]] GitSyncRepositoryState BuildGitSyncRepositoryState(
-	const GitScmState& state, std::vector<GitRemote> remotes);
+	const GitScmState& state, std::vector<GitRemote> remotes, bool commitJustSucceeded = false);
 
 //! Which row a remote pick is offering.
 enum class EGitRemotePickKind : std::uint8_t {
@@ -323,13 +368,17 @@ enum class EGitRemotePickKind : std::uint8_t {
 };
 
 struct GitRemotePickItem final {
-	EGitRemotePickKind kind{ EGitRemotePickKind::Remote };
-	std::wstring label;
-	std::wstring description;
+	const EGitRemotePickKind kind{ EGitRemotePickKind::Remote };
+	const std::wstring label;
+	const std::wstring description;
 	//! Index into the state's remotes for a `Remote` row; unused otherwise.
-	std::size_t remoteIndex{};
+	const std::size_t remoteIndex{};
 
-	[[nodiscard]] bool operator==(const GitRemotePickItem&) const = default;
+	[[nodiscard]] bool operator==(const GitRemotePickItem& other) const
+	{
+		return kind == other.kind && label == other.label
+			&& description == other.description && remoteIndex == other.remoteIndex;
+	}
 };
 
 //!
@@ -368,13 +417,13 @@ using GitSyncMessagePresenter = std::function<void(std::wstring_view message)>;
 	@brief Everything the sync commands need, injected. HWND-free by design.
 */
 struct GitSyncCommandContext final {
-	GitSyncInvoker run;
-	GitSyncRemotePicker pickRemote;
-	GitPromptPresenter confirm;
-	GitSyncMessagePresenter message;
-	GitSyncConfiguration configuration;
+	const GitSyncInvoker run;
+	const GitSyncRemotePicker pickRemote;
+	const GitPromptPresenter confirm;
+	const GitSyncMessagePresenter message;
+	const GitSyncConfiguration configuration;
 	//! Optional localization callback for sync prompts and messages.
-	GitRefTextResolver text;
+	const GitRefTextResolver text;
 };
 
 enum class EGitSyncCommandStatus : std::uint8_t {
@@ -389,15 +438,19 @@ enum class EGitSyncCommandStatus : std::uint8_t {
 };
 
 struct GitSyncCommandResult final {
-	EGitSyncCommandStatus status{ EGitSyncCommandStatus::Failed };
+	const EGitSyncCommandStatus status{ EGitSyncCommandStatus::Failed };
 	//! Meaningful only when `status` is `Failed`.
-	GitSyncFailure failure;
+	const GitSyncFailure failure;
 	//! Why the command stopped. Populated for every non-`Succeeded` status, so a
 	//! caller reporting "nothing happened" can say which gate it was.
-	std::wstring message;
+	const std::wstring message;
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitSyncCommandStatus::Succeeded; }
-	[[nodiscard]] bool operator==(const GitSyncCommandResult&) const = default;
+	[[nodiscard]] bool operator==(const GitSyncCommandResult& other) const
+	{
+		return status == other.status && failure == other.failure
+			&& message == other.message;
+	}
 };
 
 //! `'This action will pull and push commits from and to "{0}/{1}".'`

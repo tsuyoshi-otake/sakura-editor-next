@@ -5,9 +5,10 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
-#include "terminal/window/TerminalGroupLayout.h"
+#include "terminal/presentation/TerminalGroupLayout.h"
 
 #include <algorithm>
+#include <numeric>
 #include <unordered_set>
 
 namespace terminal {
@@ -43,6 +44,15 @@ const TerminalPaneGroup* TerminalGroupLayout::ActiveGroup() const noexcept
 	return &m_groups[*m_activeGroup];
 }
 
+bool TerminalGroupLayout::ActivePanesMatch( const std::vector<std::uint64_t>& order,
+	std::optional<std::size_t> index ) const noexcept
+{
+	const auto* current = ActiveGroup();
+	if( !current || current->tabIds.size() != order.size() ) return false;
+	if( !index ) return current->tabIds == order;
+	return *index < order.size() && current->tabIds[*index] == order[*index];
+}
+
 std::optional<std::size_t> TerminalGroupLayout::FindGroup( std::uint64_t tabId ) const noexcept
 {
 	for( std::size_t index = 0; index < m_groups.size(); ++index ) {
@@ -63,8 +73,8 @@ std::optional<std::size_t> TerminalGroupLayout::RelativeGroupIndex( int directio
 std::vector<std::uint64_t> TerminalGroupLayout::InstancesInOrder() const
 {
 	std::vector<std::uint64_t> ids;
-	std::size_t total = 0;
-	for( const auto& group : m_groups ) total += group.tabIds.size();
+	const auto total = std::accumulate(m_groups.begin(), m_groups.end(), std::size_t{},
+		[](std::size_t count, const auto& group) { return count + group.tabIds.size(); });
 	ids.reserve(total);
 	// `tabIds` is the maintained depth-first leaf order of the tree.
 	for( const auto& group : m_groups ) {
@@ -92,13 +102,6 @@ std::optional<TerminalPaneOrientation> TerminalGroupLayout::NodeOrientation(
 	const auto* group = GroupAt(groupIndex);
 	if( !group || nodeIndex >= group->nodes.size() ) return std::nullopt;
 	return group->nodes[nodeIndex].orientation;
-}
-
-TerminalPaneLayoutTreeNode TerminalGroupLayout::MakePaneLeaf( std::uint64_t tabId )
-{
-	TerminalPaneLayoutTreeNode node;
-	node.leafId = tabId;
-	return node;
 }
 
 void TerminalGroupLayout::CollectTabIds( const TerminalPaneGroup& group, std::size_t nodeIndex,
@@ -152,7 +155,7 @@ std::size_t TerminalGroupLayout::AppendGroup( std::uint64_t tabId )
 {
 	TerminalPaneGroup group;
 	group.tabIds.push_back(tabId);
-	group.nodes.push_back(MakePaneLeaf(tabId));
+	group.nodes.push_back(TerminalPaneLayoutTreeNode::Leaf(tabId));
 	group.root = 0;
 	m_groups.push_back(std::move(group));
 	return m_groups.size() - 1;
@@ -250,9 +253,10 @@ bool TerminalGroupLayout::RemoveTab( std::uint64_t tabId )
 		if( !group.tabIds.empty() ) return true;
 
 		if( m_activeGroup ) {
-			if( *m_activeGroup == index ) {
-				if( index + 1 < m_groups.size() ) *m_activeGroup = index;
-				else if( index > 0 ) *m_activeGroup = index - 1;
+			// A successor inherits the removed group's index. Only the
+			// last active group needs to fall back to its predecessor.
+			if( *m_activeGroup == index && index + 1 == m_groups.size() ) {
+				if( index > 0 ) *m_activeGroup = index - 1;
 				else m_activeGroup.reset();
 			} else if( *m_activeGroup > index ) {
 				--*m_activeGroup;
@@ -277,10 +281,17 @@ TerminalLayoutEdit TerminalGroupLayout::Unsplit( std::uint64_t tabId )
 
 TerminalLayoutEdit TerminalGroupLayout::Join( const std::vector<std::uint64_t>& tabIds )
 {
+	// Consume each live identity at its first occurrence in the requested
+	// order. Collecting candidates no longer scans every group per tab.
+	std::unordered_set<std::uint64_t> available;
+	std::ranges::for_each(m_groups, [&available](const auto& group) {
+		available.insert(group.tabIds.begin(), group.tabIds.end());
+	});
 	std::vector<std::uint64_t> known;
-	for( const auto id : tabIds ) {
-		if( FindGroup(id) && std::find(known.begin(), known.end(), id) == known.end() ) known.push_back(id);
-	}
+	known.reserve(std::min(available.size(), tabIds.size()));
+	std::for_each(tabIds.begin(), tabIds.end(), [&](const auto id) {
+		if( available.erase(id) != 0 ) known.push_back(id);
+	});
 	if( known.size() < 2 ) return TerminalLayoutEdit::Unchanged;
 	const auto firstGroup = *FindGroup(known.front());
 	if( m_groups[firstGroup].tabIds.size() == known.size()
@@ -407,7 +418,7 @@ TerminalLayoutEdit TerminalGroupLayout::MoveInstance( std::uint64_t sourceId, st
 	// a new two-child split that replaces the target leaf, as
 	// InsertPaneSplit does for a fresh split.
 	const auto leafIndex = group.nodes.size();
-	group.nodes.push_back(MakePaneLeaf(sourceId));
+	group.nodes.push_back(TerminalPaneLayoutTreeNode::Leaf(sourceId));
 	if( location->parentIndex
 		&& group.nodes[*location->parentIndex].orientation == orientation ) {
 		auto& parent = group.nodes[*location->parentIndex];
@@ -417,14 +428,11 @@ TerminalLayoutEdit TerminalGroupLayout::MoveInstance( std::uint64_t sourceId, st
 			+ static_cast<std::ptrdiff_t>(position), leafIndex);
 		parent.weights.assign(parent.children.size(), 1000);
 	} else {
-		TerminalPaneLayoutTreeNode split;
-		split.children = side == TerminalDropSide::Before
+		auto children = side == TerminalDropSide::Before
 			? std::vector<std::size_t>{ leafIndex, location->nodeIndex }
 			: std::vector<std::size_t>{ location->nodeIndex, leafIndex };
-		split.weights = { 1000, 1000 };
-		split.orientation = orientation;
 		const auto splitIndex = group.nodes.size();
-		group.nodes.push_back(std::move(split));
+		group.nodes.push_back(TerminalPaneLayoutTreeNode::Split(orientation, std::move(children), { 1000, 1000 }));
 		if( location->parentIndex ) {
 			group.nodes[*location->parentIndex].children[location->childPosition] = splitIndex;
 		} else {
@@ -492,7 +500,7 @@ bool TerminalGroupLayout::InsertPaneSplit( std::size_t groupIndex, std::uint64_t
 	if( !location ) return false;
 
 	const auto newLeafIndex = group->nodes.size();
-	group->nodes.push_back(MakePaneLeaf(newId));
+	group->nodes.push_back(TerminalPaneLayoutTreeNode::Leaf(newId));
 	if( location->parentIndex
 		&& group->nodes[*location->parentIndex].orientation == orientation ) {
 		auto& parent = group->nodes[*location->parentIndex];
@@ -502,12 +510,9 @@ bool TerminalGroupLayout::InsertPaneSplit( std::size_t groupIndex, std::uint64_t
 		// sibling row/column. An orthogonal split remains local to the leaf.
 		parent.weights.assign(parent.children.size(), 1000);
 	} else {
-		TerminalPaneLayoutTreeNode split;
-		split.children = { location->nodeIndex, newLeafIndex };
-		split.weights = { 1000, 1000 };
-		split.orientation = orientation;
 		const auto splitIndex = group->nodes.size();
-		group->nodes.push_back(std::move(split));
+		group->nodes.push_back(TerminalPaneLayoutTreeNode::Split(
+			orientation, { location->nodeIndex, newLeafIndex }, { 1000, 1000 }));
 		if( location->parentIndex ) {
 			group->nodes[*location->parentIndex].children[location->childPosition] = splitIndex;
 		} else {
@@ -539,35 +544,36 @@ bool TerminalGroupLayout::ValidateGroupTree( const TerminalPaneGroup& group )
 	if( group.nodes.empty() || group.root >= group.nodes.size() ) return false;
 	std::unordered_set<std::size_t> visited;
 	std::unordered_set<std::uint64_t> leaves;
-	std::vector<std::uint64_t> collected;
+	// Match each leaf as it is reached. A missing or out-of-order tab
+	// invalidates the group before the rest of the tree is traversed.
+	auto nextTab = group.tabIds.begin();
 	const std::function<bool(std::size_t)> walk = [&]( std::size_t nodeIndex ) -> bool {
 		// A second visit means a cycle or a node used as a child twice.
 		if( nodeIndex >= group.nodes.size() || !visited.insert(nodeIndex).second ) return false;
 		const auto& node = group.nodes[nodeIndex];
 		if( node.children.empty() ) {
 			if( node.leafId == 0 || !leaves.insert(node.leafId).second ) return false;
-			collected.push_back(node.leafId);
+			if( nextTab == group.tabIds.end() || *nextTab != node.leafId ) return false;
+			++nextTab;
 			return true;
 		}
 		if( node.children.size() < 2 || node.weights.size() != node.children.size() ) return false;
-		for( const auto weight : node.weights ) {
-			if( weight <= 0 ) return false;
-		}
-		for( const auto child : node.children ) {
-			if( child == nodeIndex || !walk(child) ) return false;
+		for( std::size_t index = 0; index < node.children.size(); ++index ) {
+			if( node.weights[index] <= 0 ) return false;
+			if( !walk(node.children[index]) ) return false;
 		}
 		return true;
 	};
-	if( !walk(group.root) ) return false;
-	return collected == group.tabIds;
+	return walk(group.root) && nextTab == group.tabIds.end();
 }
 
 std::optional<std::size_t> TerminalGroupLayout::InstallGroup( TerminalPaneGroup group )
 {
 	if( !ValidateGroupTree(group) ) return std::nullopt;
-	for( const auto tabId : group.tabIds ) {
-		if( FindGroup(tabId) ) return std::nullopt;
-	}
+	const std::unordered_set<std::uint64_t> incoming(group.tabIds.begin(), group.tabIds.end());
+	if( std::ranges::any_of(m_groups, [&incoming](const auto& current) {
+		return std::ranges::any_of(current.tabIds, [&incoming](auto id) { return incoming.contains(id); });
+	}) ) return std::nullopt;
 	m_groups.push_back(std::move(group));
 	return m_groups.size() - 1;
 }

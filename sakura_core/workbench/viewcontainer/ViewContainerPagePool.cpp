@@ -9,34 +9,13 @@
 #include "workbench/viewcontainer/ViewContainerPagePool.h"
 
 #include <map>
+#include <new>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
 namespace workbench::viewcontainer {
 namespace {
-
-[[nodiscard]] bool IsValidLocation(const layout::EViewContainerLocation location) noexcept
-{
-	return location == layout::EViewContainerLocation::Sidebar
-		|| location == layout::EViewContainerLocation::Panel
-		|| location == layout::EViewContainerLocation::AuxiliaryBar;
-}
-
-[[nodiscard]] bool IsValidHost(const ViewContainerPageHost& host) noexcept
-{
-	return layout::WorkbenchContributionRegistry::IsValidStableId(host.id)
-		&& IsValidLocation(host.location) && host.nativeParent != 0;
-}
-
-[[nodiscard]] ViewContainerPageState DetachedState() noexcept
-{
-	return { EViewContainerPageStableState::Detached, std::nullopt };
-}
-
-[[nodiscard]] ViewContainerPageState ClosedState() noexcept
-{
-	return { EViewContainerPageStableState::Closed, std::nullopt };
-}
 
 static_assert(std::is_nothrow_move_constructible_v<ViewContainerPageHost>);
 static_assert(std::is_nothrow_move_constructible_v<std::optional<ViewContainerPageHost>>);
@@ -53,42 +32,80 @@ class ViewContainerPagePool::Impl final {
 public:
 	explicit Impl(const ViewContainerPageRegistry& registry) : m_registry(registry) {}
 
-	struct Entry final {
+private:
+	class Entry final {
+		friend class Impl;
 		std::unique_ptr<IViewContainerPage> page;
 		std::optional<ViewContainerPageHost> attachedHost;
 		std::optional<ViewContainerFocusToken> pendingFocus;
 		ViewContainerNativeHandle currentParent{};
-		bool closeInvoked{};
 
-		Entry() = default;
+	public:
 		explicit Entry(std::unique_ptr<IViewContainerPage> value) : page(std::move(value)) {}
 		Entry(Entry&&) noexcept = default;
-		Entry& operator=(Entry&&) noexcept = default;
+		Entry& operator=(Entry&&) = delete;
 		Entry(const Entry&) = delete;
 		Entry& operator=(const Entry&) = delete;
 		~Entry() { (void)Finalize(); }
 
 		[[nodiscard]] EViewContainerPageCloseStatus Finalize() noexcept
 		{
-			if (!page || closeInvoked) return EViewContainerPageCloseStatus::Closed;
-			closeInvoked = true;
-			const auto status = page->Close();
+			if (!page) return EViewContainerPageCloseStatus::Closed;
+			// Observers called by Close must not reacquire a dying page.
+			auto closing = std::move(page);
 			attachedHost.reset();
 			pendingFocus.reset();
 			currentParent = 0;
-			page.reset();
-			return status;
+			return closing->Close();
 		}
 	};
 
-	struct AttachStaging final {
+	// The destination and rollback snapshots must be copied before any native
+	// work. The pool consumes only the copy reserved for its own attachment.
+	class AttachStaging final {
+		friend class Impl;
 		ViewContainerPageHost destinationForPool;
 		ViewContainerPageState destinationState;
 		std::optional<ViewContainerPageState> previousState;
+
+	public:
+		AttachStaging(const Entry& entry, const ViewContainerPageHost& destination)
+			: destinationForPool(destination)
+			, destinationState{ destination }
+		{
+			if (entry.attachedHost) {
+				previousState.emplace(*entry.attachedHost);
+			}
+		}
 	};
 
 	using EntryMap = std::map<std::string, Entry, std::less<>>;
 
+	// A factory may request another container synchronously. Reject only cycles,
+	// keeping incomplete products out of the publicly observable pool.
+	class Creation final {
+	public:
+		Creation(Impl& pool, std::string_view id) noexcept
+			: m_pool(pool), m_id(id), m_previous(std::exchange(pool.m_creating, this)) {}
+		Creation(const Creation&) = delete;
+		Creation& operator=(const Creation&) = delete;
+		~Creation() { m_pool.m_creating = m_previous; }
+
+		[[nodiscard]] bool Includes(std::string_view id) const noexcept
+		{
+			for (auto* item = this; item; item = item->m_previous) {
+				if (item->m_id == id) return true;
+			}
+			return false;
+		}
+
+	private:
+		Impl& m_pool;
+		const std::string_view m_id;
+		const Creation* const m_previous;
+	};
+
+public:
 	void FailNextStateStagingForTest() noexcept { m_failNextStateStagingForTest = true; }
 
 	[[nodiscard]] ViewContainerPageAcquireResult Acquire(const std::string_view containerId) noexcept
@@ -97,56 +114,61 @@ public:
 			return { EViewContainerPageAcquireStatus::PoolClosed, nullptr,
 				EViewContainerPageCleanupOwner::None };
 		}
-		try {
-			if (const auto found = m_entries.find(containerId); found != m_entries.end()) {
-				if (!found->second.page) {
-					return { EViewContainerPageAcquireStatus::PageClosed, nullptr,
-						EViewContainerPageCleanupOwner::None };
-				}
-				return { EViewContainerPageAcquireStatus::Existing, found->second.page.get(),
-					EViewContainerPageCleanupOwner::PagePool };
-			}
-			const auto* descriptor = m_registry.Find(containerId);
-			if (descriptor == nullptr) {
-				return { EViewContainerPageAcquireStatus::UnknownContainer, nullptr,
+		if (const auto found = m_entries.find(containerId); found != m_entries.end()) {
+			if (!found->second.page) {
+				return { EViewContainerPageAcquireStatus::PageClosed, nullptr,
 					EViewContainerPageCleanupOwner::None };
 			}
-
-			std::unique_ptr<IViewContainerPage> page;
-			try {
-				page = descriptor->factory();
-			} catch (...) {
-				return { EViewContainerPageAcquireStatus::FactoryFailed, nullptr,
-					EViewContainerPageCleanupOwner::None };
-			}
-			if (!page) {
-				return { EViewContainerPageAcquireStatus::FactoryFailed, nullptr,
-					EViewContainerPageCleanupOwner::None };
-			}
-			Entry candidate(std::move(page));
-			if (candidate.page->ContainerId() != containerId
-				|| !layout::WorkbenchContributionRegistry::IsValidStableId(
-					candidate.page->ContainerId())) {
-				(void)candidate.Finalize();
-				return { EViewContainerPageAcquireStatus::InvalidPage, nullptr,
-					EViewContainerPageCleanupOwner::PageDestructor };
-			}
-
-			const auto [inserted, created] = m_entries.emplace(
-				std::string(containerId), std::move(candidate));
-			if (!created) {
-				return { EViewContainerPageAcquireStatus::Existing, inserted->second.page.get(),
-					EViewContainerPageCleanupOwner::PagePool };
-			}
-			return { EViewContainerPageAcquireStatus::Created, inserted->second.page.get(),
+			return { EViewContainerPageAcquireStatus::Existing, found->second.page.get(),
 				EViewContainerPageCleanupOwner::PagePool };
-		} catch (...) {
+		}
+		if (m_creating && m_creating->Includes(containerId)) {
+			return { EViewContainerPageAcquireStatus::FactoryFailed, nullptr,
+				EViewContainerPageCleanupOwner::None };
+		}
+
+		const auto descriptor = m_registry.RetainFactory(containerId);
+		if (!descriptor) {
+			return { EViewContainerPageAcquireStatus::UnknownContainer, nullptr,
+				EViewContainerPageCleanupOwner::None };
+		}
+		const auto revision = m_registry.m_revision;
+		const Creation creating(*this, descriptor->ContainerId());
+		Entry candidate(descriptor->Create());
+		if (!candidate.page) {
+			return { EViewContainerPageAcquireStatus::FactoryFailed, nullptr,
+				EViewContainerPageCleanupOwner::None };
+		}
+		if (candidate.page->ContainerId() != descriptor->ContainerId()
+			|| !layout::WorkbenchContributionRegistry::IsValidStableId(candidate.page->ContainerId())) {
+			return { EViewContainerPageAcquireStatus::InvalidPage, nullptr,
+				EViewContainerPageCleanupOwner::PageDestructor };
+		}
+
+		// The factory can pump messages, revoke its registration or shut down
+		// the pool. Discard such a product through Entry's exactly-once cleanup.
+		if (m_shutdown || !m_registry.StillRegistered(descriptor, revision)) {
+			return { m_shutdown ? EViewContainerPageAcquireStatus::PoolClosed
+					: EViewContainerPageAcquireStatus::FactoryFailed,
+				nullptr, EViewContainerPageCleanupOwner::PageDestructor };
+		}
+		try {
+			const auto [inserted, created] = m_entries.try_emplace(
+				descriptor->ContainerId(), std::move(candidate));
+			return { created ? EViewContainerPageAcquireStatus::Created
+					: EViewContainerPageAcquireStatus::Existing,
+				inserted->second.page.get(), EViewContainerPageCleanupOwner::PagePool };
+		} catch (const std::bad_alloc&) {
+			return { EViewContainerPageAcquireStatus::Failed, nullptr,
+				EViewContainerPageCleanupOwner::PageDestructor };
+		} catch (const std::length_error&) {
 			return { EViewContainerPageAcquireStatus::Failed, nullptr,
 				EViewContainerPageCleanupOwner::PageDestructor };
 		}
 	}
 
-	[[nodiscard]] EViewContainerPageTransitionStage Rollback(Entry& entry,
+private:
+	[[nodiscard]] static EViewContainerPageTransitionStage Rollback(Entry& entry,
 		std::optional<ViewContainerPageHost>& targetHost,
 		const std::optional<ViewContainerFocusToken>& focusToken) noexcept
 	{
@@ -157,7 +179,7 @@ public:
 			}
 			entry.attachedHost.reset();
 		}
-		const auto targetParent = targetHost ? targetHost->nativeParent : 0;
+		const auto targetParent = targetHost ? targetHost->NativeParent() : 0;
 		if (entry.currentParent != targetParent) {
 			if (entry.page->Reparent(targetParent)
 				!= EViewContainerPageReparentStatus::Reparented) {
@@ -178,14 +200,15 @@ public:
 		return EViewContainerPageTransitionStage::None;
 	}
 
+public:
 	[[nodiscard]] ViewContainerPagePoolAttachResult Attach(const std::string_view containerId,
 		const ViewContainerPageHost& destination) noexcept
 	{
 		if (m_shutdown) return AttachEmpty(EViewContainerPagePoolAttachStatus::PoolClosed);
 		const auto* descriptor = m_registry.Find(containerId);
 		if (descriptor == nullptr) return AttachEmpty(EViewContainerPagePoolAttachStatus::UnknownContainer);
-		if (!IsValidHost(destination)) return AttachEmpty(EViewContainerPagePoolAttachStatus::InvalidHost);
-		if (!descriptor->supportedLocations.Contains(destination.location)) {
+		if (!destination.IsValid()) return AttachEmpty(EViewContainerPagePoolAttachStatus::InvalidHost);
+		if (!descriptor->Supports(destination.Location())) {
 			return AttachEmpty(EViewContainerPagePoolAttachStatus::DestinationNotSupported);
 		}
 
@@ -200,7 +223,7 @@ public:
 				EViewContainerPageTransitionStage::None, std::nullopt, acquired.cleanupOwner };
 		}
 
-		auto found = m_entries.find(containerId);
+		auto found = m_entries.find(acquired.page->ContainerId());
 		if (found == m_entries.end() || !found->second.page) {
 			return AttachEmpty(EViewContainerPagePoolAttachStatus::PageUnavailable);
 		}
@@ -212,7 +235,7 @@ public:
 				std::move(*state));
 		}
 
-		auto staging = PrepareAttachStaging(entry, destination);
+		auto staging = Stage<AttachStaging>(entry, destination);
 		if (!staging) return AttachInternalFailure(entry);
 		// The owning copies are complete. Native work below uses only noexcept moves,
 		// scalar state changes, and the noexcept page contract.
@@ -235,14 +258,14 @@ public:
 			entry.attachedHost.reset();
 		}
 
-		if (entry.currentParent != destination.nativeParent) {
-			if (entry.page->Reparent(destination.nativeParent)
+		if (entry.currentParent != destination.NativeParent()) {
+			if (entry.page->Reparent(destination.NativeParent())
 				!= EViewContainerPageReparentStatus::Reparented) {
 				return AttachRollback(EViewContainerPagePoolAttachStatus::ReparentFailed,
 					EViewContainerPageTransitionStage::Reparent, entry, rollbackHost,
 					focusToken, *staging);
 			}
-			entry.currentParent = destination.nativeParent;
+			entry.currentParent = destination.NativeParent();
 		}
 		if (entry.page->Attach(destination) != EViewContainerPageAttachStatus::Attached) {
 			return AttachRollback(EViewContainerPagePoolAttachStatus::AttachFailed,
@@ -272,11 +295,11 @@ public:
 		auto& entry = found->second;
 		if (!entry.page) {
 			return DetachWithState(EViewContainerPagePoolDetachStatus::PageClosed,
-				ClosedState(), EViewContainerPageCleanupOwner::None);
+				ViewContainerPageState::Closed(), EViewContainerPageCleanupOwner::None);
 		}
 		if (!entry.attachedHost) {
 			return DetachWithState(EViewContainerPagePoolDetachStatus::AlreadyDetached,
-				DetachedState(), EViewContainerPageCleanupOwner::PagePool);
+				ViewContainerPageState::Detached(), EViewContainerPageCleanupOwner::PagePool);
 		}
 
 		auto previousState = StageCurrentState(entry);
@@ -306,30 +329,30 @@ public:
 		}
 		entry.pendingFocus = focusToken;
 		return DetachWithState(EViewContainerPagePoolDetachStatus::Detached,
-			DetachedState(), EViewContainerPageCleanupOwner::PagePool);
+			ViewContainerPageState::Detached(), EViewContainerPageCleanupOwner::PagePool);
 	}
 
 	[[nodiscard]] ViewContainerPagePoolCloseResult Close(const std::string_view containerId) noexcept
 	{
 		if (m_registry.Find(containerId) == nullptr) {
-			return { EViewContainerPagePoolCloseStatus::UnknownContainer, std::nullopt,
+			return { EViewContainerPagePoolCloseStatus::UnknownContainer,
 				EViewContainerPageCleanupOwner::None };
 		}
 		auto found = m_entries.find(containerId);
 		if (found == m_entries.end()) {
-			return { EViewContainerPagePoolCloseStatus::NotAcquired, std::nullopt,
+			return { EViewContainerPagePoolCloseStatus::NotAcquired,
 				EViewContainerPageCleanupOwner::None };
 		}
 		auto& entry = found->second;
-		if (!entry.page || entry.closeInvoked) {
-			return { EViewContainerPagePoolCloseStatus::AlreadyClosed, ClosedState(),
+		if (!entry.page) {
+			return { EViewContainerPagePoolCloseStatus::AlreadyClosed,
 				EViewContainerPageCleanupOwner::None };
 		}
 		const auto status = entry.Finalize();
 		return { status == EViewContainerPageCloseStatus::Closed
 				? EViewContainerPagePoolCloseStatus::Closed
 				: EViewContainerPagePoolCloseStatus::CloseFailed,
-			ClosedState(), status == EViewContainerPageCloseStatus::Closed
+			status == EViewContainerPageCloseStatus::Closed
 				? EViewContainerPageCleanupOwner::None
 				: EViewContainerPageCleanupOwner::PageDestructor };
 	}
@@ -353,7 +376,7 @@ public:
 		std::size_t failed{};
 		for (auto& [id, entry] : m_entries) {
 			(void)id;
-			if (!entry.page || entry.closeInvoked) continue;
+			if (!entry.page) continue;
 			if (entry.Finalize() == EViewContainerPageCloseStatus::Closed) ++closed;
 			else ++failed;
 		}
@@ -362,66 +385,45 @@ public:
 			closed, failed };
 	}
 
-	[[nodiscard]] ViewContainerPageStateResult State(
-		const std::string_view containerId) const noexcept
+	[[nodiscard]] ViewContainerPageStateResult State(const std::string_view containerId) noexcept
 	{
-		try {
-			const auto found = m_entries.find(containerId);
-			if (found == m_entries.end()) {
-				return { EViewContainerPageStateStatus::NotAcquired, std::nullopt };
-			}
-			auto state = StageCurrentState(found->second);
-			if (!state) return { EViewContainerPageStateStatus::InternalFailure, std::nullopt };
-			return { EViewContainerPageStateStatus::Found, std::move(state) };
-		} catch (...) {
-			return { EViewContainerPageStateStatus::InternalFailure, std::nullopt };
+		const auto found = m_entries.find(containerId);
+		if (found == m_entries.end()) {
+			return { EViewContainerPageStateStatus::NotAcquired, std::nullopt };
 		}
+		auto state = StageCurrentState(found->second);
+		if (!state) return { EViewContainerPageStateStatus::InternalFailure, std::nullopt };
+		return { EViewContainerPageStateStatus::Found, std::move(state) };
 	}
 
 	[[nodiscard]] std::size_t Size() const noexcept { return m_entries.size(); }
 
 private:
-	[[nodiscard]] bool ConsumeStateStagingFailureForTest() const noexcept
+	// Only owned strings are copied here. A failed copy consumes no focus token
+	// and publishes no native transition. Fault injection follows this same path.
+	template<class Snapshot, class... Args>
+	[[nodiscard]] std::optional<Snapshot> Stage(Args&&... args) noexcept
 	{
-		if (!m_failNextStateStagingForTest) return false;
-		m_failNextStateStagingForTest = false;
-		return true;
-	}
-
-	[[nodiscard]] std::optional<ViewContainerPageState> StageCurrentState(
-		const Entry& entry) const noexcept
-	{
-		if (ConsumeStateStagingFailureForTest()) return std::nullopt;
+		// State() is read-only in production. Only an explicitly armed test
+		// fault is consumed, once, by the next actual snapshot attempt.
+		if (m_failNextStateStagingForTest) {
+			m_failNextStateStagingForTest = false;
+			return std::nullopt;
+		}
 		try {
-			if (!entry.page) return ClosedState();
-			if (entry.attachedHost) {
-				return ViewContainerPageState{
-					EViewContainerPageStableState::Attached, entry.attachedHost };
-			}
-			return DetachedState();
-		} catch (...) {
+			return std::optional<Snapshot>(std::in_place, std::forward<Args>(args)...);
+		} catch (const std::bad_alloc&) {
+			return std::nullopt;
+		} catch (const std::length_error&) {
 			return std::nullopt;
 		}
 	}
 
-	[[nodiscard]] std::optional<AttachStaging> PrepareAttachStaging(
-		const Entry& entry, const ViewContainerPageHost& destination) const noexcept
+	[[nodiscard]] std::optional<ViewContainerPageState> StageCurrentState(const Entry& entry) noexcept
 	{
-		if (ConsumeStateStagingFailureForTest()) return std::nullopt;
-		try {
-			AttachStaging staging{
-				destination,
-				{ EViewContainerPageStableState::Attached, destination },
-				std::nullopt,
-			};
-			if (entry.attachedHost) {
-				staging.previousState.emplace(ViewContainerPageState{
-					EViewContainerPageStableState::Attached, entry.attachedHost });
-			}
-			return std::move(staging);
-		} catch (...) {
-			return std::nullopt;
-		}
+		if (!entry.page) return Stage<ViewContainerPageState>(ViewContainerPageState::Closed());
+		if (!entry.attachedHost) return Stage<ViewContainerPageState>(ViewContainerPageState::Detached());
+		return Stage<ViewContainerPageState>(*entry.attachedHost);
 	}
 
 	[[nodiscard]] static ViewContainerPagePoolAttachResult AttachEmpty(
@@ -463,20 +465,20 @@ private:
 	[[nodiscard]] static std::optional<ViewContainerPageState> SelectAttachState(
 		const Entry& entry, AttachStaging& staging) noexcept
 	{
-		if (!entry.page) return ClosedState();
-		if (!entry.attachedHost) return DetachedState();
-		if (staging.destinationState.host
-			&& *entry.attachedHost == *staging.destinationState.host) {
+		if (!entry.page) return ViewContainerPageState::Closed();
+		if (!entry.attachedHost) return ViewContainerPageState::Detached();
+		if (staging.destinationState.Host()
+			&& *entry.attachedHost == *staging.destinationState.Host()) {
 			return std::move(staging.destinationState);
 		}
-		if (staging.previousState && staging.previousState->host
-			&& *entry.attachedHost == *staging.previousState->host) {
+		if (staging.previousState && staging.previousState->Host()
+			&& *entry.attachedHost == *staging.previousState->Host()) {
 			return std::move(staging.previousState);
 		}
 		return std::nullopt;
 	}
 
-	[[nodiscard]] ViewContainerPagePoolAttachResult AttachRollback(
+	[[nodiscard]] static ViewContainerPagePoolAttachResult AttachRollback(
 		const EViewContainerPagePoolAttachStatus failureStatus,
 		const EViewContainerPageTransitionStage failedStage, Entry& entry,
 		std::optional<ViewContainerPageHost>& rollbackHost,
@@ -528,7 +530,7 @@ private:
 			std::move(state), EViewContainerPageCleanupOwner::PagePool };
 	}
 
-	[[nodiscard]] ViewContainerPagePoolDetachResult DetachRollback(
+	[[nodiscard]] static ViewContainerPagePoolDetachResult DetachRollback(
 		const EViewContainerPagePoolDetachStatus failureStatus,
 		const EViewContainerPageTransitionStage failedStage, Entry& entry,
 		std::optional<ViewContainerPageHost>& rollbackHost,
@@ -540,7 +542,7 @@ private:
 		else if (focusToken) entry.pendingFocus = focusToken;
 		std::optional<ViewContainerPageState> finalState;
 		if (entry.attachedHost) finalState.emplace(std::move(previousState));
-		else finalState.emplace(DetachedState());
+		else finalState.emplace(ViewContainerPageState::Detached());
 		return { rollbackStage == EViewContainerPageTransitionStage::None
 				? failureStatus : EViewContainerPagePoolDetachStatus::RollbackFailed,
 			failedStage, rollbackStage, std::move(finalState),
@@ -550,7 +552,8 @@ private:
 	const ViewContainerPageRegistry& m_registry;
 	EntryMap m_entries;
 	bool m_shutdown{};
-	mutable bool m_failNextStateStagingForTest{};
+	bool m_failNextStateStagingForTest{};
+	const Creation* m_creating{};
 };
 
 ViewContainerPagePool::ViewContainerPagePool(const ViewContainerPageRegistry& registry)

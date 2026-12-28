@@ -9,6 +9,7 @@
 
 #include <sakura/filesystem/IFileService.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -26,8 +27,11 @@ public:
 	[[nodiscard]] std::shared_ptr<IFileSystemProvider> FindProvider(std::wstring_view scheme) const;
 
 private:
-	mutable std::mutex m_mutex;
-	std::map<std::wstring, std::shared_ptr<IFileSystemProvider>, std::less<>> m_providers;
+	using Table = std::map<std::wstring, std::shared_ptr<IFileSystemProvider>, std::less<>>;
+	// Registration is a composition-time operation. Reads pin the last
+	// complete table and never run provider code under a registry lock.
+	std::mutex m_registration;
+	std::atomic<std::shared_ptr<const Table>> m_providers;
 };
 
 //! プロバイダー登録と URI dispatch をまとめる既定のファイルサービス。
@@ -62,31 +66,15 @@ public:
 		const FileDeleteOptions& options = {}) override;
 
 	//! Uri::Parse / FromComponents などの失敗を明示的な InvalidUri に変換する便利 API。
-	[[nodiscard]] FileResult<FileStat> Stat(const platform::uri::UriParseResult& resource);
-	[[nodiscard]] FileResult<std::vector<DirectoryEntry>> Enumerate(const platform::uri::UriParseResult& directory);
-	[[nodiscard]] FileResult<FileBytes> Read(
-		const platform::uri::UriParseResult& resource,
-		const FileReadOptions& options);
-	[[nodiscard]] FileResult<FileContentSnapshot> ReadVersioned(
-		const platform::uri::UriParseResult& resource,
-		const FileReadOptions& options);
-	[[nodiscard]] FileConditionalReplaceResult ConditionalAtomicReplace(
-		const platform::uri::UriParseResult& resource,
-		const FileBytes& bytes,
-		const FileConditionalReplaceOptions& options);
-	[[nodiscard]] FileResult<std::unique_ptr<IFileWatch>> Watch(
-		const platform::uri::UriParseResult& resource,
-		const FileWatchOptions& options = {});
-	[[nodiscard]] FileResult<void> MakeDirectory(const platform::uri::UriParseResult& directory);
-	[[nodiscard]] FileResult<void> Rename(
-		const platform::uri::UriParseResult& source,
-		const platform::uri::UriParseResult& target,
-		const FileRenameOptions& options = {});
-	[[nodiscard]] FileResult<void> Delete(
-		const platform::uri::UriParseResult& resource,
-		const FileDeleteOptions& options = {});
-
-	[[nodiscard]] const CFileSystemProviderRegistry& Providers() const noexcept { return m_providers; }
+	using IFileService::Stat;
+	using IFileService::Enumerate;
+	using IFileService::Read;
+	using IFileService::ReadVersioned;
+	using IFileService::ConditionalAtomicReplace;
+	using IFileService::Watch;
+	using IFileService::MakeDirectory;
+	using IFileService::Rename;
+	using IFileService::Delete;
 
 private:
 	CFileSystemProviderRegistry m_providers;

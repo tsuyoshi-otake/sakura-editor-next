@@ -12,26 +12,36 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace platform::harnessbridge {
 
 struct HarnessBridgeClientConnectResult final {
-	bool succeeded = false;
-	EHarnessTerminalStatus status = EHarnessTerminalStatus::InternalError;
-	std::uint32_t errorCode = 0;
+	const bool succeeded = false;
+	const EHarnessTerminalStatus status = EHarnessTerminalStatus::InternalError;
+	const std::uint32_t errorCode = 0;
 };
 
-struct HarnessBridgeClientOperationResult final {
-	EHarnessTerminalStatus status = EHarnessTerminalStatus::InternalError;
-	std::vector<std::uint8_t> payload;
-	std::uint32_t errorCode = 0;
+class HarnessBridgeClientOperationResult final {
+public:
+	HarnessBridgeClientOperationResult() = default;
+	HarnessBridgeClientOperationResult(EHarnessTerminalStatus status, std::vector<std::uint8_t> payload,
+		std::uint32_t errorCode) noexcept
+		: m_status(status), m_payload(std::move(payload)), m_errorCode(errorCode) {}
+	[[nodiscard]] EHarnessTerminalStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const auto& Payload() const noexcept { return m_payload; }
+	[[nodiscard]] std::uint32_t ErrorCode() const noexcept { return m_errorCode; }
+private:
+	EHarnessTerminalStatus m_status{ EHarnessTerminalStatus::InternalError };
+	std::vector<std::uint8_t> m_payload;
+	std::uint32_t m_errorCode{};
 };
 
 struct HarnessBridgeClientSessionOptions final {
-	std::chrono::milliseconds connectTimeout = std::chrono::seconds(5);
-	std::chrono::milliseconds handshakeTimeout = std::chrono::seconds(5);
-	std::chrono::milliseconds maximumOperationTimeout = std::chrono::seconds(30);
+	const std::chrono::milliseconds connectTimeout = std::chrono::seconds(5);
+	const std::chrono::milliseconds handshakeTimeout = std::chrono::seconds(5);
+	const std::chrono::milliseconds maximumOperationTimeout = std::chrono::seconds(30);
 };
 
 //! Reads only public endpoint metadata and a child-scoped capability. The

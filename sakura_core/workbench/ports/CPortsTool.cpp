@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/ports/CPortsTool.h"
 #include "CSelectLang.h"
 
@@ -18,7 +19,7 @@ namespace {
 
 enum Control : UINT_PTR { RemoteLabel = 1, Remote, LocalLabel, Local, Forward, Stop, Table, Message };
 
-std::uint16_t ReadPort(HWND input)
+std::uint16_t ReadPort(cxx::WindowMessage::Handle input)
 {
 	wchar_t value[8]{};
 	const int count = ::GetWindowTextW(input, value, 8);
@@ -33,14 +34,14 @@ std::uint16_t ReadPort(HWND input)
 
 int StateResource(const PortSnapshot& port)
 {
-	switch (port.state) {
+	switch (port.State()) {
 	case EPortForwardingState::Discovered:
 	case EPortForwardingState::Forwarding: return STR_WORKBENCH_PORTS_STARTING;
 	case EPortForwardingState::Forwarded: return STR_WORKBENCH_PORTS_FORWARDED;
 	case EPortForwardingState::Stopping: return STR_WORKBENCH_PORTS_STOPPING;
 	case EPortForwardingState::Stopped: return STR_WORKBENCH_PORTS_STOPPED;
 	case EPortForwardingState::Failed:
-		if (port.error && port.error->code == static_cast<std::uint32_t>(PortTunnelState::AddressUnavailable)) {
+		if (port.Error() && port.Error()->Code() == static_cast<std::uint32_t>(PortTunnelState::AddressUnavailable)) {
 			return STR_WORKBENCH_PORTS_IN_USE;
 		}
 		return STR_WORKBENCH_PORTS_FAILED;
@@ -52,15 +53,18 @@ int StateResource(const PortSnapshot& port)
 
 struct CPortsTool::Impl {
 	explicit Impl(PortForwardingController::Factory factory) : controller(std::move(factory)) {}
+private:
+	friend class CPortsTool;
 	PortForwardingController controller;
-	HWND window = nullptr;
-	std::array<HWND, Message + 1> controls{};
+	cxx::WindowMessage::Handle window = nullptr;
+	std::array<cxx::WindowMessage::Handle, Message + 1> controls{};
 	theme::ThemePalette palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont font;
 	cxx::ResourceHolder<&::DeleteObject, HBRUSH> background{ nullptr };
 	cxx::ResourceHolder<&::DeleteObject, HBRUSH> inputBackground{ nullptr };
 	std::vector<PortSnapshot> ports;
 	bool updating = false;
+public:
 
 	int SelectedIndex() const
 	{
@@ -72,13 +76,13 @@ struct CPortsTool::Impl {
 	{
 		const int row = SelectedIndex();
 		const bool selected = row >= 0;
-		const bool canStop = selected && (ports[row].state == EPortForwardingState::Forwarded ||
-			ports[row].state == EPortForwardingState::Forwarding);
+		const bool canStop = selected && (ports[row].State() == EPortForwardingState::Forwarded ||
+			ports[row].State() == EPortForwardingState::Forwarding);
 		::EnableWindow(controls[Stop], canStop);
 		int resource = 0;
 		if (!controller.IsConnected()) resource = STR_WORKBENCH_PORTS_DISCONNECTED;
 		else if (ports.empty()) resource = STR_WORKBENCH_PORTS_EMPTY;
-		else if (selected && ports[row].state == EPortForwardingState::Failed) {
+		else if (selected && ports[row].State() == EPortForwardingState::Failed) {
 			resource = StateResource(ports[row]) == STR_WORKBENCH_PORTS_IN_USE ?
 				STR_WORKBENCH_PORTS_IN_USE : STR_WORKBENCH_PORTS_UNREACHABLE;
 		}
@@ -89,28 +93,28 @@ struct CPortsTool::Impl {
 	{
 		if (!window) return;
 		const auto selected = SelectedIndex();
-		if (!select && selected >= 0) select = ports[selected].remoteEndpoint.port;
-		ports = controller.Snapshot().ports;
+		if (!select && selected >= 0) select = ports[selected].RemoteEndpoint().Port();
+		ports = controller.Snapshot().TakePorts();
 		for (auto id : { Remote, Local, Forward }) ::EnableWindow(controls[id], controller.IsConnected());
 		const auto table = controls[Table];
 		updating = true;
 		ListView_DeleteAllItems(table);
 		for (int i = 0; i < static_cast<int>(ports.size()); ++i) {
 			const auto& port = ports[i];
-			auto remote = L"127.0.0.1:" + std::to_wstring(port.remoteEndpoint.port);
+			auto remote = L"127.0.0.1:" + std::to_wstring(port.RemoteEndpoint().Port());
 			LVITEMW item{};
 			item.mask = LVIF_TEXT;
 			item.iItem = i;
 			item.pszText = remote.data();
 			const int row = ListView_InsertItem(table, &item);
 			if (row < 0) continue;
-			if (port.state == EPortForwardingState::Forwarded && port.localPort) {
-				auto local = L"127.0.0.1:" + std::to_wstring(*port.localPort);
+			if (port.State() == EPortForwardingState::Forwarded && port.LocalPort()) {
+				auto local = L"127.0.0.1:" + std::to_wstring(*port.LocalPort());
 				ListView_SetItemText(table, row, 1, local.data());
 			}
 			auto status = std::wstring(LS(StateResource(port)));
 			ListView_SetItemText(table, row, 2, status.data());
-			if (select == port.remoteEndpoint.port) {
+			if (select == port.RemoteEndpoint().Port()) {
 				ListView_SetItemState(table, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 				ListView_EnsureVisible(table, row, FALSE);
 			}
@@ -144,29 +148,29 @@ struct CPortsTool::Impl {
 	{
 		const auto row = SelectedIndex();
 		if (row < 0) return;
-		const auto port = ports[row].remoteEndpoint.port;
+		const auto port = ports[row].RemoteEndpoint().Port();
 		if (controller.Stop(port)) Refresh(port);
 	}
 
 	void ApplyPalette()
 	{
-		background.reset(::CreateSolidBrush(palette.panel.ToColorRef()));
-		inputBackground.reset(::CreateSolidBrush(palette.inputBackground.ToColorRef()));
+		background.reset(::CreateSolidBrush(palette.Color(theme::ColorRole::Panel).ToColorRef()));
+		inputBackground.reset(::CreateSolidBrush(palette.Color(theme::ColorRole::InputBackground).ToColorRef()));
 		if (!window) return;
-		ListView_SetBkColor(controls[Table], palette.panel.ToColorRef());
-		ListView_SetTextBkColor(controls[Table], palette.panel.ToColorRef());
-		ListView_SetTextColor(controls[Table], palette.primaryText.ToColorRef());
+		ListView_SetBkColor(controls[Table], palette.Color(theme::ColorRole::Panel).ToColorRef());
+		ListView_SetTextBkColor(controls[Table], palette.Color(theme::ColorRole::Panel).ToColorRef());
+		ListView_SetTextColor(controls[Table], palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 	}
 
 	void DrawButton(const DRAWITEMSTRUCT& item) const
 	{
 		const bool disabled = (item.itemState & ODS_DISABLED) != 0;
-		const auto color = disabled ? palette.raised :
-			(item.itemState & ODS_SELECTED) ? palette.buttonHoverBackground : palette.buttonBackground;
+		const auto color = disabled ? palette.Color(theme::ColorRole::Raised) :
+			(item.itemState & ODS_SELECTED) ? palette.Color(theme::ColorRole::ButtonHoverBackground) : palette.Color(theme::ColorRole::ButtonBackground);
 		::SetDCBrushColor(item.hDC, color.ToColorRef());
 		::FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
-		::SetTextColor(item.hDC, (disabled ? palette.disabledText : palette.buttonForeground).ToColorRef());
+		::SetTextColor(item.hDC, (disabled ? palette.Color(theme::ColorRole::DisabledText) : palette.Color(theme::ColorRole::ButtonForeground)).ToColorRef());
 		::SetBkMode(item.hDC, TRANSPARENT);
 		RECT bounds = item.rcItem;
 		wchar_t text[128]{};
@@ -175,7 +179,7 @@ struct CPortsTool::Impl {
 		if (item.itemState & ODS_FOCUS) ::DrawFocusRect(item.hDC, &bounds);
 	}
 
-	static LRESULT CALLBACK Procedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+	static LRESULT CALLBACK Procedure(cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp, UINT_PTR id, DWORD_PTR data)
 	{
 		auto& self = *reinterpret_cast<Impl*>(data);
 		switch (msg) {
@@ -183,7 +187,7 @@ struct CPortsTool::Impl {
 			if (LOWORD(wp) == Remote && HIWORD(wp) == EN_CHANGE) {
 				wchar_t text[8]{};
 				::GetWindowTextW(self.controls[Remote], text, 8);
-				::SendMessageW(self.controls[Local], EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(text));
+				::SendMessageW(self.controls[Local], EM_SETCUEBANNER, FALSE, cxx::WindowMessage::ToLong(text));
 			}
 			if (HIWORD(wp) == BN_CLICKED) {
 				if (LOWORD(wp) == Forward) self.StartForward();
@@ -203,8 +207,8 @@ struct CPortsTool::Impl {
 		case WM_CTLCOLOREDIT: {
 			const auto dc = reinterpret_cast<HDC>(wp);
 			const bool input = msg == WM_CTLCOLOREDIT;
-			::SetTextColor(dc, self.palette.primaryText.ToColorRef());
-			::SetBkColor(dc, (input ? self.palette.inputBackground : self.palette.panel).ToColorRef());
+			::SetTextColor(dc, self.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
+			::SetBkColor(dc, (input ? self.palette.Color(theme::ColorRole::InputBackground) : self.palette.Color(theme::ColorRole::Panel)).ToColorRef());
 			return reinterpret_cast<LRESULT>(input ? self.inputBackground.get() : self.background.get());
 		}
 		case WM_ERASEBKGND:
@@ -226,7 +230,7 @@ struct CPortsTool::Impl {
 		return ::DefSubclassProc(hwnd, msg, wp, lp);
 	}
 
-	bool CreateControls(HWND parent)
+	bool CreateControls(cxx::WindowMessage::Handle parent)
 	{
 		ApplyPalette();
 		const auto instance = ::GetModuleHandleW(nullptr);
@@ -267,7 +271,7 @@ struct CPortsTool::Impl {
 CPortsTool::CPortsTool(PortForwardingController::Factory factory) : m_impl(std::make_unique<Impl>(std::move(factory))) {}
 CPortsTool::~CPortsTool() { Close(); }
 
-bool CPortsTool::Create(HWND parent)
+bool CPortsTool::Create(cxx::WindowMessage::Handle parent)
 {
 	if (m_impl->window) return ::GetParent(m_impl->window) == parent;
 	if (parent && m_impl->CreateControls(parent)) return true;
@@ -283,7 +287,7 @@ void CPortsTool::Layout(const RECT& rect, unsigned int dpi)
 	if (!dpi) dpi = 96;
 	if (impl.font.Dpi() != dpi && impl.font.Recreate(theme::ThemeFontKind::Chrome, dpi)) {
 		for (const auto hwnd : impl.controls) {
-			if (hwnd) ::SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(impl.font.Get()), TRUE);
+			if (hwnd) ::SendMessageW(hwnd, WM_SETFONT, cxx::WindowMessage::ToWord(impl.font.Get()), TRUE);
 		}
 	}
 	const auto px = [dpi](int n) { return ::MulDiv(n, static_cast<int>(dpi), 96); };
@@ -353,7 +357,7 @@ void CPortsTool::SetPalette(const theme::ThemePalette& palette)
 	m_impl->ApplyPalette();
 }
 
-HWND CPortsTool::GetHwnd() const noexcept { return m_impl->window; }
+cxx::WindowMessage::Handle CPortsTool::GetHwnd() const noexcept { return m_impl->window; }
 bool CPortsTool::IsConnected() const noexcept { return m_impl->controller.IsConnected(); }
 
 std::optional<std::uint16_t> CPortsTool::ForwardedLocalPort(std::uint16_t remote) const

@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
 #include <windowsx.h>
 
 #include <gtest/gtest.h>
@@ -14,11 +15,15 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "platform/process/BoundedProcessRunner.h"
 #include "workbench/commands/ApiCommandArguments.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
 #include "workbench/scm/CScmWorkbenchTool.h"
@@ -40,50 +45,44 @@ using namespace std::string_literals;
 namespace workbench::scm {
 namespace {
 
+std::size_t PublishedRowCount(const ScmProviderState& provider)
+{
+	const auto& groups = provider.Groups();
+	return std::accumulate(groups.begin(), groups.end(), std::size_t{}, [](std::size_t count, const auto& group) {
+		return count + group.Resources().size();
+	});
+}
+
 ScmOwner Owner()
 {
 	return { std::string(kGitProviderId), 1 };
 }
 
-GitChange Change(const wchar_t* path, const wchar_t index, const wchar_t worktree)
+GitChange Change(const wchar_t* path, wchar_t index, wchar_t worktree)
 {
-	GitChange change;
-	change.path = path;
-	change.indexStatus = index;
-	change.worktreeStatus = worktree;
-	return change;
+	return { path, index, worktree };
 }
 
 GitChange Untracked(const wchar_t* path)
 {
-	GitChange change;
-	change.path = path;
-	change.untracked = true;
-	change.status = L'?';
-	return change;
+	return { path, L'?', L'?' };
 }
 
-GitChange Conflicted(const wchar_t* path, const wchar_t index, const wchar_t worktree)
+GitChange Conflicted(const wchar_t* path, wchar_t index, wchar_t worktree)
 {
-	auto change = Change(path, index, worktree);
-	change.conflicted = true;
-	return change;
+	return { path, index, worktree, true };
 }
 
 const ScmResourceGroupState* FindGroup(const ScmProviderState& provider, std::string_view id)
 {
-	const auto found = std::find_if(provider.groups.begin(), provider.groups.end(),
-		[id](const ScmResourceGroupState& group) { return group.id == id; });
-	return found == provider.groups.end() ? nullptr : &*found;
+	const auto found = std::find_if(provider.Groups().begin(), provider.Groups().end(),
+		[id](const ScmResourceGroupState& group) { return group.Id() == id; });
+	return found == provider.Groups().end() ? nullptr : &*found;
 }
 
-GitScmState RepositoryState()
+GitScmState RepositoryState(std::vector<GitChange> changes = {}, int ahead = 0, int behind = 0)
 {
-	GitScmState state;
-	state.repository = true;
-	state.branch = L"master";
-	state.upstream = L"origin/master";
-	return state;
+	return { true, L"master", {}, L"origin/master", ahead, behind, std::move(changes) };
 }
 
 //!
@@ -96,12 +95,12 @@ GitScmState RepositoryState()
 void ExpectPublishedDiff(const ScmResourceState& resource, std::wstring_view root,
 	const GitDiffEndpoint& original, const GitDiffEndpoint& modified, std::wstring_view title)
 {
-	ASSERT_TRUE(resource.command.has_value());
+	ASSERT_TRUE(resource.Command().has_value());
 	// Upstream's `resolveChangeCommand` titles both branches `localize('open',
 	// "Open")`, so a diff and a plain open are named the same thing.
-	EXPECT_EQ("Open", resource.command->title);
-	EXPECT_EQ("vscode.diff", resource.command->command);
-	const auto arguments = commands::ParseApiDiffArguments(resource.command->argumentsJson);
+	EXPECT_EQ("Open", resource.Command()->Title());
+	EXPECT_EQ("vscode.diff", resource.Command()->Id());
+	const auto arguments = commands::ParseApiDiffArguments(resource.Command()->ArgumentsJson());
 	ASSERT_TRUE(arguments.has_value());
 	EXPECT_EQ(title, arguments->title);
 	EXPECT_EQ(original, ResolveGitDiffEndpointUri(arguments->originalUri, root));
@@ -111,10 +110,10 @@ void ExpectPublishedDiff(const ScmResourceState& resource, std::wstring_view roo
 void ExpectPublishedOpen(const ScmResourceState& resource, std::wstring_view root,
 	const GitDiffEndpoint& modified, std::optional<bool> overrideEditor, std::wstring_view label)
 {
-	ASSERT_TRUE(resource.command.has_value());
-	EXPECT_EQ("Open", resource.command->title);
-	EXPECT_EQ("vscode.open", resource.command->command);
-	const auto arguments = commands::ParseApiOpenArguments(resource.command->argumentsJson);
+	ASSERT_TRUE(resource.Command().has_value());
+	EXPECT_EQ("Open", resource.Command()->Title());
+	EXPECT_EQ("vscode.open", resource.Command()->Id());
+	const auto arguments = commands::ParseApiOpenArguments(resource.Command()->ArgumentsJson());
 	ASSERT_TRUE(arguments.has_value());
 	EXPECT_EQ(label, arguments->label);
 	EXPECT_EQ(overrideEditor, arguments->overrideEditor);
@@ -151,7 +150,7 @@ TEST(GitCommandRunner, QuotesOnlyArgumentsThatNeedIt)
 TEST(ScmViewStackLayout, ReservesANonInteractiveGraphFrameBelowChanges)
 {
 	const ScmGraphPresentation graph;
-	EXPECT_EQ(EScmGraphPresentationStatus::Unavailable, graph.status);
+	EXPECT_EQ(EScmGraphPresentationStatus::Unavailable, graph.Status());
 	EXPECT_FALSE(graph.IsInteractive());
 	EXPECT_FALSE(graph.ShouldRenderFrameForProvider(false));
 	EXPECT_TRUE(graph.ShouldRenderFrameForProvider(true));
@@ -372,27 +371,41 @@ TEST(GitScmMenus, ContributesTheCommitActionButtonOnlyWhileThereAreChanges)
 
 	const auto button = BuildGitCommitActionButton(true, true);
 	ASSERT_TRUE(button.has_value());
-	EXPECT_EQ(L"$(check) Commit", button->title);
-	EXPECT_EQ("git.commit", button->commandId);
-	EXPECT_TRUE(button->enabled);
-	ASSERT_EQ(5u, button->secondaryCommands.size());
-	EXPECT_EQ("git.commit", button->secondaryCommands[0].commandId);
-	EXPECT_EQ(L"Commit", button->secondaryCommands[0].title);
-	EXPECT_EQ("git.commitAmend", button->secondaryCommands[1].commandId);
-	EXPECT_EQ(L"Commit (Amend)", button->secondaryCommands[1].title);
-	EXPECT_TRUE(button->secondaryCommands[2].separator);
-	EXPECT_EQ("git.commit", button->secondaryCommands[3].commandId);
-	EXPECT_EQ(L"Commit & Push", button->secondaryCommands[3].title);
-	EXPECT_EQ(R"(["git.push"])", button->secondaryCommands[3].argumentsJson);
-	EXPECT_EQ("git.commit", button->secondaryCommands[4].commandId);
-	EXPECT_EQ(L"Commit & Sync", button->secondaryCommands[4].title);
-	EXPECT_EQ(R"(["git.sync"])", button->secondaryCommands[4].argumentsJson);
+	EXPECT_EQ(L"$(check) Commit", button->Title());
+	EXPECT_EQ("git.commit", button->CommandId());
+	EXPECT_TRUE(button->Enabled());
+	ASSERT_EQ(5u, button->SecondaryCommands().size());
+	EXPECT_EQ("git.commit", button->SecondaryCommands()[0].CommandId());
+	EXPECT_EQ(L"Commit", button->SecondaryCommands()[0].Title());
+	EXPECT_EQ("git.commitAmend", button->SecondaryCommands()[1].CommandId());
+	EXPECT_EQ(L"Commit (Amend)", button->SecondaryCommands()[1].Title());
+	EXPECT_TRUE(button->SecondaryCommands()[2].Separator());
+	EXPECT_EQ("git.commit", button->SecondaryCommands()[3].CommandId());
+	EXPECT_EQ(L"Commit & Push", button->SecondaryCommands()[3].Title());
+	EXPECT_EQ(R"(["git.push"])", button->SecondaryCommands()[3].ArgumentsJson());
+	EXPECT_EQ("git.commit", button->SecondaryCommands()[4].CommandId());
+	EXPECT_EQ(L"Commit & Sync", button->SecondaryCommands()[4].Title());
+	EXPECT_EQ(R"(["git.sync"])", button->SecondaryCommands()[4].ArgumentsJson());
 
 	// A disabled input box disables the button, exactly as a running repository
 	// operation disables both upstream.
+	const auto localized = BuildGitCommitActionButton(true, true,
+		[](EScmTextKey key, std::wstring_view) -> std::wstring {
+			if (key == EScmTextKey::GitCommitAction) return L"Localized commit";
+			if (key == EScmTextKey::GitCommitAndPushAction) return L"Localized push";
+			return {};
+		});
+	ASSERT_TRUE(localized);
+	EXPECT_EQ(L"$(check) Localized commit", localized->Title());
+	ASSERT_EQ(button->SecondaryCommands().size(), localized->SecondaryCommands().size());
+	EXPECT_EQ(L"Localized push", localized->SecondaryCommands()[3].Title());
+	for (std::size_t i = 0; i < button->SecondaryCommands().size(); ++i) {
+		EXPECT_TRUE(button->SecondaryCommands()[i].SameInvocation(localized->SecondaryCommands()[i]));
+	}
+
 	const auto disabled = BuildGitCommitActionButton(true, false);
 	ASSERT_TRUE(disabled.has_value());
-	EXPECT_FALSE(disabled->enabled);
+	EXPECT_FALSE(disabled->Enabled());
 }
 
 TEST(GitCommitCommands, ParsesTheActionButtonsPostCommitPayload)
@@ -427,11 +440,12 @@ TEST(GitCommitCommands, RejectsUnsupportedPostCommitPayloads)
 TEST(GitCommandRunner, BuildsCommandLineAndPrependsRepositoryDirectory)
 {
 	EXPECT_EQ(L"\"C:\\Program Files\\Git\\git.exe\" status --branch",
-		BuildGitCommandLine(L"C:\\Program Files\\Git\\git.exe", { L"status", L"--branch" }));
+		platform::process::BuildWindowsCommandLine(L"C:\\Program Files\\Git\\git.exe", { L"status", L"--branch" }));
 
-	GitExecutionRequest request;
-	request.workingDirectory = L"C:\\repo";
-	request.arguments = { L"status" };
+	const GitExecutionRequest request{
+		.workingDirectory = L"C:\\repo",
+		.arguments = { L"status" },
+	};
 	const auto effective = BuildEffectiveGitArguments(request);
 	ASSERT_EQ(3U, effective.size());
 	EXPECT_EQ(L"-C", effective[0]);
@@ -441,10 +455,11 @@ TEST(GitCommandRunner, BuildsCommandLineAndPrependsRepositoryDirectory)
 
 TEST(GitCommandRunner, PassiveRepositoryReadsDisableFsmonitorAtTheRunnerBoundary)
 {
-	GitExecutionRequest request;
-	request.workingDirectory = L"C:\\repo";
-	request.arguments = { L"status", L"--porcelain=v2" };
-	request.policy = EGitRequestPolicy::PassiveRepositoryRead;
+	const GitExecutionRequest request{
+		.workingDirectory = L"C:\\repo",
+		.arguments = { L"status", L"--porcelain=v2" },
+		.policy = EGitRequestPolicy::PassiveRepositoryRead,
+	};
 
 	// The safety policy is part of the typed request and is composed by the
 	// runner. Keeping it out of each caller's argument vector prevents a passive
@@ -457,22 +472,24 @@ TEST(GitCommandRunner, PassiveRepositoryReadsDisableFsmonitorAtTheRunnerBoundary
 
 TEST(GitCommandRunner, PassiveRepositoryReadsRejectCallerFsmonitorOverrides)
 {
-	GitExecutionRequest request;
-	request.workingDirectory = L"C:\\repo";
-	request.arguments = { L"status", L"-c", L"core.fsmonitor=C:\\repo\\hook.exe" };
-	request.policy = EGitRequestPolicy::PassiveRepositoryRead;
+	const GitExecutionRequest request{
+		.workingDirectory = L"C:\\repo",
+		.arguments = { L"status", L"-c", L"core.fsmonitor=C:\\repo\\hook.exe" },
+		.policy = EGitRequestPolicy::PassiveRepositoryRead,
+	};
 
 	// Do not let a future passive caller put a second config assignment after
 	// the runner's safe one. The request is rejected before process creation.
 	EXPECT_FALSE(IsExecutableGitRequest(request));
-	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, RunGit(request, nullptr).status);
+	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, RunGit(request, nullptr).Status());
 }
 
 TEST(GitCommandRunner, OrdinaryRequestsPreserveGitConfigurationBehavior)
 {
-	GitExecutionRequest request;
-	request.workingDirectory = L"C:\\repo";
-	request.arguments = { L"status" };
+	const GitExecutionRequest request{
+		.workingDirectory = L"C:\\repo",
+		.arguments = { L"status" },
+	};
 
 	EXPECT_EQ(EGitRequestPolicy::Ordinary, request.policy);
 	EXPECT_EQ((std::vector<std::wstring>{ L"-C", L"C:\\repo", L"status" }),
@@ -486,51 +503,59 @@ TEST(GitCommandRunner, LaunchesARealGitProcessThroughTheBoundedBoundary)
 	const auto temporaryDirectory = std::filesystem::temp_directory_path(error);
 	ASSERT_FALSE(error) << error.message();
 
-	GitExecutionRequest request;
-	request.workingDirectory = temporaryDirectory.wstring();
-	request.arguments = { L"--version" };
-	request.timeoutMilliseconds = 3000;
-	const auto result = RunGit(request, nullptr);
+	const GitExecutionRequest request{
+		.workingDirectory = temporaryDirectory.wstring(),
+		.arguments = { L"--version" },
+		.timeoutMilliseconds = 3000,
+	};
+	auto result = RunGit(request, nullptr);
 
-	ASSERT_EQ(EGitExecutionStatus::Succeeded, result.status) << result.standardError;
-	EXPECT_FALSE(result.standardOutput.empty());
+	ASSERT_EQ(EGitExecutionStatus::Succeeded, result.Status()) << result.StandardError();
+	EXPECT_FALSE(result.StandardOutput().empty());
+	const auto output = result.TakeStandardOutput();
+	EXPECT_FALSE(output.empty());
 }
 
 TEST(GitCommandRunner, RejectsRequestsThatCannotBeExecuted)
 {
-	GitExecutionRequest valid;
-	valid.workingDirectory = L"C:\\repo";
-	valid.arguments = { L"status" };
+	const GitExecutionRequest valid{
+		.workingDirectory = L"C:\\repo",
+		.arguments = { L"status" },
+	};
 	EXPECT_TRUE(IsExecutableGitRequest(valid));
 
-	auto noDirectory = valid;
-	noDirectory.workingDirectory.clear();
+	const GitExecutionRequest noDirectory{ .arguments = valid.arguments };
 	EXPECT_FALSE(IsExecutableGitRequest(noDirectory));
 
-	auto noArguments = valid;
-	noArguments.arguments.clear();
+	const GitExecutionRequest noArguments{ .workingDirectory = valid.workingDirectory };
 	EXPECT_FALSE(IsExecutableGitRequest(noArguments));
 
-	auto tooManyArguments = valid;
-	tooManyArguments.arguments.assign(kMaximumGitArguments + 1, L"x");
+	const GitExecutionRequest tooManyArguments{
+		.workingDirectory = valid.workingDirectory,
+		.arguments = std::vector<std::wstring>(kMaximumGitArguments + 1, L"x"),
+	};
 	EXPECT_FALSE(IsExecutableGitRequest(tooManyArguments));
 
-	auto longArgument = valid;
-	longArgument.arguments = { std::wstring(kMaximumGitArgumentLength + 1, L'x') };
+	const GitExecutionRequest longArgument{
+		.workingDirectory = valid.workingDirectory,
+		.arguments = { std::wstring(kMaximumGitArgumentLength + 1, L'x') },
+	};
 	EXPECT_FALSE(IsExecutableGitRequest(longArgument));
 
-	auto noTimeout = valid;
-	noTimeout.timeoutMilliseconds = 0;
+	const GitExecutionRequest noTimeout{
+		.workingDirectory = valid.workingDirectory, .arguments = valid.arguments, .timeoutMilliseconds = 0,
+	};
 	EXPECT_FALSE(IsExecutableGitRequest(noTimeout));
 
-	auto noOutputBudget = valid;
-	noOutputBudget.maximumOutputBytes = 0;
+	const GitExecutionRequest noOutputBudget{
+		.workingDirectory = valid.workingDirectory, .arguments = valid.arguments, .maximumOutputBytes = 0,
+	};
 	EXPECT_FALSE(IsExecutableGitRequest(noOutputBudget));
 
 	// A rejected request must be rejected by RunGit too, and with the terminal
 	// state that names the cause instead of an empty successful result.
 	const auto result = RunGit(noDirectory, nullptr);
-	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.status);
+	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.Status());
 	EXPECT_FALSE(result.Succeeded());
 }
 
@@ -540,14 +565,14 @@ TEST(GitScmModel, ParsesBranchAheadBehindAndChanges)
 		"# branch.ab +2 -3\0? new.txt\0"
 		"1 M. N... 100644 100644 100644 abcdef abcdef src/file.cpp\0"s;
 	const auto state = ParsePorcelainV2(status);
-	EXPECT_TRUE(state.repository);
-	EXPECT_EQ(L"feature/test", state.branch);
-	EXPECT_EQ(2, state.ahead);
-	EXPECT_EQ(3, state.behind);
-	ASSERT_EQ(2U, state.changes.size());
-	EXPECT_EQ(L"new.txt", state.changes[0].path);
-	EXPECT_EQ(L"src/file.cpp", state.changes[1].path);
-	EXPECT_EQ(L"origin/feature/test", state.upstream);
+	EXPECT_TRUE(state.IsRepository());
+	EXPECT_EQ(L"feature/test", state.Branch());
+	EXPECT_EQ(2, state.Ahead());
+	EXPECT_EQ(3, state.Behind());
+	ASSERT_EQ(2U, state.Changes().size());
+	EXPECT_EQ(L"new.txt", state.Changes()[0].Path());
+	EXPECT_EQ(L"src/file.cpp", state.Changes()[1].Path());
+	EXPECT_EQ(L"origin/feature/test", state.Upstream());
 }
 
 TEST(GitScmModel, AppliesOnlySuccessfulStatusRefreshes)
@@ -611,12 +636,33 @@ TEST(GitScmPublisher, HonorsTheUntrackedChangesPolicy)
 
 TEST(GitScmPublisher, EachGroupsRowCarriesItsOwnAreasStatus)
 {
-	const auto deletedInIndex = Change(L"gone.txt", L'D', L'.');
-	const auto indexStatus = GitGroupStatus(deletedInIndex, EGitResourceGroup::Index);
+	// Staging the same removal moves the row between areas. Both badges
+	// show D, so the group and status must change even when the glyph does not.
+	const auto before = Change(L"gone.txt", L'.', L'D');
+	const auto beforeGroups = ClassifyChange(before, EUntrackedChangesPolicy::Mixed);
+	EXPECT_TRUE(beforeGroups.workingTree);
+	EXPECT_FALSE(beforeGroups.index);
+	EXPECT_FALSE(GitGroupStatus(before, EGitResourceGroup::Index));
+	const auto workingRemoval = GitGroupStatus(before, EGitResourceGroup::WorkingTree);
+	ASSERT_TRUE(workingRemoval);
+	EXPECT_EQ(EGitFileStatus::Deleted, *workingRemoval);
+	EXPECT_EQ("Deleted", GitFileStatusText(*workingRemoval));
+	EXPECT_EQ(L'D', GitFileStatusLetter(*workingRemoval));
+	EXPECT_TRUE(IsGitFileStatusStruckThrough(*workingRemoval));
+	EXPECT_EQ(workingRemoval, GitDecorationStatus(before, beforeGroups));
+
+	const auto after = Change(L"gone.txt", L'D', L'.');
+	const auto afterGroups = ClassifyChange(after, EUntrackedChangesPolicy::Mixed);
+	EXPECT_TRUE(afterGroups.index);
+	EXPECT_FALSE(afterGroups.workingTree);
+	EXPECT_FALSE(GitGroupStatus(after, EGitResourceGroup::WorkingTree));
+	const auto indexStatus = GitGroupStatus(after, EGitResourceGroup::Index);
 	ASSERT_TRUE(indexStatus.has_value());
+	EXPECT_EQ(EGitFileStatus::IndexDeleted, *indexStatus);
 	EXPECT_EQ("Index Deleted", GitFileStatusText(*indexStatus));
 	EXPECT_EQ(L'D', GitFileStatusLetter(*indexStatus));
 	EXPECT_TRUE(IsGitFileStatusStruckThrough(*indexStatus));
+	EXPECT_EQ(indexStatus, GitDecorationStatus(after, afterGroups));
 
 	const auto modified = Change(L"a.txt", L'.', L'M');
 	const auto worktreeStatus = GitGroupStatus(modified, EGitResourceGroup::WorkingTree);
@@ -681,29 +727,27 @@ TEST(GitScmPublisher, OneFileKeepsOneBadgeWithUpstreamsGroupPrecedence)
 
 TEST(GitScmPublisher, StagedAndUnstagedRowsOfOnePathDescribeDifferentComparisons)
 {
-	auto state = RepositoryState();
-	state.changes = { Change(L"a.txt", L'A', L'M') };
+	auto state = RepositoryState({ Change(L"a.txt", L'A', L'M') });
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
-	const auto* index = FindGroup(publication.provider, "index");
-	const auto* workingTree = FindGroup(publication.provider, "workingTree");
+	const auto* index = FindGroup(publication.Provider(), "index");
+	const auto* workingTree = FindGroup(publication.Provider(), "workingTree");
 	ASSERT_NE(nullptr, index);
 	ASSERT_NE(nullptr, workingTree);
-	ASSERT_EQ(1U, index->resources.size());
-	ASSERT_EQ(1U, workingTree->resources.size());
+	ASSERT_EQ(1U, index->Resources().size());
+	ASSERT_EQ(1U, workingTree->Resources().size());
 
 	// Same file, same URI, two rows — and the two rows must not claim the same
 	// thing. Staged Changes compares HEAD with the index, Changes compares the
 	// index with the worktree, so a shared row would describe one of them wrongly.
-	EXPECT_EQ(index->resources[0].resourceUri.ToString(), workingTree->resources[0].resourceUri.ToString());
-	EXPECT_EQ("Index Added", index->resources[0].tooltip);
-	EXPECT_EQ("Modified", workingTree->resources[0].tooltip);
+	EXPECT_EQ(index->Resources()[0].ResourceUri().ToString(), workingTree->Resources()[0].ResourceUri().ToString());
+	EXPECT_EQ("Index Added", index->Resources()[0].Tooltip());
+	EXPECT_EQ("Modified", workingTree->Resources()[0].Tooltip());
 }
 
 TEST(GitScmPublisher, SuppliedTextResolverLocalizesPublishedGroupsAndDiffTitles)
 {
-	auto state = RepositoryState();
-	state.changes = { Change(L"src/a.txt", L'M', L'.') };
+	auto state = RepositoryState({ Change(L"src/a.txt", L'M', L'.') });
 	const GitDiffTextResolver text = [](std::string_view key, std::wstring_view argument) -> std::wstring {
 		if (key == "GitScmStagedChanges") return L"Localized staged";
 		if (key == "GitDiffIndex") return std::wstring(argument) + L" [localized index]";
@@ -712,11 +756,11 @@ TEST(GitScmPublisher, SuppliedTextResolverLocalizesPublishedGroupsAndDiffTitles)
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state,
 		EUntrackedChangesPolicy::Mixed, text);
-	const auto* index = FindGroup(publication.provider, "index");
+	const auto* index = FindGroup(publication.Provider(), "index");
 	ASSERT_NE(nullptr, index);
-	EXPECT_EQ("Localized staged", index->label);
-	ASSERT_EQ(1U, index->resources.size());
-	const auto diff = ResolveGitDiffInput(MakeGitDiffRow(state.changes[0], EGitFileStatus::IndexModified, true), text);
+	EXPECT_EQ("Localized staged", index->Label());
+	ASSERT_EQ(1U, index->Resources().size());
+	const auto diff = ResolveGitDiffInput(GitDiffRow(state.Changes()[0], EGitFileStatus::IndexModified, true), text);
 	EXPECT_EQ(L"a.txt [localized index]", diff.title);
 }
 
@@ -726,54 +770,53 @@ TEST(GitScmPublisher, EachRowsCommandOpensTheComparisonThatRowIsAbout)
 	// One path staged and edited again, and one path edited only. They are the
 	// two halves of upstream's `sanitizeRef('~')` rule, which reads whether the
 	// *path* has a Staged Changes row rather than which row was clicked.
-	state.changes = { Change(L"src/a.txt", L'M', L'M'), Change(L"src/b.txt", L'.', L'M') };
+	state = RepositoryState({ Change(L"src/a.txt", L'M', L'M'), Change(L"src/b.txt", L'.', L'M') });
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
-	const auto* index = FindGroup(publication.provider, "index");
-	const auto* workingTree = FindGroup(publication.provider, "workingTree");
+	const auto* index = FindGroup(publication.Provider(), "index");
+	const auto* workingTree = FindGroup(publication.Provider(), "workingTree");
 	ASSERT_NE(nullptr, index);
 	ASSERT_NE(nullptr, workingTree);
-	ASSERT_EQ(1U, index->resources.size());
-	ASSERT_EQ(2U, workingTree->resources.size());
+	ASSERT_EQ(1U, index->Resources().size());
+	ASSERT_EQ(2U, workingTree->Resources().size());
 
 	// Staged Changes compares HEAD with the index, under the row's own name.
-	ExpectPublishedDiff(index->resources[0], LR"(C:\repo)",
+	ExpectPublishedDiff(index->Resources()[0], LR"(C:\repo)",
 		InRepository(L"HEAD", L"src/a.txt"), InRepository({}, L"src/a.txt"), L"a.txt (Index)");
 
 	// The unstaged row of that same path compares the **index** with the file on
 	// disk. Comparing against HEAD here would silently fold the staged edit into
 	// the diff and show the user changes they have already staged.
-	ExpectPublishedDiff(workingTree->resources[0], LR"(C:\repo)",
+	ExpectPublishedDiff(workingTree->Resources()[0], LR"(C:\repo)",
 		InRepository({}, L"src/a.txt"), OnDisk(L"src/a.txt"), L"a.txt (Working Tree)");
 
 	// Nothing is staged for the second path, so the same row shape compares
 	// against HEAD instead. One published fact, two different comparisons.
-	ExpectPublishedDiff(workingTree->resources[1], LR"(C:\repo)",
+	ExpectPublishedDiff(workingTree->Resources()[1], LR"(C:\repo)",
 		InRepository(L"HEAD", L"src/b.txt"), OnDisk(L"src/b.txt"), L"b.txt (Working Tree)");
 }
 
 TEST(GitScmPublisher, ARowWithOneSideOpensItAndCarriesUpstreamsOverride)
 {
-	auto state = RepositoryState();
-	state.changes = { Untracked(L"src/new.txt"), Conflicted(L"src/c.txt", L'U', L'U') };
+	auto state = RepositoryState({ Untracked(L"src/new.txt"), Conflicted(L"src/c.txt", L'U', L'U') });
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
-	const auto* workingTree = FindGroup(publication.provider, "workingTree");
-	const auto* merge = FindGroup(publication.provider, "merge");
+	const auto* workingTree = FindGroup(publication.Provider(), "workingTree");
+	const auto* merge = FindGroup(publication.Provider(), "merge");
 	ASSERT_NE(nullptr, workingTree);
 	ASSERT_NE(nullptr, merge);
-	ASSERT_EQ(1U, workingTree->resources.size());
-	ASSERT_EQ(1U, merge->resources.size());
+	ASSERT_EQ(1U, workingTree->Resources().size());
+	ASSERT_EQ(1U, merge->Resources().size());
 
 	// An untracked file has nothing to compare against, so upstream opens it and
 	// leaves `override` undefined.
-	ExpectPublishedOpen(workingTree->resources[0], LR"(C:\repo)",
+	ExpectPublishedOpen(workingTree->Resources()[0], LR"(C:\repo)",
 		OnDisk(L"src/new.txt"), std::nullopt, L"new.txt (Untracked)");
 
 	// A both-modified conflict opens the working-tree file too, but upstream
 	// passes `override: false` there. Absent and `false` are different requests,
 	// so the distinction survives the publication rather than being flattened.
-	ExpectPublishedOpen(merge->resources[0], LR"(C:\repo)",
+	ExpectPublishedOpen(merge->Resources()[0], LR"(C:\repo)",
 		OnDisk(L"src/c.txt"), false, L"c.txt (Working Tree)");
 }
 
@@ -783,15 +826,15 @@ TEST(GitScmPublisher, ARowWhoseComparisonHasNeitherSidePublishesNoCommand)
 	// Both sides deleted the file, so neither of upstream's resolvers names a
 	// text to show. It still publishes a row — the conflict has to be visible
 	// and resolvable — but the row's click has nothing to open.
-	state.changes = { Conflicted(L"src/gone.txt", L'D', L'D') };
+	state = RepositoryState({ Conflicted(L"src/gone.txt", L'D', L'D') });
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
-	const auto* merge = FindGroup(publication.provider, "merge");
+	const auto* merge = FindGroup(publication.Provider(), "merge");
 	ASSERT_NE(nullptr, merge);
-	ASSERT_EQ(1U, merge->resources.size());
-	EXPECT_EQ("Conflict: Both Deleted", merge->resources[0].tooltip);
+	ASSERT_EQ(1U, merge->Resources().size());
+	EXPECT_EQ("Conflict: Both Deleted", merge->Resources()[0].Tooltip());
 	// No command at all, rather than one that would resolve to an empty editor.
-	EXPECT_FALSE(merge->resources[0].command.has_value());
+	EXPECT_FALSE(merge->Resources()[0].Command().has_value());
 }
 
 TEST(GitScmPublisher, ACodeUpstreamListsNowherePublishesNoRow)
@@ -799,26 +842,26 @@ TEST(GitScmPublisher, ACodeUpstreamListsNowherePublishesNoRow)
 	auto state = RepositoryState();
 	// An index `T` and a working-tree `C` are both real porcelain codes that
 	// upstream's switches list nowhere, so each publishes no row at all.
-	state.changes = { Change(L"typechange.txt", L'T', L'T'), Change(L"copied.txt", L'M', L'C') };
+	state = RepositoryState({ Change(L"typechange.txt", L'T', L'T'), Change(L"copied.txt", L'M', L'C') });
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
-	const auto* index = FindGroup(publication.provider, "index");
-	const auto* workingTree = FindGroup(publication.provider, "workingTree");
+	const auto* index = FindGroup(publication.Provider(), "index");
+	const auto* workingTree = FindGroup(publication.Provider(), "workingTree");
 	ASSERT_NE(nullptr, index);
 	ASSERT_NE(nullptr, workingTree);
-	ASSERT_EQ(1U, index->resources.size());
-	ASSERT_EQ(1U, workingTree->resources.size());
-	EXPECT_EQ("Index Modified", index->resources[0].tooltip);
-	EXPECT_EQ("Type Changed", workingTree->resources[0].tooltip);
+	ASSERT_EQ(1U, index->Resources().size());
+	ASSERT_EQ(1U, workingTree->Resources().size());
+	EXPECT_EQ("Index Modified", index->Resources()[0].Tooltip());
+	EXPECT_EQ("Type Changed", workingTree->Resources()[0].Tooltip());
 
 	// Two files, two rows, two badges, and two operands: a row that was never
 	// published must not leave an operand a menu could act on.
-	ASSERT_TRUE(publication.provider.count.has_value());
-	EXPECT_EQ(2, *publication.provider.count);
-	EXPECT_EQ(2U, publication.decorations.size());
-	EXPECT_EQ(2U, publication.operands.size());
-	for (const auto& operand : publication.operands) {
-		EXPECT_NE(EGitResourceGroup::Untracked, operand.resource.group);
+	ASSERT_TRUE(publication.Provider().Count().has_value());
+	EXPECT_EQ(2, *publication.Provider().Count());
+	EXPECT_EQ(2U, publication.Decorations().size());
+	EXPECT_EQ(2U, publication.Operands().size());
+	for (const auto& operand : publication.Operands()) {
+		EXPECT_NE(EGitResourceGroup::Untracked, operand.Resource().Group());
 	}
 }
 
@@ -827,43 +870,39 @@ TEST(GitScmPublisher, EncodesDirtinessInTheCheckoutIconNotTheBranchName)
 	auto state = RepositoryState();
 	EXPECT_EQ("$(git-branch)", GitCheckoutStatusIcon(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Change(L"a.txt", L'.', L'M') };
+	state = RepositoryState({ Change(L"a.txt", L'.', L'M') });
 	EXPECT_EQ("$(git-branch-changes)", GitCheckoutStatusIcon(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Change(L"a.txt", L'M', L'.') };
+	state = RepositoryState({ Change(L"a.txt", L'M', L'.') });
 	EXPECT_EQ("$(git-branch-staged-changes)", GitCheckoutStatusIcon(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Conflicted(L"a.txt", L'U', L'U') };
+	state = RepositoryState({ Conflicted(L"a.txt", L'U', L'U') });
 	EXPECT_EQ("$(git-branch-conflicts)", GitCheckoutStatusIcon(state, EUntrackedChangesPolicy::Mixed));
 
-	auto detached = RepositoryState();
-	detached.branch.clear();
+	const GitScmState detached{ true, {}, {}, L"origin/master", 0, 0, {} };
 	EXPECT_EQ("$(git-commit)", GitCheckoutStatusIcon(detached, EUntrackedChangesPolicy::Mixed));
 
 	const auto checkout = BuildCheckoutStatusBarCommand(RepositoryState(), EUntrackedChangesPolicy::Mixed);
-	EXPECT_EQ("git.checkout", checkout.command);
-	EXPECT_EQ("$(git-branch) master", checkout.title);
+	EXPECT_EQ("git.checkout", checkout.Id());
+	EXPECT_EQ("$(git-branch) master", checkout.Title());
 }
 
 TEST(GitScmPublisher, PublishesTheSyncCommandTheWayUpstreamDoes)
 {
-	auto noUpstream = RepositoryState();
-	noUpstream.upstream.clear();
+	const GitScmState noUpstream{ true, L"master", {}, {}, 0, 0, {} };
 	const auto publish = BuildSyncStatusBarCommand(noUpstream);
-	EXPECT_EQ("git.publish", publish.command);
-	EXPECT_EQ("$(cloud-upload) Publish Branch", publish.title);
+	EXPECT_EQ("git.publish", publish.Id());
+	EXPECT_EQ("$(cloud-upload) Publish Branch", publish.Title());
 
 	const auto synced = BuildSyncStatusBarCommand(RepositoryState());
-	EXPECT_EQ("git.sync", synced.command);
-	EXPECT_EQ("$(sync)", synced.title);
+	EXPECT_EQ("git.sync", synced.Id());
+	EXPECT_EQ("$(sync)", synced.Title());
 
-	auto diverged = RepositoryState();
-	diverged.ahead = 2;
-	diverged.behind = 3;
+	const auto diverged = RepositoryState({}, 2, 3);
 	const auto counts = BuildSyncStatusBarCommand(diverged);
-	EXPECT_EQ("git.sync", counts.command);
-	EXPECT_NE(std::string::npos, counts.title.find("3"));
-	EXPECT_NE(std::string::npos, counts.title.find("2"));
+	EXPECT_EQ("git.sync", counts.Id());
+	EXPECT_NE(std::string::npos, counts.Title().find("3"));
+	EXPECT_NE(std::string::npos, counts.Title().find("2"));
 }
 
 TEST(GitScmModel, ParsesTheObjectNameAndTheDetachedHead)
@@ -871,17 +910,17 @@ TEST(GitScmModel, ParsesTheObjectNameAndTheDetachedHead)
 	const std::string detached = "# branch.oid 1234567890abcdef1234567890abcdef12345678\0"
 		"# branch.head (detached)\0"s;
 	const auto state = ParsePorcelainV2(detached);
-	EXPECT_TRUE(state.repository);
+	EXPECT_TRUE(state.IsRepository());
 	// `(detached)` is not a branch name. Storing it would invent a branch, and
 	// the short object name is what names HEAD in that state.
-	EXPECT_TRUE(state.branch.empty());
-	EXPECT_EQ(L"1234567890abcdef1234567890abcdef12345678", state.commit);
+	EXPECT_TRUE(state.Branch().empty());
+	EXPECT_EQ(L"1234567890abcdef1234567890abcdef12345678", state.Commit());
 
 	// `(initial)` is upstream's undefined `HEAD.commit`, not an object name.
 	const auto unborn = ParsePorcelainV2("# branch.oid (initial)\0# branch.head master\0"s);
-	EXPECT_TRUE(unborn.repository);
-	EXPECT_EQ(L"master", unborn.branch);
-	EXPECT_TRUE(unborn.commit.empty());
+	EXPECT_TRUE(unborn.IsRepository());
+	EXPECT_EQ(L"master", unborn.Branch());
+	EXPECT_TRUE(unborn.Commit().empty());
 }
 
 TEST(GitScmPublisher, NamesHeadTheWayUpstreamsHeadShortNameDoes)
@@ -894,27 +933,23 @@ TEST(GitScmPublisher, NamesHeadTheWayUpstreamsHeadShortNameDoes)
 	// governs only the Quick Pick's descriptions, so the two lengths differ on
 	// purpose and unifying them would move the status bar off VS Code by one
 	// character.
-	auto detached = RepositoryState();
-	detached.branch.clear();
-	detached.commit = L"1234567890abcdef";
+	const GitScmState detached{ true, {}, L"1234567890abcdef", L"origin/master", 0, 0, {} };
 	EXPECT_EQ("12345678", GitHeadShortName(detached));
 	EXPECT_EQ(7, kGitCommitShortHashLength);
 
 	// A short object name is never padded; a repository whose HEAD names
 	// nothing at all has no short name rather than a placeholder one.
-	auto shortCommit = detached;
-	shortCommit.commit = L"1234";
+	const GitScmState shortCommit{ true, {}, L"1234", L"origin/master", 0, 0, {} };
 	EXPECT_EQ("1234", GitHeadShortName(shortCommit));
-	auto unborn = detached;
-	unborn.commit.clear();
+	const GitScmState unborn{ true, {}, {}, L"origin/master", 0, 0, {} };
 	EXPECT_TRUE(GitHeadShortName(unborn).empty());
 	EXPECT_TRUE(GitHeadLabel(unborn, EUntrackedChangesPolicy::Mixed).empty());
 
 	// An unborn detached HEAD has no label to click, so the status item names
 	// HEAD rather than rendering an empty, unclickable gap.
 	const auto command = BuildCheckoutStatusBarCommand(unborn, EUntrackedChangesPolicy::Mixed);
-	EXPECT_EQ("$(git-commit) HEAD", command.title);
-	EXPECT_EQ("HEAD, Checkout Branch/Tag...", command.tooltip);
+	EXPECT_EQ("$(git-commit) HEAD", command.Title());
+	EXPECT_EQ("HEAD, Checkout Branch/Tag...", command.Tooltip());
 }
 
 TEST(GitScmPublisher, AppendsUpstreamsHeadLabelMarkers)
@@ -924,88 +959,82 @@ TEST(GitScmPublisher, AppendsUpstreamsHeadLabelMarkers)
 	auto state = RepositoryState();
 	EXPECT_EQ("master", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Change(L"a.txt", L'.', L'M') };
+	state = RepositoryState({ Change(L"a.txt", L'.', L'M') });
 	EXPECT_EQ("master*", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Change(L"a.txt", L'M', L'.') };
+	state = RepositoryState({ Change(L"a.txt", L'M', L'.') });
 	EXPECT_EQ("master+", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 
 	// Upstream's order is `*`, then `+`, then `!`, and one path with both staged
 	// and unstaged edits genuinely earns the first two at once.
-	state.changes = { Change(L"a.txt", L'M', L'M') };
+	state = RepositoryState({ Change(L"a.txt", L'M', L'M') });
 	EXPECT_EQ("master*+", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Conflicted(L"a.txt", L'U', L'U') };
+	state = RepositoryState({ Conflicted(L"a.txt", L'U', L'U') });
 	EXPECT_EQ("master!", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 
-	state.changes = { Change(L"a.txt", L'M', L'M'), Conflicted(L"b.txt", L'U', L'U') };
+	state = RepositoryState({ Change(L"a.txt", L'M', L'M'), Conflicted(L"b.txt", L'U', L'U') });
 	EXPECT_EQ("master*+!", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 
 	// The markers read the classified groups, not the raw status columns, so an
 	// untracked file follows `git.untrackedChanges` exactly as the groups do.
-	state.changes = { Untracked(L"new.txt") };
+	state = RepositoryState({ Untracked(L"new.txt") });
 	EXPECT_EQ("master*", GitHeadLabel(state, EUntrackedChangesPolicy::Mixed));
 	EXPECT_EQ("master", GitHeadLabel(state, EUntrackedChangesPolicy::Hidden));
 
 	// The whole label is what the status item's tooltip names.
 	const auto command = BuildCheckoutStatusBarCommand(state, EUntrackedChangesPolicy::Mixed);
-	EXPECT_EQ("$(git-branch-changes) master*", command.title);
-	EXPECT_EQ("master*, Checkout Branch/Tag...", command.tooltip);
+	EXPECT_EQ("$(git-branch-changes) master*", command.Title());
+	EXPECT_EQ("master*, Checkout Branch/Tag...", command.Tooltip());
 }
 
 TEST(GitScmPublisher, GivesTheSyncItemUpstreamsPerStateTooltip)
 {
-	auto noUpstream = RepositoryState();
-	noUpstream.upstream.clear();
-	EXPECT_EQ("Publish Branch", BuildSyncStatusBarCommand(noUpstream).tooltip);
+	const GitScmState noUpstream{ true, L"master", {}, {}, 0, 0, {} };
+	EXPECT_EQ("Publish Branch", BuildSyncStatusBarCommand(noUpstream).Tooltip());
 
-	EXPECT_EQ("Synchronize Changes", BuildSyncStatusBarCommand(RepositoryState()).tooltip);
+	EXPECT_EQ("Synchronize Changes", BuildSyncStatusBarCommand(RepositoryState()).Tooltip());
 
-	auto behind = RepositoryState();
-	behind.behind = 3;
-	EXPECT_EQ("Pull 3 commits from origin/master", BuildSyncStatusBarCommand(behind).tooltip);
+	const auto behind = RepositoryState({}, 0, 3);
+	EXPECT_EQ("Pull 3 commits from origin/master", BuildSyncStatusBarCommand(behind).Tooltip());
 
-	auto ahead = RepositoryState();
-	ahead.ahead = 2;
-	EXPECT_EQ("Push 2 commits to origin/master", BuildSyncStatusBarCommand(ahead).tooltip);
+	const auto ahead = RepositoryState({}, 2, 0);
+	EXPECT_EQ("Push 2 commits to origin/master", BuildSyncStatusBarCommand(ahead).Tooltip());
 
-	auto diverged = RepositoryState();
-	diverged.ahead = 2;
-	diverged.behind = 3;
+	const auto diverged = RepositoryState({}, 2, 3);
 	EXPECT_EQ("Pull 3 and push 2 commits between origin/master",
-		BuildSyncStatusBarCommand(diverged).tooltip);
+		BuildSyncStatusBarCommand(diverged).Tooltip());
 	// Behind is rendered first in the title too, so the arrows and the sentence
 	// cannot disagree about which number is which.
-	EXPECT_EQ("$(sync) 3\xe2\x86\x93 2\xe2\x86\x91", BuildSyncStatusBarCommand(diverged).title);
+	EXPECT_EQ("$(sync) 3\xe2\x86\x93 2\xe2\x86\x91", BuildSyncStatusBarCommand(diverged).Title());
 }
 
 TEST(GitScmPublisher, BuildsUpstreamIdentitiesGroupsAndCount)
 {
-	auto state = RepositoryState();
-	state.changes = {
+	auto state = RepositoryState({
 		Conflicted(L"conflict.txt", L'U', L'U'),
 		Change(L"both.txt", L'M', L'M'),
 		Untracked(L"new.txt"),
-	};
+	});
 
 	const auto publication = BuildGitPublication(Owner(), L"C:\\repo\\project", state);
-	const auto& provider = publication.provider;
-	EXPECT_EQ("git", provider.id);
+	const auto& provider = publication.Provider();
+	EXPECT_EQ("git", provider.Id());
 	// `label` is the source-control system, `name` is this repository. The
 	// repository row renders `name` and puts `label` in its title, so conflating
 	// the two would make the row read `Git` for every repository at once.
-	EXPECT_EQ("Git", provider.label);
-	EXPECT_EQ("project", provider.name);
+	EXPECT_EQ("Git", provider.Label());
+	EXPECT_EQ("project", provider.RepositoryName());
 	EXPECT_EQ("project", provider.Name());
-	ASSERT_TRUE(provider.rootUri.has_value());
-	ASSERT_TRUE(provider.acceptInputCommand.has_value());
-	EXPECT_EQ("git.commit", provider.acceptInputCommand->command);
-	ASSERT_EQ(2U, provider.statusBarCommands.size());
-	EXPECT_EQ("git.checkout", provider.statusBarCommands[0].command);
+	ASSERT_TRUE(provider.RootUri().has_value());
+	ASSERT_TRUE(provider.AcceptInputCommand().has_value());
+	EXPECT_EQ("git.commit", provider.AcceptInputCommand()->Id());
+	ASSERT_EQ(2U, provider.StatusBarCommands().size());
+	EXPECT_EQ("git.checkout", provider.StatusBarCommands()[0].Id());
 	// `updateInputBoxPlaceholder` names the branch in double quotes; the quotes
 	// are what separate the branch from the surrounding sentence when a branch
 	// name contains a space.
-	EXPECT_EQ("Message (Ctrl+Enter to commit on \"master\")", provider.inputBox.placeholder);
+	EXPECT_EQ("Message (Ctrl+Enter to commit on \"master\")", provider.InputBox().Placeholder());
 
 	const GitDiffTextResolver localized = [](std::string_view key, std::wstring_view argument) {
 		if (key != "GitCommitMessageOnBranch") return std::wstring{};
@@ -1013,74 +1042,188 @@ TEST(GitScmPublisher, BuildsUpstreamIdentitiesGroupsAndCount)
 	};
 	const auto localizedPublication = BuildGitPublication(Owner(), L"C:\\repo\\project", state,
 		EUntrackedChangesPolicy::Mixed, localized);
-	EXPECT_EQ("Localized commit on master", localizedPublication.provider.inputBox.placeholder);
+	EXPECT_EQ("Localized commit on master", localizedPublication.Provider().InputBox().Placeholder());
 
 	// Upstream declaration order, so the SCM view renders the groups in the
 	// order a VS Code user already knows.
-	ASSERT_EQ(4U, provider.groups.size());
-	EXPECT_EQ("merge", provider.groups[0].id);
-	EXPECT_EQ("index", provider.groups[1].id);
-	EXPECT_EQ("workingTree", provider.groups[2].id);
-	EXPECT_EQ("untracked", provider.groups[3].id);
-	EXPECT_EQ("Staged Changes", provider.groups[1].label);
-	EXPECT_TRUE(provider.groups[0].hideWhenEmpty);
-	EXPECT_TRUE(provider.groups[3].hideWhenEmpty);
-	EXPECT_FALSE(provider.groups[2].hideWhenEmpty);
+	ASSERT_EQ(4U, provider.Groups().size());
+	EXPECT_EQ("merge", provider.Groups()[0].Id());
+	EXPECT_EQ("index", provider.Groups()[1].Id());
+	EXPECT_EQ("workingTree", provider.Groups()[2].Id());
+	EXPECT_EQ("untracked", provider.Groups()[3].Id());
+	EXPECT_EQ("Staged Changes", provider.Groups()[1].Label());
+	EXPECT_TRUE(provider.Groups()[0].HideWhenEmpty());
+	EXPECT_TRUE(provider.Groups()[3].HideWhenEmpty());
+	EXPECT_FALSE(provider.Groups()[2].HideWhenEmpty());
 
-	ASSERT_EQ(1U, FindGroup(provider, "merge")->resources.size());
-	ASSERT_EQ(1U, FindGroup(provider, "index")->resources.size());
+	ASSERT_EQ(1U, FindGroup(provider, "merge")->Resources().size());
+	ASSERT_EQ(1U, FindGroup(provider, "index")->Resources().size());
 	// `both.txt` staged and unstaged, plus the untracked file under the default
 	// mixed policy.
-	ASSERT_EQ(2U, FindGroup(provider, "workingTree")->resources.size());
-	EXPECT_TRUE(FindGroup(provider, "untracked")->resources.empty());
+	ASSERT_EQ(2U, FindGroup(provider, "workingTree")->Resources().size());
+	EXPECT_TRUE(FindGroup(provider, "untracked")->Resources().empty());
 
 	// The badge count is resources, not files: `both.txt` really is two rows.
-	ASSERT_TRUE(provider.count.has_value());
-	EXPECT_EQ(4, *provider.count);
+	ASSERT_TRUE(provider.Count().has_value());
+	EXPECT_EQ(4, *provider.Count());
 	// Decorations are the opposite: the side table is keyed by resource URI, so
 	// `both.txt` contributes one badge even though it occupies two rows. Three
 	// files, four resources — asserting both is what keeps the two counts from
 	// being quietly conflated.
-	EXPECT_EQ(3U, publication.decorations.size());
-	EXPECT_TRUE(publication.rejectedPaths.empty());
+	EXPECT_EQ(3U, publication.Decorations().size());
+	EXPECT_TRUE(publication.RejectedPaths().empty());
+
+	// Validate the publication at the receiving boundary as well. Rejecting a
+	// replacement must preserve the existing groups, revision and notifications.
+	SourceControlService service({ .maximumProviders = 1, .maximumGroupsPerProvider = 4 });
+	std::vector<ScmServiceChange> deliveries;
+	auto observed = service.Observe([&](const ScmServiceChange& change) {
+		EXPECT_EQ(change.Revision(), service.Snapshot().Revision());
+		deliveries.push_back(change);
+	});
+	ASSERT_TRUE(observed);
+	const auto created = service.CreateProvider({ provider });
+	ASSERT_TRUE(created.Succeeded());
+	const auto renamedGroup = [](const ScmResourceGroupState& group, std::string id, std::string label) {
+		return ScmResourceGroupState{ group.Owner(), group.ProviderHandle(), std::move(id),
+			std::move(label), group.HideWhenEmpty(), group.ContextValue(), group.Resources() };
+	};
+	auto duplicate = provider;
+	auto groups = provider.Groups();
+	groups.back() = renamedGroup(groups.back(), groups.front().Id(), groups.back().Label());
+	duplicate.ReplaceGroups(std::move(groups), provider.Count());
+	EXPECT_EQ(EScmOperationStatus::InvalidPayload, service.CreateProvider({ duplicate }).status);
+	const auto extra = renamedGroup(provider.Groups().back(), "extra", provider.Groups().back().Label());
+	EXPECT_EQ(EScmOperationStatus::GroupLimitExceeded, service.CreateGroup({ extra }).status);
+	const auto unchanged = service.Snapshot();
+	EXPECT_EQ(created.revision, unchanged.Revision());
+	ASSERT_EQ(1u, deliveries.size());
+	ASSERT_EQ(1u, unchanged.Providers().size());
+	ASSERT_NE(nullptr, FindGroup(unchanged.Providers().front(), "untracked"));
+
+	// At capacity an existing group is still replaceable. A failed edit must
+	// not expose the valid subset of a request or spend a revision.
+	const auto replacement = renamedGroup(provider.Groups()[2], provider.Groups()[2].Id(), "Replaced");
+	const auto replay = service.CreateGroup({ replacement });
+	EXPECT_EQ(EScmOperationStatus::Replayed, replay.status);
+	EXPECT_EQ(created.revision + 1, replay.revision);
+	EXPECT_EQ(EScmOperationStatus::InvalidPayload, service.UpdateGroup({
+		.owner = provider.Owner(), .providerHandle = provider.Handle(), .groupId = replacement.Id(),
+		.label = "Rejected", .contextValue = std::string(513, 'x'),
+	}).status);
+	const auto after = service.Snapshot();
+	EXPECT_EQ(replay.revision, after.Revision());
+	ASSERT_EQ(1u, after.Providers().size());
+	const auto* replaced = FindGroup(after.Providers().front(), "workingTree");
+	ASSERT_NE(nullptr, replaced);
+	EXPECT_EQ("Replaced", replaced->Label());
+	EXPECT_EQ(2u, replaced->Resources().size());
+	ASSERT_EQ(2u, deliveries.size());
+	EXPECT_EQ(EScmChangeKind::GroupUpdated, deliveries.back().Kind());
+	EXPECT_EQ(replacement.Id(), deliveries.back().GroupId());
+	EXPECT_EQ(provider.Handle(), deliveries.back().ProviderHandle());
+
+	ASSERT_TRUE(service.UpdateInputBox({ .owner = provider.Owner(), .handle = provider.Handle(),
+		.inputBox = { "draft", "Compose", true, true }, .global = true }).Succeeded());
+	const auto withDraft = service.Snapshot();
+	ASSERT_TRUE(withDraft.GlobalInput());
+	EXPECT_EQ(provider.Handle(), withDraft.GlobalInput()->Handle());
+	EXPECT_EQ(provider.Owner(), withDraft.GlobalInput()->Owner());
+	EXPECT_EQ("draft", withDraft.GlobalInput()->InputBox().Value());
+	EXPECT_EQ("Compose", withDraft.GlobalInput()->InputBox().Placeholder());
+	EXPECT_EQ(EScmOperationStatus::InvalidPayload, service.UpdateProvider({
+		.owner = provider.Owner(), .handle = provider.Handle(), .label = "Rejected",
+		.inputBox = ScmInputBoxState{ "superseded", std::string(513, 'x'), true, false },
+	}).status);
+	const auto rejected = service.Snapshot();
+	EXPECT_EQ(withDraft.Revision(), rejected.Revision());
+	ASSERT_EQ(1u, rejected.Providers().size());
+	EXPECT_EQ(provider.Label(), rejected.Providers().front().Label());
+	EXPECT_EQ(provider.InputBox(), rejected.Providers().front().InputBox());
+	ASSERT_TRUE(rejected.GlobalInput());
+	EXPECT_EQ(withDraft.GlobalInput()->InputBox(), rejected.GlobalInput()->InputBox());
+
+	ASSERT_TRUE(service.DisposeOwner(provider.Owner()).Succeeded());
+	EXPECT_FALSE(service.Snapshot().GlobalInput());
+	EXPECT_TRUE(service.Snapshot().Providers().empty());
+	EXPECT_EQ(EScmOperationStatus::NotApplicable, service.DisposeAll().status);
+	ASSERT_EQ(4u, deliveries.size());
+	EXPECT_EQ(EScmChangeKind::OwnerDisposed, deliveries.back().Kind());
 }
 
 TEST(GitScmPublisher, PublishesReplacesAndRetractsOneProvider)
 {
-	SourceControlService service;
+	std::vector<EScmChangeKind> published;
+	std::vector<EScmChangeKind> acquired;
+	ScmServiceSubscription firstBatch;
+	ScmServiceSubscription retained;
+	SourceControlService service(SourceControlServiceLimits{ .maximumSubscriptions = 2 });
 	GitScmPublisher publisher(&service, Owner());
+	EXPECT_FALSE(service.Observe({}));
+	retained = service.Observe([&](const ScmServiceChange& change) {
+		firstBatch.reset();
+		EXPECT_EQ(change.Revision(), service.Snapshot().Revision());
+		published.push_back(change.Kind());
+		throw std::runtime_error("projection failure");
+	});
+	ASSERT_TRUE(retained);
+	firstBatch = service.Observe([&](const ScmServiceChange& change) { acquired.push_back(change.Kind()); });
+	ASSERT_TRUE(firstBatch);
+	// Rejection releases the final capture, which may reenter the model.
+	bool released{};
+	auto capture = std::shared_ptr<void>(nullptr, [&](void*) { released = !service.Snapshot().Stopped(); });
+	EXPECT_FALSE(service.Observe([capture = std::move(capture)](const auto&) {}));
+	EXPECT_TRUE(released);
 
-	auto state = RepositoryState();
-	state.changes = { Change(L"a.txt", L'.', L'M') };
+	auto state = RepositoryState({ Change(L"a.txt", L'.', L'M') });
 	const auto first = publisher.Publish(L"C:\\repo\\project", state);
 	EXPECT_TRUE(first == EScmOperationStatus::Succeeded || first == EScmOperationStatus::Replayed);
 	EXPECT_TRUE(publisher.HasProvider());
+	EXPECT_FALSE(firstBatch);
+	EXPECT_EQ((std::vector{ EScmChangeKind::ProviderCreated }), acquired);
+
+	// A single observer that cannot be copied into a delivery batch must not
+	// discard the other acquired observers or roll back a published revision.
+	struct BrokenProjection final {
+		BrokenProjection() = default;
+		BrokenProjection(BrokenProjection&&) noexcept = default;
+		BrokenProjection(const BrokenProjection&) { throw std::runtime_error("observer copy failed"); }
+		void operator()(const ScmServiceChange&) const { ADD_FAILURE() << "copy failure must isolate this observer"; }
+	};
+	auto broken = service.Observe(BrokenProjection{});
+	ASSERT_TRUE(broken);
 
 	auto snapshot = service.Snapshot();
-	ASSERT_EQ(1U, snapshot.providers.size());
-	EXPECT_EQ("git", snapshot.providers[0].id);
-	ASSERT_EQ(1U, FindGroup(snapshot.providers[0], "workingTree")->resources.size());
+	ASSERT_EQ(1U, snapshot.Providers().size());
+	EXPECT_EQ("git", snapshot.Providers()[0].Id());
+	ASSERT_EQ(1U, FindGroup(snapshot.Providers()[0], "workingTree")->Resources().size());
 
 	// A second publication must replace the provider rather than register a
 	// second one, so the view never sees the same repository twice.
-	state.changes.push_back(Change(L"b.txt", L'.', L'M'));
+	state = RepositoryState({ Change(L"a.txt", L'.', L'M'), Change(L"b.txt", L'.', L'M') });
 	EXPECT_TRUE(publisher.Publish(L"C:\\repo\\project", state) != EScmOperationStatus::InvalidProvider);
 	snapshot = service.Snapshot();
-	ASSERT_EQ(1U, snapshot.providers.size());
-	EXPECT_EQ(2U, FindGroup(snapshot.providers[0], "workingTree")->resources.size());
+	ASSERT_EQ(1U, snapshot.Providers().size());
+	EXPECT_EQ(2U, FindGroup(snapshot.Providers()[0], "workingTree")->Resources().size());
 
 	// An unchanged refresh must not spend a service revision.
-	const auto revision = snapshot.revision;
+	const auto revision = snapshot.Revision();
 	EXPECT_EQ(EScmOperationStatus::Replayed, publisher.Publish(L"C:\\repo\\project", state));
-	EXPECT_EQ(revision, service.Snapshot().revision);
+	EXPECT_EQ(revision, service.Snapshot().Revision());
 
 	EXPECT_EQ(EScmOperationStatus::Succeeded, publisher.Retract());
 	EXPECT_FALSE(publisher.HasProvider());
-	EXPECT_TRUE(service.Snapshot().providers.empty());
+	EXPECT_TRUE(service.Snapshot().Providers().empty());
 
 	// Retract is idempotent: a torn-down repository must not fail on a second
 	// teardown path reaching the same publisher.
 	EXPECT_EQ(EScmOperationStatus::NotApplicable, publisher.Retract());
+	EXPECT_EQ((std::vector{ EScmChangeKind::ProviderCreated, EScmChangeKind::ProviderUpdated,
+		EScmChangeKind::ProviderDisposed }), published);
+	EXPECT_EQ(1U, acquired.size());
+	EXPECT_TRUE(service.Stop().Succeeded());
+	EXPECT_FALSE(service.Observe([](const auto&) {}));
+	// The retained handle will be destroyed after the service.
 }
 
 TEST(GitScmPublisher, WithoutAServiceEveryOperationIsNotApplicable)
@@ -1113,7 +1256,7 @@ constexpr const char* kCommitD = "4444444444444444444444444444444444444444";
 const GitCheckoutItem* FindByRefName(const std::vector<GitCheckoutItem>& items, const wchar_t* refName)
 {
 	const auto found = std::find_if(items.begin(), items.end(), [refName](const GitCheckoutItem& item) {
-		return item.kind == EGitCheckoutItemKind::Ref && item.refName == refName;
+		return item.Kind() == EGitCheckoutItemKind::Ref && item.RefName() == refName;
 	});
 	return found == items.end() ? nullptr : &*found;
 }
@@ -1147,25 +1290,25 @@ TEST(GitRefModel, ParsesHeadsRemoteHeadsAndTags)
 	const auto refs = ParseForEachRef(output);
 	ASSERT_EQ(3U, refs.size());
 
-	EXPECT_EQ(EGitRefKind::Head, refs[0].kind);
-	EXPECT_EQ(L"main", refs[0].name);
-	EXPECT_EQ(L"1111111111111111111111111111111111111111", refs[0].commit);
-	EXPECT_TRUE(refs[0].remote.empty());
+	EXPECT_EQ(EGitRefKind::Head, refs[0].Kind());
+	EXPECT_EQ(L"main", refs[0].Name());
+	EXPECT_EQ(L"1111111111111111111111111111111111111111", refs[0].Commit());
+	EXPECT_TRUE(refs[0].Remote().empty());
 
 	// The remote is captured separately even though the name still carries it,
 	// because a checkout needs the remote to find the tracking branch.
-	EXPECT_EQ(EGitRefKind::RemoteHead, refs[1].kind);
-	EXPECT_EQ(L"origin/main", refs[1].name);
-	EXPECT_EQ(L"origin", refs[1].remote);
+	EXPECT_EQ(EGitRefKind::RemoteHead, refs[1].Kind());
+	EXPECT_EQ(L"origin/main", refs[1].Name());
+	EXPECT_EQ(L"origin", refs[1].Remote());
 
-	EXPECT_EQ(EGitRefKind::Tag, refs[2].kind);
-	EXPECT_EQ(L"v1.0.0", refs[2].name);
-	EXPECT_EQ(L"4444444444444444444444444444444444444444", refs[2].commit);
+	EXPECT_EQ(EGitRefKind::Tag, refs[2].Kind());
+	EXPECT_EQ(L"v1.0.0", refs[2].Name());
+	EXPECT_EQ(L"4444444444444444444444444444444444444444", refs[2].Commit());
 
 	// A lightweight tag has no dereferenced object and keeps its own name.
 	const auto lightweight = ParseForEachRef(RefLine("refs/tags/v0.9", kCommitC));
 	ASSERT_EQ(1U, lightweight.size());
-	EXPECT_EQ(L"3333333333333333333333333333333333333333", lightweight[0].commit);
+	EXPECT_EQ(L"3333333333333333333333333333333333333333", lightweight[0].Commit());
 }
 
 TEST(GitRefModel, SkipsLinesUpstreamWouldNotMatch)
@@ -1187,7 +1330,7 @@ TEST(GitRefModel, SkipsLinesUpstreamWouldNotMatch)
 
 	const auto refs = ParseForEachRef(output);
 	ASSERT_EQ(1U, refs.size());
-	EXPECT_EQ(L"good", refs[0].name);
+	EXPECT_EQ(L"good", refs[0].Name());
 
 	EXPECT_TRUE(ParseForEachRef("").empty());
 }
@@ -1206,30 +1349,30 @@ TEST(GitRefModel, BuildsCheckoutQuickPickInUpstreamOrder)
 	// With nothing typed the three command rows lead, because they are the
 	// actions the user cannot reach by typing a branch name.
 	ASSERT_EQ(9U, items.size());
-	EXPECT_EQ(EGitCheckoutItemKind::CreateBranch, items[0].kind);
-	EXPECT_EQ(L"$(plus) Create new branch...", items[0].label);
-	EXPECT_EQ(EGitCheckoutItemKind::CreateBranchFrom, items[1].kind);
-	EXPECT_EQ(L"$(plus) Create new branch from...", items[1].label);
-	EXPECT_EQ(EGitCheckoutItemKind::CheckoutDetached, items[2].kind);
-	EXPECT_EQ(L"$(debug-disconnect) Checkout detached...", items[2].label);
+	EXPECT_EQ(EGitCheckoutItemKind::CreateBranch, items[0].Kind());
+	EXPECT_EQ(L"$(plus) Create new branch...", items[0].Label());
+	EXPECT_EQ(EGitCheckoutItemKind::CreateBranchFrom, items[1].Kind());
+	EXPECT_EQ(L"$(plus) Create new branch from...", items[1].Label());
+	EXPECT_EQ(EGitCheckoutItemKind::CheckoutDetached, items[2].Kind());
+	EXPECT_EQ(L"$(debug-disconnect) Checkout detached...", items[2].Label());
 
 	// Each non-empty group is introduced by its own separator, in the order
 	// local, remote, tags.
-	EXPECT_EQ(EGitCheckoutItemKind::Separator, items[3].kind);
-	EXPECT_EQ(L"branches", items[3].label);
-	EXPECT_EQ(L"$(git-branch) main", items[4].label);
-	EXPECT_EQ(L"1111111", items[4].description);
+	EXPECT_EQ(EGitCheckoutItemKind::Separator, items[3].Kind());
+	EXPECT_EQ(L"branches", items[3].Label());
+	EXPECT_EQ(L"$(git-branch) main", items[4].Label());
+	EXPECT_EQ(L"1111111", items[4].Description());
 
-	EXPECT_EQ(EGitCheckoutItemKind::Separator, items[5].kind);
-	EXPECT_EQ(L"remote branches", items[5].label);
-	EXPECT_EQ(L"$(cloud) origin/main", items[6].label);
-	EXPECT_EQ(L"Remote branch at 2222222", items[6].description);
-	EXPECT_EQ(L"origin", items[6].remote);
+	EXPECT_EQ(EGitCheckoutItemKind::Separator, items[5].Kind());
+	EXPECT_EQ(L"remote branches", items[5].Label());
+	EXPECT_EQ(L"$(cloud) origin/main", items[6].Label());
+	EXPECT_EQ(L"Remote branch at 2222222", items[6].Description());
+	EXPECT_EQ(L"origin", items[6].Remote());
 
-	EXPECT_EQ(EGitCheckoutItemKind::Separator, items[7].kind);
-	EXPECT_EQ(L"tags", items[7].label);
-	EXPECT_EQ(L"$(tag) v1.0.0", items[8].label);
-	EXPECT_EQ(L"Tag at 3333333", items[8].description);
+	EXPECT_EQ(EGitCheckoutItemKind::Separator, items[7].Kind());
+	EXPECT_EQ(L"tags", items[7].Label());
+	EXPECT_EQ(L"$(tag) v1.0.0", items[8].Label());
+	EXPECT_EQ(L"Tag at 3333333", items[8].Description());
 
 	EXPECT_EQ(nullptr, FindByRefName(items, L"origin/HEAD"));
 	EXPECT_EQ(L"Select a branch or tag to checkout", CheckoutPlaceholder(false));
@@ -1242,20 +1385,20 @@ TEST(GitRefModel, MovesCommandsBelowTheRefsOnceAFilterIsTyped)
 
 	const auto filtered = BuildCheckoutItems(refs, /*detached*/ false, /*filterIsEmpty*/ false);
 	ASSERT_EQ(6U, filtered.size());
-	EXPECT_EQ(EGitCheckoutItemKind::Separator, filtered[0].kind);
-	EXPECT_EQ(EGitCheckoutItemKind::Ref, filtered[1].kind);
+	EXPECT_EQ(EGitCheckoutItemKind::Separator, filtered[0].Kind());
+	EXPECT_EQ(EGitCheckoutItemKind::Ref, filtered[1].Kind());
 	// A blank separator, not a labelled group header, is what upstream inserts
 	// between the matched refs and the commands.
-	EXPECT_EQ(EGitCheckoutItemKind::Separator, filtered[2].kind);
-	EXPECT_TRUE(filtered[2].label.empty());
-	EXPECT_EQ(EGitCheckoutItemKind::CreateBranch, filtered[3].kind);
-	EXPECT_EQ(EGitCheckoutItemKind::CheckoutDetached, filtered[5].kind);
+	EXPECT_EQ(EGitCheckoutItemKind::Separator, filtered[2].Kind());
+	EXPECT_TRUE(filtered[2].Label().empty());
+	EXPECT_EQ(EGitCheckoutItemKind::CreateBranch, filtered[3].Kind());
+	EXPECT_EQ(EGitCheckoutItemKind::CheckoutDetached, filtered[5].Kind());
 
 	// An empty repository still offers the commands, and offers them alone:
 	// there is no group to put before or after them.
 	const auto empty = BuildCheckoutItems({}, false, false);
 	ASSERT_EQ(3U, empty.size());
-	EXPECT_EQ(EGitCheckoutItemKind::CreateBranch, empty[0].kind);
+	EXPECT_EQ(EGitCheckoutItemKind::CreateBranch, empty[0].Kind());
 }
 
 TEST(GitRefModel, DetachedCheckoutDropsTagsCommandsAndKeepsOriginHead)
@@ -1271,9 +1414,9 @@ TEST(GitRefModel, DetachedCheckoutDropsTagsCommandsAndKeepsOriginHead)
 	// picker drops the tag group instead of duplicating it.
 	EXPECT_EQ(nullptr, FindByRefName(items, L"v1.0.0"));
 	EXPECT_TRUE(std::none_of(items.begin(), items.end(), [](const GitCheckoutItem& item) {
-		return item.kind == EGitCheckoutItemKind::CreateBranch
-			|| item.kind == EGitCheckoutItemKind::CreateBranchFrom
-			|| item.kind == EGitCheckoutItemKind::CheckoutDetached;
+		return item.Kind() == EGitCheckoutItemKind::CreateBranch
+			|| item.Kind() == EGitCheckoutItemKind::CreateBranchFrom
+			|| item.Kind() == EGitCheckoutItemKind::CheckoutDetached;
 	}));
 	// Detached mode is the one place `origin/HEAD` is a legitimate target.
 	EXPECT_NE(nullptr, FindByRefName(items, L"origin/HEAD"));
@@ -1291,9 +1434,9 @@ TEST(GitRefModel, BranchFromLeadsWithHeadAndAlwaysSkipsOriginHead)
 
 	// HEAD is the default target, so it is the first row and carries no icon.
 	ASSERT_FALSE(items.empty());
-	EXPECT_EQ(L"HEAD", items[0].label);
-	EXPECT_EQ(L"HEAD", items[0].refName);
-	EXPECT_EQ(L"4444444", items[0].description);
+	EXPECT_EQ(L"HEAD", items[0].Label());
+	EXPECT_EQ(L"HEAD", items[0].RefName());
+	EXPECT_EQ(L"4444444", items[0].Description());
 
 	// Unlike the checkout picker, this one has no detached exception at all.
 	EXPECT_EQ(nullptr, FindByRefName(items, L"origin/HEAD"));
@@ -1416,41 +1559,36 @@ std::string TrackingLine(const char* branch, const char* upstream)
 //! repository. The listing commands answer regardless of the failure switch,
 //! because a test about a failing checkout must still be able to reach it.
 class FakeGit final {
-public:
-	std::vector<std::vector<std::wstring>> invocations;
+	std::vector<std::vector<std::wstring>> invocations{};
 	//! `for-each-ref` over every namespace.
 	std::string refs;
 	//! `for-each-ref refs/heads`, upstream's `findTrackingBranches` listing.
 	std::string tracking;
-	std::string head = kCommitA;
+	std::string head;
 	//! Applied to the one command that is neither a listing nor `rev-parse`.
-	bool actionFails = false;
-	std::string actionStandardError;
+	std::optional<std::string> failure;
+
+public:
+	explicit FakeGit(std::string allRefs = {}, std::string heads = {}, std::string current = kCommitA)
+		: refs(std::move(allRefs)), tracking(std::move(heads)), head(std::move(current)) {}
+
+	void AddRef(std::string_view line) { refs += line; }
+	void FailAction(std::string error) { failure = std::move(error); }
+	[[nodiscard]] const auto& Invocations() const noexcept { return invocations; }
 
 	GitExecutionResult operator()(const std::vector<std::wstring>& arguments)
 	{
 		invocations.push_back(arguments);
-		GitExecutionResult result;
-		result.status = EGitExecutionStatus::Succeeded;
-		result.exitCode = 0;
-		const auto emit = [&result](const std::string& bytes) {
-			result.standardOutput.assign(bytes.begin(), bytes.end());
+		const auto emit = [](std::string_view bytes) {
+			return GitExecutionResult{ EGitExecutionStatus::Succeeded, 0, { bytes.begin(), bytes.end() } };
 		};
 		if (!arguments.empty() && arguments[0] == L"for-each-ref") {
 			const bool heads = std::find(arguments.begin(), arguments.end(), L"refs/heads") != arguments.end();
-			emit(heads ? tracking : refs);
-			return result;
+			return emit(heads ? tracking : refs);
 		}
-		if (!arguments.empty() && arguments[0] == L"rev-parse") {
-			emit(head + "\n");
-			return result;
-		}
-		if (actionFails) {
-			result.status = EGitExecutionStatus::Failed;
-			result.exitCode = 1;
-			result.standardError = actionStandardError;
-		}
-		return result;
+		if (!arguments.empty() && arguments[0] == L"rev-parse") return emit(head + "\n");
+		if (failure) return { EGitExecutionStatus::Failed, 1, {}, *failure };
+		return { EGitExecutionStatus::Succeeded, 0 };
 	}
 
 	[[nodiscard]] const std::vector<std::wstring>& Last() const { return invocations.back(); }
@@ -1466,31 +1604,26 @@ GitQuickPickPresenter PickRef(std::wstring refName, std::vector<std::wstring>* p
 		if (placeholders != nullptr) {
 			placeholders->emplace_back(placeholder);
 		}
-		for (std::size_t index = 0; index < items.size(); ++index) {
-			if (items[index].refName == refName) {
-				return index;
-			}
-		}
-		return std::nullopt;
+		const auto match = std::ranges::find(items, refName, &GitCheckoutItem::RefName);
+		if (match == items.end()) return std::nullopt;
+		return static_cast<std::size_t>(match - items.begin());
 	};
 }
 
 GitQuickPickPresenter PickKind(EGitCheckoutItemKind kind)
 {
 	return [kind](const std::vector<GitCheckoutItem>& items, std::wstring_view) -> std::optional<std::size_t> {
-		for (std::size_t index = 0; index < items.size(); ++index) {
-			if (items[index].kind == kind) {
-				return index;
-			}
-		}
-		return std::nullopt;
+		const auto match = std::ranges::find(items, kind, &GitCheckoutItem::Kind);
+		if (match == items.end()) return std::nullopt;
+		return static_cast<std::size_t>(match - items.begin());
 	};
 }
 
+//! Each prompt is a snapshot at presentation time, independent of the next reply.
 struct RecordedPrompt final {
-	std::wstring prompt;
-	std::wstring placeholder;
-	std::wstring value;
+	const std::wstring prompt;
+	const std::wstring placeholder;
+	const std::wstring value;
 };
 
 //! Types the given names in order; running out of names dismisses the box.
@@ -1510,20 +1643,28 @@ GitInputBoxPresenter TypeNames(std::vector<std::wstring> names, std::vector<Reco
 	};
 }
 
-GitBranchCommandContext MakeBranchContext(FakeGit& git, std::vector<std::wstring>* messages = nullptr)
+GitBranchCommandContext MakeBranchContext(FakeGit& git, std::vector<std::wstring>* messages = nullptr,
+	GitQuickPickPresenter pick = {}, GitInputBoxPresenter input = {}, GitCommandInvoker run = {})
 {
-	GitBranchCommandContext context;
-	context.run = [&git](const std::vector<std::wstring>& arguments) { return git(arguments); };
-	context.quickPick = [](const std::vector<GitCheckoutItem>&, std::wstring_view) -> std::optional<std::size_t> {
-		return std::nullopt;
+	if (!run) run = [&git](const auto& arguments) { return git(arguments); };
+	if (!pick) pick = [](const auto&, std::wstring_view) { return std::nullopt; };
+	if (!input) input = [](std::wstring_view, std::wstring_view, std::wstring_view) { return std::nullopt; };
+	GitMessagePresenter notify;
+	if (messages) notify = [messages](std::wstring_view message) { messages->emplace_back(message); };
+	return {
+		.run = std::move(run), .quickPick = std::move(pick), .inputBox = std::move(input),
+		.message = std::move(notify),
 	};
-	context.inputBox = [](std::wstring_view, std::wstring_view, std::wstring_view) -> std::optional<std::wstring> {
-		return std::nullopt;
+}
+
+GitBranchCommandContext MakeAsyncBranchContext(FakeGit& git, GitQuickPickAsyncPresenter pick,
+	GitInputBoxAsyncPresenter input, GitMessagePresenter notify = {}, GitRefTextResolver text = {})
+{
+	return {
+		.run = [&git](const auto& arguments) { return git(arguments); },
+		.quickPickAsync = std::move(pick), .inputBoxAsync = std::move(input),
+		.message = std::move(notify), .text = std::move(text),
 	};
-	if (messages != nullptr) {
-		context.message = [messages](std::wstring_view message) { messages->emplace_back(message); };
-	}
-	return context;
 }
 
 TEST(GitBranchCommands, ListsTrackingBranchesTheWayUpstreamDoes)
@@ -1556,14 +1697,12 @@ TEST(GitBranchCommands, ListsTrackingBranchesTheWayUpstreamDoes)
 
 TEST(GitBranchCommands, ChecksOutARemoteHeadThroughItsExistingLocalBranch)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA) + RefLine("refs/heads/feature", kCommitB)
-		+ RefLine("refs/remotes/origin/feature", kCommitB);
-	git.tracking = TrackingLine("main", "origin/main") + TrackingLine("feature", "origin/feature");
+	FakeGit git(RefLine("refs/heads/main", kCommitA) + RefLine("refs/heads/feature", kCommitB)
+		+ RefLine("refs/remotes/origin/feature", kCommitB),
+		TrackingLine("main", "origin/main") + TrackingLine("feature", "origin/feature"));
 
 	std::vector<std::wstring> messages;
-	auto context = MakeBranchContext(git, &messages);
-	context.quickPick = PickRef(L"origin/feature");
+	const auto context = MakeBranchContext(git, &messages, PickRef(L"origin/feature"));
 
 	const auto result = RunGitCheckout(context, /*detached*/ false);
 	EXPECT_TRUE(result.Succeeded());
@@ -1579,12 +1718,10 @@ TEST(GitBranchCommands, ChecksOutARemoteHeadThroughItsExistingLocalBranch)
 
 TEST(GitBranchCommands, TracksARemoteHeadThatHasNoLocalBranch)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA) + RefLine("refs/remotes/origin/feature", kCommitB);
-	git.tracking = TrackingLine("main", "origin/main");
+	FakeGit git(RefLine("refs/heads/main", kCommitA) + RefLine("refs/remotes/origin/feature", kCommitB),
+		TrackingLine("main", "origin/main"));
 
-	auto context = MakeBranchContext(git);
-	context.quickPick = PickRef(L"origin/feature");
+	const auto context = MakeBranchContext(git, nullptr, PickRef(L"origin/feature"));
 
 	EXPECT_TRUE(RunGitCheckout(context, /*detached*/ false).Succeeded());
 	ASSERT_EQ(4U, git.Last().size());
@@ -1594,12 +1731,10 @@ TEST(GitBranchCommands, TracksARemoteHeadThatHasNoLocalBranch)
 
 TEST(GitBranchCommands, DetachedCheckoutTakesTheRemoteRefItself)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA) + RefLine("refs/remotes/origin/feature", kCommitB);
-	git.tracking = TrackingLine("main", "origin/main");
+	FakeGit git(RefLine("refs/heads/main", kCommitA) + RefLine("refs/remotes/origin/feature", kCommitB),
+		TrackingLine("main", "origin/main"));
 
-	auto context = MakeBranchContext(git);
-	context.quickPick = PickRef(L"origin/feature");
+	const auto context = MakeBranchContext(git, nullptr, PickRef(L"origin/feature"));
 
 	EXPECT_TRUE(RunGitCheckout(context, /*detached*/ true).Succeeded());
 	ASSERT_EQ(4U, git.Last().size());
@@ -1607,24 +1742,23 @@ TEST(GitBranchCommands, DetachedCheckoutTakesTheRemoteRefItself)
 	EXPECT_EQ(L"origin/feature", git.Last()[3]);
 	// The tracking lookup belongs to the attached path alone; asking for it here
 	// would contradict the explicit request to detach.
-	EXPECT_TRUE(std::none_of(git.invocations.begin(), git.invocations.end(), [](const std::vector<std::wstring>& arguments) {
+	EXPECT_TRUE(std::none_of(git.Invocations().begin(), git.Invocations().end(), [](const std::vector<std::wstring>& arguments) {
 		return std::find(arguments.begin(), arguments.end(), L"refs/heads") != arguments.end();
 	}));
 }
 
 TEST(GitBranchCommands, TheDetachedRowReopensThePickerInDetachedMode)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
 	std::vector<std::wstring> placeholders;
-	auto context = MakeBranchContext(git);
-	context.quickPick = [&placeholders](const std::vector<GitCheckoutItem>& items, std::wstring_view placeholder)
+	auto pick = [&placeholders](const std::vector<GitCheckoutItem>& items, std::wstring_view placeholder)
 		-> std::optional<std::size_t> {
 		placeholders.emplace_back(placeholder);
 		const auto kind = placeholders.size() == 1U ? EGitCheckoutItemKind::CheckoutDetached : EGitCheckoutItemKind::Ref;
 		return PickKind(kind)(items, placeholder);
 	};
+	const auto context = MakeBranchContext(git, nullptr, std::move(pick));
 
 	EXPECT_TRUE(RunGitCheckout(context, /*detached*/ false).Succeeded());
 	ASSERT_EQ(2U, placeholders.size());
@@ -1637,63 +1771,55 @@ TEST(GitBranchCommands, TheDetachedRowReopensThePickerInDetachedMode)
 
 TEST(GitBranchCommands, ReportsGitsOwnFailureReason)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
-	git.actionFails = true;
-	git.actionStandardError = "error: Your local changes would be overwritten by checkout.\n";
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
+	git.FailAction("error: Your local changes would be overwritten by checkout.\n");
 
 	std::vector<std::wstring> messages;
-	auto context = MakeBranchContext(git, &messages);
-	context.quickPick = PickRef(L"main");
+	const auto context = MakeBranchContext(git, &messages, PickRef(L"main"));
 
 	const auto result = RunGitCheckout(context, /*detached*/ false);
-	EXPECT_EQ(EGitBranchCommandStatus::Failed, result.status);
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, result.Status());
 	// git names the actual cause; a sentence written here would name a guess.
-	EXPECT_EQ(L"error: Your local changes would be overwritten by checkout.", result.message);
+	EXPECT_EQ(L"error: Your local changes would be overwritten by checkout.", result.Message());
 	ASSERT_EQ(1U, messages.size());
-	EXPECT_EQ(result.message, messages[0]);
+	EXPECT_EQ(result.Message(), messages[0]);
 }
 
 TEST(GitBranchCommands, ADismissedPickerIsCancelledNotFailed)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
 	std::vector<std::wstring> messages;
 	auto context = MakeBranchContext(git, &messages);
 
 	const auto result = RunGitCheckout(context, /*detached*/ false);
-	EXPECT_EQ(EGitBranchCommandStatus::Cancelled, result.status);
-	EXPECT_TRUE(result.message.empty());
+	EXPECT_EQ(EGitBranchCommandStatus::Cancelled, result.Status());
+	EXPECT_TRUE(result.Message().empty());
 	// Dismissing a picker is not a failure, so nothing is reported to the user.
 	EXPECT_TRUE(messages.empty());
 	// Only the listing ran; no repository state was touched.
-	ASSERT_EQ(1U, git.invocations.size());
-	EXPECT_EQ(L"for-each-ref", git.invocations[0][0]);
+	ASSERT_EQ(1U, git.Invocations().size());
+	EXPECT_EQ(L"for-each-ref", git.Invocations()[0][0]);
 }
 
 TEST(GitBranchCommands, AnEmptyBranchNameCancelsWithoutCreatingAnything)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
-	auto context = MakeBranchContext(git);
-	context.inputBox = TypeNames({ L"" });
+	const auto context = MakeBranchContext(git, nullptr, {}, TypeNames({ L"" }));
 
 	// Upstream's `promptForBranchName` returns the empty name and `_branch`
 	// returns without running anything, so this is a cancel rather than an error.
-	EXPECT_EQ(EGitBranchCommandStatus::Cancelled, RunGitCreateBranch(context, /*from*/ false).status);
-	ASSERT_EQ(1U, git.invocations.size());
+	EXPECT_EQ(EGitBranchCommandStatus::Cancelled, RunGitCreateBranch(context, /*from*/ false).Status());
+	ASSERT_EQ(1U, git.Invocations().size());
 }
 
 TEST(GitBranchCommands, ReAsksForABranchNameThatAlreadyExists)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
 	std::vector<RecordedPrompt> prompts;
-	auto context = MakeBranchContext(git);
-	context.inputBox = TypeNames({ L"main", L"feature" }, &prompts);
+	const auto context = MakeBranchContext(git, nullptr, {}, TypeNames({ L"main", L"feature" }, &prompts));
 
 	EXPECT_TRUE(RunGitCreateBranch(context, /*from*/ false).Succeeded());
 
@@ -1715,13 +1841,11 @@ TEST(GitBranchCommands, ReAsksForABranchNameThatAlreadyExists)
 
 TEST(GitBranchCommands, ReportsASanitizedNameWithoutAskingAgain)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
 	std::vector<RecordedPrompt> prompts;
 	std::vector<std::wstring> messages;
-	auto context = MakeBranchContext(git, &messages);
-	context.inputBox = TypeNames({ L"my feature" }, &prompts);
+	const auto context = MakeBranchContext(git, &messages, {}, TypeNames({ L"my feature" }, &prompts));
 
 	EXPECT_TRUE(RunGitCreateBranch(context, /*from*/ false).Succeeded());
 	// Upstream shows this as information and still accepts the name, so exactly
@@ -1734,14 +1858,10 @@ TEST(GitBranchCommands, ReportsASanitizedNameWithoutAskingAgain)
 
 TEST(GitBranchCommands, BranchFromPicksTheTargetBeforeAskingForTheName)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA) + RefLine("refs/tags/v1.0.0", kCommitC);
-	git.head = kCommitD;
+	FakeGit git(RefLine("refs/heads/main", kCommitA) + RefLine("refs/tags/v1.0.0", kCommitC), {}, kCommitD);
 
 	std::vector<std::wstring> placeholders;
-	auto context = MakeBranchContext(git);
-	context.quickPick = PickRef(L"v1.0.0", &placeholders);
-	context.inputBox = TypeNames({ L"feature" });
+	const auto context = MakeBranchContext(git, nullptr, PickRef(L"v1.0.0", &placeholders), TypeNames({ L"feature" }));
 
 	EXPECT_TRUE(RunGitCreateBranch(context, /*from*/ true).Succeeded());
 	ASSERT_EQ(1U, placeholders.size());
@@ -1752,19 +1872,16 @@ TEST(GitBranchCommands, BranchFromPicksTheTargetBeforeAskingForTheName)
 	EXPECT_EQ(L"v1.0.0", git.Last()[5]);
 
 	// The HEAD row's description needs the object name, so the flow reads it.
-	EXPECT_TRUE(std::any_of(git.invocations.begin(), git.invocations.end(), [](const std::vector<std::wstring>& arguments) {
+	EXPECT_TRUE(std::any_of(git.Invocations().begin(), git.Invocations().end(), [](const std::vector<std::wstring>& arguments) {
 		return arguments.size() == 2U && arguments[0] == L"rev-parse" && arguments[1] == L"HEAD";
 	}));
 }
 
 TEST(GitBranchCommands, TheCreateBranchRowRunsTheSameFlowAsTheBranchCommand)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
-	auto context = MakeBranchContext(git);
-	context.quickPick = PickKind(EGitCheckoutItemKind::CreateBranch);
-	context.inputBox = TypeNames({ L"feature" });
+	const auto context = MakeBranchContext(git, nullptr, PickKind(EGitCheckoutItemKind::CreateBranch), TypeNames({ L"feature" }));
 
 	EXPECT_TRUE(RunGitCheckout(context, /*detached*/ false).Succeeded());
 	ASSERT_EQ(6U, git.Last().size());
@@ -1776,114 +1893,207 @@ TEST(GitBranchCommands, TheCreateBranchRowRunsTheSameFlowAsTheBranchCommand)
 
 TEST(GitBranchCommands, AFailedListingNeverOpensAPicker)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
 
 	std::vector<std::wstring> messages;
-	auto context = MakeBranchContext(git, &messages);
 	bool opened = false;
-	context.quickPick = [&opened](const std::vector<GitCheckoutItem>&, std::wstring_view) -> std::optional<std::size_t> {
+	auto pick = [&opened](const std::vector<GitCheckoutItem>&, std::wstring_view) -> std::optional<std::size_t> {
 		opened = true;
 		return std::nullopt;
 	};
-	context.run = [](const std::vector<std::wstring>&) {
-		GitExecutionResult result;
-		result.status = EGitExecutionStatus::GitUnavailable;
-		return result;
+	auto unavailable = [](const std::vector<std::wstring>&) {
+		return GitExecutionResult{ EGitExecutionStatus::GitUnavailable };
 	};
+	const auto context = MakeBranchContext(git, &messages, std::move(pick), {}, std::move(unavailable));
 
 	const auto result = RunGitCheckout(context, /*detached*/ false);
-	EXPECT_EQ(EGitBranchCommandStatus::Failed, result.status);
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, result.Status());
 	// An empty ref list and an unreadable one are different facts; offering an
 	// empty picker would render the second as the first.
 	EXPECT_FALSE(opened);
-	EXPECT_EQ(L"Git was not found. Install Git for Windows, add git.exe to PATH, then restart Sakura Editor NEXT.", result.message);
+	EXPECT_EQ(L"Git was not found. Install Git for Windows, add git.exe to PATH, then restart Sakura Editor NEXT.", result.Message());
 	ASSERT_EQ(1U, messages.size());
-	EXPECT_EQ(result.message, messages[0]);
+	EXPECT_EQ(result.Message(), messages[0]);
 }
 
 TEST(GitBranchCommands, WithoutAPresenterTheCommandFailsInsteadOfRunningGit)
 {
 	FakeGit git;
-	GitBranchCommandContext context;
-	context.run = [&git](const std::vector<std::wstring>& arguments) { return git(arguments); };
+	const GitBranchCommandContext context{
+		.run = [&git](const std::vector<std::wstring>& arguments) { return git(arguments); },
+	};
 
-	EXPECT_EQ(EGitBranchCommandStatus::Failed, RunGitCheckout(context, false).status);
-	EXPECT_EQ(EGitBranchCommandStatus::Failed, RunGitCreateBranch(context, false).status);
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, RunGitCheckout(context, false).Status());
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, RunGitCreateBranch(context, false).Status());
+	EXPECT_TRUE(git.Invocations().empty());
+
+	// Missing-presenter diagnostics must still reach the caller if localization fails.
+	auto unavailable = [](std::string_view, std::wstring_view) -> std::wstring {
+		throw std::runtime_error("localization unavailable");
+	};
+	std::vector<GitBranchCommandResult> results;
+	const auto completed = [&](GitBranchCommandResult result) { results.push_back(std::move(result)); };
+	const GitBranchCommandContext missing{ .run = context.run, .text = std::move(unavailable) };
+	RunGitCheckoutAsync(missing, false, completed);
+	RunGitCreateBranchAsync(missing, false, completed);
+	ASSERT_EQ(2U, results.size());
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, results[0].Status());
+	EXPECT_EQ(L"The checkout command has no presenter.", results[0].Message());
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, results[1].Status());
+	EXPECT_EQ(L"The branch command has no presenter.", results[1].Message());
+	EXPECT_TRUE(git.Invocations().empty());
 }
 
 TEST(GitBranchCommands, AsyncCheckoutUsesOneTerminalCompletion)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
-	auto context = MakeBranchContext(git);
-	context.quickPickAsync = [](const std::vector<GitCheckoutItem>& items, std::wstring_view,
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
+	auto pick = [](const std::vector<GitCheckoutItem>& items, std::wstring_view,
 		std::function<std::vector<GitCheckoutItem>(std::wstring_view)> search,
 		std::function<void(std::optional<GitCheckoutItem>)> done) {
 		const auto rows = search(L"main");
 		const auto found = std::find_if(rows.begin(), rows.end(), [](const auto& item) {
-			return item.refName == L"main";
+			return item.RefName() == L"main";
 		});
 		ASSERT_NE(rows.end(), found);
 		done(*found);
 		done(std::nullopt);
 	};
-	context.inputBoxAsync = [](std::wstring_view, std::wstring_view, std::wstring_view,
+	auto input = [](std::wstring_view, std::wstring_view, std::wstring_view,
 		std::function<void(std::optional<std::wstring>)>) {};
 
 	int completions = 0;
 	GitBranchCommandResult completed;
-	RunGitCheckoutAsync(context, false, [&completions, &completed](GitBranchCommandResult result) {
+	RunGitCheckoutAsync(MakeAsyncBranchContext(git, pick, input), false, [&completions, &completed](GitBranchCommandResult result) {
 		++completions;
 		completed = std::move(result);
 	});
 
 	EXPECT_EQ(1, completions);
-	EXPECT_EQ(EGitBranchCommandStatus::Succeeded, completed.status);
-	ASSERT_EQ(2U, git.invocations.size());
+	EXPECT_EQ(EGitBranchCommandStatus::Succeeded, completed.Status());
+	ASSERT_EQ(2U, git.Invocations().size());
 	EXPECT_EQ(L"checkout", git.Last()[0]);
 	EXPECT_EQ(L"main", git.Last().back());
+
+	// A failed message surface cannot replace the reason returned by Git, and
+	// the terminal observer throwing cannot cause another checkout or notification.
+	git.FailAction("error: local changes would be overwritten.\n");
+	int notices = 0;
+	auto notify = [&](std::wstring_view) {
+		++notices;
+		throw std::runtime_error("message surface unavailable");
+	};
+	RunGitCheckoutAsync(MakeAsyncBranchContext(git, pick, input, notify), false, [&](GitBranchCommandResult result) {
+		++completions;
+		completed = std::move(result);
+		throw std::runtime_error("terminal observer failed");
+	});
+	EXPECT_EQ(1, notices);
+	EXPECT_EQ(2, completions);
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, completed.Status());
+	EXPECT_EQ(L"error: local changes would be overwritten.", completed.Message());
+	ASSERT_EQ(4U, git.Invocations().size());
+	EXPECT_EQ(L"checkout", git.Last()[0]);
 }
 
 TEST(GitBranchCommands, AsyncCheckoutCancellationIsTerminalAndDoesNotRunGit)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
-	auto context = MakeBranchContext(git);
-	context.quickPickAsync = [](const std::vector<GitCheckoutItem>&, std::wstring_view,
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
+	auto pick = [](const std::vector<GitCheckoutItem>&, std::wstring_view,
 		std::function<std::vector<GitCheckoutItem>(std::wstring_view)>,
 		std::function<void(std::optional<GitCheckoutItem>)> done) {
 		done(std::nullopt);
 		done(std::nullopt);
 	};
-	context.inputBoxAsync = [](std::wstring_view, std::wstring_view, std::wstring_view,
+	auto input = [](std::wstring_view, std::wstring_view, std::wstring_view,
 		std::function<void(std::optional<std::wstring>)>) {};
 
 	int completions = 0;
 	GitBranchCommandResult completed;
-	RunGitCheckoutAsync(context, false, [&completions, &completed](GitBranchCommandResult result) {
+	RunGitCheckoutAsync(MakeAsyncBranchContext(git, pick, input), false, [&completions, &completed](GitBranchCommandResult result) {
 		++completions;
 		completed = std::move(result);
 	});
 
 	EXPECT_EQ(1, completions);
-	EXPECT_EQ(EGitBranchCommandStatus::Cancelled, completed.status);
-	ASSERT_EQ(1U, git.invocations.size());
-	EXPECT_EQ(L"for-each-ref", git.invocations[0][0]);
+	EXPECT_EQ(EGitBranchCommandStatus::Cancelled, completed.Status());
+	ASSERT_EQ(1U, git.Invocations().size());
+	EXPECT_EQ(L"for-each-ref", git.Invocations()[0][0]);
+
+	// A picker may install its callback before failing. A late selection must
+	// neither invoke Git nor keep the old presenter and its session alive.
+	std::function<void(std::optional<GitCheckoutItem>)> answer;
+	std::function<std::vector<GitCheckoutItem>(std::wstring_view)> search;
+	std::optional<GitCheckoutItem> mainItem;
+	auto session = std::make_shared<int>(0);
+	std::weak_ptr<int> lifetime = session;
+	GitQuickPickAsyncPresenter failingPick = [&, session](const auto& items, std::wstring_view, auto filter, auto done) {
+		++*session;
+		const auto* item = FindByRefName(items, L"main");
+		ASSERT_NE(nullptr, item);
+		mainItem = *item;
+		answer = std::move(done);
+		search = std::move(filter);
+		throw std::runtime_error("picker unavailable");
+	};
+	const auto terminal = [&](GitBranchCommandResult result) {
+		++completions;
+		completed = std::move(result);
+	};
+	RunGitCheckoutAsync(MakeAsyncBranchContext(git, std::move(failingPick), input), false, terminal);
+	EXPECT_EQ(2, completions);
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, completed.Status());
+	EXPECT_EQ(L"The checkout Quick Pick could not be opened.", completed.Message());
+	ASSERT_EQ(1, *session);
+	session.reset();
+	failingPick = {};
+	EXPECT_TRUE(lifetime.expired());
+	ASSERT_TRUE(answer);
+	ASSERT_TRUE(search);
+	EXPECT_TRUE(search(L"main").empty());
+	answer(mainItem);
+	EXPECT_EQ(2, completions);
+	EXPECT_EQ(2U, git.Invocations().size());
+
+	// A resolver may also fail on a later keystroke, outside the presenter's call.
+	bool failSearch = false;
+	std::vector<std::wstring> errors;
+	auto notify = [&](std::wstring_view message) { errors.emplace_back(message); };
+	auto text = [&](std::string_view, std::wstring_view) -> std::wstring {
+		if (failSearch) throw std::runtime_error("search labels unavailable");
+		return {};
+	};
+	auto deferredPick = [&](const auto&, std::wstring_view, auto filter, auto done) {
+		answer = std::move(done);
+		search = std::move(filter);
+	};
+	RunGitCheckoutAsync(MakeAsyncBranchContext(git, deferredPick, input, notify, text), false, terminal);
+	EXPECT_EQ(2, completions);
+	failSearch = true;
+	EXPECT_TRUE(search(L"main").empty());
+	EXPECT_EQ(2, completions);
+	ASSERT_EQ(1U, errors.size());
+	EXPECT_EQ(L"The branch list could not be filtered.", errors.front());
+	failSearch = false;
+	EXPECT_FALSE(search(L"main").empty());
+	failSearch = true;
+	EXPECT_TRUE(search(L"main").empty());
+	EXPECT_EQ(2U, errors.size());
+	answer(mainItem);
+	EXPECT_EQ(3, completions);
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, completed.Status());
+	EXPECT_EQ(L"The branch list could not be filtered.", completed.Message());
+	EXPECT_EQ(3U, git.Invocations().size());
 }
 
 TEST(GitBranchCommands, AsyncBranchNameCollisionReopensTheSameInputFlow)
 {
-	FakeGit git;
-	git.refs = RefLine("refs/heads/main", kCommitA);
-	auto context = MakeBranchContext(git);
-	context.quickPickAsync = [](const std::vector<GitCheckoutItem>&, std::wstring_view,
+	FakeGit git(RefLine("refs/heads/main", kCommitA));
+	auto pick = [](const std::vector<GitCheckoutItem>&, std::wstring_view,
 		std::function<std::vector<GitCheckoutItem>(std::wstring_view)>,
 		std::function<void(std::optional<GitCheckoutItem>)> done) { done(std::nullopt); };
 	std::vector<std::wstring> typed{ L"main", L"feature" };
 	std::vector<std::wstring> prompts;
-	context.inputBoxAsync = [&typed, &prompts](std::wstring_view prompt, std::wstring_view,
+	auto input = [&typed, &prompts](std::wstring_view prompt, std::wstring_view,
 		std::wstring_view value, std::function<void(std::optional<std::wstring>)> done) {
 		prompts.push_back(std::wstring(prompt) + L"|" + std::wstring(value));
 		ASSERT_FALSE(typed.empty());
@@ -1895,45 +2105,94 @@ TEST(GitBranchCommands, AsyncBranchNameCollisionReopensTheSameInputFlow)
 
 	int completions = 0;
 	GitBranchCommandResult completed;
-	RunGitCreateBranchAsync(context, false, [&completions, &completed](GitBranchCommandResult result) {
+	RunGitCreateBranchAsync(MakeAsyncBranchContext(git, pick, input), false, [&completions, &completed](GitBranchCommandResult result) {
 		++completions;
 		completed = std::move(result);
 	});
 
 	EXPECT_EQ(1, completions);
-	EXPECT_EQ(EGitBranchCommandStatus::Succeeded, completed.status);
+	EXPECT_EQ(EGitBranchCommandStatus::Succeeded, completed.Status());
 	ASSERT_EQ(2U, prompts.size());
 	EXPECT_EQ(L"Please provide a new branch name|", prompts[0]);
 	EXPECT_EQ(L"Branch \"main\" already exists|main", prompts[1]);
-	ASSERT_EQ(2U, git.invocations.size());
+	ASSERT_EQ(2U, git.Invocations().size());
 	EXPECT_EQ(L"feature", git.Last()[3]);
+
+	// Once the retry is open, neither old surface owns the command. Their
+	// exceptions and duplicate input must not discard the chosen branch point.
+	git.AddRef(RefLine("refs/tags/v1.0.0", kCommitC));
+	std::function<void(std::optional<std::wstring>)> retry;
+	auto pickTag = [](const auto& items, std::wstring_view, auto, auto done) {
+		const auto* tag = FindByRefName(items, L"v1.0.0");
+		ASSERT_NE(nullptr, tag);
+		done(*tag);
+		throw std::runtime_error("picker failed after selection");
+	};
+	auto inputAfterPick = [&](std::wstring_view, std::wstring_view, std::wstring_view value, auto done) {
+		if (value.empty()) {
+			done(L"main");
+			done(L"stale");
+			throw std::runtime_error("input failed after answer");
+		}
+		EXPECT_EQ(L"main", value);
+		retry = std::move(done);
+	};
+	const auto terminal = [&](GitBranchCommandResult result) {
+		++completions;
+		completed = std::move(result);
+	};
+	RunGitCreateBranchAsync(MakeAsyncBranchContext(git, pickTag, inputAfterPick), true, terminal);
+	ASSERT_TRUE(retry);
+	EXPECT_EQ(1, completions);
+	ASSERT_EQ(4U, git.Invocations().size());
+	retry(L"release");
+	retry(L"stale");
+	EXPECT_EQ(2, completions);
+	EXPECT_EQ(EGitBranchCommandStatus::Succeeded, completed.Status());
+	ASSERT_EQ(5U, git.Invocations().size());
+	ASSERT_EQ(6U, git.Last().size());
+	EXPECT_EQ(L"release", git.Last()[3]);
+	EXPECT_EQ(L"v1.0.0", git.Last()[5]);
+
+	// A delayed validation failure must finish before starting any mutation.
+	auto deferredInput = [&](std::wstring_view, std::wstring_view, std::wstring_view, auto done) {
+		retry = std::move(done);
+	};
+	auto unavailable = [](std::wstring_view) { throw std::runtime_error("notice unavailable"); };
+	RunGitCreateBranchAsync(MakeAsyncBranchContext(git, pickTag, deferredInput, unavailable), false, terminal);
+	retry(L"another branch");
+	retry(L"again");
+	EXPECT_EQ(3, completions);
+	EXPECT_EQ(EGitBranchCommandStatus::Failed, completed.Status());
+	EXPECT_EQ(L"The branch could not be created.", completed.Message());
+	ASSERT_EQ(6U, git.Invocations().size());
+	EXPECT_EQ(L"for-each-ref", git.Last()[0]);
 }
 
 //! Records every invocation and answers `git branch` the way a repository with
 //! at least one commit does, which is the case almost every test wants.
-struct StageGit final {
+class StageGit final {
 	std::vector<std::vector<std::wstring>> invocations;
 	//! Empty output from `git branch` is how upstream detects an unborn branch.
 	std::string branches = "* main\n";
-	bool actionFails = false;
-	std::string actionStandardError;
+	std::optional<std::string> nextFailure;
+
+public:
+	void SetUnborn() { branches.clear(); }
+	void FailNextAction(std::string message) { nextFailure = std::move(message); }
+	[[nodiscard]] const auto& Invocations() const noexcept { return invocations; }
 
 	GitExecutionResult operator()(const std::vector<std::wstring>& arguments)
 	{
 		invocations.push_back(arguments);
-		GitExecutionResult result;
-		result.status = EGitExecutionStatus::Succeeded;
-		result.exitCode = 0;
 		if (!arguments.empty() && arguments[0] == L"branch") {
-			result.standardOutput.assign(branches.begin(), branches.end());
-			return result;
+			return { EGitExecutionStatus::Succeeded, 0, { branches.begin(), branches.end() } };
 		}
-		if (actionFails) {
-			result.status = EGitExecutionStatus::Failed;
-			result.exitCode = 1;
-			result.standardError = actionStandardError;
+		if (nextFailure) {
+			auto failure = std::exchange(nextFailure, std::nullopt);
+			return { EGitExecutionStatus::Failed, 1, {}, std::move(*failure) };
 		}
-		return result;
+		return { EGitExecutionStatus::Succeeded, 0 };
 	}
 
 	[[nodiscard]] const std::vector<std::wstring>& Last() const { return invocations.back(); }
@@ -1943,11 +2202,9 @@ struct StageGit final {
 	[[nodiscard]] std::vector<std::vector<std::wstring>> Operations() const
 	{
 		std::vector<std::vector<std::wstring>> operations;
-		for (const auto& arguments : invocations) {
-			if (arguments.size() != 1U || arguments[0] != L"branch") {
-				operations.push_back(arguments);
-			}
-		}
+		std::ranges::copy_if(invocations, std::back_inserter(operations), [](const auto& arguments) {
+			return arguments.size() != 1U || arguments[0] != L"branch";
+		});
 		return operations;
 	}
 };
@@ -1964,18 +2221,14 @@ GitStageResource ChangedRow(std::wstring path)
 
 GitStageResource DeletedRow(std::wstring path)
 {
-	GitStageResource resource = ChangedRow(std::move(path));
-	resource.deleted = true;
-	return resource;
+	return { std::move(path), EGitResourceGroup::WorkingTree, false, true };
 }
 
 //! An untracked row under the default `git.untrackedChanges: mixed`, where it
 //! is listed in Changes but is still untracked.
 GitStageResource UntrackedRow(std::wstring path)
 {
-	GitStageResource resource = ChangedRow(std::move(path));
-	resource.untracked = true;
-	return resource;
+	return { std::move(path), EGitResourceGroup::WorkingTree, true, false };
 }
 
 //! Answers a confirmation with a fixed choice index and records the prompt.
@@ -1989,25 +2242,27 @@ GitDiscardConfirmationPresenter Choose(std::size_t index, std::vector<GitDiscard
 	};
 }
 
-GitStageCommandContext MakeStageContext(StageGit& git, std::vector<std::wstring>* messages = nullptr)
+GitStageCommandContext MakeStageContext(StageGit& git, std::vector<std::wstring>* messages = nullptr,
+	GitDiscardConfirmationPresenter confirm = Choose(0), GitTrashDeleter trash = {})
 {
-	GitStageCommandContext context;
-	context.repositoryRoot = LR"(C:\repo)";
-	context.run = [&git](const std::vector<std::wstring>& arguments) { return git(arguments); };
-	context.confirm = Choose(0);
+	GitStageMessagePresenter notify;
 	if (messages != nullptr) {
-		context.message = [messages](std::wstring_view message) { messages->emplace_back(message); };
+		notify = [messages](std::wstring_view message) { messages->emplace_back(message); };
 	}
-	return context;
+	return {
+		.repositoryRoot = LR"(C:\repo)",
+		.run = [&git](const std::vector<std::wstring>& arguments) { return git(arguments); },
+		.confirm = std::move(confirm), .message = std::move(notify), .trash = std::move(trash),
+	};
 }
 
 TEST(GitStageCommands, StagesWorkingTreeAndUntrackedRowsWithAddAll)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	EXPECT_TRUE(RunGitStage(context, { ChangedRow(L"a.txt"), UntrackedRow(L"b.txt") }).Succeeded());
-	ASSERT_EQ(1U, git.invocations.size());
+	ASSERT_EQ(1U, git.Invocations().size());
 	// `-A` is what makes staging a deleted row record the deletion; `-u` would
 	// silently do nothing for an untracked row.
 	EXPECT_EQ((std::vector<std::wstring>{ L"add", L"-A", L"--", L"a.txt", L"b.txt" }), git.Last());
@@ -2016,7 +2271,7 @@ TEST(GitStageCommands, StagesWorkingTreeAndUntrackedRowsWithAddAll)
 TEST(GitStageCommands, StageAllSkipsUntrackedRowsWhenTheyAreNotMixedIn)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	EXPECT_TRUE(RunGitStage(context, { ChangedRow(L"a.txt") }, /*updateOnly*/ true).Succeeded());
 	EXPECT_EQ((std::vector<std::wstring>{ L"add", L"-u", L"--", L"a.txt" }), git.Last());
@@ -2025,7 +2280,7 @@ TEST(GitStageCommands, StageAllSkipsUntrackedRowsWhenTheyAreNotMixedIn)
 TEST(GitStageCommands, StagingIgnoresRowsThatAreAlreadyStaged)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	EXPECT_TRUE(RunGitStage(context, { StagedRow(L"staged.txt"), ChangedRow(L"a.txt") }).Succeeded());
 	// The same file can appear in both groups; only the Changes row is an
@@ -2036,19 +2291,19 @@ TEST(GitStageCommands, StagingIgnoresRowsThatAreAlreadyStaged)
 TEST(GitStageCommands, AnEmptySelectionForItsGroupsRunsNothing)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	EXPECT_EQ(EGitStageCommandStatus::NotApplicable, RunGitStage(context, { StagedRow(L"staged.txt") }).status);
 	EXPECT_EQ(EGitStageCommandStatus::NotApplicable, RunGitUnstage(context, { ChangedRow(L"a.txt") }).status);
 	EXPECT_EQ(EGitStageCommandStatus::NotApplicable, RunGitDiscard(context, { StagedRow(L"staged.txt") }).status);
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_TRUE(git.Invocations().empty());
 }
 
 TEST(GitStageCommands, StagingAMergeConflictFailsClosedInsteadOfStagingMarkers)
 {
 	StageGit git;
 	std::vector<std::wstring> messages;
-	auto context = MakeStageContext(git, &messages);
+	const auto context = MakeStageContext(git, &messages);
 
 	GitStageResource conflicted{ L"c.txt", EGitResourceGroup::Merge, false, false };
 	const auto result = RunGitStage(context, { conflicted, ChangedRow(L"a.txt") });
@@ -2061,13 +2316,13 @@ TEST(GitStageCommands, StagingAMergeConflictFailsClosedInsteadOfStagingMarkers)
 	ASSERT_EQ(1U, messages.size());
 	EXPECT_EQ(result.message, messages[0]);
 	// Nothing was staged, including the unrelated row in the same selection.
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_TRUE(git.Invocations().empty());
 }
 
 TEST(GitStageCommands, UnstagesIndexRowsWithResetAgainstHead)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	EXPECT_TRUE(RunGitUnstage(context, { StagedRow(L"a.txt"), ChangedRow(L"b.txt") }).Succeeded());
 	const auto operations = git.Operations();
@@ -2078,8 +2333,8 @@ TEST(GitStageCommands, UnstagesIndexRowsWithResetAgainstHead)
 TEST(GitStageCommands, UnstagesWithRmCachedOnAnUnbornBranch)
 {
 	StageGit git;
-	git.branches.clear();
-	auto context = MakeStageContext(git);
+	git.SetUnborn();
+	const auto context = MakeStageContext(git);
 
 	EXPECT_TRUE(RunGitUnstage(context, { StagedRow(L"a.txt") }).Succeeded());
 	const auto operations = git.Operations();
@@ -2092,7 +2347,7 @@ TEST(GitStageCommands, UnstagesWithRmCachedOnAnUnbornBranch)
 TEST(GitStageCommands, UnstageAllResetsTheWholeIndexRatherThanListingPaths)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	EXPECT_TRUE(RunGitUnstageAll(context).Succeeded());
 	const auto operations = git.Operations();
@@ -2106,15 +2361,14 @@ TEST(GitStageCommands, DiscardingTrackedChangesConfirmsThenRestoresFromTheIndex)
 {
 	StageGit git;
 	std::vector<GitDiscardPrompt> prompts;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(0, &prompts);
+	const auto context = MakeStageContext(git, nullptr, Choose(0, &prompts));
 
 	EXPECT_TRUE(RunGitDiscard(context, { ChangedRow(L"a.txt") }).Succeeded());
 
 	ASSERT_EQ(1U, prompts.size());
 	EXPECT_EQ(L"Are you sure you want to discard changes in 'a.txt'?", prompts[0].message);
 	ASSERT_EQ(1U, prompts[0].choices.size());
-	EXPECT_EQ(L"Discard File", prompts[0].choices[0].label);
+	EXPECT_EQ(L"Discard File", prompts[0].choices[0].Label());
 	EXPECT_EQ((std::vector<std::wstring>{ L"checkout", L"-q", L"--", L"a.txt" }), git.Last());
 }
 
@@ -2122,8 +2376,7 @@ TEST(GitStageCommands, DiscardingOnlyDeletedFilesSaysRestoreInsteadOfDiscard)
 {
 	StageGit git;
 	std::vector<GitDiscardPrompt> prompts;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(0, &prompts);
+	const auto context = MakeStageContext(git, nullptr, Choose(0, &prompts));
 
 	EXPECT_TRUE(RunGitDiscard(context, { DeletedRow(L"a.txt"), DeletedRow(L"b.txt") }).Succeeded());
 
@@ -2132,7 +2385,7 @@ TEST(GitStageCommands, DiscardingOnlyDeletedFilesSaysRestoreInsteadOfDiscard)
 	// dialog that says "discard" while it restores would be actively misleading.
 	EXPECT_EQ(L"Are you sure you want to restore ALL 2 files?", prompts[0].message);
 	ASSERT_EQ(1U, prompts[0].choices.size());
-	EXPECT_EQ(L"Restore All 2 Files", prompts[0].choices[0].label);
+	EXPECT_EQ(L"Restore All 2 Files", prompts[0].choices[0].Label());
 }
 
 TEST(GitStageCommands, DiscardingUntrackedFilesUsesTheRecycleBinAndNotGitClean)
@@ -2140,12 +2393,11 @@ TEST(GitStageCommands, DiscardingUntrackedFilesUsesTheRecycleBinAndNotGitClean)
 	StageGit git;
 	std::vector<GitDiscardPrompt> prompts;
 	std::vector<std::wstring> trashed;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(0, &prompts);
-	context.trash = [&trashed](const std::vector<std::wstring>& paths) {
+	auto trash = [&trashed](const std::vector<std::wstring>& paths) {
 		trashed = paths;
 		return std::vector<std::wstring>{};
 	};
+	const auto context = MakeStageContext(git, nullptr, Choose(0, &prompts), std::move(trash));
 
 	EXPECT_TRUE(RunGitDiscard(context, { UntrackedRow(L"new.txt") }).Succeeded());
 
@@ -2155,17 +2407,16 @@ TEST(GitStageCommands, DiscardingUntrackedFilesUsesTheRecycleBinAndNotGitClean)
 	// the file really goes to the bin instead of through `git clean -f`.
 	EXPECT_EQ(L"You can restore this file from the Recycle Bin.", prompts[0].detail);
 	ASSERT_EQ(1U, prompts[0].choices.size());
-	EXPECT_EQ(L"Move to Recycle Bin", prompts[0].choices[0].label);
+	EXPECT_EQ(L"Move to Recycle Bin", prompts[0].choices[0].Label());
 	EXPECT_EQ((std::vector<std::wstring>{ LR"(C:\repo\new.txt)" }), trashed);
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_TRUE(git.Invocations().empty());
 }
 
 TEST(GitStageCommands, WithoutARecycleBinTheUntrackedWordingBecomesTheIrreversibleWarning)
 {
 	StageGit git;
 	std::vector<GitDiscardPrompt> prompts;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(0, &prompts);
+	const auto context = MakeStageContext(git, nullptr, Choose(0, &prompts));
 
 	EXPECT_TRUE(RunGitDiscard(context, { UntrackedRow(L"new.txt") }).Succeeded());
 
@@ -2174,7 +2425,7 @@ TEST(GitStageCommands, WithoutARecycleBinTheUntrackedWordingBecomesTheIrreversib
 		L"\n\nThis is IRREVERSIBLE!\nThis file will be FOREVER LOST if you proceed.",
 		prompts[0].message);
 	EXPECT_TRUE(prompts[0].detail.empty());
-	EXPECT_EQ(L"Delete File", prompts[0].choices[0].label);
+	EXPECT_EQ(L"Delete File", prompts[0].choices[0].Label());
 	EXPECT_EQ((std::vector<std::wstring>{ L"clean", L"-f", L"-q", L"--", L"new.txt" }), git.Last());
 }
 
@@ -2182,11 +2433,10 @@ TEST(GitStageCommands, ARefusedRecycleBinAsksAgainForExactlyThePathsItRefused)
 {
 	StageGit git;
 	std::vector<GitDiscardPrompt> prompts;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(0, &prompts);
-	context.trash = [](const std::vector<std::wstring>& paths) {
+	auto trash = [](const std::vector<std::wstring>& paths) {
 		return std::vector<std::wstring>{ paths.back() };
 	};
+	const auto context = MakeStageContext(git, nullptr, Choose(0, &prompts), std::move(trash));
 
 	EXPECT_TRUE(RunGitDiscard(context, { UntrackedRow(L"a.txt"), UntrackedRow(L"b.txt") }).Succeeded());
 
@@ -2196,7 +2446,8 @@ TEST(GitStageCommands, ARefusedRecycleBinAsksAgainForExactlyThePathsItRefused)
 	// The file that did reach the bin must not be deleted a second time, so the
 	// fallback carries only the refusal.
 	ASSERT_EQ(1U, prompts[1].choices.size());
-	EXPECT_EQ(L"Delete File", prompts[1].choices[0].label);
+	EXPECT_EQ(L"Delete File", prompts[1].choices[0].Label());
+	EXPECT_EQ((std::vector<GitStageResource>{ UntrackedRow(L"b.txt") }), prompts[1].choices[0].Resources());
 	EXPECT_EQ((std::vector<std::wstring>{ L"clean", L"-f", L"-q", L"--", L"b.txt" }), git.Last());
 }
 
@@ -2204,12 +2455,12 @@ TEST(GitStageCommands, ACancelledRecycleBinFallbackStillRestoresTheTrackedRows)
 {
 	StageGit git;
 	std::size_t asked = 0;
-	auto context = MakeStageContext(git);
-	context.confirm = [&asked](const GitDiscardPrompt&) -> std::optional<std::size_t> {
+	auto confirm = [&asked](const GitDiscardPrompt&) -> std::optional<std::size_t> {
 		// Confirm the discard, then dismiss the permanent-delete fallback.
 		return ++asked == 1U ? std::optional<std::size_t>(1U) : std::nullopt;
 	};
-	context.trash = [](const std::vector<std::wstring>& paths) { return paths; };
+	const auto context = MakeStageContext(git, nullptr, std::move(confirm),
+		[](const std::vector<std::wstring>& paths) { return paths; });
 
 	const auto result = RunGitDiscard(context, { ChangedRow(L"a.txt"), UntrackedRow(L"new.txt") });
 
@@ -2224,19 +2475,21 @@ TEST(GitStageCommands, AMixedSelectionOffersTwoButtonsThatDiscardDifferentSets)
 	StageGit git;
 	std::vector<GitDiscardPrompt> prompts;
 	std::vector<std::wstring> trashed;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(0, &prompts);
-	context.trash = [&trashed](const std::vector<std::wstring>& paths) {
+	auto trash = [&trashed](const std::vector<std::wstring>& paths) {
 		trashed = paths;
 		return std::vector<std::wstring>{};
 	};
+	const auto context = MakeStageContext(git, nullptr, Choose(0, &prompts), std::move(trash));
 
 	EXPECT_TRUE(RunGitDiscard(context, { ChangedRow(L"a.txt"), UntrackedRow(L"new.txt") }).Succeeded());
 
 	ASSERT_EQ(1U, prompts.size());
 	ASSERT_EQ(2U, prompts[0].choices.size());
-	EXPECT_EQ(L"Discard 1 Tracked File", prompts[0].choices[0].label);
-	EXPECT_EQ(L"Discard All 2 Files", prompts[0].choices[1].label);
+	EXPECT_EQ(L"Discard 1 Tracked File", prompts[0].choices[0].Label());
+	EXPECT_EQ(L"Discard All 2 Files", prompts[0].choices[1].Label());
+	EXPECT_EQ((std::vector<GitStageResource>{ ChangedRow(L"a.txt") }), prompts[0].choices[0].Resources());
+	EXPECT_EQ((std::vector<GitStageResource>{ ChangedRow(L"a.txt"), UntrackedRow(L"new.txt") }),
+		prompts[0].choices[1].Resources());
 	// Choosing the first button leaves the irreversible half alone. Collapsing
 	// the two into one "yes" is precisely what would make that impossible.
 	EXPECT_TRUE(trashed.empty());
@@ -2247,12 +2500,11 @@ TEST(GitStageCommands, TheSecondMixedButtonDiscardsBothHalves)
 {
 	StageGit git;
 	std::vector<std::wstring> trashed;
-	auto context = MakeStageContext(git);
-	context.confirm = Choose(1);
-	context.trash = [&trashed](const std::vector<std::wstring>& paths) {
+	auto trash = [&trashed](const std::vector<std::wstring>& paths) {
 		trashed = paths;
 		return std::vector<std::wstring>{};
 	};
+	const auto context = MakeStageContext(git, nullptr, Choose(1), std::move(trash));
 
 	EXPECT_TRUE(RunGitDiscard(context, { ChangedRow(L"a.txt"), UntrackedRow(L"new.txt") }).Succeeded());
 	EXPECT_EQ((std::vector<std::wstring>{ LR"(C:\repo\new.txt)" }), trashed);
@@ -2262,35 +2514,32 @@ TEST(GitStageCommands, TheSecondMixedButtonDiscardsBothHalves)
 TEST(GitStageCommands, ADismissedDiscardConfirmationChangesNothing)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
-	context.confirm = [](const GitDiscardPrompt&) -> std::optional<std::size_t> { return std::nullopt; };
+	const auto context = MakeStageContext(git, nullptr, [](const GitDiscardPrompt&) -> std::optional<std::size_t> { return std::nullopt; });
 
 	const auto result = RunGitDiscard(context, { ChangedRow(L"a.txt") });
 	EXPECT_EQ(EGitStageCommandStatus::Cancelled, result.status);
 	EXPECT_TRUE(result.message.empty());
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_TRUE(git.Invocations().empty());
 }
 
 TEST(GitStageCommands, DiscardWithoutAConfirmationPresenterRefusesToRunGit)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
-	context.confirm = nullptr;
+	const auto context = MakeStageContext(git, nullptr, nullptr);
 
 	// A missing presenter is a composition defect, and the only safe reading of
 	// it is "do nothing" — never a silent discard.
 	EXPECT_EQ(EGitStageCommandStatus::Failed, RunGitDiscard(context, { ChangedRow(L"a.txt") }).status);
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_TRUE(git.Invocations().empty());
 }
 
 TEST(GitStageCommands, ReportsGitsOwnFailureReason)
 {
 	StageGit git;
-	git.actionFails = true;
-	git.actionStandardError = "error: pathspec 'a.txt' did not match any file(s) known to git\n";
+	git.FailNextAction("error: pathspec 'a.txt' did not match any file(s) known to git\n");
 
 	std::vector<std::wstring> messages;
-	auto context = MakeStageContext(git, &messages);
+	const auto context = MakeStageContext(git, &messages);
 
 	const auto result = RunGitStage(context, { ChangedRow(L"a.txt") });
 	EXPECT_EQ(EGitStageCommandStatus::Failed, result.status);
@@ -2302,7 +2551,7 @@ TEST(GitStageCommands, ReportsGitsOwnFailureReason)
 TEST(GitStageCommands, SplitsALongPathListAcrossInvocations)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
+	const auto context = MakeStageContext(git);
 
 	std::vector<GitStageResource> resources;
 	for (int index = 0; index < 200; ++index) {
@@ -2311,10 +2560,10 @@ TEST(GitStageCommands, SplitsALongPathListAcrossInvocations)
 
 	EXPECT_TRUE(RunGitStage(context, resources).Succeeded());
 	// The runner caps the argument count, so 200 paths cannot be one command.
-	EXPECT_GT(git.invocations.size(), 1U);
+	EXPECT_GT(git.Invocations().size(), 1U);
 
 	std::vector<std::wstring> seen;
-	for (const auto& arguments : git.invocations) {
+	for (const auto& arguments : git.Invocations()) {
 		ASSERT_GT(arguments.size(), 3U);
 		EXPECT_EQ(L"add", arguments[0]);
 		// Every chunk repeats the `--` terminator, so no path in any chunk can
@@ -2330,16 +2579,8 @@ TEST(GitStageCommands, SplitsALongPathListAcrossInvocations)
 TEST(GitStageCommands, StopsAtTheFirstFailingChunk)
 {
 	StageGit git;
-	auto context = MakeStageContext(git);
-	context.run = [&git](const std::vector<std::wstring>& arguments) {
-		auto result = git(arguments);
-		if (git.invocations.size() == 1U) {
-			result.status = EGitExecutionStatus::Failed;
-			result.exitCode = 1;
-			result.standardError = "fatal: bad pathspec\n";
-		}
-		return result;
-	};
+	git.FailNextAction("fatal: bad pathspec\n");
+	const auto context = MakeStageContext(git);
 
 	std::vector<GitStageResource> resources;
 	for (int index = 0; index < 200; ++index) {
@@ -2347,7 +2588,7 @@ TEST(GitStageCommands, StopsAtTheFirstFailingChunk)
 	}
 
 	EXPECT_EQ(EGitStageCommandStatus::Failed, RunGitStage(context, resources).status);
-	EXPECT_EQ(1U, git.invocations.size());
+	EXPECT_EQ(1U, git.Invocations().size());
 }
 
 TEST(GitStageCommands, ChunkLimitsReserveWhatTheRunnerPrepends)
@@ -2361,9 +2602,7 @@ TEST(GitStageCommands, ChunkLimitsReserveWhatTheRunnerPrepends)
 
 TEST(GitStageCommands, AnOversizedSinglePathStillGetsItsOwnInvocation)
 {
-	GitPathChunkLimits limits;
-	limits.maximumArguments = 8;
-	limits.maximumCommandLineLength = 16;
+	const GitPathChunkLimits limits{ 8, 16 };
 
 	const auto chunks = BuildGitPathChunks({ L"add", L"-A", L"--" }, { std::wstring(4096, L'x') }, limits);
 	// Truncating it would silently change which file is operated on, so the
@@ -2394,6 +2633,18 @@ TEST(GitStageCommands, RoundTripsEveryFieldOfAnArgumentsPayload)
 	const auto parsed = ParseGitStageArguments(payload);
 	ASSERT_TRUE(parsed.has_value());
 	EXPECT_EQ(resources, *parsed);
+
+	// The wire contract is independent of the field names in the native type.
+	// Preserve both flags even when an untracked row also carries a deletion.
+	constexpr std::string_view mixedStatus =
+		R"([{"group":"workingTree","path":"missing","untracked":true,"deleted":true}])";
+	const auto mixed = ParseGitStageArguments(mixedStatus);
+	ASSERT_TRUE(mixed);
+	ASSERT_EQ(1U, mixed->size());
+	EXPECT_EQ(mixedStatus, BuildGitStageArguments(*mixed));
+	const auto prompt = BuildDiscardPrompt(*mixed, true);
+	ASSERT_EQ(1U, prompt.choices.size());
+	EXPECT_EQ(L"Move to Recycle Bin", prompt.choices.front().Label());
 }
 
 TEST(GitStageCommands, EscapesPathsThatJsonCannotCarryLiterally)
@@ -2438,6 +2689,7 @@ TEST(GitStageCommands, RejectsEveryMalformedArgumentsPayload)
 		R"([{}])",                                                   // neither
 		R"([{"group":"index","path":""}])",                          // empty path
 		R"([{"group":"index","path":"a.txt","untracked":"yes"}])",   // flag is not a boolean
+		R"([{"group":"index","path":"a.txt","deleted":1}])",         // no numeric coercion
 		R"([{"group":"index","path":"a.txt"}] trailing)",            // text after the array
 		R"([{"group":"index","path":"a.txt"})",                      // unterminated array
 		R"([{"group":"index","path":"a.txt"},])",                    // trailing comma
@@ -2473,38 +2725,30 @@ TEST(GitStageCommands, GroupTokensAgreeWithThePublishedGroupIds)
 	EXPECT_EQ(kGitUntrackedGroupId, kGitStageGroupTokenUntracked);
 }
 
-//! One expected operand row, spelled out in full.
-GitStageResource Row(std::wstring path, EGitResourceGroup group, bool untracked, bool deleted)
-{
-	return { std::move(path), group, untracked, deleted };
-}
-
 TEST(GitScmPublisher, CollectsOneStageResourcePerRenderedRow)
 {
-	auto state = RepositoryState();
-	state.changes = {
+	auto state = RepositoryState({
 		Change(L"both.txt", L'M', L'M'),
 		Untracked(L"new.txt"),
 		Conflicted(L"conflict.txt", L'U', L'U'),
-	};
+	});
 
 	const auto resources = CollectGitStageResources(state);
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
 	// A row the operand list names is exactly a row the view renders, so the two
 	// counts are the same number derived from the same classification.
-	std::size_t rows = 0;
-	for (const auto& group : publication.provider.groups) rows += group.resources.size();
+	const auto rows = PublishedRowCount(publication.Provider());
 	ASSERT_EQ(rows, resources.size());
 
 	// `both.txt` occupies Staged Changes *and* Changes, which is what makes
 	// "stage all" and "unstage all" name different sets for the same file.
 	ASSERT_EQ(4U, resources.size());
-	EXPECT_EQ(Row(L"both.txt", EGitResourceGroup::Index, false, false), resources[0]);
-	EXPECT_EQ(Row(L"both.txt", EGitResourceGroup::WorkingTree, false, false), resources[1]);
+	EXPECT_EQ(GitStageResource(L"both.txt", EGitResourceGroup::Index, false, false), resources[0]);
+	EXPECT_EQ(GitStageResource(L"both.txt", EGitResourceGroup::WorkingTree, false, false), resources[1]);
 	// Under the default `mixed` policy an untracked file is listed in Changes,
 	// so its group is WorkingTree while its status is still untracked.
-	EXPECT_EQ(Row(L"new.txt", EGitResourceGroup::WorkingTree, true, false), resources[2]);
-	EXPECT_EQ(Row(L"conflict.txt", EGitResourceGroup::Merge, false, false), resources[3]);
+	EXPECT_EQ(GitStageResource(L"new.txt", EGitResourceGroup::WorkingTree, true, false), resources[2]);
+	EXPECT_EQ(GitStageResource(L"conflict.txt", EGitResourceGroup::Merge, false, false), resources[3]);
 }
 
 TEST(GitScmPublisher, MarksDeletionPerRowRatherThanPerFile)
@@ -2512,35 +2756,33 @@ TEST(GitScmPublisher, MarksDeletionPerRowRatherThanPerFile)
 	auto state = RepositoryState();
 	// Staged as an addition, then deleted from the worktree: the same file, two
 	// rows, and only the second one is a deletion.
-	state.changes = { Change(L"gone.txt", L'A', L'D'), Change(L"removed.txt", L'D', L'.') };
+	state = RepositoryState({ Change(L"gone.txt", L'A', L'D'), Change(L"removed.txt", L'D', L'.') });
 
 	const auto resources = CollectGitStageResources(state);
 	ASSERT_EQ(3U, resources.size());
-	EXPECT_EQ(EGitResourceGroup::Index, resources[0].group);
-	EXPECT_FALSE(resources[0].deleted);
-	EXPECT_EQ(EGitResourceGroup::WorkingTree, resources[1].group);
-	EXPECT_TRUE(resources[1].deleted);
-	EXPECT_EQ(EGitResourceGroup::Index, resources[2].group);
-	EXPECT_TRUE(resources[2].deleted);
+	EXPECT_EQ(EGitResourceGroup::Index, resources[0].Group());
+	EXPECT_FALSE(resources[0].IsDeletion());
+	EXPECT_EQ(EGitResourceGroup::WorkingTree, resources[1].Group());
+	EXPECT_TRUE(resources[1].IsDeletion());
+	EXPECT_EQ(EGitResourceGroup::Index, resources[2].Group());
+	EXPECT_TRUE(resources[2].IsDeletion());
 }
 
 TEST(GitScmPublisher, CollectsSeparateUntrackedRowsUnderTheSeparatePolicy)
 {
-	auto state = RepositoryState();
-	state.changes = { Untracked(L"new.txt") };
+	auto state = RepositoryState({ Untracked(L"new.txt") });
 
 	const auto separate = CollectGitStageResources(state, EUntrackedChangesPolicy::Separate);
 	ASSERT_EQ(1U, separate.size());
-	EXPECT_EQ(EGitResourceGroup::Untracked, separate[0].group);
-	EXPECT_TRUE(separate[0].untracked);
+	EXPECT_EQ(EGitResourceGroup::Untracked, separate[0].Group());
+	EXPECT_TRUE(separate[0].IsUntracked());
 	// Hidden renders no row at all, so there is no operand either.
 	EXPECT_TRUE(CollectGitStageResources(state, EUntrackedChangesPolicy::Hidden).empty());
 }
 
 TEST(GitScmPublisher, CollectsNothingWithoutARepository)
 {
-	GitScmState state;
-	state.changes = { Change(L"a.txt", L'.', L'M') };
+	const GitScmState state{ false, {}, {}, {}, 0, 0, { Change(L"a.txt", L'.', L'M') } };
 	// "No repository here" retracts the provider, so there is no rendered row for
 	// a stale change list to become an operand of.
 	EXPECT_TRUE(CollectGitStageResources(state).empty());
@@ -2548,45 +2790,43 @@ TEST(GitScmPublisher, CollectsNothingWithoutARepository)
 
 TEST(GitScmPublisher, GivesEveryPublishedRowItsOwnOperand)
 {
-	auto state = RepositoryState();
-	state.changes = {
+	auto state = RepositoryState({
 		Change(L"both.txt", L'M', L'M'),
 		Untracked(L"new.txt"),
 		Conflicted(L"conflict.txt", L'U', L'U'),
-	};
+	});
 
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
 	// The side table is one entry per *row*, not per file: the decoration table
 	// above is keyed by URI and legitimately holds fewer entries.
-	std::size_t rows = 0;
-	for (const auto& group : publication.provider.groups) rows += group.resources.size();
-	ASSERT_EQ(rows, publication.operands.size());
-	EXPECT_EQ(3U, publication.decorations.size());
+	const auto rows = PublishedRowCount(publication.Provider());
+	ASSERT_EQ(rows, publication.Operands().size());
+	EXPECT_EQ(3U, publication.Decorations().size());
 
 	// Every rendered row must find its operand through the (uri, group) key the
 	// view joins on, and both halves are required: the same URI appears in two
 	// groups, and those two rows stage and unstage different things. Position is
 	// not the contract — the operand list follows the change walk, while the
 	// groups are four separate lists.
-	for (const auto& group : publication.provider.groups) {
-		const auto kind = ParseGitResourceGroupId(group.id);
+	for (const auto& group : publication.Provider().Groups()) {
+		const auto kind = ParseGitResourceGroupId(group.Id());
 		ASSERT_TRUE(kind.has_value());
-		for (const auto& resource : group.resources) {
-			const auto uri = resource.resourceUri.ToString();
-			const auto found = std::find_if(publication.operands.begin(), publication.operands.end(),
+		for (const auto& resource : group.Resources()) {
+			const auto uri = resource.ResourceUri().ToString();
+			const auto found = std::find_if(publication.Operands().begin(), publication.Operands().end(),
 				[&uri, &kind](const GitResourceOperand& candidate) {
-					return candidate.resource.group == *kind && candidate.resourceUri == uri;
+					return candidate.Resource().Group() == *kind && candidate.ResourceUri() == uri;
 				});
-			EXPECT_NE(publication.operands.end(), found);
+			EXPECT_NE(publication.Operands().end(), found);
 		}
 	}
 
 	// One derivation, two consumers. A second walk that disagreed by one row
 	// would let a menu name a file the view is not showing.
 	const auto collected = CollectGitStageResources(state);
-	ASSERT_EQ(collected.size(), publication.operands.size());
+	ASSERT_EQ(collected.size(), publication.Operands().size());
 	for (std::size_t i = 0; i < collected.size(); ++i) {
-		EXPECT_EQ(collected[i], publication.operands[i].resource);
+		EXPECT_EQ(collected[i], publication.Operands()[i].Resource());
 	}
 }
 
@@ -2596,26 +2836,24 @@ const GitDiffRow* FindDiffRow(const std::vector<GitDiffRowEntry>& rows,
 {
 	const auto found = std::find_if(rows.begin(), rows.end(),
 		[path, group](const GitDiffRowEntry& entry) {
-			return entry.group == group && entry.row.path == path;
+			return entry.Group() == group && entry.Row().Path() == path;
 		});
-	return found == rows.end() ? nullptr : &found->row;
+	return found == rows.end() ? nullptr : &found->Row();
 }
 
 TEST(GitScmPublisher, CollectsOneDiffRowPerRenderedRow)
 {
-	auto state = RepositoryState();
-	state.changes = {
+	auto state = RepositoryState({
 		Change(L"both.txt", L'M', L'M'),
 		Untracked(L"new.txt"),
 		Conflicted(L"conflict.txt", L'U', L'U'),
-	};
+	});
 
 	const auto rows = CollectGitDiffRows(state);
 	const auto publication = BuildGitPublication(Owner(), LR"(C:\repo)", state);
 	// One derivation, three consumers. A row the diff resolver sees is exactly a
 	// row the view renders and a row a menu can name.
-	std::size_t rendered = 0;
-	for (const auto& group : publication.provider.groups) rendered += group.resources.size();
+	const auto rendered = PublishedRowCount(publication.Provider());
 	ASSERT_EQ(rendered, rows.size());
 	ASSERT_EQ(CollectGitStageResources(state).size(), rows.size());
 
@@ -2623,13 +2861,13 @@ TEST(GitScmPublisher, CollectsOneDiffRowPerRenderedRow)
 	// compares HEAD with the index while the Changes row compares the index with
 	// the worktree.
 	ASSERT_EQ(4U, rows.size());
-	EXPECT_EQ(EGitResourceGroup::Index, rows[0].group);
-	EXPECT_EQ(EGitFileStatus::IndexModified, rows[0].row.status);
-	EXPECT_EQ(EGitResourceGroup::WorkingTree, rows[1].group);
-	EXPECT_EQ(EGitFileStatus::Modified, rows[1].row.status);
-	EXPECT_EQ(EGitFileStatus::Untracked, rows[2].row.status);
-	EXPECT_EQ(EGitResourceGroup::Merge, rows[3].group);
-	EXPECT_EQ(EGitFileStatus::BothModified, rows[3].row.status);
+	EXPECT_EQ(EGitResourceGroup::Index, rows[0].Group());
+	EXPECT_EQ(EGitFileStatus::IndexModified, rows[0].Row().Status());
+	EXPECT_EQ(EGitResourceGroup::WorkingTree, rows[1].Group());
+	EXPECT_EQ(EGitFileStatus::Modified, rows[1].Row().Status());
+	EXPECT_EQ(EGitFileStatus::Untracked, rows[2].Row().Status());
+	EXPECT_EQ(EGitResourceGroup::Merge, rows[3].Group());
+	EXPECT_EQ(EGitFileStatus::BothModified, rows[3].Row().Status());
 }
 
 TEST(GitScmPublisher, AnUnstagedEditIsComparedAgainstWhicheverSideHoldsTheStagedWork)
@@ -2638,12 +2876,12 @@ TEST(GitScmPublisher, AnUnstagedEditIsComparedAgainstWhicheverSideHoldsTheStaged
 	// `both.txt` is staged *and* edited again; `only.txt` is edited with nothing
 	// staged. Upstream's `sanitizeRef('~')` searches the index group for the
 	// path, so this is one fact per change rather than one per row.
-	state.changes = { Change(L"both.txt", L'M', L'M'), Change(L"only.txt", L'.', L'M') };
+	state = RepositoryState({ Change(L"both.txt", L'M', L'M'), Change(L"only.txt", L'.', L'M') });
 	const auto rows = CollectGitDiffRows(state);
 
 	const auto* staged = FindDiffRow(rows, L"both.txt", EGitResourceGroup::WorkingTree);
 	ASSERT_NE(nullptr, staged);
-	EXPECT_TRUE(staged->stagedInIndex);
+	EXPECT_TRUE(staged->StagedInIndex());
 	const auto stagedInput = ResolveGitDiffInput(*staged);
 	ASSERT_TRUE(stagedInput.original.has_value());
 	// The empty ref is the index: without it the diff would silently include the
@@ -2652,7 +2890,7 @@ TEST(GitScmPublisher, AnUnstagedEditIsComparedAgainstWhicheverSideHoldsTheStaged
 
 	const auto* plain = FindDiffRow(rows, L"only.txt", EGitResourceGroup::WorkingTree);
 	ASSERT_NE(nullptr, plain);
-	EXPECT_FALSE(plain->stagedInIndex);
+	EXPECT_FALSE(plain->StagedInIndex());
 	const auto plainInput = ResolveGitDiffInput(*plain);
 	ASSERT_TRUE(plainInput.original.has_value());
 	EXPECT_EQ(L"HEAD"s, plainInput.original->ref);
@@ -2669,34 +2907,31 @@ TEST(GitScmPublisher, AnUnstagedEditIsComparedAgainstWhicheverSideHoldsTheStaged
 TEST(GitScmPublisher, ADiffRowKeepsThePreRenameNameHeadKnowsTheContentUnder)
 {
 	auto state = RepositoryState();
-	auto renamed = Change(L"new.txt", L'R', L'.');
-	renamed.originalPath = L"old.txt";
-	state.changes = { renamed };
+	const GitChange renamed{ L"new.txt", L'R', L'.', false, L"old.txt" };
+	state = RepositoryState({ renamed });
 
 	const auto rows = CollectGitDiffRows(state);
 	ASSERT_EQ(1U, rows.size());
-	EXPECT_EQ(L"new.txt"s, rows[0].row.path);
-	EXPECT_EQ(L"old.txt"s, rows[0].row.originalPath);
-	const auto input = ResolveGitDiffInput(rows[0].row);
+	EXPECT_EQ(L"new.txt"s, rows[0].Row().Path());
+	EXPECT_EQ(L"old.txt"s, rows[0].Row().OriginalPath());
+	const auto input = ResolveGitDiffInput(rows[0].Row());
 	ASSERT_TRUE(input.original.has_value());
 	EXPECT_EQ(L"old.txt"s, input.original->path);
 }
 
 TEST(GitScmPublisher, CollectsNoDiffRowForAThingTheViewDoesNotRender)
 {
-	auto state = RepositoryState();
-	state.changes = { Untracked(L"new.txt") };
+	auto state = RepositoryState({ Untracked(L"new.txt") });
 
 	const auto separate = CollectGitDiffRows(state, EUntrackedChangesPolicy::Separate);
 	ASSERT_EQ(1U, separate.size());
-	EXPECT_EQ(EGitResourceGroup::Untracked, separate[0].group);
+	EXPECT_EQ(EGitResourceGroup::Untracked, separate[0].Group());
 	// Hidden renders no row, so there is nothing to open a diff on.
 	EXPECT_TRUE(CollectGitDiffRows(state, EUntrackedChangesPolicy::Hidden).empty());
 
 	// "No repository here" retracts the provider, so a stale change list must not
 	// become a diff the user can open.
-	GitScmState none;
-	none.changes = { Change(L"a.txt", L'.', L'M') };
+	const GitScmState none{ false, {}, {}, {}, 0, 0, { Change(L"a.txt", L'.', L'M') } };
 	EXPECT_TRUE(CollectGitDiffRows(none).empty());
 }
 
@@ -2746,10 +2981,10 @@ TEST(GitScmMenus, OmitsEveryUpstreamEntryThatHasNoRouteHere)
 	for (const auto group : { EGitResourceGroup::Merge, EGitResourceGroup::Index,
 			EGitResourceGroup::WorkingTree, EGitResourceGroup::Untracked }) {
 		for (const auto& item : BuildGitResourceContextMenu(group)) {
-			EXPECT_EQ(unroutable.end(), std::find(unroutable.begin(), unroutable.end(), item.commandId));
+			EXPECT_EQ(unroutable.end(), std::find(unroutable.begin(), unroutable.end(), item.CommandId()));
 			// A separator carries neither id nor title; everything else carries both.
-			EXPECT_EQ(item.separator, item.commandId.empty());
-			EXPECT_EQ(item.separator, item.title.empty());
+			EXPECT_EQ(item.Separator(), item.CommandId().empty());
+			EXPECT_EQ(item.Separator(), item.Title().empty());
 		}
 	}
 }
@@ -2759,7 +2994,7 @@ TEST(GitScmMenus, TitlesAreUpstreamsBareStringsNotTheCommandPalettePrefixedOnes)
 	// `WorkbenchCommandDescriptor::title` is `Git: Stage Changes`, which is the
 	// Command Palette's form. A menu that reused it would read wrong in place.
 	for (const auto& item : BuildGitResourceContextMenu(EGitResourceGroup::WorkingTree)) {
-		EXPECT_EQ(std::wstring::npos, item.title.find(L"Git: "));
+		EXPECT_EQ(std::wstring::npos, item.Title().find(L"Git: "));
 	}
 }
 
@@ -2824,24 +3059,24 @@ TEST(GitScmMenus, ResolvesToolbarAndHistoryMenuTextWithoutChangingCommandIds)
 
 	const auto overflow = BuildGitScmTitleOverflowMenu(text);
 	ASSERT_EQ(7u, overflow.size());
-	EXPECT_EQ("git.pull", overflow[0].commandId);
-	EXPECT_EQ(L"Localized Pull", overflow[0].title);
-	EXPECT_EQ("git.push", overflow[1].commandId);
-	EXPECT_EQ(L"Localized Push", overflow[1].title);
-	EXPECT_EQ(L"Localized Clone", overflow[2].title);
-	EXPECT_EQ(L"Localized Checkout", overflow[3].title);
-	EXPECT_EQ(L"Localized Fetch One", overflow[4].title);
-	EXPECT_EQ(L"Localized Output", overflow.back().title);
+	EXPECT_EQ("git.pull", overflow[0].CommandId());
+	EXPECT_EQ(L"Localized Pull", overflow[0].Title());
+	EXPECT_EQ("git.push", overflow[1].CommandId());
+	EXPECT_EQ(L"Localized Push", overflow[1].Title());
+	EXPECT_EQ(L"Localized Clone", overflow[2].Title());
+	EXPECT_EQ(L"Localized Checkout", overflow[3].Title());
+	EXPECT_EQ(L"Localized Fetch One", overflow[4].Title());
+	EXPECT_EQ(L"Localized Output", overflow.back().Title());
 
 	const auto historyToolbar = BuildGitScmHistoryTitleToolbarActions(text);
 	EXPECT_EQ(L"Localized Fetch", historyToolbar[0].tooltip);
 	EXPECT_EQ(L"Localized Pull", historyToolbar[1].tooltip);
 	const auto historyMenu = BuildGitHistoryItemContextMenu(text);
 	ASSERT_EQ(2u, historyMenu.size());
-	EXPECT_EQ("git.copyCommitId", historyMenu[0].commandId);
-	EXPECT_EQ(L"Localized Hash", historyMenu[0].title);
-	EXPECT_EQ("git.copyCommitMessage", historyMenu[1].commandId);
-	EXPECT_EQ(L"Localized Message", historyMenu[1].title);
+	EXPECT_EQ("git.copyCommitId", historyMenu[0].CommandId());
+	EXPECT_EQ(L"Localized Hash", historyMenu[0].Title());
+	EXPECT_EQ("git.copyCommitMessage", historyMenu[1].CommandId());
+	EXPECT_EQ(L"Localized Message", historyMenu[1].Title());
 }
 
 //! A throwaway git metadata directory. `ReadInProgressState` probes `MERGE_HEAD`
@@ -2850,8 +3085,8 @@ TEST(GitScmMenus, ResolvesToolbarAndHistoryMenuTextWithoutChangingCommandIds)
 class TemporaryGitDirectory final {
 public:
 	explicit TemporaryGitDirectory(const wchar_t* name)
+		: m_path(std::filesystem::temp_directory_path() / L"sakura-git-commit-test" / name)
 	{
-		m_path = std::filesystem::temp_directory_path() / L"sakura-git-commit-test" / name;
 		std::error_code ignored;
 		std::filesystem::remove_all(m_path, ignored);
 		std::filesystem::create_directories(m_path);
@@ -2893,12 +3128,7 @@ std::string NarrowGitOutput(std::wstring_view text)
 //! `-c user.useConfigOnly=true` in front, so the verb is not always first.
 //!
 class CommitGit final {
-public:
-	struct Invocation final {
-		std::vector<std::wstring> arguments;
-		std::string standardInput;
-	};
-
+	using Invocation = std::pair<std::vector<std::wstring>, std::string>;
 	std::vector<Invocation> invocations;
 	//! `rev-parse --absolute-git-dir`. Empty fails the probe, which is how a
 	//! repository with neither a merge nor a rebase in progress reads here.
@@ -2910,53 +3140,46 @@ public:
 	std::string revList = "0000000 1111111\n";
 	bool revListFails = false;
 	//! `log -1 --format=%B`.
-	std::string headMessage = "previous message\n";
+	static constexpr const char* headMessage = "previous message\n";
 	//! The token identifying the one command that fails, e.g. `commit` or `add`.
 	std::wstring failingCommand;
 	std::string failingStandardError;
 
+public:
+	void UseGitDirectory(std::wstring path) { gitDirectory = std::move(path); }
+	void MissingIdentity() noexcept { identityConfigured = false; }
+	void SetParents(std::string listing) { revList = std::move(listing); }
+	void FailParentRead() noexcept { revListFails = true; }
+	void Fail(std::wstring command, std::string reason)
+	{
+		failingCommand = std::move(command);
+		failingStandardError = std::move(reason);
+	}
+	[[nodiscard]] bool WasCalled() const noexcept { return !invocations.empty(); }
+
 	GitExecutionResult operator()(const std::vector<std::wstring>& arguments, std::string_view standardInput)
 	{
 		invocations.push_back({ arguments, std::string(standardInput) });
-		GitExecutionResult result;
-		result.status = EGitExecutionStatus::Succeeded;
-		result.exitCode = 0;
 		const auto has = [&arguments](std::wstring_view token) {
 			return std::find(arguments.begin(), arguments.end(), token) != arguments.end();
 		};
-		const auto emit = [&result](const std::string& bytes) {
-			result.standardOutput.assign(bytes.begin(), bytes.end());
+		const auto emit = [](std::string_view bytes) {
+			return GitExecutionResult{ EGitExecutionStatus::Succeeded, 0, { bytes.begin(), bytes.end() } };
 		};
 		if (has(L"rev-parse")) {
-			if (gitDirectory.empty()) {
-				result.exitCode = 1;
-			} else {
-				emit(NarrowGitOutput(gitDirectory) + "\n");
-			}
-			return result;
+			if (gitDirectory.empty()) return { EGitExecutionStatus::Succeeded, 1 };
+			return emit(NarrowGitOutput(gitDirectory) + "\n");
 		}
-		if (has(L"config")) {
-			emit(identityConfigured ? "Someone\n" : "");
-			return result;
-		}
+		if (has(L"config")) return emit(identityConfigured ? "Someone\n" : "");
 		if (has(L"rev-list")) {
-			if (revListFails) {
-				result.exitCode = 1;
-			} else {
-				emit(revList);
-			}
-			return result;
+			if (revListFails) return { EGitExecutionStatus::Succeeded, 1 };
+			return emit(revList);
 		}
-		if (has(L"log")) {
-			emit(headMessage);
-			return result;
-		}
+		if (has(L"log")) return emit(headMessage);
 		if (!failingCommand.empty() && has(failingCommand)) {
-			result.status = EGitExecutionStatus::Failed;
-			result.exitCode = 1;
-			result.standardError = failingStandardError;
+			return { EGitExecutionStatus::Failed, 1, {}, failingStandardError };
 		}
-		return result;
+		return { EGitExecutionStatus::Succeeded, 0 };
 	}
 
 	//! Every invocation except the probes above, which are bookkeeping rather
@@ -2964,8 +3187,7 @@ public:
 	[[nodiscard]] std::vector<std::vector<std::wstring>> Operations() const
 	{
 		std::vector<std::vector<std::wstring>> operations;
-		for (const auto& invocation : invocations) {
-			const auto& arguments = invocation.arguments;
+		for (const auto& [arguments, input] : invocations) {
 			const auto has = [&arguments](std::wstring_view token) {
 				return std::find(arguments.begin(), arguments.end(), token) != arguments.end();
 			};
@@ -2978,24 +3200,25 @@ public:
 	//! The stdin of the one `git commit`, which is where the message travels.
 	[[nodiscard]] std::string CommitStandardInput() const
 	{
-		for (const auto& invocation : invocations) {
-			const auto& arguments = invocation.arguments;
+		for (const auto& [arguments, input] : invocations) {
 			if (std::find(arguments.begin(), arguments.end(), L"commit") != arguments.end()) {
-				return invocation.standardInput;
+				return input;
 			}
 		}
 		return {};
 	}
 };
 
-GitCommitCommandContext MakeCommitContext(CommitGit& git)
+GitCommitCommandContext MakeCommitContext(CommitGit& git, GitCommitInteraction interaction = {},
+	GitCommitConfiguration configuration = {})
 {
-	GitCommitCommandContext context;
-	context.repositoryRoot = LR"(C:\repo)";
-	context.run = [&git](const std::vector<std::wstring>& arguments, std::string_view standardInput) {
-		return git(arguments, standardInput);
+	return {
+		.repositoryRoot = LR"(C:\repo)",
+		.run = [&git](const std::vector<std::wstring>& arguments, std::string_view standardInput) {
+			return git(arguments, standardInput);
+		},
+		.interaction = std::move(interaction), .configuration = configuration,
 	};
-	return context;
 }
 
 //! Answers a commit confirmation with a fixed choice and records the prompt.
@@ -3010,19 +3233,19 @@ GitCommitConfirmationPresenter ChooseCommit(
 	};
 }
 
-//! A repository whose HEAD is `main` and already has a commit. The staged paths
-//! are real absolute paths, because the unsaved-document filter joins on them.
-GitCommitRepositoryState CommitState(std::size_t stagedCount, std::size_t workingTreeCount)
+//! Default to an existing main branch. The staged paths are real absolute
+//! paths, because the unsaved-document filter joins on them.
+GitCommitRepositoryState CommitState(std::size_t stagedCount, std::size_t workingTreeCount,
+	std::wstring branch = L"main", bool headHasCommit = true)
 {
-	GitCommitRepositoryState state;
-	state.stagedCount = stagedCount;
-	state.workingTreeCount = workingTreeCount;
-	state.headHasCommit = true;
-	state.headShortName = L"main";
+	std::vector<std::wstring> paths;
 	for (std::size_t index = 0; index < stagedCount; ++index) {
-		state.stagedPaths.push_back(LR"(C:\repo\staged)" + std::to_wstring(index) + L".txt");
+		paths.push_back(LR"(C:\repo\staged)" + std::to_wstring(index) + L".txt");
 	}
-	return state;
+	return {
+		.workingTreeCount = workingTreeCount, .headHasCommit = headHasCommit,
+		.headShortName = std::move(branch), .stagedPaths = std::move(paths),
+	};
 }
 
 //! The exact `git commit` upstream builds for a plain message under the default
@@ -3040,8 +3263,8 @@ TEST(GitCommitCommands, AMessageTravelsOnStdinAndAllowEmptyMessageIsEmittedTwice
 	// time on its `!useEditor` branch. Emitting it once would be tidier and would
 	// also be a different command line.
 	EXPECT_EQ(PlainCommit(), invocation.arguments);
-	EXPECT_EQ("hello", invocation.standardInput);
-	EXPECT_TRUE(invocation.writesStandardInput);
+	EXPECT_EQ("hello", invocation.InputBytes());
+	EXPECT_TRUE(invocation.standardInput.has_value());
 }
 
 TEST(GitCommitCommands, NoMessageOpensStdinAsAnEmptyFileRatherThanAnEditor)
@@ -3051,57 +3274,51 @@ TEST(GitCommitCommands, NoMessageOpensStdinAsAnEmptyFileRatherThanAnEditor)
 		L"--file", L"-", L"--allow-empty-message" }), invocation.arguments);
 	// stdin is still written and closed, which is what keeps git from opening the
 	// editor this build cannot host.
-	EXPECT_TRUE(invocation.writesStandardInput);
-	EXPECT_TRUE(invocation.standardInput.empty());
+	EXPECT_TRUE(invocation.standardInput.has_value());
+	EXPECT_TRUE(invocation.InputBytes().empty());
 }
 
 TEST(GitCommitCommands, AmendWithNoMessageKeepsThePreviousOneWithNoEdit)
 {
-	GitCommitOptions options;
-	options.amend = true;
+	const GitCommitOptions options{ .amend = true };
 	const auto invocation = BuildGitCommitInvocation(L"", options);
 	EXPECT_EQ((std::vector<std::wstring>{ L"-c", L"user.useConfigOnly=true", L"commit", L"--quiet",
 		L"--amend", L"--no-edit", L"--allow-empty-message" }), invocation.arguments);
-	EXPECT_FALSE(invocation.writesStandardInput);
+	EXPECT_FALSE(invocation.standardInput.has_value());
 }
 
 TEST(GitCommitCommands, EveryOptionKeepsUpstreamsOwnArgumentOrder)
 {
-	GitCommitOptions options;
-	options.requireUserConfig = false;
-	options.signoff = true;
-	options.signCommit = false;
-	options.empty = true;
-	options.noVerify = true;
-	const auto invocation = BuildGitCommitInvocation(L"m", options);
+	const auto invocationFor = [](std::optional<bool> sign) {
+		return BuildGitCommitInvocation(L"m", {
+			.signoff = true, .empty = true, .noVerify = true, .signCommit = sign, .requireUserConfig = false,
+		});
+	};
+	const auto invocation = invocationFor(false);
 	// `--no-gpg-sign` is what `signCommit = false` means; saying nothing about
 	// signing is a third state, and it is `std::nullopt`.
 	EXPECT_EQ((std::vector<std::wstring>{ L"commit", L"--quiet", L"--allow-empty-message", L"--file", L"-",
 		L"--allow-empty-message", L"--signoff", L"--no-gpg-sign", L"--allow-empty", L"--no-verify" }),
 		invocation.arguments);
 
-	options.signCommit = true;
 	EXPECT_EQ((std::vector<std::wstring>{ L"commit", L"--quiet", L"--allow-empty-message", L"--file", L"-",
 		L"--allow-empty-message", L"--signoff", L"-S", L"--allow-empty", L"--no-verify" }),
-		BuildGitCommitInvocation(L"m", options).arguments);
+		invocationFor(true).arguments);
 
 	// Saying nothing about signing is a third state, distinct from both of the
 	// above, and it must emit neither flag rather than defaulting to one.
-	options.signCommit.reset();
 	EXPECT_EQ((std::vector<std::wstring>{ L"commit", L"--quiet", L"--allow-empty-message", L"--file", L"-",
 		L"--allow-empty-message", L"--signoff", L"--allow-empty", L"--no-verify" }),
-		BuildGitCommitInvocation(L"m", options).arguments);
+		invocationFor(std::nullopt).arguments);
 }
 
 TEST(GitCommitCommands, TheEditorPathNeitherWritesStdinNorRepeatsAllowEmptyMessage)
 {
-	GitCommitOptions options;
-	options.useEditor = true;
-	options.verbose = true;
+	const GitCommitOptions options{ .verbose = true, .useEditor = true };
 	const auto invocation = BuildGitCommitInvocation(L"", options);
 	EXPECT_EQ((std::vector<std::wstring>{ L"-c", L"user.useConfigOnly=true", L"commit", L"--quiet",
 		L"--verbose" }), invocation.arguments);
-	EXPECT_FALSE(invocation.writesStandardInput);
+	EXPECT_FALSE(invocation.standardInput.has_value());
 }
 
 TEST(GitCommitCommands, RepositoryStateCountsGroupsSeparatelyAndKeepsStagedPathsAbsolute)
@@ -3112,7 +3329,7 @@ TEST(GitCommitCommands, RepositoryStateCountsGroupsSeparatelyAndKeepsStagedPaths
 	};
 
 	const auto state = BuildGitCommitRepositoryState(LR"(C:\repo)", resources, L"main", true);
-	EXPECT_EQ(1U, state.stagedCount);
+	EXPECT_EQ(1U, state.StagedCount());
 	// The unsaved-document filter compares absolute paths, so the staged set's
 	// identity - not merely its size - has to survive this derivation.
 	EXPECT_EQ((std::vector<std::wstring>{ LR"(C:\repo\a.txt)" }), state.stagedPaths);
@@ -3163,7 +3380,7 @@ TEST(GitCommitCommands, PromptsCarryUpstreamsOwnStringsAndSeverity)
 TEST(GitCommitCommands, CommitsTheInputBoxMessageAndThenClearsTheBox)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
+	const auto context = MakeCommitContext(git);
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"a message", {});
 	EXPECT_EQ(EGitCommitCommandStatus::Succeeded, result.status);
@@ -3179,14 +3396,15 @@ TEST(GitCommitCommands, CommitsTheInputBoxMessageAndThenClearsTheBox)
 TEST(GitCommitCommands, AnEmptyBoxPromptsForAMessageAndNamesTheBranch)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
 	std::wstring placeholder;
 	std::wstring prompt;
-	context.promptForMessage = [&](std::wstring_view p, std::wstring_view q) -> std::optional<std::wstring> {
-		placeholder = p;
-		prompt = q;
-		return std::wstring(L"typed");
-	};
+	const auto context = MakeCommitContext(git, {
+		.promptForMessage = [&](std::wstring_view p, std::wstring_view q) -> std::optional<std::wstring> {
+			placeholder = p;
+			prompt = q;
+			return std::wstring(L"typed");
+		},
+	});
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(1, 0), L"", {}).Succeeded());
 	// Which branch the commit lands on is the operational-safety half of this
@@ -3199,14 +3417,14 @@ TEST(GitCommitCommands, AnEmptyBoxPromptsForAMessageAndNamesTheBranch)
 TEST(GitCommitCommands, ADetachedHeadFallsBackToTheBranchlessPlaceholder)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
 	std::wstring placeholder;
-	context.promptForMessage = [&](std::wstring_view p, std::wstring_view) -> std::optional<std::wstring> {
-		placeholder = p;
-		return std::wstring(L"typed");
-	};
-	auto state = CommitState(1, 0);
-	state.headShortName.clear();
+	const auto context = MakeCommitContext(git, {
+		.promptForMessage = [&](std::wstring_view p, std::wstring_view) -> std::optional<std::wstring> {
+			placeholder = p;
+			return std::wstring(L"typed");
+		},
+	});
+	const auto state = CommitState(1, 0, {});
 
 	EXPECT_TRUE(RunGitCommit(context, state, L"", {}).Succeeded());
 	EXPECT_EQ(L"Commit message", placeholder);
@@ -3215,8 +3433,9 @@ TEST(GitCommitCommands, ADetachedHeadFallsBackToTheBranchlessPlaceholder)
 TEST(GitCommitCommands, DismissingTheMessagePromptCancelsAndLeavesTheBoxAlone)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
-	context.promptForMessage = [](std::wstring_view, std::wstring_view) { return std::nullopt; };
+	const auto context = MakeCommitContext(git, {
+		.promptForMessage = [](std::wstring_view, std::wstring_view) { return std::nullopt; },
+	});
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"", {});
 	EXPECT_EQ(EGitCommitCommandStatus::Cancelled, result.status);
@@ -3227,10 +3446,11 @@ TEST(GitCommitCommands, DismissingTheMessagePromptCancelsAndLeavesTheBoxAlone)
 TEST(GitCommitCommands, AnEmptyMessageWithNothingToAmendCommitsNothing)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
 	// An empty box is a dismissal; an empty *answer* is a real answer, and
 	// upstream still refuses to commit on it unless amending.
-	context.promptForMessage = [](std::wstring_view, std::wstring_view) { return std::wstring{}; };
+	const auto context = MakeCommitContext(git, {
+		.promptForMessage = [](std::wstring_view, std::wstring_view) { return std::wstring{}; },
+	});
 
 	EXPECT_EQ(EGitCommitCommandStatus::NotApplicable, RunGitCommit(context, CommitState(1, 0), L"", {}).status);
 	EXPECT_TRUE(git.Operations().empty());
@@ -3239,14 +3459,14 @@ TEST(GitCommitCommands, AnEmptyMessageWithNothingToAmendCommitsNothing)
 TEST(GitCommitCommands, AmendingOverAnExistingCommitNeedsNoMessageAtAll)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
 	bool prompted = false;
-	context.promptForMessage = [&](std::wstring_view, std::wstring_view) {
-		prompted = true;
-		return std::wstring{};
-	};
-	GitCommitOptions options;
-	options.amend = true;
+	const auto context = MakeCommitContext(git, {
+		.promptForMessage = [&](std::wstring_view, std::wstring_view) {
+			prompted = true;
+			return std::wstring{};
+		},
+	});
+	const GitCommitOptions options{ .amend = true };
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(1, 0), L"", options).Succeeded());
 	// Upstream deliberately yields no message here so `--amend --no-edit` keeps
@@ -3261,8 +3481,9 @@ TEST(GitCommitCommands, NothingStagedOffersToStageEverythingAndThenAddsTheWholeW
 {
 	CommitGit git;
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0, &prompts);
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0, &prompts),
+	});
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(0, 1), L"m", {}).Succeeded());
 	ASSERT_EQ(1U, prompts.size());
@@ -3277,8 +3498,9 @@ TEST(GitCommitCommands, NothingStagedOffersToStageEverythingAndThenAddsTheWholeW
 TEST(GitCommitCommands, DecliningTheSmartCommitSuggestionCommitsNothing)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(std::nullopt);
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(std::nullopt),
+	});
 
 	EXPECT_EQ(EGitCommitCommandStatus::Cancelled, RunGitCommit(context, CommitState(0, 1), L"m", {}).status);
 	EXPECT_TRUE(git.Operations().empty());
@@ -3288,9 +3510,9 @@ TEST(GitCommitCommands, SuggestSmartCommitOffReturnsEarlyWithoutAsking)
 {
 	CommitGit git;
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0, &prompts);
-	context.configuration.suggestSmartCommit = false;
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0, &prompts),
+	}, { .suggestSmartCommit = false });
 
 	EXPECT_EQ(EGitCommitCommandStatus::NotApplicable, RunGitCommit(context, CommitState(0, 1), L"m", {}).status);
 	EXPECT_TRUE(prompts.empty());
@@ -3301,8 +3523,9 @@ TEST(GitCommitCommands, NoChangesAtAllOffersAnEmptyCommitAndDeclineCommitsNothin
 {
 	CommitGit git;
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(std::nullopt, &prompts);
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(std::nullopt, &prompts),
+	});
 
 	EXPECT_EQ(EGitCommitCommandStatus::NotApplicable, RunGitCommit(context, CommitState(0, 0), L"m", {}).status);
 	ASSERT_EQ(1U, prompts.size());
@@ -3310,8 +3533,9 @@ TEST(GitCommitCommands, NoChangesAtAllOffersAnEmptyCommitAndDeclineCommitsNothin
 	EXPECT_TRUE(git.Operations().empty());
 
 	CommitGit accepted;
-	auto acceptedContext = MakeCommitContext(accepted);
-	acceptedContext.confirm = ChooseCommit(0);
+	const auto acceptedContext = MakeCommitContext(accepted, {
+		.confirm = ChooseCommit(0),
+	});
 	EXPECT_TRUE(RunGitCommit(acceptedContext, CommitState(0, 0), L"m", {}).Succeeded());
 	ASSERT_EQ(1U, accepted.Operations().size());
 	auto expected = PlainCommit();
@@ -3323,11 +3547,12 @@ TEST(GitCommitCommands, UnsavedStagedDocumentsAreSavedAndRestagedBeforeCommittin
 {
 	CommitGit git;
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0, &prompts);
-	context.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; };
 	bool saved = false;
-	context.saveDocuments = [&saved]() { saved = true; return true; };
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0, &prompts),
+		.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; },
+		.saveDocuments = [&saved]() { saved = true; return true; },
+	});
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(1, 0), L"m", {}).Succeeded());
 	ASSERT_EQ(1U, prompts.size());
@@ -3338,16 +3563,31 @@ TEST(GitCommitCommands, UnsavedStagedDocumentsAreSavedAndRestagedBeforeCommittin
 	// bytes have to be re-added or the commit records the pre-save content.
 	EXPECT_EQ((std::vector<std::wstring>{ L"add", L"-A", L"--", LR"(C:\repo\staged0.txt)" }), git.Operations()[0]);
 	EXPECT_EQ(PlainCommit(), git.Operations()[1]);
+
+	CommitGit multiple;
+	const auto several = MakeCommitContext(multiple, {
+		.confirm = ChooseCommit(0),
+		.dirtyDocuments = [] {
+			return std::vector<std::wstring>{ L"c:/repo/STAGED1.txt", L"C:/repo/other.txt", L"C:/repo/staged0.txt" };
+		},
+		.saveDocuments = [] { return true; },
+	});
+	ASSERT_TRUE(RunGitCommit(several, CommitState(2, 0), L"m", {}).Succeeded());
+	ASSERT_EQ(2U, multiple.Operations().size());
+	EXPECT_EQ((std::vector<std::wstring>{
+		L"add", L"-A", L"--", L"c:/repo/STAGED1.txt", L"C:/repo/staged0.txt" }), multiple.Operations()[0]);
+	EXPECT_EQ(PlainCommit(), multiple.Operations()[1]);
 }
 
 TEST(GitCommitCommands, CommittingWithoutSavingSkipsTheSaveAndTheRestage)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(1);
-	context.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; };
 	bool saved = false;
-	context.saveDocuments = [&saved]() { saved = true; return true; };
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(1),
+		.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; },
+		.saveDocuments = [&saved]() { saved = true; return true; },
+	});
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(1, 0), L"m", {}).Succeeded());
 	EXPECT_FALSE(saved);
@@ -3359,11 +3599,12 @@ TEST(GitCommitCommands, AFailedSaveStopsTheCommitRatherThanCommittingStaleBytes)
 {
 	CommitGit git;
 	std::vector<std::wstring> messages;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0);
-	context.message = [&messages](std::wstring_view message) { messages.emplace_back(message); };
-	context.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; };
-	context.saveDocuments = []() { return false; };
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0),
+		.message = [&messages](std::wstring_view message) { messages.emplace_back(message); },
+		.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; },
+		.saveDocuments = []() { return false; },
+	});
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"m", {});
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3375,10 +3616,11 @@ TEST(GitCommitCommands, AFailedSaveStopsTheCommitRatherThanCommittingStaleBytes)
 TEST(GitCommitCommands, DismissingTheUnsavedPromptCancels)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(std::nullopt);
-	context.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; };
-	context.saveDocuments = []() { return true; };
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(std::nullopt),
+		.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\staged0.txt)" }; },
+		.saveDocuments = []() { return true; },
+	});
 
 	EXPECT_EQ(EGitCommitCommandStatus::Cancelled, RunGitCommit(context, CommitState(1, 0), L"m", {}).status);
 	EXPECT_TRUE(git.Operations().empty());
@@ -3388,12 +3630,13 @@ TEST(GitCommitCommands, WithSomethingStagedTheUnsavedPromptOnlyNamesStagedDocume
 {
 	CommitGit git;
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0, &prompts);
 	// A dirty document that is not staged cannot be left out of this commit,
 	// because it was never going into it.
-	context.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\other.txt)" }; };
-	context.saveDocuments = []() { return true; };
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0, &prompts),
+		.dirtyDocuments = []() { return std::vector<std::wstring>{ LR"(C:\repo\other.txt)" }; },
+		.saveDocuments = []() { return true; },
+	});
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(1, 0), L"m", {}).Succeeded());
 	EXPECT_TRUE(prompts.empty());
@@ -3405,10 +3648,10 @@ TEST(GitCommitCommands, NoVerifyIsRefusedUntilItsSettingAllowsIt)
 {
 	CommitGit git;
 	std::vector<std::wstring> messages;
-	auto context = MakeCommitContext(git);
-	context.message = [&messages](std::wstring_view message) { messages.emplace_back(message); };
-	GitCommitOptions options;
-	options.noVerify = true;
+	const auto context = MakeCommitContext(git, {
+		.message = [&messages](std::wstring_view message) { messages.emplace_back(message); },
+	});
+	const GitCommitOptions options{ .noVerify = true };
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"m", options);
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3423,11 +3666,10 @@ TEST(GitCommitCommands, AnAllowedNoVerifyCommitStillConfirmsFirst)
 {
 	CommitGit git;
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(std::nullopt, &prompts);
-	context.configuration.allowNoVerifyCommit = true;
-	GitCommitOptions options;
-	options.noVerify = true;
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(std::nullopt, &prompts),
+	}, { .allowNoVerifyCommit = true });
+	const GitCommitOptions options{ .noVerify = true };
 
 	EXPECT_EQ(EGitCommitCommandStatus::Cancelled, RunGitCommit(context, CommitState(1, 0), L"m", options).status);
 	ASSERT_EQ(1U, prompts.size());
@@ -3435,9 +3677,9 @@ TEST(GitCommitCommands, AnAllowedNoVerifyCommitStillConfirmsFirst)
 	EXPECT_TRUE(git.Operations().empty());
 
 	CommitGit accepted;
-	auto acceptedContext = MakeCommitContext(accepted);
-	acceptedContext.confirm = ChooseCommit(0);
-	acceptedContext.configuration.allowNoVerifyCommit = true;
+	const auto acceptedContext = MakeCommitContext(accepted, {
+		.confirm = ChooseCommit(0),
+	}, { .allowNoVerifyCommit = true });
 	EXPECT_TRUE(RunGitCommit(acceptedContext, CommitState(1, 0), L"m", options).Succeeded());
 	auto expected = PlainCommit();
 	expected.push_back(L"--no-verify");
@@ -3448,11 +3690,11 @@ TEST(GitCommitCommands, AnAllowedNoVerifyCommitStillConfirmsFirst)
 TEST(GitCommitCommands, AFailedCommitReportsGitsOwnReasonAndKeepsTheMessage)
 {
 	CommitGit git;
-	git.failingCommand = L"commit";
-	git.failingStandardError = "error: pathspec did not match\n";
+	git.Fail(L"commit", "error: pathspec did not match\n");
 	std::vector<std::wstring> messages;
-	auto context = MakeCommitContext(git);
-	context.message = [&messages](std::wstring_view message) { messages.emplace_back(message); };
+	const auto context = MakeCommitContext(git, {
+		.message = [&messages](std::wstring_view message) { messages.emplace_back(message); },
+	});
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"m", {});
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3466,10 +3708,9 @@ TEST(GitCommitCommands, AFailedCommitReportsGitsOwnReasonAndKeepsTheMessage)
 TEST(GitCommitCommands, AFailedCommitWithNoConfiguredIdentitySaysSo)
 {
 	CommitGit git;
-	git.failingCommand = L"commit";
-	git.failingStandardError = "error: something\n";
-	git.identityConfigured = false;
-	auto context = MakeCommitContext(git);
+	git.Fail(L"commit", "error: something\n");
+	git.MissingIdentity();
+	const auto context = MakeCommitContext(git);
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"m", {});
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3480,12 +3721,11 @@ TEST(GitCommitCommands, AFailedCommitWithNoConfiguredIdentitySaysSo)
 TEST(GitCommitCommands, AnEmptyMessageAbortIsReportedAsTheCancellationItIs)
 {
 	CommitGit git;
-	git.failingCommand = L"commit";
-	git.failingStandardError = "Aborting commit due to empty commit message\n";
+	git.Fail(L"commit", "Aborting commit due to empty commit message\n");
 	// The identity probes must not be able to overwrite a reason git already
 	// gave, which is why upstream matches stderr before asking about config.
-	git.identityConfigured = false;
-	auto context = MakeCommitContext(git);
+	git.MissingIdentity();
+	const auto context = MakeCommitContext(git);
 
 	EXPECT_EQ(L"Commit operation was cancelled due to empty commit message.",
 		RunGitCommit(context, CommitState(1, 0), L"m", {}).message);
@@ -3494,10 +3734,10 @@ TEST(GitCommitCommands, AnEmptyMessageAbortIsReportedAsTheCancellationItIs)
 TEST(GitCommitCommands, AFailedRestageStopsBeforeTheCommit)
 {
 	CommitGit git;
-	git.failingCommand = L"add";
-	git.failingStandardError = "fatal: bad pathspec\n";
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0);
+	git.Fail(L"add", "fatal: bad pathspec\n");
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0),
+	});
 
 	const auto result = RunGitCommit(context, CommitState(0, 1), L"m", {});
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3512,10 +3752,11 @@ TEST(GitCommitCommands, ARebaseInProgressFailsClosedInsteadOfCommittingOntoADeta
 	directory.MakeDirectory(L"rebase-merge");
 	directory.Touch(L"REBASE_HEAD");
 	CommitGit git;
-	git.gitDirectory = directory.Path();
+	git.UseGitDirectory(directory.Path());
 	std::vector<std::wstring> messages;
-	auto context = MakeCommitContext(git);
-	context.message = [&messages](std::wstring_view message) { messages.emplace_back(message); };
+	const auto context = MakeCommitContext(git, {
+		.message = [&messages](std::wstring_view message) { messages.emplace_back(message); },
+	});
 
 	const auto result = RunGitCommit(context, CommitState(1, 0), L"m", {});
 	// Upstream continues the rebase here; that model does not exist, so this
@@ -3533,8 +3774,8 @@ TEST(GitCommitCommands, AStaleRebaseHeadWithNoRebaseDirectoryDoesNotBlockACommit
 	// refuse an otherwise ordinary commit.
 	directory.Touch(L"REBASE_HEAD");
 	CommitGit git;
-	git.gitDirectory = directory.Path();
-	auto context = MakeCommitContext(git);
+	git.UseGitDirectory(directory.Path());
+	const auto context = MakeCommitContext(git);
 
 	EXPECT_TRUE(RunGitCommit(context, CommitState(1, 0), L"m", {}).Succeeded());
 	ASSERT_EQ(1U, git.Operations().size());
@@ -3546,10 +3787,11 @@ TEST(GitCommitCommands, AMergeInProgressCommitsWithNothingStagedAndNoEmptyCommit
 	const TemporaryGitDirectory directory(L"merge");
 	directory.Touch(L"MERGE_HEAD");
 	CommitGit git;
-	git.gitDirectory = directory.Path();
+	git.UseGitDirectory(directory.Path());
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(0, &prompts);
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(0, &prompts),
+	});
 
 	// A merge with everything already resolved and staged looks like "nothing to
 	// commit" to the counters, and upstream commits it rather than asking.
@@ -3561,13 +3803,12 @@ TEST(GitCommitCommands, AMergeInProgressCommitsWithNothingStagedAndNoEmptyCommit
 
 TEST(GitCommitCommands, MissingCallablesFailInsteadOfSilentlySkippingTheirGate)
 {
-	GitCommitCommandContext context;
-	context.repositoryRoot = LR"(C:\repo)";
+	const GitCommitCommandContext context{ .repositoryRoot = LR"(C:\repo)" };
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, RunGitCommit(context, CommitState(1, 0), L"m", {}).status);
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, RunGitUndoCommit(context, CommitState(1, 0)).status);
 
 	CommitGit git;
-	auto missingConfirm = MakeCommitContext(git);
+	const auto missingConfirm = MakeCommitContext(git);
 	// The suggestion gate has no presenter, so it cannot be answered; staging
 	// everything anyway would be exactly the accident the prompt prevents.
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, RunGitCommit(missingConfirm, CommitState(0, 1), L"m", {}).status);
@@ -3577,7 +3818,7 @@ TEST(GitCommitCommands, MissingCallablesFailInsteadOfSilentlySkippingTheirGate)
 TEST(GitCommitCommands, UndoResetsSoftOntoTheParentAndRestoresTheUndoneMessage)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
+	const auto context = MakeCommitContext(git);
 
 	const auto result = RunGitUndoCommit(context, CommitState(0, 0));
 	EXPECT_EQ(EGitCommitCommandStatus::Succeeded, result.status);
@@ -3594,8 +3835,8 @@ TEST(GitCommitCommands, UndoingTheFirstCommitDeletesHeadAndUnstagesEverything)
 {
 	CommitGit git;
 	// One token is the commit itself, so this commit has no parent to reset onto.
-	git.revList = "0000000\n";
-	auto context = MakeCommitContext(git);
+	git.SetParents("0000000\n");
+	const auto context = MakeCommitContext(git);
 
 	EXPECT_TRUE(RunGitUndoCommit(context, CommitState(0, 0)).Succeeded());
 	ASSERT_EQ(2U, git.Operations().size());
@@ -3603,15 +3844,36 @@ TEST(GitCommitCommands, UndoingTheFirstCommitDeletesHeadAndUnstagesEverything)
 	// With HEAD gone the branch is unborn, so unstaging is `rm --cached`, not a
 	// reset against a HEAD that no longer exists.
 	EXPECT_EQ((std::vector<std::wstring>{ L"rm", L"--cached", L"-r", L"--", L"." }), git.Operations()[1]);
+
+	// Do not unstage after a failed ref update, and do not restore the draft
+	// after either failure. Each failed step must report its own reason once.
+	for (const auto* command : { L"update-ref", L"rm" }) {
+		CommitGit failing;
+		failing.SetParents("0000000\n");
+		failing.Fail(command, "fatal: operation failed\n");
+		std::vector<std::wstring> messages;
+		const auto failureContext = MakeCommitContext(failing, {
+			.message = [&messages](std::wstring_view message) { messages.emplace_back(message); },
+		});
+		const auto result = RunGitUndoCommit(failureContext, CommitState(0, 0));
+		EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
+		EXPECT_FALSE(result.inputBoxValue.has_value());
+		EXPECT_EQ((std::vector<std::wstring>{ L"fatal: operation failed" }), messages);
+		const auto operations = failing.Operations();
+		ASSERT_EQ(std::wstring_view(command) == L"update-ref" ? 1U : 2U, operations.size());
+		EXPECT_EQ(git.Operations()[0], operations[0]);
+		if (operations.size() == 2) EXPECT_EQ(git.Operations()[1], operations[1]);
+	}
 }
 
 TEST(GitCommitCommands, UndoingAMergeCommitIsConfirmedFirst)
 {
 	CommitGit git;
-	git.revList = "0000000 1111111 2222222\n";
+	git.SetParents("0000000 1111111 2222222\n");
 	std::vector<GitCommitPrompt> prompts;
-	auto context = MakeCommitContext(git);
-	context.confirm = ChooseCommit(std::nullopt, &prompts);
+	const auto context = MakeCommitContext(git, {
+		.confirm = ChooseCommit(std::nullopt, &prompts),
+	});
 
 	EXPECT_EQ(EGitCommitCommandStatus::Cancelled, RunGitUndoCommit(context, CommitState(0, 0)).status);
 	ASSERT_EQ(1U, prompts.size());
@@ -3622,22 +3884,22 @@ TEST(GitCommitCommands, UndoingAMergeCommitIsConfirmedFirst)
 TEST(GitCommitCommands, UndoingAnUnbornHeadIsNotApplicableRatherThanAFailure)
 {
 	CommitGit git;
-	auto context = MakeCommitContext(git);
 	std::vector<std::wstring> messages;
-	context.message = [&messages](std::wstring_view message) { messages.emplace_back(message); };
-	auto state = CommitState(0, 0);
-	state.headHasCommit = false;
+	const auto context = MakeCommitContext(git, {
+		.message = [&messages](std::wstring_view message) { messages.emplace_back(message); },
+	});
+	const auto state = CommitState(0, 0, L"main", false);
 
 	EXPECT_EQ(EGitCommitCommandStatus::NotApplicable, RunGitUndoCommit(context, state).status);
 	EXPECT_EQ(1U, messages.size());
-	EXPECT_TRUE(git.invocations.empty());
+	EXPECT_FALSE(git.WasCalled());
 }
 
 TEST(GitCommitCommands, AnUnreadableCommitIsNotUndone)
 {
 	CommitGit git;
-	git.revListFails = true;
-	auto context = MakeCommitContext(git);
+	git.FailParentRead();
+	const auto context = MakeCommitContext(git);
 
 	const auto result = RunGitUndoCommit(context, CommitState(0, 0));
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3650,9 +3912,8 @@ TEST(GitCommitCommands, AnUnreadableCommitIsNotUndone)
 TEST(GitCommitCommands, AFailedUndoResetLeavesTheBoxAlone)
 {
 	CommitGit git;
-	git.failingCommand = L"reset";
-	git.failingStandardError = "fatal: could not reset\n";
-	auto context = MakeCommitContext(git);
+	git.Fail(L"reset", "fatal: could not reset\n");
+	const auto context = MakeCommitContext(git);
 
 	const auto result = RunGitUndoCommit(context, CommitState(0, 0));
 	EXPECT_EQ(EGitCommitCommandStatus::Failed, result.status);
@@ -3730,10 +3991,10 @@ TEST(GitScmModel, EveryDeletedFlavourIsStruckThrough)
 
 TEST(GitDiffModel, AStagedEditComparesHeadWithTheIndex)
 {
-	const auto row = MakeGitDiffRow(Change(L"a.txt", L'M', L'.'), EGitFileStatus::IndexModified, true);
+	const auto row = GitDiffRow(Change(L"a.txt", L'M', L'.'), EGitFileStatus::IndexModified, true);
 	const auto input = ResolveGitDiffInput(row);
 
-	EXPECT_EQ(EGitDiffCommandKind::Diff, input.kind);
+	EXPECT_EQ(EGitDiffCommandKind::Diff, input.Kind());
 	ASSERT_TRUE(input.original.has_value());
 	EXPECT_EQ(EGitDiffSource::Repository, input.original->source);
 	EXPECT_EQ(L"HEAD", input.original->ref);
@@ -3746,9 +4007,8 @@ TEST(GitDiffModel, AStagedEditComparesHeadWithTheIndex)
 
 TEST(GitDiffModel, AStagedRenameReadsHeadUnderTheOldName)
 {
-	auto change = Change(L"new.txt", L'R', L'.');
-	change.originalPath = L"old.txt";
-	const auto row = MakeGitDiffRow(change, EGitFileStatus::IndexRenamed, true);
+	const GitChange change{ L"new.txt", L'R', L'.', false, L"old.txt" };
+	const auto row = GitDiffRow(change, EGitFileStatus::IndexRenamed, true);
 	const auto input = ResolveGitDiffInput(row);
 
 	ASSERT_TRUE(input.original.has_value());
@@ -3766,11 +4026,11 @@ TEST(GitDiffModel, AnUnstagedEditComparesAgainstWhicheverSideHoldsTheBaseline)
 	// Something is staged for this path, so upstream's `sanitizeRef('~')` resolves
 	// to the index. Comparing against HEAD here would silently fold the staged
 	// work into the unstaged row.
-	const auto staged = ResolveGitDiffInput(MakeGitDiffRow(change, EGitFileStatus::Modified, true));
+	const auto staged = ResolveGitDiffInput(GitDiffRow(change, EGitFileStatus::Modified, true));
 	ASSERT_TRUE(staged.original.has_value());
 	EXPECT_EQ(L"", staged.original->ref);
 
-	const auto unstaged = ResolveGitDiffInput(MakeGitDiffRow(change, EGitFileStatus::Modified, false));
+	const auto unstaged = ResolveGitDiffInput(GitDiffRow(change, EGitFileStatus::Modified, false));
 	ASSERT_TRUE(unstaged.original.has_value());
 	EXPECT_EQ(L"HEAD", unstaged.original->ref);
 
@@ -3781,10 +4041,10 @@ TEST(GitDiffModel, AnUnstagedEditComparesAgainstWhicheverSideHoldsTheBaseline)
 
 TEST(GitDiffModel, AnUntrackedFileIsOpenedRatherThanCompared)
 {
-	const auto row = MakeGitDiffRow(Untracked(L"a.txt"), EGitFileStatus::Untracked, false);
+	const auto row = GitDiffRow(Untracked(L"a.txt"), EGitFileStatus::Untracked, false);
 	const auto input = ResolveGitDiffInput(row);
 
-	EXPECT_EQ(EGitDiffCommandKind::Open, input.kind);
+	EXPECT_EQ(EGitDiffCommandKind::Open, input.Kind());
 	EXPECT_FALSE(input.original.has_value());
 	ASSERT_TRUE(input.modified.has_value());
 	EXPECT_EQ(EGitDiffSource::WorkingTree, input.modified->source);
@@ -3793,10 +4053,10 @@ TEST(GitDiffModel, AnUntrackedFileIsOpenedRatherThanCompared)
 
 TEST(GitDiffModel, ADeletedFileOpensWhatWasRemoved)
 {
-	const auto row = MakeGitDiffRow(Change(L"a.txt", L'.', L'D'), EGitFileStatus::Deleted, false);
+	const auto row = GitDiffRow(Change(L"a.txt", L'.', L'D'), EGitFileStatus::Deleted, false);
 	const auto input = ResolveGitDiffInput(row);
 
-	EXPECT_EQ(EGitDiffCommandKind::Open, input.kind);
+	EXPECT_EQ(EGitDiffCommandKind::Open, input.Kind());
 	ASSERT_TRUE(input.modified.has_value());
 	EXPECT_EQ(L"HEAD", input.modified->ref);
 	EXPECT_EQ(L"a.txt (Deleted)", input.title);
@@ -3804,10 +4064,10 @@ TEST(GitDiffModel, ADeletedFileOpensWhatWasRemoved)
 
 TEST(GitDiffModel, AConflictDeletedByUsComparesTheMergeBaseWithTheirs)
 {
-	const auto row = MakeGitDiffRow(Conflicted(L"a.txt", L'D', L'U'), EGitFileStatus::DeletedByUs, false);
+	const auto row = GitDiffRow(Conflicted(L"a.txt", L'D', L'U'), EGitFileStatus::DeletedByUs, false);
 	const auto input = ResolveGitDiffInput(row);
 
-	EXPECT_EQ(EGitDiffCommandKind::Diff, input.kind);
+	EXPECT_EQ(EGitDiffCommandKind::Diff, input.Kind());
 	ASSERT_TRUE(input.original.has_value());
 	EXPECT_EQ(L":1", input.original->ref);
 	ASSERT_TRUE(input.modified.has_value());
@@ -3817,12 +4077,12 @@ TEST(GitDiffModel, AConflictDeletedByUsComparesTheMergeBaseWithTheirs)
 
 TEST(GitDiffModel, AStatusWithNeitherSideRefusesToOpenAnything)
 {
-	const auto row = MakeGitDiffRow(Conflicted(L"a.txt", L'D', L'D'), EGitFileStatus::BothDeleted, false);
+	const auto row = GitDiffRow(Conflicted(L"a.txt", L'D', L'D'), EGitFileStatus::BothDeleted, false);
 	const auto input = ResolveGitDiffInput(row);
 
 	// Both sides are gone. Upstream's arms list neither, and its title switch
 	// falls through to `''`.
-	EXPECT_EQ(EGitDiffCommandKind::None, input.kind);
+	EXPECT_EQ(EGitDiffCommandKind::None, input.Kind());
 	EXPECT_FALSE(input.original.has_value());
 	EXPECT_FALSE(input.modified.has_value());
 	EXPECT_TRUE(input.title.empty());
@@ -3848,7 +4108,7 @@ TEST(GitDiffModel, AnEndpointBecomesGitShowOnlyWhenItReadsTheRepository)
 TEST(GitDiffModel, ARepositoryPathUsesForwardSlashes)
 {
 	auto change = Change(L"dir\\sub\\a.txt", L'M', L'.');
-	const auto input = ResolveGitDiffInput(MakeGitDiffRow(change, EGitFileStatus::IndexModified, true));
+	const auto input = ResolveGitDiffInput(GitDiffRow(change, EGitFileStatus::IndexModified, true));
 
 	ASSERT_TRUE(input.original.has_value());
 	EXPECT_EQ(L"dir/sub/a.txt", input.original->path);
@@ -4235,7 +4495,10 @@ TEST(GitHistoryModel, KeepsTheSharedParentLaneSoTheBranchConnectorCanRejoin)
 	ASSERT_EQ(4u, rows.size());
 	// The merge starts the drawing, so nothing enters its row and two lanes leave
 	// it: one per parent.
-	EXPECT_TRUE(rows[0].inputSwimlanes.empty());
+	EXPECT_TRUE(ScmGraphRow::InputSwimlanes({}).empty());
+	const auto lanes = ScmGraphRow::InputSwimlanes(std::span<const ScmGraphRow>(rows).first(1));
+	EXPECT_EQ(rows[0].outputSwimlanes.size(), lanes.size());
+	EXPECT_EQ(rows[0].outputSwimlanes.data(), lanes.data());
 	EXPECT_EQ(0u, rows[0].circleLane);
 	ASSERT_EQ(2u, rows[0].outputSwimlanes.size());
 	EXPECT_EQ(L"a", rows[0].outputSwimlanes[0].id);
@@ -4310,7 +4573,7 @@ TEST(ScmViewStackLayout, CollapsingChangesHidesTheNativeEditorAndRetainsItsDraft
 	ASSERT_GT(::GetClassNameW(input, className, 32), 0);
 	ASSERT_EQ(0, ::lstrcmpiW(L"Edit", className));
 	// The parent is message-only. Inspect each child's own visibility bit.
-	const auto shown = [](HWND child) { return (::GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0; };
+	const auto shown = [](cxx::WindowMessage::Handle child) { return (::GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0; };
 	ASSERT_TRUE(shown(input));
 	ASSERT_TRUE(shown(list));
 	const auto toggleChanges = [pane] {
@@ -4336,8 +4599,7 @@ TEST(GitSourceControlView, PaintsBasenameBeforeTheDirectoryAndKeepsTheFullResour
 {
 	SourceControlService service;
 	GitScmPublisher publisher(&service, Owner());
-	auto state = RepositoryState();
-	state.changes = { Change(L"backend/shared.cpp", L'.', L'M'), Change(L"frontend/shared.cpp", L'.', L'M') };
+	auto state = RepositoryState({ Change(L"backend/shared.cpp", L'.', L'M'), Change(L"frontend/shared.cpp", L'.', L'M') });
 	ASSERT_EQ(EScmOperationStatus::Succeeded, publisher.Publish(L"C:\\repo", state));
 	CScmWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(HWND_MESSAGE));
@@ -4374,9 +4636,9 @@ TEST(GitSourceControlView, PaintsBasenameBeforeTheDirectoryAndKeepsTheFullResour
 			draw.hwndItem = list;
 			draw.hDC = buffer.Dc();
 			draw.rcItem = rows[index];
-			ASSERT_TRUE(::SendMessageW(pane, WM_DRAWITEM, 1, reinterpret_cast<LPARAM>(&draw)));
+			ASSERT_TRUE(::SendMessageW(pane, WM_DRAWITEM, 1, cxx::WindowMessage::ToLong(&draw)));
 		}
-		const auto background = palette.sideBar.ToColorRef();
+		const auto background = palette.Color(theme::ColorRole::SideBar).ToColorRef();
 		bool filenamePainted = false;
 		bool parentsDiffer = false;
 		bool countPaintedOutsideScrollbar = false;
@@ -4402,16 +4664,19 @@ TEST(GitSourceControlView, PaintsBasenameBeforeTheDirectoryAndKeepsTheFullResour
 
 TEST(ScmViewStackLayout, TheSashStraddlesTheBoundaryAndTheGraphCannotStarveTheChangeList)
 {
-	const auto measurements = ScmViewStackMeasurements{
-		.clientTop = 0,
-		.clientBottom = 300,
-		.viewHeaderHeight = 30,
-		.graphBodyHeight = 100,
-		.sashHeight = 4,
-		.minimumBodyHeight = 66,
-		.changesHeaderVisible = true,
-		.graphVisible = true,
+	const auto measure = [](int graphHeight) {
+		return ScmViewStackMeasurements{
+			.clientTop = 0,
+			.clientBottom = 300,
+			.viewHeaderHeight = 30,
+			.graphBodyHeight = graphHeight,
+			.sashHeight = 4,
+			.minimumBodyHeight = 66,
+			.changesHeaderVisible = true,
+			.graphVisible = true,
+		};
 	};
+	const auto measurements = measure(100);
 	const auto layout = BuildScmViewStackLayout(measurements);
 	EXPECT_EQ((ScmVerticalBounds{ 30, 170 }), layout.changesBody);
 	EXPECT_EQ((ScmVerticalBounds{ 170, 200 }), layout.graphHeader);
@@ -4422,8 +4687,8 @@ TEST(ScmViewStackLayout, TheSashStraddlesTheBoundaryAndTheGraphCannotStarveTheCh
 
 	// A drag past the change list's floor is clamped: the list keeps its minimum
 	// rather than the Graph taking the whole view.
-	auto greedy = measurements;
-	greedy.graphBodyHeight = 1000;
+	const auto greedy = measure(1000);
+	EXPECT_NE(measurements, greedy);
 	const auto clamped = BuildScmViewStackLayout(greedy);
 	EXPECT_EQ((ScmVerticalBounds{ 30, 96 }), clamped.changesBody);
 	EXPECT_EQ(66, clamped.changesBody.bottom - clamped.changesBody.top);

@@ -10,6 +10,7 @@
 #include "StdAfx.h"
 
 #include "OutputServiceRustCandidate.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/output/OutputServiceRustSnapshotCodec.h"
 
 #include <algorithm>
@@ -25,19 +26,21 @@
 namespace workbench::output {
 namespace {
 
+using platform::foundation::CallbackBoundary;
+
 [[nodiscard]] bool SnapshotsEqualExceptAdvisoryDrop(
 	const OutputServiceSnapshot& expected,
 	const OutputServiceSnapshot& actual) noexcept
 {
-	if (expected.revision != actual.revision
-		|| expected.stopped != actual.stopped
-		|| expected.activeChannelId != actual.activeChannelId
-		|| expected.channels.size() != actual.channels.size()) {
+	if (expected.Revision() != actual.Revision()
+		|| expected.Stopped() != actual.Stopped()
+		|| expected.ActiveChannelId() != actual.ActiveChannelId()
+		|| expected.Channels().size() != actual.Channels().size()) {
 		return false;
 	}
-	for (std::size_t index = 0; index < expected.channels.size(); ++index) {
-		const auto& left = expected.channels[index];
-		const auto& right = actual.channels[index];
+	for (std::size_t index = 0; index < expected.Channels().size(); ++index) {
+		const auto& left = expected.Channels()[index];
+		const auto& right = actual.Channels()[index];
 		if (left.channelId != right.channelId
 			|| left.label != right.label
 			|| left.owner != right.owner
@@ -65,107 +68,121 @@ namespace {
 	return span;
 }
 
-struct PendingRequest final {
-	SakuraOutputShadowRequestV1 raw{};
-	std::vector<SakuraOutputShadowLogEntryV1> logEntries;
+// The ABI borrows the caller's strings and this request's converted log
+// array only for Apply. Never copy a descriptor separately from its backing
+// entries, or expose a writable pointer/count pair to the caller.
+class PendingRequest final {
+public:
+	PendingRequest() = default;
+	PendingRequest(const PendingRequest&) = delete;
+	PendingRequest& operator=(const PendingRequest&) = delete;
+
+	[[nodiscard]] const SakuraOutputShadowRequestV1& Raw() const noexcept { return m_raw; }
+	void FillCreate(const OutputCreateChannelRequest& request);
+	void FillText(std::uint32_t operationKind, const OutputTextMutationRequest& request);
+	void FillLog(const OutputLogMutationRequest& request);
+	void FillChannel(std::uint32_t operationKind, const OutputChannelMutationRequest& request);
+	void FillShow(const OutputShowChannelRequest& request);
+	void FillDisposeOwner(const OutputDisposeOwnerRequest& request);
+
+private:
+	void FillCommon(std::uint32_t operationKind, const OutputOperation& operation,
+		const OutputOwner& owner, std::string_view channelId);
+	SakuraOutputShadowRequestV1 m_raw{};
+	std::vector<SakuraOutputShadowLogEntryV1> m_logEntries;
 };
 
-void FillCommon(
-	PendingRequest& pending,
-	const std::uint32_t operationKind,
+void PendingRequest::FillCommon(const std::uint32_t operationKind,
 	const OutputOperation& operation,
 	const OutputOwner& owner,
 	const std::string_view channelId)
 {
-	pending.raw = {};
-	pending.raw.struct_size = sizeof(pending.raw);
-	pending.raw.abi_version = SAKURA_OUTPUT_SHADOW_ABI_VERSION_V1;
-	pending.raw.operation_kind = operationKind;
+	m_raw = {};
+	m_raw.struct_size = sizeof(m_raw);
+	m_raw.abi_version = SAKURA_OUTPUT_SHADOW_ABI_VERSION_V1;
+	m_raw.operation_kind = operationKind;
 	// Rust validates every span descriptor, including fields that are not used
 	// by a particular operation.  Start all seven request spans as valid empty
 	// descriptors, then replace the fields used below.
 	const auto emptySpan = Span(std::string_view{});
-	pending.raw.operation_id = emptySpan;
-	pending.raw.owner_id = emptySpan;
-	pending.raw.channel_id = emptySpan;
-	pending.raw.label = emptySpan;
-	pending.raw.metadata_language_id = emptySpan;
-	pending.raw.metadata_source = emptySpan;
-	pending.raw.payload = emptySpan;
-	pending.raw.operation_id = Span(operation.operationId);
-	pending.raw.owner_id = Span(owner.ownerId);
-	pending.raw.owner_generation = owner.generation;
-	pending.raw.channel_id = Span(channelId);
+	m_raw.operation_id = emptySpan;
+	m_raw.owner_id = emptySpan;
+	m_raw.channel_id = emptySpan;
+	m_raw.label = emptySpan;
+	m_raw.metadata_language_id = emptySpan;
+	m_raw.metadata_source = emptySpan;
+	m_raw.payload = emptySpan;
+	m_raw.operation_id = Span(operation.operationId);
+	m_raw.owner_id = Span(owner.Id());
+	m_raw.owner_generation = owner.Generation();
+	m_raw.channel_id = Span(channelId);
 	if (operation.expectedRevision) {
-		pending.raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_HAS_EXPECTED_REVISION;
-		pending.raw.expected_revision = *operation.expectedRevision;
+		m_raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_HAS_EXPECTED_REVISION;
+		m_raw.expected_revision = *operation.expectedRevision;
 	}
 }
 
-void FillCreate(PendingRequest& pending, const OutputCreateChannelRequest& request)
+void PendingRequest::FillCreate(const OutputCreateChannelRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_SHADOW_OP_CREATE_CHANNEL, request.operation,
+	FillCommon(SAKURA_OUTPUT_SHADOW_OP_CREATE_CHANNEL, request.operation,
 		request.owner, request.channelId);
-	pending.raw.channel_kind = static_cast<std::uint32_t>(request.kind);
-	pending.raw.label = Span(request.label);
+	m_raw.channel_kind = static_cast<std::uint32_t>(request.kind);
+	m_raw.label = Span(request.label);
 	if (request.metadata.languageId) {
-		pending.raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_LANGUAGE_PRESENT;
-		pending.raw.metadata_language_id = Span(*request.metadata.languageId);
+		m_raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_LANGUAGE_PRESENT;
+		m_raw.metadata_language_id = Span(*request.metadata.languageId);
 	}
 	if (request.metadata.source) {
-		pending.raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_SOURCE_PRESENT;
-		pending.raw.metadata_source = Span(*request.metadata.source);
+		m_raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_SOURCE_PRESENT;
+		m_raw.metadata_source = Span(*request.metadata.source);
 	}
 }
 
-void FillText(
-	PendingRequest& pending,
-	const std::uint32_t operationKind,
+void PendingRequest::FillText(const std::uint32_t operationKind,
 	const OutputTextMutationRequest& request)
 {
-	FillCommon(pending, operationKind, request.operation, request.owner, request.channelId);
-	pending.raw.payload = Span(request.text);
+	FillCommon(operationKind, request.operation, request.owner, request.channelId);
+	m_raw.payload = Span(request.text);
 }
 
-void FillLog(PendingRequest& pending, const OutputLogMutationRequest& request)
+void PendingRequest::FillLog(const OutputLogMutationRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_SHADOW_OP_APPEND_LOG, request.operation,
+	FillCommon(SAKURA_OUTPUT_SHADOW_OP_APPEND_LOG, request.operation,
 		request.owner, request.channelId);
-	pending.logEntries.reserve(request.entries.size());
+	m_logEntries.reserve(request.entries.size());
 	for (const auto& entry : request.entries) {
 		SakuraOutputShadowLogEntryV1 raw{};
 		raw.struct_size = sizeof(raw);
 		raw.abi_version = SAKURA_OUTPUT_SHADOW_ABI_VERSION_V1;
 		raw.level = static_cast<std::uint32_t>(entry.level);
 		raw.message = Span(entry.message);
+		raw.source = Span(std::string_view{});
 		if (entry.source) {
 			raw.flags = SAKURA_OUTPUT_SHADOW_LOG_SOURCE_PRESENT;
 			raw.source = Span(*entry.source);
 		}
-		pending.logEntries.push_back(raw);
+		m_logEntries.push_back(raw);
 	}
-	pending.raw.log_entries = pending.logEntries.empty() ? nullptr : pending.logEntries.data();
-	pending.raw.log_entry_count = static_cast<std::uint64_t>(pending.logEntries.size());
+	m_raw.log_entries = m_logEntries.empty() ? nullptr : m_logEntries.data();
+	m_raw.log_entry_count = static_cast<std::uint64_t>(m_logEntries.size());
 }
 
-void FillChannel(
-	PendingRequest& pending,
-	const std::uint32_t operationKind,
+void PendingRequest::FillChannel(const std::uint32_t operationKind,
 	const OutputChannelMutationRequest& request)
 {
-	FillCommon(pending, operationKind, request.operation, request.owner, request.channelId);
+	FillCommon(operationKind, request.operation, request.owner, request.channelId);
 }
 
-void FillShow(PendingRequest& pending, const OutputShowChannelRequest& request)
+void PendingRequest::FillShow(const OutputShowChannelRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_SHADOW_OP_SHOW, request.operation,
+	FillCommon(SAKURA_OUTPUT_SHADOW_OP_SHOW, request.operation,
 		request.owner, request.channelId);
-	if (request.preserveFocus) pending.raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_PRESERVE_FOCUS;
+	if (request.preserveFocus) m_raw.flags |= SAKURA_OUTPUT_SHADOW_REQUEST_PRESERVE_FOCUS;
 }
 
-void FillDisposeOwner(PendingRequest& pending, const OutputDisposeOwnerRequest& request)
+void PendingRequest::FillDisposeOwner(const OutputDisposeOwnerRequest& request)
 {
-	FillCommon(pending, SAKURA_OUTPUT_SHADOW_OP_DISPOSE_OWNER, request.operation,
+	FillCommon(SAKURA_OUTPUT_SHADOW_OP_DISPOSE_OWNER, request.operation,
 		request.owner, {});
 }
 
@@ -176,44 +193,44 @@ void FillDisposeOwner(PendingRequest& pending, const OutputDisposeOwnerRequest& 
 	switch (commit.kind) {
 	case EOutputAcceptedCommitKind::CreateChannel:
 		if (!std::holds_alternative<OutputCreateChannelRequest>(commit.data)) return false;
-		FillCreate(pending, std::get<OutputCreateChannelRequest>(commit.data));
+		pending.FillCreate(std::get<OutputCreateChannelRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::AppendOutput:
 		if (!std::holds_alternative<OutputTextMutationRequest>(commit.data)) return false;
-		FillText(pending, SAKURA_OUTPUT_SHADOW_OP_APPEND_OUTPUT,
+		pending.FillText(SAKURA_OUTPUT_SHADOW_OP_APPEND_OUTPUT,
 			std::get<OutputTextMutationRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::ReplaceOutput:
 		if (!std::holds_alternative<OutputTextMutationRequest>(commit.data)) return false;
-		FillText(pending, SAKURA_OUTPUT_SHADOW_OP_REPLACE_OUTPUT,
+		pending.FillText(SAKURA_OUTPUT_SHADOW_OP_REPLACE_OUTPUT,
 			std::get<OutputTextMutationRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::AppendLog:
 		if (!std::holds_alternative<OutputLogMutationRequest>(commit.data)) return false;
-		FillLog(pending, std::get<OutputLogMutationRequest>(commit.data));
+		pending.FillLog(std::get<OutputLogMutationRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::Clear:
 		if (!std::holds_alternative<OutputChannelMutationRequest>(commit.data)) return false;
-		FillChannel(pending, SAKURA_OUTPUT_SHADOW_OP_CLEAR,
+		pending.FillChannel(SAKURA_OUTPUT_SHADOW_OP_CLEAR,
 			std::get<OutputChannelMutationRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::Show:
 		if (!std::holds_alternative<OutputShowChannelRequest>(commit.data)) return false;
-		FillShow(pending, std::get<OutputShowChannelRequest>(commit.data));
+		pending.FillShow(std::get<OutputShowChannelRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::Hide:
 		if (!std::holds_alternative<OutputChannelMutationRequest>(commit.data)) return false;
-		FillChannel(pending, SAKURA_OUTPUT_SHADOW_OP_HIDE,
+		pending.FillChannel(SAKURA_OUTPUT_SHADOW_OP_HIDE,
 			std::get<OutputChannelMutationRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::Dispose:
 		if (!std::holds_alternative<OutputChannelMutationRequest>(commit.data)) return false;
-		FillChannel(pending, SAKURA_OUTPUT_SHADOW_OP_DISPOSE,
+		pending.FillChannel(SAKURA_OUTPUT_SHADOW_OP_DISPOSE,
 			std::get<OutputChannelMutationRequest>(commit.data));
 		return true;
 	case EOutputAcceptedCommitKind::DisposeOwner:
 		if (!std::holds_alternative<OutputDisposeOwnerRequest>(commit.data)) return false;
-		FillDisposeOwner(pending, std::get<OutputDisposeOwnerRequest>(commit.data));
+		pending.FillDisposeOwner(std::get<OutputDisposeOwnerRequest>(commit.data));
 		return true;
 	}
 	return false;
@@ -250,13 +267,53 @@ void SaturatingIncrement(std::uint64_t& value) noexcept
 } // namespace
 
 struct OutputServiceRustCandidate::Control final {
+	explicit Control(OutputService& authority) noexcept : service(&authority) {}
+	~Control() noexcept;
+
+	[[nodiscard]] std::unique_lock<std::mutex> Lock() noexcept
+	{
+		return CallbackBoundary::Invoke([this] { return std::unique_lock(m_mutex); },
+			[]() noexcept { return std::unique_lock<std::mutex>{}; });
+	}
+
+	// Zero is the only detached state. A terminal fault and normal teardown
+	// can never both release the same registration.
+	[[nodiscard]] OutputAcceptedCommitSubscriptionId TakeFeed() noexcept
+	{
+		return std::exchange(m_subscriptionId, 0);
+	}
+	void Attach(OutputAcceptedCommitSubscriptionId id) noexcept { m_subscriptionId = id; }
+
+	// Take the authority and its registration together under Lock(). The
+	// provider must be called only after BeginShutdown releases that lock.
+	class DetachedFeed final {
+	public:
+		DetachedFeed(OutputService* provider, OutputAcceptedCommitSubscriptionId registration) noexcept
+			: authority(provider), subscriptionId(registration) {}
+
+		void Unsubscribe() const noexcept {
+			if (authority && subscriptionId != 0) authority->UnsubscribeAcceptedCommits(subscriptionId);
+		}
+	private:
+		OutputService* const authority;
+		const OutputAcceptedCommitSubscriptionId subscriptionId;
+	};
+	[[nodiscard]] std::optional<DetachedFeed> BeginShutdown() noexcept
+	{
+		const auto lock = Lock();
+		if (!lock || shuttingDown) return std::nullopt;
+		shuttingDown = true;
+		return DetachedFeed{ std::exchange(service, nullptr), TakeFeed() };
+	}
+
 	OutputService* service{};
-	mutable std::mutex mutex;
 	OutputServiceRustCandidateDiagnostics diagnostics{};
-	OutputAcceptedCommitSubscriptionId subscriptionId{};
 	std::uint64_t token{};
-	bool subscribed{};
 	bool shuttingDown{};
+
+private:
+	std::mutex m_mutex;
+	OutputAcceptedCommitSubscriptionId m_subscriptionId{};
 };
 
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
@@ -286,10 +343,7 @@ void InitializeAbiHeader(SakuraOutputShadowSnapshotBufferV1& buffer) noexcept
 template <typename Control>
 void UnsubscribeFeedLocked(Control& control) noexcept
 {
-	if (!control.subscribed) return;
-	const auto id = control.subscriptionId;
-	control.subscriptionId = 0;
-	control.subscribed = false;
+	const auto id = control.TakeFeed();
 	if (control.service && id != 0) control.service->UnsubscribeAcceptedCommits(id);
 }
 
@@ -324,13 +378,16 @@ template <typename Control>
 bool StopAndDestroyRustLocked(Control& control) noexcept
 {
 	const auto priorStatus = control.diagnostics.lastFfiStatus;
-	const bool stopOk = StopRustLocked(control);
+	// A Stopped feed event already owns the Rust stop. Keep the token for
+	// final snapshot comparison, then destroy it without another stop.
+	const bool stopOk = control.diagnostics.state == EOutputServiceRustCandidateState::Stopped
+		|| StopRustLocked(control);
 	const auto stopStatus = control.diagnostics.lastFfiStatus;
 	const bool destroyOk = DestroyRustLocked(control);
-	const auto destroyStatus = control.diagnostics.lastFfiStatus;
+	// DestroyRustLocked records its own status. Preserve the first failure
+	// across cleanup even when later operations also fail.
 	if (priorStatus != SakuraOutputShadowStatus::Ok) control.diagnostics.lastFfiStatus = priorStatus;
 	else if (!stopOk) control.diagnostics.lastFfiStatus = stopStatus;
-	else if (!destroyOk) control.diagnostics.lastFfiStatus = destroyStatus;
 	return stopOk && destroyOk;
 }
 
@@ -397,16 +454,16 @@ bool ReadRustSnapshotLocked(
 		}
 		return false;
 	}
-	const auto parsed = DecodeOutputServiceRustSnapshotV1(bytes);
+	auto parsed = DecodeOutputServiceRustSnapshotV1(bytes);
 	if (!parsed
-		|| parsed->revision != info.revision
-		|| parsed->stopped != (info.stopped != 0)
-		|| parsed->droppedNotificationCount != info.dropped_notification_count
-		|| parsed->channels.size() != info.channel_count
-		|| parsed->activeChannelId.has_value() != (info.active_channel_present != 0)) {
+		|| parsed->Revision() != info.revision
+		|| parsed->Stopped() != (info.stopped != 0)
+		|| parsed->DroppedNotificationCount() != info.dropped_notification_count
+		|| parsed->Channels().size() != info.channel_count
+		|| parsed->ActiveChannelId().has_value() != (info.active_channel_present != 0)) {
 		return false;
 	}
-	snapshot = *parsed;
+	snapshot = std::move(*parsed);
 	return true;
 }
 
@@ -472,9 +529,8 @@ void HandleEventLocked(
 	}
 
 	const auto& commit = *event.commit;
-	if (commit.sequence != event.cursor.sequence
-		|| control.diagnostics.lastCursor == std::numeric_limits<std::uint64_t>::max()
-		|| commit.sequence != control.diagnostics.lastCursor + 1) {
+	if (event.cursor != OutputAcceptedCommitCursor{ commit.sequence }
+		|| !event.cursor.ImmediatelyFollows({ control.diagnostics.lastCursor })) {
 		control.diagnostics.lastCursor = event.cursor.sequence;
 		TerminalFaultLocked(control, EOutputServiceRustCandidateFault::CursorMismatch);
 		return;
@@ -493,7 +549,7 @@ void HandleEventLocked(
 	}
 	SakuraOutputShadowApplyResultV1 raw{};
 	InitializeAbiHeader(raw);
-	const auto status = sakura_output_shadow_apply_v1(control.token, &pending.raw, &raw);
+	const auto status = sakura_output_shadow_apply_v1(control.token, &pending.Raw(), &raw);
 	control.diagnostics.lastFfiStatus = status;
 	if (status != SakuraOutputShadowStatus::Ok || !IsValidApplyResult(raw)) {
 		TerminalFaultLocked(control, EOutputServiceRustCandidateFault::FfiFailure);
@@ -520,143 +576,111 @@ void HandleEvent(
 	const ControlPtr& control,
 	const OutputAcceptedCommitEvent& event) noexcept
 {
-	try {
-		std::lock_guard lock(control->mutex);
-		HandleEventLocked(*control, event);
-	}
-	catch (...) {
-		try {
-			std::lock_guard lock(control->mutex);
-			if (!control->shuttingDown
-				&& control->diagnostics.state == EOutputServiceRustCandidateState::Live) {
-				TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::CallbackException);
-			}
-		}
-		catch (...) {
-			// A candidate callback is observational.  Even an allocation or
-			// diagnostic failure must never escape into OutputService authority.
-		}
+	const auto lock = control->Lock();
+	if (!lock) return; // No cursor advance. A later delivery detects the gap.
+	// Fault the same live cursor before another event can enter. The callback
+	// cannot transfer a failed replay or its exception to C++ authority.
+	if (!CallbackBoundary::Try([&] { HandleEventLocked(*control, event); })
+		&& !control->shuttingDown && control->diagnostics.state == EOutputServiceRustCandidateState::Live) {
+		TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::CallbackException);
 	}
 }
 
 } // namespace
 #endif
 
+OutputServiceRustCandidate::Control::~Control() noexcept
+{
+#if defined(SAKURA_UTF16_RUST_CANDIDATE)
+	// Last-resort ownership after failed destruction. The last shared
+	// reference is gone, so no callback can still be using the token.
+	if (token != 0) (void)StopAndDestroyRustLocked(*this);
+#endif
+}
+
 OutputServiceRustCandidate::OutputServiceRustCandidate(
 	OutputService& service,
 	const OutputServiceLimits& limits) noexcept
 {
-	try {
-		auto control = std::make_shared<Control>();
-		control->service = &service;
-		m_control = control;
-		{
-			std::lock_guard lock(control->mutex);
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
-			control->diagnostics.availability =
-				EOutputServiceRustCandidateAvailability::Available;
-			control->diagnostics.state = EOutputServiceRustCandidateState::Attaching;
-			control->diagnostics.fault = EOutputServiceRustCandidateFault::None;
-
-			SakuraOutputShadowLimitsV1 rawLimits{};
-			rawLimits.struct_size = sizeof(rawLimits);
-			rawLimits.abi_version = SAKURA_OUTPUT_SHADOW_ABI_VERSION_V1;
-			rawLimits.maximum_owners = static_cast<std::uint64_t>(limits.maximumOwners);
-			rawLimits.maximum_channels = static_cast<std::uint64_t>(limits.maximumChannels);
-			rawLimits.maximum_text_bytes_per_channel = static_cast<std::uint64_t>(limits.maximumTextBytesPerChannel);
-			rawLimits.maximum_payload_bytes = static_cast<std::uint64_t>(limits.maximumPayloadBytes);
-			rawLimits.maximum_log_entries_per_channel = static_cast<std::uint64_t>(limits.maximumLogEntriesPerChannel);
-			rawLimits.maximum_remembered_operations = static_cast<std::uint64_t>(limits.maximumRememberedOperations);
-			const auto createStatus = sakura_output_shadow_create_v1(&rawLimits, &control->token);
-			control->diagnostics.lastFfiStatus = createStatus;
-			if (createStatus != SakuraOutputShadowStatus::Ok || control->token == 0) {
-				if (createStatus == SakuraOutputShadowStatus::Ok) {
-					control->diagnostics.lastFfiStatus = SakuraOutputShadowStatus::InternalError;
-				}
-				TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::FfiFailure);
-				return;
-			}
-			if (!CheckFreshRustLocked(*control)) {
-				TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::BootstrapMismatch);
-				return;
-			}
-
-			// The mutex remains held while SubscribeAcceptedCommits performs its
-			// atomic snapshot/cursor/subscription operation.  A racing callback can
-			// therefore wait until the Attaching state has become Live.
-			const auto bootstrap = service.SubscribeAcceptedCommits(
-				[control](const OutputAcceptedCommitEvent& event) noexcept {
-					HandleEvent(control, event);
-				});
-			if (bootstrap && bootstrap->subscriptionId != 0) {
-				// Record ownership before validating freshness.  A successful
-				// subscription with an unsupported/non-fresh bootstrap must still be
-				// detached so it cannot retain the feed journal after this fault.
-				control->subscriptionId = bootstrap->subscriptionId;
-				control->subscribed = true;
-			}
-			if (!bootstrap) {
-				TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::SubscribeFailed);
-				return;
-			}
-			if (bootstrap->state != EOutputAcceptedCommitFeedState::Live
-				|| bootstrap->subscriptionId == 0
-				|| bootstrap->cursor.sequence != 0
-				|| bootstrap->snapshot.revision != 1
-				|| bootstrap->snapshot.stopped
-				|| bootstrap->snapshot.activeChannelId
-				|| !bootstrap->snapshot.channels.empty()) {
-				TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::BootstrapMismatch);
-				return;
-			}
-			control->diagnostics.lastCursor = bootstrap->cursor.sequence;
-			control->diagnostics.state = EOutputServiceRustCandidateState::Live;
-			control->diagnostics.fault = EOutputServiceRustCandidateFault::None;
-#else
-			(void)limits;
-			control->diagnostics.availability =
-				EOutputServiceRustCandidateAvailability::Unavailable;
-			control->diagnostics.state = EOutputServiceRustCandidateState::Unavailable;
-			control->diagnostics.lastFfiStatus = SakuraOutputShadowStatus::InternalError;
-			control->diagnostics.fault = EOutputServiceRustCandidateFault::Unavailable;
-#endif
-		}
+	// This value requires no allocation and is also used if the control
+	// block or its synchronization primitive could not be acquired.
+	m_fallbackDiagnostics.availability = EOutputServiceRustCandidateAvailability::Available;
+	m_fallbackDiagnostics.state = EOutputServiceRustCandidateState::Faulted;
+	m_fallbackDiagnostics.fault = EOutputServiceRustCandidateFault::CallbackException;
+	if (!CallbackBoundary::Try([&] { m_control = std::make_shared<Control>(service); })) return;
+	const auto control = m_control;
+	const auto lock = control->Lock();
+	if (!lock) {
+		m_control.reset();
+		return;
 	}
-	catch (...) {
-		if (m_control) {
-			try {
-				std::lock_guard lock(m_control->mutex);
-#if defined(SAKURA_UTF16_RUST_CANDIDATE)
-				TerminalFaultLocked(*m_control, EOutputServiceRustCandidateFault::CallbackException);
-#else
-				m_control->diagnostics.availability =
-					EOutputServiceRustCandidateAvailability::Unavailable;
-				m_control->diagnostics.state = EOutputServiceRustCandidateState::Unavailable;
-				m_control->diagnostics.lastFfiStatus = SakuraOutputShadowStatus::InternalError;
-				m_control->diagnostics.fault = EOutputServiceRustCandidateFault::Unavailable;
-#endif
-				m_fallbackDiagnostics = m_control->diagnostics;
+	if (!CallbackBoundary::Try([&] {
+		control->diagnostics.availability =
+			EOutputServiceRustCandidateAvailability::Available;
+		control->diagnostics.state = EOutputServiceRustCandidateState::Attaching;
+		control->diagnostics.fault = EOutputServiceRustCandidateFault::None;
+
+		SakuraOutputShadowLimitsV1 rawLimits{};
+		rawLimits.struct_size = sizeof(rawLimits);
+		rawLimits.abi_version = SAKURA_OUTPUT_SHADOW_ABI_VERSION_V1;
+		rawLimits.maximum_owners = static_cast<std::uint64_t>(limits.maximumOwners);
+		rawLimits.maximum_channels = static_cast<std::uint64_t>(limits.maximumChannels);
+		rawLimits.maximum_text_bytes_per_channel = static_cast<std::uint64_t>(limits.maximumTextBytesPerChannel);
+		rawLimits.maximum_payload_bytes = static_cast<std::uint64_t>(limits.maximumPayloadBytes);
+		rawLimits.maximum_log_entries_per_channel = static_cast<std::uint64_t>(limits.maximumLogEntriesPerChannel);
+		rawLimits.maximum_remembered_operations = static_cast<std::uint64_t>(limits.maximumRememberedOperations);
+		const auto createStatus = sakura_output_shadow_create_v1(&rawLimits, &control->token);
+		control->diagnostics.lastFfiStatus = createStatus;
+		if (createStatus != SakuraOutputShadowStatus::Ok || control->token == 0) {
+			if (createStatus == SakuraOutputShadowStatus::Ok) {
+				control->diagnostics.lastFfiStatus = SakuraOutputShadowStatus::InternalError;
 			}
-			catch (...) {
-#if defined(SAKURA_UTF16_RUST_CANDIDATE)
-				m_fallbackDiagnostics.availability =
-					EOutputServiceRustCandidateAvailability::Available;
-				m_fallbackDiagnostics.state = EOutputServiceRustCandidateState::Faulted;
-				m_fallbackDiagnostics.lastFfiStatus = SakuraOutputShadowStatus::InternalError;
-				m_fallbackDiagnostics.fault = EOutputServiceRustCandidateFault::CallbackException;
-#endif
-			}
+			TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::FfiFailure);
+			return;
 		}
-		else {
-#if defined(SAKURA_UTF16_RUST_CANDIDATE)
-			m_fallbackDiagnostics.availability =
-				EOutputServiceRustCandidateAvailability::Available;
-			m_fallbackDiagnostics.state = EOutputServiceRustCandidateState::Faulted;
-			m_fallbackDiagnostics.lastFfiStatus = SakuraOutputShadowStatus::InternalError;
-			m_fallbackDiagnostics.fault = EOutputServiceRustCandidateFault::CallbackException;
-#endif
+		if (!CheckFreshRustLocked(*control)) {
+			TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::BootstrapMismatch);
+			return;
 		}
+
+		// The mutex remains held while SubscribeAcceptedCommits performs its
+		// atomic snapshot/cursor/subscription operation.  A racing callback can
+		// therefore wait until the Attaching state has become Live.
+		const auto bootstrap = service.SubscribeAcceptedCommits(
+			[control](const OutputAcceptedCommitEvent& event) noexcept {
+				HandleEvent(control, event);
+			});
+		if (bootstrap && bootstrap->subscriptionId != 0) {
+			// Record ownership before validating freshness.  A successful
+			// subscription with an unsupported/non-fresh bootstrap must still be
+			// detached so it cannot retain the feed journal after this fault.
+			control->Attach(bootstrap->subscriptionId);
+		}
+		if (!bootstrap) {
+			TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::SubscribeFailed);
+			return;
+		}
+		if (bootstrap->state != EOutputAcceptedCommitFeedState::Live
+			|| bootstrap->subscriptionId == 0
+			|| bootstrap->cursor.sequence != 0
+			|| bootstrap->Snapshot().Revision() != 1
+			|| bootstrap->Snapshot().Stopped()
+			|| bootstrap->Snapshot().ActiveChannelId()
+			|| !bootstrap->Snapshot().Channels().empty()) {
+			TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::BootstrapMismatch);
+			return;
+		}
+		control->diagnostics.lastCursor = bootstrap->cursor.sequence;
+		control->diagnostics.state = EOutputServiceRustCandidateState::Live;
+		control->diagnostics.fault = EOutputServiceRustCandidateFault::None;
+	})) {
+		TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::CallbackException);
 	}
+#else
+	(void)service;
+	(void)limits;
+#endif
 }
 
 OutputServiceRustCandidate::~OutputServiceRustCandidate() noexcept
@@ -673,13 +697,8 @@ OutputServiceRustCandidateDiagnostics OutputServiceRustCandidate::Diagnostics() 
 {
 	const auto control = m_control;
 	if (!control) return m_fallbackDiagnostics;
-	try {
-		std::lock_guard lock(control->mutex);
-		return control->diagnostics;
-	}
-	catch (...) {
-		return m_fallbackDiagnostics;
-	}
+	const auto lock = control->Lock();
+	return lock ? control->diagnostics : m_fallbackDiagnostics;
 }
 
 bool OutputServiceRustCandidate::VerifySnapshot() noexcept
@@ -687,14 +706,13 @@ bool OutputServiceRustCandidate::VerifySnapshot() noexcept
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 	const auto control = m_control;
 	if (!control) return false;
-	try {
-		std::lock_guard lock(control->mutex);
-		if (control->shuttingDown || control->token == 0
-			|| (control->diagnostics.state != EOutputServiceRustCandidateState::Live
-				&& control->diagnostics.state != EOutputServiceRustCandidateState::Stopped)) {
-			return false;
-		}
-		if (!control->service) return false;
+	const auto lock = control->Lock();
+	if (!lock || control->shuttingDown || control->token == 0 || !control->service
+		|| (control->diagnostics.state != EOutputServiceRustCandidateState::Live
+			&& control->diagnostics.state != EOutputServiceRustCandidateState::Stopped)) {
+		return false;
+	}
+	return CallbackBoundary::Invoke([&] {
 		const auto authority = control->service->Snapshot();
 		OutputServiceSnapshot shadow;
 		if (!ReadRustSnapshotLocked(*control, shadow)) {
@@ -709,20 +727,10 @@ bool OutputServiceRustCandidate::VerifySnapshot() noexcept
 			return false;
 		}
 		return true;
-	}
-	catch (...) {
-		try {
-			std::lock_guard lock(control->mutex);
-			if (!control->shuttingDown
-				&& control->token != 0
-				&& control->diagnostics.state != EOutputServiceRustCandidateState::Faulted) {
-				TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::CallbackException);
-			}
-		}
-		catch (...) {
-		}
+	}, [&]() noexcept {
+		TerminalFaultLocked(*control, EOutputServiceRustCandidateFault::CallbackException);
 		return false;
-	}
+	});
 #else
 	return false;
 #endif
@@ -732,46 +740,23 @@ void OutputServiceRustCandidate::ShutdownAfterOutputServiceStop() noexcept
 {
 	const auto control = m_control;
 	if (!control) return;
-	OutputService* service{};
-	OutputAcceptedCommitSubscriptionId subscriptionId{};
-	try {
-		{
-			std::lock_guard lock(control->mutex);
-			if (control->shuttingDown) return;
-			control->shuttingDown = true;
-			service = control->service;
-			if (control->subscribed) {
-				subscriptionId = control->subscriptionId;
-				control->subscriptionId = 0;
-				control->subscribed = false;
-			}
-		}
-		// Unsubscribe is intentionally non-draining.  The second lock below is
-		// the callback-state drain; OutputService::Stop remains the authority's
-		// formal lifetime fence for the normal runtime path.
-		if (service && subscriptionId != 0) service->UnsubscribeAcceptedCommits(subscriptionId);
-		std::lock_guard lock(control->mutex);
+	const auto feed = control->BeginShutdown();
+	if (!feed) return;
+	// Unsubscribe is non-draining. The callback state stays alive through
+	// its shared reference, and the second lock fences any copied callback.
+	feed->Unsubscribe();
+	const auto lock = control->Lock();
+	if (!lock) return; // The control block still owns any outstanding token.
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
-		const auto priorStatus = control->diagnostics.lastFfiStatus;
-		const bool shutdownOk = StopAndDestroyRustLocked(*control);
-		if (priorStatus != SakuraOutputShadowStatus::Ok) {
-			control->diagnostics.lastFfiStatus = priorStatus;
-		}
-		if (!shutdownOk && control->diagnostics.fault == EOutputServiceRustCandidateFault::None) {
-			control->diagnostics.fault = EOutputServiceRustCandidateFault::DestroyFailure;
-			control->diagnostics.state = EOutputServiceRustCandidateState::Faulted;
-		}
-#endif
-		if (control->diagnostics.state != EOutputServiceRustCandidateState::Faulted) {
-			if (control->diagnostics.availability == EOutputServiceRustCandidateAvailability::Available) {
-				control->diagnostics.state = EOutputServiceRustCandidateState::Stopped;
-			}
-		}
-		control->service = nullptr;
+	if (!StopAndDestroyRustLocked(*control)
+		&& control->diagnostics.fault == EOutputServiceRustCandidateFault::None) {
+		control->diagnostics.fault = EOutputServiceRustCandidateFault::DestroyFailure;
+		control->diagnostics.state = EOutputServiceRustCandidateState::Faulted;
 	}
-	catch (...) {
-		// Destruction is best effort after the documented service lifetime fence.
-		// Never let cleanup exceptions escape a destructor or authority teardown.
+#endif
+	if (control->diagnostics.state != EOutputServiceRustCandidateState::Faulted
+		&& control->diagnostics.availability == EOutputServiceRustCandidateAvailability::Available) {
+		control->diagnostics.state = EOutputServiceRustCandidateState::Stopped;
 	}
 }
 

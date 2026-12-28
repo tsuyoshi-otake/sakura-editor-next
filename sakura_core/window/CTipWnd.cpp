@@ -18,8 +18,6 @@
 
 #include "StdAfx.h"
 #include "CTipWnd.h"
-#include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
 #include "util/window.h"
 
 // ダミー文字列
@@ -33,25 +31,14 @@ const WCHAR* UnEscapeInfoText( CNativeW& cInfo )
 	return cInfo.GetStringPtr();
 }
 
-/* CTipWndクラス デストラクタ */
 CTipWnd::CTipWnd()
 : CWnd(L"::CTipWnd")
 {
 	return;
 }
 
-/* CTipWndクラス デストラクタ */
-CTipWnd::~CTipWnd()
-{
-	if( nullptr != m_hFont ){
-		::DeleteObject( m_hFont );
-		m_hFont = nullptr;
-	}
-	return;
-}
-
 /* 初期化 */
-void CTipWnd::Create( HINSTANCE hInstance, HWND hwndParent )
+void CTipWnd::Create(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, LOGFONT font)
 {
 	LPCWSTR pszClassName = L"CTipWnd";
 
@@ -83,17 +70,12 @@ void CTipWnd::Create( HINSTANCE hInstance, HWND hwndParent )
 		nullptr // handle to menu, or child-window identifier
 	);
 
-	if( nullptr != m_hFont ){
-		::DeleteObject( m_hFont );
-		m_hFont = nullptr;
-	}
-
-	m_hFont = ::CreateFontIndirect( &(GetDllShareData().m_Common.m_sHelper.m_lf) );
+	ChangeFont(font);
 	return;
 }
 
 /* Tipを表示 */
-void CTipWnd::Show( int nX, int nY, RECT* pRect )
+void CTipWnd::Show( int nX, int nY, const RECT* pRect )
 {
 	HDC		hdc;
 	RECT	rc;
@@ -135,7 +117,7 @@ void CTipWnd::ComputeWindowSize(
 	RECT*			prcResult
 )
 {
-	assert( m_hFont != nullptr );
+	assert( m_font.get() != nullptr );
 	assert( hdc != nullptr );
 	assert( prcResult != nullptr );
 
@@ -154,7 +136,7 @@ void CTipWnd::ComputeWindowSize(
 	int nCurMaxWidth = 0;
 	int nCurHeight = 0;
 
-	HGDIOBJ hFontOld = ::SelectObject( hdc, m_hFont );
+	HGDIOBJ hFontOld = ::SelectObject(hdc, m_font.get());
 
 	for ( size_t i = 0, nLineBgn = 0; i <= cchText; ) {
 		// iの位置がNUL終端かどうか
@@ -217,7 +199,7 @@ void CTipWnd::DrawTipText(
 	const RECT&		rcPaint
 )
 {
-	assert( m_hFont != nullptr );
+	assert( m_font.get() != nullptr );
 	assert( hdc != nullptr );
 
 	// 余白の設計値をHighDPI対応の値にする
@@ -234,7 +216,7 @@ void CTipWnd::DrawTipText(
 	rc.top = cy4;
 
 	int nBkModeOld = ::SetBkMode( hdc, TRANSPARENT );
-	HGDIOBJ hFontOld = ::SelectObject( hdc, m_hFont );
+	HGDIOBJ hFontOld = ::SelectObject(hdc, m_font.get());
 	COLORREF textColorOld = ::SetTextColor( hdc, ::GetSysColor( COLOR_INFOTEXT ) );
 
 	for ( size_t i = 0, nLineBgn = 0; i <= cchText; ) {
@@ -289,7 +271,7 @@ void CTipWnd::Hide( void )
 }
 
 /* 描画処理 */
-LRESULT CTipWnd::OnPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM l_Param )
+LRESULT CTipWnd::OnPaint( cxx::WindowMessage::Handle hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Word wParam, [[maybe_unused]] cxx::WindowMessage::Long l_Param )
 {
 	PAINTSTRUCT	ps;
 	HDC			hdc = ::BeginPaint(	hwnd, &ps );

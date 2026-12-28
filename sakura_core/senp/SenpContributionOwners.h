@@ -4,16 +4,29 @@
 
 #include "senp/SenpEffectRuntime.h"
 #include <functional>
+#include <utility>
 
 namespace senp {
 
-struct ContributionOwnerIdentity final {
-	std::wstring extensionId;
-	std::wstring packageDigest;
-	std::int64_t generation{};
-	std::int64_t workspaceRevision{};
-	std::int64_t accountGeneration{};
-	bool operator==(const ContributionOwnerIdentity&) const = default;
+//! One immutable publication identity, issued as a whole by the owner service.
+//! A package digest, runtime generation or scope cannot be revised independently.
+class ContributionOwnerIdentity final {
+public:
+	ContributionOwnerIdentity() = default;
+	ContributionOwnerIdentity(std::wstring extensionId, std::wstring packageDigest, std::int64_t generation,
+		std::int64_t workspaceRevision, std::int64_t accountGeneration)
+		: m_extensionId(std::move(extensionId)), m_packageDigest(std::move(packageDigest)),
+		m_generation(generation), m_workspaceRevision(workspaceRevision),
+		m_accountGeneration(accountGeneration) {}
+	[[nodiscard]] const std::wstring& ExtensionId() const noexcept { return m_extensionId; }
+	[[nodiscard]] const std::wstring& PackageDigest() const noexcept { return m_packageDigest; }
+	[[nodiscard]] std::int64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] std::int64_t WorkspaceRevision() const noexcept { return m_workspaceRevision; }
+	[[nodiscard]] std::int64_t AccountGeneration() const noexcept { return m_accountGeneration; }
+private:
+	friend bool operator==(const ContributionOwnerIdentity&, const ContributionOwnerIdentity&) = default;
+	std::wstring m_extensionId, m_packageDigest;
+	std::int64_t m_generation{}, m_workspaceRevision{}, m_accountGeneration{};
 };
 
 //! Native projection transaction. Prepare owns all provisional resources and
@@ -38,9 +51,28 @@ using EffectRuntimeFactory = std::function<std::unique_ptr<ISenpEffectRuntime>(E
 enum class OwnerChangeStatus : std::uint8_t {
 	Accepted, Activated, Busy, InvalidRequest, Unsupported, Failed, Cancelled, TimedOut, Stopped,
 };
-struct OwnerChangeResult final {
-	OwnerChangeStatus status{ OwnerChangeStatus::Failed };
-	ContributionOwnerIdentity owner;
+class OwnerChangeResult final {
+public:
+	OwnerChangeResult() = default;
+	explicit OwnerChangeResult(OwnerChangeStatus status) : OwnerChangeResult(status, {}) {}
+	OwnerChangeResult(OwnerChangeStatus status, ContributionOwnerIdentity owner)
+		: m_status(status), m_owner(std::move(owner)) {}
+	[[nodiscard]] OwnerChangeStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const ContributionOwnerIdentity& Owner() const noexcept { return m_owner; }
+	//! A reserved terminal receipt belongs to exactly one runtime generation.
+	[[nodiscard]] bool Finish(const ContributionOwnerIdentity& owner, OwnerChangeStatus terminal) noexcept {
+		if (m_status != OwnerChangeStatus::Accepted || m_owner != owner || terminal == OwnerChangeStatus::Accepted)
+			return false;
+		m_status = terminal;
+		return true;
+	}
+	//! Once the active grant has been revoked, retain its identity for callers.
+	void Revoke() noexcept {
+		if (m_status == OwnerChangeStatus::Activated) m_status = OwnerChangeStatus::Failed;
+	}
+private:
+	OwnerChangeStatus m_status{ OwnerChangeStatus::Failed };
+	ContributionOwnerIdentity m_owner;
 };
 struct ContributionOwnersSnapshot final {
 	std::size_t active{};

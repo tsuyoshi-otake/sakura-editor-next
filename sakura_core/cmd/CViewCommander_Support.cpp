@@ -21,6 +21,7 @@
 */
 
 #include "StdAfx.h"
+#include "env/SharedDataWin32Adapter.h"
 #include <HtmlHelp.h>
 #include "CViewCommander.h"
 #include "CViewCommander_inline.h"
@@ -55,9 +56,9 @@ void CViewCommander::Command_HOKAN( void )
 retry:;
 	/* 補完候補一覧ファイルが設定されていないときは、設定するように促す。 */
 	// 2003.06.22 Moca ファイル内から検索する場合には補完ファイルの設定は必須ではない
-	if( m_pCommanderView->m_pTypeData->m_bUseHokanByFile == FALSE &&
-		m_pCommanderView->m_pTypeData->m_bUseHokanByKeyword == false &&
-		L'\0' == m_pCommanderView->m_pTypeData->m_szHokanFile[0]
+	if( m_pCommanderView->m_pTypeData->Completion().UsesDocument() == FALSE &&
+		m_pCommanderView->m_pTypeData->Completion().UsesKeywords() == false &&
+		L'\0' == m_pCommanderView->m_pTypeData->Completion().Dictionary()[0]
 	){
 		ConfirmBeep();
 		if( IDYES == ::ConfirmMessage( GetMainWindow(),
@@ -88,7 +89,7 @@ retry:;
 */
 void CViewCommander::Command_ToggleKeySearch( int option )
 {	/* 共通設定ダイアログの設定をキー割り当てでも切り替えられるように */
-	auto sharedData = legacy::shareddata::RequireSharedDataCapabilities();
+	auto sharedData = legacy::shareddata::OpenSharedDataCapabilities(*GetEditWindow()->GetShareData());
 	auto searchSettings = sharedData.SearchSettings().Snapshot();
 	auto searchSettingsWriter = sharedData.SearchSettingsWriter();
 	if( option == 0 ){
@@ -121,11 +122,9 @@ void CViewCommander::Command_HELP_SEARCH( void )
 /* コマンド一覧 */
 void CViewCommander::Command_MENU_ALLFUNC( void )
 {
-	UINT	uFlags;
 	POINT	po;
 	RECT	rc;
 	HMENU	hMenu;
-	HMENU	hMenuPopUp;
 	int		i;
 	int		j;
 	int		nId;
@@ -155,14 +154,14 @@ void CViewCommander::Command_MENU_ALLFUNC( void )
 //Oct. 14, 2000 JEPRO 「--未定義--」を表示させないように変更したことで1番(カーソル移動系)が前にシフトされた(この変更によって i=1→i=0 と変更)
 	//	Oct. 3, 2001 genta
 	for( i = 0; i < FuncLookup.GetCategoryCount(); i++ ){
-		hMenuPopUp = ::CreatePopupMenu();
+		const auto hMenuPopUp = ::CreatePopupMenu();
 		for( j = 0; j < FuncLookup.GetItemCount(i); j++ ){
 			//	Oct. 3, 2001 genta
 			int code = FuncLookup.Pos2FuncCode( i, j, false );	// 2007.11.02 ryoji 未登録マクロ非表示を明示指定
 			if( code != 0 ){
 				WCHAR	szLabel[300];
 				FuncLookup.Pos2FuncName( i, j, szLabel, 256 );
-				uFlags = MF_BYPOSITION | MF_STRING | MF_ENABLED;
+				constexpr UINT uFlags = MF_BYPOSITION | MF_STRING | MF_ENABLED;
 				//	Oct. 3, 2001 genta
 				pCEditWnd->GetMenuDrawer().MyAppendMenu( hMenuPopUp, uFlags, code, szLabel, L"" );
 			}
@@ -186,11 +185,7 @@ void CViewCommander::Command_MENU_ALLFUNC( void )
 		nullptr
 	);
 	::DestroyMenu( hMenu );
-	if( 0 != nId ){
-		/* コマンドコードによる処理振り分け */
-//		HandleCommand( nFuncID, true, 0, 0, 0, 0 );
-		::PostMessageCmd( GetMainWindow(), WM_COMMAND, MAKELONG( nId, 0 ), (LPARAM)nullptr );
-	}
+	PostMenuCommand(nId);
 	return;
 }
 
@@ -201,7 +196,7 @@ void CViewCommander::Command_EXTHELP1( void )
 {
 retry:;
 	if( CHelpManager().ExtWinHelpIsSet( &(GetDocument()->m_cDocType.GetDocumentAttribute()) ) == false){
-//	if( 0 == wcslen( GetDllShareData().m_Common.m_szExtHelp1 ) ){
+//	if( 0 == wcslen( GetDllShareData().CommonSettings().m_szExtHelp1 ) ){
 		ErrorBeep();
 //From Here Sept. 15, 2000 JEPRO
 //		[Esc]キーと[x]ボタンでも中止できるように変更
@@ -240,7 +235,7 @@ retry:;
 	if( 0 == _wcsicmp(szExt, L".chi") || 0 == _wcsicmp(szExt, L".chm") || 0 == _wcsicmp(szExt, L".col") ){
 		Command_EXTHTMLHELP( path, cmemCurText.GetStringPtr() );
 	}else{
-		::WinHelp( m_pCommanderView->m_hwndParent, path, HELP_KEY, (ULONG_PTR)cmemCurText.GetStringPtr() );
+		::WinHelp( m_pCommanderView->GetPaneWindow(), path, HELP_KEY, (ULONG_PTR)cmemCurText.GetStringPtr() );
 	}
 	return;
 }
@@ -258,9 +253,6 @@ void CViewCommander::Command_EXTHTMLHELP( const WCHAR* _helpfile, const WCHAR* k
 	if( _helpfile != nullptr ){
 		helpfile = _helpfile;
 	}
-
-	HWND		hwndHtmlHelp;
-	int			nLen;
 
 	DEBUG_TRACE( L"helpfile=%s\n", helpfile.c_str() );
 
@@ -300,65 +292,24 @@ void CViewCommander::Command_EXTHTMLHELP( const WCHAR* _helpfile, const WCHAR* k
 		m_pCommanderView->GetCurrentTextForSearch( cmemCurText );
 	}
 
-	/* HtmlHelpビューアはひとつ */
-	if( CHelpManager().HTMLHelpIsSingle( &(GetDocument()->m_cDocType.GetDocumentAttribute())) ){
-		// タスクトレイのプロセスにHtmlHelpを起動させる
-		// 2003.06.23 Moca 相対パスは実行ファイルからのパス
-		// 2007.05.21 ryoji 相対パスは設定ファイルからのパスを優先
-		WCHAR* pWork=GetDllShareData().m_sWorkBuffer.GetWorkBuffer<WCHAR>();
-		if( _IS_REL_PATH( filename ) ){
-			GetInidirOrExedir( pWork, filename );
-		}else{
-			wcscpy( pWork, filename ); //	Jul. 5, 2002 genta
-		}
-		nLen = (int)wcslen( pWork );
-		wcscpy( &pWork[nLen + 1], cmemCurText.GetStringPtr() );
-		hwndHtmlHelp = (HWND)::SendMessageAny(
-			GetDllShareData().m_sHandles.m_hwndTray,
-			MYWM_HTMLHELP,
-			(WPARAM)GetMainWindow(),
-			0
-		);
+	// Both the tray and the local help viewer prefer a path relative to the INI file.
+	WCHAR resolved[_MAX_PATH]{};
+	if (_IS_REL_PATH(filename)) {
+		GetInidirOrExedir(resolved, filename);
+		filename = resolved;
 	}
-	else{
-		/* 自分でHtmlHelpを起動させる */
-		HH_AKLINK	link;
-		link.cbStruct = sizeof( link ) ;
-		link.fReserved = FALSE ;
-		link.pszKeywords = cmemCurText.GetStringPtr();
-		link.pszUrl = nullptr;
-		link.pszMsgText = nullptr;
-		link.pszMsgTitle = nullptr;
-		link.pszWindow = nullptr;
-		link.fIndexOnFail = TRUE;
-
-		// 2003.06.23 Moca 相対パスは実行ファイルからのパス
-		// 2007.05.21 ryoji 相対パスは設定ファイルからのパスを優先
-		if( _IS_REL_PATH( filename ) ){
-			WCHAR path[_MAX_PATH];
-			GetInidirOrExedir( path, filename );
-			//	Jul. 6, 2001 genta HtmlHelpの呼び出し方法変更
-			hwndHtmlHelp = OpenHtmlHelp(
-				nullptr/*GetDllShareData().m_sHandles.m_hwndTray*/,
-				path, //	Jul. 5, 2002 genta
-				HH_KEYWORD_LOOKUP,
-				(DWORD_PTR)&link
-			);
-		}else{
-			//	Jul. 6, 2001 genta HtmlHelpの呼び出し方法変更
-			hwndHtmlHelp = OpenHtmlHelp(
-				nullptr/*GetDllShareData().m_sHandles.m_hwndTray*/,
-				filename, //	Jul. 5, 2002 genta
-				HH_KEYWORD_LOOKUP,
-				(DWORD_PTR)&link
-			);
-		}
+	if (CHelpManager().HTMLHelpIsSingle(&GetDocument()->m_cDocType.GetDocumentAttribute())) {
+		legacy::shareddata::win32::OpenTrayHtmlHelp(
+			reinterpret_cast<std::uintptr_t>(GetMainWindow()), filename, cmemCurText.GetStringPtr());
+		return;
 	}
 
-	//	Jul. 6, 2001 genta hwndHtmlHelpのチェックを追加
-	if( hwndHtmlHelp != nullptr ){
-		::BringWindowToTop( hwndHtmlHelp );
-	}
+	HH_AKLINK link{};
+	link.cbStruct = sizeof(link);
+	link.pszKeywords = cmemCurText.GetStringPtr();
+	link.fIndexOnFail = TRUE;
+	const auto viewer = OpenHtmlHelp(nullptr, filename, HH_KEYWORD_LOOKUP, reinterpret_cast<DWORD_PTR>(&link));
+	if (viewer) ::BringWindowToTop(viewer);
 
 	return;
 }

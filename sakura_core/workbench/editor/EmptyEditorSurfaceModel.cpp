@@ -32,14 +32,14 @@ EmptyEditorSurfaceActionInfo EmptyEditorSurfaceModel::GetAction(std::size_t inde
 {
 	if (index >= kActionCount) return {};
 	const auto action = static_cast<EmptyEditorSurfaceAction>(index);
-	return { action, CommandId(action), Label(action), Shortcut(action), m_bounds[index], m_enabled[index],
+	return { action, CommandId(action), Label(action), Shortcut(action), Bounds(index), m_enabled[index],
 		m_hovered == action, m_pressed == action, m_focused == action };
 }
 
 std::optional<EmptyEditorSurfaceAction> EmptyEditorSurfaceModel::HitTest(int x, int y) const noexcept
 {
 	for (std::size_t index = 0; index < kActionCount; ++index) {
-		if (m_enabled[index] && m_bounds[index].Contains(x, y)) return static_cast<EmptyEditorSurfaceAction>(index);
+		if (m_enabled[index] && Bounds(index).Contains(x, y)) return static_cast<EmptyEditorSurfaceAction>(index);
 	}
 	return std::nullopt;
 }
@@ -116,20 +116,22 @@ bool EmptyEditorSurfaceModel::IsValid(EmptyEditorSurfaceAction action) const noe
 void EmptyEditorSurfaceModel::Reflow() noexcept
 {
 	const int width = ScaleDip(kActionWidthDip, m_dpi);
-	const int height = ScaleDip(kActionHeightDip, m_dpi);
+	m_rowHeight = ScaleDip(kActionHeightDip, m_dpi);
 	const int gap = ScaleDip(kActionGapDip, m_dpi);
-	const int totalHeight = height * static_cast<int>(kActionCount) + gap * static_cast<int>(kActionCount - 1);
-	const int left = std::max(0, (m_widthPixels - width) / 2);
-	const int availableWidth = std::max(0, std::min(width, m_widthPixels));
+	m_rowStride = m_rowHeight + gap;
+	const int totalHeight = m_rowStride * static_cast<int>(kActionCount) - gap;
+	m_left = std::max(0, (m_widthPixels - width) / 2);
+	m_right = m_left + std::min(width, m_widthPixels);
 
 	// The action list alone is the centered column. See this subsystem's CLAUDE.md for why the
 	// `.letterpress` half of upstream's `.watermark-container` is not drawn here.
-	const int top = std::max(0, (m_heightPixels - totalHeight) / 2);
-	for (std::size_t index = 0; index < kActionCount; ++index) {
-		const int actionTop = std::min(m_heightPixels, top + static_cast<int>(index) * (height + gap));
-		m_bounds[index] = { left, actionTop, left + availableWidth,
-			std::min(m_heightPixels, actionTop + height) };
-	}
+	m_top = std::max(0, (m_heightPixels - totalHeight) / 2);
+}
+
+EmptyEditorSurfaceRect EmptyEditorSurfaceModel::Bounds(std::size_t index) const noexcept
+{
+	const int top = std::min(m_heightPixels, m_top + static_cast<int>(index) * m_rowStride);
+	return { m_left, top, m_right, std::min(m_heightPixels, top + m_rowHeight) };
 }
 
 } // namespace workbench::editor

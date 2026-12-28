@@ -15,6 +15,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace workbench::layout {
@@ -58,9 +60,8 @@ inline constexpr std::array<std::string_view, 1> kFirstPartyNavigationViewContai
 //! Folds one declared order into the reserved band, preserving relative order.
 [[nodiscard]] constexpr std::int32_t ExtensionViewContainerOrder(std::int32_t declared) noexcept
 {
-	const auto clamped = declared < 0 ? 0
-		: declared > kMaximumDeclaredViewContainerOrder ? kMaximumDeclaredViewContainerOrder : declared;
-	return kExtensionViewContainerOrderBase + clamped;
+	return kExtensionViewContainerOrderBase
+		+ std::clamp(declared, std::int32_t{ 0 }, kMaximumDeclaredViewContainerOrder);
 }
 
 //! Bounded destination contract for one ViewContainer contribution.
@@ -86,7 +87,12 @@ public:
 	{
 		return (m_bits & kInvalidBit) == 0 && (m_bits & kLocationBits) != 0;
 	}
-	[[nodiscard]] constexpr bool operator==(const SupportedViewContainerLocations&) const = default;
+	[[nodiscard]] constexpr bool operator==(const SupportedViewContainerLocations& other) const noexcept
+	{
+		// Preserve the invalid bit too. An unsupported declaration is never
+		// interchangeable with its subset of recognized locations.
+		return m_bits == other.m_bits;
+	}
 
 private:
 	static constexpr std::uint8_t kSidebarBit = 1U << 0;
@@ -119,7 +125,10 @@ public:
 	[[nodiscard]] const std::string& Id() const noexcept { return m_id; }
 	[[nodiscard]] const std::string& Title() const noexcept { return m_title; }
 	[[nodiscard]] bool SupportsVisibility() const noexcept { return m_supportsVisibility; }
-	[[nodiscard]] bool operator==(const WorkbenchPartDescriptor&) const = default;
+	[[nodiscard]] bool operator==(const WorkbenchPartDescriptor& other) const noexcept
+	{
+		return m_id == other.m_id && m_title == other.m_title && m_supportsVisibility == other.m_supportsVisibility;
+	}
 
 private:
 	std::string m_id;
@@ -127,50 +136,112 @@ private:
 	bool m_supportsVisibility{ true };
 };
 
-struct WorkbenchViewContainerDescriptor {
-	std::string id;
-	std::string title;
-	EViewContainerLocation location{ EViewContainerLocation::Sidebar };
-	std::int32_t order{};
-	std::string icon;
-	bool hideIfEmpty{};
-	SupportedViewContainerLocations supportedLocations;
-	[[nodiscard]] bool operator==(const WorkbenchViewContainerDescriptor&) const = default;
+struct WorkbenchViewContainerDescriptor final {
+	const std::string id{};
+	const std::string title{};
+	const EViewContainerLocation location{ EViewContainerLocation::Sidebar };
+	const std::int32_t order{};
+	const std::string icon{};
+	const bool hideIfEmpty{};
+	const SupportedViewContainerLocations supportedLocations{};
+	[[nodiscard]] bool operator==(const WorkbenchViewContainerDescriptor& other) const noexcept
+	{
+		return id == other.id && title == other.title && location == other.location && order == other.order
+			&& icon == other.icon && hideIfEmpty == other.hideIfEmpty && supportedLocations == other.supportedLocations;
+	}
 };
 
-struct WorkbenchViewDescriptor {
-	std::string id;
-	std::string containerId;
-	std::string title;
-	std::int32_t order{};
-	bool canToggleVisibility{ true };
-	bool canMove{ true };
+struct WorkbenchViewDescriptor final {
+	const std::string id{};
+	const std::string containerId{};
+	const std::string title{};
+	const std::int32_t order{};
+	const bool canToggleVisibility{ true };
+	const bool canMove{ true };
 	//! Empty for product-owned built-ins. Extension-contributed native Views use
 	//! a stable host provider id that the page projection resolves.
-	std::string provider;
-	[[nodiscard]] bool operator==(const WorkbenchViewDescriptor&) const = default;
+	const std::string provider{};
+	[[nodiscard]] bool operator==(const WorkbenchViewDescriptor& other) const noexcept
+	{
+		return std::tie(id, containerId, title, order, canToggleVisibility, canMove, provider)
+			== std::tie(other.id, other.containerId, other.title, other.order,
+				other.canToggleVisibility, other.canMove, other.provider);
+	}
 };
 
-struct RegisteredWorkbenchPart { WorkbenchPartDescriptor descriptor; };
+class RegisteredWorkbenchPart final {
+public:
+	explicit RegisteredWorkbenchPart(WorkbenchPartDescriptor descriptor) : m_descriptor(std::move(descriptor)) {}
+	[[nodiscard]] const WorkbenchPartDescriptor& Descriptor() const noexcept { return m_descriptor; }
+
+private:
+	WorkbenchPartDescriptor m_descriptor;
+};
+
 //! A native-issued, process-local identity. Empty/zero denotes a built-in.
 //! Generations never enter a durable layout memento.
-struct WorkbenchContributionOwner {
-	std::string ownerId;
-	std::uint64_t generation{};
-	[[nodiscard]] bool operator==(const WorkbenchContributionOwner&) const = default;
+class WorkbenchContributionOwner final {
+public:
+	WorkbenchContributionOwner() = default;
+	WorkbenchContributionOwner(std::string id, std::uint64_t generation) noexcept
+		: m_id(std::move(id)), m_generation(generation) {}
+	[[nodiscard]] const std::string& Id() const noexcept { return m_id; }
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] bool IsBuiltIn() const noexcept { return m_id.empty() && m_generation == 0; }
+	[[nodiscard]] bool operator==(const WorkbenchContributionOwner& other) const noexcept
+	{
+		return m_id == other.m_id && m_generation == other.m_generation;
+	}
+private:
+	std::string m_id;
+	std::uint64_t m_generation{};
 };
 
-struct RegisteredWorkbenchViewContainer {
-	WorkbenchViewContainerDescriptor descriptor;
-	WorkbenchContributionOwner owner;
-};
-struct RegisteredWorkbenchView {
-	WorkbenchViewDescriptor descriptor;
-	WorkbenchContributionOwner owner;
+//! The declaration and its issuing owner have one lifetime. A candidate
+//! copies the existing registrations without duplicating their strings.
+//! Reordering or revoking registrations never assigns to a declaration.
+template<class Declaration>
+class RegisteredWorkbenchContribution final {
+public:
+	explicit RegisteredWorkbenchContribution(const Declaration& descriptor)
+		: RegisteredWorkbenchContribution(descriptor, {}) {}
+	RegisteredWorkbenchContribution(const Declaration& descriptor, WorkbenchContributionOwner owner)
+		: m_descriptor(std::make_shared<const Declaration>(descriptor)), m_owner(std::move(owner)) {}
+
+	[[nodiscard]] const Declaration& Descriptor() const noexcept { return *m_descriptor; }
+	[[nodiscard]] const WorkbenchContributionOwner& Owner() const noexcept { return m_owner; }
+
+private:
+	std::shared_ptr<const Declaration> m_descriptor;
+	WorkbenchContributionOwner m_owner;
 };
 
-//! Deterministic, ID-sorted declarations for the built-in workbench.
-struct WorkbenchContributionSnapshot {
+using RegisteredWorkbenchViewContainer = RegisteredWorkbenchContribution<WorkbenchViewContainerDescriptor>;
+using RegisteredWorkbenchView = RegisteredWorkbenchContribution<WorkbenchViewDescriptor>;
+
+//! The registry owns mutation. Consumers may supply an entire alternative
+//! input to validation, but never change the membership of a published batch.
+struct WorkbenchContributionSnapshot final {
+	WorkbenchContributionSnapshot() = default;
+	WorkbenchContributionSnapshot(std::uint64_t version, std::vector<RegisteredWorkbenchPart> registeredParts,
+		std::vector<RegisteredWorkbenchViewContainer> containers, std::vector<RegisteredWorkbenchView> registeredViews,
+		std::vector<WorkbenchContributionOwner> registeredOwners) noexcept
+		: revision(version), parts(std::move(registeredParts)), viewContainers(std::move(containers)),
+		  views(std::move(registeredViews)), owners(std::move(registeredOwners)) {}
+
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return revision; }
+	[[nodiscard]] const auto& Parts() const & noexcept { return parts; }
+	[[nodiscard]] const auto& ViewContainers() const & noexcept { return viewContainers; }
+	[[nodiscard]] const auto& Views() const & noexcept { return views; }
+	[[nodiscard]] const auto& Owners() const & noexcept { return owners; }
+	//! Loops over a temporary registry.Snapshot() must retain the selected range.
+	[[nodiscard]] auto Parts() && noexcept { return std::move(parts); }
+	[[nodiscard]] auto ViewContainers() && noexcept { return std::move(viewContainers); }
+	[[nodiscard]] auto Views() && noexcept { return std::move(views); }
+	[[nodiscard]] auto Owners() && noexcept { return std::move(owners); }
+
+private:
+	friend class WorkbenchContributionRegistry;
 	std::uint64_t revision{ 1 };
 	std::vector<RegisteredWorkbenchPart> parts;
 	std::vector<RegisteredWorkbenchViewContainer> viewContainers;
@@ -197,9 +268,21 @@ private:
 	const WorkbenchContributionRegistry* m_registry{};
 };
 
-struct PrepareWorkbenchContributionsResult {
-	EWorkbenchContributionChangeStatus status{ EWorkbenchContributionChangeStatus::Failed };
-	std::unique_ptr<PreparedWorkbenchContributions> change;
+class PrepareWorkbenchContributionsResult final {
+public:
+	PrepareWorkbenchContributionsResult(EWorkbenchContributionChangeStatus outcome,
+		std::unique_ptr<PreparedWorkbenchContributions> change) noexcept
+		: status(outcome), m_change(std::move(change)) {}
+
+	const EWorkbenchContributionChangeStatus status;
+	[[nodiscard]] const PreparedWorkbenchContributions* Change() const noexcept { return m_change.get(); }
+	//! The only transfer of publication rights. A second take yields no candidate.
+	[[nodiscard]] std::unique_ptr<PreparedWorkbenchContributions> TakeChange() && noexcept
+	{
+		return status == EWorkbenchContributionChangeStatus::Prepared ? std::move(m_change) : nullptr;
+	}
+private:
+	std::unique_ptr<PreparedWorkbenchContributions> m_change;
 };
 
 //! Catalog access and publication are serialized by the native composition
@@ -208,7 +291,11 @@ class WorkbenchContributionRegistry final {
 public:
 	WorkbenchContributionRegistry();
 
-	[[nodiscard]] WorkbenchContributionSnapshot Snapshot() const { return m_snapshot; }
+	//! Callers retain this revision even if the next commit removes its owner.
+	[[nodiscard]] WorkbenchContributionSnapshot Snapshot() const
+	{
+		return WorkbenchContributionSnapshot{ m_snapshot };
+	}
 	//! Non-reserving suggestion for serialized composition. Zero means exhausted;
 	//! preparing and committing still enforce the catalog revision fence.
 	[[nodiscard]] std::uint64_t NextOwnerGeneration() const noexcept;
@@ -250,6 +337,7 @@ public:
 		const WorkbenchContributionSnapshot& snapshot) noexcept;
 
 private:
+	static void EraseOwner(WorkbenchContributionSnapshot& snapshot, const WorkbenchContributionOwner& owner) noexcept;
 	WorkbenchContributionSnapshot m_snapshot;
 	bool m_extensionBatchRegistered = false;
 	std::uint64_t m_lastOwnerGeneration{};

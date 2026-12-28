@@ -12,6 +12,8 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
+#include <iterator>
 #include <limits.h>
 #include "dlg/CDlgPluginOption.h"
 #include "prop/CPropCommon.h"
@@ -30,12 +32,20 @@
 
 using namespace std::string_literals;
 
-// 編集領域を表示、非表示にする
-static inline void CtrlShow(HWND hwndDlg, int id, BOOL bShow)
+namespace {
+constexpr int MAX_LENGTH_VALUE = 1024;
+constexpr std::wstring_view OPTION_TYPE_BOOL = L"bool";
+constexpr std::wstring_view OPTION_TYPE_INT = L"int";
+constexpr std::wstring_view OPTION_TYPE_SEL = L"sel";
+constexpr std::wstring_view OPTION_TYPE_DIR = L"dir";
+}
+
+void CDlgPluginOption::ShowEditor(int id, bool show)
 {
-	HWND hWnd = ::GetDlgItem( hwndDlg, id );
-	::ShowWindow( hWnd, bShow? SW_SHOW: SW_HIDE );
-	::EnableWindow( hWnd, bShow );
+	const auto control = GetItemHwnd(id);
+	if (!control) return;
+	::ShowWindow(control, show ? SW_SHOW : SW_HIDE);
+	::EnableWindow(control, show);
 }
 
 const DWORD p_helpids[] = {
@@ -55,82 +65,85 @@ const DWORD p_helpids[] = {
 	0, 0
 };
 
-CDlgPluginOption::CDlgPluginOption()
+bool CDlgPluginOption::EditPluginOptions(HINSTANCE instance, cxx::WindowMessage::Handle parent, int pluginId)
 {
-}
-
-CDlgPluginOption::~CDlgPluginOption()
-{
-}
-
-/* モーダルダイアログの表示 */
-int CDlgPluginOption::DoModal(
-	HINSTANCE	hInstance,
-	HWND		hwndParent,
-	CPropPlugin*	cPropPlugin,
-	int 		ID
-)
-{
-	// プラグイン番号（エディタがふる番号）
-	m_ID = ID;
-	m_cPlugin = CPluginManager::getInstance()->GetPlugin( m_ID );
-	m_cPropPlugin = cPropPlugin;
-
-	if( m_cPlugin == nullptr ){
-		::ErrorMessage( hwndParent, LS(STR_DLGPLUGINOPT_LOAD) );
-		return 0;
+	if (GetHwnd()) return false;
+	const auto* plugin = CPluginManager::getInstance()->GetPlugin(pluginId);
+	if (!plugin || pluginId < 0 || pluginId >= MAX_PLUGIN) {
+		::ErrorMessage(parent, LS(STR_DLGPLUGINOPT_LOAD));
+		return false;
 	}
+	m_pluginId = pluginId;
+	m_pluginKey = plugin->m_sId;
+	m_pluginName = plugin->m_sName;
+	m_optionPath = plugin->GetOptionPath();
+	m_options.clear();
+	m_options.reserve(plugin->m_options.size());
+	std::transform(plugin->m_options.begin(), plugin->m_options.end(), std::back_inserter(m_options),
+		[](const auto& option) -> const CPluginOption& { return *option; });
+	m_sReadMeName = m_owner.GetReadMeFile(m_pShareData->CommonSettings().m_sPlugin.m_PluginTable[pluginId].m_szName);
+	m_Line = -1;
+	return CDialog::DoModal(instance, parent, IDD_PLUGIN_OPTION) == TRUE;
+}
 
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_PLUGIN_OPTION, (LPARAM)nullptr );
+bool CDlgPluginOption::CanSave() const
+{
+	const auto* current = CPluginManager::getInstance()->GetPlugin(m_pluginId);
+	return current && current->m_sId == m_pluginKey && current->GetOptionPath() == m_optionPath;
+}
+
+bool CDlgPluginOption::HasRow(int row) const noexcept
+{
+	return static_cast<size_t>(row) < m_options.size();
 }
 
 /* ダイアログデータの設定 */
 void CDlgPluginOption::SetData( void )
 {
-	HWND	hwndList;
 	int		i;
 	LV_ITEM	lvi;
 	WCHAR	buf[MAX_LENGTH_VALUE+1];
 	bool bLoadDefault = false;
 
 	// タイトル
-	auto_sprintf( buf, LS(STR_DLGPLUGINOPT_TITLE), m_cPlugin->m_sName.c_str());
+	auto_sprintf( buf, LS(STR_DLGPLUGINOPT_TITLE), m_pluginName.c_str());
 	::SetWindowText( GetHwnd(), buf );
 
 	// リスト
-	hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
+	const auto hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
 	ListView_DeleteAllItems( hwndList );	// リストを空にする
 	m_Line = -1;							// 行非選択
 
 	auto cProfile = std::make_unique<CDataProfile>();
 	cProfile->SetReadingMode();
-	cProfile->ReadProfile( m_cPlugin->GetOptionPath().c_str() );
+	cProfile->ReadProfile( m_optionPath.c_str() );
 
-	CPluginOption* cOpt;
-	CPluginOption::ArrayIter it;
-	for( i=0, it = m_cPlugin->m_options.cbegin(); it != m_cPlugin->m_options.cend(); i++, it++ ){
-		cOpt = *it;
+	for (i = 0; HasRow(i); ++i) {
+		const auto& option = m_options[i];
 
-		auto_snprintf_s(buf, std::size(buf), L"%ls", cOpt->GetLabel().c_str());
+		auto_snprintf_s(buf, std::size(buf), L"%ls", option.GetLabel().c_str());
 		lvi.mask     = LVIF_TEXT | LVIF_PARAM;
 		lvi.pszText  = buf;
 		lvi.iItem    = i;
 		lvi.iSubItem = 0;
-		lvi.lParam   = cOpt->GetIndex();
-		ListView_InsertItem( hwndList, &lvi );
+		lvi.lParam   = option.GetIndex();
+		if (ListView_InsertItem(hwndList, &lvi) != i) {
+			CloseDialog(FALSE);
+			return;
+		}
 
 		std::wstring sSection;
 		std::wstring sKey;
 		std::wstring sValue;
 
-		cOpt->GetKey(&sSection, &sKey);
+		option.GetKey(&sSection, &sKey);
 		if( sSection.empty() || sKey.empty() ) {
 			sValue.clear();
 		}
 		else {
 			if( !cProfile->IOProfileData( sSection.c_str(), sKey.c_str(), sValue ) ){
 				// Optionが見つからなかったらDefault値を設定
-				sValue = cOpt->GetDefaultVal();
+				sValue = option.GetDefaultVal();
 				if( sValue.length() ){
 					bLoadDefault = true;
 					cProfile->SetWritingMode();
@@ -140,19 +153,19 @@ void CDlgPluginOption::SetData( void )
 			}
 		}
 
-		if (cOpt->GetType() == OPTION_TYPE_BOOL) {
+		if (option.GetType() == OPTION_TYPE_BOOL) {
 			wcscpy_s( buf, sValue == L"0"s || sValue.empty() ? BOOL_DISP_FALSE : BOOL_DISP_TRUE );
 		}
-		else if (cOpt->GetType() == OPTION_TYPE_INT) {
+		else if (option.GetType() == OPTION_TYPE_INT) {
 			// 数値へ正規化
 			auto_sprintf( buf, L"%d", _wtoi(sValue.c_str()));
 		}
-		else if (cOpt->GetType() == OPTION_TYPE_SEL) {
+		else if (option.GetType() == OPTION_TYPE_SEL) {
 			// 値から表示へ
 			std::wstring	sView;
 			std::wstring	sTrg;
 			std::vector<std::wstring>	selects;
-			selects = cOpt->GetSelects();
+			selects = option.GetSelects();
 
 			buf[0] = L'\0';
 			for (auto it2 = selects.cbegin(); it2 != selects.cend(); it2++) {
@@ -174,9 +187,9 @@ void CDlgPluginOption::SetData( void )
 		ListView_SetItemState( hwndList, i, 0, LVIS_SELECTED | LVIS_FOCUSED );
 	}
 
-	if( bLoadDefault ){
+	if (bLoadDefault && CanSave()) {
 		cProfile->SetWritingMode();
-		cProfile->WriteProfile( m_cPlugin->GetOptionPath().c_str() ,(m_cPlugin->m_sName + LS(STR_DLGPLUGINOPT_INIHEAD)).c_str());
+		cProfile->WriteProfile( m_optionPath.c_str() ,(m_pluginName + LS(STR_DLGPLUGINOPT_INIHEAD)).c_str());
 	}
 
 	if (i ==0) {
@@ -188,7 +201,6 @@ void CDlgPluginOption::SetData( void )
 	}
 
 	// ReadMe Button
-	m_sReadMeName = m_cPropPlugin->GetReadMeFile( m_pShareData->m_Common.m_sPlugin.m_PluginTable[m_ID].m_szName );
 	::EnableWindow( GetItemHwnd( IDC_PLUGIN_README ), !m_sReadMeName.empty() );
 	return;
 }
@@ -197,24 +209,22 @@ void CDlgPluginOption::SetData( void )
 /* TRUE==正常  FALSE==入力エラー */
 int CDlgPluginOption::GetData( void )
 {
+	if (!CanSave()) return FALSE;
 	// .ini ファイルへの書き込み
-	HWND	hwndList;
 	int		i;
 	LV_ITEM	lvi;
 
 	// リスト
-	hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
+	const auto hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
 
 	auto cProfile = std::make_unique<CDataProfile>();
 	cProfile->SetReadingMode();
-	cProfile->ReadProfile( m_cPlugin->GetOptionPath().c_str() );
+	cProfile->ReadProfile( m_optionPath.c_str() );
 	cProfile->SetWritingMode();
 
-	CPluginOption* cOpt;
 	WCHAR	buf[MAX_LENGTH_VALUE+1];
-	CPluginOption::ArrayIter it;
-	for( i=0, it = m_cPlugin->m_options.cbegin(); it != m_cPlugin->m_options.cend(); i++, it++ ){
-		cOpt = *it;
+	for (i = 0; HasRow(i); ++i) {
+		const auto& option = m_options[i];
 
 		memset_raw( &lvi, 0, sizeof( lvi ));
 		lvi.mask       = LVIF_TEXT;
@@ -222,9 +232,9 @@ int CDlgPluginOption::GetData( void )
 		lvi.iSubItem   = 1;
 		lvi.pszText    = buf;
 		lvi.cchTextMax = MAX_LENGTH_VALUE+1;
-		ListView_GetItem( hwndList, &lvi );
+		if (!ListView_GetItem(hwndList, &lvi)) return FALSE;
 
-		if (cOpt->GetType() == OPTION_TYPE_BOOL) {
+		if (option.GetType() == OPTION_TYPE_BOOL) {
 			if (wcscmp(buf,  BOOL_DISP_FALSE) == 0) {
 				wcscpy (buf, L"0");
 			}
@@ -232,18 +242,19 @@ int CDlgPluginOption::GetData( void )
 				wcscpy (buf, L"1");
 			}
 		}
-		else if (cOpt->GetType() == OPTION_TYPE_SEL) {
+		else if (option.GetType() == OPTION_TYPE_SEL) {
 			// 表示から値へ
 			std::wstring	sView;
 			std::wstring	sTrg;
 			std::vector<std::wstring>	selects;
-			selects = cOpt->GetSelects();
+			selects = option.GetSelects();
 			std::wstring sWbuf = buf;
 
 			for (auto it2 = selects.cbegin(); it2 != selects.cend(); it2++) {
 				SepSelect(*it2, &sView, &sTrg);
 				if (sView == sWbuf) {
-					auto_sprintf( buf, L"%ls", sTrg.c_str());
+					if (sTrg.size() >= std::size(buf)) return FALSE;
+					wcscpy_s(buf, sTrg.c_str());
 					break;
 				}
 			}
@@ -253,7 +264,7 @@ int CDlgPluginOption::GetData( void )
 		std::wstring sKey;
 		std::wstring sValue;
 
-		cOpt->GetKey(&sSection, &sKey);
+		option.GetKey(&sSection, &sKey);
 		if( sSection.empty() || sKey.empty() ) {
 			continue;
 		}
@@ -263,23 +274,23 @@ int CDlgPluginOption::GetData( void )
 		cProfile->IOProfileData( sSection.c_str(), sKey.c_str(), sValue );
 	}
 
-	cProfile->WriteProfile( m_cPlugin->GetOptionPath().c_str() ,(m_cPlugin->m_sName + LS(STR_DLGPLUGINOPT_INIHEAD)).c_str());
-
-	return TRUE;
+	return WriteOptionsIfCurrent(*cProfile);
 }
 
-BOOL CDlgPluginOption::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+bool CDlgPluginOption::WriteOptionsIfCurrent(CDataProfile& profile) const
 {
-	const auto hWndDlg = hwndDlg;
+	// ListView_GetItem dispatches messages. Recheck the plugin and destination
+	// at the write boundary, even if they matched when collection began.
+	return CanSave() && profile.WriteProfile(m_optionPath.c_str(),
+		(m_pluginName + LS(STR_DLGPLUGINOPT_INIHEAD)).c_str());
+}
 
-	HWND		hwndList;
-	LV_COLUMN	col;
-	RECT		rc;
-	long		lngStyle;
-
-	_SetHwnd( hwndDlg );
-
-	hwndList = GetDlgItem( hwndDlg, IDC_LIST_PLUGIN_OPTIONS );
+BOOL CDlgPluginOption::OnInitDialog()
+{
+	const auto hwndDlg = GetHwnd();
+	const auto hwndList = GetItemHwnd(IDC_LIST_PLUGIN_OPTIONS);
+	LVCOLUMNW col{};
+	RECT rc{};
 	::GetWindowRect( hwndList, &rc );
 
 	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
@@ -297,36 +308,26 @@ BOOL CDlgPluginOption::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam 
 	ListView_InsertColumn( hwndList, 1, &col );
 
 	/* 行選択 */
-	lngStyle = ListView_GetExtendedListViewStyle( hwndList );
-	lngStyle |= LVS_EX_FULLROWSELECT;
-	ListView_SetExtendedListViewStyle( hwndList, lngStyle );
-
-	// 編集領域の非アクティブ化
-	::EnableWindow( ::GetDlgItem( hwndDlg, IDC_EDIT_PLUGIN_OPTION ), FALSE );
-	CtrlShow( hwndDlg, IDC_EDIT_PLUGIN_OPTION_DIR,  FALSE );
-	CtrlShow( hwndDlg, IDC_BUTTON_PLUGIN_OPTION_DIR,FALSE );
-	CtrlShow( hwndDlg, IDC_EDIT_PLUGIN_OPTION_NUM,  FALSE );
-	CtrlShow( hwndDlg, IDC_SPIN_PLUGIN_OPTION,      FALSE );
-	CtrlShow( hwndDlg, IDC_CHECK_PLUGIN_OPTION,     FALSE );
-	CtrlShow( hwndDlg, IDC_COMBO_PLUGIN_OPTION,     FALSE );
+	ListView_SetExtendedListViewStyleEx(hwndList, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
+	SelectEdit(IDC_EDIT_PLUGIN_OPTION);
+	::EnableWindow(GetItemHwnd(IDC_EDIT_PLUGIN_OPTION), FALSE);
 
 	// 桁数制限
 	ApiWrap::EditCtl_LimitText( GetDlgItem( hwndDlg, IDC_EDIT_PLUGIN_OPTION     ), MAX_LENGTH_VALUE );
 	ApiWrap::EditCtl_LimitText( GetDlgItem( hwndDlg, IDC_EDIT_PLUGIN_OPTION_DIR ), _MAX_PATH );
 	ApiWrap::EditCtl_LimitText( GetDlgItem( hwndDlg, IDC_EDIT_PLUGIN_OPTION_NUM ), 11 );
 
-	apiwrap::SetUpDownRange(hWndDlg, IDC_SPIN_PLUGIN_OPTION, INT_MIN, INT_MAX);
+	apiwrap::SetUpDownRange(hwndDlg, IDC_SPIN_PLUGIN_OPTION, INT_MIN, INT_MAX);
 
 	/* 基底クラスメンバ */
-	return CDialog::OnInitDialog( GetHwnd(), wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgPluginOption::OnNotify(NMHDR* pNMHDR)
 {
-	int			idCtrl;
-
-	idCtrl = (int)pNMHDR->idFrom;
-	switch( idCtrl ){
+	if (!pNMHDR->hwndFrom || pNMHDR->idFrom > INT_MAX
+		|| GetItemHwnd(static_cast<int>(pNMHDR->idFrom)) != pNMHDR->hwndFrom) return FALSE;
+	switch (pNMHDR->idFrom) {
 	case IDC_LIST_PLUGIN_OPTIONS:
 		switch( pNMHDR->code ){
 		case LVN_ITEMCHANGED:
@@ -371,7 +372,7 @@ BOOL CDlgPluginOption::OnBnClicked( int wID )
 		// ReadMe
 		{
 			if (!m_sReadMeName.empty()) {
-				if (!m_cPropPlugin->BrowseReadMe(m_sReadMeName)) {
+				if (!m_owner.BrowseReadMe(m_sReadMeName)) {
 					WarningMessage( GetHwnd(), LS(STR_PROPCOMPLG_ERR2) );
 				}
 			}else{
@@ -403,9 +404,9 @@ BOOL CDlgPluginOption::OnBnClicked( int wID )
 	return CDialog::OnBnClicked( wID );
 }
 
-BOOL CDlgPluginOption::OnCbnSelChange( HWND hwndCtl, int wID )
+BOOL CDlgPluginOption::OnCbnSelChange(ControlSource control)
 {
-	switch( wID ){
+	switch( control.id ){
 	case IDC_COMBO_PLUGIN_OPTION:
 		// 編集中のデータの戻し
 		SetFromEdit( m_Line );
@@ -416,12 +417,12 @@ BOOL CDlgPluginOption::OnCbnSelChange( HWND hwndCtl, int wID )
 	}
 
 	/* 基底クラスメンバ */
-	return CDialog::OnCbnSelChange( hwndCtl, wID );
+	return CDialog::OnCbnSelChange(control);
 }
 
-BOOL CDlgPluginOption::OnEnChange( HWND hwndCtl, int wID )
+BOOL CDlgPluginOption::OnEnChange(ControlSource control)
 {
-	switch( wID ){
+	switch( control.id ){
 	case IDC_EDIT_PLUGIN_OPTION:
 	case IDC_EDIT_PLUGIN_OPTION_DIR:
 	case IDC_EDIT_PLUGIN_OPTION_NUM:
@@ -434,25 +435,13 @@ BOOL CDlgPluginOption::OnEnChange( HWND hwndCtl, int wID )
 	}
 
 	/* 基底クラスメンバ */
-	return CDialog::OnEnChange( hwndCtl, wID );
+	return CDialog::OnEnChange(control);
 }
 
-BOOL CDlgPluginOption::OnActivate( WPARAM wParam, LPARAM lParam )
+BOOL CDlgPluginOption::OnActivate(bool active)
 {
-	switch( LOWORD( wParam ) )
-	{
-	case WA_INACTIVE:
-		SetFromEdit( m_Line );
-		break;
-
-	case WA_ACTIVE:
-	case WA_CLICKACTIVE:
-	default:
-		break;
-	}
-
-	/* 基底クラスメンバ */
-	return CDialog::OnActivate( wParam, lParam );
+	if (!active) SetFromEdit(m_Line);
+	return FALSE;
 }
 
 LPVOID CDlgPluginOption::GetHelpIdTable( void )
@@ -462,214 +451,96 @@ LPVOID CDlgPluginOption::GetHelpIdTable( void )
 
 void CDlgPluginOption::ChangeListPosition( void )
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
-
-	//	現在のFocus取得
-	int current = ListView_GetNextItem( hwndList, -1, LVNI_SELECTED);
-
-	if( current == -1 || current == m_Line ){
-		return;
-	}
-
-	WCHAR	buf[MAX_LENGTH_VALUE+1];
-	LVITEM	lvi;
-
-// 戻し
-	if (m_Line >= 0) {
-		SetFromEdit( m_Line );
-	}
-
-	m_Line = current;
-
-// 編集領域に書き込み
+	const auto list = GetItemHwnd(IDC_LIST_PLUGIN_OPTIONS);
+	const int current = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+	if (!HasRow(current) || current == m_Line) return;
+	SetFromEdit(m_Line);
+	// Setting the editor's text sends EN_CHANGE. Never write an incompletely
+	// populated control back to the row being switched to.
+	m_Line = -1;
 	SetToEdit(current);
-
-	memset_raw( &lvi, 0, sizeof( lvi ));
-	lvi.mask       = LVIF_TEXT;
-	lvi.iItem      = current;
-	lvi.iSubItem   = 1;
-	lvi.pszText    = buf;
-	lvi.cchTextMax = MAX_LENGTH_VALUE+1;
-
-	ListView_GetItem( hwndList, &lvi );
-	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION, buf );
+	m_Line = current;
 }
 
-void CDlgPluginOption::MoveFocusToEdit( void )
+int CDlgPluginOption::EditorFor(int row) const
 {
-	//	現在のFocus取得
-	int		iLine = ListView_GetNextItem( GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS ), -1, LVNI_SELECTED);
-	std::wstring	sType;
-	HWND	hwndCtrl;
+	if (!HasRow(row)) return 0;
+	const auto& type = m_options[row].GetType();
+	if (type == OPTION_TYPE_BOOL) return IDC_CHECK_PLUGIN_OPTION;
+	if (type == OPTION_TYPE_INT) return IDC_EDIT_PLUGIN_OPTION_NUM;
+	if (type == OPTION_TYPE_SEL) return IDC_COMBO_PLUGIN_OPTION;
+	if (type == OPTION_TYPE_DIR) return IDC_EDIT_PLUGIN_OPTION_DIR;
+	return IDC_EDIT_PLUGIN_OPTION;
+}
 
-	if (iLine >= 0) {
-		// Focusの切り替え
-		sType = m_cPlugin->m_options[iLine]->GetType();
-		transform( sType.begin(), sType.end(), sType.begin(), my_towlower2 );
-		if (sType == OPTION_TYPE_BOOL) {
-			hwndCtrl = GetItemHwnd( IDC_CHECK_PLUGIN_OPTION );
-			::SetFocus( hwndCtrl );
-		}
-		else if (sType == OPTION_TYPE_INT) {
-			hwndCtrl = GetItemHwnd( IDC_EDIT_PLUGIN_OPTION_NUM );
-			::SetFocus( hwndCtrl );
-		}
-		else if (sType == OPTION_TYPE_SEL) {
-			hwndCtrl = GetItemHwnd( IDC_COMBO_PLUGIN_OPTION );
-			::SetFocus( hwndCtrl );
-		}
-		else if (sType == OPTION_TYPE_DIR) {
-			hwndCtrl = GetItemHwnd( IDC_EDIT_PLUGIN_OPTION_DIR );
-			::SetFocus( hwndCtrl );
-		}
-		else {
-			hwndCtrl = GetItemHwnd( IDC_EDIT_PLUGIN_OPTION );
-			::SetFocus( hwndCtrl );
-		}
-	}
+void CDlgPluginOption::MoveFocusToEdit()
+{
+	const auto list = GetItemHwnd(IDC_LIST_PLUGIN_OPTIONS);
+	const int editor = EditorFor(ListView_GetNextItem(list, -1, LVNI_SELECTED));
+	if (editor) ::SetFocus(GetItemHwnd(editor));
 }
 
 // 編集領域に書き込み
 void CDlgPluginOption::SetToEdit( int iLine )
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
-
-	WCHAR	buf[MAX_LENGTH_VALUE+1];
-	LVITEM	lvi;
-	std::wstring	sType;
-
-	if (iLine >= 0) {
-		ApiWrap::DlgItem_GetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION, buf, MAX_LENGTH_VALUE+1);
-		memset_raw( &lvi, 0, sizeof( lvi ));
-		lvi.mask       = LVIF_TEXT;
-		lvi.iItem      = iLine;
-		lvi.iSubItem   = 1;
-		lvi.pszText    = buf;
-		lvi.cchTextMax = MAX_LENGTH_VALUE+1;
-		ListView_GetItem( hwndList, &lvi );
-
-		sType = m_cPlugin->m_options[iLine]->GetType();
-		transform( sType.begin(), sType.end(), sType.begin(), my_towlower2 );
-		if (sType == OPTION_TYPE_BOOL) {
-			::CheckDlgButtonBool( GetHwnd(), IDC_CHECK_PLUGIN_OPTION, wcscmp(buf,  BOOL_DISP_FALSE) != 0 );
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_CHECK_PLUGIN_OPTION, m_cPlugin->m_options[iLine]->GetLabel().c_str() );
-
-			// 編集領域の切り替え
-			SelectEdit(IDC_CHECK_PLUGIN_OPTION);
+	const int editor = EditorFor(iLine);
+	if (!editor) return;
+	WCHAR value[MAX_LENGTH_VALUE + 1]{};
+	LVITEMW item{};
+	item.mask = LVIF_TEXT;
+	item.iItem = iLine;
+	item.iSubItem = 1;
+	item.pszText = value;
+	item.cchTextMax = int(std::size(value));
+	if (!ListView_GetItem(GetItemHwnd(IDC_LIST_PLUGIN_OPTIONS), &item)) return;
+	const auto& option = m_options[iLine];
+	if (editor == IDC_CHECK_PLUGIN_OPTION) {
+		CheckDlgButtonBool(GetHwnd(), editor, wcscmp(value, BOOL_DISP_FALSE) != 0);
+		ApiWrap::DlgItem_SetText(GetHwnd(), editor, option.GetLabel().c_str());
+	} else if (editor == IDC_COMBO_PLUGIN_OPTION) {
+		const auto combo = GetItemHwnd(editor);
+		ApiWrap::Combo_ResetContent(combo);
+		int selected = CB_ERR;
+		for (const auto& definition : option.GetSelects()) {
+			std::wstring label;
+			std::wstring stored;
+			SepSelect(definition, &label, &stored);
+			const int row = ApiWrap::Combo_AddString(combo, label.c_str());
+			if (row >= 0 && label == value) selected = row;
 		}
-		else if (sType == OPTION_TYPE_INT) {
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_NUM, buf );
-
-			// 編集領域の切り替え
-			SelectEdit(IDC_EDIT_PLUGIN_OPTION_NUM);
-		}
-		else if (sType == OPTION_TYPE_SEL) {
-			// CONBO 設定
-			std::vector<std::wstring>	selects;
-			selects = m_cPlugin->m_options[iLine]->GetSelects();
-
-			HWND	hwndCombo;
-			hwndCombo = GetItemHwnd( IDC_COMBO_PLUGIN_OPTION );
-			ApiWrap::Combo_ResetContent( hwndCombo );
-
-			int		nSelIdx;
-			int		i;
-			int		nItemIdx;
-			std::wstring	sView;
-			std::wstring	sValue;
-			std::wstring	sWbuf = buf;
-			nSelIdx = -1;		// 選択
-			i = 0;
-			for (auto it = selects.cbegin(); it != selects.cend(); it++) {
-				SepSelect(*it, &sView, &sValue);
-				nItemIdx = ApiWrap::Combo_AddString( hwndCombo, sView.c_str() );
-				if (sView == sWbuf) {
-					nSelIdx = i;
-				}
-				ApiWrap::Combo_SetItemData( hwndCombo, nItemIdx, i++ );
-			}
-			ApiWrap::Combo_SetCurSel( hwndCombo, nSelIdx );
-
-			// 編集領域の切り替え
-			SelectEdit(IDC_COMBO_PLUGIN_OPTION);
-		}
-		else if (sType == OPTION_TYPE_DIR) {
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_DIR, buf );
-
-			// 編集領域の切り替え
-			SelectEdit(IDC_EDIT_PLUGIN_OPTION_DIR);
-		}
-		else {
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION, buf );
-
-			// 編集領域の切り替え
-			SelectEdit(IDC_EDIT_PLUGIN_OPTION);
-		}
+		ApiWrap::Combo_SetCurSel(combo, selected);
+	} else {
+		ApiWrap::DlgItem_SetText(GetHwnd(), editor, value);
 	}
+	SelectEdit(editor);
 }
 
-// 編集領域の切り替え
-void CDlgPluginOption::SelectEdit( int IDCenable )
+void CDlgPluginOption::SelectEdit(int editor)
 {
-	CtrlShow( GetHwnd(), IDC_EDIT_PLUGIN_OPTION,        (IDCenable == IDC_EDIT_PLUGIN_OPTION) );
-	CtrlShow( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_DIR,    (IDCenable == IDC_EDIT_PLUGIN_OPTION_DIR) );
-	CtrlShow( GetHwnd(), IDC_BUTTON_PLUGIN_OPTION_DIR,  (IDCenable == IDC_EDIT_PLUGIN_OPTION_DIR) );
-	CtrlShow( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_NUM,    (IDCenable == IDC_EDIT_PLUGIN_OPTION_NUM) );
-	CtrlShow( GetHwnd(), IDC_SPIN_PLUGIN_OPTION,        (IDCenable == IDC_EDIT_PLUGIN_OPTION_NUM) );
-	CtrlShow( GetHwnd(), IDC_CHECK_PLUGIN_OPTION,       (IDCenable == IDC_CHECK_PLUGIN_OPTION)  );
-	CtrlShow( GetHwnd(), IDC_COMBO_PLUGIN_OPTION,       (IDCenable == IDC_COMBO_PLUGIN_OPTION)  );
+	for (const auto id : { IDC_EDIT_PLUGIN_OPTION, IDC_EDIT_PLUGIN_OPTION_DIR, IDC_EDIT_PLUGIN_OPTION_NUM,
+		IDC_CHECK_PLUGIN_OPTION, IDC_COMBO_PLUGIN_OPTION }) ShowEditor(id, editor == id);
+	ShowEditor(IDC_BUTTON_PLUGIN_OPTION_DIR, editor == IDC_EDIT_PLUGIN_OPTION_DIR);
+	ShowEditor(IDC_SPIN_PLUGIN_OPTION, editor == IDC_EDIT_PLUGIN_OPTION_NUM);
 }
 
-// 編集領域から戻し
-void CDlgPluginOption::SetFromEdit( int iLine )
+void CDlgPluginOption::SetFromEdit(int iLine)
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
-
-	WCHAR	buf[MAX_LENGTH_VALUE+1];
-	int		nVal;
-	LVITEM	lvi;
-	std::wstring	sType;
-
-	if (iLine >= 0) {
-		sType = m_cPlugin->m_options[iLine]->GetType();
-		transform(sType.begin (), sType.end (), sType.begin (), my_towlower2);
-		if (sType == OPTION_TYPE_BOOL) {
-			if( ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_PLUGIN_OPTION ) ) {
-				wcscpy( buf, BOOL_DISP_TRUE );
-			}
-			else {
-				wcscpy( buf, BOOL_DISP_FALSE );
-			}
-			lvi.mask     = LVIF_TEXT;
-			lvi.iItem    = iLine;
-			lvi.iSubItem = 1;
-			lvi.pszText  = buf;
-			ListView_SetItem( hwndList, &lvi );
-		}
-		else if (sType == OPTION_TYPE_INT) {
-			nVal = ::GetDlgItemInt( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_NUM, nullptr, TRUE );
-			auto_sprintf( buf, L"%d", nVal);
-		}
-		else if (sType == OPTION_TYPE_SEL) {
-			ApiWrap::DlgItem_GetText( GetHwnd(), IDC_COMBO_PLUGIN_OPTION, buf, MAX_LENGTH_VALUE+1);
-		}
-		else if (sType == OPTION_TYPE_DIR) {
-			ApiWrap::DlgItem_GetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_DIR, buf, MAX_LENGTH_VALUE+1);
-		}
-		else {
-			ApiWrap::DlgItem_GetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION, buf, MAX_LENGTH_VALUE+1);
-		}
-		memset_raw( &lvi, 0, sizeof( lvi ));
-		lvi.mask     = LVIF_TEXT;
-		lvi.iItem    = iLine;
-		lvi.iSubItem = 1;
-		lvi.pszText  = buf;
-		ListView_SetItem( hwndList, &lvi );
+	const int editor = EditorFor(iLine);
+	if (!editor) return;
+	WCHAR value[MAX_LENGTH_VALUE + 1]{};
+	if (editor == IDC_CHECK_PLUGIN_OPTION) {
+		wcscpy_s(value, IsDlgButtonCheckedBool(GetHwnd(), editor) ? BOOL_DISP_TRUE : BOOL_DISP_FALSE);
+	} else if (editor == IDC_EDIT_PLUGIN_OPTION_NUM) {
+		const auto number = static_cast<int>(::GetDlgItemInt(GetHwnd(), editor, nullptr, TRUE));
+		auto_sprintf(value, L"%d", number);
+	} else {
+		ApiWrap::DlgItem_GetText(GetHwnd(), editor, value, std::size(value));
 	}
+	ListView_SetItemText(GetItemHwnd(IDC_LIST_PLUGIN_OPTIONS), iLine, 1, value);
 }
 
 // 選択用文字列分解
-void CDlgPluginOption::SepSelect(std::wstring sTrg, std::wstring* spView, std::wstring* spValue )
+void CDlgPluginOption::SepSelect(const std::wstring& sTrg, std::wstring* spView, std::wstring* spValue)
 {
 	if (const auto ix = sTrg.find(L':'); ix == std::wstring::npos) {
 		*spView = *spValue = sTrg;
@@ -687,32 +558,22 @@ void CDlgPluginOption::SepSelect(std::wstring sTrg, std::wstring* spView, std::w
 // ディレクトリを選択する
 void CDlgPluginOption::SelectDirectory( int iLine )
 {
-	WCHAR	szDir[_MAX_PATH+1];
+	if (EditorFor(iLine) != IDC_EDIT_PLUGIN_OPTION_DIR) return;
+	WCHAR	szDir[_MAX_PATH+1]{};
 
 	/* 検索フォルダー */
 	ApiWrap::DlgItem_GetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_DIR, szDir, int(std::size(szDir)) );
 
 	if (_IS_REL_PATH( szDir )) {
-		WCHAR	folder[_MAX_PATH];
-		wcscpy( folder, szDir );
+		WCHAR folder[_MAX_PATH + 1]{};
+		wcscpy_s(folder, szDir);
 		GetInidirOrExedir( szDir, folder );
 	}
 
-	// 項目名の取得
-	HWND	hwndList = GetItemHwnd( IDC_LIST_PLUGIN_OPTIONS );
-	LVITEM	lvi;
-	WCHAR	buf[MAX_LENGTH_VALUE+1];
-	memset_raw( &lvi, 0, sizeof( lvi ));
-	lvi.mask       = LVIF_TEXT;
-	lvi.iItem      = iLine;
-	lvi.iSubItem   = 0;
-	lvi.pszText    = buf;
-	lvi.cchTextMax = MAX_LENGTH_VALUE+1;
-	ListView_GetItem( hwndList, &lvi );
-
-	WCHAR	sTitle[MAX_LENGTH_VALUE+10];
-	auto_sprintf( sTitle, LS(STR_DLGPLUGINOPT_SELECT), buf);
-	if (SelectDir( GetHwnd(), (const WCHAR*)sTitle /*L"ディレクトリの選択"*/, szDir, szDir )) {
+	const auto& label = m_options[iLine].GetLabel();
+	WCHAR sTitle[MAX_LENGTH_VALUE + 10]{};
+	auto_snprintf_s(sTitle, std::size(sTitle), LS(STR_DLGPLUGINOPT_SELECT), label.c_str());
+	if (SelectDir(GetHwnd(), sTitle, szDir, szDir) && m_Line == iLine && GetHwnd()) {
 		//	末尾に\マークを追加する．
 		AddLastChar( szDir, int(std::size(szDir)), L'\\' );
 		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_EDIT_PLUGIN_OPTION_DIR, szDir );

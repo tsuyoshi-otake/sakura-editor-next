@@ -6,97 +6,96 @@
 */
 #pragma once
 
+#include "platform/foundation/ChangeNotifications.h"
 #include "workbench/layout/WorkbenchLayoutStateTypes.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <map>
+#include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
 namespace workbench::layout {
 
 struct WorkbenchContributionSnapshot;
-struct WorkbenchLayoutSubscriptionState;
 struct WorkbenchLayoutStateMutator;
 
+//! Requests describe one immutable operation. A retry with different arguments
+//! must be a new request and is checked against the retained operation ID.
 struct SetWorkbenchPartVisibilityRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string partId;
-	bool visible = true;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string partId;
+	const bool visible = true;
 };
 
 struct SetWorkbenchPartExtentRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string partId;
-	std::optional<std::uint32_t> committedExtentDip;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string partId;
+	const std::optional<std::uint32_t> committedExtentDip;
 };
 
 struct RevealWorkbenchContainerRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string containerId;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string containerId;
 };
 
 //! Activation selects a deterministic active view for the container but never changes keyboard focus.
 struct ActivateWorkbenchContainerRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string containerId;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string containerId;
 };
 
 //! Reveal never changes the active view or the focus target.
 struct RevealWorkbenchViewRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string viewId;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string viewId;
 };
 
 struct SetWorkbenchViewVisibilityRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string viewId;
-	bool visible = true;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string viewId;
+	const bool visible = true;
 };
 
 //! Activation selects this view in its current container but never changes keyboard focus.
 struct ActivateWorkbenchViewRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string viewId;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string viewId;
 };
 
 struct MoveWorkbenchContainerRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string containerId;
-	EWorkbenchViewContainerLocation location = EWorkbenchViewContainerLocation::SideBar;
-	std::int32_t order = 0;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string containerId;
+	const EWorkbenchViewContainerLocation location = EWorkbenchViewContainerLocation::SideBar;
+	const std::int32_t order = 0;
 };
 
 struct MoveWorkbenchViewRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::string viewId;
-	std::string targetContainerId;
-	std::int32_t order = 0;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::string viewId;
+	const std::string targetContainerId;
+	const std::int32_t order = 0;
 };
 
 struct SetWorkbenchFocusRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	WorkbenchFocusState focus;
+	const WorkbenchLayoutOperationMetadata operation;
+	const WorkbenchFocusState focus;
 };
 
 struct SetWorkbenchPanelAlignmentRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	EWorkbenchPanelAlignment alignment = EWorkbenchPanelAlignment::Center;
+	const WorkbenchLayoutOperationMetadata operation;
+	const EWorkbenchPanelAlignment alignment = EWorkbenchPanelAlignment::Center;
 };
 
 struct ReconcileWorkbenchContributionsRequest {
-	WorkbenchLayoutOperationMetadata operation;
+	const WorkbenchLayoutOperationMetadata operation;
 };
 
 struct ApplyWorkbenchLayoutTransactionRequest {
-	WorkbenchLayoutOperationMetadata operation;
-	std::vector<WorkbenchLayoutTransactionChange> changes;
+	const WorkbenchLayoutOperationMetadata operation;
+	const std::vector<WorkbenchLayoutTransactionChange> changes;
 };
 
 /*!
@@ -108,9 +107,14 @@ struct ApplyWorkbenchLayoutTransactionRequest {
 */
 class WorkbenchLayoutStateService final {
 public:
-	explicit WorkbenchLayoutStateService(const WorkbenchContributionSnapshot& contributions,
-		std::uint64_t generation = 1,
-		std::size_t maxCompletedOperations = kMaxWorkbenchLayoutCompletedOperations);
+	//! Each instance owns its replay history. A new generation starts with an
+	//! empty history even when hydrated from the previous instance's memento.
+	struct Session {
+		const std::uint64_t generation = 1;
+		const std::size_t maxCompletedOperations = kMaxWorkbenchLayoutCompletedOperations;
+	};
+	explicit WorkbenchLayoutStateService(const WorkbenchContributionSnapshot& contributions);
+	WorkbenchLayoutStateService(const WorkbenchContributionSnapshot& contributions, Session session);
 	~WorkbenchLayoutStateService();
 	WorkbenchLayoutStateService(const WorkbenchLayoutStateService&) = delete;
 	WorkbenchLayoutStateService& operator=(const WorkbenchLayoutStateService&) = delete;
@@ -143,73 +147,32 @@ public:
 		const ApplyWorkbenchLayoutTransactionRequest& request);
 	[[nodiscard]] WorkbenchLayoutOperationResult Reconcile(const WorkbenchContributionSnapshot& contributions,
 		const ReconcileWorkbenchContributionsRequest& request);
-	[[nodiscard]] std::unique_ptr<IWorkbenchLayoutSubscription> Subscribe(WorkbenchLayoutChangeCallback callback);
+	//! A null result leaves no listener installed. The handle may outlive this service.
+	[[nodiscard]] std::unique_ptr<IWorkbenchLayoutSubscription> Observe(WorkbenchLayoutChangeCallback callback) noexcept;
 
 private:
 	friend struct WorkbenchLayoutStateMutator;
 	friend struct WorkbenchLayoutStateServiceTestAccess;
 	struct ContributionIndex;
-	struct CompletedOperation;
+	class Model;
+	class Publication;
+	class PendingReplay;
 
 	[[nodiscard]] static std::unique_ptr<ContributionIndex> MakeContributionIndex(const WorkbenchContributionSnapshot& contributions);
 	[[nodiscard]] static bool IsValidPersistedSnapshot(const WorkbenchLayoutStateSnapshot& persisted) noexcept;
-	[[nodiscard]] WorkbenchLayoutStateSnapshot SnapshotLocked() const;
+	[[nodiscard]] WorkbenchLayoutStateSnapshot SnapshotOf(const Model& state) const;
 	[[nodiscard]] WorkbenchLayoutOperationResult ResultLocked(EWorkbenchLayoutOperationStatus status,
-		EWorkbenchLayoutOperationReason reason) const;
-	[[nodiscard]] WorkbenchLayoutOperationResult CheckOperationLocked(const WorkbenchLayoutOperationMetadata& operation,
-		const std::string& fingerprint, bool& handled) const;
+		EWorkbenchLayoutOperationReason reason, std::optional<std::size_t> rejected = std::nullopt) const;
+	[[nodiscard]] std::optional<WorkbenchLayoutOperationResult> CheckOperationLocked(
+		const WorkbenchLayoutOperationMetadata& operation, const std::string& fingerprint) const;
 	[[nodiscard]] bool IsExpectedRevisionCurrentLocked(const WorkbenchLayoutOperationMetadata& operation) const noexcept;
 	[[nodiscard]] WorkbenchLayoutOperationResult CommitLocked(std::vector<WorkbenchLayoutChange> changes);
-	void RestoreLastStableLocked() noexcept;
-	void RememberCompletedLocked(const std::string& operationId, std::string fingerprint,
-		const WorkbenchLayoutOperationResult& result);
-	[[nodiscard]] bool EnqueueNotification(const WorkbenchLayoutChangeBatch& batch);
-	void DrainNotifications();
-
-	mutable std::mutex m_mutex;
-	std::uint64_t m_generation = 1;
-	std::uint64_t m_revision = 0;
-	std::size_t m_maxCompletedOperations = kMaxWorkbenchLayoutCompletedOperations;
-	std::unique_ptr<ContributionIndex> m_contributionIndex;
-	std::map<std::string, WorkbenchPartState> m_parts;
-	std::map<std::string, WorkbenchViewContainerState> m_containers;
-	std::map<std::string, WorkbenchViewState> m_views;
-	//! Structurally valid memento entries for contributions not registered yet.
-	//! They are intentionally separate from live state so regular APIs continue
-	//! to reject unknown IDs and disposed entries can never be resurrected.
-	std::map<std::string, WorkbenchPartState> m_deferredParts;
-	std::map<std::string, WorkbenchViewContainerState> m_deferredContainers;
-	std::map<std::string, WorkbenchViewState> m_deferredViews;
-	//! A registered View may be persisted inside a container whose contribution
-	//! is not registered yet. Keep rendering it at its live/default placement
-	//! while preserving the unknown target exclusively for the memento.
-	std::map<std::string, WorkbenchViewState> m_deferredViewPlacements;
-	//! A persisted active/focus target may be valid but unavailable until an
-	//! extension registers it.  It must not become live focus prematurely.
-	std::map<std::string, std::string> m_deferredActiveViews;
-	std::optional<WorkbenchFocusState> m_deferredFocus;
+	//! Serialization, revisions retained for replay and delivery survive model replacement.
+	const std::uint64_t m_generation;
+	const std::unique_ptr<Publication> m_publication;
+	std::unique_ptr<Model> m_model;
 	bool m_initialHydrationCompleted = false;
-	//! Deterministic per-container fallback index: (order, stable view ID).
-	std::map<std::string, std::set<std::pair<std::int32_t, std::string>>> m_viewsByContainer;
-	//! One live active ViewContainer per physical location. Unknown persisted
-	//! targets stay in the separate deferred state until their contribution exists.
-	WorkbenchActiveContainerState m_activeContainers;
-	WorkbenchActiveContainerState m_deferredActiveContainers;
-	EWorkbenchPanelAlignment m_panelAlignment = EWorkbenchPanelAlignment::Center;
-	WorkbenchFocusState m_focus;
-	//! Rebuilt only after a committed snapshot; used exclusively for exceptional rollback, never as a normal mutation copy.
-	WorkbenchLayoutStateSnapshot m_lastStableSnapshot;
-	std::optional<WorkbenchFocusState> m_lastStableDeferredFocus;
-	std::map<std::string, std::string> m_lastStableDeferredActiveViews;
-	std::map<std::string, WorkbenchViewState> m_lastStableDeferredViewPlacements;
-	WorkbenchActiveContainerState m_lastStableDeferredActiveContainers;
-	std::map<std::string, CompletedOperation> m_completedOperations;
-	std::deque<std::string> m_completedOperationOrder;
-
-	std::shared_ptr<WorkbenchLayoutSubscriptionState> m_subscriptionState;
-	std::mutex m_notificationMutex;
-	std::deque<WorkbenchLayoutChangeBatch> m_notificationQueue;
-	bool m_dispatchingNotifications = false;
+	platform::foundation::ChangeNotifications<WorkbenchLayoutChangeBatch, IWorkbenchLayoutSubscription> m_notifications;
 	//! Private deterministic failure seam. Production has no setter; the focused test owns access.
 	std::function<bool(std::size_t)> m_transactionChangeHookForTesting;
 };

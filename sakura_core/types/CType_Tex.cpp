@@ -19,19 +19,18 @@
 /* TeX */
 //Oct. 31, 2000 JEPRO TeX  ユーザーに贈る
 //Oct. 31, 2000 JEPRO TeX ユーザーに贈る	//Mar. 10, 2001 JEPRO 追加
-void CType_Tex::InitTypeConfigImp(STypeConfig* pType)
+void CType_Tex::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"TeX" );
-	wcscpy( pType->m_szTypeExts, L"tex,ltx,latex,sty,bib,log,blg,aux,bbl,toc,lof,lot,idx,ind,glo" );
+	defaults.Identify(L"TeX", L"tex,ltx,latex,sty,bib,log,blg,aux,bbl,toc,lof,lot,idx,ind,glo");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"%", -1 );				/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_TEX;						/* アウトライン解析方法 */
-	pType->m_nKeyWordSetIdx[0] = 9;								/* キーワードセット */
-	pType->m_nKeyWordSetIdx[1] = 10;							/* キーワードセット2 */	//Jan. 19, 2001 JEPRO
-	pType->m_ColorInfoArr[COLORIDX_SSTRING].m_bDisp = false;	//シングルクォーテーション文字列を色分け表示しない
-	pType->m_ColorInfoArr[COLORIDX_WSTRING].m_bDisp = false;	//ダブルクォーテーション文字列を色分け表示しない
+	defaults.LineComment( 0, L"%", -1 );				/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_TEX);						/* アウトライン解析方法 */
+	defaults.KeywordSet(0, 9);								/* キーワードセット */
+	defaults.KeywordSet(1, 10);							/* キーワードセット2 */	//Jan. 19, 2001 JEPRO
+	defaults.ShowColor(COLORIDX_SSTRING, false);	//シングルクォーテーション文字列を色分け表示しない
+	defaults.ShowColor(COLORIDX_WSTRING, false);	//ダブルクォーテーション文字列を色分け表示しない
 }
 
 /*! TeX アウトライン解析
@@ -210,10 +209,6 @@ public:
 			}
 			const auto* pLineEnd = pLine + nLineLen;
 
-			const wchar_t *pTag      = nullptr; // \section{dddd} または \section*{dddd} の、s を指すポインタ。
-			const wchar_t *pTagEnd   = nullptr; // \section{dddd} または \section*{dddd} の、{ を指すポインタ。
-			const wchar_t *pTitle    = nullptr; // \section{dddd} または \section*{dddd} の、先頭の d を指すポインタ。
-			const wchar_t *pTitleEnd = nullptr; // \section{dddd} または \section*{dddd} の、} を指すポインタ。
 
 			const wchar_t Meta[] = { L'\\', L'%' };
 			const wchar_t* p = pLine;
@@ -224,10 +219,10 @@ public:
 				assert(*p == L'\\');
 
 				// '\' の後ろから、'{' を目印にタグとタイトルを見つける。
-				pTag      = p + 1;
-				pTagEnd   = std::find(pTag, pLineEnd, L'{');
-				pTitle    = pTagEnd < pLineEnd ? pTagEnd + 1 : pLineEnd;
-				pTitleEnd = std::find(pTitle, pLineEnd, L'}');
+				const auto* pTag = p + 1; // \section{dddd} または \section*{dddd} の、s を指すポインタ。
+				const auto* pTagEnd = std::find(pTag, pLineEnd, L'{'); // \section{dddd} または \section*{dddd} の、{ を指すポインタ。
+				const auto* pTitle = pTagEnd < pLineEnd ? pTagEnd + 1 : pLineEnd; // \section{dddd} または \section*{dddd} の、先頭の d を指すポインタ。
+				const auto* pTitleEnd = std::find(pTitle, pLineEnd, L'}'); // \section{dddd} または \section*{dddd} の、} を指すポインタ。
 
 				// タグの処理は任せる。
 				if (pTag < pTagEnd && pTitle < pTitleEnd && pTitleEnd < pLineEnd) {

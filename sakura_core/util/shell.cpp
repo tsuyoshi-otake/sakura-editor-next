@@ -18,21 +18,22 @@
 #include "util/module.h"
 #include "util/window.h"
 #include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
+#include "env/SharedDataWin32Adapter.h"
 #include "config/app_constants.h"
 #include "cxx/com_pointer.hpp"
 #include "cxx/ResourceHolder.hpp"
 #include "apiwrap/DarkMode.h"
 
 
-BOOL SelectDir(HWND hWnd, const std::wstring& title, const std::filesystem::path& initialDirectory, WCHAR* strFolderName, size_t nMaxCount)
+BOOL SelectDir(cxx::WindowMessage::Handle hWnd, const std::wstring& title, const std::filesystem::path& initialDirectory, WCHAR* strFolderName, size_t nMaxCount)
 {
+	if (!strFolderName || !nMaxCount) return FALSE;
 	return SelectDir(hWnd, title, initialDirectory, std::span(strFolderName, nMaxCount));
 }
 
 /* フォルダー選択ダイアログ */
 ESelectDirResult SelectDirWithResult(
-	HWND hWnd,
+	cxx::WindowMessage::Handle hWnd,
 	const std::wstring& title,
 	const std::filesystem::path& initialDirectory,
 	std::span<WCHAR> buffer
@@ -104,7 +105,7 @@ ESelectDirResult SelectDirWithResult(
 	}
 
 	using CoTaskMemHolder = cxx::ResourceHolder<&::CoTaskMemFree>;
-	CoTaskMemHolder taskMem = pszResult;
+	CoTaskMemHolder taskMem{ pszResult };
 
 	if ( 0 != wcsncpy_s( strFolderName, nMaxCount, pszResult, _TRUNCATE ) ) {
 		wcsncpy_s( strFolderName, nMaxCount, L"", _TRUNCATE );
@@ -115,7 +116,7 @@ ESelectDirResult SelectDirWithResult(
 }
 
 ESelectDirResult SelectDirsWithResult(
-	HWND hWnd,
+	cxx::WindowMessage::Handle hWnd,
 	const std::wstring& title,
 	const std::filesystem::path& initialDirectory,
 	std::vector<std::wstring>& selectedDirectories
@@ -156,7 +157,7 @@ ESelectDirResult SelectDirsWithResult(
 		PWSTR path = nullptr;
 		if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || path == nullptr) return ESelectDirResult::Failed;
 		using CoTaskMemHolder = cxx::ResourceHolder<&::CoTaskMemFree>;
-		CoTaskMemHolder pathHolder = path;
+		CoTaskMemHolder pathHolder{ path };
 		pending.emplace_back(path);
 	}
 	selectedDirectories = std::move(pending);
@@ -164,7 +165,7 @@ ESelectDirResult SelectDirsWithResult(
 }
 
 BOOL SelectDir(
-	HWND hWnd,
+	cxx::WindowMessage::Handle hWnd,
 	const std::wstring& title,
 	const std::filesystem::path& initialDirectory,
 	std::span<WCHAR> buffer
@@ -181,18 +182,17 @@ BOOL SelectDir(
 	@author ryoji
 	@date 2007.05.25 新規
 */
-static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, [[maybe_unused]] DWORD_PTR dwRefData )
+static LRESULT CALLBACK PropSheetWndProc( cxx::WindowMessage::Handle hwnd, UINT uMsg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR uIdSubclass, [[maybe_unused]] DWORD_PTR dwRefData )
 {
 	switch( uMsg ){
 	case WM_SHOWWINDOW:
 		// 追加ボタンの位置を調整する
 		if( wParam ){
-			HWND hwndBtn;
 			RECT rcOk;
 			RECT rcTab;
 			POINT pt;
 
-			hwndBtn = ::GetDlgItem( hwnd, 0x02000 );
+			const auto hwndBtn = ::GetDlgItem( hwnd, 0x02000 );
 			::GetWindowRect( ::GetDlgItem( hwnd, IDOK ), &rcOk );
 			::GetWindowRect( PropSheet_GetTabControl( hwnd ), &rcTab );
 			pt.x = rcTab.left;
@@ -205,7 +205,8 @@ static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, L
 	case WM_COMMAND:
 		// 追加ボタンが押された時はその処理を行う
 		if( HIWORD( wParam ) == BN_CLICKED && LOWORD( wParam ) == 0x02000 ){
-			HWND hwndBtn = ::GetDlgItem( hwnd, 0x2000 );
+			const auto hwndBtn = ::GetDlgItem(hwnd, 0x2000);
+			if (!hwndBtn || cxx::WindowMessage::Sender(lParam) != hwndBtn) break;
 			RECT rc;
 			POINT pt;
 
@@ -215,7 +216,9 @@ static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, L
 			pt.y = rc.bottom;
 			GetMonitorWorkRect( pt, &rc );	// モニタのワークエリア
 
-			HMENU hMenu = ::CreatePopupMenu();
+			cxx::ResourceHolder<&::DestroyMenu> menu{ ::CreatePopupMenu() };
+			if (!menu) break;
+			const auto hMenu = menu.get();
 			::InsertMenu( hMenu, 0, MF_BYPOSITION | MF_STRING, 100, LS(STR_SHELL_MENU_OPEN) );
 			::InsertMenu( hMenu, 1, MF_BYPOSITION | MF_STRING, 101, LS(STR_SHELL_MENU_IMPEXP) );
 
@@ -223,11 +226,11 @@ static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, L
 										( pt.x > rc.left )? pt.x: rc.left,
 										( pt.y < rc.bottom )? pt.y: rc.bottom,
 										0, hwnd, nullptr );
-			::DestroyMenu( hMenu );
+			menu = nullptr;
 
 			// 選択されたメニューの処理
 			switch( nId ){
-			case 100:	// 設定フォルダを開く
+			case 100: {	// 設定フォルダを開く
 				WCHAR szPath[_MAX_PATH];
 				GetInidir( szPath );
 
@@ -236,28 +239,21 @@ static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, L
 				//       フォルダと同じ場所に <フォルダ名>.exe があるとうまく動かない。
 				//       verbが"open"やNULLではexeのほうが実行され"explore"では失敗する
 				//       （フォルダ名の末尾に'\\'を付加してもWindows 2000では付加しないのと同じ動作になってしまう）
-				LPSHELLFOLDER pDesktopFolder;
-				if( SUCCEEDED(::SHGetDesktopFolder(&pDesktopFolder)) ){
-					LPMALLOC pMalloc;
-					if( SUCCEEDED(::SHGetMalloc(&pMalloc)) ){
-						LPITEMIDLIST pIDL;
-						WCHAR* pszDisplayName = szPath;
-						if( SUCCEEDED(pDesktopFolder->ParseDisplayName(nullptr, nullptr, pszDisplayName, nullptr, &pIDL, nullptr)) ){
-							SHELLEXECUTEINFO si;
-							::ZeroMemory( &si, sizeof(si) );
-							si.cbSize   = sizeof(si);
-							si.fMask    = SEE_MASK_IDLIST;
-							si.lpVerb   = L"open";
-							si.lpIDList = pIDL;
-							si.nShow    = SW_SHOWNORMAL;
-							::ShellExecuteEx( &si );	// フォルダを開く
-							pMalloc->Free( (void*)pIDL );
-						}
-						pMalloc->Release();
-					}
-					pDesktopFolder->Release();
-				}
+				cxx::com_pointer<IShellFolder> desktop;
+				if (FAILED(::SHGetDesktopFolder(&desktop))) break;
+				PIDLIST_RELATIVE folder = nullptr;
+				if (FAILED(desktop->ParseDisplayName(nullptr, nullptr, szPath, nullptr, &folder, nullptr))
+					|| !folder) break;
+				cxx::ResourceHolder<&::CoTaskMemFree> item{ folder };
+				SHELLEXECUTEINFOW info{};
+				info.cbSize = sizeof(info);
+				info.fMask = SEE_MASK_IDLIST;
+				info.lpVerb = L"open";
+				info.lpIDList = item.get();
+				info.nShow = SW_SHOWNORMAL;
+				(void)::ShellExecuteExW(&info);
 				break;
+			}
 
 			case 101:	// インポート／エクスポートの起点リセット（起点を設定フォルダーにする）
 			{
@@ -269,9 +265,7 @@ static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, L
 				);
 				if( IDOK == nMsgResult )
 				{
-					DLLSHAREDATA *pShareData = &GetDllShareData();
-					GetInidir( pShareData->m_sHistory.m_szIMPORTFOLDER );
-					AddLastChar( pShareData->m_sHistory.m_szIMPORTFOLDER, std::size(pShareData->m_sHistory.m_szIMPORTFOLDER), L'\\' );
+					legacy::shareddata::win32::ResetImportDirectory();
 				}
 				break;
 			}
@@ -295,7 +289,7 @@ static LRESULT CALLBACK PropSheetWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, L
 	@author ryoji
 	@date 2007.05.25 新規
 */
-static int CALLBACK PropSheetProc( HWND hwndDlg, UINT uMsg, [[maybe_unused]] LPARAM lParam )
+static int CALLBACK PropSheetProc( cxx::WindowMessage::Handle hwndDlg, UINT uMsg, [[maybe_unused]] cxx::WindowMessage::Long lParam )
 {
 	// プロパティシートの初期化時にシステムフォント設定、ボタン追加、プロパティシートのサブクラス化を行う
 	if( uMsg == PSCB_INITIALIZED ){
@@ -306,8 +300,8 @@ static int CALLBACK PropSheetProc( HWND hwndDlg, UINT uMsg, [[maybe_unused]] LPA
 			// 個人設定フォルダーを使用するときは「設定フォルダー」ボタンを追加する
 			::SetWindowSubclass(hwndDlg, &PropSheetWndProc, 0, 0);
 			HINSTANCE hInstance = (HINSTANCE)::GetModuleHandle( nullptr );
-			HWND hwndBtn = ::CreateWindowEx( 0, WC_BUTTON, LS(STR_SHELL_INIFOLDER), BS_PUSHBUTTON | WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 140, 20, hwndDlg, (HMENU)0x02000, hInstance, nullptr );
-			::SendMessage( hwndBtn, WM_SETFONT, (WPARAM)hFont, MAKELPARAM( FALSE, 0 ) );
+			const auto hwndBtn = ::CreateWindowEx( 0, WC_BUTTON, LS(STR_SHELL_INIFOLDER), BS_PUSHBUTTON | WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 140, 20, hwndDlg, (HMENU)0x02000, hInstance, nullptr );
+			if (hwndBtn) cxx::WindowMessage::Send<void>(hwndBtn, WM_SETFONT, hFont, FALSE);
 			::SetWindowPos( hwndBtn, ::GetDlgItem( hwndDlg, IDHELP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
 		}
 
@@ -334,7 +328,7 @@ INT_PTR MyPropertySheet( LPPROPSHEETHEADER lppsph )
 /*	ヘルプの目次を表示
 	目次タブを表示。問題があるバージョンでは、目次ページを表示。
 */
-void ShowWinHelpContents( HWND hwnd )
+void ShowWinHelpContents( cxx::WindowMessage::Handle hwnd )
 {
 	/* 目次タブを表示する */
 	MyWinHelp( hwnd, HELP_COMMAND, (ULONG_PTR)"CONTENTS()" );	// 2006.10.10 ryoji MyWinHelpに変更
@@ -398,8 +392,8 @@ DWORD NetConnect ( const WCHAR strNetWorkPass[] )
  *
  * @date 2001/06/26 genta 新規作成
  */
-HWND OpenHtmlHelp(
-	HWND		hWnd,	//!< [in] 呼び出し元ウィンドウのウィンドウハンドル
+cxx::WindowMessage::Handle OpenHtmlHelp(
+	cxx::WindowMessage::Handle		hWnd,	//!< [in] 呼び出し元ウィンドウのウィンドウハンドル
 	LPCWSTR		szFile,	//!< [in] HTML Helpのファイル名。不等号に続けてウィンドウタイプ名を指定可能。
 	UINT		uCmd,	//!< [in] HTML Help に渡すコマンド
 	DWORD_PTR	data,	//!< [in] コマンドに応じたデータ
@@ -412,69 +406,29 @@ HWND OpenHtmlHelp(
 /*! ショートカット(.lnk)の解決
 	@date 2009.01.08 ryoji CoInitialize/CoUninitializeを削除（WinMainにOleInitialize/OleUninitializeを追加）
 */
-BOOL ResolveShortcutLink( HWND hwnd, LPCWSTR lpszLinkFile, LPWSTR lpszPath )
+BOOL ResolveShortcutLink( cxx::WindowMessage::Handle hwnd, LPCWSTR lpszLinkFile, LPWSTR lpszPath )
 {
-	BOOL			bRes;
-	HRESULT			hRes;
-	IShellLink*		pIShellLink;
-	IPersistFile*	pIPersistFile;
-	WIN32_FIND_DATA	wfd;
-	/* 初期化 */
-	pIShellLink = nullptr;
-	pIPersistFile = nullptr;
-	*lpszPath = 0; // assume failure
-	bRes = FALSE;
+	if (!lpszPath) return FALSE;
+	*lpszPath = L'\0';
+	WCHAR absolute[_MAX_PATH]{};
+	if (!lpszLinkFile || !::GetLongFileName(lpszLinkFile, absolute)) return FALSE;
 
-// 2009.01.08 ryoji CoInitializeを削除（WinMainにOleInitialize追加）
-
-	// Get a pointer to the IShellLink interface.
-//	hRes = 0;
-	WCHAR szAbsLongPath[_MAX_PATH];
-	if( ! ::GetLongFileName( lpszLinkFile, szAbsLongPath ) ){
-		return FALSE;
-	}
-
-	// 2010.08.28 DLL インジェクション対策としてEXEのフォルダーに移動する
+	// Keep shell extension loading in the application directory. OLE belongs to WinMain.
 	CCurrentDirectoryBackupPoint dirBack;
 	ChangeCurrentDirectoryToExeDir();
+	cxx::com_pointer<IShellLinkW> link;
+	if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return FALSE;
+	cxx::com_pointer<IPersistFile> file;
+	if (FAILED(link->QueryInterface(IID_PPV_ARGS(&file)))
+		|| FAILED(file->Load(absolute, STGM_READ))
+		|| FAILED(link->Resolve(hwnd, SLR_ANY_MATCH))) return FALSE;
 
-	if( SUCCEEDED( hRes = ::CoCreateInstance( CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLink, (LPVOID *)&pIShellLink ) ) ){
-		// Get a pointer to the IPersistFile interface.
-		if( SUCCEEDED(hRes = pIShellLink->QueryInterface( IID_IPersistFile, (void**)&pIPersistFile ) ) ){
-			// Load the shortcut.
-			if( SUCCEEDED(hRes = pIPersistFile->Load( szAbsLongPath, STGM_READ ) ) ){
-				// Resolve the link.
-				if( SUCCEEDED( hRes = pIShellLink->Resolve(hwnd, SLR_ANY_MATCH ) ) ){
-					// Get the path to the link target.
-					WCHAR szGotPath[MAX_PATH];
-					szGotPath[0] = L'\0';
-					if( SUCCEEDED( hRes = pIShellLink->GetPath(szGotPath, MAX_PATH, &wfd, SLGP_SHORTPATH ) ) ){
-						// Get the description of the target.
-						WCHAR szDescription[MAX_PATH];
-						if( SUCCEEDED(hRes = pIShellLink->GetDescription(szDescription, MAX_PATH ) ) ){
-							if( L'\0' != szGotPath[0] ){
-								/* 正常終了 */
-								wcscpy_s( lpszPath, _MAX_PATH, szGotPath );
-								bRes = TRUE;
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	// Release the pointer to the IPersistFile interface.
-	if( nullptr != pIPersistFile ){
-		pIPersistFile->Release();
-		pIPersistFile = nullptr;
-	}
-	// Release the pointer to the IShellLink interface.
-	if( nullptr != pIShellLink ){
-		pIShellLink->Release();
-		pIShellLink = nullptr;
-	}
-// 2009.01.08 ryoji CoUninitializeを削除（WinMainにOleUninitialize追加）
-	return bRes;
+	WCHAR path[MAX_PATH]{};
+	WCHAR description[MAX_PATH]{};
+	WIN32_FIND_DATAW details{};
+	if (FAILED(link->GetPath(path, MAX_PATH, &details, SLGP_SHORTPATH))
+		|| FAILED(link->GetDescription(description, MAX_PATH)) || !*path) return FALSE;
+	return wcscpy_s(lpszPath, _MAX_PATH, path) == 0;
 }
 
 /*! ヘルプファイルのフルパスを返す
@@ -503,7 +457,7 @@ static LPCWSTR GetHelpFilePath()
 	@author ryoji
 	@date 2006.07.22 ryoji 新規
 */
-BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
+BOOL MyWinHelp(cxx::WindowMessage::Handle hwndCaller, UINT uCommand, DWORD_PTR dwData)
 {
 	UINT uCommandOrg = uCommand;	// WinHelp のコマンド
 	bool bDesktop = false;	// デスクトップを親にしてヘルプ画面を出すかどうか
@@ -537,9 +491,8 @@ BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
 		uCommand = HH_DISPLAY_TEXT_POPUP;
 		{
 			// ポップアップヘルプ用の構造体に値をセットする
-			HWND hwndCtrl;	// ヘルプ表示対象のコントロール
+			cxx::WindowMessage::Handle hwndCtrl;	// ヘルプ表示対象のコントロール
 			int nCtrlID;	// 対象コントロールの ID
-			DWORD* pHelpIDs;	// コントロール ID とヘルプ ID の対応表へのポインタ
 
 			memset(&hp, 0, sizeof(hp));	// 構造体をゼロクリア
 			hp.cbStruct = sizeof(hp);
@@ -566,7 +519,9 @@ BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
 			nCtrlID = ::GetDlgCtrlID( hwndCtrl );
 			if( nCtrlID <= 0 )
 				return FALSE;
-			pHelpIDs = (DWORD*)dwData;
+			// Help maps are counted in pairs and terminated with a zero control ID.
+			auto* pHelpIDs = reinterpret_cast<const DWORD*>(dwData);
+			if (!pHelpIDs) return FALSE;
 			for (;;) {
 				if( *pHelpIDs == 0 )
 					return FALSE;	// 見つからなかった
@@ -575,7 +530,7 @@ BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
 				pHelpIDs += 2;
 			}
 			hp.idString = *(pHelpIDs + 1);	// 見つけたヘルプ ID を設定する
-			dwData = (DWORD_PTR)&hp;	// 引数をポップアップヘルプ用の構造体に差し替える
+			dwData = reinterpret_cast<DWORD_PTR>(&hp);	// 引数をポップアップヘルプ用の構造体に差し替える
 		}
 		break;
 	default:
@@ -585,7 +540,7 @@ BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
 	LPCWSTR lpszHelp = GetHelpFilePath();
 	if( IsFileExists( lpszHelp, true ) ){
 		// HTML ヘルプを呼び出す
-		HWND hWnd = OpenHtmlHelp( hwndCaller, lpszHelp, uCommand, dwData );
+		const auto hWnd = OpenHtmlHelp( hwndCaller, lpszHelp, uCommand, dwData );
 		if (bDesktop && hWnd != nullptr){
 			::SetForegroundWindow( hWnd );	// ヘルプ画面を手前に出す
 		}
@@ -599,7 +554,7 @@ BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
 			dwData = 1;	// 目次ページ
 
 		WCHAR buf[256];
-		swprintf( buf, int(std::size(buf)), L"https://sakura-editor.github.io/help/HLP%06Iu.html", dwData );
+		swprintf( buf, int(std::size(buf)), L"https://sakura-editor.github.io/help/HLP%06Iu.html", static_cast<size_t>(dwData) );
 		ShellExecute( ::GetActiveWindow(), nullptr, buf, nullptr, nullptr, SW_SHOWNORMAL );
 	}
 
@@ -613,7 +568,7 @@ BOOL MyWinHelp(HWND hwndCaller, UINT uCommand, DWORD_PTR dwData)
 	2008.04.27 kobake CEditDoc::SelectFont から分離
 	2009.10.01 ryoji ポイントサイズ（1/10ポイント単位）引数追加
 */
-BOOL MySelectFont( LOGFONT* plf, INT* piPointSize, HWND hwndDlgOwner, bool FixedFontOnly )
+BOOL MySelectFont( LOGFONT* plf, INT* piPointSize, cxx::WindowMessage::Handle hwndDlgOwner, bool FixedFontOnly )
 {
 	// 2004.02.16 Moca CHOOSEFONTをメンバから外す
 	CHOOSEFONT cf;

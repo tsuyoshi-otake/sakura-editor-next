@@ -439,10 +439,7 @@ TEST_F(RemoteFilesTest, CancellationAndShutdownFinalizeEachListenerOnce)
 	files.Shutdown();
 	files.Shutdown();
 	EXPECT_EQ(L"cleanup_failed", stopped.Get().errorCode);
-	ASSERT_TRUE(Until([&] {
-		std::lock_guard lock(script->mutex);
-		return script->steps.empty();
-	}));
+	ASSERT_TRUE(Until([&] { return script->Drained(); }));
 	Capture<RemoteMetadata> denied;
 	EXPECT_EQ(0u, files.Stat(L"file", denied));
 	EXPECT_EQ(L"disconnected", denied.Get().errorCode);

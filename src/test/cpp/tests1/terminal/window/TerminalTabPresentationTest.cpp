@@ -1,5 +1,5 @@
 #include "pch.h"
-#include "terminal/window/TerminalTabPresentation.h"
+#include "terminal/presentation/TerminalTabPresentation.h"
 
 #include <string>
 
@@ -19,22 +19,19 @@ using terminal::TerminalTabsShowCondition;
 
 //! A pwsh-shaped context: the process announces its working directory through
 //! OSC 0, which is what made every tab render as a path before this resolver.
+constexpr wchar_t kPwshSequence[] = L"C:\\Program Files\\PowerShell\\7";
+
 TerminalTabPresentationContext PwshContext()
 {
-	TerminalTabPresentationContext context;
-	context.processName = L"pwsh";
-	context.sequenceTitle = L"C:\\Program Files\\PowerShell\\7";
-	context.recognizedAgentCli = IsRecognizedAgentCliTitle(context.sequenceTitle);
-	return context;
+	return { .processName = L"pwsh", .sequenceTitle = kPwshSequence,
+		.recognizedAgentCli = IsRecognizedAgentCliTitle(kPwshSequence) };
 }
 
 TerminalTabPresentationContext AgentCliContext()
 {
-	TerminalTabPresentationContext context;
-	context.processName = L"pwsh";
-	context.sequenceTitle = L"Claude Code";
-	context.recognizedAgentCli = IsRecognizedAgentCliTitle(context.sequenceTitle);
-	return context;
+	constexpr wchar_t title[] = L"Claude Code";
+	return { .processName = L"pwsh", .sequenceTitle = title,
+		.recognizedAgentCli = IsRecognizedAgentCliTitle(title) };
 }
 
 TEST(TerminalTabPresentation, DefaultTitleUsesProcessNotSequence)
@@ -125,8 +122,8 @@ TEST(TerminalTabPresentation, TemplateControlCharactersAreRemoved)
 	TerminalTabPresentationSettings settings;
 	settings.titleTemplate = L"left\r${process}${separator}\nright\t";
 	settings.separator = L"\r - \n";
-	auto context = PwshContext();
-	context.cwdFolder = L"repo";
+	const TerminalTabPresentationContext context{
+		.processName = L"pwsh", .sequenceTitle = kPwshSequence, .cwdFolder = L"repo" };
 	EXPECT_EQ(L"leftpwsh - right", ResolveTerminalTabPresentation(settings, context).title);
 }
 
@@ -269,21 +266,20 @@ TEST(TerminalTabPresentation, EmptyVariablesDoNotLeaveSeparators)
 
 TEST(TerminalTabPresentation, EmptyMiddleVariableCollapsesAdjacentSeparators)
 {
-	auto context = PwshContext();
-	context.task = L"Build";
-	context.cwdFolder = L"repo";
+	const TerminalTabPresentationContext context{ .processName = L"pwsh", .sequenceTitle = kPwshSequence,
+		.cwdFolder = L"repo", .task = L"Build" };
 	const auto resolved = ResolveTerminalTabPresentation({}, context);
 	EXPECT_EQ(L"Build - repo", resolved.description);
 }
 
 TEST(TerminalTabPresentation, LeadingAndTrailingSeparatorsAreTrimmed)
 {
-	auto context = PwshContext();
-	context.cwdFolder = L"repo";
+	const TerminalTabPresentationContext context{
+		.processName = L"pwsh", .sequenceTitle = kPwshSequence, .cwdFolder = L"repo" };
 	EXPECT_EQ(L"repo", ResolveTerminalTabPresentation({}, context).description);
 
-	auto trailing = PwshContext();
-	trailing.task = L"Build";
+	const TerminalTabPresentationContext trailing{
+		.processName = L"pwsh", .sequenceTitle = kPwshSequence, .task = L"Build" };
 	EXPECT_EQ(L"Build", ResolveTerminalTabPresentation({}, trailing).description);
 }
 
@@ -303,8 +299,8 @@ TEST(TerminalTabPresentation, EmptyTitleFallsBackToProcess)
 
 TEST(TerminalTabPresentation, ControlCharactersAreRemoved)
 {
-	auto context = PwshContext();
-	context.sequenceTitle = L"Cl\ram\nSpoof\tTab";
+	const TerminalTabPresentationContext context{
+		.processName = L"pwsh", .sequenceTitle = L"Cl\ram\nSpoof\tTab" };
 	TerminalTabPresentationSettings settings;
 	settings.titleTemplate = L"${sequence}";
 	EXPECT_EQ(L"ClamSpoofTab", ResolveTerminalTabPresentation(settings, context).title);
@@ -312,8 +308,8 @@ TEST(TerminalTabPresentation, ControlCharactersAreRemoved)
 
 TEST(TerminalTabPresentation, OutputIsBounded)
 {
-	auto context = PwshContext();
-	context.sequenceTitle.assign(terminal::kMaximumTerminalTabTextLength * 4, L'x');
+	const TerminalTabPresentationContext context{ .processName = L"pwsh",
+		.sequenceTitle = std::wstring(terminal::kMaximumTerminalTabTextLength * 4, L'x') };
 	TerminalTabPresentationSettings settings;
 	settings.titleTemplate = L"${sequence}";
 	EXPECT_EQ(terminal::kMaximumTerminalTabTextLength,
@@ -329,20 +325,21 @@ TEST(TerminalTabPresentation, UnknownVariablesAreOmittedAndTitleFallsBack)
 
 TEST(TerminalTabPresentation, CwdFallsBackToTheInitialWorkingDirectory)
 {
-	auto context = PwshContext();
-	context.initialCwd = L"C:\\workspace";
+	const TerminalTabPresentationContext context{
+		.processName = L"pwsh", .sequenceTitle = kPwshSequence, .initialCwd = L"C:\\workspace" };
 	TerminalTabPresentationSettings settings;
 	settings.titleTemplate = L"${cwd}";
 	EXPECT_EQ(L"C:\\workspace", ResolveTerminalTabPresentation(settings, context).title);
 
-	context.currentCwd = L"C:\\workspace\\src";
-	EXPECT_EQ(L"C:\\workspace\\src", ResolveTerminalTabPresentation(settings, context).title);
+	const TerminalTabPresentationContext moved{ .processName = context.processName,
+		.sequenceTitle = context.sequenceTitle, .initialCwd = context.initialCwd, .currentCwd = L"C:\\workspace\\src" };
+	EXPECT_EQ(L"C:\\workspace\\src", ResolveTerminalTabPresentation(settings, moved).title);
 }
 
 TEST(TerminalTabPresentation, StaticTextKeepsItsOwnSpacing)
 {
-	auto context = PwshContext();
-	context.shellType = L"pwsh";
+	const TerminalTabPresentationContext context{
+		.processName = L"pwsh", .sequenceTitle = kPwshSequence, .shellType = L"pwsh" };
 	TerminalTabPresentationSettings settings;
 	settings.titleTemplate = L"${process} (${shellType})";
 	EXPECT_EQ(L"pwsh (pwsh)", ResolveTerminalTabPresentation(settings, context).title);
@@ -350,9 +347,8 @@ TEST(TerminalTabPresentation, StaticTextKeepsItsOwnSpacing)
 
 TEST(TerminalTabPresentation, ResolutionIsDeterministic)
 {
-	auto context = PwshContext();
-	context.task = L"Build";
-	context.cwdFolder = L"repo";
+	const TerminalTabPresentationContext context{ .processName = L"pwsh", .sequenceTitle = kPwshSequence,
+		.cwdFolder = L"repo", .task = L"Build" };
 	EXPECT_EQ(ResolveTerminalTabPresentation({}, context), ResolveTerminalTabPresentation({}, context));
 }
 

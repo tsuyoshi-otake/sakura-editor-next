@@ -46,14 +46,13 @@
 #include "util/module.h"
 #include "debug/CRunningTimer.h"
 #include "apiwrap/StdApi.h"
+#include "apiwrap/StdControl.h"
 #include "config/system_constants.h"
 
 #include "CSelectLang.h"
 #include "apiwrap/DarkMode.h"
 #include "theme/CThemeService.h"
-
-LRESULT CALLBACK EditViewWndProc( HWND, UINT, WPARAM, LPARAM );
-VOID CALLBACK EditViewTimerProc( HWND, UINT, UINT_PTR, DWORD );
+#include <windowsx.h>
 
 #define IDT_ROLLMOUSE	1
 #define IDT_MINIMAP_AUTOHIDE 3
@@ -63,38 +62,22 @@ VOID CALLBACK EditViewTimerProc( HWND, UINT, UINT_PTR, DWORD );
 ||
 */
 
-LRESULT CALLBACK EditViewWndProc(
-	HWND		hwnd,	// handle of window
-	UINT		uMsg,	// message identifier
-	WPARAM		wParam,	// first message parameter
-	LPARAM		lParam 	// second message parameter
-)
+static LRESULT CALLBACK EditViewWndProc(
+	cxx::WindowMessage::Handle hwnd, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param)
 {
-//	DEBUG_TRACE(L"EditViewWndProc(0x%08X): %ls\n", hwnd, GetWindowsMessageName(uMsg));
-
-	CREATESTRUCT* pCreate;
-	CEditView* pCEdit;
-
-	switch( uMsg ){
-	case WM_CREATE:
-		pCreate = reinterpret_cast<CREATESTRUCT*>(lParam);
-		pCEdit = reinterpret_cast<CEditView*>(pCreate->lpCreateParams);
-		return pCEdit->DispatchEvent( hwnd, uMsg, wParam, lParam );
-	default:
-		pCEdit = ( CEditView* )::GetWindowLongPtr( hwnd, GWLP_USERDATA );
-		if( nullptr != pCEdit ){
-			//	May 16, 2000 genta
-			//	From Here
-			if( uMsg == WM_COMMAND ){
-				::SendMessage( ::GetParent( pCEdit->m_hwndParent ), WM_COMMAND, wParam,  lParam );
-			}
-			else{
-				return pCEdit->DispatchEvent( hwnd, uMsg, wParam, lParam );
-			}
-			//	To Here
-		}
-		return ::DefWindowProc( hwnd, uMsg, wParam, lParam );
+	if (message == WM_CREATE) {
+		const auto* create = reinterpret_cast<const CREATESTRUCT*>(param);
+		auto* view = static_cast<CEditView*>(create->lpCreateParams);
+		return view->DispatchEvent(hwnd, message, word, param);
 	}
+	auto* view = reinterpret_cast<CEditView*>(::GetWindowLongPtr(hwnd, GWLP_USERDATA));
+	if (view) {
+		if (message != WM_COMMAND) return view->DispatchEvent(hwnd, message, word, param);
+		// Forward child commands synchronously, then keep the view's default result.
+		cxx::WindowMessage::Send<void>(::GetParent(view->GetPaneWindow()), WM_COMMAND, word, param);
+	}
+	return ::DefWindowProc(hwnd, message, word, param);
 }
 
 /*
@@ -102,19 +85,11 @@ LRESULT CALLBACK EditViewWndProc(
 ||
 ||	現在は、マウスによる領域選択時のスクロール処理のためにタイマーを使用しています。
 */
-VOID CALLBACK EditViewTimerProc(
-	HWND hwnd,		// handle of window for timer messages
-	UINT uMsg,		// WM_TIMER message
-	UINT_PTR idEvent,	// timer identifier
-	DWORD dwTime 	// current system time
-)
+static VOID CALLBACK EditViewTimerProc(cxx::WindowMessage::Handle hwnd, UINT, UINT_PTR idEvent, DWORD)
 {
-	CEditView*	pCEditView;
-	pCEditView = ( CEditView* )::GetWindowLongPtr( hwnd, GWLP_USERDATA );
-	if( nullptr != pCEditView ){
-		pCEditView->OnTimer( hwnd, uMsg, idEvent, dwTime );
+	if (auto* view = reinterpret_cast<CEditView*>(::GetWindowLongPtr(hwnd, GWLP_USERDATA))) {
+		view->OnTimer(idEvent);
 	}
-	return;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -122,18 +97,71 @@ VOID CALLBACK EditViewTimerProc(
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 //	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
-CEditView::CEditView( void )
+CEditView::CEditView(CEditWnd& frame)
 : CViewCalc(this)				// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
+, m_frame(frame)
 , m_cViewSelect(this)			// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
+, m_viewFont(*frame.GetViewFont(false))
 , m_cParser(this)				// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
 , m_cTextDrawer(this)			// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
 , m_cCommander(this)			// warning C4355: 'this' : ベース メンバー初期化子リストで使用されました。
+// Create enables drawing. Until then there is no painted cursor or underline.
+, m_nVScrollRate(1)
+, m_bDrawSWITCH(false)
+, m_crBack(CLR_INVALID)
+, m_crBack2(CLR_INVALID)
+, m_nOldUnderLineY(-1)
+, m_nOldUnderLineYBg(-1)
+, m_nOldUnderLineYMargin(0)
+, m_nOldUnderLineYHeight(0)
+, m_nOldUnderLineYHeightReal(0)
+, m_nOldCursorLineX(-1)
+, m_nOldCursorVLineWidth(1)
+, m_bDragMode(FALSE)
+, m_bDragBoxData(FALSE)
+, m_nCaretPosX_Prev_DragEnter(0)
+, m_bDrawBracketPairFlag(FALSE)
+, m_dwTripleClickCheck(0)
+, m_bHideMouse(false)
+, m_bAutoScrollDragMode(false)
+, m_bAutoScrollVertical(false)
+, m_bAutoScrollHorizontal(false)
+, m_bCurSrchKeyMark(false)
+, m_bCurSearchUpdate(false)
+, m_nCurSearchKeySequence(-1)
+, m_bSearch(FALSE)
+, m_nISearchDirection(SEARCH_BACKWARD)
+, m_nISearchMode(SEARCH_NONE)
+, m_bISearchWrap(false)
+, m_bISearchFlagHistory{}
+, m_nISearchHistoryCount(0)
+, m_bISearchFirst(false)
+, m_bExecutingKeyMacro(false)
+, m_bCommandRunning(FALSE)
+, m_bHokan(FALSE)
+, m_bDoing_UndoRedo(false)
+, m_dwTipTimer(0)
+, m_bInMenuLoop(FALSE)
+, m_szComposition{}
+// No IME reconversion range is available before the first request.
+, m_nLastReconvLine(-1)
+, m_nLastReconvIndex(-1)
+, m_nMyIndex(0)
+, m_pcmigemo(nullptr)
+, m_bMiniMapMouseDown(false)
+, m_nPageViewTop(-1)
+, m_nPageViewBottom(-1)
 {
 }
 
-// 2007.10.23 kobake コンストラクタ内の処理をすべてCreateに移しました。(初期化処理が不必要に分散していたため)
+const CommonSetting& CEditView::ViewSettings() const noexcept
+{
+	return m_frame.GetShareData()->CommonSettings();
+}
+
+// The minimap can reopen on the same view. Reset window state on each Create.
 BOOL CEditView::Create(
-	HWND		hwndParent,	//!< 親
+	cxx::WindowMessage::Handle hwndParent,	//!< 親
 	[[maybe_unused]] CEditDoc* pcEditDoc,	//!< 参照するドキュメント
 	int			nMyIndex,	//!< ビューのインデックス
 	BOOL		bShow,		//!< 作成時に表示するかどうか
@@ -141,8 +169,7 @@ BOOL CEditView::Create(
 )
 {
 	m_bMiniMap = bMiniMap;
-
-	m_pcViewFont = GetEditWnd().GetViewFont(m_bMiniMap);
+	m_viewFont = std::ref(*Frame().GetViewFont(m_bMiniMap));
 
 	m_cRegexKeyword = nullptr;				// 2007.04.08 ryoji
 
@@ -165,11 +192,7 @@ BOOL CEditView::Create(
 	m_bDoing_UndoRedo = false;	/* アンドゥ・リドゥの実行中か */
 	m_pcsbwVSplitBox = nullptr;	/* 垂直分割ボックス */
 	m_pcsbwHSplitBox = nullptr;	/* 水平分割ボックス */
-	m_hwndVScrollBar = nullptr;
 	m_nVScrollRate = 1;			/* 垂直スクロールバーの縮尺 */
-	m_hwndHScrollBar = nullptr;
-	m_hwndSizeBox = nullptr;
-	m_hwndSizeBoxPlaceholder = nullptr;
 
 	m_ptSrchStartPos_PHY.Set(CLogicInt(-1), CLogicInt(-1));	//検索/置換開始時のカーソル位置  (改行単位行先頭からのバイト数(0開始), 改行単位行の行番号(0開始))
 	m_bSearch = FALSE;					// 検索/置換開始位置を登録するか */											// 02/06/26 ai
@@ -178,7 +201,7 @@ BOOL CEditView::Create(
 	m_ptBracketCaretPos_PHY.Set(CLogicInt(-1), CLogicInt(-1));
 
 	m_bDrawBracketPairFlag = FALSE;	/* 03/02/18 ai */
-	GetSelectionInfo().m_bDrawSelectArea = false;	/* 選択範囲を描画したか */	// 02/12/13 ai
+	GetSelectionInfo().ResetSelectionPainting();	/* 選択範囲を描画したか */	// 02/12/13 ai
 
 	m_crBack  = COLORREF(-1);				/* テキストの背景色 */			// 2006.12.16 ryoji
 	m_crBack2 = COLORREF(-1);
@@ -186,7 +209,7 @@ BOOL CEditView::Create(
 	m_szComposition[0] = L'\0';
 
 	/* ルーラー表示 */
-	GetTextArea().SetAreaTop(GetTextArea().GetAreaTop()+DpiScaleY(GetDllShareData().m_Common.m_sWindow.m_nRulerHeight));	/* ルーラー高さ */
+	GetTextArea().SetAreaTop(GetTextArea().GetAreaTop()+DpiScaleY(ViewSettings().m_sWindow.m_nRulerHeight));	/* ルーラー高さ */
 	GetRuler().SetRedrawFlag();	// ルーラー全体を描き直す時=true   2002.02.25 Add By KK
 	m_hdcCompatDC = nullptr;		/* 再描画用コンパチブルＤＣ */
 	m_hbmpCompatBMP = nullptr;		/* 再描画用メモリＢＭＰ */
@@ -197,13 +220,14 @@ BOOL CEditView::Create(
 	// To Here 2007.09.09 Moca
 
 	m_nOldUnderLineY = -1;
+	m_nOldUnderLineYBg = -1;
 	m_nOldCursorLineX = -1;
 	m_nOldCursorVLineWidth = 1;
 	m_nOldUnderLineYHeightReal = 0;
 
 	//	Jun. 27, 2001 genta	正規表現ライブラリの差し替え
 	//	2007.08.12 genta 初期化にShareDataの値が必要になった
-	m_CurRegexp.InitDll(GetDllShareData().m_Common.m_sSearch.m_szRegexpLib );
+	m_CurRegexp.InitDll(ViewSettings().m_sSearch.m_szRegexpLib );
 
 	// 2004.02.08 m_hFont_ZENは未使用により削除
 	m_dwTipTimer = ::GetTickCount();	/* 辞書Tip起動タイマー */
@@ -225,6 +249,8 @@ BOOL CEditView::Create(
 	m_cMouseDownPos.Set(-INT_MAX, -INT_MAX);
 
 	m_bMiniMapMouseDown = false;
+	m_nPageViewTop = -1;
+	m_nPageViewBottom = -1;
 
 	//↑今までコンストラクタでやってたこと
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -235,16 +261,16 @@ BOOL CEditView::Create(
 	m_nMyIndex = nMyIndex;
 
 	//	2007.08.18 genta 初期化にShareDataの値が必要になった
-	m_cRegexKeyword = new CRegexKeyword( GetDllShareData().m_Common.m_sSearch.m_szRegexpLib );	//@@@ 2001.11.17 add MIK
+	m_cRegexKeyword = std::make_unique<CRegexKeyword>( ViewSettings().m_sSearch.m_szRegexpLib );	//@@@ 2001.11.17 add MIK
 	m_cRegexKeyword->RegexKeySetTypes(m_pTypeData);	//@@@ 2001.11.17 add MIK
 
-	GetTextArea().SetTopYohaku(DpiScaleY(GetDllShareData().m_Common.m_sWindow.m_nRulerBottomSpace)); 	/* ルーラーとテキストの隙間 */
+	GetTextArea().SetTopYohaku(DpiScaleY(ViewSettings().m_sWindow.m_nRulerBottomSpace)); 	/* ルーラーとテキストの隙間 */
 	GetTextArea().SetAreaTop( GetTextArea().GetTopYohaku() );								/* 表示域の上端座標 */
 	/* ルーラー表示 */
-	if( m_pTypeData->m_ColorInfoArr[COLORIDX_RULER].m_bDisp && !m_bMiniMap ){
-		GetTextArea().SetAreaTop(GetTextArea().GetAreaTop() + DpiScaleY(GetDllShareData().m_Common.m_sWindow.m_nRulerHeight));	/* ルーラー高さ */
+	if( m_pTypeData->Syntax().Colors()[COLORIDX_RULER].Visible() && !m_bMiniMap ){
+		GetTextArea().SetAreaTop(GetTextArea().GetAreaTop() + DpiScaleY(ViewSettings().m_sWindow.m_nRulerHeight));	/* ルーラー高さ */
 	}
-	GetTextArea().SetLeftYohaku(DpiScaleX(GetDllShareData().m_Common.m_sWindow.m_nLineNumRightSpace));
+	GetTextArea().SetLeftYohaku(DpiScaleX(ViewSettings().m_sWindow.m_nLineNumRightSpace));
 
 	/* ウィンドウクラスの登録 */
 	//	Apr. 27, 2000 genta
@@ -270,8 +296,7 @@ BOOL CEditView::Create(
 		WS_EX_STATICEDGE,		// extended window style
 		GSTR_VIEWNAME,			// pointer to registered class name
 		GSTR_VIEWNAME,			// pointer to window name
-		0						// window style
-		| WS_VISIBLE
+		WS_VISIBLE			// window style
 		| WS_CHILD
 		| WS_CLIPCHILDREN
 		,
@@ -282,7 +307,7 @@ BOOL CEditView::Create(
 		hwndParent,				// handle to parent or owner window
 		nullptr,					// handle to menu or child-window identifier
 		G_AppInstance(),		// handle to application instance
-		(LPVOID)this			// pointer to window-creation data(lpCreateParams)
+		this			// pointer to window-creation data(lpCreateParams)
 	);
 	if( nullptr == GetHwnd() ){
 		return FALSE;
@@ -294,32 +319,33 @@ BOOL CEditView::Create(
 		m_pRenderState = std::make_unique<editor::rendering::CEditViewRenderState>(
 			stableSurfaceId);
 	}
-	(void)m_pRenderState->Open(
-		m_bMiniMap ? "workbench.editor.minimap" : "workbench.editor.pane",
-		::IsWindowVisible(GetHwnd()) != FALSE);
+	(void)m_pRenderState->Open({
+		.hostId = m_bMiniMap ? "workbench.editor.minimap" : "workbench.editor.pane",
+		.visible = ::IsWindowVisible(GetHwnd()) != FALSE,
+	});
 	if (IsDarkModeActive()) {
 		DarkMode::setWindowExStyle(GetHwnd(), false, WS_EX_STATICEDGE);
 	}
 
 	if( !m_bMiniMap ){
-		m_pcDropTarget = new CDropTarget( this );
+		m_pcDropTarget = std::make_unique<CDropTarget>(this);
 		m_pcDropTarget->Register_DropTarget( GetHwnd() );
 	}
 
 	/* 辞書Tip表示ウィンドウ作成 */
-	m_cTipWnd.Create( G_AppInstance(), GetHwnd()/*GetDllShareData().m_sHandles.m_hwndTray*/ );
+	m_cTipWnd.Create(G_AppInstance(), GetHwnd(), ViewSettings().m_sHelper.m_lf);
 
 	/* 再描画用コンパチブルＤＣ */
 	// 2007.09.09 Moca 互換BMPによる画面バッファ
 	// 2007.09.30 genta 関数化
-	UseCompatibleDC( GetDllShareData().m_Common.m_sWindow.m_bUseCompatibleBMP );
+	UseCompatibleDC( ViewSettings().m_sWindow.m_bUseCompatibleBMP );
 
 	/* 垂直分割ボックス */
-	m_pcsbwVSplitBox = new CSplitBoxWnd;
-	m_pcsbwVSplitBox->Create( G_AppInstance(), GetHwnd(), TRUE );
+	m_pcsbwVSplitBox = std::make_unique<CSplitBoxWnd>(*this, CSplitBoxWnd::Orientation::Vertical);
+	m_pcsbwVSplitBox->Create(G_AppInstance());
 	/* 水平分割ボックス */
-	m_pcsbwHSplitBox = new CSplitBoxWnd;
-	m_pcsbwHSplitBox->Create( G_AppInstance(), GetHwnd(), FALSE );
+	m_pcsbwHSplitBox = std::make_unique<CSplitBoxWnd>(*this, CSplitBoxWnd::Orientation::Horizontal);
+	m_pcsbwHSplitBox->Create(G_AppInstance());
 
 	/* スクロールバー作成 */
 	CreateScrollBar();		// 2006.12.19 ryoji
@@ -345,7 +371,7 @@ BOOL CEditView::Create(
 	/* リピート速度の設定をミリ秒に変換 */
 	UINT uElapse = 400 - dwKeyBoardSpeed * (400 - 33) / keyboardRepeatSpeedMax;
 	/* タイマー起動 */
-	if( 0 == ::SetTimer( GetHwnd(), IDT_ROLLMOUSE, uElapse, EditViewTimerProc ) ){
+	if( !m_rollMouseTimer.Arm( GetHwnd(), IDT_ROLLMOUSE, uElapse, EditViewTimerProc ) ){
 		WarningMessage( GetHwnd(), LS(STR_VIEW_TIMER) );
 	}
 
@@ -375,7 +401,7 @@ void CEditView::UpdateWorkbenchTheme() noexcept
 	CTypeSupport textType(this, COLORIDX_TEXT);
 	m_crBack = textType.GetBackColor();
 	m_crBack2 = CLR_INVALID;
-	m_miniMapOverviewCache = {};
+	m_miniMapOverviewCache.reset();
 	// A theme change invalidates every pixel in the retained editor surface.
 	// Advancing BaseText damage also withdraws any saved paint continuation, so
 	// scrolling cannot move pixels rendered with the previous theme back on screen.
@@ -421,11 +447,9 @@ void CEditView::Close()
 		m_hdcBackImage = nullptr;
 	}
 
-	delete m_pcDropTarget;
-	m_pcDropTarget = nullptr;
+	m_pcDropTarget.reset();
 
-	delete m_cRegexKeyword;	//@@@ 2001.11.17 add MIK
-	m_cRegexKeyword = nullptr;
+	m_cRegexKeyword.reset();
 }
 
 void CEditView::RequestGdiFrame() noexcept
@@ -457,11 +481,12 @@ bool CEditView::SetNativeSurfaceTarget(const NativeSurfaceTarget& target) noexce
 		|| target.surfaceId != m_pRenderState->StableSurfaceId() ) {
 		return false;
 	}
+	const auto proposed = target;
 	const auto result = m_nativeSurface.IsRegistered()
-		? m_nativeSurface.Update(target) : m_nativeSurface.Register(target);
+		? m_nativeSurface.Update(proposed) : m_nativeSurface.Register(proposed);
 	if( result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Invalid
 		&& result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Stale ) {
-		m_nativeSurfaceTarget = target;
+		m_nativeSurfaceTarget.emplace(proposed);
 	}
 	return result.Accepted();
 }
@@ -469,15 +494,8 @@ bool CEditView::SetNativeSurfaceTarget(const NativeSurfaceTarget& target) noexce
 bool CEditView::SetNativeSurfaceVisible(const bool visible) noexcept
 {
 	if( !m_nativeSurfaceTarget ) return false;
-	auto target = *m_nativeSurfaceTarget;
-	target.visible = visible;
-	const auto result = m_nativeSurface.IsRegistered()
-		? m_nativeSurface.Update(target) : m_nativeSurface.Register(target);
-	if( result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Invalid
-		&& result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Stale ) {
-		m_nativeSurfaceTarget = target;
-	}
-	return result.Accepted();
+	return SetNativeSurfaceTarget(
+		m_nativeSurfaceTarget->WithVisibility(visible, m_nativeSurfaceTarget->minimized));
 }
 
 void CEditView::ClearNativeSurfaceTarget() noexcept
@@ -490,20 +508,8 @@ void CEditView::SyncNativeSurfaceSize(
 	const std::uint32_t width, const std::uint32_t height) noexcept
 {
 	if( !m_nativeSurfaceTarget ) return;
-	auto target = *m_nativeSurfaceTarget;
-	if( target.width != width || target.height != height ) {
-		if( target.layoutEpoch == (std::numeric_limits<std::uint64_t>::max)() ) return;
-		if (target.layoutEpoch <= m_nativeSurfaceTarget->layoutEpoch) {
-			target.layoutEpoch = m_nativeSurfaceTarget->layoutEpoch + 1;
-		}
-	}
-	target.width = width;
-	target.height = height;
-	const auto result = m_nativeSurface.IsRegistered()
-		? m_nativeSurface.Update(target) : m_nativeSurface.Register(target);
-	if( result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Invalid
-		&& result.status != workbench::rendering::EFrameNativeSurfacePayloadStatus::Stale ) {
-		m_nativeSurfaceTarget = target;
+	if (const auto target = m_nativeSurfaceTarget->Resized(width, height)) {
+		(void)SetNativeSurfaceTarget(*target);
 	}
 }
 
@@ -549,28 +555,25 @@ void CEditView::MarkRenderDamage(
 /*
 || メッセージディスパッチャ
 */
-LRESULT CEditView::DispatchEvent(
-	HWND	hwnd,	// handle of window
-	UINT	uMsg,	// message identifier
-	WPARAM	wParam,	// first message parameter
-	LPARAM	lParam 	// second message parameter
-)
+LRESULT CEditView::DispatchEvent(cxx::WindowMessage::Handle hwnd, UINT uMsg,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
-	HDC			hdc;
 //	int			nPosX;
 //	int			nPosY;
 
 	switch ( uMsg ){
-	case WM_MOUSEWHEEL:
-		if( GetEditWnd().DoMouseWheel( wParam, lParam ) ){
-			return 0L;
-		}
-		return OnMOUSEWHEEL( wParam, lParam );
+	case WM_MOUSEWHEEL: {
+		const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+		const POINT screen{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+		if (Frame().DoMouseWheel(screen, delta)) return 0L;
+		return ApplyWheelDelta({delta, false});
+	}
 
 	case WM_MOUSEHWHEEL:
-		return OnMOUSEHWHEEL( wParam, lParam );
+		return ApplyWheelDelta({GET_WHEEL_DELTA_WPARAM(wParam), true});
 
-	case WM_CREATE:
+	case WM_CREATE: {
+		const auto instance = reinterpret_cast<const CREATESTRUCTW*>(lParam)->hInstance;
 		::SetWindowLongPtr( hwnd, GWLP_USERDATA, (LONG_PTR) this );
 		m_hwndSizeBox = ::CreateWindowEx(
 			0L,									/* no extended styles */
@@ -582,9 +585,9 @@ LRESULT CEditView::DispatchEvent(
 			200,								/* width of the scroll bar */
 			CW_USEDEFAULT,						/* default height */
 			hwnd, 								/* handle of main window */
-			(HMENU) nullptr,						/* no menu for a scroll bar */
-			((CREATESTRUCT*)lParam)->hInstance,	/* instance owning this window */
-			(LPVOID) nullptr						/* pointer not needed */
+			nullptr,						/* no menu for a scroll bar */
+			instance,	/* instance owning this window */
+			nullptr						/* pointer not needed */
 		);
 		if (m_hwndSizeBox == nullptr) {
 			return -1;
@@ -599,15 +602,16 @@ LRESULT CEditView::DispatchEvent(
 			200,								/* width of the scroll bar */
 			CW_USEDEFAULT,						/* default height */
 			hwnd, 								/* handle of main window */
-			(HMENU) nullptr,						/* no menu for a scroll bar */
-			((CREATESTRUCT*)lParam)->hInstance,	/* instance owning this window */
-			(LPVOID) nullptr						/* pointer not needed */
+			nullptr,						/* no menu for a scroll bar */
+			instance,	/* instance owning this window */
+			nullptr						/* pointer not needed */
 		);
 		if (m_hwndSizeBoxPlaceholder == nullptr) {
 			return -1;
 		}
 		DarkMode::setWindowCtlColorSubclass(hwnd);
 		return 0L;
+	}
 
 		// From Here 2007.09.09 Moca 互換BMPによる画面バッファ
 	case WM_SHOWWINDOW:
@@ -627,14 +631,14 @@ LRESULT CEditView::DispatchEvent(
 		OnSetFocus();
 
 		/* 親ウィンドウのタイトルを更新 */
-		GetEditWnd().UpdateCaption();
+		Frame().UpdateCaption();
 
 		return 0L;
 	case WM_KILLFOCUS:
 		OnKillFocus();
 
 		// 2009.01.17 nasukoji	ホイールスクロール有無状態をクリア
-		GetEditWnd().ClearMouseState();
+		Frame().ClearMouseState();
 
 		return 0L;
 	case WM_CHAR:
@@ -658,55 +662,32 @@ LRESULT CEditView::DispatchEvent(
 	case WM_IME_COMPOSITION:
 		MarkRenderDamage(editor::rendering::EEditViewDamage::Ime);
 		if( IsInsMode() && (lParam & GCS_RESULTSTR)){
-			HIMC hIMC;
-			DWORD dwSize;
-			HGLOBAL hstr;
-			hIMC = ImmGetContext( hwnd );
-
-			m_szComposition[0] = L'\0';
-
-			if( !hIMC ){
-				return 0;
-//				MyError( ERROR_NULLCONTEXT );
+			{
+				const cxx::InputMethodContext input(hwnd);
+				m_szComposition[0] = L'\0';
+				if (!input.Get()) return 0;
+				const auto bytes = ::ImmGetCompositionStringW(input.Get(), GCS_RESULTSTR, nullptr, 0);
+				if (bytes < 0 || bytes % sizeof(wchar_t) != 0) return 0;
+				// One zero-filled code unit follows the data. Keep the lock until
+				// the synchronous command has finished borrowing its payload.
+				const cxx::GlobalMemory result(static_cast<SIZE_T>(bytes) + sizeof(wchar_t));
+				const bool inserted = result.Lock([&](wchar_t* text, SIZE_T capacity) {
+					if (capacity < static_cast<SIZE_T>(bytes) + sizeof(wchar_t)) return false;
+					const auto copied = ::ImmGetCompositionStringW(input.Get(), GCS_RESULTSTR, text, bytes);
+					if (copied < 0 || copied > bytes || copied % sizeof(wchar_t) != 0) return false;
+					text[copied / sizeof(wchar_t)] = L'\0';
+					const auto wasCompleting = m_bHokan;
+					if (m_bHideMouse && 0 <= m_nMousePause) {
+						m_nMousePause = -1;
+						::SetCursor(nullptr);
+					}
+					GetCommander().HandleCommand(F_INSTEXT_W, true, cxx::WindowMessage::ToLong(text),
+						cxx::WindowMessage::ToLong(wcslen(text)), TRUE, 0);
+					m_bHokan = wasCompleting; // 入力補完の表示状態を復元する
+					return true;
+				});
+				if (!inserted) return 0;
 			}
-
-			// Get the size of the result string.
-			dwSize = ImmGetCompositionString(hIMC, GCS_RESULTSTR, nullptr, 0);
-
-			// increase buffer size for NULL terminator,
-			//	maybe it is in Unicode
-			dwSize += sizeof( WCHAR );
-
-			hstr = GlobalAlloc( GHND, dwSize );
-			if( hstr == nullptr ){
-				return 0;
-//				 MyError( ERROR_GLOBALALLOC );
-			}
-
-			LPWSTR pszText = (LPWSTR)GlobalLock( hstr );
-			if( !pszText ){
-				return 0;
-//				 MyError( ERROR_GLOBALLOCK );
-			}
-
-			// Get the result strings that is generated by IME into pszText.
-			ImmGetCompositionString(hIMC, GCS_RESULTSTR, pszText, dwSize);
-
-			/* テキストを貼り付け */
-			BOOL bHokan;
-			bHokan = m_bHokan;
-			if( m_bHideMouse && 0 <= m_nMousePause ){
-				m_nMousePause = -1;
-				::SetCursor( nullptr );
-			}
-			GetCommander().HandleCommand( F_INSTEXT_W, true, (LPARAM)pszText, (LPARAM)wcslen(pszText), TRUE, 0 );
-			m_bHokan = bHokan;	// 消されても表示中であるかのように誤魔化して入力補完を動作させる
-			ImmReleaseContext( hwnd, hIMC );
-
-			// add this string into text buffer of application
-
-			GlobalUnlock( hstr );
-			GlobalFree( hstr );
 
 			PostprocessCommand_hokan();	// 補完実行
 			return DefWindowProc( hwnd, uMsg, wParam, lParam );
@@ -736,12 +717,12 @@ LRESULT CEditView::DispatchEvent(
 
 	case WM_KEYUP:
 		/* キーリピート状態 */
-		GetCommander().m_bPrevCommand = 0;
+		GetCommander().ResetCommandRepeat();
 		return 0L;
 
 	// 2004.04.27 Moca From Here ALT+xでALTを押したままだとキーリピートがOFFにならない対策
 	case WM_SYSKEYUP:
-		GetCommander().m_bPrevCommand = 0;
+		GetCommander().ResetCommandRepeat();
 		// 念のため呼ぶ
 		return ::DefWindowProc( hwnd, uMsg, wParam, lParam );
 	// 2004.04.27 To Here
@@ -754,7 +735,7 @@ LRESULT CEditView::DispatchEvent(
 		// 2007.10.12 genta フォーカス移動のため，OnLBUTTONDBLCLKより移動
 		if(m_bActivateByMouse){
 			/* アクティブなペインを設定 */
-			GetEditWnd().SetActivePane( m_nMyIndex );
+			Frame().SetActivePane( m_nMyIndex );
 			// カーソルをクリック位置へ移動する
 			OnLBUTTONDOWN( wParam, (short)LOWORD( lParam ), (short)HIWORD( lParam ) );
 			// 2007.10.02 nasukoji
@@ -794,7 +775,7 @@ LRESULT CEditView::DispatchEvent(
 		if( m_bMiniMap ) OnMiniMapMouseLeave();
 		return 0L;
 	case WM_CAPTURECHANGED:
-		if( m_bMiniMap && reinterpret_cast<HWND>(lParam) != GetHwnd() ) {
+		if( m_bMiniMap && cxx::WindowMessage::Sender(lParam) != GetHwnd() ) {
 			m_bMiniMapMouseDown = false;
 			m_nMiniMapDragOffsetY = -1;
 			::InvalidateRect(GetHwnd(), nullptr, FALSE);
@@ -804,14 +785,8 @@ LRESULT CEditView::DispatchEvent(
 	case WM_RBUTTONDBLCLK:
 //		MYTRACE( L" WM_RBUTTONDBLCLK wParam=%08xh, x=%d y=%d\n", wParam, LOWORD( lParam ), HIWORD( lParam ) );
 		return 0L;
-//	case WM_RBUTTONDOWN:
-//		MYTRACE( L" WM_RBUTTONDOWN wParam=%08xh, x=%d y=%d\n", wParam, LOWORD( lParam ), HIWORD( lParam ) );
-//		OnRBUTTONDOWN( wParam, (short)LOWORD( lParam ), (short)HIWORD( lParam ) );
-//		if( m_nMyIndex != GetEditWnd().GetActivePane() ){
-//			/* アクティブなペインを設定 */
-//			GetEditWnd().SetActivePane( m_nMyIndex );
-//		}
-//		return 0L;
+	// Right-click commands are dispatched on button release. Pressing the
+	// button must not move the caret or change the active pane.
 	case WM_RBUTTONUP:
 //		MYTRACE( L" WM_RBUTTONUP wParam=%08xh, x=%d y=%d\n", wParam, LOWORD( lParam ), HIWORD( lParam ) );
 		OnRBUTTONUP( wParam, (short)LOWORD( lParam ), (short)HIWORD( lParam ) );
@@ -887,7 +862,7 @@ LRESULT CEditView::DispatchEvent(
 			m_dwTipTimer = ::GetTickCount();	/* 辞書Tip起動タイマー */
 		}
 		if( m_bHokan ){
-			GetEditWnd().m_cHokanMgr.Hide();
+			Frame().m_cHokanMgr.Hide();
 			m_bHokan = FALSE;
 		}
 		return 0L;
@@ -899,7 +874,7 @@ LRESULT CEditView::DispatchEvent(
 	case WM_PAINT:
 		{
 			PAINTSTRUCT	ps;
-			hdc = ::BeginPaint( hwnd, &ps );
+			const HDC hdc = ::BeginPaint( hwnd, &ps );
 			OnPaint( hdc, &ps, FALSE );
 			::EndPaint(hwnd, &ps);
 			CommitGdiPaintBoundary();
@@ -921,7 +896,9 @@ LRESULT CEditView::DispatchEvent(
 		}
 
 		/* タイマー終了 */
-		::KillTimer( GetHwnd(), IDT_ROLLMOUSE );
+		m_rollMouseTimer.Stop();
+		m_miniMapHideTimer.Stop();
+		m_autoScrollTimer.Stop();
 
 //		MYTRACE( L"	WM_DESTROY\n" );
 		/*
@@ -939,8 +916,8 @@ LRESULT CEditView::DispatchEvent(
 		m_hwndSizeBox = nullptr;
 		::DestroyWindow( m_hwndSizeBoxPlaceholder );
 		m_hwndSizeBoxPlaceholder = nullptr;
-		SAFE_DELETE(m_pcsbwVSplitBox);	/* 垂直分割ボックス */
-		SAFE_DELETE(m_pcsbwHSplitBox);	/* 水平分割ボックス */
+		m_pcsbwVSplitBox.reset();	/* 垂直分割ボックス */
+		m_pcsbwHSplitBox.reset();	/* 水平分割ボックス */
 
 		m_hWnd = nullptr;
 		return 0L;
@@ -949,12 +926,12 @@ LRESULT CEditView::DispatchEvent(
 //		nPosX = (int)wParam;
 //		nPosY = (int)lParam;
 //		MYTRACE( L"MYWM_DOSPLIT nPosX=%d nPosY=%d\n", nPosX, nPosY );
-		::SendMessage( m_hwndParent, MYWM_DOSPLIT, wParam, lParam );
+		cxx::WindowMessage::Send<void>(m_hwndParent, MYWM_DOSPLIT, wParam, lParam);
 		return 0L;
 
 	case MYWM_SETACTIVEPANE:
-		GetEditWnd().SetActivePane( m_nMyIndex );
-		::PostMessageAny( m_hwndParent, MYWM_SETACTIVEPANE, (WPARAM)m_nMyIndex, 0 );
+		Frame().SetActivePane( m_nMyIndex );
+		::PostMessageAny( m_hwndParent, MYWM_SETACTIVEPANE, cxx::WindowMessage::ToWord(m_nMyIndex), 0 );
 		return 0L;
 
 	case WM_IME_REQUEST:  /* 再変換  by minfu 2002.03.27 */ // 20020331 aroka
@@ -998,8 +975,8 @@ LRESULT CEditView::DispatchEvent(
 
 		// マウスクリックによりバックグラウンドウィンドウがアクティベートされた
 		//	2007.10.08 genta オプション追加
-		if( GetDllShareData().m_Common.m_sGeneral.m_bNoCaretMoveByActivation &&
-		   (! GetEditWnd().IsActiveApp()))
+		if( ViewSettings().m_sGeneral.m_bNoCaretMoveByActivation &&
+		   (! Frame().IsActiveApp()))
 		{
 			m_bActivateByMouse = TRUE;		// マウスによるアクティベート
 			return MA_ACTIVATEANDEAT;		// アクティベート後イベントを破棄
@@ -1009,12 +986,12 @@ LRESULT CEditView::DispatchEvent(
 		if( ::GetFocus() != GetHwnd() ){
 			POINT ptCursor;
 			::GetCursorPos( &ptCursor );
-			HWND hwndCursorPos = ::WindowFromPoint( ptCursor );
+			auto hwndCursorPos = ::WindowFromPoint( ptCursor );
 			if( hwndCursorPos == GetHwnd() ){
 				// ビュー上にマウスがあるので SetActivePane() を直接呼び出す
 				// （個別のマウスメッセージが届く前にアクティブペインを設定しておく）
 				if( !m_bMiniMap ){
-					GetEditWnd().SetActivePane( m_nMyIndex );
+					Frame().SetActivePane( m_nMyIndex );
 				}
 			}else if( (m_pcsbwVSplitBox && hwndCursorPos == m_pcsbwVSplitBox->GetHwnd())
 						|| (m_pcsbwHSplitBox && hwndCursorPos == m_pcsbwHSplitBox->GetHwnd()) ){
@@ -1029,7 +1006,7 @@ LRESULT CEditView::DispatchEvent(
 				// 例えば Win XP/Vista だとスクロール範囲が小さくなってスクロールバーが有効から
 				// 無効に切り替わるとそれ以後スクロールバーが機能しなくなる。
 				if( !m_bMiniMap ){
-					::PostMessageAny( GetHwnd(), MYWM_SETACTIVEPANE, (WPARAM)m_nMyIndex, 0 );
+					::PostMessageAny( GetHwnd(), MYWM_SETACTIVEPANE, cxx::WindowMessage::ToWord(m_nMyIndex), 0 );
 				}
 			}
 		}
@@ -1042,7 +1019,7 @@ LRESULT CEditView::DispatchEvent(
 	{
 		// wParam RedoUndoフラグは無視する
 		if( lParam ){
-			GetCommander().HandleCommand( F_INSTEXT_W, true, lParam, wcslen((wchar_t*)lParam), TRUE, 0 );
+			GetCommander().HandleCommand( F_INSTEXT_W, true, lParam, wcslen(cxx::WindowMessage::BorrowedText(lParam)), TRUE, 0 );
 		}
 		return 0L; // not use.
 	}
@@ -1093,69 +1070,35 @@ void CEditView::OnSize( int cx, int cy )
 		::GetDpiForWindow( GetHwnd() ) );
 	const int nCyHScroll = nCxVScroll;
 
-	struct ChildPlacement final {
-		HWND window{};
-		int x{};
-		int y{};
-		int width{};
-		int height{};
-	};
-	ChildPlacement placements[6]{};
-	int placementCount = 0;
-	const auto addPlacement = [&](HWND window, int x, int y, int width, int height) {
-		if( window == nullptr || placementCount >= 6 ) return;
-		placements[placementCount++] = { window, x, y, width, height };
-	};
+	ApiWrap::ChildWindowLayout<6> children;
 
 	/* 垂直分割ボックス */
 	if( nullptr != m_pcsbwVSplitBox ){
 		nVSplitHeight = 7;
-		addPlacement( m_pcsbwVSplitBox->GetHwnd(), cx - nCxVScroll, 0, nCxVScroll, nVSplitHeight );
+		children.Place( m_pcsbwVSplitBox->GetHwnd(), cx - nCxVScroll, 0, nCxVScroll, nVSplitHeight );
 	}
 	/* 水平分割ボックス */
 	if( nullptr != m_pcsbwHSplitBox ){
 		nHSplitWidth = 7;
-		addPlacement( m_pcsbwHSplitBox->GetHwnd(), 0, cy - nCyHScroll, nHSplitWidth, nCyHScroll );
+		children.Place( m_pcsbwHSplitBox->GetHwnd(), 0, cy - nCyHScroll, nHSplitWidth, nCyHScroll );
 	}
 	/* 垂直スクロールバー */
 	if( nullptr != m_hwndVScrollBar ){
-		addPlacement( m_hwndVScrollBar, cx - nCxVScroll, nVSplitHeight,
+		children.Place( m_hwndVScrollBar, cx - nCxVScroll, nVSplitHeight,
 			nCxVScroll, cy - nCyHScroll - nVSplitHeight );
 	}
 	/* 水平スクロールバー */
 	if( nullptr != m_hwndHScrollBar ){
-		addPlacement( m_hwndHScrollBar, nHSplitWidth, cy - nCyHScroll,
+		children.Place( m_hwndHScrollBar, nHSplitWidth, cy - nCyHScroll,
 			cx - nCxVScroll - nHSplitWidth, nCyHScroll );
 	}
 
 	/* サイズボックス */
-	addPlacement( m_hwndSizeBox, cx - nCxVScroll, cy - nCyHScroll, nCxVScroll, nCyHScroll );
-	addPlacement( m_hwndSizeBoxPlaceholder, cx - nCxVScroll, cy - nCyHScroll,
+	children.Place( m_hwndSizeBox, cx - nCxVScroll, cy - nCyHScroll, nCxVScroll, nCyHScroll );
+	children.Place( m_hwndSizeBoxPlaceholder, cx - nCxVScroll, cy - nCyHScroll,
 		nCxVScroll, nCyHScroll );
 
-	HDWP defer = placementCount > 0 ? ::BeginDeferWindowPos( placementCount ) : nullptr;
-	bool deferred = defer != nullptr;
-	if( deferred ){
-		for( int index = 0; index < placementCount; ++index ){
-			const auto& placement = placements[index];
-			defer = ::DeferWindowPos( defer, placement.window, nullptr,
-				placement.x, placement.y, placement.width, placement.height,
-				SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW );
-			if( defer == nullptr ){
-				deferred = false;
-				break;
-			}
-		}
-		if( deferred ) deferred = ::EndDeferWindowPos( defer ) != FALSE;
-	}
-	if( !deferred ){
-		for( int index = 0; index < placementCount; ++index ){
-			const auto& placement = placements[index];
-			(void)::SetWindowPos( placement.window, nullptr,
-				placement.x, placement.y, placement.width, placement.height,
-				SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW );
-		}
-	}
+	children.Apply();
 	if( m_hwndVScrollBar != nullptr ) UpdateOverlayVScrollBar();
 	if( m_hwndHScrollBar != nullptr ) UpdateOverlayHScrollBar();
 	::RedrawWindow( GetHwnd(), nullptr, nullptr,
@@ -1182,7 +1125,7 @@ void CEditView::OnSize( int cx, int cy )
 	if( m_pcEditDoc->m_nTextWrapMethodCur == WRAP_WINDOW_WIDTH ){
 		if( m_nMyIndex == 0 ){	// 左上隅のビューのサイズ変更時のみ処理する
 			// 右端で折り返すモードなら右端で折り返す	// 2008.06.08 ryoji
-			wrapChanged = GetEditWnd().WrapWindowWidth( 0 );
+			wrapChanged = Frame().WrapWindowWidth( 0 );
 		}
 	}
 
@@ -1193,7 +1136,7 @@ void CEditView::OnSize( int cx, int cy )
 	GetCaret().ShowEditCaret();
 
 	if( IsBkBitmap() ){
-		EBackgroundImagePos imgPos = m_pTypeData->m_backImgPos;
+		EBackgroundImagePos imgPos = m_pTypeData->Background().Placement();
 		if( imgPos != BGIMAGE_TOP_LEFT ){
 			bool bUpdateWidth = false;
 			bool bUpdateHeight = false;
@@ -1231,8 +1174,8 @@ void CEditView::OnSize( int cx, int cy )
 	/* 親ウィンドウのタイトルを更新 */
 	// GetEditWnd().UpdateCaption(); // [Q] genta 本当に必要？
 
-	if( GetEditWnd().GetMiniMap().GetHwnd() ){
-		CEditView& miniMap = GetEditWnd().GetMiniMap();
+	if( Frame().GetMiniMap().GetHwnd() ){
+		const CEditView& miniMap = Frame().GetMiniMap();
 		if( miniMap.m_nPageViewTop != GetTextArea().GetViewTopLine()
 			|| miniMap.m_nPageViewBottom != GetTextArea().GetBottomLine() ){
 			MiniMapRedraw(true);
@@ -1252,7 +1195,7 @@ void CEditView::OnSetFocus( void )
 		CLayoutPoint ptPos = GetCaret().GetCaretLayoutPos();
 		if( GetCaret().GetAdjustCursorPos( &ptPos ) ){
 			GetCaret().MoveCursor( ptPos, false );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 	}
 
@@ -1272,10 +1215,10 @@ void CEditView::OnSetFocus( void )
 	m_bDrawBracketPairFlag = TRUE;
 	DrawBracketPair( true );
 
-	GetEditWnd().m_cToolbar.AcceptSharedSearchKey();
+	Frame().m_cToolbar.AcceptSharedSearchKey();
 
-	if( GetEditWnd().GetMiniMap().GetHwnd() ){
-		CEditView& miniMap = GetEditWnd().GetMiniMap();
+	if( Frame().GetMiniMap().GetHwnd() ){
+		const CEditView& miniMap = Frame().GetMiniMap();
 		if( miniMap.m_nPageViewTop != GetTextArea().GetViewTopLine()
 			|| miniMap.m_nPageViewBottom != GetTextArea().GetBottomLine() ){
 			MiniMapRedraw(true);
@@ -1312,7 +1255,7 @@ void CEditView::OnKillFocus( void )
 	}
 
 	if( m_bHokan ){
-		GetEditWnd().m_cHokanMgr.Hide();
+		Frame().m_cHokanMgr.Hide();
 		m_bHokan = FALSE;
 	}
 	if( m_nAutoScrollMode ){
@@ -1335,7 +1278,7 @@ void CEditView::SetFont( void )
 	if( m_bMiniMap ){
 		GetTextMetrics().Update(hdc, GetFontset().GetFontHan(), 0, 0);
 	}else{
-		GetTextMetrics().Update(hdc, GetFontset().GetFontHan(), DpiScaleY(m_pTypeData->m_nLineSpace), DpiScaleX(m_pTypeData->m_nColumnSpace));
+		GetTextMetrics().Update(hdc, GetFontset().GetFontHan(), DpiScaleY(m_pTypeData->Layout().LineSpace()), DpiScaleX(m_pTypeData->Layout().ColumnSpace()));
 	}
 
 	::ReleaseDC( GetHwnd(), hdc );
@@ -1401,7 +1344,7 @@ void CEditView::MoveCursorSelecting(
 		GetSelectionInfo().ChangeSelectAreaByCurrentCursor( ptWk_CaretPos );
 	}
 	GetCaret().MoveCursor( ptWk_CaretPos, true, nCaretMarginRate );	// 2007.08.22 ryoji nCaretMarginRateが使われていなかった
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+	GetCaret().RememberCurrentColumn();
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -1426,12 +1369,12 @@ bool CEditView::IsCurrentPositionURL(
 	// URLを強調表示するかどうかチェックする	// 2009.05.27 ryoji
 	bool bDispUrl = CTypeSupport(this,COLORIDX_URL).IsDisp();
 	bool bUseRegexKeyword = false;
-	if( m_pTypeData->m_bUseRegexKeyword ){
-		const wchar_t* pKeyword = m_pTypeData->m_RegexKeywordList;
+	if( m_pTypeData->Syntax().UsesRegexKeywords() ){
+		const wchar_t* pKeyword = m_pTypeData->Syntax().RegexPatterns();
 		for( int i = 0; i < MAX_REGEX_KEYWORD; i++ ){
 			if( *pKeyword == L'\0' )
 				break;
-			if( m_pTypeData->m_RegexKeywordArr[i].m_nColorIndex == COLORIDX_URL ){
+			if( m_pTypeData->Syntax().RegexStyles()[i].ColorIndex() == COLORIDX_URL ){
 				bUseRegexKeyword = true;	// URL色指定の正規表現キーワードがある
 				break;
 			}
@@ -1462,13 +1405,12 @@ bool CEditView::IsCurrentPositionURL(
 	CLogicInt		nLineLen;
 	const wchar_t*	pLine = CDocLine::GetDocLineStrWithEOL_Safe(m_pcEditDoc->m_cDocLineMgr.GetLine(ptXY.GetY2()), &nLineLen); //2007.10.09 kobake レイアウト・ロジック混在バグ修正
 
-	bool		bMatch;
 	int			nMatchColor;
 	int			nUrlLen = 0;
 	CLogicInt	i = CLogicInt(t_max(CLogicInt(0), ptXY.GetX2() - _MAX_PATH));	// 2009.05.22 ryoji 200->_MAX_PATH
 	//nLineLen = CLogicInt(__min(nLineLen, ptXY.GetX2() + _MAX_PATH));
 	while( i <= ptXY.GetX2() && i < nLineLen ){
-		bMatch = ( bUseRegexKeyword
+		bool bMatch = ( bUseRegexKeyword
 					&& m_cRegexKeyword->RegexIsKeyword( CStringRef(pLine, nLineLen), i, &nUrlLen, &nMatchColor )
 					&& nMatchColor == COLORIDX_URL );
 		if( !bMatch ){
@@ -1477,16 +1419,17 @@ bool CEditView::IsCurrentPositionURL(
 						&& IsURL(&pLine[i], (Int)(nLineLen - i), &nUrlLen) );	/* 指定アドレスがURLの先頭ならばTRUEとその長さを返す */
 		}
 		if( bMatch ){
-			if( i <= ptXY.GetX2() && ptXY.GetX2() < i + CLogicInt(nUrlLen) ){
+			const auto urlEnd = i + CLogicInt(nUrlLen);
+			if( ptXY.GetX2() < urlEnd ){
 				/* URLを返す場合 */
 				if( pstrURL ){
 					pstrURL->assign(&pLine[i],nUrlLen);
 				}
 				pUrlRange->SetLine(ptXY.GetY2());
-				pUrlRange->SetXs(i, i+CLogicInt(nUrlLen));
+				pUrlRange->SetXs(i, urlEnd);
 				return true;
 			}else{
-				i += CLogicInt(nUrlLen);
+				i = urlEnd;
 				continue;
 			}
 		}
@@ -1499,23 +1442,19 @@ bool CEditView::IsCurrentPositionURL(
 //                         イベント                            //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-VOID CEditView::OnTimer(
-	[[maybe_unused]] HWND hwnd,		// handle of window for timer messages
-	[[maybe_unused]] UINT uMsg,		// WM_TIMER message
-	[[maybe_unused]] UINT_PTR idEvent,	// timer identifier
-	[[maybe_unused]] DWORD dwTime 	// current system time
-	)
+void CEditView::OnTimer(UINT_PTR idEvent)
 {
 	POINT		po;
 	RECT		rc;
 	if( m_bMiniMap && idEvent == IDT_MINIMAP_AUTOHIDE ) {
-		::KillTimer(GetHwnd(), IDT_MINIMAP_AUTOHIDE);
+		if( !m_miniMapHideTimer.Matches(idEvent) ) return;
+		m_miniMapHideTimer.Stop();
 		m_bMiniMapScrollVisible = false;
 		::InvalidateRect(GetHwnd(), nullptr, FALSE);
 		return;
 	}
 
-	if( GetDllShareData().m_Common.m_sEdit.m_bUseOLE_DragDrop ){	/* OLEによるドラッグ & ドロップを使う */
+	if( ViewSettings().m_sEdit.m_bUseOLE_DragDrop ){	/* OLEによるドラッグ & ドロップを使う */
 		if( IsDragSource() ){
 			return;
 		}
@@ -1537,7 +1476,8 @@ VOID CEditView::OnTimer(
 		::GetCursorPos( &po );
 		::GetWindowRect(GetHwnd(), &rc );
 		if( !PtInRect( &rc, po ) ){
-			OnMOUSEMOVE( 0, GetSelectionInfo().m_ptMouseRollPosOld.x, GetSelectionInfo().m_ptMouseRollPosOld.y );
+			const auto point = GetSelectionInfo().LastMousePosition();
+			OnMOUSEMOVE(0, point.x, point.y);
 		}
 	}
 
@@ -1558,7 +1498,6 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 	CLogicInt	nDelLen;
 	CLogicInt	nDelPosNext;
 	CLogicInt	nDelLenNext;
-	const wchar_t*	pLine;
 	CLogicInt		nLineLen;
 	CLogicInt		nLineLen2;
 	CWaitCursor cWaitCursor( GetHwnd() );
@@ -1578,9 +1517,7 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 	if( GetSelectionInfo().IsBoxSelecting() ){
 
 		/* 2点を対角とする矩形を求める */
-		CLayoutRect	rcSelLayout;
-		TwoPointToRect(
-			&rcSelLayout,
+		const auto rcSelLayout = CLayoutRect::FromCorners(
 			GetSelectionInfo().GetSelectionRange().GetFrom(),	// 範囲選択開始
 			GetSelectionInfo().GetSelectionRange().GetTo()		// 範囲選択終了
 		);
@@ -1590,17 +1527,17 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 
 		nIdxFrom = CLogicInt(0);
 		nIdxTo = CLogicInt(0);
-		for( nLineNum = rcSelLayout.bottom; nLineNum >= rcSelLayout.top - 1; nLineNum-- ){
+		for( nLineNum = rcSelLayout.bottom; nLineNum >= rcSelLayout.top - 1; --nLineNum ){
 			const CLayout* pcLayout;
 			nDelPosNext = nIdxFrom;
 			nDelLenNext	= nIdxTo - nIdxFrom;
-			pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( nLineNum, &nLineLen, &pcLayout );
+			const auto* pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( nLineNum, &nLineLen, &pcLayout );
 			if( nullptr != pLine ){
 				/* 指定された桁に対応する行のデータ内の位置を調べる */
 				nIdxFrom	= LineColumnToIndex( pcLayout, rcSelLayout.left );
 				nIdxTo		= LineColumnToIndex( pcLayout, rcSelLayout.right );
 
-				bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+				bool bExtEol = ViewSettings().m_sEdit.m_bEnableExtEol;
 				for( CLogicInt i = nIdxFrom; i <= nIdxTo; ++i ){
 					if( WCODE::IsLineDelimiter(pLine[i], bExtEol) ){
 						nIdxTo = i;
@@ -1632,7 +1569,7 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 				{
 					/* 機能種別によるバッファの変換 */
 					int nStartColumn = (Int)sPos.GetX2() / (Int)GetTextMetrics().GetLayoutXDefault();
-					CConversionFacade(m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(), nStartColumn, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, m_pcEditDoc->m_cDocType.GetDocumentAttribute().m_encoding, GetCharWidthCache()).ConvMemory(nFuncCode, cmemBuf);
+					CConversionFacade(m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(), nStartColumn, ViewSettings().m_sEdit.m_bEnableExtEol, m_pcEditDoc->m_cDocType.GetDocumentAttribute().Encoding(), GetCharWidthCache()).ConvMemory(nFuncCode, cmemBuf);
 
 					/* 現在位置にデータを挿入 */
 					CLayoutPoint ptLayoutNew;	// 挿入された部分の次の位置
@@ -1646,18 +1583,18 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 
 					/* カーソルを移動 */
 					GetCaret().MoveCursor( ptLayoutNew, false );
-					GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+					GetCaret().RememberCurrentColumn();
 				}
 			}
 		}
 		/* 挿入データの先頭位置へカーソルを移動 */
 		GetCaret().MoveCursor( rcSelLayout.UpperLeft(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 
 		if( !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			/* 操作の追加 */
 			m_cCommander.GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -1670,7 +1607,7 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 
 		/* 機能種別によるバッファの変換 */
 		int nStartColum = (Int)GetSelectionInfo().GetSelectionRange().GetFrom().GetX2() / (Int)GetTextMetrics().GetLayoutXDefault();
-		CConversionFacade(m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(), nStartColum, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol, m_pcEditDoc->m_cDocType.GetDocumentAttribute().m_encoding, GetCharWidthCache()).ConvMemory(nFuncCode, cmemBuf);
+		CConversionFacade(m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas(), nStartColum, ViewSettings().m_sEdit.m_bEnableExtEol, m_pcEditDoc->m_cDocType.GetDocumentAttribute().Encoding(), GetCharWidthCache()).ConvMemory(nFuncCode, cmemBuf);
 
 		/* データ置換 削除&挿入にも使える */
 		ReplaceData_CEditView(
@@ -1690,12 +1627,12 @@ void CEditView::ConvSelectedArea( EFunctionCode nFuncCode )
 		);
 		GetSelectionInfo().SetSelectArea( CLayoutRange(ptFrom, GetCaret().GetCaretLayoutPos()) );	// 2009.07.25 ryoji
 		GetCaret().MoveCursor( GetSelectionInfo().GetSelectionRange().GetTo(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 
 		if( !m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			/* 操作の追加 */
 			m_cCommander.GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -1715,7 +1652,7 @@ int	CEditView::CreatePopUpMenu_R( void )
 	HMENU		hMenu;
 	int			nMenuIdx;
 
-	CMenuDrawer& cMenuDrawer = GetEditWnd().GetMenuDrawer();
+	CMenuDrawer& cMenuDrawer = Frame().GetMenuDrawer();
 	cMenuDrawer.ResetContents();
 
 	/* 右クリックメニューの定義はカスタムメニュー配列の0番目 */
@@ -1726,14 +1663,14 @@ int	CEditView::CreatePopUpMenu_R( void )
 	hMenu = ::CreatePopupMenu();
 
 	const STypeConfig& type = GetDocument()->m_cDocType.GetDocumentAttribute();
-	const EKeyHelpRMenuType eRmenuType = type.m_eKeyHelpRMenuShowType;
+	const EKeyHelpRMenuType eRmenuType = type.Help().MenuPlacement();
 
 	return CreatePopUpMenuSub( hMenu, nMenuIdx, nullptr, eRmenuType );
 }
 
 void CEditView::AddKeyHelpMenu(HMENU hMenu, EKeyHelpRMenuType eRmenuType)
 {
-	CMenuDrawer& cMenuDrawer = GetEditWnd().GetMenuDrawer();
+	CMenuDrawer& cMenuDrawer = Frame().GetMenuDrawer();
 	// 2010.07.24 Moca オーナードロー対応のために前に移動してCMenuDrawer経由で追加する
 	if( !GetSelectionInfo().IsMouseSelecting() && eRmenuType != KEYHELP_RMENU_NONE ){
 		POINT po;
@@ -1762,8 +1699,8 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 	WCHAR		szLabel[300];
 	int			nParentMenu[MAX_CUSTOM_MENU + 1];
 
-	CMenuDrawer& cMenuDrawer = GetEditWnd().GetMenuDrawer();
-	CFuncLookup& FuncLookup = m_pcEditDoc->m_cFuncLookup;
+	CMenuDrawer& cMenuDrawer = Frame().GetMenuDrawer();
+	const CFuncLookup& FuncLookup = m_pcEditDoc->m_cFuncLookup;
 
 	int nParamIndex = 0;
 	int *pNextParam = nParentMenu;
@@ -1790,8 +1727,8 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 		AddKeyHelpMenu(hMenu, KEYHELP_RMENU_TOP);
 	}
 
-	for( i = 0; i < GetDllShareData().m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nMenuIdx]; ++i ){
-		EFunctionCode code = GetDllShareData().m_Common.m_sCustomMenu.m_nCustMenuItemFuncArr[nMenuIdx][i];
+	for( i = 0; i < ViewSettings().m_sCustomMenu.m_nCustMenuItemNumArr[nMenuIdx]; ++i ){
+		EFunctionCode code = ViewSettings().m_sCustomMenu.m_nCustMenuItemFuncArr[nMenuIdx][i];
 		bool bAppend = false;
 		if( F_0 == code ){
 			// 2010.07.24 メニュー配列に入れる
@@ -1804,7 +1741,7 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 			}else{
 				nCustIdx = code - F_CUSTMENU_1 + 1;
 			}
-			bool bMenuLoop = !GetDllShareData().m_Common.m_sCustomMenu.m_bCustMenuPopupArr[nCustIdx];
+			bool bMenuLoop = !ViewSettings().m_sCustomMenu.m_bCustMenuPopupArr[nCustIdx];
 			if( !bMenuLoop ){
 				for(int k = 0; pNextParam[k] != 0; k++ ){
 					if( pNextParam[k] == code ){
@@ -1817,7 +1754,7 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 				WCHAR buf[ MAX_CUSTOM_MENU_NAME_LEN + 1 ];
 				LPCWSTR p = GetDocument()->m_cFuncLookup.Custmenu2Name( nCustIdx, buf, int(std::size(buf)) );
 				wchar_t keys[2];
-				keys[0] = GetDllShareData().m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nMenuIdx][i];
+				keys[0] = ViewSettings().m_sCustomMenu.m_nCustMenuItemKeyArr[nMenuIdx][i];
 				keys[1] = 0;
 				HMENU hMenuPopUp = ::CreatePopupMenu();
 				cMenuDrawer.MyAppendMenu( hMenu, MF_BYPOSITION | MF_STRING | MF_POPUP, (UINT_PTR)hMenuPopUp , p, keys );
@@ -1832,12 +1769,12 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 			FuncLookup.Funccode2Name( code, szLabel, 256 );
 			/* キー */
 			if( F_SPECIAL_FIRST <= code && code <= F_SPECIAL_LAST ){
-				GetEditWnd().InitMenu_Special( hMenu, code );
+				Frame().InitMenu_Special( hMenu, code );
 			}else{
 				wchar_t keys[2];
-				keys[0] = GetDllShareData().m_Common.m_sCustomMenu.m_nCustMenuItemKeyArr[nMenuIdx][i];
+				keys[0] = ViewSettings().m_sCustomMenu.m_nCustMenuItemKeyArr[nMenuIdx][i];
 				keys[1] = 0;
-				GetEditWnd().InitMenu_Function( hMenu, code, szLabel, keys );
+				Frame().InitMenu_Function( hMenu, code, szLabel, keys );
 			}
 		}
 	}
@@ -1852,19 +1789,20 @@ int	CEditView::CreatePopUpMenuSub( HMENU hMenu, int nMenuIdx, int* pParentMenus,
 		return -1;
 	}
 
+	const auto* const menuSettings = Frame().GetShareData();
 	int cMenuItems = ::GetMenuItemCount( hMenu );
 	for (int nPos = 0; nPos < cMenuItems; nPos++) {
 		EFunctionCode	id = (EFunctionCode)::GetMenuItemID(hMenu, nPos);
 		UINT		fuFlags;
 		/* 機能が利用可能か調べる */
 		//	Jan.  8, 2006 genta 機能が有効な場合には明示的に再設定しないようにする．
-		if( ! IsFuncEnable( GetDocument(), &GetDllShareData(), id ) ){
+		if( ! IsFuncEnable( GetDocument(), menuSettings, id ) ){
 			fuFlags = MF_BYCOMMAND | MF_GRAYED;
 			::EnableMenuItem(hMenu, id, fuFlags);
 		}
 
 		/* 機能がチェック状態か調べる */
-		if( IsFuncChecked( GetDocument(), &GetDllShareData(), id ) ){
+		if( IsFuncChecked( GetDocument(), menuSettings, id ) ){
 			fuFlags = MF_BYCOMMAND | MF_CHECKED;
 			::CheckMenuItem(hMenu, id, fuFlags);
 		}
@@ -1906,17 +1844,17 @@ void CEditView::OnChangeSetting()
 	MarkRenderDamage(editor::rendering::kEditViewDamageAll);
 	RECT		rc;
 
-	GetTextArea().SetTopYohaku(DpiScaleY(GetDllShareData().m_Common.m_sWindow.m_nRulerBottomSpace)); 		/* ルーラーとテキストの隙間 */
+	GetTextArea().SetTopYohaku(DpiScaleY(ViewSettings().m_sWindow.m_nRulerBottomSpace)); 		/* ルーラーとテキストの隙間 */
 	GetTextArea().SetAreaTop( GetTextArea().GetTopYohaku() );									/* 表示域の上端座標 */
 
 	// 文書種別更新
 	m_pTypeData = &m_pcEditDoc->m_cDocType.GetDocumentAttribute();
 
 	/* ルーラー表示 */
-	if( m_pTypeData->m_ColorInfoArr[COLORIDX_RULER].m_bDisp && !m_bMiniMap ){
-		GetTextArea().SetAreaTop(GetTextArea().GetAreaTop() + DpiScaleY(GetDllShareData().m_Common.m_sWindow.m_nRulerHeight));	/* ルーラー高さ */
+	if( m_pTypeData->Syntax().Colors()[COLORIDX_RULER].Visible() && !m_bMiniMap ){
+		GetTextArea().SetAreaTop(GetTextArea().GetAreaTop() + DpiScaleY(ViewSettings().m_sWindow.m_nRulerHeight));	/* ルーラー高さ */
 	}
-	GetTextArea().SetLeftYohaku(DpiScaleX(GetDllShareData().m_Common.m_sWindow.m_nLineNumRightSpace));
+	GetTextArea().SetLeftYohaku(DpiScaleX(ViewSettings().m_sWindow.m_nLineNumRightSpace));
 
 	/* フォントの変更 */
 	SetFont();
@@ -1929,17 +1867,17 @@ void CEditView::OnChangeSetting()
 	// AdjustScrollBars();
 
 	//	2007.09.30 genta 画面キャッシュ用CompatibleDCを用意する
-	UseCompatibleDC( GetDllShareData().m_Common.m_sWindow.m_bUseCompatibleBMP );
+	UseCompatibleDC( ViewSettings().m_sWindow.m_bUseCompatibleBMP );
 
 	/* ウィンドウサイズの変更処理 */
 	::GetClientRect( GetHwnd(), &rc );
 	OnSize( rc.right, rc.bottom );
 
 	/* フォントが変わった */
-	m_cTipWnd.ChangeFont( &(GetDllShareData().m_Common.m_sHelper.m_lf) );
+	m_cTipWnd.ChangeFont(ViewSettings().m_sHelper.m_lf);
 
 	/* 再描画 */
-	if( !GetEditWnd().m_pPrintPreview ){
+	if( !Frame().m_pPrintPreview ){
 		::InvalidateRect( GetHwnd(), nullptr, FALSE );
 	}
 	CTypeSupport cTextType(this, COLORIDX_TEXT);
@@ -1957,16 +1895,16 @@ void CEditView::CopyViewStatus( CEditView* pView ) const
 	}
 
 	// 入力状態
-	GetCaret().CopyCaretStatus(&pView->GetCaret());
+	GetCaret().CopyCaretStatus(pView->m_pcCaret.get());
 
 	// 選択状態
-	GetSelectionInfo().CopySelectStatus(&pView->GetSelectionInfo());
+	GetSelectionInfo().CopySelectStatus(&pView->m_cViewSelect);
 
 	/* 画面情報 */
-	GetTextArea().CopyTextAreaStatus(&pView->GetTextArea());
+	GetTextArea().CopyTextAreaStatus(pView->m_pcTextArea.get());
 
 	/* 表示方法 */
-	GetTextMetrics().CopyTextMetricsStatus(&pView->GetTextMetrics());
+	GetTextMetrics().CopyTextMetricsStatus(&pView->m_cTextMetrics);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -1979,21 +1917,21 @@ void CEditView::SplitBoxOnOff( BOOL bVert, BOOL bHorz, BOOL bSizeBox )
 	RECT	rc;
 	if( bVert ){
 		if( m_pcsbwVSplitBox == nullptr ){	/* 垂直分割ボックス */
-			m_pcsbwVSplitBox = new CSplitBoxWnd;
-			m_pcsbwVSplitBox->Create( G_AppInstance(), GetHwnd(), TRUE );
+			m_pcsbwVSplitBox = std::make_unique<CSplitBoxWnd>(*this, CSplitBoxWnd::Orientation::Vertical);
+			m_pcsbwVSplitBox->Create(G_AppInstance());
 		}
 	}
 	else{
-		SAFE_DELETE(m_pcsbwVSplitBox);	/* 垂直分割ボックス */
+		m_pcsbwVSplitBox.reset();	/* 垂直分割ボックス */
 	}
 	if( bHorz ){
 		if( m_pcsbwHSplitBox == nullptr ){	/* 水平分割ボックス */
-			m_pcsbwHSplitBox = new CSplitBoxWnd;
-			m_pcsbwHSplitBox->Create( G_AppInstance(), GetHwnd(), FALSE );
+			m_pcsbwHSplitBox = std::make_unique<CSplitBoxWnd>(*this, CSplitBoxWnd::Orientation::Horizontal);
+			m_pcsbwHSplitBox->Create(G_AppInstance());
 		}
 	}
 	else{
-		SAFE_DELETE(m_pcsbwHSplitBox);	/* 水平分割ボックス */
+		m_pcsbwHSplitBox.reset();	/* 水平分割ボックス */
 	}
 
 	if( bSizeBox ){
@@ -2038,10 +1976,8 @@ bool CEditView::GetSelectedData(
 	CLayoutInt		nLineNum;
 	CLogicInt		nIdxFrom;
 	CLogicInt		nIdxTo;
-	int				nRowNum;
 	int				nLineNumCols = 0;
 	wchar_t*		pszLineNum = nullptr;
-	const wchar_t*	pszSpaces = L"                    ";
 	const CLayout*	pcLayout;
 
 	/* 範囲選択がされていない */
@@ -2058,12 +1994,10 @@ bool CEditView::GetSelectedData(
 		pszLineNum = strLineNum.data();
 	}
 
-	CLayoutRect			rcSel;
 
 	if( GetSelectionInfo().IsBoxSelecting() ){	/* 矩形範囲選択中 */
 		/* 2点を対角とする矩形を求める */
-		TwoPointToRect(
-			&rcSel,
+		const auto rcSel = CLayoutRect::FromCorners(
 			GetSelectionInfo().GetSelectionRange().GetFrom(),	// 範囲選択開始
 			GetSelectionInfo().GetSelectionRange().GetTo()		// 範囲選択終了
 		);
@@ -2078,12 +2012,10 @@ bool CEditView::GetSelectedData(
 		auto nBufSize = int(wcslen(WCODE::CRLF)) * (Int)i;
 
 		// 実際の文字量。
-		pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( rcSel.top, &nLineLen, &pcLayout );
-		for(; i != CLayoutInt(0) && pcLayout != nullptr; i--, pcLayout = pcLayout->GetNextLayout())
+		pcLayout = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY(rcSel.top);
+		for(; i != CLayoutInt(0) && pcLayout != nullptr; --i, pcLayout = pcLayout->GetNextLayout())
 		{
-			pLine = pcLayout->GetPtr() + pcLayout->GetLogicOffset();
-			nLineLen = CLogicInt(pcLayout->GetLengthWithEOL());
-			if( nullptr != pLine )
+			if (pcLayout->GetPtr())
 			{
 				/* 指定された桁に対応する行のデータ内の位置を調べる */
 				nIdxFrom	= LineColumnToIndex( pcLayout, rcSel.left  );
@@ -2105,8 +2037,7 @@ bool CEditView::GetSelectedData(
 			return false;
 		}
 
-		bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
-		nRowNum = 0;
+		bool bExtEol = ViewSettings().m_sEdit.m_bEnableExtEol;
 		for( nLineNum = rcSel.top; nLineNum <= rcSel.bottom; ++nLineNum ){
 			pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( nLineNum, &nLineLen, &pcLayout );
 			if( nullptr != pLine ){
@@ -2123,7 +2054,6 @@ bool CEditView::GetSelectedData(
 					}
 				}
 			}
-			++nRowNum;
 			buffer->Append( WCODE::CRLF, 2 );
 			if( bLineOnly ){	/* 複数行選択の場合は先頭の行のみ */
 				break;
@@ -2215,6 +2145,7 @@ bool CEditView::GetSelectedData(
 			}
 			if( bWithLineNumber ){	/* 行番号を付与する */
 				auto lineNumLen = auto_sprintf( pszLineNum, L" %d:" , nLineNum + 1 );
+				constexpr wchar_t pszSpaces[] = L"                    ";
 				buffer->Append( pszSpaces, nLineNumCols - wcslen( pszLineNum ) );
 				buffer->Append( pszLineNum, (size_t)lineNumLen );
 			}
@@ -2302,11 +2233,9 @@ bool CEditView::GetSelectedDataOne( CNativeW& cmemBuf, int nMaxLen )
 	if( GetSelectionInfo().IsBoxSelecting() ){
 		// 矩形範囲選択(レイアウト処理)
 		const CLayout*	pcLayout;
-		CLayoutRect		rcSel;
 
 		// 2点を対角とする矩形を求める
-		TwoPointToRect(
-			&rcSel,
+		const auto rcSel = CLayoutRect::FromCorners(
 			GetSelectionInfo().GetSelectionRange().GetFrom(),	// 範囲選択開始
 			GetSelectionInfo().GetSelectionRange().GetTo()	// 範囲選択終了
 		);
@@ -2314,11 +2243,9 @@ bool CEditView::GetSelectedDataOne( CNativeW& cmemBuf, int nMaxLen )
 		pLine = m_pcEditDoc->m_cLayoutMgr.GetLineStr( rcSel.top, &nLineLen, &pcLayout );
 		if( nullptr != pLine && nullptr != pcLayout ){
 			nLineLen = pcLayout->GetLengthWithoutEOL();
-			if( nullptr != pLine ){
-				/* 指定された桁に対応する行のデータ内の位置を調べる */
-				nIdxFrom	= LineColumnToIndex( pcLayout, rcSel.left  );
-				nIdxTo		= LineColumnToIndex( pcLayout, rcSel.right );
-			}
+			/* 指定された桁に対応する行のデータ内の位置を調べる */
+			nIdxFrom	= LineColumnToIndex( pcLayout, rcSel.left  );
+			nIdxTo		= LineColumnToIndex( pcLayout, rcSel.right );
 			nSelectLen = nIdxTo - nIdxFrom;
 			if( 0 < nSelectLen ){
 				cmemBuf.AppendString(&pLine[nIdxFrom], t_min<int>(nMaxLen, t_min<int>(nSelectLen, nLineLen - nIdxFrom)));
@@ -2364,26 +2291,24 @@ int CEditView::IsCurrentPositionSelected(
 	if( !GetSelectionInfo().IsTextSelected() ){	/* テキストが選択されているか */
 		return -1;
 	}
-	CLayoutRect		rcSel;
 	CLayoutPoint	po;
 
 	/* 矩形範囲選択中か */
 	if( GetSelectionInfo().IsBoxSelecting() ){
 		/* 2点を対角とする矩形を求める */
-		TwoPointToRect(
-			&rcSel,
+		const auto selectionBounds = CLayoutRect::FromCorners(
 			GetSelectionInfo().GetSelectionRange().GetFrom(),	// 範囲選択開始
 			GetSelectionInfo().GetSelectionRange().GetTo()		// 範囲選択終了
 		);
-		++rcSel.bottom;
+		const bool dragging = IsDragSource();
+		const bool copying = dragging && ApiWrap::GetKeyState_Control();
+		// Include the last selected row. When dragging, exclude the start
+		// column for a copy and include the end column for a move.
+		const CLayoutRect rcSel{
+			selectionBounds.left + (copying ? 1 : 0), selectionBounds.top,
+			selectionBounds.right + (dragging && !copying ? 1 : 0), selectionBounds.bottom + 1
+		};
 		po = ptCaretPos;
-		if( IsDragSource() ){
-			if( ApiWrap::GetKeyState_Control() ){ /* Ctrlキーが押されていたか */
-				++rcSel.left;
-			}else{
-				++rcSel.right;
-			}
-		}
 		if( rcSel.PtInRect( po ) ){
 			return 0;
 		}
@@ -2511,7 +2436,7 @@ void CEditView::CopySelectedAllLines(
 		FALSE,
 		pszQuote, /* 引用符 */
 		bWithLineNumber, /* 行番号を付与する */
-		GetDllShareData().m_Common.m_sEdit.m_bAddCRLFWhenCopy /* 折り返し位置に改行記号を入れる */
+		ViewSettings().m_sEdit.m_bAddCRLFWhenCopy /* 折り返し位置に改行記号を入れる */
 	) ){
 		ErrorBeep();
 		return;
@@ -2593,16 +2518,16 @@ bool CEditView::MySetClipboardData( const WCHAR* pszText, size_t nTextLen, bool 
 */
 inline bool CEditView::IsDrawCursorVLinePos( int posX ){
 	return posX >= GetTextArea().GetAreaLeft() - 2	// 2010.08.10 ryoji テキストと行番号の隙間が半角文字幅より大きいと隙間位置にあるカーソルの縦線が描画される問題修正
-		&& posX >  GetTextArea().GetAreaLeft() - GetDllShareData().m_Common.m_sWindow.m_nLineNumRightSpace // 隙間(+1)がないときは線を引かない判定
+		&& posX >  GetTextArea().GetAreaLeft() - ViewSettings().m_sWindow.m_nLineNumRightSpace // 隙間(+1)がないときは線を引かない判定
 		&& posX <= GetTextArea().GetAreaRight();
 }
 
 /* カーソル行アンダーラインのON */
-void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnderLine )
+void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool disableUnderline )
 {
-	bool bUnderLine = m_pTypeData->m_ColorInfoArr[COLORIDX_UNDERLINE].m_bDisp;
-	bool bCursorVLine = m_pTypeData->m_ColorInfoArr[COLORIDX_CURSORVLINE].m_bDisp;
-	bool bCursorLineBg = m_pTypeData->m_ColorInfoArr[COLORIDX_CARETLINEBG].m_bDisp;
+	bool bUnderLine = m_pTypeData->Syntax().Colors()[COLORIDX_UNDERLINE].Visible();
+	bool bCursorVLine = m_pTypeData->Syntax().Colors()[COLORIDX_CURSORVLINE].Visible();
+	bool bCursorLineBg = m_pTypeData->Syntax().Colors()[COLORIDX_CARETLINEBG].Visible();
 	if( !bUnderLine && !bCursorVLine && !bCursorLineBg ){
 		return;
 	}
@@ -2627,20 +2552,21 @@ void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnder
 		m_nOldUnderLineYBg = m_nOldUnderLineY;
 		m_nOldUnderLineYHeight = GetTextMetrics().GetHankakuDy();
 		if( bDrawPaint ){
-			GetCaret().m_cUnderLine.Lock();
-			PAINTSTRUCT ps;
-			ps.rcPaint.left = 0;
-			ps.rcPaint.right = GetTextArea().GetAreaRight();
-			ps.rcPaint.top = GetTextArea().GenerateYPx(m_nOldUnderLineY);
-			ps.rcPaint.bottom = ps.rcPaint.top + m_nOldUnderLineYHeight;
+			{
+				const auto pause = GetCaret().PauseHighlights();
+				PAINTSTRUCT ps;
+				ps.rcPaint.left = 0;
+				ps.rcPaint.right = GetTextArea().GetAreaRight();
+				ps.rcPaint.top = GetTextArea().GenerateYPx(m_nOldUnderLineY);
+				ps.rcPaint.bottom = ps.rcPaint.top + m_nOldUnderLineYHeight;
 
-			// 描画
-			HDC hdc = this->GetDC();
-			OnPaint( hdc, &ps, FALSE );
-			this->ReleaseDC( hdc );
-			CommitGdiPaintBoundary();
+				// 描画
+				HDC hdc = this->GetDC();
+				OnPaint( hdc, &ps, FALSE );
+				this->ReleaseDC( hdc );
+				CommitGdiPaintBoundary();
 
-			GetCaret().m_cUnderLine.UnLock();
+			}
 		}
 	}
 
@@ -2657,7 +2583,7 @@ void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnder
 	 && IsDrawCursorVLinePos(nCursorVLineX)
 	 && m_bDoing_UndoRedo == false
 	 && !GetSelectionInfo().IsTextSelecting()
-	 && !DisalbeUnderLine
+	 && !disableUnderline
 	){
 		m_nOldCursorLineX = nCursorVLineX;
 		// カーソル位置縦線の描画
@@ -2665,12 +2591,12 @@ void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnder
 		HDC		hdc = ::GetDC( GetHwnd() );
 		{
 			CGraphics gr(hdc);
-			gr.SetPen( m_pTypeData->m_ColorInfoArr[COLORIDX_CURSORVLINE].m_sColorAttr.m_cTEXT );
+			gr.SetPen( m_pTypeData->Syntax().Colors()[COLORIDX_CURSORVLINE].Colors().Text() );
 			::MoveToEx( gr, m_nOldCursorLineX, GetTextArea().GetAreaTop(), nullptr );
 			::LineTo(   gr, m_nOldCursorLineX, GetTextArea().GetAreaBottom() );
 			int nBoldX = m_nOldCursorLineX - 1;
 			// 「太字」のときは2dotの線にする。その際カーソルに掛からないように左側を太くする
-			if( m_pTypeData->m_ColorInfoArr[COLORIDX_CURSORVLINE].m_sFontAttr.m_bBoldFont &&
+			if( m_pTypeData->Syntax().Colors()[COLORIDX_CURSORVLINE].Font().Bold() &&
 				IsDrawCursorVLinePos(nBoldX) ){
 				::MoveToEx( gr, nBoldX, GetTextArea().GetAreaTop(), nullptr );
 				::LineTo(   gr, nBoldX, GetTextArea().GetAreaBottom() );
@@ -2694,7 +2620,7 @@ void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnder
 	 && nUnderLineY >= GetTextArea().GetAreaTop()
 	 && m_bDoing_UndoRedo == false	/* アンドゥ・リドゥの実行中か */
 	 && !GetSelectionInfo().IsTextSelecting()
-	 && !DisalbeUnderLine
+	 && !disableUnderline
 	){
 		if( false == bCursorLineBgDraw || -1 == m_nOldUnderLineY ){
 			m_nOldUnderLineY = GetCaret().GetCaretLayoutPos().GetY2();
@@ -2707,7 +2633,7 @@ void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnder
 		HDC		hdc = ::GetDC( GetHwnd() );
 		{
 			CGraphics gr(hdc);
-			gr.SetPen( m_pTypeData->m_ColorInfoArr[COLORIDX_UNDERLINE].m_sColorAttr.m_cTEXT );
+			gr.SetPen( m_pTypeData->Syntax().Colors()[COLORIDX_UNDERLINE].Colors().Text() );
 			::MoveToEx(
 				gr,
 				GetTextArea().GetAreaLeft(),
@@ -2725,68 +2651,69 @@ void CEditView::CaretUnderLineON( bool bDraw, bool bDrawPaint, bool DisalbeUnder
 }
 
 /* カーソル行アンダーラインのOFF */
-void CEditView::CaretUnderLineOFF( bool bDraw, bool bDrawPaint, bool bResetFlag, bool DisalbeUnderLine )
+void CEditView::CaretUnderLineOFF(CaretHighlightErase options, bool disableUnderline)
 {
-	if( !m_pTypeData->m_ColorInfoArr[COLORIDX_UNDERLINE].m_bDisp &&
-			!m_pTypeData->m_ColorInfoArr[COLORIDX_CURSORVLINE].m_bDisp &&
-			!m_pTypeData->m_ColorInfoArr[COLORIDX_CARETLINEBG].m_bDisp ){
+	if( !m_pTypeData->Syntax().Colors()[COLORIDX_UNDERLINE].Visible() &&
+			!m_pTypeData->Syntax().Colors()[COLORIDX_CURSORVLINE].Visible() &&
+			!m_pTypeData->Syntax().Colors()[COLORIDX_CARETLINEBG].Visible() ){
 		return;
 	}
 	if( -1 != m_nOldUnderLineY ){
-		if( bDraw
+		if( options.draw
 		 && GetDrawSwitch()
 		 && m_nOldUnderLineY >= GetTextArea().GetViewTopLine()
 		 && !m_bDoing_UndoRedo	/* アンドゥ・リドゥの実行中か */
-		 && !GetCaret().m_cUnderLine.GetUnderLineDoNotOFF()	// アンダーラインを消去するか
+		 && !options.keepRow	// アンダーラインを消去するか
 		){
 			// -- -- カーソル行アンダーラインの消去（無理やり） -- -- //
 			int nUnderLineY; // client px
 			CLayoutYInt nY = m_nOldUnderLineY - GetTextArea().GetViewTopLine();
 			if( nY < 0 ){
 				nUnderLineY = -1;
-			}else if( GetTextArea().m_nViewRowNum < nY ){
+			}else if( GetTextArea().VisibleRows() < nY ){
 				nUnderLineY = GetTextArea().GetAreaBottom() + 1;
 			}else{
 				nUnderLineY = GetTextArea().GetAreaTop() + (Int)(nY) * GetTextMetrics().GetHankakuDy();
 			}
 
-			GetCaret().m_cUnderLine.Lock();
+			{
+				const auto pause = GetCaret().PauseHighlights();
 
-			PAINTSTRUCT ps;
-			ps.rcPaint.left = 0;
-			ps.rcPaint.right = GetTextArea().GetAreaRight();
-			int height;
-			if( bDrawPaint && m_nOldUnderLineYHeight != 0 ){
-				ps.rcPaint.top = nUnderLineY;
-				height = t_max(m_nOldUnderLineYHeight, m_nOldUnderLineYMargin + m_nOldUnderLineYHeightReal);
-			}else{
-				ps.rcPaint.top = nUnderLineY + m_nOldUnderLineYMargin;
-				height = m_nOldUnderLineYHeightReal;
+				PAINTSTRUCT ps;
+				ps.rcPaint.left = 0;
+				ps.rcPaint.right = GetTextArea().GetAreaRight();
+				int height;
+				if( options.repaint && m_nOldUnderLineYHeight != 0 ){
+					ps.rcPaint.top = nUnderLineY;
+					height = t_max(m_nOldUnderLineYHeight, m_nOldUnderLineYMargin + m_nOldUnderLineYHeightReal);
+				}else{
+					ps.rcPaint.top = nUnderLineY + m_nOldUnderLineYMargin;
+					height = m_nOldUnderLineYHeightReal;
+				}
+				ps.rcPaint.bottom = ps.rcPaint.top + height;
+
+				//	不本意ながら選択情報をバックアップ。
+	//			CLayoutRange sSelectBackup = GetSelectionInfo().GetSelectionRange();
+	//			GetSelectionInfo().ClearSelectionRange();
+
+				if( ps.rcPaint.bottom - ps.rcPaint.top ){
+					// 描画
+					HDC hdc = this->GetDC();
+					// 可能なら互換BMPからコピーして再作画
+					OnPaint( hdc, &ps, (ps.rcPaint.bottom - ps.rcPaint.top) == 1 );
+					this->ReleaseDC( hdc );
+					CommitGdiPaintBoundary();
+				}
+				m_nOldUnderLineYHeight = 0;
+
+				//	選択情報を復元
 			}
-			ps.rcPaint.bottom = ps.rcPaint.top + height;
 
-			//	不本意ながら選択情報をバックアップ。
-//			CLayoutRange sSelectBackup = GetSelectionInfo().GetSelectionRange();
-//			GetSelectionInfo().ClearSelectionRange();
-
-			if( ps.rcPaint.bottom - ps.rcPaint.top ){
-				// 描画
-				HDC hdc = this->GetDC();
-				// 可能なら互換BMPからコピーして再作画
-				OnPaint( hdc, &ps, (ps.rcPaint.bottom - ps.rcPaint.top) == 1 );
-				this->ReleaseDC( hdc );
-				CommitGdiPaintBoundary();
-			}
-			m_nOldUnderLineYHeight = 0;
-
-			//	選択情報を復元
-			GetCaret().m_cUnderLine.UnLock();
-
-			if( bDrawPaint ){
+			if( options.repaint ){
 				m_nOldUnderLineYBg = -1;
 			}
 		}
-		if( bResetFlag ){
+		if( options.reset ){
 			m_nOldUnderLineY = -1;
 		}
 		m_nOldUnderLineYHeightReal = 0;
@@ -2795,12 +2722,12 @@ void CEditView::CaretUnderLineOFF( bool bDraw, bool bDrawPaint, bool bResetFlag,
 	// From Here 2007.09.09 Moca 互換BMPによる画面バッファ
 	// カーソル位置縦線
 	if( -1 != m_nOldCursorLineX ){
-		if( bDraw
+		if( options.draw
 		 && GetDrawSwitch()
 		 && IsDrawCursorVLinePos( m_nOldCursorLineX )
 		 && m_bDoing_UndoRedo == false
-		 && !GetCaret().m_cUnderLine.GetVertLineDoNotOFF()	// カーソル位置縦線を消去するか
-		 && !DisalbeUnderLine
+		 && !options.keepColumn	// カーソル位置縦線を消去するか
+		 && !disableUnderline
 		){
 			PAINTSTRUCT ps;
 			ps.rcPaint.left = m_nOldCursorLineX - (m_nOldCursorVLineWidth - 1);
@@ -2808,15 +2735,16 @@ void CEditView::CaretUnderLineOFF( bool bDraw, bool bDrawPaint, bool bResetFlag,
 			ps.rcPaint.top = GetTextArea().GetAreaTop();
 			ps.rcPaint.bottom = GetTextArea().GetAreaBottom();
 			HDC hdc = ::GetDC( GetHwnd() );
-			GetCaret().m_cUnderLine.Lock();
-			//	不本意ながら選択情報をバックアップ。
-			CLayoutRange sSelectBackup = this->GetSelectionInfo().GetSelectionRange();
-			this->GetSelectionInfo().ClearSelectionRange();
-			// 可能なら互換BMPからコピーして再作画
-			OnPaint( hdc, &ps, TRUE );
-			//	選択情報を復元
-			this->GetSelectionInfo().ReplaceSelectionRange(sSelectBackup);
-			GetCaret().m_cUnderLine.UnLock();
+			{
+				const auto pause = GetCaret().PauseHighlights();
+				//	不本意ながら選択情報をバックアップ。
+				CLayoutRange sSelectBackup = this->GetSelectionInfo().GetSelectionRange();
+				this->GetSelectionInfo().ClearSelectionRange();
+				// 可能なら互換BMPからコピーして再作画
+				OnPaint( hdc, &ps, TRUE );
+				//	選択情報を復元
+				this->GetSelectionInfo().ReplaceSelectionRange(sSelectBackup);
+			}
 			ReleaseDC( hdc );
 			CommitGdiPaintBoundary();
 		}
@@ -2837,7 +2765,7 @@ void CEditView::CaretUnderLineOFF( bool bDraw, bool bDrawPaint, bool bResetFlag,
 */
 void CEditView::SendStatusMessage( const WCHAR* msg )
 {
-	GetEditWnd().SendStatusMessage( msg );
+	Frame().SendStatusMessage( msg );
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -2863,10 +2791,10 @@ void CEditView::SetInsMode(bool mode)
 
 void CEditView::RevealMiniMapForScroll()
 {
-	if( !m_bMiniMap || m_miniMapOptions.autohide != minimap::AutoHide::Scroll
+	if( !m_bMiniMap || m_miniMapOptions.AutoHideMode() != minimap::AutoHide::Scroll
 		|| GetHwnd() == nullptr ) return;
-	m_bMiniMapScrollVisible = true;
-	::SetTimer(GetHwnd(), IDT_MINIMAP_AUTOHIDE, 500, EditViewTimerProc);
+	m_bMiniMapScrollVisible = m_miniMapHideTimer.Arm(GetHwnd(), IDT_MINIMAP_AUTOHIDE, 500, EditViewTimerProc);
+	if( !m_bMiniMapScrollVisible ) m_miniMapHideTimer.Stop();
 	::InvalidateRect(GetHwnd(), nullptr, FALSE);
 }
 
@@ -2889,11 +2817,11 @@ void CEditView::OnAfterLoad([[maybe_unused]] const SLoadInfo& sLoadInfo)
 
 	OnChangeSetting();
 	GetCaret().MoveCursor( CLayoutPoint(0, 0), true );
-	GetCaret().m_nCaretPosX_Prev = CLayoutInt(0);
+	GetCaret().RememberColumn(CLayoutInt(0));
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 	//	2004.05.13 Moca 改行コードの設定内からここに移動
-	GetEditWnd().GetActiveView().GetCaret().ShowCaretPosInfo();
+	Frame().GetActiveView().GetCaret().ShowCaretPosInfo();
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -2918,7 +2846,7 @@ bool  CEditView::ShowKeywordHelp( POINT po, LPCWSTR pszHelp, [[maybe_unused]] LP
 	RECT		rcTipWin,
 				rcDesktop;
 
-	if( m_pTypeData->m_bUseKeyWordHelp ){ /* キーワードヘルプを使用する */
+	if( m_pTypeData->Help().UsesKeywordHelp() ){ /* キーワードヘルプを使用する */
 		if( m_bInMenuLoop == FALSE	&&	/* メニュー モーダル ループに入っていない */
 			0 != m_dwTipTimer			/* 辞書Tipを表示していない */
 		){
@@ -2927,7 +2855,7 @@ bool  CEditView::ShowKeywordHelp( POINT po, LPCWSTR pszHelp, [[maybe_unused]] LP
 			/* 既に検索済みか */
 			if( CNativeW::IsEqual( cmemCurText, m_cTipWnd.m_cKey ) ){
 				/* 該当するキーがなかった */
-				if( !m_cTipWnd.m_KeyWasHit ){
+				if( !m_cTipWnd.HasDictionaryHit() ){
 					return false;
 				}
 			}else{
@@ -3011,12 +2939,10 @@ bool CEditView::IsEmptyArea( CLayoutPoint ptFrom, CLayoutPoint ptTo, bool bSelec
 			nLineTo = nLineFrom;
 		}
 
-		const CLayout*	pcLayout;
-		CLayoutInt nLineLen;
-
 		result = true;
-		for( CLayoutInt nLineNum = nLineFrom; nLineNum <= nLineTo; nLineNum++ ){
-			if( (pcLayout = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY( nLineNum )) != nullptr ){
+		for( CLayoutInt nLineNum = nLineFrom; nLineNum <= nLineTo; ++nLineNum ){
+			if (const auto* pcLayout = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY(nLineNum)) {
+				CLayoutInt nLineLen;
 				// 指定位置に対応する行のデータ内の位置
 				LineColumnToIndex2( pcLayout, nColumnFrom, &nLineLen );
 				if( nLineLen == 0 ){	// 折り返しや改行コードより右の場合には nLineLen に行全体の表示桁数が入る
@@ -3033,25 +2959,10 @@ bool CEditView::IsEmptyArea( CLayoutPoint ptFrom, CLayoutPoint ptTo, bool bSelec
 /*! アンドゥバッファの処理 */
 void CEditView::SetUndoBuffer([[maybe_unused]] bool bPaintLineNumber)
 {
-	if( nullptr != m_cCommander.GetOpeBlk() && m_cCommander.GetOpeBlk()->Release() == 0 ){
-		if( 0 < m_cCommander.GetOpeBlk()->GetNum() ){	/* 操作の数を返す */
-			/* 操作の追加 */
-			GetDocument()->m_cDocEditor.m_cOpeBuf.AppendOpeBlk( m_cCommander.GetOpeBlk() );
-
-			// 2013.05.01 Moca 正確に変更行を表示するようになったので不要
-			//  if( bPaintLineNumber
-			//   &&	m_pcEditDoc->m_cDocEditor.m_cOpeBuf.GetCurrentPointer() == 1 )	// 全Undo状態からの変更か？	// 2009.03.26 ryoji
-			//  	Call_OnPaint( PAINT_LINENUMBER, false );	// 自ペインの行番号（変更行）表示を更新 ← 変更行のみの表示更新で済ませている場合があるため
-
-			if( !GetEditWnd().UpdateTextWrap() ){	// 折り返し方法関連の更新	// 2008.06.10 ryoji
-				if( 0 < m_cCommander.GetOpeBlk()->GetNum() - GetDocument()->m_cDocEditor.m_nOpeBlkRedawCount ){
-					GetEditWnd().RedrawAllViews( this );	//	他のペインの表示を更新
-				}
-			}
-		}
-		else{
-			delete m_cCommander.GetOpeBlk();
-		}
-		m_cCommander.SetOpeBlk(nullptr);
-	}
+	auto& editor = GetDocument()->m_cDocEditor;
+	const int count = editor.FinishOperation();
+	if (count == 0) return;
+	const bool repaint = count > editor.RedrawExclusions();
+	auto& window = Frame();
+	if (!window.UpdateTextWrap() && repaint) window.RedrawAllViews(this);
 }

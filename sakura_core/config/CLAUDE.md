@@ -92,8 +92,9 @@ Sakura INI serialization remains behind an adapter under `env/` until migrated.
   - `CWorkbenchRuntime` reports `WatchUnavailable` as the
     `settings.watch.workers` diagnostic and clears it on the next
     `FullRescan`.
-  - Worker creation goes through the `WorkerStarter` seam. Production leaves
-    it empty and uses `std::thread`; the tests inject a starter that throws
+  - Watch slots own their `std::jthread` until cancellation and join outside
+    the controller lock. The optional `PrepareWorker` test hook can reject
+    admission before creation. Tests inject a hook that throws
     `std::system_error` (`ConfigurationFileWatchController.*CannotStartItsWorkers*`
     and `*KeepsFailingToStartWorkers*`).
   - `CWorkspaceArtifactDocumentSourceController` already contained the same

@@ -185,12 +185,12 @@ ControlIpcFrame RequestFrame(const ControlSenpRpcRequest& request, std::uint64_t
 
 std::optional<ControlSenpRpcResponse> ReadResponse(const ControlIpcFrameDispatchResult& result)
 {
-	if (result.responseFrames.size() != 1) return {};
-	const auto& frame = result.responseFrames.front();
-	if (frame.header.kind != EControlIpcKind::SenpResponse) return {};
-	const auto fields = DecodeControlIpcFields(frame.payload);
-	if (fields.outcome != EControlIpcFieldDecodeOutcome::Decoded || fields.fields.size() != 1) return {};
-	return DecodeControlSenpRpcResponse(fields.fields.front().value);
+	if (result.ResponseFrames().size() != 1) return {};
+	const auto& frame = result.ResponseFrames().front();
+	if (frame.Header().Kind() != EControlIpcKind::SenpResponse) return {};
+	const auto fields = DecodeControlIpcFields(frame.Payload());
+	if (fields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded || fields.Fields().size() != 1) return {};
+	return DecodeControlSenpRpcResponse(fields.Fields().front().Value());
 }
 
 ControlSenpRpcRequest IssueGrant(ControlSenpRpcOwner owner = Owner())
@@ -305,11 +305,11 @@ TEST(ControlSenpBroker, IssuesConnectionBoundGrantAndAdmitsOneRead)
 	EXPECT_EQ(EControlSenpRpcStatus::Succeeded, started->Status());
 	ASSERT_EQ(1U, fixture.ToolExecutor()->Started().size());
 	const auto& scope = fixture.ToolExecutor()->Started().front().first;
-	EXPECT_EQ(fixture.Connection().sessionId, scope.SessionId());
-	EXPECT_EQ(fixture.Connection().clientProcessId, scope.ClientProcessId());
+	EXPECT_EQ(fixture.Connection().SessionId(), scope.SessionId());
+	EXPECT_EQ(fixture.Connection().ClientProcessId(), scope.ClientProcessId());
 	EXPECT_EQ(L"profile-1", scope.ProfileId());
-	EXPECT_EQ(L"sample.github", scope.Owner().extensionId);
-	EXPECT_EQ(7, scope.Owner().generation);
+	EXPECT_EQ(L"sample.github", scope.Owner().ExtensionId());
+	EXPECT_EQ(7, scope.Owner().Generation());
 	EXPECT_EQ(L"issues:open:1", fixture.ToolExecutor()->Started().front().second.ReadId());
 }
 
@@ -379,8 +379,8 @@ TEST(ControlSenpBroker, AttributesADeclaredWorkspaceToTheConnectionTheOsObserved
 	const auto& adoption = fixture.ToolExecutor()->Adopted().front();
 	// Taken from the pipe rather than from the request, so a declaration can
 	// only ever be attributed to the connection that actually made it.
-	EXPECT_EQ(fixture.Connection().sessionId, adoption.Connection().SessionId());
-	EXPECT_EQ(fixture.Connection().clientProcessId, adoption.Connection().ClientProcessId());
+	EXPECT_EQ(fixture.Connection().SessionId(), adoption.Connection().SessionId());
+	EXPECT_EQ(fixture.Connection().ClientProcessId(), adoption.Connection().ClientProcessId());
 	EXPECT_EQ(L"profile-1", adoption.ProfileId());
 	EXPECT_EQ(11, adoption.Workspace().Revision());
 	ASSERT_EQ(1U, adoption.Workspace().Folders().size());
@@ -416,8 +416,8 @@ TEST(ControlSenpBroker, WithdrawsTheDeclaredWorkspaceWhenTheConnectionEnds)
 	// A declaration outliving its connection would let a closed window keep
 	// deciding which repository the profile answers for.
 	ASSERT_EQ(1U, fixture.ToolExecutor()->Withdrawn().size());
-	EXPECT_EQ(fixture.Connection().sessionId, fixture.ToolExecutor()->Withdrawn().front().SessionId());
-	EXPECT_EQ(fixture.Connection().clientProcessId, fixture.ToolExecutor()->Withdrawn().front().ClientProcessId());
+	EXPECT_EQ(fixture.Connection().SessionId(), fixture.ToolExecutor()->Withdrawn().front().SessionId());
+	EXPECT_EQ(fixture.Connection().ClientProcessId(), fixture.ToolExecutor()->Withdrawn().front().ClientProcessId());
 
 	{
 		// A connection that declared nothing withdraws unconditionally too:
@@ -555,6 +555,8 @@ TEST(ControlSenpBroker, PollReturnsAnEmptySuccessUntilATerminalIsDrained)
 	EXPECT_EQ(EControlSenpRpcStatus::Succeeded, drained->Status());
 	ASSERT_TRUE(drained->HasCompletion());
 	EXPECT_EQ(L"issues:open:1", drained->Completion().readId);
+	ASSERT_EQ(2U, fixture.ToolExecutor()->Polled().size());
+	EXPECT_TRUE(fixture.ToolExecutor()->CancelledReads().empty());
 	EXPECT_EQ(LR"({"items":[]})", drained->Completion().data);
 }
 
@@ -612,8 +614,8 @@ TEST(ControlSenpBroker, DestroyingTheSessionCancelsItsExecutorScope)
 	// Teardown is by connection, exactly once, never once per minted scope.
 	const auto& cancelled = fixture.ToolExecutor()->CancelledConnections();
 	ASSERT_EQ(1U, cancelled.size());
-	EXPECT_EQ(fixture.Connection().sessionId, cancelled.front().SessionId());
-	EXPECT_EQ(fixture.Connection().clientProcessId, cancelled.front().ClientProcessId());
+	EXPECT_EQ(fixture.Connection().SessionId(), cancelled.front().SessionId());
+	EXPECT_EQ(fixture.Connection().ClientProcessId(), cancelled.front().ClientProcessId());
 	// Closing the session must also give the record back to the registry.
 	EXPECT_EQ(0U, fixture.Grants()->Size());
 }
@@ -656,8 +658,8 @@ TEST(ControlSenpBroker, RetireOwnerReleasesExactlyThatConnectionsScope)
 	// connection, never from anything the request could claim.
 	const auto& released = fixture.ToolExecutor()->ReleasedScopes();
 	ASSERT_EQ(1U, released.size());
-	EXPECT_EQ(fixture.Connection().sessionId, released.front().SessionId());
-	EXPECT_EQ(fixture.Connection().clientProcessId, released.front().ClientProcessId());
+	EXPECT_EQ(fixture.Connection().SessionId(), released.front().SessionId());
+	EXPECT_EQ(fixture.Connection().ClientProcessId(), released.front().ClientProcessId());
 	EXPECT_EQ(L"profile-1", released.front().ProfileId());
 	EXPECT_EQ(ToContributionOwner(Owner()), released.front().Owner());
 
@@ -730,20 +732,24 @@ TEST(ControlSenpBroker, RejectsAFrameThatIsNotAWellFormedSenpPayload)
 	auto session = fixture.Open();
 	ASSERT_NE(nullptr, session);
 
-	auto frame = RequestFrame(IssueGrant());
-	frame.payload.pop_back();
+	const auto valid = RequestFrame(IssueGrant());
+	auto truncated = valid.Payload();
+	truncated.pop_back();
+	const ControlIpcFrame frame{ valid.Header(), std::move(truncated) };
 	const auto result = session->HandleFrame(fixture.Connection(), frame);
-	ASSERT_EQ(1U, result.responseFrames.size());
-	EXPECT_EQ(EControlIpcKind::Error, result.responseFrames.front().header.kind);
-	const auto error = DecodeControlIpcError(result.responseFrames.front().payload);
+	ASSERT_EQ(1U, result.ResponseFrames().size());
+	EXPECT_EQ(EControlIpcKind::Error, result.ResponseFrames().front().Header().Kind());
+	const auto error = DecodeControlIpcError(result.ResponseFrames().front().Payload());
 	ASSERT_TRUE(error);
-	EXPECT_EQ(EControlIpcTerminalStatus::InvalidRequest, error->status);
+	EXPECT_EQ(EControlIpcTerminalStatus::InvalidRequest, error->Status());
 
-	ControlIpcFrame wrongTag = RequestFrame(IssueGrant(), 2);
-	wrongTag.payload[0] = static_cast<std::uint8_t>(EControlIpcFieldTag::ProfilePayload);
+	const auto second = RequestFrame(IssueGrant(), 2);
+	auto taggedPayload = second.Payload();
+	taggedPayload[0] = static_cast<std::uint8_t>(EControlIpcFieldTag::ProfilePayload);
+	const ControlIpcFrame wrongTag{ second.Header(), std::move(taggedPayload) };
 	const auto tagged = session->HandleFrame(fixture.Connection(), wrongTag);
-	ASSERT_EQ(1U, tagged.responseFrames.size());
-	EXPECT_EQ(EControlIpcKind::Error, tagged.responseFrames.front().header.kind);
+	ASSERT_EQ(1U, tagged.ResponseFrames().size());
+	EXPECT_EQ(EControlIpcKind::Error, tagged.ResponseFrames().front().Header().Kind());
 }
 
 TEST(ControlSenpBroker, RefusesToOpenASessionForAnUnobservedPeer)
@@ -911,8 +917,8 @@ TEST(ControlSenpBroker, DestroyedSessionCancelsItsWholeConnectionOnceAfterPrunin
 	// scopes that belong to it.
 	const auto& cancelled = fixture.ToolExecutor()->CancelledConnections();
 	ASSERT_EQ(1U, cancelled.size());
-	EXPECT_EQ(fixture.Connection().sessionId, cancelled.front().SessionId());
-	EXPECT_EQ(fixture.Connection().clientProcessId, cancelled.front().ClientProcessId());
+	EXPECT_EQ(fixture.Connection().SessionId(), cancelled.front().SessionId());
+	EXPECT_EQ(fixture.Connection().ClientProcessId(), cancelled.front().ClientProcessId());
 	EXPECT_EQ(0U, fixture.Grants()->Size());
 }
 

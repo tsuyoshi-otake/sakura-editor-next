@@ -24,6 +24,7 @@
 #include <string_view>
 
 #include "global.h"
+#include "cxx/WindowMessage.hpp"
 #include "util/design_template.h"
 #include "env/CShareData.h"
 
@@ -42,7 +43,7 @@ class CProcess : public TSingleInstance<CProcess> {
 public:
 	CProcess( HINSTANCE hInstance, LPCWSTR lpCmdLine );
 	DWORD Run();
-	virtual ~CProcess(){}
+	~CProcess() override = default;
 	virtual void RefreshString();
 
 	virtual std::filesystem::path GetIniFileName() const;
@@ -60,22 +61,26 @@ protected:
 	[[nodiscard]] virtual DWORD StartupFailureExitCode() const noexcept;
 
 protected:
-	void			SetMainWindow(HWND hwnd){ m_hWnd = hwnd; }
+	//! The window owner controls destruction. Run borrows the handle while
+	//! dispatch and exit callbacks can still use it as a dialog owner.
+	void SetMainWindow(cxx::WindowMessage::Handle hwnd) noexcept { m_hWnd = hwnd; }
 
 public:
 	HINSTANCE		GetProcessInstance() const{ return m_hInstance; }
 	CShareData&		GetShareData()   { return m_cShareData; }
-	HWND			GetMainWindow() const{ return m_hWnd; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetMainWindow() const noexcept { return m_hWnd; }
 
 	[[nodiscard]] const CShareData* GetShareDataPtr() const { return &m_cShareData; }
 	[[nodiscard]] virtual std::shared_ptr<terminal::CTerminalRuntimeService>
 		GetTerminalRuntimeService() const noexcept { return {}; }
 	[[nodiscard]] virtual std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService>
 		GetTerminalLaunchProfiles() const noexcept { return {}; }
+	//! Ask this editor process to start an independently bound project window.
+	[[nodiscard]] virtual bool OpenRemoteProjectWindow(std::wstring, std::string) { return false; }
 
 private:
 	HINSTANCE	m_hInstance;
-	HWND		m_hWnd = nullptr;
+	cxx::WindowMessage::Handle m_hWnd = nullptr;
 	CShareData		m_cShareData;
 };
 

@@ -46,10 +46,6 @@ public:
 			m_ptDrawOrigin.y + (Int)m_ptDrawLayout.y * m_nDy
 		);
 	}
-	int GetCharWidth() const
-	{
-		return m_nDx;
-	}
 	int GetCharHeight() const
 	{
 		return m_nDy;
@@ -64,7 +60,6 @@ public:
 
 	//取得
 	CLayoutInt GetDrawCol() const{ return m_ptDrawLayout.x; }
-	CLayoutInt GetDrawLine() const{ return m_ptDrawLayout.y; }
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                     テキスト参照位置                        //

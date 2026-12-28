@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#include "remote/identity/RemoteIdentity.h"
+#include "workbench/projects/RemoteProjectCatalogIdentity.h"
 #include <sakura/uri/UriIdentity.h>
 
 #include <cstddef>
@@ -28,12 +28,7 @@ enum class ERecentlyOpenedWorkspaceKind : std::uint8_t {
 	Workspace,
 };
 
-struct RecentlyOpenedWorkspaceEntry final {
-	ERecentlyOpenedWorkspaceKind kind = ERecentlyOpenedWorkspaceKind::Folder;
-	platform::uri::Uri uri;
-	std::optional<std::wstring> label;
-	std::optional<remote::RemoteProjectIdentity> remoteIdentity;
-};
+using RecentlyOpenedWorkspaceEntry = project_catalog::SavedWorkspaceEntry<ERecentlyOpenedWorkspaceKind>;
 
 enum class ERecentlyOpenedWorkspaceOutcome : std::uint8_t {
 	Succeeded,
@@ -42,8 +37,8 @@ enum class ERecentlyOpenedWorkspaceOutcome : std::uint8_t {
 };
 
 struct RecentlyOpenedWorkspaceResult final {
-	ERecentlyOpenedWorkspaceOutcome outcome = ERecentlyOpenedWorkspaceOutcome::Failed;
-	std::string diagnostic;
+	const ERecentlyOpenedWorkspaceOutcome outcome = ERecentlyOpenedWorkspaceOutcome::Failed;
+	const std::string diagnostic;
 };
 
 enum class ERecentlyOpenedWorkspaceStoreLoadStatus : std::uint8_t {
@@ -54,9 +49,9 @@ enum class ERecentlyOpenedWorkspaceStoreLoadStatus : std::uint8_t {
 };
 
 struct RecentlyOpenedWorkspaceStoreLoadResult final {
-	ERecentlyOpenedWorkspaceStoreLoadStatus status = ERecentlyOpenedWorkspaceStoreLoadStatus::Failed;
-	std::optional<std::string> payload;
-	std::string diagnostic;
+	const ERecentlyOpenedWorkspaceStoreLoadStatus status = ERecentlyOpenedWorkspaceStoreLoadStatus::Failed;
+	const std::optional<std::string> payload;
+	const std::string diagnostic;
 };
 
 enum class ERecentlyOpenedWorkspaceStoreSaveStatus : std::uint8_t {
@@ -67,8 +62,8 @@ enum class ERecentlyOpenedWorkspaceStoreSaveStatus : std::uint8_t {
 };
 
 struct RecentlyOpenedWorkspaceStoreSaveResult final {
-	ERecentlyOpenedWorkspaceStoreSaveStatus status = ERecentlyOpenedWorkspaceStoreSaveStatus::Failed;
-	std::string diagnostic;
+	const ERecentlyOpenedWorkspaceStoreSaveStatus status = ERecentlyOpenedWorkspaceStoreSaveStatus::Failed;
+	const std::string diagnostic;
 };
 
 //! Durable I/O is composed outside the workbench.  Implementers are control-process

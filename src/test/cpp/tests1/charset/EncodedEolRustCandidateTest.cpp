@@ -6,6 +6,7 @@
 
 #include "pch.h"
 
+#include <iterator>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,30 @@ namespace {
 
 using namespace encoded_eol_corpus;
 namespace rust_candidate = document_codec::rust_candidate;
+
+static_assert(!std::is_default_constructible_v<rust_candidate::EolRecord>);
+static_assert(!std::is_default_constructible_v<rust_candidate::EolScan>);
+static_assert(!std::is_default_constructible_v<rust_candidate::EolResult>);
+
+TEST(DocumentCodecOutput, EolResultOwnsTheCompletedRecordBuffer)
+{
+	std::vector<rust_candidate::EolRecord> records;
+	records.emplace_back(4, 2, EEolType::line_feed);
+	const auto* storage = records.data();
+	const rust_candidate::EolResult result(std::move(records), 8);
+	ASSERT_TRUE(result);
+	EXPECT_EQ(SakuraDocumentCodecStatus::Ok, result.status);
+	ASSERT_EQ(1u, result.scan->records.size());
+	EXPECT_EQ(storage, result.scan->records.data());
+	EXPECT_EQ(4u, result.scan->records[0].byteOffset);
+	EXPECT_EQ(2u, result.scan->records[0].byteWidth);
+	EXPECT_EQ(EEolType::line_feed, result.scan->records[0].kind);
+	EXPECT_EQ(8u, result.scan->finishByteOffset);
+
+	const rust_candidate::EolResult failed(SakuraDocumentCodecStatus::InvalidArgument);
+	EXPECT_FALSE(failed);
+	EXPECT_EQ(SakuraDocumentCodecStatus::InvalidArgument, failed.status);
+}
 
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 
@@ -151,9 +177,9 @@ std::vector<Record> ToRecords(const rust_candidate::EolScan& scan)
 {
 	std::vector<Record> records;
 	records.reserve(scan.records.size());
-	for (const auto& record : scan.records) {
-		records.push_back({static_cast<std::size_t>(record.byteOffset), static_cast<std::size_t>(record.byteWidth), record.kind});
-	}
+	std::ranges::transform(scan.records, std::back_inserter(records), [](const auto& record) {
+		return Record{ static_cast<std::size_t>(record.byteOffset), static_cast<std::size_t>(record.byteWidth), record.kind };
+	});
 	return records;
 }
 
@@ -272,9 +298,8 @@ TEST(EncodedEolRustCandidate, GeneratedImagesAtThePartitionThresholdMatchTheProd
 					SCOPED_TRACE(testing::Message() << "threads=" << threadCount);
 					std::vector<Record> replay;
 					for (const auto& range : PlanPartitions(scanner, size, threadCount)) {
-						for (const auto& record : CandidateRange(format, extendedEol, image.data(), range.begin, range.end)) {
-							replay.push_back(record);
-						}
+						std::ranges::copy(CandidateRange(format, extendedEol, image.data(), range.begin, range.end),
+							std::back_inserter(replay));
 					}
 					ExpectSameRecords(single, replay);
 				}

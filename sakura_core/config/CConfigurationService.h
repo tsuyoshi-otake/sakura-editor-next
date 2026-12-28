@@ -17,7 +17,7 @@ namespace config {
 //! ReplaceSource only after they have produced a complete valid model.
 class CConfigurationService final : public IConfigurationService {
 public:
-	explicit CConfigurationService(std::vector<ConfigurationDescriptor> descriptors);
+	explicit CConfigurationService(const std::vector<ConfigurationDescriptor>& descriptors);
 	~CConfigurationService() override;
 
 	CConfigurationService(const CConfigurationService&) = delete;
@@ -29,7 +29,7 @@ public:
 	ConfigurationResult Update(const ConfigurationUpdate& request) override;
 	ConfigurationResult ReplaceSource(const ConfigurationReplaceSource& request) override;
 	ConfigurationBatchResult ReplaceSources(const ConfigurationReplaceSources& request) override;
-	ConfigurationSubscription Subscribe(ConfigurationListener listener) override;
+	[[nodiscard]] ConfigurationSubscription ObserveChanges(ConfigurationListener listener) override;
 
 	// Implementation state is declared here so the translation unit can keep
 	// helpers independent of the public service API.

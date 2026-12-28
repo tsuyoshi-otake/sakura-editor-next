@@ -13,6 +13,7 @@
 #pragma once
 
 #include "macro/CWSHIfObj.h"
+#include "plugin/CPlugin.h"
 #include "_os/OleTypes.h"
 #include "util/ole_convert.h"
 
@@ -36,28 +37,28 @@ class CPluginIfObj : public CWSHIfObj {
 
 	// コンストラクタ
 public:
-	CPluginIfObj( CPlugin& cPlugin )
+	CPluginIfObj(CPlugin& cPlugin, PlugId index)
 		: CWSHIfObj( L"Plugin", false )
 		, m_cPlugin( cPlugin )
+		, m_nPlugIndex(index)
 	{
 	}
 
 	// デストラクタ
 public:
-	~CPluginIfObj(){}
+	~CPluginIfObj() override = default;
 
 	// 操作
 public:
-	void SetPlugIndex(int nIndex) { m_nPlugIndex = nIndex; }
 	// 実装
 public:
 	//コマンド情報を取得する
-	MacroFuncInfoArray GetMacroCommandInfo() const
+	MacroFuncInfoArray GetMacroCommandInfo() const override
 	{
 		return m_MacroFuncInfoCommandArr;
 	}
 	//関数情報を取得する
-	MacroFuncInfoArray GetMacroFuncInfo() const
+	MacroFuncInfoArray GetMacroFuncInfo() const override
 	{
 		return m_MacroFuncInfoArr;
 	}
@@ -94,8 +95,7 @@ public:
 				if (!cProfile.IOProfileData( sSection.c_str(), sKey.c_str(), sValue )
 					&& LOWORD(ID) == F_PL_GETOPTION ) {
 					// 設定されていなければデフォルトを取得 
-					CPluginOption::ArrayIter it;
-					for (it = m_cPlugin.m_options.cbegin(); it != m_cPlugin.m_options.cend(); it++) {
+					for (CPluginOption::ArrayIter it = m_cPlugin.m_options.cbegin(); it != m_cPlugin.m_options.cend(); ++it) {
 						std::wstring sSectionTmp;
 						std::wstring sKeyTmp;
 						(*it)->GetKey(&sSectionTmp, &sKeyTmp);
@@ -122,7 +122,7 @@ public:
 				int num;
 				if(variant_to_int( Arguments[0], num ) == false) return false;
 				if( 0 < num && num < MAX_PLUG_STRING ){
-					std::wstring& str = m_cPlugin.m_aStrings[num];
+					const std::wstring& str = m_cPlugin.m_aStrings[num];
 					SysString S(str.c_str(), str.size());
 					Wrap(&Result)->Receive(S);
 				}else if( 0 == num ){
@@ -159,8 +159,14 @@ public:
 			break;
 		case F_PL_ADDCOMMAND:			//コマンドを追加する
 			{
-				int id = m_cPlugin.AddCommand( Arguments[0], Arguments[1], Arguments[2], true );
-				GetEditWnd().RegisterPluginCommand( id );
+				if (!View) return false;
+				auto& frame = View->Frame();
+				// AddCommand accepts omitted handler, label and icon arguments.
+				const auto argument = [&](int index) {
+					return Arguments && index < ArgSize ? Arguments[index] : nullptr;
+				};
+				const int id = m_cPlugin.AddCommand(argument(0), argument(1), argument(2), true);
+				frame.RegisterPluginCommand(id);
 			}
 			break;
 
@@ -176,11 +182,11 @@ private:
 	CPlugin& m_cPlugin;
 	static MacroFuncInfo m_MacroFuncInfoCommandArr[];	// コマンド情報(戻り値なし)
 	static MacroFuncInfo m_MacroFuncInfoArr[];	// 関数情報(戻り値あり)
-	int m_nPlugIndex;	//実行中プラグの番号
+	const PlugId m_nPlugIndex;	//実行中プラグの番号
 };
 
 //コマンド情報
-MacroFuncInfo CPluginIfObj::m_MacroFuncInfoCommandArr[] = 
+inline MacroFuncInfo CPluginIfObj::m_MacroFuncInfoCommandArr[] =
 {
 	//ID									関数名					引数										戻り値の型	m_pszData
 	{EFunctionCode(F_PL_SETOPTION),			L"SetOption",			{VT_BSTR, VT_BSTR, VT_VARIANT, VT_EMPTY},	VT_EMPTY,	nullptr }, //オプションファイルに値を書く
@@ -190,7 +196,7 @@ MacroFuncInfo CPluginIfObj::m_MacroFuncInfoCommandArr[] =
 };
 
 //関数情報
-MacroFuncInfo CPluginIfObj::m_MacroFuncInfoArr[] = 
+inline MacroFuncInfo CPluginIfObj::m_MacroFuncInfoArr[] =
 {
 	//ID									関数名					引数										戻り値の型	m_pszData
 	{EFunctionCode(F_PL_GETPLUGINDIR),		L"GetPluginDir",		{VT_EMPTY, VT_EMPTY, VT_EMPTY, VT_EMPTY},	VT_BSTR,	nullptr }, //プラグインフォルダーパスを取得する

@@ -24,40 +24,40 @@ enum class LocalDebugState : std::uint8_t { Idle, Starting, Running, Paused, Sto
 
 struct LocalDebugSessionInfo {
 	std::uint64_t id{};
-	std::wstring name;
+	std::wstring name{};
 	LocalDebugState state{ LocalDebugState::Idle };
 };
 
 struct LocalDebugFrame {
 	std::int64_t id{};
-	std::wstring name;
-	std::wstring path;
+	std::wstring name{};
+	std::wstring path{};
 	int line{}; // One-based, zero when no source is available.
 };
 
 struct LocalDebugVariable {
-	std::wstring scope;
-	std::wstring name;
-	std::wstring value;
+	std::wstring scope{};
+	std::wstring name{};
+	std::wstring value{};
 };
 
 struct LocalDebugBreakpoint {
-	std::wstring path;
+	std::wstring path{};
 	int line{};
 	bool verified{};
 };
 
 struct LocalDebugSnapshot {
-	std::vector<LocalDebugSessionInfo> sessions;
+	std::vector<LocalDebugSessionInfo> sessions{};
 	std::uint64_t activeSessionId{};
 	LocalDebugState state{ LocalDebugState::Idle };
-	std::wstring diagnostic;
-	std::vector<LocalDebugBreakpoint> breakpoints;
-	std::vector<LocalDebugFrame> frames;
+	std::wstring diagnostic{};
+	std::vector<LocalDebugBreakpoint> breakpoints{};
+	std::vector<LocalDebugFrame> frames{};
 	std::int64_t activeFrameId{ -1 };
-	std::vector<LocalDebugVariable> variables;
-	std::wstring transcript;
-	std::vector<std::wstring> history;
+	std::vector<LocalDebugVariable> variables{};
+	std::wstring transcript{};
+	std::vector<std::wstring> history{};
 	std::size_t pendingEvaluations{};
 };
 

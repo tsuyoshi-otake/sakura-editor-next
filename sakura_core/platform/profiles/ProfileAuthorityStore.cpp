@@ -8,9 +8,11 @@
 #include "StdAfx.h"
 
 #include "platform/profiles/ProfileAuthorityStore.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <sakura/controlipc/ProfileAuthorityIdentity.h>
 
 #if defined(_WIN32)
+#include "cxx/FileHandle.hpp"
 #include <sakura/security/CurrentUserSecurityAttributes.h>
 
 #include <Aclapi.h>
@@ -109,12 +111,10 @@ constexpr wchar_t kLockFileName[] = L"profile-authority.lock";
 	return payload + std::string(kRecordChecksumPrefix) + PayloadChecksum(payload) + '\n';
 }
 
-struct ParsedRecord {
-	ProfileAuthorityProfileId profileId;
-	std::uint64_t generation = 0;
-};
-
-[[nodiscard]] ProfileAuthorityStoreStatus ParseRecord(std::string_view bytes, ParsedRecord& parsed)
+// Both outputs are installed only after schema, identity, generation and
+// checksum have been checked against the same input.
+[[nodiscard]] ProfileAuthorityStoreStatus ParseRecord(std::string_view bytes,
+	ProfileAuthorityProfileId& validatedId, std::uint64_t& validatedGeneration)
 {
 	if (bytes.size() > kMaximumRecordBytes) return ProfileAuthorityStoreStatus::RecordTooLarge;
 	if (!IsValidUtf8(bytes)) return ProfileAuthorityStoreStatus::InvalidUtf8;
@@ -135,7 +135,7 @@ struct ParsedRecord {
 	if (!lines[1].starts_with(kRecordIdPrefix) || !lines[2].starts_with(kRecordGenerationPrefix)
 		|| !lines[3].starts_with(kRecordChecksumPrefix)) return ProfileAuthorityStoreStatus::CorruptRecord;
 
-	const auto profileId = std::string(lines[1].substr(kRecordIdPrefix.size()));
+	auto profileId = std::string(lines[1].substr(kRecordIdPrefix.size()));
 	const auto generationText = lines[2].substr(kRecordGenerationPrefix.size());
 	if (!IsCanonicalProfileAuthorityId(profileId) || generationText.empty() || generationText.front() == '0') return ProfileAuthorityStoreStatus::CorruptRecord;
 	std::uint64_t generation = 0;
@@ -149,7 +149,8 @@ struct ParsedRecord {
 	}) || checksum != PayloadChecksum(CanonicalPayload(profileId, generation))) {
 		return ProfileAuthorityStoreStatus::CorruptRecord;
 	}
-	parsed = { std::move(profileId), generation };
+	validatedId = std::move(profileId);
+	validatedGeneration = generation;
 	return ProfileAuthorityStoreStatus::Succeeded;
 }
 
@@ -178,23 +179,15 @@ struct ParsedRecord {
 	return {};
 }
 
-[[nodiscard]] ProfileAuthorityResult Failure(ProfileAuthorityStoreStatus status)
-{
-	return { status, {}, 0, DiagnosticFor(status) };
-}
-
 #if defined(_WIN32)
 
 class Win32ProfileAuthorityStoreLock final : public IProfileAuthorityStoreLock {
+	using File = cxx::ResourceHolder<&::CloseHandle>;
 public:
-	explicit Win32ProfileAuthorityStoreLock(HANDLE handle) noexcept : m_handle(handle) {}
-	~Win32ProfileAuthorityStoreLock() override
-	{
-		if (m_handle != INVALID_HANDLE_VALUE) ::CloseHandle(m_handle);
-	}
+	explicit Win32ProfileAuthorityStoreLock(File file) noexcept : m_file(std::move(file)) {}
 
 private:
-	HANDLE m_handle = INVALID_HANDLE_VALUE;
+	File m_file;
 };
 
 [[nodiscard]] bool WriteAll(HANDLE file, std::string_view bytes) noexcept
@@ -285,14 +278,11 @@ public:
 		platform::security::CurrentUserSecurityAttributes security;
 		std::wstring ignoredDiagnostic;
 		if (!security.Initialize(ignoredDiagnostic)) return ProfileAuthorityStoreStatus::SecurityFailed;
-		const HANDLE handle = ::CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC, 0,
-			security.Attributes(), OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
-		if (handle == INVALID_HANDLE_VALUE) return ProfileAuthorityStoreStatus::LockUnavailable;
-		if (!RestrictHandleToCurrentUser(handle, security)) {
-			::CloseHandle(handle);
-			return ProfileAuthorityStoreStatus::SecurityFailed;
-		}
-		lock = std::make_unique<Win32ProfileAuthorityStoreLock>(handle);
+		auto handle = cxx::AdoptFileHandle(::CreateFileW(lockPath.c_str(), GENERIC_READ | GENERIC_WRITE | WRITE_DAC, 0,
+			security.Attributes(), OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr));
+		if (!handle) return ProfileAuthorityStoreStatus::LockUnavailable;
+		if (!RestrictHandleToCurrentUser(handle.get(), security)) return ProfileAuthorityStoreStatus::SecurityFailed;
+		lock = std::make_unique<Win32ProfileAuthorityStoreLock>(std::move(handle));
 		return ProfileAuthorityStoreStatus::Succeeded;
 	}
 
@@ -303,20 +293,19 @@ public:
 	{
 		bytes.clear();
 		exists = false;
-		const HANDLE file = ::CreateFileW(recordPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-		if (file == INVALID_HANDLE_VALUE) {
+		const auto file = cxx::AdoptFileHandle(::CreateFileW(recordPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+		if (!file) {
 			return ::GetLastError() == ERROR_FILE_NOT_FOUND ? ProfileAuthorityStoreStatus::Succeeded : ProfileAuthorityStoreStatus::RecordReadFailed;
 		}
-		struct HandleCloser final { HANDLE handle; ~HandleCloser() { ::CloseHandle(handle); } } closer{ file };
 		LARGE_INTEGER size{};
-		if (!::GetFileSizeEx(file, &size) || size.QuadPart < 0) return ProfileAuthorityStoreStatus::RecordReadFailed;
+		if (!::GetFileSizeEx(file.get(), &size) || size.QuadPart < 0) return ProfileAuthorityStoreStatus::RecordReadFailed;
 		if (static_cast<unsigned long long>(size.QuadPart) > kMaximumRecordBytes) return ProfileAuthorityStoreStatus::RecordTooLarge;
 		bytes.resize(static_cast<std::size_t>(size.QuadPart));
 		std::size_t offset = 0;
 		while (offset < bytes.size()) {
 			DWORD read = 0;
-			if (!::ReadFile(file, bytes.data() + offset, static_cast<DWORD>(bytes.size() - offset), &read, nullptr)) return ProfileAuthorityStoreStatus::RecordReadFailed;
+			if (!::ReadFile(file.get(), bytes.data() + offset, static_cast<DWORD>(bytes.size() - offset), &read, nullptr)) return ProfileAuthorityStoreStatus::RecordReadFailed;
 			if (read == 0) return ProfileAuthorityStoreStatus::CorruptRecord;
 			offset += read;
 		}
@@ -357,12 +346,12 @@ public:
 			std::wstring randomSuffix;
 			if (!HexEncodeRandom({}, randomSuffix)) return ProfileAuthorityStoreStatus::RandomFailed;
 			const std::filesystem::path temporaryPath = parent / (std::wstring(kRecordFileName) + L".tmp." + randomSuffix);
-			const HANDLE temporary = ::CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0, security.Attributes(), CREATE_NEW,
-				FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_WRITE_THROUGH, nullptr);
-			if (temporary == INVALID_HANDLE_VALUE) continue;
-			const bool wrote = WriteAll(temporary, bytes);
-			const bool flushed = wrote && ::FlushFileBuffers(temporary) != FALSE;
-			::CloseHandle(temporary);
+			auto temporary = cxx::AdoptFileHandle(::CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0,
+				security.Attributes(), CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_WRITE_THROUGH, nullptr));
+			if (!temporary) continue;
+			const bool wrote = WriteAll(temporary.get(), bytes);
+			const bool flushed = wrote && ::FlushFileBuffers(temporary.get()) != FALSE;
+			temporary.reset(nullptr); // Deny-sharing must end before replacement or cleanup.
 			if (!wrote) {
 				(void)::DeleteFileW(temporaryPath.c_str());
 				return ProfileAuthorityStoreStatus::WriteFailed;
@@ -414,10 +403,18 @@ ProfileAuthorityStore::ProfileAuthorityStore(
 {
 }
 
+ProfileAuthorityResult ProfileAuthorityStore::Failure(ProfileAuthorityStoreStatus status)
+{
+	return platform::foundation::CallbackBoundary::Invoke(
+		[&] { return ProfileAuthorityResult(status, DiagnosticFor(status)); },
+		[&]() noexcept { return ProfileAuthorityResult(status, {}); });
+}
+
 ProfileAuthorityResult ProfileAuthorityStore::Acquire(std::wstring_view legacyProfileAlias,
 	ProfileAuthorityPreCommitCheck preCommitCheck)
 {
-	try {
+	// Backend and pre-commit exceptions unwind the exclusive lock before failure is reported.
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> ProfileAuthorityResult {
 		if (m_profileDirectory.empty() || !m_backend || !IsValidUtf16(legacyProfileAlias)) {
 			return Failure(ProfileAuthorityStoreStatus::InvalidArgument);
 		}
@@ -436,33 +433,30 @@ ProfileAuthorityResult ProfileAuthorityStore::Acquire(std::wstring_view legacyPr
 		const auto readStatus = m_backend->ReadRecord(metadataDirectory / kRecordFileName, bytes, exists);
 		if (readStatus != ProfileAuthorityStoreStatus::Succeeded) return Failure(readStatus);
 
-		ParsedRecord record;
-		const bool existingIdentity = exists;
+		ProfileAuthorityProfileId id;
+		std::uint64_t generation = 1;
 		if (exists) {
-			const auto parseStatus = ParseRecord(bytes, record);
+			const auto parseStatus = ParseRecord(bytes, id, generation);
 			if (parseStatus != ProfileAuthorityStoreStatus::Succeeded) return Failure(parseStatus);
-			if (record.generation == (std::numeric_limits<std::uint64_t>::max)()) return Failure(ProfileAuthorityStoreStatus::GenerationOverflow);
-			++record.generation;
+			if (generation == (std::numeric_limits<std::uint64_t>::max)()) return Failure(ProfileAuthorityStoreStatus::GenerationOverflow);
+			++generation;
 		}
 		else {
-			const auto randomStatus = m_backend->GenerateOpaqueProfileId(record.profileId);
-			if (randomStatus != ProfileAuthorityStoreStatus::Succeeded || !IsCanonicalProfileAuthorityId(record.profileId)) {
+			const auto randomStatus = m_backend->GenerateOpaqueProfileId(id);
+			if (randomStatus != ProfileAuthorityStoreStatus::Succeeded || !IsCanonicalProfileAuthorityId(id)) {
 				return Failure(randomStatus == ProfileAuthorityStoreStatus::Succeeded ? ProfileAuthorityStoreStatus::RandomFailed : randomStatus);
 			}
-			record.generation = 1;
 		}
-		if (preCommitCheck && !preCommitCheck({ record.profileId, record.generation, existingIdentity })) {
+		ProfileAuthorityCandidate candidate(std::move(id), generation, exists);
+		if (preCommitCheck && !preCommitCheck(candidate)) {
 			return Failure(ProfileAuthorityStoreStatus::PreCommitRejected);
 		}
 
 		const auto writeStatus = m_backend->WriteRecordAtomically(
-			metadataDirectory / kRecordFileName, SerializeRecord(record.profileId, record.generation));
+			metadataDirectory / kRecordFileName, SerializeRecord(candidate.ProfileId(), candidate.AuthorityGeneration()));
 		if (writeStatus != ProfileAuthorityStoreStatus::Succeeded) return Failure(writeStatus);
-		return { ProfileAuthorityStoreStatus::Succeeded, std::move(record.profileId), record.generation, {} };
-	}
-	catch (...) {
-		return Failure(ProfileAuthorityStoreStatus::UnexpectedFailure);
-	}
+		return { std::move(candidate.m_id), candidate.AuthorityGeneration() };
+	}, [] { return Failure(ProfileAuthorityStoreStatus::UnexpectedFailure); });
 }
 
 } // namespace platform::profiles

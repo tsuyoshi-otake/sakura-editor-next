@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -12,19 +12,32 @@
 #include <string_view>
 #include <vector>
 
-#include "theme/CColorThemeRegistry.h"
+#include "theme/CThemeService.h"
 
 namespace theme {
 
-//! One token's resolved style, or `matched == false` when no rule in the
-//! theme's `tokenColors` applied to the given scope path at all (the caller's
-//! existing coarse-category fallback should be used in that case, exactly as
-//! `CColorThemeRegistry::ProjectSyntaxPalette` already falls back today).
-struct ScopeColorMatch final {
-	std::optional<ThemeColor> foreground;
-	std::optional<ThemeColor> background;
-	std::wstring fontStyle;
-	bool matched = false;
+//! A match owns its colors and pins any raw font style. Selecting another
+//! theme can release the original rule set immediately after Resolve returns.
+class ScopeColorMatch final {
+public:
+	ScopeColorMatch() = default;
+	explicit ScopeColorMatch(const ThemeTokenColorRule& rule) noexcept
+		: m_foreground(rule.Foreground()), m_background(rule.Background()),
+		  m_fontStyle(rule.m_fontStyle), m_matched(true) {}
+
+	[[nodiscard]] bool Matched() const noexcept { return m_matched; }
+	[[nodiscard]] const std::optional<ThemeColor>& Foreground() const noexcept { return m_foreground; }
+	[[nodiscard]] const std::optional<ThemeColor>& Background() const noexcept { return m_background; }
+	[[nodiscard]] std::wstring_view FontStyle() const noexcept
+	{
+		return m_fontStyle ? std::wstring_view(*m_fontStyle) : std::wstring_view{};
+	}
+
+private:
+	std::optional<ThemeColor> m_foreground;
+	std::optional<ThemeColor> m_background;
+	std::shared_ptr<const std::wstring> m_fontStyle;
+	bool m_matched = false;
 };
 
 //! Resolves one TextMate scope path (as produced by a grammar tokenizer, e.g.
@@ -59,9 +72,8 @@ struct ScopeColorMatch final {
 //!   uninterpreted; turning it into typed flags is the caller's job, exactly
 //!   as `theme/CLAUDE.md` already calls out italics as unsupported today.
 //!
-//! No production caller wires this resolver's output into rendering yet —
-//! see `textmate/CLAUDE.md`; this type exists to define the boundary stage 4
-//! of the TextMate grammar engine work requires, not to complete the wiring.
+//! CEditView applies the match after category fallback. Selection and
+//! search colors retain precedence over the resolved token.
 class TextMateScopeColorResolver final {
 public:
 	TextMateScopeColorResolver() = delete;

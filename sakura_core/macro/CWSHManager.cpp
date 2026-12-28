@@ -23,13 +23,12 @@
 #include "util/os.h"
 #include "macro/CMacroFactory.h"
 
-static void MacroError(BSTR Description, BSTR Source, void *Data)
+static void MacroError(BSTR Description, BSTR Source, const CEditView& view)
 {
-	CEditView *View = reinterpret_cast<CEditView*>(Data);
-	MessageBox(View->GetHwnd(), Description, Source, MB_ICONERROR);
+	MessageBox(view.GetHwnd(), Description, Source, MB_ICONERROR);
 }
 
-CWSHMacroManager::CWSHMacroManager(std::wstring const AEngineName) : m_EngineName(AEngineName)
+CWSHMacroManager::CWSHMacroManager(std::wstring_view engineName) : m_EngineName(engineName)
 {
 }
 
@@ -45,22 +44,36 @@ CWSHMacroManager::~CWSHMacroManager()
 */
 bool CWSHMacroManager::ExecKeyMacro(CEditView *EditView, int flags) const
 {
-	auto Engine = std::make_unique<CWSHClient>(m_EngineName.c_str(), MacroError, EditView);
-	bool bRet = false;
-	if(Engine->m_Valid)
-	{
-		//インターフェースオブジェクトの登録
-		CWSHIfObj* objEditor = new CEditorIfObj();
-		objEditor->ReadyMethods( EditView, flags );
-		Engine->AddInterfaceObject( objEditor );
-		for( CWSHIfObj::ListIter it = m_Params.begin(); it != m_Params.end(); it++ ) {
-			(*it)->ReadyMethods( EditView, flags );
-			Engine->AddInterfaceObject(*it);
-		}
+	return EditView && Execute(*EditView, flags, nullptr, {});
+}
 
-		bRet = Engine->Execute(m_Source);
+bool CWSHMacroManager::ExecPlugin(
+	CEditView& view, int flags, CWSHIfObj& plugin, const CWSHIfObj::List& params) const
+{
+	return InvokeInView(view, [&] { return Execute(view, flags, &plugin, params); });
+}
+
+bool CWSHMacroManager::Execute(
+	CEditView& view, int flags, CWSHIfObj* plugin, const CWSHIfObj::List& params) const
+{
+	CWSHClient engine(m_EngineName.c_str(), MacroError, view);
+	if (!engine.IsValid()) return false;
+
+	// Connect before preparing methods so a reentrant call cannot mutate an
+	// interface that still belongs to its caller. The engine unwinds partial
+	// registration on failure, independent of whether this script is cached.
+	const auto connect = [&](CWSHIfObj* object) {
+		if (!engine.AddInterfaceObject(object)) return false;
+		object->ReadyMethods(flags);
+		return true;
+	};
+	auto editor = CWSHIfObj::to_com_pointer(std::make_unique<CEditorIfObj>());
+	if (!connect(static_cast<CEditorIfObj*>(editor.GetInterfacePtr()))) return false;
+	if (plugin && !connect(plugin)) return false;
+	for (auto* parameter : params) {
+		if (!connect(parameter)) return false;
 	}
-	return bRet;
+	return engine.Execute(m_Source);
 }
 
 /*!
@@ -97,44 +110,24 @@ BOOL CWSHMacroManager::LoadKeyMacroStr([[maybe_unused]] HINSTANCE hInstance, con
 	return TRUE;
 }
 
-CMacroManagerBase* CWSHMacroManager::Creator(const WCHAR* FileExt)
+std::unique_ptr<CMacroManagerBase> CWSHMacroManager::Creator(const WCHAR* FileExt)
 {
-	WCHAR FileExtWithDot[1024], FileType[1024], EngineName[1024]; //1024を超えたら後は知りません
-	
-	wcscpy( FileExtWithDot, L"." );
-	wcscat( FileExtWithDot, FileExt );
+	return CreateForExtension(FileExt);
+}
 
-	if(ReadRegistry(HKEY_CLASSES_ROOT, FileExtWithDot, nullptr, FileType, 1024))
-	{
-		::wcsncat_s(FileType, L"\\ScriptEngine", _TRUNCATE);
-		if(ReadRegistry(HKEY_CLASSES_ROOT, FileType, nullptr, EngineName, 1024))
-		{
-			return new CWSHMacroManager(EngineName);
-		}
-	}
-	return nullptr;
+std::unique_ptr<CWSHMacroManager> CWSHMacroManager::CreateForExtension(const WCHAR* extension)
+{
+	if (!extension || !*extension) return nullptr;
+	const auto key = std::wstring(L".") + extension;
+	WCHAR fileType[1024]{}, engineName[1024]{};
+	if (!ReadRegistry(HKEY_CLASSES_ROOT, key.c_str(), nullptr, fileType, std::size(fileType))) return nullptr;
+	const auto engineKey = std::wstring(fileType) + L"\\ScriptEngine";
+	if (!ReadRegistry(HKEY_CLASSES_ROOT, engineKey.c_str(), nullptr, engineName, std::size(engineName))) return nullptr;
+	return std::make_unique<CWSHMacroManager>(engineName);
 }
 
 void CWSHMacroManager::declare()
 {
 	//暫定
 	CMacroFactory::getInstance()->RegisterCreator(Creator);
-}
-
-//インターフェースオブジェクトを追加する
-void CWSHMacroManager::AddParam( CWSHIfObj* param )
-{
-	m_Params.push_back( param );
-}
-
-//インターフェースオブジェクト達を追加する
-void CWSHMacroManager::AddParam( CWSHIfObj::List& params )
-{
-	m_Params.insert( m_Params.end(), params.begin(), params.end() );
-}
-
-//インターフェースオブジェクトを削除する
-void CWSHMacroManager::ClearParam()
-{
-	m_Params.clear();
 }

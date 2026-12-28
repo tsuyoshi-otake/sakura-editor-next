@@ -37,21 +37,41 @@ enum class EMarkerSortOrder : std::uint8_t {
 
 //! 0 始まり UTF-16 のキャレット位置。upstream の Position(1-based) と比較順序は同一。
 struct MarkerNavigationPosition final {
-	std::uint32_t line{};
-	std::uint32_t column{};
+	const std::uint32_t line{};
+	const std::uint32_t column{};
 
-	[[nodiscard]] bool operator==(const MarkerNavigationPosition&) const noexcept = default;
+	[[nodiscard]] bool AtOrBefore(std::uint32_t otherLine, std::uint32_t otherColumn) const noexcept
+	{
+		return line < otherLine || (line == otherLine && column <= otherColumn);
+	}
+	[[nodiscard]] bool IsAt(std::uint32_t otherLine, std::uint32_t otherColumn) const noexcept
+	{
+		return line == otherLine && column == otherColumn;
+	}
 };
 
 //! ナビゲーション走査用に平坦化した 1 マーカー。upstream `IMarker` 相当。
-struct MarkerNavigationMarker final {
-	//! upstream `resource.toString()`。フィルタ・ソートのキー。
-	std::wstring resourceUri;
-	MarkerRange range;
-	EMarkerSeverity severity{ EMarkerSeverity::Error };
-	std::wstring message;
+class MarkerNavigationMarker final {
+public:
+	MarkerNavigationMarker(std::wstring resource, MarkerRange location, EMarkerSeverity severity, std::wstring message)
+		: m_resourceUri(std::move(resource)), m_range(location), m_severity(severity), m_message(std::move(message)) {}
 
-	[[nodiscard]] bool operator==(const MarkerNavigationMarker&) const noexcept = default;
+	//! Canonical resource spelling is significant for sorting and content changes.
+	[[nodiscard]] const std::wstring& ResourceUri() const noexcept { return m_resourceUri; }
+	[[nodiscard]] const MarkerRange& Range() const noexcept { return m_range; }
+	[[nodiscard]] EMarkerSeverity Severity() const noexcept { return m_severity; }
+	[[nodiscard]] const std::wstring& Message() const noexcept { return m_message; }
+	[[nodiscard]] bool SameContent(const MarkerNavigationMarker& other) const noexcept
+	{
+		return m_resourceUri == other.m_resourceUri && m_range == other.m_range
+			&& m_severity == other.m_severity && m_message == other.m_message;
+	}
+
+private:
+	std::wstring m_resourceUri;
+	MarkerRange m_range;
+	EMarkerSeverity m_severity;
+	std::wstring m_message;
 };
 
 //! upstream Range.containsPosition: 両端を含む位置包含判定。
@@ -84,11 +104,11 @@ public:
 
 	//! upstream `MarkerCoordinate`: marker index, 1-based ordinal, total。
 	struct MarkerCoordinate final {
-		std::size_t markerIndex{};
-		std::size_t ordinal{};
-		std::size_t total{};
-
-		[[nodiscard]] bool operator==(const MarkerCoordinate&) const noexcept = default;
+		MarkerCoordinate(std::size_t index, std::size_t count) noexcept
+			: markerIndex(index), ordinal(index + 1), total(count) {}
+		const std::size_t markerIndex;
+		const std::size_t ordinal;
+		const std::size_t total;
 	};
 
 	//! `markers` は未ソートでよい。内部で upstream 順に並べる。

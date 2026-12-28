@@ -7,77 +7,67 @@
 */
 #include "StdAfx.h"
 #include "CTsvModeInfo.h"
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include "doc/logic/CDocLine.h"
 #include "doc/logic/CDocLineMgr.h"
 
 // タブ位置を再計算する
-void CTsvModeInfo::CalcTabLength(CDocLineMgr* cDocLineMgr)
+void CTsvModeInfo::Rebuild(int mode, const CDocLineMgr* lines)
 {
-	int i;
-	unsigned int ui;
-
-	m_tabLength.clear();
-	if (m_nTsvMode == TSV_MODE_NONE) return;
-
-	CLogicInt nLine;
-	CLogicInt nLineNum = cDocLineMgr->GetLineCount();
-	wchar_t delimiter = m_nTsvMode == TSV_MODE_TSV ? L'\t' : L',';
-
-	for (nLine = CLogicInt(0); nLine < nLineNum; nLine++) {
-		CDocLine* cDocLine = cDocLineMgr->GetLine(nLine);
-
-		int nLineLen;
-		int nCharChars;
-		int nField = 0;
-		int nFieldWidth = 0;
-		LPCWSTR pcLine = cDocLine->GetDocLineStrWithEOL(&nLineLen);
-		for (i = 0; i < nLineLen; ) {
-			if (WCODE::IsLineDelimiter(pcLine[i], true)) break;
-			if (pcLine[i] == delimiter) {
-				if (nField == m_tabLength.size()) {
-					m_tabLength.push_back(nFieldWidth);
-				} else if (m_tabLength[nField] < nFieldWidth) {
-					m_tabLength[nField] = nFieldWidth;
+	// Compute locally so an interrupted rebuild cannot expose half of a table.
+	std::vector<int> stops;
+	if (mode != TSV_MODE_NONE && lines) {
+		const wchar_t separator = mode == TSV_MODE_TSV ? L'\t' : L',';
+		const auto bounded = [](std::int64_t width) {
+			return static_cast<int>((std::min<std::int64_t>)(width, (std::numeric_limits<int>::max)()));
+		};
+		const auto lineCount = lines->GetLineCount();
+		for (CLogicInt index(0); index < lineCount; ++index) {
+			const auto* line = lines->GetLine(index);
+			int length;
+			const auto* text = line->GetDocLineStrWithEOL(&length);
+			std::size_t field = 0;
+			std::int64_t width = 0;
+			const auto finishField = [&] {
+				if (field == stops.size()) stops.push_back(bounded(width));
+				else stops[field] = (std::max)(stops[field], bounded(width));
+				++field;
+				width = 0;
+			};
+			for (int i = 0; i < length;) {
+				if (WCODE::IsLineDelimiter(text[i], true)) break;
+				if (text[i] == separator) {
+					finishField();
+					++i;
+				} else {
+					if (text[i] == WCODE::TAB) ++width;
+					else width += static_cast<int>(CNativeW::GetKetaOfChar(text, length, i));
+					i += CNativeW::GetSizeOfChar(text, length, i);
 				}
-				nField++;
-				nFieldWidth = 0;
-				i++;
-				continue;
 			}
-			if( pcLine[i] != WCODE::TAB ){
-				CKetaXInt nKeta = CNativeW::GetKetaOfChar(pcLine, nLineLen, i);
-				nFieldWidth += Int(nKeta);
-			} else {
-				nFieldWidth++;
-			}
-			nCharChars = CNativeW::GetSizeOfChar( pcLine, nLineLen, i );
-			i += nCharChars;
+			finishField();
 		}
-		if (nField == m_tabLength.size()) {
-			m_tabLength.push_back(nFieldWidth);
-		} else if (m_tabLength[nField] < nFieldWidth) {
-			m_tabLength[nField] = nFieldWidth;
-			nField++;
-		}
-	}
 
-	for (ui = 0; ui<m_tabLength.size(); ui++) {
-		if (ui == 0) {
-			m_tabLength[0] += 2;
-		} else {
-			m_tabLength[ui] += m_tabLength[ui-1] + 2;
+		std::int64_t position = 0;
+		for (auto& stop : stops) {
+			position += static_cast<std::int64_t>(stop) + 2;
+			stop = bounded(position);
 		}
 	}
+	m_tabLength.swap(stops);
+	m_nTsvMode = mode;
 }
 
-// 指定したレイアウト位置のタブ幅を取得（折り返しは考慮しない）
-CLayoutInt CTsvModeInfo::GetActualTabLength(CLayoutInt pos, CLayoutInt px) const
+// Stops are nondecreasing. A position exactly on a stop advances to the next
+// one, with a two-column fallback beyond the final field.
+CLayoutInt CTsvModeInfo::GetActualTabLength(CLayoutInt pos) const
 {
-	unsigned int i;
-	for (i = 0; i < m_tabLength.size(); i++) {
-		if (pos < m_tabLength[i] * px) {
-			return CLayoutInt(m_tabLength[i] * px) - pos;
-		}
-	}
-	return CLayoutInt(px*2);
+	const auto pixels = static_cast<std::int64_t>(Int(m_nMaxCharLayoutX));
+	const auto current = static_cast<std::int64_t>(Int(pos));
+	const auto next = std::upper_bound(m_tabLength.begin(), m_tabLength.end(), current,
+		[pixels](std::int64_t x, int stop) { return x < stop * pixels; });
+	const auto width = next == m_tabLength.end() ? pixels * 2 : *next * pixels - current;
+	return CLayoutInt(static_cast<int>((std::min<std::int64_t>)(width, (std::numeric_limits<int>::max)())));
 }

@@ -1299,19 +1299,19 @@ Bridge を terminal runtime より先に止めるため、shutdown 中に外部 
 
 ### 20.1 G0: authority extraction without visible behavior change
 
-Current [`TerminalTabManager`](../sakura_core/terminal/window/TerminalTabManager.h) API を transitional adapter として残す。
+Current [`TerminalTabManager`](../sakura_core/terminal/presentation/TerminalTabManager.h) API を transitional adapter として残す。
 
 1. `Impl::Tab` の session/model/parser/input/protocol state を `TerminalInstance` へ移す。
 2. `TerminalTabManager` は order、active selection、legacy forwarding、snapshot projectionだけを持つ。
-3. [`CTerminalWnd`](../sakura_core/terminal/window/CTerminalWnd.h) の raw model/input bindingを generation付き projection leaseへ置換する。
-4. [`CTerminalTool`](../sakura_core/terminal/window/CTerminalTool.h) は runtime service を注入され、session factory/launch resolver の default ownership を失う。
+3. [`CTerminalWnd`](../sakura_core/terminal/presentation/CTerminalWnd.h) の raw model/input bindingを generation付き projection leaseへ置換する。
+4. [`CTerminalTool`](../sakura_core/terminal/presentation/CTerminalTool.h) は runtime service を注入され、session factory/launch resolver の default ownership を失う。
 5. [`CWorkbenchRuntime`](../sakura_core/workbench/CWorkbenchRuntime.h) が service を所有し、Ready 中だけ accessor/borrowed interface を公開する。
 6. [`CNormalProcess`](../sakura_core/_main/CNormalProcess.cpp) が session factory、launch policy、UI executor を一度だけ composition する。
 7. [`TaskTerminalSessionFactory`](../sakura_core/workbench/tasks/TaskTerminalSessionFactory.h) を authority-backed adapter にし、Task が `CTerminalSession` を直接所有しないようにする。
 
 ### 20.2 G1: topology and bounded read/write
 
-- 既存 [`TerminalPaneLayout`](../sakura_core/terminal/window/TerminalPaneLayout.h) から HWND-free logical split state を `terminal/runtime` へ移し、window layer に geometry projection を残す。
+- 既存 [`TerminalPaneLayout`](../sakura_core/terminal/presentation/TerminalPaneLayout.h) から HWND-free logical split state を `terminal/runtime` へ移し、window layer に geometry projection を残す。
 - `TerminalModel` に scrollback ordinal/content revision hook を追加する。rendererの dirty-row consumptionと capture journal updateを同じ drain transactionから配信し、片方が情報を奪わないようにする。
 - `TerminalRenderMapping` の row extraction rule を reusable pure functionへ分離し、selection/captureで同じ grapheme/continuation handlingを使う。
 - `TerminalLaunchOptions` に explicit child environment と process identity authorizer seam を追加する。

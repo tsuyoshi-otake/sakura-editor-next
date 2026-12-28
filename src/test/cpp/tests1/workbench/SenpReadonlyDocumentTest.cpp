@@ -1,6 +1,11 @@
 ﻿/*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "MessageDeadline.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
 #include <gtest/gtest.h>
 #include "workbench/editor/SenpReadonlyDocumentView.h"
 #include "workbench/editor/SenpEditorSurfaceSwitcher.h"
@@ -14,6 +19,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace workbench::editor::tests {
@@ -32,18 +38,18 @@ Published Document(std::int64_t revision = 1) {
 	} };
 }
 bool PumpUntil(const std::function<bool()>& predicate, DWORD timeout = 5000) {
-	const auto deadline = ::GetTickCount64() + timeout;
-	while (!predicate() && ::GetTickCount64() < deadline) {
-		(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+	::tests1::MessageDeadline deadline(timeout);
+	if (!deadline.Valid()) return false;
+	while (!predicate() && deadline.Wait(10)) {
 		MSG message{};
 		for (int i = 0; i < 1000 && ::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
 			::TranslateMessage(&message); ::DispatchMessageW(&message);
 		}
 	}
-	return predicate();
+	return deadline.Valid() && predicate();
 }
 std::wstring ResourceText(UINT id) { return std::wstring(CSelectLang::LoadStringW(id)); }
-std::wstring WindowText(HWND window) {
+std::wstring WindowText(cxx::WindowMessage::Handle window) {
 	wchar_t text[1024]{}; ::GetWindowTextW(window, text, 1024); return text;
 }
 class SenpReadonlyDocument : public testing::Test {
@@ -51,21 +57,28 @@ protected:
 	EditorCoreService core;
 	editor::SenpReadonlyWorkbench inputs{ core };
 	SenpReadonlyOpenResult opened{ inputs.Open(Input().scope, Input().resourceId, Input().title) };
-	Model model{ *inputs.Find(opened.inputId) };
-	HWND parent{};
+	std::optional<Model> model;
+	cxx::ResourceHolder<&::DestroyWindow> parent;
 	std::unique_ptr<SenpReadonlyDocumentView> view;
 	std::unique_ptr<SenpEditorSurfaceSwitcher> switcher;
 	HRESULT apartment{ E_FAIL };
 	bool probeDone{};
+	bool probeFailed{};
 	std::int64_t probeRevision{ 1 };
 	unsigned int probeDpi{}, probeTheme{ 3 };
-	HBRUSH probeBrush{};
+	cxx::ResourceHolder<&::DeleteObject, HBRUSH> probeBrush;
+	void SetUp() override {
+		ASSERT_EQ(SenpReadonlyStatus::Succeeded, opened.status);
+		const auto* input = inputs.Find(opened.InputId());
+		ASSERT_NE(nullptr, input);
+		model.emplace(*input);
+	}
 	void TearDown() override {
 		if (switcher) { switcher->Close(); switcher.reset(); }
 		if (view) { view->Close(); view.reset(); }
-		EXPECT_TRUE(PumpUntil([] { return markdown::MarkdownPreviewWorkerRetirement::Instance().ReservedOrPendingCount() == 0; }));
-		if (parent) ::DestroyWindow(parent);
-		if (probeBrush) ::DeleteObject(probeBrush);
+		EXPECT_TRUE(PumpUntil([] { return markdown::MarkdownPreviewWorkerRetirement::ReservedOrPendingCount() == 0; }));
+		parent.reset(nullptr);
+		probeBrush.reset(nullptr);
 		EXPECT_EQ(SenpReadonlyStatus::Succeeded, inputs.Shutdown());
 		if (SUCCEEDED(apartment)) ::CoUninitialize();
 	}
@@ -76,21 +89,21 @@ protected:
 		ASSERT_TRUE(::InitCommonControlsEx(&controls));
 		parent = ::CreateWindowExW(0, L"STATIC", L"SENP native document verification", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			80, 80, 720, 540, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(nullptr, parent);
-		view = std::make_unique<SenpReadonlyDocumentView>(model, 700296);
+		ASSERT_NE(nullptr, parent.get());
+		view = std::make_unique<SenpReadonlyDocumentView>(*model, 700296);
 		ASSERT_TRUE(view->Create(parent));
 		switcher = std::make_unique<SenpEditorSurfaceSwitcher>(inputs, parent);
-		ASSERT_TRUE(switcher->Bind(opened.inputId, view->Window(), view->FocusWindow()));
+		ASSERT_TRUE(switcher->Bind(opened.InputId(), { view->Window(), view->FocusWindow() }));
 		LOGFONT font{}; wcscpy_s(font.lfFaceName, L"Consolas");
 		view->SetStyle(theme::CThemeService::PaletteFor(theme::ThemeMode::Dark), font, 96);
 		ASSERT_EQ(SenpSurfaceProjection::Empty, switcher->Layout({ 0, 0, 660, 440 }));
-		ASSERT_EQ(SenpSurfaceProjection::Applied, switcher->Show(opened.inputId, false));
+		ASSERT_EQ(SenpSurfaceProjection::Applied, switcher->Show(opened.InputId(), false));
 		::ShowWindow(parent, SW_SHOW); ::UpdateWindow(parent);
 		ASSERT_TRUE(PumpUntil([&] { return view->State() == SenpDocumentViewState::Prepared; }));
 	}
 	void Publish(Published document = Document(), Context context = Request()) {
-		ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(context).result);
-		ASSERT_EQ(SenpDocumentResult::Accepted, model.Apply(context, std::move(document)).result);
+		ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(context).result);
+		ASSERT_EQ(SenpDocumentResult::Accepted, model->Apply(context, std::move(document)).result);
 		if (view) {
 			ASSERT_TRUE(view->Sync());
 			ASSERT_TRUE(PumpUntil([&] { return view->State() != SenpDocumentViewState::Preparing; }));
@@ -101,15 +114,19 @@ protected:
 		std::uint64_t hash = 2166136261;
 		for (const auto value : { static_cast<std::uint64_t>(viewport.scrollPosition), view->PreparedGeneration(),
 			static_cast<std::uint64_t>(viewport.renderedLines), static_cast<std::uint64_t>(::IsWindowVisible(view->Window())) }) hash = (hash ^ value) * 16777619;
-		for (const auto value : WindowText(view->FocusWindow())) hash = (hash ^ value) * 16777619;
-		for (const auto value : view->SelectedText()) hash = (hash ^ value) * 16777619;
+		const auto& focusText = WindowText(view->FocusWindow());
+		hash = std::accumulate(focusText.begin(), focusText.end(), hash,
+			[](std::uint64_t current, wchar_t ch) { return (current ^ ch) * 16777619; });
+		const auto& selectedText = view->SelectedText();
+		hash = std::accumulate(selectedText.begin(), selectedText.end(), hash,
+			[](std::uint64_t current, wchar_t ch) { return (current ^ ch) * 16777619; });
 		for (auto child = ::GetWindow(view->Window(), GW_CHILD); child; child = ::GetWindow(child, GW_HWNDNEXT)) {
 			wchar_t name[64]{}; ::GetClassNameW(child, name, 64);
 			if (::lstrcmpiW(name, L"Edit") == 0) hash = (hash ^ ::IsWindowVisible(child)) * 16777619;
 		}
 		return static_cast<LRESULT>((hash & 0x7fffffffffffffff) | 1);
 	}
-	static LRESULT CALLBACK ProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR context) {
+	static LRESULT CALLBACK ProbeProcedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR context) {
 		auto& self = *reinterpret_cast<SenpReadonlyDocument*>(context);
 		if (message == WM_ERASEBKGND && self.probeBrush) {
 			RECT rect{}; ::GetClientRect(window, &rect); ::FillRect(reinterpret_cast<HDC>(wParam), &rect, self.probeBrush); return 1;
@@ -119,7 +136,7 @@ protected:
 			::FillRect(dc, &paint.rcPaint, self.probeBrush); ::EndPaint(window, &paint); return 0;
 		}
 		if (message != WM_APP + 0x296) return ::DefSubclassProc(window, message, wParam, lParam);
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> LRESULT {
 			switch (wParam) {
 			case 0: return self.view && self.view->State() == SenpDocumentViewState::Prepared && !self.view->ViewportSnapshot().layoutPending;
 			case 1: {
@@ -129,8 +146,8 @@ protected:
 				if (styleChanged) {
 					const auto palette = themeId == 2 ? theme::CThemeService::HighContrastPalette()
 						: theme::CThemeService::PaletteFor(themeId == 1 ? theme::ThemeMode::Light : theme::ThemeMode::Dark);
-					const auto brush = ::CreateSolidBrush(palette.canvas.ToColorRef()); if (!brush) return 0;
-					if (self.probeBrush) ::DeleteObject(self.probeBrush); self.probeBrush = brush;
+					const auto brush = ::CreateSolidBrush(palette.Color(theme::ColorRole::Canvas).ToColorRef()); if (!brush) return 0;
+					self.probeBrush.reset(brush);
 					LOGFONT font{}; wcscpy_s(font.lfFaceName, L"Consolas"); self.view->SetStyle(palette, font, dpi);
 					self.probeDpi = dpi; self.probeTheme = themeId;
 				}
@@ -147,8 +164,8 @@ protected:
 				auto document = Document(++self.probeRevision); document.title = lParam ? L"Issue 7: refreshed detail" : L"Issue 7: preserve unsaved work";
 				for (int row = 0; row < 24; ++row) std::get<senp::effect::TableSection>(document.sections[2]).rows.push_back({ { L"Verification " + std::to_wstring(row + 1), L"Passed" } });
 				const auto request = Request(self.probeRevision);
-				if (self.model.Begin(request).result != SenpDocumentResult::Accepted
-					|| self.model.Apply(request, std::move(document)).result != SenpDocumentResult::Accepted) return 0;
+				if (self.model->Begin(request).result != SenpDocumentResult::Accepted
+					|| self.model->Apply(request, std::move(document)).result != SenpDocumentResult::Accepted) return 0;
 				return self.view->Sync();
 			}
 			case 9: return self.Fingerprint();
@@ -168,7 +185,10 @@ protected:
 				return 1;
 			default: return 0;
 			}
-		} catch (...) { return 0; }
+		}, [&]() noexcept -> LRESULT {
+			self.probeFailed = true;
+			return 0;
+		});
 	}
 };
 
@@ -181,15 +201,15 @@ TEST_F(SenpReadonlyDocument, MixedSectionsKeepMetadataAndTableValuesLiteral)
 	table.rows[0].cells[1] = L"**not bold**\n<script>literal</script>";
 	const auto result = PrepareSenpReadonlyDocument(document);
 	ASSERT_EQ(SenpDocumentResult::Accepted, result.result);
-	ASSERT_GE(result.document.blocks.size(), 4u);
-	EXPECT_EQ(document.title, result.document.blocks[0].text);
-	const auto& fields = result.document.blocks[1].tableRows;
-	ASSERT_EQ(3u, fields.size()); EXPECT_TRUE(fields[0].header);
-	EXPECT_EQ(metadata.fields[0].name, fields[1].cells[0].text);
-	EXPECT_EQ(metadata.fields[0].value, fields[1].cells[1].text);
-	EXPECT_TRUE(fields[1].cells[1].inlineSpans.empty());
-	EXPECT_EQ(table.rows[0].cells[1], result.document.blocks.back().tableRows[1].cells[1].text);
-	EXPECT_TRUE(result.document.blocks.back().tableRows[1].cells[1].inlineSpans.empty());
+	ASSERT_GE(result.Document().Blocks().size(), 4u);
+	EXPECT_EQ(document.title, result.Document().Blocks()[0].Text());
+	const auto& fields = result.Document().Blocks()[1].TableRows();
+	ASSERT_EQ(3u, fields.size()); EXPECT_TRUE(fields[0].Header());
+	EXPECT_EQ(metadata.fields[0].name, fields[1].Cells()[0].Text());
+	EXPECT_EQ(metadata.fields[0].value, fields[1].Cells()[1].Text());
+	EXPECT_TRUE(fields[1].Cells()[1].InlineSpans().empty());
+	EXPECT_EQ(table.rows[0].cells[1], result.Document().Blocks().back().TableRows()[1].Cells()[1].Text());
+	EXPECT_TRUE(result.Document().Blocks().back().TableRows()[1].Cells()[1].InlineSpans().empty());
 }
 
 TEST_F(SenpReadonlyDocument, ScriptUnsafeCommandsAndAllImageResourcesAreInert)
@@ -205,21 +225,21 @@ TEST_F(SenpReadonlyDocument, ScriptUnsafeCommandsAndAllImageResourcesAreInert)
 	ASSERT_EQ(SenpDocumentResult::Accepted, result.result);
 	std::size_t references = 0;
 	const auto denied = [&](const markdown::ResourceReference& resource) {
-		++references; EXPECT_EQ(markdown::ResourceDisposition::ExternalBlocked, resource.disposition);
-		EXPECT_TRUE(resource.allowedRoot.empty()); EXPECT_TRUE(resource.resolvedPath.empty());
+		++references; EXPECT_EQ(markdown::ResourceDisposition::ExternalBlocked, resource.Disposition());
+		EXPECT_TRUE(resource.AllowedRoot().empty()); EXPECT_TRUE(resource.ResolvedPath().empty());
 	};
-	for (const auto& block : result.document.blocks) {
-		EXPECT_EQ(std::wstring::npos, block.text.find(L"secret_script_body"));
-		EXPECT_EQ(std::wstring::npos, block.text.find(L"secret_style_body"));
-		for (const auto& span : block.inlineSpans) if (span.resource) denied(*span.resource);
-		for (const auto& image : block.images) denied(image.source);
-		for (const auto& row : block.tableRows) for (const auto& cell : row.cells)
-			for (const auto& span : cell.inlineSpans) if (span.resource) denied(*span.resource);
+	for (const auto& block : result.Document().Blocks()) {
+		EXPECT_EQ(std::wstring::npos, block.Text().find(L"secret_script_body"));
+		EXPECT_EQ(std::wstring::npos, block.Text().find(L"secret_style_body"));
+		for (const auto& span : block.InlineSpans()) if (span.Resource()) denied(*span.Resource());
+		for (const auto& image : block.Images()) denied(image.Source());
+		for (const auto& row : block.TableRows()) for (const auto& cell : row.Cells())
+			for (const auto& span : cell.InlineSpans()) if (span.Resource()) denied(*span.Resource());
 	}
 	EXPECT_GE(references, 6u);
-	EXPECT_EQ(markdown::CapabilityStatus::Unsupported, result.document.capabilities.localImageProjection);
-	EXPECT_EQ(markdown::CapabilityStatus::Unsupported, result.document.capabilities.secureRemoteImageProjection);
-	EXPECT_EQ(markdown::CapabilityStatus::Unsupported, result.document.capabilities.rawHtmlExecution);
+	EXPECT_EQ(markdown::CapabilityStatus::Unsupported, result.Document().Capabilities().localImageProjection);
+	EXPECT_EQ(markdown::CapabilityStatus::Unsupported, result.Document().Capabilities().secureRemoteImageProjection);
+	EXPECT_EQ(markdown::CapabilityStatus::Unsupported, result.Document().Capabilities().rawHtmlExecution);
 }
 
 TEST_F(SenpReadonlyDocument, MalformedUtf16ShapeAndAggregateLimitsPublishNothing)
@@ -241,10 +261,10 @@ TEST_F(SenpReadonlyDocument, EmptyContentIsValidAndControlUnitsRemainVisible)
 {
 	auto document = Document(); document.sections.clear();
 	auto result = PrepareSenpReadonlyDocument(document);
-	ASSERT_EQ(SenpDocumentResult::Accepted, result.result); ASSERT_EQ(1u, result.document.blocks.size());
+	ASSERT_EQ(SenpDocumentResult::Accepted, result.result); ASSERT_EQ(1u, result.Document().Blocks().size());
 	document.sections = { senp::effect::MetadataSection{ { { L"control", std::wstring(L"a\0b", 3) } } } };
-	result = PrepareSenpReadonlyDocument(document); ASSERT_EQ(SenpDocumentResult::Accepted, result.result);
-	EXPECT_EQ(L"a\xfffd" L"b", result.document.blocks[1].tableRows[1].cells[1].text);
+	const auto withTable = PrepareSenpReadonlyDocument(document); ASSERT_EQ(SenpDocumentResult::Accepted, withTable.result);
+	EXPECT_EQ(L"a\xfffd" L"b", withTable.Document().Blocks()[1].TableRows()[1].Cells()[1].Text());
 	document.title = L"bad\ntitle"; EXPECT_EQ(SenpDocumentResult::Invalid, PrepareSenpReadonlyDocument(document).result);
 }
 
@@ -252,10 +272,12 @@ TEST_F(SenpReadonlyDocument, GenericModelRetainsTextReferencesWhileStructuredRen
 {
 	auto document = Document(); document.sections.push_back(senp::effect::TextResourceSection{ L"log-1", 10, senp::effect::TextStatus::Complete });
 	EXPECT_EQ(SenpDocumentResult::Unsupported, PrepareSenpReadonlyDocument(document).result);
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request()).result);
-	auto result = model.Apply(Request(), document);
-	EXPECT_EQ(SenpDocumentResult::Accepted, result.result); EXPECT_TRUE(result.retired);
-	EXPECT_EQ(SenpDocumentState::Ready, model.State()); EXPECT_EQ(document, *model.Content());
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request()).result);
+	auto result = model->Apply(Request(), document);
+	EXPECT_EQ(SenpDocumentResult::Accepted, result.result); EXPECT_TRUE(result.Retired());
+	EXPECT_EQ(SenpDocumentState::Ready, model->State());
+	ASSERT_TRUE(model->Content());
+	EXPECT_EQ(document, *model->Content());
 	const auto details = PrepareSenpReadonlyDocument(document, SenpStructuredSectionRange{ 0, 3 });
 	EXPECT_EQ(SenpDocumentResult::Accepted, details.result);
 	EXPECT_EQ(SenpDocumentResult::Unsupported,
@@ -266,76 +288,79 @@ TEST_F(SenpReadonlyDocument, GenericModelRetainsTextReferencesWhileStructuredRen
 
 TEST_F(SenpReadonlyDocument, ReplacingARequestReturnsItsCancellationOwnerAndRejectsLateResults)
 {
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request()).result);
-	const auto replaced = model.Begin(Request(2));
-	ASSERT_TRUE(replaced.retired); EXPECT_EQ(Request(), *replaced.retired);
-	EXPECT_EQ(SenpDocumentResult::Stale, model.Apply(Request(), Document()).result);
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request()).result);
+	const auto replaced = model->Begin(Request(2));
+	ASSERT_TRUE(replaced.Retired()); EXPECT_EQ(Request(), *replaced.Retired());
+	EXPECT_EQ(SenpDocumentResult::Stale, model->Apply(Request(), Document()).result);
 	auto derived = Request(2); derived.operationId = L"tool-completed-2";
-	EXPECT_EQ(SenpDocumentResult::Accepted, model.Apply(derived, Document()).result);
-	EXPECT_EQ(SenpDocumentState::Ready, model.State()); ASSERT_TRUE(model.Content());
-	EXPECT_EQ(Document(), *model.Content());
-	EXPECT_EQ(SenpDocumentResult::Stale, model.Apply(derived, Document(2)).result);
+	EXPECT_EQ(SenpDocumentResult::Accepted, model->Apply(derived, Document()).result);
+	EXPECT_EQ(SenpDocumentState::Ready, model->State()); ASSERT_TRUE(model->Content());
+	EXPECT_EQ(Document(), *model->Content());
+	EXPECT_EQ(SenpDocumentResult::Stale, model->Apply(derived, Document(2)).result);
 }
 
 TEST_F(SenpReadonlyDocument, AllScopeDimensionsFencePublicationAndAdmission)
 {
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request()).result);
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request()).result);
 	for (int dimension = 0; dimension < 4; ++dimension) {
 		auto foreign = Request();
 		if (dimension == 0) ++foreign.ownerGeneration;
 		if (dimension == 1) ++foreign.workspaceRevision;
 		if (dimension == 2) ++foreign.accountGeneration;
 		if (dimension == 3) ++foreign.requestGeneration;
-		EXPECT_EQ(SenpDocumentResult::Stale, model.Apply(foreign, Document()).result);
-		EXPECT_EQ(SenpDocumentState::Loading, model.State());
-		if (dimension != 3) EXPECT_EQ(SenpDocumentResult::Stale, model.Begin(foreign).result);
+		EXPECT_EQ(SenpDocumentResult::Stale, model->Apply(foreign, Document()).result);
+		EXPECT_EQ(SenpDocumentState::Loading, model->State());
+		if (dimension != 3) EXPECT_EQ(SenpDocumentResult::Stale, model->Begin(foreign).result);
 	}
-	EXPECT_EQ(SenpDocumentResult::Stale, model.Begin(Request()).result);
+	EXPECT_EQ(SenpDocumentResult::Stale, model->Begin(Request()).result);
 	auto invalid = Request(2); invalid.operationId = L"bad id";
-	EXPECT_EQ(SenpDocumentResult::Invalid, model.Begin(invalid).result);
-	EXPECT_EQ(SenpDocumentResult::Accepted, model.Apply(Request(), Document()).result);
+	EXPECT_EQ(SenpDocumentResult::Invalid, model->Begin(invalid).result);
+	EXPECT_EQ(SenpDocumentResult::Accepted, model->Apply(Request(), Document()).result);
 }
 
 TEST_F(SenpReadonlyDocument, SameRevisionRefreshMustBeIdenticalAndNewRevisionsKeepInputIdentity)
 {
-	Publish(); const auto input = model.Input().inputId;
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(2)).result);
-	EXPECT_EQ(SenpDocumentResult::Accepted, model.Apply(Request(2), Document()).result);
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(3)).result);
+	Publish(); const auto input = model->Input().inputId;
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(2)).result);
+	EXPECT_EQ(SenpDocumentResult::Accepted, model->Apply(Request(2), Document()).result);
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(3)).result);
 	auto changed = Document(); changed.title = L"Forged same revision";
-	EXPECT_EQ(SenpDocumentResult::Invalid, model.Apply(Request(3), changed).result);
-	EXPECT_EQ(SenpDocumentState::Failed, model.State());
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(4)).result);
+	EXPECT_EQ(SenpDocumentResult::Invalid, model->Apply(Request(3), changed).result);
+	EXPECT_EQ(SenpDocumentState::Failed, model->State());
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(4)).result);
 	changed.revision = INT64_MAX;
-	EXPECT_EQ(SenpDocumentResult::Accepted, model.Apply(Request(4), changed).result);
-	EXPECT_EQ(input, model.Input().inputId); EXPECT_EQ(changed.title, model.Content()->title);
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(5)).result);
-	EXPECT_EQ(SenpDocumentResult::Stale, model.Apply(Request(5), Document(2)).result);
+	EXPECT_EQ(SenpDocumentResult::Accepted, model->Apply(Request(4), changed).result);
+	EXPECT_EQ(input, model->Input().inputId);
+	ASSERT_TRUE(model->Content());
+	EXPECT_EQ(changed.title, model->Content()->title);
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(5)).result);
+	EXPECT_EQ(SenpDocumentResult::Stale, model->Apply(Request(5), Document(2)).result);
 }
 
 TEST_F(SenpReadonlyDocument, FailureExpiryAndCloseEachRetireExactlyOnePendingRequest)
 {
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request()).result);
-	EXPECT_TRUE(model.Fail(Request()).retired); EXPECT_FALSE(model.Fail(Request()).retired);
-	EXPECT_EQ(SenpDocumentState::Failed, model.State());
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request()).result);
+	EXPECT_TRUE(model->Fail(Request()).Retired()); EXPECT_FALSE(model->Fail(Request()).Retired());
+	EXPECT_EQ(SenpDocumentState::Failed, model->State());
 	Publish(Document(2), Request(2));
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(3)).result);
-	EXPECT_TRUE(model.Expire().retired); EXPECT_FALSE(model.Content());
-	EXPECT_FALSE(model.Expire().retired); EXPECT_EQ(SenpDocumentState::Expired, model.State());
-	EXPECT_EQ(SenpDocumentResult::Closed, model.Begin(Request(4)).result);
-	EXPECT_EQ(SenpDocumentResult::Stale, model.Apply(Request(3), Document(3)).result);
-	EXPECT_EQ(SenpDocumentResult::Accepted, model.Close().result);
-	EXPECT_EQ(SenpDocumentState::Closed, model.State()); EXPECT_EQ(SenpDocumentResult::Closed, model.Close().result);
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(3)).result);
+	EXPECT_TRUE(model->Expire().Retired()); EXPECT_FALSE(model->Content());
+	EXPECT_FALSE(model->Expire().Retired()); EXPECT_EQ(SenpDocumentState::Expired, model->State());
+	EXPECT_EQ(SenpDocumentResult::Closed, model->Begin(Request(4)).result);
+	EXPECT_EQ(SenpDocumentResult::Stale, model->Apply(Request(3), Document(3)).result);
+	EXPECT_EQ(SenpDocumentResult::Accepted, model->Close().result);
+	EXPECT_EQ(SenpDocumentState::Closed, model->State()); EXPECT_EQ(SenpDocumentResult::Closed, model->Close().result);
 	Model other(Input()); ASSERT_EQ(SenpDocumentResult::Accepted, other.Begin(Request()).result);
-	EXPECT_TRUE(other.Close().retired); EXPECT_FALSE(other.Close().retired);
+	EXPECT_TRUE(other.Close().Retired()); EXPECT_FALSE(other.Close().Retired());
 }
 
 TEST_F(SenpReadonlyDocument, NativeMixedContentUsesTheExistingPreviewAndRetainsItsWindow)
 {
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
 	const auto root = view->Window(), preview = view->FocusWindow();
-	Publish(); EXPECT_EQ(SenpDocumentViewState::Prepared, view->State());
-	EXPECT_EQ(model.Generation(), view->PreparedGeneration()); EXPECT_EQ(Document().title, WindowText(preview));
+	ASSERT_NO_FATAL_FAILURE(Publish()); EXPECT_EQ(SenpDocumentViewState::Prepared, view->State());
+	EXPECT_EQ(model->Generation(), view->PreparedGeneration()); EXPECT_EQ(Document().title, WindowText(preview));
 	EXPECT_EQ(root, ::GetParent(preview));
 	for (int i = 0; i < 10; ++i) EXPECT_TRUE(view->Sync());
 	EXPECT_EQ(root, view->Window()); EXPECT_EQ(preview, view->FocusWindow());
@@ -349,15 +374,17 @@ TEST_F(SenpReadonlyDocument, NativeMixedContentUsesTheExistingPreviewAndRetainsI
 
 TEST_F(SenpReadonlyDocument, NativeFailureAndExpiryReplacePreviousBodyWithExplicitStates)
 {
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view); Publish();
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(2)).result);
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(Publish());
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(2)).result);
 	EXPECT_TRUE(view->Sync());
 	ASSERT_TRUE(PumpUntil([&] { return view->State() == SenpDocumentViewState::Prepared; }));
 	EXPECT_EQ(ResourceText(STR_WORKBENCH_DOCUMENT_LOADING), WindowText(view->FocusWindow()));
-	(void)model.Fail(Request(2)); EXPECT_TRUE(view->Sync());
+	(void)model->Fail(Request(2)); EXPECT_TRUE(view->Sync());
 	ASSERT_TRUE(PumpUntil([&] { return view->State() == SenpDocumentViewState::Prepared; }));
 	EXPECT_EQ(ResourceText(STR_WORKBENCH_DOCUMENT_LOAD_FAILED), WindowText(view->FocusWindow()));
-	(void)model.Expire(); EXPECT_TRUE(view->Sync());
+	(void)model->Expire(); EXPECT_TRUE(view->Sync());
 	ASSERT_TRUE(PumpUntil([&] { return view->State() == SenpDocumentViewState::Prepared; }));
 	EXPECT_EQ(ResourceText(STR_WORKBENCH_DOCUMENT_EXPIRED), WindowText(view->FocusWindow()));
 	const auto preview = view->FocusWindow(); view->Close(); view->Close();
@@ -366,11 +393,17 @@ TEST_F(SenpReadonlyDocument, NativeFailureAndExpiryReplacePreviousBodyWithExplic
 
 TEST_F(SenpReadonlyDocument, NativePreparationLimitIsTerminalAndCanBeExplicitlyRefreshed)
 {
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
 	auto large = Document(); std::wstring text;
 	for (int i = 0; i < 5000; ++i) text += L"# heading\n\n";
 	large.sections = { senp::effect::MarkdownSection{ text } };
 	Publish(std::move(large));
+	EXPECT_EQ(SenpDocumentViewState::Failed, view->State());
+	EXPECT_EQ(ResourceText(STR_WORKBENCH_DOCUMENT_RENDER_FAILED), WindowText(view->FocusWindow()));
+	const auto failedGeneration = view->PreparedGeneration();
+	view->RefreshStrings();
+	EXPECT_EQ(failedGeneration, view->PreparedGeneration());
 	EXPECT_EQ(SenpDocumentViewState::Failed, view->State());
 	EXPECT_EQ(ResourceText(STR_WORKBENCH_DOCUMENT_RENDER_FAILED), WindowText(view->FocusWindow()));
 	EXPECT_FALSE(view->Sync());
@@ -379,10 +412,34 @@ TEST_F(SenpReadonlyDocument, NativePreparationLimitIsTerminalAndCanBeExplicitlyR
 
 TEST_F(SenpReadonlyDocument, NativeParentDestructionClosesTheWorkerAndProjection)
 {
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view); Publish();
-	const auto preview = view->FocusWindow(); ASSERT_TRUE(::DestroyWindow(parent)); parent = nullptr;
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(Publish());
+	const auto preview = view->FocusWindow(); ASSERT_TRUE(::DestroyWindow(parent.get())); (void)parent.release();
 	EXPECT_FALSE(::IsWindow(preview)); EXPECT_EQ(SenpDocumentViewState::Closed, view->State());
 	EXPECT_FALSE(view->Sync()); view->Close();
+}
+
+TEST_F(SenpReadonlyDocument, NativeStatusRefreshRetiresPendingPreparationOnClose)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_EQ(SenpDocumentState::Dormant, model->State());
+	const auto generation = model->Generation();
+	const auto preview = view->FocusWindow();
+	view->RefreshStrings();
+	ASSERT_EQ(SenpDocumentViewState::Preparing, view->State());
+	ASSERT_TRUE(view->Sync());
+	ASSERT_TRUE(PumpUntil([&] { return view->State() == SenpDocumentViewState::Prepared; }));
+	EXPECT_EQ(generation, view->PreparedGeneration());
+	EXPECT_EQ(ResourceText(STR_WORKBENCH_DOCUMENT_NO_CONTENT), WindowText(preview));
+	view->RefreshStrings();
+	ASSERT_EQ(SenpDocumentViewState::Preparing, view->State());
+	view->Close();
+	EXPECT_FALSE(::IsWindow(preview));
+	ASSERT_TRUE(PumpUntil([] { return markdown::MarkdownPreviewWorkerRetirement::ReservedOrPendingCount() == 0; }));
+	EXPECT_EQ(SenpDocumentViewState::Closed, view->State());
+	EXPECT_EQ(generation, model->Generation());
+	EXPECT_FALSE(view->Sync());
 }
 
 TEST_F(SenpReadonlyDocument, DISABLED_VisualCaptureProbe)
@@ -390,23 +447,28 @@ TEST_F(SenpReadonlyDocument, DISABLED_VisualCaptureProbe)
 	wchar_t enabled[2]{};
 	if (::GetEnvironmentVariableW(L"SAKURA_SENP_VIEW_PROBE", enabled, 2) != 1 || enabled[0] != L'1')
 		GTEST_SKIP() << "Use tools/verify-senp-view-rendering.ps1 -ProbeSet ReadonlyDocuments";
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view);
-	Publish(); ASSERT_TRUE(::SetWindowSubclass(parent, ProbeProcedure, 296, reinterpret_cast<DWORD_PTR>(this)));
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(Publish());
+	::tests1::MessageDeadline deadline(300000);
+	ASSERT_TRUE(deadline.Valid());
+	ASSERT_TRUE(::SetWindowSubclass(parent, ProbeProcedure, 296, reinterpret_cast<DWORD_PTR>(this)));
 	ASSERT_TRUE(::SendMessageW(parent, WM_APP + 0x296, 8, 0));
-	const auto deadline = ::GetTickCount64() + 300000;
-	while (!probeDone && ::GetTickCount64() < deadline) {
-		(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+	while (!probeDone && !probeFailed && deadline.Wait(50)) {
 		MSG message{};
 		for (int i = 0; i < 1000 && ::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
 			::TranslateMessage(&message); ::DispatchMessageW(&message);
 		}
 	}
-	::RemoveWindowSubclass(parent, ProbeProcedure, 296); EXPECT_TRUE(probeDone);
+	EXPECT_TRUE(::RemoveWindowSubclass(parent, ProbeProcedure, 296));
+	EXPECT_FALSE(probeFailed);
+	EXPECT_TRUE(probeDone);
 }
 
 TEST_F(SenpReadonlyDocument, NativePreparedWorkerCoalescesPendingValuesAndFencesStaleCallbacks)
 {
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
 	markdown::CMarkdownPreviewWnd preview({}, 700297); ASSERT_TRUE(preview.Create(parent));
 	std::mutex mutex; std::condition_variable condition; bool release = false;
 	std::atomic_bool entered{ false }; std::atomic_int skipped{ 0 };
@@ -423,16 +485,17 @@ TEST_F(SenpReadonlyDocument, NativePreparedWorkerCoalescesPendingValuesAndFences
 	EXPECT_TRUE(preview.QueuePreparedDocument([] { return markdown::Document{}; }, { 3, 0 }));
 	{ std::lock_guard lock(mutex); release = true; } condition.notify_all();
 	EXPECT_TRUE(PumpUntil([&] { return !delivered.empty(); }));
-	ASSERT_EQ(1u, delivered.size()); EXPECT_EQ(3u, delivered[0].generation); EXPECT_EQ(0, skipped.load());
+	ASSERT_EQ(1u, delivered.size()); EXPECT_EQ(3u, delivered[0].Generation()); EXPECT_EQ(0, skipped.load());
 	preview.Close(); EXPECT_FALSE(preview.QueuePreparedDocument([] { return markdown::Document{}; }, { 4, 0 }));
 }
 
 TEST_F(SenpReadonlyDocument, NativePreparedWorkerReportsFailuresAndDeferredCommitExactlyOnce)
 {
-	ASSERT_NO_FATAL_FAILURE(CreateNative()); ASSERT_TRUE(view);
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_TRUE(view);
 	markdown::CMarkdownPreviewWnd preview({}, 700298); ASSERT_TRUE(preview.Create(parent));
 	std::vector<std::pair<std::uint64_t, bool>> delivered;
-	preview.SetPreparationCallback([&](auto key, bool success) { delivered.emplace_back(key.generation, success); });
+	preview.SetPreparationCallback([&](auto key, bool success) { delivered.emplace_back(key.Generation(), success); });
 	ASSERT_TRUE(preview.QueuePreparedDocument([]() -> markdown::Document { throw std::runtime_error("failure"); }, { 1, 0 }));
 	ASSERT_TRUE(PumpUntil([&] { return delivered.size() == 1; })); EXPECT_FALSE(delivered[0].second);
 	preview.Layout({ 0, 0, 400, 200 }, 96, true);
@@ -455,8 +518,8 @@ TEST_F(SenpReadonlyDocument, LocaleRefreshReprojectsMetadataWithoutReloadingInpu
 	ASSERT_EQ(SenpDocumentViewState::Prepared, view->State());
 	ASSERT_EQ(markdown::PreviewFindResult::Found, view->Find(L"unsaved"));
 	ASSERT_EQ(L"unsaved", view->SelectedText());
-	const auto generation = model.Generation();
-	const auto* const input = inputs.Find(opened.inputId);
+	const auto generation = model->Generation();
+	const auto* const input = inputs.Find(opened.InputId());
 	ASSERT_NE(nullptr, input);
 
 	const auto expectHeader = [&](std::wstring_view field, std::wstring_view value) {
@@ -483,11 +546,11 @@ TEST_F(SenpReadonlyDocument, LocaleRefreshReprojectsMetadataWithoutReloadingInpu
 	ASSERT_TRUE(PumpUntil([&] { return view->State() != SenpDocumentViewState::Preparing; }));
 	EXPECT_EQ(SenpDocumentViewState::Prepared, view->State());
 	ASSERT_TRUE(PumpUntil([&] { return !view->ViewportSnapshot().layoutPending; }));
-	EXPECT_EQ(generation, model.Generation());
-	EXPECT_EQ(input, inputs.Find(opened.inputId));
+	EXPECT_EQ(generation, model->Generation());
+	EXPECT_EQ(input, inputs.Find(opened.InputId()));
 	EXPECT_TRUE(view->SelectedText().empty());
 	expectHeader(L"字段", L"值");
-	const auto content = model.Content();
+	const auto content = model->Content();
 	ASSERT_TRUE(content);
 	EXPECT_EQ(L"Issue 7: preserve unsaved work", content->title);
 	const auto* metadata = std::get_if<senp::effect::MetadataSection>(&content->sections.front());
@@ -536,12 +599,64 @@ TEST_F(SenpReadonlyDocument, NativeRenderedSelectionFindAndCopyPreserveTextAcros
 	}
 	EXPECT_TRUE(failureShown);
 	view->ShowFind(true);
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Expire().result); ASSERT_TRUE(view->Sync());
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Expire().result); ASSERT_TRUE(view->Sync());
 	EXPECT_TRUE(view->SelectedText().empty()); EXPECT_FALSE(view->Copy());
 	EXPECT_EQ(markdown::PreviewFindResult::Unavailable, view->Find(L"one two"));
 	ASSERT_TRUE(PumpUntil([&] { return !view->ViewportSnapshot().layoutPending && view->State() == SenpDocumentViewState::Prepared; }));
 	EXPECT_TRUE(view->SelectedText().empty());
 }
+TEST_F(SenpReadonlyDocument, NativeCopyFailureClosesOnceAndRevokesSink)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_NO_FATAL_FAILURE(Publish());
+	ASSERT_TRUE(PumpUntil([&] { return !view->ViewportSnapshot().layoutPending; }));
+	view->SelectAll();
+	ASSERT_FALSE(view->SelectedText().empty());
+	const auto root = view->Window(), preview = view->FocusWindow();
+	int calls{};
+	auto lease = std::make_shared<int>(0);
+	const std::weak_ptr<int> retained = lease;
+	view->SetCopySink([lease, &calls](std::wstring_view) -> bool {
+		++calls;
+		throw std::runtime_error("test copy sink failure");
+	});
+	lease.reset();
+	ASSERT_FALSE(retained.expired());
+	EXPECT_FALSE(view->Copy());
+	EXPECT_EQ(SenpDocumentViewState::Closed, view->State());
+	EXPECT_TRUE(retained.expired());
+	EXPECT_FALSE(::IsWindow(root));
+	EXPECT_FALSE(::IsWindow(preview));
+	EXPECT_EQ(SenpDocumentState::Ready, model->State());
+	view->Close();
+	EXPECT_FALSE(view->Copy());
+	EXPECT_EQ(1, calls);
+	EXPECT_EQ(markdown::PreviewFindResult::Unavailable, view->Find(L"unsaved"));
+}
+
+TEST_F(SenpReadonlyDocument, NativeCopyCannotPublishFeedbackIntoAReplacement)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateNative());
+	ASSERT_NO_FATAL_FAILURE(Publish());
+	ASSERT_TRUE(PumpUntil([&] { return !view->ViewportSnapshot().layoutPending; }));
+	view->SelectAll();
+	ASSERT_FALSE(view->SelectedText().empty());
+	const auto status = ::FindWindowExW(view->Window(), nullptr, L"STATIC", nullptr);
+	ASSERT_NE(nullptr, status);
+	view->SetCopySink([&](std::wstring_view) {
+		EXPECT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(2)).result);
+		EXPECT_EQ(SenpDocumentResult::Accepted, model->Apply(Request(2), Document(2)).result);
+		EXPECT_TRUE(view->SelectedText().empty());
+		return view->Sync();
+	});
+	ASSERT_TRUE(view->Copy());
+	ASSERT_TRUE(PumpUntil([&] { return view->State() == SenpDocumentViewState::Prepared; }));
+	EXPECT_EQ(model->Generation(), view->PreparedGeneration());
+	EXPECT_TRUE(::IsWindow(status));
+	EXPECT_FALSE(::IsWindowVisible(status));
+	EXPECT_TRUE(WindowText(status).empty());
+}
+
 TEST_F(SenpReadonlyDocument, NativePreviewMouseSelectionAndCancellationOwnCapture)
 {
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
@@ -575,7 +690,7 @@ TEST_F(SenpReadonlyDocument, NativeFindKeyboardAndHiddenRefreshKeepFocusOwnershi
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
 	ASSERT_NO_FATAL_FAILURE(Publish());
 	ASSERT_TRUE(PumpUntil([&] { return !view->ViewportSnapshot().layoutPending; }));
-	HWND query{};
+	cxx::WindowMessage::Handle query{};
 	for (auto child = ::GetWindow(view->Window(), GW_CHILD); child; child = ::GetWindow(child, GW_HWNDNEXT)) {
 		wchar_t name[64]{}; ::GetClassNameW(child, name, 64);
 		if (::lstrcmpiW(name, L"Edit") == 0) query = child;
@@ -600,7 +715,7 @@ TEST_F(SenpReadonlyDocument, NativeFindKeyboardAndHiddenRefreshKeepFocusOwnershi
 		0, 0, 10, 10, parent, nullptr, nullptr, nullptr);
 	ASSERT_NE(other, nullptr); ::SetFocus(other);
 	switcher->SetVisible(false);
-	ASSERT_EQ(SenpDocumentResult::Accepted, model.Begin(Request(2)).result);
+	ASSERT_EQ(SenpDocumentResult::Accepted, model->Begin(Request(2)).result);
 	ASSERT_TRUE(view->Sync()); EXPECT_EQ(::GetFocus(), other);
 	EXPECT_TRUE(view->SelectedText().empty());
 	::DestroyWindow(other);
@@ -629,7 +744,7 @@ TEST_F(SenpReadonlyDocument, NativePreparedContentPerformsZeroRemoteImageFetches
 	preview.SetPreparationCallback([&](auto, bool success) { EXPECT_TRUE(success); delivered = true; });
 	auto document = Document();
 	document.sections = { senp::effect::MarkdownSection{ L"![tracking](https://example.com/one.png)\n\n![local](C:/private/two.png)" } };
-	ASSERT_TRUE(preview.QueuePreparedDocument([document] { return PrepareSenpReadonlyDocument(document).document; }, { 1, 0 }));
+	ASSERT_TRUE(preview.QueuePreparedDocument([document] { return PrepareSenpReadonlyDocument(document).TakeDocument(); }, { 1, 0 }));
 	EXPECT_TRUE(PumpUntil([&] { return delivered; })); EXPECT_EQ(0, fetcher->requests.load());
 	preview.Close();
 }
@@ -639,7 +754,7 @@ TEST_F(SenpReadonlyDocument, NativeDeferredResultCannotPublishAfterAReplacementW
 	ASSERT_NO_FATAL_FAILURE(CreateNative());
 	markdown::CMarkdownPreviewWnd preview({}, 700300); ASSERT_TRUE(preview.Create(parent));
 	std::vector<std::uint64_t> delivered;
-	preview.SetPreparationCallback([&](auto key, bool success) { EXPECT_TRUE(success); delivered.push_back(key.generation); });
+	preview.SetPreparationCallback([&](auto key, bool success) { EXPECT_TRUE(success); delivered.push_back(key.Generation()); });
 	preview.Layout({ 0, 0, 400, 200 }, 96, true);
 	ASSERT_TRUE(preview.QueuePreparedDocument([] { return markdown::Document{}; }, { 1, 0 }));
 	EXPECT_TRUE(PumpUntil([&] { return preview.ViewportSnapshot().layoutPending; }));

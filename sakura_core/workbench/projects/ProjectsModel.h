@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::projects {
@@ -58,7 +59,7 @@ struct ProjectsTexts final {
 	//! #408: a pinned row's accessible suffix and the Archived group's label.
 	std::wstring pinnedSession{ L"Pinned" };
 	std::wstring archivedSessionsFormat{ L"Archived ({0})" };
-	AgentSessionAgeTexts sessionAge;
+	AgentSessionAgeTexts sessionAge{};
 };
 
 enum class EProjectsRowKind : std::uint8_t {
@@ -78,70 +79,109 @@ enum class EProjectBranchSummaryStatus : std::uint8_t {
 	Bounded,
 };
 
-struct ProjectRepositoryBranchObservation final {
-	std::wstring label;
-	bool succeeded = false;
-	bool unavailable = false;
+//! Each repository has one transition from pending to an observed label
+//! (possibly empty), or to unavailable. Empty labels are not failed probes.
+class ProjectRepositoryBranchObservation final {
+public:
+	ProjectRepositoryBranchObservation() noexcept = default;
+	explicit ProjectRepositoryBranchObservation(std::wstring label)
+		: m_state(State::Observed), m_label(std::move(label)) {}
+	[[nodiscard]] static ProjectRepositoryBranchObservation Unavailable() noexcept
+	{
+		ProjectRepositoryBranchObservation result;
+		result.m_state = State::Unavailable;
+		return result;
+	}
 
-	[[nodiscard]] bool operator==(const ProjectRepositoryBranchObservation&) const noexcept = default;
+	[[nodiscard]] bool IsPending() const noexcept { return m_state == State::Pending; }
+	[[nodiscard]] bool IsUnavailable() const noexcept { return m_state == State::Unavailable; }
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
+	friend bool operator==(const ProjectRepositoryBranchObservation&, const ProjectRepositoryBranchObservation&) noexcept = default;
+
+private:
+	enum class State : std::uint8_t { Pending, Observed, Unavailable };
+	State m_state = State::Pending;
+	std::wstring m_label;
 };
 
-struct ProjectBranchSummary final {
-	EProjectBranchSummaryStatus status{ EProjectBranchSummaryStatus::Loading };
-	std::wstring label{ L"Loading Git..." };
-	std::size_t repositoryCount{};
+class ProjectBranchSummary final {
+public:
+	ProjectBranchSummary(EProjectBranchSummaryStatus status, std::wstring label, std::size_t repositories) noexcept
+		: m_status(status), m_label(std::move(label)), m_repositoryCount(repositories) {}
 
-	[[nodiscard]] bool operator==(const ProjectBranchSummary&) const noexcept = default;
+	[[nodiscard]] EProjectBranchSummaryStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
+	[[nodiscard]] std::size_t RepositoryCount() const noexcept { return m_repositoryCount; }
+	friend bool operator==(const ProjectBranchSummary&, const ProjectBranchSummary&) noexcept = default;
+
+private:
+	EProjectBranchSummaryStatus m_status;
+	std::wstring m_label;
+	std::size_t m_repositoryCount;
 };
 
 struct ProjectBranchDiscoveryTarget final {
-	std::wstring identity;
-	std::vector<std::wstring> repositoryRoots;
-	bool currentProject = false;
+	const std::wstring identity;
+	const std::vector<std::wstring> repositoryRoots;
+	const bool currentProject = false;
 };
 
-struct ProjectBranchDiscoveryRequest final {
-	std::size_t projectIndex{};
-	std::size_t repositoryIndex{};
-	std::wstring identity;
-	std::wstring repositoryRoot;
+//! ProjectIndex is the catalog position at planning time. Identity remains
+//! the owner of a pending request across an intervening catalog reorder.
+class ProjectBranchDiscoveryRequest final {
+public:
+	ProjectBranchDiscoveryRequest(std::size_t project, std::size_t repository,
+		std::wstring identity, std::wstring root) noexcept
+		: m_projectIndex(project), m_repositoryIndex(repository),
+		  m_identity(std::move(identity)), m_repositoryRoot(std::move(root)) {}
 
-	[[nodiscard]] bool operator==(const ProjectBranchDiscoveryRequest&) const noexcept = default;
+	[[nodiscard]] std::size_t ProjectIndex() const noexcept { return m_projectIndex; }
+	[[nodiscard]] std::size_t RepositoryIndex() const noexcept { return m_repositoryIndex; }
+	[[nodiscard]] const std::wstring& Identity() const noexcept { return m_identity; }
+	[[nodiscard]] const std::wstring& RepositoryRoot() const noexcept { return m_repositoryRoot; }
+	friend bool operator==(const ProjectBranchDiscoveryRequest&, const ProjectBranchDiscoveryRequest&) noexcept = default;
+
+private:
+	std::size_t m_projectIndex;
+	std::size_t m_repositoryIndex;
+	std::wstring m_identity;
+	std::wstring m_repositoryRoot;
 };
 
 struct ProjectBranchDiscoveryPlan final {
-	std::vector<ProjectBranchDiscoveryRequest> requests;
-	std::vector<bool> truncatedProjects;
+	const std::vector<ProjectBranchDiscoveryRequest> requests;
+	const std::vector<bool> truncatedProjects;
 };
 
 //! A terminal-hosted agent session the composition root projects under the
 //! current Project. Phase A carries presence only; never a PID, HWND, or a
 //! mutable title as identity.
 struct ProjectAgentEntry final {
-	std::wstring identity;	//! stable row identity such as L"terminal-instance:12"; never a PID or title
+	std::wstring identity{};	//! stable row identity such as L"terminal-instance:12"; never a PID or title
 	std::uint64_t terminalId{};	//! window-local terminal id handed back to activateAgent
-	std::wstring name;	//! product name, e.g. L"Claude Code", not localized
-	std::wstring sessionTitle;	//! the agent's own session name; hover text only, may be empty
+	std::wstring name{};	//! product name, e.g. L"Claude Code", not localized
+	std::wstring sessionTitle{};	//! the agent's own session name; hover text only, may be empty
 
-	[[nodiscard]] bool operator==(const ProjectAgentEntry&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const ProjectAgentEntry&, const ProjectAgentEntry&) noexcept = default;
 };
 
 struct ProjectsRow final {
-	EProjectsRowKind kind{ EProjectsRowKind::Project };
-	std::size_t projectIndex{};
-	std::optional<std::size_t> worktreeIndex;
-	std::optional<std::size_t> agentIndex;
-	std::wstring label;
-	std::wstring description;
-	std::wstring trailing;
-	std::wstring tooltip;	//! hover text; empty means the row shows no tooltip
-	std::size_t hiddenWorktreeCount{};
-	bool currentProject = false;
-	bool primaryWorktree = false;
-	bool expanded = false;
-	bool enabled = true;
+	const EProjectsRowKind kind{ EProjectsRowKind::Project };
+	const std::size_t projectIndex{};
+	const std::optional<std::size_t> worktreeIndex;
+	const std::optional<std::size_t> agentIndex{};
+	const std::wstring label;
+	const std::wstring description;
+	const std::wstring trailing;
+	const std::wstring tooltip{};	//! hover text; empty means the row shows no tooltip
+	const std::size_t hiddenWorktreeCount{};
+	const bool currentProject = false;
+	const bool primaryWorktree = false;
+	const bool expanded = false;
+	const bool enabled = true;
 
-	[[nodiscard]] bool operator==(const ProjectsRow&) const noexcept = default;
+	friend bool operator==(const ProjectsRow&, const ProjectsRow&) noexcept = default;
 };
 
 //! #406 session history of the current folder. Loading keeps the sessions
@@ -154,11 +194,11 @@ enum class EProjectSessionsState : std::uint8_t {
 
 struct ProjectSessionsInput final {
 	EProjectSessionsState state{ EProjectSessionsState::Unavailable };
-	std::span<const AgentSessionRecord> sessions;
+	std::span<const AgentSessionRecord> sessions{};
 	std::int64_t nowUnixSeconds{};	//! for the relative age column
 	//! AgentSessionIdentity of the row to select, or
 	//! kArchivedAgentSessionsRowIdentity for the Archived group row.
-	std::wstring_view preferredIdentity;
+	std::wstring_view preferredIdentity{};
 	//! #408: pins, archive marks, and the display count. Null = no marks and
 	//! the default count.
 	const AgentSessionViewState* view{};
@@ -177,29 +217,39 @@ enum class EAgentSessionsRowKind : std::uint8_t {
 struct AgentSessionsRow final {
 	EAgentSessionsRowKind kind{ EAgentSessionsRowKind::Session };
 	std::size_t sessionIndex{};	//! Session rows only
-	std::wstring label;	//! the session title, or texts.untitledSession
-	std::wstring description;	//! the provider's display name
-	std::wstring trailing;	//! the relative age
-	std::wstring tooltip;
+	std::wstring label{};	//! the session title, or texts.untitledSession
+	std::wstring description{};	//! the provider's display name
+	std::wstring trailing{};	//! the relative age
+	std::wstring tooltip{};
 	bool pinned{};
 	bool archived{};	//! a session row inside the Archived group
 	bool expanded{};	//! ArchivedToggle only
 
-	[[nodiscard]] bool operator==(const AgentSessionsRow&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionsRow&, const AgentSessionsRow&) noexcept = default;
 };
 
 struct AgentSessionsProjection final {
-	std::vector<AgentSessionsRow> rows;
+	std::vector<AgentSessionsRow> rows{};
 	//! The row whose identity is preferredIdentity; nothing is selected otherwise.
-	std::optional<std::size_t> selectedRowIndex;
+	std::optional<std::size_t> selectedRowIndex{};
 	//! What the list says while it has no rows; empty when rows exist.
-	std::wstring emptyMessage;
+	std::wstring emptyMessage{};
 };
 
-struct ProjectsProjection final {
-	std::vector<ProjectsRow> rows;
-	std::optional<std::size_t> currentProjectIndex;
-	std::optional<std::size_t> selectedRowIndex;
+class ProjectsProjection final {
+public:
+	ProjectsProjection(std::vector<ProjectsRow> rows, std::optional<std::size_t> current,
+		std::optional<std::size_t> selected) noexcept
+		: currentProjectIndex(current), selectedRowIndex(selected), m_rows(std::move(rows)) {}
+
+	const std::optional<std::size_t> currentProjectIndex;
+	const std::optional<std::size_t> selectedRowIndex;
+	[[nodiscard]] const std::vector<ProjectsRow>& Rows() const & noexcept { return m_rows; }
+	[[nodiscard]] std::vector<ProjectsRow> TakeRows() && noexcept { return std::move(m_rows); }
+
+private:
+	std::vector<ProjectsRow> m_rows;
 };
 
 //! A URI alone never identifies the active remote account or root.
@@ -270,9 +320,10 @@ struct ProjectsProjection final {
 //! empty for the end of the catalog.
 struct ProjectDropGap final {
 	std::size_t insertionRow{};
-	std::optional<std::size_t> beforeProjectIndex;
+	std::optional<std::size_t> beforeProjectIndex{};
 
-	[[nodiscard]] bool operator==(const ProjectDropGap&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const ProjectDropGap&, const ProjectDropGap&) noexcept = default;
 };
 
 //! #416: the gap a pointer means while a Project is dragged. A block is a
@@ -288,7 +339,7 @@ struct ProjectDropGap final {
 
 //! #410: an agent row the page saw appear, and when it first saw it.
 struct ProjectAgentSighting final {
-	std::wstring_view name;	//! ProjectAgentEntry::name, the product name
+	std::wstring_view name{};	//! ProjectAgentEntry::name, the product name
 	std::int64_t firstSeenUnixSeconds{};
 };
 

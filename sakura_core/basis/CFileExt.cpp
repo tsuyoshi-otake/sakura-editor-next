@@ -31,12 +31,7 @@ bool CFileExt::AppendExtRaw( const WCHAR *pszName, const WCHAR *pszExt )
 	if( nullptr == pszName || pszName[0] == L'\0' ) return false;
 	if( nullptr == pszExt  || pszExt[0] == L'\0' ) return false;
 
-	SFileExtInfo info;
-	info.m_sTypeName = pszName;
-	info.m_sExt = pszExt;
-
-	m_vFileExtInfo.push_back(std::move(info));
-
+	m_vFileExtInfo.emplace_back(pszName, pszExt);
 	return true;
 }
 
@@ -44,14 +39,14 @@ const WCHAR *CFileExt::GetName( int nIndex )
 {
 	if( nIndex < 0 || nIndex >= GetCount() ) return nullptr;
 
-	return m_vFileExtInfo[nIndex].m_sTypeName.c_str();
+	return m_vFileExtInfo[nIndex].Name();
 }
 
 const WCHAR *CFileExt::GetExt( int nIndex )
 {
 	if( nIndex < 0 || nIndex >= GetCount() ) return nullptr;
 
-	return m_vFileExtInfo[nIndex].m_sExt.c_str();
+	return m_vFileExtInfo[nIndex].Pattern();
 }
 
 const WCHAR *CFileExt::GetExtFilter( void )
@@ -60,28 +55,24 @@ const WCHAR *CFileExt::GetExtFilter( void )
 	return m_vstrFilter.data();
 }
 
+void CFileExt::SFileExtInfo::AppendFilterPair(std::vector<WCHAR>& output) const
+{
+	// The dialog requires a display string and a separate pattern, each
+	// terminated by NUL. Append directly to the owning filter buffer.
+	output.insert(output.end(), m_name.begin(), m_name.end());
+	output.push_back(L' ');
+	output.push_back(L'(');
+	output.insert(output.end(), m_pattern.begin(), m_pattern.end());
+	output.push_back(L')');
+	output.push_back(L'\0');
+	output.insert(output.end(), m_pattern.begin(), m_pattern.end());
+	output.push_back(L'\0');
+}
+
 void CFileExt::CreateExtFilter(std::vector<WCHAR>& output) const
 {
-	std::wstring work;
-
-	/* 拡張子フィルタの作成 */
-	output.resize(0);
-
-	for (int i = 0; i < GetCount(); i++)
-	{
-		// "%s (%s)\0%s\0"
-		work = m_vFileExtInfo[i].m_sTypeName;
-		work.append(L" (");
-		work.append(m_vFileExtInfo[i].m_sExt);
-		work.append(L")");
-		work.append(L"\0", 1);
-		work.append(m_vFileExtInfo[i].m_sExt);
-		work.append(L"\0", 1);
-
-		size_t pos = output.size();
-		output.resize(pos + work.length());
-		wmemcpy(&output[pos], &work[0], work.length());
-	}
+	output.clear();
+	for (const auto& entry : m_vFileExtInfo) entry.AppendFilterPair(output);
 	if( 0 == GetCount() ){
 		output.push_back( L'\0' );
 	}

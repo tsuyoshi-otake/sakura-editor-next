@@ -95,7 +95,7 @@ inline std::string FormatUnits(std::wstring_view units)
 struct DecodeCase {
 	const std::string id;
 	const std::string cls;
-	const Variants variants;
+	const Variants variants{};
 	// The bytes handed to the decoder.
 	const std::string input;
 	// The UTF-16 units the decoder must produce. Decoding never reports loss.
@@ -105,13 +105,13 @@ struct DecodeCase {
 struct EncodeCase {
 	const std::string id;
 	const std::string cls;
-	const Variants variants;
+	const Variants variants{};
 	// The UTF-16 units handed to the encoder.
 	const std::wstring input;
 	// The bytes the encoder must produce.
 	const std::string expected;
 	// The production result is RESULT_LOSESOME: an unpaired surrogate outside U+DC00..U+DCFF became '?'.
-	const bool lossy;
+	const bool lossy{};
 };
 
 struct Corpus {

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "DispPos.h"
+#include "LineNumberLayout.h"
 
 class CViewFont;
 class CEditView;
@@ -18,7 +19,7 @@ class CMySize;
 
 class CTextArea{
 public:
-	CTextArea(CEditView* pEditView);
+	explicit CTextArea(CEditView* pEditView);
 	virtual ~CTextArea();
 	void CopyTextAreaStatus(CTextArea* pDst) const;
 
@@ -45,6 +46,10 @@ public:
 	{
 		m_nViewLeftCol=nLeftCol;
 	}
+
+	// The viewport extent is derived from the client size and font metrics.
+	[[nodiscard]] CLayoutInt VisibleRows() const noexcept { return m_nViewRowNum; }
+	[[nodiscard]] CLayoutInt VisibleColumns() const noexcept { return m_nViewColNum; }
 
 	//!右にはみ出した最初の列を返す
 	CLayoutInt GetRightCol() const
@@ -108,12 +113,8 @@ public:
 		m_nLeftYohaku=nPixel;
 	}
 	// 行番号の幅(余白なし)
-	int GetLineNumberWidth() const
-	{
-		return m_nLineNumberWidth;
-	}
-	[[nodiscard]] int GetLineNumberDigitWidth() const { return m_nLineNumberDigitWidth; }
-	[[nodiscard]] int GetLineNumberDecorationsWidth() const { return m_nLineNumberDecorationsWidth; }
+	[[nodiscard]] int GetLineNumberWidth() const noexcept { return m_lineNumbers.NumberWidth(); }
+	[[nodiscard]] const view::line_number::LineNumberLayout& LineNumbers() const noexcept { return m_lineNumbers; }
 
 	//! クライアントサイズ更新
 	void TextArea_OnSize(
@@ -189,7 +190,6 @@ public:
 	bool TrimRectByArea(RECT* rc) const;
 	bool GenerateClipRect(RECT* rc,const DispPos& sPos,CLayoutXInt nColumns) const;
 	bool GenerateClipRectRight(RECT* rc,const DispPos& sPos) const; //!< 右端まで全部
-	bool GenerateClipRectLine(RECT* rc,const DispPos& sPos) const;  //!< 行全部
 
 	void GenerateTopRect   (RECT* rc, CLayoutInt nLineCount) const;
 	void GenerateBottomRect(RECT* rc, CLayoutInt nLineCount) const;
@@ -222,18 +222,9 @@ private:
 	//テキスト
 private:
 	CLayoutInt	m_nViewTopLine;			/* 表示域の一番上の行(0開始) */
-public:
 	CLayoutInt	m_nViewRowNum;			/* 表示域の行数 */
-
-private:
 	CLayoutInt	m_nViewLeftCol;			/* 表示域の一番左の桁(0開始) */
-public:
 	CLayoutInt	m_nViewColNum;			/* 表示域の桁数 */
-
-	//その他
-	int		m_nViewAlignLeftCols;	/* 行番号域の桁数 */
-	int		m_nLineNumberWidth;		/* 行番号の数字列の幅（装飾余白なし） */
-	int		m_nLineNumberDigitWidth;	/* 行番号のtabular digit幅 */
-	int		m_nLineNumberDecorationsWidth;	/* 行番号右側の装飾余白 */
+	view::line_number::LineNumberLayout m_lineNumbers;
 };
 #endif /* SAKURA_CTEXTAREA_E3BB290D_608F_4F86_B460_8D84F171CB11_H_ */

@@ -27,14 +27,12 @@ namespace window {
 	// 元になるフォントがこのフィクスチャの初期化結果であることを明示する。
 	const DLLSHAREDATA* const pShareData = pcShareData->GetDllShareDataPtr();
 	ASSERT_THAT(pShareData, NotNull());
-	InitCharWidthCache(pShareData->m_Common.m_sView.m_lf);
+	InitCharWidthCache(pShareData->CommonSettings().m_sView.m_lf);
 
 #pragma region CanBeMove
 	// ドキュメントがなくてもエラーにならない
 	EXPECT_THAT(GetDocument(), IsNull());
 
-	// ドキュメントがないのでエラー
-	EXPECT_ANY_THROW(GetEditDoc());
 
 #pragma endregion CanBeMove
 
@@ -47,20 +45,21 @@ namespace window {
 	app->GetIcons().Create(hInst);
 
 	// CEditViewをインスタンス化するにはドキュメントのインスタンスが必要
-	pcEditDoc = app->AdoptDocumentForTesting(std::make_unique<CEditDoc>(nullptr));
+	pcEditDoc = app->AdoptDocumentForTesting(std::make_unique<CEditDoc>(app));
 
 #pragma region CanBeMove
 	// ドキュメントがあるので値を返す
 	EXPECT_THAT(GetDocument(), pcEditDoc);
 
 	// ドキュメントがあるのでエラーにならない
-	EXPECT_NO_THROW([] { GetEditDoc(); });
+	EXPECT_EQ(pcEditDoc, app->GetDocument());
 
 	// 編集ウインドウがなくてもエラーにならない
 	EXPECT_THAT(GetEditWndPtr(), IsNull());
 
 	// 編集ウインドウがないのでエラー
-	EXPECT_ANY_THROW(GetEditWnd());
+	EXPECT_EQ(pcEditDoc->FindEditorWindow(), nullptr);
+	EXPECT_THROW((void)pcEditDoc->RequireEditorWindow(), std::domain_error);
 
 #pragma endregion CanBeMove
 
@@ -82,14 +81,17 @@ namespace window {
 	pcEditDoc->Create();
 
 	// CEditWndを用意する
-	pcEditWnd = app->AdoptEditWindowForTesting(std::make_unique<CEditWnd>());
+	pcEditWnd = app->AdoptEditWindowForTesting(std::make_unique<CEditWnd>(*pcEditDoc));
+	EXPECT_EQ(pcEditDoc, pcEditWnd->GetDocument());
+	EXPECT_EQ(pcEditWnd, &pcEditWnd->GetActiveView().Frame());
 
 #pragma region CanBeMove
 	// 編集ウインドウがあるので値を返す
 	EXPECT_THAT(GetEditWndPtr(), pcEditWnd);
 
 	// 編集ウインドウがあるのでエラーにならない
-	EXPECT_NO_THROW([] { GetEditWnd(); });
+	EXPECT_EQ(pcEditDoc->FindEditorWindow(), pcEditWnd);
+	EXPECT_EQ(&pcEditDoc->RequireEditorWindow(), pcEditWnd);
 
 #pragma endregion CanBeMove
 

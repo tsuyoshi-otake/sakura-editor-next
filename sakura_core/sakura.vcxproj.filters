@@ -364,6 +364,9 @@
     <ClInclude Include="..\sakura_core\config\CConfigurationService.h">
       <Filter>Cpp Source Files\config</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\config\ChangeListeners.h">
+      <Filter>Cpp Source Files\config</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\config\CWorkspaceContextService.h">
       <Filter>Cpp Source Files\config</Filter>
     </ClInclude>
@@ -607,10 +610,10 @@
     <ClInclude Include="..\sakura_core\util\tchar_convert.h">
       <Filter>Cpp Source Files\util</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\util\tchar_template.h">
+    <ClInclude Include="..\sakura_core\util\window.h">
       <Filter>Cpp Source Files\util</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\util\window.h">
+    <ClInclude Include="..\sakura_core\util\WindowTimer.h">
       <Filter>Cpp Source Files\util</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\basis\CLaxInteger.h">
@@ -764,6 +767,9 @@
       <Filter>Cpp Source Files\view\figures</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\prop\CPropCommon.h">
+      <Filter>Cpp Source Files\prop</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\prop\PropertyPage.h">
       <Filter>Cpp Source Files\prop</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\recent\CMRUFile.h">
@@ -922,6 +928,9 @@
     <ClInclude Include="..\sakura_core\dlg\CDlgCompare.h">
       <Filter>Cpp Source Files\dlg</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\dlg\ComparisonTargets.h">
+      <Filter>Cpp Source Files\dlg</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\dlg\CDlgCtrlCode.h">
       <Filter>Cpp Source Files\dlg</Filter>
     </ClInclude>
@@ -1003,6 +1012,9 @@
     <ClInclude Include="..\sakura_core\window\CEditWnd.h">
       <Filter>Cpp Source Files\window</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\window\WindowProjectionGate.h">
+      <Filter>Cpp Source Files\window</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\window\WorkbenchSaveAll.h">
       <Filter>Cpp Source Files\window</Filter>
     </ClInclude>
@@ -1040,6 +1052,12 @@
 	  <Filter>Cpp Source Files\workbench</Filter>
 	</ClInclude>
 	<ClInclude Include="..\sakura_core\workbench\CWorkbenchRuntime.h">
+	  <Filter>Cpp Source Files\workbench</Filter>
+	</ClInclude>
+	<ClInclude Include="..\sakura_core\workbench\WorkerRetirementService.h">
+	  <Filter>Cpp Source Files\workbench</Filter>
+	</ClInclude>
+	<ClInclude Include="..\sakura_core\workbench\RetiringWorker.h">
 	  <Filter>Cpp Source Files\workbench</Filter>
 	</ClInclude>
 	<ClInclude Include="..\sakura_core\workbench\recent\RecentlyOpenedWorkspaceMenuProjection.h">
@@ -1209,9 +1227,6 @@
 	  <Filter>Cpp Source Files\workbench</Filter>
 	</ClInclude>
 
-	<ClInclude Include="..\sakura_core\workbench\keybinding\KeybindingChord.h">
-	  <Filter>Cpp Source Files\workbench</Filter>
-	</ClInclude>
 	<ClInclude Include="..\sakura_core\workbench\layout\WorkbenchLayoutStateTypes.h">
 	  <Filter>Cpp Source Files\workbench</Filter>
 	</ClInclude>
@@ -1641,10 +1656,16 @@
     <ClInclude Include="..\sakura_core\workbench\ports\PortForwardingService.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\remote\window\RemoteSaveAsDialog.h">
+    <ClInclude Include="..\sakura_core\remote\presentation\RemotePickerDialog.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\remote\window\RemoteMarkdownImages.h">
+    <ClInclude Include="..\sakura_core\remote\presentation\RemoteGrepDialog.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\presentation\RemoteSaveAsDialog.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\presentation\RemoteMarkdownImages.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\remote\tasks\RemoteTaskWorkspace.h">
@@ -1656,10 +1677,13 @@
     <ClInclude Include="..\sakura_core\remote\terminal\RemoteTransfer.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\RemotePasteCapture.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\RemotePasteCapture.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\remote\config\RemoteSettings.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\development\RemoteNativeSearch.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\remote\development\RemoteReplace.h">
@@ -1680,7 +1704,7 @@
     <ClInclude Include="..\sakura_core\remote\editor\RemoteEditor.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\remote\window\RemoteConnectionDialog.h">
+    <ClInclude Include="..\sakura_core\remote\presentation\RemoteConnectionDialog.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\remote\files\RemoteFiles.h">
@@ -1713,7 +1737,7 @@
     <ClInclude Include="..\sakura_core\debug\dap\ILocalDebugAdapter.h">
       <Filter>Cpp Source Files\debug</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\debug\window\DebugWorkbenchTool.h">
+    <ClInclude Include="..\sakura_core\debug\presentation\DebugWorkbenchTool.h">
       <Filter>Cpp Source Files\debug</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\debug\runtime\LocalDebugService.h">
@@ -1755,6 +1779,9 @@
     <ClInclude Include="..\sakura_core\platform\process\BoundedProcessRunner.h">
       <Filter>Cpp Source Files\platform</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\process\ChildProcessLaunch.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\platform\process\InheritedHandleList.h">
       <Filter>Cpp Source Files\platform</Filter>
     </ClInclude>
@@ -1762,6 +1789,24 @@
       <Filter>Cpp Source Files\platform</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\platform\foundation\NativeWorkerThread.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\foundation\ScopedSubscription.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\foundation\NotificationDispatch.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\foundation\LockedModel.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\foundation\ChangeNotifications.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\foundation\ListenerRegistry.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\foundation\RetirementReapers.h">
       <Filter>Cpp Source Files\platform</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\platform\foundation\NativeWorkerThreadAbi.h">
@@ -1834,7 +1879,16 @@
     <ClInclude Include="..\sakura_core\platform\controlipc\ControlPlatformRpcServerAdapter.h">
       <Filter>Cpp Source Files\platform</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\platform\controlipc\ControlRpcDispatch.h">
+      <Filter>Cpp Source Files\platform</Filter>
+    </ClInclude>
 	<ClInclude Include="..\sakura_core\platform\controlipc\ControlProfileRpc.h">
+	  <Filter>Cpp Source Files\platform</Filter>
+	</ClInclude>
+	<ClInclude Include="..\sakura_core\platform\controlipc\ControlProjectLaunchRpc.h">
+	  <Filter>Cpp Source Files\platform</Filter>
+	</ClInclude>
+	<ClInclude Include="..\sakura_core\platform\controlipc\ControlProjectLaunchBroker.h">
 	  <Filter>Cpp Source Files\platform</Filter>
 	</ClInclude>
 	<ClInclude Include="..\sakura_core\platform\controlipc\ControlSenpRpc.h">
@@ -1953,10 +2007,16 @@
     <ClInclude Include="..\sakura_core\terminal\session\TerminalSession.h">
       <Filter>Cpp Source Files\terminal</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\terminal\session\TerminalIoWorker.h">
+      <Filter>Cpp Source Files\terminal</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\terminal\session\TerminalEnvironment.h">
       <Filter>Cpp Source Files\terminal</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\terminal\TerminalSessionRetirementService.h">
+      <Filter>Cpp Source Files\terminal</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\terminal\TerminalWorkerRetirementService.h">
       <Filter>Cpp Source Files\terminal</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\terminal\runtime\ITerminalRuntimeService.h">
@@ -1998,76 +2058,79 @@
     <ClInclude Include="..\sakura_core\_main\TerminalHarnessProcessRuntime.h">
       <Filter>Cpp Source Files\_main</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\CTerminalTool.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\CTerminalTool.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\CTerminalWnd.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\CTerminalWnd.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalNativeFrameBridge.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalNativeFrameBridge.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalSurfaceAdapter.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalSurfaceAdapter.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalBuiltinGlyphRenderer.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalBuiltinGlyphRenderer.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalColorResolver.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalColorResolver.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalDWriteRenderer.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalDWriteRenderer.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalFontMetrics.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalFontMetrics.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalRenderPlan.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalRenderPlan.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalViewportGeometry.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalViewportGeometry.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalHeaderLayout.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalHeaderLayout.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalDragDrop.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalDragDrop.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
 	<ClInclude Include="..\sakura_core\terminal\window\TerminalDropOverlay.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalGroupLayout.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalGroupLayout.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalPaneLayout.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalPaneLayout.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalTabPresentation.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalTabPresentation.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalAgentPresence.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalAgentPresence.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalInput.h">
+    <ClInclude Include="..\sakura_core\terminal\input\TerminalInput.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalClipboardPaste.h">
-	  <Filter>Cpp Source Files\terminal\window</Filter>
-	</ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalLink.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalInputPolicy.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalRenderMapping.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalClipboardPaste.h">
+	  <Filter>Cpp Source Files\terminal\window</Filter>
+	</ClInclude>
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalLink.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalScrollbarLayout.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalRenderMapping.h">
+      <Filter>Cpp Source Files\terminal\window</Filter>
+    </ClInclude>
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalScrollbarLayout.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-	<ClInclude Include="..\sakura_core\terminal\window\TerminalWheelInput.h">
+	<ClInclude Include="..\sakura_core\terminal\presentation\TerminalWheelInput.h">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClInclude>
-    <ClInclude Include="..\sakura_core\terminal\window\TerminalTabManager.h">
+    <ClInclude Include="..\sakura_core\terminal\presentation\TerminalTabManager.h">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\markdown\CMarkdownPreviewWnd.h">
@@ -2197,6 +2260,9 @@
       <Filter>Cpp Source Files\_main</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\_main\CControlTray.h">
+      <Filter>Cpp Source Files\_main</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\_main\ProjectWindowLaunch.h">
       <Filter>Cpp Source Files\_main</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\_main\FailedEditorProcessShutdown.h">
@@ -2845,9 +2911,6 @@
     <ClCompile Include="..\sakura_core\util\tchar_convert.cpp">
       <Filter>Cpp Source Files\util</Filter>
     </ClCompile>
-    <ClCompile Include="..\sakura_core\util\tchar_template.cpp">
-      <Filter>Cpp Source Files\util</Filter>
-    </ClCompile>
     <ClCompile Include="..\sakura_core\util\window.cpp">
       <Filter>Cpp Source Files\util</Filter>
     </ClCompile>
@@ -3154,6 +3217,9 @@
     <ClCompile Include="..\sakura_core\prop\CPropCommon.cpp">
       <Filter>Cpp Source Files\prop</Filter>
     </ClCompile>
+    <ClCompile Include="..\sakura_core\prop\PropertyPage.cpp">
+      <Filter>Cpp Source Files\prop</Filter>
+    </ClCompile>
     <ClCompile Include="..\sakura_core\prop\CPropComPlugin.cpp">
       <Filter>Cpp Source Files\prop</Filter>
     </ClCompile>
@@ -3409,6 +3475,9 @@
     <ClCompile Include="..\sakura_core\window\CCustomTitleBar.cpp">
       <Filter>Cpp Source Files\window</Filter>
     </ClCompile>
+    <ClCompile Include="..\sakura_core\window\NativeDocumentSave.cpp">
+      <Filter>Cpp Source Files\window</Filter>
+    </ClCompile>
     <ClCompile Include="..\sakura_core\window\CEditWnd.cpp">
       <Filter>Cpp Source Files\window</Filter>
     </ClCompile>
@@ -3519,9 +3588,6 @@
 	  <Filter>Cpp Source Files\workbench</Filter>
 	</ClCompile>
 
-	<ClCompile Include="..\sakura_core\workbench\keybinding\KeybindingChord.cpp">
-	  <Filter>Cpp Source Files\workbench</Filter>
-	</ClCompile>
 	<ClCompile Include="..\sakura_core\workbench\win32\BuiltinPartProjection.cpp">
 	  <Filter>Cpp Source Files\workbench</Filter>
 	</ClCompile>
@@ -3991,6 +4057,12 @@
 	<ClCompile Include="..\sakura_core\platform\controlipc\ControlProfileRpc.cpp">
 	  <Filter>Cpp Source Files\platform</Filter>
 	</ClCompile>
+	<ClCompile Include="..\sakura_core\platform\controlipc\ControlProjectLaunchRpc.cpp">
+	  <Filter>Cpp Source Files\platform</Filter>
+	</ClCompile>
+	<ClCompile Include="..\sakura_core\platform\controlipc\ControlProjectLaunchBroker.cpp">
+	  <Filter>Cpp Source Files\platform</Filter>
+	</ClCompile>
 	<ClCompile Include="..\sakura_core\platform\controlipc\ControlSenpRpc.cpp">
 	  <Filter>Cpp Source Files\platform</Filter>
 	</ClCompile>
@@ -4137,7 +4209,7 @@
 	<ClCompile Include="..\sakura_core\terminal\window\TerminalDWriteRenderer.cpp">
 	  <Filter>Cpp Source Files\terminal\window</Filter>
 	</ClCompile>
-    <ClCompile Include="..\sakura_core\terminal\window\TerminalKeyboardInput.cpp">
+    <ClCompile Include="..\sakura_core\terminal\input\TerminalKeyboardInput.cpp">
       <Filter>Cpp Source Files\terminal\window</Filter>
     </ClCompile>
 	<ClCompile Include="..\sakura_core\terminal\window\TerminalClipboardPaste.cpp">
@@ -4612,6 +4684,9 @@
     <ClCompile Include="..\sakura_core\workbench\ports\PortForwardingService.cpp">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\window\RemoteGrepDialog.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
     <ClCompile Include="..\sakura_core\remote\window\RemoteSaveAsDialog.cpp">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClCompile>
@@ -4631,6 +4706,9 @@
       <Filter>Cpp Source Files\workbench</Filter>
     </ClCompile>
     <ClCompile Include="..\sakura_core\remote\config\RemoteSettings.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\development\RemoteNativeSearch.cpp">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClCompile>
     <ClCompile Include="..\sakura_core\remote\development\RemoteReplace.cpp">

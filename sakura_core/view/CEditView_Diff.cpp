@@ -20,6 +20,15 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include <algorithm>
+#include <climits>
+#include <cwchar>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include "view/CEditView.h"
@@ -56,7 +65,7 @@ public:
 		nFlgFile12 = nFlgFile12_;
 		szDiffData[0] = 0;
 	}
-	~COutputAdapterDiff(){};
+	~COutputAdapterDiff() override = default;
 
 	bool OutputW([[maybe_unused]] const WCHAR* pBuf, [[maybe_unused]] int size = -1) override { return true; };
 	bool OutputA(const ACHAR* pBuf, int size = -1) override;
@@ -189,7 +198,7 @@ void CEditView::ViewDiffInfo(
 	}
 
 	//分割したビューも更新
-	GetEditWnd().Views_Redraw();
+	Frame().Views_Redraw();
 
 	return;
 }
@@ -376,61 +385,102 @@ void CEditView::AnalyzeDiffInfo(
 	return;
 }
 
-static bool MakeDiffTmpFile_core(CTextOutputStream& out, HWND hwnd, CEditView& view, bool bBom)
+namespace {
+
+enum class DiffWriteResult { Ready, Failed, ReportedByDocumentWriter };
+
+// The caller owns only a successfully written file. Keep ownership here until
+// the writer has closed its streams, including on early return and exceptions.
+template<class Writer>
+BOOL CreateDiffFile(std::span<WCHAR> outputPath, Writer write)
 {
-	CLogicInt y = CLogicInt(0);
-	const wchar_t*	pLineData;
-	if( !hwnd ){
-		const CDocLineMgr& docMgr = view.m_pcEditDoc->m_cDocLineMgr;
-		for(;;){
-			CLogicInt		nLineLen;
-			pLineData = docMgr.GetLine(y)->GetDocLineStrWithEOL(&nLineLen);
-			// 正常終了
-			if( 0 == nLineLen || nullptr == pLineData ) break;
-			if( bBom ){
-				CNativeW cLine2(L"\ufeff");
-				cLine2.AppendString(pLineData, nLineLen);
-				out.WriteString(cLine2.GetStringPtr(), cLine2.GetStringLength());
-				bBom = false;
-			}else{
-				out.WriteString(pLineData,nLineLen);
-			}
-			y++;
-		}
-	}else if( IsSakuraMainWindow(hwnd) ) {
-		const int max_size = (int)GetDllShareData().m_sWorkBuffer.GetWorkBufferCount<const EDIT_CHAR>();
-		pLineData = GetDllShareData().m_sWorkBuffer.GetWorkBuffer<const EDIT_CHAR>();
-		for(;;){
-			int nLineOffset = 0;
-			int nLineLen = 0; //初回用仮値
-			do{
-				// m_sWorkBuffer#m_Workの排他制御。外部コマンド出力/TraceOut/Diffが対象
-				LockGuard<CMutex> guard( CShareData::GetMutexShareWork() );
-				{
-					nLineLen = (int)::SendMessageW( hwnd, MYWM_GETLINEDATA, y, nLineOffset );
-					if( nLineLen == 0 ){ return true; } // EOF => 正常終了
-					if( nLineLen < 0 ){ return false; } // 何かエラー
-					if( bBom ){
-						CNativeW cLine2(L"\ufeff");
-						cLine2.AppendString(pLineData, t_min(nLineLen, max_size));
-						out.WriteString(cLine2.GetStringPtr(), cLine2.GetStringLength());
-						bBom = false;
-					}else{
-						out.WriteString(pLineData, t_min(nLineLen, max_size));
-					}
-				}
-				nLineOffset += max_size;
-			}while(max_size < nLineLen);
-			y++;
-		}
-	}else{
-		return false;
+	const std::unique_ptr<WCHAR, decltype(&std::free)> name(
+		::_wtempnam(nullptr, SAKURA_DIFF_TEMP_PREFIX), &std::free);
+	if (!name || std::wcslen(name.get()) >= outputPath.size()) {
+		WarningMessage(nullptr, LS(STR_DIFF_FAILED));
+		return FALSE;
 	}
-	if( bBom ){
-		out.WriteString(L"\ufeff", 1);
+
+	// _wtempnam suggests a path without reserving it. Never open an existing
+	// file for truncation or include someone else's file in rollback.
+	const auto reserved = ::CreateFileW(name.get(), GENERIC_WRITE, 0, nullptr,
+		CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (reserved == INVALID_HANDLE_VALUE) {
+		WarningMessage(nullptr, LS(STR_DIFF_FAILED_TEMP));
+		return FALSE;
 	}
-	return true;
+	::CloseHandle(reserved);
+	cxx::ResourceHolder<&::DeleteFileW> rollback{ name.get() };
+	auto_strcpy_s(outputPath, name.get());
+
+	const auto fail = [&]() -> BOOL {
+		rollback.reset(nullptr);
+		WarningMessage(nullptr, LS(STR_DIFF_FAILED_TEMP));
+		return FALSE;
+	};
+	try {
+		const auto result = write(name.get());
+		if (result == DiffWriteResult::ReportedByDocumentWriter) return FALSE;
+		if (result == DiffWriteResult::Ready) {
+			(void)rollback.release();
+			return TRUE;
+		}
+	}
+	catch (const CError_FileOpen&) { return fail(); }
+	catch (const CError_FileRead&) { return fail(); }
+	catch (const CError_FileWrite&) { return fail(); }
+	catch (const std::exception&) { return fail(); }
+	return fail();
 }
+
+void WriteDiffChunk(CTextOutputStream& out, const wchar_t* text, int length, bool& bom)
+{
+	if (bom) {
+		CNativeW first(L"\ufeff");
+		first.AppendString(text, length);
+		out.WriteString(first.GetStringPtr(), first.GetStringLength());
+		bom = false;
+	} else {
+		out.WriteString(text, length);
+	}
+}
+
+DiffWriteResult WriteDiffFromWindow(CTextOutputStream& out, cxx::WindowMessage::Handle source,
+	CEditView& view, bool bom)
+{
+	if (!IsSakuraMainWindow(source)) return DiffWriteResult::Failed;
+	auto& work = view.Frame().GetShareData()->Exchange();
+	auto& mutex = CShareData::GetMutexShareWork();
+	CNativeW chunk;
+	for (int line = 0; line < INT_MAX; ++line) {
+		int offset = 0;
+		for (;;) {
+			int remaining;
+			{
+				// MYWM_GETLINEDATA shares this slot with external commands and
+				// TraceOut. Keep the lock through the copy, never through encoding.
+				if (!mutex.Lock()) return DiffWriteResult::Failed;
+				cxx::ResourceHolder<&::ReleaseMutex> unlock{static_cast<HANDLE>(mutex)};
+				const auto reply = ::SendMessageW(source, MYWM_GETLINEDATA, line, offset);
+				if (reply == 0) return DiffWriteResult::Ready;
+				if (reply < 0 || reply > INT_MAX) return DiffWriteResult::Failed;
+				remaining = static_cast<int>(reply);
+				const auto buffer = work.GetBuffer<const EDIT_CHAR>();
+				const auto copied = (std::min)(buffer.size(), static_cast<size_t>(remaining));
+				chunk.SetString(buffer.data(), copied);
+			}
+			const int size = chunk.GetStringLength();
+			if (size <= 0 || size > INT_MAX - offset) return DiffWriteResult::Failed;
+			WriteDiffChunk(out, chunk.GetStringPtr(), size, bom);
+			if (std::ferror(out.GetFp())) return DiffWriteResult::Failed;
+			if (remaining <= size) break;
+			offset += size;
+		}
+	}
+	return DiffWriteResult::Failed;
+}
+
+} // namespace
 
 /*!	一時ファイルを作成する
 	@author	MIK
@@ -441,115 +491,47 @@ static bool MakeDiffTmpFile_core(CTextOutputStream& out, HWND hwnd, CEditView& v
 	@date	2008/01/26	kobake 出力形式修正
 	@date	2013/06/21 エンコードをASCII系にする(SJIS固定をやめる)
 */
-BOOL CEditView::MakeDiffTmpFile( WCHAR* filename, HWND hWnd, ECodeType code, bool bBom )
+BOOL CEditView::MakeDiffTmpFile(std::span<WCHAR> outputPath, cxx::WindowMessage::Handle hWnd, ECodeType code, bool bBom)
 {
-	//一時
-	WCHAR* pszTmpName = _wtempnam( nullptr, SAKURA_DIFF_TEMP_PREFIX );
-	if( nullptr == pszTmpName ){
-		WarningMessage( nullptr, LS(STR_DIFF_FAILED) );
-		return FALSE;
-	}
-
-	wcscpy( filename, pszTmpName );
-	free( pszTmpName );
-
-	//自分か？
-	if( nullptr == hWnd )
-	{
-		EConvertResult eWriteResult = CWriteManager().WriteFile_From_CDocLineMgr(
-			m_pcEditDoc->m_cDocLineMgr,
-			SSaveInfo(
-				filename,
-				code,
-				CEol(EEolType::none),
-				bBom
-			)
-		);
-		return RESULT_FAILURE != eWriteResult;
-	}
-
-	CTextOutputStream out(filename, code, true, false);
-	if(!out){
-		WarningMessage( nullptr, LS(STR_DIFF_FAILED_TEMP) );
-		return FALSE;
-	}
-
-	bool bError = false;
-	try{
-		if( ! MakeDiffTmpFile_core(out, hWnd, *this, bBom) ){
-			bError = true;
+	return CreateDiffFile(outputPath, [&](const WCHAR* filename) {
+		if (!hWnd) {
+			const auto result = CWriteManager().WriteFile_From_CDocLineMgr(
+				m_pcEditDoc->m_cDocLineMgr, SSaveInfo(filename, code, CEol(EEolType::none), bBom));
+			return result == RESULT_FAILURE ? DiffWriteResult::ReportedByDocumentWriter : DiffWriteResult::Ready;
 		}
-	}
-	catch(...){
-		bError = true;
-	}
-	if( bError ){
-		out.Close();
-		_wunlink( filename );	//関数の実行に失敗したとき、一時ファイルの削除は関数内で行う。2005.10.29
-		WarningMessage( nullptr, LS(STR_DIFF_FAILED_TEMP) );
-	}
-
-	return TRUE;
+		CTextOutputStream out(filename, code, true, false);
+		if (!out) return DiffWriteResult::Failed;
+		return WriteDiffFromWindow(out, hWnd, *this, bBom);
+	});
 }
 
 /*!	外部ファイルを指定でのファイルを表示
 */
-BOOL CEditView::MakeDiffTmpFile2( WCHAR* tmpName, const WCHAR* orgName, ECodeType code, ECodeType saveCode )
+BOOL CEditView::MakeDiffTmpFile2(std::span<WCHAR> outputPath, const WCHAR* orgName, ECodeType code, ECodeType saveCode)
 {
-	//一時
-	WCHAR* pszTmpName = _wtempnam( nullptr, SAKURA_DIFF_TEMP_PREFIX );
-	if( nullptr == pszTmpName ){
-		WarningMessage( nullptr, LS(STR_DIFF_FAILED) );
+	const STypeConfigMini* type = nullptr;
+	if (!CDocTypeManager().GetTypeConfigMini(CDocTypeManager().GetDocumentTypeOfPath(orgName), &type)) {
 		return FALSE;
 	}
-
-	wcscpy( tmpName, pszTmpName );
-	free( pszTmpName );
-
-	bool bBom = false;
-	const STypeConfigMini* typeMini = nullptr;
-	if( !CDocTypeManager().GetTypeConfigMini( CDocTypeManager().GetDocumentTypeOfPath( orgName ), &typeMini ) ){
-		return FALSE;
-	}
-	CFileLoad	cfl( typeMini->m_encoding );
-	CTextOutputStream out(tmpName, saveCode, true, false);
-	if(!out){
-		WarningMessage( nullptr, LS(STR_DIFF_FAILED_TEMP) );
-		return FALSE;
-	}
-	try{
-		bool bBigFile;
+	return CreateDiffFile(outputPath, [&](const WCHAR* filename) {
+		CFileLoad source(type->Encoding());
+		CTextOutputStream out(filename, saveCode, true, false);
+		if (!out) return DiffWriteResult::Failed;
+		bool bom = false;
 #ifdef _WIN64
-		bBigFile = true;
+		constexpr bool bigFile = true;
 #else
-		bBigFile = false;
+		constexpr bool bigFile = false;
 #endif
-		cfl.FileOpen( orgName, bBigFile, code, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode(), &bBom );
-		CNativeW cLine;
-		CEol cEol;
-		while( RESULT_FAILURE != cfl.ReadLine( &cLine, &cEol ) ) {
-			const CLogicInt nLineLen = cLine.GetStringLength();
-			const wchar_t* pLineData= cLine.GetStringPtr();
-			if( 0 == nLineLen || nullptr == pLineData ) break;
-			if( bBom ){
-				CNativeW cLine2(L"\ufeff");
-				cLine2.AppendString(pLineData, nLineLen);
-				out.WriteString(cLine2.GetStringPtr(), cLine2.GetStringLength());
-				bBom = false;
-			}else{
-				out.WriteString(pLineData,nLineLen);
-			}
+		source.FileOpen(orgName, bigFile, code, ViewSettings().m_sFile.GetAutoMIMEdecode(), &bom);
+		CNativeW line;
+		CEol eol;
+		while (source.ReadLine(&line, &eol) != RESULT_FAILURE) {
+			if (line.GetStringLength() == 0 || !line.GetStringPtr()) break;
+			WriteDiffChunk(out, line.GetStringPtr(), line.GetStringLength(), bom);
+			if (std::ferror(out.GetFp())) return DiffWriteResult::Failed;
 		}
-		if( bBom ){
-			out.WriteString(L"\ufeff", 1);
-		}
-	}
-	catch(...){
-		out.Close();
-		_wunlink( tmpName );	//関数の実行に失敗したとき、一時ファイルの削除は関数内で行う。
-		WarningMessage( nullptr, LS(STR_DIFF_FAILED_TEMP) );
-		return FALSE;
-	}
-
-	return TRUE;
+		if (bom) out.WriteString(L"\ufeff", 1);
+		return std::ferror(out.GetFp()) ? DiffWriteResult::Failed : DiffWriteResult::Ready;
+	});
 }

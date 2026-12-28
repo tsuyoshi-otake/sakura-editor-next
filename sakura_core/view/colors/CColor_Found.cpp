@@ -72,7 +72,7 @@ bool CColor_Select::EndColor([[maybe_unused]] const CStringRef& cStr, int nPos)
 }
 
 CColor_Found::CColor_Found()
-: validColorNum( 0 )
+: highlightColors{}, validColorNum( 0 )
 {}
 
 void CColor_Found::OnStartScanLogic()
@@ -83,7 +83,7 @@ void CColor_Found::OnStartScanLogic()
 
 	this->validColorNum = 0;
 	for( int color = COLORIDX_SEARCH; color <= COLORIDX_SEARCHTAIL; ++color ) {
-		if( m_pTypeData->m_ColorInfoArr[ color ].m_bDisp ) {
+		if( m_pTypeData->Syntax().Colors()[ color ].Visible() ) {
 			this->highlightColors[ this->validColorNum++ ] = EColorIndexType( color );
 		}
 	}
@@ -92,8 +92,8 @@ void CColor_Found::OnStartScanLogic()
 bool CColor_Found::BeginColor(const CStringRef& cStr, int nPos)
 {
 	if(!cStr.IsValid())return false;
-	const CEditView* pcView = CColorStrategyPool::getInstance()->GetCurrentView();
-	if( !pcView->m_bCurSrchKeyMark || 0 == this->validColorNum ){
+	auto* const pcView = CColorStrategyPool::getInstance()->GetCurrentView();
+	if( !pcView || !pcView->m_bCurSrchKeyMark || 0 == this->validColorNum ){
 		return false;
 	}
 
@@ -101,13 +101,9 @@ bool CColor_Found::BeginColor(const CStringRef& cStr, int nPos)
 	//        検索ヒットフラグ設定 -> bSearchStringMode            //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	// 2002.02.08 hor 正規表現の検索文字列マークを少し高速化
-	if( pcView->m_sCurSearchOption.bWordOnly || (m_nSearchResult && m_nSearchStart < nPos) ){
-		m_nSearchResult = pcView->IsSearchString(
-			cStr,
-			CLogicInt(nPos),
-			&m_nSearchStart,
-			&m_nSearchEnd
-		);
+	if( pcView->CurrentSearchPattern().GetSearchOption().WholeWords() || (m_nSearchResult && m_nSearchStart < nPos) ){
+		m_nSearchResult = pcView->MatchSearchHighlight(
+			cStr, CLogicInt(nPos), m_nSearchStart, m_nSearchEnd);
 	}
 	//マッチ文字列検出
 	if( m_nSearchResult && m_nSearchStart==nPos){

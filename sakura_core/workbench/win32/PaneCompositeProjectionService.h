@@ -17,13 +17,30 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::win32 {
 
 inline constexpr std::size_t kPaneCompositeHostCount = 3;
 
-struct PaneCompositeHostState final {
+class PaneCompositeHostState final {
+public:
+	PaneCompositeHostState() = default;
+	PaneCompositeHostState(layout::EWorkbenchViewContainerLocation hostLocation,
+		std::string_view part, bool isVisible, std::optional<std::uint32_t> extentDip,
+		std::optional<std::string> activeId, std::optional<std::string> attachedId)
+		: location(hostLocation), partId(part), visible(isVisible), committedExtentDip(extentDip),
+		activeContainerId(std::move(activeId)), attachedContainerId(std::move(attachedId)) {}
+
+	[[nodiscard]] auto Location() const noexcept { return location; }
+	[[nodiscard]] const auto& PartId() const noexcept { return partId; }
+	[[nodiscard]] auto Visible() const noexcept { return visible; }
+	[[nodiscard]] auto CommittedExtentDip() const noexcept { return committedExtentDip; }
+	[[nodiscard]] const auto& ActiveContainerId() const noexcept { return activeContainerId; }
+	[[nodiscard]] const auto& AttachedContainerId() const noexcept { return attachedContainerId; }
+
+private:
 	layout::EWorkbenchViewContainerLocation location{
 		layout::EWorkbenchViewContainerLocation::SideBar };
 	std::string partId;
@@ -33,19 +50,38 @@ struct PaneCompositeHostState final {
 	//! The page physically owned by this host. It is separate from logical activation.
 	std::optional<std::string> attachedContainerId;
 
-	[[nodiscard]] bool operator==(const PaneCompositeHostState&) const noexcept = default;
+	friend bool operator==(const PaneCompositeHostState&, const PaneCompositeHostState&) noexcept = default;
 };
 
-struct PaneCompositeFocusProjection final {
+class PaneCompositeFocusProjection final {
+public:
+	PaneCompositeFocusProjection(std::string part, std::optional<layout::EWorkbenchViewContainerLocation> target,
+		std::optional<std::string> container, std::optional<std::string> view) noexcept
+		: partId(std::move(part)), location(target), containerId(std::move(container)), viewId(std::move(view)) {}
+
+	[[nodiscard]] const auto& PartId() const noexcept { return partId; }
+	[[nodiscard]] auto Location() const noexcept { return location; }
+	[[nodiscard]] const auto& ContainerId() const noexcept { return containerId; }
+	[[nodiscard]] const auto& ViewId() const noexcept { return viewId; }
+
+private:
 	std::string partId;
 	std::optional<layout::EWorkbenchViewContainerLocation> location;
 	std::optional<std::string> containerId;
 	std::optional<std::string> viewId;
 
-	[[nodiscard]] bool operator==(const PaneCompositeFocusProjection&) const noexcept = default;
+	friend bool operator==(const PaneCompositeFocusProjection&, const PaneCompositeFocusProjection&) noexcept = default;
 };
 
-struct PaneCompositeProjection final {
+class PaneCompositeProjection final {
+public:
+	[[nodiscard]] auto Generation() const noexcept { return generation; }
+	[[nodiscard]] auto Revision() const noexcept { return revision; }
+	[[nodiscard]] const auto& Hosts() const noexcept { return hosts; }
+	[[nodiscard]] const auto& Focus() const noexcept { return focus; }
+
+private:
+	friend class PaneCompositeProjectionService;
 	std::uint64_t generation{};
 	std::uint64_t revision{};
 	std::array<PaneCompositeHostState, kPaneCompositeHostCount> hosts;
@@ -93,21 +129,35 @@ enum class EPaneCompositePrepareStatus : std::uint8_t {
 	InternalFailure,
 };
 
-struct PaneCompositePreparationToken final {
+class PaneCompositePreparationToken final {
+public:
+	PaneCompositePreparationToken() = default;
+
+private:
+	friend class PaneCompositeProjectionService;
+	explicit PaneCompositePreparationToken(std::uint64_t id) noexcept : value(id) {}
 	std::uint64_t value{};
 	[[nodiscard]] bool operator==(const PaneCompositePreparationToken&) const noexcept = default;
 };
 
-struct PaneCompositePrepareResult final {
-	EPaneCompositePrepareStatus status{ EPaneCompositePrepareStatus::InternalFailure };
-	std::optional<PaneCompositePreparationToken> token;
-	std::optional<layout::EWorkbenchViewContainerLocation> failedLocation;
-	std::array<std::optional<PaneCompositeHostState>, kPaneCompositeHostCount> finalStates;
+class PaneCompositePrepareResult final {
+public:
+	[[nodiscard]] auto Status() const noexcept { return status; }
+	[[nodiscard]] auto Token() const noexcept { return token; }
+	[[nodiscard]] auto FailedLocation() const noexcept { return failedLocation; }
+	[[nodiscard]] const auto& FinalStates() const noexcept { return finalStates; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EPaneCompositePrepareStatus::Prepared && token.has_value();
 	}
+
+private:
+	friend class PaneCompositeProjectionService;
+	EPaneCompositePrepareStatus status{ EPaneCompositePrepareStatus::InternalFailure };
+	std::optional<PaneCompositePreparationToken> token;
+	std::optional<layout::EWorkbenchViewContainerLocation> failedLocation;
+	std::array<std::optional<PaneCompositeHostState>, kPaneCompositeHostCount> finalStates;
 };
 
 enum class EPaneCompositeCommitStatus : std::uint8_t {
@@ -121,16 +171,24 @@ enum class EPaneCompositeCommitStatus : std::uint8_t {
 	InternalFailure,
 };
 
-struct PaneCompositeCommitResult final {
-	EPaneCompositeCommitStatus status{ EPaneCompositeCommitStatus::InternalFailure };
-	std::optional<layout::EWorkbenchViewContainerLocation> failedLocation;
-	std::optional<layout::EWorkbenchViewContainerLocation> compensationFailedLocation;
-	std::array<std::optional<PaneCompositeHostState>, kPaneCompositeHostCount> finalStates;
+class PaneCompositeCommitResult final {
+public:
+	[[nodiscard]] auto Status() const noexcept { return status; }
+	[[nodiscard]] auto FailedLocation() const noexcept { return failedLocation; }
+	[[nodiscard]] auto CompensationFailedLocation() const noexcept { return compensationFailedLocation; }
+	[[nodiscard]] const auto& FinalStates() const noexcept { return finalStates; }
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EPaneCompositeCommitStatus::Committed;
 	}
+
+private:
+	friend class PaneCompositeProjectionService;
+	EPaneCompositeCommitStatus status{ EPaneCompositeCommitStatus::InternalFailure };
+	std::optional<layout::EWorkbenchViewContainerLocation> failedLocation;
+	std::optional<layout::EWorkbenchViewContainerLocation> compensationFailedLocation;
+	std::array<std::optional<PaneCompositeHostState>, kPaneCompositeHostCount> finalStates;
 };
 
 enum class EPaneCompositeCancelStatus : std::uint8_t {
@@ -145,11 +203,17 @@ enum class EPaneCompositeCloseStatus : std::uint8_t {
 	HostCloseFailed,
 };
 
-struct PaneCompositeSupportedLocationsResult final {
-	std::vector<layout::EWorkbenchViewContainerLocation> locations;
-	bool complete{};
+class PaneCompositeSupportedLocationsResult final {
+public:
+	[[nodiscard]] const auto& Locations() const noexcept { return locations; }
+	[[nodiscard]] auto Complete() const noexcept { return complete; }
 
 	[[nodiscard]] bool Contains(layout::EWorkbenchViewContainerLocation location) const noexcept;
+
+private:
+	friend class PaneCompositeProjectionService;
+	std::vector<layout::EWorkbenchViewContainerLocation> locations;
+	bool complete{};
 };
 
 //! One staged owner for Primary Side Bar, Panel, and Auxiliary Bar projection.

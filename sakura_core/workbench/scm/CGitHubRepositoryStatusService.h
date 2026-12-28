@@ -9,6 +9,7 @@
 #pragma once
 
 #include "workbench/scm/GitHubRepositoryStatus.h"
+#include "cxx/ResourceHolder.hpp"
 #include "workbench/scm/GitOutputChannel.h"
 
 #include <Windows.h>
@@ -17,6 +18,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -54,7 +56,7 @@ public:
 	void SetGitOutputSink(GitOutputSink sink);
 	//! Probe the current root again, no more often than `kMinimumRefreshInterval`.
 	void Refresh();
-	[[nodiscard]] GitHubRepositoryStatus Current() const;
+	[[nodiscard]] GitHubRepositoryStatus Current();
 	//! Cancels any probe and joins the worker. Idempotent; no callback runs afterwards.
 	void Shutdown() noexcept;
 
@@ -64,9 +66,9 @@ private:
 	void Publish(std::uint64_t generation, const GitHubRepositoryStatus& status);
 
 	ChangedCallback m_changed;
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::condition_variable m_wake;
-	HANDLE m_stop = nullptr;
+	cxx::ResourceHolder<&::CloseHandle> m_stop{ nullptr };
 	std::wstring m_root;
 	std::uint64_t m_generation = 0;
 	bool m_probePending = false;
@@ -74,7 +76,7 @@ private:
 	std::optional<std::chrono::steady_clock::time_point> m_lastProbeStart;
 	//! Snapshotted under `m_mutex` together with the root and generation, so a
 	//! probe logs through one consistent sink for its whole run.
-	GitOutputSink m_outputSink;
+	std::shared_ptr<const GitOutputSink> m_outputSink;
 	GitHubRepositoryStatus m_status;
 	std::thread m_worker;
 };

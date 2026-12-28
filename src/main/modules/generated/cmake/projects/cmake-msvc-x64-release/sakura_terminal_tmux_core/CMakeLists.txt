@@ -19,6 +19,7 @@ add_library(sakura_terminal_tmux_core STATIC
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxCommandDispatcher.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxFormatEvaluator.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxTargetResolver.cpp"
+  "${SAKURA_REPO_ROOT}/sakura_core/terminal/contract/TerminalTargetTypes.h"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxArgumentParser.h"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxCli.h"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxCommandDispatcher.h"
@@ -27,6 +28,7 @@ add_library(sakura_terminal_tmux_core STATIC
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxTargetResolver.h"
 )
 target_include_directories(sakura_terminal_tmux_core PUBLIC "${SAKURA_REPO_ROOT}/sakura_core")
+target_include_directories(sakura_terminal_tmux_core PRIVATE "${SAKURA_REPO_ROOT}/sakura_core/include")
 target_compile_features(sakura_terminal_tmux_core PRIVATE cxx_std_20)
 set_property(TARGET sakura_terminal_tmux_core PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
 set_target_properties(sakura_terminal_tmux_core PROPERTIES COMPILE_PDB_NAME "sakura_terminal_tmux_core.compile" COMPILE_PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/pdb" PDB_NAME "sakura_terminal_tmux_core" PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/pdb")

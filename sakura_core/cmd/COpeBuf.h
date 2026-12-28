@@ -18,6 +18,7 @@
 
 class COpeBuf;
 
+#include <memory>
 #include <vector>
 #include "_main/global.h"
 class COpeBlk;/// 2002/2/10 aroka
@@ -52,7 +53,7 @@ public:
 	void ClearAll();							//!< 全要素のクリア
 	//! Retain all undo/redo blocks and both positions in an empty buffer until commit.
 	void SwapRevertHistory( COpeBuf& staged ) noexcept;
-	bool AppendOpeBlk( COpeBlk* pcOpeBlk );		//!< 操作ブロックの追加
+	bool AppendOpeBlk( std::unique_ptr<COpeBlk> pcOpeBlk );		//!< 操作ブロックの追加
 	void SetNoModified();						//!< 現在位置で無変更な状態になったことを通知
 	//! The old saved position no longer represents the external resource.
 	//! Keep all history, but no undo/redo position can claim a clean buffer.
@@ -66,7 +67,7 @@ public:
 	void DUMP();								//!< 編集操作要素ブロックのダンプ
 
 private:
-	std::vector<COpeBlk*>	m_vCOpeBlkArr;		//!< 操作ブロックの配列
+	std::vector<std::unique_ptr<COpeBlk>>	m_vCOpeBlkArr;		//!< 操作ブロックの配列
 	int						m_nCurrentPointer;	//!< 現在位置
 	int						m_nNoModifiedIndex;	//!< 無変更な状態になった位置
 };

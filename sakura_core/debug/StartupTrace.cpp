@@ -27,7 +27,16 @@ struct TraceState {
 	std::atomic<bool> firstContentPainted{false};
 	LARGE_INTEGER frequency{};
 	HANDLE file{INVALID_HANDLE_VALUE};
-	std::mutex writeMutex;
+	void Append(const char* record, DWORD size) noexcept
+	{
+		std::lock_guard lock(writeMutex);
+		DWORD written{};
+		(void)::WriteFile(file, record, size, &written, nullptr);
+	}
+
+	TraceState() = default;
+	TraceState(const TraceState&) = delete;
+	TraceState& operator=(const TraceState&) = delete;
 
 	~TraceState()
 	{
@@ -35,6 +44,9 @@ struct TraceState {
 			::CloseHandle(file);
 		}
 	}
+
+private:
+	std::mutex writeMutex;
 };
 
 struct FirstContentPaintMetrics {
@@ -323,7 +335,7 @@ void FlushStartupDocumentMetricRecords()
 void WriteRecord(CStartupTrace::Event event, std::int64_t value1, std::int64_t value2, const char* detail)
 {
 	auto& state = GetTraceState();
-	if (!state.enabled.load(std::memory_order_relaxed)) {
+	if (!state.enabled.load(std::memory_order_acquire)) {
 		return;
 	}
 
@@ -346,9 +358,7 @@ void WriteRecord(CStartupTrace::Event event, std::int64_t value1, std::int64_t v
 		return;
 	}
 
-	std::lock_guard lock(state.writeMutex);
-	DWORD written{};
-	(void)::WriteFile(state.file, buffer.data(), static_cast<DWORD>(length), &written, nullptr);
+	state.Append(buffer.data(), static_cast<DWORD>(length));
 }
 }
 

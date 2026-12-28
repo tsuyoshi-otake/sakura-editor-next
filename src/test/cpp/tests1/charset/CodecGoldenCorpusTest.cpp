@@ -27,7 +27,10 @@ using namespace std::string_view_literals;
 struct Codec {
 	const std::string_view name;
 	const ECodeType type;
-	const int flags = 0;
+	const int flags;
+
+	constexpr Codec(std::string_view label, ECodeType encoding, int options = 0) noexcept
+		: name(label), type(encoding), flags(options) {}
 };
 
 constexpr std::array kCodecs{
@@ -194,12 +197,17 @@ TEST(CodecGoldenCorpus, MatchesRecordedRows)
 
 TEST(CodecGoldenCorpus, DecodesLiteralVectors)
 {
-	const struct {
-		Codec codec;
-		std::string_view input;
-		std::wstring_view expected;
-		EConvertResult result;
-	} vectors[]{
+	struct DecodeVector {
+		const Codec codec;
+		const std::string_view input;
+		const std::wstring_view expected;
+		const EConvertResult result;
+
+		constexpr DecodeVector(Codec variant, std::string_view bytes, std::wstring_view units,
+			EConvertResult outcome) noexcept
+			: codec(variant), input(bytes), expected(units), result(outcome) {}
+	};
+	constexpr DecodeVector vectors[]{
 		{ { "SJIS hiragana", CODE_SJIS }, "\x82\xA0"sv, L"\u3042"sv, RESULT_COMPLETE },
 		{ { "SJIS undecodable byte", CODE_SJIS }, "\x80"sv, L"\xDC80"sv, RESULT_COMPLETE },
 		{ { "SJIS truncated lead", CODE_SJIS }, "A\x82"sv, L"A\xDC82"sv, RESULT_COMPLETE },

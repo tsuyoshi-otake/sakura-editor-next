@@ -27,11 +27,9 @@ namespace workbench::problems {
 //! upstream `markerService.getStatistics()` の表示対象分。Hint は unknowns に
 //! 畳まれて表示されないため、ここには出ない。
 struct ProblemsStatusCounts final {
-	std::uint32_t errors{};
-	std::uint32_t warnings{};
-	std::uint32_t infos{};
-
-	[[nodiscard]] bool operator==(const ProblemsStatusCounts&) const noexcept = default;
+	const std::uint32_t errors{};
+	const std::uint32_t warnings{};
+	const std::uint32_t infos{};
 };
 
 //! スナップショット内の Error/Warning/Info マーカーをそのまま数える
@@ -66,10 +64,8 @@ struct ProblemsStatusCounts final {
 //! `statusbar.currentProblem` に出す 1 項目。`text` は
 //! `"$(error|warning|info) <message の先頭行>"`。
 struct CurrentProblemStatus final {
-	EMarkerSeverity severity{ EMarkerSeverity::Error };
-	std::wstring text;
-
-	[[nodiscard]] bool operator==(const CurrentProblemStatus&) const noexcept = default;
+	const EMarkerSeverity severity{ EMarkerSeverity::Error };
+	const std::wstring text;
 };
 
 //! upstream `ShowCurrentMarkerInStatusbarContribution.getMarker()`:

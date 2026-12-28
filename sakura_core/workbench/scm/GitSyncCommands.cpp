@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cwctype>
+#include <unordered_map>
 #include <utility>
 
 namespace workbench::scm {
@@ -104,22 +105,20 @@ void Notify(const GitSyncCommandContext& context, std::wstring_view message)
 
 [[nodiscard]] std::wstring DecodeStandardOutput(const GitExecutionResult& result)
 {
-	const std::string_view bytes(
-		reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size());
-	return DecodeGitOutput(bytes);
+	return DecodeGitOutput(result.OutputBytes());
 }
 
 [[nodiscard]] std::wstring DecodeStandardError(const GitExecutionResult& result)
 {
-	return DecodeGitOutput(result.standardError);
+	return DecodeGitOutput(result.StandardError());
 }
 
 [[nodiscard]] std::wstring ToLower(std::wstring_view value)
 {
 	std::wstring lowered(value);
-	for (auto& character : lowered) {
-		character = static_cast<wchar_t>(std::towlower(static_cast<std::wint_t>(character)));
-	}
+	std::ranges::transform(lowered, lowered.begin(), [](wchar_t character) {
+		return static_cast<wchar_t>(std::towlower(static_cast<std::wint_t>(character)));
+	});
 	return lowered;
 }
 
@@ -322,20 +321,18 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 	return ClassifyGitPushFailure(result, EGitForcePushMode::None);
 }
 
-[[nodiscard]] bool RunStep(
+[[nodiscard]] GitSyncCommandResult RunStep(
 	const GitSyncCommandContext& context,
 	const std::vector<std::wstring>& arguments,
-	GitFailureClassifier classify,
-	GitSyncCommandResult& failure)
+	GitFailureClassifier classify)
 {
 	const auto result = context.run(arguments);
-	if (result.Succeeded() && result.exitCode == 0) {
-		return true;
+	if (result.ExitedWithZero()) {
+		return Succeeded();
 	}
 	auto described = DescribeGitSyncFailure(classify(result), result, context.text);
 	Notify(context, described.message);
-	failure = Failed(std::move(described));
-	return false;
+	return Failed(std::move(described));
 }
 
 //!
@@ -347,9 +344,8 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 //! protect.
 //!
 [[nodiscard]] bool ConfirmNotRebased(
-	const GitSyncCommandContext& context, const GitSyncRepositoryState& state, bool& cancelled)
+	const GitSyncCommandContext& context, const GitSyncRepositoryState& state)
 {
-	cancelled = false;
 	if (context.configuration.ignoreRebaseWarning) {
 		return true;
 	}
@@ -362,18 +358,14 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 	}
 	const auto prompt = BuildMaybeRebasedPrompt(state.headName, context.text);
 	const auto pick = context.confirm(prompt);
-	if (pick.has_value() && *pick == 0) {
-		return true;
-	}
-	cancelled = true;
-	return false;
+	return pick.has_value() && *pick == 0;
 }
 
 // Git for Windows adds a vendor suffix (e.g. 2.47.1.windows.2).
 [[nodiscard]] bool SupportsPullAutoStash(const GitExecutionResult& version)
 {
-	if (version.standardOutput.empty()) return false;
-	std::string_view text(reinterpret_cast<const char*>(version.standardOutput.data()), version.standardOutput.size());
+	if (version.StandardOutput().empty()) return false;
+	std::string_view text(version.OutputBytes());
 	constexpr std::string_view prefix = "git version ";
 	if (!text.starts_with(prefix)) return false;
 	const auto* end = text.data() + text.size();
@@ -396,18 +388,17 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 		Notify(context, described.message);
 		return Failed(std::move(described));
 	};
-	GitPullOptions options;
-	options.tags = context.configuration.pullTags;
+	bool autoStash = false;
 	if (context.configuration.autoStash) {
 		const auto version = context.run({ L"--version" });
-		if (!version.Succeeded() || version.exitCode != 0) return failure(version);
-		options.autoStash = SupportsPullAutoStash(version);
-		if (!options.autoStash) {
+		if (!version.ExitedWithZero()) return failure(version);
+		autoStash = SupportsPullAutoStash(version);
+		if (!autoStash) {
 			// Upstream's pre-2.27 fallback pops an unqualified stash after
 			// pulling. A clean tracked tree needs no fallback at all.
 			const auto status = context.run({ L"status", L"--porcelain", L"--untracked-files=no" });
-			if (!status.Succeeded() || status.exitCode != 0) return failure(status);
-			if (!status.standardOutput.empty()) {
+			if (!status.ExitedWithZero()) return failure(status);
+			if (!status.StandardOutput().empty()) {
 				auto message = ResolveText(context, "GitAutoStashRequiresGit",
 					L"Automatic stashing requires Git 2.27 or later. Update Git or stash your local changes before pulling.");
 				Notify(context, message);
@@ -416,15 +407,16 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 		}
 	}
 
+	const GitPullOptions options{ .tags = context.configuration.pullTags, .autoStash = autoStash };
 	const auto pull = context.run(BuildGitPullArguments(rebase, remote, branch, options));
-	if (!pull.Succeeded() || pull.exitCode != 0) return failure(pull);
+	if (!pull.ExitedWithZero()) return failure(pull);
 	if (options.autoStash) {
 		// A successful integration can still leave unresolved files after
 		// applying the stash. Inspect the index irrespective of Git's locale.
 		const auto unmerged = context.run({ L"ls-files", L"--unmerged", L"-z" });
-		if (!unmerged.Succeeded() || unmerged.exitCode != 0) return failure(unmerged);
-		if (!unmerged.standardOutput.empty() ||
-			pull.standardError.find("Applying autostash resulted in conflicts.") != std::string::npos) {
+		if (!unmerged.ExitedWithZero()) return failure(unmerged);
+		if (!unmerged.StandardOutput().empty() ||
+			pull.StandardError().find("Applying autostash resulted in conflicts.") != std::string::npos) {
 			auto message = ResolveText(context, "GitAutoStashConflict",
 				L"Local changes could not be restored cleanly. Resolve conflicts and inspect git stash list before applying any saved changes.");
 			Notify(context, message);
@@ -438,11 +430,7 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 [[nodiscard]] GitSyncCommandResult PushWith(
 	const GitSyncCommandContext& context, const GitPushOptions& options)
 {
-	GitSyncCommandResult failure;
-	if (!RunStep(context, BuildGitPushArguments(options), &ClassifyPlainPushFailure, failure)) {
-		return failure;
-	}
-	return Succeeded();
+	return RunStep(context, BuildGitPushArguments(options), &ClassifyPlainPushFailure);
 }
 
 } // namespace
@@ -454,9 +442,12 @@ std::vector<std::wstring> BuildGitRemoteArguments()
 
 std::vector<GitRemote> ParseGitRemotes(std::string_view bytes)
 {
-	std::vector<GitRemote> remotes;
 	const auto text = DecodeGitOutput(bytes);
-	(void)AnyLine(text, [&remotes](std::wstring_view line) {
+	// Views refer to the decoded text until we materialize the final remotes.
+	// Keep the order of the first appearance and the last URL per direction.
+	std::unordered_map<std::wstring_view, std::pair<std::wstring_view, std::wstring_view>> urls;
+	std::vector<std::wstring_view> order;
+	(void)AnyLine(text, [&urls, &order](std::wstring_view line) {
 		while (!line.empty() && (line.front() == L' ' || line.front() == L'\t')) {
 			line.remove_prefix(1);
 		}
@@ -491,28 +482,26 @@ std::vector<GitRemote> ParseGitRemotes(std::string_view bytes)
 		const auto url = fields[1];
 		const auto type = fields.size() > 2 ? fields[2] : std::wstring_view{};
 
-		auto found = std::find_if(
-			remotes.begin(), remotes.end(), [name](const GitRemote& remote) { return remote.name == name; });
-		if (found == remotes.end()) {
-			remotes.push_back(GitRemote{ std::wstring(name), {}, {}, false });
-			found = std::prev(remotes.end());
-		}
+		const auto [found, inserted] = urls.try_emplace(name);
+		if (inserted) order.push_back(name);
+		auto& [fetch, push] = found->second;
 		if (ContainsInsensitive(type, L"fetch")) {
-			found->fetchUrl.assign(url);
+			fetch = url;
 		} else if (ContainsInsensitive(type, L"push")) {
-			found->pushUrl.assign(url);
+			push = url;
 		} else {
 			// An unrecognized type is upstream's `else`: the URL serves both.
-			found->fetchUrl.assign(url);
-			found->pushUrl.assign(url);
+			fetch = url;
+			push = url;
 		}
 		return false;
 	});
 
-	// Upstream applies this after parsing, to every remote, regardless of which
-	// of its two parsers produced them.
-	for (auto& remote : remotes) {
-		remote.isReadOnly = remote.pushUrl.empty() || remote.pushUrl == L"no_push";
+	std::vector<GitRemote> remotes;
+	remotes.reserve(order.size());
+	for (const auto name : order) {
+		const auto& [fetch, push] = urls.at(name);
+		remotes.emplace_back(std::wstring(name), std::wstring(fetch), std::wstring(push));
 	}
 	return remotes;
 }
@@ -523,7 +512,7 @@ const GitRemote* FindGitRemote(const std::vector<GitRemote>& remotes, std::wstri
 		return nullptr;
 	}
 	const auto found = std::find_if(
-		remotes.begin(), remotes.end(), [name](const GitRemote& remote) { return remote.name == name; });
+		remotes.begin(), remotes.end(), [name](const GitRemote& remote) { return remote.Name() == name; });
 	return found == remotes.end() ? nullptr : &*found;
 }
 
@@ -610,7 +599,7 @@ std::vector<std::wstring> BuildMaybeRebasedArguments(std::wstring_view branch)
 
 bool ParseMaybeRebased(const GitExecutionResult& result)
 {
-	if (!result.Succeeded() || result.exitCode != 0) {
+	if (!result.ExitedWithZero()) {
 		return false;
 	}
 	const auto text = DecodeStandardOutput(result);
@@ -750,45 +739,46 @@ GitSyncFailure DescribeGitSyncFailure(EGitSyncFailureReason reason, const GitExe
 GitSyncFailure DescribeGitSyncFailure(
 	EGitSyncFailureReason reason, const GitExecutionResult& result, const GitRefTextResolver& text)
 {
-	GitSyncFailure failure{ reason, RecoveryForGitSyncFailure(reason), {} };
+	const auto recovery = RecoveryForGitSyncFailure(reason);
+	std::wstring message;
 	if (reason == EGitSyncFailureReason::None) {
-		return failure;
+		return { reason, recovery, std::move(message) };
 	}
 
 	// A command that never produced a process has no git sentence to quote, so
 	// the shared renderer answers before any of upstream's texts apply.
-	switch (result.status) {
+	switch (result.Status()) {
 	case EGitExecutionStatus::Succeeded:
 	case EGitExecutionStatus::Failed:
 		break;
 	default:
-		failure.message = DescribeGitFailure(result, text);
-		return failure;
+		message = DescribeGitFailure(result, text);
+		return { reason, recovery, std::move(message) };
 	}
 
 	switch (reason) {
 	case EGitSyncFailureReason::DirtyWorkTree:
-		failure.message = ResolveText(text, "GitDirtyWorkTree",
+		message = ResolveText(text, "GitDirtyWorkTree",
 			L"Please clean your repository working tree before checkout.");
 		break;
 	case EGitSyncFailureReason::PushRejected:
-		failure.message = ResolveText(text, "GitPushRejected",
+		message = ResolveText(text, "GitPushRejected",
 			L"Can't push refs to remote. Try running \"Pull\" first to integrate your changes.");
 		break;
 	case EGitSyncFailureReason::ForcePushWithLeaseRejected:
 	case EGitSyncFailureReason::ForcePushWithLeaseIfIncludesRejected:
-		failure.message = ResolveText(text, "GitForcePushRejected",
+		message = ResolveText(text, "GitForcePushRejected",
 			L"Can't force push refs to remote. The tip of the remote-tracking branch has been updated "
 			L"since the last checkout. Try running \"Pull\" first to pull the latest changes from the "
 			L"remote branch first.");
 		break;
 	case EGitSyncFailureReason::Conflict:
-		failure.message = ResolveText(text, "GitConflict",
+		message = ResolveText(text, "GitConflict",
 			L"There are merge conflicts. Please resolve them before committing your changes.");
 		break;
 	case EGitSyncFailureReason::AuthenticationFailed: {
 		const auto target = ExtractAuthenticationTarget(DecodeStandardError(result));
-		failure.message = target.empty()
+		message = target.empty()
 			? ResolveText(text, "GitAuthenticationFailed", L"Failed to authenticate to git remote.")
 			: ResolveText(text, "GitAuthenticationFailedTarget",
 				L"Failed to authenticate to git remote:\n\n{0}", target);
@@ -798,14 +788,14 @@ GitSyncFailure DescribeGitSyncFailure(
 		// Upstream also offers a `Learn More` action opening
 		// https://aka.ms/vscode-setup-git. There is no notification-action
 		// surface on this path, so the sentence stands alone.
-		failure.message = ResolveText(text, "GitNoUserNameConfigured",
+		message = ResolveText(text, "GitNoUserNameConfigured",
 			L"Make sure you configure your \"user.name\" and \"user.email\" in git.");
 		break;
 	default:
-		failure.message = BuildHintMessage(result);
+		message = BuildHintMessage(result);
 		break;
 	}
-	return failure;
+	return { reason, recovery, std::move(message) };
 }
 
 bool SplitGitUpstream(std::wstring_view upstream, std::wstring& remote, std::wstring& name)
@@ -819,21 +809,18 @@ bool SplitGitUpstream(std::wstring_view upstream, std::wstring& remote, std::wst
 	return true;
 }
 
-GitSyncRepositoryState BuildGitSyncRepositoryState(const GitScmState& state, std::vector<GitRemote> remotes)
+GitSyncRepositoryState BuildGitSyncRepositoryState(const GitScmState& state,
+	std::vector<GitRemote> remotes, bool commitJustSucceeded)
 {
-	GitSyncRepositoryState result;
-	result.remotes = std::move(remotes);
-	if (!state.repository) {
-		return result;
-	}
-	result.headName = state.branch;
-	result.ahead = state.ahead;
-	result.behind = state.behind;
-	// An upstream with no slash is not a tracking ref, so neither half is
-	// guessed; the branch is then treated as untracked, which is the state
-	// `git.publish` exists for.
-	(void)SplitGitUpstream(state.upstream, result.upstreamRemote, result.upstreamName);
-	return result;
+	if (!state.IsRepository()) return { .remotes = std::move(remotes) };
+	// An upstream without a slash is not a tracking ref. Keep both halves
+	// empty so publish, and only publish, can establish tracking.
+	std::wstring remote;
+	std::wstring name;
+	(void)SplitGitUpstream(state.Upstream(), remote, name);
+	const bool committed = commitJustSucceeded && !state.Branch().empty() && !remote.empty();
+	return { state.Branch(), std::move(remote), std::move(name),
+		committed ? (std::max)(state.Ahead(), 1) : state.Ahead(), state.Behind(), std::move(remotes) };
 }
 
 std::vector<GitRemotePickItem> BuildFetchRemotePickItems(const GitSyncRepositoryState& state)
@@ -846,18 +833,15 @@ std::vector<GitRemotePickItem> BuildFetchRemotePickItems(
 {
 	std::vector<GitRemotePickItem> items;
 	items.reserve(state.remotes.size() + 1);
-	for (std::size_t index = 0; index < state.remotes.size(); ++index) {
+	const auto append = [&](std::size_t index) {
 		const auto& remote = state.remotes[index];
-		items.push_back({ EGitRemotePickKind::Remote, L"$(cloud) " + remote.name, remote.fetchUrl, index });
-	}
-	// Upstream moves HEAD's own remote to the top so the default is first.
-	if (!state.upstreamRemote.empty()) {
-		const auto found = std::find_if(items.begin(), items.end(), [&state](const GitRemotePickItem& item) {
-			return state.remotes[item.remoteIndex].name == state.upstreamRemote;
-		});
-		if (found != items.end() && found != items.begin()) {
-			std::rotate(items.begin(), found, std::next(found));
-		}
+		items.push_back({ EGitRemotePickKind::Remote, L"$(cloud) " + remote.Name(), remote.FetchUrl(), index });
+	};
+	// Upstream offers HEAD's remote first. Keep every row's original index.
+	const auto* first = FindGitRemote(state.remotes, state.upstreamRemote);
+	if (first) append(static_cast<std::size_t>(first - state.remotes.data()));
+	for (std::size_t index = 0; index < state.remotes.size(); ++index) {
+		if (&state.remotes[index] != first) append(index);
 	}
 	items.push_back({ EGitRemotePickKind::AllRemotes,
 		L"$(cloud-download) " + ResolveText(text, "GitFetchAllRemotes", L"Fetch all remotes"), {}, 0 });
@@ -870,7 +854,7 @@ std::vector<GitRemotePickItem> BuildPublishRemotePickItems(const GitSyncReposito
 	items.reserve(state.remotes.size());
 	for (std::size_t index = 0; index < state.remotes.size(); ++index) {
 		const auto& remote = state.remotes[index];
-		items.push_back({ EGitRemotePickKind::Remote, remote.name, remote.pushUrl, index });
+		items.push_back({ EGitRemotePickKind::Remote, remote.Name(), remote.PushUrl(), index });
 	}
 	return items;
 }
@@ -878,37 +862,31 @@ std::vector<GitRemotePickItem> BuildPublishRemotePickItems(const GitSyncReposito
 GitPrompt BuildSyncConfirmationPrompt(std::wstring_view remote, std::wstring_view branch,
 	const GitRefTextResolver& text)
 {
-	GitPrompt prompt;
-	prompt.message = ResolveText(text, "GitSyncConfirmation",
+	std::wstring message = ResolveText(text, "GitSyncConfirmation",
 		L"This action will pull and push commits from and to \"{0}/{1}\".", remote, branch);
-	prompt.choices.emplace_back(ResolveText(text, "GitOk", kOkChoice));
-	prompt.warning = true;
-	prompt.modal = true;
-	return prompt;
+	return { std::move(message), {}, {
+		ResolveText(text, "GitOk", kOkChoice),
+	}, true, true };
 }
 
 GitPrompt BuildPublishBranchPrompt(std::wstring_view branch, const GitRefTextResolver& text)
 {
-	GitPrompt prompt;
-	prompt.message = ResolveText(text, "GitPublishBranchPrompt",
+	std::wstring message = ResolveText(text, "GitPublishBranchPrompt",
 		L"The branch \"{0}\" has no remote branch. Would you like to publish this branch?", branch);
-	prompt.choices.emplace_back(ResolveText(text, "GitOk", kOkChoice));
-	prompt.warning = true;
-	prompt.modal = true;
-	return prompt;
+	return { std::move(message), {}, {
+		ResolveText(text, "GitOk", kOkChoice),
+	}, true, true };
 }
 
 GitPrompt BuildMaybeRebasedPrompt(std::wstring_view branch, const GitRefTextResolver& text)
 {
-	GitPrompt prompt;
-	prompt.message = branch.empty()
+	std::wstring message = branch.empty()
 		? ResolveText(text, "GitMaybeRebasedNoName", L"It looks like the current branch might have been rebased. Are you sure you still want to pull into it?")
 		: ResolveText(text, "GitMaybeRebased", L"It looks like the current branch \"{0}\" might have been rebased. Are you sure you still want to pull into it?", branch);
-	prompt.choices.emplace_back(ResolveText(text, "GitPull", kPullChoice));
-	prompt.choices.emplace_back(ResolveText(text, "GitDontPull", kDontPullChoice));
-	prompt.warning = true;
-	prompt.modal = false;
-	return prompt;
+	return { std::move(message), {}, {
+		ResolveText(text, "GitPull", kPullChoice),
+		ResolveText(text, "GitDontPull", kDontPullChoice),
+	}, true, false };
 }
 
 GitSyncCommandResult RunGitFetch(
@@ -923,9 +901,8 @@ GitSyncCommandResult RunGitFetch(
 		return NotApplicable(message);
 	}
 
-	GitFetchOptions options;
-	options.all = scope == EGitFetchScope::All;
-	options.prune = scope == EGitFetchScope::Prune;
+	bool all = scope == EGitFetchScope::All;
+	std::wstring remote;
 
 	// `git.fetch` with more than one remote asks which; `git.fetchPrune` and
 	// `git.fetchAll` never do, because their scope is already unambiguous.
@@ -940,22 +917,17 @@ GitSyncCommandResult RunGitFetch(
 		}
 		const auto& item = items[*chosen];
 		if (item.kind == EGitRemotePickKind::AllRemotes) {
-			options.all = true;
+			all = true;
 		} else {
-			options.remote = state.remotes[item.remoteIndex].name;
+			remote = state.remotes[item.remoteIndex].Name();
 		}
 	}
 
-	// `_fetch` applies the setting only when the caller did not already ask.
-	if (!options.prune && context.configuration.pruneOnFetch) {
-		options.prune = true;
-	}
-
-	GitSyncCommandResult failure;
-	if (!RunStep(context, BuildGitFetchArguments(options), &ClassifyGitFetchFailure, failure)) {
-		return failure;
-	}
-	return Succeeded();
+	const GitFetchOptions options{
+		.remote = std::move(remote), .all = all,
+		.prune = scope == EGitFetchScope::Prune || context.configuration.pruneOnFetch,
+	};
+	return RunStep(context, BuildGitFetchArguments(options), &ClassifyGitFetchFailure);
 }
 
 GitSyncCommandResult RunGitPull(
@@ -979,9 +951,8 @@ GitSyncCommandResult RunGitPull(
 		}
 	}
 
-	bool cancelled = false;
-	if (!ConfirmNotRebased(context, state, cancelled)) {
-		return cancelled ? Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed)) : Succeeded();
+	if (!ConfirmNotRebased(context, state)) {
+		return Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed));
 	}
 
 	if (state.HasUpstream()) {
@@ -1009,14 +980,12 @@ GitSyncCommandResult RunGitPush(const GitSyncCommandContext& context, const GitS
 		return NotApplicable(message);
 	}
 
-	GitPushOptions options;
-	if (state.HasUpstream()) {
-		options.remote = state.upstreamRemote;
-		options.name = state.headName + L":" + state.upstreamName;
-	}
+	const auto options = state.HasUpstream()
+		? GitPushOptions{ .remote = state.upstreamRemote, .name = state.headName + L":" + state.upstreamName }
+		: GitPushOptions{};
 
 	const auto result = context.run(BuildGitPushArguments(options));
-	if (result.Succeeded() && result.exitCode == 0) {
+	if (result.ExitedWithZero()) {
 		return Succeeded();
 	}
 
@@ -1056,7 +1025,7 @@ GitSyncCommandResult RunGitSync(
 	}
 
 	const auto* remote = FindGitRemote(state.remotes, state.upstreamRemote);
-	const bool readOnly = remote != nullptr && remote->isReadOnly;
+	const bool readOnly = remote != nullptr && remote->IsReadOnly();
 
 	if (!readOnly && context.configuration.confirmSync) {
 		if (!context.confirm) {
@@ -1076,17 +1045,11 @@ GitSyncCommandResult RunGitSync(
 		}
 	}
 
-	bool cancelled = false;
-	if (!ConfirmNotRebased(context, state, cancelled)) {
-		// Declining the rebase warning skips the pull, and upstream then falls
-		// straight through to the push half rather than abandoning the sync.
-		if (cancelled) {
-			return Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed));
-		}
-	} else {
-		const auto pull = PullWith(context, rebase, state.upstreamRemote, state.upstreamName);
-		if (!pull.Succeeded()) return pull;
+	if (!ConfirmNotRebased(context, state)) {
+		return Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed));
 	}
+	const auto pull = PullWith(context, rebase, state.upstreamRemote, state.upstreamName);
+	if (!pull.Succeeded()) return pull;
 
 	if (readOnly) {
 		return NotApplicable(ResolveText(context, "GitSyncReadOnlyRemote", kReadOnlyRemote));
@@ -1095,12 +1058,10 @@ GitSyncCommandResult RunGitSync(
 		return NotApplicable(ResolveText(context, "GitSyncNothingToPush", kNothingToPush));
 	}
 
-	GitPushOptions pushOptions;
-	pushOptions.remote = state.upstreamRemote;
-	pushOptions.name = state.headName + L":" + state.upstreamName;
-	pushOptions.setUpstream = false;
-	pushOptions.followTags = context.configuration.followTagsWhenSync;
-	return PushWith(context, pushOptions);
+	return PushWith(context, {
+		.remote = state.upstreamRemote, .name = state.headName + L":" + state.upstreamName,
+		.followTags = context.configuration.followTagsWhenSync,
+	});
 }
 
 GitSyncCommandResult RunGitPublish(const GitSyncCommandContext& context, const GitSyncRepositoryState& state)
@@ -1117,14 +1078,10 @@ GitSyncCommandResult RunGitPublish(const GitSyncCommandContext& context, const G
 		return NotApplicable(message);
 	}
 
-	GitPushOptions options;
-	options.name = state.headName;
-	options.setUpstream = true;
-
-	if (state.remotes.size() == 1) {
-		options.remote = state.remotes.front().name;
-		return PushWith(context, options);
-	}
+	const auto publish = [&](const GitRemote& remote) {
+		return PushWith(context, { .remote = remote.Name(), .name = state.headName, .setUpstream = true });
+	};
+	if (state.remotes.size() == 1) return publish(state.remotes.front());
 
 	if (!context.pickRemote) {
 		return FailedLocally(ResolveText(context, "GitSyncNoPresenter", kNoPresenter));
@@ -1136,8 +1093,7 @@ GitSyncCommandResult RunGitPublish(const GitSyncCommandContext& context, const G
 	if (!chosen.has_value() || *chosen >= items.size()) {
 		return Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed));
 	}
-	options.remote = state.remotes[items[*chosen].remoteIndex].name;
-	return PushWith(context, options);
+	return publish(state.remotes[items[*chosen].remoteIndex]);
 }
 
 } // namespace workbench::scm

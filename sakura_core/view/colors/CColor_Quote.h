@@ -13,33 +13,30 @@
 
 class CColor_Quote : public CColorStrategy{
 public:
-	CColor_Quote(wchar_t cQuote) : m_cQuote(cQuote), m_nCOMMENTEND(-1),m_nColorTypeIndex(0) {
+	explicit CColor_Quote(wchar_t cQuote) : m_cQuote(cQuote), m_nCOMMENTEND(-1),m_nColorTypeIndex(0) {
 		m_szQuote[0] = cQuote;
 		m_szQuote[1] = cQuote;
 		m_szQuote[2] = cQuote;
 	}
-	void Update(void) override;
-	CLayoutColorInfo* GetStrategyColorInfo() const override;
+	std::unique_ptr<CLayoutColorInfo> GetStrategyColorInfo() const override;
 	void InitStrategyStatus() override{ m_nCOMMENTEND = -1; }
 	void SetStrategyColorInfo(const CLayoutColorInfo*) override;
 	bool BeginColor(const CStringRef& cStr, int nPos) override;
 	bool EndColor(const CStringRef& cStr, int nPos) override;
-	bool Disp() const override{ return m_pTypeData->m_ColorInfoArr[this->GetStrategyColor()].m_bDisp; }
+	bool Disp() const override{ return m_pTypeData->Syntax().Colors()[this->GetStrategyColor()].Visible(); }
 
 	static bool IsCppRawString(const CStringRef& cStr, int nPos);
-	static int Match_Quote( wchar_t wcQuote, int nPos, const CStringRef& cLineStr, int escapeType, bool* pbEscapeEnd = nullptr );
 	static int Match_QuoteStr( const wchar_t* szQuote, int nQuoteLen, int nPos, const CStringRef& cLineStr, bool bEscape );
 private:
+	void OnTypeChanged() override;
+	int Match_Quote(wchar_t wcQuote, int nPos, const CStringRef& line, int escapeType, bool* escapeEnd = nullptr) const;
 
 	wchar_t m_cQuote;
 	wchar_t m_szQuote[3];
 	int m_nCOMMENTEND;
 	std::wstring m_tag;
 
-	int m_nStringType;
-	int m_nEscapeType;
-	bool* m_pbEscapeEnd;
-	bool m_bEscapeEnd;
+	int m_nEscapeType = STRING_LITERAL_CPP;
 protected:
 	int m_nColorTypeIndex;
 };

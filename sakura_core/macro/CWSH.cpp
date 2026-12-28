@@ -16,7 +16,11 @@
 */
 
 #include "StdAfx.h"
-#include <process.h> // _beginthreadex
+#include "platform/foundation/NativeWorkerThread.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
+#include <algorithm>
+#include <cstdint>
 #include <ObjBase.h>
 #include <InitGuid.h>
 #include <ShlDisp.h>
@@ -25,6 +29,8 @@
 #include "cxx/com_pointer.hpp"
 #include "macro/CIfObj.h"
 #include "window/CEditWnd.h"
+#include "view/CEditView.h"
+#include "env/DLLSHAREDATA.h"
 #include "util/os.h"
 #include "util/module.h"
 #include "util/window.h"	// BlockingHook
@@ -54,7 +60,7 @@ private:
 	using Base = cxx::TComImpl<IActiveScriptSite, IActiveScriptSiteWindow>;
 	using Me = CWSHSite;
 
-	CWSHClient *m_Client;
+	CWSHClient& m_client;
 
 public:
 	// 生成関数
@@ -65,8 +71,8 @@ public:
 		return Base::template make_instance<CWSHSite>(std::forward<Args>(args)...);
 	}
 
-	explicit CWSHSite(CWSHClient *AClient)
-		: m_Client(AClient)
+	explicit CWSHSite(CWSHClient& client)
+		: m_client(client)
 	{
 	}
 
@@ -89,25 +95,22 @@ public:
 		wcout << L"GetItemInfo:" << pstrName << endl;
 #endif
 		//指定された名前のインターフェースオブジェクトを検索
-		const CWSHClient::List& objects = m_Client->GetInterfaceObjects();
-		for( CWSHClient::ListIter it = objects.begin(); it != objects.end(); it++ )
-		{
-			//	Nov. 10, 2003 FILE Win9Xでは、[lstrcmpiW]が無効のため、[_wcsicmp]に修正
-			if( _wcsicmp( pstrName, (*it)->m_sName.c_str() ) == 0 )
-			{
-				if(dwReturnMask & SCRIPTINFO_IUNKNOWN)
-				{
-					(*ppiunkItem) = *it;
-					(*ppiunkItem)->AddRef();
-				}
-				if(dwReturnMask & SCRIPTINFO_ITYPEINFO)
-				{
-					(*it)->GetTypeInfo(0, 0, ppti);
-				}
-				return S_OK;
-			}
+		const CWSHClient::List& objects = m_client.GetInterfaceObjects();
+		//	Nov. 10, 2003 FILE Win9Xでは、[lstrcmpiW]が無効のため、[_wcsicmp]に修正
+		const auto found = std::ranges::find_if(objects, [pstrName](const CIfObj* candidate) {
+			return _wcsicmp(pstrName, candidate->Name()) == 0;
+		});
+		if (found == objects.end()) return TYPE_E_ELEMENTNOTFOUND;
+
+		auto* const object = *found;
+		if (dwReturnMask & SCRIPTINFO_IUNKNOWN) {
+			*ppiunkItem = object;
+			(*ppiunkItem)->AddRef();
 		}
-		return TYPE_E_ELEMENTNOTFOUND;
+		if (dwReturnMask & SCRIPTINFO_ITYPEINFO) {
+			object->GetTypeInfo(0, 0, ppti);
+		}
+		return S_OK;
 	}
 
 	HRESULT STDMETHODCALLTYPE GetDocVersionString(
@@ -154,14 +157,11 @@ public:
 			}
 			if(pscripterror->GetSourcePosition(&Context, &Line, &Pos) == S_OK)
 			{
-				wchar_t *Message = new wchar_t[SysStringLen(Info.bstrDescription) + 128];
-				//	Nov. 10, 2003 FILE Win9Xでは、[wsprintfW]が無効のため、[auto_sprintf]に修正
-				const wchar_t* szDesc=Info.bstrDescription;
-				auto_sprintf(Message, L"[Line %d] %ls", Line + 1, szDesc);
-				SysReAllocString(&Info.bstrDescription, Message);
-				delete[] Message;
+				auto message = L"[Line " + std::to_wstring(Line + 1) + L"] ";
+				if (Info.bstrDescription) message += Info.bstrDescription;
+				SysReAllocString(&Info.bstrDescription, message.c_str());
 			}
-			m_Client->Error(Info.bstrDescription, Info.bstrSource);
+			m_client.Error(Info.bstrDescription, Info.bstrSource);
 			SysFreeString(Info.bstrSource);
 			SysFreeString(Info.bstrDescription);
 			SysFreeString(Info.bstrHelpFile);
@@ -184,10 +184,13 @@ public:
 	}
 
 	//	Sep. 15, 2005 FILE IActiveScriptSiteWindow実装
-	HRESULT STDMETHODCALLTYPE GetWindow(
-	    /* [out] */ HWND *phwnd) override
+	HRESULT STDMETHODCALLTYPE GetWindow(cxx::WindowMessage::Handle* owner) override
 	{
-		*phwnd = CEditWnd::getInstance()->m_cSplitterWnd.GetHwnd();
+		if (!owner) return E_POINTER;
+		// The script's initiating frame supplies its optional dialog owner.
+		// A detached splitter cannot parent UI on behalf of another view.
+		const auto splitter = m_client.View().Frame().m_cSplitterWnd.GetHwnd();
+		*owner = ::IsWindow(splitter) ? splitter : nullptr;
 		return S_OK;
 	}
 
@@ -204,10 +207,10 @@ public:
 CWSHClient::CWSHClient(
 	LPCWSTR AEngine,
 	ScriptErrorHandler AErrorHandler,
-	void *AData
+	CEditView& view
 )
 	: m_OnError(AErrorHandler)
-	, m_Data(AData)
+	, m_view(view)
 {
 	// 2010.08.28 DLL インジェクション対策としてEXEのフォルダーに移動する
 	CCurrentDirectoryBackupPoint dirBack;
@@ -227,7 +230,7 @@ CWSHClient::CWSHClient(
 			Error(LS(STR_ERR_CWSH02));
 		else
 		{
-			auto Site = CWSHSite::make_instance(this);
+			auto Site = CWSHSite::make_instance(*this);
 			if(m_Engine->SetScriptSite(Site) != S_OK)
 			{
 				Error(LS(STR_ERR_CWSH03));
@@ -242,77 +245,103 @@ CWSHClient::CWSHClient(
 
 CWSHClient::~CWSHClient()
 {
-	//インターフェースオブジェクトを解放
-	for( ListIter it = m_IfObjArr.begin(); it != m_IfObjArr.end(); it++ ){
-		(*it)->Release();
+	m_Valid = false;
+	// Drop every borrowing link first. Release can run client code, including
+	// calls through another interface that was retained from this script.
+	for (auto* object : m_IfObjArr) {
+		if (object->m_Owner == this) object->m_Owner = nullptr;
+	}
+	// Close even if interface preparation failed before Execute was entered.
+	if (m_Engine) {
+		m_Engine->Close();
+		m_Engine = nullptr;
+	}
+	for (auto* object : m_IfObjArr) {
+		object->Release();
 	}
 }
 
-// AbortMacroProcのパラメータ構造体
-typedef struct {
-	HANDLE hEvent;
-	IActiveScript *pEngine;				//ActiveScript
-	int nCancelTimer;
-	CEditView *view;
-} SAbortMacroParam;
+namespace {
 
-// WSHマクロ実行を中止するスレッド
-static unsigned __stdcall AbortMacroProc( LPVOID lpParameter )
-{
-	SAbortMacroParam* pParam = (SAbortMacroParam*) lpParameter;
+// One monitor per invocation. Only InterruptScriptThread may be called through
+// the borrowed engine on this thread. The UI thread captures the document name
+// and joins the monitor before releasing the script or its initiating view.
+class MacroCancelMonitor final {
+public:
+	MacroCancelMonitor(IActiveScript& engine, CEditView& view)
+		: m_engine(engine)
+	{
+		const int seconds = view.Frame().GetShareData()->CommonSettings().m_sMacro.m_nMacroCancelTimer;
+		if (seconds <= 0) return;
+		m_delay = static_cast<DWORD>((std::min<std::uint64_t>)(
+			static_cast<std::uint64_t>(seconds) * 1000, INFINITE - 1));
+		m_done.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+		if (!m_done) {
+			DEBUG_TRACE(L"Macro cancel event unavailable\n");
+			return;
+		}
+		// A disabled or unavailable monitor must not prevent the macro itself
+		// from running. No partially started worker can outlive this invocation.
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			if (const auto* document = view.GetDocument()) {
+				if (const auto* path = document->m_cDocFile.GetFilePath()) m_fileName = path;
+			}
+			m_worker = platform::foundation::CNativeWorkerThread::Start<
+				MacroCancelMonitor, &MacroCancelMonitor::Run>(this);
+		})) {
+			DEBUG_TRACE(L"Macro cancel monitor unavailable\n");
+		}
+	}
 
-	//停止ダイアログ表示前に数秒待つ
-	if(::WaitForSingleObject(pParam->hEvent, pParam->nCancelTimer * 1000) == WAIT_TIMEOUT){
-		//停止ダイアログ表示
-		DEBUG_TRACE(L"AbortMacro: Show Dialog\n");
+	~MacroCancelMonitor()
+	{
+		if (!m_worker.Started()) return;
+		::SetEvent(m_done.get());
+		(void)m_worker.Join();
+	}
 
-		MSG msg;
-		CDlgCancel cDlgCancel;
-		HWND hwndDlg = cDlgCancel.DoModeless(G_AppInstance(), nullptr, IDD_MACRORUNNING);	// エディタビジーでも表示できるよう、親を指定しない
-		// ダイアログタイトルとファイル名を設定
-		::SendMessage(hwndDlg, WM_SETTEXT, 0, (LPARAM)GSTR_APPNAME);
-		::SendMessage(GetDlgItem(hwndDlg, IDC_STATIC_CMD),
-			WM_SETTEXT, 0, (LPARAM)pParam->view->GetDocument()->m_cDocFile.GetFilePath());
-		
-		bool bCanceled = false;
-		for(;;){
-			DWORD dwResult = MsgWaitForMultipleObjects( 1, &pParam->hEvent, FALSE, INFINITE, QS_ALLINPUT );
-			if(dwResult == WAIT_OBJECT_0){
-				::SendMessage( cDlgCancel.GetHwnd(), WM_CLOSE, 0, 0 );
-			}else if(dwResult == WAIT_OBJECT_0+1){
-				while(::PeekMessage(&msg , nullptr , 0 , 0, PM_REMOVE )){
-					if(cDlgCancel.GetHwnd() != nullptr && ::IsDialogMessage(cDlgCancel.GetHwnd(), &msg)){
-					}else{
-						::TranslateMessage(&msg);
-						::DispatchMessage(&msg);
-					}
+private:
+	void Run()
+	{
+		const auto done = m_done.get();
+		if (::WaitForSingleObject(done, m_delay) != WAIT_TIMEOUT) return;
+
+		// エディタビジーでも表示できるよう、親を指定しない
+		CDlgCancel dialog;
+		const auto window = dialog.DoModeless(G_AppInstance(), nullptr, IDD_MACRORUNNING);
+		if (!window) return;
+		::SetWindowTextW(window, GSTR_APPNAME);
+		::SetDlgItemTextW(window, IDC_STATIC_CMD, m_fileName.c_str());
+
+		while (dialog.GetHwnd() && !dialog.IsCanceled()) {
+			const auto state = ::MsgWaitForMultipleObjectsEx(
+				1, &done, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+			if (state != WAIT_OBJECT_0 + 1) break;
+			MSG message{};
+			if (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+				if (message.message == WM_QUIT) break;
+				if (!::IsDialogMessageW(window, &message)) {
+					::TranslateMessage(&message);
+					::DispatchMessageW(&message);
 				}
-			}else{
-				//MsgWaitForMultipleObjectsに与えたハンドルのエラー
-				break;
-			}
-			if(!bCanceled && cDlgCancel.IsCanceled()){
-				DEBUG_TRACE(L"Canceld\n");
-				bCanceled = true;
-				cDlgCancel.CloseDialog( 0 );
-			}
-			if(cDlgCancel.GetHwnd() == nullptr){
-				DEBUG_TRACE(L"Close\n");
-				break;
 			}
 		}
-
-		DEBUG_TRACE(L"AbortMacro: Try Interrupt\n");
-		pParam->pEngine->InterruptScriptThread(SCRIPTTHREADID_BASE, nullptr, 0);
-		DEBUG_TRACE(L"AbortMacro: Done\n");
+		if (dialog.GetHwnd()) dialog.CloseDialog(0);
+		m_engine.InterruptScriptThread(SCRIPTTHREADID_BASE, nullptr, 0);
 	}
 
-	DEBUG_TRACE(L"AbortMacro: Exit\n");
-	return 0;
-}
+	IActiveScript& m_engine;
+	DWORD m_delay = 0;
+	std::wstring m_fileName;
+	cxx::ResourceHolder<&::CloseHandle> m_done;
+	platform::foundation::CNativeWorkerThread m_worker;
+};
+
+} // namespace
 
 bool CWSHClient::Execute(const std::wstring& WScript)
 {
+	if (!m_Valid) return false;
 	bool bRet = false;
 	cxx::com_pointer<IActiveScriptParse> Parser = nullptr;
 	if (FAILED(m_Engine->QueryInterface(&Parser)))
@@ -325,7 +354,7 @@ bool CWSHClient::Execute(const std::wstring& WScript)
 		{
 			bool bAddNamedItemError = false;
 
-			for( ListIter it = m_IfObjArr.cbegin(); it != m_IfObjArr.cend(); it++ )
+			for( ListIter it = m_IfObjArr.cbegin(); it != m_IfObjArr.cend(); ++it )
 			{
 				DWORD dwFlag = SCRIPTITEM_ISVISIBLE;
 
@@ -340,19 +369,7 @@ bool CWSHClient::Execute(const std::wstring& WScript)
 			}
 			if( !bAddNamedItemError )
 			{
-				//マクロ停止スレッドの起動
-				SAbortMacroParam sThreadParam{};
-				sThreadParam.pEngine = m_Engine;
-				sThreadParam.nCancelTimer = GetDllShareData().m_Common.m_sMacro.m_nMacroCancelTimer;
-				sThreadParam.view = (CEditView*)m_Data;
-
-				HANDLE hThread = nullptr;
-				unsigned int nThreadId = 0;
-				if( 0 < sThreadParam.nCancelTimer ){
-					sThreadParam.hEvent = ::CreateEvent(nullptr, TRUE, FALSE, nullptr);
-					hThread = (HANDLE)_beginthreadex( nullptr, 0, AbortMacroProc, (LPVOID)&sThreadParam, 0, &nThreadId );
-					DEBUG_TRACE(L"Start AbortMacroProc 0x%08x\n", nThreadId);
-				}
+				MacroCancelMonitor monitor(*m_Engine.GetInterfacePtr(), m_view);
 
 				//マクロ実行
 				if(m_Engine->SetScriptState(SCRIPTSTATE_STARTED) != S_OK)
@@ -372,26 +389,16 @@ bool CWSHClient::Execute(const std::wstring& WScript)
 					}
 				}
 
-				if( 0 < sThreadParam.nCancelTimer ){
-					::SetEvent(sThreadParam.hEvent);
-
-					//マクロ停止スレッドの終了待ち
-					DEBUG_TRACE(L"Waiting for AbortMacroProc to finish\n");
-					::WaitForSingleObject(hThread, INFINITE); 
-					::CloseHandle(hThread);
-					::CloseHandle(sThreadParam.hEvent);
-				}
 			}
 		}
 	}
-	m_Engine->Close();
 	return bRet;
 }
 
 void CWSHClient::Error(BSTR Description, BSTR Source)
 {
 	if(m_OnError != nullptr)
-		m_OnError(Description, Source, m_Data);
+		m_OnError(Description, Source, m_view);
 }
 
 void CWSHClient::Error(const wchar_t* Description)
@@ -404,12 +411,14 @@ void CWSHClient::Error(const wchar_t* Description)
 }
 
 //インターフェースオブジェクトの追加
-void CWSHClient::AddInterfaceObject( CIfObj* obj )
+bool CWSHClient::AddInterfaceObject(CIfObj* obj)
 {
-	if( !obj ) return;
-	m_IfObjArr.push_back( obj );
+	if (!m_Valid || !obj || obj->m_wasConnected) return false;
+	m_IfObjArr.push_back(obj);
+	obj->m_wasConnected = true;
 	obj->m_Owner = this;
 	obj->AddRef();
+	return true;
 }
 
 /////////////////////////////////////////////

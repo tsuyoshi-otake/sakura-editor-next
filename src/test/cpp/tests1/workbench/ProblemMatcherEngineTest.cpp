@@ -12,6 +12,7 @@
 #include "workbench/tasks/ProblemMatcherEngine.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace workbench::tasks {
@@ -21,35 +22,45 @@ platform::uri::Uri WindowsPath(const wchar_t* value)
 {
 	auto parsed = platform::uri::Uri::FromWindowsPath(value);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 ProblemMatcherRunContext AbsoluteContext(const char* ownerId = "task.compiler", const std::uint64_t generation = 1,
 	const char* collectionId = "build")
 {
-	ProblemMatcherRunContext context;
-	context.owner = { ownerId, generation };
-	context.collectionId = collectionId;
-	return context;
+	return { { ownerId, generation }, collectionId, std::nullopt };
 }
 
 ProblemMatcherDefinition SingleLineDefinition(std::wstring regexp, const int fileGroup, const int lineGroup,
-	const int columnGroup, const int severityGroup, const int codeGroup, const int messageGroup)
+	const int columnGroup, const int severityGroup, const int codeGroup, const int messageGroup,
+	EProblemMatcherFileLocation location = EProblemMatcherFileLocation::Absolute)
 {
-	ProblemMatcherDefinition definition;
-	definition.owner = L"compiler";
-	definition.source = L"compiler";
-	definition.fileLocation = EProblemMatcherFileLocation::Absolute;
-	ProblemMatcherPattern pattern;
-	pattern.regexp = std::move(regexp);
-	if (fileGroup) pattern.file = fileGroup;
-	if (lineGroup) pattern.line = lineGroup;
-	if (columnGroup) pattern.column = columnGroup;
-	if (severityGroup) pattern.severity = severityGroup;
-	if (codeGroup) pattern.code = codeGroup;
-	if (messageGroup) pattern.message = messageGroup;
-	definition.patterns = { pattern };
-	return definition;
+	const auto group = [](int index) -> std::optional<int> {
+		if (index) return index;
+		return std::nullopt;
+	};
+	return {
+		.owner = L"compiler",
+		.source = L"compiler",
+		.fileLocation = location,
+		.patterns = { ProblemMatcherPattern{
+			.regexp = std::move(regexp), .file = group(fileGroup), .line = group(lineGroup),
+			.column = group(columnGroup), .severity = group(severityGroup),
+			.code = group(codeGroup), .message = group(messageGroup) } },
+	};
+}
+
+ProblemMatcherDefinition MultilineDefinition(bool repeatDetail)
+{
+	return {
+		.fileLocation = EProblemMatcherFileLocation::Absolute,
+		.patterns = {
+			ProblemMatcherPattern{ .regexp = LR"(^File:\s*(.*)$)", .file = 1 },
+			ProblemMatcherPattern{
+				.regexp = LR"(^\s*Line\s*(\d+):\s*(error|warning)\s*:\s*(.*)$)",
+				.line = 1, .severity = 2, .message = 3, .loop = repeatDetail },
+		},
+	};
 }
 
 TEST(ProblemMatcherEngine, MatchesOneLineAndProducesAReplaceRequestForItsResource)
@@ -63,16 +74,16 @@ TEST(ProblemMatcherEngine, MatchesOneLineAndProducesAReplaceRequestForItsResourc
 	ASSERT_TRUE(outcome.Succeeded());
 	ASSERT_EQ(1U, outcome.replacements.size());
 	const auto& request = outcome.replacements.front();
-	EXPECT_EQ("task.compiler", request.collection.owner.id);
-	EXPECT_EQ("build", request.collection.id);
+	EXPECT_EQ("task.compiler", request.collection.Owner().Id());
+	EXPECT_EQ("build", request.collection.Id());
 	ASSERT_EQ(1U, request.markers.size());
 	const auto& marker = request.markers.front();
-	EXPECT_EQ(9U, marker.range.startLine);
-	EXPECT_EQ(4U, marker.range.startColumn);
-	EXPECT_EQ(problems::EMarkerSeverity::Error, marker.severity);
-	EXPECT_EQ("unexpected token", marker.message);
-	ASSERT_TRUE(marker.code.has_value());
-	EXPECT_EQ("C1234", *marker.code);
+	EXPECT_EQ(9U, marker.Range().startLine);
+	EXPECT_EQ(4U, marker.Range().startColumn);
+	EXPECT_EQ(problems::EMarkerSeverity::Error, marker.Severity());
+	EXPECT_EQ("unexpected token", marker.Message());
+	ASSERT_TRUE(marker.Code().has_value());
+	EXPECT_EQ("C1234", *marker.Code());
 }
 
 TEST(ProblemMatcherEngine, GroupsMultipleMarkersByResourceAndOrdersResourcesDeterministically)
@@ -99,8 +110,7 @@ TEST(ProblemMatcherEngine, RemoteGccMapsRelativeAndAbsoluteLinuxNamesExactlyOnce
 {
 	const auto matcher = BuiltinProblemMatchers::Resolve(L"$gcc", true);
 	ASSERT_TRUE(matcher.Succeeded());
-	auto context = AbsoluteContext();
-	context.workspaceRoot = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+Builder/Repo%20%23").value;
+	const ProblemMatcherRunContext context{ { "task.compiler", 1 }, "build", platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+Builder/Repo%20%23").ToOptional() };
 	ASSERT_TRUE(context.workspaceRoot);
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(*matcher.definition, {
 		"./Src/./\xe6\x97\xa5 #?%2f\\x.cpp:2:3: fatal error: missing header",
@@ -113,16 +123,15 @@ TEST(ProblemMatcherEngine, RemoteGccMapsRelativeAndAbsoluteLinuxNamesExactlyOnce
 	EXPECT_EQ(L"vscode-remote://ssh-remote+Builder/Repo%20%23/Src/%E6%97%A5%20%23%3F%252f%5Cx.cpp",
 		first.resource.ToString());
 	ASSERT_EQ(2U, first.markers.size());
-	EXPECT_EQ(1U, first.markers.front().range.startLine);
-	EXPECT_EQ(2U, first.markers.front().range.startColumn);
-	EXPECT_EQ(problems::EMarkerSeverity::Warning, first.markers.back().severity);
+	EXPECT_EQ(1U, first.markers.front().Range().startLine);
+	EXPECT_EQ(2U, first.markers.front().Range().startColumn);
+	EXPECT_EQ(problems::EMarkerSeverity::Warning, first.markers.back().Severity());
 	EXPECT_EQ(L"/Repo #/src/\u65e5 #?%2f\\x.cpp", outcome.replacements.back().resource.Path());
 }
 
 TEST(ProblemMatcherEngine, RemotePatternsAcceptTscPrettyAndCompilerWithoutColumnAtFilesystemRoot)
 {
-	auto context = AbsoluteContext();
-	context.workspaceRoot = platform::uri::Uri::Parse(L"vscode-remote://wsl+Linux/").value;
+	const ProblemMatcherRunContext context{ { "task.compiler", 1 }, "build", platform::uri::Uri::Parse(L"vscode-remote://wsl+Linux/").ToOptional() };
 	ASSERT_TRUE(context.workspaceRoot);
 	const auto tsc = BuiltinProblemMatchers::Resolve(L"$tsc", true);
 	ASSERT_TRUE(tsc.Succeeded());
@@ -132,7 +141,7 @@ TEST(ProblemMatcherEngine, RemotePatternsAcceptTscPrettyAndCompilerWithoutColumn
 	ASSERT_TRUE(typescript.Succeeded());
 	ASSERT_EQ(1U, typescript.replacements.size());
 	ASSERT_EQ(2U, typescript.replacements.front().markers.size());
-	EXPECT_EQ("TS2345", typescript.replacements.front().markers.front().code);
+	EXPECT_EQ("TS2345", typescript.replacements.front().markers.front().Code());
 	const auto ms = BuiltinProblemMatchers::Resolve(L"$msCompile", true);
 	ASSERT_TRUE(ms.Succeeded());
 	const auto compiler = ProblemMatcherEngine::ProcessOutputLines(*ms.definition,
@@ -141,14 +150,13 @@ TEST(ProblemMatcherEngine, RemotePatternsAcceptTscPrettyAndCompilerWithoutColumn
 	ASSERT_EQ(1U, compiler.replacements.size());
 	EXPECT_EQ(L"vscode-remote://wsl+Linux/Src/Main.cs", compiler.replacements.front().resource.ToString());
 	ASSERT_EQ(1U, compiler.replacements.front().markers.size());
-	EXPECT_EQ(41U, compiler.replacements.front().markers.front().range.startLine);
-	EXPECT_EQ(0U, compiler.replacements.front().markers.front().range.startColumn);
+	EXPECT_EQ(41U, compiler.replacements.front().markers.front().Range().startLine);
+	EXPECT_EQ(0U, compiler.replacements.front().markers.front().Range().startColumn);
 }
 
 TEST(ProblemMatcherEngine, RemoteCapturesNeverEscapeOrFallBackToWindowsForAbsoluteMatchers)
 {
-	auto context = AbsoluteContext();
-	context.workspaceRoot = platform::uri::Uri::Parse(L"vscode-remote://wsl+Linux/Repo").value;
+	const ProblemMatcherRunContext context{ { "task.compiler", 1 }, "build", platform::uri::Uri::Parse(L"vscode-remote://wsl+Linux/Repo").ToOptional() };
 	ASSERT_TRUE(context.workspaceRoot);
 	const auto ms = BuiltinProblemMatchers::Resolve(L"$msCompile", true);
 	ASSERT_TRUE(ms.Succeeded());
@@ -163,7 +171,7 @@ TEST(ProblemMatcherEngine, RemoteCapturesNeverEscapeOrFallBackToWindowsForAbsolu
 		L"vscode-remote://wsl+Linux/Repo#x", L"vscode-remote://ssh-remote+bad+target/Repo" }) {
 		const auto root = platform::uri::Uri::Parse(invalid);
 		ASSERT_TRUE(root);
-		EXPECT_FALSE(ResolveRemoteTaskFile(*root.value, L"main.c"));
+		EXPECT_FALSE(ResolveRemoteTaskFile(*root.Value(), L"main.c"));
 	}
 }
 
@@ -171,13 +179,21 @@ TEST(ProblemMatcherEngine, ResolvesBuiltinMsCompileMatcherByName)
 {
 	const auto lookup = BuiltinProblemMatchers::Resolve(L"$msCompile");
 	ASSERT_TRUE(lookup.Succeeded());
+	EXPECT_EQ(lookup.definition, BuiltinProblemMatchers::Resolve(L"$msCompile", true).definition);
+	for (const auto name : { L"$gcc", L"$tsc" }) {
+		const auto local = BuiltinProblemMatchers::Resolve(name);
+		const auto remote = BuiltinProblemMatchers::Resolve(name, true);
+		ASSERT_TRUE(local.definition && remote.definition);
+		EXPECT_EQ(local.definition->owner, remote.definition->owner);
+		EXPECT_NE(*local.definition, *remote.definition);
+	}
 	const std::vector<std::string> lines = { "C:\\src\\main.cpp(4,2): error C2065: undeclared identifier" };
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(*lookup.definition, lines, AbsoluteContext());
 	ASSERT_TRUE(outcome.Succeeded());
 	ASSERT_EQ(1U, outcome.replacements.size());
 	ASSERT_EQ(1U, outcome.replacements.front().markers.size());
-	EXPECT_EQ("undeclared identifier", outcome.replacements.front().markers.front().message);
+	EXPECT_EQ("undeclared identifier", outcome.replacements.front().markers.front().Message());
 }
 
 TEST(ProblemMatcherEngine, UnknownBuiltinNameIsRejected)
@@ -189,10 +205,9 @@ TEST(ProblemMatcherEngine, UnknownBuiltinNameIsRejected)
 
 TEST(ProblemMatcherEngine, ResolvesARelativeFileLocationAgainstTheSuppliedWorkspaceRoot)
 {
-	auto definition = SingleLineDefinition(LR"(^(.*?):(\d+):\s*(.*)$)", 1, 2, 0, 0, 0, 3);
-	definition.fileLocation = EProblemMatcherFileLocation::Relative;
-	ProblemMatcherRunContext context = AbsoluteContext();
-	context.workspaceRoot = WindowsPath(L"C:\\Workspace\\project");
+	const auto definition = SingleLineDefinition(LR"(^(.*?):(\d+):\s*(.*)$)", 1, 2, 0, 0, 0, 3,
+		EProblemMatcherFileLocation::Relative);
+	const ProblemMatcherRunContext context{ { "task.compiler", 1 }, "build", WindowsPath(L"C:\\Workspace\\project") };
 	const std::vector<std::string> lines = { "src/main.cpp:7: broken thing" };
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(definition, lines, context);
@@ -205,8 +220,8 @@ TEST(ProblemMatcherEngine, ResolvesARelativeFileLocationAgainstTheSuppliedWorksp
 
 TEST(ProblemMatcherEngine, RelativeFileLocationWithoutAWorkspaceRootIsATypedFailure)
 {
-	auto definition = SingleLineDefinition(LR"(^(.*?):(\d+):\s*(.*)$)", 1, 2, 0, 0, 0, 3);
-	definition.fileLocation = EProblemMatcherFileLocation::Relative;
+	const auto definition = SingleLineDefinition(LR"(^(.*?):(\d+):\s*(.*)$)", 1, 2, 0, 0, 0, 3,
+		EProblemMatcherFileLocation::Relative);
 	const std::vector<std::string> lines = { "src/main.cpp:7: broken thing" };
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(definition, lines, AbsoluteContext());
@@ -291,13 +306,10 @@ TEST(ProblemMatcherEngine, EmptyPatternListIsATypedFailure)
 
 TEST(ProblemMatcherEngine, MatcherMissingAMessageCaptureAcrossEveryPatternIsATypedFailure)
 {
-	ProblemMatcherDefinition definition;
-	definition.fileLocation = EProblemMatcherFileLocation::Absolute;
-	ProblemMatcherPattern pattern;
-	pattern.regexp = LR"(^(.*?)\((\d+)\)$)";
-	pattern.file = 1;
-	pattern.line = 2;
-	definition.patterns = { pattern };
+	const ProblemMatcherDefinition definition{
+		.fileLocation = EProblemMatcherFileLocation::Absolute,
+		.patterns = { ProblemMatcherPattern{ .regexp = LR"(^(.*?)\((\d+)\)$)", .file = 1, .line = 2 } },
+	};
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(definition, {}, AbsoluteContext());
 
@@ -307,8 +319,7 @@ TEST(ProblemMatcherEngine, MatcherMissingAMessageCaptureAcrossEveryPatternIsATyp
 TEST(ProblemMatcherEngine, TooManyOutputLinesIsATypedFailure)
 {
 	const auto definition = SingleLineDefinition(LR"(^(.*?)\((\d+),(\d+)\):\s*(.*)$)", 1, 2, 3, 0, 0, 4);
-	ProblemMatcherEngineLimits limits;
-	limits.maximumLines = 1;
+	const ProblemMatcherEngineLimits limits{ .maximumLines = 1 };
 	const std::vector<std::string> lines = { "C:\\a.cpp(1,1): first", "C:\\a.cpp(2,1): second" };
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(definition, lines, AbsoluteContext(), limits);
@@ -319,8 +330,7 @@ TEST(ProblemMatcherEngine, TooManyOutputLinesIsATypedFailure)
 TEST(ProblemMatcherEngine, OverlongLineIsATypedFailure)
 {
 	const auto definition = SingleLineDefinition(LR"(^(.*?)\((\d+),(\d+)\):\s*(.*)$)", 1, 2, 3, 0, 0, 4);
-	ProblemMatcherEngineLimits limits;
-	limits.maximumLineLength = 8;
+	const ProblemMatcherEngineLimits limits{ .maximumLineLength = 8 };
 	const std::vector<std::string> lines = { "C:\\a.cpp(1,1): far too long a message for the limit" };
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(definition, lines, AbsoluteContext(), limits);
@@ -330,17 +340,7 @@ TEST(ProblemMatcherEngine, OverlongLineIsATypedFailure)
 
 TEST(ProblemMatcherEngine, MatchesAMultilineChainAndAssociatesTheSecondLineWithTheFirstLinesFile)
 {
-	ProblemMatcherDefinition definition;
-	definition.fileLocation = EProblemMatcherFileLocation::Absolute;
-	ProblemMatcherPattern header;
-	header.regexp = LR"(^File:\s*(.*)$)";
-	header.file = 1;
-	ProblemMatcherPattern detail;
-	detail.regexp = LR"(^\s*Line\s*(\d+):\s*(error|warning)\s*:\s*(.*)$)";
-	detail.line = 1;
-	detail.severity = 2;
-	detail.message = 3;
-	definition.patterns = { header, detail };
+	const auto definition = MultilineDefinition(false);
 	const std::vector<std::string> lines = { "File: C:\\a.cpp", "  Line 9: error: oops" };
 
 	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(definition, lines, AbsoluteContext());
@@ -348,24 +348,13 @@ TEST(ProblemMatcherEngine, MatchesAMultilineChainAndAssociatesTheSecondLineWithT
 	ASSERT_TRUE(outcome.Succeeded());
 	ASSERT_EQ(1U, outcome.replacements.size());
 	ASSERT_EQ(1U, outcome.replacements.front().markers.size());
-	EXPECT_EQ(8U, outcome.replacements.front().markers.front().range.startLine);
-	EXPECT_EQ("oops", outcome.replacements.front().markers.front().message);
+	EXPECT_EQ(8U, outcome.replacements.front().markers.front().Range().startLine);
+	EXPECT_EQ("oops", outcome.replacements.front().markers.front().Message());
 }
 
 TEST(ProblemMatcherEngine, ALoopingLastPatternProducesMultipleMarkersUnderOneUnchangedHeader)
 {
-	ProblemMatcherDefinition definition;
-	definition.fileLocation = EProblemMatcherFileLocation::Absolute;
-	ProblemMatcherPattern header;
-	header.regexp = LR"(^File:\s*(.*)$)";
-	header.file = 1;
-	ProblemMatcherPattern detail;
-	detail.regexp = LR"(^\s*Line\s*(\d+):\s*(error|warning)\s*:\s*(.*)$)";
-	detail.line = 1;
-	detail.severity = 2;
-	detail.message = 3;
-	detail.loop = true;
-	definition.patterns = { header, detail };
+	const auto definition = MultilineDefinition(true);
 	const std::vector<std::string> lines = {
 		"File: C:\\a.cpp",
 		"  Line 1: error: first",
@@ -381,17 +370,7 @@ TEST(ProblemMatcherEngine, ALoopingLastPatternProducesMultipleMarkersUnderOneUnc
 
 TEST(ProblemMatcherEngine, AChainBrokenBeforeItsLastPatternResetsAndRetriesTheSameLineFromTheStart)
 {
-	ProblemMatcherDefinition definition;
-	definition.fileLocation = EProblemMatcherFileLocation::Absolute;
-	ProblemMatcherPattern header;
-	header.regexp = LR"(^File:\s*(.*)$)";
-	header.file = 1;
-	ProblemMatcherPattern detail;
-	detail.regexp = LR"(^\s*Line\s*(\d+):\s*(error|warning)\s*:\s*(.*)$)";
-	detail.line = 1;
-	detail.severity = 2;
-	detail.message = 3;
-	definition.patterns = { header, detail };
+	const auto definition = MultilineDefinition(false);
 	const std::vector<std::string> lines = {
 		"File: C:\\a.cpp",
 		"an unrelated line that matches neither pattern",
@@ -405,7 +384,7 @@ TEST(ProblemMatcherEngine, AChainBrokenBeforeItsLastPatternResetsAndRetriesTheSa
 	ASSERT_EQ(1U, outcome.replacements.size());
 	EXPECT_EQ(WindowsPath(L"C:\\b.cpp").ToString(), outcome.replacements.front().resource.ToString());
 	ASSERT_EQ(1U, outcome.replacements.front().markers.size());
-	EXPECT_EQ("recovered", outcome.replacements.front().markers.front().message);
+	EXPECT_EQ("recovered", outcome.replacements.front().markers.front().Message());
 }
 
 } // namespace

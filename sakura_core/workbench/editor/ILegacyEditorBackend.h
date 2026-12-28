@@ -26,7 +26,9 @@ class ILegacyEditorBackend {
 public:
 	virtual ~ILegacyEditorBackend() = default;
 
-	[[nodiscard]] virtual std::optional<ResolvedEditorDocument> TryGetCurrentDocument() const = 0;
+	//! Revalidates a prepared candidate. A stale or unreadable candidate is
+	//! discarded, while the legacy document itself stays untouched.
+	[[nodiscard]] virtual std::optional<ResolvedEditorDocument> TryGetCurrentDocument() = 0;
 };
 
 } // namespace workbench::editor

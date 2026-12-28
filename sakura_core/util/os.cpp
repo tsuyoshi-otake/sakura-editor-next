@@ -5,11 +5,33 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <cstring>
+#include <limits>
+#include <utility>
 #include "os.h"
 #include "util/module.h"
 #include "basis/CMyString.h"
 #include "_os/CClipboard.h"
 
+
+bool PublishUnicodeClipboardText(cxx::WindowMessage::Handle owner, std::wstring_view text) noexcept
+{
+	if (!owner || text.size() >= (std::numeric_limits<size_t>::max)() / sizeof(wchar_t)) return false;
+	cxx::GlobalWString memory(text.size());
+	if (!memory) return false;
+	auto* target = static_cast<wchar_t*>(::GlobalLock(memory.Get()));
+	if (!target) return false;
+	if (!text.empty()) std::memcpy(target, text.data(), text.size() * sizeof(wchar_t));
+	target[text.size()] = L'\0';
+	::GlobalUnlock(memory.Get());
+
+	if (!::OpenClipboard(owner)) return false;
+	const bool copied = ::EmptyClipboard() && ::SetClipboardData(CF_UNICODETEXT, memory.Get());
+	if (copied) (void)memory.release(); // Ownership transfers only on success.
+	::CloseClipboard();
+	return copied;
+}
 
 /*!	Comctl32.dll のバージョン番号を取得
 
@@ -48,7 +70,7 @@ BOOL IsVisualStyle()
 	@author ryoji
 	@date 2006.06.23 ryoji 新規
 */
-void PreventVisualStyle( HWND hWnd )
+void PreventVisualStyle( cxx::WindowMessage::Handle hWnd )
 {
 	::SetWindowTheme( hWnd, L"", L"" );
 	return;
@@ -91,11 +113,9 @@ void MyInitCommonControls()
 	該当する領域情報は出力しない。呼び出し元は欲しいものだけを指定すればよい。
 */
 //	From Here May 01, 2004 genta MutiMonitor
-bool GetMonitorWorkRect(HWND hWnd, LPRECT prcWork, LPRECT prcMonitor/* = NULL*/)
+bool GetMonitorWorkRect(cxx::WindowMessage::Handle hWnd, LPRECT prcWork, LPRECT prcMonitor)
 {
-	// 2006.04.21 ryoji Windows API 形式の関数呼び出しに変更（スタブに PSDK の MultiMon.h を利用）
-	HMONITOR hMon = ::MonitorFromWindow( hWnd, MONITOR_DEFAULTTONEAREST );
-	return GetMonitorWorkRect( hMon, prcWork, prcMonitor );
+	return GetMonitorWorkRect(::MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST), prcWork, prcMonitor);
 }
 //	To Here May 01, 2004 genta
 
@@ -114,15 +134,14 @@ bool GetMonitorWorkRect(POINT pt, LPRECT prcWork, LPRECT prcMonitor/* = NULL*/)
 
 bool GetMonitorWorkRect(HMONITOR hMon, LPRECT prcWork, LPRECT prcMonitor/* = NULL*/)
 {
-	MONITORINFO mi;
-	::ZeroMemory( &mi, sizeof( mi ));
-	mi.cbSize = sizeof( mi );
-	::GetMonitorInfo( hMon, &mi );
-	if( nullptr != prcWork )
-		*prcWork = mi.rcWork;		// work area rectangle of the display monitor
-	if( nullptr != prcMonitor )
-		*prcMonitor = mi.rcMonitor;	// display monitor rectangle
-	return ( mi.dwFlags == MONITORINFOF_PRIMARY ) ? true : false;
+	MONITORINFO mi{};
+	mi.cbSize = sizeof(mi);
+	// The return value denotes primary status. A failed lookup also clears both
+	// optional outputs, rather than exposing a partially filled MONITORINFO.
+	if (!hMon || !::GetMonitorInfo(hMon, &mi)) mi = {};
+	if (prcWork) *prcWork = mi.rcWork;
+	if (prcMonitor) *prcMonitor = mi.rcMonitor;
+	return (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
 }
 //	To Here 2006.04.21 ryoji MutiMonitor
 
@@ -173,14 +192,11 @@ bool ReadRegistry(HKEY Hive, const WCHAR* Path, const WCHAR* Item, WCHAR* Buffer
 	@retval false コピー失敗。場合によってはクリップボードに元の内容が残る
 	@date 2004.02.17 Moca 各所のソースを統合
 */
-bool SetClipboardText( HWND hwnd, const WCHAR* pszText, int nLength )
+bool SetClipboardText(cxx::WindowMessage::Handle hwnd, const WCHAR* pszText, int nLength)
 {
-	CClipboard cClipboard(hwnd);
-	if(!cClipboard){
-		return false;
-	}
-	cClipboard.Empty();
-	return cClipboard.SetText(pszText, nLength, false, false);
+	if (nLength < 0 || !CClipboard::CanStoreText(pszText, static_cast<size_t>(nLength))) return false;
+	CClipboard clipboard(hwnd);
+	return clipboard.Empty() && clipboard.SetText(pszText, static_cast<size_t>(nLength), false, false);
 }
 
 /*
@@ -222,7 +238,7 @@ HGLOBAL GetGlobalData( LPDATAOBJECT pDataObject, CLIPFORMAT cfFormat )
 			else
 				::ReleaseStgMedium( &stgMedium );
 		}else{
-			if( stgMedium.tymed == TYMED_HGLOBAL ){
+			if( stgMedium.tymed == TYMED_HGLOBAL && stgMedium.hGlobal != nullptr ){
 				const auto nSize = ::GlobalSize( stgMedium.hGlobal );
 				if( nSize != 0 ) hDest = ::GlobalAlloc( GMEM_SHARE|GMEM_MOVEABLE, nSize );
 				if( hDest != nullptr ){
@@ -340,34 +356,55 @@ BOOL IsPowerShellAvailable(void)
 	@param pBackup `nullptr` でなければ設定前のオープン状態を取得
 	@return	手続きが成功したら true 失敗したら false
 */
-BOOL ImeSetOpen(HWND hWnd, BOOL bOpen, BOOL* pBackup)
+BOOL ImeSetOpen(cxx::WindowMessage::Handle hWnd, BOOL bOpen, BOOL* pBackup)
 {
-	HIMC hIMC = ImmGetContext(hWnd);
-	if (!hIMC) {
-		return FALSE;
-	}
-	if (pBackup) {
-		*pBackup = ImmGetOpenStatus(hIMC);
-	}
-	BOOL bRet = ImmSetOpenStatus(hIMC, bOpen);
-	bRet &= ImmReleaseContext(hWnd, hIMC);
-	return bRet;
+	cxx::InputMethodContext input(hWnd);
+	if (!input.Get()) return FALSE;
+	if (pBackup) *pBackup = input.IsOpen();
+	const BOOL changed = ::ImmSetOpenStatus(input.Get(), bOpen);
+	return input.Release() && changed;
 }
 
 namespace cxx {
+
+InputMethodContext::InputMethodContext(WindowMessage::Handle window) noexcept
+	: m_window(window), m_context(::ImmGetContext(window)) {}
+
+bool InputMethodContext::IsOpen() const noexcept
+{
+	return m_context && ::ImmGetOpenStatus(m_context);
+}
+
+bool InputMethodContext::Release() noexcept
+{
+	const auto context = std::exchange(m_context, nullptr);
+	return !context || ::ImmReleaseContext(m_window, context);
+}
 
 GlobalDropFiles MakeDropFiles(std::span<const std::filesystem::path> files)
 {
 	assert(!files.empty());
 
-	auto strFiles = std::accumulate(files.begin() + 1, files.end(), std::wstring(files.front()), [](const std::wstring& a, const std::filesystem::path& b) { return a + L'\0' + b.native(); }) + L'\0' + L'\0';
+	// CF_HDROP is a sequence of NUL-terminated paths and a final NUL.
+	constexpr size_t maxUnits = ((std::numeric_limits<size_t>::max)() - sizeof(DROPFILES)) / sizeof(WCHAR);
+	size_t units = 1;
+	for (const auto& file : files) {
+		const size_t length = file.native().size();
+		if (length >= maxUnits - units) throw std::length_error("file list is too long.");
+		units += length + 1;
+	}
 
-	const size_t allocSize = sizeof(DROPFILES) + std::size(strFiles) * sizeof(WCHAR);
-	GlobalDropFiles drop(allocSize);
-	drop.Lock([strFiles](DROPFILES* p) {
+	GlobalDropFiles drop(sizeof(DROPFILES) + units * sizeof(WCHAR));
+	drop.Lock([files](DROPFILES* p) {
 		p->pFiles = DWORD(sizeof(DROPFILES));
 		p->fWide = TRUE;
-		std::ranges::copy(strFiles, LPWSTR(LPBYTE(p) + p->pFiles));
+		auto* out = reinterpret_cast<WCHAR*>(p + 1);
+		for (const auto& file : files) {
+			const size_t length = file.native().size() + 1;
+			std::memcpy(out, file.c_str(), length * sizeof(WCHAR));
+			out += length;
+		}
+		*out = L'\0';
 	});
 	return drop;
 }
@@ -460,9 +497,12 @@ GlobalSakura::GlobalSakura(std::wstring_view text)
 void GlobalSakura::SetText(std::wstring_view text) const
 {
 	Lock([text](LPWSTR pStr, size_t cbSize) {
-		if (cbSize < CalcSize(text)) throw std::length_error("text length is too long.");
-		*(size_type*)pStr = size_type(std::size(text));
-		std::ranges::copy(text, LPWSTR(pStr + sizeof(size_type) / sizeof(WCHAR)));
+		if (cbSize < sizeof(size_type) || text.size() >= (cbSize - sizeof(size_type)) / sizeof(WCHAR))
+			throw std::length_error("text length is too long.");
+		const size_type length = text.size();
+		std::memcpy(pStr, &length, sizeof(length));
+		auto* payload = pStr + sizeof(length) / sizeof(WCHAR);
+		*std::ranges::copy(text, payload).out = L'\0';
 		return true;
 	});
 }
@@ -471,9 +511,10 @@ void GlobalSakura::SetText(std::wstring_view text) const
 std::wstring GlobalSakura::wstring() const & {
 	return Lock([](LPCWSTR pStr, size_t cbSize) -> std::wstring {
 		if (cbSize < sizeof(size_type) + sizeof(WCHAR)) return L"";
-		const auto length = *(const size_type*)pStr;
-		if (cbSize < sizeof(size_type) + (length + 1) * sizeof(WCHAR)) return L"";
-		return std::wstring(LPCWSTR(pStr + sizeof(size_type) / sizeof(WCHAR)), length);
+		size_type length{};
+		std::memcpy(&length, pStr, sizeof(length));
+		if (length >= (cbSize - sizeof(length)) / sizeof(WCHAR)) return L"";
+		return std::wstring(pStr + sizeof(length) / sizeof(WCHAR), length);
 	});
 }
 

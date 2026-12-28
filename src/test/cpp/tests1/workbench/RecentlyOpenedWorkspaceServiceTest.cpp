@@ -55,8 +55,8 @@ constexpr char kProfileId[] = "0123456789abcdef0123456789abcdef";
 Uri FolderUri(std::wstring path)
 {
 	auto parsed = Uri::FromWindowsPath(path);
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 RecentlyOpenedWorkspaceEntry RecentFolderEntry(std::wstring path, std::optional<std::wstring> label = std::nullopt)
@@ -82,24 +82,31 @@ class ScriptedRecentStore final : public IRecentlyOpenedWorkspaceStore {
 public:
 	RecentlyOpenedWorkspaceStoreLoadResult Load() override
 	{
-		++loads;
-		return load;
+		++m_loads;
+		if (!m_payload) return { ERecentlyOpenedWorkspaceStoreLoadStatus::NotFound, std::nullopt, {} };
+		return { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, m_payload, {} };
 	}
 
 	RecentlyOpenedWorkspaceStoreSaveResult Save(std::string payload) override
 	{
-		savedPayloads.push_back(std::move(payload));
-		if (saves.empty()) return { ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} };
-		auto result = std::move(saves.front());
-		saves.pop_front();
+		m_savedPayloads.push_back(std::move(payload));
+		if (m_saves.empty()) return { ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} };
+		auto result = std::move(m_saves.front());
+		m_saves.pop_front();
 		return result;
 	}
 
-	RecentlyOpenedWorkspaceStoreLoadResult load{
-		ERecentlyOpenedWorkspaceStoreLoadStatus::NotFound, std::nullopt, {} };
-	std::deque<RecentlyOpenedWorkspaceStoreSaveResult> saves;
-	std::vector<std::string> savedPayloads;
-	int loads = 0;
+	void Supply(std::string payload) { m_payload = std::move(payload); }
+	void QueueSave(RecentlyOpenedWorkspaceStoreSaveResult result) { m_saves.push_back(std::move(result)); }
+
+	[[nodiscard]] const auto& SavedPayloads() const noexcept { return m_savedPayloads; }
+	[[nodiscard]] int Loads() const noexcept { return m_loads; }
+
+private:
+	std::optional<std::string> m_payload;
+	std::deque<RecentlyOpenedWorkspaceStoreSaveResult> m_saves;
+	std::vector<std::string> m_savedPayloads;
+	int m_loads = 0;
 };
 
 EditorControlStorageCacheCoordinateResult Coordinates(std::uint64_t revision)
@@ -113,8 +120,7 @@ EditorControlStorageCacheCoordinateResult Coordinates(std::uint64_t revision)
 TEST(RecentlyOpenedWorkspaceService, LoadsVersionOneSkipsOnlyMalformedRecordsAndPreservesValidEntries)
 {
 	auto store = std::make_unique<ScriptedRecentStore>();
-	store->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///c%3A/Repo"},{"kind":"bad","uri":"file:///c%3A/Ignored"},{"kind":"workspace","uri":"file:///d%3A/Team.code-workspace","label":"Team \"alpha\""}]})", {} };
+	store->Supply(R"({"version":1,"entries":[{"kind":"folder","uri":"file:///c%3A/Repo"},{"kind":"bad","uri":"file:///c%3A/Ignored"},{"kind":"workspace","uri":"file:///d%3A/Team.code-workspace","label":"Team \"alpha\""}]})");
 	CRecentlyOpenedWorkspaceService service(std::move(store));
 
 	const auto loaded = service.Load();
@@ -123,10 +129,10 @@ TEST(RecentlyOpenedWorkspaceService, LoadsVersionOneSkipsOnlyMalformedRecordsAnd
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, loaded.outcome);
 	EXPECT_FALSE(loaded.diagnostic.empty());
 	ASSERT_EQ(2U, snapshot.size());
-	EXPECT_EQ(ERecentlyOpenedWorkspaceKind::Folder, snapshot[0].kind);
-	EXPECT_EQ(L"file:///C:/Repo", snapshot[0].uri.ToString());
-	ASSERT_TRUE(snapshot[1].label.has_value());
-	EXPECT_EQ(L"Team \"alpha\"", *snapshot[1].label);
+	EXPECT_EQ(ERecentlyOpenedWorkspaceKind::Folder, snapshot[0].Kind());
+	EXPECT_EQ(L"file:///C:/Repo", snapshot[0].Uri().ToString());
+	ASSERT_TRUE(snapshot[1].Label().has_value());
+	EXPECT_EQ(L"Team \"alpha\"", *snapshot[1].Label());
 }
 
 TEST(RecentlyOpenedWorkspaceService, PersistsSuccessOnlyMruDedupeAndSharedCapacity)
@@ -143,37 +149,36 @@ TEST(RecentlyOpenedWorkspaceService, PersistsSuccessOnlyMruDedupeAndSharedCapaci
 		service.RecordSuccessfulOpen(RecentFolderEntry(L"C:\\REPO64")).outcome);
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(workbench::recent::kMaximumRecentlyOpenedWorkspaces, snapshot.size());
-	EXPECT_EQ(L"file:///C:/REPO64", snapshot.front().uri.ToString());
-	EXPECT_NE(std::string::npos, script->savedPayloads.back().find("\"version\":1"));
-	EXPECT_NE(std::string::npos, script->savedPayloads.back().find("file:///C:/REPO64"));
+	EXPECT_EQ(L"file:///C:/REPO64", snapshot.front().Uri().ToString());
+	EXPECT_NE(std::string::npos, script->SavedPayloads().back().find("\"version\":1"));
+	EXPECT_NE(std::string::npos, script->SavedPayloads().back().find("file:///C:/REPO64"));
 }
 
 TEST(RecentlyOpenedWorkspaceService, RemoteMruPreservesBindingsCaseAndLabelsOnReopen)
 {
 	auto store = std::make_unique<ScriptedRecentStore>();
 	auto* script = store.get();
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///C:/Local","label":"Local item"}]})", {} };
+	script->Supply(R"({"version":1,"entries":[{"kind":"folder","uri":"file:///C:/Local","label":"Local item"}]})");
 	CRecentlyOpenedWorkspaceService service(std::move(store));
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
-	auto alice = RemoteFolder(L"alice");
-	alice.label = L"My app";
+	const auto unlabelled = RemoteFolder(L"alice");
+	const RecentlyOpenedWorkspaceEntry alice{ unlabelled.Kind(), unlabelled.Uri(), L"My app", unlabelled.RemoteIdentity() };
 	const auto bob = RemoteFolder(L"bob");
 	const auto lower = RemoteFolder(L"alice", L"/home/dev/app");
 	for (const auto& entry : { alice, bob, lower, RemoteFolder(L"alice") }) {
 		ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.RecordSuccessfulOpen(entry).outcome);
 	}
-	ASSERT_FALSE(script->savedPayloads.empty());
-	const auto& payload = script->savedPayloads.back();
+	ASSERT_FALSE(script->SavedPayloads().empty());
+	const auto& payload = script->SavedPayloads().back();
 	EXPECT_NE(std::string::npos, payload.find("\"version\":2"));
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, payload, {} };
+	script->Supply(payload);
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(4U, snapshot.size());
-	EXPECT_EQ(alice.remoteIdentity, snapshot[0].remoteIdentity);
-	EXPECT_EQ(lower.remoteIdentity, snapshot[1].remoteIdentity);
-	EXPECT_EQ(bob.remoteIdentity, snapshot[2].remoteIdentity);
-	EXPECT_EQ(L"Local item", snapshot[3].label);
+	EXPECT_EQ(alice.RemoteIdentity(), snapshot[0].RemoteIdentity());
+	EXPECT_EQ(lower.RemoteIdentity(), snapshot[1].RemoteIdentity());
+	EXPECT_EQ(bob.RemoteIdentity(), snapshot[2].RemoteIdentity());
+	EXPECT_EQ(L"Local item", snapshot[3].Label());
 	const auto menu = CRecentlyOpenedWorkspaceMenuProjection::Build(snapshot, false, L"{0} (Workspace)");
 	ASSERT_EQ(4U, menu.size());
 	EXPECT_EQ(L"My app \u2014 SSH: DevBox (alice)", menu[0].label);
@@ -181,7 +186,7 @@ TEST(RecentlyOpenedWorkspaceService, RemoteMruPreservesBindingsCaseAndLabelsOnRe
 	EXPECT_EQ(L"/home/dev/App \u2014 SSH: DevBox (bob)", menu[2].label);
 	const auto bobIndex = CRecentlyOpenedWorkspaceMenuProjection::Resolve(menu[2].commandId, snapshot);
 	ASSERT_TRUE(bobIndex);
-	EXPECT_EQ(bob.remoteIdentity, snapshot[*bobIndex].remoteIdentity);
+	EXPECT_EQ(bob.RemoteIdentity(), snapshot[*bobIndex].RemoteIdentity());
 }
 
 TEST(RecentlyOpenedWorkspaceService, NoRemoteDeletionOrSilentFallbackWithMissingOrChangedBinding)
@@ -192,24 +197,26 @@ TEST(RecentlyOpenedWorkspaceService, NoRemoteDeletionOrSilentFallbackWithMissing
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
 	const auto original = RemoteFolder(L"alice");
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.RecordSuccessfulOpen(original).outcome);
-	auto changed = original;
-	++changed.remoteIdentity->inode;
-	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RecordSuccessfulOpen(changed).outcome);
-	changed.remoteIdentity.reset();
-	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RecordSuccessfulOpen(changed).outcome);
-	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RemoveConfirmedNotFound(original.uri).outcome);
-	ASSERT_EQ(1U, script->savedPayloads.size());
-	auto broken = script->savedPayloads.front();
+	ASSERT_TRUE(original.RemoteIdentity());
+	auto changed = *original.RemoteIdentity();
+	++changed.inode;
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RecordSuccessfulOpen(
+		{ original.Kind(), original.Uri(), original.Label(), changed }).outcome);
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RecordSuccessfulOpen(
+		{ original.Kind(), original.Uri(), original.Label() }).outcome);
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RemoveConfirmedNotFound(original.Uri()).outcome);
+	ASSERT_EQ(1U, script->SavedPayloads().size());
+	auto broken = script->SavedPayloads().front();
 	const auto proof = broken.find("\"inode\":11");
 	ASSERT_NE(std::string::npos, proof);
 	broken.replace(proof, std::string_view("\"inode\":11").size(), "\"inode\":0");
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, broken, {} };
+	script->Supply(broken);
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.Load().outcome);
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed,
 		service.RecordSuccessfulOpen(RecentFolderEntry(L"C:\\other")).outcome);
-	EXPECT_EQ(1U, script->savedPayloads.size());
+	EXPECT_EQ(1U, script->SavedPayloads().size());
 	ASSERT_EQ(1U, service.Snapshot().size());
-	EXPECT_EQ(original.remoteIdentity, service.Snapshot().front().remoteIdentity);
+	EXPECT_EQ(original.RemoteIdentity(), service.Snapshot().front().RemoteIdentity());
 }
 
 TEST(RecentlyOpenedWorkspaceService, StoreAndTransientFailuresNeverPromoteOrRemoveAcceptedHistory)
@@ -222,19 +229,19 @@ TEST(RecentlyOpenedWorkspaceService, StoreAndTransientFailuresNeverPromoteOrRemo
 	const auto stable = service.Snapshot();
 	ASSERT_EQ(1U, stable.size());
 
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Unavailable, "temporary transport loss" });
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Unavailable, "temporary transport loss" });
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed,
 		service.RecordSuccessfulOpen(RecentFolderEntry(L"c:\\new")).outcome);
-	EXPECT_EQ(stable[0].uri.ToString(), service.Snapshot()[0].uri.ToString());
+	EXPECT_EQ(stable[0].Uri().ToString(), service.Snapshot()[0].Uri().ToString());
 
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, "{not JSON", {} };
+	script->Supply("{not JSON");
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.Load().outcome);
-	EXPECT_EQ(stable[0].uri.ToString(), service.Snapshot()[0].uri.ToString());
+	EXPECT_EQ(stable[0].Uri().ToString(), service.Snapshot()[0].Uri().ToString());
 
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed,
-		service.RemoveConfirmedNotFound(stable[0].uri).outcome);
-	EXPECT_EQ(stable[0].uri.ToString(), service.Snapshot()[0].uri.ToString());
+		service.RemoveConfirmedNotFound(stable[0].Uri()).outcome);
+	EXPECT_EQ(stable[0].Uri().ToString(), service.Snapshot()[0].Uri().ToString());
 }
 
 TEST(RecentlyOpenedWorkspaceService, ConflictReloadsAndMergesConcurrentHistoryBeforeOneBoundedRetry)
@@ -244,20 +251,19 @@ TEST(RecentlyOpenedWorkspaceService, ConflictReloadsAndMergesConcurrentHistoryBe
 	CRecentlyOpenedWorkspaceService service(std::move(store));
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
 
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///D:/concurrent"}]})", {} };
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} });
+	script->Supply(R"({"version":1,"entries":[{"kind":"folder","uri":"file:///D:/concurrent"}]})");
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} });
 
 	const auto result = service.RecordSuccessfulOpen(RecentFolderEntry(L"c:\\opened"));
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, result.outcome);
-	ASSERT_EQ(2, script->loads);
-	ASSERT_EQ(2U, script->savedPayloads.size());
+	ASSERT_EQ(2, script->Loads());
+	ASSERT_EQ(2U, script->SavedPayloads().size());
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(2U, snapshot.size());
-	EXPECT_EQ(L"file:///C:/opened", snapshot[0].uri.ToString());
-	EXPECT_EQ(L"file:///D:/concurrent", snapshot[1].uri.ToString());
-	EXPECT_NE(std::string::npos, script->savedPayloads.back().find("file:///D:/concurrent"));
+	EXPECT_EQ(L"file:///C:/opened", snapshot[0].Uri().ToString());
+	EXPECT_EQ(L"file:///D:/concurrent", snapshot[1].Uri().ToString());
+	EXPECT_NE(std::string::npos, script->SavedPayloads().back().find("file:///D:/concurrent"));
 }
 
 TEST(RecentlyOpenedWorkspaceService, RemovesOnlyOnExplicitConfirmedNotFoundAndNormalizesUriIdentity)
@@ -275,11 +281,11 @@ TEST(RecentlyOpenedWorkspaceService, RemovesOnlyOnExplicitConfirmedNotFoundAndNo
 
 	auto unc = CRecentlyOpenedWorkspaceService::Normalize(RecentFolderEntry(L"\\\\server\\share\\folder"));
 	ASSERT_TRUE(unc.has_value());
-	EXPECT_EQ(L"file://server/share/folder", unc->uri.ToString());
+	EXPECT_EQ(L"file://server/share/folder", unc->Uri().ToString());
 	auto nonFile = Uri::Parse(L"vscode-remote://ssh-remote/home/me");
-	ASSERT_TRUE(nonFile.value.has_value());
+	ASSERT_TRUE(nonFile.Value().has_value());
 	EXPECT_TRUE(CRecentlyOpenedWorkspaceService::Normalize(
-		{ ERecentlyOpenedWorkspaceKind::Folder, *nonFile.value, std::nullopt }).has_value());
+		{ ERecentlyOpenedWorkspaceKind::Folder, *nonFile.Value(), std::nullopt }).has_value());
 }
 
 TEST(RecentlyOpenedWorkspaceService, ClearEmptiesTheWholeHistoryAndRetriesOneConflictWithoutMerging)
@@ -296,23 +302,22 @@ TEST(RecentlyOpenedWorkspaceService, ClearEmptiesTheWholeHistoryAndRetriesOneCon
 	// A conflict only moves the store revision forward.  Clearing stays the
 	// requested outcome, so the reloaded concurrent history is discarded rather
 	// than merged back in the way RecordSuccessfulOpen merges it.
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///D:/concurrent"}]})", {} };
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} });
+	script->Supply(R"({"version":1,"entries":[{"kind":"folder","uri":"file:///D:/concurrent"}]})");
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} });
 
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Clear().outcome);
 	EXPECT_TRUE(service.Snapshot().empty());
-	EXPECT_NE(std::string::npos, script->savedPayloads.back().find("\"entries\":[]"));
-	EXPECT_EQ(std::string::npos, script->savedPayloads.back().find("concurrent"));
+	EXPECT_NE(std::string::npos, script->SavedPayloads().back().find("\"entries\":[]"));
+	EXPECT_EQ(std::string::npos, script->SavedPayloads().back().find("concurrent"));
 
 	// Clearing an already-empty history is a diagnosed success that writes
 	// nothing, and the user has already confirmed by the time Clear is reached.
-	const auto writes = script->savedPayloads.size();
+	const auto writes = script->SavedPayloads().size();
 	const auto again = service.Clear();
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, again.outcome);
 	EXPECT_FALSE(again.diagnostic.empty());
-	EXPECT_EQ(writes, script->savedPayloads.size());
+	EXPECT_EQ(writes, script->SavedPayloads().size());
 }
 
 TEST(RecentlyOpenedWorkspaceService, ClearFailsWithoutEmptyingTheInMemoryHistoryWhenTheStoreRejectsIt)
@@ -323,19 +328,18 @@ TEST(RecentlyOpenedWorkspaceService, ClearFailsWithoutEmptyingTheInMemoryHistory
 	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded,
 		service.RecordSuccessfulOpen(RecentFolderEntry(L"c:\\kept")).outcome);
 
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Unavailable, "temporary transport loss" });
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Unavailable, "temporary transport loss" });
 	const auto failed = service.Clear();
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, failed.outcome);
 	EXPECT_FALSE(failed.diagnostic.empty());
 	ASSERT_EQ(1U, service.Snapshot().size());
-	EXPECT_EQ(L"file:///C:/kept", service.Snapshot()[0].uri.ToString());
+	EXPECT_EQ(L"file:///C:/kept", service.Snapshot()[0].Uri().ToString());
 
 	// A second conflict after the one bounded retry is terminal, not an
 	// unbounded replay loop.
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
-	script->saves.push_back({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
-	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///D:/concurrent"}]})", {} };
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
+	script->QueueSave({ ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "resnapshot required" });
+	script->Supply(R"({"version":1,"entries":[{"kind":"folder","uri":"file:///D:/concurrent"}]})");
 	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.Clear().outcome);
 	EXPECT_FALSE(service.Snapshot().empty());
 }
@@ -433,10 +437,10 @@ TEST(RecentlyOpenedWorkspaceMenuProjection, FormatsEntryLabelsLikeVSCodeOpenRece
 
 	// A URI with no Windows path form keeps its canonical URI string.
 	auto remote = Uri::Parse(L"vscode-remote://ssh-remote/home/me");
-	ASSERT_TRUE(remote.value.has_value());
+	ASSERT_TRUE(remote.Value().has_value());
 	EXPECT_EQ(L"vscode-remote://ssh-remote/home/me",
 		CRecentlyOpenedWorkspaceMenuProjection::FormatEntryLabel(
-			{ ERecentlyOpenedWorkspaceKind::Folder, *remote.value, std::nullopt }, kFormat));
+			{ ERecentlyOpenedWorkspaceKind::Folder, *remote.Value(), std::nullopt }, kFormat));
 
 	// A localized format missing its "{0}" placeholder degrades to the bare
 	// path instead of hiding the entry's identity.
@@ -463,9 +467,9 @@ TEST(ControlPlatformRecentlyOpenedWorkspaceStore, UsesProfileUserAddressAndRevis
 	EXPECT_EQ(ERecentlyOpenedWorkspaceStoreLoadStatus::NotFound, store.Load().status);
 	EXPECT_EQ(ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, store.Save("{\"version\":1,\"entries\":[]}").status);
 	ASSERT_TRUE(request.has_value());
-	ASSERT_EQ(1U, request->mutations.size());
-	EXPECT_EQ(EStorageTarget::User, request->mutations[0].target);
-	EXPECT_EQ(StorageAddress(EStorageScope::Profile, kProfileId, "workbench.recentlyOpened", "state"), request->mutations[0].address);
+	ASSERT_EQ(1U, request->Mutations().size());
+	EXPECT_EQ(EStorageTarget::User, request->Mutations()[0].Target());
+	EXPECT_EQ(StorageAddress(EStorageScope::Profile, kProfileId, "workbench.recentlyOpened", "state"), request->Mutations()[0].Address());
 }
 
 TEST(ControlPlatformRecentlyOpenedWorkspaceStore, WaitsForAnAlreadyScheduledResnapshotBeforeReading)
@@ -510,18 +514,18 @@ TEST(RecentlyOpenedWorkspaceCommandContext, OpenRecentAlwaysReachesAnExplicitTer
 	workbench::layout::WorkbenchLayoutStateSnapshot layout;
 	workbench::commands::WorkbenchCommandRegistry registry;
 	int calls = 0;
-	workbench::commands::WorkbenchBuiltinCommandExecutors executors;
-	executors.openRecent = [&calls] {
-		++calls;
-		return workbench::commands::WorkbenchCommandExecutionResult{
-			workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded, {} };
-	};
-	ASSERT_TRUE(registry.RegisterBuiltinCommands(std::move(executors)).Succeeded());
-	ASSERT_TRUE(context.SetCoreProjection(layout, {}, {}, false).Succeeded());
+	ASSERT_TRUE(registry.RegisterBuiltinCommands({
+		.openRecent = [&calls] {
+			++calls;
+			return workbench::commands::WorkbenchCommandExecutionResult{
+				workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded, {} };
+		},
+	}).Succeeded());
+	ASSERT_TRUE(context.SetCoreProjection(layout, {}, { .recentlyOpenedAvailable = false }).Succeeded());
 	EXPECT_EQ(workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded,
 		registry.Execute(workbench::editor::command_ids::OpenRecent, context.Snapshot()).status);
 	EXPECT_EQ(1, calls);
-	ASSERT_TRUE(context.SetCoreProjection(layout, {}, {}, true).Succeeded());
+	ASSERT_TRUE(context.SetCoreProjection(layout, {}, { .recentlyOpenedAvailable = true }).Succeeded());
 	EXPECT_EQ(workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded,
 		registry.Execute(workbench::editor::command_ids::OpenRecent, context.Snapshot()).status);
 	EXPECT_EQ(2, calls);

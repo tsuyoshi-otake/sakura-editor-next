@@ -19,12 +19,15 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <bit>
 #include "dlg/CDlgOpenFile.h"
 #include "dlg/CDialog.h"
 #include "func/Funccode.h"	//Stonee, 2001/05/18
 #include "basis/CFileExt.h"
 #include "env/CDocTypeManager.h"
 #include "env/CShareData.h"
+#include "env/CSakuraEnvironment.h"
 #include "env/DLLSHAREDATA.h"
 #include "CEditApp.h"
 #include "basis/CEol.h"
@@ -56,82 +59,99 @@ static const DWORD p_helpids[] = {	//13100
 	0, 0
 };
 
-static int AddComboCodePages(HWND hdlg, HWND combo, int nSelCode, bool& bInit);
 
-struct CDlgOpenFile_CommonFileDialog final : public IDlgOpenFile
+struct CDlgOpenFile_CommonFileDialog final : public IDlgOpenFile, private env::ShareDataClient
 {
-	CDlgOpenFile_CommonFileDialog();
-
-	void Create(
-		HINSTANCE					hInstance,
-		HWND						hwndParent,
-		const WCHAR*				pszUserWildCard,
-		const WCHAR*				pszDefaultPath,
-		const std::vector<LPCWSTR>& vMRU,
-		const std::vector<LPCWSTR>& vOPENFOLDER
-	) override;
+	using IDlgOpenFile::IDlgOpenFile;
 
 	bool DoModal_GetOpenFileName(std::span<WCHAR> szPath, EFilter eAddFileter) override;
 	bool DoModal_GetSaveFileName(std::span<WCHAR> szPath) override;
 	bool DoModalOpenDlg( SLoadInfo* pLoadInfo, std::vector<std::wstring>*, bool bOptions ) override;
 	bool DoModalSaveDlg( SSaveInfo*	pSaveInfo, bool bSimpleMode ) override;
 
+private:
 	void DlgOpenFail(void);
 
-	void InitOfn( OPENFILENAME* ofn );
-
-	static void InitLayout( HWND hwndOpenDlg, HWND hwndDlg, HWND hwndBaseCtrl );
-	static LRESULT APIENTRY OFNHookProcMain( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam , UINT_PTR uIdSubclass, DWORD_PTR dwRefData );
-	static UINT_PTR CALLBACK OFNHookProc( HWND hdlg, UINT uiMsg, WPARAM wParam, LPARAM lParam );
+	class CDlgOpenFileData;
+	static LRESULT APIENTRY OFNHookProcMain(cxx::WindowMessage::Handle frame, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR subclass, DWORD_PTR context);
+	static UINT_PTR CALLBACK OFNHookProc(cxx::WindowMessage::Handle child, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value);
 
 	//! リトライ機能付き GetOpenFileName
-	bool _GetOpenFileNameRecover( OPENFILENAME* ofn );
+	static bool _GetOpenFileNameRecover( OPENFILENAME* ofn );
 	//! リトライ機能付き GetOpenFileName
-	bool GetSaveFileNameRecover( OPENFILENAME* ofn );
+	static bool GetSaveFileNameRecover( OPENFILENAME* ofn );
 
-	HINSTANCE		m_hInstance = nullptr;	/* アプリケーションインスタンスのハンドル */
-	HWND			m_hwndParent = nullptr;	/* オーナーウィンドウのハンドル */
-
-	DLLSHAREDATA*	m_pShareData;
-
-	std::wstring	m_strDefaultWildCard{ L"*.*" };	/* 「開く」での最初のワイルドカード（保存時の拡張子補完でも使用される） */
-	SFilePath		m_szInitialDir;			/* 「開く」での初期ディレクトリ */
-
-	std::vector<LPCWSTR>	m_vMRU;
-	std::vector<LPCWSTR>	m_vOPENFOLDER;
 };
 
-class CDlgOpenFileData{
+// One OPENFILENAME and its hooks share an address-stable invocation. The
+// native dialog can copy OPENFILENAME, but lCustData always identifies this object.
+class CDlgOpenFile_CommonFileDialog::CDlgOpenFileData final {
 public:
-	CDlgOpenFile_CommonFileDialog*	m_pcDlgOpenFile;
+	explicit CDlgOpenFileData(CDlgOpenFile_CommonFileDialog& owner) : m_owner(owner)
+	{
+		m_ofn.lStructSize = sizeof(m_ofn);
+		m_ofn.lpfnHook = &OFNHookProc;
+		m_ofn.lpTemplateName = MAKEINTRESOURCE(IDD_FILEOPEN);
+		m_ofn.nFilterIndex = 1;
+		m_ofn.lCustData = cxx::WindowMessage::ToLong(this);
+		m_ofn.hwndOwner = owner.m_request->parent;
+		m_ofn.hInstance = CSelectLang::getLangRsrcInstance();
+		m_ofn.lpstrInitialDir = owner.m_request->initialFolder.c_str();
+	}
+	CDlgOpenFileData(const CDlgOpenFileData&) = delete;
+	CDlgOpenFileData& operator=(const CDlgOpenFileData&) = delete;
 
-	int				m_nHelpTopicID;
-	bool			m_bViewMode;		// ビューモードか
-	BOOL			m_bIsSaveDialog;	// 保存のダイアログか
-	ECodeType		m_nCharCode;		// 文字コード
+private:
+	friend struct CDlgOpenFile_CommonFileDialog;
+	CDlgOpenFile_CommonFileDialog& m_owner;
+	std::vector<WCHAR> m_fileNames;
 
-	CEol			m_cEol;
-	bool			m_bUseCharCode;
-	bool			m_bUseEol;
-	bool			m_bBom;		//!< BOMを付けるかどうか	//	Jul. 26, 2003 ryoji BOM
-	bool			m_bUseBom;	//!< BOMの有無を選択する機能を利用するかどうか
-	SFilePath		m_szPath;	// 拡張子の補完を自前で行ったときのファイルパス	// 2006.11.10 ryoji
+	void InitLayout();
+	int AddComboCodePages(int selected);
+	void RememberBounds() const
+	{
+		RECT frame{};
+		if (::GetWindowRect(m_hwndOpenDlg, &frame)) {
+			m_owner.m_pShareData->EditCommonSettings().m_sOthers.m_rcOpenDialog = frame;
+		}
+	}
 
-	bool			m_bInitCodePage;
+	// Resolve the file name control in either version of the system dialog.
+	[[nodiscard]] cxx::WindowMessage::Handle FileNameControl() const noexcept
+	{
+		const auto combo = ::GetDlgItem(m_hwndOpenDlg, cmb13);
+		return ::IsWindow(combo) ? combo : ::GetDlgItem(m_hwndOpenDlg, edt1);
+	}
 
-	OPENFILENAME*	m_pOf;
-	OPENFILENAME	m_ofn;		/* 2005.10.29 ryoji OPENFILENAME「ファイルを開く」ダイアログ用構造体 */
-	HWND			m_hwndOpenDlg;
-	HWND			m_hwndComboMRU;
-	HWND			m_hwndComboOPENFOLDER;
-	HWND			m_hwndComboCODES;
-	HWND			m_hwndComboEOL;	//	Feb. 9, 2001 genta
-	HWND			m_hwndCheckBOM;	//	Jul. 26, 2003 ryoji BOMチェックボックス
+	void ResizeFileNames(DWORD size)
+	{
+		m_fileNames.resize(size);
+		m_ofn.lpstrFile = m_fileNames.data();
+		m_ofn.nMaxFile = size;
+	}
 
-	CDlgOpenFileData():
-		m_pcDlgOpenFile(nullptr)
-		,m_nHelpTopicID(0)
-	{}
+	int m_nHelpTopicID = 0;
+	bool m_bViewMode = false;
+	bool m_bIsSaveDialog = false;
+	ECodeType m_nCharCode = CODE_AUTODETECT;
+	CEol m_cEol;
+	bool m_bUseCharCode = false;
+	bool m_bUseEol = false;
+	bool m_bBom = false;
+	bool m_bUseBom = false;
+	SFilePath m_szPath{}; // Path after completing the default extension.
+	bool m_bInitCodePage = false;
+
+	OPENFILENAME m_ofn{};
+	cxx::WindowMessage::Handle m_child = nullptr;
+	cxx::WindowMessage::Handle m_hwndOpenDlg = nullptr;
+	cxx::WindowMessage::Handle m_hwndComboMRU = nullptr;
+	cxx::WindowMessage::Handle m_hwndComboOPENFOLDER = nullptr;
+	cxx::WindowMessage::Handle m_hwndComboCODES = nullptr;
+	cxx::WindowMessage::Handle m_hwndComboEOL = nullptr;
+	cxx::WindowMessage::Handle m_hwndCheckBOM = nullptr;
 };
 
 /*
@@ -139,80 +159,56 @@ public:
 
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
-LRESULT APIENTRY CDlgOpenFile_CommonFileDialog::OFNHookProcMain( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam , UINT_PTR uIdSubclass, DWORD_PTR dwRefData )
+LRESULT APIENTRY CDlgOpenFile_CommonFileDialog::OFNHookProcMain(cxx::WindowMessage::Handle frame,
+	UINT message, cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR subclass, DWORD_PTR context)
 {
-//	OFNOTIFY*				pofn;
-	const auto pData = (CDlgOpenFileData*)dwRefData;
-	WORD					wNotifyCode;
-	WORD					wID;
-	switch( uMsg ){
-	case WM_MOVE:
-		/* 「開く」ダイアログのサイズと位置 */
-		::GetWindowRect( hwnd, &GetDllShareData().m_Common.m_sOthers.m_rcOpenDialog );
-//		MYTRACE( L"WM_MOVE 1\n" );
-		break;
-	case WM_COMMAND:
-		wNotifyCode = HIWORD(wParam);	// notification code
-		wID = LOWORD(wParam);			// item, control, or accelerator identifier
-		switch( wNotifyCode ){
-		/* ボタン／チェックボックスがクリックされた */
-		case BN_CLICKED:
-			switch( wID ){
+	if (message == WM_DESTROY) {
+		::RemoveWindowSubclass(frame, &OFNHookProcMain, subclass);
+		return 0;
+	}
+	auto* const data = std::bit_cast<CDlgOpenFileData*>(context);
+	if (data && data->m_hwndOpenDlg == frame) {
+		if (message == WM_MOVE) {
+			data->RememberBounds();
+		} else if (message == WM_COMMAND && HIWORD(word) == BN_CLICKED) {
+			switch (LOWORD(word)) {
 			case pshHelp:
-				/* ヘルプ */
-				MyWinHelp( hwnd, HELP_CONTEXT, pData->m_nHelpTopicID );	// 2006.10.10 ryoji MyWinHelpに変更に変更
+				MyWinHelp(frame, HELP_CONTEXT, data->m_nHelpTopicID);
 				break;
-			case chx1:	// The read-only check box
-				pData->m_bViewMode = ( 0 != ::IsDlgButtonChecked( hwnd , chx1 ) );
-				break;
-			default:
+			case chx1:
+				data->m_bViewMode = ::IsDlgButtonChecked(frame, chx1) != 0;
 				break;
 			}
-			break;
-		default:
-			break;
 		}
-		break;
-	case WM_NOTIFY:
-//		pofn = (OFNOTIFY*) lParam;
-//		MYTRACE( L"=========WM_NOTIFY=========\n" );
-//		MYTRACE( L"pofn->hdr.hwndFrom=%xh\n", pofn->hdr.hwndFrom );
-//		MYTRACE( L"pofn->hdr.idFrom=%xh(%d)\n", pofn->hdr.idFrom, pofn->hdr.idFrom );
-//		MYTRACE( L"pofn->hdr.code=%xh(%d)\n", pofn->hdr.code, pofn->hdr.code );
-		break;
-	case WM_DESTROY:
-		::RemoveWindowSubclass(hwnd, &OFNHookProcMain, uIdSubclass);
-		return 0;
-	default:
-		break;
 	}
-
-	return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+	return ::DefSubclassProc(frame, message, word, value);
 }
 
-/*!
-	開くダイアログのフックプロシージャ
-*/
+// Child hook. Install the borrowed context before InitLayout sends WM_SIZE.
+// Ignore messages before attachment and after the child is destroyed.
 UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
-	HWND hdlg,		// handle to child dialog window
-	UINT uiMsg,		// message identifier
-	WPARAM wParam,	// message parameter
-	LPARAM lParam 	// message parameter
-)
+	cxx::WindowMessage::Handle hdlg, UINT uiMsg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
+	CDlgOpenFileData* pData;
+	if (uiMsg == WM_INITDIALOG) {
+		const auto* ofn = std::bit_cast<const OPENFILENAME*>(lParam);
+		if (!ofn || !ofn->lCustData) return FALSE;
+		pData = std::bit_cast<CDlgOpenFileData*>(ofn->lCustData);
+	} else {
+		pData = std::bit_cast<CDlgOpenFileData*>(::GetWindowLongPtrW(hdlg, DWLP_USER));
+		if (!pData || pData->m_child != hdlg) return FALSE;
+		if (uiMsg == WM_NCDESTROY) {
+			::SetWindowLongPtrW(hdlg, DWLP_USER, 0);
+			pData->m_child = nullptr;
+			return FALSE;
+		}
+	}
 	POINT					po;
 	RECT					rc;
-	int						i;
 	OFNOTIFY*				pofn;
-	LRESULT					lRes;
 	WORD					wNotifyCode;
 	WORD					wID;
-	HWND					hwndCtl;
-	HWND					hwndFilebox;	// 2005.11.02 ryoji
 	int						nIdx;
-	int						nIdxSel;
-	int						nWidth;
-	int						fCheck;	//	Jul. 26, 2003 ryoji BOM状態用
 
 	//	From Here	Feb. 9, 2001 genta
 	static const int		nEolValueArr[] = {
@@ -231,8 +227,6 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 	int nEolNameArrNum = int(std::size(pEolNameArr));
 
 //	To Here	Feb. 9, 2001 genta
-	int	nRightMargin = 24;
-	HWND	hwndFrame;
 
 	switch( uiMsg ){
 	case WM_MOVE:
@@ -240,15 +234,14 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 		break;
 	case WM_SIZE:
 		{
-			nWidth = LOWORD(lParam);	// width of client area
+			constexpr int nRightMargin = 24;
+			const int nWidth = LOWORD(lParam);	// width of client area
 
 			/* 「開く」ダイアログのサイズと位置 */
-			CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
-			hwndFrame = ::GetParent( hdlg );
-			::GetWindowRect( hwndFrame, &pData->m_pcDlgOpenFile->m_pShareData->m_Common.m_sOthers.m_rcOpenDialog );
+			pData->RememberBounds();
 
 			// 2005.10.29 ryoji 最近のファイル／フォルダー コンボの右端を子ダイアログの右端に合わせる
-			::GetWindowRect( pData->m_hwndComboMRU, &rc );
+			if (!::GetWindowRect(pData->m_hwndComboMRU, &rc)) return 0;
 			po.x = rc.left;
 			po.y = rc.top;
 			::ScreenToClient( hdlg, &po );
@@ -260,13 +253,7 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 		{
 			UpdateDialogFont( hdlg );
 
-			// Save off the long pointer to the OPENFILENAME structure.
-			// Modified by KEITA for WIN64 2003.9.6
-			OPENFILENAME* pOfn = (OPENFILENAME*)lParam;
-			CDlgOpenFileData* pData = reinterpret_cast<CDlgOpenFileData*>(pOfn->lCustData);
-			::SetWindowLongPtr(hdlg, DWLP_USER, (LONG_PTR)pData);
-			pData->m_pOf = pOfn;
-
+			pData->m_child = hdlg;
 			/* Explorerスタイルの「開く」ダイアログのハンドル */
 			pData->m_hwndOpenDlg = ::GetParent( hdlg );
 			/* コントロールのハンドル */
@@ -278,7 +265,14 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 			pData->m_bInitCodePage = false;
 
 			// 2005.11.02 ryoji 初期レイアウト設定
-			CDlgOpenFile_CommonFileDialog::InitLayout( pData->m_hwndOpenDlg, hdlg, pData->m_hwndComboCODES );
+			::SetLastError(ERROR_SUCCESS);
+			if (!::SetWindowLongPtrW(hdlg, DWLP_USER, cxx::WindowMessage::ToLong(pData))
+				&& ::GetLastError() != ERROR_SUCCESS) {
+				pData->m_child = nullptr;
+				::PostMessageAny(pData->m_hwndOpenDlg, WM_COMMAND, IDCANCEL, 0);
+				return FALSE;
+			}
+			pData->InitLayout();
 
 			/* コンボボックスのユーザー インターフェースを拡張インターフェースにする */
 			ApiWrap::Combo_SetExtendedUI( pData->m_hwndComboCODES, TRUE );
@@ -292,8 +286,8 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 			if( pData->m_bUseEol ){
 				//	値の設定
 				// 2013.05.27 初期値をSaveInfoから設定する
-				nIdxSel = 0;
-				for( i = 0; i < nEolNameArrNum; ++i ){
+				int nIdxSel = 0;
+				for( int i = 0; i < nEolNameArrNum; ++i ){
 					if( i == 0 ){
 						nIdx = ApiWrap::Combo_AddString( pData->m_hwndComboEOL, LS(STR_DLGOPNFL1) );
 					}else{
@@ -315,16 +309,8 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 
 			//	From Here Jul. 26, 2003 ryoji BOMチェックボックスの初期化
 			if( pData->m_bUseBom ){
-				//	使うときは有効／無効を切り替え、チェック状態を初期値に設定する
-				if (CCodeTypeName(pData->m_nCharCode).UseBom()) {
-					::EnableWindow( pData->m_hwndCheckBOM, TRUE );
-					fCheck = pData->m_bBom? BST_CHECKED: BST_UNCHECKED;
-				}
-				else {
-					::EnableWindow( pData->m_hwndCheckBOM, FALSE );
-					fCheck = BST_UNCHECKED;
-				}
-				ApiWrap::BtnCtl_SetCheck( pData->m_hwndCheckBOM, fCheck );
+				CCodePage::UpdateBomCheck(pData->m_hwndCheckBOM, pData->m_nCharCode,
+					pData->m_nCharCode, pData->m_bBom);
 			}
 			else {
 				//	使わないときは隠す
@@ -333,28 +319,15 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 			//	To Here Jul. 26, 2003 ryoji BOMチェックボックスの初期化
 
 			/* Explorerスタイルの「開く」ダイアログをフック */
-			::SetWindowSubclass(pData->m_hwndOpenDlg, &OFNHookProcMain, 0, (DWORD_PTR)pData);
+			if (!::SetWindowSubclass(pData->m_hwndOpenDlg, &OFNHookProcMain, 0, std::bit_cast<DWORD_PTR>(pData))) {
+				::PostMessageAny(pData->m_hwndOpenDlg, WM_COMMAND, IDCANCEL, 0);
+				return FALSE;
+			}
 
-			/* 文字コード選択コンボボックス初期化 */
-			nIdxSel = -1;
-			if( pData->m_bIsSaveDialog ){	/* 保存のダイアログか */
-				i = 1; // 「自動選択」飛ばし
-			}else{
-				i = 0;
-			}
-			CCodeTypesForCombobox cCodeTypes;
-			for( /*i = 0*/; i < cCodeTypes.GetCount(); ++i ){
-				nIdx = ApiWrap::Combo_AddString( pData->m_hwndComboCODES, cCodeTypes.GetName(i) );
-				ApiWrap::Combo_SetItemData( pData->m_hwndComboCODES, nIdx, cCodeTypes.GetCode(i) );
-				if( cCodeTypes.GetCode(i) == pData->m_nCharCode ){
-					nIdxSel = nIdx;
-				}
-			}
-			if( nIdxSel != -1 ){
-				ApiWrap::Combo_SetCurSel( pData->m_hwndComboCODES, nIdxSel );
-			}else{
+			if (!CCodePage::InitializeEncodingCombo(pData->m_hwndComboCODES, pData->m_nCharCode,
+					!pData->m_bIsSaveDialog)) {
 				CheckDlgButtonBool( hdlg, IDC_CHECK_CP, true );
-				if( -1 == AddComboCodePages( hdlg, pData->m_hwndComboCODES, pData->m_nCharCode, pData->m_bInitCodePage ) ){
+				if( -1 == pData->AddComboCodePages(pData->m_nCharCode) ){
 					ApiWrap::Combo_SetCurSel( pData->m_hwndComboCODES, 0 );
 				}
 			}
@@ -369,63 +342,36 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 		}
 		break;
 	case WM_NOTIFY:
-		pofn = (OFNOTIFY*) lParam;
-//		MYTRACE( L"=========WM_NOTIFY=========\n" );
-//		MYTRACE( L"pofn->hdr.hwndFrom=%xh\n", pofn->hdr.hwndFrom );
-//		MYTRACE( L"pofn->hdr.idFrom=%xh(%d)\n", pofn->hdr.idFrom, pofn->hdr.idFrom );
-//		MYTRACE( L"pofn->hdr.code=%xh(%d)\n", pofn->hdr.code, pofn->hdr.code );
-
+		pofn = std::bit_cast<OFNOTIFY*>(lParam);
+		if (!pofn) return FALSE;
 		switch( pofn->hdr.code ){
 		case CDN_FILEOK:
 			// 拡張子の補完を自前で行う	// 2006.11.10 ryoji
 			{
-				CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
 				if( pData->m_bIsSaveDialog ){
-					WCHAR szDefExt[_MAX_EXT];	// 補完する拡張子
-					WCHAR szBuf[_MAX_PATH + _MAX_EXT];	// ワーク
-					LPWSTR pszCur, pszNext;
-					int i2;
-
-					CommDlg_OpenSave_GetSpec(pData->m_hwndOpenDlg, szBuf, _MAX_PATH);	// ファイル名入力ボックス内の文字列
-					pszCur = szBuf;
-					while( *pszCur == L' ' )	// 空白を読み飛ばす
-						pszCur = ::CharNext(pszCur);
-					if( *pszCur == L'\"' ){	// 二重引用部で始まっている
-						::wcsncpy_s(pData->m_szPath, pData->m_pOf->lpstrFile, _TRUNCATE);
-					}
-					else{
-						_wsplitpath_s( pData->m_pOf->lpstrFile, nullptr, 0, nullptr, 0, nullptr, 0, szDefExt, std::size(szDefExt) );
-						if( szDefExt[0] == L'.' /* && szDefExt[1] != L'\0' */ ){	// 既に拡張子がついている	2文字目のチェックの削除	2008/6/14 Uchi
-							// .のみの場合にも拡張子付きとみなす。
-							::wcsncpy_s(pData->m_szPath, pData->m_pOf->lpstrFile, _TRUNCATE);
-						}
-						else{
-							switch( pData->m_pOf->nFilterIndex ){	// 選択されているファイルの種類
-							case 1:		// ユーザー定義
-								pszCur = pData->m_pcDlgOpenFile->m_strDefaultWildCard.data();
-								while( *pszCur != L'.' && *pszCur != L'\0' )	// '.'まで読み飛ばす
-									pszCur = ::CharNext(pszCur);
-								i2 = 0;
-								while( *pszCur != L';' && *pszCur != L'\0' ){	// ';'までコピーする
-									pszNext = ::CharNext(pszCur);
-									while( pszCur < pszNext )
-										szDefExt[i2++] = *pszCur++;
+					if (!pofn->lpOFN) return FALSE;
+					const auto& ofn = *pofn->lpOFN;
+					if (!ofn.lpstrFile) return FALSE;
+					WCHAR spec[_MAX_PATH]{};
+					CommDlg_OpenSave_GetSpec(pData->m_hwndOpenDlg, spec, std::size(spec));
+					const std::wstring_view typed(spec);
+					const auto first = typed.find_first_not_of(L' ');
+					pData->m_szPath.assign(ofn.lpstrFile);
+					// 二重引用符と末尾の "." は拡張子補完を抑止する。
+					if (first == typed.npos || typed[first] != L'"') {
+						WCHAR extension[_MAX_EXT]{};
+						_wsplitpath_s(ofn.lpstrFile, nullptr, 0, nullptr, 0, nullptr, 0, extension, std::size(extension));
+						if (extension[0] != L'.') {
+							if (ofn.nFilterIndex == 1) {
+								const std::wstring_view mask = pData->m_owner.m_request->wildcard;
+								const auto dot = mask.find(L'.');
+								if (dot != mask.npos) {
+									const auto suffix = mask.substr(dot, mask.find(L';', dot) - dot);
+									if (suffix.size() >= 2 && suffix[1] != L'*') pData->m_szPath.append(suffix);
 								}
-								szDefExt[i2] = L'\0';
-								if( ::wcslen(szDefExt) < 2 || szDefExt[1] == L'*' )	// 無効な拡張子?
-									szDefExt[0] = L'\0';
-								break;
-							case 2:		// *.txt
-								::wcscpy(szDefExt, L".txt");
-								break;
-							case 3:		// *.*
-							default:	// 不明
-								szDefExt[0] = L'\0';
-								break;
+							} else if (ofn.nFilterIndex == 2) {
+								pData->m_szPath.append(L".txt");
 							}
-							::wcsncpy_s(szBuf, pData->m_pOf->lpstrFile, _TRUNCATE);
-							::wcscat(szBuf, szDefExt);
-							::wcsncpy_s(pData->m_szPath, szBuf, _TRUNCATE);
 						}
 					}
 
@@ -441,21 +387,22 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 					}
 				}
 
-				/* 文字コード選択コンボボックス 値を取得 */
-				nIdx = ApiWrap::Combo_GetCurSel( pData->m_hwndComboCODES );
-				lRes = ApiWrap::Combo_GetItemData( pData->m_hwndComboCODES, nIdx );
-				pData->m_nCharCode = (ECodeType)lRes;	/* 文字コード */
+				const auto encoding = CCodePage::SelectedEncoding(pData->m_hwndComboCODES);
+				if (pData->m_bUseCharCode && encoding == CODE_NONE) {
+					::SetWindowLongPtrW(hdlg, DWLP_MSGRESULT, TRUE);
+					return TRUE;
+				}
+				if (encoding != CODE_NONE) pData->m_nCharCode = encoding;
 				//	Feb. 9, 2001 genta
 				if( pData->m_bUseEol ){
 					nIdx = ApiWrap::Combo_GetCurSel( pData->m_hwndComboEOL );
-					lRes = ApiWrap::Combo_GetItemData( pData->m_hwndComboEOL, nIdx );
-					pData->m_cEol = (EEolType)lRes;	/* 文字コード */
+					const auto eol = ApiWrap::Combo_GetItemData(pData->m_hwndComboEOL, nIdx);
+					pData->m_cEol = static_cast<EEolType>(eol);
 				}
 				//	From Here Jul. 26, 2003 ryoji
 				//	BOMチェックボックスの状態を取得
 				if( pData->m_bUseBom ){
-					lRes = ApiWrap::BtnCtl_GetCheck( pData->m_hwndCheckBOM );
-					pData->m_bBom = (lRes == BST_CHECKED);	/* BOM */
+					pData->m_bBom = ApiWrap::BtnCtl_GetCheck(pData->m_hwndCheckBOM) == BST_CHECKED;
 				}
 				//	To Here Jul. 26, 2003 ryoji
 
@@ -464,26 +411,13 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 			}
 			break;	/* CDN_FILEOK */
 
-		case CDN_FOLDERCHANGE  :
-//			MYTRACE( L"pofn->hdr.code=CDN_FOLDERCHANGE  \n" );
-			{
-				wchar_t szFolder[_MAX_PATH];
-				CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
-				lRes = CommDlg_OpenSave_GetFolderPath( pData->m_hwndOpenDlg, szFolder, int(std::size(szFolder)) );
-			}
-//			MYTRACE( L"\tlRes=%d\pszFolder=[%ls]\n", lRes, szFolder );
-
-			break;
 		case CDN_SELCHANGE :
 			{
-				CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
 				if( pData->m_ofn.Flags & OFN_ALLOWMULTISELECT ){
 					DWORD nLength = CommDlg_OpenSave_GetSpec( pData->m_hwndOpenDlg, nullptr, 0 );
 					nLength += _MAX_PATH + 2;
 					if( pData->m_ofn.nMaxFile < nLength ){
-						delete [] pData->m_ofn.lpstrFile;
-						pData->m_ofn.lpstrFile = new WCHAR[nLength];
-						pData->m_ofn.nMaxFile = nLength;
+						pData->ResizeFileNames(nLength);
 					}
 				}
 			}
@@ -498,50 +432,32 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 	case WM_COMMAND:
 		wNotifyCode = HIWORD(wParam);	// notification code
 		wID = LOWORD(wParam);			// item, control, or accelerator identifier
-		hwndCtl = (HWND) lParam;		// handle of control
 		switch( wNotifyCode ){
 		case CBN_SELCHANGE:
-			switch( (int) LOWORD(wParam) ){
+		{
+			const auto hwndCtl = cxx::WindowMessage::Sender(lParam);
+			if (!hwndCtl || hwndCtl != ::GetDlgItem(hdlg, wID)) return FALSE;
+			switch( wID ){
 			//	From Here Jul. 26, 2003 ryoji
 			//	文字コードの変更をBOMチェックボックスに反映
 			case IDC_COMBO_CODE:
-				{
-					CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
-					nIdx = ApiWrap::Combo_GetCurSel( (HWND) lParam );
-					lRes = ApiWrap::Combo_GetItemData( (HWND) lParam, nIdx );
-					CCodeTypeName	cCodeTypeName( lRes );
-					if (cCodeTypeName.UseBom()) {
-						::EnableWindow( pData->m_hwndCheckBOM, TRUE );
-						if (lRes == pData->m_nCharCode){
-							fCheck = pData->m_bBom? BST_CHECKED: BST_UNCHECKED;
-						}else{
-							fCheck = cCodeTypeName.IsBomDefOn() ? BST_CHECKED : BST_UNCHECKED;
-						}
-					}
-					else {
-						::EnableWindow( pData->m_hwndCheckBOM, FALSE );
-						fCheck = BST_UNCHECKED;
-					}
-					ApiWrap::BtnCtl_SetCheck( pData->m_hwndCheckBOM, fCheck );
-				}
+				CCodePage::UpdateBomCheck(pData->m_hwndCheckBOM,
+					CCodePage::SelectedEncoding(hwndCtl), pData->m_nCharCode, pData->m_bBom);
 				break;
 			//	To Here Jul. 26, 2003 ryoji
 			case IDC_COMBO_MRU:
 			case IDC_COMBO_OPENFOLDER:
 				{
-					CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
 					WCHAR	szWork[_MAX_PATH + 1];
-					nIdx = ApiWrap::Combo_GetCurSel( (HWND) lParam );
+					nIdx = ApiWrap::Combo_GetCurSel( hwndCtl );
 
-					if( CB_ERR != ApiWrap::Combo_GetLBText( (HWND) lParam, nIdx, szWork ) ){
+					if (ApiWrap::Combo_GetLBText(hwndCtl, nIdx, szWork) >= 0) {
 						// 2005.11.02 ryoji ファイル名指定のコントロールを確認する
-						hwndFilebox = ::GetDlgItem( pData->m_hwndOpenDlg, cmb13 );		// ファイル名コンボ（Windows 2000タイプ）
-						if( !::IsWindow( hwndFilebox ) )
-							hwndFilebox = ::GetDlgItem( pData->m_hwndOpenDlg, edt1 );	// ファイル名エディット（レガシータイプ）
+						const auto hwndFilebox = pData->FileNameControl();
 						if( ::IsWindow( hwndFilebox ) ){
 							::SetWindowText( hwndFilebox, szWork );
 							if( IDC_COMBO_OPENFOLDER == wID )
-								::PostMessageAny( hwndFilebox, WM_KEYDOWN, VK_RETURN, (LPARAM)0 );
+								::PostMessageAny( hwndFilebox, WM_KEYDOWN, VK_RETURN, 0 );
 						}
 					}
 				}
@@ -550,46 +466,25 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 				break;
 			}
 			break;	/* CBN_SELCHANGE */
-		case CBN_DROPDOWN:
-			{
-				CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
-
-				switch( wID ){
-				case IDC_COMBO_MRU:
-					if ( ApiWrap::Combo_GetCount( pData->m_hwndComboMRU ) == 0) {
-						/* 最近開いたファイル コンボボックス初期値設定 */
-						//	2003.06.22 Moca m_vMRU がNULLの場合を考慮する
-						int nSize = (int)pData->m_pcDlgOpenFile->m_vMRU.size();
-						for( i = 0; i < nSize; i++ ){
-							ApiWrap::Combo_AddString( pData->m_hwndComboMRU, pData->m_pcDlgOpenFile->m_vMRU[i] );
-						}
-					}
-					CDialog::OnCbnDropDown( hwndCtl, true );
-					break;
-
-				case IDC_COMBO_OPENFOLDER:
-					if ( ApiWrap::Combo_GetCount( pData->m_hwndComboOPENFOLDER ) == 0) {
-						/* 最近開いたフォルダー コンボボックス初期値設定 */
-						//	2003.06.22 Moca m_vOPENFOLDER がNULLの場合を考慮する
-						int nSize = (int)pData->m_pcDlgOpenFile->m_vOPENFOLDER.size();
-						for( i = 0; i < nSize; i++ ){
-							ApiWrap::Combo_AddString( pData->m_hwndComboOPENFOLDER, pData->m_pcDlgOpenFile->m_vOPENFOLDER[i] );
-						}
-					}
-					CDialog::OnCbnDropDown( hwndCtl, true );
-					break;
-				default:
-					break;
-				}
-				break;	/* CBN_DROPDOWN */
+		}
+		case CBN_DROPDOWN: {
+			const auto source = cxx::WindowMessage::Sender(lParam);
+			if (wID != IDC_COMBO_MRU && wID != IDC_COMBO_OPENFOLDER) break;
+			const bool files = wID == IDC_COMBO_MRU;
+			if (!source || source != (files ? pData->m_hwndComboMRU : pData->m_hwndComboOPENFOLDER)) return FALSE;
+			if (!ApiWrap::Combo_GetCount(source)) {
+				const auto& history = files ? pData->m_owner.m_request->recentFiles : pData->m_owner.m_request->recentFolders;
+				for (const auto& path : history) ApiWrap::Combo_AddString(source, path.c_str());
 			}
+			CDialog::OnCbnDropDown(source, true);
+			break;
+		}
 		case BN_CLICKED:
 			switch( wID ){
 			case IDC_CHECK_CP:
 				{
-					CDlgOpenFileData* pData = (CDlgOpenFileData*)::GetWindowLongPtr(hdlg, DWLP_USER);
 					if( IsDlgButtonCheckedBool( hdlg, IDC_CHECK_CP ) ){
-						AddComboCodePages( hdlg, pData->m_hwndComboCODES, -1, pData->m_bInitCodePage );
+						pData->AddComboCodePages(-1);
 					}
 				}
 				break;
@@ -605,14 +500,15 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 	//@@@ 2002.01.08 add start
 	case WM_HELP:
 		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
+			const auto* help = std::bit_cast<const HELPINFO*>(lParam);
+			if (!help) return FALSE;
+			MyWinHelp(static_cast<cxx::WindowMessage::Handle>(help->hItemHandle), HELP_WM_HELP, cxx::WindowMessage::ToWord(p_helpids));	// 2006.10.10 ryoji MyWinHelpに変更に変更
 		}
 		return TRUE;
 
 	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hdlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
+		MyWinHelp(hdlg, HELP_CONTEXTMENU, cxx::WindowMessage::ToWord(p_helpids));	// 2006.10.10 ryoji MyWinHelpに変更に変更
 		return TRUE;
 	//@@@ 2002.01.08 add end
 
@@ -622,75 +518,12 @@ UINT_PTR CALLBACK CDlgOpenFile_CommonFileDialog::OFNHookProc(
 	return TRUE;
 }
 
-int AddComboCodePages(HWND hdlg, HWND combo, int nSelCode, bool& bInit)
+int CDlgOpenFile_CommonFileDialog::CDlgOpenFileData::AddComboCodePages(int selected)
 {
-	int nSel = -1;
-	if( !bInit ){
-		::EnableWindow( GetDlgItem( hdlg, IDC_CHECK_CP ), FALSE );
-		// コードページ追加
-		bInit = true;
-		nSel = CCodePage::AddComboCodePages(hdlg, combo, nSelCode);
-	}
-	return nSel;
-}
-
-/*! コンストラクタ
-	@date 2008.05.05 novice GetModuleHandle(NULL)→NULLに変更
-*/
-CDlgOpenFile_CommonFileDialog::CDlgOpenFile_CommonFileDialog()
-{
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
-
-	WCHAR	szFile[_MAX_PATH + 1];
-	WCHAR	szDrive[_MAX_DRIVE];
-	WCHAR	szDir[_MAX_DIR];
-	::GetModuleFileName(
-		nullptr,
-		szFile, int(std::size(szFile))
-	);
-	_wsplitpath_s( szFile, szDrive, std::size(szDrive), szDir, std::size(szDir), nullptr, 0, nullptr, 0 );
-	wcscpy( m_szInitialDir, szDrive );
-	wcscat( m_szInitialDir, szDir );
-
-	return;
-}
-
-/* 初期化 */
-void CDlgOpenFile_CommonFileDialog::Create(
-	HINSTANCE					hInstance,
-	HWND						hwndParent,
-	const WCHAR*				pszUserWildCard,
-	const WCHAR*				pszDefaultPath,
-	const std::vector<LPCWSTR>& vMRU,
-	const std::vector<LPCWSTR>& vOPENFOLDER
-)
-{
-	m_hInstance = hInstance;
-	m_hwndParent = hwndParent;
-
-	/* ユーザー定義ワイルドカード（保存時の拡張子補完でも使用される） */
-	if( nullptr != pszUserWildCard ){
-		m_strDefaultWildCard = pszUserWildCard;
-	}
-
-	/* 「開く」での初期フォルダー */
-	if( pszDefaultPath && pszDefaultPath[0] != L'\0' ){	//現在編集中のファイルのパス	//@@@ 2002.04.18
-		WCHAR szDrive[_MAX_DRIVE];
-		WCHAR szDir[_MAX_DIR];
-		//	Jun. 23, 2002 genta
-		my_splitpath_t( pszDefaultPath, szDrive, szDir, nullptr, nullptr );
-		// 2010.08.28 相対パス解決
-		WCHAR szRelPath[_MAX_PATH];
-		auto_sprintf( szRelPath, L"%s%s", szDrive, szDir );
-		const WCHAR* p = szRelPath;
-		if( ! ::GetLongFileName( p, m_szInitialDir ) ){
-			wcscpy(m_szInitialDir, p );
-		}
-	}
-	m_vMRU = vMRU;
-	m_vOPENFOLDER = vOPENFOLDER;
-	return;
+	if (m_bInitCodePage) return -1;
+	m_bInitCodePage = true;
+	::EnableWindow(::GetDlgItem(m_child, IDC_CHECK_CP), FALSE);
+	return CCodePage::AddComboCodePages(m_hwndComboCODES, selected);
 }
 
 /*!
@@ -716,7 +549,7 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetOpenFileName(
 
 	//	2003.05.12 MIK
 	CFileExt	cFileExt;
-	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME1), m_strDefaultWildCard.c_str() );
+	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME1), m_request->wildcard.c_str() );
 
 	switch( eAddFilter ){
 	case EFITER_TEXT:
@@ -735,18 +568,13 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetOpenFileName(
 		break;
 	}
 
-	if (m_strDefaultWildCard != L"*.*") {
+	if (m_request->wildcard != L"*.*") {
 		cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME3), L"*.*" );
 	}
 
 	/* 構造体の初期化 */
-	auto pData = std::make_unique<CDlgOpenFileData>();
-	InitOfn( &pData->m_ofn );		// 2005.10.29 ryoji
-	pData->m_pcDlgOpenFile = this;
-	pData->m_ofn.lCustData = (LPARAM)(pData.get());
+	auto pData = std::make_unique<CDlgOpenFileData>(*this);
 
-	pData->m_ofn.hwndOwner = m_hwndParent;
-	pData->m_ofn.hInstance = CSelectLang::getLangRsrcInstance();
 	pData->m_ofn.lpstrFilter = cFileExt.GetExtFilter();
 	// From Here Jun. 23, 2002 genta
 	// 「開く」での初期フォルダーチェック強化
@@ -758,7 +586,7 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetOpenFileName(
 		WCHAR szExt  [_MAX_EXT];
 
 		//	Jun. 23, 2002 Thanks to sui
-		my_splitpath_t( pszPath, szDrive, szDir, szName, szExt );
+		my_splitpath_w( pszPath, szDrive, szDir, szName, szExt );
 
 		//	指定されたファイルが存在しないとき szName == NULL
 		//	ファイルの場所にディレクトリを指定するとエラーになるので
@@ -771,7 +599,7 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetOpenFileName(
 			auto_sprintf( szRelPath, L"%s%s%s%s", szDrive, szDir, szName, szExt );
 			const WCHAR* p = szRelPath;
 			if( ! ::GetLongFileName( p, pszPath ) ){
-				wcscpy( pszPath, p );
+				if( auto_strcpy_s(szPath, p) != 0 ) return false;
 			}
 		}
 	}
@@ -780,7 +608,6 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetOpenFileName(
 
 	pData->m_ofn.nMaxFile = DWORD(cchPath);
 
-	pData->m_ofn.lpstrInitialDir = m_szInitialDir;
 	pData->m_ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
 	pData->m_ofn.lpstrDefExt = L""; // 2005/02/20 novice 拡張子を省略したら補完する
 
@@ -821,7 +648,7 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetSaveFileName(
 
 	//	2003.05.12 MIK
 	CFileExt	cFileExt;
-	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME1), m_strDefaultWildCard.c_str() );
+	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME1), m_request->wildcard.c_str() );
 	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME2), L"*.txt" );
 	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME3), L"*.*" );
 	
@@ -831,23 +658,17 @@ bool CDlgOpenFile_CommonFileDialog::DoModal_GetSaveFileName(
 		const WCHAR* pOrg = pszPath;
 		if( ::GetLongFileName( pOrg, szFullPath ) ){
 			// 成功。書き戻す
-			wcscpy( pszPath , szFullPath );
+			if( auto_strcpy_s(szPath, szFullPath) != 0 ) return false;
 		}
 	}
 
 	/* 構造体の初期化 */
-	auto pData = std::make_unique<CDlgOpenFileData>();
-	InitOfn( &pData->m_ofn );		// 2005.10.29 ryoji
-	pData->m_pcDlgOpenFile = this;
-	pData->m_ofn.lCustData = (LPARAM)(pData.get());
-	pData->m_ofn.hwndOwner = m_hwndParent;
-	pData->m_ofn.hInstance = CSelectLang::getLangRsrcInstance();
+	auto pData = std::make_unique<CDlgOpenFileData>(*this);
 	pData->m_ofn.lpstrFilter = cFileExt.GetExtFilter();
 	pData->m_ofn.lpstrFile = pszPath; // 2005/02/20 novice デフォルトのファイル名は何も設定しない
 
 	pData->m_ofn.nMaxFile = DWORD(cchPath);
 
-	pData->m_ofn.lpstrInitialDir = m_szInitialDir;
 	pData->m_ofn.Flags = OFN_CREATEPROMPT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT;
 
 	pData->m_ofn.lpstrDefExt = L"";	// 2005/02/20 novice 拡張子を省略したら補完する
@@ -876,7 +697,7 @@ bool CDlgOpenFile_CommonFileDialog::DoModalOpenDlg(
 	bool bOptions
 )
 {
-	auto pData = std::make_unique<CDlgOpenFileData>();
+	auto pData = std::make_unique<CDlgOpenFileData>(*this);
 	pData->m_bIsSaveDialog = FALSE;	/* 保存のダイアログか */
 
 	bool bMultiSelect = pFileNames != nullptr;
@@ -885,12 +706,13 @@ bool CDlgOpenFile_CommonFileDialog::DoModalOpenDlg(
 	CFileExt	cFileExt;
 	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME3), L"*.*" );
 	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME2), L"*.txt" );
-	for( int i = 0; i < GetDllShareData().m_nTypesCount; i++ ){
+	const auto typeCount = m_pShareData->TypeCount();
+	if (typeCount < 0 || typeCount > MAX_TYPES) return false;
+	CDocTypeManager types;
+	for (int i = 0; i < typeCount; ++i) {
 		const STypeConfigMini* type = nullptr;
-		if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig( i ), &type ) ){
-			continue;
-		}
-		cFileExt.AppendExt( type->m_szTypeName, type->m_szTypeExts );
+		if (!types.GetTypeConfigMini(CTypeConfig(i), &type) || !type) return false;
+		cFileExt.AppendExt( type->Name(), type->Extensions() );
 	}
 
 	//メンバの初期化
@@ -901,20 +723,10 @@ bool CDlgOpenFile_CommonFileDialog::DoModalOpenDlg(
 	pData->m_bUseEol = false;	//	Feb. 9, 2001 genta
 	pData->m_bUseBom = false;	//	Jul. 26, 2003 ryoji
 
-	//ファイルパス受け取りバッファ
-	WCHAR* pszPathBuf = new WCHAR[2000];
-	wcscpy(pszPathBuf, pLoadInfo->cFilePath); // 2013.05.27 デフォルトファイル名を設定する
-
 	//OPENFILENAME構造体の初期化
-	InitOfn( &pData->m_ofn );		// 2005.10.29 ryoji
-	pData->m_pcDlgOpenFile = this;
-	pData->m_ofn.lCustData = (LPARAM)(pData.get());
-	pData->m_ofn.hwndOwner = m_hwndParent;
-	pData->m_ofn.hInstance = CSelectLang::getLangRsrcInstance();
 	pData->m_ofn.lpstrFilter = cFileExt.GetExtFilter();
-	pData->m_ofn.lpstrFile = pszPathBuf;
-	pData->m_ofn.nMaxFile = 2000;
-	pData->m_ofn.lpstrInitialDir = m_szInitialDir;
+	pData->ResizeFileNames(2000);
+	wcscpy_s(pData->m_ofn.lpstrFile, pData->m_ofn.nMaxFile, pLoadInfo->cFilePath);
 	pData->m_ofn.Flags = OFN_EXPLORER | OFN_CREATEPROMPT | OFN_FILEMUSTEXIST | OFN_ENABLETEMPLATE | OFN_ENABLEHOOK | OFN_SHOWHELP | OFN_ENABLESIZING;
 	if( pData->m_bViewMode ) pData->m_ofn.Flags |= OFN_READONLY;
 	if( bMultiSelect ){
@@ -940,14 +752,13 @@ bool CDlgOpenFile_CommonFileDialog::DoModalOpenDlg(
 			if( pData->m_ofn.nFileOffset < wcslen( pData->m_ofn.lpstrFile ) ){
 				pFileNames->push_back( pData->m_ofn.lpstrFile );
 			}else{
-				std::wstring path;
-				WCHAR* pos = pData->m_ofn.lpstrFile;
+				const WCHAR* pos = pData->m_ofn.lpstrFile;
 				pos += wcslen(pos) + 1;
 				while( *pos != L'\0' ){
-					path = pData->m_ofn.lpstrFile;
+					std::wstring path = pData->m_ofn.lpstrFile;
 					path.append( L"\\" );
 					path.append( pos );
-					pFileNames->push_back( path );
+					pFileNames->push_back(std::move(path));
 					pos += wcslen(pos) + 1;
 				}
 			}
@@ -960,7 +771,6 @@ bool CDlgOpenFile_CommonFileDialog::DoModalOpenDlg(
 	else{
 		DlgOpenFail();
 	}
-	delete [] pData->m_ofn.lpstrFile;
 	return bDlgResult;
 }
 
@@ -982,29 +792,23 @@ bool CDlgOpenFile_CommonFileDialog::DoModalSaveDlg(
 	bool bSimpleMode
 )
 {
-	auto pData = std::make_unique<CDlgOpenFileData>();
+	auto pData = std::make_unique<CDlgOpenFileData>(*this);
 	pData->m_bIsSaveDialog = TRUE;	/* 保存のダイアログか */
 
 	//	2003.05.12 MIK
 	CFileExt	cFileExt;
-	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME1), m_strDefaultWildCard.c_str() );
+	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME1), m_request->wildcard.c_str() );
 	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME2), L"*.txt" );
 	cFileExt.AppendExtRaw( LS(STR_DLGOPNFL_EXTNAME3), L"*.*" );
 
 	// ファイル名の初期設定	// 2006.11.10 ryoji
-	if( pSaveInfo->cFilePath[0] == L'\0' )
-		::wcsncpy_s(pSaveInfo->cFilePath, LS(STR_NO_TITLE2), _TRUNCATE);	// 無題
+	auto path = pSaveInfo->Path();
+	if (!path.IsValidPath()) path.Assign(LS(STR_NO_TITLE2));
 
 	//OPENFILENAME構造体の初期化
-	InitOfn( &pData->m_ofn );		// 2005.10.29 ryoji
-	pData->m_pcDlgOpenFile = this;
-	pData->m_ofn.lCustData = (LPARAM)(pData.get());
-	pData->m_ofn.hwndOwner = m_hwndParent;
-	pData->m_ofn.hInstance = CSelectLang::getLangRsrcInstance();
 	pData->m_ofn.lpstrFilter = cFileExt.GetExtFilter();
-	pData->m_ofn.lpstrFile = pSaveInfo->cFilePath;	// 2005/02/20 novice デフォルトのファイル名は何も設定しない
+	pData->m_ofn.lpstrFile = path;	// 2005/02/20 novice デフォルトのファイル名は何も設定しない
 	pData->m_ofn.nMaxFile = _MAX_PATH;
-	pData->m_ofn.lpstrInitialDir = m_szInitialDir;
 	pData->m_ofn.Flags = OFN_CREATEPROMPT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_OVERWRITEPROMPT | OFN_SHOWHELP | OFN_ENABLESIZING;
 	if( !bSimpleMode ){
 		pData->m_ofn.Flags = pData->m_ofn.Flags | OFN_ENABLETEMPLATE | OFN_ENABLEHOOK;
@@ -1021,11 +825,11 @@ bool CDlgOpenFile_CommonFileDialog::DoModalSaveDlg(
 	// 2010.08.28 Moca DLLが読み込まれるので移動
 	ChangeCurrentDirectoryToExeDir();
 
-	pData->m_nCharCode = pSaveInfo->eCharCode;
+	pData->m_nCharCode = pSaveInfo->Encoding();
 
 	//	From Here Feb. 9, 2001 genta
 	if(!bSimpleMode){
-		pData->m_cEol = pSaveInfo->cEol;	//	初期値は「改行コードを保存」に固定 // 2013.05.27 初期値を指定
+		pData->m_cEol = pSaveInfo->LineEnding();	//	初期値は「改行コードを保存」に固定 // 2013.05.27 初期値を指定
 		pData->m_bUseEol = true;
 	}
 	else{
@@ -1035,7 +839,7 @@ bool CDlgOpenFile_CommonFileDialog::DoModalSaveDlg(
 	//	To Here Feb. 9, 2001 genta
 	//	Jul. 26, 2003 ryoji BOM設定
 	if(!bSimpleMode){
-		pData->m_bBom = pSaveInfo->bBomExist;
+		pData->m_bBom = pSaveInfo->WriteBom();
 		pData->m_bUseBom = true;
 		pData->m_bUseCharCode = true;
 	}
@@ -1045,24 +849,21 @@ bool CDlgOpenFile_CommonFileDialog::DoModalSaveDlg(
 	}
 
 	pData->m_nHelpTopicID = ::FuncID_To_HelpContextID(F_FILESAVEAS_DIALOG);	//Stonee, 2001/05/18 機能番号からヘルプトピック番号を調べるようにした
-	if( GetSaveFileNameRecover( &pData->m_ofn ) ){
-		pSaveInfo->cFilePath = pData->m_ofn.lpstrFile;
-		if( pData->m_ofn.Flags & OFN_ENABLEHOOK )
-			::wcsncpy_s(pSaveInfo->cFilePath, pData->m_szPath, _TRUNCATE);	// 自前で拡張子の補完を行ったときのファイルパス	// 2006.11.10 ryoji
-
-		pSaveInfo->eCharCode = pData->m_nCharCode;
-
-		//	Feb. 9, 2001 genta
-		if( pData->m_bUseEol ){
-			pSaveInfo->cEol = pData->m_cEol;
+	if (GetSaveFileNameRecover(&pData->m_ofn)) {
+		if (pData->m_ofn.Flags & OFN_ENABLEHOOK) {
+			// 自前で拡張子の補完を行ったときのファイルパス	// 2006.11.10 ryoji
+			path.Assign(pData->m_szPath);
+		} else if (pData->m_ofn.lpstrFile != path.c_str()) {
+			path = pData->m_ofn.lpstrFile;
 		}
-		//	Jul. 26, 2003 ryoji BOM設定
-		if( pData->m_bUseBom ){
-			pSaveInfo->bBomExist = pData->m_bBom;
-		}
+		pSaveInfo->SelectPath(path);
+		pSaveInfo->SelectFormat(pData->m_nCharCode,
+			pData->m_bUseBom ? pData->m_bBom : pSaveInfo->WriteBom(),
+			pData->m_bUseEol ? pData->m_cEol : pSaveInfo->LineEnding());
 		return true;
 	}
 	else{
+		pSaveInfo->SelectPath(path);
 		//	May 29, 2004 genta 関数にまとめた
 		DlgOpenFail();
 		return false;
@@ -1106,59 +907,27 @@ void CDlgOpenFile_CommonFileDialog::DlgOpenFail(void)
 	}
 
 	ErrorBeep();
-	TopErrorMessage( m_hwndParent,
+	TopErrorMessage( m_request->parent,
 		LS(STR_DLGOPNFL_ERR1),
 		pszError
 	);
 }
 
-/*! OPENFILENAME 初期化
-
-	OPENFILENAME に CDlgOpenFile クラス用の初期規定値を設定する
-
-	@author ryoji
-	@date 2005.10.29
-*/
-void CDlgOpenFile_CommonFileDialog::InitOfn( OPENFILENAME* ofn )
+// Use the same frame and file-name control as the history notification.
+void CDlgOpenFile_CommonFileDialog::CDlgOpenFileData::InitLayout()
 {
-	memset_raw(ofn, 0, sizeof(*ofn));
-
-	ofn->lStructSize = sizeof(OPENFILENAME);
-	ofn->lpfnHook = &OFNHookProc;
-	ofn->lpTemplateName = MAKEINTRESOURCE(IDD_FILEOPEN);	// <-L"IDD_FILEOPEN"; 2008/7/26 Uchi
-	ofn->nFilterIndex = 1;	//Jul. 09, 2001 JEPRO		/* 「開く」での最初のワイルドカード */
-}
-
-/*! 初期レイアウト設定処理
-
-	追加コントロールのレイアウトを変更する
-
-	@param hwndOpenDlg [in]		ファイルダイアログのウィンドウハンドル
-	@param hwndDlg [in]			子ダイアログのウィンドウハンドル
-	@param hwndBaseCtrl [in]	移動基準コントロール（ファイル名ボックスと左端を合わせるコントロール）のウィンドウハンドル
-
-	@author ryoji
-	@date 2005.11.02
-*/
-void CDlgOpenFile_CommonFileDialog::InitLayout( HWND hwndOpenDlg, HWND hwndDlg, HWND hwndBaseCtrl )
-{
-	HWND hwndFilelabel;
-	HWND hwndFilebox;
-	HWND hwndCtrl;
-	RECT rcBase;
-	RECT rc;
-	POINT po;
+	const auto hwndOpenDlg = m_hwndOpenDlg;
+	const auto hwndDlg = m_child;
+	const auto hwndBaseCtrl = m_hwndComboCODES;
+	const auto hwndFilelabel = ::GetDlgItem(hwndOpenDlg, stc3);
+	const auto hwndFilebox = FileNameControl();
+	if (!::IsWindow(hwndFilelabel) || !::IsWindow(hwndFilebox) || !hwndBaseCtrl) return;
+	RECT rcBase{};
+	RECT rc{};
+	POINT po{};
 	int nLeft;
 	int nShift;
 	int nWidth;
-
-	// ファイル名ラベルとファイル名ボックスを取得する
-	if( !::IsWindow( hwndFilelabel = ::GetDlgItem( hwndOpenDlg, stc3 ) ) )		// ファイル名ラベル
-		return;
-	if( !::IsWindow( hwndFilebox = ::GetDlgItem( hwndOpenDlg, cmb13 ) ) ){		// ファイル名コンボ（Windows 2000タイプ）
-		if( !::IsWindow( hwndFilebox = ::GetDlgItem( hwndOpenDlg, edt1 ) ) )	// ファイル名エディット（レガシータイプ）
-			return;
-	}
 
 	// コントロールの基準位置、移動量を決定する
 	::GetWindowRect( hwndFilelabel, &rc );
@@ -1170,7 +939,7 @@ void CDlgOpenFile_CommonFileDialog::InitLayout( HWND hwndOpenDlg, HWND hwndDlg, 
 	// 追加コントロールをすべて移動する
 	// ・基準コントロールよりも左にあるものはファイル名ラベルに合わせて左端に移動
 	// ・その他は移動基準コントロール（ファイル名ボックスと左端を合わせるコントロール）と同じだけ右方向へ相対移動
-	hwndCtrl = ::GetWindow( hwndDlg, GW_CHILD );
+	auto hwndCtrl = ::GetWindow( hwndDlg, GW_CHILD );
 	while( hwndCtrl ){
 		if( ::GetDlgCtrlID(hwndCtrl) != stc32 ){
 			::GetWindowRect( hwndCtrl, &rc );
@@ -1236,8 +1005,8 @@ bool CDlgOpenFile_CommonFileDialog::GetSaveFileNameRecover( OPENFILENAME* ofn )
 	return bRet!=FALSE;
 }
 
-std::shared_ptr<IDlgOpenFile> New_CDlgOpenFile_CommonFileDialog()
+std::unique_ptr<IDlgOpenFile> New_CDlgOpenFile_CommonFileDialog(
+	std::shared_ptr<const FileDialogRequest> request)
 {
-	std::shared_ptr<IDlgOpenFile> ret(new CDlgOpenFile_CommonFileDialog());
-	return ret;
+	return std::make_unique<CDlgOpenFile_CommonFileDialog>(std::move(request));
 }

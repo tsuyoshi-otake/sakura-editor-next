@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "config/CConfigurationNetworkPolicy.h"
 #include "update/IUpdateService.h"
@@ -41,13 +42,13 @@ enum class EUpdateCompositionOutcome : std::uint8_t {
 //! read as one coherent snapshot. Reading them one `GetValue` at a time is not a
 //! coherent policy read; see `config/CLAUDE.md`.
 struct UpdateConfigurationSnapshot final {
-	EUpdateMode mode = EUpdateMode::Default;
-	bool enableWindowsBackgroundUpdates = true;
+	const EUpdateMode mode = EUpdateMode::Default;
+	const bool enableWindowsBackgroundUpdates = true;
 	//! `update.titleBar`. When false the indicator never appears, even in an
 	//! actionable state, exactly as upstream's `updateTitleBarEntry.ts` behaves.
-	bool titleBar = true;
+	const bool titleBar = true;
 
-	[[nodiscard]] bool operator==(const UpdateConfigurationSnapshot&) const = default;
+	friend bool operator==(const UpdateConfigurationSnapshot&, const UpdateConfigurationSnapshot&) = default;
 };
 
 /*!
@@ -69,7 +70,7 @@ public:
 		UpdateConfigurationSnapshot configuration,
 		std::filesystem::path stagingRoot,
 		std::filesystem::path executablePath,
-		UpdateServiceOptions options);
+		const UpdateServiceOptions& options);
 	~UpdateComposition();
 
 	UpdateComposition(const UpdateComposition&) = delete;
@@ -89,20 +90,32 @@ public:
 	void Shutdown() noexcept;
 
 private:
-	struct Impl;
+	class Impl;
 	std::unique_ptr<Impl> m_impl;
 };
 
-struct UpdateCompositionResult final {
-	EUpdateCompositionOutcome outcome = EUpdateCompositionOutcome::InternalFailure;
-	std::unique_ptr<UpdateComposition> composition;
-	//! A fixed, non-confidential sentence. It never carries a profile id or a path.
-	std::string diagnostic;
+//! A failed composition carries only a fixed, non-confidential diagnostic.
+//! A successful result transfers the complete dependency stack exactly once.
+class UpdateCompositionResult final {
+public:
+	explicit UpdateCompositionResult(std::unique_ptr<UpdateComposition> composition)
+		: m_outcome(EUpdateCompositionOutcome::Ready), m_composition(std::move(composition)),
+		  m_diagnostic("the update service is ready") {}
+	UpdateCompositionResult(EUpdateCompositionOutcome failure, std::string diagnostic) noexcept
+		: m_outcome(failure), m_diagnostic(std::move(diagnostic)) {}
 
+	[[nodiscard]] EUpdateCompositionOutcome Outcome() const noexcept { return m_outcome; }
+	[[nodiscard]] const std::string& Diagnostic() const noexcept { return m_diagnostic; }
 	[[nodiscard]] explicit operator bool() const noexcept
 	{
-		return outcome == EUpdateCompositionOutcome::Ready && composition != nullptr;
+		return m_outcome == EUpdateCompositionOutcome::Ready && m_composition != nullptr;
 	}
+	[[nodiscard]] std::unique_ptr<UpdateComposition> TakeComposition() && noexcept { return std::move(m_composition); }
+
+private:
+	EUpdateCompositionOutcome m_outcome;
+	std::unique_ptr<UpdateComposition> m_composition;
+	std::string m_diagnostic;
 };
 
 //! Builds the whole stack for the selected user-data profile. Never throws and

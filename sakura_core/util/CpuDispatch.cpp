@@ -459,8 +459,8 @@ FindCrOrLfFunction GetSupportedFindCrOrLf(Isa isa) noexcept
 
 FindCrOrLfFunction GetSupportedFindCrOrLfRust(Isa isa) noexcept
 {
-	const auto& dispatch = Get();
 #if defined(SAKURA_UTF16_BACKEND_RUST) || defined(SAKURA_UTF16_RUST_CANDIDATE)
+	const auto& dispatch = Get();
 	switch (isa) {
 	case Isa::Avx512:
 		return dispatch.capabilities.avx512 ? Internal::FindCrOrLfRustAvx512Bw : nullptr;
@@ -490,8 +490,8 @@ FindUtf16Function GetSupportedFindCrOrLfUtf16Cpp(Isa isa) noexcept
 
 FindUtf16Function GetSupportedFindCrOrLfUtf16Rust(Isa isa) noexcept
 {
-	const auto& dispatch = Get();
 #if defined(SAKURA_UTF16_BACKEND_RUST) || defined(SAKURA_UTF16_RUST_CANDIDATE)
+	const auto& dispatch = Get();
 	switch (isa) {
 	case Isa::Avx512:
 		return dispatch.capabilities.avx512 ? Internal::FindCrOrLfUtf16RustAvx512Bw : nullptr;
@@ -536,8 +536,8 @@ FindUtf16Function GetSupportedFindMarkdownInlineSpecialUtf16Cpp(Isa isa) noexcep
 
 FindUtf16Function GetSupportedFindMarkdownInlineSpecialUtf16Rust(Isa isa) noexcept
 {
-	const auto& dispatch = Get();
 #if defined(SAKURA_UTF16_BACKEND_RUST) || defined(SAKURA_UTF16_RUST_CANDIDATE)
+	const auto& dispatch = Get();
 	switch (isa) {
 	case Isa::Avx512:
 		return dispatch.capabilities.avx512
@@ -595,8 +595,8 @@ FindUtf16CharFunction GetSupportedFindUtf16CharCpp(Isa isa) noexcept
 
 FindUtf16CharFunction GetSupportedFindUtf16CharRust(Isa isa) noexcept
 {
-	const auto& dispatch = Get();
 #if defined(SAKURA_UTF16_BACKEND_RUST) || defined(SAKURA_UTF16_RUST_CANDIDATE)
+	const auto& dispatch = Get();
 	switch (isa) {
 	case Isa::Avx512:
 		return dispatch.capabilities.avx512 ? Internal::FindUtf16CharRustAvx512Bw : nullptr;

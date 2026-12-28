@@ -5,11 +5,12 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/TerminalTabPresentation.h"
-#include "terminal/window/TerminalAgentPresence.h"
+#include "terminal/presentation/TerminalTabPresentation.h"
+#include "terminal/presentation/TerminalAgentPresence.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -34,11 +35,9 @@ std::wstring StripControlCharacters( std::wstring_view text )
 {
 	std::wstring result;
 	result.reserve(text.size());
-	for( const wchar_t character : text ) {
-		// A tab would survive DrawTextW as an expanded gap, so it is dropped with
-		// the rest of the C0 range rather than translated.
-		if( !IsControl(character) ) result.push_back(character);
-	}
+	// A tab would survive DrawTextW as an expanded gap, so it is dropped with
+	// the rest of the C0 range rather than translated.
+	std::ranges::remove_copy_if(text, std::back_inserter(result), IsControl);
 	return result;
 }
 
@@ -67,9 +66,15 @@ enum class SegmentKind : std::uint8_t {
 	Separator,
 };
 
-struct Segment final {
-	SegmentKind kind{ SegmentKind::Text };
-	std::wstring text;
+class Segment final {
+public:
+	Segment(SegmentKind kind, std::wstring text) : m_kind(kind), m_text(std::move(text)) {}
+	SegmentKind Kind() const noexcept { return m_kind; }
+	std::wstring_view Text() const noexcept { return m_text; }
+
+private:
+	SegmentKind m_kind;
+	std::wstring m_text;
 };
 
 bool IsVariableNameCharacter( wchar_t character ) noexcept
@@ -160,17 +165,17 @@ std::wstring Join( const std::vector<Segment>& segments, std::wstring_view separ
 	bool hasContent = false;
 	bool pendingSeparator = false;
 	for( const auto& segment : segments ) {
-		if( segment.kind == SegmentKind::Separator ) {
+		if( segment.Kind() == SegmentKind::Separator ) {
 			// A separator before any content, or a run of separators produced by
 			// empty variables between them, collapses to at most one.
 			if( hasContent ) pendingSeparator = true;
 			continue;
 		}
-		const bool blank = IsBlankText(segment.text);
-		if( segment.kind == SegmentKind::Value && segment.text.empty() ) continue;
+		const bool blank = IsBlankText(segment.Text());
+		if( segment.Kind() == SegmentKind::Value && segment.Text().empty() ) continue;
 		if( blank ) {
 			// Whitespace-only literal glue only survives between two real values.
-			pendingBlankText.append(segment.text);
+			pendingBlankText.append(segment.Text());
 			continue;
 		}
 		if( hasContent ) {
@@ -182,13 +187,13 @@ std::wstring Join( const std::vector<Segment>& segments, std::wstring_view separ
 		}
 		pendingBlankText.clear();
 		pendingSeparator = false;
-		result.append(segment.text);
+		result.append(segment.Text());
 		hasContent = true;
 	}
 	return result;
 }
 
-std::wstring Finalize( std::wstring text )
+std::wstring Finalize( std::wstring_view text )
 {
 	auto trimmed = std::wstring(Trim(StripControlCharacters(text)));
 	if( trimmed.size() > kMaximumTerminalTabTextLength ) trimmed.resize(kMaximumTerminalTabTextLength);
@@ -202,17 +207,17 @@ namespace {
 TerminalTabPresentationContext ContextFromSnapshot(
 	const TerminalTabPresentationSnapshot& snapshot )
 {
-	TerminalTabPresentationContext context;
-	context.processName = snapshot.ProcessName().empty()
-		? snapshot.ProfileLabel()
-		: snapshot.ProcessName();
-	context.sequenceTitle = snapshot.SequenceTitle();
-	if( !snapshot.TaskLabel().empty() ) context.task = snapshot.TaskLabel();
-	if( !snapshot.InitialWorkingDirectory().empty() ) {
-		context.initialCwd = snapshot.InitialWorkingDirectory();
-	}
-	context.recognizedAgentCli = IsRecognizedAgentCliTitle(context.sequenceTitle);
-	return context;
+	const auto optionalText = []( const std::wstring& value ) -> std::optional<std::wstring> {
+		if( value.empty() ) return std::nullopt;
+		return value;
+	};
+	return {
+		.processName = snapshot.ProcessName().empty() ? snapshot.ProfileLabel() : snapshot.ProcessName(),
+		.sequenceTitle = snapshot.SequenceTitle(),
+		.initialCwd = optionalText(snapshot.InitialWorkingDirectory()),
+		.task = optionalText(snapshot.TaskLabel()),
+		.recognizedAgentCli = IsRecognizedAgentCliTitle(snapshot.SequenceTitle()),
+	};
 }
 
 } // namespace
@@ -406,33 +411,29 @@ ResolvedTerminalTabPresentation ResolveTerminalTabPresentation(
 		? std::wstring_view(L"${sequence}")
 		: std::wstring_view(settings.titleTemplate);
 
-	ResolvedTerminalTabPresentation resolved;
-	resolved.title = Finalize(Join(Tokenize(titleTemplate, context), separator));
-	if( resolved.title.empty() ) {
-		resolved.title = Finalize(StripControlCharacters(context.processName));
-	}
-	resolved.description = Finalize(Join(Tokenize(settings.descriptionTemplate, context), separator));
-	return resolved;
+	auto title = Finalize(Join(Tokenize(titleTemplate, context), separator));
+	if( title.empty() ) title = Finalize(context.processName);
+	return { std::move(title), Finalize(Join(Tokenize(settings.descriptionTemplate, context), separator)) };
 }
 
 ResolvedTerminalTabPresentation ResolveTerminalTabListPresentation(
 	const TerminalTabPresentationSettings& settings,
 	const TerminalTabPresentationSnapshot& snapshot )
 {
-	auto result = ResolveTerminalTabPresentation(settings, ContextFromSnapshot(snapshot));
+	const auto context = ContextFromSnapshot(snapshot);
+	if( snapshot.TaskLabel().empty() ) return ResolveTerminalTabPresentation(settings, context);
+
 	// Task names are literal labels, never templates or process-controlled OSC.
-	if( !snapshot.TaskLabel().empty() ) {
-		auto title = Finalize(snapshot.TaskLabel());
-		if( result.description == title ) result.description.clear();
-		if( title.empty() ) title = result.title;
-		const auto& status = snapshot.TaskStatus();
-		if( status.size() < kMaximumTerminalTabTextLength && title.size() + status.size() > kMaximumTerminalTabTextLength ) {
-			title.resize(kMaximumTerminalTabTextLength - status.size());
-			if( !title.empty() && title.back() >= 0xD800 && title.back() <= 0xDBFF ) title.pop_back();
-		}
-		result.title = Finalize(title + status);
+	const auto base = ResolveTerminalTabPresentation(settings, context);
+	auto title = Finalize(snapshot.TaskLabel());
+	const bool duplicateDescription = base.description == title;
+	if( title.empty() ) title = base.title;
+	const auto& status = snapshot.TaskStatus();
+	if( status.size() < kMaximumTerminalTabTextLength && title.size() + status.size() > kMaximumTerminalTabTextLength ) {
+		title.resize(kMaximumTerminalTabTextLength - status.size());
+		if( !title.empty() && title.back() >= 0xD800 && title.back() <= 0xDBFF ) title.pop_back();
 	}
-	return result;
+	return { Finalize(title + status), duplicateDescription ? std::wstring{} : base.description };
 }
 
 ResolvedTerminalTabPresentation ResolveTerminalTabDropdownPresentation(

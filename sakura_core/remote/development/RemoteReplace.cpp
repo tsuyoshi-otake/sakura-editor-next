@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/development/RemoteReplace.h"
+#include "remote/development/RemoteNativeSearch.h"
 
 #include "remote/identity/RemoteIdentity.h"
 #include "workbench/search/WorkspaceSearchEngine.h"
@@ -48,66 +50,80 @@ bool SingleLine(std::wstring_view value, std::size_t maximum)
 
 bool LiteralMatches(const SearchMatch& hit, const SearchQuery& query, const RemoteSearchWords& words)
 {
-	if (hit.line < 1 || hit.column < 1 || hit.length < 1 || hit.previewLength != hit.length ||
-		hit.previewOffset < 0 || hit.previewOffset >= hit.column ||
-		!SingleLine(hit.preview, workbench::search::kSearchPreviewMaxLength) ||
-		hit.previewOffset > static_cast<int>(hit.preview.size()) - hit.length) return false;
-	if (query.wholeWord) {
-		return (hit.column == 1 || hit.previewOffset != 0) && words.Matches(hit.preview, hit.previewOffset, hit.length);
+	if (hit.Line() < 1 || hit.Column() < 1 || hit.Length() < 1 || hit.PreviewLength() != hit.Length() ||
+		hit.PreviewOffset() < 0 || hit.PreviewOffset() >= hit.Column() ||
+		!SingleLine(hit.Preview(), workbench::search::kSearchPreviewMaxLength) ||
+		hit.PreviewOffset() > static_cast<int>(hit.Preview().size()) - hit.Length()) return false;
+	if (query.WholeWord()) {
+		return (hit.Column() == 1 || hit.PreviewOffset() != 0) && words.Matches(hit.Preview(), hit.PreviewOffset(), hit.Length());
 	}
-	const auto literal = std::wstring_view(hit.preview).substr(hit.previewOffset, hit.length);
+	const auto literal = std::wstring_view(hit.Preview()).substr(hit.PreviewOffset(), hit.Length());
 	// Never widen an uncertain Linux case-folded match. The exact preview
 	// bytes must also agree with the pinned read, including the original case.
-	if (query.matchCase) return literal == query.text;
+	if (query.MatchCase()) return literal == query.Text();
 	return SingleLine(literal, 128) &&
-		::CompareStringOrdinal(literal.data(), hit.length, query.text.data(),
-			static_cast<int>(query.text.size()), TRUE) == CSTR_EQUAL;
+		::CompareStringOrdinal(literal.data(), hit.Length(), query.Text().data(),
+			static_cast<int>(query.Text().size()), TRUE) == CSTR_EQUAL;
 }
 
 std::optional<Problem> Validate(const RemoteSessionSnapshot& scope, const RemoteSearchResults& source,
 	std::optional<std::size_t> fileIndex, std::optional<std::size_t> matchIndex, const SearchQuery& query,
-	const RemoteSearchWords& words)
+	const RemoteSearchWords& words, bool hasEvaluator)
 {
-	if (query.useRegex || (query.wholeWord && words.Empty())) {
-		return Problem{ L"unsupported", L"Remote replacement requires literal text or initialized native word matching." };
+	const auto& native = source.NativePattern();
+	if ((native && !hasEvaluator) || (!native && (query.UseRegex() || query.FileScope() ||
+		query.Encoding() != workbench::search::SearchEncoding::Auto || (query.WholeWord() && words.Empty())))) {
+		return Problem{ L"unsupported", L"Use a fresh search with the requested pattern and encoding." };
 	}
-	if (query.text.empty() || !SingleLine(query.text, 128) || !SingleLine(query.replaceText, 4096)) {
-		return Problem{ L"invalid_params", L"Expected a single-line search and replacement." };
+	if (native && !query.SamePattern(*native)) return kConflict;
+	if (!IsValidRemoteSearchQuery(query) || (!native && !SingleLine(query.Text(), 128))
+		|| (!hasEvaluator && !SingleLine(query.ReplaceText(), 4096))) {
+		return Problem{ L"invalid_params", L"Invalid search or replacement text." };
 	}
 	const auto& results = source.results;
-	if (!source.Succeeded() || results.completion != workbench::search::ESearchCompletion::Complete ||
-		!results.failureText.empty()) {
+	if (!source.Succeeded() || results.Completion() != workbench::search::ESearchCompletion::Complete ||
+		!results.FailureText().empty()) {
 		return Problem{ L"incomplete_results", L"Run a complete remote search before replacing." };
 	}
 	if (source.epoch != scope.epoch || scope.browsing || scope.state != RemoteSessionState::Ready) return kStale;
-	if (results.matchCount > kMaximumHits || results.files.size() > results.matchCount ||
-		results.files.size() != source.paths.size() || source.versions.size() != source.paths.size() ||
+	if (results.MatchCount() > kMaximumHits || results.Files().size() > results.MatchCount() ||
+		results.Files().size() != source.paths.size() || source.versions.size() != source.paths.size() ||
 		source.paths.empty() || (fileIndex && *fileIndex >= source.paths.size()) ||
-		(matchIndex && (!fileIndex || *matchIndex >= results.files[*fileIndex].matches.size()))) {
+		(matchIndex && (!fileIndex || *matchIndex >= results.Files()[*fileIndex].Matches().size()))) {
 		return kInvalid;
 	}
 	std::size_t count = 0;
 	std::set<std::wstring_view> paths;
-	for (std::size_t i = 0; i < results.files.size(); ++i) {
-		const auto& file = results.files[i];
+	for (std::size_t i = 0; i < results.Files().size(); ++i) {
+		const auto& file = results.Files()[i];
 		const auto& path = source.paths[i];
 		if (!RemoteFiles::ValidPath(path) || !paths.insert(path).second ||
-			file.matches.empty() || file.matches.size() > kMaximumHits - count) return kInvalid;
+			file.Matches().empty() || file.Matches().size() > kMaximumHits - count) return kInvalid;
 		if (!source.versions[i].Matches(scope, path)) return kStale;
 		const auto uri = RemoteFileUri(scope.options, path);
 		const auto slash = path.rfind(L'/');
-		if (!uri || file.fullPath != uri->ToString() || file.fileName != path.substr(slash + 1) ||
-			file.folderLabel != (slash == path.npos ? L"" : path.substr(0, slash))) return kInvalid;
+		if (!uri || file.FullPath() != uri->ToString() || file.FileName() != path.substr(slash + 1) ||
+			file.FolderLabel() != (slash == path.npos ? L"" : path.substr(0, slash))) return kInvalid;
 		const SearchMatch* previous = nullptr;
-		for (const auto& hit : file.matches) {
-			if (!LiteralMatches(hit, query, words)) return kConflict;
-			if (previous && (hit.line < previous->line || (hit.line == previous->line &&
-				hit.column - previous->column < previous->length))) return kInvalid;
+		for (const auto& hit : file.Matches()) {
+			if (native) {
+				// Full matching is replayed on the Windows worker after the pinned read.
+				if (hit.Line() <= 0 || hit.Column() <= 0 || hit.Length() < 0 ||
+					(hit.Length() == 0 && !query.UseRegex()) || hit.PreviewOffset() < 0 ||
+					hit.PreviewOffset() >= hit.Column() || hit.PreviewLength() < 0 ||
+					hit.PreviewLength() > hit.Length() ||
+					hit.Preview().size() > workbench::search::kSearchPreviewMaxLength ||
+					hit.PreviewOffset() > static_cast<int>(hit.Preview().size()) - hit.PreviewLength() ||
+					(previous && previous->Line() == hit.Line() && previous->Column() == hit.Column()))
+					return kInvalid;
+			} else if (!LiteralMatches(hit, query, words)) return kConflict;
+			if (previous && (hit.Line() < previous->Line() || (hit.Line() == previous->Line() &&
+				hit.Column() - previous->Column() < previous->Length()))) return kInvalid;
 			previous = &hit;
 		}
-		count += file.matches.size();
+		count += file.Matches().size();
 	}
-	if (count != results.matchCount) return kInvalid;
+	if (count != results.MatchCount()) return kInvalid;
 	return std::nullopt;
 }
 
@@ -192,25 +208,25 @@ std::optional<Problem> Prepare(const Bytes& bytes, const std::vector<SearchMatch
 	std::size_t copied = 0;
 	for (std::size_t i = 0; i < hits.size(); ++i) {
 		const auto& hit = hits[i];
-		while (line < hit.line) {
+		while (line < hit.Line()) {
 			if (end == text.size()) return kConflict;
 			start = end + 1;
 			if (text[end] == L'\r' && start < text.size() && text[start] == L'\n') ++start;
 			end = (std::min)(text.find_first_of(L"\r\n", start), text.size());
 			++line;
 		}
-		const auto column = static_cast<std::size_t>(hit.column - 1);
-		const auto offset = column - static_cast<std::size_t>(hit.previewOffset);
+		const auto column = static_cast<std::size_t>(hit.Column() - 1);
+		const auto offset = column - static_cast<std::size_t>(hit.PreviewOffset());
 		const auto row = std::wstring_view(text).substr(start, end - start);
-		if (offset > row.size() || row.substr(offset, hit.preview.size()) != hit.preview) return kConflict;
+		if (offset > row.size() || row.substr(offset, hit.Preview().size()) != hit.Preview()) return kConflict;
 		// A clipped or untrusted preview cannot establish the actual word boundary.
-		if (query.wholeWord && !words.Matches(row, column, hit.length)) return kConflict;
+		if (query.WholeWord() && !words.Matches(row, column, hit.Length())) return kConflict;
 		if (selected && *selected != i) continue;
 		const auto position = start + column;
 		edited.append(text, copied, position - copied);
-		const auto original = row.substr(column, hit.length);
-		const auto& replacement = query.replaceText;
-		if (query.preserveCase) {
+		const auto original = row.substr(column, hit.Length());
+		const auto& replacement = query.ReplaceText();
+		if (query.PreserveCase()) {
 			const auto mapped = workbench::search::ApplyPreserveCase(replacement, original);
 			if (mapped != original) ++changed;
 			edited.append(mapped);
@@ -218,7 +234,7 @@ std::optional<Problem> Prepare(const Bytes& bytes, const std::vector<SearchMatch
 			if (replacement != original) ++changed;
 			edited.append(replacement);
 		}
-		copied = position + hit.length;
+		copied = position + hit.Length();
 	}
 	edited.append(text, copied, text.size() - copied);
 	return document.Encode(bytes, edited, updated);
@@ -226,17 +242,19 @@ std::optional<Problem> Prepare(const Bytes& bytes, const std::vector<SearchMatch
 
 } // namespace
 
-RemoteReplaceReceipt::RemoteReplaceReceipt(std::wstring path, RemoteVersion version, std::size_t replaced)
-	: m_path(std::move(path)), m_version(std::move(version)), m_replaced(replaced) {}
+RemoteReplaceReceipt::RemoteReplaceReceipt(std::wstring path, RemoteVersion version, std::size_t replaced,
+	std::size_t checked)
+	: m_path(std::move(path)), m_version(std::move(version)), m_replaced(replaced), m_checked(checked) {}
 
-void RemoteReplaceResult::RecordConfirmed(RemoteVersion committed, std::size_t changes)
+void RemoteReplaceResult::RecordConfirmed(RemoteVersion committed, std::size_t changes, std::size_t checked)
 {
-	m_completed.emplace_back(path, std::move(committed), changes);
+	m_completed.emplace_back(path, std::move(committed), changes, checked);
 	replaced += changes;
 }
 
 struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
-	Impl(RemoteSession& owner, RemoteFiles& service) : session(owner), files(service) {}
+	Impl(RemoteSession& owner, RemoteFiles& service, RemoteNativeSearch* evaluator)
+		: session(owner), files(service), native(evaluator) {}
 
 	struct Target {
 		const std::wstring path;
@@ -248,6 +266,9 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 			: targets(std::move(files)), selection(match), query(std::move(edit)), words(std::move(terms)) {}
 		Id id{};
 		RemoteFiles::Id transfer{};
+	private:
+		friend struct Impl;
+		friend class RemoteReplace;
 		Callback callback;
 		RemoteReplaceResult result;
 		const std::vector<Target> targets;
@@ -259,6 +280,8 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 		bool stopAfterCommit{};
 		const Target& Current() const { return targets[result.Completed().size()]; }
 		std::size_t outputSize{};
+		bool replayNative{};
+		bool preparing{};
 		bool writing{};
 		bool cancelling{};
 	};
@@ -266,6 +289,9 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 
 	RemoteSession& session;
 	RemoteFiles& files;
+private:
+	friend class RemoteReplace;
+	RemoteNativeSearch* const native;
 	Pending active;
 	Id next{};
 	bool closed{};
@@ -276,8 +302,8 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 	template<class Observer, class Value>
 	static void Notify(Observer& observer, Value&& value) noexcept
 	{
-		try { observer(std::forward<Value>(value)); }
-		catch (...) { /* No transport state is delegated to the observer. */ }
+		/* No transport state is delegated to the observer. */
+		(void)platform::foundation::CallbackBoundary::Try([&] { observer(std::forward<Value>(value)); });
 	}
 
 	void Complete(const Pending& op, std::wstring code = {}, std::wstring message = {})
@@ -305,12 +331,12 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 	void Advance(const Pending& op, Step step)
 	{
 		if (active != op) return;
-		try { step(); }
-		catch (...) {
+		platform::foundation::CallbackBoundary::Invoke(step, [this, &op] {
+			// An inline completion can already have released this operation.
 			if (active != op) return;
 			if (closed) Complete(op, op->writing ? L"outcome_unknown" : L"cancelled");
 			else Fail(op, op->writing ? kUnknown : Problem{ L"internal", L"Could not advance replacement." });
-		}
+		});
 	}
 
 	void Next(const Pending& op)
@@ -340,7 +366,8 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 
 	void Confirmed(const Pending& op, RemoteVersion version)
 	{
-		op->result.RecordConfirmed(std::move(version), op->changed);
+		op->result.RecordConfirmed(std::move(version), op->changed,
+			op->selection ? 1 : op->Current().hits.size());
 		op->writing = false;
 		if (op->result.Completed().size() == op->targets.size()) {
 			if (op->targets.size() == 1) op->result.version = op->result.Completed().front().Version();
@@ -381,6 +408,33 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 			uncertain.erase(earlier);
 			if (same) return Fail(op, kReconcile);
 		}
+		if (op->replayNative) {
+			op->preparing = true;
+			op->transfer = 0;
+			const bool admitted = native->Prepare(std::move(content.bytes), op->Current().hits, op->selection, op->query,
+				[weak = weak_from_this(), op](RemoteNativeSearch::Preparation state, Bytes bytes, std::size_t changes) {
+					if (const auto self = weak.lock()) self->Advance(op, [&] {
+						using Preparation = RemoteNativeSearch::Preparation;
+						op->preparing = false;
+						const auto& target = op->Current();
+						if (!self->session.IsConnected() || !target.version.Matches(self->session.Snapshot(), target.path))
+							return self->Fail(op, kStale);
+						op->changed = changes;
+						switch (state) {
+						case Preparation::Unchanged: return self->Confirmed(op, target.version);
+						case Preparation::Changed: return self->Publish(op, std::move(bytes));
+						case Preparation::TooLarge: return self->Fail(op, kTooLarge);
+						case Preparation::Conflict: return self->Fail(op, kConflict);
+						case Preparation::Unsupported:
+							return self->Fail(op, { L"unsupported", L"Invalid expression or lossy conversion." });
+						case Preparation::Failed:
+							return self->Fail(op, { L"internal", L"Native replacement did not finish." });
+						}
+					});
+				});
+			if (!admitted) Fail(op, { L"busy", L"The native search worker is unavailable." });
+			return;
+		}
 		Bytes updated;
 		if (const auto error = Prepare(content.bytes, op->Current().hits, op->selection, op->query, op->words, updated, op->changed)) {
 			return Fail(op, *error);
@@ -388,6 +442,11 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 		if (updated == content.bytes) {
 			return Confirmed(op, std::move(content.version));
 		}
+		Publish(op, std::move(updated));
+	}
+
+	void Publish(const Pending& op, Bytes updated)
+	{
 		op->writing = true;
 		op->outputSize = updated.size();
 		op->transfer = files.Write(op->result.path, op->Current().version, std::move(updated),
@@ -416,15 +475,16 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 		if (closed || !session.IsConnected()) return reject({ L"disconnected", L"Remote replacement unavailable." });
 		if (active || next == (std::numeric_limits<Id>::max)()) return reject({ L"busy", L"A replacement is pending." });
 		if (!confirmed) return reject({ L"consent_required", L"Confirm this optimistic remote save." });
-		if (const auto error = Validate(scope, source, fileIndex, matchIndex, query, words)) return reject(*error);
+		if (const auto error = Validate(scope, source, fileIndex, matchIndex, query, words, native != nullptr)) return reject(*error);
 		std::erase_if(uncertain, [&](const auto& item) { return !item.second.Matches(scope, item.first); });
 		const auto end = fileIndex ? first + 1 : source.paths.size();
 		std::vector<Target> targets;
 		targets.reserve(end - first);
 		for (auto i = first; i < end; ++i) {
-			targets.emplace_back(source.paths[i], source.versions[i], source.results.files[i].matches);
+			targets.emplace_back(source.paths[i], source.versions[i], source.results.Files()[i].Matches());
 		}
 		const auto op = makeOperation(std::move(targets));
+		op->replayNative = source.NativePattern().has_value();
 		op->result.m_completed.reserve(end - first);
 		op->progress = std::move(progress);
 		op->id = ++next;
@@ -437,6 +497,12 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 	{
 		auto op = active;
 		if (!op || op->id != id || op->cancelling || op->stopAfterCommit) return false;
+		if (op->preparing) {
+			native->CancelPreparation();
+			op->preparing = false;
+			Fail(op, { L"cancelled", L"Replacement stopped before staging." });
+			return true;
+		}
 		if (!files.Cancel(op->transfer)) {
 			if (!op->writing || op->result.Completed().size() + 1 >= op->targets.size()) return false;
 			op->stopAfterCommit = true;
@@ -462,8 +528,8 @@ struct RemoteReplace::Impl final : std::enable_shared_from_this<Impl> {
 	}
 };
 
-RemoteReplace::RemoteReplace(RemoteSession& session, RemoteFiles& files)
-	: m_impl(std::make_shared<Impl>(session, files)) {}
+RemoteReplace::RemoteReplace(RemoteSession& session, RemoteFiles& files, RemoteNativeSearch* evaluator)
+	: m_impl(std::make_shared<Impl>(session, files, evaluator)) {}
 
 RemoteReplace::~RemoteReplace() { Shutdown(); }
 

@@ -25,22 +25,7 @@ void PaintViewPaneIcon(HDC dc, const RECT& bounds, const std::wstring_view name,
 			return;
 		}
 		const auto icon = icons::ResolveThemeIcon(name, icons::CCodiconFont::Instance().FaceName());
-		if (icon.font && !icon.fontIcon.glyph.empty()) {
-			const HFONT font = icons::CreateLabelRunGlyphFont(icon.fontIcon.faceName, bounds.bottom - bounds.top);
-			if (!font) return;
-			const auto previousFont = ::SelectObject(dc, font);
-			const auto previousMode = ::SetBkMode(dc, TRANSPARENT);
-			const auto previousColor = ::SetTextColor(dc, color);
-			RECT rect = bounds;
-			::DrawTextW(dc, icon.fontIcon.glyph.data(), static_cast<int>(icon.fontIcon.glyph.size()), &rect,
-				DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-			::SetTextColor(dc, previousColor);
-			::SetBkMode(dc, previousMode);
-			::SelectObject(dc, previousFont);
-			::DeleteObject(font);
-		} else {
-			icons::codicons::Draw(dc, { bounds.left, bounds.top, bounds.right, bounds.bottom }, icon.builtin, color);
-		}
+		icons::PaintStandaloneIcon(dc, bounds, color, icon, bounds.bottom - bounds.top, 0);
 	} catch (const std::exception&) {
 		// Paint has no pending operation. The next invalidation can redraw the
 		// glyph; native control text remains its accessible/action identity.
@@ -55,7 +40,7 @@ void PaintViewPaneHeader(HDC dc, RECT bounds, const std::wstring_view title, con
 {
 	if (!dc || bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
 	if (separator) {
-		const auto previous = ::SetDCBrushColor(dc, palette.border.ToColorRef());
+		const auto previous = ::SetDCBrushColor(dc, palette.Color(theme::ColorRole::Border).ToColorRef());
 		RECT line{ bounds.left, bounds.top, bounds.right, bounds.top + 1 };
 		::FillRect(dc, &line, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
 		::SetDCBrushColor(dc, previous);
@@ -64,7 +49,7 @@ void PaintViewPaneHeader(HDC dc, RECT bounds, const std::wstring_view title, con
 	const LONG left = bounds.left + icons::ScaleDip(kViewPaneHeaderIconInsetDip, dpi);
 	const LONG top = bounds.top + (bounds.bottom - bounds.top - side) / 2;
 	PaintViewPaneIcon(dc, { left, top, left + side, top + side },
-		collapsed ? L"chevron-right" : L"chevron-down", palette.secondaryText.ToColorRef());
+		collapsed ? L"chevron-right" : L"chevron-down", palette.Color(theme::ColorRole::SecondaryText).ToColorRef());
 	bounds.left = left + side + icons::ScaleDip(kViewPaneHeaderTextGapDip, dpi);
 	if (bounds.right <= bounds.left) return;
 	// CSS text-transform leaves the stable control/accessibility name intact.
@@ -82,7 +67,7 @@ void PaintViewPaneHeader(HDC dc, RECT bounds, const std::wstring_view title, con
 		headerFont = ::CreateFontIndirectW(&description);
 		if (headerFont) ::SelectObject(dc, headerFont);
 	}
-	const auto previousColor = ::SetTextColor(dc, palette.primaryText.ToColorRef());
+	const auto previousColor = ::SetTextColor(dc, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 	const auto previousMode = ::SetBkMode(dc, TRANSPARENT);
 	::DrawTextW(dc, text.data(), static_cast<int>(text.size()), &bounds,
 		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);

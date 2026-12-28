@@ -12,32 +12,23 @@ TEST(HarnessBridgeEnvironment, RoundTripsExactEndpointTargetAndCapability)
 	ASSERT_TRUE(endpoint);
 	EXPECT_EQ(std::optional{ hash }, DecodeHarnessEndpointEnvironment(*endpoint));
 
-	HarnessBridgeTargetDescriptor target;
-	target.profileId = "default";
-	target.profileGeneration = 2;
-	target.editorId[0] = 1;
-	target.bridgeEpoch = 3;
-	target.runtimeGeneration = 4;
-	target.instanceGeneration = 5;
-	target.sessionId = 6;
-	target.windowId = 7;
-	target.paneId = 8;
-	target.instanceId = 9;
+	const HarnessBridgeTargetDescriptor target{ "default", 2, { 1 }, 3, 4, 5, 6, 7, 8, 9 };
 	const auto encodedTarget = EncodeHarnessTargetEnvironment(target);
 	ASSERT_TRUE(encodedTarget);
 	EXPECT_EQ(target, DecodeHarnessTargetEnvironment(*encodedTarget));
 
-	HarnessCapabilityCredential credential;
-	credential.id.value[0] = 10;
-	credential.secret[0] = 11;
-	credential.grants = EHarnessGrant::Message | EHarnessGrant::ConsoleRead;
+	HarnessCapabilityCredential credential{ HarnessOpaqueId{ { 10 } }, { 11 },
+		EHarnessGrant::Message | EHarnessGrant::ConsoleRead };
 	const auto encodedCredential = EncodeHarnessCapabilityEnvironment(credential);
 	ASSERT_TRUE(encodedCredential);
 	const auto decodedCredential = DecodeHarnessCapabilityEnvironment(*encodedCredential);
 	ASSERT_TRUE(decodedCredential);
 	EXPECT_EQ(credential.id, decodedCredential->id);
-	EXPECT_EQ(credential.secret, decodedCredential->secret);
+	EXPECT_TRUE(credential.Secret() == decodedCredential->Secret());
 	EXPECT_EQ(credential.grants, decodedCredential->grants);
+	credential.ClearSecret();
+	EXPECT_FALSE(EncodeHarnessCapabilityEnvironment(credential));
+	EXPECT_TRUE(EncodeHarnessCapabilityEnvironment(*decodedCredential).has_value());
 }
 
 TEST(HarnessBridgeEnvironment, RejectsMalformedAndIncompleteValues)
@@ -46,8 +37,7 @@ TEST(HarnessBridgeEnvironment, RejectsMalformedAndIncompleteValues)
 	EXPECT_FALSE(DecodeHarnessTargetEnvironment(L"sht1.A"));
 	EXPECT_FALSE(DecodeHarnessCapabilityEnvironment(L"shc1.AAAA="));
 
-	HarnessBridgeTargetDescriptor target;
-	target.profileId = "default";
+	const HarnessBridgeTargetDescriptor target{ .profileId = "default" };
 	EXPECT_FALSE(EncodeHarnessTargetEnvironment(target));
 	HarnessCapabilityCredential credential;
 	EXPECT_FALSE(EncodeHarnessCapabilityEnvironment(credential));

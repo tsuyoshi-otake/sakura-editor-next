@@ -2,6 +2,7 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
 #include "senp/SenpToolGrants.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "platform/profiles/UserDataProfileIdentity.h"
 
 #include <Windows.h>
@@ -14,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace senp {
 namespace {
@@ -45,24 +47,13 @@ bool IsDigest(const std::wstring_view value) noexcept
 	});
 }
 
-bool IsConnection(const platform::controlipc::ControlIpcSessionContext& value) noexcept
-{
-	return value.sessionId != 0 && value.clientProcessId != 0;
-}
-
 bool IsRequest(const SenpToolGrantRequest& value) noexcept
 {
 	const auto& owner = value.Owner();
 	return platform::profiles::IsOpaqueUserDataProfileId(value.ProfileId())
-		&& IsExtensionId(owner.extensionId) && IsDigest(owner.packageDigest)
-		&& owner.generation > 0 && owner.workspaceRevision >= 0 && owner.accountGeneration >= 0
+		&& IsExtensionId(owner.ExtensionId()) && IsDigest(owner.PackageDigest())
+		&& owner.Generation() > 0 && owner.WorkspaceRevision() >= 0 && owner.AccountGeneration() >= 0
 		&& HasCapability(kKnownCapabilities, value.Capability());
-}
-
-bool SameConnection(const platform::controlipc::ControlIpcSessionContext& left,
-	const platform::controlipc::ControlIpcSessionContext& right) noexcept
-{
-	return left.sessionId == right.sessionId && left.clientProcessId == right.clientProcessId;
 }
 
 bool SameRequest(const SenpToolGrantRequest& left, const SenpToolGrantRequest& right) noexcept
@@ -76,8 +67,8 @@ bool MatchesAuthority(const SenpToolGrantRequest& request,
 {
 	return authority.Enabled() && authority.ManagementRevision() != 0
 		&& authority.ProfileId() == request.ProfileId()
-		&& authority.ExtensionId() == request.Owner().extensionId
-		&& authority.PackageDigest() == request.Owner().packageDigest
+		&& authority.ExtensionId() == request.Owner().ExtensionId()
+		&& authority.PackageDigest() == request.Owner().PackageDigest()
 		&& HasCapability(authority.Capabilities(), request.Capability());
 }
 
@@ -159,8 +150,35 @@ public:
 		std::chrono::steady_clock::time_point m_expiresAt;
 	};
 private:
+	[[nodiscard]] SenpToolGrantIssue CommitIssue(const std::shared_ptr<const Record>& reservation,
+		bool resolved, const std::optional<SenpApprovedToolOwner>& approvedOwner,
+		std::chrono::steady_clock::time_point now);
+	[[nodiscard]] SenpToolGrantCheck CheckRecordLocked(std::string_view grantId,
+		const platform::controlipc::ControlIpcSessionContext& connection,
+		const SenpToolGrantRequest& request, std::chrono::steady_clock::time_point now,
+		std::uint64_t& revision);
+	bool Resolve(const SenpToolGrantRequest& request, std::optional<SenpApprovedToolOwner>& owner) const noexcept
+	{
+		// Failure to consult the authority and a completed lookup with no
+		// approved owner are different outcomes at admission.
+		return platform::foundation::CallbackBoundary::Try([&] {
+			owner = authority->Resolve(request.ProfileId(), request.Owner().ExtensionId());
+		});
+	}
+
+	template<class Matches>
+	void RevokeMatching(Matches matches) noexcept
+	{
+		std::lock_guard lock(mutex);
+		std::erase_if(resolving, [&](const auto& reservation) { return matches(*reservation); });
+		std::erase_if(records, [&](const auto& entry) { return matches(entry.second); });
+	}
+
 	std::shared_ptr<const ISenpToolGrantAuthority> authority;
 	std::mutex mutex;
+	// An authority callback runs outside the registry lock. Revocation
+	// removes matching reservations before their result can mint a grant.
+	std::vector<std::shared_ptr<const Record>> resolving;
 	std::map<std::string, Record, std::less<>> records;
 	bool closed{};
 };
@@ -172,7 +190,7 @@ CSenpToolGrants::~CSenpToolGrants() { Close(); }
 std::unique_ptr<CSenpToolGrantSession> CSenpToolGrants::OpenSession(
 	const platform::controlipc::ControlIpcSessionContext& connection)
 {
-	if (!IsConnection(connection) || !m_impl->CanOpen()) return nullptr;
+	if (!connection.IsObserved() || !m_impl->CanOpen()) return nullptr;
 	return std::make_unique<CSenpToolGrantSession>(
 		CSenpToolGrantSession::ConstructionKey{}, m_impl, connection);
 }
@@ -188,19 +206,32 @@ SenpToolGrantIssue CSenpToolGrants::Impl::Issue(
 	const SenpToolGrantRequest& request, const std::chrono::steady_clock::time_point now)
 {
 	if (!authority) return { SenpToolGrantIssueStatus::Unavailable, {}, {} };
-	if (!IsConnection(connection) || !IsRequest(request)) return { SenpToolGrantIssueStatus::InvalidRequest, {}, {} };
-	std::optional<SenpApprovedToolOwner> approvedOwner;
-	try {
-		approvedOwner = authority->Resolve(request.ProfileId(), request.Owner().extensionId);
-	} catch (...) {
-		return { SenpToolGrantIssueStatus::Unavailable, {}, {} };
+	if (!connection.IsObserved() || !IsRequest(request)) return { SenpToolGrantIssueStatus::InvalidRequest, {}, {} };
+	const auto expiresAt = now + GrantLifetime();
+	const auto reservation = std::make_shared<const Record>(connection, request, 0, expiresAt);
+	{
+		std::lock_guard lock(mutex);
+		if (closed) return { SenpToolGrantIssueStatus::Closed, {}, {} };
+		if (resolving.size() >= CSenpToolGrants::MaximumGrants()) {
+			return { SenpToolGrantIssueStatus::ResourceExhausted, {}, {} };
+		}
+		resolving.push_back(reservation);
 	}
-	if (!approvedOwner || !MatchesAuthority(request, *approvedOwner)) {
+	std::optional<SenpApprovedToolOwner> approvedOwner;
+	const bool resolved = Resolve(reservation->Request(), approvedOwner);
+	return CommitIssue(reservation, resolved, approvedOwner, now);
+}
+
+SenpToolGrantIssue CSenpToolGrants::Impl::CommitIssue(const std::shared_ptr<const Record>& reservation,
+	const bool resolved, const std::optional<SenpApprovedToolOwner>& approvedOwner,
+	const std::chrono::steady_clock::time_point now)
+{
+	std::lock_guard lock(mutex);
+	if (closed || !std::erase(resolving, reservation)) return { SenpToolGrantIssueStatus::Closed, {}, {} };
+	if (!resolved) return { SenpToolGrantIssueStatus::Unavailable, {}, {} };
+	if (!approvedOwner || !MatchesAuthority(reservation->Request(), *approvedOwner)) {
 		return { SenpToolGrantIssueStatus::Unauthorized, {}, {} };
 	}
-	const auto expiresAt = now + GrantLifetime();
-	std::lock_guard lock(mutex);
-	if (closed) return { SenpToolGrantIssueStatus::Closed, {}, {} };
 	// Admission owns expiry reclamation even when clients never Validate again.
 	// The registry contains at most MaximumGrants() records; live grants stay put.
 	std::erase_if(records, [now](const auto& entry) {
@@ -211,20 +242,19 @@ SenpToolGrantIssue CSenpToolGrants::Impl::Issue(
 	}
 	// One connection gets its own quota inside the registry total: without it a
 	// single editor could hold every grant and starve every other window.
-	std::size_t held = 0;
-	for (const auto& entry : records) {
-		if (SameConnection(entry.second.Connection(), connection)) ++held;
-	}
-	if (held >= CSenpToolGrants::MaximumGrantsPerConnection()) {
+	const auto held = std::ranges::count_if(records, [&reservation](const auto& entry) {
+		return entry.second.Connection() == reservation->Connection();
+	});
+	if (static_cast<std::size_t>(held) >= CSenpToolGrants::MaximumGrantsPerConnection()) {
 		return { SenpToolGrantIssueStatus::ResourceExhausted, {}, {} };
 	}
 	for (int attempt = 0; attempt < 4; ++attempt) {
-		const auto grantId = RandomGrantId();
+		auto grantId = RandomGrantId();
 		if (!grantId) return { SenpToolGrantIssueStatus::Unavailable, {}, {} };
 		if (records.contains(*grantId)) continue;
-		records.emplace(*grantId, Record{ connection, request,
-			approvedOwner->ManagementRevision(), expiresAt });
-		return { SenpToolGrantIssueStatus::Granted, *grantId, expiresAt };
+		records.emplace(*grantId, Record{ reservation->Connection(), reservation->Request(),
+			approvedOwner->ManagementRevision(), reservation->ExpiresAt() });
+		return { SenpToolGrantIssueStatus::Granted, std::move(*grantId), reservation->ExpiresAt() };
 	}
 	return { SenpToolGrantIssueStatus::Unavailable, {}, {} };
 }
@@ -233,31 +263,31 @@ SenpToolGrantCheck CSenpToolGrants::Impl::Validate(const std::string_view grantI
 	const platform::controlipc::ControlIpcSessionContext& connection,
 	const SenpToolGrantRequest& request, const std::chrono::steady_clock::time_point now)
 {
-	if (!IsConnection(connection) || !IsRequest(request) || grantId.size() != 32) return SenpToolGrantCheck::Invalid;
+	if (!connection.IsObserved() || !IsRequest(request) || grantId.size() != 32) return SenpToolGrantCheck::Invalid;
+	// Resolve may reenter the registry. Never retain a map iterator across it.
 	std::uint64_t recordedRevision = 0;
 	{
 		std::lock_guard lock(mutex);
-		if (closed) return SenpToolGrantCheck::Closed;
-		const auto found = records.find(grantId);
-		if (found == records.end()) return SenpToolGrantCheck::Invalid;
-		if (now >= found->second.ExpiresAt()) {
-			records.erase(found);
-			return SenpToolGrantCheck::Expired;
-		}
-		if (!SameConnection(found->second.Connection(), connection)) return SenpToolGrantCheck::WrongConnection;
-		if (!SameRequest(found->second.Request(), request)) return SenpToolGrantCheck::WrongScope;
-		recordedRevision = found->second.ManagementRevision();
+		const auto status = CheckRecordLocked(grantId, connection, request, now, recordedRevision);
+		if (status != SenpToolGrantCheck::Granted) return status;
 	}
 	if (!authority) return SenpToolGrantCheck::StaleAuthority;
 	std::optional<SenpApprovedToolOwner> approvedOwner;
-	try {
-		approvedOwner = authority->Resolve(request.ProfileId(), request.Owner().extensionId);
-	} catch (...) {
-		return SenpToolGrantCheck::StaleAuthority;
-	}
-	if (!approvedOwner || !MatchesAuthority(request, *approvedOwner)
-		|| approvedOwner->ManagementRevision() != recordedRevision) return SenpToolGrantCheck::StaleAuthority;
+	const bool resolved = Resolve(request, approvedOwner);
 	std::lock_guard lock(mutex);
+	std::uint64_t currentRevision = 0;
+	const auto status = CheckRecordLocked(grantId, connection, request, now, currentRevision);
+	if (status != SenpToolGrantCheck::Granted) return status;
+	if (!resolved || !approvedOwner || !MatchesAuthority(request, *approvedOwner)
+		|| approvedOwner->ManagementRevision() != recordedRevision
+		|| currentRevision != recordedRevision) return SenpToolGrantCheck::StaleAuthority;
+	return SenpToolGrantCheck::Granted;
+}
+
+SenpToolGrantCheck CSenpToolGrants::Impl::CheckRecordLocked(const std::string_view grantId,
+	const platform::controlipc::ControlIpcSessionContext& connection, const SenpToolGrantRequest& request,
+	const std::chrono::steady_clock::time_point now, std::uint64_t& revision)
+{
 	if (closed) return SenpToolGrantCheck::Closed;
 	const auto found = records.find(grantId);
 	if (found == records.end()) return SenpToolGrantCheck::Invalid;
@@ -265,17 +295,17 @@ SenpToolGrantCheck CSenpToolGrants::Impl::Validate(const std::string_view grantI
 		records.erase(found);
 		return SenpToolGrantCheck::Expired;
 	}
-	if (!SameConnection(found->second.Connection(), connection)) return SenpToolGrantCheck::WrongConnection;
+	if (found->second.Connection() != connection) return SenpToolGrantCheck::WrongConnection;
 	if (!SameRequest(found->second.Request(), request)) return SenpToolGrantCheck::WrongScope;
+	revision = found->second.ManagementRevision();
 	return SenpToolGrantCheck::Granted;
 }
 
 void CSenpToolGrants::Impl::RevokeConnection(
 	const platform::controlipc::ControlIpcSessionContext& connection) noexcept
 {
-	std::lock_guard lock(mutex);
-	std::erase_if(records, [&](const auto& entry) {
-		return SameConnection(entry.second.Connection(), connection);
+	RevokeMatching([&](const Record& record) {
+		return record.Connection() == connection;
 	});
 }
 
@@ -283,28 +313,25 @@ void CSenpToolGrants::Impl::RevokeConnectionOwner(
 	const platform::controlipc::ControlIpcSessionContext& connection,
 	const std::wstring_view profileId, const ContributionOwnerIdentity& owner) noexcept
 {
-	std::lock_guard lock(mutex);
-	std::erase_if(records, [&](const auto& entry) {
-		return SameConnection(entry.second.Connection(), connection)
-			&& entry.second.Request().ProfileId() == profileId
-			&& entry.second.Request().Owner() == owner;
+	RevokeMatching([&](const Record& record) {
+		return record.Connection() == connection
+			&& record.Request().ProfileId() == profileId
+			&& record.Request().Owner() == owner;
 	});
 }
 
 void CSenpToolGrants::Impl::RevokeOwner(const std::wstring_view profileId,
 	const ContributionOwnerIdentity& owner) noexcept
 {
-	std::lock_guard lock(mutex);
-	std::erase_if(records, [&](const auto& entry) {
-		return entry.second.Request().ProfileId() == profileId && entry.second.Request().Owner() == owner;
+	RevokeMatching([&](const Record& record) {
+		return record.Request().ProfileId() == profileId && record.Request().Owner() == owner;
 	});
 }
 
 void CSenpToolGrants::Impl::RevokeProfile(const std::wstring_view profileId) noexcept
 {
-	std::lock_guard lock(mutex);
-	std::erase_if(records, [&](const auto& entry) {
-		return entry.second.Request().ProfileId() == profileId;
+	RevokeMatching([&](const Record& record) {
+		return record.Request().ProfileId() == profileId;
 	});
 }
 
@@ -312,6 +339,7 @@ void CSenpToolGrants::Impl::Close() noexcept
 {
 	std::lock_guard lock(mutex);
 	closed = true;
+	resolving.clear();
 	records.clear();
 }
 
@@ -337,14 +365,18 @@ CSenpToolGrantSession::~CSenpToolGrantSession() { Close(); }
 SenpToolGrantIssue CSenpToolGrantSession::Issue(const SenpToolGrantRequest& request,
 	const std::chrono::steady_clock::time_point now)
 {
-	return m_grants ? m_grants->Issue(m_connection, request, now)
+	const auto grants = m_grants;
+	const auto connection = m_connection;
+	return grants ? grants->Issue(connection, request, now)
 		: SenpToolGrantIssue(SenpToolGrantIssueStatus::Closed, {}, {});
 }
 
 SenpToolGrantCheck CSenpToolGrantSession::Validate(const std::string_view grantId,
 	const SenpToolGrantRequest& request, const std::chrono::steady_clock::time_point now)
 {
-	return m_grants ? m_grants->Validate(grantId, m_connection, request, now)
+	const auto grants = m_grants;
+	const auto connection = m_connection;
+	return grants ? grants->Validate(grantId, connection, request, now)
 		: SenpToolGrantCheck::Closed;
 }
 

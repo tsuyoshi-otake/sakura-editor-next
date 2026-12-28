@@ -10,7 +10,7 @@
 
 #include "terminal/tmux/TmuxRuntimeAdapter.h"
 
-#include <atomic>
+#include <future>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -62,112 +62,69 @@ Id MakeId(const std::uint64_t value)
 
 class FakeRuntimeService final : public ITerminalRuntimeService {
 public:
-	FakeRuntimeService()
+	FakeRuntimeService() : collection(MakeCollection())
 	{
-		collection.revision = MakeId<TerminalTopologyRevision>(1);
-		collection.activeSession = MakeId<TerminalSessionId>(1);
-		runtime::topology::TerminalSessionSnapshot session;
-		session.id = MakeId<TerminalSessionId>(1);
-		session.name = "dev";
-		session.activeWindow = MakeId<TerminalWindowId>(2);
-		runtime::topology::TerminalWindowSnapshot window;
-		window.id = MakeId<TerminalWindowId>(2);
-		window.name = "main";
-		window.activePane = MakeId<TerminalPaneId>(3);
-		runtime::topology::TerminalPaneSnapshot pane;
-		pane.id = MakeId<TerminalPaneId>(3);
-		pane.instanceId = MakeId<TerminalInstanceId>(7);
-		pane.sessionId = session.id;
-		pane.windowId = window.id;
-		window.panes.push_back(pane);
-		window.root.kind = runtime::topology::TerminalLayoutNodeKind::Pane;
-		window.root.pane = { pane.id, pane.instanceId };
-		session.order.push_back(window.id);
-		session.windows.push_back(window);
-		collection.order.push_back(session.id);
-		collection.sessions.push_back(session);
-
-		instance.coordinate.runtimeGeneration = MakeId<TerminalRuntimeGeneration>(5);
-		instance.coordinate.sessionId = session.id;
-		instance.coordinate.windowId = window.id;
-		instance.coordinate.paneId = pane.id;
-		instance.coordinate.instanceId = pane.instanceId;
-		instance.coordinate.instanceGeneration = 9;
-		instance.state = TerminalInstanceState::Running;
-		instance.sessionState = TerminalSessionState::Running;
-		instance.columns = 80;
-		instance.rows = 24;
-		instance.scrollbackSize = 12;
-		instance.scrollbackLimit = 1000;
-		instance.processName = L"pwsh";
-		instance.sequenceTitle = L"PowerShell";
+		const auto& pane = collection.Sessions().front().Windows().front().Panes().front();
+		m_coordinate.runtimeGeneration = MakeId<TerminalRuntimeGeneration>(5);
+		m_coordinate.sessionId = pane.sessionId;
+		m_coordinate.windowId = pane.windowId;
+		m_coordinate.paneId = pane.id;
+		m_coordinate.instanceId = pane.instanceId;
+		m_coordinate.instanceGeneration = 9;
 	}
 
 	TerminalCreateResult CreateInstance(const TerminalCreateRequest&) override { return {}; }
 	TerminalTopologyResult CreateSession(const TerminalSessionCreateRequest& request) override
 	{
-		lastSession = request;
+		m_lastSession.emplace(request);
 		return TopologyResult(10, 11, 12, 13);
 	}
 	TerminalTopologyResult CreateTerminalWindow(const TerminalWindowCreateRequest& request) override
 	{
-		lastWindow = request;
+		m_lastWindow.emplace(request);
 		return TopologyResult(10, 11, 14, 15);
 	}
-	TerminalTopologyResult SplitPane(const TerminalPaneSplitRequest& request) override
+	TerminalTopologyResult SplitPane(const TerminalPaneSplitRequest&) override
 	{
-		lastSplit = request;
 		return TopologyResult(10, 11, 16, 17);
 	}
-	TerminalTopologyResult SelectWindow(const TerminalWindowSelectRequest& request) override
+	TerminalTopologyResult SelectWindow(const TerminalWindowSelectRequest&) override
 	{
-		lastSelectedWindow = request;
 		return SuccessTopology();
 	}
-	TerminalTopologyResult SelectPane(const TerminalPaneSelectRequest& request) override
+	TerminalTopologyResult SelectPane(const TerminalPaneSelectRequest&) override
 	{
-		lastSelectedPane = request;
 		return SuccessTopology();
 	}
-	TerminalTopologyResult ClosePane(const TerminalPaneCloseRequest& request) override
+	TerminalTopologyResult ClosePane(const TerminalPaneCloseRequest&) override
 	{
-		lastClosedPane = request;
 		return SuccessTopology();
 	}
-	TerminalTopologyResult CloseWindow(const TerminalWindowCloseRequest& request) override
+	TerminalTopologyResult CloseWindow(const TerminalWindowCloseRequest&) override
 	{
-		lastClosedWindow = request;
 		return SuccessTopology();
 	}
-	TerminalTopologyResult CloseSession(const TerminalSessionCloseRequest& request) override
+	TerminalTopologyResult CloseSession(const TerminalSessionCloseRequest&) override
 	{
-		lastClosedSession = request;
 		return SuccessTopology();
 	}
 
 	TerminalInputResult QueueInputBatch(const TerminalInputBatch& request) override
 	{
-		std::lock_guard lock(mutex);
-		lastInput = request;
-		++inputCalls;
-		TerminalInputResult result;
-		result.code = TerminalInputResultCode::Accepted;
-		return result;
+		std::lock_guard lock(inputMutex);
+		inputs.push_back(request);
+		return { TerminalInputResultCode::Accepted };
 	}
 	TerminalCaptureResult Capture(const TerminalCaptureRequest& request) override
 	{
-		lastCapture = request;
-		TerminalCaptureResult result;
-		result.code = captureCode;
-		result.gap = captureGap;
-		result.truncated = captureTruncated;
-		result.lines = { { 0, 0, false, false, u"hello" }, { 1, 1, true, false, u"\u4e16\u754c" } };
-		return result;
+		m_lastCapture.emplace(request);
+		return { captureCode, {}, { { 0, false, u"hello" }, { 1, true, u"\u4e16\u754c" } },
+			{}, {}, false, captureGap, false, captureTruncated };
 	}
 	TerminalSnapshotResult Snapshot(const TerminalSnapshotRequest&) const override { return {}; }
 	TerminalResizeResult Resize(const TerminalResizeRequest&) override { return {}; }
 	TerminalInstanceDrainResult DrainOutput(TerminalInstanceId) override { return {}; }
-	TerminalSubscription Subscribe(TerminalRuntimeEventCallback) override { return {}; }
+	bool RegisterListener(EventRoute) override { return false; }
 	void BeginClose() noexcept override { closing = true; }
 	TerminalRuntimeCloseResult WaitForClose(std::chrono::steady_clock::time_point) noexcept override
 	{
@@ -176,51 +133,144 @@ public:
 
 	static TerminalTopologyResult SuccessTopology()
 	{
-		TerminalTopologyResult result;
-		result.code = TerminalRuntimeOperationCode::Succeeded;
-		result.revision = MakeId<TerminalTopologyRevision>(1);
-		return result;
+		return { TerminalRuntimeOperationCode::Succeeded, MakeId<TerminalTopologyRevision>(1) };
 	}
 	static TerminalTopologyResult TopologyResult(
 		const std::uint64_t revision, const std::uint64_t session, const std::uint64_t window,
 		const std::uint64_t pane)
 	{
-		TerminalTopologyResult result = SuccessTopology();
-		result.revision = MakeId<TerminalTopologyRevision>(revision);
-		result.sessionId = MakeId<TerminalSessionId>(session);
-		result.windowId = MakeId<TerminalWindowId>(window);
-		result.paneId = MakeId<TerminalPaneId>(pane);
-		result.instanceId = MakeId<TerminalInstanceId>(pane + 100);
-		return result;
+		return { TerminalRuntimeOperationCode::Succeeded, MakeId<TerminalTopologyRevision>(revision),
+			MakeId<TerminalSessionId>(session), MakeId<TerminalWindowId>(window),
+			MakeId<TerminalPaneId>(pane), MakeId<TerminalInstanceId>(pane + 100) };
 	}
 
-	runtime::topology::TerminalCollectionSnapshot collection;
-	TerminalInstanceSnapshot instance;
-	TerminalSessionCreateRequest lastSession;
-	TerminalWindowCreateRequest lastWindow;
-	TerminalPaneSplitRequest lastSplit;
-	TerminalWindowSelectRequest lastSelectedWindow;
-	TerminalPaneSelectRequest lastSelectedPane;
-	TerminalPaneCloseRequest lastClosedPane;
-	TerminalWindowCloseRequest lastClosedWindow;
-	TerminalSessionCloseRequest lastClosedSession;
-	TerminalInputBatch lastInput;
-	TerminalCaptureRequest lastCapture;
+	[[nodiscard]] const runtime::topology::TerminalCollectionSnapshot& Collection() const noexcept { return collection; }
+	[[nodiscard]] TerminalInstanceSnapshot Instance() const
+	{
+		return { m_coordinate, {}, L"pwsh", {}, L"PowerShell", {},
+			{ .state = TerminalInstanceState::Running, .sessionState = TerminalSessionState::Running },
+			{ .columns = 80, .rows = 24, .scrollbackSize = 12, .scrollbackLimit = 1000 } };
+	}
+	void SetReportedInstanceId(TerminalInstanceId id) { m_coordinate.instanceId = id; }
+	[[nodiscard]] bool ReceivedSession() const noexcept { return m_lastSession.has_value(); }
+	[[nodiscard]] const TerminalWindowCreateRequest& LastWindow() const { return m_lastWindow.value(); }
+	[[nodiscard]] const TerminalCaptureRequest& LastCapture() const { return m_lastCapture.value(); }
+	[[nodiscard]] std::vector<TerminalInputBatch> RecordedInputs()
+	{
+		std::lock_guard lock(inputMutex);
+		return inputs;
+	}
 	TerminalCaptureResultCode captureCode{ TerminalCaptureResultCode::Succeeded };
 	bool captureGap{};
 	bool captureTruncated{};
-	std::atomic<int> inputCalls{};
 	bool closing{};
-	mutable std::mutex mutex;
+
+private:
+	static runtime::topology::TerminalCollectionSnapshot MakeCollection()
+	{
+		const auto session = MakeId<TerminalSessionId>(1);
+		const auto window = MakeId<TerminalWindowId>(2);
+		const auto pane = MakeId<TerminalPaneId>(3);
+		const auto id = MakeId<TerminalInstanceId>(7);
+		const runtime::topology::TerminalWindowSnapshot view{ window, "main",
+			runtime::topology::TerminalLayoutNode::Leaf(pane, id), pane, { { pane, id, session, window } } };
+		return { { 1 }, session, { session }, { { session, "dev", { window }, window, { view } } } };
+	}
+	const runtime::topology::TerminalCollectionSnapshot collection;
+	TerminalTargetCoordinate m_coordinate;
+	std::optional<TerminalSessionCreateRequest> m_lastSession;
+	std::optional<TerminalWindowCreateRequest> m_lastWindow;
+	std::optional<TerminalCaptureRequest> m_lastCapture;
+	std::mutex inputMutex;
+	std::vector<TerminalInputBatch> inputs;
 };
 
 TmuxRuntimeAdapter MakeAdapter(FakeRuntimeService& runtime, TmuxWaitChannelService& wait)
 {
 	return TmuxRuntimeAdapter(runtime,
-		[&runtime] { return std::optional(runtime.collection); },
+		[&runtime] { return std::optional(runtime.Collection()); },
 		[&runtime](const TerminalInstanceId id) -> std::optional<TerminalInstanceSnapshot> {
-			return id == runtime.instance.coordinate.instanceId ? std::optional(runtime.instance) : std::nullopt;
+			return id == runtime.Instance().Coordinate().instanceId ? std::optional(runtime.Instance()) : std::nullopt;
 		}, wait);
+}
+
+TEST(TmuxRuntimeAdapter, ReplacementRuntimeDoesNotReuseShutdownOrPendingWaits)
+{
+	FakeRuntimeService runtime;
+	TmuxWaitChannelService oldChannels;
+	auto old = MakeAdapter(runtime, oldChannels);
+	const TmuxWaitRequest signal{ TmuxWaitOperation::Signal, "restart", {}, {} };
+	ASSERT_EQ(TmuxRuntimeCode::Succeeded, old.WaitFor(signal).code);
+	old.BeginShutdown();
+	EXPECT_EQ(TmuxRuntimeCode::Stopped, old.WaitFor(signal).code);
+
+	TmuxWaitChannelService newChannels;
+	auto replacement = MakeAdapter(runtime, newChannels);
+	const TmuxWaitRequest consume{ TmuxWaitOperation::Wait, "restart", std::chrono::steady_clock::now() + 10ms, {} };
+	EXPECT_EQ(TmuxRuntimeCode::DeadlineExceeded, replacement.WaitFor(consume).code);
+	EXPECT_EQ(TmuxRuntimeCode::Succeeded, replacement.WaitFor(signal).code);
+	EXPECT_EQ(TmuxRuntimeCode::Stopped, old.WaitFor(signal).code);
+}
+
+TEST(TmuxRuntimeAdapter, ProviderFailuresCannotDonateIdentityOrMetadataToAnotherPane)
+{
+	FakeRuntimeService runtime;
+	TmuxWaitChannelService waits;
+	bool collectionFault = true;
+	bool instanceFault = true;
+	TmuxRuntimeAdapter adapter(runtime,
+		[&] {
+			if (std::exchange(collectionFault, false)) throw 1;
+			return std::optional(runtime.Collection());
+		},
+		[&](TerminalInstanceId) {
+			if (std::exchange(instanceFault, false)) throw 2;
+			return std::optional(runtime.Instance());
+		}, waits);
+	EXPECT_TRUE(adapter.Snapshot().sessions.empty());
+	const auto incomplete = adapter.Snapshot();
+	ASSERT_EQ(1u, incomplete.sessions.size());
+	EXPECT_TRUE(incomplete.sessions.front().windows.front().panes.front().title.empty());
+	runtime.SetReportedInstanceId(MakeId<TerminalInstanceId>(8));
+	const auto stale = adapter.Snapshot();
+	ASSERT_EQ(1u, stale.sessions.size());
+	const auto& pane = stale.sessions.front().windows.front().panes.front();
+	EXPECT_EQ(7u, pane.instanceId.value);
+	EXPECT_TRUE(pane.currentCommand.empty());
+	EXPECT_FALSE(pane.coordinate.runtimeGeneration.IsValid());
+	runtime.SetReportedInstanceId(MakeId<TerminalInstanceId>(7));
+	const auto recovered = adapter.Snapshot();
+	ASSERT_EQ(1u, recovered.sessions.size());
+	EXPECT_EQ("pwsh", recovered.sessions.front().windows.front().panes.front().currentCommand);
+}
+
+TEST(TmuxWaitChannelService, TimedOutLockerReleasesItsTicketAndWaiterSlot)
+{
+	TmuxWaitChannelService service({ .maximumChannels = 1, .maximumWaiters = 1 });
+	ASSERT_TRUE(service.Lock("busy", std::chrono::steady_clock::now() + 1s).Succeeded());
+	EXPECT_EQ(TmuxWaitCode::DeadlineExceeded, service.Lock("busy", std::chrono::steady_clock::now() + 10ms).code);
+	EXPECT_EQ(0u, TmuxWaitChannelServiceTestProbe::PendingLockerCount(service, "busy"));
+	ASSERT_TRUE(service.Unlock("busy").Succeeded());
+	ASSERT_TRUE(service.Lock("another", std::chrono::steady_clock::now() + 1s).Succeeded());
+	EXPECT_EQ(TmuxWaitCode::DeadlineExceeded, service.Lock("another", std::chrono::steady_clock::now() + 10ms).code);
+	EXPECT_TRUE(service.Unlock("another").Succeeded());
+}
+
+TEST(TmuxWaitChannelService, ExhaustedWaitSlotsStillConsumePendingSignalsAndReleaseUnusedChannels)
+{
+	TmuxWaitChannelService service({ .maximumChannels = 2, .maximumWaiters = 1 });
+	const auto deadline = std::chrono::steady_clock::now() + 2s;
+	auto waiting = std::async(std::launch::async, [&] { return service.Wait("busy", deadline); });
+	const auto registered = WaitForObservedCount(
+		[&] { return TmuxWaitChannelServiceTestProbe::PendingWaiterCount(service, "busy"); },
+		1, deadline);
+	if (!registered) service.BeginShutdown();
+	ASSERT_TRUE(registered);
+	EXPECT_EQ(TmuxWaitCode::ResourceExhausted, service.Wait("overflow", deadline).code);
+	EXPECT_EQ(TmuxWaitCode::Succeeded, service.Signal("pending").code);
+	EXPECT_EQ(TmuxWaitCode::Succeeded, service.Wait("pending", deadline).code);
+	service.BeginShutdown();
+	EXPECT_EQ(TmuxWaitCode::Stopped, waiting.get().code);
 }
 
 TEST(TmuxWaitChannelService, SignalReleasesAllWaitersAndPendingSignalIsConsumed)
@@ -328,43 +378,37 @@ TEST(TmuxRuntimeAdapter, MapsSnapshotTopologyInputAndCaptureThroughRuntimeServic
 	EXPECT_EQ(24u, pane.height);
 	EXPECT_TRUE(pane.coordinate.runtimeGeneration.IsValid());
 
-	TmuxInputBatch input;
-	input.target.paneId = pane.id;
-	input.target.coordinate = pane.coordinate;
-	input.expectedRevision = snapshot.revision;
-	input.tokens = { { TmuxInputTokenKind::NamedKey, "Enter" }, { TmuxInputTokenKind::NamedKey, "C-c" } };
-	input.repeatCount = 2;
+	const TmuxResolvedTarget target{ TmuxTargetKind::Pane, snapshot.revision,
+		pane.coordinate.sessionId, pane.coordinate.windowId, pane.id, pane.coordinate, true };
+	const TmuxInputBatch input{ target,
+		{ { TmuxInputTokenKind::NamedKey, "Enter" }, { TmuxInputTokenKind::NamedKey, "C-c" } },
+		2, snapshot.revision };
 	EXPECT_EQ(TmuxRuntimeCode::Succeeded, adapter.SendKeys(input).code);
-	EXPECT_EQ(1, runtime.inputCalls.load());
-	ASSERT_EQ(2u, runtime.lastInput.actions.size());
-	EXPECT_EQ(TerminalInputActionKind::NamedKey, runtime.lastInput.actions[0].kind);
-	EXPECT_EQ(TerminalNamedKey::Enter, runtime.lastInput.actions[0].key);
-	EXPECT_EQ(TerminalInputActionKind::LiteralText, runtime.lastInput.actions[1].kind);
-	ASSERT_EQ(1u, runtime.lastInput.actions[1].text.size());
-	EXPECT_EQ(u'\x03', runtime.lastInput.actions[1].text.front());
-	EXPECT_EQ(2, runtime.lastInput.repeatCount);
-	EXPECT_TRUE(runtime.lastInput.operationId.IsValid());
+	const auto recorded = runtime.RecordedInputs();
+	ASSERT_EQ(1u, recorded.size());
+	const auto& batch = recorded.front();
+	ASSERT_EQ(2u, batch.actions.size());
+	EXPECT_EQ(TerminalInputActionKind::NamedKey, batch.actions[0].kind);
+	EXPECT_EQ(TerminalNamedKey::Enter, batch.actions[0].key);
+	EXPECT_EQ(TerminalInputActionKind::LiteralText, batch.actions[1].kind);
+	ASSERT_EQ(1u, batch.actions[1].text.size());
+	EXPECT_EQ(u'\x03', batch.actions[1].text.front());
+	EXPECT_EQ(2, batch.repeatCount);
+	EXPECT_TRUE(batch.operationId.IsValid());
 
-	TmuxCaptureRequest capture;
-	capture.target.paneId = pane.id;
-	capture.target.coordinate = pane.coordinate;
-	capture.expectedRevision = snapshot.revision;
+	const TmuxCaptureRequest capture{ target, {}, {}, false, false, false, snapshot.revision };
 	const auto captured = adapter.CapturePane(capture);
 	EXPECT_EQ(TmuxRuntimeCode::Succeeded, captured.code);
 	EXPECT_TRUE(captured.complete);
 	ASSERT_EQ(2u, captured.lines.size());
 	EXPECT_EQ("hello", captured.lines[0].text);
 	EXPECT_EQ("\xE4\xB8\x96\xE7\x95\x8C", captured.lines[1].text);
-	EXPECT_EQ(1u, runtime.lastCapture.startLine.value_or(1));
+	EXPECT_EQ(1u, runtime.LastCapture().startLine.value_or(1));
 
-	TmuxCreateWindowRequest createWindow;
-	createWindow.sessionId = MakeId<TerminalSessionId>(1);
-	createWindow.expectedRevision = snapshot.revision;
-	createWindow.detached = true;
-	createWindow.name = "logs";
+	const TmuxCreateWindowRequest createWindow{ MakeId<TerminalSessionId>(1), "logs", {}, true, snapshot.revision };
 	EXPECT_EQ(TmuxRuntimeCode::Succeeded, adapter.CreateTerminalWindow(createWindow).code);
-	EXPECT_TRUE(runtime.lastWindow.operationId.IsValid());
-	EXPECT_TRUE(runtime.lastWindow.detached);
+	EXPECT_TRUE(runtime.LastWindow().operationId.IsValid());
+	EXPECT_TRUE(runtime.LastWindow().detached);
 }
 
 TEST(TmuxRuntimeAdapter, RevisionFenceAndCaptureBoundedStateArePreserved)
@@ -372,18 +416,16 @@ TEST(TmuxRuntimeAdapter, RevisionFenceAndCaptureBoundedStateArePreserved)
 	FakeRuntimeService runtime;
 	TmuxWaitChannelService wait;
 	auto adapter = MakeAdapter(runtime, wait);
-	TmuxCreateSessionRequest stale;
-	stale.expectedRevision = MakeId<TerminalTopologyRevision>(99);
+	const TmuxCreateSessionRequest stale{ {}, {}, true, MakeId<TerminalTopologyRevision>(99) };
 	const auto rejected = adapter.CreateSession(stale);
 	EXPECT_EQ(TmuxRuntimeCode::TopologyChanged, rejected.code);
-	EXPECT_EQ(0u, runtime.lastSession.operationId.value[0]);
+	EXPECT_FALSE(runtime.ReceivedSession());
 
 	const auto snapshot = adapter.Snapshot();
 	const auto pane = snapshot.sessions.front().windows.front().panes.front();
-	TmuxCaptureRequest capture;
-	capture.target.paneId = pane.id;
-	capture.target.coordinate = pane.coordinate;
-	capture.expectedRevision = snapshot.revision;
+	const TmuxResolvedTarget target{ TmuxTargetKind::Pane, snapshot.revision,
+		pane.coordinate.sessionId, pane.coordinate.windowId, pane.id, pane.coordinate, true };
+	const TmuxCaptureRequest capture{ target, {}, {}, false, false, false, snapshot.revision };
 	runtime.captureGap = true;
 	runtime.captureTruncated = true;
 	const auto bounded = adapter.CapturePane(capture);
@@ -392,14 +434,9 @@ TEST(TmuxRuntimeAdapter, RevisionFenceAndCaptureBoundedStateArePreserved)
 	EXPECT_TRUE(bounded.truncated);
 	EXPECT_FALSE(bounded.complete);
 
-	TmuxWaitRequest signal;
-	signal.operation = TmuxWaitOperation::Signal;
-	signal.channel = "adapter";
+	const TmuxWaitRequest signal{ TmuxWaitOperation::Signal, "adapter", {}, {} };
 	EXPECT_EQ(TmuxRuntimeCode::Succeeded, adapter.WaitFor(signal).code);
-	TmuxWaitRequest consume;
-	consume.operation = TmuxWaitOperation::Wait;
-	consume.channel = "adapter";
-	consume.deadline = std::chrono::steady_clock::now() + 100ms;
+	const TmuxWaitRequest consume{ TmuxWaitOperation::Wait, "adapter", std::chrono::steady_clock::now() + 100ms, {} };
 	EXPECT_EQ(TmuxRuntimeCode::Succeeded, adapter.WaitFor(consume).code);
 	adapter.BeginShutdown();
 	EXPECT_EQ(TmuxRuntimeCode::Stopped, adapter.WaitFor(signal).code);

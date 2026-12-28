@@ -50,7 +50,7 @@ public:
 	//コンストラクタ・デストラクタ
 	CNativeW() noexcept = default;
 	CNativeW( const wchar_t* pData, size_t nDataLen ); //!< nDataLenは文字単位。
-	CNativeW( const wchar_t* pData );
+	explicit CNativeW( const wchar_t* pData );
 
 	/*! メモリ確保済みかどうか */
 	[[nodiscard]] bool IsValid() const noexcept { return GetStringPtr() != nullptr; }
@@ -71,6 +71,14 @@ public:
 	void AppendNativeData( const CNativeW& cNative );					//!< バッファの最後にデータを追加する
 
 	//演算子
+	// text can point into this buffer. Take a snapshot before replacing or growing it.
+	CNativeW& operator=(const wchar_t* text)
+	{
+		CNativeW copy(text);
+		swap(copy);
+		return *this;
+	}
+	CNativeW& operator+=(const wchar_t* text) { return *this += CNativeW(text); }
 	CNativeW  operator + (const CNativeW& rhs) const	{ return (CNativeW(*this) += rhs); }
 	CNativeW& operator += (const CNativeW& rhs)			{ AppendNativeData(rhs); return *this; }
 	CNativeW& operator += (wchar_t ch)					{ return (*this += CNativeW(&ch, 1)); }
@@ -112,7 +120,7 @@ public:
 	}
 	//! メモリ再確保を行わずに格納できる最大文字数を求める
 	[[nodiscard]] int capacity() const noexcept {
-		return CMemory::capacity() / sizeof(wchar_t);
+		return CMemory::GetRawCapacity() / sizeof(wchar_t);
 	}
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //

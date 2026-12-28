@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include "terminal/window/TerminalHeaderLayout.h"
+#include "terminal/presentation/TerminalHeaderLayout.h"
 
 #include <array>
 #include <utility>

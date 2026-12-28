@@ -19,12 +19,10 @@ int CViewParser::GetLeftWord( CNativeW* pcmemWord, [[maybe_unused]] int nMaxWord
 {
 	const wchar_t*	pLine;
 	CLogicInt		nLineLen;
-	CLogicInt		nIdx;
 	CLogicInt		nIdxTo;
 
 	CNativeW	cmemWord;
 	CLayoutInt	nCurLine;
-	int			nCharChars;
 	const CLayout* pcLayout;
 
 	nCurLine = m_pEditView->GetCaret().GetCaretLayoutPos().GetY2();
@@ -40,30 +38,25 @@ int CViewParser::GetLeftWord( CNativeW* pcmemWord, [[maybe_unused]] int nMaxWord
 		if( nCurLine <= 0 ){
 			return 0;
 		}
-		nCurLine--;
+		--nCurLine;
 		pLine = m_pEditView->m_pcEditDoc->m_cLayoutMgr.GetLineStr( nCurLine, &nLineLen );
-		if( nullptr == pLine ){
+		if( nullptr == pLine || nLineLen <= 0 ){
 			return 0;
 		}
-		bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+		const bool bExtEol = m_pEditView->ViewSettings().m_sEdit.m_bEnableExtEol;
 		if( WCODE::IsLineDelimiter(pLine[nLineLen - 1], bExtEol) ){
 			return 0;
 		}
 
-		nCharChars = int(&pLine[nLineLen] - CNativeW::GetCharPrev( pLine, nLineLen, &pLine[nLineLen] ));
-		if( 0 == nCharChars ){
-			return 0;
-		}
 		nIdxTo = nLineLen;
-		nIdx = nIdxTo - CLogicInt(nCharChars);
 	}
-	else{
-		nCharChars = int(&pLine[nIdxTo] - CNativeW::GetCharPrev( pLine, nLineLen, &pLine[nIdxTo] ));
-		if( 0 == nCharChars ){
-			return 0;
-		}
-		nIdx = nIdxTo - CLogicInt(nCharChars);
-	}
+
+	// We now have a non-empty prefix, on this line or the previous wrapped
+	// line. Keep the previous character boundary chosen by CNativeW.
+	const auto* const end = pLine + static_cast<int>(nIdxTo);
+	const auto* const previous = CNativeW::GetCharPrev(pLine, nLineLen, end);
+	const int nCharChars = static_cast<int>(end - previous);
+	const CLogicInt nIdx(static_cast<int>(previous - pLine));
 
 	if( 1 == nCharChars ){
 		if( WCODE::IsWordDelimiter(pLine[nIdx]) ){

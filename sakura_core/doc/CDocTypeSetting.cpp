@@ -21,14 +21,17 @@
 
 //! 色設定(保存用)
 struct ColorInfoIni {
-	int				m_nNameId;			//!< 項目名
-	ColorInfoBase	m_sColorInfo;		//!< 色設定
+	constexpr ColorInfoIni(int nameId, ColorInfoBase info) noexcept
+		: m_nNameId(nameId), m_sColorInfo(info) {}
+
+	const int			m_nNameId;			//!< 項目名
+	const ColorInfoBase	m_sColorInfo;		//!< 色設定
 };
 
 /*!
  * 色設定のデフォルト値
  */
-const std::array ColorInfo_DEFAULT = {
+constexpr std::array ColorInfo_DEFAULT = {
 //				項目名,									表示,		太字,		下線,		文字色,					背景色,
 	ColorInfoIni{ STR_COLOR_TEXT,						{ true,		{ false,	false },	{ RGB(   0,   0,   0 ),	RGB( 255, 251, 240 ) } } },
 	ColorInfoIni{ STR_COLOR_RULER,						{ true,		{ false,	false },	{ RGB(   0,   0,   0 ),	RGB( 239, 239, 239 ) } } },
@@ -89,27 +92,28 @@ const std::array ColorInfo_DEFAULT = {
 	ColorInfoIni{ STR_COLOR_PAGEVIEW,					{ true ,	{ false,	false },	{ RGB( 255, 251, 240 ),	RGB( 190, 230, 255 ) } } },
 };
 
-void ApplyDarkWorkbenchDefaults(ColorInfoBase& info, size_t index) noexcept
+constexpr SColorAttr DarkWorkbenchColors(SColorAttr defaults, size_t index) noexcept
 {
-	auto& colors = info.m_sColorAttr;
-	if (colors.m_cBACK == RGB(255, 251, 240) || colors.m_cBACK == RGB(0, 0, 0)) {
-		colors.m_cBACK = RGB(30, 30, 30);
-	} else if (colors.m_cBACK == RGB(239, 239, 239)) {
-		colors.m_cBACK = RGB(37, 37, 38);
-	} else if (colors.m_cBACK == RGB(243, 243, 243)) {
-		colors.m_cBACK = RGB(42, 45, 46);
+	auto text = defaults.Text();
+	auto background = defaults.Background();
+	if (background == RGB(255, 251, 240) || background == RGB(0, 0, 0)) {
+		background = RGB(30, 30, 30);
+	} else if (background == RGB(239, 239, 239)) {
+		background = RGB(37, 37, 38);
+	} else if (background == RGB(243, 243, 243)) {
+		background = RGB(42, 45, 46);
 	}
 
 	switch (index) {
 	case COLORIDX_TEXT:
 	case COLORIDX_CARET:
 	case COLORIDX_BRACKET_PAIR:
-		colors.m_cTEXT = RGB(212, 212, 212);
+		text = RGB(212, 212, 212);
 		break;
 	case COLORIDX_RULER:
 	case COLORIDX_GYOU:
 	case COLORIDX_GYOU_MOD:
-		colors.m_cTEXT = RGB(133, 133, 133);
+		text = RGB(133, 133, 133);
 		break;
 	case COLORIDX_CARET_IME:
 	case COLORIDX_CURSORVLINE:
@@ -127,17 +131,17 @@ void ApplyDarkWorkbenchDefaults(ColorInfoBase& info, size_t index) noexcept
 	case COLORIDX_REGEX8:
 	case COLORIDX_REGEX9:
 	case COLORIDX_REGEX10:
-		colors.m_cTEXT = RGB(86, 156, 214);
+		text = RGB(86, 156, 214);
 		break;
 	case COLORIDX_TAB:
 	case COLORIDX_SPACE:
 	case COLORIDX_ZENSPACE:
 	case COLORIDX_VERTLINE:
 	case COLORIDX_NOTELINE:
-		colors.m_cTEXT = RGB(96, 96, 96);
+		text = RGB(96, 96, 96);
 		break;
 	case COLORIDX_CTRLCODE:
-		colors.m_cTEXT = RGB(220, 220, 170);
+		text = RGB(220, 220, 170);
 		break;
 	case COLORIDX_WRAP:
 	case COLORIDX_KEYWORD2:
@@ -149,37 +153,33 @@ void ApplyDarkWorkbenchDefaults(ColorInfoBase& info, size_t index) noexcept
 	case COLORIDX_KEYWORD8:
 	case COLORIDX_KEYWORD9:
 	case COLORIDX_KEYWORD10:
-		colors.m_cTEXT = RGB(197, 134, 192);
+		text = RGB(197, 134, 192);
 		break;
 	case COLORIDX_DIGIT:
-		colors.m_cTEXT = RGB(181, 206, 168);
+		text = RGB(181, 206, 168);
 		break;
 	case COLORIDX_COMMENT:
-		colors.m_cTEXT = RGB(106, 153, 85);
+		text = RGB(106, 153, 85);
 		break;
 	case COLORIDX_SSTRING:
 	case COLORIDX_WSTRING:
 	case COLORIDX_HEREDOC:
-		colors.m_cTEXT = RGB(206, 145, 120);
+		text = RGB(206, 145, 120);
 		break;
 	case COLORIDX_DIFF_APPEND:
-		colors = { RGB(156, 220, 254), RGB(38, 79, 120) };
-		break;
+		return { RGB(156, 220, 254), RGB(38, 79, 120) };
 	case COLORIDX_DIFF_CHANGE:
-		colors = { RGB(181, 206, 168), RGB(20, 67, 43) };
-		break;
+		return { RGB(181, 206, 168), RGB(20, 67, 43) };
 	case COLORIDX_DIFF_DELETE:
-		colors = { RGB(244, 135, 113), RGB(90, 29, 29) };
-		break;
+		return { RGB(244, 135, 113), RGB(90, 29, 29) };
 	case COLORIDX_MARK:
-		colors = { RGB(255, 255, 255), RGB(0, 122, 204) };
-		break;
+		return { RGB(255, 255, 255), RGB(0, 122, 204) };
 	case COLORIDX_PAGEVIEW:
-		colors = { RGB(212, 212, 212), RGB(37, 37, 38) };
-		break;
+		return { RGB(212, 212, 212), RGB(37, 37, 38) };
 	default:
 		break;
 	}
+	return { text, background };
 }
 
 void GetDefaultColorInfo(ColorInfo* pColorInfo, size_t nIndex) noexcept
@@ -188,9 +188,8 @@ void GetDefaultColorInfo(ColorInfo* pColorInfo, size_t nIndex) noexcept
 
 	assert( nIndex < int(std::size(ColorInfo_DEFAULT)) );
 
-	ColorInfoBase* p = pColorInfo;
-	*p = ColorInfo_DEFAULT[nIndex].m_sColorInfo; //ColorInfoBase
-	ApplyDarkWorkbenchDefaults(*p, nIndex);
+	const auto& defaults = ColorInfo_DEFAULT[nIndex].m_sColorInfo;
+	pColorInfo->ApplyStyle({ defaults.Visible(), defaults.Font(), DarkWorkbenchColors(defaults.Colors(), nIndex) });
 	GetDefaultColorInfoName(pColorInfo, nIndex);
 	pColorInfo->m_nColorIdx = int(nIndex);
 }

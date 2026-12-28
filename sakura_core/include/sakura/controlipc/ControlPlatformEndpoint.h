@@ -12,11 +12,11 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <mutex>
+#include <memory>
 #include <optional>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace platform::controlipc {
 
@@ -44,38 +44,75 @@ enum class EControlPlatformEndpointDiscoveryDisposition : std::uint8_t {
 	ResourceOrIoFailure,
 };
 
-struct ControlPlatformEndpointSnapshot {
-	std::uint32_t controlProcessId = 0;
-	std::uint64_t generation = 0;
-	ControlPlatformEndpointLifecycle lifecycle = ControlPlatformEndpointLifecycle::Stopped;
-	std::wstring profileHash;
-	std::wstring pipeName;
-	//! Immutable, opaque authority identity. This is published solely by the
-	//! control process so an editor never has to reopen profile metadata.
-	//!
-	//! Kept last so pre-ABI-v2 test seams that use aggregate construction retain
-	//! source compatibility; they remain unusable until they populate it.
-	std::string profileId;
+//! One advertised control authority. The fixed shared-memory ABI lives in the
+//! endpoint mapping. A snapshot is a decoded value and still requires validation.
+//! The opaque authority ID remains last. A missing ID cannot authorize a connection.
+class ControlPlatformEndpointSnapshot final {
+public:
+	ControlPlatformEndpointSnapshot(std::uint32_t controlProcessId, std::uint64_t generation,
+		ControlPlatformEndpointLifecycle lifecycle, std::wstring profileHash, std::wstring pipeName,
+		std::string profileId = {})
+		: m_controlProcessId(controlProcessId), m_generation(generation), m_lifecycle(lifecycle),
+		  m_profileHash(std::move(profileHash)), m_pipeName(std::move(pipeName)), m_profileId(std::move(profileId)) {}
+
+	[[nodiscard]] std::uint32_t ControlProcessId() const noexcept { return m_controlProcessId; }
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] ControlPlatformEndpointLifecycle Lifecycle() const noexcept { return m_lifecycle; }
+	[[nodiscard]] const std::wstring& ProfileHash() const noexcept { return m_profileHash; }
+	[[nodiscard]] const std::wstring& PipeName() const noexcept { return m_pipeName; }
+	[[nodiscard]] const std::string& ProfileId() const noexcept { return m_profileId; }
+
+	//! Verify the advertised opaque ID before connecting the editor or SENP client.
+	[[nodiscard]] bool MatchesAuthority(std::string_view expectedProfileId) const noexcept;
+
+private:
+	std::uint32_t m_controlProcessId;
+	std::uint64_t m_generation;
+	ControlPlatformEndpointLifecycle m_lifecycle;
+	std::wstring m_profileHash;
+	std::wstring m_pipeName;
+	std::string m_profileId;
 };
 
 //! Per-reader anti-rollback requirement. Set minimumGeneration after a reconnect or
 //! a previously observed endpoint generation; zero accepts any live generation.
 struct ControlPlatformEndpointReadRequirements {
-	std::uint64_t minimumGeneration = 0;
-	bool requireLiveControlProcess = true;
+	const std::uint64_t minimumGeneration = 0;
+	const bool requireLiveControlProcess = true;
 };
 
-struct ControlPlatformEndpointDiscoveryResult {
-	EControlPlatformEndpointDiscoveryDisposition disposition =
-		EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure;
-	std::optional<ControlPlatformEndpointSnapshot> snapshot;
-	std::uint32_t errorCode = 0;
-	std::wstring diagnostic;
+class ControlPlatformEndpointDiscoveryResult final {
+public:
+	ControlPlatformEndpointDiscoveryResult() : ControlPlatformEndpointDiscoveryResult(EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure) {}
+	explicit ControlPlatformEndpointDiscoveryResult(EControlPlatformEndpointDiscoveryDisposition disposition)
+		: ControlPlatformEndpointDiscoveryResult(disposition, {}) {}
+	ControlPlatformEndpointDiscoveryResult(EControlPlatformEndpointDiscoveryDisposition disposition,
+		std::optional<ControlPlatformEndpointSnapshot> snapshot, std::uint32_t errorCode = 0,
+		std::wstring diagnostic = {})
+		: m_disposition(disposition), m_snapshot(std::move(snapshot)), m_errorCode(errorCode),
+		  m_diagnostic(std::move(diagnostic)) {}
 
+	[[nodiscard]] EControlPlatformEndpointDiscoveryDisposition Disposition() const noexcept { return m_disposition; }
+	[[nodiscard]] const std::optional<ControlPlatformEndpointSnapshot>& Snapshot() const noexcept { return m_snapshot; }
+	[[nodiscard]] std::uint32_t ErrorCode() const noexcept { return m_errorCode; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+
+	//! A successful open has no snapshot. Only a successful read can authorize use.
 	[[nodiscard]] bool IsDiscovered() const noexcept
 	{
-		return disposition == EControlPlatformEndpointDiscoveryDisposition::Discovered && snapshot.has_value();
+		return m_disposition == EControlPlatformEndpointDiscoveryDisposition::Discovered && m_snapshot.has_value();
 	}
+	[[nodiscard]] std::optional<ControlPlatformEndpointSnapshot> TakeSnapshot() && noexcept
+	{
+		return std::exchange(m_snapshot, std::nullopt);
+	}
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
+
+private:
+	EControlPlatformEndpointDiscoveryDisposition m_disposition;
+	std::optional<ControlPlatformEndpointSnapshot> m_snapshot;
+	std::uint32_t m_errorCode;
+	std::wstring m_diagnostic;
 };
 
 //! A dedicated shared-memory ABI. It is intentionally unrelated to DLLSHAREDATA and
@@ -83,7 +120,7 @@ struct ControlPlatformEndpointDiscoveryResult {
 //! bounded seqlock snapshot.
 class CControlPlatformEndpoint final {
 public:
-	CControlPlatformEndpoint() = default;
+	CControlPlatformEndpoint();
 	~CControlPlatformEndpoint();
 	CControlPlatformEndpoint(const CControlPlatformEndpoint&) = delete;
 	CControlPlatformEndpoint& operator=(const CControlPlatformEndpoint&) = delete;
@@ -101,8 +138,10 @@ public:
 		const ControlPlatformEndpointReadRequirements& requirements = {}) const;
 	[[nodiscard]] ControlPlatformEndpointDiscoveryResult ReadDetailed(
 		const ControlPlatformEndpointReadRequirements& requirements = {}) const;
-	[[nodiscard]] const std::wstring& MappingName() const noexcept { return m_mappingName; }
-	[[nodiscard]] const std::wstring& ProfileHash() const noexcept { return m_profileHash; }
+	//! Identity borrows are valid for the current open interval. The owner
+	//! must exclude Open/Create/Close while using these references.
+	[[nodiscard]] const std::wstring& MappingName() const noexcept;
+	[[nodiscard]] const std::wstring& ProfileHash() const noexcept;
 
 	//! Validates an untrusted decoded endpoint snapshot without dereferencing shared memory.
 	static bool IsSnapshotUsable(
@@ -118,13 +157,9 @@ public:
 private:
 	struct SharedBlock;
 
-	//! Opaque native mapping handle. The public contract does not expose Win32 types.
-	void* m_mapping = nullptr;
-	SharedBlock* m_block = nullptr;
-	bool m_writer = false;
-	std::wstring m_mappingName;
-	std::wstring m_profileHash;
-	mutable std::shared_mutex m_publishMutex;
+	//! Native mapping ownership and its read/write exclusion are inseparable.
+	class Mapping;
+	const std::unique_ptr<Mapping> m_mapping;
 };
 
 } // namespace platform::controlipc

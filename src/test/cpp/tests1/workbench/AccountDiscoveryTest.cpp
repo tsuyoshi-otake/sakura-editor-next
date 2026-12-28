@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -14,19 +14,26 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cwctype>
+#include <future>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace workbench::account {
 namespace {
 
+// The stable worker address is part of the callback lifetime contract.
+static_assert(!std::is_copy_constructible_v<AccountDiscoveryService> && !std::is_copy_assignable_v<AccountDiscoveryService>);
+static_assert(!std::is_move_constructible_v<AccountDiscoveryService> && !std::is_move_assignable_v<AccountDiscoveryService>);
+
 AccountDiscoveryRequest Request()
 {
-	AccountDiscoveryRequest request;
-	request.workingDirectory = L"C:\\repo";
-	return request;
+	return { L"C:\\repo" };
 }
 
 std::wstring CurrentDirectory()
@@ -49,59 +56,37 @@ std::wstring HostnameExecutable()
 
 scm::GitExecutionResult GitSuccess(std::string_view output)
 {
-	scm::GitExecutionResult result;
-	result.status = scm::EGitExecutionStatus::Succeeded;
-	result.exitCode = 0;
-	result.standardOutput.assign(output.begin(), output.end());
-	return result;
+	return { scm::EGitExecutionStatus::Succeeded, 0, { output.begin(), output.end() } };
 }
 
 scm::GitExecutionResult GitMissing()
 {
-	scm::GitExecutionResult result;
-	result.status = scm::EGitExecutionStatus::Failed;
-	result.exitCode = 1;
-	return result;
+	return { scm::EGitExecutionStatus::Failed, 1 };
 }
 
 scm::GitExecutionResult GitNotInstalled()
 {
-	scm::GitExecutionResult result;
-	result.status = scm::EGitExecutionStatus::GitUnavailable;
-	return result;
+	return scm::GitExecutionResult{ scm::EGitExecutionStatus::GitUnavailable };
 }
 
 scm::GitExecutionResult GitCancelled()
 {
-	scm::GitExecutionResult result;
-	result.status = scm::EGitExecutionStatus::Cancelled;
-	return result;
+	return scm::GitExecutionResult{ scm::EGitExecutionStatus::Cancelled };
 }
 
 GhAuthStatusResult GhSuccess(std::string output)
 {
-	GhAuthStatusResult result;
-	result.status = EAccountCommandStatus::Succeeded;
-	result.exitCode = 0;
-	const auto parsed = ParseGitHubAuthStatus(output);
-	result.parseStatus = parsed.status;
-	result.accounts = parsed.accounts;
-	return result;
+	return { EAccountCommandStatus::Succeeded, 0, ParseGitHubAuthStatus(output) };
 }
 
 GhAuthStatusResult GhUnavailable()
 {
-	GhAuthStatusResult result;
-	result.status = EAccountCommandStatus::Unavailable;
-	return result;
+	return { EAccountCommandStatus::Unavailable };
 }
 
 GhAuthStatusResult GhFailedWithJson(std::string output)
 {
-	auto result = GhSuccess(std::move(output));
-	result.status = EAccountCommandStatus::Failed;
-	result.exitCode = 1;
-	return result;
+	return { EAccountCommandStatus::Failed, 1, ParseGitHubAuthStatus(output) };
 }
 
 constexpr std::string_view kAuthJson = R"json({
@@ -123,12 +108,16 @@ TEST(AccountDiscovery, ParsesAccountsWithoutRetainingSecretLikeMembers)
 {
 	const auto parsed = ParseGitHubAuthStatus(kAuthJson);
 	ASSERT_EQ(EGitHubAuthParseStatus::Ready, parsed.status);
-	ASSERT_EQ(1U, parsed.accounts.size());
-	EXPECT_EQ(L"github.com", parsed.accounts[0].host);
-	EXPECT_EQ(L"alice", parsed.accounts[0].login);
-	EXPECT_EQ(L"https", parsed.accounts[0].gitProtocol);
-	EXPECT_TRUE(parsed.accounts[0].active);
-	EXPECT_EQ(EGitHubAccountState::Success, parsed.accounts[0].state);
+	ASSERT_EQ(1U, parsed.Accounts().size());
+	EXPECT_EQ(L"github.com", parsed.Accounts()[0].host);
+	EXPECT_EQ(L"alice", parsed.Accounts()[0].login);
+	EXPECT_EQ(L"https", parsed.Accounts()[0].gitProtocol);
+	EXPECT_TRUE(parsed.Accounts()[0].active);
+	EXPECT_EQ(EGitHubAccountState::Success, parsed.Accounts()[0].state);
+	const auto& active = parsed.Accounts()[0];
+	EXPECT_EQ(active, (GitHubCliAccount{ active.host, active.login, active.gitProtocol, true, EGitHubAccountState::Success }));
+	EXPECT_NE(active, (GitHubCliAccount{ active.host, active.login, active.gitProtocol, false, EGitHubAccountState::Success }));
+	EXPECT_NE(active, (GitHubCliAccount{ active.host, active.login, active.gitProtocol, true, EGitHubAccountState::Failure }));
 	EXPECT_EQ((std::vector<std::wstring>{ L"auth", L"status", L"--json", L"hosts" }),
 		BuildGhAuthStatusArguments());
 	EXPECT_FALSE(std::ranges::any_of(BuildGhAuthStatusArguments(), [](const auto& argument) {
@@ -151,15 +140,28 @@ TEST(AccountDiscovery, ParsesMultipleHostsAndAccountsInStableHostOrder)
     }
   })json");
 	ASSERT_EQ(EGitHubAuthParseStatus::Ready, parsed.status);
-	ASSERT_EQ(3U, parsed.accounts.size());
-	EXPECT_EQ(L"github.com", parsed.accounts[0].host);
-	EXPECT_EQ(L"alice", parsed.accounts[0].login);
-	EXPECT_TRUE(parsed.accounts[0].active);
-	EXPECT_EQ(EGitHubAccountState::Success, parsed.accounts[0].state);
-	EXPECT_EQ(L"ghe.example", parsed.accounts[1].host);
-	EXPECT_FALSE(parsed.accounts[1].active);
-	EXPECT_EQ(EGitHubAccountState::Failure, parsed.accounts[1].state);
-	EXPECT_EQ(L"carol", parsed.accounts[2].login);
+	ASSERT_EQ(3U, parsed.Accounts().size());
+	EXPECT_EQ(L"github.com", parsed.Accounts()[0].host);
+	EXPECT_EQ(L"alice", parsed.Accounts()[0].login);
+	EXPECT_TRUE(parsed.Accounts()[0].active);
+	EXPECT_EQ(EGitHubAccountState::Success, parsed.Accounts()[0].state);
+	EXPECT_EQ(L"ghe.example", parsed.Accounts()[1].host);
+	EXPECT_FALSE(parsed.Accounts()[1].active);
+	EXPECT_EQ(EGitHubAccountState::Failure, parsed.Accounts()[1].state);
+	EXPECT_EQ(L"carol", parsed.Accounts()[2].login);
+}
+
+TEST(AccountDiscovery, AnActiveFlagMustBeABooleanEvenInAPartialReport)
+{
+	const auto parsed = ParseGitHubAuthStatus(R"json({"hosts":{"github.com":[
+		{"active":"false","login":"string","gitProtocol":"https"},
+		{"active":1,"login":"number","gitProtocol":"https"},
+		{"active":false,"login":"valid","gitProtocol":"https"}
+	]}})json");
+	ASSERT_EQ(EGitHubAuthParseStatus::Partial, parsed.status);
+	ASSERT_EQ(1u, parsed.Accounts().size());
+	EXPECT_EQ(L"valid", parsed.Accounts().front().login);
+	EXPECT_FALSE(parsed.Accounts().front().active);
 }
 
 TEST(AccountDiscovery, KeepsUnknownAndEmptyGhStatesExplicit)
@@ -174,10 +176,10 @@ TEST(AccountDiscovery, KeepsUnknownAndEmptyGhStatesExplicit)
     }
   })json");
 	ASSERT_EQ(EGitHubAuthParseStatus::Ready, parsed.status);
-	ASSERT_EQ(3U, parsed.accounts.size());
-	EXPECT_EQ(EGitHubAccountState::Unknown, parsed.accounts[0].state);
-	EXPECT_EQ(EGitHubAccountState::Unknown, parsed.accounts[1].state);
-	EXPECT_EQ(EGitHubAccountState::Unknown, parsed.accounts[2].state);
+	ASSERT_EQ(3U, parsed.Accounts().size());
+	EXPECT_EQ(EGitHubAccountState::Unknown, parsed.Accounts()[0].state);
+	EXPECT_EQ(EGitHubAccountState::Unknown, parsed.Accounts()[1].state);
+	EXPECT_EQ(EGitHubAccountState::Unknown, parsed.Accounts()[2].state);
 }
 
 TEST(AccountDiscovery, RejectsInvalidAndOversizedJsonBeforeBuildingAccounts)
@@ -188,29 +190,31 @@ TEST(AccountDiscovery, RejectsInvalidAndOversizedJsonBeforeBuildingAccounts)
 	limits.maximumJsonBytes = 8;
 	const auto oversized = ParseGitHubAuthStatus(R"json({"hosts":{}})json", limits);
 	EXPECT_EQ(EGitHubAuthParseStatus::Oversized, oversized.status);
-	EXPECT_TRUE(oversized.accounts.empty());
+	EXPECT_TRUE(oversized.Accounts().empty());
 }
 
 TEST(AccountDiscovery, ReportsReadyOnlyWhenBothSourcesAreComplete)
 {
 	std::vector<std::vector<std::wstring>> gitArguments;
-	AccountDiscoveryRunners runners;
-	runners.runGit = [&gitArguments](const scm::GitExecutionRequest& request, HANDLE) {
-		gitArguments.push_back(request.arguments);
-		return request.arguments.back() == L"user.name"
-			? GitSuccess("Alice\n") : GitSuccess("alice@example.test\n");
-	};
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		return GhSuccess(std::string(kAuthJson));
+	const AccountDiscoveryRunners runners{
+		.runGit = [&gitArguments](const scm::GitExecutionRequest& request, HANDLE) {
+			gitArguments.push_back(request.arguments);
+			return request.arguments.back() == L"user.name"
+				? GitSuccess("Alice\n") : GitSuccess("alice@example.test\n");
+		},
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			return GhSuccess(std::string(kAuthJson));
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Ready, snapshot.state);
-	EXPECT_EQ(EAccountSourceState::Ready, snapshot.gitState);
-	EXPECT_EQ(EAccountSourceState::Ready, snapshot.githubState);
-	ASSERT_TRUE(snapshot.gitIdentity.has_value());
-	EXPECT_EQ(L"Alice", snapshot.gitIdentity->userName);
-	EXPECT_EQ(L"alice@example.test", snapshot.gitIdentity->userEmail);
-	ASSERT_EQ(1U, snapshot.githubAccounts.size());
+	EXPECT_EQ(EAccountDiscoveryState::Ready, snapshot.State());
+	EXPECT_EQ(EAccountSourceState::Ready, snapshot.GitState());
+	EXPECT_EQ(EAccountSourceState::Ready, snapshot.GitHubState());
+	ASSERT_TRUE(snapshot.GitIdentity().has_value());
+	EXPECT_EQ(L"Alice", snapshot.GitIdentity()->UserName());
+	EXPECT_NE(*snapshot.GitIdentity(), (AccountGitIdentity{ L"alice", snapshot.GitIdentity()->UserEmail() }));
+	EXPECT_EQ(L"alice@example.test", snapshot.GitIdentity()->UserEmail());
+	ASSERT_EQ(1U, snapshot.GitHubAccounts().size());
 	ASSERT_EQ(2U, gitArguments.size());
 	EXPECT_EQ(L"config", gitArguments[0][0]);
 	EXPECT_EQ(L"--get", gitArguments[0][1]);
@@ -218,66 +222,89 @@ TEST(AccountDiscovery, ReportsReadyOnlyWhenBothSourcesAreComplete)
 
 TEST(AccountDiscovery, ConvertsInjectedCancellationToStoppedTerminalState)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitCancelled(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		ADD_FAILURE() << "Git cancellation must prevent the second source from running";
-		return GhAuthStatusResult{};
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitCancelled(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			ADD_FAILURE() << "Git cancellation must prevent the second source from running";
+			return GhAuthStatusResult{};
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Stopped, snapshot.state);
+	EXPECT_EQ(EAccountDiscoveryState::Stopped, snapshot.State());
 }
 
 TEST(AccountDiscovery, DistinguishesUnconfiguredGitFromUnavailableTools)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) { return GhUnavailable(); };
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) { return GhUnavailable(); },
+	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Unavailable, snapshot.state);
-	EXPECT_EQ(EAccountSourceState::Unconfigured, snapshot.gitState);
-	EXPECT_EQ(EAccountSourceState::NotInstalled, snapshot.githubState);
-	EXPECT_FALSE(snapshot.gitIdentity.has_value());
-	EXPECT_TRUE(snapshot.githubAccounts.empty());
+	EXPECT_EQ(EAccountDiscoveryState::Unavailable, snapshot.State());
+	EXPECT_EQ(EAccountSourceState::Unconfigured, snapshot.GitState());
+	EXPECT_EQ(EAccountSourceState::NotInstalled, snapshot.GitHubState());
+	EXPECT_FALSE(snapshot.GitIdentity().has_value());
+	EXPECT_TRUE(snapshot.GitHubAccounts().empty());
 }
 
 TEST(AccountDiscovery, MissingGitAndFailedGhLaunchHaveDifferentGuidanceStates)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitNotInstalled(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		GhAuthStatusResult result;
-		result.status = EAccountCommandStatus::LaunchFailed;
-		return result;
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitNotInstalled(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			return GhAuthStatusResult{ EAccountCommandStatus::LaunchFailed };
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Unavailable, snapshot.state);
-	EXPECT_EQ(EAccountSourceState::NotInstalled, snapshot.gitState);
-	EXPECT_EQ(EAccountSourceState::Unavailable, snapshot.githubState);
+	EXPECT_EQ(EAccountDiscoveryState::Unavailable, snapshot.State());
+	EXPECT_EQ(EAccountSourceState::NotInstalled, snapshot.GitState());
+	EXPECT_EQ(EAccountSourceState::Unavailable, snapshot.GitHubState());
 }
 
 TEST(AccountDiscovery, KeepsUsableGitDataAndMarksTheAggregatePartialWhenGhFails)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest& request, HANDLE) {
-		return request.arguments.back() == L"user.name" ? GitSuccess("Alice\n") : GitMissing();
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest& request, HANDLE) {
+			return request.arguments.back() == L"user.name" ? GitSuccess("Alice\n") : GitMissing();
+		},
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) { return GhUnavailable(); },
 	};
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) { return GhUnavailable(); };
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.state);
-	EXPECT_EQ(EAccountSourceState::Partial, snapshot.gitState);
-	EXPECT_EQ(EAccountSourceState::NotInstalled, snapshot.githubState);
-	ASSERT_TRUE(snapshot.gitIdentity.has_value());
-	EXPECT_EQ(L"Alice", snapshot.gitIdentity->userName);
-	EXPECT_TRUE(snapshot.gitIdentity->userEmail.empty());
+	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.State());
+	EXPECT_EQ(EAccountSourceState::Partial, snapshot.GitState());
+	EXPECT_EQ(EAccountSourceState::NotInstalled, snapshot.GitHubState());
+	ASSERT_TRUE(snapshot.GitIdentity().has_value());
+	EXPECT_EQ(L"Alice", snapshot.GitIdentity()->UserName());
+	EXPECT_NE(*snapshot.GitIdentity(), (AccountGitIdentity{ L"alice", snapshot.GitIdentity()->UserEmail() }));
+	EXPECT_TRUE(snapshot.GitIdentity()->UserEmail().empty());
+
+	// Throwing runners have the same per-source failure contract. The
+	// second Git key must still be read when the first lookup throws.
+	const AccountDiscoveryRunners throwing{
+		.runGit = [](const scm::GitExecutionRequest& request, HANDLE) {
+			if (request.arguments.back() == L"user.name") throw std::runtime_error("git runner failed");
+			return GitSuccess("alice@example.test\n");
+		},
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) -> GhAuthStatusResult {
+			throw EAccountCommandStatus::LaunchFailed;
+		},
+	};
+	const auto degraded = DiscoverAccounts(Request(), throwing);
+	EXPECT_EQ(EAccountDiscoveryState::Partial, degraded.State());
+	EXPECT_EQ(EAccountSourceState::Partial, degraded.GitState());
+	EXPECT_EQ(EAccountSourceState::Unavailable, degraded.GitHubState());
+	ASSERT_TRUE(degraded.GitIdentity());
+	EXPECT_TRUE(degraded.GitIdentity()->UserName().empty());
+	EXPECT_EQ(L"alice@example.test", degraded.GitIdentity()->UserEmail());
+	EXPECT_TRUE(degraded.GitHubAccounts().empty());
 }
 
 TEST(AccountDiscovery, RetainsValidGhAccountsWhenAnotherRecordIsMalformed)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		return GhSuccess(R"json({
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			return GhSuccess(R"json({
       "hosts": {
         "github.com": [
           {"active": true, "state": "success", "host": "github.com", "login": "alice", "gitProtocol": "https"},
@@ -285,58 +312,77 @@ TEST(AccountDiscovery, RetainsValidGhAccountsWhenAnotherRecordIsMalformed)
         ]
       }
     })json");
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.state);
-	EXPECT_EQ(EAccountSourceState::Unconfigured, snapshot.gitState);
-	EXPECT_EQ(EAccountSourceState::Partial, snapshot.githubState);
-	ASSERT_EQ(1U, snapshot.githubAccounts.size());
-	EXPECT_EQ(L"alice", snapshot.githubAccounts[0].login);
+	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.State());
+	EXPECT_EQ(EAccountSourceState::Unconfigured, snapshot.GitState());
+	EXPECT_EQ(EAccountSourceState::Partial, snapshot.GitHubState());
+	ASSERT_EQ(1U, snapshot.GitHubAccounts().size());
+	EXPECT_EQ(L"alice", snapshot.GitHubAccounts()[0].login);
 }
 
 TEST(AccountDiscovery, AValidGhResponseWithNoAccountsIsReadyAndDistinctFromUnavailable)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		return GhSuccess(R"({"hosts":{}})");
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			return GhSuccess(R"({"hosts":{}})");
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.state);
-	EXPECT_EQ(EAccountSourceState::Unconfigured, snapshot.gitState);
-	EXPECT_EQ(EAccountSourceState::Ready, snapshot.githubState);
-	EXPECT_TRUE(snapshot.githubAccounts.empty());
+	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.State());
+	EXPECT_EQ(EAccountSourceState::Unconfigured, snapshot.GitState());
+	EXPECT_EQ(EAccountSourceState::Ready, snapshot.GitHubState());
+	EXPECT_TRUE(snapshot.GitHubAccounts().empty());
 }
 
 TEST(AccountDiscovery, KeepsValidEmptyGhResponseReadyWhenCliReportsUnauthenticated)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		return GhFailedWithJson(R"json({"hosts":{}})json");
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			return GhFailedWithJson(R"json({"hosts":{}})json");
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountSourceState::Ready, snapshot.githubState);
-	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.state);
-	EXPECT_TRUE(snapshot.githubAccounts.empty());
+	EXPECT_EQ(EAccountSourceState::Ready, snapshot.GitHubState());
+	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.State());
+	EXPECT_TRUE(snapshot.GitHubAccounts().empty());
 }
 
 TEST(AccountDiscovery, RetainsAccountsFromFailedGhStatusAsPartial)
 {
-	AccountDiscoveryRunners runners;
-	runners.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); };
-	runners.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
-		return GhFailedWithJson(R"json({
+	const AccountDiscoveryRunners runners{
+		.runGit = [](const scm::GitExecutionRequest&, HANDLE) { return GitMissing(); },
+		.runGhAuthStatus = [](const GhAuthStatusRequest&, HANDLE) {
+			return GhFailedWithJson(R"json({
       "hosts": {
         "github.com": [{"active": true, "state": "failure", "host": "github.com", "login": "alice", "gitProtocol": "https"}]
       }
     })json");
+		},
 	};
 	const auto snapshot = DiscoverAccounts(Request(), runners);
-	EXPECT_EQ(EAccountSourceState::Partial, snapshot.githubState);
-	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.state);
-	ASSERT_EQ(1U, snapshot.githubAccounts.size());
-	EXPECT_EQ(EGitHubAccountState::Failure, snapshot.githubAccounts[0].state);
+	EXPECT_EQ(EAccountSourceState::Partial, snapshot.GitHubState());
+	EXPECT_EQ(EAccountDiscoveryState::Partial, snapshot.State());
+	ASSERT_EQ(1U, snapshot.GitHubAccounts().size());
+	EXPECT_EQ(EGitHubAccountState::Failure, snapshot.GitHubAccounts()[0].state);
+}
+
+TEST(AccountDiscovery, RejectsInvalidDefaultLimitsBeforeStartingTheWorker)
+{
+	std::atomic<int> calls = 0;
+	AccountDiscoveryService service([&](const AccountDiscoveryRequest&, HANDLE) {
+		++calls;
+		return AccountDiscoverySnapshot{ EAccountDiscoveryState::Ready };
+	}, AccountDiscoveryRequest{ L"C:\\ignored", 0 });
+
+	EXPECT_EQ(EAccountRefreshResult::InvalidRequest, service.RequestRefresh(L"C:\\repo"));
+	EXPECT_EQ(EAccountDiscoveryState::Unavailable, service.Snapshot().State());
+	service.Stop();
+	EXPECT_EQ(EAccountDiscoveryState::Stopped, service.Snapshot().State());
+	EXPECT_EQ(0, calls.load());
 }
 
 TEST(AccountDiscovery, ServiceDeduplicatesInFlightWorkAndStopJoinsIt)
@@ -349,33 +395,63 @@ TEST(AccountDiscovery, ServiceDeduplicatesInFlightWorkAndStopJoinsIt)
 			++calls;
 			::SetEvent(entered);
 			while (::WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) ::Sleep(1);
-			AccountDiscoverySnapshot result;
-			result.state = EAccountDiscoveryState::Stopped;
-			return result;
+			return AccountDiscoverySnapshot{ EAccountDiscoveryState::Stopped };
 		});
 
 	EXPECT_EQ(EAccountRefreshResult::Started, service.RequestRefresh(L"C:\\repo"));
 	ASSERT_EQ(WAIT_OBJECT_0, ::WaitForSingleObject(entered, 1000));
+	const auto loading = service.Snapshot();
+	EXPECT_EQ(EAccountDiscoveryState::Loading, loading.State());
 	EXPECT_EQ(EAccountRefreshResult::AlreadyInFlight, service.RequestRefresh(L"C:\\repo"));
 	service.Stop();
 	EXPECT_EQ(1, calls.load());
-	EXPECT_EQ(EAccountDiscoveryState::Stopped, service.Snapshot().state);
+	EXPECT_EQ(EAccountDiscoveryState::Stopped, service.Snapshot().State());
+	EXPECT_GT(service.Snapshot().Revision(), loading.Revision());
+	EXPECT_NE(service.Snapshot(), AccountDiscoverySnapshot{});
+	EXPECT_EQ(service.Snapshot(), service.Snapshot());
+	EXPECT_EQ(EAccountDiscoveryState::Loading, loading.State());
 	EXPECT_EQ(EAccountRefreshResult::RejectedStopped, service.RequestRefresh(L"C:\\repo"));
 	::CloseHandle(entered);
+
+	// The callback may request shutdown while the external caller already
+	// owns the join. It cannot wait for itself, or publish after Stop.
+	std::promise<void> observing;
+	auto callbackStarted = observing.get_future();
+	std::atomic<bool> callbackReturned = false;
+	std::optional<AccountDiscoveryService> reentrant;
+	reentrant.emplace([&](const AccountDiscoveryRequest&, HANDLE stop) {
+		observing.set_value();
+		if (::WaitForSingleObject(stop, 2000) == WAIT_OBJECT_0) {
+			reentrant->Stop();
+			callbackReturned = true;
+		}
+		return AccountDiscoverySnapshot{ EAccountDiscoveryState::Ready };
+	});
+	ASSERT_EQ(EAccountRefreshResult::Started, reentrant->RequestRefresh(L"C:\\repo"));
+	ASSERT_EQ(std::future_status::ready, callbackStarted.wait_for(std::chrono::seconds(2)));
+	reentrant->Stop();
+	EXPECT_TRUE(callbackReturned.load());
+	EXPECT_EQ(EAccountDiscoveryState::Stopped, reentrant->Snapshot().State());
 }
 
 TEST(AccountDiscovery, ServiceReportsMissingGitHubExecutableOnlyAfterDiscoverySettles)
 {
-	AccountDiscoveryService service([](const AccountDiscoveryRequest&, HANDLE) {
-		AccountDiscoverySnapshot result;
-		result.state = EAccountDiscoveryState::Unavailable;
-		result.githubState = EAccountSourceState::NotInstalled;
-		return result;
+	std::atomic<int> attempts = 0;
+	AccountDiscoveryService service([&](const AccountDiscoveryRequest&, HANDLE) {
+		if (++attempts == 1) throw std::runtime_error("account lookup failed");
+		return AccountDiscoverySnapshot{ EAccountDiscoveryState::Unavailable,
+			EAccountSourceState::Unavailable, EAccountSourceState::NotInstalled };
 	});
+	EXPECT_FALSE(service.GitHubCliExecutableMissing());
+	ASSERT_EQ(EAccountRefreshResult::Started, service.RequestRefresh(L"C:\\repo"));
+	const auto failureDeadline = ::GetTickCount64() + 1000;
+	while (service.Snapshot().State() == EAccountDiscoveryState::Loading
+		&& ::GetTickCount64() < failureDeadline) ::Sleep(1);
+	ASSERT_EQ(EAccountDiscoveryState::Unavailable, service.Snapshot().State());
 	EXPECT_FALSE(service.GitHubCliExecutableMissing());
 	EXPECT_EQ(EAccountRefreshResult::Started, service.RequestRefresh(L"C:\\repo"));
 	const auto deadline = ::GetTickCount64() + 1000;
-	while (service.Snapshot().state == EAccountDiscoveryState::Loading
+	while (service.Snapshot().State() == EAccountDiscoveryState::Loading
 		&& ::GetTickCount64() < deadline) ::Sleep(1);
 	EXPECT_TRUE(service.GitHubCliExecutableMissing());
 	service.Stop();
@@ -471,8 +547,7 @@ TEST(GhCommandRunnerTrust, UnresolvedExecutableStaysUnavailableWithoutVerifying)
 		[]() -> std::optional<std::wstring> { return std::nullopt; },
 		[&](std::wstring_view) { verified = true; return true; },
 	};
-	GhAuthStatusRequest request;
-	request.workingDirectory = CurrentDirectory();
+	const GhAuthStatusRequest request{ CurrentDirectory() };
 	const auto result = detail::RunGhAuthStatus(request, nullptr, gate);
 	EXPECT_EQ(EAccountCommandStatus::Unavailable, result.status);
 	EXPECT_FALSE(verified);
@@ -488,8 +563,7 @@ TEST(GhCommandRunnerTrust, UntrustedResolvedExecutableIsUnavailableAndNeverLaunc
 		[]() -> std::optional<std::wstring> { return L"C:\\nonexistent\\gh.exe"; },
 		[&](const std::wstring_view path) { seenPath.emplace(path); return false; },
 	};
-	GhAuthStatusRequest request;
-	request.workingDirectory = CurrentDirectory();
+	const GhAuthStatusRequest request{ CurrentDirectory() };
 	const auto result = detail::RunGhAuthStatus(request, nullptr, gate);
 	EXPECT_EQ(EAccountCommandStatus::Unavailable, result.status);
 	ASSERT_TRUE(seenPath.has_value());
@@ -506,8 +580,7 @@ TEST(GhCommandRunnerTrust, ALaunchableButRefusedExecutableStillNeverRuns)
 		[&]() -> std::optional<std::wstring> { return executable; },
 		[](std::wstring_view) { return false; },
 	};
-	GhAuthStatusRequest request;
-	request.workingDirectory = CurrentDirectory();
+	const GhAuthStatusRequest request{ CurrentDirectory() };
 	const auto result = detail::RunGhAuthStatus(request, nullptr, gate);
 	EXPECT_EQ(EAccountCommandStatus::Unavailable, result.status);
 }
@@ -526,18 +599,16 @@ TEST(GhCommandRunnerTrust, TrustedExecutableRunsThroughTheBoundedBoundary)
 		[&]() -> std::optional<std::wstring> { return executable; },
 		[](std::wstring_view) { return true; },
 	};
-	GhAuthStatusRequest request;
-	request.workingDirectory = CurrentDirectory();
+	const GhAuthStatusRequest request{ CurrentDirectory() };
 	const auto result = detail::RunGhAuthStatus(request, nullptr, gate);
 	EXPECT_EQ(EAccountCommandStatus::Failed, result.status);
 	EXPECT_NE(0, result.exitCode);
-	EXPECT_EQ(EGitHubAuthParseStatus::Invalid, result.parseStatus);
+	EXPECT_EQ(EGitHubAuthParseStatus::Invalid, result.ParseStatus());
 }
 
 TEST(GhCommandRunnerTrust, APartiallySpecifiedGateFailsClosed)
 {
-	GhAuthStatusRequest request;
-	request.workingDirectory = CurrentDirectory();
+	const GhAuthStatusRequest request{ CurrentDirectory() };
 	EXPECT_EQ(EAccountCommandStatus::InvalidRequest,
 		detail::RunGhAuthStatus(request, nullptr, {}).status);
 }

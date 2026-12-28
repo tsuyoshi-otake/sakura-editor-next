@@ -20,25 +20,20 @@ std::wstring Digest(const wchar_t fill = L'a')
 	return std::wstring(64, fill);
 }
 
-senp::ContributionOwnerIdentity Owner(const std::int64_t generation = 7)
+struct OwnerValues final {
+	const std::wstring extensionId = L"sakura.github";
+	const std::wstring packageDigest = Digest();
+	const std::int64_t workspaceRevision = 3;
+	const std::int64_t accountGeneration = 11;
+};
+senp::ContributionOwnerIdentity Owner(const std::int64_t generation = 7, const OwnerValues& values = {})
 {
-	senp::ContributionOwnerIdentity owner;
-	owner.extensionId = L"sakura.github";
-	owner.packageDigest = Digest();
-	owner.generation = generation;
-	owner.workspaceRevision = 3;
-	owner.accountGeneration = 11;
-	return owner;
+	return { values.extensionId, values.packageDigest, generation, values.workspaceRevision, values.accountGeneration };
 }
 
 SenpReadonlyScope Document(const std::int64_t generation = 7)
 {
-	SenpReadonlyScope scope;
-	scope.extensionId = "sakura.github";
-	scope.ownerGeneration = generation;
-	scope.workspaceRevision = 3;
-	scope.accountGeneration = 11;
-	return scope;
+	return { "sakura.github", generation, 3, 11 };
 }
 
 senp::effect::TextResourceSection Section(std::wstring handle = L"log-1")
@@ -59,17 +54,17 @@ TEST(SenpOwnerTextResources, ProjectsALiveOwnerOntoTheCohortItsResourcesAreCreat
 
 	const auto scope = resources.Resolve(Document(), Section());
 	ASSERT_TRUE(scope.has_value());
-	EXPECT_EQ("0123456789abcdef0123456789abcdef", scope->profileId);
-	EXPECT_EQ("sakura.github", scope->extensionId);
-	EXPECT_EQ(std::string(64, 'a'), scope->packageDigest);
-	EXPECT_EQ(7, scope->ownerGeneration);
-	EXPECT_EQ(3, scope->workspaceRevision);
-	EXPECT_EQ(11, scope->accountGeneration);
+	EXPECT_EQ("0123456789abcdef0123456789abcdef", scope->ProfileId());
+	EXPECT_EQ("sakura.github", scope->ExtensionId());
+	EXPECT_EQ(std::string(64, 'a'), scope->PackageDigest());
+	EXPECT_EQ(7, scope->OwnerGeneration());
+	EXPECT_EQ(3, scope->WorkspaceRevision());
+	EXPECT_EQ(11, scope->AccountGeneration());
 	// The control side creates its resources under the owner generation, and a
 	// chunk carrying any other revision is refused by the view rather than shown.
-	EXPECT_EQ(7, scope->revision);
+	EXPECT_EQ(7, scope->Revision());
 	// No grant is minted on this side, so the scope names none.
-	EXPECT_TRUE(scope->grantId.empty());
+	EXPECT_TRUE(scope->GrantId().empty());
 	EXPECT_TRUE(resources.IsCurrent(*scope, L"log-1"));
 }
 
@@ -108,9 +103,7 @@ TEST(SenpOwnerTextResources, AnswersNothingWhenTheProfileIsNotAnOpaqueProfileIde
 	EXPECT_EQ(0u, resources.OwnerCount());
 	EXPECT_FALSE(resources.Resolve(Document(), Section()).has_value());
 
-	senp::TextResourceScope scope;
-	scope.extensionId = "sakura.github";
-	scope.ownerGeneration = 7;
+	const senp::TextResourceScope scope{ {}, "sakura.github", {}, {}, 7, 0, 0, 0 };
 	EXPECT_FALSE(resources.IsCurrent(scope, L"log-1"));
 }
 
@@ -118,20 +111,16 @@ TEST(SenpOwnerTextResources, RefusesAnOwnerWhoseIdentityCannotBeCarriedByAResour
 {
 	CSenpOwnerTextResources resources(kProfile);
 
-	auto uppercase = Owner();
-	uppercase.extensionId = L"Sakura.GitHub";
+	const auto uppercase = Owner(7, { .extensionId = L"Sakura.GitHub" });
 	EXPECT_FALSE(resources.Admit(uppercase));
 
-	auto empty = Owner();
-	empty.extensionId.clear();
+	const auto empty = Owner(7, { .extensionId = L"" });
 	EXPECT_FALSE(resources.Admit(empty));
 
-	auto shortDigest = Owner();
-	shortDigest.packageDigest = std::wstring(63, L'a');
+	const auto shortDigest = Owner(7, { .packageDigest = std::wstring(63, L'a') });
 	EXPECT_FALSE(resources.Admit(shortDigest));
 
-	auto uppercaseDigest = Owner();
-	uppercaseDigest.packageDigest = std::wstring(64, L'A');
+	const auto uppercaseDigest = Owner(7, { .packageDigest = std::wstring(64, L'A') });
 	EXPECT_FALSE(resources.Admit(uppercaseDigest));
 
 	// The store refuses a scope whose owner generation is not positive, so an
@@ -139,12 +128,10 @@ TEST(SenpOwnerTextResources, RefusesAnOwnerWhoseIdentityCannotBeCarriedByAResour
 	auto ungenerated = Owner(0);
 	EXPECT_FALSE(resources.Admit(ungenerated));
 
-	auto negative = Owner();
-	negative.workspaceRevision = -1;
+	const auto negative = Owner(7, { .workspaceRevision = -1 });
 	EXPECT_FALSE(resources.Admit(negative));
 
-	auto unaccounted = Owner();
-	unaccounted.accountGeneration = -1;
+	const auto unaccounted = Owner(7, { .accountGeneration = -1 });
 	EXPECT_FALSE(resources.Admit(unaccounted));
 
 	EXPECT_EQ(0u, resources.OwnerCount());
@@ -159,23 +146,20 @@ TEST(SenpOwnerTextResources, RefusesASecondPackageClaimingOneOwnerIdentityAndKee
 	EXPECT_TRUE(resources.Admit(Owner()));
 	EXPECT_EQ(1u, resources.OwnerCount());
 
-	auto other = Owner();
-	other.packageDigest = Digest(L'b');
+	const auto other = Owner(7, { .packageDigest = Digest(L'b') });
 	EXPECT_FALSE(resources.Admit(other));
 	EXPECT_EQ(1u, resources.OwnerCount());
 
 	const auto scope = resources.Resolve(Document(), Section());
 	ASSERT_TRUE(scope.has_value());
-	EXPECT_EQ(std::string(64, 'a'), scope->packageDigest);
+	EXPECT_EQ(std::string(64, 'a'), scope->PackageDigest());
 }
 
 TEST(SenpOwnerTextResources, SeparatesOwnersThatDifferOnlyInGenerationWorkspaceOrAccount)
 {
 	CSenpOwnerTextResources resources(kProfile);
-	auto workspace = Owner();
-	workspace.workspaceRevision = 4;
-	auto account = Owner();
-	account.accountGeneration = 12;
+	const auto workspace = Owner(7, { .workspaceRevision = 4 });
+	const auto account = Owner(7, { .accountGeneration = 12 });
 	ASSERT_TRUE(resources.Admit(Owner()));
 	ASSERT_TRUE(resources.Admit(Owner(8)));
 	ASSERT_TRUE(resources.Admit(workspace));

@@ -9,6 +9,8 @@
 #include "workbench/commands/WorkbenchCommandRegistry.h"
 #include "workbench/explorer/ExplorerContextMenuModel.h"
 
+#include <algorithm>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -42,11 +44,10 @@ std::vector<std::string> RenderRows(const std::vector<ExplorerContextMenuRow>& r
 {
 	std::vector<std::string> rendered;
 	rendered.reserve(rows.size());
-	for (const auto& row : rows) {
-		rendered.emplace_back(row.Kind() == EExplorerContextMenuRowKind::Separator
-			? kSeparatorMarker
-			: std::string(row.CommandId()));
-	}
+	std::ranges::transform(rows, std::back_inserter(rendered), [](const auto& row) {
+		return row.Kind() == EExplorerContextMenuRowKind::Separator
+			? std::string(kSeparatorMarker) : std::string(row.CommandId());
+	});
 	return rendered;
 }
 

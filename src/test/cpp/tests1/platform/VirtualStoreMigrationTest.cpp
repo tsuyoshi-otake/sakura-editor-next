@@ -7,7 +7,7 @@
 
 #include "pch.h"
 
-#include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -17,37 +17,37 @@ namespace {
 
 class FakeFileSystem final : public platform::IVirtualStoreMigrationFileSystem {
 public:
-	std::map<std::wstring, bool> existing;
-	bool copySucceeds = true;
-	bool recordSucceeds = true;
-	unsigned int copyCalls = 0;
-	unsigned int recordCalls = 0;
-	std::map<std::wstring, bool> copyOutcomeByDestination;
-	std::vector<std::pair<std::wstring, std::wstring>> copies;
-	std::wstring recordText;
+	void Seed(const std::wstring& path) { m_existing.insert(path); }
+	enum class RecordOutcome { Success, Refusal, Exception };
+	void SetRecordOutcome(RecordOutcome outcome) { m_recordOutcome = outcome; }
+	void RejectCopyTo(const std::wstring& destination) { m_refusedDestination = destination; }
+	[[nodiscard]] const auto& Copies() const noexcept { return m_copies; }
+	[[nodiscard]] unsigned int RecordCalls() const noexcept { return m_recordCalls; }
+	[[nodiscard]] const auto& RecordText() const noexcept { return m_recordText; }
 
-	bool Exists(const std::wstring& path) override { return existing[path]; }
+	bool Exists(const std::wstring& path) override { return m_existing.contains(path); }
 	bool CopyFileWithoutOverwrite(const std::wstring& sourcePath, const std::wstring& destinationPath) override
 	{
-		++copyCalls;
-		copies.emplace_back(sourcePath, destinationPath);
-		const auto configured = copyOutcomeByDestination.find(destinationPath);
-		if (!copySucceeds || (configured != copyOutcomeByDestination.end() && !configured->second) || existing[destinationPath]) {
-			return false;
-		}
-		existing[destinationPath] = true;
-		return true;
+		m_copies.emplace_back(sourcePath, destinationPath);
+		return destinationPath != m_refusedDestination && m_existing.insert(destinationPath).second;
 	}
 	bool WriteMigrationRecord(const std::wstring& recordPath, const std::wstring& text) override
 	{
-		++recordCalls;
-		recordText = text;
-		if (!recordSucceeds) {
-			return false;
-		}
-		existing[recordPath] = true;
+		++m_recordCalls;
+		m_recordText = text;
+		if (m_recordOutcome == RecordOutcome::Exception) throw m_recordOutcome;
+		if (m_recordOutcome == RecordOutcome::Refusal) return false;
+		m_existing.insert(recordPath);
 		return true;
 	}
+
+private:
+	std::set<std::wstring> m_existing;
+	RecordOutcome m_recordOutcome = RecordOutcome::Success;
+	std::wstring m_refusedDestination;
+	std::vector<std::pair<std::wstring, std::wstring>> m_copies;
+	unsigned int m_recordCalls = 0;
+	std::wstring m_recordText;
 };
 
 class FakePathProvider final : public platform::IVirtualStoreMigrationPathProvider {
@@ -92,107 +92,113 @@ TEST(VirtualStoreMigration, ReportsNoLegacyWithoutWriting)
 {
 	FakeFileSystem fileSystem;
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::NoLegacy, platform::MigrateVirtualStoreIni(MakeRequest(), fileSystem));
-	EXPECT_EQ(0u, fileSystem.copyCalls);
-	EXPECT_EQ(0u, fileSystem.recordCalls);
+	EXPECT_EQ(0u, fileSystem.Copies().size());
+	EXPECT_EQ(0u, fileSystem.RecordCalls());
 }
 
 TEST(VirtualStoreMigration, ReportsFailedWhenDestinationIsUnavailable)
 {
 	FakeFileSystem fileSystem;
-	auto request = MakeRequest();
-	request.destinationIniPath.clear();
-	request.backupIniPath.clear();
+	const auto source = MakeRequest();
+	const platform::VirtualStoreMigrationRequest request{ source.legacyIniPath, {}, {}, source.migrationRecordPath };
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::Failed, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_EQ(0u, fileSystem.copyCalls);
-	EXPECT_EQ(0u, fileSystem.recordCalls);
+	EXPECT_EQ(0u, fileSystem.Copies().size());
+	EXPECT_EQ(0u, fileSystem.RecordCalls());
 }
 
 TEST(VirtualStoreMigration, KeepsExistingDestinationUntouched)
 {
 	FakeFileSystem fileSystem;
 	const auto request = MakeRequest();
-	fileSystem.existing[request.legacyIniPath] = true;
-	fileSystem.existing[request.destinationIniPath] = true;
+	fileSystem.Seed(request.legacyIniPath);
+	fileSystem.Seed(request.destinationIniPath);
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::DestinationExists, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_EQ(0u, fileSystem.copyCalls);
-	EXPECT_EQ(0u, fileSystem.recordCalls);
+	EXPECT_EQ(0u, fileSystem.Copies().size());
+	EXPECT_EQ(0u, fileSystem.RecordCalls());
 }
 
 TEST(VirtualStoreMigration, MigrationRecordMakesOperationIdempotent)
 {
 	FakeFileSystem fileSystem;
 	const auto request = MakeRequest();
-	fileSystem.existing[request.legacyIniPath] = true;
-	fileSystem.existing[request.migrationRecordPath] = true;
+	fileSystem.Seed(request.legacyIniPath);
+	fileSystem.Seed(request.migrationRecordPath);
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::AlreadyMigrated, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_EQ(0u, fileSystem.copyCalls);
-	EXPECT_EQ(0u, fileSystem.recordCalls);
+	EXPECT_EQ(0u, fileSystem.Copies().size());
+	EXPECT_EQ(0u, fileSystem.RecordCalls());
 }
 
 TEST(VirtualStoreMigration, CopiesWithoutDeletingLegacyAndWritesRecord)
 {
 	FakeFileSystem fileSystem;
 	const auto request = MakeRequest();
-	fileSystem.existing[request.legacyIniPath] = true;
+	fileSystem.Seed(request.legacyIniPath);
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::Copied, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_TRUE(fileSystem.existing[request.legacyIniPath]);
-	EXPECT_TRUE(fileSystem.existing[request.destinationIniPath]);
-	EXPECT_TRUE(fileSystem.existing[request.backupIniPath]);
-	EXPECT_TRUE(fileSystem.existing[request.migrationRecordPath]);
-	ASSERT_EQ(2u, fileSystem.copies.size());
-	EXPECT_EQ(std::make_pair(request.legacyIniPath, request.backupIniPath), fileSystem.copies[0]);
-	EXPECT_EQ(std::make_pair(request.legacyIniPath, request.destinationIniPath), fileSystem.copies[1]);
-	EXPECT_EQ(request.legacyIniPath, fileSystem.recordText);
+	EXPECT_TRUE(fileSystem.Exists(request.legacyIniPath));
+	EXPECT_TRUE(fileSystem.Exists(request.destinationIniPath));
+	EXPECT_TRUE(fileSystem.Exists(request.backupIniPath));
+	EXPECT_TRUE(fileSystem.Exists(request.migrationRecordPath));
+	ASSERT_EQ(2u, fileSystem.Copies().size());
+	EXPECT_EQ(std::make_pair(request.legacyIniPath, request.backupIniPath), fileSystem.Copies()[0]);
+	EXPECT_EQ(std::make_pair(request.legacyIniPath, request.destinationIniPath), fileSystem.Copies()[1]);
+	EXPECT_EQ(request.legacyIniPath, fileSystem.RecordText());
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::AlreadyMigrated, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_EQ(2u, fileSystem.copyCalls);
+	EXPECT_EQ(2u, fileSystem.Copies().size());
 }
 
 TEST(VirtualStoreMigration, ReportsFailedBackupWithoutCreatingDestination)
 {
 	FakeFileSystem fileSystem;
 	const auto request = MakeRequest();
-	fileSystem.existing[request.legacyIniPath] = true;
-	fileSystem.copyOutcomeByDestination[request.backupIniPath] = false;
+	fileSystem.Seed(request.legacyIniPath);
+	fileSystem.RejectCopyTo(request.backupIniPath);
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::Failed, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_FALSE(fileSystem.existing[request.destinationIniPath]);
-	EXPECT_FALSE(fileSystem.existing[request.backupIniPath]);
-	EXPECT_EQ(1u, fileSystem.copyCalls);
-	EXPECT_EQ(0u, fileSystem.recordCalls);
+	EXPECT_FALSE(fileSystem.Exists(request.destinationIniPath));
+	EXPECT_FALSE(fileSystem.Exists(request.backupIniPath));
+	EXPECT_EQ(1u, fileSystem.Copies().size());
+	EXPECT_EQ(0u, fileSystem.RecordCalls());
 }
 
 TEST(VirtualStoreMigration, KeepsBackupWhenDestinationCopyFails)
 {
 	FakeFileSystem fileSystem;
 	const auto request = MakeRequest();
-	fileSystem.existing[request.legacyIniPath] = true;
-	fileSystem.copyOutcomeByDestination[request.destinationIniPath] = false;
+	fileSystem.Seed(request.legacyIniPath);
+	fileSystem.RejectCopyTo(request.destinationIniPath);
 
 	EXPECT_EQ(platform::VirtualStoreMigrationResult::Failed, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_TRUE(fileSystem.existing[request.legacyIniPath]);
-	EXPECT_TRUE(fileSystem.existing[request.backupIniPath]);
-	EXPECT_FALSE(fileSystem.existing[request.destinationIniPath]);
-	EXPECT_EQ(2u, fileSystem.copyCalls);
-	EXPECT_EQ(0u, fileSystem.recordCalls);
+	EXPECT_TRUE(fileSystem.Exists(request.legacyIniPath));
+	EXPECT_TRUE(fileSystem.Exists(request.backupIniPath));
+	EXPECT_FALSE(fileSystem.Exists(request.destinationIniPath));
+	EXPECT_EQ(2u, fileSystem.Copies().size());
+	EXPECT_EQ(0u, fileSystem.RecordCalls());
 }
 
 TEST(VirtualStoreMigration, ReportsFailedRecordAfterNonOverwritingCopy)
 {
-	FakeFileSystem fileSystem;
-	const auto request = MakeRequest();
-	fileSystem.existing[request.legacyIniPath] = true;
-	fileSystem.recordSucceeds = false;
+	for (const auto outcome : { FakeFileSystem::RecordOutcome::Refusal, FakeFileSystem::RecordOutcome::Exception }) {
+		SCOPED_TRACE(static_cast<int>(outcome));
+		FakeFileSystem fileSystem;
+		const auto request = MakeRequest();
+		fileSystem.Seed(request.legacyIniPath);
+		fileSystem.SetRecordOutcome(outcome);
 
-	EXPECT_EQ(platform::VirtualStoreMigrationResult::Failed, platform::MigrateVirtualStoreIni(request, fileSystem));
-	EXPECT_TRUE(fileSystem.existing[request.legacyIniPath]);
-	EXPECT_TRUE(fileSystem.existing[request.destinationIniPath]);
-	EXPECT_TRUE(fileSystem.existing[request.backupIniPath]);
-	EXPECT_FALSE(fileSystem.existing[request.migrationRecordPath]);
-	EXPECT_EQ(2u, fileSystem.copyCalls);
-	EXPECT_EQ(1u, fileSystem.recordCalls);
+		EXPECT_EQ(platform::VirtualStoreMigrationResult::Failed, platform::MigrateVirtualStoreIni(request, fileSystem));
+		EXPECT_TRUE(fileSystem.Exists(request.legacyIniPath));
+		EXPECT_TRUE(fileSystem.Exists(request.destinationIniPath));
+		EXPECT_TRUE(fileSystem.Exists(request.backupIniPath));
+		EXPECT_FALSE(fileSystem.Exists(request.migrationRecordPath));
+		EXPECT_EQ(2u, fileSystem.Copies().size());
+		EXPECT_EQ(1u, fileSystem.RecordCalls());
+		EXPECT_EQ(platform::VirtualStoreMigrationResult::DestinationExists,
+			platform::MigrateVirtualStoreIni(request, fileSystem));
+		EXPECT_EQ(2u, fileSystem.Copies().size());
+		EXPECT_EQ(1u, fileSystem.RecordCalls());
+	}
 }

@@ -24,35 +24,35 @@ enum class RemoteSessionState { Disconnected, Connecting, Bootstrapping, Ready, 
 [[nodiscard]] bool IsRemoteWorkspaceValid(std::wstring_view workspace) noexcept;
 
 struct RemoteConnectionOptions {
-	RemoteKind kind = RemoteKind::Wsl;
-	std::wstring target;
-	std::wstring workspace;
+	RemoteKind kind{ RemoteKind::Wsl };
+	std::wstring target{};
+	std::wstring workspace{};
 };
 
 using RemoteObject = platform::serialization::JsoncValue::Object;
 
 struct RemoteSessionSnapshot {
-	RemoteSessionState state = RemoteSessionState::Disconnected;
-	std::uint64_t epoch = 0;
-	RemoteConnectionOptions options;
-	std::wstring canonicalPath;
-	std::wstring sessionId;
-	std::wstring errorCode;
-	std::wstring diagnostic;
-	RemoteObject hello;
-	RemoteObject folder;
+	RemoteSessionState state{ RemoteSessionState::Disconnected };
+	std::uint64_t epoch{};
+	RemoteConnectionOptions options{};
+	std::wstring canonicalPath{};
+	std::wstring sessionId{};
+	std::wstring errorCode{};
+	std::wstring diagnostic{};
+	RemoteObject hello{};
+	RemoteObject folder{};
 	//! This only describes the Windows transport. It cannot prove remote exit.
-	bool localCleanupConfirmed = true;
+	bool localCleanupConfirmed{ true };
 	//! Ready while browsing grants only list. It is not an open workspace.
-	bool browsing = false;
+	bool browsing{};
 };
 
 struct RemoteReply {
-	std::uint64_t epoch = 0;
-	std::uint64_t id = 0;
-	RemoteObject result;
-	std::wstring errorCode;
-	std::wstring message;
+	std::uint64_t epoch{};
+	std::uint64_t id{};
+	RemoteObject result{};
+	std::wstring errorCode{};
+	std::wstring message{};
 	[[nodiscard]] bool Succeeded() const noexcept { return errorCode.empty(); }
 };
 

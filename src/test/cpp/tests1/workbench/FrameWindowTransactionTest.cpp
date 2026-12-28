@@ -47,7 +47,9 @@ TEST(FrameWindowTransaction, SharesLayoutEpochWithoutAReadinessBarrier)
 		FrameWindowSurfaceId(EFrameWindowSurfaceRole::PrimarySideBar))
 		->hasLastGoodContent);
 
+	const auto beforeSiblings = transaction.Telemetry();
 	const auto remaining = transaction.CommitGdiBoundary();
+	EXPECT_EQ(1u, beforeSiblings.committedSurfaces);
 	ASSERT_EQ(2u, remaining.size());
 	EXPECT_EQ(2u, remaining[0].layoutEpoch);
 	EXPECT_EQ(2u, remaining[1].layoutEpoch);
@@ -100,14 +102,17 @@ TEST(FrameWindowTransaction, CapacityAndLifetimeReopenAreExplicit)
 	FrameWindowTransaction transaction(1);
 	const auto activity = Surface(
 		EFrameWindowSurfaceRole::ActivityBar, "workbench.parts.activitybar");
-	ASSERT_TRUE(transaction.OpenSurface(activity, 1).Accepted());
+	ASSERT_TRUE(transaction.OpenSurface(activity).Accepted());
 	EXPECT_EQ(EFrameWindowTransactionStatus::Full,
 		transaction.OpenSurface(Surface(
 			EFrameWindowSurfaceRole::Tabs, "workbench.parts.editor")).status);
 	ASSERT_TRUE(transaction.CloseSurface(activity.surfaceId).Accepted());
 	EXPECT_EQ(EFrameWindowTransactionStatus::Invalid,
-		transaction.OpenSurface(activity, 1).status);
-	EXPECT_TRUE(transaction.OpenSurface(activity, 2).Accepted());
+		transaction.OpenSurface(activity).status);
+	EXPECT_TRUE(transaction.OpenSurface({
+		.surfaceId = activity.surfaceId, .hostId = activity.hostId,
+		.visible = activity.visible, .surfaceLifetimeEpoch = 2,
+	}).Accepted());
 	EXPECT_EQ(2u, transaction.SurfaceSnapshot(activity.surfaceId)
 		->surfaceLifetimeEpoch);
 	EXPECT_TRUE(transaction.Close().Accepted());

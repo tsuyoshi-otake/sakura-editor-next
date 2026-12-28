@@ -54,7 +54,7 @@ private:
 	const CEditDoc*		m_pEditDoc;
 
 	//状態
-	bool	m_bRedrawRuler;		// ルーラー全体を描き直す時 = true      2002.02.25 Add By KK
+	bool	m_bRedrawRuler = true;		// ルーラー全体を描き直す時 = true      2002.02.25 Add By KK
 	int		m_nOldRulerDrawX = 0;	// 前回描画したルーラーのキャレット位置 2002.02.25 Add By KK  2007.08.26 kobake 名前変更
 	int		m_nOldRulerWidth = 0;	// 前回描画したルーラーのキャレット幅   2002.02.25 Add By KK  2007.08.26 kobake 名前変更
 

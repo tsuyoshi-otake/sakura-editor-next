@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <memory>
 #include "CEuc.h"
 #include "env/CommonSetting.h"
 
@@ -15,7 +16,6 @@ int CEuc::EucjpToUni( const char* pSrc, const int nSrcLen, wchar_t* pDst, bool* 
 {
 	const unsigned char *pr, *pr_end;
 	unsigned short *pw;
-	int nclen;
 	ECharSet echarset;
 	bool berror_tmp, berror=false;
 
@@ -30,39 +30,27 @@ int CEuc::EucjpToUni( const char* pSrc, const int nSrcLen, wchar_t* pDst, bool* 
 	pr_end = reinterpret_cast<const unsigned char*>(pSrc + nSrcLen);
 	pw = reinterpret_cast<unsigned short*>(pDst);
 
-	for( ; (nclen = CheckEucjpChar(reinterpret_cast<const char*>(pr), pr_end-pr, &echarset)) != 0; pr += nclen ){
+	while( CheckEucjpChar(reinterpret_cast<const char*>(pr), pr_end-pr, &echarset) != 0 ){
 		switch( echarset ){
 		case CHARSET_ASCII7:
-			// 保護コード
-			if( nclen != 1 ){
-				nclen = 1;
-			}
 			// 7-bit ASCII の変換
 			*pw = *pr;
 			++pw;
+			++pr;
 			break;
 		case CHARSET_JIS_HANKATA:
 		case CHARSET_JIS_ZENKAKU:
-			// 保護コード
-			if( echarset == CHARSET_JIS_HANKATA && nclen != 2 ){
-				nclen = 2;
-			}
-			if( echarset == CHARSET_JIS_ZENKAKU && nclen != 2 ){
-				nclen = 2;
-			}
 			// 全角文字・半角カタカナ文字の変換
 			pw += _EucjpToUni_char( pr, pw, echarset, &berror_tmp );
 			if( berror_tmp == true ){
 				berror = true;
 			}
+			pr += 2; // EUC-JP 半角カタカナと全角文字はどちらも2バイト
 			break;
-		default:// case CHARSET_BINARY:
-			// 保護コード
-			if( nclen != 1 ){
-				nclen = 1;
-			}
-			// 読み込みエラーになった文字を PUA に対応づける
-			pw += BinToText( pr, nclen, pw );
+		default: // CHARSET_BINARY
+			// 保護コード。未変換の1バイトだけを PUA に写し、次の文字は再判定する。
+			pw += BinToText(pr, 1, pw);
+			++pr;
 		}
 	}
 
@@ -85,7 +73,8 @@ EConvertResult CEuc::EUCToUnicode(const CMemory& cSrc, CNativeW* pDstMem)
 	const char* pSrc = reinterpret_cast<const char*>( cSrc.GetRawPtr() );
 
 	// 変換先バッファサイズとその確保
-	wchar_t* pDst = new (std::nothrow) wchar_t[nSrcLen];
+	std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nSrcLen] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -96,8 +85,6 @@ EConvertResult CEuc::EUCToUnicode(const CMemory& cSrc, CNativeW* pDstMem)
 	// pDstMem を更新
 	pDstMem->_GetMemory()->SetRawDataHoldBuffer( pDst, nDstLen*sizeof(wchar_t) );
 
-	// 後始末
-	delete [] pDst;
 
 	//$$ SJISを介しているので無駄にデータを失うかも？
 	// エラーを返すようにする。	2008/5/12 Uchi
@@ -170,7 +157,8 @@ EConvertResult CEuc::UnicodeToEUC(const CNativeW& cSrc, CMemory* pDstMem)
 	int nSrcLen = cSrc.GetStringLength();
 
 	// 必要なバッファサイズを調べてメモリを確保
-	char* pDst = new (std::nothrow) char[nSrcLen * 2];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[nSrcLen * 2] };
+	auto* const pDst = buffer.get();
 	if( pDst == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -180,9 +168,6 @@ EConvertResult CEuc::UnicodeToEUC(const CNativeW& cSrc, CMemory* pDstMem)
 
 	// pDstMem を更新
 	pDstMem->SetRawDataHoldBuffer( pDst, nDstLen );
-
-	// 後始末
-	delete [] pDst;
 
 	if( bError == false ){
 		return RESULT_COMPLETE;
@@ -196,7 +181,6 @@ EConvertResult CEuc::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR* p
 {
 	CNativeW		cCharBuffer;
 	EConvertResult	res;
-	int				i;
 	WCHAR*			pd; 
 	unsigned char*	ps; 
 	bool			bbinary=false;
@@ -224,7 +208,7 @@ EConvertResult CEuc::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR* p
 	ps = reinterpret_cast<unsigned char*>( cCharBuffer._GetMemory()->GetRawPtr() );
 	pd = pDst;
 	if( bbinary == false ){
-		for (i = cCharBuffer._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
+		for (int i = cCharBuffer._GetMemory()->GetRawLength(); i >0; i--, ps ++, pd += 2) {
 			auto_sprintf( pd, L"%02X", *ps);
 		}
 	}else{

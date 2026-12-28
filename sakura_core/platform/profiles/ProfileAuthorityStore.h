@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace platform::profiles {
 
@@ -55,24 +56,45 @@ enum class ProfileAuthorityStoreStatus : unsigned char {
 	UnexpectedFailure,
 };
 
-struct ProfileAuthorityResult {
-	ProfileAuthorityStoreStatus status = ProfileAuthorityStoreStatus::UnexpectedFailure;
-	ProfileAuthorityProfileId profileId;
-	std::uint64_t authorityGeneration = 0;
-	std::wstring diagnostic;
+//! A candidate is visible only to the pre-commit check. Its coordinates
+//! cannot be changed independently during lock-protected validation.
+class ProfileAuthorityCandidate final {
+public:
+	[[nodiscard]] const ProfileAuthorityProfileId& ProfileId() const noexcept { return m_id; }
+	[[nodiscard]] std::uint64_t AuthorityGeneration() const noexcept { return m_generation; }
+	[[nodiscard]] bool ExistingIdentity() const noexcept { return m_existing; }
 
-	[[nodiscard]] constexpr bool Succeeded() const noexcept
-	{
-		return status == ProfileAuthorityStoreStatus::Succeeded;
-	}
+private:
+	friend class ProfileAuthorityStore;
+	ProfileAuthorityCandidate(ProfileAuthorityProfileId id, std::uint64_t generation, bool existing)
+		: m_id(std::move(id)), m_generation(generation), m_existing(existing) {}
+
+	ProfileAuthorityProfileId m_id;
+	std::uint64_t m_generation;
+	bool m_existing;
 };
 
-//! Candidate identity fenced by the store's exclusive lock but not yet durable.
-//! A new identity may be committed only after durable dependants accept it.
-struct ProfileAuthorityCandidate {
-	ProfileAuthorityProfileId profileId;
-	std::uint64_t authorityGeneration = 0;
-	bool existingIdentity = false;
+//! Failed acquisitions never expose uncommitted coordinates. The owner only
+//! constructs a successful receipt after the replacement has completed.
+class ProfileAuthorityResult final {
+public:
+	[[nodiscard]] ProfileAuthorityStoreStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const ProfileAuthorityProfileId& ProfileId() const noexcept { return m_id; }
+	[[nodiscard]] std::uint64_t AuthorityGeneration() const noexcept { return m_generation; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == ProfileAuthorityStoreStatus::Succeeded; }
+
+private:
+	friend class ProfileAuthorityStore;
+	ProfileAuthorityResult(ProfileAuthorityProfileId id, std::uint64_t generation) noexcept
+		: m_status(ProfileAuthorityStoreStatus::Succeeded), m_id(std::move(id)), m_generation(generation) {}
+	ProfileAuthorityResult(ProfileAuthorityStoreStatus failure, std::wstring message) noexcept
+		: m_status(failure), m_diagnostic(std::move(message)) {}
+
+	ProfileAuthorityStoreStatus m_status;
+	ProfileAuthorityProfileId m_id;
+	std::uint64_t m_generation{};
+	std::wstring m_diagnostic;
 };
 
 //! Runs while the authority store still owns its exclusive lock. Returning false
@@ -122,9 +144,9 @@ public:
 //! new profile and receives a new opaque ID.
 class ProfileAuthorityStore final {
 public:
-	explicit ProfileAuthorityStore(
-		std::filesystem::path profileDirectory,
-		std::shared_ptr<IProfileAuthorityStoreBackend> backend = {});
+	explicit ProfileAuthorityStore(std::filesystem::path profileDirectory)
+		: ProfileAuthorityStore(std::move(profileDirectory), CreateWin32ProfileAuthorityStoreBackend()) {}
+	ProfileAuthorityStore(std::filesystem::path profileDirectory, std::shared_ptr<IProfileAuthorityStoreBackend> backend);
 	~ProfileAuthorityStore() = default;
 	ProfileAuthorityStore(const ProfileAuthorityStore&) = delete;
 	ProfileAuthorityStore& operator=(const ProfileAuthorityStore&) = delete;
@@ -133,10 +155,15 @@ public:
 	//! generation before returning it. The optional check runs under the authority
 	//! lock after the candidate is complete but before it is written. The caller
 	//! must publish or use the returned generation only after this method succeeds.
-	[[nodiscard]] ProfileAuthorityResult Acquire(std::wstring_view legacyProfileAlias = {},
-		ProfileAuthorityPreCommitCheck preCommitCheck = {});
+	[[nodiscard]] ProfileAuthorityResult Acquire(std::wstring_view legacyProfileAlias = {})
+	{
+		return Acquire(legacyProfileAlias, {});
+	}
+	[[nodiscard]] ProfileAuthorityResult Acquire(std::wstring_view legacyProfileAlias,
+		ProfileAuthorityPreCommitCheck preCommitCheck);
 
 private:
+	[[nodiscard]] static ProfileAuthorityResult Failure(ProfileAuthorityStoreStatus status);
 	std::filesystem::path m_profileDirectory;
 	std::shared_ptr<IProfileAuthorityStoreBackend> m_backend;
 };

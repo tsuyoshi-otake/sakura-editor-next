@@ -20,7 +20,7 @@
 #include "print/CPrintPreview.h"
 #include "macro/CSMacroMgr.h"
 #include "CEditApp.h"
-#include "agent/CGrepAgent.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "recent/CMRUFile.h"
 #include "recent/CMRUFolder.h"
 #include "util/string_ex2.h"
@@ -32,7 +32,8 @@
 
 CEditWnd* CSakuraEnvironment::GetMainWindow()
 {
-	return CEditWnd::getInstance();
+	const auto* const doc = GetDocument();
+	return doc ? doc->FindEditorWindow() : nullptr;
 }
 
 enum EExpParamName
@@ -52,7 +53,7 @@ static SExpParamName SExpParamNameTable[] = {
 	{L"profile", 7},
 	{nullptr, 0}
 };
-wchar_t* ExParam_LongName( wchar_t* q, wchar_t* q_max, EExpParamName eLongParam );
+wchar_t* ExParam_LongName( wchar_t* q, const wchar_t* q_max, EExpParamName eLongParam );
 
 /*!	$xの展開
 
@@ -94,8 +95,12 @@ wchar_t* ExParam_LongName( wchar_t* q, wchar_t* q_max, EExpParamName eLongParam 
 */
 void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszBuffer, int nBufferLen)
 {
-	const CEditDoc* pcDoc = CEditDoc::GetInstance(0); //###
+	const auto* const pcDoc = GetDocument();
+	// Configuration and profile expansions also run without a live editor.
+	const bool hasDocumentPath = pcDoc && pcDoc->m_cDocFile.GetFilePathClass().IsValidPath();
 
+	auto* const frame = pcDoc ? pcDoc->FindEditorWindow() : nullptr;
+	const auto window = frame ? frame->GetHwnd() : nullptr;
 	// Apr. 03, 2003 genta 固定文字列をまとめる
 	const std::wstring	PRINT_PREVIEW_ONLY		= LS( STR_PREVIEW_ONLY );	//L"(印刷プレビューでのみ使用できます)";
 	const auto			PRINT_PREVIEW_ONLY_LEN	= int(PRINT_PREVIEW_ONLY.length());
@@ -105,17 +110,18 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 	//	and its siblings, not only to $n, which keeps its own meaning for a
 	//	caption that wants the number alone.
 	const std::wstring	NO_TITLE				= GetUntitledDocumentName(
-		EditNode::GetSafeId( GetMainWindow() != nullptr
-			? CAppNodeManager::getInstance()->GetEditNode( GetMainWindow()->GetHwnd() )
+		EditNode::GetSafeId( frame != nullptr
+			? CAppNodeManager::getInstance()->GetEditNode( window )
 			: nullptr ) );
 	const auto			NO_TITLE_LEN			= int(NO_TITLE.length());
 	const std::wstring	NOT_SAVED				= LS( STR_NOT_SAVED );	//L"(保存されていません)";
 	const auto			NOT_SAVED_LEN			= int(NOT_SAVED.length());
 
 	const wchar_t *p, *r;	//	p：目的のバッファ。r：作業用のポインタ。
-	wchar_t *q, *q_max;
+	wchar_t* q = pszBuffer;
+	const wchar_t* const q_max = pszBuffer + nBufferLen;
 
-	for( p = pszSource, q = pszBuffer, q_max = pszBuffer + nBufferLen; *p != '\0' && q < q_max;){
+	for( p = pszSource; *p != '\0' && q < q_max;){
 		if( *p != '$' ){
 			*q++ = *p++;
 			continue;
@@ -129,7 +135,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			++p;
 			break;
 		case L'F':	//	開いているファイルの名前（フルパス）
-			if ( !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if ( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 				++p;
 			} 
@@ -143,7 +149,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			// Oct. 28, 2001 genta
 			//	ファイル名のみを渡すバージョン
 			//	ポインタを末尾に
-			if ( ! pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if ( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 				++p;
 			} 
@@ -156,7 +162,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			break;
 		case L'g':	//	開いているファイルの名前（拡張子を除くファイル名のみ）
 			//	From Here Sep. 16, 2002 genta
-			if ( ! pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if ( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 				++p;
 			} 
@@ -181,7 +187,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			//	To Here Sep. 16, 2002 genta
 		case L'/':	//	開いているファイルの名前（フルパス。パスの区切りが/）
 			// Oct. 28, 2001 genta
-			if ( !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if ( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 				++p;
 			} 
@@ -198,7 +204,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			break;
 		//	From Here 2003/06/21 Moca
 		case L'N':	//	開いているファイルの名前(簡易表示)
-			if( !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 				++p;
 			}
@@ -207,7 +213,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 				NONCLIENTMETRICS met;
 				met.cbSize = CCSIZEOF_STRUCT(NONCLIENTMETRICS, lfMessageFont);
 				::SystemParametersInfo(SPI_GETNONCLIENTMETRICS, met.cbSize, &met, 0);
-				CDCFont dcFont(met.lfCaptionFont, GetMainWindow()->GetHwnd());
+				CDCFont dcFont(met.lfCaptionFont, window);
 				CFileNameManager::getInstance()->GetTransformFileNameFast( pcDoc->m_cDocFile.GetFilePath(), szText, 1023, dcFont.GetHDC(), true );
 				q = wcs_pushW( q, q_max - q, szText);
 				++p;
@@ -215,16 +221,11 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			break;
 		//	To Here 2003/06/21 Moca
 		case L'n':
-			if( !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
-				if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode ){
-				}else if( CAppMode::getInstance()->IsDebugMode() ){
-				}else{
-					WCHAR szText[10];
-					const EditNode* node = CAppNodeManager::getInstance()->GetEditNode( GetMainWindow()->GetHwnd() );
-					if( node && 0 < node->m_nId ){
-						_swprintf( szText, L"%d", node->m_nId );
-						q = wcs_pushW( q, q_max - q, szText );
-					}
+			if( pcDoc && !hasDocumentPath && !pcDoc->IsGrepMode() && !CAppMode::getInstance()->IsDebugMode() ){
+				const EditNode* node = CAppNodeManager::getInstance()->GetEditNode( window );
+				if( node && 0 < node->GetId() ){
+					const auto number = std::to_wstring(node->GetId());
+					q = wcs_pushW(q, q_max - q, number.c_str());
 				}
 			}
 			++p;
@@ -233,8 +234,8 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			{
 				//	VS Code shows the opened folder's own name, never its path, and
 				//	shows nothing at all when no folder is open.
-				const std::wstring rootName = GetMainWindow() != nullptr
-					? GetMainWindow()->GetWorkspaceRootName() : std::wstring();
+				const std::wstring rootName = frame != nullptr
+					? frame->GetWorkspaceRootName() : std::wstring();
 				if( !rootName.empty() ){
 					q = wcs_pushW( q, q_max - q, rootName.c_str() );
 				}
@@ -242,7 +243,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			}
 			break;
 		case L'E':	// 開いているファイルのあるフォルダーの名前(簡易表示)	2012/12/2 Uchi
-			if( !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 			}
 			else {
@@ -267,14 +268,14 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 				NONCLIENTMETRICS met;
 				met.cbSize = CCSIZEOF_STRUCT(NONCLIENTMETRICS, lfMessageFont);
 				::SystemParametersInfo(SPI_GETNONCLIENTMETRICS, met.cbSize, &met, 0);
-				CDCFont dcFont(met.lfCaptionFont, GetMainWindow()->GetHwnd());
+				CDCFont dcFont(met.lfCaptionFont, window);
 				CFileNameManager::getInstance()->GetTransformFileNameFast( buff, szText, int(std::size(szText))-1, dcFont.GetHDC(), true );
 				q = wcs_pushW( q, q_max - q, szText);
 			}
 			++p;
 			break;
 		case L'e':	// 開いているファイルのあるフォルダーの名前		2012/12/2 Uchi
-			if( !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
+			if( !hasDocumentPath ){
 				q = wcs_pushW( q, q_max - q, NO_TITLE.c_str(), NO_TITLE_LEN );
 			}
 			else {
@@ -294,64 +295,55 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			break;
 		//	From Here Jan. 15, 2002 hor
 		case L'B':	// タイプ別設定の名前			2013/03/28 Uchi
-			{
+			if (pcDoc) {
 				const STypeConfig&	sTypeCongig = pcDoc->m_cDocType.GetDocumentAttribute();
-				if (sTypeCongig.m_nIdx > 0) {	// 基本は表示しない
-					q = wcs_pushW( q, q_max - q, sTypeCongig.m_szTypeName);
-				}
-				++p;
-			}
-			break;
-		case L'b':	// 開いているファイルの拡張子	2013/03/28 Uchi
-			if ( pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
-				//	ポインタを末尾に
-				const wchar_t	*dot_position, *end_of_path;
-				r = pcDoc->m_cDocFile.GetFileName();
-				end_of_path = dot_position = r + wcslen( r );
-				//	後ろから.を探す
-				while (--dot_position >= r && *dot_position != L'.')
-					;
-				//	.を発見(拡張子有り)
-				if (*dot_position == L'.') {
-					q = wcs_pushW( q, q_max - q, dot_position +1, end_of_path - dot_position -1 );
+				if (sTypeCongig.Index() > 0) {	// 基本は表示しない
+					q = wcs_pushW( q, q_max - q, sTypeCongig.Name());
 				}
 			}
 			++p;
 			break;
-		case L'Q':	// 印刷ページ設定の名前			2013/03/28 Uchi
-			{
-				PRINTSETTING*	ps = &GetDllShareData().m_PrintSettingArr[
-					 pcDoc->m_cDocType.GetDocumentAttribute().m_nCurrentPrintSetting];
-				q = wcs_pushW( q, q_max - q, ps->m_szPrintSettingName);
-				++p;
+		case L'b':	// 開いているファイルの拡張子	2013/03/28 Uchi
+			if ( hasDocumentPath ){
+				const wchar_t* dot = std::wcsrchr(pcDoc->m_cDocFile.GetFileName(), L'.');
+				if (dot) q = wcs_pushW(q, q_max - q, dot + 1);
 			}
+			++p;
+			break;
+		case L'Q':	// 印刷ページ設定の名前			2013/03/28 Uchi
+			if (pcDoc) {
+				const auto index = pcDoc->m_cDocType.GetDocumentAttribute().PrintSetting();
+				const auto name = legacy::shareddata::RequireSharedDataCapabilities().Settings().PrintSettingName(index);
+				q = wcs_pushW(q, q_max - q, name.c_str());
+			}
+			++p;
 			break;
 		case L'C':	//	現在選択中のテキスト
-			{
+			if (frame) {
 				CNativeW cmemCurText;
-				GetMainWindow()->GetActiveView().GetCurrentTextForSearch( cmemCurText );
+				frame->GetActiveView().GetCurrentTextForSearch( cmemCurText );
 
 				q = wcs_pushW( q, q_max - q, cmemCurText.GetStringPtr(), cmemCurText.GetStringLength());
-				++p;
 			}
+			++p;
 		//	To Here Jan. 15, 2002 hor
 			break;
 		//	From Here 2002/12/04 Moca
 		case L'x':	//	現在の物理桁位置(先頭からのバイト数1開始)
-			{
+			if (frame) {
 				wchar_t szText[11];
-				_itow( GetMainWindow()->GetActiveView().GetCaret().GetCaretLogicPos().x + 1, szText, 10 );
+				_itow( frame->GetActiveView().GetCaret().GetCaretLogicPos().x + 1, szText, 10 );
 				q = wcs_pushW( q, q_max - q, szText);
-				++p;
 			}
+			++p;
 			break;
 		case L'y':	//	現在の物理行位置(1開始)
-			{
+			if (frame) {
 				wchar_t szText[11];
-				_itow( GetMainWindow()->GetActiveView().GetCaret().GetCaretLogicPos().y + 1, szText, 10 );
+				_itow( frame->GetActiveView().GetCaret().GetCaretLogicPos().y + 1, szText, 10 );
 				q = wcs_pushW( q, q_max - q, szText);
-				++p;
 			}
+			++p;
 			break;
 		//	To Here 2002/12/04 Moca
 		case L'd':	//	共通設定の日付書式
@@ -376,10 +368,9 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			break;
 		case L'p':	//	現在のページ
 			{
-				CEditWnd*	pcEditWnd = GetMainWindow();	//	Sep. 10, 2002 genta
-				if (pcEditWnd->m_pPrintPreview){
+				if (frame && frame->m_pPrintPreview){
 					wchar_t szText[1024];
-					_itow(pcEditWnd->m_pPrintPreview->GetCurPageNum() + 1, szText, 10);
+					_itow(frame->m_pPrintPreview->GetCurPageNum() + 1, szText, 10);
 					q = wcs_pushW( q, q_max - q, szText, wcslen(szText));
 					++p;
 				}
@@ -391,10 +382,9 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			break;
 		case L'P':	//	総ページ
 			{
-				CEditWnd*	pcEditWnd = GetMainWindow();	//	Sep. 10, 2002 genta
-				if (pcEditWnd->m_pPrintPreview){
+				if (frame && frame->m_pPrintPreview){
 					wchar_t szText[1024];
-					_itow(pcEditWnd->m_pPrintPreview->GetAllPageNum(), szText, 10);
+					_itow(frame->m_pPrintPreview->GetAllPageNum(), szText, 10);
 					q = wcs_pushW( q, q_max - q, szText);
 					++p;
 				}
@@ -405,7 +395,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			}
 			break;
 		case L'D':	//	タイムスタンプ
-			if (!pcDoc->m_cDocFile.IsFileTimeZero()){
+			if (pcDoc && !pcDoc->m_cDocFile.IsFileTimeZero()){
 				WCHAR szText[1024];
 				CFormatManager().MyGetDateFormat(
 					pcDoc->m_cDocFile.GetFileSysTime(),
@@ -421,7 +411,7 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			}
 			break;
 		case L'T':	//	タイムスタンプ
-			if (!pcDoc->m_cDocFile.IsFileTimeZero()){
+			if (pcDoc && !pcDoc->m_cDocFile.IsFileTimeZero()){
 				WCHAR szText[1024];
 				CFormatManager().MyGetTimeFormat(
 					pcDoc->m_cDocFile.GetFileSysTime(),
@@ -458,9 +448,10 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			//	中身はSetParentCaption()より移植
 			{
 				CNativeW	cmemDes;
-				// m_szGrepKey → cmemDes
-				LimitStringLengthW( CAppMode::getInstance()->m_szGrepKey, wcslen( CAppMode::getInstance()->m_szGrepKey ), (q_max - q > 32 ? 32 : q_max - q - 3), cmemDes );
-				if( (int)wcslen( CAppMode::getInstance()->m_szGrepKey ) > cmemDes.GetStringLength() ){
+				const auto* key = CAppMode::getInstance()->GetGrepKey();
+				const auto length = static_cast<int>(wcslen(key));
+				LimitStringLengthW(key, length, (q_max - q > 32 ? 32 : q_max - q - 3), cmemDes);
+				if (length > cmemDes.GetStringLength()) {
 					cmemDes.AppendString(L"...");
 				}
 				q = wcs_pushW( q, q_max - q, cmemDes.GetStringPtr(), cmemDes.GetStringLength());
@@ -487,8 +478,9 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 			//	現在実行しているマクロファイルパスの取得
 			{
 				// 実行中マクロのインデックス番号 (INVALID_MACRO_IDX:無効 / STAND_KEYMACRO:標準マクロ)
-				CSMacroMgr* pcSMacroMgr = CEditApp::getInstance()->GetMacroManager();
-				switch( pcSMacroMgr->GetCurrentIdx() ){
+				const CSMacroMgr* const pcSMacroMgr = CEditApp::getInstance()->GetMacroManager();
+				const auto index = pcSMacroMgr->GetCurrentIdx();
+				switch( index ){
 				case INVALID_MACRO_IDX:
 					break;
 				case TEMP_KEYMACRO:
@@ -496,14 +488,14 @@ void CSakuraEnvironment::ExpandParameter(const wchar_t* pszSource, wchar_t* pszB
 					break;
 				case STAND_KEYMACRO:
 					{
-						WCHAR* pszMacroFilePath = GetDllShareData().m_Common.m_sMacro.m_szKeyMacroFileName;
-						q = wcs_pushW( q, q_max - q, pszMacroFilePath );
+						const auto path = legacy::shareddata::RequireSharedDataCapabilities().Macro().KeyMacroFileName();
+						q = wcs_pushW(q, q_max - q, path.c_str());
 					}
 					break;
 				default:
 					{
 						WCHAR szMacroFilePath[_MAX_PATH * 2];
-						int n = CShareData::getInstance()->GetMacroFilename( pcSMacroMgr->GetCurrentIdx(), szMacroFilePath, int(std::size(szMacroFilePath)) );
+						int n = CShareData::getInstance()->GetMacroFilename( index, szMacroFilePath, int(std::size(szMacroFilePath)) );
 						if ( 0 < n ){
 							q = wcs_pushW( q, q_max - q, szMacroFilePath );
 						}
@@ -637,21 +629,21 @@ const wchar_t* CSakuraEnvironment::_ExParam_SkipCond(const wchar_t* pszSource, i
 */
 int CSakuraEnvironment::_ExParam_Evaluate( const wchar_t* pCond )
 {
-	const CEditDoc* pcDoc = CEditDoc::GetInstance(0); //###
+	const auto* const pcDoc = GetDocument();
 
 	switch( *pCond ){
 	case L'R': // $R ビューモードおよび読み取り専用属性
 		if( CAppMode::getInstance()->IsViewMode() ){
 			return 0; // ビューモード
 		}
-		else if( !CEditDoc::GetInstance(0)->m_cDocLocker.IsDocWritable() ){
+		else if( pcDoc && !pcDoc->m_cDocLocker.IsDocWritable() ){
 			return 1; // 上書き禁止
 		}
 		else{
 			return 2; // 上記以外
 		}
 	case L'w': // $w Grepモード/Output Mode
-		if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode ){
+		if( pcDoc && pcDoc->IsGrepMode() ){
 			return 0;
 		}else if( CAppMode::getInstance()->IsDebugMode() ){
 			return 1;
@@ -660,21 +652,22 @@ int CSakuraEnvironment::_ExParam_Evaluate( const wchar_t* pCond )
 		}
 	case L'M': // $M キーボードマクロの記録中
 		{
-		if( legacy::shareddata::win32::IsMacroRecordingOwnedBy(std::bit_cast<std::uintptr_t>(CEditWnd::getInstance()->GetHwnd())) ){ /* ウィンドウ */
+		const auto* const frame = pcDoc ? pcDoc->FindEditorWindow() : nullptr;
+		if (frame && legacy::shareddata::win32::IsMacroRecordingOwnedBy(std::bit_cast<std::uintptr_t>(frame->GetHwnd()))) {
 			return 0;
 		}else {
 			return 1;
 		}
 		}
 	case L'U': // $U 更新
-		if( pcDoc->m_cDocEditor.IsModified()){
+		if( pcDoc && pcDoc->m_cDocEditor.IsModified()){
 			return 0;
 		}
 		else {
 			return 1;
 		}
 	case L'N': // $N 新規/(無題)		2012/12/2 Uchi
-		if (!pcDoc->m_cDocFile.GetFilePathClass().IsValidPath()) {
+		if (!pcDoc || !pcDoc->m_cDocFile.GetFilePathClass().IsValidPath()) {
 			return 0;
 		}
 		else {
@@ -689,7 +682,7 @@ int CSakuraEnvironment::_ExParam_Evaluate( const wchar_t* pCond )
 			return 1;
 		}
 	case L'I': // $I アイコン化されているか
-		if( ::IsIconic( CEditWnd::getInstance()->GetHwnd() )){
+		if (const auto* const frame = GetMainWindow(); frame && ::IsIconic(frame->GetHwnd())) {
 			return 0;
 		} else {
  			return 1;
@@ -701,7 +694,7 @@ int CSakuraEnvironment::_ExParam_Evaluate( const wchar_t* pCond )
 }
 
 /*! 長い名前の設定 */
-wchar_t* ExParam_LongName( wchar_t* q, wchar_t* q_max, EExpParamName eLongParam )
+wchar_t* ExParam_LongName( wchar_t* q, const wchar_t* q_max, EExpParamName eLongParam )
 {
 	switch( eLongParam ){
 	case EExpParamName_profile:
@@ -717,69 +710,77 @@ wchar_t* ExParam_LongName( wchar_t* q, wchar_t* q_max, EExpParamName eLongParam 
 	return q;
 }
 
-/*!	@brief 初期フォルダー取得
+namespace {
+// The control process has a settings mapping but no document or edit window.
+// Copy the choice before probing folders or expanding path meta-characters.
+class InitialDirectory final : private env::ShareDataClient {
+public:
+	InitialDirectory()
+		: m_mode(m_pShareData->CommonSettings().m_sEdit.m_eOpenDialogDir),
+		  m_selected(m_pShareData->EditCommonSettings().m_sEdit.m_OpenDialogSelDir) {}
 
-	@param bControlProcess [in] trueのときはOPENDIALOGDIR_CUR->OPENDIALOGDIR_MRUに変更
-	@return 初期フォルダー
-*/
+	std::optional<std::wstring> ForUntitled() const
+	{
+		if (m_mode == OPENDIALOGDIR_MRU) return RecentFolder();
+		if (m_mode == OPENDIALOGDIR_SEL) return SelectedFolder();
+		return std::nullopt;
+	}
+
+	std::wstring ForDialog(bool controlProcess) const
+	{
+		switch (m_mode) {
+		case OPENDIALOGDIR_SEL:
+			return SelectedFolder();
+		case OPENDIALOGDIR_CUR:
+			if (!controlProcess) break;
+			// Tray commands have no meaningful document directory.
+			[[fallthrough]];
+		case OPENDIALOGDIR_MRU:
+			if (auto recent = RecentFolder()) return *recent;
+			break;
+		default:
+			throw std::out_of_range(std::format("Invalid eOpenDialogDir value({})", int(m_mode)));
+		}
+		wchar_t current[_MAX_PATH]{};
+		const auto length = ::GetCurrentDirectoryW(static_cast<DWORD>(std::size(current)), current);
+		return length && length < std::size(current) ? current : L"";
+	}
+
+private:
+	static std::optional<std::wstring> RecentFolder()
+	{
+		const CMRUFolder recent;
+		for (const auto path : recent.GetPathList()) {
+			const auto attributes = ::GetFileAttributesW(path);
+			if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) return path;
+		}
+		return std::nullopt;
+	}
+
+	std::wstring SelectedFolder() const
+	{
+		wchar_t selected[_MAX_PATH]{};
+		CFileNameManager::ExpandMetaToFolder(m_selected, selected, static_cast<int>(std::size(selected)));
+		return selected;
+	}
+
+	const EOpenDialogDir m_mode;
+	const SFilePath m_selected;
+};
+} // namespace
+
+std::optional<std::wstring> CSakuraEnvironment::GetUntitledDirectory()
+{
+	return InitialDirectory{}.ForUntitled();
+}
+
 std::wstring CSakuraEnvironment::GetDlgInitialDir(bool bControlProcess)
 {
-	CEditDoc* pcDoc = CEditDoc::GetInstance(0); //######
-	if( pcDoc && pcDoc->m_cDocFile.GetFilePathClass().IsValidPath() ){
-		return pcDoc->m_cDocFile.GetFilePathClass().GetDirPath();
+	const auto* const doc = GetDocument();
+	if (doc && doc->m_cDocFile.GetFilePathClass().IsValidPath()) {
+		return doc->m_cDocFile.GetFilePathClass().GetDirPath();
 	}
-
-	EOpenDialogDir eOpenDialogDir = GetDllShareData().m_Common.m_sEdit.m_eOpenDialogDir;
-	if( bControlProcess && eOpenDialogDir == OPENDIALOGDIR_CUR ){
-		eOpenDialogDir = OPENDIALOGDIR_MRU;
-	}
-
-	switch( eOpenDialogDir ){
-	case OPENDIALOGDIR_CUR:
-		{
-			// 2002.10.25 Moca
-			WCHAR szCurDir[_MAX_PATH];
-			int nCurDir = ::GetCurrentDirectory( int(std::size(szCurDir)), szCurDir );
-			if( 0 == nCurDir || _MAX_PATH < nCurDir ){
-				return L"";
-			}
-			else{
-				return szCurDir;
-			}
-		}
-		break;
-	case OPENDIALOGDIR_MRU:
-		{
-			const CMRUFolder cMRU;
-			std::vector<LPCWSTR> vMRU = cMRU.GetPathList();
-			int nCount = cMRU.Length();
-			for( int i = 0; i < nCount ; i++ ){
-				DWORD attr = GetFileAttributes( vMRU[i] );
-				if( ( attr != -1 ) && ( attr & FILE_ATTRIBUTE_DIRECTORY ) != 0 ){
-					return vMRU[i];
-				}
-			}
-
-			WCHAR szCurDir[_MAX_PATH];
-			int nCurDir = ::GetCurrentDirectory( int(std::size(szCurDir)), szCurDir );
-			if( 0 == nCurDir || _MAX_PATH < nCurDir ){
-				return L"";
-			}
-			else{
-				return szCurDir;
-			}
-		}
-		break;
-	case OPENDIALOGDIR_SEL:
-		{
-			WCHAR szSelDir[_MAX_PATH];
-			CFileNameManager::ExpandMetaToFolder( GetDllShareData().m_Common.m_sEdit.m_OpenDialogSelDir, szSelDir, int(std::size(szSelDir)) );
-			return szSelDir;
-		}
-		break;
-	default:
-		throw std::out_of_range(std::format("Invalid eOpenDialogDir value({})", int(eOpenDialogDir)));
-	}
+	return InitialDirectory{}.ForDialog(bControlProcess);
 }
 
 void CSakuraEnvironment::ResolvePath(WCHAR* pszPath)
@@ -810,7 +811,7 @@ void CSakuraEnvironment::ResolvePath(WCHAR* pszPath)
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /* 指定ウィンドウが、編集ウィンドウのフレームウィンドウかどうか調べる */
-BOOL IsSakuraMainWindow( HWND hWnd )
+BOOL IsSakuraMainWindow( cxx::WindowMessage::Handle hWnd )
 {
 	WCHAR	szClassName[64];
 	if( hWnd == nullptr ){	// 2007.06.20 ryoji 条件追加

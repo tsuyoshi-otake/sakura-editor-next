@@ -15,8 +15,8 @@
 TEST(WorkbenchSettings, MigratesLegacyOutlineExactlyOnce)
 {
 	CommonSetting_OutLine outline{};
-	outline.m_bOutlineDockDisp = TRUE;
-	outline.m_cxOutlineDockRight = 384;
+	OutlineDockEditor(outline).Show(TRUE);
+	OutlineDockEditor(outline).Resize(DOCKSIDE_RIGHT, 384, 0);
 
 	CommonSetting_Workbench workbench{};
 	workbench.m_bRightPanelVisible = FALSE;
@@ -28,8 +28,8 @@ TEST(WorkbenchSettings, MigratesLegacyOutlineExactlyOnce)
 	EXPECT_EQ(384, workbench.m_nRightPanelExtent96);
 	EXPECT_TRUE(workbench.m_bOutlineMigrationComplete);
 
-	outline.m_bOutlineDockDisp = FALSE;
-	outline.m_cxOutlineDockRight = 640;
+	OutlineDockEditor(outline).Show(FALSE);
+	OutlineDockEditor(outline).Resize(DOCKSIDE_RIGHT, 640, 0);
 	EXPECT_FALSE(MigrateOutlineToWorkbench(outline, workbench));
 	EXPECT_TRUE(workbench.m_bRightPanelVisible);
 	EXPECT_EQ(384, workbench.m_nRightPanelExtent96);
@@ -38,9 +38,9 @@ TEST(WorkbenchSettings, MigratesLegacyOutlineExactlyOnce)
 TEST(WorkbenchSettings, UsesLegacyFloatingOutlineWidthWhenUndocked)
 {
 	CommonSetting_OutLine outline{};
-	outline.m_bOutlineDockDisp = TRUE;
-	outline.m_cxOutlineDockRight = 0;
-	outline.m_widthOutlineWindow = 312;
+	OutlineDockEditor(outline).Show(TRUE);
+	OutlineDockEditor(outline).Resize(DOCKSIDE_RIGHT, 0, 0);
+	outline.SaveFloatingBounds(0, 0, 312, 0);
 
 	CommonSetting_Workbench workbench{};
 	workbench.m_nRightPanelExtent96 = 260;
@@ -58,8 +58,8 @@ TEST(WorkbenchSettings, PreservesLegacyPhysicalWidthAcrossDpiMigration)
 		std::tuple<unsigned int, int, int>{192, 384, 192},
 	}) {
 		CommonSetting_OutLine outline{};
-		outline.m_bOutlineDockDisp = TRUE;
-		outline.m_cxOutlineDockRight = legacyPixels;
+		OutlineDockEditor(outline).Show(TRUE);
+		OutlineDockEditor(outline).Resize(DOCKSIDE_RIGHT, legacyPixels, 0);
 
 		CommonSetting_Workbench workbench{};
 		workbench.m_nRightPanelExtent96 = 260;
@@ -75,8 +75,8 @@ TEST(WorkbenchSettings, PreservesLegacyPhysicalWidthAcrossDpiMigration)
 TEST(WorkbenchSettings, Uses96DpiWhenTheMigrationSourceDpiIsUnavailable)
 {
 	CommonSetting_OutLine outline{};
-	outline.m_bOutlineDockDisp = TRUE;
-	outline.m_cxOutlineDockRight = 384;
+	OutlineDockEditor(outline).Show(TRUE);
+	OutlineDockEditor(outline).Resize(DOCKSIDE_RIGHT, 384, 0);
 
 	CommonSetting_Workbench workbench{};
 	workbench.m_nRightPanelExtent96 = 260;

@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -56,15 +57,15 @@ using GitMessagePresenter = std::function<void(std::wstring_view message)>;
 	Deliberately HWND-free: the orchestration below is the behavior worth
 	testing, and it must not require a window to exercise.
 */
-struct GitBranchCommandContext {
-	GitCommandInvoker run;
-	GitQuickPickPresenter quickPick;
-	GitQuickPickAsyncPresenter quickPickAsync;
-	GitInputBoxPresenter inputBox;
-	GitInputBoxAsyncPresenter inputBoxAsync;
-	GitMessagePresenter message;
+struct GitBranchCommandContext final {
+	const GitCommandInvoker run;
+	const GitQuickPickPresenter quickPick;
+	const GitQuickPickAsyncPresenter quickPickAsync;
+	const GitInputBoxPresenter inputBox;
+	const GitInputBoxAsyncPresenter inputBoxAsync;
+	const GitMessagePresenter message;
 	//! Optional localization callback for Quick Pick labels and prompts.
-	GitRefTextResolver text;
+	const GitRefTextResolver text;
 };
 
 enum class EGitBranchCommandStatus {
@@ -75,13 +76,24 @@ enum class EGitBranchCommandStatus {
 	Failed,
 };
 
-struct GitBranchCommandResult {
-	EGitBranchCommandStatus status = EGitBranchCommandStatus::Failed;
-	//! Empty unless `status` is `Failed`.
-	std::wstring message;
+class GitBranchCommandResult final {
+public:
+	GitBranchCommandResult() = default;
+	GitBranchCommandResult(EGitBranchCommandStatus status, std::wstring message)
+		: m_status(status), m_message(std::move(message)) {}
 
-	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitBranchCommandStatus::Succeeded; }
-	[[nodiscard]] bool operator==(const GitBranchCommandResult&) const = default;
+	[[nodiscard]] EGitBranchCommandStatus Status() const noexcept { return m_status; }
+	//! Empty unless `Status()` is `Failed`.
+	[[nodiscard]] const std::wstring& Message() const noexcept { return m_message; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == EGitBranchCommandStatus::Succeeded; }
+	[[nodiscard]] bool operator==(const GitBranchCommandResult& other) const noexcept
+	{
+		return m_status == other.m_status && m_message == other.m_message;
+	}
+
+private:
+	EGitBranchCommandStatus m_status = EGitBranchCommandStatus::Failed;
+	std::wstring m_message;
 };
 
 using GitBranchCommandCompletion = std::function<void(GitBranchCommandResult)>;

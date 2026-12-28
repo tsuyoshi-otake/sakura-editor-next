@@ -2,6 +2,9 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
 #include "senp/github/GhLogResource.h"
+#include <algorithm>
+#include <iterator>
+#include <stdexcept>
 
 #include <memory>
 
@@ -42,26 +45,29 @@ public:
 		m_timeout = timeout;
 		m_outputLimit = output;
 		m_errorLimit = error;
-		for (const auto& chunk : m_chunks) {
-			if (!observer->OnOutput(EBoundedProcessStream::StandardOutput, chunk)) {
-				return { EBoundedProcessStatus::ObserverRejected, -1, {}, {} };
-			}
+		if (!std::ranges::all_of(m_chunks, [&observer](const auto& chunk) {
+				return observer->OnOutput(EBoundedProcessStream::StandardOutput, chunk);
+			})) {
+			return { EBoundedProcessStatus::ObserverRejected, -1, {}, {} };
 		}
+		if (m_throwAfterOutput) throw std::runtime_error("transfer interrupted");
 		if (!m_error.empty()) {
 			(void)observer->OnOutput(EBoundedProcessStream::StandardError, m_error);
 		}
 		return { m_status, m_status == EBoundedProcessStatus::Succeeded ? 0 : 1, {}, m_error };
 	}
 	void Revoke() noexcept override {}
-	void Set(const EBoundedProcessStatus status, std::vector<std::string> chunks,
-		std::string error = {})
+	void Set(const EBoundedProcessStatus status, const std::vector<std::string>& chunks,
+		const std::string& error = {})
 	{
 		m_status = status;
 		m_chunks.clear();
-		for (const auto& chunk : chunks) m_chunks.push_back(Bytes(chunk));
+		std::ranges::transform(chunks, std::back_inserter(m_chunks),
+			[](const auto& chunk) { return Bytes(chunk); });
 		m_error = Bytes(error);
 	}
-	void SetRepeated(const std::size_t count, std::string chunk)
+	void ThrowAfterOutput() noexcept { m_throwAfterOutput = true; }
+	void SetRepeated(const std::size_t count, const std::string& chunk)
 	{
 		m_status = EBoundedProcessStatus::Succeeded;
 		m_chunks.assign(count, Bytes(chunk));
@@ -75,6 +81,7 @@ private:
 	std::vector<std::vector<std::uint8_t>> m_chunks;
 	std::vector<std::uint8_t> m_error;
 	EBoundedProcessStatus m_status{ EBoundedProcessStatus::Succeeded };
+	bool m_throwAfterOutput{};
 	std::uint32_t m_timeout{};
 	std::size_t m_outputLimit{}, m_errorLimit{};
 };
@@ -105,9 +112,9 @@ public:
 	}
 };
 
-TextResourceScope Scope()
+TextResourceScope Scope(std::int64_t account = 1)
 {
-	return { "profile-1", "publisher.extension", std::string(64, 'a'), "grant-1", 1, 1, 1, 1 };
+	return { "profile-1", "publisher.extension", std::string(64, 'a'), "grant-1", 1, 1, account, 1 };
 }
 
 class Fixture final {
@@ -155,9 +162,9 @@ TEST(GhLogResource, StreamsOnlyStdoutIntoACompleteResourceThroughTheFixedCommand
 	ASSERT_EQ(GhLogResourceStatus::Succeeded, result.Status());
 	EXPECT_EQ(23U, result.AcceptedBytes());
 	const auto read = fixture.Store().Read(Scope(), result.Handle(), 0, 1024);
-	EXPECT_EQ(TextResourceState::Complete, read.state);
-	EXPECT_EQ(TextResourceEnd::Complete, read.end);
-	EXPECT_EQ("first line\nsecond line\n", read.bytes);
+	EXPECT_EQ(TextResourceState::Complete, read.State());
+	EXPECT_EQ(TextResourceEnd::Complete, read.End());
+	EXPECT_EQ("first line\nsecond line\n", read.Bytes());
 	EXPECT_EQ((std::vector<std::wstring>{ L"api", L"--hostname", L"github.com", L"--method", L"GET",
 		L"--header", L"X-GitHub-Api-Version: 2022-11-28",
 		L"repos/owner/repo/actions/jobs/42/logs" }), fixture.CredentialValue().Arguments());
@@ -174,9 +181,26 @@ TEST(GhLogResource, AFailedTransferKeepsItsAcceptedPrefixAsExplicitPartialConten
 	const auto result = fixture.Logs().Download(account, fixture.Probe(), Scope(), Request(), nullptr);
 	EXPECT_EQ(GhLogResourceStatus::UnavailableOrNotFound, result.Status());
 	const auto read = fixture.Store().Read(Scope(), result.Handle(), 0, 1024);
-	EXPECT_EQ(TextResourceState::Partial, read.state);
-	EXPECT_EQ(TextResourceEnd::Failed, read.end);
-	EXPECT_EQ("accepted prefix\n", read.bytes);
+	EXPECT_EQ(TextResourceState::Partial, read.State());
+	EXPECT_EQ(TextResourceEnd::Failed, read.End());
+	EXPECT_EQ("accepted prefix\n", read.Bytes());
+}
+
+TEST(GhLogResource, ProducerExceptionReportsTheCommittedPrefixAndTerminatesTheResource)
+{
+	Fixture fixture;
+	fixture.CredentialValue().Set(EBoundedProcessStatus::Succeeded, { "one", "two" });
+	fixture.CredentialValue().ThrowAfterOutput();
+	auto account = fixture.Account();
+	const auto result = fixture.Logs().Download(account, fixture.Probe(), Scope(), Request(), nullptr);
+	EXPECT_EQ(GhLogResourceStatus::Failed, result.Status());
+	EXPECT_EQ(6u, result.AcceptedBytes());
+	const auto read = fixture.Store().Read(Scope(), result.Handle(), 0, 1024);
+	EXPECT_EQ(TextResourceState::Partial, read.State());
+	EXPECT_EQ(TextResourceEnd::Failed, read.End());
+	EXPECT_EQ(result.AcceptedBytes(), read.Length());
+	EXPECT_EQ(TextResourceResult::Terminal,
+		fixture.Store().Finish(Scope(), result.Handle(), TextResourceEnd::Complete));
 }
 
 TEST(GhLogResource, CancellationAndTimeoutAreDistinctTerminalResources)
@@ -190,8 +214,8 @@ TEST(GhLogResource, CancellationAndTimeoutAreDistinctTerminalResources)
 		const auto result = fixture.Logs().Download(account, fixture.Probe(), Scope(), Request(), nullptr);
 		EXPECT_EQ(expected, result.Status());
 		const auto read = fixture.Store().Read(Scope(), result.Handle(), 0, 1024);
-		EXPECT_EQ(TextResourceState::Partial, read.state);
-		EXPECT_EQ(end, read.end);
+		EXPECT_EQ(TextResourceState::Partial, read.State());
+		EXPECT_EQ(end, read.End());
 	}
 }
 
@@ -205,20 +229,19 @@ TEST(GhLogResource, ResourceLimitStopsTheProducerAndPreservesExactlyTheBoundedPr
 	EXPECT_EQ(GhLogResourceStatus::LimitExceeded, result.Status());
 	EXPECT_EQ(SenpTextResourceStore::kResourceBytes, result.AcceptedBytes());
 	const auto read = fixture.Store().Read(Scope(), result.Handle(), SenpTextResourceStore::kResourceBytes, 1);
-	EXPECT_EQ(TextResourceState::Partial, read.state);
-	EXPECT_EQ(TextResourceEnd::LimitExceeded, read.end);
-	EXPECT_EQ(SenpTextResourceStore::kResourceBytes, read.length);
+	EXPECT_EQ(TextResourceState::Partial, read.State());
+	EXPECT_EQ(TextResourceEnd::LimitExceeded, read.End());
+	EXPECT_EQ(SenpTextResourceStore::kResourceBytes, read.Length());
 }
 
 TEST(GhLogResource, InvalidIdentityGenerationAndJobInputsCreateNoResourceOrProcess)
 {
 	Fixture fixture;
 	auto account = fixture.Account();
-	auto scope = Scope();
-	scope.accountGeneration = 2;
+	auto scope = Scope(2);
 	EXPECT_EQ(GhLogResourceStatus::InvalidRequest,
 		fixture.Logs().Download(account, fixture.Probe(), scope, Request(), nullptr).Status());
-	scope.accountGeneration = 1;
+	scope = Scope();
 	EXPECT_EQ(GhLogResourceStatus::InvalidRequest,
 		fixture.Logs().Download(account, fixture.Probe(), scope,
 			GhJobLogRequest(L"other.example", L"owner", L"repo", 42), nullptr).Status());

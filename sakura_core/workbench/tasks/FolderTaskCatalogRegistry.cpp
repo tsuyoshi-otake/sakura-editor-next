@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/tasks/FolderTaskCatalogRegistry.h"
 
@@ -30,7 +31,7 @@ std::uint64_t EffectiveGeneration(
 	const config::WorkspaceContextSnapshot& workspace,
 	const workspace::WorkspaceArtifactDocumentServiceSnapshot& artifacts) noexcept
 {
-	return (std::max)(workspace.generation, artifacts.generation);
+	return (std::max)(workspace.Generation(), artifacts.generation);
 }
 
 } // namespace
@@ -38,129 +39,150 @@ std::uint64_t EffectiveGeneration(
 TaskCommandSelection SelectTaskCommandCandidates(
 	std::vector<FolderTaskCatalogSnapshot> folders, std::wstring_view group)
 {
-	TaskCommandSelection selection;
+	std::vector<TaskConfigurationDefinition> candidates;
 	std::set<std::wstring> sources;
 	bool defaultsOnly = false;
 	for (auto& folder : folders) {
-		auto& catalog = folder.catalog;
+		auto catalog = std::move(folder).Catalog();
 		// Several folders can select the very same workspace-file fallback.
-		if (catalog.stopped || !catalog.sourceUri
-			|| !sources.insert(platform::uri::UriIdentityService::MakeComparisonKey(*catalog.sourceUri)).second) continue;
-		for (auto& task : catalog.definitions) {
+		if (catalog.Stopped() || !catalog.SourceUri()
+			|| !sources.insert(platform::uri::UriIdentityService::MakeComparisonKey(*catalog.SourceUri())).second) continue;
+		for (auto& task : std::move(catalog).Definitions()) {
 			if (!task.IsRunnable()) continue;
 			if (!group.empty()) {
-				if (!task.group || task.group->id != group) continue;
-				if (defaultsOnly && !task.group->isDefault) continue;
-				if (!defaultsOnly && task.group->isDefault) {
-					selection.candidates.clear();
+				if (!task.Group() || task.Group()->Id() != group) continue;
+				if (defaultsOnly && !task.Group()->IsDefault()) continue;
+				if (!defaultsOnly && task.Group()->IsDefault()) {
+					candidates.clear();
 					defaultsOnly = true;
 				}
 			}
-			selection.candidates.push_back(std::move(task));
+			candidates.push_back(std::move(task));
 		}
 	}
-	selection.runDirectly = selection.candidates.size() == 1 && (group.empty() || defaultsOnly);
-	return selection;
+	const bool runDirectly = candidates.size() == 1 && (group.empty() || defaultsOnly);
+	return { std::move(candidates), runDirectly };
+}
+
+TaskConfigurationCatalogResult CFolderTaskCatalogRegistry::Slot::Load(
+	const workspace::TasksDocumentSnapshot& selected)
+{
+	if (!selected.document) return { ETaskConfigurationCatalogStatus::Cleared, {} };
+	auto identity = platform::uri::UriIdentityService::MakeComparisonKey(selected.document->resource);
+	if (identity.empty()) {
+		return { ETaskConfigurationCatalogStatus::InvalidArtifact, "selected tasks document identity is invalid" };
+	}
+	const auto applied = m_catalog.Apply(selected);
+	if (applied.Succeeded()) {
+		m_identity = std::move(identity);
+		m_generation = selected.document->generation;
+		m_revision = selected.document->revision;
+	}
+	return applied;
+}
+
+bool CFolderTaskCatalogRegistry::Slot::SameSelection(const Slot& other) const noexcept
+{
+	// The canonical folder identity is already the map key. Equivalent URI
+	// spellings do not change the topology or the selected source fence.
+	return m_identity == other.m_identity && m_generation == other.m_generation && m_revision == other.m_revision;
 }
 
 FolderTaskCatalogRegistryResult CFolderTaskCatalogRegistry::Reconcile(
 	const config::WorkspaceContextSnapshot& context,
 	const workspace::CWorkspaceArtifactDocumentService& artifacts)
 {
-	{
-		std::lock_guard lock(m_mutex);
-		if (m_stopped) return Failure(EFolderTaskCatalogRegistryStatus::Stopped, "folder task catalog registry is stopped");
+	if (m_registry.Read([](const Registry& registry) { return registry.stopped; })) {
+		return Failure(EFolderTaskCatalogRegistryStatus::Stopped, "folder task catalog registry is stopped");
 	}
 
-	try {
-		std::vector<std::pair<std::wstring, platform::uri::Uri>> folders;
-		std::set<std::wstring, std::less<>> folderIdentities;
-		if (context.kind != config::EWorkspaceKind::Empty) {
-			if (context.folders.size() > kMaximumWorkspaceFolders) {
-				return Failure(EFolderTaskCatalogRegistryStatus::TooManyFolders, "workspace folder limit exceeded");
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> FolderTaskCatalogRegistryResult {
+		try {
+			std::vector<std::pair<std::wstring, platform::uri::Uri>> folders;
+			if (context.Kind() != config::EWorkspaceKind::Empty) {
+				if (context.Folders().size() > kMaximumWorkspaceFolders) {
+					return Failure(EFolderTaskCatalogRegistryStatus::TooManyFolders, "workspace folder limit exceeded");
+				}
+				folders.reserve(context.Folders().size());
+				std::set<std::wstring, std::less<>> folderIdentities;
+				for (const auto& folder : context.Folders()) {
+					const auto identity = platform::uri::UriIdentityService::MakeComparisonKey(folder.uri);
+					if (identity.empty()) return Failure(EFolderTaskCatalogRegistryStatus::InvalidFolder, "workspace folder identity is invalid");
+					if (!folderIdentities.emplace(identity).second) {
+						return Failure(EFolderTaskCatalogRegistryStatus::DuplicateFolder, "workspace contains duplicate folder identities");
+					}
+					folders.emplace_back(identity, folder.uri);
+				}
 			}
-			folders.reserve(context.folders.size());
-			for (const auto& folder : context.folders) {
-				const auto identity = platform::uri::UriIdentityService::MakeComparisonKey(folder.uri);
-				if (identity.empty()) return Failure(EFolderTaskCatalogRegistryStatus::InvalidFolder, "workspace folder identity is invalid");
-				if (!folderIdentities.emplace(identity).second) {
+
+			std::vector<platform::uri::Uri> folderUris;
+			folderUris.reserve(folders.size());
+			for (const auto& [identity, folderUri] : folders) {
+				static_cast<void>(identity);
+				folderUris.push_back(folderUri);
+			}
+			const auto batch = artifacts.TasksForFolders(folderUris);
+			if (!batch.Succeeded() || batch.documents.size() != folders.size()) {
+				return Failure(EFolderTaskCatalogRegistryStatus::CatalogRejected, "tasks batch snapshot was not accepted");
+			}
+
+			Slots nextSlots;
+			for (std::size_t index = 0; index < folders.size(); ++index) {
+				const auto& [identity, folderUri] = folders[index];
+				const auto [slot, inserted] = nextSlots.try_emplace(identity, folderUri);
+				if (!inserted) {
 					return Failure(EFolderTaskCatalogRegistryStatus::DuplicateFolder, "workspace contains duplicate folder identities");
 				}
-				folders.emplace_back(identity, folder.uri);
-			}
-		}
-
-		std::vector<platform::uri::Uri> folderUris;
-		folderUris.reserve(folders.size());
-		for (const auto& [identity, folderUri] : folders) {
-			static_cast<void>(identity);
-			folderUris.push_back(folderUri);
-		}
-		const auto batch = artifacts.TasksForFolders(folderUris);
-		if (!batch.Succeeded() || batch.documents.size() != folders.size()) {
-			return Failure(EFolderTaskCatalogRegistryStatus::CatalogRejected, "tasks batch snapshot was not accepted");
-		}
-
-		std::map<std::wstring, Slot, std::less<>> nextSlots;
-		for (std::size_t index = 0; index < folders.size(); ++index) {
-			const auto& [identity, folderUri] = folders[index];
-			Slot slot {
-				.folderUri = folderUri,
-				.catalog = std::make_unique<CTaskConfigurationCatalog>(),
-			};
-			const auto& selected = batch.documents[index];
-			if (selected.document) {
-				slot.selectionIdentity = platform::uri::UriIdentityService::MakeComparisonKey(selected.document->resource);
-				slot.selectionGeneration = selected.document->generation;
-				slot.selectionRevision = selected.document->revision;
-				if (slot.selectionIdentity.empty()) {
-					return Failure(EFolderTaskCatalogRegistryStatus::CatalogRejected, "selected tasks document identity is invalid");
-				}
-				const auto applied = slot.catalog->Apply(selected);
+				const auto applied = slot->second.Load(batch.documents[index]);
 				if (!applied.Succeeded()) {
 					return { EFolderTaskCatalogRegistryStatus::CatalogRejected, applied.diagnostic };
 				}
 			}
-			if (!nextSlots.emplace(identity, std::move(slot)).second) {
-				return Failure(EFolderTaskCatalogRegistryStatus::DuplicateFolder, "workspace contains duplicate folder identities");
-			}
-		}
 
-		const auto effectiveGeneration = EffectiveGeneration(context, batch.service);
-		std::lock_guard lock(m_mutex);
-		if (m_stopped) return Failure(EFolderTaskCatalogRegistryStatus::Stopped, "folder task catalog registry is stopped");
-		if (m_generation == effectiveGeneration && IsEquivalent(m_slots, nextSlots)) {
-			return { EFolderTaskCatalogRegistryStatus::NoChange, {} };
+			const auto effectiveGeneration = EffectiveGeneration(context, batch.service);
+			// Publish every slot and its generation together. The old catalogs
+			// are released from nextSlots after the transaction has ended.
+			return m_registry.Write([&](Registry& registry) -> FolderTaskCatalogRegistryResult {
+				if (registry.stopped) return Failure(EFolderTaskCatalogRegistryStatus::Stopped, "folder task catalog registry is stopped");
+				if (registry.generation == effectiveGeneration && IsEquivalent(registry.slots, nextSlots)) {
+					return { EFolderTaskCatalogRegistryStatus::NoChange, {} };
+				}
+				registry.generation = effectiveGeneration;
+				++registry.revision;
+				registry.slots.swap(nextSlots);
+				return { EFolderTaskCatalogRegistryStatus::Applied, {} };
+			});
+		} catch (const std::exception& exception) {
+			return { EFolderTaskCatalogRegistryStatus::Exception, exception.what() };
 		}
-		m_generation = effectiveGeneration;
-		++m_revision;
-		m_slots = std::move(nextSlots);
-		return { EFolderTaskCatalogRegistryStatus::Applied, {} };
-	} catch (const std::exception& exception) {
-		return { EFolderTaskCatalogRegistryStatus::Exception, exception.what() };
-	} catch (...) {
+	}, [&]() -> FolderTaskCatalogRegistryResult {
 		return Failure(EFolderTaskCatalogRegistryStatus::Exception, "unknown folder task catalog registry failure");
-	}
+	});
 }
 
 FolderTaskCatalogRegistryResult CFolderTaskCatalogRegistry::Stop() noexcept
 {
-	std::lock_guard lock(m_mutex);
-	if (m_stopped) return Failure(EFolderTaskCatalogRegistryStatus::Stopped, "folder task catalog registry is stopped");
-	m_stopped = true;
-	for (auto& [identity, slot] : m_slots) {
-		static_cast<void>(identity);
-		static_cast<void>(slot.catalog->Stop());
-	}
-	m_slots.clear();
-	++m_revision;
-	return { EFolderTaskCatalogRegistryStatus::Applied, "folder task catalog registry stopped" };
+	return m_registry.Write([](Registry& registry) -> FolderTaskCatalogRegistryResult {
+		if (registry.stopped) return Failure(EFolderTaskCatalogRegistryStatus::Stopped, "folder task catalog registry is stopped");
+		registry.stopped = true;
+		for (auto& entry : registry.slots) {
+			entry.second.Stop();
+		}
+		registry.slots.clear();
+		++registry.revision;
+		return { EFolderTaskCatalogRegistryStatus::Applied, "folder task catalog registry stopped" };
+	});
 }
 
 FolderTaskCatalogRegistrySnapshot CFolderTaskCatalogRegistry::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	return SnapshotLocked();
+	return m_registry.Read([](const Registry& registry) {
+		std::vector<FolderTaskCatalogSnapshot> folders;
+		folders.reserve(registry.slots.size());
+		for (const auto& entry : registry.slots) folders.push_back(entry.second.Snapshot());
+		return FolderTaskCatalogRegistrySnapshot{
+			registry.generation, registry.revision, registry.stopped, std::move(folders) };
+	});
 }
 
 std::optional<FolderTaskCatalogSnapshot> CFolderTaskCatalogRegistry::SnapshotForFolder(
@@ -168,42 +190,20 @@ std::optional<FolderTaskCatalogSnapshot> CFolderTaskCatalogRegistry::SnapshotFor
 {
 	const auto identity = platform::uri::UriIdentityService::MakeComparisonKey(folderUri);
 	if (identity.empty()) return std::nullopt;
-	std::lock_guard lock(m_mutex);
-	const auto found = m_slots.find(identity);
-	if (found == m_slots.end()) return std::nullopt;
-	return FolderTaskCatalogSnapshot { found->second.folderUri, found->second.catalog->Snapshot() };
+	return m_registry.Read([&](const Registry& registry) -> std::optional<FolderTaskCatalogSnapshot> {
+		const auto found = registry.slots.find(identity);
+		if (found == registry.slots.end()) return std::nullopt;
+		return found->second.Snapshot();
+	});
 }
 
-bool CFolderTaskCatalogRegistry::IsEquivalent(
-	const std::map<std::wstring, Slot, std::less<>>& left,
-	const std::map<std::wstring, Slot, std::less<>>& right) noexcept
+bool CFolderTaskCatalogRegistry::IsEquivalent(const Slots& left, const Slots& right) noexcept
 {
-	if (left.size() != right.size()) return false;
-	for (const auto& [identity, leftSlot] : left) {
-		const auto found = right.find(identity);
-		if (found == right.end()) return false;
-		const auto& rightSlot = found->second;
-		// URI text is deliberately excluded: equivalent canonical folder identity
-		// is not a topology change.  Selection metadata is the public catalog fence.
-		if (leftSlot.selectionIdentity != rightSlot.selectionIdentity
-			|| leftSlot.selectionGeneration != rightSlot.selectionGeneration
-			|| leftSlot.selectionRevision != rightSlot.selectionRevision) return false;
-	}
-	return true;
-}
-
-FolderTaskCatalogRegistrySnapshot CFolderTaskCatalogRegistry::SnapshotLocked() const
-{
-	FolderTaskCatalogRegistrySnapshot snapshot;
-	snapshot.generation = m_generation;
-	snapshot.revision = m_revision;
-	snapshot.stopped = m_stopped;
-	snapshot.folders.reserve(m_slots.size());
-	for (const auto& [identity, slot] : m_slots) {
-		static_cast<void>(identity);
-		snapshot.folders.push_back({ slot.folderUri, slot.catalog->Snapshot() });
-	}
-	return snapshot;
+	// Both maps have the same canonical ordering. Compare each slot once.
+	return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(),
+		[](const auto& a, const auto& b) {
+			return a.first == b.first && a.second.SameSelection(b.second);
+		});
 }
 
 } // namespace workbench::tasks

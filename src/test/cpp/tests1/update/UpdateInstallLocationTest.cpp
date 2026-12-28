@@ -69,8 +69,8 @@ TEST(UpdateInstallLocation, AnExecutableBesideAnUninstallerResolvesToSetupInItsO
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, std::nullopt, fileExists, Always(false));
 
-	EXPECT_EQ(EUpdateType::Setup, target.type);
-	EXPECT_EQ(executablePath.parent_path().wstring(), target.installDirectory);
+	EXPECT_EQ(EUpdateType::Setup, target.Type());
+	EXPECT_EQ(executablePath.parent_path().wstring(), target.InstallDirectory());
 }
 
 TEST(UpdateInstallLocation, TheUninstallerBesideTheExecutableWinsOverADifferentRecordedInstallLocation)
@@ -82,9 +82,9 @@ TEST(UpdateInstallLocation, TheUninstallerBesideTheExecutableWinsOverADifferentR
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, installedLocation, fileExists, Always(true));
 
-	EXPECT_EQ(EUpdateType::Setup, target.type);
-	EXPECT_EQ(executablePath.parent_path().wstring(), target.installDirectory);
-	EXPECT_NE(*installedLocation, target.installDirectory);
+	EXPECT_EQ(EUpdateType::Setup, target.Type());
+	EXPECT_EQ(executablePath.parent_path().wstring(), target.InstallDirectory());
+	EXPECT_NE(*installedLocation, target.InstallDirectory());
 }
 
 TEST(UpdateInstallLocation, NoUninstallerBesideTheExecutablePlusARecordedLocationThatExistsResolvesToSetupThere)
@@ -95,8 +95,8 @@ TEST(UpdateInstallLocation, NoUninstallerBesideTheExecutablePlusARecordedLocatio
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, installedLocation, Always(false), Always(true));
 
-	EXPECT_EQ(EUpdateType::Setup, target.type);
-	EXPECT_EQ(*installedLocation, target.installDirectory);
+	EXPECT_EQ(EUpdateType::Setup, target.Type());
+	EXPECT_EQ(*installedLocation, target.InstallDirectory());
 }
 
 TEST(UpdateInstallLocation, TheRecordedInstallLocationKeepsItsExactFormTrailingBackslashIncluded)
@@ -107,10 +107,10 @@ TEST(UpdateInstallLocation, TheRecordedInstallLocationKeepsItsExactFormTrailingB
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, installedLocation, Always(false), Always(true));
 
-	EXPECT_EQ(EUpdateType::Setup, target.type);
-	EXPECT_EQ(*installedLocation, target.installDirectory);
-	ASSERT_FALSE(target.installDirectory.empty());
-	EXPECT_EQ(L'\\', target.installDirectory.back());
+	EXPECT_EQ(EUpdateType::Setup, target.Type());
+	EXPECT_EQ(*installedLocation, target.InstallDirectory());
+	ASSERT_FALSE(target.InstallDirectory().empty());
+	EXPECT_EQ(L'\\', target.InstallDirectory().back());
 }
 
 TEST(UpdateInstallLocation, NoUninstallerAndNoRecordedLocationResolvesToArchiveWithAnEmptyInstallDirectory)
@@ -120,8 +120,8 @@ TEST(UpdateInstallLocation, NoUninstallerAndNoRecordedLocationResolvesToArchiveW
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, std::nullopt, Always(false), Always(false));
 
-	EXPECT_EQ(EUpdateType::Archive, target.type);
-	EXPECT_TRUE(target.installDirectory.empty());
+	EXPECT_EQ(EUpdateType::Archive, target.Type());
+	EXPECT_TRUE(target.InstallDirectory().empty());
 }
 
 TEST(UpdateInstallLocation, NoUninstallerAndARecordedLocationWhoseDirectoryNoLongerExistsResolvesToArchive)
@@ -132,7 +132,7 @@ TEST(UpdateInstallLocation, NoUninstallerAndARecordedLocationWhoseDirectoryNoLon
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, installedLocation, Always(false), Always(false));
 
-	EXPECT_EQ(EUpdateType::Archive, target.type);
+	EXPECT_EQ(EUpdateType::Archive, target.Type());
 }
 
 TEST(UpdateInstallLocation, AnEmptyRecordedInstallLocationStringResolvesToArchive)
@@ -143,8 +143,8 @@ TEST(UpdateInstallLocation, AnEmptyRecordedInstallLocationStringResolvesToArchiv
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, installedLocation, Always(false), Always(true));
 
-	EXPECT_EQ(EUpdateType::Archive, target.type);
-	EXPECT_TRUE(target.installDirectory.empty());
+	EXPECT_EQ(EUpdateType::Archive, target.Type());
+	EXPECT_TRUE(target.InstallDirectory().empty());
 }
 
 TEST(UpdateInstallLocation, AnEmptyExecutablePathResolvesToArchiveAndIsNeverSeenAsAnInnoSetupInstall)
@@ -156,8 +156,8 @@ TEST(UpdateInstallLocation, AnEmptyExecutablePathResolvesToArchiveAndIsNeverSeen
 	const UpdateInstallTarget target =
 		ResolveInstallTarget(executablePath, std::nullopt, Always(true), Always(true));
 
-	EXPECT_EQ(EUpdateType::Archive, target.type);
-	EXPECT_TRUE(target.installDirectory.empty());
+	EXPECT_EQ(EUpdateType::Archive, target.Type());
+	EXPECT_TRUE(target.InstallDirectory().empty());
 }
 
 TEST(UpdateInstallLocation, AnEmptyPredicateIsTreatedAsNoAndToleratedWithoutCrashing)
@@ -169,12 +169,12 @@ TEST(UpdateInstallLocation, AnEmptyPredicateIsTreatedAsNoAndToleratedWithoutCras
 
 	const UpdateInstallTarget resolvedWithoutLocation =
 		ResolveInstallTarget(executablePath, std::nullopt, emptyPredicate, emptyPredicate);
-	EXPECT_EQ(EUpdateType::Archive, resolvedWithoutLocation.type);
+	EXPECT_EQ(EUpdateType::Archive, resolvedWithoutLocation.Type());
 
 	const std::optional<std::wstring> installedLocation = LR"(C:\Program Files\Sakura Editor NEXT)";
 	const UpdateInstallTarget resolvedWithLocation =
 		ResolveInstallTarget(executablePath, installedLocation, emptyPredicate, emptyPredicate);
-	EXPECT_EQ(EUpdateType::Archive, resolvedWithLocation.type);
+	EXPECT_EQ(EUpdateType::Archive, resolvedWithLocation.Type());
 }
 
 TEST(UpdateInstallLocation, TheUninstallerProbeQueriesExactlyTheExecutableDirectoryJoinedWithUnins000Exe)

@@ -38,10 +38,11 @@ inline constexpr std::uint32_t kAgentSessionViewStateSchemaVersion = 1;
 //! order they were added; one identity is never both pinned and archived.
 struct AgentSessionViewState final {
 	std::size_t displayCount{ kDefaultAgentSessionDisplayCount };
-	std::vector<std::wstring> pinned;
-	std::vector<std::wstring> archived;
+	std::vector<std::wstring> pinned{};
+	std::vector<std::wstring> archived{};
 
-	[[nodiscard]] bool operator==(const AgentSessionViewState&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionViewState&, const AgentSessionViewState&) noexcept = default;
 };
 
 [[nodiscard]] bool IsAgentSessionPinned(const AgentSessionViewState& state, std::wstring_view identity) noexcept;
@@ -86,10 +87,11 @@ enum class EAgentSessionCommand : std::uint8_t {
 struct AgentSessionMenuItem final {
 	EAgentSessionCommand command{ EAgentSessionCommand::Resume };
 	std::size_t displayCount{};	//! ShowCount only
-	bool checked = false;	//! ShowCount only: the current count
-	bool separatorBefore = false;
+	bool checked{};	//! ShowCount only: the current count
+	bool separatorBefore{};
 
-	[[nodiscard]] bool operator==(const AgentSessionMenuItem&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionMenuItem&, const AgentSessionMenuItem&) noexcept = default;
 };
 
 //! Devin has no rename command or flag, so its rows offer no Rename.

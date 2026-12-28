@@ -5,19 +5,31 @@
 #include "senp/SenpEffectProtocol.h"
 #include "markdown/MarkdownParser.h"
 #include "workbench/editor/SenpReadonlyWorkbench.h"
+#include <utility>
 
 namespace workbench::editor {
 
 enum class SenpDocumentState : std::uint8_t { Dormant, Loading, Ready, Failed, Expired, Closed };
 enum class SenpDocumentResult : std::uint8_t { Accepted, Stale, Invalid, Unsupported, Closed };
 struct SenpDocumentTransition final {
-	SenpDocumentResult result{ SenpDocumentResult::Invalid };
-	//! Composition must cancel this subscriber; the broker retains physical cleanup.
-	std::optional<senp::effect::OperationContext> retired;
+	SenpDocumentTransition() = default;
+	SenpDocumentTransition(SenpDocumentResult status, std::optional<senp::effect::OperationContext> retired = {})
+		: result(status), m_retired(std::move(retired)) {}
+	const SenpDocumentResult result{ SenpDocumentResult::Invalid };
+	//! Composition must cancel this subscriber. The broker retains physical cleanup.
+	[[nodiscard]] const auto& Retired() const noexcept { return m_retired; }
+private:
+	std::optional<senp::effect::OperationContext> m_retired;
 };
 struct SenpPreparedDocument final {
-	SenpDocumentResult result{ SenpDocumentResult::Invalid };
-	markdown::Document document;
+	SenpPreparedDocument() = default;
+	SenpPreparedDocument(SenpDocumentResult status, markdown::Document value)
+		: result(status), m_document(std::move(value)) {}
+	const SenpDocumentResult result{ SenpDocumentResult::Invalid };
+	[[nodiscard]] const markdown::Document& Document() const & noexcept { return m_document; }
+	[[nodiscard]] markdown::Document TakeDocument() && { return std::move(m_document); }
+private:
+	markdown::Document m_document;
 };
 class SenpStructuredSectionRange final {
 public:

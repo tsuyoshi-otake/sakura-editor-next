@@ -7,12 +7,15 @@
 
 #include <sakura/request/RequestService.h>
 #include <sakura/request/HttpDate.h>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <cwctype>
 #include <limits>
+#include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace platform::request {
@@ -20,11 +23,10 @@ namespace {
 
 std::wstring ToLowerAscii(std::wstring_view text)
 {
-	std::wstring result;
-	result.reserve(text.size());
-	for (const wchar_t character : text) {
-		result.push_back(character >= L'A' && character <= L'Z' ? character - L'A' + L'a' : character);
-	}
+	std::wstring result(text);
+	std::ranges::transform(result, result.begin(), [](wchar_t character) {
+		return character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character;
+	});
 	return result;
 }
 
@@ -35,12 +37,11 @@ bool HeaderNameEquals(std::wstring_view name, std::wstring_view expected)
 
 std::optional<std::wstring_view> FindHeader(const std::vector<HttpHeader>& headers, std::wstring_view name)
 {
-	for (const auto& header : headers) {
-		if (HeaderNameEquals(header.name, name)) {
-			return header.value;
-		}
-	}
-	return std::nullopt;
+	const auto found = std::ranges::find_if(headers, [name](const HttpHeader& header) {
+		return HeaderNameEquals(header.Name(), name);
+	});
+	if (found == headers.end()) return std::nullopt;
+	return found->Value();
 }
 
 bool IsIdempotent(std::wstring_view method)
@@ -55,20 +56,17 @@ bool IsRedirect(int statusCode) noexcept
 	return statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308;
 }
 
-bool StartsWithIgnoreCase(std::wstring_view value, std::wstring_view prefix)
-{
-	return value.size() >= prefix.size() && ToLowerAscii(value.substr(0, prefix.size())) == ToLowerAscii(prefix);
-}
-
-struct UrlParts {
-	std::wstring scheme;
-	std::wstring authority;
-	std::wstring pathAndQuery;
+struct UrlParts final {
+	UrlParts(std::wstring_view parsedScheme, std::wstring_view parsedAuthority, std::wstring path)
+		: scheme(parsedScheme), authority(parsedAuthority), pathAndQuery(std::move(path)) {}
+	const std::wstring scheme;
+	const std::wstring authority;
+	const std::wstring pathAndQuery;
 };
 
-bool IsAsciiControlOrSpace(wchar_t character) noexcept
+bool IsForbiddenUrlCharacter(wchar_t character) noexcept
 {
-	return character <= 0x20 || character == 0x7f;
+	return character <= 0x20 || character == 0x7f || character == L'\\';
 }
 
 bool IsValidPort(std::wstring_view port) noexcept
@@ -86,9 +84,7 @@ bool IsValidPort(std::wstring_view port) noexcept
 bool IsValidAuthority(std::wstring_view authority) noexcept
 {
 	if (authority.empty() || authority.find(L'@') != std::wstring_view::npos) return false;
-	for (const auto character : authority) {
-		if (IsAsciiControlOrSpace(character) || character == L'\\') return false;
-	}
+	if (std::ranges::any_of(authority, IsForbiddenUrlCharacter)) return false;
 	if (authority.front() == L'[') {
 		const auto closingBracket = authority.find(L']');
 		if (closingBracket == std::wstring_view::npos || closingBracket == 1) return false;
@@ -103,36 +99,27 @@ bool IsValidAuthority(std::wstring_view authority) noexcept
 
 std::optional<UrlParts> ParseAbsoluteHttpUrl(std::wstring_view url)
 {
-	for (const auto character : url) {
-		if (IsAsciiControlOrSpace(character) || character == L'\\') return std::nullopt;
-	}
+	if (std::ranges::any_of(url, IsForbiddenUrlCharacter)) return std::nullopt;
 	const auto schemeEnd = url.find(L"://");
 	if (schemeEnd == std::wstring_view::npos || schemeEnd == 0) {
 		return std::nullopt;
 	}
-	UrlParts parts;
-	parts.scheme.assign(url.substr(0, schemeEnd));
-	if (!StartsWithIgnoreCase(parts.scheme, L"http") ||
-		(ToLowerAscii(parts.scheme) != L"http" && ToLowerAscii(parts.scheme) != L"https")) {
-		return std::nullopt;
-	}
+	const auto scheme = url.substr(0, schemeEnd);
+	const auto normalizedScheme = ToLowerAscii(scheme);
+	if (normalizedScheme != L"http" && normalizedScheme != L"https") return std::nullopt;
 	const auto authorityBegin = schemeEnd + 3;
 	const auto pathBegin = url.find_first_of(L"/?#", authorityBegin);
-	parts.authority.assign(url.substr(authorityBegin, pathBegin == std::wstring_view::npos ? url.size() - authorityBegin : pathBegin - authorityBegin));
-	if (!IsValidAuthority(parts.authority)) {
-		return std::nullopt;
+	const auto authority = url.substr(authorityBegin, pathBegin == std::wstring_view::npos
+		? std::wstring_view::npos : pathBegin - authorityBegin);
+	if (!IsValidAuthority(authority)) return std::nullopt;
+	std::wstring path;
+	if (pathBegin != std::wstring_view::npos) {
+		const auto fragment = url.find(L'#', pathBegin);
+		path.assign(url.substr(pathBegin, fragment == std::wstring_view::npos
+			? std::wstring_view::npos : fragment - pathBegin));
 	}
-	parts.pathAndQuery = pathBegin == std::wstring_view::npos ? L"/" : std::wstring(url.substr(pathBegin));
-	const auto fragment = parts.pathAndQuery.find(L'#');
-	if (fragment != std::wstring::npos) {
-		parts.pathAndQuery.erase(fragment);
-	}
-	if (parts.pathAndQuery.empty()) {
-		parts.pathAndQuery = L"/";
-	} else if (parts.pathAndQuery.front() == L'?') {
-		parts.pathAndQuery.insert(parts.pathAndQuery.begin(), L'/');
-	}
-	return parts;
+	if (path.empty() || path.front() == L'?') path.insert(path.begin(), L'/');
+	return std::optional<UrlParts>(std::in_place, scheme, authority, std::move(path));
 }
 
 std::wstring NormalizePathAndQuery(std::wstring_view pathAndQuery)
@@ -212,7 +199,7 @@ void RemoveHeaders(std::vector<HttpHeader>& headers, std::initializer_list<std::
 {
 	std::erase_if(headers, [names](const HttpHeader& header) {
 		return std::any_of(names.begin(), names.end(), [&header](std::wstring_view name) {
-			return HeaderNameEquals(header.name, name);
+			return HeaderNameEquals(header.Name(), name);
 		});
 	});
 }
@@ -230,11 +217,11 @@ bool IsHttpTokenCharacter(wchar_t character) noexcept
 
 bool IsValidRequest(const Request& request)
 {
-	if (request.method.empty() || !std::all_of(request.method.begin(), request.method.end(), IsHttpTokenCharacter)) return false;
-	if (!CanonicalizeAbsoluteHttpUrl(request.url)) return false;
-	if (request.limits.timeout && *request.limits.timeout <= std::chrono::milliseconds::zero()) return false;
-	if (request.limits.maxResponseHeaderBytes == 0 || request.limits.maxResponseBodyBytes == 0) return false;
-	switch (request.proxySupport) {
+	if (request.Method().empty() || !std::all_of(request.Method().begin(), request.Method().end(), IsHttpTokenCharacter)) return false;
+	if (!CanonicalizeAbsoluteHttpUrl(request.Url())) return false;
+	if (request.Limits().Timeout() && *request.Limits().Timeout() <= std::chrono::milliseconds::zero()) return false;
+	if (request.Limits().MaxResponseHeaderBytes() == 0 || request.Limits().MaxResponseBodyBytes() == 0) return false;
+	switch (request.ProxySupport()) {
 	case EProxySupport::Off:
 	case EProxySupport::On:
 	case EProxySupport::Fallback:
@@ -246,28 +233,28 @@ bool IsValidRequest(const Request& request)
 	// bodySink はストリーミング専用の受け口。dedup（複数待機者へ同じ応答を配ろうとする）
 	// や OfflineOnly 以外のキャッシュ利用（sink を経由しないキャッシュ済み本体を返し得る）
 	// と組み合わせると sink が呼ばれない経路が生まれるため、ここで明示的に拒否する。
-	if (request.bodySink) {
-		if (request.deduplicationKey && !request.deduplicationKey->empty()) return false;
-		if (request.cachePolicy != ERequestCachePolicy::OnlineOnly) return false;
+	if (request.BodySink()) {
+		if (request.DeduplicationKey() && !request.DeduplicationKey()->empty()) return false;
+		if (request.CachePolicy() != ERequestCachePolicy::OnlineOnly) return false;
 	}
-	return std::all_of(request.headers.begin(), request.headers.end(), [](const HttpHeader& header) {
-		return !header.name.empty() &&
-			std::all_of(header.name.begin(), header.name.end(), IsHttpTokenCharacter) &&
-			header.value.find_first_of(L"\r\n") == std::wstring::npos;
+	return std::all_of(request.Headers().begin(), request.Headers().end(), [](const HttpHeader& header) {
+		return !header.Name().empty() &&
+			std::all_of(header.Name().begin(), header.Name().end(), IsHttpTokenCharacter) &&
+			header.Value().find_first_of(L"\r\n") == std::wstring::npos;
 	});
 }
 
 bool AreSameDeduplicatedRequest(const Request& left, const Request& right)
 {
-	if (left.method != right.method || left.url != right.url || left.body != right.body ||
-		left.cachePolicy != right.cachePolicy || left.allowRedirects != right.allowRedirects ||
-		left.limits.timeout != right.limits.timeout || left.limits.maxRedirects != right.limits.maxRedirects ||
-		left.limits.maxResponseHeaderBytes != right.limits.maxResponseHeaderBytes ||
-		left.limits.maxResponseBodyBytes != right.limits.maxResponseBodyBytes || left.proxySupport != right.proxySupport ||
-		left.headers.size() != right.headers.size()) return false;
-	for (std::size_t index = 0; index < left.headers.size(); ++index) {
-		if (!HeaderNameEquals(left.headers[index].name, right.headers[index].name) ||
-			left.headers[index].value != right.headers[index].value) return false;
+	if (left.Method() != right.Method() || left.Url() != right.Url() || left.Body() != right.Body() ||
+		left.CachePolicy() != right.CachePolicy() || left.AllowRedirects() != right.AllowRedirects() ||
+		left.Limits().Timeout() != right.Limits().Timeout() || left.Limits().MaxRedirects() != right.Limits().MaxRedirects() ||
+		left.Limits().MaxResponseHeaderBytes() != right.Limits().MaxResponseHeaderBytes() ||
+		left.Limits().MaxResponseBodyBytes() != right.Limits().MaxResponseBodyBytes() || left.ProxySupport() != right.ProxySupport() ||
+		left.Headers().size() != right.Headers().size()) return false;
+	for (std::size_t index = 0; index < left.Headers().size(); ++index) {
+		if (!HeaderNameEquals(left.Headers()[index].Name(), right.Headers()[index].Name()) ||
+			left.Headers()[index].Value() != right.Headers()[index].Value()) return false;
 	}
 	return true;
 }
@@ -277,8 +264,8 @@ std::optional<std::chrono::steady_clock::time_point> DeadlineFor(
 	std::chrono::steady_clock::time_point now
 )
 {
-	if (!limits.timeout) return std::nullopt;
-	const auto remaining = *limits.timeout;
+	if (!limits.Timeout()) return std::nullopt;
+	const auto remaining = *limits.Timeout();
 	const auto maximum = std::chrono::steady_clock::time_point::max() - now;
 	return remaining >= maximum ? std::chrono::steady_clock::time_point::max() : now + remaining;
 }
@@ -295,7 +282,7 @@ std::size_t ResponseHeaderBytes(const std::vector<HttpHeader>& headers)
 {
 	std::size_t total = 0;
 	for (const auto& header : headers) {
-		const auto units = header.name.size() + header.value.size() + 4;
+		const auto units = header.Name().size() + header.Value().size() + 4;
 		if (units > (std::numeric_limits<std::size_t>::max() - total) / sizeof(wchar_t)) {
 			return std::numeric_limits<std::size_t>::max();
 		}
@@ -322,23 +309,21 @@ std::optional<AuthenticationChallenge> AuthenticationChallengeFor(
 	ECredentialPurpose purpose
 )
 {
-	const auto header = FindHeader(response.headers, purpose == ECredentialPurpose::Proxy ? L"Proxy-Authenticate" : L"WWW-Authenticate");
+	const auto header = FindHeader(response.Headers(), purpose == ECredentialPurpose::Proxy ? L"Proxy-Authenticate" : L"WWW-Authenticate");
 	if (!header || header->empty()) return std::nullopt;
 	const auto schemeEnd = header->find_first_of(L" \t");
 	const auto scheme = header->substr(0, schemeEnd);
 	if (scheme.empty() || !std::all_of(scheme.begin(), scheme.end(), IsHttpTokenCharacter)) return std::nullopt;
-	AuthenticationChallenge challenge;
-	challenge.statusCode = response.statusCode;
-	challenge.scheme.assign(scheme);
+	std::optional<std::wstring> realm;
 	const auto realmName = ToLowerAscii(*header).find(L"realm=\"");
 	if (realmName != std::wstring::npos) {
 		const auto realmStart = realmName + 7;
 		const auto realmEnd = header->find(L'\"', realmStart);
 		if (realmEnd != std::wstring::npos) {
-			challenge.realm = std::wstring(header->substr(realmStart, realmEnd - realmStart));
+			realm = std::wstring(header->substr(realmStart, realmEnd - realmStart));
 		}
 	}
-	return challenge;
+	return AuthenticationChallenge{ response.StatusCode(), std::wstring(scheme), std::move(realm) };
 }
 
 bool IsHttpsToHttpDowngrade(std::wstring_view source, std::wstring_view target)
@@ -372,7 +357,7 @@ std::optional<std::chrono::milliseconds> ParseDecimalSeconds(std::wstring_view v
 
 std::optional<std::chrono::milliseconds> RetryAfter(const HttpResponse& response, const IRequestClock& clock)
 {
-	const auto value = FindHeader(response.headers, L"Retry-After");
+	const auto value = FindHeader(response.Headers(), L"Retry-After");
 	if (!value) return std::nullopt;
 	if (const auto seconds = ParseDecimalSeconds(*value)) return seconds;
 	const auto date = ParseHttpDate(*value);
@@ -396,12 +381,37 @@ std::chrono::milliseconds BoundedBackoff(const RequestServiceOptions& options, s
 
 } // namespace
 
-struct RequestService::InFlightRequest {
-	explicit InFlightRequest(const Request& requestIdentity) : identity(requestIdentity) {}
-	Request identity;
-	std::condition_variable completed;
-	bool isComplete = false;
-	RequestResult result;
+struct RequestService::InFlightRequest final {
+	explicit InFlightRequest(const Request& request) : identity(request) {}
+
+	// The owner can reenter through any adapter. It cannot synchronously
+	// wait for its own result, including via another, differently keyed call.
+	[[nodiscard]] bool CanJoin(const Request& request) const
+	{
+		return m_owner != std::this_thread::get_id() && AreSameDeduplicatedRequest(request, identity);
+	}
+
+	void Wait(std::unique_lock<std::mutex>& lock)
+	{
+		m_completed.wait(lock, [this] { return m_terminal.has_value(); });
+	}
+
+	// Called once by the admitted owner under the registry mutex. Publishing
+	// must not copy a response body or allocate while another caller waits.
+	void Complete(RequestResult result) noexcept
+	{
+		static_assert(std::is_nothrow_move_constructible_v<RequestResult>);
+		m_terminal.emplace(std::move(result));
+		m_completed.notify_all();
+	}
+
+	[[nodiscard]] const RequestResult& Result() const noexcept { return *m_terminal; }
+	const Request identity;
+
+private:
+	const std::thread::id m_owner = std::this_thread::get_id();
+	std::condition_variable m_completed;
+	std::optional<RequestResult> m_terminal;
 };
 
 RequestService::RequestService(
@@ -421,86 +431,81 @@ RequestService::RequestService(
 	m_scheduler(scheduler),
 	m_jitterSource(jitterSource),
 	m_responseCache(responseCache),
-	m_options(options)
+	m_options{ options.maxRedirects, options.maxRetries,
+		std::max(options.initialRetryDelay, std::chrono::milliseconds(1)),
+		std::max(options.maxRetryDelay, std::chrono::milliseconds(1)) }
 {
-	m_options.initialRetryDelay = std::max(m_options.initialRetryDelay, std::chrono::milliseconds(1));
-	m_options.maxRetryDelay = std::max(m_options.maxRetryDelay, std::chrono::milliseconds(1));
 }
 
 RequestResult RequestService::Execute(const Request& request, const IRequestCancellation* cancellation)
 {
-	if (!IsValidRequest(request)) return { ERequestOutcome::InvalidRequest };
-	if (!request.deduplicationKey || request.deduplicationKey->empty() || cancellation || !IsIdempotent(request.method)) {
-		try {
+	const auto failed = []() noexcept {
+		return RequestResult{ ERequestOutcome::TransportFailure, ETransportFailure::Network };
+	};
+	// Validation, admission and caller-owned copies can all allocate. They
+	// run outside the interval in which an admitted owner owes a result.
+	return foundation::CallbackBoundary::Invoke([&]() -> RequestResult {
+		if (!IsValidRequest(request)) return RequestResult{ ERequestOutcome::InvalidRequest };
+		if (!request.DeduplicationKey() || request.DeduplicationKey()->empty() || cancellation || !IsIdempotent(request.Method())) {
 			return ExecuteUnshared(request, cancellation);
-		} catch (...) {
-			return { ERequestOutcome::TransportFailure, ETransportFailure::Network };
 		}
-	}
 
-	std::shared_ptr<InFlightRequest> inFlight;
-	bool ownsExecution = false;
-	{
-		std::unique_lock lock(m_inFlightMutex);
-		const auto existing = m_inFlight.find(*request.deduplicationKey);
-		if (existing != m_inFlight.end()) {
-			inFlight = existing->second;
-			if (!AreSameDeduplicatedRequest(request, inFlight->identity)) {
-				return { ERequestOutcome::InvalidRequest };
+		std::shared_ptr<InFlightRequest> inFlight;
+		{
+			std::unique_lock lock(m_inFlightMutex);
+			const auto existing = m_inFlight.find(*request.DeduplicationKey());
+			if (existing != m_inFlight.end()) {
+				inFlight = existing->second;
+				if (!inFlight->CanJoin(request)) return RequestResult{ ERequestOutcome::InvalidRequest };
+				inFlight->Wait(lock);
+				lock.unlock();
+				return inFlight->Result();
 			}
-			inFlight->completed.wait(lock, [&inFlight] { return inFlight->isComplete; });
-			return inFlight->result;
+			inFlight = std::make_shared<InFlightRequest>(request);
+			m_inFlight.emplace(*inFlight->identity.DeduplicationKey(), inFlight);
 		}
-		inFlight = std::make_shared<InFlightRequest>(request);
-		m_inFlight.emplace(*request.deduplicationKey, inFlight);
-		ownsExecution = true;
-	}
 
-	RequestResult result;
-	try {
-		result = ExecuteUnshared(request, nullptr);
-	} catch (...) {
-		// Adapter exceptions are intentionally contained at this boundary so every waiter
-		// receives one terminal result and cannot remain in-flight indefinitely.
-		result = { ERequestOutcome::TransportFailure, ETransportFailure::Network };
-	}
-	if (ownsExecution) {
-		std::lock_guard lock(m_inFlightMutex);
-		inFlight->result = result;
-		inFlight->isComplete = true;
-		m_inFlight.erase(*request.deduplicationKey);
-		inFlight->completed.notify_all();
-	}
-	return result;
+		// No adapter call runs under the registry lock. Every admitted owner
+		// publishes one result, including on non-standard adapter exceptions.
+		auto result = foundation::CallbackBoundary::Invoke([&] {
+			return ExecuteUnshared(inFlight->identity, nullptr);
+		}, failed);
+		{
+			std::lock_guard lock(m_inFlightMutex);
+			inFlight->Complete(std::move(result));
+			m_inFlight.erase(*inFlight->identity.DeduplicationKey());
+		}
+		return inFlight->Result();
+	}, failed);
 }
 
 RequestResult RequestService::ExecuteUnshared(const Request& request, const IRequestCancellation* cancellation)
 {
 	if (cancellation && cancellation->IsCancellationRequested()) {
-		return { ERequestOutcome::Cancelled };
+		return RequestResult{ ERequestOutcome::Cancelled };
 	}
-	if (request.url.empty() || !ParseAbsoluteHttpUrl(request.url)) {
-		return { ERequestOutcome::InvalidRequest };
+	if (request.Url().empty() || !ParseAbsoluteHttpUrl(request.Url())) {
+		return RequestResult{ ERequestOutcome::InvalidRequest };
 	}
 
-	const auto canonicalUrl = CanonicalizeAbsoluteHttpUrl(request.url);
-	if (!canonicalUrl) return { ERequestOutcome::InvalidRequest };
-	const auto cacheKey = request.method + L" " + *canonicalUrl;
-	if (request.cachePolicy != ERequestCachePolicy::OnlineOnly && m_responseCache) {
+	const auto canonicalUrl = CanonicalizeAbsoluteHttpUrl(request.Url());
+	if (!canonicalUrl) return RequestResult{ ERequestOutcome::InvalidRequest };
+	const auto cacheKey = request.Method() + L" " + *canonicalUrl;
+	if (request.CachePolicy() != ERequestCachePolicy::OnlineOnly && m_responseCache) {
 		if (auto cached = m_responseCache->Get(cacheKey)) {
-			cached->finalUrl = cached->finalUrl.empty() ? *canonicalUrl : cached->finalUrl;
+			if (cached->FinalUrl().empty()) cached->m_finalUrl = *canonicalUrl;
 			return { ERequestOutcome::Success, ETransportFailure::None, std::move(cached), true };
 		}
 	}
-	if (request.cachePolicy == ERequestCachePolicy::OfflineOnly) {
-		return { ERequestOutcome::OfflineCacheMiss };
+	if (request.CachePolicy() == ERequestCachePolicy::OfflineOnly) {
+		return RequestResult{ ERequestOutcome::OfflineCacheMiss };
 	}
 
 	Request current = request;
-	current.url = *canonicalUrl;
+	current.m_url = *canonicalUrl;
 	std::size_t redirects = 0;
 	std::size_t retries = 0;
-	const auto deadline = DeadlineFor(request.limits, m_clock.SteadyNow());
+	const auto deadline = DeadlineFor(request.Limits(), m_clock.SteadyNow());
 	std::optional<RequestCredential> serverCredential;
 	std::optional<RequestCredential> proxyCredential;
 	std::optional<std::wstring> credentialProxyUrl;
@@ -515,39 +520,29 @@ RequestResult RequestService::ExecuteUnshared(const Request& request, const IReq
 		}
 
 		ProxySelection proxy;
-		if (current.proxySupport == EProxySupport::Off) {
+		if (current.ProxySupport() == EProxySupport::Off) {
 			proxy = { EProxyMode::Direct, std::nullopt, true };
 		} else {
-			proxy = m_proxyService.SelectProxy({ current.url, current.proxySupport }, deadline, cancellation);
+			proxy = m_proxyService.SelectProxy({ current.Url(), current.ProxySupport() }, deadline, cancellation);
 			if (cancellation && cancellation->IsCancellationRequested()) {
 				return { ERequestOutcome::Cancelled, ETransportFailure::None, std::nullopt, false, redirects, retries };
 			}
 			if (HasTimedOut(deadline, m_clock)) {
 				return { ERequestOutcome::Timeout, ETransportFailure::Timeout, std::nullopt, false, redirects, retries };
 			}
-			if (proxy.outcome != EProxySelectionOutcome::Selected) {
+			if (proxy.Outcome() != EProxySelectionOutcome::Selected) {
 				return { ERequestOutcome::UnsupportedProxyPolicy, ETransportFailure::UnsupportedProxyPolicy, std::nullopt, false, redirects, retries };
 			}
 		}
 		// A proxy resolver may return a different endpoint after a retry or a
 		// network-policy change. Never forward credentials challenged by one proxy
 		// to another proxy (or to a direct connection).
-		if (proxyCredential && credentialProxyUrl != proxy.proxyUrl) {
+		if (proxyCredential && credentialProxyUrl != proxy.ProxyUrl()) {
 			proxyCredential.reset();
 			credentialProxyUrl.reset();
 			attemptedProxyAuthentication = false;
 		}
-		TransportRequest transportRequest;
-		transportRequest.method = current.method;
-		transportRequest.url = current.url;
-		transportRequest.headers = current.headers;
-		transportRequest.body = current.body;
-		transportRequest.proxy = proxy;
-		transportRequest.serverCredential = serverCredential;
-		transportRequest.proxyCredential = proxyCredential;
-		transportRequest.limits = current.limits;
-		transportRequest.deadline = deadline;
-		transportRequest.bodySink = current.bodySink;
+		const TransportRequest transportRequest(current, proxy, serverCredential, proxyCredential, deadline);
 		auto transportResult = m_transport.Send(transportRequest, cancellation);
 		if (cancellation && cancellation->IsCancellationRequested()) {
 			return { ERequestOutcome::Cancelled, ETransportFailure::None, std::nullopt, false, redirects, retries };
@@ -555,30 +550,30 @@ RequestResult RequestService::ExecuteUnshared(const Request& request, const IReq
 		if (HasTimedOut(deadline, m_clock)) {
 			return { ERequestOutcome::Timeout, ETransportFailure::Timeout, std::nullopt, false, redirects, retries };
 		}
-		if (!transportResult.response) {
-			return { OutcomeForTransportFailure(transportResult.failure), transportResult.failure, std::nullopt, false, redirects, retries };
+		if (!transportResult.Response()) {
+			return { OutcomeForTransportFailure(transportResult.Failure()), transportResult.Failure(), std::nullopt, false, redirects, retries };
 		}
 
-		auto response = std::move(*transportResult.response);
-		response.finalUrl = current.url;
-		if (ResponseHeaderBytes(response.headers) > current.limits.maxResponseHeaderBytes) {
+		auto response = std::move(transportResult).TakeResponse();
+		response.m_finalUrl = current.Url();
+		if (ResponseHeaderBytes(response.Headers()) > current.Limits().MaxResponseHeaderBytes()) {
 			return { ERequestOutcome::ResponseHeaderLimitExceeded, ETransportFailure::ResponseHeaderLimitExceeded, std::move(response), false, redirects, retries };
 		}
-		if (response.body.size() > current.limits.maxResponseBodyBytes) {
+		if (response.Body().size() > current.Limits().MaxResponseBodyBytes()) {
 			return { ERequestOutcome::ResponseBodyLimitExceeded, ETransportFailure::ResponseBodyLimitExceeded, std::move(response), false, redirects, retries };
 		}
 
-		if (response.statusCode == 401 || response.statusCode == 407) {
-			const auto purpose = response.statusCode == 407 ? ECredentialPurpose::Proxy : ECredentialPurpose::Server;
+		if (response.StatusCode() == 401 || response.StatusCode() == 407) {
+			const auto purpose = response.StatusCode() == 407 ? ECredentialPurpose::Proxy : ECredentialPurpose::Server;
 			auto& attempted = purpose == ECredentialPurpose::Proxy ? attemptedProxyAuthentication : attemptedServerAuthentication;
-			auto& credential = purpose == ECredentialPurpose::Proxy ? proxyCredential : serverCredential;
-			const auto challenge = AuthenticationChallengeFor(response, purpose);
+			auto challenge = AuthenticationChallengeFor(response, purpose);
 			if (!attempted && challenge) {
 				attempted = true;
+				auto& credential = purpose == ECredentialPurpose::Proxy ? proxyCredential : serverCredential;
 				credential = m_credentialService.GetCredential(
-					{ current.url, purpose, proxy.proxyUrl, std::move(*challenge) }, deadline, cancellation);
+					{ current.Url(), purpose, proxy.ProxyUrl(), std::move(*challenge) }, deadline, cancellation);
 				if (credential) {
-					if (purpose == ECredentialPurpose::Proxy) credentialProxyUrl = proxy.proxyUrl;
+					if (purpose == ECredentialPurpose::Proxy) credentialProxyUrl = proxy.ProxyUrl();
 					continue;
 				}
 			}
@@ -588,31 +583,31 @@ RequestResult RequestService::ExecuteUnshared(const Request& request, const IReq
 				? ETransportFailure::ProxyAuthenticationRequired : ETransportFailure::None;
 			return { outcome, failure, std::move(response), false, redirects, retries };
 		}
-		if (current.allowRedirects && IsRedirect(response.statusCode)) {
-			const auto location = FindHeader(response.headers, L"Location");
-			const auto nextUrl = location ? ResolveRedirect(current.url, *location) : std::nullopt;
+		if (current.AllowRedirects() && IsRedirect(response.StatusCode())) {
+			const auto location = FindHeader(response.Headers(), L"Location");
+			const auto nextUrl = location ? ResolveRedirect(current.Url(), *location) : std::nullopt;
 			if (!nextUrl) {
 				return { ERequestOutcome::InvalidRedirect, ETransportFailure::None, std::move(response), false, redirects, retries };
 			}
-			if (IsHttpsToHttpDowngrade(current.url, *nextUrl)) {
+			if (IsHttpsToHttpDowngrade(current.Url(), *nextUrl)) {
 				return { ERequestOutcome::HttpsDowngradeRejected, ETransportFailure::None, std::move(response), false, redirects, retries };
 			}
-			const auto redirectLimit = current.limits.maxRedirects.value_or(m_options.maxRedirects);
+			const auto redirectLimit = current.Limits().MaxRedirects().value_or(m_options.maxRedirects);
 			if (redirects >= redirectLimit) {
 				return { ERequestOutcome::RedirectLimitExceeded, ETransportFailure::None, std::move(response), false, redirects, retries };
 			}
 			++redirects;
-			const bool changesOrigin = NormalizedOrigin(current.url) != NormalizedOrigin(*nextUrl);
+			const bool changesOrigin = NormalizedOrigin(current.Url()) != NormalizedOrigin(*nextUrl);
 			if (changesOrigin) {
-				RemoveHeaders(current.headers, { L"Authorization", L"Proxy-Authorization", L"Cookie", L"Cookie2", L"Referer" });
+				RemoveHeaders(current.m_headers, { L"Authorization", L"Proxy-Authorization", L"Cookie", L"Cookie2", L"Referer" });
 			}
-			RemoveHeaders(current.headers, { L"Host" });
-			if (response.statusCode == 303 || ((response.statusCode == 301 || response.statusCode == 302) && !IsIdempotent(current.method))) {
-				current.method = L"GET";
-				current.body.clear();
-				RemoveHeaders(current.headers, { L"Content-Length", L"Content-Type", L"Content-Encoding", L"Content-Language", L"Content-Location", L"Transfer-Encoding", L"Digest" });
+			RemoveHeaders(current.m_headers, { L"Host" });
+			if (response.StatusCode() == 303 || ((response.StatusCode() == 301 || response.StatusCode() == 302) && !IsIdempotent(current.Method()))) {
+				current.m_method = L"GET";
+				current.m_body.clear();
+				RemoveHeaders(current.m_headers, { L"Content-Length", L"Content-Type", L"Content-Encoding", L"Content-Language", L"Content-Location", L"Transfer-Encoding", L"Digest" });
 			}
-			current.url = *nextUrl;
+			current.m_url = *nextUrl;
 			serverCredential.reset();
 			proxyCredential.reset();
 			credentialProxyUrl.reset();
@@ -621,7 +616,7 @@ RequestResult RequestService::ExecuteUnshared(const Request& request, const IReq
 			continue;
 		}
 
-		if ((response.statusCode == 429 || response.statusCode == 503) && IsIdempotent(current.method) && retries < m_options.maxRetries) {
+		if ((response.StatusCode() == 429 || response.StatusCode() == 503) && IsIdempotent(current.Method()) && retries < m_options.maxRetries) {
 			auto delay = BoundedBackoff(m_options, retries, m_jitterSource);
 			if (const auto retryAfter = RetryAfter(response, m_clock)) {
 				delay = std::min(m_options.maxRetryDelay, std::max(delay, *retryAfter));
@@ -643,7 +638,7 @@ RequestResult RequestService::ExecuteUnshared(const Request& request, const IReq
 			continue;
 		}
 
-		if (m_responseCache && !request.bodySink && request.cachePolicy != ERequestCachePolicy::OfflineOnly && response.statusCode >= 200 && response.statusCode < 300) {
+		if (m_responseCache && !request.BodySink() && request.CachePolicy() != ERequestCachePolicy::OfflineOnly && response.StatusCode() >= 200 && response.StatusCode() < 300) {
 			m_responseCache->Put(cacheKey, response);
 		}
 		return { ERequestOutcome::Success, ETransportFailure::None, std::move(response), false, redirects, retries };

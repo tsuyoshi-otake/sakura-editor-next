@@ -5,7 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/TerminalRenderPlan.h"
+#include "terminal/presentation/TerminalRenderPlan.h"
 
 #include <algorithm>
 #include <limits>

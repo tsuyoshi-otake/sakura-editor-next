@@ -13,6 +13,7 @@
 
 #include "StdAfx.h"
 #include "CDllHandler.h"
+#include <cstring>
 #include "util/module.h"
 #include "util/os.h"
 #include "platform/Windows11Platform.h"
@@ -42,9 +43,15 @@ CDllImp::CDllImp()
 */
 CDllImp::~CDllImp()
 {
-	if( IsAvailable() ){
-		DeinitDll(true);
-	}
+	ReleaseModule();
+}
+
+void CDllImp::ReleaseModule() noexcept
+{
+	if (!m_hInstance) return;
+	m_strLoadedDllName.clear();
+	::FreeLibrary(m_hInstance);
+	m_hInstance = nullptr;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -101,16 +108,13 @@ EDllResult CDllImp::InitDll(LPCWSTR pszSpecifiedDllName)
 		//初期処理に失敗した場合はDLLを解放し、次の名前候補を試す。
 		if(!ret){
 			bInitImpFailure = true;
-			::FreeLibrary( m_hInstance );
-			m_hInstance = nullptr;
+			ReleaseModule();
 			continue;
 		}
 
 		//初期処理に成功した場合は、DLL名を保存し、ループを抜ける
-		if(ret){
-			m_strLoadedDllName = pszName;
-			break;
-		}
+		m_strLoadedDllName = pszName;
+		break;
 	}
 
 	//ロードと初期処理に成功なら
@@ -139,13 +143,7 @@ bool CDllImp::DeinitDll(bool force) noexcept
 	
 	//DLL解放
 	if( ret || force ){
-		//DLL名を解放
-		m_strLoadedDllName.clear();
-
-		//DLL解放
-		::FreeLibrary( m_hInstance );
-		m_hInstance = nullptr;
-
+		ReleaseModule();
 		return true;
 	}
 	else{
@@ -197,7 +195,7 @@ bool CDllImp::RegisterEntries(const ImportTable table[])
 		{
 			return false;
 		}
-		*((FARPROC*)table[i].proc) = proc;
+		std::memcpy(table[i].proc, &proc, sizeof(proc));
 	}
 	return true;
 }

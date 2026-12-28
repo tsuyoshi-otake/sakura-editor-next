@@ -50,7 +50,7 @@ enum class EConfigurationFileWatchStatus : std::uint8_t {
 };
 
 struct ConfigurationFileWatchResult final {
-	EConfigurationFileWatchStatus status = EConfigurationFileWatchStatus::StartFailed;
+	EConfigurationFileWatchStatus status{ EConfigurationFileWatchStatus::StartFailed };
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EConfigurationFileWatchStatus::Started
@@ -63,9 +63,9 @@ struct ConfigurationFileWatchResult final {
 //! rather than only `.vscode`, deliberately keep initially-missing `.vscode`
 //! lifecycle visible through a non-recursive parent watch.
 struct ConfigurationFileWatchRequest final {
-	platform::uri::Uri profileSettings;
-	std::vector<platform::uri::Uri> workspaceFolders;
-	std::optional<platform::uri::Uri> workspaceConfiguration;
+	const platform::uri::Uri profileSettings;
+	const std::vector<platform::uri::Uri> workspaceFolders;
+	const std::optional<platform::uri::Uri> workspaceConfiguration;
 };
 
 //! Runtime-owned watch lifecycle. It owns cancellation and worker joins, but
@@ -81,14 +81,14 @@ struct ConfigurationFileWatchRequest final {
 class CConfigurationFileWatchController final {
 public:
 	using ChangeCallback = std::function<void(EConfigurationFileWatchChange)>;
-	//! Starts one watch worker running `body`. Production uses `std::thread`.
-	//! A starter may throw, as `std::thread` throws `std::system_error` when
-	//! the system cannot create a thread; the controller contains that failure.
-	using WorkerStarter = std::function<std::thread(std::function<void()> body)>;
+	//! Decorate a worker body or reject admission by throwing. Only the
+	//! controller starts threads and owns their cancellation and join.
+	using WorkerBody = std::function<void()>;
+	using PrepareWorker = std::function<WorkerBody(WorkerBody)>;
 
 	explicit CConfigurationFileWatchController(platform::filesystem::IFileService& fileService) noexcept;
 	//! Test seam for worker creation failure (#397).
-	CConfigurationFileWatchController(platform::filesystem::IFileService& fileService, WorkerStarter startWorker) noexcept;
+	CConfigurationFileWatchController(platform::filesystem::IFileService& fileService, PrepareWorker prepareWorker) noexcept;
 	~CConfigurationFileWatchController();
 
 	CConfigurationFileWatchController(const CConfigurationFileWatchController&) = delete;
@@ -98,12 +98,12 @@ public:
 	//! best-effort capability gaps; successful watches remain active. A watch
 	//! worker that cannot be started makes the whole Start fail with
 	//! `StartFailed`, every started worker joined.
-	[[nodiscard]] ConfigurationFileWatchResult Start(ConfigurationFileWatchRequest request, ChangeCallback callback) noexcept;
+	[[nodiscard]] ConfigurationFileWatchResult Start(const ConfigurationFileWatchRequest& request, ChangeCallback callback) noexcept;
 	//! Replaces the topology and rebuilds it. A request whose resources have the
 	//! same URI identity, in the same order, as the current request is
 	//! idempotent: it returns `Updated` without rebuilding or notifying, so a
 	//! consumer may refresh the topology from its own FullRescan handler.
-	[[nodiscard]] ConfigurationFileWatchResult Update(ConfigurationFileWatchRequest request) noexcept;
+	[[nodiscard]] ConfigurationFileWatchResult Update(const ConfigurationFileWatchRequest& request) noexcept;
 	//! Cancels every watch, joins workers and the dispatcher, and guarantees that
 	//! no callback can begin after it returns.
 	//! Calling Stop from this controller's own callback is explicitly rejected:
@@ -118,31 +118,29 @@ private:
 	//! cancels every watch it holds and returns false; the caller joins the
 	//! workers that did start, outside `m_mutex`.
 	[[nodiscard]] bool StartWorkersLocked() noexcept;
-	[[nodiscard]] ConfigurationFileWatchResult StopLocked() noexcept;
+	[[nodiscard]] ConfigurationFileWatchResult StopLocked(ChangeCallback& retired) noexcept;
 	void CancelAndJoinWorkers() noexcept;
 	void DispatchMain() noexcept;
-	void WorkerMain(WatchSlot* slot) noexcept;
 	void Queue(EConfigurationFileWatchChange change, bool rebuild) noexcept;
 	//! Returns false when the new topology's workers could not be started; the
 	//! controller is then left with no watch and a rebuild requested.
 	[[nodiscard]] bool RebuildTopology() noexcept;
-	[[nodiscard]] bool CanDispatch() const noexcept;
-	[[nodiscard]] bool IsDispatcherThread() const noexcept;
-	[[nodiscard]] bool IsRelevant(const WatchSlot& slot, std::size_t targetIndex,
-		const platform::filesystem::FileWatchEvent& event) const noexcept;
+	void Dispatch(EConfigurationFileWatchChange change) noexcept;
+	[[nodiscard]] bool IsDispatcherThread() noexcept;
 	[[nodiscard]] static EConfigurationFileWatchStatus ValidateRequest(const ConfigurationFileWatchRequest& request) noexcept;
 
 	platform::filesystem::IFileService& m_fileService;
-	WorkerStarter m_startWorker;
+	PrepareWorker m_prepareWorker;
 	//! Serializes ownership-changing Start/Stop operations. State callbacks never
 	//! take this lock, so an external Stop can still join the dispatcher.
-	mutable std::mutex m_lifecycleMutex;
-	mutable std::mutex m_mutex;
+	std::mutex m_lifecycleMutex;
+	std::mutex m_mutex;
 	std::condition_variable m_pending;
-	std::optional<ConfigurationFileWatchRequest> m_request;
+	std::unique_ptr<const ConfigurationFileWatchRequest> m_request;
+	//! Installed before dispatcher creation and retired only after its join.
 	ChangeCallback m_callback;
 	std::vector<std::unique_ptr<WatchSlot>> m_slots;
-	std::thread m_dispatcher;
+	std::optional<std::jthread> m_dispatcher;
 	std::thread::id m_dispatcherThreadId;
 	bool m_started = false;
 	bool m_stopping = false;

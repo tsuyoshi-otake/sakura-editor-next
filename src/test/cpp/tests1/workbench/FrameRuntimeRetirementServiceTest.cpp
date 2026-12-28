@@ -13,9 +13,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <future>
 #include <memory>
-#include <mutex>
 #include <thread>
 
 namespace workbench::rendering {
@@ -105,60 +104,91 @@ TEST(FrameRuntimeRetirementService, LeaseScopeExitAlwaysTransfersAStartedRuntime
 	EXPECT_TRUE(WaitUntil([&] { return service.ReservedOrPendingCount() == 0; }));
 }
 
+TEST(FrameRuntimeRetirementService, LifetimeCanCallBackIntoServiceAfterJoin)
+{
+	auto& service = FrameRuntimeRetirementService::Instance();
+	ASSERT_TRUE(WaitUntil([&] { return service.ReservedOrPendingCount() == 0; }));
+	auto reservation = service.TryReserve();
+	ASSERT_TRUE(reservation);
+
+	// Have a second thread reserve while the finalizer runs. The timeout
+	// lets the reaper return even if a regression holds the queue lock.
+	auto entered = std::make_shared<std::promise<void>>();
+	auto started = entered->get_future();
+	auto done = std::make_shared<std::promise<bool>>();
+	auto finished = done->get_future();
+	std::promise<void> release;
+	auto confirmation = release.get_future().share();
+	std::shared_ptr<void> lifetime(nullptr, [entered, done, confirmation](void*) {
+		entered->set_value();
+		done->set_value(confirmation.wait_for(2s) == std::future_status::ready);
+	});
+	std::thread worker([] {});
+	const auto result = service.RetireWorker(worker, std::move(*reservation), std::move(lifetime));
+	if (worker.joinable()) worker.join();
+	ASSERT_TRUE(result.Accepted());
+	ASSERT_EQ(std::future_status::ready, started.wait_for(3s));
+	auto another = service.TryReserve();
+	release.set_value();
+	ASSERT_TRUE(another);
+	another.reset();
+	ASSERT_EQ(std::future_status::ready, finished.wait_for(3s));
+	EXPECT_TRUE(finished.get());
+	EXPECT_TRUE(WaitUntil([&] { return service.ReservedOrPendingCount() == 0; }));
+}
+
 TEST(FrameRuntimeRetirementService, AStalledReaperDoesNotBlockAnotherSlot)
 {
 	auto& service = FrameRuntimeRetirementService::Instance();
 	ASSERT_TRUE(WaitUntil([&] { return service.ReservedOrPendingCount() == 0; }));
 
-	struct Gate final {
-		std::mutex mutex;
-		std::condition_variable wake;
-		bool release = false;
-		std::atomic<bool> started = false;
-	};
-	auto gate = std::make_shared<Gate>();
-	std::thread stalled([gate] {
-		gate->started.store(true, std::memory_order_release);
-		std::unique_lock lock(gate->mutex);
-		gate->wake.wait(lock, [&] { return gate->release; });
-	});
-	ASSERT_TRUE(WaitUntil([&] { return gate->started.load(std::memory_order_acquire); }));
-
 	auto stalledReservation = service.TryReserve();
 	ASSERT_TRUE(stalledReservation.has_value());
+	// An early assertion also releases the worker through broken_promise.
+	std::promise<void> release;
+	auto gate = std::make_shared<std::future<void>>(release.get_future());
+	auto entered = std::make_shared<std::promise<void>>();
+	auto ready = entered->get_future();
+	std::thread stalled([gate, entered] {
+		entered->set_value();
+		gate->wait();
+	});
 	const auto stalledResult = service.RetireWorker(
 		stalled,
 		std::move(*stalledReservation),
 		std::static_pointer_cast<void>(gate));
+	if (stalled.joinable()) {
+		release.set_value();
+		stalled.join();
+		FAIL() << "Reaper did not take the worker";
+	}
 	stalledReservation.reset();
 	ASSERT_TRUE(stalledResult.Accepted());
 	ASSERT_TRUE(stalledResult.observation);
+	ASSERT_EQ(std::future_status::ready, ready.wait_for(3s));
 	ASSERT_TRUE(WaitUntil([&] {
 		return stalledResult.observation->Snapshot().phase
 			== EFrameRuntimeRetirementPhase::Joining;
 	}));
 
-	std::atomic<bool> otherCompleted = false;
-	std::thread other([&] { otherCompleted.store(true, std::memory_order_release); });
 	auto otherReservation = service.TryReserve();
 	ASSERT_TRUE(otherReservation.has_value());
+	auto otherCompleted = std::make_shared<std::atomic<bool>>(false);
+	std::thread other([otherCompleted] { otherCompleted->store(true, std::memory_order_release); });
 	const auto otherResult = service.RetireWorker(other, std::move(*otherReservation));
+	if (other.joinable()) other.join();
 	otherReservation.reset();
 	ASSERT_TRUE(otherResult.Accepted());
 	ASSERT_TRUE(otherResult.observation);
 	EXPECT_TRUE(WaitUntil([&] {
-		return otherCompleted.load(std::memory_order_acquire)
+		return otherCompleted->load(std::memory_order_acquire)
 			&& otherResult.observation->Snapshot().phase
 			== EFrameRuntimeRetirementPhase::Completed;
 	}));
 	EXPECT_EQ(EFrameRuntimeRetirementPhase::Joining,
 		stalledResult.observation->Snapshot().phase);
 
-	{
-		std::lock_guard lock(gate->mutex);
-		gate->release = true;
-	}
-	gate->wake.notify_all();
+	release.set_value();
 	EXPECT_TRUE(WaitUntil([&] {
 		return stalledResult.observation->Snapshot().phase
 			== EFrameRuntimeRetirementPhase::Completed;

@@ -196,8 +196,7 @@ inline bool IsEucjpZen2( const char c ){
 }
 //! EUCJP 全角文字か
 inline bool IsEucjpZen( const char* pC ){
-	return ( CHARCODE__IS_EUCJP_ZEN1(static_cast<unsigned char>(pC[0]))
-		&& CHARCODE__IS_EUCJP_ZEN2(static_cast<unsigned char>(pC[1])) );
+	return IsEucjpZen1(pC[0]) && IsEucjpZen2(pC[1]);
 }
 inline bool IsEucZen_hirakata( const char* pC ){
 	unsigned char c0 = pC[0];
@@ -207,9 +206,7 @@ inline bool IsEucZen_hirakata( const char* pC ){
 }
 //! EUCJP 全角文字　補助漢字か
 inline bool IsEucjpSupplemtal( const char* pC){
-	return ( static_cast<unsigned char>(pC[0]) == 0x8f
-	      && CHARCODE__IS_EUCJP_ZEN1(static_cast<unsigned char>(pC[1]))
-	      && CHARCODE__IS_EUCJP_ZEN2(static_cast<unsigned char>(pC[2])) );
+	return static_cast<unsigned char>(pC[0]) == 0x8f && IsEucjpZen(pC + 1);
 }
 //! EUCJP 半角カタカナ文字 2 バイト目か  added by genta
 inline bool IsEucjpHankata2( const char c ){
@@ -217,7 +214,7 @@ inline bool IsEucjpHankata2( const char c ){
 }
 //! EUCJP 半角カタカナ文字か
 inline bool IsEucjpHankata( const char *pC ){
-	return ( static_cast<unsigned char>(pC[0]) == 0x8e && CHARCODE__IS_EUCJP_HANKATA2(static_cast<unsigned char>(pC[1])) );
+	return static_cast<unsigned char>(pC[0]) == 0x8e && IsEucjpHankata2(pC[1]);
 }
 //! ISO-2022-JP(JIS) か
 inline bool IsJis( const char c ){

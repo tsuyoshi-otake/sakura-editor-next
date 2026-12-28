@@ -9,6 +9,7 @@
 
 #include "convert/CDecode_Base64Decode.h"
 #include "convert/CDecode_UuDecode.h"
+#include "convert/convert_util2.h"
 
 namespace convert {
 
@@ -22,19 +23,18 @@ namespace convert {
 using DecoderTestParam = std::tuple<CNativeW, std::optional<std::string>>;
 
 // Base64デコーダーのテスト
-struct Base64DecodeTest : public ::testing::TestWithParam<DecoderTestParam> {
-	CDecode_Base64Decode decoder;
-};
+class Base64DecodeTest : public ::testing::TestWithParam<DecoderTestParam> {};
 
 TEST_P(Base64DecodeTest, DoDecode)
 {
+	CDecode_Base64Decode decoder;
 	const auto& input = std::get<0>(GetParam());
 	const auto& expected = std::get<1>(GetParam());
 	CMemory m;
 	const auto result = decoder.DoDecode(input, &m);
 	EXPECT_THAT((bool)result, expected.has_value());
 	if (expected.has_value()) {
-		EXPECT_THAT(LPCSTR(m.GetRawPtr()), StrEq(*expected));
+		EXPECT_THAT(reinterpret_cast<const char*>(m.GetRawPtr()), StrEq(*expected));
 	}
 }
 
@@ -53,20 +53,62 @@ INSTANTIATE_TEST_SUITE_P(
 		DecoderTestParam{ L"c2Fr?dQ==",    std::nullopt }	// 異常な文字があったら変換を中止する
 	));
 
-// UUデコーダーのテスト
-struct UuDecodeTest : public ::testing::TestWithParam<DecoderTestParam> {
+TEST(Base64Decode, CarriesTheFirstInputAfterAFullBlockIntoTheNextBlock)
+{
+	const std::wstring encoded = std::wstring(1024, L'A') + L"\r\ncw==";
+	CDecode_Base64Decode decoder;
+	CMemory output;
+	ASSERT_TRUE(decoder.DoDecode(CNativeW(encoded.data(), encoded.size()), &output));
+	ASSERT_EQ(769, output.GetRawLength());
+	EXPECT_EQ(std::byte{}, output.GetRawPtr()[767]);
+	EXPECT_EQ(static_cast<std::byte>('s'), output.GetRawPtr()[768]);
+}
+
+TEST(UuDecode, WhitespaceOnlyInputHasNoHeaderOrDecodedBytes)
+{
 	CDecode_UuDecode decoder;
-};
+	CMemory output;
+	ASSERT_TRUE(decoder.DoDecode(CNativeW(L"begin 666 test\r\n!<P  \r\n \r\nend\r\n"), &output));
+	ASSERT_FALSE(decoder.DoDecode(CNativeW(L" \r\n\t "), &output));
+	EXPECT_EQ(0, output.GetRawLength());
+	wchar_t name[_MAX_PATH]{};
+	decoder.CopyFilename(name);
+	EXPECT_STREQ(L"", name);
+}
+
+TEST(UuHeader, FilenameIsTerminatedAndOversizeInputDoesNotOverwriteTheDestination)
+{
+	wchar_t name[_MAX_PATH]{};
+	constexpr char ascii[] = "begin 755 data.dat";
+	ASSERT_TRUE(CheckUUHeader(ascii, static_cast<int>(std::size(ascii)) - 1, name));
+	EXPECT_STREQ(L"data.dat", name);
+
+	const std::wstring longest(_MAX_PATH - 1, L'\u3042');
+	std::wstring header = L"begin 644 " + longest;
+	ASSERT_TRUE(CheckUUHeader(header.data(), static_cast<int>(header.size()), name));
+	EXPECT_EQ(L'\0', name[_MAX_PATH - 1]);
+	EXPECT_EQ(longest, name);
+
+	header.push_back(L'x');
+	name[0] = L'!';
+	EXPECT_FALSE(CheckUUHeader(header.data(), static_cast<int>(header.size()), name));
+	EXPECT_EQ(L'!', name[0]);
+	EXPECT_EQ(L'\0', name[_MAX_PATH - 1]);
+}
+
+// UUデコーダーのテスト
+class UuDecodeTest : public ::testing::TestWithParam<DecoderTestParam> {};
 
 TEST_P(UuDecodeTest, DoDecode)
 {
+	CDecode_UuDecode decoder;
 	const auto& input = std::get<0>( GetParam() );
 	const auto& expected = std::get<1>(GetParam());
 	CMemory m;
 	const auto result = decoder.DoDecode(input, &m);
 	EXPECT_THAT((bool)result, expected.has_value());
 	if (expected.has_value()) {
-		EXPECT_THAT(LPCSTR(m.GetRawPtr()), StrEq(*expected));
+		EXPECT_THAT(reinterpret_cast<const char*>(m.GetRawPtr()), StrEq(*expected));
 		// 正常に解釈できた場合、ファイル名もチェック。
 		// （ファイル名は固定でtestを指定し、評価を簡略化している）
 		SFilePath fileName;

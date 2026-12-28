@@ -145,11 +145,6 @@ public:
 		return m_surface.CommitGdiFrame();
 	}
 
-	[[nodiscard]] SnapshotType SnapshotState() const noexcept
-	{
-		return m_surface.Snapshot();
-	}
-
 	[[nodiscard]] SnapshotType Snapshot() const noexcept
 	{
 		return m_surface.Snapshot();

@@ -2,6 +2,7 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
 #include "workbench/editor/SenpReadonlyDocument.h"
+#include <iterator>
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -14,31 +15,13 @@ bool Title(std::wstring_view text)
 	return !text.empty() && text.size() <= 256 && std::ranges::none_of(text,
 		[](wchar_t value) { return value < 0x20 || value == 0x7f; });
 }
-void InertText(std::wstring& text)
-{
-	for (auto& value : text) if ((value < 0x20 && value != L'\n' && value != L'\r' && value != L'\t') || value == 0x7f) value = L'\xfffd';
-}
-void Deny(markdown::ResourceReference& resource)
-{
-	resource.disposition = markdown::ResourceDisposition::ExternalBlocked;
-	resource.resolvedPath.clear(); resource.allowedRoot.clear();
-}
-void InertBlock(markdown::Block& block)
-{
-	InertText(block.text);
-	for (auto& span : block.inlineSpans) if (span.resource) Deny(*span.resource);
-	for (auto& image : block.images) Deny(image.source);
-	for (auto& row : block.tableRows) for (auto& cell : row.cells) {
-		InertText(cell.text);
-		for (auto& span : cell.inlineSpans) if (span.resource) Deny(*span.resource);
-	}
-	for (auto& field : block.frontMatterFields) { InertText(field.name); InertText(field.value); }
-}
 markdown::TableRow Row(const std::vector<std::wstring>& values, bool header)
 {
-	markdown::TableRow row; row.header = header;
-	for (const auto& value : values) row.cells.push_back({ value, {} });
-	return row;
+	std::vector<markdown::TableCell> cells;
+	cells.reserve(values.size());
+	std::ranges::transform(values, std::back_inserter(cells),
+		[](const auto& value) { return markdown::TableCell{ value, {} }; });
+	return markdown::TableRow(header, std::move(cells));
 }
 }
 
@@ -51,52 +34,46 @@ SenpPreparedDocument PrepareSenpReadonlyDocument(const senp::effect::PublishDocu
 	if (first > source.sections.size() || count > source.sections.size() - first) return {};
 	for (auto index = first; index < first + count; ++index)
 		if (std::holds_alternative<senp::effect::TextResourceSection>(source.sections[index])) return { SenpDocumentResult::Unsupported, {} };
-	markdown::Document result;
-	result.capabilities.localImageProjection = markdown::CapabilityStatus::Unsupported;
-	result.capabilities.secureRemoteImageProjection = markdown::CapabilityStatus::Unsupported;
-	result.capabilities.scrollEditorWithPreview = markdown::CapabilityStatus::Unsupported;
-	result.capabilities.scrollPreviewWithEditor = markdown::CapabilityStatus::Unsupported;
-	markdown::Block heading; heading.kind = markdown::BlockKind::Heading; heading.level = 1; heading.text = source.title;
-	result.blocks.push_back(std::move(heading));
+	std::vector<markdown::Block> blocks;
+	blocks.push_back(markdown::Block::Title(source.title));
 	for (auto index = first; index < first + count; ++index) {
 		const auto& section = source.sections[index];
 		if (const auto* text = std::get_if<senp::effect::MarkdownSection>(&section)) {
-			markdown::ParseOptions options;
-			options.limits.maximumInputCharacters = 262144;
-			options.limits.maximumBlocks = kMaximumBlocks - result.blocks.size();
-			options.limits.maximumImages = 64;
+			const markdown::ParseOptions options(markdown::ParseLimits{
+				.maximumInputCharacters = 262144,
+				.maximumBlocks = kMaximumBlocks - blocks.size(),
+				.maximumImages = 64,
+			});
 			auto parsed = markdown::ParseMarkdown(text->text, options);
-			if (parsed.completion != markdown::ParseCompletion::Complete) return {};
-			for (auto& block : parsed.blocks) result.blocks.push_back(std::move(block));
+			if (parsed.Completion() != markdown::ParseCompletion::Complete) return {};
+			std::ranges::move(std::move(parsed).TakeBlocks(), std::back_inserter(blocks));
 		} else if (const auto* metadata = std::get_if<senp::effect::MetadataSection>(&section)) {
 			if (metadata->fields.empty()) continue;
-			markdown::Block table; table.kind = markdown::BlockKind::Table;
-			table.tableAlignments.resize(2, markdown::TableAlignment::Left);
-			table.tableRows.push_back(Row({ std::wstring(fieldLabel), std::wstring(valueLabel) }, true));
-			for (const auto& field : metadata->fields) table.tableRows.push_back(Row({ field.name, field.value }, false));
-			result.blocks.push_back(std::move(table));
+			std::vector<markdown::TableRow> rows;
+			rows.reserve(metadata->fields.size() + 1);
+			rows.push_back(Row({ std::wstring(fieldLabel), std::wstring(valueLabel) }, true));
+			std::ranges::transform(metadata->fields, std::back_inserter(rows),
+				[](const auto& field) { return Row({ field.name, field.value }, false); });
+			blocks.push_back(markdown::Block::Table(2, std::move(rows)));
 		} else if (const auto* data = std::get_if<senp::effect::TableSection>(&section)) {
-			markdown::Block table; table.kind = markdown::BlockKind::Table;
-			table.tableAlignments.resize(data->columns.size(), markdown::TableAlignment::Left);
-			table.tableRows.push_back(Row(data->columns, true));
-			for (const auto& row : data->rows) table.tableRows.push_back(Row(row.cells, false));
-			result.blocks.push_back(std::move(table));
+			std::vector<markdown::TableRow> rows;
+			rows.reserve(data->rows.size() + 1);
+			rows.push_back(Row(data->columns, true));
+			std::ranges::transform(data->rows, std::back_inserter(rows),
+				[](const auto& row) { return Row(row.cells, false); });
+			blocks.push_back(markdown::Block::Table(data->columns.size(), std::move(rows)));
 		}
-		if (result.blocks.size() > kMaximumBlocks) return {};
+		if (blocks.size() > kMaximumBlocks) return {};
 	}
-	// Source positions identify the structured output, not an unrelated CEditDoc.
-	for (std::size_t index = 0; index < result.blocks.size(); ++index) {
-		InertBlock(result.blocks[index]); result.blocks[index].sourceLine = index;
-	}
-	return { SenpDocumentResult::Accepted, std::move(result) };
+	return { SenpDocumentResult::Accepted, markdown::Document::Structured(std::move(blocks)) };
 }
 
 SenpReadonlyDocument::SenpReadonlyDocument(SenpReadonlyInput input) : m_input(std::move(input))
 {
 	const auto& scope = m_input.scope;
 	const senp::effect::PublishDocument probe{ m_input.resourceId, m_input.title, 0, {} };
-	if (m_input.inputId.empty() || scope.extensionId.empty() || scope.ownerGeneration <= 0
-		|| scope.workspaceRevision < 0 || scope.accountGeneration < 0 || !Title(m_input.title)
+	if (m_input.inputId.empty() || scope.ExtensionId().empty() || scope.OwnerGeneration() <= 0
+		|| scope.WorkspaceRevision() < 0 || scope.AccountGeneration() < 0 || !Title(m_input.title)
 		|| !senp::effect::ValidateDocument(probe)) throw std::invalid_argument("Invalid SENP readonly document input.");
 }
 bool SenpReadonlyDocument::Matches(const senp::effect::OperationContext& context) const noexcept
@@ -118,10 +95,10 @@ SenpDocumentTransition SenpReadonlyDocument::Begin(senp::effect::OperationContex
 {
 	if (m_state == SenpDocumentState::Closed || m_state == SenpDocumentState::Expired) return { SenpDocumentResult::Closed, {} };
 	const auto& scope = m_input.scope;
-	if (context.ownerGeneration != scope.ownerGeneration || context.workspaceRevision != scope.workspaceRevision
-		|| context.accountGeneration != scope.accountGeneration || context.requestGeneration <= m_lastRequest)
+	if (context.ownerGeneration != scope.OwnerGeneration() || context.workspaceRevision != scope.WorkspaceRevision()
+		|| context.accountGeneration != scope.AccountGeneration() || context.requestGeneration <= m_lastRequest)
 		return { SenpDocumentResult::Stale, {} };
-	if (!senp::effect::Validate({ 2, 1, 1, senp::effect::EventMessage{ context, senp::effect::DocumentRequest{ m_input.resourceId } } })) return {};
+	if (!senp::effect::Validate({ 2, 1, 1, senp::effect::EventMessage{ context, senp::effect::DocumentRequest{ m_input.resourceId } } })) return { SenpDocumentResult::Invalid };
 	auto transition = Finish(SenpDocumentState::Loading, SenpDocumentResult::Accepted);
 	if (transition.result != SenpDocumentResult::Accepted) return transition;
 	m_lastRequest = context.requestGeneration; m_pending = std::move(context);

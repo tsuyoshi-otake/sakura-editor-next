@@ -7,13 +7,15 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
 
 #include <gtest/gtest.h>
 #include <windowsx.h>
 
+#include <sakura/serialization/JsoncDocument.h>
 #include "debug/dap/ILocalDebugAdapter.h"
 #include "debug/runtime/LocalDebugService.h"
-#include "debug/window/DebugWorkbenchTool.h"
+#include "debug/presentation/DebugWorkbenchTool.h"
 #include "workbench/layout/WorkbenchIds.h"
 
 #include <memory>
@@ -33,26 +35,25 @@ constexpr wchar_t source[] = L"C:\\workspace\\main.py";
 DebugLaunchContext Source()
 {
 	debug::launch::LaunchConfiguration config{
-		.name = L"Python", .type = L"debugpy", .request = L"launch",
-		.raw = { { L"program", std::wstring(source) } },
+		L"Python", L"debugpy", L"launch", { { L"program", platform::serialization::JsoncValue(std::wstring(source)) } },
 	};
 	return { .configurations = { std::move(config) }, .workspaceFolder = L"C:\\workspace",
 		.activeFile = source, .line = 12 };
 }
 
-std::wstring ControlText(HWND control)
+std::wstring ControlText(cxx::WindowMessage::Handle control)
 {
 	std::wstring result(static_cast<std::size_t>(::GetWindowTextLengthW(control)) + 1, L'\0');
 	result.resize(::GetWindowTextW(control, result.data(), static_cast<int>(result.size())));
 	return result;
 }
 
-bool ChildIsShown(HWND control)
+bool ChildIsShown(cxx::WindowMessage::Handle control)
 {
 	return (::GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
 }
 
-RECT ChildBounds(HWND child)
+RECT ChildBounds(cxx::WindowMessage::Handle child)
 {
 	RECT bounds{};
 	::GetWindowRect(child, &bounds);
@@ -74,7 +75,7 @@ protected:
 		if (parent) ::DestroyWindow(parent);
 	}
 
-	HWND parent{};
+	cxx::WindowMessage::Handle parent{};
 };
 
 TEST_F(DebugWorkbenchWindowTest, SidebarButtonsEraseWithTheThemeBeforeOwnerDraw)
@@ -96,12 +97,12 @@ TEST_F(DebugWorkbenchWindowTest, SidebarButtonsEraseWithTheThemeBeforeOwnerDraw)
 		sidebar.SetVisible(true);
 		::SetPixel(dc, 0, 0, RGB(255, 0, 255));
 		FORWARD_WM_ERASEBKGND(button, dc, ::SendMessageW);
-		EXPECT_EQ(palette.sideBar.ToColorRef(), ::GetPixel(dc, 0, 0));
+		EXPECT_EQ(palette.Color(theme::ColorRole::SideBar).ToColorRef(), ::GetPixel(dc, 0, 0));
 		// A stale owner-draw focus bit alone must not put a focus border on the action.
 		ASSERT_NE(button, ::GetFocus());
 		DRAWITEMSTRUCT draw{ ODT_BUTTON, 14, 0, ODA_DRAWENTIRE, ODS_FOCUS, button, dc, { 0, 0, 1, 1 }, 0 };
 		FORWARD_WM_DRAWITEM(sidebar.GetHwnd(), &draw, ::SendMessageW);
-		EXPECT_EQ(palette.raised.ToColorRef(), ::GetPixel(dc, 0, 0));
+		EXPECT_EQ(palette.Color(theme::ColorRole::Raised).ToColorRef(), ::GetPixel(dc, 0, 0));
 		sidebar.SetVisible(false);
 	}
 	::SelectObject(dc, previous);

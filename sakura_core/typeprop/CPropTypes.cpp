@@ -32,191 +32,91 @@
 #include "CSelectLang.h"
 #include "env/DLLSHAREDATA.h"
 #include "sakura_rc.h"
-#include "apiwrap/DarkMode.h"
+#include <algorithm>
 
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                      メッセージ処理                         //
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-
-typedef INT_PTR (CPropTypes::*DISPATCH_EVENT_TYPE)(HWND,UINT,WPARAM,LPARAM);
-
-// 共通ダイアログプロシージャ
-INT_PTR CALLBACK PropTypesCommonProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam, DISPATCH_EVENT_TYPE pDispatch)
+void TypeMethodList::Add(int id, const WCHAR* name)
 {
-	PROPSHEETPAGE*	pPsp;
-	CPropTypes* pCPropTypes;
-	switch( uMsg ){
-	case WM_INITDIALOG:
-		pPsp = (PROPSHEETPAGE*)lParam;
-		pCPropTypes = reinterpret_cast<CPropTypes*>(pPsp->lParam);
-		DarkMode::setDarkWndSafe(hwndDlg);
-		if( nullptr != pCPropTypes ){
-			UpdateDialogFont( hwndDlg );
-			return (pCPropTypes->*pDispatch)( hwndDlg, uMsg, wParam, pPsp->lParam );
-		}else{
-			return FALSE;
-		}
-	default:
-		// Modified by KEITA for WIN64 2003.9.6
-		pCPropTypes = ( CPropTypes* )::GetWindowLongPtr( hwndDlg, DWLP_USER );
-		if( nullptr != pCPropTypes ){
-			return (pCPropTypes->*pDispatch)( hwndDlg, uMsg, wParam, lParam );
-		}else{
-			return FALSE;
-		}
-	}
+	if (name) m_plugins.emplace_back(id, name);
 }
 
-// 各種ダイアログプロシージャ
-typedef	INT_PTR (CPropTypes::*pDispatchPage)( HWND, UINT, WPARAM, LPARAM );
-#define GEN_PROPTYPES_CALLBACK(FUNC,CLASS) \
-INT_PTR CALLBACK FUNC(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam) \
-{ \
-	return PropTypesCommonProc(hwndDlg,uMsg,wParam,lParam,reinterpret_cast<pDispatchPage>(&CLASS::DispatchEvent)); \
-}
-GEN_PROPTYPES_CALLBACK(PropTypesScreen,		CPropTypesScreen)
-GEN_PROPTYPES_CALLBACK(PropTypesWindow,		CPropTypesWindow)
-GEN_PROPTYPES_CALLBACK(PropTypesColor,		CPropTypesColor)
-GEN_PROPTYPES_CALLBACK(PropTypesSupport,	CPropTypesSupport)
-GEN_PROPTYPES_CALLBACK(PropTypesRegex,		CPropTypesRegex)
-GEN_PROPTYPES_CALLBACK(PropTypesKeyHelp,	CPropTypesKeyHelp)
-
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                        生成と破棄                           //
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-
-CPropTypes::CPropTypes()
+void TypeMethodList::Remove(int id)
 {
-	{
-		static_assert( sizeof(CPropTypesScreen)  - sizeof(CPropTypes) == 0 );
-		static_assert( sizeof(CPropTypesWindow)  - sizeof(CPropTypes) == 0 );
-		static_assert( sizeof(CPropTypesColor)   - sizeof(CPropTypes) == 0 );
-		static_assert( sizeof(CPropTypesSupport) - sizeof(CPropTypes) == 0 );
-		static_assert( sizeof(CPropTypesRegex)   - sizeof(CPropTypes) == 0 );
-		static_assert( sizeof(CPropTypesKeyHelp) - sizeof(CPropTypes) == 0 );
-	}
-
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
-
-	// Mar. 31, 2003 genta メモリ削減のためポインタに変更
-	m_pCKeyWordSetMgr = &m_pShareData->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr;
-
-	(static_cast<CPropTypesScreen*>(this))->CPropTypes_Screen();
+	const auto found = std::ranges::find_if(m_plugins, [id](const auto& plugin) { return plugin.first == id; });
+	if (found != m_plugins.end()) m_plugins.erase(found);
 }
 
+int TypeMethodList::Populate(cxx::WindowMessage::Handle combo, int current) const
+{
+	// A control can notify its parent synchronously. Keep the displayed plugin names stable.
+	const auto plugins = m_plugins;
+	ApiWrap::Combo_ResetContent(combo);
+	int selection = 0;
+	const auto append = [combo, current, &selection](int id, const WCHAR* name) {
+		const int index = ApiWrap::Combo_AddString(combo, name);
+		if (index < 0) return;
+		if (ApiWrap::Combo_SetItemData(combo, index, id) == CB_ERR) {
+			::SendMessage(combo, CB_DELETESTRING, cxx::WindowMessage::ToWord(index), 0);
+			return;
+		}
+		if (current == id) selection = index;
+	};
+	for (const auto& [id, resource] : m_builtins) {
+		append(id, static_cast<size_t>(resource) < m_nativeNames.size() ? m_nativeNames[resource] : LS(resource));
+	}
+	for (const auto& [id, name] : plugins) append(id, name.c_str());
+	return selection;
+}
+
+std::optional<int> TypeMethodList::Selected(cxx::WindowMessage::Handle combo)
+{
+	const auto index = ApiWrap::Combo_GetCurSel(combo);
+	if (index < 0) return std::nullopt;
+	const auto id = ApiWrap::Combo_GetItemData(combo, index);
+	if (id == CB_ERR) return std::nullopt;
+	return static_cast<int>(id);
+}
+
+CPropTypes::CPropTypes() = default;
 CPropTypes::~CPropTypes() = default;
 
 /* 初期化 */
-void CPropTypes::Create( HINSTANCE hInstApp, HWND hwndParent )
+void CPropTypes::Create( HINSTANCE hInstApp, cxx::WindowMessage::Handle hwndParent )
 {
 	m_hInstance = hInstApp;		/* アプリケーションインスタンスのハンドル */
 	m_hwndParent = hwndParent;	/* オーナーウィンドウのハンドル */
 }
 
-struct TypePropSheetInfo {
-	int m_nTabNameId;										//!< TABの表示名
-	unsigned int resId;										//!< Property sheetに対応するDialog resource
-	INT_PTR (CALLBACK *DProc)(HWND, UINT, WPARAM, LPARAM);	//!< Dialog Procedure
-};
-
 // キーワード：タイプ別設定タブ順序(プロパティシート)
 /* プロパティシートの作成 */
 INT_PTR CPropTypes::DoPropertySheet( int nPageNum )
 {
-	INT_PTR				nRet;
-	int					nIdx;
-
-	// 2001/06/14 Start by asa-o: タイプ別設定に支援タブ追加
-	// 2001.11.17 add start MIK タイプ別設定に正規表現キーワードタブ追加
-	// 2006.04.10 fon ADD-start タイプ別設定に「キーワードヘルプ」タブを追加
-	// 2013.03.10 aroka ADD-start タイプ別設定に「ウィンドウ」タブを追加
-	static const TypePropSheetInfo TypePropSheetInfoList[] = {
-		{ STR_PROPTYPE_SCREEN,			IDD_PROP_SCREEN,	PropTypesScreen },
-		{ STR_PROPTYPE_COLOR,			IDD_PROP_COLOR,		PropTypesColor },
-		{ STR_PROPTYPE_WINDOW,			IDD_PROP_WINDOW,	PropTypesWindow },
-		{ STR_PROPTYPE_SUPPORT,			IDD_PROP_SUPPORT,	PropTypesSupport },
-		{ STR_PROPTYPE_REGEX_KEYWORD,	IDD_PROP_REGEX,		PropTypesRegex },
-		{ STR_PROPTYPE_KEYWORD_HELP,	IDD_PROP_KEYHELP,	PropTypesKeyHelp }
-	};
-
 	// カスタム色を共有メモリから取得
-	memcpy_raw( m_dwCustColors, m_pShareData->m_dwCustColors, sizeof(m_dwCustColors) );
+	memcpy_raw( m_dwCustColors, m_pShareData->CustomColors(), sizeof(m_dwCustColors) );
 	// 2005.11.30 Moca カスタム色の先頭にテキスト色を設定しておく
-	m_dwCustColors[0] = m_Types.m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cTEXT;
-	m_dwCustColors[1] = m_Types.m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cBACK;
+	m_dwCustColors[0] = m_Types.Syntax().Colors()[COLORIDX_TEXT].Colors().Text();
+	m_dwCustColors[1] = m_Types.Syntax().Colors()[COLORIDX_TEXT].Colors().Background();
 
-	std::wstring		sTabname[std::size(TypePropSheetInfoList)];
 	m_bChangeKeyWordSet = false;
-	PROPSHEETPAGE		psp[std::size(TypePropSheetInfoList)];
-	for( nIdx = 0; nIdx < int(std::size(TypePropSheetInfoList)); nIdx++ ){
-		sTabname[nIdx] = LS(TypePropSheetInfoList[nIdx].m_nTabNameId);
-
-		PROPSHEETPAGE *p = &psp[nIdx];
-		memset_raw( p, 0, sizeof_raw( *p ) );
-		p->dwSize      = sizeof_raw( *p );
-		p->dwFlags     = PSP_USETITLE | PSP_HASHELP;
-		p->hInstance   = CSelectLang::getLangRsrcInstance();
-		p->pszTemplate = MAKEINTRESOURCE( TypePropSheetInfoList[nIdx].resId );
-		p->pszIcon     = nullptr;
-		p->pfnDlgProc  = TypePropSheetInfoList[nIdx].DProc;
-		p->pszTitle    = sTabname[nIdx].c_str();
-		p->lParam      = (LPARAM)this;
-		p->pfnCallback = nullptr;
-	}
-
-	PROPSHEETHEADER psh = { sizeof(PROPSHEETHEADER) };
-	psh.dwSize     = sizeof(PROPSHEETHEADER);
-	psh.dwFlags    = PSH_NOAPPLYNOW | PSH_PROPSHEETPAGE | PSH_USEPAGELANG;
-	psh.hwndParent = m_hwndParent;
-	psh.hInstance  = CSelectLang::getLangRsrcInstance();
-	psh.pszIcon    = nullptr;
-	psh.pszCaption = LS( STR_PROPTYPE );	//L"タイプ別設定";	// Sept. 8, 2000 jepro 単なる「設定」から変更
-	psh.nPages     = nIdx;
-
-	//- 20020106 aroka # psh.nStartPage は unsigned なので負にならない
-	if( -1 == nPageNum ){
-		psh.nStartPage = m_nPageNum;
-	}
-	else if( 0 > nPageNum ){			//- 20020106 aroka
-		psh.nStartPage = 0;
-	}
-	else{
-		psh.nStartPage = nPageNum;
-	}
-	
-	if( psh.nPages - 1 < psh.nStartPage ){
-		psh.nStartPage = psh.nPages - 1;
-	}
-	psh.ppsp = psp;
-	psh.pfnCallback = nullptr;
-
-	nRet = MyPropertySheet( &psh );	// 2007.05.24 ryoji 独自拡張プロパティシート
-
-	if( -1 == nRet ){
-		WCHAR*	pszMsgBuf;
-		::FormatMessage(
-			FORMAT_MESSAGE_ALLOCATE_BUFFER |
-			FORMAT_MESSAGE_FROM_SYSTEM |
-			FORMAT_MESSAGE_IGNORE_INSERTS,
-			nullptr,
-			::GetLastError(),
-			MAKELANGID( LANG_NEUTRAL, SUBLANG_DEFAULT ), // デフォルト言語
-			(LPWSTR)&pszMsgBuf,
-			0,
-			nullptr
-		);
-		PleaseReportToAuthor(
-			nullptr,
-			LS(STR_PROPTYPE_ERR),
-			psh.nStartPage,
-			pszMsgBuf
-		);
-		::LocalFree( pszMsgBuf );
-	}
+	CPropTypesScreen screenPage(*this);
+	CPropTypesColor colorPage(*this);
+	CPropTypesWindow windowPage(*this);
+	CPropTypesSupport supportPage(*this);
+	CPropTypesRegex regexPage(*this);
+	CPropTypesKeyHelp keyHelpPage(*this);
+	const PROPSHEETPAGE pages[] = {
+		screenPage.Describe(STR_PROPTYPE_SCREEN, IDD_PROP_SCREEN),
+		colorPage.Describe(STR_PROPTYPE_COLOR, IDD_PROP_COLOR),
+		windowPage.Describe(STR_PROPTYPE_WINDOW, IDD_PROP_WINDOW),
+		supportPage.Describe(STR_PROPTYPE_SUPPORT, IDD_PROP_SUPPORT),
+		regexPage.Describe(STR_PROPTYPE_REGEX_KEYWORD, IDD_PROP_REGEX),
+		keyHelpPage.Describe(STR_PROPTYPE_KEYWORD_HELP, IDD_PROP_KEYHELP),
+	};
+	static_assert(std::size(pages) == ID_PROPTYPE_PAGENUM_MAX);
+	const auto nRet = PropertyPage::ShowSheet(m_hwndParent, STR_PROPTYPE, STR_PROPTYPE_ERR, pages,
+		nPageNum == -1 ? static_cast<int>(m_nPageNum) : nPageNum);
 
 	// カスタム色を共有メモリに設定
-	memcpy_raw( m_pShareData->m_dwCustColors, m_dwCustColors, sizeof(m_dwCustColors) );
+	m_pShareData->SaveCustomColors(m_dwCustColors);
 
 	return nRet;
 }
@@ -229,7 +129,7 @@ INT_PTR CPropTypes::DoPropertySheet( int nPageNum )
 //2001.05.18 Stonee 機能番号からヘルプトピック番号を調べるようにした
 //2001.07.03 JEPRO  支援タブのヘルプを有効化
 //2001.11.17 MIK    IDD_PROP_REGEX
-void CPropTypes::OnHelp( HWND hwndParent, int nPageID )
+void TypeSettingsPage::OnHelp( cxx::WindowMessage::Handle hwndParent, int nPageID )
 {
 	int		nContextID;
 	switch( nPageID ){
@@ -244,55 +144,4 @@ void CPropTypes::OnHelp( HWND hwndParent, int nPageID )
 	if( -1 != nContextID ){
 		MyWinHelp( hwndParent, HELP_CONTEXT, nContextID );	// 2006.10.10 ryoji MyWinHelpに変更に変更
 	}
-}
-
-/*!	コントロールにフォント設定する
-	@date 2013.04.24 Uchi
-*/
-HFONT CPropTypes::SetCtrlFont( HWND hwndDlg, int idc_ctrl, const LOGFONT& lf )
-{
-	HFONT	hFont;
-	HWND	hCtrl;
-
-	// 論理フォントを作成
-	hCtrl = ::GetDlgItem( hwndDlg, idc_ctrl );
-	hFont = ::CreateFontIndirect( &lf );
-	if (hFont) {
-		// フォントの設定
-		::SendMessage( hCtrl, WM_SETFONT, (WPARAM)hFont, MAKELPARAM(FALSE, 0) );
-	}
-
-	return hFont;
-}
-
-/*!	フォントラベルにフォントとフォント名設定する
-	@date 2013.04.24 Uchi
-*/
-HFONT CPropTypes::SetFontLabel( HWND hwndDlg, int idc_static, const LOGFONT& lf, int nps, bool bUse)
-{
-	HFONT	hFont;
-	WCHAR	szFontName[80];
-	LOGFONT lfTemp;
-	lfTemp = lf;
-
-	// 大きすぎるフォントは小さく表示
-	LONG limitSize = ::DpiPointsToPixels( 16 );
-	if ( lfTemp.lfHeight < -limitSize ) {
-		lfTemp.lfHeight = -limitSize;
-	}
-
-	if (bUse) {
-		hFont = SetCtrlFont( hwndDlg, idc_static, lfTemp );
-
-		// フォント名の設定
-		auto_sprintf( szFontName, nps % 10 ? L"%s(%.1fpt)" : L"%s(%.0fpt)",
-			lf.lfFaceName, double(nps)/10 );
-		ApiWrap::DlgItem_SetText( hwndDlg, idc_static, szFontName );
-	}
-	else {
-		hFont = nullptr;
-		ApiWrap::DlgItem_SetText( hwndDlg, idc_static, L"" );
-	}
-
-	return hFont;
 }

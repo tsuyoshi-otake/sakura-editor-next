@@ -6,6 +6,8 @@
  */
 
 #include "StdAfx.h"
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/logs/LogSession.h"
 
@@ -55,10 +57,7 @@ bool IsLogSessionFolderName(std::wstring_view name) noexcept
 		}
 	}
 	if (name[15] != L'-') return false;
-	for (std::size_t index = 16; index < name.size(); ++index) {
-		if (name[index] < L'0' || name[index] > L'9') return false;
-	}
-	return true;
+	return std::ranges::all_of(name.substr(16), [](wchar_t digit) { return digit >= L'0' && digit <= L'9'; });
 }
 
 std::vector<std::wstring> SelectExpiredLogSessions(
@@ -77,14 +76,14 @@ std::vector<std::wstring> SelectExpiredLogSessions(
 bool IsLogSessionProcessRunning(std::wstring_view sessionName) noexcept
 {
 	if (!IsLogSessionFolderName(sessionName)) return false;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 		const auto digits = [&](std::size_t offset, std::size_t count) {
 			int value = 0;
 			for (std::size_t index = 0; index < count; ++index) value = value * 10 + (sessionName[offset + index] - L'0');
 			return value;
 		};
-		unsigned long long pid = 0;
-		for (std::size_t index = 16; index < sessionName.size(); ++index) pid = pid * 10 + (sessionName[index] - L'0');
+		const auto pid = std::accumulate(sessionName.begin() + 16, sessionName.end(), 0ULL,
+			[](unsigned long long prefix, wchar_t digit) { return prefix * 10 + (digit - L'0'); });
 		if (pid == 0 || pid > 0xFFFFFFFFULL) return false;
 		const HANDLE process = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
 		if (process == nullptr) {
@@ -121,15 +120,15 @@ bool IsLogSessionProcessRunning(std::wstring_view sessionName) noexcept
 		// one-second resolution and clock rounding.
 		constexpr unsigned long long kSlack = 2ULL * 10'000'000ULL;
 		return ticks(created) <= ticks(start) + kSlack;
-	} catch (...) {
+	}, [&]() -> bool {
 		return true;
-	}
+	});
 }
 
 bool PrepareLogSession(ILogFileSystem& files, const LogSessionLayout& layout, const LogSessionLiveness& isLive,
 	const std::function<bool()>& stopRequested) noexcept
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 		if (!files.CreateDirectories(layout.WindowFolder())) return false;
 		if (auto names = files.ListDirectories(layout.root)) {
 			for (const auto& expired : SelectExpiredLogSessions(std::move(*names), layout.sessionName)) {
@@ -139,9 +138,9 @@ bool PrepareLogSession(ILogFileSystem& files, const LogSessionLayout& layout, co
 			}
 		}
 		return true;
-	} catch (...) {
+	}, [&]() -> bool {
 		return false;
-	}
+	});
 }
 
 } // namespace workbench::logs

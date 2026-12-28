@@ -5,12 +5,15 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 
 #include "terminal/model/TerminalModel.h"
 #include "terminal/parser/TerminalParser.h"
-#include "terminal/window/CTerminalWnd.h"
-#include "terminal/window/TerminalRenderMapping.h"
-#include "terminal/window/TerminalSurfaceAdapter.h"
+#include "terminal/presentation/CTerminalWnd.h"
+#include "terminal/presentation/TerminalNativeFrameBridge.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
+#include "terminal/presentation/TerminalSurfaceAdapter.h"
 
 #include <gtest/gtest.h>
 
@@ -20,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace terminal {
@@ -27,13 +31,112 @@ namespace {
 
 using workbench::rendering::EFrameSurfaceAdapterStatus;
 
+TEST(TerminalNativeFrameBridge, ClosingOnePanePreservesTheOtherUntilRuntimeShutdown)
+{
+	using Delivery = TerminalNativeFrameBridge::Delivery;
+	using SurfaceId = workbench::rendering::FrameSurfaceId;
+	const auto instance = ::GetModuleHandleW(nullptr);
+	const cxx::ResourceHolder<&::DestroyWindow> parent(::CreateWindowExW(
+		WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP,
+		0, 0, 480, 240, nullptr, nullptr, instance, nullptr));
+	ASSERT_TRUE(parent);
+	std::vector<SurfaceId> registered;
+	std::vector<SurfaceId> updated;
+	std::vector<SurfaceId> retired;
+	auto bridge = std::make_shared<TerminalNativeFrameBridge>(
+		[&](const auto& registration) { registered.push_back(registration.presentation.surfaceId); },
+		[&](const auto& registration) { updated.push_back(registration.presentation.surfaceId); },
+		[&](const SurfaceId id, const std::uint64_t lifetime) {
+			EXPECT_EQ(1u, lifetime);
+			retired.push_back(id);
+		}, nullptr);
+	CTerminalWnd first(TerminalSurfaceIdForTab(1));
+	CTerminalWnd second(TerminalSurfaceIdForTab(2));
+	ASSERT_TRUE(first.Create(parent.get(), instance));
+	ASSERT_TRUE(second.Create(parent.get(), instance));
+	first.SetNativeFrameBridge(bridge);
+	second.SetNativeFrameBridge(bridge);
+	second.SetNativeFrameBridge(bridge);
+	const std::vector<SurfaceId> identities{ first.StableSurfaceId(), second.StableSurfaceId() };
+	EXPECT_EQ(identities, registered);
+
+	first.Close();
+	first.Close();
+	ASSERT_EQ(1u, retired.size());
+	EXPECT_EQ(identities.front(), retired.front());
+	ASSERT_TRUE(second.NotifyFrameLayout().Accepted());
+	ASSERT_FALSE(updated.empty());
+	EXPECT_EQ(identities.back(), updated.back());
+	ASSERT_TRUE(::DestroyWindow(second.GetHwnd()));
+	second.Close();
+	EXPECT_EQ(identities, retired);
+
+	bridge->Close();
+	bridge->Close();
+	EXPECT_EQ(Delivery::Closed, bridge->CloseSurface(identities.back(), 1));
+	EXPECT_EQ(identities, retired);
+}
+
+TEST(TerminalNativeFrameBridge, ReentrantCloseReleasesCapturesAfterTheActiveDispatch)
+{
+	using Delivery = TerminalNativeFrameBridge::Delivery;
+	workbench::rendering::FrameNativeSurfaceRegistration registration;
+	auto token = std::make_shared<int>(7);
+	const std::weak_ptr<int> lifetime = token;
+	TerminalNativeFrameBridgePtr bridge;
+	bridge = std::make_shared<TerminalNativeFrameBridge>(
+		[&, active = std::move(token)](const auto&) {
+			bridge->Close();
+			EXPECT_FALSE(lifetime.expired());
+			EXPECT_EQ(7, *active);
+			EXPECT_EQ(Delivery::Closed, bridge->Update(registration));
+		}, nullptr, nullptr, nullptr);
+	EXPECT_EQ(Delivery::Unbound, bridge->Update(registration));
+	EXPECT_EQ(Delivery::Delivered, bridge->Register(registration));
+	EXPECT_TRUE(lifetime.expired());
+	EXPECT_EQ(Delivery::Closed, bridge->Register(registration));
+}
+
+TEST(TerminalNativeFrameBridge, CallbackFailuresStayLocalAndDoNotDisableLaterDelivery)
+{
+	using Delivery = TerminalNativeFrameBridge::Delivery;
+	bool reject = true;
+	TerminalNativeFrameBridge bridge(
+		[](const auto&) { throw 1; },
+		[](const auto&) { throw 2; },
+		[](auto, auto) { throw 3; },
+		[&](auto) {
+			if (std::exchange(reject, false)) throw 4;
+		});
+	const workbench::rendering::FrameNativeSurfaceRegistration registration{
+		.presentation = {
+			.surfaceId = 1, .surfaceLifetimeEpoch = 1, .deviceEpoch = 1,
+			.layoutEpoch = 1, .width = 1, .height = 1, .visible = true,
+		},
+	};
+	const auto frame = std::make_shared<const CTerminalWnd::NativeFrame>(CTerminalWnd::NativeFrame{
+		.surfaceId = 1, .surfaceLifetimeEpoch = 1, .deviceEpoch = 1, .displayEpoch = 1,
+		.layoutEpoch = 1, .requestId = 1, .width = 1, .height = 1, .pitch = 4,
+		.pixels = std::make_shared<const std::vector<std::uint8_t>>(4u),
+	});
+	ASSERT_TRUE(frame->IsValid());
+	EXPECT_EQ(Delivery::CallbackFailed, bridge.Register(registration));
+	EXPECT_EQ(Delivery::CallbackFailed, bridge.Update(registration));
+	EXPECT_EQ(Delivery::CallbackFailed, bridge.CloseSurface(1, 1));
+	EXPECT_EQ(Delivery::InvalidFrame, bridge.Submit({}));
+	EXPECT_EQ(Delivery::CallbackFailed, bridge.Submit(frame));
+	EXPECT_EQ(Delivery::Delivered, bridge.Submit(frame));
+	bridge.Close();
+	EXPECT_EQ(Delivery::Closed, bridge.Submit(frame));
+}
+
 TEST(TerminalSurfaceAdapter, StreamingRowsPublishNativePixelsWithoutAnotherParentLayout)
 {
 	// Completely off-screen children can receive empty PAINTSTRUCT clips.
 	// A transparent, nonactivating parent keeps a drawable client area.
 	const auto instance = ::GetModuleHandleW(nullptr);
 	struct Parent {
-		HWND hwnd;
+		const cxx::WindowMessage::Handle hwnd;
 		~Parent() { if (hwnd) ::DestroyWindow(hwnd); }
 	} parent{ ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
 		L"STATIC", L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0,

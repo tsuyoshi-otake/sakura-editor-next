@@ -10,15 +10,18 @@
 #include "StdAfx.h"
 
 #include "workbench/workspace/WorkspaceArtifactDocumentSourceController.h"
+#include "workbench/RetiringWorker.h"
+#include "workbench/workspace/WorkspaceFolderLimits.h"
 
 #include <sakura/serialization/JsoncDocument.h>
 #include <sakura/uri/UriIdentity.h>
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
 #include <chrono>
-#include <exception>
+#include <condition_variable>
 #include <limits>
-#include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace workbench::workspace {
@@ -29,10 +32,11 @@ using platform::filesystem::EFileWatchEventType;
 using platform::filesystem::FileReadOptions;
 using platform::filesystem::FileWatchEvent;
 using platform::filesystem::FileWatchOptions;
+using platform::foundation::CallbackBoundary;
 using platform::uri::Uri;
 using platform::uri::UriIdentityService;
 
-constexpr std::size_t kMaximumWorkspaceFolders = 64;
+using TopologySnapshot = std::shared_ptr<const WorkspaceArtifactDocumentSourceRequest>;
 
 bool IsUsableResource(const Uri& resource) noexcept
 {
@@ -45,7 +49,7 @@ std::optional<Uri> ParentDirectory(const Uri& resource)
 	const auto separator = resource.Path().find_last_of(L'/');
 	if (separator == std::wstring::npos || separator == 0) return std::nullopt;
 	return Uri::FromComponents(resource.Scheme(), resource.Authority(), resource.Path().substr(0, separator),
-		std::nullopt, std::nullopt, resource.HasAuthority()).value;
+		std::nullopt, std::nullopt, resource.HasAuthority()).ToOptional();
 }
 
 std::optional<Uri> ChildResource(const Uri& directory, const wchar_t* name)
@@ -55,7 +59,7 @@ std::optional<Uri> ChildResource(const Uri& directory, const wchar_t* name)
 	if (path.back() != L'/') path.push_back(L'/');
 	path += name;
 	return Uri::FromComponents(directory.Scheme(), directory.Authority(), std::move(path),
-		std::nullopt, std::nullopt, directory.HasAuthority()).value;
+		std::nullopt, std::nullopt, directory.HasAuthority()).ToOptional();
 }
 
 std::optional<Uri> VscodeDirectory(const Uri& folder) { return ChildResource(folder, L".vscode"); }
@@ -71,74 +75,82 @@ std::optional<Uri> ArtifactInFolder(const Uri& folder, EWorkspaceArtifactDocumen
 	return std::nullopt;
 }
 
-struct TopologyEntry final {
-	Uri root;
-	struct Target final {
-		std::optional<Uri> member;
-		bool rebuildOnRelevantChange = false;
-	};
-	std::vector<Target> targets;
-};
+class TopologyEntry final {
+public:
+	explicit TopologyEntry(Uri root) : m_root(std::move(root)) {}
+	const Uri& Root() const noexcept { return m_root; }
 
-bool SameTarget(const TopologyEntry::Target& entry,
-	const std::optional<Uri>& member, bool rebuildOnRelevantChange) noexcept
-{
-	return entry.rebuildOnRelevantChange == rebuildOnRelevantChange
-		&& entry.member.has_value() == member.has_value()
-		&& (!entry.member || UriIdentityService::IsEqual(*entry.member, *member));
-}
+	void Add(Uri member, bool rebuild)
+	{
+		if (!Contains(member, rebuild)) m_targets.emplace_back(std::move(member), rebuild);
+	}
+
+	bool SameTargets(const TopologyEntry& desired) const noexcept
+	{
+		return m_targets.size() == desired.m_targets.size()
+			&& std::all_of(desired.m_targets.begin(), desired.m_targets.end(), [&](const auto& target) {
+				return Contains(target.member, target.rebuild);
+			});
+	}
+
+	//! A rename can affect both the old and new member. A directory change
+	//! wins over an ordinary file reload when one watch serves both roles.
+	[[nodiscard]] std::optional<bool> RebuildFor(const FileWatchEvent& event) const noexcept
+	{
+		std::optional<bool> rebuild;
+		for (const auto& target : m_targets) {
+			if (!UriIdentityService::IsEqual(event.Resource(), target.member)
+				&& (!event.PreviousUri() || !UriIdentityService::IsEqual(*event.PreviousUri(), target.member))) continue;
+			if (target.rebuild) return true;
+			rebuild = false;
+		}
+		return rebuild;
+	}
+
+private:
+	struct Target final {
+		Target(Uri resource, bool rebuildTopology)
+			: member(std::move(resource)), rebuild(rebuildTopology) {}
+		const Uri member;
+		const bool rebuild;
+	};
+	[[nodiscard]] bool Contains(const Uri& member, bool rebuild) const noexcept
+	{
+		return std::any_of(m_targets.begin(), m_targets.end(), [&](const auto& target) {
+			return target.rebuild == rebuild && UriIdentityService::IsEqual(target.member, member);
+		});
+	}
+	Uri m_root;
+	std::vector<Target> m_targets;
+};
 
 std::vector<TopologyEntry> BuildTopology(const WorkspaceArtifactDocumentSourceRequest& request)
 {
 	std::vector<TopologyEntry> topology;
-	auto add = [&topology](const Uri& root, std::optional<Uri> member, bool rebuildOnRelevantChange) {
-		for (auto& existing : topology) {
-			if (!UriIdentityService::IsEqual(existing.root, root)) continue;
-			const auto duplicate = std::any_of(existing.targets.begin(), existing.targets.end(),
-				[&member, rebuildOnRelevantChange](const auto& target) {
-					return SameTarget(target, member, rebuildOnRelevantChange);
-				});
-			if (!duplicate) existing.targets.push_back({ std::move(member), rebuildOnRelevantChange });
-			return;
-		}
-		topology.push_back({ root, { { std::move(member), rebuildOnRelevantChange } } });
+	std::unordered_map<std::wstring, std::size_t> roots;
+	auto add = [&](const Uri& root, Uri member, bool rebuild) {
+		const auto [slot, inserted] = roots.try_emplace(UriIdentityService::MakeComparisonKey(root), topology.size());
+		if (inserted) topology.emplace_back(root);
+		topology[slot->second].Add(std::move(member), rebuild);
 	};
 
 	if (request.workspaceConfiguration) {
 		if (auto parent = ParentDirectory(*request.workspaceConfiguration)) {
-			add(*parent, request.workspaceConfiguration, false);
+			add(*parent, *request.workspaceConfiguration, false);
 		}
 	}
 	for (const auto& folder : request.workspaceFolders) {
 		auto vscode = VscodeDirectory(folder);
-		if (vscode) add(folder, vscode, true);
 		if (!vscode) continue;
+		add(folder, *vscode, true);
 		for (const auto kind : { EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentKind::Launch }) {
-			if (auto artifact = ArtifactInFolder(folder, kind)) add(*vscode, std::move(artifact), false);
+			if (auto artifact = ArtifactInFolder(folder, kind)) add(*vscode, std::move(*artifact), false);
 		}
 	}
 	return topology;
 }
 
 } // namespace
-
-struct CWorkspaceArtifactDocumentSourceController::WatchSlot final {
-	struct Target final {
-		std::optional<Uri> member;
-		bool rebuildOnRelevantChange = false;
-	};
-
-	struct WatchHandle final {
-		std::unique_ptr<platform::filesystem::IFileWatch> watch;
-	};
-
-	explicit WatchSlot(Uri rootValue) : root(std::move(rootValue)) {}
-	Uri root;
-	std::vector<Target> targets;
-	std::shared_ptr<WatchHandle> handle;
-	std::thread worker;
-	std::optional<workbench::WorkerRetirementService::Reservation> workerRetirement;
-};
 
 struct CWorkspaceArtifactDocumentSourceController::SharedState final {
 	SharedState(
@@ -149,29 +161,186 @@ struct CWorkspaceArtifactDocumentSourceController::SharedState final {
 	{
 	}
 
+	// The controller selects the active generation. Only that generation can
+	// mutate its watches, dispatcher, pending work and retirement accounting.
+	[[nodiscard]] bool IsDispatcherThread() noexcept
+	{
+		std::lock_guard lock(mutex);
+		return dispatcher.IsCurrentThread();
+	}
+	[[nodiscard]] bool IsRetirementFinalized() noexcept
+	{
+		std::lock_guard lock(mutex);
+		return retirementFinalized;
+	}
+
+	[[nodiscard]] static WorkspaceArtifactDocumentSourceResult Start(
+		const std::shared_ptr<SharedState>& state, const WorkspaceArtifactDocumentSourceRequest& initialRequest,
+		ReloadCallback onReload) noexcept;
+	[[nodiscard]] WorkspaceArtifactDocumentSourceResult Update(const WorkspaceArtifactDocumentSourceRequest& replacement) noexcept;
+	[[nodiscard]] WorkspaceArtifactDocumentSourceResult Stop() noexcept;
+	[[nodiscard]] WorkspaceArtifactDocumentSourceResult ReloadSnapshot(bool initial = false) noexcept;
+
+private:
+	struct WatchSlot;
+	struct ReloadOneResult;
+	class ThreadCompletion final {
+	public:
+		explicit ThreadCompletion(SharedState& owner) noexcept : m_owner(owner) {}
+		~ThreadCompletion() { m_owner.MarkThreadFinished(); }
+		ThreadCompletion(const ThreadCompletion&) = delete;
+		ThreadCompletion& operator=(const ThreadCompletion&) = delete;
+	private:
+		SharedState& m_owner;
+	};
+
+	[[nodiscard]] static bool StartWorkersLocked(const std::shared_ptr<SharedState>& state);
+	void MarkThreadFinished() noexcept;
+	static void RebuildTopology(const std::shared_ptr<SharedState>& state) noexcept;
+	static void DispatchMain(const std::shared_ptr<SharedState>& state) noexcept;
+	static void WorkerMain(const std::shared_ptr<SharedState>& state,
+		const std::shared_ptr<WatchSlot>& slot) noexcept;
+	[[nodiscard]] bool AcceptsUpdatesLocked() const noexcept { return started && !stopping; }
+	void QueueLocked(bool rebuild) noexcept;
+	void NotifyReload(const WorkspaceArtifactDocumentSourceResult& result) noexcept;
+	[[nodiscard]] ReloadOneResult ReloadOne(
+		EWorkspaceArtifactDocumentKind kind, EWorkspaceArtifactDocumentSource source,
+		const std::optional<Uri>& folderUri, const Uri& resource, std::uint64_t generation) noexcept;
+	[[nodiscard]] std::uint64_t NextRevision() noexcept;
+	[[nodiscard]] bool CanDispatch() noexcept;
+
 	std::shared_ptr<platform::filesystem::IFileService> fileService;
 	std::shared_ptr<CWorkspaceArtifactDocumentService> documentService;
-	mutable std::mutex mutex;
+	std::mutex mutex;
 	std::condition_variable pending;
-	std::optional<WorkspaceArtifactDocumentSourceRequest> request;
-	ReloadCallback callback;
+	TopologySnapshot request;
+	std::shared_ptr<const ReloadCallback> callback;
 	std::vector<std::shared_ptr<WatchSlot>> slots;
-	std::thread dispatcher;
-	std::optional<workbench::WorkerRetirementService::Reservation> dispatcherRetirement;
 	std::uint64_t nextRevision = 1;
 	bool started = false;
 	bool stopping = false;
 	bool rebuildRequested = false;
 	bool reloadPending = false;
 	bool rebuilding = false;
-	std::size_t activeDocumentOperations = 0;
 	std::size_t liveThreads = 0;
 	bool retirementFinalized = false;
+	workbench::RetiringWorker dispatcher;
 };
 
-struct CWorkspaceArtifactDocumentSourceController::ReloadOneResult final {
-	WorkspaceArtifactDocumentResult document;
-	std::optional<EFileResultStatus> fileStatus;
+struct CWorkspaceArtifactDocumentSourceController::SharedState::WatchSlot final {
+	class WatchHandle final {
+	public:
+		static std::shared_ptr<WatchHandle> Open(platform::filesystem::IFileService& service,
+			const Uri& directory) noexcept
+		{
+			// A watch is optional. Stage its cancellation owner before calling
+			// the provider so an allocation failure cannot orphan a watch.
+			return CallbackBoundary::Invoke([&]() -> std::shared_ptr<WatchHandle> {
+				auto owner = std::make_shared<WatchHandle>();
+				auto result = service.Watch(directory, FileWatchOptions { .recursive = false });
+				if (!result.Succeeded() || !result.Value() || !*result.Value()) return {};
+				owner->m_watch = std::move(result).TakeValue();
+				return owner;
+			}, []() noexcept { return std::shared_ptr<WatchHandle>{}; });
+		}
+
+		~WatchHandle() { Cancel(); }
+		void Cancel() noexcept
+		{
+			// A prepared handle may never be installed. For a live watch the
+			// reaper retains the worker even if cancellation is rejected.
+			if (!m_watch || std::exchange(m_cancelled, true)) return;
+			(void)CallbackBoundary::Try([&] { (void)m_watch->Cancel(); });
+		}
+		platform::filesystem::FileResult<FileWatchEvent> Next() noexcept
+		{
+			return CallbackBoundary::Invoke([&] { return m_watch->Next(); }, []() noexcept {
+				return platform::filesystem::FileResult<FileWatchEvent>::Failure(EFileResultStatus::Failed);
+			});
+		}
+
+	private:
+		std::unique_ptr<platform::filesystem::IFileWatch> m_watch;
+		bool m_cancelled = false;
+	};
+
+	WatchSlot(TopologyEntry entry, workbench::WorkerRetirementService::Reservation slot,
+		std::shared_ptr<WatchHandle> initialHandle)
+		: binding(std::move(entry)), handle(std::move(initialHandle)), worker(std::move(slot)) {}
+
+	bool Watches(const Uri& directory) const noexcept
+	{
+		return UriIdentityService::IsEqual(binding.Root(), directory);
+	}
+	bool NeedsReplacementLocked(const TopologyEntry& desired) const noexcept
+	{
+		return !handle || !binding.SameTargets(desired);
+	}
+	void ObserveChangeLocked(SharedState& owner, const FileWatchEvent& event) noexcept
+	{
+		canRepair = true;
+		const auto rebuild = binding.RebuildFor(event);
+		if (rebuild && !(owner.rebuilding && *rebuild)) owner.QueueLocked(*rebuild);
+	}
+
+	// All handle transitions use the generation lock. A lost watch keeps its
+	// admitted worker asleep until repair or removal, even if Watch fails.
+	std::shared_ptr<WatchHandle> AwaitHandleLocked(std::unique_lock<std::mutex>& lock)
+	{
+		changed.wait(lock, [this] { return removed || handle; });
+		return removed ? nullptr : handle;
+	}
+	bool IsCurrentLocked(const std::shared_ptr<WatchHandle>& observed) const noexcept
+	{
+		return !removed && handle == observed;
+	}
+	bool InvalidateLocked() noexcept
+	{
+		handle.reset();
+		// If the provider immediately returns another broken watch, wait for
+		// a topology refresh. Never drive an unbounded re-open loop.
+		return std::exchange(canRepair, false);
+	}
+	std::shared_ptr<WatchHandle> ReplaceLocked(TopologyEntry replacementBinding,
+		std::shared_ptr<WatchHandle> replacement) noexcept
+	{
+		binding = std::move(replacementBinding);
+		auto previous = std::exchange(handle, std::move(replacement));
+		changed.notify_one();
+		return previous;
+	}
+	void RemoveLocked() noexcept
+	{
+		removed = true;
+		changed.notify_one();
+	}
+	void CancelRemoved() noexcept { if (handle) handle->Cancel(); }
+
+	static bool Start(const std::shared_ptr<SharedState>& state,
+		const std::shared_ptr<WatchSlot>& slot) noexcept
+	{
+		return slot->worker.TryStart(WorkerMain, state, slot);
+	}
+	void Retire() noexcept { worker.Retire(); }
+
+private:
+	TopologyEntry binding;
+	std::shared_ptr<WatchHandle> handle;
+	std::condition_variable changed;
+	bool removed = false;
+	bool canRepair = true;
+	workbench::RetiringWorker worker;
+};
+
+struct CWorkspaceArtifactDocumentSourceController::SharedState::ReloadOneResult final {
+	ReloadOneResult(WorkspaceArtifactDocumentResult result, std::optional<EFileResultStatus> status) noexcept
+		: fileStatus(status), m_document(std::move(result)) {}
+
+	const std::optional<EFileResultStatus> fileStatus;
+	[[nodiscard]] WorkspaceArtifactDocumentResult TakeDocument() && noexcept { return std::move(m_document); }
+
+private:
+	WorkspaceArtifactDocumentResult m_document;
 };
 
 CWorkspaceArtifactDocumentSourceController::CWorkspaceArtifactDocumentSourceController(
@@ -196,574 +365,441 @@ EWorkspaceArtifactDocumentSourceStatus CWorkspaceArtifactDocumentSourceControlle
 	if (request.workspaceConfiguration && !IsUsableResource(*request.workspaceConfiguration)) {
 		return EWorkspaceArtifactDocumentSourceStatus::InvalidRequest;
 	}
-	for (const auto& folder : request.workspaceFolders) {
-		if (!IsUsableResource(folder)) return EWorkspaceArtifactDocumentSourceStatus::InvalidRequest;
+	if (!std::ranges::all_of(request.workspaceFolders, IsUsableResource)) {
+		return EWorkspaceArtifactDocumentSourceStatus::InvalidRequest;
 	}
 	return EWorkspaceArtifactDocumentSourceStatus::Started;
 }
 
 WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::Start(
-	WorkspaceArtifactDocumentSourceRequest request, ReloadCallback callback) noexcept
+	const WorkspaceArtifactDocumentSourceRequest& request, ReloadCallback callback) noexcept
 {
 	const auto validity = ValidateRequest(request);
 	if (validity != EWorkspaceArtifactDocumentSourceStatus::Started) return { validity };
-	{
-		const auto state = m_state;
-		std::lock_guard lock(state->mutex);
-		if (state->dispatcher.joinable() && state->dispatcher.get_id() == std::this_thread::get_id()) {
-			return { EWorkspaceArtifactDocumentSourceStatus::ReentrantStopDenied };
-		}
+	if (m_state.load(std::memory_order_acquire)->IsDispatcherThread()) {
+		return { EWorkspaceArtifactDocumentSourceStatus::ReentrantStopDenied };
 	}
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
-	const auto stopped = StopLocked();
+	const auto stopped = m_state.load(std::memory_order_acquire)->Stop();
 	if (!stopped.Succeeded() && stopped.status != EWorkspaceArtifactDocumentSourceStatus::NotStarted) return stopped;
 
-	const auto state = std::make_shared<SharedState>(m_fileService, m_documentService);
-	m_state = state;
-	auto dispatcherRetirement = workbench::WorkerRetirementService::Instance().TryReserve();
-	if (!dispatcherRetirement) return { EWorkspaceArtifactDocumentSourceStatus::RetirementUnavailable };
-	{
-		std::lock_guard lock(state->mutex);
-		state->request = std::move(request);
-		state->callback = std::move(callback);
-		state->dispatcherRetirement.emplace(std::move(*dispatcherRetirement));
-		state->started = true;
-	}
-
-	try {
-		if (!state->fileService || !state->documentService) throw std::runtime_error("workspace artifact source dependencies are unavailable");
-		const auto generation = state->request->generation;
-		const auto generationResult = state->documentService->BeginGeneration(generation);
-		if (generationResult.status == EWorkspaceArtifactDocumentStatus::Stopped) {
-			throw std::runtime_error("workspace artifact document service is stopped");
-		}
-		auto initial = ReloadSnapshot(state);
-		{
-			std::lock_guard lock(state->mutex);
-			if (!StartWorkersLocked(state)) throw std::runtime_error("workspace artifact watch worker creation failed");
-			state->retirementFinalized = false;
-			++state->liveThreads;
-			try {
-				state->dispatcher = std::thread([state] { DispatchMain(state); });
-			} catch (...) {
-				--state->liveThreads;
-				throw;
-			}
-		}
-		initial.status = EWorkspaceArtifactDocumentSourceStatus::Started;
-		return initial;
-	} catch (...) {
-		(void)StopLocked();
-		return { EWorkspaceArtifactDocumentSourceStatus::StartFailed };
-	}
+	auto state = CallbackBoundary::Invoke([&] {
+		return std::make_shared<SharedState>(m_fileService, m_documentService);
+	}, []() noexcept { return std::shared_ptr<SharedState>{}; });
+	if (!state) return { EWorkspaceArtifactDocumentSourceStatus::StartFailed };
+	m_state.store(state, std::memory_order_release);
+	return SharedState::Start(state, request, std::move(callback));
 }
 
 WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::Update(
-	WorkspaceArtifactDocumentSourceRequest request) noexcept
+	const WorkspaceArtifactDocumentSourceRequest& request) noexcept
 {
 	const auto validity = ValidateRequest(request);
 	if (validity != EWorkspaceArtifactDocumentSourceStatus::Started) return { validity };
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
-	const auto state = m_state;
-	const auto generation = request.generation;
-	{
-		std::lock_guard lock(state->mutex);
-		if (!state->started || state->stopping) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
-		if (!state->request || request.generation <= state->request->generation) return { EWorkspaceArtifactDocumentSourceStatus::InvalidRequest };
-		state->request = std::move(request);
-		state->rebuildRequested = true;
-		state->reloadPending = true;
-	}
-	if (!state->documentService || state->documentService->BeginGeneration(generation).status == EWorkspaceArtifactDocumentStatus::Stopped) {
-		return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
-	}
-	{
-		std::lock_guard lock(state->mutex);
-		if (!state->started || state->stopping) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
-		state->pending.notify_one();
-	}
-	return { EWorkspaceArtifactDocumentSourceStatus::Updated };
+	return m_state.load(std::memory_order_acquire)->Update(request);
 }
 
 WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::Reload() noexcept
 {
-	const auto state = m_state;
-	if (!CanDispatch(state)) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
-	return ReloadSnapshot(state);
-}
-
-bool CWorkspaceArtifactDocumentSourceController::StartWorkersLocked(const std::shared_ptr<SharedState>& state)
-{
-	if (!state->request || !state->fileService) return false;
-	for (const auto& entry : BuildTopology(*state->request)) {
-		const auto duplicate = std::any_of(state->slots.begin(), state->slots.end(),
-			[&entry](const auto& slot) { return UriIdentityService::IsEqual(slot->root, entry.root); });
-		if (duplicate) continue;
-		auto retirement = workbench::WorkerRetirementService::Instance().TryReserve();
-		if (!retirement) continue; // Watch support is explicitly best effort.
-		platform::filesystem::FileResult<std::unique_ptr<platform::filesystem::IFileWatch>> watched;
-		try {
-			watched = state->fileService->Watch(entry.root, FileWatchOptions { .recursive = false });
-		} catch (...) {
-			continue;
-		}
-		if (!watched.Succeeded() || !watched.value) continue;
-		auto slot = std::make_shared<WatchSlot>(entry.root);
-		for (const auto& target : entry.targets) {
-			slot->targets.push_back({ target.member, target.rebuildOnRelevantChange });
-		}
-		slot->handle = std::make_shared<WatchSlot::WatchHandle>();
-		slot->handle->watch = std::move(*watched.value);
-		slot->workerRetirement.emplace(std::move(*retirement));
-		state->slots.push_back(std::move(slot));
-	}
-
-	for (const auto& slot : state->slots) {
-		if (!slot->workerRetirement || slot->worker.joinable()) continue;
-		++state->liveThreads;
-		try {
-			slot->worker = std::thread([state, slot] { WorkerMain(state, slot); });
-		} catch (...) {
-			--state->liveThreads;
-			if (slot->handle && slot->handle->watch) {
-				try { (void)slot->handle->watch->Cancel(); } catch (...) {}
-			}
-			slot->workerRetirement.reset();
-			return false;
-		}
-	}
-	return true;
-}
-
-void CWorkspaceArtifactDocumentSourceController::CancelAndRetireWorkers(
-	const std::shared_ptr<SharedState>& state) noexcept
-{
-	std::vector<std::shared_ptr<WatchSlot>> slots;
-	{
-		std::lock_guard lock(state->mutex);
-		slots.swap(state->slots);
-	}
-	for (const auto& slot : slots) {
-		if (slot->handle && slot->handle->watch) {
-			try { (void)slot->handle->watch->Cancel(); } catch (...) {}
-		}
-	}
-	for (const auto& slot : slots) {
-		if (!slot->worker.joinable()) {
-			slot->workerRetirement.reset();
-			continue;
-		}
-		if (!slot->workerRetirement) std::terminate();
-		const auto status = workbench::WorkerRetirementService::Instance().Retire(
-			std::move(slot->worker), std::move(*slot->workerRetirement), state);
-		if (status != workbench::WorkerRetirementStatus::Retired) std::terminate();
-		slot->workerRetirement.reset();
-	}
+	return m_state.load(std::memory_order_acquire)->ReloadSnapshot();
 }
 
 WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::Stop() noexcept
 {
-	{
-		const auto state = m_state;
-		std::lock_guard lock(state->mutex);
-		if (state->dispatcher.joinable() && state->dispatcher.get_id() == std::this_thread::get_id()) {
-			return { EWorkspaceArtifactDocumentSourceStatus::ReentrantStopDenied };
-		}
+	if (m_state.load(std::memory_order_acquire)->IsDispatcherThread()) {
+		return { EWorkspaceArtifactDocumentSourceStatus::ReentrantStopDenied };
 	}
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
-	return StopLocked();
-}
-
-WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::StopLocked() noexcept
-{
-	const auto state = m_state;
-	std::thread dispatcher;
-	std::optional<workbench::WorkerRetirementService::Reservation> dispatcherRetirement;
-	{
-		std::lock_guard lock(state->mutex);
-		if (!state->started) {
-			return { EWorkspaceArtifactDocumentSourceStatus::NotStarted, std::nullopt, {},
-				false, state->retirementFinalized };
-		}
-		state->stopping = true;
-		state->pending.notify_all();
-		dispatcher = std::move(state->dispatcher);
-		dispatcherRetirement = std::move(state->dispatcherRetirement);
-		state->started = false;
-		state->callback = {};
-		state->request.reset();
-		state->rebuildRequested = state->reloadPending = state->rebuilding = false;
-	}
-
-	CancelAndRetireWorkers(state);
-	if (dispatcher.joinable()) {
-		if (!dispatcherRetirement) std::terminate();
-		const auto status = workbench::WorkerRetirementService::Instance().Retire(
-			std::move(dispatcher), std::move(*dispatcherRetirement), state);
-		if (status != workbench::WorkerRetirementStatus::Retired) std::terminate();
-		dispatcherRetirement.reset();
-	} else {
-		dispatcherRetirement.reset();
-	}
-
-	WorkspaceArtifactDocumentSourceResult result;
-	result.status = EWorkspaceArtifactDocumentSourceStatus::Stopped;
-	{
-		std::lock_guard lock(state->mutex);
-		state->retirementFinalized = state->liveThreads == 0;
-		result.retirementFinalized = state->retirementFinalized;
-		result.retirementPending = !result.retirementFinalized;
-	}
-	return result;
+	return m_state.load(std::memory_order_acquire)->Stop();
 }
 
 bool CWorkspaceArtifactDocumentSourceController::IsRetirementFinalized() const noexcept
 {
-	const auto state = m_state;
-	std::lock_guard lock(state->mutex);
-	return state->retirementFinalized;
+	return m_state.load(std::memory_order_acquire)->IsRetirementFinalized();
 }
 
-void CWorkspaceArtifactDocumentSourceController::MarkThreadFinished(
-	const std::shared_ptr<SharedState>& state) noexcept
+WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::SharedState::Start(
+	const std::shared_ptr<SharedState>& state, const WorkspaceArtifactDocumentSourceRequest& initialRequest,
+	ReloadCallback onReload) noexcept
 {
-	std::lock_guard lock(state->mutex);
-	if (state->liveThreads != 0) --state->liveThreads;
-	if (state->stopping && state->liveThreads == 0) state->retirementFinalized = true;
+	auto snapshot = CallbackBoundary::Invoke([&] {
+		return std::make_shared<const WorkspaceArtifactDocumentSourceRequest>(initialRequest);
+	}, []() noexcept { return TopologySnapshot{}; });
+	if (!snapshot) return { EWorkspaceArtifactDocumentSourceStatus::StartFailed };
+	{
+		std::lock_guard lock(state->mutex);
+		if (!state->dispatcher.TryReserve()) return { EWorkspaceArtifactDocumentSourceStatus::RetirementUnavailable };
+		state->request = std::move(snapshot);
+		state->started = true;
+	}
+
+	std::optional<WorkspaceArtifactDocumentSourceResult> initial;
+	const bool ready = CallbackBoundary::Invoke([&] {
+		if (!state->fileService || !state->documentService) return false;
+		const auto generationResult = state->documentService->BeginGeneration(state->request->generation);
+		if (!generationResult.Succeeded()) return false;
+		initial.emplace(state->ReloadSnapshot(true));
+		std::lock_guard lock(state->mutex);
+		if (onReload) state->callback = std::make_shared<const ReloadCallback>(std::move(onReload));
+		if (!StartWorkersLocked(state) || !state->dispatcher.TryStart(DispatchMain, state)) return false;
+		++state->liveThreads;
+		return true;
+	}, []() noexcept { return false; });
+	if (!ready) {
+		// Roll back partial admission only after releasing the generation lock.
+		(void)state->Stop();
+		return { EWorkspaceArtifactDocumentSourceStatus::StartFailed };
+	}
+	return std::move(initial).value();
 }
 
-bool CWorkspaceArtifactDocumentSourceController::BeginDocumentOperation(
-	const std::shared_ptr<SharedState>& state) noexcept
+WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::SharedState::Update(
+	const WorkspaceArtifactDocumentSourceRequest& replacement) noexcept
 {
-	std::lock_guard lock(state->mutex);
-	if (!state->started || state->stopping) return false;
-	++state->activeDocumentOperations;
+	const auto generation = replacement.generation;
+	{
+		std::lock_guard lock(mutex);
+		if (!AcceptsUpdatesLocked()) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
+		if (!request || generation <= request->generation) return { EWorkspaceArtifactDocumentSourceStatus::InvalidRequest };
+	}
+	// Prepare the immutable replacement before the service advances generation.
+	// No filesystem operation or observer callback runs under the worker lock.
+	auto snapshot = CallbackBoundary::Invoke([&] {
+		return std::make_shared<const WorkspaceArtifactDocumentSourceRequest>(replacement);
+	}, []() noexcept { return TopologySnapshot{}; });
+	if (!snapshot) return { EWorkspaceArtifactDocumentSourceStatus::StartFailed };
+	if (!documentService) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
+	const auto advanced = documentService->BeginGeneration(generation);
+	if (!advanced.Succeeded()) {
+		return { advanced.status == EWorkspaceArtifactDocumentStatus::Stopped
+			? EWorkspaceArtifactDocumentSourceStatus::NotStarted : EWorkspaceArtifactDocumentSourceStatus::InvalidRequest };
+	}
+	{
+		std::lock_guard lock(mutex);
+		if (!AcceptsUpdatesLocked()) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
+		request = std::move(snapshot);
+		QueueLocked(true);
+	}
+	return { EWorkspaceArtifactDocumentSourceStatus::Updated };
+}
+
+bool CWorkspaceArtifactDocumentSourceController::SharedState::StartWorkersLocked(const std::shared_ptr<SharedState>& state)
+{
+	if (!state->request || !state->fileService) return false;
+	// All later topology updates share this bound. Registration after a
+	// successful watch acquisition cannot require vector growth.
+	state->slots.reserve(workbench::WorkerRetirementService::kMaximumWorkers);
+	for (auto& entry : BuildTopology(*state->request)) {
+		auto retirement = workbench::WorkerRetirementService::Instance().TryReserve();
+		if (!retirement) continue;
+		auto handle = WatchSlot::WatchHandle::Open(*state->fileService, entry.Root());
+		if (!handle) continue;
+		state->slots.push_back(std::make_shared<WatchSlot>(
+			std::move(entry), std::move(*retirement), std::move(handle)));
+	}
+
+	for (const auto& slot : state->slots) {
+		// Registration precedes launch so that even a partial start can be
+		// retired. The worker cannot finish its accounting under this lock.
+		if (!WatchSlot::Start(state, slot)) return false;
+		++state->liveThreads;
+	}
 	return true;
 }
 
-void CWorkspaceArtifactDocumentSourceController::EndDocumentOperation(
-	const std::shared_ptr<SharedState>& state) noexcept
+WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::SharedState::Stop() noexcept
 {
-	std::lock_guard lock(state->mutex);
-	if (state->activeDocumentOperations != 0) --state->activeDocumentOperations;
+	std::vector<std::shared_ptr<WatchSlot>> retiring;
+	std::shared_ptr<const ReloadCallback> observer;
+	{
+		std::lock_guard lock(mutex);
+		if (!started) {
+			return { EWorkspaceArtifactDocumentSourceStatus::NotStarted, std::nullopt, {}, retirementFinalized };
+		}
+		stopping = true;
+		pending.notify_all();
+		started = false;
+		observer = std::move(callback);
+		request.reset();
+		rebuildRequested = reloadPending = rebuilding = false;
+		retiring.swap(slots);
+		for (const auto& slot : retiring) slot->RemoveLocked();
+	}
+
+	// Cancellation can call back into the provider. Keep it outside the state
+	// lock and signal every watch before handing its worker to the reaper.
+	for (const auto& slot : retiring) {
+		slot->CancelRemoved();
+	}
+	for (const auto& slot : retiring) {
+		slot->Retire();
+	}
+
+	std::lock_guard lock(mutex);
+	dispatcher.Retire();
+	retirementFinalized = liveThreads == 0;
+	return { EWorkspaceArtifactDocumentSourceStatus::Stopped, std::nullopt, {}, retirementFinalized };
 }
 
-bool CWorkspaceArtifactDocumentSourceController::CanDispatch(
-	const std::shared_ptr<SharedState>& state) noexcept
+void CWorkspaceArtifactDocumentSourceController::SharedState::MarkThreadFinished() noexcept
 {
-	std::lock_guard lock(state->mutex);
-	return state->started && !state->stopping;
+	std::lock_guard lock(mutex);
+	if (liveThreads != 0) --liveThreads;
+	if (stopping && liveThreads == 0) retirementFinalized = true;
 }
 
-bool CWorkspaceArtifactDocumentSourceController::IsRelevant(
-	const WatchSlot& slot, std::size_t targetIndex, const FileWatchEvent& event) noexcept
+bool CWorkspaceArtifactDocumentSourceController::SharedState::CanDispatch() noexcept
 {
-	const auto& target = slot.targets[targetIndex];
-	if (!target.member) return true;
-	return UriIdentityService::IsEqual(event.uri, *target.member)
-		|| (event.previousUri && UriIdentityService::IsEqual(*event.previousUri, *target.member));
+	std::lock_guard lock(mutex);
+	return started && !stopping;
 }
 
-void CWorkspaceArtifactDocumentSourceController::Queue(
-	const std::shared_ptr<SharedState>& state, bool rebuild) noexcept
+void CWorkspaceArtifactDocumentSourceController::SharedState::QueueLocked(bool rebuild) noexcept
 {
-	std::lock_guard lock(state->mutex);
-	if (state->stopping || (state->rebuilding && rebuild)) return;
-	state->reloadPending = true;
-	state->rebuildRequested = state->rebuildRequested || rebuild;
-	state->pending.notify_one();
+	reloadPending = true;
+	rebuildRequested = rebuildRequested || rebuild;
+	pending.notify_one();
 }
 
-void CWorkspaceArtifactDocumentSourceController::WorkerMain(
+void CWorkspaceArtifactDocumentSourceController::SharedState::WorkerMain(
 	const std::shared_ptr<SharedState>& state,
 	const std::shared_ptr<WatchSlot>& slot) noexcept
 {
-	struct Finalizer final {
-		std::shared_ptr<SharedState> state;
-		~Finalizer() { CWorkspaceArtifactDocumentSourceController::MarkThreadFinished(state); }
-	} finalizer { state };
+	ThreadCompletion completion(*state);
 
 	for (;;) {
 		std::shared_ptr<WatchSlot::WatchHandle> handle;
 		{
-			std::lock_guard lock(state->mutex);
-			if (state->stopping) return;
-			handle = slot->handle;
+			std::unique_lock lock(state->mutex);
+			handle = slot->AwaitHandleLocked(lock);
 		}
-		if (!handle || !handle->watch) return;
+		if (!handle) return;
 
-		platform::filesystem::FileResult<FileWatchEvent> event;
-		try { event = handle->watch->Next(); }
-		catch (...) {
+		const auto event = handle->Next();
+		if (!event.Succeeded() || !event.Value()
+			|| event.Value()->Type() == EFileWatchEventType::Overflow
+			|| event.Value()->Type() == EFileWatchEventType::RescanRequired
+			|| event.Value()->Type() == EFileWatchEventType::Disposed) {
 			{
 				std::lock_guard lock(state->mutex);
-				if (state->stopping || slot->handle != handle) continue;
+				if (!slot->IsCurrentLocked(handle)) continue;
+				if (slot->InvalidateLocked()) state->QueueLocked(true);
 			}
-			Queue(state, true);
-			return;
-		}
-		if (!event.Succeeded() || !event.value) {
-			{
-				std::lock_guard lock(state->mutex);
-				if (state->stopping || slot->handle != handle) continue;
-			}
-			Queue(state, true);
-			return;
-		}
-		const bool invalidTopology = event.value->type == EFileWatchEventType::Overflow
-			|| event.value->type == EFileWatchEventType::RescanRequired || event.value->type == EFileWatchEventType::Disposed;
-		if (invalidTopology) {
-			{
-				std::lock_guard lock(state->mutex);
-				if (state->stopping || slot->handle != handle) continue;
-			}
-			Queue(state, true);
-			return;
+			handle->Cancel();
+			continue;
 		}
 
-		bool queueReload = false;
-		bool queueRebuild = false;
-		{
-			std::lock_guard lock(state->mutex);
-			if (state->stopping || slot->handle != handle) continue;
-			for (std::size_t index = 0; index < slot->targets.size(); ++index) {
-				if (!IsRelevant(*slot, index, *event.value)) continue;
-				queueReload = true;
-				queueRebuild = queueRebuild || slot->targets[index].rebuildOnRelevantChange;
-			}
-		}
-		if (queueReload) Queue(state, queueRebuild);
+		std::lock_guard lock(state->mutex);
+		if (!slot->IsCurrentLocked(handle)) continue;
+		slot->ObserveChangeLocked(*state, *event.Value());
 	}
 }
 
-void CWorkspaceArtifactDocumentSourceController::RebuildTopology(
+void CWorkspaceArtifactDocumentSourceController::SharedState::RebuildTopology(
 	const std::shared_ptr<SharedState>& state) noexcept
 {
-	WorkspaceArtifactDocumentSourceRequest request;
+	TopologySnapshot snapshot;
 	{
 		std::lock_guard lock(state->mutex);
 		if (state->stopping || !state->request || state->rebuilding) return;
+		snapshot = state->request;
 		state->rebuilding = true;
-		request = *state->request;
 	}
 
-	const auto desired = BuildTopology(request);
-	struct Prepared final {
-		TopologyEntry entry;
-		std::shared_ptr<WatchSlot::WatchHandle> handle;
-		std::optional<workbench::WorkerRetirementService::Reservation> retirement;
-	};
-	std::vector<Prepared> prepared;
-	for (const auto& entry : desired) {
-		bool exists = false;
-		bool needsReplacement = false;
+	// Stage every fallible provider request before changing the live binding.
+	// An uninstalled handle or a replaced handle is cancelled outside the lock.
+	class Prepared final {
+	public:
+		Prepared(TopologyEntry entry, std::shared_ptr<WatchSlot::WatchHandle> handle,
+			std::optional<workbench::WorkerRetirementService::Reservation> reservation)
+			: m_entry(std::move(entry)), m_handle(std::move(handle)), m_reservation(std::move(reservation)) {}
+
+		void InstallLocked(const std::shared_ptr<SharedState>& owner) noexcept
 		{
-			std::lock_guard lock(state->mutex);
-			for (const auto& slot : state->slots) {
-				if (!UriIdentityService::IsEqual(slot->root, entry.root)) continue;
-				exists = true;
-				needsReplacement = slot->targets.size() != entry.targets.size();
-				if (!needsReplacement) {
-					for (const auto& target : entry.targets) {
-						const auto targetFound = std::any_of(slot->targets.begin(), slot->targets.end(),
-							[&target](const auto& existing) {
-								return existing.rebuildOnRelevantChange == target.rebuildOnRelevantChange
-									&& existing.member.has_value() == target.member.has_value()
-									&& (!existing.member || UriIdentityService::IsEqual(*existing.member, *target.member));
-							});
-						if (!targetFound) { needsReplacement = true; break; }
-					}
-				}
-				break;
+			for (const auto& current : owner->slots) {
+				if (!current->Watches(m_entry.Root())) continue;
+				m_handle = current->ReplaceLocked(std::move(m_entry), std::move(m_handle));
+				return;
 			}
+			if (!m_reservation) return;
+			auto slot = CallbackBoundary::Invoke([&] {
+				return std::make_shared<WatchSlot>(std::move(m_entry), std::move(*m_reservation), m_handle);
+			}, []() noexcept { return std::shared_ptr<WatchSlot>{}; });
+			if (!slot) return;
+			owner->slots.push_back(slot); // capacity reserved at Start
+			if (!WatchSlot::Start(owner, slot)) {
+				owner->slots.pop_back();
+				return;
+			}
+			++owner->liveThreads;
+			m_handle.reset();
 		}
-		if (exists && !needsReplacement) continue;
-		std::optional<workbench::WorkerRetirementService::Reservation> retirement;
-		if (!exists) {
-			retirement = workbench::WorkerRetirementService::Instance().TryReserve();
-			if (!retirement) continue;
-		}
-		platform::filesystem::FileResult<std::unique_ptr<platform::filesystem::IFileWatch>> watched;
-		try {
-			watched = state->fileService->Watch(entry.root, FileWatchOptions { .recursive = false });
-		} catch (...) {
-			continue;
-		}
-		if (!watched.Succeeded() || !watched.value) continue;
-		auto handle = std::make_shared<WatchSlot::WatchHandle>();
-		handle->watch = std::move(*watched.value);
-		prepared.push_back({ entry, std::move(handle), std::move(retirement) });
-	}
 
+		void CancelDiscarded() noexcept { if (m_handle) m_handle->Cancel(); }
+
+	private:
+		TopologyEntry m_entry;
+		std::shared_ptr<WatchSlot::WatchHandle> m_handle;
+		std::optional<workbench::WorkerRetirementService::Reservation> m_reservation;
+	};
+
+	std::vector<TopologyEntry> desired;
+	std::vector<Prepared> prepared;
 	std::vector<std::shared_ptr<WatchSlot>> removed;
-	std::vector<std::shared_ptr<WatchSlot::WatchHandle>> replaced;
-	std::vector<std::shared_ptr<WatchSlot::WatchHandle>> preparedToCancel;
+	const bool complete = CallbackBoundary::Try([&] {
+		desired = BuildTopology(*snapshot);
+		prepared.reserve(desired.size());
+		removed.reserve(workbench::WorkerRetirementService::kMaximumWorkers);
+		for (const auto& entry : desired) {
+			bool exists = false;
+			{
+				std::lock_guard lock(state->mutex);
+				if (state->stopping) return;
+				const auto current = std::find_if(state->slots.begin(), state->slots.end(),
+					[&entry](const auto& slot) { return slot->Watches(entry.Root()); });
+				exists = current != state->slots.end();
+				if (exists && !(*current)->NeedsReplacementLocked(entry)) continue;
+			}
+			std::optional<workbench::WorkerRetirementService::Reservation> retirement;
+			if (!exists) {
+				retirement = workbench::WorkerRetirementService::Instance().TryReserve();
+				if (!retirement) continue;
+			}
+			auto handle = WatchSlot::WatchHandle::Open(*state->fileService, entry.Root());
+			if (handle) prepared.emplace_back(entry, std::move(handle), std::move(retirement));
+		}
+	});
+
 	{
 		std::lock_guard lock(state->mutex);
-		if (state->stopping) {
-			for (auto& item : prepared) preparedToCancel.push_back(std::move(item.handle));
-			state->rebuilding = false;
-		} else {
+		if (complete && !state->stopping && state->request == snapshot) {
 			for (auto iterator = state->slots.begin(); iterator != state->slots.end();) {
 				const auto found = std::find_if(desired.begin(), desired.end(), [&iterator](const auto& entry) {
-					return UriIdentityService::IsEqual((*iterator)->root, entry.root);
+					return (*iterator)->Watches(entry.Root());
 				});
 				if (found == desired.end()) {
+					(*iterator)->RemoveLocked();
 					removed.push_back(std::move(*iterator));
 					iterator = state->slots.erase(iterator);
 					continue;
 				}
 				++iterator;
 			}
-			for (auto& item : prepared) {
-				const auto existing = std::find_if(state->slots.begin(), state->slots.end(), [&item](const auto& slot) {
-					return UriIdentityService::IsEqual(slot->root, item.entry.root);
-				});
-				if (existing != state->slots.end()) {
-					replaced.push_back((*existing)->handle);
-					(*existing)->targets.clear();
-					for (const auto& target : item.entry.targets) {
-						(*existing)->targets.push_back({ target.member, target.rebuildOnRelevantChange });
-					}
-					(*existing)->handle = std::move(item.handle);
-					item.retirement.reset();
-					continue;
-				}
-				if (!item.retirement || !item.handle) continue;
-				auto slot = std::make_shared<WatchSlot>(item.entry.root);
-				for (const auto& target : item.entry.targets) {
-					slot->targets.push_back({ target.member, target.rebuildOnRelevantChange });
-				}
-				slot->handle = std::move(item.handle);
-				slot->workerRetirement = std::move(item.retirement);
-				++state->liveThreads;
-				try {
-					slot->worker = std::thread([state, slot] { WorkerMain(state, slot); });
-					state->slots.push_back(std::move(slot));
-				} catch (...) {
-					--state->liveThreads;
-					preparedToCancel.push_back(std::move(slot->handle));
-					slot->workerRetirement.reset();
-				}
-			}
-			state->rebuilding = false;
+			for (auto& item : prepared) item.InstallLocked(state);
 		}
+		state->rebuilding = false;
 	}
-	for (const auto& handle : replaced) {
-		if (handle && handle->watch) { try { (void)handle->watch->Cancel(); } catch (...) {} }
-	}
-	for (const auto& handle : preparedToCancel) {
-		if (handle && handle->watch) { try { (void)handle->watch->Cancel(); } catch (...) {} }
-	}
-	for (const auto& slot : removed) {
-		if (slot->handle && slot->handle->watch) { try { (void)slot->handle->watch->Cancel(); } catch (...) {} }
-	}
-	for (const auto& slot : removed) {
-		if (!slot->worker.joinable()) {
-			slot->workerRetirement.reset();
-			continue;
-		}
-		if (!slot->workerRetirement) std::terminate();
-		const auto status = workbench::WorkerRetirementService::Instance().Retire(
-			std::move(slot->worker), std::move(*slot->workerRetirement), state);
-		if (status != workbench::WorkerRetirementStatus::Retired) std::terminate();
-		slot->workerRetirement.reset();
-	}
+	for (auto& item : prepared) item.CancelDiscarded();
+	for (const auto& slot : removed) slot->CancelRemoved();
+	for (const auto& slot : removed) slot->Retire();
 }
 
-std::uint64_t CWorkspaceArtifactDocumentSourceController::NextRevision(
-	const std::shared_ptr<SharedState>& state) noexcept
+std::uint64_t CWorkspaceArtifactDocumentSourceController::SharedState::NextRevision() noexcept
 {
-	std::lock_guard lock(state->mutex);
-	if (state->nextRevision == (std::numeric_limits<std::uint64_t>::max)()) return 0;
-	return state->nextRevision++;
+	std::lock_guard lock(mutex);
+	if (nextRevision == (std::numeric_limits<std::uint64_t>::max)()) return 0;
+	return nextRevision++;
 }
 
-CWorkspaceArtifactDocumentSourceController::ReloadOneResult
-CWorkspaceArtifactDocumentSourceController::ReloadOne(
-	const std::shared_ptr<SharedState>& state,
+CWorkspaceArtifactDocumentSourceController::SharedState::ReloadOneResult
+CWorkspaceArtifactDocumentSourceController::SharedState::ReloadOne(
 	EWorkspaceArtifactDocumentKind kind, EWorkspaceArtifactDocumentSource source,
 	const std::optional<Uri>& folderUri, const Uri& resource, std::uint64_t generation) noexcept
 {
-	bool documentOperationActive = false;
 	std::optional<EFileResultStatus> failureStatus{ EFileResultStatus::Failed };
-	try {
-		const auto read = state->fileService->Read(resource,
+	return CallbackBoundary::Invoke([&]() -> ReloadOneResult {
+		const auto read = fileService->Read(resource,
 			FileReadOptions { .maximumBytes = platform::serialization::CJsoncDocument::kMaximumInputBytes });
-		const auto revision = NextRevision(state);
-		if (!read.Succeeded()) failureStatus = read.status;
-		if (!BeginDocumentOperation(state)) {
+		const auto revision = NextRevision();
+		if (!read.Succeeded()) failureStatus = read.Status();
+		if (!CanDispatch()) {
 			return { { EWorkspaceArtifactDocumentStatus::Stopped, std::nullopt,
-				"workspace artifact source controller is stopped" }, read.status };
+				"workspace artifact source controller is stopped" }, read.Status() };
 		}
-		documentOperationActive = true;
-		if (read.Succeeded() && read.value) {
-			auto result = state->documentService->Apply({ kind, source, folderUri, resource, generation, revision,
-				std::string(read.value->begin(), read.value->end()) });
-			EndDocumentOperation(state);
-			documentOperationActive = false;
+		if (read.Succeeded() && read.Value()) {
+			auto result = documentService->Apply({ kind, source, folderUri, resource, generation, revision,
+				std::string(read.Value()->begin(), read.Value()->end()) });
 			return { std::move(result), std::nullopt };
 		}
-		if (read.status == EFileResultStatus::NotFound) {
-			auto result = state->documentService->Remove({ kind, source, folderUri, resource, generation, revision });
-			EndDocumentOperation(state);
-			documentOperationActive = false;
-			return { std::move(result), read.status };
+		if (read.Status() == EFileResultStatus::NotFound) {
+			auto result = documentService->Remove({ kind, source, folderUri, resource, generation, revision });
+			return { std::move(result), read.Status() };
 		}
-		EndDocumentOperation(state);
-		documentOperationActive = false;
 		return { { EWorkspaceArtifactDocumentStatus::JsoncParseFailed, std::nullopt,
-			"workspace artifact file could not be read" }, read.status };
-	} catch (...) {
-		if (documentOperationActive) EndDocumentOperation(state);
+			"workspace artifact file could not be read" }, read.Status() };
+	}, [&]() noexcept -> ReloadOneResult {
 		return { { EWorkspaceArtifactDocumentStatus::JsoncParseFailed, std::nullopt,
 			"workspace artifact source operation failed" }, failureStatus };
-	}
+	});
 }
 
-WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::ReloadSnapshot(
-	const std::shared_ptr<SharedState>& state) noexcept
+WorkspaceArtifactDocumentSourceResult CWorkspaceArtifactDocumentSourceController::SharedState::ReloadSnapshot(bool initial) noexcept
 {
-	WorkspaceArtifactDocumentSourceRequest request;
+	return CallbackBoundary::Invoke([&]() -> WorkspaceArtifactDocumentSourceResult {
+		TopologySnapshot snapshot;
+		{
+			std::lock_guard lock(mutex);
+			if (!started || stopping || !request || !fileService || !documentService) {
+				return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
+			}
+			snapshot = request;
+		}
+		std::optional<EFileResultStatus> failure;
+		std::vector<WorkspaceArtifactDocumentResult> documents;
+		documents.reserve(2U * (snapshot->workspaceFolders.size() + (snapshot->workspaceConfiguration ? 1U : 0U)));
+		auto reload = [&](EWorkspaceArtifactDocumentKind kind, EWorkspaceArtifactDocumentSource source,
+			const std::optional<Uri>& folder, const Uri& resource) {
+			auto reloaded = ReloadOne(kind, source, folder, resource, snapshot->generation);
+			if (reloaded.fileStatus && *reloaded.fileStatus != EFileResultStatus::NotFound) {
+				failure = reloaded.fileStatus;
+			}
+			documents.push_back(std::move(reloaded).TakeDocument());
+		};
+		if (snapshot->workspaceConfiguration) {
+			for (const auto kind : { EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentKind::Launch }) {
+				reload(kind, EWorkspaceArtifactDocumentSource::WorkspaceFile, std::nullopt, *snapshot->workspaceConfiguration);
+			}
+		}
+		for (const auto& folder : snapshot->workspaceFolders) {
+			for (const auto kind : { EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentKind::Launch }) {
+				if (auto resource = ArtifactInFolder(folder, kind)) reload(kind, EWorkspaceArtifactDocumentSource::Folder, folder, *resource);
+			}
+		}
+		// Start reports admission independently of initial read diagnostics.
+		const auto status = initial ? EWorkspaceArtifactDocumentSourceStatus::Started
+			: (failure ? EWorkspaceArtifactDocumentSourceStatus::ReadFailed : EWorkspaceArtifactDocumentSourceStatus::Reloaded);
+		return { status, failure, std::move(documents) };
+	}, [initial]() noexcept -> WorkspaceArtifactDocumentSourceResult {
+		return { initial ? EWorkspaceArtifactDocumentSourceStatus::Started : EWorkspaceArtifactDocumentSourceStatus::ReadFailed,
+			EFileResultStatus::Failed };
+	});
+}
+
+void CWorkspaceArtifactDocumentSourceController::SharedState::NotifyReload(
+	const WorkspaceArtifactDocumentSourceResult& result) noexcept
+{
+	std::shared_ptr<const ReloadCallback> observer;
 	{
-		std::lock_guard lock(state->mutex);
-		if (!state->started || state->stopping || !state->request) return { EWorkspaceArtifactDocumentSourceStatus::NotStarted };
-		request = *state->request;
+		std::lock_guard lock(mutex);
+		if (stopping || !callback) return;
+		observer = callback;
 	}
-	WorkspaceArtifactDocumentSourceResult result { EWorkspaceArtifactDocumentSourceStatus::Reloaded };
-	auto reload = [&](EWorkspaceArtifactDocumentKind kind, EWorkspaceArtifactDocumentSource source,
-		const std::optional<Uri>& folder, const Uri& resource) {
-		auto reloaded = ReloadOne(state, kind, source, folder, resource, request.generation);
-		if (reloaded.fileStatus && *reloaded.fileStatus != EFileResultStatus::NotFound) {
-			result.status = EWorkspaceArtifactDocumentSourceStatus::ReadFailed;
-			result.fileStatus = reloaded.fileStatus;
-		}
-		result.documents.push_back(std::move(reloaded.document));
-	};
-	if (request.workspaceConfiguration) {
-		for (const auto kind : { EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentKind::Launch }) {
-			reload(kind, EWorkspaceArtifactDocumentSource::WorkspaceFile, std::nullopt, *request.workspaceConfiguration);
-		}
-	}
-	for (const auto& folder : request.workspaceFolders) {
-		for (const auto kind : { EWorkspaceArtifactDocumentKind::Tasks, EWorkspaceArtifactDocumentKind::Launch }) {
-			if (auto resource = ArtifactInFolder(folder, kind)) reload(kind, EWorkspaceArtifactDocumentSource::Folder, folder, *resource);
-		}
-	}
-	return result;
+	// The service mutation is already complete. Isolate even a throwing
+	// observer copy, without retrying the notification or losing the next one.
+	(void)CallbackBoundary::Try([&] {
+		const auto deliver = *observer;
+		if (CanDispatch()) deliver(result);
+	});
 }
 
-void CWorkspaceArtifactDocumentSourceController::DispatchMain(
+void CWorkspaceArtifactDocumentSourceController::SharedState::DispatchMain(
 	const std::shared_ptr<SharedState>& state) noexcept
 {
-	struct Finalizer final {
-		std::shared_ptr<SharedState> state;
-		~Finalizer() { CWorkspaceArtifactDocumentSourceController::MarkThreadFinished(state); }
-	} finalizer { state };
+	ThreadCompletion completion(*state);
 
 	for (;;) {
 		bool rebuild = false;
-		ReloadCallback callback;
 		{
 			std::unique_lock lock(state->mutex);
 			state->pending.wait(lock, [state] { return state->stopping || state->rebuildRequested || state->reloadPending; });
@@ -772,18 +808,9 @@ void CWorkspaceArtifactDocumentSourceController::DispatchMain(
 			if (state->stopping) return;
 			rebuild = state->rebuildRequested;
 			state->rebuildRequested = state->reloadPending = false;
-			callback = state->callback;
 		}
 		if (rebuild) RebuildTopology(state);
-		auto result = ReloadSnapshot(state);
-		bool invoke = false;
-		{
-			std::lock_guard lock(state->mutex);
-			if (state->started && !state->stopping && callback) invoke = true;
-		}
-		if (invoke) {
-			try { callback(result); } catch (...) {}
-		}
+		state->NotifyReload(state->ReloadSnapshot());
 	}
 }
 

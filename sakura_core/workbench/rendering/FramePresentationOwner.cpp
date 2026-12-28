@@ -20,11 +20,11 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr std::uint32_t kMinimumBufferCount = 2;
-constexpr std::uint32_t kMaximumDimension = 16384;
+static_assert(kFrameMaximumNativeSurfaceDimension <= (std::numeric_limits<std::uint32_t>::max)() / 4u);
 
 [[nodiscard]] bool IsValidDimension(const std::uint32_t value) noexcept
 {
-	return value != 0 && value <= kMaximumDimension;
+	return value != 0 && value <= kFrameMaximumNativeSurfaceDimension;
 }
 
 [[nodiscard]] HRESULT SimulatedFailure() noexcept
@@ -39,7 +39,85 @@ void UpdateMaximum(std::uint64_t& target, const std::uint64_t value) noexcept
 
 } // namespace
 
+bool FrameNativeSurfaceRegistration::IsValid() const noexcept
+{
+	return presentation.HasIdentity()
+		&& IsValidDimension(presentation.width) && IsValidDimension(presentation.height);
+}
+
+bool FrameNativeSurfaceFrame::IsValid() const noexcept
+{
+	const FramePresentationSurfaceSpec surface{
+		surfaceId, surfaceLifetimeEpoch, deviceEpoch, layoutEpoch, width, height };
+	if (!surface.IsValidPublication(displayEpoch, requestId)
+		|| width > kFrameMaximumNativeSurfaceDimension
+		|| height > kFrameMaximumNativeSurfaceDimension || !pixels) {
+		return false;
+	}
+	const bool fullSurface = dirtyRect.left == 0 && dirtyRect.top == 0
+		&& dirtyRect.right == 0 && dirtyRect.bottom == 0;
+	if (fullSurface) {
+		if (compactDirtyPayload) return false;
+	} else if (dirtyRect.left < 0 || dirtyRect.top < 0
+		|| dirtyRect.right > static_cast<LONG>(width) || dirtyRect.bottom > static_cast<LONG>(height)
+		|| dirtyRect.left >= dirtyRect.right || dirtyRect.top >= dirtyRect.bottom) {
+		return false;
+	}
+
+	// A dirty destination does not imply a compact source. For a full
+	// buffer the uploader offsets the start by dirtyRect.top and left.
+	const auto columns = compactDirtyPayload
+		? static_cast<std::uint32_t>(dirtyRect.right - dirtyRect.left) : width;
+	if (pitch < columns * 4u) return false;
+	const auto bytes = PayloadBytes();
+	return bytes != 0 && bytes <= pixels->size();
+}
+
+std::size_t FrameNativeSurfaceFrame::PayloadBytes() const noexcept
+{
+	const bool compact = compactDirtyPayload
+		&& dirtyRect.right > dirtyRect.left && dirtyRect.bottom > dirtyRect.top;
+	const auto rows = compact
+		? static_cast<std::size_t>(static_cast<std::int64_t>(dirtyRect.bottom) - dirtyRect.top)
+		: static_cast<std::size_t>(height);
+	if (pitch == 0 || rows > (std::numeric_limits<std::size_t>::max)() / pitch) return 0;
+	return static_cast<std::size_t>(pitch) * rows;
+}
+
+void FramePresentationOwnerTelemetry::RecordNativeUnavailable() noexcept
+{
+	++presentNotReadySkips;
+	++nativeUnavailableFallbacks;
+}
+
+void FramePresentationOwnerTelemetry::RecordUpload(std::uint64_t bytes, bool partial) noexcept
+{
+	++nativeSurfaceUploadCalls;
+	nativeSurfaceUploadBytes += bytes;
+	if (partial) ++nativeSurfaceDirtyRectUpdates;
+}
+
+void FramePresentationOwnerTelemetry::RecordPresentResult(
+	std::int64_t result, std::uint64_t duration) noexcept
+{
+	lastPresentResult = result;
+	lastPresentDurationMicroseconds = duration;
+	UpdateMaximum(maximumPresentDurationMicroseconds, duration);
+}
+
+void FramePresentationOwnerTelemetry::RecordReadback(
+	const FrameReadbackObservation& observation) noexcept
+{
+	++readbackObservations;
+	if (observation.completed) ++readbackCompletions;
+	readbackBytes += observation.byteCount;
+	UpdateMaximum(lastReadbackRequestId, observation.requestId);
+}
+
 struct FramePresentationOwner::GpuResources final {
+private:
+	friend class FramePresentationOwner;
+
 	ComPtr<IDXGIFactory4> factory;
 	ComPtr<IDXGIAdapter1> adapter;
 	ComPtr<ID3D11Device> device;
@@ -51,31 +129,67 @@ struct FramePresentationOwner::GpuResources final {
 };
 
 struct FramePresentationOwner::NativeTargetResources final {
-	HWND targetWindow = nullptr;
-	ComPtr<IDCompositionTarget> compositionTarget;
-	ComPtr<IDCompositionVisual> rootVisual;
+	[[nodiscard]] HRESULT Initialize(IDCompositionDevice& device,
+		const FrameNativeSurfaceRegistration& registration) noexcept
+	{
+		HRESULT hr = device.CreateTargetForHwnd(registration.targetWindow, FALSE, &m_target);
+		if (SUCCEEDED(hr)) hr = device.CreateVisual(&m_root);
+		if (SUCCEEDED(hr)) hr = m_target->SetRoot(m_root.Get());
+		return hr;
+	}
+
+	[[nodiscard]] HRESULT Attach(IDCompositionVisual& visual) noexcept
+	{
+		const HRESULT hr = m_root->AddVisual(&visual, TRUE, nullptr);
+		if (SUCCEEDED(hr)) ++m_attached;
+		return hr;
+	}
+
+	[[nodiscard]] HRESULT Detach(IDCompositionVisual& visual) noexcept
+	{
+		if (!m_attached) return E_UNEXPECTED;
+		// Retire the owner even when the device no longer accepts commands.
+		--m_attached;
+		return m_root->RemoveVisual(&visual);
+	}
+
+	[[nodiscard]] bool Empty() const noexcept { return m_attached == 0; }
+
+private:
+	ComPtr<IDCompositionTarget> m_target;
+	ComPtr<IDCompositionVisual> m_root;
+	std::size_t m_attached = 0;
 };
 
 struct FramePresentationOwner::NativeSurfaceResources final {
-	FrameNativeSurfaceRegistration registration{};
+	NativeSurfaceResources(const FrameNativeSurfaceRegistration& input, std::uint64_t epoch) noexcept
+		: registration(input), deviceEpoch(epoch) {}
+
+	[[nodiscard]] bool Matches(const FrameNativeSurfaceRegistration& candidate,
+		std::uint64_t epoch) const noexcept
+	{
+		return deviceEpoch == epoch && registration.CanReuseVisual(candidate);
+	}
+
+private:
+	friend class FramePresentationOwner;
+
+	const FrameNativeSurfaceRegistration registration;
+	const std::uint64_t deviceEpoch;
 	ComPtr<IDXGISwapChain1> swapChain;
 	ComPtr<IDXGISwapChain2> swapChain2;
 	ComPtr<IDCompositionVisual> visual;
-	ComPtr<IDCompositionVisual> parentVisual;
-	std::uint64_t deviceEpoch = 0;
 };
 
 FramePresentationOwner::FramePresentationOwner(FramePresentationOwnerOptions options)
-	: m_options(std::move(options))
+	: m_options(options)
+	, m_bufferCount((std::max)(options.bufferCount, kMinimumBufferCount))
 	, m_gpu(std::make_unique<GpuResources>())
 	, m_deviceDomain(1)
 	, m_surfaceRegistry(m_options.maximumSurfaceCount)
 	, m_width(m_options.width)
 	, m_height(m_options.height)
 {
-	if (m_options.bufferCount < kMinimumBufferCount) {
-		m_options.bufferCount = kMinimumBufferCount;
-	}
 	if (!IsValidDimension(m_width)) {
 		m_width = 1;
 	}
@@ -131,7 +245,7 @@ bool FramePresentationOwner::NativeSurfaceResourceAvailable(
 		&& iterator->second != nullptr
 		&& iterator->second->swapChain != nullptr
 		&& iterator->second->visual != nullptr
-		&& iterator->second->parentVisual != nullptr;
+		&& m_nativeTargets.contains(iterator->second->registration.targetWindow);
 }
 
 FramePresentationOwnerResult FramePresentationOwner::Initialize() noexcept
@@ -145,27 +259,15 @@ FramePresentationOwnerResult FramePresentationOwner::Initialize() noexcept
 		return Result(EFramePresentationOwnerStatus::AlreadyInitialized);
 	}
 	if (!IsValidDimension(m_width) || !IsValidDimension(m_height)
-		|| m_options.bufferCount < kMinimumBufferCount) {
+		|| m_bufferCount < kMinimumBufferCount) {
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
 
-	try {
-		if (m_options.forceSoftware || !m_options.allowHardware) {
-			const auto fallback = RecoverFromDeviceLoss(
-				EFrameDeviceFailureBoundary::Present,
-				static_cast<long>(SimulatedFailure()), 0);
-			if (m_state == EFramePresentationOwnerState::HardwareReady
-				|| m_state == EFramePresentationOwnerState::WarpReady
-				|| m_state == EFramePresentationOwnerState::SoftwareOnly) {
-				m_lastHresult = S_OK;
-				return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
-			}
-			return fallback;
-		}
-
+	const bool attemptHardware = m_options.allowHardware && !m_options.forceSoftware;
+	HRESULT failure = SimulatedFailure();
+	if (attemptHardware) {
 		GpuResources resources;
-		HRESULT failure = S_OK;
 		++m_telemetry.hardwareCreationAttempts;
 		if (CreateHardwareResources(resources)) {
 			if (!AdoptGpuResources(std::move(resources))) {
@@ -178,29 +280,22 @@ FramePresentationOwnerResult FramePresentationOwner::Initialize() noexcept
 		}
 		++m_telemetry.hardwareCreationFailures;
 		failure = m_lastHresult == S_OK ? E_FAIL : m_lastHresult;
-		const auto fallback = RecoverFromDeviceLoss(
-			EFrameDeviceFailureBoundary::Present,
-			static_cast<long>(failure), 0);
-		if (m_state == EFramePresentationOwnerState::HardwareReady
-			|| m_state == EFramePresentationOwnerState::WarpReady
-			|| m_state == EFramePresentationOwnerState::SoftwareOnly) {
-			return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
-		}
-		return fallback;
-	} catch (...) {
-		SetFailed(E_OUTOFMEMORY);
-		return Result(EFramePresentationOwnerStatus::Failed, m_lastHresult);
 	}
+	const auto fallback = RecoverFromDeviceLoss(
+		EFrameDeviceFailureBoundary::Present, static_cast<long>(failure), 0);
+	if (m_state == EFramePresentationOwnerState::HardwareReady
+		|| m_state == EFramePresentationOwnerState::WarpReady
+		|| m_state == EFramePresentationOwnerState::SoftwareOnly) {
+		if (!attemptHardware) m_lastHresult = S_OK;
+		return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
+	}
+	return fallback;
 }
 
 FramePresentationOwnerResult FramePresentationOwner::Resize(
 	const std::uint32_t width, const std::uint32_t height) noexcept
 {
-	if (!IsOwnerThread()) {
-		return Result(m_ownerThreadId == std::thread::id{}
-			? EFramePresentationOwnerStatus::WrongThread
-			: EFramePresentationOwnerStatus::WrongThread);
-	}
+	if (!IsOwnerThread()) return Result(EFramePresentationOwnerStatus::WrongThread);
 	if (m_state == EFramePresentationOwnerState::Closed
 		|| m_state == EFramePresentationOwnerState::Closing) {
 		return Result(EFramePresentationOwnerStatus::Closed);
@@ -248,8 +343,7 @@ FramePresentationOwnerResult FramePresentationOwner::Present() noexcept
 	// Present() is the legacy global-target entry point. The owner deliberately
 	// has no global swapchain; only PresentNativeSurface can present a registered
 	// target-backed surface with an explicit payload.
-	++m_telemetry.presentNotReadySkips;
-	++m_telemetry.nativeUnavailableFallbacks;
+	m_telemetry.RecordNativeUnavailable();
 	m_lastHresult = E_NOINTERFACE;
 	m_telemetry.lastPresentResult = static_cast<std::int64_t>(m_lastHresult);
 	return Result(EFramePresentationOwnerStatus::NotReady, m_lastHresult);
@@ -268,9 +362,16 @@ FramePresentationOwnerResult FramePresentationOwner::RegisterNativeSurface(
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
 
+	// Reserve the native owner first. Registry admission may allocate or reject
+	// the lifetime. In either case a pre-existing owner must remain unchanged.
+	const auto surfaceId = registration.presentation.surfaceId;
+	bool inserted = false;
 	try {
+		const auto slot = m_nativeSurfaceRegistrations.try_emplace(surfaceId, registration);
+		inserted = slot.second;
 		const auto registered = m_surfaceRegistry.Register(registration.presentation);
 		if (!registered.Accepted()) {
+			if (inserted) m_nativeSurfaceRegistrations.erase(slot.first);
 			const auto status = registered.status == EFramePresentationSurfaceStatus::Closed
 				? EFramePresentationOwnerStatus::Closed
 				: registered.status == EFramePresentationSurfaceStatus::Stale
@@ -280,19 +381,18 @@ FramePresentationOwnerResult FramePresentationOwner::RegisterNativeSurface(
 				? S_OK : E_INVALIDARG;
 			return Result(status, m_lastHresult);
 		}
-		m_nativeSurfaceRegistrations[registration.presentation.surfaceId] = registration;
-		++m_telemetry.nativeSurfaceRegistrations;
-		if (registration.targetWindow != nullptr
-			&& (m_state == EFramePresentationOwnerState::HardwareReady
-				|| m_state == EFramePresentationOwnerState::WarpReady)) {
-			(void)EnsureNativeSurfaceResources(registration);
-		}
-		m_lastHresult = S_OK;
-		return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
-	} catch (...) {
+		if (!inserted) slot.first->second.emplace(registration);
+	} catch (const std::bad_alloc&) {
+		if (inserted) m_nativeSurfaceRegistrations.erase(surfaceId);
 		m_lastHresult = E_OUTOFMEMORY;
 		return Result(EFramePresentationOwnerStatus::Failed, m_lastHresult);
 	}
+	++m_telemetry.nativeSurfaceRegistrations;
+	// Logical admission enables GDI fallback even if native creation failed.
+	// Keep the physical failure visible through LastHresult and telemetry.
+	m_lastHresult = S_OK;
+	(void)EnsureNativeSurfaceResources(registration);
+	return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
 }
 
 FramePresentationOwnerResult FramePresentationOwner::UpdateNativeSurface(
@@ -307,36 +407,21 @@ FramePresentationOwnerResult FramePresentationOwner::UpdateNativeSurface(
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
-	const auto snapshot = m_surfaceRegistry.Snapshot(
-		registration.presentation.surfaceId);
-	if (!snapshot.has_value()
-		|| snapshot->surfaceLifetimeEpoch
-			!= registration.presentation.surfaceLifetimeEpoch) {
-		return Result(EFramePresentationOwnerStatus::Invalid, E_INVALIDARG);
+	const auto surfaceId = registration.presentation.surfaceId;
+	const auto lifetime = registration.presentation.surfaceLifetimeEpoch;
+	const auto slot = m_nativeSurfaceRegistrations.find(surfaceId);
+	const auto snapshot = m_surfaceRegistry.Snapshot(surfaceId);
+	if (slot == m_nativeSurfaceRegistrations.end()
+		|| slot->second->presentation.surfaceLifetimeEpoch != lifetime
+		|| !snapshot || snapshot->surfaceLifetimeEpoch != lifetime
+		|| snapshot->state == EFramePresentationSurfaceState::Closed) {
+		m_lastHresult = E_INVALIDARG;
+		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
-
-	try {
-		m_nativeSurfaceRegistrations[registration.presentation.surfaceId] = registration;
-		if (registration.targetWindow == nullptr
-			|| (m_state != EFramePresentationOwnerState::HardwareReady
-				&& m_state != EFramePresentationOwnerState::WarpReady)) {
-			const auto nativeSurface = m_nativeSurfaces.find(
-				registration.presentation.surfaceId);
-			if (nativeSurface != m_nativeSurfaces.end() && nativeSurface->second) {
-				ReleaseNativeSurfaceVisual(*nativeSurface->second);
-			}
-			m_nativeSurfaces.erase(registration.presentation.surfaceId);
-			RefreshNativePresentationAvailability();
-			m_lastHresult = S_OK;
-			return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
-		}
-		(void)EnsureNativeSurfaceResources(registration);
-		m_lastHresult = S_OK;
-		return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
-	} catch (...) {
-		m_lastHresult = E_OUTOFMEMORY;
-		return Result(EFramePresentationOwnerStatus::Failed, m_lastHresult);
-	}
+	slot->second.emplace(registration);
+	m_lastHresult = S_OK;
+	(void)EnsureNativeSurfaceResources(registration);
+	return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
 }
 
 FramePresentationOwnerResult FramePresentationOwner::CloseNativeSurface(
@@ -397,34 +482,31 @@ FramePresentationOwnerResult FramePresentationOwner::PresentNativeSurface(
 	}
 	const auto registration = m_nativeSurfaceRegistrations.find(frame.surfaceId);
 	if (registration == m_nativeSurfaceRegistrations.end()
-		|| registration->second.presentation.surfaceLifetimeEpoch
+		|| registration->second->presentation.surfaceLifetimeEpoch
 			!= frame.surfaceLifetimeEpoch) {
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
-	if (frame.width != registration->second.presentation.width
-		|| frame.height != registration->second.presentation.height) {
+	if (frame.width != registration->second->presentation.width
+		|| frame.height != registration->second->presentation.height) {
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
 	if (m_state != EFramePresentationOwnerState::HardwareReady
 		&& m_state != EFramePresentationOwnerState::WarpReady) {
-		++m_telemetry.presentNotReadySkips;
-		++m_telemetry.nativeUnavailableFallbacks;
+		m_telemetry.RecordNativeUnavailable();
 		m_lastHresult = E_NOINTERFACE;
 		return Result(EFramePresentationOwnerStatus::NotReady, m_lastHresult);
 	}
-	if (!EnsureNativeSurfaceResources(registration->second)) {
-		++m_telemetry.presentNotReadySkips;
-		++m_telemetry.nativeUnavailableFallbacks;
+	if (!EnsureNativeSurfaceResources(*registration->second)) {
+		m_telemetry.RecordNativeUnavailable();
 		m_lastHresult = m_lastHresult == S_OK ? E_NOINTERFACE : m_lastHresult;
 		return Result(EFramePresentationOwnerStatus::NotReady, m_lastHresult);
 	}
 	const auto resource = m_nativeSurfaces.find(frame.surfaceId);
 	if (resource == m_nativeSurfaces.end() || !resource->second
 		|| !m_gpu || !m_gpu->device || !m_gpu->immediateContext) {
-		++m_telemetry.presentNotReadySkips;
-		++m_telemetry.nativeUnavailableFallbacks;
+		m_telemetry.RecordNativeUnavailable();
 		m_lastHresult = E_NOINTERFACE;
 		return Result(EFramePresentationOwnerStatus::NotReady, m_lastHresult);
 	}
@@ -453,10 +535,8 @@ FramePresentationOwnerResult FramePresentationOwner::PresentNativeSurface(
 		m_gpu->immediateContext->UpdateSubresource(
 			backBuffer.Get(), 0, &box, frame.pixels->data() + sourceOffset,
 			frame.pitch, 0);
-		++m_telemetry.nativeSurfaceUploadCalls;
-		m_telemetry.nativeSurfaceUploadBytes += static_cast<std::uint64_t>(
-			static_cast<std::size_t>(dirty.bottom - dirty.top) * frame.pitch);
-		if (!fullSurface) ++m_telemetry.nativeSurfaceDirtyRectUpdates;
+		m_telemetry.RecordUpload(
+			static_cast<std::uint64_t>(dirty.bottom - dirty.top) * frame.pitch, !fullSurface);
 		DXGI_PRESENT_PARAMETERS parameters{};
 		if (!fullSurface) {
 			parameters.DirtyRectsCount = 1;
@@ -479,10 +559,7 @@ FramePresentationOwnerResult FramePresentationOwner::PresentNativeSurface(
 	const auto finishedMicroseconds = FrameRuntimeTelemetry::NowMicroseconds();
 	const auto durationMicroseconds = finishedMicroseconds >= startedMicroseconds
 		? finishedMicroseconds - startedMicroseconds : 0;
-	m_telemetry.lastPresentResult = static_cast<std::int64_t>(hr);
-	m_telemetry.lastPresentDurationMicroseconds = durationMicroseconds;
-	UpdateMaximum(m_telemetry.maximumPresentDurationMicroseconds,
-		durationMicroseconds);
+	m_telemetry.RecordPresentResult(static_cast<std::int64_t>(hr), durationMicroseconds);
 	m_lastHresult = hr;
 	if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
 		++m_telemetry.presentBackpressureSkips;
@@ -529,10 +606,7 @@ FramePresentationOwnerResult FramePresentationOwner::ObserveReadback(
 		|| m_state == EFramePresentationOwnerState::Closing) {
 		return Result(EFramePresentationOwnerStatus::Closed);
 	}
-	if (observation.surfaceId == 0 || observation.surfaceLifetimeEpoch == 0
-		|| observation.deviceEpoch == 0 || observation.displayEpoch == 0
-		|| observation.layoutEpoch == 0 || observation.requestId == 0
-		|| observation.width == 0 || observation.height == 0) {
+	if (!observation.IsValid()) {
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
@@ -544,10 +618,7 @@ FramePresentationOwnerResult FramePresentationOwner::ObserveReadback(
 		|| observation.requestId < surface->lastPresentedRequestId) {
 		return Result(EFramePresentationOwnerStatus::Invalid, E_INVALIDARG);
 	}
-	++m_telemetry.readbackObservations;
-	if (observation.completed) ++m_telemetry.readbackCompletions;
-	m_telemetry.readbackBytes += observation.byteCount;
-	UpdateMaximum(m_telemetry.lastReadbackRequestId, observation.requestId);
+	m_telemetry.RecordReadback(observation);
 	return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
 }
 
@@ -595,35 +666,29 @@ FramePresentationOwnerResult FramePresentationOwner::PublishSoftwareFrame(
 	}
 	if (!IsValidDimension(width) || !IsValidDimension(height)
 		|| width > (std::numeric_limits<std::uint32_t>::max)() / 4u
-		|| pitch < width * 4u) {
+		|| pitch < width * 4u
+		|| height > (std::numeric_limits<std::size_t>::max)() / pitch) {
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
 	const auto requiredBytes = static_cast<std::size_t>(pitch) * height;
-	if (requiredBytes > m_options.maximumSoftwareBytes || requiredBytes > pixels.size()) {
+	if (requiredBytes > m_options.maximumSoftwareBytes || requiredBytes > pixels.size()
+		|| requiredBytes > std::vector<std::uint8_t>{}.max_size()) {
 		m_lastHresult = E_INVALIDARG;
 		return Result(EFramePresentationOwnerStatus::Invalid, m_lastHresult);
 	}
 
 	try {
-		FrameSoftwarePublication publication;
-		publication.width = width;
-		publication.height = height;
-		publication.pitch = pitch;
-		publication.deviceEpoch = m_deviceDomain.DeviceEpoch();
-		publication.pixels.assign(pixels.begin(), pixels.begin() + requiredBytes);
-		m_lastSoftwarePublication = publication;
+		// Construct the complete frame before changing either visible handle.
+		// A failed allocation preserves the last successful publication.
+		auto mailboxEntry = std::make_shared<const FrameSoftwarePublication>(
+			width, height, pitch, m_deviceDomain.DeviceEpoch(), pixels.first(requiredBytes));
+		m_lastSoftwarePublication = mailboxEntry;
+		m_softwareMailbox.store(std::move(mailboxEntry), std::memory_order_release);
 		++m_telemetry.softwarePublications;
-		// Publish only a depth-one immutable mailbox entry. Consumer code is
-		// never called on the owner and can stall without blocking this path.
-		const auto mailboxEntry = std::make_shared<FrameSoftwarePublication>(
-			m_lastSoftwarePublication);
-		m_softwareMailbox.store(
-			std::shared_ptr<const FrameSoftwarePublication>(mailboxEntry),
-			std::memory_order_release);
 		m_lastHresult = S_OK;
 		return Result(EFramePresentationOwnerStatus::Succeeded, S_OK);
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
 		SetFailed(E_OUTOFMEMORY);
 		return Result(EFramePresentationOwnerStatus::Failed, m_lastHresult);
 	}
@@ -681,6 +746,9 @@ FramePresentationOwnerResult FramePresentationOwner::Close() noexcept
 	}
 	m_state = EFramePresentationOwnerState::Closing;
 	ReleaseGpuResources();
+	for (const auto& [surfaceId, registration] : m_nativeSurfaceRegistrations) {
+		(void)m_surfaceRegistry.Close(surfaceId, registration->presentation.surfaceLifetimeEpoch);
+	}
 	m_nativeSurfaceRegistrations.clear();
 	(void)m_deviceDomain.Close();
 	(void)m_softwareMailbox.exchange(
@@ -846,7 +914,7 @@ bool FramePresentationOwner::CreateNativeSurfaceResources(
 	HRESULT& failure) noexcept
 {
 	failure = S_OK;
-	if (!registration.targetWindow || !::IsWindow(registration.targetWindow)) {
+	if (!registration.HasLiveTarget()) {
 		failure = E_INVALIDARG;
 		return false;
 	}
@@ -863,7 +931,7 @@ bool FramePresentationOwner::CreateNativeSurfaceResources(
 	description.Stereo = FALSE;
 	description.SampleDesc.Count = 1;
 	description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-	description.BufferCount = m_options.bufferCount;
+	description.BufferCount = m_bufferCount;
 	description.Scaling = DXGI_SCALING_STRETCH;
 	description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 	description.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
@@ -880,38 +948,6 @@ bool FramePresentationOwner::CreateNativeSurfaceResources(
 	if (resources.swapChain2) {
 		(void)resources.swapChain2->SetMaximumFrameLatency(1);
 	}
-	NativeTargetResources* targetResources = nullptr;
-	const auto targetIterator = m_nativeTargets.find(registration.targetWindow);
-	if (targetIterator != m_nativeTargets.end() && targetIterator->second) {
-		targetResources = targetIterator->second.get();
-	} else {
-		auto target = std::make_unique<NativeTargetResources>();
-		target->targetWindow = registration.targetWindow;
-		hr = m_gpu->compositionDevice->CreateTargetForHwnd(
-			registration.targetWindow, FALSE, &target->compositionTarget);
-		if (FAILED(hr)) {
-			failure = hr;
-			return false;
-		}
-		hr = m_gpu->compositionDevice->CreateVisual(&target->rootVisual);
-		if (FAILED(hr)) {
-			failure = hr;
-			return false;
-		}
-		hr = target->compositionTarget->SetRoot(target->rootVisual.Get());
-		if (FAILED(hr)) {
-			failure = hr;
-			return false;
-		}
-		targetResources = target.get();
-		try {
-			m_nativeTargets.emplace(registration.targetWindow, std::move(target));
-		} catch (...) {
-			failure = E_OUTOFMEMORY;
-			return false;
-		}
-	}
-
 	hr = m_gpu->compositionDevice->CreateVisual(&resources.visual);
 	if (FAILED(hr)) {
 		failure = hr;
@@ -932,66 +968,77 @@ bool FramePresentationOwner::CreateNativeSurfaceResources(
 		failure = hr;
 		return false;
 	}
-	hr = targetResources->rootVisual->AddVisual(resources.visual.Get(), TRUE, nullptr);
+	// Do not create an HWND target until the child is ready. The target map is
+	// the last fallible allocation before attaching the child to the tree.
+	auto targetSlot = m_nativeTargets.find(registration.targetWindow);
+	if (targetSlot == m_nativeTargets.end()) {
+		try {
+			auto target = std::make_unique<NativeTargetResources>();
+			hr = target->Initialize(*m_gpu->compositionDevice.Get(), registration);
+			if (FAILED(hr)) {
+				failure = hr;
+				return false;
+			}
+			targetSlot = m_nativeTargets.emplace(registration.targetWindow, std::move(target)).first;
+		} catch (const std::bad_alloc&) {
+			failure = E_OUTOFMEMORY;
+			return false;
+		}
+	}
+	auto& target = *targetSlot->second;
+	hr = target.Attach(*resources.visual.Get());
 	if (FAILED(hr)) {
+		if (target.Empty()) m_nativeTargets.erase(targetSlot);
 		failure = hr;
 		return false;
 	}
-	resources.parentVisual = targetResources->rootVisual;
-	resources.registration = registration;
-	resources.deviceEpoch = m_deviceDomain.DeviceEpoch();
 	return true;
 }
 
 bool FramePresentationOwner::EnsureNativeSurfaceResources(
 	const FrameNativeSurfaceRegistration& registration) noexcept
 {
-	if (!registration.targetWindow
-		|| (m_state != EFramePresentationOwnerState::HardwareReady
-			&& m_state != EFramePresentationOwnerState::WarpReady)) {
-		RefreshNativePresentationAvailability();
-		return false;
-	}
-	const auto existing = m_nativeSurfaces.find(registration.presentation.surfaceId);
-	if (existing != m_nativeSurfaces.end() && existing->second
-		&& existing->second->registration.targetWindow == registration.targetWindow
-		&& existing->second->registration.x == registration.x
-		&& existing->second->registration.y == registration.y
-		&& existing->second->registration.presentation.width
-			== registration.presentation.width
-		&& existing->second->registration.presentation.height
-			== registration.presentation.height
-		&& existing->second->deviceEpoch == m_deviceDomain.DeviceEpoch()) {
+	const bool native = registration.targetWindow
+		&& (m_state == EFramePresentationOwnerState::HardwareReady
+			|| m_state == EFramePresentationOwnerState::WarpReady);
+	const auto surfaceId = registration.presentation.surfaceId;
+	auto existing = m_nativeSurfaces.find(surfaceId);
+	if (native && existing != m_nativeSurfaces.end() && existing->second
+		&& existing->second->Matches(registration, m_deviceDomain.DeviceEpoch())) {
 		return true;
 	}
 
-	const auto existingResource = m_nativeSurfaces.find(
-		registration.presentation.surfaceId);
-	if (existingResource != m_nativeSurfaces.end() && existingResource->second) {
-		ReleaseNativeSurfaceVisual(*existingResource->second);
-	}
-	m_nativeSurfaces.erase(registration.presentation.surfaceId);
-	try {
-		auto resources = std::make_unique<NativeSurfaceResources>();
+	if (native) {
 		HRESULT failure = S_OK;
-		if (!CreateNativeSurfaceResources(registration, *resources, failure)) {
-			m_lastHresult = failure;
-			++m_telemetry.nativeSurfaceResourceFailures;
-			RefreshNativePresentationAvailability();
-			return false;
+		try {
+			auto replacement = std::make_unique<NativeSurfaceResources>(
+				registration, m_deviceDomain.DeviceEpoch());
+			// Reserve ownership before AddVisual. Keep the old root available
+			// across same-window resize, then release exactly the old child.
+			if (existing == m_nativeSurfaces.end()) {
+				existing = m_nativeSurfaces.try_emplace(surfaceId).first;
+			}
+			if (CreateNativeSurfaceResources(registration, *replacement, failure)) {
+				if (existing->second) ReleaseNativeSurfaceVisual(*existing->second);
+				existing->second = std::move(replacement);
+				++m_telemetry.nativeSurfaceResourceCreations;
+				RefreshNativePresentationAvailability();
+				m_lastHresult = S_OK;
+				return true;
+			}
+		} catch (const std::bad_alloc&) {
+			failure = E_OUTOFMEMORY;
 		}
-		m_nativeSurfaces.emplace(registration.presentation.surfaceId,
-			std::move(resources));
-		++m_telemetry.nativeSurfaceResourceCreations;
-		RefreshNativePresentationAvailability();
-		m_lastHresult = S_OK;
-		return true;
-	} catch (...) {
-		m_lastHresult = E_OUTOFMEMORY;
+		m_lastHresult = failure;
 		++m_telemetry.nativeSurfaceResourceFailures;
-		RefreshNativePresentationAvailability();
-		return false;
 	}
+	// A withdrawn target or failed replacement must not present old pixels.
+	if (existing != m_nativeSurfaces.end()) {
+		if (existing->second) ReleaseNativeSurfaceVisual(*existing->second);
+		m_nativeSurfaces.erase(existing);
+	}
+	RefreshNativePresentationAvailability();
+	return false;
 }
 
 void FramePresentationOwner::RecreateNativeSurfaceResources() noexcept
@@ -1002,8 +1049,16 @@ void FramePresentationOwner::RecreateNativeSurfaceResources() noexcept
 		return;
 	}
 	for (auto& [surfaceId, registration] : m_nativeSurfaceRegistrations) {
-		registration.presentation.deviceEpoch = m_deviceDomain.DeviceEpoch();
-		(void)EnsureNativeSurfaceResources(registration);
+		const auto& previous = registration->presentation;
+		registration.emplace(FrameNativeSurfaceRegistration{
+			.presentation = {
+				.surfaceId = previous.surfaceId, .surfaceLifetimeEpoch = previous.surfaceLifetimeEpoch,
+				.deviceEpoch = m_deviceDomain.DeviceEpoch(), .layoutEpoch = previous.layoutEpoch,
+				.width = previous.width, .height = previous.height, .visible = previous.visible,
+			},
+			.targetWindow = registration->targetWindow, .x = registration->x, .y = registration->y,
+		});
+		(void)EnsureNativeSurfaceResources(*registration);
 		(void)surfaceId;
 	}
 	RefreshNativePresentationAvailability();
@@ -1012,11 +1067,16 @@ void FramePresentationOwner::RecreateNativeSurfaceResources() noexcept
 void FramePresentationOwner::ReleaseNativeSurfaceVisual(
 	NativeSurfaceResources& resources) noexcept
 {
-	if (resources.parentVisual && resources.visual) {
-		(void)resources.parentVisual->RemoveVisual(resources.visual.Get());
+	const auto target = m_nativeTargets.find(resources.registration.targetWindow);
+	if (target != m_nativeTargets.end() && resources.visual) {
+		const auto hr = target->second->Detach(*resources.visual.Get());
+		if (FAILED(hr)) {
+			m_lastHresult = hr;
+			++m_telemetry.nativeSurfaceResourceFailures;
+		}
+		if (target->second->Empty()) m_nativeTargets.erase(target);
 	}
 	resources.visual.Reset();
-	resources.parentVisual.Reset();
 }
 
 void FramePresentationOwner::ReleaseNativeSurfaceResources() noexcept

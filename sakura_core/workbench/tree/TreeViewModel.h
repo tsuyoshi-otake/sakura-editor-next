@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::tree {
@@ -46,44 +47,109 @@ enum class TreeFailureReason : std::uint8_t {
 	LimitReached,
 };
 
-struct TreeItem final {
-	std::wstring id, label, description, tooltip, icon, commandId;
-	std::vector<std::wstring> arguments;
-	TreeItemCollapsibleState collapsibleState{ TreeItemCollapsibleState::None };
-	//! VS Code's TreeItem.contextValue, read by `viewItem` inline-action conditions.
+//! The provider translates one item at a time. Its payload is then read-only
+//! and moves into the model only after the whole page has passed validation.
+class TreeItem final {
+public:
+	TreeItem() = default;
+	TreeItem(std::wstring id, std::wstring label, TreeItemCollapsibleState state = TreeItemCollapsibleState::None,
+		std::wstring description = {}, std::wstring tooltip = {}, std::wstring icon = {},
+		std::wstring commandId = {}, std::vector<std::wstring> arguments = {}, std::wstring contextValue = {}) noexcept
+		: m_id(std::move(id)), m_label(std::move(label)), m_description(std::move(description)),
+		  m_tooltip(std::move(tooltip)), m_icon(std::move(icon)), m_commandId(std::move(commandId)),
+		  m_arguments(std::move(arguments)), m_collapsibleState(state), m_contextValue(std::move(contextValue)) {}
+
+	[[nodiscard]] const std::wstring& Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
+	[[nodiscard]] const std::wstring& Description() const noexcept { return m_description; }
+	[[nodiscard]] const std::wstring& Tooltip() const noexcept { return m_tooltip; }
+	[[nodiscard]] const std::wstring& Icon() const noexcept { return m_icon; }
+	[[nodiscard]] const std::wstring& CommandId() const noexcept { return m_commandId; }
+	[[nodiscard]] const auto& Arguments() const noexcept { return m_arguments; }
+	[[nodiscard]] TreeItemCollapsibleState CollapsibleState() const noexcept { return m_collapsibleState; }
+	//! VS Code's TreeItem.contextValue, read by inline-action conditions.
 	[[nodiscard]] const std::wstring& ContextValue() const noexcept { return m_contextValue; }
-	void SetContextValue(std::wstring value) noexcept { m_contextValue = std::move(value); }
+
 private:
+	std::wstring m_id, m_label, m_description, m_tooltip, m_icon, m_commandId;
+	std::vector<std::wstring> m_arguments;
+	TreeItemCollapsibleState m_collapsibleState{ TreeItemCollapsibleState::None };
 	std::wstring m_contextValue;
 };
-struct TreeChildrenPage final {
+
+//! A transport result can be malformed. Only Apply interprets the combination
+//! of payload, state, revision and cursor and decides whether to publish it.
+class TreeChildrenPage final {
+public:
+	TreeChildrenPage(std::wstring parent, std::vector<TreeItem> values, std::uint64_t listingRevision,
+		TreePageState pageState, std::wstring cursor = {}, std::wstring detail = {}) noexcept
+		: parentId(std::move(parent)), items(std::move(values)), nextCursor(std::move(cursor)),
+		  revision(listingRevision), state(pageState), message(std::move(detail)) {}
+
+private:
+	friend class TreeViewModel;
 	std::wstring parentId;
 	std::vector<TreeItem> items;
 	std::wstring nextCursor;
-	std::uint64_t revision{};
-	TreePageState state{ TreePageState::Complete };
+	std::uint64_t revision;
+	TreePageState state;
 	std::wstring message;
 };
-struct TreeLoadRequest final {
-	std::uint64_t generation{}, ticket{};
-	std::wstring parentId, cursor;
+
+class TreeLoadRequest final {
+public:
+	TreeLoadRequest(std::uint64_t generation, std::uint64_t ticket, std::wstring parent, std::wstring cursor) noexcept
+		: m_generation(generation), m_ticket(ticket), m_parentId(std::move(parent)), m_cursor(std::move(cursor)) {}
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] std::uint64_t Ticket() const noexcept { return m_ticket; }
+	[[nodiscard]] const std::wstring& ParentId() const noexcept { return m_parentId; }
+	[[nodiscard]] const std::wstring& Cursor() const noexcept { return m_cursor; }
+	friend bool operator==(const TreeLoadRequest&, const TreeLoadRequest&) noexcept = default;
+
+private:
+	std::uint64_t m_generation;
+	std::uint64_t m_ticket;
+	std::wstring m_parentId;
+	std::wstring m_cursor;
 };
+
 struct TreeLoadAdmission final {
-	TreeResult result{ TreeResult::Invalid };
-	std::optional<TreeLoadRequest> request;
+	const TreeResult result{ TreeResult::Invalid };
+	const std::optional<TreeLoadRequest> request;
 };
-struct TreeChange final {
+
+class TreeChange final {
+public:
 	TreeChange() = default;
 	TreeChange(TreeResult resultValue, std::vector<std::uint64_t> cancelledValue) noexcept
 		: result(resultValue), m_cancelled(std::move(cancelledValue)) {}
-	TreeResult result{ TreeResult::Invalid };
-	[[nodiscard]] const std::vector<std::uint64_t>& Cancelled() const noexcept { return m_cancelled; }
+	const TreeResult result{ TreeResult::Invalid };
 	//! Transport ownership remains with the caller, which cancels these tickets.
-	[[nodiscard]] std::vector<std::uint64_t>& MutableCancelled() noexcept { return m_cancelled; }
+	[[nodiscard]] const std::vector<std::uint64_t>& Cancelled() const noexcept { return m_cancelled; }
+
 private:
 	std::vector<std::uint64_t> m_cancelled;
 };
-struct TreeNodeSnapshot final {
+
+//! Only the model can change a retained node. Inspect borrows its current
+//! contents; Node copies the same read-only data for longer-lived consumers.
+class TreeNodeSnapshot final {
+public:
+	[[nodiscard]] const TreeItem& Item() const noexcept { return item; }
+	[[nodiscard]] const std::wstring& ParentId() const noexcept { return parentId; }
+	[[nodiscard]] const auto& Children() const noexcept { return children; }
+	[[nodiscard]] TreeChildrenState State() const noexcept { return state; }
+	[[nodiscard]] TreeLoadKind RetryKind() const noexcept { return retryKind; }
+	[[nodiscard]] TreeFailureReason Reason() const noexcept { return reason; }
+	[[nodiscard]] const std::wstring& NextCursor() const noexcept { return nextCursor; }
+	[[nodiscard]] const std::wstring& Message() const noexcept { return message; }
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return revision; }
+	[[nodiscard]] std::size_t Depth() const noexcept { return depth; }
+	[[nodiscard]] bool Expanded() const noexcept { return expanded; }
+	[[nodiscard]] bool HasSnapshot() const noexcept { return hasSnapshot; }
+
+private:
+	friend class TreeViewModel;
 	TreeItem item;
 	std::wstring parentId;
 	std::vector<std::wstring> children;
@@ -126,6 +192,7 @@ public:
 	[[nodiscard]] std::size_t PendingCount() const noexcept;
 	[[nodiscard]] std::size_t RetainedBytes() const noexcept;
 	[[nodiscard]] bool IsClosed() const noexcept;
+	[[nodiscard]] static bool ValidId(std::wstring_view id) noexcept;
 	[[nodiscard]] static bool ValidItem(const TreeItem& item) noexcept;
 private:
 	struct Impl;

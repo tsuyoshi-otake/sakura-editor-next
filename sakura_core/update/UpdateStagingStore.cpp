@@ -100,15 +100,15 @@ std::string EncodeUpdateManifest(const UpdateManifest& manifest)
 {
 	std::string output = "{";
 	bool first = true;
-	AppendMember(output, "version", manifest.version.ToProductVersion(), first);
-	AppendMember(output, "tagName", manifest.tagName, first);
-	AppendMember(output, "installerPath", manifest.installerPath, first);
-	AppendMember(output, "installDirectory", manifest.installDirectory, first);
-	AppendMember(output, "sizeBytes", std::to_wstring(manifest.sizeBytes), first);
-	AppendMember(output, "sha256", manifest.sha256, first);
-	AppendMember(output, "releaseUrl", manifest.releaseUrl, first);
-	AppendMember(output, "applyOnExit", manifest.applyOnExit ? L"true" : L"false", first);
-	AppendMember(output, "lastFailure", manifest.lastFailure, first);
+	AppendMember(output, "version", manifest.Version().ToProductVersion(), first);
+	AppendMember(output, "tagName", manifest.TagName(), first);
+	AppendMember(output, "installerPath", manifest.InstallerPath(), first);
+	AppendMember(output, "installDirectory", manifest.InstallDirectory(), first);
+	AppendMember(output, "sizeBytes", std::to_wstring(manifest.SizeBytes()), first);
+	AppendMember(output, "sha256", manifest.Sha256(), first);
+	AppendMember(output, "releaseUrl", manifest.ReleaseUrl(), first);
+	AppendMember(output, "applyOnExit", manifest.ApplyOnExit() ? L"true" : L"false", first);
+	AppendMember(output, "lastFailure", manifest.LastFailure(), first);
 	output.push_back('}');
 	return output;
 }
@@ -118,24 +118,14 @@ std::optional<UpdateManifest> DecodeUpdateManifest(std::string_view utf8)
 	if (utf8.size() > kMaximumManifestBytes) return std::nullopt;
 
 	const auto parsed = CJsoncDocument::Parse(utf8);
-	if (!parsed.Succeeded() || !parsed.value) return std::nullopt;
-	const auto* object = std::get_if<JsoncValue::Object>(&parsed.value->Value());
+	if (!parsed.Succeeded() || !parsed.Document()) return std::nullopt;
+	const auto* object = std::get_if<JsoncValue::Object>(&parsed.Document()->Value());
 	if (object == nullptr) return std::nullopt;
 
 	// Every scalar is written as a string, so one decoder covers them all and a
 	// number that arrived as a number is simply not this manifest.
 	const auto version = ParseProductVersion(StringMember(*object, L"version"));
 	if (!version) return std::nullopt;
-
-	UpdateManifest manifest;
-	manifest.version = *version;
-	manifest.tagName = StringMember(*object, L"tagName");
-	manifest.installerPath = StringMember(*object, L"installerPath");
-	manifest.installDirectory = StringMember(*object, L"installDirectory");
-	manifest.sha256 = StringMember(*object, L"sha256");
-	manifest.releaseUrl = StringMember(*object, L"releaseUrl");
-	manifest.lastFailure = StringMember(*object, L"lastFailure");
-	manifest.applyOnExit = StringMember(*object, L"applyOnExit") == L"true";
 
 	const std::wstring size = StringMember(*object, L"sizeBytes");
 	if (size.empty() || size.size() > 20) return std::nullopt;
@@ -147,8 +137,10 @@ std::optional<UpdateManifest> DecodeUpdateManifest(std::string_view utf8)
 		}
 		sizeBytes = sizeBytes * 10U + static_cast<std::uint64_t>(ch - L'0');
 	}
-	manifest.sizeBytes = sizeBytes;
-	return manifest;
+	return UpdateManifest{ *version, StringMember(*object, L"tagName"), StringMember(*object, L"installerPath"),
+		StringMember(*object, L"installDirectory"), sizeBytes, StringMember(*object, L"sha256"),
+		StringMember(*object, L"releaseUrl"), StringMember(*object, L"applyOnExit") == L"true",
+		StringMember(*object, L"lastFailure") };
 }
 
 UpdateStagingStore::UpdateStagingStore(std::filesystem::path root)

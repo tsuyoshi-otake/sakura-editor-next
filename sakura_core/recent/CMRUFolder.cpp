@@ -67,7 +67,6 @@ HMENU CMRUFolder::CreateMenu( CMenuDrawer* pCMenuDrawer ) const
 HMENU CMRUFolder::CreateMenu( HMENU	hMenuPopUp, CMenuDrawer* pCMenuDrawer ) const
 {
 	WCHAR	szMenu[_MAX_PATH * 2 + 10];				//	メニューキャプション
-	bool	bFavorite;
 
 	NONCLIENTMETRICS met;
 	met.cbSize = CCSIZEOF_STRUCT(NONCLIENTMETRICS, lfMessageFont);
@@ -81,8 +80,8 @@ HMENU CMRUFolder::CreateMenu( HMENU	hMenuPopUp, CMenuDrawer* pCMenuDrawer ) cons
 		if ( i >= m_cRecentFolder.GetViewCount() ) break;
 
 		const WCHAR* pszFolder = m_cRecentFolder.GetItemText( i );
-		bFavorite = m_cRecentFolder.IsFavorite( i );
-		bool bFavoriteLabel = bFavorite && !m_pShareData->m_Common.m_sWindow.m_bMenuIcon;
+		const bool bFavorite = m_cRecentFolder.IsFavorite( i );
+		bool bFavoriteLabel = bFavorite && !m_pShareData->CommonSettings().m_sWindow.m_bMenuIcon;
 		CFileNameManager::getInstance()->GetMenuFullLabel( szMenu, int(std::size(szMenu)), true, pszFolder, -1, false, CODE_NONE, bFavoriteLabel, i, true, dcFont.GetHDC() );
 
 		//	メニューに追加
@@ -127,10 +126,9 @@ void CMRUFolder::Add( const WCHAR* pszFolder )
 
 	// すでに登録されている場合は、除外指定を無視する
 	if( -1 == m_cRecentFolder.FindItemByText( pszFolder ) ){
-		int nSize = m_pShareData->m_sHistory.m_aExceptMRU.size();
-		for( int i = 0 ; i < nSize; i++ ){
+		for (const auto& excluded : m_pShareData->History().ExcludedPaths()) {
 			WCHAR szExceptMRU[_MAX_PATH];
-			CFileNameManager::ExpandMetaToFolder( m_pShareData->m_sHistory.m_aExceptMRU[i], szExceptMRU, int(std::size(szExceptMRU)) );
+			CFileNameManager::ExpandMetaToFolder(excluded.c_str(), szExceptMRU, int(std::size(szExceptMRU)));
 			if( nullptr != wcsistr( pszFolder, szExceptMRU ) ){
 				return;
 			}

@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <functional>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -27,16 +28,29 @@ enum class EGitRefKind {
 	Tag,
 };
 
-struct GitRef {
-	EGitRefKind kind = EGitRefKind::Head;
+class GitRef final {
+public:
+	GitRef(EGitRefKind kind, std::wstring_view name, std::wstring_view commit, std::wstring_view remote = {})
+		: m_kind(kind), m_name(name), m_commit(commit), m_remote(remote) {}
+
+	[[nodiscard]] EGitRefKind Kind() const noexcept { return m_kind; }
 	//! `main` for a head, `origin/main` for a remote head, `v1.0.0` for a tag.
-	std::wstring name;
-	std::wstring commit;
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_name; }
+	[[nodiscard]] const std::wstring& Commit() const noexcept { return m_commit; }
 	//! Only a remote head carries one. Upstream captures it separately from the
 	//! name because a checkout needs the remote to find the tracking branch.
-	std::wstring remote;
+	[[nodiscard]] const std::wstring& Remote() const noexcept { return m_remote; }
+	[[nodiscard]] bool operator==(const GitRef& other) const noexcept
+	{
+		return m_kind == other.m_kind && m_name == other.m_name
+			&& m_commit == other.m_commit && m_remote == other.m_remote;
+	}
 
-	[[nodiscard]] bool operator==(const GitRef&) const = default;
+private:
+	EGitRefKind m_kind;
+	std::wstring m_name;
+	std::wstring m_commit;
+	std::wstring m_remote;
 };
 
 //! Upstream's `REFS_FORMAT`. NUL separators are what let a ref name containing
@@ -69,16 +83,56 @@ enum class EGitCheckoutItemKind {
 	Ref,
 };
 
-struct GitCheckoutItem {
-	EGitCheckoutItemKind kind = EGitCheckoutItemKind::Ref;
-	std::wstring label;
-	std::wstring description;
-	//! Empty for command and separator rows.
-	std::wstring refName;
-	EGitRefKind refKind = EGitRefKind::Head;
-	std::wstring remote;
+//! A Quick Pick can outlive the original list. Each row owns the action
+//! and its display text as one value, including the remote used by checkout.
+class GitCheckoutItem final {
+public:
+	[[nodiscard]] static GitCheckoutItem Reference(std::wstring label, std::wstring description, const GitRef& ref)
+	{
+		GitCheckoutItem item(EGitCheckoutItemKind::Ref, std::move(label));
+		item.m_description = std::move(description);
+		item.m_refName = ref.Name();
+		item.m_refKind = ref.Kind();
+		item.m_remote = ref.Remote();
+		return item;
+	}
 
-	[[nodiscard]] bool operator==(const GitCheckoutItem&) const = default;
+	[[nodiscard]] static GitCheckoutItem Separator(std::wstring label = {}, EGitRefKind kind = EGitRefKind::Head)
+	{
+		GitCheckoutItem item(EGitCheckoutItemKind::Separator, std::move(label));
+		item.m_refKind = kind;
+		return item;
+	}
+
+	[[nodiscard]] static GitCheckoutItem Command(EGitCheckoutItemKind kind, std::wstring label)
+	{
+		return GitCheckoutItem(kind, std::move(label));
+	}
+
+	[[nodiscard]] EGitCheckoutItemKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
+	[[nodiscard]] const std::wstring& Description() const noexcept { return m_description; }
+	//! Empty for command and separator rows.
+	[[nodiscard]] const std::wstring& RefName() const noexcept { return m_refName; }
+	[[nodiscard]] EGitRefKind RefKind() const noexcept { return m_refKind; }
+	[[nodiscard]] const std::wstring& Remote() const noexcept { return m_remote; }
+
+	[[nodiscard]] bool operator==(const GitCheckoutItem& other) const noexcept
+	{
+		return m_kind == other.m_kind && m_label == other.m_label && m_description == other.m_description
+			&& m_refName == other.m_refName && m_refKind == other.m_refKind && m_remote == other.m_remote;
+	}
+
+private:
+	GitCheckoutItem(EGitCheckoutItemKind kind, std::wstring label)
+		: m_kind(kind), m_label(std::move(label)) {}
+
+	EGitCheckoutItemKind m_kind;
+	std::wstring m_label;
+	std::wstring m_description;
+	std::wstring m_refName;
+	EGitRefKind m_refKind = EGitRefKind::Head;
+	std::wstring m_remote;
 };
 
 //! Upstream truncates every object name in a Quick Pick description to
@@ -123,12 +177,16 @@ enum class EGitBranchNameValidation {
 	Empty,
 };
 
-struct GitBranchNameValidationResult {
-	EGitBranchNameValidation state = EGitBranchNameValidation::Valid;
-	std::wstring sanitizedName;
-	std::wstring message;
+struct GitBranchNameValidationResult final {
+	const EGitBranchNameValidation state{ EGitBranchNameValidation::Valid };
+	const std::wstring sanitizedName;
+	const std::wstring message;
 
-	[[nodiscard]] bool operator==(const GitBranchNameValidationResult&) const = default;
+	[[nodiscard]] bool operator==(const GitBranchNameValidationResult& other) const
+	{
+		return state == other.state && sanitizedName == other.sanitizedName
+			&& message == other.message;
+	}
 };
 
 //! Validates a typed branch name against the existing heads, in upstream's

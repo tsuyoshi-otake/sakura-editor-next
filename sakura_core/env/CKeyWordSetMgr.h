@@ -21,7 +21,7 @@
 #define SAKURA_CKEYWORDSETMGR_2DE7B72E_8DAF_433A_B91F_A807FAD06FB8_H_
 #pragma once
 
-#include <Windows.h>
+#include <cstddef>
 #include "_main/global.h"// 2002/2/10 aroka
 
 #define		MAX_SETNUM		100	//2007.12.01 genta 最大値増加
@@ -64,7 +64,7 @@ public:
 		int				nSize			= -1	//!< [in] 最初に領域を確保するサイズ．
 	);
 	bool DelKeyWordSet(int nIdx);	/* ｎ番目のセットを削除 */
-	const wchar_t* GetTypeName(int nIdx);	/* ｎ番目のセット名を返す */
+	const wchar_t* GetTypeName(int nIdx) const;	/* ｎ番目のセット名を返す */
 	const wchar_t* SetTypeName(int nIdx, const wchar_t* name);	//!< ｎ番目のセット名を設定する // 2005.01.26 Moca
 	void SetKeyWordCase(int nIdx, int nCase);				/* ｎ番目のセットの大文字小文字判断をセットする */	//MIK
 	bool GetKeyWordCase(int nIdx);						/* ｎ番目のセットの大文字小文字判断を取得する */			//MIK
@@ -83,10 +83,10 @@ public:
 	//@{
 	///	@name キーワード操作
 	int GetKeyWordNum(int nIdx);	/* ｎ番目のセットのキーワードの数を返す */
-	const wchar_t* GetKeyWord(int nIdx, LPARAM nIdx2);	/* ｎ番目のセットのｍ番目のキーワードを返す */
-	const wchar_t* UpdateKeyWord( int nIdx, LPARAM nIdx2, const WCHAR* pszKeyWord);	/* ｎ番目のセットのｍ番目のキーワードを編集 */
+	const wchar_t* GetKeyWord(int set, std::ptrdiff_t index) const noexcept;	/* ｎ番目のセットのｍ番目のキーワードを返す */
+	const wchar_t* UpdateKeyWord(int set, std::ptrdiff_t index, const wchar_t* keyword);	/* ｎ番目のセットのｍ番目のキーワードを編集 */
 	int AddKeyWord( int nIdx, const wchar_t* pszKeyWord);	/* ｎ番目のセットにキーワードを追加 */
-	int DelKeyWord( int nIdx, LPARAM nIdx2);			/* ｎ番目のセットのｍ番目のキーワードを削除 */
+	int DelKeyWord(int set, std::ptrdiff_t index);			/* ｎ番目のセットのｍ番目のキーワードを削除 */
 	bool CanAddKeyWord(int nIdx);	//!< キーワードが追加可能か
 	//@}
 	
@@ -114,15 +114,16 @@ public:
 		本来の処理とは無関係だが，あるウィンドウで選択したセットが
 		別のウィンドウの設定画面にも引き継がれるようにするため．
 	*/
-	int		m_nCurrentKeyWordSetIdx;
-	int		m_nKeyWordSetNum;	/*!< キーワードセット数 */
-	wchar_t	m_szSetNameArr[MAX_SETNUM][MAX_SETNAMELEN + 1];/*!< キーワードセット名 */
-	bool	m_bKEYWORDCASEArr[MAX_SETNUM];	/*!< キーワードの英大文字小文字区別 */
-	int		m_nKeyWordNumArr[MAX_SETNUM];	/*!< キーワードセットに登録されているキーワード数 */
+	int		m_nCurrentKeyWordSetIdx{};
+	int		m_nKeyWordSetNum{};	/*!< キーワードセット数 */
+	wchar_t	m_szSetNameArr[MAX_SETNUM][MAX_SETNAMELEN + 1]{};/*!< キーワードセット名 */
+	bool	m_bKEYWORDCASEArr[MAX_SETNUM]{};	/*!< キーワードの英大文字小文字区別 */
+	int		m_nKeyWordNumArr[MAX_SETNUM]{};	/*!< キーワードセットに登録されているキーワード数 */
 private:
+	[[nodiscard]] int KeyWordOffset(int set, std::ptrdiff_t index) const noexcept;
 	/*! キーワード格納領域 */
-	wchar_t	m_szKeyWordArr[MAX_KEYWORDNUM][MAX_KEYWORDLEN + 1];	
-	char	m_IsSorted[MAX_SETNUM];	/*!< ソートしたかどうかのフラグ(INI未保存) */  //MIK
+	wchar_t	m_szKeyWordArr[MAX_KEYWORDNUM][MAX_KEYWORDLEN + 1]{};
+	char	m_IsSorted[MAX_SETNUM]{};	/*!< ソートしたかどうかのフラグ(INI未保存) */  //MIK
 
 protected:
 	// 2004.07.29 Moca 可変長記憶
@@ -130,8 +131,8 @@ protected:
 		次の開始位置までが確保済みの領域．
 		+1しているのは最後が0で終わるようにするため．
 	*/
-	int		m_nStartIdx[MAX_SETNUM + 1];
-	int		m_nKeyWordMaxLenArr[MAX_SETNUM]; //!< 一番長いキーワードの長さ(ソート後のみ有効)(INI未保存)
+	int		m_nStartIdx[MAX_SETNUM + 1]{};
+	int		m_nKeyWordMaxLenArr[MAX_SETNUM]{}; //!< 一番長いキーワードの長さ(ソート後のみ有効)(INI未保存)
 
 protected:
 	/*

@@ -113,12 +113,21 @@
     <ClInclude Include="..\src\test\cpp\tests1\remote\RemoteLiveFixture.h">
       <Filter>Test Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\senp\TestExtensionPackages.h">
+      <Filter>Test Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\workbench\MessageDeadline.h">
+      <Filter>Test Files\workbench</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\test\cpp\tests1\workbench\OutputServiceRustShadowAbi.h">
       <Filter>Test Files\workbench</Filter>
     </ClInclude>
     <Text Include="..\src\test\cmake\tests1.cmake">
       <Filter>Other Files</Filter>
     </Text>
+    <None Include="..\src\test\cpp\fixtures\bounded-process-test-child.cpp">
+      <Filter>Other Files\testing</Filter>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\src\test\resources\pch.cpp">
@@ -686,6 +695,12 @@
     <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlPlatformClientTest.cpp">
       <Filter>Test Files\platform\controlipc</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlProjectLaunchRpcTest.cpp">
+      <Filter>Test Files\platform\controlipc</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlProjectLaunchBrokerTest.cpp">
+      <Filter>Test Files\platform\controlipc</Filter>
+    </ClCompile>
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\EditorControlPlatformRuntimeTest.cpp">
 	  <Filter>Test Files\platform\controlipc</Filter>
 	</ClCompile>
@@ -706,6 +721,12 @@
 	</ClCompile>
 	<ClCompile Include="..\src\test\cpp\tests1\platform\controlipc\ControlSenpClientTest.cpp">
 	  <Filter>Test Files\platform\controlipc</Filter>
+	</ClCompile>
+	<ClCompile Include="..\src\test\cpp\tests1\platform\foundation\ListenerRegistryTest.cpp">
+	  <Filter>Test Files\platform\foundation</Filter>
+	</ClCompile>
+	<ClCompile Include="..\src\test\cpp\tests1\platform\foundation\CallbackBoundaryTest.cpp">
+	  <Filter>Test Files\platform\foundation</Filter>
 	</ClCompile>
 	<ClCompile Include="..\src\test\cpp\tests1\platform\foundation\NativeWorkerThreadTest.cpp">
 	  <Filter>Test Files\platform\foundation</Filter>
@@ -1271,6 +1292,9 @@
     <ClInclude Include="..\src\test\cpp\tests1\dlg\ModalDialogCloser.hpp">
       <Filter>Other Files\dlg</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\env\EditNodeFixture.h">
+      <Filter>Other Files\env</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\test\cpp\tests1\env\ShareDataTestSuite.hpp">
       <Filter>Other Files\env</Filter>
     </ClInclude>
@@ -1280,7 +1304,7 @@
     <ClInclude Include="..\src\test\cpp\tests1\window\UiaTestSuite.hpp">
       <Filter>Other Files\window</Filter>
     </ClInclude>
-    <ClInclude Include="..\src\test\cpp\tests1\terminal\window\TerminalLegacyRendererBaseline.h">
+    <ClInclude Include="..\src\test\cpp\tests1\terminal\support\TerminalLegacyRendererBaseline.h">
       <Filter>Other Files\terminal\window</Filter>
     </ClInclude>
     <ClInclude Include="..\src\test\resources\eval_outputs.hpp">

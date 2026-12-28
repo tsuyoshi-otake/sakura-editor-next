@@ -22,7 +22,7 @@
 
 #ifdef _DEBUG
 
-	void debug_exit();
+	[[noreturn]] void debug_exit();
 	void warning_point();
 
 	#define assert(exp) \

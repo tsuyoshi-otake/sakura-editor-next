@@ -15,7 +15,7 @@ class CNativeA final : public CNative{
 public:
 	CNativeA() noexcept = default;
 	CNativeA( const char* szData, size_t cchData );
-	CNativeA( const char* szData );
+	explicit CNativeA( const char* szData );
 
 	//ネイティブ設定
 	void SetString( const char* pszData );                  //!< バッファの内容を置き換える

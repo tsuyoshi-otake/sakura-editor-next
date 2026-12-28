@@ -57,13 +57,12 @@
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <TreatWChar_tAsBuiltInType>true</TreatWChar_tAsBuiltInType>
       <StructMemberAlignment>8Bytes</StructMemberAlignment>
-      <AdditionalIncludeDirectories>$(SakuraRepoRoot)\sakura_core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SakuraRepoRoot)\sakura_core;$(SakuraRepoRoot)\sakura_core\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_ITERATOR_DEBUG_LEVEL=2;_WIN32_WINNT=0x0A00;NOMINMAX;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(SakuraRepoRoot)\src\main\modules\generated\abi\msvc-x64-debug\sakura_terminal_tmux_core.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 /showIncludes %(AdditionalOptions)</AdditionalOptions>
       <ObjectFileName>$(IntDir)%(Filename).obj</ObjectFileName>
-      <ProgramDataBaseFileName>$(IntDir)$(ProjectName).compile.pdb</ProgramDataBaseFileName>
-      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <SupportJustMyCode>false</SupportJustMyCode>
       <WarningLevel>Level4</WarningLevel>
     </ClCompile>
@@ -85,13 +84,12 @@
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <TreatWChar_tAsBuiltInType>true</TreatWChar_tAsBuiltInType>
       <StructMemberAlignment>8Bytes</StructMemberAlignment>
-      <AdditionalIncludeDirectories>$(SakuraRepoRoot)\sakura_core;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(SakuraRepoRoot)\sakura_core;$(SakuraRepoRoot)\sakura_core\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>_ITERATOR_DEBUG_LEVEL=0;_WIN32_WINNT=0x0A00;NOMINMAX;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ForcedIncludeFiles>$(SakuraRepoRoot)\src\main\modules\generated\abi\msvc-x64-release\sakura_terminal_tmux_core.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <AdditionalOptions>/source-charset:utf-8 /execution-charset:utf-8 /showIncludes %(AdditionalOptions)</AdditionalOptions>
       <ObjectFileName>$(IntDir)%(Filename).obj</ObjectFileName>
-      <ProgramDataBaseFileName>$(IntDir)$(ProjectName).compile.pdb</ProgramDataBaseFileName>
-      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <DebugInformationFormat>OldStyle</DebugInformationFormat>
       <SupportJustMyCode>false</SupportJustMyCode>
       <WarningLevel>Level4</WarningLevel>
     </ClCompile>
@@ -100,6 +98,7 @@
     </Lib>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="$(SakuraRepoRoot)\sakura_core\terminal\contract\TerminalTargetTypes.h" />
     <ClInclude Include="$(SakuraRepoRoot)\sakura_core\terminal\tmux\TmuxArgumentParser.h" />
     <ClInclude Include="$(SakuraRepoRoot)\sakura_core\terminal\tmux\TmuxCli.h" />
     <ClInclude Include="$(SakuraRepoRoot)\sakura_core\terminal\tmux\TmuxCommandDispatcher.h" />

@@ -12,8 +12,10 @@
 #include "workbench/editor/persistence/WorkingCopyPersistenceTypes.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace workbench::editor::persistence {
 
@@ -33,41 +35,60 @@ enum class EEditorWorkingCopyLifecycleReason : std::uint8_t {
 enum class EEditorWorkingCopyShutdownState : std::uint8_t { Running, BeforeShutdown, WillShutdown, Stopped };
 
 struct EditorWorkingCopyLifecycleResult final {
-	EEditorWorkingCopyLifecycleStatus status = EEditorWorkingCopyLifecycleStatus::Failed;
-	EEditorWorkingCopyLifecycleReason reason = EEditorWorkingCopyLifecycleReason::None;
-	bool mutatedDurableState = false;
-	//! Populated only after a native recovery Commit. They let the composition root
-	//! project the exact recovered input without rereading or inferring session state.
-	std::optional<std::string> restoredInputId;
-	std::optional<std::string> effectiveActiveInputId;
+	EditorWorkingCopyLifecycleResult() noexcept
+		: EditorWorkingCopyLifecycleResult(EEditorWorkingCopyLifecycleStatus::Failed, EEditorWorkingCopyLifecycleReason::None) {}
+	explicit EditorWorkingCopyLifecycleResult(EEditorWorkingCopyLifecycleStatus outcome) noexcept
+		: EditorWorkingCopyLifecycleResult(outcome, EEditorWorkingCopyLifecycleReason::None) {}
+	EditorWorkingCopyLifecycleResult(EEditorWorkingCopyLifecycleStatus outcome,
+		EEditorWorkingCopyLifecycleReason cause, bool mutated = false,
+		std::optional<std::string> restored = {}, std::optional<std::string> active = {}) noexcept
+		: status(outcome), reason(cause), mutatedDurableState(mutated)
+		, m_restored(std::move(restored)), m_active(std::move(active)) {}
+
+	const EEditorWorkingCopyLifecycleStatus status;
+	const EEditorWorkingCopyLifecycleReason reason;
+	const bool mutatedDurableState;
+	//! Only a committed native recovery supplies the two selection IDs. A later
+	//! projection failure must retain them without another allocating copy.
+	[[nodiscard]] const auto& RestoredInputId() const noexcept { return m_restored; }
+	[[nodiscard]] const auto& EffectiveActiveInputId() const noexcept { return m_active; }
+	[[nodiscard]] EditorWorkingCopyLifecycleResult ProjectionFailed(EEditorWorkingCopyLifecycleReason cause) && noexcept
+	{
+		return { EEditorWorkingCopyLifecycleStatus::Failed, cause, mutatedDurableState,
+			std::move(m_restored), std::move(m_active) };
+	}
+
+private:
+	std::optional<std::string> m_restored;
+	std::optional<std::string> m_active;
 };
 
 //! Snapshot source output; it deliberately contains no HWND, title, file-system path, or view state.
 struct EditorWorkingCopyPersistenceSnapshot final {
-	WorkingCopyPersistenceIdentity identity;
-	std::string inputId;
-	std::string inputTypeId;
-	std::uint64_t contentVersion = 0;
-	bool dirty = false;
-	EWorkingCopyTextEncoding encoding = EWorkingCopyTextEncoding::Unknown;
-	EWorkingCopyEol eol = EWorkingCopyEol::Unknown;
-	std::string content;
+	const WorkingCopyPersistenceIdentity identity;
+	const std::string inputId;
+	const std::string inputTypeId;
+	const std::uint64_t contentVersion = 0;
+	const bool dirty = false;
+	const EWorkingCopyTextEncoding encoding = EWorkingCopyTextEncoding::Unknown;
+	const EWorkingCopyEol eol = EWorkingCopyEol::Unknown;
+	const std::string content;
 
 	[[nodiscard]] bool IsValid() const noexcept;
 };
 
 //! Lightweight completion boundary used after save/close. It deliberately omits document text.
 struct EditorWorkingCopyCleanEvent final {
-	WorkingCopyPersistenceIdentity identity;
-	std::uint64_t contentVersion = 0;
+	const WorkingCopyPersistenceIdentity identity;
+	const std::uint64_t contentVersion = 0;
 
 	[[nodiscard]] bool IsValid() const noexcept;
 };
 
 enum class EEditorWorkingCopySnapshotStatus : std::uint8_t { Captured, NoInput, Unsupported, Failed };
 struct EditorWorkingCopySnapshotResult final {
-	EEditorWorkingCopySnapshotStatus status = EEditorWorkingCopySnapshotStatus::Failed;
-	std::optional<EditorWorkingCopyPersistenceSnapshot> snapshot;
+	const EEditorWorkingCopySnapshotStatus status = EEditorWorkingCopySnapshotStatus::Failed;
+	const std::shared_ptr<const EditorWorkingCopyPersistenceSnapshot> snapshot;
 };
 
 class IEditorWorkingCopySnapshotSource {
@@ -77,16 +98,26 @@ public:
 };
 
 struct EditorWorkingCopyRecoveryRequest final {
-	EditorSessionInputDescriptor input;
-	WorkingCopyBackup backup;
+	const EditorSessionInputDescriptor input;
+	const std::shared_ptr<const WorkingCopyBackup> backup;
 };
 
 enum class EEditorWorkingCopyRecoveryStatus : std::uint8_t { Prepared, Cancelled, Failed, Unsupported };
 enum class EEditorWorkingCopyRecoveryCommitStatus : std::uint8_t { Committed, TargetChanged, NotPrepared };
 struct EditorWorkingCopyRecoveryPrepareResult final {
-	EEditorWorkingCopyRecoveryStatus status = EEditorWorkingCopyRecoveryStatus::Failed;
+	EditorWorkingCopyRecoveryPrepareResult() = default;
+	explicit EditorWorkingCopyRecoveryPrepareResult(EEditorWorkingCopyRecoveryStatus outcome) noexcept
+		: EditorWorkingCopyRecoveryPrepareResult(outcome, std::nullopt) {}
+	EditorWorkingCopyRecoveryPrepareResult(EEditorWorkingCopyRecoveryStatus outcome,
+		std::optional<EditorDocumentIdentity> identity) noexcept
+		: status(outcome), m_coreIdentity(std::move(identity)) {}
+
+	const EEditorWorkingCopyRecoveryStatus status = EEditorWorkingCopyRecoveryStatus::Failed;
 	//! Canonical core identity produced after validating the persisted identity and decoded text metadata.
-	std::optional<EditorDocumentIdentity> coreIdentity;
+	[[nodiscard]] const auto& CoreIdentity() const noexcept { return m_coreIdentity; }
+
+private:
+	std::optional<EditorDocumentIdentity> m_coreIdentity;
 };
 
 /*! @brief Non-destructive recovery boundary.
@@ -123,16 +154,16 @@ public:
 };
 
 struct EditorWorkingCopyRestoreRequest final {
-	WorkingCopyPersistenceScope scope;
-	bool layoutAndGroupReady = false;
-	bool explicitCommandLine = false;
-	bool multipleFiles = false;
-	bool debugOrGrep = false;
+	const WorkingCopyPersistenceScope scope;
+	const bool layoutAndGroupReady = false;
+	const bool explicitCommandLine = false;
+	const bool multipleFiles = false;
+	const bool debugOrGrep = false;
 };
 
 struct EditorWorkingCopyLifecycleOptions final {
-	std::uint64_t debounceTicks = 20;
-	std::uint64_t maximumAgeTicks = 200;
+	const std::uint64_t debounceTicks = 20;
+	const std::uint64_t maximumAgeTicks = 200;
 };
 
 } // namespace workbench::editor::persistence

@@ -6,11 +6,14 @@
 */
 #include "pch.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cstddef>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,45 +32,23 @@ namespace {
 
 [[nodiscard]] GitExecutionResult Ok(std::string_view standardError = {})
 {
-	GitExecutionResult result;
-	result.status = EGitExecutionStatus::Succeeded;
-	result.exitCode = 0;
-	result.standardError.assign(standardError);
-	return result;
+	return { EGitExecutionStatus::Succeeded, 0, {}, std::string(standardError) };
 }
 
 const OutputChannelSnapshot* FindGitChannel(const OutputServiceSnapshot& snapshot)
 {
-	for (const auto& channel : snapshot.channels) {
-		if (channel.channelId == std::string(kGitOutputChannelId)) {
-			return &channel;
-		}
-	}
-	return nullptr;
+	const auto found = std::ranges::find(snapshot.Channels(), kGitOutputChannelId, &OutputChannelSnapshot::channelId);
+	return found == snapshot.Channels().end() ? nullptr : &*found;
 }
 
 class FakeOutputProvider final : public IOutputService {
 public:
-	FakeOutputProvider()
-	{
-		snapshot.revision = 1;
-	}
+	explicit FakeOutputProvider(std::size_t& calls) : snapshotCallCount(calls) {}
 
 	OutputOperationResult CreateChannel(const OutputCreateChannelRequest& request) override
 	{
 		createRequests.push_back(request);
-		if (!createResult.Succeeded()) return createResult;
-
-		OutputChannelSnapshot channel;
-		channel.channelId = request.channelId;
-		channel.label = request.label;
-		channel.owner = request.owner;
-		channel.kind = request.kind;
-		channel.metadata = request.metadata;
-		snapshot.channels.push_back(std::move(channel));
-		OutputOperationResult result = createResult;
-		result.revision = ++snapshot.revision;
-		return result;
+		return { EOutputOperationStatus::Succeeded, EOutputOperationReason::None, ++revision };
 	}
 
 	OutputOperationResult AppendOutput(const OutputTextMutationRequest&) override
@@ -83,18 +64,7 @@ public:
 	OutputOperationResult AppendLog(const OutputLogMutationRequest& request) override
 	{
 		appendLogRequests.push_back(request);
-		if (!appendLogResult.Succeeded()) return appendLogResult;
-
-		for (auto& channel : snapshot.channels) {
-			if (channel.channelId == request.channelId && channel.owner == request.owner
-				&& channel.kind == EOutputChannelKind::Log) {
-				channel.logEntries.insert(channel.logEntries.end(), request.entries.begin(), request.entries.end());
-				break;
-			}
-		}
-		OutputOperationResult result = appendLogResult;
-		result.revision = ++snapshot.revision;
-		return result;
+		return { EOutputOperationStatus::Succeeded, EOutputOperationReason::None, ++revision };
 	}
 
 	OutputOperationResult Clear(const OutputChannelMutationRequest&) override
@@ -124,10 +94,10 @@ public:
 
 	OutputOperationResult Stop() noexcept override
 	{
-		snapshot.stopped = true;
+		stopped = true;
 		OutputOperationResult result;
 		result.status = EOutputOperationStatus::Succeeded;
-		result.revision = ++snapshot.revision;
+		result.revision = ++revision;
 		return result;
 	}
 
@@ -136,47 +106,51 @@ public:
 		OutputProviderHealthSnapshot health;
 		health.kind = EOutputProviderKind::Cpp;
 		health.factoryStatus = EOutputProviderFactoryStatus::Created;
-		health.lifecycle = snapshot.stopped
+		health.lifecycle = stopped
 			? EOutputProviderLifecycle::Stopped
 			: EOutputProviderLifecycle::Ready;
 		health.initializationStage = EOutputProviderInitializationStage::Ready;
 		health.compiledIn = true;
-		health.available = !snapshot.stopped;
+		health.available = !stopped;
 		health.counters.initializationAttempts = 1;
 		health.counters.snapshotCalls = snapshotCallCount;
-		health.currentRevision = snapshot.revision;
+		health.currentRevision = revision;
 		return health;
 	}
 
 	OutputServiceSnapshot Snapshot() const override
 	{
 		++snapshotCallCount;
-		return snapshot;
+		std::vector<OutputChannelSnapshot> channels;
+		channels.reserve(createRequests.size());
+		for (const auto& create : createRequests) {
+			std::vector<OutputLogEntry> log;
+			for (const auto& append : appendLogRequests) {
+				if (create.kind != EOutputChannelKind::Log || append.channelId != create.channelId
+					|| append.owner != create.owner) continue;
+				std::ranges::copy(append.entries, std::back_inserter(log));
+			}
+			channels.emplace_back(create.channelId, create.label, create.owner, create.kind,
+				create.metadata, false, false, std::uint64_t{}, std::string{}, std::move(log), std::string{});
+		}
+		return { revision, stopped, 0, {}, std::move(channels) };
 	}
 
-	std::optional<OutputServiceSubscriptionId> Subscribe(OutputServiceListener) override
+	OutputSubscription Observe(OutputServiceListener) override
 	{
-		return std::nullopt;
+		return {};
 	}
 
-	void Unsubscribe(OutputServiceSubscriptionId) noexcept override
-	{
-	}
-
-	OutputServiceSnapshot snapshot;
-	mutable std::size_t snapshotCallCount{};
-	std::vector<OutputCreateChannelRequest> createRequests;
-	std::vector<OutputLogMutationRequest> appendLogRequests;
-	OutputOperationResult createResult{
-		.status = EOutputOperationStatus::Succeeded,
-		.reason = EOutputOperationReason::None,
-	};
-	OutputOperationResult appendLogResult{
-		.status = EOutputOperationStatus::Succeeded,
-		.reason = EOutputOperationReason::None,
-	};
+	[[nodiscard]] const std::vector<OutputCreateChannelRequest>& CreateRequests() const noexcept { return createRequests; }
+	[[nodiscard]] const std::vector<OutputLogMutationRequest>& AppendLogRequests() const noexcept { return appendLogRequests; }
 
 private:
+	std::uint64_t revision{ 1 };
+	bool stopped{};
+	std::size_t& snapshotCallCount;
+	std::vector<OutputCreateChannelRequest> createRequests;
+	std::vector<OutputLogMutationRequest> appendLogRequests;
+
 	static OutputOperationResult UnsupportedResult() noexcept
 	{
 		return {
@@ -199,7 +173,7 @@ TEST(GitOutputChannel, IdAndLabelMatchUpstreamsBuiltInGitChannel)
 TEST(GitOutputChannel, EnsureCreatesALogChannelOnceAndIsIdempotentAcrossDifferentOperationIds)
 {
 	OutputService service;
-	const OutputOwner owner{ .ownerId = "workbench.scm.git", .generation = 1 };
+	const OutputOwner owner{ "workbench.scm.git", 1 };
 
 	const auto first = EnsureGitOutputChannel(service, owner, "create-1");
 	ASSERT_TRUE(first.Succeeded());
@@ -216,30 +190,31 @@ TEST(GitOutputChannel, EnsureCreatesALogChannelOnceAndIsIdempotentAcrossDifferen
 	// implementation would produce.
 	const auto second = EnsureGitOutputChannel(service, owner, "create-2");
 	EXPECT_TRUE(second.Succeeded());
-	EXPECT_EQ(snapshotAfterFirst.revision, service.Snapshot().revision);
+	EXPECT_EQ(snapshotAfterFirst.Revision(), service.Snapshot().Revision());
 }
 
 TEST(GitOutputChannel, ConsumerUsesProviderSnapshotCreateAndAppendLogWithoutConcreteService)
 {
-	FakeOutputProvider service;
-	const OutputOwner owner{ .ownerId = "workbench.scm.git", .generation = 1 };
+	std::size_t snapshotCalls{};
+	FakeOutputProvider service(snapshotCalls);
+	const OutputOwner owner{ "workbench.scm.git", 1 };
 
 	const auto created = EnsureGitOutputChannel(service, owner, "create");
 	ASSERT_TRUE(created.Succeeded());
-	ASSERT_EQ(1U, service.snapshotCallCount);
-	ASSERT_EQ(1U, service.createRequests.size());
-	EXPECT_EQ(std::string(kGitOutputChannelId), service.createRequests[0].channelId);
-	EXPECT_EQ(EOutputChannelKind::Log, service.createRequests[0].kind);
+	ASSERT_EQ(1U, snapshotCalls);
+	ASSERT_EQ(1U, service.CreateRequests().size());
+	EXPECT_EQ(std::string(kGitOutputChannelId), service.CreateRequests()[0].channelId);
+	EXPECT_EQ(EOutputChannelKind::Log, service.CreateRequests()[0].kind);
 
 	std::vector<OutputLogEntry> entries;
 	entries.push_back({ .level = EOutputLogLevel::Info, .message = "> git status [1ms]" });
 	const auto appended = AppendGitOutputLogEntries(service, owner, "append", entries);
 	ASSERT_TRUE(appended.Succeeded());
-	ASSERT_EQ(1U, service.appendLogRequests.size());
-	EXPECT_EQ(std::string(kGitOutputChannelId), service.appendLogRequests[0].channelId);
+	ASSERT_EQ(1U, service.AppendLogRequests().size());
+	EXPECT_EQ(std::string(kGitOutputChannelId), service.AppendLogRequests()[0].channelId);
 
 	const auto snapshot = service.Snapshot();
-	EXPECT_EQ(2U, service.snapshotCallCount);
+	EXPECT_EQ(2U, snapshotCalls);
 	const auto* channel = FindGitChannel(snapshot);
 	ASSERT_NE(nullptr, channel);
 	ASSERT_EQ(1U, channel->logEntries.size());
@@ -249,7 +224,7 @@ TEST(GitOutputChannel, ConsumerUsesProviderSnapshotCreateAndAppendLogWithoutConc
 TEST(GitOutputChannel, AppendBeforeChannelCreationIsChannelNotFound)
 {
 	OutputService service;
-	const OutputOwner owner{ .ownerId = "workbench.scm.git", .generation = 1 };
+	const OutputOwner owner{ "workbench.scm.git", 1 };
 
 	std::vector<OutputLogEntry> entries;
 	entries.push_back({ .level = EOutputLogLevel::Info, .message = "> git status" });
@@ -262,13 +237,13 @@ TEST(GitOutputChannel, AppendBeforeChannelCreationIsChannelNotFound)
 TEST(GitOutputChannel, AppendAfterEnsureUpdatesGenerationAndRespectsExpectedRevision)
 {
 	OutputService service;
-	const OutputOwner owner{ .ownerId = "workbench.scm.git", .generation = 1 };
+	const OutputOwner owner{ "workbench.scm.git", 1 };
 	ASSERT_TRUE(EnsureGitOutputChannel(service, owner, "create").Succeeded());
 	const auto beforeAppend = service.Snapshot();
 
 	std::vector<OutputLogEntry> entries;
 	entries.push_back({ .level = EOutputLogLevel::Info, .message = "> git status [1ms]" });
-	const auto appended = AppendGitOutputLogEntries(service, owner, "append", entries, beforeAppend.revision);
+	const auto appended = AppendGitOutputLogEntries(service, owner, "append", entries, beforeAppend.Revision());
 	ASSERT_TRUE(appended.Succeeded());
 
 	// The snapshot is returned by value, so it must outlive the pointer
@@ -282,14 +257,14 @@ TEST(GitOutputChannel, AppendAfterEnsureUpdatesGenerationAndRespectsExpectedRevi
 	// A stale expectedRevision must be rejected, not silently reordered.
 	std::vector<OutputLogEntry> more;
 	more.push_back({ .level = EOutputLogLevel::Info, .message = "> git status [2ms]" });
-	const auto stale = AppendGitOutputLogEntries(service, owner, "append-stale", more, beforeAppend.revision);
+	const auto stale = AppendGitOutputLogEntries(service, owner, "append-stale", more, beforeAppend.Revision());
 	EXPECT_EQ(EOutputOperationStatus::StaleRevision, stale.status);
 }
 
 TEST(GitOutputChannel, AppendRejectsOperationIdCollisionWithDifferentPayloadAndReplaysAnExactRepeat)
 {
 	OutputService service;
-	const OutputOwner owner{ .ownerId = "workbench.scm.git", .generation = 1 };
+	const OutputOwner owner{ "workbench.scm.git", 1 };
 	ASSERT_TRUE(EnsureGitOutputChannel(service, owner, "create").Succeeded());
 
 	std::vector<OutputLogEntry> entries;
@@ -349,30 +324,41 @@ TEST(GitOutputChannel, RunGitLoggedWithoutAServiceBehavesLikeABareRunGitCall)
 	// An invalid request (empty working directory) returns InvalidRequest
 	// without spawning a process, so this exercises the null-sink passthrough
 	// path deterministically and without a git.exe dependency.
-	GitExecutionRequest request;
-	request.arguments = { L"status" };
+	const GitExecutionRequest request{
+		.arguments = { L"status" },
+	};
 
 	GitOutputSink sink; // service == nullptr
 	const auto result = RunGitLogged(request, nullptr, sink);
-	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.status);
+	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.Status());
 }
 
 TEST(GitOutputChannel, RunGitLoggedSkipsLoggingWhenTheOperationIdFactoryIsExhaustedButStillReturnsTheGitResult)
 {
 	OutputService service;
-	const OutputOwner owner{ .ownerId = "workbench.scm.git", .generation = 1 };
+	const OutputOwner owner{ "workbench.scm.git", 1 };
 
-	GitExecutionRequest request; // invalid: no working directory, no process spawned
-	request.arguments = { L"status" };
+	// Invalid: no working directory, no process spawned.
+	const GitExecutionRequest request{
+		.arguments = { L"status" },
+	};
 
-	GitOutputSink sink;
-	sink.service = &service;
-	sink.owner = owner;
-	sink.createOperationId = "create";
-	sink.nextAppendOperationId = []() -> std::optional<std::string> { return std::nullopt; };
+	const GitOutputSink sink{ &service, owner, "create", []() -> std::optional<std::string> { return std::nullopt; } };
 
 	const auto result = RunGitLogged(request, nullptr, sink);
-	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.status);
+	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.Status());
+
+	unsigned int calls = 0;
+	const GitOutputSink throwing{ &service, owner, "create", [&]() -> std::optional<std::string> {
+		++calls;
+		throw std::runtime_error("append id unavailable");
+	} };
+	const auto completed = RunGitLogged(request, nullptr, throwing, [](const GitExecutionRequest&, HANDLE) {
+		return GitExecutionResult{ EGitExecutionStatus::Succeeded, 0 };
+	});
+	EXPECT_EQ(1u, calls);
+	EXPECT_TRUE(completed.Succeeded());
+	EXPECT_EQ(0, completed.ExitCode());
 
 	// EnsureGitOutputChannel still runs (it is unconditional), but no log entry
 	// is appended because the append-operation-id factory was exhausted.
@@ -390,11 +376,8 @@ TEST(GitOutputChannel, ScmProviderStartCreatesTheGitChannelBeforeAnyCommandRuns)
 	SourceControlService scm;
 	CScmWorkbenchTool tool;
 
-	GitOutputSink sink;
-	sink.service = &output;
-	sink.owner = { .ownerId = "workbench.scm.git", .generation = 1 };
-	sink.createOperationId = "test-create";
-	sink.nextAppendOperationId = []() -> std::optional<std::string> { return std::nullopt; };
+	GitOutputSink sink{ &output, { "workbench.scm.git", 1 }, "test-create",
+		[]() -> std::optional<std::string> { return std::nullopt; } };
 	tool.SetGitOutputSink(std::move(sink));
 
 	// Upstream's Git extension creates its channel at activation
@@ -408,7 +391,7 @@ TEST(GitOutputChannel, ScmProviderStartCreatesTheGitChannelBeforeAnyCommandRuns)
 	ASSERT_NE(nullptr, channel);
 	EXPECT_EQ(EOutputChannelKind::Log, channel->kind);
 	EXPECT_EQ("Git", channel->label);
-	EXPECT_EQ("workbench.scm.git", channel->owner.ownerId);
+	EXPECT_EQ("workbench.scm.git", channel->owner.Id());
 	EXPECT_TRUE(channel->logEntries.empty());
 
 	tool.Close();
@@ -417,32 +400,27 @@ TEST(GitOutputChannel, ScmProviderStartCreatesTheGitChannelBeforeAnyCommandRuns)
 TEST(GitOutputChannel, StatusRefreshThroughTheRunnerSeamAppendsTheCommandHeader)
 {
 	OutputService output;
-	GitOutputSink sink;
-	sink.service = &output;
-	sink.owner = { .ownerId = "workbench.scm.git", .generation = 1 };
-	sink.createOperationId = "test-create";
 	const auto nextId = std::make_shared<std::uint64_t>(0);
-	sink.nextAppendOperationId = [nextId]() -> std::optional<std::string> {
-		return "test-append-" + std::to_string(++(*nextId));
-	};
+	const GitOutputSink sink{ &output, { "workbench.scm.git", 1 }, "test-create",
+		[nextId]() -> std::optional<std::string> {
+			return "test-append-" + std::to_string(++(*nextId));
+		} };
 
 	std::vector<std::vector<std::wstring>> seenArguments;
 	const GitRunner run = [&seenArguments](const GitExecutionRequest& request, HANDLE) -> GitExecutionResult {
 		seenArguments.push_back(request.arguments);
-		GitExecutionResult result;
-		result.status = EGitExecutionStatus::Succeeded;
 		if (!request.arguments.empty() && request.arguments.front() == L"status") {
 			// A `# branch.` record is what marks the output as a repository and
 			// lets the refresh run its history leg.
 			static const char kStatus[] = "# branch.oid abc0123\0# branch.head main\0";
-			result.standardOutput.assign(kStatus, kStatus + sizeof(kStatus) - 1);
+			return { EGitExecutionStatus::Succeeded, 0, { kStatus, kStatus + sizeof(kStatus) - 1 } };
 		}
-		return result;
+		return { EGitExecutionStatus::Succeeded, 0 };
 	};
 
 	const auto outcome = RunGitStatusRefresh(L"C:\\repo", nullptr, sink, run);
 	EXPECT_EQ(EGitExecutionStatus::Succeeded, outcome.execution);
-	EXPECT_TRUE(outcome.state.repository);
+	EXPECT_TRUE(outcome.state.IsRepository());
 	EXPECT_TRUE(outcome.historyRead);
 	ASSERT_EQ(2u, seenArguments.size());
 	EXPECT_EQ(L"status", seenArguments[0].front());

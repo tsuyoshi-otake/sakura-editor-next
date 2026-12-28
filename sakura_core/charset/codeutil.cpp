@@ -269,14 +269,13 @@ static const int TABLESIZE_SjisPoorcodeIndex = 23;
 unsigned int __fastcall SjisFilter_basis( const unsigned int uCode )
 {
 	int ni = 0, nleft, nright;
-	unsigned int code_tmp;
 
 	/* 二分検索開始 */
 	nleft = 0;
 	nright = TABLESIZE_SjisPoorcodeIndex -1;
 	while( nleft <= nright ){
 		ni = (nright + nleft) / 2;
-		code_tmp = TABLE_SjisPoorcodeIndex[ni][0];
+		const auto code_tmp = TABLE_SjisPoorcodeIndex[ni][0];
 		if( uCode < code_tmp ){
 			nright = ni - 1;
 		}else if( code_tmp < uCode ){

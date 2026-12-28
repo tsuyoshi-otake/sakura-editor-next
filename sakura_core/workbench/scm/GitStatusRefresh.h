@@ -27,17 +27,17 @@ namespace workbench::scm {
 struct GitStatusRefreshOutcome {
 	//! Valid only when `execution` is `Succeeded`; a failed read leaves this
 	//! default-constructed so the last published repository snapshot can remain.
-	GitScmState state;
+	GitScmState state{};
 	//! Why the refresh ended. An empty change list means "clean" only when this
 	//! says the command actually succeeded; otherwise it means "unknown".
 	EGitExecutionStatus execution{ EGitExecutionStatus::InvalidRequest };
 	//! git's own failure text, kept so a later surface can show a reason instead
 	//! of an empty list. UTF-8, already bounded by the runner.
-	std::string failureReason;
+	std::string failureReason{};
 	//! The Graph's own page of history. `historyRead` separates "this repository
 	//! has no commits" from "the history could not be read", exactly as `execution`
 	//! separates a clean worktree from an unknown one.
-	std::vector<GitHistoryItem> history;
+	std::vector<GitHistoryItem> history{};
 	bool historyRead{};
 	bool cancelled{};
 };

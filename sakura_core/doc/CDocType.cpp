@@ -7,22 +7,27 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "CDocType.h"
 #include <sakura/uri/UriIdentity.h>
 #include "CEditDoc.h"
-#include "CEditApp.h"
 #include "window/CEditWnd.h"
-#include "agent/CGrepAgent.h"
 #include "view/colors/CColorStrategy.h"
 #include "view/figures/CFigureManager.h"
 #include "env/DLLSHAREDATA.h"
+
+std::wstring_view CDocType::LanguageResourceIdentity() const noexcept
+{
+	if (m_pcDocRef->IsRemoteDocument()) return m_pcDocRef->GetRemoteResourceUri();
+	return m_pcDocRef->m_cDocFile.GetFilePath();
+}
 
 std::wstring CDocType::LanguageFileName() const
 {
 	if (!m_pcDocRef->IsRemoteDocument()) return m_pcDocRef->m_cDocFile.GetFilePath();
 	const auto uri = platform::uri::Uri::Parse(m_pcDocRef->GetRemoteResourceUri());
-	if (!uri || uri.value->Scheme() != L"vscode-remote") return {};
-	const auto& path = uri.value->Path();
+	if (!uri || uri.Value()->Scheme() != L"vscode-remote") return {};
+	const auto& path = uri.Value()->Path();
 	return std::wstring(path.substr(path.rfind(L'/') + 1));
 }
 
@@ -37,7 +42,7 @@ std::optional<EOutlineType> CDocType::ResolveOutlineType(EOutlineType requested)
 {
 	const bool remote = m_pcDocRef->IsRemoteDocument();
 	if (requested == OUTLINE_DEFAULT) {
-		requested = m_typeConfig.m_eDefaultOutline;
+		requested = m_typeConfig.Outline().DefaultParser();
 		if (requested == OUTLINE_C_CPP) return GetCLangOutlineType(LanguageFileName().c_str());
 	}
 	if (!remote) return requested;
@@ -59,7 +64,7 @@ std::optional<EOutlineType> CDocType::ResolveOutlineType(EOutlineType requested)
 CDocType::CDocType(CEditDoc* pcDoc)
 : m_pcDocRef(pcDoc)
 , m_nSettingType( 0 )			// Sep. 11, 2002 genta
-, m_typeConfig( GetDllShareData().m_TypeBasis )
+, m_typeConfig( legacy::shareddata::RequireSharedDataCapabilities().Settings().DefaultType() )
 , m_nSettingTypeLocked( false )	//	設定値変更可能フラグ
 {
 }
@@ -78,7 +83,7 @@ void CDocType::SetDocumentType(CTypeConfig type, bool force, bool bTypeOnly )
 		UnlockDocumentType();
 	}else{
 		// データは更新しておく
-		CTypeConfig temp = CDocTypeManager().GetDocumentTypeOfId( m_typeConfig.m_id );
+		CTypeConfig temp = CDocTypeManager().GetDocumentTypeOfId( m_typeConfig.Id() );
 		if( temp.IsValidType() ){
 			m_nSettingType = temp;
 			CDocTypeManager().GetTypeConfig( m_nSettingType, m_typeConfig );
@@ -101,7 +106,7 @@ void CDocType::SetDocumentType(CTypeConfig type, bool force, bool bTypeOnly )
 
 void CDocType::SetDocumentTypeIdx( int id, bool force )
 {
-	int setId = m_typeConfig.m_id;
+	int setId = m_typeConfig.Id();
 	if( !m_nSettingTypeLocked || force ){
 		if( id != -1 ){
 			setId = id;
@@ -110,8 +115,7 @@ void CDocType::SetDocumentTypeIdx( int id, bool force )
 	CTypeConfig temp = CDocTypeManager().GetDocumentTypeOfId( setId );
 	if( temp.IsValidType() ){
 		m_nSettingType = temp;
-		m_typeConfig.m_nIdx = temp.GetIndex();
-		m_typeConfig.m_id = setId;
+		m_typeConfig.SetIdentity(temp.GetIndex(), setId);
 	}
 }
 /*!
@@ -125,12 +129,12 @@ void CDocType::SetDocumentTypeIdx( int id, bool force )
 */
 void CDocType::SetDocumentIcon()
 {
-	if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode )	// Grepモードの時はアイコンを変更しない
+	if( m_pcDocRef->IsGrepMode() )	// Grepモードの時はアイコンを変更しない
 		return;
 	
 	HICON	hIconBig, hIconSmall;
-	auto& editWnd = *CEditWnd::getInstance();
-	if( this->GetDocumentAttribute().m_bUseDocumentIcon )
+	const auto& editWnd = m_pcDocRef->RequireEditorWindow();
+	if( this->GetDocumentAttribute().UsesDocumentIcon() )
 		editWnd.GetRelatedIcon( m_pcDocRef->m_cDocFile.GetFilePath(), &hIconBig, &hIconSmall );
 	else
 		editWnd.GetDefaultIcon( &hIconBig, &hIconSmall );

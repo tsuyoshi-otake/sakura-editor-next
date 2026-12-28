@@ -5,27 +5,31 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/CTerminalWnd.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "util/WindowTimer.h"
+#include "terminal/presentation/CTerminalWnd.h"
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 
 #include "terminal/input/SakuraTerminalInputAdapter.h"
 #include "terminal/model/TerminalModel.h"
 #include "terminal/model/TerminalReflow.h"
-#include "terminal/window/TerminalBuiltinGlyphRenderer.h"
-#include "terminal/window/TerminalClipboardPaste.h"
-#include "terminal/window/RemotePasteCapture.h"
-#include "terminal/window/TerminalColorResolver.h"
-#include "terminal/window/TerminalDWriteRenderer.h"
-#include "terminal/window/TerminalDragDrop.h"
-#include "terminal/window/TerminalFontMetrics.h"
-#include "terminal/window/TerminalInput.h"
-#include "terminal/window/TerminalLink.h"
-#include "terminal/window/TerminalRenderPlan.h"
-#include "terminal/window/TerminalRenderMapping.h"
-#include "terminal/window/TerminalScrollbarLayout.h"
-#include "terminal/window/TerminalWheelInput.h"
-#include "terminal/window/TerminalNativeFrameBridge.h"
+#include "terminal/presentation/TerminalBuiltinGlyphRenderer.h"
+#include "terminal/presentation/TerminalClipboardPaste.h"
+#include "terminal/presentation/RemotePasteCapture.h"
+#include "terminal/presentation/TerminalColorResolver.h"
+#include "terminal/presentation/TerminalDWriteRenderer.h"
+#include "terminal/presentation/TerminalDragDrop.h"
+#include "terminal/presentation/TerminalFontMetrics.h"
+#include "terminal/input/TerminalInput.h"
+#include "terminal/presentation/TerminalInputPolicy.h"
+#include "terminal/presentation/TerminalLink.h"
+#include "terminal/presentation/TerminalRenderPlan.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
+#include "terminal/presentation/TerminalScrollbarLayout.h"
+#include "terminal/presentation/TerminalWheelInput.h"
+#include "terminal/presentation/TerminalNativeFrameBridge.h"
 #include "terminal/TerminalWorkerRetirementService.h"
 #include "theme/CThemeService.h"
 
@@ -36,13 +40,16 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -107,27 +114,21 @@ bool EnsureTerminalClass( HINSTANCE instance, WNDPROC windowProcedure )
 	return ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-bool ReadNativeImeResult( HWND window, std::wstring& result )
+bool ReadNativeImeResult( cxx::WindowMessage::Handle window, std::wstring& result )
 {
-	const HIMC context = ::ImmGetContext(window);
-	if( context == nullptr ) return false;
-	const LONG byteCount = ::ImmGetCompositionStringW(context, GCS_RESULTSTR, nullptr, 0);
-	if( byteCount < 0 || (byteCount % static_cast<LONG>(sizeof(wchar_t))) != 0 ) {
-		::ImmReleaseContext(window, context);
-		return false;
-	}
+	const auto release = [window](HIMC context) noexcept { ::ImmReleaseContext(window, context); };
+	const std::unique_ptr<std::remove_pointer_t<HIMC>, decltype(release)> context(
+		::ImmGetContext(window), release);
+	if( !context ) return false;
+	const LONG byteCount = ::ImmGetCompositionStringW(context.get(), GCS_RESULTSTR, nullptr, 0);
+	if( byteCount < 0 || (byteCount % static_cast<LONG>(sizeof(wchar_t))) != 0 ) return false;
 	try {
 		result.assign(static_cast<std::size_t>(byteCount) / sizeof(wchar_t), L'\0');
-	} catch( ... ) {
-		::ImmReleaseContext(window, context);
+	} catch( const std::exception& ) {
 		return false;
 	}
-	if( byteCount == 0 ) {
-		::ImmReleaseContext(window, context);
-		return true;
-	}
-	const LONG copied = ::ImmGetCompositionStringW(context, GCS_RESULTSTR, result.data(), byteCount);
-	::ImmReleaseContext(window, context);
+	if( byteCount == 0 ) return true;
+	const LONG copied = ::ImmGetCompositionStringW(context.get(), GCS_RESULTSTR, result.data(), byteCount);
 	if( copied < 0 || copied > byteCount || (copied % static_cast<LONG>(sizeof(wchar_t))) != 0 ) return false;
 	result.resize(static_cast<std::size_t>(copied) / sizeof(wchar_t));
 	return true;
@@ -181,20 +182,19 @@ std::string EncodeAltPrintable( const MSG& message )
 //! UI-message mailbox; only that UI message drains the runtime bridge, and the
 //! presentation owner remains the sole caller of D3D/DComp APIs.
 struct TerminalNativeSurfaceCapture final {
-	workbench::rendering::FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t displayEpoch = 1;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t requestId = 0;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	std::uint32_t pitch = 0;
-	RECT dirtyRect{};
+	const workbench::rendering::FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t displayEpoch = 1;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t requestId = 0;
+	const RECT fullBounds{};
+	const std::uint32_t pitch = 0;
+	const RECT dirtyRect{};
 	// The vector contains only dirtyRect.height rows. Its pitch is the compact
 	// source pitch (dirtyRect.width * 4), so no per-frame full-surface allocation
 	// is needed for a row or rectangle update.
-	std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+	const std::shared_ptr<const std::vector<std::uint8_t>> pixels;
 };
 
 class TerminalNativeSurfacePublisher final {
@@ -210,24 +210,20 @@ public:
 
 	[[nodiscard]] bool Start() noexcept
 	{
-		if (m_state != nullptr || m_worker.joinable()) return true;
-		try {
-			auto reservation = terminal::TerminalWorkerRetirementService::Instance().TryReserve();
-			if (!reservation) return false;
-			auto state = std::make_shared<State>();
-			m_state = state;
-			m_reservation = std::move(reservation);
-			try {
-				m_worker = std::thread([state] { WorkerMain(std::move(state)); });
-			} catch (...) {
-				m_reservation.reset();
-				m_state.reset();
-				return false;
-			}
-			return true;
-		} catch (...) {
-			return false;
-		}
+		if (m_state != nullptr) return true;
+		auto reservation = terminal::TerminalWorkerRetirementService::Instance().TryReserve();
+		if (!reservation) return false;
+		std::shared_ptr<State> state;
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			state = std::make_shared<State>();
+		})) return false;
+		terminal::TerminalWorkerLease worker(std::move(*reservation));
+		if (!worker.TryStart([state]() noexcept { WorkerMain(state); }, state)) return false;
+		// Publish only a complete worker. Failed startup releases capacity
+		// without leaving a mailbox that could accept frames.
+		m_worker.emplace(std::move(worker));
+		m_state = std::move(state);
+		return true;
 	}
 
 	[[nodiscard]] bool Started() const noexcept
@@ -235,12 +231,12 @@ public:
 		return m_state != nullptr;
 	}
 
-	void SetNotifyWindow(HWND window) noexcept
+	void SetNotifyWindow(cxx::WindowMessage::Handle window) noexcept
 	{
 		if (m_state == nullptr) return;
 		std::lock_guard lock(m_state->mutex);
 		if (m_state->closed) return;
-		m_state->notifyWindow = window;
+		m_state->BindWindow(window);
 	}
 
 	[[nodiscard]] std::shared_ptr<const workbench::rendering::FrameNativeSurfaceFrame>
@@ -260,10 +256,10 @@ public:
 			if (m_state->closed) return false;
 			// Latest-only admission keeps the worker and runtime mailbox bounded;
 			// a slow GPU owner never grows terminal-side work.
-			m_state->pending = std::move(capture);
+			m_state->pending.emplace(std::move(capture));
 			m_state->wake.notify_one();
 			return true;
-		} catch (...) {
+		} catch (const std::system_error&) {
 			return false;
 		}
 	}
@@ -277,64 +273,50 @@ public:
 			state->closed = true;
 			state->pending.reset();
 			state->ready.reset();
-			state->notifyWindow = nullptr;
-			state->notifyPosted = false;
+			state->BindWindow(nullptr);
 		}
 		state->wake.notify_one();
-		if (!m_worker.joinable()) {
-			m_reservation.reset();
-			return;
-		}
-
-		// Never join from a terminal window destructor. Transfer ownership to the
-		// fixed reaper; if its queue is temporarily full, use the admitted task
-		// fallback rather than detaching or leaking a live std::thread.
-		auto worker = std::move(m_worker);
-		if (!m_reservation) {
-			std::terminate();
-		}
-		auto reservation = std::move(*m_reservation);
-		m_reservation.reset();
-		const auto lifetime = std::static_pointer_cast<void>(state);
-		const auto retired = terminal::TerminalWorkerRetirementService::Instance().Retire(
-			std::move(worker), std::move(reservation), lifetime);
-		if (retired == terminal::TerminalWorkerRetirementStatus::Retired) return;
-		// Retire did not consume a valid reservation or the worker handle, so the
-		// same bounded reservation can carry the join task.
-		std::shared_ptr<std::thread> workerOwner;
-		try {
-			workerOwner = std::make_shared<std::thread>(std::move(worker));
-		} catch (...) {
-			std::terminate();
-		}
-		const auto taskStatus = terminal::TerminalWorkerRetirementService::Instance().RetireTask(
-			std::move(reservation),
-			[workerOwner]() mutable {
-				if (workerOwner->joinable()) workerOwner->join();
-			}, lifetime);
-		if (taskStatus != terminal::TerminalWorkerRetirementStatus::Retired) {
-			std::terminate();
-		}
+		// The lease moves both the worker and the mailbox into its reserved
+		// reaper slot. UI teardown never joins the worker.
+		m_worker.reset();
 	}
 
 private:
-	struct State final {
+	class State final {
+		friend class TerminalNativeSurfacePublisher;
+
 		std::mutex mutex;
 		std::condition_variable wake;
 		bool closed = false;
 		std::optional<TerminalNativeSurfaceCapture> pending;
 		std::shared_ptr<const workbench::rendering::FrameNativeSurfaceFrame> ready;
-		HWND notifyWindow = nullptr;
+		void BindWindow(cxx::WindowMessage::Handle next) noexcept
+		{
+			if (notifyWindow == next) return;
+			notifyWindow = next;
+			notifyPosted = false;
+			NotifyReady();
+		}
+
+		// The caller holds mutex across this nonblocking post. Closing a
+		// window thus retires its destination before it can be reused.
+		void NotifyReady() noexcept
+		{
+			if (ready && notifyWindow && !notifyPosted && !closed) {
+				notifyPosted = ::PostMessageW(notifyWindow, kNativeFrameReadyMessage, 0, 0) != FALSE;
+			}
+		}
+
+		cxx::WindowMessage::Handle notifyWindow = nullptr;
 		bool notifyPosted = false;
 	};
 
 	static std::shared_ptr<const workbench::rendering::FrameNativeSurfaceFrame>
 	BuildFrame(const TerminalNativeSurfaceCapture& capture) noexcept
 	{
-		if (!capture.pixels || capture.width == 0 || capture.height == 0) return {};
+		const auto& full = capture.fullBounds;
+		if (!capture.pixels || ::IsRectEmpty(&full)) return {};
 		try {
-			const RECT full{ 0, 0, static_cast<LONG>(capture.width),
-				static_cast<LONG>(capture.height) };
 			RECT dirty = capture.dirtyRect;
 			if (dirty.left == 0 && dirty.top == 0 && dirty.right == 0 && dirty.bottom == 0) {
 				dirty = full;
@@ -351,7 +333,7 @@ private:
 				return {};
 			}
 			auto pixels = std::make_shared<std::vector<std::uint8_t>>(
-				static_cast<std::size_t>(capture.pitch) * dirtyHeight, 0);
+				static_cast<std::size_t>(capture.pitch) * dirtyHeight);
 			for (std::uint32_t row = 0; row < dirtyHeight; ++row) {
 				const auto* source = capture.pixels->data()
 					+ static_cast<std::size_t>(row) * capture.pitch;
@@ -376,14 +358,14 @@ private:
 					.displayEpoch = capture.displayEpoch,
 					.layoutEpoch = capture.layoutEpoch,
 					.requestId = capture.requestId,
-					.width = capture.width,
-					.height = capture.height,
+					.width = static_cast<std::uint32_t>(full.right),
+					.height = static_cast<std::uint32_t>(full.bottom),
 					.pitch = capture.pitch,
 					.dirtyRect = dirty,
 					.compactDirtyPayload = true,
 					.pixels = std::move(pixels),
 				});
-		} catch (...) {
+		} catch (const std::exception&) {
 			return {};
 		}
 	}
@@ -401,31 +383,20 @@ private:
 				// Moving an optional preserves its engaged state.  Consume the slot
 				// explicitly so the wait predicate becomes false after one frame;
 				// otherwise this worker spins forever on the moved-from capture.
-				capture = std::exchange(state->pending, std::nullopt);
+				capture.emplace(std::move(*state->pending));
+				state->pending.reset();
 			}
 			const auto frame = capture ? BuildFrame(*capture) : nullptr;
 			if (!frame) continue;
-			HWND notifyWindow = nullptr;
-			{
-				std::lock_guard lock(state->mutex);
-				if (state->closed) return;
-				state->ready = frame;
-				if (!state->notifyPosted && state->notifyWindow != nullptr) {
-					state->notifyPosted = true;
-					notifyWindow = state->notifyWindow;
-				}
-			}
-			if (notifyWindow != nullptr
-				&& !::PostMessageW(notifyWindow, kNativeFrameReadyMessage, 0, 0)) {
-				std::lock_guard lock(state->mutex);
-				if (!state->closed) state->notifyPosted = false;
-			}
+			std::lock_guard lock(state->mutex);
+			if (state->closed) return;
+			state->ready = frame;
+			state->NotifyReady();
 		}
 	}
 
 	std::shared_ptr<State> m_state;
-	std::thread m_worker;
-	std::optional<terminal::TerminalWorkerRetirementService::Reservation> m_reservation;
+	std::optional<terminal::TerminalWorkerLease> m_worker;
 };
 
 } // namespace
@@ -441,12 +412,12 @@ struct CTerminalWnd::Impl final : ITerminalRenderClassifier {
 	{
 	}
 
-	HWND window{};
+private:
+	cxx::WindowMessage::Handle window{};
 	HINSTANCE instance{};
 	TerminalModel* model{};
 	TerminalSurfaceAdapter frameSurface;
 	SakuraTerminalInputAdapter* inputAdapter{};
-private:
 	// Only the owning viewport configures callbacks or mutates link gestures.
 	InputSink inputSink;
 	InputSink reportSink;
@@ -470,10 +441,12 @@ private:
 	// Idle here: the drag itself belongs to the terminal tool once it is handed off.
 	CTerminalWnd::PaneGrabHandler paneGrabHandler;
 	TerminalDragGesture paneGrab;
+	sakura::win32::WindowTimer inputRetryTimer;
+	sakura::win32::WindowTimer paneGrabTimer;
+	sakura::win32::WindowTimer remoteCaptureTimer;
 	bool paneGrabPressReported{};
 	// True when the arm took capture itself, so the release must return it.
 	bool paneGrabOwnsCapture{};
-public:
 	CTerminalWnd::ImeResultReader imeResultReader;
 	TerminalNativeFrameBridgePtr nativeFrameBridge;
 	TerminalNativeSurfacePublisher nativeSurfacePublisher;
@@ -580,9 +553,7 @@ public:
 		const auto width = std::max<LONG>(1, client.right - client.left);
 		const auto height = std::max<LONG>(1, client.bottom - client.top);
 		const auto snapshot = frameSurface.Snapshot();
-		if (snapshot.surfaceId == 0 || snapshot.surfaceLifetimeEpoch == 0
-			|| snapshot.deviceEpoch == 0 || snapshot.layoutEpoch == 0) return std::nullopt;
-		return NativeRegistration{
+		const NativeRegistration registration{
 			.presentation = workbench::rendering::FramePresentationSurfaceSpec{
 				.surfaceId = snapshot.surfaceId,
 				.surfaceLifetimeEpoch = snapshot.surfaceLifetimeEpoch,
@@ -594,6 +565,8 @@ public:
 			},
 			.targetWindow = window,
 		};
+		if (!registration.presentation.HasIdentity()) return std::nullopt;
+		return registration;
 	}
 
 	void PublishNativeSurfaceRegistration(const bool update) noexcept
@@ -606,9 +579,28 @@ public:
 
 	void SetNativeFrameBridge(TerminalNativeFrameBridgePtr bridge) noexcept
 	{
-		nativeFrameBridge = std::move(bridge);
+		if (closed || nativeFrameBridge == bridge) return;
+		const auto previous = std::exchange(nativeFrameBridge, std::move(bridge));
 		nativeSurfacePublisher.SetNotifyWindow(window);
+		if (previous && frameSurface.IsOpen()) {
+			const auto snapshot = frameSurface.Snapshot();
+			if (nativeFrameBridge) PublishNativeSurfaceRegistration(false);
+			previous->CloseSurface(snapshot.surfaceId, snapshot.surfaceLifetimeEpoch);
+			return;
+		}
 		if (nativeFrameBridge) PublishNativeSurfaceRegistration(false);
+	}
+
+	void CloseNativeFrameSurface() noexcept
+	{
+		// This viewport owns one logical lifetime and one publisher. The tool
+		// owns the shared bridge and fences it only after all panes detach.
+		const auto bridge = std::exchange(nativeFrameBridge, {});
+		nativeSurfacePublisher.Close();
+		if (!frameSurface.IsOpen()) return;
+		const auto snapshot = frameSurface.Snapshot();
+		(void)frameSurface.Close();
+		if (bridge) bridge->CloseSurface(snapshot.surfaceId, snapshot.surfaceLifetimeEpoch);
 	}
 
 	void SetNativeFrameReadySink(std::function<void()> sink) noexcept
@@ -656,7 +648,7 @@ public:
 			const auto pitch = static_cast<std::uint32_t>(dirtyWidth * 4u);
 			if (dirtyHeight > (std::numeric_limits<std::size_t>::max)() / pitch) return;
 			auto raw = std::make_shared<std::vector<std::uint8_t>>(
-				dirtyHeight * pitch, 0);
+				dirtyHeight * pitch);
 			for (LONG y = dirty.top; y < dirty.bottom; ++y) {
 				const auto* source = reinterpret_cast<const std::uint8_t*>(backBufferBits)
 					+ static_cast<std::size_t>(y) * static_cast<std::size_t>(backBufferStridePixels) * 4u
@@ -673,8 +665,7 @@ public:
 				.displayEpoch = nativeFrameBridge ? nativeFrameBridge->DisplayEpoch() : 1,
 				.layoutEpoch = committed.layoutEpoch,
 				.requestId = committed.committedRequestId,
-				.width = width,
-				.height = height,
+				.fullBounds = { 0, 0, backBufferSize.cx, backBufferSize.cy },
 				.pitch = pitch,
 				.dirtyRect = dirty,
 				.pixels = std::move(raw),
@@ -685,7 +676,7 @@ public:
 				nativeFullDirty = false;
 				nativeDirtyRect = {};
 			}
-		} catch (...) {
+		} catch (const std::exception&) {
 			// GDI remains authoritative until a complete native payload reaches
 			// the runtime; a capture allocation failure must not damage the paint.
 		}
@@ -720,7 +711,10 @@ public:
 
 	bool AppendPendingInteractiveInput( std::span<const std::uint8_t> bytes )
 	{
-		if( bytes.size() > kPendingInteractiveInputLimit - pendingInteractiveInput.size() ) {
+		// New keystrokes must not postpone a retry for an earlier byte.
+		if( bytes.size() > kPendingInteractiveInputLimit - pendingInteractiveInput.size()
+			|| (!inputRetryTimer.Matches(kInputRetryTimer)
+				&& !inputRetryTimer.Arm(window, kInputRetryTimer, kInputRetryMilliseconds)) ) {
 			inputRejected = true;
 			inputBackpressured = false;
 			if( window ) ::InvalidateRect(window, nullptr, FALSE);
@@ -728,10 +722,7 @@ public:
 		}
 		pendingInteractiveInput.insert(pendingInteractiveInput.end(), bytes.begin(), bytes.end());
 		inputBackpressured = true;
-		if( window ) {
-			::SetTimer(window, kInputRetryTimer, kInputRetryMilliseconds, nullptr);
-			::InvalidateRect(window, nullptr, FALSE);
-		}
+		::InvalidateRect(window, nullptr, FALSE);
 		return true;
 	}
 
@@ -785,7 +776,7 @@ public:
 	void RetryPendingInteractiveInput()
 	{
 		if( pendingInteractiveInput.empty() || !inputSink ) {
-			if( window ) ::KillTimer(window, kInputRetryTimer);
+			inputRetryTimer.Stop();
 			return;
 		}
 		switch( inputSink(pendingInteractiveInput) ) {
@@ -793,13 +784,21 @@ public:
 			pendingInteractiveInput.clear();
 			inputBackpressured = false;
 			inputRejected = false;
+			inputRetryTimer.Stop();
 			if( window ) {
-				::KillTimer(window, kInputRetryTimer);
 				::InvalidateRect(window, nullptr, FALSE);
 			}
 			break;
 		case TerminalQueueInputResult::QueueFull:
-			// Keep the bounded buffer intact and retry on the same low-rate timer.
+			// A temporarily detached sink may have stopped the timer.
+			if( !inputRetryTimer.Matches(kInputRetryTimer)
+				&& !inputRetryTimer.Arm(window, kInputRetryTimer, kInputRetryMilliseconds) ) {
+				pendingInteractiveInput.clear();
+				inputRejected = true;
+				inputBackpressured = false;
+				if( window ) ::InvalidateRect(window, nullptr, FALSE);
+				break;
+			}
 			inputBackpressured = true;
 			break;
 		case TerminalQueueInputResult::NotRunning:
@@ -809,8 +808,8 @@ public:
 			pendingInteractiveInput.clear();
 			inputBackpressured = false;
 			inputRejected = true;
+			inputRetryTimer.Stop();
 			if( window ) {
-				::KillTimer(window, kInputRetryTimer);
 				::InvalidateRect(window, nullptr, FALSE);
 			}
 			break;
@@ -832,11 +831,10 @@ public:
 		if( dc != nullptr && bitmap != nullptr && originalBitmap != nullptr ) {
 			static_cast<void>(::SelectObject(dc, originalBitmap));
 		}
-		const bool bitmapDeleted = bitmap != nullptr && ::DeleteObject(bitmap) != FALSE;
+		// Even if restoring the original bitmap failed, deleting the DC
+		// releases its selection before the single deletion of our bitmap.
 		if( dc != nullptr ) ::DeleteDC(dc);
-		// DeleteObject cannot delete a selected bitmap.  A failed restore above
-		// is therefore retried after the DC is gone instead of leaking the DIB.
-		if( bitmap != nullptr && !bitmapDeleted ) static_cast<void>(::DeleteObject(bitmap));
+		if( bitmap != nullptr ) static_cast<void>(::DeleteObject(bitmap));
 	}
 
 	[[nodiscard]] bool HasUsableBackBufferState() const noexcept
@@ -1062,21 +1060,21 @@ public:
 		return rendererGeneration;
 	}
 
-	[[nodiscard]] static TerminalRenderStyle ResolvePlanStyle(void* context,
+	[[nodiscard]] static TerminalRenderStyle ResolvePlanStyle(const void* context,
 		const TerminalAttributes& attributes, bool selected) noexcept
 	{
 		const auto& self = *static_cast<const Impl*>(context);
-		auto background = ResolveTerminalColor(attributes.background, self.palette, self.paintDefaultBackground,
+		auto background = ResolveTerminalColor(attributes.Background(), self.palette, self.paintDefaultBackground,
 			TerminalColorRole::Background);
-		auto foreground = attributes.inverse
-			? ResolveTerminalColor(attributes.foreground, self.palette, self.paintDefaultForeground,
+		auto foreground = attributes.Inverse()
+			? ResolveTerminalColor(attributes.Foreground(), self.palette, self.paintDefaultForeground,
 				TerminalColorRole::Background)
-			: ResolveTerminalForeground(attributes.foreground, self.palette, self.paintDefaultForeground, background);
-		if( attributes.inverse ) std::swap(foreground, background);
-		if( selected ) background = self.palette.accent.ToColorRef();
-		const bool usesSurfaceDefaultBackground = !selected && !attributes.inverse &&
-			attributes.background.kind == TerminalColorKind::Default;
-		return { foreground, background, attributes.bold, attributes.underline, attributes.inverse, selected,
+			: ResolveTerminalForeground(attributes.Foreground(), self.palette, self.paintDefaultForeground, background);
+		if( attributes.Inverse() ) std::swap(foreground, background);
+		if( selected ) background = self.palette.Color(theme::ColorRole::Accent).ToColorRef();
+		const bool usesSurfaceDefaultBackground = !selected && !attributes.Inverse() &&
+			attributes.Background().kind == TerminalColorKind::Default;
+		return { foreground, background, attributes.Bold(), attributes.Underline(), attributes.Inverse(), selected,
 			usesSurfaceDefaultBackground };
 	}
 
@@ -1085,23 +1083,22 @@ public:
 		const HFONT primary = bold && boldFont ? boldFont : font;
 		if( primary == nullptr || text.empty() || (text.size() == 1 && text.front() < 0x80) ) return primary;
 
+		const auto chooseFallback = [&] {
+			EnsureFallbackFonts();
+			const auto& fallbacks = bold ? fallbackBoldFonts : fallbackFonts;
+			const auto found = std::ranges::find_if(fallbacks, [&](const auto candidate) {
+				return candidate && FontContainsText(dc, candidate, text);
+			});
+			return found != fallbacks.end() ? *found : primary;
+		};
+
 		// Most terminal output is a single BMP codepoint.  Cache that hot path by
 		// code unit and weight; multi-codepoint graphemes are probed directly so a
 		// cached key can never retain a pointer into a mutable TerminalCell.
 		if( text.size() == 1 ) {
 			const auto key = static_cast<std::uint32_t>(text.front()) | (bold ? 0x10000U : 0U);
 			if( const auto cached = glyphFontCache.find(key); cached != glyphFontCache.end() ) return cached->second;
-			HFONT selected = primary;
-			if( !FontContainsText(dc, primary, text) ) {
-				EnsureFallbackFonts();
-				const auto& fallbacks = bold ? fallbackBoldFonts : fallbackFonts;
-				for( const auto candidate : fallbacks ) {
-					if( candidate && FontContainsText(dc, candidate, text) ) {
-						selected = candidate;
-						break;
-					}
-				}
-			}
+			const auto selected = FontContainsText(dc, primary, text) ? primary : chooseFallback();
 			try {
 				if( glyphFontCache.size() >= kTerminalFallbackCoverageCacheLimit ) glyphFontCache.clear();
 				glyphFontCache.emplace(key, selected);
@@ -1112,13 +1109,7 @@ public:
 			return selected;
 		}
 
-		if( FontContainsText(dc, primary, text) ) return primary;
-		EnsureFallbackFonts();
-		const auto& fallbacks = bold ? fallbackBoldFonts : fallbackFonts;
-		for( const auto candidate : fallbacks ) {
-			if( candidate && FontContainsText(dc, candidate, text) ) return candidate;
-		}
-		return primary;
+		return FontContainsText(dc, primary, text) ? primary : chooseFallback();
 	}
 
 	void RecreateCaret()
@@ -1195,7 +1186,7 @@ public:
 		const TerminalSize next{ measured->columns, measured->rows };
 		const bool firstMeasurement = !terminalSizeMeasured;
 		terminalSizeMeasured = true;
-		if( firstMeasurement || next.columns != terminalSize.columns || next.rows != terminalSize.rows ) {
+		if( firstMeasurement || next.Columns() != terminalSize.Columns() || next.Rows() != terminalSize.Rows() ) {
 			terminalSize = next;
 			if( resizeSink ) resizeSink(next);
 		}
@@ -1231,10 +1222,10 @@ public:
 		if( !layout.scrollable ) return;
 		const auto dcBrush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
 		if( scrollbarHover || scrollbarButtonPressed ) {
-			::SetDCBrushColor(dc, palette.raised.ToColorRef());
+			::SetDCBrushColor(dc, palette.Color(theme::ColorRole::Raised).ToColorRef());
 			::FillRect(dc, &layout.track, dcBrush);
 		}
-		::SetDCBrushColor(dc, (scrollbarHover || scrollbarDragging ? palette.secondaryText : palette.border).ToColorRef());
+		::SetDCBrushColor(dc, (scrollbarHover || scrollbarDragging ? palette.Color(theme::ColorRole::SecondaryText) : palette.Color(theme::ColorRole::Border)).ToColorRef());
 		::FillRect(dc, &layout.thumb, dcBrush);
 	}
 
@@ -1464,6 +1455,11 @@ public:
 	void ArmPaneGrab( POINT point, bool reported ) noexcept
 	{
 		if( !window || !paneGrabHandler.available || !paneGrabHandler.grab ) return;
+		if( !paneGrabTimer.Arm(window, CTerminalWnd::kPaneLongPressTimerId, kTerminalPaneLongPressMilliseconds) ) {
+			DisarmPaneGrab();
+			ReleasePaneGrabCapture();
+			return;
+		}
 		paneGrab.Press(TerminalDragSourceKind::PaneBody, 1, point,
 			{ std::max(1, ::GetSystemMetrics(SM_CXDRAG)), std::max(1, ::GetSystemMetrics(SM_CYDRAG)) });
 		paneGrabPressReported = reported;
@@ -1471,7 +1467,6 @@ public:
 			::SetCapture(window);
 			paneGrabOwnsCapture = true;
 		}
-		::SetTimer(window, CTerminalWnd::kPaneLongPressTimerId, kTerminalPaneLongPressMilliseconds, nullptr);
 	}
 
 	//! Stops the timer. The press stays an ordinary gesture; capture taken by the
@@ -1480,7 +1475,7 @@ public:
 	void DisarmPaneGrab() noexcept
 	{
 		static_cast<void>(paneGrab.Cancel());
-		if( window ) ::KillTimer(window, CTerminalWnd::kPaneLongPressTimerId);
+		paneGrabTimer.Stop();
 	}
 
 	void ReleasePaneGrabCapture() noexcept
@@ -1492,7 +1487,7 @@ public:
 
 	void ElapsePaneGrab()
 	{
-		if( window ) ::KillTimer(window, CTerminalWnd::kPaneLongPressTimerId);
+		paneGrabTimer.Stop();
 		if( paneGrab.Phase() != TerminalDragPhase::Armed ) return;
 		const POINT press = paneGrab.PressPoint();
 		if( !paneGrabHandler.available || !paneGrabHandler.available() ) {
@@ -1530,8 +1525,8 @@ public:
 
 	void OpenLink( const TerminalWebLink& link )
 	{
-		const bool opened = linkOpener ? linkOpener(link.uri) :
-			reinterpret_cast<INT_PTR>(::ShellExecuteW(window, L"open", link.uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+		const bool opened = linkOpener ? linkOpener(link.Uri()) :
+			reinterpret_cast<INT_PTR>(::ShellExecuteW(window, L"open", link.Uri().c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
 		if( !opened ) ::MessageBeep(MB_ICONWARNING);
 	}
 
@@ -1566,7 +1561,7 @@ public:
 		::InvalidateRect(window, nullptr, FALSE);
 	}
 
-	void SendMouse( TerminalMouseAction action, int x, int y, unsigned int button, WPARAM keys )
+	void SendMouse( TerminalMouseAction action, int x, int y, unsigned int button, cxx::WindowMessage::Word keys )
 	{
 		if( !model ) return;
 		const auto cell = PointToCell(x, y);
@@ -1605,7 +1600,7 @@ public:
 	//! accumulated (xterm.js `_handlePassiveWheel`: one sequence per event,
 	//! SS3 under DECCKM via the vendored encoder). Magnitude is deliberately
 	//! discarded; a multi-notch message still sends one key.
-	void SendWheelCursorKey( int delta, WPARAM keys )
+	void SendWheelCursorKey( int delta, cxx::WindowMessage::Word keys )
 	{
 		unsigned long linesPerNotch = 3;
 		::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &linesPerNotch, 0);
@@ -1825,8 +1820,8 @@ public:
 			const auto geometry = Geometry();
 			const auto grid = geometry.GridRect(dwriteTargetRect);
 			RECT warning{ grid.left, std::max(grid.top, grid.bottom - cellHeight), grid.right, grid.bottom };
-			::SetBkColor(memory, inputRejected ? RGB(128, 40, 40) : palette.raised.ToColorRef());
-			::SetTextColor(memory, palette.primaryText.ToColorRef());
+			::SetBkColor(memory, inputRejected ? RGB(128, 40, 40) : palette.Color(theme::ColorRole::Raised).ToColorRef());
+			::SetTextColor(memory, palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 			const wchar_t* message = inputRejected ? LS(STR_TERMINAL_INPUT_REJECTED)
 				: LS(STR_TERMINAL_INPUT_BACKPRESSURE);
 			::ExtTextOutW(memory, warning.left + 4, warning.top, ETO_OPAQUE | ETO_CLIPPED, &warning, message,
@@ -1872,11 +1867,9 @@ public:
 	bool HandleImeResult()
 	{
 		std::wstring result;
-		try {
-			if( !imeResultReader || !imeResultReader(window, result) ) return false;
-		} catch( ... ) {
-			return false;
-		}
+		if( !imeResultReader || !platform::foundation::CallbackBoundary::Invoke([&] {
+			return imeResultReader(window, result);
+		}, []() noexcept { return false; }) ) return false;
 		if( pendingHighSurrogate ) {
 			result.insert(result.begin(), pendingHighSurrogate);
 			pendingHighSurrogate = 0;
@@ -1892,8 +1885,8 @@ public:
 		CancelRemoteFilePaste();
 		CancelLinkGesture();
 		DisarmPaneGrab();
+		inputRetryTimer.Stop();
 		if( window ) {
-			::KillTimer(window, kInputRetryTimer);
 			if( imeComposing ) {
 				if( const HIMC context = ::ImmGetContext(window) ) {
 					::ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
@@ -1908,7 +1901,7 @@ public:
 		imeComposing = false;
 	}
 
-	LRESULT HandleMessage( UINT message, WPARAM wParam, LPARAM lParam )
+	LRESULT HandleMessage( UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 	{
 		switch( message ) {
 		case WM_ERASEBKGND:
@@ -1944,7 +1937,7 @@ public:
 				if( auto result = remoteCapture.Take() ) FinishRemoteFilePaste(std::move(*result));
 				return 0;
 			}
-			if( wParam == kInputRetryTimer ) {
+			if( inputRetryTimer.Matches(wParam) ) {
 				RetryPendingInteractiveInput();
 				return 0;
 			}
@@ -2238,15 +2231,14 @@ public:
 	void FinishRemoteFilePaste( TerminalRemotePaste result ) noexcept
 	{
 		if( !captureId ) return;
-		if( window ) ::KillTimer(window, kRemoteCaptureTimer);
+		remoteCaptureTimer.Stop();
 		result.captureId = std::exchange(captureId, 0);
 		result.inputRevision = captureRevision;
-		try {
+		// A retiring viewport must not retain or retry a paste.
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			const auto notify = remoteFilePaste;
 			if( notify ) (void)notify(std::move(result));
-		} catch( ... ) {
-			// A retiring viewport must not retain or retry a paste.
-		}
+		});
 	}
 
 	void CancelRemoteFilePaste() noexcept
@@ -2261,7 +2253,7 @@ public:
 		const auto binding = bindingRevision;
 		const auto revision = inputRevision;
 		std::uint64_t id{};
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 			auto snapshot = drop ? SnapshotRemoteDrop(drop) : SnapshotRemoteClipboard(window);
 			// Delayed clipboard rendering may pump messages. Never deliver
 			// data to a renderer rebound during the clipboard read.
@@ -2274,8 +2266,9 @@ public:
 				(void)notify({ .status = snapshot.status, .inputRevision = revision });
 				return false;
 			}
-			id = ++nextCaptureId;
-			if( !id ) id = ++nextCaptureId;
+			// Zero denotes no capture. Preserve that sentinel on wrap.
+			nextCaptureId = nextCaptureId == (std::numeric_limits<std::uint64_t>::max)() ? 1 : nextCaptureId + 1;
+			id = nextCaptureId;
 			if( !notify({ .status = Status::Capturing, .captureId = id, .inputRevision = revision }) ) return false;
 			if( bindingRevision != binding || closed || captureId ) {
 				(void)notify({ .status = captureId ? Status::Busy : Status::Cancelled,
@@ -2289,19 +2282,19 @@ public:
 				FinishRemoteFilePaste({ .status = status });
 				return false;
 			}
-			if( !::SetTimer(window, kRemoteCaptureTimer, kRemoteCaptureMilliseconds, nullptr) ) {
+			if( !remoteCaptureTimer.Arm(window, kRemoteCaptureTimer, kRemoteCaptureMilliseconds) ) {
 				remoteCapture.Cancel();
 				FinishRemoteFilePaste({ .status = Status::Failed });
 				return false;
 			}
 			return true;
-		} catch( ... ) {
+		}, [&]() -> bool {
 			if( id && id == captureId ) {
 				remoteCapture.Cancel();
 				FinishRemoteFilePaste({ .status = Status::Failed });
 			}
 			return false;
-		}
+		});
 	}
 
 	bool PasteFromClipboard()
@@ -2355,7 +2348,7 @@ public:
 		return false;
 	}
 
-	static LRESULT CALLBACK WindowProc( HWND window, UINT message, WPARAM wParam, LPARAM lParam )
+	static LRESULT CALLBACK WindowProc( cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam )
 	{
 		if( message == WM_NCCREATE ) {
 			const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
@@ -2370,12 +2363,14 @@ public:
 			if( message == WM_NCDESTROY ) {
 				++impl->bindingRevision;
 				impl->CancelRemoteFilePaste();
+				impl->DisarmPaneGrab();
 				// Fence the logical lifetime even when the parent destroys the native
 				// child directly. Close() normally performs this first, but this branch
 				// is the final ownership boundary for late frame work.
-				static_cast<void>(impl->frameSurface.Close());
+				impl->nativeSurfacePublisher.SetNotifyWindow(nullptr);
 				impl->window = nullptr;
 				::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+				impl->CloseNativeFrameSurface();
 				return ::DefWindowProcW(window, message, wParam, lParam);
 			}
 			return impl->HandleMessage(message, wParam, lParam);
@@ -2410,7 +2405,7 @@ CTerminalWnd::~CTerminalWnd()
 	Close();
 }
 
-bool CTerminalWnd::Create( HWND parent, HINSTANCE instance )
+bool CTerminalWnd::Create( cxx::WindowMessage::Handle parent, HINSTANCE instance )
 {
 	if( m_impl->closed || m_impl->window || parent == nullptr || instance == nullptr || !EnsureTerminalClass(instance, Impl::WindowProc) ) return false;
 	m_impl->instance = instance;
@@ -2762,23 +2757,13 @@ void CTerminalWnd::Focus()
 void CTerminalWnd::Close() noexcept
 {
 	if( !m_impl || m_impl->closed ) return;
-	m_impl->CancelLinkGesture();
-	m_impl->SetPaneGrabHandler({});
 	m_impl->closed = true;
-	m_impl->CancelRemoteFilePaste();
+	m_impl->ResetSessionInputState();
+	m_impl->SetPaneGrabHandler({});
 	m_impl->remoteFilePaste = {};
 	m_impl->remoteInputFence = {};
 	m_impl->nativeFrameReadySink = {};
-	if (m_impl->nativeFrameBridge) {
-		const auto snapshot = m_impl->frameSurface.Snapshot();
-		m_impl->nativeFrameBridge->CloseSurface(
-			snapshot.surfaceId, snapshot.surfaceLifetimeEpoch);
-		m_impl->nativeFrameBridge->Close();
-	}
-	m_impl->nativeSurfacePublisher.Close();
-	m_impl->nativeFrameBridge.reset();
-	static_cast<void>(m_impl->frameSurface.Close());
-	if( m_impl->window ) ::KillTimer(m_impl->window, kInputRetryTimer);
+	m_impl->CloseNativeFrameSurface();
 	if( m_impl->window ) ::DestroyWindow(m_impl->window);
 	m_impl->window = nullptr;
 	m_impl->ReleaseBackBuffer();
@@ -2787,10 +2772,11 @@ void CTerminalWnd::Close() noexcept
 	m_impl->model = nullptr;
 	m_impl->inputAdapter = nullptr;
 	m_impl->inputSink = {};
+	m_impl->reportSink = {};
 	m_impl->resizeSink = {};
 }
 
-HWND CTerminalWnd::GetHwnd() const noexcept
+cxx::WindowMessage::Handle CTerminalWnd::GetHwnd() const noexcept
 {
 	return m_impl->window;
 }

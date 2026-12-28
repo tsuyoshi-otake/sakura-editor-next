@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 namespace workbench::viewcontainer {
 
@@ -22,9 +23,30 @@ enum class EViewContainerPageStableState : std::uint8_t {
 	Closed,
 };
 
-struct ViewContainerPageState final {
-	EViewContainerPageStableState state{ EViewContainerPageStableState::Closed };
-	std::optional<ViewContainerPageHost> host;
+class ViewContainerPageState final {
+public:
+	explicit ViewContainerPageState(ViewContainerPageHost host) noexcept
+		: m_state(EViewContainerPageStableState::Attached), m_host(std::move(host)) {}
+	[[nodiscard]] static ViewContainerPageState Detached() noexcept
+	{
+		return ViewContainerPageState(EViewContainerPageStableState::Detached);
+	}
+	[[nodiscard]] static ViewContainerPageState Closed() noexcept
+	{
+		return ViewContainerPageState(EViewContainerPageStableState::Closed);
+	}
+
+	[[nodiscard]] EViewContainerPageStableState State() const noexcept { return m_state; }
+	[[nodiscard]] const std::optional<ViewContainerPageHost>& Host() const noexcept { return m_host; }
+	[[nodiscard]] bool IsAttachedTo(ViewContainerNativeHandle parent) const noexcept
+	{
+		return m_host && m_host->NativeParent() == parent;
+	}
+
+private:
+	explicit ViewContainerPageState(EViewContainerPageStableState state) noexcept : m_state(state) {}
+	EViewContainerPageStableState m_state;
+	std::optional<ViewContainerPageHost> m_host;
 };
 
 enum class EViewContainerPageCleanupOwner : std::uint8_t {
@@ -45,9 +67,9 @@ enum class EViewContainerPageAcquireStatus : std::uint8_t {
 };
 
 struct ViewContainerPageAcquireResult final {
-	EViewContainerPageAcquireStatus status{ EViewContainerPageAcquireStatus::Failed };
-	IViewContainerPage* page{};
-	EViewContainerPageCleanupOwner cleanupOwner{ EViewContainerPageCleanupOwner::None };
+	const EViewContainerPageAcquireStatus status{ EViewContainerPageAcquireStatus::Failed };
+	IViewContainerPage* const page{};
+	const EViewContainerPageCleanupOwner cleanupOwner{ EViewContainerPageCleanupOwner::None };
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -83,21 +105,6 @@ enum class EViewContainerPagePoolAttachStatus : std::uint8_t {
 	InternalFailure,
 };
 
-struct ViewContainerPagePoolAttachResult final {
-	EViewContainerPagePoolAttachStatus status{ EViewContainerPagePoolAttachStatus::PageUnavailable };
-	EViewContainerPageTransitionStage failedStage{ EViewContainerPageTransitionStage::None };
-	EViewContainerPageTransitionStage rollbackFailedStage{ EViewContainerPageTransitionStage::None };
-	//! Empty only when an owning state copy could not be staged before native work.
-	std::optional<ViewContainerPageState> finalState;
-	EViewContainerPageCleanupOwner cleanupOwner{ EViewContainerPageCleanupOwner::None };
-
-	[[nodiscard]] bool Succeeded() const noexcept
-	{
-		return status == EViewContainerPagePoolAttachStatus::Attached
-			|| status == EViewContainerPagePoolAttachStatus::AlreadyAttached;
-	}
-};
-
 enum class EViewContainerPagePoolDetachStatus : std::uint8_t {
 	Detached,
 	AlreadyDetached,
@@ -112,20 +119,38 @@ enum class EViewContainerPagePoolDetachStatus : std::uint8_t {
 	InternalFailure,
 };
 
-struct ViewContainerPagePoolDetachResult final {
-	EViewContainerPagePoolDetachStatus status{ EViewContainerPagePoolDetachStatus::NotAcquired };
-	EViewContainerPageTransitionStage failedStage{ EViewContainerPageTransitionStage::None };
-	EViewContainerPageTransitionStage rollbackFailedStage{ EViewContainerPageTransitionStage::None };
-	//! Empty only when an owning state copy could not be staged before native work.
-	std::optional<ViewContainerPageState> finalState;
-	EViewContainerPageCleanupOwner cleanupOwner{ EViewContainerPageCleanupOwner::None };
+//! Attach and Detach use the same staged-state and compensation contract.
+//! The selected snapshot moves into the result without allocating after native work.
+template<class Status, Status Changed, Status Unchanged>
+class ViewContainerPageTransitionResult final {
+public:
+	ViewContainerPageTransitionResult(Status outcome,
+		EViewContainerPageTransitionStage failure = EViewContainerPageTransitionStage::None,
+		EViewContainerPageTransitionStage rollback = EViewContainerPageTransitionStage::None,
+		std::optional<ViewContainerPageState> finalState = {},
+		EViewContainerPageCleanupOwner owner = EViewContainerPageCleanupOwner::None) noexcept
+		: status(outcome), failedStage(failure), rollbackFailedStage(rollback),
+		  cleanupOwner(owner), m_finalState(std::move(finalState)) {}
 
-	[[nodiscard]] bool Succeeded() const noexcept
-	{
-		return status == EViewContainerPagePoolDetachStatus::Detached
-			|| status == EViewContainerPagePoolDetachStatus::AlreadyDetached;
-	}
+	const Status status;
+	const EViewContainerPageTransitionStage failedStage;
+	const EViewContainerPageTransitionStage rollbackFailedStage;
+	const EViewContainerPageCleanupOwner cleanupOwner;
+
+	[[nodiscard]] bool Succeeded() const noexcept { return status == Changed || status == Unchanged; }
+	//! Empty when no page is available or an owning copy could not be staged.
+	[[nodiscard]] const std::optional<ViewContainerPageState>& FinalState() const noexcept { return m_finalState; }
+
+private:
+	std::optional<ViewContainerPageState> m_finalState;
 };
+
+using ViewContainerPagePoolAttachResult = ViewContainerPageTransitionResult<
+	EViewContainerPagePoolAttachStatus, EViewContainerPagePoolAttachStatus::Attached,
+	EViewContainerPagePoolAttachStatus::AlreadyAttached>;
+using ViewContainerPagePoolDetachResult = ViewContainerPageTransitionResult<
+	EViewContainerPagePoolDetachStatus, EViewContainerPagePoolDetachStatus::Detached,
+	EViewContainerPagePoolDetachStatus::AlreadyDetached>;
 
 enum class EViewContainerPagePoolCloseStatus : std::uint8_t {
 	Closed,
@@ -136,9 +161,16 @@ enum class EViewContainerPagePoolCloseStatus : std::uint8_t {
 };
 
 struct ViewContainerPagePoolCloseResult final {
-	EViewContainerPagePoolCloseStatus status{ EViewContainerPagePoolCloseStatus::NotAcquired };
-	std::optional<ViewContainerPageState> finalState;
-	EViewContainerPageCleanupOwner cleanupOwner{ EViewContainerPageCleanupOwner::None };
+	const EViewContainerPagePoolCloseStatus status;
+	const EViewContainerPageCleanupOwner cleanupOwner;
+
+	//! Finalize relinquishes the page even on a native close failure.
+	[[nodiscard]] std::optional<ViewContainerPageState> FinalState() const noexcept
+	{
+		if (status == EViewContainerPagePoolCloseStatus::UnknownContainer
+			|| status == EViewContainerPagePoolCloseStatus::NotAcquired) return std::nullopt;
+		return ViewContainerPageState::Closed();
+	}
 };
 
 enum class EViewContainerPagePoolShutdownStatus : std::uint8_t {
@@ -148,9 +180,9 @@ enum class EViewContainerPagePoolShutdownStatus : std::uint8_t {
 };
 
 struct ViewContainerPagePoolShutdownResult final {
-	EViewContainerPagePoolShutdownStatus status{ EViewContainerPagePoolShutdownStatus::AlreadyClosed };
-	std::size_t closedCount{};
-	std::size_t failedCount{};
+	const EViewContainerPagePoolShutdownStatus status{ EViewContainerPagePoolShutdownStatus::AlreadyClosed };
+	const std::size_t closedCount{};
+	const std::size_t failedCount{};
 };
 
 enum class EViewContainerPageStateStatus : std::uint8_t {
@@ -159,9 +191,17 @@ enum class EViewContainerPageStateStatus : std::uint8_t {
 	InternalFailure,
 };
 
-struct ViewContainerPageStateResult final {
-	EViewContainerPageStateStatus status{ EViewContainerPageStateStatus::NotAcquired };
-	std::optional<ViewContainerPageState> state;
+class ViewContainerPageStateResult final {
+public:
+	ViewContainerPageStateResult(EViewContainerPageStateStatus outcome,
+		std::optional<ViewContainerPageState> state) noexcept
+		: status(outcome), m_state(std::move(state)) {}
+
+	const EViewContainerPageStateStatus status;
+	[[nodiscard]] const std::optional<ViewContainerPageState>& Snapshot() const noexcept { return m_state; }
+
+private:
+	std::optional<ViewContainerPageState> m_state;
 };
 
 struct ViewContainerPagePoolTestPeer;

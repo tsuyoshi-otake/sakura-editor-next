@@ -29,8 +29,9 @@
 #include "CViewCommander_inline.h"
 
 #include "uiparts/CWaitCursor.h"
+#include "util/os.h"
+#include <memory>
 #include "mem/CMemoryIterator.h"	// @@@ 2002.09.28 YAZAKI
-#include "apiwrap/CommonControl.h"
 #include "CSelectLang.h"
 
 /* インデント ver1 */
@@ -70,32 +71,25 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 		{ return ch == WCODE::SPACE || ch == WCODE::TAB; }
 	} IsIndentChar;
 	struct SSoftTabData {
-		SSoftTabData( CLayoutXInt nTab, int width ) : m_szTab(nullptr), m_nTab((Int)nTab), m_nXWidth(width - 1), m_nSpWidth(width) {}
-		SSoftTabData(const SSoftTabData&) = delete;
-		SSoftTabData& operator = (const SSoftTabData&) = delete;
-		SSoftTabData(SSoftTabData&&) noexcept = delete;
-		SSoftTabData& operator = (SSoftTabData&&) noexcept = delete;
-		~SSoftTabData() { delete []m_szTab; }
+		SSoftTabData( CLayoutXInt nTab, int width ) : m_nTab((Int)nTab), m_nXWidth(width - 1), m_nSpWidth(width) {}
 		operator const wchar_t* ()
 		{
-			if( !m_szTab ){
-				m_szTab = new wchar_t[m_nTab];
-				wmemset( m_szTab, WCODE::SPACE, m_nTab );
-			}
-			return m_szTab;
+			if (m_spaces.empty()) m_spaces.assign(m_nTab, WCODE::SPACE);
+			return m_spaces.c_str();
 		}
 		// TAB=4 だとしても、TAB="x"幅*4 なのでSPとは幅が違うので、PPFontだとレイアウト上は桁が一致しません
 		// @see CConvert_TabToSpace::DoConvert() convert/CConvert_TabToSpace.cpp
 		// とりあえずCMemoryIterator/CLayoutMgr::GetActualTabSpace互換で計算してx幅での個数分を追加する
 		// nColまでの文字のGetKetaOfCharとGetTabSpaceKetasを使うとTAB指定文字数分になる
 		int Len( CLayoutInt nCol ) { return (m_nTab + m_nXWidth - ((Int)nCol + m_nXWidth) % m_nTab) / m_nSpWidth; }
-		wchar_t* m_szTab;
+	private:
+		std::wstring m_spaces;
 		int m_nTab;
 		int m_nXWidth;
 		int m_nSpWidth;
 	} stabData( GetDocument()->m_cLayoutMgr.GetTabSpace(), GetDocument()->m_cLayoutMgr.GetWidthPerKeta() );
 
-	const bool bSoftTab = ( eIndent == INDENT_TAB && m_pCommanderView->m_pTypeData->m_bInsSpace );
+	const bool bSoftTab = ( eIndent == INDENT_TAB && m_pCommanderView->m_pTypeData->Indentation().InsertsSpaces() );
 	GetDocument()->m_cDocEditor.SetModified(true,true);	//	Jan. 22, 2002 genta
 
 	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){			/* テキストが選択されているか */
@@ -116,7 +110,7 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 				true
 			);
 			GetCaret().MoveCursor( ptInserted, true );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 		return;
 	}
@@ -125,7 +119,7 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 	if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ){
 // 2012.10.31 Moca 上書きモードのときの選択範囲削除をやめる
 // 2014.06.02 Moca 旧仕様を選べるように
-		if( GetDllShareData().m_Common.m_sEdit.m_bOverWriteBoxDelete ){
+		if( m_pCommanderView->ViewSettings().m_sEdit.m_bOverWriteBoxDelete ){
 			// From Here 2001.12.03 hor
 			/* 上書モードのときは選択範囲削除 */
 			if( ! m_pCommanderView->IsInsMode() /* Oct. 2, 2005 genta */){
@@ -172,50 +166,37 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 		alignFullWidthChar = alignFullWidthChar || (eIndent == INDENT_SPACE && 1 == rcSel.GetTo().x - rcSel.GetFrom().x);
 #endif
 		CWaitCursor cWaitCursor( m_pCommanderView->GetHwnd(), 1000 < rcSel.GetTo().y - rcSel.GetFrom().y );
-		HWND hwndProgress = nullptr;
-		int nProgressPos = 0;
-		if( cWaitCursor.IsEnable() ){
-			hwndProgress = m_pCommanderView->StartProgress();
-		}
+		CEditView::EditProgress progress(*m_pCommanderView, cWaitCursor.IsEnable());
 		for( bool insertionWasDone = false; ; alignFullWidthChar = false ) {
 			minOffset = CLayoutInt( -1 );
 			for( CLayoutInt nLineNum = rcSel.GetFrom().y; nLineNum <= rcSel.GetTo().y; ++nLineNum ){
 				const CLayout* pcLayout = GetDocument()->m_cLayoutMgr.SearchLineByLayoutY( nLineNum );
 				//	Nov. 6, 2002 genta NULLチェック追加
 				//	これがないとEOF行を含む矩形選択中の文字列入力で落ちる
-				CLogicInt nIdxFrom, nIdxTo;
-				CLayoutInt xLayoutFrom, xLayoutTo;
-				bool reachEndOfLayout = false;
+				// Every unvisited endpoint starts at column zero, including the
+				// virtual line after EOF and an unset selection coordinate.
+				CLogicInt nIdxFrom(0), nIdxTo(0);
+				CLayoutInt xLayoutFrom(0), xLayoutTo(0);
+				bool reachEndOfLayout = !pcLayout;
 				if( pcLayout ) {
 					/* 指定された桁に対応する行のデータ内の位置を調べる */
-					const struct {
-						CLayoutInt keta;
-						CLogicInt* outLogicX;
-						CLayoutInt* outLayoutX;
-					} sortedKetas[] = {
-						{ rcSel.GetFrom().x, &nIdxFrom, &xLayoutFrom },
-						{ rcSel.GetTo().x, &nIdxTo, &xLayoutTo },
-						{ CLayoutInt(-1), nullptr, nullptr }
-					};
-					CMemoryIterator it = GetDocument()->m_cLayoutMgr.CreateCMemoryIterator(pcLayout);
-					for( int i = 0; 0 <= sortedKetas[i].keta; ++i ) {
-						for( ; ! it.end(); it.addDelta() ) {
-							if( sortedKetas[i].keta == it.getColumn() ) {
-								break;
-							}
+					auto it = GetDocument()->m_cLayoutMgr.CreateCMemoryIterator(pcLayout);
+					// The selected columns are ordered. Continue scanning from the first
+					// result to resolve the second without a table of output pointers.
+					const auto locate = [&](CLayoutInt column, CLogicInt& index, CLayoutInt& layoutX) {
+						for (; !it.end(); it.addDelta()) {
+							if (column == it.getColumn()) break;
 							it.scanNext();
-							if( sortedKetas[i].keta < it.getColumn() + it.getColumnDelta() ) {
-								break;
-							}
+							if (column < it.getColumn() + it.getColumnDelta()) break;
 						}
-						*sortedKetas[i].outLogicX = it.getIndex();
-						*sortedKetas[i].outLayoutX = it.getColumn();
+						index = it.getIndex();
+						layoutX = it.getColumn();
+					};
+					if (rcSel.GetFrom().x >= 0) {
+						locate(rcSel.GetFrom().x, nIdxFrom, xLayoutFrom);
+						if (rcSel.GetTo().x >= 0) locate(rcSel.GetTo().x, nIdxTo, xLayoutTo);
 					}
 					reachEndOfLayout = it.end();
-				}else{
-					nIdxFrom = nIdxTo = CLogicInt(0);
-					xLayoutFrom = xLayoutTo = CLayoutInt(0);
-					reachEndOfLayout = true;
 				}
 				const bool emptyLine = ! pcLayout || 0 == pcLayout->GetLengthWithoutEOL();
 				const bool selectionIsOutOfLine = reachEndOfLayout && (
@@ -236,7 +217,7 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 						http://sakura-editor.sourceforge.net/cgi-bin/cyclamen/cyclamen.cgi?log=dev&v=4103
 					*/
 					if( nIdxFrom == nIdxTo // 矩形選択範囲の右端までに範囲の左端にある文字の末尾が含まれておらず、
-						&& ! selectionIsOutOfLine && pcLayout && IsIndentChar( pcLayout->GetPtr()[nIdxFrom] ) // その、末尾の含まれていない文字がインデント文字であり、
+						&& IsIndentChar( pcLayout->GetPtr()[nIdxFrom] ) // その、末尾の含まれていない文字がインデント文字であり、
 						&& rcSel.GetFrom().x < rcSel.GetTo().x // 幅0矩形選択ではない(<<互換性とインデント文字挿入の使い勝手のために除外する)とき。
 					) {
 						continue;
@@ -245,7 +226,7 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 						全角文字の左側の桁揃え
 					*/
 					if( alignFullWidthChar
-						&& (ptInsert.x == rcSel.GetFrom().x || (pcLayout && IsIndentChar( pcLayout->GetPtr()[nIdxFrom] )))
+						&& (ptInsert.x == rcSel.GetFrom().x || IsIndentChar( pcLayout->GetPtr()[nIdxFrom] ))
 					) {	// 文字の左側が範囲にぴったり収まっている
 						minOffset = CLayoutInt(0);
 						continue;
@@ -267,25 +248,16 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 				);
 
 				GetCaret().MoveCursor( ptInserted, false );
-				GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+				GetCaret().RememberCurrentColumn();
 
-				if( hwndProgress ){
-					int newPos = ::MulDiv((Int)nLineNum, 100, (Int)rcSel.GetTo().y);
-					if( newPos != nProgressPos ){
-						nProgressPos = newPos;
-						ApiWrap::Progress_SetPos( hwndProgress, newPos + 1 );
-						ApiWrap::Progress_SetPos( hwndProgress, newPos );
-					}
-				}
+				progress.Update((Int)nLineNum, (Int)rcSel.GetTo().y);
 			}
 			if( insertionWasDone || !alignFullWidthChar ) {
 				break; // ループの必要はない。(1.文字の挿入が行われたから。2.そうではないが文字の挿入を控えたせいではないから)
 			}
 		}
 
-		if( hwndProgress ){
-			::ShowWindow( hwndProgress, SW_HIDE );
-		}
+		progress.Finish();
 
 		// 挿入された文字の分だけ選択範囲を後ろにずらし、rcSelにセットする。
 		if( 0 < minOffset ) {
@@ -295,12 +267,12 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 
 		/* カーソルを移動 */
 		GetCaret().MoveCursor( rcSel.GetFrom(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 
 		if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			/* 操作の追加 */
 			GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -325,27 +297,23 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 				false
 			);
 			GetCaret().MoveCursor( ptInserted, true );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 	}
 	else{	// 通常選択(複数行)
 		sSelectOld.SetFrom(CLayoutPoint(CLayoutInt(0),GetSelect().GetFrom().y));
 		sSelectOld.SetTo  (CLayoutPoint(CLayoutInt(0),GetSelect().GetTo().y  ));
 		if( GetSelect().GetTo().x > 0 ){
-			sSelectOld.GetToPointer()->y++;
+			++sSelectOld.GetToPointer()->y;
 		}
 
 		// 現在の選択範囲を非選択状態に戻す
 		m_pCommanderView->GetSelectionInfo().DisableSelectArea( false );
 
 		CWaitCursor cWaitCursor( m_pCommanderView->GetHwnd(), 1000 < sSelectOld.GetTo().GetY2() - sSelectOld.GetFrom().GetY2() );
-		HWND hwndProgress = nullptr;
-		int nProgressPos = 0;
-		if( cWaitCursor.IsEnable() ){
-			hwndProgress = m_pCommanderView->StartProgress();
-		}
+		CEditView::EditProgress progress(*m_pCommanderView, cWaitCursor.IsEnable());
 
-		for( CLayoutInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().GetY2(); i++ ){
+		for( CLayoutInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().GetY2(); ++i ){
 			CLayoutInt nLineCountPrev = GetDocument()->m_cLayoutMgr.GetLineCount();
 			const CLayout* pcLayout = GetDocument()->m_cLayoutMgr.SearchLineByLayoutY( i );
 			if( nullptr == pcLayout ||						//	テキストが無いEOLの行は無視
@@ -356,7 +324,7 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 
 			/* カーソルを移動 */
 			GetCaret().MoveCursor( CLayoutPoint(CLayoutInt(0), i), false );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 
 			/* 現在位置にデータを挿入 */
 			m_pCommanderView->InsertData_CEditView(
@@ -368,34 +336,25 @@ void CViewCommander::Command_INDENT( const wchar_t* const pData, const CLogicInt
 			);
 			/* カーソルを移動 */
 			GetCaret().MoveCursor( ptInserted, false );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 
 			if ( nLineCountPrev != GetDocument()->m_cLayoutMgr.GetLineCount() ){
 				//	行数が変化した!!
 				sSelectOld.GetToPointer()->y += GetDocument()->m_cLayoutMgr.GetLineCount() - nLineCountPrev;
 			}
-			if( hwndProgress ){
-				int newPos = ::MulDiv((Int)i, 100, (Int)sSelectOld.GetTo().GetY());
-				if( newPos != nProgressPos ){
-					nProgressPos = newPos;
-					ApiWrap::Progress_SetPos( hwndProgress, newPos + 1 );
-					ApiWrap::Progress_SetPos( hwndProgress, newPos );
-				}
-			}
+			progress.Update((Int)i, (Int)sSelectOld.GetTo().GetY());
 		}
 
-		if( hwndProgress ){
-			::ShowWindow( hwndProgress, SW_HIDE );
-		}
+		progress.Finish();
 
 		m_pCommanderView->GetSelectionInfo().ReplaceSelectionRange(sSelectOld);
 
 		// From Here 2001.12.03 hor
 		GetCaret().MoveCursor( GetSelect().GetTo(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 		if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -445,21 +404,17 @@ void CViewCommander::Command_UNINDENT( wchar_t wcChar )
 		sSelectOld.SetFrom(CLayoutPoint(CLayoutInt(0),GetSelect().GetFrom().y));
 		sSelectOld.SetTo  (CLayoutPoint(CLayoutInt(0),GetSelect().GetTo().y  ));
 		if( GetSelect().GetTo().x > 0 ){
-			sSelectOld.GetToPointer()->y++;
+			++sSelectOld.GetToPointer()->y;
 		}
 
 		/* 現在の選択範囲を非選択状態に戻す */
 		m_pCommanderView->GetSelectionInfo().DisableSelectArea( false );
 
 		CWaitCursor cWaitCursor( m_pCommanderView->GetHwnd(), 1000 < sSelectOld.GetTo().GetY() - sSelectOld.GetFrom().GetY() );
-		HWND hwndProgress = nullptr;
-		int nProgressPos = 0;
-		if( cWaitCursor.IsEnable() ){
-			hwndProgress = m_pCommanderView->StartProgress();
-		}
+		CEditView::EditProgress progress(*m_pCommanderView, cWaitCursor.IsEnable());
 
 		CLogicInt		nDelLen;
-		for( CLayoutInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().GetY2(); i++ ){
+		for( CLayoutInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().GetY2(); ++i ){
 			CLayoutInt nLineCountPrev = GetDocument()->m_cLayoutMgr.GetLineCount();
 
 			const CLayout*	pcLayout;
@@ -477,7 +432,7 @@ void CViewCommander::Command_UNINDENT( wchar_t wcChar )
 					//削り取る半角スペース数 (1～タブ幅分) -> nDelLen
 					CLogicInt i2;
 					CLogicInt nTabSpaces = CLogicInt((Int)GetDocument()->m_cLayoutMgr.GetTabSpaceKetas());
-					for( i2 = CLogicInt(0); i2 < nLineLen; i2++ ){
+					for( i2 = CLogicInt(0); i2 < nLineLen; ++i2 ){
 						if( WCODE::SPACE != pLine[i2] ){
 							break;
 						}
@@ -501,7 +456,7 @@ void CViewCommander::Command_UNINDENT( wchar_t wcChar )
 
 			/* カーソルを移動 */
 			GetCaret().MoveCursor( CLayoutPoint(CLayoutInt(0), i), false );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 
 			/* 指定位置の指定長データ削除 */
 			m_pCommanderView->DeleteData2(
@@ -513,26 +468,17 @@ void CViewCommander::Command_UNINDENT( wchar_t wcChar )
 				//	行数が変化した!!
 				sSelectOld.GetToPointer()->y += GetDocument()->m_cLayoutMgr.GetLineCount() - nLineCountPrev;
 			}
-			if( hwndProgress ){
-				int newPos = ::MulDiv((Int)i, 100, (Int)sSelectOld.GetTo().GetY());
-				if( newPos != nProgressPos ){
-					nProgressPos = newPos;
-					ApiWrap::Progress_SetPos( hwndProgress, newPos + 1 );
-					ApiWrap::Progress_SetPos( hwndProgress, newPos );
-				}
-			}
+			progress.Update((Int)i, (Int)sSelectOld.GetTo().GetY());
 		}
-		if( hwndProgress ){
-			::ShowWindow( hwndProgress, SW_HIDE );
-		}
+		progress.Finish();
 		m_pCommanderView->GetSelectionInfo().ReplaceSelectionRange(sSelectOld);	//範囲選択
 
 		// From Here 2001.12.03 hor
 		GetCaret().MoveCursor( GetSelect().GetTo(), true );
-		GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+		GetCaret().RememberCurrentColumn();
 		if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 			GetOpeBlk()->AppendOpe(
-				new CMoveCaretOpe(
+				std::make_unique<CMoveCaretOpe>(
 					GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 				)
 			);
@@ -586,9 +532,15 @@ void CViewCommander::Command_TRIM(
 
 //	from CViewCommander_New.cpp
 /*!	物理行のソートに使う構造体*/
-struct SORTDATA {
-	const CNativeW* pCmemLine;
-	CStringRef sKey;
+class LineSortEntry final {
+public:
+	LineSortEntry(const CNativeW& line, CStringRef key) : m_line(&line), m_key(key) {}
+	const CNativeW& Line() const noexcept { return *m_line; }
+	const CStringRef& Key() const noexcept { return m_key; }
+
+private:
+	const CNativeW* m_line;
+	CStringRef m_key;
 };
 
 inline int CNativeW_comp(const CNativeW& lhs, const CNativeW& rhs )
@@ -599,10 +551,10 @@ inline int CNativeW_comp(const CNativeW& lhs, const CNativeW& rhs )
 }
 
 /*!	物理行のソートに使う関数(昇順) */
-bool SortByLineAsc (SORTDATA* pst1, SORTDATA* pst2) {return CNativeW_comp(*pst1->pCmemLine, *pst2->pCmemLine) < 0;}
+bool SortByLineAsc (const LineSortEntry& lhs, const LineSortEntry& rhs) {return CNativeW_comp(lhs.Line(), rhs.Line()) < 0;}
 
 /*!	物理行のソートに使う関数(降順) */
-bool SortByLineDesc(SORTDATA* pst1, SORTDATA* pst2) {return CNativeW_comp(*pst1->pCmemLine, *pst2->pCmemLine) > 0;}
+bool SortByLineDesc(const LineSortEntry& lhs, const LineSortEntry& rhs) {return CNativeW_comp(lhs.Line(), rhs.Line()) > 0;}
 
 inline int CStringRef_comp(const CStringRef& c1, const CStringRef& c2)
 {
@@ -614,10 +566,10 @@ inline int CStringRef_comp(const CStringRef& c1, const CStringRef& c2)
 }
 
 /*!	物理行のソートに使う関数(昇順) */
-bool SortByKeyAsc(SORTDATA* pst1, SORTDATA* pst2)  {return CStringRef_comp(pst1->sKey, pst2->sKey) < 0 ;}
+bool SortByKeyAsc(const LineSortEntry& lhs, const LineSortEntry& rhs)  {return CStringRef_comp(lhs.Key(), rhs.Key()) < 0 ;}
 
 /*!	物理行のソートに使う関数(降順) */
-bool SortByKeyDesc(SORTDATA* pst1, SORTDATA* pst2) {return CStringRef_comp(pst1->sKey, pst2->sKey) > 0 ;}
+bool SortByKeyDesc(const LineSortEntry& lhs, const LineSortEntry& rhs) {return CStringRef_comp(lhs.Key(), rhs.Key()) > 0 ;}
 
 /*!	@brief 物理行のソート
 
@@ -640,10 +592,8 @@ void CViewCommander::Command_SORT(BOOL bAsc)	//bAsc:TRUE=昇順,FALSE=降順
 	CLayoutInt	nCF(0), nCT(0);
 	CLayoutInt	nCaretPosYOLD;
 	bool		bBeginBoxSelectOld;
-	const wchar_t*	pLine;
-	CLogicInt		nLineLen;
 	int			j;
-	std::vector<SORTDATA*> sta;
+	std::vector<LineSortEntry> sta;
 
 	if( !m_pCommanderView->GetSelectionInfo().IsTextSelected() ){			/* テキストが選択されているか */
 		return;
@@ -671,7 +621,7 @@ void CViewCommander::Command_SORT(BOOL bAsc)	//bAsc:TRUE=昇順,FALSE=降順
 	);
 
 	if( bBeginBoxSelectOld ){
-		sSelectOld.GetToPointer()->y++;
+		++sSelectOld.GetToPointer()->y;
 	}
 	else{
 		// カーソル位置が行頭じゃない ＆ 選択範囲の終端に改行コードがある場合は
@@ -680,7 +630,7 @@ void CViewCommander::Command_SORT(BOOL bAsc)	//bAsc:TRUE=昇順,FALSE=降順
 			// 2006.03.31 Moca nSelectLineToOldは、物理行なのでLayout系からDocLine系に修正
 			const CDocLine* pcDocLine = GetDocument()->m_cDocLineMgr.GetLine( sSelectOld.GetTo().GetY2() );
 			if( nullptr != pcDocLine && pcDocLine->GetEol().IsValid() ){
-				sSelectOld.GetToPointer()->y++;
+				++sSelectOld.GetToPointer()->y;
 			}
 		}
 	}
@@ -693,36 +643,34 @@ void CViewCommander::Command_SORT(BOOL bAsc)	//bAsc:TRUE=昇順,FALSE=降順
 	}
 
 	sta.reserve(sSelectOld.GetTo().GetY2() - sSelectOld.GetFrom().GetY2() );
-	for( CLogicInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().y; i++ ){
+	for( CLogicInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().y; ++i ){
 		const CDocLine* pcDocLine = GetDocument()->m_cDocLineMgr.GetLine( i );
 		const CNativeW& cmemLine = pcDocLine->_GetDocLineDataWithEOL();
-		nLineLen = cmemLine.GetStringLength();
-		pLine = cmemLine.GetStringPtr();
+		const wchar_t* pLine = cmemLine.GetStringPtr();
 		CLogicInt nLineLenWithoutEOL = pcDocLine->GetLengthWithoutEOL();
 		if( nullptr == pLine ) continue;
-		SORTDATA* pst = new SORTDATA;
+		CStringRef key{};
 		if( bBeginBoxSelectOld ){
 			nColumnFrom = m_pCommanderView->LineColumnToIndex( pcDocLine, nCF );
 			nColumnTo   = m_pCommanderView->LineColumnToIndex( pcDocLine, nCT );
 			if(nColumnTo<nLineLenWithoutEOL){	// BOX選択範囲の右端が行内に収まっている場合
 				// 2006.03.31 genta std::string::assignを使って一時変数削除
-				pst->sKey = CStringRef( &pLine[nColumnFrom], nColumnTo-nColumnFrom );
+				key = CStringRef( &pLine[nColumnFrom], nColumnTo-nColumnFrom );
 			}else if(nColumnFrom<nLineLenWithoutEOL){	// BOX選択範囲の右端が行末より右にはみ出している場合
-				pst->sKey = CStringRef( &pLine[nColumnFrom], nLineLenWithoutEOL-nColumnFrom );
+				key = CStringRef( &pLine[nColumnFrom], nLineLenWithoutEOL-nColumnFrom );
 			}else{
 				// 選択範囲の左端もはみ出している==データなし
-				pst->sKey = CStringRef( L"", 0 );
+				key = CStringRef( L"", 0 );
 			}
 		}
-		pst->pCmemLine = &cmemLine;
-		sta.push_back(pst);
+		sta.emplace_back(cmemLine, key);
 	}
 	const wchar_t* pStrLast = nullptr; // 最後の行に改行がなければそのポインタ
-	if( 0 < sta.size() ){
-		pStrLast = sta[sta.size()-1]->pCmemLine->GetStringPtr();
-		int nlen = sta[sta.size()-1]->pCmemLine->GetStringLength();
+	if( !sta.empty() ){
+		pStrLast = sta.back().Line().GetStringPtr();
+		int nlen = sta.back().Line().GetStringLength();
 		if( 0 < nlen ){
-			if( WCODE::IsLineDelimiter(pStrLast[nlen-1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+			if( WCODE::IsLineDelimiter(pStrLast[nlen-1], m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol) ){
 				pStrLast = nullptr;
 			}
 		}
@@ -742,33 +690,26 @@ void CViewCommander::Command_SORT(BOOL bAsc)	//bAsc:TRUE=昇順,FALSE=降順
 	}
 	COpeLineData repData;
 	j=(int)sta.size();
-	repData.resize(sta.size());
-	int opeSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNextSeq();
+	repData.reserve(sta.size());
+	int opeSeq = GetDocument()->m_cDocEditor.History().GetNextSeq();
 	for (int i=0; i<j; i++){
-		repData[i].nSeq = opeSeq;
-		repData[i].cmemLine.SetString( sta[i]->pCmemLine->GetStringPtr(), sta[i]->pCmemLine->GetStringLength() );
-		if( pStrLast == sta[i]->pCmemLine->GetStringPtr() ){
+		const auto& source = sta[i].Line();
+		CNativeW text(source.GetStringPtr(), source.GetStringLength());
+		if( pStrLast == source.GetStringPtr() ){
 			// 元最終行に改行がないのでつける
 			CEol cWork = GetDocument()->m_cDocEditor.GetNewLineCode();
-			repData[i].cmemLine.AppendString( cWork.GetValue2(), cWork.GetLen() );
+			text.AppendString(cWork.GetValue2(), cWork.GetLen());
 		}
-	}
-	if( pStrLast ){
-		// 最終行の改行を削除
-		CLineData& lastData = repData[repData.size()-1];
-		int nLen = lastData.cmemLine.GetStringLength();
-		bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
-		while( 0 <nLen && WCODE::IsLineDelimiter(lastData.cmemLine[nLen-1], bExtEol) ){
-			nLen--;
+		if( pStrLast && i + 1 == j ){
+			// 最終行の改行を削除
+			int length = text.GetStringLength();
+			const bool extEol = m_pCommanderView->ViewSettings().m_sEdit.m_bEnableExtEol;
+			while( 0 < length && WCODE::IsLineDelimiter(text[length - 1], extEol) ){
+				--length;
+			}
+			text._SetStringLength(length);
 		}
-		lastData.cmemLine._SetStringLength(nLen);
-	}
-	{
-		// 2016.03.04 Moca sta内データの削除忘れ修正
-		int nSize = (int)sta.size();
-		for(int k = 0; k < nSize; k++){
-			delete sta[k];
-		}
+		repData.emplace_back(std::move(text), opeSeq);
 	}
 
 	CLayoutRange sSelectOld_Layout;
@@ -795,10 +736,10 @@ void CViewCommander::Command_SORT(BOOL bAsc)	//bAsc:TRUE=昇順,FALSE=降順
 	}else{
 		GetCaret().MoveCursor( m_pCommanderView->GetSelectionInfo().GetSelectionRange().GetTo(), true );
 	}
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX();
+	GetCaret().RememberCurrentColumn();
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 		GetOpeBlk()->AppendOpe(
-			new CMoveCaretOpe(
+			std::make_unique<CMoveCaretOpe>(
 				GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 			)
 		);
@@ -856,7 +797,7 @@ void CViewCommander::Command_MERGE(void)
 		// 2010.08.22 Moca ソートと仕様を合わせる
 		const CDocLine* pcDocLine = GetDocument()->m_cDocLineMgr.GetLine( sSelectOld.GetTo().GetY2() );
 		if( nullptr != pcDocLine && pcDocLine->GetEol().IsValid() ){
-			sSelectOld.GetToPointer()->y++;
+			++sSelectOld.GetToPointer()->y;
 		}
 #endif
 	}
@@ -881,8 +822,8 @@ void CViewCommander::Command_MERGE(void)
 	int nLineLenw = 0;
 	bool bMerge = false;
 	lineArr.reserve(sSelectOld.GetTo().y - sSelectOld.GetFrom().GetY2());
-	for( CLogicInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().y; i++ ){
-		const wchar_t*	pLine = GetDocument()->m_cDocLineMgr.GetLine(i)->GetDocLineStrWithEOL(&nLineLen);
+	for( CLogicInt i = sSelectOld.GetFrom().GetY2(); i < sSelectOld.GetTo().y; ++i ){
+		const wchar_t*	pLine = CDocLine::GetDocLineStrWithEOL_Safe(GetDocument()->m_cDocLineMgr.GetLine(i), &nLineLen);
 		if( nullptr == pLine ) continue;
 		if( nullptr == pLinew || nLineLen != nLineLenw || wmemcmp(pLine, pLinew, nLineLen) ){
 			lineArr.push_back( CStringRef(pLine, nLineLen) );
@@ -895,11 +836,10 @@ void CViewCommander::Command_MERGE(void)
 	if( bMerge ){
 		COpeLineData repData;
 		int nSize = (int)lineArr.size();
-		repData.resize(nSize);
-		int opeSeq = GetDocument()->m_cDocEditor.m_cOpeBuf.GetNextSeq();
+		repData.reserve(nSize);
+		int opeSeq = GetDocument()->m_cDocEditor.History().GetNextSeq();
 		for( int idx = 0; idx < nSize; idx++ ){
-			repData[idx].nSeq = opeSeq;
-			repData[idx].cmemLine.SetString( lineArr[idx].GetPtr(), lineArr[idx].GetLength() );
+			repData.emplace_back(lineArr[idx].GetPtr(), lineArr[idx].GetLength(), opeSeq);
 		}
 		m_pCommanderView->ReplaceData_CEditView3(
 			sSelectOld_Layout,
@@ -928,10 +868,10 @@ void CViewCommander::Command_MERGE(void)
 	}else{
 		GetCaret().MoveCursor( m_pCommanderView->GetSelectionInfo().GetSelectionRange().GetTo(), true );
 	}
-	GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX();
+	GetCaret().RememberCurrentColumn();
 	if( !m_pCommanderView->m_bDoing_UndoRedo ){	/* アンドゥ・リドゥの実行中か */
 		GetOpeBlk()->AppendOpe(
-			new CMoveCaretOpe(
+			std::make_unique<CMoveCaretOpe>(
 				GetCaret().GetCaretLogicPos()	// 操作前後のキャレット位置
 			)
 		);
@@ -967,32 +907,22 @@ void CViewCommander::Command_Reconvert(void)
 		}
 	}
 
-	//IMEのコンテキスト取得
-	HIMC hIMC = ::ImmGetContext( m_pCommanderView->GetHwnd() );
-	
-	//領域確保
-	PRECONVERTSTRING pReconv = (PRECONVERTSTRING)::HeapAlloc(
-		GetProcessHeap(),
-		HEAP_GENERATE_EXCEPTIONS,
-		nSize
-	);
-	
-	//構造体設定
-	// Sizeはバッファ確保側が設定
-	pReconv->dwSize = static_cast<DWORD>(nSize);
-	pReconv->dwVersion = 0;
-	m_pCommanderView->SetReconvertStruct( pReconv);
-	
+	// Keep both the IME context and the trailing UTF-16 payload alive for
+	// the two synchronous IME calls, including selection-change callbacks.
+	const cxx::InputMethodContext input(m_pCommanderView->GetHwnd());
+	if (!input.Get()) return;
+	const auto freeBuffer = [](RECONVERTSTRING* buffer) noexcept {
+		::HeapFree(GetProcessHeap(), 0, buffer);
+	};
+	const std::unique_ptr<RECONVERTSTRING, decltype(freeBuffer)> buffer(
+		static_cast<RECONVERTSTRING*>(::HeapAlloc(GetProcessHeap(), HEAP_GENERATE_EXCEPTIONS, nSize)), freeBuffer);
+	if (!buffer) return;
+	buffer->dwSize = static_cast<DWORD>(nSize);
+	buffer->dwVersion = 0;
+	if (!m_pCommanderView->SetReconvertStruct(buffer.get())) return;
+
 	//変換範囲の調整
-	::ImmSetCompositionString(hIMC, SCS_QUERYRECONVERTSTRING, pReconv, pReconv->dwSize, nullptr,0);
-
-	//調整した変換範囲を選択する
-	m_pCommanderView->SetSelectionFromReonvert(pReconv);
-	
-	//再変換実行
-	::ImmSetCompositionString(hIMC, SCS_SETRECONVERTSTRING, pReconv, pReconv->dwSize, nullptr, 0);
-
-	//領域解放
-	::HeapFree(GetProcessHeap(),0,(LPVOID)pReconv);
-	::ImmReleaseContext( m_pCommanderView->GetHwnd(), hIMC);
+	::ImmSetCompositionString(input.Get(), SCS_QUERYRECONVERTSTRING, buffer.get(), buffer->dwSize, nullptr, 0);
+	m_pCommanderView->SetSelectionFromReonvert(buffer.get());
+	::ImmSetCompositionString(input.Get(), SCS_SETRECONVERTSTRING, buffer.get(), buffer->dwSize, nullptr, 0);
 }

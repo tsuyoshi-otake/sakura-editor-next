@@ -11,10 +11,22 @@
 
 namespace markdown {
 
-struct PreviewRenderKey final {
-	std::uint64_t generation = 0;
-	int revision = -1;
-	[[nodiscard]] bool operator==(const PreviewRenderKey&) const noexcept = default;
+//! A revision belongs to one source generation. A result is current only
+//! when both parts still identify the same request.
+class PreviewRenderKey final {
+public:
+	constexpr PreviewRenderKey() noexcept = default;
+	constexpr PreviewRenderKey(std::uint64_t generation, int revision) noexcept
+		: m_generation(generation), m_revision(revision) {}
+	[[nodiscard]] constexpr std::uint64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] constexpr int Revision() const noexcept { return m_revision; }
+	[[nodiscard]] constexpr bool operator==(const PreviewRenderKey& candidate) const noexcept
+	{
+		return m_generation == candidate.m_generation && m_revision == candidate.m_revision;
+	}
+private:
+	std::uint64_t m_generation = 0;
+	int m_revision = -1;
 };
 
 enum class PreviewAsyncPhase : std::uint8_t {
@@ -65,9 +77,9 @@ public:
 	[[nodiscard]] PreviewCompletionAction Complete(PreviewRenderKey key, bool succeeded) noexcept
 	{
 		if (m_phase == PreviewAsyncPhase::Closed) return PreviewCompletionAction::DiscardClosed;
-		if (!m_inFlight || *m_inFlight != key) return PreviewCompletionAction::DiscardStale;
+		if (InFlight() != key) return PreviewCompletionAction::DiscardStale;
 		m_inFlight.reset();
-		if (m_pending || !m_latestRequested || *m_latestRequested != key) {
+		if (Pending() || !IsCurrent(key)) {
 			m_phase = m_pending ? PreviewAsyncPhase::Queued : PreviewAsyncPhase::Idle;
 			return PreviewCompletionAction::DiscardStale;
 		}
@@ -78,7 +90,7 @@ public:
 
 	[[nodiscard]] bool IsCurrent(PreviewRenderKey key) const noexcept
 	{
-		return m_phase != PreviewAsyncPhase::Closed && m_latestRequested == key;
+		return m_phase != PreviewAsyncPhase::Closed && LatestRequested() == key;
 	}
 
 	void MarkDelivered(PreviewRenderKey key) noexcept

@@ -1,9 +1,13 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "MessageDeadline.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "CSelectLang.h"
 #include "ScopedLanguageSelection.h"
 #include "sakura_rc.h"
+#include <numeric>
 #include <gtest/gtest.h>
 #include "workbench/tree/SenpTreeView.h"
 #include "workbench/SenpDeclaredTreeViews.h"
@@ -61,7 +65,8 @@ senp::effect::TreeItem NativeItem(std::wstring id, bool branch = false, bool com
 class SenpTreeView : public testing::Test {
 protected:
 	HRESULT com{ ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) };
-	HWND window{}, left{}, right{}, tree{};
+	cxx::ResourceHolder<&::DestroyWindow> window;
+	cxx::WindowMessage::Handle left{}, right{}, tree{};
 	std::shared_ptr<NativeTreeRuntime> runtime = std::make_shared<NativeTreeRuntime>();
 	std::shared_ptr<SenpTreeProvider> provider = std::make_shared<SenpTreeProvider>(SenpTreeProviderOptions{ L"test.tree", { 1, 2, 3 }, { L"test.open" }, runtime });
 	CSenpTreeView* body{};
@@ -87,12 +92,14 @@ protected:
 		std::uint64_t hash = 2166136261;
 		const auto first = TreeView_GetFirstVisible(tree);
 		for (auto item = first; item; item = TreeView_GetNextVisible(tree, item)) {
-			for (const auto letter : Text(item)) hash = (hash ^ letter) * 16777619;
+			const auto& itemText = Text(item);
+			hash = std::accumulate(itemText.begin(), itemText.end(), hash,
+				[](std::uint64_t current, wchar_t ch) { return (current ^ ch) * 16777619; });
 			hash ^= TreeView_GetItemState(tree, item, TVIS_EXPANDED | TVIS_SELECTED) & (TVIS_EXPANDED | TVIS_SELECTED);
 		}
 		return static_cast<LRESULT>((hash & 0x7fffffffffffffff) | 1);
 	}
-	static LRESULT CALLBACK ProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR data)
+	static LRESULT CALLBACK ProbeProcedure(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data)
 	{
 		if (message != WM_APP + 0x296) return ::DefSubclassProc(window, message, wParam, lParam);
 		auto& fixture = *reinterpret_cast<SenpTreeView*>(data);
@@ -103,8 +110,13 @@ protected:
 			if (width < 40 || width > 380 || dpi < 96 || dpi > 192 || themeId > 2) return 0;
 			auto palette = theme::CThemeService::PaletteFor(themeId == 1 ? theme::ThemeMode::Light : theme::ThemeMode::Dark);
 			if (themeId == 2) palette = theme::CThemeService::HighContrastPalette();
-			fixture.Projection()->SetProjectionPalette(palette);
-			fixture.Projection()->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, dpi); DispatchTreeMessages(); return fixture.body->IsUsable();
+			auto* projection = fixture.Projection();
+			if (!projection) {
+				ADD_FAILURE() << "Tree projection was unavailable";
+				return 0;
+			}
+			projection->SetProjectionPalette(palette);
+			projection->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, dpi); DispatchTreeMessages(); return fixture.body->IsUsable();
 		}
 		case 2: {
 			const auto before = fixture.runtime->Calls().size();
@@ -120,7 +132,14 @@ protected:
 		}
 		case 4: fixture.probeDone = true; return 1;
 		case 5: return reinterpret_cast<LRESULT>(fixture.body->Window());
-		case 7: return reinterpret_cast<LRESULT>(fixture.owner->Snapshot("test.tree")->header);
+		case 7: {
+			const auto snapshot = fixture.owner->Snapshot("test.tree");
+			if (!snapshot) {
+				ADD_FAILURE() << "Tree pane was unavailable";
+				return 0;
+			}
+			return reinterpret_cast<LRESULT>(snapshot->header);
+		}
 		case 8: fixture.provider->Refresh(std::chrono::steady_clock::now()); fixture.Complete(fixture.ProbeItems(lParam != 0), L"", ++fixture.probeRevision); return fixture.body->IsUsable();
 		case 9: DispatchTreeMessages(); return fixture.NativeFingerprint();
 		default: return 0;
@@ -131,33 +150,41 @@ protected:
 		ASSERT_TRUE(SUCCEEDED(com) || com == RPC_E_CHANGED_MODE);
 		window = ::CreateWindowExW(0, L"STATIC", L"SENP native TreeView verification", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			100, 80, 820, 700, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(nullptr, window);
+		ASSERT_NE(nullptr, window.get());
 		left = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 380, 620, window, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 		right = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 400, 0, 380, 620, window, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+		ASSERT_NE(nullptr, left);
+		ASSERT_NE(nullptr, right);
 	}
 	IViewContainerPageProjection* Projection() { return dynamic_cast<IViewContainerPageProjection*>(pool->Acquire("test.container").page); }
 	void Create(bool show = false)
 	{
-		SenpViewContainerOptions options; options.parkingParent = window; options.owner = { "test.extension", 1 };
-		options.containers = { { "test.container", "Tree", EViewContainerLocation::Sidebar, 0, "github", false,
+		std::vector<WorkbenchViewContainerDescriptor> containers{ { "test.container", "Tree",
+			EViewContainerLocation::Sidebar, 0, "github", false,
 			{ EViewContainerLocation::Sidebar, EViewContainerLocation::AuxiliaryBar, EViewContainerLocation::Panel } } };
-		SenpNativeViewDefinition view;
-		view.descriptor = { "test.tree", "test.container", "Issues and pull requests", 0, true, true, "test.tree" };
-		view.createBody = [this](SenpViewBodyHost host) {
-			auto result = CSenpTreeView::Create({ std::move(host), provider, L"Issues and pull requests", singleClick }); body = result.get(); return result;
-		};
-		view.actions = { { "test.refresh", L"Refresh", L"refresh", true } }; options.views.push_back(std::move(view));
-		options.requestFocus = [](std::string_view) { return true; };
-		options.execute = [this](std::string_view, std::string_view) { provider->Refresh(std::chrono::steady_clock::now()); return true; };
-		WorkbenchContributionRegistry registry; const std::array views{ options.views[0].descriptor };
-		ASSERT_TRUE(registry.RegisterExtensionContributions(options.containers, views));
+		const std::array views{ WorkbenchViewDescriptor{
+			"test.tree", "test.container", "Issues and pull requests", 0, true, true, "test.tree" } };
+		WorkbenchContributionRegistry registry;
+		ASSERT_TRUE(registry.RegisterExtensionContributions(containers, views));
+		std::vector<SenpNativeViewDefinition> definitions;
+		definitions.push_back({ views.front(), [this](SenpViewBodyHost host) {
+			auto result = CSenpTreeView::Create({ std::move(host), provider, L"Issues and pull requests", singleClick });
+			body = result.get();
+			return result;
+		}, { { "test.refresh", L"Refresh", L"refresh", true } } });
+		SenpViewContainerOptions options{ window, { "test.extension", 1 }, std::move(containers), std::move(definitions),
+			[](std::string_view) { return true; },
+			[this](std::string_view, std::string_view) { provider->Refresh(std::chrono::steady_clock::now()); return true; } };
 		WorkbenchLayoutStateService model(registry.Snapshot());
 		owner = CSenpViewContainers::Create(std::move(options)); ASSERT_NE(nullptr, owner);
 		ASSERT_TRUE(pages.RegisterBatch(owner->PageDescriptors()).Succeeded()); pool = std::make_unique<ViewContainerPagePool>(pages);
 		ASSERT_TRUE(pool->Attach("test.container", { "initial", EViewContainerLocation::Sidebar, reinterpret_cast<ViewContainerNativeHandle>(left) }).Succeeded());
-		ASSERT_NE(nullptr, Projection()); Projection()->LayoutProjection({ 0, 0, 380, 620 }, { 0, 0, 380, 620 }, 96);
-		Projection()->ActivateProjection(); Projection()->SetProjectionVisible(true);
+		auto* projection = Projection();
+		ASSERT_NE(nullptr, projection);
+		projection->LayoutProjection({ 0, 0, 380, 620 }, { 0, 0, 380, 620 }, 96);
+		projection->ActivateProjection(); projection->SetProjectionVisible(true);
 		ASSERT_EQ(ESenpViewProjectionStatus::Applied, owner->ApplyLayout(model.Snapshot()));
+		ASSERT_NE(nullptr, body);
 		tree = body->TreeWindow(); ASSERT_NE(nullptr, tree); DispatchTreeMessages();
 		if (show) { ::ShowWindow(window, SW_SHOWNORMAL); ::ShowWindow(window, SW_SHOWNORMAL); ::SetForegroundWindow(window); DispatchTreeMessages(); }
 	}
@@ -187,13 +214,17 @@ protected:
 	void TearDown() override
 	{
 		pool.reset(); if (owner) owner->Close(); owner.reset(); provider->Close();
-		if (::IsWindow(window)) ::DestroyWindow(window); DispatchTreeMessages();
-		EXPECT_FALSE(::IsWindow(window)); EXPECT_FALSE(::IsWindow(tree)); if (SUCCEEDED(com)) ::CoUninitialize();
+		const auto previous = window.get();
+		if (::IsWindow(previous)) window.reset(nullptr);
+		else (void)window.release();
+		DispatchTreeMessages();
+		EXPECT_FALSE(::IsWindow(previous)); EXPECT_FALSE(::IsWindow(tree)); if (SUCCEEDED(com)) ::CoUninitialize();
 	}
 };
 TEST_F(SenpTreeView, LazyNativeHierarchyKeepsLeafAndCommandSemantics)
 {
-	Create(); ASSERT_NE(nullptr, body); ASSERT_EQ(1, runtime->Calls().size()); EXPECT_EQ(L"Loading...", Text(TreeView_GetRoot(tree)));
+	ASSERT_NO_FATAL_FAILURE(Create()); ASSERT_NE(nullptr, body);
+	ASSERT_EQ(1, runtime->Calls().size()); EXPECT_EQ(L"Loading...", Text(TreeView_GetRoot(tree)));
 	Complete({ NativeItem(L"folder", true), NativeItem(L"command", true, true), NativeItem(L"leaf", false, true) });
 	const auto folder = TreeView_GetRoot(tree), command = TreeView_GetNextSibling(tree, folder), leaf = TreeView_GetNextSibling(tree, command);
 	TreeView_SelectItem(tree, folder); Key(VK_RIGHT); ASSERT_EQ(2, runtime->Calls().size()); EXPECT_EQ(L"folder", runtime->Calls().back().request.parentId);
@@ -201,20 +232,20 @@ TEST_F(SenpTreeView, LazyNativeHierarchyKeepsLeafAndCommandSemantics)
 	EXPECT_TRUE(TreeView_GetItemState(tree, folder, TVIS_EXPANDED) & TVIS_EXPANDED);
 	TreeView_SelectItem(tree, leaf); EXPECT_EQ(L"leaf", provider->Model().Selection()); EXPECT_TRUE(runtime->Commands().empty());
 	Key(VK_RETURN); ASSERT_EQ(1, runtime->Commands().size()); EXPECT_EQ(L"leaf", runtime->Commands().back().arguments[0]);
-	Click(command); ASSERT_EQ(2, runtime->Commands().size()); EXPECT_FALSE(provider->Model().Node(L"command")->expanded); EXPECT_EQ(2, runtime->Calls().size());
-	Click(folder); EXPECT_FALSE(provider->Model().Node(L"folder")->expanded);
+	Click(command); ASSERT_EQ(2, runtime->Commands().size()); EXPECT_FALSE(provider->Model().Node(L"command").value().Expanded()); EXPECT_EQ(2, runtime->Calls().size());
+	Click(folder); EXPECT_FALSE(provider->Model().Node(L"folder").value().Expanded());
 	const auto child = TreeView_GetChild(tree, folder);
 	for (int repeat = 0; repeat < 4; ++repeat) {
-		TreeView_Expand(tree, folder, TVE_EXPAND); DispatchTreeMessages(); EXPECT_TRUE(provider->Model().Node(L"folder")->expanded);
+		TreeView_Expand(tree, folder, TVE_EXPAND); DispatchTreeMessages(); EXPECT_TRUE(provider->Model().Node(L"folder").value().Expanded());
 		EXPECT_TRUE(TreeView_GetItemState(tree, folder, TVIS_EXPANDED) & TVIS_EXPANDED);
-		TreeView_Expand(tree, folder, TVE_COLLAPSE); DispatchTreeMessages(); EXPECT_FALSE(provider->Model().Node(L"folder")->expanded);
+		TreeView_Expand(tree, folder, TVE_COLLAPSE); DispatchTreeMessages(); EXPECT_FALSE(provider->Model().Node(L"folder").value().Expanded());
 		EXPECT_FALSE(TreeView_GetItemState(tree, folder, TVIS_EXPANDED) & TVIS_EXPANDED); EXPECT_EQ(child, TreeView_GetChild(tree, folder));
 	}
 	EXPECT_EQ(2, runtime->Calls().size());
 }
 TEST_F(SenpTreeView, LongTitleKeepsItsPaintWidthWhenADescriptionIsPresent)
 {
-	Create();
+	ASSERT_NO_FATAL_FAILURE(Create());
 	ASSERT_NE(nullptr, body);
 	auto longTitle = NativeItem(L"long");
 	longTitle.label = L"#470 " + std::wstring(84, L'W');
@@ -236,10 +267,12 @@ TEST_F(SenpTreeView, LongTitleKeepsItsPaintWidthWhenADescriptionIsPresent)
 	::ReleaseDC(nullptr, reference);
 	ASSERT_TRUE(ready);
 	for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
-		Projection()->SetProjectionPalette(theme::CThemeService::PaletteFor(mode));
+		auto* projection = Projection();
+		ASSERT_NE(nullptr, projection);
+		projection->SetProjectionPalette(theme::CThemeService::PaletteFor(mode));
 		for (const int width : { 218, 280, 400 }) {
 			SCOPED_TRACE(width);
-			Projection()->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, 96);
+			projection->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, 96);
 			std::array<RECT, 4> bounds{};
 			const auto first = TreeView_GetRoot(tree);
 			EXPECT_EQ(longTitle.label + L" - " + longTitle.description, Text(first));
@@ -252,7 +285,7 @@ TEST_F(SenpTreeView, LongTitleKeepsItsPaintWidthWhenADescriptionIsPresent)
 				draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
 				draw.nmcd.hdc = buffer.Dc();
 				draw.nmcd.dwItemSpec = reinterpret_cast<DWORD_PTR>(item);
-				ASSERT_EQ(CDRF_SKIPDEFAULT, ::SendMessageW(body->Window(), WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&draw)));
+				ASSERT_EQ(CDRF_SKIPDEFAULT, ::SendMessageW(body->Window(), WM_NOTIFY, 1, cxx::WindowMessage::ToLong(&draw)));
 				item = TreeView_GetNextSibling(tree, item);
 			}
 			RECT client{};
@@ -274,7 +307,7 @@ TEST_F(SenpTreeView, LongTitleKeepsItsPaintWidthWhenADescriptionIsPresent)
 
 TEST_F(SenpTreeView, LocalizedHostRowsRefreshWithoutReloadingProviderState)
 {
-	Create();
+	ASSERT_NO_FATAL_FAILURE(Create());
 	ASSERT_EQ(1, runtime->Calls().size());
 	body->SetLocalizedStatusText(L"Loading translated", L"More translated", L"Retry translated",
 		L"Empty translated", L"Not loaded translated", L"Unavailable translated");
@@ -292,7 +325,7 @@ TEST_F(SenpTreeView, LocalizedHostRowsRefreshWithoutReloadingProviderState)
 }
 TEST_F(SenpTreeView, FailedRowsLocalizeHostReasonsAndExactExecutorTokens)
 {
-	Create(); Complete({ NativeItem(L"root") }, L"", 5);
+	ASSERT_NO_FATAL_FAILURE(Create()); Complete({ NativeItem(L"root") }, L"", 5);
 	const auto fail = [&](std::wstring_view message) {
 		senp::effect::PublishTreePage page{ L"test.tree", L"", {}, L"", 5, senp::effect::PageStatus::Failed, std::wstring(message) };
 		ASSERT_EQ(TreeResult::Applied, provider->Apply(runtime->Calls().back().context, std::move(page), std::chrono::steady_clock::now()));
@@ -333,7 +366,7 @@ TEST_F(SenpTreeView, FailedRowsLocalizeHostReasonsAndExactExecutorTokens)
 }
 TEST_F(SenpTreeView, PageAndRetryAreNativeActionsWithExplicitTerminals)
 {
-	Create(); Complete({ NativeItem(L"one") }, L"page2");
+	ASSERT_NO_FATAL_FAILURE(Create()); Complete({ NativeItem(L"one") }, L"page2");
 	auto more = TreeView_GetNextSibling(tree, TreeView_GetRoot(tree)); ASSERT_NE(nullptr, more); EXPECT_EQ(L"Load more...", Text(more));
 	TreeView_SelectItem(tree, more); Key(VK_RETURN); ASSERT_EQ(2, runtime->Calls().size()); EXPECT_EQ(L"page2", runtime->Calls().back().request.cursor);
 	ASSERT_EQ(TreeResult::Applied, provider->Failed(runtime->Calls().back().context, senp::InvocationStatus::TimedOut, std::chrono::steady_clock::now())); DispatchTreeMessages();
@@ -343,7 +376,7 @@ TEST_F(SenpTreeView, PageAndRetryAreNativeActionsWithExplicitTerminals)
 }
 TEST_F(SenpTreeView, CollapseAndHideCancelSubscribersAndNeverAcceptTheirLatePage)
 {
-	Create(); Complete({ NativeItem(L"branch", true) }); TreeView_SelectItem(tree, TreeView_GetRoot(tree)); Key(VK_RIGHT); const auto pending = runtime->Calls().back();
+	ASSERT_NO_FATAL_FAILURE(Create()); Complete({ NativeItem(L"branch", true) }); TreeView_SelectItem(tree, TreeView_GetRoot(tree)); Key(VK_RIGHT); const auto pending = runtime->Calls().back();
 	Key(VK_LEFT); EXPECT_EQ(1, runtime->Cancelled().size()); EXPECT_EQ(0, provider->Model().PendingCount());
 	senp::effect::PublishTreePage late{ L"test.tree", L"branch", { NativeItem(L"late") }, L"", 1, senp::effect::PageStatus::Complete, L"" };
 	EXPECT_EQ(TreeResult::Stale, provider->Apply(pending.context, late, std::chrono::steady_clock::now()));
@@ -353,7 +386,15 @@ TEST_F(SenpTreeView, CollapseAndHideCancelSubscribersAndNeverAcceptTheirLatePage
 }
 TEST_F(SenpTreeView, StableNativeSelectionFocusAndScrollSurviveRefreshAndContainerMove)
 {
-	Create(true); std::vector<senp::effect::TreeItem> items;
+	ASSERT_NO_FATAL_FAILURE(Create());
+	// Measure focus within this UI thread. Asking the foreground process to
+	// yield activation makes the result depend on desktop activation messages.
+	// The launcher's STARTUPINFO may override the first ShowWindow call.
+	::ShowWindow(window, SW_SHOWNOACTIVATE);
+	::ShowWindow(window, SW_SHOWNOACTIVATE);
+	DispatchTreeMessages();
+	ASSERT_TRUE(::IsWindowVisible(tree));
+	std::vector<senp::effect::TreeItem> items;
 	for (int i = 0; i < 70; ++i) items.push_back(NativeItem(L"item" + std::to_wstring(i), false, true));
 	Complete(items); ASSERT_TRUE(body->Focus());
 	auto selected = TreeView_GetRoot(tree); for (int i = 0; i < 40; ++i) selected = TreeView_GetNextSibling(tree, selected);
@@ -362,36 +403,80 @@ TEST_F(SenpTreeView, StableNativeSelectionFocusAndScrollSurviveRefreshAndContain
 	provider->Refresh(std::chrono::steady_clock::now()); DispatchTreeMessages(); items[0].label = L"Updated"; Complete(items, L"", 2);
 	EXPECT_EQ(selected, TreeView_GetSelection(tree)); EXPECT_EQ(anchor, TreeView_GetFirstVisible(tree)); EXPECT_EQ(selectedId, provider->Model().Selection()); EXPECT_EQ(tree, ::GetFocus());
 	ASSERT_TRUE(pool->Attach("test.container", { "moved", EViewContainerLocation::AuxiliaryBar, reinterpret_cast<ViewContainerNativeHandle>(right) }).Succeeded());
-	Projection()->LayoutProjection({ 0, 0, 380, 620 }, { 0, 0, 380, 620 }, 144); DispatchTreeMessages();
-	EXPECT_EQ(originalTree, body->TreeWindow()); EXPECT_EQ(selected, TreeView_GetSelection(tree)); EXPECT_EQ(tree, ::GetFocus()); EXPECT_EQ(33, TreeView_GetItemHeight(tree));
+	const auto checkFocus = [&](const char* stage) {
+		EXPECT_EQ(tree, ::GetFocus()) << stage << " active=" << ::GetActiveWindow()
+			<< " foreground=" << ::GetForegroundWindow() << " own=" << window.get();
+	};
+	checkFocus("attached");
+	auto* projection = Projection();
+	ASSERT_NE(nullptr, projection);
+	projection->LayoutProjection({ 0, 0, 380, 620 }, { 0, 0, 380, 620 }, 144);
+	checkFocus("laid out");
+	DispatchTreeMessages();
+	EXPECT_EQ(originalTree, body->TreeWindow()); EXPECT_EQ(selected, TreeView_GetSelection(tree)); checkFocus("dispatched"); EXPECT_EQ(33, TreeView_GetItemHeight(tree));
 }
 TEST_F(SenpTreeView, InterruptedPointerAndDoubleClickModeDoNotAccidentallyOpenOrExpand)
 {
-	singleClick = false; Create(); Complete({ NativeItem(L"branch", true), NativeItem(L"command", true, true) });
+	singleClick = false;
+	ASSERT_NO_FATAL_FAILURE(Create()); Complete({ NativeItem(L"branch", true), NativeItem(L"command", true, true) });
 	const auto branch = TreeView_GetRoot(tree), command = TreeView_GetNextSibling(tree, branch);
-	Click(command, false); EXPECT_TRUE(runtime->Commands().empty()); Click(branch); EXPECT_FALSE(provider->Model().Node(L"branch")->expanded); EXPECT_EQ(1, runtime->Calls().size());
-	TreeView_SelectItem(tree, branch); Key(VK_RETURN); EXPECT_TRUE(provider->Model().Node(L"branch")->expanded); EXPECT_EQ(2, runtime->Calls().size());
+	Click(command, false); EXPECT_TRUE(runtime->Commands().empty()); Click(branch); EXPECT_FALSE(provider->Model().Node(L"branch").value().Expanded()); EXPECT_EQ(1, runtime->Calls().size());
+	TreeView_SelectItem(tree, branch); Key(VK_RETURN); EXPECT_TRUE(provider->Model().Node(L"branch").value().Expanded()); EXPECT_EQ(2, runtime->Calls().size());
 }
 TEST_F(SenpTreeView, FailedSecondBodyDoesNotRevokeTheExistingObserver)
 {
-	Create(); auto second = CSenpTreeView::Create({ { right, {} }, provider, L"Conflicting owner" });
+	ASSERT_NO_FATAL_FAILURE(Create()); auto second = CSenpTreeView::Create({ { right, {} }, provider, L"Conflicting owner" });
 	EXPECT_EQ(nullptr, second); EXPECT_FALSE(provider->Model().IsClosed()); EXPECT_TRUE(body->IsUsable());
 	Complete({ NativeItem(L"still-current") }); EXPECT_EQ(L"still-current - Description", Text(TreeView_GetRoot(tree)));
 	const auto oldWindow = body->Window(); body->Layout({ 0, 0, -1, 20 }, 96);
 	EXPECT_FALSE(body->IsUsable()); EXPECT_FALSE(::IsWindow(oldWindow)); EXPECT_TRUE(provider->Model().IsClosed()); EXPECT_FALSE(owner->IsUsable());
 }
+LRESULT CALLBACK RefuseOneTreeDeletion(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR)
+{
+	if (message == TVM_DELETEITEM || message == WM_NCDESTROY) ::RemoveWindowSubclass(window, RefuseOneTreeDeletion, id);
+	if (message == TVM_DELETEITEM) return FALSE;
+	return ::DefSubclassProc(window, message, wParam, lParam);
+}
+TEST_F(SenpTreeView, RefusedStatusRemovalClosesAndCancelsExactlyOnce)
+{
+	ASSERT_NO_FATAL_FAILURE(Create());
+	ASSERT_NO_FATAL_FAILURE(Complete({ NativeItem(L"first") }, L"page2"));
+	const auto root = body->Window();
+	ASSERT_EQ(2, TreeView_GetCount(tree));
+	ASSERT_TRUE(::SetWindowSubclass(tree, RefuseOneTreeDeletion, 1, 0));
+	ASSERT_EQ(TreeResult::Accepted, provider->LoadNext(L"", std::chrono::steady_clock::now()));
+	ASSERT_EQ(2u, runtime->Calls().size());
+	ASSERT_TRUE(runtime->Cancelled().empty());
+	DispatchTreeMessages();
+	EXPECT_FALSE(body->IsUsable());
+	EXPECT_FALSE(owner->IsUsable());
+	EXPECT_FALSE(::IsWindow(root));
+	EXPECT_FALSE(::IsWindow(tree));
+	EXPECT_TRUE(provider->Model().IsClosed());
+	body->Close();
+	owner->Close();
+	ASSERT_EQ(1u, runtime->Cancelled().size());
+	EXPECT_EQ(runtime->Calls().back().context.operationId, runtime->Cancelled().front().operationId);
+}
 TEST_F(SenpTreeView, NativeAccessibilityReportsRealNamesSelectionAndExpandCollapse)
 {
-	Create(true); Complete({ NativeItem(L"branch", true), NativeItem(L"leaf") }); ASSERT_TRUE(body->Focus());
+	ASSERT_NO_FATAL_FAILURE(Create(true)); Complete({ NativeItem(L"branch", true), NativeItem(L"leaf") });
+	ASSERT_TRUE(body->Focus());
 	ComPtr<IAccessible> accessible; ASSERT_EQ(S_OK, ::AccessibleObjectFromWindow(tree, OBJID_CLIENT, IID_PPV_ARGS(&accessible)));
 	long children{}; ASSERT_EQ(S_OK, accessible->get_accChildCount(&children)); EXPECT_GE(children, 2);
 	ComPtr<IUIAutomation> automation; ASSERT_EQ(S_OK, ::CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation)));
 	ComPtr<IUIAutomationElement> root; ASSERT_EQ(S_OK, automation->ElementFromHandle(tree, &root));
 	ComPtr<IUIAutomationTreeWalker> walker; ASSERT_EQ(S_OK, automation->get_ControlViewWalker(&walker));
 	ComPtr<IUIAutomationElement> row; ASSERT_EQ(S_OK, walker->GetFirstChildElement(root.Get(), &row)); ASSERT_NE(nullptr, row.Get());
-	BSTR name{}; ASSERT_EQ(S_OK, row->get_CurrentName(&name)); EXPECT_NE(std::wstring::npos, std::wstring(name).find(L"branch")); ::SysFreeString(name);
+	BSTR allocated{};
+	const auto nameResult = row->get_CurrentName(&allocated);
+	const cxx::ResourceHolder<&::SysFreeString> name(allocated);
+	ASSERT_EQ(S_OK, nameResult);
+	ASSERT_NE(nullptr, name.get());
+	EXPECT_NE(std::wstring_view::npos, std::wstring_view(name.get(), ::SysStringLen(name)).find(L"branch"));
 	ComPtr<IUIAutomationExpandCollapsePattern> expansion; ASSERT_EQ(S_OK, row->GetCurrentPatternAs(UIA_ExpandCollapsePatternId, IID_PPV_ARGS(&expansion)));
-	ASSERT_EQ(S_OK, expansion->Expand()); DispatchTreeMessages(); EXPECT_TRUE(provider->Model().Node(L"branch")->expanded); EXPECT_EQ(2, runtime->Calls().size());
+	ASSERT_EQ(S_OK, expansion->Expand()); DispatchTreeMessages(); EXPECT_TRUE(provider->Model().Node(L"branch").value().Expanded()); EXPECT_EQ(2, runtime->Calls().size());
 	ExpandCollapseState state{}; ASSERT_EQ(S_OK, expansion->get_CurrentExpandCollapseState(&state)); EXPECT_EQ(ExpandCollapseState_Expanded, state);
 	owner->Close(); EXPECT_TRUE(provider->Model().IsClosed()); EXPECT_FALSE(::IsWindow(tree));
 }
@@ -399,13 +484,17 @@ TEST_F(SenpTreeView, DISABLED_VisualCaptureProbe)
 {
 	wchar_t enabled[2]{};
 	if (::GetEnvironmentVariableW(L"SAKURA_SENP_VIEW_PROBE", enabled, 2) != 1 || enabled[0] != L'1') GTEST_SKIP() << "Use tools/verify-senp-view-rendering.ps1 -ProbeSet TreeViews";
-	Create(true); ASSERT_NE(nullptr, owner); Complete(ProbeItems());
+	ASSERT_NO_FATAL_FAILURE(Create(true));
+	ASSERT_NE(nullptr, owner);
+	ASSERT_NE(nullptr, body);
+	ASSERT_NO_FATAL_FAILURE(Complete(ProbeItems()));
+	::tests1::MessageDeadline deadline(120000);
+	ASSERT_TRUE(deadline.Valid());
 	ASSERT_TRUE(::SetWindowSubclass(window, ProbeProcedure, 296, reinterpret_cast<DWORD_PTR>(this)));
-	const auto deadline = ::GetTickCount64() + 120000;
-	while (!probeDone && ::GetTickCount64() < deadline && owner->IsUsable() && body->IsUsable()) {
-		(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE); DispatchTreeMessages();
+	while (!probeDone && owner->IsUsable() && body->IsUsable() && deadline.Wait(50)) {
+		DispatchTreeMessages();
 	}
-	::RemoveWindowSubclass(window, ProbeProcedure, 296); EXPECT_TRUE(probeDone); EXPECT_TRUE(owner->IsUsable()); EXPECT_TRUE(body->IsUsable());
+	EXPECT_TRUE(::RemoveWindowSubclass(window, ProbeProcedure, 296)); EXPECT_TRUE(probeDone); EXPECT_TRUE(owner->IsUsable()); EXPECT_TRUE(body->IsUsable());
 }
 class SenpDeclaredTreeViewsTest : public SenpTreeView {
 protected:
@@ -454,7 +543,7 @@ protected:
 		visualPublication = std::move(replacement);
 		ASSERT_TRUE(visualPublication->Pump());
 		ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Active));
-		const HWND root = ::FindWindowExW(declaredBody->Window(), nullptr, L"SakuraSenpTreeView", nullptr);
+		const auto root = ::FindWindowExW(declaredBody->Window(), nullptr, L"SakuraSenpTreeView", nullptr);
 		tree = ::FindWindowExW(root, nullptr, WC_TREEVIEWW, nullptr);
 		ASSERT_NE(nullptr, tree); Complete(ProbeItems());
 	}
@@ -466,13 +555,15 @@ protected:
 	LRESULT DeclarationFingerprint() const
 	{
 		std::uint64_t hash = 2166136261;
-		for (const auto letter : Status()) hash = (hash ^ letter) * 16777619;
+		const auto& statusText = Status();
+		hash = std::accumulate(statusText.begin(), statusText.end(), hash,
+			[](std::uint64_t current, wchar_t ch) { return (current ^ ch) * 16777619; });
 		hash ^= static_cast<std::uint64_t>(::IsWindowVisible(declaredBody->Window())) << 20;
 		hash ^= static_cast<std::uint64_t>(::IsWindowVisible(::GetDlgItem(declaredBody->Window(), 3))) << 21;
 		if (::IsWindow(tree)) hash ^= static_cast<std::uint64_t>(TreeView_GetCount(tree)) << 10;
 		return static_cast<LRESULT>((hash & 0x7fffffffffffffff) | 1);
 	}
-	static LRESULT CALLBACK DeclarationProbe(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
+	static LRESULT CALLBACK DeclarationProbe(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word w, cxx::WindowMessage::Long l, UINT_PTR, DWORD_PTR data)
 	{
 		if (message != WM_APP + 0x296) return ::DefSubclassProc(window, message, w, l);
 		auto& self = *reinterpret_cast<SenpDeclaredTreeViewsTest*>(data);
@@ -508,7 +599,8 @@ protected:
 
 TEST_F(SenpDeclaredTreeViewsTest, ActivationIsPostedAndFailureRequiresExplicitRetry)
 {
-	CreateDeclaration(); ASSERT_NE(nullptr, declaredBody);
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration());
+	ASSERT_NE(nullptr, declaredBody);
 	EXPECT_EQ(0, activationRequests);
 	declaredBody->SetVisible(true);
 	EXPECT_EQ(0, activationRequests);
@@ -518,7 +610,7 @@ TEST_F(SenpDeclaredTreeViewsTest, ActivationIsPostedAndFailureRequiresExplicitRe
 	for (int i = 0; i < 5; ++i) { declaredBody->SetVisible(false); declaredBody->SetVisible(true); DispatchTreeMessages(); }
 	EXPECT_EQ(1, activationRequests);
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Failed));
-	const HWND retry = ::GetDlgItem(declaredBody->Window(), 2);
+	const auto retry = ::GetDlgItem(declaredBody->Window(), 2);
 	EXPECT_TRUE(::GetWindowLongPtrW(retry, GWL_STYLE) & WS_VISIBLE);
 	EXPECT_TRUE(::IsWindowEnabled(retry));
 	::SendMessageW(retry, BM_CLICK, 0, 0); ::SendMessageW(retry, BM_CLICK, 0, 0);
@@ -533,7 +625,7 @@ TEST_F(SenpDeclaredTreeViewsTest, ActivationIsPostedAndFailureRequiresExplicitRe
 	EXPECT_EQ(2, activationRequests); EXPECT_TRUE(::IsWindowEnabled(retry));
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Disabled));
 	EXPECT_FALSE(::GetWindowLongPtrW(retry, GWL_STYLE) & WS_VISIBLE);
-	const HWND retained = declaredBody->Window();
+	const auto retained = declaredBody->Window();
 	declarations->Close(); DispatchTreeMessages();
 	EXPECT_FALSE(::IsWindow(retained)); EXPECT_EQ(2, activationRequests);
 	EXPECT_FALSE(declarations->Pump(SenpExtensionActivationState::Dormant));
@@ -541,11 +633,11 @@ TEST_F(SenpDeclaredTreeViewsTest, ActivationIsPostedAndFailureRequiresExplicitRe
 
 TEST_F(SenpDeclaredTreeViewsTest, UnsupportedOffersKeyboardAccessibleDetailsWithoutRetry)
 {
-	CreateDeclaration(L"sakura-github-actions");
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration(L"sakura-github-actions"));
 	declaredBody->SetVisible(true);
 	DispatchTreeMessages();
-	const HWND retry = ::GetDlgItem(declaredBody->Window(), 2);
-	const HWND details = ::GetDlgItem(declaredBody->Window(), 3);
+	const auto retry = ::GetDlgItem(declaredBody->Window(), 2);
+	const auto details = ::GetDlgItem(declaredBody->Window(), 3);
 	ASSERT_NE(nullptr, retry);
 	ASSERT_NE(nullptr, details);
 	EXPECT_FALSE(::GetWindowLongPtrW(details, GWL_STYLE) & WS_VISIBLE);
@@ -566,7 +658,7 @@ TEST_F(SenpDeclaredTreeViewsTest, UnsupportedOffersKeyboardAccessibleDetailsWith
 
 TEST_F(SenpDeclaredTreeViewsTest, UnsupportedDoesNotOfferGitHubGuideForOtherExtensions)
 {
-	CreateDeclaration();
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration());
 	declaredBody->SetVisible(true);
 	DispatchTreeMessages();
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
@@ -575,8 +667,17 @@ TEST_F(SenpDeclaredTreeViewsTest, UnsupportedDoesNotOfferGitHubGuideForOtherExte
 
 TEST_F(SenpDeclaredTreeViewsTest, ShowsTheCurrentGitHubDiagnosticAndClearsItOnRecovery)
 {
-	auto diagnostic = SenpGitHubCliDiagnostic::None;
-	CreateDeclaration(L"sakura-github-actions", [&] { return diagnostic; });
+	class DiagnosticSource final {
+	public:
+		void Publish(SenpGitHubCliDiagnostic next) noexcept { current = next; queried = false; }
+		[[nodiscard]] SenpGitHubCliDiagnostic Read() noexcept { queried = true; return current; }
+		[[nodiscard]] bool Queried() const noexcept { return queried; }
+	private:
+		SenpGitHubCliDiagnostic current{ SenpGitHubCliDiagnostic::None };
+		bool queried{};
+	};
+	const auto diagnostic = std::make_shared<DiagnosticSource>();
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration(L"sakura-github-actions", [diagnostic] { return diagnostic->Read(); }));
 	declaredBody->SetVisible(true);
 	DispatchTreeMessages();
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
@@ -592,8 +693,9 @@ TEST_F(SenpDeclaredTreeViewsTest, ShowsTheCurrentGitHubDiagnosticAndClearsItOnRe
 		std::pair{ SenpGitHubCliDiagnostic::SignInRequired, STR_WORKBENCH_VIEW_GITHUB_CLI_SIGN_IN },
 		std::pair{ SenpGitHubCliDiagnostic::Reauthenticate, STR_WORKBENCH_VIEW_GITHUB_CLI_REAUTH },
 		std::pair{ SenpGitHubCliDiagnostic::Checking, STR_WORKBENCH_VIEW_GITHUB_CLI_CHECKING } }) {
-		diagnostic = value;
+		diagnostic->Publish(value);
 		ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
+		EXPECT_TRUE(diagnostic->Queried());
 		const auto message = Status();
 		EXPECT_FALSE(message.empty());
 		EXPECT_EQ(std::wstring(CSelectLang::LoadStringW(resource)), message);
@@ -601,18 +703,22 @@ TEST_F(SenpDeclaredTreeViewsTest, ShowsTheCurrentGitHubDiagnosticAndClearsItOnRe
 		if (value == SenpGitHubCliDiagnostic::SignInRequired) EXPECT_NE(std::wstring::npos, message.find(L"gh auth login"));
 		EXPECT_TRUE(::GetWindowLongPtrW(::GetDlgItem(declaredBody->Window(), 3), GWL_STYLE) & WS_VISIBLE);
 	}
-	diagnostic = SenpGitHubCliDiagnostic::None;
+	diagnostic->Publish(SenpGitHubCliDiagnostic::None);
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
+	EXPECT_TRUE(diagnostic->Queried());
 	EXPECT_EQ(unsupported, Status());
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Failed));
-	diagnostic = SenpGitHubCliDiagnostic::ExecutableMissing;
+	const auto failed = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_VIEW_ACTIVATION_FAILED));
+	EXPECT_EQ(failed, Status());
+	diagnostic->Publish(SenpGitHubCliDiagnostic::ExecutableMissing);
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Failed));
-	EXPECT_EQ(std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_VIEW_ACTIVATION_FAILED)), Status());
+	EXPECT_FALSE(diagnostic->Queried());
+	EXPECT_EQ(failed, Status());
 }
 
 TEST_F(SenpDeclaredTreeViewsTest, UnrelatedExtensionIgnoresGitHubCliDiagnostic)
 {
-	CreateDeclaration(L"test.extension", [] { return SenpGitHubCliDiagnostic::ExecutableMissing; });
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration(L"test.extension", [] { return SenpGitHubCliDiagnostic::ExecutableMissing; }));
 	declaredBody->SetVisible(true);
 	DispatchTreeMessages();
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
@@ -621,15 +727,16 @@ TEST_F(SenpDeclaredTreeViewsTest, UnrelatedExtensionIgnoresGitHubCliDiagnostic)
 
 TEST_F(SenpDeclaredTreeViewsTest, RuntimeReplacementDefersNativeSwapAndRetainsDeclarationBody)
 {
-	CreateDeclaration(); ASSERT_NE(nullptr, declaredBody);
-	const HWND retained = declaredBody->Window();
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration());
+	ASSERT_NE(nullptr, declaredBody);
+	const auto retained = declaredBody->Window();
 	declaredBody->SetVisible(true); DispatchTreeMessages();
 	auto initial = declarations->PrepareBinding(Identity(1), { { L"test.tree", provider } });
 	ASSERT_NE(nullptr, initial); ASSERT_TRUE(initial->Commit());
 	EXPECT_TRUE(runtime->Calls().empty());
 	ASSERT_TRUE(initial->Pump()); DispatchTreeMessages();
 	ASSERT_EQ(1U, runtime->Calls().size());
-	const HWND firstTree = ::FindWindowExW(retained, nullptr, L"SakuraSenpTreeView", nullptr);
+	const auto firstTree = ::FindWindowExW(retained, nullptr, L"SakuraSenpTreeView", nullptr);
 	ASSERT_NE(nullptr, firstTree);
 	EXPECT_FALSE(declarations->PrepareBinding(Identity(1), { { L"test.tree", provider } }));
 	auto newerRuntime = std::make_shared<NativeTreeRuntime>();
@@ -642,7 +749,7 @@ TEST_F(SenpDeclaredTreeViewsTest, RuntimeReplacementDefersNativeSwapAndRetainsDe
 	EXPECT_EQ(retained, declaredBody->Window()); EXPECT_FALSE(::IsWindow(firstTree));
 	EXPECT_TRUE(provider->Model().IsClosed()); EXPECT_EQ(1U, runtime->Cancelled().size());
 	EXPECT_EQ(1U, newerRuntime->Calls().size());
-	const HWND secondTree = ::FindWindowExW(retained, nullptr, L"SakuraSenpTreeView", nullptr);
+	const auto secondTree = ::FindWindowExW(retained, nullptr, L"SakuraSenpTreeView", nullptr);
 	ASSERT_NE(nullptr, secondTree);
 	replacement->Close();
 	EXPECT_TRUE(::IsWindow(secondTree));
@@ -655,7 +762,8 @@ TEST_F(SenpDeclaredTreeViewsTest, RuntimeReplacementDefersNativeSwapAndRetainsDe
 
 TEST_F(SenpDeclaredTreeViewsTest, LosingPreparedCandidateCannotCloseWinningRuntime)
 {
-	CreateDeclaration(); ASSERT_NE(nullptr, declaredBody);
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration());
+	ASSERT_NE(nullptr, declaredBody);
 	declaredBody->SetVisible(true); DispatchTreeMessages();
 	auto winner = declarations->PrepareBinding(Identity(1), { { L"test.tree", provider } });
 	ASSERT_NE(nullptr, winner);
@@ -664,7 +772,7 @@ TEST_F(SenpDeclaredTreeViewsTest, LosingPreparedCandidateCannotCloseWinningRunti
 	auto loser = declarations->PrepareBinding(Identity(2), { { L"test.tree", losingProvider } });
 	ASSERT_NE(nullptr, loser); ASSERT_TRUE(loser->CanCommit());
 	ASSERT_TRUE(winner->Commit()); ASSERT_TRUE(winner->Pump()); DispatchTreeMessages();
-	const HWND winningTree = ::FindWindowExW(declaredBody->Window(), nullptr, L"SakuraSenpTreeView", nullptr);
+	const auto winningTree = ::FindWindowExW(declaredBody->Window(), nullptr, L"SakuraSenpTreeView", nullptr);
 	ASSERT_NE(nullptr, winningTree);
 	EXPECT_FALSE(loser->CanCommit()); EXPECT_FALSE(loser->Commit());
 	loser->Close();
@@ -674,10 +782,74 @@ TEST_F(SenpDeclaredTreeViewsTest, LosingPreparedCandidateCannotCloseWinningRunti
 	EXPECT_EQ(1U, runtime->Calls().size());
 }
 
+TEST_F(SenpDeclaredTreeViewsTest, FailedPreparedNativeTreeCannotPoisonTheCurrentBinding)
+{
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration());
+	declaredBody->SetVisible(true);
+	DispatchTreeMessages();
+	auto current = declarations->PrepareBinding(Identity(1), { { L"test.tree", provider } });
+	ASSERT_NE(nullptr, current);
+	ASSERT_TRUE(current->Commit());
+	ASSERT_TRUE(current->Pump());
+	DispatchTreeMessages();
+	const auto window = declaredBody->Window();
+	const auto retained = ::FindWindowExW(window, nullptr, L"SakuraSenpTreeView", nullptr);
+	ASSERT_NE(nullptr, retained);
+
+	auto nextRuntime = std::make_shared<NativeTreeRuntime>();
+	auto nextProvider = std::make_shared<SenpTreeProvider>(SenpTreeProviderOptions{ L"test.tree", { 2, 2, 3 }, {}, nextRuntime });
+	auto candidate = declarations->PrepareBinding(Identity(2), { { L"test.tree", nextProvider } });
+	ASSERT_NE(nullptr, candidate);
+	ASSERT_TRUE(candidate->CanCommit());
+	auto pending = ::FindWindowExW(window, nullptr, L"SakuraSenpTreeView", nullptr);
+	if (pending == retained) pending = ::FindWindowExW(window, retained, L"SakuraSenpTreeView", nullptr);
+	ASSERT_NE(nullptr, pending);
+	ASSERT_TRUE(::DestroyWindow(pending));
+	EXPECT_FALSE(candidate->CanCommit());
+	EXPECT_FALSE(candidate->Commit());
+	candidate->Close();
+	EXPECT_TRUE(nextProvider->Model().IsClosed());
+	EXPECT_TRUE(nextRuntime->Calls().empty());
+	EXPECT_TRUE(declarations->IsUsable());
+	EXPECT_TRUE(current->Pump());
+	EXPECT_TRUE(::IsWindow(retained));
+	EXPECT_FALSE(provider->Model().IsClosed());
+	EXPECT_TRUE(runtime->Cancelled().empty());
+	EXPECT_EQ(1u, runtime->Calls().size());
+}
+
+TEST_F(SenpDeclaredTreeViewsTest, ReentrantPumpCannotReplaceTheActivationBeingProjected)
+{
+	int diagnostics{};
+	declarations = CSenpDeclaredTreeViews::Create(L"sakura-github-actions", {
+		{ "first.tree", "test.container", "First", 0, true, true, "senp.tree" },
+		{ "second.tree", "test.container", "Second", 1, true, true, "senp.tree" },
+	}, [](std::wstring_view, bool) { return SenpExtensionActivationState::Preparing; }, [&] {
+		++diagnostics;
+		EXPECT_FALSE(declarations->Pump(SenpExtensionActivationState::Failed));
+		return SenpGitHubCliDiagnostic::None;
+	});
+	ASSERT_NE(nullptr, declarations);
+	declaredBody = declarations->CreateBody(L"first.tree", { left, {}, {} });
+	auto second = declarations->CreateBody(L"second.tree", { right, {}, {} });
+	ASSERT_NE(nullptr, declaredBody);
+	ASSERT_NE(nullptr, second);
+	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
+	EXPECT_EQ(2, diagnostics);
+	const auto expected = std::wstring(LS(STR_WORKBENCH_VIEW_UNSUPPORTED));
+	EXPECT_EQ(expected, Status());
+	wchar_t label[512]{};
+	::GetWindowTextW(::GetDlgItem(second->Window(), 1), label, _countof(label));
+	EXPECT_EQ(expected, label);
+	EXPECT_FALSE(::GetWindowLongPtrW(::GetDlgItem(second->Window(), 2), GWL_STYLE) & WS_VISIBLE);
+	EXPECT_TRUE(::GetWindowLongPtrW(::GetDlgItem(second->Window(), 3), GWL_STYLE) & WS_VISIBLE);
+}
+
 TEST_F(SenpDeclaredTreeViewsTest, PreparedAndRefreshedRowsShowSelectedLanguageFailureText)
 {
 	tests1::ScopedLanguageSelection restoreLanguage;
-	CreateDeclaration(); ASSERT_NE(nullptr, declaredBody);
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration());
+	ASSERT_NE(nullptr, declaredBody);
 	declaredBody->SetVisible(true); DispatchTreeMessages();
 	BindVisual();
 	const auto lastRow = [&] {
@@ -722,15 +894,18 @@ TEST_F(SenpDeclaredTreeViewsTest, DISABLED_VisualCaptureProbe)
 	wchar_t enabled[2]{};
 	if (::GetEnvironmentVariableW(L"SAKURA_SENP_VIEW_PROBE", enabled, 2) != 1 || enabled[0] != L'1')
 		GTEST_SKIP() << "Use tools/verify-senp-view-rendering.ps1 -ProbeSet DeclaredTreeViews";
-	CreateDeclaration(L"sakura-github-actions", [this] { return probeDiagnostic; }); ASSERT_NE(nullptr, declaredBody);
+	ASSERT_NO_FATAL_FAILURE(CreateDeclaration(L"sakura-github-actions", [this] { return probeDiagnostic; }));
+	ASSERT_NE(nullptr, declarations);
+	ASSERT_NE(nullptr, declaredBody);
 	::SetWindowTextW(window, L"SENP declared TreeView verification");
 	declaredBody->SetVisible(true); DispatchTreeMessages();
+	::tests1::MessageDeadline deadline(120000);
+	ASSERT_TRUE(deadline.Valid());
 	ASSERT_TRUE(::SetWindowSubclass(window, DeclarationProbe, 297, reinterpret_cast<DWORD_PTR>(this)));
-	const auto deadline = ::GetTickCount64() + 120000;
-	while (!probeDone && ::GetTickCount64() < deadline && declarations->IsUsable()) {
-		(void)::MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE); DispatchTreeMessages();
+	while (!probeDone && declarations->IsUsable() && deadline.Wait(50)) {
+		DispatchTreeMessages();
 	}
-	::RemoveWindowSubclass(window, DeclarationProbe, 297);
+	EXPECT_TRUE(::RemoveWindowSubclass(window, DeclarationProbe, 297));
 	EXPECT_TRUE(probeDone); EXPECT_TRUE(declarations->IsUsable());
 }
 

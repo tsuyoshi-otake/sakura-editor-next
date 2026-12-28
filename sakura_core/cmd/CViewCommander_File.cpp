@@ -18,7 +18,9 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
 #include "CViewCommander.h"
+#include "cxx/WindowMessage.hpp"
 #include "CViewCommander_inline.h"
 
 #include <Shlwapi.h>
@@ -103,12 +105,12 @@ CViewCommander::FileOpenResult CViewCommander::Command_FILEOPEN( const WCHAR* fi
 			WCHAR szDir[_MAX_DIR];
 			WCHAR szName[_MAX_FNAME];
 			WCHAR szExt  [_MAX_EXT];
-			my_splitpath_t(defName.c_str(), szPath, szDir, szName, szExt);
+			my_splitpath_w(defName.c_str(), szPath, szDir, szName, szExt);
 			wcscat(szPath, szDir);
 			if( 0 == wmemicmp(defName.c_str(), szPath) ){
 				// defNameはフォルダー名だった
 			}else{
-				CFilePath path = defName.c_str();
+				CFilePath path(defName.c_str());
 				if( 0 == wmemicmp(path.GetDirPath().c_str(), szPath) ){
 					// フォルダー名までは実在している
 					sLoadInfo.cFilePath = defName.c_str();
@@ -116,23 +118,20 @@ CViewCommander::FileOpenResult CViewCommander::Command_FILEOPEN( const WCHAR* fi
 			}
 		}
 		bool bDlgResult = GetDocument()->m_cDocFileOperation.OpenFileDialog(
-			CEditWnd::getInstance()->GetHwnd(),	//[in]  オーナーウィンドウ
 			defName.length()==0 ? nullptr : defName.c_str(),	//[in]  フォルダー
 			&sLoadInfo,							//[out] ロード情報受け取り
 			files								//[out] ファイル名
 		);
 		if (!bDlgResult) return FileOpenResult::Cancelled;
 		if (files.empty()) return FileOpenResult::Failed;
+		const auto& frame = m_pCommanderView->Frame();
 
-		for(size_t i = 0; i < files.size(); i++ ){
-			if (files[i].length() >= _MAX_PATH){
-				ErrorMessage(
-					CEditWnd::getInstance()->GetHwnd(),
-					LS(STR_ERR_FILEPATH_TOO_LONG),
-					files[i].c_str()
-				);
-				return FileOpenResult::Failed;
-			}
+		const auto oversized = std::find_if(files.begin(), files.end(), [](const auto& path) {
+			return path.length() >= _MAX_PATH;
+		});
+		if (oversized != files.end()) {
+			ErrorMessage(frame.GetHwnd(), LS(STR_ERR_FILEPATH_TOO_LONG), oversized->c_str());
+			return FileOpenResult::Failed;
 		}
 		sLoadInfo.cFilePath = files[0].c_str();
 		// 他のファイルは新規ウィンドウ
@@ -142,7 +141,7 @@ CViewCommander::FileOpenResult CViewCommander::Command_FILEOPEN( const WCHAR* fi
 			sFilesLoadInfo.cFilePath = files[i].c_str();
 			if (!CControlTray::OpenNewEditor(
 				G_AppInstance(),
-				CEditWnd::getInstance()->GetHwnd(),
+				frame.GetHwnd(),
 				sFilesLoadInfo,
 				nullptr,
 				true
@@ -180,17 +179,10 @@ bool CViewCommander::Command_FILESAVE( bool warnbeep, bool askname )
 	}
 
 	//セーブ情報
-	SSaveInfo sSaveInfo;
-	pcDoc->GetSaveInfo(&sSaveInfo);
-	sSaveInfo.cEol = EEolType::none; //改行コード無変換
-	sSaveInfo.bOverwriteMode = true; //上書き要求
+	auto sSaveInfo = pcDoc->SaveRequest(SSaveInfo::Target::Overwrite);
 
 	//上書き処理
-	if(!warnbeep)CEditApp::getInstance()->m_cSoundSet.MuteOn();
-	bool bRet = pcDoc->m_cDocFileOperation.DoSaveFlow(&sSaveInfo);
-	if(!warnbeep)CEditApp::getInstance()->m_cSoundSet.MuteOff();
-
-	return bRet;
+	return pcDoc->m_cDocFileOperation.DoSaveFlow(&sSaveInfo, !warnbeep);
 }
 
 /* 名前を付けて保存ダイアログ */
@@ -236,11 +228,10 @@ void CViewCommander::Command_FILECLOSE( void )
 /*! @brief 閉じて開く
 
 	@date 2003.03.30 genta 開くダイアログでキャンセルしたとき元のファイルが残るように。
-				ついでにFILEOPENと同じように引数を追加しておく
 */
-void CViewCommander::Command_FILECLOSE_OPEN( LPCWSTR filename, ECodeType nCharCode, bool bViewMode )
+void CViewCommander::Command_FILECLOSE_OPEN()
 {
-	(void)GetDocument()->m_cDocFileOperation.FileCloseOpen( SLoadInfo(filename, nCharCode, bViewMode) );
+	(void)GetDocument()->m_cDocFileOperation.FileCloseOpen( SLoadInfo(nullptr, CODE_AUTODETECT, false) );
 }
 
 //! ファイルの再オープン
@@ -333,8 +324,7 @@ BOOL CViewCommander::Command_OPEN_CCPP( BOOL bCheckOnly, BOOL bBeepWhenMiss )
 /* Oracle SQL*Plusをアクティブ表示 */
 void CViewCommander::Command_ACTIVATE_SQLPLUS( void )
 {
-	HWND		hwndSQLPLUS;
-	hwndSQLPLUS = ::FindWindow( L"SqlplusWClass", L"Oracle SQL*Plus" );
+	const auto hwndSQLPLUS = ::FindWindow( L"SqlplusWClass", L"Oracle SQL*Plus" );
 	if( nullptr == hwndSQLPLUS ){
 		ErrorMessage( m_pCommanderView->GetHwnd(), LS( STR_SQLERR_ACTV_BUT_NOT_RUN ) );	//"Oracle SQL*Plusをアクティブ表示します。\n\n\nOracle SQL*Plusが起動されていません。\n"
 		return;
@@ -350,20 +340,15 @@ void CViewCommander::Command_PLSQL_COMPILE_ON_SQLPLUS( void )
 {
 //	HGLOBAL		hgClip;
 //	char*		pszClip;
-	HWND		hwndSQLPLUS;
-	int			nRet;
-	BOOL		nBool;
-	WCHAR		szPath[MAX_PATH + 2];
-	BOOL		bResult;
 
-	hwndSQLPLUS = ::FindWindow( L"SqlplusWClass", L"Oracle SQL*Plus" );
+	const auto hwndSQLPLUS = ::FindWindow( L"SqlplusWClass", L"Oracle SQL*Plus" );
 	if( nullptr == hwndSQLPLUS ){
 		ErrorMessage( m_pCommanderView->GetHwnd(), LS( STR_SQLERR_EXEC_BUT_NOT_RUN ) );	//"Oracle SQL*Plusで実行します。\n\n\nOracle SQL*Plusが起動されていません。\n"
 		return;
 	}
 	/* テキストが変更されている場合 */
 	if( GetDocument()->m_cDocEditor.IsModified() ){
-		nRet = ::MYMESSAGEBOX(
+		const int nRet = ::MYMESSAGEBOX(
 			m_pCommanderView->GetHwnd(),
 			MB_YESNOCANCEL | MB_ICONEXCLAMATION,
 			GSTR_APPNAME,
@@ -371,7 +356,8 @@ void CViewCommander::Command_PLSQL_COMPILE_ON_SQLPLUS( void )
 			GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ? GetDocument()->m_cDocFile.GetFilePath() : LS(STR_NO_TITLE1)
 		);
 		switch( nRet ){
-		case IDYES:
+		case IDYES: {
+			BOOL nBool;
 			if( GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
 				//nBool = HandleCommand( F_FILESAVE, true, 0, 0, 0, 0 );
 				nBool = Command_FILESAVE();
@@ -383,6 +369,7 @@ void CViewCommander::Command_PLSQL_COMPILE_ON_SQLPLUS( void )
 				return;
 			}
 			break;
+		}
 		case IDNO:
 			return;
 		case IDCANCEL:
@@ -393,7 +380,8 @@ void CViewCommander::Command_PLSQL_COMPILE_ON_SQLPLUS( void )
 	if( GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
 		/* ファイルパスに空白が含まれている場合はダブルクォーテーションで囲む */
 		//	2003.10.20 MIK コード簡略化
-		if( wcschr( GetDocument()->m_cDocFile.GetFilePath(), WCODE::SPACE ) ? TRUE : FALSE ){
+		WCHAR szPath[MAX_PATH + 6];
+		if (wcschr(GetDocument()->m_cDocFile.GetFilePath(), WCODE::SPACE)) {
 			auto_sprintf( szPath, L"@\"%s\"\r\n", GetDocument()->m_cDocFile.GetFilePath() );
 		}else{
 			auto_sprintf( szPath, L"@%s\r\n", GetDocument()->m_cDocFile.GetFilePath() );
@@ -407,7 +395,7 @@ void CViewCommander::Command_PLSQL_COMPILE_ON_SQLPLUS( void )
 
 		/* Oracle SQL*Plusにペーストのコマンドを送る */
 		DWORD_PTR	dwResult;
-		bResult = (BOOL)::SendMessageTimeoutW(
+		const auto bResult = ::SendMessageTimeoutW(
 			hwndSQLPLUS,
 			WM_COMMAND,
 			MAKELONG( 201, 0 ),
@@ -496,18 +484,18 @@ void CViewCommander::Command_PROPERTY_FILE( void )
 	}
 #endif
 
-	CDlgProperty	cDlgProperty;
+	CDlgProperty cDlgProperty(*GetDocument());
 //	cDlgProperty.Create( G_AppInstance(), m_pCommanderView->GetHwnd(), GetDocument() );
-	cDlgProperty.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)GetDocument() );
+	cDlgProperty.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd());
 	return;
 }
 
 void CViewCommander::Command_PROFILEMGR( void )
 {
 	CDlgProfileMgr profMgr;
-	if( profMgr.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), 0 ) ){
+	if( profMgr.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd()) ){
 		WCHAR szOpt[MAX_PATH+10];
-		auto_sprintf( szOpt, L"-PROF=\"%s\"", profMgr.m_strProfileName.c_str() );
+		auto_sprintf( szOpt, L"-PROF=\"%s\"", profMgr.SelectedName() );
 		SLoadInfo sLoadInfo;
 		sLoadInfo.cFilePath = L"";
 		sLoadInfo.eCharCode = CODE_DEFAULT;
@@ -758,14 +746,7 @@ BOOL CViewCommander::Command_PUTFILE(
 		}
 	}
 	else {	/* ファイル全体を出力 */
-		HWND		hwndProgress;
-		CEditWnd*	pCEditWnd = GetEditWindow();
-
-		if( nullptr != pCEditWnd ){
-			hwndProgress = pCEditWnd->m_cStatusBar.GetProgressHwnd();
-		}else{
-			hwndProgress = nullptr;
-		}
+		const auto hwndProgress = GetEditWindow()->m_cStatusBar.GetProgressHwnd();
 		if( nullptr != hwndProgress ){
 			::ShowWindow( hwndProgress, SW_SHOW );
 		}
@@ -805,13 +786,11 @@ BOOL CViewCommander::Command_PUTFILE(
 */
 BOOL CViewCommander::Command_INSFILE( LPCWSTR filename, ECodeType nCharCode, [[maybe_unused]] int nFlgOpt )
 {
-	CFileLoad	cfl(m_pCommanderView->m_pTypeData->m_encoding);
+	CFileLoad	cfl(m_pCommanderView->m_pTypeData->Encoding());
 	CEol cEol;
 	int			nLineNum = 0;
 
-	CDlgCancel*	pcDlgCancel = nullptr;
-	HWND		hwndCancel = nullptr;
-	HWND		hwndProgress = nullptr;
+	std::unique_ptr<CDlgCancel> pcDlgCancel;
 	int			nOldPercent = -1;
 	BOOL		bResult = TRUE;
 
@@ -834,7 +813,7 @@ BOOL CViewCommander::Command_INSFILE( LPCWSTR filename, ECodeType nCharCode, [[m
 		EditInfo    fi;
 		const CMRUFile  cMRU;
 		if ( cMRU.GetEditInfo( filename, &fi ) ){
-				nSaveCharCode = fi.m_nCharCode;
+				nSaveCharCode = fi.Encoding();
 		} else {
 			nSaveCharCode = GetDocument()->GetDocumentEncoding();
 		}
@@ -855,9 +834,9 @@ BOOL CViewCommander::Command_INSFILE( LPCWSTR filename, ECodeType nCharCode, [[m
 
 		/* ファイルサイズが65KBを越えたら進捗ダイアログ表示 */
 		if ( 0x10000 < cfl.GetFileSize() ) {
-			pcDlgCancel = new CDlgCancel;
-			if( nullptr != ( hwndCancel = pcDlgCancel->DoModeless( ::GetModuleHandle( nullptr ), nullptr, IDD_OPERATIONRUNNING ) ) ){
-				hwndProgress = ::GetDlgItem( hwndCancel, IDC_PROGRESS );
+			pcDlgCancel = std::make_unique<CDlgCancel>();
+			if (const auto dialog = pcDlgCancel->DoModeless(::GetModuleHandle(nullptr), nullptr, IDD_OPERATIONRUNNING)) {
+				const auto hwndProgress = ::GetDlgItem(dialog, IDC_PROGRESS);
 				ApiWrap::Progress_SetRange( hwndProgress, 0, 101 );
 				ApiWrap::Progress_SetPos( hwndProgress, 0);
 			}
@@ -872,7 +851,7 @@ BOOL CViewCommander::Command_INSFILE( LPCWSTR filename, ECodeType nCharCode, [[m
 			int			nLineLen = cBuf.GetStringLength();
 
 			++nLineNum;
-			Command_INSTEXT( false, pLine, CLogicInt(nLineLen), true);
+			Command_INSTEXT(false, { pLine, CLogicInt(nLineLen) });
 
 			/* 進捗ダイアログ有無 */
 			if( nullptr == pcDlgCancel ){
@@ -887,10 +866,14 @@ BOOL CViewCommander::Command_INSFILE( LPCWSTR filename, ECodeType nCharCode, [[m
 				break;
 			}
 			if( 0 == ( nLineNum & 0xFF ) ){
-				if( nOldPercent != cfl.GetPercent() ){
-					ApiWrap::Progress_SetPos( hwndProgress, cfl.GetPercent() + 1 );
-					ApiWrap::Progress_SetPos( hwndProgress, cfl.GetPercent() );
-					nOldPercent = cfl.GetPercent();
+				const int percent = cfl.GetPercent();
+				if (nOldPercent != percent) {
+					// BlockingHook pumps messages. Borrow the child again after dispatch.
+					if (const auto progress = ::GetDlgItem(pcDlgCancel->GetHwnd(), IDC_PROGRESS)) {
+						ApiWrap::Progress_SetPos(progress, percent + 1);
+						ApiWrap::Progress_SetPos(progress, percent);
+					}
+					nOldPercent = percent;
 				}
 				m_pCommanderView->Redraw();
 			}
@@ -907,7 +890,7 @@ BOOL CViewCommander::Command_INSFILE( LPCWSTR filename, ECodeType nCharCode, [[m
 		bResult = FALSE;
 	} // 例外処理終わり
 
-	delete pcDlgCancel;
+	pcDlgCancel.reset();
 
 	if (bBeforeTextSelected){	// 挿入された部分を選択状態に
 		m_pCommanderView->GetSelectionInfo().SetSelectArea(

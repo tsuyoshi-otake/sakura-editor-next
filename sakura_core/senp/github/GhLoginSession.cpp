@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "senp/github/GhLoginSession.h"
 
 #include "platform/process/WindowsExecutableResolver.h"
@@ -78,6 +79,17 @@ std::wstring StorageNotice(const GhAccountIdentity& account)
 
 class CGhLoginSession::State final {
 private:
+	// The owner can be disconnected, closed or superseded while a tool or a
+	// connection check runs outside the lock. Check the same ticket before
+	// accepting output, starting verification and publishing a terminal.
+	[[nodiscard]] std::optional<GhLoginTerminal> RejectionLocked(
+		std::uint64_t operation, std::uint64_t generation) const noexcept
+	{
+		if (closed) return GhLoginTerminal::Closed;
+		if (activeOperation != operation || epoch != generation) return GhLoginTerminal::Stale;
+		return std::nullopt;
+	}
+
 	std::mutex mutex;
 	GhLoginPhase phase{ GhLoginPhase::Idle };
 	std::optional<GhLoginTerminal> terminal;
@@ -103,8 +115,8 @@ public:
 		const auto state = m_state.lock();
 		if (!state) return false;
 		std::scoped_lock lock(state->mutex);
-		if (state->closed || state->activeOperation != m_operation || state->epoch != m_epoch
-			|| state->output.size() + bytes.size() > kLoginOutputBytes) return false;
+		if (state->RejectionLocked(m_operation, m_epoch)
+			|| bytes.size() > kLoginOutputBytes - state->output.size()) return false;
 		state->output.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 		return true;
 	}
@@ -131,7 +143,7 @@ CGhLoginSession::~CGhLoginSession()
 }
 
 GhLoginTerminal CGhLoginSession::Run(const GhToolProbe& probe, std::wstring hostname, HANDLE stop)
-try {
+{
 	if (!m_platform || probe.Status() == GhToolAvailability::NotInstalled
 		|| probe.Status() == GhToolAvailability::UntrustedExecutable) {
 		return GhLoginTerminal::ToolUnavailable;
@@ -143,67 +155,64 @@ try {
 		|| !platform::IsAbsoluteWindowsPath(m_configurationDirectory) || !IsHostname(hostname)) {
 		return GhLoginTerminal::InvalidRequest;
 	}
+	const auto state = m_state;
+	const auto tool = m_platform;
+	auto& lifecycle = m_lifecycle;
 	std::uint64_t operation{}, epoch{};
 	{
-		std::scoped_lock lock(m_state->mutex);
-		if (m_state->closed) return GhLoginTerminal::Closed;
-		if (m_state->activeOperation != 0 || m_state->nextOperation == std::numeric_limits<std::uint64_t>::max()) {
+		std::scoped_lock lock(state->mutex);
+		if (state->closed) return GhLoginTerminal::Closed;
+		if (state->activeOperation != 0 || state->nextOperation == std::numeric_limits<std::uint64_t>::max()) {
 			return GhLoginTerminal::InvalidRequest;
 		}
-		operation = m_state->nextOperation++;
-		epoch = m_state->epoch;
-		m_state->activeOperation = operation;
-		m_state->phase = GhLoginPhase::SigningIn;
-		m_state->terminal.reset();
-		m_state->output.clear();
-		m_state->storageNotice.clear();
+		operation = state->nextOperation++;
+		epoch = state->epoch;
+		state->activeOperation = operation;
+		state->phase = GhLoginPhase::SigningIn;
+		state->terminal.reset();
+		state->output.clear();
+		state->storageNotice.clear();
 	}
-	auto observer = std::make_shared<LoginOutputObserver>(m_state, operation, epoch);
-	const std::vector<std::pair<std::wstring, std::wstring>> overrides{
-		{ L"GH_CONFIG_DIR", m_configurationDirectory }, { L"GH_NO_UPDATE_NOTIFIER", L"1" },
-		{ L"GH_SPINNER_DISABLED", L"1" } };
-	GhProcessInvocation invocation(probe.ExecutablePath(), m_workingDirectory,
-		{ L"auth", L"login", L"--hostname", hostname, L"--web", L"--skip-ssh-key" },
-		overrides, GhAmbientEnvironmentRemovalsExcept(overrides), kLoginTimeoutMilliseconds,
-		kLoginOutputBytes, kLoginErrorBytes, observer);
-	const auto outcome = m_platform->Run(invocation, stop);
-	auto terminal = OutcomeTerminal(outcome.Status());
-	if (terminal == GhLoginTerminal::Succeeded) {
-		{
-			std::scoped_lock lock(m_state->mutex);
-			if (m_state->closed || m_state->activeOperation != operation || m_state->epoch != epoch) {
-				return m_state->closed ? GhLoginTerminal::Closed : GhLoginTerminal::Stale;
+	std::wstring notice;
+	const auto terminal = platform::foundation::CallbackBoundary::Invoke([&] {
+		auto observer = std::make_shared<LoginOutputObserver>(state, operation, epoch);
+		const std::vector<std::pair<std::wstring, std::wstring>> overrides{
+			{ L"GH_CONFIG_DIR", m_configurationDirectory }, { L"GH_NO_UPDATE_NOTIFIER", L"1" },
+			{ L"GH_SPINNER_DISABLED", L"1" } };
+		GhProcessInvocation invocation(probe.ExecutablePath(), m_workingDirectory,
+			{ L"auth", L"login", L"--hostname", hostname, L"--web", L"--skip-ssh-key" },
+			overrides, GhAmbientEnvironmentRemovalsExcept(overrides), kLoginTimeoutMilliseconds,
+			kLoginOutputBytes, kLoginErrorBytes, observer);
+		const auto outcome = tool->Run(invocation, stop);
+		auto outcomeStatus = OutcomeTerminal(outcome.Status());
+		if (outcomeStatus == GhLoginTerminal::Succeeded) {
+			{
+				std::scoped_lock lock(state->mutex);
+				if (const auto rejected = state->RejectionLocked(operation, epoch)) return *rejected;
+			}
+			auto attempt = lifecycle.Begin(hostname, std::nullopt);
+			if (!attempt) {
+				outcomeStatus = GhLoginTerminal::Stale;
+			} else {
+				outcomeStatus = ConnectionTerminal(lifecycle.Complete(std::move(*attempt), probe, stop).Terminal());
 			}
 		}
-		auto attempt = m_lifecycle.Begin(hostname, std::nullopt);
-		if (!attempt) {
-			terminal = GhLoginTerminal::Stale;
-		} else {
-			terminal = ConnectionTerminal(m_lifecycle.Complete(std::move(*attempt), probe, stop).Terminal());
+		if (outcomeStatus == GhLoginTerminal::Succeeded) {
+			const auto connected = lifecycle.Snapshot();
+			if (connected.Account()) notice = StorageNotice(*connected.Account());
 		}
-	}
-	{
-		std::scoped_lock lock(m_state->mutex);
-		if (m_state->closed || m_state->activeOperation != operation || m_state->epoch != epoch) {
-			return m_state->closed ? GhLoginTerminal::Closed : GhLoginTerminal::Stale;
-		}
-		m_state->activeOperation = 0;
-		m_state->terminal = terminal;
-		m_state->phase = PhaseFor(terminal);
-		if (terminal == GhLoginTerminal::Succeeded) {
-			const auto connected = m_lifecycle.Snapshot();
-			if (connected.Account()) m_state->storageNotice = StorageNotice(*connected.Account());
-		}
-	}
+		return outcomeStatus;
+	}, []() noexcept { return GhLoginTerminal::Failed; });
+
+	// A late exception belongs to its original attempt. Disconnect, Close or
+	// a newer login may already have replaced the visible operation.
+	std::scoped_lock lock(state->mutex);
+	if (const auto rejected = state->RejectionLocked(operation, epoch)) return *rejected;
+	state->activeOperation = 0;
+	state->terminal = terminal;
+	state->phase = PhaseFor(terminal);
+	state->storageNotice = std::move(notice);
 	return terminal;
-} catch (...) {
-	std::scoped_lock lock(m_state->mutex);
-	if (!m_state->closed) {
-		m_state->activeOperation = 0;
-		m_state->phase = GhLoginPhase::Failed;
-		m_state->terminal = GhLoginTerminal::Failed;
-	}
-	return m_state->closed ? GhLoginTerminal::Closed : GhLoginTerminal::Failed;
 }
 
 GhLoginSnapshot CGhLoginSession::Snapshot()

@@ -10,16 +10,7 @@
 
 namespace {
 
-struct RtlOsVersionInfoW {
-	ULONG dwOSVersionInfoSize;
-	ULONG dwMajorVersion;
-	ULONG dwMinorVersion;
-	ULONG dwBuildNumber;
-	ULONG dwPlatformId;
-	WCHAR szCSDVersion[128];
-};
-
-using RtlGetVersionProc = LONG (WINAPI*)(RtlOsVersionInfoW*);
+using RtlGetVersionProc = LONG (WINAPI*)(OSVERSIONINFOW*);
 
 constexpr std::size_t kDosHeaderSize = 64;
 constexpr std::size_t kELfanewOffset = 0x3c;
@@ -124,7 +115,7 @@ WindowsBuildResult QueryWindowsBuild() noexcept
 		return { WindowsBuildStatus::RtlGetVersionUnavailable };
 	}
 
-	RtlOsVersionInfoW version{};
+	OSVERSIONINFOW version{};
 	version.dwOSVersionInfoSize = sizeof(version);
 	const LONG status = rtlGetVersion(&version);
 	return EvaluateWindowsBuildQuery(

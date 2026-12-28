@@ -18,7 +18,11 @@ namespace {
 
 class JsoncParser final {
 public:
-	explicit JsoncParser(std::string_view input, bool strict = false) : m_input(input), m_strict(strict) {}
+	JsoncParser(std::string_view input, bool strict) : m_input(input), m_strict(strict)
+	{
+		// Keep positions relative to the original input, including its BOM.
+		if (!strict && input.starts_with("\xef\xbb\xbf")) m_position = 3;
+	}
 
 	std::optional<JsoncValue> ParseDocument()
 	{
@@ -26,6 +30,7 @@ public:
 		auto value = ParseValue(0);
 		if (!value || m_diagnostic) return std::nullopt;
 		SkipTrivia();
+		if (m_diagnostic) return std::nullopt;
 		if (m_position != m_input.size()) {
 			Fail(EJsoncDiagnosticCode::UnexpectedToken, "unexpected token after root value");
 			return std::nullopt;
@@ -41,7 +46,7 @@ private:
 
 	void Fail(EJsoncDiagnosticCode code, const char* message)
 	{
-		if (!m_diagnostic) m_diagnostic = JsoncDiagnostic { code, m_position, message };
+		if (!m_diagnostic) m_diagnostic.emplace(code, m_position, message);
 	}
 
 	bool Consume(char expected)
@@ -277,54 +282,59 @@ private:
 	std::optional<JsoncDiagnostic> m_diagnostic;
 };
 
-bool ValidateUtf8(std::string_view input, JsoncDiagnostic& diagnostic)
+std::optional<JsoncDiagnostic> ValidateUtf8(std::string_view input)
 {
 	for (std::size_t position = 0; position < input.size();) {
 		const auto offset = position;
 		const auto first = static_cast<unsigned char>(input[position++]);
 		if (first < 0x80U) continue;
-		std::size_t continuationCount = 0; std::uint32_t codePoint = 0; std::uint32_t minimum = 0;
+		const auto invalid = [offset](const char* message) {
+			return JsoncDiagnostic(EJsoncDiagnosticCode::InvalidUtf8, offset, message);
+		};
+		std::size_t continuationCount = 0;
+		std::uint32_t codePoint = 0;
+		std::uint32_t minimum = 0;
 		if (first >= 0xc2U && first <= 0xdfU) { continuationCount = 1; codePoint = first & 0x1fU; minimum = 0x80U; }
 		else if (first >= 0xe0U && first <= 0xefU) { continuationCount = 2; codePoint = first & 0x0fU; minimum = 0x800U; }
 		else if (first >= 0xf0U && first <= 0xf4U) { continuationCount = 3; codePoint = first & 0x07U; minimum = 0x10000U; }
-		else { diagnostic = { EJsoncDiagnosticCode::InvalidUtf8, offset, "invalid UTF-8 leading byte" }; return false; }
-		if (continuationCount > input.size() - position) { diagnostic = { EJsoncDiagnosticCode::InvalidUtf8, offset, "truncated UTF-8 sequence" }; return false; }
-		for (std::size_t index = 0; index < continuationCount; ++index) { const auto next = static_cast<unsigned char>(input[position++]); if ((next & 0xc0U) != 0x80U) { diagnostic = { EJsoncDiagnosticCode::InvalidUtf8, offset, "invalid UTF-8 continuation byte" }; return false; } codePoint = (codePoint << 6U) | (next & 0x3fU); }
-		if (codePoint < minimum || codePoint > 0x10ffffU || (codePoint >= 0xd800U && codePoint <= 0xdfffU)) { diagnostic = { EJsoncDiagnosticCode::InvalidUtf8, offset, "invalid UTF-8 code point" }; return false; }
+		else return invalid("invalid UTF-8 leading byte");
+		if (continuationCount > input.size() - position) return invalid("truncated UTF-8 sequence");
+		for (std::size_t index = 0; index < continuationCount; ++index) {
+			const auto next = static_cast<unsigned char>(input[position++]);
+			if ((next & 0xc0U) != 0x80U) return invalid("invalid UTF-8 continuation byte");
+			codePoint = (codePoint << 6U) | (next & 0x3fU);
+		}
+		if (codePoint < minimum || codePoint > 0x10ffffU || (codePoint >= 0xd800U && codePoint <= 0xdfffU)) {
+			return invalid("invalid UTF-8 code point");
+		}
 	}
-	return true;
+	return std::nullopt;
+}
+
+JsoncDocumentParseResult ParseInput(std::string_view utf8, bool strict)
+{
+	if (utf8.size() > CJsoncDocument::kMaximumInputBytes) {
+		return JsoncDocumentParseResult(JsoncDiagnostic(EJsoncDiagnosticCode::InputTooLarge, 0,
+			strict ? "JSON input exceeds the configured byte limit" : "JSONC input exceeds the configured byte limit"));
+	}
+	if (auto diagnostic = ValidateUtf8(utf8)) return JsoncDocumentParseResult(std::move(*diagnostic));
+	JsoncParser parser(utf8, strict);
+	if (auto value = parser.ParseDocument()) return JsoncDocumentParseResult(std::move(*value));
+	if (auto diagnostic = parser.TakeDiagnostic()) return JsoncDocumentParseResult(std::move(*diagnostic));
+	return JsoncDocumentParseResult(JsoncDiagnostic(EJsoncDiagnosticCode::UnexpectedToken, 0,
+		strict ? "JSON parsing failed" : "JSONC parsing failed"));
 }
 
 } // namespace
 
 JsoncDocumentParseResult CJsoncDocument::Parse(std::string_view utf8)
 {
-	if (utf8.size() > kMaximumInputBytes) return { std::nullopt, JsoncDiagnostic { EJsoncDiagnosticCode::InputTooLarge, 0, "JSONC input exceeds the configured byte limit" } };
-	JsoncDiagnostic utf8Diagnostic;
-	if (!ValidateUtf8(utf8, utf8Diagnostic)) return { std::nullopt, std::move(utf8Diagnostic) };
-	std::size_t byteOrderMarkBytes = 0;
-	if (utf8.size() >= 3 && static_cast<unsigned char>(utf8[0]) == 0xefU && static_cast<unsigned char>(utf8[1]) == 0xbbU && static_cast<unsigned char>(utf8[2]) == 0xbfU) {
-		byteOrderMarkBytes = 3;
-		utf8.remove_prefix(byteOrderMarkBytes);
-	}
-	JsoncParser parser(utf8);
-	auto value = parser.ParseDocument();
-	if (value) return { std::move(value), std::nullopt };
-	auto diagnostic = parser.TakeDiagnostic();
-	if (!diagnostic) diagnostic = JsoncDiagnostic { EJsoncDiagnosticCode::UnexpectedToken, 0, "JSONC parsing failed" };
-	diagnostic->byteOffset += byteOrderMarkBytes;
-	return { std::nullopt, std::move(diagnostic) };
+	return ParseInput(utf8, false);
 }
 
 JsoncDocumentParseResult CJsoncDocument::ParseStrict(std::string_view utf8)
 {
-	if (utf8.size() > kMaximumInputBytes) return { std::nullopt, JsoncDiagnostic { EJsoncDiagnosticCode::InputTooLarge, 0, "JSON input exceeds the configured byte limit" } };
-	JsoncDiagnostic utf8Diagnostic;
-	if (!ValidateUtf8(utf8, utf8Diagnostic)) return { std::nullopt, std::move(utf8Diagnostic) };
-	JsoncParser parser(utf8, true);
-	auto value = parser.ParseDocument();
-	if (value) return { std::move(value), std::nullopt };
-	return { std::nullopt, parser.TakeDiagnostic() };
+	return ParseInput(utf8, true);
 }
 
 } // namespace platform::serialization

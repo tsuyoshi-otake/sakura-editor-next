@@ -74,48 +74,15 @@ SSearchOption::SSearchOption() noexcept
 /*!
  * コンストラクタ(値指定)
  */
-SSearchOption::SSearchOption(
-	bool _bRegularExp,
-	bool _bLoHiCase,
-	bool _bWordOnly
-) noexcept
-	: bRegularExp(_bRegularExp)
-	, bLoHiCase(_bLoHiCase)
-	, bWordOnly(_bWordOnly)
+SSearchOption::SSearchOption(bool regularExpression, bool matchCase, bool wholeWords) noexcept
+	: m_regularExpression(regularExpression)
+	, m_matchCase(matchCase)
+	, m_wholeWords(wholeWords)
 {
 }
 
 //! リセットする(全部falseにする)
-void SSearchOption::Reset()
+void SSearchOption::Reset() noexcept
 {
-	bRegularExp = false;
-	bLoHiCase = false;
-	bWordOnly = false;
-}
-
-/*!
- * 同型との等価比較
- *
- * @param rhs 比較対象
- * @retval true 等しい
- * @retval false 等しくない
- */
-bool SSearchOption::operator == (const SSearchOption& rhs) const noexcept
-{
-	if (this == &rhs) return true;
-	return bRegularExp == rhs.bRegularExp
-		&& bLoHiCase == rhs.bLoHiCase
-		&& bWordOnly == rhs.bWordOnly;
-}
-
-/*!
- * 同型との否定の等価比較
- *
- * @param rhs 比較対象
- * @retval true 等しくない
- * @retval false 等しい
- */
-bool SSearchOption::operator != (const SSearchOption& rhs) const noexcept
-{
-	return !(*this == rhs);
+	*this = SSearchOption{};
 }

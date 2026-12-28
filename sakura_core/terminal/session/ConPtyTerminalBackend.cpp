@@ -1,6 +1,9 @@
 /*! @file */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "terminal/session/TerminalEnvironment.h"
+#include "terminal/session/TerminalIoWorker.h"
 #include "terminal/session/TerminalSession.h"
 
 #include <algorithm>
@@ -8,12 +11,12 @@
 #include <chrono>
 #include <cwchar>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -111,8 +114,8 @@ std::wstring QuoteWindowsArgument( const std::wstring& argument )
 
 std::vector<wchar_t> BuildCommandLine( const TerminalLaunchOptions& options )
 {
-	std::wstring commandLine = QuoteWindowsArgument(options.executablePath);
-	for( const auto& argument : options.arguments ) {
+	std::wstring commandLine = QuoteWindowsArgument(options.ExecutablePath());
+	for( const auto& argument : options.Arguments() ) {
 		commandLine.push_back(L' ');
 		commandLine.append(QuoteWindowsArgument(argument));
 	}
@@ -191,7 +194,8 @@ void RunJobNotificationWorker( HANDLE port, const TerminalJobProcessListener& li
 		}
 		if( key == kJobNotificationStopKey ) return;
 		if( key != kJobNotificationKey ) continue;
-		try {
+		// A hint consumer is advisory; it must not end membership observation.
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			TerminalJobProcessEvent event;
 			event.processId = static_cast<std::uint32_t>(reinterpret_cast<ULONG_PTR>(overlapped));
 			switch( message ) {
@@ -206,31 +210,34 @@ void RunJobNotificationWorker( HANDLE port, const TerminalJobProcessListener& li
 				event.kind = TerminalJobProcessEventKind::Exited;
 				break;
 			default:
-				continue;
+				return;
 			}
 			listener(event);
-		} catch( ... ) {
-			// A hint consumer is advisory; it must not end membership observation.
-		}
+		});
 	}
 }
 
-void JoinPseudoConsoleClose( std::thread& worker ) noexcept
-{
-	if( !worker.joinable() ) return;
-	// Closing pipe clients and the kill-on-close job happens before this join.
-	// It is therefore safe to wait indefinitely: an externally reported close
-	// result must not claim quiescence while ClosePseudoConsole is still live.
-	const auto handle = reinterpret_cast<HANDLE>(worker.native_handle());
-	::CancelSynchronousIo(handle);
-	try {
-		worker.join();
-	} catch( ... ) {
-		// std::thread::join has no recoverable failure for a joinable, non-self
-		// worker.  Detaching here would violate the backend's ownership contract.
-		std::terminate();
+// The port and its single consumer have one lifetime. Wake the blocking
+// dequeue before the jthread joins. Close the port if a stop packet fails.
+class JobNotificationPump final {
+public:
+	JobNotificationPump(UniqueHandle port, TerminalJobProcessListener listener)
+		: m_port(std::move(port))
+		, m_worker(RunJobNotificationWorker, m_port.Get(), std::move(listener))
+	{
 	}
-}
+
+	~JobNotificationPump()
+	{
+		if (!::PostQueuedCompletionStatus(m_port.Get(), 0, kJobNotificationStopKey, nullptr)) {
+			m_port.Reset();
+		}
+	}
+
+private:
+	UniqueHandle m_port;
+	std::jthread m_worker;
+};
 
 class ConPtyTerminalBackend final : public ITerminalBackend {
 public:
@@ -238,10 +245,10 @@ public:
 
 	TerminalStartResult Start( const TerminalLaunchOptions& options ) override
 	{
-		const std::lock_guard lock(m_mutex);
+		const std::lock_guard lock(m_child->mutex);
 		if( m_started || m_closed ) return StartFailure(ERROR_INVALID_STATE, L"ConPTY backend state");
-		if( options.initialSize.columns > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) ||
-			options.initialSize.rows > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) ) return StartFailure(ERROR_INVALID_PARAMETER, L"ConPTY dimensions");
+		if( options.InitialSize().Columns() > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) ||
+			options.InitialSize().Rows() > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) ) return StartFailure(ERROR_INVALID_PARAMETER, L"ConPTY dimensions");
 
 		UniqueHandle pseudoConsoleInput;
 		UniqueHandle clientInput;
@@ -265,7 +272,7 @@ public:
 		::SetHandleInformation(pseudoConsoleOutput.Get(), HANDLE_FLAG_INHERIT, 0);
 
 		HPCON rawPseudoConsole = nullptr;
-		const COORD dimensions = { static_cast<SHORT>(options.initialSize.columns), static_cast<SHORT>(options.initialSize.rows) };
+		const COORD dimensions = { static_cast<SHORT>(options.InitialSize().Columns()), static_cast<SHORT>(options.InitialSize().Rows()) };
 		const HRESULT pseudoConsoleResult = ::CreatePseudoConsole( dimensions, pseudoConsoleInput.Get(), pseudoConsoleOutput.Get(), 0, &rawPseudoConsole );
 		if( FAILED(pseudoConsoleResult) ) return StartFailure(HRESULT_CODE(pseudoConsoleResult), L"CreatePseudoConsole");
 		UniquePseudoConsole pseudoConsole(rawPseudoConsole);
@@ -302,7 +309,7 @@ public:
 		auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
 		if( !::InitializeProcThreadAttributeList(attributes, 2, 0, &attributeBytes) ) return StartFailure(::GetLastError(), L"Initialize process attribute list");
 		struct AttributeListGuard {
-			LPPROC_THREAD_ATTRIBUTE_LIST value;
+			const LPPROC_THREAD_ATTRIBUTE_LIST value;
 			~AttributeListGuard() { if( value ) ::DeleteProcThreadAttributeList(value); }
 		} attributeGuard{ attributes };
 		if( !::UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pseudoConsole.Get(), sizeof(HPCON), nullptr, nullptr) ) return StartFailure(::GetLastError(), L"Attach pseudoconsole attribute");
@@ -320,7 +327,6 @@ public:
 		startup.StartupInfo.hStdOutput = nullptr;
 		startup.StartupInfo.hStdError = nullptr;
 		startup.lpAttributeList = attributes;
-		PROCESS_INFORMATION processInfo{};
 		auto commandLine = BuildCommandLine(options);
 		auto environment = BuildTerminalEnvironmentBlock(options);
 		if( !environment.Succeeded() ) {
@@ -328,15 +334,14 @@ public:
 				? ERROR_BUFFER_OVERFLOW : ERROR_INVALID_DATA;
 			return StartFailure(error, L"Build terminal environment");
 		}
-		const DWORD creationFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-		const wchar_t* workingDirectory = options.workingDirectory.empty() ? nullptr : options.workingDirectory.c_str();
-		if( !::CreateProcessW(options.executablePath.c_str(), commandLine.data(), nullptr, nullptr, FALSE, creationFlags,
-			environment.block.data(), workingDirectory,
-			&startup.StartupInfo, &processInfo) ) return StartFailure(::GetLastError(), L"Create terminal process");
-		UniqueHandle process(processInfo.hProcess);
-		UniqueHandle primaryThread(processInfo.hThread);
+		const wchar_t* workingDirectory = options.WorkingDirectory().empty() ? nullptr : options.WorkingDirectory().c_str();
+		platform::process::ChildProcessLaunch child;
+		auto environmentBlock = std::move(environment).TakeBlock();
+		const auto launchError = child.Start(options.ExecutablePath().c_str(), commandLine.data(), startup,
+			CREATE_UNICODE_ENVIRONMENT, FALSE, workingDirectory, environmentBlock.data());
+		if( launchError != ERROR_SUCCESS ) return StartFailure(launchError, L"Create terminal process");
 		FILETIME creationTime{}, exitTime{}, kernelTime{}, userTime{};
-		if( !::GetProcessTimes(process.Get(), &creationTime, &exitTime, &kernelTime, &userTime) ) {
+		if( !::GetProcessTimes(child.Info().hProcess, &creationTime, &exitTime, &kernelTime, &userTime) ) {
 			return StartFailure(::GetLastError(), L"Query terminal process identity");
 		}
 		ULARGE_INTEGER creationValue{};
@@ -350,21 +355,16 @@ public:
 
 		m_input = std::move(clientInput);
 		m_output = std::move(clientOutput);
-		m_process = std::move(process);
-		m_job = std::move(job);
+		m_child->process = UniqueHandle(child.ReleaseProcess());
+		m_child->job = std::move(job);
 		m_pseudoConsole = std::move(pseudoConsole);
-		m_rootProcessIdentity = TerminalBackendProcessIdentity{
-			processInfo.dwProcessId, creationValue.QuadPart };
+		m_child->identity.emplace(child.Info().dwProcessId, creationValue.QuadPart);
 		if( jobNotificationPort ) {
-			try {
-				const HANDLE port = jobNotificationPort.Get();
-				m_jobNotificationWorker = std::thread([port, listener = m_jobProcessListener] {
-					RunJobNotificationWorker(port, listener);
-				});
-				m_jobNotificationPort = std::move(jobNotificationPort);
-			} catch( ... ) {
-				// No worker means no hints; the terminal itself is unaffected.
-			}
+			// No worker means no hints; the terminal itself is unaffected.
+			(void)platform::foundation::CallbackBoundary::Try([&] {
+				m_jobNotifications = std::make_unique<JobNotificationPump>(
+					std::move(jobNotificationPort), m_jobProcessListener);
+			});
 		}
 		m_started = true;
 		return TerminalStartResult::Success();
@@ -372,20 +372,16 @@ public:
 
 	void SetJobProcessListener( TerminalJobProcessListener listener ) noexcept override
 	{
-		const std::lock_guard lock(m_mutex);
+		const std::lock_guard lock(m_child->mutex);
 		if( m_started || m_closed ) return;
 		m_jobProcessListener = std::move(listener);
 	}
 
 	std::optional<TerminalBackendJobProcesses> ObserveJobProcesses() const noexcept override
 	{
-		UniqueHandle job;
-		{
-			const std::lock_guard lock(m_mutex);
-			job = DuplicateLocalHandle(m_job.Get());
-		}
+		const auto job = m_child->DuplicateJob();
 		if( !job ) return std::nullopt;
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<TerminalBackendJobProcesses> {
 			// JOBOBJECT_BASIC_PROCESS_ID_LIST ends in a one-element array; the
 			// ULONG_PTR storage keeps the header and the tail correctly aligned.
 			constexpr std::size_t headerWords =
@@ -412,27 +408,21 @@ public:
 				result.processes.push_back({ processId, FileTimeValue(creation), QueryProcessImageFileName(process.Get()) });
 			}
 			return result;
-		} catch( ... ) {
+		}, [&]() -> std::optional<TerminalBackendJobProcesses> {
 			return std::nullopt;
-		}
+		});
 	}
 
 	std::optional<TerminalBackendProcessIdentity> GetProcessIdentity() const noexcept override
 	{
-		const std::lock_guard lock(m_mutex);
-		return m_rootProcessIdentity && m_rootProcessIdentity->IsValid()
-			? m_rootProcessIdentity : std::nullopt;
+		return m_child->Identity();
 	}
 
 	bool OwnsProcess(
 		const std::uint32_t processId, const std::uint64_t creationTime ) const noexcept override
 	{
 		if( processId == 0 || creationTime == 0 ) return false;
-		UniqueHandle job;
-		{
-			const std::lock_guard lock(m_mutex);
-			job = DuplicateLocalHandle(m_job.Get());
-		}
+		const auto job = m_child->DuplicateJob();
 		if( !job ) return false;
 		UniqueHandle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId));
 		if( !process ) return false;
@@ -453,10 +443,10 @@ public:
 		UniqueHandle process;
 		UniqueHandle job;
 		{
-			const std::lock_guard lock(m_mutex);
+			const std::lock_guard lock(m_child->mutex);
 			output = DuplicateLocalHandle(m_output.Get());
-			process = DuplicateLocalHandle(m_process.Get());
-			job = DuplicateLocalHandle(m_job.Get());
+			process = DuplicateLocalHandle(m_child->process.Get());
+			job = DuplicateLocalHandle(m_child->job.Get());
 		}
 		if( !output ) return { TerminalBackendReadStatus::EndOfFile, 0, 0 };
 
@@ -497,7 +487,7 @@ public:
 		if( source.empty() ) return { TerminalBackendWriteStatus::Completed, 0, 0 };
 		UniqueHandle input;
 		{
-			const std::lock_guard lock(m_mutex);
+			const std::lock_guard lock(m_child->mutex);
 			input = DuplicateLocalHandle(m_input.Get());
 		}
 		if( !input ) return { TerminalBackendWriteStatus::Closed, 0, ERROR_BROKEN_PIPE };
@@ -513,10 +503,10 @@ public:
 
 	TerminalBackendOperationResult Resize( TerminalSize size ) override
 	{
-		const std::lock_guard lock(m_mutex);
+		const std::lock_guard lock(m_child->mutex);
 		if( !m_pseudoConsole || m_closed ) return { false, ERROR_INVALID_STATE };
-		if( size.columns == 0 || size.rows == 0 || size.columns > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) || size.rows > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) ) return { false, ERROR_INVALID_PARAMETER };
-		const COORD dimensions = { static_cast<SHORT>(size.columns), static_cast<SHORT>(size.rows) };
+		if( size.Empty() || size.Columns() > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) || size.Rows() > static_cast<std::uint16_t>(std::numeric_limits<SHORT>::max()) ) return { false, ERROR_INVALID_PARAMETER };
+		const COORD dimensions = { static_cast<SHORT>(size.Columns()), static_cast<SHORT>(size.Rows()) };
 		const HRESULT result = ::ResizePseudoConsole(m_pseudoConsole.Get(), dimensions);
 		return FAILED(result) ? TerminalBackendOperationResult{ false, static_cast<std::uint32_t>(HRESULT_CODE(result)) } : TerminalBackendOperationResult{ true, 0 };
 	}
@@ -525,7 +515,7 @@ public:
 	{
 		UniqueHandle input;
 		{
-			const std::lock_guard lock(m_mutex);
+			const std::lock_guard lock(m_child->mutex);
 			input.Reset(m_input.Release());
 		}
 		// Closing the client input requests EOF without injecting commands into
@@ -538,10 +528,10 @@ public:
 		UniqueHandle job;
 		std::optional<std::uint32_t> cachedExitCode;
 		{
-			const std::lock_guard lock(m_mutex);
-			process = DuplicateLocalHandle(m_process.Get());
-			job = DuplicateLocalHandle(m_job.Get());
-			cachedExitCode = m_rootExitCode;
+			const std::lock_guard lock(m_child->mutex);
+			process = DuplicateLocalHandle(m_child->process.Get());
+			job = DuplicateLocalHandle(m_child->job.Get());
+			cachedExitCode = m_child->exitCode;
 		}
 		if( !process && !job ) return cachedExitCode ? TerminalBackendExitResult{ TerminalBackendExitStatus::Exited, *cachedExitCode, 0 }
 			: TerminalBackendExitResult{ TerminalBackendExitStatus::Failed, 0, ERROR_INVALID_STATE };
@@ -557,8 +547,8 @@ public:
 					DWORD exitCode = 0;
 					if( !::GetExitCodeProcess(process.Get(), &exitCode) ) return { TerminalBackendExitStatus::Failed, 0, ::GetLastError() };
 					cachedExitCode = exitCode;
-					const std::lock_guard lock(m_mutex);
-					m_rootExitCode = exitCode;
+					const std::lock_guard lock(m_child->mutex);
+					m_child->exitCode = exitCode;
 				}
 			}
 			const auto now = std::chrono::steady_clock::now();
@@ -581,11 +571,7 @@ public:
 
 	void ForceTerminate() noexcept override
 	{
-		UniqueHandle job;
-		{
-			const std::lock_guard lock(m_mutex);
-			job = DuplicateLocalHandle(m_job.Get());
-		}
+		const auto job = m_child->DuplicateJob();
 		if( job ) ::TerminateJobObject(job.Get(), 1);
 	}
 
@@ -595,40 +581,25 @@ public:
 		UniqueHandle output;
 		UniqueHandle process;
 		UniqueHandle job;
-		HPCON pseudoConsole = nullptr;
-		std::thread pseudoConsoleCloseThread;
-		UniqueHandle jobNotificationPort;
-		std::thread jobNotificationWorker;
+		UniquePseudoConsole pseudoConsole;
+		TerminalIoWorker pseudoConsoleCloseThread;
+		std::unique_ptr<JobNotificationPump> jobNotifications;
 		{
-			const std::lock_guard lock(m_mutex);
+			const std::lock_guard lock(m_child->mutex);
 			if( !m_closed ) {
 				m_closed = true;
 				input.Reset(m_input.Release());
 				output.Reset(m_output.Release());
-				process.Reset(m_process.Release());
-				job.Reset(m_job.Release());
-				pseudoConsole = m_pseudoConsole.Release();
-				jobNotificationPort.Reset(m_jobNotificationPort.Release());
+				process.Reset(m_child->process.Release());
+				job.Reset(m_child->job.Release());
+				pseudoConsole = std::move(m_pseudoConsole);
+				jobNotifications = std::move(m_jobNotifications);
 				m_jobProcessListener = {};
 			}
-			if( m_pseudoConsoleCloseThread.joinable() ) pseudoConsoleCloseThread = std::move(m_pseudoConsoleCloseThread);
-			if( m_jobNotificationWorker.joinable() ) jobNotificationWorker = std::move(m_jobNotificationWorker);
+			pseudoConsoleCloseThread.TakeFrom(m_pseudoConsoleCloseThread);
 		}
-		// Stop membership hints first so no listener call can begin after Close
-		// returns. Without a stop packet, closing the port wakes the worker with a
-		// failed dequeue instead. The listener only posts, so the join is short.
-		if( jobNotificationWorker.joinable() ) {
-			if( !jobNotificationPort || !::PostQueuedCompletionStatus(jobNotificationPort.Get(), 0, kJobNotificationStopKey, nullptr) ) {
-				jobNotificationPort.Reset();
-			}
-			try {
-				jobNotificationWorker.join();
-			} catch( ... ) {
-				std::terminate();
-			}
-		}
-		jobNotificationPort.Reset();
-		if( !input && !output && !process && !job && pseudoConsole == nullptr && !pseudoConsoleCloseThread.joinable() ) return;
+		// Join outside the backend mutex, before tearing down any job state.
+		jobNotifications.reset();
 		// Pipe clients are closed before ClosePseudoConsole, preventing a full
 		// output pipe from turning backend finalization into an unbounded wait.
 		input.Reset();
@@ -637,53 +608,68 @@ public:
 		// that ignored the graceful request cannot keep pre-24H2 ConPTY alive.
 		job.Reset();
 		process.Reset();
-		if( pseudoConsole != nullptr ) {
-			try {
-				pseudoConsoleCloseThread = std::thread([pseudoConsole] { ::ClosePseudoConsole(pseudoConsole); });
-			} catch( ... ) {
-				// With the output pipe closed and the job gone, the documented
-				// pre-24H2 deadlock condition is absent. Preserve resource cleanup
-				// even if a close worker cannot be allocated.
-				::ClosePseudoConsole(pseudoConsole);
-			}
+		if( pseudoConsole && !TransferClose(pseudoConsole, pseudoConsoleCloseThread).succeeded ) {
+			// Both pipe clients and the job are gone. A synchronous fallback
+			// can release the handle even if a close worker cannot be allocated.
+			pseudoConsole.Reset();
 		}
-		JoinPseudoConsoleClose(pseudoConsoleCloseThread);
+		// Never report quiescence while ClosePseudoConsole is still live.
+		pseudoConsoleCloseThread.CancelAndJoin();
 	}
 
 private:
 	TerminalBackendOperationResult BeginPseudoConsoleClose() noexcept
 	{
-		const std::lock_guard lock(m_mutex);
-		if( m_closed || !m_pseudoConsole || m_pseudoConsoleCloseThread.joinable() ) return { true, 0 };
-		const HPCON pseudoConsole = m_pseudoConsole.Get();
-		try {
-			// ClosePseudoConsole can wait for its final output to be drained on
-			// Windows 11 builds before 24H2.  Run it beside the reader so the pipe
-			// remains serviced until it reports a real broken channel; do not infer
-			// EOF from a quiet-period timer and lose a shell's final frame.
-			m_pseudoConsoleCloseThread = std::thread([pseudoConsole] { ::ClosePseudoConsole(pseudoConsole); });
-			m_pseudoConsole.Release();
-			return { true, 0 };
-		} catch( const std::system_error& error ) {
-			const auto value = error.code().value();
-			return { false, value > 0 ? static_cast<std::uint32_t>(value) : ERROR_NOT_ENOUGH_MEMORY };
-		} catch( ... ) {
-			return { false, ERROR_NOT_ENOUGH_MEMORY };
-		}
+		const std::lock_guard lock(m_child->mutex);
+		if( m_closed || !m_pseudoConsole || m_pseudoConsoleCloseThread.Active() ) return { true, 0 };
+		return TransferClose(m_pseudoConsole, m_pseudoConsoleCloseThread);
 	}
 
-	mutable std::mutex m_mutex;
+	static TerminalBackendOperationResult TransferClose(
+		UniquePseudoConsole& owner, TerminalIoWorker& worker ) noexcept
+	{
+		// Before Windows 11 24H2, ClosePseudoConsole can wait for the reader
+		// to drain the final output. Transfer the handle only on successful
+		// startup so Close() can recover it after an allocation failure.
+		const auto error = worker.TryStart([handle = owner.Get()]() noexcept { ::ClosePseudoConsole(handle); });
+		if( error != ERROR_SUCCESS ) return { false, error };
+		owner.Release();
+		return { true, 0 };
+	}
+
+	// Const observations and teardown synchronize on the same child owner.
+	// Hand out only an identity value or a duplicated handle. Releasing the
+	// original handles on Close leaves the recorded exit and identity intact.
+	class ChildProcess final {
+	public:
+		[[nodiscard]] UniqueHandle DuplicateJob() noexcept
+		{
+			const std::lock_guard lock(mutex);
+			return DuplicateLocalHandle(job.Get());
+		}
+
+		[[nodiscard]] std::optional<TerminalBackendProcessIdentity> Identity() noexcept
+		{
+			const std::lock_guard lock(mutex);
+			return identity && identity->IsValid() ? identity : std::nullopt;
+		}
+
+	private:
+		friend class ConPtyTerminalBackend;
+		std::mutex mutex;
+		UniqueHandle process;
+		UniqueHandle job;
+		std::optional<std::uint32_t> exitCode;
+		std::optional<TerminalBackendProcessIdentity> identity;
+	};
+
+	const std::unique_ptr<ChildProcess> m_child = std::make_unique<ChildProcess>();
 	UniqueHandle m_input;
 	UniqueHandle m_output;
-	UniqueHandle m_process;
-	UniqueHandle m_job;
 	UniquePseudoConsole m_pseudoConsole;
-	std::thread m_pseudoConsoleCloseThread;
-	std::optional<std::uint32_t> m_rootExitCode;
-	std::optional<TerminalBackendProcessIdentity> m_rootProcessIdentity;
+	TerminalIoWorker m_pseudoConsoleCloseThread;
 	TerminalJobProcessListener m_jobProcessListener;
-	UniqueHandle m_jobNotificationPort;
-	std::thread m_jobNotificationWorker;
+	std::unique_ptr<JobNotificationPump> m_jobNotifications;
 	bool m_started = false;
 	bool m_closed = false;
 };

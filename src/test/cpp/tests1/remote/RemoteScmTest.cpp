@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
 #include "RemoteFileFixture.h"
 
 #include "remote/development/RemoteDevelopment.h"
@@ -31,7 +32,7 @@ protected:
 	Capture<RemoteGitDiff> opened;
 	Capture<std::wstring> untracked;
 	int localActions{};
-	HWND parent{};
+	cxx::WindowMessage::Handle parent{};
 	std::vector<std::wstring> prompts;
 	std::vector<std::wstring> reports;
 	std::optional<std::wstring> answer;
@@ -352,7 +353,7 @@ TEST_F(RemoteScmTest, UnknownPushIsNotRetriedAndMissingLinuxGitCannotFallBack)
 	tool.Refresh();
 	ASSERT_TRUE(Until([&] { return !tool.HasRemoteRepository(); }));
 	EXPECT_NE(std::wstring::npos, Notice().find(L"unavailable on Linux"));
-	EXPECT_TRUE(service.Snapshot().providers.empty());
+	EXPECT_TRUE(service.Snapshot().Providers().empty());
 }
 
 TEST_F(RemoteScmTest, PublishesTwoGitAreasWithRemoteIdentityAndNoLocalCommands)
@@ -362,38 +363,38 @@ TEST_F(RemoteScmTest, PublishesTwoGitAreasWithRemoteIdentityAndNoLocalCommands)
 	script->Expect("gitStatus", kStatus);
 	tool.Refresh();
 	tool.Refresh(); // Must coalesce an in-flight status request.
-	ASSERT_TRUE(Until([&] { return tool.State().repository; }));
-	EXPECT_EQ(L"main", tool.State().branch);
+	ASSERT_TRUE(Until([&] { return tool.State().IsRepository(); }));
+	EXPECT_EQ(L"main", tool.State().Branch());
 	EXPECT_EQ(0u, tool.OpenRepositoryCount());
 	tool.SetRoot(L"C:\\not-a-remote-folder");
 	tool.SetCommitMessage(L"never published");
 	EXPECT_TRUE(tool.CommitMessage().empty());
 	const auto snapshot = service.Snapshot();
-	ASSERT_EQ(1u, snapshot.providers.size());
-	const auto& provider = snapshot.providers[0];
-	EXPECT_EQ("git", provider.id);
+	ASSERT_EQ(1u, snapshot.Providers().size());
+	const auto& provider = snapshot.Providers()[0];
+	EXPECT_EQ("git", provider.Id());
 	EXPECT_EQ("work", provider.Name());
-	ASSERT_TRUE(provider.rootUri);
-	EXPECT_EQ(L"vscode-remote", provider.rootUri->Scheme());
-	EXPECT_EQ(L"/work", provider.rootUri->Path());
-	EXPECT_FALSE(provider.inputBox.visible);
-	EXPECT_FALSE(provider.inputBox.enabled);
-	EXPECT_FALSE(provider.acceptInputCommand);
-	EXPECT_TRUE(provider.statusBarCommands.empty());
-	ASSERT_EQ(4u, provider.groups.size());
-	for (const auto& group : provider.groups) {
-		if (group.id == "index" || group.id == "workingTree") {
-			ASSERT_EQ(1u, group.resources.size());
-			const auto& row = group.resources.front();
-			EXPECT_EQ(L"/work/dir/file a.txt", row.resourceUri.Path());
-			EXPECT_EQ(L"vscode-remote", row.resourceUri.Scheme());
-			EXPECT_FALSE(row.command);
+	ASSERT_TRUE(provider.RootUri());
+	EXPECT_EQ(L"vscode-remote", provider.RootUri()->Scheme());
+	EXPECT_EQ(L"/work", provider.RootUri()->Path());
+	EXPECT_FALSE(provider.InputBox().Visible());
+	EXPECT_FALSE(provider.InputBox().Enabled());
+	EXPECT_FALSE(provider.AcceptInputCommand());
+	EXPECT_TRUE(provider.StatusBarCommands().empty());
+	ASSERT_EQ(4u, provider.Groups().size());
+	for (const auto& group : provider.Groups()) {
+		if (group.Id() == "index" || group.Id() == "workingTree") {
+			ASSERT_EQ(1u, group.Resources().size());
+			const auto& row = group.Resources().front();
+			EXPECT_EQ(L"/work/dir/file a.txt", row.ResourceUri().Path());
+			EXPECT_EQ(L"vscode-remote", row.ResourceUri().Scheme());
+			EXPECT_FALSE(row.Command());
 		}
-		else EXPECT_TRUE(group.resources.empty());
+		else EXPECT_TRUE(group.Resources().empty());
 	}
 	tool.SetRemoteSource(&development, 0, opened);
-	EXPECT_FALSE(tool.State().repository);
-	EXPECT_TRUE(service.Snapshot().providers.empty());
+	EXPECT_FALSE(tool.State().IsRepository());
+	EXPECT_TRUE(service.Snapshot().Providers().empty());
 	tool.Refresh();
 	EXPECT_EQ(0u, tool.OpenRepositoryCount());
 }
@@ -403,15 +404,14 @@ TEST_F(RemoteScmTest, UriResolutionFailureRejectsPublicationWithoutPartialLocalR
 	const RemoteConnectionOptions options{ RemoteKind::Ssh, L"host", L"/work" };
 	const GitReadOnlyUriResolver resolver = [&](std::wstring_view path) { return RemoteFileUri(options, path); };
 	GitScmPublisher publisher(&service, { "vscode.git", 1 });
-	GitScmState git;
-	git.repository = true;
-	git.changes.push_back({ L'M', L"regular", L'.', L'M' });
-	git.changes.push_back({ L'M', L"../outside", L'.', L'M' });
+	GitScmState git{ true, {}, {}, {}, 0, 0, {
+		{ L"regular", L'.', L'M' }, { L"../outside", L'.', L'M' },
+	} };
 	EXPECT_EQ(EScmOperationStatus::InvalidPayload,
 		publisher.Publish(options.workspace, git, EUntrackedChangesPolicy::Mixed, {}, resolver));
-	EXPECT_TRUE(service.Snapshot().providers.empty());
+	EXPECT_TRUE(service.Snapshot().Providers().empty());
 	EXPECT_TRUE(publisher.Operands().empty());
-	git.changes.pop_back();
+	git = { true, {}, {}, {}, 0, 0, { { L"regular", L'.', L'M' } } };
 	EXPECT_EQ(EScmOperationStatus::Succeeded,
 		publisher.Publish(options.workspace, git, EUntrackedChangesPolicy::Mixed, {}, resolver));
 	EXPECT_TRUE(publisher.Operands().empty());
@@ -431,13 +431,13 @@ TEST_F(RemoteScmTest, NativeActivationAsksLinuxForStagedAndWorkingPatchesOnly)
 	script->Expect("gitStatus", status);
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 400, 400 }, 96);
-	ASSERT_TRUE(Until([&] { return tool.State().repository; }));
+	ASSERT_TRUE(Until([&] { return tool.State().IsRepository(); }));
 	const auto list = ::GetDlgItem(tool.GetHwnd(), 1);
 	ASSERT_NE(nullptr, list);
 	ASSERT_EQ(5, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
 	auto open = [&](int index) {
-		ASSERT_NE(LB_ERR, ::SendMessageW(list, LB_SETCURSEL, static_cast<WPARAM>(index), 0));
-		::SendMessageW(tool.GetHwnd(), WM_COMMAND, MAKEWPARAM(1, LBN_DBLCLK), reinterpret_cast<LPARAM>(list));
+		ASSERT_NE(LB_ERR, ::SendMessageW(list, LB_SETCURSEL, cxx::WindowMessage::ToWord(index), 0));
+		::SendMessageW(tool.GetHwnd(), WM_COMMAND, MAKEWPARAM(1, LBN_DBLCLK), cxx::WindowMessage::ToLong(list));
 	};
 	script->Expect("gitDiff", R"({"patch":"--- a/file\n+++ b/file\n"})",
 		R"("path":"dir/file a.txt","staged":true)");
@@ -464,7 +464,7 @@ TEST_F(RemoteScmTest, NativeActivationAsksLinuxForStagedAndWorkingPatchesOnly)
 	ASSERT_NE(0u, files.Stat(L"file", barrier));
 	ASSERT_TRUE(Complete(barrier));
 	EXPECT_EQ(2u, opened.calls->size());
-	EXPECT_TRUE(service.Snapshot().providers.empty());
+	EXPECT_TRUE(service.Snapshot().Providers().empty());
 	EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
 }
 
@@ -474,7 +474,7 @@ TEST_F(RemoteScmTest, ReadFailureRetainsSameEpochButNonRepositoryRetracts)
 	Bind();
 	script->Expect("gitStatus", kStatus);
 	tool.Refresh();
-	ASSERT_TRUE(Until([&] { return tool.State().repository; }));
+	ASSERT_TRUE(Until([&] { return tool.State().IsRepository(); }));
 	for (const auto& code : { std::string("permission_denied"), std::string("not_repository") }) {
 		script->Expect("gitStatus", "{}", {}, code);
 		script->Expect("stat", Entry("file"));
@@ -483,8 +483,8 @@ TEST_F(RemoteScmTest, ReadFailureRetainsSameEpochButNonRepositoryRetracts)
 		ASSERT_NE(0u, files.Stat(L"file", barrier));
 		ASSERT_TRUE(Complete(barrier));
 		const bool retained = code == "permission_denied";
-		EXPECT_EQ(retained, tool.State().repository);
-		EXPECT_EQ(retained, !service.Snapshot().providers.empty());
+		EXPECT_EQ(retained, tool.State().IsRepository());
+		EXPECT_EQ(retained, !service.Snapshot().Providers().empty());
 	}
 }
 

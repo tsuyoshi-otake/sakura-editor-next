@@ -22,22 +22,12 @@ constexpr int kMaxIncludeExpansionDepth = 64;
 //! resolved leaf rule (`Match`/`BeginEnd`/`BeginWhile`) reached by expanding
 //! `patterns`/`include`, or the current frame's own `end`/`while` pattern.
 struct Candidate final {
-	const TextMateRule* rule = nullptr; // null only for the frame's own end/while
-	const Grammar* owningGrammar = nullptr;
-	OnigmoPattern* pattern = nullptr;
-
-	//! True when this is the current frame's `end`/`while` pattern.
-	//! `CollectMatchableRules` never yields a null leaf rule, so a null `rule`
-	//! identifies the frame boundary without a second, separately set flag.
-	bool IsFrameBoundary() const noexcept { return rule == nullptr; }
+	const TextMateRule& rule;
+	const OnigmoPattern& pattern;
+	const bool isBoundary = false;
 };
 
-struct OwnedRule final {
-	const Grammar* grammar = nullptr;
-	const TextMateRule* rule = nullptr;
-};
-
-//! Expands `holder->patterns` into leaf match candidates, recursively
+//! Expands `holder->Patterns()` into leaf match candidates, recursively
 //! flattening `IncludeOnly` targets (an `include` that resolves to a bare
 //! `{ "patterns": [...] }` node, most commonly `$self`/`#name` pointing at
 //! another grouping rule). `visitedIncludeOnly` plus `depth` bound the
@@ -45,44 +35,23 @@ struct OwnedRule final {
 //! unusual, TextMate grammar shape) cannot loop forever; hitting the bound
 //! silently stops expanding rather than failing the whole tokenize call.
 //!
-//! `homeGrammar` is the `Grammar` that owns `holder` and therefore owns the
-//! plain `RuleId` entries in `holder->patterns`; it changes when recursion
-//! crosses an `ExternalGrammar` include (`source.foo`/`source.foo#name`) so
-//! that a foreign grammar's own `RuleId`s are never looked up in the wrong
-//! arena -- a `RuleId` is only a valid index within the `Grammar` that
-//! produced it.
+//! The rule itself identifies its grammar. Switching to an external
+//! include therefore also switches the arena for all of its nested IDs.
 void CollectMatchableRules(
-	const Grammar& homeGrammar,
 	IExternalGrammarResolver* externalResolver,
 	const TextMateRule* holder,
-	std::vector<OwnedRule>& out,
+	std::vector<const TextMateRule*>& out,
 	int depth,
 	std::vector<const TextMateRule*>& visitedIncludeOnly)
 {
 	if (!holder || depth > kMaxIncludeExpansionDepth) return;
 
-	for (const auto& patternRef : holder->patterns) {
+	for (const auto& patternRef : holder->Patterns()) {
 		const TextMateRule* resolved = nullptr;
-		const Grammar* resolvedGrammar = &homeGrammar;
-
 		if (const auto* ruleId = std::get_if<RuleId>(&patternRef)) {
-			resolved = homeGrammar.Rule(*ruleId);
+			resolved = holder->Owner().Rule(*ruleId);
 		} else if (const auto* include = std::get_if<IncludeReference>(&patternRef)) {
-			if (include->kind == EIncludeKind::ExternalGrammar) {
-				if (externalResolver) {
-					if (const Grammar* externalGrammar = externalResolver->ResolveGrammar(include->primaryName)) {
-						resolvedGrammar = externalGrammar;
-						if (include->secondaryName.empty()) {
-							resolved = externalGrammar->Rule(externalGrammar->rootRuleId);
-						} else if (const auto it = externalGrammar->repository.find(include->secondaryName); it != externalGrammar->repository.end()) {
-							resolved = externalGrammar->Rule(it->second);
-						}
-					}
-				}
-			} else {
-				// Self / Base / RepositoryEntry all resolve within `homeGrammar`.
-				resolved = ResolveInclude(homeGrammar, *include, externalResolver);
-			}
+			resolved = ResolveInclude(holder->Owner(), *include, externalResolver);
 		}
 		if (!resolved) continue;
 
@@ -91,10 +60,10 @@ void CollectMatchableRules(
 				continue; // cycle guard
 			}
 			visitedIncludeOnly.push_back(resolved);
-			CollectMatchableRules(*resolvedGrammar, externalResolver, resolved, out, depth + 1, visitedIncludeOnly);
+			CollectMatchableRules(externalResolver, resolved, out, depth + 1, visitedIncludeOnly);
 			continue;
 		}
-		out.push_back({resolvedGrammar, resolved});
+		out.push_back(resolved);
 	}
 }
 
@@ -143,8 +112,8 @@ std::wstring SubstituteBackReferences(std::wstring_view source, std::wstring_vie
 	for (std::size_t i = 0; i < source.size(); ++i) {
 		if (source[i] == L'\\' && i + 1 < source.size() && source[i + 1] >= L'1' && source[i + 1] <= L'9') {
 			const std::size_t groupIndex = static_cast<std::size_t>(source[i + 1] - L'0');
-			if (groupIndex < beginMatch.groups.size() && beginMatch.groups[groupIndex].participated) {
-				const auto& group = beginMatch.groups[groupIndex];
+			if (groupIndex < beginMatch.Groups().size() && beginMatch.Groups()[groupIndex].participated) {
+				const auto& group = beginMatch.Groups()[groupIndex];
 				result += EscapeForRegexLiteral(beginLine.substr(group.utf16Begin, group.utf16End - group.utf16Begin));
 			} else {
 				result.push_back(source[i]);
@@ -191,44 +160,51 @@ std::vector<std::wstring> BuildScopePath(const RuleStackHandle& stack, bool incl
 //! `TextMateRuleStackFrame`'s file-level documentation and
 //! `textmate/CLAUDE.md` "Known gaps") -- the range simply keeps `baseScopePath`.
 void EmitCaptureTokens(
-	std::size_t rangeBegin,
-	std::size_t rangeEnd,
+	std::size_t visibleLength,
 	const std::vector<CaptureRule>& captures,
 	const OnigmoMatchResult& match,
 	const std::vector<std::wstring>& baseScopePath,
 	std::vector<TextMateToken>& outTokens)
 {
+	const auto& whole = match.WholeMatch();
+	const auto rangeBegin = whole.utf16Begin;
+	const auto rangeEnd = (std::min)(whole.utf16End, visibleLength);
 	if (rangeBegin >= rangeEnd) return;
 
-	struct Span final {
-		std::size_t begin;
-		std::size_t end;
-		const std::wstring* name;
-	};
-	std::vector<Span> spans;
-	for (const auto& capture : captures) {
+	// Group extents and scope names already belong to this match and rule.
+	// Sort only their indices, keeping the matching name and range together.
+	std::vector<std::size_t> participating;
+	for (std::size_t index = 0; index < captures.size(); ++index) {
+		const auto& capture = captures[index];
 		if (capture.groupIndex <= 0) continue; // group 0 == whole match == baseScopePath already
 		if (capture.name.empty()) continue;
-		if (static_cast<std::size_t>(capture.groupIndex) >= match.groups.size()) continue;
-		const auto& group = match.groups[static_cast<std::size_t>(capture.groupIndex)];
+		if (static_cast<std::size_t>(capture.groupIndex) >= match.Groups().size()) continue;
+		const auto& group = match.Groups()[static_cast<std::size_t>(capture.groupIndex)];
 		if (!group.participated || group.utf16Begin >= group.utf16End) continue;
-		spans.push_back({group.utf16Begin, group.utf16End, &capture.name});
+		participating.push_back(index);
 	}
 
-	if (spans.empty()) {
-		outTokens.push_back(TextMateToken{rangeBegin, rangeEnd, baseScopePath});
+	if (participating.empty()) {
+		outTokens.emplace_back(rangeBegin, rangeEnd, baseScopePath);
 		return;
 	}
 
-	std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
-		if (a.begin != b.begin) return a.begin < b.begin;
-		return a.end > b.end; // wider (outer) span first when tied at the same start
+	const auto groupAt = [&](std::size_t index) -> const auto& {
+		return match.Groups()[static_cast<std::size_t>(captures[index].groupIndex)];
+	};
+	std::sort(participating.begin(), participating.end(), [&](std::size_t left, std::size_t right) {
+		const auto& a = groupAt(left);
+		const auto& b = groupAt(right);
+		if (a.utf16Begin != b.utf16Begin) return a.utf16Begin < b.utf16Begin;
+		return a.utf16End > b.utf16End; // wider (outer) scope first
 	});
 
 	std::vector<std::size_t> boundaries{rangeBegin, rangeEnd};
-	for (const auto& span : spans) {
-		boundaries.push_back(std::clamp(span.begin, rangeBegin, rangeEnd));
-		boundaries.push_back(std::clamp(span.end, rangeBegin, rangeEnd));
+	boundaries.reserve(2 + 2 * participating.size());
+	for (const auto index : participating) {
+		const auto& group = groupAt(index);
+		boundaries.push_back(std::clamp(group.utf16Begin, rangeBegin, rangeEnd));
+		boundaries.push_back(std::clamp(group.utf16End, rangeBegin, rangeEnd));
 	}
 	std::sort(boundaries.begin(), boundaries.end());
 	boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
@@ -238,34 +214,45 @@ void EmitCaptureTokens(
 		const std::size_t q = boundaries[i + 1];
 		if (p >= q) continue;
 		std::vector<std::wstring> path = baseScopePath;
-		for (const auto& span : spans) {
-			if (span.begin <= p && span.end >= q) path.push_back(*span.name);
+		for (const auto index : participating) {
+			const auto& group = groupAt(index);
+			if (group.utf16Begin <= p && group.utf16End >= q) path.push_back(captures[index].name);
 		}
-		outTokens.push_back(TextMateToken{p, q, std::move(path)});
+		outTokens.emplace_back(p, q, std::move(path));
 	}
 }
 
 } // namespace
 
-RuleStackHandle TextMateTokenizer::InitialState() const
+TextMateRuleStackFrame::TextMateRuleStackFrame(RuleStackHandle previous, Context context, std::wstring boundary)
+	: parent(std::move(previous))
+	, owningGrammar(context.grammar.shared_from_this())
+	, rule(context.rule)
+	, name(context.name)
+	, contentName(context.contentName)
+	, isWhileRule(context.isWhileRule)
+	, endOrWhileSource(std::move(boundary))
+	, endOrWhilePattern(endOrWhileSource.empty() ? nullptr : OnigmoPattern::Compile(EncodeUtf8(endOrWhileSource), nullptr))
 {
-	auto root = std::make_shared<TextMateRuleStackFrame>();
-	root->owningGrammar = &m_grammar;
-	root->rule = RootRule();
-	return root;
 }
 
-OnigmoPattern* TextMateTokenizer::GetOrCompileStaticPattern(const TextMateRule* rule) const
+RuleStackHandle TextMateTokenizer::InitialState() const
+{
+	const TextMateRuleStackFrame::Context root{ *m_grammar, *m_grammar->RootRule() };
+	return std::make_shared<const TextMateRuleStackFrame>(nullptr, root, std::wstring{});
+}
+
+const OnigmoPattern* TextMateTokenizer::GetOrCompileStaticPattern(const TextMateRule* rule)
 {
 	if (auto it = m_staticPatternCache.find(rule); it != m_staticPatternCache.end()) {
-		return it->second.get();
+		return it->second.pattern.get();
 	}
 
 	const std::wstring* source = nullptr;
 	if (rule->kind == ERuleKind::Match) {
-		source = &rule->matchSource;
+		source = &rule->MatchSource();
 	} else if (rule->kind == ERuleKind::BeginEnd || rule->kind == ERuleKind::BeginWhile) {
-		source = &rule->beginSource;
+		source = &rule->BeginSource();
 	}
 
 	std::unique_ptr<OnigmoPattern> compiled;
@@ -276,9 +263,8 @@ OnigmoPattern* TextMateTokenizer::GetOrCompileStaticPattern(const TextMateRule* 
 		// nullptr below); this keeps one malformed rule from aborting
 		// tokenization of an otherwise-usable grammar.
 	}
-	OnigmoPattern* raw = compiled.get();
-	m_staticPatternCache.emplace(rule, std::move(compiled));
-	return raw;
+	// Always borrow from the cache entry that owns the pattern.
+	return m_staticPatternCache.try_emplace(rule, rule->Owner(), std::move(compiled)).first->second.pattern.get();
 }
 
 bool Equivalent(const RuleStackHandle& a, const RuleStackHandle& b)
@@ -288,7 +274,7 @@ bool Equivalent(const RuleStackHandle& a, const RuleStackHandle& b)
 	const TextMateRuleStackFrame* fb = b.get();
 	while (fa && fb) {
 		if (fa == fb) return true; // shared tail: everything below equal
-		if (fa->rule != fb->rule
+		if (&fa->rule != &fb->rule
 			|| fa->owningGrammar != fb->owningGrammar
 			|| fa->isWhileRule != fb->isWhileRule
 			|| fa->name != fb->name
@@ -302,12 +288,18 @@ bool Equivalent(const RuleStackHandle& a, const RuleStackHandle& b)
 	return fa == nullptr && fb == nullptr; // equal depth
 }
 
-TextMateLineTokenizeResult TextMateTokenizer::TokenizeLine(std::wstring_view line, const RuleStackHandle& previousState, RuleStackHandle& outNextState) const
+std::vector<TextMateToken> TextMateTokenizer::TokenizeLine(std::wstring_view line, const RuleStackHandle& previousState, RuleStackHandle& outNextState)
 {
-	TextMateLineTokenizeResult result;
+	std::vector<TextMateToken> result;
 	RuleStackHandle stack = previousState ? previousState : InitialState();
-	const Utf8LineBuffer encoded = EncodeLineForSearch(line);
+	// TextMate grammars match a final LF, including on the last logical
+	// line. Let end rules consume or look past it, keeping the line cache
+	// and all paint offsets in the document's original UTF-16 coordinates.
 	const std::size_t lineLength = line.size();
+	std::wstring subject;
+	subject.reserve(lineLength + 1);
+	subject.append(line).push_back(L'\n');
+	const Utf8LineBuffer encoded = EncodeLineForSearch(subject);
 	std::size_t pos = 0;
 
 	// `while` conditions are evaluated exactly once, at the start of the
@@ -346,7 +338,7 @@ TextMateLineTokenizeResult TextMateTokenizer::TokenizeLine(std::wstring_view lin
 			}
 			const auto& whole = matched->WholeMatch();
 			std::vector<std::wstring> boundaryScope = BuildScopePath(stack, false);
-			EmitCaptureTokens(whole.utf16Begin, whole.utf16End, frame->rule->whileCaptures, *matched, boundaryScope, result.tokens);
+			EmitCaptureTokens(lineLength, frame->rule.WhileCaptures(), *matched, boundaryScope, result);
 			pos = whole.utf16End;
 		}
 	}
@@ -354,52 +346,52 @@ TextMateLineTokenizeResult TextMateTokenizer::TokenizeLine(std::wstring_view lin
 	std::size_t iterations = 0;
 	const std::size_t maxIterations = (std::max<std::size_t>)(static_cast<std::size_t>(2000), lineLength * 20 + 100);
 
-	while (pos <= lineLength) {
+	while (pos <= subject.size()) {
 		if (++iterations > maxIterations) {
 			// Pathological-grammar guard (e.g. a chain of zero-width
 			// `IncludeOnly`/begin expansions): stop making progress
 			// guarantees and flush the remainder as plain text rather than
 			// hang the caller.
 			if (pos < lineLength) {
-				result.tokens.push_back(TextMateToken{pos, lineLength, BuildScopePath(stack, true)});
+				result.emplace_back(pos, lineLength, BuildScopePath(stack, true));
 			}
-			pos = lineLength;
 			break;
 		}
 
 		const std::size_t positionAtLoopStart = pos;
 		const TextMateRuleStackFrame* framePointerAtLoopStart = stack.get();
-		const TextMateRule* frameRule = stack->rule;
+		const TextMateRule* frameRule = &stack->rule;
 
 		std::vector<Candidate> candidates;
 		// A `while` frame's boundary pattern is intentionally excluded here:
 		// `while` is only ever checked once, at the start of the line (the
 		// block above), never as a per-position candidate the way `end` is.
 		const bool hasBoundary = stack->endOrWhilePattern != nullptr && !stack->isWhileRule;
-		if (hasBoundary && !frameRule->applyEndPatternLast) {
-			candidates.push_back({nullptr, stack->owningGrammar, stack->endOrWhilePattern.get()});
+		if (hasBoundary && !frameRule->AppliesEndLast()) {
+			candidates.push_back({ *frameRule, *stack->endOrWhilePattern, true });
 		}
 		{
-			std::vector<OwnedRule> leafRules;
+			std::vector<const TextMateRule*> leafRules;
 			std::vector<const TextMateRule*> visited;
-			CollectMatchableRules(*stack->owningGrammar, m_externalResolver, frameRule, leafRules, 0, visited);
+			CollectMatchableRules(m_externalResolver, frameRule, leafRules, 0, visited);
 			for (const auto& leaf : leafRules) {
-				candidates.push_back({leaf.rule, leaf.grammar, GetOrCompileStaticPattern(leaf.rule)});
+				if (const auto* pattern = GetOrCompileStaticPattern(leaf)) {
+					candidates.push_back({ *leaf, *pattern });
+				}
 			}
 		}
-		if (hasBoundary && frameRule->applyEndPatternLast) {
-			candidates.push_back({nullptr, stack->owningGrammar, stack->endOrWhilePattern.get()});
+		if (hasBoundary && frameRule->AppliesEndLast()) {
+			candidates.push_back({ *frameRule, *stack->endOrWhilePattern, true });
 		}
 
 		const Candidate* best = nullptr;
-		OnigmoMatchResult bestMatch;
+		std::optional<OnigmoMatchResult> bestMatch;
 		for (const auto& candidate : candidates) {
-			if (!candidate.pattern) continue;
-			auto matched = candidate.pattern->Search(encoded, pos);
+			auto matched = candidate.pattern.Search(encoded, pos);
 			if (!matched) continue;
-			if (!best || matched->WholeMatch().utf16Begin < bestMatch.WholeMatch().utf16Begin) {
+			if (!best || matched->WholeMatch().utf16Begin < bestMatch->WholeMatch().utf16Begin) {
 				best = &candidate;
-				bestMatch = std::move(*matched);
+				bestMatch.emplace(std::move(*matched));
 			}
 		}
 
@@ -407,29 +399,29 @@ TextMateLineTokenizeResult TextMateTokenizer::TokenizeLine(std::wstring_view lin
 			// Nothing matches anywhere in the rest of the line: the whole
 			// remainder is plain text under the current scope.
 			if (pos < lineLength) {
-				result.tokens.push_back(TextMateToken{pos, lineLength, BuildScopePath(stack, true)});
+				result.emplace_back(pos, lineLength, BuildScopePath(stack, true));
 			}
-			pos = lineLength;
 			break;
 		}
 
-		const auto& whole = bestMatch.WholeMatch();
-		if (whole.utf16Begin > pos) {
-			result.tokens.push_back(TextMateToken{pos, whole.utf16Begin, BuildScopePath(stack, true)});
+		const auto& whole = bestMatch->WholeMatch();
+		const auto gapEnd = (std::min)(whole.utf16Begin, lineLength);
+		if (pos < gapEnd) {
+			result.emplace_back(pos, gapEnd, BuildScopePath(stack, true));
 		}
 
-		if (best->IsFrameBoundary()) {
+		if (best->isBoundary) {
 			// Frame's own `end` closes it (a `while` frame's boundary is
 			// never a same-line candidate; see the `hasBoundary` comment
 			// above, so reaching here always means an `end` pattern).
 			std::vector<std::wstring> boundaryScope = BuildScopePath(stack, false);
-			EmitCaptureTokens(whole.utf16Begin, whole.utf16End, frameRule->endCaptures, bestMatch, boundaryScope, result.tokens);
+			EmitCaptureTokens(lineLength, frameRule->EndCaptures(), *bestMatch, boundaryScope, result);
 			stack = stack->parent;
 			pos = whole.utf16End;
-		} else if (best->rule->kind == ERuleKind::Match) {
+		} else if (best->rule.kind == ERuleKind::Match) {
 			std::vector<std::wstring> baseScope = BuildScopePath(stack, true);
-			if (!best->rule->name.empty()) baseScope.push_back(best->rule->name);
-			EmitCaptureTokens(whole.utf16Begin, whole.utf16End, best->rule->captures, bestMatch, baseScope, result.tokens);
+			if (!best->rule.Name().empty()) baseScope.push_back(best->rule.Name());
+			EmitCaptureTokens(lineLength, best->rule.Captures(), *bestMatch, baseScope, result);
 			pos = whole.utf16End;
 		} else {
 			// BeginEnd / BeginWhile: emit the begin-match tokens, then push a
@@ -437,33 +429,21 @@ TextMateLineTokenizeResult TextMateTokenizer::TokenizeLine(std::wstring_view lin
 			// specific instance (back-references resolved against this
 			// match's captures).
 			std::vector<std::wstring> baseScope = BuildScopePath(stack, true);
-			if (!best->rule->name.empty()) baseScope.push_back(best->rule->name);
-			EmitCaptureTokens(whole.utf16Begin, whole.utf16End, best->rule->beginCaptures, bestMatch, baseScope, result.tokens);
+			if (!best->rule.Name().empty()) baseScope.push_back(best->rule.Name());
+			EmitCaptureTokens(lineLength, best->rule.BeginCaptures(), *bestMatch, baseScope, result);
 
-			auto frame = std::make_shared<TextMateRuleStackFrame>();
-			frame->parent = stack;
-			frame->owningGrammar = best->owningGrammar;
-			frame->rule = best->rule;
-			frame->name = best->rule->name;
-			frame->contentName = best->rule->contentName;
-			frame->isWhileRule = (best->rule->kind == ERuleKind::BeginWhile);
-
-			const std::wstring& boundarySource = frame->isWhileRule ? best->rule->whileSource : best->rule->endSource;
-			if (!boundarySource.empty()) {
-				frame->endOrWhileSource = HasBackReference(boundarySource) ? SubstituteBackReferences(boundarySource, line, bestMatch) : boundarySource;
-				std::wstring diagnostic;
-				frame->endOrWhilePattern = OnigmoPattern::Compile(EncodeUtf8(frame->endOrWhileSource), &diagnostic);
-				// A compile failure here leaves endOrWhilePattern null; the
-				// frame can then only be closed by an enclosing `while`
-				// failing or by the document ending. See the field comment
-				// on TextMateRuleStackFrame::endOrWhilePattern.
-			}
-
-			stack = frame;
+			const auto& rule = best->rule;
+			const bool isWhile = rule.kind == ERuleKind::BeginWhile;
+			const auto& source = isWhile ? rule.WhileSource() : rule.EndSource();
+			auto boundary = HasBackReference(source) ? SubstituteBackReferences(source, subject, *bestMatch) : source;
+			const TextMateRuleStackFrame::Context context{
+				rule.Owner(), rule, rule.Name(), rule.ContentName(), isWhile,
+			};
+			stack = std::make_shared<const TextMateRuleStackFrame>(stack, context, std::move(boundary));
 			pos = whole.utf16End;
 		}
 
-		if (pos == positionAtLoopStart && stack.get() == framePointerAtLoopStart && pos < lineLength) {
+		if (pos == positionAtLoopStart && stack.get() == framePointerAtLoopStart) {
 			// Neither the position nor the frame changed: a zero-width
 			// `Match` (or a zero-width boundary match that somehow left the
 			// same frame pointer, which should not normally happen) would
@@ -472,8 +452,14 @@ TextMateLineTokenizeResult TextMateTokenizer::TokenizeLine(std::wstring_view lin
 			// differs there -- so legitimate lookahead-only begin/end rules
 			// keep working; `maxIterations` above remains the backstop for
 			// a pathological push/pop cycle that never consumes text.
-			result.tokens.push_back(TextMateToken{pos, pos + 1, BuildScopePath(stack, true)});
-			pos += 1;
+			if (pos == subject.size()) break;
+			// ByteOffsetOf rounds an interior UTF-16 offset forward to the
+			// next scalar. A fallback token must keep surrogate pairs intact.
+			const auto next = encoded.Utf16OffsetOf(encoded.ByteOffsetOf(pos + 1));
+			if (pos < lineLength) {
+				result.emplace_back(pos, next, BuildScopePath(stack, true));
+			}
+			pos = next;
 		}
 	}
 

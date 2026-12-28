@@ -6,11 +6,12 @@
 */
 #include "pch.h"
 
-#include "terminal/window/TerminalLegacyRendererBaseline.h"
+#include "cxx/ResourceHolder.hpp"
+#include "terminal/support/TerminalLegacyRendererBaseline.h"
 #include "terminal/model/TerminalModel.h"
-#include "terminal/window/TerminalBuiltinGlyphRenderer.h"
-#include "terminal/window/TerminalDWriteRenderer.h"
-#include "terminal/window/TerminalRenderPlan.h"
+#include "terminal/presentation/TerminalBuiltinGlyphRenderer.h"
+#include "terminal/presentation/TerminalDWriteRenderer.h"
+#include "terminal/presentation/TerminalRenderPlan.h"
 
 #include <Windows.h>
 #include <d2d1.h>
@@ -27,9 +28,11 @@
 #include <cstdint>
 #include <chrono>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <locale>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -41,7 +44,6 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr std::array<std::uint32_t, 4> kSupportedDpis{ 96, 120, 144, 192 };
 constexpr std::uint32_t kMinimumDimension = 1;
 constexpr std::uint32_t kDefaultVisibleColumns = 120;
 constexpr std::uint32_t kDefaultVisibleRows = 8;
@@ -67,11 +69,6 @@ Geometry GeometryForDpi(std::uint32_t dpi) noexcept
 			std::max(1u, static_cast<unsigned int>(std::lround(14.0 * static_cast<double>(dpi) / 96.0)))
 		};
 	}
-}
-
-bool IsSupportedDpi(std::uint32_t dpi) noexcept
-{
-	return std::find(kSupportedDpis.begin(), kSupportedDpis.end(), dpi) != kSupportedDpis.end();
 }
 
 struct ProcessStats final {
@@ -207,23 +204,24 @@ void WarmGdiAccounting() noexcept
 	::GdiFlush();
 }
 
-bool HasFontFamily(HDC dc, std::wstring_view family) noexcept
+bool HasFontFamily(HDC dc, const std::wstring& family) noexcept
 {
 	if( dc == nullptr || family.empty() ) return false;
-	const auto font = ::CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+	cxx::ResourceHolder<&::DeleteObject, HFONT> font(::CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
 		DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_NATURAL_QUALITY,
-		FIXED_PITCH | FF_MODERN, std::wstring(family).c_str());
-	if( font == nullptr ) return false;
-	const auto old = static_cast<HFONT>(::SelectObject(dc, font));
+		FIXED_PITCH | FF_MODERN, family.c_str()));
+	if( font.get() == nullptr ) return false;
+	const auto old = static_cast<HFONT>(::SelectObject(dc, font.get()));
+	if( old == nullptr || old == HGDI_ERROR ) return false;
 	wchar_t actual[LF_FACESIZE]{};
 	const auto length = ::GetTextFaceW(dc, LF_FACESIZE, actual);
-	if( old != nullptr && old != HGDI_ERROR ) ::SelectObject(dc, old);
-	const auto deleted = ::DeleteObject(font);
-	if( deleted == FALSE || length == 0 ) return false;
-	return ::_wcsicmp(actual, std::wstring(family).c_str()) == 0;
+	::SelectObject(dc, old);
+	// The probe must report a failed GDI release before measurement starts.
+	if( ::DeleteObject(font.release()) == FALSE || length == 0 ) return false;
+	return ::_wcsicmp(actual, family.c_str()) == 0;
 }
 
-std::wstring SelectFontFamily(HDC dc, const TerminalLegacyRendererConditions& conditions) noexcept
+std::wstring SelectFontFamily(HDC dc, const TerminalLegacyRendererConditions& conditions)
 {
 	if( HasFontFamily(dc, conditions.preferredFont) ) return conditions.preferredFont;
 	if( HasFontFamily(dc, conditions.fallbackFont) ) return conditions.fallbackFont;
@@ -242,7 +240,9 @@ std::wstring Utf16(std::uint32_t scalar)
 
 void AppendAscii(std::vector<TerminalLegacyRendererCell>& result, std::wstring_view text)
 {
-	for( const auto character : text ) result.push_back({ std::wstring(1, character), 1, false });
+	std::ranges::transform(text, std::back_inserter(result), [](wchar_t character) {
+		return TerminalLegacyRendererCell{ std::wstring(1, character), 1, false };
+	});
 }
 
 void AppendTui(std::vector<TerminalLegacyRendererCell>& result)
@@ -279,13 +279,15 @@ void AppendMixedPattern(std::vector<TerminalLegacyRendererCell>& result)
 	AppendAscii(result, L" ");
 }
 
+// The corpus owns the text for the entire measurement. Placement freezes
+// each view together with the geometry used by all comparison backends.
 struct PlacedCell final {
-	std::wstring_view text;
-	LONG x{};
-	LONG y{};
-	LONG width{};
-	LONG height{};
-	std::uint8_t occupiedColumns{};
+	const std::wstring_view text;
+	const LONG x{};
+	const LONG y{};
+	const LONG width{};
+	const LONG height{};
+	const std::uint8_t occupiedColumns{};
 };
 
 std::vector<PlacedCell> PlaceCells(const std::vector<TerminalLegacyRendererCell>& cells,
@@ -305,7 +307,7 @@ std::vector<PlacedCell> PlaceCells(const std::vector<TerminalLegacyRendererCell>
 		}
 		if( row >= conditions.rows ) break;
 		placed.push_back({
-			cell.text,
+			cell.Text(),
 			static_cast<LONG>(column * geometry.cellWidth),
 			static_cast<LONG>(row * geometry.cellHeight),
 			static_cast<LONG>(occupiedColumns * geometry.cellWidth),
@@ -317,26 +319,64 @@ std::vector<PlacedCell> PlaceCells(const std::vector<TerminalLegacyRendererCell>
 	return placed;
 }
 
-struct DirectWriteRun final {
-	std::wstring text;
-	LONG x{};
-	LONG y{};
-	LONG width{};
-	LONG height{};
+class DirectWriteRun final {
+private:
+	std::wstring m_text;
+	LONG m_width;
+
+public:
+	explicit DirectWriteRun(const PlacedCell& cell)
+		: m_text(cell.text), m_width(cell.width), x(cell.x), y(cell.y), height(cell.height) {}
+
+	[[nodiscard]] bool TryAppend(const PlacedCell& cell)
+	{
+		if( cell.occupiedColumns != 1 || cell.text.size() != 1 || y != cell.y || x + m_width != cell.x ) return false;
+		m_text.append(cell.text);
+		m_width += cell.width;
+		return true;
+	}
+
+	[[nodiscard]] const std::wstring& Text() const noexcept { return m_text; }
+	[[nodiscard]] LONG Width() const noexcept { return m_width; }
+
+	const LONG x;
+	const LONG y;
+	const LONG height;
 };
 
-class DirectWriteTextAnalysisSource final : public IDWriteTextAnalysisSource {
+// Keep the frozen benchmark's one allocation and one initial COM reference
+// per analysis object. Only the factory can transfer a newly owned object
+// into a ComPtr. The last Release takes it back for concrete destruction.
+template<class Implementation, class Interface>
+class DirectWriteAnalysisObject : public Interface {
+protected:
+	class ConstructionKey final {
+		friend class DirectWriteAnalysisObject;
+		ConstructionKey() = default;
+	};
+
+	DirectWriteAnalysisObject() = default;
+	~DirectWriteAnalysisObject() = default;
+
 public:
-	explicit DirectWriteTextAnalysisSource(std::wstring_view text) noexcept
-		: m_text(text)
+	DirectWriteAnalysisObject(const DirectWriteAnalysisObject&) = delete;
+	DirectWriteAnalysisObject& operator=(const DirectWriteAnalysisObject&) = delete;
+
+	template<class... Args>
+	[[nodiscard]] static ComPtr<Implementation> Create(Args&&... args)
 	{
+		auto object = std::make_unique<Implementation>(ConstructionKey{}, std::forward<Args>(args)...);
+		ComPtr<Implementation> owner;
+		owner.Attach(object.release());
+		return owner;
 	}
+
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) noexcept override
 	{
 		if( object == nullptr ) return E_POINTER;
 		*object = nullptr;
-		if( iid == __uuidof(IUnknown) || iid == __uuidof(IDWriteTextAnalysisSource) ) {
-			*object = static_cast<IDWriteTextAnalysisSource*>(this);
+		if( iid == __uuidof(IUnknown) || iid == __uuidof(Interface) ) {
+			*object = static_cast<Interface*>(this);
 			AddRef();
 			return S_OK;
 		}
@@ -346,8 +386,22 @@ public:
 	ULONG STDMETHODCALLTYPE Release() noexcept override
 	{
 		const auto references = static_cast<ULONG>(::InterlockedDecrement(&m_references));
-		if( references == 0 ) delete this;
+		if( references == 0 ) {
+			const std::unique_ptr<Implementation> finalOwner(static_cast<Implementation*>(this));
+		}
 		return references;
+	}
+
+private:
+	volatile LONG m_references{ 1 };
+};
+
+class DirectWriteTextAnalysisSource final :
+	public DirectWriteAnalysisObject<DirectWriteTextAnalysisSource, IDWriteTextAnalysisSource> {
+public:
+	DirectWriteTextAnalysisSource(ConstructionKey, std::wstring_view text) noexcept
+		: m_text(text)
+	{
 	}
 	HRESULT STDMETHODCALLTYPE GetTextAtPosition(UINT32 position, WCHAR const** text, UINT32* length) noexcept override
 	{
@@ -395,41 +449,14 @@ public:
 		return S_OK;
 	}
 
-	~DirectWriteTextAnalysisSource() = default;
-
-	private:
-	std::wstring_view m_text;
-	volatile LONG m_references{ 1 };
+private:
+	const std::wstring_view m_text;
 };
 
-class DirectWriteTextAnalysisSink final : public IDWriteTextAnalysisSink {
+class DirectWriteTextAnalysisSink final :
+	public DirectWriteAnalysisObject<DirectWriteTextAnalysisSink, IDWriteTextAnalysisSink> {
 public:
-	DirectWriteTextAnalysisSink() noexcept = default;
-	~DirectWriteTextAnalysisSink() = default;
-	DirectWriteTextAnalysisSink(const DirectWriteTextAnalysisSink&) = delete;
-	DirectWriteTextAnalysisSink& operator=(const DirectWriteTextAnalysisSink&) = delete;
-
-	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) noexcept override
-	{
-		if( object == nullptr ) return E_POINTER;
-		*object = nullptr;
-		if( iid == __uuidof(IUnknown) || iid == __uuidof(IDWriteTextAnalysisSink) ) {
-			*object = static_cast<IDWriteTextAnalysisSink*>(this);
-			AddRef();
-			return S_OK;
-		}
-		return E_NOINTERFACE;
-	}
-	ULONG STDMETHODCALLTYPE AddRef() noexcept override
-	{
-		return static_cast<ULONG>(::InterlockedIncrement(&m_references));
-	}
-	ULONG STDMETHODCALLTYPE Release() noexcept override
-	{
-		const auto references = static_cast<ULONG>(::InterlockedDecrement(&m_references));
-		if( references == 0 ) delete this;
-		return references;
-	}
+	explicit DirectWriteTextAnalysisSink(ConstructionKey) noexcept {}
 	HRESULT STDMETHODCALLTYPE SetScriptAnalysis(UINT32, UINT32,
 		DWRITE_SCRIPT_ANALYSIS const* scriptAnalysis) noexcept override
 	{
@@ -460,7 +487,6 @@ public:
 	[[nodiscard]] UINT8 ResolvedBidiLevel() const noexcept { return m_resolvedBidiLevel; }
 
 private:
-	volatile LONG m_references{ 1 };
 	DWRITE_SCRIPT_ANALYSIS m_scriptAnalysis{};
 	UINT8 m_resolvedBidiLevel{};
 	bool m_hasScriptAnalysis{};
@@ -471,15 +497,8 @@ std::vector<DirectWriteRun> BuildDirectWriteRuns(const std::vector<PlacedCell>& 
 	std::vector<DirectWriteRun> runs;
 	runs.reserve(placed.size());
 	for( const auto& cell : placed ) {
-		const bool simpleCell = cell.occupiedColumns == 1 && cell.text.size() == 1;
-		const bool canJoin = simpleCell && !runs.empty() &&
-			runs.back().y == cell.y && runs.back().x + runs.back().width == cell.x;
-		if( canJoin ) {
-			runs.back().text.append(cell.text);
-			runs.back().width += cell.width;
-			continue;
-		}
-		runs.push_back({ std::wstring(cell.text), cell.x, cell.y, cell.width, cell.height });
+		if( !runs.empty() && runs.back().TryAppend(cell) ) continue;
+		runs.push_back(DirectWriteRun(cell));
 	}
 	return runs;
 }
@@ -494,7 +513,9 @@ public:
 
 class LegacyGdiBackend final : public RenderBackend {
 public:
-	LegacyGdiBackend(HDC dc, std::wstring family, const Geometry& geometry) noexcept
+	LegacyGdiBackend(const LegacyGdiBackend&) = delete;
+	LegacyGdiBackend& operator=(const LegacyGdiBackend&) = delete;
+	LegacyGdiBackend(HDC dc, const std::wstring& family, const Geometry& geometry) noexcept
 		: m_dc(dc)
 	{
 		m_font = ::CreateFontW(-static_cast<int>(geometry.fontPixelHeight), 0, 0, 0,
@@ -633,13 +654,13 @@ GdiPlusRuntime& GetGdiPlusRuntime() noexcept
 
 class GdiPlusBackend final : public RenderBackend {
 public:
-	GdiPlusBackend(HDC dc, std::wstring family, const Geometry& geometry) noexcept
+	GdiPlusBackend(HDC dc, std::wstring family, const Geometry& geometry)
 		: m_dc(dc), m_family(std::move(family)), m_geometry(geometry)
 	{
 		if( !GetGdiPlusRuntime().EnsureStarted() ) return;
 		m_gdiPlusReady = true;
 		m_graphics = std::make_unique<Gdiplus::Graphics>(m_dc);
-		if( !m_graphics ) return;
+		if( m_graphics->GetLastStatus() != Gdiplus::Ok ) return;
 		m_graphics->SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
 		m_graphics->SetSmoothingMode(Gdiplus::SmoothingModeNone);
 		m_graphics->SetTextRenderingHint(Gdiplus::TextRenderingHintSingleBitPerPixelGridFit);
@@ -649,7 +670,7 @@ public:
 			Gdiplus::UnitPixel);
 		m_brush = std::make_unique<Gdiplus::SolidBrush>(Gdiplus::Color(255, 0xDC, 0xDF, 0xE4));
 		m_format = std::make_unique<Gdiplus::StringFormat>();
-		if( m_format ) m_format->SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+		m_format->SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 	}
 	~GdiPlusBackend() noexcept override
 	{
@@ -700,6 +721,29 @@ private:
 	std::unique_ptr<Gdiplus::Font> m_font;
 	std::unique_ptr<Gdiplus::SolidBrush> m_brush;
 	std::unique_ptr<Gdiplus::StringFormat> m_format;
+};
+
+// End an open draw even when allocating a run, analysis object or glyph
+// buffer throws. The caller still gets the original error on normal exit.
+class DirectWriteDraw final {
+public:
+	DirectWriteDraw(ID2D1DCRenderTarget& target, TerminalLegacyRendererCounters& counters) noexcept
+		: m_target(&target), m_counters(counters) { target.BeginDraw(); }
+	~DirectWriteDraw() noexcept { if( m_target ) (void)Finish(); }
+	DirectWriteDraw(const DirectWriteDraw&) = delete;
+	DirectWriteDraw& operator=(const DirectWriteDraw&) = delete;
+
+	[[nodiscard]] HRESULT Finish() noexcept
+	{
+		const auto result = std::exchange(m_target, nullptr)->EndDraw();
+		++m_counters.d2dEndDrawCalls;
+		if( result == D2DERR_RECREATE_TARGET ) ++m_counters.d2dTargetLosses;
+		return result;
+	}
+
+private:
+	ID2D1DCRenderTarget* m_target;
+	TerminalLegacyRendererCounters& m_counters;
 };
 
 class DirectWriteBackend final : public RenderBackend {
@@ -767,14 +811,15 @@ public:
 		}
 		++counters.d2dTargetBinds;
 		m_target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-		m_target->BeginDraw();
+		DirectWriteDraw draw(*m_target.Get(), counters);
 		bool ok = true;
 		const auto runs = BuildDirectWriteRuns(placed);
 		for( const auto& run : runs ) {
+			const auto& text = run.Text();
 			ComPtr<IDWriteTextLayout> layout;
-			const auto hr = m_dwriteFactory->CreateTextLayout(run.text.data(),
-				static_cast<UINT32>(run.text.size()), m_textFormat.Get(),
-				static_cast<FLOAT>(run.width), static_cast<FLOAT>(geometry.cellHeight), layout.GetAddressOf());
+			const auto hr = m_dwriteFactory->CreateTextLayout(text.data(),
+				static_cast<UINT32>(text.size()), m_textFormat.Get(),
+				static_cast<FLOAT>(run.Width()), static_cast<FLOAT>(geometry.cellHeight), layout.GetAddressOf());
 			++counters.textLayoutCreates;
 			if( FAILED(hr) || layout == nullptr ) {
 				error = "IDWriteFactory::CreateTextLayout failed";
@@ -782,15 +827,14 @@ public:
 				break;
 			}
 			if( m_explicitShapingStages ) {
-				ComPtr<DirectWriteTextAnalysisSource> source;
-				source.Attach(new DirectWriteTextAnalysisSource(run.text));
+				const auto source = DirectWriteTextAnalysisSource::Create(text);
 				ComPtr<IDWriteFont> mappedFont;
 				UINT32 mappedLength{};
 				FLOAT scaleFactor = 1.0f;
 				HRESULT mapResult = E_NOINTERFACE;
 				if( m_fontFallback != nullptr ) {
 					mapResult = m_fontFallback->MapCharacters(source.Get(), 0,
-						static_cast<UINT32>(run.text.size()), m_fontCollection.Get(), m_family.c_str(),
+						static_cast<UINT32>(text.size()), m_fontCollection.Get(), m_family.c_str(),
 						DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
 						DWRITE_FONT_STRETCH_NORMAL, &mappedLength, mappedFont.GetAddressOf(), &scaleFactor);
 				}
@@ -801,20 +845,19 @@ public:
 					static_cast<void>(mappedFont->CreateFontFace(mappedFontFace.GetAddressOf()));
 				}
 				IDWriteFontFace* shapingFontFace = mappedFontFace != nullptr ? mappedFontFace.Get() : m_fontFace.Get();
-				ComPtr<DirectWriteTextAnalysisSink> sink;
-				sink.Attach(new DirectWriteTextAnalysisSink());
+				const auto sink = DirectWriteTextAnalysisSink::Create();
 				const auto analysisResult = m_textAnalyzer->AnalyzeScript(source.Get(), 0,
-					static_cast<UINT32>(run.text.size()), sink.Get());
+					static_cast<UINT32>(text.size()), sink.Get());
 				if( SUCCEEDED(analysisResult) ) ++counters.analysisCalls;
 				if( SUCCEEDED(analysisResult) && sink->HasScriptAnalysis() && shapingFontFace != nullptr ) {
-					const auto textLength = static_cast<UINT32>(run.text.size());
+					const auto textLength = static_cast<UINT32>(text.size());
 					const auto maxGlyphCount = std::max<UINT32>(16u, textLength + (textLength / 2u) + 16u);
 					std::vector<UINT16> clusterMap(textLength);
 					std::vector<DWRITE_SHAPING_TEXT_PROPERTIES> textProperties(textLength);
 					std::vector<UINT16> glyphIndices(maxGlyphCount);
 					std::vector<DWRITE_SHAPING_GLYPH_PROPERTIES> glyphProperties(maxGlyphCount);
 					UINT32 glyphCount{};
-					const auto glyphResult = m_textAnalyzer->GetGlyphs(run.text.data(), textLength,
+					const auto glyphResult = m_textAnalyzer->GetGlyphs(text.data(), textLength,
 						shapingFontFace, FALSE, sink->ResolvedBidiLevel() % 2 != 0,
 						&sink->ScriptAnalysis(), L"en-us", nullptr, nullptr, nullptr, 0,
 						maxGlyphCount, clusterMap.data(), textProperties.data(), glyphIndices.data(),
@@ -823,7 +866,7 @@ public:
 						++counters.glyphsCalls;
 						std::vector<FLOAT> glyphAdvances(glyphCount);
 						std::vector<DWRITE_GLYPH_OFFSET> glyphOffsets(glyphCount);
-						const auto placementResult = m_textAnalyzer->GetGlyphPlacements(run.text.data(),
+						const auto placementResult = m_textAnalyzer->GetGlyphPlacements(text.data(),
 							clusterMap.data(), textProperties.data(), textLength, glyphIndices.data(),
 							glyphProperties.data(), glyphCount, shapingFontFace,
 							static_cast<FLOAT>(m_geometry.fontPixelHeight) * scaleFactor, FALSE,
@@ -841,10 +884,8 @@ public:
 				layout.Get(), m_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 			++counters.d2dDrawCalls;
 		}
-		const auto endResult = m_target->EndDraw();
-		++counters.d2dEndDrawCalls;
+		const auto endResult = draw.Finish();
 		if( endResult == D2DERR_RECREATE_TARGET ) {
-			++counters.d2dTargetLosses;
 			error = "D2DERR_RECREATE_TARGET";
 			ok = false;
 		} else if( FAILED(endResult) ) {
@@ -893,14 +934,14 @@ struct CandidateStyleContext final {
 	COLORREF background{};
 };
 
-TerminalRenderStyle ResolveCandidateStyle(void* context, const TerminalAttributes& attributes,
+TerminalRenderStyle ResolveCandidateStyle(const void* context, const TerminalAttributes& attributes,
 	bool selected) noexcept
 {
 	const auto& colors = *static_cast<const CandidateStyleContext*>(context);
-	const bool usesSurfaceDefaultBackground = !selected && !attributes.inverse &&
-		attributes.background.kind == TerminalColorKind::Default;
+	const bool usesSurfaceDefaultBackground = !selected && !attributes.Inverse() &&
+		attributes.Background().kind == TerminalColorKind::Default;
 	return { colors.foreground, selected ? RGB(0x40, 0x50, 0x70) : colors.background,
-		attributes.bold, attributes.underline, attributes.inverse, selected, usesSurfaceDefaultBackground };
+		attributes.Bold(), attributes.Underline(), attributes.Inverse(), selected, usesSurfaceDefaultBackground };
 }
 
 void AppendCandidateCodepoints(TerminalModel& model, std::wstring_view text)
@@ -927,7 +968,7 @@ std::unique_ptr<TerminalModel> BuildCandidateModel(const TerminalLegacyRendererC
 	std::uint64_t occupiedColumns{};
 	for( const auto& cell : cells ) {
 		if( occupiedColumns >= targetColumns ) break;
-		AppendCandidateCodepoints(*model, cell.text);
+		AppendCandidateCodepoints(*model, cell.Text());
 		occupiedColumns += std::max<std::uint8_t>(1, cell.occupiedColumns);
 	}
 	return model;
@@ -935,6 +976,8 @@ std::unique_ptr<TerminalModel> BuildCandidateModel(const TerminalLegacyRendererC
 
 class CandidateNativeBackend final : public RenderBackend {
 public:
+	CandidateNativeBackend(const CandidateNativeBackend&) = delete;
+	CandidateNativeBackend& operator=(const CandidateNativeBackend&) = delete;
 	CandidateNativeBackend(HDC dc, std::wstring family, const Geometry& geometry,
 		const TerminalLegacyRendererConditions& conditions,
 		const std::vector<TerminalLegacyRendererCell>& cells)
@@ -1122,7 +1165,9 @@ std::string NarrowAscii(std::wstring_view value)
 {
 	std::string result;
 	result.reserve(value.size());
-	for( const auto character : value ) result.push_back(character <= 0x7F ? static_cast<char>(character) : '?');
+	std::ranges::transform(value, std::back_inserter(result), [](wchar_t character) {
+		return character <= 0x7F ? static_cast<char>(character) : '?';
+	});
 	return result;
 }
 
@@ -1209,7 +1254,10 @@ std::vector<TerminalLegacyRendererCell> BuildTerminalLegacyRendererCorpus(Termin
 		while( occupiedColumns < targetColumns ) {
 			const auto before = result.size();
 			AppendMixedPattern(result);
-			for( std::size_t i = before; i < result.size(); ++i ) occupiedColumns += result[i].occupiedColumns;
+			occupiedColumns = std::accumulate(result.begin() + static_cast<std::ptrdiff_t>(before),
+				result.end(), occupiedColumns, [](std::uint64_t total, const auto& cell) {
+					return total + cell.occupiedColumns;
+				});
 		}
 		break;
 	}
@@ -1238,7 +1286,7 @@ TerminalLegacyRendererResult RunTerminalLegacyRenderer(const TerminalLegacyRende
 	const auto cells = BuildTerminalLegacyRendererCorpus(conditions.corpus);
 	for( const auto& cell : cells ) {
 		++result.corpusCellCount;
-		result.corpusUtf16CodeUnits += cell.text.size();
+		result.corpusUtf16CodeUnits += cell.Text().size();
 		result.corpusOccupiedColumns += std::max<std::uint8_t>(1, cell.occupiedColumns);
 	}
 	WarmGdiAccounting();
@@ -1388,7 +1436,7 @@ std::string SerializeTerminalLegacyRendererResult(const TerminalLegacyRendererRe
 	output.imbue(std::locale::classic());
 	output << "{\"schemaVersion\":" << result.schemaVersion
 		<< ",\"available\":" << (result.available ? "true" : "false")
-		<< ",\"unavailableReason\":\"" << EscapeJson(result.unavailableReason) << "\""
+		<< ",\"unavailableReason\":\"" << EscapeJson(result.UnavailableReason()) << "\""
 		<< ",\"backend\":\"" << TerminalLegacyRendererBackendName(result.backend) << "\""
 		<< ",\"corpus\":\"" << TerminalLegacyRendererCorpusName(result.corpus) << "\""
 		<< ",\"conditions\":{";
@@ -1396,7 +1444,7 @@ std::string SerializeTerminalLegacyRendererResult(const TerminalLegacyRendererRe
 		<< ",\"rows\":" << result.rows << ",\"cellWidth\":" << result.cellWidth
 		<< ",\"cellHeight\":" << result.cellHeight << ",\"fontPixelHeight\":" << result.fontPixelHeight
 		<< ",\"warmupFrames\":" << result.warmupFrames << ",\"frameCount\":" << result.frameCount
-		<< ",\"fontFamily\":\"" << EscapeJson(result.fontFamily) << "\"}";
+		<< ",\"fontFamily\":\"" << EscapeJson(result.FontFamily()) << "\"}";
 	output << ",\"corpusStats\":{";
 	output << "\"cellCount\":" << result.corpusCellCount << ",\"utf16CodeUnits\":"
 		<< result.corpusUtf16CodeUnits << ",\"occupiedColumns\":" << result.corpusOccupiedColumns << "}";
@@ -1405,9 +1453,9 @@ std::string SerializeTerminalLegacyRendererResult(const TerminalLegacyRendererRe
 	output << ",\"measurementInitializationMs\":";
 	AppendJsonNumber(output, result.measurementInitializationMs);
 	output << ",\"frameDurationMs\":[";
-	for( std::size_t i = 0; i < result.frameDurationMs.size(); ++i ) {
+	for( std::size_t i = 0; i < result.FrameDurationsMs().size(); ++i ) {
 		if( i != 0 ) output << ',';
-		AppendJsonNumber(output, result.frameDurationMs[i]);
+		AppendJsonNumber(output, result.FrameDurationsMs()[i]);
 	}
 	output << "]}";
 	output << ",\"resources\":{\"processGlobalPrivateBytesBefore\":" << result.processGlobalPrivateBytesBefore
@@ -1421,7 +1469,7 @@ std::string SerializeTerminalLegacyRendererResult(const TerminalLegacyRendererRe
 		<< result.privateBytesDelta << ",\"gdiObjectsBefore\":" << result.gdiObjectsBefore
 		<< ",\"gdiObjectsAfter\":" << result.gdiObjectsAfter << ",\"gdiObjectsDelta\":"
 		<< result.gdiObjectsDelta << "}";
-	const auto& counters = result.counters;
+	const auto& counters = result.Counters();
 	output << ",\"counters\":{\"frames\":" << counters.frames
 		<< ",\"extTextOutCalls\":" << counters.extTextOutCalls
 		<< ",\"gdiBatchCount\":" << counters.gdiBatchCount

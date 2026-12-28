@@ -61,15 +61,14 @@ void CViewCommander::Command_CHG_CHARSET(
 		// 文字コードの確認
 		eCharSet = GetDocument()->GetDocumentEncoding();	// 設定する文字コードセット
 		bBom     = GetDocument()->GetDocumentBomExist();	// 設定するBOM
-		int nRet = GetEditWindow()->m_cDlgSetCharSet.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), 
-						&eCharSet, &bBom );
-		if (!nRet) {
+		if (!GetEditWindow()->m_cDlgSetCharSet.DoModal(
+				G_AppInstance(), m_pCommanderView->GetHwnd(), eCharSet, bBom)) {
 			return;
 		}
 	}
 
 	// 文字コードの設定
-	GetDocument()->m_cDocFile.SetCodeSetChg( eCharSet, CCodeTypeName( eCharSet ).UseBom() & bBom );
+	GetDocument()->m_cDocFile.SetCodeSetChg( eCharSet, CCodeTypeName( eCharSet ).UseBom() && bBom );
 
 	// ステータス表示
 	GetCaret().ShowCaretPosInfo();
@@ -80,13 +79,12 @@ void CViewCommander::Command_CHG_CHARSET(
 */
 void CViewCommander::Command_CANCEL_MODE( int whereCursorIs )
 {
-	bool bBoxSelect = false;
 	if( m_pCommanderView->GetSelectionInfo().IsTextSelected() ) {
 		// 選択解除後のカーソル位置を決める。
 		CLayoutPoint ptTo ;
 		CLayoutRange rcMoveTo = GetSelect();
-		if( m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ) { // 矩形選択ではキャレットが改行の後ろに取り残されないように、左上。
-			bBoxSelect = true;
+		const bool bBoxSelect = m_pCommanderView->GetSelectionInfo().IsBoxSelecting();
+		if (bBoxSelect) { // 矩形選択ではキャレットが改行の後ろに取り残されないように、左上。
 			/* 2点を対角とする矩形を求める */
 			CLayoutRange rcSel;
 			TwoPointToRange(
@@ -113,7 +111,7 @@ void CViewCommander::Command_CANCEL_MODE( int whereCursorIs )
 			/* ファイルの最後に移動 */
 			Command_GOFILEEND(false);
 		} else {
-			if( !GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode && bBoxSelect ){
+			if( !m_pCommanderView->ViewSettings().m_sGeneral.m_bIsFreeCursorMode && bBoxSelect ){
 				// 2013.04.22 Moca 矩形選択のとき左上固定をやめたので代わりにEOLより右だった場合にEOLに補正する
 				const CLayout*	pcLayout = GetDocument()->m_cLayoutMgr.SearchLineByLayoutY( ptTo.y );
 				if(pcLayout){
@@ -122,14 +120,14 @@ void CViewCommander::Command_CANCEL_MODE( int whereCursorIs )
 			}
 
 			GetCaret().MoveCursor( ptTo, true );
-			GetCaret().m_nCaretPosX_Prev = GetCaret().GetCaretLayoutPos().GetX2();
+			GetCaret().RememberCurrentColumn();
 		}
 	}else{
 		// 2011.12.05 Moca 選択中の未選択状態でもLockの解除と描画が必要
 		if( m_pCommanderView->GetSelectionInfo().IsTextSelecting()
 				|| m_pCommanderView->GetSelectionInfo().IsBoxSelecting() ){
 			m_pCommanderView->GetSelectionInfo().DisableSelectArea(true);
-			GetCaret().m_cUnderLine.CaretUnderLineON(true,false);
+			GetCaret().DrawHighlight(false);
 			m_pCommanderView->GetSelectionInfo().PrintSelectionInfoMsg();
 		}
 	}

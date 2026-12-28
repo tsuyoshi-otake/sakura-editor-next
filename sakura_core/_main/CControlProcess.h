@@ -27,7 +27,7 @@ class CControlTray;
 
 namespace platform::controlipc {
 class CControlPlatformRuntime;
-struct ControlPlatformRuntimeResult;
+class ControlPlatformRuntimeResult;
 }
 
 //! Stable launcher-observable terminal outcomes for control-process startup.
@@ -63,7 +63,7 @@ class CControlProcess final : public CProcess {
 public:
 	CControlProcess(HINSTANCE hInstance, LPCWSTR lpCmdLine);
 
-	~CControlProcess();
+	~CControlProcess() override;
 
 	std::filesystem::path GetIniFileName() const override;
 	[[nodiscard]] static DWORD StartupExitCodeFor(
@@ -87,7 +87,7 @@ private:
 
 	HANDLE			m_hMutex = nullptr;					//!< アプリケーション実行検出用ミューテックス
 	HANDLE			m_hMutexCP = nullptr;				//!< コントロールプロセスミューテックス
-	CControlTray*	m_pcTray = nullptr;
+	std::unique_ptr<CControlTray> m_pcTray;
 	std::unique_ptr<platform::controlipc::CControlPlatformRuntime> m_controlPlatformRuntime;
 	DWORD m_startupExitCode = static_cast<DWORD>(EControlProcessStartupExitCode::InitializationFailed);
 	bool m_launcherOwnsStartupError = false;

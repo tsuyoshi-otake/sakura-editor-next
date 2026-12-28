@@ -302,7 +302,9 @@ public:
 			::wcscpy_s(std::data(tEntryValue), std::size(tEntryValue), std::data(entryValue));
 			return true;
 		} else {
-			SetProfileData(sectionName, entryKey, std::wstring_view{ std::data(tEntryValue), std::size(tEntryValue) });
+			// span は容量を含む。終端以降を保存すると、同じ容量のバッファにも読み戻せない。
+			const std::wstring_view text(tEntryValue.data(), tEntryValue.size());
+			SetProfileData(sectionName, entryKey, text.substr(0, text.find(L'\0')));
 			return true;
 		}
 	}

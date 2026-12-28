@@ -18,6 +18,8 @@
 #define SAKURA_CPPAMACROMGR_C2A77DE3_E368_4D65_AC46_7E743718D84A_H_
 #pragma once
 
+#include <memory>
+
 #include <Windows.h>
 #include "CKeyMacroMgr.h"
 #include "CPPA.h"
@@ -34,7 +36,7 @@ public:
 	||  Constructors
 	*/
 	CPPAMacroMgr();
-	~CPPAMacroMgr();
+	~CPPAMacroMgr() override;
 
 	/*
 	||	PPA.DLLに委譲する部分
@@ -46,7 +48,7 @@ public:
 	static class CPPA m_cPPA;
 
 	// Apr. 29, 2002 genta
-	static CMacroManagerBase* Creator(const WCHAR* ext);
+	static std::unique_ptr<CMacroManagerBase> Creator(const WCHAR* ext);
 	static void declare(void);
 
 protected:

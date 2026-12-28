@@ -47,16 +47,12 @@ CProcess::CProcess(
 std::filesystem::path CProcess::GetIniFileName() const
 {
 	if (m_cShareData.IsPrivateSettings()) {
-		// Read through this process's own CShareData member instead of the
-		// process-wide GetDllShareData() singleton accessor used elsewhere;
-		// TryGetResolvedProfileDirectory() right below already establishes
-		// this is the same shared-memory mapping. The explicit null check
-		// preserves GetDllShareData()'s original fail-fast throw.
+		// Private INI access requires this process's live mapping.
 		const DLLSHAREDATA *pShareData = m_cShareData.GetDllShareDataPtr();
 		if (!pShareData) {
 			throw std::domain_error("DLLSHAREDATA is not initialized");
 		}
-		return pShareData->m_szPrivateIniFile.c_str();
+		return pShareData->PrivateIniFile().c_str();
 	}
 	return GetExeFileName().replace_extension(L".ini");
 }
@@ -68,7 +64,7 @@ std::optional<std::filesystem::path> CProcess::TryGetResolvedProfileDirectory() 
 		return std::nullopt;
 	}
 
-	const auto& frozenIniFile = shareData->m_szPrivateIniFile;
+	const auto& frozenIniFile = shareData->PrivateIniFile();
 	const auto* const begin = frozenIniFile.data();
 	const auto* const end = begin + frozenIniFile.BUFFER_COUNT;
 	const auto terminator = std::find(begin, end, L'\0');
@@ -87,11 +83,9 @@ std::optional<std::filesystem::path> CProcess::TryGetResolvedProfileDirectory() 
 		frozenIniPath.filename() == L"." || frozenIniPath.filename() == L"..") {
 		return std::nullopt;
 	}
-	for (const auto& component : frozenIniPath) {
-		if (component == L"." || component == L"..") {
-			return std::nullopt;
-		}
-	}
+	if (std::any_of(frozenIniPath.begin(), frozenIniPath.end(), [](const auto& component) {
+		return component == L"." || component == L"..";
+	})) return std::nullopt;
 
 	const auto directory = frozenIniPath.parent_path().lexically_normal();
 	if (directory.empty() || !directory.is_absolute()) {
@@ -130,13 +124,18 @@ bool CProcess::InitializeProcess()
 */
 DWORD CProcess::Run()
 {
-	if( InitializeProcess() )
-	{
-			MainLoop() ;
-			OnExitProcess();
-		return ERROR_SUCCESS;
-	}
-	return StartupFailureExitCode();
+	class MainWindowLifetime final {
+	public:
+		explicit MainWindowLifetime(CProcess& owner) noexcept : m_owner(owner) {}
+		~MainWindowLifetime() { m_owner.SetMainWindow(nullptr); }
+	private:
+		CProcess& m_owner;
+	} binding(*this);
+
+	if (!InitializeProcess()) return StartupFailureExitCode();
+	MainLoop();
+	OnExitProcess();
+	return ERROR_SUCCESS;
 }
 
 DWORD CProcess::StartupFailureExitCode() const noexcept

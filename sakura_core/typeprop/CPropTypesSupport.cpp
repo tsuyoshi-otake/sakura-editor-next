@@ -54,37 +54,29 @@ static const DWORD p_helpids3[] = {	//11500
 	0, 0
 };
 
-struct SHokanMethod{
-	int nMethod;
-	std::wstring name;
-};
-
-static std::vector<SHokanMethod>* GetHokanMethodList()
+namespace {
+TypeMethodList& CompletionMethods()
 {
-	static std::vector<SHokanMethod> methodList;
-	return &methodList;
+	static constexpr TYPE_NAME_ID<int> builtin[] = { { 0, STR_SMART_INDENT_NONE } };
+	static TypeMethodList methods(builtin);
+	return methods;
 }
+} // namespace
 
 // 2001/06/13 Start By asa-o: タイプ別設定の支援タブに関する処理
 
 /* メッセージ処理 */
-INT_PTR CPropTypesSupport::DispatchEvent(
-	HWND		hwndDlg,	// handle to dialog box
-	UINT		uMsg,		// message
-	WPARAM		wParam,		// first message parameter
-	LPARAM		lParam 		// second message parameter
-)
+INT_PTR CPropTypesSupport::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD		wNotifyCode;
 	WORD		wID;
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 p2 */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 		/* 入力補完 単語ファイル */
@@ -94,7 +86,7 @@ INT_PTR CPropTypesSupport::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode = HIWORD(wParam);	/* 通知コード */
 		wID			= LOWORD(wParam);	/* 項目ID､ コントロールID､ またはアクセラレータID */
-//		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+//		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 		switch( wNotifyCode ){
 		/* ボタン／チェックボックスがクリックされた */
 		case BN_CLICKED:
@@ -132,7 +124,6 @@ INT_PTR CPropTypesSupport::DispatchEvent(
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
 //		idCtrl = (int)wParam;
-		pNMHDR = (NMHDR*)lParam;
 //		pMNUD  = (NM_UPDOWN*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:	//Jul. 03, 2001 JEPRO 支援タブのヘルプを有効化
@@ -144,7 +135,7 @@ INT_PTR CPropTypesSupport::DispatchEvent(
 			return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPTYPE_PAGENUM_SUPPORT;
+			ActivatePage(ID_PROPTYPE_PAGENUM_SUPPORT);
 			return TRUE;
 		default:
 			break;
@@ -153,20 +144,8 @@ INT_PTR CPropTypesSupport::DispatchEvent(
 
 //From Here Jul. 05, 2001 JEPRO: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids3 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-//		break;
-//To Here  Jul. 05, 2001
-
-//@@@ 2001.11.17 add start MIK
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids3 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids3);
 //@@@ 2001.11.17 add end MIK
 	default:
 		break;
@@ -175,23 +154,15 @@ INT_PTR CPropTypesSupport::DispatchEvent(
 }
 
 /* ダイアログデータの設定 */
-void CPropTypesSupport::SetData( HWND hwndDlg )
+void CPropTypesSupport::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* 入力補完 単語ファイル */
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_HOKANFILE, m_Types.m_szHokanFile );
 
 	{
-		HWND hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_HOKAN_TYPE );
-		std::vector<SHokanMethod>* pMedothList = GetHokanMethodList();
-		ApiWrap::Combo_AddString( hCombo, LS(STR_SMART_INDENT_NONE) );
-		ApiWrap::Combo_SetCurSel( hCombo, 0 );
-		size_t nSize = pMedothList->size();
-		for( size_t i = 0; i < nSize; i++ ){
-			ApiWrap::Combo_AddString( hCombo, (*pMedothList)[i].name.c_str() );
-			if( m_Types.m_nHokanType == (*pMedothList)[i].nMethod ){
-				ApiWrap::Combo_SetCurSel( hCombo, i + 1 );
-			}
-		}
+		auto hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_HOKAN_TYPE );
+		const int selection = CompletionMethods().Populate(hCombo, m_Types.m_nHokanType);
+		ApiWrap::Combo_SetCurSel(hCombo, selection);
 	}
 
 //	2001/06/19 asa-o
@@ -218,7 +189,7 @@ void CPropTypesSupport::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 */
-int CPropTypesSupport::GetData( HWND hwndDlg )
+int CPropTypesSupport::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 //	2001/06/19	asa-o
 	/* 入力補完機能：英大文字小文字を同一視する */
@@ -232,12 +203,9 @@ int CPropTypesSupport::GetData( HWND hwndDlg )
 
 	// 入力補完種別
 	{
-		HWND hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_HOKAN_TYPE );
-		int i = ApiWrap::Combo_GetCurSel( hCombo );
-		if( 0 == i ){
-			m_Types.m_nHokanType = 0;
-		}else if( CB_ERR != i ){
-			m_Types.m_nHokanType = (*GetHokanMethodList())[i - 1].nMethod;
+		auto hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_HOKAN_TYPE );
+		if (const auto selected = TypeMethodList::Selected(hCombo)) {
+			m_Types.m_nHokanType = *selected;
 		}
 	}
 
@@ -263,15 +231,10 @@ int CPropTypesSupport::GetData( HWND hwndDlg )
 /*/
 void CPropTypesSupport::AddHokanMethod(int nMethod, const WCHAR* szName)
 {
-	SHokanMethod item = { nMethod, szName };
-	GetHokanMethodList()->push_back(item);
+	CompletionMethods().Add(nMethod, szName);
 }
 
 void CPropTypesSupport::RemoveHokanMethod(int nMethod, [[maybe_unused]] const WCHAR* szName)
 {
-	auto& list = *GetHokanMethodList();
-
-	if (const auto found = std::ranges::find_if(list, [nMethod](const SHokanMethod& hokanMethod) { return hokanMethod.nMethod == nMethod; }); found != list.end()) {
-		list.erase(found);
-	}
+	CompletionMethods().Remove(nMethod);
 }

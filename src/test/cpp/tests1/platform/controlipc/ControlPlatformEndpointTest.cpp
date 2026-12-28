@@ -25,16 +25,18 @@ std::filesystem::path UniqueProfilePath()
 			std::to_string(::GetTickCount64()));
 }
 
-ControlPlatformEndpointSnapshot AcceptingSnapshot(const CControlPlatformEndpoint& endpoint, std::uint64_t generation)
+ControlPlatformEndpointSnapshot Snapshot(const CControlPlatformEndpoint& endpoint, std::uint64_t generation,
+	ControlPlatformEndpointLifecycle lifecycle = ControlPlatformEndpointLifecycle::Accepting,
+	std::uint32_t processId = ::GetCurrentProcessId())
 {
-	return {
-		.controlProcessId = ::GetCurrentProcessId(),
-		.generation = generation,
-		.lifecycle = ControlPlatformEndpointLifecycle::Accepting,
-		.profileHash = endpoint.ProfileHash(),
-		.pipeName = BuildControlPipeName(endpoint.ProfileHash()),
-		.profileId = kProfileAuthorityId,
-	};
+	return { processId, generation, lifecycle, endpoint.ProfileHash(), BuildControlPipeName(endpoint.ProfileHash()),
+		kProfileAuthorityId };
+}
+
+ControlPlatformEndpointSnapshot MismatchedPipe(const CControlPlatformEndpoint& endpoint, std::uint64_t generation)
+{
+	return { ::GetCurrentProcessId(), generation, ControlPlatformEndpointLifecycle::Accepting,
+		endpoint.ProfileHash(), BuildControlPipeName(endpoint.ProfileHash()) + L"-unexpected", kProfileAuthorityId };
 }
 
 } // namespace
@@ -47,27 +49,37 @@ TEST(ControlPlatformEndpoint, ReaderObtainsAConsistentLiveSnapshotAndHonorsMinim
 	std::wstring diagnostic;
 	ASSERT_TRUE(control.CreateForControl(profile, diagnostic)) << diagnostic.c_str();
 	ASSERT_TRUE(editor.OpenForEditor(profile, diagnostic)) << diagnostic.c_str();
-	auto starting = AcceptingSnapshot(control, 8);
-	starting.lifecycle = ControlPlatformEndpointLifecycle::Starting;
+	const auto starting = Snapshot(control, 8, ControlPlatformEndpointLifecycle::Starting);
 	ASSERT_TRUE(control.Publish(starting, diagnostic)) << diagnostic.c_str();
 	EXPECT_FALSE(editor.Read({ .minimumGeneration = 0, .requireLiveControlProcess = true }).has_value());
-	ASSERT_TRUE(control.Publish(AcceptingSnapshot(control, 9), diagnostic)) << diagnostic.c_str();
+	ASSERT_TRUE(control.Publish(Snapshot(control, 9), diagnostic)) << diagnostic.c_str();
 
 	const auto snapshot = editor.Read({ .minimumGeneration = 9, .requireLiveControlProcess = true });
 	ASSERT_TRUE(snapshot.has_value());
-	EXPECT_EQ(::GetCurrentProcessId(), snapshot->controlProcessId);
-	EXPECT_EQ(9u, snapshot->generation);
-	EXPECT_EQ(ControlPlatformEndpointLifecycle::Accepting, snapshot->lifecycle);
-	EXPECT_EQ(kProfileAuthorityId, snapshot->profileId);
-	EXPECT_EQ(control.ProfileHash(), snapshot->profileHash);
-	EXPECT_EQ(BuildControlPipeName(control.ProfileHash()), snapshot->pipeName);
+	EXPECT_EQ(::GetCurrentProcessId(), snapshot->ControlProcessId());
+	EXPECT_EQ(9u, snapshot->Generation());
+	EXPECT_EQ(ControlPlatformEndpointLifecycle::Accepting, snapshot->Lifecycle());
+	EXPECT_EQ(kProfileAuthorityId, snapshot->ProfileId());
+	EXPECT_EQ(control.ProfileHash(), snapshot->ProfileHash());
+	EXPECT_EQ(BuildControlPipeName(control.ProfileHash()), snapshot->PipeName());
 	EXPECT_FALSE(editor.Read({ .minimumGeneration = 10, .requireLiveControlProcess = true }).has_value());
-	auto stopping = AcceptingSnapshot(control, 10);
-	stopping.lifecycle = ControlPlatformEndpointLifecycle::Stopping;
+
+	// A failed replacement closes the previous view rather than returning
+	// a stale live descriptor. Reopening the original identity is still safe.
+	const auto absent = profile / L"absent";
+	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::NotPublished,
+		editor.OpenForEditorDetailed(absent).Disposition());
+	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::Closed, editor.ReadDetailed().Disposition());
+	EXPECT_TRUE(editor.ProfileHash().empty());
+	EXPECT_TRUE(editor.MappingName().empty());
+	editor.Close();
+	ASSERT_TRUE(editor.OpenForEditor(profile, diagnostic)) << diagnostic.c_str();
+	ASSERT_TRUE(editor.Read({ .minimumGeneration = 9 }).has_value());
+	EXPECT_FALSE(editor.Publish(Snapshot(control, 10), diagnostic));
+	const auto stopping = Snapshot(control, 10, ControlPlatformEndpointLifecycle::Stopping);
 	EXPECT_TRUE(control.Publish(stopping, diagnostic)) << diagnostic.c_str();
 	EXPECT_FALSE(editor.Read({ .minimumGeneration = 0, .requireLiveControlProcess = true }).has_value());
-	auto stopped = AcceptingSnapshot(control, 11);
-	stopped.lifecycle = ControlPlatformEndpointLifecycle::Stopped;
+	const auto stopped = Snapshot(control, 11, ControlPlatformEndpointLifecycle::Stopped);
 	EXPECT_TRUE(control.Publish(stopped, diagnostic)) << diagnostic.c_str();
 	EXPECT_FALSE(editor.Read({ .minimumGeneration = 0, .requireLiveControlProcess = true }).has_value());
 }
@@ -81,26 +93,29 @@ TEST(ControlPlatformEndpoint, PublishesOnlyCanonicalAuthorityIdentityAndReaderRe
 	ASSERT_TRUE(control.CreateForControl(profile, diagnostic)) << diagnostic.c_str();
 	ASSERT_TRUE(editor.OpenForEditor(profile, diagnostic)) << diagnostic.c_str();
 
-	auto valid = AcceptingSnapshot(control, 1);
+	const auto valid = Snapshot(control, 1);
 	EXPECT_TRUE(control.Publish(valid, diagnostic)) << diagnostic.c_str();
 	const auto roundTrip = editor.Read({ .minimumGeneration = 1, .requireLiveControlProcess = true });
 	ASSERT_TRUE(roundTrip.has_value());
-	EXPECT_EQ(kProfileAuthorityId, roundTrip->profileId);
+	EXPECT_EQ(kProfileAuthorityId, roundTrip->ProfileId());
 
-	auto empty = valid;
-	empty.profileId.clear();
-	EXPECT_FALSE(control.Publish(empty, diagnostic));
+	const auto withAuthority = [&](std::string id) {
+		return ControlPlatformEndpointSnapshot{ valid.ControlProcessId(), valid.Generation(), valid.Lifecycle(),
+			valid.ProfileHash(), valid.PipeName(), std::move(id) };
+	};
+	EXPECT_FALSE(control.Publish(withAuthority({}), diagnostic));
+	auto malformed = valid.ProfileId();
+	malformed[0] = 'A';
+	EXPECT_FALSE(control.Publish(withAuthority(std::move(malformed)), diagnostic));
+	EXPECT_FALSE(control.Publish(withAuthority(valid.ProfileId() + '0'), diagnostic));
 
-	auto malformed = valid;
-	malformed.profileId[0] = 'A';
-	EXPECT_FALSE(control.Publish(malformed, diagnostic));
-
-	auto oversized = valid;
-	oversized.profileId.push_back('0');
-	EXPECT_FALSE(control.Publish(oversized, diagnostic));
-
-	auto mutated = valid;
-	mutated.profileId[31] = 'g';
+	// Failed publications leave the last complete authority visible.
+	const auto retained = editor.Read();
+	ASSERT_TRUE(retained);
+	EXPECT_TRUE(retained->MatchesAuthority(kProfileAuthorityId));
+	auto invalidLastDigit = valid.ProfileId();
+	invalidLastDigit.back() = 'g';
+	const auto mutated = withAuthority(std::move(invalidLastDigit));
 	EXPECT_FALSE(CControlPlatformEndpoint::IsSnapshotUsable(mutated, control.ProfileHash(),
 		{ .minimumGeneration = 1, .requireLiveControlProcess = true }));
 }
@@ -111,25 +126,23 @@ TEST(ControlPlatformEndpoint, RejectsInvalidWriterSnapshotAndUntrustedReaderSnap
 	CControlPlatformEndpoint control;
 	std::wstring diagnostic;
 	ASSERT_TRUE(control.CreateForControl(profile, diagnostic)) << diagnostic.c_str();
-	auto invalid = AcceptingSnapshot(control, 1);
-	invalid.pipeName += L"-unexpected";
+	const auto invalid = MismatchedPipe(control, 1);
 	EXPECT_FALSE(control.Publish(invalid, diagnostic));
 
-	const auto valid = AcceptingSnapshot(control, 2);
+	const auto valid = Snapshot(control, 2);
 	EXPECT_TRUE(CControlPlatformEndpoint::IsSnapshotUsable(valid, control.ProfileHash(),
 		{ .minimumGeneration = 2, .requireLiveControlProcess = true }));
 	EXPECT_FALSE(CControlPlatformEndpoint::IsSnapshotUsable(valid, control.ProfileHash(),
 		{ .minimumGeneration = 3, .requireLiveControlProcess = false }));
 
-	auto stale = valid;
-	stale.controlProcessId = (std::numeric_limits<std::uint32_t>::max)();
+	const auto stale = Snapshot(control, valid.Generation(), valid.Lifecycle(),
+		(std::numeric_limits<std::uint32_t>::max)());
 	EXPECT_FALSE(CControlPlatformEndpoint::IsSnapshotUsable(stale, control.ProfileHash(),
 		{ .minimumGeneration = 0, .requireLiveControlProcess = true }));
 	EXPECT_TRUE(CControlPlatformEndpoint::IsSnapshotUsable(stale, control.ProfileHash(),
 		{ .minimumGeneration = 0, .requireLiveControlProcess = false }));
 
-	auto stopping = valid;
-	stopping.lifecycle = ControlPlatformEndpointLifecycle::Stopping;
+	const auto stopping = Snapshot(control, valid.Generation(), ControlPlatformEndpointLifecycle::Stopping);
 	EXPECT_FALSE(CControlPlatformEndpoint::IsSnapshotUsable(stopping, control.ProfileHash(),
 		{ .minimumGeneration = 0, .requireLiveControlProcess = false }));
 }
@@ -140,23 +153,21 @@ TEST(ControlPlatformEndpoint, ClassifiesSnapshotReadinessWithoutCollapsingFailur
 	CControlPlatformEndpoint control;
 	std::wstring diagnostic;
 	ASSERT_TRUE(control.CreateForControl(profile, diagnostic)) << diagnostic.c_str();
-	const auto accepting = AcceptingSnapshot(control, 8);
+	const auto accepting = Snapshot(control, 8);
 	const ControlPlatformEndpointReadRequirements requirements{ .minimumGeneration = 8, .requireLiveControlProcess = true };
 
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::Discovered,
 		CControlPlatformEndpoint::ClassifySnapshot(accepting, control.ProfileHash(), requirements));
-	auto starting = accepting;
-	starting.lifecycle = ControlPlatformEndpointLifecycle::Starting;
+	const auto starting = Snapshot(control, accepting.Generation(), ControlPlatformEndpointLifecycle::Starting);
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::NotAccepting,
 		CControlPlatformEndpoint::ClassifySnapshot(starting, control.ProfileHash(), requirements));
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::DeadOrStale,
 		CControlPlatformEndpoint::ClassifySnapshot(accepting, control.ProfileHash(), { .minimumGeneration = 9, .requireLiveControlProcess = true }));
-	auto dead = accepting;
-	dead.controlProcessId = (std::numeric_limits<std::uint32_t>::max)();
+	const auto dead = Snapshot(control, accepting.Generation(), accepting.Lifecycle(),
+		(std::numeric_limits<std::uint32_t>::max)());
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::DeadOrStale,
 		CControlPlatformEndpoint::ClassifySnapshot(dead, control.ProfileHash(), requirements));
-	auto malformed = accepting;
-	malformed.pipeName += L"-unexpected";
+	const auto malformed = MismatchedPipe(control, accepting.Generation());
 	EXPECT_EQ(EControlPlatformEndpointDiscoveryDisposition::UnsupportedOrMalformedAbi,
 		CControlPlatformEndpoint::ClassifySnapshot(malformed, control.ProfileHash(), requirements));
 }

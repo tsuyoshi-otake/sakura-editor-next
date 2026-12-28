@@ -1,7 +1,7 @@
 /*! @file */
 #include "pch.h"
 
-#include "terminal/window/TerminalDWriteRenderer.h"
+#include "terminal/presentation/TerminalDWriteRenderer.h"
 
 #include <gtest/gtest.h>
 
@@ -165,7 +165,7 @@ TEST(TerminalDWriteRenderer, ConfigureIsDormantAndASCIIIsLazy)
 	TerminalDWriteRenderer renderer;
 	renderer.Configure(Configuration());
 	EXPECT_EQ(TerminalDWriteLifecycle::Dormant, renderer.Lifecycle());
-	EXPECT_EQ(0u, renderer.CacheInformation().entries);
+	EXPECT_EQ(0u, renderer.Counters().cache.entries);
 	EXPECT_EQ(0u, renderer.Counters().factoryCreationAttempts);
 	EXPECT_EQ(0u, renderer.Counters().frameBegins);
 	EXPECT_EQ(0u, renderer.Counters().endDrawCalls);
@@ -280,7 +280,7 @@ TEST(TerminalDWriteRenderer, CacheEntriesAndBytesStayWithinBound)
 		ASSERT_TRUE(renderer.DrawCluster(command, text)) << index;
 	}
 	ASSERT_EQ(TerminalDWriteFrameOutcome::Rendered, renderer.FinalizeFrame(frame));
-	const auto cache = renderer.CacheInformation();
+	const auto cache = renderer.Counters().cache;
 	const auto counters = renderer.Counters();
 	ASSERT_GT(counters.cache.insertions, 0u);
 	ASSERT_EQ(TerminalDWriteRenderer::kMaximumCacheEntries, cache.entries);
@@ -295,8 +295,8 @@ TEST(TerminalDWriteRenderer, CacheEntriesAndBytesStayWithinBound)
 	const auto afterDistinctInsertion = renderer.Counters().cache;
 	EXPECT_GT(afterDistinctInsertion.insertions, beforeDistinctInsertion.insertions);
 	EXPECT_GT(afterDistinctInsertion.evictions, beforeDistinctInsertion.evictions);
-	EXPECT_EQ(TerminalDWriteRenderer::kMaximumCacheEntries, renderer.CacheInformation().entries);
-	EXPECT_LE(renderer.CacheInformation().bytes, TerminalDWriteRenderer::kMaximumCacheBytes);
+	EXPECT_EQ(TerminalDWriteRenderer::kMaximumCacheEntries, renderer.Counters().cache.entries);
+	EXPECT_LE(renderer.Counters().cache.bytes, TerminalDWriteRenderer::kMaximumCacheBytes);
 }
 
 TEST(TerminalDWriteRenderer, ConfigureAndInvalidateReturnDormantAndClearCache)
@@ -308,16 +308,16 @@ TEST(TerminalDWriteRenderer, ConfigureAndInvalidateReturnDormantAndClearCache)
 	TerminalDWriteRenderer renderer;
 	renderer.Configure(Configuration(1));
 	ASSERT_TRUE(DrawCluster(renderer, dib.Dc(), L"\u23F5"));
-	ASSERT_GT(renderer.CacheInformation().entries, 0u);
+	ASSERT_GT(renderer.Counters().cache.entries, 0u);
 	renderer.Configure(Configuration(2));
 	EXPECT_EQ(TerminalDWriteLifecycle::Dormant, renderer.Lifecycle());
-	EXPECT_EQ(0u, renderer.CacheInformation().entries);
-	EXPECT_EQ(0u, renderer.CacheInformation().bytes);
+	EXPECT_EQ(0u, renderer.Counters().cache.entries);
+	EXPECT_EQ(0u, renderer.Counters().cache.bytes);
 	ASSERT_TRUE(DrawCluster(renderer, dib.Dc(), L"\u23F5"));
 	renderer.Invalidate();
 	EXPECT_EQ(TerminalDWriteLifecycle::Dormant, renderer.Lifecycle());
-	EXPECT_EQ(0u, renderer.CacheInformation().entries);
-	EXPECT_EQ(0u, renderer.CacheInformation().bytes);
+	EXPECT_EQ(0u, renderer.Counters().cache.entries);
+	EXPECT_EQ(0u, renderer.Counters().cache.bytes);
 }
 
 TEST(TerminalDWriteRenderer, InjectedTargetLossRecoversWithOneRecreation)
@@ -374,8 +374,8 @@ TEST(TerminalDWriteRenderer, AbortAndCloseAreIdempotentAndFinalizeExactlyOnce)
 	renderer.Close();
 	renderer.Close();
 	EXPECT_EQ(TerminalDWriteLifecycle::Dormant, renderer.Lifecycle());
-	EXPECT_EQ(0u, renderer.CacheInformation().entries);
-	EXPECT_EQ(0u, renderer.CacheInformation().bytes);
+	EXPECT_EQ(0u, renderer.Counters().cache.entries);
+	EXPECT_EQ(0u, renderer.Counters().cache.bytes);
 }
 
 } // namespace

@@ -29,6 +29,7 @@
     "sakura_editor_selection_tests",
     "sakura_filesystem",
     "sakura_filesystem_tests",
+    "sakura_foundation",
     "sakura_harnessbridge",
     "sakura_request",
     "sakura_request_tests",
@@ -119,6 +120,14 @@
     "sakura-win32-editor-frame-tests-to-adapter",
     "sakura-app-to-editor-document-core",
     "sakura-app-to-editor-app-lifecycle",
+    "sakura-app-to-foundation",
+    "sakura-harnessbridge-to-foundation",
+    "sakura-storage-to-foundation",
+    "sakura-filesystem-to-foundation",
+    "sakura-request-to-foundation",
+    "sakura-controlipc-transport-to-foundation",
+    "sakura-terminal-tmux-core-to-foundation",
+    "sakura-terminal-cli-to-foundation",
     "sakura-editor-document-core-tests-to-core",
     "sakura-editor-app-lifecycle-tests-to-lifecycle",
     "sakura-app-to-module-generated-projections",
@@ -175,6 +184,6 @@
     "utf16-scan-backend": "sakura-utf16-cpp-provider"
   },
   "projection_schema": 1,
-  "semantic_graph_hash": "sha256:6431ea74fe3f5085eb130df7aecd28dba2dccc1a819e31dd0e0a5b21cca3e952",
+  "semantic_graph_hash": "sha256:9225b6e1e84d7b07114f273f417d604c396ed817829e260fbd481c2b7a954e0d",
   "staging_sets": []
 }

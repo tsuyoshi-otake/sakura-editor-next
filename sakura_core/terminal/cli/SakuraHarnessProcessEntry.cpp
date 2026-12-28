@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "terminal/cli/SakuraHarnessProcessEntry.h"
+#include "terminal/cli/SakuraCliInvocation.h"
 
 #include <sakura/harnessbridge/HarnessBridgeClientSession.h>
 
@@ -12,9 +13,13 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
+#include <memory>
+#include <new>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -39,21 +44,16 @@ constexpr std::wstring_view kCapabilityName = L"SAKURA_HARNESS_CAPABILITY_V1";
 	return true;
 }
 
-[[nodiscard]] bool IsSafeEnvironmentValue(const std::wstring_view value) noexcept
-{
-	if (value.empty() || value.size() > 4096) return false;
-	for (const auto character : value) {
-		if (character < 0x21 || character > 0x7e) return false;
-	}
-	return true;
-}
-
 [[nodiscard]] std::optional<SakuraHarnessEnvironment> ParseEnvironmentBlock(
 	const std::span<const wchar_t> block) noexcept
 {
 	try {
 		if (block.empty() || block.data() == nullptr || block.size() > kMaximumEnvironmentBlockWideChars) return std::nullopt;
-		SakuraHarnessEnvironment result;
+		// Validate the entire block before copying any required value. These
+		// views remain bounded by the owner's environment block.
+		std::wstring_view endpoint;
+		std::wstring_view target;
+		std::wstring_view capability;
 		std::size_t endpointCount = 0;
 		std::size_t targetCount = 0;
 		std::size_t capabilityCount = 0;
@@ -74,20 +74,20 @@ constexpr std::wstring_view kCapabilityName = L"SAKURA_HARNESS_CAPABILITY_V1";
 			const auto name = entry.substr(0, separator);
 			const auto value = entry.substr(separator + 1);
 			if (IsRequiredName(name, kEndpointName)) {
-				if (++endpointCount != 1 || !IsSafeEnvironmentValue(value)) return std::nullopt;
-				result.endpoint.assign(value);
+				if (++endpointCount != 1 || !detail::IsSafeEnvironmentValue(value, 4096)) return std::nullopt;
+				endpoint = value;
 			} else if (IsRequiredName(name, kTargetName)) {
-				if (++targetCount != 1 || !IsSafeEnvironmentValue(value)) return std::nullopt;
-				result.target.assign(value);
+				if (++targetCount != 1 || !detail::IsSafeEnvironmentValue(value, 4096)) return std::nullopt;
+				target = value;
 			} else if (IsRequiredName(name, kCapabilityName)) {
-				if (++capabilityCount != 1 || !IsSafeEnvironmentValue(value)) return std::nullopt;
-				result.capability.assign(value);
+				if (++capabilityCount != 1 || !detail::IsSafeEnvironmentValue(value, 4096)) return std::nullopt;
+				capability = value;
 			}
 		}
-		if (!terminated || endpointCount != 1 || targetCount != 1 || capabilityCount != 1
-			|| !result.IsComplete()) return std::nullopt;
-		return result;
-	} catch (...) {
+		if (!terminated || endpointCount != 1 || targetCount != 1 || capabilityCount != 1) return std::nullopt;
+		return SakuraHarnessEnvironment{
+			std::wstring(endpoint), std::wstring(target), std::wstring(capability), std::nullopt };
+	} catch (const std::bad_alloc&) {
 		return std::nullopt;
 	}
 }
@@ -97,7 +97,7 @@ public:
 	[[nodiscard]] platform::harnessbridge::HarnessBridgeClientConnectResult Connect(
 		const SakuraHarnessEnvironment& environment) override
 	{
-		return m_session.Connect(environment.endpoint, environment.target, environment.capability);
+		return m_session.Connect(environment.Endpoint(), environment.Target(), environment.Capability());
 	}
 
 	[[nodiscard]] platform::harnessbridge::HarnessBridgeClientOperationResult Execute(
@@ -173,11 +173,12 @@ private:
 	return false;
 }
 
-[[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBoundedStdin() noexcept
+// The process owns the input handle. ReadFile borrows it for this
+// bounded synchronous read and the caller retains it on every exit.
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> ReadBoundedInput(const HANDLE input) noexcept
 {
 	try {
-		const auto handle = GetStdHandle(STD_INPUT_HANDLE);
-		if (handle == nullptr || handle == INVALID_HANDLE_VALUE) return std::nullopt;
+		if (input == nullptr || input == INVALID_HANDLE_VALUE) return std::nullopt;
 		std::vector<std::uint8_t> result;
 		result.reserve(kSakuraHarnessMaximumInputBytes);
 		std::array<std::uint8_t, 16u * 1024u> buffer{};
@@ -185,48 +186,42 @@ private:
 			const auto remaining = kSakuraHarnessMaximumInputBytes - result.size();
 			const auto request = static_cast<DWORD>((std::min)(buffer.size(), remaining + 1));
 			DWORD read = 0;
-			if (!::ReadFile(handle, buffer.data(), request, &read, nullptr)) return std::nullopt;
+			if (!::ReadFile(input, buffer.data(), request, &read, nullptr)) return std::nullopt;
 			if (read == 0) break;
 			if (read > remaining) return std::nullopt;
 			result.insert(result.end(), buffer.begin(), buffer.begin() + read);
 		}
 		return result;
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
 		return std::nullopt;
 	}
 }
 
-[[nodiscard]] SakuraCliProcessResult FixedFailure(const int exitCode, const char* code) noexcept
+[[nodiscard]] int FixedFailure(const int exitCode, std::string_view diagnostic) noexcept
 {
-	SakuraCliProcessResult result;
-	result.exitCode = exitCode;
-	result.stderrText = std::string("sakura-harness: ") + code + '\n';
-	return result;
+	// The input reader can fail because allocation is unavailable. Writing a
+	// fixed diagnostic to the CLI sink must remain possible in that state.
+	CWindowsCliOutput output;
+	return output.WriteStderr(diagnostic) ? exitCode : 10;
 }
 
 } // namespace
 
 std::optional<SakuraHarnessEnvironment> ReadSakuraHarnessEnvironment() noexcept
 {
-	const auto block = ::GetEnvironmentStringsW();
+	const std::unique_ptr<wchar_t, decltype(&::FreeEnvironmentStringsW)> owner(
+		::GetEnvironmentStringsW(), &::FreeEnvironmentStringsW);
+	const auto* block = owner.get();
 	if (block == nullptr) return std::nullopt;
 	std::size_t offset = 0;
 	for (;;) {
-		if (offset >= kMaximumEnvironmentBlockWideChars) {
-			::FreeEnvironmentStringsW(block);
-			return std::nullopt;
-		}
+		if (offset >= kMaximumEnvironmentBlockWideChars) return std::nullopt;
 		std::size_t length = 0;
 		while (offset + length < kMaximumEnvironmentBlockWideChars && block[offset + length] != L'\0') ++length;
-		if (offset + length >= kMaximumEnvironmentBlockWideChars) {
-			::FreeEnvironmentStringsW(block);
-			return std::nullopt;
-		}
+		if (offset + length >= kMaximumEnvironmentBlockWideChars) return std::nullopt;
 		offset += length + 1;
 		if (length == 0) {
-			const auto result = ParseEnvironmentBlock(std::span<const wchar_t>(block, offset));
-			::FreeEnvironmentStringsW(block);
-			return result;
+			return ParseEnvironmentBlock(std::span<const wchar_t>(block, offset));
 		}
 	}
 }
@@ -235,31 +230,20 @@ int SakuraHarnessCliMain(const int argc, wchar_t* const* argv) noexcept
 {
 	CProductionHarnessBridgeClient bridge;
 	CSystemHarnessIdSource ids;
-	SakuraHarnessEnvironment environment;
 	const bool version = argc == 2 && (ArgumentEquals(argv == nullptr ? nullptr : argv[1], L"-V")
 		|| ArgumentEquals(argv == nullptr ? nullptr : argv[1], L"--version"));
-	if (!version && argc > 1) {
-		const auto parsed = ReadSakuraHarnessEnvironment();
-		if (!parsed) {
-			const auto result = FixedFailure(5, "invalid-environment");
-			CWindowsCliOutput output;
-			return WriteSakuraCliResult(result, output) ? result.exitCode : 10;
-		}
-		environment = *parsed;
-	}
+	const auto environment = !version && argc > 1 ? ReadSakuraHarnessEnvironment()
+		: std::optional<SakuraHarnessEnvironment>{ std::in_place };
+	if (!environment) return FixedFailure(5, "sakura-harness: invalid-environment\n");
 	std::vector<std::uint8_t> stdinPayload;
 	if (WantsStdinPayload(argc, argv)) {
-		const auto input = ReadBoundedStdin();
-		if (!input) {
-			const auto result = FixedFailure(7, "resource-exhausted");
-			CWindowsCliOutput output;
-			return WriteSakuraCliResult(result, output) ? result.exitCode : 10;
-		}
-		stdinPayload = *input;
+		auto input = ReadBoundedInput(::GetStdHandle(STD_INPUT_HANDLE));
+		if (!input) return FixedFailure(7, "sakura-harness: resource-exhausted\n");
+		stdinPayload = std::move(*input);
 	}
-	const auto result = RunSakuraHarnessCli(argc, argv, environment, bridge, ids, stdinPayload);
+	const auto result = RunSakuraHarnessCli(argc, argv, *environment, bridge, ids, stdinPayload);
 	CWindowsCliOutput output;
-	return WriteSakuraCliResult(result, output) ? result.exitCode : 10;
+	return WriteSakuraCliResult(result, output) ? result.ExitCode() : 10;
 }
 
 } // namespace terminal::cli

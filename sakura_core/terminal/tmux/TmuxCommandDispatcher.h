@@ -12,18 +12,18 @@
 namespace terminal::tmux {
 
 struct TmuxDispatcherLimits final {
-	std::chrono::seconds maximumWait{ 300 };
-	std::size_t maximumInputBytes{ 64u * 1024u };
-	std::size_t maximumOutputBytes{ 512u * 1024u };
-	TmuxFormatLimits formatLimits;
+	const std::chrono::seconds maximumWait{ 300 };
+	const std::size_t maximumInputBytes{ 64u * 1024u };
+	const std::size_t maximumOutputBytes{ 512u * 1024u };
+	const TmuxFormatLimits formatLimits;
 };
 
 class TmuxCommandDispatcher final {
 public:
 	//! `caller` is the pane the command ran from; see TmuxCallerContext.
 	explicit TmuxCommandDispatcher(ITmuxRuntimePort& runtime,
-		TmuxCompatibilityProfile profile = {}, TmuxDispatcherLimits limits = {},
-		TmuxCallerContext caller = {}) noexcept;
+		const TmuxCompatibilityProfile& profile = {}, TmuxDispatcherLimits limits = {},
+		const TmuxCallerContext caller = {});
 
 	[[nodiscard]] TmuxCommandResult Dispatch(const TmuxCommand& command) noexcept;
 

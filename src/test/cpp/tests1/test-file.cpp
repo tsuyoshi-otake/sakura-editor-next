@@ -13,16 +13,22 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
+#include <type_traits>
 
 #include <algorithm>
 
 #include "config/maxdata.h"
+#include "charset/CCodePage.h"
 #include "basis/primitive.h"
 #include "debug/Debug2.h"
 #include "basis/CMyString.h"
 #include "mem/CNativeW.h"
 #include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataAbiContract.h>
+#include <cstring>
+#include <span>
 #include "_main/CCommandLine.h"
 #include "_main/CControlProcess.h"
 #include "_main/CProcess.h"
@@ -105,6 +111,42 @@ private:
 };
 
 #endif // defined(_MSC_VER) && defined(_DEBUG)
+
+TEST(FileTimestamp, LocalDisplayIsAValueAndInvalidConversionDoesNotChangeUtc)
+{
+	SYSTEMTIME utc{};
+	utc.wYear = 2024;
+	utc.wMonth = 3;
+	utc.wDay = 14;
+	FILETIME stamp{};
+	ASSERT_TRUE(::SystemTimeToFileTime(&utc, &stamp));
+	CFileTime value(stamp);
+	const auto& snapshot = value.GetSYSTEMTIME();
+	ASSERT_EQ(2024, snapshot.wYear);
+
+	const FILETIME invalid{ 0, 0x90000000u };
+	value.SetFILETIME(invalid);
+	const auto missing = value.GetSYSTEMTIME();
+	EXPECT_EQ(0, missing.wMonth);
+	EXPECT_EQ(0, missing.wYear);
+	EXPECT_EQ(0, ::CompareFileTime(&invalid, &value.GetFILETIME()));
+	EXPECT_EQ(2024, snapshot.wYear);
+	value.ClearFILETIME();
+	EXPECT_TRUE(value.IsZero());
+}
+
+TEST(CodePageNames, BoundsIncludeTerminator)
+{
+	for( const auto getName : { CCodePage::GetNameNormal, CCodePage::GetNameShort,
+			CCodePage::GetNameLong, CCodePage::GetNameBracket } ){
+		WCHAR text[4]{ L'?', L'?', L'?', L'!' };
+		EXPECT_EQ(0, getName({}, CODE_UTF8));
+		EXPECT_EQ(1, getName(std::span(text).first(3), CODE_UTF8));
+		EXPECT_NE(L'\0', text[0]);
+		EXPECT_EQ(L'\0', text[2]);
+		EXPECT_EQ(L'!', text[3]);
+	}
+}
 
 TEST(CopyDirDir, test001)
 {
@@ -189,13 +231,18 @@ TEST(file, TryGetResolvedProfileDirectory_UsesFrozenSharedDataAnchor)
 
 	auto* const shareData = process.GetShareData().GetDllShareDataPtr();
 	ASSERT_NE(nullptr, shareData);
-	const auto originalFrozenIniFile = shareData->m_szPrivateIniFile;
+	// Simulate a frozen path supplied by a different control process.
+	static_assert(std::is_trivially_copyable_v<SFilePath>);
+	constexpr auto layout = legacy::shareddata::abi::FrozenSharedDataAbiLayout();
+	const auto bytes = std::as_writable_bytes(std::span(shareData, 1));
+	auto* const slot = bytes.data() + layout.PrivateIniFile();
+	const auto originalFrozenIniFile = shareData->PrivateIniFile();
 
 	const auto verifyFrozenDirectory = [&](const std::filesystem::path& frozenIniFile,
 		const std::filesystem::path& expectedDirectory) {
-		auto& buffer = shareData->m_szPrivateIniFile;
-		std::fill(buffer.data(), buffer.data() + buffer.BUFFER_COUNT, L'\0');
+		SFilePath buffer{};
 		buffer = frozenIniFile;
+		std::memcpy(slot, &buffer, sizeof(buffer));
 
 		const auto resolvedDirectory = process.TryGetResolvedProfileDirectory();
 		ASSERT_TRUE(resolvedDirectory.has_value());
@@ -206,7 +253,7 @@ TEST(file, TryGetResolvedProfileDirectory_UsesFrozenSharedDataAnchor)
 	verifyFrozenDirectory(LR"(C:\Sakura\profiles\named\sakura.ini)", LR"(C:\Sakura\profiles\named)");
 	verifyFrozenDirectory(LR"(C:\Users\Test\AppData\Roaming\sakura\sakura.ini)",
 		LR"(C:\Users\Test\AppData\Roaming\sakura)");
-	shareData->m_szPrivateIniFile = originalFrozenIniFile;
+	std::memcpy(slot, &originalFrozenIniFile, sizeof(originalFrozenIniFile));
 }
 
 /*!
@@ -793,6 +840,32 @@ TEST(file, FileMatchScoreSepExt)
 /*!
 	GetExtのテスト
  */
+TEST(CFilePath, ExplicitConstructionAndAssignmentOwnTheSelectedPath)
+{
+	static_assert(!std::is_convertible_v<const wchar_t*, CFilePath>);
+	static_assert(sizeof(CFilePath) == sizeof(SFilePath));
+	static_assert(alignof(CFilePath) == alignof(SFilePath));
+	static_assert(std::is_trivially_copyable_v<CFilePath>);
+	CFilePath path(nullptr);
+	EXPECT_FALSE(path.IsValidPath());
+	const std::wstring tooLong(path.GetBufferCount() + 1, L'a');
+	path = tooLong.c_str();
+	EXPECT_EQ(path.GetBufferCount() - 1, static_cast<std::filesystem::path>(path).native().size());
+	wchar_t name[] = L"dir/file.txt";
+	path = name;
+	name[0] = L'x';
+	EXPECT_STRNE(name, path.c_str());
+	EXPECT_STREQ(L"dir/file.txt", path.c_str());
+	EXPECT_EQ(&path, &(path = path.c_str() + 4));
+	EXPECT_STREQ(L"file.txt", path.c_str());
+	EXPECT_EQ(L'\0', path.c_str()[9]);
+	path = nullptr;
+	EXPECT_FALSE(path.IsValidPath());
+	for (int i = 0; i < CFilePath::BUFFER_COUNT; ++i) {
+		EXPECT_EQ(L'\0', path.c_str()[i]);
+	}
+}
+
 TEST(CFilePath, GetExt)
 {
 	CFilePath path;
@@ -814,6 +887,23 @@ TEST(CFilePath, GetExt)
 
 	// 拡張子がない場合に返却されるポインタ値の確認
 	EXPECT_EQ(path.GetExt(), path.c_str() + path.Length());
+}
+
+TEST(CFileNameManager, ExpandMetaChecksBufferAndConsumesAliasOnly)
+{
+	WCHAR actual[_MAX_PATH] = L"unchanged";
+	EXPECT_FALSE(CFileNameManager::ExpandMetaToFolder(L"%%", actual, 0));
+	EXPECT_STREQ(L"unchanged", actual);
+	ASSERT_TRUE(CFileNameManager::ExpandMetaToFolder(L"%%", actual, 2));
+	EXPECT_STREQ(L"%", actual);
+	WCHAR expected[_MAX_PATH]{};
+	ASSERT_TRUE(CFileNameManager::ExpandMetaToFolder(L"%Personal%\\file.txt", expected, _MAX_PATH));
+	ASSERT_TRUE(CFileNameManager::ExpandMetaToFolder(L"%mYdOc%\\file.txt", actual, _MAX_PATH));
+	if (std::wstring_view(expected) == L"%Personal%\\file.txt") {
+		EXPECT_STREQ(L"%mYdOc%\\file.txt", actual);
+	} else {
+		EXPECT_STREQ(expected, actual);
+	}
 }
 
 /*!
@@ -890,9 +980,16 @@ TEST(CFilePath, GetDirPath102)
 } // namespace path_util
 
 // FileOpen owns conversion options; callers may release or change their settings.
+#include "io/CBinaryStream.h"
+#include "io/CFile.h"
 #include "io/CFileLoad.h"
+#include "io/CTextStream.h"
 #include "env/ShareDataTestSuite.hpp"
 #include "window/EditorTestSuite.hpp"
+#include "dlg/ModalDialogCloser.hpp"
+#include "eval_outputs.hpp"
+#include "CSelectLang.h"
+#include "sakura_rc.h"
 #include "view/CEditView.h"
 #include "CFileLoadScannerForTest.hpp"
 
@@ -917,10 +1014,8 @@ TEST(CFileLoadScannerBounds, Utf32ShortInputLengthsAreSafeAndPreserved)
 	ASSERT_GT(pageSize, 3U);
 	void* const allocation = ::VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	ASSERT_NE(nullptr, allocation);
-	struct AllocationGuard {
-		void* address;
-		~AllocationGuard() { ::VirtualFree(address, 0, MEM_RELEASE); }
-	} guard{allocation};
+	const auto release = [](void* block) noexcept { ::VirtualFree(block, 0, MEM_RELEASE); };
+	const std::unique_ptr<void, decltype(release)> guard{ allocation, release };
 	DWORD oldProtection = 0;
 	ASSERT_NE(FALSE, ::VirtualProtect(static_cast<char*>(allocation) + pageSize, pageSize, PAGE_NOACCESS, &oldProtection));
 	for (const auto trait : {ENCODING_TRAIT_UTF32LE, ENCODING_TRAIT_UTF32BE}) {
@@ -961,10 +1056,8 @@ TEST(CFileLoadScannerBounds, EbcdicTrailingMarkerDoesNotReadPastBuffer)
 	ASSERT_GT(pageSize, 0U);
 	void* const allocation = ::VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 	ASSERT_NE(nullptr, allocation);
-	struct AllocationGuard {
-		void* address;
-		~AllocationGuard() { if (address) ::VirtualFree(address, 0, MEM_RELEASE); }
-	} guard{allocation};
+	const auto release = [](void* block) noexcept { ::VirtualFree(block, 0, MEM_RELEASE); };
+	const std::unique_ptr<void, decltype(release)> guard{ allocation, release };
 	DWORD oldProtection = 0;
 	ASSERT_NE(FALSE, ::VirtualProtect(static_cast<char*>(allocation) + pageSize, pageSize, PAGE_NOACCESS, &oldProtection));
 	char* const lastByte = static_cast<char*>(allocation) + pageSize - 1;
@@ -1076,6 +1169,40 @@ std::string EncodeCodePage(UINT codePage, std::wstring_view text)
 
 } // namespace
 
+TEST_F(DiffFileLoadRouteTest, RejectedWindowAndMissingInputRollBackTheirFiles)
+{
+	const auto expectFailure = [](auto write) {
+		// Wrap_MessageBox reports through the existing console if present.
+		// Leave the process handles alone when the test runs without one.
+		BOOL result = TRUE;
+		if (::GetStdHandle(STD_ERROR_HANDLE)) {
+			EXPECT_ERROUT(result = write(), LS(STR_DIFF_FAILED_TEMP));
+		} else {
+			int warnings = 0;
+			dialog::ModalDialogCloser closer([&](auto dialogWindow) {
+				++warnings;
+				::PostMessageW(dialogWindow, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+			});
+			result = write();
+			EXPECT_EQ(1, warnings);
+		}
+		EXPECT_FALSE(result);
+	};
+	auto& view = pcEditWnd->GetActiveView();
+	WCHAR rejected[MAX_PATH]{};
+	ASSERT_NE(nullptr, ::GetDesktopWindow());
+	expectFailure([&] { return view.MakeDiffTmpFile(rejected, ::GetDesktopWindow(), CODE_UTF8, false); });
+	ASSERT_NE(L'\0', rejected[0]);
+	EXPECT_FALSE(std::filesystem::exists(rejected));
+
+	TemporaryDiffInput input("no such child");
+	const auto missing = input.Path() / L"missing.txt";
+	WCHAR failed[MAX_PATH]{};
+	expectFailure([&] { return view.MakeDiffTmpFile2(failed, missing.c_str(), CODE_UTF8, CODE_UTF8); });
+	ASSERT_NE(L'\0', failed[0]);
+	EXPECT_FALSE(std::filesystem::exists(failed));
+}
+
 TEST_F(DiffFileLoadRouteTest, Utf32LeAndBeReadValidLinesAndShortTails)
 {
 	for (const auto [littleEndian, code] : {std::pair{true, CODE_UTF32LE}, std::pair{false, CODE_UTF32BE}}) {
@@ -1122,7 +1249,7 @@ protected:
         path = name;
     }
     void TearDown() override {
-        pcShareData->GetDllShareDataPtr()->m_Common.m_sEdit.m_bEnableExtEol = originalExtendedEol;
+        pcShareData->GetDllShareDataPtr()->EditCommonSettings().m_sEdit.m_bEnableExtEol = originalExtendedEol;
         EXPECT_TRUE(::DeleteFileW(path.c_str()));
     }
     void Write(std::string_view bytes) {
@@ -1132,9 +1259,55 @@ protected:
         stream.close();
         ASSERT_FALSE(stream.fail());
     }
-    const bool originalExtendedEol = pcShareData->GetDllShareDataPtr()->m_Common.m_sEdit.m_bEnableExtEol;
+    const bool originalExtendedEol = pcShareData->GetDllShareDataPtr()->CommonSettings().m_sEdit.m_bEnableExtEol;
     std::filesystem::path path;
 };
+
+static_assert(!std::is_convertible_v<LPCWSTR, CFile>);
+static_assert(!std::is_convertible_v<const SEncodingConfig&, CFileLoad>);
+static_assert(!std::is_convertible_v<CError_FileOpen::EReason, CError_FileOpen>);
+static_assert(!std::is_convertible_v<LPCWSTR, CBinaryOutputStream>);
+static_assert(!std::is_convertible_v<LPCWSTR, CTextInputStream>);
+static_assert(!std::is_convertible_v<LPCWSTR, CTextInputStream_AbsIni>);
+static_assert(!std::is_convertible_v<LPCWSTR, CTextOutputStream>);
+
+TEST_F(FileLoadOptionsTest, MeasuringBinaryLengthRestoresThePositionAndShortTextRewindsAfterBomProbe)
+{
+    Write("ab");
+    {
+        CBinaryInputStream input(path.c_str());
+        ASSERT_TRUE(input.Good());
+        char byte{};
+        ASSERT_EQ(1, input.Read(&byte, 1));
+        EXPECT_EQ('a', byte);
+        EXPECT_EQ(2, input.GetLength());
+        ASSERT_EQ(1, input.Read(&byte, 1));
+        EXPECT_EQ('b', byte);
+    }
+    CTextInputStream text(path.c_str());
+    ASSERT_TRUE(text.Good());
+    EXPECT_EQ(L"ab", text.ReadLineW());
+}
+
+TEST_F(FileLoadOptionsTest, TextOutputOpensBeforeWritingTheBomAndHonorsTheOpenErrorMode)
+{
+    {
+        CTextOutputStream output(path.c_str(), CODE_UTF8, true, true);
+        ASSERT_TRUE(output.Good());
+        output.WriteString(L"文字");
+    }
+    CTextInputStream text(path.c_str());
+    ASSERT_TRUE(text.Good());
+    EXPECT_EQ(L"文字", text.ReadLineW());
+
+    // The existing regular file cannot be a parent directory.
+    const auto invalid = path / L"child.txt";
+    CTextOutputStream quiet(invalid.c_str(), CODE_UTF8, false);
+    EXPECT_FALSE(quiet.Good());
+    EXPECT_THROW(CTextOutputStream(invalid.c_str(), CODE_UTF8, true), CError_FileOpen);
+    EXPECT_EQ(CError_FileOpen::UNKNOWN, CError_FileOpen().Reason());
+    EXPECT_EQ(CError_FileOpen::TOO_BIG, CError_FileOpen(CError_FileOpen::TOO_BIG).Reason());
+}
 
 TEST_F(FileLoadOptionsTest, MimeOptionIsAppliedOnEachOpenAndReopen)
 {
@@ -1152,19 +1325,33 @@ TEST_F(FileLoadOptionsTest, MimeOptionIsAppliedOnEachOpenAndReopen)
     }
 }
 
+TEST_F(FileLoadOptionsTest, PerTypeBomAndLineEndingFollowOnlyTheConfiguredEncoding)
+{
+    const SEncodingConfig defaults{ true, CODE_UTF8, EEolType::line_feed, true };
+    EXPECT_TRUE(defaults.PrefersCesu8());
+    EXPECT_TRUE(defaults.BomFor(CODE_UTF8));
+    EXPECT_EQ(EEolType::line_feed, defaults.EolFor(CODE_UTF8));
+    EXPECT_EQ(CCodeTypeName(CODE_SJIS).IsBomDefOn(), defaults.BomFor(CODE_SJIS));
+    EXPECT_EQ(EEolType::cr_and_lf, defaults.EolFor(CODE_SJIS));
+    const auto noBom = defaults.WithoutBom();
+    EXPECT_FALSE(noBom.DefaultBom());
+    EXPECT_EQ(defaults.DefaultCode(), noBom.DefaultCode());
+    EXPECT_EQ(defaults.DefaultEol(), noBom.DefaultEol());
+    EXPECT_EQ(defaults.PrefersCesu8(), noBom.PrefersCesu8());
+}
+
 TEST_F(FileLoadOptionsTest, AutoDetectionUsesConstructionSnapshot)
 {
     Write("");
-    SEncodingConfig options{};
-    options.m_eDefaultCodetype = CODE_UTF8;
+    SEncodingConfig options{ false, CODE_UTF8, EEolType::line_feed, true };
     CFileLoad loader(options);
-    options.m_eDefaultCodetype = CODE_SJIS;
+    options = { false, CODE_SJIS, EEolType::cr_and_lf, false };
     EXPECT_EQ(CODE_UTF8, loader.FileOpen(path.c_str(), false, CODE_AUTODETECT, 0));
     loader.FileClose();
 }
 TEST_F(FileLoadOptionsTest, PreparedReaderPreservesExtendedEolBoundaries)
 {
-    pcShareData->GetDllShareDataPtr()->m_Common.m_sEdit.m_bEnableExtEol = true;
+    pcShareData->GetDllShareDataPtr()->EditCommonSettings().m_sEdit.m_bEnableExtEol = true;
     Write("first\xc2\x85second\xe2\x80\xa8third\xe2\x80\xa9last\r\n");
     CFileLoad parent;
     ASSERT_EQ(CODE_UTF8, parent.FileOpen(path.c_str(), false, CODE_UTF8, 0));
@@ -1183,7 +1370,7 @@ TEST_F(FileLoadOptionsTest, PreparedReaderPreservesExtendedEolBoundaries)
 
 TEST_F(FileLoadOptionsTest, PreparedUtf7ReaderResetsPreviousDecodedLineOffset)
 {
-    pcShareData->GetDllShareDataPtr()->m_Common.m_sEdit.m_bEnableExtEol = true;
+    pcShareData->GetDllShareDataPtr()->EditCommonSettings().m_sEdit.m_bEnableExtEol = true;
     Write("first+AIUAcwBlAGMAbwBuAGQ-\r\n");
     CFileLoad parent, reader;
     ASSERT_EQ(CODE_UTF7, parent.FileOpen(path.c_str(), false, CODE_UTF7, 0));
@@ -1201,7 +1388,13 @@ TEST_F(FileLoadOptionsTest, PreparedUtf7ReaderResetsPreviousDecodedLineOffset)
 
 TEST_F(FileLoadOptionsTest, ExtendedEolPolicyIsStableUntilReopen)
 {
-    struct Input { ECodeType code; std::string_view bytes; };
+    struct Input {
+        constexpr Input(ECodeType encoding, std::string_view data) noexcept
+            : code(encoding), bytes(data) {}
+
+        const ECodeType code;
+        const std::string_view bytes;
+    };
     const char utf16[] = "f\0i\0r\0s\0t\0\x85\0s\0e\0c\0o\0n\0d\0\r\0\n\0";
     for (const auto input : {
         Input{CODE_UTF8, "first\xc2\x85second\r\n"},
@@ -1211,7 +1404,7 @@ TEST_F(FileLoadOptionsTest, ExtendedEolPolicyIsStableUntilReopen)
             SCOPED_TRACE(static_cast<int>(input.code));
             SCOPED_TRACE(enabled);
             Write(input.bytes);
-            auto& global = pcShareData->GetDllShareDataPtr()->m_Common.m_sEdit.m_bEnableExtEol;
+            auto& global = pcShareData->GetDllShareDataPtr()->EditCommonSettings().m_sEdit.m_bEnableExtEol;
             global = enabled;
             CFileLoad parent;
             ASSERT_EQ(input.code, parent.FileOpen(path.c_str(), false, input.code, 0));

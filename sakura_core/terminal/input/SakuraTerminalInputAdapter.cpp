@@ -1,6 +1,7 @@
 /*! @file */
 #include "StdAfx.h"
 #include "terminal/input/SakuraTerminalInputAdapter.h"
+#include "terminal/input/TerminalInput.h"
 
 #include "terminal/vendor/windows_terminal/sakura_compat/WindowsTerminalCompat.h"
 #include "terminal/vendor/windows_terminal/src/terminal/input/terminalInput.hpp"
@@ -52,7 +53,10 @@ std::optional<std::string> ConvertOutput( const UpstreamInput::OutputType& outpu
 } // namespace
 
 struct SakuraTerminalInputAdapter::Impl {
+private:
+	friend class SakuraTerminalInputAdapter;
 	UpstreamInput input;
+public:
 
 	Impl()
 	{

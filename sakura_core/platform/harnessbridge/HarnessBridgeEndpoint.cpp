@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <new>
+#include <type_traits>
+#include <utility>
 
 namespace platform::harnessbridge {
 namespace {
@@ -13,24 +17,33 @@ constexpr std::size_t kProfileCapacity = 128;
 constexpr std::size_t kPipeCapacity = 256;
 constexpr std::uint32_t kSharedMagic = 0x44425048u; // HPBD
 
-struct WireBlock final {
-	std::uint32_t magic;
-	std::uint16_t version;
-	volatile LONG sequence;
-	std::uint32_t lifecycle;
-	std::uint64_t profileGeneration;
-	std::uint64_t bridgeEpoch;
-	std::uint64_t runtimeGeneration;
-	std::uint32_t serverPid;
-	std::uint64_t serverProcessCreationTime;
-	std::uint16_t protocolMajor;
-	std::uint16_t protocolMinor;
-	std::uint8_t editorId[16];
-	std::uint8_t bridgeId[16];
-	wchar_t endpointHash[65];
-	wchar_t profileId[kProfileCapacity];
-	wchar_t pipeName[kPipeCapacity];
+//! The mapped ABI contains no process-local pointers. Keep all writes between
+//! the odd/even sequence updates and decode strings only from a stable copy.
+class WireBlock final {
+	std::uint32_t magic{};
+	std::uint16_t version{};
+	volatile LONG sequence{};
+	std::uint32_t lifecycle{};
+	std::uint64_t profileGeneration{};
+	std::uint64_t bridgeEpoch{};
+	std::uint64_t runtimeGeneration{};
+	std::uint32_t serverPid{};
+	std::uint64_t serverProcessCreationTime{};
+	std::uint16_t protocolMajor{};
+	std::uint16_t protocolMinor{};
+	std::uint8_t editorId[16]{};
+	std::uint8_t bridgeId[16]{};
+	wchar_t endpointHash[65]{};
+	wchar_t profileId[kProfileCapacity]{};
+	wchar_t pipeName[kPipeCapacity]{};
+
+public:
+	[[nodiscard]] bool Publish(const HarnessEditorEndpointDescriptor& descriptor, EHarnessBridgeLifecycle state) noexcept;
+	[[nodiscard]] std::optional<HarnessEditorEndpointDescriptor> Snapshot() const;
 };
+static_assert(std::is_standard_layout_v<WireBlock> && std::is_trivially_copyable_v<WireBlock>);
+static_assert(std::is_nothrow_default_constructible_v<WireBlock> && std::is_trivially_destructible_v<WireBlock>);
+static_assert(sizeof(WireBlock) == 992, "Harness Bridge descriptor v1 ABI");
 
 template<std::size_t N>
 bool CopyString(wchar_t (&destination)[N], const std::wstring& value) noexcept
@@ -42,7 +55,7 @@ bool CopyString(wchar_t (&destination)[N], const std::wstring& value) noexcept
 }
 
 template<std::size_t N>
-bool ReadString(const wchar_t (&source)[N], std::wstring& value) noexcept
+bool ReadString(const wchar_t (&source)[N], std::wstring& value)
 {
 	const auto* end = std::find(std::begin(source), std::end(source), L'\0');
 	if (end == std::end(source)) return false;
@@ -82,22 +95,50 @@ bool IsKnownLifecycle(const EHarnessBridgeLifecycle lifecycle) noexcept
 		|| lifecycle == EHarnessBridgeLifecycle::Stopping || lifecycle == EHarnessBridgeLifecycle::Stopped;
 }
 
-bool CopyDescriptor(const WireBlock& block, HarnessEditorEndpointDescriptor& descriptor) noexcept
+bool WireBlock::Publish(const HarnessEditorEndpointDescriptor& descriptor, EHarnessBridgeLifecycle state) noexcept
 {
-	descriptor.descriptorVersion = block.version;
-	descriptor.profileGeneration = block.profileGeneration;
-	descriptor.bridgeEpoch = block.bridgeEpoch;
-	descriptor.runtimeGeneration = block.runtimeGeneration;
-	descriptor.lifecycle = static_cast<EHarnessBridgeLifecycle>(block.lifecycle);
-	descriptor.serverPid = block.serverPid;
-	descriptor.serverProcessCreationTime = block.serverProcessCreationTime;
-	descriptor.protocolMajor = block.protocolMajor;
-	descriptor.protocolMinor = block.protocolMinor;
-	std::copy(std::begin(block.editorId), std::end(block.editorId), descriptor.editorId.begin());
-	std::copy(std::begin(block.bridgeId), std::end(block.bridgeId), descriptor.bridgeId.begin());
-	return ReadString(block.endpointHash, descriptor.endpointHash)
-		&& ReadString(block.profileId, descriptor.profileId)
-		&& ReadString(block.pipeName, descriptor.pipeName);
+	if (::InterlockedIncrement(&sequence) % 2 == 0) ::InterlockedIncrement(&sequence);
+	magic = kSharedMagic;
+	version = kHarnessBridgeEndpointDescriptorVersion;
+	lifecycle = static_cast<std::uint32_t>(state);
+	profileGeneration = descriptor.profileGeneration;
+	bridgeEpoch = descriptor.bridgeEpoch;
+	runtimeGeneration = descriptor.runtimeGeneration;
+	serverPid = descriptor.serverPid;
+	serverProcessCreationTime = descriptor.serverProcessCreationTime;
+	protocolMajor = descriptor.protocolMajor;
+	protocolMinor = descriptor.protocolMinor;
+	std::copy(descriptor.editorId.begin(), descriptor.editorId.end(), std::begin(editorId));
+	std::copy(descriptor.bridgeId.begin(), descriptor.bridgeId.end(), std::begin(bridgeId));
+	const bool copied = CopyString(endpointHash, descriptor.endpointHash)
+		&& CopyString(profileId, descriptor.profileId) && CopyString(pipeName, descriptor.pipeName);
+	::MemoryBarrier();
+	::InterlockedIncrement(&sequence);
+	return copied;
+}
+
+std::optional<HarnessEditorEndpointDescriptor> WireBlock::Snapshot() const
+{
+	for (int read = 0; read < 16; ++read) {
+		const LONG before = sequence;
+		if (before & 1) continue;
+		WireBlock copy{};
+		std::memcpy(&copy, this, sizeof(copy));
+		::MemoryBarrier();
+		if (before != sequence || (copy.sequence & 1) || copy.magic != kSharedMagic) continue;
+		std::wstring hash, profile, pipe;
+		if (!ReadString(copy.endpointHash, hash) || !ReadString(copy.profileId, profile)
+			|| !ReadString(copy.pipeName, pipe)) return std::nullopt;
+		return HarnessEditorEndpointDescriptor{
+			.descriptorVersion = copy.version, .endpointHash = std::move(hash), .profileId = std::move(profile),
+			.editorId = std::to_array(copy.editorId), .bridgeId = std::to_array(copy.bridgeId),
+			.profileGeneration = copy.profileGeneration, .bridgeEpoch = copy.bridgeEpoch,
+			.runtimeGeneration = copy.runtimeGeneration, .lifecycle = static_cast<EHarnessBridgeLifecycle>(copy.lifecycle),
+			.serverPid = copy.serverPid, .serverProcessCreationTime = copy.serverProcessCreationTime,
+			.pipeName = std::move(pipe), .protocolMajor = copy.protocolMajor, .protocolMinor = copy.protocolMinor,
+		};
+	}
+	return std::nullopt;
 }
 
 } // namespace
@@ -108,8 +149,7 @@ bool ValidateHarnessBridgeEndpointDescriptor(const HarnessEditorEndpointDescript
 	if (descriptor.descriptorVersion != kHarnessBridgeEndpointDescriptorVersion
 		|| descriptor.endpointHash.size() != 64
 		|| !IsKnownLifecycle(descriptor.lifecycle)
-		|| BuildHarnessPipeName(descriptor.endpointHash) != descriptor.pipeName
-		|| !IsSafeHarnessPipeName(descriptor.pipeName)
+		|| !IsSafeHarnessPipeName(descriptor.pipeName) || !descriptor.pipeName.ends_with(descriptor.endpointHash)
 		|| descriptor.profileId.empty() || descriptor.profileId.size() >= kProfileCapacity
 		|| descriptor.profileId.find(L'\0') != std::wstring::npos
 		|| descriptor.serverPid == 0 || descriptor.bridgeEpoch == 0 || descriptor.runtimeGeneration == 0
@@ -140,9 +180,11 @@ bool CHarnessBridgeEndpointPublisher::Create(const HarnessEditorEndpointDescript
 	if (mappingName.empty()) { diagnostic = L"Invalid endpoint hash"; return false; }
 	HarnessBridgeSecurityAttributes security;
 	if (!security.Initialize(diagnostic)) return false;
+	// Allocate the immutable descriptor before acquiring any mapping handle.
+	m_descriptor.emplace(descriptor);
 	m_mapping = ::CreateFileMappingW(INVALID_HANDLE_VALUE, security.Attributes(), PAGE_READWRITE,
 		0, static_cast<DWORD>(sizeof(WireBlock)), mappingName.c_str());
-	if (!m_mapping) { diagnostic = L"CreateFileMapping failed"; return false; }
+	if (!m_mapping) { Close(); diagnostic = L"CreateFileMapping failed"; return false; }
 	if (::GetLastError() == ERROR_ALREADY_EXISTS) {
 		Close();
 		diagnostic = L"Harness Bridge endpoint already exists";
@@ -150,8 +192,9 @@ bool CHarnessBridgeEndpointPublisher::Create(const HarnessEditorEndpointDescript
 	}
 	m_block = ::MapViewOfFile(m_mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(WireBlock));
 	if (!m_block) { Close(); diagnostic = L"MapViewOfFile failed"; return false; }
-	std::memset(m_block, 0, sizeof(WireBlock));
-	m_descriptor = descriptor;
+	// Only the publisher starts the zero-initialized block's lifetime.
+	// Readers map a live descriptor and must never reset its sequence.
+	(void)std::construct_at(static_cast<WireBlock*>(m_block));
 	if (!Publish(EHarnessBridgeLifecycle::Starting, diagnostic)) { Close(); return false; }
 	diagnostic.clear();
 	return true;
@@ -159,35 +202,15 @@ bool CHarnessBridgeEndpointPublisher::Create(const HarnessEditorEndpointDescript
 
 bool CHarnessBridgeEndpointPublisher::Publish(const EHarnessBridgeLifecycle lifecycle, std::wstring& diagnostic)
 {
-	if (!m_block || !m_mapping) { diagnostic = L"Endpoint is closed"; return false; }
-	if (lifecycle != EHarnessBridgeLifecycle::Starting && lifecycle != EHarnessBridgeLifecycle::Accepting
-		&& lifecycle != EHarnessBridgeLifecycle::Stopping && lifecycle != EHarnessBridgeLifecycle::Stopped) {
+	if (!m_block || !m_mapping || !m_descriptor) { diagnostic = L"Endpoint is closed"; return false; }
+	if (!IsKnownLifecycle(lifecycle)) {
 		diagnostic = L"Invalid endpoint lifecycle";
 		return false;
 	}
-	const auto block = static_cast<WireBlock*>(m_block);
-	if (::InterlockedIncrement(&block->sequence) % 2 == 0) ::InterlockedIncrement(&block->sequence);
-	block->magic = kSharedMagic;
-	block->version = kHarnessBridgeEndpointDescriptorVersion;
-	block->lifecycle = static_cast<std::uint32_t>(lifecycle);
-	block->profileGeneration = m_descriptor.profileGeneration;
-	block->bridgeEpoch = m_descriptor.bridgeEpoch;
-	block->runtimeGeneration = m_descriptor.runtimeGeneration;
-	block->serverPid = m_descriptor.serverPid;
-	block->serverProcessCreationTime = m_descriptor.serverProcessCreationTime;
-	block->protocolMajor = m_descriptor.protocolMajor;
-	block->protocolMinor = m_descriptor.protocolMinor;
-	std::copy(m_descriptor.editorId.begin(), m_descriptor.editorId.end(), std::begin(block->editorId));
-	std::copy(m_descriptor.bridgeId.begin(), m_descriptor.bridgeId.end(), std::begin(block->bridgeId));
-	if (!CopyString(block->endpointHash, m_descriptor.endpointHash)
-		|| !CopyString(block->profileId, m_descriptor.profileId)
-		|| !CopyString(block->pipeName, m_descriptor.pipeName)) {
+	if (!static_cast<WireBlock*>(m_block)->Publish(*m_descriptor, lifecycle)) {
 		diagnostic = L"Endpoint descriptor string is too long";
-		::InterlockedIncrement(&block->sequence);
 		return false;
 	}
-	::MemoryBarrier();
-	::InterlockedIncrement(&block->sequence);
 	diagnostic.clear();
 	return true;
 }
@@ -198,7 +221,7 @@ void CHarnessBridgeEndpointPublisher::Close() noexcept
 	if (m_mapping) ::CloseHandle(m_mapping);
 	m_block = nullptr;
 	m_mapping = nullptr;
-	m_descriptor = {};
+	m_descriptor.reset();
 }
 
 CHarnessBridgeEndpointReader::~CHarnessBridgeEndpointReader()
@@ -209,70 +232,48 @@ CHarnessBridgeEndpointReader::~CHarnessBridgeEndpointReader()
 HarnessBridgeEndpointReadResult CHarnessBridgeEndpointReader::Read(
 	const std::wstring& mappingName, const HarnessBridgeEndpointReadRequirements& requirements)
 {
-	HarnessBridgeEndpointReadResult result;
-	if (!IsSafeHarnessEndpointMappingName(mappingName)) {
-		result.disposition = EHarnessBridgeEndpointDisposition::InvalidDescriptor;
-		return result;
-	}
+	using Disposition = EHarnessBridgeEndpointDisposition;
+	if (!IsSafeHarnessEndpointMappingName(mappingName)) return { Disposition::InvalidDescriptor, {} };
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		if (!m_mapping) {
 			m_mapping = ::OpenFileMappingW(FILE_MAP_READ | READ_CONTROL, FALSE, mappingName.c_str());
 			if (!m_mapping) {
 				const auto error = ::GetLastError();
-				result.disposition = error == ERROR_FILE_NOT_FOUND ? EHarnessBridgeEndpointDisposition::NotPublished
-					: error == ERROR_ACCESS_DENIED ? EHarnessBridgeEndpointDisposition::AccessDenied
-					: EHarnessBridgeEndpointDisposition::ResourceOrIoFailure;
-				return result;
+				return { error == ERROR_FILE_NOT_FOUND ? Disposition::NotPublished
+					: error == ERROR_ACCESS_DENIED ? Disposition::AccessDenied
+					: Disposition::ResourceOrIoFailure, {} };
 			}
 			std::wstring diagnostic;
 			if (!VerifyHarnessCurrentUserOnlyDacl(m_mapping, diagnostic)) {
 				Close();
-				result.disposition = EHarnessBridgeEndpointDisposition::SecurityRejected;
-				return result;
+				return { Disposition::SecurityRejected, {} };
 			}
 			m_view = ::MapViewOfFile(m_mapping, FILE_MAP_READ, 0, 0, sizeof(WireBlock));
-			if (!m_view) { Close(); result.disposition = EHarnessBridgeEndpointDisposition::ResourceOrIoFailure; return result; }
+			if (!m_view) { Close(); return { Disposition::ResourceOrIoFailure, {} }; }
 		}
-		HarnessEditorEndpointDescriptor descriptor;
-		bool copied = false;
-		const auto* block = static_cast<const WireBlock*>(m_view);
-		for (int read = 0; read < 16; ++read) {
-			const LONG before = block->sequence;
-			if (before & 1) continue;
-			WireBlock copy{};
-			std::memcpy(&copy, block, sizeof(copy));
-			::MemoryBarrier();
-			if (before != block->sequence || (copy.sequence & 1) || copy.magic != kSharedMagic) continue;
-			copied = CopyDescriptor(copy, descriptor);
-			break;
-		}
-		if (!copied) {
-			result.disposition = EHarnessBridgeEndpointDisposition::Busy;
-			return result;
-		}
-		if (!ValidateHarnessBridgeEndpointDescriptor(descriptor, requirements)) {
+		try {
+			const auto descriptor = static_cast<const WireBlock*>(m_view)->Snapshot();
+			if (!descriptor) return { Disposition::Busy, {} };
+			if (!ValidateHarnessBridgeEndpointDescriptor(*descriptor, requirements)) {
+				Close();
+				if (attempt == 0) continue;
+				return { Disposition::InvalidDescriptor, {} };
+			}
+			if (descriptor->lifecycle != EHarnessBridgeLifecycle::Accepting)
+				return { descriptor->lifecycle == EHarnessBridgeLifecycle::Stopped
+					? Disposition::Closed : Disposition::NotAccepting, {} };
+			if (requirements.requireLiveServer && (!IsLive(descriptor->serverPid)
+				|| !MatchesCreationTime(descriptor->serverPid, descriptor->serverProcessCreationTime))) {
+				Close();
+				return { Disposition::DeadOrStale, {} };
+			}
+			return { Disposition::Discovered, descriptor };
+		} catch (const std::bad_alloc&) {
 			Close();
-			if (attempt == 0) continue;
-			result.disposition = EHarnessBridgeEndpointDisposition::InvalidDescriptor;
-			return result;
+			return { Disposition::ResourceOrIoFailure, {} };
 		}
-		if (descriptor.lifecycle != EHarnessBridgeLifecycle::Accepting) {
-			result.disposition = descriptor.lifecycle == EHarnessBridgeLifecycle::Stopped
-				? EHarnessBridgeEndpointDisposition::Closed : EHarnessBridgeEndpointDisposition::NotAccepting;
-			return result;
-		}
-	if (requirements.requireLiveServer && (!IsLive(descriptor.serverPid)
-		|| !MatchesCreationTime(descriptor.serverPid, descriptor.serverProcessCreationTime))) {
-			Close();
-			result.disposition = EHarnessBridgeEndpointDisposition::DeadOrStale;
-			return result;
-		}
-		result.disposition = EHarnessBridgeEndpointDisposition::Discovered;
-		result.descriptor = std::move(descriptor);
-		return result;
 	}
-	result.disposition = EHarnessBridgeEndpointDisposition::InvalidDescriptor;
-	return result;
+	return { Disposition::InvalidDescriptor, {} };
 }
 
 void CHarnessBridgeEndpointReader::Close() noexcept

@@ -9,7 +9,7 @@ SPDX-License-Identifier: Zlib
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,49 +17,98 @@ SPDX-License-Identifier: Zlib
 
 namespace senp {
 
-struct LanguageContribution final {
-	std::wstring id;
-	std::vector<std::wstring> aliases;
-	std::vector<std::wstring> extensions;
-	std::vector<std::wstring> filenames;
-	std::vector<std::wstring> filenamePatterns;
-	std::vector<std::wstring> mimetypes;
-	std::wstring firstLine;
-	std::wstring configuration;
-
+//! Manifest entries are constructed only once all of the entry's fields have
+//! decoded. They remain independently movable in the published catalog.
+class LanguageContribution final {
+public:
+	LanguageContribution(
+		std::wstring id, std::vector<std::wstring> aliases,
+		std::vector<std::wstring> extensions, std::vector<std::wstring> filenames,
+		std::vector<std::wstring> filenamePatterns, std::vector<std::wstring> mimetypes,
+		std::wstring firstLine, std::wstring configuration) noexcept
+		: m_id(std::move(id)), m_aliases(std::move(aliases)),
+		  m_extensions(std::move(extensions)), m_filenames(std::move(filenames)),
+		  m_filenamePatterns(std::move(filenamePatterns)), m_mimetypes(std::move(mimetypes)),
+		  m_firstLine(std::move(firstLine)), m_configuration(std::move(configuration)) {}
+	[[nodiscard]] const std::wstring& Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::vector<std::wstring>& Aliases() const noexcept { return m_aliases; }
+	[[nodiscard]] const std::vector<std::wstring>& Extensions() const noexcept { return m_extensions; }
+	[[nodiscard]] const std::vector<std::wstring>& Filenames() const noexcept { return m_filenames; }
+	[[nodiscard]] const std::vector<std::wstring>& FilenamePatterns() const noexcept { return m_filenamePatterns; }
+	[[nodiscard]] const std::vector<std::wstring>& Mimetypes() const noexcept { return m_mimetypes; }
+	[[nodiscard]] const std::wstring& FirstLine() const noexcept { return m_firstLine; }
+	[[nodiscard]] const std::wstring& Configuration() const noexcept { return m_configuration; }
 private:
-	// The defaulted comparison is compiler-synthesized machinery, not a data
-	// member, so it is declared alongside the (empty) private section rather
-	// than as the struct's last public line.
 	[[nodiscard]] friend bool operator==(const LanguageContribution&, const LanguageContribution&) = default;
+	std::wstring m_id;
+	std::vector<std::wstring> m_aliases;
+	std::vector<std::wstring> m_extensions;
+	std::vector<std::wstring> m_filenames;
+	std::vector<std::wstring> m_filenamePatterns;
+	std::vector<std::wstring> m_mimetypes;
+	std::wstring m_firstLine;
+	std::wstring m_configuration;
 };
 
-struct GrammarContribution final {
-	std::wstring language;
-	std::wstring scopeName;
-	std::wstring path;
-	std::vector<std::wstring> injectTo;
-
+class GrammarContribution final {
+public:
+	GrammarContribution(
+		std::wstring language, std::wstring scopeName,
+		std::wstring path, std::vector<std::wstring> injectTo) noexcept
+		: m_language(std::move(language)), m_scopeName(std::move(scopeName)),
+		  m_path(std::move(path)), m_injectTo(std::move(injectTo)) {}
+	[[nodiscard]] const std::wstring& Language() const noexcept { return m_language; }
+	[[nodiscard]] const std::wstring& ScopeName() const noexcept { return m_scopeName; }
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+	[[nodiscard]] const std::vector<std::wstring>& InjectTo() const noexcept { return m_injectTo; }
 private:
-	// Declared in the private section for the same reason as LanguageContribution's.
 	[[nodiscard]] friend bool operator==(const GrammarContribution&, const GrammarContribution&) = default;
+	std::wstring m_language;
+	std::wstring m_scopeName;
+	std::wstring m_path;
+	std::vector<std::wstring> m_injectTo;
 };
 
-struct ViewContainerContribution final {
-	std::wstring id;
-	std::wstring title;
-	std::wstring icon;
-	std::int32_t order{};
-	[[nodiscard]] bool operator==(const ViewContainerContribution&) const = default;
+class ViewContainerContribution final {
+public:
+	ViewContainerContribution(
+		std::wstring id, std::wstring title,
+		std::wstring icon, std::int32_t order = 0) noexcept
+		: m_id(std::move(id)), m_title(std::move(title)),
+		  m_icon(std::move(icon)), m_order(order) {}
+	[[nodiscard]] const std::wstring& Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::wstring& Title() const noexcept { return m_title; }
+	[[nodiscard]] const std::wstring& Icon() const noexcept { return m_icon; }
+	[[nodiscard]] std::int32_t Order() const noexcept { return m_order; }
+private:
+	[[nodiscard]] friend bool operator==(const ViewContainerContribution&, const ViewContainerContribution&) = default;
+	std::wstring m_id;
+	std::wstring m_title;
+	std::wstring m_icon;
+	std::int32_t m_order;
 };
 
-struct ViewContribution final {
-	std::wstring id;
-	std::wstring containerId;
-	std::wstring title;
-	std::wstring provider;
-	std::int32_t order{};
-	[[nodiscard]] bool operator==(const ViewContribution&) const = default;
+class ViewContribution final {
+public:
+	ViewContribution(
+		std::wstring id, std::wstring containerId,
+		std::wstring title, std::wstring provider,
+		std::int32_t order = 0) noexcept
+		: m_id(std::move(id)), m_containerId(std::move(containerId)),
+		  m_title(std::move(title)), m_provider(std::move(provider)),
+		  m_order(order) {}
+	[[nodiscard]] const std::wstring& Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::wstring& ContainerId() const noexcept { return m_containerId; }
+	[[nodiscard]] const std::wstring& Title() const noexcept { return m_title; }
+	[[nodiscard]] const std::wstring& Provider() const noexcept { return m_provider; }
+	[[nodiscard]] std::int32_t Order() const noexcept { return m_order; }
+private:
+	[[nodiscard]] friend bool operator==(const ViewContribution&, const ViewContribution&) = default;
+	std::wstring m_id;
+	std::wstring m_containerId;
+	std::wstring m_title;
+	std::wstring m_provider;
+	std::int32_t m_order;
 };
 
 //! One declared command. `icon` is the manifest's `$(codicon)` ThemeIcon or
@@ -149,32 +198,40 @@ private:
 };
 
 //! Package-authority metadata, not permission to execute or issue tool grants.
-struct RuntimeContribution final {
-	std::uint32_t schemaVersion{ 1 };
-	std::wstring abi;
-	std::vector<std::wstring> activationEvents;
-	std::vector<std::wstring> capabilities;
-	std::vector<CommandContribution> commands;
-	//! Decided by sakura_senp, the only owner of the runtime ABI: false for an
-	//! installed package built for another WIT world. It is listed so it can be
-	//! refreshed or removed, and must never be activated or granted tools.
-	bool compatible{ true };
-
-	[[nodiscard]] const std::vector<ViewTitleMenuContribution>& ViewTitle() const noexcept { return m_viewTitle; }
-	[[nodiscard]] std::vector<ViewTitleMenuContribution>& ViewTitle() noexcept { return m_viewTitle; }
-	[[nodiscard]] const std::vector<ViewItemMenuContribution>& ViewItemContext() const noexcept
-	{
-		return m_viewItemContext;
-	}
-	[[nodiscard]] std::vector<ViewItemMenuContribution>& ViewItemContext() noexcept { return m_viewItemContext; }
+class RuntimeContribution final {
+public:
+	RuntimeContribution() = default;
+	RuntimeContribution(std::uint32_t schema, std::wstring abi, std::vector<std::wstring> activation = {},
+		std::vector<std::wstring> capabilities = {}, bool compatible = true,
+		std::vector<CommandContribution> commands = {}, std::vector<ViewTitleMenuContribution> titles = {},
+		std::vector<ViewItemMenuContribution> items = {}) noexcept
+		: m_schemaVersion(schema), m_abi(std::move(abi)), m_activationEvents(std::move(activation)),
+		  m_capabilities(std::move(capabilities)), m_compatible(compatible), m_commands(std::move(commands)),
+		  m_viewTitle(std::move(titles)), m_viewItemContext(std::move(items)) {}
+	[[nodiscard]] std::uint32_t SchemaVersion() const noexcept { return m_schemaVersion; }
+	[[nodiscard]] const std::wstring& Abi() const noexcept { return m_abi; }
+	[[nodiscard]] const auto& ActivationEvents() const noexcept { return m_activationEvents; }
+	[[nodiscard]] const auto& Capabilities() const noexcept { return m_capabilities; }
+	//! Decided by sakura_senp, the only owner of the runtime ABI. An installed
+	//! package built for another WIT world can be refreshed or removed, but
+	//! never activated or granted tools.
+	[[nodiscard]] bool Compatible() const noexcept { return m_compatible; }
+	[[nodiscard]] const auto& Commands() const noexcept { return m_commands; }
+	[[nodiscard]] const auto& ViewTitle() const noexcept { return m_viewTitle; }
+	[[nodiscard]] const auto& ViewItemContext() const noexcept { return m_viewItemContext; }
+	//! The manifest parser adds declarations only after validating the entry
+	//! against the commands it has already accepted for this runtime.
+	void AddCommand(CommandContribution command) { m_commands.push_back(std::move(command)); }
 	void AddViewTitle(ViewTitleMenuContribution item) { m_viewTitle.push_back(std::move(item)); }
 	void AddViewItemContext(ViewItemMenuContribution item) { m_viewItemContext.push_back(std::move(item)); }
-
 private:
-	// See CommandContribution: the defaulted comparison is not an accessor,
-	// so it is declared with the private data it compares.
 	[[nodiscard]] friend bool operator==(const RuntimeContribution&, const RuntimeContribution&) = default;
-
+	std::uint32_t m_schemaVersion{ 1 };
+	std::wstring m_abi;
+	std::vector<std::wstring> m_activationEvents;
+	std::vector<std::wstring> m_capabilities;
+	bool m_compatible{ true };
+	std::vector<CommandContribution> m_commands;
 	std::vector<ViewTitleMenuContribution> m_viewTitle;
 	std::vector<ViewItemMenuContribution> m_viewItemContext;
 };
@@ -187,43 +244,104 @@ enum class EManagementState : std::uint8_t {
 	Stopped,
 };
 
-struct ExtensionDescriptor final {
-	std::wstring id;
-	std::wstring displayName;
-	std::wstring version;
-	std::wstring publisher;
-	std::wstring description;
-	std::wstring extensionPath;
-	std::wstring modulePath;
-	//! SHA-256 of the exact runtime component bytes validated by the package
-	//! authority. Empty only for declarative extensions without a module.
-	std::wstring moduleSha256;
-	std::wstring archiveSha256;
-	bool installed = true;
-	bool builtIn = false;
-	bool enabled = false;
-	bool signedPackage = false;
-	bool contributesIndentDecorations = false;
-	std::vector<LanguageContribution> languages;
-	std::vector<GrammarContribution> grammars;
-	std::vector<ViewContainerContribution> viewContainers;
-	std::vector<ViewContribution> views;
-	std::wstring trust;
-	RuntimeContribution runtime;
-	//! Non-empty when this row is the package tool's `kind:"invalid"` marker:
-	//! a profile state entry that could not be read or verified. The `code`
-	//! string comes from the tool's `SenpError` code, or `L"invalidRow"` when
-	//! the line itself could not be decoded. Every consumer must skip an
-	//! invalid row: it is never enabled, activated, or granted authority.
-	std::wstring invalidCode;
-	//! Bounded detail text from the invalid row, for display only.
-	std::wstring invalidMessage;
-	//! The `profiles/` state file name a `kind:"invalid"` row emits. It is the
-	//! uninstall identity for a state entry whose manifest id cannot be proven,
-	//! because an invalid row's `id` may be empty or a device name. Empty for rows
-	//! decoded from `kind:"installed"` lines (their state is `<id>.json`).
-	std::wstring stateName;
-	[[nodiscard]] bool operator==(const ExtensionDescriptor&) const = default;
+//! Borrowed input for constructing a catalog record. All strings are copied
+//! into the descriptor before the manifest or tool output can be released.
+struct ExtensionListing final {
+	const std::wstring_view id{};
+	const std::wstring_view displayName{};
+	const std::wstring_view version{};
+	const std::wstring_view publisher{};
+	const std::wstring_view description{};
+	const std::wstring_view extensionPath{};
+	const std::wstring_view modulePath{};
+	//! SHA-256 of the runtime component validated by the package authority.
+	//! Empty only for a declarative extension without a module.
+	const std::wstring_view moduleSha256{};
+	const std::wstring_view archiveSha256{};
+	const bool installed = true;
+	const bool builtIn = false;
+	const bool enabled = false;
+	const bool signedPackage = false;
+	const bool contributesIndentDecorations = false;
+	const std::wstring_view trust{};
+	//! Nonempty for a kind:"invalid" marker. Such a row cannot be enabled,
+	//! activated, or granted authority. An undecodable line uses "invalidRow".
+	const std::wstring_view invalidCode{};
+	//! Bounded display text for an invalid row.
+	const std::wstring_view invalidMessage{};
+	//! File name under profiles/ for removing an invalid row. Its manifest id
+	//! cannot be relied on. Installed rows derive the name from their id.
+	const std::wstring_view stateName{};
+};
+
+//! One registration is an indivisible value. A new package revision replaces
+//! the whole record so consumers cannot mix identities, grants or manifests.
+class ExtensionDescriptor final {
+public:
+	ExtensionDescriptor() = default;
+	explicit ExtensionDescriptor(const ExtensionListing& listing,
+		std::vector<LanguageContribution> languages = {}, std::vector<GrammarContribution> grammars = {},
+		std::vector<ViewContainerContribution> containers = {}, std::vector<ViewContribution> views = {},
+		RuntimeContribution runtime = {})
+		: m_id(listing.id), m_displayName(listing.displayName),
+		  m_version(listing.version), m_publisher(listing.publisher),
+		  m_description(listing.description), m_extensionPath(listing.extensionPath),
+		  m_modulePath(listing.modulePath), m_moduleSha256(listing.moduleSha256),
+		  m_archiveSha256(listing.archiveSha256), m_installed(listing.installed),
+		  m_builtIn(listing.builtIn), m_enabled(listing.enabled),
+		  m_signedPackage(listing.signedPackage), m_contributesIndentDecorations(listing.contributesIndentDecorations),
+		  m_trust(listing.trust), m_invalidCode(listing.invalidCode),
+		  m_invalidMessage(listing.invalidMessage), m_stateName(listing.stateName),
+		  m_languages(std::move(languages)), m_grammars(std::move(grammars)),
+		  m_viewContainers(std::move(containers)), m_views(std::move(views)), m_runtime(std::move(runtime)) {}
+	[[nodiscard]] const std::wstring& Id() const noexcept { return m_id; }
+	[[nodiscard]] const std::wstring& DisplayName() const noexcept { return m_displayName; }
+	[[nodiscard]] const std::wstring& Version() const noexcept { return m_version; }
+	[[nodiscard]] const std::wstring& Publisher() const noexcept { return m_publisher; }
+	[[nodiscard]] const std::wstring& Description() const noexcept { return m_description; }
+	[[nodiscard]] const std::wstring& ExtensionPath() const noexcept { return m_extensionPath; }
+	[[nodiscard]] const std::wstring& ModulePath() const noexcept { return m_modulePath; }
+	[[nodiscard]] const std::wstring& ModuleSha256() const noexcept { return m_moduleSha256; }
+	[[nodiscard]] const std::wstring& ArchiveSha256() const noexcept { return m_archiveSha256; }
+	[[nodiscard]] bool Installed() const noexcept { return m_installed; }
+	[[nodiscard]] bool BuiltIn() const noexcept { return m_builtIn; }
+	[[nodiscard]] bool Enabled() const noexcept { return m_enabled; }
+	[[nodiscard]] bool SignedPackage() const noexcept { return m_signedPackage; }
+	[[nodiscard]] bool ContributesIndentDecorations() const noexcept { return m_contributesIndentDecorations; }
+	[[nodiscard]] const std::wstring& Trust() const noexcept { return m_trust; }
+	[[nodiscard]] const std::wstring& InvalidCode() const noexcept { return m_invalidCode; }
+	[[nodiscard]] const std::wstring& InvalidMessage() const noexcept { return m_invalidMessage; }
+	[[nodiscard]] const std::wstring& StateName() const noexcept { return m_stateName; }
+	[[nodiscard]] const auto& Languages() const noexcept { return m_languages; }
+	[[nodiscard]] const auto& Grammars() const noexcept { return m_grammars; }
+	[[nodiscard]] const auto& ViewContainers() const noexcept { return m_viewContainers; }
+	[[nodiscard]] const auto& Views() const noexcept { return m_views; }
+	[[nodiscard]] const auto& Runtime() const noexcept { return m_runtime; }
+private:
+	[[nodiscard]] friend bool operator==(const ExtensionDescriptor&, const ExtensionDescriptor&) = default;
+	std::wstring m_id;
+	std::wstring m_displayName;
+	std::wstring m_version;
+	std::wstring m_publisher;
+	std::wstring m_description;
+	std::wstring m_extensionPath;
+	std::wstring m_modulePath;
+	std::wstring m_moduleSha256;
+	std::wstring m_archiveSha256;
+	bool m_installed = true;
+	bool m_builtIn = false;
+	bool m_enabled = false;
+	bool m_signedPackage = false;
+	bool m_contributesIndentDecorations = false;
+	std::wstring m_trust;
+	std::wstring m_invalidCode;
+	std::wstring m_invalidMessage;
+	std::wstring m_stateName;
+	std::vector<LanguageContribution> m_languages;
+	std::vector<GrammarContribution> m_grammars;
+	std::vector<ViewContainerContribution> m_viewContainers;
+	std::vector<ViewContribution> m_views;
+	RuntimeContribution m_runtime;
 };
 
 //! Decode bounded output from the package authority. These functions perform
@@ -246,11 +364,24 @@ struct ExtensionDescriptor final {
 [[nodiscard]] bool StartupInstallsBuiltIn(std::wstring_view extensionId,
 	bool explicitlyUninstalled, bool installedAsBuiltIn) noexcept;
 
-struct ManagementSnapshot final {
-	EManagementState state = EManagementState::Created;
-	std::uint64_t revision = 0;
-	std::vector<ExtensionDescriptor> extensions;
-	std::wstring diagnostic;
+//! Only the management service updates a live catalog, under its package
+//! lock. Callers receive one coherent state, revision, listing and diagnostic.
+class ManagementSnapshot final {
+public:
+	ManagementSnapshot() = default;
+	ManagementSnapshot(EManagementState state, std::uint64_t revision, std::vector<ExtensionDescriptor> extensions = {},
+		std::wstring diagnostic = {}) noexcept
+		: m_state(state), m_revision(revision), m_extensions(std::move(extensions)), m_diagnostic(std::move(diagnostic)) {}
+	[[nodiscard]] EManagementState State() const noexcept { return m_state; }
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+	[[nodiscard]] const std::vector<ExtensionDescriptor>& Extensions() const noexcept { return m_extensions; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+private:
+	friend class CWin32SenpManagementService;
+	EManagementState m_state{ EManagementState::Created };
+	std::uint64_t m_revision{};
+	std::vector<ExtensionDescriptor> m_extensions;
+	std::wstring m_diagnostic;
 };
 
 enum class EManagementOperationStatus : std::uint8_t {
@@ -262,14 +393,21 @@ enum class EManagementOperationStatus : std::uint8_t {
 	Stopped,
 };
 
-struct ManagementOperationResult final {
-	EManagementOperationStatus status = EManagementOperationStatus::Failed;
-	ManagementSnapshot snapshot;
+class ManagementOperationResult final {
+public:
+	ManagementOperationResult() = default;
+	ManagementOperationResult(EManagementOperationStatus status, ManagementSnapshot snapshot) noexcept
+		: m_status(status), m_snapshot(std::move(snapshot)) {}
+	[[nodiscard]] EManagementOperationStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const ManagementSnapshot& Snapshot() const noexcept { return m_snapshot; }
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EManagementOperationStatus::Succeeded
-			|| status == EManagementOperationStatus::AlreadyReady;
+		return m_status == EManagementOperationStatus::Succeeded
+			|| m_status == EManagementOperationStatus::AlreadyReady;
 	}
+private:
+	EManagementOperationStatus m_status{ EManagementOperationStatus::Failed };
+	ManagementSnapshot m_snapshot;
 };
 
 class ISenpManagementService {
@@ -304,14 +442,30 @@ namespace detail {
 //! The decoded output of one `sakura-senp-tool.exe` invocation. `output` and
 //! `error` are cut at 4 MiB; the truncation flags record that the producer was
 //! allowed to write more, so a cut stream is never parsed as complete output.
-struct ToolResult final {
-	bool launched = false;
-	bool timedOut = false;
-	unsigned long exitCode = 0x80004005L /* E_FAIL */;
-	std::string output;
-	std::string error;
-	bool outputTruncated = false;
-	bool errorTruncated = false;
+class ToolResult final {
+public:
+	//! No child launched. A successful launch records the complete outcome
+	//! only after both bounded streams have been joined.
+	ToolResult() = default;
+	ToolResult(unsigned long code, std::string output, std::string error = {}, bool timedOut = false,
+		bool outputTruncated = false, bool errorTruncated = false) noexcept
+		: m_launched(true), m_timedOut(timedOut), m_exitCode(code), m_output(std::move(output)),
+		  m_error(std::move(error)), m_outputTruncated(outputTruncated), m_errorTruncated(errorTruncated) {}
+	[[nodiscard]] bool Launched() const noexcept { return m_launched; }
+	[[nodiscard]] bool TimedOut() const noexcept { return m_timedOut; }
+	[[nodiscard]] unsigned long ExitCode() const noexcept { return m_exitCode; }
+	[[nodiscard]] const std::string& Output() const noexcept { return m_output; }
+	[[nodiscard]] const std::string& Error() const noexcept { return m_error; }
+	[[nodiscard]] bool OutputTruncated() const noexcept { return m_outputTruncated; }
+	[[nodiscard]] bool ErrorTruncated() const noexcept { return m_errorTruncated; }
+private:
+	bool m_launched{};
+	bool m_timedOut{};
+	unsigned long m_exitCode{ 0x80004005UL /* E_FAIL */ };
+	std::string m_output;
+	std::string m_error;
+	bool m_outputTruncated{};
+	bool m_errorTruncated{};
 };
 
 //! Test seam for the two OS dependencies of CWin32SenpManagementService:
@@ -353,8 +507,9 @@ void ReadPipeBounded(void* pipe, std::string& target, bool& overflow) noexcept;
 //! runtime service consumes only enabled module paths from this authority.
 class CWin32SenpManagementService final : public ISenpManagementService {
 public:
-	explicit CWin32SenpManagementService(std::wstring profileRoot,
-		detail::SenpServiceHooks hooks = {});
+	explicit CWin32SenpManagementService(std::wstring profileRoot);
+	//! Tests can inject both dependencies for the lifetime of this instance.
+	explicit CWin32SenpManagementService(std::wstring profileRoot, detail::SenpServiceHooks hooks);
 	~CWin32SenpManagementService() override;
 
 	[[nodiscard]] ManagementOperationResult Start() override;
@@ -375,11 +530,7 @@ public:
 
 private:
 	[[nodiscard]] ManagementOperationResult LoadBuiltInCatalog();
-	//! The raw results of the `list` and `list-uninstalled` tool runs.
-	struct InstalledListings final {
-		detail::ToolResult installed;
-		detail::ToolResult uninstalled;
-	};
+	class InstalledListings;
 	//! Runs both listings; touches no service state, so it may run beside other reads.
 	//! With `allowCached` a record of an earlier run over the unchanged store answers instead.
 	[[nodiscard]] InstalledListings ReadInstalledListings(bool allowCached) const;
@@ -392,13 +543,8 @@ private:
 
 	const std::wstring m_profileRoot;
 	const std::wstring m_installRoot;
-	mutable std::mutex m_mutex;
-	ManagementSnapshot m_snapshot;
-	std::vector<ExtensionDescriptor> m_builtInCatalog;
-	std::vector<std::wstring> m_uninstalledBuiltIns;
-	//! Built-in ids whose last Start could not install them. A later Start
-	//! retries exactly these instead of answering AlreadyReady.
-	std::vector<std::wstring> m_failedBuiltIns;
+	class PackageState;
+	const std::unique_ptr<PackageState> m_packages;
 	//! Constructor-injected test seam; both std::functions stay empty in
 	//! production.
 	detail::SenpServiceHooks m_hooks;

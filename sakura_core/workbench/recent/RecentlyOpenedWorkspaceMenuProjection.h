@@ -25,9 +25,9 @@ inline constexpr std::int32_t kRecentlyOpenedWorkspaceDynamicLast =
 enum class ERecentlyOpenedWorkspaceMenuRowKind : std::uint8_t { Entry, Separator, ClearRecentlyOpened };
 
 struct RecentlyOpenedWorkspaceMenuRow final {
-	ERecentlyOpenedWorkspaceMenuRowKind kind = ERecentlyOpenedWorkspaceMenuRowKind::Entry;
-	std::int32_t commandId = 0;
-	std::wstring label;
+	const ERecentlyOpenedWorkspaceMenuRowKind kind{ ERecentlyOpenedWorkspaceMenuRowKind::Entry };
+	const std::int32_t commandId = 0;
+	const std::wstring label;
 };
 
 class CRecentlyOpenedWorkspaceMenuProjection final {
@@ -52,9 +52,9 @@ public:
 		result.reserve(entries.size() + (entries.empty() || !hasRecentFiles ? 0U : 1U));
 		for (std::size_t index = 0; index < entries.size() && index < kMaximumRecentlyOpenedWorkspaces; ++index) {
 			const auto& entry = entries[index];
-			result.push_back({ ERecentlyOpenedWorkspaceMenuRowKind::Entry,
+			result.emplace_back(ERecentlyOpenedWorkspaceMenuRowKind::Entry,
 				kRecentlyOpenedWorkspaceDynamicFirst + static_cast<std::int32_t>(index),
-				FormatEntryLabel(entry, workspaceLabelFormat) });
+				FormatEntryLabel(entry, workspaceLabelFormat));
 		}
 		if (!entries.empty() && hasRecentFiles) result.push_back({ ERecentlyOpenedWorkspaceMenuRowKind::Separator, 0, {} });
 		return result;
@@ -84,16 +84,16 @@ public:
 	[[nodiscard]] static std::wstring FormatEntryLabel(const RecentlyOpenedWorkspaceEntry& entry,
 		std::wstring_view workspaceLabelFormat)
 	{
-		if (entry.remoteIdentity) {
-			std::wstring display = entry.label.value_or(entry.uri.Path());
-			if (!entry.label && entry.kind == ERecentlyOpenedWorkspaceKind::Workspace) {
+		if (entry.RemoteIdentity()) {
+			std::wstring display = entry.Label().value_or(entry.Uri().Path());
+			if (!entry.Label() && entry.Kind() == ERecentlyOpenedWorkspaceKind::Workspace) {
 				display = ApplyWorkspaceLabelFormat(workspaceLabelFormat, StripWorkspaceExtension(std::move(display)));
 			}
-			return project_catalog::RemoteLabel(std::move(display), *entry.remoteIdentity);
+			return project_catalog::RemoteLabel(std::move(display), *entry.RemoteIdentity());
 		}
-		if (entry.label.has_value()) return *entry.label;
-		std::wstring display = UriDisplayLabel(entry.uri);
-		if (entry.kind != ERecentlyOpenedWorkspaceKind::Workspace) return display;
+		if (entry.Label().has_value()) return *entry.Label();
+		std::wstring display = UriDisplayLabel(entry.Uri());
+		if (entry.Kind() != ERecentlyOpenedWorkspaceKind::Workspace) return display;
 		return ApplyWorkspaceLabelFormat(workspaceLabelFormat, StripWorkspaceExtension(std::move(display)));
 	}
 
@@ -112,8 +112,8 @@ private:
 	[[nodiscard]] static std::wstring UriDisplayLabel(const platform::uri::Uri& uri)
 	{
 		auto windowsPath = uri.ToWindowsPath();
-		if (!windowsPath.value.has_value()) return uri.ToString();
-		std::wstring display = std::move(*windowsPath.value);
+		if (!windowsPath.Value().has_value()) return uri.ToString();
+		std::wstring display = std::move(windowsPath).TakeValue();
 		if (display.size() >= 2 && display[1] == L':' && display[0] >= L'a' && display[0] <= L'z') {
 			display[0] = static_cast<wchar_t>(display[0] - (L'a' - L'A'));
 		}

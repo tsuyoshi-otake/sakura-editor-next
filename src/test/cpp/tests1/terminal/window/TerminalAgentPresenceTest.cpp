@@ -1,8 +1,10 @@
 #include "pch.h"
-#include "terminal/window/TerminalAgentPresence.h"
-#include "terminal/window/TerminalTabPresentation.h"
+#include "terminal/presentation/TerminalAgentPresence.h"
+#include "terminal/presentation/TerminalTabPresentation.h"
 
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -96,7 +98,9 @@ TEST(TerminalAgentPresence, AgentProcessesAreTheResolvedAgentsOwnOldestFirst)
 		Process(40, 0, L"devin.exe"), Process(35, 350, L"codex.exe"), Process(20, 200, L"devin.exe") })));
 	const auto processes = tracker.AgentProcesses(1);
 	std::vector<std::uint32_t> ids;
-	for (const auto& process : processes) ids.push_back(process.processId);
+	std::ranges::transform(processes, std::back_inserter(ids), [](const auto& process) {
+		return process.processId;
+	});
 	EXPECT_EQ((std::vector<std::uint32_t>{ 20, 30, 40 }), ids);
 	// A presence only the title proves has no process.
 	EXPECT_TRUE(tracker.ApplyJobObservation(1, std::nullopt));

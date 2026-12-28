@@ -1,22 +1,24 @@
 ﻿/*! @file */
 #include "pch.h"
-#include "terminal/window/TerminalHeaderLayout.h"
-#include "terminal/window/TerminalTabPresentation.h"
-#include "terminal/window/CTerminalTool.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
+#include "terminal/presentation/TerminalHeaderLayout.h"
+#include "terminal/presentation/TerminalTabPresentation.h"
+#include "terminal/presentation/CTerminalTool.h"
 #include "remote/terminal/RemoteTerminalBackend.h"
 #include "remote/identity/RemoteIdentity.h"
 #include "../../remote/RemoteTransferFixture.h"
-#include "terminal/window/CTerminalWnd.h"
+#include "terminal/presentation/CTerminalWnd.h"
 #include "terminal/tmux/TmuxCli.h"
 #include "terminal/tmux/TmuxRuntimeAdapter.h"
 #include "terminal/tmux/TmuxWaitChannelService.h"
-#include "terminal/window/TerminalFontMetrics.h"
-#include "terminal/window/TerminalRenderMapping.h"
-#include "terminal/window/TerminalViewportGeometry.h"
+#include "terminal/presentation/TerminalFontMetrics.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
+#include "terminal/presentation/TerminalViewportGeometry.h"
 #include "workbench/panel/CBottomPanelTool.h"
 #include "workbench/ports/CPortsTool.h"
 #include "debug/runtime/LocalDebugService.h"
-#include "debug/window/DebugWorkbenchTool.h"
+#include "debug/presentation/DebugWorkbenchTool.h"
 #include "terminal/model/TerminalModel.h"
 #include "terminal/input/SakuraTerminalInputAdapter.h"
 #include "theme/CThemeService.h"
@@ -24,6 +26,7 @@
 #include <RichEdit.h>
 #include <commctrl.h>
 #include <shlobj.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -31,6 +34,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -55,16 +59,49 @@ struct BackendState {
 	std::atomic<std::size_t> outputOffset{};
 	// Fixed at creation; the reader worker reads it without a lock.
 	const std::string scriptedOutput;
-	std::wstring workingDirectory;
-	terminal::TerminalLaunchOptions launch;
-	terminal::TerminalSize initialSize{};
 	bool failStart{};
+	std::atomic<int> jobObservations{};
+
+private:
+	std::mutex launchMutex;
+	terminal::TerminalLaunchOptions launch{};
 	// Job notifications (#402): the listener the session installed and the job
 	// membership ObserveJobProcesses reports, both guarded by jobMutex.
-	mutable std::mutex jobMutex;
+	std::mutex jobMutex;
 	terminal::TerminalJobProcessListener jobListener;
 	std::vector<terminal::TerminalBackendJobProcess> jobProcesses;
-	std::atomic<int> jobObservations{};
+
+public:
+	void RecordStart(const terminal::TerminalLaunchOptions& options)
+	{
+		const std::lock_guard lock(launchMutex);
+		launch = options;
+		++startCalls;
+	}
+
+	terminal::TerminalLaunchOptions Launch()
+	{
+		const std::lock_guard lock(launchMutex);
+		return launch;
+	}
+
+	void SetListener( terminal::TerminalJobProcessListener listener )
+	{
+		const std::lock_guard lock(jobMutex);
+		jobListener = std::move(listener);
+	}
+
+	bool HasListener()
+	{
+		const std::lock_guard lock(jobMutex);
+		return static_cast<bool>(jobListener);
+	}
+
+	terminal::TerminalBackendJobProcesses ObserveProcesses()
+	{
+		const std::lock_guard lock(jobMutex);
+		return { jobProcesses, false };
+	}
 
 	void SetJobProcesses( std::vector<terminal::TerminalBackendJobProcess> processes )
 	{
@@ -95,10 +132,7 @@ public:
 
 	terminal::TerminalStartResult Start( const terminal::TerminalLaunchOptions& options ) override
 	{
-		++m_state->startCalls;
-		m_state->launch = options;
-		m_state->workingDirectory = options.workingDirectory;
-		m_state->initialSize = options.initialSize;
+		m_state->RecordStart(options);
 		if( m_state->failStart ) return terminal::TerminalStartResult::Failure(ERROR_ACCESS_DENIED, L"denied");
 		return terminal::TerminalStartResult::Success();
 	}
@@ -129,14 +163,12 @@ public:
 	terminal::TerminalBackendOperationResult Resize( terminal::TerminalSize ) override { return { true, 0 }; }
 	void SetJobProcessListener( terminal::TerminalJobProcessListener listener ) noexcept override
 	{
-		const std::lock_guard lock(m_state->jobMutex);
-		m_state->jobListener = std::move(listener);
+		m_state->SetListener(std::move(listener));
 	}
 	std::optional<terminal::TerminalBackendJobProcesses> ObserveJobProcesses() const noexcept override
 	{
 		++m_state->jobObservations;
-		const std::lock_guard lock(m_state->jobMutex);
-		return terminal::TerminalBackendJobProcesses{ m_state->jobProcesses, false };
+		return m_state->ObserveProcesses();
 	}
 	void RequestGracefulClose() noexcept override { ++m_state->gracefulCloseCalls; }
 	terminal::TerminalBackendExitResult WaitForExit( std::chrono::milliseconds ) noexcept override { return { terminal::TerminalBackendExitStatus::Exited, m_state->exitCode.load(), 0 }; }
@@ -150,43 +182,96 @@ private:
 	std::shared_ptr<BackendState> m_state;
 };
 
-struct ToolHarness {
-	std::mutex mutex;
-	std::vector<std::shared_ptr<BackendState>> backends;
-	std::string scriptedOutput;
-	bool failStart{};
-	bool blockWrites{};
+class ToolHarness final {
+	// A session factory can outlive its test's stack frame. Retain just
+	// the launch script and observations, and never expose the live vector.
+	class Sessions final {
+		friend class ToolHarness;
+		std::mutex mutex;
+		std::vector<std::shared_ptr<BackendState>> backends;
+		std::string output;
+		bool failStart{};
+		bool blockWrites{};
+	};
+	std::shared_ptr<Sessions> sessions = std::make_shared<Sessions>();
 
-	terminal::TerminalTabManagerDependencies Dependencies()
+public:
+	void SetOutput(std::string output)
 	{
-		terminal::TerminalTabManagerDependencies dependencies;
-		dependencies.createSession = [this](terminal::TerminalSessionCallbacks callbacks) {
+		const std::lock_guard lock(sessions->mutex);
+		sessions->output = std::move(output);
+	}
+
+	std::size_t OutputSize() const
+	{
+		const std::lock_guard lock(sessions->mutex);
+		return sessions->output.size();
+	}
+
+	void FailStarts()
+	{
+		const std::lock_guard lock(sessions->mutex);
+		sessions->failStart = true;
+	}
+
+	void BlockWrites()
+	{
+		const std::lock_guard lock(sessions->mutex);
+		sessions->blockWrites = true;
+	}
+
+	std::size_t Count() const
+	{
+		const std::lock_guard lock(sessions->mutex);
+		return sessions->backends.size();
+	}
+
+	std::shared_ptr<BackendState> Backend(std::size_t index) const
+	{
+		const std::lock_guard lock(sessions->mutex);
+		return sessions->backends.at(index);
+	}
+
+	std::vector<std::shared_ptr<BackendState>> Backends() const
+	{
+		const std::lock_guard lock(sessions->mutex);
+		return sessions->backends;
+	}
+
+	terminal::TerminalSessionFactory SessionFactory()
+	{
+		return [sessions = sessions](terminal::TerminalSessionCallbacks callbacks) {
 			std::shared_ptr<BackendState> state;
 			{
-				const std::lock_guard lock(mutex);
-				state = std::make_shared<BackendState>(scriptedOutput);
-				state->failStart = failStart;
-				state->blockWrites.store(blockWrites);
-				backends.push_back(state);
+				const std::lock_guard lock(sessions->mutex);
+				state = std::make_shared<BackendState>(sessions->output);
+				state->failStart = sessions->failStart;
+				state->blockWrites.store(sessions->blockWrites);
+				sessions->backends.push_back(state);
 			}
 			return std::make_unique<terminal::CTerminalSession>(std::make_unique<ToolFakeBackend>(state), std::move(callbacks));
 		};
-		dependencies.resolveLaunch = [](terminal::TerminalSize size, std::wstring_view workingDirectory) {
-			terminal::TerminalLaunchOptions options;
-			options.executablePath = L"C:\\Program Files\\PowerShell\\7\\pwsh.exe";
-			options.arguments = { L"-NoLogo" };
-			options.workingDirectory.assign(workingDirectory);
-			options.initialSize = size;
+	}
+
+	static terminal::TerminalLaunchResolver LaunchResolver()
+	{
+		return [](terminal::TerminalSize size, std::wstring_view workingDirectory) {
+			terminal::TerminalLaunchOptions options{ L"C:\\Program Files\\PowerShell\\7\\pwsh.exe", { L"-NoLogo" },
+				std::wstring(workingDirectory), size };
 			return std::optional<terminal::TerminalLaunchOptions>(std::move(options));
 		};
-		return dependencies;
+	}
+
+	terminal::TerminalTabManagerDependencies Dependencies()
+	{
+		return { SessionFactory(), LaunchResolver(), {} };
 	}
 };
 
-HWND CreateHiddenParentWindow()
+[[nodiscard]] cxx::ResourceHolder<&::DestroyWindow> CreateHiddenParentWindow()
 {
-	return ::CreateWindowExW(0, L"STATIC", L"Terminal tool test parent", WS_OVERLAPPED,
-		CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	return cxx::ResourceHolder<&::DestroyWindow>{ ::CreateWindowExW(0, L"STATIC", L"Terminal tool test parent", WS_OVERLAPPED,
+		CW_USEDEFAULT, CW_USEDEFAULT, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
 }
 
 class ScopedNeutralKeyboardState final {
@@ -220,7 +305,7 @@ private:
 };
 
 //! Dispatches the tool's queued application messages (wakes, never WM_TIMER).
-void PumpToolMessages( HWND window )
+void PumpToolMessages( cxx::WindowMessage::Handle window )
 {
 	MSG message{};
 	while( ::PeekMessageW(&message, window, WM_APP, 0xBFFF, PM_REMOVE) ) {
@@ -247,17 +332,18 @@ remote::RemoteSessionSnapshot BoundTerminalWorkspace()
 	snapshot.options = { remote::RemoteKind::Wsl, L"Distro", L"/home/user/My App" };
 	snapshot.canonicalPath = snapshot.options.workspace;
 	snapshot.sessionId = std::wstring(64, L'e');
+	using Json = remote::RemoteObject::mapped_type;
 	snapshot.hello = {
-		{ L"user", std::wstring(L"user") },
-		{ L"uid", std::int64_t{ 1000 } },
-		{ L"machineId", std::wstring(64, L'a') },
-		{ L"sessionId", snapshot.sessionId },
+		{ L"user", Json(std::wstring(L"user")) },
+		{ L"uid", Json(std::int64_t{ 1000 }) },
+		{ L"machineId", Json(std::wstring(64, L'a')) },
+		{ L"sessionId", Json(snapshot.sessionId) },
 	};
 	snapshot.folder = {
-		{ L"path", snapshot.canonicalPath },
-		{ L"device", std::int64_t{ 32 } },
-		{ L"inode", std::int64_t{ 100 } },
-		{ L"version", std::wstring(64, L'b') },
+		{ L"path", Json(snapshot.canonicalPath) },
+		{ L"device", Json(std::int64_t{ 32 }) },
+		{ L"inode", Json(std::int64_t{ 100 }) },
+		{ L"version", Json(std::wstring(64, L'b')) },
 	};
 	return snapshot;
 }
@@ -267,11 +353,10 @@ remote::RemoteSessionSnapshot BoundTerminalWorkspace()
 class TerminalRemoteTransferTest : public ::testing::Test {
 protected:
 	using Phase = remote::RemoteTransferPhase;
-	static constexpr int pasteButton = 11;
-	static constexpr int cancelButton = 12;
+	enum class TransferButton : int { Paste = 11, Cancel = 12 };
 	ToolHarness local;
 	terminal::CTerminalTool tool{ local.Dependencies() };
-	HWND parent{};
+	cxx::ResourceHolder<&::DestroyWindow> parent{ nullptr };
 	std::filesystem::path directory;
 	std::filesystem::path file;
 	std::shared_ptr<remote::test::TransferScript> script = std::make_shared<remote::test::TransferScript>();
@@ -289,7 +374,7 @@ protected:
 		file = directory / L"test '\u65e5\u672c.png";
 		std::ofstream(file, std::ios::binary) << "abc";
 		parent = CreateHiddenParentWindow();
-		ASSERT_NE(nullptr, parent);
+		ASSERT_TRUE(parent);
 		ASSERT_TRUE(tool.Create(parent));
 		tool.Layout({ 0, 0, 850, 250 }, 96);
 		terminal::TerminalPanelActions actions;
@@ -322,8 +407,8 @@ protected:
 		script->pauseChunk = false;
 		script->pauseIo = false;
 		tool.Close();
-		if( parent ) ::DestroyWindow(parent);
-		EXPECT_TRUE(local.backends.empty());
+		parent.reset(nullptr);
+		EXPECT_TRUE(local.Count() == 0);
 		if( !directory.empty() ) {
 			std::error_code error;
 			std::filesystem::remove(file, error);
@@ -361,36 +446,36 @@ protected:
 		std::memcpy(drop + 1, name.data(), name.size() * sizeof(wchar_t));
 		::GlobalUnlock(memory);
 		// WM_DROPFILES passes ownership to the viewport's DragFinish.
-		::SendMessageW(renderer->GetHwnd(), WM_DROPFILES, reinterpret_cast<WPARAM>(memory), 0);
+		::SendMessageW(renderer->GetHwnd(), WM_DROPFILES, cxx::WindowMessage::ToWord(memory), 0);
 	}
 
-	bool Shown(int button)
+	bool Shown(TransferButton button)
 	{
-		const auto child = ::GetDlgItem(tool.GetHwnd(), button);
+		const auto child = ::GetDlgItem(tool.GetHwnd(), static_cast<int>(button));
 		return child && (::GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE);
 	}
 
-	void Click(int button)
+	void Click(TransferButton button)
 	{
 		ASSERT_TRUE(Shown(button));
-		::SendMessageW(::GetDlgItem(tool.GetHwnd(), button), BM_CLICK, 0, 0);
+		::SendMessageW(::GetDlgItem(tool.GetHwnd(), static_cast<int>(button)), BM_CLICK, 0, 0);
 	}
 };
 
 TEST_F(TerminalRemoteTransferTest, DropWaitsForExplicitOriginalPaneConsentAndNeverReplays)
 {
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
+	ASSERT_TRUE(Until([&] { return Shown(TransferButton::Paste); }));
 	EXPECT_TRUE(script->abcData);
 	EXPECT_TRUE(script->abcDigest);
 	EXPECT_EQ(0u, script->pasteCalls.load());
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
 	EXPECT_EQ(1, prompts);
 	EXPECT_EQ(0u, script->pasteCalls.load());
 	EXPECT_EQ(Phase::PastePending, source->transfer.Snapshot().phase);
 	answer = [] { return true; };
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
-	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::InputAccepted && !Shown(pasteButton); }));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::InputAccepted && !Shown(TransferButton::Paste); }));
 	EXPECT_EQ(2, prompts);
 	EXPECT_EQ(1u, script->pasteCalls.load());
 	EXPECT_EQ(0u, script->keyCalls.load());
@@ -399,26 +484,53 @@ TEST_F(TerminalRemoteTransferTest, DropWaitsForExplicitOriginalPaneConsentAndNev
 TEST_F(TerminalRemoteTransferTest, IMEAndPaneChangesDuringConsentFenceInputAndPreserveCancellation)
 {
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
+	ASSERT_TRUE(Until([&] { return Shown(TransferButton::Paste); }));
 	answer = [&] {
 		const auto pane = tool.RendererForTab(original)->GetHwnd();
 		::SendMessageW(pane, WM_IME_STARTCOMPOSITION, 0, 0);
 		::SendMessageW(pane, WM_IME_ENDCOMPOSITION, 0, 0);
 		return true;
 	};
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
 	EXPECT_EQ(Phase::PastePending, source->transfer.Snapshot().phase);
 	answer = [&] {
 		EXPECT_TRUE(tool.SplitTerminalRight());
 		return true;
 	};
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
 	EXPECT_EQ(2, prompts);
 	EXPECT_NE(tool.ActiveTerminalId(), original);
 	EXPECT_EQ(0u, script->pasteCalls.load());
 	ASSERT_TRUE(tool.SelectTerminal(original));
-	ASSERT_NO_FATAL_FAILURE(Click(cancelButton));
-	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(cancelButton); }));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Cancel));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(TransferButton::Cancel); }));
+	EXPECT_EQ(1u, script->abortCalls.load());
+	EXPECT_EQ(0u, script->pasteCalls.load());
+}
+
+TEST_F(TerminalRemoteTransferTest, ClosingASiblingDuringConsentFencesTheRetainedReceiver)
+{
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_TRUE(Until([&] { return Shown(TransferButton::Paste); }));
+	ASSERT_TRUE(tool.SplitTerminalRight());
+	const auto sibling = tool.ActiveTerminalId();
+	ASSERT_TRUE(sibling && *sibling != original);
+	ASSERT_TRUE(tool.SelectTerminal(original));
+	ASSERT_NE(nullptr, tool.RendererForTab(original));
+	const auto viewport = tool.RendererForTab(original)->GetHwnd();
+	answer = [&] {
+		EXPECT_TRUE(tool.DeleteTerminal(*sibling));
+		return true;
+	};
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
+	ASSERT_NE(nullptr, tool.RendererForTab(original));
+	EXPECT_EQ(viewport, tool.RendererForTab(original)->GetHwnd());
+	EXPECT_EQ(original, tool.ActiveTerminalId());
+	EXPECT_EQ(1, prompts);
+	EXPECT_EQ(Phase::PastePending, source->transfer.Snapshot().phase);
+	EXPECT_EQ(0u, script->pasteCalls.load());
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Cancel));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(TransferButton::Cancel); }));
 	EXPECT_EQ(1u, script->abortCalls.load());
 	EXPECT_EQ(0u, script->pasteCalls.load());
 }
@@ -427,11 +539,11 @@ TEST_F(TerminalRemoteTransferTest, CancelDuringTransferAndRejectDuplicateWhileTh
 {
 	script->pauseChunk = true;
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	ASSERT_TRUE(Until([&] { return script->chunkCalls && Shown(cancelButton); }));
+	ASSERT_TRUE(Until([&] { return script->chunkCalls && Shown(TransferButton::Cancel); }));
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	ASSERT_NO_FATAL_FAILURE(Click(cancelButton));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Cancel));
 	script->pauseChunk = false;
-	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(cancelButton); }));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(TransferButton::Cancel); }));
 	EXPECT_EQ(1u, script->beginCalls.load());
 	EXPECT_EQ(1u, script->abortCalls.load());
 	EXPECT_EQ(0u, script->pasteCalls.load());
@@ -443,10 +555,10 @@ TEST_F(TerminalRemoteTransferTest, LostPasteAcknowledgementRetiresControlsWithou
 	script->loseInputAck = true;
 	answer = [] { return true; };
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_TRUE(Until([&] { return Shown(TransferButton::Paste); }));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
 	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::InputOutcomeUnknown
-		&& !Shown(cancelButton) && !Shown(pasteButton); }));
+		&& !Shown(TransferButton::Cancel) && !Shown(TransferButton::Paste); }));
 	tool.DisconnectRemoteWorkspace();
 	EXPECT_EQ(1u, script->pasteCalls.load());
 	EXPECT_EQ(0u, script->keyCalls.load());
@@ -458,8 +570,8 @@ TEST_F(TerminalRemoteTransferTest, PendingKeyboardInputPreventsCaptureAndPreserv
 	ASSERT_TRUE(Until([&] { return script->ioBlocked.load(); }));
 	::SendMessageW(tool.RendererForTab(original)->GetHwnd(), WM_CHAR, L'a', 1);
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	EXPECT_FALSE(Shown(cancelButton));
-	EXPECT_FALSE(Shown(pasteButton));
+	EXPECT_FALSE(Shown(TransferButton::Cancel));
+	EXPECT_FALSE(Shown(TransferButton::Paste));
 	script->pauseIo = false;
 	ASSERT_TRUE(Until([&] { return script->keyCalls.load() == 1; }));
 	EXPECT_EQ(Phase::Idle, source->transfer.Snapshot().phase);
@@ -472,16 +584,16 @@ TEST_F(TerminalRemoteTransferTest, ReceiverRefusalStaysPendingAndExpiredLeaseCan
 	script->refusePaste = true;
 	answer = [] { return true; };
 	ASSERT_NO_FATAL_FAILURE(Drop());
-	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
-	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().errorCode == L"receiver_changed" && Shown(pasteButton); }));
+	ASSERT_TRUE(Until([&] { return Shown(TransferButton::Paste); }));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().errorCode == L"receiver_changed" && Shown(TransferButton::Paste); }));
 	EXPECT_EQ(1u, script->pasteCalls.load());
 	EXPECT_EQ(1, prompts);
 	script->refusePaste = false;
 	script->expirePaste = true;
-	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_NO_FATAL_FAILURE(Click(TransferButton::Paste));
 	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Expired &&
-		!Shown(pasteButton) && !Shown(cancelButton); }));
+		!Shown(TransferButton::Paste) && !Shown(TransferButton::Cancel); }));
 	EXPECT_EQ(2, prompts);
 	EXPECT_EQ(2u, script->pasteCalls.load());
 	EXPECT_EQ(0u, script->keyCalls.load());
@@ -491,28 +603,27 @@ namespace {
 std::wstring PaneTopText( const terminal::CTerminalWnd& pane );
 }
 
-terminal::TerminalCreateRequest RemoteTaskRequest(std::uint8_t operation)
+terminal::TerminalCreateRequest RemoteTaskRequest(std::uint8_t operation,
+	terminal::TerminalChildEnvironmentPolicy policy = terminal::TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim)
 {
-	terminal::TerminalCreateRequest request;
-	request.operationId.value[0] = operation;
-	request.origin = terminal::TerminalInstanceOrigin::Task;
-	request.environmentPolicy = terminal::TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim;
-	request.launch.executablePath = L"/usr/bin/make";
-	request.launch.arguments = { L"test case" };
-	request.launch.workingDirectory = L"/home/user/My App";
-	request.launch.initialSize = { 80, 24 };
-	request.taskRunId = "test-" + std::to_string(operation);
-	return request;
+	terminal::HarnessOperationId id;
+	id.value[0] = operation;
+	terminal::TerminalLaunchOptions launch{ L"/usr/bin/make", { L"test case" },
+		L"/home/user/My App", { 80, 24 } };
+	return terminal::TerminalCreateRequest::Task(id, policy, std::move(launch), "test-" + std::to_string(operation), {});
 }
 
 struct RemoteTaskPanel {
+private:
 	ToolHarness local;
-	HWND parent = CreateHiddenParentWindow();
+public:
+	bool StartedLocalBackend() const noexcept { return local.Count() != 0; }
+	cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
 	terminal::CTerminalTool tool{ local.Dependencies() };
-	remote::RemoteSessionSnapshot project = BoundTerminalWorkspace();
-	std::vector<std::shared_ptr<BackendState>> tasks;
-	std::vector<std::shared_ptr<remote::RemoteTerminalStatus>> statuses;
-	std::vector<std::shared_ptr<BackendState>> shells;
+	remote::RemoteSessionSnapshot project{ BoundTerminalWorkspace() };
+	std::vector<std::shared_ptr<BackendState>> tasks{};
+	std::vector<std::shared_ptr<remote::RemoteTerminalStatus>> statuses{};
+	std::vector<std::shared_ptr<BackendState>> shells{};
 
 	bool Bind()
 	{
@@ -532,7 +643,7 @@ struct RemoteTaskPanel {
 	~RemoteTaskPanel()
 	{
 		tool.Close();
-		if( parent ) ::DestroyWindow(parent);
+		parent.reset(nullptr);
 	}
 };
 
@@ -548,8 +659,7 @@ TEST(TerminalTool, RemoteTaskProjectionTracksTheExactPtyWithNoInteractiveOrLocal
 	const auto runtime = tool.RemoteTaskRuntime(epoch);
 	ASSERT_TRUE(runtime);
 	EXPECT_FALSE(tool.RemoteTaskRuntime(epoch + 1));
-	auto unsafe = RemoteTaskRequest(1);
-	unsafe.environmentPolicy = terminal::TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim;
+	const auto unsafe = RemoteTaskRequest(1, terminal::TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim);
 	EXPECT_FALSE(runtime->CreateInstance(unsafe).Succeeded());
 	EXPECT_TRUE(panel.tasks.empty());
 	const auto first = runtime->CreateInstance(RemoteTaskRequest(2));
@@ -557,9 +667,9 @@ TEST(TerminalTool, RemoteTaskProjectionTracksTheExactPtyWithNoInteractiveOrLocal
 	ASSERT_TRUE(first.Succeeded());
 	ASSERT_TRUE(second.Succeeded());
 	ASSERT_EQ(2u, panel.tasks.size());
-	EXPECT_EQ(L"/usr/bin/make", panel.tasks[1]->launch.executablePath);
-	EXPECT_EQ((std::vector<std::wstring>{ L"test case" }), panel.tasks[1]->launch.arguments);
-	EXPECT_TRUE(panel.tasks[1]->launch.prependPathDirectories.empty());
+	EXPECT_EQ(L"/usr/bin/make", panel.tasks[1]->Launch().ExecutablePath());
+	EXPECT_EQ((std::vector<std::wstring>{ L"test case" }), panel.tasks[1]->Launch().Arguments());
+	EXPECT_TRUE(panel.tasks[1]->Launch().PrependPathDirectories().empty());
 	EXPECT_FALSE(tool.AttachTaskTerminal(first.instanceId, L"local", true));
 	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch + 1, first.instanceId, L"obsolete", true));
 	// Project in the opposite order to launch. A single "last launch"
@@ -584,7 +694,7 @@ TEST(TerminalTool, RemoteTaskProjectionTracksTheExactPtyWithNoInteractiveOrLocal
 	EXPECT_EQ(0u, panel.tasks.front()->writtenBytes.load());
 	EXPECT_EQ(silent, tool.AttachRemoteTaskTerminal(epoch, first.instanceId, L"first", true));
 	ASSERT_TRUE(tool.RendererForTab(*silent));
-	const HWND target = tool.RendererForTab(*silent)->GetHwnd();
+	const auto target = tool.RendererForTab(*silent)->GetHwnd();
 	::SendMessageW(target, WM_CHAR, L'b', 1);
 	panel.statuses.front()->phase = remote::RemoteTerminalPhase::Running;
 	::SendMessageW(target, WM_CHAR, L'c', 1);
@@ -592,7 +702,7 @@ TEST(TerminalTool, RemoteTaskProjectionTracksTheExactPtyWithNoInteractiveOrLocal
 	EXPECT_FALSE(tool.RestartTerminal(*silent));
 	EXPECT_EQ(2u, tool.TabCount());
 	EXPECT_TRUE(panel.shells.empty());
-	EXPECT_TRUE(panel.local.backends.empty());
+	EXPECT_FALSE(panel.StartedLocalBackend());
 	ASSERT_TRUE(tool.DeleteTerminal(*silent));
 	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, first.instanceId, L"closed", true));
 	tool.DisconnectRemoteWorkspace();
@@ -618,11 +728,11 @@ TEST(TerminalTool, RemoteTaskFailureRevealsOnceAndCloseOnExitLeavesTheOriginalSh
 	ASSERT_EQ(1u, panel.shells.size());
 	const auto interactive = runtime->CollectionSnapshot();
 	ASSERT_TRUE(interactive);
-	ASSERT_FALSE(interactive->sessions.empty());
-	const auto& windows = interactive->sessions.front().windows;
+	ASSERT_FALSE(interactive->Sessions().empty());
+	const auto& windows = interactive->Sessions().front().Windows();
 	ASSERT_FALSE(windows.empty());
-	ASSERT_FALSE(windows.front().panes.empty());
-	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, windows.front().panes.front().instanceId, L"wrong origin", true));
+	ASSERT_FALSE(windows.front().Panes().empty());
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, windows.front().Panes().front().instanceId, L"wrong origin", true));
 	int reveals = 0;
 	tool.SetTaskFailureRevealSink([&] { ++reveals; });
 	const auto task = runtime->CreateInstance(RemoteTaskRequest(1));
@@ -660,7 +770,7 @@ TEST(TerminalTool, RemoteTaskFailureRevealsOnceAndCloseOnExitLeavesTheOriginalSh
 	tool.ReturnToLocalWorkspace();
 	EXPECT_FALSE(tool.RemoteTaskRuntime(panel.project.epoch));
 	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(panel.project.epoch, once.instanceId, L"wrong workspace", true));
-	EXPECT_TRUE(panel.local.backends.empty());
+	EXPECT_FALSE(panel.StartedLocalBackend());
 }
 
 TEST(TerminalTool, RemotePanelIsolatesLinuxSplitsRestartsAndDisconnectFromLocalShells)
@@ -683,7 +793,7 @@ TEST(TerminalTool, RemotePanelIsolatesLinuxSplitsRestartsAndDisconnectFromLocalS
 	ASSERT_TRUE(tool.SplitTerminalRight());
 	const auto localId = tool.ActiveTerminalId();
 	ASSERT_TRUE(localId);
-	ASSERT_EQ(2u, local.backends.size());
+	ASSERT_EQ(2u, local.Count());
 	ASSERT_TRUE(tool.BindRemoteWorkspace(connected, factory));
 	ASSERT_EQ(1u, shells.size());
 	EXPECT_FALSE(tool.SelectTerminal(*localId));
@@ -698,19 +808,19 @@ TEST(TerminalTool, RemotePanelIsolatesLinuxSplitsRestartsAndDisconnectFromLocalS
 	EXPECT_TRUE(tool.RestartTerminal(*split));
 	ASSERT_EQ(3u, shells.size());
 	for( const auto& shell : shells ) {
-		EXPECT_EQ(L"/bin/bash", shell->launch.executablePath);
-		EXPECT_TRUE(shell->launch.workingDirectory.empty());
-		EXPECT_TRUE(shell->launch.arguments.empty());
-		EXPECT_TRUE(shell->launch.environmentOverrides.empty());
-		EXPECT_TRUE(shell->launch.prependPathDirectories.empty());
+		EXPECT_EQ(L"/bin/bash", shell->Launch().ExecutablePath());
+		EXPECT_TRUE(shell->Launch().WorkingDirectory().empty());
+		EXPECT_TRUE(shell->Launch().Arguments().empty());
+		EXPECT_TRUE(shell->Launch().EnvironmentOverrides().empty());
+		EXPECT_TRUE(shell->Launch().PrependPathDirectories().empty());
 	}
 	EXPECT_FALSE(tool.AddTerminalWithInput(L"C:\\work", "local command"));
 	EXPECT_FALSE(tool.RunInFirstPromptTerminalOrAdd(L"", "local command"));
 	EXPECT_FALSE(tool.SwitchWorkspace({ L"before", L"after", L"C:\\local", true }).Succeeded());
 	EXPECT_TRUE(tool.GroupLayoutSnapshot().groups.empty());
 	EXPECT_TRUE(tool.TerminalProjectionSnapshot().empty());
-	EXPECT_EQ(2u, local.backends.size());
-	EXPECT_EQ(0, local.backends.front()->closeCalls.load());
+	EXPECT_EQ(2u, local.Count());
+	EXPECT_EQ(0, local.Backend(0)->closeCalls.load());
 
 	++connected.epoch;
 	ASSERT_TRUE(tool.BindRemoteWorkspace(connected, factory));
@@ -723,7 +833,7 @@ TEST(TerminalTool, RemotePanelIsolatesLinuxSplitsRestartsAndDisconnectFromLocalS
 	EXPECT_FALSE(tool.AddTerminal());
 	EXPECT_FALSE(tool.SplitTerminalRight());
 	tool.Activate();
-	EXPECT_EQ(2u, local.backends.size());
+	EXPECT_EQ(2u, local.Count());
 	EXPECT_EQ(4u, shells.size());
 	for( const auto& shell : shells ) {
 		EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }));
@@ -732,8 +842,8 @@ TEST(TerminalTool, RemotePanelIsolatesLinuxSplitsRestartsAndDisconnectFromLocalS
 	EXPECT_TRUE(tool.HasTerminalSplit());
 	EXPECT_EQ(localId, tool.ActiveTerminalId());
 	ASSERT_TRUE(tool.AddTerminal());
-	ASSERT_EQ(3u, local.backends.size());
-	EXPECT_EQ(L"C:\\local", local.backends.back()->workingDirectory);
+	ASSERT_EQ(3u, local.Count());
+	EXPECT_EQ(L"C:\\local", local.Backends().back()->Launch().WorkingDirectory());
 	tool.Close();
 }
 
@@ -747,7 +857,7 @@ TEST(TerminalTool, UnverifiedRemoteBindingCannotFallBackToLocalOrReplayInput)
 	tool.Activate();
 	EXPECT_FALSE(tool.EnsureSessionStarted());
 	EXPECT_FALSE(tool.AddTerminal());
-	EXPECT_TRUE(local.backends.empty());
+	EXPECT_TRUE(local.Count() == 0);
 	EXPECT_EQ(0u, tool.TabCount());
 
 	connected.browsing = false;
@@ -769,7 +879,7 @@ TEST(TerminalTool, UnverifiedRemoteBindingCannotFallBackToLocalOrReplayInput)
 	phase->phase = remote::RemoteTerminalPhase::Failed;
 	EXPECT_FALSE(tool.EnsureSessionStarted());
 	EXPECT_EQ(0u, shell->writtenBytes.load());
-	EXPECT_TRUE(local.backends.empty());
+	EXPECT_TRUE(local.Count() == 0);
 	tool.Close();
 	EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }));
 }
@@ -777,8 +887,8 @@ TEST(TerminalTool, UnverifiedRemoteBindingCannotFallBackToLocalOrReplayInput)
 TEST(TerminalTool, RemoteRendererRejectsEarlyOrFailedInputAndDropsAnOldWakeAfterDisconnect)
 {
 	ToolHarness local;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(local.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 500, 240 }, 96);
@@ -797,7 +907,7 @@ TEST(TerminalTool, RemoteRendererRejectsEarlyOrFailedInputAndDropsAnOldWakeAfter
 	ASSERT_NE(nullptr, renderer);
 	::SendMessageW(renderer->GetHwnd(), WM_CHAR, L'a', 1);
 	ASSERT_EQ(1u, tool.TabCount());
-	EXPECT_FALSE(tool.Tabs().front().interactiveInputAccepted);
+	EXPECT_FALSE(tool.Tabs().front().InteractiveInputAccepted());
 	phase->phase = remote::RemoteTerminalPhase::Running;
 	ASSERT_TRUE(phase->onReady);
 	phase->onReady();
@@ -810,11 +920,11 @@ TEST(TerminalTool, RemoteRendererRejectsEarlyOrFailedInputAndDropsAnOldWakeAfter
 	while( ::PeekMessageW(&message, tool.GetHwnd(), WM_APP, 0xbfff, PM_REMOVE) ) ::DispatchMessageW(&message);
 	EXPECT_EQ(0u, tool.TabCount());
 	EXPECT_FALSE(tool.RendererForTab(id));
-	EXPECT_TRUE(local.backends.empty());
+	EXPECT_TRUE(local.Count() == 0);
 	EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }));
 	EXPECT_EQ(1u, shell->writtenBytes.load());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, DefersFirstSessionUntilActivationAndKeepsItWhileDeactivated)
@@ -825,25 +935,25 @@ TEST(TerminalTool, DefersFirstSessionUntilActivationAndKeepsItWhileDeactivated)
 	EXPECT_FALSE(tool.HasStartedAnySession());
 	EXPECT_FALSE(tool.HasCreatedRenderer());
 	tool.Deactivate();
-	EXPECT_TRUE(harness.backends.empty());
+	EXPECT_TRUE(harness.Count() == 0);
 	EXPECT_FALSE(tool.HasCreatedRenderer());
 
 	tool.SetWorkingDirectory(L"C:\\work folder");
 	tool.Activate();
 	ASSERT_EQ(1u, tool.TabCount());
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	EXPECT_TRUE(tool.HasStartedAnySession());
 	// Unit tests intentionally activate without an HWND.  Session startup must
 	// still work, while renderer creation remains deferred until a visible host
 	// has supplied a layout rectangle.
 	EXPECT_FALSE(tool.HasCreatedRenderer());
-	EXPECT_EQ(L"C:\\work folder", harness.backends[0]->workingDirectory);
+	EXPECT_EQ(L"C:\\work folder", harness.Backend(0)->Launch().WorkingDirectory());
 
 	tool.Deactivate();
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
-	EXPECT_EQ(terminal::TerminalSessionState::Running, tool.Tabs()[0].state);
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
+	EXPECT_EQ(terminal::TerminalSessionState::Running, tool.Tabs()[0].State());
 	tool.Close();
-	EXPECT_TRUE(WaitUntil([&] { return harness.backends[0]->closeCalls.load() == 1; }));
+	EXPECT_TRUE(WaitUntil([&] { return harness.Backend(0)->closeCalls.load() == 1; }));
 }
 
 TEST(TerminalTool, ScreenPresetCreatesAndMovesBetweenTerminalGroups)
@@ -892,8 +1002,8 @@ TEST(TerminalTool, ScreenPresetCreatesAndMovesBetweenTerminalGroups)
 TEST(TerminalTool, DefersRendererUntilItsFirstNonEmptyLayout)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
@@ -908,13 +1018,13 @@ TEST(TerminalTool, DefersRendererUntilItsFirstNonEmptyLayout)
 	EXPECT_TRUE(tool.HasCreatedRenderer());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, RendererSizeInvalidatesBeforeItReceivesFocus)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	terminal::TerminalModel model(80, 24);
@@ -931,13 +1041,13 @@ TEST(TerminalTool, RendererSizeInvalidatesBeforeItReceivesFocus)
 	EXPECT_NE(renderer.GetHwnd(), ::GetFocus());
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, RendererSizesPtyFromTheGridInsideTheApportionedPadding)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 
@@ -950,7 +1060,8 @@ TEST(TerminalTool, RendererSizesPtyFromTheGridInsideTheApportionedPadding)
 	// same row count as the actual font line box.
 	for( const unsigned int dpi : { 96U, 120U, 144U, 192U, 240U, 96U } ) {
 		SCOPED_TRACE(dpi);
-		auto metrics = terminal::CalculateTerminalFontMetrics(spec.pointSize, dpi);
+		const auto metrics = terminal::CalculateTerminalFontMetrics(spec.pointSize, dpi);
+		int measuredCellHeight = metrics.cellHeight;
 		const HDC dc = ::CreateCompatibleDC(nullptr);
 		EXPECT_NE(nullptr, dc);
 		if( dc == nullptr ) continue;
@@ -963,7 +1074,7 @@ TEST(TerminalTool, RendererSizesPtyFromTheGridInsideTheApportionedPadding)
 			const auto previous = ::SelectObject(dc, font);
 			TEXTMETRICW measured{};
 			EXPECT_TRUE(::GetTextMetricsW(dc, &measured));
-			metrics.cellHeight = std::max(metrics.cellHeight,
+			measuredCellHeight = std::max(measuredCellHeight,
 				static_cast<int>(measured.tmAscent + measured.tmDescent));
 			::SelectObject(dc, previous);
 			::DeleteObject(font);
@@ -974,23 +1085,23 @@ TEST(TerminalTool, RendererSizesPtyFromTheGridInsideTheApportionedPadding)
 		constexpr std::uint16_t expectedRows = 20;
 		const RECT bounds{ 0, 0,
 			geometry.GridOriginX() + metrics.cellWidth * expectedColumns + geometry.padding,
-			geometry.GridOriginY() + metrics.cellHeight * expectedRows + geometry.padding };
+			geometry.GridOriginY() + measuredCellHeight * expectedRows + geometry.padding };
 
 		renderer.Layout(bounds, dpi);
-		EXPECT_EQ(expectedColumns, observed.columns);
-		EXPECT_EQ(expectedRows, observed.rows);
-		EXPECT_EQ(observed.columns, renderer.GetTerminalSize().columns);
-		EXPECT_EQ(observed.rows, renderer.GetTerminalSize().rows);
+		EXPECT_EQ(expectedColumns, observed.Columns());
+		EXPECT_EQ(expectedRows, observed.Rows());
+		EXPECT_EQ(observed.Columns(), renderer.GetTerminalSize().Columns());
+		EXPECT_EQ(observed.Rows(), renderer.GetTerminalSize().Rows());
 	}
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, PrintableKeyDownIsClaimedAndStillBecomesACharMessage)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	terminal::SakuraTerminalInputAdapter inputAdapter;
@@ -1013,8 +1124,8 @@ TEST(TerminalTool, PrintableKeyDownIsClaimedAndStillBecomesACharMessage)
 	ASSERT_TRUE(keyboardState.Applied());
 
 	// TranslateMessage needs the real scan code to produce a WM_CHAR.
-	const LPARAM keyLParam = static_cast<LPARAM>(1 | (::MapVirtualKeyW('A', MAPVK_VK_TO_VSC) << 16));
-	MSG keyDown{ renderer.GetHwnd(), WM_KEYDOWN, static_cast<WPARAM>('A'), keyLParam };
+	const auto keyLParam = cxx::WindowMessage::ToLong(1 | (::MapVirtualKeyW('A', MAPVK_VK_TO_VSC) << 16));
+	MSG keyDown{ renderer.GetHwnd(), WM_KEYDOWN, cxx::WindowMessage::ToWord('A'), keyLParam };
 	// The terminal claims the printable key itself.  The frame runs
 	// TranslateAccelerator after this hook against the legacy key-assignment
 	// table, and a translated accelerator consumes the WM_KEYDOWN so that
@@ -1034,13 +1145,13 @@ TEST(TerminalTool, PrintableKeyDownIsClaimedAndStillBecomesACharMessage)
 	EXPECT_EQ("a", received);
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, QueueFullInteractiveInputIsRetriedInsteadOfSilentlyDiscarded)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	terminal::SakuraTerminalInputAdapter inputAdapter;
@@ -1060,7 +1171,7 @@ TEST(TerminalTool, QueueFullInteractiveInputIsRetriedInsteadOfSilentlyDiscarded)
 	EXPECT_GE(calls.load(), 2);
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, BottomPanelLayoutNeverInvertsContentWhileShrinking)
@@ -1110,8 +1221,9 @@ TEST(BottomPanelComposite, OutputViewTitleKeepsUpstreamOrderAndFilterWidth)
 	EXPECT_LT(wide.filterLeft + wide.filterWidth, wide.selectorLeft);
 
 	// Focused: the filter takes its 400px maximum when there is room.
-	auto focusedMetrics = metrics;
-	focusedMetrics.filterMaximumWidth = 400;
+	const workbench::panel::OutputViewTitleMetrics focusedMetrics{
+		metrics.actionWidth, metrics.actionCount, metrics.selectorWidth, metrics.selectorGap,
+		metrics.filterMinimumWidth, 400, metrics.filterMargin };
 	const auto focused = CalculateOutputViewTitleLayout(100, 1000, focusedMetrics, true);
 	EXPECT_EQ(400, focused.filterWidth);
 	EXPECT_EQ(302, focused.filterLeft);
@@ -1167,7 +1279,9 @@ TEST(BottomPanelComposite, UsesCanonicalContainerIdsAndKeepsUserRequestsSeparate
 	EXPECT_EQ(0u, panel.Terminal()->TabCount());
 
 	int callbackCalls = 0;
-	std::string_view lastRequested;
+	// The callback borrows the ID only until it returns. Keep a copy to compare
+	// both the accepted and rejected requests after dispatch has completed.
+	std::string lastRequested;
 	panel.SetContainerSelectionCallback([&](const std::string_view containerId) {
 		++callbackCalls;
 		lastRequested = containerId;
@@ -1213,8 +1327,8 @@ TEST(BottomPanelComposite, DebugAndConnectedPortsFollowCommittedSelectionAndDeta
 {
 	using namespace workbench::panel;
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	debug::runtime::LocalDebugService service;
 	debug::window::DebugWorkbenchTool console(service, debug::window::DebugSurface::Console);
 	workbench::ports::CPortsTool ports;
@@ -1222,13 +1336,13 @@ TEST(BottomPanelComposite, DebugAndConnectedPortsFollowCommittedSelectionAndDeta
 	panel.SetAuxiliaryTools(&console, &ports);
 	ASSERT_TRUE(panel.Create(parent));
 	panel.Layout({ 0, 0, 900, 320 }, 96);
-	const HWND bar = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	const auto bar = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
 	ASSERT_NE(nullptr, bar);
-	const auto visible = [](HWND window) {
+	const auto visible = [](cxx::WindowMessage::Handle window) {
 		return window && (::GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
 	};
-	const HWND consoleTab = ::GetDlgItem(bar, 103);
-	const HWND portsTab = ::GetDlgItem(bar, 104);
+	const auto consoleTab = ::GetDlgItem(bar, 103);
+	const auto portsTab = ::GetDlgItem(bar, 104);
 	ASSERT_NE(nullptr, portsTab);
 	ASSERT_TRUE(visible(consoleTab));
 	EXPECT_FALSE(visible(portsTab));
@@ -1248,7 +1362,7 @@ TEST(BottomPanelComposite, DebugAndConnectedPortsFollowCommittedSelectionAndDeta
 	EXPECT_EQ(BottomPanelTab::Terminal, panel.ActiveTab());
 	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::DebugConsole));
 	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
-	const HWND consolePage = console.GetHwnd();
+	const auto consolePage = console.GetHwnd();
 	ASSERT_TRUE(visible(consolePage));
 	EXPECT_EQ(bar, ::GetParent(consolePage));
 	EXPECT_EQ(BottomPanelTab::DebugConsole, panel.ActiveTab());
@@ -1275,7 +1389,7 @@ TEST(BottomPanelComposite, DebugAndConnectedPortsFollowCommittedSelectionAndDeta
 	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Ports));
 	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
 	EXPECT_FALSE(visible(consolePage));
-	const HWND portsPage = ports.GetHwnd();
+	const auto portsPage = ports.GetHwnd();
 	ASSERT_TRUE(visible(portsPage));
 	ASSERT_EQ(EBottomPanelPageDetachStatus::Detached, panel.DetachActivePage());
 	EXPECT_TRUE(ports.IsConnected());
@@ -1295,31 +1409,31 @@ TEST(BottomPanelComposite, DebugAndConnectedPortsFollowCommittedSelectionAndDeta
 	panel.Layout({ 0, 0, 420, 200 }, 144);
 	EXPECT_EQ(consolePage, console.GetHwnd());
 	EXPECT_TRUE(visible(consolePage));
-	EXPECT_TRUE(harness.backends.empty());
+	EXPECT_TRUE(harness.Count() == 0);
 	panel.Close();
 	EXPECT_FALSE(::IsWindow(portsPage));
 	EXPECT_FALSE(::IsWindow(consolePage));
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, DoubleClickOnPaintedProblemTextOpensTheExactResourceAndPosition)
 {
 	using namespace workbench::panel;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	CBottomPanelTool panel;
 	ASSERT_TRUE(panel.Create(parent));
 	panel.Layout({ 0, 0, 640, 320 }, 96);
 	const workbench::win32::ProblemsPanelEntry expected{
 		L"vscode-remote://wsl+Test/home/app/source/Case.c", { 1, 2, 1, 8 },
-		workbench::win32::EProblemsPanelSeverity::Error, L"senext-build-failure", L"gcc" };
+		workbench::win32::EProblemsPanelSeverity::Error, L"senext-build-failure", L"gcc", {}, {}, {} };
 	std::vector<workbench::win32::ProblemsPanelEntry> opened;
 	panel.SetProblemActivationCallback([&](const auto& entry) { opened.push_back(entry); });
-	panel.SetProblemsSnapshot({ .revision = 1, .entries = { expected } });
+	panel.SetProblemsSnapshot({ 1, false, { expected } });
 	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Problems));
-	const HWND bar = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	const auto bar = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
 	ASSERT_NE(nullptr, bar);
-	const HWND tree = ::FindWindowExW(bar, nullptr, WC_TREEVIEWW, nullptr);
+	const auto tree = ::FindWindowExW(bar, nullptr, WC_TREEVIEWW, nullptr);
 	ASSERT_NE(nullptr, tree);
 	const auto group = TreeView_GetRoot(tree);
 	ASSERT_NE(nullptr, group);
@@ -1336,9 +1450,10 @@ TEST(BottomPanelComposite, DoubleClickOnPaintedProblemTextOpensTheExactResourceA
 	MSG mouse{};
 	while (::PeekMessageW(&mouse, tree, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) ::DispatchMessageW(&mouse);
 	EXPECT_EQ(marker, TreeView_GetSelection(tree));
-	EXPECT_EQ(std::vector{ expected }, opened);
+	ASSERT_EQ(1u, opened.size());
+	EXPECT_TRUE(expected.SameContent(opened.front()));
 	panel.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExplicitClose)
@@ -1346,9 +1461,9 @@ TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExp
 	using namespace workbench::panel;
 
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
-	const HWND focusOwner = ::CreateWindowExW(0, L"STATIC", L"focus owner",
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
+	const cxx::WindowMessage::Handle focusOwner = ::CreateWindowExW(0, L"STATIC", L"focus owner",
 		WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 40, 20, parent, nullptr,
 		::GetModuleHandleW(nullptr), nullptr);
 	ASSERT_NE(nullptr, focusOwner);
@@ -1357,22 +1472,19 @@ TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExp
 	CBottomPanelTool panel(harness.Dependencies());
 	ASSERT_TRUE(panel.Create(parent));
 	panel.Layout({ 0, 0, 640, 320 }, 96);
-	workbench::win32::ProblemsPanelSnapshot problems;
-	problems.revision = 3;
-	problems.entries.push_back({ L"file:///C:/workspace/main.cpp", { 1, 2, 1, 8 },
-		workbench::win32::EProblemsPanelSeverity::Error, L"error", L"compiler", L"main.cpp:2:3" });
-	panel.SetProblemsSnapshot(std::move(problems));
-	workbench::win32::OutputPanelSnapshot output;
-	output.revision = 4;
-	output.activeChannelId = "git";
-	output.channels.push_back({ .channelId = "git", .label = L"Git",
-		.projectedText = L"git status", .visible = true, .lastShowPreservedFocus = true });
-	panel.SetOutputSnapshot(std::move(output));
+	panel.SetProblemsSnapshot({ 3, false, {
+		{ L"file:///C:/workspace/main.cpp", { 1, 2, 1, 8 }, workbench::win32::EProblemsPanelSeverity::Error,
+			L"error", L"compiler", L"main.cpp:2:3", {}, {} },
+	} });
+	panel.SetOutputSnapshot({ 4, false, "git", {
+		{ .channelId = "git", .label = L"Git", .projectedText = L"git status",
+			.visible = true, .lastShowPreservedFocus = true },
+	} });
 	ASSERT_EQ(std::optional<std::string>("git"), panel.SelectedOutputChannelId());
 	ASSERT_EQ(std::optional<std::string_view>(containerIds::Terminal),
 		panel.AttachedContainerId());
 	panel.Activate();
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	ASSERT_EQ(1u, panel.Terminal()->TabCount());
 
 	ScopedNeutralKeyboardState keyboard;
@@ -1384,7 +1496,7 @@ TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExp
 	split.message = WM_KEYDOWN;
 	split.wParam = '5';
 	EXPECT_TRUE(panel.PreTranslateMessage(split));
-	ASSERT_EQ(2u, harness.backends.size());
+	ASSERT_EQ(2u, harness.Count());
 	EXPECT_EQ(2u, panel.Terminal()->TabCount());
 
 	::SetFocus(focusOwner);
@@ -1394,22 +1506,22 @@ TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExp
 	EXPECT_FALSE(panel.RequestContainerSelection("workbench.panel.unknown"));
 	EXPECT_EQ(containerIds::Terminal, panel.ActiveContainerId());
 	EXPECT_EQ(focusOwner, ::GetFocus());
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
-	EXPECT_EQ(0, harness.backends[1]->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(1)->closeCalls.load());
 	EXPECT_TRUE(panel.ApplyActiveContainer(containerIds::Problems));
 	EXPECT_EQ(focusOwner, ::GetFocus());
 	EXPECT_FALSE(panel.PreTranslateMessage(split));
-	EXPECT_EQ(2u, harness.backends.size());
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
-	EXPECT_EQ(0, harness.backends[1]->closeCalls.load());
+	EXPECT_EQ(2u, harness.Count());
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(1)->closeCalls.load());
 
 	EXPECT_EQ(EBottomPanelPageDetachStatus::Detached, panel.DetachActivePage());
 	EXPECT_EQ(EBottomPanelPageDetachStatus::AlreadyDetached, panel.DetachActivePage());
 	EXPECT_FALSE(panel.AttachedContainerId().has_value());
 	panel.Activate();
 	EXPECT_EQ(focusOwner, ::GetFocus());
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
-	EXPECT_EQ(0, harness.backends[1]->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(1)->closeCalls.load());
 
 	EXPECT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
 	EXPECT_EQ(EBottomPanelPageAttachStatus::AlreadyAttached, panel.AttachActivePage());
@@ -1422,34 +1534,34 @@ TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExp
 	EXPECT_EQ(containerIds::Output, panel.ActiveContainerId());
 	EXPECT_TRUE(panel.ApplyActiveContainer(containerIds::Terminal));
 	EXPECT_EQ(containerIds::Terminal, panel.ActiveContainerId());
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
-	EXPECT_EQ(0, harness.backends[1]->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(1)->closeCalls.load());
 
 	EXPECT_EQ(EBottomPanelPageDetachStatus::Detached, panel.DetachActivePage());
 	EXPECT_FALSE(panel.PreTranslateMessage(split));
-	EXPECT_EQ(2u, harness.backends.size());
+	EXPECT_EQ(2u, harness.Count());
 	EXPECT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
 	EXPECT_TRUE(panel.PreTranslateMessage(split));
-	ASSERT_EQ(3u, harness.backends.size());
+	ASSERT_EQ(3u, harness.Count());
 	EXPECT_EQ(3u, panel.Terminal()->TabCount());
 
 	panel.Close();
 	panel.Close();
-	for (const auto& backend : harness.backends) {
+	for (const auto& backend : harness.Backends()) {
 		EXPECT_TRUE(WaitUntil([&] { return backend->closeCalls.load() == 1; }));
 		EXPECT_EQ(1, backend->closeCalls.load());
 	}
 	EXPECT_EQ(EBottomPanelPageAttachStatus::Closed, panel.AttachActivePage());
 	EXPECT_EQ(EBottomPanelPageDetachStatus::Closed, panel.DetachActivePage());
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, OutputKeepsOneRuleAndCentersTheChannelWithinTheHeader)
 {
 	using namespace workbench::panel;
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	CBottomPanelTool panel(harness.Dependencies());
 	ASSERT_TRUE(panel.Create(parent));
 	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Output));
@@ -1477,15 +1589,15 @@ TEST(BottomPanelComposite, OutputKeepsOneRuleAndCentersTheChannelWithinTheHeader
 		EXPECT_NEAR(field.top - panelRect.top, content.top - field.bottom, 1);
 	}
 	panel.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, FilterKeepsItsEditAndFocusWhenTheTitleRunsOutOfRoom)
 {
 	using namespace workbench::panel;
 	ToolHarness harness;
-	const auto parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	debug::runtime::LocalDebugService service;
 	debug::window::DebugWorkbenchTool console(service, debug::window::DebugSurface::Console);
 	CBottomPanelTool panel(harness.Dependencies());
@@ -1530,7 +1642,7 @@ TEST(BottomPanelComposite, FilterKeepsItsEditAndFocusWhenTheTitleRunsOutOfRoom)
 		}
 	}
 	panel.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, OutputBodyBackgroundFollowsThePanelRoleNotTheSystemWindowColor)
@@ -1538,18 +1650,18 @@ TEST(BottomPanelComposite, OutputBodyBackgroundFollowsThePanelRoleNotTheSystemWi
 	using namespace workbench::panel;
 
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	CBottomPanelTool panel(harness.Dependencies());
 	ASSERT_TRUE(panel.Create(parent));
 	panel.Layout({ 0, 0, 640, 320 }, 96);
 
-	const HWND panelWindow = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	const auto panelWindow = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
 	ASSERT_NE(nullptr, panelWindow);
 	// The Output page's plain-text Rich Edit; the plain-EDIT fallback keeps its
 	// own WM_CTLCOLOREDIT/WM_CTLCOLORSTATIC path and is not the surface checked here.
-	const HWND outputText = ::FindWindowExW(panelWindow, nullptr, MSFTEDIT_CLASS, nullptr);
+	const auto outputText = ::FindWindowExW(panelWindow, nullptr, MSFTEDIT_CLASS, nullptr);
 	ASSERT_NE(nullptr, outputText);
 
 	// EM_SETBKGNDCOLOR's return value is the background the control actually
@@ -1562,15 +1674,15 @@ TEST(BottomPanelComposite, OutputBodyBackgroundFollowsThePanelRoleNotTheSystemWi
 		return static_cast<COLORREF>(::SendMessageW(outputText, EM_SETBKGNDCOLOR, 0, RGB(0x12, 0x34, 0x56)));
 	};
 
-	EXPECT_EQ(theme::CThemeService::PaletteFor(theme::ThemeMode::Dark).bottomPanel.ToColorRef(),
+	EXPECT_EQ(theme::CThemeService::PaletteFor(theme::ThemeMode::Dark).Color(theme::ColorRole::BottomPanel).ToColorRef(),
 		appliedBackground(theme::CThemeService::PaletteFor(theme::ThemeMode::Dark)));
-	EXPECT_EQ(theme::CThemeService::PaletteFor(theme::ThemeMode::Light).bottomPanel.ToColorRef(),
+	EXPECT_EQ(theme::CThemeService::PaletteFor(theme::ThemeMode::Light).Color(theme::ColorRole::BottomPanel).ToColorRef(),
 		appliedBackground(theme::CThemeService::PaletteFor(theme::ThemeMode::Light)));
-	EXPECT_EQ(theme::CThemeService::HighContrastPalette().bottomPanel.ToColorRef(),
+	EXPECT_EQ(theme::CThemeService::HighContrastPalette().Color(theme::ColorRole::BottomPanel).ToColorRef(),
 		appliedBackground(theme::CThemeService::HighContrastPalette()));
 
 	panel.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, OutputBodyTextKeepsThePaletteColorAcrossAFontChange)
@@ -1578,61 +1690,55 @@ TEST(BottomPanelComposite, OutputBodyTextKeepsThePaletteColorAcrossAFontChange)
 	using namespace workbench::panel;
 
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	CBottomPanelTool panel(harness.Dependencies());
 	ASSERT_TRUE(panel.Create(parent));
-	const HWND panelWindow = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	const auto panelWindow = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
 	ASSERT_NE(nullptr, panelWindow);
-	const HWND outputText = ::FindWindowExW(panelWindow, nullptr, MSFTEDIT_CLASS, nullptr);
+	const auto outputText = ::FindWindowExW(panelWindow, nullptr, MSFTEDIT_CLASS, nullptr);
 	ASSERT_NE(nullptr, outputText);
 
 	const auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	panel.SetPalette(palette);
-	workbench::win32::OutputPanelSnapshot snapshot;
-	snapshot.revision = 1;
-	snapshot.activeChannelId = "git";
-	workbench::win32::OutputPanelChannel channel;
-	channel.channelId = "git";
-	channel.label = L"Git";
-	channel.projectedText = L"> git status\r\n> git log\r\n";
-	channel.visible = true;
-	snapshot.channels.push_back(channel);
+	const workbench::win32::OutputPanelSnapshot snapshot{ 1, false, "git", {
+		{ .channelId = "git", .label = L"Git", .projectedText = L"> git status\r\n> git log\r\n", .visible = true },
+	} };
 	panel.SetOutputSnapshot(snapshot);
 	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Output));
 
 	// The color every character of the body is painted in, read back from the
 	// control itself; the selection is restored so the read changes nothing.
 	struct TextColor {
-		COLORREF color;
-		bool automatic;
+		const COLORREF color;
+		const bool automatic;
 	};
 	const auto bodyTextColor = [outputText] {
 		CHARRANGE saved{};
-		::SendMessageW(outputText, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&saved));
+		::SendMessageW(outputText, EM_EXGETSEL, 0, cxx::WindowMessage::ToLong(&saved));
 		CHARRANGE all{ 0, -1 };
-		::SendMessageW(outputText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&all));
+		::SendMessageW(outputText, EM_EXSETSEL, 0, cxx::WindowMessage::ToLong(&all));
 		CHARFORMAT2W format{};
 		format.cbSize = sizeof(format);
-		::SendMessageW(outputText, EM_GETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format));
-		::SendMessageW(outputText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&saved));
+		::SendMessageW(outputText, EM_GETCHARFORMAT, SCF_SELECTION, cxx::WindowMessage::ToLong(&format));
+		::SendMessageW(outputText, EM_EXSETSEL, 0, cxx::WindowMessage::ToLong(&saved));
 		EXPECT_NE(0u, format.dwMask & CFM_COLOR) << "the body holds more than one text color";
 		return TextColor{ format.crTextColor, (format.dwEffects & CFE_AUTOCOLOR) != 0 };
 	};
 	const auto defaultTextColor = [outputText] {
 		CHARFORMAT2W format{};
 		format.cbSize = sizeof(format);
-		::SendMessageW(outputText, EM_GETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&format));
+		::SendMessageW(outputText, EM_GETCHARFORMAT, SCF_DEFAULT, cxx::WindowMessage::ToLong(&format));
 		return TextColor{ format.crTextColor, (format.dwEffects & CFE_AUTOCOLOR) != 0 };
 	};
 	const auto expectPaletteText = [&](const char* step) {
 		const auto body = bodyTextColor();
 		EXPECT_FALSE(body.automatic) << step;
-		EXPECT_EQ(palette.primaryText.ToColorRef(), body.color) << step;
+		EXPECT_EQ(palette.Color(theme::ColorRole::PrimaryText).ToColorRef(), body.color) << step;
 		const auto initial = defaultTextColor();
 		EXPECT_FALSE(initial.automatic) << step;
-		EXPECT_EQ(palette.primaryText.ToColorRef(), initial.color) << step;
+		EXPECT_EQ(palette.Color(theme::ColorRole::PrimaryText).ToColorRef(), initial.color) << step;
 	};
 	ASSERT_GT(::GetWindowTextLengthW(outputText), 0);
 	expectPaletteText("before the first layout");
@@ -1640,13 +1746,13 @@ TEST(BottomPanelComposite, OutputBodyTextKeepsThePaletteColorAcrossAFontChange)
 	// The first layout creates the panel font and a DPI change recreates it;
 	// each sends WM_SETFONT to the body with no new Output line (#420).
 	CHARRANGE caret{ 3, 3 };
-	::SendMessageW(outputText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+	::SendMessageW(outputText, EM_EXSETSEL, 0, cxx::WindowMessage::ToLong(&caret));
 	panel.Layout({ 0, 0, 640, 320 }, 96);
 	expectPaletteText("after the first layout");
 	panel.Layout({ 0, 0, 640, 320 }, 144);
 	expectPaletteText("after a DPI change");
 	CHARRANGE after{};
-	::SendMessageW(outputText, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&after));
+	::SendMessageW(outputText, EM_EXGETSEL, 0, cxx::WindowMessage::ToLong(&after));
 	EXPECT_EQ(caret.cpMin, after.cpMin);
 	EXPECT_EQ(caret.cpMax, after.cpMax);
 
@@ -1660,13 +1766,13 @@ TEST(BottomPanelComposite, OutputBodyTextKeepsThePaletteColorAcrossAFontChange)
 	// WM_SETFONT from any sender.
 	const auto foreignFont = static_cast<HFONT>(::GetStockObject(DEFAULT_GUI_FONT));
 	ASSERT_NE(nullptr, foreignFont);
-	::SendMessageW(outputText, WM_SETFONT, reinterpret_cast<WPARAM>(foreignFont), TRUE);
+	::SendMessageW(outputText, WM_SETFONT, cxx::WindowMessage::ToWord(foreignFont), TRUE);
 	expectPaletteText("after another owner's WM_SETFONT");
 	panel.Layout({ 0, 0, 640, 320 }, 144);
 	expectPaletteText("after the layout that follows it");
 
 	panel.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(BottomPanelComposite, OutputBodyIsAWrappedEditorSurfaceWithTheUpstreamMargin)
@@ -1674,25 +1780,19 @@ TEST(BottomPanelComposite, OutputBodyIsAWrappedEditorSurfaceWithTheUpstreamMargi
 	using namespace workbench::panel;
 
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	CBottomPanelTool panel(harness.Dependencies());
 	ASSERT_TRUE(panel.Create(parent));
-	const HWND panelWindow = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	const auto panelWindow = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
 	ASSERT_NE(nullptr, panelWindow);
-	const HWND outputText = ::FindWindowExW(panelWindow, nullptr, MSFTEDIT_CLASS, nullptr);
+	const auto outputText = ::FindWindowExW(panelWindow, nullptr, MSFTEDIT_CLASS, nullptr);
 	ASSERT_NE(nullptr, outputText);
 
-	workbench::win32::OutputPanelSnapshot snapshot;
-	snapshot.revision = 1;
-	snapshot.activeChannelId = "git";
-	workbench::win32::OutputPanelChannel channel;
-	channel.channelId = "git";
-	channel.label = L"Git";
-	channel.projectedText = L"> git " + std::wstring(400, L'x') + L"\r\n";
-	channel.visible = true;
-	snapshot.channels.push_back(channel);
+	const workbench::win32::OutputPanelSnapshot snapshot{ 1, false, "git", {
+		{ .channelId = "git", .label = L"Git", .projectedText = L"> git " + std::wstring(400, L'x') + L"\r\n", .visible = true },
+	} };
 	panel.SetOutputSnapshot(snapshot);
 	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Output));
 	panel.Layout({ 0, 0, 640, 320 }, 96);
@@ -1700,7 +1800,7 @@ TEST(BottomPanelComposite, OutputBodyIsAWrappedEditorSurfaceWithTheUpstreamMargi
 	const auto defaultFace = [outputText] {
 		CHARFORMAT2W format{};
 		format.cbSize = sizeof(format);
-		::SendMessageW(outputText, EM_GETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&format));
+		::SendMessageW(outputText, EM_GETCHARFORMAT, SCF_DEFAULT, cxx::WindowMessage::ToLong(&format));
 		return std::wstring(format.szFaceName);
 	};
 	const std::wstring editorFace = theme::CThemeService::ResolveFontFamily(theme::ThemeFontKind::Editor);
@@ -1712,29 +1812,29 @@ TEST(BottomPanelComposite, OutputBodyIsAWrappedEditorSurfaceWithTheUpstreamMargi
 	// tool layout; the body keeps the editor font.
 	const auto foreignFont = static_cast<HFONT>(::GetStockObject(DEFAULT_GUI_FONT));
 	ASSERT_NE(nullptr, foreignFont);
-	::SendMessageW(outputText, WM_SETFONT, reinterpret_cast<WPARAM>(foreignFont), TRUE);
+	::SendMessageW(outputText, WM_SETFONT, cxx::WindowMessage::ToWord(foreignFont), TRUE);
 	EXPECT_EQ(editorFace, defaultFace()) << "after another owner's WM_SETFONT";
 
 	// lineDecorationsWidth: 20 puts the text 20 DIP in; wordWrap: 'on' wraps
 	// the 400-character line at the window edge.
 	RECT formatting{};
-	::SendMessageW(outputText, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&formatting));
+	::SendMessageW(outputText, EM_GETRECT, 0, cxx::WindowMessage::ToLong(&formatting));
 	EXPECT_GE(formatting.left, 20);
 	EXPECT_GT(::SendMessageW(outputText, EM_GETLINECOUNT, 0, 0), 2);
 
 	panel.Layout({ 0, 0, 640, 320 }, 144);
-	::SendMessageW(outputText, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&formatting));
+	::SendMessageW(outputText, EM_GETRECT, 0, cxx::WindowMessage::ToLong(&formatting));
 	EXPECT_GE(formatting.left, 30) << "the margin follows the DPI";
 	EXPECT_EQ(editorFace, defaultFace()) << "after a DPI change";
 
 	panel.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, RendererInvalidatesWhenRestoredFromZeroHeight)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	terminal::TerminalModel model(80, 24);
@@ -1752,13 +1852,13 @@ TEST(TerminalTool, RendererInvalidatesWhenRestoredFromZeroHeight)
 	EXPECT_TRUE(::GetUpdateRect(renderer.GetHwnd(), &update, FALSE));
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, SessionInputResetDropsBackpressuredBytesBeforeRebinding)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	std::string received;
@@ -1776,13 +1876,37 @@ TEST(TerminalTool, SessionInputResetDropsBackpressuredBytesBeforeRebinding)
 	EXPECT_TRUE(received.empty());
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
+}
+
+TEST(TerminalTool, ClosingViewportDiscardsQueuedInputBeforeLateSinkBinding)
+{
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
+	terminal::CTerminalWnd renderer;
+	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
+	unsigned attempts = 0;
+	renderer.SetInputSink([&attempts](std::span<const std::uint8_t>) {
+		++attempts;
+		return terminal::TerminalQueueInputResult::QueueFull;
+	});
+	::SendMessageW(renderer.GetHwnd(), WM_CHAR, L'x', 1);
+	::SendMessageW(renderer.GetHwnd(), WM_CHAR, L'y', 1);
+	EXPECT_EQ(1u, attempts);
+	renderer.Close();
+	renderer.SetInputSink([&attempts](std::span<const std::uint8_t>) {
+		++attempts;
+		return terminal::TerminalQueueInputResult::Accepted;
+	});
+	EXPECT_EQ(1u, attempts);
+	renderer.Close();
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, ImeCharacterFallbackEncodesCommittedJapaneseAsUtf8Once)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	std::string received;
@@ -1796,15 +1920,15 @@ TEST(TerminalTool, ImeCharacterFallbackEncodesCommittedJapaneseAsUtf8Once)
 	EXPECT_EQ(std::string("\xe6\x97\xa5\xe6\x9c\xac", 6), received);
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, ImeCompositionCommitsTheCompleteJapaneseResultExactlyOnce)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	int reads = 0;
-	terminal::CTerminalWnd renderer([&reads](HWND, std::wstring& result) {
+	terminal::CTerminalWnd renderer([&reads](cxx::WindowMessage::Handle, std::wstring& result) {
 		++reads;
 		result = L"日本語";
 		return true;
@@ -1821,14 +1945,14 @@ TEST(TerminalTool, ImeCompositionCommitsTheCompleteJapaneseResultExactlyOnce)
 	EXPECT_EQ(std::string("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", 9), received);
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, VisibleLayoutBeforeActivationUsesViewportSizeForFirstSession)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
@@ -1837,56 +1961,56 @@ TEST(TerminalTool, VisibleLayoutBeforeActivationUsesViewportSizeForFirstSession)
 	ASSERT_TRUE(tool.HasCreatedRenderer());
 
 	tool.Activate();
-	ASSERT_EQ(1u, harness.backends.size());
-	EXPECT_GT(harness.backends[0]->initialSize.columns, 1);
-	EXPECT_GT(harness.backends[0]->initialSize.rows, 1);
+	ASSERT_EQ(1u, harness.Count());
+	EXPECT_GT(harness.Backend(0)->Launch().InitialSize().Columns(), 1);
+	EXPECT_GT(harness.Backend(0)->Launch().InitialSize().Rows(), 1);
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, RestoredVisiblePanelStartsExactlyOneSessionWithoutTakingFocus)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
-	const HWND focusOwner = ::CreateWindowExW(0, L"STATIC", L"focus owner", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
+	const cxx::WindowMessage::Handle focusOwner = ::CreateWindowExW(0, L"STATIC", L"focus owner", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
 		0, 0, 40, 20, parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	ASSERT_NE(nullptr, focusOwner);
 	::ShowWindow(parent, SW_SHOWNOACTIVATE);
 	::SetFocus(focusOwner);
-	const HWND focusBefore = ::GetFocus();
+	const cxx::WindowMessage::Handle focusBefore = ::GetFocus();
 
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 30, 480, 240 }, 96);
 	ASSERT_TRUE(tool.EnsureSessionStarted());
 	EXPECT_EQ(1u, tool.TabCount());
-	EXPECT_EQ(1u, harness.backends.size());
+	EXPECT_EQ(1u, harness.Count());
 	EXPECT_EQ(focusBefore, ::GetFocus());
 	EXPECT_TRUE(tool.EnsureSessionStarted());
 	EXPECT_EQ(1u, tool.TabCount());
-	EXPECT_EQ(1u, harness.backends.size());
+	EXPECT_EQ(1u, harness.Count());
 	EXPECT_EQ(focusBefore, ::GetFocus());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, FirstOutputDrainDoesNotWaitForFrameTimer)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b]0;Claude Code\x07";
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	harness.SetOutput("\x1b]0;Claude Code\x07");
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 480, 240 }, 96);
 	tool.Activate();
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	ASSERT_TRUE(WaitUntil([&] {
-		return harness.backends[0]->outputOffset.load() == harness.scriptedOutput.size();
+		return harness.Backend(0)->outputOffset.load() == harness.OutputSize();
 	}));
 
 	// Dispatch only application messages. WM_TIMER is deliberately excluded so
@@ -1899,31 +2023,31 @@ TEST(TerminalTool, FirstOutputDrainDoesNotWaitForFrameTimer)
 	ASSERT_EQ(1u, tool.Tabs().size());
 	// This test owns drain latency, not display policy: the raw OSC title is what
 	// proves the leading drain ran, and the tab title is resolved elsewhere.
-	EXPECT_EQ(L"Claude Code", tool.Tabs().front().sequenceTitle);
+	EXPECT_EQ(L"Claude Code", tool.Tabs().front().SequenceTitle());
 	EXPECT_EQ(L"Claude Code", tool.ActiveTerminalTitle());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, FirstSessionFailureIsReportedWithoutRemovingTheFailedTab)
 {
 	ToolHarness harness;
-	harness.failStart = true;
+	harness.FailStarts();
 	terminal::CTerminalTool tool(harness.Dependencies());
 
 	EXPECT_FALSE(tool.EnsureSessionStarted());
 	ASSERT_EQ(1u, tool.TabCount());
 	ASSERT_EQ(1u, tool.Tabs().size());
-	EXPECT_EQ(terminal::TerminalSessionState::Failed, tool.Tabs().front().state);
-	EXPECT_EQ(ERROR_ACCESS_DENIED, tool.Tabs().front().errorCode);
+	EXPECT_EQ(terminal::TerminalSessionState::Failed, tool.Tabs().front().State());
+	EXPECT_EQ(ERROR_ACCESS_DENIED, tool.Tabs().front().ErrorCode());
 	tool.Close();
 }
 
 TEST(TerminalTool, DrainReportsCompletedSynchronizedFrameEvenWhenNextFrameIsOpen)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b[?2026hClaude ready\x1b[?2026l\x1b[?2026hnext";
+	harness.SetOutput("\x1b[?2026hClaude ready\x1b[?2026l\x1b[?2026hnext");
 	std::atomic<int> outputNotifications{};
 	terminal::TerminalTabManager manager(harness.Dependencies(), [&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
@@ -1936,8 +2060,8 @@ TEST(TerminalTool, DrainReportsCompletedSynchronizedFrameEvenWhenNextFrameIsOpen
 	const auto drained = manager.DrainOutput(*id);
 	EXPECT_TRUE(drained.found);
 	EXPECT_TRUE(drained.active);
-	EXPECT_TRUE(drained.synchronizedOutputCommitted);
-	EXPECT_EQ(harness.scriptedOutput.size(), drained.bytesDrained);
+	EXPECT_TRUE(drained.output.SynchronizedOutputCommitted());
+	EXPECT_EQ(harness.OutputSize(), drained.output.BytesDrained());
 	ASSERT_NE(nullptr, manager.Model(*id));
 	EXPECT_TRUE(manager.Model(*id)->Modes().synchronizedOutput);
 	manager.Close();
@@ -1946,7 +2070,7 @@ TEST(TerminalTool, DrainReportsCompletedSynchronizedFrameEvenWhenNextFrameIsOpen
 TEST(TerminalTool, DrainPublishesScrollbackMutationExactlyOnce)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "a\r\nb\r\n";
+	harness.SetOutput("a\r\nb\r\n");
 	std::atomic<int> outputNotifications{};
 	terminal::TerminalTabManager manager(harness.Dependencies(), [&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
@@ -1956,17 +2080,45 @@ TEST(TerminalTool, DrainPublishesScrollbackMutationExactlyOnce)
 	ASSERT_TRUE(WaitUntil([&] { return outputNotifications.load() > 0; }));
 
 	const auto first = manager.DrainOutput(*id);
-	EXPECT_EQ(2u, first.scrollbackChange.Appended());
-	EXPECT_EQ(0u, first.scrollbackChange.Evicted());
-	EXPECT_FALSE(first.scrollbackChange.Cleared());
-	EXPECT_FALSE(manager.DrainOutput(*id).scrollbackChange.Changed());
+	EXPECT_EQ(2u, first.output.ScrollbackChange().Appended());
+	EXPECT_EQ(0u, first.output.ScrollbackChange().Evicted());
+	EXPECT_FALSE(first.output.ScrollbackChange().Cleared());
+	EXPECT_FALSE(manager.DrainOutput(*id).output.ScrollbackChange().Changed());
+	manager.Close();
+}
+
+TEST(TerminalTool, FailedProjectionLeavesNoTabsRoutesOrConsumedIdentities)
+{
+	ToolHarness harness;
+	terminal::TerminalTabManager manager(harness.Dependencies());
+	const auto id = manager.Activate({ 80, 24 }, L"C:\\workspace");
+	ASSERT_TRUE(id);
+	auto original = manager.DetachTabs();
+	ASSERT_EQ(1u, original.Tabs().size());
+	const auto& shell = original.Tabs().front();
+	// A shell already owns a topology pane, so it cannot become a task lease.
+	terminal::TerminalDetachedTabProjection rejected{ {
+		{ 500, shell.InstanceId(), shell.SessionId(), shell.WindowId(), shell.PaneId(), shell.TaskLabel(),
+			shell.CloseOnExit(), shell.RevealOnFailure() },
+		{ shell.TabId(), shell.InstanceId(), shell.SessionId(), shell.WindowId(), shell.PaneId(), L"Not a task",
+			shell.CloseOnExit(), shell.RevealOnFailure() },
+	}, 500 };
+	EXPECT_EQ(terminal::TerminalTabProjectionAttachCode::InvalidState,
+		manager.AttachTabs(std::move(rejected)).code);
+	EXPECT_EQ(0u, manager.TabCount());
+	EXPECT_FALSE(manager.ActiveTabId());
+	ASSERT_TRUE(manager.AttachTabs(std::move(original)).Succeeded());
+	EXPECT_EQ(id, manager.ActiveTabId());
+	const auto next = manager.AddTab({ 80, 24 }, L"C:\\workspace");
+	ASSERT_TRUE(next);
+	EXPECT_EQ(*id + 1, *next);
 	manager.Close();
 }
 
 TEST(TerminalTool, AttachAnnouncesOutputThatWasStillUndrainedAtTheDetach)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "still here\r\n";
+	harness.SetOutput("still here\r\n");
 	std::atomic<int> outputNotifications{};
 	terminal::TerminalTabManager manager(harness.Dependencies(), [&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
@@ -1974,8 +2126,8 @@ TEST(TerminalTool, AttachAnnouncesOutputThatWasStillUndrainedAtTheDetach)
 	const auto id = manager.Activate({ 80, 24 }, L"C:\\workspace");
 	ASSERT_TRUE(id.has_value());
 	ASSERT_TRUE(WaitUntil([&] { return outputNotifications.load() > 0; }));
-	ASSERT_EQ(1u, harness.backends.size());
-	ASSERT_TRUE(WaitUntil([&] { return harness.backends[0]->outputOffset.load() == harness.scriptedOutput.size(); }));
+	ASSERT_EQ(1u, harness.Count());
+	ASSERT_TRUE(WaitUntil([&] { return harness.Backend(0)->outputOffset.load() == harness.OutputSize(); }));
 
 	// Output availability is an edge: the session raises it once for a queued
 	// batch and re-arms only when that batch is drained. Leave the batch
@@ -1983,7 +2135,7 @@ TEST(TerminalTool, AttachAnnouncesOutputThatWasStillUndrainedAtTheDetach)
 	// session keeps running with nothing routed to it, so the edge for this
 	// batch has already been spent and can never be raised again.
 	auto projection = manager.DetachTabs();
-	ASSERT_EQ(1u, projection.tabs.size());
+	ASSERT_EQ(1u, projection.Tabs().size());
 	const auto spent = outputNotifications.load();
 	EXPECT_FALSE(WaitUntil([&] { return outputNotifications.load() > spent; }, 50ms));
 
@@ -1995,7 +2147,7 @@ TEST(TerminalTool, AttachAnnouncesOutputThatWasStillUndrainedAtTheDetach)
 
 	const auto drained = manager.DrainOutput(*id);
 	EXPECT_TRUE(drained.found);
-	EXPECT_EQ(harness.scriptedOutput.size(), drained.bytesDrained);
+	EXPECT_EQ(harness.OutputSize(), drained.output.BytesDrained());
 	manager.Close();
 }
 
@@ -2044,7 +2196,7 @@ TEST(TerminalTool, AppliesScrollbackLimitToExistingFutureAndRestartedModels)
 TEST(TerminalTool, OscTitleDoesNotReplaceStableHeaderProfileName)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b]0;Claude Code\x07";
+	harness.SetOutput("\x1b]0;Claude Code\x07");
 	std::atomic<int> outputNotifications{};
 	terminal::TerminalTabManager manager(harness.Dependencies(), [&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
@@ -2054,17 +2206,18 @@ TEST(TerminalTool, OscTitleDoesNotReplaceStableHeaderProfileName)
 	ASSERT_TRUE(WaitUntil([&] { return outputNotifications.load() > 0; }));
 
 	const auto drained = manager.DrainOutput(*id);
-	EXPECT_TRUE(drained.sequenceChanged);
+	EXPECT_TRUE(drained.output.SequenceChanged());
 	const auto tabs = manager.Snapshot();
 	ASSERT_EQ(1u, tabs.size());
-	EXPECT_EQ(L"Claude Code", tabs.front().sequenceTitle);
-	EXPECT_EQ(L"pwsh", tabs.front().processName);
-	EXPECT_EQ(L"pwsh", tabs.front().profileLabel);
+	EXPECT_EQ(L"Claude Code", tabs.front().SequenceTitle());
+	EXPECT_EQ(L"pwsh", tabs.front().ProcessName());
+	EXPECT_EQ(L"pwsh", tabs.front().ProfileLabel());
 
-	terminal::TerminalTabPresentationContext context;
-	context.processName = tabs.front().processName;
-	context.sequenceTitle = tabs.front().sequenceTitle;
-	context.recognizedAgentCli = terminal::IsRecognizedAgentCliTitle(tabs.front().sequenceTitle);
+	const terminal::TerminalTabPresentationContext context{
+		.processName = tabs.front().ProcessName(),
+		.sequenceTitle = tabs.front().SequenceTitle(),
+		.recognizedAgentCli = terminal::IsRecognizedAgentCliTitle(tabs.front().SequenceTitle()),
+	};
 	EXPECT_EQ(L"Claude Code", terminal::ResolveTerminalTabPresentation({}, context).title);
 
 	terminal::TerminalTabPresentationSettings disallowed;
@@ -2076,28 +2229,28 @@ TEST(TerminalTool, OscTitleDoesNotReplaceStableHeaderProfileName)
 TEST(TerminalTool, DeferredProtocolResponseFinalizesWhenTheSessionStops)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b[6n";
-	harness.blockWrites = true;
+	harness.SetOutput("\x1b[6n");
+	harness.BlockWrites();
 	std::atomic<int> outputNotifications{};
 	terminal::TerminalTabManager manager(harness.Dependencies(), [&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
 	});
 	const auto id = manager.Activate({ 80, 24 }, L"C:\\workspace");
 	ASSERT_TRUE(id.has_value());
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	// The cursor-position request arrives on the reader worker. Draining before
 	// the session has queued it parses nothing and generates no reply (#331).
 	ASSERT_TRUE(WaitUntil([&] { return outputNotifications.load() > 0; }));
 	std::vector<std::uint8_t> fill(terminal::CTerminalSession::kInputLimitBytes, 0x41);
 	ASSERT_EQ(terminal::TerminalQueueInputResult::Accepted, manager.QueueInput(*id, fill));
-	ASSERT_TRUE(WaitUntil([&] { return harness.backends[0]->writeEntered.load(); }));
+	ASSERT_TRUE(WaitUntil([&] { return harness.Backend(0)->writeEntered.load(); }));
 
 	const auto drained = manager.DrainOutput(*id);
-	EXPECT_TRUE(drained.protocolInputPending);
+	EXPECT_TRUE(drained.output.ProtocolInputPending());
 	EXPECT_TRUE(manager.HasPendingProtocolInput(*id));
-	harness.backends[0]->failWrites.store(true);
-	harness.backends[0]->blockWrites.store(false);
-	ASSERT_TRUE(WaitUntil([&] { return manager.Snapshot().front().state == terminal::TerminalSessionState::Failed; }));
+	harness.Backend(0)->failWrites.store(true);
+	harness.Backend(0)->blockWrites.store(false);
+	ASSERT_TRUE(WaitUntil([&] { return manager.Snapshot().front().State() == terminal::TerminalSessionState::Failed; }));
 	EXPECT_EQ(terminal::TerminalQueueInputResult::NotRunning, manager.FlushPendingProtocolInput(*id));
 	EXPECT_FALSE(manager.HasPendingProtocolInput(*id));
 	manager.Close();
@@ -2120,8 +2273,8 @@ TEST(TerminalTool, SupportsAddSelectRestartAndDeleteAcrossTabs)
 	EXPECT_TRUE(tool.SelectTerminal(*first));
 	EXPECT_EQ(first, tool.ActiveTerminalId());
 	EXPECT_TRUE(tool.RestartTerminal(*first));
-	EXPECT_EQ(3u, harness.backends.size());
-	EXPECT_TRUE(WaitUntil([&] { return harness.backends[0]->closeCalls.load() == 1; }));
+	EXPECT_EQ(3u, harness.Count());
+	EXPECT_TRUE(WaitUntil([&] { return harness.Backend(0)->closeCalls.load() == 1; }));
 	EXPECT_TRUE(tool.DeleteTerminal(*second));
 	EXPECT_EQ(1u, tool.TabCount());
 	EXPECT_FALSE(tool.DeleteTerminal(*second));
@@ -2165,34 +2318,32 @@ TEST(TerminalTool, ClosingAFocusedSplitPaneKeepsItsOwnGroupActive)
 TEST(TerminalTool, RestartClearsOldSequenceState)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b]0;Old process title\x07";
+	harness.SetOutput("\x1b]0;Old process title\x07");
 	std::atomic<int> outputNotifications{};
-	auto dependencies = harness.Dependencies();
-	auto createSession = std::move(dependencies.createSession);
 	std::atomic<std::size_t> sessionIndex{};
-	dependencies.createSession = [&harness, createSession = std::move(createSession), &sessionIndex](
+	auto sessionFactory = [&harness, createSession = harness.SessionFactory(), &sessionIndex](
 		terminal::TerminalSessionCallbacks callbacks) {
 		if( sessionIndex.fetch_add(1) == 1 ) {
-			const std::lock_guard lock(harness.mutex);
-			harness.scriptedOutput.clear();
+			harness.SetOutput({});
 		}
 		return createSession(std::move(callbacks));
 	};
-	terminal::TerminalTabManager manager(std::move(dependencies), [&outputNotifications](const terminal::TerminalTabEvent& event) {
+	terminal::TerminalTabManager manager({ std::move(sessionFactory), ToolHarness::LaunchResolver(), {} },
+		[&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
 	});
 	const auto id = manager.Activate({ 80, 24 }, L"C:\\workspace");
 	ASSERT_TRUE(id.has_value());
 	ASSERT_TRUE(WaitUntil([&] { return outputNotifications.load() > 0; }));
 	const auto drained = manager.DrainOutput(*id);
-	ASSERT_TRUE(drained.sequenceChanged);
-	ASSERT_EQ(L"Old process title", manager.Snapshot().front().sequenceTitle);
+	ASSERT_TRUE(drained.output.SequenceChanged());
+	ASSERT_EQ(L"Old process title", manager.Snapshot().front().SequenceTitle());
 
 	ASSERT_TRUE(manager.RestartTab(*id, { 80, 24 }, L"C:\\workspace"));
 	const auto restarted = manager.Snapshot();
 	ASSERT_EQ(1u, restarted.size());
-	EXPECT_EQ(L"", restarted.front().sequenceTitle);
-	EXPECT_EQ(2u, harness.backends.size());
+	EXPECT_EQ(L"", restarted.front().SequenceTitle());
+	EXPECT_EQ(2u, harness.Count());
 	manager.Close();
 }
 
@@ -2210,38 +2361,38 @@ TEST(TerminalTool, SupportsArbitraryFlatSplitGroupsAndClosesTheFocusedPane)
 	EXPECT_EQ(2u, tool.TabCount());
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, tool.ActivePaneOrientation());
 	EXPECT_NE(left, tool.ActiveTerminalId());
-	ASSERT_EQ(2u, harness.backends.size());
-	EXPECT_EQ(L"C:\\split workspace", harness.backends[1]->workingDirectory);
+	ASSERT_EQ(2u, harness.Count());
+	EXPECT_EQ(L"C:\\split workspace", harness.Backend(1)->Launch().WorkingDirectory());
 	ASSERT_TRUE(tool.SplitTerminalRight());
 	EXPECT_TRUE(tool.HasTerminalSplit());
 	EXPECT_EQ(3u, tool.TabCount());
-	ASSERT_EQ(3u, harness.backends.size());
-	EXPECT_EQ(L"C:\\split workspace", harness.backends[2]->workingDirectory);
+	ASSERT_EQ(3u, harness.Count());
+	EXPECT_EQ(L"C:\\split workspace", harness.Backend(2)->Launch().WorkingDirectory());
 	ASSERT_TRUE(tool.SplitTerminalDown());
 	EXPECT_EQ(4u, tool.TabCount());
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, tool.ActivePaneOrientation());
-	ASSERT_EQ(4u, harness.backends.size());
+	ASSERT_EQ(4u, harness.Count());
 
 	EXPECT_TRUE(tool.CloseTerminalSplit());
 	EXPECT_TRUE(tool.HasTerminalSplit());
 	EXPECT_EQ(3u, tool.TabCount());
-	EXPECT_TRUE(WaitUntil([&] { return harness.backends[3]->closeCalls.load() == 1; }));
+	EXPECT_TRUE(WaitUntil([&] { return harness.Backend(3)->closeCalls.load() == 1; }));
 	EXPECT_TRUE(tool.CloseTerminalSplit());
 	EXPECT_TRUE(tool.HasTerminalSplit());
 	EXPECT_EQ(2u, tool.TabCount());
-	EXPECT_TRUE(WaitUntil([&] { return harness.backends[2]->closeCalls.load() == 1; }));
+	EXPECT_TRUE(WaitUntil([&] { return harness.Backend(2)->closeCalls.load() == 1; }));
 	EXPECT_TRUE(tool.CloseTerminalSplit());
 	EXPECT_FALSE(tool.HasTerminalSplit());
 	EXPECT_EQ(1u, tool.TabCount());
 	tool.Close();
-	EXPECT_TRUE(WaitUntil([&] { return harness.backends[0]->closeCalls.load() == 1; }));
+	EXPECT_TRUE(WaitUntil([&] { return harness.Backend(0)->closeCalls.load() == 1; }));
 }
 
 TEST(TerminalTool, SplitCreatesThreeNativeViewportsAndRightTerminalList)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	const RECT visible{ 0, 0, 900, 320 };
@@ -2252,11 +2403,11 @@ TEST(TerminalTool, SplitCreatesThreeNativeViewportsAndRightTerminalList)
 	EXPECT_EQ(3u, tool.VisiblePaneCount());
 	EXPECT_TRUE(tool.HasTerminalTabsList());
 
-	const HWND first = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle first = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, first);
-	const HWND second = ::FindWindowExW(tool.GetHwnd(), first, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle second = ::FindWindowExW(tool.GetHwnd(), first, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, second);
-	const HWND third = ::FindWindowExW(tool.GetHwnd(), second, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle third = ::FindWindowExW(tool.GetHwnd(), second, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, third);
 	EXPECT_EQ(nullptr, ::FindWindowExW(tool.GetHwnd(), third, L"SakuraNativeTerminalWindow", nullptr));
 	RECT firstBefore{};
@@ -2285,7 +2436,7 @@ TEST(TerminalTool, SplitCreatesThreeNativeViewportsAndRightTerminalList)
 	ASSERT_EQ(3u, snapshots.size());
 	::SendMessageW(tool.GetHwnd(), WM_LBUTTONDOWN, MK_LBUTTON,
 		MAKELPARAM(tabs.left + 4, tabs.top + 8));
-	EXPECT_EQ(snapshots.front().id, tool.ActiveTerminalId());
+	EXPECT_EQ(snapshots.front().Id(), tool.ActiveTerminalId());
 
 	POINT divider{ firstBefore.right, firstBefore.top + 20 };
 	::ScreenToClient(tool.GetHwnd(), &divider);
@@ -2319,14 +2470,14 @@ TEST(TerminalTool, SplitCreatesThreeNativeViewportsAndRightTerminalList)
 	EXPECT_EQ(2u, tool.VisiblePaneCount());
 	EXPECT_TRUE(tool.HasTerminalTabsList());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, SplitDownOnlySplitsTheFocusedPane)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 900, 420 }, 96);
@@ -2335,11 +2486,11 @@ TEST(TerminalTool, SplitDownOnlySplitsTheFocusedPane)
 	ASSERT_TRUE(tool.SplitTerminalDown());
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, tool.ActivePaneOrientation());
 
-	const HWND first = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle first = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, first);
-	const HWND second = ::FindWindowExW(tool.GetHwnd(), first, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle second = ::FindWindowExW(tool.GetHwnd(), first, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, second);
-	const HWND third = ::FindWindowExW(tool.GetHwnd(), second, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle third = ::FindWindowExW(tool.GetHwnd(), second, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, third);
 	RECT firstRect{};
 	RECT secondRect{};
@@ -2359,14 +2510,14 @@ TEST(TerminalTool, SplitDownOnlySplitsTheFocusedPane)
 	EXPECT_EQ(secondRect.bottom - secondRect.top, thirdRect.bottom - thirdRect.top);
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, SplitDownStacksNativeViewportsVertically)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 900, 420 }, 96);
@@ -2376,11 +2527,11 @@ TEST(TerminalTool, SplitDownStacksNativeViewportsVertically)
 	EXPECT_EQ(3u, tool.VisiblePaneCount());
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, tool.ActivePaneOrientation());
 
-	const HWND first = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle first = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, first);
-	const HWND second = ::FindWindowExW(tool.GetHwnd(), first, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle second = ::FindWindowExW(tool.GetHwnd(), first, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, second);
-	const HWND third = ::FindWindowExW(tool.GetHwnd(), second, L"SakuraNativeTerminalWindow", nullptr);
+	const cxx::WindowMessage::Handle third = ::FindWindowExW(tool.GetHwnd(), second, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, third);
 	RECT firstRect{};
 	RECT secondRect{};
@@ -2398,7 +2549,7 @@ TEST(TerminalTool, SplitDownStacksNativeViewportsVertically)
 	EXPECT_GE(secondRect.bottom - secondRect.top, 80);
 	EXPECT_GE(thirdRect.bottom - thirdRect.top, 80);
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, TabPresentationSettingsUseGroupVisibilityAndMoveListLeftWithoutRestart)
@@ -2409,22 +2560,22 @@ TEST(TerminalTool, TabPresentationSettingsUseGroupVisibilityAndMoveListLeftWitho
 	for( int iteration = 0; iteration < 64; ++iteration ) {
 		SCOPED_TRACE(iteration);
 		ToolHarness harness;
-		const auto parent = CreateHiddenParentWindow();
-		ASSERT_NE(nullptr, parent);
+		auto parent = CreateHiddenParentWindow();
+		ASSERT_TRUE(parent);
 		terminal::CTerminalTool tool(harness.Dependencies());
 		ASSERT_TRUE(tool.Create(parent));
 		tool.Layout({ 0, 0, 900, 320 }, 96);
 		tool.Activate();
 		ASSERT_TRUE(tool.SplitTerminalRight());
 		ASSERT_TRUE(tool.HasTerminalTabsList());
-		const auto startsBefore = harness.backends.size();
+		const auto startsBefore = harness.Count();
 
 		terminal::TerminalTabPresentationSettings settings;
 		settings.hideCondition = terminal::TerminalTabsHideCondition::SingleGroup;
 		settings.location = terminal::TerminalTabsLocation::Left;
 		tool.SetTabPresentationSettings(settings);
 		EXPECT_FALSE(tool.HasTerminalTabsList());
-		EXPECT_EQ(startsBefore, harness.backends.size());
+		EXPECT_EQ(startsBefore, harness.Count());
 
 		// New Terminal creates a second group. singleGroup must use group count,
 		// not the three terminal instances now owned by the manager.
@@ -2434,18 +2585,18 @@ TEST(TerminalTool, TabPresentationSettingsUseGroupVisibilityAndMoveListLeftWitho
 		EXPECT_EQ(0, tabs.left);
 		EXPECT_EQ(120, tabs.right - tabs.left);
 		EXPECT_GE(tabs.right, 0);
-		EXPECT_EQ(startsBefore + 1, harness.backends.size());
+		EXPECT_EQ(startsBefore + 1, harness.Count());
 
 		tool.Close();
-		::DestroyWindow(parent);
+		parent.reset(nullptr);
 	}
 }
 
 TEST(TerminalTool, TerminalListFocusKeepsVsCodeSplitKeybindingInTheTerminalUi)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 900, 320 }, 96);
@@ -2462,20 +2613,20 @@ TEST(TerminalTool, TerminalListFocusKeepsVsCodeSplitKeybindingInTheTerminalUi)
 	ASSERT_TRUE(keyboardState.Applied());
 	ASSERT_TRUE(keyboardState.SetDown(VK_CONTROL));
 	ASSERT_TRUE(keyboardState.SetDown(VK_SHIFT));
-	MSG split{ tool.GetHwnd(), WM_KEYDOWN, static_cast<WPARAM>('5'), 0 };
+	MSG split{ tool.GetHwnd(), WM_KEYDOWN, cxx::WindowMessage::ToWord('5'), 0 };
 	EXPECT_TRUE(tool.PreTranslateMessage(split));
 	EXPECT_EQ(3u, tool.VisiblePaneCount());
 	EXPECT_EQ(3u, tool.TabCount());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, TerminalListScrollsWhenArbitraryGroupsExceedItsHeight)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	// The terminal content has only enough height for a few list rows.
@@ -2495,10 +2646,10 @@ TEST(TerminalTool, TerminalListScrollsWhenArbitraryGroupsExceedItsHeight)
 		MAKELPARAM(tabs.left + 4, tabs.top + 8));
 	// With 70 px of content height and 24-DIP rows only two rows fit. The first
 	// visible row advanced to the fourth session, which was initially clipped.
-	EXPECT_EQ(snapshots[3].id, tool.ActiveTerminalId());
+	EXPECT_EQ(snapshots[3].Id(), tool.ActiveTerminalId());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 //! #415 Phase 4: the terminal list follows the group layout model: groups in
@@ -2522,9 +2673,9 @@ TEST(TerminalTool, TerminalListFollowsGroupLayoutOrderWithSplitPrefixes)
 	// T1's group reads T1, T3 in leaf order before T2's group.
 	auto rows = tool.TerminalListRows();
 	ASSERT_EQ(3u, rows.size());
-	EXPECT_EQ(*first, rows[0].tab.id);
-	EXPECT_EQ(*third, rows[1].tab.id);
-	EXPECT_EQ(*second, rows[2].tab.id);
+	EXPECT_EQ(*first, rows[0].tab.Id());
+	EXPECT_EQ(*third, rows[1].tab.Id());
+	EXPECT_EQ(*second, rows[2].tab.Id());
 	EXPECT_EQ(terminal::TerminalSplitPosition::First, rows[0].splitPosition);
 	EXPECT_EQ(terminal::TerminalSplitPosition::Last, rows[1].splitPosition);
 	EXPECT_EQ(terminal::TerminalSplitPosition::None, rows[2].splitPosition);
@@ -2539,10 +2690,10 @@ TEST(TerminalTool, TerminalListFollowsGroupLayoutOrderWithSplitPrefixes)
 	ASSERT_TRUE(fourth.has_value());
 	rows = tool.TerminalListRows();
 	ASSERT_EQ(4u, rows.size());
-	EXPECT_EQ(*first, rows[0].tab.id);
-	EXPECT_EQ(*third, rows[1].tab.id);
-	EXPECT_EQ(*fourth, rows[2].tab.id);
-	EXPECT_EQ(*second, rows[3].tab.id);
+	EXPECT_EQ(*first, rows[0].tab.Id());
+	EXPECT_EQ(*third, rows[1].tab.Id());
+	EXPECT_EQ(*fourth, rows[2].tab.Id());
+	EXPECT_EQ(*second, rows[3].tab.Id());
 	EXPECT_EQ(terminal::TerminalSplitPosition::Middle, rows[1].splitPosition);
 	EXPECT_EQ(terminal::TerminalSplitPosition::Last, rows[2].splitPosition);
 	EXPECT_TRUE(rows[1].label.starts_with(L"\u251C "));
@@ -2553,8 +2704,8 @@ TEST(TerminalTool, TerminalListFollowsGroupLayoutOrderWithSplitPrefixes)
 TEST(TerminalTool, HeaderMaximizeAndCloseButtonsInvokeFrameOwnedActionsOnRelease)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	int maximizeCalls = 0;
@@ -2586,14 +2737,14 @@ TEST(TerminalTool, HeaderMaximizeAndCloseButtonsInvokeFrameOwnedActionsOnRelease
 	EXPECT_EQ(1, closeCalls);
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, HeaderActionsStayEnabledForMultipleSplitPanes)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 640, 320 }, 96);
@@ -2616,14 +2767,14 @@ TEST(TerminalTool, HeaderActionsStayEnabledForMultipleSplitPanes)
 	EXPECT_EQ(3u, tool.TabCount());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, SecondTerminalGroupRemovesHeaderSplitAndKillInsteadOfDisablingThem)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	const RECT visible{ 0, 0, 640, 320 };
@@ -2649,14 +2800,14 @@ TEST(TerminalTool, SecondTerminalGroupRemovesHeaderSplitAndKillInsteadOfDisablin
 	EXPECT_FALSE(tool.HasTerminalSplit());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, HeaderSplitDownButtonStacksANewPane)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	const RECT visible{ 0, 0, 640, 320 };
@@ -2680,7 +2831,7 @@ TEST(TerminalTool, HeaderSplitDownButtonStacksANewPane)
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, tool.ActivePaneOrientation());
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, NewSessionsUseNewWorkspaceButExistingSessionsKeepOriginalCwd)
@@ -2691,59 +2842,59 @@ TEST(TerminalTool, NewSessionsUseNewWorkspaceButExistingSessionsKeepOriginalCwd)
 	tool.Activate();
 	tool.SetWorkingDirectory(L"C:\\second");
 	ASSERT_TRUE(tool.AddTerminal().has_value());
-	ASSERT_EQ(2u, harness.backends.size());
-	EXPECT_EQ(L"C:\\first", harness.backends[0]->workingDirectory);
-	EXPECT_EQ(L"C:\\second", harness.backends[1]->workingDirectory);
+	ASSERT_EQ(2u, harness.Count());
+	EXPECT_EQ(L"C:\\first", harness.Backend(0)->Launch().WorkingDirectory());
+	EXPECT_EQ(L"C:\\second", harness.Backend(1)->Launch().WorkingDirectory());
 	tool.Close();
 }
 
 TEST(TerminalTool, FirstPromptRequiresARunningUntouchedTerminalInTheSameFolder)
 {
-	terminal::TerminalTabSnapshot tab;
-	tab.state = terminal::TerminalSessionState::Running;
-	tab.initialWorkingDirectory = L"C:\\Work\\Project";
+	const auto observe = []( terminal::TerminalSessionState state, bool accepted, std::wstring directory ) {
+		const terminal::TerminalInstanceSnapshot snapshot{ {}, {}, {}, {}, {}, std::move(directory),
+			{ .sessionState = state, .interactiveInputAccepted = accepted }, {} };
+		return terminal::TerminalTabSnapshot{ 1, snapshot, true, {}, false };
+	};
+	const auto tab = observe(terminal::TerminalSessionState::Running, false, L"C:\\Work\\Project");
 	EXPECT_TRUE(terminal::IsTerminalAtFirstPrompt(tab, L"C:\\Work\\Project"));
 	EXPECT_TRUE(terminal::IsTerminalAtFirstPrompt(tab, L"c:\\work\\project\\")) << "case and a trailing separator do not matter";
 	EXPECT_FALSE(terminal::IsTerminalAtFirstPrompt(tab, L"C:\\Work\\Other"));
 	EXPECT_FALSE(terminal::IsTerminalAtFirstPrompt(tab, L"C:\\Work"));
 	EXPECT_FALSE(terminal::IsTerminalAtFirstPrompt(tab, L"")) << "an empty folder never matches";
 
-	auto touched = tab;
-	touched.interactiveInputAccepted = true;
+	const auto touched = observe(tab.State(), true, tab.InitialWorkingDirectory());
 	EXPECT_FALSE(terminal::IsTerminalAtFirstPrompt(touched, L"C:\\Work\\Project"));
 	for( const auto state : { terminal::TerminalSessionState::Idle, terminal::TerminalSessionState::Starting,
 		terminal::TerminalSessionState::Closing, terminal::TerminalSessionState::Exited,
 		terminal::TerminalSessionState::Failed } ) {
-		auto stopped = tab;
-		stopped.state = state;
+		const auto stopped = observe(state, false, tab.InitialWorkingDirectory());
 		EXPECT_FALSE(terminal::IsTerminalAtFirstPrompt(stopped, L"C:\\Work\\Project"));
 	}
-	auto noDirectory = tab;
-	noDirectory.initialWorkingDirectory.clear();
+	const auto noDirectory = observe(tab.State(), false, {});
 	EXPECT_FALSE(terminal::IsTerminalAtFirstPrompt(noDirectory, L"C:\\Work\\Project"));
 }
 
 TEST(TerminalTool, ProtocolRepliesDoNotCountAsInteractiveInput)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b[6n";
+	harness.SetOutput("\x1b[6n");
 	std::atomic<int> outputNotifications{};
 	terminal::TerminalTabManager manager(harness.Dependencies(), [&outputNotifications](const terminal::TerminalTabEvent& event) {
 		if( event.kind == terminal::TerminalTabEventKind::OutputAvailable ) ++outputNotifications;
 	});
 	const auto id = manager.Activate({ 80, 24 }, L"C:\\workspace");
 	ASSERT_TRUE(id.has_value());
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	ASSERT_TRUE(WaitUntil([&] { return outputNotifications.load() > 0; }));
 	// The cursor-position report is the terminal's own reply, sent as Protocol.
 	static_cast<void>(manager.DrainOutput(*id));
-	ASSERT_TRUE(WaitUntil([&] { return harness.backends[0]->writtenBytes.load() > 0; }))
+	ASSERT_TRUE(WaitUntil([&] { return harness.Backend(0)->writtenBytes.load() > 0; }))
 		<< "the reply must really reach the backend for this test to mean anything";
-	EXPECT_FALSE(manager.Snapshot().front().interactiveInputAccepted);
+	EXPECT_FALSE(manager.Snapshot().front().InteractiveInputAccepted());
 
 	const std::uint8_t key[] = { 'a' };
 	ASSERT_EQ(terminal::TerminalQueueInputResult::Accepted, manager.QueueInput(*id, key));
-	EXPECT_TRUE(manager.Snapshot().front().interactiveInputAccepted);
+	EXPECT_TRUE(manager.Snapshot().front().InteractiveInputAccepted());
 	manager.Close();
 }
 
@@ -2754,7 +2905,7 @@ TEST(TerminalTool, ResumeInputRunsInTheUntouchedDefaultShellInsteadOfANewTermina
 	tool.SetWorkingDirectory(L"C:\\project");
 	tool.Activate();
 	ASSERT_EQ(1u, tool.TabCount());
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	const auto defaultShell = tool.ActiveTerminalId();
 	ASSERT_TRUE(defaultShell.has_value());
 
@@ -2764,8 +2915,8 @@ TEST(TerminalTool, ResumeInputRunsInTheUntouchedDefaultShellInsteadOfANewTermina
 	EXPECT_TRUE(first->reused);
 	EXPECT_EQ(*defaultShell, first->tabId);
 	EXPECT_EQ(1u, tool.TabCount());
-	EXPECT_EQ(1u, harness.backends.size());
-	EXPECT_TRUE(tool.Tabs().front().interactiveInputAccepted);
+	EXPECT_EQ(1u, harness.Count());
+	EXPECT_TRUE(tool.Tabs().front().InteractiveInputAccepted());
 
 	// It is no longer at its first prompt: the next command opens a terminal.
 	const auto second = tool.RunInFirstPromptTerminalOrAdd(L"C:\\project", "codex resume two\r");
@@ -2773,16 +2924,16 @@ TEST(TerminalTool, ResumeInputRunsInTheUntouchedDefaultShellInsteadOfANewTermina
 	EXPECT_FALSE(second->reused);
 	EXPECT_NE(*defaultShell, second->tabId);
 	EXPECT_EQ(2u, tool.TabCount());
-	ASSERT_EQ(2u, harness.backends.size());
-	EXPECT_EQ(L"C:\\project", harness.backends[1]->workingDirectory);
+	ASSERT_EQ(2u, harness.Count());
+	EXPECT_EQ(L"C:\\project", harness.Backend(1)->Launch().WorkingDirectory());
 	tool.Close();
 }
 
 TEST(TerminalTool, ResumeInputOpensANewTerminalWhenNoShellIsAtItsFirstPrompt)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 480, 240 }, 96);
@@ -2791,37 +2942,37 @@ TEST(TerminalTool, ResumeInputOpensANewTerminalWhenNoShellIsAtItsFirstPrompt)
 	const auto opened = tool.RunInFirstPromptTerminalOrAdd(L"C:\\project", "claude --resume one\r");
 	ASSERT_TRUE(opened.has_value());
 	EXPECT_FALSE(opened->reused);
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 
 	// An untouched shell in another folder is not this session's folder.
 	tool.SetWorkingDirectory(L"C:\\elsewhere");
 	ASSERT_TRUE(tool.AddTerminal().has_value());
-	ASSERT_EQ(2u, harness.backends.size());
+	ASSERT_EQ(2u, harness.Count());
 	const auto otherFolder = tool.RunInFirstPromptTerminalOrAdd(L"C:\\project", "claude --resume two\r");
 	ASSERT_TRUE(otherFolder.has_value());
 	EXPECT_FALSE(otherFolder->reused);
-	ASSERT_EQ(3u, harness.backends.size());
+	ASSERT_EQ(3u, harness.Count());
 
 	// An untouched shell that already hosts an agent (a program started it, not
 	// typed input) is never handed a second session.
 	tool.SetWorkingDirectory(L"C:\\project");
 	const auto hosting = tool.AddTerminal();
 	ASSERT_TRUE(hosting.has_value());
-	ASSERT_EQ(4u, harness.backends.size());
-	harness.backends[3]->SetJobProcesses({ { 10, 100, L"pwsh.exe" }, { 20, 200, L"claude.exe" } });
+	ASSERT_EQ(4u, harness.Count());
+	harness.Backend(3)->SetJobProcesses({ { 10, 100, L"pwsh.exe" }, { 20, 200, L"claude.exe" } });
 	const auto busy = tool.RunInFirstPromptTerminalOrAdd(L"C:\\project", "claude --resume three\r");
 	ASSERT_TRUE(busy.has_value());
 	EXPECT_FALSE(busy->reused);
 	EXPECT_NE(*hosting, busy->tabId);
-	EXPECT_EQ(5u, harness.backends.size());
+	EXPECT_EQ(5u, harness.Count());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, FocusReportsTakeTheReportSinkAndQueueBehindBackpressuredInput)
 {
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalWnd renderer;
 	ASSERT_TRUE(renderer.Create(parent, ::GetModuleHandleW(nullptr)));
 	terminal::SakuraTerminalInputAdapter inputAdapter;
@@ -2864,24 +3015,24 @@ TEST(TerminalTool, FocusReportsTakeTheReportSinkAndQueueBehindBackpressuredInput
 	EXPECT_EQ("\x1b[O", typed);
 
 	renderer.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, AFocusedDefaultShellIsStillAtItsFirstPrompt)
 {
 	ToolHarness harness;
-	harness.scriptedOutput = "\x1b[?9001h\x1b[?1004h";
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	harness.SetOutput("\x1b[?9001h\x1b[?1004h");
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout({ 0, 0, 480, 240 }, 96);
 	tool.SetWorkingDirectory(L"C:\\project");
 	tool.Activate();
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	const auto defaultShell = tool.ActiveTerminalId();
 	ASSERT_TRUE(defaultShell.has_value());
-	const HWND viewport = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
+	const auto viewport = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr);
 	ASSERT_NE(nullptr, viewport);
 
 	// Once the parser has applied DECSET 1004, focusing and leaving the
@@ -2890,17 +3041,17 @@ TEST(TerminalTool, AFocusedDefaultShellIsStillAtItsFirstPrompt)
 		PumpToolMessages(tool.GetHwnd());
 		::SendMessageW(viewport, WM_SETFOCUS, 0, 0);
 		::SendMessageW(viewport, WM_KILLFOCUS, 0, 0);
-		return harness.backends[0]->writtenBytes.load() > 0;
+		return harness.Backend(0)->writtenBytes.load() > 0;
 	}, 2s));
-	EXPECT_FALSE(tool.Tabs().front().interactiveInputAccepted);
+	EXPECT_FALSE(tool.Tabs().front().InteractiveInputAccepted());
 
 	const auto resumed = tool.RunInFirstPromptTerminalOrAdd(L"C:\\project", "claude --resume one\r");
 	ASSERT_TRUE(resumed.has_value());
 	EXPECT_TRUE(resumed->reused);
 	EXPECT_EQ(*defaultShell, resumed->tabId);
-	EXPECT_EQ(1u, harness.backends.size());
+	EXPECT_EQ(1u, harness.Count());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, WorkspaceSwitchPreservesLiveSessionsAndRecursiveGroupStateAcrossABA)
@@ -2935,11 +3086,11 @@ TEST(TerminalTool, WorkspaceSwitchPreservesLiveSessionsAndRecursiveGroupStateAcr
 	EXPECT_FALSE(toB.oldProjectionRestored);
 	EXPECT_EQ(1u, tool.TabCount());
 	EXPECT_FALSE(tool.HasTerminalSplit());
-	ASSERT_EQ(5u, harness.backends.size());
+	ASSERT_EQ(5u, harness.Count());
 	for( std::size_t index = 0; index < 4; ++index ) {
-		EXPECT_EQ(0, harness.backends[index]->closeCalls.load());
+		EXPECT_EQ(0, harness.Backend(index)->closeCalls.load());
 	}
-	EXPECT_EQ(L"C:\\second", harness.backends[4]->workingDirectory);
+	EXPECT_EQ(L"C:\\second", harness.Backend(4)->Launch().WorkingDirectory());
 	EXPECT_TRUE(tool.HasWorkspaceProjection(L"folder:A"));
 
 	const auto backToA = tool.SwitchWorkspace({
@@ -2955,18 +3106,18 @@ TEST(TerminalTool, WorkspaceSwitchPreservesLiveSessionsAndRecursiveGroupStateAcr
 	EXPECT_TRUE(tool.HasTerminalSplit());
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, tool.ActivePaneOrientation());
 	EXPECT_EQ(originalActive, tool.ActiveTerminalId());
-	ASSERT_EQ(5u, harness.backends.size());
+	ASSERT_EQ(5u, harness.Count());
 
 	const auto restoredTabs = tool.Tabs();
 	const auto restoredProjection = tool.TerminalProjectionSnapshot();
 	ASSERT_EQ(originalTabs.size(), restoredTabs.size());
 	ASSERT_EQ(originalProjection.size(), restoredProjection.size());
 	for( std::size_t index = 0; index < originalTabs.size(); ++index ) {
-		EXPECT_EQ(originalTabs[index].id, restoredTabs[index].id);
-		EXPECT_EQ(originalProjection[index].tabId, restoredProjection[index].tabId);
-		EXPECT_EQ(originalProjection[index].instanceId, restoredProjection[index].instanceId);
+		EXPECT_EQ(originalTabs[index].Id(), restoredTabs[index].Id());
+		EXPECT_EQ(originalProjection[index].TabId(), restoredProjection[index].TabId());
+		EXPECT_EQ(originalProjection[index].InstanceId(), restoredProjection[index].InstanceId());
 	}
-	for( const auto& backend : harness.backends ) {
+	for( const auto& backend : harness.Backends() ) {
 		EXPECT_EQ(0, backend->closeCalls.load());
 	}
 	tool.Close();
@@ -2990,8 +3141,8 @@ TEST(TerminalTool, HiddenWorkspaceSwitchToNoStateStaysProcessFreeUntilReveal)
 	EXPECT_EQ(0u, hidden.restoredTabCount);
 	EXPECT_EQ(0u, hidden.startedTabCount);
 	EXPECT_EQ(0u, tool.TabCount());
-	ASSERT_EQ(1u, harness.backends.size());
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
+	ASSERT_EQ(1u, harness.Count());
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
 
 	const auto reveal = tool.SwitchWorkspace({
 		L"folder:B",
@@ -3000,8 +3151,8 @@ TEST(TerminalTool, HiddenWorkspaceSwitchToNoStateStaysProcessFreeUntilReveal)
 		true });
 	EXPECT_EQ(terminal::TerminalWorkspaceSwitchOutcome::Created, reveal.outcome);
 	EXPECT_EQ(1u, reveal.startedTabCount);
-	ASSERT_EQ(2u, harness.backends.size());
-	EXPECT_EQ(L"C:\\second", harness.backends[1]->workingDirectory);
+	ASSERT_EQ(2u, harness.Count());
+	EXPECT_EQ(L"C:\\second", harness.Backend(1)->Launch().WorkingDirectory());
 	tool.Close();
 }
 
@@ -3014,7 +3165,7 @@ TEST(TerminalTool, WorkspaceSwitchStartFailureRestoresOldProjection)
 	const auto originalActive = tool.ActiveTerminalId();
 	const auto originalProjection = tool.TerminalProjectionSnapshot();
 	ASSERT_EQ(1u, originalProjection.size());
-	harness.failStart = true;
+	harness.FailStarts();
 
 	const auto failed = tool.SwitchWorkspace({
 		L"folder:A",
@@ -3028,11 +3179,11 @@ TEST(TerminalTool, WorkspaceSwitchStartFailureRestoresOldProjection)
 	EXPECT_EQ(originalActive, tool.ActiveTerminalId());
 	const auto restoredProjection = tool.TerminalProjectionSnapshot();
 	ASSERT_EQ(1u, restoredProjection.size());
-	EXPECT_EQ(originalProjection[0].tabId, restoredProjection[0].tabId);
-	EXPECT_EQ(originalProjection[0].instanceId, restoredProjection[0].instanceId);
-	ASSERT_EQ(2u, harness.backends.size());
-	EXPECT_EQ(L"C:\\second", harness.backends[1]->workingDirectory);
-	EXPECT_EQ(0, harness.backends[0]->closeCalls.load());
+	EXPECT_EQ(originalProjection[0].TabId(), restoredProjection[0].TabId());
+	EXPECT_EQ(originalProjection[0].InstanceId(), restoredProjection[0].InstanceId());
+	ASSERT_EQ(2u, harness.Count());
+	EXPECT_EQ(L"C:\\second", harness.Backend(1)->Launch().WorkingDirectory());
+	EXPECT_EQ(0, harness.Backend(0)->closeCalls.load());
 	tool.Close();
 }
 
@@ -3051,11 +3202,11 @@ TEST(TerminalTool, DestructiveWorkspaceResetClosesAllTabsAndCreatesOneReplacemen
 	EXPECT_EQ(3u, reset.clearedTabCount);
 	EXPECT_FALSE(reset.closeDeadlineExceeded);
 	EXPECT_EQ(1u, tool.TabCount());
-	ASSERT_EQ(4u, harness.backends.size());
+	ASSERT_EQ(4u, harness.Count());
 	for( std::size_t index = 0; index < 3; ++index ) {
-		EXPECT_TRUE(WaitUntil([&, index] { return harness.backends[index]->closeCalls.load() == 1; }));
+		EXPECT_TRUE(WaitUntil([&, index] { return harness.Backend(index)->closeCalls.load() == 1; }));
 	}
-	EXPECT_EQ(L"C:\\second", harness.backends[3]->workingDirectory);
+	EXPECT_EQ(L"C:\\second", harness.Backend(3)->Launch().WorkingDirectory());
 	tool.Close();
 }
 
@@ -3068,11 +3219,11 @@ TEST(TerminalTool, CloseTerminatesDetachedWorkspaceSessions)
 	ASSERT_TRUE(tool.AddTerminal().has_value());
 	ASSERT_EQ(2u, tool.TabCount());
 	ASSERT_TRUE(tool.SwitchWorkspace({ L"folder:A", L"folder:B", L"C:\\second", true }).Succeeded());
-	ASSERT_EQ(3u, harness.backends.size());
+	ASSERT_EQ(3u, harness.Count());
 
 	tool.Close();
-	for( std::size_t index = 0; index < harness.backends.size(); ++index ) {
-		EXPECT_TRUE(WaitUntil([&, index] { return harness.backends[index]->closeCalls.load() == 1; }));
+	for( std::size_t index = 0; index < harness.Count(); ++index ) {
+		EXPECT_TRUE(WaitUntil([&, index] { return harness.Backend(index)->closeCalls.load() == 1; }));
 	}
 }
 
@@ -3083,8 +3234,8 @@ TEST(TerminalTool, AgentPresenceFollowsJobHintsWithoutPolling)
 {
 	using terminal::TerminalJobProcessEventKind;
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
@@ -3092,12 +3243,9 @@ TEST(TerminalTool, AgentPresenceFollowsJobHintsWithoutPolling)
 	int sinkCalls = 0;
 	tool.SetAgentPresenceSink([&sinkCalls] { ++sinkCalls; });
 	tool.Activate();
-	ASSERT_EQ(1u, harness.backends.size());
-	auto& backend = *harness.backends[0];
-	ASSERT_TRUE(WaitUntil([&] {
-		const std::lock_guard lock(backend.jobMutex);
-		return static_cast<bool>(backend.jobListener);
-	})) << "an interactive session must install the job listener";
+	ASSERT_EQ(1u, harness.Count());
+	auto& backend = *harness.Backend(0);
+	ASSERT_TRUE(WaitUntil([&] { return backend.HasListener(); })) << "an interactive session must install the job listener";
 	backend.SetJobProcesses({ { 10, 100, L"pwsh.exe" } });
 	PumpToolMessages(tool.GetHwnd());
 	EXPECT_TRUE(tool.AgentPresence(false).empty());
@@ -3124,7 +3272,7 @@ TEST(TerminalTool, AgentPresenceFollowsJobHintsWithoutPolling)
 	EXPECT_TRUE(presence[0].instanceId.IsValid());
 	const auto projection = tool.TerminalProjectionSnapshot();
 	ASSERT_EQ(1u, projection.size());
-	EXPECT_EQ(projection[0].instanceId, presence[0].instanceId);
+	EXPECT_EQ(projection[0].InstanceId(), presence[0].instanceId);
 
 	// An exit of an untracked process is filtered; the agent's exit is not.
 	ASSERT_TRUE(backend.NotifyJobProcess({ TerminalJobProcessEventKind::Exited, 11, {} }));
@@ -3151,7 +3299,7 @@ TEST(TerminalTool, AgentPresenceFollowsJobHintsWithoutPolling)
 
 	tool.Close();
 	EXPECT_TRUE(tool.AgentPresence(true).empty());
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, AgentPresenceCarriesTheGlyphStrippedSessionTitle)
@@ -3159,9 +3307,9 @@ TEST(TerminalTool, AgentPresenceCarriesTheGlyphStrippedSessionTitle)
 	using terminal::TerminalJobProcessEventKind;
 	ToolHarness harness;
 	// Claude Code's working title: U+25D0 then the session name, in UTF-8.
-	harness.scriptedOutput = "\x1b]0;\xE2\x97\x90 Fix login bug\x07";
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	harness.SetOutput("\x1b]0;\xE2\x97\x90 Fix login bug\x07");
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
@@ -3169,12 +3317,9 @@ TEST(TerminalTool, AgentPresenceCarriesTheGlyphStrippedSessionTitle)
 	int sinkCalls = 0;
 	tool.SetAgentPresenceSink([&sinkCalls] { ++sinkCalls; });
 	tool.Activate();
-	ASSERT_EQ(1u, harness.backends.size());
-	auto& backend = *harness.backends[0];
-	ASSERT_TRUE(WaitUntil([&] {
-		const std::lock_guard lock(backend.jobMutex);
-		return static_cast<bool>(backend.jobListener);
-	}));
+	ASSERT_EQ(1u, harness.Count());
+	auto& backend = *harness.Backend(0);
+	ASSERT_TRUE(WaitUntil([&] { return backend.HasListener(); }));
 	backend.SetJobProcesses({ { 10, 100, L"pwsh.exe" }, { 20, 200, L"claude.exe" } });
 	ASSERT_TRUE(backend.NotifyJobProcess({ TerminalJobProcessEventKind::Started, 20, L"claude.exe" }));
 	// The title and the job hint drain in either order; both end at one row
@@ -3189,7 +3334,7 @@ TEST(TerminalTool, AgentPresenceCarriesTheGlyphStrippedSessionTitle)
 	EXPECT_LE(sinkCalls, 2);
 
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 
@@ -3204,29 +3349,26 @@ terminal::HarnessOperationId MakeOperation( std::uint8_t value )
 //! panel only projects it.
 std::shared_ptr<terminal::CTerminalRuntimeService> SharedRuntime( ToolHarness& harness )
 {
-	auto base = harness.Dependencies();
-	terminal::TerminalRuntimeServiceDependencies runtime;
-	runtime.createSession = std::move(base.createSession);
-	runtime.resolveLaunch = std::move(base.resolveLaunch);
+	terminal::TerminalRuntimeServiceDependencies runtime{
+		harness.SessionFactory(), ToolHarness::LaunchResolver(), {},
+		{}, {}, {}, { 80, 24 } };
 	return std::make_shared<terminal::CTerminalRuntimeService>(std::move(runtime));
 }
 
 std::optional<std::uint64_t> TabForPane( const terminal::CTerminalTool& tool, terminal::TerminalPaneId paneId )
 {
-	for( const auto& record : tool.TerminalProjectionSnapshot() ) {
-		if( record.paneId == paneId ) return record.tabId;
-	}
-	return std::nullopt;
+	const auto projection = tool.TerminalProjectionSnapshot();
+	const auto record = std::ranges::find(projection, paneId, &terminal::TerminalTabProjectionRecord::PaneId);
+	return record != projection.end() ? std::optional(record->TabId()) : std::nullopt;
 }
 
 TEST(TerminalTool, TmuxCreatedWindowsAndPanesJoinThePanelAndLeaveWithTheirPanes)
 {
 	ToolHarness harness;
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3236,10 +3378,10 @@ TEST(TerminalTool, TmuxCreatedWindowsAndPanesJoinThePanelAndLeaveWithTheirPanes)
 	const auto original = tool.TerminalProjectionSnapshot().front();
 
 	// tmux split-window -h, run in the panel's terminal: a split in its group.
-	terminal::TerminalPaneSplitRequest split;
-	split.operationId = MakeOperation(1);
-	split.paneId = original.paneId;
-	split.orientation = terminal::TerminalPaneOrientation::Horizontal;
+	const terminal::TerminalPaneSplitRequest split{
+		.operationId = MakeOperation(1),
+		.paneId = original.PaneId(),
+		.orientation = terminal::TerminalPaneOrientation::Horizontal };
 	const auto right = runtime->SplitPane(split);
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, right.code);
 	PumpToolMessages(tool.GetHwnd());
@@ -3251,10 +3393,10 @@ TEST(TerminalTool, TmuxCreatedWindowsAndPanesJoinThePanelAndLeaveWithTheirPanes)
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, tool.ActivePaneOrientation());
 
 	// tmux new-window -d: another terminal group; the selection stays.
-	terminal::TerminalWindowCreateRequest create;
-	create.operationId = MakeOperation(2);
-	create.sessionId = original.sessionId;
-	create.detached = true;
+	const terminal::TerminalWindowCreateRequest create{
+		.operationId = MakeOperation(2),
+		.sessionId = original.SessionId(),
+		.detached = true };
 	const auto background = runtime->CreateTerminalWindow(create);
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, background.code);
 	PumpToolMessages(tool.GetHwnd());
@@ -3264,32 +3406,30 @@ TEST(TerminalTool, TmuxCreatedWindowsAndPanesJoinThePanelAndLeaveWithTheirPanes)
 	ASSERT_TRUE(TabForPane(tool, *background.paneId).has_value());
 
 	// tmux kill-pane of the split: its tab goes, its group-mate is selected.
-	terminal::TerminalPaneCloseRequest close;
-	close.operationId = MakeOperation(3);
-	close.paneId = *right.paneId;
+	const terminal::TerminalPaneCloseRequest close{ .operationId = MakeOperation(3), .paneId = *right.paneId };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime->ClosePane(close).code);
 	PumpToolMessages(tool.GetHwnd());
 	ASSERT_EQ(2u, tool.TabCount());
 	EXPECT_EQ(1u, tool.VisiblePaneCount());
-	EXPECT_EQ(original.tabId, tool.ActiveTerminalId());
+	EXPECT_EQ(original.TabId(), tool.ActiveTerminalId());
 
 	// Closing the panel's own terminal closes only its pane: the tmux window
 	// in the same session survives as the remaining terminal.
-	ASSERT_TRUE(tool.DeleteTerminal(original.tabId));
+	ASSERT_TRUE(tool.DeleteTerminal(original.TabId()));
 	PumpToolMessages(tool.GetHwnd());
 	ASSERT_EQ(1u, tool.TabCount());
 	EXPECT_EQ(TabForPane(tool, *background.paneId), tool.ActiveTerminalId());
 	const auto snapshot = runtime->CollectionSnapshot();
 	ASSERT_TRUE(snapshot.has_value());
-	ASSERT_EQ(1u, snapshot->sessions.size());
-	ASSERT_EQ(1u, snapshot->sessions.front().windows.size());
-	EXPECT_EQ(*background.windowId, snapshot->sessions.front().windows.front().id);
+	ASSERT_EQ(1u, snapshot->Sessions().size());
+	ASSERT_EQ(1u, snapshot->Sessions().front().Windows().size());
+	EXPECT_EQ(*background.windowId, snapshot->Sessions().front().Windows().front().Id());
 
 	tool.Close();
 	runtime->BeginClose();
 	EXPECT_NE(terminal::TerminalRuntimeCloseWaitStatus::InProgress,
 		runtime->WaitForClose(std::chrono::steady_clock::now() + 5s).status);
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 //! The whole editor-side tmux path (CLI, caller-relative resolver, adapter,
@@ -3298,10 +3438,9 @@ TEST(TerminalTool, TmuxWindowCommandsFromThePanelTerminalMoveThePanel)
 {
 	ToolHarness harness;
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3312,8 +3451,7 @@ TEST(TerminalTool, TmuxWindowCommandsFromThePanelTerminalMoveThePanel)
 
 	terminal::tmux::TmuxWaitChannelService waits;
 	auto adapter = terminal::tmux::TmuxRuntimeAdapter::ForConcrete(*runtime, waits);
-	terminal::tmux::TmuxCallerContext caller;
-	caller.paneId = original.paneId;
+	const terminal::tmux::TmuxCallerContext caller{ original.PaneId() };
 	const auto tmux = [&]( const std::vector<std::string>& argv ) {
 		auto response = terminal::tmux::TmuxCli::Run(argv, adapter, {}, {}, caller);
 		PumpToolMessages(tool.GetHwnd());
@@ -3322,30 +3460,30 @@ TEST(TerminalTool, TmuxWindowCommandsFromThePanelTerminalMoveThePanel)
 	const auto firstLine = []( const std::string& text ) { return text.substr(0, text.find('\n')); };
 
 	const auto self = tmux({ "display-message", "-p", "#{window_id}" });
-	ASSERT_TRUE(self.Succeeded()) << self.stderrText;
-	const auto ownWindow = firstLine(self.stdoutText);
+	ASSERT_TRUE(self.Succeeded()) << self.StderrText();
+	const auto ownWindow = firstLine(self.StdoutText());
 
 	const auto created = tmux({ "new-window", "-P", "-F", "#{window_id}" });
-	ASSERT_TRUE(created.Succeeded()) << created.stderrText;
-	const auto newWindow = firstLine(created.stdoutText);
+	ASSERT_TRUE(created.Succeeded()) << created.StderrText();
+	const auto newWindow = firstLine(created.StdoutText());
 	ASSERT_EQ(2u, tool.TabCount());
-	EXPECT_NE(original.tabId, tool.ActiveTerminalId());
+	EXPECT_NE(original.TabId(), tool.ActiveTerminalId());
 
 	const auto back = tmux({ "select-window", "-t", ownWindow });
-	ASSERT_TRUE(back.Succeeded()) << back.stderrText;
-	EXPECT_EQ(original.tabId, tool.ActiveTerminalId());
+	ASSERT_TRUE(back.Succeeded()) << back.StderrText();
+	EXPECT_EQ(original.TabId(), tool.ActiveTerminalId());
 
 	const auto killed = tmux({ "kill-window", "-t", newWindow });
-	ASSERT_TRUE(killed.Succeeded()) << killed.stderrText;
+	ASSERT_TRUE(killed.Succeeded()) << killed.StderrText();
 	EXPECT_EQ(1u, tool.TabCount());
-	EXPECT_EQ(original.tabId, tool.ActiveTerminalId());
+	EXPECT_EQ(original.TabId(), tool.ActiveTerminalId());
 
 	adapter.BeginShutdown();
 	tool.Close();
 	runtime->BeginClose();
 	EXPECT_NE(terminal::TerminalRuntimeCloseWaitStatus::InProgress,
 		runtime->WaitForClose(std::chrono::steady_clock::now() + 5s).status);
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 //! VS Code unsplit appends the active leaf and selects its old-group successor.
@@ -3363,8 +3501,8 @@ TEST(TerminalTool, UnsplitSelectsTheOldGroupSuccessor)
 	EXPECT_TRUE(tool.UnsplitTerminal());
 	const auto rows = tool.TerminalListRows();
 	ASSERT_EQ(2u, rows.size());
-	EXPECT_EQ(*second, rows[0].tab.id);
-	EXPECT_EQ(*first, rows[1].tab.id);
+	EXPECT_EQ(*second, rows[0].tab.Id());
+	EXPECT_EQ(*first, rows[1].tab.Id());
 	EXPECT_EQ(second, tool.ActiveTerminalId());
 	EXPECT_FALSE(tool.UnsplitTerminal());
 	tool.Close();
@@ -3424,10 +3562,9 @@ TEST(TerminalTool, TmuxPaneIdentitySurvivesUnsplitAndWindowClose)
 {
 	ToolHarness harness;
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3436,8 +3573,7 @@ TEST(TerminalTool, TmuxPaneIdentitySurvivesUnsplitAndWindowClose)
 	const auto original = tool.TerminalProjectionSnapshot().front();
 	terminal::tmux::TmuxWaitChannelService waits;
 	auto adapter = terminal::tmux::TmuxRuntimeAdapter::ForConcrete(*runtime, waits);
-	terminal::tmux::TmuxCallerContext caller;
-	caller.paneId = original.paneId;
+	const terminal::tmux::TmuxCallerContext caller{ original.PaneId() };
 	const auto tmux = [&]( const std::vector<std::string>& argv ) {
 		auto result = terminal::tmux::TmuxCli::Run(argv, adapter, {}, {}, caller);
 		PumpToolMessages(tool.GetHwnd());
@@ -3445,34 +3581,34 @@ TEST(TerminalTool, TmuxPaneIdentitySurvivesUnsplitAndWindowClose)
 	};
 	const auto firstLine = []( const std::string& text ) { return text.substr(0, text.find(char(10))); };
 	const auto window = tmux({ "display-message", "-p", "#{window_id}" });
-	ASSERT_TRUE(window.Succeeded()) << window.stderrText;
+	ASSERT_TRUE(window.Succeeded()) << window.StderrText();
 	const auto split = tmux({ "split-window", "-h", "-P" });
-	ASSERT_TRUE(split.Succeeded()) << split.stderrText;
-	const auto pane = firstLine(split.stdoutText);
+	ASSERT_TRUE(split.Succeeded()) << split.StderrText();
+	const auto pane = firstLine(split.StdoutText());
 	const auto moved = tool.ActiveTerminalId();
 	ASSERT_TRUE(moved);
 	ASSERT_TRUE(tool.UnsplitTerminal(*moved));
 	const auto select = tmux({ "select-pane", "-t", pane });
-	ASSERT_TRUE(select.Succeeded()) << select.stderrText;
+	ASSERT_TRUE(select.Succeeded()) << select.StderrText();
 	EXPECT_EQ(moved, tool.ActiveTerminalId());
 	const auto extra = tmux({ "split-window", "-h", "-t", pane, "-P" });
-	ASSERT_TRUE(extra.Succeeded()) << extra.stderrText;
+	ASSERT_TRUE(extra.Succeeded()) << extra.StderrText();
 	const auto layout = tool.GroupLayoutSnapshot();
 	ASSERT_EQ(2u, layout.groups.size());
 	EXPECT_EQ(2u, layout.groups.back().tabIds.size());
 	const auto kill = tmux({ "kill-pane", "-t", pane });
-	ASSERT_TRUE(kill.Succeeded()) << kill.stderrText;
+	ASSERT_TRUE(kill.Succeeded()) << kill.StderrText();
 	EXPECT_EQ(2u, tool.TabCount());
-	for( const auto& tab : tool.Tabs() ) EXPECT_NE(*moved, tab.id);
-	const auto killedWindow = tmux({ "kill-window", "-t", firstLine(window.stdoutText) });
-	ASSERT_TRUE(killedWindow.Succeeded()) << killedWindow.stderrText;
+	for( const auto& tab : tool.Tabs() ) EXPECT_NE(*moved, tab.Id());
+	const auto killedWindow = tmux({ "kill-window", "-t", firstLine(window.StdoutText()) });
+	ASSERT_TRUE(killedWindow.Succeeded()) << killedWindow.StderrText();
 	EXPECT_EQ(0u, tool.TabCount());
 	adapter.BeginShutdown();
 	tool.Close();
 	runtime->BeginClose();
 	EXPECT_NE(terminal::TerminalRuntimeCloseWaitStatus::InProgress,
 		runtime->WaitForClose(std::chrono::steady_clock::now() + 5s).status);
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, TmuxPresetClosePaneClosesALonePane)
@@ -3502,7 +3638,7 @@ TEST(TerminalTool, RestoredGroupInstallsItsTreeAndReusesTheUntouchedDefaultShell
 	tool.SetWorkingDirectory(L"C:\\project");
 	tool.Activate();
 	ASSERT_EQ(1u, tool.TabCount());
-	ASSERT_EQ(1u, harness.backends.size());
+	ASSERT_EQ(1u, harness.Count());
 	const auto defaultShell = tool.ActiveTerminalId();
 	ASSERT_TRUE(defaultShell.has_value());
 
@@ -3535,9 +3671,9 @@ TEST(TerminalTool, RestoredGroupInstallsItsTreeAndReusesTheUntouchedDefaultShell
 	// their own terminals. Nothing extra exists: three tabs in one group.
 	EXPECT_EQ(*defaultShell, *result.leafTabIds[0][0]);
 	EXPECT_EQ(3u, tool.TabCount());
-	EXPECT_EQ(3u, harness.backends.size());
-	EXPECT_TRUE(tool.Tabs().front().interactiveInputAccepted);
-	EXPECT_EQ(L"C:\\project\\sub", harness.backends[2]->workingDirectory);
+	EXPECT_EQ(3u, harness.Count());
+	EXPECT_TRUE(tool.Tabs().front().InteractiveInputAccepted());
+	EXPECT_EQ(L"C:\\project\\sub", harness.Backend(2)->Launch().WorkingDirectory());
 	EXPECT_EQ(*defaultShell, tool.ActiveTerminalId());
 
 	// The restored tree is the recorded one, with the reused shell as leaf 0.
@@ -3547,15 +3683,15 @@ TEST(TerminalTool, RestoredGroupInstallsItsTreeAndReusesTheUntouchedDefaultShell
 	EXPECT_EQ((std::vector<std::uint64_t>{ *result.leafTabIds[0][0],
 		*result.leafTabIds[0][1], *result.leafTabIds[0][2] }), restored.tabIds);
 	ASSERT_EQ(5u, restored.nodes.size());
-	EXPECT_EQ(*result.leafTabIds[0][0], restored.nodes[0].leafId);
-	EXPECT_EQ(*result.leafTabIds[0][1], restored.nodes[1].leafId);
-	EXPECT_EQ(*result.leafTabIds[0][2], restored.nodes[2].leafId);
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, restored.nodes[3].orientation);
-	EXPECT_EQ((std::vector<std::size_t>{ 1, 2 }), restored.nodes[3].children);
-	EXPECT_EQ((std::vector<int>{ 700, 300 }), restored.nodes[3].weights);
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, restored.nodes[4].orientation);
-	EXPECT_EQ((std::vector<std::size_t>{ 0, 3 }), restored.nodes[4].children);
-	EXPECT_EQ((std::vector<int>{ 600, 400 }), restored.nodes[4].weights);
+	EXPECT_EQ(*result.leafTabIds[0][0], restored.nodes[0].LeafId());
+	EXPECT_EQ(*result.leafTabIds[0][1], restored.nodes[1].LeafId());
+	EXPECT_EQ(*result.leafTabIds[0][2], restored.nodes[2].LeafId());
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, restored.nodes[3].Orientation());
+	EXPECT_EQ((std::vector<std::size_t>{ 1, 2 }), restored.nodes[3].Children());
+	EXPECT_EQ((std::vector<int>{ 700, 300 }), restored.nodes[3].Weights());
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, restored.nodes[4].Orientation());
+	EXPECT_EQ((std::vector<std::size_t>{ 0, 3 }), restored.nodes[4].Children());
+	EXPECT_EQ((std::vector<int>{ 600, 400 }), restored.nodes[4].Weights());
 	EXPECT_EQ(4u, restored.root);
 	EXPECT_EQ(*defaultShell, snapshot.activeTabId);
 	tool.Close();
@@ -3599,7 +3735,7 @@ TEST(TerminalTool, RestoredGroupCollapsesADroppedLeafAndKeepsTheSurvivor)
 	const auto& restored = snapshot.groups[1];
 	EXPECT_EQ((std::vector<std::uint64_t>{ *result.leafTabIds[0][0] }), restored.tabIds);
 	ASSERT_EQ(1u, restored.nodes.size());
-	EXPECT_TRUE(restored.nodes[0].children.empty());
+	EXPECT_TRUE(restored.nodes[0].Children().empty());
 	tool.Close();
 }
 
@@ -3627,7 +3763,7 @@ TEST(TerminalTool, RestoredGroupInstallsNothingWhenEveryTerminalFails)
 	group.root = 2;
 
 	// Fail every backend start after the default shell's.
-	harness.failStart = true;
+	harness.FailStarts();
 	const auto result = tool.RestoreTerminalGroupLayout({ std::move(group) }, std::nullopt);
 	ASSERT_EQ(1u, result.leafTabIds.size());
 	EXPECT_FALSE(result.leafTabIds[0][0].has_value());
@@ -3691,12 +3827,13 @@ POINT TerminalListRowPoint( const terminal::CTerminalTool& tool, std::size_t ind
 std::vector<std::uint64_t> TerminalListOrder( const terminal::CTerminalTool& tool )
 {
 	std::vector<std::uint64_t> ids;
-	for( const auto& row : tool.TerminalListRows() ) ids.push_back(row.tab.id);
+	std::ranges::transform(tool.TerminalListRows(), std::back_inserter(ids),
+		[](const auto& row) { return row.tab.Id(); });
 	return ids;
 }
 
 //! A pane window's rectangle in the tool's client coordinates.
-RECT PaneClientRect( const terminal::CTerminalTool& tool, HWND pane )
+RECT PaneClientRect( const terminal::CTerminalTool& tool, cxx::WindowMessage::Handle pane )
 {
 	RECT rect{};
 	::GetWindowRect(pane, &rect);
@@ -3704,10 +3841,10 @@ RECT PaneClientRect( const terminal::CTerminalTool& tool, HWND pane )
 	return rect;
 }
 
-std::vector<HWND> VisiblePaneWindows( const terminal::CTerminalTool& tool )
+std::vector<cxx::WindowMessage::Handle> VisiblePaneWindows( const terminal::CTerminalTool& tool )
 {
-	std::vector<HWND> result;
-	for( HWND child = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr); child;
+	std::vector<cxx::WindowMessage::Handle> result;
+	for( cxx::WindowMessage::Handle child = ::FindWindowExW(tool.GetHwnd(), nullptr, L"SakuraNativeTerminalWindow", nullptr); child;
 		child = ::FindWindowExW(tool.GetHwnd(), child, L"SakuraNativeTerminalWindow", nullptr) ) {
 		result.push_back(child);
 	}
@@ -3715,17 +3852,17 @@ std::vector<HWND> VisiblePaneWindows( const terminal::CTerminalTool& tool )
 }
 
 //! Visible drop overlays owned by `owner` (the test's top-level parent).
-std::size_t VisibleDropOverlays( HWND owner )
+std::size_t VisibleDropOverlays( cxx::WindowMessage::Handle owner )
 {
 	std::size_t count = 0;
-	for( HWND overlay = ::FindWindowExW(nullptr, nullptr, L"SakuraTerminalDropOverlay", nullptr); overlay;
+	for( cxx::WindowMessage::Handle overlay = ::FindWindowExW(nullptr, nullptr, L"SakuraTerminalDropOverlay", nullptr); overlay;
 		overlay = ::FindWindowExW(nullptr, overlay, L"SakuraTerminalDropOverlay", nullptr) ) {
 		if( ::GetWindow(overlay, GW_OWNER) == owner && ::IsWindowVisible(overlay) ) ++count;
 	}
 	return count;
 }
 
-LPARAM PointLParam( POINT point )
+cxx::WindowMessage::Long PointLParam( POINT point )
 {
 	return MAKELPARAM(point.x, point.y);
 }
@@ -3733,8 +3870,8 @@ LPARAM PointLParam( POINT point )
 TEST(TerminalTool, DraggingAListRowOntoAnotherGroupsRowMovesTheWholeGroup)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3745,7 +3882,7 @@ TEST(TerminalTool, DraggingAListRowOntoAnotherGroupsRowMovesTheWholeGroup)
 	ASSERT_TRUE(first && second && third);
 	ASSERT_TRUE(tool.HasTerminalTabsList());
 	ASSERT_EQ((std::vector<std::uint64_t>{ *first, *second, *third }), TerminalListOrder(tool));
-	const HWND window = tool.GetHwnd();
+	const auto window = tool.GetHwnd();
 
 	// A click without movement only selects the row.
 	::SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, PointLParam(TerminalListRowPoint(tool, 0)));
@@ -3771,14 +3908,14 @@ TEST(TerminalTool, DraggingAListRowOntoAnotherGroupsRowMovesTheWholeGroup)
 	::SendMessageW(window, WM_LBUTTONUP, 0, PointLParam(TerminalListRowPoint(tool, 0)));
 	EXPECT_EQ((std::vector<std::uint64_t>{ *first, *second, *third }), TerminalListOrder(tool));
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, DraggingARowToTheListsEmptyAreaMovesItsGroupToTheEnd)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3787,7 +3924,7 @@ TEST(TerminalTool, DraggingARowToTheListsEmptyAreaMovesItsGroupToTheEnd)
 	const auto second = tool.AddTerminal();
 	const auto third = tool.AddTerminal();
 	ASSERT_TRUE(first && second && third);
-	const HWND window = tool.GetHwnd();
+	const auto window = tool.GetHwnd();
 	const POINT empty = TerminalListRowPoint(tool, 5);
 	ASSERT_LT(empty.y, tool.TerminalTabsBounds().bottom - 24);
 
@@ -3802,14 +3939,14 @@ TEST(TerminalTool, DraggingARowToTheListsEmptyAreaMovesItsGroupToTheEnd)
 	::SendMessageW(window, WM_LBUTTONUP, 0, PointLParam(empty));
 	EXPECT_EQ((std::vector<std::uint64_t>{ *second, *third, *first }), TerminalListOrder(tool));
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, HoveringARowActivatesItsGroupAndAPaneEdgeDropJoinsIt)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3817,7 +3954,7 @@ TEST(TerminalTool, HoveringARowActivatesItsGroupAndAPaneEdgeDropJoinsIt)
 	const auto first = tool.ActiveTerminalId();
 	const auto second = tool.AddTerminal();
 	ASSERT_TRUE(first && second);
-	const HWND window = tool.GetHwnd();
+	const auto window = tool.GetHwnd();
 
 	// Drag T2's row. Its press shows T2's own group; resting on T1's row
 	// activates T1's group so T1's pane can take the drop.
@@ -3842,14 +3979,14 @@ TEST(TerminalTool, HoveringARowActivatesItsGroupAndAPaneEdgeDropJoinsIt)
 	EXPECT_EQ(*second, snapshot.activeTabId);
 	EXPECT_EQ(2u, tool.VisiblePaneCount());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, LongPressOnAPaneGrabsItAndDropsItOnTheNearestEdge)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3860,7 +3997,7 @@ TEST(TerminalTool, LongPressOnAPaneGrabsItAndDropsItOnTheNearestEdge)
 	ASSERT_TRUE(first && second);
 	auto panes = VisiblePaneWindows(tool);
 	ASSERT_EQ(2u, panes.size());
-	const HWND window = tool.GetHwnd();
+	const auto window = tool.GetHwnd();
 
 	// Moving past the drag rectangle before the long press keeps the press an
 	// ordinary selection: the elapsed timer grabs nothing.
@@ -3892,7 +4029,7 @@ TEST(TerminalTool, LongPressOnAPaneGrabsItAndDropsItOnTheNearestEdge)
 	// The bottom half of the other pane stacks the grabbed one below it.
 	panes = VisiblePaneWindows(tool);
 	ASSERT_EQ(2u, panes.size());
-	const HWND grabbed = panes[0];
+	const auto grabbed = panes[0];
 	::SendMessageW(grabbed, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
 	::SendMessageW(grabbed, WM_TIMER, terminal::CTerminalWnd::kPaneLongPressTimerId, 0);
 	const RECT other = PaneClientRect(tool, panes[1]);
@@ -3903,16 +4040,16 @@ TEST(TerminalTool, LongPressOnAPaneGrabsItAndDropsItOnTheNearestEdge)
 	ASSERT_EQ(1u, snapshot.groups.size());
 	EXPECT_EQ((std::vector<std::uint64_t>{ *first, *second }), snapshot.groups[0].tabIds);
 	const auto& root = snapshot.groups[0].nodes[snapshot.groups[0].root];
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, root.orientation);
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, root.Orientation());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, EscapeRightPressAndCaptureLossCancelATerminalDrag)
 {
 	ToolHarness harness;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
@@ -3921,7 +4058,7 @@ TEST(TerminalTool, EscapeRightPressAndCaptureLossCancelATerminalDrag)
 	ASSERT_TRUE(tool.SplitTerminalRight());
 	const auto second = tool.ActiveTerminalId();
 	ASSERT_TRUE(first && second);
-	const HWND window = tool.GetHwnd();
+	const auto window = tool.GetHwnd();
 	const auto before = tool.GroupLayoutSnapshot().groups[0].tabIds;
 
 	const auto grab = [&] {
@@ -3965,21 +4102,21 @@ TEST(TerminalTool, EscapeRightPressAndCaptureLossCancelATerminalDrag)
 	ASSERT_EQ(2u, VisibleDropOverlays(parent));
 	tool.Close();
 	EXPECT_EQ(0u, VisibleDropOverlays(parent));
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 TEST(TerminalTool, LongPressNeedsADropTargetAndReleasesAReportingApplicationsPress)
 {
 	ToolHarness harness;
 	// SGR mouse reporting: the application receives the press and the release.
-	harness.scriptedOutput = "\x1b[?1000h\x1b[?1006h";
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	harness.SetOutput("\x1b[?1000h\x1b[?1006h");
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(harness.Dependencies());
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 900, 320 }, 96);
 	tool.Activate();
-	const HWND window = tool.GetHwnd();
+	const auto window = tool.GetHwnd();
 
 	// One terminal has nowhere to go: the long press stays an ordinary press.
 	const auto panes = VisiblePaneWindows(tool);
@@ -3990,8 +4127,8 @@ TEST(TerminalTool, LongPressNeedsADropTargetAndReleasesAReportingApplicationsPre
 	::SendMessageW(panes[0], WM_LBUTTONUP, 0, MAKELPARAM(40, 40));
 
 	ASSERT_TRUE(tool.SplitTerminalRight());
-	ASSERT_GE(harness.backends.size(), 2u);
-	const auto& backend = harness.backends[1];
+	ASSERT_GE(harness.Count(), 2u);
+	const auto& backend = harness.Backend(1);
 	const auto split = tool.ActiveTerminalId();
 	ASSERT_TRUE(split);
 	auto* pane = tool.RendererForTab(*split);
@@ -4015,7 +4152,7 @@ TEST(TerminalTool, LongPressNeedsADropTargetAndReleasesAReportingApplicationsPre
 	::SendMessageW(window, WM_LBUTTONUP, 0, MAKELPARAM(40, 40));
 	EXPECT_NE(window, ::GetCapture());
 	tool.Close();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 // ---- Phase 17 D1: the resize's scrollback change must reach the pane ----
@@ -4025,7 +4162,7 @@ namespace {
 std::wstring PaneRowText( const terminal::TerminalRow& row )
 {
 	std::wstring text;
-	for( const auto& cell : row.cells ) {
+	for( const auto& cell : row.StoredCells() ) {
 		if( cell.continuation ) continue;
 		if( cell.length != 0 ) text.append(cell.Text());
 	}
@@ -4049,6 +4186,154 @@ std::wstring PaneTopText( const terminal::CTerminalWnd& pane )
 
 } // namespace
 
+TEST(TerminalTool, RemoteRightExitKeepsLeftWindowSelectionInputAndOutputUntilRebind)
+{
+	RemoteTaskPanel panel;
+	auto& tool = panel.tool;
+	ASSERT_TRUE(panel.parent);
+	ASSERT_TRUE(tool.Create(panel.parent));
+	tool.Layout({ 0, 0, 960, 360 }, 96);
+	ASSERT_TRUE(panel.Bind());
+	tool.Activate();
+	const auto left = tool.ActiveTerminalId();
+	ASSERT_TRUE(left);
+	ASSERT_TRUE(tool.SplitTerminalRight());
+	const auto right = tool.ActiveTerminalId();
+	ASSERT_TRUE(right && *right != *left);
+	ASSERT_EQ(2u, panel.shells.size());
+	const auto kept = panel.shells[0];
+	const auto retiring = panel.shells[1];
+	ASSERT_TRUE(WaitUntil([&] {
+		PumpToolMessages(tool.GetHwnd());
+		const auto* pane = tool.RendererForTab(*left);
+		return pane && pane->Model() && PaneTopText(*pane).starts_with(L"interactive");
+	}, 3s));
+
+	ASSERT_NE(nullptr, tool.RendererForTab(*right));
+	const auto removedWindow = tool.RendererForTab(*right)->GetHwnd();
+	auto* const before = tool.RendererForTab(*left);
+	ASSERT_NE(nullptr, before);
+	const auto viewport = before->GetHwnd();
+	const auto model = before->Model();
+	const auto surface = before->FrameSurfaceSnapshot();
+	const auto width = before->GetTerminalSize().Columns();
+	::SendMessageW(viewport, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(16, 8));
+	::SendMessageW(viewport, WM_LBUTTONUP, 0, MAKELPARAM(16, 8));
+	ASSERT_TRUE(before->HasSelection());
+	const auto selected = before->SelectedText();
+	ASSERT_EQ(L"interactive", selected);
+	ASSERT_TRUE(tool.SelectTerminal(*right));
+	// The high surrogate belongs to the left input stream. Losing it would
+	// turn the following low surrogate into a replacement character.
+	::SendMessageW(viewport, WM_CHAR, 0xd83d, 1);
+	EXPECT_FALSE(before->CanPasteRemoteFiles());
+	retiring->reachedEof = true;
+	ASSERT_TRUE(WaitUntil([&] {
+		PumpToolMessages(tool.GetHwnd());
+		const auto tabs = tool.Tabs();
+		return std::any_of(tabs.begin(), tabs.end(), [right](const auto& tab) {
+			return tab.Id() == *right && tab.State() == terminal::TerminalSessionState::Exited;
+		});
+	}, 3s));
+	ASSERT_TRUE(tool.CloseTerminalSplit());
+	PumpToolMessages(tool.GetHwnd());
+	ASSERT_EQ(left, tool.ActiveTerminalId());
+	ASSERT_EQ(1u, tool.TabCount());
+	EXPECT_FALSE(tool.RendererForTab(*right));
+	EXPECT_FALSE(::IsWindow(removedWindow));
+	auto* const after = tool.RendererForTab(*left);
+	ASSERT_NE(nullptr, after);
+	ASSERT_EQ(viewport, after->GetHwnd());
+	EXPECT_EQ(before, after);
+	EXPECT_EQ(model, after->Model());
+	EXPECT_EQ(surface.surfaceId, after->FrameSurfaceSnapshot().surfaceId);
+	EXPECT_EQ(surface.surfaceLifetimeEpoch, after->FrameSurfaceSnapshot().surfaceLifetimeEpoch);
+	EXPECT_GT(after->GetTerminalSize().Columns(), width);
+	EXPECT_TRUE(after->HasSelection());
+	EXPECT_EQ(selected, after->SelectedText());
+	EXPECT_EQ(0, kept->closeCalls.load());
+	EXPECT_EQ(1, kept->startCalls.load());
+	EXPECT_TRUE(WaitUntil([&] { return retiring->closeCalls.load() == 1; }, 3s));
+
+	::SendMessageW(viewport, WM_CHAR, 0xde00, 1);
+	ASSERT_TRUE(WaitUntil([&] { return kept->writtenBytes.load() == 4; }, 3s));
+	EXPECT_EQ(0u, retiring->writtenBytes.load());
+	// Replay just the fake backend's immutable payload as a second read.
+	// The existing parser and model must append it after the first delivery.
+	ASSERT_EQ(kept->scriptedOutput.size(), kept->outputOffset.load());
+	kept->outputOffset.store(0);
+	ASSERT_TRUE(WaitUntil([&] {
+		PumpToolMessages(tool.GetHwnd());
+		const auto* pane = tool.RendererForTab(*left);
+		return pane && pane->GetHwnd() == viewport && pane->Model() == model &&
+			PaneTopText(*pane).starts_with(L"interactiveinteractive");
+	}, 3s));
+
+	// A connection epoch change really does retire the surviving binding.
+	::SendMessageW(viewport, WM_CHAR, 0xd83d, 1);
+	++panel.project.epoch;
+	ASSERT_TRUE(panel.Bind());
+	ASSERT_EQ(3u, panel.shells.size());
+	ASSERT_TRUE(tool.ActiveTerminalId());
+	EXPECT_NE(left, tool.ActiveTerminalId());
+	EXPECT_FALSE(tool.RendererForTab(*left));
+	EXPECT_TRUE(WaitUntil([&] { return kept->closeCalls.load() == 1; }, 3s));
+	const auto* replacement = tool.RendererForTab(*tool.ActiveTerminalId());
+	ASSERT_NE(nullptr, replacement);
+	EXPECT_FALSE(replacement->HasSelection());
+	::SendMessageW(replacement->GetHwnd(), WM_CHAR, L'x', 1);
+	ASSERT_TRUE(WaitUntil([&] { return panel.shells[2]->writtenBytes.load() == 1; }, 3s));
+	tool.DisconnectRemoteWorkspace();
+	EXPECT_EQ(0u, tool.TabCount());
+	EXPECT_TRUE(WaitUntil([&] { return panel.shells[2]->closeCalls.load() == 1; }, 3s));
+	EXPECT_EQ(4u, kept->writtenBytes.load());
+	EXPECT_FALSE(panel.StartedLocalBackend());
+}
+
+TEST(TerminalTool, RemovingFirstSplitRetainsBothRemainingRenderersInLayoutOrder)
+{
+	ToolHarness harness;
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
+	terminal::CTerminalTool tool(harness.Dependencies());
+	ASSERT_TRUE(tool.Create(parent));
+	tool.Layout({ 0, 0, 960, 400 }, 96);
+	tool.Activate();
+	const auto first = tool.ActiveTerminalId();
+	ASSERT_TRUE(first);
+	ASSERT_TRUE(tool.SplitTerminalRight());
+	const auto second = tool.ActiveTerminalId();
+	ASSERT_TRUE(second);
+	ASSERT_TRUE(tool.SplitTerminalDown());
+	const auto third = tool.ActiveTerminalId();
+	ASSERT_TRUE(third);
+	PumpToolMessages(tool.GetHwnd());
+	ASSERT_NE(nullptr, tool.RendererForTab(*second));
+	ASSERT_NE(nullptr, tool.RendererForTab(*third));
+	const auto middle = tool.RendererForTab(*second)->GetHwnd();
+	const auto last = tool.RendererForTab(*third)->GetHwnd();
+	ASSERT_TRUE(tool.DeleteTerminal(*first));
+	EXPECT_FALSE(tool.DeleteTerminal(*first));
+	PumpToolMessages(tool.GetHwnd());
+	ASSERT_EQ(2u, tool.TabCount());
+	EXPECT_EQ(third, tool.ActiveTerminalId());
+	EXPECT_FALSE(tool.RendererForTab(*first));
+	ASSERT_NE(nullptr, tool.RendererForTab(*second));
+	ASSERT_NE(nullptr, tool.RendererForTab(*third));
+	EXPECT_EQ(middle, tool.RendererForTab(*second)->GetHwnd());
+	EXPECT_EQ(last, tool.RendererForTab(*third)->GetHwnd());
+	const auto layout = tool.GroupLayoutSnapshot();
+	ASSERT_EQ(1u, layout.groups.size());
+	EXPECT_EQ((std::vector<std::uint64_t>{ *second, *third }), layout.groups.front().tabIds);
+	EXPECT_EQ(3u, harness.Count());
+	EXPECT_EQ(0, harness.Backend(1)->closeCalls.load());
+	EXPECT_EQ(0, harness.Backend(2)->closeCalls.load());
+	tool.Close();
+	for( const auto& shell : harness.Backends() ) {
+		EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }, 3s));
+	}
+}
+
 // T1a / D1(a): a panel rows-only shrink driven through the real
 // `ResizeTab -> resize -> ApplyScrollbackChange` chain must keep the
 // scrolled pane's top text and its selection text.
@@ -4058,12 +4343,11 @@ TEST(TerminalTool, PaneRowsShrinkKeepsTheScrolledTopAndSelection)
 	std::string output;
 	for( int line = 0; line < 80; ++line )
 		output += "L" + std::to_string(line) + " filler text padding to one hundred columns of width filler text filler text filler\r\n";
-	harness.scriptedOutput = output;
+	harness.SetOutput(output);
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 800, 400 }, 96);
@@ -4102,7 +4386,7 @@ TEST(TerminalTool, PaneRowsShrinkKeepsTheScrolledTopAndSelection)
 	EXPECT_EQ(selected, pane->SelectedText());
 	tool.Close();
 	runtime->BeginClose();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 // T1 / D1(a): a column reflow through the tool's real relayout path must
@@ -4113,12 +4397,11 @@ TEST(TerminalTool, PaneColumnReflowKeepsTheScrolledTopAndSelection)
 	std::string output;
 	for( int line = 0; line < 80; ++line )
 		output += "L" + std::to_string(line) + " filler text padding to one hundred columns of width filler text filler text filler\r\n";
-	harness.scriptedOutput = output;
+	harness.SetOutput(output);
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 800, 400 }, 96);
@@ -4155,7 +4438,7 @@ TEST(TerminalTool, PaneColumnReflowKeepsTheScrolledTopAndSelection)
 	EXPECT_EQ(selected, pane->SelectedText());
 	tool.Close();
 	runtime->BeginClose();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 // T1b / D1(b): a runtime `Resize` whose change is drained once and applied
@@ -4166,12 +4449,11 @@ TEST(TerminalTool, RuntimeResizeDrainsIntoThePaneAndAnchors)
 	std::string output;
 	for( int line = 0; line < 80; ++line )
 		output += "L" + std::to_string(line) + " filler text padding to one hundred columns of width filler text filler text filler\r\n";
-	harness.scriptedOutput = output;
+	harness.SetOutput(output);
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 800, 400 }, 96);
@@ -4181,7 +4463,7 @@ TEST(TerminalTool, RuntimeResizeDrainsIntoThePaneAndAnchors)
 	const auto tabId = *tool.ActiveTerminalId();
 	auto* pane = tool.RendererForTab(tabId);
 	ASSERT_NE(nullptr, pane);
-	const auto instanceId = tool.TerminalProjectionSnapshot().front().instanceId;
+	const auto instanceId = tool.TerminalProjectionSnapshot().front().InstanceId();
 	ASSERT_TRUE(instanceId.IsValid());
 	ASSERT_TRUE(WaitUntil([&] {
 		PumpToolMessages(tool.GetHwnd());
@@ -4199,20 +4481,20 @@ TEST(TerminalTool, RuntimeResizeDrainsIntoThePaneAndAnchors)
 	// as the pane sink does.
 	const auto instance = runtime->Instance(instanceId);
 	ASSERT_TRUE(instance != nullptr);
-	terminal::TerminalResizeRequest resize;
-	resize.operationId = MakeOperation(7);
-	resize.target = instance->Snapshot().coordinate;
-	resize.size = { static_cast<std::uint16_t>(pane->Model()->Columns() / 2),
-		static_cast<std::uint16_t>(pane->Model()->RowCount()) };
+	const terminal::TerminalResizeRequest resize{
+		.operationId = MakeOperation(7),
+		.target = instance->Snapshot().Coordinate(),
+		.size = { static_cast<std::uint16_t>(pane->Model()->Columns() / 2),
+		static_cast<std::uint16_t>(pane->Model()->RowCount()) } };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime->Resize(resize).code);
 	const auto drained = runtime->DrainOutput(instanceId);
-	pane->ApplyScrollbackChange(drained.scrollbackChange);
+	pane->ApplyScrollbackChange(drained.ScrollbackChange());
 	const auto after = PaneTopText(*pane);
 	ASSERT_FALSE(after.empty());
 	EXPECT_EQ(topText.substr(0, after.size()), after);
 	tool.Close();
 	runtime->BeginClose();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 // T1c / D1(c): two resizes plus output drained at once must apply each
@@ -4223,12 +4505,11 @@ TEST(TerminalTool, OrderedResizesAndOutputApplyEachStepInOrder)
 	std::string output;
 	for( int line = 0; line < 80; ++line )
 		output += "L" + std::to_string(line) + " filler text padding to one hundred columns of width filler text filler text filler\r\n";
-	harness.scriptedOutput = output;
+	harness.SetOutput(output);
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 800, 400 }, 96);
@@ -4238,7 +4519,7 @@ TEST(TerminalTool, OrderedResizesAndOutputApplyEachStepInOrder)
 	const auto tabId = *tool.ActiveTerminalId();
 	auto* pane = tool.RendererForTab(tabId);
 	ASSERT_NE(nullptr, pane);
-	const auto instanceId = tool.TerminalProjectionSnapshot().front().instanceId;
+	const auto instanceId = tool.TerminalProjectionSnapshot().front().InstanceId();
 	ASSERT_TRUE(instanceId.IsValid());
 	ASSERT_TRUE(WaitUntil([&] {
 		PumpToolMessages(tool.GetHwnd());
@@ -4257,28 +4538,28 @@ TEST(TerminalTool, OrderedResizesAndOutputApplyEachStepInOrder)
 	ASSERT_TRUE(instance != nullptr);
 	const auto columns = pane->Model()->Columns();
 	const auto rows = pane->Model()->RowCount();
-	terminal::TerminalResizeRequest first;
-	first.operationId = MakeOperation(8);
-	first.target = instance->Snapshot().coordinate;
-	first.size = { static_cast<std::uint16_t>(columns / 2), static_cast<std::uint16_t>(rows) };
+	const terminal::TerminalResizeRequest first{
+		.operationId = MakeOperation(8),
+		.target = instance->Snapshot().Coordinate(),
+		.size = { static_cast<std::uint16_t>(columns / 2), static_cast<std::uint16_t>(rows) } };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime->Resize(first).code);
-	terminal::TerminalResizeRequest second;
-	second.operationId = MakeOperation(9);
-	second.target = instance->Snapshot().coordinate;
-	second.size = { static_cast<std::uint16_t>(columns / 4), static_cast<std::uint16_t>(rows) };
+	const terminal::TerminalResizeRequest second{
+		.operationId = MakeOperation(9),
+		.target = instance->Snapshot().Coordinate(),
+		.size = { static_cast<std::uint16_t>(columns / 4), static_cast<std::uint16_t>(rows) } };
 	ASSERT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded, runtime->Resize(second).code);
 	// More output lands between the resize and the drain.
 	auto* model = runtime->Model(instanceId);
 	ASSERT_NE(nullptr, model);
 	ModelPrint(*model, U"post-resize output line\r\n");
 	const auto drained = runtime->DrainOutput(instanceId);
-	pane->ApplyScrollbackChange(drained.scrollbackChange);
+	pane->ApplyScrollbackChange(drained.ScrollbackChange());
 	const auto after = PaneTopText(*pane);
 	ASSERT_FALSE(after.empty());
 	EXPECT_EQ(topText.substr(0, after.size()), after);
 	tool.Close();
 	runtime->BeginClose();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 // Phase 18 item 4: a layout change altering rows AND columns at once,
@@ -4291,12 +4572,11 @@ TEST(TerminalTool, PaneRowsAndColumnsShrinkKeepsTheScrolledTopAndSelection)
 	std::string output;
 	for( int line = 0; line < 80; ++line )
 		output += "L" + std::to_string(line) + " filler text padding to one hundred columns of width filler text filler text filler\r\n";
-	harness.scriptedOutput = output;
+	harness.SetOutput(output);
 	const auto runtime = SharedRuntime(harness);
-	auto dependencies = harness.Dependencies();
-	dependencies.runtimeService = runtime;
-	const HWND parent = CreateHiddenParentWindow();
-	ASSERT_NE(nullptr, parent);
+	terminal::TerminalTabManagerDependencies dependencies{ runtime, {} };
+	auto parent = CreateHiddenParentWindow();
+	ASSERT_TRUE(parent);
 	terminal::CTerminalTool tool(std::move(dependencies));
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 800, 400 }, 96);
@@ -4333,7 +4613,7 @@ TEST(TerminalTool, PaneRowsAndColumnsShrinkKeepsTheScrolledTopAndSelection)
 	EXPECT_EQ(selected, pane->SelectedText());
 	tool.Close();
 	runtime->BeginClose();
-	::DestroyWindow(parent);
+	parent.reset(nullptr);
 }
 
 } // namespace

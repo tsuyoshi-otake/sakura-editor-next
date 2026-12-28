@@ -17,9 +17,9 @@
 CRecentReplace::CRecentReplace()
 {
 	Create(
-		GetShareData()->m_sSearchKeywords.m_aReplaceKeys.dataPtr(),
-		GetShareData()->m_sSearchKeywords.m_aReplaceKeys.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sSearchKeywords.m_aReplaceKeys._GetSizeRef(),
+		GetShareData()->SearchHistory().m_aReplaceKeys.dataPtr(),
+		GetShareData()->SearchHistory().m_aReplaceKeys.dataPtr()->GetBufferCount(),
+		&GetShareData()->SearchHistory().m_aReplaceKeys._GetSizeRef(),
 		nullptr,
 		MAX_REPLACEKEY,
 		nullptr
@@ -62,7 +62,7 @@ int CRecentReplace::CompareItem( const CReplaceString* p1, LPCWSTR p2 ) const
 
 void CRecentReplace::CopyItem( CReplaceString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentReplace::ValidateReceiveType( LPCWSTR p ) const

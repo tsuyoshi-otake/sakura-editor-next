@@ -7,22 +7,23 @@
 #include "StdAfx.h"
 
 #include "workbench/editor/persistence/WorkingCopyPersistenceCodec.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <sakura/storage/StorageTypes.h>
 
 #include <picojson/picojson.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <iomanip>
 #include <limits>
-#include <set>
-#include <sstream>
+#include <numeric>
 #include <utility>
 
 namespace workbench::editor::persistence {
 namespace {
 
+using platform::foundation::CallbackBoundary;
 using JsonArray = picojson::array;
 using JsonObject = picojson::object;
 using JsonValue = picojson::value;
@@ -72,6 +73,19 @@ bool IsValidUtf8(std::string_view value, bool allowEmpty, std::size_t maximum) n
 	return true;
 }
 
+// A failed transformation must never publish a partial record. The empty
+// result already carries its encode/decode failure status, even if allocating
+// the path-free diagnostic also fails.
+template<class Result, class Transform>
+Result TransformRecord(const char* diagnostic, Transform&& transform) noexcept
+{
+	return CallbackBoundary::Invoke(transform, [diagnostic]() noexcept {
+		std::string message;
+		if (!CallbackBoundary::Try([&] { message = diagnostic; })) return Result{};
+		return Result{ Result{}.status, {}, std::move(message) };
+	});
+}
+
 template <class Result>
 Result EncodeFailure(EWorkingCopyPersistenceCodecStatus status, std::string diagnostic)
 {
@@ -81,7 +95,7 @@ Result EncodeFailure(EWorkingCopyPersistenceCodecStatus status, std::string diag
 template <class Result>
 Result DecodeFailure(EWorkingCopyPersistenceCodecStatus status, std::string diagnostic)
 {
-	return { status, std::nullopt, std::move(diagnostic) };
+	return { status, {}, std::move(diagnostic) };
 }
 
 bool IsValidUtf8Id(std::string_view value, std::size_t maximum = kMaximumWorkingCopyPersistenceIdBytes) noexcept
@@ -92,7 +106,7 @@ bool IsValidUtf8Id(std::string_view value, std::size_t maximum = kMaximumWorking
 
 bool IsKnownInputType(std::string_view typeId) noexcept
 {
-	return typeId == CWorkingCopyPersistenceCodec::kTextInputTypeId;
+	return typeId == kWorkingCopyTextInputTypeId;
 }
 
 const char* EncodingText(EWorkingCopyTextEncoding value) noexcept
@@ -139,7 +153,7 @@ std::optional<EWorkingCopyEol> ParseEol(std::string_view value) noexcept
 	return std::nullopt;
 }
 
-const JsonValue* Find(const JsonObject& object, std::string_view key) noexcept
+const JsonValue* Find(const JsonObject& object, std::string_view key)
 {
 	const auto found = object.find(std::string(key));
 	return found == object.end() ? nullptr : &found->second;
@@ -150,8 +164,10 @@ bool ReadRequiredString(const JsonObject& object, std::string_view key, std::str
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || !field->is<std::string>()) return false;
-	value = field->get<std::string>();
-	return IsValidUtf8Id(value, maximum);
+	const auto& text = field->get<std::string>();
+	if (!IsValidUtf8Id(text, maximum)) return false;
+	value = text;
+	return true;
 }
 
 bool ReadRequiredUtf8String(const JsonObject& object, std::string_view key, std::string& value,
@@ -159,11 +175,13 @@ bool ReadRequiredUtf8String(const JsonObject& object, std::string_view key, std:
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || !field->is<std::string>()) return false;
-	value = field->get<std::string>();
-	return IsValidUtf8(value, true, maximum);
+	const auto& text = field->get<std::string>();
+	if (!IsValidUtf8(text, true, maximum)) return false;
+	value = text;
+	return true;
 }
 
-bool ReadRequiredBoolean(const JsonObject& object, std::string_view key, bool& value) noexcept
+bool ReadRequiredBoolean(const JsonObject& object, std::string_view key, bool& value)
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || !field->is<bool>()) return false;
@@ -171,10 +189,10 @@ bool ReadRequiredBoolean(const JsonObject& object, std::string_view key, bool& v
 	return true;
 }
 
-bool ReadUnsigned(const JsonValue& field, std::uint64_t& value) noexcept
+// Only the bounded arithmetic conversion is non-throwing. JSON access
+// belongs to the record transformation, which owns parse and type errors.
+bool ConvertGeneration(double number, std::uint64_t& value) noexcept
 {
-	if (!field.is<double>()) return false;
-	const auto number = field.get<double>();
 	if (!std::isfinite(number) || number < 0.0
 		|| number > static_cast<double>(kMaximumWorkingCopyPersistenceGeneration)
 		|| std::floor(number) != number) {
@@ -184,13 +202,13 @@ bool ReadUnsigned(const JsonValue& field, std::uint64_t& value) noexcept
 	return true;
 }
 
-bool ReadRequiredUnsigned(const JsonObject& object, std::string_view key, std::uint64_t& value) noexcept
+bool ReadRequiredUnsigned(const JsonObject& object, std::string_view key, std::uint64_t& value)
 {
 	const auto* field = Find(object, key);
-	return field != nullptr && ReadUnsigned(*field, value);
+	return field && field->is<double>() && ConvertGeneration(field->get<double>(), value);
 }
 
-bool ReadRequiredUInt32(const JsonObject& object, std::string_view key, std::uint32_t& value) noexcept
+bool ReadRequiredUInt32(const JsonObject& object, std::string_view key, std::uint32_t& value)
 {
 	std::uint64_t raw = 0;
 	if (!ReadRequiredUnsigned(object, key, raw) || raw > (std::numeric_limits<std::uint32_t>::max)()) return false;
@@ -198,7 +216,7 @@ bool ReadRequiredUInt32(const JsonObject& object, std::string_view key, std::uin
 	return true;
 }
 
-bool ReadOptionalUnsigned(const JsonObject& object, std::string_view key, std::optional<std::uint64_t>& value) noexcept
+bool ReadOptionalUnsigned(const JsonObject& object, std::string_view key, std::optional<std::uint64_t>& value)
 {
 	const auto* field = Find(object, key);
 	if (field == nullptr || field->is<picojson::null>()) {
@@ -206,7 +224,7 @@ bool ReadOptionalUnsigned(const JsonObject& object, std::string_view key, std::o
 		return true;
 	}
 	std::uint64_t result = 0;
-	if (!ReadUnsigned(*field, result)) return false;
+	if (!field->is<double>() || !ConvertGeneration(field->get<double>(), result)) return false;
 	value = result;
 	return true;
 }
@@ -261,24 +279,24 @@ bool ParseRoot(std::string_view payload, JsonObject& root)
 	auto position = picojson::parse(rootValue, payload.begin(), payload.end(), &parseError);
 	while (position != payload.end() && IsJsonWhitespace(*position)) ++position;
 	if (!parseError.empty() || position != payload.end() || !rootValue.is<JsonObject>()) return false;
-	root = rootValue.get<JsonObject>();
+	root = std::move(rootValue.get<JsonObject>());
 	return true;
 }
 
 JsonObject EncodeScope(const WorkingCopyPersistenceScope& scope)
 {
 	JsonObject result;
-	result["profileId"] = JsonValue(scope.profileId);
-	if (scope.workspaceId) result["workspaceId"] = JsonValue(*scope.workspaceId);
+	result["profileId"] = JsonValue(scope.ProfileId());
+	if (scope.WorkspaceId()) result["workspaceId"] = JsonValue(*scope.WorkspaceId());
 	return result;
 }
 
 JsonObject EncodeIdentity(const WorkingCopyPersistenceIdentity& identity)
 {
 	JsonObject result;
-	if (identity.canonicalResource) result["resource"] = JsonValue(*identity.canonicalResource);
-	if (identity.opaqueId) result["opaqueId"] = JsonValue(*identity.opaqueId);
-	result["typeId"] = JsonValue(identity.typeId);
+	if (identity.CanonicalResource()) result["resource"] = JsonValue(*identity.CanonicalResource());
+	if (identity.OpaqueId()) result["opaqueId"] = JsonValue(*identity.OpaqueId());
+	result["typeId"] = JsonValue(identity.TypeId());
 	return result;
 }
 
@@ -286,27 +304,48 @@ bool ReadScope(const JsonValue* field, WorkingCopyPersistenceScope& scope)
 {
 	if (field == nullptr || !field->is<JsonObject>()) return false;
 	const auto& object = field->get<JsonObject>();
-	return ReadRequiredString(object, "profileId", scope.profileId)
-		&& ReadOptionalString(object, "workspaceId", scope.workspaceId) && scope.IsValid();
+	std::string profile;
+	std::optional<std::string> workspace;
+	if (!ReadRequiredString(object, "profileId", profile)
+		|| !ReadOptionalString(object, "workspaceId", workspace)) return false;
+	WorkingCopyPersistenceScope decoded(std::move(profile), std::move(workspace));
+	if (!decoded.IsValid()) return false;
+	scope = std::move(decoded);
+	return true;
 }
 
 bool ReadIdentity(const JsonValue* field, WorkingCopyPersistenceIdentity& identity)
 {
 	if (field == nullptr || !field->is<JsonObject>()) return false;
 	const auto& object = field->get<JsonObject>();
-	return ReadRequiredString(object, "typeId", identity.typeId)
-		&& ReadOptionalString(object, "resource", identity.canonicalResource, kMaximumWorkingCopyPersistenceResourceBytes)
-		&& ReadOptionalString(object, "opaqueId", identity.opaqueId)
-		&& identity.IsValid();
+	std::string type;
+	std::optional<std::string> resource;
+	std::optional<std::string> opaque;
+	if (!ReadRequiredString(object, "typeId", type)
+		|| !ReadOptionalString(object, "resource", resource, kMaximumWorkingCopyPersistenceResourceBytes)
+		|| !ReadOptionalString(object, "opaqueId", opaque)) return false;
+	WorkingCopyPersistenceIdentity decoded(std::move(type), std::move(resource), std::move(opaque));
+	if (!decoded.IsValid()) return false;
+	identity = std::move(decoded);
+	return true;
 }
 
-bool HasUniqueInputIds(const std::vector<EditorSessionInputDescriptor>& inputs)
+bool HasUniqueInputIds(const std::vector<EditorSessionInputDescriptor>& inputs) noexcept
 {
-	std::set<std::string, std::less<>> ids;
-	for (const auto& input : inputs) {
-		if (!input.IsValid() || !ids.emplace(input.inputId).second) return false;
-	}
-	return true;
+	if (inputs.size() < 2) return true;
+	if (inputs.size() > kMaximumEditorSessionInputs) return false;
+	// Sort bounded indices instead of allocating a tree of copied input IDs
+	// inside the no-throw manifest validator. Persisted order stays intact.
+	static_assert(kMaximumEditorSessionInputs <= (std::numeric_limits<std::uint16_t>::max)());
+	std::array<std::uint16_t, kMaximumEditorSessionInputs> indices;
+	const auto end = indices.begin() + static_cast<std::ptrdiff_t>(inputs.size());
+	std::iota(indices.begin(), end, std::uint16_t{ 0 });
+	std::sort(indices.begin(), end, [&inputs](auto left, auto right) {
+		return inputs[left].inputId < inputs[right].inputId;
+	});
+	return std::adjacent_find(indices.begin(), end, [&inputs](auto left, auto right) {
+		return inputs[left].inputId == inputs[right].inputId;
+	}) == end;
 }
 
 bool IsChecksumText(std::string_view value) noexcept
@@ -315,6 +354,36 @@ bool IsChecksumText(std::string_view value) noexcept
 	return std::all_of(value.begin(), value.end(), [](char character) {
 		return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
 	});
+}
+
+std::array<char, 16> ChecksumDigits(std::string_view content) noexcept
+{
+	std::uint64_t value = UINT64_C(14695981039346656037);
+	for (const unsigned char byte : content) {
+		value ^= byte;
+		value *= UINT64_C(1099511628211);
+	}
+	std::array<char, 16> result{};
+	constexpr char kHex[] = "0123456789abcdef";
+	for (std::size_t index = 0; index < result.size(); ++index) {
+		const auto shift = static_cast<unsigned>((15 - index) * 4);
+		result[index] = kHex[(value >> shift) & 0x0fU];
+	}
+	return result;
+}
+
+bool MatchesChecksum(const WorkingCopyBackup& backup) noexcept
+{
+	const auto digits = ChecksumDigits(backup.content);
+	return backup.checksum == std::string_view(digits.data(), digits.size());
+}
+
+bool ValidBackupMetadata(const WorkingCopyBackup& backup) noexcept
+{
+	return backup.scope.IsValid() && backup.identity.IsValid() && backup.dirty
+		&& backup.generation != 0 && backup.generation <= kMaximumWorkingCopyPersistenceGeneration
+		&& backup.contentVersion != 0 && backup.contentVersion <= kMaximumWorkingCopyPersistenceGeneration
+		&& *EncodingText(backup.encoding) != '\0' && *EolText(backup.eol) != '\0' && IsChecksumText(backup.checksum);
 }
 
 } // namespace
@@ -327,23 +396,21 @@ bool IsValidWorkingCopyPersistenceUtf8(
 
 bool WorkingCopyPersistenceScope::IsValid() const noexcept
 {
-	return IsValidUtf8Id(profileId) && (!workspaceId || IsValidUtf8Id(*workspaceId));
+	return IsValidUtf8Id(m_profile) && (!m_workspace || IsValidUtf8Id(*m_workspace));
 }
 
 bool WorkingCopyPersistenceIdentity::IsValid() const noexcept
 {
-	return IsValidUtf8Id(typeId) && (canonicalResource.has_value() != opaqueId.has_value())
-		&& (!canonicalResource || IsValidUtf8Id(*canonicalResource, kMaximumWorkingCopyPersistenceResourceBytes))
-		&& (!opaqueId || IsValidUtf8Id(*opaqueId));
+	return IsValidUtf8Id(m_type) && (m_resource.has_value() != m_opaque.has_value())
+		&& (!m_resource || IsValidUtf8Id(*m_resource, kMaximumWorkingCopyPersistenceResourceBytes))
+		&& (!m_opaque || IsValidUtf8Id(*m_opaque));
 }
 
 bool WorkingCopyBackup::IsValid() const noexcept
 {
-	return scope.IsValid() && identity.IsValid() && dirty && generation != 0 && generation <= kMaximumWorkingCopyPersistenceGeneration
-		&& contentVersion != 0 && contentVersion <= kMaximumWorkingCopyPersistenceGeneration
-		&& *EncodingText(encoding) != '\0' && *EolText(eol) != '\0' && IsChecksumText(checksum)
+	return ValidBackupMetadata(*this)
 		&& IsValidUtf8(content, true, kMaximumWorkingCopyPersistenceContentBytes)
-		&& checksum == CWorkingCopyPersistenceCodec::ComputeContentChecksum(content);
+		&& MatchesChecksum(*this);
 }
 
 bool EditorSessionInputDescriptor::IsValid() const noexcept
@@ -356,8 +423,9 @@ bool EditorSessionInputDescriptor::IsValid() const noexcept
 bool EditorSessionManifest::IsValid() const noexcept
 {
 	if (!scope.IsValid() || generation == 0 || generation > kMaximumWorkingCopyPersistenceGeneration || !IsValidUtf8Id(logicalGroupId)
-		|| inputs.size() > kMaximumEditorSessionInputs || !HasUniqueInputIds(inputs)
-		|| !std::ranges::all_of(inputs, [](const EditorSessionInputDescriptor& input) { return input.IsValid(); })) return false;
+		|| inputs.size() > kMaximumEditorSessionInputs
+		|| !std::ranges::all_of(inputs, [](const EditorSessionInputDescriptor& input) { return input.IsValid(); })
+		|| !HasUniqueInputIds(inputs)) return false;
 	if (!activeInputId) return true;
 	return IsValidUtf8Id(*activeInputId) && std::ranges::any_of(inputs,
 		[this](const EditorSessionInputDescriptor& input) { return input.inputId == *activeInputId; });
@@ -365,27 +433,14 @@ bool EditorSessionManifest::IsValid() const noexcept
 
 std::string CWorkingCopyPersistenceCodec::ComputeContentChecksum(std::string_view content) noexcept
 {
-	try {
-		std::uint64_t value = UINT64_C(14695981039346656037);
-		for (const unsigned char byte : content) {
-			value ^= byte;
-			value *= UINT64_C(1099511628211);
-		}
-		char result[17]{};
-		constexpr char kHex[] = "0123456789abcdef";
-		for (std::size_t index = 0; index < 16; ++index) {
-			const auto shift = static_cast<unsigned>((15 - index) * 4);
-			result[index] = kHex[(value >> shift) & 0x0fU];
-		}
-		return std::string(result, 16);
-	} catch (...) {
-		return {};
-	}
+	const auto digits = ChecksumDigits(content);
+	return CallbackBoundary::Invoke([&] { return std::string(digits.data(), digits.size()); },
+		[]() noexcept { return std::string{}; });
 }
 
 WorkingCopyBackupEncodeResult CWorkingCopyPersistenceCodec::EncodeBackup(const WorkingCopyBackup& backup) noexcept
 {
-	try {
+	return TransformRecord<WorkingCopyBackupEncodeResult>("working-copy backup encoding failed", [&]() -> WorkingCopyBackupEncodeResult {
 		if (!backup.IsValid()) return EncodeFailure<WorkingCopyBackupEncodeResult>(
 			EWorkingCopyPersistenceCodecStatus::InvalidRecord, "working-copy backup validation failed");
 		JsonObject root;
@@ -403,15 +458,18 @@ WorkingCopyBackupEncodeResult CWorkingCopyPersistenceCodec::EncodeBackup(const W
 		if (payload.size() > kMaximumPayloadBytes) return EncodeFailure<WorkingCopyBackupEncodeResult>(
 			EWorkingCopyPersistenceCodecStatus::PayloadTooLarge, "working-copy backup exceeds the persistence payload limit");
 		return { EWorkingCopyPersistenceCodecStatus::Succeeded, std::move(payload), {} };
-	} catch (...) {
-		return EncodeFailure<WorkingCopyBackupEncodeResult>(
-			EWorkingCopyPersistenceCodecStatus::InvalidRecord, "working-copy backup encoding failed");
-	}
+	});
 }
 
-WorkingCopyBackupDecodeResult CWorkingCopyPersistenceCodec::DecodeBackup(std::string_view payload) noexcept
-{
-	try {
+namespace {
+
+// Keep the parsed content and candidate backup inside the same operation
+// until both checksum and metadata validation have succeeded.
+struct WorkingCopyBackupReader final {
+	const std::string_view payload;
+
+	[[nodiscard]] WorkingCopyBackupDecodeResult operator()() const
+	{
 		if (payload.size() > kMaximumPayloadBytes) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::PayloadTooLarge, "working-copy backup exceeds the persistence payload limit");
 		JsonObject root;
@@ -423,42 +481,49 @@ WorkingCopyBackupDecodeResult CWorkingCopyPersistenceCodec::DecodeBackup(std::st
 		if (version != kWorkingCopyBackupFormatVersion) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::UnsupportedSchema, "working-copy backup format version is unsupported");
 
-		WorkingCopyBackup backup;
-		std::string encoding;
-		std::string eol;
-		if (!ReadScope(Find(root, "scope"), backup.scope) || !ReadIdentity(Find(root, "identity"), backup.identity)
-			|| !ReadRequiredUnsigned(root, "generation", backup.generation)
-			|| !ReadRequiredUnsigned(root, "contentVersion", backup.contentVersion)
-			|| !ReadRequiredString(root, "checksum", backup.checksum, 16)
+		WorkingCopyPersistenceScope scope;
+		WorkingCopyPersistenceIdentity identity;
+		std::uint64_t generation{}, contentVersion{};
+		std::string checksum, encoding, eol;
+		bool dirty{};
+		if (!ReadScope(Find(root, "scope"), scope) || !ReadIdentity(Find(root, "identity"), identity)
+			|| !ReadRequiredUnsigned(root, "generation", generation)
+			|| !ReadRequiredUnsigned(root, "contentVersion", contentVersion)
+			|| !ReadRequiredString(root, "checksum", checksum, 16)
 			|| !ReadRequiredString(root, "encoding", encoding, 32)
 			|| !ReadRequiredString(root, "eol", eol, 32)
-			|| !ReadRequiredBoolean(root, "dirty", backup.dirty)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
+			|| !ReadRequiredBoolean(root, "dirty", dirty)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 				EWorkingCopyPersistenceCodecStatus::CorruptPayload, "working-copy backup metadata is invalid");
 		const auto* content = Find(root, "content");
 		if (content == nullptr || !content->is<std::string>()
 			|| !IsValidUtf8(content->get<std::string>(), true, kMaximumWorkingCopyPersistenceContentBytes)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 				EWorkingCopyPersistenceCodecStatus::CorruptPayload, "working-copy backup content is invalid");
-		backup.content = content->get<std::string>();
 		const auto parsedEncoding = ParseEncoding(encoding);
 		const auto parsedEol = ParseEol(eol);
-		if (!parsedEncoding || !parsedEol || !IsChecksumText(backup.checksum)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
+		if (!parsedEncoding || !parsedEol || !IsChecksumText(checksum)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::CorruptPayload, "working-copy backup text metadata is invalid");
-		backup.encoding = *parsedEncoding;
-		backup.eol = *parsedEol;
-		if (backup.checksum != ComputeContentChecksum(backup.content)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
+		// One immutable allocation is retained through load, adoption and Commit.
+		auto backup = std::make_shared<const WorkingCopyBackup>(std::move(scope), std::move(identity),
+			generation, contentVersion, std::move(checksum), *parsedEncoding, *parsedEol, dirty, content->get<std::string>());
+		if (!MatchesChecksum(*backup)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::ChecksumMismatch, "working-copy backup checksum does not match content");
-		if (!backup.IsValid()) return DecodeFailure<WorkingCopyBackupDecodeResult>(
+		if (!ValidBackupMetadata(*backup)) return DecodeFailure<WorkingCopyBackupDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::CorruptPayload, "working-copy backup record is invalid");
 		return { EWorkingCopyPersistenceCodecStatus::Succeeded, std::move(backup), {} };
-	} catch (...) {
-		return DecodeFailure<WorkingCopyBackupDecodeResult>(
-			EWorkingCopyPersistenceCodecStatus::CorruptPayload, "working-copy backup decoding failed");
 	}
+};
+
+} // namespace
+
+WorkingCopyBackupDecodeResult CWorkingCopyPersistenceCodec::DecodeBackup(std::string_view payload) noexcept
+{
+	return TransformRecord<WorkingCopyBackupDecodeResult>(
+		"working-copy backup decoding failed", WorkingCopyBackupReader{ payload });
 }
 
 EditorSessionManifestEncodeResult CWorkingCopyPersistenceCodec::EncodeSession(const EditorSessionManifest& manifest) noexcept
 {
-	try {
+	return TransformRecord<EditorSessionManifestEncodeResult>("editor session manifest encoding failed", [&]() -> EditorSessionManifestEncodeResult {
 		if (!manifest.IsValid()) return EncodeFailure<EditorSessionManifestEncodeResult>(
 			EWorkingCopyPersistenceCodecStatus::InvalidRecord, "editor session manifest validation failed");
 		JsonArray inputs;
@@ -486,15 +551,18 @@ EditorSessionManifestEncodeResult CWorkingCopyPersistenceCodec::EncodeSession(co
 		if (payload.size() > kMaximumPayloadBytes) return EncodeFailure<EditorSessionManifestEncodeResult>(
 			EWorkingCopyPersistenceCodecStatus::PayloadTooLarge, "editor session manifest exceeds the persistence payload limit");
 		return { EWorkingCopyPersistenceCodecStatus::Succeeded, std::move(payload), {} };
-	} catch (...) {
-		return EncodeFailure<EditorSessionManifestEncodeResult>(
-			EWorkingCopyPersistenceCodecStatus::InvalidRecord, "editor session manifest encoding failed");
-	}
+	});
 }
 
-EditorSessionManifestDecodeResult CWorkingCopyPersistenceCodec::DecodeSession(std::string_view payload) noexcept
-{
-	try {
+namespace {
+
+// Accumulate inputs only inside this operation. An exception unwinds the
+// entire candidate before TransformRecord supplies the failed result.
+struct EditorSessionManifestReader final {
+	const std::string_view payload;
+
+	[[nodiscard]] EditorSessionManifestDecodeResult operator()() const
+	{
 		if (payload.size() > kMaximumPayloadBytes) return DecodeFailure<EditorSessionManifestDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::PayloadTooLarge, "editor session manifest exceeds the persistence payload limit");
 		JsonObject root;
@@ -510,35 +578,51 @@ EditorSessionManifestDecodeResult CWorkingCopyPersistenceCodec::DecodeSession(st
 			|| inputsValue->get<JsonArray>().size() > kMaximumEditorSessionInputs) return DecodeFailure<EditorSessionManifestDecodeResult>(
 				EWorkingCopyPersistenceCodecStatus::CorruptPayload, "editor session input collection is invalid");
 
-		EditorSessionManifest manifest;
-		if (!ReadScope(Find(root, "scope"), manifest.scope)
-			|| !ReadRequiredUnsigned(root, "generation", manifest.generation)
-			|| !ReadRequiredString(root, "logicalGroupId", manifest.logicalGroupId)
-			|| !ReadOptionalString(root, "activeInputId", manifest.activeInputId)) return DecodeFailure<EditorSessionManifestDecodeResult>(
+		WorkingCopyPersistenceScope scope;
+		std::uint64_t generation{};
+		std::string group;
+		std::optional<std::string> active;
+		if (!ReadScope(Find(root, "scope"), scope)
+			|| !ReadRequiredUnsigned(root, "generation", generation)
+			|| !ReadRequiredString(root, "logicalGroupId", group)
+			|| !ReadOptionalString(root, "activeInputId", active)) return DecodeFailure<EditorSessionManifestDecodeResult>(
 				EWorkingCopyPersistenceCodecStatus::CorruptPayload, "editor session manifest metadata is invalid");
+		std::vector<EditorSessionInputDescriptor> inputs;
+		inputs.reserve(inputsValue->get<JsonArray>().size());
 		for (const auto& value : inputsValue->get<JsonArray>()) {
 			if (!value.is<JsonObject>()) return DecodeFailure<EditorSessionManifestDecodeResult>(
 				EWorkingCopyPersistenceCodecStatus::CorruptPayload, "editor session input is invalid");
 			const auto& object = value.get<JsonObject>();
-			EditorSessionInputDescriptor input;
-			if (!ReadRequiredString(object, "inputId", input.inputId)
-				|| !ReadRequiredString(object, "inputTypeId", input.inputTypeId)
-				|| !ReadIdentity(Find(object, "identity"), input.workingCopyIdentity)
-				|| !ReadRequiredUInt32(object, "stateVersion", input.stateVersion)
-				|| !ReadRequiredUtf8String(object, "state", input.state, kMaximumEditorSessionUntypedStateBytes)
-				|| !ReadOptionalUnsigned(object, "backupGeneration", input.backupGeneration)) return DecodeFailure<EditorSessionManifestDecodeResult>(
+			std::string id, type, state;
+			WorkingCopyPersistenceIdentity identity;
+			std::uint32_t stateVersion{};
+			std::optional<std::uint64_t> backupGeneration;
+			if (!ReadRequiredString(object, "inputId", id)
+				|| !ReadRequiredString(object, "inputTypeId", type)
+				|| !ReadIdentity(Find(object, "identity"), identity)
+				|| !ReadRequiredUInt32(object, "stateVersion", stateVersion)
+				|| !ReadRequiredUtf8String(object, "state", state, kMaximumEditorSessionUntypedStateBytes)
+				|| !ReadOptionalUnsigned(object, "backupGeneration", backupGeneration)) return DecodeFailure<EditorSessionManifestDecodeResult>(
 					EWorkingCopyPersistenceCodecStatus::CorruptPayload, "editor session input metadata is invalid");
-			if (!IsKnownInputType(input.inputTypeId)) return DecodeFailure<EditorSessionManifestDecodeResult>(
+			if (!IsKnownInputType(type)) return DecodeFailure<EditorSessionManifestDecodeResult>(
 				EWorkingCopyPersistenceCodecStatus::UnknownInputType, "editor session input type is not registered");
-			manifest.inputs.emplace_back(std::move(input));
+			inputs.emplace_back(std::move(id), std::move(type), std::move(identity), stateVersion,
+				std::move(state), backupGeneration);
 		}
-		if (!manifest.IsValid()) return DecodeFailure<EditorSessionManifestDecodeResult>(
+		auto manifest = std::make_shared<const EditorSessionManifest>(std::move(scope), generation,
+			std::move(group), std::move(active), std::move(inputs));
+		if (!manifest->IsValid()) return DecodeFailure<EditorSessionManifestDecodeResult>(
 			EWorkingCopyPersistenceCodecStatus::CorruptPayload, "editor session manifest record is invalid");
 		return { EWorkingCopyPersistenceCodecStatus::Succeeded, std::move(manifest), {} };
-	} catch (...) {
-		return DecodeFailure<EditorSessionManifestDecodeResult>(
-			EWorkingCopyPersistenceCodecStatus::CorruptPayload, "editor session manifest decoding failed");
 	}
+};
+
+} // namespace
+
+EditorSessionManifestDecodeResult CWorkingCopyPersistenceCodec::DecodeSession(std::string_view payload) noexcept
+{
+	return TransformRecord<EditorSessionManifestDecodeResult>(
+		"editor session manifest decoding failed", EditorSessionManifestReader{ payload });
 }
 
 } // namespace workbench::editor::persistence

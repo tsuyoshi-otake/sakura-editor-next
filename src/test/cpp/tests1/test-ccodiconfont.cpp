@@ -8,6 +8,7 @@
 #include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/CodiconGlyphTable.h"
 
+#include <algorithm>
 #include <string>
 
 // 実 VS Code は codicon.ttf を丸ごと同梱し、`$(name)` をその 1 書体のグリフとして描く。
@@ -97,10 +98,8 @@ TEST(CCodiconFont, EveryTableEntryHasARealGlyphInTheRegisteredFont)
 {
 	const auto& font = CCodiconFont::Instance();
 	ASSERT_TRUE(font.IsAvailable());
-	std::size_t missing = 0;
-	for (const auto& entry : kCodiconGlyphs) {
-		if (!HasRealGlyph(font.FaceName(), entry.character)) ++missing;
-	}
+	const auto missing = std::ranges::count_if(kCodiconGlyphs,
+		[&font](const auto& item) { return !HasRealGlyph(font.FaceName(), item.character); });
 	EXPECT_EQ(0u, missing) << missing << " of " << std::size(kCodiconGlyphs)
 		<< " codicon names resolve to .notdef in the embedded font";
 }

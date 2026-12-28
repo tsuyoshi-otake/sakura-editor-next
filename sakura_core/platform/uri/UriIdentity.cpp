@@ -10,6 +10,8 @@
 #include "UnicodeLowercase.h"
 
 #include <algorithm>
+#include <utility>
+#include <variant>
 
 namespace platform::uri {
 namespace {
@@ -55,12 +57,9 @@ bool IsValidUtf16(std::wstring_view value) noexcept
 
 bool HasControlCharacter(std::wstring_view value) noexcept
 {
-	for (const wchar_t character : value) {
-		if (character <= 0x1f || character == 0x7f) {
-			return true;
-		}
-	}
-	return false;
+	return std::any_of(value.begin(), value.end(), [](wchar_t character) {
+		return character <= 0x1f || character == 0x7f;
+	});
 }
 
 bool ValidateScheme(std::wstring_view scheme) noexcept
@@ -68,12 +67,7 @@ bool ValidateScheme(std::wstring_view scheme) noexcept
 	if (scheme.empty() || !IsAsciiAlpha(scheme.front())) {
 		return false;
 	}
-	for (const wchar_t character : scheme) {
-		if (!IsSchemeCharacter(character)) {
-			return false;
-		}
-	}
-	return true;
+	return std::all_of(scheme.begin(), scheme.end(), IsSchemeCharacter);
 }
 
 bool ValidateComponent(std::wstring_view value) noexcept
@@ -88,12 +82,7 @@ bool IsRawUriCharacterInvalid(wchar_t value) noexcept
 
 bool ContainsInvalidRawUriCharacter(std::wstring_view value) noexcept
 {
-	for (const wchar_t character : value) {
-		if (IsRawUriCharacterInvalid(character)) {
-			return true;
-		}
-	}
-	return false;
+	return std::any_of(value.begin(), value.end(), IsRawUriCharacterInvalid);
 }
 
 int HexValue(wchar_t value) noexcept
@@ -244,17 +233,12 @@ std::wstring EncodeComponent(std::wstring_view input, EUriComponent component)
 	return encoded;
 }
 
-struct DecodedComponentResult {
-	std::optional<std::wstring> value;
-	EUriParseError error = EUriParseError::None;
-
-	explicit operator bool() const noexcept { return value.has_value(); }
-};
+using DecodedComponentResult = std::variant<std::wstring, EUriParseError>;
 
 DecodedComponentResult DecodeRawComponent(std::wstring_view encoded, EUriParseError componentError)
 {
 	if (ContainsInvalidRawUriCharacter(encoded) || !IsValidUtf16(encoded)) {
-		return { std::nullopt, componentError };
+		return componentError;
 	}
 
 	std::wstring decoded;
@@ -268,21 +252,21 @@ DecodedComponentResult DecodeRawComponent(std::wstring_view encoded, EUriParseEr
 		std::string bytes;
 		while (index < encoded.size() && encoded[index] == L'%') {
 			if (index + 2 >= encoded.size()) {
-				return { std::nullopt, EUriParseError::InvalidPercentEncoding };
+				return EUriParseError::InvalidPercentEncoding;
 			}
 			const int high = HexValue(encoded[index + 1]);
 			const int low = HexValue(encoded[index + 2]);
 			if (high < 0 || low < 0) {
-				return { std::nullopt, EUriParseError::InvalidPercentEncoding };
+				return EUriParseError::InvalidPercentEncoding;
 			}
 			bytes.push_back(static_cast<char>((high << 4) | low));
 			index += 3;
 		}
 		if (!DecodeUtf8(bytes, decoded)) {
-			return { std::nullopt, EUriParseError::InvalidUtf8 };
+			return EUriParseError::InvalidUtf8;
 		}
 	}
-	return { std::move(decoded), EUriParseError::None };
+	return decoded;
 }
 
 bool StartsWithCaseInsensitive(std::wstring_view value, std::wstring_view prefix) noexcept
@@ -300,11 +284,7 @@ bool StartsWithCaseInsensitive(std::wstring_view value, std::wstring_view prefix
 
 std::wstring ReplaceSlashWithBackslash(std::wstring value)
 {
-	for (auto& character : value) {
-		if (character == L'/') {
-			character = L'\\';
-		}
-	}
+	std::replace(value.begin(), value.end(), L'/', L'\\');
 	return value;
 }
 
@@ -369,43 +349,43 @@ UriParseResult Uri::FromComponents(
 )
 {
 	if (!ValidateScheme(scheme)) {
-		return { std::nullopt, EUriParseError::InvalidScheme };
+		return UriParseResult(EUriParseError::InvalidScheme);
 	}
 	if (!ValidateComponent(authority)) {
-		return { std::nullopt, EUriParseError::InvalidAuthority };
+		return UriParseResult(EUriParseError::InvalidAuthority);
 	}
 	if (!hasAuthority && !authority.empty()) {
-		return { std::nullopt, EUriParseError::InvalidAuthority };
+		return UriParseResult(EUriParseError::InvalidAuthority);
 	}
 	if (hasAuthority && !path.empty() && path.front() != L'/') {
-		return { std::nullopt, EUriParseError::InvalidPath };
+		return UriParseResult(EUriParseError::InvalidPath);
 	}
 	if (!ValidateComponent(path)) {
-		return { std::nullopt, EUriParseError::InvalidPath };
+		return UriParseResult(EUriParseError::InvalidPath);
 	}
 	if (query && !ValidateComponent(*query)) {
-		return { std::nullopt, EUriParseError::InvalidQuery };
+		return UriParseResult(EUriParseError::InvalidQuery);
 	}
 	if (fragment && !ValidateComponent(*fragment)) {
-		return { std::nullopt, EUriParseError::InvalidFragment };
+		return UriParseResult(EUriParseError::InvalidFragment);
 	}
 	std::transform(scheme.begin(), scheme.end(), scheme.begin(), internal::ToLowerAscii);
-	return { Uri(std::move(scheme), std::move(authority), std::move(path), std::move(query), std::move(fragment), hasAuthority), EUriParseError::None };
+	return UriParseResult(Uri(std::move(scheme), std::move(authority), std::move(path), std::move(query), std::move(fragment), hasAuthority));
 }
 
 UriParseResult Uri::Parse(std::wstring_view text)
 {
 	if (text.empty()) {
-		return { std::nullopt, EUriParseError::EmptyInput };
+		return UriParseResult(EUriParseError::EmptyInput);
 	}
 	const auto schemeEnd = text.find(L':');
 	const auto firstDelimiter = text.find_first_of(L"/?#");
 	if (schemeEnd == std::wstring_view::npos || (firstDelimiter != std::wstring_view::npos && schemeEnd > firstDelimiter)) {
-		return { std::nullopt, EUriParseError::MissingScheme };
+		return UriParseResult(EUriParseError::MissingScheme);
 	}
 	const auto scheme = text.substr(0, schemeEnd);
 	if (!ValidateScheme(scheme)) {
-		return { std::nullopt, EUriParseError::InvalidScheme };
+		return UriParseResult(EUriParseError::InvalidScheme);
 	}
 
 	std::size_t position = schemeEnd + 1;
@@ -417,10 +397,10 @@ UriParseResult Uri::Parse(std::wstring_view text)
 		const auto authorityEnd = text.find_first_of(L"/?#", position);
 		const auto rawAuthority = text.substr(position, authorityEnd == std::wstring_view::npos ? std::wstring_view::npos : authorityEnd - position);
 		auto decodedAuthority = DecodeRawComponent(rawAuthority, EUriParseError::InvalidAuthority);
-		if (!decodedAuthority) {
-			return { std::nullopt, decodedAuthority.error };
+		if (const auto* error = std::get_if<EUriParseError>(&decodedAuthority)) {
+			return UriParseResult(*error);
 		}
-		authority = std::move(*decodedAuthority.value);
+		authority = std::get<std::wstring>(std::move(decodedAuthority));
 		position = authorityEnd == std::wstring_view::npos ? text.size() : authorityEnd;
 	}
 
@@ -432,28 +412,28 @@ UriParseResult Uri::Parse(std::wstring_view text)
 	);
 	std::wstring path;
 	auto decodedPath = DecodeRawComponent(text.substr(position, pathEnd - position), EUriParseError::InvalidPath);
-	if (!decodedPath) {
-		return { std::nullopt, decodedPath.error };
+	if (const auto* error = std::get_if<EUriParseError>(&decodedPath)) {
+		return UriParseResult(*error);
 	}
-	path = std::move(*decodedPath.value);
+	path = std::get<std::wstring>(std::move(decodedPath));
 
 	std::optional<std::wstring> query;
 	if (queryStart != std::wstring_view::npos && (fragmentStart == std::wstring_view::npos || queryStart < fragmentStart)) {
 		const auto queryEnd = fragmentStart == std::wstring_view::npos ? text.size() : fragmentStart;
 		auto decodedQuery = DecodeRawComponent(text.substr(queryStart + 1, queryEnd - queryStart - 1), EUriParseError::InvalidQuery);
-		if (!decodedQuery) {
-			return { std::nullopt, decodedQuery.error };
+		if (const auto* error = std::get_if<EUriParseError>(&decodedQuery)) {
+			return UriParseResult(*error);
 		}
-		query = std::move(*decodedQuery.value);
+		query = std::get<std::wstring>(std::move(decodedQuery));
 	}
 
 	std::optional<std::wstring> fragment;
 	if (fragmentStart != std::wstring_view::npos) {
 		auto decodedFragment = DecodeRawComponent(text.substr(fragmentStart + 1), EUriParseError::InvalidFragment);
-		if (!decodedFragment) {
-			return { std::nullopt, decodedFragment.error };
+		if (const auto* error = std::get_if<EUriParseError>(&decodedFragment)) {
+			return UriParseResult(*error);
 		}
-		fragment = std::move(*decodedFragment.value);
+		fragment = std::get<std::wstring>(std::move(decodedFragment));
 	}
 
 	return FromComponents(std::wstring(scheme), std::move(authority), std::move(path), std::move(query), std::move(fragment), hasAuthority);
@@ -462,12 +442,12 @@ UriParseResult Uri::Parse(std::wstring_view text)
 UriParseResult Uri::FromWindowsPath(std::wstring_view windowsPath)
 {
 	if (windowsPath.empty() || !IsValidUtf16(windowsPath) || HasControlCharacter(windowsPath)) {
-		return { std::nullopt, EUriParseError::InvalidWindowsPath };
+		return UriParseResult(EUriParseError::InvalidWindowsPath);
 	}
 	// Win32 device namespaces are not file resources and must never escape into
 	// the local filesystem provider through an apparently ordinary UNC URI.
 	if (StartsWithCaseInsensitive(windowsPath, L"\\\\.\\")) {
-		return { std::nullopt, EUriParseError::InvalidWindowsPath };
+		return UriParseResult(EUriParseError::InvalidWindowsPath);
 	}
 	if (StartsWithCaseInsensitive(windowsPath, L"\\\\?\\UNC\\")) {
 		windowsPath.remove_prefix(8);
@@ -483,28 +463,20 @@ UriParseResult Uri::FromWindowsPath(std::wstring_view windowsPath)
 		const auto firstSeparator = windowsPath.find_first_of(L"\\/", 2);
 		if (firstSeparator == std::wstring_view::npos || firstSeparator == 2 || firstSeparator + 1 >= windowsPath.size()
 			|| windowsPath[firstSeparator + 1] == L'\\' || windowsPath[firstSeparator + 1] == L'/') {
-			return { std::nullopt, EUriParseError::InvalidWindowsPath };
+			return UriParseResult(EUriParseError::InvalidWindowsPath);
 		}
 		std::wstring authority(windowsPath.substr(2, firstSeparator - 2));
 		std::wstring path(windowsPath.substr(firstSeparator));
-		for (auto& character : path) {
-			if (character == L'\\') {
-				character = L'/';
-			}
-		}
+		std::replace(path.begin(), path.end(), L'\\', L'/');
 		return FromComponents(L"file", std::move(authority), std::move(path), std::nullopt, std::nullopt, true);
 	}
 
 	if (windowsPath.size() < 3 || !IsAsciiAlpha(windowsPath[0]) || windowsPath[1] != L':' || (windowsPath[2] != L'\\' && windowsPath[2] != L'/')) {
-		return { std::nullopt, EUriParseError::InvalidWindowsPath };
+		return UriParseResult(EUriParseError::InvalidWindowsPath);
 	}
 	std::wstring path = L"/";
 	path.append(windowsPath);
-	for (auto& character : path) {
-		if (character == L'\\') {
-			character = L'/';
-		}
-	}
+	std::replace(path.begin(), path.end(), L'\\', L'/');
 	return FromComponents(L"file", L"", std::move(path), std::nullopt, std::nullopt, true);
 }
 
@@ -531,23 +503,23 @@ std::wstring Uri::ToString() const
 Uri::WindowsPathResult Uri::ToWindowsPath() const
 {
 	if (m_scheme != L"file") {
-		return { std::nullopt, EUriWindowsPathError::NotFileUri };
+		return WindowsPathResult(EUriWindowsPathError::NotFileUri);
 	}
 	if (!m_hasAuthority || m_authority.empty() || internal::ToUnicodeLowercase(m_authority) == L"localhost") {
 		if (m_path.size() < 3 || m_path[0] != L'/' || !IsAsciiAlpha(m_path[1]) || m_path[2] != L':') {
-			return { std::nullopt, EUriWindowsPathError::InvalidFileUri };
+			return WindowsPathResult(EUriWindowsPathError::InvalidFileUri);
 		}
 		std::wstring path(m_path.substr(1));
-		return { ReplaceSlashWithBackslash(std::move(path)), EUriWindowsPathError::None };
+		return WindowsPathResult(ReplaceSlashWithBackslash(std::move(path)));
 	}
 	if (m_path.size() < 2 || m_path.front() != L'/' || m_authority.find_first_of(L"\\/#?") != std::wstring::npos) {
-		return { std::nullopt, EUriWindowsPathError::InvalidFileUri };
+		return WindowsPathResult(EUriWindowsPathError::InvalidFileUri);
 	}
 	std::wstring path = L"\\\\";
 	path.append(m_authority);
 	path.push_back(L'\\');
 	path.append(m_path.substr(1));
-	return { ReplaceSlashWithBackslash(std::move(path)), EUriWindowsPathError::None };
+	return WindowsPathResult(ReplaceSlashWithBackslash(std::move(path)));
 }
 
 std::wstring UriIdentityService::MakeComparisonKey(const Uri& uri, ENonFileUriCasePolicy nonFilePolicy)

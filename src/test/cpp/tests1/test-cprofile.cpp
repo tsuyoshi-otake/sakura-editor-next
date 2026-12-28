@@ -6,6 +6,7 @@
 */
 #include "pch.h"
 #include "env/CDataProfile.h"
+#include "cxx/FileHandle.hpp"
 
 #include <Shlwapi.h>
 
@@ -16,6 +17,24 @@
 
 using namespace std::literals::string_literals;
 using namespace std::literals::string_view_literals;
+
+TEST(CProfile, ResourceLinesRespectTheByteLimitAndAnUnterminatedFinalLine)
+{
+	CProfile profile;
+	std::vector<std::wstring> lines;
+	const std::string source = "\xEF\xBB\xBF\n\r\n" + std::string(301, 'a') + "\nend\nignored";
+	profile.ReadProfileResourceBytes(std::string_view(source).substr(0, source.find("end") + 3), &lines);
+	ASSERT_EQ(4u, lines.size());
+	EXPECT_TRUE(lines[0].empty());
+	EXPECT_TRUE(lines[1].empty());
+	EXPECT_EQ(std::wstring(300, L'a'), lines[2]);
+	EXPECT_EQ(L"end", lines[3]);
+
+	profile.ReadProfileResourceBytes("[Section]\r\n\nKey=value");
+	std::wstring value;
+	ASSERT_TRUE(profile.GetProfileData(L"Section", L"Key", value));
+	EXPECT_EQ(L"value", value);
+}
 
 /*!
  * @brief 内部バッファが溢れたら拡張する
@@ -43,7 +62,7 @@ TEST(CProfile, ReadProfile_ExpandLineBuffer)
 	// 各行を書き込む
 	for (const auto& line : lines) {
 		if (!line.empty()) {
-			os.write(LPCSTR(std::data(line)), std::size(line));
+			os.write(line.data(), std::size(line));
 		}
 		os << '\r';
 	}
@@ -82,7 +101,7 @@ TEST(CProfile, ReadProfile_LineTerminatorCr)
 	// 各行を書き込む
 	for (const auto& line : lines) {
 		if (!line.empty()) {
-			os.write(LPCSTR(std::data(line)), std::size(line));
+			os.write(reinterpret_cast<const char*>(line.data()), std::size(line));
 		}
 		os << '\r';
 	}
@@ -128,6 +147,39 @@ TEST( CProfile, WriteProfileMakesSubDirectories )
 	p = ::PathFindFileNameW( szIniName );
 	p[0] = L'\0';
 	std::filesystem::remove( szIniName );
+}
+
+TEST(CProfile, FailedReplacementKeepsOriginalAndRemovesStagingFile)
+{
+	const auto root = GetTempFilePath(L"ini");
+	ASSERT_FALSE(root.empty());
+	ASSERT_TRUE(std::filesystem::remove(root));
+	ASSERT_TRUE(std::filesystem::create_directory(root));
+	const auto path = root / L"settings.ini";
+	CProfile profile;
+	EXPECT_FALSE(profile.WriteProfile(root / L""));
+	profile.SetProfileData(L"section", L"key", L"original");
+	ASSERT_TRUE(profile.WriteProfile(path));
+	{
+		const auto lock = cxx::AdoptFileHandle(::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+		ASSERT_TRUE(lock);
+		profile.SetProfileData(L"section", L"key", L"updated");
+		EXPECT_FALSE(profile.WriteProfile(path));
+	}
+	CProfile saved;
+	ASSERT_TRUE(saved.ReadProfile(path));
+	std::wstring value;
+	ASSERT_TRUE(saved.GetProfileData(L"section", L"key", value));
+	EXPECT_EQ(L"original", value);
+	EXPECT_TRUE(profile.WriteProfile(path));
+	CProfile updated;
+	ASSERT_TRUE(updated.ReadProfile(path));
+	ASSERT_TRUE(updated.GetProfileData(L"section", L"key", value));
+	EXPECT_EQ(L"updated", value);
+	EXPECT_TRUE(std::filesystem::remove(path));
+	EXPECT_TRUE(std::filesystem::is_empty(root));
+	EXPECT_TRUE(std::filesystem::remove(root));
 }
 
 /*!
@@ -321,6 +373,30 @@ TEST(profile_data, ToString_KEYCODE)
 	code = 0x7f;
 	str = profile_data::ToString(code);
 	ASSERT_STREQ(L"\x7f", str.c_str());
+}
+
+TEST(CDataProfile, BufferRoundTripPersistsOnlyTheTextInsideItsBounds)
+{
+	CDataProfile profile;
+	profile.SetWritingMode();
+	WCHAR buffer[]{ L'a', L'b', L'\0', L'x', L'y' };
+	ASSERT_TRUE(profile.IOProfileData(L"Test", L"Key", StringBufferW(buffer)));
+	std::wstring value;
+	ASSERT_TRUE(profile.GetProfileData(L"Test", L"Key", value));
+	EXPECT_EQ(L"ab", value);
+	WCHAR raw[]{ L'c', L'd', L'e' };
+	ASSERT_TRUE(profile.IOProfileData(L"Test", L"Slice", StringBufferW(raw, 2)));
+	ASSERT_TRUE(profile.GetProfileData(L"Test", L"Slice", value));
+	EXPECT_EQ(L"cd", value);
+
+	profile.SetReadingMode();
+	buffer[0] = L'\0';
+	ASSERT_TRUE(profile.IOProfileData(L"Test", L"Key", StringBufferW(buffer)));
+	EXPECT_STREQ(L"ab", buffer);
+	EXPECT_FALSE(profile.IOProfileData(L"Test", L"Key", StringBufferW(raw, 2)));
+	EXPECT_EQ(L'c', raw[0]);
+	ASSERT_TRUE(profile.IOProfileData(L"Test", L"Slice", StringBufferW(raw)));
+	EXPECT_STREQ(L"cd", raw);
 }
 
 /*!

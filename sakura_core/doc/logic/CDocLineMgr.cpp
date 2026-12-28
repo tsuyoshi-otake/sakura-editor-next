@@ -24,6 +24,8 @@
 #include "StdAfx.h"
 // Oct 6, 2000 ao
 #include <stdio.h>
+#include <algorithm>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <utility>
@@ -50,13 +52,105 @@
 #include "util/file.h"
 #include "debug/CRunningTimer.h"
 
+// The list owns the lines. The cursor only borrows them, including during
+// a multi-line ReplaceData where the text revision has not advanced yet.
+class CDocLineMgr::ReadCursor final {
+public:
+	const CDocLine* Seek( const CDocLineMgr& lines, CLogicInt index )
+	{
+		const auto last = lines.GetLineCount() - CLogicInt(1);
+		const CDocLine* line = m_anchor;
+		CLogicInt at = m_index;
+		if( !line ){
+			MY_RUNNINGTIMER( cRunningTimer, L"CDocLineMgr::GetLine() no cached line" );
+		}
+		// 最も近い起点から双方向にたどる。順アクセスは常に定数時間。
+		if( !line || index < t_abs(at - index) || last - index < t_abs(at - index) ){
+			const bool fromTop = index <= last - index;
+			line = fromTop ? lines.GetDocLineTop() : lines.GetDocLineBottom();
+			at = fromTop ? CLogicInt(0) : last;
+		}
+		while( line && at < index ){
+			line = line->GetNextLine();
+			++at;
+		}
+		while( line && at > index ){
+			line = line->GetPrevLine();
+			--at;
+		}
+		if( line ){
+			m_index = index;
+			m_anchor = line;
+			m_next = line->GetNextLine();
+		}
+		return line;
+	}
+
+	const CDocLine* TakeNext() noexcept
+	{
+		const auto* line = m_next;
+		if( line ) m_next = line->GetNextLine();
+		return line;
+	}
+
+	// Keep the hot position for repeated edits at the same boundary. An
+	// unrelated interior edit has no index, so discard the hint in O(1).
+	void Inserted( const CDocLine& line ) noexcept
+	{
+		if( !m_anchor || !line.GetNextLine() ) return;
+		if( !line.GetPrevLine() || line.GetNextLine() == m_anchor ){
+			++m_index;
+		}
+		else if( line.GetPrevLine() == m_anchor ){
+			m_anchor = &line;
+			++m_index;
+		}
+		else{
+			m_anchor = nullptr;
+		}
+	}
+
+	void Erasing( const CDocLine& line ) noexcept
+	{
+		const auto* prev = line.GetPrevLine();
+		const auto* next = line.GetNextLine();
+		if( m_next == &line ) m_next = next;
+		if( !m_anchor ) return;
+		if( m_anchor == &line ){
+			m_anchor = prev ? prev : next;
+			if( prev ) --m_index;
+		}
+		else if( !prev || m_anchor == next ){
+			--m_index;
+		}
+		else if( next && m_anchor != prev ){
+			m_anchor = nullptr;
+		}
+	}
+
+	const CDocLine* CachedAt( CLogicInt index ) const noexcept
+	{
+		return m_index == index ? m_anchor : nullptr;
+	}
+
+#ifdef _DEBUG
+	const CDocLine* Anchor() const noexcept { return m_anchor; }
+	const CDocLine* Next() const noexcept { return m_next; }
+#endif
+
+private:
+	CLogicInt m_index = CLogicInt(0);
+	const CDocLine* m_anchor = nullptr;
+	const CDocLine* m_next = nullptr;
+};
+
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //               コンストラクタ・デストラクタ                  //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 CDocLineMgr::CDocLineMgr()
-	: m_docLineMemRes(new CPoolResource<CDocLine>())
-	//: m_docLineMemRes(new std::pmr::unsynchronized_pool_resource()) // メモリ使用量が大きい為に使用しない
+	: m_docLineMemRes(std::make_shared<CPoolResource<CDocLine>>())
+	, m_cursor(std::make_unique<ReadCursor>())
 {
 	_Init();
 }
@@ -106,6 +200,7 @@ void CDocLineMgr::DeleteAllLine()
 void CDocLineMgr::DeleteLine( CDocLine* pcDocLineDel )
 {
 	NoteStructuralMutation();
+	m_cursor->Erasing(*pcDocLineDel);
 	//Prev切り離し
 	if( pcDocLineDel->GetPrevLine() ){
 		pcDocLineDel->GetPrevLine()->m_pNext = pcDocLineDel->GetNextLine();
@@ -121,18 +216,13 @@ void CDocLineMgr::DeleteLine( CDocLine* pcDocLineDel )
 	else{
 		m_pDocLineBot = pcDocLineDel->GetPrevLine();
 	}
-	
-	//参照切り離し
-	if( m_pCodePrevRefer == pcDocLineDel ){
-		m_pCodePrevRefer = pcDocLineDel->GetNextLine();
-	}
 
 	//データ削除
 	pcDocLineDel->~CDocLine();
 	m_docLineMemRes->deallocate(pcDocLineDel, sizeof(CDocLine));
 
 	//行数減算
-	m_nLines--;
+	--m_nLines;
 	if( CLogicInt(0) == m_nLines ){
 		// データがなくなった
 		_Init();
@@ -188,9 +278,7 @@ void CDocLineMgr::SwapRevertLines( CDocLineMgr& staged ) noexcept
 	std::swap( m_pDocLineTop, staged.m_pDocLineTop );
 	std::swap( m_pDocLineBot, staged.m_pDocLineBot );
 	std::swap( m_nLines, staged.m_nLines );
-	std::swap( m_pDocLineCurrent, staged.m_pDocLineCurrent );
-	std::swap( m_nPrevReferLine, staged.m_nPrevReferLine );
-	std::swap( m_pCodePrevRefer, staged.m_pCodePrevRefer );
+	m_cursor.swap( staged.m_cursor );
 	std::swap( m_textRevision, staged.m_textRevision );
 	m_textEditLog.swap( staged.m_textEditLog );
 }
@@ -232,9 +320,8 @@ bool CDocLineMgr::CollectTextEdits( std::uint64_t sinceRevision, std::vector<Doc
 	if( EditRecordLogHasGap( m_textEditLog, sinceRevision ) ) {
 		return false; // 記録が押し出されて差分を再構成できない
 	}
-	for( const auto& record : m_textEditLog ) {
-		if( record.revision > sinceRevision ) out.push_back( record );
-	}
+	std::ranges::copy_if(m_textEditLog, std::back_inserter(out),
+		[sinceRevision](const DocTextEdit& record) { return record.revision > sinceRevision; });
 	return true;
 }
 
@@ -308,90 +395,20 @@ CDocLineMgr::ScopedDocMutation::~ScopedDocMutation()
 */
 const CDocLine* CDocLineMgr::GetLine( CLogicInt nLine ) const
 {
-	CLogicInt nCounter;
-	CDocLine* pDocLine;
-	if( CLogicInt(0) == m_nLines ){
+	if( nLine < CLogicInt(0) || nLine >= m_nLines ){
 		return nullptr;
 	}
-	// 2004.03.28 Moca nLineが負の場合のチェックを追加
-	if( CLogicInt(0) > nLine || nLine >= m_nLines ){
-		return nullptr;
-	}
-	// 2004.03.28 Moca m_pCodePrevReferより、Top,Botのほうが近い場合は、そちらを利用する
-	CLogicInt nPrevToLineNumDiff = t_abs( m_nPrevReferLine - nLine );
-	if( m_pCodePrevRefer == nullptr
-	  || nLine < nPrevToLineNumDiff
-	  || m_nLines - nLine < nPrevToLineNumDiff
-	){
-		if( m_pCodePrevRefer == nullptr ){
-			MY_RUNNINGTIMER( cRunningTimer, L"CDocLineMgr::GetLine() 	m_pCodePrevRefer == NULL" );
-		}
+	return m_cursor->Seek(*this, nLine);
+}
 
-		if( nLine < (m_nLines / 2) ){
-			nCounter = CLogicInt(0);
-			pDocLine = m_pDocLineTop;
-			while( pDocLine ){
-				if( nLine == nCounter ){
-					m_nPrevReferLine = nLine;
-					m_pCodePrevRefer = pDocLine;
-					m_pDocLineCurrent = pDocLine->GetNextLine();
-					return pDocLine;
-				}
-				pDocLine = pDocLine->GetNextLine();
-				nCounter++;
-			}
-		}
-		else{
-			nCounter = m_nLines - CLogicInt(1);
-			pDocLine = m_pDocLineBot;
-			while( nullptr != pDocLine ){
-				if( nLine == nCounter ){
-					m_nPrevReferLine = nLine;
-					m_pCodePrevRefer = pDocLine;
-					m_pDocLineCurrent = pDocLine->GetNextLine();
-					return pDocLine;
-				}
-				pDocLine = pDocLine->GetPrevLine();
-				nCounter--;
-			}
-		}
-	}
-	else{
-		if( nLine == m_nPrevReferLine ){
-			m_nPrevReferLine = nLine;
-			m_pDocLineCurrent = m_pCodePrevRefer->GetNextLine();
-			return m_pCodePrevRefer;
-		}
-		else if( nLine > m_nPrevReferLine ){
-			nCounter = m_nPrevReferLine + CLogicInt(1);
-			pDocLine = m_pCodePrevRefer->GetNextLine();
-			while( nullptr != pDocLine ){
-				if( nLine == nCounter ){
-					m_nPrevReferLine = nLine;
-					m_pCodePrevRefer = pDocLine;
-					m_pDocLineCurrent = pDocLine->GetNextLine();
-					return pDocLine;
-				}
-				pDocLine = pDocLine->GetNextLine();
-				++nCounter;
-			}
-		}
-		else{
-			nCounter = m_nPrevReferLine - CLogicInt(1);
-			pDocLine = m_pCodePrevRefer->GetPrevLine();
-			while( nullptr != pDocLine ){
-				if( nLine == nCounter ){
-					m_nPrevReferLine = nLine;
-					m_pCodePrevRefer = pDocLine;
-					m_pDocLineCurrent = pDocLine->GetNextLine();
-					return pDocLine;
-				}
-				pDocLine = pDocLine->GetPrevLine();
-				nCounter--;
-			}
-		}
-	}
-	return nullptr;
+const CDocLine* CDocLineMgr::ReadNextLine() const noexcept
+{
+	return m_cursor->TakeNext();
+}
+
+const CDocLine* CDocLineMgr::GetCachedLine( CLogicInt nLine ) const noexcept
+{
+	return m_cursor->CachedAt(nLine);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -403,9 +420,7 @@ void CDocLineMgr::_Init()
 	m_pDocLineTop = nullptr;
 	m_pDocLineBot = nullptr;
 	m_nLines = CLogicInt(0);
-	m_nPrevReferLine = CLogicInt(0);
-	m_pCodePrevRefer = nullptr;
-	m_pDocLineCurrent = nullptr;
+	*m_cursor = ReadCursor{};
 	CDiffManager::getInstance()->SetDiffUse(false);	/* DIFF使用中 */	//@@@ 2002.05.25 MIK     //##後でCDocListener::OnClear (OnAfterClose) を作成し、そこに移動
 }
 
@@ -451,36 +466,8 @@ void CDocLineMgr::_InsertBeforePos(CDocLine* pDocLineNew, CDocLine* pPos)
 		m_pDocLineTop = pDocLineNew;
 	}
 
-	//行数を加算
 	++m_nLines;
-}
-
-//! pPosの直後に挿入。pPosにNULLを指定した場合は、先頭に追加。
-void CDocLineMgr::_InsertAfterPos(CDocLine* pDocLineNew, CDocLine* pPos)
-{
-	//New.Prevを設定
-	pDocLineNew->m_pPrev = pPos;
-
-	//New.Next, Other.Nextを設定
-	if( pPos ){
-		pDocLineNew->m_pNext = pPos->GetNextLine();
-		pPos->m_pNext = pDocLineNew;
-	}
-	else{
-		pDocLineNew->m_pNext = m_pDocLineTop;
-		m_pDocLineTop = pDocLineNew;
-	}
-
-	//Other.Prevを設定
-	if( pDocLineNew->GetNextLine() ){
-		pDocLineNew->m_pNext->m_pPrev = pDocLineNew;
-	}
-	else{
-		m_pDocLineBot = pDocLineNew;
-	}
-
-	//行数を加算
-	m_nLines++;
+	m_cursor->Inserted(*pDocLineNew);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -490,7 +477,7 @@ void CDocLineMgr::_InsertAfterPos(CDocLine* pDocLineNew, CDocLine* pPos)
 /*!	@brief CDocLineMgrDEBUG用
 
 	@date 2004.03.18 Moca
-		m_pDocLineCurrentとm_pCodePrevReferがデータチェーンの
+		順送り位置と検索起点がデータチェーンの
 		要素を指しているかの検証機能を追加．
 
 */
@@ -508,17 +495,17 @@ void CDocLineMgr::DUMP()
 	bool bIncludeCurrent = false;
 	bool bIncludePrevRefer = false;
 	CLogicInt nNum = CLogicInt(0);
-	if( m_pDocLineTop->m_pPrev != nullptr ){
+	if( m_pDocLineTop && m_pDocLineTop->m_pPrev != nullptr ){
 		MYTRACE( L"error: m_pDocLineTop->m_pPrev != NULL\n");
 	}
-	if( m_pDocLineBot->m_pNext != nullptr ){
+	if( m_pDocLineBot && m_pDocLineBot->m_pNext != nullptr ){
 		MYTRACE( L"error: m_pDocLineBot->m_pNext != NULL\n" );
 	}
 	while( nullptr != pDocLine ){
-		if( m_pDocLineCurrent == pDocLine ){
+		if( m_cursor->Next() == pDocLine ){
 			bIncludeCurrent = true;
 		}
-		if( m_pCodePrevRefer == pDocLine ){
+		if( GetCachedLine(nNum) == pDocLine ){
 			bIncludePrevRefer = true;
 		}
 		if( nullptr != pDocLine->GetNextLine() ){
@@ -534,7 +521,7 @@ void CDocLineMgr::DUMP()
 			pDocLineEnd = pDocLine;
 		}
 		pDocLine = pDocLine->GetNextLine();
-		nNum++;
+		++nNum;
 	}
 	
 	if( pDocLineEnd != m_pDocLineBot ){
@@ -544,11 +531,11 @@ void CDocLineMgr::DUMP()
 	if( nNum != m_nLines ){
 		MYTRACE( L"error: nNum(%d) != m_nLines(%d)\n", nNum, m_nLines );
 	}
-	if( false == bIncludeCurrent && m_pDocLineCurrent != nullptr ){
-		MYTRACE( L"error: m_pDocLineCurrent=%08lxh Invalid value.\n", m_pDocLineCurrent );
+	if( false == bIncludeCurrent && m_cursor->Next() != nullptr ){
+		MYTRACE( L"error: invalid next line %p.\n", m_cursor->Next() );
 	}
-	if( false == bIncludePrevRefer && m_pCodePrevRefer != nullptr ){
-		MYTRACE( L"error: m_pCodePrevRefer =%08lxh Invalid value.\n", m_pCodePrevRefer );
+	if( false == bIncludePrevRefer && m_cursor->Anchor() != nullptr ){
+		MYTRACE( L"error: invalid line lookup anchor %p.\n", m_cursor->Anchor() );
 	}
 
 	// DUMP

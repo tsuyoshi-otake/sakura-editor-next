@@ -45,19 +45,19 @@ bool IsProxyUrl(const std::wstring& value, std::wstring& normalized)
 		return false;
 	}
 	const auto parsed = platform::uri::Uri::Parse(value);
-	if (!parsed || !parsed.value->HasAuthority() || parsed.value->Authority().empty()
-		|| parsed.value->Authority().find(L'@') != std::wstring::npos
-		|| parsed.value->Query().has_value() || parsed.value->Fragment().has_value()) {
+	if (!parsed || !parsed.Value()->HasAuthority() || parsed.Value()->Authority().empty()
+		|| parsed.Value()->Authority().find(L'@') != std::wstring::npos
+		|| parsed.Value()->Query().has_value() || parsed.Value()->Fragment().has_value()) {
 		return false;
 	}
-	const auto& scheme = parsed.value->Scheme();
+	const auto& scheme = parsed.Value()->Scheme();
 	if (scheme != L"http" && scheme != L"https") {
 		return false;
 	}
-	if (!parsed.value->Path().empty() && parsed.value->Path() != L"/") {
+	if (!parsed.Value()->Path().empty() && parsed.Value()->Path() != L"/") {
 		return false;
 	}
-	normalized = parsed.value->ToString();
+	normalized = parsed.Value()->ToString();
 	return true;
 }
 
@@ -118,41 +118,44 @@ ConfigurationNetworkPolicyResult CConfigurationNetworkPolicy::Snapshot() const
 		return Invalid("network policy has an invalid setting type or state");
 	}
 
-	ConfigurationNetworkPolicySnapshot snapshot;
+	platform::request::EProxySupport support;
 	if (proxySupport == L"off") {
-		snapshot.proxySupport = platform::request::EProxySupport::Off;
+		support = platform::request::EProxySupport::Off;
 	} else if (proxySupport == L"on") {
-		snapshot.proxySupport = platform::request::EProxySupport::On;
+		support = platform::request::EProxySupport::On;
 	} else if (proxySupport == L"fallback") {
-		snapshot.proxySupport = platform::request::EProxySupport::Fallback;
+		support = platform::request::EProxySupport::Fallback;
 	} else if (proxySupport == L"override") {
-		snapshot.proxySupport = platform::request::EProxySupport::Override;
+		support = platform::request::EProxySupport::Override;
 	} else {
 		return Invalid("network policy has an unsupported proxy mode");
 	}
 
+	std::optional<std::wstring> endpoint;
 	if (!proxy.empty()) {
 		std::wstring normalizedProxy;
 		if (!IsProxyUrl(proxy, normalizedProxy)) {
 			return Invalid("network policy proxy URL is invalid");
 		}
-		snapshot.proxyUrl = std::move(normalizedProxy);
+		endpoint = std::move(normalizedProxy);
 	}
 	if (timeoutMilliseconds <= 0
 		|| timeoutMilliseconds > static_cast<std::int64_t>(std::chrono::milliseconds::max().count())) {
 		return Invalid("network policy timeout is outside the supported range");
 	}
+	std::vector<std::wstring> bypass;
+	bypass.reserve(noProxy.size());
 	for (const auto& item : noProxy) {
 		const auto value = std::get_if<std::wstring>(&item.Value());
 		if (!value || value->empty() || value->size() > 256) {
 			return Invalid("network policy no-proxy list is invalid");
 		}
-		snapshot.noProxy.push_back(*value);
+		bypass.push_back(*value);
 	}
-	snapshot.proxyStrictSSL = strictSsl;
-	snapshot.systemCertificates = systemCertificates;
-	snapshot.requestLimits.timeout = std::chrono::milliseconds(timeoutMilliseconds);
-	return { EConfigurationNetworkPolicyOutcome::Ready, std::move(snapshot), {} };
+	return { EConfigurationNetworkPolicyOutcome::Ready,
+		std::optional<ConfigurationNetworkPolicySnapshot>(std::in_place, support, std::move(endpoint),
+			std::move(bypass), strictSsl, systemCertificates,
+			platform::request::RequestLimits{ std::chrono::milliseconds(timeoutMilliseconds) }), {} };
 }
 
 } // namespace config

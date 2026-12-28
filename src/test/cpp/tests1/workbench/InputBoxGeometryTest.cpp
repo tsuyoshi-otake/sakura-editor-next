@@ -23,6 +23,18 @@ constexpr int kLineHeight = 13;
 constexpr int kHorizontalInset = 1;
 constexpr int kFallbackLineHeight = 20;
 
+TEST(InputBoxGeometry, MissingOwnerAndWrongObjectKindCannotSupplyCachedMetrics)
+{
+	using workbench::controls::MeasureTextLineHeight;
+	EXPECT_EQ(0, MeasureTextLineHeight(nullptr, nullptr));
+	const auto owner = ::GetDesktopWindow();
+	ASSERT_NE(nullptr, owner);
+	const auto brush = ::GetStockObject(WHITE_BRUSH);
+	ASSERT_NE(nullptr, brush);
+	EXPECT_EQ(0, MeasureTextLineHeight(owner, reinterpret_cast<HFONT>(brush)));
+	EXPECT_GT(MeasureTextLineHeight(owner, nullptr), 0);
+}
+
 TEST(InputBoxGeometry, CentersTheMeasuredTextLineInsideTheFrame)
 {
 	const RECT editor = CenterSingleLineEditor(

@@ -9,6 +9,8 @@
 #define SAKURA_CSTREAM_0083EDD7_A671_4315_801D_41FED1A2E3DA_H_
 #pragma once
 
+#include <memory>
+
 class CFileAttribute;
 
 //! 例外：ファイルオープンに失敗
@@ -20,7 +22,7 @@ public:
 	};
 public:
 	CError_FileOpen() : m_reason(UNKNOWN) {}
-	CError_FileOpen(EReason reason) : m_reason(reason) {}
+	explicit CError_FileOpen(EReason reason) : m_reason(reason) {}
 	EReason Reason() const { return m_reason; }
 private:
 	EReason m_reason;
@@ -68,7 +70,7 @@ public:
 	bool IsExceptionMode() const{ return m_bExceptionMode; }
 private:
 	FILE*			m_fp = nullptr;
-	CFileAttribute*	m_pcFileAttribute = nullptr;
+	std::unique_ptr<CFileAttribute> m_pcFileAttribute;
 	bool			m_bExceptionMode;
 };
 

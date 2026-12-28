@@ -7,9 +7,13 @@
 */
 
 #include "StdAfx.h"
+#include <memory>
 #include "charset/charcode.h"
 #include <array>
-#include "env/DLLSHAREDATA.h"
+#include "cxx/ResourceHolder.hpp"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include <atomic>
+#include <mutex>
 
 /*! キーワードキャラクタ */
 const std::array<unsigned char, 128> gm_keyword_char = {
@@ -27,10 +31,6 @@ const std::array<unsigned char, 128> gm_keyword_char = {
 
 namespace WCODE
 {
-	static bool s_MultiFont;
-
-	bool CalcHankakuByFont(wchar_t);
-
 	//2007.08.30 kobake 追加
 	bool IsHankaku(wchar_t wc, CCharWidthCache& cache)
 	{
@@ -46,7 +46,7 @@ namespace WCODE
 
 		//0x7F ～ 0xA0 も半角とみなす
 		//http://ja.wikipedia.org/wiki/Unicode%E4%B8%80%E8%A6%A7_0000-0FFF を見て、なんとなく
-		if(wc>=0x007F && wc<=0x00A0)return true;	// Control Code ISO/IEC 6429
+		if(wc<=0x00A0)return true;	// Control Code ISO/IEC 6429
 
 		// 漢字はすべて同一幅とみなす	// 2013.04.07 aroka
 		if ( (wc>=0x4E00 && wc<=0x9FBB)		// Unified Ideographs, CJK
@@ -76,142 +76,179 @@ namespace WCODE
 	}
 }
 
-void CCharWidthCache::DeleteLocalData()
-{
-	m_hFont2Old = nullptr;
-	m_hFont2 = nullptr;
-	m_hdc2 = nullptr;
+//! One device-dependent pair of selected fonts. A miss or surrogate pair
+//! takes the lock only while using GDI. A cached glyph never enters GDI.
+class CCharWidthCache::FontMeasurements final {
+	class Face final {
+	public:
+		[[nodiscard]] bool Create(const LOGFONT& font, HDC source) noexcept
+		{
+			m_dc = ::CreateCompatibleDC(source);
+			if (!m_dc) return false;
+			m_font = ::CreateFontIndirectW(&font);
+			if (!m_font) return false;
+			const auto previous = ::SelectObject(m_dc, m_font);
+			if (!previous || previous == HGDI_ERROR) return false;
+			m_previous.updateBound(m_dc);
+			m_previous = previous;
+			return true;
+		}
 
-	m_hFont1Old = nullptr;
-	m_hFont1 = nullptr;
-	m_hdc1 = nullptr;
+		[[nodiscard]] HDC Dc() const noexcept { return m_previous ? m_dc.get() : nullptr; }
+
+		[[nodiscard]] LOGFONT Font() const noexcept
+		{
+			LOGFONT lf{};
+			if (m_font) (void)::GetObjectW(m_font, sizeof(lf), &lf);
+			return lf;
+		}
+
+	private:
+		// Restore the original selection before destroying the font and its DC.
+		cxx::ResourceHolder<&::DeleteDC> m_dc{ nullptr };
+		cxx::ResourceHolder<&::DeleteObject, HFONT> m_font{ nullptr };
+		cxx::ResourceHolder<&::SelectObject> m_previous{ m_dc };
+	};
+
+public:
+	FontMeasurements(const LOGFONT& half, const LOGFONT& full, HDC source)
+	{
+		const bool multi = &half != &full && 0 != memcmp(&half, &full, sizeof(half));
+		if (!m_half.Create(half, source) || (multi && !m_full.Create(full, source))) return;
+
+		// CTextMetrics::Update と同じ基準にする。tmAveCharWidth は
+		// 半角と全角のどちらを表すかが分からないため使用しない。
+		for (const HDC dc : { m_half.Dc(), m_full.Dc() }) {
+			if (!dc) continue;
+			SIZE size{};
+			if (!::GetTextExtentPoint32W(dc, L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 52, &size)) {
+				return;
+			}
+			m_halfWidth = std::max<int>(m_halfWidth, (size.cx / 26 + 1) / 2);
+		}
+		m_fixedPitch = (m_half.Font().lfPitchAndFamily & FIXED_PITCH) != 0;
+		m_ready = true;
+	}
+
+	[[nodiscard]] bool Ready() const noexcept { return m_ready; }
+	[[nodiscard]] int HalfWidth() const noexcept { return m_halfWidth; }
+	[[nodiscard]] bool MultiFont() const noexcept { return m_full.Dc() != nullptr; }
+
+	void ResetTable(SCharWidthCache& cache) const
+	{
+		cache.ResetForFonts(m_half.Font().lfFaceName, m_full.Font().lfFaceName);
+	}
+
+	[[nodiscard]] int Measure(wchar_t c)
+	{
+		std::lock_guard lock(m_mutex);
+		SIZE size{ m_halfWidth * 2, 0 };
+		::GetTextExtentPoint32W(SelectHDC(c), &c, 1, &size);
+		if (WCODE::IsControlCode(c)) {
+			// NUL は空白、その他の制御文字は半角中点の幅を下限にする。
+			const int width = size.cx;
+			const wchar_t proxy = (c == L'\0') ? L' ' : L'･';
+			::GetTextExtentPoint32W(SelectHDC(proxy), &proxy, 1, &size);
+			return t_max<int>(width, size.cx);
+		}
+		// 等幅フォントでは半角より少しでも広い文字を半角の2倍に揃える。
+		if (m_fixedPitch && m_halfWidth < size.cx) size.cx = 2 * m_halfWidth;
+		return std::max<int>(1, size.cx);
+	}
+
+	[[nodiscard]] int MeasurePair(const wchar_t* pair)
+	{
+		std::lock_guard lock(m_mutex);
+		SIZE size{ m_halfWidth * 2, 0 };
+		::GetTextExtentPoint32W(MultiFont() ? m_full.Dc() : m_half.Dc(), pair, 2, &size);
+		return t_max<int>(1, size.cx);
+	}
+
+private:
+	[[nodiscard]] HDC SelectHDC(wchar_t c) const noexcept
+	{
+		return MultiFont() && c >= 0x0080 ? m_full.Dc() : m_half.Dc();
+	}
+
+	Face m_half;
+	Face m_full;
+	std::mutex m_mutex;
+	int m_halfWidth = 1;
+	bool m_fixedPitch = false;
+	bool m_ready = false;
+};
+
+CCharWidthCache::CCharWidthCache() = default;
+CCharWidthCache::~CCharWidthCache() = default;
+
+void CCharWidthCache::SelectCache(SCharWidthCache* cache) noexcept
+{
+	if (m_pCache == cache) return;
+	m_pCache = cache;
+	m_tableInitialized = false;
 }
 
-void CCharWidthCache::Init(const LOGFONT &lf, const LOGFONT &lfFull, HDC hdcOrg)
+void CCharWidthCache::Init(const LOGFONT& lf, const LOGFONT& lfFull, HDC hdcOrg)
 {
-	DeleteLocalData();
-
-	m_hdc1 = ::CreateCompatibleDC(hdcOrg);
-	m_hFont1 = ::CreateFontIndirectW(&lf);
-	m_hFont1Old.updateBound(m_hdc1);
-	m_hFont1Old = ::SelectObject(m_hdc1, m_hFont1);
-
-	m_bMultiFont = &lf != &lfFull && 0 != memcmp(&lf, &lfFull, sizeof(lf));
-	if (m_bMultiFont) {
-		m_hdc2 = ::CreateCompatibleDC(hdcOrg);
-		m_hFont2 = ::CreateFontIndirectW(&lfFull);
-		m_hFont2Old.updateBound(m_hdc2);
-		m_hFont2Old = ::SelectObject(m_hdc2, m_hFont2);
-	}
-
-	WCODE::s_MultiFont = m_bMultiFont;
-
-	// -- -- 半角基準 -- -- //
-	// CTextMetrics::Update と同じでなければならない
-	std::array<HDC, 2> hdcArr = { m_hdc1, m_hdc2 };
-	int size = (m_bMultiFont ? 2 : 1);
-	m_han_size.cx = 1;
-	m_han_size.cy = 1;
-	for(int i = 0; i < size; i++){
-		// KB145994
-		// tmAveCharWidth は不正確(半角か全角なのかも不明な値を返す)
-		SIZE sz;
-		std::lock_guard lock(m_mtx);
-		::GetTextExtentPoint32W(hdcArr[i], L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 52, &sz);
-		sz.cx = (sz.cx / 26 + 1) / 2;
-		if( m_han_size.cx < sz.cx ){
-			m_han_size.cx = sz.cx;
-		}
-		if( m_han_size.cy < sz.cy ){
-			m_han_size.cy = sz.cy;
-		}
-	}
+	m_measurements = std::make_unique<FontMeasurements>(lf, lfFull, hdcOrg);
+	Clear();
 }
 
 void CCharWidthCache::Clear()
 {
-	LOGFONT lf{};
-
+	m_tableInitialized = false;
 	if (!m_pCache) return;
+	if (m_measurements) m_measurements->ResetTable(*m_pCache);
+	else m_pCache->ResetForFonts(L"", L"");
+	m_tableInitialized = m_measurements && m_measurements->Ready();
+}
 
-	// キャッシュのクリア
-	m_pCache->m_lfFaceName1 = m_hFont1 && ::GetObjectW(m_hFont1, sizeof(LOGFONT), &lf) ? lf.lfFaceName : L"";
-	m_pCache->m_lfFaceName2 = m_hFont2 && ::GetObjectW(m_hFont2, sizeof(LOGFONT), &lf) ? lf.lfFaceName : L"";
-	m_pCache->m_nCharPxWidthCache.fill(0);
-	m_pCache->m_nCharWidthCacheTest = 0x12345678;
+bool CCharWidthCache::IsInitialized() const noexcept
+{
+	return m_tableInitialized;
+}
+
+bool CCharWidthCache::GetMultiFont() const noexcept
+{
+	return m_measurements && m_measurements->MultiFont();
 }
 
 bool CCharWidthCache::CalcHankakuByFont(wchar_t c)
 {
-	return CalcPxWidthByFont(c) <= m_han_size.cx;
+	const int width = CalcPxWidthByFont(c);
+	return m_measurements && width <= m_measurements->HalfWidth();
 }
 
-int CCharWidthCache::QueryPixelWidth(wchar_t c) const
+int CCharWidthCache::CalcPxWidthByFont(wchar_t c)
 {
-	std::lock_guard lock(m_mtx);
-
-	SIZE size = { m_han_size.cx * 2,0 }; //関数が失敗したときのことを考え、全角幅で初期化しておく
-
-	// 2014.12.21 コントロールコードの表示・NULが1px幅になるのをスペース幅にする
-	if (WCODE::IsControlCode(c)) {
-		::GetTextExtentPoint32W(SelectHDC(c),&c,1,&size);
-		const int nCx = size.cx;
-		const wchar_t proxyChar = ((L'\0' == c) ? ' ' : L'･');
-		::GetTextExtentPoint32W(SelectHDC(proxyChar),&proxyChar,1,&size);
-		return t_max<int>(nCx, size.cx);
-	}
-	::GetTextExtentPoint32W(SelectHDC(c),&c,1,&size);
-
-	// 等幅フォントでも GetTextExtentPoint32 で取得したピクセル幅が半角と全角でぴったし2倍の違いにならない事がある
-	// 対策として半角より少しでも幅が広い場合は半角幅の2倍に揃える
-	if (LOGFONT lf{}; m_hFont1 && ::GetObjectW(m_hFont1, sizeof(LOGFONT), &lf) && (WORD(lf.lfPitchAndFamily) & FIXED_PITCH) && m_han_size.cx < size.cx) {
-		size.cx = 2 * m_han_size.cx;
-	}
-
-	return std::max<int>(1, size.cx);
-}
-
-int CCharWidthCache::CalcPxWidthByFont(wchar_t c) {
-	// キャッシュから文字の情報を取得する。情報がなければ、計算して登録する。
-	if (!m_pCache->m_nCharPxWidthCache[c]) {
-		m_pCache->m_nCharPxWidthCache[c] = static_cast<short>(QueryPixelWidth(c));
-	}
-	return m_pCache->m_nCharPxWidthCache[c];
+	// SelectCache can precede Init, including after a failed device setup.
+	// Never inspect storage allocated for overwrite until it is initialized.
+	if (!m_measurements) return 1;
+	if (!m_tableInitialized) return m_measurements->Measure(c);
+	// The mapped representation must stay an array of shorts. Layout workers
+	// may fill the same entry concurrently with the same measured value.
+	static_assert(std::atomic_ref<short>::is_always_lock_free);
+	static_assert(std::atomic_ref<short>::required_alignment <= alignof(short));
+	std::atomic_ref<short> cell(m_pCache->m_nCharPxWidthCache[c]);
+	if (const auto cached = cell.load(std::memory_order_relaxed)) return cached;
+	const auto width = static_cast<short>(m_measurements->Measure(c));
+	cell.store(width, std::memory_order_relaxed);
+	return width;
 }
 
 int CCharWidthCache::CalcPxWidthByFont2(const wchar_t* pc2) const
 {
-	SIZE size={m_han_size.cx*2,0};
-	std::lock_guard lock(m_mtx);
-	// サロゲートは全角フォント
-	GetTextExtentPoint32(m_hdc2?m_hdc2:m_hdc1,pc2,2,&size);
-	return t_max<int>(1,size.cx);
-}
-		
-[[nodiscard]] HDC CCharWidthCache::SelectHDC(wchar_t c) const
-{
-	return m_hdc2 && WCODE::GetFontNo(c) ? m_hdc2 : m_hdc1;
+	return m_measurements ? m_measurements->MeasurePair(pc2) : 1;
 }
 
 namespace WCODE {
 	class CacheSelector{
 	public:
-		CacheSelector() : pcache(m_localcache.data())
-		{
-			for( int i=0; i<CWM_FONT_MAX; i++ ){
-				m_parCache[i] = 0;
-			}
-		}
-		~CacheSelector()
-		{
-			for( int i=0; i<CWM_FONT_MAX; i++ ){
-				delete m_parCache[i];
-				m_parCache[i] = 0;
-			}
-		}
+		CacheSelector() : pcache(m_localcache.data()) {}
 		[[nodiscard]] bool CanReuseLocal(const LOGFONT& lf, ECharWidthFontMode fMode) const noexcept
 		{
 			return m_eCacheMode[fMode] == CWM_CACHE_LOCAL
+				&& m_localcache[fMode].IsInitialized()
 				&& m_localInitValid[fMode]
 				&& 0 == memcmp(&m_localInitFont[fMode], &lf, sizeof(lf));
 		}
@@ -226,7 +263,6 @@ namespace WCODE {
 
 			// Fontface、サイズ、HDC のいずれが変わってもキャッシュをクリアする。
 			m_localcache[fMode].Init(lf, lf, hdc);
-			m_localcache[fMode].Clear();
 
 			if (m_eCacheMode[fMode] == CWM_CACHE_LOCAL) {
 				m_localInitFont[fMode] = lf;
@@ -245,29 +281,28 @@ namespace WCODE {
 			// 同一視せず、次の通常初期化も必ず実行する。
 			m_localInitValid[fMode] = false;
 			m_localcache[fMode].Init(lfs[0], lfs[1], hdc);
-			m_localcache[fMode].Clear();
 		}
 		void Select( ECharWidthFontMode fMode, ECharWidthCacheMode cMode )
 		{
 			ECharWidthCacheMode cmode = (cMode==CWM_CACHE_NEUTRAL)?m_eLastEditCacheMode:cMode;
 
-			pcache = &m_localcache[fMode];
+			auto& selected = m_localcache[fMode];
 			if( cmode == CWM_CACHE_SHARE ){
-				pcache->SelectCache( &(GetDllShareData().m_sCharWidth) );
+				legacy::shareddata::RequireSharedDataCapabilities().BindCharacterWidths(selected);
 			}else{
-				if( m_parCache[fMode] == 0 ){
-					m_parCache[fMode] = new SCharWidthCache;
+				if( !m_parCache[fMode] ){
+					m_parCache[fMode] = std::make_unique_for_overwrite<SCharWidthCache>();
 				}
-				pcache->SelectCache( m_parCache[fMode] );
+				selected.SelectCache(m_parCache[fMode].get());
 			}
+			pcache = &selected;
 			if( fMode==CWM_FONT_EDIT ){ m_eLastEditCacheMode = cmode; }
 			m_eCacheMode[fMode] = cmode;
-			WCODE::s_MultiFont = pcache->GetMultiFont();
 		}
 		[[nodiscard]] CCharWidthCache* GetCache(){ return pcache; }
 	private:
-		std::array<CCharWidthCache, 3> m_localcache;
-		std::array<SCharWidthCache*, 3> m_parCache;
+		std::array<CCharWidthCache, CWM_FONT_MAX> m_localcache;
+		std::array<std::unique_ptr<SCharWidthCache>, CWM_FONT_MAX> m_parCache;
 		std::array<ECharWidthCacheMode, CWM_FONT_MAX> m_eCacheMode{};
 		std::array<LOGFONT, CWM_FONT_MAX> m_localInitFont{};
 		std::array<bool, CWM_FONT_MAX> m_localInitValid{};
@@ -281,13 +316,13 @@ namespace WCODE {
 	// 文字の使用フォントを返す
 	// @return 0:半角用 / 1:全角用
 	[[nodiscard]] int GetFontNo( wchar_t c ){
-		if (s_MultiFont && 0x0080 <= c && c <= 0xFFFF){
+		if (selector.GetCache()->GetMultiFont() && 0x0080 <= c){
 			return 1;
 		}
 		return 0;
 	}
 	[[nodiscard]] int GetFontNo2( wchar_t, wchar_t ){
-		if( s_MultiFont ){
+		if (selector.GetCache()->GetMultiFont()){
 			return 1;
 		}
 		return 0;
@@ -301,7 +336,7 @@ bool InitCharWidthCache( const LOGFONT &lf, ECharWidthFontMode fMode )
 		return false;
 	}
 	using MemDcHolder = cxx::ResourceHolder<&::DeleteDC>;
-	MemDcHolder hdc = ::CreateCompatibleDC(nullptr);
+	MemDcHolder hdc{ ::CreateCompatibleDC(nullptr) };
 	return WCODE::selector.Init(lf, fMode, hdc);
 }
 

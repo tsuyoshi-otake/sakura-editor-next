@@ -11,6 +11,9 @@
 #include "workbench/scm/GitFailureText.h"
 
 #include <algorithm>
+#include <iterator>
+#include <numeric>
+#include <unordered_set>
 #include <utility>
 
 namespace workbench::scm {
@@ -87,10 +90,20 @@ void Notify(const GitStageCommandContext& context, std::wstring_view message)
 {
 	std::vector<std::wstring> paths;
 	paths.reserve(resources.size());
-	for (const auto& resource : resources) {
-		paths.push_back(resource.path);
-	}
+	std::ranges::transform(resources, std::back_inserter(paths), &GitStageResource::Path);
 	return paths;
+}
+
+//! Both the confirmation and the actual discard use the same status split.
+//! A mixed-in untracked row has no index entry, regardless of its group.
+[[nodiscard]] auto SplitDiscardTargets(const std::vector<GitStageResource>& resources)
+{
+	std::vector<GitStageResource> tracked;
+	std::vector<GitStageResource> untracked;
+	for (const auto& resource : resources) {
+		(resource.IsUntracked() ? untracked : tracked).push_back(resource);
+	}
+	return std::pair{ std::move(tracked), std::move(untracked) };
 }
 
 //! The quoted width one argument adds, including its separating space.
@@ -101,9 +114,9 @@ void Notify(const GitStageCommandContext& context, std::wstring_view message)
 
 //! Upstream's `getDiscardUntrackedChangesDialogDetails`, returned as its triple.
 struct UntrackedDialogDetails final {
-	std::wstring message;
-	std::wstring detail;
-	std::wstring primaryAction;
+	const std::wstring message;
+	const std::wstring detail;
+	const std::wstring primaryAction;
 };
 
 [[nodiscard]] UntrackedDialogDetails BuildUntrackedDialogDetails(
@@ -119,38 +132,35 @@ struct UntrackedDialogDetails final {
 			: ResolveText(text, "GitIrreversibleMany", L"\n\nThis is IRREVERSIBLE!\nThese files will be FOREVER LOST if you proceed.");
 	}
 
-	UntrackedDialogDetails details;
-	details.message = count == 1
-		? ResolveText(text, "GitDeleteUntrackedOne", L"Are you sure you want to DELETE the following untracked file: '{0}'?", BaseName(resources.front().path)) + warning
+	auto message = count == 1
+		? ResolveText(text, "GitDeleteUntrackedOne", L"Are you sure you want to DELETE the following untracked file: '{0}'?", BaseName(resources.front().Path())) + warning
 		: ResolveText(text, "GitDeleteUntrackedMany", L"Are you sure you want to DELETE the {0} untracked files?", Count(count)) + warning;
 	if (toTrash) {
 		// This build is Windows-only, so upstream's `isWindows` branch is the
 		// only reachable one and the Trash wording never applies.
-		details.detail = count == 1
+		auto detail = count == 1
 			? ResolveText(text, "GitRestoreOneRecycleBin", L"You can restore this file from the Recycle Bin.")
 			: ResolveText(text, "GitRestoreManyRecycleBin", L"You can restore these files from the Recycle Bin.");
-		details.primaryAction = ResolveText(text, "GitMoveToRecycleBin", L"Move to Recycle Bin");
+		return { std::move(message), std::move(detail),
+			ResolveText(text, "GitMoveToRecycleBin", L"Move to Recycle Bin") };
 	}
-	else {
-		details.primaryAction = count == 1
-			? ResolveText(text, "GitDeleteFile", L"Delete File")
-			: ResolveText(text, "GitDeleteAllFiles", L"Delete All {0} Files", Count(count));
-	}
-	return details;
+	return { std::move(message), {}, count == 1
+		? ResolveText(text, "GitDeleteFile", L"Delete File")
+		: ResolveText(text, "GitDeleteAllFiles", L"Delete All {0} Files", Count(count)) };
 }
 
 //! Whether HEAD names a commit, decided the way `Git.revert` decides it.
 [[nodiscard]] bool RepositoryHasCommits(const GitStageCommandContext& context)
 {
 	const auto result = context.run({ L"branch" });
-	if (!result.Succeeded() || result.exitCode != 0) {
+	if (!result.ExitedWithZero()) {
 		// The probe itself failed, so nothing is known about HEAD. The reset
 		// form is the one that applies to every repository that has ever
 		// committed; guessing the unborn form instead would unstage by removing
 		// paths from the index of a repository that has a HEAD to reset to.
 		return true;
 	}
-	return std::any_of(result.standardOutput.begin(), result.standardOutput.end(), [](std::uint8_t byte) {
+	return std::any_of(result.StandardOutput().begin(), result.StandardOutput().end(), [](std::uint8_t byte) {
 		return byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n';
 	});
 }
@@ -170,7 +180,7 @@ struct UntrackedDialogDetails final {
 	const auto limits = GitPathChunkLimits::ForRepository(context.repositoryRoot);
 	for (const auto& arguments : BuildGitPathChunks(prefix, paths, limits)) {
 		const auto result = context.run(arguments);
-		if (!result.Succeeded() || result.exitCode != 0) {
+		if (!result.ExitedWithZero()) {
 			auto message = DescribeGitFailure(result, context.text);
 			Notify(context, message);
 			return Failed(std::move(message));
@@ -190,17 +200,20 @@ struct UntrackedDialogDetails final {
 
 	std::vector<std::wstring> absolute;
 	absolute.reserve(resources.size());
-	for (const auto& resource : resources) {
-		absolute.push_back(JoinRepositoryPath(context.repositoryRoot, resource.path));
-	}
+	std::ranges::transform(resources, std::back_inserter(absolute), [&](const auto& resource) {
+		return JoinRepositoryPath(context.repositoryRoot, resource.Path());
+	});
 	const auto refused = context.trash(absolute);
 	if (refused.empty()) {
 		return Succeeded();
 	}
 
+	// Match only the refused inputs, preserving the selection order and
+	// multiplicity. A shell can decline every item in a large selection.
+	const std::unordered_set<std::wstring_view> failed(refused.begin(), refused.end());
 	std::vector<GitStageResource> remaining;
 	for (std::size_t index = 0; index < resources.size(); ++index) {
-		if (std::find(refused.begin(), refused.end(), absolute[index]) != refused.end()) {
+		if (failed.contains(absolute[index])) {
 			remaining.push_back(resources[index]);
 		}
 	}
@@ -215,32 +228,29 @@ struct UntrackedDialogDetails final {
 	if (!chosen.has_value() || *chosen >= prompt.choices.size()) {
 		return Cancelled();
 	}
-	return RunChunks(context, BuildCleanPrefix(), PathsOf(remaining));
+	return RunChunks(context, BuildCleanPrefix(), PathsOf(prompt.choices[*chosen].Resources()));
 }
 
 } // namespace
 
 GitPathChunkLimits GitPathChunkLimits::ForRepository(std::wstring_view repositoryRoot)
 {
-	GitPathChunkLimits limits;
 	// `BuildEffectiveGitArguments` prepends `-C <root>` after a chunk is built,
 	// and the runner checks its limits against that composed vector.
-	limits.maximumArguments = kMaximumGitArguments > 2 ? kMaximumGitArguments - 2 : 1;
 	const std::size_t reserved =
 		QuotedWidth(L"-C") + QuotedWidth(repositoryRoot) + kProgramNameAllowance;
-	limits.maximumCommandLineLength =
-		kMaximumGitCommandLineLength > reserved ? kMaximumGitCommandLineLength - reserved : 1;
-	return limits;
+	return {
+		kMaximumGitArguments > 2 ? kMaximumGitArguments - 2 : 1,
+		kMaximumGitCommandLineLength > reserved ? kMaximumGitCommandLineLength - reserved : 1,
+	};
 }
 
 std::vector<std::vector<std::wstring>> BuildGitPathChunks(const std::vector<std::wstring>& prefix,
 	const std::vector<std::wstring>& paths, const GitPathChunkLimits& limits)
 {
 	std::vector<std::vector<std::wstring>> chunks;
-	std::size_t prefixWidth = 0;
-	for (const auto& argument : prefix) {
-		prefixWidth += QuotedWidth(argument);
-	}
+	const auto prefixWidth = std::accumulate(prefix.begin(), prefix.end(), std::size_t{},
+		[](std::size_t width, const auto& argument) { return width + QuotedWidth(argument); });
 	if (paths.empty()) {
 		chunks.push_back(prefix);
 		return chunks;
@@ -291,22 +301,18 @@ std::vector<std::wstring> BuildCleanPrefix()
 std::vector<GitStageResource> SelectStageableResources(const std::vector<GitStageResource>& resources)
 {
 	std::vector<GitStageResource> selected;
-	for (const auto& resource : resources) {
-		if (resource.group == EGitResourceGroup::WorkingTree || resource.group == EGitResourceGroup::Untracked) {
-			selected.push_back(resource);
-		}
-	}
+	std::ranges::copy_if(resources, std::back_inserter(selected), [](const auto& resource) {
+		return resource.Group() == EGitResourceGroup::WorkingTree || resource.Group() == EGitResourceGroup::Untracked;
+	});
 	return selected;
 }
 
 std::vector<GitStageResource> SelectUnstageableResources(const std::vector<GitStageResource>& resources)
 {
 	std::vector<GitStageResource> selected;
-	for (const auto& resource : resources) {
-		if (resource.group == EGitResourceGroup::Index) {
-			selected.push_back(resource);
-		}
-	}
+	std::ranges::copy_if(resources, std::back_inserter(selected), [](const auto& resource) {
+		return resource.Group() == EGitResourceGroup::Index;
+	});
 	return selected;
 }
 
@@ -318,19 +324,16 @@ std::vector<GitStageResource> SelectDiscardableResources(const std::vector<GitSt
 bool HasMergeResource(const std::vector<GitStageResource>& resources) noexcept
 {
 	return std::any_of(resources.begin(), resources.end(),
-		[](const GitStageResource& resource) { return resource.group == EGitResourceGroup::Merge; });
+		[](const GitStageResource& resource) { return resource.Group() == EGitResourceGroup::Merge; });
 }
 
 GitDiscardPrompt BuildDiscardPrompt(const std::vector<GitStageResource>& resources, bool untrackedToTrash,
 	const GitRefTextResolver& text)
 {
-	std::vector<GitStageResource> tracked;
-	std::vector<GitStageResource> untracked;
-	for (const auto& resource : resources) {
-		(resource.untracked ? untracked : tracked).push_back(resource);
-	}
+	auto [tracked, untracked] = SplitDiscardTargets(resources);
 
-	GitDiscardPrompt prompt;
+	std::wstring message;
+	std::vector<GitDiscardChoice> choices;
 	const auto count = resources.size();
 
 	if (untracked.empty()) {
@@ -340,35 +343,33 @@ GitDiscardPrompt BuildDiscardPrompt(const std::vector<GitStageResource>& resourc
 		// back is worse than no dialog.
 		const bool allDeleted = !resources.empty()
 			&& std::all_of(resources.begin(), resources.end(),
-				[](const GitStageResource& resource) { return resource.deleted; });
+				[](const GitStageResource& resource) { return resource.IsDeletion(); });
 		if (allDeleted) {
-			prompt.message = count == 1
-				? ResolveText(text, "GitRestoreOne", L"Are you sure you want to restore '{0}'?", BaseName(resources.front().path))
+			message = count == 1
+				? ResolveText(text, "GitRestoreOne", L"Are you sure you want to restore '{0}'?", BaseName(resources.front().Path()))
 				: ResolveText(text, "GitRestoreMany", L"Are you sure you want to restore ALL {0} files?", Count(count));
-			prompt.choices.push_back({ count == 1
+			choices.emplace_back(count == 1
 					? ResolveText(text, "GitRestoreFile", L"Restore File")
 					: ResolveText(text, "GitRestoreAllFiles", L"Restore All {0} Files", Count(count)),
-				resources });
+				std::move(tracked));
 		}
 		else {
-			prompt.message = count == 1
-				? ResolveText(text, "GitDiscardOne", L"Are you sure you want to discard changes in '{0}'?", BaseName(resources.front().path))
+			message = count == 1
+				? ResolveText(text, "GitDiscardOne", L"Are you sure you want to discard changes in '{0}'?", BaseName(resources.front().Path()))
 				: ResolveText(text, "GitDiscardMany", L"Are you sure you want to discard ALL changes in {0} files?\n\nThis is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed.", Count(count));
-			prompt.choices.push_back({ count == 1
+			choices.emplace_back(count == 1
 					? ResolveText(text, "GitDiscardFile", L"Discard File")
 					: ResolveText(text, "GitDiscardAllFiles", L"Discard All {0} Files", Count(count)),
-				resources });
+				std::move(tracked));
 		}
-		return prompt;
+		return { std::move(message), {}, std::move(choices) };
 	}
 
 	const auto details = BuildUntrackedDialogDetails(untracked, untrackedToTrash, text);
 	if (tracked.empty()) {
 		// `_cleanUntrackedChanges`, which is the one case that passes a detail.
-		prompt.message = details.message;
-		prompt.detail = details.detail;
-		prompt.choices.push_back({ details.primaryAction, resources });
-		return prompt;
+		choices.emplace_back(details.primaryAction, std::move(untracked));
+		return { details.message, details.detail, std::move(choices) };
 	}
 
 	// `_cleanAll`'s mixed branch. Its two buttons discard different sets, and
@@ -376,28 +377,28 @@ GitDiscardPrompt BuildDiscardPrompt(const std::vector<GitStageResource>& resourc
 	// the index while the untracked ones are not, so collapsing them into one
 	// "yes" would hide the only irreversible half of the operation.
 	const auto trackedMessage = tracked.size() == 1
-		? ResolveText(text, "GitDiscardTrackedOne", L"\n\nAre you sure you want to discard changes in '{0}'?", BaseName(tracked.front().path))
+		? ResolveText(text, "GitDiscardTrackedOne", L"\n\nAre you sure you want to discard changes in '{0}'?", BaseName(tracked.front().Path()))
 		: ResolveText(text, "GitDiscardTrackedMany", L"\n\nAre you sure you want to discard ALL changes in {0} files?", Count(tracked.size()));
-	prompt.message = details.message + L" " + details.detail + trackedMessage
+	message = details.message + L" " + details.detail + trackedMessage
 		+ L"\n\nThis is IRREVERSIBLE!\nYour current working set will be FOREVER LOST if you proceed.";
-	prompt.choices.push_back({ tracked.size() == 1
+	choices.emplace_back(tracked.size() == 1
 			? ResolveText(text, "GitDiscardTrackedFile", L"Discard 1 Tracked File")
 			: ResolveText(text, "GitDiscardAllTrackedFiles", L"Discard All {0} Tracked Files", Count(tracked.size())),
-		tracked });
-	prompt.choices.push_back({ ResolveText(text, "GitDiscardAllFiles", L"Discard All {0} Files", Count(count)), resources });
-	return prompt;
+		std::move(tracked));
+	choices.emplace_back(ResolveText(text, "GitDiscardAllFiles", L"Discard All {0} Files", Count(count)), resources);
+	return { std::move(message), {}, std::move(choices) };
 }
 
 GitDiscardPrompt BuildTrashFallbackPrompt(const std::vector<GitStageResource>& resources,
 	const GitRefTextResolver& text)
 {
-	GitDiscardPrompt prompt;
-	prompt.message = ResolveText(text, "GitRecycleBinFailed", L"Failed to delete using the Recycle Bin. Do you want to permanently delete instead?");
-	prompt.choices.push_back({ resources.size() == 1
+	std::vector<GitDiscardChoice> choices;
+	auto message = ResolveText(text, "GitRecycleBinFailed", L"Failed to delete using the Recycle Bin. Do you want to permanently delete instead?");
+	choices.emplace_back(resources.size() == 1
 			? ResolveText(text, "GitDeleteFile", L"Delete File")
 			: ResolveText(text, "GitDeleteAllFiles", L"Delete All {0} Files", Count(resources.size())),
-		resources });
-	return prompt;
+		resources);
+	return { std::move(message), {}, std::move(choices) };
 }
 
 std::wstring JoinRepositoryPath(std::wstring_view repositoryRoot, std::wstring_view relativePath)
@@ -493,16 +494,12 @@ GitStageCommandResult RunGitDiscard(
 	if (!chosen.has_value() || *chosen >= prompt.choices.size()) {
 		return Cancelled();
 	}
-	const auto confirmed = prompt.choices[*chosen].resources;
+	const auto& confirmed = prompt.choices[*chosen].Resources();
 	if (confirmed.empty()) {
 		return NotApplicable();
 	}
 
-	std::vector<GitStageResource> toClean;
-	std::vector<GitStageResource> toCheckout;
-	for (const auto& resource : confirmed) {
-		(resource.untracked ? toClean : toCheckout).push_back(resource);
-	}
+	const auto [toCheckout, toClean] = SplitDiscardTargets(confirmed);
 
 	// Upstream's order: the untracked deletion first, then the tracked restore.
 	// A cancelled Recycle Bin fallback does not abort the restore — upstream's
@@ -578,13 +575,13 @@ std::string BuildGitStageArguments(const std::vector<GitStageResource>& resource
 		}
 		first = false;
 		json += "{\"group\":\"";
-		json += GroupToken(resource.group);
+		json += GroupToken(resource.Group());
 		json += "\",\"path\":\"";
-		AppendEscaped(json, ToUtf8(resource.path));
+		AppendEscaped(json, ToUtf8(resource.Path()));
 		json += "\",\"untracked\":";
-		json += resource.untracked ? "true" : "false";
+		json += resource.IsUntracked() ? "true" : "false";
 		json += ",\"deleted\":";
-		json += resource.deleted ? "true" : "false";
+		json += resource.IsDeletion() ? "true" : "false";
 		json += '}';
 	}
 	json += ']';
@@ -618,9 +615,10 @@ std::optional<std::vector<GitStageResource>> ParseGitStageArguments(std::string_
 		if (!Expect(argumentsJson, index, '{')) {
 			return std::nullopt;
 		}
-		GitStageResource resource;
-		bool sawPath = false;
-		bool sawGroup = false;
+		std::optional<std::wstring> path;
+		std::optional<EGitResourceGroup> group;
+		bool untracked = false;
+		bool isDeletion = false;
 		SkipWhitespace(argumentsJson, index);
 		if (index < argumentsJson.size() && argumentsJson[index] == '}') {
 			// Neither required member is present.
@@ -648,25 +646,22 @@ std::optional<std::vector<GitStageResource>> ParseGitStageArguments(std::string_
 				if (!wide.has_value() || wide->empty()) {
 					return std::nullopt;
 				}
-				resource.path = *std::move(wide);
-				sawPath = true;
+				path = std::move(wide);
 			} else if (key == "group") {
 				std::string raw;
 				if (!ReadString(argumentsJson, index, raw)) {
 					return std::nullopt;
 				}
-				const auto group = GroupFromToken(raw);
+				group = GroupFromToken(raw);
 				if (!group.has_value()) {
 					return std::nullopt;
 				}
-				resource.group = *group;
-				sawGroup = true;
 			} else if (key == "untracked") {
-				if (!ReadBoolean(argumentsJson, index, resource.untracked)) {
+				if (!ReadBoolean(argumentsJson, index, untracked)) {
 					return std::nullopt;
 				}
 			} else if (key == "deleted") {
-				if (!ReadBoolean(argumentsJson, index, resource.deleted)) {
+				if (!ReadBoolean(argumentsJson, index, isDeletion)) {
 					return std::nullopt;
 				}
 			} else {
@@ -685,10 +680,10 @@ std::optional<std::vector<GitStageResource>> ParseGitStageArguments(std::string_
 		if (!Expect(argumentsJson, index, '}')) {
 			return std::nullopt;
 		}
-		if (!sawPath || !sawGroup) {
+		if (!path || !group) {
 			return std::nullopt;
 		}
-		resources.push_back(std::move(resource));
+		resources.emplace_back(std::move(*path), *group, untracked, isDeletion);
 
 		SkipWhitespace(argumentsJson, index);
 		if (index < argumentsJson.size() && argumentsJson[index] == ',') {

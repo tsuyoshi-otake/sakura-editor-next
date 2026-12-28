@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/tasks/TaskProblemCollector.h"
 
@@ -137,11 +138,11 @@ const char* MarkerOperationStatusName(const problems::EMarkerOperationStatus sta
 //! sequence or an OSC hyperlink. Never publish control-string payloads.
 class RemoteTaskText final {
 public:
-	std::string Feed(std::span<const std::uint8_t> bytes, bool final)
+	std::string Feed(std::span<const std::uint8_t> bytes, bool endOfInput)
 	{
 		if (!bytes.empty()) m_pending.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 		std::size_t length = m_pending.size();
-		if (!final && length) {
+		if (!endOfInput && length) {
 			auto lead = length - 1;
 			while (lead && length - lead < 4 && (m_pending[lead] & 0xc0) == 0x80) --lead;
 			const auto first = static_cast<unsigned char>(m_pending[lead]);
@@ -196,9 +197,10 @@ public:
 		return ToUtf8(std::wstring_view(decoded).substr(0, written));
 	}
 
-	bool invalidUtf8 = false;
+	[[nodiscard]] bool HasInvalidUtf8() const noexcept { return invalidUtf8; }
 
 private:
+	bool invalidUtf8 = false;
 	enum class State { Text, Escape, Csi, String, StringEscape };
 	State m_escape = State::Text;
 	std::string m_pending;
@@ -213,12 +215,12 @@ bool AppendRemoteText(output::IOutputService& service, std::string_view text)
 		auto size = (std::min)(text.size(), output::OutputServiceLimits{}.maximumPayloadBytes);
 		while (size && size < text.size() && (text[size] & 0xc0) == 0x80) --size;
 		if (!size) return false;
-		output::OutputTextMutationRequest request;
-		request.operation.operationId = NextOutputOperationId();
-		request.owner = { std::string(kTasksOutputOwnerId), kTasksOutputOwnerGeneration };
-		request.channelId = kTasksOutputChannelId;
-		request.text.assign(text.substr(0, size));
-		if (!service.AppendOutput(request).Succeeded()) return false;
+		if (!service.AppendOutput({
+			.operation = { NextOutputOperationId(), {} },
+			.owner = { std::string(kTasksOutputOwnerId), kTasksOutputOwnerGeneration },
+			.channelId = std::string(kTasksOutputChannelId),
+			.text = std::string(text.substr(0, size)),
+		}).Succeeded()) return false;
 		text.remove_prefix(size);
 	}
 	return true;
@@ -268,7 +270,7 @@ public:
 		, m_output(output)
 		, m_generations(std::move(generations))
 		, m_workspaceRoot(DeriveTaskWorkspaceRootUri(m_definition))
-		, m_collectionId(SanitizeStableId("task." + ToUtf8(m_definition.label)))
+		, m_collectionId(SanitizeStableId("task." + ToUtf8(m_definition.Label())))
 	{
 		if (m_workspaceRoot && m_workspaceRoot->Scheme() == L"vscode-remote") {
 			m_remote.emplace();
@@ -292,7 +294,7 @@ public:
 
 	void OnOutput(const std::span<const std::uint8_t> bytes) noexcept override
 	{
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			std::unique_lock lock(m_mutex);
 			if (m_terminalSeen) return;
 			const auto count = (std::min)(bytes.size(), kMaximumCapturedOutputBytes - m_captured);
@@ -305,7 +307,7 @@ public:
 				return;
 			}
 			const auto decoded = m_remote->Feed(accepted, false);
-			if (!m_matchers.empty() && !m_remote->invalidUtf8) {
+			if (!m_matchers.empty() && !m_remote->HasInvalidUtf8()) {
 				m_buffer.insert(m_buffer.end(), decoded.begin(), decoded.end());
 			}
 			m_pendingText += decoded;
@@ -315,8 +317,7 @@ public:
 			m_needsNewline = text.back() != '\n';
 			lock.unlock();
 			if (!m_outputFailed && !AppendRemoteText(m_output, text)) m_outputFailed = true;
-		}
-		catch (...) {
+		})) {
 			const std::lock_guard lock(m_mutex);
 			m_truncated = true;
 		}
@@ -333,7 +334,9 @@ public:
 			m_terminalSeen = true;
 			truncated = m_truncated;
 		}
-		try {
+		// Terminal ownership was claimed under m_mutex. Even a failing
+		// output provider cannot reopen this run or admit a second flush.
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			if (m_remote) {
 				m_pendingText += m_remote->Feed({}, true);
 				if (!m_pendingText.empty()) m_needsNewline = m_pendingText.back() != '\n';
@@ -342,7 +345,7 @@ public:
 					ReportFailure("remote output delivery failed");
 				}
 				std::string summary = "task #" + std::to_string(m_runId) + " '" +
-					RemoteLogField(m_definition.label) + "': " + RemoteRunResult(terminalState, exitCode);
+					RemoteLogField(m_definition.Label()) + "': " + RemoteRunResult(terminalState, exitCode);
 				if (!diagnostic.empty()) summary += " " + RemoteLogField(diagnostic);
 				(void)AppendTasksOutputLine(m_output, summary);
 			}
@@ -351,7 +354,7 @@ public:
 				if (m_remote) return;
 			}
 			if (m_matchers.empty()) return;
-			if (m_remote && m_remote->invalidUtf8) {
+			if (m_remote && m_remote->HasInvalidUtf8()) {
 				ReportFailure("problem matcher failed: InvalidUtf8Line");
 				return;
 			}
@@ -361,8 +364,7 @@ public:
 				return;
 			}
 			ApplyMatchers(SplitOutputLines(m_buffer));
-		}
-		catch (...) {
+		})) {
 			ReportFailure("output capture could not be materialized");
 		}
 	}
@@ -391,7 +393,7 @@ private:
 		const std::vector<const ProblemMatcherDefinition*>& matchers,
 		const std::vector<std::string>& lines) noexcept
 	{
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			// The pre-minted generation is the reconciliation: adopting it
 			// removes this owner's previous collections entirely, which is
 			// upstream's changeOne/remove pair for resources the rerun no
@@ -401,11 +403,8 @@ private:
 			std::vector<platform::uri::Uri> delivered;
 			std::unordered_set<std::wstring> deliveredKeys;
 			std::size_t failures = 0;
+			const ProblemMatcherRunContext context{ { ownerId, generation }, m_collectionId, m_workspaceRoot };
 			for (const auto* matcher : matchers) {
-				ProblemMatcherRunContext context;
-				context.owner = { ownerId, generation };
-				context.collectionId = m_collectionId;
-				context.workspaceRoot = m_workspaceRoot;
 				const auto outcome = ProblemMatcherEngine::ProcessOutputLines(*matcher, lines, context);
 				if (!outcome.Succeeded()) {
 					++failures;
@@ -447,19 +446,20 @@ private:
 				}
 			}
 			m_generations->Commit(ownerId, generation, std::move(delivered));
-		}
-		catch (...) {
+		})) {
 			ReportFailure("problem matcher application threw an exception");
 		}
 	}
 
-	void ReportFailure(const std::string& detail) noexcept
+	void ReportFailure(std::string_view detail) noexcept
 	{
-		try {
-			(void)AppendTasksOutputLine(m_output,
-				"task '" + SanitizeStableId(ToUtf8(m_definition.label)) + "': " + detail);
-		}
-		catch (...) { /* Diagnostics never own run state. */ }
+		// Build the message inside the boundary as well. A diagnostic
+		// provider failure must not replace the run's terminal outcome.
+		(void)platform::foundation::CallbackBoundary::Try([&] {
+			auto message = "task '" + SanitizeStableId(ToUtf8(m_definition.Label())) + "': ";
+			message.append(detail);
+			(void)AppendTasksOutputLine(m_output, message);
+		});
 	}
 
 	std::mutex m_mutex;
@@ -488,79 +488,79 @@ output::OutputOperationResult EnsureTasksOutputChannel(output::IOutputService& s
 {
 	const output::OutputOwner owner { std::string(kTasksOutputOwnerId), kTasksOutputOwnerGeneration };
 	const auto snapshot = service.Snapshot();
-	for (const auto& channel : snapshot.channels) {
-		if (channel.channelId == std::string(kTasksOutputChannelId)
-			&& channel.owner == owner && channel.kind == output::EOutputChannelKind::Output) {
-			output::OutputOperationResult result;
-			result.status = output::EOutputOperationStatus::Succeeded;
-			result.revision = snapshot.revision;
-			return result;
-		}
+	const auto* channel = snapshot.Find(kTasksOutputChannelId);
+	if (channel && channel->owner == owner && channel->kind == output::EOutputChannelKind::Output) {
+		return { output::EOutputOperationStatus::Succeeded, output::EOutputOperationReason::None, snapshot.Revision() };
 	}
-	output::OutputCreateChannelRequest request;
-	request.operation.operationId = NextOutputOperationId();
-	request.owner = owner;
-	request.channelId = std::string(kTasksOutputChannelId);
-	request.label = std::string(kTasksOutputChannelLabel);
-	request.kind = output::EOutputChannelKind::Output;
-	return service.CreateChannel(request);
+	return service.CreateChannel({
+		.operation = { NextOutputOperationId(), {} },
+		.owner = owner,
+		.channelId = std::string(kTasksOutputChannelId),
+		.label = std::string(kTasksOutputChannelLabel),
+		.kind = output::EOutputChannelKind::Output,
+	});
 }
 
 output::OutputOperationResult AppendTasksOutputLine(output::IOutputService& service, const std::string_view text)
 {
 	auto ensured = EnsureTasksOutputChannel(service);
 	if (!ensured.Succeeded()) return ensured;
-	output::OutputTextMutationRequest request;
-	request.operation.operationId = NextOutputOperationId();
-	request.owner = { std::string(kTasksOutputOwnerId), kTasksOutputOwnerGeneration };
-	request.channelId = std::string(kTasksOutputChannelId);
-	request.text.assign(text);
-	if (request.text.empty() || request.text.back() != '\n') request.text.push_back('\n');
-	return service.AppendOutput(request);
+	std::string line(text);
+	if (line.empty() || line.back() != '\n') line.push_back('\n');
+	return service.AppendOutput({
+		.operation = { NextOutputOperationId(), {} },
+		.owner = { std::string(kTasksOutputOwnerId), kTasksOutputOwnerGeneration },
+		.channelId = std::string(kTasksOutputChannelId),
+		.text = std::move(line),
+	});
+}
+
+std::uint64_t CTaskMarkerGenerationBook::OwnerBook::Next() noexcept
+{
+	if (m_generation != std::numeric_limits<std::uint64_t>::max()) ++m_generation;
+	return m_generation;
 }
 
 std::uint64_t CTaskMarkerGenerationBook::Next(const std::string_view ownerId)
 {
-	const std::lock_guard lock(m_mutex);
-	auto& book = m_owners[std::string(ownerId)];
-	if (book.generation != std::numeric_limits<std::uint64_t>::max()) ++book.generation;
-	return book.generation;
+	return m_owners.Write([&](Owners& owners) { return owners[std::string(ownerId)].Next(); });
 }
 
 bool CTaskMarkerGenerationBook::IsCurrent(const std::string_view ownerId, const std::uint64_t generation) const
 {
-	const std::lock_guard lock(m_mutex);
-	const auto found = m_owners.find(ownerId);
-	return found != m_owners.end() && found->second.generation == generation;
+	return m_owners.Read([&](const Owners& owners) {
+		const auto found = owners.find(ownerId);
+		return found != owners.end() && found->second.IsCurrent(generation);
+	});
 }
 
 std::vector<platform::uri::Uri> CTaskMarkerGenerationBook::Resources(const std::string_view ownerId) const
 {
-	const std::lock_guard lock(m_mutex);
-	const auto found = m_owners.find(ownerId);
-	return found == m_owners.end() ? std::vector<platform::uri::Uri> {} : found->second.resources;
+	return m_owners.Read([&](const Owners& owners) {
+		const auto found = owners.find(ownerId);
+		return found == owners.end() ? std::vector<platform::uri::Uri> {} : found->second.Resources();
+	});
 }
 
 void CTaskMarkerGenerationBook::Commit(
 	const std::string_view ownerId, const std::uint64_t generation, std::vector<platform::uri::Uri> resources)
 {
-	const std::lock_guard lock(m_mutex);
-	auto& book = m_owners[std::string(ownerId)];
-	if (book.generation != generation) return;
-	book.resources = std::move(resources);
+	m_owners.Write([&](Owners& owners) {
+		owners[std::string(ownerId)].Commit(generation, resources);
+	});
 }
 
 std::optional<platform::uri::Uri> DeriveTaskWorkspaceRootUri(const TaskConfigurationDefinition& definition)
 {
-	if (!definition.sourceUri) return std::nullopt;
-	if (definition.sourceUri->Scheme() == L"vscode-remote"
-		|| (definition.folderUri && definition.folderUri->Scheme() == L"vscode-remote")) {
-		if (!definition.folderUri) return std::nullopt;
-		const auto artifact = ResolveRemoteTaskFile(*definition.folderUri, kTasksArtifactSuffix.substr(1));
-		if (!artifact || artifact->ToString() != definition.sourceUri->ToString()) return std::nullopt;
-		return definition.folderUri;
+	if (!definition.SourceUri()) return std::nullopt;
+	if (definition.SourceUri()->Scheme() == L"vscode-remote"
+		|| (definition.FolderUri() && definition.FolderUri()->Scheme() == L"vscode-remote")) {
+		if (!definition.FolderUri()) return std::nullopt;
+		const auto artifact = ResolveRemoteTaskFile(*definition.FolderUri(), kTasksArtifactSuffix.substr(1));
+		if (!artifact || artifact->ToString() != definition.SourceUri()->ToString()) return std::nullopt;
+		return definition.FolderUri();
 	}
-	std::wstring text = definition.sourceUri->ToString();
+	std::wstring text = definition.SourceUri()->ToString();
 	if (text.size() <= kTasksArtifactSuffix.size()
 		|| text.compare(text.size() - kTasksArtifactSuffix.size(), kTasksArtifactSuffix.size(), kTasksArtifactSuffix) != 0) {
 		return std::nullopt;
@@ -568,7 +568,7 @@ std::optional<platform::uri::Uri> DeriveTaskWorkspaceRootUri(const TaskConfigura
 	text.resize(text.size() - kTasksArtifactSuffix.size());
 	auto parsed = platform::uri::Uri::Parse(text);
 	if (!parsed) return std::nullopt;
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 TaskRunObserverFactory MakeTaskRunObserverFactory(
@@ -581,36 +581,33 @@ TaskRunObserverFactory MakeTaskRunObserverFactory(
 		const std::uint64_t runId, const TaskConfigurationDefinition& definition) -> std::shared_ptr<ITaskRunObserver> {
 		if (!generations) return {};
 		if (remote) {
-			if (!remote->epoch || remote->epoch != definition.generation
+			if (!remote->epoch || remote->epoch != definition.Generation()
 				|| remote->folderUri.Scheme() != L"vscode-remote") return {};
 			const auto root = DeriveTaskWorkspaceRootUri(definition);
 			if (!root || root->ToString() != remote->folderUri.ToString()) return {};
 		}
-		else if (definition.problemMatchers.empty()
-			|| (definition.sourceUri && definition.sourceUri->Scheme() == L"vscode-remote")
-			|| (definition.folderUri && definition.folderUri->Scheme() == L"vscode-remote")) return {};
+		else if (definition.ProblemMatchers().empty()
+			|| (definition.SourceUri() && definition.SourceUri()->Scheme() == L"vscode-remote")
+			|| (definition.FolderUri() && definition.FolderUri()->Scheme() == L"vscode-remote")) return {};
 		std::vector<ProblemMatcherDefinition> matchers;
-		matchers.reserve(definition.problemMatchers.size());
-		for (const auto& name : definition.problemMatchers) {
+		matchers.reserve(definition.ProblemMatchers().size());
+		for (const auto& name : definition.ProblemMatchers()) {
 			const auto resolved = BuiltinProblemMatchers::Resolve(name, remote.has_value());
 			if (!resolved.Succeeded()) {
 				// The catalog already flags an unknown name, so Start rejects
 				// such a task before this factory ever runs. Keep the guard so
 				// the seam stays fail-closed for direct service callers.
 				(void)AppendTasksOutputLine(output,
-					"task '" + SanitizeStableId(ToUtf8(definition.label))
+					"task '" + SanitizeStableId(ToUtf8(definition.Label()))
 						+ "': problem matcher '" + SanitizeStableId(ToUtf8(name)) + "' is not supported");
 				return {};
 			}
 			matchers.push_back(*resolved.definition);
 		}
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&] {
 			return std::make_shared<CTaskProblemCollector>(
 				runId, definition, std::move(matchers), markers, output, generations);
-		}
-		catch (...) {
-			return {};
-		}
+		}, []() noexcept { return std::shared_ptr<CTaskProblemCollector>{}; });
 	};
 }
 

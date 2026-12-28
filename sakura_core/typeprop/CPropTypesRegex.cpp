@@ -18,6 +18,8 @@
 //@@@ 2001.11.17 add start MIK
 
 #include "StdAfx.h"
+#include <array>
+#include <cwchar>
 #include <memory>
 #include "CPropTypes.h"
 #include "env/CShareData.h"
@@ -29,6 +31,13 @@
 #include "sakura_rc.h"
 #include "sakura.hh"
 #include "config/app_constants.h"
+
+// 正規表現の色は文字色・背景色の両方を選択できるものだけを列挙する。
+// 2006.12.18 ryoji フラグ利用で簡素化
+static bool IsRegexColor(int index)
+{
+	return (g_ColorAttributeArr[index].fAttribute & (COLOR_ATTRIB_NO_TEXT | COLOR_ATTRIB_NO_BACK)) == 0;
+}
 
 static const DWORD p_helpids[] = {	//11600
 	IDC_BUTTON_REGEX_IMPORT,	HIDC_BUTTON_REGEX_IMPORT,	//インポート
@@ -55,12 +64,12 @@ static const DWORD p_helpids[] = {	//11600
 
 // Import
 // 2010/4/23 Uchi Importの外出し
-bool CPropTypesRegex::Import(HWND hwndDlg)
+bool CPropTypesRegex::Import(cxx::WindowMessage::Handle hwndDlg)
 {
 	CImpExpRegex	cImpExpRegex(m_Types);
 
 	// インポート
-	bool bImport = cImpExpRegex.ImportUI(m_hInstance, hwndDlg);
+	bool bImport = cImpExpRegex.ImportUI(AppInstance(), hwndDlg);
 	if( bImport ){
 		SetDataKeywordList(hwndDlg);
 	}
@@ -69,32 +78,27 @@ bool CPropTypesRegex::Import(HWND hwndDlg)
 
 // Export
 // 2010/4/23 Uchi Exportの外出し
-bool CPropTypesRegex::Export(HWND hwndDlg)
+bool CPropTypesRegex::Export(cxx::WindowMessage::Handle hwndDlg)
 {
 	GetData(hwndDlg);
 	CImpExpRegex	cImpExpRegex(m_Types);
 
 	// エクスポート
-	return cImpExpRegex.ExportUI(m_hInstance, hwndDlg);
+	return cImpExpRegex.ExportUI(AppInstance(), hwndDlg);
 }
 
 /* 正規表現キーワード メッセージ処理 */
-INT_PTR CPropTypesRegex::DispatchEvent(
-	HWND		hwndDlg,	// handle to dialog box
-	UINT		uMsg,		// message
-	WPARAM		wParam,		// first message parameter
-	LPARAM		lParam 		// second message parameter
-)
+INT_PTR CPropTypesRegex::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	WORD	wNotifyCode;
 	WORD	wID;
-	HWND	hwndList;
-	NMHDR*	pNMHDR;
-	int	nIndex, nIndex2, i, j, nRet;
+	cxx::WindowMessage::Handle	hwndList;
+	const auto* pNMHDR = event.Notification();
+	int	nIndex, nIndex2;
 	LV_ITEM	lvi;
 	LV_COLUMN	col;
 	RECT		rc;
-	static int nPrevIndex = -1;	//更新時におかしくなるバグ修正 @@@ 2003.03.26 MIK
 
 	hwndList = GetDlgItem( hwndDlg, IDC_LIST_REGEX );
 
@@ -102,8 +106,6 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* カラム追加 */
 		//ListView_DeleteColumn( hwndList, 1 );
@@ -122,7 +124,7 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 		col.iSubItem = 1;
 		ListView_InsertColumn( hwndList, 1, &col );
 
-		nPrevIndex = -1;	//@@@ 2003.05.12 MIK
+		m_previousIndex = -1;	//@@@ 2003.05.12 MIK
 		SetData( hwndDlg );	/* ダイアログデータの設定 正規表現キーワード */
 		if( CheckRegexpVersion( hwndDlg, IDC_LABEL_REGEX_VERSION, false ) == false )	//@@@ 2001.11.17 add MIK
 		{
@@ -143,7 +145,7 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 				{
 					if( CheckRegexpVersion( nullptr, 0, false ) == false )
 					{
-						nRet = ::MYMESSAGEBOX(
+						const int nRet = ::MYMESSAGEBOX(
 								hwndDlg,
 								MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2,
 								GSTR_APPNAME,
@@ -439,7 +441,6 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 		break;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:
 			OnHelp( hwndDlg, IDD_PROP_REGEX );
@@ -450,12 +451,23 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 			return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPTYPE_PAGENUM_REGEX;
+			ActivatePage(ID_PROPTYPE_PAGENUM_REGEX);
 			return TRUE;
 		case LVN_ITEMCHANGED:
 			if( pNMHDR->hwndFrom == hwndList )
 			{
-				HWND	hwndCombo;
+				const auto selectColor = [&](auto matches) {
+					const auto combo = ::GetDlgItem(hwndDlg, IDC_COMBO_REGEX_COLOR);
+					int row = 0;
+					for (int i = 0; i < COLORIDX_LAST; ++i) {
+						if (!IsRegexColor(i)) continue;
+						if (matches(m_Types.m_ColorInfoArr[i])) {
+							ApiWrap::Combo_SetCurSel(combo, row);
+							break;
+						}
+						++row;
+					}
+				};
 				nIndex = ListView_GetNextItem( hwndList, -1, LVNI_ALL | LVNI_SELECTED );
 				if( -1 == nIndex )	//削除、範囲外でクリック時反映されないバグ修正	//@@@ 2003.06.17 MIK
 				{
@@ -465,44 +477,18 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 				{
 					/* 初期値を設定する */
 					ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_REGEX, L"//k" );	/* 正規表現 */
-					hwndCombo = GetDlgItem( hwndDlg, IDC_COMBO_REGEX_COLOR );
-					for( i = 0, j = 0; i < COLORIDX_LAST; i++ )
-					{
-						if ( 0 == (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_TEXT) &&
-							0 == (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
-						{
-							if( m_Types.m_ColorInfoArr[i].m_nColorIdx == COLORIDX_REGEX1 )
-							{
-								ApiWrap::Combo_SetCurSel( hwndCombo, j );	/* コンボボックスのデフォルト選択 */
-								break;
-							}
-							j++;
-						}
-					}
+					selectColor([](const auto& color) { return color.ColorIndex() == COLORIDX_REGEX1; });
 					return FALSE;
 				}
-				if( nPrevIndex != nIndex )	//@@@ 2003.03.26 MIK
+				if( m_previousIndex != nIndex )	//@@@ 2003.03.26 MIK
 				{	//更新時にListViewのSubItemを正しく取得できないので、その対策
 					WCHAR szKeyWord[MAX_REGEX_KEYWORDLEN]{ 0 };
 					ListView_GetItemText(hwndList, nIndex, 0, szKeyWord, int(std::size(szKeyWord)));
 					ListView_GetItemText(hwndList, nIndex, 1, szColorIndex, int(std::size(szColorIndex)));
 					ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_REGEX, szKeyWord );	/* 正規表現 */
-					hwndCombo = GetDlgItem( hwndDlg, IDC_COMBO_REGEX_COLOR );
-					for(i = 0, j = 0; i < COLORIDX_LAST; i++)
-					{
-						if ( 0 == (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_TEXT) &&
-							0 == (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
-						{
-							if(wcscmp(m_Types.m_ColorInfoArr[i].m_szName, szColorIndex) == 0)
-							{
-								ApiWrap::Combo_SetCurSel(hwndCombo, j);
-								break;
-							}
-							j++;
-						}
-					}
+					selectColor([&](const auto& color) { return wcscmp(color.Name(), szColorIndex) == 0; });
 				}
-				nPrevIndex = nIndex;
+				m_previousIndex = nIndex;
 			}
 			break;
 		default:
@@ -511,18 +497,8 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 		break;
 
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 	default:
 		break;
 	}
@@ -530,10 +506,9 @@ INT_PTR CPropTypesRegex::DispatchEvent(
 }
 
 /* ダイアログデータの設定 正規表現キーワード */
-void CPropTypesRegex::SetData( HWND hwndDlg )
+void CPropTypesRegex::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND		hwndWork;
-	int			i, j;
+	cxx::WindowMessage::Handle		hwndWork;
 
 	/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 	ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_EDIT_REGEX ), MAX_REGEX_KEYWORDLEN - 1 );
@@ -542,14 +517,12 @@ void CPropTypesRegex::SetData( HWND hwndDlg )
 	/* 色種類のリスト */
 	hwndWork = ::GetDlgItem( hwndDlg, IDC_COMBO_REGEX_COLOR );
 	ApiWrap::Combo_ResetContent( hwndWork );  /* コンボボックスを空にする */
-	for( i = 0; i < COLORIDX_LAST; i++ )
+	for( int i = 0; i < COLORIDX_LAST; i++ )
 	{
 		GetDefaultColorInfoName( &m_Types.m_ColorInfoArr[i], i );
-		if ( 0 == (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_TEXT) &&
-			0 == (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
-		{
-			j = ApiWrap::Combo_AddString( hwndWork, m_Types.m_ColorInfoArr[i].m_szName );
-			if( m_Types.m_ColorInfoArr[i].m_nColorIdx == COLORIDX_REGEX1 )
+		if (IsRegexColor(i)) {
+			const int j = ApiWrap::Combo_AddString( hwndWork, m_Types.m_ColorInfoArr[i].Name() );
+			if( m_Types.m_ColorInfoArr[i].ColorIndex() == COLORIDX_REGEX1 )
 				ApiWrap::Combo_SetCurSel( hwndWork, j );	/* コンボボックスのデフォルト選択 */
 		}
 	}
@@ -570,12 +543,12 @@ void CPropTypesRegex::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの設定 正規表現キーワードの一覧部分 */
-void CPropTypesRegex::SetDataKeywordList( HWND hwndDlg )
+void CPropTypesRegex::SetDataKeywordList( cxx::WindowMessage::Handle hwndDlg )
 {
 	LV_ITEM		lvi;
 
 	/* リスト */
-	HWND hwndWork = ::GetDlgItem( hwndDlg, IDC_LIST_REGEX );
+	auto hwndWork = ::GetDlgItem( hwndDlg, IDC_LIST_REGEX );
 	ListView_DeleteAllItems(hwndWork);  /* リストを空にする */
 
 	/* データ表示 */
@@ -588,12 +561,13 @@ void CPropTypesRegex::SetDataKeywordList( HWND hwndDlg )
 		lvi.pszText  = const_cast<WCHAR*>(pKeyword);
 		lvi.iItem    = i;
 		lvi.iSubItem = 0;
-		lvi.lParam   = 0; //m_Types.m_RegexKeywordArr[i].m_nColorIndex;
+		lvi.lParam   = 0; //m_Types.m_RegexKeywordArr[i].ColorIndex();
 		ListView_InsertItem( hwndWork, &lvi );
 		lvi.mask     = LVIF_TEXT;
 		lvi.iItem    = i;
 		lvi.iSubItem = 1;
-		lvi.pszText  = m_Types.m_ColorInfoArr[m_Types.m_RegexKeywordArr[i].m_nColorIndex].m_szName;
+		auto label = std::to_array(m_Types.Syntax().Colors()[m_Types.m_RegexKeywordArr[i].ColorIndex()].Name());
+		lvi.pszText = label.data();
 		ListView_SetItem( hwndWork, &lvi );
 		for(; *pKeyword != '\0'; pKeyword++){}
 		pKeyword++;
@@ -604,9 +578,9 @@ void CPropTypesRegex::SetDataKeywordList( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 正規表現キーワード */
-int CPropTypesRegex::GetData( HWND hwndDlg )
+void CPropTypesRegex::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND	hwndList;
+	cxx::WindowMessage::Handle	hwndList;
 	int	nIndex, i, j;
 	WCHAR szKeyWord[MAX_REGEX_KEYWORDLEN * 2]{ 0 };
 	WCHAR	szColorIndex[256];
@@ -621,7 +595,7 @@ int CPropTypesRegex::GetData( HWND hwndDlg )
 	hwndList = GetDlgItem( hwndDlg, IDC_LIST_REGEX );
 	nIndex = ListView_GetItemCount(hwndList);
 	wchar_t* pKeyword = &m_Types.m_RegexKeywordList[0];
-	wchar_t* pKeywordLast = pKeyword + int(std::size(m_Types.m_RegexKeywordList)) - 1;
+	const wchar_t* const pKeywordLast = pKeyword + std::size(m_Types.m_RegexKeywordList) - 1;
 	// key1\0key2\0\0 の形式
 	for(i = 0; i < MAX_REGEX_KEYWORD; i++)
 	{
@@ -635,12 +609,12 @@ int CPropTypesRegex::GetData( HWND hwndDlg )
 				wcsncpy_s( pKeyword, pKeywordLast - pKeyword, szKeyWord, _TRUNCATE );
 			}
 			//色指定文字列を番号に変換する
-			m_Types.m_RegexKeywordArr[i].m_nColorIndex = COLORIDX_REGEX1;
+			m_Types.m_RegexKeywordArr[i] = RegexKeywordInfo(COLORIDX_REGEX1);
 			for(j = 0; j < COLORIDX_LAST; j++)
 			{
-				if(wcscmp(m_Types.m_ColorInfoArr[j].m_szName, szColorIndex) == 0)
+				if(wcscmp(m_Types.m_ColorInfoArr[j].Name(), szColorIndex) == 0)
 				{
-					m_Types.m_RegexKeywordArr[i].m_nColorIndex = j;
+					m_Types.m_RegexKeywordArr[i] = RegexKeywordInfo(j);
 					break;
 				}
 			}
@@ -651,7 +625,7 @@ int CPropTypesRegex::GetData( HWND hwndDlg )
 		}
 		else	//未登録部分はクリアする
 		{
-			m_Types.m_RegexKeywordArr[i].m_nColorIndex = COLORIDX_REGEX1;
+			m_Types.m_RegexKeywordArr[i] = RegexKeywordInfo(COLORIDX_REGEX1);
 		}
 	}
 	*pKeyword = L'\0'; // 番兵
@@ -659,8 +633,6 @@ int CPropTypesRegex::GetData( HWND hwndDlg )
 	//タイプ設定の変更があった
 	m_Types.m_nRegexKeyMagicNumber = CRegexKeyword::GetNewMagicNumber();
 //	m_Types.m_nRegexKeyMagicNumber = 0;	//Not Compiled.
-
-	return TRUE;
 }
 
 /*!
@@ -672,13 +644,23 @@ BOOL CPropTypesRegex::RegexKakomiCheck(const wchar_t *s)
 }
 //@@@ 2001.11.17 add end MIK
 
-bool CPropTypesRegex::CheckKeywordList(HWND hwndDlg, const WCHAR* szNewKeyWord, int nUpdateItem)
+// 格納形式は key1\0key2\0\0。used は差し替える行を除き、各行の終端を含む。
+static constexpr bool FitsRegexKeyword(std::size_t used, std::size_t length) noexcept
 {
-	int nRet;
+	constexpr std::size_t capacity = MAX_REGEX_KEYWORDLISTLEN - 1; // 最後の番兵を予約
+	return length < MAX_REGEX_KEYWORDLEN && used < capacity && length < capacity - used;
+}
+
+static_assert(FitsRegexKeyword(MAX_REGEX_KEYWORDLISTLEN - MAX_REGEX_KEYWORDLEN - 1, MAX_REGEX_KEYWORDLEN - 1));
+static_assert(!FitsRegexKeyword(MAX_REGEX_KEYWORDLISTLEN - MAX_REGEX_KEYWORDLEN, MAX_REGEX_KEYWORDLEN - 1));
+static_assert(!FitsRegexKeyword(0, MAX_REGEX_KEYWORDLEN));
+
+bool CPropTypesRegex::CheckKeywordList(cxx::WindowMessage::Handle hwndDlg, const WCHAR* szNewKeyWord, int nUpdateItem)
+{
 	//書式をチェックする。
 	if( !RegexKakomiCheck(szNewKeyWord) )	//囲みをチェックする。
 	{
-		nRet = ::MYMESSAGEBOX(
+		::MYMESSAGEBOX(
 				hwndDlg,
 				MB_OK | MB_ICONSTOP | MB_TOPMOST | MB_DEFBUTTON2,
 				GSTR_APPNAME,
@@ -687,7 +669,7 @@ bool CPropTypesRegex::CheckKeywordList(HWND hwndDlg, const WCHAR* szNewKeyWord, 
 	}
 	if( !CheckRegexpSyntax( szNewKeyWord, hwndDlg, false, -1, true ) )
 	{
-		nRet = ::MYMESSAGEBOX(
+		const int nRet = ::MYMESSAGEBOX(
 				hwndDlg,
 				MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2,
 				GSTR_APPNAME,
@@ -695,10 +677,10 @@ bool CPropTypesRegex::CheckKeywordList(HWND hwndDlg, const WCHAR* szNewKeyWord, 
 		if( nRet != IDYES ) return false;
 	}
 	// 重複確認・文字列長制限チェック
-	HWND hwndList = GetDlgItem( hwndDlg, IDC_LIST_REGEX );
+	auto hwndList = GetDlgItem( hwndDlg, IDC_LIST_REGEX );
 	int  nIndex  = ListView_GetItemCount(hwndList);
 	WCHAR szKeyWord[MAX_REGEX_KEYWORDLEN]{ 0 };
-	int nKeywordLen = 0;
+	std::size_t nKeywordLen = 0;
 	for(int i = 0; i < nIndex; i++){
 		if( i != nUpdateItem ){
 			szKeyWord[0] = L'\0';
@@ -709,8 +691,12 @@ bool CPropTypesRegex::CheckKeywordList(HWND hwndDlg, const WCHAR* szNewKeyWord, 
 				return false;
 			}
 			// 長さには\0も含む
-			nKeywordLen += int(wcsnlen(szKeyWord, int(std::size(szKeyWord))) + 1);
+			nKeywordLen += wcsnlen(szKeyWord, std::size(szKeyWord)) + 1;
 		}
+	}
+	if (!FitsRegexKeyword(nKeywordLen, std::wcslen(szNewKeyWord))) {
+		ErrorMessage(hwndDlg, LS(STR_PROPTYPEREGEX_FULL));
+		return false;
 	}
 	return true;
 }

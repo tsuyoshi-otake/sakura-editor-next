@@ -21,6 +21,7 @@
 
 #include "StdAfx.h"
 #include "CViewCommander.h"
+#include "cxx/WindowMessage.hpp"
 #include "CViewCommander_inline.h"
 #include "typeprop/CDlgTypeList.h"
 #include "dlg/CDlgFavorite.h"	//履歴の管理	//@@@ 2003.04.08 MIK
@@ -33,6 +34,19 @@
 #include "config/app_constants.h"
 #include "apiwrap/DarkMode.h"
 
+namespace {
+
+// Use the same sender in the notification and in the delivery order.
+void NotifyBarChange(const CEditWnd& frame, EBarChangeNotifyType bar)
+{
+	const auto sender = frame.GetHwnd();
+	CAppNodeGroupHandle(0).PostMessageToAllEditors(
+		MYWM_BAR_CHANGE_NOTIFY, cxx::WindowMessage::ToWord(bar),
+		cxx::WindowMessage::ToLong(sender), sender);
+}
+
+} // namespace
+
 /*! ツールバーの表示/非表示
 
 	@date 2006.12.19 ryoji 表示切替は CEditWnd::LayoutToolBar(), CEditWnd::EndLayoutBars() で行うように変更
@@ -41,17 +55,12 @@ void CViewCommander::Command_SHOWTOOLBAR( void )
 {
 	CEditWnd*	pCEditWnd = GetEditWindow();	//	Sep. 10, 2002 genta
 
-	GetDllShareData().m_Common.m_sWindow.m_bDispTOOLBAR = ((nullptr == pCEditWnd->m_cToolbar.GetToolbarHwnd())? TRUE: FALSE);	/* ツールバー表示 */
+	GetEditWindow()->GetShareData()->EditCommonSettings().m_sWindow.m_bDispTOOLBAR = ((nullptr == pCEditWnd->m_cToolbar.GetToolbarHwnd())? TRUE: FALSE);	/* ツールバー表示 */
 	pCEditWnd->LayoutToolBar();
 	pCEditWnd->EndLayoutBars();
 
 	//全ウインドウに変更を通知する。
-	CAppNodeGroupHandle(0).PostMessageToAllEditors(
-		MYWM_BAR_CHANGE_NOTIFY,
-		(WPARAM)MYBCN_TOOLBAR,
-		(LPARAM)pCEditWnd->GetHwnd(),
-		pCEditWnd->GetHwnd()
-	);
+	NotifyBarChange(*pCEditWnd, MYBCN_TOOLBAR);
 }
 
 /*! ファンクションキーの表示/非表示
@@ -62,7 +71,7 @@ void CViewCommander::Command_SHOWFUNCKEY( void )
 {
 	CEditWnd*	pCEditWnd = GetEditWindow();	//	Sep. 10, 2002 genta
 
-	GetDllShareData().m_Common.m_sWindow.m_bDispFUNCKEYWND = ((nullptr == pCEditWnd->m_cFuncKeyWnd.GetHwnd())? TRUE: FALSE);	/* ファンクションキー表示 */
+	GetEditWindow()->GetShareData()->EditCommonSettings().m_sWindow.m_bDispFUNCKEYWND = ((nullptr == pCEditWnd->m_cFuncKeyWnd.GetHwnd())? TRUE: FALSE);	/* ファンクションキー表示 */
 	pCEditWnd->LayoutFuncKey();
 	pCEditWnd->EndLayoutBars();
 
@@ -71,12 +80,7 @@ void CViewCommander::Command_SHOWFUNCKEY( void )
 	DarkMode::setWindowMenuBarSubclass(hWnd);
 
 	//全ウインドウに変更を通知する。
-	CAppNodeGroupHandle(0).PostMessageToAllEditors(
-		MYWM_BAR_CHANGE_NOTIFY,
-		(WPARAM)MYBCN_FUNCKEY,
-		(LPARAM)pCEditWnd->GetHwnd(),
-		pCEditWnd->GetHwnd()
-	);
+	NotifyBarChange(*pCEditWnd, MYBCN_FUNCKEY);
 }
 
 /*! タブ(ウインドウ)の表示/非表示
@@ -90,12 +94,12 @@ void CViewCommander::Command_SHOWTAB( void )
 {
 	CEditWnd*	pCEditWnd = GetEditWindow();	//	Sep. 10, 2002 genta
 
-	GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd = ((nullptr == pCEditWnd->m_cTabWnd.GetHwnd())? TRUE: FALSE);	/* タブバー表示 */
+	GetEditWindow()->GetShareData()->EditCommonSettings().m_sTabBar.m_bDispTabWnd = ((nullptr == pCEditWnd->m_cTabWnd.GetHwnd())? TRUE: FALSE);	/* タブバー表示 */
 	pCEditWnd->LayoutTabBar();
 	pCEditWnd->EndLayoutBars();
 
 	// まとめるときは WS_EX_TOPMOST 状態を同期する	// 2007.05.18 ryoji
-	if( GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd && !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+	if( m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWnd && !m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWndMultiWin )
 	{
 		GetEditWindow()->WindowTopMost(
 			( (DWORD)::GetWindowLongPtr( GetEditWindow()->GetHwnd(), GWL_EXSTYLE ) & WS_EX_TOPMOST )? 1: 2
@@ -104,12 +108,7 @@ void CViewCommander::Command_SHOWTAB( void )
 
 	//全ウインドウに変更を通知する。
 	CAppNodeManager::getInstance()->ResetGroupId();
-	CAppNodeGroupHandle(0).PostMessageToAllEditors(
-		MYWM_BAR_CHANGE_NOTIFY,
-		(WPARAM)MYBCN_TAB,
-		(LPARAM)pCEditWnd->GetHwnd(),
-		pCEditWnd->GetHwnd()
-	);
+	NotifyBarChange(*pCEditWnd, MYBCN_TAB);
 }
 
 /*! ステータスバーの表示/非表示
@@ -120,17 +119,12 @@ void CViewCommander::Command_SHOWSTATUSBAR( void )
 {
 	CEditWnd*	pCEditWnd = GetEditWindow();	//	Sep. 10, 2002 genta
 
-	GetDllShareData().m_Common.m_sWindow.m_bDispSTATUSBAR = ((nullptr == pCEditWnd->m_cStatusBar.GetStatusHwnd())? TRUE: FALSE);	/* ステータスバー表示 */
+	GetEditWindow()->GetShareData()->EditCommonSettings().m_sWindow.m_bDispSTATUSBAR = ((nullptr == pCEditWnd->m_cStatusBar.GetStatusHwnd())? TRUE: FALSE);	/* ステータスバー表示 */
 	pCEditWnd->LayoutStatusBar();
 	pCEditWnd->EndLayoutBars();
 
 	//全ウインドウに変更を通知する。
-	CAppNodeGroupHandle(0).PostMessageToAllEditors(
-		MYWM_BAR_CHANGE_NOTIFY,
-		(WPARAM)MYBCN_STATUSBAR,
-		(LPARAM)pCEditWnd->GetHwnd(),
-		pCEditWnd->GetHwnd()
-	);
+	NotifyBarChange(*pCEditWnd, MYBCN_STATUSBAR);
 }
 
 /*! ミニマップの表示/非表示
@@ -145,30 +139,23 @@ void CViewCommander::Command_SHOWMINIMAP( void )
 	if( !pCEditWnd->SetMiniMapEnabled(enabled, true) ) return;
 
 	//全ウインドウに変更を通知する。
-	CAppNodeGroupHandle(0).PostMessageToAllEditors(
-		MYWM_BAR_CHANGE_NOTIFY,
-		(WPARAM)MYBCN_MINIMAP,
-		(LPARAM)pCEditWnd->GetHwnd(),
-		pCEditWnd->GetHwnd()
-	);
+	NotifyBarChange(*pCEditWnd, MYBCN_MINIMAP);
 }
 
 /* タイプ別設定一覧 */
 void CViewCommander::Command_TYPE_LIST( void )
 {
-	CDlgTypeList			cDlgTypeList;
-	CDlgTypeList::SResult	sResult;
-	sResult.cDocumentType = GetDocument()->m_cDocType.GetDocumentType();
-	sResult.bTempChange = true;
-	if( cDlgTypeList.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), &sResult ) ){
+	CDlgTypeList dialog;
+	if (const auto selected = dialog.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd(),
+			GetDocument()->m_cDocType.GetDocumentType(), true)) {
 		//	Nov. 29, 2000 genta
 		//	一時的な設定適用機能を無理矢理追加
-		if( sResult.bTempChange ){
-			HandleCommand( F_CHANGETYPE, true, (LPARAM)sResult.cDocumentType.GetIndex() + 1, 0, 0, 0 );
+		if( selected->Temporary() ){
+			HandleCommand( F_CHANGETYPE, true, cxx::WindowMessage::ToLong(selected->Type().GetIndex()) + 1, 0, 0, 0 );
 		}
 		else{
 			/* タイプ別設定 */
-			CEditApp::getInstance()->OpenPropertySheetTypes( -1, sResult.cDocumentType );
+			CEditApp::getInstance()->OpenPropertySheetTypes( -1, selected->Type() );
 		}
 	}
 	return;
@@ -181,12 +168,12 @@ void CViewCommander::Command_CHANGETYPE( int nTypePlusOne )
 	if( nTypePlusOne == 0 ){
 		type = GetDocument()->m_cDocType.GetDocumentType();
 	}
-	if( type.IsValidType() && type.GetIndex() < GetDllShareData().m_nTypesCount ){
+	if( type.IsValidType() && type.GetIndex() < GetEditWindow()->GetShareData()->TypeCount() ){
 		const STypeConfigMini* pConfig = nullptr;
 		if( !CDocTypeManager().GetTypeConfigMini( type, &pConfig ) ){
 			return;
 		}
-		GetDocument()->m_cDocType.SetDocumentTypeIdx(pConfig->m_id, true);
+		GetDocument()->m_cDocType.SetDocumentTypeIdx(pConfig->Id(), true);
 		GetDocument()->m_cDocType.LockDocumentType();
 		GetDocument()->OnChangeType();
 	}
@@ -208,12 +195,11 @@ void CViewCommander::Command_OPTION( void )
 /* フォント設定 */
 void CViewCommander::Command_FONT( void )
 {
-	HWND	hwndFrame;
-	hwndFrame = GetMainWindow();
+	auto& frame = m_pCommanderView->Frame();
 
 	/* フォント設定ダイアログ */
-	LOGFONT lf = GetDllShareData().m_Common.m_sView.m_lf;
-	INT   nPointSize = GetDllShareData().m_Common.m_sView.m_nPointSize;
+	LOGFONT lf = m_pCommanderView->ViewSettings().m_sView.m_lf;
+	INT   nPointSize = m_pCommanderView->ViewSettings().m_sView.m_nPointSize;
 #if !defined(USE_UNFIXED_FONT)
 #define USE_UNFIXED_FONT
 #endif
@@ -222,27 +208,17 @@ void CViewCommander::Command_FONT( void )
 #else
 	bool bFixedFont = true;
 #endif
-	if( MySelectFont( &lf, &nPointSize, CEditWnd::getInstance()->m_cSplitterWnd.GetHwnd(), bFixedFont ) ){
-		GetDllShareData().m_Common.m_sView.m_lf = lf;
-		GetDllShareData().m_Common.m_sView.m_nPointSize = nPointSize;
+	if( MySelectFont( &lf, &nPointSize, frame.m_cSplitterWnd.GetHwnd(), bFixedFont ) ){
+		auto& settings = frame.GetShareData()->EditCommonSettings().m_sView;
+		settings.m_lf = lf;
+		settings.m_nPointSize = nPointSize;
+		// 2010.09.06 プロポーショナルフォントでも矩形を有効にする。
+		settings.m_bFontIs_FIXED_PITCH = TRUE;
 
-		if( GetDllShareData().m_Common.m_sView.m_lf.lfPitchAndFamily & FIXED_PITCH  ){
-			GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH = TRUE;	/* 現在のフォントは固定幅フォントである */
-		}else{
-			GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH = FALSE;	/* 現在のフォントは固定幅フォントである */
-		}
-		// 2010.09.06 プロポーショナルフォントでもたぶん矩形も使えるはず
-		GetDllShareData().m_Common.m_sView.m_bFontIs_FIXED_PITCH = TRUE;
-		/* 設定変更を反映させる */
-		/* 全編集ウィンドウへメッセージをポストする */
+		const auto hwndFrame = frame.GetHwnd();
+		CAppNodeGroupHandle(0).PostMessageToAllEditors(MYWM_SAVEEDITSTATE, 0, 0, hwndFrame);
 		CAppNodeGroupHandle(0).PostMessageToAllEditors(
-			MYWM_SAVEEDITSTATE,
-			(WPARAM)0, (LPARAM)0, hwndFrame
-		);
-		CAppNodeGroupHandle(0).PostMessageToAllEditors(
-			MYWM_CHANGESETTING,
-			(WPARAM)0, (LPARAM)PM_CHANGESETTING_FONT, hwndFrame
-		);
+			MYWM_CHANGESETTING, 0, cxx::WindowMessage::ToLong(PM_CHANGESETTING_FONT), hwndFrame);
 
 		/* キャレットの表示 */
 //		::HideCaret( GetHwnd() );
@@ -278,7 +254,7 @@ void CViewCommander::Command_SETFONTSIZE( int fontSize, int shift, int mode )
 	constexpr int nPointSizeMax = 720;
 	constexpr int nPointSizeUnit = 5;
 	static const ZoomSetting zoomSetting( aZoomFactors.begin(), aZoomFactors.end(), nPointSizeMin, nPointSizeMax, nPointSizeUnit );
-	const LOGFONT& lf = (mode == 0 ? GetDllShareData().m_Common.m_sView.m_lf
+	const LOGFONT& lf = (mode == 0 ? m_pCommanderView->ViewSettings().m_sView.m_lf
 		: GetEditWindow()->GetLogfont( mode == 2 ));
 
 	// TrueTypeのみ対応
@@ -303,7 +279,7 @@ void CViewCommander::Command_SETFONTSIZE( int fontSize, int shift, int mode )
 		double nBasePointSizeF = nOriginalPointSize;
 		if( nBasePointSizeF == 0.0 ){
 			// 基準値が無効値の時はLOGFONTのサイズから逆算
-			const LOGFONT& lfBase = (mode == 0) ? GetDllShareData().m_Common.m_sView.m_lf : GetEditWindow()->GetLogfont( false );
+			const LOGFONT& lfBase = (mode == 0) ? m_pCommanderView->ViewSettings().m_sView.m_lf : GetEditWindow()->GetLogfont( false );
 			nBasePointSizeF = (lfBase.lfHeight != 0) ? (std::abs( DpiPixelsToPoints( lfBase.lfHeight ) ) * 10.0) : nPointSizeMin;
 		}
 		double nPointSizeF = 0.0;
@@ -320,21 +296,19 @@ void CViewCommander::Command_SETFONTSIZE( int fontSize, int shift, int mode )
 	int lfHeight = DpiPointsToPixels(-nPointSize, 10);
 	int nTypeIndex = -1;
 	if( mode == 0 ){
-		GetDllShareData().m_Common.m_sView.m_lf.lfHeight = lfHeight;
-		GetDllShareData().m_Common.m_sView.m_nPointSize = nPointSize;
+		GetEditWindow()->GetShareData()->EditCommonSettings().m_sView.m_lf.lfHeight = lfHeight;
+		GetEditWindow()->GetShareData()->EditCommonSettings().m_sView.m_nPointSize = nPointSize;
 	}else if( mode == 1 ){
 		CTypeConfig nDocType = GetDocument()->m_cDocType.GetDocumentType();
-		STypeConfig* type = new STypeConfig();
+		auto type = std::make_unique<STypeConfig>();
 		if( !CDocTypeManager().GetTypeConfig( nDocType, *type ) ){
 			// 謎のエラー
 			return;
 		}
-		type->m_bUseTypeFont = true; // タイプ別フォントを有効にする
-		type->m_lf = lf;
-		type->m_lf.lfHeight = lfHeight;
-		type->m_nPointSize = nPointSize;
+		auto selectedFont = lf;
+		selectedFont.lfHeight = lfHeight;
+		type->SetTypeFont(selectedFont, nPointSize);
 		CDocTypeManager().SetTypeConfig( nDocType, *type );
-		delete type;
 		nTypeIndex = nDocType.GetIndex();
 	}else if( mode == 2 ){
 		GetDocument()->m_blfCurTemp = true;
@@ -345,8 +319,7 @@ void CViewCommander::Command_SETFONTSIZE( int fontSize, int shift, int mode )
 		GetDocument()->m_nCurrentZoom = nCurrentZoom;
 	}
 
-	HWND	hwndFrame;
-	hwndFrame = GetMainWindow();
+	const auto hwndFrame = GetEditWindow()->GetHwnd();
 
 	/* 設定変更を反映させる */
 	// 新たにタイプ別や一時設定が有効になってもフォント名は変わらないのでSIZEのみの変更通知をする
@@ -355,12 +328,12 @@ void CViewCommander::Command_SETFONTSIZE( int fontSize, int shift, int mode )
 		if( mode == 0 ){
 			CAppNodeGroupHandle(0).PostMessageToAllEditors(
 				MYWM_SAVEEDITSTATE,
-				(WPARAM)0, (LPARAM)0, hwndFrame
+				0, 0, hwndFrame
 			);
 		}
 		CAppNodeGroupHandle(0).PostMessageToAllEditors(
 			MYWM_CHANGESETTING,
-			(WPARAM)nTypeIndex, (LPARAM)PM_CHANGESETTING_FONTSIZE, hwndFrame
+			cxx::WindowMessage::ToWord(nTypeIndex), cxx::WindowMessage::ToLong(PM_CHANGESETTING_FONTSIZE), hwndFrame
 		);
 	}else if( mode == 2 ){
 		// 自分だけ更新
@@ -386,15 +359,15 @@ void CViewCommander::Command_WRAPWINDOWWIDTH( void )	//	Oct. 7, 2000 JEPRO WRAPW
 	
 	nWrapMode = m_pCommanderView->GetWrapMode( &newKetas );
 	GetDocument()->m_nTextWrapMethodCur = WRAP_SETTING_WIDTH;
-	GetDocument()->m_bTextWrapMethodCurTemp = !( GetDocument()->m_nTextWrapMethodCur == m_pCommanderView->m_pTypeData->m_nTextWrapMethod );
+	GetDocument()->m_bTextWrapMethodCurTemp = !( GetDocument()->m_nTextWrapMethodCur == m_pCommanderView->m_pTypeData->Layout().WrapMethod() );
 	if( nWrapMode == CEditView::TGWRAP_NONE ){
 		return;	// 折り返し桁は元のまま
 	}
 
-	GetEditWindow()->ChangeLayoutParam( true, GetDocument()->m_cLayoutMgr.GetTabSpaceKetas(), GetDocument()->m_cLayoutMgr.m_tsvInfo.m_nTsvMode, newKetas );
+	GetEditWindow()->ChangeLayoutParam( true, GetDocument()->m_cLayoutMgr.GetTabSpaceKetas(), GetDocument()->m_cLayoutMgr.TabStops().Mode(), newKetas );
 	
 	//	Aug. 14, 2005 genta 共通設定へは反映させない
-//	m_pCommanderView->m_pTypeData->m_nMaxLineKetas = m_nViewColNum;
+//	m_pCommanderView->m_pTypeData->Layout().WrapWidth() = m_nViewColNum;
 
 //	2013.12.30 左隅に移動しないように
 //	m_pCommanderView->GetTextArea().SetViewLeftCol( CLayoutInt(0) );		/* 表示域の一番左の桁(0開始) */
@@ -414,7 +387,7 @@ void CViewCommander::Command_Favorite( void )
 	CDlgFavorite	cDlgFavorite;
 
 	//ダイアログを表示する
-	if( !cDlgFavorite.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)GetDocument() ) )
+	if( !cDlgFavorite.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd()) )
 	{
 		return;
 	}
@@ -451,12 +424,12 @@ void CViewCommander::Command_TEXTWRAPMETHOD( int nWrapMethod )
 		break;
 
 	case WRAP_SETTING_WIDTH:	// 指定桁で折り返す
-		nWidth = pcDoc->m_cDocType.GetDocumentAttribute().m_nMaxLineKetas;
+		nWidth = pcDoc->m_cDocType.GetDocumentAttribute().Layout().WrapWidth();
 		break;
 
 	case WRAP_WINDOW_WIDTH:		// 右端で折り返す
 		// ウィンドウが左右に分割されている場合は左側のウィンドウ幅を使用する
-		nWidth = m_pCommanderView->ViewColNumToWrapColNum( GetEditWindow()->GetView(0).GetTextArea().m_nViewColNum );
+		nWidth = m_pCommanderView->ViewColNumToWrapColNum( GetEditWindow()->GetView(0).GetTextArea().VisibleColumns() );
 		break;
 
 	default:
@@ -466,10 +439,10 @@ void CViewCommander::Command_TEXTWRAPMETHOD( int nWrapMethod )
 	pcDoc->m_nTextWrapMethodCur = nWrapMethod;	// 設定を記憶
 
 	// 折り返し方法の一時設定適用／一時設定適用解除	// 2008.06.08 ryoji
-	pcDoc->m_bTextWrapMethodCurTemp = !( pcDoc->m_cDocType.GetDocumentAttribute().m_nTextWrapMethod == nWrapMethod );
+	pcDoc->m_bTextWrapMethodCurTemp = !( pcDoc->m_cDocType.GetDocumentAttribute().Layout().WrapMethod() == nWrapMethod );
 
 	// 折り返し位置を変更
-	GetEditWindow()->ChangeLayoutParam( false, pcDoc->m_cLayoutMgr.GetTabSpaceKetas(), pcDoc->m_cLayoutMgr.m_tsvInfo.m_nTsvMode, nWidth );
+	GetEditWindow()->ChangeLayoutParam( false, pcDoc->m_cLayoutMgr.GetTabSpaceKetas(), pcDoc->m_cLayoutMgr.TabStops().Mode(), nWidth );
 
 	// 2009.08.28 nasukoji	「折り返さない」ならテキスト最大幅を算出、それ以外は変数をクリア
 	if( pcDoc->m_nTextWrapMethodCur == WRAP_NO_TEXT_WRAP ){
@@ -493,14 +466,14 @@ void CViewCommander::Command_TEXTWRAPMETHOD( int nWrapMethod )
 void CViewCommander::Command_SELECT_COUNT_MODE( int nMode )
 {
 	//設定には保存せず、View毎に持つフラグを設定
-	//BOOL* pbDispSelCountByByte = &GetDllShareData().m_Common.m_sStatusbar.m_bDispSelCountByByte;
+	//BOOL* pbDispSelCountByByte = &GetDllShareData().EditCommonSettings().m_sStatusbar.m_bDispSelCountByByte;
 	ESelectCountMode* pnSelectCountMode = &GetEditWindow()->m_nSelectCountMode;
 
 	if( nMode == SELECT_COUNT_TOGGLE ){
 		//文字数⇔バイト数トグル
 		ESelectCountMode nCurrentMode;
 		if( *pnSelectCountMode == SELECT_COUNT_TOGGLE ){
-			nCurrentMode = ( GetDllShareData().m_Common.m_sStatusbar.m_bDispSelCountByByte ?
+			nCurrentMode = ( m_pCommanderView->ViewSettings().m_sStatusbar.m_bDispSelCountByByte ?
 								SELECT_COUNT_BY_BYTE :
 								SELECT_COUNT_BY_CHAR );
 		}else{
@@ -522,5 +495,5 @@ void CViewCommander::Command_SET_QUOTESTRING( const wchar_t* quotestr )
 	if( quotestr == nullptr )
 		return;
 
-	wcsncpy_s( GetDllShareData().m_Common.m_sFormat.m_szInyouKigou, quotestr, _TRUNCATE);
+	wcsncpy_s( GetEditWindow()->GetShareData()->EditCommonSettings().m_sFormat.m_szInyouKigou, quotestr, _TRUNCATE);
 }

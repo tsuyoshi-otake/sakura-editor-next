@@ -27,7 +27,7 @@ ECodeType CCodeMediator::CheckKanjiCode(const char* buff, size_t size) noexcept
 {
 	// 0バイトならタイプ別のデフォルト設定
 	if (size == 0) {
-		return m_sEncodingConfig.m_eDefaultCodetype;
+		return m_sEncodingConfig.DefaultCode();
 	}
 
 	CharsetDetector csd;

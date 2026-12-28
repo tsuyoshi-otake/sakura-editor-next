@@ -5,10 +5,13 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
 
 #include <gtest/gtest.h>
 
 #include "workbench/quickinput/CCommandPaletteOverlay.h"
+#include "workbench/quickinput/CQuickInputDialog.h"
 
 #include "workbench/controls/CInputBoxGeometry.h"
 
@@ -25,7 +28,7 @@ constexpr int kInputControl = 100;
 constexpr int kListControl = 101;
 constexpr int kCloseControl = 102;
 
-HWND CreateTestParent()
+cxx::WindowMessage::Handle CreateTestParent()
 {
 	return ::CreateWindowExW(0, L"STATIC", L"Quick Input test parent",
 		WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -63,6 +66,37 @@ std::vector<workbench::quickinput::CommandPaletteItem> MixedHeightTestItems()
 			.enabled = true });
 	}
 	return items;
+}
+
+TEST(CommandPaletteOverlayPureTest, EmptyAnswersStayDistinctFromCancellationAndUnavailableHost)
+{
+	const auto picker = SQuickInputRequest::QuickPick(L"pick", L"many", { { 0, L"first" } }, true);
+	ASSERT_TRUE(picker.IsPicker());
+	EXPECT_TRUE(picker.CanPickMany());
+	EXPECT_FALSE(picker.Password());
+	const auto empty = SQuickInputCompletion::Picked({});
+	EXPECT_EQ(EQuickInputState::Accepted, empty.State());
+	EXPECT_TRUE(empty.SelectedIndices().empty());
+	EXPECT_FALSE(empty.SingleSelection());
+	EXPECT_EQ(0U, SQuickInputCompletion::Picked({ 0 }).SingleSelection());
+	EXPECT_FALSE(SQuickInputCompletion::Picked({ 0, 1 }).SingleSelection());
+
+	const auto accepted = SQuickInputCompletion::Entered({}).TakeText();
+	ASSERT_TRUE(accepted);
+	EXPECT_TRUE(accepted->empty());
+	EXPECT_FALSE(SQuickInputCompletion::Cancelled().TakeText());
+	CQuickInputDialog dialog(SQuickInputRequest::InputBox(L"title", L"cue", L"initial"));
+	EXPECT_EQ(EQuickInputState::HostLost, dialog.DoModal(nullptr).State());
+}
+
+TEST(CommandPaletteOverlayPureTest, SeparatorCannotBecomeAnAnswerEvenWhenEnabledByDefault)
+{
+	const workbench::quickinput::CommandPaletteItem heading{ .id = L"group", .label = L"Group", .separator = true };
+	EXPECT_FALSE(heading.Selectable());
+	const auto rows = TestItems();
+	ASSERT_EQ(3U, rows.size());
+	EXPECT_TRUE(rows.front().Selectable());
+	EXPECT_FALSE(rows.back().Selectable());
 }
 
 TEST(CommandPaletteOverlayPureTest, ProviderPrefixIsStrippedOnlyAtTheInputStart)
@@ -171,34 +205,34 @@ protected:
 	void SetUp() override
 	{
 		m_parent = CreateTestParent();
-		ASSERT_NE(nullptr, m_parent);
-		ASSERT_TRUE(m_overlay.Create(m_parent));
+		ASSERT_NE(nullptr, m_parent.get());
+		ASSERT_TRUE(m_overlay.Create(m_parent.get()));
 	}
 
 	void TearDown() override
 	{
 		m_overlay.Destroy();
-		if (m_parent != nullptr) ::DestroyWindow(m_parent);
+		if (m_parent) EXPECT_TRUE(::IsWindow(m_parent.get()));
 	}
 
-	HWND OverlayWindow() const
+	cxx::WindowMessage::Handle OverlayWindow() const
 	{
-		return ::FindWindowExW(m_parent, nullptr, kOverlayClassName, nullptr);
+		return ::FindWindowExW(m_parent.get(), nullptr, kOverlayClassName, nullptr);
 	}
 
-	HWND InputWindow() const { return ::GetDlgItem(OverlayWindow(), kInputControl); }
-	HWND CloseWindow() const { return ::GetDlgItem(OverlayWindow(), kCloseControl); }
-	HWND PromptWindow() const
+	cxx::WindowMessage::Handle InputWindow() const { return ::GetDlgItem(OverlayWindow(), kInputControl); }
+	cxx::WindowMessage::Handle CloseWindow() const { return ::GetDlgItem(OverlayWindow(), kCloseControl); }
+	cxx::WindowMessage::Handle PromptWindow() const
 	{
 		return ::FindWindowExW(OverlayWindow(), nullptr, L"STATIC", L"Branch name");
 	}
-	HWND ListWindow() const { return ::GetDlgItem(OverlayWindow(), kListControl); }
-	HWND ScrollbarWindow() const
+	cxx::WindowMessage::Handle ListWindow() const { return ::GetDlgItem(OverlayWindow(), kListControl); }
+	cxx::WindowMessage::Handle ScrollbarWindow() const
 	{
 		return ::FindWindowExW(OverlayWindow(), nullptr, kScrollbarClassName, nullptr);
 	}
 
-	HWND m_parent{};
+	cxx::ResourceHolder<&::DestroyWindow> m_parent;
 	workbench::quickinput::CCommandPaletteOverlay m_overlay;
 };
 
@@ -210,18 +244,18 @@ TEST_F(CommandPaletteOverlayTest, EmptyPlaceholderIsExplicitAndDefaultFallbackIs
 	using workbench::quickinput::QuickInputStrings;
 	m_overlay.SetStringsCallback([] { return QuickInputStrings{}; });
 	ASSERT_TRUE(m_overlay.Show({ { .id = L"terminal", .label = L"Terminal" } }));
-	const HWND input = InputWindow();
+	const auto input = InputWindow();
 	ASSERT_NE(nullptr, input);
 	wchar_t cue[256]{};
-	static_cast<void>(::SendMessageW(input, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(cue), _countof(cue)));
+	static_cast<void>(::SendMessageW(input, EM_GETCUEBANNER, cxx::WindowMessage::ToWord(cue), _countof(cue)));
 	EXPECT_NE(L'\0', cue[0]);
 
 	m_overlay.SetStringsCallback([] {
-		return QuickInputStrings{ .placeholder = L"", .allowEmptyPlaceholder = true };
+		return QuickInputStrings{ L"", {}, true };
 	});
 	cue[0] = L'X';
 	cue[1] = L'\0';
-	static_cast<void>(::SendMessageW(input, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(cue), _countof(cue)));
+	static_cast<void>(::SendMessageW(input, EM_GETCUEBANNER, cxx::WindowMessage::ToWord(cue), _countof(cue)));
 	EXPECT_EQ(L'\0', cue[0]);
 }
 
@@ -266,7 +300,7 @@ TEST_F(CommandPaletteOverlayTest, PreviewsInitialKeyboardMouseAndFilteredSelecti
 	ASSERT_NE(nullptr, ListWindow());
 	::SendMessageW(ListWindow(), LB_SETCURSEL, 1, 0);
 	::SendMessageW(OverlayWindow(), WM_COMMAND,
-		MAKEWPARAM(kListControl, LBN_SELCHANGE), reinterpret_cast<LPARAM>(ListWindow()));
+		MAKEWPARAM(kListControl, LBN_SELCHANGE), cxx::WindowMessage::ToLong(ListWindow()));
 	ASSERT_EQ((std::vector<std::wstring>{ L"light", L"dark", L"light" }), selected);
 
 	ASSERT_NE(nullptr, InputWindow());
@@ -324,6 +358,122 @@ TEST_F(CommandPaletteOverlayTest, AcceptAndCancelHaveDistinctTerminalCallbacks)
 	EXPECT_FALSE(m_overlay.IsVisible());
 }
 
+enum class PickerFault { Query, Strings, Preview, Accept, Cancel };
+
+TEST_F(CommandPaletteOverlayTest, StaleSearchCannotReplaceANestedPickerOrClearItOnFailure)
+{
+	for (const bool fail : { false, true }) {
+		int requests = 0;
+		m_overlay.SetSearchCallback([&](std::wstring_view query) {
+			++requests;
+			EXPECT_EQ(L"replace", query);
+			EXPECT_TRUE(m_overlay.Show({ { .id = L"new", .label = L"Replacement" } }));
+			if (fail) throw PickerFault::Query;
+			return TestItems();
+		});
+		std::wstring answer;
+		m_overlay.SetAcceptCallback([&](std::wstring id) { answer = std::move(id); });
+		ASSERT_TRUE(m_overlay.Show(TestItems()));
+		ASSERT_TRUE(::SetWindowTextW(InputWindow(), L">replace"));
+		EXPECT_EQ(1, requests);
+		EXPECT_EQ(1, ::SendMessageW(ListWindow(), LB_GETCOUNT, 0, 0));
+		MSG enter{ InputWindow(), WM_KEYDOWN, VK_RETURN, 0 };
+		EXPECT_TRUE(m_overlay.PreTranslateMessage(enter));
+		EXPECT_EQ(L"new", answer);
+		EXPECT_FALSE(m_overlay.IsVisible());
+	}
+}
+
+TEST_F(CommandPaletteOverlayTest, FailingQueryClearsOldChoicesAndAllowsTheNextFilter)
+{
+	m_overlay.SetSearchCallback([](std::wstring_view query) {
+		if (query == L"missing") throw PickerFault::Query;
+		return TestItems();
+	});
+	int accepted = 0;
+	m_overlay.SetAcceptCallback([&](std::wstring) { ++accepted; });
+	ASSERT_TRUE(m_overlay.Show(TestItems()));
+	ASSERT_TRUE(::SetWindowTextW(InputWindow(), L">missing"));
+	EXPECT_EQ(0, ::SendMessageW(ListWindow(), LB_GETCOUNT, 0, 0));
+	MSG enter{ InputWindow(), WM_KEYDOWN, VK_RETURN, 0 };
+	EXPECT_TRUE(m_overlay.PreTranslateMessage(enter));
+	EXPECT_TRUE(m_overlay.IsVisible());
+	EXPECT_EQ(0, accepted);
+	ASSERT_TRUE(::SetWindowTextW(InputWindow(), L">again"));
+	EXPECT_TRUE(m_overlay.PreTranslateMessage(enter));
+	EXPECT_EQ(1, accepted);
+	EXPECT_FALSE(m_overlay.IsVisible());
+}
+
+LRESULT CALLBACK RejectSecondListItem(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR)
+{
+	if (message == LB_ADDSTRING && ::SendMessageW(window, LB_GETCOUNT, 0, 0) == 1) return LB_ERRSPACE;
+	return ::DefSubclassProc(window, message, wParam, lParam);
+}
+
+TEST_F(CommandPaletteOverlayTest, PartialNativeListCannotAcceptAnUnprojectedCommand)
+{
+	const auto list = ListWindow();
+	ASSERT_NE(nullptr, list);
+	ASSERT_TRUE(::SetWindowSubclass(list, RejectSecondListItem, 1, 0));
+	int accepted = 0;
+	m_overlay.SetAcceptCallback([&](std::wstring) { ++accepted; });
+	ASSERT_TRUE(m_overlay.Show(TestItems(), L"light"));
+	ASSERT_TRUE(::RemoveWindowSubclass(list, RejectSecondListItem, 1));
+	EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	MSG enter{ InputWindow(), WM_KEYDOWN, VK_RETURN, 0 };
+	EXPECT_TRUE(m_overlay.PreTranslateMessage(enter));
+	EXPECT_EQ(0, accepted);
+	ASSERT_TRUE(m_overlay.Show(TestItems(), L"light"));
+	EXPECT_EQ(3, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	EXPECT_TRUE(m_overlay.PreTranslateMessage(enter));
+	EXPECT_EQ(1, accepted);
+}
+
+TEST_F(CommandPaletteOverlayTest, FailingOwnerCallbacksDoNotConsumeTheNextInputSession)
+{
+	using workbench::quickinput::QuickInputStrings;
+	int previews = 0;
+	int accepted = 0;
+	int cancelled = 0;
+	m_overlay.SetStringsCallback([]() -> QuickInputStrings { throw PickerFault::Strings; });
+	m_overlay.SetSelectionCallback([&](std::wstring) {
+		++previews;
+		m_overlay.SetSelectionCallback({});
+		throw PickerFault::Preview;
+	});
+	m_overlay.SetAcceptCallback([&](const std::wstring& id) {
+		++accepted;
+		EXPECT_EQ(L"light", id);
+		EXPECT_FALSE(m_overlay.IsVisible());
+		m_overlay.Cancel();
+		m_overlay.SetAcceptCallback({});
+		EXPECT_TRUE(m_overlay.ShowInput(L"Branch name", L"Name", L"next"));
+		throw PickerFault::Accept;
+	});
+	m_overlay.SetCancelCallback([&] {
+		++cancelled;
+		m_overlay.Cancel();
+		throw PickerFault::Cancel;
+	});
+	ASSERT_TRUE(m_overlay.Show(TestItems(), L"light"));
+	EXPECT_EQ(1, previews);
+	wchar_t cue[256]{};
+	::SendMessageW(InputWindow(), EM_GETCUEBANNER, cxx::WindowMessage::ToWord(cue), cxx::WindowMessage::ToLong(std::size(cue)));
+	EXPECT_NE(L'\0', cue[0]);
+	MSG enter{ InputWindow(), WM_KEYDOWN, VK_RETURN, 0 };
+	EXPECT_TRUE(m_overlay.PreTranslateMessage(enter));
+	EXPECT_EQ(1, accepted);
+	EXPECT_EQ(0, cancelled);
+	ASSERT_TRUE(m_overlay.IsVisible());
+	EXPECT_NE(nullptr, PromptWindow());
+	m_overlay.Cancel();
+	m_overlay.Cancel();
+	EXPECT_EQ(1, cancelled);
+	EXPECT_FALSE(m_overlay.IsVisible());
+}
+
 TEST_F(CommandPaletteOverlayTest, OutsideClickCancelsButStillDispatchesToItsWorkbenchTarget)
 {
 	int cancelled = 0;
@@ -335,7 +485,7 @@ TEST_F(CommandPaletteOverlayTest, OutsideClickCancelsButStillDispatchesToItsWork
 	EXPECT_TRUE(m_overlay.IsVisible());
 	EXPECT_EQ(0, cancelled);
 
-	MSG outside{ m_parent, WM_LBUTTONDOWN, MK_LBUTTON, 0 };
+	MSG outside{ m_parent.get(), WM_LBUTTONDOWN, MK_LBUTTON, 0 };
 	EXPECT_FALSE(m_overlay.PreTranslateMessage(outside));
 	EXPECT_FALSE(m_overlay.IsVisible());
 	EXPECT_EQ(1, cancelled);
@@ -351,7 +501,7 @@ TEST_F(CommandPaletteOverlayTest, MouseClickAcceptsSelectedQuickPickItem)
 
 	RECT item{};
 	ASSERT_NE(LB_ERR, ::SendMessageW(ListWindow(), LB_GETITEMRECT, 1,
-		reinterpret_cast<LPARAM>(&item)));
+		cxx::WindowMessage::ToLong(&item)));
 	const int x = item.left + (item.right - item.left) / 2;
 	const int y = item.top + (item.bottom - item.top) / 2;
 	::SendMessageW(ListWindow(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
@@ -373,7 +523,7 @@ TEST_F(CommandPaletteOverlayTest, MissingSelectionCallbackKeepsCommandPaletteSid
 
 //! The height of one text line in the input's own font -- the height USER32
 //! actually paints the caret at, and therefore the height the EDIT must have.
-[[nodiscard]] int MeasuredInputLineHeight(HWND input)
+[[nodiscard]] int MeasuredInputLineHeight(cxx::WindowMessage::Handle input)
 {
 	const auto font = reinterpret_cast<HFONT>(::SendMessageW(input, WM_GETFONT, 0, 0));
 	const int measured = workbench::controls::MeasureTextLineHeight(input, font);
@@ -437,7 +587,7 @@ TEST_F(CommandPaletteOverlayTest, ShortQuickPicksAndInputBoxesUseOnlyTheirConten
 	const int effectiveDpi = dpi == 0 ? 96 : dpi;
 	RECT overlay{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &overlay));
-	::MapWindowPoints(nullptr, m_parent, reinterpret_cast<POINT*>(&overlay), 2);
+	::MapWindowPoints(nullptr, m_parent.get(), reinterpret_cast<POINT*>(&overlay), 2);
 	const int expectedHeader = ::MulDiv(6, effectiveDpi, 96)
 		+ ::MulDiv(26, effectiveDpi, 96) + ::MulDiv(4, effectiveDpi, 96);
 	const int expectedBottom = ::MulDiv(7, effectiveDpi, 96);
@@ -464,14 +614,14 @@ TEST_F(CommandPaletteOverlayTest, FilteringShrinksAndSynchronouslyRepaintsTheVac
 	ASSERT_TRUE(m_overlay.Show(ManyTestItems(), L"item-0"));
 	RECT before{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &before));
-	(void)::RedrawWindow(m_parent, nullptr, nullptr,
+	(void)::RedrawWindow(m_parent.get(), nullptr, nullptr,
 		RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_ALLCHILDREN);
 
 	::SetWindowTextW(InputWindow(), L"one");
 	RECT after{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &after));
 	EXPECT_LT(after.bottom - after.top, before.bottom - before.top);
-	for (const HWND window : { m_parent, OverlayWindow(), InputWindow(), ListWindow() }) {
+	for (const cxx::WindowMessage::Handle window : { m_parent.get(), OverlayWindow(), InputWindow(), ListWindow() }) {
 		ASSERT_NE(nullptr, window);
 		RECT pending{};
 		EXPECT_FALSE(::GetUpdateRect(window, &pending, FALSE));
@@ -485,8 +635,8 @@ struct PaintCoupledParent {
 	int maximumDepth{};
 };
 
-LRESULT CALLBACK PaintCoupledParentProc(HWND window, UINT message, WPARAM wParam,
-	LPARAM lParam, UINT_PTR, DWORD_PTR data)
+LRESULT CALLBACK PaintCoupledParentProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+	cxx::WindowMessage::Long lParam, UINT_PTR, DWORD_PTR data)
 {
 	if (message != WM_PAINT) return ::DefSubclassProc(window, message, wParam, lParam);
 	auto& state = *reinterpret_cast<PaintCoupledParent*>(data);
@@ -507,20 +657,20 @@ TEST_F(CommandPaletteOverlayTest, FramePaintLayoutDoesNotRetriggerItsOwnPaint)
 	// that call must not re-invalidate the frame, or each paint schedules the
 	// next and the open Quick Pick strobes between siblings and itself (#377).
 	ASSERT_TRUE(m_overlay.Show(ManyTestItems(), L"item-0"));
-	PaintCoupledParent state{ .overlay = &m_overlay };
-	ASSERT_TRUE(::SetWindowSubclass(m_parent, PaintCoupledParentProc, 1,
-		reinterpret_cast<DWORD_PTR>(&state)));
 	RECT before{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &before));
+	PaintCoupledParent state{ .overlay = &m_overlay };
+	ASSERT_TRUE(::SetWindowSubclass(m_parent.get(), PaintCoupledParentProc, 1,
+		reinterpret_cast<DWORD_PTR>(&state)));
 
-	(void)::RedrawWindow(m_parent, nullptr, nullptr,
+	(void)::RedrawWindow(m_parent.get(), nullptr, nullptr,
 		RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_ALLCHILDREN);
 	MSG message{};
 	for (int index = 0; index < 64
 		&& ::PeekMessageW(&message, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE) != FALSE; ++index) {
 		::DispatchMessageW(&message);
 	}
-	ASSERT_TRUE(::RemoveWindowSubclass(m_parent, PaintCoupledParentProc, 1));
+	ASSERT_TRUE(::RemoveWindowSubclass(m_parent.get(), PaintCoupledParentProc, 1));
 
 	EXPECT_EQ(1, state.paints);
 	EXPECT_EQ(1, state.maximumDepth);
@@ -529,7 +679,7 @@ TEST_F(CommandPaletteOverlayTest, FramePaintLayoutDoesNotRetriggerItsOwnPaint)
 	EXPECT_TRUE(::EqualRect(&before, &after));
 	EXPECT_TRUE(m_overlay.IsVisible());
 	RECT pending{};
-	EXPECT_FALSE(::GetUpdateRect(m_parent, &pending, FALSE));
+	EXPECT_FALSE(::GetUpdateRect(m_parent.get(), &pending, FALSE));
 }
 
 TEST_F(CommandPaletteOverlayTest, LayoutRepaintsTheOverlayWhenASiblingWasRaisedAboveIt)
@@ -537,19 +687,19 @@ TEST_F(CommandPaletteOverlayTest, LayoutRepaintsTheOverlayWhenASiblingWasRaisedA
 	ASSERT_TRUE(m_overlay.Show(ManyTestItems(), L"item-0"));
 	RECT bounds{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &bounds));
-	::MapWindowPoints(nullptr, m_parent, reinterpret_cast<POINT*>(&bounds), 2);
-	const HWND sibling = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+	::MapWindowPoints(nullptr, m_parent.get(), reinterpret_cast<POINT*>(&bounds), 2);
+	const auto sibling = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
 		bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
-		m_parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+		m_parent.get(), nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	ASSERT_NE(nullptr, sibling);
 	ASSERT_TRUE(::SetWindowPos(sibling, HWND_TOP, 0, 0, 0, 0,
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW));
-	ASSERT_EQ(sibling, ::GetWindow(m_parent, GW_CHILD));
+	ASSERT_EQ(sibling, ::GetWindow(m_parent.get(), GW_CHILD));
 	(void)::InvalidateRect(OverlayWindow(), nullptr, FALSE);
 
 	m_overlay.Layout();
 
-	EXPECT_EQ(OverlayWindow(), ::GetWindow(m_parent, GW_CHILD));
+	EXPECT_EQ(OverlayWindow(), ::GetWindow(m_parent.get(), GW_CHILD));
 	RECT pending{};
 	EXPECT_FALSE(::GetUpdateRect(OverlayWindow(), &pending, FALSE));
 	::DestroyWindow(sibling);
@@ -560,18 +710,18 @@ TEST_F(CommandPaletteOverlayTest, ParentResizeStillRepairsTheVacatedRegion)
 	ASSERT_TRUE(m_overlay.Show(ManyTestItems(), L"item-0"));
 	RECT before{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &before));
-	(void)::RedrawWindow(m_parent, nullptr, nullptr,
+	(void)::RedrawWindow(m_parent.get(), nullptr, nullptr,
 		RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_ALLCHILDREN);
 
-	ASSERT_TRUE(::SetWindowPos(m_parent, nullptr, 0, 0, 640, 700,
+	ASSERT_TRUE(::SetWindowPos(m_parent.get(), nullptr, 0, 0, 640, 700,
 		SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW));
-	(void)::ValidateRect(m_parent, nullptr);
+	(void)::ValidateRect(m_parent.get(), nullptr);
 	m_overlay.Layout();
 
 	RECT after{};
 	ASSERT_TRUE(::GetWindowRect(OverlayWindow(), &after));
 	EXPECT_FALSE(::EqualRect(&before, &after));
-	for (const HWND window : { m_parent, OverlayWindow(), InputWindow(), ListWindow() }) {
+	for (const cxx::WindowMessage::Handle window : { m_parent.get(), OverlayWindow(), InputWindow(), ListWindow() }) {
 		ASSERT_NE(nullptr, window);
 		RECT pending{};
 		EXPECT_FALSE(::GetUpdateRect(window, &pending, FALSE));
@@ -585,7 +735,7 @@ TEST_F(CommandPaletteOverlayTest, ShowCompletesTheFirstVisibleFrameSynchronously
 
 	// Showing the overlay is a presentation terminal: callers must not observe a
 	// visible-but-unpainted child while the parent editor continues its own paint.
-	for (const HWND window : { OverlayWindow(), InputWindow(), ListWindow(), ScrollbarWindow() }) {
+	for (const cxx::WindowMessage::Handle window : { OverlayWindow(), InputWindow(), ListWindow(), ScrollbarWindow() }) {
 		ASSERT_NE(nullptr, window);
 		RECT pending{};
 		EXPECT_FALSE(::GetUpdateRect(window, &pending, FALSE));
@@ -612,7 +762,7 @@ TEST_F(CommandPaletteOverlayTest, RoutesFocusedInputWheelToListAndCompletesRepai
 	EXPECT_FALSE(::GetUpdateRect(ListWindow(), &pending, FALSE));
 	RECT firstVisible{};
 	ASSERT_NE(LB_ERR, ::SendMessageW(ListWindow(), LB_GETITEMRECT,
-		static_cast<WPARAM>(topAfterDown), reinterpret_cast<LPARAM>(&firstVisible)));
+		cxx::WindowMessage::ToWord(topAfterDown), cxx::WindowMessage::ToLong(&firstVisible)));
 	EXPECT_LE(firstVisible.top, 0);
 	EXPECT_GT(firstVisible.bottom, 0);
 
@@ -627,7 +777,7 @@ TEST_F(CommandPaletteOverlayTest, OverlayThumbDragsMixedHeightRowsWithoutPending
 {
 	ASSERT_TRUE(m_overlay.Show(MixedHeightTestItems(), L"mixed-0"));
 	ASSERT_TRUE(::UpdateWindow(ListWindow()));
-	const HWND scrollbar = ScrollbarWindow();
+	const cxx::WindowMessage::Handle scrollbar = ScrollbarWindow();
 	ASSERT_NE(nullptr, scrollbar);
 	RECT client{};
 	ASSERT_TRUE(::GetClientRect(scrollbar, &client));
@@ -644,7 +794,7 @@ TEST_F(CommandPaletteOverlayTest, OverlayThumbDragsMixedHeightRowsWithoutPending
 	EXPECT_LT(top, static_cast<int>(MixedHeightTestItems().size()));
 	RECT firstVisible{};
 	ASSERT_NE(LB_ERR, ::SendMessageW(ListWindow(), LB_GETITEMRECT,
-		static_cast<WPARAM>(top), reinterpret_cast<LPARAM>(&firstVisible)));
+		cxx::WindowMessage::ToWord(top), cxx::WindowMessage::ToLong(&firstVisible)));
 	EXPECT_LE(firstVisible.top, 0);
 	EXPECT_GT(firstVisible.bottom, 0);
 	RECT pending{};
@@ -663,9 +813,9 @@ TEST_F(CommandPaletteOverlayTest, CompactRowsReserveTwoLinesOnlyForDetail)
 	RECT compact{};
 	RECT detail{};
 	ASSERT_NE(LB_ERR, ::SendMessageW(ListWindow(), LB_GETITEMRECT, 0,
-		reinterpret_cast<LPARAM>(&compact)));
+		cxx::WindowMessage::ToLong(&compact)));
 	ASSERT_NE(LB_ERR, ::SendMessageW(ListWindow(), LB_GETITEMRECT, 1,
-		reinterpret_cast<LPARAM>(&detail)));
+		cxx::WindowMessage::ToLong(&detail)));
 	const int dpi = static_cast<int>(::GetDpiForWindow(OverlayWindow()));
 	const int effectiveDpi = dpi == 0 ? 96 : dpi;
 	EXPECT_EQ(::MulDiv(22, effectiveDpi, 96), compact.bottom - compact.top);
@@ -698,16 +848,16 @@ TEST_F(CommandPaletteOverlayTest, SeparatorsAreVisibleButCannotBecomeAnswers)
 	};
 	ASSERT_TRUE(m_overlay.Show(items, L"branch"));
 	ASSERT_EQ(L"remote branches", std::wstring([&] {
-		const HWND list = ListWindow();
+		const cxx::WindowMessage::Handle list = ListWindow();
 		const int length = static_cast<int>(::SendMessageW(list, LB_GETTEXTLEN, 1, 0));
 		std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
-		::SendMessageW(list, LB_GETTEXT, 1, reinterpret_cast<LPARAM>(text.data()));
+		::SendMessageW(list, LB_GETTEXT, 1, cxx::WindowMessage::ToLong(text.data()));
 		text.resize(static_cast<std::size_t>(length));
 		return text;
 	}()));
 	::SendMessageW(ListWindow(), LB_SETCURSEL, 1, 0);
 	::SendMessageW(OverlayWindow(), WM_COMMAND,
-		MAKEWPARAM(kListControl, LBN_SELCHANGE), reinterpret_cast<LPARAM>(ListWindow()));
+		MAKEWPARAM(kListControl, LBN_SELCHANGE), cxx::WindowMessage::ToLong(ListWindow()));
 	MSG accept{ InputWindow(), WM_KEYDOWN, VK_RETURN, 0 };
 	EXPECT_TRUE(m_overlay.PreTranslateMessage(accept));
 	EXPECT_EQ((std::vector<std::wstring>{ L"branch" }), accepted);
@@ -784,12 +934,12 @@ TEST_F(CommandPaletteOverlayTest, LightSelectionUsesThemeElevationInsteadOfAccen
 	draw.hDC = dc;
 	draw.rcItem = row;
 	ASSERT_EQ(TRUE, ::SendMessageW(OverlayWindow(), WM_DRAWITEM, kListControl,
-		reinterpret_cast<LPARAM>(&draw)));
+		cxx::WindowMessage::ToLong(&draw)));
 	const COLORREF selectedPixel = ::GetPixel(dc, 120, 32);
-	EXPECT_EQ(light.listActiveSelectionBackground.ToColorRef(), selectedPixel);
-	EXPECT_NE(light.accent.ToColorRef(), selectedPixel);
+	EXPECT_EQ(light.Color(theme::ColorRole::ListActiveSelectionBackground).ToColorRef(), selectedPixel);
+	EXPECT_NE(light.Color(theme::ColorRole::Accent).ToColorRef(), selectedPixel);
 	// The owner-draw row is rounded independently from the LISTBOX band.
-	EXPECT_EQ(light.quickInputBackground.ToColorRef(), ::GetPixel(dc, 0, 0));
+	EXPECT_EQ(light.Color(theme::ColorRole::QuickInputBackground).ToColorRef(), ::GetPixel(dc, 0, 0));
 
 	::SelectObject(dc, previous);
 	::DeleteObject(bitmap);

@@ -21,6 +21,8 @@
 
 #include "StdAfx.h"
 #include "dlg/CDlgAbout.h"
+#include "cxx/WindowMessage.hpp"
+#include <CommCtrl.h>
 #include "uiparts/HandCursor.h"
 #include "util/file.h"
 #include "util/module.h"
@@ -100,8 +102,6 @@ const DWORD p_helpids[] = {	//12900
 	#define TARGET_DEBUG_MODE "R"
 #endif
 
-#define TSTR_TARGET_MODE _T(TARGET_STRING_MODEL) _T(TARGET_DEBUG_MODE)
-
 #if defined(CI_BUILD_URL)
 #pragma message("CI_BUILD_URL: " CI_BUILD_URL)
 #endif
@@ -113,7 +113,7 @@ namespace {
 	HFONT CreateAboutFont( const CDialog& dialog, int pointSize, int weight )
 	{
 		const auto hwnd = dialog.GetHwnd();
-		const auto baseFont = reinterpret_cast<HFONT>( ::SendMessageW( hwnd, WM_GETFONT, 0, 0 ) );
+		const auto baseFont = cxx::WindowMessage::Send<HFONT>(hwnd, WM_GETFONT);
 		LOGFONTW font{};
 		if( ::GetObjectW( baseFont, sizeof( font ), &font ) == 0 ) return nullptr;
 		const UINT dpi = ::GetDpiForWindow( hwnd );
@@ -168,16 +168,11 @@ namespace {
 	}
 }
 
-CDlgAbout::~CDlgAbout()
-{
-	if( m_headingFont != nullptr ) ::DeleteObject( m_headingFont );
-	if( m_sectionFont != nullptr ) ::DeleteObject( m_sectionFont );
-}
-
 /* モーダルダイアログの表示 */
-int CDlgAbout::DoModal( HINSTANCE hInstance, HWND hwndParent )
+int CDlgAbout::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent)
 {
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_ABOUT, (LPARAM)nullptr );
+	if (GetHwnd() || (parent && !::IsWindow(parent))) return -1;
+	return static_cast<int>(CDialog::DoModal(instance, parent, IDD_ABOUT));
 }
 
 /*! 初期化処理
@@ -185,10 +180,8 @@ int CDlgAbout::DoModal( HINSTANCE hInstance, HWND hwndParent )
 	@date 2011.04.10 nasukoji	各国語メッセージリソース対応
 	@date 2013.04.07 novice svn revision 情報追加
 */
-BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgAbout::OnInitDialog()
 {
-	_SetHwnd( hwndDlg );
-
 	WCHAR			szFile[_MAX_PATH];
 
 	/* この実行ファイルの情報 */
@@ -209,21 +202,23 @@ BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	DWORD dwVersionMS, dwVersionLS;
 	GetAppVersionInfo( nullptr, VS_VERSION_INFO, &dwVersionMS, &dwVersionLS );
 	
+	// Pass build metadata as text, including any percent signs in a URL.
 	cmemMsg.AppendStringF(
-		L"%s Ver. %d.%d.%d.%d " LTEXT(BUILD_ENV_NAME) LTEXT(VERSION_HASH) L"\r\n",
+		L"%ls Ver. %d.%d.%d.%d %ls%ls\r\n",
 		LS(STR_GSTR_APPNAME),
-		HIWORD(dwVersionMS), LOWORD(dwVersionMS), HIWORD(dwVersionLS), LOWORD(dwVersionLS) // e.g. {2, 3, 2, 0}
+		HIWORD(dwVersionMS), LOWORD(dwVersionMS), HIWORD(dwVersionLS), LOWORD(dwVersionLS), // e.g. {2, 3, 2, 0}
+		LTEXT(BUILD_ENV_NAME), LTEXT(VERSION_HASH)
 	);
 
 	// 2行目
 #ifdef GIT_COMMIT_HASH
-	cmemMsg.AppendString( L"(GitHash " _T(GIT_COMMIT_HASH) L")\r\n" );
-	buildSummary.AppendString( L"Git: " _T(GIT_COMMIT_HASH) L"\r\n" );
+	cmemMsg.AppendStringF( L"(GitHash %ls)\r\n", LTEXT(GIT_COMMIT_HASH) );
+	buildSummary.AppendStringF( L"Git: %ls\r\n", LTEXT(GIT_COMMIT_HASH) );
 #endif
 
 	// 3行目
 #ifdef GIT_REMOTE_ORIGIN_URL
-	cmemMsg.AppendString( L"(GitURL " _T(GIT_REMOTE_ORIGIN_URL) L")\r\n");
+	cmemMsg.AppendStringF( L"(GitURL %ls)\r\n", LTEXT(GIT_REMOTE_ORIGIN_URL) );
 #endif
 
 	// 段落区切り
@@ -232,8 +227,9 @@ BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	// コンパイル情報
 	CNativeW compileLine;
 	compileLine.AppendStringF(
-		L"Compiler: " _T(COMPILER_TYPE) _T(TARGET_M_SUFFIX) L"%d " TSTR_TARGET_MODE L" WIN%03x/I%03x/N%03x\r\n",
-		COMPILER_VER, WINVER, _WIN32_IE, _WIN32_WINNT
+		L"Compiler: %ls%ls%d %ls%ls WIN%03x/I%03x/N%03x\r\n",
+		LTEXT(COMPILER_TYPE), LTEXT(TARGET_M_SUFFIX), COMPILER_VER,
+		LTEXT(TARGET_STRING_MODEL), LTEXT(TARGET_DEBUG_MODE), WINVER, _WIN32_IE, _WIN32_WINNT
 	);
 	cmemMsg.AppendString( compileLine.GetStringPtr() );
 	buildSummary.AppendString( compileLine.GetStringPtr() );
@@ -242,15 +238,16 @@ BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	//	Oct. 22, 2005 genta タイムスタンプ取得の共通関数利用
 	CFileTime cFileTime;
 	GetLastWriteTimestamp( szFile, &cFileTime );
+	const auto modified = cFileTime.GetSYSTEMTIME();
 	CNativeW modifiedLine;
 	modifiedLine.AppendStringF(
 		L"Modified: %d/%d/%d %02d:%02d:%02d\r\n",
-		cFileTime->wYear,
-		cFileTime->wMonth,
-		cFileTime->wDay,
-		cFileTime->wHour,
-		cFileTime->wMinute,
-		cFileTime->wSecond
+		modified.wYear,
+		modified.wMonth,
+		modified.wDay,
+		modified.wHour,
+		modified.wMinute,
+		modified.wSecond
 	);
 	cmemMsg.AppendString( modifiedLine.GetStringPtr() );
 	buildSummary.AppendString( modifiedLine.GetStringPtr() );
@@ -282,7 +279,7 @@ BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	//	From Here Dec. 2, 2002 genta
 	//	アイコンをカスタマイズアイコンに合わせる
 	HICON hIcon = GetAppIcon( m_hInstance, ICON_DEFAULT_APP, FN_APP_ICON, false );
-	HWND hIconWnd = GetItemHwnd( IDC_STATIC_MYICON );
+	const auto hIconWnd = GetItemHwnd( IDC_STATIC_MYICON );
 	
 	if( hIconWnd != nullptr && hIcon != nullptr ){
 		ApiWrap::StCtl_SetIcon( hIconWnd, hIcon );
@@ -290,7 +287,7 @@ BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	//	To Here Dec. 2, 2002 genta
 
 	/* 基底クラスメンバ */
-	(void)CDialog::OnInitDialog( GetHwnd(), wParam, lParam );
+	(void)CDialog::OnInitDialog();
 
 	::SetDlgItemTextW( GetHwnd(), IDC_STATIC_ABOUT_NAME, GetAppName() );
 #ifdef _WIN64
@@ -309,30 +306,30 @@ BOOL CDlgAbout::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		architecture, configuration );
 	::SetDlgItemTextW( GetHwnd(), IDC_STATIC_ABOUT_VERSION, versionText );
 
-	m_headingFont = CreateAboutFont( *this, 14, FW_SEMIBOLD );
-	m_sectionFont = CreateAboutFont( *this, 9, FW_SEMIBOLD );
-	if( m_headingFont != nullptr ){
-		SetWindowFont( GetItemHwnd( IDC_STATIC_ABOUT_NAME ), m_headingFont, TRUE );
+	m_headingFont.reset(CreateAboutFont(*this, 14, FW_SEMIBOLD));
+	m_sectionFont.reset(CreateAboutFont(*this, 9, FW_SEMIBOLD));
+	if (m_headingFont) {
+		SetWindowFont(GetItemHwnd(IDC_STATIC_ABOUT_NAME), m_headingFont.get(), TRUE);
 	}
-	if( m_sectionFont != nullptr ){
-		SetWindowFont( GetItemHwnd( IDC_STATIC_ABOUT_BUILD_HEADING ), m_sectionFont, TRUE );
-		SetWindowFont( GetItemHwnd( IDC_STATIC_ABOUT_LINKS_HEADING ), m_sectionFont, TRUE );
+	if (m_sectionFont) {
+		SetWindowFont(GetItemHwnd(IDC_STATIC_ABOUT_BUILD_HEADING), m_sectionFont.get(), TRUE);
+		SetWindowFont(GetItemHwnd(IDC_STATIC_ABOUT_LINKS_HEADING), m_sectionFont.get(), TRUE);
 	}
 	CompactAboutFooter( *this );
 
 	// URLウィンドウをサブクラス化する
-	m_UrlUrWnd.SetSubclassWindow( GetItemHwnd( IDC_STATIC_URL_UR ) );
+	m_UrlUrWnd.Attach(*this, IDC_STATIC_URL_UR);
 #ifdef GIT_REMOTE_ORIGIN_URL
-	m_UrlGitWnd.SetSubclassWindow( GetItemHwnd( IDC_STATIC_URL_GIT ) );
+	m_UrlGitWnd.Attach(*this, IDC_STATIC_URL_GIT);
 #endif
 #ifdef CI_BUILD_NUMBER_LABEL
-	m_UrlBuildLinkWnd.SetSubclassWindow( GetItemHwnd( IDC_STATIC_URL_CI_BUILD ) );
+	m_UrlBuildLinkWnd.Attach(*this, IDC_STATIC_URL_CI_BUILD);
 #endif
 #if defined( GITHUB_COMMIT_URL )
-	m_UrlGitHubCommitWnd.SetSubclassWindow( GetItemHwnd( IDC_STATIC_URL_GITHUB_COMMIT ) );
+	m_UrlGitHubCommitWnd.Attach(*this, IDC_STATIC_URL_GITHUB_COMMIT);
 #endif
 #if defined( GITHUB_PR_HEAD_URL )
-	m_UrlGitHubPRWnd.SetSubclassWindow( GetItemHwnd( IDC_STATIC_URL_GITHUB_PR ) );
+	m_UrlGitHubPRWnd.Attach(*this, IDC_STATIC_URL_GITHUB_PR);
 #endif
 
 	//	Oct. 22, 2005 genta 原作者ホームページが無くなったので削除
@@ -406,203 +403,114 @@ LPVOID CDlgAbout::GetHelpIdTable(void)
 	return (LPVOID)p_helpids;
 }
 
-BOOL CUrlWnd::SetSubclassWindow( HWND hWnd )
+void CDlgAbout::Link::Attach(const CDlgAbout& dialog, int id)
 {
-	// STATICウィンドウをサブクラス化する
-	// 元のSTATICは WS_TABSTOP, SS_NOTIFY スタイルのものを使用すること
-	if( GetHwnd() != nullptr )
-		return FALSE;
-	if( !IsWindow( hWnd ) )
-		return FALSE;
+	const auto control = ::GetDlgItem(dialog.GetHwnd(), id);
+	if (!control || !::SetWindowSubclass(control, Proc, id, reinterpret_cast<DWORD_PTR>(this))) return;
 
-	// サブクラス化を実行する
-	LONG_PTR lptr;
-	SetLastError( 0 );
-	lptr = SetWindowLongPtr( hWnd, GWLP_USERDATA, (LONG_PTR)this );
-	if( lptr == 0 && GetLastError() != 0 )
-		return FALSE;
-	m_pOldProc = (WNDPROC)SetWindowLongPtr( hWnd, GWLP_WNDPROC, (LONG_PTR)UrlWndProc );
-	if( m_pOldProc == nullptr )
-		return FALSE;
-	m_hWnd = hWnd;
-
-	// 下線付きフォントに変更する
-	HFONT hFont;
-	LOGFONT lf;
-	hFont = (HFONT)SendMessageAny( hWnd, WM_GETFONT, (WPARAM)0, (LPARAM)0 );
-	GetObject( hFont, sizeof(lf), &lf );
-	lf.lfUnderline = TRUE;
-	m_hFont = CreateFontIndirect( &lf );
-	if(m_hFont != nullptr)
-		SendMessageAny( hWnd, WM_SETFONT, (WPARAM)m_hFont, (LPARAM)FALSE );
-
-	// 設定されているテキストを取得する
-	std::wstring strText;
-	if( ApiWrap::Wnd_GetText( hWnd, strText ) ){
-		// サイズを調整する
-		auto retSetText = OnSetText( strText.data(), strText.length() );
-		return retSetText ? TRUE : FALSE;
+	// Keep the original font if the control has no usable font or GDI
+	// cannot allocate its underlined variant.
+	LOGFONTW font{};
+	const auto base = cxx::WindowMessage::Send<HFONT>(control, WM_GETFONT);
+	if (base && ::GetObjectW(base, sizeof(font), &font)) {
+		font.lfUnderline = TRUE;
+		m_font.reset(::CreateFontIndirectW(&font));
+		if (m_font) cxx::WindowMessage::Send(control, WM_SETFONT, m_font.get(), FALSE);
 	}
 
-	return FALSE;
+	std::wstring text;
+	if (ApiWrap::Wnd_GetText(control, text)) SizeToText(control, text.c_str());
 }
 
-LRESULT CALLBACK CUrlWnd::UrlWndProc( HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam )
+LRESULT CALLBACK CDlgAbout::Link::Proc(cxx::WindowMessage::Handle control, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param, UINT_PTR id, DWORD_PTR context)
 {
-	CUrlWnd* pUrlWnd = (CUrlWnd*)GetWindowLongPtr( hWnd, GWLP_USERDATA );
-
-	HDC hdc;
-	POINT pt;
-	RECT rc;
-
-	switch ( msg ) {
+	auto& link = *reinterpret_cast<Link*>(context);
+	switch (message) {
 	case WM_SETCURSOR:
-		// カーソル形状変更
-		SetHandCursor();		// Hand Cursorを設定 2013/1/29 Uchi
-		return (LRESULT)0;
+		SetHandCursor();
+		return 0;
 	case WM_LBUTTONDOWN:
-		// キーボードフォーカスを自分に当てる
-		SendMessageAny( GetParent(hWnd), WM_NEXTDLGCTL, (WPARAM)hWnd, (LPARAM)1 );
+		cxx::WindowMessage::Send(::GetParent(control), WM_NEXTDLGCTL, control, TRUE);
 		break;
 	case WM_SETFOCUS:
 	case WM_KILLFOCUS:
-		// 再描画
-		InvalidateRect( hWnd, nullptr, TRUE );
-		UpdateWindow( hWnd );
+		::InvalidateRect(control, nullptr, TRUE);
+		::UpdateWindow(control);
 		break;
 	case WM_GETDLGCODE:
-		// デフォルトプッシュボタンのように振舞う（Enterキーの有効化）
-		// 方向キーは無効化（IEのバージョン情報ダイアログと同様）
 		return DLGC_DEFPUSHBUTTON | DLGC_WANTARROWS;
 	case WM_MOUSEMOVE:
-		// カーソルがウィンドウ内に入ったらタイマー起動
-		// ウィンドウ外に出たらタイマー削除
-		// 各タイミングで再描画
-		BOOL bHilighted;
-		pt.x = LOWORD( lParam );
-		pt.y = HIWORD( lParam );
-		GetClientRect( hWnd, &rc );
-		bHilighted = PtInRect( &rc, pt );
-		if( bHilighted != pUrlWnd->m_bHilighted ){
-			pUrlWnd->m_bHilighted = bHilighted;
-			InvalidateRect( hWnd, nullptr, TRUE );
-			if( pUrlWnd->m_bHilighted )
-				SetTimer( hWnd, 1, 200, nullptr );
-			else
-				KillTimer( hWnd, 1 );
+		if (!link.m_highlighted) {
+			TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, control, 0 };
+			if (::TrackMouseEvent(&tracking)) {
+				link.m_highlighted = true;
+				::InvalidateRect(control, nullptr, TRUE);
+			}
 		}
 		break;
-	case WM_TIMER:
-		// カーソルがウィンドウ外にある場合にも WM_MOUSEMOVE を送る
-		GetCursorPos( &pt );
-		ScreenToClient( hWnd, &pt );
-		GetClientRect( hWnd, &rc );
-		if( !PtInRect( &rc, pt ) )
-			SendMessageAny( hWnd, WM_MOUSEMOVE, 0, MAKELONG( pt.x, pt.y ) );
+	case WM_MOUSELEAVE:
+		link.m_highlighted = false;
+		::InvalidateRect(control, nullptr, TRUE);
 		break;
 	case WM_PAINT: {
-		// ウィンドウの描画
-		PAINTSTRUCT ps;
-		HFONT hFont;
-		HFONT hFontOld;
-		WCHAR szText[512];
-
-		hdc = BeginPaint( hWnd, &ps );
-
-		// 現在のクライアント矩形、テキスト、フォントを取得する
-		GetClientRect( hWnd, &rc );
-		GetWindowText( hWnd, szText, int(std::size(szText)) );
-		hFont = (HFONT)SendMessageAny( hWnd, WM_GETFONT, (WPARAM)0, (LPARAM)0 );
-
-		// テキスト描画
-		SetBkMode( hdc, TRANSPARENT );
-		const auto mode = IsDarkModeActive()
-			? theme::ThemeMode::Dark : theme::ThemeMode::Light;
-		const auto palette = theme::CThemeService::EffectivePalette( mode );
-		SetTextColor( hdc, (pUrlWnd->m_bHilighted ? palette.buttonHoverBackground : palette.accent).ToColorRef() );
-		hFontOld = (HFONT)SelectObject( hdc, (HGDIOBJ)hFont );
-		::TextOutW(hdc, ::DpiScaleX(2), 0, PSZ_ARGS(szText));
-		SelectObject( hdc, (HGDIOBJ)hFontOld );
-
-		// フォーカス枠描画
-		if( GetFocus() == hWnd )
-			DrawFocusRect( hdc, &rc );
-
-		EndPaint( hWnd, &ps );
-		return (LRESULT)0;
+		PAINTSTRUCT paint{};
+		const auto dc = ::BeginPaint(control, &paint);
+		if (!dc) return 0;
+		RECT bounds{};
+		::GetClientRect(control, &bounds);
+		WCHAR text[512]{};
+		const auto length = ::GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+		const auto font = cxx::WindowMessage::Send<HFONT>(control, WM_GETFONT);
+		const auto old = font ? ::SelectObject(dc, font) : nullptr;
+		::SetBkMode(dc, TRANSPARENT);
+		const auto mode = IsDarkModeActive() ? theme::ThemeMode::Dark : theme::ThemeMode::Light;
+		const auto palette = theme::CThemeService::EffectivePalette(mode);
+		const auto role = link.m_highlighted ? theme::ColorRole::ButtonHoverBackground : theme::ColorRole::Accent;
+		::SetTextColor(dc, palette.Color(role).ToColorRef());
+		::TextOutW(dc, ::DpiScaleX(2), 0, text, length);
+		if (old) ::SelectObject(dc, old);
+		if (::GetFocus() == control) ::DrawFocusRect(dc, &bounds);
+		::EndPaint(control, &paint);
+		return 0;
 	}
 	case WM_ERASEBKGND: {
-		hdc = (HDC)wParam;
-		GetClientRect( hWnd, &rc );
-
-		// 親の背景を使い、ホバー色だけを変える。
-		HBRUSH hbr = FORWARD_WM_CTLCOLORSTATIC( GetParent( hWnd ), hdc, hWnd, SendMessageAny );
-		HBRUSH hbrOld = (HBRUSH)SelectObject( hdc, hbr );
-		::PatBlt( hdc, rc.left, rc.top, rc.right, rc.bottom, PATCOPY );
-		SelectObject( hdc, hbrOld );
-		return (LRESULT)1;
-	}
-	case WM_DESTROY:
-		// 後始末
-		KillTimer( hWnd, 1 );
-		SetWindowLongPtr( hWnd, GWLP_WNDPROC, (LONG_PTR)pUrlWnd->m_pOldProc );
-		if( pUrlWnd->m_hFont != nullptr )
-			DeleteObject( pUrlWnd->m_hFont );
-		pUrlWnd->m_hWnd = nullptr;
-		pUrlWnd->m_hFont = nullptr;
-		pUrlWnd->m_bHilighted = FALSE;
-		pUrlWnd->m_pOldProc = nullptr;
-		return (LRESULT)0;
-	case WM_SETTEXT:
-		return pUrlWnd->OnSetText( (LPCWSTR)lParam ) ? TRUE : FALSE;
-	default:
+		const auto dc = reinterpret_cast<HDC>(word);
+		RECT bounds{};
+		const auto background = cxx::WindowMessage::Send<HBRUSH>(
+			::GetParent(control), WM_CTLCOLORSTATIC, dc, control);
+		if (background && ::GetClientRect(control, &bounds) && ::FillRect(dc, &bounds, background)) return 1;
 		break;
 	}
-
-	return CallWindowProc( pUrlWnd->m_pOldProc, hWnd, msg, wParam, lParam );
+	case WM_NCDESTROY: {
+		::RemoveWindowSubclass(control, Proc, id);
+		const auto result = ::DefSubclassProc(control, message, word, param);
+		link.m_font.reset(nullptr);
+		link.m_highlighted = false;
+		return result;
+	}
+	case WM_SETTEXT: {
+		const auto result = ::DefSubclassProc(control, message, word, param);
+		if (result) SizeToText(control, reinterpret_cast<const wchar_t*>(param));
+		return result;
+	}
+	}
+	return ::DefSubclassProc(control, message, word, param);
 }
-//@@@ 2002.01.18 add end
 
-//WM_SETTEXTハンドラ
-//https://docs.microsoft.com/en-us/windows/desktop/winmsg/wm-settext
-bool CUrlWnd::OnSetText( _In_opt_z_ LPCWSTR pchText, _In_opt_ size_t cchText ) const
+void CDlgAbout::Link::SizeToText(cxx::WindowMessage::Handle control, const wchar_t* text)
 {
-	// 標準のメッセージハンドラに処理させる
-	auto retSetText = ::CallWindowProc( m_pOldProc, GetHwnd(), WM_SETTEXT, 0, (LPARAM)pchText );
-	if ( retSetText == FALSE ) {
-		return false;
-	}
-
-	// サイズを調整のためにDCを取得
-	HDC hDC = ::GetDC( GetHwnd() );
-	auto hObj = ::SelectObject( hDC, GetFont() );
-
-	// DrawText関数を使ってサイズを計測する
-	// ※この処理は実際には描かない
-	CMyRect rcText;
-	int retDrawText = ::DrawText( hDC, pchText, static_cast<int>(cchText), &rcText, DT_CALCRECT );
-
-	// DCの後始末
-	::SelectObject( hDC, hObj );
-	::ReleaseDC( GetHwnd(), hDC );
-
-	// サイズを取得できなければ処理失敗とする
-	if ( retDrawText == 0 ) {
-		return false;
-	}
-
-	// マージン用にシステム設定値を取得する。
-	// ※ユーザーが変えられる値なので毎回取りに行く（EDGE = 2px on 96dpi）
-	const int cxEdge = ::GetSystemMetrics( SM_CXEDGE );
-	const int cyEdge = ::GetSystemMetrics( SM_CYEDGE );
-
-	// 計測結果のRECT構造体をSIZE構造体に読み替え、マージンを付加する
-	SIZE size;
-	size.cx = cxEdge + rcText.Width() + cxEdge;
-	size.cy = cyEdge + rcText.Height() + cyEdge;
-
-	// マージン込みのサイズをウインドウに反映する
-	auto retSetPos = ::SetWindowPos( GetHwnd(), nullptr, 0, 0, size.cx, size.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER );
-
-	return retSetPos != FALSE;
+	if (!text || !*text) return;
+	cxx::ResourceHolder<&::ReleaseDC> dc(control);
+	dc.reset(::GetDC(control));
+	if (!dc) return;
+	const auto font = cxx::WindowMessage::Send<HFONT>(control, WM_GETFONT);
+	const auto old = font ? ::SelectObject(dc.get(), font) : nullptr;
+	RECT bounds{};
+	const auto measured = ::DrawTextW(dc.get(), text, -1, &bounds, DT_CALCRECT);
+	if (old) ::SelectObject(dc.get(), old);
+	if (!measured) return;
+	const int width = bounds.right - bounds.left + 2 * ::GetSystemMetrics(SM_CXEDGE);
+	const int height = bounds.bottom - bounds.top + 2 * ::GetSystemMetrics(SM_CYEDGE);
+	::SetWindowPos(control, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER);
 }

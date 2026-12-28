@@ -8,7 +8,11 @@
 
 #include "workbench/output/OutputServiceNotificationDispatcher.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
+
+#include <exception>
 #include <limits>
+#include <system_error>
 #include <utility>
 
 namespace workbench::output {
@@ -24,6 +28,7 @@ OutputServiceNotificationDispatcher::OutputServiceNotificationDispatcher(
 	: m_modelMutex(modelMutex)
 	, m_drainCondition(drainCondition)
 	, m_limits(limits)
+	, m_listeners(std::make_shared<ListenerRegistry>())
 {
 	if (m_limits.maximumSubscriptions == 0) m_limits.maximumSubscriptions = 1;
 	if (m_limits.maximumPendingNotifications == 0) m_limits.maximumPendingNotifications = 1;
@@ -34,22 +39,16 @@ void OutputServiceNotificationDispatcher::SaturatingIncrement(std::uint64_t& val
 	if (value != std::numeric_limits<std::uint64_t>::max()) ++value;
 }
 
-std::optional<OutputServiceSubscriptionId> OutputServiceNotificationDispatcher::Subscribe(OutputServiceListener listener)
+OutputSubscription OutputServiceNotificationDispatcher::Observe(OutputServiceListener listener)
 {
-	if (!listener) return std::nullopt;
+	if (!listener) return {};
+	auto target = std::make_shared<const OutputServiceListener>(std::move(listener));
 	std::lock_guard lock(m_modelMutex);
-	if (m_stopped || m_subscriptions.size() == m_limits.maximumSubscriptions || m_nextSubscriptionId == 0) {
-		return std::nullopt;
-	}
-	const auto subscriptionId = m_nextSubscriptionId++;
-	m_subscriptions.emplace(subscriptionId, std::move(listener));
-	return subscriptionId;
-}
-
-void OutputServiceNotificationDispatcher::Unsubscribe(const OutputServiceSubscriptionId subscriptionId) noexcept
-{
-	std::lock_guard lock(m_modelMutex);
-	m_subscriptions.erase(subscriptionId);
+	if (m_stopped || m_nextSubscriptionId == 0) return {};
+	auto connection = ListenerRegistry::AttachPrepared(m_listeners, m_nextSubscriptionId, target,
+		m_limits.maximumSubscriptions);
+	if (connection) ++m_nextSubscriptionId;
+	return connection;
 }
 
 bool OutputServiceNotificationDispatcher::QueueLocked(const std::uint64_t revision, const EOutputChangeKind kind,
@@ -61,20 +60,12 @@ bool OutputServiceNotificationDispatcher::QueueLocked(const std::uint64_t revisi
 			SaturatingIncrement(m_droppedNotificationCount);
 			return false;
 		}
-		PendingNotification pending{ .change = { .revision = revision, .kind = kind } };
-		if (channelId) pending.change.channelId.emplace(*channelId);
-		if (activeChannelId) pending.change.activeChannelId.emplace(*activeChannelId);
-		pending.subscriberIds.reserve(m_subscriptions.size());
-		for (const auto& [subscriptionId, ignored] : m_subscriptions) {
-			(void)ignored;
-			pending.subscriberIds.push_back(subscriptionId);
-		}
-		m_pendingNotifications.push_back(std::move(pending));
+		m_pendingNotifications.emplace_back(*m_listeners, revision, kind, channelId, activeChannelId);
 		if (m_draining) return false;
 		m_draining = true;
 		return true;
 	}
-	catch (...) {
+	catch (const std::exception&) {
 		// A notification is advisory.  Allocation failure must not roll back the
 		// already accepted provider mutation.
 		SaturatingIncrement(m_droppedNotificationCount);
@@ -82,11 +73,11 @@ bool OutputServiceNotificationDispatcher::QueueLocked(const std::uint64_t revisi
 	}
 }
 
-void OutputServiceNotificationDispatcher::StopLocked() noexcept
+OutputServiceNotificationDispatcher::RetiredListeners OutputServiceNotificationDispatcher::StopLocked() noexcept
 {
 	m_stopped = true;
-	m_subscriptions.clear();
 	m_pendingNotifications.clear();
+	return std::move(m_listeners);
 }
 
 bool OutputServiceNotificationDispatcher::IsDrainingLocked() const noexcept
@@ -116,7 +107,7 @@ bool OutputServiceNotificationDispatcher::WaitForDrain() noexcept
 	try {
 		m_drainCondition.wait(lock, [this] { return !m_draining; });
 	}
-	catch (...) {
+	catch (const std::system_error&) {
 		return m_draining;
 	}
 	return false;
@@ -131,7 +122,7 @@ void OutputServiceNotificationDispatcher::Drain() noexcept
 	}
 
 	for (;;) {
-		PendingNotification pending;
+		std::optional<PendingNotification> pending;
 		{
 			std::lock_guard lock(m_modelMutex);
 			if (m_pendingNotifications.empty()) {
@@ -140,40 +131,28 @@ void OutputServiceNotificationDispatcher::Drain() noexcept
 				m_drainCondition.notify_all();
 				return;
 			}
-			pending = std::move(m_pendingNotifications.front());
+			pending.emplace(std::move(m_pendingNotifications.front()));
 			m_pendingNotifications.pop_front();
 		}
 
-		for (const auto subscriptionId : pending.subscriberIds) {
-			OutputServiceListener listener;
-			bool listenerCopyFailed{};
+		for (const auto subscriptionId : pending->Subscribers()) {
+			std::shared_ptr<const OutputServiceListener> target;
 			{
 				std::lock_guard lock(m_modelMutex);
-				const auto found = m_subscriptions.find(subscriptionId);
-				if (found != m_subscriptions.end()) {
-					try {
-						listener = found->second;
-					}
-					catch (...) {
-						// Copying a listener is advisory work too. Keep the provider
-						// alive when a stateful target rejects the copy, and let later
-						// subscribers and queued notifications continue.
-						SaturatingIncrement(m_droppedNotificationCount);
-						SaturatingIncrement(m_listenerFailureCount);
-						listenerCopyFailed = true;
-					}
-				}
+				if (m_listeners) target = m_listeners->Acquire(subscriptionId);
 			}
-			if (listenerCopyFailed) continue;
-			if (!listener) continue;
-			try {
-				// Callbacks are deliberately outside the provider model lock.  They
-				// may reenter, unsubscribe, or request a deferred Stop.
-				listener(pending.change);
+			if (!target) continue;
+
+			// Acquisition commits this delivery. Copying and destroying a
+			// user-defined target can reenter the provider just like invocation.
+			OutputServiceListener listener;
+			if (!platform::foundation::CallbackBoundary::Try([&] { listener = *target; })) {
+				std::lock_guard lock(m_modelMutex);
+				SaturatingIncrement(m_droppedNotificationCount);
+				SaturatingIncrement(m_listenerFailureCount);
+				continue;
 			}
-			catch (...) {
-				// An advisory observer cannot suppress later observers or mutate the
-				// terminal state of the provider by throwing.
+			if (!platform::foundation::CallbackBoundary::Try([&] { listener(pending->Change()); })) {
 				std::lock_guard lock(m_modelMutex);
 				SaturatingIncrement(m_listenerFailureCount);
 			}
@@ -183,7 +162,7 @@ void OutputServiceNotificationDispatcher::Drain() noexcept
 
 bool OutputServiceNotificationDispatcher::HasSubscriptionsLocked() const noexcept
 {
-	return !m_subscriptions.empty();
+	return m_listeners && m_listeners->HasListeners();
 }
 
 } // namespace workbench::output

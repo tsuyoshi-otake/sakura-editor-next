@@ -3,11 +3,43 @@
 #include "terminal/input/SakuraTerminalInputAdapter.h"
 #include "terminal/model/TerminalModel.h"
 #include "terminal/parser/TerminalParser.h"
-#include "terminal/window/TerminalInput.h"
+#include "terminal/input/TerminalInput.h"
+#include "terminal/presentation/TerminalInputPolicy.h"
+#include "terminal/vendor/windows_terminal/sakura_compat/WindowsTerminalCompat.h"
+#include "terminal/vendor/windows_terminal/src/terminal/input/terminalInput.hpp"
 
 #include <Windows.h>
 
 namespace {
+
+// The adapter relies on the import's force-disable contract even across
+// input mode resets. Verify it against a decoder that accepts the same mode.
+TEST(TerminalInput, ForcedOffKittyProtocolPreservesLegacyEnterAcrossReset)
+{
+	using Input = Microsoft::Console::VirtualTerminal::TerminalInput;
+	constexpr auto mode = Input::KittyKeyboardProtocolMode::Replace;
+	constexpr auto flags = Input::KittyKeyboardProtocolFlags::ReportAllKeysAsEscapeCodes;
+	INPUT_RECORD enter{};
+	enter.EventType = KEY_EVENT;
+	auto& key = enter.Event.KeyEvent;
+	key.bKeyDown = TRUE;
+	key.wRepeatCount = 1;
+	key.wVirtualKeyCode = VK_RETURN;
+	key.wVirtualScanCode = 0x1c;
+	key.uChar.UnicodeChar = L'\r';
+
+	Input control;
+	control.SetKittyKeyboardProtocol(flags, mode);
+	EXPECT_EQ(std::wstring(L"\x1b[13u"), control.HandleKey(enter));
+
+	Input guarded;
+	guarded.ForceDisableKittyKeyboardProtocol(true);
+	guarded.SetKittyKeyboardProtocol(flags, mode);
+	EXPECT_EQ(std::wstring(L"\r"), guarded.HandleKey(enter));
+	guarded.ResetInputModes();
+	guarded.SetKittyKeyboardProtocol(flags, mode);
+	EXPECT_EQ(std::wstring(L"\r"), guarded.HandleKey(enter));
+}
 
 TEST(TerminalInput, EncodesSplitSurrogateTextAsUtf8)
 {

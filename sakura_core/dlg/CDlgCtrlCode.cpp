@@ -18,7 +18,6 @@
 #include "func/Funccode.h"
 #include "util/shell.h"
 #include "CSelectLang.h"
-#include "basis/CMyString.h"
 #include "sakura_rc.h"
 #include "sakura.hh"
 
@@ -31,53 +30,48 @@ const DWORD p_helpids[] = {	//13300
 	0, 0
 };
 
-struct ctrl_info_t {
-	wchar_t			code;		//入力する文字コード
-	unsigned int	vKey;		//表記
-	WCHAR			name[4];	//名前
-	const WCHAR		*jname;		//説明
-} static p_ctrl_list[] = {
-	{ 0x0000, 0x00c0, L"NUL", L""	}, //NULL 空文字
-	{ 0x0001, 'A', L"SOH", L""	}, //START OF HEADING ヘッダー開始
-	{ 0x0002, 'B', L"STX", L""	}, //START OF TEXT テキスト開始
-	{ 0x0003, 'C', L"ETX", L""	}, //END OF TEXT テキスト終了
-	{ 0x0004, 'D', L"EOT", L""	}, //END OF TRANSMISSION 転送終了
-	{ 0x0005, 'E', L"ENQ", L""	}, //ENQUIRY 照会
-	{ 0x0006, 'F', L"ACK", L""	}, //ACKNOWLEDGE 受信OK
-	{ 0x0007, 'G', L"BEL", L""	}, //BELL 警告(ベル)
-	{ 0x0008, 'H', L"BS",  L""	}, //BACKSPACE 後退
-	{ 0x0009, 'I', L"HT",  L""	}, //horizontal tabulation (HT) タブ
-	{ 0x000a, 'J', L"LF",  L""	},	//LINE FEED (LF); new line (NL); end of line(EOL) 改行
-	{ 0x000b, 'K', L"VT",  L""	}, //vertical tabulation (VT) 垂直タブ
-	{ 0x000c, 'L', L"FF",  L""	},	//FORM FEED (FF) 改ページ
-	{ 0x000d, 'M', L"CR",  L""	}, //CARRIAGE RETURN 復帰
-	{ 0x000e, 'N', L"SO",  L""	}, //SHIFT OUT シフトアウト
-	{ 0x000f, 'O', L"SI",  L""	}, //SHIFT IN シフトイン
-	{ 0x0010, 'P', L"DLE", L""	}, //DATA LINK ESCAPE データリンクエスケープ
-	{ 0x0011, 'Q', L"DC1", L""    }, //DEVICE CONTROL ONE 装置制御1
-	{ 0x0012, 'R', L"DC2", L""    }, //DEVICE CONTROL TWO 装置制御2
-	{ 0x0013, 'S', L"DC3", L""    }, //DEVICE CONTROL THREE 装置制御3
-	{ 0x0014, 'T', L"DC4", L""    }, //DEVICE CONTROL FOUR 装置制御4
-	{ 0x0015, 'U', L"NAK", L""	}, //NEGATIVE ACKNOWLEDGE 受信失敗
-	{ 0x0016, 'V', L"SYN", L""	}, //SYNCHRONOUS IDLE 同期
-	{ 0x0017, 'W', L"ETB", L""	}, //END OF TRANSMISSION BLOCK 転送ブロック終了
-	{ 0x0018, 'X', L"CAN", L""	}, //CANCEL キャンセル
-	{ 0x0019, 'Y', L"EM",  L""	}, //END OF MEDIUM メディア終了
-	{ 0x001a, 'Z', L"SUB", L""	}, //SUBSTITUTE 置換
-	{ 0x001b, 0x00db, L"ESC", L""	}, //ESCAPE エスケープ
-	{ 0x001c, 0x00dc, L"FS",  L"" }, //file separator (FS) フォーム区切
-	{ 0x001d, 0x00dd, L"GS",  L"" }, //group separator (GS) グループ区切
-	{ 0x001e, 0x00de, L"RS",  L"" }, //record separator (RS) レコード区切
-	{ 0x001f, 0x00e2, L"US",  L"" }, //unit separator (US) ユニット区切
-	{ 0x007f, 0x00bf, L"DEL", L""	}, //DELETE 削除
-
-	//internal data
-	{ 0x001f, 0x00df, L"US",  nullptr }	//PC98 "_"  //unit separator (US)
+struct ControlCode {
+	const wchar_t code{};
+	const unsigned int vKey{};
+	const WCHAR name[4]{};
 };
-// Feb. 12, 2003 MIK longが抜けていた
 
-// LMP: Added, nasukoji changed
-static CLoadString cLabel_jname[std::size(p_ctrl_list) ];
+static constexpr ControlCode codes[] = {
+	{ 0x0000, 0x00c0, L"NUL" }, //NULL 空文字
+	{ 0x0001, 'A', L"SOH" }, //START OF HEADING ヘッダー開始
+	{ 0x0002, 'B', L"STX" }, //START OF TEXT テキスト開始
+	{ 0x0003, 'C', L"ETX" }, //END OF TEXT テキスト終了
+	{ 0x0004, 'D', L"EOT" }, //END OF TRANSMISSION 転送終了
+	{ 0x0005, 'E', L"ENQ" }, //ENQUIRY 照会
+	{ 0x0006, 'F', L"ACK" }, //ACKNOWLEDGE 受信OK
+	{ 0x0007, 'G', L"BEL" }, //BELL 警告(ベル)
+	{ 0x0008, 'H', L"BS" }, //BACKSPACE 後退
+	{ 0x0009, 'I', L"HT" }, //horizontal tabulation (HT) タブ
+	{ 0x000a, 'J', L"LF" },	//LINE FEED (LF); new line (NL); end of line(EOL) 改行
+	{ 0x000b, 'K', L"VT" }, //vertical tabulation (VT) 垂直タブ
+	{ 0x000c, 'L', L"FF" },	//FORM FEED (FF) 改ページ
+	{ 0x000d, 'M', L"CR" }, //CARRIAGE RETURN 復帰
+	{ 0x000e, 'N', L"SO" }, //SHIFT OUT シフトアウト
+	{ 0x000f, 'O', L"SI" }, //SHIFT IN シフトイン
+	{ 0x0010, 'P', L"DLE" }, //DATA LINK ESCAPE データリンクエスケープ
+	{ 0x0011, 'Q', L"DC1" }, //DEVICE CONTROL ONE 装置制御1
+	{ 0x0012, 'R', L"DC2" }, //DEVICE CONTROL TWO 装置制御2
+	{ 0x0013, 'S', L"DC3" }, //DEVICE CONTROL THREE 装置制御3
+	{ 0x0014, 'T', L"DC4" }, //DEVICE CONTROL FOUR 装置制御4
+	{ 0x0015, 'U', L"NAK" }, //NEGATIVE ACKNOWLEDGE 受信失敗
+	{ 0x0016, 'V', L"SYN" }, //SYNCHRONOUS IDLE 同期
+	{ 0x0017, 'W', L"ETB" }, //END OF TRANSMISSION BLOCK 転送ブロック終了
+	{ 0x0018, 'X', L"CAN" }, //CANCEL キャンセル
+	{ 0x0019, 'Y', L"EM" }, //END OF MEDIUM メディア終了
+	{ 0x001a, 'Z', L"SUB" }, //SUBSTITUTE 置換
+	{ 0x001b, 0x00db, L"ESC" }, //ESCAPE エスケープ
+	{ 0x001c, 0x00dc, L"FS" }, //file separator (FS) フォーム区切
+	{ 0x001d, 0x00dd, L"GS" }, //group separator (GS) グループ区切
+	{ 0x001e, 0x00de, L"RS" }, //record separator (RS) レコード区切
+	{ 0x001f, 0x00e2, L"US" }, //unit separator (US) ユニット区切
+	{ 0x007f, 0x00bf, L"DEL" }, //DELETE 削除
+
+};
 
 CDlgCtrlCode::CDlgCtrlCode()
 {
@@ -85,111 +79,57 @@ CDlgCtrlCode::CDlgCtrlCode()
 }
 
 /* モーダルダイアログの表示 */
-int CDlgCtrlCode::DoModal(
-	HINSTANCE	hInstance,
-	HWND		hwndParent,
-	LPARAM		lParam
-)
+int CDlgCtrlCode::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_CTRLCODE, lParam );
+	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_CTRLCODE );
 }
 
 /* ダイアログデータの設定 */
 void CDlgCtrlCode::SetData( void )
 {
-	HWND	hwndWork;
-	int		i, count;
-	long	lngStyle;
-	LV_ITEM	lvi;
+	const auto list = GetItemHwnd(IDC_LIST_CTRLCODE);
+	if (!list) return;
+	ListView_DeleteAllItems(list);
+	ListView_SetExtendedListViewStyleEx(list, LVS_EX_FULLROWSELECT, LVS_EX_FULLROWSELECT);
 
-	/* リスト */
-	hwndWork = GetItemHwnd( IDC_LIST_CTRLCODE );
-	ListView_DeleteAllItems( hwndWork );  /* リストを空にする */
-
-	/* 行選択 */
-	lngStyle = ListView_GetExtendedListViewStyle( hwndWork );
-	lngStyle |= LVS_EX_FULLROWSELECT;
-	ListView_SetExtendedListViewStyle( hwndWork, lngStyle );
-
-	/* データ表示 */
-	WCHAR	tmp[10];
-	count = 0;
-	for( i = 0; i < int(std::size(p_ctrl_list)); i++ )
-	{
-		if( p_ctrl_list[i].jname == nullptr ) continue;
-		
-		// 2011.06.01 nasukoji	元のjnameがNULLのものはそのまま残す
-		if( p_ctrl_list[i].jname ){
-			// LMP: Added, nasukoji changed
-			p_ctrl_list[i].jname = cLabel_jname[i].LoadString(STR_ERR_DLGCTL5 + i);
-		}
-
-		auto_sprintf( tmp, L"0x%02X", p_ctrl_list[i].code );
-		lvi.mask     = LVIF_TEXT | LVIF_PARAM;
-		lvi.pszText  = tmp;
-		lvi.iItem    = count;
-		lvi.iSubItem = 0;
-		lvi.lParam   = 0;
-		ListView_InsertItem( hwndWork, &lvi );
-		
-		if( p_ctrl_list[i].code <= 0x1f )
-			auto_sprintf( tmp, L"^%c", L'@' + p_ctrl_list[i].code );
-		else if( p_ctrl_list[i].code == 0x7f )
-			wcscpy( tmp, L"^?" );
-		else
-			wcscpy( tmp, L"･" );
-		lvi.mask     = LVIF_TEXT;
-		lvi.iItem    = count;
-		lvi.iSubItem = 1;
-		lvi.pszText  = tmp;
-		ListView_SetItem( hwndWork, &lvi );
-		
-		lvi.mask     = LVIF_TEXT;
-		lvi.iItem    = count;
-		lvi.iSubItem = 2;
-		lvi.pszText  = const_cast<WCHAR*>(p_ctrl_list[i].name);
-		ListView_SetItem( hwndWork, &lvi );
-		
-		lvi.mask     = LVIF_TEXT;
-		lvi.iItem    = count;
-		lvi.iSubItem = 3;
-		lvi.pszText  = const_cast<WCHAR*>(p_ctrl_list[i].jname);
-		ListView_SetItem( hwndWork, &lvi );
-		
-		count++;
+	for (int index = 0; index < static_cast<int>(std::size(codes)); ++index) {
+		const auto& value = codes[index];
+		WCHAR text[10]{};
+		auto_sprintf(text, L"0x%02X", value.code);
+		LVITEMW item{};
+		item.mask = LVIF_TEXT | LVIF_PARAM;
+		item.pszText = text;
+		item.iItem = index;
+		item.lParam = index;
+		const int row = ListView_InsertItem(list, &item);
+		if (row < 0) continue;
+		auto_sprintf(text, L"^%c", value.code == 0x7f ? L'?' : L'@' + value.code);
+		ListView_SetItemText(list, row, 1, text);
+		ListView_SetItemText(list, row, 2, const_cast<WCHAR*>(value.name));
+		ListView_SetItemText(list, row, 3, const_cast<WCHAR*>(LS(STR_ERR_DLGCTL5 + index)));
 	}
-	ListView_SetItemState( hwndWork, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
-
-	return;
+	ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 }
 
-/* ダイアログデータの取得 */
-/* TRUE==正常  FALSE==入力エラー */
-int CDlgCtrlCode::GetData( void )
+int CDlgCtrlCode::GetData()
 {
-	int		nIndex;
-	HWND	hwndList;
-
-	hwndList = GetItemHwnd( IDC_LIST_CTRLCODE );
-	//選択中のキー番号を探す。
-	nIndex = ListView_GetNextItem( hwndList, -1, LVNI_ALL | LVNI_SELECTED );
-	if( nIndex == -1 ) return FALSE;
-
-	m_nCode = p_ctrl_list[nIndex].code;
-
+	const auto list = GetItemHwnd(IDC_LIST_CTRLCODE);
+	if (!list) return FALSE;
+	LVITEMW selected{};
+	selected.mask = LVIF_PARAM;
+	selected.iItem = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+	if (selected.iItem < 0 || !ListView_GetItem(list, &selected)
+		|| static_cast<size_t>(selected.lParam) >= std::size(codes)) return FALSE;
+	m_nCode = codes[selected.lParam].code;
 	return TRUE;
 }
 
-BOOL CDlgCtrlCode::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgCtrlCode::OnInitDialog()
 {
-	HWND		hwndList;
-	LV_COLUMN	col;
-	RECT		rc;
-
-	_SetHwnd( hwndDlg );
-
-	hwndList = GetDlgItem( hwndDlg, IDC_LIST_CTRLCODE );
-	::GetWindowRect( hwndList, &rc );
+	const auto hwndList = GetItemHwnd(IDC_LIST_CTRLCODE);
+	RECT rc{};
+	::GetWindowRect(hwndList, &rc);
+	LVCOLUMNW col{};
 
 	col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
 	col.fmt      = LVCFMT_LEFT;
@@ -220,7 +160,7 @@ BOOL CDlgCtrlCode::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	ListView_InsertColumn( hwndList, 3, &col );
 
 	/* 基底クラスメンバ */
-	return CDialog::OnInitDialog( GetHwnd(), wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgCtrlCode::OnBnClicked( int wID )
@@ -250,52 +190,25 @@ BOOL CDlgCtrlCode::OnBnClicked( int wID )
 
 BOOL CDlgCtrlCode::OnNotify( NMHDR* pNMHDR )
 {
-	HWND	hwndList;
-
-	hwndList = GetItemHwnd( IDC_LIST_CTRLCODE );
-
-	if( hwndList == pNMHDR->hwndFrom )
-	{
-		switch( pNMHDR->code )
-		{
-		case NM_DBLCLK:
-			::EndDialog( GetHwnd(), GetData() );
-			return TRUE;
-
-		case LVN_KEYDOWN:
-			{
-				NMKEY	*p = (NMKEY*)pNMHDR;
-				int		i, j;
-				unsigned int	c;
-				for( i = 0; i < int(std::size(p_ctrl_list)); i++ )
-				{
-					c = p_ctrl_list[i].vKey;
-					if( c == (p->nVKey & 0xffff) )
-					{
-						for( j = 0; j < int(std::size(p_ctrl_list)); j++ )
-						{
-							if( p_ctrl_list[i].code == p_ctrl_list[j].code )
-							{
-								hwndList = GetItemHwnd( IDC_LIST_CTRLCODE );
-								ListView_SetItemState( hwndList, j, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
-								ListView_EnsureVisible( hwndList, j, FALSE );
-						
-								/* ダイアログデータの取得 */
-								::EndDialog( GetHwnd(), GetData() );
-								return TRUE;
-							}
-						}
-						break;
-					}
-				}
-			}
-			break;
-		default:
-			break;
+	const auto list = GetItemHwnd(IDC_LIST_CTRLCODE);
+	if (!list || pNMHDR->hwndFrom != list) return CDialog::OnNotify(pNMHDR);
+	if (pNMHDR->code == NM_DBLCLK) return OnBnClicked(IDOK);
+	if (pNMHDR->code == LVN_KEYDOWN) {
+		const auto key = reinterpret_cast<const NMLVKEYDOWN*>(pNMHDR)->wVKey;
+		// PC-98 の "_" も US (0x1f) の表示行を選択する。
+		const unsigned int shortcut = key == 0x00df ? 0x00e2 : key;
+		for (int index = 0; index < static_cast<int>(std::size(codes)); ++index) {
+			if (codes[index].vKey != shortcut) continue;
+			LVFINDINFOW find{};
+			find.flags = LVFI_PARAM;
+			find.lParam = index;
+			const int row = ListView_FindItem(list, -1, &find);
+			if (row < 0) break;
+			ListView_SetItemState(list, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+			ListView_EnsureVisible(list, row, FALSE);
+			return OnBnClicked(IDOK);
 		}
 	}
-
-	/* 基底クラスメンバ */
 	return CDialog::OnNotify(pNMHDR);
 }
 

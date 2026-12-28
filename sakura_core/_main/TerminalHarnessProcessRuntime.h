@@ -12,17 +12,30 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace terminal {
 class CDefaultTerminalLaunchProfileService;
 }
 
 //! Immutable inputs already verified by the control/profile bootstrap.
-struct TerminalHarnessProcessRuntimeOptions final {
-	std::string profileId;
-	std::uint64_t profileGeneration{};
-	std::filesystem::path defaultWorkingDirectory;
-	std::filesystem::path terminalToolsDirectory;
+class TerminalHarnessProcessRuntimeOptions final {
+public:
+	TerminalHarnessProcessRuntimeOptions(std::string profile, std::uint64_t generation,
+		std::filesystem::path workingDirectory, std::filesystem::path tools)
+		: m_profileId(std::move(profile)), m_profileGeneration(generation),
+		  m_defaultWorkingDirectory(std::move(workingDirectory)), m_terminalToolsDirectory(std::move(tools)) {}
+
+	[[nodiscard]] const auto& ProfileId() const noexcept { return m_profileId; }
+	[[nodiscard]] std::uint64_t ProfileGeneration() const noexcept { return m_profileGeneration; }
+	[[nodiscard]] const auto& DefaultWorkingDirectory() const noexcept { return m_defaultWorkingDirectory; }
+	[[nodiscard]] const auto& TerminalToolsDirectory() const noexcept { return m_terminalToolsDirectory; }
+
+private:
+	std::string m_profileId;
+	std::uint64_t m_profileGeneration;
+	std::filesystem::path m_defaultWorkingDirectory;
+	std::filesystem::path m_terminalToolsDirectory;
 };
 
 //! Process-lifetime composition for terminal authority, Harness Bridge, and

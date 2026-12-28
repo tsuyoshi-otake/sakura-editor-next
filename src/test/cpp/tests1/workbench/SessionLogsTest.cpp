@@ -82,6 +82,7 @@ public:
 		++replaceCalls;
 		if (failReplace) return false;
 		files[file.generic_wstring()] = std::string(bytes);
+		replaced.notify_all();
 		return true;
 	}
 	std::optional<std::vector<std::wstring>> ListDirectories(const std::filesystem::path& directory) noexcept override
@@ -107,13 +108,21 @@ public:
 		return true;
 	}
 
-	[[nodiscard]] std::optional<std::string> File(const std::filesystem::path& file) const
+	[[nodiscard]] std::optional<std::string> File(const std::filesystem::path& file)
 	{
 		std::lock_guard lock(mutex);
 		const auto found = files.find(file.generic_wstring());
 		if (found == files.end()) return std::nullopt;
 		return found->second;
 	}
+	//! Wait on the writer's publication instead of repeatedly copying the file.
+	[[nodiscard]] bool WaitForReplacement(const std::filesystem::path& file)
+	{
+		const auto key = file.generic_wstring();
+		std::unique_lock lock(mutex);
+		return replaced.wait_for(lock, 5s, [&] { return files.contains(key); });
+	}
+
 	void SetFailAppends(bool value)
 	{
 		std::lock_guard lock(mutex);
@@ -124,13 +133,46 @@ public:
 		std::lock_guard lock(mutex);
 		failReplace = value;
 	}
-	[[nodiscard]] int ReplaceCalls() const
+	[[nodiscard]] int ReplaceCalls()
 	{
 		std::lock_guard lock(mutex);
 		return replaceCalls;
 	}
 
-	mutable std::mutex mutex;
+	[[nodiscard]] std::size_t FileCount()
+	{
+		std::lock_guard lock(mutex);
+		return files.size();
+	}
+	[[nodiscard]] bool HasDirectory(const std::wstring& name)
+	{
+		std::lock_guard lock(mutex);
+		return directories.contains(name);
+	}
+	[[nodiscard]] std::vector<std::wstring> RemovedDirectories()
+	{
+		std::lock_guard lock(mutex);
+		return removed;
+	}
+	void RefuseDirectories()
+	{
+		std::lock_guard lock(mutex);
+		failDirectories = true;
+	}
+	void SetFailMoves()
+	{
+		std::lock_guard lock(mutex);
+		failMoves = true;
+	}
+	[[nodiscard]] int DirectoryCreations()
+	{
+		std::lock_guard lock(mutex);
+		return createDirectoryCalls;
+	}
+
+private:
+	std::mutex mutex;
+	std::condition_variable replaced;
 	std::set<std::wstring> directories;
 	std::map<std::wstring, std::string> files;
 	std::vector<std::wstring> removed;
@@ -261,17 +303,18 @@ TEST(SessionLogs, PrepareCreatesTheWindowFolderAndRemovesOnlyExpiredSessions)
 		// The oldest session's window is still open.
 		return name == oldest;
 	}));
-	EXPECT_TRUE(files.directories.contains(layout.WindowFolder().generic_wstring()));
+	EXPECT_TRUE(files.HasDirectory(layout.WindowFolder().generic_wstring()));
 	// 11 old + current = 12; the two oldest are expired, but the live one stays.
-	ASSERT_EQ(1U, files.removed.size());
-	EXPECT_EQ((root / secondOldest).generic_wstring(), files.removed.front());
-	EXPECT_TRUE(files.directories.contains((root / oldest).generic_wstring()));
+	const auto removed = files.RemovedDirectories();
+	ASSERT_EQ(1U, removed.size());
+	EXPECT_EQ((root / secondOldest).generic_wstring(), removed.front());
+	EXPECT_TRUE(files.HasDirectory((root / oldest).generic_wstring()));
 	EXPECT_EQ(2U, asked.size());
-	EXPECT_TRUE(files.directories.contains((root / L"unrelated").generic_wstring()));
+	EXPECT_TRUE(files.HasDirectory((root / L"unrelated").generic_wstring()));
 	EXPECT_EQ(layout.root / layout.sessionName / L"window1", layout.WindowFolder());
 
 	FakeLogFileSystem refusing;
-	refusing.failDirectories = true;
+	refusing.RefuseDirectories();
 	EXPECT_FALSE(PrepareLogSession(refusing, layout));
 }
 
@@ -284,8 +327,8 @@ TEST(SessionLogs, PrepareGivesUpTheSweepOnceStopIsRequested)
 	}
 	const LogSessionLayout layout{ .root = root, .sessionName = FormatLogSessionFolderName(Timestamp(), 9) };
 	ASSERT_TRUE(PrepareLogSession(files, layout, [](std::wstring_view) { return false; }, [] { return true; }));
-	EXPECT_TRUE(files.removed.empty());
-	EXPECT_TRUE(files.directories.contains(layout.WindowFolder().generic_wstring()));
+	EXPECT_TRUE(files.RemovedDirectories().empty());
+	EXPECT_TRUE(files.HasDirectory(layout.WindowFolder().generic_wstring()));
 }
 
 TEST(SessionLogs, ASessionIsLiveOnlyWhileItsOwnProcessRuns)
@@ -326,6 +369,8 @@ TEST(SessionLogs, WriterAppendsInOrderAndStopWritesWhatIsQueued)
 	// prelude first; otherwise a main thread that reaches Stop() first makes it true (#438).
 	ASSERT_TRUE(WaitFor([&] { return preludeRan.load(); }));
 	writer.Stop();
+	writer.Stop();
+	EXPECT_FALSE(writer.Start());
 	EXPECT_TRUE(preludeRan);
 	std::string expected;
 	for (int index = 0; index < 50; ++index) expected += "line " + std::to_string(index) + "\n";
@@ -362,10 +407,7 @@ TEST(SessionLogs, WriterKeepsAppendingWhenAReaderBlocksTheRotation)
 	ASSERT_TRUE(writer.Start());
 	writer.Append(L"a.log", "12345678\n");
 	ASSERT_TRUE(WaitFor([&] { return writer.Diagnostics().writtenBytes == 9; }));
-	{
-		std::lock_guard lock(files->mutex);
-		files->failMoves = true;
-	}
+	files->SetFailMoves();
 	writer.Append(L"a.log", "abc\n");
 	writer.Stop();
 	EXPECT_EQ("12345678\nabc\n", files->File(L"C:/w/a.log"));
@@ -381,25 +423,18 @@ TEST(SessionLogs, WriterCreatesTheFolderAgainAfterAFailedWrite)
 	ASSERT_TRUE(writer.Start());
 	writer.Append(L"exthost/x/a.log", "one\n");
 	ASSERT_TRUE(WaitFor([&] { return writer.Diagnostics().writtenBytes == 4; }));
-	const auto createdOnce = [&] {
-		std::lock_guard lock(files->mutex);
-		return files->createDirectoryCalls;
-	}();
+	const auto createdOnce = files->DirectoryCreations();
 	writer.Append(L"exthost/x/a.log", "two\n");
 	ASSERT_TRUE(WaitFor([&] { return writer.Diagnostics().writtenBytes == 8; }));
-	{
-		std::lock_guard lock(files->mutex);
-		// A cached folder is not created again on every write.
-		EXPECT_EQ(createdOnce, files->createDirectoryCalls);
-		files->failAppends = true;
-	}
+	// A cached folder is not created again on every write.
+	EXPECT_EQ(createdOnce, files->DirectoryCreations());
+	files->SetFailAppends(true);
 	writer.Append(L"exthost/x/a.log", "lost\n");
 	ASSERT_TRUE(WaitFor([&] { return writer.Diagnostics().failedWrites == 1; }));
 	files->SetFailAppends(false);
 	writer.Append(L"exthost/x/a.log", "three\n");
 	writer.Stop();
-	std::lock_guard lock(files->mutex);
-	EXPECT_EQ(createdOnce + 1, files->createDirectoryCalls);
+	EXPECT_EQ(createdOnce + 1, files->DirectoryCreations());
 }
 
 TEST(SessionLogs, WriterReportsOneFailingStateForABatchWithAGoodAndABadFile)
@@ -415,10 +450,24 @@ TEST(SessionLogs, WriterReportsOneFailingStateForABatchWithAGoodAndABadFile)
 				std::unique_lock lock(mutex);
 				entered = true;
 				changed.notify_all();
-				changed.wait(lock, [this] { return released; });
+				if (!changed.wait_for(lock, 10s, [this] { return released; })) return false;
 			}
 			return file.filename() != L"bad.log";
 		}
+		bool WaitForFirstAppend()
+		{
+			std::unique_lock lock(mutex);
+			return changed.wait_for(lock, 5s, [this] { return entered; });
+		}
+		void Release()
+		{
+			{
+				std::lock_guard lock(mutex);
+				released = true;
+			}
+			changed.notify_all();
+		}
+	private:
 		std::mutex mutex;
 		std::condition_variable changed;
 		bool entered{};
@@ -441,19 +490,15 @@ TEST(SessionLogs, WriterReportsOneFailingStateForABatchWithAGoodAndABadFile)
 	});
 	ASSERT_TRUE(writer.Start());
 	writer.Append(L"prime.log", "p\n");
-	{
-		std::unique_lock lock(files->mutex);
-		ASSERT_TRUE(files->changed.wait_for(lock, 5s, [&] { return files->entered; }));
+	if (!files->WaitForFirstAppend()) {
+		files->Release();
+		FAIL() << "Log writer did not reach the first append";
 	}
 	for (int index = 0; index < 5; ++index) {
 		writer.Append(L"good.log", "g\n");
 		writer.Append(L"bad.log", "b\n");
 	}
-	{
-		std::lock_guard lock(files->mutex);
-		files->released = true;
-	}
-	files->changed.notify_all();
+	files->Release();
 	writer.Stop();
 	EXPECT_EQ(1U, writer.Diagnostics().failedWrites);
 	EXPECT_TRUE(writer.Diagnostics().failing);
@@ -511,7 +556,7 @@ TEST(SessionLogs, WriterWithoutAFileSystemNeverStarts)
 
 output::OutputOwner Owner(const char* id)
 {
-	return { .ownerId = id, .generation = 1 };
+	return { id, 1 };
 }
 
 output::OutputCreateChannelRequest Create(std::string operationId, const char* owner, std::string channelId,
@@ -574,8 +619,8 @@ TEST(SessionLogs, DecoratorMirrorsAcceptedLogEntriesOnly)
 
 	EXPECT_EQ("2026-11-15 06:41:22.007 [info] > git status\n2026-11-15 06:41:22.007 [error] fatal\n",
 		files->File(L"C:/w/exthost/vscode.git/Git.log"));
-	EXPECT_EQ(1U, files->files.size());
-	EXPECT_EQ(provider.Snapshot().revision, service.Snapshot().revision);
+	EXPECT_EQ(1U, files->FileCount());
+	EXPECT_EQ(provider.Snapshot().Revision(), service.Snapshot().Revision());
 }
 
 TEST(SessionLogs, DisposeOwnerForgetsEveryChannelOfThatOwner)
@@ -618,22 +663,20 @@ platform::uri::Uri Resource(const wchar_t* value)
 {
 	auto parsed = platform::uri::Uri::Parse(value);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 problems::ReplaceMarkersRequest Markers(const wchar_t* resource, std::vector<std::string> messages)
 {
-	problems::ReplaceMarkersRequest request{
-		.collection = { { "tasks.problemMatcher", 1 }, "tsc" },
-		.resource = Resource(resource),
-	};
+	std::vector<problems::ProblemMarker> markers;
+	markers.reserve(messages.size());
 	std::uint32_t line = 0;
 	for (auto& message : messages) {
-		request.markers.push_back({ .range = { line, 0, line, 3 }, .severity = problems::EMarkerSeverity::Error,
-			.message = std::move(message) });
+		markers.emplace_back(problems::MarkerRange{ line, 0, line, 3 }, problems::EMarkerSeverity::Error,
+			std::move(message));
 		++line;
 	}
-	return request;
+	return { { { "tasks.problemMatcher", 1 }, "tsc" }, Resource(resource), {}, std::move(markers) };
 }
 
 TEST(SessionLogs, EncodesAnEmptyAndATruncatedProblemsFile)
@@ -668,9 +711,9 @@ TEST(SessionLogs, ProblemsFileFollowsTheMarkerServiceAndCoalescesBursts)
 	problems::MarkerService markers;
 	auto files = std::make_shared<FakeLogFileSystem>();
 	const std::filesystem::path file = L"C:/w/problems.json";
-	CProblemsSnapshotFileWriter writer(markers, file, files, 100ms);
+	CProblemsSnapshotFileWriter writer(markers, file, files, { .coalesce = 100ms }, {});
 	ASSERT_TRUE(writer.Start());
-	ASSERT_TRUE(WaitFor([&] { return files->File(file).has_value(); }));
+	ASSERT_TRUE(files->WaitForReplacement(file));
 	EXPECT_NE(std::string::npos, files->File(file)->find("\"markerCount\": 0"));
 	const int initialWrites = files->ReplaceCalls();
 
@@ -678,13 +721,15 @@ TEST(SessionLogs, ProblemsFileFollowsTheMarkerServiceAndCoalescesBursts)
 		ASSERT_EQ(problems::EMarkerOperationStatus::Replaced,
 			markers.Replace(Markers(L"file:///C:/Work/a.ts", { "burst " + std::to_string(index) })).status);
 	}
-	const auto revision = markers.Snapshot().revision;
+	const auto revision = markers.Snapshot().Revision();
 	ASSERT_TRUE(WaitFor([&] { return writer.WrittenRevision() == revision; }));
 	EXPECT_NE(std::string::npos, files->File(file)->find("burst 19"));
 	// Twenty changes inside one coalescing window are far fewer writes.
 	EXPECT_LE(files->ReplaceCalls() - initialWrites, 3);
 
 	writer.Stop();
+	writer.Stop();
+	EXPECT_FALSE(writer.Start());
 	const int afterStop = files->ReplaceCalls();
 	ASSERT_EQ(problems::EMarkerOperationStatus::Replaced,
 		markers.Replace(Markers(L"file:///C:/Work/b.ts", { "after stop" })).status);
@@ -701,7 +746,7 @@ TEST(SessionLogs, ProblemsFileReportsAFailedWriteAndRetriesOnTheNextChange)
 	std::mutex mutex;
 	std::vector<bool> transitions;
 	const std::filesystem::path file = L"C:/w/problems.json";
-	CProblemsSnapshotFileWriter writer(markers, file, files, 10ms, {}, [&](bool failing) {
+	CProblemsSnapshotFileWriter writer(markers, file, files, { .coalesce = 10ms }, [&](bool failing) {
 		std::lock_guard lock(mutex);
 		transitions.push_back(failing);
 	});
@@ -712,14 +757,14 @@ TEST(SessionLogs, ProblemsFileReportsAFailedWriteAndRetriesOnTheNextChange)
 	}));
 	files->SetFailReplace(false);
 	// No marker changes: the writer retries on its own.
-	ASSERT_TRUE(WaitFor([&] { return files->File(file).has_value(); }));
+	ASSERT_TRUE(files->WaitForReplacement(file));
 	ASSERT_TRUE(WaitFor([&] {
 		std::lock_guard lock(mutex);
 		return transitions.size() == 2;
 	}));
 	ASSERT_EQ(problems::EMarkerOperationStatus::Replaced,
 		markers.Replace(Markers(L"file:///C:/Work/a.ts", { "retry" })).status);
-	ASSERT_TRUE(WaitFor([&] { return writer.WrittenRevision() == markers.Snapshot().revision; }));
+	ASSERT_TRUE(WaitFor([&] { return writer.WrittenRevision() == markers.Snapshot().Revision(); }));
 	writer.Stop();
 	std::lock_guard lock(mutex);
 	EXPECT_EQ((std::vector<bool>{ true, false }), transitions);

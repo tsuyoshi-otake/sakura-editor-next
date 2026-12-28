@@ -74,7 +74,7 @@ add_custom_target(generate_miniz
 set(TESTS1_PCH_HEADER ${CMAKE_SOURCE_DIR}/src/test/resources/pch.h)
 
 # define header files of tests1
-file(GLOB_RECURSE TESTS1_HEADERS
+file(GLOB_RECURSE TESTS1_HEADERS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/test/cpp/tests1/*.hpp
   ${CMAKE_SOURCE_DIR}/src/test/cpp/tests1/*.h
   ${CMAKE_SOURCE_DIR}/src/test/cpp/*.hpp
@@ -84,10 +84,26 @@ file(GLOB_RECURSE TESTS1_HEADERS
 )
 
 # define source files of tests1
-file(GLOB_RECURSE TESTS1_SOURCES
+file(GLOB_RECURSE TESTS1_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/test/cpp/tests1/*.cpp
   ${CMAKE_SOURCE_DIR}/src/test/cpp/*.cpp
   ${CMAKE_SOURCE_DIR}/src/test/resources/*.cpp
+)
+
+# Keep the Windows process-tree fixture independent of the instrumented runner.
+set(BOUNDED_PROCESS_TEST_CHILD_SOURCE
+  "${CMAKE_SOURCE_DIR}/src/test/cpp/fixtures/bounded-process-test-child.cpp"
+)
+list(REMOVE_ITEM TESTS1_SOURCES "${BOUNDED_PROCESS_TEST_CHILD_SOURCE}")
+add_executable(bounded-process-test-child "${BOUNDED_PROCESS_TEST_CHILD_SOURCE}")
+target_compile_features(bounded-process-test-child PRIVATE cxx_std_17)
+if(MINGW)
+  # This standalone child runs with a sanitized environment and does not
+  # inherit sakura_core's static runtime options or a toolchain on PATH.
+  target_link_options(bounded-process-test-child PRIVATE -static $<$<CONFIG:Release>:-s>)
+endif()
+set_target_properties(bounded-process-test-child PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${OUTPUT_DIRECTORY}"
 )
 
 # Keep the native Markdown code-highlighter suite explicit so the MSBuild and
@@ -141,8 +157,23 @@ if(MINGW)
   convert_rc_files_to_utf8(TESTS1_RESOURCE_SCRIPTS "ja-JP" ${CMAKE_BINARY_DIR})
 endif()
 
-# Create a custom target for test_resource_zip generation
-add_custom_target(test_resource_zip
+# Include membership as well as content in the archive inputs. A removed
+# fixture must invalidate the archive too, even if all other mtimes are old.
+function(tests1_fixture_inputs name directory)
+  file(GLOB_RECURSE inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${directory}/*")
+  set(manifest "${CMAKE_BINARY_DIR}/${name}.inputs")
+  file(GENERATE OUTPUT "${manifest}" CONTENT "${inputs}")
+  set(${name}_inputs "${inputs};${manifest};${CMAKE_CURRENT_LIST_FILE}" PARENT_SCOPE)
+endfunction()
+
+tests1_fixture_inputs(test_resource_zip "${CMAKE_SOURCE_DIR}/src/test/resources/tests1/test-plugin")
+tests1_fixture_inputs(test_dllplugin_zip "${TEST_DLLPLUGIN_DIR}")
+set(test_resource_zip "${CMAKE_BINARY_DIR}/resources.ja-JP.zip")
+set(test_dllplugin_zip "${CMAKE_BINARY_DIR}/resources-dllplugin.zip")
+
+add_custom_command(
+  OUTPUT "${test_resource_zip}"
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${test_resource_zip}"
   COMMAND ${CMAKE_COMMAND} -E remove_directory "${TESTS1_RESOURCE_STAGE_DIR}/test-plugin"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${TESTS1_RESOURCE_STAGE_DIR}/test-plugin"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -153,12 +184,15 @@ add_custom_target(test_resource_zip
     ${CMAKE_BINARY_DIR}/resources.ja-JP.zip
     ${TESTS1_RESOURCE_STAGE_DIR}/test-plugin
     > NUL
-  BYPRODUCTS ${CMAKE_BINARY_DIR}/resources.ja-JP.zip
+  DEPENDS ${test_resource_zip_inputs}
   COMMENT "Generating resources.ja-JP.zip"
 )
 
-# Create a custom target for test_dllplugin_zip generation
-add_custom_target(test_dllplugin_zip
+add_custom_target(test_resource_zip DEPENDS "${test_resource_zip}")
+
+add_custom_command(
+  OUTPUT "${test_dllplugin_zip}"
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${test_dllplugin_zip}"
   COMMAND ${CMAKE_COMMAND} -E remove_directory "${TESTS1_RESOURCE_STAGE_DIR}/test-dllplugin"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${TESTS1_RESOURCE_STAGE_DIR}/test-dllplugin"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -172,10 +206,15 @@ add_custom_target(test_dllplugin_zip
     ${CMAKE_BINARY_DIR}/resources-dllplugin.zip
     ${TESTS1_RESOURCE_STAGE_DIR}/test-dllplugin
     > NUL
-  BYPRODUCTS ${CMAKE_BINARY_DIR}/resources-dllplugin.zip
-  DEPENDS ${TEST_DLLPLUGIN_TARGET}
+  DEPENDS ${test_dllplugin_zip_inputs} ${TEST_DLLPLUGIN_TARGET} "${OUTPUT_DIRECTORY}/dll_plugin1.dll"
   COMMENT "Generating resources-dllplugin.zip"
 )
+
+add_custom_target(test_dllplugin_zip DEPENDS "${test_dllplugin_zip}")
+
+# Recompile the resource object when either embedded archive changes.
+set_property(SOURCE ${TESTS1_RESOURCE_SCRIPTS} APPEND PROPERTY OBJECT_DEPENDS
+  "${test_resource_zip}" "${test_dllplugin_zip}")
 
 # define executable
 add_executable(tests1
@@ -295,6 +334,7 @@ endif(MINGW)
 
 # Add dependencies
 add_dependencies(tests1
+  bounded-process-test-child
   sakura
   sakura_lang_en_US
   sakura_lang_zh_CN

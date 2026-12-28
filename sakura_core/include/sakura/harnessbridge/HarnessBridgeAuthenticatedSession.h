@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace platform::harnessbridge {
@@ -38,28 +39,35 @@ struct HarnessBridgeSessionFences final {
 	//! coordinate is a wildcard populated from Hello and then pinned for the
 	//! lifetime of that authenticated connection; nonzero fields remain useful
 	//! for focused tests and single-target hosts.
-	HarnessBridgeTargetDescriptor target;
-	std::array<std::uint8_t, 16> bridgeId{};
+	const HarnessBridgeTargetDescriptor target;
+	const std::array<std::uint8_t, 16> bridgeId{};
 };
 
 struct HarnessBridgeAuthenticatedSessionOptions final {
-	std::chrono::milliseconds handshakeTimeout = std::chrono::seconds(5);
-	std::size_t maximumCompletedOperations = 4096;
-	std::size_t maximumCompletedOperationBytes = 1024u * 1024u;
+	const std::chrono::milliseconds handshakeTimeout = std::chrono::seconds(5);
+	const std::size_t maximumCompletedOperations = 4096;
+	const std::size_t maximumCompletedOperationBytes = 1024u * 1024u;
 };
 
 //! Protocol-only DTO. Runtime/editor objects must not cross this interface.
 struct HarnessBridgeOperationRequestDto final {
-	HarnessOpaqueId operationId;
-	EHarnessOperationKind operation = EHarnessOperationKind::QueryOperation;
-	HarnessBridgeTargetDescriptor target;
-	std::vector<std::uint8_t> payload;
-	std::chrono::steady_clock::time_point deadline{};
+	const HarnessOpaqueId operationId;
+	const EHarnessOperationKind operation = EHarnessOperationKind::QueryOperation;
+	const HarnessBridgeTargetDescriptor target;
+	const std::vector<std::uint8_t> payload;
+	const std::chrono::steady_clock::time_point deadline{};
 };
 
-struct HarnessBridgeOperationResponseDto final {
-	EHarnessTerminalStatus status = EHarnessTerminalStatus::InternalError;
-	std::vector<std::uint8_t> payload;
+class HarnessBridgeOperationResponseDto final {
+public:
+	HarnessBridgeOperationResponseDto() = default;
+	HarnessBridgeOperationResponseDto(EHarnessTerminalStatus status, std::vector<std::uint8_t> payload) noexcept
+		: m_status(status), m_payload(std::move(payload)) {}
+	[[nodiscard]] EHarnessTerminalStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const auto& Payload() const noexcept { return m_payload; }
+private:
+	EHarnessTerminalStatus m_status{ EHarnessTerminalStatus::InternalError };
+	std::vector<std::uint8_t> m_payload;
 };
 
 //! Canonical transcript shared by protocol clients and the authenticated session.
@@ -91,7 +99,7 @@ public:
 		CHarnessBridgeCapabilityStore& capabilities,
 		HarnessBridgePeerProcessCallbacks processCallbacks,
 		std::shared_ptr<IHarnessBridgeOperationDispatcher> dispatcher,
-		HarnessBridgeAuthenticatedSessionOptions options = {});
+		HarnessBridgeAuthenticatedSessionOptions options);
 	~CHarnessBridgeAuthenticatedSession() override = default;
 	CHarnessBridgeAuthenticatedSession(const CHarnessBridgeAuthenticatedSession&) = delete;
 	CHarnessBridgeAuthenticatedSession& operator=(const CHarnessBridgeAuthenticatedSession&) = delete;
@@ -105,8 +113,10 @@ public:
 
 private:
 	struct CompletedOperation final {
-		HarnessOpaqueId operationId;
-		HarnessBridgeOperationResponseDto response;
+		CompletedOperation(HarnessOpaqueId id, HarnessBridgeOperationResponseDto result) noexcept
+			: operationId(id), response(std::move(result)) {}
+		const HarnessOpaqueId operationId;
+		const HarnessBridgeOperationResponseDto response;
 	};
 
 	[[nodiscard]] HarnessBridgeTransportResult HandleHello(
@@ -154,7 +164,8 @@ private:
 	EHarnessGrant m_requestedGrants = EHarnessGrant::None;
 	std::array<std::uint8_t, 16> m_clientNonce{};
 	std::array<std::uint8_t, 16> m_serverNonce{};
-	HarnessBridgeTargetDescriptor m_clientTarget;
+	//! Pinned once by Hello. No session coordinates exist before admission.
+	std::optional<HarnessBridgeTargetDescriptor> m_clientTarget;
 	std::uint64_t m_peerCreationTime = 0;
 	std::vector<std::uint8_t> m_transcript;
 	std::array<std::uint8_t, 32> m_authenticationDigest{};
@@ -170,7 +181,7 @@ public:
 		CHarnessBridgeCapabilityStore& capabilities,
 		HarnessBridgePeerProcessCallbacks processCallbacks,
 		HarnessBridgeOperationDispatcherFactory dispatcherFactory,
-		HarnessBridgeAuthenticatedSessionOptions options = {});
+		HarnessBridgeAuthenticatedSessionOptions options);
 
 	std::unique_ptr<IHarnessBridgeSessionHandler> CreateSession(
 		const HarnessBridgeSessionContext& session, const HarnessBridgeFrame& firstFrame) override;

@@ -20,12 +20,12 @@ class CRecentImp : public CRecent{
 	typedef RECEIVE_TYPE						ReceiveType;
 
 public:
-	CRecentImp(){ Terminate(); }
+	CRecentImp() = default;
 	CRecentImp(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CRecentImp(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	virtual ~CRecentImp(){ Terminate(); }
+	~CRecentImp() override = default;
 
 protected:
 	//生成
@@ -53,8 +53,6 @@ public:
 
 	//お気に入り制御系
 	bool SetFavorite( int nIndex, bool bFavorite = true) override;	//お気に入りに設定
-	bool ResetFavorite( int nIndex ) { return SetFavorite( nIndex, false ); }	//お気に入りを解除
-	void ResetAllFavorite();			//お気に入りをすべて解除
 	bool IsFavorite( int nIndex ) const override;			//お気に入りか調べる
 
 	//アイテム制御
@@ -90,17 +88,18 @@ private:
 	int    GetOldestItem( int nIndex, bool bFavorite );	//最古のアイテムを探す
 	bool   CopyItem( int nSrcIndex, int nDstIndex );
 
-protected:
+private:
 	//内部フラグ
-	bool		m_bCreate;				//!< Create済みか
+	bool		m_bCreate = false;				//!< Create済みか
 
 	//外部参照
-	DataType*	m_puUserItemData;		//!< アイテム配列へのポインタ
-	int*		m_pnUserItemCount;		//!< アイテム個数へのポインタ
-	bool*		m_pbUserItemFavorite;	//!< お気に入りへのポインタ (NULL許可)
-	int			m_nArrayCount;			//!< 最大管理可能なアイテム数
-	int*		m_pnUserViewCount;		//!< 表示個数 (NULL許可)
-	size_t		m_nTextMaxLength;		//!< 最大テキスト長(終端含む)
+	DataType*	m_puUserItemData = nullptr;		//!< アイテム配列へのポインタ
+	int*		m_pnUserItemCount = nullptr;		//!< アイテム個数へのポインタ
+	bool*		m_pbUserItemFavorite = nullptr;	//!< お気に入りへのポインタ (NULL許可)
+	int			m_nArrayCount = 0;			//!< 最大管理可能なアイテム数
+	int*		m_pnUserViewCount = nullptr;		//!< 表示個数 (NULL許可)
+protected:
+	size_t		m_nTextMaxLength = 0;		//!< 最大テキスト長(終端含む)
 };
 
 #endif /* SAKURA_CRECENTIMP_B18E6196_5684_44E4_91E0_ADB1542BF7E1_H_ */

@@ -60,8 +60,8 @@ public:
 	//コンストラクタ・デストラクタ
 	CStrictInteger() = default;
 
-	CStrictInteger(const Me&) = default;
-	Me& operator = (const Me&) = default;
+	CStrictInteger(const CStrictInteger&) = default;
+	CStrictInteger& operator = (const CStrictInteger&) = default;
 
 	~CStrictInteger() noexcept = default;
 

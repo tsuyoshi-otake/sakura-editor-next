@@ -45,11 +45,11 @@ inline constexpr std::uint32_t kMinimumAgentSessionRestoreSchemaVersion = 1;
 struct LiveAgentSessionSource final {
 	//! The product name the presence reported (for example `Claude Code`), the
 	//! same value `TerminalAgentDisplayName` returns for the agent's kind.
-	std::wstring name;
+	std::wstring name{};
 	//! The session Sakura itself resumed into this terminal, as an
 	//! AgentSessionIdentity (`<provider>:<id>`). It is trusted, never inferred,
 	//! but only counts while it names the provider the live agent still is.
-	std::optional<std::wstring> knownSessionIdentity;
+	std::optional<std::wstring> knownSessionIdentity{};
 	//! The session the running agent says it is in right now, read from its own
 	//! live record (ReadLiveAgentSessionIdentity). A CLI can move to another
 	//! session without restarting, so this replaces `knownSessionIdentity`
@@ -74,7 +74,7 @@ struct LiveAgentSessionSource final {
 //! session identity.
 struct RecordedAgentSessionClaim final {
 	std::uint64_t tabId{};
-	std::wstring identity;
+	std::wstring identity{};
 };
 
 //! What recording these agents needs from session discovery.
@@ -126,10 +126,11 @@ enum class AgentSessionRestoreOrientation : std::uint8_t {
 //! plain terminal (TerminalTabSnapshot::initialWorkingDirectory). An agent
 //! whose session cannot be identified is recorded as a shell, never guessed.
 struct AgentSessionRestoreLeaf final {
-	std::optional<std::wstring> session;
-	std::optional<std::wstring> shell;
+	std::optional<std::wstring> session{};
+	std::optional<std::wstring> shell{};
 
-	[[nodiscard]] bool operator==(const AgentSessionRestoreLeaf&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRestoreLeaf&, const AgentSessionRestoreLeaf&) noexcept = default;
 };
 
 //! One node of a persisted recursive split tree: a leaf (a `leaf` index into
@@ -137,22 +138,24 @@ struct AgentSessionRestoreLeaf final {
 //! list of the same size, `orientation`). A leaf node leaves `children`
 //! empty; a split leaves `leaf` unset.
 struct AgentSessionRestoreLayoutNode final {
-	std::optional<std::size_t> leaf;
-	AgentSessionRestoreOrientation orientation = AgentSessionRestoreOrientation::Horizontal;
-	std::vector<std::size_t> children;
-	std::vector<int> weights;
+	std::optional<std::size_t> leaf{};
+	AgentSessionRestoreOrientation orientation{ AgentSessionRestoreOrientation::Horizontal };
+	std::vector<std::size_t> children{};
+	std::vector<int> weights{};
 
-	[[nodiscard]] bool operator==(const AgentSessionRestoreLayoutNode&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRestoreLayoutNode&, const AgentSessionRestoreLayoutNode&) noexcept = default;
 };
 
 //! One persisted terminal group in panel order. A valid tree has `root` in
 //! range, reaches every node from it (no dead nodes), and references each
 //! leaf exactly once.
 struct AgentSessionRestoreLayoutGroup final {
-	std::vector<AgentSessionRestoreLayoutNode> nodes;
+	std::vector<AgentSessionRestoreLayoutNode> nodes{};
 	std::size_t root{};
 
-	[[nodiscard]] bool operator==(const AgentSessionRestoreLayoutGroup&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRestoreLayoutGroup&, const AgentSessionRestoreLayoutGroup&) noexcept = default;
 };
 
 //! One folder's persisted terminal layout (schema version 2, #415 Phase 3):
@@ -163,11 +166,12 @@ struct AgentSessionRestoreLayoutGroup final {
 //! "groups":[{"nodes":[{"leaf":0}|{"split":"horizontal","weights":[600,400],
 //! "children":[0,1]},...],"root":N},...],"active":M}`.
 struct AgentSessionRestoreLayout final {
-	std::vector<AgentSessionRestoreLeaf> leaves;
-	std::vector<AgentSessionRestoreLayoutGroup> groups;
-	std::optional<std::size_t> active;
+	std::vector<AgentSessionRestoreLeaf> leaves{};
+	std::vector<AgentSessionRestoreLayoutGroup> groups{};
+	std::optional<std::size_t> active{};
 
-	[[nodiscard]] bool operator==(const AgentSessionRestoreLayout&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRestoreLayout&, const AgentSessionRestoreLayout&) noexcept = default;
 };
 
 //! What one folder's record holds: the sessions live when a window last left
@@ -176,18 +180,20 @@ struct AgentSessionRestoreLayout final {
 //! (#415 Phase 3). `sessions` and `layout` are consistent: a layout's
 //! session leaves in leaf order are exactly `sessions`.
 struct AgentSessionRestoreEntry final {
-	std::wstring folder;
-	std::vector<std::wstring> sessions;
-	std::optional<AgentSessionRestoreLayout> layout;
+	std::wstring folder{};
+	std::vector<std::wstring> sessions{};
+	std::optional<AgentSessionRestoreLayout> layout{};
 
-	[[nodiscard]] bool operator==(const AgentSessionRestoreEntry&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRestoreEntry&, const AgentSessionRestoreEntry&) noexcept = default;
 };
 
 //! The whole persisted record, ordered oldest entry first.
 struct AgentSessionRestoreState final {
-	std::vector<AgentSessionRestoreEntry> entries;
+	std::vector<AgentSessionRestoreEntry> entries{};
 
-	[[nodiscard]] bool operator==(const AgentSessionRestoreState&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const AgentSessionRestoreState&, const AgentSessionRestoreState&) noexcept = default;
 };
 
 //! `folder`'s recorded entry; nullptr when none is stored. Folder comparison
@@ -253,25 +259,25 @@ enum class EAgentSessionRestoreStatus : std::uint8_t {
 //! leaf named; `shellDirectory` is the plain shell's recorded start
 //! directory.
 struct AgentSessionRestorePlanLeaf final {
-	std::optional<AgentSessionRecord> session;
-	std::optional<std::wstring> shellDirectory;
+	std::optional<AgentSessionRecord> session{};
+	std::optional<std::wstring> shellDirectory{};
 };
 
 //! One node of a planned group tree: a leaf (index into the group's
 //! `leaves`) or a split (`children`/`weights`, `orientation`).
 struct AgentSessionRestorePlanNode final {
-	std::optional<std::size_t> leaf;
-	AgentSessionRestoreOrientation orientation = AgentSessionRestoreOrientation::Horizontal;
-	std::vector<std::size_t> children;
-	std::vector<int> weights;
+	std::optional<std::size_t> leaf{};
+	AgentSessionRestoreOrientation orientation{ AgentSessionRestoreOrientation::Horizontal };
+	std::vector<std::size_t> children{};
+	std::vector<int> weights{};
 };
 
 //! One group to create, in panel order. A group that loses every leaf to a
 //! missing session is never planned, and a group left holding shells alone
 //! is dropped (a shell-only group is never recreated).
 struct AgentSessionRestorePlanGroup final {
-	std::vector<AgentSessionRestorePlanLeaf> leaves;
-	std::vector<AgentSessionRestorePlanNode> nodes;
+	std::vector<AgentSessionRestorePlanLeaf> leaves{};
+	std::vector<AgentSessionRestorePlanNode> nodes{};
 	std::size_t root{};
 };
 
@@ -282,14 +288,14 @@ struct AgentSessionRestorePlan final {
 	//! minus leaves whose session no longer exists. A session leaf holds the
 	//! freshly discovered record (valid id by construction), never the stored
 	//! copy, and at most `maximum` session leaves survive, in record order.
-	std::vector<AgentSessionRestorePlanGroup> groups;
+	std::vector<AgentSessionRestorePlanGroup> groups{};
 	//! Which planned leaf to select: the recorded active leaf when it
 	//! survived, else the first session leaf of the first group. Absent when
 	//! nothing resumes.
-	std::optional<std::size_t> activeGroup;
-	std::optional<std::size_t> activeLeaf;
+	std::optional<std::size_t> activeGroup{};
+	std::optional<std::size_t> activeLeaf{};
 	//! Recorded identities the discovery did not return: skipped, not retried.
-	std::vector<std::wstring> skipped;
+	std::vector<std::wstring> skipped{};
 	//! Recorded identities past `maximum`, dropped by the cap.
 	std::size_t dropped{};
 };

@@ -68,12 +68,6 @@ bool CControlPlatformRecentlyOpenedWorkspaceStore::HasUsableDependencies() const
 	return m_dependencies.storageCacheCoordinates && m_dependencies.find && m_dependencies.apply && m_dependencies.operationIdFactory;
 }
 
-bool CControlPlatformRecentlyOpenedWorkspaceStore::IsExpectedProfile(
-	const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept
-{
-	return !m_canonicalProfileId.empty() && coordinates.profileId == m_canonicalProfileId && coordinates.generation != 0;
-}
-
 workbench::recent::RecentlyOpenedWorkspaceStoreLoadResult CControlPlatformRecentlyOpenedWorkspaceStore::Load()
 {
 	using namespace workbench::recent;
@@ -82,30 +76,31 @@ workbench::recent::RecentlyOpenedWorkspaceStoreLoadResult CControlPlatformRecent
 	m_coordinates.reset();
 	if (!HasUsableDependencies() || !Address()) return { ERecentlyOpenedWorkspaceStoreLoadStatus::Failed, std::nullopt, "recent workspace store is not configured" };
 	auto before = m_dependencies.storageCacheCoordinates();
-	if (before.code == EEditorControlStorageCacheCoordinateCode::Resynchronizing
+	if (before.Code() == EEditorControlStorageCacheCoordinateCode::Resynchronizing
 		&& m_dependencies.waitForStorageCacheReady) {
-		const auto waited = m_dependencies.waitForStorageCacheReady(std::chrono::seconds(2));
-		if (waited.code == platform::controlipc::EEditorControlStorageCacheWaitCode::Ready && waited.coordinates) {
-			before = { EEditorControlStorageCacheCoordinateCode::Ready, waited.state, waited.coordinates, waited.diagnostic };
+		auto waited = m_dependencies.waitForStorageCacheReady(std::chrono::seconds(2));
+		if (waited.IsReady()) {
+			before = { EEditorControlStorageCacheCoordinateCode::Ready, waited.State(),
+				std::move(waited).TakeCoordinates(), std::move(waited).TakeDiagnostic() };
 		}
 	}
-	if (before.code != EEditorControlStorageCacheCoordinateCode::Ready || !before.coordinates || !IsExpectedProfile(*before.coordinates)) {
-		return { before.code == EEditorControlStorageCacheCoordinateCode::Failed ? ERecentlyOpenedWorkspaceStoreLoadStatus::Failed : ERecentlyOpenedWorkspaceStoreLoadStatus::Unavailable,
+	if (!before.IsReady() || !before.Coordinates()->IsForProfile(m_canonicalProfileId)) {
+		return { before.Code() == EEditorControlStorageCacheCoordinateCode::Failed ? ERecentlyOpenedWorkspaceStoreLoadStatus::Failed : ERecentlyOpenedWorkspaceStoreLoadStatus::Unavailable,
 			std::nullopt, "control-platform storage cache is unavailable" };
 	}
 	const auto entry = m_dependencies.find(*Address());
 	const auto after = m_dependencies.storageCacheCoordinates();
-	if (after.code != EEditorControlStorageCacheCoordinateCode::Ready || !after.coordinates || !IsExpectedProfile(*after.coordinates)) {
-		return { after.code == EEditorControlStorageCacheCoordinateCode::Failed ? ERecentlyOpenedWorkspaceStoreLoadStatus::Failed : ERecentlyOpenedWorkspaceStoreLoadStatus::Unavailable,
+	if (!after.IsReady() || !after.Coordinates()->IsForProfile(m_canonicalProfileId)) {
+		return { after.Code() == EEditorControlStorageCacheCoordinateCode::Failed ? ERecentlyOpenedWorkspaceStoreLoadStatus::Failed : ERecentlyOpenedWorkspaceStoreLoadStatus::Unavailable,
 			std::nullopt, "control-platform storage cache is unavailable" };
 	}
-	if (*before.coordinates != *after.coordinates) return { ERecentlyOpenedWorkspaceStoreLoadStatus::Unavailable, std::nullopt, "control-platform storage changed during recent history load" };
-	m_coordinates = *after.coordinates;
+	if (*before.Coordinates() != *after.Coordinates()) return { ERecentlyOpenedWorkspaceStoreLoadStatus::Unavailable, std::nullopt, "control-platform storage changed during recent history load" };
+	m_coordinates = *after.Coordinates();
 	if (!entry) return { ERecentlyOpenedWorkspaceStoreLoadStatus::NotFound, std::nullopt, {} };
-	if (entry->address != *Address() || entry->target != platform::storage::EStorageTarget::User) {
+	if (entry->Address() != *Address() || entry->Target() != platform::storage::EStorageTarget::User) {
 		return { ERecentlyOpenedWorkspaceStoreLoadStatus::Failed, std::nullopt, "recent workspace storage entry has an invalid scope or target" };
 	}
-	return { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, entry->value, {} };
+	return { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, entry->Value(), {} };
 }
 
 workbench::recent::RecentlyOpenedWorkspaceStoreSaveResult CControlPlatformRecentlyOpenedWorkspaceStore::Save(std::string payload)
@@ -120,21 +115,21 @@ workbench::recent::RecentlyOpenedWorkspaceStoreSaveResult CControlPlatformRecent
 	const auto operationId = m_dependencies.operationIdFactory();
 	if (!IsValidOperationId(operationId)) return { ERecentlyOpenedWorkspaceStoreSaveStatus::Failed, "recent workspace operation identity is invalid" };
 	const platform::storage::StorageMutationRequest request{
-		.operationId = operationId,
-		.expectedRevision = m_coordinates->storageRevision,
-		.mutations = { { *Address(), platform::storage::EStorageTarget::User, std::move(payload) } },
+		operationId,
+		m_coordinates->StorageRevision(),
+		{ { *Address(), platform::storage::EStorageTarget::User, std::move(payload) } },
 	};
 	auto result = m_dependencies.apply(request);
-	if (result.code == EEditorControlStorageApplyCode::RetryWithSameOperationId) result = m_dependencies.apply(request);
-	if (result.code == EEditorControlStorageApplyCode::Succeeded || result.code == EEditorControlStorageApplyCode::NotApplicable) {
-		if (result.storageResult && result.storageResult->revision > m_coordinates->storageRevision) m_coordinates->storageRevision = result.storageResult->revision;
+	if (result.Code() == EEditorControlStorageApplyCode::RetryWithSameOperationId) result = m_dependencies.apply(request);
+	if (result.Succeeded()) {
+		m_coordinates->Observe(result);
 		return { ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded, {} };
 	}
-	if (result.code == EEditorControlStorageApplyCode::ConflictResnapshotScheduled || result.code == EEditorControlStorageApplyCode::ResnapshotScheduled) {
+	if (result.Code() == EEditorControlStorageApplyCode::ConflictResnapshotScheduled || result.Code() == EEditorControlStorageApplyCode::ResnapshotScheduled) {
 		return { ERecentlyOpenedWorkspaceStoreSaveStatus::Conflict, "recent workspace storage conflict requires resnapshot" };
 	}
-	if (result.code == EEditorControlStorageApplyCode::NotReady || result.code == EEditorControlStorageApplyCode::OperationInFlight
-		|| result.code == EEditorControlStorageApplyCode::Stopped) {
+	if (result.Code() == EEditorControlStorageApplyCode::NotReady || result.Code() == EEditorControlStorageApplyCode::OperationInFlight
+		|| result.Code() == EEditorControlStorageApplyCode::Stopped) {
 		return { ERecentlyOpenedWorkspaceStoreSaveStatus::Unavailable, "control-platform storage writer is unavailable" };
 	}
 	return { ERecentlyOpenedWorkspaceStoreSaveStatus::Failed, "control-platform storage write failed" };

@@ -44,22 +44,27 @@ void CViewCommander::Command_MENU_RBUTTON( void )
 
 		break;
 	}
-	case IDM_JUMPDICT:
+	case IDM_JUMPDICT: {
+		const auto help = m_pCommanderView->m_pTypeData->Help();
+		const auto& tip = m_pCommanderView->m_cTipWnd;
+		const int dictionary = tip.DictionaryIndex();
 		/* キーワード辞書ファイルを開く */
-		if(m_pCommanderView->m_pTypeData->m_bUseKeyWordHelp){		/* キーワード辞書セレクトを使用する */	// 2006.04.10 fon
+		if (help.UsesKeywordHelp() && tip.HasDictionaryHit() && dictionary >= 0
+			&& dictionary < help.DictionaryCount() && dictionary < std::ssize(help.Dictionaries())) {		/* キーワード辞書セレクトを使用する */	// 2006.04.10 fon
 			//	Feb. 17, 2007 genta 相対パスを実行ファイル基準で開くように
 			m_pCommanderView->TagJumpSub(
-				m_pCommanderView->m_pTypeData->m_KeyHelpArr[m_pCommanderView->m_cTipWnd.m_nSearchDict].m_szPath,
-				CMyPoint(1, m_pCommanderView->m_cTipWnd.m_nSearchLine),
+				help.Dictionaries()[dictionary].Path(),
+				CMyPoint(1, tip.SearchLine()),
 				0,
 				true
 			);
 		}
 		break;
+	}
 
 	default:
 		/* コマンドコードによる処理振り分け */
-		::PostMessageCmd( GetMainWindow(), WM_COMMAND, MAKELONG( nId, 0 ),  (LPARAM)nullptr );
+		PostMenuCommand(nId);
 		break;
 	}
 	return;
@@ -77,7 +82,7 @@ int CViewCommander::Command_CUSTMENU( int nMenuIdx )
 	if( nMenuIdx < 0 || MAX_CUSTOM_MENU <= nMenuIdx ){
 		return 0;
 	}
-	if( 0 == GetDllShareData().m_Common.m_sCustomMenu.m_nCustMenuItemNumArr[nMenuIdx] ){
+	if( 0 == m_pCommanderView->ViewSettings().m_sCustomMenu.m_nCustMenuItemNumArr[nMenuIdx] ){
 		return 0;
 	}
 	hMenu = ::CreatePopupMenu();

@@ -27,11 +27,11 @@ namespace workbench::editor::persistence {
 	through the narrow, presentation-neutral source below.
 */
 struct CEditDocWorkingCopyCaptureContext final {
-	std::string inputId;
-	std::string inputTypeId;
+	const std::string inputId;
+	const std::string inputTypeId;
 	//! Exact identity from one EditorCoreService snapshot; never infer this from CEditDoc state.
-	EditorDocumentIdentity documentIdentity;
-	std::uint64_t documentRevision = 0;
+	const EditorDocumentIdentity documentIdentity;
+	const std::uint64_t documentRevision = 0;
 };
 
 class ICEditDocWorkingCopyCaptureContextSource {

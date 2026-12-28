@@ -119,11 +119,11 @@ TEST(FrameCoordinatorModel, ReadySurfaceDoesNotWaitForStalledSurface)
 	ASSERT_EQ(2u, stalledTicket->surfaceId);
 
 	const auto cohort = coordinator.AssembleCommit(1, 1, 8);
-	ASSERT_EQ(1u, cohort.publications.size());
-	EXPECT_EQ(1u, cohort.publications.front().ticket.surfaceId);
-	ASSERT_EQ(1u, cohort.lateSurfaces.size());
-	EXPECT_EQ(2u, cohort.lateSurfaces.front().surfaceId);
-	EXPECT_FALSE(cohort.lateSurfaces.front().hasLastGoodContent);
+	ASSERT_EQ(1u, cohort.Publications().size());
+	EXPECT_EQ(1u, cohort.Publications().front().ticket.surfaceId);
+	ASSERT_EQ(1u, cohort.LateSurfaces().size());
+	EXPECT_EQ(2u, cohort.LateSurfaces().front().surfaceId);
+	EXPECT_FALSE(cohort.LateSurfaces().front().hasLastGoodContent);
 	EXPECT_TRUE(coordinator.CompleteCommit(cohort).Accepted());
 
 	const auto editor = coordinator.SurfaceSnapshot(1);
@@ -153,6 +153,71 @@ TEST(FrameCoordinatorModel, NewRequestSupersedesCpuCompletionAndRequiresRetireme
 	EXPECT_EQ(1u, coordinator.Telemetry().supersededWork);
 }
 
+TEST(FrameCoordinatorModel, CompletionMustMatchTheScheduledClassAndVisibility)
+{
+	FrameCoordinatorModel coordinator;
+	ASSERT_TRUE(coordinator.RegisterSurface(7, 1).Accepted());
+	ASSERT_TRUE(coordinator.Request(RequestFor(7, 1)).Accepted());
+	const auto active = coordinator.TakeNextCpuWork();
+	ASSERT_TRUE(active);
+	const auto completion = [](EFrameWorkClass workClass, bool visible) {
+		return FrameWorkTicket{
+			.surfaceId = 7, .surfaceLifetimeEpoch = 1, .requestId = 1, .contentGeneration = 1,
+			.layoutEpoch = 1, .deviceEpoch = 1, .workClass = workClass, .visible = visible,
+		};
+	};
+	EXPECT_FALSE(FrameWorkTicket{}.MatchesWork(FrameWorkTicket{}));
+	EXPECT_EQ(EFrameOperationStatus::Stale,
+		coordinator.CompleteCpu(completion(EFrameWorkClass::Visible, false)).status);
+	EXPECT_EQ(EFrameOperationStatus::Stale,
+		coordinator.CancelCpu(completion(EFrameWorkClass::Interactive, true)).status);
+	EXPECT_EQ(EFrameSurfacePhase::CpuRunning, coordinator.SurfaceSnapshot(7)->phase);
+	EXPECT_TRUE(active->MatchesWork(completion(EFrameWorkClass::Visible, true)));
+	EXPECT_TRUE(coordinator.CompleteCpu(*active).Accepted());
+}
+
+TEST(FrameCoordinatorModel, OnlyTheActiveTicketCanWithdrawAtEachGpuBoundary)
+{
+	for (const auto boundary : { EFrameSurfacePhase::CpuReady,
+		EFrameSurfacePhase::GpuQueued, EFrameSurfacePhase::GpuUpdating }) {
+		SCOPED_TRACE(static_cast<int>(boundary));
+		FrameCoordinatorModel coordinator;
+		ASSERT_TRUE(coordinator.RegisterSurface(7, 1).Accepted());
+		ASSERT_TRUE(coordinator.Request(RequestFor(7, 1)).Accepted());
+		const auto old = AdvanceToPublishable(coordinator);
+		ASSERT_TRUE(coordinator.CompleteCommit(coordinator.AssembleCommit(1, 1, 1)).Accepted());
+
+		ASSERT_TRUE(coordinator.Request(RequestFor(7, 2)).Accepted());
+		const auto active = coordinator.TakeNextCpuWork();
+		ASSERT_TRUE(active);
+		ASSERT_TRUE(coordinator.CompleteCpu(*active).Accepted());
+		if (boundary != EFrameSurfacePhase::CpuReady) {
+			ASSERT_TRUE(coordinator.QueueGpu(*active).Accepted());
+		}
+		if (boundary == EFrameSurfacePhase::GpuUpdating) {
+			ASSERT_TRUE(coordinator.BeginGpu(*active).Accepted());
+		}
+		const auto advance = [&](const FrameWorkTicket& ticket) {
+			if (boundary == EFrameSurfacePhase::CpuReady) return coordinator.QueueGpu(ticket);
+			if (boundary == EFrameSurfacePhase::GpuQueued) return coordinator.BeginGpu(ticket);
+			return coordinator.CompleteGpu(ticket);
+		};
+		ASSERT_TRUE(coordinator.Request(RequestFor(7, 3)).Accepted());
+		const auto before = coordinator.Telemetry();
+		EXPECT_EQ(EFrameOperationStatus::Stale, advance(old).status);
+		EXPECT_EQ(boundary, coordinator.SurfaceSnapshot(7)->phase);
+		EXPECT_EQ(0u, coordinator.Telemetry().supersededWork);
+		EXPECT_EQ(EFrameOperationStatus::Superseded, advance(*active).status);
+		EXPECT_EQ(1u, coordinator.Telemetry().supersededWork);
+		EXPECT_EQ(0u, before.supersededWork);
+		ASSERT_TRUE(coordinator.RetireWithdrawn(*active).Accepted());
+		const auto next = coordinator.TakeNextCpuWork();
+		ASSERT_TRUE(next);
+		EXPECT_EQ(3u, next->requestId);
+		EXPECT_EQ(1u, coordinator.SurfaceSnapshot(7)->publishedRequestId);
+	}
+}
+
 TEST(FrameCoordinatorModel, AgingEventuallySchedulesBackgroundSurface)
 {
 	FrameCoordinatorModel coordinator;
@@ -174,7 +239,7 @@ TEST(FrameCoordinatorModel, AgingEventuallySchedulesBackgroundSurface)
 		EXPECT_EQ(EFrameOperationStatus::Succeeded, coordinator.BeginGpu(*ticket).status);
 		EXPECT_EQ(EFrameOperationStatus::Succeeded, coordinator.CompleteGpu(*ticket).status);
 		auto cohort = coordinator.AssembleCommit(requestId, 1, 1);
-		ASSERT_EQ(1u, cohort.publications.size());
+		ASSERT_EQ(1u, cohort.Publications().size());
 		EXPECT_TRUE(coordinator.CompleteCommit(cohort).Accepted());
 	}
 	EXPECT_TRUE(backgroundScheduled);
@@ -230,10 +295,10 @@ TEST(FrameCoordinatorModel, CommitRejectsMixedLayoutEpochWithoutBlockingCurrentL
 	ASSERT_EQ(2u, oldLayout.surfaceId);
 
 	const auto cohort = coordinator.AssembleCommit(1, 2, 8);
-	ASSERT_EQ(1u, cohort.publications.size());
-	EXPECT_EQ(1u, cohort.publications.front().ticket.surfaceId);
-	ASSERT_EQ(1u, cohort.lateSurfaces.size());
-	EXPECT_EQ(2u, cohort.lateSurfaces.front().surfaceId);
+	ASSERT_EQ(1u, cohort.Publications().size());
+	EXPECT_EQ(1u, cohort.Publications().front().ticket.surfaceId);
+	ASSERT_EQ(1u, cohort.LateSurfaces().size());
+	EXPECT_EQ(2u, cohort.LateSurfaces().front().surfaceId);
 	EXPECT_TRUE(coordinator.CompleteCommit(cohort).Accepted());
 }
 
@@ -244,33 +309,40 @@ TEST(FrameCoordinatorModel, ForgedMixedEpochAndDuplicateCohortsAreRejectedAtomic
 	ASSERT_TRUE(coordinator.Request(RequestFor(1, 1)).Accepted());
 	AdvanceToPublishable(coordinator);
 
-	auto mixedEpoch = coordinator.AssembleCommit(1, 1, 8);
-	ASSERT_EQ(1u, mixedEpoch.publications.size());
-	mixedEpoch.publications.front().ticket.layoutEpoch = 2;
+	const auto original = coordinator.AssembleCommit(1, 1, 8);
+	ASSERT_EQ(1u, original.Publications().size());
+	const auto ticket = original.Publications().front().ticket;
+	const FrameCommitCohort mixedEpoch(1, 1, 1, { { FrameWorkTicket{
+		.surfaceId = ticket.surfaceId, .surfaceLifetimeEpoch = ticket.surfaceLifetimeEpoch,
+		.requestId = ticket.requestId, .contentGeneration = ticket.contentGeneration,
+		.layoutEpoch = 2, .deviceEpoch = ticket.deviceEpoch,
+		.workClass = ticket.workClass, .visible = ticket.visible,
+	} } }, {});
 	EXPECT_EQ(EFrameOperationStatus::Invalid, coordinator.CompleteCommit(mixedEpoch).status);
 	EXPECT_EQ(EFrameSurfacePhase::Publishable, coordinator.SurfaceSnapshot(1)->phase);
 
-	auto duplicate = coordinator.AssembleCommit(1, 1, 8);
-	duplicate.publications.push_back(duplicate.publications.front());
+	const FrameCommitCohort duplicate(1, 1, 1, { { ticket }, { ticket } }, {});
 	EXPECT_EQ(EFrameOperationStatus::Invalid, coordinator.CompleteCommit(duplicate).status);
 	EXPECT_EQ(EFrameSurfacePhase::Publishable, coordinator.SurfaceSnapshot(1)->phase);
+	EXPECT_TRUE(coordinator.CompleteCommit(original).Accepted());
 }
 
 TEST(FrameCoordinatorModel, RequestIdExhaustionIsAnExplicitTerminalForThatLifetime)
 {
 	FrameCoordinatorModel coordinator;
 	ASSERT_TRUE(coordinator.RegisterSurface(1, 1).Accepted());
-	auto request = RequestFor(1, (std::numeric_limits<std::uint64_t>::max)());
-	request.contentGeneration = 1;
-	ASSERT_TRUE(coordinator.Request(request).Accepted());
-
-	request.requestId = 1;
-	request.contentGeneration = 2;
-	EXPECT_EQ(EFrameOperationStatus::Exhausted, coordinator.Request(request).status);
+	const auto request = [](std::uint64_t lifetime, std::uint64_t id, std::uint64_t generation) {
+		return FrameSurfaceRequest{
+			.surfaceId = 1, .surfaceLifetimeEpoch = lifetime, .requestId = id,
+			.contentGeneration = generation, .layoutEpoch = 1, .deviceEpoch = 1,
+			.workClass = EFrameWorkClass::Visible, .visible = true,
+		};
+	};
+	ASSERT_TRUE(coordinator.Request(request(1, (std::numeric_limits<std::uint64_t>::max)(), 1)).Accepted());
+	EXPECT_EQ(EFrameOperationStatus::Exhausted, coordinator.Request(request(1, 1, 2)).status);
 	EXPECT_TRUE(coordinator.CloseSurface(1, 1).Accepted());
 	EXPECT_TRUE(coordinator.RegisterSurface(1, 2).Accepted());
-	request.surfaceLifetimeEpoch = 2;
-	EXPECT_TRUE(coordinator.Request(request).Accepted());
+	EXPECT_TRUE(coordinator.Request(request(2, 1, 2)).Accepted());
 }
 
 TEST(FrameCoordinatorModel, CloseDuringGpuWorkWaitsForExplicitWithdrawalRetirement)

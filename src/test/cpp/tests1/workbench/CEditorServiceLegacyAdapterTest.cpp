@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -21,24 +22,34 @@ namespace {
 EditorDocumentIdentity ResourceIdentity(const wchar_t* value)
 {
 	auto uri = platform::uri::Uri::Parse(value);
-	EXPECT_TRUE(uri);
-	return { .resource = std::move(*uri.value) };
+	if (!uri) {
+		ADD_FAILURE() << "Invalid legacy editor test URI";
+		return {};
+	}
+	return EditorDocumentIdentity::FromResource(std::move(uri).TakeValue());
 }
 
 class FakeLegacyEditorBackend final : public ILegacyEditorBackend {
 public:
-	std::optional<ResolvedEditorDocument> current;
-	bool throwOnRead = false;
-	mutable std::size_t readCount = 0;
+	void Prepare(ResolvedEditorDocument input) { m_current.emplace(std::move(input)); }
+	void FailNextRead(bool standard = true) { m_standardFault = standard; }
+	std::size_t ReadCount() const noexcept { return m_reads; }
 
-	std::optional<ResolvedEditorDocument> TryGetCurrentDocument() const override
+	std::optional<ResolvedEditorDocument> TryGetCurrentDocument() override
 	{
-		++readCount;
-		if (throwOnRead) {
-			throw std::runtime_error("legacy read failed");
+		++m_reads;
+		if (const auto standard = std::exchange(m_standardFault, std::nullopt)) {
+			m_current.reset();
+			if (*standard) throw std::runtime_error("legacy read failed");
+			throw 17;
 		}
-		return current;
+		return m_current;
 	}
+
+private:
+	std::optional<ResolvedEditorDocument> m_current;
+	std::optional<bool> m_standardFault;
+	std::size_t m_reads = 0;
 };
 
 TEST(CEditorServiceLegacyAdapter, NoLegacyDocumentLeavesCoreAtLegitimateEmptyState)
@@ -51,7 +62,7 @@ TEST(CEditorServiceLegacyAdapter, NoLegacyDocumentLeavesCoreAtLegitimateEmptySta
 	EXPECT_EQ(EEditorOperationStatus::NotApplicable, result.status);
 	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, result.reason);
 	EXPECT_EQ(0U, result.revision);
-	EXPECT_EQ(1U, legacy.readCount);
+	EXPECT_EQ(1U, legacy.ReadCount());
 
 	const auto snapshot = adapter.Snapshot();
 	EXPECT_TRUE(snapshot.group.inputs.empty());
@@ -59,15 +70,39 @@ TEST(CEditorServiceLegacyAdapter, NoLegacyDocumentLeavesCoreAtLegitimateEmptySta
 	EXPECT_TRUE(snapshot.documents.empty());
 }
 
+TEST(CEditorServiceLegacyAdapter, FailedReadConsumesTheCandidateAndDoesNotReserveTheCoreOperation)
+{
+	EditorCoreService core;
+	FakeLegacyEditorBackend legacy;
+	CEditorServiceLegacyAdapter adapter(core, legacy);
+	const auto identity = ResourceIdentity(L"file:///C:/workspace/retry-adoption.txt");
+	legacy.Prepare({ .identity = identity });
+	legacy.FailNextRead(false);
+	const EditorOperationMetadata operation{ .operationId = "adopt" };
+	const auto failed = adapter.AdoptCurrentDocument(operation, "one");
+	EXPECT_EQ(EEditorOperationStatus::Failed, failed.status);
+	EXPECT_EQ(EEditorOperationReason::LegacyBackendFailure, failed.reason);
+	EXPECT_EQ(0U, failed.revision);
+	const auto missing = adapter.AdoptCurrentDocument(operation, "one");
+	EXPECT_EQ(EEditorOperationStatus::NotApplicable, missing.status);
+	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, missing.reason);
+	legacy.Prepare({ .identity = identity });
+	const auto adopted = adapter.AdoptCurrentDocument(operation, "one");
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, adopted.status);
+	EXPECT_FALSE(adopted.replayed);
+	EXPECT_EQ(1U, adopted.revision);
+	EXPECT_EQ(3U, legacy.ReadCount());
+}
+
 TEST(CEditorServiceLegacyAdapter, ResolvesLegacyDocumentWithoutInventingAVisibleInput)
 {
 	EditorCoreService core;
 	FakeLegacyEditorBackend legacy;
-	legacy.current = ResolvedEditorDocument{
+	legacy.Prepare(ResolvedEditorDocument{
 		.identity = ResourceIdentity(L"file:///C:/workspace/adopted.txt"),
 		.documentRevision = 7,
 		.dirty = true,
-	};
+	});
 	CEditorServiceLegacyAdapter adapter(core, legacy);
 
 	const auto result = adapter.ResolveCurrentDocument({ .operationId = "resolve-current", .expectedModelRevision = 0 });
@@ -86,22 +121,23 @@ TEST(CEditorServiceLegacyAdapter, AdoptsPreparedLegacyDocumentInOneVisibleActive
 {
 	EditorCoreService core;
 	FakeLegacyEditorBackend legacy;
-	legacy.current = ResolvedEditorDocument{
+	legacy.Prepare(ResolvedEditorDocument{
 		.identity = ResourceIdentity(L"file:///C:/workspace/adopted-visible.txt"),
 		.documentRevision = 7,
 		.dirty = true,
-	};
+	});
 	CEditorServiceLegacyAdapter adapter(core, legacy);
 	std::vector<EditorCoreChangeBatch> batches;
-	auto subscription = adapter.Subscribe([&batches](const EditorCoreChangeBatch& batch) {
+	auto subscription = core.Observe([&batches](const EditorCoreChangeBatch& batch) {
 		batches.push_back(batch);
 	});
+	ASSERT_TRUE(subscription);
 
 	const auto result = adapter.AdoptCurrentDocument(
 		{ .operationId = "adopt-current", .expectedModelRevision = 0 }, "legacy-visible-input");
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, result.status);
 	EXPECT_EQ(1U, result.revision);
-	EXPECT_EQ(1U, legacy.readCount);
+	EXPECT_EQ(1U, legacy.ReadCount());
 	ASSERT_TRUE(result.changeBatch);
 	EXPECT_EQ(1U, result.changeBatch->revision);
 	ASSERT_EQ(3U, result.changeBatch->changes.size());
@@ -118,11 +154,48 @@ TEST(CEditorServiceLegacyAdapter, AdoptsPreparedLegacyDocumentInOneVisibleActive
 	EXPECT_EQ(1U, batches[0].revision);
 }
 
+TEST(CEditorServiceLegacyAdapter, ObserverOwnershipStaysWithTheCore)
+{
+	std::unique_ptr<IEditorCoreSubscription> survivingHandle;
+	std::vector<std::uint64_t> revisions;
+	{
+		EditorCoreService core;
+		EXPECT_FALSE(core.Observe({}));
+		std::shared_ptr<IEditorCoreSubscription> captured = core.Observe(
+			[](const auto&) { ADD_FAILURE() << "released observer was still registered"; });
+		ASSERT_TRUE(captured);
+		std::weak_ptr<IEditorCoreSubscription> weakCaptured = captured;
+		auto owner = core.Observe([captured](const auto&) { EXPECT_TRUE(captured->IsSubscribed()); });
+		ASSERT_TRUE(owner);
+		captured.reset();
+		// Destroying the outer callback disconnects the other observer on the same core.
+		owner->Unsubscribe();
+		owner->Unsubscribe();
+		EXPECT_TRUE(weakCaptured.expired());
+		EXPECT_FALSE(owner->IsSubscribed());
+
+		{
+			FakeLegacyEditorBackend legacy;
+			legacy.Prepare(ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/observer.txt") });
+			CEditorServiceLegacyAdapter adapter(core, legacy);
+			survivingHandle = core.Observe([&](const auto& batch) { revisions.push_back(batch.revision); });
+			ASSERT_TRUE(survivingHandle);
+			ASSERT_EQ(EEditorOperationStatus::Succeeded, adapter.ResolveCurrentDocument({ .operationId = "resolve" }).status);
+		}
+		EXPECT_TRUE(survivingHandle->IsSubscribed());
+		EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), revisions);
+	}
+	ASSERT_TRUE(survivingHandle);
+	EXPECT_FALSE(survivingHandle->IsSubscribed());
+	survivingHandle->Unsubscribe();
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), revisions);
+}
+
 TEST(CEditorServiceLegacyAdapter, AdoptReplaysOnlyTheCoreOperationAndPreservesItsRevision)
 {
 	EditorCoreService core;
 	FakeLegacyEditorBackend legacy;
-	legacy.current = ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/replay-adopt.txt") };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/replay-adopt.txt") });
 	CEditorServiceLegacyAdapter adapter(core, legacy);
 	const EditorOperationMetadata operation{ .operationId = "same-adopt", .expectedModelRevision = 0 };
 
@@ -133,7 +206,7 @@ TEST(CEditorServiceLegacyAdapter, AdoptReplaysOnlyTheCoreOperationAndPreservesIt
 	EXPECT_FALSE(first.replayed);
 	EXPECT_TRUE(replay.replayed);
 	EXPECT_EQ(first.revision, replay.revision);
-	EXPECT_EQ(2U, legacy.readCount);
+	EXPECT_EQ(2U, legacy.ReadCount());
 	EXPECT_EQ(1U, adapter.Snapshot().revision);
 }
 
@@ -148,13 +221,13 @@ TEST(CEditorServiceLegacyAdapter, AdoptBackendFailureAndInvalidInputLeaveCoreEmp
 	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, unresolved.reason);
 	EXPECT_EQ(0U, unresolved.revision);
 
-	legacy.current = ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/invalid-input.txt") };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/invalid-input.txt") });
 	const auto invalid = adapter.AdoptCurrentDocument({ .operationId = "invalid-input" }, "");
 	EXPECT_EQ(EEditorOperationStatus::Failed, invalid.status);
 	EXPECT_EQ(EEditorOperationReason::InvalidInput, invalid.reason);
 	EXPECT_EQ(0U, adapter.Snapshot().revision);
 
-	legacy.throwOnRead = true;
+	legacy.FailNextRead();
 	const auto failed = adapter.AdoptCurrentDocument({ .operationId = "failing-adopt" }, "legacy-visible-input");
 	EXPECT_EQ(EEditorOperationStatus::Failed, failed.status);
 	EXPECT_EQ(EEditorOperationReason::LegacyBackendFailure, failed.reason);
@@ -182,9 +255,10 @@ TEST(CEditorServiceLegacyAdapter, ReplacesPreparedLegacyDocumentInOneCommitWhile
 	ASSERT_EQ(EEditorOperationStatus::Succeeded, adapter.ShowInput({
 		.operation = { .operationId = "show-source" }, .inputId = "source",
 	}).status);
-	legacy.current = ResolvedEditorDocument{ .identity = saved, .documentRevision = 9, .dirty = true };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = saved, .documentRevision = 9, .dirty = true });
 	std::vector<EditorCoreChangeBatch> batches;
-	auto subscription = adapter.Subscribe([&batches](const EditorCoreChangeBatch& batch) { batches.push_back(batch); });
+	auto subscription = core.Observe([&batches](const EditorCoreChangeBatch& batch) { batches.push_back(batch); });
+	ASSERT_TRUE(subscription);
 
 	const auto result = adapter.ReplaceInputDocumentWithCurrent(
 		{ .operationId = "replace-current", .expectedModelRevision = 3 }, "source");
@@ -203,8 +277,8 @@ TEST(CEditorServiceLegacyAdapter, ReplacesPreparedLegacyDocumentInOneCommitWhile
 	EXPECT_EQ("neighbor", snapshot.group.inputs[1].descriptor.inputId);
 	ASSERT_TRUE(snapshot.group.activeInputId);
 	EXPECT_EQ("source", *snapshot.group.activeInputId);
-	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.resource);
-	EXPECT_EQ(L"file:///C:/workspace/replace-saved.txt", snapshot.group.inputs[0].descriptor.documentIdentity.resource->ToString());
+	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.Resource());
+	EXPECT_EQ(L"file:///C:/workspace/replace-saved.txt", snapshot.group.inputs[0].descriptor.documentIdentity.Resource()->ToString());
 	EXPECT_EQ(4U, snapshot.revision);
 }
 
@@ -225,12 +299,11 @@ TEST(CEditorServiceLegacyAdapter, ReplaceCurrentUsesTheCoreValidationAndReplayCo
 	EXPECT_EQ(EEditorOperationStatus::NotApplicable, noCandidate.status);
 	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, noCandidate.reason);
 
-	legacy.throwOnRead = true;
+	legacy.FailNextRead();
 	const auto readFailure = adapter.ReplaceInputDocumentWithCurrent({ .operationId = "read-failure" }, "source");
 	EXPECT_EQ(EEditorOperationStatus::Failed, readFailure.status);
 	EXPECT_EQ(EEditorOperationReason::LegacyBackendFailure, readFailure.reason);
-	legacy.throwOnRead = false;
-	legacy.current = ResolvedEditorDocument{ .identity = target };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = target });
 
 	const auto invalid = adapter.ReplaceInputDocumentWithCurrent({ .operationId = "invalid" }, "");
 	EXPECT_EQ(EEditorOperationStatus::Failed, invalid.status);
@@ -249,7 +322,7 @@ TEST(CEditorServiceLegacyAdapter, ReplaceCurrentUsesTheCoreValidationAndReplayCo
 	EXPECT_TRUE(replay.replayed);
 	EXPECT_EQ(first.revision, replay.revision);
 
-	legacy.current = ResolvedEditorDocument{ .identity = target };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = target });
 	const auto same = adapter.ReplaceInputDocumentWithCurrent({ .operationId = "same", .expectedModelRevision = 2 }, "source");
 	EXPECT_EQ(EEditorOperationStatus::NotApplicable, same.status);
 	EXPECT_EQ(EEditorOperationReason::NoDocumentStateChange, same.reason);
@@ -292,7 +365,7 @@ TEST(CEditorServiceLegacyAdapter, BackendFailureAndCoreConflictPreserveTheStable
 {
 	EditorCoreService core;
 	FakeLegacyEditorBackend legacy;
-	legacy.throwOnRead = true;
+	legacy.FailNextRead();
 	CEditorServiceLegacyAdapter adapter(core, legacy);
 
 	const auto backendFailure = adapter.ResolveCurrentDocument({ .operationId = "backend-failure" });
@@ -300,15 +373,14 @@ TEST(CEditorServiceLegacyAdapter, BackendFailureAndCoreConflictPreserveTheStable
 	EXPECT_EQ(EEditorOperationReason::LegacyBackendFailure, backendFailure.reason);
 	EXPECT_EQ(0U, adapter.Snapshot().revision);
 
-	legacy.throwOnRead = false;
-	legacy.current = ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/stable.txt") };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/stable.txt") });
 	ASSERT_EQ(EEditorOperationStatus::Succeeded,
 		adapter.ResolveCurrentDocument({ .operationId = "resolve" }).status);
 	const auto stable = adapter.Snapshot();
 
 	const auto stale = adapter.OpenResolvedInput({
 		.operation = { .operationId = "stale-open", .expectedModelRevision = 0 },
-		.input = { .inputId = "legacy-input", .documentIdentity = legacy.current->identity },
+		.input = { .inputId = "legacy-input", .documentIdentity = ResourceIdentity(L"file:///C:/workspace/stable.txt") },
 		.resolvedDocument = std::nullopt,
 	});
 	EXPECT_EQ(EEditorOperationStatus::Failed, stale.status);
@@ -323,7 +395,7 @@ TEST(CEditorServiceLegacyAdapter, SameResolveRequestUsesTheCoreReplayContract)
 {
 	EditorCoreService core;
 	FakeLegacyEditorBackend legacy;
-	legacy.current = ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/replay-adapter.txt") };
+	legacy.Prepare(ResolvedEditorDocument{ .identity = ResourceIdentity(L"file:///C:/workspace/replay-adapter.txt") });
 	CEditorServiceLegacyAdapter adapter(core, legacy);
 	const EditorOperationMetadata operation{ .operationId = "same-resolve", .expectedModelRevision = 0 };
 
@@ -335,7 +407,7 @@ TEST(CEditorServiceLegacyAdapter, SameResolveRequestUsesTheCoreReplayContract)
 	EXPECT_TRUE(replay.replayed);
 	EXPECT_EQ(first.revision, replay.revision);
 	EXPECT_EQ(1U, adapter.Snapshot().revision);
-	EXPECT_EQ(2U, legacy.readCount);
+	EXPECT_EQ(2U, legacy.ReadCount());
 }
 
 TEST(CEditorServiceLegacyAdapter, UsesStableVsCodeWorkbenchCommandIds)

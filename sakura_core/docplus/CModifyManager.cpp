@@ -15,20 +15,20 @@ void CModifyManager::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 	CEditDoc* pcDoc = GetListeningDoc();
 
 	// 行変更状態をすべてリセット
-	CModifyVisitor().ResetAllModifyFlag(&pcDoc->m_cDocLineMgr, pcDoc->m_cDocEditor.m_cOpeBuf.GetCurrentPointer());
+	CModifyVisitor::ResetAllModifyFlag(&pcDoc->m_cDocLineMgr, pcDoc->m_cDocEditor.History().GetCurrentPointer());
 }
 
-bool CModifyVisitor::IsLineModified(const CDocLine* pcDocLine, int saveSeq) const
+bool CModifyVisitor::IsLineModified(const CDocLine* pcDocLine, int saveSeq)
 {
-	return pcDocLine->m_sMark.m_cModified.GetSeq() != saveSeq;
+	return pcDocLine->GetMarks().Sequence() != saveSeq;
 }
-int CModifyVisitor::GetLineModifiedSeq(const CDocLine* pcDocLine) const
+int CModifyVisitor::GetLineModifiedSeq(const CDocLine* pcDocLine)
 {
-	return pcDocLine->m_sMark.m_cModified.GetSeq();
+	return pcDocLine->GetMarks().Sequence();
 }
 void CModifyVisitor::SetLineModified(CDocLine* pcDocLine, int seq)
 {
-	pcDocLine->m_sMark.m_cModified = seq;
+	pcDocLine->SetModificationSequence(seq);
 }
 
 /* 行変更状態をすべてリセット */

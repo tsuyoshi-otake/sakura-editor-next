@@ -6,13 +6,14 @@
 */
 #pragma once
 
-#include "terminal/window/TerminalInput.h"
-
 #include <memory>
 #include <optional>
 #include <string>
 
 namespace terminal {
+
+struct TerminalKeyEvent;
+struct TerminalMouseEvent;
 
 //! Private Sakura boundary around the pinned Windows Terminal input encoder.
 //! No Microsoft::Console or TIL type crosses this header.

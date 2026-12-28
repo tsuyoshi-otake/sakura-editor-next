@@ -84,13 +84,6 @@ bool CControlPlatformProjectCatalogStore::HasUsableDependencies() const noexcept
 		&& m_dependencies.apply && m_dependencies.operationIdFactory;
 }
 
-bool CControlPlatformProjectCatalogStore::IsExpectedProfile(
-	const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept
-{
-	return !m_canonicalProfileId.empty() && coordinates.profileId == m_canonicalProfileId
-		&& coordinates.generation != 0;
-}
-
 workbench::projects::ProjectCatalogStoreLoadResult
 CControlPlatformProjectCatalogStore::Load()
 {
@@ -103,41 +96,38 @@ CControlPlatformProjectCatalogStore::Load()
 			"project catalog store is not configured" };
 	}
 	auto before = m_dependencies.storageCacheCoordinates();
-	if (before.code == EEditorControlStorageCacheCoordinateCode::Resynchronizing
+	if (before.Code() == EEditorControlStorageCacheCoordinateCode::Resynchronizing
 		&& m_dependencies.waitForStorageCacheReady) {
-		const auto waited = m_dependencies.waitForStorageCacheReady(std::chrono::seconds(2));
-		if (waited.code == platform::controlipc::EEditorControlStorageCacheWaitCode::Ready
-			&& waited.coordinates) {
-			before = { EEditorControlStorageCacheCoordinateCode::Ready, waited.state,
-				waited.coordinates, waited.diagnostic };
+		auto waited = m_dependencies.waitForStorageCacheReady(std::chrono::seconds(2));
+		if (waited.IsReady()) {
+			before = { EEditorControlStorageCacheCoordinateCode::Ready, waited.State(),
+				std::move(waited).TakeCoordinates(), std::move(waited).TakeDiagnostic() };
 		}
 	}
-	if (before.code != EEditorControlStorageCacheCoordinateCode::Ready
-		|| !before.coordinates || !IsExpectedProfile(*before.coordinates)) {
-		return { before.code == EEditorControlStorageCacheCoordinateCode::Failed
+	if (!before.IsReady() || !before.Coordinates()->IsForProfile(m_canonicalProfileId)) {
+		return { before.Code() == EEditorControlStorageCacheCoordinateCode::Failed
 			? EProjectCatalogStoreLoadStatus::Failed : EProjectCatalogStoreLoadStatus::Unavailable,
 			std::nullopt, "control-platform storage cache is unavailable" };
 	}
 	const auto address = Address();
 	const auto entry = m_dependencies.find(*address);
 	const auto after = m_dependencies.storageCacheCoordinates();
-	if (after.code != EEditorControlStorageCacheCoordinateCode::Ready
-		|| !after.coordinates || !IsExpectedProfile(*after.coordinates)) {
-		return { after.code == EEditorControlStorageCacheCoordinateCode::Failed
+	if (!after.IsReady() || !after.Coordinates()->IsForProfile(m_canonicalProfileId)) {
+		return { after.Code() == EEditorControlStorageCacheCoordinateCode::Failed
 			? EProjectCatalogStoreLoadStatus::Failed : EProjectCatalogStoreLoadStatus::Unavailable,
 			std::nullopt, "control-platform storage cache is unavailable" };
 	}
-	if (*before.coordinates != *after.coordinates) {
+	if (*before.Coordinates() != *after.Coordinates()) {
 		return { EProjectCatalogStoreLoadStatus::Unavailable, std::nullopt,
 			"control-platform storage changed during project catalog load" };
 	}
-	m_coordinates = *after.coordinates;
+	m_coordinates = *after.Coordinates();
 	if (!entry) return { EProjectCatalogStoreLoadStatus::NotFound, std::nullopt, {} };
-	if (entry->address != *address || entry->target != platform::storage::EStorageTarget::User) {
+	if (entry->Address() != *address || entry->Target() != platform::storage::EStorageTarget::User) {
 		return { EProjectCatalogStoreLoadStatus::Failed, std::nullopt,
 			"project catalog storage entry has an invalid scope or target" };
 	}
-	return { EProjectCatalogStoreLoadStatus::Succeeded, entry->value, {} };
+	return { EProjectCatalogStoreLoadStatus::Succeeded, entry->Value(), {} };
 }
 
 workbench::projects::ProjectCatalogStoreSaveResult
@@ -161,30 +151,26 @@ CControlPlatformProjectCatalogStore::Save(std::string payload)
 			"project catalog operation identity is invalid" };
 	}
 	const platform::storage::StorageMutationRequest request{
-		.operationId = operationId,
-		.expectedRevision = m_coordinates->storageRevision,
-		.mutations = { { *address, platform::storage::EStorageTarget::User, std::move(payload) } },
+		operationId,
+		m_coordinates->StorageRevision(),
+		{ { *address, platform::storage::EStorageTarget::User, std::move(payload) } },
 	};
 	auto result = m_dependencies.apply(request);
-	if (result.code == EEditorControlStorageApplyCode::RetryWithSameOperationId) {
+	if (result.Code() == EEditorControlStorageApplyCode::RetryWithSameOperationId) {
 		result = m_dependencies.apply(request);
 	}
-	if (result.code == EEditorControlStorageApplyCode::Succeeded
-		|| result.code == EEditorControlStorageApplyCode::NotApplicable) {
-		if (result.storageResult
-			&& result.storageResult->revision > m_coordinates->storageRevision) {
-			m_coordinates->storageRevision = result.storageResult->revision;
-		}
+	if (result.Succeeded()) {
+		m_coordinates->Observe(result);
 		return { EProjectCatalogStoreSaveStatus::Succeeded, {} };
 	}
-	if (result.code == EEditorControlStorageApplyCode::ConflictResnapshotScheduled
-		|| result.code == EEditorControlStorageApplyCode::ResnapshotScheduled) {
+	if (result.Code() == EEditorControlStorageApplyCode::ConflictResnapshotScheduled
+		|| result.Code() == EEditorControlStorageApplyCode::ResnapshotScheduled) {
 		return { EProjectCatalogStoreSaveStatus::Conflict,
 			"project catalog storage conflict requires resnapshot" };
 	}
-	if (result.code == EEditorControlStorageApplyCode::NotReady
-		|| result.code == EEditorControlStorageApplyCode::OperationInFlight
-		|| result.code == EEditorControlStorageApplyCode::Stopped) {
+	if (result.Code() == EEditorControlStorageApplyCode::NotReady
+		|| result.Code() == EEditorControlStorageApplyCode::OperationInFlight
+		|| result.Code() == EEditorControlStorageApplyCode::Stopped) {
 		return { EProjectCatalogStoreSaveStatus::Unavailable,
 			"control-platform storage writer is unavailable" };
 	}

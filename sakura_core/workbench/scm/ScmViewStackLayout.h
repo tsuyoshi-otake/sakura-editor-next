@@ -30,12 +30,15 @@ enum class EScmGraphPresentationStatus : std::uint8_t {
 };
 
 //! Presentation contract for the `workbench.scm.history` frame.
-struct ScmGraphPresentation final {
-	EScmGraphPresentationStatus status{ EScmGraphPresentationStatus::Unavailable };
+class ScmGraphPresentation final {
+public:
+	constexpr ScmGraphPresentation() = default;
+	constexpr explicit ScmGraphPresentation(EScmGraphPresentationStatus status) noexcept : m_status(status) {}
+	[[nodiscard]] constexpr EScmGraphPresentationStatus Status() const noexcept { return m_status; }
 
 	[[nodiscard]] constexpr bool IsInteractive() const noexcept
 	{
-		switch (status) {
+		switch (m_status) {
 		case EScmGraphPresentationStatus::Unavailable: return false;
 		case EScmGraphPresentationStatus::Available: return true;
 		}
@@ -50,40 +53,54 @@ struct ScmGraphPresentation final {
 		return repositoryAvailable;
 	}
 
-	[[nodiscard]] constexpr bool operator==(const ScmGraphPresentation&) const = default;
+	[[nodiscard]] constexpr bool operator==(const ScmGraphPresentation& other) const noexcept { return m_status == other.m_status; }
+
+private:
+	EScmGraphPresentationStatus m_status{ EScmGraphPresentationStatus::Unavailable };
 };
 
 //! One vertical span in a View stack.  Empty spans are valid when the host is
 //! shorter than its chrome; consumers must then simply avoid drawing them.
 struct ScmVerticalBounds final {
-	int top{};
-	int bottom{};
+	const int top{};
+	const int bottom{};
 
 	[[nodiscard]] constexpr bool Empty() const noexcept { return bottom <= top; }
-	[[nodiscard]] constexpr bool operator==(const ScmVerticalBounds&) const = default;
+	[[nodiscard]] constexpr bool operator==(const ScmVerticalBounds& other) const
+	{
+		return top == other.top && bottom == other.bottom;
+	}
 };
 
 //! Client-relative formatting rectangle for the real multiline SCM EDIT.  A
 //! multiline control supports EM_SETRECTNP, so unlike Search and Quick Input it
 //! keeps the full painted HWND and centers its first line with equal padding.
 struct ScmInputFormattingBounds final {
-	int left{};
-	int top{};
-	int right{};
-	int bottom{};
+	const int left{};
+	const int top{};
+	const int right{};
+	const int bottom{};
 
-	[[nodiscard]] constexpr bool operator==(const ScmInputFormattingBounds&) const = default;
+	[[nodiscard]] constexpr bool operator==(const ScmInputFormattingBounds& other) const
+	{
+		return left == other.left && top == other.top
+			&& right == other.right && bottom == other.bottom;
+	}
 };
 
 //! Geometry for the painted SCM input frame, its native multiline EDIT child,
 //! and the child's formatting rectangle.  The frame shares Search's 26-DIP
 //! minimum while extra commit lines grow the control by the measured line height.
 struct ScmInputGeometry final {
-	int frameHeight{};
-	ScmInputFormattingBounds editor{};
-	ScmInputFormattingBounds formatting{};
+	const int frameHeight{};
+	const ScmInputFormattingBounds editor{};
+	const ScmInputFormattingBounds formatting{};
 
-	[[nodiscard]] constexpr bool operator==(const ScmInputGeometry&) const = default;
+	[[nodiscard]] constexpr bool operator==(const ScmInputGeometry& other) const
+	{
+		return frameHeight == other.frameHeight && editor == other.editor
+			&& formatting == other.formatting;
+	}
 };
 
 [[nodiscard]] constexpr int ScaleScmInputDip(int value, unsigned int dpi) noexcept
@@ -133,53 +150,71 @@ struct ScmInputGeometry final {
 
 //! Scaled native measurements fed into the pure View-stack projection.
 struct ScmViewStackMeasurements final {
-	int clientTop{};
-	int clientBottom{};
-	int viewHeaderHeight{};
-	int repositoryRowHeight{};
-	int inputOuterMargin{};
-	int inputHeight{};
+	const int clientTop{};
+	const int clientBottom{};
+	const int viewHeaderHeight{};
+	const int repositoryRowHeight{};
+	const int inputOuterMargin{};
+	const int inputHeight{};
 	//! `.scm-editor > .scm-editor-action-button`: the Commit button rendered
 	//! directly under the input, or zero when the provider contributes none.
-	int actionButtonHeight{};
-	int graphBodyHeight{};
+	const int actionButtonHeight{};
+	const int graphBodyHeight{};
 	//! The sash's own hit height, split evenly across the boundary it straddles.
-	int sashHeight{};
+	const int sashHeight{};
 	//! The smallest Changes body the Graph is allowed to squeeze it to while it
 	//! grows, so a drag can never leave the change list with no rows at all.
-	int minimumBodyHeight{};
-	bool repositoriesVisible{};
+	const int minimumBodyHeight{};
+	const bool repositoriesVisible{};
 	//! A collapsed section keeps its header and gives up its whole body, which is
 	//! upstream's own collapsed pane: the twistie is still there to reopen it.
-	bool repositoriesCollapsed{};
-	bool changesCollapsed{};
-	bool graphCollapsed{};
+	const bool repositoriesCollapsed{};
+	const bool changesCollapsed{};
+	const bool graphCollapsed{};
 	//! A sole Changes view is merged into its Source Control container upstream,
 	//! so its own pane header is not drawn or allocated.
-	bool changesHeaderVisible{ true };
-	bool inputVisible{};
-	bool actionButtonVisible{};
-	bool graphVisible{};
+	const bool changesHeaderVisible{ true };
+	const bool inputVisible{};
+	const bool actionButtonVisible{};
+	const bool graphVisible{};
 
-	[[nodiscard]] constexpr bool operator==(const ScmViewStackMeasurements&) const = default;
+	[[nodiscard]] constexpr bool operator==(const ScmViewStackMeasurements& other) const
+	{
+		return clientTop == other.clientTop && clientBottom == other.clientBottom
+			&& viewHeaderHeight == other.viewHeaderHeight && repositoryRowHeight == other.repositoryRowHeight
+			&& inputOuterMargin == other.inputOuterMargin && inputHeight == other.inputHeight
+			&& actionButtonHeight == other.actionButtonHeight && graphBodyHeight == other.graphBodyHeight
+			&& sashHeight == other.sashHeight && minimumBodyHeight == other.minimumBodyHeight
+			&& repositoriesVisible == other.repositoriesVisible && repositoriesCollapsed == other.repositoriesCollapsed
+			&& changesCollapsed == other.changesCollapsed && graphCollapsed == other.graphCollapsed
+			&& changesHeaderVisible == other.changesHeaderVisible && inputVisible == other.inputVisible
+			&& actionButtonVisible == other.actionButtonVisible && graphVisible == other.graphVisible;
+	}
 };
 
 //! The three sibling SCM views projected into the single native SCM HWND.
 struct ScmViewStackLayout final {
-	ScmVerticalBounds repositoriesHeader;
-	ScmVerticalBounds repositoryRow;
-	ScmVerticalBounds changesHeader;
-	ScmVerticalBounds input;
-	ScmVerticalBounds actionButton;
-	ScmVerticalBounds changesBody;
-	ScmVerticalBounds graphHeader;
-	ScmVerticalBounds graphBody;
+	const ScmVerticalBounds repositoriesHeader;
+	const ScmVerticalBounds repositoryRow;
+	const ScmVerticalBounds changesHeader;
+	const ScmVerticalBounds input;
+	const ScmVerticalBounds actionButton;
+	const ScmVerticalBounds changesBody;
+	const ScmVerticalBounds graphHeader;
+	const ScmVerticalBounds graphBody;
 	//! The drag handle between the Changes body and the Graph section. It is an
 	//! overlay, exactly as upstream's 4px `.monaco-sash` is: it consumes no space
 	//! and sits across the boundary rather than beside it.
-	ScmVerticalBounds sash;
+	const ScmVerticalBounds sash;
 
-	[[nodiscard]] constexpr bool operator==(const ScmViewStackLayout&) const = default;
+	[[nodiscard]] constexpr bool operator==(const ScmViewStackLayout& other) const
+	{
+		return repositoriesHeader == other.repositoriesHeader && repositoryRow == other.repositoryRow
+			&& changesHeader == other.changesHeader && input == other.input
+			&& actionButton == other.actionButton && changesBody == other.changesBody
+			&& graphHeader == other.graphHeader && graphBody == other.graphBody
+			&& sash == other.sash;
+	}
 };
 
 //! Builds the non-overlapping vertical layout for Repositories, Changes, and
@@ -204,33 +239,20 @@ struct ScmViewStackLayout final {
 		return ScmVerticalBounds{ top, cursor };
 	};
 
-	ScmViewStackLayout layout;
-	if (measurements.repositoriesVisible) {
-		layout.repositoriesHeader = consume(headerHeight);
-		if (!measurements.repositoriesCollapsed) layout.repositoryRow = consume(repositoryRowHeight);
-		else layout.repositoryRow = { cursor, cursor };
-	}
-	if (measurements.changesHeaderVisible) {
-		layout.changesHeader = consume(headerHeight);
-	} else {
-		layout.changesHeader = { cursor, cursor };
-	}
-	// The commit box and its button belong to the Changes section, so a collapsed
-	// section takes them with it rather than leaving an input above nothing.
+	const auto repositoriesHeader = measurements.repositoriesVisible ? consume(headerHeight) : ScmVerticalBounds{};
+	const auto repositoryRow = measurements.repositoriesVisible
+		? consume(measurements.repositoriesCollapsed ? 0 : repositoryRowHeight) : ScmVerticalBounds{};
+	const auto changesHeader = consume(measurements.changesHeaderVisible ? headerHeight : 0);
+	// The commit box and its button belong to the Changes section. A collapsed
+	// section reserves neither the controls nor their associated margins.
 	const bool changesOpen = !measurements.changesCollapsed;
-	if (changesOpen && measurements.inputVisible) {
-		(void)consume(inputOuterMargin);
-		layout.input = consume(inputHeight);
-		(void)consume(inputOuterMargin);
-	} else {
-		layout.input = { cursor, cursor };
-	}
-	if (changesOpen && measurements.actionButtonVisible) {
-		layout.actionButton = consume(actionButtonHeight);
-		(void)consume(inputOuterMargin);
-	} else {
-		layout.actionButton = { cursor, cursor };
-	}
+	const bool showInput = changesOpen && measurements.inputVisible;
+	const bool showButton = changesOpen && measurements.actionButtonVisible;
+	if (showInput) (void)consume(inputOuterMargin);
+	const auto input = consume(showInput ? inputHeight : 0);
+	if (showInput) (void)consume(inputOuterMargin);
+	const auto actionButton = consume(showButton ? actionButtonHeight : 0);
+	if (showButton) (void)consume(inputOuterMargin);
 
 	const int available = std::max(0, clientBottom - cursor);
 	int graphReserve = 0;
@@ -251,20 +273,22 @@ struct ScmViewStackLayout final {
 		}
 	}
 	const int graphTop = clientBottom - graphReserve;
-	layout.changesBody = { cursor, graphTop };
-	if (measurements.graphVisible) {
-		layout.graphHeader = { graphTop, std::min(clientBottom, graphTop + headerHeight) };
-		layout.graphBody = measurements.graphCollapsed
-			? ScmVerticalBounds{ layout.graphHeader.bottom, layout.graphHeader.bottom }
-			: ScmVerticalBounds{ layout.graphHeader.bottom, clientBottom };
-		// A collapsed Graph has no height to drag, and a hidden one has no
-		// boundary at all, so neither offers a sash.
-		if (!measurements.graphCollapsed && changesOpen) {
-			const int sashHeight = std::max(0, measurements.sashHeight);
-			layout.sash = { graphTop - sashHeight / 2, graphTop + (sashHeight - sashHeight / 2) };
-		}
-	}
-	return layout;
+	const auto graphHeader = measurements.graphVisible
+		? ScmVerticalBounds{ graphTop, std::min(clientBottom, graphTop + headerHeight) }
+		: ScmVerticalBounds{};
+	const auto graphBody = measurements.graphVisible
+		? ScmVerticalBounds{ graphHeader.bottom, measurements.graphCollapsed ? graphHeader.bottom : clientBottom }
+		: ScmVerticalBounds{};
+	// A collapsed Graph has no height to drag. A hidden Graph has no boundary.
+	const int sashHeight = std::max(0, measurements.sashHeight);
+	const auto sash = measurements.graphVisible && !measurements.graphCollapsed && changesOpen
+		? ScmVerticalBounds{ graphTop - sashHeight / 2, graphTop + (sashHeight - sashHeight / 2) }
+		: ScmVerticalBounds{};
+	return {
+		.repositoriesHeader = repositoriesHeader, .repositoryRow = repositoryRow,
+		.changesHeader = changesHeader, .input = input, .actionButton = actionButton,
+		.changesBody = { cursor, graphTop }, .graphHeader = graphHeader, .graphBody = graphBody, .sash = sash,
+	};
 }
 
 } // namespace workbench::scm

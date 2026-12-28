@@ -9,6 +9,7 @@
 #include "ZipArchiveFixture.h"
 
 #include <miniz-cpp/zip_file.hpp>
+#include <utility>
 
 namespace tests1 {
 
@@ -16,10 +17,11 @@ std::vector<ZipArchiveEntry> ReadZipArchive(const std::filesystem::path& zipPath
 {
 	miniz_cpp::zip_file archive(zipPath.string());
 	std::vector<ZipArchiveEntry> entries;
-	for (const auto& name : archive.namelist()) {
-		ZipArchiveEntry entry{ .name = name };
-		if (!name.empty() && name.back() != '/') entry.content = archive.read(name);
-		entries.push_back(std::move(entry));
+	auto names = archive.namelist();
+	entries.reserve(names.size());
+	for (auto& name : names) {
+		auto content = !name.empty() && name.back() != '/' ? archive.read(name) : std::string{};
+		entries.emplace_back(std::move(name), std::move(content));
 	}
 	return entries;
 }

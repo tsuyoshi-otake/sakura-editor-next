@@ -35,20 +35,6 @@ namespace Microsoft::Console::Utils
     Pipe CreateOverlappedPipe(DWORD openMode, DWORD bufferSize);
     HRESULT GetOverlappedResultSameThread(const OVERLAPPED* overlapped, DWORD* bytesTransferred) noexcept;
 
-    // Function Description:
-    // - Clamps a long in between `min` and `SHRT_MAX`
-    // Arguments:
-    // - value: the value to clamp
-    // - min: the minimum value to clamp to
-    // Return Value:
-    // - The clamped value as a short.
-    constexpr short ClampToShortMax(const long value, const short min) noexcept
-    {
-        return static_cast<short>(std::clamp(value,
-                                             static_cast<long>(min),
-                                             static_cast<long>(SHRT_MAX)));
-    }
-
     std::wstring GuidToString(const GUID& guid);
     std::wstring GuidToPlainString(const GUID& guid);
     GUID GuidFromString(_Null_terminated_ const wchar_t* str);
@@ -68,18 +54,9 @@ namespace Microsoft::Console::Utils
     bool StringToUint(const std::wstring_view wstr, unsigned int& value);
     std::vector<std::wstring_view> SplitString(const std::wstring_view wstr, const wchar_t delimiter) noexcept;
 
-    enum FilterOption
-    {
-        None = 0,
-        // Convert CR+LF and LF-only line endings to CR-only.
-        CarriageReturnNewline = 1u << 0,
-        // For security reasons, remove most control characters.
-        ControlCodes = 1u << 1,
-    };
-
-    DEFINE_ENUM_FLAG_OPERATORS(FilterOption)
-
-    std::wstring FilterStringForPaste(const std::wstring_view wstr, const FilterOption option);
+    // The imported parser/input subset has no FilterStringForPaste implementation
+    // or callers. Its FilterOption flags and operators belong to the omitted
+    // paste API. Sakura owns clipboard input in EncodeTerminalClipboardPaste.
 
     constexpr uint16_t EndianSwap(uint16_t value)
     {

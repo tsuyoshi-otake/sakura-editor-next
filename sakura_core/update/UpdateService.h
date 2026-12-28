@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
 	Copyright (C) 2026, Sakura Editor Organization
 
@@ -32,29 +32,29 @@ struct UpdateServiceOptions final {
 	//! This build, from `version.h` / `githash.h`, injected by the composition
 	//! root rather than read here — the state machine must be testable at any
 	//! version, including versions this source tree never had.
-	UpdateVersion currentVersion;
+	const UpdateVersion currentVersion;
 	//! `GIT_REMOTE_ORIGIN_URL`. A fork checks its own releases.
-	std::wstring remoteUrl;
-	std::wstring architecture = L"x64";
-	EUpdateMode mode = EUpdateMode::Default;
+	const std::wstring remoteUrl;
+	const std::wstring architecture = L"x64";
+	const EUpdateMode mode = EUpdateMode::Default;
 	//! `update.enableWindowsBackgroundUpdates`. When set, a found update walks
 	//! itself to `ready` without further clicks, and the title-bar button the
 	//! user finally sees says "Restart to Update".
-	bool enableWindowsBackgroundUpdates = true;
-	std::size_t maximumSubscriptions = 256;
+	const bool enableWindowsBackgroundUpdates = true;
+	const std::size_t maximumSubscriptions = 256;
 	//! Refuses an absurd asset before a byte of it is written to the profile.
-	std::size_t maximumInstallerBytes = 128u * 1024u * 1024u;
+	const std::size_t maximumInstallerBytes = 128u * 1024u * 1024u;
 	//! GitHub rejects API requests without one.
-	std::wstring userAgent = L"sakura-editor-next";
+	const std::wstring userAgent = L"sakura-editor-next";
 	//! `update.mode` = `start`/`default`'s one-time startup check, armed once
 	//! `Initialize()` lands at `idle`. Matches upstream's own delayed startup
 	//! check (`AbstractUpdateService`), so a session that exits quickly never
 	//! fires it.
-	std::chrono::milliseconds initialCheckDelay = std::chrono::seconds(30);
+	const std::chrono::milliseconds initialCheckDelay = std::chrono::seconds(30);
 	//! `update.mode` = `default`'s recurring poll, rearmed every time a check,
 	//! download, or apply cycle settles back at `idle`. `manual` and `start`
 	//! never reach this: `start` only ever arms the initial check above.
-	std::chrono::milliseconds periodicCheckInterval = std::chrono::hours(1);
+	const std::chrono::milliseconds periodicCheckInterval = std::chrono::hours(1);
 };
 
 //! All borrowed; the owner outlives the service. A null member is a programming
@@ -81,7 +81,7 @@ struct UpdateServiceDependencies final {
 //! is running an unverified installer against the user's installation.
 class UpdateService final : public IUpdateService {
 public:
-	UpdateService(UpdateServiceDependencies dependencies, UpdateServiceOptions options);
+	UpdateService(UpdateServiceDependencies dependencies, const UpdateServiceOptions& options);
 	~UpdateService() override;
 
 	UpdateService(const UpdateService&) = delete;
@@ -101,8 +101,7 @@ public:
 	void AbortQuitAndInstall() override;
 	void CancelUpdate() override;
 
-	[[nodiscard]] std::optional<UpdateServiceSubscriptionId> Subscribe(UpdateServiceListener listener) override;
-	void Unsubscribe(UpdateServiceSubscriptionId subscriptionId) noexcept override;
+	[[nodiscard]] UpdateSubscription Observe(UpdateServiceListener listener) override;
 
 private:
 	struct Impl;

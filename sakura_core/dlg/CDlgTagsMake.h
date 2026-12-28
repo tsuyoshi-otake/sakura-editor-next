@@ -32,7 +32,7 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam, const WCHAR* pszPath );	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const WCHAR* pszPath);	/* モーダルダイアログの表示 */
 
 	WCHAR	m_szPath[_MAX_PATH+1];	/* フォルダー */
 	WCHAR	m_szTagsCmdLine[_MAX_PATH];	/* コマンドラインオプション(個別) */
@@ -49,6 +49,6 @@ protected:
 	int		GetData( void ) override;	/* ダイアログデータの取得 */
 
 private:
-	void SelectFolder( HWND hwndDlg );
+	void SelectFolder();
 };
 #endif /* SAKURA_CDLGTAGSMAKE_65A013DF_4315_4254_8C64_4E7489E8E5FC_H_ */

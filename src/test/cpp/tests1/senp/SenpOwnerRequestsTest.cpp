@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include "senp/SenpOwnerRequests.h"
 #include <deque>
+#include <functional>
 #include <map>
 #include <thread>
 
@@ -29,6 +30,7 @@ public:
 		if (m_submitStatus != AdmissionStatus::Accepted) return { m_submitStatus };
 		context.operationId = L"request." + std::to_wstring(++m_nextOperation);
 		m_pending.emplace(context.operationId, context);
+		if (m_onSubmit) m_onSubmit();
 		if (m_autoComplete) Complete(context.operationId, InvocationStatus::EffectsReady);
 		return { AdmissionStatus::Accepted, context.operationId };
 	}
@@ -37,6 +39,7 @@ public:
 		const auto found = m_pending.find(std::wstring(operationId));
 		if (found == m_pending.end()) return false;
 		Complete(found->first, InvocationStatus::Cancelled);
+		if (m_onCancel) m_onCancel();
 		return true;
 	}
 	void Stop(effect::StopReason) override
@@ -56,6 +59,9 @@ public:
 	EffectRuntimeSnapshot Snapshot() const override { return m_state; }
 	void SetSubmitStatus(AdmissionStatus value) noexcept { m_submitStatus = value; }
 	void SetAutoComplete(bool value) noexcept { m_autoComplete = value; }
+	void OnSubmit(std::function<void()> callback) { m_onSubmit = std::move(callback); }
+	void OnCancel(std::function<void()> callback) { m_onCancel = std::move(callback); }
+	bool Pending() const noexcept { return !m_pending.empty(); }
 private:
 	void Complete(const std::wstring& operationId, InvocationStatus status)
 	{
@@ -71,6 +77,8 @@ private:
 	std::int64_t m_nextOperation{};
 	AdmissionStatus m_submitStatus{ AdmissionStatus::Accepted };
 	bool m_autoComplete{ true };
+	std::function<void()> m_onSubmit;
+	std::function<void()> m_onCancel;
 };
 
 class PublicationState final {
@@ -114,12 +122,12 @@ public:
 			[this](const ContributionOwnerIdentity&, const ContributionOwnerIdentity*) {
 				return std::make_unique<Publication>(m_publication);
 			}, Clock::now());
-		EXPECT_EQ(OwnerChangeStatus::Accepted, result.status);
+		EXPECT_EQ(OwnerChangeStatus::Accepted, result.Status());
 		m_owners.Poll(Clock::now());
 		auto terminal = m_owners.TakeTransition();
 		EXPECT_TRUE(terminal);
-		if (terminal) EXPECT_EQ(OwnerChangeStatus::Activated, terminal->status);
-		return result.owner;
+		if (terminal) EXPECT_EQ(OwnerChangeStatus::Activated, terminal->Status());
+		return result.Owner();
 	}
 	CSenpContributionOwners& Owners() noexcept { return m_owners; }
 	Runtime& Host() noexcept { return *m_runtime; }
@@ -153,6 +161,35 @@ TEST(SenpOwnerRequests, MintsOnlyAcceptedGenerationsAndDefersPublication)
 	EXPECT_EQ(admitted.Context(), completed->context);
 	EXPECT_TRUE(requests.Finish(completed->context));
 	EXPECT_EQ(0U, requests.Snapshot().Requests());
+}
+
+TEST(SenpOwnerRequests, CloseInsideSubmitCancelsTheLateAdmission)
+{
+	OwnerFixture fixture;
+	const auto owner = fixture.Activate();
+	CSenpOwnerRequests requests(fixture.Owners(), owner);
+	fixture.Host().SetAutoComplete(false);
+	fixture.Host().OnSubmit([&] { requests.Close(); });
+	const auto result = requests.Submit(effect::TreeRequest{ L"sample.projects" }, Clock::now() + 1s);
+	EXPECT_EQ(AdmissionStatus::Unavailable, result.Status());
+	EXPECT_TRUE(requests.Snapshot().Closed());
+	EXPECT_EQ(0u, requests.Snapshot().Requests());
+	EXPECT_FALSE(fixture.Host().Pending());
+}
+
+TEST(SenpOwnerRequests, CloseInsideCancelDoesNotRestoreTheSuppressedLineage)
+{
+	OwnerFixture fixture;
+	const auto owner = fixture.Activate();
+	CSenpOwnerRequests requests(fixture.Owners(), owner);
+	fixture.Host().SetAutoComplete(false);
+	const auto root = requests.Submit(effect::TreeRequest{ L"sample.projects" }, Clock::now() + 1s);
+	ASSERT_EQ(AdmissionStatus::Accepted, root.Status());
+	fixture.Host().OnCancel([&] { requests.Close(); });
+	EXPECT_TRUE(requests.Cancel(root.Context()));
+	EXPECT_TRUE(requests.Snapshot().Closed());
+	EXPECT_EQ(0u, requests.Snapshot().Requests());
+	EXPECT_FALSE(fixture.Host().Pending());
 }
 
 TEST(SenpOwnerRequests, RetainsLineageAcrossDerivedInvocations)
@@ -252,6 +289,7 @@ TEST(SenpOwnerRequests, ForeignThreadCallsAreRefusedAndMutateNothing)
 		current = requests.IsCurrent();
 		foreign = requests.Snapshot();
 		requests.Close();
+		closed = requests.Snapshot().Closed();
 	});
 	worker.join();
 	EXPECT_EQ(AdmissionStatus::Unavailable, submitted);
@@ -262,6 +300,7 @@ TEST(SenpOwnerRequests, ForeignThreadCallsAreRefusedAndMutateNothing)
 	EXPECT_FALSE(current);
 	EXPECT_TRUE(foreign.Closed());
 	// Nothing the foreign thread attempted changed the owning thread's state.
+	EXPECT_EQ(foreign.Closed(), closed);
 	EXPECT_TRUE(requests.IsCurrent());
 	EXPECT_EQ(1U, requests.Snapshot().Requests());
 	EXPECT_EQ(1U, requests.Snapshot().Invocations());
@@ -287,7 +326,7 @@ TEST(SenpContributionOwners, ForeignThreadCallsAreRefusedAndMutateNothing)
 		fixture.Owners().Poll(Clock::now());
 		submitted = fixture.Owners().Submit(owner, effect::TreeRequest{ L"sample.projects" }, 1,
 			Clock::now() + 1s);
-		revoked = fixture.Owners().Revoke(owner.extensionId, effect::StopReason::Disabled);
+		revoked = fixture.Owners().Revoke(owner.ExtensionId(), effect::StopReason::Disabled);
 		cancelled = fixture.Owners().Cancel(owner, L"s1:o1");
 		current = fixture.Owners().IsCurrent(owner);
 		transitioned = fixture.Owners().TakeTransition().has_value();
@@ -295,7 +334,7 @@ TEST(SenpContributionOwners, ForeignThreadCallsAreRefusedAndMutateNothing)
 		closed = fixture.Owners().Close();
 	});
 	worker.join();
-	EXPECT_EQ(OwnerChangeStatus::Failed, prepared.status);
+	EXPECT_EQ(OwnerChangeStatus::Failed, prepared.Status());
 	EXPECT_EQ(AdmissionStatus::Unavailable, submitted.status);
 	EXPECT_FALSE(revoked);
 	EXPECT_FALSE(cancelled);

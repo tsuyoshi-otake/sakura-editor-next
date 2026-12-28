@@ -10,6 +10,7 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "CDocTypeManager.h"
 #include "_main/CMutex.h"
 #include "basis/CFileExt.h"
@@ -42,10 +43,10 @@ CTypeConfig CDocTypeManager::GetDocumentTypeOfPath( const WCHAR* pszFilePath )
 		pszFileName = pszSep + 1;
 	}
 
-	for (i = 0; i < m_pShareData->m_nTypesCount; ++i){
+	for (i = 0; i < m_pShareData->TypeCount(); ++i){
 		const STypeConfigMini* mini = nullptr;
 		if( GetTypeConfigMini( CTypeConfig(i), &mini )
-			&& IsFileNameMatch(mini->m_szTypeExts, pszFileName)) {
+			&& IsFileNameMatch(mini->Extensions(), pszFileName)) {
 			return CTypeConfig(i);	//	番号
 		}
 	}
@@ -72,10 +73,10 @@ CTypeConfig CDocTypeManager::GetDocumentTypeOfId( int id )
 {
 	int		i;
 
-	for( i = 0; i < m_pShareData->m_nTypesCount; ++i ){
+	for( i = 0; i < m_pShareData->TypeCount(); ++i ){
 		const STypeConfigMini* mini = nullptr;
 		if( GetTypeConfigMini( CTypeConfig(i), &mini )
-			&& mini->m_id == id ){
+			&& mini->Id() == id ){
 			return CTypeConfig(i);
 		}
 	}
@@ -85,14 +86,14 @@ CTypeConfig CDocTypeManager::GetDocumentTypeOfId( int id )
 bool CDocTypeManager::GetTypeConfig(CTypeConfig cDocumentType, STypeConfig& type)
 {
 	int n = cDocumentType.GetIndex();
-	if( 0 <= n && n < m_pShareData->m_nTypesCount ){
+	if( 0 <= n && n < m_pShareData->TypeCount() ){
 		if( 0 == n ){
-			type = m_pShareData->m_TypeBasis;
+			type = m_pShareData->BaseType();
 			return true;
 		}else{
 			LockGuard<CMutex> guard( g_cDocTypeMutex );
-			 if( SendMessageAny( m_pShareData->m_sHandles.m_hwndTray, MYWM_GET_TYPESETTING, (WPARAM)n, 0 ) ){
-				type = m_pShareData->m_sWorkBuffer.m_TypeConfig;
+			 if( SendMessageAny( m_pShareData->Endpoints().TrayWindow(), MYWM_GET_TYPESETTING, cxx::WindowMessage::ToWord(n), 0 ) ){
+				type = m_pShareData->Exchange().DocumentType();
 				return true;
 			}
 		}
@@ -103,10 +104,10 @@ bool CDocTypeManager::GetTypeConfig(CTypeConfig cDocumentType, STypeConfig& type
 bool CDocTypeManager::SetTypeConfig(CTypeConfig cDocumentType, const STypeConfig& type)
 {
 	int n = cDocumentType.GetIndex();
-	if( 0 <= n && n < m_pShareData->m_nTypesCount ){
+	if( 0 <= n && n < m_pShareData->TypeCount() ){
 		LockGuard<CMutex> guard( g_cDocTypeMutex );
-		m_pShareData->m_sWorkBuffer.m_TypeConfig = type;
-		if( SendMessageAny( m_pShareData->m_sHandles.m_hwndTray, MYWM_SET_TYPESETTING, (WPARAM)n, 0 ) ){
+		m_pShareData->Exchange().DocumentType() = type;
+		if( SendMessageAny( m_pShareData->Endpoints().TrayWindow(), MYWM_SET_TYPESETTING, cxx::WindowMessage::ToWord(n), 0 ) ){
 			return true;
 		}
 	}
@@ -123,8 +124,8 @@ bool CDocTypeManager::SetTypeConfig(CTypeConfig cDocumentType, const STypeConfig
 [[nodiscard]] bool CDocTypeManager::GetTypeConfigMini(CTypeConfig cDocumentType, const STypeConfigMini** type)
 {
 	int n = cDocumentType.GetIndex();
-	if( 0 <= n && n < m_pShareData->m_nTypesCount ){
-		*type = &m_pShareData->m_TypeMini[n];
+	if( type && cDocumentType.IsValidType() && n < m_pShareData->TypeCount() ){
+		*type = &m_pShareData->TypeSummaries()[n];
 		return true;
 	}
 	return false;
@@ -133,13 +134,13 @@ bool CDocTypeManager::SetTypeConfig(CTypeConfig cDocumentType, const STypeConfig
 bool CDocTypeManager::AddTypeConfig(CTypeConfig cDocumentType)
 {
 	LockGuard<CMutex> guard( g_cDocTypeMutex );
-	return FALSE != SendMessageAny( m_pShareData->m_sHandles.m_hwndTray, MYWM_ADD_TYPESETTING, (WPARAM)cDocumentType.GetIndex(), 0 );
+	return FALSE != SendMessageAny( m_pShareData->Endpoints().TrayWindow(), MYWM_ADD_TYPESETTING, cxx::WindowMessage::ToWord(cDocumentType.GetIndex()), 0 );
 }
 
 bool CDocTypeManager::DelTypeConfig(CTypeConfig cDocumentType)
 {
 	LockGuard<CMutex> guard( g_cDocTypeMutex );
-	return FALSE != SendMessageAny( m_pShareData->m_sHandles.m_hwndTray, MYWM_DEL_TYPESETTING, (WPARAM)cDocumentType.GetIndex(), 0 );
+	return FALSE != SendMessageAny( m_pShareData->Endpoints().TrayWindow(), MYWM_DEL_TYPESETTING, cxx::WindowMessage::ToWord(cDocumentType.GetIndex()), 0 );
 }
 
 /*!
@@ -153,7 +154,8 @@ bool CDocTypeManager::IsFileNameMatch(const WCHAR* pszTypeExts, const WCHAR* psz
 	WCHAR szWork[MAX_TYPES_EXTS];
 
 	wcsncpy_s(szWork, pszTypeExts, _TRUNCATE);
-	WCHAR* token = _wcstok(szWork, m_typeExtSeps);
+	WCHAR* context = nullptr;
+	const WCHAR* token = wcstok_s(szWork, m_typeExtSeps, &context);
 	while (token) {
 		if (wcspbrk(token, m_typeExtWildcards) == nullptr) {
 			if (_wcsicmp(token, pszFileName) == 0) {
@@ -168,7 +170,7 @@ bool CDocTypeManager::IsFileNameMatch(const WCHAR* pszTypeExts, const WCHAR* psz
 				return true;
 			}
 		}
-		token = _wcstok(nullptr, m_typeExtSeps);
+		token = wcstok_s(nullptr, m_typeExtSeps, &context);
 	}
 	return false;
 }
@@ -185,12 +187,14 @@ void CDocTypeManager::GetFirstExt(const WCHAR* pszTypeExts, WCHAR szFirstExt[], 
 	WCHAR szWork[MAX_TYPES_EXTS];
 
 	wcsncpy_s(szWork, pszTypeExts, _TRUNCATE);
-	WCHAR* token = _wcstok(szWork, m_typeExtSeps);
+	WCHAR* context = nullptr;
+	const WCHAR* token = wcstok_s(szWork, m_typeExtSeps, &context);
 	while (token) {
 		if (wcspbrk(token, m_typeExtWildcards) == nullptr) {
 			wcsncpy_s(szFirstExt, nBuffSize, token, _TRUNCATE);
 			return;
 		}
+		token = wcstok_s(nullptr, m_typeExtSeps, &context);
 	}
 	szFirstExt[0] = L'\0';
 	return;

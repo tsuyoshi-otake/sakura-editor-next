@@ -8,6 +8,7 @@
 
 #include "StdAfx.h"
 #include "CRecentEditNode.h"
+#include <functional>
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                           生成                              //
@@ -16,9 +17,9 @@
 CRecentEditNode::CRecentEditNode()
 {
 	Create(
-		GetShareData()->m_sNodes.m_pEditArr,
+		GetShareData()->WindowNodes().m_pEditArr,
 		0,
-		&GetShareData()->m_sNodes.m_nEditArrNum,
+		&GetShareData()->WindowNodes().m_nEditArrNum,
 		nullptr,
 		MAX_EDITWINDOWS,
 		nullptr
@@ -52,7 +53,10 @@ bool CRecentEditNode::TextToDataType( [[maybe_unused]] EditNode* dst, [[maybe_un
 
 int CRecentEditNode::CompareItem( const EditNode* p1, const EditNode* p2 ) const
 {
-	return int(p1->m_hWnd - p2->m_hWnd);
+	const auto left = p1->GetHwnd();
+	const auto right = p2->GetHwnd();
+	if (left == right) return 0;
+	return std::less<>{}(left, right) ? -1 : 1;
 }
 
 void CRecentEditNode::CopyItem( EditNode* dst, const EditNode* src ) const
@@ -74,16 +78,16 @@ size_t CRecentEditNode::GetTextMaxLength() const
 //                   固有インターフェース                      //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-int CRecentEditNode::FindItemByHwnd(HWND hwnd) const
+int CRecentEditNode::FindItemByHwnd(cxx::WindowMessage::Handle hwnd) const
 {
 	int n = GetItemCount();
 	for(int i=0;i<n;i++){
-		if(GetItem(i)->m_hWnd == hwnd)return i;
+		if(GetItem(i)->GetHwnd() == hwnd)return i;
 	}
 	return -1;
 }
 
-void CRecentEditNode::DeleteItemByHwnd(HWND hwnd)
+void CRecentEditNode::DeleteItemByHwnd(cxx::WindowMessage::Handle hwnd)
 {
 	int n = FindItemByHwnd(hwnd);
 	if(n!=-1){

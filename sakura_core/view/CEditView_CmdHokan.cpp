@@ -25,6 +25,14 @@
 #include "parse/CWordParse.h"
 #include "sakura_rc.h"
 
+bool CEditView::HideActiveCompletion()
+{
+	if (!m_bHokan) return false;
+	Frame().m_cHokanMgr.Hide();
+	m_bHokan = FALSE;
+	return true;
+}
+
 /*!
 	@brief コマンド受信前補完処理
 	
@@ -35,15 +43,12 @@
 void CEditView::PreprocessCommand_hokan( int nCommand )
 {
 	/* 補完ウィンドウが表示されているとき、特別な場合を除いてウィンドウを非表示にする */
-	if( m_bHokan ){
-		if( nCommand != F_HOKAN		//	補完開始・終了コマンド
-		 && nCommand != F_WCHAR		//	文字入力
-		 && nCommand != F_IME_CHAR	//	漢字入力
-		 && nCommand != F_DELETE_BACK	//	カーソル前を削除
-		 ){
-			GetEditWnd().m_cHokanMgr.Hide();
-			m_bHokan = FALSE;
-		}
+	if( nCommand != F_HOKAN		//	補完開始・終了コマンド
+	 && nCommand != F_WCHAR		//	文字入力
+	 && nCommand != F_IME_CHAR	//	漢字入力
+	 && nCommand != F_DELETE_BACK	//	カーソル前を削除
+	 ){
+		HideActiveCompletion();
 	}
 }
 
@@ -62,10 +67,7 @@ void CEditView::PostprocessCommand_hokan(void)
 		if( 0 < GetParser().GetLeftWord( &cmemData, 100 ) ){
 			ShowHokanMgr( cmemData, FALSE );
 		}else{
-			if( m_bHokan ){
-				GetEditWnd().m_cHokanMgr.Hide();
-				m_bHokan = FALSE;
-			}
+			HideActiveCompletion();
 		}
 	}
 }
@@ -87,7 +89,7 @@ void CEditView::ShowHokanMgr( CNativeW& cmemData, BOOL bAutoDecided )
 	CLayoutXInt nX = GetCaret().GetCaretLayoutPos().GetX2() - GetTextArea().GetViewLeftCol();
 	if( nX < 0 ){
 		poWin.x = 0;
-	}else if( GetTextArea().m_nViewColNum < nX ){
+	}else if( GetTextArea().VisibleColumns() < nX ){
 		poWin.x = GetTextArea().GetAreaRight();
 	}else{
 		poWin.x = GetTextArea().GetAreaLeft() + GetTextMetrics().GetCharPxWidth(nX);
@@ -95,7 +97,7 @@ void CEditView::ShowHokanMgr( CNativeW& cmemData, BOOL bAutoDecided )
 	CLayoutYInt nY = GetCaret().GetCaretLayoutPos().GetY2() - GetTextArea().GetViewTopLine();
 	if( nY < 0 ){
 		poWin.y = 0;
-	}else if( GetTextArea().m_nViewRowNum < nY ){
+	}else if( GetTextArea().VisibleRows() < nY ){
 		poWin.y = GetTextArea().GetAreaBottom();
 	}else{
 		poWin.y = GetTextArea().GetAreaTop() + (Int)(nY) * GetTextMetrics().GetHankakuDy();
@@ -121,43 +123,37 @@ void CEditView::ShowHokanMgr( CNativeW& cmemData, BOOL bAutoDecided )
 	// エディタ起動時だとエディタ可視化の途中になぜか不可視の入力補完ウィンドウが一時的にフォアグラウンドになって、
 	// タブバーに新規タブが追加されるときのタブ切替でタイトルバーがちらつく（一瞬非アクティブ表示になるのがはっきり見える）ことがあった。
 	// ※ Vista/7 の特定の PC でだけのちらつきか？ 該当 PC 以外の Vista/7 PC でもたまに微妙に表示が乱れた感じになる程度の症状が見られたが、それらが同一原因かどうかは不明。
-	if( !GetEditWnd().m_cHokanMgr.GetHwnd() ){
-		GetEditWnd().m_cHokanMgr.DoModeless(
-			G_AppInstance(),
-			GetEditWnd().GetHwnd(),
-			(LPARAM)this
-		);
+	if( !Frame().m_cHokanMgr.GetHwnd() ){
+		if (!Frame().m_cHokanMgr.DoModeless(G_AppInstance(), Frame().GetHwnd(), *this)) {
+			m_bHokan = FALSE;
+			return;
+		}
 	}
-	const auto nKouhoNum = GetEditWnd().m_cHokanMgr.CHokanMgr::Search(
+	const auto nKouhoNum = Frame().m_cHokanMgr.CHokanMgr::Search(
 		&poWin,
 		GetTextMetrics().GetHankakuHeight(),
 		GetTextMetrics().GetHankakuDx(),
 		cmemData.GetStringPtr(),
-		m_pTypeData->m_szHokanFile,
-		m_pTypeData->m_bHokanLoHiCase,
-		m_pTypeData->m_bUseHokanByFile, // 2003.06.22 Moca
-		m_pTypeData->m_nHokanType,
-		m_pTypeData->m_bUseHokanByKeyword,
+		m_pTypeData->Completion().Dictionary(),
+		m_pTypeData->Completion().IgnoreCase(),
+		m_pTypeData->Completion().UsesDocument(), // 2003.06.22 Moca
+		m_pTypeData->Completion().Method(),
+		m_pTypeData->Completion().UsesKeywords(),
 		pcmemHokanWord
 	);
 	/* 補完候補の数によって動作を変える */
-	if (nKouhoNum <= 0) {				//	候補無し
-		if( m_bHokan ){
-			GetEditWnd().m_cHokanMgr.Hide();
-			m_bHokan = FALSE;
+	if (nKouhoNum == 0) {				//	候補無し
+		if (HideActiveCompletion()) {
 			// 2003.06.25 Moca 失敗してたら、ビープ音を出して補完終了。
 			ErrorBeep();
 		}
 	}
 	else if( bAutoDecided && nKouhoNum == 1){ //	候補1つのみ→確定。
-		if( m_bHokan ){
-			GetEditWnd().m_cHokanMgr.Hide();
-			m_bHokan = FALSE;
-		}
+		HideActiveCompletion();
 		// 2004.05.14 Moca CHokanMgr::Search側で改行を削除するようにし、直接書き換えるのをやめた
 
 		GetCommander().Command_WordDeleteToStart();
-		GetCommander().Command_INSTEXT( true, cmemHokanWord.GetStringPtr(), cmemHokanWord.GetStringLength(), TRUE );
+		GetCommander().Command_INSTEXT(true, { cmemHokanWord.GetStringPtr(), cmemHokanWord.GetStringLength() });
 	}
 	else {
 		m_bHokan = TRUE;
@@ -199,7 +195,7 @@ size_t CEditView::HokanSearchByFile(
 	// キーの先頭が記号(#$@\)かどうか判定
 	bKeyStartWithMark = ( wcschr( L"$@#\\", pszKey[0] ) != nullptr ? true : false );
 
-	for( CLogicInt i = CLogicInt(0); i < nLines; i++  ){
+	for( CLogicInt i = CLogicInt(0); i < nLines; ++i ){
 		pszLine = CDocReader(m_pcEditDoc->m_cDocLineMgr).GetLineStrWithoutEOL( i, &nLineLen );
 
 		for( j = 0; j < nLineLen; j += nCharSize ){

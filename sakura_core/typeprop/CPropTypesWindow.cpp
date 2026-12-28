@@ -91,9 +91,6 @@ static const EEolType aeEolType[] = {
 	EEolType::paragraph_separator,
 };
 
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
-
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
 {
@@ -109,24 +106,18 @@ static bool isImeUndesirable(int id)
 }
 
 /*! window メッセージ処理 */
-INT_PTR CPropTypesWindow::DispatchEvent(
-	HWND				hwndDlg,	// handle to dialog box
-	UINT				uMsg,		// message
-	WPARAM				wParam,		// first message parameter
-	LPARAM				lParam 		// second message parameter
-)
+INT_PTR CPropTypesWindow::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	const auto hWndDlg = hwndDlg;
 
 	WORD				wNotifyCode;
 	WORD				wID;
-	HWND				hwndCtl;
-	NMHDR*				pNMHDR;
+	cxx::WindowMessage::Handle				hwndCtl;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 	case WM_INITDIALOG:
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ダイアログデータの設定 color */
 		SetData( hwndDlg );
@@ -144,7 +135,7 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode	= HIWORD( wParam );	/* 通知コード */
 		wID			= LOWORD( wParam );	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 
 		switch( wNotifyCode ){
 		case CBN_SELCHANGE:
@@ -153,9 +144,9 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 				switch( wID ){
 				case IDC_COMBO_DEFAULT_CODETYPE:
 					// 文字コードの変更をBOMチェックボックスに反映
-					i = ApiWrap::Combo_GetCurSel( (HWND) lParam );
+					i = ApiWrap::Combo_GetCurSel( cxx::WindowMessage::Sender(lParam) );
 					if( CB_ERR != i ){
-						CCodeTypeName	cCodeTypeName( ApiWrap::Combo_GetItemData( (HWND)lParam, i ) );
+						CCodeTypeName	cCodeTypeName( ApiWrap::Combo_GetItemData( cxx::WindowMessage::Sender(lParam), i ) );
 						::CheckDlgButton( hwndDlg, IDC_CHECK_DEFAULT_BOM, (cCodeTypeName.IsBomDefOn() ?  BST_CHECKED : BST_UNCHECKED) );
 						::EnableWindow( ::GetDlgItem( hwndDlg, IDC_CHECK_DEFAULT_BOM ), cCodeTypeName.UseBom() );
 					}
@@ -188,7 +179,7 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 				{
 					::CheckDlgButton( hwndDlg, IDC_CHECK_CP, TRUE );
 					::EnableWindow( GetDlgItem( hwndDlg, IDC_CHECK_CP ), FALSE );
-					CCodePage::AddComboCodePages( hwndDlg, ::GetDlgItem(hwndDlg, IDC_COMBO_DEFAULT_CODETYPE), -1 );
+					CCodePage::AddComboCodePages( ::GetDlgItem(hwndDlg, IDC_COMBO_DEFAULT_CODETYPE), -1 );
 				}
 				return TRUE;
 			default:
@@ -197,11 +188,11 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 			break;	/* BN_CLICKED */
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+				ImeSetOpen(hwndCtl, m_wasImeOpen, nullptr);
 			[[fallthrough]];
 		case EN_CHANGE:
 			if(wID == IDC_EDIT_BACKIMG_TRANSPARENCY) {
@@ -214,7 +205,6 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 		}
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:
 //	Sept. 10, 2000 JEPRO ID名を実際の名前に変更するため以下の行はコメントアウト
@@ -228,7 +218,7 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 			return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 		case PSN_SETACTIVE:
-			m_nPageNum = ID_PROPTYPE_PAGENUM_WINDOW;
+			ActivatePage(ID_PROPTYPE_PAGENUM_WINDOW);
 			return TRUE;
 		default:
 			break;
@@ -238,24 +228,12 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids2 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-//		break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.11.17 add start MIK
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids2 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids2);
 //@@@ 2001.11.17 add end MIK
 
 	case WM_HSCROLL:
-		if (IDC_TRACKBAR_BACKIMG_TRANSPARENCY == ::GetDlgCtrlID(HWND(lParam))) {
+		if (IDC_TRACKBAR_BACKIMG_TRANSPARENCY == ::GetDlgCtrlID(cxx::WindowMessage::Handle(lParam))) {
 			WORD pos;
 			if (const auto code = LOWORD(wParam); code == TB_THUMBPOSITION || code == TB_THUMBTRACK){
 				pos = HIWORD(wParam);
@@ -271,7 +249,7 @@ INT_PTR CPropTypesWindow::DispatchEvent(
 	return FALSE;
 }
 
-void CPropTypesWindow::SetCombobox(HWND hwndWork, const int* nIds, int nCount, int select)
+void CPropTypesWindow::SetCombobox(cxx::WindowMessage::Handle hwndWork, const int* nIds, int nCount, int select)
 {
 	ApiWrap::Combo_ResetContent(hwndWork);
 	for(int i = 0; i < nCount; ++i ){
@@ -281,7 +259,7 @@ void CPropTypesWindow::SetCombobox(HWND hwndWork, const int* nIds, int nCount, i
 }
 
 /* ダイアログデータの設定 window */
-void CPropTypesWindow::SetData( HWND hwndDlg )
+void CPropTypesWindow::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	const auto hWndDlg = hwndDlg;
 
@@ -294,7 +272,7 @@ void CPropTypesWindow::SetData( HWND hwndDlg )
 	{
 		int ime;
 		// ON/OFF状態
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_IMESWITCH );
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_IMESWITCH );
 		ApiWrap::Combo_ResetContent( hwndCombo );
 		ime = m_Types.m_nImeState & 3;
 		int		nSelPos = 0;
@@ -323,21 +301,20 @@ void CPropTypesWindow::SetData( HWND hwndDlg )
 	/* 「文字コード」グループの設定 */
 	{
 		int i;
-		HWND hCombo;
+		cxx::WindowMessage::Handle hCombo;
 
-		// 「自動認識時にCESU-8を優先」m_Types.m_encoding.m_bPriorCesu8 をチェック
-		::CheckDlgButton( hwndDlg, IDC_CHECK_PRIOR_CESU8, m_Types.m_encoding.m_bPriorCesu8 );
+		// 「自動認識時にCESU-8を優先」m_Types.m_encoding.PrefersCesu8() をチェック
+		::CheckDlgButton( hwndDlg, IDC_CHECK_PRIOR_CESU8, m_Types.m_encoding.PrefersCesu8() );
 
 		// デフォルトコードタイプのコンボボックス設定
 		int		nSel= -1;
 		int		j = 0;
 		hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_DEFAULT_CODETYPE );
-		CCodeTypesForCombobox cCodeTypes;
-		for (i = 0; i < cCodeTypes.GetCount(); i++) {
-			if (CCodeTypeName( cCodeTypes.GetCode(i) ).CanDefault()) {
-				int idx = ApiWrap::Combo_AddString( hCombo, cCodeTypes.GetName(i) );
-				ApiWrap::Combo_SetItemData( hCombo, idx, cCodeTypes.GetCode(i) );
-				if (m_Types.m_encoding.m_eDefaultCodetype == cCodeTypes.GetCode(i)) {
+		for (i = 0; i < CCodeTypesForCombobox::GetCount(); i++) {
+			if (CCodeTypeName( CCodeTypesForCombobox::GetCode(i) ).CanDefault()) {
+				int idx = ApiWrap::Combo_AddString( hCombo, CCodeTypesForCombobox::GetName(i) );
+				ApiWrap::Combo_SetItemData( hCombo, idx, CCodeTypesForCombobox::GetCode(i) );
+				if (m_Types.m_encoding.DefaultCode() == CCodeTypesForCombobox::GetCode(i)) {
 					nSel = j;
 				}
 				j++;
@@ -346,7 +323,7 @@ void CPropTypesWindow::SetData( HWND hwndDlg )
 		if( nSel == -1 ){
 			::CheckDlgButton( hwndDlg, IDC_CHECK_CP, TRUE );
 			::EnableWindow( GetDlgItem( hwndDlg, IDC_CHECK_CP ), FALSE );
-			int nIdx = CCodePage::AddComboCodePages( hwndDlg, hCombo, m_Types.m_encoding.m_eDefaultCodetype );
+			int nIdx = CCodePage::AddComboCodePages( hCombo, m_Types.m_encoding.DefaultCode() );
 			if( nIdx == -1 ){
 				nSel = 0;
 			}else{
@@ -356,10 +333,10 @@ void CPropTypesWindow::SetData( HWND hwndDlg )
 		ApiWrap::Combo_SetCurSel( hCombo, nSel );
 
 		// BOM チェックボックス設定
-		CCodeTypeName	cCodeTypeName(m_Types.m_encoding.m_eDefaultCodetype);
+		CCodeTypeName	cCodeTypeName(m_Types.m_encoding.DefaultCode());
 		if( !cCodeTypeName.UseBom() )
-			m_Types.m_encoding.m_bDefaultBom = false;
-		::CheckDlgButton( hwndDlg, IDC_CHECK_DEFAULT_BOM, (m_Types.m_encoding.m_bDefaultBom ? BST_CHECKED : BST_UNCHECKED) );
+			m_Types.m_encoding = m_Types.m_encoding.WithoutBom();
+		::CheckDlgButton( hwndDlg, IDC_CHECK_DEFAULT_BOM, (m_Types.m_encoding.DefaultBom() ? BST_CHECKED : BST_UNCHECKED) );
 		::EnableWindow( ::GetDlgItem( hwndDlg, IDC_CHECK_DEFAULT_BOM ), (int)cCodeTypeName.UseBom() );
 
 		// デフォルト改行タイプのコンボボックス設定
@@ -368,7 +345,7 @@ void CPropTypesWindow::SetData( HWND hwndDlg )
 			ApiWrap::Combo_AddString( hCombo, aszEolStr[i] );
 		}
 		for( i = 0; i < int(std::size(aeEolType)); ++i ){
-			if( m_Types.m_encoding.m_eDefaultEoltype == aeEolType[i] ){
+			if( m_Types.m_encoding.DefaultEol() == aeEolType[i] ){
 				break;
 			}
 		}
@@ -460,7 +437,7 @@ void CPropTypesWindow::SetData( HWND hwndDlg )
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /* ダイアログデータの取得 color */
-int CPropTypesWindow::GetData( HWND hwndDlg )
+void CPropTypesWindow::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	{
 		// 文書アイコンを使う	//Sep. 10, 2002 genta
@@ -470,7 +447,7 @@ int CPropTypesWindow::GetData( HWND hwndDlg )
 	//起動時のIME(日本語入力変換)	Nov. 20, 2000 genta
 	{
 		//入力モード
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_IMESTATE );
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_IMESTATE );
 		int		nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
 		m_Types.m_nImeState = ImeStateArr[nSelPos].nMethod << 2;	//	IME入力モード
 
@@ -483,27 +460,22 @@ int CPropTypesWindow::GetData( HWND hwndDlg )
 	/* 「文字コード」グループの設定 */
 	{
 		int i;
-		HWND hCombo;
+		cxx::WindowMessage::Handle hCombo;
 
-		// m_Types.m_bPriorCesu8 を設定
-		m_Types.m_encoding.m_bPriorCesu8 = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_PRIOR_CESU8 ) != 0;
+		const auto previous = m_Types.m_encoding;
+		auto code = previous.DefaultCode();
+		auto eol = previous.DefaultEol();
+		const bool priorCesu8 = ::IsDlgButtonChecked(hwndDlg, IDC_CHECK_PRIOR_CESU8) != 0;
 
-		// m_Types.eDefaultCodetype を設定
-		hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_DEFAULT_CODETYPE );
-		i = ApiWrap::Combo_GetCurSel( hCombo );
-		if( CB_ERR != i ){
-			m_Types.m_encoding.m_eDefaultCodetype = ECodeType( ApiWrap::Combo_GetItemData( hCombo, i ) );
-		}
+		hCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_DEFAULT_CODETYPE);
+		i = ApiWrap::Combo_GetCurSel(hCombo);
+		if (CB_ERR != i) code = ECodeType(ApiWrap::Combo_GetItemData(hCombo, i));
 
-		// m_Types.m_bDefaultBom を設定
-		m_Types.m_encoding.m_bDefaultBom = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_DEFAULT_BOM ) != 0;
-
-		// m_Types.eDefaultEoltype を設定
-		hCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_DEFAULT_EOLTYPE );
-		i = ApiWrap::Combo_GetCurSel( hCombo );
-		if( CB_ERR != i ){
-			m_Types.m_encoding.m_eDefaultEoltype = aeEolType[i];
-		}
+		const bool bom = ::IsDlgButtonChecked(hwndDlg, IDC_CHECK_DEFAULT_BOM) != 0;
+		hCombo = ::GetDlgItem(hwndDlg, IDC_COMBO_DEFAULT_EOLTYPE);
+		i = ApiWrap::Combo_GetCurSel(hCombo);
+		if (i >= 0 && static_cast<std::size_t>(i) < std::size(aeEolType)) eol = aeEolType[i];
+		m_Types.m_encoding = { priorCesu8, code, eol, bom };
 	}
 
 	/* 行番号の表示 false=折り返し単位／true=改行単位 */
@@ -547,14 +519,12 @@ int CPropTypesWindow::GetData( HWND hwndDlg )
 	if( m_Types.m_nLineNumWidth > LINENUMWIDTH_MAX ){
 		m_Types.m_nLineNumWidth = LINENUMWIDTH_MAX;
 	}
-
-	return TRUE;
 }
 
 //	From Here Sept. 10, 2000 JEPRO
 //	チェック状態に応じてダイアログボックス要素のEnable/Disableを
 //	適切に設定する
-void CPropTypesWindow::EnableTypesPropInput( HWND hwndDlg )
+void CPropTypesWindow::EnableTypesPropInput( cxx::WindowMessage::Handle hwndDlg )
 {
 	//	行番号区切りを任意の半角文字にするかどうか
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_RADIO_LINETERMTYPE2 ) ){

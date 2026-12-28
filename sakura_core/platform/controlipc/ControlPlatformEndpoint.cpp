@@ -16,7 +16,10 @@
 #include <array>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace platform::controlipc {
@@ -35,11 +38,13 @@ constexpr std::wstring_view kControlPipePrefix = L"\\\\.\\pipe\\SakuraControl-";
 class UniqueHandle final {
 public:
 	explicit UniqueHandle(HANDLE value = nullptr) noexcept : m_value(value) {}
-	~UniqueHandle()
+	~UniqueHandle() { Reset(); }
+	void Reset(HANDLE value = nullptr) noexcept
 	{
 		if (m_value && m_value != INVALID_HANDLE_VALUE) {
 			::CloseHandle(m_value);
 		}
+		m_value = value;
 	}
 	UniqueHandle(const UniqueHandle&) = delete;
 	UniqueHandle& operator=(const UniqueHandle&) = delete;
@@ -118,19 +123,67 @@ bool HasExpectedEndpointIdentity(
 	const ControlPlatformEndpointSnapshot& snapshot,
 	std::wstring_view expectedProfileHash) noexcept
 {
-	return !expectedProfileHash.empty() && snapshot.profileHash == expectedProfileHash &&
-		profiles::IsCanonicalProfileAuthorityId(snapshot.profileId) && snapshot.controlProcessId != 0 &&
-		snapshot.generation != 0 && IsKnownLifecycle(snapshot.lifecycle) &&
-		IsSafeControlPipeName(snapshot.pipeName) &&
-		snapshot.pipeName.size() == kControlPipePrefix.size() + expectedProfileHash.size() &&
-		snapshot.pipeName.starts_with(kControlPipePrefix) &&
-		snapshot.pipeName.substr(kControlPipePrefix.size()) == expectedProfileHash;
+	return !expectedProfileHash.empty() && snapshot.ProfileHash() == expectedProfileHash &&
+		profiles::IsCanonicalProfileAuthorityId(snapshot.ProfileId()) && snapshot.ControlProcessId() != 0 &&
+		snapshot.Generation() != 0 && IsKnownLifecycle(snapshot.Lifecycle()) &&
+		IsSafeControlPipeName(snapshot.PipeName()) &&
+		snapshot.PipeName().size() == kControlPipePrefix.size() + expectedProfileHash.size() &&
+		snapshot.PipeName().starts_with(kControlPipePrefix) &&
+		std::wstring_view(snapshot.PipeName()).substr(kControlPipePrefix.size()) == expectedProfileHash;
 }
 
 } // namespace
 
+bool ControlPlatformEndpointSnapshot::MatchesAuthority(std::string_view expectedProfileId) const noexcept
+{
+	return profiles::IsCanonicalProfileAuthorityId(m_profileId) && m_profileId == expectedProfileId;
+}
+
 struct CControlPlatformEndpoint::SharedBlock {
-	struct Payload {
+	// Keep the ABI layout fixed. Publication only accepts a fully encoded
+	// payload, and interpretation only happens on a stable seqlock copy.
+	class Payload final {
+	public:
+		[[nodiscard]] static std::optional<Payload> Encode(const ControlPlatformEndpointSnapshot& snapshot) noexcept
+		{
+			Payload payload{};
+			payload.magic = kEndpointMagic;
+			payload.version = kEndpointVersion;
+			payload.controlProcessId = snapshot.ControlProcessId();
+			payload.lifecycle = static_cast<std::uint32_t>(snapshot.Lifecycle());
+			payload.generation = snapshot.Generation();
+			if (!CopyExact(payload.profileId, snapshot.ProfileId()) || !CopyExact(payload.profileHash, snapshot.ProfileHash())
+				|| !CopyExact(payload.pipeName, snapshot.PipeName())) return std::nullopt;
+			return payload;
+		}
+
+		[[nodiscard]] ControlPlatformEndpointDiscoveryResult Decode(std::wstring_view expectedProfileHash,
+			const ControlPlatformEndpointReadRequirements& requirements) const
+		{
+			if (magic != kEndpointMagic || version != kEndpointVersion) {
+				return { magic == 0 && version == 0
+					? EControlPlatformEndpointDiscoveryDisposition::NotPublished
+					: EControlPlatformEndpointDiscoveryDisposition::UnsupportedOrMalformedAbi,
+					std::nullopt, ERROR_INVALID_DATA, L"Control IPC endpoint ABI is not published or unsupported" };
+			}
+			auto decodedHash = ReadExact(profileHash);
+			auto decodedPipe = ReadExact(pipeName);
+			auto decodedId = ReadExact(profileId);
+			if (!decodedId || !decodedHash || !decodedPipe) {
+				return { EControlPlatformEndpointDiscoveryDisposition::UnsupportedOrMalformedAbi,
+					std::nullopt, ERROR_INVALID_DATA, L"Control IPC endpoint ABI strings are malformed" };
+			}
+			ControlPlatformEndpointSnapshot snapshot{ controlProcessId, generation,
+				static_cast<ControlPlatformEndpointLifecycle>(lifecycle), std::move(*decodedHash),
+				std::move(*decodedPipe), std::move(*decodedId) };
+			const auto disposition = ClassifySnapshot(snapshot, expectedProfileHash, requirements);
+			if (disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
+				return { disposition, std::nullopt, ERROR_INVALID_DATA, L"Control IPC endpoint snapshot is not usable" };
+			}
+			return { disposition, std::optional<ControlPlatformEndpointSnapshot>(std::move(snapshot)), ERROR_SUCCESS, {} };
+		}
+
+	private:
 		std::uint32_t magic = 0;
 		std::uint32_t version = 0;
 		std::uint32_t controlProcessId = 0;
@@ -141,28 +194,78 @@ struct CControlPlatformEndpoint::SharedBlock {
 		std::array<wchar_t, kPipeNameCharacters> pipeName{};
 	};
 
+	static_assert(std::is_standard_layout_v<Payload> && std::is_trivially_copyable_v<Payload>);
+
 	alignas(4) volatile LONG sequence = 0;
 	Payload payload{};
+
+	// A read-only mapping cannot use a read-modify-write operation to sample
+	// the writer's sequence. Fence the payload copy before the second load.
+	[[nodiscard]] bool PublicationUnchanged(LONG before) const noexcept
+	{
+		::MemoryBarrier();
+		const LONG after = sequence;
+		return before == after && (after & 1) == 0;
+	}
 };
+
+class CControlPlatformEndpoint::Mapping final {
+	friend class CControlPlatformEndpoint;
+
+	// Caller owns the exclusive lock, including during replacement. Readers
+	// must never observe a new identity beside an old or partially mapped view.
+	void Reset() noexcept
+	{
+		block.reset();
+		handle.Reset();
+		writer = false;
+		name.clear();
+		profileHash.clear();
+	}
+
+	void Attach(UniqueHandle& source, SharedBlock* view, bool writable,
+		std::wstring mappingName, std::wstring identity) noexcept
+	{
+		handle.Reset(source.Release());
+		block.reset(view);
+		writer = writable;
+		name = std::move(mappingName);
+		profileHash = std::move(identity);
+	}
+
+	std::shared_mutex access;
+	UniqueHandle handle;
+	std::unique_ptr<SharedBlock, decltype(&::UnmapViewOfFile)> block{ nullptr, &::UnmapViewOfFile };
+	bool writer = false;
+	std::wstring name;
+	std::wstring profileHash;
+};
+
+CControlPlatformEndpoint::CControlPlatformEndpoint()
+	: m_mapping(std::make_unique<Mapping>())
+{
+}
 
 CControlPlatformEndpoint::~CControlPlatformEndpoint()
 {
 	Close();
 }
 
+const std::wstring& CControlPlatformEndpoint::MappingName() const noexcept { return m_mapping->name; }
+const std::wstring& CControlPlatformEndpoint::ProfileHash() const noexcept { return m_mapping->profileHash; }
+
 bool CControlPlatformEndpoint::CreateForControl(const std::filesystem::path& profileDirectory, std::wstring& diagnostic)
 {
-	Close();
-	m_profileHash = ComputeCanonicalProfileHash(profileDirectory);
-	m_mappingName = BuildControlEndpointMappingName(m_profileHash);
-	if (m_profileHash.empty() || m_mappingName.empty()) {
+	std::unique_lock lock(m_mapping->access);
+	m_mapping->Reset();
+	auto profileHash = ComputeCanonicalProfileHash(profileDirectory);
+	auto mappingName = BuildControlEndpointMappingName(profileHash);
+	if (profileHash.empty() || mappingName.empty()) {
 		diagnostic = L"Cannot derive control IPC endpoint identity from profile";
-		Close();
 		return false;
 	}
 	CurrentUserSecurityAttributes security;
 	if (!security.Initialize(diagnostic)) {
-		Close();
 		return false;
 	}
 	static_assert(sizeof(SharedBlock) <= (std::numeric_limits<DWORD>::max)());
@@ -172,28 +275,23 @@ bool CControlPlatformEndpoint::CreateForControl(const std::filesystem::path& pro
 		PAGE_READWRITE,
 		0,
 		static_cast<DWORD>(sizeof(SharedBlock)),
-		m_mappingName.c_str()));
+		mappingName.c_str()));
 	if (!mapping.Get()) {
 		diagnostic = L"Create control IPC endpoint mapping failed (error " + std::to_wstring(::GetLastError()) + L")";
-		Close();
 		return false;
 	}
 	if (::GetLastError() == ERROR_ALREADY_EXISTS) {
 		diagnostic = L"Control IPC endpoint mapping is already owned";
-		Close();
 		return false;
 	}
 	auto* block = static_cast<SharedBlock*>(::MapViewOfFile(
 		mapping.Get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(SharedBlock)));
 	if (!block) {
 		diagnostic = L"Map control IPC endpoint failed (error " + std::to_wstring(::GetLastError()) + L")";
-		Close();
 		return false;
 	}
-	m_mapping = mapping.Release();
-	m_block = block;
-	m_writer = true;
-	std::memset(m_block, 0, sizeof(*m_block));
+	std::memset(block, 0, sizeof(*block));
+	m_mapping->Attach(mapping, block, true, std::move(mappingName), std::move(profileHash));
 	diagnostic.clear();
 	return true;
 }
@@ -201,107 +299,76 @@ bool CControlPlatformEndpoint::CreateForControl(const std::filesystem::path& pro
 bool CControlPlatformEndpoint::OpenForEditor(const std::filesystem::path& profileDirectory, std::wstring& diagnostic)
 {
 	auto result = OpenForEditorDetailed(profileDirectory);
-	diagnostic = std::move(result.diagnostic);
-	return result.disposition == EControlPlatformEndpointDiscoveryDisposition::Discovered;
+	diagnostic = std::move(result).TakeDiagnostic();
+	return result.Disposition() == EControlPlatformEndpointDiscoveryDisposition::Discovered;
 }
 
 ControlPlatformEndpointDiscoveryResult CControlPlatformEndpoint::OpenForEditorDetailed(
 	const std::filesystem::path& profileDirectory)
 {
-	Close();
-	m_profileHash = ComputeCanonicalProfileHash(profileDirectory);
-	m_mappingName = BuildControlEndpointMappingName(m_profileHash);
-	if (m_profileHash.empty() || m_mappingName.empty()) {
-		ControlPlatformEndpointDiscoveryResult result;
-		result.disposition = EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor;
-		result.diagnostic = L"Cannot derive control IPC endpoint identity from profile";
-		Close();
-		return result;
+	std::unique_lock lock(m_mapping->access);
+	m_mapping->Reset();
+	auto profileHash = ComputeCanonicalProfileHash(profileDirectory);
+	auto mappingName = BuildControlEndpointMappingName(profileHash);
+	if (profileHash.empty() || mappingName.empty()) {
+		return { EControlPlatformEndpointDiscoveryDisposition::InvalidDescriptor, std::nullopt, 0,
+			L"Cannot derive control IPC endpoint identity from profile" };
 	}
-	UniqueHandle mapping(::OpenFileMappingW(FILE_MAP_READ | READ_CONTROL, FALSE, m_mappingName.c_str()));
+	UniqueHandle mapping(::OpenFileMappingW(FILE_MAP_READ | READ_CONTROL, FALSE, mappingName.c_str()));
 	if (!mapping.Get()) {
 		const DWORD error = ::GetLastError();
-		ControlPlatformEndpointDiscoveryResult result;
-		result.disposition = error == ERROR_FILE_NOT_FOUND
+		const auto disposition = error == ERROR_FILE_NOT_FOUND
 			? EControlPlatformEndpointDiscoveryDisposition::NotPublished
 			: error == ERROR_ACCESS_DENIED
 				? EControlPlatformEndpointDiscoveryDisposition::AccessDenied
 				: EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure;
-		result.errorCode = error;
-		result.diagnostic = L"Open control IPC endpoint mapping failed (error " + std::to_wstring(error) + L")";
-		Close();
-		return result;
+		return { disposition, std::nullopt, error, L"Open control IPC endpoint mapping failed (error " + std::to_wstring(error) + L")" };
 	}
 	std::wstring diagnostic;
 	if (!VerifyCurrentUserOnlyDacl(mapping.Get(), diagnostic)) {
-		ControlPlatformEndpointDiscoveryResult result;
-		result.disposition = EControlPlatformEndpointDiscoveryDisposition::SecurityRejected;
-		result.diagnostic = std::move(diagnostic);
-		Close();
-		return result;
+		return { EControlPlatformEndpointDiscoveryDisposition::SecurityRejected, std::nullopt, 0, std::move(diagnostic) };
 	}
 	auto* block = static_cast<SharedBlock*>(::MapViewOfFile(mapping.Get(), FILE_MAP_READ, 0, 0, sizeof(SharedBlock)));
 	if (!block) {
 		const DWORD error = ::GetLastError();
-		ControlPlatformEndpointDiscoveryResult result;
-		result.disposition = error == ERROR_ACCESS_DENIED
+		const auto disposition = error == ERROR_ACCESS_DENIED
 			? EControlPlatformEndpointDiscoveryDisposition::AccessDenied
 			: EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure;
-		result.errorCode = error;
-		result.diagnostic = L"Map control IPC endpoint failed (error " + std::to_wstring(error) + L")";
-		Close();
-		return result;
+		return { disposition, std::nullopt, error, L"Map control IPC endpoint failed (error " + std::to_wstring(error) + L")" };
 	}
-	m_mapping = mapping.Release();
-	m_block = block;
-	m_writer = false;
+	m_mapping->Attach(mapping, block, false, std::move(mappingName), std::move(profileHash));
 	return { EControlPlatformEndpointDiscoveryDisposition::Discovered, std::nullopt, ERROR_SUCCESS, {} };
 }
 
 void CControlPlatformEndpoint::Close() noexcept
 {
-	std::unique_lock lock(m_publishMutex);
-	if (m_block) {
-		::UnmapViewOfFile(m_block);
-	}
-	if (m_mapping) {
-		::CloseHandle(m_mapping);
-	}
-	m_mapping = nullptr;
-	m_block = nullptr;
-	m_writer = false;
-	m_mappingName.clear();
-	m_profileHash.clear();
+	std::unique_lock lock(m_mapping->access);
+	m_mapping->Reset();
 }
 
 bool CControlPlatformEndpoint::Publish(const ControlPlatformEndpointSnapshot& snapshot, std::wstring& diagnostic)
 {
-	std::unique_lock lock(m_publishMutex);
-	if (!m_writer || !m_block) {
+	std::unique_lock lock(m_mapping->access);
+	auto* const block = m_mapping->block.get();
+	if (!m_mapping->writer || !block) {
 		diagnostic = L"Control IPC endpoint is not owned by this process";
 		return false;
 	}
-	if (snapshot.controlProcessId != ::GetCurrentProcessId() ||
-		!HasExpectedEndpointIdentity(snapshot, m_profileHash)) {
+	if (snapshot.ControlProcessId() != ::GetCurrentProcessId() ||
+		!HasExpectedEndpointIdentity(snapshot, m_mapping->profileHash)) {
 		diagnostic = L"Control IPC endpoint snapshot is invalid";
 		return false;
 	}
-	SharedBlock::Payload payload{};
-	payload.magic = kEndpointMagic;
-	payload.version = kEndpointVersion;
-	payload.controlProcessId = snapshot.controlProcessId;
-	payload.lifecycle = static_cast<std::uint32_t>(snapshot.lifecycle);
-	payload.generation = snapshot.generation;
-	if (!CopyExact(payload.profileId, snapshot.profileId) ||
-		!CopyExact(payload.profileHash, snapshot.profileHash) || !CopyExact(payload.pipeName, snapshot.pipeName)) {
+	const auto payload = SharedBlock::Payload::Encode(snapshot);
+	if (!payload) {
 		diagnostic = L"Control IPC endpoint snapshot exceeds ABI bounds";
 		return false;
 	}
-	::InterlockedIncrement(&m_block->sequence);
+	::InterlockedIncrement(&block->sequence);
 	::MemoryBarrier();
-	m_block->payload = payload;
+	block->payload = *payload;
 	::MemoryBarrier();
-	::InterlockedIncrement(&m_block->sequence);
+	::InterlockedIncrement(&block->sequence);
 	diagnostic.clear();
 	return true;
 }
@@ -310,56 +377,30 @@ std::optional<ControlPlatformEndpointSnapshot> CControlPlatformEndpoint::Read(
 	const ControlPlatformEndpointReadRequirements& requirements) const
 {
 	auto result = ReadDetailed(requirements);
-	return std::move(result.snapshot);
+	return std::move(result).TakeSnapshot();
 }
 
 ControlPlatformEndpointDiscoveryResult CControlPlatformEndpoint::ReadDetailed(
 	const ControlPlatformEndpointReadRequirements& requirements) const
 {
-	std::shared_lock lock(m_publishMutex);
-	if (!m_block) {
+	std::shared_lock lock(m_mapping->access);
+	const auto* const block = m_mapping->block.get();
+	if (!block) {
 		return { EControlPlatformEndpointDiscoveryDisposition::Closed, std::nullopt, ERROR_INVALID_HANDLE,
 			L"Control IPC endpoint mapping is closed" };
 	}
 	for (int attempt = 0; attempt < 16; ++attempt) {
-		const LONG before = m_block->sequence;
+		const LONG before = block->sequence;
 		if ((before & 1) != 0) {
 			::SwitchToThread();
 			continue;
 		}
 		::MemoryBarrier();
-		const auto payload = m_block->payload;
-		::MemoryBarrier();
-		const LONG after = m_block->sequence;
-		if (before != after || (after & 1) != 0) {
+		const auto payload = block->payload;
+		if (!block->PublicationUnchanged(before)) {
 			continue;
 		}
-		if (payload.magic != kEndpointMagic || payload.version != kEndpointVersion) {
-			return { payload.magic == 0 && payload.version == 0
-				? EControlPlatformEndpointDiscoveryDisposition::NotPublished
-				: EControlPlatformEndpointDiscoveryDisposition::UnsupportedOrMalformedAbi,
-				std::nullopt, ERROR_INVALID_DATA, L"Control IPC endpoint ABI is not published or unsupported" };
-		}
-		const auto profileHash = ReadExact(payload.profileHash);
-		const auto pipeName = ReadExact(payload.pipeName);
-		const auto profileId = ReadExact(payload.profileId);
-		if (!profileId || !profileHash || !pipeName) {
-			return { EControlPlatformEndpointDiscoveryDisposition::UnsupportedOrMalformedAbi,
-				std::nullopt, ERROR_INVALID_DATA, L"Control IPC endpoint ABI strings are malformed" };
-		}
-		ControlPlatformEndpointSnapshot snapshot{
-			.controlProcessId = payload.controlProcessId,
-			.generation = payload.generation,
-			.lifecycle = static_cast<ControlPlatformEndpointLifecycle>(payload.lifecycle),
-			.profileHash = std::move(*profileHash),
-			.pipeName = std::move(*pipeName),
-			.profileId = std::move(*profileId),
-		};
-		const auto disposition = ClassifySnapshot(snapshot, m_profileHash, requirements);
-		if (disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
-			return { disposition, std::nullopt, ERROR_INVALID_DATA, L"Control IPC endpoint snapshot is not usable" };
-		}
-		return { disposition, std::optional<ControlPlatformEndpointSnapshot>(std::move(snapshot)), ERROR_SUCCESS, {} };
+		return payload.Decode(m_mapping->profileHash, requirements);
 	}
 	return { EControlPlatformEndpointDiscoveryDisposition::Busy, std::nullopt, ERROR_RETRY,
 		L"Control IPC endpoint publication remained busy" };
@@ -382,11 +423,11 @@ EControlPlatformEndpointDiscoveryDisposition CControlPlatformEndpoint::ClassifyS
 	if (!HasExpectedEndpointIdentity(snapshot, expectedProfileHash)) {
 		return EControlPlatformEndpointDiscoveryDisposition::UnsupportedOrMalformedAbi;
 	}
-	if (snapshot.lifecycle != ControlPlatformEndpointLifecycle::Accepting) {
+	if (snapshot.Lifecycle() != ControlPlatformEndpointLifecycle::Accepting) {
 		return EControlPlatformEndpointDiscoveryDisposition::NotAccepting;
 	}
-	if (snapshot.generation < requirements.minimumGeneration ||
-		(requirements.requireLiveControlProcess && !IsLiveProcess(snapshot.controlProcessId))) {
+	if (snapshot.Generation() < requirements.minimumGeneration ||
+		(requirements.requireLiveControlProcess && !IsLiveProcess(snapshot.ControlProcessId()))) {
 		return EControlPlatformEndpointDiscoveryDisposition::DeadOrStale;
 	}
 	return EControlPlatformEndpointDiscoveryDisposition::Discovered;

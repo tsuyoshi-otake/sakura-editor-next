@@ -19,8 +19,8 @@ void ExpectSnapshotFor(std::wstring_view directory, std::wstring_view expectedHo
 	const auto result = ResolveProfileBootstrapSnapshot(kProfileId, 42, directory);
 
 	ASSERT_TRUE(result.Resolved());
-	ASSERT_TRUE(result.snapshot.has_value());
-	const auto& snapshot = *result.snapshot;
+	ASSERT_TRUE(result.Snapshot().has_value());
+	const auto& snapshot = *result.Snapshot();
 	EXPECT_EQ(kProfileId, snapshot.ProfileId());
 	EXPECT_EQ(42u, snapshot.AuthorityGeneration());
 	EXPECT_EQ(ProfileBootstrapSnapshotSource::LegacyDirectoryBridge, snapshot.Source());
@@ -48,12 +48,15 @@ TEST(ProfileBootstrapSnapshot, ResolvesStableUriResourcesForUncDirectoryWithoutF
 TEST(ProfileBootstrapSnapshot, RejectsInvalidAuthorityAndDirectoryInputsWithTypedTerminalResults)
 {
 	struct Case {
-		std::string_view profileId;
-		std::uint64_t generation;
-		std::wstring_view directory;
-		ProfileBootstrapSnapshotStatus status;
+		constexpr Case(std::string_view id, std::uint64_t authorityGeneration,
+			std::wstring_view profileDirectory, ProfileBootstrapSnapshotStatus expected) noexcept
+			: profileId(id), generation(authorityGeneration), directory(profileDirectory), status(expected) {}
+		const std::string_view profileId;
+		const std::uint64_t generation;
+		const std::wstring_view directory;
+		const ProfileBootstrapSnapshotStatus status;
 	};
-	const Case cases[] = {
+	constexpr Case cases[] = {
 		{ "not-an-opaque-profile-id", 1, L"C:\\Profiles\\Sakura", ProfileBootstrapSnapshotStatus::InvalidProfileId },
 		{ kProfileId, 0, L"C:\\Profiles\\Sakura", ProfileBootstrapSnapshotStatus::InvalidAuthorityGeneration },
 		{ kProfileId, 1, L"Profiles\\Sakura", ProfileBootstrapSnapshotStatus::InvalidProfileDirectory },
@@ -63,9 +66,9 @@ TEST(ProfileBootstrapSnapshot, RejectsInvalidAuthorityAndDirectoryInputsWithType
 	for (const auto& testCase : cases) {
 		const auto result = ResolveProfileBootstrapSnapshot(
 			std::string(testCase.profileId), testCase.generation, testCase.directory);
-		EXPECT_EQ(testCase.status, result.status);
+		EXPECT_EQ(testCase.status, result.Status());
 		EXPECT_FALSE(result.Resolved());
-		EXPECT_FALSE(result.snapshot.has_value());
+		EXPECT_FALSE(result.Snapshot().has_value());
 	}
 }
 
@@ -76,9 +79,9 @@ TEST(ProfileBootstrapSnapshot, ReturnedSnapshotsAreIndependentValueCopies)
 	const auto copied = original;
 	ASSERT_TRUE(copied.Resolved());
 
-	EXPECT_NE(&*original.snapshot, &*copied.snapshot);
-	EXPECT_NE(&original.snapshot->Resources(), &copied.snapshot->Resources());
-	EXPECT_EQ(original.snapshot->ProfileId(), copied.snapshot->ProfileId());
+	EXPECT_NE(&*original.Snapshot(), &*copied.Snapshot());
+	EXPECT_NE(&original.Snapshot()->Resources(), &copied.Snapshot()->Resources());
+	EXPECT_EQ(original.Snapshot()->ProfileId(), copied.Snapshot()->ProfileId());
 }
 
 } // namespace platform::profiles

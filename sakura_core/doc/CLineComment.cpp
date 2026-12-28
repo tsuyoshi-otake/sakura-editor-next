@@ -23,6 +23,7 @@ CLineComment::CLineComment()
 	for ( i=0; i<COMMENT_DELIMITER_NUM; i++ ){
 		m_pszLineComment[i][0] = '\0';
 		m_nLineCommentPos[i] = -1;
+		m_nLineCommentLen[i] = 0;
 	}
 }
 

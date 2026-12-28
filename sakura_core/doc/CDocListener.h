@@ -86,6 +86,8 @@ struct SLoadInfo
 	bool		bDelegated = false;	//!< A new editor accepted the open request. Distinct from activating an existing window.
 
 	SLoadInfo() = default;
+	SLoadInfo(const WCHAR* path, ECodeType encoding, bool readOnly, CTypeConfig type = CTypeConfig(-1))
+		: SLoadInfo(CFilePath(path), encoding, readOnly, type) {}
 	SLoadInfo(const CFilePath& _cFilePath, ECodeType _eCodeType, bool _bReadOnly, CTypeConfig _nType = CTypeConfig(-1))
 	: cFilePath(_cFilePath)
 	, eCharCode(_eCodeType)
@@ -98,27 +100,47 @@ struct SLoadInfo
 	bool IsSamePath(LPCWSTR pszPath) const;
 };
 
-struct SSaveInfo{
-	CFilePath	cFilePath;						//!< 保存ファイル名
-	ECodeType	eCharCode = CODE_AUTODETECT;	//!< 保存文字コードセット
-	bool		bBomExist = false;				//!< 保存時BOM付加
-	bool		bChgCodeSet = false;			//!< 文字コードセット変更	2013/5/19 Uchi
-	CEol		cEol{ EEolType::none };			//!< 保存改行コード
-
-	//モード
-	bool		bOverwriteMode = false;			//!< 上書き要求
+struct SSaveInfo final {
+	enum class Target { SaveAs, Overwrite };
 
 	SSaveInfo() = default;
-	SSaveInfo(const CFilePath& _cFilePath, ECodeType _eCodeType, const CEol& _cEol, bool _bBomExist)
-		: cFilePath(_cFilePath)
-		, eCharCode(_eCodeType)
-		, bBomExist(_bBomExist)
-		, cEol(_cEol)
+	SSaveInfo(const WCHAR* path, ECodeType encoding, const CEol& eol, bool bom)
+		: SSaveInfo(CFilePath(path), encoding, eol, bom) {}
+	SSaveInfo(const CFilePath& path, ECodeType encoding, const CEol& eol, bool bom)
+		: m_path(path), m_encoding(encoding), m_bom(bom), m_eol(eol) {}
+	SSaveInfo(Target target, const CFilePath& path, ECodeType encoding, bool bom, bool encodingChanged)
+		: m_path(path), m_encoding(encoding), m_bom(bom), m_encodingChanged(encodingChanged), m_target(target) {}
+
+	[[nodiscard]] const CFilePath& Path() const noexcept { return m_path; }
+	[[nodiscard]] ECodeType Encoding() const noexcept { return m_encoding; }
+	[[nodiscard]] bool WriteBom() const noexcept { return m_bom; }
+	[[nodiscard]] const CEol& LineEnding() const noexcept { return m_eol; }
+	[[nodiscard]] bool IsOverwrite() const noexcept { return m_target == Target::Overwrite; }
+	[[nodiscard]] bool IsSamePath(LPCWSTR pszPath) const;
+	// An explicit EOL conversion or a pending document encoding change is a
+	// reason to overwrite even if no text was edited.
+	[[nodiscard]] bool IsUnmodifiedOverwrite(bool textChanged) const noexcept
 	{
+		return IsOverwrite() && !textChanged && m_eol.IsNone() && !m_encodingChanged;
 	}
 
-	//! ファイルパスの比較
-	bool IsSamePath(LPCWSTR pszPath) const;
+	void SelectPath(const CFilePath& path) { m_path = path; }
+	void SelectPath(const WCHAR* path) { m_path = path; }
+	void SelectFormat(ECodeType encoding, bool bom, const CEol& eol)
+	{
+		m_encoding = encoding;
+		m_bom = bom;
+		m_eol = eol;
+	}
+	void ConvertLineEndings(const CEol& eol) { m_eol = eol; }
+
+private:
+	CFilePath m_path{};
+	ECodeType m_encoding = CODE_AUTODETECT;
+	bool m_bom = false;
+	bool m_encodingChanged = false;
+	CEol m_eol{ EEolType::none };
+	Target m_target = Target::SaveAs;
 };
 
 class CProgressListener;
@@ -171,9 +193,6 @@ public:
 	explicit CDocListener(CDocSubject* pcDoc = nullptr);
 	~CDocListener() override;
 
-	// -- -- 属性 -- -- //
-	CDocSubject* GetListeningDoc() const { return GetListeningSubject(); }
-
 	// -- -- 各種イベント -- -- //
 	//ロード前後
 	virtual ECallbackResult	OnCheckLoad	([[maybe_unused]] SLoadInfo* pLoadInfo)		 { return CALLBACK_CONTINUE; }	//!< 本当にロードを行うかの判定を行う
@@ -203,12 +222,12 @@ public:
 class CEditDoc;
 class CDocListenerEx : public CDocListener{
 public:
-	explicit CDocListenerEx(CDocSubject* pcDoc = nullptr)
-		: CDocListener(pcDoc)
-	{
-	}
+	explicit CDocListenerEx(CEditDoc* pcDoc = nullptr);
+	[[nodiscard]] CEditDoc* GetListeningDoc() const;
 
-	CEditDoc* GetListeningDoc() const;
+private:
+	// The typed listener cannot be rebound to a plain CDocSubject.
+	using CDocListener::Listen;
 };
 
 #include <exception>

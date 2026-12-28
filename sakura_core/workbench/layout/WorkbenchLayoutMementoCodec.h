@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <string_view>
 
 namespace workbench::layout {
@@ -39,26 +40,46 @@ enum class EWorkbenchLayoutMementoCodecStatus : std::uint8_t {
 	PayloadTooLarge,
 };
 
-struct WorkbenchLayoutMementoEncodeResult final {
-	EWorkbenchLayoutMementoCodecStatus status = EWorkbenchLayoutMementoCodecStatus::InvalidSnapshot;
-	std::string payload;
-	std::string diagnostic;
+class WorkbenchLayoutMementoEncodeResult final {
+public:
+	WorkbenchLayoutMementoEncodeResult(EWorkbenchLayoutMementoCodecStatus outcome,
+		std::string value, std::string detail)
+		: status(outcome), m_diagnostic(std::move(detail)), m_payload(std::move(value)) {}
 
+	const EWorkbenchLayoutMementoCodecStatus status;
+	[[nodiscard]] const std::string& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::string Diagnostic() && noexcept { return std::move(m_diagnostic); }
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EWorkbenchLayoutMementoCodecStatus::Succeeded;
 	}
+	[[nodiscard]] const std::string& Payload() const & noexcept { return m_payload; }
+	[[nodiscard]] std::string Payload() && noexcept { return std::move(m_payload); }
+
+private:
+	std::string m_diagnostic;
+	std::string m_payload;
 };
 
-struct WorkbenchLayoutMementoDecodeResult final {
-	EWorkbenchLayoutMementoCodecStatus status = EWorkbenchLayoutMementoCodecStatus::CorruptPayload;
-	std::optional<WorkbenchLayoutStateSnapshot> snapshot;
-	std::string diagnostic;
+class WorkbenchLayoutMementoDecodeResult final {
+public:
+	WorkbenchLayoutMementoDecodeResult(EWorkbenchLayoutMementoCodecStatus outcome,
+		std::optional<WorkbenchLayoutStateSnapshot> value, std::string detail)
+		: status(outcome), m_diagnostic(std::move(detail)), m_snapshot(std::move(value)) {}
 
+	const EWorkbenchLayoutMementoCodecStatus status;
+	[[nodiscard]] const std::string& Diagnostic() const & noexcept { return m_diagnostic; }
+	[[nodiscard]] std::string Diagnostic() && noexcept { return std::move(m_diagnostic); }
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
-		return status == EWorkbenchLayoutMementoCodecStatus::Succeeded && snapshot.has_value();
+		return status == EWorkbenchLayoutMementoCodecStatus::Succeeded && m_snapshot.has_value();
 	}
+	[[nodiscard]] const std::optional<WorkbenchLayoutStateSnapshot>& Snapshot() const & noexcept { return m_snapshot; }
+	[[nodiscard]] std::optional<WorkbenchLayoutStateSnapshot> Snapshot() && noexcept { return std::move(m_snapshot); }
+
+private:
+	std::string m_diagnostic;
+	std::optional<WorkbenchLayoutStateSnapshot> m_snapshot;
 };
 
 /*! 
@@ -74,6 +95,9 @@ public:
 		const WorkbenchLayoutStateSnapshot& snapshot) noexcept;
 	[[nodiscard]] static WorkbenchLayoutMementoDecodeResult Decode(
 		std::string_view payload) noexcept;
+
+private:
+	struct Reader;
 };
 
 } // namespace workbench::layout

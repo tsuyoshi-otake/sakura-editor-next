@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <exception>
 #include "platform/process/InheritedHandleList.h"
 
 #include <algorithm>
@@ -57,7 +58,7 @@ bool InheritedHandleList::Prepare() noexcept
 		}
 		m_startup.lpAttributeList = m_attributes;
 		return true;
-	} catch (...) {
+	} catch (const std::exception&) {
 		return false;
 	}
 }

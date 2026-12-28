@@ -8,6 +8,9 @@
 
 #include "update/UpdateTypes.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace update {
 
 std::string_view UpdateStateTypeId(EUpdateStateType state) noexcept
@@ -45,10 +48,8 @@ std::optional<EUpdateStateType> ParseUpdateStateTypeId(std::string_view id) noex
 		EUpdateStateType::Cancelling,
 		EUpdateStateType::Restarting,
 	};
-	for (const auto state : kStates) {
-		if (UpdateStateTypeId(state) == id) return state;
-	}
-	return std::nullopt;
+	const auto found = std::ranges::find(kStates, id, UpdateStateTypeId);
+	return found == std::end(kStates) ? std::nullopt : std::optional(*found);
 }
 
 std::string_view UpdateModeId(EUpdateMode mode) noexcept
@@ -64,18 +65,16 @@ std::string_view UpdateModeId(EUpdateMode mode) noexcept
 
 std::optional<EUpdateMode> ParseUpdateModeId(std::string_view id) noexcept
 {
-	if (id == "none")    return EUpdateMode::None;
-	if (id == "manual")  return EUpdateMode::Manual;
-	if (id == "start")   return EUpdateMode::Start;
-	if (id == "default") return EUpdateMode::Default;
-	return std::nullopt;
+	constexpr EUpdateMode kModes[] = {
+		EUpdateMode::None, EUpdateMode::Manual, EUpdateMode::Start, EUpdateMode::Default,
+	};
+	const auto found = std::ranges::find(kModes, id, UpdateModeId);
+	return found == std::end(kModes) ? std::nullopt : std::optional(*found);
 }
 
 bool IsActionableUpdateState(EUpdateStateType state) noexcept
 {
-	return state == EUpdateStateType::AvailableForDownload
-		|| state == EUpdateStateType::Downloaded
-		|| state == EUpdateStateType::Ready;
+	return !UpdateIndicatorCommandId(state).empty();
 }
 
 std::string_view UpdateIndicatorCommandId(EUpdateStateType state) noexcept

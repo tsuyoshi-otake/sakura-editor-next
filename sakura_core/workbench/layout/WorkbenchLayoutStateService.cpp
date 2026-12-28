@@ -13,7 +13,10 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <set>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -22,25 +25,6 @@
 
 namespace workbench::layout {
 namespace {
-
-struct SubscriptionSlot {
-	explicit SubscriptionSlot(WorkbenchLayoutChangeCallback value)
-		: callback(std::move(value)) {}
-	std::atomic_bool active = true;
-	WorkbenchLayoutChangeCallback callback;
-};
-
-class WorkbenchLayoutSubscription final : public IWorkbenchLayoutSubscription {
-public:
-	WorkbenchLayoutSubscription(std::weak_ptr<WorkbenchLayoutSubscriptionState> state, std::uint64_t id) noexcept
-		: m_state(std::move(state)), m_id(id) {}
-	~WorkbenchLayoutSubscription() override { Unsubscribe(); }
-	void Unsubscribe() noexcept override;
-	[[nodiscard]] bool IsSubscribed() const noexcept override;
-private:
-	std::weak_ptr<WorkbenchLayoutSubscriptionState> m_state;
-	std::uint64_t m_id = 0;
-};
 
 void AppendField(std::string& output, std::string_view field)
 {
@@ -100,9 +84,9 @@ void AppendOperation(std::string& output, const WorkbenchLayoutOperationMetadata
 
 [[nodiscard]] bool IsValidFocus(const WorkbenchFocusState& focus) noexcept
 {
-	return (!focus.partId || WorkbenchContributionRegistry::IsValidStableId(*focus.partId))
-		&& (!focus.containerId || WorkbenchContributionRegistry::IsValidStableId(*focus.containerId))
-		&& (!focus.viewId || WorkbenchContributionRegistry::IsValidStableId(*focus.viewId));
+	return (!focus.PartId() || WorkbenchContributionRegistry::IsValidStableId(*focus.PartId()))
+		&& (!focus.ContainerId() || WorkbenchContributionRegistry::IsValidStableId(*focus.ContainerId()))
+		&& (!focus.ViewId() || WorkbenchContributionRegistry::IsValidStableId(*focus.ViewId()));
 }
 
 [[nodiscard]] bool IsValidLocation(EWorkbenchViewContainerLocation value) noexcept
@@ -117,46 +101,14 @@ constexpr std::array<EWorkbenchViewContainerLocation, 3> kWorkbenchContainerLoca
 	EWorkbenchViewContainerLocation::AuxiliaryBar,
 };
 
-[[nodiscard]] std::optional<std::string>& ActiveContainerFor(
-	WorkbenchActiveContainerState& state, EWorkbenchViewContainerLocation location) noexcept
-{
-	switch (location) {
-	case EWorkbenchViewContainerLocation::SideBar: return state.sideBar;
-	case EWorkbenchViewContainerLocation::Panel: return state.panel;
-	case EWorkbenchViewContainerLocation::AuxiliaryBar: return state.auxiliaryBar;
-	}
-	return state.sideBar;
-}
-
-[[nodiscard]] const std::optional<std::string>& ActiveContainerFor(
-	const WorkbenchActiveContainerState& state, EWorkbenchViewContainerLocation location) noexcept
-{
-	switch (location) {
-	case EWorkbenchViewContainerLocation::SideBar: return state.sideBar;
-	case EWorkbenchViewContainerLocation::Panel: return state.panel;
-	case EWorkbenchViewContainerLocation::AuxiliaryBar: return state.auxiliaryBar;
-	}
-	return state.sideBar;
-}
-
-[[nodiscard]] std::string_view PartIdForLocation(EWorkbenchViewContainerLocation location) noexcept
-{
-	switch (location) {
-	case EWorkbenchViewContainerLocation::SideBar: return ids::part::Sidebar;
-	case EWorkbenchViewContainerLocation::Panel: return ids::part::Panel;
-	case EWorkbenchViewContainerLocation::AuxiliaryBar: return ids::part::Auxiliarybar;
-	}
-	return {};
-}
-
 [[nodiscard]] std::optional<std::string> FirstVisibleContainer(
 	const std::map<std::string, WorkbenchViewContainerState>& containers,
 	EWorkbenchViewContainerLocation location)
 {
 	std::optional<std::pair<std::int32_t, std::string>> first;
 	for (const auto& [containerId, container] : containers) {
-		if (!container.visible || container.location != location) continue;
-		const auto candidate = std::pair{ container.order, containerId };
+		if (!container.Visible() || container.Location() != location) continue;
+		const auto candidate = std::pair{ container.Order(), containerId };
 		if (!first || candidate < *first) first = candidate;
 	}
 	return first ? std::optional<std::string>{ std::move(first->second) } : std::nullopt;
@@ -170,47 +122,47 @@ constexpr std::array<EWorkbenchViewContainerLocation, 3> kWorkbenchContainerLoca
 	const WorkbenchActiveContainerState& activeContainers)
 {
 	const WorkbenchPartState* explicitPart = nullptr;
-	if (focus.partId) {
-		const auto found = parts.find(*focus.partId);
+	if (focus.PartId()) {
+		const auto found = parts.find(*focus.PartId());
 		if (found == parts.end()) return EWorkbenchLayoutOperationReason::UnknownPart;
 		explicitPart = &found->second;
-		if (!explicitPart->visible) return EWorkbenchLayoutOperationReason::TargetNotVisible;
+		if (!explicitPart->Visible()) return EWorkbenchLayoutOperationReason::TargetNotVisible;
 	}
 
 	const WorkbenchViewContainerState* resolvedContainer = nullptr;
-	if (focus.containerId) {
-		const auto found = containers.find(*focus.containerId);
+	if (focus.ContainerId()) {
+		const auto found = containers.find(*focus.ContainerId());
 		if (found == containers.end()) return EWorkbenchLayoutOperationReason::UnknownContainer;
 		resolvedContainer = &found->second;
 	}
 
 	const WorkbenchViewState* resolvedView = nullptr;
-	if (focus.viewId) {
-		const auto found = views.find(*focus.viewId);
+	if (focus.ViewId()) {
+		const auto found = views.find(*focus.ViewId());
 		if (found == views.end()) return EWorkbenchLayoutOperationReason::UnknownView;
 		resolvedView = &found->second;
-		const auto parent = containers.find(resolvedView->containerId);
+		const auto parent = containers.find(resolvedView->ContainerId());
 		if (parent == containers.end()) return EWorkbenchLayoutOperationReason::UnknownContainer;
-		if (resolvedContainer && resolvedContainer->containerId != resolvedView->containerId)
+		if (resolvedContainer && resolvedContainer->ContainerId() != resolvedView->ContainerId())
 			return EWorkbenchLayoutOperationReason::InconsistentHierarchy;
 		resolvedContainer = &parent->second;
-		if (!resolvedView->visible) return EWorkbenchLayoutOperationReason::TargetNotVisible;
+		if (!resolvedView->Visible()) return EWorkbenchLayoutOperationReason::TargetNotVisible;
 	}
 
 	if (resolvedContainer) {
-		if (!resolvedContainer->visible) return EWorkbenchLayoutOperationReason::TargetNotVisible;
-		const auto requiredPartId = PartIdForLocation(resolvedContainer->location);
-		if (explicitPart && explicitPart->partId != requiredPartId)
+		if (!resolvedContainer->Visible()) return EWorkbenchLayoutOperationReason::TargetNotVisible;
+		const auto requiredPartId = ContainerPartId(resolvedContainer->Location());
+		if (explicitPart && explicitPart->PartId() != requiredPartId)
 			return EWorkbenchLayoutOperationReason::InconsistentHierarchy;
 		const auto parentPart = parts.find(std::string(requiredPartId));
 		if (parentPart == parts.end()) return EWorkbenchLayoutOperationReason::UnknownPart;
-		if (!parentPart->second.visible) return EWorkbenchLayoutOperationReason::TargetNotVisible;
-		const auto& active = ActiveContainerFor(activeContainers, resolvedContainer->location);
-		if (!active || *active != resolvedContainer->containerId)
+		if (!parentPart->second.Visible()) return EWorkbenchLayoutOperationReason::TargetNotVisible;
+		const auto& active = activeContainers.At(resolvedContainer->Location());
+		if (!active || *active != resolvedContainer->ContainerId())
 			return EWorkbenchLayoutOperationReason::TargetNotActive;
 	}
-	if (resolvedView && (!resolvedContainer->activeViewId
-		|| *resolvedContainer->activeViewId != resolvedView->viewId)) {
+	if (resolvedView && (!resolvedContainer->ActiveViewId()
+		|| *resolvedContainer->ActiveViewId() != resolvedView->ViewId())) {
 		return EWorkbenchLayoutOperationReason::TargetNotActive;
 	}
 	return EWorkbenchLayoutOperationReason::None;
@@ -223,30 +175,30 @@ constexpr std::array<EWorkbenchViewContainerLocation, 3> kWorkbenchContainerLoca
 	const WorkbenchActiveContainerState& activeContainers)
 {
 	const auto editor = parts.find(std::string(ids::part::Editor));
-	if (editor != parts.end() && editor->second.visible)
-		return { .partId = editor->first };
+	if (editor != parts.end() && editor->second.Visible())
+		return WorkbenchFocusState{ editor->first };
 
 	for (const auto location : kWorkbenchContainerLocations) {
-		const auto& activeId = ActiveContainerFor(activeContainers, location);
+		const auto& activeId = activeContainers.At(location);
 		if (!activeId) continue;
 		const auto container = containers.find(*activeId);
-		if (container == containers.end() || !container->second.visible
-			|| container->second.location != location) continue;
-		const auto partId = std::string(PartIdForLocation(location));
+		if (container == containers.end() || !container->second.Visible()
+			|| container->second.Location() != location) continue;
+		const auto partId = std::string(ContainerPartId(location));
 		const auto part = parts.find(partId);
-		if (part == parts.end() || !part->second.visible) continue;
-		WorkbenchFocusState focus{ .partId = partId, .containerId = container->first };
-		if (container->second.activeViewId) {
-			const auto view = views.find(*container->second.activeViewId);
-			if (view != views.end() && view->second.visible
-				&& view->second.containerId == container->first) {
-				focus.viewId = view->first;
+		if (part == parts.end() || !part->second.Visible()) continue;
+		std::optional<std::string> activeView;
+		if (container->second.ActiveViewId()) {
+			const auto view = views.find(*container->second.ActiveViewId());
+			if (view != views.end() && view->second.Visible()
+				&& view->second.ContainerId() == container->first) {
+				activeView = view->first;
 			}
 		}
-		return focus;
+		return { partId, container->first, std::move(activeView) };
 	}
 	for (const auto& [partId, part] : parts)
-		if (part.visible) return { .partId = partId };
+		if (part.Visible()) return WorkbenchFocusState{ partId };
 	return {};
 }
 
@@ -263,19 +215,12 @@ constexpr std::array<EWorkbenchViewContainerLocation, 3> kWorkbenchContainerLoca
 		|| value == EWorkbenchPanelAlignment::Right || value == EWorkbenchPanelAlignment::Justify;
 }
 
-void Deliver(const std::shared_ptr<WorkbenchLayoutSubscriptionState>& state,
-	const WorkbenchLayoutChangeBatch& batch);
-
 } // namespace
 
-struct WorkbenchLayoutSubscriptionState {
-	std::mutex mutex;
-	bool closed = false;
-	std::uint64_t nextId = 1;
-	std::map<std::uint64_t, std::shared_ptr<SubscriptionSlot>> slots;
-};
-
 struct WorkbenchLayoutStateService::ContributionIndex {
+private:
+	friend class WorkbenchLayoutStateService;
+	friend struct WorkbenchLayoutStateMutator;
 	struct Part { bool supportsVisibility = false; EWorkbenchPartPosition position = EWorkbenchPartPosition::Center; };
 	struct Container { EWorkbenchViewContainerLocation location = EWorkbenchViewContainerLocation::SideBar; std::int32_t order = 0; bool hideIfEmpty = false; SupportedViewContainerLocations supportedLocations; };
 	struct View { std::string defaultContainerId; std::int32_t order = 0; bool canToggleVisibility = false; bool canMove = false; };
@@ -284,58 +229,108 @@ struct WorkbenchLayoutStateService::ContributionIndex {
 	std::map<std::string, View> views;
 };
 
-struct WorkbenchLayoutStateService::CompletedOperation {
-	std::string fingerprint;
-	WorkbenchLayoutOperationResult result;
+// All state that changes atomically with a revision. Contribution descriptors
+// are immutable and can be shared until a successful Reconcile replaces them.
+class WorkbenchLayoutStateService::Model final {
+	friend class WorkbenchLayoutStateService;
+	friend struct WorkbenchLayoutStateMutator;
+	std::uint64_t revision = 0;
+	std::shared_ptr<const ContributionIndex> contributionIndex;
+	std::map<std::string, WorkbenchPartState> parts;
+	std::map<std::string, WorkbenchViewContainerState> containers;
+	std::map<std::string, WorkbenchViewState> views;
+	//! Structurally valid memento entries for contributions not registered yet.
+	//! They are intentionally separate from live state so regular APIs continue
+	//! to reject unknown IDs and disposed entries can never be resurrected.
+	std::map<std::string, WorkbenchPartState> deferredParts;
+	std::map<std::string, WorkbenchViewContainerState> deferredContainers;
+	std::map<std::string, WorkbenchViewState> deferredViews;
+	//! A registered View may be persisted inside a container whose contribution
+	//! is not registered yet. Keep rendering it at its live/default placement
+	//! while preserving the unknown target exclusively for the memento.
+	std::map<std::string, WorkbenchViewState> deferredViewPlacements;
+	//! A persisted active/focus target may be valid but unavailable until an
+	//! extension registers it.  It must not become live focus prematurely.
+	std::map<std::string, std::string> deferredActiveViews;
+	std::optional<WorkbenchFocusState> deferredFocus;
+	//! Deterministic per-container fallback index: (order, stable view ID).
+	std::map<std::string, std::set<std::pair<std::int32_t, std::string>>> viewsByContainer;
+	//! One live active ViewContainer per physical location. Unknown persisted
+	//! targets stay in the separate deferred state until their contribution exists.
+	WorkbenchActiveContainerState activeContainers;
+	WorkbenchActiveContainerState deferredActiveContainers;
+	EWorkbenchPanelAlignment panelAlignment = EWorkbenchPanelAlignment::Center;
+	WorkbenchFocusState focus;
+
+public:
+	explicit Model(std::shared_ptr<const ContributionIndex> index) : contributionIndex(std::move(index)) {}
+};
+
+class WorkbenchLayoutStateService::Publication final {
+	friend class WorkbenchLayoutStateService;
+	friend struct WorkbenchLayoutStateMutator;
+	friend class PendingReplay;
+
+	struct CompletedOperation {
+		CompletedOperation(std::string key, const WorkbenchLayoutOperationResult& completed)
+			: fingerprint(std::move(key)), result(completed) {}
+		const std::string fingerprint;
+		const WorkbenchLayoutOperationResult result;
+	};
+
+	std::mutex mutex;
+	const std::size_t limit;
+	std::map<std::string, CompletedOperation> completedOperations;
+	std::deque<std::string> completedOperationOrder;
+
+public:
+	explicit Publication(std::size_t maximum)
+		: limit(std::clamp<std::size_t>(maximum, 1, kMaxWorkbenchLayoutCompletedOperations)) {}
+};
+
+// Under the publication lock there is at most one provisional entry. Keep the
+// oldest one until notification admission succeeds. This avoids copying up to
+// 256 historical snapshots for each transaction.
+class WorkbenchLayoutStateService::PendingReplay final {
+	Publication& m_history;
+	using Records = decltype(Publication::completedOperations);
+	Records::iterator m_record;
+	bool m_queued = false;
+
+public:
+	explicit PendingReplay(Publication& history) noexcept
+		: m_history(history), m_record(history.completedOperations.end()) {}
+	PendingReplay(const PendingReplay&) = delete;
+	PendingReplay& operator=(const PendingReplay&) = delete;
+
+	void Stage(const std::string& id, std::string fingerprint, const WorkbenchLayoutOperationResult& result)
+	{
+		const auto [record, inserted] = m_history.completedOperations.try_emplace(id, std::move(fingerprint), result);
+		if (!inserted) throw std::logic_error("duplicate layout replay");
+		m_record = record;
+		m_history.completedOperationOrder.push_back(id);
+		m_queued = true;
+	}
+
+	void Commit() noexcept
+	{
+		auto& order = m_history.completedOperationOrder;
+		if (order.size() > m_history.limit) {
+			m_history.completedOperations.erase(order.front());
+			order.pop_front();
+		}
+		m_record = m_history.completedOperations.end();
+		m_queued = false;
+	}
+
+	~PendingReplay()
+	{
+		if (m_queued) m_history.completedOperationOrder.pop_back();
+		if (m_record != m_history.completedOperations.end()) m_history.completedOperations.erase(m_record);
+	}
 };
 
 namespace {
-
-void WorkbenchLayoutSubscription::Unsubscribe() noexcept
-{
-	try {
-		auto state = m_state.lock();
-		if (!state || m_id == 0) { m_id = 0; return; }
-		std::scoped_lock lock(state->mutex);
-		if (const auto found = state->slots.find(m_id); found != state->slots.end()) {
-			found->second->active.store(false, std::memory_order_release);
-			state->slots.erase(found);
-		}
-		m_id = 0;
-	} catch (const std::exception&) {
-		// This block only locks a mutex and mutates the subscription map; its sole
-		// failure mode is a standard allocation exception.
-		m_id = 0;
-	}
-}
-
-bool WorkbenchLayoutSubscription::IsSubscribed() const noexcept
-{
-	try {
-		auto state = m_state.lock();
-		if (!state || m_id == 0) return false;
-		std::scoped_lock lock(state->mutex);
-		const auto found = state->slots.find(m_id);
-		return !state->closed && found != state->slots.end()
-			&& found->second->active.load(std::memory_order_acquire);
-	} catch (...) { return false; }
-}
-
-void Deliver(const std::shared_ptr<WorkbenchLayoutSubscriptionState>& state,
-	const WorkbenchLayoutChangeBatch& batch)
-{
-	std::vector<std::shared_ptr<SubscriptionSlot>> listeners;
-	{
-		std::scoped_lock lock(state->mutex);
-		if (state->closed) return;
-		listeners.reserve(state->slots.size());
-		for (const auto& [id, slot] : state->slots) { (void)id; listeners.push_back(slot); }
-	}
-	for (const auto& listener : listeners) {
-		if (!listener->active.load(std::memory_order_acquire)) continue;
-		try { listener->callback(batch); } catch (...) { /* Observer failures are isolated. */ }
-	}
-}
 
 [[nodiscard]] std::string FingerprintPrefix(std::string_view operation, const WorkbenchLayoutOperationMetadata& metadata)
 {
@@ -367,9 +362,9 @@ void AppendTransactionChange(std::string& output, const WorkbenchLayoutTransacti
 			AppendUnsigned(output, static_cast<std::uint8_t>(value.location));
 			AppendField(output, std::to_string(value.order));
 		} else if constexpr (std::is_same_v<TValue, WorkbenchLayoutSetFocusChange>) {
-			AppendField(output, value.focus.partId.value_or(""));
-			AppendField(output, value.focus.containerId.value_or(""));
-			AppendField(output, value.focus.viewId.value_or(""));
+			AppendField(output, value.focus.PartId().value_or(""));
+			AppendField(output, value.focus.ContainerId().value_or(""));
+			AppendField(output, value.focus.ViewId().value_or(""));
 		}
 	}, change);
 }
@@ -382,112 +377,103 @@ std::unique_ptr<WorkbenchLayoutStateService::ContributionIndex> WorkbenchLayoutS
 	if (!WorkbenchContributionRegistry::IsValidContributionSnapshot(contributions))
 		throw std::invalid_argument("invalid workbench contribution snapshot");
 	auto index = std::make_unique<ContributionIndex>();
-	for (const auto& registered : contributions.parts) index->parts.emplace(registered.descriptor.Id(),
-		ContributionIndex::Part{ .supportsVisibility = registered.descriptor.SupportsVisibility(),
-			.position = DefaultPartPosition(registered.descriptor.Id()) });
-	for (const auto& registered : contributions.viewContainers) index->containers.emplace(registered.descriptor.id,
-		ContributionIndex::Container{ .location = ToStateLocation(registered.descriptor.location),
-			.order = registered.descriptor.order, .hideIfEmpty = registered.descriptor.hideIfEmpty,
-			.supportedLocations = registered.descriptor.supportedLocations });
-	for (const auto& registered : contributions.views) index->views.emplace(registered.descriptor.id,
-		ContributionIndex::View{ .defaultContainerId = registered.descriptor.containerId,
-			.order = registered.descriptor.order, .canToggleVisibility = registered.descriptor.canToggleVisibility,
-			.canMove = registered.descriptor.canMove });
+	for (const auto& registered : contributions.Parts()) index->parts.emplace(registered.Descriptor().Id(),
+		ContributionIndex::Part{ .supportsVisibility = registered.Descriptor().SupportsVisibility(),
+			.position = DefaultPartPosition(registered.Descriptor().Id()) });
+	for (const auto& registered : contributions.ViewContainers()) index->containers.emplace(registered.Descriptor().id,
+		ContributionIndex::Container{ .location = ToStateLocation(registered.Descriptor().location),
+			.order = registered.Descriptor().order, .hideIfEmpty = registered.Descriptor().hideIfEmpty,
+			.supportedLocations = registered.Descriptor().supportedLocations });
+	for (const auto& registered : contributions.Views()) index->views.emplace(registered.Descriptor().id,
+		ContributionIndex::View{ .defaultContainerId = registered.Descriptor().containerId,
+			.order = registered.Descriptor().order, .canToggleVisibility = registered.Descriptor().canToggleVisibility,
+			.canMove = registered.Descriptor().canMove });
 	return index;
 }
 
+WorkbenchLayoutStateService::WorkbenchLayoutStateService(const WorkbenchContributionSnapshot& contributions)
+	: WorkbenchLayoutStateService(contributions, Session{}) {}
+
 WorkbenchLayoutStateService::WorkbenchLayoutStateService(const WorkbenchContributionSnapshot& contributions,
-	std::uint64_t generation, std::size_t maxCompletedOperations)
-	: m_generation(generation == 0 ? 1 : generation)
-	, m_maxCompletedOperations(std::clamp<std::size_t>(maxCompletedOperations, 1, kMaxWorkbenchLayoutCompletedOperations))
-	, m_contributionIndex(MakeContributionIndex(contributions))
-	, m_subscriptionState(std::make_shared<WorkbenchLayoutSubscriptionState>())
+	Session session)
+	: m_generation(session.generation == 0 ? 1 : session.generation)
+	, m_publication(std::make_unique<Publication>(session.maxCompletedOperations))
+	, m_model(std::make_unique<Model>(MakeContributionIndex(contributions)))
 {
-	for (const auto& [id, descriptor] : m_contributionIndex->parts) {
-		m_parts.emplace(id, WorkbenchPartState{
-			.partId = id,
-			.visible = DefaultPartVisibility(id),
-			.position = descriptor.position,
-		});
+	for (const auto& [id, descriptor] : m_model->contributionIndex->parts) {
+		m_model->parts.emplace(id, WorkbenchPartState{ id,
+			DefaultPartVisibility(id),
+			descriptor.position });
 	}
-	for (const auto& [id, descriptor] : m_contributionIndex->containers) {
-		m_containers.emplace(id, WorkbenchViewContainerState{ .containerId = id, .location = descriptor.location,
-			.order = descriptor.order, .visible = !descriptor.hideIfEmpty });
+	for (const auto& [id, descriptor] : m_model->contributionIndex->containers) {
+		m_model->containers.emplace(id, WorkbenchViewContainerState{ id, descriptor.location,
+			descriptor.order, !descriptor.hideIfEmpty });
 	}
-	for (const auto& [id, descriptor] : m_contributionIndex->views) {
-		m_views.emplace(id, WorkbenchViewState{ .viewId = id, .containerId = descriptor.defaultContainerId,
-			.order = descriptor.order, .visible = true });
-		m_viewsByContainer[descriptor.defaultContainerId].emplace(descriptor.order, id);
+	for (const auto& [id, descriptor] : m_model->contributionIndex->views) {
+		m_model->views.emplace(id, WorkbenchViewState{ id, descriptor.defaultContainerId,
+			descriptor.order, true });
+		m_model->viewsByContainer[descriptor.defaultContainerId].emplace(descriptor.order, id);
 	}
-	for (auto& [containerId, container] : m_containers) {
-		if (const auto found = m_viewsByContainer.find(containerId); found != m_viewsByContainer.end()) {
-			if (m_contributionIndex->containers.at(containerId).hideIfEmpty && !found->second.empty()) container.visible = true;
+	for (auto& [containerId, container] : m_model->containers) {
+		if (const auto found = m_model->viewsByContainer.find(containerId); found != m_model->viewsByContainer.end()) {
+			if (m_model->contributionIndex->containers.at(containerId).hideIfEmpty && !found->second.empty()) container.visible = true;
 			if (!found->second.empty()) container.activeViewId = found->second.begin()->second;
 		}
 	}
 	for (const auto location : kWorkbenchContainerLocations) {
 		std::optional<std::pair<std::int32_t, std::string>> first;
-		for (const auto& [containerId, container] : m_containers) {
+		for (const auto& [containerId, container] : m_model->containers) {
 			if (!container.visible || container.location != location) continue;
 			const auto candidate = std::pair{ container.order, containerId };
 			if (!first || candidate < *first) first = candidate;
 		}
-		if (first) ActiveContainerFor(m_activeContainers, location) = std::move(first->second);
+		if (first) m_model->activeContainers.Slot(location) = std::move(first->second);
 	}
-	m_lastStableSnapshot = SnapshotLocked();
 }
 
-WorkbenchLayoutStateService::~WorkbenchLayoutStateService()
-{
-	{
-		std::scoped_lock lock(m_subscriptionState->mutex);
-		m_subscriptionState->closed = true;
-		for (const auto& [id, slot] : m_subscriptionState->slots) { (void)id; slot->active.store(false, std::memory_order_release); }
-		m_subscriptionState->slots.clear();
-	}
-	std::scoped_lock notificationLock(m_notificationMutex);
-	m_notificationQueue.clear();
-}
+WorkbenchLayoutStateService::~WorkbenchLayoutStateService() = default;
 
-WorkbenchLayoutStateSnapshot WorkbenchLayoutStateService::SnapshotLocked() const
+WorkbenchLayoutStateSnapshot WorkbenchLayoutStateService::SnapshotOf(const Model& state) const
 {
-	WorkbenchLayoutStateSnapshot snapshot{ .generation = m_generation, .revision = m_revision,
-		.activeContainers = m_activeContainers, .panelAlignment = m_panelAlignment, .focus = m_focus };
-	snapshot.parts.reserve(m_parts.size() + m_deferredParts.size());
-	snapshot.containers.reserve(m_containers.size() + m_deferredContainers.size());
-	snapshot.views.reserve(m_views.size() + m_deferredViews.size());
-	for (const auto& [id, value] : m_parts) { (void)id; snapshot.parts.push_back(value); }
-	for (const auto& [id, value] : m_containers) { (void)id; snapshot.containers.push_back(value); }
-	for (const auto& [id, value] : m_views) { (void)id; snapshot.views.push_back(value); }
-	for (const auto& [id, value] : m_deferredParts) { (void)id; snapshot.parts.push_back(value); }
-	for (const auto& [id, value] : m_deferredContainers) { (void)id; snapshot.containers.push_back(value); }
-	for (const auto& [id, value] : m_deferredViews) { (void)id; snapshot.views.push_back(value); }
+	WorkbenchLayoutStateSnapshot snapshot(m_generation, state.revision);
+	snapshot.Selections() = state.activeContainers;
+	snapshot.SetPanelAlignment(state.panelAlignment);
+	snapshot.SetFocus(state.focus);
+	snapshot.EditParts().reserve(state.parts.size() + state.deferredParts.size());
+	snapshot.EditContainers().reserve(state.containers.size() + state.deferredContainers.size());
+	snapshot.EditViews().reserve(state.views.size() + state.deferredViews.size());
+	for (const auto& [id, value] : state.parts) { (void)id; snapshot.EditParts().push_back(value); }
+	for (const auto& [id, value] : state.containers) { (void)id; snapshot.EditContainers().push_back(value); }
+	for (const auto& [id, value] : state.views) { (void)id; snapshot.EditViews().push_back(value); }
+	for (const auto& [id, value] : state.deferredParts) { (void)id; snapshot.EditParts().push_back(value); }
+	for (const auto& [id, value] : state.deferredContainers) { (void)id; snapshot.EditContainers().push_back(value); }
+	for (const auto& [id, value] : state.deferredViews) { (void)id; snapshot.EditViews().push_back(value); }
 	return snapshot;
 }
 
 WorkbenchLayoutStateSnapshot WorkbenchLayoutStateService::Snapshot() const
 {
-	std::scoped_lock lock(m_mutex);
-	return SnapshotLocked();
+	std::scoped_lock lock(m_publication->mutex);
+	return SnapshotOf(*m_model);
 }
 
 WorkbenchLayoutStateSnapshot WorkbenchLayoutStateService::MementoSnapshot() const
 {
-	std::scoped_lock lock(m_mutex);
-	auto snapshot = SnapshotLocked();
+	std::scoped_lock lock(m_publication->mutex);
+	auto snapshot = SnapshotOf(*m_model);
 	for (const auto location : kWorkbenchContainerLocations) {
-		if (const auto& deferred = ActiveContainerFor(m_deferredActiveContainers, location)) {
-			ActiveContainerFor(snapshot.activeContainers, location) = *deferred;
+		if (const auto& deferred = m_model->deferredActiveContainers.At(location)) {
+			snapshot.activeContainers.Slot(location) = *deferred;
 		}
 	}
-	if (m_deferredFocus) snapshot.focus = *m_deferredFocus;
-	for (auto& view : snapshot.views) {
-		if (const auto deferred = m_deferredViewPlacements.find(view.viewId);
-			deferred != m_deferredViewPlacements.end()) view = deferred->second;
+	if (m_model->deferredFocus) snapshot.focus = *m_model->deferredFocus;
+	for (auto& view : snapshot.EditViews()) {
+		if (const auto deferred = m_model->deferredViewPlacements.find(view.viewId);
+			deferred != m_model->deferredViewPlacements.end()) view = deferred->second;
 	}
 	for (auto& container : snapshot.containers) {
-		if (const auto deferred = m_deferredActiveViews.find(container.containerId);
-			deferred != m_deferredActiveViews.end()) container.activeViewId = deferred->second;
+		if (const auto deferred = m_model->deferredActiveViews.find(container.containerId);
+			deferred != m_model->deferredActiveViews.end()) container.activeViewId = deferred->second;
 	}
 	return snapshot;
 }
@@ -498,7 +484,7 @@ bool WorkbenchLayoutStateService::IsValidPersistedSnapshot(const WorkbenchLayout
 		|| !IsValidPanelAlignment(persisted.panelAlignment) || !IsValidFocus(persisted.focus)) return false;
 	std::set<std::string, std::less<>> activeContainerIds;
 	for (const auto location : kWorkbenchContainerLocations) {
-		const auto& active = ActiveContainerFor(persisted.activeContainers, location);
+		const auto& active = persisted.activeContainers.At(location);
 		if (active && (!IsValidWorkbenchLayoutId(*active)
 			|| !activeContainerIds.emplace(*active).second)) return false;
 	}
@@ -529,32 +515,31 @@ bool WorkbenchLayoutStateService::IsValidPersistedSnapshot(const WorkbenchLayout
 WorkbenchLayoutHydrationResult WorkbenchLayoutStateService::HydrateInitialState(
 	const WorkbenchLayoutStateSnapshot& persisted)
 {
-	std::scoped_lock lock(m_mutex);
+	std::scoped_lock lock(m_publication->mutex);
 	if (m_initialHydrationCompleted)
-		return { .status = EWorkbenchLayoutHydrationStatus::AlreadyHydrated, .snapshot = SnapshotLocked() };
+		return { EWorkbenchLayoutHydrationStatus::AlreadyHydrated, SnapshotOf(*m_model) };
 	if (!IsValidPersistedSnapshot(persisted))
-		return { .status = EWorkbenchLayoutHydrationStatus::InvalidSnapshot, .snapshot = SnapshotLocked() };
+		return { EWorkbenchLayoutHydrationStatus::InvalidSnapshot, SnapshotOf(*m_model) };
 	for (const auto& container : persisted.containers) {
-		const auto descriptor = m_contributionIndex->containers.find(container.containerId);
-		if (descriptor != m_contributionIndex->containers.end()
+		const auto descriptor = m_model->contributionIndex->containers.find(container.containerId);
+		if (descriptor != m_model->contributionIndex->containers.end()
 			&& !descriptor->second.supportedLocations.Contains(
 				ToContributionLocation(container.location))) {
-			return { .status = EWorkbenchLayoutHydrationStatus::InvalidSnapshot,
-				.snapshot = SnapshotLocked() };
+			return { EWorkbenchLayoutHydrationStatus::InvalidSnapshot, SnapshotOf(*m_model) };
 		}
 	}
 
-	try {
-		auto nextParts = m_parts;
-		auto nextContainers = m_containers;
-		auto nextViews = m_views;
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> WorkbenchLayoutHydrationResult {
+		auto nextParts = m_model->parts;
+		auto nextContainers = m_model->containers;
+		auto nextViews = m_model->views;
 		std::map<std::string, WorkbenchPartState> deferredParts;
 		std::map<std::string, WorkbenchViewContainerState> deferredContainers;
 		std::map<std::string, WorkbenchViewState> deferredViews;
 		std::map<std::string, WorkbenchViewState> deferredViewPlacements;
 		std::map<std::string, std::string> deferredActiveViews;
 		for (const auto& part : persisted.parts) {
-			if (m_contributionIndex->parts.contains(part.partId)) nextParts.at(part.partId) = part;
+			if (m_model->contributionIndex->parts.contains(part.partId)) nextParts.at(part.partId) = part;
 			else deferredParts.emplace(part.partId, part);
 		}
 		// A memento from an older default ordering still names every container,
@@ -564,8 +549,8 @@ WorkbenchLayoutHydrationResult WorkbenchLayoutStateService::HydrateInitialState(
 		const bool trustPersistedOrder =
 			persisted.containerOrderBaseline == kWorkbenchViewContainerOrderBaseline;
 		for (const auto& container : persisted.containers) {
-			const auto descriptor = m_contributionIndex->containers.find(container.containerId);
-			if (descriptor != m_contributionIndex->containers.end()) {
+			const auto descriptor = m_model->contributionIndex->containers.find(container.containerId);
+			if (descriptor != m_model->contributionIndex->containers.end()) {
 				auto& target = nextContainers.at(container.containerId);
 				const auto order = trustPersistedOrder ? container.order : descriptor->second.order;
 				target = container;
@@ -582,7 +567,7 @@ WorkbenchLayoutHydrationResult WorkbenchLayoutStateService::HydrateInitialState(
 			// container is rebuilt from its descriptor instead.
 		}
 		for (const auto& view : persisted.views) {
-			if (m_contributionIndex->views.contains(view.viewId)) {
+			if (m_model->contributionIndex->views.contains(view.viewId)) {
 				if (nextContainers.contains(view.containerId))
 					nextViews.at(view.viewId) = view;
 				else
@@ -594,8 +579,8 @@ WorkbenchLayoutHydrationResult WorkbenchLayoutStateService::HydrateInitialState(
 		std::map<std::string, std::set<std::pair<std::int32_t, std::string>>> nextIndex;
 		for (auto& [id, view] : nextViews) {
 			if (!nextContainers.contains(view.containerId)) {
-				const auto& descriptor = m_contributionIndex->views.at(id);
-				view = { .viewId = id, .containerId = descriptor.defaultContainerId, .order = descriptor.order, .visible = true };
+				const auto& descriptor = m_model->contributionIndex->views.at(id);
+				view = { id, descriptor.defaultContainerId, descriptor.order, true };
 			}
 			nextIndex[view.containerId].emplace(view.order, id);
 		}
@@ -617,18 +602,18 @@ WorkbenchLayoutHydrationResult WorkbenchLayoutStateService::HydrateInitialState(
 		WorkbenchActiveContainerState nextActiveContainers;
 		WorkbenchActiveContainerState deferredActiveContainers;
 		for (const auto location : kWorkbenchContainerLocations) {
-			const auto& persistedActive = ActiveContainerFor(persisted.activeContainers, location);
+			const auto& persistedActive = persisted.activeContainers.At(location);
 			if (persistedActive) {
 				const auto found = nextContainers.find(*persistedActive);
 				if (found != nextContainers.end() && found->second.location == location
 					&& found->second.visible) {
-					ActiveContainerFor(nextActiveContainers, location) = *persistedActive;
+					nextActiveContainers.Slot(location) = *persistedActive;
 				} else {
-					ActiveContainerFor(deferredActiveContainers, location) = *persistedActive;
+					deferredActiveContainers.Slot(location) = *persistedActive;
 				}
 			}
-			if (!ActiveContainerFor(nextActiveContainers, location)) {
-				ActiveContainerFor(nextActiveContainers, location) =
+			if (!nextActiveContainers.At(location)) {
+				nextActiveContainers.Slot(location) =
 					FirstVisibleContainer(nextContainers, location);
 			}
 		}
@@ -638,195 +623,62 @@ WorkbenchLayoutHydrationResult WorkbenchLayoutStateService::HydrateInitialState(
 		std::optional<WorkbenchFocusState> deferredFocus;
 		if (!focusLive) deferredFocus = persisted.focus;
 
-		WorkbenchLayoutStateSnapshot nextStable{ .generation = m_generation, .revision = m_revision,
-			.activeContainers = nextActiveContainers,
-			.panelAlignment = persisted.panelAlignment, .focus = nextFocus };
-		nextStable.parts.reserve(nextParts.size() + deferredParts.size());
-		nextStable.containers.reserve(nextContainers.size() + deferredContainers.size());
-		nextStable.views.reserve(nextViews.size() + deferredViews.size());
-		for (const auto& [id, value] : nextParts) { (void)id; nextStable.parts.push_back(value); }
-		for (const auto& [id, value] : nextContainers) { (void)id; nextStable.containers.push_back(value); }
-		for (const auto& [id, value] : nextViews) { (void)id; nextStable.views.push_back(value); }
-		for (const auto& [id, value] : deferredParts) { (void)id; nextStable.parts.push_back(value); }
-		for (const auto& [id, value] : deferredContainers) { (void)id; nextStable.containers.push_back(value); }
-		for (const auto& [id, value] : deferredViews) { (void)id; nextStable.views.push_back(value); }
-		// Stage every potentially throwing copy, including the return value, before
-		// changing service members.  The commit below consists only of moves of
-		// standard-allocator containers/strings and scalar assignments.
-		auto nextLastStableDeferredFocus = deferredFocus;
-		auto nextLastStableDeferredActiveViews = deferredActiveViews;
-		auto nextLastStableDeferredViewPlacements = deferredViewPlacements;
-		auto nextLastStableDeferredActiveContainers = deferredActiveContainers;
-		WorkbenchLayoutHydrationResult succeeded{ .status = EWorkbenchLayoutHydrationStatus::Succeeded,
-			.snapshot = nextStable };
-
-		m_parts = std::move(nextParts);
-		m_containers = std::move(nextContainers);
-		m_views = std::move(nextViews);
-		m_viewsByContainer = std::move(nextIndex);
-		m_deferredParts = std::move(deferredParts);
-		m_deferredContainers = std::move(deferredContainers);
-		m_deferredViews = std::move(deferredViews);
-		m_deferredViewPlacements = std::move(deferredViewPlacements);
-		m_deferredActiveViews = std::move(deferredActiveViews);
-		m_activeContainers = std::move(nextActiveContainers);
-		m_deferredActiveContainers = std::move(deferredActiveContainers);
-		m_deferredFocus = std::move(deferredFocus);
-		m_focus = std::move(nextFocus);
-		m_panelAlignment = persisted.panelAlignment;
-		m_lastStableSnapshot = std::move(nextStable);
-		m_lastStableDeferredFocus = std::move(nextLastStableDeferredFocus);
-		m_lastStableDeferredActiveViews = std::move(nextLastStableDeferredActiveViews);
-		m_lastStableDeferredViewPlacements = std::move(nextLastStableDeferredViewPlacements);
-		m_lastStableDeferredActiveContainers = std::move(nextLastStableDeferredActiveContainers);
+		auto hydrated = std::make_unique<Model>(m_model->contributionIndex);
+		hydrated->revision = m_model->revision;
+		hydrated->parts = std::move(nextParts);
+		hydrated->containers = std::move(nextContainers);
+		hydrated->views = std::move(nextViews);
+		hydrated->viewsByContainer = std::move(nextIndex);
+		hydrated->deferredParts = std::move(deferredParts);
+		hydrated->deferredContainers = std::move(deferredContainers);
+		hydrated->deferredViews = std::move(deferredViews);
+		hydrated->deferredViewPlacements = std::move(deferredViewPlacements);
+		hydrated->deferredActiveViews = std::move(deferredActiveViews);
+		hydrated->activeContainers = std::move(nextActiveContainers);
+		hydrated->deferredActiveContainers = std::move(deferredActiveContainers);
+		hydrated->deferredFocus = std::move(deferredFocus);
+		hydrated->focus = std::move(nextFocus);
+		hydrated->panelAlignment = persisted.panelAlignment;
+		WorkbenchLayoutHydrationResult succeeded{ EWorkbenchLayoutHydrationStatus::Succeeded, SnapshotOf(*hydrated) };
+		m_model.swap(hydrated);
 		m_initialHydrationCompleted = true;
 		return succeeded;
-	} catch (...) {
-		return { .status = EWorkbenchLayoutHydrationStatus::Failed, .snapshot = SnapshotLocked() };
-	}
+	}, [&]() -> WorkbenchLayoutHydrationResult {
+		return { EWorkbenchLayoutHydrationStatus::Failed, SnapshotOf(*m_model) };
+	});
 }
 
 WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ResultLocked(EWorkbenchLayoutOperationStatus status,
-	EWorkbenchLayoutOperationReason reason) const
+	EWorkbenchLayoutOperationReason reason, std::optional<std::size_t> rejected) const
 {
-	return { .status = status, .reason = reason, .revision = m_revision, .snapshot = SnapshotLocked() };
+	return { status, reason, SnapshotOf(*m_model), rejected };
 }
 
 bool WorkbenchLayoutStateService::IsExpectedRevisionCurrentLocked(const WorkbenchLayoutOperationMetadata& operation) const noexcept
 {
-	return !operation.expectedRevision || *operation.expectedRevision == m_revision;
+	return !operation.expectedRevision || *operation.expectedRevision == m_model->revision;
 }
 
-WorkbenchLayoutOperationResult WorkbenchLayoutStateService::CheckOperationLocked(
-	const WorkbenchLayoutOperationMetadata& operation, const std::string& fingerprint, bool& handled) const
+std::optional<WorkbenchLayoutOperationResult> WorkbenchLayoutStateService::CheckOperationLocked(
+	const WorkbenchLayoutOperationMetadata& operation, const std::string& fingerprint) const
 {
-	handled = false;
-	const auto found = m_completedOperations.find(operation.operationId);
-	if (found == m_completedOperations.end()) return {};
-	handled = true;
+	const auto found = m_publication->completedOperations.find(operation.operationId);
+	if (found == m_publication->completedOperations.end()) return std::nullopt;
 	if (found->second.fingerprint == fingerprint) {
-		auto result = found->second.result;
-		result.replayed = true;
-		return result;
+		return WorkbenchLayoutOperationResult(found->second.result, true);
 	}
 	return ResultLocked(EWorkbenchLayoutOperationStatus::Conflict, EWorkbenchLayoutOperationReason::OperationIdConflict);
 }
 
 WorkbenchLayoutOperationResult WorkbenchLayoutStateService::CommitLocked(std::vector<WorkbenchLayoutChange> changes)
 {
-	if (m_revision == std::numeric_limits<std::uint64_t>::max())
+	if (m_model->revision == std::numeric_limits<std::uint64_t>::max())
 		return ResultLocked(EWorkbenchLayoutOperationStatus::Conflict, EWorkbenchLayoutOperationReason::RevisionExhausted);
-	const auto previous = m_revision;
-	++m_revision;
-	try {
-		WorkbenchLayoutChangeBatch batch{ .generation = m_generation, .baseRevision = previous, .revision = m_revision, .changes = std::move(changes) };
-		auto snapshot = SnapshotLocked();
-		auto stableSnapshot = snapshot;
-		auto stableDeferredFocus = m_deferredFocus;
-		auto stableDeferredActiveViews = m_deferredActiveViews;
-		auto stableDeferredViewPlacements = m_deferredViewPlacements;
-		auto stableDeferredActiveContainers = m_deferredActiveContainers;
-		WorkbenchLayoutOperationResult result{
-			.status = EWorkbenchLayoutOperationStatus::Succeeded,
-			.revision = m_revision,
-			.changeBatch = std::move(batch),
-			.snapshot = std::move(snapshot),
-		};
-		m_lastStableSnapshot = std::move(stableSnapshot);
-		m_lastStableDeferredFocus = std::move(stableDeferredFocus);
-		m_lastStableDeferredActiveViews = std::move(stableDeferredActiveViews);
-		m_lastStableDeferredViewPlacements = std::move(stableDeferredViewPlacements);
-		m_lastStableDeferredActiveContainers = std::move(stableDeferredActiveContainers);
-		return result;
-	} catch (...) {
-		m_revision = previous;
-		throw;
-	}
-}
-
-void WorkbenchLayoutStateService::RestoreLastStableLocked() noexcept
-{
-	try {
-		auto deferredFocus = m_lastStableDeferredFocus;
-		auto deferredActiveViews = m_lastStableDeferredActiveViews;
-		auto deferredViewPlacements = m_lastStableDeferredViewPlacements;
-		auto deferredActiveContainers = m_lastStableDeferredActiveContainers;
-		auto activeContainers = m_lastStableSnapshot.activeContainers;
-		auto focus = m_lastStableSnapshot.focus;
-		std::map<std::string, WorkbenchPartState> parts;
-		std::map<std::string, WorkbenchViewContainerState> containers;
-		std::map<std::string, WorkbenchViewState> views;
-		std::map<std::string, WorkbenchPartState> deferredParts;
-		std::map<std::string, WorkbenchViewContainerState> deferredContainers;
-		std::map<std::string, WorkbenchViewState> deferredViews;
-		std::map<std::string, std::set<std::pair<std::int32_t, std::string>>> index;
-		for (const auto& value : m_lastStableSnapshot.parts) {
-			if (m_contributionIndex->parts.contains(value.partId)) parts.emplace(value.partId, value);
-			else deferredParts.emplace(value.partId, value);
-		}
-		for (const auto& value : m_lastStableSnapshot.containers) {
-			if (m_contributionIndex->containers.contains(value.containerId)) containers.emplace(value.containerId, value);
-			else deferredContainers.emplace(value.containerId, value);
-		}
-		for (const auto& value : m_lastStableSnapshot.views) {
-			if (m_contributionIndex->views.contains(value.viewId)) {
-				views.emplace(value.viewId, value);
-				index[value.containerId].emplace(value.order, value.viewId);
-			} else deferredViews.emplace(value.viewId, value);
-		}
-		m_parts = std::move(parts);
-		m_containers = std::move(containers);
-		m_views = std::move(views);
-		m_deferredParts = std::move(deferredParts);
-		m_deferredContainers = std::move(deferredContainers);
-		m_deferredViews = std::move(deferredViews);
-		m_deferredViewPlacements = std::move(deferredViewPlacements);
-		m_deferredFocus = std::move(deferredFocus);
-		m_deferredActiveViews = std::move(deferredActiveViews);
-		m_deferredActiveContainers = std::move(deferredActiveContainers);
-		m_viewsByContainer = std::move(index);
-		m_activeContainers = std::move(activeContainers);
-		m_panelAlignment = m_lastStableSnapshot.panelAlignment;
-		m_focus = std::move(focus);
-		m_revision = m_lastStableSnapshot.revision;
-	} catch (...) {
-		// Allocation failure during recovery is unrecoverable at this boundary; do not publish a new revision.
-	}
-}
-
-void WorkbenchLayoutStateService::RememberCompletedLocked(const std::string& operationId, std::string fingerprint,
-	const WorkbenchLayoutOperationResult& result)
-{
-	if (m_completedOperations.contains(operationId)) return;
-	m_completedOperations.emplace(operationId, CompletedOperation{ .fingerprint = std::move(fingerprint), .result = result });
-	m_completedOperationOrder.push_back(operationId);
-	while (m_completedOperationOrder.size() > m_maxCompletedOperations) {
-		m_completedOperations.erase(m_completedOperationOrder.front());
-		m_completedOperationOrder.pop_front();
-	}
-}
-
-bool WorkbenchLayoutStateService::EnqueueNotification(const WorkbenchLayoutChangeBatch& batch)
-{
-	std::scoped_lock lock(m_notificationMutex);
-	m_notificationQueue.push_back(batch);
-	if (m_dispatchingNotifications) return false;
-	m_dispatchingNotifications = true;
-	return true;
-}
-
-void WorkbenchLayoutStateService::DrainNotifications()
-{
-	for (;;) {
-		WorkbenchLayoutChangeBatch batch;
-		{
-			std::scoped_lock lock(m_notificationMutex);
-			if (m_notificationQueue.empty()) { m_dispatchingNotifications = false; return; }
-			batch = std::move(m_notificationQueue.front());
-			m_notificationQueue.pop_front();
-		}
-		Deliver(m_subscriptionState, batch);
-	}
+	const auto previous = m_model->revision;
+	++m_model->revision;
+	return { EWorkbenchLayoutOperationStatus::Succeeded, EWorkbenchLayoutOperationReason::None,
+		SnapshotOf(*m_model), std::nullopt,
+		WorkbenchLayoutChangeBatch(m_generation, previous, m_model->revision, std::move(changes)) };
 }
 
 struct WorkbenchLayoutStateMutator {
@@ -834,78 +686,76 @@ struct WorkbenchLayoutStateMutator {
 	static WorkbenchLayoutOperationResult Run(WorkbenchLayoutStateService& service, const TRequest& request,
 		std::string fingerprint, TAction&& action, const bool rememberUnsupported = true)
 	{
-	std::optional<WorkbenchLayoutChangeBatch> batch;
-	WorkbenchLayoutOperationResult result;
-	bool drain = false;
-	{
-		std::scoped_lock lock(service.m_mutex);
-		if (!WorkbenchContributionRegistry::IsValidStableId(request.operation.operationId))
-			return service.ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidOperationId);
-		bool handled = false;
-		result = service.CheckOperationLocked(request.operation, fingerprint, handled);
-		if (handled) return result;
-		if (!service.IsExpectedRevisionCurrentLocked(request.operation))
-			result = service.ResultLocked(EWorkbenchLayoutOperationStatus::Conflict, EWorkbenchLayoutOperationReason::RevisionConflict);
-		else if (service.m_revision == std::numeric_limits<std::uint64_t>::max())
-			result = service.ResultLocked(EWorkbenchLayoutOperationStatus::Conflict, EWorkbenchLayoutOperationReason::RevisionExhausted);
-		else {
-			try { result = action(); } catch (...) {
-				service.RestoreLastStableLocked();
-				result = service.ResultLocked(EWorkbenchLayoutOperationStatus::Failed, EWorkbenchLayoutOperationReason::InternalFailure);
+		std::optional<WorkbenchLayoutOperationResult> result;
+		bool drain = false;
+		{
+			std::scoped_lock lock(service.m_publication->mutex);
+			const auto& operation = request.operation;
+			if (!WorkbenchContributionRegistry::IsValidStableId(operation.operationId))
+				return service.ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidOperationId);
+			if (auto replay = service.CheckOperationLocked(operation, fingerprint)) return *replay;
+
+			// The action mutates only a private candidate. A failed allocation while
+			// preparing replay or listener delivery must restore every map, including
+			// deferred identities and the registration index, without allocating.
+			std::unique_ptr<WorkbenchLayoutStateService::Model> previous;
+			const bool completed = platform::foundation::CallbackBoundary::Try([&] {
+				if (!service.IsExpectedRevisionCurrentLocked(operation)) {
+					result.emplace(service.ResultLocked(EWorkbenchLayoutOperationStatus::Conflict,
+						EWorkbenchLayoutOperationReason::RevisionConflict));
+				} else if (service.m_model->revision == std::numeric_limits<std::uint64_t>::max()) {
+					result.emplace(service.ResultLocked(EWorkbenchLayoutOperationStatus::Conflict,
+						EWorkbenchLayoutOperationReason::RevisionExhausted));
+				} else {
+					auto candidate = std::make_unique<WorkbenchLayoutStateService::Model>(*service.m_model);
+					previous = std::exchange(service.m_model, std::move(candidate));
+					result.emplace(platform::foundation::CallbackBoundary::Invoke(action, [&] {
+						service.m_model.swap(previous);
+						previous.reset();
+						return service.ResultLocked(EWorkbenchLayoutOperationStatus::Failed,
+							EWorkbenchLayoutOperationReason::InternalFailure);
+					}));
+				}
+				if (!rememberUnsupported && result->status == EWorkbenchLayoutOperationStatus::Unsupported) {
+					if (previous) service.m_model.swap(previous);
+					return;
+				}
+				WorkbenchLayoutStateService::PendingReplay pending(*service.m_publication);
+				pending.Stage(operation.operationId, std::move(fingerprint), *result);
+				if (result->changeBatch) {
+					drain = service.m_notifications.Enqueue(*result->changeBatch, [&]() noexcept { pending.Commit(); });
+				} else {
+					pending.Commit();
+				}
+			});
+			if (!completed) {
+				if (previous) service.m_model.swap(previous);
+				return service.ResultLocked(EWorkbenchLayoutOperationStatus::Failed, EWorkbenchLayoutOperationReason::InternalFailure);
 			}
 		}
-		if (rememberUnsupported || result.status != EWorkbenchLayoutOperationStatus::Unsupported)
-			service.RememberCompletedLocked(request.operation.operationId, std::move(fingerprint), result);
-		if (result.changeBatch) { batch = result.changeBatch; drain = service.EnqueueNotification(*batch); }
-	}
-	if (drain) service.DrainNotifications();
-		return result;
+		if (drain) service.m_notifications.Drain();
+		return *result;
 	}
 
 	[[nodiscard]] static std::optional<std::string> FirstVisibleView(const WorkbenchLayoutStateService& service, const std::string& containerId)
 	{
-	const auto indexed = service.m_viewsByContainer.find(containerId);
-	if (indexed == service.m_viewsByContainer.end()) return std::nullopt;
+	const auto indexed = service.m_model->viewsByContainer.find(containerId);
+	if (indexed == service.m_model->viewsByContainer.end()) return std::nullopt;
 	for (const auto& [order, id] : indexed->second) {
 		(void)order;
-		const auto view = service.m_views.find(id);
-		if (view != service.m_views.end() && view->second.visible) return id;
+		const auto view = service.m_model->views.find(id);
+		if (view != service.m_model->views.end() && view->second.visible) return id;
 	}
 		return std::nullopt;
 	}
 
-	struct TransactionShadow {
-		explicit TransactionShadow(const WorkbenchLayoutStateService& service)
-			: parts(service.m_parts)
-			, containers(service.m_containers)
-			, views(service.m_views)
-			, viewsByContainer(service.m_viewsByContainer)
-			, activeContainers(service.m_activeContainers)
-			, deferredActiveContainers(service.m_deferredActiveContainers)
-			, deferredActiveViews(service.m_deferredActiveViews)
-			, deferredFocus(service.m_deferredFocus)
-			, focus(service.m_focus)
-		{
-		}
-
-		std::map<std::string, WorkbenchPartState> parts;
-		std::map<std::string, WorkbenchViewContainerState> containers;
-		std::map<std::string, WorkbenchViewState> views;
-		std::map<std::string, std::set<std::pair<std::int32_t, std::string>>> viewsByContainer;
-		WorkbenchActiveContainerState activeContainers;
-		WorkbenchActiveContainerState deferredActiveContainers;
-		std::map<std::string, std::string> deferredActiveViews;
-		std::optional<WorkbenchFocusState> deferredFocus;
-		WorkbenchFocusState focus;
-	};
-
 	struct TransactionFailure {
-		EWorkbenchLayoutOperationStatus status = EWorkbenchLayoutOperationStatus::Failed;
-		EWorkbenchLayoutOperationReason reason = EWorkbenchLayoutOperationReason::InternalFailure;
+		const EWorkbenchLayoutOperationStatus status;
+		const EWorkbenchLayoutOperationReason reason;
 	};
 
 	[[nodiscard]] static std::optional<std::string> FirstVisibleView(
-		const TransactionShadow& shadow, const std::string& containerId)
+		const WorkbenchLayoutStateService::Model& shadow, const std::string& containerId)
 	{
 		const auto indexed = shadow.viewsByContainer.find(containerId);
 		if (indexed == shadow.viewsByContainer.end()) return std::nullopt;
@@ -918,8 +768,7 @@ struct WorkbenchLayoutStateMutator {
 	}
 
 	[[nodiscard]] static std::optional<TransactionFailure> ApplyTransactionChange(
-		const WorkbenchLayoutStateService& service,
-		TransactionShadow& shadow,
+		WorkbenchLayoutStateService::Model& shadow,
 		const WorkbenchLayoutTransactionChange& change,
 		std::vector<WorkbenchLayoutChange>& changes)
 	{
@@ -929,8 +778,8 @@ struct WorkbenchLayoutStateMutator {
 				if (!WorkbenchContributionRegistry::IsValidStableId(value.partId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				const auto descriptor = service.m_contributionIndex->parts.find(value.partId);
-				if (descriptor == service.m_contributionIndex->parts.end())
+				const auto descriptor = shadow.contributionIndex->parts.find(value.partId);
+				if (descriptor == shadow.contributionIndex->parts.end())
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownPart };
 				if (!descriptor->second.supportsVisibility)
@@ -946,12 +795,12 @@ struct WorkbenchLayoutStateMutator {
 				if (!WorkbenchContributionRegistry::IsValidStableId(value.containerId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				if (!service.m_contributionIndex->containers.contains(value.containerId))
+				if (!shadow.contributionIndex->containers.contains(value.containerId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownContainer };
 				auto& container = shadow.containers.at(value.containerId);
-				auto& active = ActiveContainerFor(shadow.activeContainers, container.location);
-				auto& deferred = ActiveContainerFor(shadow.deferredActiveContainers, container.location);
+				auto& active = shadow.activeContainers.Slot(container.location);
+				auto& deferred = shadow.deferredActiveContainers.Slot(container.location);
 				if (!container.visible) {
 					container.visible = true;
 					changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerRevealed,
@@ -967,12 +816,12 @@ struct WorkbenchLayoutStateMutator {
 				if (!WorkbenchContributionRegistry::IsValidStableId(value.containerId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				if (!service.m_contributionIndex->containers.contains(value.containerId))
+				if (!shadow.contributionIndex->containers.contains(value.containerId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownContainer };
 				auto& container = shadow.containers.at(value.containerId);
-				auto& active = ActiveContainerFor(shadow.activeContainers, container.location);
-				auto& deferred = ActiveContainerFor(shadow.deferredActiveContainers, container.location);
+				auto& active = shadow.activeContainers.Slot(container.location);
+				auto& deferred = shadow.deferredActiveContainers.Slot(container.location);
 				const bool selectedViewIsLive = container.activeViewId
 					&& shadow.views.contains(*container.activeViewId)
 					&& shadow.views.at(*container.activeViewId).containerId == value.containerId
@@ -998,8 +847,8 @@ struct WorkbenchLayoutStateMutator {
 				if (!WorkbenchContributionRegistry::IsValidStableId(value.viewId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				const auto descriptor = service.m_contributionIndex->views.find(value.viewId);
-				if (descriptor == service.m_contributionIndex->views.end())
+				const auto descriptor = shadow.contributionIndex->views.find(value.viewId);
+				if (descriptor == shadow.contributionIndex->views.end())
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownView };
 				auto& view = shadow.views.at(value.viewId);
@@ -1007,9 +856,8 @@ struct WorkbenchLayoutStateMutator {
 				if (!view.visible && !descriptor->second.canToggleVisibility)
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Unsupported,
 						EWorkbenchLayoutOperationReason::CapabilityNotSupported };
-				auto& active = ActiveContainerFor(shadow.activeContainers, container.location);
-				auto& deferredContainer = ActiveContainerFor(
-					shadow.deferredActiveContainers, container.location);
+				auto& active = shadow.activeContainers.Slot(container.location);
+				auto& deferredContainer = shadow.deferredActiveContainers.Slot(container.location);
 				const auto deferredView = shadow.deferredActiveViews.find(view.containerId);
 				const bool materializeView = deferredView != shadow.deferredActiveViews.end()
 					&& deferredView->second == value.viewId;
@@ -1036,8 +884,8 @@ struct WorkbenchLayoutStateMutator {
 				if (!WorkbenchContributionRegistry::IsValidStableId(value.viewId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				const auto descriptor = service.m_contributionIndex->views.find(value.viewId);
-				if (descriptor == service.m_contributionIndex->views.end())
+				const auto descriptor = shadow.contributionIndex->views.find(value.viewId);
+				if (descriptor == shadow.contributionIndex->views.end())
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownView };
 				if (!descriptor->second.canToggleVisibility)
@@ -1066,8 +914,8 @@ struct WorkbenchLayoutStateMutator {
 				if (!WorkbenchContributionRegistry::IsValidStableId(value.viewId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				const auto descriptor = service.m_contributionIndex->views.find(value.viewId);
-				if (descriptor == service.m_contributionIndex->views.end())
+				const auto descriptor = shadow.contributionIndex->views.find(value.viewId);
+				if (descriptor == shadow.contributionIndex->views.end())
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownView };
 				auto& view = shadow.views.at(value.viewId);
@@ -1075,8 +923,8 @@ struct WorkbenchLayoutStateMutator {
 				if (!view.visible && !descriptor->second.canToggleVisibility)
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Unsupported,
 						EWorkbenchLayoutOperationReason::CapabilityNotSupported };
-				auto& active = ActiveContainerFor(shadow.activeContainers, container.location);
-				auto& deferred = ActiveContainerFor(shadow.deferredActiveContainers, container.location);
+				auto& active = shadow.activeContainers.Slot(container.location);
+				auto& deferred = shadow.deferredActiveContainers.Slot(container.location);
 				const bool alreadyActive = active && *active == view.containerId;
 				const bool hasDeferredIntent = deferred.has_value()
 					|| shadow.deferredActiveViews.contains(view.containerId);
@@ -1098,8 +946,8 @@ struct WorkbenchLayoutStateMutator {
 					|| !IsValidLocation(value.location))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
-				const auto descriptor = service.m_contributionIndex->containers.find(value.containerId);
-				if (descriptor == service.m_contributionIndex->containers.end())
+				const auto descriptor = shadow.contributionIndex->containers.find(value.containerId);
+				if (descriptor == shadow.contributionIndex->containers.end())
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownContainer };
 				if (!descriptor->second.supportedLocations.Contains(ToContributionLocation(value.location)))
@@ -1108,7 +956,7 @@ struct WorkbenchLayoutStateMutator {
 				auto& container = shadow.containers.at(value.containerId);
 				if (container.location != value.location || container.order != value.order) {
 					const auto formerLocation = container.location;
-					const bool wasActive = ActiveContainerFor(shadow.activeContainers, formerLocation)
+					const bool wasActive = shadow.activeContainers.At(formerLocation)
 						== std::optional<std::string>{ value.containerId };
 					container.location = value.location;
 					container.order = value.order;
@@ -1116,17 +964,17 @@ struct WorkbenchLayoutStateMutator {
 						.containerId = value.containerId });
 					if (wasActive && formerLocation != value.location) {
 						const auto fallback = FirstVisibleContainer(shadow.containers, formerLocation);
-						ActiveContainerFor(shadow.activeContainers, formerLocation) = fallback;
-						ActiveContainerFor(shadow.activeContainers, value.location) = value.containerId;
-						ActiveContainerFor(shadow.deferredActiveContainers, formerLocation).reset();
-						ActiveContainerFor(shadow.deferredActiveContainers, value.location).reset();
+						shadow.activeContainers.Slot(formerLocation) = fallback;
+						shadow.activeContainers.Slot(value.location) = value.containerId;
+						shadow.deferredActiveContainers.Slot(formerLocation).reset();
+						shadow.deferredActiveContainers.Slot(value.location).reset();
 						if (fallback) changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 							.containerId = *fallback });
 						changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 							.containerId = value.containerId });
-					} else if (!ActiveContainerFor(shadow.activeContainers, value.location)
+					} else if (!shadow.activeContainers.At(value.location)
 						&& container.visible) {
-						ActiveContainerFor(shadow.activeContainers, value.location) = value.containerId;
+						shadow.activeContainers.Slot(value.location) = value.containerId;
 						changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 							.containerId = value.containerId });
 					}
@@ -1136,15 +984,15 @@ struct WorkbenchLayoutStateMutator {
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::Invalid,
 						EWorkbenchLayoutOperationReason::InvalidRequest };
 				if (value.focus.partId
-					&& !service.m_contributionIndex->parts.contains(*value.focus.partId))
+					&& !shadow.contributionIndex->parts.contains(*value.focus.partId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownPart };
 				if (value.focus.containerId
-					&& !service.m_contributionIndex->containers.contains(*value.focus.containerId))
+					&& !shadow.contributionIndex->containers.contains(*value.focus.containerId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownContainer };
 				if (value.focus.viewId
-					&& !service.m_contributionIndex->views.contains(*value.focus.viewId))
+					&& !shadow.contributionIndex->views.contains(*value.focus.viewId))
 					return TransactionFailure{ EWorkbenchLayoutOperationStatus::UnknownId,
 						EWorkbenchLayoutOperationReason::UnknownView };
 				const auto liveReason = ValidateLiveFocus(value.focus, shadow.parts,
@@ -1169,20 +1017,20 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::SetPartVisibility(co
 	auto fingerprint = FingerprintPrefix("part-visibility", request.operation); AppendField(fingerprint, request.partId); AppendField(fingerprint, request.visible ? "1" : "0");
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.partId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		const auto descriptor = m_contributionIndex->parts.find(request.partId);
-		if (descriptor == m_contributionIndex->parts.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownPart);
+		const auto descriptor = m_model->contributionIndex->parts.find(request.partId);
+		if (descriptor == m_model->contributionIndex->parts.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownPart);
 		if (!descriptor->second.supportsVisibility) return ResultLocked(EWorkbenchLayoutOperationStatus::Unsupported, EWorkbenchLayoutOperationReason::CapabilityNotSupported);
-		auto& part = m_parts.at(request.partId);
+		auto& part = m_model->parts.at(request.partId);
 		if (part.visible == request.visible) return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		part.visible = request.visible;
 		std::vector<WorkbenchLayoutChange> changes{
 			{ .kind = EWorkbenchLayoutChangeKind::PartVisibilityChanged, .partId = request.partId },
 		};
-		if (ValidateLiveFocus(m_focus, m_parts, m_containers, m_views, m_activeContainers)
+		if (ValidateLiveFocus(m_model->focus, m_model->parts, m_model->containers, m_model->views, m_model->activeContainers)
 			!= EWorkbenchLayoutOperationReason::None) {
-			m_focus = FallbackFocus(m_parts, m_containers, m_views, m_activeContainers);
+			m_model->focus = FallbackFocus(m_model->parts, m_model->containers, m_model->views, m_model->activeContainers);
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::FocusChanged,
-				.partId = m_focus.partId, .containerId = m_focus.containerId, .viewId = m_focus.viewId });
+				.partId = m_model->focus.partId, .containerId = m_model->focus.containerId, .viewId = m_model->focus.viewId });
 		}
 		return CommitLocked(std::move(changes));
 	});
@@ -1195,8 +1043,8 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::SetPartExtent(const 
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.partId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
 		if (request.committedExtentDip && (*request.committedExtentDip == 0 || *request.committedExtentDip > kMaximumWorkbenchLayoutCommittedExtentDip))
 			return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		if (!m_contributionIndex->parts.contains(request.partId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownPart);
-		auto& part = m_parts.at(request.partId);
+		if (!m_model->contributionIndex->parts.contains(request.partId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownPart);
+		auto& part = m_model->parts.at(request.partId);
 		if (part.committedExtentDip == request.committedExtentDip) return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		part.committedExtentDip = request.committedExtentDip;
 		return CommitLocked({ { .kind = EWorkbenchLayoutChangeKind::PartExtentChanged, .partId = request.partId } });
@@ -1208,10 +1056,10 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::RevealContainer(cons
 	auto fingerprint = FingerprintPrefix("reveal-container", request.operation); AppendField(fingerprint, request.containerId);
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		if (!m_contributionIndex->containers.contains(request.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
-		auto& container = m_containers.at(request.containerId);
-		auto& active = ActiveContainerFor(m_activeContainers, container.location);
-		auto& deferred = ActiveContainerFor(m_deferredActiveContainers, container.location);
+		if (!m_model->contributionIndex->containers.contains(request.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
+		auto& container = m_model->containers.at(request.containerId);
+		auto& active = m_model->activeContainers.Slot(container.location);
+		auto& deferred = m_model->deferredActiveContainers.Slot(container.location);
 		const bool reveal = !container.visible;
 		const bool activate = !active || (deferred && *deferred == request.containerId);
 		if (!reveal && !activate)
@@ -1238,20 +1086,20 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ActivateContainer(co
 	auto fingerprint = FingerprintPrefix("activate-container", request.operation); AppendField(fingerprint, request.containerId);
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		if (!m_contributionIndex->containers.contains(request.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
-		auto& container = m_containers.at(request.containerId);
-		auto& active = ActiveContainerFor(m_activeContainers, container.location);
-		auto& deferred = ActiveContainerFor(m_deferredActiveContainers, container.location);
+		if (!m_model->contributionIndex->containers.contains(request.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
+		auto& container = m_model->containers.at(request.containerId);
+		auto& active = m_model->activeContainers.Slot(container.location);
+		auto& deferred = m_model->deferredActiveContainers.Slot(container.location);
 		const bool selectedViewIsLive = container.activeViewId
-			&& m_views.contains(*container.activeViewId)
-			&& m_views.at(*container.activeViewId).containerId == request.containerId
-			&& m_views.at(*container.activeViewId).visible;
+			&& m_model->views.contains(*container.activeViewId)
+			&& m_model->views.at(*container.activeViewId).containerId == request.containerId
+			&& m_model->views.at(*container.activeViewId).visible;
 		const auto selectedView = selectedViewIsLive
 			? container.activeViewId
 			: WorkbenchLayoutStateMutator::FirstVisibleView(*this, request.containerId);
 		const bool alreadyActive = active && *active == request.containerId;
 		const bool hasDeferredIntent = deferred.has_value()
-			|| m_deferredActiveViews.contains(request.containerId);
+			|| m_model->deferredActiveViews.contains(request.containerId);
 		if (container.visible && container.activeViewId == selectedView
 			&& alreadyActive && !hasDeferredIntent) {
 			return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable,
@@ -1262,18 +1110,18 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ActivateContainer(co
 		container.activeViewId = selectedView;
 		active = request.containerId;
 		deferred.reset();
-		m_deferredActiveViews.erase(request.containerId);
+		m_model->deferredActiveViews.erase(request.containerId);
 		std::vector<WorkbenchLayoutChange> changes;
 		if (revealed) changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerRevealed,
 			.containerId = request.containerId });
 		if (!alreadyActive || !selectedViewIsLive || hasDeferredIntent)
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 				.containerId = request.containerId });
-		if (ValidateLiveFocus(m_focus, m_parts, m_containers, m_views, m_activeContainers)
+		if (ValidateLiveFocus(m_model->focus, m_model->parts, m_model->containers, m_model->views, m_model->activeContainers)
 			!= EWorkbenchLayoutOperationReason::None) {
-			m_focus = FallbackFocus(m_parts, m_containers, m_views, m_activeContainers);
+			m_model->focus = FallbackFocus(m_model->parts, m_model->containers, m_model->views, m_model->activeContainers);
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::FocusChanged,
-				.partId = m_focus.partId, .containerId = m_focus.containerId, .viewId = m_focus.viewId });
+				.partId = m_model->focus.partId, .containerId = m_model->focus.containerId, .viewId = m_model->focus.viewId });
 		}
 		return CommitLocked(std::move(changes));
 	});
@@ -1284,13 +1132,13 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::RevealView(const Rev
 	auto fingerprint = FingerprintPrefix("reveal-view", request.operation); AppendField(fingerprint, request.viewId);
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.viewId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		const auto meta = m_contributionIndex->views.find(request.viewId);
-		if (meta == m_contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
-		auto& view = m_views.at(request.viewId); auto& container = m_containers.at(view.containerId);
-		auto& active = ActiveContainerFor(m_activeContainers, container.location);
-		auto& deferredContainer = ActiveContainerFor(m_deferredActiveContainers, container.location);
-		const auto deferredView = m_deferredActiveViews.find(view.containerId);
-		const bool materializeView = deferredView != m_deferredActiveViews.end()
+		const auto meta = m_model->contributionIndex->views.find(request.viewId);
+		if (meta == m_model->contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
+		auto& view = m_model->views.at(request.viewId); auto& container = m_model->containers.at(view.containerId);
+		auto& active = m_model->activeContainers.Slot(container.location);
+		auto& deferredContainer = m_model->deferredActiveContainers.Slot(container.location);
+		const auto deferredView = m_model->deferredActiveViews.find(view.containerId);
+		const bool materializeView = deferredView != m_model->deferredActiveViews.end()
 			&& deferredView->second == request.viewId;
 		const bool materializeContainer = !active
 			|| (deferredContainer && *deferredContainer == view.containerId);
@@ -1304,7 +1152,7 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::RevealView(const Rev
 		};
 		if (materializeView) {
 			container.activeViewId = request.viewId;
-			m_deferredActiveViews.erase(deferredView);
+			m_model->deferredActiveViews.erase(deferredView);
 		}
 		if (materializeContainer) {
 			active = view.containerId;
@@ -1322,31 +1170,31 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::SetViewVisibility(co
 	auto fingerprint = FingerprintPrefix("view-visibility", request.operation); AppendField(fingerprint, request.viewId); AppendField(fingerprint, request.visible ? "1" : "0");
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.viewId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		const auto meta = m_contributionIndex->views.find(request.viewId);
-		if (meta == m_contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
+		const auto meta = m_model->contributionIndex->views.find(request.viewId);
+		if (meta == m_model->contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
 		if (!meta->second.canToggleVisibility) return ResultLocked(EWorkbenchLayoutOperationStatus::Unsupported, EWorkbenchLayoutOperationReason::CapabilityNotSupported);
-		auto& view = m_views.at(request.viewId);
+		auto& view = m_model->views.at(request.viewId);
 		if (view.visible == request.visible) return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		view.visible = request.visible;
-		auto& container = m_containers.at(view.containerId);
+		auto& container = m_model->containers.at(view.containerId);
 		if (!view.visible && container.activeViewId && *container.activeViewId == request.viewId)
 			container.activeViewId = WorkbenchLayoutStateMutator::FirstVisibleView(*this, view.containerId);
 		if (view.visible) {
-			if (const auto deferred = m_deferredActiveViews.find(view.containerId);
-				deferred != m_deferredActiveViews.end() && deferred->second == request.viewId) {
+			if (const auto deferred = m_model->deferredActiveViews.find(view.containerId);
+				deferred != m_model->deferredActiveViews.end() && deferred->second == request.viewId) {
 				container.activeViewId = request.viewId;
-				m_deferredActiveViews.erase(deferred);
+				m_model->deferredActiveViews.erase(deferred);
 			}
 		}
 		std::vector<WorkbenchLayoutChange> changes{
 			{ .kind = EWorkbenchLayoutChangeKind::ViewRevealed,
 				.containerId = view.containerId, .viewId = request.viewId },
 		};
-		if (ValidateLiveFocus(m_focus, m_parts, m_containers, m_views, m_activeContainers)
+		if (ValidateLiveFocus(m_model->focus, m_model->parts, m_model->containers, m_model->views, m_model->activeContainers)
 			!= EWorkbenchLayoutOperationReason::None) {
-			m_focus = FallbackFocus(m_parts, m_containers, m_views, m_activeContainers);
+			m_model->focus = FallbackFocus(m_model->parts, m_model->containers, m_model->views, m_model->activeContainers);
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::FocusChanged,
-				.partId = m_focus.partId, .containerId = m_focus.containerId, .viewId = m_focus.viewId });
+				.partId = m_model->focus.partId, .containerId = m_model->focus.containerId, .viewId = m_model->focus.viewId });
 		}
 		return CommitLocked(std::move(changes));
 	});
@@ -1357,14 +1205,14 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ActivateView(const A
 	auto fingerprint = FingerprintPrefix("activate-view", request.operation); AppendField(fingerprint, request.viewId);
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.viewId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		const auto meta = m_contributionIndex->views.find(request.viewId);
-		if (meta == m_contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
-		auto& view = m_views.at(request.viewId); auto& container = m_containers.at(view.containerId);
-		auto& active = ActiveContainerFor(m_activeContainers, container.location);
-		auto& deferred = ActiveContainerFor(m_deferredActiveContainers, container.location);
+		const auto meta = m_model->contributionIndex->views.find(request.viewId);
+		if (meta == m_model->contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
+		auto& view = m_model->views.at(request.viewId); auto& container = m_model->containers.at(view.containerId);
+		auto& active = m_model->activeContainers.Slot(container.location);
+		auto& deferred = m_model->deferredActiveContainers.Slot(container.location);
 		const bool alreadyActive = active && *active == view.containerId;
 		const bool hasDeferredIntent = deferred.has_value()
-			|| m_deferredActiveViews.contains(view.containerId);
+			|| m_model->deferredActiveViews.contains(view.containerId);
 		if (container.visible && view.visible && container.activeViewId
 			&& *container.activeViewId == request.viewId && alreadyActive && !hasDeferredIntent)
 			return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
@@ -1372,18 +1220,18 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ActivateView(const A
 		view.visible = true; container.visible = true; container.activeViewId = request.viewId;
 		active = view.containerId;
 		deferred.reset();
-		m_deferredActiveViews.erase(view.containerId);
+		m_model->deferredActiveViews.erase(view.containerId);
 		std::vector<WorkbenchLayoutChange> changes{
 			{ .kind = EWorkbenchLayoutChangeKind::ViewRevealed,
 				.containerId = view.containerId, .viewId = request.viewId },
 			{ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 				.containerId = view.containerId },
 		};
-		if (ValidateLiveFocus(m_focus, m_parts, m_containers, m_views, m_activeContainers)
+		if (ValidateLiveFocus(m_model->focus, m_model->parts, m_model->containers, m_model->views, m_model->activeContainers)
 			!= EWorkbenchLayoutOperationReason::None) {
-			m_focus = FallbackFocus(m_parts, m_containers, m_views, m_activeContainers);
+			m_model->focus = FallbackFocus(m_model->parts, m_model->containers, m_model->views, m_model->activeContainers);
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::FocusChanged,
-				.partId = m_focus.partId, .containerId = m_focus.containerId, .viewId = m_focus.viewId });
+				.partId = m_model->focus.partId, .containerId = m_model->focus.containerId, .viewId = m_model->focus.viewId });
 		}
 		return CommitLocked(std::move(changes));
 	});
@@ -1394,15 +1242,15 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::MoveContainer(const 
 	auto fingerprint = FingerprintPrefix("move-container", request.operation); AppendField(fingerprint, request.containerId); AppendUnsigned(fingerprint, static_cast<std::uint8_t>(request.location)); AppendField(fingerprint, std::to_string(request.order));
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.containerId) || !IsValidLocation(request.location)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		const auto descriptor = m_contributionIndex->containers.find(request.containerId);
-		if (descriptor == m_contributionIndex->containers.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
+		const auto descriptor = m_model->contributionIndex->containers.find(request.containerId);
+		if (descriptor == m_model->contributionIndex->containers.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
 		if (!descriptor->second.supportedLocations.Contains(ToContributionLocation(request.location)))
 			return ResultLocked(EWorkbenchLayoutOperationStatus::Unsupported, EWorkbenchLayoutOperationReason::CapabilityNotSupported);
-		auto& container = m_containers.at(request.containerId);
+		auto& container = m_model->containers.at(request.containerId);
 		if (container.location == request.location && container.order == request.order)
 			return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		const auto formerLocation = container.location;
-		const bool wasActive = ActiveContainerFor(m_activeContainers, formerLocation)
+		const bool wasActive = m_model->activeContainers.At(formerLocation)
 			== std::optional<std::string>{ request.containerId };
 		container.location = request.location;
 		container.order = request.order;
@@ -1410,25 +1258,25 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::MoveContainer(const 
 			{ .kind = EWorkbenchLayoutChangeKind::ContainerMoved, .containerId = request.containerId },
 		};
 		if (wasActive && formerLocation != request.location) {
-			const auto fallback = FirstVisibleContainer(m_containers, formerLocation);
-			ActiveContainerFor(m_activeContainers, formerLocation) = fallback;
-			ActiveContainerFor(m_activeContainers, request.location) = request.containerId;
-			ActiveContainerFor(m_deferredActiveContainers, formerLocation).reset();
-			ActiveContainerFor(m_deferredActiveContainers, request.location).reset();
+			const auto fallback = FirstVisibleContainer(m_model->containers, formerLocation);
+			m_model->activeContainers.Slot(formerLocation) = fallback;
+			m_model->activeContainers.Slot(request.location) = request.containerId;
+			m_model->deferredActiveContainers.Slot(formerLocation).reset();
+			m_model->deferredActiveContainers.Slot(request.location).reset();
 			if (fallback) changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 				.containerId = *fallback });
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 				.containerId = request.containerId });
-		} else if (!ActiveContainerFor(m_activeContainers, request.location) && container.visible) {
-			ActiveContainerFor(m_activeContainers, request.location) = request.containerId;
+		} else if (!m_model->activeContainers.At(request.location) && container.visible) {
+			m_model->activeContainers.Slot(request.location) = request.containerId;
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::ContainerActivated,
 				.containerId = request.containerId });
 		}
-		if (ValidateLiveFocus(m_focus, m_parts, m_containers, m_views, m_activeContainers)
+		if (ValidateLiveFocus(m_model->focus, m_model->parts, m_model->containers, m_model->views, m_model->activeContainers)
 			!= EWorkbenchLayoutOperationReason::None) {
-			m_focus = FallbackFocus(m_parts, m_containers, m_views, m_activeContainers);
+			m_model->focus = FallbackFocus(m_model->parts, m_model->containers, m_model->views, m_model->activeContainers);
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::FocusChanged,
-				.partId = m_focus.partId, .containerId = m_focus.containerId, .viewId = m_focus.viewId });
+				.partId = m_model->focus.partId, .containerId = m_model->focus.containerId, .viewId = m_model->focus.viewId });
 		}
 		return CommitLocked(std::move(changes));
 	}, false);
@@ -1439,30 +1287,30 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::MoveView(const MoveW
 	auto fingerprint = FingerprintPrefix("move-view", request.operation); AppendField(fingerprint, request.viewId); AppendField(fingerprint, request.targetContainerId); AppendField(fingerprint, std::to_string(request.order));
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.viewId) || !WorkbenchContributionRegistry::IsValidStableId(request.targetContainerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		const auto meta = m_contributionIndex->views.find(request.viewId);
-		if (meta == m_contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
-		if (!m_contributionIndex->containers.contains(request.targetContainerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
+		const auto meta = m_model->contributionIndex->views.find(request.viewId);
+		if (meta == m_model->contributionIndex->views.end()) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
+		if (!m_model->contributionIndex->containers.contains(request.targetContainerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
 		if (!meta->second.canMove) return ResultLocked(EWorkbenchLayoutOperationStatus::Unsupported, EWorkbenchLayoutOperationReason::CapabilityNotSupported);
-		auto& view = m_views.at(request.viewId);
+		auto& view = m_model->views.at(request.viewId);
 		if (view.containerId == request.targetContainerId && view.order == request.order) return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		const auto formerContainer = view.containerId;
-		m_viewsByContainer.at(formerContainer).erase({ view.order, request.viewId });
-		m_viewsByContainer[request.targetContainerId].emplace(request.order, request.viewId);
+		m_model->viewsByContainer.at(formerContainer).erase({ view.order, request.viewId });
+		m_model->viewsByContainer[request.targetContainerId].emplace(request.order, request.viewId);
 		view.containerId = request.targetContainerId; view.order = request.order;
-		m_deferredViewPlacements.erase(request.viewId);
-		auto& prior = m_containers.at(formerContainer);
+		m_model->deferredViewPlacements.erase(request.viewId);
+		auto& prior = m_model->containers.at(formerContainer);
 		if (prior.activeViewId && *prior.activeViewId == request.viewId) prior.activeViewId = WorkbenchLayoutStateMutator::FirstVisibleView(*this, formerContainer);
-		auto& target = m_containers.at(request.targetContainerId);
+		auto& target = m_model->containers.at(request.targetContainerId);
 		if (!target.activeViewId && view.visible) target.activeViewId = request.viewId;
 		std::vector<WorkbenchLayoutChange> changes{
 			{ .kind = EWorkbenchLayoutChangeKind::ViewMoved,
 				.containerId = request.targetContainerId, .viewId = request.viewId },
 		};
-		if (ValidateLiveFocus(m_focus, m_parts, m_containers, m_views, m_activeContainers)
+		if (ValidateLiveFocus(m_model->focus, m_model->parts, m_model->containers, m_model->views, m_model->activeContainers)
 			!= EWorkbenchLayoutOperationReason::None) {
-			m_focus = FallbackFocus(m_parts, m_containers, m_views, m_activeContainers);
+			m_model->focus = FallbackFocus(m_model->parts, m_model->containers, m_model->views, m_model->activeContainers);
 			changes.push_back({ .kind = EWorkbenchLayoutChangeKind::FocusChanged,
-				.partId = m_focus.partId, .containerId = m_focus.containerId, .viewId = m_focus.viewId });
+				.partId = m_model->focus.partId, .containerId = m_model->focus.containerId, .viewId = m_model->focus.viewId });
 		}
 		return CommitLocked(std::move(changes));
 	});
@@ -1473,21 +1321,21 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::SetFocus(const SetWo
 	auto fingerprint = FingerprintPrefix("focus", request.operation); AppendField(fingerprint, request.focus.partId.value_or("")); AppendField(fingerprint, request.focus.containerId.value_or("")); AppendField(fingerprint, request.focus.viewId.value_or(""));
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!IsValidFocus(request.focus)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		if (request.focus.partId && !m_contributionIndex->parts.contains(*request.focus.partId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownPart);
-		if (request.focus.containerId && !m_contributionIndex->containers.contains(*request.focus.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
-		if (request.focus.viewId && !m_contributionIndex->views.contains(*request.focus.viewId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
-		const auto liveReason = ValidateLiveFocus(request.focus, m_parts, m_containers, m_views,
-			m_activeContainers);
+		if (request.focus.partId && !m_model->contributionIndex->parts.contains(*request.focus.partId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownPart);
+		if (request.focus.containerId && !m_model->contributionIndex->containers.contains(*request.focus.containerId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownContainer);
+		if (request.focus.viewId && !m_model->contributionIndex->views.contains(*request.focus.viewId)) return ResultLocked(EWorkbenchLayoutOperationStatus::UnknownId, EWorkbenchLayoutOperationReason::UnknownView);
+		const auto liveReason = ValidateLiveFocus(request.focus, m_model->parts, m_model->containers, m_model->views,
+			m_model->activeContainers);
 		if (liveReason != EWorkbenchLayoutOperationReason::None)
 			return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, liveReason);
-		if (m_focus.partId == request.focus.partId
-			&& m_focus.containerId == request.focus.containerId
-			&& m_focus.viewId == request.focus.viewId && !m_deferredFocus) {
+		if (m_model->focus.partId == request.focus.partId
+			&& m_model->focus.containerId == request.focus.containerId
+			&& m_model->focus.viewId == request.focus.viewId && !m_model->deferredFocus) {
 			return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable,
 				EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		}
-		m_focus = request.focus;
-		m_deferredFocus.reset();
+		m_model->focus = request.focus;
+		m_model->deferredFocus.reset();
 		return CommitLocked({ { .kind = EWorkbenchLayoutChangeKind::FocusChanged, .partId = request.focus.partId, .containerId = request.focus.containerId, .viewId = request.focus.viewId } });
 	});
 }
@@ -1497,8 +1345,8 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::SetPanelAlignment(co
 	auto fingerprint = FingerprintPrefix("panel-alignment", request.operation); AppendUnsigned(fingerprint, static_cast<std::uint8_t>(request.alignment));
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
 		if (!IsValidPanelAlignment(request.alignment)) return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid, EWorkbenchLayoutOperationReason::InvalidRequest);
-		if (m_panelAlignment == request.alignment) return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
-		m_panelAlignment = request.alignment;
+		if (m_model->panelAlignment == request.alignment) return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
+		m_model->panelAlignment = request.alignment;
 		return CommitLocked({ { .kind = EWorkbenchLayoutChangeKind::Reconciled } });
 	});
 }
@@ -1506,10 +1354,10 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::SetPanelAlignment(co
 WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ApplyTransaction(
 	const ApplyWorkbenchLayoutTransactionRequest& request)
 {
-	WorkbenchLayoutOperationResult result;
+	std::optional<WorkbenchLayoutOperationResult> result;
 	bool drain = false;
 	{
-		std::scoped_lock lock(m_mutex);
+		std::scoped_lock lock(m_publication->mutex);
 		if (!WorkbenchContributionRegistry::IsValidStableId(request.operation.operationId))
 			return ResultLocked(EWorkbenchLayoutOperationStatus::Invalid,
 				EWorkbenchLayoutOperationReason::InvalidOperationId);
@@ -1520,38 +1368,33 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ApplyTransaction(
 		}
 
 		std::optional<std::size_t> applyingIndex;
-		try {
+		result.emplace(platform::foundation::CallbackBoundary::Invoke([&]() -> WorkbenchLayoutOperationResult {
 			auto fingerprint = FingerprintPrefix("layout-transaction", request.operation);
 			AppendUnsigned(fingerprint, request.changes.size());
 			for (const auto& change : request.changes) AppendTransactionChange(fingerprint, change);
 
-			bool handled = false;
-			result = CheckOperationLocked(request.operation, fingerprint, handled);
-			if (handled) return result;
+			if (auto replay = CheckOperationLocked(request.operation, fingerprint)) return *replay;
 			if (!IsExpectedRevisionCurrentLocked(request.operation))
 				return ResultLocked(EWorkbenchLayoutOperationStatus::Conflict,
 					EWorkbenchLayoutOperationReason::RevisionConflict);
-			if (m_revision == std::numeric_limits<std::uint64_t>::max())
+			if (m_model->revision == std::numeric_limits<std::uint64_t>::max())
 				return ResultLocked(EWorkbenchLayoutOperationStatus::Conflict,
 					EWorkbenchLayoutOperationReason::RevisionExhausted);
 
-			WorkbenchLayoutStateMutator::TransactionShadow shadow(*this);
+			auto next = std::make_unique<Model>(*m_model);
+			auto& shadow = *next;
 			std::vector<WorkbenchLayoutChange> changes;
 			changes.reserve(request.changes.size() * 2U + 1U);
 			for (std::size_t index = 0; index < request.changes.size(); ++index) {
 				applyingIndex = index;
 				if (m_transactionChangeHookForTesting
 					&& !m_transactionChangeHookForTesting(index)) {
-					auto failed = ResultLocked(EWorkbenchLayoutOperationStatus::Failed,
-						EWorkbenchLayoutOperationReason::InjectedFailure);
-					failed.failedChangeIndex = index;
-					return failed;
+					return ResultLocked(EWorkbenchLayoutOperationStatus::Failed,
+						EWorkbenchLayoutOperationReason::InjectedFailure, index);
 				}
 				if (const auto failure = WorkbenchLayoutStateMutator::ApplyTransactionChange(
-					*this, shadow, request.changes[index], changes)) {
-					auto failed = ResultLocked(failure->status, failure->reason);
-					failed.failedChangeIndex = index;
-					return failed;
+					shadow, request.changes[index], changes)) {
+					return ResultLocked(failure->status, failure->reason, index);
 				}
 			}
 
@@ -1567,130 +1410,61 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::ApplyTransaction(
 			applyingIndex.reset();
 
 			if (changes.empty()) {
-				result = ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable,
+				const auto candidate = ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable,
 					EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
-				auto nextCompletedOperations = m_completedOperations;
-				auto nextCompletedOperationOrder = m_completedOperationOrder;
-				nextCompletedOperations.emplace(request.operation.operationId,
-					CompletedOperation{ .fingerprint = std::move(fingerprint), .result = result });
-				nextCompletedOperationOrder.push_back(request.operation.operationId);
-				while (nextCompletedOperationOrder.size() > m_maxCompletedOperations) {
-					nextCompletedOperations.erase(nextCompletedOperationOrder.front());
-					nextCompletedOperationOrder.pop_front();
-				}
-				m_completedOperations.swap(nextCompletedOperations);
-				m_completedOperationOrder.swap(nextCompletedOperationOrder);
-				return result;
+				PendingReplay pending(*m_publication);
+				pending.Stage(request.operation.operationId, std::move(fingerprint), candidate);
+				pending.Commit();
+				return candidate;
 			}
 
-			const auto baseRevision = m_revision;
+			const auto baseRevision = m_model->revision;
 			const auto nextRevision = baseRevision + 1U;
-			WorkbenchLayoutStateSnapshot nextSnapshot{
-				.generation = m_generation,
-				.revision = nextRevision,
-				.activeContainers = shadow.activeContainers,
-				.panelAlignment = m_panelAlignment,
-				.focus = shadow.focus,
-			};
-			nextSnapshot.parts.reserve(shadow.parts.size() + m_deferredParts.size());
-			nextSnapshot.containers.reserve(shadow.containers.size() + m_deferredContainers.size());
-			nextSnapshot.views.reserve(shadow.views.size() + m_deferredViews.size());
-			for (const auto& [id, value] : shadow.parts) { (void)id; nextSnapshot.parts.push_back(value); }
-			for (const auto& [id, value] : shadow.containers) { (void)id; nextSnapshot.containers.push_back(value); }
-			for (const auto& [id, value] : shadow.views) { (void)id; nextSnapshot.views.push_back(value); }
-			for (const auto& [id, value] : m_deferredParts) { (void)id; nextSnapshot.parts.push_back(value); }
-			for (const auto& [id, value] : m_deferredContainers) { (void)id; nextSnapshot.containers.push_back(value); }
-			for (const auto& [id, value] : m_deferredViews) { (void)id; nextSnapshot.views.push_back(value); }
+			shadow.revision = nextRevision;
+			WorkbenchLayoutChangeBatch batch(m_generation, baseRevision, nextRevision, std::move(changes));
+			const WorkbenchLayoutOperationResult candidate{
+				EWorkbenchLayoutOperationStatus::Succeeded, EWorkbenchLayoutOperationReason::None,
+				SnapshotOf(shadow), std::nullopt, batch };
 
-			WorkbenchLayoutChangeBatch batch{
-				.generation = m_generation,
-				.baseRevision = baseRevision,
-				.revision = nextRevision,
-				.changes = std::move(changes),
-			};
-			result = {
-				.status = EWorkbenchLayoutOperationStatus::Succeeded,
-				.revision = nextRevision,
-				.changeBatch = batch,
-				.snapshot = nextSnapshot,
-			};
-
-			// Stage replay, rollback, and notification intent before changing any live field.
-			auto nextCompletedOperations = m_completedOperations;
-			auto nextCompletedOperationOrder = m_completedOperationOrder;
-			nextCompletedOperations.emplace(request.operation.operationId,
-				CompletedOperation{ .fingerprint = std::move(fingerprint), .result = result });
-			nextCompletedOperationOrder.push_back(request.operation.operationId);
-			while (nextCompletedOperationOrder.size() > m_maxCompletedOperations) {
-				nextCompletedOperations.erase(nextCompletedOperationOrder.front());
-				nextCompletedOperationOrder.pop_front();
-			}
-			auto nextStableSnapshot = nextSnapshot;
-			auto nextStableDeferredFocus = shadow.deferredFocus;
-			auto nextStableDeferredActiveViews = shadow.deferredActiveViews;
-			auto nextStableDeferredViewPlacements = m_deferredViewPlacements;
-			auto nextStableDeferredActiveContainers = shadow.deferredActiveContainers;
-
-			std::scoped_lock notificationLock(m_notificationMutex);
-			auto nextNotificationQueue = m_notificationQueue;
-			nextNotificationQueue.push_back(batch);
-			drain = !m_dispatchingNotifications;
-
-			// All remaining operations are allocator-preserving swaps or scalar assignments.
-			m_parts.swap(shadow.parts);
-			m_containers.swap(shadow.containers);
-			m_views.swap(shadow.views);
-			m_viewsByContainer.swap(shadow.viewsByContainer);
-			std::swap(m_activeContainers, shadow.activeContainers);
-			std::swap(m_deferredActiveContainers, shadow.deferredActiveContainers);
-			m_deferredActiveViews.swap(shadow.deferredActiveViews);
-			std::swap(m_deferredFocus, shadow.deferredFocus);
-			std::swap(m_focus, shadow.focus);
-			m_revision = nextRevision;
-			std::swap(m_lastStableSnapshot, nextStableSnapshot);
-			std::swap(m_lastStableDeferredFocus, nextStableDeferredFocus);
-			m_lastStableDeferredActiveViews.swap(nextStableDeferredActiveViews);
-			m_lastStableDeferredViewPlacements.swap(nextStableDeferredViewPlacements);
-			std::swap(m_lastStableDeferredActiveContainers, nextStableDeferredActiveContainers);
-			m_completedOperations.swap(nextCompletedOperations);
-			m_completedOperationOrder.swap(nextCompletedOperationOrder);
-			m_notificationQueue.swap(nextNotificationQueue);
-			if (drain) m_dispatchingNotifications = true;
-		} catch (...) {
-			result = ResultLocked(EWorkbenchLayoutOperationStatus::Failed,
-				EWorkbenchLayoutOperationReason::InternalFailure);
-			result.failedChangeIndex = applyingIndex;
-			return result;
-		}
+			PendingReplay pending(*m_publication);
+			pending.Stage(request.operation.operationId, std::move(fingerprint), candidate);
+			drain = m_notifications.Enqueue(batch, [&]() noexcept {
+				m_model.swap(next);
+				pending.Commit();
+			});
+			return candidate;
+		}, [&] {
+			return ResultLocked(EWorkbenchLayoutOperationStatus::Failed,
+				EWorkbenchLayoutOperationReason::InternalFailure, applyingIndex);
+		}));
 	}
-	if (drain) DrainNotifications();
-	return result;
+	if (drain) m_notifications.Drain();
+	return *result;
 }
 
 WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const WorkbenchContributionSnapshot& contributions,
 	const ReconcileWorkbenchContributionsRequest& request)
 {
-	auto fingerprint = FingerprintPrefix("reconcile", request.operation); AppendUnsigned(fingerprint, contributions.revision);
+	auto fingerprint = FingerprintPrefix("reconcile", request.operation); AppendUnsigned(fingerprint, contributions.Revision());
 	return WorkbenchLayoutStateMutator::Run(*this, request, std::move(fingerprint), [&]() {
-		std::unique_ptr<ContributionIndex> next;
-		try { next = MakeContributionIndex(contributions); } catch (...) { return ResultLocked(EWorkbenchLayoutOperationStatus::Failed, EWorkbenchLayoutOperationReason::InternalFailure); }
-		auto nextParts = m_parts; auto nextContainers = m_containers; auto nextViews = m_views;
-		auto nextDeferredParts = m_deferredParts;
-		auto nextDeferredContainers = m_deferredContainers;
-		auto nextDeferredViews = m_deferredViews;
-		auto nextDeferredViewPlacements = m_deferredViewPlacements;
-		auto nextDeferredActiveViews = m_deferredActiveViews;
-		auto nextActiveContainers = m_activeContainers;
-		auto nextDeferredActiveContainers = m_deferredActiveContainers;
-		auto nextDeferredFocus = m_deferredFocus;
+		std::shared_ptr<const ContributionIndex> next = MakeContributionIndex(contributions);
+		auto nextParts = m_model->parts; auto nextContainers = m_model->containers; auto nextViews = m_model->views;
+		auto nextDeferredParts = m_model->deferredParts;
+		auto nextDeferredContainers = m_model->deferredContainers;
+		auto nextDeferredViews = m_model->deferredViews;
+		auto nextDeferredViewPlacements = m_model->deferredViewPlacements;
+		auto nextDeferredActiveViews = m_model->deferredActiveViews;
+		auto nextActiveContainers = m_model->activeContainers;
+		auto nextDeferredActiveContainers = m_model->deferredActiveContainers;
+		auto nextDeferredFocus = m_model->deferredFocus;
 		const auto partWasDisposed = [&](const std::string& id) {
-			return m_contributionIndex->parts.contains(id) && !next->parts.contains(id);
+			return m_model->contributionIndex->parts.contains(id) && !next->parts.contains(id);
 		};
 		const auto containerWasDisposed = [&](const std::string& id) {
-			return m_contributionIndex->containers.contains(id) && !next->containers.contains(id);
+			return m_model->contributionIndex->containers.contains(id) && !next->containers.contains(id);
 		};
 		const auto viewWasDisposed = [&](const std::string& id) {
-			return m_contributionIndex->views.contains(id) && !next->views.contains(id);
+			return m_model->contributionIndex->views.contains(id) && !next->views.contains(id);
 		};
 		for (auto it = nextDeferredViewPlacements.begin();
 			it != nextDeferredViewPlacements.end();) {
@@ -1700,7 +1474,7 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 				++it;
 		}
 		for (const auto location : kWorkbenchContainerLocations) {
-			auto& deferred = ActiveContainerFor(nextDeferredActiveContainers, location);
+			auto& deferred = nextDeferredActiveContainers.Slot(location);
 			if (deferred && containerWasDisposed(*deferred)) deferred.reset();
 		}
 		for (auto it = nextDeferredActiveViews.begin(); it != nextDeferredActiveViews.end();) {
@@ -1725,7 +1499,7 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 				if (const auto deferred = nextDeferredParts.find(id); deferred != nextDeferredParts.end()) {
 					nextParts.emplace(id, deferred->second);
 					nextDeferredParts.erase(deferred);
-				} else nextParts.emplace(id, WorkbenchPartState{ .partId = id, .visible = true, .position = descriptor.position });
+				} else nextParts.emplace(id, WorkbenchPartState{ id, true, descriptor.position });
 			}
 			else nextParts.at(id).position = descriptor.position;
 		}
@@ -1737,8 +1511,8 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 					nextContainers.emplace(id, deferred->second);
 					nextDeferredContainers.erase(deferred);
 				} else nextContainers.emplace(id,
-					WorkbenchViewContainerState{ .containerId = id, .location = descriptor.location,
-						.order = descriptor.order, .visible = !descriptor.hideIfEmpty });
+					WorkbenchViewContainerState{ id, descriptor.location,
+						descriptor.order, !descriptor.hideIfEmpty });
 			}
 			auto& container = nextContainers.at(id);
 			if (!descriptor.supportedLocations.Contains(
@@ -1754,7 +1528,7 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 					&& nextContainers.contains(deferred->second.containerId)) {
 					nextViews.emplace(id, deferred->second);
 					nextDeferredViews.erase(deferred);
-				} else nextViews.emplace(id, WorkbenchViewState{ .viewId = id, .containerId = descriptor.defaultContainerId, .order = descriptor.order, .visible = true });
+				} else nextViews.emplace(id, WorkbenchViewState{ id, descriptor.defaultContainerId, descriptor.order, true });
 			}
 			if (const auto placement = nextDeferredViewPlacements.find(id);
 				placement != nextDeferredViewPlacements.end()
@@ -1795,8 +1569,8 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 			}
 		}
 		for (const auto location : kWorkbenchContainerLocations) {
-			auto& active = ActiveContainerFor(nextActiveContainers, location);
-			auto& deferred = ActiveContainerFor(nextDeferredActiveContainers, location);
+			auto& active = nextActiveContainers.Slot(location);
+			auto& deferred = nextDeferredActiveContainers.Slot(location);
 			if (deferred) {
 				const auto found = nextContainers.find(*deferred);
 				if (found != nextContainers.end() && found->second.location == location
@@ -1814,7 +1588,7 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 			}
 			if (!active) active = FirstVisibleContainer(nextContainers, location);
 		}
-		WorkbenchFocusState nextFocus = m_focus;
+		WorkbenchFocusState nextFocus = m_model->focus;
 		const auto isLiveFocus = [&](const WorkbenchFocusState& focus) {
 			return ValidateLiveFocus(focus, nextParts, nextContainers, nextViews,
 				nextActiveContainers) == EWorkbenchLayoutOperationReason::None;
@@ -1826,41 +1600,34 @@ WorkbenchLayoutOperationResult WorkbenchLayoutStateService::Reconcile(const Work
 			nextFocus = *nextDeferredFocus;
 			nextDeferredFocus.reset();
 		}
-		const bool unchanged = nextParts == m_parts && nextContainers == m_containers && nextViews == m_views
-			&& nextDeferredParts == m_deferredParts && nextDeferredContainers == m_deferredContainers
-			&& nextDeferredViews == m_deferredViews
-			&& nextDeferredViewPlacements == m_deferredViewPlacements
-			&& nextDeferredActiveViews == m_deferredActiveViews
-			&& nextActiveContainers == m_activeContainers
-			&& nextDeferredActiveContainers == m_deferredActiveContainers
-			&& nextDeferredFocus == m_deferredFocus && nextFocus == m_focus;
+		const bool unchanged = nextParts == m_model->parts && nextContainers == m_model->containers && nextViews == m_model->views
+			&& nextDeferredParts == m_model->deferredParts && nextDeferredContainers == m_model->deferredContainers
+			&& nextDeferredViews == m_model->deferredViews
+			&& nextDeferredViewPlacements == m_model->deferredViewPlacements
+			&& nextDeferredActiveViews == m_model->deferredActiveViews
+			&& nextActiveContainers == m_model->activeContainers
+			&& nextDeferredActiveContainers == m_model->deferredActiveContainers
+			&& nextDeferredFocus == m_model->deferredFocus && nextFocus == m_model->focus;
 		if (unchanged) {
-			m_contributionIndex = std::move(next);
+			m_model->contributionIndex = std::move(next);
 			return ResultLocked(EWorkbenchLayoutOperationStatus::NotApplicable, EWorkbenchLayoutOperationReason::AlreadyInRequestedState);
 		}
-		m_parts = std::move(nextParts); m_containers = std::move(nextContainers); m_views = std::move(nextViews); m_viewsByContainer = std::move(nextIndex); m_focus = std::move(nextFocus);
-		m_deferredParts = std::move(nextDeferredParts); m_deferredContainers = std::move(nextDeferredContainers); m_deferredViews = std::move(nextDeferredViews);
-		m_deferredViewPlacements = std::move(nextDeferredViewPlacements);
-		m_deferredActiveViews = std::move(nextDeferredActiveViews);
-		m_activeContainers = std::move(nextActiveContainers);
-		m_deferredActiveContainers = std::move(nextDeferredActiveContainers);
-		m_deferredFocus = std::move(nextDeferredFocus);
+		m_model->parts = std::move(nextParts); m_model->containers = std::move(nextContainers); m_model->views = std::move(nextViews); m_model->viewsByContainer = std::move(nextIndex); m_model->focus = std::move(nextFocus);
+		m_model->deferredParts = std::move(nextDeferredParts); m_model->deferredContainers = std::move(nextDeferredContainers); m_model->deferredViews = std::move(nextDeferredViews);
+		m_model->deferredViewPlacements = std::move(nextDeferredViewPlacements);
+		m_model->deferredActiveViews = std::move(nextDeferredActiveViews);
+		m_model->activeContainers = std::move(nextActiveContainers);
+		m_model->deferredActiveContainers = std::move(nextDeferredActiveContainers);
+		m_model->deferredFocus = std::move(nextDeferredFocus);
 		auto result = CommitLocked({ { .kind = EWorkbenchLayoutChangeKind::Reconciled } });
-		m_contributionIndex = std::move(next);
+		m_model->contributionIndex = std::move(next);
 		return result;
 	});
 }
 
-std::unique_ptr<IWorkbenchLayoutSubscription> WorkbenchLayoutStateService::Subscribe(WorkbenchLayoutChangeCallback callback)
+std::unique_ptr<IWorkbenchLayoutSubscription> WorkbenchLayoutStateService::Observe(WorkbenchLayoutChangeCallback callback) noexcept
 {
-	if (!callback) return nullptr;
-	try {
-		std::scoped_lock lock(m_subscriptionState->mutex);
-		if (m_subscriptionState->closed || m_subscriptionState->nextId == 0) return nullptr;
-		const auto id = m_subscriptionState->nextId++;
-		m_subscriptionState->slots.emplace(id, std::make_shared<SubscriptionSlot>(std::move(callback)));
-		return std::make_unique<WorkbenchLayoutSubscription>(m_subscriptionState, id);
-	} catch (...) { return nullptr; }
+	return m_notifications.Observe(std::move(callback));
 }
 
 } // namespace workbench::layout

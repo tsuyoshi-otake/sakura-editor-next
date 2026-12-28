@@ -8,14 +8,18 @@
 
 #include <gtest/gtest.h>
 
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "debug/runtime/LocalDebugService.h"
-#include "debug/window/DebugWorkbenchTool.h"
+#include "debug/presentation/DebugWorkbenchTool.h"
 #include "env/ShareDataTestSuite.hpp"
 #include "outline/CDlgFuncList.h"
 #include "workbench/viewcontainer/CViewContainerHost.h"
 #include "workbench/viewcontainer/CViewContainerPages.h"
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -30,13 +34,75 @@ protected:
 	static void TearDownTestSuite() { TearDownShareData(); }
 };
 
-[[nodiscard]] ViewContainerPageDescriptor Descriptor(std::string id)
+[[nodiscard]] ViewContainerPageDescriptor Descriptor(std::string id,
+	ViewContainerPageFactory factory = [] { return std::unique_ptr<IViewContainerPage>{}; })
 {
-	return {
-		.containerId = std::move(id),
-		.supportedLocations = { layout::EViewContainerLocation::Sidebar },
-		.factory = [] { return std::unique_ptr<IViewContainerPage>{}; },
+	return { std::move(id), { layout::EViewContainerLocation::Sidebar }, std::move(factory) };
+}
+
+// Simulate a native registration whose captured state runs owner code on copy.
+class FactoryWithCopyHook final {
+public:
+	explicit FactoryWithCopyHook(std::function<void()>& hook) : m_hook(hook) {}
+	FactoryWithCopyHook(const FactoryWithCopyHook& other) : m_hook(other.m_hook)
+	{
+		if (auto run = std::exchange(m_hook, {})) run();
+	}
+	FactoryWithCopyHook(FactoryWithCopyHook&&) noexcept = default;
+	std::unique_ptr<IViewContainerPage> operator()() const { return {}; }
+
+private:
+	std::function<void()>& m_hook;
+};
+
+TEST_F(ContributedPageTransaction, FailedFactoryCopyCannotReenterAndInvalidateTheSourceCatalog)
+{
+	std::function<void()> hook;
+	CDlgFuncList dialog;
+	CViewContainerPages pages(dialog);
+	const auto first = Descriptor("sample.first", FactoryWithCopyHook(hook));
+	using Status = EViewContainerPageRegistrationStatus;
+	ASSERT_EQ(Status::Registered, pages.RegisterContributedPages({ first }).status);
+	auto pending = pages.PrepareContributedPages({ Descriptor("sample.pending") });
+	ASSERT_TRUE(pages.CanCommit(pending));
+	const std::array<std::string, 1> ids{ "sample.first" };
+	int calls = 0;
+	hook = [&] {
+		++calls;
+		EXPECT_FALSE(pages.RemoveContributedPages(ids));
+		EXPECT_EQ(Status::Failed, pages.RegisterContributedPages({ Descriptor("sample.nested") }).status);
+		EXPECT_FALSE(pages.CanCommit(pending));
+		throw 73;
 	};
+	auto failed = pages.PrepareContributedPages({ Descriptor("sample.outer") });
+	EXPECT_EQ(Status::Failed, failed.Status());
+	EXPECT_FALSE(pages.CanCommit(failed));
+	EXPECT_EQ(1, calls);
+	EXPECT_EQ(Status::Registered, pages.Commit(pending).status);
+	EXPECT_EQ(Status::DuplicateContainerId, pages.RegisterContributedPages({ first }).status);
+	EXPECT_EQ(Status::Registered, pages.RegisterContributedPages({ Descriptor("sample.nested"),
+		Descriptor("sample.outer") }).status);
+	EXPECT_TRUE(pages.RemoveContributedPages(ids));
+}
+
+TEST_F(ContributedPageTransaction, CloseDuringFactoryCopyRetiresPreparedAndLiveRegistrations)
+{
+	std::function<void()> hook;
+	CDlgFuncList dialog;
+	CViewContainerPages pages(dialog);
+	const auto first = Descriptor("sample.first", FactoryWithCopyHook(hook));
+	using Status = EViewContainerPageRegistrationStatus;
+	ASSERT_EQ(Status::Registered, pages.RegisterContributedPages({ first }).status);
+	auto pending = pages.PrepareContributedPages({ Descriptor("sample.pending") });
+	ASSERT_TRUE(pages.CanCommit(pending));
+	hook = [&] { pages.Close(); };
+	auto interrupted = pages.PrepareContributedPages({ Descriptor("sample.other") });
+	EXPECT_EQ(Status::Failed, interrupted.Status());
+	EXPECT_FALSE(pages.CanCommit(pending));
+	EXPECT_FALSE(pages.IsUsable());
+	EXPECT_TRUE(pages.PageIds().empty());
+	EXPECT_EQ(Status::Failed, pages.RegisterContributedPages({ Descriptor("sample.late") }).status);
+	pages.Close();
 }
 
 TEST_F(ContributedPageTransaction, CommitsOnePreparedStartupBatch)
@@ -50,12 +116,15 @@ TEST_F(ContributedPageTransaction, CommitsOnePreparedStartupBatch)
 	ASSERT_EQ(2U, prepared.PreparedCount());
 	ASSERT_TRUE(pages.CanCommit(prepared));
 	EXPECT_TRUE(pages.PageIds().empty());
-	EXPECT_EQ(EViewContainerPageRegistrationStatus::Registered,
-		pages.Commit(std::move(prepared)).status);
+	const auto first = pages.Commit(prepared);
+	EXPECT_EQ(EViewContainerPageRegistrationStatus::Registered, first.status);
+	EXPECT_EQ(2U, first.registeredCount);
 	EXPECT_TRUE(pages.PageIds().empty());
 	EXPECT_FALSE(pages.CanCommit(prepared));
-	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		pages.Commit(std::move(prepared)).status);
+	const auto replay = pages.Commit(prepared);
+	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed, replay.status);
+	EXPECT_EQ(0U, replay.registeredCount);
+	EXPECT_TRUE(pages.PageIds().empty());
 
 	auto duplicate = pages.PrepareContributedPages({ Descriptor("sample.first") });
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::DuplicateContainerId, duplicate.Status());
@@ -68,11 +137,11 @@ TEST_F(ContributedPageTransaction, RejectsStalePreparedStartupBatch)
 	auto stale = pages.PrepareContributedPages({ Descriptor("sample.stale") });
 	auto current = pages.PrepareContributedPages({ Descriptor("sample.current") });
 	ASSERT_EQ(EViewContainerPageRegistrationStatus::Registered,
-		pages.Commit(std::move(current)).status);
+		pages.Commit(current).status);
 
 	EXPECT_FALSE(pages.CanCommit(stale));
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		pages.Commit(std::move(stale)).status);
+		pages.Commit(stale).status);
 	auto staleId = pages.PrepareContributedPages({ Descriptor("sample.stale") });
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::Registered, staleId.Status());
 }
@@ -105,7 +174,7 @@ TEST_F(ContributedPageTransaction, PublishesBatchIntoCreatedRegistry)
 	EXPECT_EQ(nullptr, pages.RunAndDebug());
 	EXPECT_FALSE(pages.CanCommit(startupStale));
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		pages.Commit(std::move(startupStale)).status);
+		pages.Commit(startupStale).status);
 	EXPECT_FALSE(pages.Contains("sample.stale"));
 	auto prepared = pages.PrepareContributedPages({ Descriptor("sample.dynamic") });
 
@@ -113,7 +182,7 @@ TEST_F(ContributedPageTransaction, PublishesBatchIntoCreatedRegistry)
 	ASSERT_TRUE(pages.CanCommit(prepared));
 	EXPECT_FALSE(pages.Contains("sample.dynamic"));
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::Registered,
-		pages.Commit(std::move(prepared)).status);
+		pages.Commit(prepared).status);
 	EXPECT_TRUE(pages.Contains("sample.dynamic"));
 	const auto pageIds = pages.PageIds();
 	EXPECT_NE(pageIds.end(), std::ranges::find(pageIds, "sample.dynamic"));
@@ -175,9 +244,66 @@ TEST_F(ContributedPageTransaction, RunAndDebugRetainsOneBorrowedPageAcrossBothSi
 	EXPECT_EQ(nullptr, tool.GetHwnd());
 }
 
+TEST_F(ContributedPageTransaction, OutlineRequestsRejectReentryAndKeepTheCommittedPageAfterPreviewFailure)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> owner{ ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+		0, 0, 640, 480, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+	ASSERT_NE(nullptr, owner.get());
+	CDlgFuncList dialog;
+	auto pages = std::make_shared<CViewContainerPages>(dialog);
+	ASSERT_TRUE(pages->Create(owner.get()));
+	pages->SetOutlineExpanded(false);
+	enum class Action { Reject, Throw, Accept, Close };
+	Action action = Action::Reject;
+	int requests = 0;
+	int reveals = 0;
+	CViewContainerHost primary(pages, std::string(layout::ids::part::Sidebar),
+		[&](bool expanded) {
+			++requests;
+			if (action == Action::Throw) throw Action::Throw;
+			if (action == Action::Reject) return false;
+			if (action == Action::Close) primary.Close();
+			else if (requests < 5) EXPECT_FALSE(primary.RequestOutlineExpanded(expanded));
+			return true;
+		},
+		[&] {
+			++reveals;
+			throw Action::Throw;
+		});
+	ASSERT_TRUE(primary.Create(owner.get()));
+	primary.Layout(RECT{ 0, 0, 320, 480 }, 96);
+	ASSERT_EQ(EViewContainerHostPageStatus::Applied, primary.ShowPage(pageIds::Explorer));
+	EXPECT_FALSE(primary.RequestOutlineExpanded(true));
+	action = Action::Throw;
+	EXPECT_FALSE(primary.RequestOutlineExpanded(true));
+	EXPECT_FALSE(primary.IsOutlineExpanded());
+	EXPECT_EQ(0, reveals);
+
+	action = Action::Accept;
+	EXPECT_TRUE(primary.RequestOutlineExpanded(true));
+	EXPECT_TRUE(primary.IsOutlineExpanded());
+	EXPECT_EQ(3, requests);
+	EXPECT_EQ(1, reveals);
+	EXPECT_EQ(primary.GetHwnd(), pages->AttachedHost(pageIds::Explorer));
+	EXPECT_EQ(EViewContainerHostPageStatus::AlreadyApplied, primary.ShowPage(primary.ActivePage()));
+	EXPECT_EQ(EViewContainerHostPageStatus::UnknownContainer, primary.ShowPage("unknown.view"));
+	EXPECT_EQ(pageIds::Explorer, primary.ActivePage());
+
+	action = Action::Close;
+	EXPECT_FALSE(primary.RequestOutlineExpanded(false));
+	EXPECT_EQ(4, requests);
+	EXPECT_TRUE(pages->IsOutlineExpanded());
+	EXPECT_EQ(EViewContainerHostCloseStatus::Closed, primary.CloseStatus());
+	EXPECT_TRUE(primary.ActivePage().empty());
+	EXPECT_EQ(nullptr, pages->AttachedHost(pageIds::Explorer));
+	EXPECT_FALSE(primary.RequestOutlineExpanded(false));
+	EXPECT_EQ(4, requests);
+	pages->Close();
+}
+
 TEST_F(ContributedPageTransaction, EmptyOutlinePagePaintsTheSelectedSideBarColor)
 {
-	const HWND ownerHandle = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+	const auto ownerHandle = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
 		0, 0, 320, 240, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	using WindowOwner = std::unique_ptr<std::remove_pointer_t<decltype(ownerHandle)>,
 		decltype(&::DestroyWindow)>;
@@ -187,8 +313,8 @@ TEST_F(ContributedPageTransaction, EmptyOutlinePagePaintsTheSelectedSideBarColor
 	CViewContainerPages pages(dialog);
 	ASSERT_TRUE(pages.Create(owner.get()));
 
-	HWND explorerPage = nullptr;
-	for (HWND window = ::FindWindowExW(owner.get(), nullptr,
+	cxx::WindowMessage::Handle explorerPage = nullptr;
+	for (cxx::WindowMessage::Handle window = ::FindWindowExW(owner.get(), nullptr,
 		L"SakuraEditorNext.ViewContainerPage", nullptr); window != nullptr;
 		window = ::FindWindowExW(owner.get(), window,
 			L"SakuraEditorNext.ViewContainerPage", nullptr)) {
@@ -198,6 +324,7 @@ TEST_F(ContributedPageTransaction, EmptyOutlinePagePaintsTheSelectedSideBarColor
 		}
 	}
 	ASSERT_NE(nullptr, explorerPage);
+	ASSERT_EQ(owner.get(), ::GetParent(explorerPage));
 	pages.LayoutPage(pageIds::Explorer, RECT{ 0, 0, 16, 16 });
 	ASSERT_EQ(nullptr, ::FindWindowExW(explorerPage, nullptr, L"#32770", nullptr));
 
@@ -205,6 +332,8 @@ TEST_F(ContributedPageTransaction, EmptyOutlinePagePaintsTheSelectedSideBarColor
 		HDC dc{ ::CreateCompatibleDC(nullptr) };
 		HBITMAP bitmap{};
 		HGDIOBJ previous{};
+		PaintBuffer(const PaintBuffer&) = delete;
+		PaintBuffer& operator=(const PaintBuffer&) = delete;
 		PaintBuffer() {
 			BITMAPINFO info{};
 			info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -230,11 +359,11 @@ TEST_F(ContributedPageTransaction, EmptyOutlinePagePaintsTheSelectedSideBarColor
 	for (const theme::ThemeColor color : { theme::ThemeColor{ 0x29, 0x31, 0x34 },
 		theme::ThemeColor{ 0xF8, 0xF8, 0xF8 } }) {
 		theme::ThemePalette palette;
-		palette.sideBar = color;
+		palette = palette.WithColors({ { theme::ColorRole::SideBar, color } });
 		pages.SetPalette(palette);
 		ASSERT_TRUE(::PatBlt(buffer.dc, 0, 0, 16, 16, WHITENESS));
 		::SendMessageW(explorerPage, WM_PRINTCLIENT,
-			reinterpret_cast<WPARAM>(buffer.dc), 0);
+			cxx::WindowMessage::ToWord(buffer.dc), 0);
 		EXPECT_EQ(color.ToColorRef(), ::GetPixel(buffer.dc, 8, 8));
 	}
 	pages.Close();

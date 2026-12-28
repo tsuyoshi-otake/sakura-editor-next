@@ -35,42 +35,24 @@ static const DWORD p_helpids[] = {
 	0, 0
 };
 
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropStatusbar::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropStatusbar::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
 
 /* メッセージ処理 */
-INT_PTR CPropStatusbar::DispatchEvent(
-    HWND		hwndDlg,	// handle to dialog box
-    UINT		uMsg,		// message
-    [[maybe_unused]] WPARAM		wParam,		// first message parameter
-    LPARAM		lParam 		// second message parameter
-)
+INT_PTR CPropStatusbar::DispatchEvent(const Event& event)
 {
-	NMHDR*		pNMHDR;
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		return TRUE;
 	case WM_COMMAND:
 		break;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 		switch( pNMHDR->code ){
 		case PSN_HELP:
 			OnHelp( hwndDlg, IDD_PROP_STATUSBAR );
@@ -83,7 +65,7 @@ INT_PTR CPropStatusbar::DispatchEvent(
 			return TRUE;
 
 		case PSN_SETACTIVE: //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
-			m_nPageNum = ID_PROPCOM_PAGENUM_STATUSBAR;
+			ActivatePage(ID_PROPCOM_PAGENUM_STATUSBAR);
 			return TRUE;
 		default:
 			break;
@@ -92,20 +74,8 @@ INT_PTR CPropStatusbar::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -114,7 +84,7 @@ INT_PTR CPropStatusbar::DispatchEvent(
 }
 
 /* ダイアログデータの設定 */
-void CPropStatusbar::SetData( HWND hwndDlg )
+void CPropStatusbar::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	// 示文字コードの指定
 	// SJISで文字コード値をUnicodeで出力する
@@ -135,7 +105,7 @@ void CPropStatusbar::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 */
-int CPropStatusbar::GetData( HWND hwndDlg )
+int CPropStatusbar::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	// 示文字コードの指定
 	// SJISで文字コード値をUnicodeで出力する

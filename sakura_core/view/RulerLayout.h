@@ -10,12 +10,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace view::ruler {
 
 struct MajorLabelPosition {
-	int x = 0;
-	int y = 0;
+	const int x;
+	const int y;
 };
 
 [[nodiscard]] constexpr int ScaleDip(int dip, unsigned int dpi) noexcept
@@ -30,8 +31,9 @@ struct MajorLabelPosition {
 [[nodiscard]] constexpr MajorLabelPosition CalculateMajorLabelPosition(
 	int tickX, int textAreaLeft, unsigned int dpi) noexcept
 {
-	const int inset = ScaleDip(4, dpi);
-	return { (std::max)(tickX + inset, textAreaLeft + inset), 0 };
+	const auto start = static_cast<std::int64_t>((std::max)(tickX, textAreaLeft));
+	const auto left = start + ScaleDip(4, dpi);
+	return { static_cast<int>((std::min<std::int64_t>)(left, (std::numeric_limits<int>::max)())), 0 };
 }
 
 } // namespace view::ruler

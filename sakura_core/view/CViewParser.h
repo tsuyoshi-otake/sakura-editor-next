@@ -15,7 +15,7 @@ class CNativeW;
 //!品詞解析クラス
 class CViewParser{
 public:
-	CViewParser(const CEditView* pEditView) : m_pEditView(pEditView) { }
+	explicit CViewParser(const CEditView* pEditView) : m_pEditView(pEditView) { }
 	virtual ~CViewParser(){}
 
 	//! カーソル直前の単語を取得

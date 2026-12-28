@@ -17,6 +17,7 @@ add_library(sakura_terminal_tmux_core STATIC
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxCommandDispatcher.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxFormatEvaluator.cpp"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxTargetResolver.cpp"
+  "${SAKURA_REPO_ROOT}/sakura_core/terminal/contract/TerminalTargetTypes.h"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxArgumentParser.h"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxCli.h"
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxCommandDispatcher.h"
@@ -25,6 +26,7 @@ add_library(sakura_terminal_tmux_core STATIC
   "${SAKURA_REPO_ROOT}/sakura_core/terminal/tmux/TmuxTargetResolver.h"
 )
 target_include_directories(sakura_terminal_tmux_core PUBLIC "${SAKURA_REPO_ROOT}/sakura_core")
+target_include_directories(sakura_terminal_tmux_core PRIVATE "${SAKURA_REPO_ROOT}/sakura_core/include")
 target_compile_features(sakura_terminal_tmux_core PRIVATE cxx_std_20)
 target_compile_options(sakura_terminal_tmux_core PRIVATE -fpack-struct=8 -include "${SAKURA_REPO_ROOT}/src/main/modules/generated/abi/mingw-x64-release/sakura_terminal_tmux_core.h")
 target_compile_definitions(sakura_terminal_tmux_core PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX UNICODE _UNICODE)
@@ -52,6 +54,7 @@ add_library(sakura_harnessbridge STATIC
   "${SAKURA_REPO_ROOT}/sakura_core/include/sakura/harnessbridge/HarnessBridgeSecurity.h"
   "${SAKURA_REPO_ROOT}/sakura_core/include/sakura/harnessbridge/HarnessBridgeServiceHost.h"
   "${SAKURA_REPO_ROOT}/sakura_core/include/sakura/harnessbridge/HarnessBridgeTransport.h"
+  "${SAKURA_REPO_ROOT}/sakura_core/platform/harnessbridge/HarnessBridgeAuthenticationHash.h"
 )
 target_include_directories(sakura_harnessbridge PUBLIC "${SAKURA_REPO_ROOT}/sakura_core/include")
 target_include_directories(sakura_harnessbridge PRIVATE "${SAKURA_REPO_ROOT}/sakura_core")

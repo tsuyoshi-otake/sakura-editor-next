@@ -9,13 +9,20 @@
 #include "StdAfx.h"
 
 #include "workbench/scm/SourceControlService.h"
+#include "platform/foundation/ListenerRegistry.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
+#include <numeric>
 #include <limits>
 #include <utility>
 
 namespace workbench::scm {
 namespace {
+
+using platform::foundation::CallbackBoundary;
+using ScmListenerRegistry = platform::foundation::ListenerRegistry<
+	std::uint64_t, ScmServiceListener, IScmServiceSubscription>;
 
 constexpr std::size_t kMaximumStableIdBytes = 160;
 constexpr std::size_t kMaximumLabelBytes = 512;
@@ -77,47 +84,47 @@ bool IsValidStableIdValue(const std::string_view value) noexcept
 
 bool IsValidInputBox(const ScmInputBoxState& input) noexcept
 {
-	return IsValidText(input.value, kMaximumInputValueBytes) &&
-		IsValidText(input.placeholder, kMaximumLabelBytes);
+	return IsValidText(input.Value(), kMaximumInputValueBytes) &&
+		IsValidText(input.Placeholder(), kMaximumLabelBytes);
 }
 
 bool IsValidCommand(const ScmCommand& command) noexcept
 {
-	return IsValidStableIdValue(command.command) &&
-		IsValidText(command.title, kMaximumLabelBytes, false) &&
-		IsValidText(command.tooltip, kMaximumTooltipBytes) &&
-		IsValidText(command.argumentsJson, kMaximumCommandArgumentsBytes, false);
+	return IsValidStableIdValue(command.Id()) &&
+		IsValidText(command.Title(), kMaximumLabelBytes, false) &&
+		IsValidText(command.Tooltip(), kMaximumTooltipBytes) &&
+		IsValidText(command.ArgumentsJson(), kMaximumCommandArgumentsBytes, false);
 }
 
 bool IsValidResource(const ScmResourceState& resource) noexcept
 {
-	if (!IsValidText(resource.tooltip.value_or({}), kMaximumTooltipBytes)) return false;
-	if (!IsValidText(resource.lightIconPath.value_or({}), kMaximumIconPathBytes)) return false;
-	if (!IsValidText(resource.darkIconPath.value_or({}), kMaximumIconPathBytes)) return false;
-	if (!IsValidText(resource.contextValue, kMaximumContextValueBytes)) return false;
-	return !resource.command || IsValidCommand(*resource.command);
+	if (resource.Tooltip() && !IsValidText(*resource.Tooltip(), kMaximumTooltipBytes)) return false;
+	if (resource.LightIconPath() && !IsValidText(*resource.LightIconPath(), kMaximumIconPathBytes)) return false;
+	if (resource.DarkIconPath() && !IsValidText(*resource.DarkIconPath(), kMaximumIconPathBytes)) return false;
+	if (!IsValidText(resource.ContextValue(), kMaximumContextValueBytes)) return false;
+	return !resource.Command() || IsValidCommand(*resource.Command());
 }
 
 bool IsValidGroupMetadata(const ScmResourceGroupState& group) noexcept
 {
-	return IsValidStableIdValue(group.providerHandle) && IsValidStableIdValue(group.id) &&
-		IsValidText(group.label, kMaximumLabelBytes, false) &&
-		IsValidText(group.contextValue, kMaximumContextValueBytes);
+	return IsValidStableIdValue(group.ProviderHandle()) && IsValidStableIdValue(group.Id()) &&
+		IsValidText(group.Label(), kMaximumLabelBytes, false) &&
+		IsValidText(group.ContextValue(), kMaximumContextValueBytes);
 }
 
 bool IsValidProviderMetadata(const ScmProviderState& provider) noexcept
 {
-	if (!provider.owner.IsValid() || !IsValidStableIdValue(provider.handle) ||
-		!IsValidStableIdValue(provider.id) || !IsValidText(provider.label, kMaximumLabelBytes, false) ||
-		!IsValidInputBox(provider.inputBox)) {
+	if (!provider.Owner().IsValid() || !IsValidStableIdValue(provider.Handle()) ||
+		!IsValidStableIdValue(provider.Id()) || !IsValidText(provider.Label(), kMaximumLabelBytes, false) ||
+		!IsValidInputBox(provider.InputBox())) {
 		return false;
 	}
 	// `name` is optional exactly as upstream's `_name` is. When it is present it
 	// is rendered as the repository row's label, so it obeys the label bounds.
-	if (!IsValidText(provider.name, kMaximumLabelBytes)) return false;
-	if (provider.commitTemplate && !IsValidText(*provider.commitTemplate, kMaximumInputValueBytes)) return false;
-	if (provider.acceptInputCommand && !IsValidCommand(*provider.acceptInputCommand)) return false;
-	if (!std::all_of(provider.statusBarCommands.begin(), provider.statusBarCommands.end(), IsValidCommand)) return false;
+	if (!IsValidText(provider.RepositoryName(), kMaximumLabelBytes)) return false;
+	if (provider.CommitTemplate() && !IsValidText(*provider.CommitTemplate(), kMaximumInputValueBytes)) return false;
+	if (provider.AcceptInputCommand() && !IsValidCommand(*provider.AcceptInputCommand())) return false;
+	if (!std::all_of(provider.StatusBarCommands().begin(), provider.StatusBarCommands().end(), IsValidCommand)) return false;
 	return true;
 }
 
@@ -129,45 +136,52 @@ std::size_t SaturatingAdd(const std::size_t left, const std::size_t right) noexc
 
 std::size_t PayloadBytes(const ScmCommand& command) noexcept
 {
-	std::size_t total = SaturatingAdd(command.command.size(), command.title.size());
-	total = SaturatingAdd(total, command.tooltip.size());
-	return SaturatingAdd(total, command.argumentsJson.size());
+	std::size_t total = SaturatingAdd(command.Id().size(), command.Title().size());
+	total = SaturatingAdd(total, command.Tooltip().size());
+	return SaturatingAdd(total, command.ArgumentsJson().size());
 }
 
-std::size_t PayloadBytes(const ScmResourceState& resource) noexcept
+std::size_t PayloadBytes(const ScmResourceState& resource)
 {
-	std::size_t total = resource.resourceUri.ToString().size() * sizeof(wchar_t);
-	if (resource.command) total = SaturatingAdd(total, PayloadBytes(*resource.command));
-	if (resource.tooltip) total = SaturatingAdd(total, resource.tooltip->size());
-	if (resource.lightIconPath) total = SaturatingAdd(total, resource.lightIconPath->size());
-	if (resource.darkIconPath) total = SaturatingAdd(total, resource.darkIconPath->size());
-	return SaturatingAdd(total, resource.contextValue.size());
+	std::size_t total = resource.ResourceUri().ToString().size() * sizeof(wchar_t);
+	if (resource.Command()) total = SaturatingAdd(total, PayloadBytes(*resource.Command()));
+	if (resource.Tooltip()) total = SaturatingAdd(total, resource.Tooltip()->size());
+	if (resource.LightIconPath()) total = SaturatingAdd(total, resource.LightIconPath()->size());
+	if (resource.DarkIconPath()) total = SaturatingAdd(total, resource.DarkIconPath()->size());
+	return SaturatingAdd(total, resource.ContextValue().size());
 }
 
-std::size_t PayloadBytes(const ScmResourceGroupState& group) noexcept
+template<class Range>
+std::size_t AddPayloads(std::size_t initial, const Range& items)
 {
-	std::size_t total = group.providerHandle.size();
-	total = SaturatingAdd(total, group.id.size());
-	total = SaturatingAdd(total, group.label.size());
-	total = SaturatingAdd(total, group.contextValue.size());
-	for (const auto& resource : group.resources) total = SaturatingAdd(total, PayloadBytes(resource));
-	return total;
+	return std::accumulate(items.begin(), items.end(), initial, [](std::size_t total, const auto& item) {
+		return SaturatingAdd(total, PayloadBytes(item));
+	});
 }
 
-std::size_t PayloadBytes(const ScmProviderState& provider) noexcept
+std::size_t PayloadBytes(const ScmResourceGroupState& group)
 {
-	std::size_t total = provider.handle.size();
-	total = SaturatingAdd(total, provider.id.size());
-	total = SaturatingAdd(total, provider.label.size());
-	total = SaturatingAdd(total, provider.name.size());
-	total = SaturatingAdd(total, provider.inputBox.value.size());
-	total = SaturatingAdd(total, provider.inputBox.placeholder.size());
-	if (provider.rootUri) total = SaturatingAdd(total, provider.rootUri->ToString().size() * sizeof(wchar_t));
-	if (provider.commitTemplate) total = SaturatingAdd(total, provider.commitTemplate->size());
-	if (provider.acceptInputCommand) total = SaturatingAdd(total, PayloadBytes(*provider.acceptInputCommand));
-	for (const auto& command : provider.statusBarCommands) total = SaturatingAdd(total, PayloadBytes(command));
-	for (const auto& group : provider.groups) total = SaturatingAdd(total, PayloadBytes(group));
-	return total;
+	std::size_t total = group.ProviderHandle().size();
+	total = SaturatingAdd(total, group.Id().size());
+	total = SaturatingAdd(total, group.Label().size());
+	total = SaturatingAdd(total, group.ContextValue().size());
+	return AddPayloads(total, group.Resources());
+}
+
+std::size_t PayloadBytes(const ScmProviderState& provider)
+{
+	std::size_t total = provider.Handle().size();
+	total = SaturatingAdd(total, provider.Id().size());
+	total = SaturatingAdd(total, provider.Label().size());
+	total = SaturatingAdd(total, provider.RepositoryName().size());
+	total = SaturatingAdd(total, provider.InputBox().Value().size());
+	total = SaturatingAdd(total, provider.InputBox().Placeholder().size());
+	if (provider.RootUri()) total = SaturatingAdd(total, provider.RootUri()->ToString().size() * sizeof(wchar_t));
+	if (provider.CommitTemplate()) total = SaturatingAdd(total, provider.CommitTemplate()->size());
+	if (provider.AcceptInputCommand()) total = SaturatingAdd(total, PayloadBytes(*provider.AcceptInputCommand()));
+	total = AddPayloads(total, provider.StatusBarCommands());
+	return std::accumulate(provider.Groups().begin(), provider.Groups().end(), total,
+		[](std::size_t sum, const auto& group) { return SaturatingAdd(sum, PayloadBytes(group)); });
 }
 
 bool SameOwner(const ScmOwner& left, const ScmOwner& right) noexcept
@@ -178,22 +192,58 @@ bool SameOwner(const ScmOwner& left, const ScmOwner& right) noexcept
 } // namespace
 
 struct SourceControlService::Impl final {
-	struct Provider final {
+private:
+	friend class SourceControlService;
+
+	class Provider final {
+	public:
+		explicit Provider(ScmProviderState registration)
+			: state(std::move(registration)) {}
+
+		//! One copy of each group belongs to the index. Duplicates reject
+		//! the prepared registration without changing the live provider.
+		[[nodiscard]] bool IndexGroups()
+		{
+			for (auto& group : std::exchange(state.m_groups, {})) {
+				const auto id = group.Id();
+				if (!groups.emplace(id, std::move(group)).second) return false;
+			}
+			return true;
+		}
+
+		[[nodiscard]] ScmProviderState Snapshot() const
+		{
+			auto snapshot = state;
+			snapshot.m_groups.reserve(groups.size());
+			for (const auto& group : groups) snapshot.m_groups.push_back(group.second);
+			return snapshot;
+		}
+
+		[[nodiscard]] bool MatchesOwner(const ScmOwner& owner) const noexcept
+		{
+			return SameOwner(state.Owner(), owner);
+		}
+
+		[[nodiscard]] bool HasOwnerId(std::string_view id) const noexcept { return state.Owner().Id() == id; }
+
+	private:
+		friend class SourceControlService;
 		ScmProviderState state;
 		std::map<std::string, ScmResourceGroupState, std::less<>> groups;
 	};
 
-	mutable std::mutex mutex;
+	std::mutex mutex;
 	SourceControlServiceLimits limits;
 	std::map<std::string, Provider, std::less<>> providers;
 	//! Retained after disposal so a late callback from an older generation cannot resurrect state.
 	std::map<std::string, std::uint64_t, std::less<>> ownerGenerations;
 	std::optional<ScmGlobalInputState> globalInput;
-	std::map<ScmServiceSubscriptionId, ScmServiceListener> subscriptions;
-	ScmServiceSubscriptionId nextSubscriptionId{ 1 };
+	const std::shared_ptr<ScmListenerRegistry> subscriptions = std::make_shared<ScmListenerRegistry>();
+	std::uint64_t nextSubscriptionId{ 1 };
 	std::uint64_t revision{ 1 };
 	bool stopped{};
 
+public:
 	explicit Impl(SourceControlServiceLimits initialLimits)
 		: limits(std::move(initialLimits))
 	{
@@ -205,111 +255,115 @@ struct SourceControlService::Impl final {
 		if (limits.maximumSubscriptions == 0) limits.maximumSubscriptions = 1;
 	}
 
+private:
 	[[nodiscard]] ScmOperationResult Current(const EScmOperationStatus status) const noexcept
 	{
 		return { .status = status, .revision = revision };
 	}
 
-	[[nodiscard]] bool AdvanceRevisionLocked() noexcept
+	//! Stage notification strings before publication. Inserts can fail without
+	//! changing the map, replacements consume prepared state with no allocations.
+	template<class Publish>
+	[[nodiscard]] ScmOperationResult CommitLocked(ScmServiceChange& change, ScmServiceChange next,
+		Publish publish, EScmOperationStatus status = EScmOperationStatus::Succeeded)
 	{
-		if (revision == (std::numeric_limits<std::uint64_t>::max)()) return false;
-		++revision;
-		return true;
+		if (revision == (std::numeric_limits<std::uint64_t>::max)()) {
+			return Current(EScmOperationStatus::RevisionExhausted);
+		}
+		publish();
+		next.m_revision = ++revision;
+		change = std::move(next);
+		return Current(status);
 	}
 
 	[[nodiscard]] bool OwnerHasLiveStateLocked(const std::string_view ownerId) const noexcept
 	{
-		if (globalInput && globalInput->owner.ownerId == ownerId) return true;
+		if (globalInput && globalInput->Owner().Id() == ownerId) return true;
 		return std::any_of(providers.begin(), providers.end(), [ownerId](const auto& entry) {
-			return entry.second.state.owner.ownerId == ownerId;
+			return entry.second.HasOwnerId(ownerId);
 		});
 	}
 
 	[[nodiscard]] EScmOperationStatus PrepareOwnerLocked(const ScmOwner& owner) noexcept
 	{
 		if (!owner.IsValid()) return EScmOperationStatus::InvalidOwner;
-		const auto found = ownerGenerations.find(owner.ownerId);
+		const auto found = ownerGenerations.find(owner.Id());
 		if (found == ownerGenerations.end()) {
 			if (ownerGenerations.size() >= limits.maximumOwners) return EScmOperationStatus::OwnerLimitExceeded;
-			try {
-				ownerGenerations.emplace(owner.ownerId, owner.generation);
-			} catch (...) {
-				return EScmOperationStatus::OwnerLimitExceeded;
-			}
-			return EScmOperationStatus::Succeeded;
+			// The generation fence has its own admission limit and survives
+			// failed provider registrations as well as provider disposal.
+			return CallbackBoundary::Invoke([&] {
+				ownerGenerations.emplace(owner.Id(), owner.Generation());
+				return EScmOperationStatus::Succeeded;
+			}, []() noexcept { return EScmOperationStatus::OwnerLimitExceeded; });
 		}
-		if (found->second == owner.generation) return EScmOperationStatus::Succeeded;
-		if (owner.generation < found->second || OwnerHasLiveStateLocked(owner.ownerId)) {
+		if (found->second == owner.Generation()) return EScmOperationStatus::Succeeded;
+		if (owner.Generation() < found->second || OwnerHasLiveStateLocked(owner.Id())) {
 			return EScmOperationStatus::OwnerGenerationConflict;
 		}
-		found->second = owner.generation;
+		found->second = owner.Generation();
 		return EScmOperationStatus::Succeeded;
 	}
 
 	[[nodiscard]] EScmOperationStatus ValidateOwnerLocked(const ScmOwner& owner) const noexcept
 	{
 		if (!owner.IsValid()) return EScmOperationStatus::InvalidOwner;
-		const auto found = ownerGenerations.find(owner.ownerId);
+		const auto found = ownerGenerations.find(owner.Id());
 		if (found == ownerGenerations.end()) return EScmOperationStatus::InvalidOwner;
-		return found->second == owner.generation
+		return found->second == owner.Generation()
 			? EScmOperationStatus::Succeeded : EScmOperationStatus::OwnerGenerationConflict;
 	}
 
-	[[nodiscard]] bool CollectListenersLocked(std::vector<ScmServiceListener>& listeners) const noexcept
+	[[nodiscard]] ScmServiceSnapshot SnapshotLocked() const
 	{
-		try {
-			listeners.reserve(subscriptions.size());
-			for (const auto& [ignored, listener] : subscriptions) {
-				(void)ignored;
-				if (listener) listeners.push_back(listener);
+		ScmServiceSnapshot snapshot;
+		snapshot.m_revision = revision;
+		snapshot.m_stopped = stopped;
+		// Preserve the advisory prefix on allocation failure. A provider joins
+		// the snapshot only once its complete group set has been copied.
+		(void)CallbackBoundary::Try([&] {
+			snapshot.m_globalInput = globalInput;
+			snapshot.m_providers.reserve(providers.size());
+			for (const auto& entry : providers) {
+				snapshot.m_providers.push_back(entry.second.Snapshot());
 			}
-			return true;
-		} catch (...) {
-			listeners.clear();
-			return false;
+		});
+		return snapshot;
+	}
+
+	template<EScmOperationStatus failure = EScmOperationStatus::PayloadLimitExceeded, class Mutation>
+	[[nodiscard]] ScmOperationResult ApplyMutation(Mutation mutation)
+	{
+		std::vector<std::shared_ptr<const ScmServiceListener>> targets;
+		ScmServiceChange change;
+		ScmOperationResult result;
+		{
+			std::lock_guard lock(mutex);
+			if (stopped) return Current(EScmOperationStatus::Stopped);
+			result = CallbackBoundary::Invoke([&] { return mutation(change); },
+				[&]() noexcept { return Current(failure); });
+			if (!result.Succeeded() || change.Revision() == 0) return result;
+			if (!CallbackBoundary::Try([&] { targets = subscriptions->Snapshot(); })) return result;
 		}
+
+		// Each mutation owns a private delivery batch. Both copying and
+		// invoking arbitrary listener code can reenter this service. Isolate
+		// each failed copy just like a failed notification.
+		std::vector<ScmServiceListener> listeners;
+		if (!CallbackBoundary::Try([&] { listeners.reserve(targets.size()); })) return result;
+		for (const auto& target : targets) {
+			(void)CallbackBoundary::Try([&] { listeners.push_back(*target); });
+		}
+		for (const auto& listener : listeners) {
+			(void)CallbackBoundary::Try([&] { listener(change); });
+		}
+		return result;
 	}
 };
 
-namespace {
-
-void Notify(const std::vector<ScmServiceListener>& listeners, const ScmServiceChange& change) noexcept
-{
-	for (const auto& listener : listeners) {
-		try {
-			listener(change);
-		} catch (...) {
-			// Notifications are advisory. A broken projection must not undo a committed SCM mutation.
-		}
-	}
-}
-
-template <typename ImplType, typename Mutation>
-ScmOperationResult ApplyMutation(ImplType& impl, Mutation mutation)
-{
-	std::vector<ScmServiceListener> listeners;
-	ScmServiceChange change;
-	ScmOperationResult result;
-	{
-		std::lock_guard lock(impl.mutex);
-		if (impl.stopped) return impl.Current(EScmOperationStatus::Stopped);
-		result = mutation(change, listeners);
-	}
-	if (result.Succeeded() && change.revision != 0) Notify(listeners, change);
-	return result;
-}
-
-template <typename ProviderType>
-bool MatchesOwner(const ProviderType& provider, const ScmOwner& owner) noexcept
-{
-	return SameOwner(provider.state.owner, owner);
-}
-
-} // namespace
-
 bool ScmOwner::IsValid() const noexcept
 {
-	return generation != 0 && SourceControlService::IsValidStableId(ownerId);
+	return m_generation != 0 && SourceControlService::IsValidStableId(m_id);
 }
 
 SourceControlService::SourceControlService(SourceControlServiceLimits limits)
@@ -329,66 +383,53 @@ bool SourceControlService::IsValidStableId(const std::string_view value) noexcep
 
 ScmOperationResult SourceControlService::CreateProvider(const ScmCreateProviderRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
-		const auto ownerStatus = m_impl->PrepareOwnerLocked(request.provider.owner);
+	return m_impl->ApplyMutation<EScmOperationStatus::ProviderLimitExceeded>([&](ScmServiceChange& change) {
+		const auto ownerStatus = m_impl->PrepareOwnerLocked(request.provider.Owner());
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		const auto& provider = request.provider;
 		if (!IsValidProviderMetadata(provider)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
-		if (provider.groups.size() > m_impl->limits.maximumGroupsPerProvider ||
+		if (provider.Groups().size() > m_impl->limits.maximumGroupsPerProvider ||
 			PayloadBytes(provider) > m_impl->limits.maximumPayloadBytes) {
-			return m_impl->Current(provider.groups.size() > m_impl->limits.maximumGroupsPerProvider
+			return m_impl->Current(provider.Groups().size() > m_impl->limits.maximumGroupsPerProvider
 				? EScmOperationStatus::GroupLimitExceeded : EScmOperationStatus::PayloadLimitExceeded);
 		}
-		std::map<std::string, ScmResourceGroupState, std::less<>> groups;
-		for (const auto& group : provider.groups) {
-			if (!SameOwner(group.owner, provider.owner) || group.providerHandle != provider.handle ||
-				!IsValidGroupMetadata(group) || group.resources.size() > m_impl->limits.maximumResourcesPerGroup) {
+		for (const auto& group : provider.Groups()) {
+			if (!SameOwner(group.Owner(), provider.Owner()) || group.ProviderHandle() != provider.Handle() ||
+				!IsValidGroupMetadata(group) || group.Resources().size() > m_impl->limits.maximumResourcesPerGroup) {
 				return m_impl->Current(EScmOperationStatus::InvalidPayload);
 			}
-			if (PayloadBytes(group) > m_impl->limits.maximumPayloadBytes ||
-				!std::all_of(group.resources.begin(), group.resources.end(), IsValidResource)) {
-				return m_impl->Current(PayloadBytes(group) > m_impl->limits.maximumPayloadBytes
-					? EScmOperationStatus::PayloadLimitExceeded : EScmOperationStatus::InvalidResource);
+			// PayloadBytes(provider) has already included each group's entire
+			// payload under the same bound.
+			if (!std::all_of(group.Resources().begin(), group.Resources().end(), IsValidResource)) {
+				return m_impl->Current(EScmOperationStatus::InvalidResource);
 			}
-			if (!groups.emplace(group.id, group).second) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		}
-		const auto found = m_impl->providers.find(provider.handle);
-		if (found != m_impl->providers.end()) {
-			if (!MatchesOwner(found->second, provider.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
-			found->second.state = provider;
-			found->second.state.groups.clear();
-			found->second.groups = std::move(groups);
-			if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-			change = { .revision = m_impl->revision, .kind = EScmChangeKind::ProviderUpdated,
-				.providerHandle = provider.handle };
-			(void)m_impl->CollectListenersLocked(listeners);
-			return m_impl->Current(EScmOperationStatus::Replayed);
+		Impl::Provider stored(provider);
+		if (!stored.IndexGroups()) return m_impl->Current(EScmOperationStatus::InvalidPayload);
+		const auto found = m_impl->providers.find(provider.Handle());
+		const bool replacing = found != m_impl->providers.end();
+		if (replacing && !found->second.MatchesOwner(provider.Owner())) {
+			return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
 		}
-		if (m_impl->providers.size() >= m_impl->limits.maximumProviders) return m_impl->Current(EScmOperationStatus::ProviderLimitExceeded);
-		try {
-			Impl::Provider stored{ .state = provider, .groups = std::move(groups) };
-			stored.state.groups.clear();
-			m_impl->providers.emplace(provider.handle, std::move(stored));
-		} catch (...) {
+		if (!replacing && m_impl->providers.size() >= m_impl->limits.maximumProviders) {
 			return m_impl->Current(EScmOperationStatus::ProviderLimitExceeded);
 		}
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::ProviderCreated,
-			.providerHandle = provider.handle };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		return m_impl->CommitLocked(change, { replacing ? EScmChangeKind::ProviderUpdated : EScmChangeKind::ProviderCreated,
+			provider.Handle(), std::nullopt }, [&] {
+			m_impl->providers.insert_or_assign(provider.Handle(), std::move(stored));
+		}, replacing ? EScmOperationStatus::Replayed : EScmOperationStatus::Succeeded);
 	});
 }
 
 ScmOperationResult SourceControlService::UpdateProvider(const ScmUpdateProviderRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(request.owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		if (!IsValidStableIdValue(request.handle)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		const auto found = m_impl->providers.find(request.handle);
 		if (found == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::InvalidProvider);
-		if (!MatchesOwner(found->second, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		if (!found->second.MatchesOwner(request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
 		if (request.label && !IsValidText(*request.label, kMaximumLabelBytes, false)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		if (request.inputBox && !IsValidInputBox(*request.inputBox)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		if (request.commitTemplate && !IsValidText(*request.commitTemplate, kMaximumInputValueBytes)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
@@ -396,94 +437,87 @@ ScmOperationResult SourceControlService::UpdateProvider(const ScmUpdateProviderR
 		if (request.statusBarCommands && !std::all_of(request.statusBarCommands->begin(), request.statusBarCommands->end(), IsValidCommand)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		std::size_t payload{};
 		if (request.label) payload = SaturatingAdd(payload, request.label->size());
-		if (request.inputBox) payload = SaturatingAdd(payload, request.inputBox->value.size() + request.inputBox->placeholder.size());
+		if (request.inputBox) payload = SaturatingAdd(payload, request.inputBox->Value().size() + request.inputBox->Placeholder().size());
 		if (request.commitTemplate) payload = SaturatingAdd(payload, request.commitTemplate->size());
 		if (request.acceptInputCommand) payload = SaturatingAdd(payload, PayloadBytes(*request.acceptInputCommand));
-		if (request.statusBarCommands) for (const auto& command : *request.statusBarCommands) payload = SaturatingAdd(payload, PayloadBytes(command));
+		if (request.statusBarCommands) payload = AddPayloads(payload, *request.statusBarCommands);
 		if (payload > m_impl->limits.maximumPayloadBytes) return m_impl->Current(EScmOperationStatus::PayloadLimitExceeded);
-		if (request.label) found->second.state.label = *request.label;
-		if (request.inputBox) found->second.state.inputBox = *request.inputBox;
-		if (request.clearCount) found->second.state.count.reset();
-		else if (request.count) found->second.state.count = *request.count;
-		if (request.clearCommitTemplate) found->second.state.commitTemplate.reset();
-		else if (request.commitTemplate) found->second.state.commitTemplate = *request.commitTemplate;
-		if (request.clearAcceptInputCommand) found->second.state.acceptInputCommand.reset();
-		else if (request.acceptInputCommand) found->second.state.acceptInputCommand = *request.acceptInputCommand;
-		if (request.clearStatusBarCommands) found->second.state.statusBarCommands.clear();
-		else if (request.statusBarCommands) found->second.state.statusBarCommands = *request.statusBarCommands;
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::ProviderUpdated,
-			.providerHandle = request.handle };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		auto label = request.label;
+		auto inputBox = request.inputBox;
+		auto commitTemplate = request.commitTemplate;
+		auto acceptInputCommand = request.acceptInputCommand;
+		auto statusBarCommands = request.statusBarCommands;
+		return m_impl->CommitLocked(change, { EScmChangeKind::ProviderUpdated,
+			request.handle, std::nullopt }, [&] {
+			auto& state = found->second.state;
+			if (label) state.m_label = std::move(*label);
+			if (inputBox) state.m_inputBox = std::move(*inputBox);
+			if (request.clearCount) state.m_count.reset();
+			else if (request.count) state.m_count = *request.count;
+			if (request.clearCommitTemplate) state.m_commitTemplate.reset();
+			else if (commitTemplate) state.m_commitTemplate = std::move(commitTemplate);
+			if (request.clearAcceptInputCommand) state.m_acceptInputCommand.reset();
+			else if (acceptInputCommand) state.m_acceptInputCommand = std::move(acceptInputCommand);
+			if (request.clearStatusBarCommands) state.m_statusBarCommands.clear();
+			else if (statusBarCommands) state.m_statusBarCommands = std::move(*statusBarCommands);
+		});
 	});
 }
 
 ScmOperationResult SourceControlService::CreateGroup(const ScmCreateGroupRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
-		const auto ownerStatus = m_impl->PrepareOwnerLocked(request.group.owner);
+	return m_impl->ApplyMutation<EScmOperationStatus::GroupLimitExceeded>([&](ScmServiceChange& change) {
+		const auto ownerStatus = m_impl->PrepareOwnerLocked(request.group.Owner());
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		const auto& group = request.group;
-		if (!IsValidGroupMetadata(group) || group.resources.size() > m_impl->limits.maximumResourcesPerGroup ||
+		if (!IsValidGroupMetadata(group) || group.Resources().size() > m_impl->limits.maximumResourcesPerGroup ||
 			PayloadBytes(group) > m_impl->limits.maximumPayloadBytes) {
-			return m_impl->Current(group.resources.size() > m_impl->limits.maximumResourcesPerGroup
+			return m_impl->Current(group.Resources().size() > m_impl->limits.maximumResourcesPerGroup
 				? EScmOperationStatus::ResourceLimitExceeded : EScmOperationStatus::PayloadLimitExceeded);
 		}
-		const auto provider = m_impl->providers.find(group.providerHandle);
+		const auto provider = m_impl->providers.find(group.ProviderHandle());
 		if (provider == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::InvalidProvider);
-		if (!MatchesOwner(provider->second, group.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
-		if (!std::all_of(group.resources.begin(), group.resources.end(), IsValidResource)) return m_impl->Current(EScmOperationStatus::InvalidResource);
-		if (provider->second.groups.size() >= m_impl->limits.maximumGroupsPerProvider && !provider->second.groups.contains(group.id)) return m_impl->Current(EScmOperationStatus::GroupLimitExceeded);
-		const auto found = provider->second.groups.find(group.id);
-		if (found != provider->second.groups.end()) {
-			found->second = group;
-			if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-			change = { .revision = m_impl->revision, .kind = EScmChangeKind::GroupUpdated,
-				.providerHandle = group.providerHandle, .groupId = group.id };
-			(void)m_impl->CollectListenersLocked(listeners);
-			return m_impl->Current(EScmOperationStatus::Replayed);
-		}
-		try {
-			provider->second.groups.emplace(group.id, group);
-		} catch (...) {
+		if (!provider->second.MatchesOwner(group.Owner())) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		if (!std::all_of(group.Resources().begin(), group.Resources().end(), IsValidResource)) return m_impl->Current(EScmOperationStatus::InvalidResource);
+		auto& groups = provider->second.groups;
+		const bool replacing = groups.contains(group.Id());
+		if (!replacing && groups.size() >= m_impl->limits.maximumGroupsPerProvider) {
 			return m_impl->Current(EScmOperationStatus::GroupLimitExceeded);
 		}
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::GroupCreated,
-			.providerHandle = group.providerHandle, .groupId = group.id };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		return m_impl->CommitLocked(change, { replacing ? EScmChangeKind::GroupUpdated : EScmChangeKind::GroupCreated,
+			group.ProviderHandle(), group.Id() }, [&] {
+			groups.insert_or_assign(group.Id(), ScmResourceGroupState(group));
+		}, replacing ? EScmOperationStatus::Replayed : EScmOperationStatus::Succeeded);
 	});
 }
 
 ScmOperationResult SourceControlService::UpdateGroup(const ScmUpdateGroupRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(request.owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		if (!IsValidStableIdValue(request.providerHandle) || !IsValidStableIdValue(request.groupId)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		const auto provider = m_impl->providers.find(request.providerHandle);
 		if (provider == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::InvalidProvider);
-		if (!MatchesOwner(provider->second, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		if (!provider->second.MatchesOwner(request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
 		const auto found = provider->second.groups.find(request.groupId);
 		if (found == provider->second.groups.end()) return m_impl->Current(EScmOperationStatus::InvalidGroup);
 		if (request.label && !IsValidText(*request.label, kMaximumLabelBytes, false)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		if (request.contextValue && !IsValidText(*request.contextValue, kMaximumContextValueBytes)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
-		if (request.label) found->second.label = *request.label;
-		if (request.hideWhenEmpty) found->second.hideWhenEmpty = *request.hideWhenEmpty;
-		if (request.contextValue) found->second.contextValue = *request.contextValue;
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::GroupUpdated,
-			.providerHandle = request.providerHandle, .groupId = request.groupId };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		auto label = request.label;
+		auto contextValue = request.contextValue;
+		return m_impl->CommitLocked(change, { EScmChangeKind::GroupUpdated,
+			request.providerHandle, request.groupId }, [&] {
+			if (label) found->second.m_label = std::move(*label);
+			if (request.hideWhenEmpty) found->second.m_hideWhenEmpty = *request.hideWhenEmpty;
+			if (contextValue) found->second.m_contextValue = std::move(*contextValue);
+		});
 	});
 }
 
 ScmOperationResult SourceControlService::ReplaceResources(const ScmReplaceResourcesRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(request.owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		if (!IsValidStableIdValue(request.providerHandle) || !IsValidStableIdValue(request.groupId)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
@@ -496,172 +530,129 @@ ScmOperationResult SourceControlService::ReplaceResources(const ScmReplaceResour
 		if (payload > m_impl->limits.maximumPayloadBytes) return m_impl->Current(EScmOperationStatus::PayloadLimitExceeded);
 		const auto provider = m_impl->providers.find(request.providerHandle);
 		if (provider == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::InvalidProvider);
-		if (!MatchesOwner(provider->second, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		if (!provider->second.MatchesOwner(request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
 		const auto group = provider->second.groups.find(request.groupId);
 		if (group == provider->second.groups.end()) return m_impl->Current(EScmOperationStatus::InvalidGroup);
-		group->second.resources = request.resources;
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::ResourcesReplaced,
-			.providerHandle = request.providerHandle, .groupId = request.groupId };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		auto resources = request.resources;
+		return m_impl->CommitLocked(change, { EScmChangeKind::ResourcesReplaced,
+			request.providerHandle, request.groupId },
+			[&] { group->second.m_resources.swap(resources); });
 	});
 }
 
 ScmOperationResult SourceControlService::UpdateInputBox(const ScmInputBoxUpdateRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(request.owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		if (!IsValidStableIdValue(request.handle) || !IsValidInputBox(request.inputBox)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		if (request.global) {
-			if (m_impl->globalInput && !SameOwner(m_impl->globalInput->owner, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
-			m_impl->globalInput = ScmGlobalInputState{ .owner = request.owner, .handle = request.handle, .inputBox = request.inputBox };
-		} else {
-			const auto provider = m_impl->providers.find(request.handle);
-			if (provider == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::InvalidProvider);
-			if (!MatchesOwner(provider->second, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
-			provider->second.state.inputBox = request.inputBox;
+			if (m_impl->globalInput && !SameOwner(m_impl->globalInput->Owner(), request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+			ScmGlobalInputState input{ request.owner, request.handle, request.inputBox };
+			return m_impl->CommitLocked(change, { EScmChangeKind::InputBoxChanged,
+			std::nullopt, std::nullopt },
+				[&] { m_impl->globalInput = std::move(input); });
 		}
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::InputBoxChanged,
-			.providerHandle = request.global ? std::nullopt : std::optional(request.handle) };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		const auto provider = m_impl->providers.find(request.handle);
+		if (provider == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::InvalidProvider);
+		if (!provider->second.MatchesOwner(request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		auto input = request.inputBox;
+		return m_impl->CommitLocked(change, { EScmChangeKind::InputBoxChanged,
+			request.handle, std::nullopt }, [&] { provider->second.state.m_inputBox = std::move(input); });
 	});
 }
 
 ScmOperationResult SourceControlService::DisposeProvider(const ScmDisposeProviderRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(request.owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		if (!IsValidStableIdValue(request.handle)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		const auto found = m_impl->providers.find(request.handle);
 		if (found == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::NotApplicable);
-		if (!MatchesOwner(found->second, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
-		m_impl->providers.erase(found);
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::ProviderDisposed,
-			.providerHandle = request.handle };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		if (!found->second.MatchesOwner(request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		return m_impl->CommitLocked(change, { EScmChangeKind::ProviderDisposed,
+			request.handle, std::nullopt }, [&] { m_impl->providers.erase(found); });
 	});
 }
 
 ScmOperationResult SourceControlService::DisposeGroup(const ScmDisposeGroupRequest& request)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(request.owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
 		if (!IsValidStableIdValue(request.providerHandle) || !IsValidStableIdValue(request.groupId)) return m_impl->Current(EScmOperationStatus::InvalidPayload);
 		const auto provider = m_impl->providers.find(request.providerHandle);
 		if (provider == m_impl->providers.end()) return m_impl->Current(EScmOperationStatus::NotApplicable);
-		if (!MatchesOwner(provider->second, request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
+		if (!provider->second.MatchesOwner(request.owner)) return m_impl->Current(EScmOperationStatus::OwnerGenerationConflict);
 		const auto group = provider->second.groups.find(request.groupId);
 		if (group == provider->second.groups.end()) return m_impl->Current(EScmOperationStatus::NotApplicable);
-		provider->second.groups.erase(group);
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::GroupDisposed,
-			.providerHandle = request.providerHandle, .groupId = request.groupId };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		return m_impl->CommitLocked(change, { EScmChangeKind::GroupDisposed,
+			request.providerHandle, request.groupId },
+			[&] { provider->second.groups.erase(group); });
 	});
 }
 
 ScmOperationResult SourceControlService::DisposeOwner(const ScmOwner& owner)
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		const auto ownerStatus = m_impl->ValidateOwnerLocked(owner);
 		if (ownerStatus != EScmOperationStatus::Succeeded) return m_impl->Current(ownerStatus);
-		bool changed = false;
-		for (auto iterator = m_impl->providers.begin(); iterator != m_impl->providers.end();) {
-			if (MatchesOwner(iterator->second, owner)) {
-				iterator = m_impl->providers.erase(iterator);
-				changed = true;
-			} else {
-				++iterator;
-			}
+		if (!m_impl->OwnerHasLiveStateLocked(owner.Id())) {
+			return m_impl->Current(EScmOperationStatus::NotApplicable);
 		}
-		if (m_impl->globalInput && SameOwner(m_impl->globalInput->owner, owner)) {
-			m_impl->globalInput.reset();
-			changed = true;
-		}
-		if (!changed) return m_impl->Current(EScmOperationStatus::NotApplicable);
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::OwnerDisposed };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		return m_impl->CommitLocked(change, { EScmChangeKind::OwnerDisposed,
+			std::nullopt, std::nullopt }, [&] {
+			std::erase_if(m_impl->providers, [&](const auto& entry) { return entry.second.MatchesOwner(owner); });
+			if (m_impl->globalInput && SameOwner(m_impl->globalInput->Owner(), owner)) m_impl->globalInput.reset();
+		});
 	});
 }
 
 ScmOperationResult SourceControlService::DisposeAll()
 {
-	return ApplyMutation(*m_impl, [&](ScmServiceChange& change, std::vector<ScmServiceListener>& listeners) {
+	return m_impl->ApplyMutation([&](ScmServiceChange& change) {
 		if (m_impl->providers.empty() && !m_impl->globalInput) return m_impl->Current(EScmOperationStatus::NotApplicable);
-		m_impl->providers.clear();
-		m_impl->globalInput.reset();
-		if (!m_impl->AdvanceRevisionLocked()) return m_impl->Current(EScmOperationStatus::RevisionExhausted);
-		change = { .revision = m_impl->revision, .kind = EScmChangeKind::OwnerDisposed };
-		(void)m_impl->CollectListenersLocked(listeners);
-		return m_impl->Current(EScmOperationStatus::Succeeded);
+		return m_impl->CommitLocked(change, { EScmChangeKind::OwnerDisposed,
+			std::nullopt, std::nullopt }, [&] {
+			m_impl->providers.clear();
+			m_impl->globalInput.reset();
+		});
 	});
 }
 
 ScmOperationResult SourceControlService::Stop() noexcept
 {
-	std::lock_guard lock(m_impl->mutex);
+	std::unique_lock lock(m_impl->mutex);
 	if (m_impl->stopped) return m_impl->Current(EScmOperationStatus::Stopped);
 	m_impl->stopped = true;
 	m_impl->providers.clear();
 	m_impl->globalInput.reset();
-	m_impl->subscriptions.clear();
 	if (m_impl->revision != (std::numeric_limits<std::uint64_t>::max)()) ++m_impl->revision;
-	return m_impl->Current(EScmOperationStatus::Succeeded);
+	const auto result = m_impl->Current(EScmOperationStatus::Succeeded);
+	lock.unlock();
+	m_impl->subscriptions->Clear();
+	return result;
 }
 
 ScmServiceSnapshot SourceControlService::Snapshot() const
 {
 	std::lock_guard lock(m_impl->mutex);
-	ScmServiceSnapshot snapshot{ .revision = m_impl->revision, .stopped = m_impl->stopped, .globalInput = m_impl->globalInput };
-	try {
-		snapshot.providers.reserve(m_impl->providers.size());
-		for (const auto& [ignored, provider] : m_impl->providers) {
-			(void)ignored;
-			ScmProviderState state = provider.state;
-			state.groups.reserve(provider.groups.size());
-			for (const auto& [groupId, group] : provider.groups) {
-				(void)groupId;
-				state.groups.push_back(group);
-			}
-			snapshot.providers.push_back(std::move(state));
-		}
-	} catch (...) {
-		// A snapshot is an advisory projection. Returning the already-copied prefix is safer than exposing mutable state.
-	}
-	return snapshot;
+	return std::as_const(*m_impl).SnapshotLocked();
 }
 
-std::optional<ScmServiceSubscriptionId> SourceControlService::Subscribe(ScmServiceListener listener)
+ScmServiceSubscription SourceControlService::Observe(ScmServiceListener listener)
 {
-	if (!listener) return std::nullopt;
-	std::lock_guard lock(m_impl->mutex);
-	if (m_impl->stopped || m_impl->subscriptions.size() >= m_impl->limits.maximumSubscriptions ||
-		m_impl->nextSubscriptionId == 0) return std::nullopt;
-	const auto id = m_impl->nextSubscriptionId++;
-	try {
-		m_impl->subscriptions.emplace(id, std::move(listener));
-	} catch (...) {
-		return std::nullopt;
-	}
-	return id;
-}
-
-void SourceControlService::Unsubscribe(const ScmServiceSubscriptionId subscriptionId) noexcept
-{
-	if (subscriptionId == 0) return;
-	std::lock_guard lock(m_impl->mutex);
-	m_impl->subscriptions.erase(subscriptionId);
+	if (!listener) return {};
+	return CallbackBoundary::Invoke([&]() -> ScmServiceSubscription {
+		const auto target = std::make_shared<const ScmServiceListener>(std::move(listener));
+		std::lock_guard lock(m_impl->mutex);
+		if (m_impl->stopped || m_impl->nextSubscriptionId == 0) return {};
+		auto connection = ScmListenerRegistry::AttachPrepared(
+			m_impl->subscriptions, m_impl->nextSubscriptionId, target, m_impl->limits.maximumSubscriptions);
+		if (connection) ++m_impl->nextSubscriptionId;
+		return connection;
+	}, []() noexcept { return ScmServiceSubscription{}; });
 }
 
 } // namespace workbench::scm

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "markdown/MarkdownRemoteImageFetcher.h"
 
@@ -58,10 +59,11 @@ constexpr auto kRequestTimeout = std::chrono::seconds(5);
 [[nodiscard]] std::optional<std::wstring> FindHeader(
 	const std::vector<platform::request::HttpHeader>& headers, std::wstring_view name)
 {
-	for (const auto& header : headers) {
-		if (EqualsAsciiInsensitive(header.name, name)) return header.value;
-	}
-	return std::nullopt;
+	const auto match = std::ranges::find_if(headers, [name](const auto& header) {
+		return EqualsAsciiInsensitive(header.Name(), name);
+	});
+	if (match == headers.end()) return std::nullopt;
+	return match->Value();
 }
 
 [[nodiscard]] bool IsImageMediaType(std::wstring_view mediaType) noexcept
@@ -87,7 +89,7 @@ bool IsRemoteDocumentImageHost(std::wstring_view url)
 {
 	const auto parsed = platform::uri::Uri::Parse(url);
 	if (!parsed) return false;
-	auto host = std::wstring_view(parsed.value->Authority());
+	auto host = std::wstring_view(parsed.Value()->Authority());
 	const auto port = host.find(L':');
 	if (port != host.npos) {
 		const auto digits = host.substr(port + 1);
@@ -129,7 +131,7 @@ public:
 	{
 		std::wstring normalized;
 		if (!NormalizeStrictHttpsImageUrl(url, &normalized)) {
-			return { ERemoteImageFetchOutcome::InvalidUrl };
+			return RemoteImageFetchResult{ ERemoteImageFetchOutcome::InvalidUrl };
 		}
 		{
 			std::lock_guard lock(m_cacheMutex);
@@ -147,10 +149,10 @@ public:
 		if (!result) return result;
 
 		std::lock_guard lock(m_cacheMutex);
-		m_cachedBytes += result.bytes->size();
-		m_cache.push_front({ normalized, result });
+		m_cache.emplace_front(std::move(normalized), result);
+		m_cachedBytes += result.Size();
 		while (m_cache.size() > kMaximumCachedImages || m_cachedBytes > kMaximumCachedBytes) {
-			m_cachedBytes -= m_cache.back().result.bytes->size();
+			m_cachedBytes -= m_cache.back().result.Size();
 			m_cache.pop_back();
 		}
 		return result;
@@ -158,8 +160,10 @@ public:
 
 private:
 	struct CacheEntry final {
-		std::wstring url;
-		RemoteImageFetchResult result;
+		CacheEntry(std::wstring source, RemoteImageFetchResult image)
+			: url(std::move(source)), result(std::move(image)) {}
+		const std::wstring url;
+		const RemoteImageFetchResult result;
 	};
 
 	ImageDocumentOrigin m_origin;
@@ -184,15 +188,15 @@ bool NormalizeStrictHttpsImageUrl(std::wstring_view url, std::wstring* normalize
 	if (normalizedUrl == nullptr) return false;
 	normalizedUrl->clear();
 	const auto parsed = platform::uri::Uri::Parse(url);
-	if (!parsed || !parsed.value->HasAuthority()
-		|| !EqualsAsciiInsensitive(parsed.value->Scheme(), L"https")
-		|| parsed.value->Authority().empty()
-		|| parsed.value->Authority().find(L'@') != std::wstring::npos) return false;
+	if (!parsed || !parsed.Value()->HasAuthority()
+		|| !EqualsAsciiInsensitive(parsed.Value()->Scheme(), L"https")
+		|| parsed.Value()->Authority().empty()
+		|| parsed.Value()->Authority().find(L'@') != std::wstring::npos) return false;
 	const auto withoutFragment = platform::uri::Uri::FromComponents(
-		parsed.value->Scheme(), parsed.value->Authority(), parsed.value->Path(),
-		parsed.value->Query(), std::nullopt, true);
+		parsed.Value()->Scheme(), parsed.Value()->Authority(), parsed.Value()->Path(),
+		parsed.Value()->Query(), std::nullopt, true);
 	if (!withoutFragment) return false;
-	*normalizedUrl = withoutFragment.value->ToString();
+	*normalizedUrl = withoutFragment.Value()->ToString();
 	return !normalizedUrl->empty();
 }
 
@@ -206,44 +210,37 @@ RemoteImageFetchResult FetchStrictHttpsImage(
 	const bool remote = origin == ImageDocumentOrigin::RemoteWorkspace;
 	if (!NormalizeStrictHttpsImageUrl(url, &normalized)
 		|| (remote && !IsRemoteDocumentImageHost(normalized))) {
-		return { ERemoteImageFetchOutcome::InvalidUrl };
+		return RemoteImageFetchResult{ ERemoteImageFetchOutcome::InvalidUrl };
 	}
-	platform::request::Request request;
-	request.url = normalized;
-	request.headers = {
+	platform::request::Request request{ L"GET", normalized, {
 		{ L"Accept", L"image/avif,image/webp,image/apng,image/svg+xml,image/*;q=0.8" },
 		{ L"User-Agent", L"Sakura-Editor-NEXT-Markdown-Preview" },
-	};
-	request.allowRedirects = !remote;
-	request.deduplicationKey = L"markdown-preview-image " + normalized;
-	request.proxySupport = proxySupport;
-	request.limits.timeout = kRequestTimeout;
-	request.limits.maxRedirects = kMaximumRedirects;
-	request.limits.maxResponseHeaderBytes = 32U * 1024U;
-	request.limits.maxResponseBodyBytes = kMaximumRemoteImageBytes;
-	const auto fetched = requestService.Execute(request, cancellation);
+	} };
+	request.Route(proxySupport, !remote);
+	request.Deduplicate(L"markdown-preview-image " + normalized);
+	request.BoundResponse({ kRequestTimeout, kMaximumRedirects, 32U * 1024U, kMaximumRemoteImageBytes });
+	auto fetched = requestService.Execute(request, cancellation);
 	if (!fetched) {
-		return { fetched.outcome == platform::request::ERequestOutcome::Cancelled
+		return RemoteImageFetchResult{ fetched.Outcome() == platform::request::ERequestOutcome::Cancelled
 			? ERemoteImageFetchOutcome::Cancelled : ERemoteImageFetchOutcome::RequestFailed };
 	}
-	if (!fetched.response) return { ERemoteImageFetchOutcome::RequestFailed };
-	const auto& response = *fetched.response;
+	auto payload = std::move(fetched).TakeResponse();
+	if (!payload) return RemoteImageFetchResult{ ERemoteImageFetchOutcome::RequestFailed };
+	auto& response = *payload;
 	std::wstring finalUrl;
-	if (response.statusCode != 200) {
-		return { ERemoteImageFetchOutcome::HttpStatusRejected };
+	if (response.StatusCode() != 200) {
+		return RemoteImageFetchResult{ ERemoteImageFetchOutcome::HttpStatusRejected };
 	}
-	if (!NormalizeStrictHttpsImageUrl(response.finalUrl, &finalUrl)
+	if (!NormalizeStrictHttpsImageUrl(response.FinalUrl(), &finalUrl)
 		|| (remote && !IsRemoteDocumentImageHost(finalUrl))) {
-		return { ERemoteImageFetchOutcome::InvalidUrl };
+		return RemoteImageFetchResult{ ERemoteImageFetchOutcome::InvalidUrl };
 	}
-	const auto rawMediaType = FindHeader(response.headers, L"Content-Type");
-	const auto mediaType = rawMediaType ? NormalizeMediaType(*rawMediaType) : std::wstring{};
+	const auto rawMediaType = FindHeader(response.Headers(), L"Content-Type");
+	auto mediaType = rawMediaType ? NormalizeMediaType(*rawMediaType) : std::wstring{};
 	if (!IsImageMediaType(mediaType)) {
-		return { ERemoteImageFetchOutcome::UnsupportedMediaType };
+		return RemoteImageFetchResult{ ERemoteImageFetchOutcome::UnsupportedMediaType };
 	}
-	if (response.body.empty()) return { ERemoteImageFetchOutcome::EmptyBody };
-	auto bytes = std::make_shared<const std::vector<std::uint8_t>>(response.body);
-	return { ERemoteImageFetchOutcome::Loaded, std::move(bytes), mediaType, std::move(finalUrl) };
+	return RemoteImageFetchResult::FromBody(std::move(response).TakeBody(), std::move(mediaType), std::move(finalUrl));
 }
 
 std::shared_ptr<IMarkdownRemoteImageFetcher> CreateMarkdownRemoteImageFetcher(
@@ -252,12 +249,11 @@ std::shared_ptr<IMarkdownRemoteImageFetcher> CreateMarkdownRemoteImageFetcher(
 	// The WinHTTP transport always validates the server certificate. Refusing a
 	// disabled proxy TLS check keeps the complete redirect/proxy path strict too.
 	if (!networkPolicy.proxyStrictSSL) return {};
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> std::shared_ptr<IMarkdownRemoteImageFetcher> {
 		return std::make_shared<MarkdownRemoteImageFetcher>(std::move(networkPolicy), origin);
-	}
-	catch (...) {
+	}, [&]() -> std::shared_ptr<IMarkdownRemoteImageFetcher> {
 		return {};
-	}
+	});
 }
 
 } // namespace markdown

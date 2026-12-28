@@ -5,6 +5,7 @@
 #pragma once
 
 #include "env/CAppNodeManager.h"
+#include "cxx/WindowMessage.hpp"
 #include <algorithm>
 #include <span>
 #include <vector>
@@ -15,31 +16,33 @@ namespace workbench::window {
 enum class SaveReply : LRESULT { Failed = 0, SavedOrClean, Cancelled };
 
 struct SaveTarget {
-	const HWND window;
+	constexpr SaveTarget(cxx::WindowMessage::Handle target, int groupId, DWORD ownerProcessId) noexcept
+		: window(target), group(groupId), processId(ownerProcessId) {}
+	const cxx::WindowMessage::Handle window;
 	const int group;
 	const DWORD processId;
 };
 
 [[nodiscard]] inline bool MatchesSaveTarget(const EditNode* node, int group, DWORD processId) noexcept
 {
-	return node && group > 0 && node->m_nGroup == group && processId == ::GetCurrentProcessId() && !node->m_bClosing;
+	return node && group > 0 && node->GroupId() == group && processId == ::GetCurrentProcessId() && !node->IsClosing();
 }
 
 // Each merged tab has its own editor process. Freeze membership before a Save As
 // dialog can pump messages. GetOpenedWindowArr returns an array offset in
 // m_nIndex, so use the owning process to guard against a recycled HWND.
 template<class Owner, class Save>
-[[nodiscard]] SaveReply SaveMergedTabs(std::span<const EditNode> nodes, HWND current, Owner owner, Save save)
+[[nodiscard]] SaveReply SaveMergedTabs(std::span<const EditNode> nodes, cxx::WindowMessage::Handle current, Owner owner, Save save)
 {
-	const auto origin = std::ranges::find(nodes, current, &EditNode::m_hWnd);
-	if (origin == nodes.end() || origin->m_nGroup <= 0 || origin->m_bClosing) return SaveReply::Failed;
-	std::vector<SaveTarget> targets{ { current, origin->m_nGroup, ::GetCurrentProcessId() } };
+	const auto origin = std::ranges::find(nodes, current, &EditNode::GetHwnd);
+	if (origin == nodes.end() || origin->GroupId() <= 0 || origin->IsClosing()) return SaveReply::Failed;
+	std::vector<SaveTarget> targets{ { current, origin->GroupId(), ::GetCurrentProcessId() } };
 	for (const auto& node : nodes) {
-		if (node.m_nGroup != origin->m_nGroup || node.m_hWnd == current) continue;
-		if (node.m_bClosing) return SaveReply::Failed;
-		const auto processId = owner(node.m_hWnd);
+		if (node.GroupId() != origin->GroupId() || node.GetHwnd() == current) continue;
+		if (node.IsClosing()) return SaveReply::Failed;
+		const auto processId = owner(node.GetHwnd());
 		if (!processId) return SaveReply::Failed;
-		targets.push_back({ node.m_hWnd, node.m_nGroup, processId });
+		targets.push_back({ node.GetHwnd(), node.GroupId(), processId });
 	}
 	for (const auto& target : targets) {
 		const auto reply = save(target);

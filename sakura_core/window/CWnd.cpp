@@ -15,70 +15,46 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "window/CWnd.h"
 
-/* CWndウィンドウメッセージのコールバック関数 */
-LRESULT CALLBACK CWndProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam )
+LRESULT CALLBACK CWnd::WindowProc(cxx::WindowMessage::Handle window, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long param)
 {
-	CWnd* pCWnd = (CWnd*)::GetWindowLongPtr( hwnd, GWLP_USERDATA );
-
-	if( pCWnd ){
-		/* クラスオブジェクトのポインタを使ってメッセージを配送する */
-		return pCWnd->DispatchEvent( hwnd, uMsg, wParam, lParam );
+	auto* owner = reinterpret_cast<CWnd*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+	if (message == WM_NCCREATE) {
+		const auto* creation = reinterpret_cast<const CREATESTRUCTW*>(param);
+		owner = static_cast<CWnd*>(creation->lpCreateParams);
+		if (!owner || owner->m_hWnd) return FALSE;
+		::SetLastError(ERROR_SUCCESS);
+		if (!::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(owner))
+			&& ::GetLastError() != ERROR_SUCCESS) return FALSE;
+		owner->m_hWnd = window;
+		owner->m_hwndParent = creation->hwndParent;
 	}
-	else{
-		/* ふつうはここには来ない */
-		return ::DefWindowProc( hwnd, uMsg, wParam, lParam );
+
+	if (!owner) return ::DefWindowProcW(window, message, word, param);
+	const auto result = owner->DispatchEvent(window, message, word, param);
+	// A callback can synchronously destroy its window. Never detach a replacement.
+	if ((message == WM_NCDESTROY || (message == WM_NCCREATE && !result))
+		&& ::GetWindowLongPtrW(window, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(owner)
+		&& owner->m_hWnd == window) {
+		owner->DetachWindow();
+	}
+	return result;
+}
+
+void CWnd::DetachWindow() noexcept
+{
+	const auto window = m_hWnd;
+	m_hWnd = nullptr;
+	m_hwndParent = nullptr;
+	if (window && ::GetWindowLongPtrW(window, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this)) {
+		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
 	}
 }
 
-//!Windowsフック(CBT)
-namespace CWindowCreationHook
-{
-	int		g_nCnt  = 0; //参照カウンタ
-	HHOOK	g_hHook = nullptr;
-
-	//!フック用コールバック
-	static LRESULT CALLBACK CBTProc(int nCode, WPARAM wParam, LPARAM lParam)
-	{
-		if(nCode==HCBT_CREATEWND){
-			HWND hwnd = (HWND)wParam;
-			CBT_CREATEWND* pCreateWnd = (CBT_CREATEWND*)lParam;
-			CWnd* pcWnd = static_cast<CWnd*>(pCreateWnd->lpcs->lpCreateParams);
-
-			//CWnd以外のウィンドウ生成イベントは無視する
-			WNDPROC wndproc = (WNDPROC)::GetWindowLongPtr(hwnd, GWLP_WNDPROC);
-			if(wndproc!=CWndProc)goto next;
-
-			//ウィンドウにCWndを関連付ける
-			::SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)pcWnd);
-
-			//CWndにウィンドウを関連付ける
-			pcWnd->_SetHwnd(hwnd);
-		}
-next:
-		return ::CallNextHookEx(g_hHook, nCode, wParam, lParam);
-	}
-
-	//!フック開始
-	void Use()
-	{
-		if(++g_nCnt>=1 && g_hHook==nullptr){
-			g_hHook = ::SetWindowsHookEx(WH_CBT, CBTProc, nullptr, GetCurrentThreadId());
-		}
-	}
-
-	//!フック終了
-	void Unuse()
-	{
-		if(--g_nCnt<=0 && g_hHook!=nullptr){
-			::UnhookWindowsHookEx(g_hHook);
-			g_hHook=nullptr;
-		}
-	}
-} //namespace CWindowCreationHook
-
-CWnd::CWnd(const WCHAR* pszInheritanceAppend)
+CWnd::CWnd([[maybe_unused]] const WCHAR* pszInheritanceAppend)
 {
 #ifdef _DEBUG
 	wcsncpy_s(m_szClassInheritances, std::size(m_szClassInheritances), L"CWnd", _TRUNCATE );
@@ -88,14 +64,12 @@ CWnd::CWnd(const WCHAR* pszInheritanceAppend)
 
 CWnd::~CWnd()
 {
-	if( ::IsWindow( m_hWnd ) ){
-		/* クラスオブジェクトのポインタをNULLにして拡張ウィンドウメモリに格納しておく */
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( m_hWnd, GWLP_USERDATA, (LONG_PTR)nullptr );
-		::DestroyWindow( m_hWnd );
+	const auto window = m_hWnd;
+	// The derived object has already been destroyed. Do not dispatch into it.
+	if (window && ::GetWindowLongPtrW(window, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this)) {
+		DetachWindow();
+		::DestroyWindow(window);
 	}
-	m_hWnd = nullptr;
-	return;
 }
 
 /* ウィンドウクラス作成 */
@@ -118,7 +92,7 @@ ATOM CWnd::RegisterWC(
 	//	Apr. 27, 2000 genta
 	//	サイズ変更時のちらつきを抑えるためCS_HREDRAW | CS_VREDRAW を外した
 	wc.style = CS_DBLCLKS;
-	wc.lpfnWndProc   = CWndProc;
+	wc.lpfnWndProc   = WindowProc;
 	wc.cbClsExtra    = 0;
 	wc.cbWndExtra    = 0;
 	wc.hInstance     = m_hInstance;
@@ -132,9 +106,9 @@ ATOM CWnd::RegisterWC(
 }
 
 /* 作成 */
-HWND CWnd::Create(
+cxx::WindowMessage::Handle CWnd::Create(
 	/* CreateWindowEx()用 */
-	HWND		hwndParent,
+	cxx::WindowMessage::Handle hwndParent,
 	DWORD		dwExStyle,		// extended window style
 	LPCWSTR		lpszClassName,	// Pointer to a null-terminated string or is an atom.
 	LPCWSTR		lpWindowName,	// pointer to window name
@@ -146,15 +120,10 @@ HWND CWnd::Create(
 	HMENU		hMenu			// handle to menu, or child-window identifier
 )
 {
-	m_hwndParent = hwndParent;
-
-	/* 初期ウィンドウサイズ */
-	/* ウィンドウの作成 */
-
-	//Windowsフックにより、ウィンドウが作成されるタイミングを横取りする 2007.10.01 kobake
-	CWindowCreationHook::Use();
-
-	m_hWnd = ::CreateWindowEx(
+	// Each object owns one native lifetime. Reject recursive creation of that
+	// same object without affecting nested windows or windows on other threads.
+	if (m_hWnd) return nullptr;
+	const auto window = ::CreateWindowExW(
 		dwExStyle, // extended window style
 		lpszClassName, // pointer to registered class name
 		lpWindowName, // pointer to window name
@@ -163,25 +132,20 @@ HWND CWnd::Create(
 		y, // vertical position of window
 		nWidth, // window width
 		nHeight, // window height
-		m_hwndParent, // handle to parent or owner window
+		hwndParent, // handle to parent or owner window
 		hMenu, // handle to menu, or child-window identifier
 		m_hInstance, // handle to application instance
-		(LPVOID)this	// pointer to window-creation data
+		this	// passed directly to WM_NCCREATE
 	);
 
-	//Windowsフック解除
-	CWindowCreationHook::Unuse();
-
-	if( nullptr == m_hWnd ){
-		::MessageBox( m_hwndParent, L"CWnd::Create()\n\n::CreateWindowEx failed.", L"error", MB_OK );
-		return nullptr;
+	if (!window) {
+		::MessageBox(hwndParent, L"CWnd::Create()\n\n::CreateWindowEx failed.", L"error", MB_OK);
 	}
-
-	return m_hWnd;
+	return window;
 }
 
 /* メッセージ配送 */
-LRESULT CWnd::DispatchEvent( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+LRESULT CWnd::DispatchEvent( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp )
 {
 	#define CALLH(message, method) case message: return method( hwnd, msg, wp, lp )
 	switch( msg ){
@@ -209,17 +173,18 @@ LRESULT CWnd::DispatchEvent( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 		}
 		break;	/* default */
 	}
+	#undef CALLH
 	return CallDefWndProc( hwnd, msg, wp, lp );
 }
 
 /* アプリケーション定義のメッセージ(WM_APP <= msg <= 0xBFFF) */
-LRESULT CWnd::DispatchEvent_WM_APP( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+LRESULT CWnd::DispatchEvent_WM_APP( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp )
 {
 	return CallDefWndProc( hwnd, msg, wp, lp );
 }
 
 /* デフォルトメッセージ処理 */
-LRESULT CWnd::CallDefWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+LRESULT CWnd::CallDefWndProc( cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp )
 {
 	return ::DefWindowProc( hwnd, msg, wp, lp );
 }
@@ -227,8 +192,8 @@ LRESULT CWnd::CallDefWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 /* ウィンドウを破棄 */
 void CWnd::DestroyWindow()
 {
-	if(m_hWnd){
-		::DestroyWindow( m_hWnd );
-		m_hWnd = nullptr;
+	const auto window = m_hWnd;
+	if (window && ::DestroyWindow(window) && m_hWnd == window) {
+		DetachWindow();
 	}
 }

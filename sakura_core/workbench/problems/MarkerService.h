@@ -9,39 +9,68 @@
 
 #pragma once
 
+#include "platform/foundation/ListenerRegistry.h"
 #include <sakura/uri/UriIdentity.h>
 
+#include <array>
 #include <cstddef>
-#include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <map>
-#include <mutex>
+#include <memory>
+#include <tuple>
+#include <utility>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace workbench::problems {
 
 //! A reloaded extension receives a new generation; an older generation can never replace its markers.
-struct MarkerOwner final {
-	std::string id;
-	std::uint64_t generation{};
+class MarkerOwner final {
+public:
+	MarkerOwner() = default;
+	MarkerOwner(std::string id, std::uint64_t generation) noexcept
+		: m_id(std::move(id)), m_generation(generation) {}
 
+	[[nodiscard]] const std::string& Id() const noexcept { return m_id; }
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const MarkerOwner&) const noexcept = default;
+	[[nodiscard]] bool operator==(const MarkerOwner& other) const noexcept
+	{
+		return m_generation == other.m_generation && m_id == other.m_id;
+	}
+
+private:
+	std::string m_id;
+	std::uint64_t m_generation{};
 };
 
-//! A collection is the VS Code marker-collection identity within one extension generation.
-struct MarkerCollectionIdentity final {
-	MarkerOwner owner;
-	std::string id;
+//! One key for both the collection registry and deterministic Problems ordering.
+class MarkerCollectionIdentity final {
+public:
+	MarkerCollectionIdentity() = default;
+	MarkerCollectionIdentity(MarkerOwner owner, std::string id) noexcept
+		: m_owner(std::move(owner)), m_id(std::move(id)) {}
 
+	[[nodiscard]] const MarkerOwner& Owner() const noexcept { return m_owner; }
+	[[nodiscard]] const std::string& Id() const noexcept { return m_id; }
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const MarkerCollectionIdentity&) const noexcept = default;
+	[[nodiscard]] bool operator==(const MarkerCollectionIdentity& other) const noexcept
+	{
+		return m_owner == other.m_owner && m_id == other.m_id;
+	}
+	[[nodiscard]] bool operator<(const MarkerCollectionIdentity& other) const noexcept
+	{
+		if (m_owner.Id() != other.m_owner.Id()) return m_owner.Id() < other.m_owner.Id();
+		if (m_owner.Generation() != other.m_owner.Generation()) return m_owner.Generation() < other.m_owner.Generation();
+		return m_id < other.m_id;
+	}
+
+private:
+	MarkerOwner m_owner;
+	std::string m_id;
 };
 
 //! Zero-based, half-open text coordinates. A marker cannot span backwards.
@@ -52,7 +81,14 @@ struct MarkerRange final {
 	std::uint32_t endColumn{};
 
 	[[nodiscard]] bool IsValid() const noexcept;
-	[[nodiscard]] bool operator==(const MarkerRange&) const noexcept = default;
+	[[nodiscard]] constexpr std::array<std::uint32_t, 4> Coordinates() const noexcept
+	{
+		return { startLine, startColumn, endLine, endColumn };
+	}
+	[[nodiscard]] constexpr bool operator==(const MarkerRange& other) const noexcept
+	{
+		return Coordinates() == other.Coordinates();
+	}
 };
 
 enum class EMarkerSeverity : std::uint8_t {
@@ -63,48 +99,93 @@ enum class EMarkerSeverity : std::uint8_t {
 };
 
 //! VS Code's IRelatedInformation: a secondary location attached to one marker.
-struct ProblemRelatedInformation final {
-	platform::uri::Uri resource;
-	MarkerRange range;
-	std::string message;
+class ProblemRelatedInformation final {
+public:
+	ProblemRelatedInformation(platform::uri::Uri resource, MarkerRange range, std::string message)
+		: m_resource(std::move(resource)), m_range(range), m_message(std::move(message)) {}
 
-	[[nodiscard]] bool operator==(const ProblemRelatedInformation&) const noexcept = default;
+	[[nodiscard]] const platform::uri::Uri& Resource() const noexcept { return m_resource; }
+	[[nodiscard]] const MarkerRange& Range() const noexcept { return m_range; }
+	[[nodiscard]] const std::string& Message() const noexcept { return m_message; }
+	[[nodiscard]] bool operator==(const ProblemRelatedInformation& other) const noexcept
+	{
+		return m_range == other.m_range && m_message == other.m_message
+			&& m_resource.Scheme() == other.m_resource.Scheme()
+			&& m_resource.HasAuthority() == other.m_resource.HasAuthority()
+			&& m_resource.Authority() == other.m_resource.Authority()
+			&& m_resource.Path() == other.m_resource.Path()
+			&& m_resource.Query() == other.m_resource.Query()
+			&& m_resource.Fragment() == other.m_resource.Fragment();
+	}
+
+private:
+	platform::uri::Uri m_resource;
+	MarkerRange m_range;
+	std::string m_message;
 };
 
 //! Value copied at the API boundary; no document, HWND, transport, or I/O handle escapes into the model.
-struct ProblemMarker final {
-	MarkerRange range;
-	EMarkerSeverity severity{ EMarkerSeverity::Error };
-	std::string message;
-	std::optional<std::string> code;
-	std::optional<std::string> source;
-	std::vector<ProblemRelatedInformation> relatedInformation;
+class ProblemMarker final {
+public:
+	ProblemMarker(MarkerRange range, EMarkerSeverity severity, std::string message)
+		: ProblemMarker(range, severity, std::move(message), {}, {}, {}) {}
+	ProblemMarker(MarkerRange range, EMarkerSeverity severity, std::string message,
+		std::optional<std::string> code, std::optional<std::string> source,
+		std::vector<ProblemRelatedInformation> related)
+		: m_range(range), m_severity(severity), m_message(std::move(message)),
+		  m_code(std::move(code)), m_source(std::move(source)), m_related(std::move(related)) {}
 
-	[[nodiscard]] bool operator==(const ProblemMarker&) const noexcept = default;
+	[[nodiscard]] const MarkerRange& Range() const noexcept { return m_range; }
+	[[nodiscard]] EMarkerSeverity Severity() const noexcept { return m_severity; }
+	[[nodiscard]] const std::string& Message() const noexcept { return m_message; }
+	[[nodiscard]] const std::optional<std::string>& Code() const noexcept { return m_code; }
+	[[nodiscard]] const std::optional<std::string>& Source() const noexcept { return m_source; }
+	[[nodiscard]] const std::vector<ProblemRelatedInformation>& RelatedInformation() const noexcept { return m_related; }
+
+	//! Secondary locations affect content equality, but never move the main diagnostic.
+	[[nodiscard]] bool Before(const ProblemMarker& other) const noexcept
+	{
+		if (m_range != other.m_range) return m_range.Coordinates() < other.m_range.Coordinates();
+		return std::tie(m_severity, m_source, m_code, m_message)
+			< std::tie(other.m_severity, other.m_source, other.m_code, other.m_message);
+	}
+	[[nodiscard]] bool operator==(const ProblemMarker& other) const noexcept
+	{
+		return m_range == other.m_range && m_severity == other.m_severity && m_message == other.m_message
+			&& m_code == other.m_code && m_source == other.m_source && m_related == other.m_related;
+	}
+
+private:
+	MarkerRange m_range;
+	EMarkerSeverity m_severity;
+	std::string m_message;
+	std::optional<std::string> m_code;
+	std::optional<std::string> m_source;
+	std::vector<ProblemRelatedInformation> m_related;
 };
 
 struct ReplaceMarkersRequest final {
-	MarkerCollectionIdentity collection;
-	platform::uri::Uri resource;
-	std::optional<std::uint64_t> expectedRevision;
-	std::vector<ProblemMarker> markers;
+	const MarkerCollectionIdentity collection{};
+	const platform::uri::Uri resource;
+	const std::optional<std::uint64_t> expectedRevision{};
+	const std::vector<ProblemMarker> markers{};
 };
 
 struct DeleteMarkersRequest final {
-	MarkerCollectionIdentity collection;
-	platform::uri::Uri resource;
-	std::optional<std::uint64_t> expectedRevision;
+	const MarkerCollectionIdentity collection{};
+	const platform::uri::Uri resource;
+	const std::optional<std::uint64_t> expectedRevision{};
 };
 
 //! Value request for the VS Code DiagnosticCollection.clear() equivalent.
 struct ClearCollectionRequest final {
-	MarkerCollectionIdentity collection;
-	std::optional<std::uint64_t> expectedRevision;
+	const MarkerCollectionIdentity collection{};
+	const std::optional<std::uint64_t> expectedRevision{};
 };
 
 struct DisposeMarkerOwnerRequest final {
-	MarkerOwner owner;
-	std::optional<std::uint64_t> expectedRevision;
+	const MarkerOwner owner{};
+	const std::optional<std::uint64_t> expectedRevision{};
 };
 
 enum class EMarkerOperationStatus : std::uint8_t {
@@ -139,25 +220,45 @@ struct MarkerOperationResult final {
 };
 
 struct ProblemsSnapshotQuery final {
-	std::optional<platform::uri::Uri> resource;
-	std::optional<MarkerOwner> owner;
-	std::optional<MarkerCollectionIdentity> collection;
+	const std::optional<platform::uri::Uri> resource{};
+	const std::optional<MarkerOwner> owner{};
+	const std::optional<MarkerCollectionIdentity> collection{};
 	//! Includes Error through this severity, using VS Code's severity ordering.
-	std::optional<EMarkerSeverity> maximumSeverity;
+	const std::optional<EMarkerSeverity> maximumSeverity{};
 };
 
-struct ProblemResourceSnapshot final {
-	platform::uri::Uri resource;
-	MarkerCollectionIdentity collection;
-	std::vector<ProblemMarker> markers;
+class ProblemResourceSnapshot final {
+public:
+	ProblemResourceSnapshot(platform::uri::Uri resource, MarkerCollectionIdentity collection,
+		std::vector<ProblemMarker> markers)
+		: m_resource(std::move(resource)), m_collection(std::move(collection)), m_markers(std::move(markers)) {}
+	[[nodiscard]] const platform::uri::Uri& Resource() const noexcept { return m_resource; }
+	[[nodiscard]] const MarkerCollectionIdentity& Collection() const noexcept { return m_collection; }
+	[[nodiscard]] const std::vector<ProblemMarker>& Markers() const noexcept { return m_markers; }
+private:
+	platform::uri::Uri m_resource;
+	MarkerCollectionIdentity m_collection;
+	std::vector<ProblemMarker> m_markers;
 };
 
 //! Resources, collections, and markers are returned in a deterministic Problems ordering.
-struct ProblemsSnapshot final {
-	std::uint64_t revision{};
-	bool stopped{};
-	std::uint64_t droppedNotificationCount{};
-	std::vector<ProblemResourceSnapshot> resources;
+class ProblemsSnapshot final {
+public:
+	ProblemsSnapshot() = default;
+	ProblemsSnapshot(std::uint64_t revision, bool stopped, std::uint64_t dropped,
+		std::vector<ProblemResourceSnapshot> resources) noexcept
+		: m_revision(revision), m_stopped(stopped), m_dropped(dropped), m_resources(std::move(resources)) {}
+
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+	[[nodiscard]] bool Stopped() const noexcept { return m_stopped; }
+	[[nodiscard]] std::uint64_t DroppedNotificationCount() const noexcept { return m_dropped; }
+	[[nodiscard]] const std::vector<ProblemResourceSnapshot>& Resources() const noexcept { return m_resources; }
+
+private:
+	std::uint64_t m_revision{};
+	bool m_stopped{};
+	std::uint64_t m_dropped{};
+	std::vector<ProblemResourceSnapshot> m_resources;
 };
 
 enum class EMarkerChangeKind : std::uint8_t {
@@ -167,12 +268,23 @@ enum class EMarkerChangeKind : std::uint8_t {
 	OwnerDisposed,
 };
 
-struct MarkerChange final {
-	std::uint64_t revision{};
-	EMarkerChangeKind kind{ EMarkerChangeKind::Replaced };
-	MarkerOwner owner;
-	std::optional<MarkerCollectionIdentity> collection;
-	std::optional<platform::uri::Uri> resource;
+class MarkerChange final {
+public:
+	MarkerChange(std::uint64_t sequence, EMarkerChangeKind event, MarkerOwner owner,
+		std::optional<MarkerCollectionIdentity> collection, std::optional<platform::uri::Uri> resource)
+		: revision(sequence), kind(event), m_owner(std::move(owner)), m_collection(std::move(collection)),
+		  m_resource(std::move(resource)) {}
+
+	const std::uint64_t revision;
+	const EMarkerChangeKind kind;
+	[[nodiscard]] const MarkerOwner& Owner() const noexcept { return m_owner; }
+	[[nodiscard]] const std::optional<MarkerCollectionIdentity>& Collection() const noexcept { return m_collection; }
+	[[nodiscard]] const std::optional<platform::uri::Uri>& Resource() const noexcept { return m_resource; }
+
+private:
+	MarkerOwner m_owner;
+	std::optional<MarkerCollectionIdentity> m_collection;
+	std::optional<platform::uri::Uri> m_resource;
 };
 
 using MarkerSubscriptionId = std::uint64_t;
@@ -186,9 +298,26 @@ enum class EMarkerSubscriptionStatus : std::uint8_t {
 	RevisionExhausted,
 };
 
-struct MarkerSubscriptionResult final {
-	EMarkerSubscriptionStatus status{ EMarkerSubscriptionStatus::InvalidListener };
-	std::optional<MarkerSubscriptionId> subscriptionId;
+//! The caller owns the registration. Reset prevents future snapshots of this
+//! listener. A dispatch that already acquired a batch may still complete.
+class IMarkerSubscription {
+public:
+	virtual ~IMarkerSubscription() = default;
+};
+using MarkerSubscription = std::unique_ptr<IMarkerSubscription>;
+
+class MarkerSubscriptionResult final {
+public:
+	explicit MarkerSubscriptionResult(EMarkerSubscriptionStatus failure) noexcept : status(failure) {}
+	explicit MarkerSubscriptionResult(MarkerSubscription subscription) noexcept
+		: status(subscription ? EMarkerSubscriptionStatus::Subscribed : EMarkerSubscriptionStatus::SubscriptionLimitExceeded)
+		, m_subscription(std::move(subscription)) {}
+
+	const EMarkerSubscriptionStatus status;
+	[[nodiscard]] MarkerSubscription Take() && noexcept { return std::move(m_subscription); }
+
+private:
+	MarkerSubscription m_subscription;
 };
 
 //! Lifetime limits for the pure marker authority. Disposed owner IDs remain counted so a late
@@ -224,8 +353,8 @@ public:
 	[[nodiscard]] MarkerOperationResult Stop() noexcept;
 	[[nodiscard]] std::uint64_t Revision() const noexcept;
 	[[nodiscard]] ProblemsSnapshot Snapshot(const ProblemsSnapshotQuery& query = {}) const;
-	[[nodiscard]] MarkerSubscriptionResult Subscribe(MarkerChangeListener listener);
-	void Unsubscribe(MarkerSubscriptionId subscriptionId) noexcept;
+	//! Retain the result or take the registration. Either may outlive this service.
+	[[nodiscard]] MarkerSubscriptionResult Observe(MarkerChangeListener listener);
 
 	[[nodiscard]] static bool IsValidStableId(std::string_view value) noexcept;
 	//! Marker producers, queries and views must agree on resource identity.
@@ -233,54 +362,26 @@ public:
 	[[nodiscard]] static std::wstring ResourceKey(const platform::uri::Uri& resource);
 
 private:
-	struct CollectionKey final {
-		std::string ownerId;
-		std::uint64_t generation{};
-		std::string collectionId;
-
-		[[nodiscard]] bool operator<(const CollectionKey& right) const noexcept;
-	};
-
-	struct StoredResource final {
-		platform::uri::Uri resource;
-		std::vector<ProblemMarker> markers;
-	};
-
-	struct CollectionState final {
-		MarkerCollectionIdentity identity;
-		std::map<std::wstring, StoredResource, std::less<>> resources;
-	};
-
 	[[nodiscard]] MarkerOperationResult ResultLocked(EMarkerOperationStatus status) const noexcept;
 	[[nodiscard]] bool IsStopped() const noexcept;
 	[[nodiscard]] bool IsExpectedRevisionCurrentLocked(const std::optional<std::uint64_t>& expectedRevision) const noexcept;
 	[[nodiscard]] bool CanAdvanceRevisionLocked() const noexcept;
 	void AdvanceRevisionLocked() noexcept;
 	void RemoveOwnerDataLocked(const MarkerOwner& owner) noexcept;
-	[[nodiscard]] bool EnqueueNotificationLocked(MarkerChange change) noexcept;
+	[[nodiscard]] bool EraseResourceLocked(const MarkerCollectionIdentity& collection, const std::wstring& resourceKey);
+	[[nodiscard]] bool EnqueueNotificationLocked(EMarkerChangeKind kind, const MarkerOwner& owner,
+		const MarkerCollectionIdentity* collection, const platform::uri::Uri* resource) noexcept;
 	void DrainNotifications() noexcept;
 	[[nodiscard]] bool WaitForNotificationDrain() noexcept;
 	[[nodiscard]] bool IsNotificationDispatchThreadLocked() const noexcept;
 	static void SaturatingIncrement(std::uint64_t& value) noexcept;
 
-	mutable std::mutex m_mutex;
-	std::uint64_t m_revision{};
-	bool m_stopped{};
-	MarkerServiceLimits m_limits;
-	//! This registry includes disposed IDs. It is intentionally never evicted before Stop().
-	std::map<std::string, std::uint64_t, std::less<>> m_ownerGenerations;
-	//! A disposed generation remains a fence; it must never be resurrected by a late extension callback.
-	std::map<std::string, std::uint64_t, std::less<>> m_disposedOwnerGenerations;
-	std::map<CollectionKey, CollectionState> m_collections;
-	std::map<MarkerSubscriptionId, MarkerChangeListener> m_listeners;
-	MarkerSubscriptionId m_nextSubscriptionId{ 1 };
-
-	mutable std::mutex m_notificationMutex;
-	std::condition_variable m_notificationDrained;
-	std::deque<MarkerChange> m_notificationQueue;
-	bool m_dispatchingNotifications{};
-	std::thread::id m_notificationDispatchThreadId;
-	std::uint64_t m_droppedNotificationCount{};
+	using ListenerRegistry = platform::foundation::ListenerRegistry<
+		MarkerSubscriptionId, MarkerChangeListener, IMarkerSubscription>;
+	class Model;
+	class Delivery;
+	const std::unique_ptr<Model> m_model;
+	const std::unique_ptr<Delivery> m_delivery;
 };
 
 } // namespace workbench::problems

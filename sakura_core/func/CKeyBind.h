@@ -18,26 +18,43 @@
 #pragma once
 
 #include <Windows.h>
+#include <string>
+#include <type_traits>
+#include <vector>
 #include "Funccode_enum.h"
 
 class CFuncLookup;
 class CNativeW;
+struct CommonSetting_KeyBind;
 
 //! キー情報を保持する
 struct KEYDATA {
+	[[nodiscard]] short KeyCode() const noexcept { return m_nKeyCode; }
+	[[nodiscard]] const WCHAR* Name() const noexcept { return m_szKeyName; }
+	[[nodiscard]] EFunctionCode Function(size_t state) const noexcept { return m_nFuncCodeArr[state]; }
+	void SetKeyCode(short code) noexcept { m_nKeyCode = code; }
+	void SetName(const WCHAR* name);
+	void Assign(size_t state, EFunctionCode code) noexcept { m_nFuncCodeArr[state] = code; }
+
+private:
+	// 共有メモリ上の順序と型を維持する。ポインターや所有オブジェクトを追加しない。
+
 	/*! キーコード	*/
-	short			m_nKeyCode;
+	short			m_nKeyCode{};
 	
 	/*!	キーの名前	*/
-	WCHAR			m_szKeyName[30];
+	WCHAR			m_szKeyName[30]{};
 	
 	/*!	対応する機能番号
 
 		SHIFT, CTRL, ALTの３つのシフト状態のそれぞれに対して
 		機能を割り当てるため、配列になっている。
 	*/
-	EFunctionCode	m_nFuncCodeArr[8];
+	EFunctionCode	m_nFuncCodeArr[8]{};
 };
+
+static_assert(std::is_standard_layout_v<KEYDATA> && std::is_trivially_copyable_v<KEYDATA>);
+static_assert(sizeof(KEYDATA) == 96 && alignof(KEYDATA) == 4);
 
 /*! 仮想キーコード独自拡張 */
 #define VKEX_DBL_CLICK		0x0100	// ダブルクリック
@@ -77,24 +94,25 @@ public:
 	/*
 	||  参照系メンバ関数
 	*/
-	static HACCEL CreateAccerelator( int nKeyNameArrNum, KEYDATA* pKeyNameArr );
-	static EFunctionCode GetFuncCode( WORD nAccelCmd, int nKeyNameArrNum, KEYDATA* pKeyNameArr, BOOL bGetDefFuncCode = TRUE );
-	static EFunctionCode GetFuncCodeAt( KEYDATA& KeyData, int nState, BOOL bGetDefFuncCode = TRUE );	/* 特定のキー情報から機能コードを取得する */	// 2007.02.24 ryoji
+	static HACCEL CreateAccerelator( int nKeyNameArrNum, const KEYDATA* pKeyNameArr );
+	// 逆引き表とキー配列は呼び出し側が指定する同じ設定から参照する。
+	[[nodiscard]] static EFunctionCode GetFuncCode(WORD nAccelCmd, const CommonSetting_KeyBind& keys, BOOL bGetDefFuncCode = TRUE);
+	static EFunctionCode GetFuncCodeAt( const KEYDATA& KeyData, int nState, BOOL bGetDefFuncCode = TRUE );	/* 特定のキー情報から機能コードを取得する */	// 2007.02.24 ryoji
 	static EFunctionCode GetDefFuncCode( int nKeyCode, int nState );	/* キーのデフォルト機能を取得する */	// 2007.02.22 ryoji
 
 	//! キー割り当て一覧を作成する
-	static int CreateKeyBindList( HINSTANCE hInstance, int nKeyNameArrNum, KEYDATA* pKeyNameArr, CNativeW& cMemList, CFuncLookup* pcFuncLookup, BOOL bGetDefFuncCode = TRUE );
-	static int GetKeyStr( HINSTANCE hInstance, int nKeyNameArrNum, KEYDATA* pKeyNameArr, CNativeW& cMemList, int nFuncId, BOOL bGetDefFuncCode = TRUE );	/* 機能に対応するキー名の取得 */
-	static int GetKeyStrList( HINSTANCE	hInstance, int nKeyNameArrNum,KEYDATA* pKeyNameArr, CNativeW*** pppcMemList, int nFuncId, BOOL bGetDefFuncCode = TRUE );	/* 機能に対応するキー名の取得(複数) */
-	static WCHAR* GetMenuLabel( HINSTANCE hInstance, int nKeyNameArrNum, KEYDATA* pKeyNameArr, int nFuncId, WCHAR* pszLabel, const WCHAR* pszKey, BOOL bKeyStr, int nLabelSize, BOOL bGetDefFuncCode = TRUE );	/* メニューラベルの作成 */	// add pszKey	2010/5/17 Uchi
+	static int CreateKeyBindList( HINSTANCE hInstance, int nKeyNameArrNum, const KEYDATA* pKeyNameArr, CNativeW& cMemList, const CFuncLookup* pcFuncLookup, BOOL bGetDefFuncCode = TRUE );
+	static int GetKeyStr( HINSTANCE hInstance, int nKeyNameArrNum, const KEYDATA* pKeyNameArr, CNativeW& cMemList, int nFuncId, BOOL bGetDefFuncCode = TRUE );	/* 機能に対応するキー名の取得 */
+	[[nodiscard]] static std::vector<CNativeW> GetKeyStrList(int count, const KEYDATA* keys, int function, BOOL useDefaults = TRUE);	/* 機能に対応するキー名の取得(複数) */
+	static WCHAR* GetMenuLabel( HINSTANCE hInstance, int nKeyNameArrNum, const KEYDATA* pKeyNameArr, int nFuncId, WCHAR* pszLabel, const WCHAR* pszKey, BOOL bKeyStr, int nLabelSize, BOOL bGetDefFuncCode = TRUE );	/* メニューラベルの作成 */	// add pszKey	2010/5/17 Uchi
 
-	static WCHAR* MakeMenuLabel(const WCHAR* sName, const WCHAR* sKey);
+	[[nodiscard]] static std::wstring MakeMenuLabel(const WCHAR* sName, const WCHAR* sKey);
 
 protected:
 	/*
 	||  実装ヘルパ関数
 	*/
-	static bool GetKeyStrSub(int& nKeyNameArrBegin, int nKeyNameArrEnd, KEYDATA* pKeyNameArr,
+	static bool GetKeyStrSub(int& nKeyNameArrBegin, int nKeyNameArrEnd, const KEYDATA* pKeyNameArr,
 			int nShiftState, CNativeW& cMemList, int nFuncId, BOOL bGetDefFuncCode );
 };
 #endif /* SAKURA_CKEYBIND_9B930CDD_DCA8_4096_B61C_37CED61C575A_H_ */

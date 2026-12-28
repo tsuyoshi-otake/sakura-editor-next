@@ -26,17 +26,16 @@ constexpr std::size_t kMaximumFolderDisplayNameLength = 256U;
 
 WorkspaceConfigurationParseResult Failed(EWorkspaceConfigurationDiagnosticCode code, const char* message)
 {
-	WorkspaceConfigurationParseResult result;
-	result.diagnostics.push_back({ code, message });
-	return result;
+	return { nullptr, { { code, message } } };
 }
 
 std::wstring ToLowerInvariant(std::wstring_view value)
 {
 	std::wstring result(value);
-	for (auto& character : result) character = character <= 0x7f
-		? (character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character)
-		: static_cast<wchar_t>(std::towlower(character));
+	std::ranges::transform(result, result.begin(), [](wchar_t character) {
+		if (character > 0x7f) return static_cast<wchar_t>(std::towlower(character));
+		return character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character;
+	});
 	return result;
 }
 
@@ -110,7 +109,7 @@ std::optional<platform::uri::Uri> NormalizeFolderResource(const platform::uri::U
 	path = RemoveTrailingFolderSeparator(isFile, uri.Authority(), std::move(path));
 	auto result = platform::uri::Uri::FromComponents(
 		scheme, uri.Authority(), std::move(path), uri.Query(), uri.Fragment(), isFile ? true : uri.HasAuthority());
-	return result ? std::move(result.value) : std::nullopt;
+	return std::move(result).ToOptional();
 }
 
 std::optional<platform::uri::Uri> Canonicalize(const platform::uri::Uri& uri)
@@ -123,7 +122,7 @@ std::optional<platform::uri::Uri> Canonicalize(const platform::uri::Uri& uri)
 	auto result = platform::uri::Uri::FromComponents(
 		normalized->Scheme(), localFileAuthority ? std::wstring {} : normalized->Authority(), normalized->Path(),
 		normalized->Query(), normalized->Fragment(), isFile ? true : normalized->HasAuthority());
-	return result ? std::move(result.value) : std::nullopt;
+	return std::move(result).ToOptional();
 }
 
 bool IsValidDisplayName(std::wstring_view value) noexcept
@@ -169,11 +168,11 @@ std::optional<platform::uri::Uri> ResolvePath(const platform::uri::Uri& workspac
 		}
 		auto absolute = platform::uri::Uri::FromWindowsPath(path);
 		if (!absolute) return std::nullopt;
-		return Canonicalize(*absolute.value);
+		return Canonicalize(*absolute.Value());
 	}
 	std::replace(path.begin(), path.end(), L'\\', L'/');
 	std::wstring resolved;
-	if (!path.empty() && path.front() == L'/') {
+	if (path.starts_with(L'/')) {
 		resolved = NormalizeUriPath(path);
 	} else {
 		const auto separator = workspaceConfigUri.Path().find_last_of(L'/');
@@ -185,7 +184,7 @@ std::optional<platform::uri::Uri> ResolvePath(const platform::uri::Uri& workspac
 	auto result = platform::uri::Uri::FromComponents(
 		workspaceConfigUri.Scheme(), workspaceConfigUri.Authority(), std::move(resolved), std::nullopt, std::nullopt,
 		workspaceConfigUri.HasAuthority());
-	return result ? Canonicalize(*result.value) : std::nullopt;
+	return result ? Canonicalize(*result.Value()) : std::nullopt;
 }
 
 std::optional<platform::uri::Uri> ResolveFolder(
@@ -213,7 +212,7 @@ std::optional<platform::uri::Uri> ResolveFolder(
 	if (!value) { failure = EWorkspaceConfigurationDiagnosticCode::FolderUriMustBeString; return std::nullopt; }
 	auto parsed = platform::uri::Uri::Parse(*value);
 	if (!parsed) { failure = EWorkspaceConfigurationDiagnosticCode::InvalidFolderUri; return std::nullopt; }
-	auto canonical = Canonicalize(*parsed.value);
+	auto canonical = Canonicalize(*parsed.Value());
 	if (!canonical || !IsWorkspaceResourceUri(*canonical)) {
 		failure = EWorkspaceConfigurationDiagnosticCode::InvalidFolderUri;
 		return std::nullopt;
@@ -230,14 +229,17 @@ WorkspaceConfigurationParseResult CWorkspaceConfigurationDocumentParser::Parse(
 	if (!canonicalConfigUri || !IsWorkspaceResourceUri(*canonicalConfigUri)) return Failed(EWorkspaceConfigurationDiagnosticCode::InvalidFolderUri, "workspace configuration resource is invalid");
 	auto parsed = platform::serialization::CJsoncDocument::Parse(utf8);
 	if (!parsed.Succeeded()) return Failed(EWorkspaceConfigurationDiagnosticCode::JsoncParseFailed, "workspace JSONC document could not be parsed");
-	const auto* root = std::get_if<platform::serialization::JsoncValue::Object>(&parsed.value->Value());
+	const auto* root = std::get_if<platform::serialization::JsoncValue::Object>(&parsed.Document()->Value());
 	if (!root) return Failed(EWorkspaceConfigurationDiagnosticCode::RootMustBeObject, "workspace document root must be an object");
 
-	WorkspaceConfigurationDocument document;
+	std::vector<WorkspaceConfigurationFolder> acceptedFolders;
+	std::optional<platform::serialization::JsoncValue::Object> acceptedSettings;
+	std::vector<WorkspaceFileMemberDescriptor> members;
 	const auto folders = root->find(L"folders");
 	if (folders != root->end()) {
 		const auto* entries = std::get_if<platform::serialization::JsoncValue::Array>(&folders->second.Value());
 		if (!entries) return Failed(EWorkspaceConfigurationDiagnosticCode::FoldersMustBeArray, "workspace folders must be an array");
+		acceptedFolders.reserve((std::min)(entries->size(), kMaximumWorkspaceFolders));
 		std::set<std::wstring, std::less<>> identities;
 		for (const auto& entry : *entries) {
 			const auto* folder = std::get_if<platform::serialization::JsoncValue::Object>(&entry.Value());
@@ -267,9 +269,9 @@ WorkspaceConfigurationParseResult CWorkspaceConfigurationDocumentParser::Parse(
 				// First occurrence owns the descriptor. The warning deliberately has no URI text.
 				continue;
 			}
-			document.folders.push_back({ std::move(*uri), std::move(*displayName) });
+			acceptedFolders.emplace_back(std::move(*uri), std::move(*displayName));
 		}
-		if (document.folders.size() > kMaximumWorkspaceFolders) {
+		if (acceptedFolders.size() > kMaximumWorkspaceFolders) {
 			return Failed(EWorkspaceConfigurationDiagnosticCode::MaximumFoldersExceeded, "workspace folder limit exceeded");
 		}
 	}
@@ -277,21 +279,24 @@ WorkspaceConfigurationParseResult CWorkspaceConfigurationDocumentParser::Parse(
 	if (const auto settings = root->find(L"settings"); settings != root->end()) {
 		const auto* object = std::get_if<platform::serialization::JsoncValue::Object>(&settings->second.Value());
 		if (!object) return Failed(EWorkspaceConfigurationDiagnosticCode::SettingsMustBeObject, "workspace settings must be an object");
-		document.settings = *object;
+		acceptedSettings = *object;
 	}
+	members.reserve(2);
 	for (const auto [key, member] : { std::pair { L"tasks", EWorkspaceFileMember::Tasks }, std::pair { L"launch", EWorkspaceFileMember::Launch } }) {
-		if (const auto value = root->find(key); value != root->end()) document.fileMembers.push_back({ member, value->second });
+		if (const auto value = root->find(key); value != root->end()) members.emplace_back(member, value->second);
 	}
 
-	WorkspaceConfigurationParseResult result;
-	result.document = std::move(document);
+	std::vector<WorkspaceConfigurationDiagnostic> warnings;
 	// Report duplicate locations after all fatal validation so callers can retain
 	// the usable first-wins document while publishing a path-free warning.
 	if (folders != root->end()) {
 		const auto* entries = std::get_if<platform::serialization::JsoncValue::Array>(&folders->second.Value());
-		if (entries && result.document->folders.size() < entries->size()) result.diagnostics.push_back({ EWorkspaceConfigurationDiagnosticCode::DuplicateFolderUri, "duplicate workspace folder ignored" });
+		if (entries && acceptedFolders.size() < entries->size()) {
+			warnings.emplace_back(EWorkspaceConfigurationDiagnosticCode::DuplicateFolderUri, "duplicate workspace folder ignored");
+		}
 	}
-	return result;
+	return { std::make_shared<const WorkspaceConfigurationDocument>(std::move(acceptedFolders),
+		std::move(acceptedSettings), std::move(members)), std::move(warnings) };
 }
 
 std::optional<platform::uri::Uri> CWorkspaceConfigurationDocumentParser::NormalizeFolderUri(

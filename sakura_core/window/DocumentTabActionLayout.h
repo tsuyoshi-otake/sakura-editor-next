@@ -14,10 +14,10 @@
 namespace tabbar {
 
 struct ActionRect {
-	int left = 0;
-	int top = 0;
-	int right = 0;
-	int bottom = 0;
+	const int left = 0;
+	const int top = 0;
+	const int right = 0;
+	const int bottom = 0;
 
 	[[nodiscard]] constexpr bool IsEmpty() const noexcept
 	{
@@ -48,17 +48,17 @@ enum class DocumentTabAction {
 };
 
 struct DocumentTabActionLayout {
-	ActionRect preview;
-	ActionRect list;
-	ActionRect close;
-	int tabControlRight = 0;
-	int reservedRight = 0;
+	const ActionRect preview;
+	const ActionRect list;
+	const ActionRect close;
+	const int tabControlRight = 0;
+	const int reservedRight = 0;
 };
 
 struct DocumentTabContentLayout {
-	ActionRect icon;
-	ActionRect text;
-	ActionRect close;
+	const ActionRect icon;
+	const ActionRect text;
+	const ActionRect close;
 };
 
 enum class DocumentTabActionVisualState {
@@ -163,29 +163,20 @@ namespace detail {
 	const int margin = outerRight * 2 + actionCount * button + (actionCount - 1) * gap;
 	const int actionRight = (std::max)(clientLeft, clientRight - sizeBoxWidth);
 
-	DocumentTabActionLayout layout{};
-	layout.tabControlRight = (std::clamp)(actionRight - margin, clientLeft, clientRight);
-	layout.reservedRight = clientRight - layout.tabControlRight;
-
-	int nextRight = actionRight - outerRight;
-	if (showCloseAll) {
-		layout.close = detail::PlaceDocumentTabAction(
-			clientLeft, clientTop, clientBottom, nextRight, button, topInset);
-		nextRight -= button + gap;
-	} else {
-		layout.close = { clientLeft, clientTop, clientLeft, clientTop };
-	}
-	const int listRight = nextRight;
-	layout.list = detail::PlaceDocumentTabAction(
-		clientLeft, clientTop, clientBottom, listRight, button, topInset);
-	if (showMarkdownPreview) {
-		const int previewRight = listRight - button - gap;
-		layout.preview = detail::PlaceDocumentTabAction(
-			clientLeft, clientTop, clientBottom, previewRight, button, topInset);
-	} else {
-		layout.preview = { clientLeft, clientTop, clientLeft, clientTop };
-	}
-	return layout;
+	const int tabsRight = (std::clamp)(actionRight - margin, clientLeft, clientRight);
+	const ActionRect hidden{ clientLeft, clientTop, clientLeft, clientTop };
+	const auto place = [&](int right) {
+		return detail::PlaceDocumentTabAction(clientLeft, clientTop, clientBottom, right, button, topInset);
+	};
+	const int closeRight = actionRight - outerRight;
+	const int listRight = closeRight - (showCloseAll ? button + gap : 0);
+	return {
+		showMarkdownPreview ? place(listRight - button - gap) : hidden,
+		place(listRight),
+		showCloseAll ? place(closeRight) : hidden,
+		tabsRight,
+		clientRight - tabsRight,
+	};
 }
 
 [[nodiscard]] constexpr ActionRect CalculateDocumentTabActionGlyphBounds(
@@ -215,27 +206,24 @@ namespace detail {
 	const int closeSize = ScaleDocumentTabDip(24, dpi);
 	const int closeTrailing = ScaleDocumentTabDip(4, dpi);
 
-	ActionRect close{ tab.right, tab.top, tab.right, tab.top };
-	int textRight = (std::max)(tab.left, tab.right - trailing);
-	if (showClose) {
-		const int closeRight = (std::max)(tab.left, tab.right - closeTrailing);
-		const int closeLeft = (std::max)(tab.left, closeRight - closeSize);
-		const int closeHeight = (std::min)(closeSize, tab.Height());
-		const int closeTop = tab.top + (tab.Height() - closeHeight) / 2;
-		close = { closeLeft, closeTop, closeRight, closeTop + closeHeight };
-		textRight = (std::max)(tab.left, closeLeft - gap);
-	}
-
+	const auto close = [&]() -> ActionRect {
+		if (!showClose) return { tab.right, tab.top, tab.right, tab.top };
+		const int right = (std::max)(tab.left, tab.right - closeTrailing);
+		const int left = (std::max)(tab.left, right - closeSize);
+		const int height = (std::min)(closeSize, tab.Height());
+		const int top = tab.top + (tab.Height() - height) / 2;
+		return { left, top, right, top + height };
+	}();
+	const int textRight = (std::max)(tab.left, showClose ? close.left - gap : tab.right - trailing);
 	const int contentLeft = (std::min)(textRight, tab.left + leading);
-	ActionRect icon{ contentLeft, tab.top, contentLeft, tab.top };
-	int textLeft = contentLeft;
-	if (showIcon && contentLeft + iconSize + gap <= textRight) {
-		const int iconTop = tab.top + (tab.Height() - (std::min)(iconSize, tab.Height())) / 2;
-		icon = { contentLeft, iconTop, contentLeft + iconSize,
-			iconTop + (std::min)(iconSize, tab.Height()) };
-		textLeft = icon.right + gap;
-	}
-	return { icon, { (std::min)(textLeft, textRight), tab.top, textRight, tab.bottom }, close };
+	const bool fitsIcon = showIcon && contentLeft + iconSize + gap <= textRight;
+	const int iconHeight = (std::min)(iconSize, tab.Height());
+	const int iconTop = tab.top + (tab.Height() - iconHeight) / 2;
+	const ActionRect icon = fitsIcon
+		? ActionRect{ contentLeft, iconTop, contentLeft + iconSize, iconTop + iconHeight }
+		: ActionRect{ contentLeft, tab.top, contentLeft, tab.top };
+	const int textLeft = fitsIcon ? icon.right + gap : contentLeft;
+	return { icon, { textLeft, tab.top, textRight, tab.bottom }, close };
 }
 
 [[nodiscard]] constexpr DocumentTabAction HitTestDocumentTabAction(

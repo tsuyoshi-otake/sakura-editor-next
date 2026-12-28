@@ -74,8 +74,7 @@ HMENU CMRUFile::CreateMenu( CMenuDrawer* pCMenuDrawer ) const
 HMENU CMRUFile::CreateMenu( HMENU	hMenuPopUp, CMenuDrawer* pCMenuDrawer ) const
 {
 	WCHAR	szMenu[_MAX_PATH * 2 + 10];				//	メニューキャプション
-	bool	bFavorite;
-	const BOOL bMenuIcon = m_pShareData->m_Common.m_sWindow.m_bMenuIcon;
+	const BOOL bMenuIcon = m_pShareData->CommonSettings().m_sWindow.m_bMenuIcon;
 
 	CFileNameManager::getInstance()->TransformFileName_MakeCache();
 	
@@ -92,7 +91,7 @@ HMENU CMRUFile::CreateMenu( HMENU	hMenuPopUp, CMenuDrawer* pCMenuDrawer ) const
 		/* MRUリストの中にある開かれていないファイル */
 
 		const EditInfo	*p = m_cRecentFile.GetItem( i );
-		bFavorite = m_cRecentFile.IsFavorite( i );
+		const bool bFavorite = m_cRecentFile.IsFavorite( i );
 		bool bFavoriteLabel = bFavorite && !bMenuIcon;
 		CFileNameManager::getInstance()->GetMenuFullLabel_MRU( szMenu, int(std::size(szMenu)), p, -1, bFavoriteLabel, i, dcFont.GetHDC() );
 
@@ -189,32 +188,31 @@ bool CMRUFile::GetEditInfo( const WCHAR* pszPath, EditInfo* pfi ) const
 	@date 2001.03.29 MIK リムーバブルディスク上のファイルを登録しないようにした。
 	@date 2001.12.26 YAZAKI CShareData::AddMRUListから移動
 */
-void CMRUFile::Add( EditInfo* pEditInfo )
+void CMRUFile::Add( const EditInfo* pEditInfo )
 {
 	//	ファイル名が無ければ無視
-	if( nullptr == pEditInfo || pEditInfo->m_szPath[0] == L'\0' ){
+	if( nullptr == pEditInfo || pEditInfo->Path()[0] == L'\0' ){
 		return;
 	}
 	
 	// すでに登録されている場合は、除外指定を無視する
-	if( -1 == m_cRecentFile.FindItemByPath( pEditInfo->m_szPath ) ){
-		int nSize = m_pShareData->m_sHistory.m_aExceptMRU.size();
-		for( int i = 0 ; i < nSize; i++ ){
+	if( -1 == m_cRecentFile.FindItemByPath( pEditInfo->Path() ) ){
+		for (const auto& excluded : m_pShareData->History().ExcludedPaths()) {
 			WCHAR szExceptMRU[_MAX_PATH];
-			CFileNameManager::ExpandMetaToFolder( m_pShareData->m_sHistory.m_aExceptMRU[i], szExceptMRU, int(std::size(szExceptMRU)) );
-			if( nullptr != wcsistr( pEditInfo->m_szPath,  szExceptMRU) ){
+			CFileNameManager::ExpandMetaToFolder(excluded.c_str(), szExceptMRU, int(std::size(szExceptMRU)));
+			if( nullptr != wcsistr( pEditInfo->Path(),  szExceptMRU) ){
 				return;
 			}
 		}
 	}
 	EditInfo tmpEditInfo = *pEditInfo;
-	tmpEditInfo.m_bIsModified = FALSE; // 変更フラグを無効に
+	tmpEditInfo.SetModified(false); // 変更フラグを無効に
 
 	WCHAR	szDrive[_MAX_DRIVE];
 	WCHAR	szDir[_MAX_DIR];
 	WCHAR	szFolder[_MAX_PATH + 1];	//	ドライブ＋フォルダー
 
-	_wsplitpath_s( pEditInfo->m_szPath, szDrive, std::size(szDrive), szDir, std::size(szDir), nullptr, 0, nullptr, 0 );	//	ドライブとフォルダーを取り出す。
+	_wsplitpath_s( pEditInfo->Path(), szDrive, std::size(szDrive), szDir, std::size(szDir), nullptr, 0, nullptr, 0 );	//	ドライブとフォルダーを取り出す。
 
 	//	Jan.  10, 2006 genta USBメモリはRemovable mediaと認識されるようなので，
 	//	一応無効化する．
@@ -233,7 +231,7 @@ void CMRUFile::Add( EditInfo* pEditInfo )
 
 	m_cRecentFile.AppendItem( &tmpEditInfo );
 	
-	::SHAddToRecentDocs( SHARD_PATH, pEditInfo->m_szPath );
+	::SHAddToRecentDocs( SHARD_PATH, pEditInfo->Path() );
 }
 
 /*EOF*/

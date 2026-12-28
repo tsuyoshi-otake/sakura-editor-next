@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -44,8 +45,14 @@ enum class EGitResourceGroup : std::uint8_t {
 //! Bin path, and it is derived from the context's repository root there.
 //!
 struct GitStageResource final {
-	std::wstring path;
-	EGitResourceGroup group{ EGitResourceGroup::WorkingTree };
+	// A row is published as one value. A change in identity or status requires
+	// a new operand, so a confirmed row cannot acquire another path or group.
+	GitStageResource(std::wstring path, EGitResourceGroup group, bool isUntracked, bool isDeletion)
+		: m_path(std::move(path)), m_group(group), m_untracked(isUntracked), m_isDeletion(isDeletion) {}
+
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
+	[[nodiscard]] EGitResourceGroup Group() const noexcept { return m_group; }
+
 	//!
 	//! @brief Upstream's `Status.UNTRACKED` / `Status.IGNORED`.
 	//!
@@ -56,13 +63,23 @@ struct GitStageResource final {
 	//! by the group. Reading the group there would run `git checkout` against a
 	//! path that has nothing in the index to restore from.
 	//!
-	bool untracked{};
+	[[nodiscard]] bool IsUntracked() const noexcept { return m_untracked; }
 	//! Upstream's `Status.DELETED`. It selects the "restore" wording of the
 	//! discard confirmation, which is a materially different sentence from
 	//! "discard changes in".
-	bool deleted{};
+	[[nodiscard]] bool IsDeletion() const noexcept { return m_isDeletion; }
 
-	[[nodiscard]] bool operator==(const GitStageResource&) const = default;
+	[[nodiscard]] bool operator==(const GitStageResource& other) const noexcept
+	{
+		return m_group == other.m_group && m_path == other.m_path
+			&& m_untracked == other.m_untracked && m_isDeletion == other.m_isDeletion;
+	}
+
+private:
+	std::wstring m_path;
+	EGitResourceGroup m_group;
+	bool m_untracked;
+	bool m_isDeletion;
 };
 
 //! Runs one git command in the repository the context names.
@@ -84,11 +101,22 @@ using GitStageMessagePresenter = std::function<void(std::wstring_view message)>;
 using GitTrashDeleter = std::function<std::vector<std::wstring>(const std::vector<std::wstring>& absolutePaths)>;
 
 //! One button of a discard confirmation, with the exact rows it discards.
-struct GitDiscardChoice final {
-	std::wstring label;
-	std::vector<GitStageResource> resources;
+class GitDiscardChoice final {
+public:
+	GitDiscardChoice(std::wstring label, std::vector<GitStageResource> resources)
+		: m_label(std::move(label)), m_resources(std::move(resources)) {}
 
-	[[nodiscard]] bool operator==(const GitDiscardChoice&) const = default;
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
+	[[nodiscard]] const auto& Resources() const noexcept { return m_resources; }
+
+	[[nodiscard]] bool operator==(const GitDiscardChoice& other) const
+	{
+		return m_label == other.m_label && m_resources == other.m_resources;
+	}
+
+private:
+	std::wstring m_label;
+	std::vector<GitStageResource> m_resources;
 };
 
 //!
@@ -100,13 +128,17 @@ struct GitDiscardChoice final {
 //! fact a single "are you sure" would destroy.
 //!
 struct GitDiscardPrompt final {
-	std::wstring message;
+	const std::wstring message;
 	//! `MessageOptions.detail`. Empty when upstream passes none, including the
 	//! mixed case, which folds its detail into `message` instead.
-	std::wstring detail;
-	std::vector<GitDiscardChoice> choices;
+	const std::wstring detail;
+	const std::vector<GitDiscardChoice> choices;
 
-	[[nodiscard]] bool operator==(const GitDiscardPrompt&) const = default;
+	[[nodiscard]] bool operator==(const GitDiscardPrompt& other) const
+	{
+		return message == other.message && detail == other.detail
+			&& choices == other.choices;
+	}
 };
 
 //! Presents a modal confirmation and returns the chosen index into `choices`,
@@ -123,13 +155,13 @@ using GitDiscardConfirmationPresenter = std::function<std::optional<std::size_t>
 struct GitStageCommandContext final {
 	//! Absolute repository root. Only the Recycle Bin path needs it, because a
 	//! shell delete takes an absolute path while every git pathspec does not.
-	std::wstring repositoryRoot;
-	GitStageCommandInvoker run;
-	GitDiscardConfirmationPresenter confirm;
-	GitStageMessagePresenter message;
-	GitTrashDeleter trash;
+	const std::wstring repositoryRoot;
+	const GitStageCommandInvoker run;
+	const GitDiscardConfirmationPresenter confirm;
+	const GitStageMessagePresenter message;
+	const GitTrashDeleter trash;
 	//! Optional localization callback for discard prompts and stage messages.
-	GitRefTextResolver text;
+	const GitRefTextResolver text;
 };
 
 enum class EGitStageCommandStatus : std::uint8_t {
@@ -150,12 +182,15 @@ enum class EGitStageCommandStatus : std::uint8_t {
 };
 
 struct GitStageCommandResult final {
-	EGitStageCommandStatus status{ EGitStageCommandStatus::Failed };
+	const EGitStageCommandStatus status{ EGitStageCommandStatus::Failed };
 	//! Empty unless `status` is `Failed` or `UnsupportedMergeConflict`.
-	std::wstring message;
+	const std::wstring message;
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitStageCommandStatus::Succeeded; }
-	[[nodiscard]] bool operator==(const GitStageCommandResult&) const = default;
+	[[nodiscard]] bool operator==(const GitStageCommandResult& other) const
+	{
+		return status == other.status && message == other.message;
+	}
 };
 
 //!
@@ -166,8 +201,8 @@ struct GitStageCommandResult final {
 //! the chunk is built, so both limits are reserved against before splitting.
 //!
 struct GitPathChunkLimits final {
-	std::size_t maximumArguments{ kMaximumGitArguments };
-	std::size_t maximumCommandLineLength{ kMaximumGitCommandLineLength };
+	const std::size_t maximumArguments{ kMaximumGitArguments };
+	const std::size_t maximumCommandLineLength{ kMaximumGitCommandLineLength };
 
 	//! Subtracts what the runner adds for this repository: the `-C` pair and an
 	//! allowance for the quoted `git.exe` path that becomes argv[0].

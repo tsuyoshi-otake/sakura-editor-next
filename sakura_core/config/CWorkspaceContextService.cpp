@@ -8,6 +8,8 @@
 #include "StdAfx.h"
 
 #include "config/CWorkspaceContextService.h"
+#include "config/ChangeListeners.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <cwctype>
@@ -16,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace config {
@@ -79,11 +82,10 @@ void AppendIdentityPart(std::wstring& target, std::wstring_view value)
 std::wstring ToLowerInvariant(std::wstring_view value)
 {
 	std::wstring result(value);
-	for (auto& character : result) {
-		character = character <= 0x7f
-			? (character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character)
-			: static_cast<wchar_t>(std::towlower(character));
-	}
+	std::transform(result.begin(), result.end(), result.begin(), [](wchar_t character) {
+		if (character > 0x7f) return static_cast<wchar_t>(std::towlower(character));
+		return character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character;
+	});
 	return result;
 }
 
@@ -119,9 +121,18 @@ bool HasBoundedUriEncoding(const platform::uri::Uri& uri) noexcept
 		&& (!uri.Fragment() || addComponent(*uri.Fragment()));
 }
 
-struct CanonicalUri final {
-	platform::uri::Uri uri;
-	std::wstring comparisonKey;
+class CanonicalUri final {
+public:
+	CanonicalUri(platform::uri::Uri resource, std::wstring key)
+		: m_uri(std::move(resource)), m_key(std::move(key)) {}
+
+	[[nodiscard]] const platform::uri::Uri& Resource() const & noexcept { return m_uri; }
+	[[nodiscard]] platform::uri::Uri Resource() && { return std::move(m_uri); }
+	[[nodiscard]] const std::wstring& Key() const noexcept { return m_key; }
+
+private:
+	platform::uri::Uri m_uri;
+	std::wstring m_key;
 };
 
 std::optional<CanonicalUri> CanonicalizeUri(const platform::uri::Uri& uri)
@@ -129,7 +140,7 @@ std::optional<CanonicalUri> CanonicalizeUri(const platform::uri::Uri& uri)
 	if (!HasBoundedUriEncoding(uri)) {
 		return std::nullopt;
 	}
-	const auto comparisonKey = platform::uri::UriIdentityService::MakeComparisonKey(uri);
+	auto comparisonKey = platform::uri::UriIdentityService::MakeComparisonKey(uri);
 	if (comparisonKey.empty() || comparisonKey.size() > kMaximumUriComparisonKeyLength) {
 		return std::nullopt;
 	}
@@ -145,7 +156,7 @@ std::optional<CanonicalUri> CanonicalizeUri(const platform::uri::Uri& uri)
 	if (!canonical) {
 		return std::nullopt;
 	}
-	return CanonicalUri { std::move(*canonical.value), comparisonKey };
+	return CanonicalUri { std::move(canonical).TakeValue(), std::move(comparisonKey) };
 }
 
 bool IsFolderUriConceptValid(const platform::uri::Uri& uri) noexcept
@@ -197,68 +208,67 @@ std::wstring OperationFingerprintPrefix(std::wstring_view method, const Workspac
 	return fingerprint;
 }
 
-struct PreparedContext final {
-	WorkspaceContextSnapshot snapshot;
-	std::wstring fingerprint;
-	bool valid = false;
-	std::string failureReason;
+class PreparedContext final {
+public:
+	PreparedContext(WorkspaceContextSnapshot snapshot, std::wstring key)
+		: m_snapshot(std::move(snapshot)), m_fingerprint(std::move(key)) {}
+
+	explicit PreparedContext(std::string failure) : m_failure(std::move(failure)) {}
+
+	[[nodiscard]] bool Valid() const noexcept { return m_snapshot.has_value(); }
+	[[nodiscard]] const WorkspaceContextSnapshot& Snapshot() const { return m_snapshot.value(); }
+	[[nodiscard]] const std::wstring& Fingerprint() const & noexcept { return m_fingerprint; }
+	[[nodiscard]] std::wstring Fingerprint() && noexcept { return std::move(m_fingerprint); }
+	[[nodiscard]] std::string FailureReason() && noexcept { return std::move(m_failure); }
+
+private:
+	std::optional<WorkspaceContextSnapshot> m_snapshot;
+	std::wstring m_fingerprint;
+	std::string m_failure;
 };
 
 PreparedContext PrepareEmpty(const WorkspaceContextOperation& operation, std::uint64_t generation, std::wstring_view emptyWindowIdentity)
 {
-	PreparedContext prepared;
-	prepared.fingerprint = OperationFingerprintPrefix(L"empty", operation);
-	const auto identity = MakeWorkspaceIdentity(EWorkspaceKind::Empty, emptyWindowIdentity, std::nullopt, {});
+	auto fingerprint = OperationFingerprintPrefix(L"empty", operation);
+	auto identity = MakeWorkspaceIdentity(EWorkspaceKind::Empty, emptyWindowIdentity, std::nullopt, {});
 	if (!identity) {
-		prepared.failureReason = "immutable empty-window identity is invalid";
-		return prepared;
+		return PreparedContext("immutable empty-window identity is invalid");
 	}
-	prepared.snapshot = { generation, 0, EWorkspaceKind::Empty, std::nullopt, {}, *identity };
-	prepared.valid = true;
-	return prepared;
+	return { { generation, 0, EWorkspaceKind::Empty, std::nullopt, {}, std::move(*identity) }, std::move(fingerprint) };
 }
 
 PreparedContext PrepareFolder(const SetFolderRequest& request, std::uint64_t generation, std::wstring_view emptyWindowIdentity)
 {
-	PreparedContext prepared;
-	const auto canonicalFolder = CanonicalizeUri(request.folderUri);
+	auto canonicalFolder = CanonicalizeUri(request.folderUri);
 	if (!canonicalFolder || !IsBoundedExternalIdentifier(request.displayName)) {
-		prepared.failureReason = "folder URI or display identifier exceeds the supported bounds";
-		return prepared;
+		return PreparedContext("folder URI or display identifier exceeds the supported bounds");
 	}
-	prepared.fingerprint = OperationFingerprintPrefix(L"folder", request.operation);
-	AppendIdentityPart(prepared.fingerprint, canonicalFolder->comparisonKey);
-	AppendIdentityPart(prepared.fingerprint, request.displayName);
-	if (!IsFolderUriConceptValid(canonicalFolder->uri)) {
-		prepared.failureReason = "folder URI must identify a non-empty path";
-		return prepared;
+	auto fingerprint = OperationFingerprintPrefix(L"folder", request.operation);
+	AppendIdentityPart(fingerprint, canonicalFolder->Key());
+	AppendIdentityPart(fingerprint, request.displayName);
+	if (!IsFolderUriConceptValid(canonicalFolder->Resource())) {
+		return PreparedContext("folder URI must identify a non-empty path");
 	}
-	std::vector<std::wstring> folderKeys { canonicalFolder->comparisonKey };
-	const auto identity = MakeWorkspaceIdentity(EWorkspaceKind::Folder, emptyWindowIdentity, std::nullopt, folderKeys);
+	std::vector<std::wstring> folderKeys { canonicalFolder->Key() };
+	auto identity = MakeWorkspaceIdentity(EWorkspaceKind::Folder, emptyWindowIdentity, std::nullopt, folderKeys);
 	if (!identity) {
-		prepared.failureReason = "folder identity exceeds the supported bounds";
-		return prepared;
+		return PreparedContext("folder identity exceeds the supported bounds");
 	}
-	prepared.snapshot = { generation, 0, EWorkspaceKind::Folder, std::nullopt,
-		{ { std::move(canonicalFolder->uri), request.displayName } }, *identity };
-	prepared.valid = true;
-	return prepared;
+	return { { generation, 0, EWorkspaceKind::Folder, std::nullopt,
+		{ { std::move(*canonicalFolder).Resource(), request.displayName } }, std::move(*identity) }, std::move(fingerprint) };
 }
 
 PreparedContext PrepareWorkspace(const SetWorkspaceRequest& request, std::uint64_t generation, std::wstring_view emptyWindowIdentity)
 {
-	PreparedContext prepared;
 	if (request.folders.size() > kMaximumFolders) {
-		prepared.failureReason = "workspace folder count exceeds the supported bound";
-		return prepared;
+		return PreparedContext("workspace folder count exceeds the supported bound");
 	}
 
 	std::optional<CanonicalUri> configUri;
 	if (request.workspaceConfigUri) {
 		configUri = CanonicalizeUri(*request.workspaceConfigUri);
 		if (!configUri) {
-			prepared.failureReason = "workspace config URI exceeds the supported bounds";
-			return prepared;
+			return PreparedContext("workspace config URI exceeds the supported bounds");
 		}
 	}
 	std::vector<CanonicalUri> folders;
@@ -266,59 +276,55 @@ PreparedContext PrepareWorkspace(const SetWorkspaceRequest& request, std::uint64
 	for (const auto& folder : request.folders) {
 		auto canonical = CanonicalizeUri(folder.uri);
 		if (!canonical || !IsBoundedExternalIdentifier(folder.displayName)) {
-			prepared.failureReason = "workspace folder URI or display identifier exceeds the supported bounds";
-			return prepared;
+			return PreparedContext("workspace folder URI or display identifier exceeds the supported bounds");
 		}
 		folders.emplace_back(std::move(*canonical));
 	}
 
-	prepared.fingerprint = OperationFingerprintPrefix(L"workspace", request.operation);
-	AppendIdentityPart(prepared.fingerprint, configUri ? configUri->comparisonKey : std::wstring{});
+	auto fingerprint = OperationFingerprintPrefix(L"workspace", request.operation);
+	AppendIdentityPart(fingerprint, configUri ? configUri->Key() : std::wstring{});
 	for (const auto& folder : folders) {
-		AppendIdentityPart(prepared.fingerprint, folder.comparisonKey);
+		AppendIdentityPart(fingerprint, folder.Key());
 	}
 	for (const auto& folder : request.folders) {
-		AppendIdentityPart(prepared.fingerprint, folder.displayName);
+		AppendIdentityPart(fingerprint, folder.displayName);
 	}
-	if (!configUri || !IsWorkspaceConfigUriConceptValid(configUri->uri)) {
-		prepared.failureReason = "workspace requires a config URI with a non-empty path";
-		return prepared;
+	if (!configUri || !IsWorkspaceConfigUriConceptValid(configUri->Resource())) {
+		return PreparedContext("workspace requires a config URI with a non-empty path");
 	}
 	std::vector<std::wstring> folderKeys;
 	folderKeys.reserve(folders.size());
+	std::unordered_set<std::wstring_view> uniqueFolders;
+	uniqueFolders.reserve(folders.size());
 	std::vector<WorkspaceFolderDescriptor> descriptors;
 	descriptors.reserve(folders.size());
 	for (std::size_t index = 0; index < folders.size(); ++index) {
-		if (!IsFolderUriConceptValid(folders[index].uri)
-			|| std::find(folderKeys.begin(), folderKeys.end(), folders[index].comparisonKey) != folderKeys.end()) {
-			prepared.failureReason = "workspace folders must be unique non-empty canonical URIs";
-			return prepared;
+		if (!IsFolderUriConceptValid(folders[index].Resource())
+			|| !uniqueFolders.emplace(folders[index].Key()).second) {
+			return PreparedContext("workspace folders must be unique non-empty canonical URIs");
 		}
-		folderKeys.emplace_back(folders[index].comparisonKey);
-		descriptors.push_back({ std::move(folders[index].uri), request.folders[index].displayName });
+		folderKeys.emplace_back(folders[index].Key());
+		descriptors.emplace_back(std::move(folders[index]).Resource(), request.folders[index].displayName);
 	}
-	const auto identity = MakeWorkspaceIdentity(EWorkspaceKind::Workspace, emptyWindowIdentity, configUri->comparisonKey, folderKeys);
+	auto identity = MakeWorkspaceIdentity(EWorkspaceKind::Workspace, emptyWindowIdentity, configUri->Key(), folderKeys);
 	if (!identity) {
-		prepared.failureReason = "workspace identity exceeds the supported bounds";
-		return prepared;
+		return PreparedContext("workspace identity exceeds the supported bounds");
 	}
-	prepared.snapshot = { generation, 0, EWorkspaceKind::Workspace, std::move(configUri->uri), std::move(descriptors), *identity };
-	prepared.valid = true;
-	return prepared;
+	return { { generation, 0, EWorkspaceKind::Workspace, std::move(*configUri).Resource(), std::move(descriptors), std::move(*identity) }, std::move(fingerprint) };
 }
 
 bool IsSameContext(const WorkspaceContextSnapshot& left, const WorkspaceContextSnapshot& right)
 {
-	if (left.kind != right.kind || left.workspaceIdentityKey != right.workspaceIdentityKey || left.workspaceConfigUri.has_value() != right.workspaceConfigUri.has_value()
-		|| left.folders.size() != right.folders.size()) {
+	if (left.Kind() != right.Kind() || left.IdentityKey() != right.IdentityKey() || left.WorkspaceConfigUri().has_value() != right.WorkspaceConfigUri().has_value()
+		|| left.Folders().size() != right.Folders().size()) {
 		return false;
 	}
-	if (left.workspaceConfigUri && !platform::uri::UriIdentityService::IsEqual(*left.workspaceConfigUri, *right.workspaceConfigUri)) {
+	if (left.WorkspaceConfigUri() && !platform::uri::UriIdentityService::IsEqual(*left.WorkspaceConfigUri(), *right.WorkspaceConfigUri())) {
 		return false;
 	}
-	for (std::size_t index = 0; index < left.folders.size(); ++index) {
-		if (left.folders[index].displayName != right.folders[index].displayName
-			|| !platform::uri::UriIdentityService::IsEqual(left.folders[index].uri, right.folders[index].uri)) {
+	for (std::size_t index = 0; index < left.Folders().size(); ++index) {
+		if (left.Folders()[index].displayName != right.Folders()[index].displayName
+			|| !platform::uri::UriIdentityService::IsEqual(left.Folders()[index].uri, right.Folders()[index].uri)) {
 			return false;
 		}
 	}
@@ -328,162 +334,114 @@ bool IsSameContext(const WorkspaceContextSnapshot& left, const WorkspaceContextS
 } // namespace
 
 struct CWorkspaceContextService::State final {
+	State(std::wstring identity, std::uint64_t initialGeneration)
+		: emptyWindowIdentity(std::move(identity)), generation(initialGeneration) {}
+
+private:
+	friend class CWorkspaceContextService;
 	struct CompletedOperation final {
-		std::wstring fingerprint;
-		WorkspaceContextResult result;
+		const std::wstring fingerprint;
+		const WorkspaceContextResult result;
 	};
 
 	static constexpr std::size_t kMaximumCompletedOperations = 1024;
-	mutable std::mutex mutex;
-	std::wstring emptyWindowIdentity;
+	using Observers = detail::ChangeListeners<WorkspaceContextChange, WorkspaceContextListener, WorkspaceContextSubscription>;
+	using Journal = std::map<std::string, CompletedOperation, std::less<>>;
+
+	//! A transaction holds the model lock until its snapshot or queued
+	//! change is complete. Notification delivery begins after the guard dies.
+	[[nodiscard]] std::lock_guard<std::mutex> Lock() { return std::lock_guard(m_mutex); }
+
+	[[nodiscard]] WorkspaceContextResult CurrentResultLocked(EWorkspaceContextOutcome outcome, std::string reason) const
+	{
+		return { outcome, snapshot.Revision(), std::move(reason), false, snapshot, std::nullopt };
+	}
+
+	[[nodiscard]] std::optional<WorkspaceContextResult> ReplayOrConflictLocked(
+		std::string_view operationId, std::wstring_view fingerprint) const
+	{
+		const auto found = completedOperations.find(operationId);
+		if (found == completedOperations.end()) return std::nullopt;
+		if (found->second.fingerprint != fingerprint) {
+			return CurrentResultLocked(EWorkspaceContextOutcome::Conflict,
+				"operationId was already used for a different request");
+		}
+		// Replay the exact historical result without delivering another change.
+		const auto& saved = found->second.result;
+		return WorkspaceContextResult{ saved.outcome, saved.revision, saved.reason, true, saved.snapshot, std::nullopt };
+	}
+
+	void RememberLocked(const std::string& operationId, std::wstring fingerprint, const WorkspaceContextResult& result)
+	{
+		// Finish both allocations before evicting an older replay entry.
+		const auto [entry, inserted] = completedOperations.try_emplace(operationId, std::move(fingerprint), result);
+		if (!inserted) return;
+		class Insertion final {
+		public:
+			Insertion(State& state, Journal::iterator position)
+				: m_state(state), m_position(position) {}
+			~Insertion() { if (!m_committed) m_state.completedOperations.erase(m_position); }
+			void Commit() noexcept { m_committed = true; }
+		private:
+			State& m_state;
+			const Journal::iterator m_position;
+			bool m_committed{};
+		} pending(*this, entry);
+		completedOperationOrder.push_back(operationId);
+		pending.Commit();
+		while (completedOperationOrder.size() > kMaximumCompletedOperations) {
+			completedOperations.erase(completedOperationOrder.front());
+			completedOperationOrder.pop_front();
+		}
+	}
+
+	[[nodiscard]] WorkspaceContextResult Apply(const WorkspaceContextOperation& operation, PreparedContext prepared)
+	{
+		bool shouldDrain = false;
+		const auto result = [&]() -> WorkspaceContextResult {
+			const auto lock = Lock();
+			if (!prepared.Valid()) {
+				return CurrentResultLocked(EWorkspaceContextOutcome::Failed, std::move(prepared).FailureReason());
+			}
+			if (const auto replay = ReplayOrConflictLocked(operation.operationId, prepared.Fingerprint())) return *replay;
+			const auto finish = [&](EWorkspaceContextOutcome outcome, std::string reason) {
+				auto rejected = CurrentResultLocked(outcome, std::move(reason));
+				RememberLocked(operation.operationId, std::move(prepared).Fingerprint(), rejected);
+				return rejected;
+			};
+			if (operation.expectedRevision && *operation.expectedRevision != snapshot.Revision()) {
+				return finish(EWorkspaceContextOutcome::Conflict, "expectedRevision does not match the current context revision");
+			}
+			if (IsSameContext(snapshot, prepared.Snapshot())) {
+				return finish(EWorkspaceContextOutcome::NotApplicable, "context already has the requested semantic value");
+			}
+			if (snapshot.Revision() == std::numeric_limits<std::uint64_t>::max()) {
+				return finish(EWorkspaceContextOutcome::Failed, "context revision cannot advance without losing monotonicity");
+			}
+
+			const auto next = prepared.Snapshot().AtRevision(snapshot.Revision() + 1);
+			const WorkspaceContextChange change{ next.Revision(), snapshot, next };
+			const WorkspaceContextResult accepted{ EWorkspaceContextOutcome::Succeeded, next.Revision(), {}, false, next, change };
+			RememberLocked(operation.operationId, std::move(prepared).Fingerprint(), accepted);
+			snapshot = next;
+			shouldDrain = observers->Enqueue(change);
+			return accepted;
+		}();
+		if (shouldDrain) Observers::Drain(observers);
+		return result;
+	}
+
+	const std::wstring emptyWindowIdentity;
+	const std::uint64_t generation;
 	WorkspaceContextSnapshot snapshot;
-	std::map<std::string, CompletedOperation, std::less<>> completedOperations;
+	Journal completedOperations;
 	std::deque<std::string> completedOperationOrder;
-	std::map<std::uint64_t, WorkspaceContextListener> listeners;
-	std::uint64_t nextListenerId = 1;
-	std::deque<WorkspaceContextChange> pendingNotifications;
-	bool notificationDrainActive = false;
+	const std::shared_ptr<Observers> observers = std::make_shared<Observers>();
+	std::mutex m_mutex;
 };
 
-namespace {
-
-using State = CWorkspaceContextService::State;
-
-WorkspaceContextResult CurrentResultLocked(const State& state, EWorkspaceContextOutcome outcome, std::string reason)
-{
-	return { outcome, state.snapshot.revision, std::move(reason), false, state.snapshot, std::nullopt };
-}
-
-std::optional<WorkspaceContextResult> ReplayOrConflictLocked(const State& state, std::string_view operationId, std::wstring_view fingerprint)
-{
-	const auto found = state.completedOperations.find(std::string(operationId));
-	if (found == state.completedOperations.end()) {
-		return std::nullopt;
-	}
-	if (found->second.fingerprint == fingerprint) {
-		auto replay = found->second.result;
-		replay.replayed = true;
-		replay.change.reset();
-		return replay;
-	}
-	return CurrentResultLocked(state, EWorkspaceContextOutcome::Conflict, "operationId was already used for a different request");
-}
-
-void RememberCompletedOperationLocked(State& state, std::string operationId, std::wstring fingerprint, const WorkspaceContextResult& result)
-{
-	if (state.completedOperations.find(operationId) != state.completedOperations.end()) {
-		return;
-	}
-	while (state.completedOperationOrder.size() >= State::kMaximumCompletedOperations) {
-		state.completedOperations.erase(state.completedOperationOrder.front());
-		state.completedOperationOrder.pop_front();
-	}
-	state.completedOperationOrder.push_back(operationId);
-	state.completedOperations.emplace(std::move(operationId), State::CompletedOperation { std::move(fingerprint), result });
-}
-
-bool EnqueueNotificationLocked(State& state, WorkspaceContextChange change)
-{
-	state.pendingNotifications.emplace_back(std::move(change));
-	if (state.notificationDrainActive) {
-		return false;
-	}
-	state.notificationDrainActive = true;
-	return true;
-}
-
-//! One drainer delivers complete revisions in commit order. Reentrant and
-//! concurrent mutations append to the queue and return; they never overtake a
-//! listener which is still receiving an earlier revision.
-void DrainNotifications(const std::shared_ptr<State>& state)
-{
-	for (;;) {
-		WorkspaceContextChange change;
-		std::vector<std::uint64_t> listenerIds;
-		{
-			std::lock_guard stateLock(state->mutex);
-			if (state->pendingNotifications.empty()) {
-				state->notificationDrainActive = false;
-				return;
-			}
-			change = std::move(state->pendingNotifications.front());
-			state->pendingNotifications.pop_front();
-			for (const auto& [id, listener] : state->listeners) {
-				(void)listener;
-				listenerIds.push_back(id);
-			}
-		}
-		for (const auto id : listenerIds) {
-			WorkspaceContextListener listener;
-			{
-				std::lock_guard stateLock(state->mutex);
-				const auto found = state->listeners.find(id);
-				if (found == state->listeners.end()) {
-					continue;
-				}
-				listener = found->second;
-			}
-			try {
-				listener(change);
-			} catch (...) {
-				// Observers cannot roll back or suppress an already committed transition.
-			}
-		}
-	}
-}
-
-WorkspaceContextResult ApplyContext(
-	const std::shared_ptr<State>& state,
-	const WorkspaceContextOperation& operation,
-	PreparedContext prepared
-)
-{
-	std::optional<WorkspaceContextChange> change;
-	bool shouldDrain = false;
-	WorkspaceContextResult result;
-	{
-		std::unique_lock lock(state->mutex);
-		if (!prepared.valid) {
-			return CurrentResultLocked(*state, EWorkspaceContextOutcome::Failed, std::move(prepared.failureReason));
-		}
-		if (const auto replay = ReplayOrConflictLocked(*state, operation.operationId, prepared.fingerprint)) {
-			return *replay;
-		}
-		if (operation.expectedRevision && *operation.expectedRevision != state->snapshot.revision) {
-			result = CurrentResultLocked(*state, EWorkspaceContextOutcome::Conflict, "expectedRevision does not match the current context revision");
-			RememberCompletedOperationLocked(*state, operation.operationId, std::move(prepared.fingerprint), result);
-			return result;
-		}
-		if (IsSameContext(state->snapshot, prepared.snapshot)) {
-			result = CurrentResultLocked(*state, EWorkspaceContextOutcome::NotApplicable, "context already has the requested semantic value");
-			RememberCompletedOperationLocked(*state, operation.operationId, std::move(prepared.fingerprint), result);
-			return result;
-		}
-		if (state->snapshot.revision == std::numeric_limits<std::uint64_t>::max()) {
-			result = CurrentResultLocked(*state, EWorkspaceContextOutcome::Failed, "context revision cannot advance without losing monotonicity");
-			RememberCompletedOperationLocked(*state, operation.operationId, std::move(prepared.fingerprint), result);
-			return result;
-		}
-
-		auto previous = state->snapshot;
-		prepared.snapshot.revision = previous.revision + 1;
-		state->snapshot = prepared.snapshot;
-		change = WorkspaceContextChange { state->snapshot.revision, std::move(previous), state->snapshot };
-		result = CurrentResultLocked(*state, EWorkspaceContextOutcome::Succeeded, {});
-		result.change = change;
-		RememberCompletedOperationLocked(*state, operation.operationId, std::move(prepared.fingerprint), result);
-		shouldDrain = EnqueueNotificationLocked(*state, *change);
-	}
-	if (shouldDrain) {
-		DrainNotifications(state);
-	}
-	return result;
-}
-
-} // namespace
-
 WorkspaceContextSubscription::WorkspaceContextSubscription(WorkspaceContextSubscription&& other) noexcept
-	: m_unsubscribe(std::move(other.m_unsubscribe))
+	: m_unsubscribe(std::exchange(other.m_unsubscribe, nullptr))
 {
 }
 
@@ -491,112 +449,76 @@ WorkspaceContextSubscription& WorkspaceContextSubscription::operator=(WorkspaceC
 {
 	if (this != &other) {
 		Reset();
-		m_unsubscribe = std::move(other.m_unsubscribe);
+		m_unsubscribe = std::exchange(other.m_unsubscribe, nullptr);
 	}
 	return *this;
 }
 
 void WorkspaceContextSubscription::Reset() noexcept
 {
-	auto unsubscribe = std::move(m_unsubscribe);
-	if (!unsubscribe) {
-		return;
-	}
-	try {
-		unsubscribe();
-	} catch (...) {
-		// Subscription cleanup is a boundary and must be safe in a destructor.
+	// Disarm first, even if cleanup reenters Reset or throws.
+	if (auto unsubscribe = std::exchange(m_unsubscribe, nullptr)) {
+		(void)platform::foundation::CallbackBoundary::Try(unsubscribe);
 	}
 }
 
 CWorkspaceContextService::CWorkspaceContextService(std::wstring emptyWindowIdentity, std::uint64_t generation)
-	: m_state(std::make_shared<State>())
+	: m_state(std::make_shared<State>(std::move(emptyWindowIdentity), generation))
 {
-	if (generation == 0 || !IsBoundedExternalIdentifier(emptyWindowIdentity)) {
+	if (generation == 0 || !IsBoundedExternalIdentifier(m_state->emptyWindowIdentity)) {
 		throw std::invalid_argument("workspace context service requires a bounded non-empty empty-window identity and generation");
 	}
-	m_state->emptyWindowIdentity = std::move(emptyWindowIdentity);
 	const auto prepared = PrepareEmpty({ "initial", std::nullopt }, generation, m_state->emptyWindowIdentity);
-	if (!prepared.valid) {
+	if (!prepared.Valid()) {
 		throw std::invalid_argument("workspace context service cannot build its empty workspace identity");
 	}
-	m_state->snapshot = prepared.snapshot;
+	m_state->snapshot = prepared.Snapshot();
 }
 
-CWorkspaceContextService::~CWorkspaceContextService() = default;
+CWorkspaceContextService::~CWorkspaceContextService()
+{
+	m_state->observers->Close();
+}
 
 WorkspaceContextSnapshot CWorkspaceContextService::Snapshot() const
 {
-	std::lock_guard lock(m_state->mutex);
+	const auto lock = m_state->Lock();
 	return m_state->snapshot;
 }
 
 WorkspaceContextResult CWorkspaceContextService::SetEmpty(const WorkspaceContextOperation& operation)
 {
 	if (!IsBoundedOperationId(operation.operationId)) {
-		std::lock_guard lock(m_state->mutex);
-		return CurrentResultLocked(*m_state, EWorkspaceContextOutcome::Failed, "operationId must be a bounded printable ASCII identifier");
+		const auto lock = m_state->Lock();
+		return m_state->CurrentResultLocked(EWorkspaceContextOutcome::Failed, "operationId must be a bounded printable ASCII identifier");
 	}
-	std::uint64_t generation;
-	std::wstring emptyWindowIdentity;
-	{
-		std::lock_guard lock(m_state->mutex);
-		generation = m_state->snapshot.generation;
-		emptyWindowIdentity = m_state->emptyWindowIdentity;
-	}
-	return ApplyContext(m_state, operation, PrepareEmpty(operation, generation, emptyWindowIdentity));
+	const auto state = m_state;
+	return state->Apply(operation, PrepareEmpty(operation, m_state->generation, m_state->emptyWindowIdentity));
 }
 
 WorkspaceContextResult CWorkspaceContextService::SetFolder(const SetFolderRequest& request)
 {
 	if (!IsBoundedOperationId(request.operation.operationId)) {
-		std::lock_guard lock(m_state->mutex);
-		return CurrentResultLocked(*m_state, EWorkspaceContextOutcome::Failed, "operationId must be a bounded printable ASCII identifier");
+		const auto lock = m_state->Lock();
+		return m_state->CurrentResultLocked(EWorkspaceContextOutcome::Failed, "operationId must be a bounded printable ASCII identifier");
 	}
-	std::uint64_t generation;
-	std::wstring emptyWindowIdentity;
-	{
-		std::lock_guard lock(m_state->mutex);
-		generation = m_state->snapshot.generation;
-		emptyWindowIdentity = m_state->emptyWindowIdentity;
-	}
-	return ApplyContext(m_state, request.operation, PrepareFolder(request, generation, emptyWindowIdentity));
+	const auto state = m_state;
+	return state->Apply(request.operation, PrepareFolder(request, m_state->generation, m_state->emptyWindowIdentity));
 }
 
 WorkspaceContextResult CWorkspaceContextService::SetWorkspace(const SetWorkspaceRequest& request)
 {
 	if (!IsBoundedOperationId(request.operation.operationId)) {
-		std::lock_guard lock(m_state->mutex);
-		return CurrentResultLocked(*m_state, EWorkspaceContextOutcome::Failed, "operationId must be a bounded printable ASCII identifier");
+		const auto lock = m_state->Lock();
+		return m_state->CurrentResultLocked(EWorkspaceContextOutcome::Failed, "operationId must be a bounded printable ASCII identifier");
 	}
-	std::uint64_t generation;
-	std::wstring emptyWindowIdentity;
-	{
-		std::lock_guard lock(m_state->mutex);
-		generation = m_state->snapshot.generation;
-		emptyWindowIdentity = m_state->emptyWindowIdentity;
-	}
-	return ApplyContext(m_state, request.operation, PrepareWorkspace(request, generation, emptyWindowIdentity));
+	const auto state = m_state;
+	return state->Apply(request.operation, PrepareWorkspace(request, m_state->generation, m_state->emptyWindowIdentity));
 }
 
-WorkspaceContextSubscription CWorkspaceContextService::Subscribe(WorkspaceContextListener listener)
+WorkspaceContextSubscription CWorkspaceContextService::ObserveChanges(WorkspaceContextListener listener)
 {
-	if (!listener) {
-		return {};
-	}
-	std::uint64_t id;
-	{
-		std::lock_guard lock(m_state->mutex);
-		id = m_state->nextListenerId++;
-		m_state->listeners.emplace(id, std::move(listener));
-	}
-	std::weak_ptr<State> state = m_state;
-	return WorkspaceContextSubscription([state = std::move(state), id]() noexcept {
-		if (const auto locked = state.lock()) {
-			std::lock_guard lock(locked->mutex);
-			locked->listeners.erase(id);
-		}
-	});
+	return m_state->observers->Observe(std::move(listener));
 }
 
 } // namespace config

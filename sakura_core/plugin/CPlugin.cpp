@@ -33,12 +33,7 @@ CPlugin::CPlugin(std::wstring_view baseDir)
 }
 
 //デストラクタ
-CPlugin::~CPlugin(void)
-{
-	for( CPluginOption::ArrayIter it = m_options.begin(); it != m_options.end(); it++ ){
-		delete *it;
-	}
-}
+CPlugin::~CPlugin() = default;
 
 //プラグイン定義ファイルのCommonセクションを読み込む
 bool CPlugin::ReadPluginDefCommon( CDataProfile *cProfile, CDataProfile *cProfileMlang )
@@ -69,7 +64,7 @@ bool CPlugin::ReadPluginDefCommon( CDataProfile *cProfile, CDataProfile *cProfil
 bool CPlugin::ReadPluginDefPlug( CDataProfile *cProfile, CDataProfile *cProfileMlang )
 {
 	unsigned int i;
-	std::vector<JackDef> jacks = CJackManager::getInstance()->GetJackDef();
+	const auto jacks = CJackManager::getInstance()->GetJackDef();
 	wchar_t szIndex[8];
 
 	for( i=0; i<jacks.size(); i++ ){
@@ -93,8 +88,7 @@ bool CPlugin::ReadPluginDefPlug( CDataProfile *cProfile, CDataProfile *cProfileM
 					sLabel = sHandler;		// Labelが無ければハンドラ名で代用
 				}
 
-				CPlug *newPlug = CreatePlug( *this, nCount, jacks[i].szName, sHandler, sLabel );
-				m_plugs.push_back( newPlug );
+				m_plugs.push_back(CreatePlug(*this, nCount, jacks[i].szName, sHandler, sLabel));
 			}else{
 				break;		//定義がなければ読み込みを終了
 			}
@@ -196,7 +190,7 @@ bool CPlugin::ReadPluginDefOption( CDataProfile *cProfile, CDataProfile *cProfil
 				sLabel = sKey;
 			}
 
-			m_options.push_back( new CPluginOption( this, sLabel, sSection, sKey, sType, sSelect, sDefaultVal, nCount ) );
+			m_options.push_back( std::make_unique<CPluginOption>( sLabel, sSection, sKey, sType, sSelect, sDefaultVal, nCount ) );
 		}
 	}
 
@@ -222,17 +216,18 @@ int CPlugin::AddCommand( const WCHAR* handler, const WCHAR* label, const WCHAR* 
 
 	//コマンドプラグIDは1から振る
 	m_nCommandCount++;
-	CPlug *newPlug = CreatePlug( *this, m_nCommandCount, PP_COMMAND_STR, std::wstring(handler), std::wstring(label) );
+	auto newPlug = CreatePlug( *this, m_nCommandCount, PP_COMMAND_STR, std::wstring(handler), std::wstring(label) );
 	if( icon ){
 		newPlug->m_sIcon = icon;
 	}
 
-	m_plugs.push_back( newPlug );
+	auto* command = newPlug.get();
+	m_plugs.push_back(std::move(newPlug));
 
 	if( doRegister ){
-		CJackManager::getInstance()->RegisterPlug( PP_COMMAND_STR, newPlug );
+		CJackManager::getInstance()->RegisterPlug( PP_COMMAND_STR, command );
 	}
-	return newPlug->GetFunctionCode();
+	return command->GetFunctionCode();
 }
 
 // 文字列分割	2010/4/4 Uchi

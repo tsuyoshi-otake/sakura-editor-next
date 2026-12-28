@@ -155,7 +155,7 @@ class GhRepositorySelection final {
 public:
 	GhRepositorySelection(GhRepositorySelectionStatus status,
 		std::optional<GhSelectedRepository> selected);
-	GhRepositorySelection(GhRepositorySelectionStatus status);
+	explicit GhRepositorySelection(GhRepositorySelectionStatus status);
 	[[nodiscard]] GhRepositorySelectionStatus Status() const noexcept { return m_status; }
 	[[nodiscard]] const std::optional<GhSelectedRepository>& Selected() const noexcept { return m_selected; }
 private:

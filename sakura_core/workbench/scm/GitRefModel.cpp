@@ -102,52 +102,35 @@ std::vector<std::wstring_view> SplitNul(std::wstring_view line)
 //! `RefItem`'s label and description for each kind, verbatim from upstream.
 [[nodiscard]] GitCheckoutItem MakeRefItem(const GitRef& ref, const GitRefTextResolver& text)
 {
-	GitCheckoutItem item;
-	item.kind = EGitCheckoutItemKind::Ref;
-	item.refKind = ref.kind;
-	item.refName = ref.name;
-	item.remote = ref.remote;
-
-	const std::wstring shortCommit = ShortCommit(ref.commit);
-	switch (ref.kind) {
+	const std::wstring shortCommit = ShortCommit(ref.Commit());
+	switch (ref.Kind()) {
 	case EGitRefKind::Head:
-		item.label = L"$(git-branch) " + ref.name;
-		item.description = shortCommit;
-		break;
+		return GitCheckoutItem::Reference(L"$(git-branch) " + ref.Name(), shortCommit, ref);
 	case EGitRefKind::RemoteHead:
-		item.label = L"$(cloud) " + ref.name;
-		item.description = ResolveText(text, "GitRefRemoteBranchAt", L"Remote branch at {0}", shortCommit);
-		break;
+		return GitCheckoutItem::Reference(L"$(cloud) " + ref.Name(),
+			ResolveText(text, "GitRefRemoteBranchAt", L"Remote branch at {0}", shortCommit), ref);
 	case EGitRefKind::Tag:
-		item.label = L"$(tag) " + ref.name;
-		item.description = ResolveText(text, "GitRefTagAt", L"Tag at {0}", shortCommit);
-		break;
+		return GitCheckoutItem::Reference(L"$(tag) " + ref.Name(),
+			ResolveText(text, "GitRefTagAt", L"Tag at {0}", shortCommit), ref);
 	}
-	return item;
+	return GitCheckoutItem::Reference({}, {}, ref);
 }
 
 //! Emits one upstream `RefProcessor` group: nothing at all when empty, and
 //! otherwise its separator followed by its items.
 void AppendRefGroup(
 	std::vector<GitCheckoutItem>& items, const std::vector<GitRef>& refs, EGitRefKind kind,
-	const GitRefTextResolver& text)
+	const GitRefTextResolver& text, bool includeOriginHead = false)
 {
-	const bool any = std::any_of(refs.begin(), refs.end(), [kind](const GitRef& ref) noexcept {
-		return ref.kind == kind && !(ref.name.empty() && ref.commit.empty());
-	});
-	if (!any) {
-		return;
-	}
-
-	GitCheckoutItem separator;
-	separator.kind = EGitCheckoutItemKind::Separator;
-	separator.refKind = kind;
-	separator.label = SeparatorLabel(kind, text);
-	items.push_back(std::move(separator));
-
+	bool started = false;
 	for (const auto& ref : refs) {
-		if (ref.kind != kind || (ref.name.empty() && ref.commit.empty())) {
+		if (ref.Kind() != kind || (ref.Name().empty() && ref.Commit().empty())
+			|| (!includeOriginHead && ref.Name() == L"origin/HEAD")) {
 			continue;
+		}
+		if (!started) {
+			items.push_back(GitCheckoutItem::Separator(SeparatorLabel(kind, text), kind));
+			started = true;
 		}
 		items.push_back(MakeRefItem(ref, text));
 	}
@@ -156,12 +139,12 @@ void AppendRefGroup(
 [[nodiscard]] std::vector<GitCheckoutItem> MakeCheckoutCommandItems(const GitRefTextResolver& text)
 {
 	std::vector<GitCheckoutItem> commands;
-	commands.push_back({ EGitCheckoutItemKind::CreateBranch,
-		L"$(plus) " + ResolveText(text, "GitCreateBranch", L"Create new branch..."), {}, {}, EGitRefKind::Head, {} });
-	commands.push_back({ EGitCheckoutItemKind::CreateBranchFrom,
-		L"$(plus) " + ResolveText(text, "GitCreateBranchFrom", L"Create new branch from..."), {}, {}, EGitRefKind::Head, {} });
-	commands.push_back({ EGitCheckoutItemKind::CheckoutDetached,
-		L"$(debug-disconnect) " + ResolveText(text, "GitCheckoutDetached", L"Checkout detached..."), {}, {}, EGitRefKind::Head, {} });
+	commands.push_back(GitCheckoutItem::Command(EGitCheckoutItemKind::CreateBranch,
+		L"$(plus) " + ResolveText(text, "GitCreateBranch", L"Create new branch...")));
+	commands.push_back(GitCheckoutItem::Command(EGitCheckoutItemKind::CreateBranchFrom,
+		L"$(plus) " + ResolveText(text, "GitCreateBranchFrom", L"Create new branch from...")));
+	commands.push_back(GitCheckoutItem::Command(EGitCheckoutItemKind::CheckoutDetached,
+		L"$(debug-disconnect) " + ResolveText(text, "GitCheckoutDetached", L"Checkout detached...")));
 	return commands;
 }
 
@@ -213,16 +196,13 @@ std::vector<GitRef> ParseForEachRef(std::string_view bytes)
 			continue;
 		}
 
-		GitRef ref;
 		if (refName.starts_with(L"refs/heads/")) {
 			const std::wstring_view name = refName.substr(11);
 			// Upstream's `([^ ]+)`: a name with a space is not a ref it offers.
 			if (name.empty() || name.find(L' ') != std::wstring_view::npos) {
 				continue;
 			}
-			ref.kind = EGitRefKind::Head;
-			ref.name = name;
-			ref.commit = commit;
+			refs.emplace_back(EGitRefKind::Head, name, commit);
 		}
 		else if (refName.starts_with(L"refs/remotes/")) {
 			const std::wstring_view rest = refName.substr(13);
@@ -234,26 +214,16 @@ std::vector<GitRef> ParseForEachRef(std::string_view bytes)
 			if (branch.empty() || branch.find(L' ') != std::wstring_view::npos) {
 				continue;
 			}
-			ref.kind = EGitRefKind::RemoteHead;
-			ref.remote = rest.substr(0, slash);
-			ref.name = std::wstring(ref.remote) + L"/" + std::wstring(branch);
-			ref.commit = commit;
+			refs.emplace_back(EGitRefKind::RemoteHead, rest, commit, rest.substr(0, slash));
 		}
 		else if (refName.starts_with(L"refs/tags/")) {
 			const std::wstring_view name = refName.substr(10);
 			if (name.empty() || name.find(L' ') != std::wstring_view::npos) {
 				continue;
 			}
-			ref.kind = EGitRefKind::Tag;
-			ref.name = name;
 			// An annotated tag reports the commit it points at, not the tag object.
-			ref.commit = IsObjectName(tagCommit) ? std::wstring(tagCommit) : std::wstring(commit);
+			refs.emplace_back(EGitRefKind::Tag, name, IsObjectName(tagCommit) ? tagCommit : commit);
 		}
-		else {
-			continue;
-		}
-
-		refs.push_back(std::move(ref));
 	}
 
 	return refs;
@@ -265,23 +235,12 @@ std::vector<GitCheckoutItem> BuildCheckoutItems(
 	// `origin/HEAD` is a symbolic alias, so upstream hides it from the ordinary
 	// branch list and only keeps it when an explicit detached checkout is asked
 	// for.
-	std::vector<GitRef> selected;
-	selected.reserve(refs.size());
-	for (const auto& ref : refs) {
-		if (!detached && ref.name == L"origin/HEAD") {
-			continue;
-		}
-		if (detached && ref.kind == EGitRefKind::Tag) {
-			continue;
-		}
-		selected.push_back(ref);
-	}
-
 	std::vector<GitCheckoutItem> picks;
-	AppendRefGroup(picks, selected, EGitRefKind::Head, text);
-	AppendRefGroup(picks, selected, EGitRefKind::RemoteHead, text);
+	picks.reserve(refs.size() + 3);
+	AppendRefGroup(picks, refs, EGitRefKind::Head, text, detached);
+	AppendRefGroup(picks, refs, EGitRefKind::RemoteHead, text, detached);
 	if (!detached) {
-		AppendRefGroup(picks, selected, EGitRefKind::Tag, text);
+		AppendRefGroup(picks, refs, EGitRefKind::Tag, text);
 	}
 
 	// Detached mode offers no command rows at all.
@@ -296,17 +255,15 @@ std::vector<GitCheckoutItem> BuildCheckoutItems(
 	if (filterIsEmpty) {
 		// Nothing typed yet: the actions the user cannot reach by typing a name
 		// come first.
-		commands.insert(commands.end(), picks.begin(), picks.end());
+		commands.insert(commands.end(), std::make_move_iterator(picks.begin()), std::make_move_iterator(picks.end()));
 		return commands;
 	}
 
 	// Once a filter narrows the refs, the matching refs lead and the commands
 	// move below a blank separator.
 	std::vector<GitCheckoutItem> items = std::move(picks);
-	GitCheckoutItem blank;
-	blank.kind = EGitCheckoutItemKind::Separator;
-	items.push_back(std::move(blank));
-	items.insert(items.end(), commands.begin(), commands.end());
+	items.push_back(GitCheckoutItem::Separator());
+	items.insert(items.end(), std::make_move_iterator(commands.begin()), std::make_move_iterator(commands.end()));
 	return items;
 }
 
@@ -324,24 +281,15 @@ std::vector<GitCheckoutItem> BuildBranchFromItems(
 
 	// Upstream's `HEADItem`: the branch is created from HEAD unless another ref
 	// is chosen, so HEAD is the first and default row.
-	GitCheckoutItem head;
-	head.kind = EGitCheckoutItemKind::Ref;
-	head.label = L"HEAD";
-	head.description = ShortCommit(headCommit);
-	head.refName = L"HEAD";
-	items.push_back(std::move(head));
+	items.reserve(refs.size() + 4);
+	items.push_back(GitCheckoutItem::Reference(L"HEAD", ShortCommit(headCommit),
+		GitRef{ EGitRefKind::Head, L"HEAD", headCommit }));
 
 	// `RefItemsProcessor` always skips `origin/HEAD`; only the checkout picker
 	// makes an exception for it, and only in detached mode.
-	std::vector<GitRef> selected;
-	selected.reserve(refs.size());
-	std::copy_if(refs.begin(), refs.end(), std::back_inserter(selected), [](const GitRef& ref) {
-		return ref.name != L"origin/HEAD";
-	});
-
-	AppendRefGroup(items, selected, EGitRefKind::Head, text);
-	AppendRefGroup(items, selected, EGitRefKind::RemoteHead, text);
-	AppendRefGroup(items, selected, EGitRefKind::Tag, text);
+	AppendRefGroup(items, refs, EGitRefKind::Head, text);
+	AppendRefGroup(items, refs, EGitRefKind::RemoteHead, text);
+	AppendRefGroup(items, refs, EGitRefKind::Tag, text);
 	return items;
 }
 
@@ -377,31 +325,22 @@ GitBranchNameValidationResult ValidateBranchName(
 	std::wstring_view name, const std::vector<GitRef>& refs, wchar_t whitespaceChar,
 	const GitRefTextResolver& text)
 {
-	GitBranchNameValidationResult result;
-	result.sanitizedName = SanitizeBranchName(name, whitespaceChar);
-
-	if (result.sanitizedName.empty()) {
-		result.state = EGitBranchNameValidation::Empty;
-		return result;
+	auto sanitized = SanitizeBranchName(name, whitespaceChar);
+	if (sanitized.empty()) {
+		return { EGitBranchNameValidation::Empty, {}, {} };
 	}
-
 	const auto existing = std::find_if(refs.begin(), refs.end(), [&](const GitRef& ref) {
-		return ref.name == result.sanitizedName;
+		return ref.Name() == sanitized;
 	});
 	if (existing != refs.end()) {
-		result.state = EGitBranchNameValidation::AlreadyExists;
-		result.message = ResolveText(text, "GitBranchAlreadyExists", L"Branch \"{0}\" already exists", result.sanitizedName);
-		return result;
+		auto message = ResolveText(text, "GitBranchAlreadyExists", L"Branch \"{0}\" already exists", sanitized);
+		return { EGitBranchNameValidation::AlreadyExists, std::move(sanitized), std::move(message) };
 	}
-
-	if (result.sanitizedName != name) {
-		result.state = EGitBranchNameValidation::Sanitized;
-		result.message = ResolveText(text, "GitNewBranchWillBe", L"The new branch will be \"{0}\"", result.sanitizedName);
-		return result;
+	if (sanitized != name) {
+		auto message = ResolveText(text, "GitNewBranchWillBe", L"The new branch will be \"{0}\"", sanitized);
+		return { EGitBranchNameValidation::Sanitized, std::move(sanitized), std::move(message) };
 	}
-
-	result.state = EGitBranchNameValidation::Valid;
-	return result;
+	return { EGitBranchNameValidation::Valid, std::move(sanitized), {} };
 }
 
 std::vector<std::wstring> BuildCheckoutArguments(std::wstring_view refName, bool detached)

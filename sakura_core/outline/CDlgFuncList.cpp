@@ -24,11 +24,17 @@
 */
 
 #include "StdAfx.h"
+#include <memory>
+#include <utility>
+#include <span>
+#include "CSelectLang.h"
+#include "sakura/shareddata/SharedDataCapabilities.h"
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <algorithm>
 #include <limits.h>
 #include "outline/CDlgFuncList.h"
@@ -73,6 +79,8 @@
 #define VIEWTYPE_TREE	1
 
 namespace {
+
+using ProjectionPhase = workbench::outline::OutlinePhaseTimings::Phase;
 
 constexpr UINT_PTR kWorkbenchRefreshTimerIdBase = 0x10000;
 constexpr UINT kWorkbenchRefreshDebounceMs = 75;
@@ -163,6 +171,14 @@ public:
 		return true;
 	}
 
+	[[nodiscard]] bool SkipFields(size_t& offset, size_t count) const noexcept
+	{
+		for (size_t field = 0; field < count; ++field) {
+			if (!SkipStringOrOrdinal(offset)) return false;
+		}
+		return true;
+	}
+
 	[[nodiscard]] bool SkipFont( size_t& offset, bool extended ) const noexcept
 	{
 		const size_t fixedSize = extended ? 6u : sizeof(WORD);
@@ -212,11 +228,7 @@ bool workbench::outline::NormalizeWorkbenchOutlineDialogTemplate( void* data, si
 		|| !cursor.CanRead(0, offset) ){
 		return false;
 	}
-	if( !cursor.SkipStringOrOrdinal(offset)
-		|| !cursor.SkipStringOrOrdinal(offset)
-		|| !cursor.SkipStringOrOrdinal(offset) ){
-		return false;
-	}
+	if (!cursor.SkipFields(offset, 3)) return false; // menu, window class, title
 	if( (dialogStyle & DS_SETFONT) != 0 && !cursor.SkipFont(offset, extended) ) return false;
 
 	bool foundTree = false;
@@ -225,7 +237,7 @@ bool workbench::outline::NormalizeWorkbenchOutlineDialogTemplate( void* data, si
 		if( !cursor.AlignDword(offset) ) return false;
 		const size_t itemHeader = offset;
 		const size_t itemHeaderSize = extended ? 24u : 18u;
-		const size_t exStyleOffset = itemHeader + (extended ? 4u : 4u);
+		const size_t exStyleOffset = itemHeader + sizeof(DWORD);
 		const size_t styleOffset = itemHeader + (extended ? 8u : 0u);
 		DWORD itemId = 0;
 		if( extended ){
@@ -252,7 +264,7 @@ bool workbench::outline::NormalizeWorkbenchOutlineDialogTemplate( void* data, si
 			if( !foundList ) return false;
 		}
 
-		if( !cursor.SkipStringOrOrdinal(offset) || !cursor.SkipStringOrOrdinal(offset) ) return false;
+		if (!cursor.SkipFields(offset, 2)) return false; // control class and title
 		WORD extraBytes = 0;
 		if( !cursor.Read(offset, extraBytes) || !cursor.Advance(offset, sizeof(extraBytes))
 			|| !cursor.Advance(offset, extraBytes) ){
@@ -304,72 +316,105 @@ enum EFuncListCol {
 	FL_COL_REMARK	= 3		//備考
 };
 
-/*! ソート比較用プロシージャ */
-int CALLBACK CDlgFuncList::CompareFunc_Asc( LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort )
+namespace {
+template<class T>
+int CompareOrder(const T& left, const T& right)
 {
-	CFuncInfo*		pcFuncInfo1;
-	CFuncInfo*		pcFuncInfo2;
-	CDlgFuncList*	pcDlgFuncList;
-	pcDlgFuncList = (CDlgFuncList*)lParamSort;
-
-	pcFuncInfo1 = pcDlgFuncList->m_pcFuncInfoArr->GetAt( lParam1 );
-	if( nullptr == pcFuncInfo1 ){
-		return -1;
-	}
-	pcFuncInfo2 = pcDlgFuncList->m_pcFuncInfoArr->GetAt( lParam2 );
-	if( nullptr == pcFuncInfo2 ){
-		return -1;
-	}
-	//	Apr. 23, 2005 genta 行番号を左端へ
-	if( FL_COL_NAME == pcDlgFuncList->m_nSortCol){	/* 名前でソート */
-		return wmemicmp( pcFuncInfo1->m_cmemFuncName.GetStringPtr(), pcFuncInfo2->m_cmemFuncName.GetStringPtr() );
-	}
-	//	Apr. 23, 2005 genta 行番号を左端へ
-	if( FL_COL_ROW == pcDlgFuncList->m_nSortCol){	/* 行（＋桁）でソート */
-		if( pcFuncInfo1->m_nFuncLineCRLF < pcFuncInfo2->m_nFuncLineCRLF ){
-			return -1;
-		}else
-		if( pcFuncInfo1->m_nFuncLineCRLF == pcFuncInfo2->m_nFuncLineCRLF ){
-			if( pcFuncInfo1->m_nFuncColCRLF < pcFuncInfo2->m_nFuncColCRLF ){
-				return -1;
-			}else
-			if( pcFuncInfo1->m_nFuncColCRLF == pcFuncInfo2->m_nFuncColCRLF ){
-				return 0;
-			}else{
-				return 1;
-			}
-		}else{
-			return 1;
-		}
-	}
-	if( FL_COL_COL == pcDlgFuncList->m_nSortCol){	/* 桁でソート */
-		if( pcFuncInfo1->m_nFuncColCRLF < pcFuncInfo2->m_nFuncColCRLF ){
-			return -1;
-		}else
-		if( pcFuncInfo1->m_nFuncColCRLF == pcFuncInfo2->m_nFuncColCRLF ){
-			return 0;
-		}else{
-			return 1;
-		}
-	}
-	// From Here 2001.12.07 hor
-	if( FL_COL_REMARK == pcDlgFuncList->m_nSortCol){	/* 備考でソート */
-		if( pcFuncInfo1->m_nInfo < pcFuncInfo2->m_nInfo ){
-			return -1;
-		}else
-		if( pcFuncInfo1->m_nInfo == pcFuncInfo2->m_nInfo ){
-			return 0;
-		}else{
-			return 1;
-		}
-	}
-	// To Here 2001.12.07 hor
-	return -1;
+	return static_cast<int>(right < left) - static_cast<int>(left < right);
 }
 
-int CALLBACK CDlgFuncList::CompareFunc_Desc(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
-{
-	return -1 * CompareFunc_Asc(lParam1, lParam2, lParamSort);
+// Native sort messages borrow a fixed order and model for one synchronous call.
+// Missing rows compare consistently, including two stale item identifiers.
+class OutlineListOrder final {
+public:
+	OutlineListOrder(CFuncInfoArr& model, int column, bool descending) noexcept
+		: m_model(model), m_column(column), m_descending(descending) {}
+
+	static int CALLBACK Compare(cxx::WindowMessage::Long first, cxx::WindowMessage::Long second,
+		cxx::WindowMessage::Long context)
+	{
+		const auto& order = *reinterpret_cast<const OutlineListOrder*>(context);
+		if (order.m_descending) std::swap(first, second);
+		const auto* left = first < 0 ? nullptr : order.m_model.GetAt(static_cast<std::size_t>(first));
+		const auto* right = second < 0 ? nullptr : order.m_model.GetAt(static_cast<std::size_t>(second));
+		if (!left || !right) return CompareOrder(left != nullptr, right != nullptr);
+		switch (order.m_column) {
+		case FL_COL_NAME:
+			return wmemicmp(left->m_cmemFuncName.GetStringPtr(), right->m_cmemFuncName.GetStringPtr());
+		case FL_COL_ROW:
+			if (const int row = CompareOrder(left->m_nFuncLineCRLF, right->m_nFuncLineCRLF)) return row;
+			[[fallthrough]];
+		case FL_COL_COL:
+			return CompareOrder(left->m_nFuncColCRLF, right->m_nFuncColCRLF);
+		case FL_COL_REMARK:
+			return CompareOrder(left->m_nInfo, right->m_nInfo);
+		default:
+			return 0;
+		}
+	}
+private:
+	CFuncInfoArr& m_model;
+	const int m_column;
+	const bool m_descending;
+};
+
+class OutlineTreeOrder final {
+public:
+	OutlineTreeOrder(int mode, int count)
+		: m_descending(mode == SORTTYPE_DEFAULT_DESC || mode == SORTTYPE_ZTOA)
+		, m_labels(mode == SORTTYPE_ATOZ || mode == SORTTYPE_ZTOA ? static_cast<std::size_t>(count) : 0)
+	{}
+
+	static HTREEITEM FirstChild(cxx::WindowMessage::Handle tree, HTREEITEM parent)
+	{
+		return parent == TVI_ROOT ? TreeView_GetRoot(tree) : TreeView_GetChild(tree, parent);
+	}
+
+	// Never query the tree during its comparison callback.
+	bool SortChildren(cxx::WindowMessage::Handle tree, HTREEITEM parent)
+	{
+		if (!m_labels.empty()) {
+			std::vector<WCHAR> buffer;
+			for (auto child = OutlineTreeOrder::FirstChild(tree, parent); child; child = TreeView_GetNextSibling(tree, child)) {
+				TVITEM item{};
+				item.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
+				item.hItem = child;
+				if (!ApiWrap::TreeView_GetItemTextVector(tree, item, buffer) || !Contains(item.lParam)) return false;
+				m_labels[static_cast<std::size_t>(item.lParam)] = buffer.data();
+			}
+		}
+		TVSORTCB sort{ parent, Compare, cxx::WindowMessage::ToLong(this) };
+		return TreeView_SortChildrenCB(tree, &sort, FALSE) != FALSE;
+	}
+
+private:
+	bool Contains(cxx::WindowMessage::Long id) const noexcept
+	{
+		return id >= 0 && static_cast<std::size_t>(id) < m_labels.size();
+	}
+
+	static int CALLBACK Compare(cxx::WindowMessage::Long first, cxx::WindowMessage::Long second,
+		cxx::WindowMessage::Long context)
+	{
+		const auto& order = *reinterpret_cast<const OutlineTreeOrder*>(context);
+		if (order.m_descending) std::swap(first, second);
+		if (!order.m_labels.empty()) {
+			const bool validFirst = order.Contains(first);
+			const bool validSecond = order.Contains(second);
+			if (validFirst != validSecond) return CompareOrder(validFirst, validSecond);
+			if (validFirst) {
+				const int byName = ::lstrcmpiW(order.m_labels[static_cast<std::size_t>(first)].c_str(),
+					order.m_labels[static_cast<std::size_t>(second)].c_str());
+				if (byName) return byName;
+			}
+		}
+		// Equal names use the original registration order.
+		return CompareOrder(first, second);
+	}
+
+	const bool m_descending;
+	std::vector<std::wstring> m_labels;
+};
 }
 
 EFunctionCode CDlgFuncList::GetFuncCodeRedraw(int outlineType)
@@ -392,16 +437,30 @@ static EOutlineType GetOutlineTypeRedraw(int outlineType)
 	return OUTLINE_DEFAULT;
 }
 
-LPDLGTEMPLATE CDlgFuncList::m_pDlgTemplate = nullptr;
-DWORD CDlgFuncList::m_dwDlgTmpSize = 0;
-HINSTANCE CDlgFuncList::m_lastRcInstance = nullptr;
+//! LockResource borrows the language module. Consume the bytes immediately.
+//! A language switch may unload the module and reuse its numeric handle.
+static std::span<const std::byte> OutlineDialogResource() noexcept
+{
+	const auto language = CSelectLang::getLangRsrcInstance();
+	const auto resource = ::FindResource(language, MAKEINTRESOURCE(IDD_FUNCLIST), RT_DIALOG);
+	if( !resource ) return {};
+	const auto size = ::SizeofResource(language, resource);
+	if( size < sizeof(DLGTEMPLATE) ) return {};
+	const auto data = ::LoadResource(language, resource);
+	if( !data ) return {};
+	const auto* bytes = static_cast<const std::byte*>(::LockResource(data));
+	if( !bytes ) return {};
+	return { bytes, size };
+}
 
-CDlgFuncList::CDlgFuncList() : CDialog(true)
+CDlgFuncList::CDlgFuncList(CEditWnd* frame) : CDialog(true), m_frame(frame)
 {
 	/* サイズ変更時に位置を制御するコントロール数 */
 	static_assert( int(std::size(anchorList)) == int(std::size(m_rcItems)) );
 
 	m_pcFuncInfoArr = nullptr;		/* 関数情報配列 */
+	m_nDocType = 0;
+	m_eDockSide = DOCKSIDE_FLOAT;
 	m_nCurLine = CLayoutInt(0);				/* 現在行 */
 	m_nOutlineType = OUTLINE_DEFAULT;
 	m_nListType = OUTLINE_DEFAULT;
@@ -411,35 +470,48 @@ CDlgFuncList::CDlgFuncList() : CDialog(true)
 	m_bLineNumIsCRLF = false;	/* 行番号の表示 false=折り返し単位／true=改行単位 */
 	m_bWaitTreeProcess = false;	// 2002.02.16 hor Treeのダブルクリックでフォーカス移動できるように 2/4
 	m_nSortType = SORTTYPE_DEFAULT;
-	m_cFuncInfo = nullptr;			/* 現在の関数情報 */
 	m_bEditWndReady = false;	/* エディタ画面の準備完了 */
 	m_bInChangeLayout = false;
-	m_pszTimerJumpFile = nullptr;
 	m_ptDefaultSize.x = -1;
 	m_ptDefaultSize.y = -1;
 	m_bDummyLParamMode = false;
 	m_workbenchCommittedModel = std::make_unique<CFuncInfoArr>();
 }
 
-void CDlgFuncList::SetWorkbenchParent( HWND parent ) noexcept
+bool CDlgFuncList::AttachWorkbenchHost(cxx::WindowMessage::Handle parent,
+	WorkbenchNativeSurfaceSubmitter submitter) noexcept
 {
+	// The template and the notification gate belong to a single UI thread.
+	if( GetHwnd() || IsWorkbenchMode() || !parent
+		|| ::GetWindowThreadProcessId(parent, nullptr) != ::GetCurrentThreadId() ) return false;
 	m_hwndWorkbenchParent = parent;
+	m_workbenchNativeSurfaceSubmitter = std::move(submitter);
+	return true;
 }
 
-void CDlgFuncList::SetWorkbenchMode( bool enabled ) noexcept
+bool CDlgFuncList::HasWorkbenchHost(cxx::WindowMessage::Handle parent) const noexcept
 {
-	// The dialog template style and parent are fixed at creation time.  Callers close the
-	// current dialog before switching modes; repeated assignments remain harmless.
-	if( GetHwnd() == nullptr || m_bWorkbenchMode == enabled ) {
-		m_bWorkbenchMode = enabled;
-	}
+	return parent && parent == m_hwndWorkbenchParent && ::IsWindow(parent);
+}
+
+void CDlgFuncList::DetachWorkbenchHost() noexcept
+{
+	if( !IsWorkbenchMode() ) return;
+	m_workbenchNativeSurfaceSubmitter = {};
+	// Stop posting to the dialog before releasing its native controls. The
+	// non-UI reaper owns any parse still in progress after this point.
+	StopWorkbenchOutlineWorker();
+	if( const auto window = GetHwnd() ) ::DestroyWindow(window);
+	m_workbenchFont = nullptr;
+	m_workbenchSymbolImages = nullptr;
+	m_hwndWorkbenchParent = nullptr;
 }
 
 void CDlgFuncList::DisarmWorkbenchRefreshTimer() noexcept
 {
 	m_workbenchRefreshScheduler.Disarm([this](std::uint64_t token) {
 		const UINT_PTR timerId = WorkbenchRefreshTimerId(token);
-		if( GetHwnd() != nullptr && timerId != 0 ) ::KillTimer(GetHwnd(), timerId);
+		if( m_refreshTimer.Matches(timerId) ) m_refreshTimer.Stop();
 	});
 }
 
@@ -448,11 +520,11 @@ void CDlgFuncList::RememberDockedOutline(const CEditDoc& document)
 	// Neither opening nor refreshing a remote buffer may persist its
 	// parser as the user's local choice of docked outline.
 	if( IsWorkbenchMode() && document.IsRemoteDocument() ) return;
-	if( ProfDockSet() != 0 ){
-		m_type.m_nDockOutline = m_nOutlineType;
+	if( CommonSet().DockProfile() != 0 ){
+		m_type.SetDockedOutline(m_nOutlineType);
 		SetTypeConfig( CTypeConfig(m_nDocType), m_type );
 	}else{
-		CommonSet().m_nDockOutline = m_nOutlineType;
+		CommonSet().SetDockedOutline(m_nOutlineType);
 	}
 }
 
@@ -475,7 +547,7 @@ void CDlgFuncList::RefreshWorkbenchEdits()
 	// The remaining built-ins use live layout. Run only after the quiet
 	// period, on the UI thread, while the original view is still visible.
 	// The commander rechecks the remote parser allowlist before dispatch.
-	auto* view = reinterpret_cast<CEditView*>(m_lParam);
+	auto* view = BoundView();
 	if( !view || view->GetDocument() != m_workbenchDocument
 		|| !view->GetCommander().Command_FUNCLIST(SHOW_RELOAD, static_cast<EOutlineType>(m_nOutlineType)) ) {
 		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
@@ -519,15 +591,12 @@ void CDlgFuncList::ObserveWorkbenchDocument( CEditView* view ) noexcept
 	m_bFuncInfoArrIsUpToDate = false;
 	m_workbenchTreeContentDirty = true;
 	if( document == nullptr ) return;
-	if( m_workbenchNextDocumentIdentity == std::numeric_limits<std::uint64_t>::max() ) return;
-
-	m_workbenchDocumentVersion.identity = ++m_workbenchNextDocumentIdentity;
-	m_workbenchDocumentVersion.version = 0;
+	m_workbenchDocumentVersion = workbench::outline::OutlineDocumentVersion::Fresh(m_workbenchNextDocumentIdentity);
 }
 
 workbench::outline::OutlineDocumentVersion CDlgFuncList::GetWorkbenchDocumentVersion() noexcept
 {
-	ObserveWorkbenchDocument( reinterpret_cast<CEditView*>(m_lParam) );
+	ObserveWorkbenchDocument( BoundView() );
 	return m_workbenchDocumentVersion;
 }
 
@@ -563,16 +632,10 @@ CDlgFuncList::CaptureWorkbenchSnapshot( std::uint64_t* captureUs ) const
 	const CEditDoc* const document = m_workbenchDocument;
 	if( document == nullptr || !m_workbenchDocumentVersion.IsValid() ) return nullptr;
 
-	auto snapshot = std::make_shared<workbench::outline::OutlineDocumentSnapshot>();
-	snapshot->documentVersion = m_workbenchDocumentVersion;
+	// Capture all presentation values on the editor thread, including labels
+	// used by the worker to build C++ and Java trees.
 	const wchar_t* const filePath = document->m_cDocFile.GetFilePath();
-	if( filePath != nullptr ) snapshot->filePath = filePath;
-	snapshot->extendedLineDelimiters = m_pShareData->m_Common.m_sEdit.m_bEnableExtEol != FALSE;
-	// Copy the small parser presentation values once.  The worker must not call
-	// LS() or read shared settings after this boundary has been published.
-	snapshot->cppAnonymousName = LS(STR_OUTLINE_CPP_NONAME);
-	snapshot->cppDefinitionPosition = LS(STR_OUTLINE_CPP_DEFPOS);
-	snapshot->javaDefinitionPosition = LS(STR_OUTLINE_JAVA_DEFPOS);
+	std::map<int, std::wstring> appendText;
 	for( const auto [info, resource] : {
 		std::pair{ FL_OBJ_DECLARE, STR_DLGFNCLST_APND_DECLARE },
 		std::pair{ FL_OBJ_CLASS, STR_DLGFNCLST_APND_CLASS },
@@ -583,14 +646,24 @@ CDlgFuncList::CaptureWorkbenchSnapshot( std::uint64_t* captureUs ) const
 		std::pair{ FL_OBJ_INTERFACE, STR_DLGFNCLST_APND_INTERFACE },
 		std::pair{ FL_OBJ_GLOBAL, STR_DLGFNCLST_APND_GLOBAL }
 	} ) {
-		snapshot->appendText.emplace(info, LS(resource));
+		appendText.emplace(info, LS(resource));
 	}
+
+	using workbench::outline::OutlineDocumentSnapshot;
+	auto snapshot = std::make_shared<OutlineDocumentSnapshot>(OutlineDocumentSnapshot::Metadata{
+		.documentVersion = m_workbenchDocumentVersion,
+		.filePath = filePath ? filePath : L"",
+		.extendedLineDelimiters = legacy::shareddata::OpenSharedDataCapabilities(*m_pShareData)
+			.SearchSettings().Snapshot().EnablesExtendedEol(),
+		.cppAnonymousName = LS(STR_OUTLINE_CPP_NONAME),
+		.cppDefinitionPosition = LS(STR_OUTLINE_CPP_DEFPOS),
+		.javaDefinitionPosition = LS(STR_OUTLINE_JAVA_DEFPOS),
+		.appendText = std::move(appendText)
+	});
 
 	const CLogicInt lineCount = document->m_cDocLineMgr.GetLineCount();
 	if( lineCount < CLogicInt(0)
-		|| lineCount > CLogicInt((std::numeric_limits<int>::max)())
-		|| static_cast<std::size_t>(lineCount) > snapshot->lineSpans.max_size() ) return nullptr;
-	snapshot->lineSpans.reserve(static_cast<std::size_t>(lineCount));
+		|| !snapshot->ReserveLines(static_cast<std::size_t>(lineCount)) ) return nullptr;
 	// Walk the intrusive line chain once.  GetLine(line) is optimized for nearby
 	// accesses, but still contains direction/cache selection on every call; the
 	// chain makes the capture cost unambiguously O(lines + text) with one branch
@@ -618,7 +691,7 @@ CDlgFuncList::CaptureWorkbenchSnapshot( std::uint64_t* captureUs ) const
 bool CDlgFuncList::RequestWorkbenchOutline( int outlineType, bool forceRefresh )
 {
 	if( !IsWorkbenchMode() || !IsAsyncWorkbenchOutlineType(outlineType) || GetHwnd() == nullptr ) return false;
-	ObserveWorkbenchDocument( reinterpret_cast<CEditView*>(m_lParam) );
+	ObserveWorkbenchDocument( BoundView() );
 	if( !m_workbenchDocumentVersion.IsValid() ) {
 		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
 		m_workbenchLastTimings = {};
@@ -646,9 +719,8 @@ bool CDlgFuncList::RequestWorkbenchOutline( int outlineType, bool forceRefresh )
 	const auto snapshot = CaptureWorkbenchSnapshot(&captureUs);
 	if( snapshot == nullptr ) {
 		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
-		m_workbenchLastTimings = {};
-		m_workbenchLastTimings.snapshotCaptureUs = captureUs;
-		m_workbenchLastTimings.totalUs = captureUs;
+		m_workbenchLastTimings = workbench::outline::OutlinePhaseTimings::CaptureFailed(
+			captureUs, captureUs);
 		m_workbenchRequestedVersion = {};
 		m_workbenchRequestedGeneration = 0;
 		m_workbenchRequestStartUs = 0;
@@ -676,9 +748,8 @@ bool CDlgFuncList::RequestWorkbenchOutline( int outlineType, bool forceRefresh )
 		// terminals.  They never leave a request marker that could cause a retry
 		// storm; a later explicit reload may start a new lifecycle if possible.
 		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
-		m_workbenchLastTimings = {};
-		m_workbenchLastTimings.snapshotCaptureUs = captureUs;
-		m_workbenchLastTimings.totalUs = WorkbenchNowUs() - captureStartUs;
+		m_workbenchLastTimings = workbench::outline::OutlinePhaseTimings::CaptureFailed(
+			captureUs, WorkbenchNowUs() - captureStartUs);
 		m_workbenchRequestedVersion = {};
 		m_workbenchRequestedGeneration = 0;
 		m_workbenchRequestStartUs = 0;
@@ -688,7 +759,7 @@ bool CDlgFuncList::RequestWorkbenchOutline( int outlineType, bool forceRefresh )
 
 	m_nOutlineType = outlineType;
 	m_nListType = outlineType;
-	m_workbenchRequestedVersion = snapshot->documentVersion;
+	m_workbenchRequestedVersion = snapshot->metadata.documentVersion;
 	m_workbenchRequestedGeneration = submission.generation;
 	m_workbenchRequestStartUs = captureStartUs;
 	m_bFuncInfoArrIsUpToDate = false;
@@ -700,20 +771,13 @@ void CDlgFuncList::StopWorkbenchOutlineWorker() noexcept
 	CancelWorkbenchApply();
 	m_workbenchRefreshScheduler.Stop([this](std::uint64_t token) {
 		const UINT_PTR timerId = WorkbenchRefreshTimerId(token);
-		if( GetHwnd() != nullptr && timerId != 0 ) ::KillTimer(GetHwnd(), timerId);
+		if( m_refreshTimer.Matches(timerId) ) m_refreshTimer.Stop();
 	});
-	if( m_workbenchParser == nullptr ) {
-		m_workbenchRequestedVersion = {};
-		m_workbenchRequestedGeneration = 0;
-		m_workbenchRequestStartUs = 0;
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Closed;
-		m_workbenchLastTimings = {};
-		m_bFuncInfoArrIsUpToDate = false;
-		return;
+	if( m_workbenchParser ) {
+		m_workbenchParser->SetNotificationWindow(nullptr, false);
+		m_workbenchParser->Close();
+		m_workbenchParser.reset();
 	}
-	m_workbenchParser->SetNotificationWindow(nullptr, false);
-	m_workbenchParser->Close();
-	m_workbenchParser.reset();
 	m_workbenchRequestedVersion = {};
 	m_workbenchRequestedGeneration = 0;
 	m_workbenchRequestStartUs = 0;
@@ -725,11 +789,11 @@ void CDlgFuncList::StopWorkbenchOutlineWorker() noexcept
 bool CDlgFuncList::IsWorkbenchApplyCurrent() const noexcept
 {
 	return m_workbenchApply != nullptr
-		&& m_bWorkbenchMode
+		&& IsWorkbenchMode()
 		&& GetHwnd() != nullptr
 		&& m_workbenchApply->generation != 0
 		&& m_workbenchApply->generation == m_workbenchRequestedGeneration
-		&& m_workbenchApply->documentVersion == m_workbenchDocumentVersion;
+		&& m_workbenchApply->parse.DocumentVersion() == m_workbenchDocumentVersion;
 }
 
 bool CDlgFuncList::PostWorkbenchApplyStep() noexcept
@@ -781,15 +845,15 @@ void CDlgFuncList::BeginWorkbenchApply(
 		// materialized native controls behind.
 		if( m_workbenchApply != nullptr ) CancelWorkbenchApply();
 		auto state = std::make_unique<WorkbenchApplyState>();
-		state->generation = result->generation;
-		state->documentVersion = result->parse.documentVersion;
-		state->parse = std::move(result->parse);
+		state->generation = result->Generation();
+		state->parse = std::move(*result).TakeParse();
+		state->timings = state->parse.Timings();
 		state->previousOutlineType = m_nOutlineType;
 		state->previousListType = m_nListType;
 		state->startUs = WorkbenchNowUs();
 		state->layoutBeginUs = state->startUs;
 		state->model = std::make_unique<CFuncInfoArr>();
-		state->model->m_szFilePath = state->parse.filePath.c_str();
+		state->model->SetSourcePath(state->parse.FilePath().c_str());
 		m_workbenchApply = std::move(state);
 		m_bFuncInfoArrIsUpToDate = false;
 		if( const auto hwndTree = GetItemHwnd(IDC_TREE_FL); hwndTree != nullptr ) {
@@ -800,7 +864,7 @@ void CDlgFuncList::BeginWorkbenchApply(
 			::SendMessageW(hwndTree, WM_SETREDRAW, FALSE, 0);
 			::EnableWindow(hwndTree, FALSE);
 		}
-		m_workbenchLastTimings = m_workbenchApply->parse.timings;
+		m_workbenchLastTimings = m_workbenchApply->timings;
 		if( !PostWorkbenchApplyStep() ) {
 			CancelWorkbenchApply();
 			m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
@@ -850,33 +914,33 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 
 		switch( state.stage ) {
 		case WorkbenchApplyStage::MaterializeModel: {
-			CEditView* const view = reinterpret_cast<CEditView*>(m_lParam);
+			CEditView* const view = BoundView();
 			CEditDoc* const document = view != nullptr ? view->GetDocument() : nullptr;
 			if( document == nullptr ) { fail(); return; }
-			while( state.symbolIndex < state.parse.symbols.size() && !shouldYield() ) {
-				const auto& symbol = state.parse.symbols[state.symbolIndex++];
-				const CLogicInt logicalLine = CLogicInt(std::max(0, symbol.logicalLine));
-				const CLogicInt logicalColumn = CLogicInt(std::max(0, symbol.logicalColumn));
+			while( state.symbolIndex < state.parse.Symbols().size() && !shouldYield() ) {
+				const auto& symbol = state.parse.Symbols()[state.symbolIndex++];
+				const CLogicInt logicalLine = CLogicInt(std::max(0, symbol.LogicalLine()));
+				const CLogicInt logicalColumn = CLogicInt(std::max(0, symbol.LogicalColumn()));
 				CLayoutPoint layout(0, 0);
 				document->m_cLayoutMgr.LogicToLayout(
 					CLogicPoint(logicalColumn > 0 ? logicalColumn - CLogicInt(1) : CLogicInt(0),
 						logicalLine > 0 ? logicalLine - CLogicInt(1) : CLogicInt(0)),
 					&layout);
-				const wchar_t* const fileName = symbol.fileName.empty() ? nullptr : symbol.fileName.c_str();
+				const wchar_t* const fileName = symbol.FileName().empty() ? nullptr : symbol.FileName().c_str();
 				state.model->AppendData(
 					logicalLine,
 					logicalColumn,
 					layout.GetY2() + CLayoutInt(1),
 					layout.GetX2() + CLayoutInt(1),
-					symbol.name.c_str(),
+					symbol.Name().c_str(),
 					fileName,
-					symbol.info,
-					symbol.depth);
+					symbol.Info(),
+					symbol.Depth());
 				++processed;
 			}
-			if( state.symbolIndex != state.parse.symbols.size() ) { yield(); return; }
-			for( const auto& [info, text] : state.parse.appendText ) state.model->SetAppendText(info, text, true);
-			state.parse.timings.layoutProjectionUs = WorkbenchNowUs() - state.layoutBeginUs;
+			if( state.symbolIndex != state.parse.Symbols().size() ) { yield(); return; }
+			for( const auto& [info, text] : state.parse.AppendText() ) state.model->SetAppendText(info, text, true);
+			state.timings.Record(ProjectionPhase::Layout, WorkbenchNowUs() - state.layoutBeginUs);
 			state.stage = WorkbenchApplyStage::PrepareControls;
 			break;
 		}
@@ -901,15 +965,15 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 			SeedWorkbenchTreeScan(hwndTree, state.treeScanPending);
 			m_bDummyLParamMode = false;
 			m_vecDummylParams.clear();
-			m_workbenchTreeItems.assign(state.parse.symbols.size(), nullptr);
+			m_workbenchTreeItems.assign(state.parse.Symbols().size(), nullptr);
 			m_workbenchTreeLabels.clear();
 			m_workbenchClipboardUsesGenericTree = false;
 			m_workbenchClipboardTagJump = false;
 			m_workbenchClipboardNoLabel = false;
 			m_cmemClipText.SetString(L"");
 			m_pcFuncInfoArr = state.model.get();
-			m_nOutlineType = state.parse.outlineType;
-			m_nListType = state.parse.listType;
+			m_nOutlineType = state.parse.OutlineType();
+			m_nListType = state.parse.ListType();
 			m_nViewType = VIEWTYPE_TREE;
 			m_bFuncInfoArrIsUpToDate = false;
 			state.nodeItems.clear();
@@ -1003,8 +1067,8 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 				++processed;
 			}
 			if( state.treeIndex != state.parse.TreeNodes().size() ) { yield(); return; }
-			state.parse.timings.nativeTreeBuildUs = WorkbenchNowUs() - state.treeBeginUs;
-			m_workbenchLastTimings.nativeTreeBuildUs = state.parse.timings.nativeTreeBuildUs;
+			state.timings.Record(ProjectionPhase::Tree, WorkbenchNowUs() - state.treeBeginUs);
+			m_workbenchLastTimings.Record(ProjectionPhase::Tree, state.timings.ElapsedUs(ProjectionPhase::Tree));
 			state.expansionBeginUs = WorkbenchNowUs();
 			state.stage = WorkbenchApplyStage::ExpandTree;
 			break;
@@ -1016,14 +1080,14 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 			// an otherwise bounded apply into another O(tree-size) UI stall.  Roots
 			// remain visible, while users can expand children on demand; selection
 			// continues to choose the nearest already-visible ancestor.
-			state.parse.timings.expansionUs = WorkbenchNowUs() - state.expansionBeginUs;
+			state.timings.Record(ProjectionPhase::Expansion, WorkbenchNowUs() - state.expansionBeginUs);
 			state.lineMarksBeginUs = WorkbenchNowUs();
 			state.stage = WorkbenchApplyStage::ApplyLineMarks;
 			break;
 		}
 
 		case WorkbenchApplyStage::ApplyLineMarks: {
-			CEditView* const view = reinterpret_cast<CEditView*>(m_lParam);
+			CEditView* const view = BoundView();
 			CEditDoc* const document = view != nullptr ? view->GetDocument() : nullptr;
 			if( document == nullptr ) { fail(); return; }
 			if( !state.lineMarksReset ) {
@@ -1049,7 +1113,7 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 				++processed;
 			}
 			if( state.lineIndex != static_cast<std::size_t>(state.model->GetNum()) ) { yield(); return; }
-			state.parse.timings.lineMarkProjectionUs = WorkbenchNowUs() - state.lineMarksBeginUs;
+			state.timings.Record(ProjectionPhase::LineMarks, WorkbenchNowUs() - state.lineMarksBeginUs);
 			state.stage = WorkbenchApplyStage::Finalize;
 			break;
 		}
@@ -1060,14 +1124,14 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 			m_pcFuncInfoArr = m_workbenchCommittedModel.get();
 			m_bFuncInfoArrIsUpToDate = true;
 			CommitWorkbenchModel();
-			CEditView* const view = reinterpret_cast<CEditView*>(m_lParam);
+			CEditView* const view = BoundView();
 			if( view != nullptr ) {
 				m_nCurLine = view->GetCaret().GetCaretLayoutPos().GetY2() + CLayoutInt(1);
 				m_nCurCol = view->GetCaret().GetCaretLayoutPos().GetX2() + CLayoutInt(1);
 				int selection = -1;
 				if( GetFuncInfoIndex(m_nCurLine, m_nCurCol, &selection) ) SetItemSelection(selection, false);
 			}
-			state.parse.timings.selectionUs = WorkbenchNowUs() - selectionBegin;
+			state.timings.Record(ProjectionPhase::Selection, WorkbenchNowUs() - selectionBegin);
 			::ShowWindow(GetItemHwnd(IDC_BUTTON_SETTING), SW_HIDE);
 			::ShowWindow(GetItemHwnd(IDC_LIST_FL), SW_HIDE);
 			::SendMessageW(GetItemHwnd(IDC_TREE_FL), WM_SETREDRAW, TRUE, 0);
@@ -1083,11 +1147,11 @@ void CDlgFuncList::HandleWorkbenchApplyStep() noexcept
 			m_workbenchAppearanceDirty = false;
 			::RedrawWindow(GetHwnd(), nullptr, nullptr,
 				RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE | RDW_NOINTERNALPAINT);
-			state.parse.timings.appearanceUs = 0;
-			state.parse.timings.nativeCommitUs = WorkbenchNowUs() - state.startUs;
-			state.parse.timings.totalUs = m_workbenchRequestStartUs != 0
-				? WorkbenchNowUs() - m_workbenchRequestStartUs : WorkbenchNowUs() - state.startUs;
-			m_workbenchLastTimings = state.parse.timings;
+			const auto completed = WorkbenchNowUs();
+			state.timings.Record(ProjectionPhase::Appearance, 0);
+			state.timings.Commit(completed - state.startUs,
+				completed - (m_workbenchRequestStartUs != 0 ? m_workbenchRequestStartUs : state.startUs));
+			m_workbenchLastTimings = state.timings;
 			m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Parsed;
 			m_workbenchRequestedVersion = {};
 			m_workbenchRequestedGeneration = 0;
@@ -1110,98 +1174,42 @@ workbench::outline::OutlineWorkerStateSnapshot CDlgFuncList::GetWorkbenchWorkerS
 		: workbench::outline::OutlineWorkerStateSnapshot{};
 }
 
-void CDlgFuncList::HandleWorkbenchWorkerResult( LPARAM lParam ) noexcept
-{
-	if( m_workbenchParser == nullptr ) return;
-	auto result = m_workbenchParser->TakePendingResult(
-		reinterpret_cast<workbench::outline::OutlineWorkerResult*>(lParam));
-	if( result == nullptr ) return;
-	CommitWorkbenchParseResult(std::move(result));
-}
-
 void CDlgFuncList::CommitWorkbenchParseResult(
 	std::unique_ptr<workbench::outline::OutlineWorkerResult> result ) noexcept
 {
+	using workbench::outline::OutlineWorkerTerminal;
 	if( result == nullptr || !IsWorkbenchMode() ) return;
-	if( result->generation == 0 ) {
-		// Generation zero is an invalid sentinel.  Do not let a malformed or
-		// late notification consume a newer request marker.
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Superseded;
-		m_workbenchLastTimings = result->parse.timings;
-		return;
-	}
-	if( result->generation != m_workbenchRequestedGeneration ) {
-		// Out-of-order completion is a terminal stale result for this delivery,
-		// but the newer request remains the owner of the in-flight markers.
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Superseded;
-		m_workbenchLastTimings = result->parse.timings;
+
+	if( result->Generation() == 0 || result->Generation() != m_workbenchRequestedGeneration ) {
+		// A stale or malformed notification cannot consume a newer request.
+		m_workbenchLastTerminal = OutlineWorkerTerminal::Superseded;
+		m_workbenchLastTimings = result->Parse().Timings();
 		return;
 	}
 
-	auto finishSuperseded = [&]() noexcept {
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Superseded;
-		m_workbenchLastTimings = result->parse.timings;
-		m_workbenchLastTimings.totalUs = m_workbenchRequestStartUs != 0
-			? WorkbenchNowUs() - m_workbenchRequestStartUs : result->parse.timings.totalUs;
-		m_workbenchRequestedVersion = {};
-		m_workbenchRequestedGeneration = 0;
-		m_workbenchRequestStartUs = 0;
-		m_bFuncInfoArrIsUpToDate = false;
-	};
-
-	CEditView* const view = reinterpret_cast<CEditView*>(m_lParam);
-	CEditDoc* const document = view != nullptr ? view->GetDocument() : nullptr;
-	if( document == nullptr ) {
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Closed;
-		m_workbenchLastTimings = result->parse.timings;
-		m_workbenchRequestedVersion = {};
-		m_workbenchRequestedGeneration = 0;
-		m_workbenchRequestStartUs = 0;
-		m_bFuncInfoArrIsUpToDate = false;
-		return;
-	}
-	if( GetWorkbenchDocumentVersion() != result->parse.documentVersion ) {
-		finishSuperseded();
+	auto terminal = result->Terminal();
+	auto* const view = BoundView();
+	if( view == nullptr || view->GetDocument() == nullptr ) {
+		terminal = OutlineWorkerTerminal::Closed;
+	}else if( GetWorkbenchDocumentVersion() != result->Parse().DocumentVersion()
+		|| terminal == OutlineWorkerTerminal::Cancelled ) {
+		terminal = OutlineWorkerTerminal::Superseded;
+	}else if( terminal == OutlineWorkerTerminal::Parsed ) {
+		BeginWorkbenchApply(std::move(result));
 		return;
 	}
 
-	auto finishFailure = [&]() noexcept {
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
-		m_workbenchLastTimings = result->parse.timings;
-		m_workbenchLastTimings.totalUs = m_workbenchRequestStartUs != 0
-			? WorkbenchNowUs() - m_workbenchRequestStartUs : result->parse.timings.totalUs;
-		m_workbenchRequestedVersion = {};
-		m_workbenchRequestedGeneration = 0;
-		m_workbenchRequestStartUs = 0;
-		m_bFuncInfoArrIsUpToDate = false;
-	};
-
-	if( result->terminal == workbench::outline::OutlineWorkerTerminal::Failed ) {
-		// A current failure is observable and terminal, while the previously
-		// committed model remains intact.  Older failures are rejected above.
-		finishFailure();
-		return;
+	// A current failure is observable and terminal. Keep the previously
+	// committed model intact and release this generation's markers once.
+	m_workbenchLastTerminal = terminal;
+	m_workbenchLastTimings = result->Parse().Timings();
+	if( terminal != OutlineWorkerTerminal::Closed && m_workbenchRequestStartUs != 0 ) {
+		m_workbenchLastTimings.Commit(0, WorkbenchNowUs() - m_workbenchRequestStartUs);
 	}
-	if( result->terminal == workbench::outline::OutlineWorkerTerminal::Closed ) {
-		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Closed;
-		m_workbenchLastTimings = result->parse.timings;
-		m_workbenchRequestedVersion = {};
-		m_workbenchRequestedGeneration = 0;
-		m_workbenchRequestStartUs = 0;
-		m_bFuncInfoArrIsUpToDate = false;
-		return;
-	}
-	if( result->terminal == workbench::outline::OutlineWorkerTerminal::Cancelled
-		|| result->terminal == workbench::outline::OutlineWorkerTerminal::Superseded ) {
-		finishSuperseded();
-		return;
-	}
-	if( result->terminal != workbench::outline::OutlineWorkerTerminal::Parsed ) {
-		finishFailure();
-		return;
-	}
-
-	BeginWorkbenchApply(std::move(result));
+	m_workbenchRequestedVersion = {};
+	m_workbenchRequestedGeneration = 0;
+	m_workbenchRequestStartUs = 0;
+	m_bFuncInfoArrIsUpToDate = false;
 }
 
 int CDlgFuncList::WorkbenchSymbolImageIndex( int info ) noexcept
@@ -1291,28 +1299,47 @@ void CDlgFuncList::SetWorkbenchAppearance(
 	if( m_workbenchAppearanceDirty || m_workbenchTreeContentDirty ) ApplyWorkbenchAppearance();
 }
 
-struct WorkbenchTreeTextMetrics final {
-	HWND window = nullptr;
-	HDC dc = nullptr;
-	HGDIOBJ oldFont = nullptr;
-	int clientWidth = 0;
-	int indent = 0;
-	int imageWidth = 0;
-	int scrollWidth = 0;
-	int ellipsisWidth = 0;
+// One measurement context for all visible labels in this projection. Restore
+// the borrowed font before releasing the tree's device context.
+class WorkbenchTreeTextMetrics final {
+public:
+	WorkbenchTreeTextMetrics(cxx::WindowMessage::Handle tree, HFONT font) noexcept : m_dc(tree)
+	{
+		RECT client{};
+		if (!::GetClientRect(tree, &client)) return;
+		m_clientWidth = client.right - client.left;
+		m_indent = static_cast<int>(TreeView_GetIndent(tree));
+		if (const auto images = TreeView_GetImageList(tree, TVSIL_NORMAL)) {
+			int height = 0;
+			(void)::ImageList_GetIconSize(images, &m_imageWidth, &height);
+		}
+		m_scrollWidth = ::GetSystemMetrics(SM_CXVSCROLL) + 6;
+		m_dc.reset(::GetDC(tree));
+		if (!m_dc) return;
+		if (!font) font = cxx::WindowMessage::Send<HFONT>(tree, WM_GETFONT);
+		if (font) m_previous = ::SelectObject(m_dc.get(), font);
+		SIZE ellipsis{};
+		if (::GetTextExtentPoint32W(m_dc.get(), L"...", 3, &ellipsis)) m_ellipsisWidth = ellipsis.cx;
+	}
+
 	~WorkbenchTreeTextMetrics() noexcept
 	{
-		if( dc != nullptr ) {
-			if( oldFont != nullptr ) (void)::SelectObject(dc, oldFont);
-			if( window != nullptr ) ::ReleaseDC(window, dc);
-		}
+		if (m_previous && m_previous != HGDI_ERROR) ::SelectObject(m_dc.get(), m_previous);
 	}
+
+	[[nodiscard]] std::wstring Compact(const wchar_t* text, int depth) const;
+
+private:
+	cxx::ResourceHolder<&::ReleaseDC> m_dc;
+	HGDIOBJ m_previous = nullptr;
+	int m_clientWidth = 0;
+	int m_indent = 0;
+	int m_imageWidth = 0;
+	int m_scrollWidth = 0;
+	int m_ellipsisWidth = 0;
 };
 
-static int TreeDummylParamToFuncInfoIndex(const std::vector<int>& vec, LPARAM lParam);
-
-static std::wstring CompactWorkbenchTreeText(
-	const WorkbenchTreeTextMetrics& metrics, const wchar_t* text, int depth );
+static int TreeDummylParamToFuncInfoIndex(const std::vector<int>& vec, cxx::WindowMessage::Long lParam);
 
 void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 {
@@ -1321,7 +1348,7 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 	if( !m_workbenchAppearanceDirty && !m_workbenchTreeContentDirty ) return;
 	const bool updateTreeContent = m_workbenchTreeContentDirty;
 
-	const HWND hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndTree = GetItemHwnd( IDC_TREE_FL );
 	if( hwndTree != nullptr ){
 		const LONG_PTR currentStyle = ::GetWindowLongPtrW( hwndTree, GWL_STYLE );
 		const LONG_PTR style = workbench::outline::NormalizeWorkbenchOutlineTreeStyle(
@@ -1336,36 +1363,14 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 		if( currentStyle != style ) ::SetWindowLongPtrW( hwndTree, GWL_STYLE, style );
 		if( currentExStyle != exStyle ) ::SetWindowLongPtrW( hwndTree, GWL_EXSTYLE, exStyle );
 		::SendMessageW( hwndTree, TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER );
-		::SendMessageW( hwndTree, TVM_SETITEMHEIGHT, static_cast<WPARAM>(m_workbenchItemHeight), 0 );
-		if( m_workbenchFont != nullptr ) ::SendMessageW( hwndTree, WM_SETFONT, reinterpret_cast<WPARAM>(m_workbenchFont), FALSE );
+		::SendMessageW( hwndTree, TVM_SETITEMHEIGHT, cxx::WindowMessage::ToWord(m_workbenchItemHeight), 0 );
+		if( m_workbenchFont != nullptr ) ::SendMessageW( hwndTree, WM_SETFONT, cxx::WindowMessage::ToWord(m_workbenchFont), FALSE );
 		TreeView_SetBkColor( hwndTree, m_workbenchBackground );
 		TreeView_SetTextColor( hwndTree, m_workbenchText );
 		TreeView_SetImageList( hwndTree, m_workbenchSymbolImages, TVSIL_NORMAL );
 
 		if( updateTreeContent ){
-			WorkbenchTreeTextMetrics metrics;
-			metrics.window = hwndTree;
-			RECT client{};
-			if( ::GetClientRect(hwndTree, &client) ) {
-				metrics.clientWidth = client.right - client.left;
-				metrics.indent = static_cast<int>(TreeView_GetIndent(hwndTree));
-				if( const HIMAGELIST images = TreeView_GetImageList(hwndTree, TVSIL_NORMAL); images != nullptr ) {
-					int imageHeight = 0;
-					(void)::ImageList_GetIconSize(images, &metrics.imageWidth, &imageHeight);
-				}
-				metrics.scrollWidth = ::GetSystemMetrics(SM_CXVSCROLL) + 6;
-				metrics.dc = ::GetDC(hwndTree);
-				if( metrics.dc != nullptr ) {
-					const HFONT font = m_workbenchFont != nullptr
-						? m_workbenchFont
-						: reinterpret_cast<HFONT>(::SendMessageW(hwndTree, WM_GETFONT, 0, 0));
-					if( font != nullptr ) metrics.oldFont = ::SelectObject(metrics.dc, font);
-					SIZE ellipsis{};
-					if( ::GetTextExtentPoint32W(metrics.dc, L"...", 3, &ellipsis) ) {
-						metrics.ellipsisWidth = ellipsis.cx;
-					}
-				}
-			}
+			const WorkbenchTreeTextMetrics metrics(hwndTree, m_workbenchFont);
 			std::vector<HTREEITEM> pending;
 			// Large workbench trees are populated incrementally.  Updating every
 			// off-screen label here would recreate the same UI-thread stall that the
@@ -1381,11 +1386,11 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 				TVITEMW source{};
 				source.mask = TVIF_PARAM;
 				source.hItem = itemHandle;
-				(void)TreeView_GetItem( hwndTree, &source );
+				if (!TreeView_GetItem(hwndTree, &source)) continue;
 				std::wstring compactText;
 				const CFuncInfo* info = nullptr;
 				int modelIndex = -1;
-				if( source.lParam >= 0 ) {
+				if (source.lParam >= 0 && std::in_range<int>(source.lParam)) {
 					modelIndex = m_bDummyLParamMode
 						? TreeDummylParamToFuncInfoIndex(m_vecDummylParams, source.lParam)
 						: static_cast<int>(source.lParam);
@@ -1396,8 +1401,7 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 				}
 				const auto label = m_workbenchTreeLabels.find(itemHandle);
 				if( label != m_workbenchTreeLabels.end() ) {
-					compactText = CompactWorkbenchTreeText(
-						metrics, label->second.Text().c_str(), label->second.Depth() );
+					compactText = metrics.Compact(label->second.Text().c_str(), label->second.Depth());
 				}
 				TVITEMW item{};
 				item.mask = TVIF_IMAGE | TVIF_SELECTEDIMAGE;
@@ -1418,7 +1422,7 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 		}
 	}
 
-	const HWND hwndList = GetItemHwnd( IDC_LIST_FL );
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
 	if( hwndList != nullptr ){
 		const LONG_PTR currentStyle = ::GetWindowLongPtrW( hwndList, GWL_STYLE );
 		const LONG_PTR style = workbench::outline::NormalizeWorkbenchOutlineListStyle(
@@ -1429,7 +1433,7 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 		const bool frameChanged = currentStyle != style || currentExStyle != exStyle;
 		if( currentStyle != style ) ::SetWindowLongPtrW( hwndList, GWL_STYLE, style );
 		if( currentExStyle != exStyle ) ::SetWindowLongPtrW( hwndList, GWL_EXSTYLE, exStyle );
-		if( m_workbenchFont != nullptr ) ::SendMessageW( hwndList, WM_SETFONT, reinterpret_cast<WPARAM>(m_workbenchFont), FALSE );
+		if( m_workbenchFont != nullptr ) ::SendMessageW( hwndList, WM_SETFONT, cxx::WindowMessage::ToWord(m_workbenchFont), FALSE );
 		ListView_SetTextColor( hwndList, m_workbenchText );
 		ListView_SetTextBkColor( hwndList, m_workbenchBackground );
 		ListView_SetBkColor( hwndList, m_workbenchBackground );
@@ -1442,8 +1446,8 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 	m_workbenchTreeContentDirty = false;
 	::RedrawWindow( GetHwnd(), nullptr, nullptr,
 		RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE | RDW_NOINTERNALPAINT );
-	m_workbenchLastTimings.appearanceUs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-		std::chrono::steady_clock::now() - appearanceBegin).count());
+	m_workbenchLastTimings.Record(ProjectionPhase::Appearance, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+		std::chrono::steady_clock::now() - appearanceBegin).count()));
 }
 
 /*!
@@ -1451,25 +1455,30 @@ void CDlgFuncList::ApplyWorkbenchAppearance() noexcept
 
 	@date 2007.11.07 ryoji 新規
 */
-INT_PTR CDlgFuncList::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::DispatchEvent(cxx::WindowMessage::Handle hWnd, UINT wMsg,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if( wMsg == workbench::outline::OutlineParserWorker::kWorkerResultMessage ) {
-		HandleWorkbenchWorkerResult(lParam);
+		// Only the current receiver can claim the worker-owned slot. The
+		// PostMessage wake-up carries no payload to dereference or free.
+		if( m_workbenchParser && hWnd == GetHwnd() && wParam == 0 && lParam == 0 ) {
+			CommitWorkbenchParseResult(m_workbenchParser->TakePendingResult(hWnd));
+		}
 		return 0;
 	}
 	if( wMsg == kWorkbenchApplyMessage ) {
 		HandleWorkbenchApplyStep();
 		return 0;
 	}
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
+	// Child notifications can arrive after WM_DESTROY has released the view.
+	if( wMsg == WM_NOTIFY && (!lParam || !GetHwnd() || !BoundView()) ) return FALSE;
+	const auto result = CDialog::DispatchEvent(hWnd, wMsg, wParam, lParam);
 	if( wMsg == WM_PAINT && IsWorkbenchMode() && m_workbenchNativeSurfaceSubmitter ) {
 		RECT client{};
 		if( ::GetClientRect( hWnd, &client ) != FALSE && client.right > client.left && client.bottom > client.top ) {
-			if( HDC dc = ::GetDC( hWnd ); dc != nullptr ) {
-				m_workbenchNativeSurfaceSubmitter( dc, client );
-				::ReleaseDC( hWnd, dc );
-			}
+			cxx::ResourceHolder<&::ReleaseDC> dc{ hWnd };
+			dc.reset(::GetDC(hWnd));
+			if (dc) m_workbenchNativeSurfaceSubmitter(dc.get(), client);
 		}
 	}
 
@@ -1486,7 +1495,7 @@ INT_PTR CDlgFuncList::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM
 		// それでは都合が悪いので，特別に以下の処理を行って他と同様な挙動が得られるようにする．
 		if( (BOOL)wParam ){
 			if( ::GetActiveWindow() == GetHwnd() ){
-				::SetActiveWindow( GetEditWnd().GetHwnd() );
+				::SetActiveWindow( m_frame->GetHwnd() );
 				BlockingHook( nullptr );	// キュー内に溜まっているメッセージを処理
 				::SetActiveWindow( GetHwnd() );
 				return 0L;
@@ -1496,34 +1505,35 @@ INT_PTR CDlgFuncList::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM
 
 	case WM_NCPAINT:
 		if( IsWorkbenchMode() ) return result;
-		return OnNcPaint( hWnd, wMsg, wParam, lParam );
+		return OnNcPaint();
 	case WM_NCCALCSIZE:
 		if( IsWorkbenchMode() ) return result;
-		return OnNcCalcSize( hWnd, wMsg, wParam, lParam );
+		if( !lParam ) return result;
+		// WM_NCCALCSIZE supplies a single RECT or the first of three.
+		return wParam ? OnNcCalcSize(reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0])
+			: OnNcCalcSize(*reinterpret_cast<RECT*>(lParam));
 	case WM_NCHITTEST:
 		if( IsWorkbenchMode() ) return result;
-		return OnNcHitTest( hWnd, wMsg, wParam, lParam );
+		return OnNcHitTest(MessagePoint(lParam));
 	case WM_NCMOUSEMOVE:
 		if( IsWorkbenchMode() ) return result;
-		return OnNcMouseMove( hWnd, wMsg, wParam, lParam );
+		return OnNcMouseMove(MessagePoint(lParam));
 	case WM_MOUSEMOVE:
 		if( IsWorkbenchMode() ) return result;
-		return OnMouseMove( hWnd, wMsg, wParam, lParam );
+		return OnMouseMove(MessagePoint(lParam));
 	case WM_NCLBUTTONDOWN:
 		if( IsWorkbenchMode() ) return result;
-		return OnNcLButtonDown( hWnd, wMsg, wParam, lParam );
+		return OnNcLButtonDown(wParam == HTCAPTION, MessagePoint(lParam));
 	case WM_LBUTTONUP:
 		if( IsWorkbenchMode() ) return result;
-		return OnLButtonUp( hWnd, wMsg, wParam, lParam );
+		return OnLButtonUp(MessagePoint(lParam));
 	case WM_NCRBUTTONUP:
 		if( IsDocking() && wParam == HTCAPTION ){
 			// ドッキングのときはコンテキストメニューを明示的に呼び出す必要があるらしい
-			::SendMessage( GetHwnd(), WM_CONTEXTMENU, (WPARAM)GetHwnd(), lParam );
+			::SendMessage( GetHwnd(), WM_CONTEXTMENU, cxx::WindowMessage::ToWord(GetHwnd()), lParam );
 			return 1L;
 		}
 		break;
-	case WM_GETMINMAXINFO:
-		return OnMinMaxInfo( lParam );
 	case WM_SETTEXT:
 		if( IsDocking() ){
 			// キャプションを再描画する
@@ -1549,36 +1559,25 @@ INT_PTR CDlgFuncList::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM
 			}
 		}
 		break;
-	case WM_NOTIFY:
-		if( IsDocking() ){
-			// ツリーやリストのフォーカスが変化したらキャプションを再描画する（アクティブ／非アクティブ切替）
-			NMHDR* pNMHDR = (NMHDR*)lParam;
-			if( pNMHDR->code == NM_SETFOCUS || pNMHDR->code == NM_KILLFOCUS ){
-				::RedrawWindow( hWnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOINTERNALPAINT );
-			}
+	case WM_NOTIFY: {
+		// The base handler may have closed the dialog during a jump.
+		if( !GetHwnd() || !BoundView() ) return result;
+		const auto& notification = *reinterpret_cast<const NMHDR*>(lParam);
+		if( IsDocking() && (notification.code == NM_SETFOCUS || notification.code == NM_KILLFOCUS) ){
+			::RedrawWindow(hWnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOINTERNALPAINT);
 		}
-		{
-			NMHDR* pNMHDR = (NMHDR*)lParam;
-			if( pNMHDR->code == TVN_ITEMEXPANDING ){
-				NMTREEVIEW* pNMTREEVIEW = (NMTREEVIEW*)lParam;
-				TVITEM* pItem = &(pNMTREEVIEW->itemNew);
-				if( m_nListType == OUTLINE_FILETREE ){
-					SetTreeFileSub( pItem->hItem, nullptr );
-				}
-			}
+		if( notification.code == TVN_ITEMEXPANDING && notification.hwndFrom == GetItemHwnd(IDC_TREE_FL)
+				&& m_nListType == OUTLINE_FILETREE ){
+			const auto& expansion = *reinterpret_cast<const NMTREEVIEW*>(lParam);
+			SetTreeFileSub(expansion.itemNew.hItem, nullptr);
 		}
 		break;
+	}
 	default:
 		break;
 	}
 
 	return result;
-}
-
-void CDlgFuncList::SetWorkbenchNativeSurfaceSubmitter(
-	WorkbenchNativeSurfaceSubmitter submitter ) noexcept
-{
-	m_workbenchNativeSurfaceSubmitter = std::move( submitter );
 }
 
 void CDlgFuncList::BuildWorkbenchClipboardText()
@@ -1596,7 +1595,7 @@ void CDlgFuncList::BuildWorkbenchClipboardText()
 			CNativeW text;
 			if( m_workbenchClipboardTagJump ) {
 				const WCHAR* fileName = info->m_cmemFileName.GetStringPtr();
-				if( fileName == nullptr ) fileName = m_pcFuncInfoArr->m_szFilePath;
+				if( fileName == nullptr ) fileName = m_pcFuncInfoArr->SourcePath();
 				text.AppendString(fileName);
 				if( info->m_nFuncLineCRLF > 0 ) {
 					WCHAR line[32];
@@ -1621,13 +1620,15 @@ void CDlgFuncList::BuildWorkbenchClipboardText()
 		auto_sprintf(
 			prefix,
 			L"%s(%d,%d): ",
-			m_pcFuncInfoArr->m_szFilePath.c_str(),
+			m_pcFuncInfoArr->SourcePath(),
 			info->m_nFuncLineCRLF,
 			info->m_nFuncColCRLF );
 		m_cmemClipText.AppendString(prefix);
 		m_cmemClipText.AppendNativeData(info->m_cmemFuncName);
 		if( info->m_nInfo == FL_OBJ_DECLARE ) {
-			m_cmemClipText.AppendString(m_pcFuncInfoArr->GetAppendText(FL_OBJ_DECLARE).c_str());
+			const auto label = m_pcFuncInfoArr->GetAppendText(FL_OBJ_DECLARE);
+			// Preserve the clipboard's original NUL-terminated label boundary.
+			m_cmemClipText.AppendString(std::wstring_view{label}.substr(0, label.find(L'\0')));
 		}
 		m_cmemClipText.AppendString(L"\r\n");
 	}
@@ -1639,10 +1640,10 @@ void CDlgFuncList::BuildWorkbenchClipboardText()
  *   nOutlineTypeとnListTypeはほとんどの場合同じ値だが、プラグインの場合は例外で、
  *   nOutlineTypeはアウトライン解析のID、nListTypeはプラグイン内で指定するリスト形式となる。
  */
-HWND CDlgFuncList::DoModeless(
-	HINSTANCE		hInstance,
-	HWND			hwndParent,
-	LPARAM			lParam,
+cxx::WindowMessage::Handle CDlgFuncList::DoModeless(
+	HINSTANCE hInstance,
+	cxx::WindowMessage::Handle hwndParent,
+	CEditView& view,
 	CFuncInfoArr*	pcFuncInfoArr,
 	CLayoutInt		nCurLine,
 	CLayoutInt		nCurCol,
@@ -1651,79 +1652,84 @@ HWND CDlgFuncList::DoModeless(
 	bool			bLineNumIsCRLF		/* 行番号の表示 false=折り返し単位／true=改行単位 */
 )
 {
-	CEditView* pcEditView=(CEditView*)lParam;
-	if( !pcEditView ) return nullptr;
-	ObserveWorkbenchDocument( pcEditView );
-	if( IsWorkbenchMode() && pcFuncInfoArr == nullptr ) {
-		if( m_workbenchCommittedModel == nullptr ) m_workbenchCommittedModel = std::make_unique<CFuncInfoArr>();
-		m_pcFuncInfoArr = m_workbenchCommittedModel.get();
-		m_bFuncInfoArrIsUpToDate = false;
-	}else{
-		m_pcFuncInfoArr = pcFuncInfoArr;	/* 関数情報配列 */
-		m_bFuncInfoArrIsUpToDate = true;
-	}
+	if( GetHwnd() || !m_frame || &view.Frame() != m_frame || !view.GetDocument() ) return nullptr;
+	if (IsWorkbenchMode() ? !::IsWindow(m_hwndWorkbenchParent) : !pcFuncInfoArr) return nullptr;
 	m_nCurLine = nCurLine;				/* 現在行 */
 	m_nCurCol = nCurCol;				/* 現在桁 */
 	m_nOutlineType = nOutlineType;		/* アウトライン解析の種別 */
 	m_nListType = nListType;			/* 一覧の種類 */
 	m_bLineNumIsCRLF = bLineNumIsCRLF;	/* 行番号の表示 false=折り返し単位／true=改行単位 */
-	m_nDocType = pcEditView->GetDocument()->m_cDocType.GetDocumentType().GetIndex();
+	m_nDocType = view.GetDocument()->m_cDocType.GetDocumentType().GetIndex();
 	CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
-	m_nSortCol = m_type.m_nOutlineSortCol;
+	m_nSortCol = m_type.Outline().SortColumn();
 	m_nSortColOld = m_nSortCol;
-	m_bSortDesc = m_type.m_bOutlineSortDesc;
-	m_nSortType = m_type.m_nOutlineSortType;
+	m_bSortDesc = m_type.Outline().SortDescending();
+	m_nSortType = m_type.Outline().SortType();
 
-	RememberDockedOutline(*pcEditView->GetDocument());
+	RememberDockedOutline(*view.GetDocument());
 
 	// 2007.04.18 genta : 「フォーカスを移す」と「自動的に閉じる」がチェックされている場合に
 	// ダブルクリックを行うと，trueのまま残ってしまうので，ウィンドウを開いたときにリセットする．
 	m_bWaitTreeProcess = false;
 
-	m_eDockSide = ProfDockSide();
-	if( IsWorkbenchMode() && m_hwndWorkbenchParent == nullptr ) return nullptr;
-	HWND hwndRet;
+	m_eDockSide = DockProfile().Side();
+	// Bind only once the native template is ready. The caller owns the model
+	// through the dialog lifetime unless we use the committed worker model.
+	const auto bindInput = [&] {
+		m_view = view;
+		ObserveWorkbenchDocument( &view );
+		if( IsWorkbenchMode() && pcFuncInfoArr == nullptr ) {
+			if( m_workbenchCommittedModel == nullptr ) m_workbenchCommittedModel = std::make_unique<CFuncInfoArr>();
+			m_pcFuncInfoArr = m_workbenchCommittedModel.get();
+			m_bFuncInfoArrIsUpToDate = false;
+		}else{
+			m_pcFuncInfoArr = pcFuncInfoArr;	/* 関数情報配列 */
+			m_bFuncInfoArrIsUpToDate = true;
+		}
+	};
+	cxx::WindowMessage::Handle hwndRet;
 	if( IsDocking() || IsWorkbenchMode() ){
 		// ドッキング用にダイアログテンプレートに手を加えてから表示する（WS_CHILD化）
-		HINSTANCE hInstance2 = CSelectLang::getLangRsrcInstance();
-		if( !m_pDlgTemplate || m_lastRcInstance != hInstance2 ){
-			HRSRC hResInfo = ::FindResource( hInstance2, MAKEINTRESOURCE(IDD_FUNCLIST), RT_DIALOG );
-			if( !hResInfo ) return nullptr;
-			HGLOBAL hResData = ::LoadResource( hInstance2, hResInfo );
-			if( !hResData ) return nullptr;
-			m_pDlgTemplate = (LPDLGTEMPLATE)::LockResource( hResData );
-			if( !m_pDlgTemplate ) return nullptr;
-			m_dwDlgTmpSize = ::SizeofResource( hInstance2, hResInfo );
-			// 言語切り替えでリソースがアンロードされていないか確認するためインスタンスを記憶する
-			m_lastRcInstance = hInstance2;
-		}
-		LPDLGTEMPLATE pDlgTemplate = (LPDLGTEMPLATE)::GlobalAlloc( GMEM_FIXED, m_dwDlgTmpSize );
+		const auto source = OutlineDialogResource();
+		if( source.empty() ) return nullptr;
+		cxx::GlobalMemory storage(::GlobalAlloc(GMEM_FIXED, source.size()));
+		auto* const pDlgTemplate = reinterpret_cast<DLGTEMPLATE*>(storage.Get());
 		if( !pDlgTemplate ) return nullptr;
-		::CopyMemory( pDlgTemplate, m_pDlgTemplate, m_dwDlgTmpSize );
+		std::memcpy(pDlgTemplate, source.data(), source.size());
 		pDlgTemplate->style = (WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | DS_SETFONT)
 			| (IsWorkbenchMode()? DS_CONTROL: 0);
 		if( IsWorkbenchMode()
-			&& !workbench::outline::NormalizeWorkbenchOutlineDialogTemplate(pDlgTemplate, m_dwDlgTmpSize) ){
-			::GlobalFree( pDlgTemplate );
+			&& !workbench::outline::NormalizeWorkbenchOutlineDialogTemplate(pDlgTemplate, source.size()) ){
 			return nullptr;
 		}
-		HWND dialogParent = IsWorkbenchMode()? m_hwndWorkbenchParent: MyGetAncestor(hwndParent, GA_ROOT);
-		hwndRet = CDialog::DoModeless( hInstance, dialogParent, pDlgTemplate, lParam, SW_HIDE );
-		::GlobalFree( pDlgTemplate );
-		if( !IsWorkbenchMode() ) GetEditWnd().EndLayoutBars( m_bEditWndReady );	// 画面の再レイアウト
+		const auto dialogParent = IsWorkbenchMode()? m_hwndWorkbenchParent: MyGetAncestor(hwndParent, GA_ROOT);
+		bindInput();
+		hwndRet = CDialog::DoModeless( hInstance, dialogParent, pDlgTemplate, SW_HIDE );
+		if( !IsWorkbenchMode() ) m_frame->EndLayoutBars( m_bEditWndReady );	// 画面の再レイアウト
 	}else{
-		hwndRet = CDialog::DoModeless( hInstance, MyGetAncestor(hwndParent, GA_ROOT), IDD_FUNCLIST, lParam, SW_SHOW );
+		bindInput();
+		hwndRet = CDialog::DoModeless( hInstance, MyGetAncestor(hwndParent, GA_ROOT), IDD_FUNCLIST, SW_SHOW );
 	}
-	if( hwndRet != nullptr && (!IsWorkbenchMode() || pcFuncInfoArr != nullptr) ) CommitWorkbenchModel();
+	if( !hwndRet ){
+		m_view.reset();
+		m_pcFuncInfoArr = nullptr;
+		ObserveWorkbenchDocument(nullptr);
+	}else if( !IsWorkbenchMode() || pcFuncInfoArr != nullptr ){
+		CommitWorkbenchModel();
+	}
 	return hwndRet;
 }
 
 /* モードレス時：検索対象となるビューの変更 */
-void CDlgFuncList::ChangeView( LPARAM pcEditView )
+void CDlgFuncList::ChangeView( CEditView& view )
 {
-	m_lParam = pcEditView;
-	ObserveWorkbenchDocument( reinterpret_cast<CEditView*>(pcEditView) );
-	return;
+	if( &view.Frame() != m_frame ) return;
+	if( BoundView() != &view ){
+		m_jumpTimer.Stop();
+		m_timerJumpFile.clear();
+	}
+	m_view = view;
+	ObserveWorkbenchDocument(&view);
 }
 
 /*! ダイアログデータの設定 */
@@ -1734,15 +1740,11 @@ void CDlgFuncList::SetData()
 		m_workbenchTreeContentDirty = true;
 		// These are commit-scoped scratch measurements.  Retained timings are
 		// published only after the complete result projection succeeds.
-		m_workbenchLastTimings.lineMarkProjectionUs = 0;
-		m_workbenchLastTimings.nativeTreeBuildUs = 0;
-		m_workbenchLastTimings.appearanceUs = 0;
-		m_workbenchLastTimings.expansionUs = 0;
+		m_workbenchLastTimings.ResetNativeBuild();
 	}
-	HWND			hwndList;
-	HWND			hwndTree;
-	hwndList = GetItemHwnd( IDC_LIST_FL );
-	hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndList || !hwndTree) return;
 
 	m_bDummyLParamMode = false;
 	m_vecDummylParams.clear();
@@ -1752,8 +1754,8 @@ void CDlgFuncList::SetData()
 	m_workbenchClipboardTagJump = false;
 	m_workbenchClipboardNoLabel = false;
 
-	::SendMessage(hwndList, WM_SETREDRAW, (WPARAM)FALSE, 0);
-	::SendMessage(hwndTree, WM_SETREDRAW, (WPARAM)FALSE, 0);
+	::SendMessage(hwndList, WM_SETREDRAW, FALSE, 0);
+	::SendMessage(hwndTree, WM_SETREDRAW, FALSE, 0);
 	ListView_DeleteAllItems( hwndList );
 	TreeView_DeleteAllItems( hwndTree );
 	::ShowWindow( GetItemHwnd(IDC_BUTTON_SETTING), SW_HIDE );
@@ -1762,13 +1764,13 @@ void CDlgFuncList::SetData()
 	const auto lineMarkBegin = std::chrono::steady_clock::now();
 	SetDocLineFuncList();
 	if( IsWorkbenchMode() ) {
-		m_workbenchLastTimings.lineMarkProjectionUs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-			std::chrono::steady_clock::now() - lineMarkBegin).count());
+		m_workbenchLastTimings.Record(ProjectionPhase::LineMarks, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - lineMarkBegin).count()));
 	}
 	const auto nativeTreeBegin = std::chrono::steady_clock::now();
 	if( OUTLINE_C_CPP == m_nListType || OUTLINE_CPP == m_nListType ){	/* C++メソッドリスト */
 		m_nViewType = VIEWTYPE_TREE;
-		SetTreeJava( GetHwnd(), hInsertAfter, TRUE );	// Jan. 04, 2002 genta Java Method Treeに統合
+		SetTreeJava( hInsertAfter, TRUE );	// Jan. 04, 2002 genta Java Method Treeに統合
 		::SetWindowText( GetHwnd(), LS(STR_DLGFNCLST_TITLE_CPP) );
 	}
 	else if( OUTLINE_FILE == m_nListType ){	//@@@ 2002.04.01 YAZAKI アウトライン解析にルールファイル導入
@@ -1798,7 +1800,7 @@ void CDlgFuncList::SetData()
 	}
 	else if( OUTLINE_JAVA == m_nListType ){ /* Javaメソッドツリー */
 		m_nViewType = VIEWTYPE_TREE;
-		SetTreeJava( GetHwnd(), hInsertAfter, TRUE );
+		SetTreeJava( hInsertAfter, TRUE );
 		::SetWindowText( GetHwnd(), LS(STR_DLGFNCLST_TITLE_JAVA) );
 	}
 	//	2007.02.08 genta Python追加
@@ -1809,7 +1811,7 @@ void CDlgFuncList::SetData()
 	}
 	else if( OUTLINE_COBOL == m_nListType ){ /* COBOL アウトライン */
 		m_nViewType = VIEWTYPE_TREE;
-		SetTreeJava( GetHwnd(), hInsertAfter, FALSE );
+		SetTreeJava( hInsertAfter, FALSE );
 		::SetWindowText( GetHwnd(), LS(STR_DLGFNCLST_TITLE_COBOL) );
 	}
 	else if( OUTLINE_VB == m_nListType ){	/* VisualBasic アウトライン */
@@ -1840,7 +1842,7 @@ void CDlgFuncList::SetData()
 	}
 	else if( OUTLINE_CLSTREE == m_nListType ){ /* 汎用クラスツリー */
 		m_nViewType = VIEWTYPE_TREE;
-		SetTreeJava( GetHwnd(), hInsertAfter, TRUE );
+		SetTreeJava( hInsertAfter, TRUE );
 		::SetWindowText( GetHwnd(), L"" );
 	}
 	else{
@@ -1897,7 +1899,7 @@ void CDlgFuncList::SetData()
 
 		m_cmemClipText.SetString(L"");	/* クリップボードコピー用テキスト */
 		{
-			const int nBuffLenTag = int(13 + wcslen(m_pcFuncInfoArr->m_szFilePath));
+			const int nBuffLenTag = int(13 + wcslen(m_pcFuncInfoArr->SourcePath()));
 			const int nNum = m_pcFuncInfoArr->GetNum();
 			int nBuffLen = 0;
 			for(int i2 = 0; i2 < nNum; ++i2 ){
@@ -1973,7 +1975,7 @@ void CDlgFuncList::SetData()
 				auto_sprintf(
 					szText,
 					L"%s(%d,%d): ",
-					m_pcFuncInfoArr->m_szFilePath.c_str(),		/* 解析対象ファイル名 */
+					m_pcFuncInfoArr->SourcePath(),		/* 解析対象ファイル名 */
 					pcFuncInfo->m_nFuncLineCRLF,		/* 検出行番号 */
 					pcFuncInfo->m_nFuncColCRLF		/* 検出桁番号 */
 				);
@@ -1988,7 +1990,7 @@ void CDlgFuncList::SetData()
 				auto_sprintf(
 					szText,
 					L"%s(%d,%d): ",
-					m_pcFuncInfoArr->m_szFilePath.c_str(),		/* 解析対象ファイル名 */
+					m_pcFuncInfoArr->SourcePath(),		/* 解析対象ファイル名 */
 					pcFuncInfo->m_nFuncLineCRLF,		/* 検出行番号 */
 					pcFuncInfo->m_nFuncColCRLF		/* 検出桁番号 */
 				);
@@ -2016,25 +2018,25 @@ void CDlgFuncList::SetData()
 		}
 	}
 	if( IsWorkbenchMode() ) {
-		m_workbenchLastTimings.nativeTreeBuildUs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-			std::chrono::steady_clock::now() - nativeTreeBegin).count());
+		m_workbenchLastTimings.Record(ProjectionPhase::Tree, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - nativeTreeBegin).count()));
 	}
 
 	/* アウトライン ダイアログを自動的に閉じる */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_bAutoCloseDlgFuncList, m_pShareData->m_Common.m_sOutline.m_bAutoCloseDlgFuncList );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_bAutoCloseDlgFuncList, CommonSet().AutoCloseOnJump() );
 	/* アウトライン ブックマーク一覧で空行を無視する */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_bMarkUpBlankLineEnable, m_pShareData->m_Common.m_sOutline.m_bMarkUpBlankLineEnable );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_bMarkUpBlankLineEnable, CommonSet().SkipBlankBookmarks() );
 	/* アウトライン ジャンプしたらフォーカスを移す */
-	::CheckDlgButton( GetHwnd(), IDC_CHECK_bFunclistSetFocusOnJump, m_pShareData->m_Common.m_sOutline.m_bFunclistSetFocusOnJump );
+	::CheckDlgButton( GetHwnd(), IDC_CHECK_bFunclistSetFocusOnJump, CommonSet().FocusOnJump() );
 
 	/* アウトライン ■位置とサイズを記憶する */ // 20060201 aroka
-	::CheckDlgButton( GetHwnd(), IDC_BUTTON_WINSIZE, m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos );
+	::CheckDlgButton( GetHwnd(), IDC_BUTTON_WINSIZE, CommonSet().RemembersFloatingWindow() );
 	// ボタンが押されているかはっきりさせる 2008/6/5 Uchi
 	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_BUTTON_WINSIZE,
-		m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos ? L"■" : L"□" );
+		CommonSet().RemembersFloatingWindow() ? L"■" : L"□" );
 
 	/* ダイアログを自動的に閉じるならフォーカス移動オプションは関係ない */
-	if(m_pShareData->m_Common.m_sOutline.m_bAutoCloseDlgFuncList){
+	if(CommonSet().AutoCloseOnJump()){
 		::EnableWindow( GetItemHwnd( IDC_CHECK_bFunclistSetFocusOnJump ), FALSE );
 	}else{
 		::EnableWindow( GetItemHwnd( IDC_CHECK_bFunclistSetFocusOnJump ), TRUE );
@@ -2051,15 +2053,15 @@ void CDlgFuncList::SetData()
 	}
 	// 2002/11/1 frozen 項目のソート基準を設定するコンボボックスはブックマーク一覧の以外の時に表示する
 	// Nov. 5, 2002 genta ツリー表示の時だけソート基準コンボボックスを表示
-	CEditView* pcEditView = (CEditView*)m_lParam;
+	CEditView* pcEditView = BoundView();
 	int nDocType = pcEditView->GetDocument()->m_cDocType.GetDocumentType().GetIndex();
 	if( nDocType != m_nDocType ){
 		// 以前とはドキュメントタイプが変わったので初期化する
 		m_nDocType = nDocType;
-		m_nSortCol = m_type.m_nOutlineSortCol;
+		m_nSortCol = m_type.Outline().SortColumn();
 		m_nSortColOld = m_nSortCol;
-		m_bSortDesc = m_type.m_bOutlineSortDesc;
-		m_nSortType = m_type.m_nOutlineSortType;
+		m_bSortDesc = m_type.Outline().SortDescending();
+		m_nSortType = m_type.Outline().SortType();
 	}
 	if( IsWorkbenchMode() ){
 		::EnableWindow( GetItemHwnd(IDC_COMBO_nSortType), FALSE );
@@ -2068,15 +2070,11 @@ void CDlgFuncList::SetData()
 		if( m_nViewType == VIEWTYPE_TREE
 			&& m_nSortType != SORTTYPE_DEFAULT
 			&& m_nSortType != SORTTYPE_DEFAULT_DESC ){
-			SortTree(hwndTree, TVI_ROOT);
+			SortTree();
 		}
 	}else if( m_nViewType == VIEWTYPE_TREE && m_nListType != OUTLINE_FILETREE ){
-		HWND hWnd_Combo_Sort = GetItemHwnd( IDC_COMBO_nSortType );
-		if( m_nListType == OUTLINE_FILETREE ){
-			::EnableWindow( hWnd_Combo_Sort , FALSE );
-		}else{
-			::EnableWindow( hWnd_Combo_Sort , TRUE );
-		}
+		const auto hWnd_Combo_Sort = GetItemHwnd(IDC_COMBO_nSortType);
+		::EnableWindow(hWnd_Combo_Sort, TRUE);
 		::ShowWindow( hWnd_Combo_Sort , SW_SHOW );
 		ApiWrap::Combo_ResetContent( hWnd_Combo_Sort ); // 2002.11.10 Moca 追加
 		ApiWrap::Combo_AddString( hWnd_Combo_Sort , LS(STR_DLGFNCLST_SORTTYPE1));	// SORTTYPE_DEFAULT
@@ -2086,7 +2084,7 @@ void CDlgFuncList::SetData()
 		ApiWrap::Combo_SetCurSel( hWnd_Combo_Sort , m_nSortType );
 		::ShowWindow( GetItemHwnd( IDC_STATIC_nSortType ), SW_SHOW );
 		if (m_nSortType != SORTTYPE_DEFAULT && m_nSortType != SORTTYPE_DEFAULT_DESC)
-			SortTree(hwndTree, TVI_ROOT);
+			SortTree();
 	}else if( m_nListType == OUTLINE_FILETREE ){
 		::ShowWindow( GetItemHwnd(IDC_COMBO_nSortType), SW_HIDE );
 		::ShowWindow( GetItemHwnd(IDC_STATIC_nSortType), SW_HIDE );
@@ -2095,18 +2093,18 @@ void CDlgFuncList::SetData()
 		::EnableWindow( GetItemHwnd( IDC_COMBO_nSortType ), FALSE );
 		::ShowWindow( GetItemHwnd( IDC_COMBO_nSortType ), SW_HIDE );
 		::ShowWindow( GetItemHwnd( IDC_STATIC_nSortType ), SW_HIDE );
-		//ListView_SortItems( hwndList, CompareFunc_Asc, (LPARAM)this );  // 2005.04.05 zenryaku ソート状態を保持
-		SortListView( hwndList, m_nSortCol );	// 2005.04.23 genta 関数化(ヘッダー書き換えのため)
+
+		SortListView();	// 2005.04.23 genta 関数化(ヘッダー書き換えのため)
 	}
 
 	//2002.02.08 hor
 	//（IDC_LIST_FLもIDC_TREE_FLも常に存在していて、m_nViewTypeによって、どちらを表示するかを選んでいる）
-	HWND hwndShow = (VIEWTYPE_LIST == m_nViewType) ? hwndList : hwndTree;
+	const auto hwndShow = (VIEWTYPE_LIST == m_nViewType) ? hwndList : hwndTree;
 	::ShowWindow(hwndTree, SW_HIDE);
 	::ShowWindow(hwndList, SW_HIDE);
 	::ShowWindow(hwndShow, SW_SHOW);
-	::SendMessage(hwndList, WM_SETREDRAW, (WPARAM)TRUE, 0);
-	::SendMessage(hwndTree, WM_SETREDRAW, (WPARAM)TRUE, 0);
+	::SendMessage(hwndList, WM_SETREDRAW, TRUE, 0);
+	::SendMessage(hwndTree, WM_SETREDRAW, TRUE, 0);
 	// Workbench keeps the established default-expanded Outline behavior.  This is
 	// the one expansion pass for a commit; SetTreeJava does not also expand root
 	// siblings in workbench mode.
@@ -2121,8 +2119,8 @@ void CDlgFuncList::SetData()
 			if( const HTREEITEM sibling = TreeView_GetNextSibling(hwndTree, item); sibling != nullptr ) pending.push_back(sibling);
 			if( const HTREEITEM child = TreeView_GetChild(hwndTree, item); child != nullptr ) pending.push_back(child);
 		}
-		m_workbenchLastTimings.expansionUs = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-			std::chrono::steady_clock::now() - expansionBegin).count());
+		m_workbenchLastTimings.Record(ProjectionPhase::Expansion, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - expansionBegin).count()));
 		if( m_workbenchAppearanceDirty || m_workbenchTreeContentDirty ) ApplyWorkbenchAppearance();
 	}
 	// 選択状態更新
@@ -2134,122 +2132,89 @@ void CDlgFuncList::SetData()
 		::SetFocus(hwndShow);
 }
 
-bool CDlgFuncList::GetTreeFileFullName(HWND hwndTree, HTREEITEM target, std::wstring* pPath, int* pnItem)
+bool CDlgFuncList::GetTreeFileFullName(HTREEITEM target, std::wstring& path, int& index)
 {
-	(*pPath).clear();
-	*pnItem = -1;
-	do{
-		TVITEM tvItem;
-		WCHAR szFileName[_MAX_PATH];
-		tvItem.mask = TVIF_HANDLE | TVIF_TEXT;
-		tvItem.pszText = szFileName;
-		tvItem.cchTextMax = int(std::size(szFileName));
-		tvItem.hItem = target;
-		TreeView_GetItem( hwndTree, &tvItem );
-		if( ((-tvItem.lParam) % 10) == 3 ){
-			*pnItem = int((-tvItem.lParam) / 10);
-			std::wstring path = m_pcFuncInfoArr->GetAt(*pnItem)->m_cmemFileName.GetStringPtr();
-			path += L"\\";
-			path += *pPath;
-			*pPath = std::move(path);
+	const auto tree = GetItemHwnd(IDC_TREE_FL);
+	if (!tree) return false;
+	std::vector<std::wstring> components;
+	for (; target; target = TreeView_GetParent(tree, target)) {
+		TVITEMW item{};
+		WCHAR name[_MAX_PATH]{};
+		item.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
+		item.pszText = name;
+		item.cchTextMax = static_cast<int>(std::size(name));
+		item.hItem = target;
+		if (!TreeView_GetItem(tree, &item) || item.lParam >= 0
+			|| item.lParam < -(std::numeric_limits<int>::max)()) return false;
+		const auto token = -static_cast<int>(item.lParam);
+		if (token % 10 == 3) {
+			const auto* entry = m_pcFuncInfoArr ? m_pcFuncInfoArr->GetAt(token / 10) : nullptr;
+			if (!entry || !entry->m_cmemFileName.GetStringPtr()) return false;
+			std::wstring result = entry->m_cmemFileName.GetStringPtr();
+			result += L"\\";
+			for (auto it = components.rbegin(); it != components.rend(); ++it) {
+				if (it != components.rbegin()) result += L"\\";
+				result += *it;
+			}
+			path = std::move(result);
+			index = token / 10;
 			return true;
 		}
-		if( tvItem.lParam != -1 && tvItem.lParam != -2 ){
-			return false;
-		}
-		if( *pPath != L"" ){
-			std::wstring path = szFileName;
-			path += L"\\";
-			path += *pPath;
-			*pPath = std::move(path);
-		}else{
-			*pPath = szFileName;
-		}
-		target = TreeView_GetParent( hwndTree, target );
-	}while( target != nullptr );
+		if (token != 1 && token != 2) return false;
+		components.emplace_back(name);
+	}
 	return false;
 }
 
 /*! lParamからFuncInfoの番号を算出
 	vecにはダミーのlParam番号が入っているのでずれている数を数える
 */
-static int TreeDummylParamToFuncInfoIndex(const std::vector<int>& vec, LPARAM lParam)
+static int TreeDummylParamToFuncInfoIndex(const std::vector<int>& vec, cxx::WindowMessage::Long lParam)
 {
 	// vec = { 3,6,7 }; count dummies below lParam with one lower_bound.
 	// lParam 0,1,2,3,4,5,6,7,8 -> return 0,1,2,-1,3,4,-1,-1,5.
-	if( lParam < 0 ) return -1;
+	if (lParam < 0 || !std::in_range<int>(lParam)) return -1;
 	const int item = static_cast<int>(lParam);
 	const auto it = std::lower_bound(vec.cbegin(), vec.cend(), item);
 	if( it != vec.cend() && *it == item ) return -1;
 	return item - static_cast<int>(std::distance(vec.cbegin(), it));
 }
 
-/* ダイアログデータの取得 */
-/* 0==条件未入力   0より大きい==正常   0より小さい==入力エラー */
-int CDlgFuncList::GetData( void )
+//! Copy the target before opening a file or sending a command. Either action
+//! can refresh the model and retire the selected CFuncInfo.
+bool CDlgFuncList::ReadJumpTarget(std::wstring& file, CMyPoint& point)
 {
-	if( IsWorkbenchMode() && !HasCurrentWorkbenchModel() ) {
-		m_cFuncInfo = nullptr;
-		m_sJumpFile.clear();
-		return -1;
-	}
-	HWND			hwndList;
-	HWND			hwndTree;
-	int				nItem;
-	LV_ITEM			item;
-	HTREEITEM		htiItem;
-	TV_ITEM			tvi;
-
-	m_cFuncInfo = nullptr;
-	m_sJumpFile.clear();
-	hwndList = GetItemHwnd( IDC_LIST_FL );
+	if( !m_pcFuncInfoArr ) return false;
+	int index;
 	if( m_nViewType == VIEWTYPE_LIST ){
-		//	List
-		nItem = ListView_GetNextItem( hwndList, -1, LVNI_ALL | LVNI_SELECTED );
-		if( -1 == nItem ){
-			return -1;
-		}
+		const auto list = GetItemHwnd(IDC_LIST_FL);
+		LVITEM item{};
 		item.mask = LVIF_PARAM;
-		item.iItem = nItem;
-		item.iSubItem = 0;
-		ListView_GetItem( hwndList, &item );
-		m_cFuncInfo = m_pcFuncInfoArr->GetAt( item.lParam );
+		item.iItem = ListView_GetNextItem(list, -1, LVNI_ALL | LVNI_SELECTED);
+		if( item.iItem < 0 || !ListView_GetItem(list, &item) || item.lParam < 0
+				|| item.lParam > std::numeric_limits<int>::max() ) return false;
+		index = static_cast<int>(item.lParam);
 	}else{
-		hwndTree = GetItemHwnd( IDC_TREE_FL );
-		if( nullptr != hwndTree ){
-			htiItem = TreeView_GetSelection( hwndTree );
-
-			tvi.mask = TVIF_HANDLE | TVIF_PARAM;
-			tvi.hItem = htiItem;
-			tvi.pszText = nullptr;
-			tvi.cchTextMax = 0;
-			if( TreeView_GetItem( hwndTree, &tvi ) ){
-				// lParamが-1以下は pcFuncInfoArrには含まれない項目
-				if( 0 <= tvi.lParam ){
-					int nIndex;
-					if( m_bDummyLParamMode ){
-						// ダミー要素を排除:SetTreeJava
-						nIndex = TreeDummylParamToFuncInfoIndex(m_vecDummylParams, tvi.lParam);
-					}else{
-						nIndex = (int)tvi.lParam;
-					}
-					if( 0 <= nIndex ){
-						m_cFuncInfo = m_pcFuncInfoArr->GetAt(nIndex);
-					}
-				}else{
-					if( m_nListType == OUTLINE_FILETREE ){
-						if( tvi.lParam == -1 ){
-							int nItem2;
-							if( !GetTreeFileFullName( hwndTree, htiItem, &m_sJumpFile, &nItem2 ) ){
-								m_sJumpFile.clear(); // error
-							}
-						}
-					}
-				}
-			}
+		const auto tree = GetItemHwnd(IDC_TREE_FL);
+		TVITEM item{};
+		item.mask = TVIF_HANDLE | TVIF_PARAM;
+		item.hItem = TreeView_GetSelection(tree);
+		if( !item.hItem || !TreeView_GetItem(tree, &item) ) return false;
+		if( item.lParam == -1 && m_nListType == OUTLINE_FILETREE ){
+			point.Set(-1, -1);
+			return GetTreeFileFullName(item.hItem, file, index) && !file.empty();
 		}
+		if( item.lParam < 0 || item.lParam > std::numeric_limits<int>::max() ) return false;
+		index = m_bDummyLParamMode
+			? TreeDummylParamToFuncInfoIndex(m_vecDummylParams, item.lParam)
+			: static_cast<int>(item.lParam);
 	}
-	return 1;
+	if( index < 0 || !m_pcFuncInfoArr ) return false;
+	const auto* entry = m_pcFuncInfoArr->GetAt(index);
+	if( !entry ) return false;
+	point.Set(entry->m_nFuncColCRLF, entry->m_nFuncLineCRLF);
+	if( entry->m_cmemFileName.GetStringLength() > 0 ) file = entry->m_cmemFileName.GetStringPtr();
+	return true;
 }
 
 /* Java/C++メソッドツリーの最大ネスト深さ */
@@ -2263,22 +2228,17 @@ int CDlgFuncList::GetData( void )
 	@date 2002.01.04 genta C++ツリーを統合
 	@date 2020.09.12 選択処理をGetFuncInfoIndex,SetItemSelectionへ移動
 */
-void CDlgFuncList::SetTreeJava( [[maybe_unused]] HWND hwndDlg, HTREEITEM hInsertAfter, BOOL bAddClass )
+void CDlgFuncList::SetTreeJava( HTREEITEM hInsertAfter, BOOL bAddClass )
 {
 	int				i;
-	HWND			hwndTree;
 	int				bSelected;
 	CLayoutInt		nFuncLineOld;
 	CLayoutInt		nFuncColOld;
-	CLayoutInt		nFuncLineTop(INT_MAX);
-	CLayoutInt		nFuncColTop(INT_MAX);
 	TV_INSERTSTRUCT	tvis;
-	const WCHAR*	pPos;
 	HTREEITEM		htiGlobal = nullptr;	// Jan. 04, 2001 genta C++と統合
 	HTREEITEM		htiClass = nullptr;
 	HTREEITEM		htiItem;
 	TV_ITEM			tvi;
-	int				nClassNest;
 	std::vector<std::wstring> vStrClasses;
 	std::map<std::wstring, HTREEITEM> workbenchClassItems;
 	const bool workbenchMode = IsWorkbenchMode();
@@ -2286,21 +2246,22 @@ void CDlgFuncList::SetTreeJava( [[maybe_unused]] HWND hwndDlg, HTREEITEM hInsert
 		m_workbenchClipboardUsesGenericTree = false;
 		m_workbenchClipboardTagJump = false;
 		m_workbenchClipboardNoLabel = false;
+		m_workbenchTreeItems.assign(
+			static_cast<std::size_t>((std::max)(0, m_pcFuncInfoArr->GetNum())), nullptr);
+		m_workbenchTreeLabels.clear();
 	}
-	if( workbenchMode ) m_workbenchTreeItems.assign(
-		static_cast<std::size_t>((std::max)(0, m_pcFuncInfoArr->GetNum())), nullptr);
-	if( workbenchMode ) m_workbenchTreeLabels.clear();
 
 	::EnableWindow( GetItemHwnd( IDC_BUTTON_COPY ), TRUE );
 	m_bDummyLParamMode = true;
 	m_vecDummylParams.clear();
 	int nlParamCount = 0;
 
-	hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndTree) return;
 
 	if( !workbenchMode ) {
 		m_cmemClipText.SetString( L"" );
-		const int nBuffLenTag = int(13 + wcslen(m_pcFuncInfoArr->m_szFilePath));
+		const int nBuffLenTag = int(13 + wcslen(m_pcFuncInfoArr->SourcePath()));
 		const int nNum = m_pcFuncInfoArr->GetNum();
 		int nBuffLen = 0;
 		for( int i2 = 0; i2 < nNum; i2++ ){
@@ -2327,23 +2288,21 @@ void CDlgFuncList::SetTreeJava( [[maybe_unused]] HWND hwndDlg, HTREEITEM hInsert
 		const WCHAR* pWork = pcFuncInfo->m_cmemFuncName.GetStringPtr();
 		int m = 0;
 		vStrClasses.clear();
-		nClassNest = 0;
+		int nClassNest = 0;
 		/* クラス名::メソッドの場合 */
-		if( nullptr != ( pPos = wcsstr( pWork, L"::" ) )
+		if( wcsstr(pWork, L"::") != nullptr
 			&& wcsncmp_literal(pWork, L"operator ") != 0 ){
 			/* インナークラスのネストレベルを調べる */
 			int	k;
 			int	nWorkLen;
-			int	nCharChars;
 			int	nNestTemplate = 0;
 			nWorkLen = (int)wcslen( pWork );
 			for( k = 0; k < nWorkLen; ++k ){
 				//2009.9.21 syat ネストが深すぎる際のBOF対策
 				if( nClassNest == MAX_JAVA_TREE_NEST ){
-					k = nWorkLen;
 					break;
 				}
-				nCharChars = CNativeW::GetSizeOfChar( pWork, nWorkLen, k );
+				const int nCharChars = CNativeW::GetSizeOfChar( pWork, nWorkLen, k );
 				if( 1 == nCharChars && 0 == nNestTemplate && L':' == pWork[k] ){
 					//	Jan. 04, 2001 genta
 					//	C++の統合のため、\に加えて::をクラス区切りとみなすように
@@ -2535,7 +2494,7 @@ void CDlgFuncList::SetTreeJava( [[maybe_unused]] HWND hwndDlg, HTREEITEM hInsert
 			auto_sprintf(
 				szText,
 				L"%s(%d,%d): ",
-				m_pcFuncInfoArr->m_szFilePath.c_str(),		/* 解析対象ファイル名 */
+				m_pcFuncInfoArr->SourcePath(),		/* 解析対象ファイル名 */
 				pcFuncInfo->m_nFuncLineCRLF,		/* 検出行番号 */
 				pcFuncInfo->m_nFuncColCRLF		/* 検出桁番号 */
 			);
@@ -2579,15 +2538,15 @@ void CDlgFuncList::SetListVB (void)
 	WCHAR			szType[64];
 	WCHAR			szOption[64];
 	LV_ITEM			item;
-	HWND			hwndList;
 
 	::EnableWindow( GetItemHwnd( IDC_BUTTON_COPY ), TRUE );
 
-	hwndList = GetItemHwnd( IDC_LIST_FL );
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
+	if (!hwndList) return;
 
 	m_cmemClipText.SetString( L"" );
 	{
-		const int nBuffLenTag = int(17 + wcslen(m_pcFuncInfoArr->m_szFilePath));
+		const int nBuffLenTag = int(17 + wcslen(m_pcFuncInfoArr->SourcePath()));
 		const int nNum = m_pcFuncInfoArr->GetNum();
 		int nBuffLen = 0;
 		for( int i2 = 0; i2 < nNum; i2++ ){
@@ -2650,15 +2609,15 @@ void CDlgFuncList::SetListVB (void)
 		}
 		switch ((pcFuncInfo->m_nInfo >> 4) & 0x0f) {
 			case 2  :	// プライベート(Private)
-				wcsncat(szOption, LS(STR_DLGFNCLST_VB_PRIVATE), int(std::size(szOption)) - wcslen(szOption)); //	2006.12.17 genta サイズ誤り修正
+				wcsncat_s(szOption, std::size(szOption), LS(STR_DLGFNCLST_VB_PRIVATE), _TRUNCATE); //	2006.12.17 genta サイズ誤り修正
 				break;
 
 			case 3  :	// フレンド(Friend)
-				wcsncat(szOption, LS(STR_DLGFNCLST_VB_FRIEND), int(std::size(szOption)) - wcslen(szOption)); //	2006.12.17 genta サイズ誤り修正
+				wcsncat_s(szOption, std::size(szOption), LS(STR_DLGFNCLST_VB_FRIEND), _TRUNCATE); //	2006.12.17 genta サイズ誤り修正
 				break;
 
 			default :	// パブリック(Public)
-				wcsncat(szOption, LS(STR_DLGFNCLST_VB_PUBLIC), int(std::size(szOption)) - wcslen(szOption)); //	2006.12.17 genta サイズ誤り修正
+				wcsncat_s(szOption, std::size(szOption), LS(STR_DLGFNCLST_VB_PUBLIC), _TRUNCATE); //	2006.12.17 genta サイズ誤り修正
 		}
 		int nInfo = pcFuncInfo->m_nInfo;
 		switch (nInfo & 0x0f) {
@@ -2704,7 +2663,7 @@ void CDlgFuncList::SetListVB (void)
 		}
 		if ( 2 == ((nInfo >> 8) & 0x02) ) {
 			// 宣言(Declareなど)
-			wcsncat(szType, LS(STR_DLGFNCLST_VB_DECL), int(std::size(szType)) - wcslen(szType));
+			wcsncat_s(szType, std::size(szType), LS(STR_DLGFNCLST_VB_DECL), _TRUNCATE);
 		}
 
 		WCHAR szTypeOption[256]; // 2006.12.12 Moca auto_sprintfの入出力で同一変数を使わないための作業領域追加
@@ -2728,7 +2687,7 @@ void CDlgFuncList::SetListVB (void)
 			auto_sprintf(
 				szText,
 				L"%s(%d,%d): ",
-				m_pcFuncInfoArr->m_szFilePath.c_str(),		/* 解析対象ファイル名 */
+				m_pcFuncInfoArr->SourcePath(),		/* 解析対象ファイル名 */
 				pcFuncInfo->m_nFuncLineCRLF,		/* 検出行番号 */
 				pcFuncInfo->m_nFuncColCRLF		/* 検出桁番号 */
 			);
@@ -2743,7 +2702,7 @@ void CDlgFuncList::SetListVB (void)
 			auto_sprintf(
 				szText,
 				L"%s(%d,%d): ",
-				m_pcFuncInfoArr->m_szFilePath.c_str(),		/* 解析対象ファイル名 */
+				m_pcFuncInfoArr->SourcePath(),		/* 解析対象ファイル名 */
 				pcFuncInfo->m_nFuncLineCRLF,		/* 検出行番号 */
 				pcFuncInfo->m_nFuncColCRLF		/* 検出桁番号 */
 			);
@@ -2780,22 +2739,21 @@ void CDlgFuncList::SetListVB (void)
 	@date 2014.06.06 Moca 他ファイルへのタグジャンプ機能を追加
 	@date 2020.09.12 選択処理をGetFuncInfoIndex,SetItemSelectionへ移動
 */
-static std::wstring CompactWorkbenchTreeText(
-	const WorkbenchTreeTextMetrics& metrics, const wchar_t* text, int depth )
+std::wstring WorkbenchTreeTextMetrics::Compact(const wchar_t* text, int depth) const
 {
 	std::wstring result = text != nullptr ? text : L"";
-	if( metrics.dc == nullptr || result.empty() ) return result;
-	const int textLeft = (std::max)(0, depth) * metrics.indent + metrics.imageWidth + 11;
-	const int available = (std::max)(0, metrics.clientWidth - textLeft - metrics.scrollWidth);
+	if( m_dc.get() == nullptr || result.empty() ) return result;
+	const int textLeft = (std::max)(0, depth) * m_indent + m_imageWidth + 11;
+	const int available = (std::max)(0, m_clientWidth - textLeft - m_scrollWidth);
 	if( available <= 0 ) return L"...";
 	const int length = static_cast<int>((std::min)(result.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)())));
 	SIZE size{};
-	if( ::GetTextExtentPoint32W(metrics.dc, result.c_str(), length, &size)
+	if( ::GetTextExtentPoint32W(m_dc.get(), result.c_str(), length, &size)
 		&& size.cx > available ) {
 		int fit = 0;
-		const int prefixWidth = (std::max)(0, available - metrics.ellipsisWidth);
+		const int prefixWidth = (std::max)(0, available - m_ellipsisWidth);
 		if( !::GetTextExtentExPointW(
-			metrics.dc, result.c_str(), length, prefixWidth, &fit, nullptr, &size) ) {
+			m_dc.get(), result.c_str(), length, prefixWidth, &fit, nullptr, &size) ) {
 			// The fallback is logarithmic in label length and still reuses the
 			// commit-scoped DC/font/metrics snapshot.
 			int low = 0;
@@ -2803,7 +2761,7 @@ static std::wstring CompactWorkbenchTreeText(
 			while( low < high ) {
 				const int mid = low + (high - low + 1) / 2;
 				SIZE prefix{};
-				if( ::GetTextExtentPoint32W(metrics.dc, result.c_str(), mid, &prefix)
+				if( ::GetTextExtentPoint32W(m_dc.get(), result.c_str(), mid, &prefix)
 					&& prefix.cx <= prefixWidth ) low = mid;
 				else high = mid - 1;
 			}
@@ -2817,7 +2775,8 @@ static std::wstring CompactWorkbenchTreeText(
 
 void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 {
-	HWND hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndTree) return;
 	const bool workbenchMode = IsWorkbenchMode();
 	if( workbenchMode ) {
 		m_workbenchClipboardUsesGenericTree = true;
@@ -2840,7 +2799,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 		int nBuffLen = 0;
 		int nBuffLenTag = 3; // " \r\n"
 		if( tagjump ){
-			nBuffLenTag = int(10 + wcslen(m_pcFuncInfoArr->m_szFilePath));
+			nBuffLenTag = int(10 + wcslen(m_pcFuncInfoArr->SourcePath()));
 		}
 		for( int i2 = 0; i2 < nFuncInfoArrNum; i2++ ){
 			const CFuncInfo* pcFuncInfo = m_pcFuncInfoArr->GetAt(i2);
@@ -2853,7 +2812,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 	}
 
 	for (i = 0; i < nFuncInfoArrNum; i++){
-		CFuncInfo* pcFuncInfo = m_pcFuncInfoArr->GetAt(i);
+		const CFuncInfo* pcFuncInfo = m_pcFuncInfoArr->GetAt(i);
 
 		/*	新しいアイテムを作成
 			現在の親の下にぶら下げる形で、最後に追加する。
@@ -2865,7 +2824,9 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 		// ApplyWorkbenchAppearance owns the single workbench text pass.  The
 		// insertion path keeps the full label so a later resize/font change can
 		// compact from the value-owned model instead of a previously truncated label.
-		cTVInsertStruct.item.pszText = pcFuncInfo->m_cmemFuncName.GetStringPtr();
+		const auto* name = pcFuncInfo->m_cmemFuncName.GetStringPtr();
+		std::wstring label = name ? name : L"";
+		cTVInsertStruct.item.pszText = label.data();
 		cTVInsertStruct.item.lParam = i;	//	あとでこの数値（＝m_pcFuncInfoArrの何番目のアイテムか）を見て、目的地にジャンプするぜ!!。
 		if( workbenchMode ){
 			cTVInsertStruct.item.mask |= TVIF_IMAGE | TVIF_SELECTEDIMAGE;
@@ -2881,10 +2842,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 		if( workbenchMode && static_cast<std::size_t>(i) < m_workbenchTreeItems.size() ) {
 			m_workbenchTreeItems[static_cast<std::size_t>(i)] = hItem;
 		}
-		if( workbenchMode ) m_workbenchTreeLabels[hItem] = {
-			pcFuncInfo->m_cmemFuncName.GetStringPtr() != nullptr
-				? pcFuncInfo->m_cmemFuncName.GetStringPtr() : L"",
-			pcFuncInfo->m_nDepth };
+		if (workbenchMode) m_workbenchTreeLabels[hItem] = { std::move(label), depth };
 		if( hItem != nullptr ) ancestors.emplace_back(depth, hItem);
 
 		/* クリップボードコピー用テキストを作成する */
@@ -2894,7 +2852,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 			if( tagjump ){
 				const WCHAR* pszFileName = pcFuncInfo->m_cmemFileName.GetStringPtr();
 				if( pszFileName == nullptr ){
-					pszFileName = m_pcFuncInfoArr->m_szFilePath;
+					pszFileName = m_pcFuncInfoArr->SourcePath();
 				}
 				text.AllocStringBuffer(
 					  pcFuncInfo->m_cmemFuncName.GetStringLength()
@@ -2939,7 +2897,7 @@ void CDlgFuncList::SetDocLineFuncList()
 	if( m_nOutlineType == OUTLINE_FILETREE ){
 		return;
 	}
-	CEditView* pcEditView=(CEditView*)m_lParam;
+	CEditView* pcEditView = BoundView();
 	CDocLineMgr* pcDocLineMgr = &pcEditView->GetDocument()->m_cDocLineMgr;
 	
 	CFuncListManager().ResetAllFucListMark(pcDocLineMgr, false);
@@ -2961,7 +2919,8 @@ void CDlgFuncList::SetDocLineFuncList()
 */
 void CDlgFuncList::SetTreeFile()
 {
-	HWND hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndTree) return;
 
 	m_cmemClipText.SetString(L"");
 	SFilePath IniDirPath;
@@ -2974,8 +2933,8 @@ void CDlgFuncList::SetTreeFile()
 		WCHAR szPath[_MAX_PATH];
 		WCHAR szPath2[_MAX_PATH];
 		const SFileTreeItem& item = m_fileTreeSetting.m_aItems[i];
-		// item.m_szTargetPath => szPath メタ文字の展開
-		if( !CFileNameManager::ExpandMetaToFolder(item.m_szTargetPath, szPath, int(std::size(szPath))) ){
+		// item.Target() => szPath メタ文字の展開
+		if( !CFileNameManager::ExpandMetaToFolder(item.Target(), szPath, int(std::size(szPath))) ){
 			wcscpy_s(szPath, std::size(szPath), L"<Error:Long Path>");
 		}
 		// szPath => szPath2 <iniroot>展開
@@ -2997,12 +2956,12 @@ void CDlgFuncList::SetTreeFile()
 		}else{
 			wcscpy(szPath, pszFrom);
 		}
-		while( item.m_nDepth < (int)hParentTree.size() - 1 ){
+		while( item.Depth() < (int)hParentTree.size() - 1 ){
 			hParentTree.resize(hParentTree.size() - 1);
 		}
 		const WCHAR* pszLabel = szPath;
-		if( item.m_szLabelName[0] != L'\0' ){
-			pszLabel = item.m_szLabelName;
+		if( item.Label()[0] != L'\0' ){
+			pszLabel = item.Label();
 		}
 		// lvis.item.lParam
 		// 0 以下(nFuncInfo): m_pcFuncInfoArr->At(nFuncInfo)にファイル名
@@ -3013,21 +2972,21 @@ void CDlgFuncList::SetTreeFile()
 		TVINSERTSTRUCT tvis;
 		tvis.hParent      = hParentTree.back();
 		tvis.item.mask    = TVIF_TEXT | TVIF_PARAM;
-		if( item.m_eFileTreeItemType == EFileTreeItemType_Grep ){
+		if( item.Type() == EFileTreeItemType_Grep ){
 			m_pcFuncInfoArr->AppendData( CLogicInt(-1), CLogicInt(-1), CLayoutInt(-1), CLayoutInt(-1), L"", szPath, 0, 0 );
 			tvis.item.pszText = const_cast<WCHAR*>(pszLabel);
 			tvis.item.lParam  = -(nFuncInfo * 10 + 3);
 			HTREEITEM hParent = TreeView_InsertItem(hwndTree, &tvis);
 			nFuncInfo++;
 			SetTreeFileSub( hParent, nullptr );
-		}else if( item.m_eFileTreeItemType == EFileTreeItemType_File ){
+		}else if( item.Type() == EFileTreeItemType_File ){
 			m_pcFuncInfoArr->AppendData( CLogicInt(-1), CLogicInt(-1), CLayoutInt(-1), CLayoutInt(-1), L"", szPath, 0, 0 );
 			tvis.item.pszText = const_cast<WCHAR*>(pszLabel);
 			tvis.item.lParam  = nFuncInfo;
 			TreeView_InsertItem(hwndTree, &tvis);
 			nFuncInfo++;
-		}else if( item.m_eFileTreeItemType == EFileTreeItemType_Folder ){
-			pszLabel = item.m_szLabelName;
+		}else if( item.Type() == EFileTreeItemType_Folder ){
+			pszLabel = item.Label();
 			if( pszLabel[0] == L'\0' ){
 				pszLabel = L"Folder";
 			}
@@ -3041,7 +3000,8 @@ void CDlgFuncList::SetTreeFile()
 
 void CDlgFuncList::SetTreeFileSub( HTREEITEM hParent, const WCHAR* pszFile )
 {
-	HWND hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndTree) return;
 
 	if( nullptr != TreeView_GetChild( hwndTree, hParent ) ){
 		return;
@@ -3051,13 +3011,13 @@ void CDlgFuncList::SetTreeFileSub( HTREEITEM hParent, const WCHAR* pszFile )
 
 	std::wstring basePath;
 	int nItem = 0; // 設定Item番号
-	if( !GetTreeFileFullName( hwndTree, hParent, &basePath, &nItem ) ){
+	if( !GetTreeFileFullName(hParent, basePath, nItem) ){
 		return; // error
 	}
 
 	int count = 0;
 	CGrepEnumKeys cGrepEnumKeys;
-	int errNo = cGrepEnumKeys.SetFileKeys( m_fileTreeSetting.m_aItems[nItem].m_szTargetFile );
+	int errNo = cGrepEnumKeys.SetFileKeys( m_fileTreeSetting.m_aItems[nItem].Pattern() );
 	if( errNo != 0 ){
 		TVINSERTSTRUCT tvis;
 		tvis.hParent      = hParent;
@@ -3067,14 +3027,12 @@ void CDlgFuncList::SetTreeFileSub( HTREEITEM hParent, const WCHAR* pszFile )
 		TreeView_InsertItem(hwndTree, &tvis);
 		return;
 	}
-	CGrepEnumOptions cGrepEnumOptions;
-	cGrepEnumOptions.m_bIgnoreHidden   = m_fileTreeSetting.m_aItems[nItem].m_bIgnoreHidden;
-	cGrepEnumOptions.m_bIgnoreReadOnly = m_fileTreeSetting.m_aItems[nItem].m_bIgnoreReadOnly;
-	cGrepEnumOptions.m_bIgnoreSystem   = m_fileTreeSetting.m_aItems[nItem].m_bIgnoreSystem;
+	const auto& filter = m_fileTreeSetting.m_aItems[nItem];
+	CGrepEnumOptions cGrepEnumOptions(filter.IgnoreHidden(), filter.IgnoreReadOnly(), filter.IgnoreSystem());
 	CGrepEnumFiles cGrepExceptAbsFiles;
-	cGrepExceptAbsFiles.Enumerates(L"", cGrepEnumKeys.m_vecExceptAbsFileKeys, cGrepEnumOptions);
+	cGrepExceptAbsFiles.Enumerates(L"", cGrepEnumKeys.ExceptAbsFileKeys(), cGrepEnumOptions);
 	CGrepEnumFolders cGrepExceptAbsFolders;
-	cGrepExceptAbsFolders.Enumerates(L"", cGrepEnumKeys.m_vecExceptAbsFolderKeys, cGrepEnumOptions);
+	cGrepExceptAbsFolders.Enumerates(L"", cGrepEnumKeys.ExceptAbsFolderKeys(), cGrepEnumOptions);
 
 	//フォルダー一覧作成
 	CGrepEnumFilterFolders cGrepEnumFilterFolders;
@@ -3121,21 +3079,19 @@ void CDlgFuncList::SetTreeFileSub( HTREEITEM hParent, const WCHAR* pszFile )
 	}
 }
 
-BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgFuncList::OnInitDialog()
 {
+	const auto hwndDlg = GetHwnd();
 	m_bStretching = false;
 	m_bHovering = false;
 	m_nHilightedBtn = -1;
 	m_nCapturingBtn = -1;
 
-	_SetHwnd( hwndDlg );
-
-	HWND		hwndList;
 	int			nCxVScroll;
-	int			nColWidthArr[] = { 0, 10, 46, 80 };
+	constexpr int nColWidthArr[] = { 0, 10, 46, 80 };
 	RECT		rc;
 	LV_COLUMN	col;
-	hwndList = ::GetDlgItem( hwndDlg, IDC_LIST_FL );
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
 	::SetWindowLongPtr(hwndList, GWL_STYLE, ::GetWindowLongPtr(hwndList, GWL_STYLE) | LVS_SHOWSELALWAYS );
 	// 2005.10.21 zenryaku 1行選択
 	ListView_SetExtendedListViewStyle(hwndList,
@@ -3176,24 +3132,24 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	ListView_InsertColumn( hwndList, FL_COL_REMARK, &col);
 
 	/* アウトライン位置とサイズを初期化する */ // 20060201 aroka
-	CEditView* pcEditView=(CEditView*)m_lParam;
+	const CEditView* pcEditView = BoundView();
 	if( pcEditView != nullptr ){
 		if( IsWorkbenchMode() ){
 			m_xPos = 0;
 			m_yPos = 0;
 			m_nShowCmd = SW_HIDE;
-			::GetClientRect( m_hwndWorkbenchParent, &rc );
+			if (!::GetClientRect(::GetParent(hwndDlg), &rc)) rc = {};
 			m_nWidth = std::max( 0L, rc.right - rc.left );
 			m_nHeight = std::max( 0L, rc.bottom - rc.top );
-		}else if( !IsDocking() && m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos ){
+		}else if( !IsDocking() && CommonSet().RemembersFloatingWindow() ){
 			WINDOWPLACEMENT cWindowPlacement;
 			cWindowPlacement.length = sizeof( cWindowPlacement );
-			if (::GetWindowPlacement( GetEditWnd().GetHwnd(), &cWindowPlacement )){
+			if (::GetWindowPlacement( m_frame->GetHwnd(), &cWindowPlacement )){
 				/* ウィンドウ位置・サイズを-1以外の値にしておくと、CDialogで使用される． */
-				m_xPos = m_pShareData->m_Common.m_sOutline.m_xOutlineWindowPos + cWindowPlacement.rcNormalPosition.left;
-				m_yPos = m_pShareData->m_Common.m_sOutline.m_yOutlineWindowPos + cWindowPlacement.rcNormalPosition.top;
-				m_nWidth =  m_pShareData->m_Common.m_sOutline.m_widthOutlineWindow;
-				m_nHeight = m_pShareData->m_Common.m_sOutline.m_heightOutlineWindow;
+				m_xPos = CommonSet().FloatingLeft() + cWindowPlacement.rcNormalPosition.left;
+				m_yPos = CommonSet().FloatingTop() + cWindowPlacement.rcNormalPosition.top;
+				m_nWidth =  CommonSet().FloatingWidth();
+				m_nHeight = CommonSet().FloatingHeight();
 			}
 		}else if( IsDocking() ){
 			m_xPos = 0;
@@ -3202,10 +3158,10 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 			::GetWindowRect( ::GetParent(pcEditView->GetHwnd()), &rc );	// ここではまだ GetDockSpaceRect() は使えない
 			EDockSide eDockSide = GetDockSide();
 			switch( eDockSide ){
-			case DOCKSIDE_LEFT:		m_nWidth = ProfDockLeft();		break;
-			case DOCKSIDE_TOP:		m_nHeight = ProfDockTop();		break;
-			case DOCKSIDE_RIGHT:	m_nWidth = ProfDockRight();		break;
-			case DOCKSIDE_BOTTOM:	m_nHeight = ProfDockBottom();	break;
+			case DOCKSIDE_LEFT:		m_nWidth = DockProfile().Extent(DOCKSIDE_LEFT);		break;
+			case DOCKSIDE_TOP:		m_nHeight = DockProfile().Extent(DOCKSIDE_TOP);		break;
+			case DOCKSIDE_RIGHT:	m_nWidth = DockProfile().Extent(DOCKSIDE_RIGHT);		break;
+			case DOCKSIDE_BOTTOM:	m_nHeight = DockProfile().Extent(DOCKSIDE_BOTTOM);	break;
 			default:
 				break;
 			}
@@ -3224,18 +3180,17 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	}
 
 	if( !IsWorkbenchMode() && !m_bInChangeLayout ){	// ChangeLayout() 処理中は設定変更しない
-		bool bType = (ProfDockSet() != 0);
+		bool bType = (CommonSet().DockProfile() != 0);
 		if( bType ){
 			CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
 		}
-		ProfDockDisp() = TRUE;
+		DockProfile().Show(TRUE);
 		if( bType ){
 			SetTypeConfig( CTypeConfig(m_nDocType), m_type );
 		}
 		// 他ウィンドウに変更を通知する
-		if( ProfDockSync() ){
-			HWND hwndEdit = GetEditWnd().GetHwnd();
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );
+		if( CommonSet().SyncsDocking() ){
+			PostDockingChange();
 		}
 	}
 
@@ -3248,10 +3203,9 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		::SetWindowPos( GetHwnd(), nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED );
 	}
 
-	m_hwndToolTip = nullptr;
 	if( IsDocking() ){
 		//ツールチップを作成する。（「閉じる」などのボタン用）
-		m_hwndToolTip = ::CreateWindowEx(
+		m_tooltip.reset(::CreateWindowEx(
 			0,
 			TOOLTIPS_CLASS,
 			nullptr,
@@ -3264,10 +3218,10 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 			nullptr,
 			m_hInstance,
 			nullptr
-			);
+			));
 
 		// ツールチップをマルチライン可能にする（SHRT_MAX: Win95でINT_MAXだと表示されない）
-		ApiWrap::Tooltip_SetMaxTipWidth( m_hwndToolTip, SHRT_MAX );
+		if (m_tooltip) ApiWrap::Tooltip_SetMaxTipWidth(m_tooltip.get(), SHRT_MAX);
 
 		// アウトラインにツールチップを追加する
 		TOOLINFO	ti;
@@ -3281,25 +3235,16 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		ti.rect.top    = 0;
 		ti.rect.right  = 0;
 		ti.rect.bottom = 0;
-		ApiWrap::Tooltip_AddTool( m_hwndToolTip, &ti );
+		if (m_tooltip) ApiWrap::Tooltip_AddTool(m_tooltip.get(), &ti);
 
 	}
 	if( UsesCompactPanelLayout() ){
 		// 埋め込み時は内容だけを残す。タイトルとリサイズUIはpanel hostが所有する。
-		HWND hwndPrev;
-		HWND hwnd = ::GetWindow( GetHwnd(), GW_CHILD );
-		while( hwnd ){
-			int nId = ::GetDlgCtrlID( hwnd );
-			hwndPrev = hwnd;
-			hwnd = ::GetWindow( hwnd, GW_HWNDNEXT );
-			switch( nId ){
-			case IDC_LIST_FL:
-			case IDC_TREE_FL:
-				continue;
-			default:
-				break;
-			}
-			ShowWindow( hwndPrev, SW_HIDE );
+		for (auto child = ::GetWindow(GetHwnd(), GW_CHILD); child;) {
+			const auto next = ::GetWindow(child, GW_HWNDNEXT);
+			const auto id = ::GetDlgCtrlID(child);
+			if (id != IDC_LIST_FL && id != IDC_TREE_FL) ::ShowWindow(child, SW_HIDE);
+			child = next;
 		}
 	}
 
@@ -3326,7 +3271,7 @@ BOOL CDlgFuncList::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		}
 	}
 
-	return CDialog::OnInitDialog( hwndDlg, wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgFuncList::OnBnClicked( int wID )
@@ -3338,7 +3283,7 @@ BOOL CDlgFuncList::OnBnClicked( int wID )
 		POINT ptMenu;
 		ptMenu.x = rcMenu.left;
 		ptMenu.y = rcMenu.bottom;
-		DoMenu( ptMenu, GetHwnd() );
+		DoMenu(ptMenu, true);
 		return TRUE;
 	case IDC_BUTTON_HELP:
 		/* 「アウトライン解析」のヘルプ */
@@ -3355,7 +3300,7 @@ BOOL CDlgFuncList::OnBnClicked( int wID )
 				// The host owns panel visibility. Escape must not destroy the child dialog.
 				return TRUE;
 			}else if( IsDocking() ){
-				::SetFocus( ((CEditView*)m_lParam)->GetHwnd() );
+				::SetFocus( BoundView()->GetHwnd() );
 			}else{
 				::DestroyWindow( GetHwnd() );
 			}
@@ -3369,26 +3314,27 @@ BOOL CDlgFuncList::OnBnClicked( int wID )
 		return TRUE;
 	case IDC_BUTTON_WINSIZE:
 		{// ウィンドウの位置とサイズを記憶 // 20060201 aroka
-			m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos = ::IsDlgButtonChecked( GetHwnd(), IDC_BUTTON_WINSIZE );
+			CommonSet().RememberFloatingWindow(::IsDlgButtonChecked(GetHwnd(), IDC_BUTTON_WINSIZE));
 		}
 		// ボタンが押されているかはっきりさせる 2008/6/5 Uchi
 		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_BUTTON_WINSIZE,
-			m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos ? L"■" : L"□" );
+			CommonSet().RemembersFloatingWindow() ? L"■" : L"□" );
 		return TRUE;
 	//2002.02.08 オプション切替後List/Treeにフォーカス移動
 	case IDC_CHECK_bAutoCloseDlgFuncList:
 	case IDC_CHECK_bMarkUpBlankLineEnable:
 	case IDC_CHECK_bFunclistSetFocusOnJump:
-		m_pShareData->m_Common.m_sOutline.m_bAutoCloseDlgFuncList = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_bAutoCloseDlgFuncList );
-		m_pShareData->m_Common.m_sOutline.m_bMarkUpBlankLineEnable = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_bMarkUpBlankLineEnable );
-		m_pShareData->m_Common.m_sOutline.m_bFunclistSetFocusOnJump = ::IsDlgButtonChecked( GetHwnd(), IDC_CHECK_bFunclistSetFocusOnJump );
-		if(m_pShareData->m_Common.m_sOutline.m_bAutoCloseDlgFuncList){
+		CommonSet().SetJumpOptions(
+			::IsDlgButtonChecked(GetHwnd(), IDC_CHECK_bAutoCloseDlgFuncList),
+			::IsDlgButtonChecked(GetHwnd(), IDC_CHECK_bFunclistSetFocusOnJump),
+			::IsDlgButtonChecked(GetHwnd(), IDC_CHECK_bMarkUpBlankLineEnable));
+		if(CommonSet().AutoCloseOnJump()){
 			::EnableWindow( GetItemHwnd( IDC_CHECK_bFunclistSetFocusOnJump ), FALSE );
 		}else{
 			::EnableWindow( GetItemHwnd( IDC_CHECK_bFunclistSetFocusOnJump ), TRUE );
 		}
 		if(wID==IDC_CHECK_bMarkUpBlankLineEnable&&m_nListType==OUTLINE_BOOKMARK){
-			CEditView* pcEditView=(CEditView*)m_lParam;
+			CEditView* pcEditView = BoundView();
 			pcEditView->GetCommander().HandleCommand( F_BOOKMARK_VIEW, true, TRUE, 0, 0, 0 );
 			m_nCurLine=pcEditView->GetCaret().GetCaretLayoutPos().GetY2() + CLayoutInt(1);
 			CDocTypeManager().GetTypeConfig(pcEditView->GetDocument()->m_cDocType.GetDocumentType(), m_type);
@@ -3403,11 +3349,12 @@ BOOL CDlgFuncList::OnBnClicked( int wID )
 	case IDC_BUTTON_SETTING:
 		{
 			CDlgFileTree cDlgFileTree;
-			int nRet = cDlgFileTree.DoModal( G_AppInstance(), GetHwnd(), (LPARAM)this );
+			const int nRet = cDlgFileTree.DoModal(G_AppInstance(), GetHwnd(), *this);
 			if( nRet == TRUE ){
 				EFunctionCode nFuncCode = GetFuncCodeRedraw(m_nOutlineType);
-				CEditView* pcEditView = (CEditView*)m_lParam;
-				pcEditView->GetCommander().HandleCommand( nFuncCode, true, SHOW_RELOAD, 0, 0, 0 );
+				if( auto* const view = BoundView() ){
+					view->GetCommander().HandleCommand( nFuncCode, true, SHOW_RELOAD, 0, 0, 0 );
+				}
 			}
 		}
 	default:
@@ -3419,21 +3366,11 @@ BOOL CDlgFuncList::OnBnClicked( int wID )
 
 BOOL CDlgFuncList::OnNotify(NMHDR* pNMHDR)
 {
-	NM_LISTVIEW*	pnlv;
-	HWND			hwndList;
-	HWND			hwndTree;
-	NM_TREEVIEW*	pnmtv;
-//	int				nLineTo;
-
-	pnlv = (NM_LISTVIEW*)pNMHDR;
-
-	CEditView* pcEditView=(CEditView*)m_lParam;
-	hwndList = GetItemHwnd( IDC_LIST_FL );
-	hwndTree = GetItemHwnd( IDC_TREE_FL );
-
-	if( hwndTree == pNMHDR->hwndFrom ){
-		pnmtv = (NM_TREEVIEW *)pNMHDR;
-		switch( pnmtv->hdr.code ){
+	if (!pNMHDR || !pNMHDR->hwndFrom) return FALSE;
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (hwndTree == pNMHDR->hwndFrom) {
+		switch (pNMHDR->code) {
 		case NM_CLICK:
 			if( UsesCompactPanelLayout() ){
 				// この時点ではまだ選択変更されていないが OnJump() の予備動作として先に選択変更しておく
@@ -3456,19 +3393,15 @@ BOOL CDlgFuncList::OnNotify(NMHDR* pNMHDR)
 			return TRUE;
 			//return OnJump();
 		case TVN_KEYDOWN:
-			if( ((TV_KEYDOWN *)pNMHDR)->wVKey == VK_SPACE ){
-				OnJump( false );
-				return TRUE;
-			}
-			Key2Command( ((TV_KEYDOWN *)pNMHDR)->wVKey );
+			Key2Command(reinterpret_cast<const TV_KEYDOWN*>(pNMHDR)->wVKey);
 			return TRUE;
 		case NM_KILLFOCUS:
 			// 2002.02.16 hor Treeのダブルクリックでフォーカス移動できるように 4/4
 			if(m_bWaitTreeProcess){
-				if(m_pShareData->m_Common.m_sOutline.m_bFunclistSetFocusOnJump){
-					::SetFocus( pcEditView->GetHwnd() );
+				m_bWaitTreeProcess = false;
+				if (CommonSet().FocusOnJump()) {
+					if (const auto* view = BoundView()) ::SetFocus(view->GetHwnd());
 				}
-				m_bWaitTreeProcess=false;
 			}
 			return TRUE;
 		default:
@@ -3479,21 +3412,24 @@ BOOL CDlgFuncList::OnNotify(NMHDR* pNMHDR)
 		switch(pNMHDR->code ){
 		case LVN_COLUMNCLICK:
 //			MYTRACE( L"LVN_COLUMNCLICK\n" );
-			m_nSortCol =  pnlv->iSubItem;
+			if (const int column = reinterpret_cast<const NM_LISTVIEW*>(pNMHDR)->iSubItem;
+				column >= FL_COL_ROW && column <= FL_COL_REMARK) {
+				m_nSortCol = column;
+			} else {
+				return FALSE;
+			}
 			if( m_nSortCol == m_nSortColOld ){
 				m_bSortDesc = !m_bSortDesc;
 			}
 			m_nSortColOld = m_nSortCol;
 			{
-				STypeConfig* type = new STypeConfig();
+				auto type = std::make_unique<STypeConfig>();
 				CDocTypeManager().GetTypeConfig( CTypeConfig(m_nDocType), *type );
-				type->m_nOutlineSortCol = m_nSortCol;
-				type->m_bOutlineSortDesc = m_bSortDesc;
+				type->SetOutlineSortColumn(m_nSortCol, m_bSortDesc);
 				SetTypeConfig( CTypeConfig(m_nDocType), *type );
-				delete type;
 			}
 			//	Apr. 23, 2005 genta 関数として独立させた
-			SortListView( hwndList, m_nSortCol );
+			SortListView();
 			return TRUE;
 		case NM_CLICK:
 			if( UsesCompactPanelLayout() ){
@@ -3505,11 +3441,7 @@ BOOL CDlgFuncList::OnNotify(NMHDR* pNMHDR)
 				OnJump();
 			return TRUE;
 		case LVN_KEYDOWN:
-			if( ((LV_KEYDOWN *)pNMHDR)->wVKey == VK_SPACE ){
-				OnJump( false );
-				return TRUE;
-			}
-			Key2Command( ((LV_KEYDOWN *)pNMHDR)->wVKey );
+			Key2Command(reinterpret_cast<const LV_KEYDOWN*>(pNMHDR)->wVKey);
 			return TRUE;
 		default:
 			break;
@@ -3545,9 +3477,11 @@ BOOL CDlgFuncList::OnNotify(NMHDR* pNMHDR)
 							}
 							break;
 						}
-						const STypeConfig	*TypeDataPtr = &(pcEditView->m_pcEditDoc->m_cDocType.GetDocumentAttribute());
-						COLORREF clrText = TypeDataPtr->m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cTEXT;
-						COLORREF clrTextBk = TypeDataPtr->m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cBACK;
+						const auto* view = BoundView();
+						if (!view || !view->GetDocument()) return FALSE;
+						const auto* TypeDataPtr = &view->GetDocument()->m_cDocType.GetDocumentAttribute();
+						COLORREF clrText = TypeDataPtr->Syntax().Colors()[COLORIDX_TEXT].Colors().Text();
+						COLORREF clrTextBk = TypeDataPtr->Syntax().Colors()[COLORIDX_TEXT].Colors().Background();
 						if( hwndList == pNMHDR->hwndFrom ){
 							//if( lpnmcd->uItemState & CDIS_SELECTED ){	// 非選択のアイテムもすべて CDIS_SELECTED で来る？
 							if( ListView_GetItemState( hwndList, lpnmcd->dwItemSpec, LVIS_SELECTED ) ){
@@ -3597,51 +3531,34 @@ BOOL CDlgFuncList::OnNotify(NMHDR* pNMHDR)
 	@date 2005.04.29 genta ソート後の表示位置調整
 	@date 2010.03.17 syat 桁追加
 */
-void CDlgFuncList::SortListView(HWND hwndList, int sortcol)
+void CDlgFuncList::SortListView()
 {
-	LV_COLUMN		col;
-	int col_no;
-
-	//	Apr. 23, 2005 genta 行番号を左端へ
-
-//	if( sortcol == 1 ){
-	{
-		col_no = FL_COL_NAME;
-		col.mask = LVCF_TEXT;
-	// From Here 2001.12.03 hor
-	//	col.pszText = L"関数名 *";
-		if(OUTLINE_BOOKMARK == m_nListType){
-			col.pszText = const_cast<WCHAR*>( sortcol == col_no ? LS(STR_DLGFNCLST_LIST_TEXT_M) : LS(STR_DLGFNCLST_LIST_TEXT) );
-		}else{
-			col.pszText = const_cast<WCHAR*>( sortcol == col_no ? LS(STR_DLGFNCLST_LIST_FUNC_M) : LS(STR_DLGFNCLST_LIST_FUNC) );
-		}
-	// To Here 2001.12.03 hor
-		col.iSubItem = 0;
-		ListView_SetColumn( hwndList, col_no, &col );
-
-		col_no = FL_COL_ROW;
-		col.mask = LVCF_TEXT;
-		col.pszText = const_cast<WCHAR*>( sortcol == col_no ? LS(STR_DLGFNCLST_LIST_LINE_M) : LS(STR_DLGFNCLST_LIST_LINE) );
-		col.iSubItem = 0;
-		ListView_SetColumn( hwndList, col_no, &col );
-
-		// 2010.03.17 syat 桁追加
-		col_no = FL_COL_COL;
-		col.mask = LVCF_TEXT;
-		col.pszText = const_cast<WCHAR*>( sortcol == col_no ? LS(STR_DLGFNCLST_LIST_COL_M) : LS(STR_DLGFNCLST_LIST_COL) );
-		col.iSubItem = 0;
-		ListView_SetColumn( hwndList, col_no, &col );
-
-		col_no = FL_COL_REMARK;
-	// From Here 2001.12.07 hor
-		col.mask = LVCF_TEXT;
-		col.pszText = const_cast<WCHAR*>( sortcol == col_no ? LS(STR_DLGFNCLST_LIST_M) : L"" );
-		col.iSubItem = 0;
-		ListView_SetColumn( hwndList, col_no, &col );
-	// To Here 2001.12.07 hor
-
-		ListView_SortItems( hwndList, (m_bSortDesc ? CompareFunc_Desc : CompareFunc_Asc), (LPARAM)this );
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
+	if (!hwndList || !m_pcFuncInfoArr) return;
+	const int sortColumn = m_nSortCol;
+	const auto header = [&](int column, const wchar_t* title) {
+		LVCOLUMNW item{};
+		item.mask = LVCF_TEXT;
+		item.pszText = const_cast<WCHAR*>(title);
+		ListView_SetColumn(hwndList, column, &item);
+	};
+	if (m_nListType == OUTLINE_BOOKMARK) {
+		header(FL_COL_NAME, sortColumn == FL_COL_NAME ? LS(STR_DLGFNCLST_LIST_TEXT_M) : LS(STR_DLGFNCLST_LIST_TEXT));
+	} else {
+		header(FL_COL_NAME, sortColumn == FL_COL_NAME ? LS(STR_DLGFNCLST_LIST_FUNC_M) : LS(STR_DLGFNCLST_LIST_FUNC));
 	}
+	header(FL_COL_ROW, sortColumn == FL_COL_ROW ? LS(STR_DLGFNCLST_LIST_LINE_M) : LS(STR_DLGFNCLST_LIST_LINE));
+	header(FL_COL_COL, sortColumn == FL_COL_COL ? LS(STR_DLGFNCLST_LIST_COL_M) : LS(STR_DLGFNCLST_LIST_COL));
+	header(FL_COL_REMARK, sortColumn == FL_COL_REMARK ? LS(STR_DLGFNCLST_LIST_M) : L"");
+	SortListRows(hwndList, sortColumn);
+}
+
+void CDlgFuncList::SortListRows(cxx::WindowMessage::Handle hwndList, int sortColumn) const
+{
+	// Header notifications can destroy the list or clear its model.
+	if (GetItemHwnd(IDC_LIST_FL) != hwndList || !m_pcFuncInfoArr) return;
+	const OutlineListOrder order{ *m_pcFuncInfoArr, sortColumn, m_bSortDesc };
+	ListView_SortItems(hwndList, OutlineListOrder::Compare, cxx::WindowMessage::ToLong(&order));
 	//	2005.04.23 zenryaku 選択された項目が見えるようにする
 
 	//	Apr. 29, 2005 genta 一旦一番下にスクロールさせる
@@ -3662,23 +3579,21 @@ void CDlgFuncList::SortListView(HWND hwndList, int sortcol)
 	@date 2003.06.22 Moca コードの整理(コントロールの処理方法をテーブルに持たせる)
 	@date 2003.08.16 genta 配列はstaticに(無駄な初期化を行わないため)
 */
-BOOL CDlgFuncList::OnSize( WPARAM wParam, LPARAM lParam )
+BOOL CDlgFuncList::OnSize(bool maximized)
 {
-	// 今のところ CEditWnd::OnSize() からの呼び出しでは lParam は CEditWnd 側 の lParam のまま渡される	// 2010.06.05 ryoji
 	RECT rcDlg;
 	::GetClientRect( GetHwnd(), &rcDlg );
-	lParam = MAKELONG(rcDlg.right - rcDlg.left, rcDlg.bottom -  rcDlg.top);	// 自前で補正
 
 	/* 基底クラスメンバ */
-	CDialog::OnSize( wParam, lParam );
+	CDialog::OnSize(maximized);
 	if( IsWorkbenchMode() ){
 		const auto childLayout = workbench::outline::MakeOutlineChildLayout(
 			rcDlg.right - rcDlg.left, rcDlg.bottom - rcDlg.top );
 		const int width = childLayout.bounds.right - childLayout.bounds.left;
 		const int height = childLayout.bounds.bottom - childLayout.bounds.top;
-		const HWND controls[] = { GetItemHwnd(IDC_TREE_FL), GetItemHwnd(IDC_LIST_FL) };
+		const std::array controls{ GetItemHwnd(IDC_TREE_FL), GetItemHwnd(IDC_LIST_FL) };
 		HDWP deferred = ::BeginDeferWindowPos(static_cast<int>(std::size(controls)));
-		for( const HWND control : controls ){
+		for (const auto control : controls){
 			if( deferred == nullptr || control == nullptr ) continue;
 			deferred = ::DeferWindowPos( deferred, control, nullptr,
 				childLayout.bounds.left, childLayout.bounds.top, width, height,
@@ -3686,7 +3601,7 @@ BOOL CDlgFuncList::OnSize( WPARAM wParam, LPARAM lParam )
 		}
 		const bool positioned = deferred != nullptr && ::EndDeferWindowPos(deferred) != FALSE;
 		if( !positioned ){
-			for( const HWND control : controls ){
+			for (const auto control : controls){
 				if( control != nullptr ) ::SetWindowPos( control, nullptr,
 					childLayout.bounds.left, childLayout.bounds.top, width, height,
 					SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW );
@@ -3708,11 +3623,10 @@ BOOL CDlgFuncList::OnSize( WPARAM wParam, LPARAM lParam )
 	ptNew.y = rcDlg.bottom - rcDlg.top;
 
 	for( int i = 0 ; i < int(std::size(anchorList)); i++ ){
-		HWND hwndCtrl = GetItemHwnd(anchorList[i].id);
-		ResizeItem( hwndCtrl, m_ptDefaultSizeClient, ptNew, m_rcItems[i], anchorList[i].anchor, (anchorList[i].anchor != ANCHOR_ALL));
+		ResizeItem(anchorList[i], m_ptDefaultSizeClient, ptNew, m_rcItems[i], anchorList[i].anchor != ANCHOR_ALL);
 //	2013.2.6 aroka ちらつき防止用の試行錯誤
 		if(anchorList[i].anchor == ANCHOR_ALL){
-			::UpdateWindow( hwndCtrl );
+			::UpdateWindow(GetItemHwnd(anchorList[i].id));
 		}
 	}
 
@@ -3731,103 +3645,66 @@ BOOL CDlgFuncList::OnSize( WPARAM wParam, LPARAM lParam )
 	return TRUE;
 }
 
-BOOL CDlgFuncList::OnMinMaxInfo( LPARAM lParam )
+BOOL CDlgFuncList::OnMinMaxInfo(MINMAXINFO& limits)
 {
-	LPMINMAXINFO lpmmi = (LPMINMAXINFO) lParam;
 	if( m_ptDefaultSize.x < 0 ){
 		return 0;
 	}
-	lpmmi->ptMinTrackSize.x = m_ptDefaultSize.x/2;
-	lpmmi->ptMinTrackSize.y = m_ptDefaultSize.y/3;
-	lpmmi->ptMaxTrackSize.x = m_ptDefaultSize.x*2;
-	lpmmi->ptMaxTrackSize.y = m_ptDefaultSize.y*2;
+	limits.ptMinTrackSize.x = m_ptDefaultSize.x/2;
+	limits.ptMinTrackSize.y = m_ptDefaultSize.y/3;
+	limits.ptMaxTrackSize.x = m_ptDefaultSize.x*2;
+	limits.ptMaxTrackSize.y = m_ptDefaultSize.y*2;
 	return 0;
 }
-static inline int CALLBACK Compare_by_ItemData(LPARAM lParam1, LPARAM lParam2, [[maybe_unused]] LPARAM lParamSort)
-{
-	if( lParam1< lParam2 )
-		return -1;
-	if( lParam1 > lParam2 )
-		return 1;
-	else
-		return 0;
-}
-
-static int CALLBACK Compare_by_ItemDataDesc(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
-{
-	return Compare_by_ItemData(lParam2, lParam1, lParamSort);
-}
-
-struct STreeViewSortData{
-	std::vector<std::wstring> m_vecText;
-};
-
-static int CALLBACK Compare_by_ItemText(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
-{
-	STreeViewSortData* pData = (STreeViewSortData*)lParamSort;
-	std::wstring* pText1 = &pData->m_vecText[lParam1];
-	std::wstring* pText2 = &pData->m_vecText[lParam2];
-	int result = ::lstrcmpi(pText1->c_str(), pText2->c_str());
-	if( result == 0 ){
-		// 同じ名前は登録順
-		return Compare_by_ItemData(lParam1, lParam2, lParamSort);
-	}
-	return result;
-}
-
-static int CALLBACK Compare_by_ItemTextDesc(LPARAM lParam1, LPARAM lParam2, LPARAM lParamSort)
-{
-	return Compare_by_ItemText(lParam2, lParam1, lParamSort);
-}
-
 BOOL CDlgFuncList::OnDestroy( void )
 {
+	m_hoverTimer.Stop();
+	m_jumpTimer.Stop();
+	m_timerJumpFile.clear();
+	m_expandTimer.Stop();
+	m_collapseTimer.Stop();
 	StopWorkbenchOutlineWorker();
 	CDialog::OnDestroy();
+	m_view.reset();
+	m_pcFuncInfoArr = nullptr;
+	ObserveWorkbenchDocument(nullptr);
 
 	/* アウトライン ■位置とサイズを記憶する */ // 20060201 aroka
-	// 前提条件：m_lParam が CDialog::OnDestroy でクリアされないこと
-	HWND hwndEdit = IsWorkbenchMode()? nullptr: GetEditWnd().GetHwnd();
-	if( !IsWorkbenchMode() && !IsDocking() && m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos ){
+	const auto hwndEdit = IsWorkbenchMode()? nullptr: m_frame->GetHwnd();
+	if( !IsWorkbenchMode() && !IsDocking() && CommonSet().RemembersFloatingWindow() ){
 		/* 親のウィンドウ位置・サイズを記憶 */
 		WINDOWPLACEMENT cWindowPlacement;
 		cWindowPlacement.length = sizeof( cWindowPlacement );
 		if (::GetWindowPlacement( hwndEdit, &cWindowPlacement )){
 			/* ウィンドウ位置・サイズを記憶 */
-			m_pShareData->m_Common.m_sOutline.m_xOutlineWindowPos = m_xPos - cWindowPlacement.rcNormalPosition.left;
-			m_pShareData->m_Common.m_sOutline.m_yOutlineWindowPos = m_yPos - cWindowPlacement.rcNormalPosition.top;
-			m_pShareData->m_Common.m_sOutline.m_widthOutlineWindow = m_nWidth;
-			m_pShareData->m_Common.m_sOutline.m_heightOutlineWindow = m_nHeight;
+			CommonSet().SaveFloatingBounds(m_xPos - cWindowPlacement.rcNormalPosition.left,
+				m_yPos - cWindowPlacement.rcNormalPosition.top, m_nWidth, m_nHeight);
 		}
 	}
 
 	// ドッキング画面を閉じるときは画面を再レイアウトする
 	// ドッキングでアプリ終了時には hwndEdit は NULL になっている（親に先に WM_DESTROY が送られるため）
 	if( !IsWorkbenchMode() && IsDocking() && hwndEdit )
-		GetEditWnd().EndLayoutBars();
+		m_frame->EndLayoutBars();
 
 	// 明示的にアウトライン画面を閉じたときだけアウトライン表示フラグを OFF にする
 	// フローティングでアプリ終了時やタブモードで裏にいる場合は ::IsWindowVisible( hwndEdit ) が FALSE を返す
 	if( !IsWorkbenchMode() && hwndEdit && ::IsWindowVisible( hwndEdit ) && !m_bInChangeLayout ){	// ChangeLayout() 処理中は設定変更しない
-		bool bType = (ProfDockSet() != 0);
+		bool bType = (CommonSet().DockProfile() != 0);
 		if( bType ){
 			CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
 		}
-		ProfDockDisp() = FALSE;
+		DockProfile().Show(FALSE);
 		if( bType ){
 			SetTypeConfig( CTypeConfig(m_nDocType), m_type );
 		}
 		// 他ウィンドウに変更を通知する
-		if( ProfDockSync() ){
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );
+		if( CommonSet().SyncsDocking() ){
+			PostDockingChange();
 		}
 	}
 
-	if( m_hwndToolTip ){
-		::DestroyWindow( m_hwndToolTip );
-		m_hwndToolTip = nullptr;
-	}
-	::KillTimer( GetHwnd(), 1 );
+	m_tooltip.reset(nullptr);
 
 	return TRUE;
 }
@@ -3835,24 +3712,24 @@ BOOL CDlgFuncList::OnDestroy( void )
 /*!
 	@date 2016.03.04 Moca OnCbnSelChange -> OnCbnSelEndOk マウスで一覧から選択中にソートされないように変更
 */
-BOOL CDlgFuncList::OnCbnSelEndOk( HWND hwndCtl, int wID )
+BOOL CDlgFuncList::OnCbnSelEndOk(ControlSource control)
 {
-	int nSelect = ApiWrap::Combo_GetCurSel( hwndCtl );
-	switch(wID)
+	int nSelect = ApiWrap::Combo_GetCurSel( control.sender );
+	switch(control.id)
 	{
 	case IDC_COMBO_nSortType:
+		if (nSelect < SORTTYPE_DEFAULT || nSelect > SORTTYPE_ZTOA) return FALSE;
 		if( m_nSortType != nSelect )
 		{
 			m_nSortType = nSelect;
-			STypeConfig* type = new STypeConfig();
+			auto type = std::make_unique<STypeConfig>();
 			CDocTypeManager().GetTypeConfig( CTypeConfig(m_nDocType), *type );
-			type->m_nOutlineSortType = m_nSortType;
+			type->SetOutlineSortType(m_nSortType);
 			SetTypeConfig( CTypeConfig(m_nDocType), *type );
-			delete type;
-			HWND hWndTree = GetItemHwnd(IDC_TREE_FL);
-			::SendMessageAny(hWndTree, WM_SETREDRAW, (WPARAM)FALSE, 0);
-			SortTree(hWndTree,TVI_ROOT);
-			::SendMessageAny(hWndTree, WM_SETREDRAW, (WPARAM)TRUE, 0);
+			const auto hWndTree = GetItemHwnd(IDC_TREE_FL);
+			::SendMessageAny(hWndTree, WM_SETREDRAW, FALSE, 0);
+			SortTree();
+			::SendMessageAny(hWndTree, WM_SETREDRAW, TRUE, 0);
 		}
 		return TRUE;
 	default:
@@ -3861,153 +3738,95 @@ BOOL CDlgFuncList::OnCbnSelEndOk( HWND hwndCtl, int wID )
 	return FALSE;
 }
 
-static void SortTree_Sub(HWND hWndTree,HTREEITEM htiParent, STreeViewSortData& data, int nSortType)
+void CDlgFuncList::SortTree()
 {
-	if( SORTTYPE_ATOZ == nSortType || SORTTYPE_ZTOA == nSortType ){
-		for(HTREEITEM htiItem = TreeView_GetChild( hWndTree, htiParent ); nullptr != htiItem ; htiItem = TreeView_GetNextSibling( hWndTree, htiItem )){
-			TVITEM item;
-			item.mask = TVIF_HANDLE | TVIF_TEXT | TVIF_PARAM;
-			item.hItem = htiItem;
-			std::vector<WCHAR> vecStr;
-			if( ApiWrap::TreeView_GetItemTextVector(hWndTree, item, vecStr) ){
-				data.m_vecText[item.lParam].assign(&vecStr[0]);
-			}
+	const auto tree = GetItemHwnd(IDC_TREE_FL);
+	if (!tree || !m_pcFuncInfoArr || m_nSortType < SORTTYPE_DEFAULT || m_nSortType > SORTTYPE_ZTOA) return;
+	const int count = m_bDummyLParamMode ? m_nTreeItemCount : m_pcFuncInfoArr->GetNum();
+	if (count <= 0) return;
+	OutlineTreeOrder order(m_nSortType, count);
+	std::vector<HTREEITEM> pending{ TVI_ROOT };
+	while (!pending.empty()) {
+		const auto parent = pending.back();
+		pending.pop_back();
+		const auto first = OutlineTreeOrder::FirstChild(tree, parent);
+		if (!first) continue;
+		if (TreeView_GetNextSibling(tree, first) && !order.SortChildren(tree, parent)) return;
+		for (auto child = OutlineTreeOrder::FirstChild(tree, parent); child; child = TreeView_GetNextSibling(tree, child)) {
+			if (TreeView_GetChild(tree, child)) pending.push_back(child);
 		}
-	}
-	TVSORTCB sort;
-	sort.hParent = htiParent;
-	switch( nSortType ){
-	case SORTTYPE_DEFAULT:
-		sort.lpfnCompare = Compare_by_ItemData;
-		sort.lParam = 0;
-		TreeView_SortChildrenCB(hWndTree , &sort , FALSE);
-		// TreeView_SortChildren(hWndTree,htiParent,FALSE);
-		break;
-	case SORTTYPE_DEFAULT_DESC:
-		sort.lpfnCompare = Compare_by_ItemDataDesc;
-		sort.lParam = 0;
-		TreeView_SortChildrenCB(hWndTree , &sort , FALSE);
-		break;
-	case SORTTYPE_ATOZ:
-		sort.lpfnCompare = Compare_by_ItemText;
-		sort.lParam = (LPARAM)&data;
-		TreeView_SortChildrenCB(hWndTree , &sort , FALSE);
-		break;
-	case SORTTYPE_ZTOA:
-		sort.lpfnCompare = Compare_by_ItemTextDesc;
-		sort.lParam = (LPARAM)&data;
-		TreeView_SortChildrenCB(hWndTree , &sort , FALSE);
-		break;
-	default:
-		assert(0);
-		break;
-	}
-
-	for(HTREEITEM htiItem = TreeView_GetChild( hWndTree, htiParent ); nullptr != htiItem ; htiItem = TreeView_GetNextSibling( hWndTree, htiItem )){
-		SortTree_Sub(hWndTree, htiItem, data, nSortType);
 	}
 }
 
-void CDlgFuncList::SortTree(HWND hWndTree,HTREEITEM htiParent)
+void CDlgFuncList::MoveToOpenedTag(const CEditView* source, const CMyPoint& point) const
 {
-	STreeViewSortData data;
-	int size = m_pcFuncInfoArr->GetNum();
-	if( m_bDummyLParamMode ){
-		size = m_nTreeItemCount;
-	}
-	data.m_vecText.resize(size);
-	SortTree_Sub(hWndTree, htiParent, data, m_nSortType);
+	if (point.y == -1) return;
+	// Command_FILEOPEN can switch panes. Only the original pane may move.
+	auto* const view = BoundView();
+	if (!view || view != source) return;
+	if (!view->GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) return;
+
+	CLogicPoint pt;
+	pt.x = CLogicInt(point.GetX() - 1);
+	pt.y = CLogicInt(point.GetY() - 1);
+	if (pt.x < 0) pt.x = 0;
+	view->GetCommander().Command_MOVECURSOR(pt, 0);
 }
 
 bool CDlgFuncList::TagJumpTimer( const WCHAR* pFile, CMyPoint point, bool bCheckAutoClose )
 {
-	CEditView* pcView = reinterpret_cast<CEditView*>(m_lParam);
+	CEditView* pcView = BoundView();
+	if( !pcView || !pcView->GetDocument() ) return false;
 
 	// ファイルを開いていない場合は自分で開く
 	if( pcView->GetDocument()->IsAcceptLoad() ){
 		std::wstring strFile = pFile;
 		pcView->GetCommander().Command_FILEOPEN( strFile.c_str(), CODE_AUTODETECT, CAppMode::getInstance()->IsViewMode(), nullptr );
-		if( point.y != -1 ){
-			if( pcView->GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath() ){
-				CLogicPoint pt;
-				pt.x = CLogicInt(point.GetX() - 1);
-				pt.y = CLogicInt(point.GetY() - 1);
-				if( pt.x < 0 ){
-					pt.x = 0;
-				}
-				pcView->GetCommander().Command_MOVECURSOR( pt, 0 );
-			}
-		}
+		MoveToOpenedTag(pcView, point);
 		return true;
 	}
-	m_pszTimerJumpFile = pFile;
+	// The selection and its backing list can change before the timer fires.
+	m_timerJumpFile = pFile;
 	m_pointTimerJump = point;
 	m_bTimerJumpAutoClose = bCheckAutoClose;
-	::SetTimer( GetHwnd(), 2, 200, nullptr ); // id == 2
+	if( !m_jumpTimer.Arm(GetHwnd(), 2, 200) ){
+		m_jumpTimer.Stop();
+		m_timerJumpFile.clear();
+		WarningMessage( GetHwnd(), LS(STR_VIEW_TIMER) );
+	}
 	return false;
 }
 
 BOOL CDlgFuncList::OnJump( bool bCheckAutoClose, bool bFileJump )	//2002.02.08 hor 引数追加
 {
 	if( IsWorkbenchMode() && !HasCurrentWorkbenchModel() ) return FALSE;
-	int				nLineTo;
-	int				nColTo;
-	/* ダイアログデータの取得 */
-	if( 0 < GetData() && (m_cFuncInfo != nullptr || 0 < m_sJumpFile.size() ) ){
-		if( m_bModal ){		/* モーダル ダイアログか */
-			//モーダル表示する場合は、m_cFuncInfoを取得するアクセサを実装して結果取得すること。
-			::EndDialog( GetHwnd(), 1 );
-		}else{
-			bool bFileJumpSelf = true;
-			if( 0 < m_sJumpFile.size() ){
-				if( bFileJump ){
-					// ファイルツリーの場合
-					if( m_bModal ){		/* モーダル ダイアログか */
-						//モーダル表示する場合は、m_cFuncInfoを取得するアクセサを実装して結果取得すること。
-						::EndDialog( GetHwnd(), 1 );
-					}
-					CMyPoint poCaret;
-					poCaret.x = -1;
-					poCaret.y = -1;
-					bFileJumpSelf = TagJumpTimer(m_sJumpFile.c_str(), poCaret, bCheckAutoClose);
-				}
-			}else
-			if( m_cFuncInfo != nullptr && 0 < m_cFuncInfo->m_cmemFileName.GetStringLength() ){
-				if( bFileJump ){
-					nLineTo = m_cFuncInfo->m_nFuncLineCRLF;
-					nColTo = m_cFuncInfo->m_nFuncColCRLF;
-					// 別のファイルへジャンプ
-					CMyPoint poCaret; // TagJumpSubも1開始
-					poCaret.x = nColTo;
-					poCaret.y = nLineTo;
-					bFileJumpSelf = TagJumpTimer(m_cFuncInfo->m_cmemFileName.GetStringPtr(), poCaret, bCheckAutoClose);
-				}
-			}else{
-				nLineTo = m_cFuncInfo->m_nFuncLineCRLF;
-				nColTo = m_cFuncInfo->m_nFuncColCRLF;
-				/* カーソルを移動させる */
-				CLogicPoint	poCaret;
-				poCaret.x = nColTo - 1;
-				poCaret.y = nLineTo - 1;
+	std::wstring file;
+	CMyPoint point;
+	if( !BoundView() || !ReadJumpTarget(file, point) ) return TRUE;
+	if( m_bModal ){
+		::EndDialog(GetHwnd(), 1);
+		return TRUE;
+	}
 
-				m_pShareData->m_sWorkBuffer.m_LogicPoint = poCaret;
-
-				//	2006.07.09 genta 移動時に選択状態を保持するように
-				::SendMessageAny( GetEditWnd().GetHwnd(),
-					MYWM_SETCARETPOS, 0, PM_SETCARETPOS_KEEPSELECT );
-			}
-			if( bCheckAutoClose && bFileJumpSelf ){
-				/* アウトライン ダイアログを自動的に閉じる */
-				if( UsesCompactPanelLayout() ){
-					::PostMessageAny( ((CEditView*)m_lParam)->GetHwnd(), MYWM_SETACTIVEPANE, 0, 0 );
-				}
-				else if( m_pShareData->m_Common.m_sOutline.m_bAutoCloseDlgFuncList ){
-					::DestroyWindow( GetHwnd() );
-				}
-				else if( m_pShareData->m_Common.m_sOutline.m_bFunclistSetFocusOnJump ){
-					::SetFocus( ((CEditView*)m_lParam)->GetHwnd() );
-				}
-			}
+	bool jumpedHere = true;
+	if( !file.empty() ){
+		if( bFileJump ) jumpedHere = TagJumpTimer(file.c_str(), point, bCheckAutoClose);
+	}else{
+		// The shared command buffer uses zero-based coordinates. File jumps
+		// consume the one-based coordinates from the outline entry directly.
+		CLogicPoint caret;
+		caret.x = point.GetX() - 1;
+		caret.y = point.GetY() - 1;
+		m_pShareData->Exchange().Caret() = caret;
+		::SendMessageAny(m_frame->GetHwnd(), MYWM_SETCARETPOS, 0, PM_SETCARETPOS_KEEPSELECT);
+	}
+	if( bCheckAutoClose && jumpedHere && GetHwnd() && BoundView() ){
+		if( UsesCompactPanelLayout() ){
+			::PostMessageAny(BoundView()->GetHwnd(), MYWM_SETACTIVEPANE, 0, 0);
+		}else if( CommonSet().AutoCloseOnJump() ){
+			::DestroyWindow(GetHwnd());
+		}else if( CommonSet().FocusOnJump() ){
+			::SetFocus(BoundView()->GetHwnd());
 		}
 	}
 	return TRUE;
@@ -4025,15 +3844,14 @@ LPVOID CDlgFuncList::GetHelpIdTable(void)
 */
 void CDlgFuncList::Key2Command(WORD KeyCode)
 {
-	CEditView*	pcEditView;
-// novice 2004/10/10
-	/* Shift,Ctrl,Altキーが押されていたか */
-	int nIdx = getCtrlKeyState();
-	EFunctionCode nFuncCode=CKeyBind::GetFuncCode(
-			((WORD)(((BYTE)(KeyCode)) | ((WORD)((BYTE)(nIdx))) << 8)),
-			m_pShareData->m_Common.m_sKeyBind.m_nKeyNameArrNum,
-			m_pShareData->m_Common.m_sKeyBind.m_pKeyNameArr
-	);
+	// TreeView と ListView は同じキー操作を受け付ける。Space は割り当てより優先する。
+	if (KeyCode == VK_SPACE) {
+		OnJump(false);
+		return;
+	}
+	CEditView* pcEditView;
+	const auto accelerator = MAKEWORD(KeyCode, getCtrlKeyState());
+	auto nFuncCode = CKeyBind::GetFuncCode(accelerator, m_pShareData->CommonSettings().m_sKeyBind);
 	switch( nFuncCode ){
 	case F_REDRAW:
 		nFuncCode=GetFuncCodeRedraw(m_nOutlineType);
@@ -4042,13 +3860,15 @@ void CDlgFuncList::Key2Command(WORD KeyCode)
 	case F_OUTLINE_TOGGLE: // 20060201 aroka フォーカスがあるときはリロード
 	case F_BOOKMARK_VIEW:
 	case F_FILETREE:
-		pcEditView=(CEditView*)m_lParam;
+		pcEditView = BoundView();
+		if( !pcEditView ) return;
 		pcEditView->GetCommander().HandleCommand( nFuncCode, true, SHOW_RELOAD, 0, 0, 0 ); // 引数の変更 20060201 aroka
 
 		break;
 	case F_BOOKMARK_SET:
 		OnJump( false );
-		pcEditView=(CEditView*)m_lParam;
+		pcEditView = BoundView();
+		if( !pcEditView ) return;
 		pcEditView->GetCommander().HandleCommand( nFuncCode, true, 0, 0, 0, 0 );
 
 		break;
@@ -4066,7 +3886,7 @@ void CDlgFuncList::Key2Command(WORD KeyCode)
 */
 void CDlgFuncList::Redraw( int nOutLineType, int nListType, CFuncInfoArr* pcFuncInfoArr, CLayoutInt nCurLine, CLayoutInt nCurCol )
 {
-	CEditView* pcEditView = (CEditView*)m_lParam;
+	CEditView* pcEditView = BoundView();
 	ObserveWorkbenchDocument( pcEditView );
 	m_nDocType = pcEditView->GetDocument()->m_cDocType.GetDocumentType().GetIndex();
 	CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
@@ -4115,12 +3935,14 @@ void CDlgFuncList::SyncColor( void )
 		return;
 #ifdef DEFINE_SYNCCOLOR
 	// テキスト色・背景色をビューと同色にする
-	CEditView* pcEditView = (CEditView*)m_lParam;
-	const STypeConfig	*TypeDataPtr = &(pcEditView->m_pcEditDoc->m_cDocType.GetDocumentAttribute());
-	COLORREF clrText = TypeDataPtr->m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cTEXT;
-	COLORREF clrBack = TypeDataPtr->m_ColorInfoArr[COLORIDX_TEXT].m_sColorAttr.m_cBACK;
+	const auto* pcEditView = BoundView();
+	if( !pcEditView || !pcEditView->GetDocument() ) return;
+	const STypeConfig* TypeDataPtr = &pcEditView->GetDocument()->m_cDocType.GetDocumentAttribute();
+	COLORREF clrText = TypeDataPtr->Syntax().Colors()[COLORIDX_TEXT].Colors().Text();
+	COLORREF clrBack = TypeDataPtr->Syntax().Colors()[COLORIDX_TEXT].Colors().Background();
 
-	HWND hwndTree = GetItemHwnd( IDC_TREE_FL );
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndTree) return;
 	TreeView_SetTextColor( hwndTree, clrText );
 	TreeView_SetBkColor( hwndTree, clrBack );
 	{
@@ -4133,7 +3955,8 @@ void CDlgFuncList::SyncColor( void )
 	::SetWindowPos( hwndTree, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED );	// なぜかこうしないと四辺１ドット幅分だけ色変更が即時適用されない（←スタイル再設定とは無関係）
 	::InvalidateRect( hwndTree, nullptr, TRUE );
 
-	HWND hwndList = GetItemHwnd( IDC_LIST_FL );
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
+	if (!hwndList) return;
 	ListView_SetTextColor( hwndList, clrText );
 	ListView_SetTextBkColor( hwndList, clrBack );
 	ListView_SetBkColor( hwndList, clrBack );
@@ -4146,32 +3969,20 @@ void CDlgFuncList::SyncColor( void )
 */
 void CDlgFuncList::GetDockSpaceRect( LPRECT pRect )
 {
-	CEditView* pcEditView = (CEditView*)m_lParam;
+	const CEditView* pcEditView = BoundView();
 	// CDlgFuncList と CSplitterWnd の外接矩形
 	// 2014.12.02 ミニマップ対応
-	HWND hwnd[3];
-	RECT rc[3];
-	hwnd[0] = ::GetParent( pcEditView->GetHwnd() );	// CSplitterWnd
-	int nCount = 1;
-	if( IsDocking() ){
-		hwnd[nCount] = GetHwnd();
-		nCount++;
-	}
-	hwnd[nCount] = GetEditWnd().GetMiniMap().GetHwnd();
-	if( hwnd[nCount] != nullptr ){
-		nCount++;
-	}
-	for( int i = 0; i < nCount; i++ ){
-		::GetWindowRect(hwnd[i], &rc[i]);
-	}
-	if( 1 == nCount ){
-		*pRect = rc[0];
-	}else if( 2 == nCount ){
-		::UnionRect(pRect, &rc[0], &rc[1]);
-	}else{
-		RECT rcTemp;
-		::UnionRect(&rcTemp, &rc[0], &rc[1]);
-		::UnionRect(pRect, &rcTemp, &rc[2]);
+	*pRect = {};
+	if (!pcEditView || !m_frame) return;
+	const auto splitter = ::GetParent(pcEditView->GetHwnd());
+	if (!splitter || !::GetWindowRect(splitter, pRect)) return;
+	const std::array others{ IsDocking() ? GetHwnd() : nullptr, m_frame->GetMiniMap().GetHwnd() };
+	for (const auto other : others) {
+		RECT bounds{};
+		if (other && ::GetWindowRect(other, &bounds)) {
+			const auto current = *pRect;
+			::UnionRect(pRect, &current, &bounds);
+		}
 	}
 }
 
@@ -4264,20 +4075,19 @@ int CDlgFuncList::HitTestCaptionButton( int xPos, int yPos )
 /** WM_NCCALCSIZE 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnNcCalcSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::OnNcCalcSize(RECT& client)
 {
 	if( !IsDocking() )
 		return 0L;
 
 	// 自ウィンドウのクライアント領域を定義する
 	// これでキャプションや分割バーを非クライアント領域にすることができる
-	NCCALCSIZE_PARAMS* pNCS = (NCCALCSIZE_PARAMS*)lParam;
-	pNCS->rgrc[0].top += (::GetSystemMetrics( SM_CYSMCAPTION ) + 1);
+	client.top += (::GetSystemMetrics( SM_CYSMCAPTION ) + 1);
 	switch( GetDockSide() ){
-	case DOCKSIDE_LEFT:		pNCS->rgrc[0].right -= DOCK_SPLITTER_WIDTH;		break;
-	case DOCKSIDE_TOP:		pNCS->rgrc[0].bottom -= DOCK_SPLITTER_WIDTH;	break;
-	case DOCKSIDE_RIGHT:	pNCS->rgrc[0].left += DOCK_SPLITTER_WIDTH;		break;
-	case DOCKSIDE_BOTTOM:	pNCS->rgrc[0].top += DOCK_SPLITTER_WIDTH;		break;
+	case DOCKSIDE_LEFT:		client.right -= DOCK_SPLITTER_WIDTH;		break;
+	case DOCKSIDE_TOP:		client.bottom -= DOCK_SPLITTER_WIDTH;	break;
+	case DOCKSIDE_RIGHT:	client.left += DOCK_SPLITTER_WIDTH;		break;
+	case DOCKSIDE_BOTTOM:	client.top += DOCK_SPLITTER_WIDTH;		break;
 	default:
 		break;
 	}
@@ -4287,15 +4097,12 @@ INT_PTR CDlgFuncList::OnNcCalcSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]]
 /** WM_NCHITTEST 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnNcHitTest( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::OnNcHitTest(POINT pt)
 {
 	if( !IsDocking() )
 		return 0L;
 
 	INT_PTR nRet = HTERROR;
-	POINT pt;
-	pt.x = MAKEPOINTS(lParam).x;
-	pt.y = MAKEPOINTS(lParam).y;
 	if( HitTestSplitter(pt.x, pt.y) ){
 		switch( GetDockSide() ){
 		case DOCKSIDE_LEFT:		nRet = HTRIGHT;		break;
@@ -4318,9 +4125,9 @@ INT_PTR CDlgFuncList::OnNcHitTest( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 /** WM_TIMER 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-BOOL CDlgFuncList::OnTimer( HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+BOOL CDlgFuncList::OnTimer(UINT_PTR timerId)
 {
-	const auto workbenchTimerToken = WorkbenchRefreshTimerToken(static_cast<UINT_PTR>(wParam));
+	const auto workbenchTimerToken = WorkbenchRefreshTimerToken(timerId);
 	if( workbenchTimerToken != 0 ) {
 		const auto currentVersion = GetWorkbenchDocumentVersion();
 		(void)m_workbenchRefreshScheduler.ConsumeTimer(
@@ -4328,56 +4135,57 @@ BOOL CDlgFuncList::OnTimer( HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam
 			RefreshesWorkbenchEdits(),
 			GetHwnd() != nullptr,
 			currentVersion,
-			[hwnd](std::uint64_t token) {
-				const UINT_PTR timerId = WorkbenchRefreshTimerId(token);
-				if( timerId != 0 ) ::KillTimer(hwnd, timerId);
+			[this](std::uint64_t token) {
+				const UINT_PTR refreshId = WorkbenchRefreshTimerId(token);
+				if( m_refreshTimer.Matches(refreshId) ) m_refreshTimer.Stop();
 			},
 			[this] { RefreshWorkbenchEdits(); });
 		return FALSE;
-	}else if( wParam == 2 ){
-		CEditView* pcView = reinterpret_cast<CEditView*>(m_lParam);
-		if( m_pszTimerJumpFile ){
-			const WCHAR* pszFile = m_pszTimerJumpFile;
-			m_pszTimerJumpFile = nullptr;
+	}else if( timerId == 2 ){
+		CEditView* pcView = BoundView();
+		if( pcView && m_jumpTimer.Matches(timerId) ){
+			m_jumpTimer.Stop();
+			const auto file = std::move(m_timerJumpFile);
+			const auto point = m_pointTimerJump;
+			const bool autoClose = m_bTimerJumpAutoClose;
 			bool bSelf = false;
-			pcView->TagJumpSub( pszFile, m_pointTimerJump, false, false, &bSelf );
-			if( m_bTimerJumpAutoClose ){
+			pcView->TagJumpSub( file.c_str(), point, false, false, &bSelf );
+			if( autoClose && pcView == BoundView() && GetHwnd() ){
 				if( UsesCompactPanelLayout() ){
 					if( bSelf ){
 						::PostMessageAny( pcView->GetHwnd(), MYWM_SETACTIVEPANE, 0, 0 );
 					}
 				}
-				else if( m_pShareData->m_Common.m_sOutline.m_bAutoCloseDlgFuncList ){
+				else if( CommonSet().AutoCloseOnJump() ){
 					::DestroyWindow( GetHwnd() );
 				}
-				else if( m_pShareData->m_Common.m_sOutline.m_bFunclistSetFocusOnJump ){
+				else if( CommonSet().FocusOnJump() ){
 					if( bSelf ){
 						::SetFocus( pcView->GetHwnd() );
 					}
 				}
 			}
 		}
-		::KillTimer(hwnd, 2);
 		return FALSE;
-	}else if( wParam == 3 ){
-		::KillTimer(hwnd, 3);
-		HWND hwndTree = ::GetDlgItem(hwnd, IDC_TREE_FL);
-		ApiWrap::TreeView_ExpandAll(hwndTree, true, 64);
-	}else  if( wParam == 4 ){
-		::KillTimer(hwnd, 4);
-		HWND hwndTree = ::GetDlgItem(hwnd, IDC_TREE_FL);
-		ApiWrap::TreeView_ExpandAll(hwndTree, false, 64);
+	}else if( timerId == 3 || timerId == 4 ){
+		const bool expand = timerId == 3;
+		auto& timer = expand ? m_expandTimer : m_collapseTimer;
+		if( !timer.Matches(timerId) ) return FALSE;
+		timer.Stop();
+		if( const auto tree = GetItemHwnd(IDC_TREE_FL) ) ApiWrap::TreeView_ExpandAll(tree, expand, 64);
+		return FALSE;
 	}
 
 	if( !IsDocking() )
 		return FALSE;
 
-	if( wParam == 1 ){
+	if( timerId == 1 ){
 		// カーソルがウィンドウ外にある場合にも WM_NCMOUSEMOVE を送る
 		POINT pt;
 		RECT rc;
 		::GetCursorPos( &pt );
-		::GetWindowRect( hwnd, &rc );
+		const auto hwnd = GetHwnd();
+		if (!hwnd || !::GetWindowRect(hwnd, &rc)) return FALSE;
 		if( !::PtInRect( &rc, pt ) ){
 			::SendMessageAny( hwnd, WM_NCMOUSEMOVE, 0, MAKELONG( pt.x, pt.y ) );
 		}
@@ -4389,14 +4197,11 @@ BOOL CDlgFuncList::OnTimer( HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam
 /** WM_NCMOUSEMOVE 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnNcMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::OnNcMouseMove(POINT pt)
 {
 	if( !IsDocking() )
 		return 0L;
 
-	POINT pt;
-	pt.x = MAKEPOINTS(lParam).x;
-	pt.y = MAKEPOINTS(lParam).y;
 
 	// カーソルがウィンドウ内に入ったらタイマー起動
 	// ウィンドウ外に出たらタイマー削除
@@ -4407,9 +4212,9 @@ INT_PTR CDlgFuncList::OnNcMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[ma
 	{
 		m_bHovering = bHovering;
 		if( m_bHovering )
-			::SetTimer( hwnd, 1, 200, nullptr );
+			m_bHovering = m_hoverTimer.Arm(GetHwnd(), 1, 200);
 		else
-			::KillTimer( hwnd, 1 );
+			m_hoverTimer.Stop();
 	}
 
 	// マウスカーソルがボタン上にあればハイライト
@@ -4432,7 +4237,7 @@ INT_PTR CDlgFuncList::OnNcMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[ma
 		case 2: ti.lpszText = const_cast<WCHAR*>(LS(STR_DLGFNCLST_TIP_UPDATE)); break;
 		default: ti.lpszText = nullptr;	// 消す
 		}
-		ApiWrap::Tooltip_UpdateTipText( m_hwndToolTip, &ti );
+		if (m_tooltip) ApiWrap::Tooltip_UpdateTipText(m_tooltip.get(), &ti);
 	}
 
 	return 0L;
@@ -4441,15 +4246,12 @@ INT_PTR CDlgFuncList::OnNcMouseMove( HWND hwnd, [[maybe_unused]] UINT uMsg, [[ma
 /** WM_MOUSEMOVE 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnMouseMove( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::OnMouseMove(POINT pt)
 {
 	if( !IsDocking() )
 		return 0L;
 
 	if( m_bStretching ){	// マウスのドラッグ位置にあわせてサイズを変更する
-		POINT pt;
-		pt.x = MAKEPOINTS(lParam).x;
-		pt.y = MAKEPOINTS(lParam).y;
 		::ClientToScreen( GetHwnd(), &pt );
 
 		RECT rc;
@@ -4501,22 +4303,15 @@ INT_PTR CDlgFuncList::OnMouseMove( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 		::SetWindowPos( GetHwnd(), nullptr,
 			rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
 			SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOACTIVATE );
-		GetEditWnd().EndLayoutBars( m_bEditWndReady );
+		m_frame->EndLayoutBars( m_bEditWndReady );
 
 		// 移動後の配置情報を記憶する
 		GetWindowRect( GetHwnd(), &rc );
-		bool bType = (ProfDockSet() != 0);
+		bool bType = (CommonSet().DockProfile() != 0);
 		if( bType ){
 			CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
 		}
-		switch( GetDockSide() ){
-		case DOCKSIDE_LEFT:		ProfDockLeft() = rc.right - rc.left;	break;
-		case DOCKSIDE_TOP:		ProfDockTop() = rc.bottom - rc.top;		break;
-		case DOCKSIDE_RIGHT:	ProfDockRight() = rc.right - rc.left;	break;
-		case DOCKSIDE_BOTTOM:	ProfDockBottom() = rc.bottom - rc.top;	break;
-		default:
-			break;
-		}
+		DockProfile().Resize(GetDockSide(), rc.right - rc.left, rc.bottom - rc.top);
 		if( bType ){
 			SetTypeConfig(CTypeConfig(m_nDocType), m_type);
 		}
@@ -4529,15 +4324,12 @@ INT_PTR CDlgFuncList::OnMouseMove( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 /** WM_NCLBUTTONDOWN 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnNcLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::OnNcLButtonDown(bool onCaption, POINT pt)
 {
-	POINT pt;
-	pt.x = MAKEPOINTS(lParam).x;
-	pt.y = MAKEPOINTS(lParam).y;
 
 	if( !IsDocking() ){
 		if( GetDockSide() == DOCKSIDE_FLOAT ){
-			if( wParam == HTCAPTION  && !::IsZoomed(GetHwnd()) && !::IsIconic(GetHwnd()) ){
+			if( onCaption && !::IsZoomed(GetHwnd()) && !::IsIconic(GetHwnd()) ){
 				::SetActiveWindow( GetHwnd() );
 				// 上の SetActiveWindow() で WM_ACTIVATEAPP へ行くケースでは、WM_ACTIVATEAPP に入れた特殊処理（エディタ本体を一時的にアクティブ化して戻す）
 				// に余計に時間がかかるため、上の SetActiveWindow() 後にはボタンが離されていることがある。その場合は Track() を開始せずに抜ける。
@@ -4550,18 +4342,17 @@ INT_PTR CDlgFuncList::OnNcLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unuse
 		return 0L;
 	}
 
-	int nBtn;
 	if( HitTestSplitter(pt.x, pt.y) ){	// 分割バー
 		m_bStretching = true;
 		::SetCapture( GetHwnd() );	// OnMouseMoveでのサイズ制限のために自前のキャプチャが必要
 	}else{
-		if( (nBtn = HitTestCaptionButton(pt.x, pt.y)) >= 0 ){	// キャプション上のボタン
+		if( const int nBtn = HitTestCaptionButton(pt.x, pt.y); nBtn >= 0 ){	// キャプション上のボタン
 			if( nBtn == 1 ){	// メニュー
 				RECT rcBtn;
 				GetCaptionButtonRect( nBtn, &rcBtn );
 				pt.x = rcBtn.left;
 				pt.y = rcBtn.bottom;
-				DoMenu( pt, GetHwnd() );
+				DoMenu(pt, true);
 				// メニュー選択せずにリストやツリーをクリックしたらボタンがハイライトのままになるので更新
 				::RedrawWindow( GetHwnd(), nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOINTERNALPAINT );
 			}else{
@@ -4579,7 +4370,7 @@ INT_PTR CDlgFuncList::OnNcLButtonDown( [[maybe_unused]] HWND hwnd, [[maybe_unuse
 /** WM_LBUTTONUP 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+INT_PTR CDlgFuncList::OnLButtonUp(POINT pt)
 {
 	if( !IsDocking() )
 		return 0L;
@@ -4588,19 +4379,15 @@ INT_PTR CDlgFuncList::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 		::ReleaseCapture();
 		m_bStretching = false;
 
-		if( ProfDockSync() ){
+		if( CommonSet().SyncsDocking() ){
 			// 他ウィンドウに変更を通知する
-			HWND hwndEdit = GetEditWnd().GetHwnd();
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );
+			PostDockingChange();
 		}
 		return 1L;
 	}
 
 	if( m_nCapturingBtn >= 0 ){
 		::ReleaseCapture();
-		POINT pt;
-		pt.x = MAKEPOINTS(lParam).x;
-		pt.y = MAKEPOINTS(lParam).y;
 		::ClientToScreen( GetHwnd(), &pt );
 		int nBtn = HitTestCaptionButton( pt.x, pt.y);
 		if( nBtn == m_nCapturingBtn ){
@@ -4608,8 +4395,9 @@ INT_PTR CDlgFuncList::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 				::DestroyWindow( GetHwnd() );
 			}else if( m_nCapturingBtn == 2 ){	// 更新
 				EFunctionCode nFuncCode = GetFuncCodeRedraw(m_nOutlineType);
-				CEditView* pcEditView = (CEditView*)m_lParam;
-				pcEditView->GetCommander().HandleCommand( nFuncCode, true, SHOW_RELOAD, 0, 0, 0 );
+				if( auto* const view = BoundView() ){
+					view->GetCommander().HandleCommand( nFuncCode, true, SHOW_RELOAD, 0, 0, 0 );
+				}
 			}
 		}
 		m_nCapturingBtn = -1;
@@ -4622,18 +4410,19 @@ INT_PTR CDlgFuncList::OnLButtonUp( [[maybe_unused]] HWND hwnd, [[maybe_unused]] 
 /** WM_NCPAINT 処理
 	@date 2010.06.05 ryoji 新規作成
 */
-INT_PTR CDlgFuncList::OnNcPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+INT_PTR CDlgFuncList::OnNcPaint()
 {
 	if( !IsDocking() )
 		return 0L;
 
 	EDockSide eDockSide = GetDockSide();
 
-	HDC hdc;
+	const auto hwnd = GetHwnd();
 	RECT rc, rcScr, rcWk;
 
 	//描画対象
-	hdc = ::GetWindowDC( hwnd );
+	const auto hdc = ::GetWindowDC( hwnd );
+	if( !hdc ) return 0L;
 	CGraphics gr(hdc);
 	::GetWindowRect( hwnd, &rcScr );
 	rc = rcScr;
@@ -4654,8 +4443,7 @@ INT_PTR CDlgFuncList::OnNcPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_
 	::DrawEdge( gr, &rcWk, EDGE_ETCHED, BF_TOPLEFT );
 
 	// タイトルを描画する
-	BOOL bThemeActive = ::IsThemeActive();
-	HWND hwndFocus = ::GetFocus();
+	const auto hwndFocus = ::GetFocus();
 	BOOL bActive = (GetHwnd() == hwndFocus || ::IsChild(GetHwnd(), hwndFocus));
 	RECT rcCaption;
 	GetCaptionRect( &rcCaption );
@@ -4675,7 +4463,7 @@ INT_PTR CDlgFuncList::OnNcPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_
 	// タイトル上のボタンを描画する
 	NONCLIENTMETRICS ncm;
 	ncm.cbSize = CCSIZEOF_STRUCT( NONCLIENTMETRICS, lfMessageFont );	// 以前のプラットフォームに WINVER >= 0x0600 で定義される構造体のフルサイズを渡すと失敗する
-	::SystemParametersInfo( SPI_GETNONCLIENTMETRICS, ncm.cbSize, (PVOID)&ncm, 0 );
+	::SystemParametersInfo( SPI_GETNONCLIENTMETRICS, ncm.cbSize, &ncm, 0 );
 	LOGFONT lf;
 	memset( &lf, 0, sizeof(LOGFONT) );
 	lf.lfCharSet = DEFAULT_CHARSET;
@@ -4722,14 +4510,13 @@ INT_PTR CDlgFuncList::OnNcPaint( HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_
 /** メニュー処理
 	@date 2010.06.05 ryoji 新規作成
 */
-void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
+void CDlgFuncList::DoMenu(POINT pt, bool bDropDown)
 {
 	// メニューを作成する
-	CEditView* pcEditView = &GetEditWnd().GetActiveView();
+	CEditView* pcEditView = &m_frame->GetActiveView();
 	CDocTypeManager().GetTypeConfig( CTypeConfig(m_nDocType), m_type );
-	EDockSide eDockSide = ProfDockSide();	// 設定上の配置
+	EDockSide eDockSide = DockProfile().Side();	// 設定上の配置
 	UINT uFlags = MF_BYPOSITION | MF_STRING;
-	const bool bDropDown = (hwndFrom == GetHwnd()); // true=ドロップダウン, false=右クリック
 	const bool bWorkbench = IsWorkbenchMode();
 	HMENU hMenu = ::CreatePopupMenu();
 	HMENU hMenuSub = (bDropDown || bWorkbench) ? nullptr : ::CreatePopupMenu();
@@ -4751,7 +4538,7 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 		}else if( m_nListType == OUTLINE_BOOKMARK ){
 			::InsertMenu(hMenu, iPos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
 			flag = 0;
-			HWND hwndList = GetItemHwnd(IDC_LIST_FL);
+			const auto hwndList = GetItemHwnd(IDC_LIST_FL);
 			if( ListView_GetSelectedCount(hwndList) == 0 ){
 				flag |= MF_GRAYED;
 			}
@@ -4784,11 +4571,11 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 		}
 		::InsertMenu( hMenuRef, iPosRef++, MF_BYPOSITION | MF_SEPARATOR, 0,	nullptr );
 		::InsertMenu( hMenuRef, iPosRef++, uFlags, 200, LS(STR_DLGFNCLST_MENU_SYNC) );
-		::CheckMenuItem( hMenuRef, 200, MF_BYCOMMAND | ProfDockSync()? MF_CHECKED: MF_UNCHECKED );
+		::CheckMenuItem( hMenuRef, 200, MF_BYCOMMAND | (CommonSet().SyncsDocking() ? MF_CHECKED : MF_UNCHECKED) );
 		::InsertMenu( hMenuRef, iPosRef++, MF_BYPOSITION | MF_SEPARATOR, 0,	nullptr );
 		::InsertMenu( hMenuRef, iPosRef++, MF_BYPOSITION | MF_STRING, 300, LS(STR_DLGFNCLST_MENU_INHERIT) );
 		::InsertMenu( hMenuRef, iPosRef++, MF_BYPOSITION | MF_STRING, 301, LS(STR_DLGFNCLST_MENU_TYPE) );
-		::CheckMenuRadioItem( hMenuRef, 300, 301, (ProfDockSet() == 0)? 300: 301, MF_BYCOMMAND );
+		::CheckMenuRadioItem( hMenuRef, 300, 301, (CommonSet().DockProfile() == 0)? 300: 301, MF_BYCOMMAND );
 		::InsertMenu( hMenuRef, iPosRef++, MF_BYPOSITION | MF_SEPARATOR, 0,	nullptr );
 		::InsertMenu( hMenuRef, iPosRef++, MF_BYPOSITION | MF_STRING, 305, LS(STR_DLGFNCLST_MENU_UNIFY) );
 	}
@@ -4809,7 +4596,7 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 
 	// メニュー選択された状態に切り替える
 	EFunctionCode nFuncCode = GetFuncCodeRedraw(m_nOutlineType);
-	HWND hwndEdit = GetEditWnd().GetHwnd();
+	const auto hwndEdit = m_frame->GetHwnd();
 	if( nId == 450 ){	// 更新
 		pcEditView->GetCommander().HandleCommand( nFuncCode, true, SHOW_RELOAD, 0, 0, 0 );
 	}
@@ -4821,11 +4608,17 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 	else if( nId == 452 ){	// 閉じる
 		::DestroyWindow( GetHwnd() );
 	}else if( nId == 500 ){	// すべて展開
-		::SetTimer(GetHwnd(), 3, 100, nullptr);
+		if( !m_expandTimer.Arm(GetHwnd(), 3, 100) ){
+			m_expandTimer.Stop();
+			ApiWrap::TreeView_ExpandAll(::GetDlgItem(GetHwnd(), IDC_TREE_FL), true, 64);
+		}
 	}else if( nId == 501 ){	// すべて縮小
-		::SetTimer(GetHwnd(), 4, 100, nullptr);
+		if( !m_collapseTimer.Arm(GetHwnd(), 4, 100) ){
+			m_collapseTimer.Stop();
+			ApiWrap::TreeView_ExpandAll(::GetDlgItem(GetHwnd(), IDC_TREE_FL), false, 64);
+		}
 	}else if( nId == 510 ){	// ブックマーク削除
-		HWND hwndList = GetItemHwnd(IDC_LIST_FL);
+		const auto hwndList = GetItemHwnd(IDC_LIST_FL);
 		int nItem = ListView_GetNextItem(hwndList, -1, LVNI_ALL | LVNI_SELECTED);
 		if( nItem != -1 ){
 			LVITEM item;
@@ -4839,7 +4632,7 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 			if( pCDocLine ){
 				CBookmarkSetter cBookmark(pCDocLine);
 				cBookmark.SetBookmark(false);
-				GetEditWnd().Views_Redraw();
+				m_frame->Views_Redraw();
 			}
 		}
 		pcEditView->GetCommander().HandleCommand(nFuncCode, true, SHOW_RELOAD, 0, 0, 0);
@@ -4848,94 +4641,70 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 		pcEditView->GetCommander().HandleCommand(nFuncCode, true, SHOW_RELOAD, 0, 0, 0);
 	}
 	else if( nId == 300 || nId == 301 ){	// ドッキング配置の継承方法
-		ProfDockSet() = nId - 300;
+		CommonSet().UsePerTypeDocking(nId == 301);
 		ChangeLayout( OUTLINE_LAYOUT_FOREGROUND );	// 自分自身への強制変更
-		if( ProfDockSync() ){
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );	// 他ウィンドウにドッキング配置変更を通知する
+		if( CommonSet().SyncsDocking() ){
+			PostDockingChange();	// 他ウィンドウにドッキング配置変更を通知する
 		}
 	}
 	else if( nId == 305 ){	// 設定コピー
 		if( IDOK == ::MYMESSAGEBOX( hwndEdit,
 						MB_OKCANCEL | MB_ICONINFORMATION, GSTR_APPNAME,
 						LS(STR_DLGFNCLST_UNIFY) ) ){
-			CommonSet().m_bOutlineDockDisp = GetHwnd()? TRUE: FALSE;
-			CommonSet().m_eOutlineDockSide = GetDockSide();
-			if( GetHwnd() ){
+			OutlineDockEditor shared(CommonSet());
+			shared.Place(GetHwnd() ? TRUE : FALSE, GetDockSide());
+			if (GetHwnd()) {
 				RECT rc;
-				GetWindowRect( GetHwnd(), &rc );
-				switch( GetDockSide() ){	// 現在のドッキングモード
-					case DOCKSIDE_LEFT:		CommonSet().m_cxOutlineDockLeft = rc.right - rc.left;	break;
-					case DOCKSIDE_TOP:		CommonSet().m_cyOutlineDockTop = rc.bottom - rc.top;	break;
-					case DOCKSIDE_RIGHT:	CommonSet().m_cxOutlineDockRight = rc.right - rc.left;	break;
-					case DOCKSIDE_BOTTOM:	CommonSet().m_cyOutlineDockBottom = rc.bottom - rc.top;	break;
-					default:
-						break;
-				}
+				GetWindowRect(GetHwnd(), &rc);
+				shared.Resize(GetDockSide(), rc.right - rc.left, rc.bottom - rc.top);
 			}
-			STypeConfig* type = new STypeConfig();
-			for( int i = 0; i < GetDllShareData().m_nTypesCount; i++ ){
-				CDocTypeManager().GetTypeConfig( CTypeConfig(i), *type );
-				type->m_bOutlineDockDisp = CommonSet().m_bOutlineDockDisp;
-				type->m_eOutlineDockSide = CommonSet().m_eOutlineDockSide;
-				type->m_cxOutlineDockLeft = CommonSet().m_cxOutlineDockLeft;
-				type->m_cyOutlineDockTop = CommonSet().m_cyOutlineDockTop;
-				type->m_cxOutlineDockRight = CommonSet().m_cxOutlineDockRight;
-				type->m_cyOutlineDockBottom = CommonSet().m_cyOutlineDockBottom;
-				CDocTypeManager().SetTypeConfig( CTypeConfig(i), *type );
+			auto type = std::make_unique<STypeConfig>();
+			const auto settings = legacy::shareddata::OpenSharedDataCapabilities(*m_pShareData).Settings();
+			const int count = std::min(settings.Snapshot().TypeCount(), static_cast<int>(MAX_TYPES));
+			CDocTypeManager manager;
+			for( int i = 0; i < count; i++ ){
+				if( !manager.GetTypeConfig( CTypeConfig(i), *type ) ) continue;
+				OutlineDockEditor(*type).CopyFrom(shared);
+				manager.SetTypeConfig( CTypeConfig(i), *type );
 			}
-			delete type;
 			ChangeLayout( OUTLINE_LAYOUT_FOREGROUND );	// 自分自身への強制変更
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );	// 他ウィンドウにドッキング配置変更を通知する
+			PostDockingChange();	// 他ウィンドウにドッキング配置変更を通知する
 		}
 	}
 	else if( nId == 200 ){	// ドッキング配置の同期をとる
-		ProfDockSync() = !ProfDockSync();
+		CommonSet().ToggleDockSync();
 		ChangeLayout( OUTLINE_LAYOUT_FOREGROUND );	// 自分自身への強制変更
-		if( ProfDockSync() ){
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );	// 他ウィンドウにドッキング配置変更を通知する
+		if( CommonSet().SyncsDocking() ){
+			PostDockingChange();	// 他ウィンドウにドッキング配置変更を通知する
 		}
 	}
 	else if( nId >= 100 - 1 ){	// ドッキングモード （※ DOCKSIDE_UNDOCKABLE は -1 です） */
-		int* pnWidth = nullptr;
-		int* pnHeight = nullptr;
 		RECT rc;
 		GetDockSpaceRect( &rc );
 		eDockSide = EDockSide(nId - 100);	// 新しいドッキングモード
-		bool bType = (ProfDockSet() != 0);
+		bool bType = (CommonSet().DockProfile() != 0);
 		if( bType ){
 			CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
 		}
-		if( eDockSide > DOCKSIDE_FLOAT ){
-			switch( eDockSide ){
-			case DOCKSIDE_LEFT:		pnWidth = &ProfDockLeft();		break;
-			case DOCKSIDE_TOP:		pnHeight = &ProfDockTop();		break;
-			case DOCKSIDE_RIGHT:	pnWidth = &ProfDockRight();		break;
-			case DOCKSIDE_BOTTOM:	pnHeight = &ProfDockBottom();	break;
-			default:
-				break;
-			}
-			if( eDockSide == DOCKSIDE_LEFT || eDockSide == DOCKSIDE_RIGHT ){
-				if( *pnWidth == 0 )	// 初回
-					*pnWidth = (rc.right - rc.left) / 3;
-				if( *pnWidth > rc.right - rc.left - DOCK_MIN_SIZE ) *pnWidth = rc.right - rc.left - DOCK_MIN_SIZE;
-				if( *pnWidth < DOCK_MIN_SIZE ) *pnWidth = DOCK_MIN_SIZE;
-			}else{
-				if( *pnHeight == 0 )	// 初回
-					*pnHeight = (rc.bottom - rc.top) / 3;
-				if( *pnHeight > rc.bottom - rc.top - DOCK_MIN_SIZE ) *pnHeight = rc.bottom - rc.top - DOCK_MIN_SIZE;
-				if( *pnHeight < DOCK_MIN_SIZE ) *pnHeight = DOCK_MIN_SIZE;
-			}
+		auto dock = DockProfile();
+		if (eDockSide > DOCKSIDE_FLOAT) {
+			const bool horizontal = eDockSide == DOCKSIDE_LEFT || eDockSide == DOCKSIDE_RIGHT;
+			const int available = horizontal ? rc.right - rc.left : rc.bottom - rc.top;
+			int extent = dock.Extent(eDockSide);
+			if (!extent) extent = available / 3;
+			// Keep the minimum even when the available space is smaller than two panes.
+			if (extent > available - DOCK_MIN_SIZE) extent = available - DOCK_MIN_SIZE;
+			if (extent < DOCK_MIN_SIZE) extent = DOCK_MIN_SIZE;
+			dock.Resize(eDockSide, extent, extent);
 		}
 
-		// ドッキング配置変更
-		ProfDockDisp() = GetHwnd()? TRUE: FALSE;
-		ProfDockSide() = eDockSide;	// 新しいドッキングモードを適用
+		dock.Place(GetHwnd() ? TRUE : FALSE, eDockSide);
 		if( bType ){
 			SetTypeConfig(CTypeConfig(m_nDocType), m_type);
 		}
 		ChangeLayout( OUTLINE_LAYOUT_FOREGROUND );	// 自分自身への強制変更
-		if( ProfDockSync() ){
-			PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)hwndEdit );	// 他ウィンドウにドッキング配置変更を通知する
+		if( CommonSet().SyncsDocking() ){
+			PostDockingChange();	// 他ウィンドウにドッキング配置変更を通知する
 		}
 	}
 }
@@ -4945,14 +4714,14 @@ void CDlgFuncList::DoMenu( POINT pt, HWND hwndFrom )
 */
 void CDlgFuncList::Refresh( void )
 {
-	CEditWnd* pcEditWnd = &GetEditWnd();
+	if( !m_frame ) return;
 	BOOL bReloaded = ChangeLayout( OUTLINE_LAYOUT_FILECHANGED );	// 現在設定に従ってアウトライン画面を再配置する
-	if( !bReloaded && pcEditWnd->m_cDlgFuncList.GetHwnd() ){
+	if( !bReloaded && GetHwnd() ){
 		EOutlineType nOutlineType = GetOutlineTypeRedraw(m_nOutlineType);
-		pcEditWnd->GetActiveView().GetCommander().Command_FUNCLIST( SHOW_RELOAD, nOutlineType );	// 開く	※ HandleCommand(F_OUTLINE,...) だと印刷プレビュー状態で実行されないので Command_FUNCLIST()
+		m_frame->GetActiveView().GetCommander().Command_FUNCLIST( SHOW_RELOAD, nOutlineType );	// 開く	※ HandleCommand(F_OUTLINE,...) だと印刷プレビュー状態で実行されないので Command_FUNCLIST()
 	}
-	if( MyGetAncestor( ::GetForegroundWindow(), GA_ROOTOWNER2 ) == pcEditWnd->GetHwnd() )
-		::SetFocus( pcEditWnd->GetActiveView().GetHwnd() );	// フォーカスを戻す
+	if( MyGetAncestor( ::GetForegroundWindow(), GA_ROOTOWNER2 ) == m_frame->GetHwnd() )
+		::SetFocus( m_frame->GetActiveView().GetHwnd() );	// フォーカスを戻す
 }
 
 /** 現在の設定に応じて配置を変更する（できる限り再解析しない）
@@ -4966,25 +4735,27 @@ bool CDlgFuncList::ChangeLayout( int nId )
 {
 	// Workbench geometry and visibility are owned by CWorkbenchPanelHost.  Legacy
 	// outline notifications must never reserve editor space or move this child.
-	if( IsWorkbenchMode() ) return false;
+	if( IsWorkbenchMode() || !m_frame || !m_frame->GetDocument() ) return false;
 
-	struct SAutoSwitch
-	{
-		SAutoSwitch( bool* pbSwitch ): m_pbSwitch( pbSwitch ) { *m_pbSwitch = true; }
-		SAutoSwitch(const SAutoSwitch&) = delete;
-		SAutoSwitch& operator = (const SAutoSwitch&) = delete;
-		SAutoSwitch(SAutoSwitch&&) noexcept = delete;
-		SAutoSwitch& operator = (SAutoSwitch&&) noexcept = delete;
-		~SAutoSwitch() { *m_pbSwitch = false; }
-		bool* m_pbSwitch;
-	} SAutoSwitch( &m_bInChangeLayout );	// 処理中は m_bInChangeLayout フラグを ON にしておく
+	// Nested window messages must restore the outer relayout guard.
+	class LayoutGuard final {
+	public:
+		explicit LayoutGuard(bool& active) noexcept
+			: m_active(active), m_previous(std::exchange(active, true)) {}
+		~LayoutGuard() { m_active = m_previous; }
+		LayoutGuard(const LayoutGuard&) = delete;
+		LayoutGuard& operator=(const LayoutGuard&) = delete;
+	private:
+		bool& m_active;
+		const bool m_previous;
+	} guard(m_bInChangeLayout);
 
-	CEditDoc* pDoc = CEditDoc::GetInstance(0);	// 今は非表示かもしれないので (CEditView*)m_lParam は使えない
+	const auto* pDoc = m_frame->GetDocument();	// 非表示でもフレームが文書を所有する
 	m_nDocType = pDoc->m_cDocType.GetDocumentType().GetIndex();
 	CDocTypeManager().GetTypeConfig( CTypeConfig(m_nDocType), m_type );
 
-	BOOL bDockDisp = ProfDockDisp();
-	EDockSide eDockSideNew = ProfDockSide();
+	BOOL bDockDisp = DockProfile().Visible();
+	EDockSide eDockSideNew = DockProfile().Side();
 
 	if( !GetHwnd() ){	// 現在は非表示
 		if( bDockDisp ){	// 新設定は表示
@@ -4993,26 +4764,27 @@ bool CDlgFuncList::ChangeLayout( int nId )
 				if( nId == OUTLINE_LAYOUT_FILECHANGED ) return false;	// ファイル切替ではフローティングは開かない（従来互換）
 			}
 			// ※ 裏では一時的に Disable 化しておいて開く（タブモードでの不正な画面切り替え抑止）
-			CEditView* pcEditView = &GetEditWnd().GetActiveView();
-			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( GetEditWnd().GetHwnd(), FALSE );
+			CEditView* pcEditView = &m_frame->GetActiveView();
+			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( m_frame->GetHwnd(), FALSE );
 			if( m_nOutlineType == OUTLINE_DEFAULT ){
-				bool bType = (ProfDockSet() != 0);
+				bool bType = (CommonSet().DockProfile() != 0);
 				if( bType ){
-					m_nOutlineType = m_type.m_nDockOutline;
+					m_nOutlineType = m_type.Outline().DockedMode();
 					SetTypeConfig( CTypeConfig(m_nDocType), m_type );
 				}else{
-					m_nOutlineType = CommonSet().m_nDockOutline;
+					m_nOutlineType = CommonSet().DockedMode();
 				}
 			}
 			EOutlineType nOutlineType = GetOutlineTypeRedraw(m_nOutlineType);	// ブックマークかアウトライン解析かは最後に開いていた時の状態を引き継ぐ（初期状態はアウトライン解析）
 			pcEditView->GetCommander().Command_FUNCLIST( SHOW_NORMAL, nOutlineType );	// 開く	※ HandleCommand(F_OUTLINE,...) だと印刷プレビュー状態で実行されないので Command_FUNCLIST()
-			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( GetEditWnd().GetHwnd(), TRUE );
+			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( m_frame->GetHwnd(), TRUE );
 			return true;	// 解析した
 		}
 	}else{	// 現在は表示
 		EDockSide eDockSideOld = GetDockSide();
 
-		CEditView* pcEditView = (CEditView*)m_lParam;
+		CEditView* pcEditView = BoundView();
+		if( !pcEditView ) return false;
 		if( !bDockDisp ){	// 新設定は非表示
 			if( eDockSideOld <= DOCKSIDE_FLOAT ){	// 現在はフローティング
 				if( nId == OUTLINE_LAYOUT_BACKGROUND ) return false;	// 裏ではフローティングは閉じない（従来互換）
@@ -5031,19 +4803,19 @@ bool CDlgFuncList::ChangeLayout( int nId )
 				if( nId == OUTLINE_LAYOUT_FILECHANGED ) return false;	// ファイル切替ではフローティングは開かない（従来互換）
 			}
 			// ※ 裏では一時的に Disable 化しておいて開く（タブモードでの不正な画面切り替え抑止）
-			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( GetEditWnd().GetHwnd(), FALSE );
+			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( m_frame->GetHwnd(), FALSE );
 			if( m_nOutlineType == OUTLINE_DEFAULT ){
-				bool bType = (ProfDockSet() != 0);
+				bool bType = (CommonSet().DockProfile() != 0);
 				if( bType ){
-					m_nOutlineType = m_type.m_nDockOutline;
+					m_nOutlineType = m_type.Outline().DockedMode();
 					SetTypeConfig( CTypeConfig(m_nDocType), m_type );
 				}else{
-					m_nOutlineType = CommonSet().m_nDockOutline;
+					m_nOutlineType = CommonSet().DockedMode();
 				}
 			}
 			EOutlineType nOutlineType = GetOutlineTypeRedraw(m_nOutlineType);
 			pcEditView->GetCommander().Command_FUNCLIST( SHOW_NORMAL, nOutlineType );	// 開く	※ HandleCommand(F_OUTLINE,...) だと印刷プレビュー状態で実行されないので Command_FUNCLIST()
-			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( GetEditWnd().GetHwnd(), TRUE );
+			if( nId == OUTLINE_LAYOUT_BACKGROUND ) ::EnableWindow( m_frame->GetHwnd(), TRUE );
 			return true;	// 解析した
 		}
 
@@ -5063,10 +4835,10 @@ bool CDlgFuncList::ChangeLayout( int nId )
 		::OffsetRect( &rc, ptLT.x - rc.left, ptLT.y - rc.top );
 
 		switch( eDockSideNew ){
-		case DOCKSIDE_LEFT:		rc.right = rc.left + ProfDockLeft();	break;
-		case DOCKSIDE_TOP:		rc.bottom = rc.top + ProfDockTop();		break;
-		case DOCKSIDE_RIGHT:	rc.left = rc.right - ProfDockRight();	break;
-		case DOCKSIDE_BOTTOM:	rc.top = rc.bottom - ProfDockBottom();	break;
+		case DOCKSIDE_LEFT:		rc.right = rc.left + DockProfile().Extent(DOCKSIDE_LEFT);	break;
+		case DOCKSIDE_TOP:		rc.bottom = rc.top + DockProfile().Extent(DOCKSIDE_TOP);		break;
+		case DOCKSIDE_RIGHT:	rc.left = rc.right - DockProfile().Extent(DOCKSIDE_RIGHT);	break;
+		case DOCKSIDE_BOTTOM:	rc.top = rc.bottom - DockProfile().Extent(DOCKSIDE_BOTTOM);	break;
 		default:
 			break;
 		}
@@ -5088,38 +4860,16 @@ bool CDlgFuncList::ChangeLayout( int nId )
 		::SetWindowPos( GetHwnd(), nullptr,
 			rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
 			SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOACTIVATE | ((eDockSideOld == eDockSideNew)? 0: SWP_FRAMECHANGED) );	// SWP_FRAMECHANGED 指定で WM_NCCALCSIZE（非クライアント領域の再計算）に誘導する
-		GetEditWnd().EndLayoutBars( m_bEditWndReady );
+		m_frame->EndLayoutBars( m_bEditWndReady );
 	}
 	return false;
 }
 
-/** アウトライン通知(MYWM_OUTLINE_NOTIFY)処理
-
-	wParam: 通知種別
-	lParam: 種別毎のパラメータ
-
-	@date 2010.06.07 ryoji 新規作成
-*/
-void CDlgFuncList::OnOutlineNotify( WPARAM wParam, LPARAM lParam )
+//! The frame identifies the sender, including when the dialog has just closed.
+void CDlgFuncList::PostDockingChange()
 {
-	switch( wParam ){
-	case 0:	// 設定変更通知（ドッキングモード or サイズ）, lParam: 通知元の HWND
-		if( (HWND)lParam == GetEditWnd().GetHwnd() )
-			return;	// 自分からの通知は無視
-		ChangeLayout( OUTLINE_LAYOUT_BACKGROUND );	// アウトライン画面を再配置
-		break;
-	default:
-		break;
-	}
-	return;
-}
-
-/** 他ウィンドウにアウトライン通知をポストする
-	@date 2010.06.10 ryoji 新規作成
-*/
-BOOL CDlgFuncList::PostOutlineNotifyToAllEditors( WPARAM wParam, LPARAM lParam )
-{
-	return CAppNodeGroupHandle(0).PostMessageToAllEditors( MYWM_OUTLINE_NOTIFY, (WPARAM)wParam, (LPARAM)lParam, GetHwnd() );
+	CAppNodeGroupHandle(0).PostMessageToAllEditors(
+		MYWM_OUTLINE_NOTIFY, 0, cxx::WindowMessage::ToLong(m_frame->GetHwnd()), GetHwnd());
 }
 
 void CDlgFuncList::SetTypeConfig( CTypeConfig docType, const STypeConfig& type )
@@ -5130,28 +4880,24 @@ void CDlgFuncList::SetTypeConfig( CTypeConfig docType, const STypeConfig& type )
 /** コンテキストメニュー処理
 	@date 2010.06.07 ryoji 新規作成
 */
-BOOL CDlgFuncList::OnContextMenu( WPARAM wParam, LPARAM lParam )
+BOOL CDlgFuncList::OnContextMenu(cxx::WindowMessage::Handle hwndFrom, POINT pt)
 {
 	// キャプションかリスト／ツリー上ならメニューを表示する
-	HWND hwndFrom = (HWND)wParam;
-	if( ::SendMessage( GetHwnd(), WM_NCHITTEST, 0, lParam ) == HTCAPTION
+	if( ::SendMessage( GetHwnd(), WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y) ) == HTCAPTION
 			|| hwndFrom == GetItemHwnd( IDC_LIST_FL )
 			|| hwndFrom == GetItemHwnd( IDC_TREE_FL )
 	){
-		POINT pt;
-		pt.x = MAKEPOINTS(lParam).x;
-		pt.y = MAKEPOINTS(lParam).y;
 		if( pt.x == -1 && pt.y == -1 ){	// キーボード（メニューキー や Shift F10）からの呼び出し
 			RECT rc;
 			::GetWindowRect( hwndFrom, &rc );
 			pt.x = rc.left;
 			pt.y = rc.top;
 		}
-		DoMenu( pt, hwndFrom );
+		DoMenu(pt, hwndFrom == GetHwnd());
 		return TRUE;
 	}
 
-	return CDialog::OnContextMenu( wParam, lParam );	// その他のコントロール上ではポップアップヘルプを表示する
+	return CDialog::OnContextMenu(hwndFrom, pt);	// その他のコントロール上ではポップアップヘルプを表示する
 }
 
 /** タイトルバーのドラッグ＆ドロップでドッキング配置する際の移動先矩形を求める
@@ -5185,10 +4931,10 @@ EDockSide CDlgFuncList::GetDropRect( POINT ptDrag, POINT ptDrop, LPRECT pRect, b
 	RECT rcDock;
 	GetDockSpaceRect( &rcDock );
 	if( !bForceFloat && ::PtInRect( &rcDock, ptDrop ) ){
-		int cxLeft		= CDockStretch::GetIdealStretch( ProfDockLeft(), rcDock.right - rcDock.left );
-		int cyTop		= CDockStretch::GetIdealStretch( ProfDockTop(), rcDock.bottom - rcDock.top );
-		int cxRight		= CDockStretch::GetIdealStretch( ProfDockRight(), rcDock.right - rcDock.left );
-		int cyBottom	= CDockStretch::GetIdealStretch( ProfDockBottom(), rcDock.bottom - rcDock.top );
+		int cxLeft		= CDockStretch::GetIdealStretch( DockProfile().Extent(DOCKSIDE_LEFT), rcDock.right - rcDock.left );
+		int cyTop		= CDockStretch::GetIdealStretch( DockProfile().Extent(DOCKSIDE_TOP), rcDock.bottom - rcDock.top );
+		int cxRight		= CDockStretch::GetIdealStretch( DockProfile().Extent(DOCKSIDE_RIGHT), rcDock.right - rcDock.left );
+		int cyBottom	= CDockStretch::GetIdealStretch( DockProfile().Extent(DOCKSIDE_BOTTOM), rcDock.bottom - rcDock.top );
 
 		int nDock = ::GetSystemMetrics( SM_CXCURSOR );
 		if( ptDrop.x - rcDock.left < nDock ){
@@ -5218,44 +4964,34 @@ EDockSide CDlgFuncList::GetDropRect( POINT ptDrag, POINT ptDrop, LPRECT pRect, b
 		::OffsetRect( &rcWnd, ptDrop.x - ptDrag.x, ptDrop.y - ptDrag.y );
 		*pRect = rcWnd;
 	}else{	// ドッキング → フローティング
-		int cx, cy;
+		const int captionHeight = ::GetSystemMetrics( SM_CYCAPTION );
 		RECT rcFloat;
 		rcFloat.left = 0;
 		rcFloat.top = 0;
-		if( m_pShareData->m_Common.m_sOutline.m_bRememberOutlineWindowPos
-				&& m_pShareData->m_Common.m_sOutline.m_widthOutlineWindow	// 初期値だと 0 になっている
-				&& m_pShareData->m_Common.m_sOutline.m_heightOutlineWindow	// 初期値だと 0 になっている
+		if( CommonSet().RemembersFloatingWindow()
+				&& CommonSet().FloatingWidth()	// 初期値だと 0 になっている
+				&& CommonSet().FloatingHeight()	// 初期値だと 0 になっている
 		){
 			// 記憶しているサイズ
-			rcFloat.right = m_pShareData->m_Common.m_sOutline.m_widthOutlineWindow;
-			rcFloat.bottom = m_pShareData->m_Common.m_sOutline.m_heightOutlineWindow;
-			cx = ::GetSystemMetrics( SM_CXMIN );
-			cy = ::GetSystemMetrics( SM_CYMIN );
+			rcFloat.right = CommonSet().FloatingWidth();
+			rcFloat.bottom = CommonSet().FloatingHeight();
+			const int cx = ::GetSystemMetrics( SM_CXMIN );
+			const int cy = ::GetSystemMetrics( SM_CYMIN );
 			if( rcFloat.right < cx ) rcFloat.right = cx;
 			if( rcFloat.bottom < cy ) rcFloat.bottom = cy;
 		}
 		else{
-			HINSTANCE hInstance2 = CSelectLang::getLangRsrcInstance();
-			if ( m_lastRcInstance != hInstance2 ) {
-				HRSRC hResInfo = ::FindResource( hInstance2, MAKEINTRESOURCE(IDD_FUNCLIST), RT_DIALOG );
-				if( !hResInfo ) return eDockSide;
-				HGLOBAL hResData = ::LoadResource( hInstance2, hResInfo );
-				if( !hResData ) return eDockSide;
-				m_pDlgTemplate = (LPDLGTEMPLATE)::LockResource( hResData );
-				if( !m_pDlgTemplate ) return eDockSide;
-				m_dwDlgTmpSize = ::SizeofResource( hInstance2, hResInfo );
-				// 言語切り替えでリソースがアンロードされていないか確認するためインスタンスを記憶する
-				m_lastRcInstance = hInstance2;
-			}
-			// デフォルトのサイズ（ダイアログテンプレートで決まるサイズ）
-			rcFloat.right = m_pDlgTemplate->cx;
-			rcFloat.bottom = m_pDlgTemplate->cy;
+			const auto source = OutlineDialogResource();
+			if( source.empty() ) return eDockSide;
+			DLGTEMPLATE layout{};
+			std::memcpy(&layout, source.data(), sizeof(layout));
+			rcFloat.right = layout.cx;
+			rcFloat.bottom = layout.cy;
 			::MapDialogRect( GetHwnd(), &rcFloat );
 			rcFloat.right += ::GetSystemMetrics( SM_CXDLGFRAME ) * 2;	// ※ Create 時のスタイル変更でサイズ変更不可からサイズ変更可能にしている
-			rcFloat.bottom += ::GetSystemMetrics( SM_CYCAPTION ) + ::GetSystemMetrics( SM_CYDLGFRAME ) * 2;
+			rcFloat.bottom += captionHeight + ::GetSystemMetrics( SM_CYDLGFRAME ) * 2;
 		}
-		cy = ::GetSystemMetrics( SM_CYCAPTION );
-		::OffsetRect( &rcFloat, ptDrop.x - cy * 2, ptDrop.y - cy / 2 );
+		::OffsetRect( &rcFloat, ptDrop.x - captionHeight * 2, ptDrop.y - captionHeight / 2 );
 		*pRect = rcFloat;
 	}
 
@@ -5333,20 +5069,13 @@ BOOL CDlgFuncList::Track( POINT ptDrag )
 				EDockSide eDockSide = GetDropRect( ptDrag, pt, &rc, ApiWrap::GetKeyState_Control() );
 				CGraphics::DrawDropRect( nullptr, sizeClear, &rcDragLast, sizeLast );
 
-				bool bType = (ProfDockSet() != 0);
+				bool bType = (CommonSet().DockProfile() != 0);
 				if( bType ){
 					CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
 				}
-				ProfDockDisp() = GetHwnd()? TRUE: FALSE;
-				ProfDockSide() = eDockSide;	// 新しいドッキングモードを適用
-				switch( eDockSide ){
-				case DOCKSIDE_LEFT:		ProfDockLeft() = rc.right - rc.left;	break;
-				case DOCKSIDE_TOP:		ProfDockTop() = rc.bottom - rc.top;		break;
-				case DOCKSIDE_RIGHT:	ProfDockRight() = rc.right - rc.left;	break;
-				case DOCKSIDE_BOTTOM:	ProfDockBottom() = rc.bottom - rc.top;	break;
-				default:
-					break;
-				}
+				auto dock = DockProfile();
+				dock.Place(GetHwnd() ? TRUE : FALSE, eDockSide);
+				dock.Resize(eDockSide, rc.right - rc.left, rc.bottom - rc.top);
 				if( bType ){
 					SetTypeConfig(CTypeConfig(m_nDocType), m_type);
 				}
@@ -5354,8 +5083,8 @@ BOOL CDlgFuncList::Track( POINT ptDrag )
 				if( !IsDocking() ){
 					::MoveWindow( GetHwnd(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, TRUE );
 				}
-				if( ProfDockSync() ){
-					PostOutlineNotifyToAllEditors( (WPARAM)0, (LPARAM)GetEditWnd().GetHwnd() );	// 他ウィンドウにドッキング配置変更を通知する
+				if( CommonSet().SyncsDocking() ){
+					PostDockingChange();	// 他ウィンドウにドッキング配置変更を通知する
 				}
 				return TRUE;
 			}
@@ -5413,18 +5142,19 @@ BOOL CDlgFuncList::Track( POINT ptDrag )
 }
 void CDlgFuncList::LoadFileTreeSetting( CFileTreeSetting& data, SFilePath& IniDirPath )
 {
+	data.m_docType = m_nDocType;
 	const SFileTree* pFileTree;
-	if( ProfDockSet() == 0 ){
-		pFileTree = &(CommonSet().m_sFileTree);
+	if( CommonSet().DockProfile() == 0 ){
+		pFileTree = &(CommonSet().FileTree());
 		data.m_eFileTreeSettingOrgType = EFileTreeSettingFrom_Common;
 	}else{
 		CDocTypeManager().GetTypeConfig(CTypeConfig(m_nDocType), m_type);
-		pFileTree = &(TypeSet().m_sFileTree);
+		pFileTree = &(TypeSet().Outline().FileTree());
 		data.m_eFileTreeSettingOrgType = EFileTreeSettingFrom_Type;
 	}
 	data.m_eFileTreeSettingLoadType = data.m_eFileTreeSettingOrgType;
-	data.m_bProject = pFileTree->m_bProject;
-	data.m_szDefaultProjectIni = pFileTree->m_szProjectIni;
+	data.m_bProject = pFileTree->UsesProject();
+	data.m_szDefaultProjectIni = pFileTree->ProjectIni();
 	data.m_szLoadProjectIni = L"";
 	if( data.m_bProject ){
 		// 各フォルダーのプロジェクトファイル読み込み
@@ -5437,7 +5167,7 @@ void CDlgFuncList::LoadFileTreeSetting( CFileTreeSetting& data, SFilePath& IniDi
 			cProfile.SetReadingMode();
 			std::wstring strIniFileName;
 			strIniFileName += szPath;
-			strIniFileName += CommonSet().m_sFileTreeDefIniName;
+			strIniFileName += CommonSet().DefaultFileTreeIni();
 			if( cProfile.ReadProfile(strIniFileName.c_str()) ){
 				CImpExpFileTree::IO_FileTreeIni(cProfile, data.m_aItems);
 				data.m_eFileTreeSettingLoadType = EFileTreeSettingFrom_File;
@@ -5452,17 +5182,17 @@ void CDlgFuncList::LoadFileTreeSetting( CFileTreeSetting& data, SFilePath& IniDi
 	if( data.m_szLoadProjectIni[0] == L'\0' ){
 		// デフォルトプロジェクトファイル読み込み
 		bool bReadIni = false;
-		if( pFileTree->m_szProjectIni[0] != L'\0' ){
+		if( pFileTree->ProjectIni()[0] != L'\0' ){
 			CDataProfile cProfile;
 			cProfile.SetReadingMode();
 			const WCHAR* pszIniFileName;
 			WCHAR szDir[_MAX_PATH * 2];
-			if( _IS_REL_PATH( pFileTree->m_szProjectIni ) ){
+			if( _IS_REL_PATH( pFileTree->ProjectIni() ) ){
 				// sakura.iniからの相対パス
-				GetInidirOrExedir( szDir, pFileTree->m_szProjectIni );
+				GetInidirOrExedir( szDir, pFileTree->ProjectIni() );
 				pszIniFileName = szDir;
 			}else{
-				pszIniFileName = pFileTree->m_szProjectIni;
+				pszIniFileName = pFileTree->ProjectIni();
 			}
 			if( cProfile.ReadProfile(pszIniFileName) ){
 				CImpExpFileTree::IO_FileTreeIni(cProfile, data.m_aItems);
@@ -5473,10 +5203,8 @@ void CDlgFuncList::LoadFileTreeSetting( CFileTreeSetting& data, SFilePath& IniDi
 		if( !bReadIni ){
 			// 共通設定orタイプ別設定から読み込み
 			//m_fileTreeSetting = *pFileTree;
-			data.m_aItems.resize( pFileTree->m_nItemCount );
-			for( int i = 0; i < pFileTree->m_nItemCount; i++ ){
-				data.m_aItems[i] = pFileTree->m_aItems[i];
-			}
+			const auto items = pFileTree->Items();
+			data.m_aItems.assign(items.begin(), items.end());
 		}
 	}
 }
@@ -5518,18 +5246,9 @@ void CDlgFuncList::NotifyDocModification()
 {
 	// もう最新ではなくなりました
 	m_bFuncInfoArrIsUpToDate = false;
-	ObserveWorkbenchDocument( reinterpret_cast<CEditView*>(m_lParam) );
+	ObserveWorkbenchDocument( BoundView() );
 	CancelWorkbenchApply();
-	if( m_workbenchDocumentVersion.IsValid() ){
-		if( m_workbenchDocumentVersion.version != std::numeric_limits<std::uint64_t>::max() ){
-			++m_workbenchDocumentVersion.version;
-		}else if( m_workbenchNextDocumentIdentity != std::numeric_limits<std::uint64_t>::max() ){
-			m_workbenchDocumentVersion.identity = ++m_workbenchNextDocumentIdentity;
-			m_workbenchDocumentVersion.version = 0;
-		}else{
-			m_workbenchDocumentVersion = {};
-		}
-	}
+	m_workbenchDocumentVersion = m_workbenchDocumentVersion.Edited(m_workbenchNextDocumentIdentity);
 	if( RefreshesWorkbenchEdits() ) {
 		if( m_workbenchParser != nullptr ) {
 			(void)m_workbenchParser->CancelObsolete(m_workbenchDocumentVersion);
@@ -5543,12 +5262,11 @@ void CDlgFuncList::NotifyDocModification()
 			m_workbenchDocumentVersion,
 			[this](std::uint64_t timerToken) {
 				const UINT_PTR timerId = WorkbenchRefreshTimerId(timerToken);
-				return timerId != 0 && ::SetTimer(GetHwnd(), timerId,
-					kWorkbenchRefreshDebounceMs, nullptr) != 0;
+				return timerId != 0 && m_refreshTimer.Arm(GetHwnd(), timerId, kWorkbenchRefreshDebounceMs);
 			},
 			[this](std::uint64_t timerToken) {
 				const UINT_PTR timerId = WorkbenchRefreshTimerId(timerToken);
-				if( GetHwnd() != nullptr && timerId != 0 ) ::KillTimer(GetHwnd(), timerId);
+				if( m_refreshTimer.Matches(timerId) ) m_refreshTimer.Stop();
 			},
 			[this] {
 				// Timer allocation failure falls back to one immediate latest-version
@@ -5576,27 +5294,22 @@ void CDlgFuncList::NotifyDocModification()
 void CDlgFuncList::SetItemSelection( int nFuncInfoIndex, bool bAllowExpand )
 {
 	if( IsWorkbenchMode() && !HasCurrentWorkbenchModel() ) return;
-	if( m_nViewType == VIEWTYPE_TREE ){
-		HWND hwndTree = GetItemHwnd( IDC_TREE_FL );
-		SetItemSelectionForTreeView( hwndTree, nFuncInfoIndex, bAllowExpand );
-	}else if( m_nViewType == VIEWTYPE_LIST ){
-		HWND hwndList = GetItemHwnd( IDC_LIST_FL );
-		SetItemSelectionForListView( hwndList, nFuncInfoIndex );
-	}else{
-		;
+	if (m_nViewType == VIEWTYPE_TREE) {
+		SetItemSelectionForTreeView(nFuncInfoIndex, bAllowExpand);
+	} else if (m_nViewType == VIEWTYPE_LIST) {
+		SetItemSelectionForListView(nFuncInfoIndex);
 	}
-
-	return;
 }
 
 /*!
 	ツリービュー上のアイテムを選択または選択解除
-	@param[in]	hwndTree		対象とするツリービューのハンドル
 	@param[in]	nFuncInfoIndex	選択対象とする関数情報配列のインデックス(-1の場合は選択解除)
 	@param[in]	bAllowExpand	選択対象を含むノードを展開するかどうか
 */
-void CDlgFuncList::SetItemSelectionForTreeView( HWND hwndTree, int nFuncInfoIndex, bool bAllowExpand )
+void CDlgFuncList::SetItemSelectionForTreeView(int nFuncInfoIndex, bool bAllowExpand)
 {
+	const auto hwndTree = GetItemHwnd(IDC_TREE_FL);
+	if (!hwndTree) return;
 	if( nFuncInfoIndex == -1 ){
 		TreeView_SelectItem( hwndTree, nullptr );
 		return;
@@ -5619,7 +5332,7 @@ void CDlgFuncList::SetItemSelectionForTreeView( HWND hwndTree, int nFuncInfoInde
 				TVITEM tvItem = {};
 				tvItem.mask = TVIF_HANDLE | TVIF_PARAM;
 				tvItem.hItem = htiCurrent;
-				TreeView_GetItem( hwndTree, &tvItem );
+				if (!TreeView_GetItem(hwndTree, &tvItem)) continue;
 				if( nFuncInfoIndex == TreeDummylParamToFuncInfoIndex( m_vecDummylParams, tvItem.lParam ) ){
 					// 発見
 					htiFound = htiCurrent;
@@ -5658,11 +5371,12 @@ void CDlgFuncList::SetItemSelectionForTreeView( HWND hwndTree, int nFuncInfoInde
 
 /*!
 	リストビュー上のアイテムを選択または選択解除
-	@param[in]	hwndList		対象とするリストビューのハンドル
 	@param[in]	nFuncInfoIndex	選択対象とする関数情報配列のインデックス(-1の場合は選択解除)
 */
-void CDlgFuncList::SetItemSelectionForListView( HWND hwndList, int nFuncInfoIndex )
+void CDlgFuncList::SetItemSelectionForListView(int nFuncInfoIndex)
 {
+	const auto hwndList = GetItemHwnd(IDC_LIST_FL);
+	if (!hwndList) return;
 	if( nFuncInfoIndex == -1 ){
 		ListView_SetItemState( hwndList, nFuncInfoIndex, 0, LVIS_SELECTED | LVIS_FOCUSED );
 		return;
@@ -5674,7 +5388,7 @@ void CDlgFuncList::SetItemSelectionForListView( HWND hwndList, int nFuncInfoInde
 		lvItem.mask = LVIF_PARAM;
 		lvItem.iItem = i;
 		lvItem.iSubItem = 0;
-		ListView_GetItem( hwndList, &lvItem );
+		if (!ListView_GetItem(hwndList, &lvItem)) continue;
 		if( lvItem.lParam == nFuncInfoIndex ){
 			ListView_SetItemState( hwndList, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED );
 			ListView_EnsureVisible( hwndList, i, FALSE );
@@ -5737,8 +5451,8 @@ bool CDlgFuncList::GetFuncInfoIndex( [[maybe_unused]] CLayoutInt nCurLine, [[may
 	for( i = 0; i < m_pcFuncInfoArr->GetNum(); ++i ){
 		pcFuncInfo = m_pcFuncInfoArr->GetAt( i );
 
-		if( (pcFuncInfo->m_cmemFileName.GetStringPtr() && m_pcFuncInfoArr->m_szFilePath[0]) ){
-			if( 0 != wmemicmp( pcFuncInfo->m_cmemFileName.GetStringPtr(), m_pcFuncInfoArr->m_szFilePath.c_str() ) ){
+		if( (pcFuncInfo->m_cmemFileName.GetStringPtr() && m_pcFuncInfoArr->SourcePath()[0]) ){
+			if( 0 != wmemicmp( pcFuncInfo->m_cmemFileName.GetStringPtr(), m_pcFuncInfoArr->SourcePath() ) ){
 				continue;
 			}
 		}

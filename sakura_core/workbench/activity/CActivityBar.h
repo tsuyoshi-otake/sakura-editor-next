@@ -6,6 +6,8 @@
 */
 #pragma once
 
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/activity/ActivityBarModel.h"
 #include "workbench/WorkbenchLayout.h"
 #include "accessibility/CustomUiAutomationProvider.h"
@@ -29,11 +31,23 @@ using activity::ActivityBarOrientation;
 
 //! Localized labels for VS Code's Activity Bar position submenu.
 //! Hidden is intentionally absent from both the data and the native menu.
-struct ActivityBarLocationMenuLabels {
-	std::wstring submenu = L"Activity Bar Position";
-	std::wstring defaultLocation = L"Default";
-	std::wstring top = L"Top";
-	std::wstring bottom = L"Bottom";
+class ActivityBarLocationMenuLabels {
+public:
+	ActivityBarLocationMenuLabels(std::wstring submenu = L"Activity Bar Position", std::wstring defaultLocation = L"Default",
+		std::wstring top = L"Top", std::wstring bottom = L"Bottom")
+		: m_submenu(std::move(submenu)), m_defaultLocation(std::move(defaultLocation)),
+		  m_top(std::move(top)), m_bottom(std::move(bottom)) {}
+
+	[[nodiscard]] const std::wstring& Submenu() const noexcept { return m_submenu; }
+	[[nodiscard]] const std::wstring& DefaultLocation() const noexcept { return m_defaultLocation; }
+	[[nodiscard]] const std::wstring& Top() const noexcept { return m_top; }
+	[[nodiscard]] const std::wstring& Bottom() const noexcept { return m_bottom; }
+
+private:
+	std::wstring m_submenu;
+	std::wstring m_defaultLocation;
+	std::wstring m_top;
+	std::wstring m_bottom;
 };
 
 //! VS Code toggles the Primary Side Bar only from the default vertical Activity Bar.
@@ -58,23 +72,23 @@ enum class EActivityBarActiveIconClickBehavior : std::uint8_t {
 
 //! Caller-supplied colours. High contrast is explicit so callers can inject their system palette.
 struct ActivityBarPalette {
-	COLORREF background = RGB(24, 24, 24);
-	COLORREF hoverBackground = RGB(42, 42, 42);
-	COLORREF pressedBackground = RGB(57, 57, 57);
-	COLORREF selectedBackground = RGB(37, 37, 37);
-	COLORREF activeIndicator = RGB(0, 120, 212);
+	const COLORREF background = RGB(24, 24, 24);
+	const COLORREF hoverBackground = RGB(42, 42, 42);
+	const COLORREF pressedBackground = RGB(57, 57, 57);
+	const COLORREF selectedBackground = RGB(37, 37, 37);
+	const COLORREF activeIndicator = RGB(0, 120, 212);
 	//! Inactive glyphs are deliberately secondary; selection promotes only the active glyph.
-	COLORREF icon = RGB(170, 177, 188);
-	COLORREF activeIcon = RGB(232, 235, 240);
-	COLORREF disabledIcon = RGB(105, 105, 105);
-	COLORREF focusBorder = RGB(255, 255, 255);
+	const COLORREF icon = RGB(170, 177, 188);
+	const COLORREF activeIcon = RGB(232, 235, 240);
+	const COLORREF disabledIcon = RGB(105, 105, 105);
+	const COLORREF focusBorder = RGB(255, 255, 255);
 	//! VS Code `activityBar.border`: the Part edge against the Primary Side Bar
 	//! (or the editor when the Side Bar is hidden).
-	COLORREF border = RGB(0x45, 0x45, 0x45);
+	const COLORREF border = RGB(0x45, 0x45, 0x45);
 	//! VS Code `activityBarBadge.background` / `activityBarBadge.foreground`.
-	COLORREF badgeBackground = RGB(0x00, 0x7A, 0xCC);
-	COLORREF badgeForeground = RGB(0xFF, 0xFF, 0xFF);
-	bool highContrast = false;
+	const COLORREF badgeBackground = RGB(0x00, 0x7A, 0xCC);
+	const COLORREF badgeForeground = RGB(0xFF, 0xFF, 0xFF);
+	const bool highContrast = false;
 
 	[[nodiscard]] static ActivityBarPalette Dark() noexcept;
 	[[nodiscard]] static ActivityBarPalette Light() noexcept;
@@ -99,22 +113,26 @@ public:
 	using LocationRequestCallback = std::function<void(ActivityBarLocation location)>;
 
 	explicit CActivityBar(ToggleRequestCallback onToggleRequest = {});
-	~CActivityBar();
+	~CActivityBar() override;
 	CActivityBar(const CActivityBar&) = delete;
 	CActivityBar& operator=(const CActivityBar&) = delete;
 
 	//! Creates a WS_CHILD/WS_TABSTOP window below parent. The caller owns positioning through Layout().
-	[[nodiscard]] bool Create(HWND parent, HINSTANCE instance);
-	[[nodiscard]] bool Create(HWND parent, HINSTANCE instance, ToggleRequestCallback onToggleRequest);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, HINSTANCE instance);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, HINSTANCE instance, ToggleRequestCallback onToggleRequest);
 	//! Safe to call repeatedly, including after a parent has already destroyed the child.
 	void Destroy() noexcept;
 	void Layout(const RECT& bounds, unsigned int dpi);
-	void SetPalette(const ActivityBarPalette& palette) noexcept;
-	[[nodiscard]] const ActivityBarPalette& GetPalette() const noexcept { return m_palette; }
-	void SetToggleRequestCallback(ToggleRequestCallback callback) { m_onToggleRequest = std::move(callback); }
-	void SetGlobalActionCallback(GlobalActionCallback callback) { m_onGlobalAction = std::move(callback); }
-	void SetContainerDragCallback(ContainerDragCallback callback) { m_onContainerDrag = std::move(callback); }
-	void SetLocationRequestCallback(LocationRequestCallback callback) { m_onLocationRequest = std::move(callback); }
+	void SetPalette(ActivityBarPalette palette) noexcept;
+	[[nodiscard]] const ActivityBarPalette& GetPalette() const noexcept
+	{
+		static const auto fallback = ActivityBarPalette::Dark();
+		return m_palette ? *m_palette : fallback;
+	}
+	void SetToggleRequestCallback(ToggleRequestCallback callback);
+	void SetGlobalActionCallback(GlobalActionCallback callback);
+	void SetContainerDragCallback(ContainerDragCallback callback);
+	void SetLocationRequestCallback(LocationRequestCallback callback);
 	void SetLocationMenuLabels(ActivityBarLocationMenuLabels labels) { m_locationMenuLabels = std::move(labels); }
 	void SetLocation(ActivityBarLocation location) noexcept;
 	[[nodiscard]] ActivityBarLocation GetLocation() const noexcept { return m_location; }
@@ -147,7 +165,7 @@ public:
 	[[nodiscard]] int GetPreferredHeightPixels() const noexcept { return m_model.GetPreferredHeightPixels(); }
 	[[nodiscard]] int GetPreferredExtentPixels() const noexcept { return m_model.GetPreferredExtentPixels(); }
 	[[nodiscard]] unsigned int GetDpi() const noexcept { return m_model.GetDpi(); }
-	[[nodiscard]] HWND GetHwnd() const noexcept { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_window; }
 
 	// Provider-ready logical API. Bounds and state stay valid even before a window is created.
 	[[nodiscard]] std::size_t GetButtonCount() const noexcept { return m_model.GetButtonCount(); }
@@ -164,10 +182,10 @@ public:
 	[[nodiscard]] bool PreTranslate(MSG& message) noexcept { return PreTranslateMessage(message); }
 	void Close() noexcept { Destroy(); }
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
-	[[nodiscard]] HWND AccessibilityWindow() const noexcept override { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle AccessibilityWindow() const noexcept override { return m_window; }
 	[[nodiscard]] std::shared_ptr<accessibility::CustomUiAutomationLifetime> AccessibilityLifetime() const noexcept override { return m_accessibilityLifetime; }
 	[[nodiscard]] std::wstring AccessibilityName() const override { return L"Activity Bar"; }
 	[[nodiscard]] std::wstring AccessibilityAutomationId() const override { return L"Sakura.ActivityBar"; }
@@ -180,20 +198,18 @@ private:
 	[[nodiscard]] bool AccessibilityInvoke(int nodeId) noexcept override;
 	void AccessibilitySetFocus(int nodeId) noexcept override;
 
-	[[nodiscard]] LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+	[[nodiscard]] LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	void UpdateClientLayout(unsigned int dpi) noexcept;
 	void UpdateTooltipRects() noexcept;
-	void InvalidateIconFont() noexcept;
 	void EnsureIconFont() noexcept;
 	//! Draws a ViewContainer's activity indicator over its glyph.
 	void PaintBadge(HDC dc, const RECT& bounds, int number) noexcept;
 	void Paint() noexcept;
 	void Invalidate() const noexcept;
-	[[nodiscard]] bool InvokeRequest(std::string_view containerId) noexcept;
 	[[nodiscard]] bool InvokeGlobalAction(std::string_view actionId) noexcept;
 	[[nodiscard]] bool ShowLocationContextMenu(POINT screenPoint) noexcept;
 	[[nodiscard]] bool ShowOverflowMenu() noexcept;
-	[[nodiscard]] bool HandleNavigationKey(WPARAM key) noexcept;
+	[[nodiscard]] bool HandleNavigationKey(cxx::WindowMessage::Word key) noexcept;
 	void SetHoverFromPoint(POINT point) noexcept;
 	//! True once the pointer has left the system drag threshold while a button is held.
 	[[nodiscard]] bool BeginDragIfPastThreshold(POINT point) noexcept;
@@ -204,18 +220,18 @@ private:
 	void RebuildTooltips();
 
 	ActivityBarModel m_model;
-	ActivityBarPalette m_palette = ActivityBarPalette::Dark();
-	ToggleRequestCallback m_onToggleRequest;
-	GlobalActionCallback m_onGlobalAction;
-	ContainerDragCallback m_onContainerDrag;
-	LocationRequestCallback m_onLocationRequest;
+	std::optional<ActivityBarPalette> m_palette;
+	template<class Callback> class Request;
+	std::shared_ptr<Request<ToggleRequestCallback>> m_onToggleRequest;
+	std::shared_ptr<Request<GlobalActionCallback>> m_onGlobalAction;
+	std::shared_ptr<Request<ContainerDragCallback>> m_onContainerDrag;
+	std::shared_ptr<Request<LocationRequestCallback>> m_onLocationRequest;
 	ActivityBarLocationMenuLabels m_locationMenuLabels;
 	ActivityBarLocation m_location = ActivityBarLocation::Default;
-	HWND m_window = nullptr;
-	HWND m_tooltip = nullptr;
-	HFONT m_iconFont = nullptr;
-	int m_iconFontSizeDip = 0;
-	unsigned int m_iconFontDpi = 0;
+	cxx::WindowMessage::Handle m_window = nullptr;
+	cxx::WindowMessage::Handle m_tooltip = nullptr;
+	cxx::ResourceHolder<&::DeleteObject, HFONT> m_iconFont{ nullptr };
+	int m_iconFontPixels = 0;
 	//! ViewContainer id under the pressed pointer, empty while nothing is captured. It is a
 	//! copy rather than a view because the entry list can be replaced between messages.
 	std::string m_captureItem;

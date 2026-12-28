@@ -17,14 +17,13 @@ namespace workbench::scm {
 CGitHubRepositoryStatusService::CGitHubRepositoryStatusService(ChangedCallback changed)
 	: m_changed(std::move(changed))
 	, m_stop(::CreateEventW(nullptr, TRUE, FALSE, nullptr))
+	, m_worker([this] { Run(); })
 {
-	m_worker = std::thread([this] { Run(); });
 }
 
 CGitHubRepositoryStatusService::~CGitHubRepositoryStatusService()
 {
 	Shutdown();
-	if (m_stop != nullptr) ::CloseHandle(m_stop);
 }
 
 void CGitHubRepositoryStatusService::Shutdown() noexcept
@@ -46,7 +45,7 @@ void CGitHubRepositoryStatusService::SetWorkspaceRoot(std::wstring root)
 		std::lock_guard lock(m_mutex);
 		if (m_shutdown || root == m_root) return;
 		m_root = std::move(root);
-		if (m_status.repository.has_value()) changed = m_changed;
+		if (m_status.Repository().has_value()) changed = m_changed;
 		m_status = {};
 		StartProbeLocked();
 	}
@@ -56,9 +55,10 @@ void CGitHubRepositoryStatusService::SetWorkspaceRoot(std::wstring root)
 
 void CGitHubRepositoryStatusService::SetGitOutputSink(GitOutputSink sink)
 {
+	// Replacement and callback destruction are outside the probe lock.
+	auto next = std::make_shared<const GitOutputSink>(std::move(sink));
 	std::lock_guard lock(m_mutex);
-	if (m_shutdown) return;
-	m_outputSink = std::move(sink);
+	if (!m_shutdown) m_outputSink.swap(next);
 }
 
 void CGitHubRepositoryStatusService::Refresh()
@@ -75,7 +75,7 @@ void CGitHubRepositoryStatusService::Refresh()
 	m_wake.notify_all();
 }
 
-GitHubRepositoryStatus CGitHubRepositoryStatusService::Current() const
+GitHubRepositoryStatus CGitHubRepositoryStatusService::Current()
 {
 	std::lock_guard lock(m_mutex);
 	return m_status;
@@ -107,7 +107,7 @@ void CGitHubRepositoryStatusService::Run()
 	for (;;) {
 		std::wstring root;
 		std::uint64_t generation = 0;
-		GitOutputSink outputSink;
+		std::shared_ptr<const GitOutputSink> outputSink;
 		{
 			std::unique_lock lock(m_mutex);
 			m_wake.wait(lock, [this] { return m_shutdown || m_probePending; });
@@ -120,16 +120,17 @@ void CGitHubRepositoryStatusService::Run()
 			::ResetEvent(m_stop);
 		}
 
-		GitHubRepositoryStatus status;
-		status.repository = QueryGitHubRepositoryRef(root, m_stop, outputSink);
-		if (!status.repository) {
-			Publish(generation, status);
+		const GitOutputSink disabled;
+		auto repository = QueryGitHubRepositoryRef(root, m_stop, outputSink ? *outputSink : disabled);
+		if (!repository) {
+			Publish(generation, {});
 			continue;
 		}
-		// The name is known before gh answers, so show it immediately.
-		Publish(generation, status);
-		status.visibility = QueryGitHubRepositoryVisibility(*status.repository, root, m_stop);
-		Publish(generation, status);
+		// Show this exact repository before gh answers. A later result still
+		// has to pass the same generation check, even for identical names.
+		Publish(generation, { *repository });
+		const auto visibility = QueryGitHubRepositoryVisibility(*repository, root, m_stop);
+		Publish(generation, { std::move(*repository), visibility });
 	}
 }
 

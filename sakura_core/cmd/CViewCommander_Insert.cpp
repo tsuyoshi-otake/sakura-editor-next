@@ -31,7 +31,7 @@ void CViewCommander::Command_INS_DATE( void )
 	CFormatManager().MyGetDateFormat( systime, szText, int(std::size(szText)) - 1 );
 
 	// テキストを貼り付け ver1
-	Command_INSTEXT( true, szText, CLogicInt(-1), TRUE );
+	Command_INSTEXT(true, { szText, CLogicInt(-1) });
 }
 
 //時刻挿入
@@ -44,7 +44,7 @@ void CViewCommander::Command_INS_TIME( void )
 	CFormatManager().MyGetTimeFormat( systime, szText, int(std::size(szText)) - 1 );
 
 	// テキストを貼り付け ver1
-	Command_INSTEXT( true, szText, CLogicInt(-1), TRUE );
+	Command_INSTEXT(true, { szText, CLogicInt(-1) });
 }
 
 //	from CViewCommander_New.cpp
@@ -57,7 +57,7 @@ void CViewCommander::Command_CtrlCode_Dialog( void )
 	CDlgCtrlCode	cDlgCtrlCode;
 
 	//コントロールコード入力ダイアログを表示する
-	if( cDlgCtrlCode.DoModal( G_AppInstance(), m_pCommanderView->GetHwnd(), (LPARAM)GetDocument() ) )
+	if( cDlgCtrlCode.DoModal(G_AppInstance(), m_pCommanderView->GetHwnd()) )
 	{
 		//コントロールコードを入力する
 		// 2013.06.11 Command_WCHAR -> HandleCommand マクロ記録対応
@@ -77,7 +77,7 @@ void CViewCommander::Command_INS_FILE_USED_RECENTLY( void )
 		s += item;
 		s += eol;
 	}
-	Command_INSTEXT( true, s.c_str(), (CLogicInt)s.size(), TRUE );
+	Command_INSTEXT(true, { s.c_str(), (CLogicInt)s.size() });
 }
 
 // 最近使ったフォルダー挿入
@@ -91,5 +91,5 @@ void CViewCommander::Command_INS_FOLDER_USED_RECENTLY( void )
 		s += item;
 		s += eol;
 	}
-	Command_INSTEXT( true, s.c_str(), (CLogicInt)s.size(), TRUE );
+	Command_INSTEXT(true, { s.c_str(), (CLogicInt)s.size() });
 }

@@ -11,11 +11,13 @@
 #include "debug/dap/DapSession.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -27,27 +29,32 @@ using namespace debug::dap;
 
 class FakeTransport final : public IDapByteTransport {
 public:
+	void RejectSends() noexcept { m_acceptSend = false; }
+	void OnSend(std::function<void()> callback) { m_onSend = std::move(callback); }
+	[[nodiscard]] const std::vector<std::string>& SentFrames() const noexcept { return m_sent; }
+	[[nodiscard]] std::size_t CloseCount() const noexcept { return m_closeCount; }
+
 	bool Send(const std::string_view bytes) noexcept override
 	{
-		sent.emplace_back(bytes);
-		if (onSend) onSend();
-		return allowSend;
+		m_sent.emplace_back(bytes);
+		if (m_onSend) m_onSend();
+		return m_acceptSend;
 	}
-	void Close() noexcept override { ++closeCount; }
+	void Close() noexcept override { ++m_closeCount; }
 
-	bool allowSend{ true };
-	std::function<void()> onSend;
-	std::vector<std::string> sent;
-	std::size_t closeCount{};
+private:
+	bool m_acceptSend{ true };
+	std::function<void()> m_onSend;
+	std::vector<std::string> m_sent;
+	std::size_t m_closeCount{};
 };
 
 class BlockingTransport final : public IDapByteTransport {
 public:
-	bool Send(const std::string_view bytes) noexcept override
+	bool Send(std::string_view) noexcept override
 	{
 		try {
 			std::unique_lock lock(m_mutex);
-			m_sent.emplace_back(bytes);
 			m_sendEntered = true;
 			m_changed.notify_all();
 			m_changed.wait(lock, [this] { return m_releaseSend; });
@@ -59,8 +66,7 @@ public:
 
 	void Close() noexcept override
 	{
-		std::lock_guard lock(m_mutex);
-		++m_closeCount;
+		m_closeCount.fetch_add(1, std::memory_order_relaxed);
 	}
 
 	[[nodiscard]] bool WaitForSendEntered(const std::chrono::milliseconds timeout)
@@ -78,15 +84,13 @@ public:
 
 	[[nodiscard]] std::size_t CloseCount() const noexcept
 	{
-		std::lock_guard lock(m_mutex);
-		return m_closeCount;
+		return m_closeCount.load(std::memory_order_relaxed);
 	}
 
 private:
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::condition_variable m_changed;
-	std::vector<std::string> m_sent;
-	std::size_t m_closeCount{};
+	std::atomic<std::size_t> m_closeCount{};
 	bool m_sendEntered{};
 	bool m_releaseSend{};
 };
@@ -96,50 +100,13 @@ std::string Frame(const std::string_view body)
 	return "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + std::string(body);
 }
 
-// Test listeners borrow the captured state.  Keep each subscription in a
-// narrow RAII scope so it is detached before that state and its session end.
-class ScopedDapSessionListener final {
-public:
-	explicit ScopedDapSessionListener(CDapSession& session) noexcept
-		: m_session(session)
-	{
-	}
-
-	ScopedDapSessionListener(const ScopedDapSessionListener&) = delete;
-	ScopedDapSessionListener& operator=(const ScopedDapSessionListener&) = delete;
-
-	~ScopedDapSessionListener()
-	{
-		if (m_subscriptionId) m_session.Unsubscribe(*m_subscriptionId);
-	}
-
-	[[nodiscard]] bool Attach(DapSessionListener listener)
-	{
-		if (m_subscriptionId) return false;
-		const auto subscribe = &CDapSession::Subscribe;
-		m_subscriptionId = std::invoke(subscribe, m_session, std::move(listener));
-		return m_subscriptionId.has_value();
-	}
-
-	// Use only when the captured state deliberately outlives session teardown.
-	// This lets a regression test observe the destructor's callback policy.
-	void KeepAttachedForSessionFinalization() noexcept
-	{
-		m_subscriptionId.reset();
-	}
-
-private:
-	CDapSession& m_session;
-	std::optional<DapSessionSubscriptionId> m_subscriptionId;
-};
-
 TEST(DapSession, StartsOnlyOnceAndRejectsWorkBeforeStart)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	EXPECT_EQ(EDapSessionStatus::NotStarted, session.SendRequest({ .command = "threads" }).status);
-	EXPECT_EQ(EDapSessionStatus::Started, session.Start().status);
-	EXPECT_EQ(EDapSessionStatus::AlreadyStarted, session.Start().status);
+	EXPECT_EQ(EDapSessionStatus::NotStarted, session.SendRequest({ .command = "threads" }).Status());
+	EXPECT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	EXPECT_EQ(EDapSessionStatus::AlreadyStarted, session.Start().Status());
 	EXPECT_EQ(EDapSessionState::Running, session.Snapshot().state);
 }
 
@@ -147,56 +114,134 @@ TEST(DapSession, SendsMonotonicRequestsAndCorrelatesResponses)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	const auto first = session.SendRequest({ .command = "initialize" });
 	const auto second = session.SendRequest({ .command = "threads", .deadline = 100 });
-	ASSERT_EQ(EDapSessionStatus::Sent, first.status);
-	ASSERT_EQ(EDapSessionStatus::Sent, second.status);
-	EXPECT_EQ(1U, *first.requestSequence);
-	EXPECT_EQ(2U, *second.requestSequence);
-	ASSERT_EQ(2U, transport.sent.size());
+	ASSERT_EQ(EDapSessionStatus::Sent, first.Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, second.Status());
+	EXPECT_EQ(1U, *first.RequestSequence());
+	EXPECT_EQ(2U, *second.RequestSequence());
+	ASSERT_EQ(2U, transport.SentFrames().size());
 	std::vector<DapSessionNotification> seen;
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&seen](const auto& change) { seen.push_back(change); }));
-	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":20,"type":"response","request_seq":1,"success":true,"command":"initialize"})json")).status);
+	auto listener = session.Observe([&seen](const auto& change) { seen.push_back(change); });
+	ASSERT_TRUE(listener);
+	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":20,"type":"response","request_seq":1,"success":true,"command":"initialize"})json")).Status());
 	const auto snapshot = session.Snapshot();
 	ASSERT_EQ(1U, snapshot.pendingRequests.size());
 	EXPECT_EQ(2U, snapshot.pendingRequests[0].sequence);
 	ASSERT_FALSE(seen.empty());
-	EXPECT_EQ(EDapSessionNotificationKind::ResponseReceived, seen.back().kind);
+	EXPECT_EQ(EDapSessionNotificationKind::ResponseReceived, seen.back().Kind());
+	ASSERT_NE(nullptr, seen.back().Response());
+	EXPECT_EQ("initialize", seen.back().Response()->Command());
+	EXPECT_EQ(first.RequestSequence(), seen.back().RequestSequence());
+	EXPECT_EQ(nullptr, seen.back().ServerRequest());
+	EXPECT_EQ(nullptr, seen.back().Event());
+	EXPECT_EQ(EDapSessionOutcome::None, seen.back().Outcome());
+	EXPECT_EQ(EDapProtocolCodecError::None, seen.back().CodecError());
+	EXPECT_EQ(100U, snapshot.pendingRequests.front().deadline);
 }
 
 TEST(DapSession, DestructorFinalizesWithoutDispatchingBorrowedListeners)
 {
 	FakeTransport transport;
 	std::size_t notifications{};
+	DapSessionSubscription registration;
 	{
 		CDapSession session(transport);
-		ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
-		ScopedDapSessionListener listener(session);
-		ASSERT_TRUE(listener.Attach([&notifications](const auto&) { ++notifications; }));
-		listener.KeepAttachedForSessionFinalization();
+		ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+		registration = session.Observe([&notifications](const auto&) { ++notifications; });
+		ASSERT_TRUE(registration);
 	}
+	registration.reset();
 	EXPECT_EQ(0U, notifications);
-	EXPECT_EQ(1U, transport.closeCount);
+	EXPECT_EQ(1U, transport.CloseCount());
+}
+
+TEST(DapSession, StopReleasesCapturedStateOutsideLock)
+{
+	class Capture final {
+	public:
+		Capture(CDapSession& owner, DapSessionResult& observed) noexcept
+			: m_owner(owner), m_observed(observed) {}
+		~Capture() { m_observed = m_owner.Stop(); }
+	private:
+		CDapSession& m_owner;
+		DapSessionResult& m_observed;
+	};
+
+	FakeTransport transport;
+	CDapSession session(transport);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	DapSessionResult reentrant;
+	auto captured = std::make_shared<Capture>(session, reentrant);
+	std::weak_ptr<Capture> lifetime = captured;
+	auto registration = session.Observe([captured](const auto&) { (void)captured; });
+	ASSERT_TRUE(registration);
+	captured.reset();
+	EXPECT_FALSE(lifetime.expired());
+	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().Status());
+	EXPECT_TRUE(lifetime.expired());
+	EXPECT_TRUE(reentrant.CallbackDrainDeferred());
+	EXPECT_EQ(1U, transport.CloseCount());
+}
+
+TEST(DapSession, ResetAffectsNextBatchAndFreesCapacity)
+{
+	FakeTransport transport;
+	const DapSessionLimits limits{ .maximumSubscriptions = 2 };
+	CDapSession session(transport, limits);
+	EXPECT_FALSE(session.Observe([](const auto&) {}));
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	std::vector<EDapSessionNotificationKind> original;
+	std::vector<EDapSessionNotificationKind> replacement;
+	DapSessionSubscription second;
+	DapSessionSubscription next;
+	auto first = session.Observe([&](const auto& notice) {
+		if (notice.Kind() != EDapSessionNotificationKind::RequestSent) return;
+		ASSERT_TRUE(notice.RequestSequence());
+		ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*notice.RequestSequence()).Status());
+		second.reset();
+		next = session.Observe([&](const auto& item) { replacement.push_back(item.Kind()); });
+	});
+	ASSERT_TRUE(first);
+	second = session.Observe([&](const auto& item) { original.push_back(item.Kind()); });
+	ASSERT_TRUE(second);
+	EXPECT_FALSE(session.Observe([](const auto&) {}));
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "threads" }).Status());
+	ASSERT_TRUE(next);
+	EXPECT_EQ(std::vector{ EDapSessionNotificationKind::RequestSent }, original);
+	EXPECT_EQ(std::vector{ EDapSessionNotificationKind::RequestCancelled }, replacement);
 }
 
 TEST(DapSession, DeliversServerRequestsAndEventsAndRetainsOnlyBoundedEvents)
 {
 	FakeTransport transport;
-	DapSessionLimits limits;
-	limits.maximumRecentEvents = 1;
+	const DapSessionLimits limits{ .maximumRecentEvents = 1 };
 	CDapSession session(transport, limits);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	std::vector<EDapSessionNotificationKind> kinds;
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&kinds](const auto& change) { kinds.push_back(change.kind); }));
+	auto listener = session.Observe([&kinds](const auto& change) {
+		kinds.push_back(change.Kind());
+		if (change.Kind() == EDapSessionNotificationKind::ServerRequestReceived) {
+			ASSERT_NE(nullptr, change.ServerRequest());
+			EXPECT_EQ("runInTerminal", change.ServerRequest()->Command());
+			EXPECT_EQ(3U, change.RequestSequence());
+			EXPECT_EQ(nullptr, change.Response());
+			EXPECT_EQ(nullptr, change.Event());
+		} else if (change.Kind() == EDapSessionNotificationKind::EventReceived) {
+			EXPECT_NE(nullptr, change.Event());
+			EXPECT_FALSE(change.RequestSequence());
+			EXPECT_EQ(nullptr, change.Response());
+			EXPECT_EQ(nullptr, change.ServerRequest());
+		}
+	});
+	ASSERT_TRUE(listener);
 	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":3,"type":"request","command":"runInTerminal"})json")
 		+ Frame(R"json({"seq":4,"type":"event","event":"initialized"})json")
-		+ Frame(R"json({"seq":5,"type":"event","event":"stopped"})json")).status);
+		+ Frame(R"json({"seq":5,"type":"event","event":"stopped"})json")).Status());
 	const auto snapshot = session.Snapshot();
 	ASSERT_EQ(1U, snapshot.recentEvents.size());
-	EXPECT_EQ("stopped", snapshot.recentEvents.front().event);
+	EXPECT_EQ("stopped", snapshot.recentEvents.front().Name());
 	EXPECT_NE(kinds.end(), std::find(kinds.begin(), kinds.end(), EDapSessionNotificationKind::ServerRequestReceived));
 	EXPECT_NE(kinds.end(), std::find(kinds.begin(), kinds.end(), EDapSessionNotificationKind::EventReceived));
 }
@@ -207,19 +252,19 @@ TEST(DapSession, InvalidCodecAndUnknownOrMismatchedResponsesFailAndFinalizePendi
 		std::string(R"json({"seq":3,"type":"response","request_seq":1,"success":true,"command":"other"})json") }) {
 		FakeTransport transport;
 		CDapSession session(transport);
-		ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
-		ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "threads" }).status);
-		EXPECT_EQ(EDapSessionStatus::ProtocolViolation, session.Feed(Frame(response)).status);
+		ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+		ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "threads" }).Status());
+		EXPECT_EQ(EDapSessionStatus::ProtocolViolation, session.Feed(Frame(response)).Status());
 		EXPECT_EQ(EDapSessionState::Failed, session.Snapshot().state);
 		EXPECT_TRUE(session.Snapshot().pendingRequests.empty());
-		EXPECT_EQ(1U, transport.closeCount);
+		EXPECT_EQ(1U, transport.CloseCount());
 	}
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	// A header fragment without CRLFCRLF is still valid incomplete stream input.
 	// Complete the malformed header so the codec can reject it deterministically.
-	EXPECT_EQ(EDapSessionStatus::CodecFailed, session.Feed("not a DAP frame\r\n\r\n").status);
+	EXPECT_EQ(EDapSessionStatus::CodecFailed, session.Feed("not a DAP frame\r\n\r\n").Status());
 	EXPECT_EQ(EDapSessionOutcome::CodecFailure, session.Snapshot().outcome);
 }
 
@@ -227,13 +272,13 @@ TEST(DapSession, CallerDrivenTimeoutAndCancellationFinalizeExactlyOnce)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	const auto timed = session.SendRequest({ .command = "one", .deadline = 9 });
 	const auto cancelled = session.SendRequest({ .command = "two" });
 	EXPECT_EQ(0U, session.Expire(8));
 	EXPECT_EQ(1U, session.Expire(9));
-	EXPECT_EQ(EDapSessionStatus::UnknownRequest, session.Cancel(*timed.requestSequence).status);
-	EXPECT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*cancelled.requestSequence).status);
+	EXPECT_EQ(EDapSessionStatus::UnknownRequest, session.Cancel(*timed.RequestSequence()).Status());
+	EXPECT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*cancelled.RequestSequence()).Status());
 	const auto snapshot = session.Snapshot();
 	EXPECT_TRUE(snapshot.pendingRequests.empty());
 	ASSERT_EQ(2U, snapshot.completedRequests.size());
@@ -245,71 +290,179 @@ TEST(DapSession, LateCancelledAndTimedOutResponsesAreSafelyIgnoredButUnknownDupl
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	const auto cancelled = session.SendRequest({ .command = "cancelled" });
 	const auto timedOut = session.SendRequest({ .command = "timed", .deadline = 5 });
-	ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*cancelled.requestSequence).status);
+	ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*cancelled.RequestSequence()).Status());
 	ASSERT_EQ(1U, session.Expire(5));
 	std::vector<EDapSessionNotificationKind> kinds;
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&](const auto& change) { kinds.push_back(change.kind); }));
-	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":7,"type":"response","request_seq":1,"success":true,"command":"cancelled"})json")).status);
-	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":8,"type":"response","request_seq":2,"success":true,"command":"timed"})json")).status);
+	auto listener = session.Observe([&](const auto& change) { kinds.push_back(change.Kind()); });
+	ASSERT_TRUE(listener);
+	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":7,"type":"response","request_seq":1,"success":true,"command":"cancelled"})json")).Status());
+	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(R"json({"seq":8,"type":"response","request_seq":2,"success":true,"command":"timed"})json")).Status());
 	EXPECT_EQ(EDapSessionState::Running, session.Snapshot().state);
 	EXPECT_EQ(2U, std::count(kinds.begin(), kinds.end(), EDapSessionNotificationKind::LateResponseIgnored));
-	EXPECT_EQ(EDapSessionStatus::ProtocolViolation, session.Feed(Frame(R"json({"seq":9,"type":"response","request_seq":1,"success":true,"command":"cancelled"})json")).status);
+	EXPECT_EQ(EDapSessionStatus::ProtocolViolation, session.Feed(Frame(R"json({"seq":9,"type":"response","request_seq":1,"success":true,"command":"cancelled"})json")).Status());
+}
+
+TEST(DapSession, EvictionRemovesLateResponseMatch)
+{
+	FakeTransport transport;
+	const DapSessionLimits limits{ .maximumCompletedRequests = 1 };
+	CDapSession session(transport, limits);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "first" }).Status());
+	ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(1).Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "second", .deadline = 5 }).Status());
+	ASSERT_EQ(1U, session.Expire(5));
+	const auto snapshot = session.Snapshot();
+	ASSERT_EQ(1U, snapshot.completedRequests.size());
+	EXPECT_EQ(2U, snapshot.completedRequests.front().sequence);
+	EXPECT_EQ(1U, snapshot.droppedCompletedRequestCount);
+	EXPECT_EQ(EDapSessionStatus::Received, session.Feed(Frame(
+		R"json({"seq":7,"type":"response","request_seq":2,"success":true,"command":"second"})json")).Status());
+	EXPECT_EQ(EDapSessionStatus::ProtocolViolation, session.Feed(Frame(
+		R"json({"seq":8,"type":"response","request_seq":1,"success":true,"command":"first"})json")).Status());
+	EXPECT_EQ(1U, transport.CloseCount());
+}
+
+TEST(DapSession, FailedEncodingClosesBeforeNotifyingAndFinalizesTheReservedSequence)
+{
+	FakeTransport transport;
+	CDapSession session(transport);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "first" }).Status());
+	std::vector<DapSessionNotification> notices;
+	auto subscription = session.Observe([&](const auto& notice) {
+		EXPECT_EQ(1U, transport.CloseCount());
+		EXPECT_TRUE(session.Snapshot().pendingRequests.empty());
+		notices.push_back(notice);
+	});
+	ASSERT_TRUE(subscription);
+
+	// Arrays are valid JSON but invalid DAP request arguments. Encoding
+	// rejects this only after the sequence and request have been reserved.
+	const auto failed = session.SendRequest({ .command = "second", .argumentsJson = "[]" });
+	EXPECT_EQ(EDapSessionStatus::CodecFailed, failed.Status());
+	EXPECT_EQ(2U, failed.RequestSequence());
+	ASSERT_EQ(1U, transport.SentFrames().size());
+	ASSERT_EQ(3U, notices.size());
+	EXPECT_EQ(EDapSessionNotificationKind::RequestRejected, notices[0].Kind());
+	EXPECT_EQ(1U, notices[0].RequestSequence());
+	EXPECT_EQ(EDapSessionNotificationKind::RequestRejected, notices[1].Kind());
+	EXPECT_EQ(2U, notices[1].RequestSequence());
+	EXPECT_EQ(EDapSessionNotificationKind::Failed, notices[2].Kind());
+	for (const auto& notice : notices) {
+		EXPECT_EQ(EDapSessionOutcome::CodecFailure, notice.Outcome());
+		EXPECT_EQ(EDapProtocolCodecError::InvalidMessage, notice.CodecError());
+	}
+	EXPECT_EQ(EDapSessionStatus::CodecFailed, session.NotifyTransportFailure().Status());
+	EXPECT_EQ(EDapSessionStatus::CodecFailed, session.Close().Status());
+	EXPECT_EQ(3U, notices.size());
+	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().Status());
+	EXPECT_EQ(1U, transport.CloseCount());
+	EXPECT_EQ(2U, session.Snapshot().completedRequests.size());
+}
+
+TEST(DapSession, RejectedSendFinalizesAllPendingExactlyOnce)
+{
+	FakeTransport transport;
+	CDapSession session(transport);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "first" }).Status());
+	transport.RejectSends();
+	const auto rejected = session.SendRequest({ .command = "second" });
+	ASSERT_EQ(EDapSessionStatus::TransportFailed, rejected.Status());
+	ASSERT_EQ(2U, rejected.RequestSequence());
+	const auto failed = session.Snapshot();
+	EXPECT_TRUE(failed.transportClosed);
+	EXPECT_TRUE(failed.pendingRequests.empty());
+	ASSERT_EQ(2U, failed.completedRequests.size());
+	for (const auto& request : failed.completedRequests) {
+		EXPECT_EQ(EDapRequestCompletionKind::Rejected, request.kind);
+		EXPECT_EQ(EDapSessionOutcome::TransportFailure, request.outcome);
+	}
+	EXPECT_EQ(EDapSessionStatus::TransportFailed, session.Close().Status());
+	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().Status());
+	EXPECT_EQ(2U, session.Snapshot().completedRequests.size());
+	EXPECT_EQ(1U, transport.CloseCount());
+}
+
+TEST(DapSession, DroppedListenerCopyKeepsRequestPending)
+{
+	class RefuseCopy final {
+	public:
+		RefuseCopy() = default;
+		RefuseCopy(RefuseCopy&&) noexcept = default;
+		RefuseCopy(const RefuseCopy&) { throw std::runtime_error("cannot copy observer"); }
+		void operator()(const DapSessionNotification&) const { ADD_FAILURE(); }
+	};
+
+	FakeTransport transport;
+	CDapSession session(transport);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	std::vector<EDapSessionNotificationKind> seen;
+	auto first = session.Observe([&](const auto& item) { seen.push_back(item.Kind()); });
+	auto failing = session.Observe(RefuseCopy{});
+	ASSERT_TRUE(first);
+	ASSERT_TRUE(failing);
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "threads" }).Status());
+	EXPECT_TRUE(seen.empty());
+	const auto pending = session.Snapshot();
+	EXPECT_EQ(1U, pending.droppedNotificationCount);
+	ASSERT_EQ(1U, pending.pendingRequests.size());
+	failing.reset();
+	ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(pending.pendingRequests.front().sequence).Status());
+	EXPECT_EQ(std::vector{ EDapSessionNotificationKind::RequestCancelled }, seen);
+	EXPECT_EQ(1U, session.Snapshot().droppedNotificationCount);
 }
 
 TEST(DapSession, EnforcesPendingCapacityAndTransitionsOnTransportFailure)
 {
 	FakeTransport transport;
-	DapSessionLimits limits;
-	limits.maximumPendingRequests = 1;
+	const DapSessionLimits limits{ .maximumPendingRequests = 1 };
 	CDapSession session(transport, limits);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
-	EXPECT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "one" }).status);
-	EXPECT_EQ(EDapSessionStatus::PendingRequestLimitExceeded, session.SendRequest({ .command = "two" }).status);
-	transport.allowSend = false;
-	EXPECT_EQ(EDapSessionStatus::TransportFailed, session.NotifyTransportFailure().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	EXPECT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "one" }).Status());
+	EXPECT_EQ(EDapSessionStatus::PendingRequestLimitExceeded, session.SendRequest({ .command = "two" }).Status());
+	EXPECT_EQ(EDapSessionStatus::TransportFailed, session.NotifyTransportFailure().Status());
 	EXPECT_EQ(EDapSessionState::Failed, session.Snapshot().state);
-	EXPECT_EQ(1U, transport.closeCount);
+	EXPECT_EQ(1U, transport.CloseCount());
 }
 
 TEST(DapSession, ReportsOutboundSequenceExhaustionWithoutReusingOrMisclassifyingCapacity)
 {
 	FakeTransport transport;
-	DapSessionLimits limits;
-	limits.maximumPendingRequests = 2;
-	limits.maximumOutgoingSequence = 1;
+	const DapSessionLimits limits{ .maximumPendingRequests = 2, .maximumOutgoingSequence = 1 };
 	CDapSession session(transport, limits);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 
 	const auto first = session.SendRequest({ .command = "initialize" });
 	const auto exhausted = session.SendRequest({ .command = "threads" });
 
-	ASSERT_EQ(EDapSessionStatus::Sent, first.status);
-	EXPECT_EQ(1U, *first.requestSequence);
-	EXPECT_EQ(EDapSessionStatus::OutgoingSequenceExhausted, exhausted.status);
+	ASSERT_EQ(EDapSessionStatus::Sent, first.Status());
+	EXPECT_EQ(1U, *first.RequestSequence());
+	EXPECT_EQ(EDapSessionStatus::OutgoingSequenceExhausted, exhausted.Status());
 	EXPECT_EQ(0U, session.Snapshot().nextOutgoingSequence);
-	ASSERT_EQ(1U, transport.sent.size());
+	ASSERT_EQ(1U, transport.SentFrames().size());
 }
 
 TEST(DapSession, AcceptsFragmentedInputAndContainsListenerReentrancyAndExceptions)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	const auto request = session.SendRequest({ .command = "threads" });
 	std::size_t calls{};
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&](const auto&) {
+	auto listener = session.Observe([&](const auto&) {
 		++calls;
 		(void)session.Snapshot();
-		if (calls == 1) (void)session.Cancel(*request.requestSequence);
+		if (calls == 1) (void)session.Cancel(*request.RequestSequence());
 		throw std::runtime_error("contained");
-	}));
+	});
+	ASSERT_TRUE(listener);
 	const auto frame = Frame(R"json({"seq":8,"type":"event","event":"initialized"})json");
-	for (const char character : frame) EXPECT_EQ(EDapSessionStatus::Received, session.Feed(std::string_view(&character, 1)).status);
+	for (const char character : frame) EXPECT_EQ(EDapSessionStatus::Received, session.Feed(std::string_view(&character, 1)).Status());
 	EXPECT_GE(calls, 1U);
 	EXPECT_TRUE(session.Snapshot().pendingRequests.empty());
 }
@@ -318,12 +471,12 @@ TEST(DapSession, ReentrantCloseDuringTransportSendReturnsTerminalInsteadOfSent)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
-	transport.onSend = [&session] { EXPECT_EQ(EDapSessionStatus::Closed, session.Close().status); };
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	transport.OnSend([&session] { EXPECT_EQ(EDapSessionStatus::Closed, session.Close().Status()); });
 	const auto sent = session.SendRequest({ .command = "initialize" });
-	EXPECT_EQ(EDapSessionStatus::Closed, sent.status);
+	EXPECT_EQ(EDapSessionStatus::Closed, sent.Status());
 	EXPECT_TRUE(session.Snapshot().pendingRequests.empty());
-	EXPECT_EQ(1U, transport.closeCount);
+	EXPECT_EQ(1U, transport.CloseCount());
 }
 
 TEST(DapSession, ConcurrentCloseWaitsUntilPhysicalTransportSendCompletes)
@@ -332,7 +485,7 @@ TEST(DapSession, ConcurrentCloseWaitsUntilPhysicalTransportSendCompletes)
 
 	BlockingTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 
 	std::promise<DapSessionResult> sendPromise;
 	auto sendFuture = sendPromise.get_future();
@@ -374,8 +527,8 @@ TEST(DapSession, ConcurrentCloseWaitsUntilPhysicalTransportSendCompletes)
 	EXPECT_EQ(std::future_status::timeout, prematureClose);
 	EXPECT_EQ(EDapSessionState::Running, whileBlocked.state);
 	EXPECT_EQ(1U, whileBlocked.pendingRequests.size());
-	EXPECT_EQ(EDapSessionStatus::Sent, sendResult.status);
-	EXPECT_EQ(EDapSessionStatus::Closed, closeResult.status);
+	EXPECT_EQ(EDapSessionStatus::Sent, sendResult.Status());
+	EXPECT_EQ(EDapSessionStatus::Closed, closeResult.Status());
 	EXPECT_EQ(1U, transport.CloseCount());
 	EXPECT_EQ(EDapSessionState::Closed, session.Snapshot().state);
 }
@@ -386,20 +539,20 @@ TEST(DapSession, ExternalStopWaitsForAStartedNotificationCallbackToFinish)
 
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 
 	std::mutex callbackMutex;
 	std::condition_variable callbackChanged;
 	bool callbackEntered{};
 	bool releaseCallback{};
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&](const DapSessionNotification& notification) {
-		if (notification.kind != EDapSessionNotificationKind::RequestSent) return;
+	auto listener = session.Observe([&](const DapSessionNotification& notification) {
+		if (notification.Kind() != EDapSessionNotificationKind::RequestSent) return;
 		std::unique_lock lock(callbackMutex);
 		callbackEntered = true;
 		callbackChanged.notify_all();
 		callbackChanged.wait(lock, [&] { return releaseCallback; });
-	}));
+	});
+	ASSERT_TRUE(listener);
 
 	std::promise<DapSessionResult> sendPromise;
 	auto sendFuture = sendPromise.get_future();
@@ -442,9 +595,9 @@ TEST(DapSession, ExternalStopWaitsForAStartedNotificationCallbackToFinish)
 	EXPECT_EQ(std::future_status::timeout, prematureStop);
 	EXPECT_EQ(std::future_status::ready, sendReady);
 	EXPECT_EQ(std::future_status::ready, stopReady);
-	EXPECT_EQ(EDapSessionStatus::Sent, send.status);
-	EXPECT_EQ(EDapSessionStatus::Stopped, stop.status);
-	EXPECT_FALSE(stop.callbackDrainDeferred);
+	EXPECT_EQ(EDapSessionStatus::Sent, send.Status());
+	EXPECT_EQ(EDapSessionStatus::Stopped, stop.Status());
+	EXPECT_FALSE(stop.CallbackDrainDeferred());
 	EXPECT_EQ(EDapSessionState::Stopped, session.Snapshot().state);
 }
 
@@ -453,19 +606,23 @@ TEST(DapSession, ReentrantNotificationTerminalCallsReportDeferredCallbackDrain)
 	for (const auto operation : { 0, 1 }) {
 		FakeTransport transport;
 		CDapSession session(transport);
-		ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+		ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 		std::optional<DapSessionResult> terminal;
-		ScopedDapSessionListener listener(session);
-		ASSERT_TRUE(listener.Attach([&](const DapSessionNotification& notification) {
-			if (notification.kind != EDapSessionNotificationKind::RequestSent || terminal) return;
+		auto listener = session.Observe([&](const DapSessionNotification& notification) {
+			if (notification.Kind() != EDapSessionNotificationKind::RequestSent || terminal) return;
 			terminal = operation == 0 ? session.Close() : session.Stop();
-		}));
+		});
+		ASSERT_TRUE(listener);
 
-		EXPECT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "initialize" }).status);
+		EXPECT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "initialize" }).Status());
 		ASSERT_TRUE(terminal.has_value());
-		EXPECT_TRUE(terminal->callbackDrainDeferred);
-		EXPECT_EQ(operation == 0 ? EDapSessionStatus::Closed : EDapSessionStatus::Stopped, terminal->status);
+		EXPECT_TRUE(terminal->CallbackDrainDeferred());
+		EXPECT_EQ(operation == 0 ? EDapSessionStatus::Closed : EDapSessionStatus::Stopped, terminal->Status());
 		EXPECT_EQ(operation == 0 ? EDapSessionState::Closed : EDapSessionState::Stopped, session.Snapshot().state);
+		const auto final = session.Stop();
+		EXPECT_EQ(EDapSessionStatus::Stopped, final.Status());
+		EXPECT_FALSE(final.CallbackDrainDeferred());
+		EXPECT_FALSE(session.Observe([](const auto&) {}));
 	}
 }
 
@@ -473,51 +630,48 @@ TEST(DapSession, CloseAndStopAreTerminalAndCloseTransportOnlyOnce)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
-	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "disconnect" }).status);
-	EXPECT_EQ(EDapSessionStatus::Closed, session.Close().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "disconnect" }).Status());
+	EXPECT_EQ(EDapSessionStatus::Closed, session.Close().Status());
 	EXPECT_TRUE(session.Snapshot().pendingRequests.empty());
-	EXPECT_EQ(EDapSessionStatus::Closed, session.SendRequest({ .command = "later" }).status);
-	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().status);
-	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().status);
-	EXPECT_EQ(1U, transport.closeCount);
+	EXPECT_EQ(EDapSessionStatus::Closed, session.SendRequest({ .command = "later" }).Status());
+	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().Status());
+	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().Status());
+	EXPECT_EQ(1U, transport.CloseCount());
 }
 
 TEST(DapSession, StopDeliversCommittedTerminalNotificationsThenDropsSubscriptions)
 {
 	FakeTransport transport;
 	CDapSession session(transport);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
-	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "disconnect" }).status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "disconnect" }).Status());
 	std::vector<EDapSessionNotificationKind> observed;
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&observed](const auto& change) { observed.push_back(change.kind); }));
-	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().status);
+	auto listener = session.Observe([&observed](const auto& change) { observed.push_back(change.Kind()); });
+	ASSERT_TRUE(listener);
+	EXPECT_EQ(EDapSessionStatus::Stopped, session.Stop().Status());
 	EXPECT_NE(observed.end(), std::find(observed.begin(), observed.end(), EDapSessionNotificationKind::RequestRejected));
 	EXPECT_NE(observed.end(), std::find(observed.begin(), observed.end(), EDapSessionNotificationKind::Stopped));
-	ScopedDapSessionListener rejectedListener(session);
-	EXPECT_FALSE(rejectedListener.Attach([](const auto&) {}));
+	EXPECT_FALSE(session.Observe([](const auto&) {}));
 }
 
 TEST(DapSession, CompletedHistoryRemainsObservableWhenNotificationQueueOverflows)
 {
 	FakeTransport transport;
-	DapSessionLimits limits;
-	limits.maximumPendingNotifications = 1;
-	limits.maximumCompletedRequests = 2;
+	const DapSessionLimits limits{ .maximumCompletedRequests = 2, .maximumPendingNotifications = 1 };
 	CDapSession session(transport, limits);
-	ASSERT_EQ(EDapSessionStatus::Started, session.Start().status);
+	ASSERT_EQ(EDapSessionStatus::Started, session.Start().Status());
 	bool expanded{};
-	ScopedDapSessionListener listener(session);
-	ASSERT_TRUE(listener.Attach([&](const auto& change) {
-		if (expanded || change.kind != EDapSessionNotificationKind::RequestSent) return;
+	auto listener = session.Observe([&](const auto& change) {
+		if (expanded || change.Kind() != EDapSessionNotificationKind::RequestSent) return;
 		expanded = true;
 		const auto two = session.SendRequest({ .command = "two" });
-		ASSERT_EQ(EDapSessionStatus::Sent, two.status);
-		ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*change.requestSequence).status);
-		ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*two.requestSequence).status);
-	}));
-	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "one" }).status);
+		ASSERT_EQ(EDapSessionStatus::Sent, two.Status());
+		ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*change.RequestSequence()).Status());
+		ASSERT_EQ(EDapSessionStatus::Cancelled, session.Cancel(*two.RequestSequence()).Status());
+	});
+	ASSERT_TRUE(listener);
+	ASSERT_EQ(EDapSessionStatus::Sent, session.SendRequest({ .command = "one" }).Status());
 	const auto snapshot = session.Snapshot();
 	ASSERT_EQ(2U, snapshot.completedRequests.size());
 	EXPECT_EQ(EDapRequestCompletionKind::Cancelled, snapshot.completedRequests[0].kind);

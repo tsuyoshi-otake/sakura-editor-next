@@ -43,8 +43,10 @@ enum class ESenpPackageAuthorityPublishStatus : std::uint8_t {
 //! Result of one publish. Approved() counts the owners that hold at least one
 //! tool capability; it is not the extension count of the snapshot.
 struct SenpPackageAuthorityPublishResult final {
+	explicit constexpr SenpPackageAuthorityPublishResult(ESenpPackageAuthorityPublishStatus status) noexcept
+		: SenpPackageAuthorityPublishResult(status, 0) {}
 	constexpr SenpPackageAuthorityPublishResult(ESenpPackageAuthorityPublishStatus status,
-		std::uint64_t revision = 0, std::size_t approved = 0) noexcept
+		std::uint64_t revision, std::size_t approved = 0) noexcept
 		: m_status(status), m_revision(revision), m_approved(approved)
 	{
 	}

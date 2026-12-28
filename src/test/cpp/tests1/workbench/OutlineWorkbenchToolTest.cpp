@@ -5,7 +5,10 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "cxx/WindowMessage.hpp"
+#include "cxx/ResourceHolder.hpp"
 
+#include "env/ShareDataTestSuite.hpp"
 #include "outline/CDlgFuncList.h"
 #include "outline/CFuncInfo.h"
 #include "outline/CFuncInfoArr.h"
@@ -93,9 +96,10 @@ T ReadTemplateValue( const std::vector<std::byte>& data, size_t offset )
 std::shared_ptr<const OutlineDocumentSnapshot> MakeWorkerSnapshot(
 	std::uint64_t identity, std::uint64_t version )
 {
-	auto snapshot = std::make_shared<OutlineDocumentSnapshot>();
-	snapshot->documentVersion = { identity, version };
-	snapshot->filePath = L"worker-fixture.cpp";
+	auto snapshot = std::make_shared<OutlineDocumentSnapshot>(OutlineDocumentSnapshot::Metadata{
+		.documentVersion = { identity, version },
+		.filePath = L"worker-fixture.cpp"
+	});
 	EXPECT_TRUE(snapshot->AppendLine(L"int value;\r\n"));
 	return snapshot;
 }
@@ -124,18 +128,13 @@ public:
 				m_callsChanged.wait_for(lock, std::chrono::milliseconds(5));
 			}
 			lock.unlock();
-			OutlineParseResult result;
-				result.documentVersion = snapshot.documentVersion;
-				result.outlineType = outlineType;
-				result.listType = listType;
-				OutlineSymbolDto symbol;
-				symbol.logicalLine = static_cast<int>(snapshot.documentVersion.version + 1);
-				symbol.logicalColumn = 1;
-				symbol.name = snapshot.documentVersion.version == 3 ? L"latest" : L"stale";
-				symbol.info = FL_OBJ_FUNCTION;
-				result.symbols.emplace_back(std::move(symbol));
+			const auto version = snapshot.metadata.documentVersion.Version();
+			std::vector<OutlineSymbolDto> symbols;
+			symbols.emplace_back(static_cast<int>(version + 1), 1,
+				version == 3 ? L"latest" : L"stale", L"", FL_OBJ_FUNCTION, 0);
+			OutlineParseResult result(snapshot, outlineType, listType, std::move(symbols));
 				{
-					std::lock_guard lock(m_mutex);
+					std::lock_guard returnLock(m_mutex);
 					++m_returnCount;
 				}
 				m_callsChanged.notify_all();
@@ -180,29 +179,25 @@ private:
 class MessageOnlyWindow final {
 public:
 	MessageOnlyWindow()
-	{
-		m_window = ::CreateWindowExW(
+		: m_window(::CreateWindowExW(
 			0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, HWND_MESSAGE, nullptr,
-			::GetModuleHandleW(nullptr), nullptr);
-	}
-
-	~MessageOnlyWindow()
+			::GetModuleHandleW(nullptr), nullptr))
 	{
-		Drain();
-		if( m_window != nullptr ) ::DestroyWindow(m_window);
 	}
 
-	[[nodiscard]] HWND Get() const noexcept { return m_window; }
+	~MessageOnlyWindow() { Drain(); }
+
+	[[nodiscard]] cxx::WindowMessage::Handle Get() const noexcept { return m_window.get(); }
 
 	void Drain() const noexcept
 	{
-		if( m_window == nullptr ) return;
+		if (!m_window) return;
 		MSG message{};
-		while( ::PeekMessageW(&message, m_window, 0, 0, PM_REMOVE) != FALSE ) {}
+		while( ::PeekMessageW(&message, m_window.get(), 0, 0, PM_REMOVE) != FALSE ) {}
 	}
 
 private:
-	HWND m_window = nullptr;
+	cxx::ResourceHolder<&::DestroyWindow> m_window;
 };
 
 bool WaitForWorkerIdle( OutlineParserWorker& worker, std::uint64_t expectedTerminalCount = 1 )
@@ -249,15 +244,74 @@ TEST(OutlineWorkbenchTool, LifecycleHasExplicitTerminalState)
 
 TEST(OutlineWorkbenchTool, GeometryClampsInvalidBoundsAndDefaultsDpi)
 {
-	const auto layout = NormalizeOutlineToolLayout( RECT{ -20, -10, -40, -30 }, 0 );
-	EXPECT_EQ( (OutlineToolLayout{ RECT{ 0, 0, 0, 0 }, 96 }), layout );
+	const OutlineToolLayout layout(RECT{ -20, -10, -40, -30 }, 0);
+	const RECT empty{};
+	EXPECT_TRUE(::EqualRect(&empty, &layout.Bounds()));
+	EXPECT_EQ(96u, layout.Dpi());
 }
 
 TEST(OutlineWorkbenchTool, GeometryPreservesHostCoordinatesAtPerMonitorDpi)
 {
 	const RECT expected{ 3, 31, 403, 731 };
-	const auto layout = NormalizeOutlineToolLayout( expected, 192 );
-	EXPECT_EQ( (OutlineToolLayout{ expected, 192 }), layout );
+	const OutlineToolLayout layout(expected, 192);
+	EXPECT_TRUE(::EqualRect(&expected, &layout.Bounds()));
+	EXPECT_EQ(192u, layout.Dpi());
+}
+
+class OutlineToolHost : public testing::Test, public env::ShareDataTestSuite {
+protected:
+	static void SetUpTestSuite() { SetUpShareData(); }
+	static void TearDownTestSuite() { TearDownShareData(); }
+};
+
+TEST_F(OutlineToolHost, LazyHostWithoutAViewNeverPublishesAnOutline)
+{
+	MessageOnlyWindow page;
+	ASSERT_NE(nullptr, page.Get());
+	CDlgFuncList dialog;
+	COutlineWorkbenchTool tool(dialog);
+	ASSERT_TRUE(tool.Create(page.Get()));
+	EXPECT_FALSE(dialog.RequestWorkbenchOutline(OUTLINE_CPP, true));
+	EXPECT_FALSE(dialog.HasCurrentWorkbenchModel());
+	EXPECT_EQ(0u, dialog.GetWorkbenchModelGeneration());
+	EXPECT_EQ(0u, dialog.GetWorkbenchReparseCount());
+	tool.Close();
+	EXPECT_EQ(OutlineWorkerTerminal::Closed, dialog.GetLastWorkbenchTerminal());
+	EXPECT_EQ(0u, dialog.GetLastWorkbenchTimings().TotalUs());
+	EXPECT_EQ(0u, dialog.GetLastWorkbenchTimings().NativeCommitUs());
+	EXPECT_FALSE(dialog.RequestWorkbenchOutline(OUTLINE_CPP));
+	EXPECT_EQ(0u, dialog.GetWorkbenchModelGeneration());
+}
+
+TEST_F(OutlineToolHost, OnlyTheAttachedPageMayCloseTheLazyDialog)
+{
+	MessageOnlyWindow page;
+	MessageOnlyWindow other;
+	ASSERT_NE(nullptr, page.Get());
+	ASSERT_NE(nullptr, other.Get());
+	CDlgFuncList dialog;
+	COutlineWorkbenchTool tool(dialog);
+	EXPECT_FALSE(tool.Create(nullptr));
+	EXPECT_FALSE(dialog.IsWorkbenchMode());
+	ASSERT_TRUE(tool.Create(page.Get()));
+	EXPECT_TRUE(tool.Create(page.Get()));
+	EXPECT_FALSE(tool.Create(other.Get()));
+	EXPECT_EQ(nullptr, tool.GetHwnd());
+	EXPECT_TRUE(dialog.IsWorkbenchMode());
+	{
+		COutlineWorkbenchTool second(dialog);
+		EXPECT_FALSE(second.Create(other.Get()));
+	}
+	EXPECT_TRUE(dialog.IsWorkbenchMode());
+	tool.Layout(RECT{ 1, 2, 50, 99 }, 144);
+	EXPECT_EQ(144u, tool.GetLayout().Dpi());
+	tool.Close();
+	tool.Close();
+	EXPECT_EQ(OutlineToolLifecycle::Closed, tool.GetLifecycle());
+	EXPECT_FALSE(dialog.IsWorkbenchMode());
+	EXPECT_FALSE(tool.Create(page.Get()));
+	COutlineWorkbenchTool replacement(dialog);
+	EXPECT_TRUE(replacement.Create(other.Get()));
 }
 
 TEST(OutlineWorkbenchTool, CreatedInactiveDialogIsVisibleWithoutActivation)
@@ -324,7 +378,9 @@ TEST(OutlineRefreshScheduler, StopAndDocumentSwitchRejectOldCallback)
 		scheduler.NotifyChange(true, true, {7, 1}, [](std::uint64_t) { return true; },
 			kill, refresh, [] {}));
 	const auto oldTimerToken = scheduler.TimerToken();
+	EXPECT_EQ((OutlineDocumentVersion{7, 1}), scheduler.TimerVersion());
 	scheduler.Stop(kill);
+	EXPECT_FALSE(scheduler.TimerVersion().IsValid());
 	EXPECT_EQ(1, killCount);
 	EXPECT_FALSE(scheduler.ConsumeTimer(oldTimerToken, true, true, {7, 1}, kill, refresh));
 	EXPECT_EQ(0, refreshCount);
@@ -337,6 +393,7 @@ TEST(OutlineRefreshScheduler, StopAndDocumentSwitchRejectOldCallback)
 	// A WM_TIMER queued before Stop must not consume or shorten the new document's debounce.
 	EXPECT_FALSE(scheduler.ConsumeTimer(oldTimerToken, true, true, {8, 0}, kill, refresh));
 	EXPECT_TRUE(scheduler.IsTimerArmed());
+	EXPECT_EQ((OutlineDocumentVersion{8, 0}), scheduler.TimerVersion());
 	EXPECT_EQ(1, killCount);
 	EXPECT_EQ(0, refreshCount);
 	EXPECT_TRUE(scheduler.ConsumeTimer(currentTimerToken, true, true, {8, 0}, kill, refresh));
@@ -357,12 +414,38 @@ TEST(OutlineRefreshScheduler, TimerFailureFallsBackExactlyOnce)
 	EXPECT_FALSE(scheduler.IsTimerArmed());
 }
 
+TEST(OutlineRefreshScheduler, ThrowingArmRetiresTheTokenBeforeFallback)
+{
+	OutlineRefreshScheduler scheduler;
+	std::uint64_t installed = 0;
+	std::uint64_t retired = 0;
+	int immediate = 0;
+	EXPECT_EQ(OutlineRefreshScheduleResult::ImmediateFallback,
+		scheduler.NotifyChange(true, true, {5, 4}, [&](std::uint64_t token) -> bool {
+			installed = token;
+			throw std::runtime_error("after registration");
+		}, [&](std::uint64_t token) {
+			EXPECT_FALSE(scheduler.IsTimerArmed());
+			retired = token;
+		}, [&] {
+			EXPECT_EQ(installed, retired);
+			EXPECT_EQ(0u, scheduler.TimerToken());
+			++immediate;
+		}, [] { ADD_FAILURE(); }));
+	EXPECT_NE(0u, installed);
+	EXPECT_EQ(1, immediate);
+	EXPECT_FALSE(scheduler.ConsumeTimer(installed, true, true, {5, 4},
+		[](std::uint64_t) { ADD_FAILURE(); }, [] { ADD_FAILURE(); }));
+}
+
 TEST(OutlineWorkbenchTool, NestedExplorerViewUsesSideBarBackgroundForEverySurface)
 {
 	auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
-	palette.panel = { 0x10, 0x20, 0x30 };
-	palette.sideBar = { 0x40, 0x50, 0x60 };
-	EXPECT_EQ(palette.sideBar.ToColorRef(), OutlineBackgroundColor(palette));
+	palette = palette.WithColors({
+		{ theme::ColorRole::Panel, { 0x10, 0x20, 0x30 } },
+		{ theme::ColorRole::SideBar, { 0x40, 0x50, 0x60 } },
+	});
+	EXPECT_EQ(palette.Color(theme::ColorRole::SideBar).ToColorRef(), OutlineBackgroundColor(palette));
 }
 
 TEST(OutlineWorkbenchTool, SymbolKindsUseCanonicalCodiconImageSlots)
@@ -403,6 +486,23 @@ TEST(OutlineWorkbenchTool, ChildGeometryExactlyFillsClientWithoutBorder)
 		MakeOutlineChildLayout(640, 360));
 	EXPECT_EQ((OutlineChildLayout{RECT{0, 0, 0, 0}, false}),
 		MakeOutlineChildLayout(-10, -20));
+}
+
+TEST(OutlineWorkbenchTool, DocumentEditsRollToAFreshIdentityOrFailClosed)
+{
+	constexpr auto limit = (std::numeric_limits<std::uint64_t>::max)();
+	std::uint64_t lastIdentity = limit - 1;
+	const OutlineDocumentVersion previous{lastIdentity, limit - 1};
+	const auto finalRevision = previous.Edited(lastIdentity);
+	EXPECT_EQ((OutlineDocumentVersion{limit - 1, limit}), finalRevision);
+	EXPECT_EQ(limit - 1, lastIdentity);
+	const auto fresh = finalRevision.Edited(lastIdentity);
+	EXPECT_EQ((OutlineDocumentVersion{limit, 0}), fresh);
+	EXPECT_EQ(limit, lastIdentity);
+	EXPECT_FALSE((OutlineDocumentVersion{limit, limit}).Edited(lastIdentity).IsValid());
+	EXPECT_FALSE(OutlineDocumentVersion::Fresh(lastIdentity).IsValid());
+	EXPECT_FALSE(OutlineDocumentVersion{}.Edited(lastIdentity).IsValid());
+	EXPECT_EQ(limit, lastIdentity);
 }
 
 TEST(OutlineWorkbenchTool, TwentyCollapseReopenCyclesRetainCachedModelWithoutRefresh)
@@ -530,8 +630,10 @@ TEST(OutlineWorkbenchTool, MalformedDialogTemplateFailsClosed)
 
 TEST(OutlineParserWorker, CloseDetachesWorkerNormallyAndIsIdempotent)
 {
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker;
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	EXPECT_TRUE(worker.GetStateSnapshot().acceptingNotifications);
 
 	// Close is owner-thread initiated but completion is retired by a reaper;
@@ -551,8 +653,10 @@ TEST(OutlineParserWorker, SameVersionDeduplicatesAndLatestPendingWins)
 	// barrier makes the v2 -> v3 pending replacement happen before v1 can exit;
 	// Close has a separate cancellation-responsive parser test below.
 	BlockingOutlineParser parser(false);
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker(parser.Function());
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	const auto first = MakeWorkerSnapshot(41, 1);
 	const auto second = MakeWorkerSnapshot(41, 2);
 	const auto latest = MakeWorkerSnapshot(41, 3);
@@ -572,7 +676,7 @@ TEST(OutlineParserWorker, SameVersionDeduplicatesAndLatestPendingWins)
 	const auto queued = worker.GetStateSnapshot();
 	EXPECT_TRUE(queued.active);
 	EXPECT_TRUE(queued.pending);
-	EXPECT_EQ(latest->documentVersion, queued.pendingVersion);
+	EXPECT_EQ(latest->metadata.documentVersion, queued.pendingVersion);
 	EXPECT_FALSE(queued.resultPending);
 	EXPECT_FALSE(queued.resultMessagePosted);
 	parser.Release();
@@ -586,15 +690,48 @@ TEST(OutlineParserWorker, SameVersionDeduplicatesAndLatestPendingWins)
 	EXPECT_EQ(1u, done.supersededCount);
 	EXPECT_FALSE(done.active);
 	EXPECT_FALSE(done.pending);
+	EXPECT_TRUE(done.resultPending);
+	EXPECT_TRUE(done.resultMessagePosted);
+	const auto result = worker.TakePendingResult(target.Get());
+	ASSERT_NE(nullptr, result);
+	EXPECT_EQ(OutlineWorkerTerminal::Parsed, result->Terminal());
+	EXPECT_EQ(queued.pendingGeneration, result->Generation());
+	EXPECT_EQ(latest->metadata.documentVersion, result->Parse().DocumentVersion());
+	EXPECT_FALSE(worker.TakePendingResult(target.Get()));
+	const auto consumed = worker.GetStateSnapshot();
+	EXPECT_FALSE(consumed.resultPending);
+	EXPECT_FALSE(consumed.resultMessagePosted);
+	worker.Close();
+}
+
+TEST(OutlineParserWorker, DestroyedReceiverDropsTheUndeliverableResult)
+{
+	BlockingOutlineParser parser(false);
+	OutlineParserWorker worker(parser.Function());
+	{
+		MessageOnlyWindow target;
+		ASSERT_NE(nullptr, target.Get());
+		worker.SetNotificationWindow(target.Get(), true);
+		EXPECT_EQ(OutlineWorkerRequestStatus::Started,
+			worker.Submit(MakeWorkerSnapshot(42, 1), OUTLINE_CPP, OUTLINE_CPP, 9).status);
+		EXPECT_TRUE(parser.WaitForCalls(1));
+	} // Destroy the actual receiver while its parse is still blocked.
+	parser.Release();
+	ASSERT_TRUE(WaitForWorkerIdle(worker));
+	const auto done = worker.GetStateSnapshot();
+	EXPECT_EQ(1u, done.completedCount);
 	EXPECT_FALSE(done.resultPending);
+	EXPECT_FALSE(done.resultMessagePosted);
 	worker.Close();
 }
 
 TEST(OutlineParserWorker, CloseCancelsRunningAndPendingJobsBeforeReturning)
 {
 	BlockingOutlineParser parser;
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker(parser.Function());
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	EXPECT_EQ(OutlineWorkerRequestStatus::Started,
 		worker.Submit(MakeWorkerSnapshot(52, 1), OUTLINE_CPP, OUTLINE_CPP, 0).status);
 	ASSERT_TRUE(parser.WaitForCalls(1));
@@ -614,8 +751,10 @@ TEST(OutlineParserWorker, CloseCancelsRunningAndPendingJobsBeforeReturning)
 TEST(OutlineParserWorker, CloseDoesNotWaitForUnresponsiveParser)
 {
 	BlockingOutlineParser parser(false);
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker(parser.Function());
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	EXPECT_EQ(OutlineWorkerRequestStatus::Started,
 		worker.Submit(MakeWorkerSnapshot(53, 1), OUTLINE_CPP, OUTLINE_CPP, 0).status);
 	ASSERT_TRUE(parser.WaitForCalls(1));
@@ -641,8 +780,10 @@ TEST(OutlineParserWorker, CloseDoesNotWaitForUnresponsiveParser)
 TEST(OutlineParserWorker, EditCancelsObsoleteActiveWorkBeforeDebounceFires)
 {
 	BlockingOutlineParser parser;
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker(parser.Function());
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	EXPECT_EQ(OutlineWorkerRequestStatus::Started,
 		worker.Submit(MakeWorkerSnapshot(55, 1), OUTLINE_CPP, OUTLINE_CPP, 0).status);
 	ASSERT_TRUE(parser.WaitForCalls(1));
@@ -661,8 +802,10 @@ TEST(OutlineParserWorker, EditCancelsObsoleteActiveWorkBeforeDebounceFires)
 TEST(OutlineParserWorker, EditDiscardsObsoletePendingWorkWithoutStartingIt)
 {
 	BlockingOutlineParser parser;
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker(parser.Function());
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	worker.SetPromotionPausedForTest(true);
 	EXPECT_EQ(OutlineWorkerRequestStatus::Started,
 		worker.Submit(MakeWorkerSnapshot(56, 1), OUTLINE_CPP, OUTLINE_CPP, 0).status);
@@ -682,8 +825,10 @@ TEST(OutlineParserWorker, EditDiscardsObsoletePendingWorkWithoutStartingIt)
 TEST(OutlineParserWorker, PendingOnlyReplacementIsLatestWinsAndCounted)
 {
 	BlockingOutlineParser parser(false);
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker(parser.Function());
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	worker.SetPromotionPausedForTest(true);
 
 	const auto first = worker.Submit(MakeWorkerSnapshot(57, 1), OUTLINE_CPP, OUTLINE_CPP, 0);
@@ -707,8 +852,10 @@ TEST(OutlineParserWorker, PendingOnlyReplacementIsLatestWinsAndCounted)
 
 TEST(OutlineParserWorker, GenerationExhaustionFailsClosedWithoutZeroGeneration)
 {
+	MessageOnlyWindow target;
+	ASSERT_NE(nullptr, target.Get());
 	OutlineParserWorker worker;
-	worker.SetNotificationWindow(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(1)), true);
+	worker.SetNotificationWindow(target.Get(), true);
 	worker.SetNextGenerationForTest((std::numeric_limits<std::uint64_t>::max)());
 	const auto submission = worker.Submit(
 		MakeWorkerSnapshot(58, 1), OUTLINE_CPP, OUTLINE_CPP, 0);
@@ -729,11 +876,7 @@ TEST(OutlineParserWorker, CloseDropsPostedResultAndKeepsDeliveryBounded)
 		int outlineType,
 		int listType,
 		const OutlineParserWorker::CancelToken& ) {
-			OutlineParseResult result;
-			result.documentVersion = snapshot.documentVersion;
-			result.outlineType = outlineType;
-			result.listType = listType;
-			return result;
+			return OutlineParseResult(snapshot, outlineType, listType);
 		});
 	worker.SetNotificationWindow(target.Get(), true);
 	EXPECT_EQ(OutlineWorkerRequestStatus::Started,
@@ -744,7 +887,46 @@ TEST(OutlineParserWorker, CloseDropsPostedResultAndKeepsDeliveryBounded)
 	EXPECT_TRUE(posted.resultMessagePosted);
 	worker.Close();
 	target.Drain();
+	EXPECT_FALSE(worker.TakePendingResult(target.Get()));
+}
+
+TEST(OutlineParserWorker, OnlyTheCurrentReceiverMayClaimAPostedResultOnce)
+{
+	MessageOnlyWindow previous;
+	MessageOnlyWindow current;
+	ASSERT_NE(nullptr, previous.Get());
+	ASSERT_NE(nullptr, current.Get());
+	OutlineParserWorker worker([](const OutlineDocumentSnapshot& snapshot, int type, int list,
+		const OutlineParserWorker::CancelToken&) { return OutlineParseResult(snapshot, type, list); });
+	worker.SetNotificationWindow(previous.Get(), true);
+	ASSERT_EQ(OutlineWorkerRequestStatus::Started,
+		worker.Submit(MakeWorkerSnapshot(63, 1), OUTLINE_CPP, OUTLINE_CPP, 0).status);
+	ASSERT_TRUE(WaitForPostedResult(worker));
+	worker.SetNotificationWindow(current.Get(), true);
+	EXPECT_FALSE(worker.TakePendingResult(current.Get()));
+	const auto latest = worker.Submit(MakeWorkerSnapshot(63, 2), OUTLINE_CPP, OUTLINE_CPP, 7);
+	ASSERT_EQ(OutlineWorkerRequestStatus::Started, latest.status);
+	ASSERT_TRUE(WaitForPostedResult(worker));
 	EXPECT_FALSE(worker.TakePendingResult(nullptr));
+	EXPECT_FALSE(worker.TakePendingResult(previous.Get()));
+	EXPECT_TRUE(worker.GetStateSnapshot().resultMessagePosted);
+	auto result = worker.TakePendingResult(current.Get());
+	ASSERT_TRUE(result);
+	EXPECT_EQ(latest.generation, result->Generation());
+	EXPECT_EQ(OutlineWorkerTerminal::Parsed, result->Terminal());
+	EXPECT_EQ((OutlineDocumentVersion{63, 2}), result->Parse().DocumentVersion());
+	const auto& timings = result->Parse().Timings();
+	EXPECT_EQ(timings.SnapshotCaptureUs() + timings.QueueWaitUs()
+		+ timings.ParserUs() + timings.DtoConstructionUs(), timings.TotalUs());
+	auto uiTimings = timings;
+	uiTimings.Record(OutlinePhaseTimings::Phase::Tree, 42);
+	uiTimings.Commit(50, 75);
+	EXPECT_EQ(0u, timings.NativeCommitUs());
+	EXPECT_EQ(0u, timings.ElapsedUs(OutlinePhaseTimings::Phase::Tree));
+	EXPECT_EQ(50u, uiTimings.NativeCommitUs());
+	EXPECT_EQ(42u, uiTimings.ElapsedUs(OutlinePhaseTimings::Phase::Tree));
+	EXPECT_FALSE(worker.TakePendingResult(current.Get()));
+	EXPECT_FALSE(worker.GetStateSnapshot().resultMessagePosted);
 }
 
 TEST(OutlineParserWorker, LatestFailureIsDeliveredAsOneTerminalOutcome)
@@ -764,22 +946,32 @@ TEST(OutlineParserWorker, LatestFailureIsDeliveredAsOneTerminalOutcome)
 	const auto state = worker.GetStateSnapshot();
 	EXPECT_EQ(1u, state.failedCount);
 	EXPECT_EQ(OutlineWorkerTerminal::Failed, state.lastTerminal);
-	const auto result = worker.TakePendingResult(nullptr);
+	const auto result = worker.TakePendingResult(target.Get());
 	ASSERT_NE(nullptr, result);
-	EXPECT_EQ(OutlineWorkerTerminal::Failed, result->terminal);
-	EXPECT_EQ(submission.generation, result->generation);
+	EXPECT_EQ(OutlineWorkerTerminal::Failed, result->Terminal());
+	EXPECT_EQ(submission.generation, result->Generation());
+	EXPECT_EQ((OutlineDocumentVersion{69, 1}), result->Parse().DocumentVersion());
+	const auto& timings = result->Parse().Timings();
+	EXPECT_EQ(7u, timings.SnapshotCaptureUs());
+	EXPECT_EQ(timings.SnapshotCaptureUs() + timings.QueueWaitUs(), timings.TotalUs());
+	EXPECT_EQ(nullptr, worker.TakePendingResult(target.Get()));
 	worker.Close();
+	worker.SetNotificationWindow(target.Get(), true);
+	EXPECT_FALSE(worker.GetStateSnapshot().acceptingNotifications);
+	EXPECT_EQ(OutlineWorkerRequestStatus::Closed,
+		worker.Submit(MakeWorkerSnapshot(69, 2), OUTLINE_CPP, OUTLINE_CPP, 0).status);
 }
 
 TEST(OutlineParserWorker, SnapshotParserReturnsLogicalPositionsWithoutLayoutFence)
 {
-	OutlineDocumentSnapshot snapshot;
-	snapshot.documentVersion = { 74, 1 };
-	snapshot.filePath = L"fixture.cpp";
-	snapshot.cppAnonymousName = L"<anonymous>";
-	snapshot.cppDefinitionPosition = L"<definition>";
-	snapshot.javaDefinitionPosition = L"<definition>";
-	snapshot.appendText.emplace(FL_OBJ_CLASS, L" class");
+	OutlineDocumentSnapshot snapshot({
+		.documentVersion = { 74, 1 },
+		.filePath = L"fixture.cpp",
+		.cppAnonymousName = L"<anonymous>",
+		.cppDefinitionPosition = L"<definition>",
+		.javaDefinitionPosition = L"<definition>",
+		.appendText = { { FL_OBJ_CLASS, L" class" } }
+	});
 	ASSERT_TRUE(snapshot.AppendLine(L"class Sample {\r\n"));
 	ASSERT_TRUE(snapshot.AppendLine(L"\r\n"));
 	ASSERT_TRUE(snapshot.AppendLine(L"\r\n"));
@@ -787,24 +979,25 @@ TEST(OutlineParserWorker, SnapshotParserReturnsLogicalPositionsWithoutLayoutFenc
 	ASSERT_TRUE(snapshot.AppendLine(L"};"));
 	ASSERT_TRUE(snapshot.IsValid());
 	ASSERT_EQ(5, snapshot.LineCount());
-	for( const auto& span : snapshot.lineSpans ) {
-		ASSERT_LT(span.offset + span.length, snapshot.textWithEol.size());
-		EXPECT_EQ(L'\0', snapshot.textWithEol[span.offset + span.length]);
+	for( int index = 0; index < snapshot.LineCount(); ++index ) {
+		const auto line = snapshot.Line(index);
+		ASSERT_TRUE(line.has_value());
+		EXPECT_EQ(L'\0', line->data()[line->size()]);
 	}
 	const auto cppResult = OutlineParserWorker::ParseSnapshot(
 		snapshot, OUTLINE_CPP, OUTLINE_CPP, std::make_shared<std::atomic_bool>(false));
-	ASSERT_EQ(2u, cppResult.symbols.size());
-	EXPECT_EQ(1, cppResult.symbols[0].logicalLine);
-	EXPECT_EQ(1, cppResult.symbols[0].logicalColumn);
-	EXPECT_EQ(L"Sample", cppResult.symbols[0].name);
-	EXPECT_EQ(FL_OBJ_CLASS, cppResult.symbols[0].info);
-	EXPECT_EQ(0, cppResult.symbols[0].depth);
-	EXPECT_EQ(4, cppResult.symbols[1].logicalLine);
-	EXPECT_EQ(1, cppResult.symbols[1].logicalColumn);
-	EXPECT_EQ(L"Sample::Method", cppResult.symbols[1].name);
-	EXPECT_EQ(FL_OBJ_FUNCTION, cppResult.symbols[1].info);
-	EXPECT_EQ(0, cppResult.symbols[1].depth);
-	EXPECT_EQ(L" class", cppResult.appendText.at(FL_OBJ_CLASS));
+	ASSERT_EQ(2u, cppResult.Symbols().size());
+	EXPECT_EQ(1, cppResult.Symbols()[0].LogicalLine());
+	EXPECT_EQ(1, cppResult.Symbols()[0].LogicalColumn());
+	EXPECT_EQ(L"Sample", cppResult.Symbols()[0].Name());
+	EXPECT_EQ(FL_OBJ_CLASS, cppResult.Symbols()[0].Info());
+	EXPECT_EQ(0, cppResult.Symbols()[0].Depth());
+	EXPECT_EQ(4, cppResult.Symbols()[1].LogicalLine());
+	EXPECT_EQ(1, cppResult.Symbols()[1].LogicalColumn());
+	EXPECT_EQ(L"Sample::Method", cppResult.Symbols()[1].Name());
+	EXPECT_EQ(FL_OBJ_FUNCTION, cppResult.Symbols()[1].Info());
+	EXPECT_EQ(0, cppResult.Symbols()[1].Depth());
+	EXPECT_EQ(L" class", cppResult.AppendText().at(FL_OBJ_CLASS));
 		ASSERT_EQ(2u, cppResult.TreeNodes().size());
 		EXPECT_FALSE(cppResult.TreeNodes()[0].IsDummy());
 		EXPECT_EQ(0, cppResult.TreeNodes()[0].SymbolIndex());
@@ -813,9 +1006,9 @@ TEST(OutlineParserWorker, SnapshotParserReturnsLogicalPositionsWithoutLayoutFenc
 		EXPECT_EQ(1, cppResult.TreeNodes()[1].SymbolIndex());
 		EXPECT_EQ(0, cppResult.TreeNodes()[1].ParentNodeIndex());
 		EXPECT_EQ(L"Method", cppResult.TreeNodes()[1].Label());
-	EXPECT_EQ(0u, cppResult.timings.nativeCommitUs);
+	EXPECT_EQ(0u, cppResult.Timings().NativeCommitUs());
 	{
-		std::vector<bool> symbolSeen(cppResult.symbols.size(), false);
+		std::vector<bool> symbolSeen(cppResult.Symbols().size(), false);
 		for( std::size_t nodeIndex = 0; nodeIndex < cppResult.TreeNodes().size(); ++nodeIndex ) {
 			const auto& node = cppResult.TreeNodes()[nodeIndex];
 			EXPECT_TRUE(node.ParentNodeIndex() < static_cast<int>(nodeIndex));
@@ -828,11 +1021,12 @@ TEST(OutlineParserWorker, SnapshotParserReturnsLogicalPositionsWithoutLayoutFenc
 		for( const bool seen : symbolSeen ) EXPECT_TRUE(seen);
 	}
 
-	OutlineDocumentSnapshot javaSnapshot;
-	javaSnapshot.documentVersion = { 75, 1 };
-	javaSnapshot.filePath = L"fixture.java";
-	javaSnapshot.javaDefinitionPosition = L"<definition>";
-	javaSnapshot.appendText.emplace(FL_OBJ_FUNCTION, L" function");
+	OutlineDocumentSnapshot javaSnapshot({
+		.documentVersion = { 75, 1 },
+		.filePath = L"fixture.java",
+		.javaDefinitionPosition = L"<definition>",
+		.appendText = { { FL_OBJ_FUNCTION, L" function" } }
+	});
 	ASSERT_TRUE(javaSnapshot.AppendLine(L"class Sample {\r\n"));
 	ASSERT_TRUE(javaSnapshot.AppendLine(L"\r\n"));
 	ASSERT_TRUE(javaSnapshot.AppendLine(L"\r\n"));
@@ -840,18 +1034,18 @@ TEST(OutlineParserWorker, SnapshotParserReturnsLogicalPositionsWithoutLayoutFenc
 	ASSERT_TRUE(javaSnapshot.AppendLine(L"}"));
 	const auto javaResult = OutlineParserWorker::ParseSnapshot(
 		javaSnapshot, OUTLINE_JAVA, OUTLINE_JAVA, std::make_shared<std::atomic_bool>(false));
-	ASSERT_EQ(2u, javaResult.symbols.size());
-	EXPECT_EQ(1, javaResult.symbols[0].logicalLine);
-	EXPECT_EQ(1, javaResult.symbols[0].logicalColumn);
-	EXPECT_EQ(L"Sample::<definition>", javaResult.symbols[0].name);
-	EXPECT_EQ(FL_OBJ_DEFINITION, javaResult.symbols[0].info);
-	EXPECT_EQ(0, javaResult.symbols[0].depth);
-	EXPECT_EQ(4, javaResult.symbols[1].logicalLine);
-	EXPECT_EQ(1, javaResult.symbols[1].logicalColumn);
-	EXPECT_EQ(L"Sample::Method", javaResult.symbols[1].name);
-	EXPECT_EQ(FL_OBJ_FUNCTION, javaResult.symbols[1].info);
-	EXPECT_EQ(0, javaResult.symbols[1].depth);
-	EXPECT_EQ(L" function", javaResult.appendText.at(FL_OBJ_FUNCTION));
+	ASSERT_EQ(2u, javaResult.Symbols().size());
+	EXPECT_EQ(1, javaResult.Symbols()[0].LogicalLine());
+	EXPECT_EQ(1, javaResult.Symbols()[0].LogicalColumn());
+	EXPECT_EQ(L"Sample::<definition>", javaResult.Symbols()[0].Name());
+	EXPECT_EQ(FL_OBJ_DEFINITION, javaResult.Symbols()[0].Info());
+	EXPECT_EQ(0, javaResult.Symbols()[0].Depth());
+	EXPECT_EQ(4, javaResult.Symbols()[1].LogicalLine());
+	EXPECT_EQ(1, javaResult.Symbols()[1].LogicalColumn());
+	EXPECT_EQ(L"Sample::Method", javaResult.Symbols()[1].Name());
+	EXPECT_EQ(FL_OBJ_FUNCTION, javaResult.Symbols()[1].Info());
+	EXPECT_EQ(0, javaResult.Symbols()[1].Depth());
+	EXPECT_EQ(L" function", javaResult.AppendText().at(FL_OBJ_FUNCTION));
 		ASSERT_EQ(3u, javaResult.TreeNodes().size());
 		EXPECT_TRUE(javaResult.TreeNodes()[0].IsDummy());
 		EXPECT_EQ(L"Sample", javaResult.TreeNodes()[0].Label());
@@ -868,42 +1062,51 @@ TEST(OutlineParserWorker, SnapshotParserReturnsLogicalPositionsWithoutLayoutFenc
 
 TEST(OutlineDocumentSnapshot, RejectsMalformedRangesAndPreservesEmptyLineBoundaries)
 {
-	OutlineDocumentSnapshot snapshot;
-	snapshot.documentVersion = { 81, 1 };
+	const OutlineDocumentSnapshot::Metadata source{ .documentVersion = { 81, 1 } };
+	OutlineDocumentSnapshot snapshot(source);
+	ASSERT_TRUE(snapshot.ReserveLines(4));
 	ASSERT_TRUE(snapshot.AppendLine(L"first\r\n"));
 	ASSERT_TRUE(snapshot.AppendLine(L""));
 	ASSERT_TRUE(snapshot.AppendLine(L""));
 	ASSERT_TRUE(snapshot.AppendLine(L"last"));
 	ASSERT_TRUE(snapshot.IsValid());
 	ASSERT_EQ(4, snapshot.LineCount());
-	EXPECT_LT(snapshot.lineSpans[0].offset + snapshot.lineSpans[0].length,
-		snapshot.lineSpans[1].offset);
-	EXPECT_EQ(snapshot.lineSpans[1].offset + 1, snapshot.lineSpans[2].offset);
+	const auto first = snapshot.Line(0);
+	const auto blank = snapshot.Line(1);
+	const auto next = snapshot.Line(2);
+	ASSERT_TRUE(first && blank && next);
+	EXPECT_EQ(L"first\r\n", *first);
+	EXPECT_TRUE(blank->empty());
+	EXPECT_TRUE(next->empty());
+	EXPECT_EQ(first->data() + first->size() + 1, blank->data());
+	EXPECT_EQ(blank->data() + 1, next->data());
+	EXPECT_FALSE(snapshot.Line(4));
 
-	auto outOfRange = snapshot;
-	outOfRange.lineSpans[0].offset = outOfRange.textWithEol.size();
+	const OutlineDocumentSnapshot outOfRange(source, std::wstring(1, L'\0'), { { 1, 0 } });
 	EXPECT_FALSE(outOfRange.IsValid());
-
-	auto missingSeparator = snapshot;
-	ASSERT_FALSE(missingSeparator.textWithEol.empty());
-	missingSeparator.textWithEol.pop_back();
+	EXPECT_FALSE(outOfRange.Line(0));
+	const OutlineDocumentSnapshot missingSeparator(source, L"last", { { 0, 4 } });
 	EXPECT_FALSE(missingSeparator.IsValid());
-
-	auto tooLong = snapshot;
-	tooLong.lineSpans[0].length = static_cast<std::size_t>((std::numeric_limits<int>::max)()) + 1u;
+	EXPECT_FALSE(missingSeparator.Line(0));
+	const OutlineDocumentSnapshot wrongSeparator(source, L"last!", { { 0, 4 } });
+	EXPECT_FALSE(wrongSeparator.IsValid());
+	EXPECT_FALSE(wrongSeparator.Line(0));
+	const OutlineDocumentSnapshot tooLong(source, std::wstring(1, L'\0'), {
+		{ 0, static_cast<std::size_t>((std::numeric_limits<int>::max)()) + 1u }
+	});
 	EXPECT_FALSE(tooLong.IsValid());
+	EXPECT_FALSE(tooLong.Line(0));
 	EXPECT_THROW(
 		(void)OutlineParserWorker::ParseSnapshot(
 			tooLong, OUTLINE_CPP, OUTLINE_CPP, std::make_shared<std::atomic_bool>(false)),
 		std::invalid_argument);
 
-	OutlineDocumentSnapshot empty;
-	empty.documentVersion = { 82, 1 };
+	const OutlineDocumentSnapshot empty({ .documentVersion = { 82, 1 } });
 	EXPECT_TRUE(empty.IsValid());
 	EXPECT_EQ(0, empty.LineCount());
 	const auto emptyResult = OutlineParserWorker::ParseSnapshot(
 		empty, OUTLINE_JAVA, OUTLINE_JAVA, std::make_shared<std::atomic_bool>(false));
-	EXPECT_TRUE(emptyResult.symbols.empty());
+	EXPECT_TRUE(emptyResult.Symbols().empty());
 }
 
 } // namespace

@@ -6,9 +6,11 @@
 */
 #include "pch.h"
 #include "parse/CWordParse.h"
+#include "parse/DetectIndentationStyle.h"
 
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string_view>
 #include "charset/charcode.h"
 #include "mem/CNativeW.h"
@@ -23,6 +25,26 @@ std::ostream& operator<<(std::ostream& os, ECharKind kind)
 }
 
 namespace parse {
+
+TEST(WordParse, CountsLeadingSeparatorsAndStopsAtTheSuppliedBoundary)
+{
+	wchar_t text[] = L",\t単語末,次";
+	wchar_t* begin = nullptr;
+	int length = -1;
+	// End the span before the last character of a longer token.
+	EXPECT_EQ(4, CWordParse::GetWord(text, 4, L",\t", &begin, &length));
+	EXPECT_EQ(text + 2, begin);
+	EXPECT_EQ(2, length);
+	EXPECT_EQ(5, CWordParse::GetWord(text, 7, L",\t", &begin, &length));
+	EXPECT_EQ(text + 2, begin);
+	EXPECT_EQ(3, length);
+	EXPECT_EQ(2, CWordParse::GetWord(text, 2, L",\t", &begin, &length));
+	EXPECT_EQ(text + 2, begin);
+	EXPECT_EQ(0, length);
+	EXPECT_EQ(0, CWordParse::GetWord(text, 0, L",\t", &begin, &length));
+	EXPECT_EQ(text + 0, begin);
+	EXPECT_EQ(0, length);
+}
 
 TEST(IsURL, HttpProtocol)
 {
@@ -414,6 +436,18 @@ TEST(SearchPrevWordPosition, RespectsBooleanArgument)
 	EXPECT_EQ(7, columnNew);
 }
 
+TEST(WordPosition, RejectsLengthsAndIndicesOutsideLogicalCoordinates)
+{
+	constexpr size_t tooLarge = static_cast<size_t>(INT_MAX) + 1;
+	CLogicInt result(7);
+	for( const auto search : { CWordParse::SearchNextWordPosition,
+			CWordParse::SearchNextWordPosition4KW, CWordParse::SearchPrevWordPosition } ){
+		EXPECT_FALSE(search(L"x", tooLarge, 0, &result, FALSE));
+		EXPECT_FALSE(search(L"x", 1, tooLarge, &result, FALSE));
+		EXPECT_EQ(7, result);
+	}
+}
+
 TEST(SearchNextWordPosition, ReturnsFalseWhenIndexIsAtEndOfString)
 {
 	EXPECT_FALSE(CWordParse::SearchNextWordPosition(L"",
@@ -497,3 +531,39 @@ TEST(WhereCurrentWord_2, ReturnsCMemoryIfSpecified)
 }
 
 } // namespace parse
+
+TEST(EditorConfigIndentation, AppliesFirstMatchingSectionAndKeepsTheTabSentinel)
+{
+	std::istringstream input(
+		"\xef\xbb\xbf# UTF-8\nroot = true\n[*.txt]\nindent_style = space\nindent_size = 4\n"
+		"[*.{h,CPP}]\nIndent_Style = TAB\nindent_size = tab\n[*.cpp]\nindent_style = space\nindent_size = 2\n");
+	const auto first = ParseEditorConfigIndentation(input, ".cpp");
+	ASSERT_TRUE(first);
+	EXPECT_EQ(IndentationStyle::Character::Tabs, first->character);
+	EXPECT_EQ(-1, first->tabSpace);
+
+	std::istringstream spaces("[*.cpp]\nindent_style = space\nindent_size = 2\n");
+	const auto second = ParseEditorConfigIndentation(spaces, ".cpp");
+	ASSERT_TRUE(second);
+	EXPECT_EQ(IndentationStyle::Character::Spaces, second->character);
+	EXPECT_EQ(2, second->tabSpace);
+}
+
+TEST(EditorConfigIndentation, StopsOnRootOrIncompleteMatchAndRejectsPartialConfiguration)
+{
+	std::istringstream unmatched("[*.h]\nindent_style = tab\nindent_size = 4\n");
+	EXPECT_FALSE(ParseEditorConfigIndentation(unmatched, ".cpp"));
+
+	std::istringstream root("\xef\xbb\xbfroot = true\n[*.h]\nindent_style = tab\nindent_size = 4\n");
+	const auto stopped = ParseEditorConfigIndentation(root, ".cpp");
+	ASSERT_TRUE(stopped);
+	EXPECT_EQ(IndentationStyle::Character::Unknown, stopped->character);
+
+	std::istringstream incomplete("[*.cpp]\nindent_style = space\n[*.cpp]\nindent_style = tab\nindent_size = 4\n");
+	const auto fallback = ParseEditorConfigIndentation(incomplete, ".cpp");
+	ASSERT_TRUE(fallback);
+	EXPECT_EQ(IndentationStyle::Character::Unknown, fallback->character);
+
+	std::istringstream invalid("[*.cpp]\nindent_style = space\nindent_size = 4\n[*.h]\nindent_size = invalid\n");
+	EXPECT_FALSE(ParseEditorConfigIndentation(invalid, ".cpp"));
+}

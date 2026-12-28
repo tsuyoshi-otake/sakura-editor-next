@@ -16,17 +16,17 @@
 #include <filesystem>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace platform::storage {
 
 //! The durable store has no encryption and is never a SecretStorage backend.
 //! Callers must store credentials and secret values in the dedicated DPAPI/credential
-//! service, not in StorageEntry::value. The implementation rejects the reserved
+//! service, not in StorageEntry::Value(). The implementation rejects the reserved
 //! `secret`/`secrets` owner namespaces as a defence-in-depth guard.
 class IAtomicFileStorageWriterLock {
 public:
@@ -39,10 +39,20 @@ enum class EAtomicFileStorageWriterLockStatus : std::uint8_t {
 	IoError,
 };
 
-struct AtomicFileStorageWriterLockResult {
-	EAtomicFileStorageWriterLockStatus status = EAtomicFileStorageWriterLockStatus::IoError;
-	std::unique_ptr<IAtomicFileStorageWriterLock> lock;
-	std::string diagnostic;
+class AtomicFileStorageWriterLockResult final {
+public:
+	AtomicFileStorageWriterLockResult(EAtomicFileStorageWriterLockStatus status,
+		std::unique_ptr<IAtomicFileStorageWriterLock> lock, std::string diagnostic) noexcept
+		: m_status(status), m_lock(std::move(lock)), m_diagnostic(std::move(diagnostic)) {}
+
+	[[nodiscard]] EAtomicFileStorageWriterLockStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] std::unique_ptr<IAtomicFileStorageWriterLock> TakeLock() && noexcept { return std::move(m_lock); }
+	[[nodiscard]] std::string TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
+
+private:
+	EAtomicFileStorageWriterLockStatus m_status;
+	std::unique_ptr<IAtomicFileStorageWriterLock> m_lock;
+	std::string m_diagnostic;
 };
 
 //! Narrow I/O seam used to deterministically inject write/flush/replace failures.
@@ -78,8 +88,6 @@ using AtomicFileStorageOpenResult = StorageAuthorityOpenResult;
 */
 class CAtomicFileStorageService final : public IStorageAuthority {
 public:
-	struct SubscriptionState;
-
 	static constexpr std::size_t kMaximumItems = kMaximumStorageItems;
 	static constexpr std::size_t kMaximumStringBytes = kMaximumStorageStringBytes;
 	static constexpr std::size_t kMaximumCompletedOperations = kMaximumStorageCompletedOperations;
@@ -88,10 +96,13 @@ public:
 	static constexpr std::size_t kMaximumCompletedPayloadBytes =
 		kMaximumPersistedBytes - kMaximumStorageSnapshotPayloadBytes - 64;
 
-	explicit CAtomicFileStorageService(std::filesystem::path directory,
-		std::uint64_t generation = 1,
-	std::size_t maxCompletedOperations = kMaximumCompletedOperations,
-		std::shared_ptr<IAtomicFileStorageFileOperations> fileOperations = {});
+	explicit CAtomicFileStorageService(std::filesystem::path directory, std::uint64_t generation = 1,
+		std::size_t maxCompletedOperations = kMaximumCompletedOperations)
+		: CAtomicFileStorageService(std::move(directory), generation, maxCompletedOperations,
+			CreateWin32AtomicFileStorageFileOperations()) {}
+	//! Tests may inject the entire I/O boundary, including the writer lease.
+	CAtomicFileStorageService(std::filesystem::path directory, std::uint64_t generation,
+		std::size_t maxCompletedOperations, std::shared_ptr<IAtomicFileStorageFileOperations> fileOperations);
 	~CAtomicFileStorageService() override;
 	CAtomicFileStorageService(const CAtomicFileStorageService&) = delete;
 	CAtomicFileStorageService& operator=(const CAtomicFileStorageService&) = delete;
@@ -102,7 +113,7 @@ public:
 
 	[[nodiscard]] StorageMutationResult Apply(const StorageMutationRequest& request) override;
 	[[nodiscard]] StorageSnapshot Snapshot() const override;
-	[[nodiscard]] std::unique_ptr<IStorageChangeSubscription> Subscribe(StorageChangeCallback callback) override;
+	[[nodiscard]] StorageChangeWatch WatchChanges(StorageChangeCallback callback) override;
 	[[nodiscard]] std::optional<StorageEntry> Find(const StorageAddress& address) const;
 
 	[[nodiscard]] const std::filesystem::path& Directory() const noexcept { return m_directory; }
@@ -125,25 +136,15 @@ private:
 		const StorageMutationRequest& request,
 		const StorageMutationResult& result,
 		std::string& diagnostic) const;
-	[[nodiscard]] bool EnqueueNotification(const StorageChangeBatch& batch);
-	void DrainNotifications();
+	[[nodiscard]] StorageMutationResult ApplyLocked(const StorageMutationRequest& request, bool& startDrain);
+	class State;
 
 	const std::filesystem::path m_directory;
 	const std::uint64_t m_generation;
 	const std::size_t m_maxCompletedOperations;
 	const std::shared_ptr<IAtomicFileStorageFileOperations> m_fileOperations;
-	mutable std::mutex m_mutex;
-	bool m_open = false;
-	bool m_persistedStateFound = false;
-	std::uint64_t m_revision = 0;
-	std::map<StorageAddress, StorageEntry> m_entries;
-	std::map<std::string, CompletedOperation> m_completedOperations;
-	std::deque<std::string> m_completedOperationOrder;
-	std::unique_ptr<IAtomicFileStorageWriterLock> m_writerLock;
-	std::shared_ptr<SubscriptionState> m_subscriptionState;
-	std::mutex m_notificationMutex;
-	std::deque<StorageChangeBatch> m_notificationQueue;
-	bool m_dispatchingNotifications = false;
+	const std::unique_ptr<State> m_state;
+	ChangePublisher m_changes;
 };
 
 } // namespace platform::storage

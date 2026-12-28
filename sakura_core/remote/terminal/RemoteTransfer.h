@@ -25,14 +25,14 @@ inline constexpr std::size_t kMaximumTransferNameBytes = 240;
 [[nodiscard]] bool ValidTransferLeafName(std::wstring_view name) noexcept;
 
 struct RemoteTransferFile {
-	std::wstring name;
-	std::vector<std::uint8_t> bytes;
+	std::wstring name{};
+	std::vector<std::uint8_t> bytes{};
 };
 
 //! Move the captured, unaliased bytes into Begin. The worker keeps immutable
 //! ownership until publication or cancellation. Never reopen the clipboard.
 struct RemoteTransferRequest {
-	std::vector<RemoteTransferFile> files;
+	std::vector<RemoteTransferFile> files{};
 };
 
 enum class RemoteTransferPhase {
@@ -45,16 +45,16 @@ struct RemoteTransferStamp {
 	std::uint64_t inputGeneration{};
 	std::uint64_t receiver{};
 	[[nodiscard]] bool Available() const noexcept { return epoch && receiver && inputGeneration; }
-	bool operator==(const RemoteTransferStamp&) const noexcept = default;
+	friend bool operator==(const RemoteTransferStamp&, const RemoteTransferStamp&) noexcept = default;
 };
 
 struct RemoteTransferSnapshot {
 	RemoteTransferPhase phase{ RemoteTransferPhase::Idle };
-	std::string transferId;
-	std::vector<std::wstring> paths;
+	std::string transferId{};
+	std::vector<std::wstring> paths{};
 	std::size_t completedBytes{};
 	std::size_t totalBytes{};
-	std::wstring errorCode;
+	std::wstring errorCode{};
 	std::uint64_t epoch{};
 	std::uint64_t inputGeneration{};
 	bool cleanupConfirmed{};

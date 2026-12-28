@@ -21,14 +21,6 @@
 #include <string_view>
 #include <vector>
 
-struct SProfileSettings
-{
-	WCHAR m_szDllLanguage[_MAX_PATH];
-	int	m_nDefaultIndex;
-	std::vector<std::wstring> m_vProfList;
-	bool m_bDefaultSelect;
-};
-
 class CDlgProfileMgr final : public CDialog
 {
 public:
@@ -42,12 +34,23 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	int		DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);	/* モーダルダイアログの表示 */
 
-protected:
+	[[nodiscard]] const wchar_t* SelectedName() const noexcept { return m_strProfileName.c_str(); }
+
+private:
+	class Settings {
+		friend class CDlgProfileMgr;
+		WCHAR m_szDllLanguage[_MAX_PATH]{};
+		int m_nDefaultIndex = 0;
+		std::vector<std::wstring> m_vProfList;
+		bool m_bDefaultSelect = false;
+	};
+	Settings m_profiles;
+	std::wstring m_strProfileName;
 
 	BOOL	OnBnClicked(int wID) override;
-	INT_PTR	DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;
+	BOOL OnLbnSelChange(ControlSource control) override;
 
 	void	SetData() override;	/* ダイアログデータの設定 */
 	void	SetData(int nSelIndex);	/* ダイアログデータの設定 */
@@ -55,17 +58,14 @@ protected:
 	int		GetData(bool bStart);	/* ダイアログデータの取得 */
 	LPVOID	GetHelpIdTable(void) override;
 
-	void	UpdateIni();
-	void	CreateProf();
-	void	DeleteProf();
-	void	RenameProf();
-	void	SetDefaultProf(int index);
-	void	ClearDefaultProf();
-public:
-	std::wstring m_strProfileName;
-
-	static bool ReadProfSettings(SProfileSettings& settings);
-	static bool WriteProfSettings(SProfileSettings& settings);
+	static bool TransferSettings(Settings& settings, bool write);
+	void Commit(Settings next, int selected);
+	[[nodiscard]] int SelectedIndex() const;
+	[[nodiscard]] bool CanUseName(const wchar_t* name, int skipIndex) const;
+	void CreateProf();
+	void DeleteProf();
+	void RenameProf();
+	void CommitRename(int row, const std::wstring& previous, const wchar_t* szText);
 };
 
 std::filesystem::path GetProfileMgrFileName();

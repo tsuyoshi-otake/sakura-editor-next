@@ -17,6 +17,7 @@
 	Please contact the copyright holders to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include "env/CDicMgr.h"
 #include <memory>
 #include "env/CHokanMgr.h"
 #include "env/CShareData.h"
@@ -29,76 +30,64 @@
 #include "apiwrap/StdControl.h"
 #include "sakura_rc.h"
 
-WNDPROC			gm_wpHokanListProc;
-
-LRESULT APIENTRY HokanList_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam )
+namespace {
+// A list belongs to a single completion window. Its subclass and context expire
+// with that child, even if another editor opens its own list in the meantime.
+LRESULT CALLBACK HokanListProc(cxx::WindowMessage::Handle list, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR id, DWORD_PTR context)
 {
-	// Modified by KEITA for WIN64 2003.9.6
-	CHokanMgr* pCHokanMgr = (CHokanMgr*)::GetWindowLongPtr( ::GetParent( hwnd ), DWLP_USER );
-
-	switch( uMsg ){
-	case WM_LBUTTONDOWN:
-	case WM_LBUTTONDBLCLK:
-		{
-			// アクティブ化を防止するために自前でリスト選択処理を実施する
-			LRESULT lResult = ::SendMessageAny( hwnd, LB_ITEMFROMPOINT, 0, lParam );
-			if( HIWORD(lResult) == 0 ){	// クライアントエリア内
-				if( uMsg == WM_LBUTTONDOWN ){
-					ApiWrap::List_SetCurSel( hwnd, LOWORD(lResult) );
-					pCHokanMgr->OnLbnSelChange( hwnd, IDC_LIST_WORDS );
-				}
-				else if( uMsg == WM_LBUTTONDBLCLK ){
-					pCHokanMgr->DoHokan(0);
-				}
+	if (message == WM_NCDESTROY) {
+		::RemoveWindowSubclass(list, HokanListProc, id);
+	} else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+		// Select without activating the popup.
+		const auto hit = ::SendMessageW(list, LB_ITEMFROMPOINT, 0, value);
+		auto* const owner = reinterpret_cast<CHokanMgr*>(context);
+		if (!HIWORD(hit) && owner && owner->GetHwnd() && ::GetParent(list) == owner->GetHwnd()) {
+			if (message == WM_LBUTTONDOWN) {
+				ApiWrap::List_SetCurSel(list, LOWORD(hit));
+				owner->OnLbnSelChange({ list, IDC_LIST_WORDS });
+			} else {
+				owner->DoHokan(0);
 			}
 		}
-		return 0;	// 本来のウィンドウプロシージャは呼ばない（アクティブ化しない）
-	default:
-		break;
+		return 0;
 	}
-	return CallWindowProc( gm_wpHokanListProc, hwnd, uMsg, wParam, lParam);
+	return ::DefSubclassProc(list, message, word, value);
+}
 }
 
-CHokanMgr::CHokanMgr()
+cxx::WindowMessage::Handle CHokanMgr::DoModeless(HINSTANCE instance,
+	cxx::WindowMessage::Handle parent, CEditView& source)
 {
-	m_cmemCurWord.SetString(L"");
-
-	m_nCurKouhoIdx = -1;
-	m_bTimerFlag = TRUE;
+	if (GetHwnd()) return nullptr;
+	ChangeView(source);
+	const auto window = ShowForView(instance, parent, IDD_HOKAN, SW_HIDE);
+	if (!window) return nullptr;
+	const auto list = GetItemHwnd(IDC_LIST_WORDS);
+	if (!list || !::SetWindowSubclass(list, HokanListProc, IDC_LIST_WORDS, reinterpret_cast<DWORD_PTR>(this))) {
+		CloseDialog(0);
+		return nullptr;
+	}
+	if (const auto* const view = BoundView()) ::SetFocus(view->GetHwnd());
+	if (window != GetHwnd()) return nullptr;
+	OnSize(false);
+	return window == GetHwnd() ? window : nullptr;
 }
 
-CHokanMgr::~CHokanMgr()
+// A plug-in or command may have detached the pane or changed the dialog's view.
+// Use the newly resolved view only if it still identifies the original target.
+CEditView* CHokanMgr::ResolveCompletionTarget(const CEditView* expected) const noexcept
 {
-}
-
-/* モードレスダイアログの表示 */
-HWND CHokanMgr::DoModeless( HINSTANCE hInstance , HWND hwndParent, LPARAM lParam )
-{
-	HWND hwndWork;
-	hwndWork = CDialog::DoModeless( hInstance, hwndParent, IDD_HOKAN, lParam, SW_HIDE );
-	::SetFocus( ((CEditView*)m_lParam)->GetHwnd() );	//エディタにフォーカスを戻す
-	OnSize( 0, 0 );
-	/* リストをフック */
-	// Modified by KEITA for WIN64 2003.9.6
-	::gm_wpHokanListProc = (WNDPROC) ::SetWindowLongPtr( GetItemHwnd( IDC_LIST_WORDS ), GWLP_WNDPROC, (LONG_PTR)HokanList_SubclassProc  );
-
-	return hwndWork;
-}
-
-/* モードレス時：対象となるビューの変更 */
-void CHokanMgr::ChangeView( LPARAM pcEditView )
-{
-	m_lParam = pcEditView;
-	return;
+	auto* const current = BoundView();
+	return current == expected ? current : nullptr;
 }
 
 void CHokanMgr::Hide( void )
 {
 	::ShowWindow( GetHwnd(), SW_HIDE );
-	m_nCurKouhoIdx = -1;
 
 	/* 入力フォーカスを受け取ったときの処理 */
-	if (auto pcEditView = std::bit_cast<CEditView*>(m_lParam)) {
+	if (auto* const pcEditView = BoundView()) {
 		pcEditView->OnSetFocus();
 	}
 }
@@ -110,7 +99,7 @@ void CHokanMgr::Hide( void )
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
 size_t CHokanMgr::Search(
-	POINT*			ppoWin,
+	const POINT*	ppoWin,
 	int				nWinHeight,
 	int				nColumnWidth,
 	const wchar_t*	pszCurWord,
@@ -122,10 +111,8 @@ size_t CHokanMgr::Search(
 	CNativeW*		pcmemHokanWord	// 2001/06/19 asa-o
 )
 {
-	CEditView* pcEditView = reinterpret_cast<CEditView*>(m_lParam);
-
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
+	auto* pcEditView = BoundView();
+	if (!pcEditView || !GetHwnd()) return 0;
 
 	/*
 	||  補完キーワードの検索
@@ -135,11 +122,11 @@ size_t CHokanMgr::Search(
 	||  ・見つかった数を返す
 	||
 	*/
-	m_vKouho.clear();
+	vector_ex<std::wstring> candidates;
 	CDicMgr::HokanSearch(
 		pszCurWord,
 		bHokanLoHiCase,								// 引数からに変更	2001/06/19 asa-o
-		m_vKouho,
+		candidates,
 		0, //Max候補数
 		pszHokanFile
 	);
@@ -149,7 +136,7 @@ size_t CHokanMgr::Search(
 		pcEditView->HokanSearchByFile(
 			pszCurWord,
 			bHokanLoHiCase,
-			m_vKouho,
+			candidates,
 			1024 // 編集中データからなので数を制限しておく
 		);
 	}
@@ -158,7 +145,7 @@ size_t CHokanMgr::Search(
 		HokanSearchByKeyword(
 			pszCurWord,
 			bHokanLoHiCase,
-			m_vKouho
+			candidates
 		);
 	}
 
@@ -181,52 +168,31 @@ size_t CHokanMgr::Search(
 		for( auto it = plugs.begin(); it != plugs.end(); ++it ){
 			//インターフェースオブジェクト準備
 			CWSHIfObj::List params;
-			std::wstring curWord = pszCurWord;
-			CComplementIfObj* objComp = new CComplementIfObj( curWord , this, nOption );
-			objComp->AddRef();
+			auto owner = CWSHIfObj::to_com_pointer(
+				std::make_unique<CComplementIfObj>(pszCurWord, std::move(candidates), nOption));
+			auto* objComp = static_cast<CComplementIfObj*>(owner.GetInterfacePtr());
 			params.push_back( objComp );
 			//プラグイン呼び出し
-			(*it)->Invoke( pcEditView, params );
-
-			objComp->Release();
+			(*it)->Invoke(pcEditView, params);
+			pcEditView = ResolveCompletionTarget(pcEditView);
+			if (!pcEditView || !GetHwnd()) return 0;
+			candidates = objComp->TakeCandidates();
 		}
 	}
 
-	if( 0 == m_vKouho.size() ){
-		m_nCurKouhoIdx = -1;
-		return 0;
+	if (candidates.empty()) return 0;
+	// 自動確定できる候補が一つだけなら、ウィンドウは表示しない。
+	if (candidates.size() == 1 && pcmemHokanWord) {
+		pcmemHokanWord->SetString(candidates.front().c_str());
+		return 1;
 	}
 
-//	2001/06/19 asa-o 候補が１つの場合補完ウィンドウは表示しない(逐次補完の場合は除く)
-	if( 1 == m_vKouho.size() ){
-		if(pcmemHokanWord != nullptr){
-			m_nCurKouhoIdx = -1;
-			pcmemHokanWord->SetString( m_vKouho[0].c_str() );
-			return 1;
-		}
-	}
-
-//	m_hFont = hFont;
-	m_poWin.x = ppoWin->x;
-	m_poWin.y = ppoWin->y;
-	m_nWinHeight = nWinHeight;
-	m_nColumnWidth = nColumnWidth;
-//	m_cmemCurWord.SetData( pszCurWord, lstrlen( pszCurWord ) );
-	m_cmemCurWord.SetString( pszCurWord );
-
-	m_nCurKouhoIdx = 0;
-//	SetCurKouhoStr();
-
-//	::ShowWindow( GetHwnd(), SW_SHOWNA );
-
-	HWND hwndList;
-	hwndList = GetItemHwnd( IDC_LIST_WORDS );
+	m_poWin = *ppoWin;
+	const auto hwndList = GetItemHwnd(IDC_LIST_WORDS);
+	if (!hwndList) return 0;
 	ApiWrap::List_ResetContent( hwndList );
-	{
-		size_t kouhoNum = m_vKouho.size();
-		for( size_t i = 0; i < kouhoNum; ++i ){
-			ApiWrap::List_AddString( hwndList, m_vKouho[i].c_str() );
-		}
+	for (const auto& candidate : candidates) {
+		ApiWrap::List_AddString(hwndList, candidate.c_str());
 	}
 	ApiWrap::List_SetCurSel( hwndList, 0 );
 
@@ -240,8 +206,8 @@ size_t CHokanMgr::Search(
 	//	May 01, 2004 genta マルチモニタ対応
 	::GetMonitorWorkRect( GetHwnd(), &rcDesktop );
 
-	nX = m_poWin.x - m_nColumnWidth;
-	nY = m_poWin.y + m_nWinHeight + 4;
+	nX = m_poWin.x - nColumnWidth;
+	nY = m_poWin.y + nWinHeight + 4;
 	nCX = m_nWidth;
 	nCY = m_nHeight;
 
@@ -307,10 +273,7 @@ size_t CHokanMgr::Search(
 //	2001/06/18 asa-o:
 	ShowTip();	// 補完ウィンドウで選択中の単語にキーワードヘルプを表示
 
-//	2003.06.25 Moca 他のメソッドで使っていないので、とりあえず削除しておく
-	const auto kouhoNum = m_vKouho.size();
-	m_vKouho.clear();
-	return kouhoNum;
+	return candidates.size();
 }
 
 void CHokanMgr::HokanSearchByKeyword(
@@ -318,12 +281,13 @@ void CHokanMgr::HokanSearchByKeyword(
 	bool 			bHokanLoHiCase,
 	vector_ex<std::wstring>& 	vKouho
 ){
-	const CEditView* pcEditView = reinterpret_cast<const CEditView*>(m_lParam);
+	const auto* const pcEditView = BoundView();
+	if (!pcEditView) return;
 	const STypeConfig& type = pcEditView->GetDocument()->m_cDocType.GetDocumentAttribute();
-	CKeyWordSetMgr& keywordMgr = m_pShareData->m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr;
+	CKeyWordSetMgr& keywordMgr = m_pShareData->EditCommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr;
 	const auto nKeyLen = int(wcslen(pszCurWord));
 	for( int n = 0; n < MAX_KEYWORDSET_PER_TYPE; n++ ){
-		int kwdset = type.m_nKeyWordSetIdx[n];
+		int kwdset = type.Syntax().KeywordSets()[n];
 		if( kwdset == -1 ){
 			continue;
 		}
@@ -348,19 +312,19 @@ void CHokanMgr::HokanSearchByKeyword(
 /*!
 	標準以外のメッセージを捕捉する
 */
-INT_PTR CHokanMgr::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CHokanMgr::DispatchEvent(cxx::WindowMessage::Handle hWnd, UINT wMsg,
+	cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	// 念のため IME 関連のメッセージが来るようならビューに処理させる
 	// 何かの環境依存（常駐ソフト？）によるものかもしれないが、
 	// フォーカスが無くても IME 関連メッセージがこっちに来るケースがあったので、その対策
 	if((wMsg >= WM_IME_STARTCOMPOSITION && wMsg <= WM_IME_KEYLAST) || (wMsg >= WM_IME_SETCONTEXT && wMsg <= WM_IME_KEYUP)){
-		CEditView* pcEditView = (CEditView*)m_lParam;
+		auto* const pcEditView = BoundView();
+		if (!pcEditView) return FALSE;
 		pcEditView->DispatchEvent( pcEditView->GetHwnd(), wMsg, wParam, lParam );
 		return TRUE;
 	}
 
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
 	switch( wMsg ){
 	case WM_MOUSEACTIVATE:
 		// アクティブにしないでおく
@@ -379,11 +343,20 @@ INT_PTR CHokanMgr::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lP
 			::GetCursorPos( &ptStart );
 			::GetWindowRect( GetHwnd(), &rcStart );
 			::SetCapture( GetHwnd() );
-			while( ::GetCapture() == GetHwnd() )
-			{
-				MSG msg;
-				if (!::GetMessage(&msg, nullptr, 0, 0)){
-					::PostQuitMessage( (int)msg.wParam );
+			// GetMessageW can dispatch sent messages before returning the queued one.
+			const auto ownsDrag = [this, hWnd]() noexcept {
+				return GetHwnd() == hWnd && ::GetCapture() == hWnd;
+			};
+			while (ownsDrag()) {
+				MSG msg{};
+				const auto status = ::GetMessageW(&msg, nullptr, 0, 0);
+				if (status <= 0) {
+					if (::GetCapture() == hWnd) ::ReleaseCapture();
+					if (status == 0) ::PostQuitMessage(static_cast<int>(msg.wParam));
+					break;
+				}
+				if (!ownsDrag()) {
+					::DispatchMessageW(&msg);
 					break;
 				}
 
@@ -444,49 +417,26 @@ INT_PTR CHokanMgr::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lP
 			}
 		}
 		return TRUE;
-	case WM_GETMINMAXINFO:
-		// 最小サイズを制限する
-		MINMAXINFO *pmmi;
-		pmmi = (MINMAXINFO*)lParam;
-		pmmi->ptMinTrackSize.x = ::GetSystemMetrics(SM_CXVSCROLL) * 4;
-		pmmi->ptMinTrackSize.y = ::GetSystemMetrics(SM_CYHSCROLL) * 4;
-		break;
 	default:
-		break;
+		return CDialog::DispatchEvent(hWnd, wMsg, wParam, lParam);
 	}
-	return result;
 }
 
-BOOL CHokanMgr::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CHokanMgr::OnMinMaxInfo(MINMAXINFO& limits)
 {
-	_SetHwnd( hwndDlg );
-	/* 基底クラスメンバ */
-//-	CreateSizeBox();
-	return CDialog::OnInitDialog( hwndDlg, wParam, lParam );
+	limits.ptMinTrackSize.x = ::GetSystemMetrics(SM_CXVSCROLL) * 4;
+	limits.ptMinTrackSize.y = ::GetSystemMetrics(SM_CYHSCROLL) * 4;
+	return FALSE;
 }
 
-BOOL CHokanMgr::OnDestroy( void )
+BOOL CHokanMgr::OnSize(bool maximized)
 {
 	/* 基底クラスメンバ */
-	CreateSizeBox();
-	return CDialog::OnDestroy();
-}
+	CDialog::OnSize(maximized);
 
-BOOL CHokanMgr::OnSize( WPARAM wParam, LPARAM lParam )
-{
-	/* 基底クラスメンバ */
-	CDialog::OnSize( wParam, lParam );
-
-	int	Controls[] = {
-		IDC_LIST_WORDS
-	};
-	constexpr auto nControls = int(std::size(Controls));
-	int		i;
-	RECT	rc;
-	HWND	hwndCtrl;
-	POINT	po;
-	RECT	rcDlg;
-
+	const auto list = GetItemHwnd(IDC_LIST_WORDS);
+	if (!list) return FALSE;
+	RECT rcDlg{};
 	::GetWindowRect(GetHwnd(), &rcDlg);
 	m_xPos = rcDlg.left;
 	m_yPos = rcDlg.top;
@@ -503,31 +453,10 @@ BOOL CHokanMgr::OnSize( WPARAM wParam, LPARAM lParam )
 	::ClientToScreen(GetHwnd(),&m_poWin);
 //	2001/06/18 End
 
-	for ( i = 0; i < nControls; ++i ){
-		hwndCtrl = GetItemHwnd( Controls[i] );
-		::GetWindowRect( hwndCtrl, &rc );
-		po.x = rc.left;
-		po.y = rc.top;
-		::ScreenToClient( GetHwnd(), &po );
-		rc.left = po.x;
-		rc.top  = po.y;
-		po.x = rc.right;
-		po.y = rc.bottom;
-		::ScreenToClient( GetHwnd(), &po );
-		rc.right = po.x;
-		rc.bottom  = po.y;
-		if( Controls[i] == IDC_LIST_WORDS ){
-			::SetWindowPos(
-				hwndCtrl,
-				nullptr,
-				rc.left,
-				rc.top,
-				nClientWidth - rc.left * 2,
-				nClientHeight - rc.top * 2/* - 20*/,
-				SWP_NOOWNERZORDER | SWP_NOZORDER
-			);
-		}
-	}
+	RECT bounds{};
+	GetItemClientRect(IDC_LIST_WORDS, bounds);
+	::SetWindowPos(list, nullptr, bounds.left, bounds.top,
+		nClientWidth - bounds.left * 2, nClientHeight - bounds.top * 2, SWP_NOOWNERZORDER | SWP_NOZORDER);
 
 //	2001/06/18 asa-o:
 	ShowTip();	// 補完ウィンドウで選択中の単語にキーワードヘルプを表示
@@ -535,7 +464,7 @@ BOOL CHokanMgr::OnSize( WPARAM wParam, LPARAM lParam )
 	return TRUE;
 }
 
-BOOL CHokanMgr::OnLbnSelChange( [[maybe_unused]] HWND hwndCtl, [[maybe_unused]] int wID )
+BOOL CHokanMgr::OnLbnSelChange(ControlSource)
 {
 //	2001/06/18 asa-o:
 	ShowTip();	// 補完ウィンドウで選択中の単語にキーワードヘルプを表示
@@ -548,11 +477,12 @@ BOOL CHokanMgr::DoHokan( int nVKey )
 	DEBUG_TRACE( L"CHokanMgr::DoHokan( nVKey==%xh )\n", nVKey );
 
 	/* 補完候補決定キー */
-	if( VK_RETURN	== nVKey && !m_pShareData->m_Common.m_sHelper.m_bHokanKey_RETURN )	return FALSE;/* VK_RETURN 補完決定キーが有効/無効 */
-	if( VK_TAB		== nVKey && !m_pShareData->m_Common.m_sHelper.m_bHokanKey_TAB ) 		return FALSE;/* VK_TAB    補完決定キーが有効/無効 */
-	if( VK_RIGHT	== nVKey && !m_pShareData->m_Common.m_sHelper.m_bHokanKey_RIGHT )		return FALSE;/* VK_RIGHT  補完決定キーが有効/無効 */
+	if( VK_RETURN	== nVKey && !m_pShareData->CommonSettings().m_sHelper.m_bHokanKey_RETURN )	return FALSE;/* VK_RETURN 補完決定キーが有効/無効 */
+	if( VK_TAB		== nVKey && !m_pShareData->CommonSettings().m_sHelper.m_bHokanKey_TAB ) 		return FALSE;/* VK_TAB    補完決定キーが有効/無効 */
+	if( VK_RIGHT	== nVKey && !m_pShareData->CommonSettings().m_sHelper.m_bHokanKey_RIGHT )		return FALSE;/* VK_RIGHT  補完決定キーが有効/無効 */
 
-	HWND hList = GetItemHwnd( IDC_LIST_WORDS );
+	const auto hList = GetItemHwnd(IDC_LIST_WORDS);
+	if (!hList) return FALSE;
 	const int nItem = ApiWrap::List_GetCurSel( hList );
 	if( LB_ERR == nItem ){
 		return FALSE;
@@ -564,65 +494,27 @@ BOOL CHokanMgr::DoHokan( int nVKey )
 	}
 
  	/* テキストを貼り付け */
-	CEditView* pcEditView = reinterpret_cast<CEditView*>(m_lParam);
+	auto* const pcEditView = BoundView();
+	if (!pcEditView) return FALSE;
 	//	Apr. 28, 2000 genta
 	pcEditView->GetCommander().HandleCommand( F_WordDeleteToStart, false, 0, 0, 0, 0 );
-	pcEditView->GetCommander().HandleCommand( F_INSTEXT_W, true, (LPARAM)strLabel.data(), strLabel.length(), TRUE, 0 );
+	auto* const target = ResolveCompletionTarget(pcEditView);
+	if (!target) return FALSE;
+	target->GetCommander().HandleCommand(F_INSTEXT_W, true,
+		cxx::WindowMessage::ToLong(strLabel.data()), strLabel.length(), TRUE, 0);
 
 	Hide();
 
 	return TRUE;
 }
 
-/*
-戻り値が -2 の場合は、アプリケーションは項目の選択を完了し、
-リスト ボックスでそれ以上の動作が必要でないことを示します。
-
-戻り値が -1 の場合は、リスト ボックスがキーストロークに応じて
-デフォルトの動作を実行することを示します。
-
- 戻り値が 0 以上の場合は、その値はリスト ボックスの項目の 0 を
-基準としたインデックスを意味し、リスト ボックスがその項目での
-キーストロークに応じてデフォルトの動作を実行することを示します。
-
-*/
-//	int CHokanMgr::OnVKeyToItem( WPARAM wParam, LPARAM lParam )
-//	{
-//		return KeyProc( wParam, lParam );
-//	}
-
-/*
-戻り値が -2 の場合は、アプリケーションは項目の選択を完了し、
-リスト ボックスでそれ以上の動作が必要でないことを示します。
-
-戻り値が -1 の場合は、リスト ボックスがキーストロークに応じて
-デフォルトの動作を実行することを示します。
-
- 戻り値が 0 以上の場合は、その値はリスト ボックスの項目の 0 を
-基準としたインデックスを意味し、リスト ボックスがその項目での
-キーストロークに応じてデフォルトの動作を実行することを示します。
-
-*/
-//	int CHokanMgr::OnCharToItem( WPARAM wParam, LPARAM lParam )
-//	{
-//		WORD vkey;
-//		WORD nCaretPos;
-//		LPARAM hwndLB;
-//		vkey = LOWORD(wParam);		// virtual-key code
-//		nCaretPos = HIWORD(wParam);	// caret position
-//		hwndLB = lParam;			// handle to list box
-//	//	switch( vkey ){
-//	//	}
-//
-//		MYTRACE( L"CHokanMgr::OnCharToItem vkey=%xh\n", vkey );
-//		return -1;
-//	}
-
-int CHokanMgr::KeyProc( WPARAM wParam, LPARAM lParam )
+// -1 consumes a key in the completion list, -2 leaves it to the editor.
+int CHokanMgr::KeyProc(cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
-	WORD vkey;
-	vkey = LOWORD(wParam);		// virtual-key code
-//	MYTRACE( L"CHokanMgr::OnVKeyToItem vkey=%xh\n", vkey );
+	const auto list = GetItemHwnd(IDC_LIST_WORDS);
+	if (!list || !BoundView()) return -2;
+	const auto vkey = LOWORD(wParam);
+
 	switch( vkey ){
 	case VK_HOME:
 	case VK_END:
@@ -631,7 +523,7 @@ int CHokanMgr::KeyProc( WPARAM wParam, LPARAM lParam )
 	case VK_PRIOR:
 	case VK_NEXT:
 		/* リストボックスのデフォルトの動作をさせる */
-		::CallWindowProc( (WNDPROC)gm_wpHokanListProc, GetItemHwnd( IDC_LIST_WORDS ), WM_KEYDOWN, wParam, lParam );
+		::SendMessageW(list, WM_KEYDOWN, wParam, lParam);
 		return -1;
 	case VK_RETURN:
 	case VK_TAB:
@@ -661,19 +553,18 @@ void CHokanMgr::ShowTip()
 				nTopItem,
 				nItemHeight;
 	POINT		point;
-	CEditView*	pcEditView;
-	HWND		hwndCtrl;
-	RECT		rcHokanWin;
+	RECT rcHokanWin{};
 
-	hwndCtrl = GetItemHwnd( IDC_LIST_WORDS );
-
+	const auto hwndCtrl = GetItemHwnd(IDC_LIST_WORDS);
+	if (!hwndCtrl) return;
 	nItem = ApiWrap::List_GetCurSel( hwndCtrl );
 	if( LB_ERR == nItem )	return ;
 
 	std::wstring strLabel;
 	if( !ApiWrap::List_GetText( hwndCtrl, nItem, strLabel ) ) return;
 
-	pcEditView = reinterpret_cast<CEditView*>(m_lParam);
+	auto* const pcEditView = BoundView();
+	if (!pcEditView) return;
 
 	// すでに辞書Tipが表示されていたら
 	if( pcEditView->m_dwTipTimer == 0 )

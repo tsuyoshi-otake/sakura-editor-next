@@ -63,19 +63,19 @@ bool CLayoutMgr::IsKinsokuKuto( wchar_t wc ) const
 }
 
 /*!
-	@brief 行の長さを計算する (2行目以降の字下げ無し)
-	
-	字下げを行わないので，常に0を返す．
-	引数は使わない．
-	
-	@return 1行の表示文字数 (常に0)
+	@brief 折り返しの2行目以降の字下げ幅を計算する．
+
+	字下げなしの場合は前の行を参照せず，常に0を返す．
+	それ以外は設定された計算方法に前の行を渡す．
+
+	@return インデントすべき文字数（字下げなしの場合は0）
 	
 	@author genta
 	@date 2002.10.01
 */
-CLayoutInt CLayoutMgr::getIndentOffset_Normal( CLayout* )
+CLayoutInt CLayoutMgr::ContinuationIndent( const CLayout* pLayoutPrev ) const
 {
-	return CLayoutInt(0);
+	return m_getIndentOffset ? (this->*m_getIndentOffset)(pLayoutPrev) : CLayoutInt(0);
 }
 
 /*!
@@ -90,7 +90,7 @@ CLayoutInt CLayoutMgr::getIndentOffset_Normal( CLayout* )
 	@date 2002.10.01 
 	@date 2002.10.07 YAZAKI 名称変更, 処理見直し
 */
-CLayoutInt CLayoutMgr::getIndentOffset_Tx2x( CLayout* pLayoutPrev )
+CLayoutInt CLayoutMgr::getIndentOffset_Tx2x( const CLayout* pLayoutPrev ) const
 {
 	//	前の行が無いときは、インデント不要。
 	if ( pLayoutPrev == nullptr ) return CLayoutInt(0);
@@ -127,7 +127,7 @@ CLayoutInt CLayoutMgr::getIndentOffset_Tx2x( CLayout* pLayoutPrev )
 	
 	@date 2002.10.01 
 */
-CLayoutInt CLayoutMgr::getIndentOffset_LeftSpace( CLayout* pLayoutPrev )
+CLayoutInt CLayoutMgr::getIndentOffset_LeftSpace( const CLayout* pLayoutPrev ) const
 {
 	//	前の行が無いときは、インデント不要。
 	if ( pLayoutPrev == nullptr ) return CLayoutInt(0);
@@ -144,8 +144,8 @@ CLayoutInt CLayoutMgr::getIndentOffset_LeftSpace( CLayout* pLayoutPrev )
 	CMemoryIterator it = CreateCMemoryIterator(pLayoutPrev);
 
 	//	Jul. 20, 2003 genta 自動インデントに準じた動作にする
-	bool bZenSpace = m_pTypeConfig->m_bAutoIndent_ZENSPACE;
-	const wchar_t* szSpecialIndentChar = m_pTypeConfig->m_szIndentChars;
+	bool bZenSpace = m_pTypeConfig->Indentation().IncludesFullWidthSpace();
+	const wchar_t* szSpecialIndentChar = m_pTypeConfig->Indentation().Characters();
 	while( !it.end() ){
 		it.scanNext();
 		if ( it.getIndexDelta() == 1 && WCODE::IsIndentChar(it.getCurrentChar(),bZenSpace) )
@@ -220,7 +220,7 @@ BOOL CLayoutMgr::CalculateTextWidth( BOOL bCalLineLen, CLayoutInt nStart, CLayou
 	if( nEnd < 0 || nEnd >= nLines )	// 算出終了行の指定なし または 文書行数以上
 		nEnd = nLines;
 	else
-		nEnd++;					// 算出終了行の次行
+		++nEnd;					// 算出終了行の次行
 
 	CLayout* pLayout;
 
@@ -258,7 +258,7 @@ BOOL CLayoutMgr::CalculateTextWidth( BOOL bCalLineLen, CLayoutInt nStart, CLayou
 #endif
 
 	// レイアウト行の最大幅を取り出す
-	for( CLayoutInt i = nStart; i < nEnd; i++ ){
+	for( CLayoutInt i = nStart; i < nEnd; ++i ){
 		if( !pLayout )
 			break;
 

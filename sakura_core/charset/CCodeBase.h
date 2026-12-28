@@ -13,6 +13,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "mem/CNativeW.h"
 #include "charset/charset.h"
@@ -27,41 +28,30 @@ enum EConvertResult{
 
 struct CommonSetting_Statusbar;
 
+//! The source view borrows the caller's input. The result owns the output,
+//! including any prefix produced before a lossy conversion or failure.
+template<class SourceView, class Output>
+class CodeConversionResult final {
+public:
+	CodeConversionResult(EConvertResult status, SourceView input, size_t count, Output output) noexcept
+		: result(status), source(input), consumed(count), m_output(std::move(output)) {}
+
+	const EConvertResult result;
+	const SourceView source;
+	const size_t consumed;
+
+	[[nodiscard]] const Output& Destination() const & noexcept { return m_output; }
+	[[nodiscard]] Output TakeDestination() && noexcept { return std::move(m_output); }
+	explicit operator bool() const noexcept { return result == RESULT_COMPLETE; }
+
+private:
+	Output m_output;
+};
+
 //! A→W変換結果
-struct SLoadFromCodeResult {
-	//! 読み込み結果
-	EConvertResult result;
-
-	//!	読み込み対象データ
-	std::string_view source;
-
-	//!	読み込んだ文字数
-	size_t consumed = 0;
-
-	//!	読み込まれたデータ
-	std::wstring destination{};
-
-	//!	読み込めたかどうか
-	explicit operator bool() const noexcept { return result == RESULT_COMPLETE; }
-};
-
+using SLoadFromCodeResult = CodeConversionResult<std::string_view, std::wstring>;
 //! W→A変換結果
-struct SConvertToCodeResult {
-	//! 書き込み結果
-	EConvertResult result;
-
-	//!	書き込み対象データ
-	std::wstring_view source;
-
-	//!	書き込んだ文字数
-	size_t consumed = 0;
-
-	//!	書き込まれたデータ
-	std::string destination{};
-
-	//!	書き込めたかどうか
-	explicit operator bool() const noexcept { return result == RESULT_COMPLETE; }
-};
+using SConvertToCodeResult = CodeConversionResult<std::wstring_view, std::string>;
 
 /*!
 	文字コード基底クラス。

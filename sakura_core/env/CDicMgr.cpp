@@ -26,24 +26,19 @@
 #include "util/string_ex.h"
 #include "config/system_constants.h"
 
-CDicMgr::CDicMgr()
-{
-	return;
-}
-
 /*!
 	キーワードの検索
 	最初に見つかったキーワードの意味を返す
 
 	@date 2006.04.10 fon 検索ヒット行を返す引数pLineを追加
 */
-BOOL CDicMgr::Search(
+bool CDicMgr::Search(
 	const wchar_t*		pszKey,				//!< 検索キーワード
 	const int			nCmpLen,			//!< 検索キーワードの長さ
-	CNativeW**			ppcmemKey,			//!< 見つかったキーワード．呼び出し元の責任で解放する．
-	CNativeW**			ppcmemMean,			//!< 見つかったキーワードに対応する辞書内容．呼び出し元の責任で解放する．
+	CNativeW& matchedKey,
+	CNativeW& meaning,
 	const WCHAR*		pszKeyWordHelpFile,	//!< キーワードヘルプファイルのパス名
-	int*				pLine				//!< 見つかったキーワードのキーワードヘルプファイル内での行番号
+	int&				pLine				//!< 見つかったキーワードのキーワードヘルプファイル内での行番号
 )
 {
 #ifdef _DEBUG
@@ -52,20 +47,17 @@ BOOL CDicMgr::Search(
 	long	i;
 	constexpr auto& pszDelimit = L" /// ";
 	constexpr auto cchDelimit = int(std::size(pszDelimit)) - 1;
-	wchar_t*	pszWork;
-	int		nRes;
-	wchar_t*	pszToken;
 	const wchar_t*	pszKeySeps = L",\0";
 
 	/* 辞書ファイル */
 	if( pszKeyWordHelpFile[0] == L'\0' ){
-		return FALSE;
+		return false;
 	}
 	// 2003.06.23 Moca 相対パスは実行ファイルからのパスとして開く
 	// 2007.05.19 ryoji 相対パスは設定ファイルからのパスを優先
 	CTextInputStream_AbsIni in(pszKeyWordHelpFile);
 	if(!in){
-		return FALSE;
+		return false;
 	}
 
 	wchar_t	szLine[LINEREADBUFSIZE];
@@ -77,16 +69,16 @@ BOOL CDicMgr::Search(
 			// auto_strlcpy(szLine,tmp.c_str(), int(std::size(szLine)));
 		}
 
-		pszWork = wcsstr( szLine, pszDelimit );
+		wchar_t* pszWork = wcsstr( szLine, pszDelimit );
 		if( nullptr != pszWork && szLine[0] != L';' ){
 			*pszWork = L'\0';
 			pszWork += cchDelimit;
 
 			/* 最初のトークンを取得します。 */
 			wchar_t *context = nullptr;
-			pszToken = wcstok_s( szLine, pszKeySeps, &context );
+			const wchar_t* pszToken = wcstok_s( szLine, pszKeySeps, &context );
 			while( nullptr != pszToken ){
-				nRes = _wcsnicmp( pszKey, pszToken, nCmpLen );	// 2006.04.10 fon
+				const int nRes = _wcsnicmp( pszKey, pszToken, nCmpLen );	// 2006.04.10 fon
 				if( 0 == nRes ){
 					int nLen = (int)wcslen(pszWork);
 					for( i = 0; i < nLen; ++i ){
@@ -95,21 +87,16 @@ BOOL CDicMgr::Search(
 							break;
 						}
 					}
-					//キーワードのセット
-					*ppcmemKey = new CNativeW;	// 2006.04.10 fon
-					(*ppcmemKey)->SetString( pszToken );
-					//意味のセット
-					*ppcmemMean = new CNativeW;
-					(*ppcmemMean)->SetString( pszWork );
-
-					*pLine = line;	// 2006.04.10 fon
-					return TRUE;
+					matchedKey.SetString(pszToken);
+					meaning.SetString(pszWork);
+					pLine = line;
+					return true;
 				}
 				pszToken = wcstok_s( nullptr, pszKeySeps, &context );
 			}
 		}
 	}
-	return FALSE;
+	return false;
 }
 
 /*
@@ -145,11 +132,7 @@ int CDicMgr::HokanSearch(
 			continue;
 		}
 
-		//コメント無視
-		if( szLine[0] == L';' )continue;
-
-		//空行無視
-		if( szLine.length() == 0 )continue;
+		if (szLine.empty() || szLine.front() == L';') continue;
 
 		if( bHokanLoHiCase ){	/* 英大文字小文字を同一視する */
 			nRet = wmemicmp( pszKey, szLine.c_str(), nKeyLen );

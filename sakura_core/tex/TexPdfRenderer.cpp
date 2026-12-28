@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "tex/TexDocument.h"
 
 #if defined(_MSC_VER) && __has_include(<winrt/Windows.Data.Pdf.h>)
@@ -88,18 +89,29 @@ Page RenderPage(std::span<const std::uint8_t> bytes, unsigned number, HANDLE can
 {
 	if (bytes.empty() || bytes.size() > kMaximumPdfBytes) return {};
 	if (cancel && ::WaitForSingleObject(cancel, 0) != WAIT_TIMEOUT) return { Status::Cancelled };
-	try {
-		winrt::init_apartment(winrt::apartment_type::multi_threaded);
-		struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
-		return Decode(bytes, number, cancel);
-	} catch (Status error) {
-		return { error };
-	} catch (const winrt::hresult_error& failure) {
-		if (failure.code() == REGDB_E_CLASSNOTREG) return { Status::RendererUnavailable };
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> Page {
+		try {
+			winrt::init_apartment(winrt::apartment_type::multi_threaded);
+			struct Apartment {
+				~Apartment()
+				{
+					// Decode has released its pages and streams. Let COM ask unused
+					// servers to drop their devices while the graphics driver is
+					// still alive. Preserve COM's normal delay for unloading DLLs.
+					::CoFreeUnusedLibraries();
+					winrt::uninit_apartment();
+				}
+			} apartment;
+			return Decode(bytes, number, cancel);
+		} catch (Status error) {
+			return { error };
+		} catch (const winrt::hresult_error& failure) {
+			if (failure.code() == REGDB_E_CLASSNOTREG) return { Status::RendererUnavailable };
+			return {};
+		}
+	}, [&]() -> Page {
 		return {};
-	} catch (...) {
-		return {};
-	}
+	});
 }
 
 } // namespace tex

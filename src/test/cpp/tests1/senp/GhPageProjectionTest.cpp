@@ -6,6 +6,8 @@
 #include "senp/github/GhRepositorySelection.h"
 #include "senp/github/SenpGitHubToolExecutor.h"
 
+#include <algorithm>
+#include <iterator>
 #include <sakura/serialization/JsoncDocument.h>
 
 #include <array>
@@ -37,7 +39,8 @@ std::string Narrowed(const std::wstring_view shape)
 {
 	std::string narrowed;
 	narrowed.reserve(shape.size());
-	for (const auto character : shape) narrowed.push_back(static_cast<char>(character));
+	std::ranges::transform(shape, std::back_inserter(narrowed),
+		[](const auto& item) { return static_cast<char>(item); });
 	return narrowed;
 }
 
@@ -60,10 +63,9 @@ bool ShapeNeedsId(const std::wstring_view shape) noexcept
 */
 class ThreadAllocPeak final {
 public:
-	ThreadAllocPeak() noexcept : m_thread(::GetCurrentThreadId())
+	ThreadAllocPeak() noexcept : m_previous(_CrtSetAllocHook(&Hook))
 	{
 		s_active = this;
-		m_previous = _CrtSetAllocHook(&Hook);
 	}
 	~ThreadAllocPeak()
 	{
@@ -83,7 +85,7 @@ private:
 		long, const unsigned char*, int)
 	{
 		auto* self = s_active;
-		if (!self || blockUse == _CRT_BLOCK || ::GetCurrentThreadId() != self->m_thread) return TRUE;
+		if (!self || blockUse == _CRT_BLOCK) return TRUE;
 		if (allocType == _HOOK_ALLOC) {
 			self->m_live += static_cast<std::ptrdiff_t>(size);
 		} else if (allocType == _HOOK_REALLOC) {
@@ -99,9 +101,9 @@ private:
 	// Signed: a measured call may free what an earlier call allocated - the
 	// projection consumes and releases the DOM the parse built - and an
 	// unsigned counter would wrap negative net movement into a giant peak.
-	inline static ThreadAllocPeak* s_active = nullptr;
-	_CRT_ALLOC_HOOK m_previous{};
-	DWORD m_thread{};
+	// The CRT asks all threads. Only the measuring thread owns a sample.
+	inline static thread_local ThreadAllocPeak* s_active = nullptr;
+	_CRT_ALLOC_HOOK m_previous;
 	std::ptrdiff_t m_live{};
 	std::ptrdiff_t m_peak{};
 };
@@ -215,7 +217,7 @@ TEST(GhPageProjection, TheValidatedDomProjectsByteIdenticallyToTheBody)
 		R"("closed_at":null,"author_association":"OWNER"}])";
 	auto parsed = platform::serialization::CJsoncDocument::ParseStrict(page);
 	ASSERT_TRUE(parsed.Succeeded());
-	const auto fromDom = ProjectRepositoryPageDocument(L"issues", std::move(*parsed.value));
+	const auto fromDom = ProjectRepositoryPageDocument(L"issues", std::move(parsed).TakeDocument());
 	const auto fromBody = ProjectRepositoryPage(L"issues", page);
 	ASSERT_TRUE(fromDom.has_value());
 	ASSERT_TRUE(fromBody.has_value());
@@ -296,12 +298,12 @@ TEST(GhPageProjection, OnePageProjectionPeaksUnderAMeasuredHeapCeiling)
 	}) {
 		ASSERT_LT(page->size(), limit);
 		std::size_t parsePeak = 0;
-		platform::serialization::JsoncDocumentParseResult parsed;
-		{
+		auto parsed = [&] {
 			ThreadAllocPeak peak;
-			parsed = platform::serialization::CJsoncDocument::ParseStrict(*page);
+			auto result = platform::serialization::CJsoncDocument::ParseStrict(*page);
 			parsePeak = peak.Peak();
-		}
+			return result;
+		}();
 		ASSERT_TRUE(parsed.Succeeded());
 		std::optional<std::string> projected;
 		std::size_t projectPeak = 0;
@@ -310,7 +312,7 @@ TEST(GhPageProjection, OnePageProjectionPeaksUnderAMeasuredHeapCeiling)
 			// parse already built, so this peak is projection alone - the parse
 			// above is the page's only one.
 			ThreadAllocPeak peak;
-			projected = ProjectRepositoryPageDocument(shape, std::move(*parsed.value));
+			projected = ProjectRepositoryPageDocument(shape, std::move(parsed).TakeDocument());
 			projectPeak = peak.Peak();
 		}
 		ASSERT_TRUE(projected.has_value());

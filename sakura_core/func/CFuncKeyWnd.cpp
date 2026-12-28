@@ -20,7 +20,7 @@
 #include "StdAfx.h"
 #include "_main/global.h"
 #include "func/CFuncKeyWnd.h"
-#include "env/CShareData.h"
+#include "CSelectLang.h"
 #include "env/DLLSHAREDATA.h"
 #include "window/CEditWnd.h"
 #include "doc/CEditDoc.h"
@@ -36,20 +36,16 @@
 //	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 CFuncKeyWnd::CFuncKeyWnd()
 : CWnd(L"::CFuncKeyWnd")
+  , m_nButtonGroupNum(kDefaultButtonGroupSize)
+  , m_nFuncCodeArr{}
 {
 	int		i;
 	LOGFONT	lf;
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
 	for( i = 0; i < int(std::size(m_szFuncNameArr)); ++i ){
 		m_szFuncNameArr[i][0] = L'\0';
 	}
 //	2002.11.04 Moca Open()側で設定
 //	m_nButtonGroupNum = 4;
-
-	for( i = 0; i < int(std::size(m_hwndButtonArr)); ++i ){
-		m_hwndButtonArr[i] = nullptr;
-	}
 
 	/* 表示用フォント */
 	/* LOGFONTの初期化 */
@@ -81,7 +77,7 @@ CFuncKeyWnd::~CFuncKeyWnd()
 }
 
 /* ウィンドウ オープン */
-HWND CFuncKeyWnd::Open( HINSTANCE hInstance, HWND hwndParent, CEditDoc* pCEditDoc, bool bSizeBox )
+cxx::WindowMessage::Handle CFuncKeyWnd::Open(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, CEditDoc* pCEditDoc, bool bSizeBox)
 {
 	LPCWSTR pszClassName = L"CFuncKeyWnd";
 
@@ -91,9 +87,9 @@ HWND CFuncKeyWnd::Open( HINSTANCE hInstance, HWND hwndParent, CEditDoc* pCEditDo
 	m_nCurrentKeyState = -1;
 
 	// 2002.11.04 Moca 変更できるように
-	m_nButtonGroupNum = m_pShareData->m_Common.m_sWindow.m_nFUNCKEYWND_GroupNum;
+	m_nButtonGroupNum = m_pShareData->CommonSettings().m_sWindow.m_nFUNCKEYWND_GroupNum;
 	if( 1 > m_nButtonGroupNum || 12 < m_nButtonGroupNum ){
-		m_nButtonGroupNum = 4;
+		m_nButtonGroupNum = kDefaultButtonGroupSize;
 	}
 
 	/* ウィンドウクラス作成 */
@@ -143,7 +139,7 @@ HWND CFuncKeyWnd::Open( HINSTANCE hInstance, HWND hwndParent, CEditDoc* pCEditDo
 	CreateButtons();
 
 	Timer_ONOFF( true ); // 20060126 aroka
-	OnTimer( GetHwnd(), WM_TIMER, IDT_FUNCWND, ::GetTickCount() );	// 初回更新	// 2006.12.20 ryoji
+	RefreshKeys();	// 初回更新	// 2006.12.20 ryoji
 
 	return GetHwnd();
 }
@@ -154,13 +150,8 @@ void CFuncKeyWnd::Close( void )
 	this->DestroyWindow();
 }
 
-///* WM_SIZE処理 */
-//void CFuncKeyWnd::OnSize(
-//	WPARAM	wParam,	// first message parameter
-//	LPARAM	lParam 	// second message parameter
-
 // WM_SIZE処理
-LRESULT CFuncKeyWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CFuncKeyWnd::OnSize(cxx::WindowMessage::Handle, UINT, cxx::WindowMessage::Word, cxx::WindowMessage::Long)
 {
 	int			nButtonWidth;
 	int			nButtonHeight;
@@ -237,72 +228,36 @@ LRESULT CFuncKeyWnd::OnSize( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 	return 0L;
 }
 
-#if 0//////////////////////////////////////////////////////////////
-LRESULT CFuncKeyWnd::DispatchEvent(
-	HWND	hwnd,	// handle of window
-	UINT	uMsg,	// message identifier
-	WPARAM	wParam,	// first message parameter
-	LPARAM	lParam 	// second message parameter
-)
+LRESULT CFuncKeyWnd::OnCommand(cxx::WindowMessage::Handle hwnd, UINT, cxx::WindowMessage::Word, cxx::WindowMessage::Long lParam)
 {
-//	if( NULL == GetHwnd() ){
-//		return 0L;
-//	}
-
-	int		i;
-	WORD	wNotifyCode;
-	WORD	wID;
-	HWND	hwndCtl;
-	switch ( uMsg ){
-
-	case WM_TIMER:		return OnTimer( hwnd, uMsg, wParam, lParam );
-	case WM_COMMAND:	return OnCommand( hwnd, uMsg, wParam, lParam );
-	case WM_SIZE:		return OnSize( hwnd, uMsg, wParam, lParam );
-	case WM_DESTROY:	return OnDestroy( hwnd, uMsg, wParam, lParam );
-
-	default:
-		return DefWindowProc( hwnd, uMsg, wParam, lParam );
-	}
-}
-#endif//////////////////////////////////////////////////////////////
-
-LRESULT CFuncKeyWnd::OnCommand( HWND hwnd, [[maybe_unused]] UINT msg, [[maybe_unused]] WPARAM wParam, LPARAM lParam )
-{
-	int		i;
-	HWND	hwndCtl;
-
-	hwndCtl = (HWND) lParam;		// handle of control
-//	switch( wNotifyCode ){
-//	case BN_PUSHED:
-		for( i = 0; i < int(std::size(m_hwndButtonArr)); ++i ){
-			if( hwndCtl == m_hwndButtonArr[i] ){
-				if( 0 != m_nFuncCodeArr[i] ){
-					::SendMessageCmd( GetParentHwnd(), WM_COMMAND, MAKELONG( m_nFuncCodeArr[i], 0 ),  (LPARAM)hwnd );
-				}
-				break;
-			}
+	const auto button = cxx::WindowMessage::Sender(lParam);
+	const auto parent = GetParentHwnd();
+	for (size_t i = 0; i < m_hwndButtonArr.size(); ++i) {
+		if (button != m_hwndButtonArr[i]) continue;
+		if (button && m_nFuncCodeArr[i] != F_DEFAULT) {
+			::SendMessageCmd(parent, WM_COMMAND, MAKELONG(m_nFuncCodeArr[i], 0), cxx::WindowMessage::ToLong(hwnd));
 		}
-		::SetFocus( GetParentHwnd() );
-//		break;
-//	}
+		break;
+	}
+	::SetFocus(parent);
 	return 0L;
 }
 
-// WM_TIMERタイマーの処理
-LRESULT CFuncKeyWnd::OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CFuncKeyWnd::OnTimer(cxx::WindowMessage::Handle, UINT, cxx::WindowMessage::Word timer, cxx::WindowMessage::Long)
 {
-// 	HWND hwnd,	// handle of window for timer messages
-//	UINT uMsg,	// WM_TIMER message
-//	UINT idEvent,	// timer identifier
-//	DWORD dwTime 	// current system time
+	if (m_updateTimer.Matches(timer)) RefreshKeys();
+	return 0L;
+}
 
-	//	return;
+// 初回表示はタイマーの起動結果にかかわらず一度更新する。
+void CFuncKeyWnd::RefreshKeys()
+{
 	if( nullptr == GetHwnd() ){
-		return 0;
+		return;
 	}
 
 	if( ::GetActiveWindow() != GetParentHwnd() && m_nCurrentKeyState != -1 ) {	//	2002/06/02 MIK	// 2006.12.20 ryoji 初回更新は処理する
-		return 0;
+		return;
 	}
 
 	int			nIdx;
@@ -321,8 +276,7 @@ LRESULT CFuncKeyWnd::OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 			// 2007.02.22 ryoji CKeyBind::GetFuncCode()を使う
 			EFunctionCode	nFuncCode = CKeyBind::GetFuncCode(
 					(WORD)(((VK_F1 + i) | ((WORD)((BYTE)(nIdx))) << 8)),
-					m_pShareData->m_Common.m_sKeyBind.m_nKeyNameArrNum,
-					m_pShareData->m_Common.m_sKeyBind.m_pKeyNameArr
+					m_pShareData->CommonSettings().m_sKeyBind
 			);
 			if( nFuncCode != m_nFuncCodeArr[i] ){
 				m_nFuncCodeArr[i] = nFuncCode;
@@ -347,7 +301,7 @@ LRESULT CFuncKeyWnd::OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 		m_nTimerCount = 0;
 		/* 機能が利用可能か調べる */
 		for( i = 0; i < int(std::size(m_szFuncNameArr)); ++i ){
-			if( IsFuncEnable( (CEditDoc*)m_pcEditDoc, m_pShareData, m_nFuncCodeArr[i]  ) ){
+			if( IsFuncEnable( m_pcEditDoc, m_pShareData, m_nFuncCodeArr[i] ) ){
 				::EnableWindow( m_hwndButtonArr[i], TRUE );
 			}else{
 				::EnableWindow( m_hwndButtonArr[i], FALSE );
@@ -355,11 +309,10 @@ LRESULT CFuncKeyWnd::OnTimer( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT 
 		}
 	}
 	m_nCurrentKeyState = nIdx;
-	return 0;
 }
 
 // WM_DESTROY処理
-LRESULT CFuncKeyWnd::OnDestroy( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT uMsg, [[maybe_unused]] WPARAM wParam, [[maybe_unused]] LPARAM lParam )
+LRESULT CFuncKeyWnd::OnDestroy(cxx::WindowMessage::Handle, UINT, cxx::WindowMessage::Word, cxx::WindowMessage::Long)
 {
 	int i;
 
@@ -380,7 +333,7 @@ LRESULT CFuncKeyWnd::OnDestroy( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UIN
 		m_hwndSizeBox = nullptr;
 	}
 
-	_SetHwnd(nullptr);
+	DetachWindow();
 
 	return 0L;
 }
@@ -437,11 +390,11 @@ void CFuncKeyWnd::CreateButtons( void )
 			nButtonHeight,		// button height
 			GetHwnd(),				// parent window
 			nullptr,				// No menu
-			(HINSTANCE) GetWindowLongPtr(GetHwnd(), GWLP_HINSTANCE),	// Modified by KEITA for WIN64 2003.9.6
+			GetAppInstance(),	// Modified by KEITA for WIN64 2003.9.6
 			nullptr				// pointer not needed
 		);
 		/* フォント変更 */
-		::SendMessageAny( m_hwndButtonArr[i], WM_SETFONT, (WPARAM)m_hFont, MAKELPARAM(TRUE, 0) );
+		::SendMessageAny( m_hwndButtonArr[i], WM_SETFONT, cxx::WindowMessage::ToWord(m_hFont), MAKELPARAM(TRUE, 0) );
 	}
 	m_nCurrentKeyState = -1;
 	return;
@@ -491,12 +444,12 @@ void CFuncKeyWnd::Timer_ONOFF( bool bStart )
 	if( nullptr != GetHwnd() ){
 		if( bStart ){
 			/* タイマーを起動 */
-			if( 0 == ::SetTimer( GetHwnd(), IDT_FUNCWND, TIMER_TIMEOUT, nullptr ) ){
+			if( !m_updateTimer.Arm(GetHwnd(), IDT_FUNCWND, TIMER_TIMEOUT) ){
 				WarningMessage(	GetHwnd(), LS(STR_ERR_DLGFUNCKEYWN1) );
 			}
 		} else {
 			/* タイマーを削除 */
-			::KillTimer( GetHwnd(), IDT_FUNCWND );
+			m_updateTimer.Stop();
 			m_nCurrentKeyState = -1;
 		}
 	}

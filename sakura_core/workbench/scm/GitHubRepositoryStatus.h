@@ -14,17 +14,29 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace workbench::scm {
 
-struct GitOutputSink;
+class GitOutputSink;
 
 //! `owner/repo` on github.com. Other hosts are not recognised: `gh` is asked for
 //! github.com only, and a remote it cannot name is simply not shown.
-struct GitHubRepositoryRef final {
-	std::string owner;
-	std::string repo;
-	[[nodiscard]] bool operator==(const GitHubRepositoryRef&) const noexcept = default;
+class GitHubRepositoryRef final {
+public:
+	GitHubRepositoryRef(std::string owner, std::string repository)
+		: m_owner(std::move(owner)), m_repository(std::move(repository)) {}
+
+	//! Both the query target and the displayed name use the same two segments.
+	[[nodiscard]] std::string FullName() const { return m_owner + "/" + m_repository; }
+	[[nodiscard]] bool operator==(const GitHubRepositoryRef& other) const noexcept
+	{
+		return m_owner == other.m_owner && m_repository == other.m_repository;
+	}
+
+private:
+	std::string m_owner;
+	std::string m_repository;
 };
 
 //! `Unknown` is the honest answer whenever `gh` is missing, unauthenticated,
@@ -32,10 +44,27 @@ struct GitHubRepositoryRef final {
 enum class EGitHubRepositoryVisibility : std::uint8_t { Unknown, Public, Private, Internal };
 
 //! What the status bar entry shows. `repository` empty means there is nothing to show.
-struct GitHubRepositoryStatus final {
-	std::optional<GitHubRepositoryRef> repository;
-	EGitHubRepositoryVisibility visibility = EGitHubRepositoryVisibility::Unknown;
-	[[nodiscard]] bool operator==(const GitHubRepositoryStatus&) const noexcept = default;
+class GitHubRepositoryStatus final {
+public:
+	GitHubRepositoryStatus() = default;
+	GitHubRepositoryStatus(GitHubRepositoryRef repository,
+		EGitHubRepositoryVisibility visibility = EGitHubRepositoryVisibility::Unknown)
+		: m_repository(std::move(repository)), m_visibility(visibility) {}
+
+	[[nodiscard]] const std::optional<GitHubRepositoryRef>& Repository() const noexcept { return m_repository; }
+	[[nodiscard]] EGitHubRepositoryVisibility Visibility() const noexcept { return m_visibility; }
+	[[nodiscard]] bool IsRestricted() const noexcept
+	{
+		return m_visibility == EGitHubRepositoryVisibility::Private || m_visibility == EGitHubRepositoryVisibility::Internal;
+	}
+	[[nodiscard]] bool operator==(const GitHubRepositoryStatus& other) const noexcept
+	{
+		return m_repository == other.m_repository && m_visibility == other.m_visibility;
+	}
+
+private:
+	std::optional<GitHubRepositoryRef> m_repository;
+	EGitHubRepositoryVisibility m_visibility{ EGitHubRepositoryVisibility::Unknown };
 };
 
 //!
@@ -52,9 +81,9 @@ struct GitHubRepositoryStatus final {
 
 //! The label text for the status bar item, `$(codicon) owner/repo[  Visibility]`.
 struct GitHubRepositoryLabelText final {
-	std::wstring publicText;
-	std::wstring privateText;
-	std::wstring internalText;
+	const std::wstring publicText;
+	const std::wstring privateText;
+	const std::wstring internalText;
 };
 [[nodiscard]] std::wstring BuildGitHubRepositoryLabel(
 	const GitHubRepositoryStatus& status, const GitHubRepositoryLabelText& text);
@@ -67,7 +96,7 @@ struct GitHubRepositoryLabelText final {
 //! Blocks; call on a worker thread. Empty when there is no such remote.
 //! The git invocation is mirrored into the "Git" Output channel through `sink`,
 //! exactly as upstream's `options.log !== false` log covers every spawned Git
-//! process; a null `sink.service` disables the mirror.
+//! process; a default sink disables the mirror.
 [[nodiscard]] std::optional<GitHubRepositoryRef> QueryGitHubRepositoryRef(
 	std::wstring_view workspaceRoot, HANDLE stop, const GitOutputSink& sink);
 

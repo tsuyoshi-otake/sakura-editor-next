@@ -36,6 +36,44 @@ TEST( MiniMapOverview, MapsEntireDocumentAndViewportConsistently )
 	EXPECT_EQ(onePixelViewport.top + 1, onePixelViewport.bottom);
 }
 
+TEST(MiniMapOverview, EmptySurfaceAndEmptyLineSpanHaveNoProjection)
+{
+	constexpr minimap::Layout empty;
+	static_assert(empty.LineToY(1) == 0);
+	static_assert(empty.YToLine(1) == 0);
+	const auto fill = minimap::Options::FromSettings({ .size = L"fill" });
+	for (const auto& layout : {
+		minimap::CalculateLayout(fill, { .lineCount = 0, .height = 200 }),
+		minimap::CalculateLayout(fill, { .lineCount = 400, .height = 0 }),
+		minimap::Layout{ 400, 2, 0, 1, 8, 1, true, 2 },
+		minimap::Layout{ 400, 2, 4, 1, -1, 0, true, 2 },
+		minimap::Layout{ 400, 500, 10, 1, 8, 1, true, 500 } }) {
+		EXPECT_EQ(0, layout.LineToY(1));
+		EXPECT_EQ(0, layout.YToLine(-1));
+		EXPECT_EQ(0, layout.CenteredEditorTopForY(12));
+		EXPECT_EQ(minimap::ViewportPixels{}, layout.viewport);
+	}
+}
+
+TEST(MiniMapOverview, SampledOffsetsShareTheWholeDocumentProjectionAtBothEdges)
+{
+	constexpr minimap::Layout onePixel{ 100, 10, 40, 3, 1, 1, true, 10 };
+	static_assert(onePixel.LineToY(9) == 0);
+	static_assert(onePixel.LineToY(50) == 1);
+	static_assert(onePixel.YToLine(100) == 10);
+	EXPECT_EQ(1, onePixel.viewport.Height());
+
+	constexpr minimap::Layout window{ 100, 80, 40, 5, 8, 1, true, 95 };
+	EXPECT_EQ(20, window.visibleLineSpan);
+	EXPECT_EQ(100, window.LastLineExclusive());
+	for (int y = -1; y <= 9; ++y) {
+		EXPECT_EQ(80 + minimap::PixelToLine(y, 20, 8), window.YToLine(y));
+	}
+	for (int line = 79; line <= 101; ++line) {
+		EXPECT_EQ(minimap::LineToPixel(line - 80, 20, 8), window.LineToY(line));
+	}
+}
+
 TEST( MiniMapOverview, ProportionalLayoutBoundsWorkToTheVisiblePixelBudget )
 {
 	minimap::Options options;
@@ -59,36 +97,54 @@ TEST( MiniMapOverview, ProportionalLayoutBoundsWorkToTheVisiblePixelBudget )
 
 TEST( MiniMapOverview, FitAndFillUseStableWholeDocumentMappings )
 {
-	minimap::Options options;
-	options.size = minimap::Size::Fit;
-	auto layout = minimap::CalculateLayout(options, {
+	const auto fitOptions = minimap::Options::FromSettings({ .size = L"fit" });
+	const auto fit = minimap::CalculateLayout(fitOptions, {
 		.lineCount = 100, .editorTopLine = 25, .editorVisibleLines = 10, .height = 600 });
-	EXPECT_EQ(2, layout.lineHeight);
-	EXPECT_FALSE(layout.sampled);
-	EXPECT_EQ(50, layout.viewport.top);
-	EXPECT_EQ(70, layout.viewport.bottom);
+	EXPECT_EQ(2, fit.lineHeight);
+	EXPECT_FALSE(fit.sampled);
+	EXPECT_EQ(50, fit.viewport.top);
+	EXPECT_EQ(70, fit.viewport.bottom);
 
-	options.size = minimap::Size::Fill;
-	layout = minimap::CalculateLayout(options, {
+	const auto fillOptions = minimap::Options::FromSettings({ .size = L"fill" });
+	const auto fill = minimap::CalculateLayout(fillOptions, {
 		.lineCount = 100, .editorTopLine = 25, .editorVisibleLines = 10, .height = 600 });
-	EXPECT_EQ(6, layout.lineHeight);
-	EXPECT_EQ(150, layout.viewport.top);
-	EXPECT_EQ(210, layout.viewport.bottom);
+	EXPECT_EQ(6, fill.lineHeight);
+	EXPECT_EQ(150, fill.viewport.top);
+	EXPECT_EQ(210, fill.viewport.bottom);
 
-	layout = minimap::CalculateLayout(options, {
+	const auto sampled = minimap::CalculateLayout(fillOptions, {
 		.lineCount = 100000, .editorTopLine = 50000, .editorVisibleLines = 100, .height = 500 });
-	EXPECT_TRUE(layout.sampled);
-	EXPECT_EQ(250, layout.viewport.top);
-	EXPECT_EQ(50000, layout.YToLine(layout.LineToY(50100)));
-	EXPECT_EQ(49950, layout.CenteredEditorTopForY(250));
+	EXPECT_TRUE(sampled.sampled);
+	EXPECT_EQ(250, sampled.viewport.top);
+	EXPECT_EQ(50000, sampled.YToLine(sampled.LineToY(50100)));
+	EXPECT_EQ(49950, sampled.CenteredEditorTopForY(250));
+}
+
+TEST( MiniMapOverview, SettingsClampLogicalScaleWithoutLimitingDevicePixels )
+{
+	const auto options = minimap::Options::FromSettings({
+		.autohide = L"scroll", .size = L"unknown", .maxColumn = -1, .scale = 10 });
+	EXPECT_EQ(minimap::AutoHide::Scroll, options.AutoHideMode());
+	EXPECT_EQ(minimap::Size::Proportional, options.Sizing());
+	EXPECT_EQ(1, options.MaxColumn());
+	EXPECT_EQ(3, options.Scale());
+	const auto zoomed = minimap::CalculateLayout(options,
+		{ .lineCount = 50, .height = 120, .deviceScale = 6 });
+	EXPECT_EQ(12, zoomed.lineHeight);
+	EXPECT_EQ(10, zoomed.visibleLineSpan);
+	EXPECT_EQ(11, minimap::PreferredWidthDip(options));
+
+	const auto slider = minimap::ApplyContextCommand(options, minimap::ContextCommand::SliderAlways);
+	EXPECT_TRUE(options.HasSamePaneLayout(slider));
+	EXPECT_FALSE(options.HasSamePaneLayout(
+		minimap::ApplyContextCommand(slider, minimap::ContextCommand::SideLeft)));
 }
 
 TEST( MiniMapOverview, PreferredWidthMatchesUpstreamColumnScaleContract )
 {
 	minimap::Options options;
 	EXPECT_EQ(128, minimap::PreferredWidthDip(options));
-	options.maxColumn = 80;
-	options.scale = 3;
+	options = minimap::Options::FromSettings({ .maxColumn = 80, .scale = 3 });
 	EXPECT_EQ(248, minimap::PreferredWidthDip(options));
 }
 
@@ -97,34 +153,32 @@ TEST( MiniMapOverview, ContextMenuCommandsApplyTheVsCodeSettingModel )
 	minimap::Options options;
 	options = minimap::ApplyContextCommand(
 		options, minimap::ContextCommand::ToggleRenderCharacters);
-	EXPECT_FALSE(options.renderCharacters);
+	EXPECT_FALSE(options.RenderCharacters());
 	options = minimap::ApplyContextCommand(options, minimap::ContextCommand::SizeFill);
-	EXPECT_EQ(minimap::Size::Fill, options.size);
+	EXPECT_EQ(minimap::Size::Fill, options.Sizing());
 	options = minimap::ApplyContextCommand(options, minimap::ContextCommand::SliderAlways);
-	EXPECT_EQ(minimap::ShowSlider::Always, options.showSlider);
+	EXPECT_EQ(minimap::ShowSlider::Always, options.SliderVisibility());
 	options = minimap::ApplyContextCommand(options, minimap::ContextCommand::SideLeft);
-	EXPECT_EQ(minimap::Side::Left, options.side);
+	EXPECT_EQ(minimap::Side::Left, options.Placement());
 	options = minimap::ApplyContextCommand(options, minimap::ContextCommand::ToggleEnabled);
-	EXPECT_FALSE(options.enabled);
+	EXPECT_FALSE(options.Enabled());
 }
 
 TEST( MiniMapOverview, CompositionOnlySettingsRetainTheOverviewRaster )
 {
 	minimap::Options original;
-	auto changed = original;
-	changed.showSlider = minimap::ShowSlider::Always;
-	changed.side = minimap::Side::Left;
-	changed.autohide = minimap::AutoHide::MouseOver;
+	auto changed = minimap::Options::FromSettings({
+		.autohide = L"mouseover", .side = L"left", .showSlider = L"always" });
 	EXPECT_TRUE(minimap::HasSameOverviewRendering(original, changed));
-	changed.renderCharacters = false;
+	changed = minimap::ApplyContextCommand(changed, minimap::ContextCommand::ToggleRenderCharacters);
 	EXPECT_FALSE(minimap::HasSameOverviewRendering(original, changed));
 }
 
 TEST( MiniMapOverview, ViewportOnlyMovementRetainsTheOverviewIdentity )
 {
 	minimap::Options options;
-	for (const auto size : { minimap::Size::Fill, minimap::Size::Fit }) {
-		options.size = size;
+	for (const auto size : { L"fill", L"fit" }) {
+		options = minimap::Options::FromSettings({ .size = size });
 		const auto top = minimap::CalculateLayout(options, {
 			.lineCount = 100, .editorTopLine = 0, .editorVisibleLines = 10, .height = 600 });
 		const auto scrolled = minimap::CalculateLayout(options, {

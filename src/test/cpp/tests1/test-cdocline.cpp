@@ -5,10 +5,16 @@
 */
 
 #include "pch.h"
+#include "doc/layout/CLayout.h"
+#include "doc/layout/CLayoutMgr.h"
 #include "doc/logic/CDocLine.h"
+#include "doc/logic/CDocLineMgr.h"
 #include "env/CReadManager.h"
+#include <array>
+#include <stdexcept>
 
 #include <string_view>
+#include <utility>
 
 TEST(CReadManager, SelectReadThreadCount)
 {
@@ -19,6 +25,126 @@ TEST(CReadManager, SelectReadThreadCount)
 	EXPECT_EQ(2, CReadManager::SelectReadThreadCount(1024 * 1024 + 1, 64));
 	EXPECT_EQ(4, CReadManager::SelectReadThreadCount(16 * 1024 * 1024, 4));
 	EXPECT_EQ(8, CReadManager::SelectReadThreadCount(128 * 1024 * 1024, 64));
+}
+
+TEST(CReadManager, LaunchFailureCancelsAndCollectsOnlyAcceptedWorkers)
+{
+	CReadManager::PartitionBatch batch;
+	constexpr std::array ranges{ 4, 3, 2, 0 };
+	bool observedCancel = false;
+	bool mainRan = false;
+	const auto launch = [&](int range, std::atomic<bool>& cancel) {
+		if (range != 4) throw std::runtime_error("launch");
+		return std::async(std::launch::deferred, [&]() -> EConvertResult {
+			observedCancel = cancel.load();
+			throw std::logic_error("later worker failure");
+		});
+	};
+	const auto main = [&](int, std::atomic<bool>&) {
+		mainRan = true;
+		return RESULT_COMPLETE;
+	};
+	EXPECT_THROW((void)batch.Run(ranges, launch, main), std::runtime_error);
+	EXPECT_FALSE(mainRan);
+	EXPECT_TRUE(observedCancel);
+	EXPECT_EQ(1, batch.Started());
+	EXPECT_EQ(1, batch.Collected());
+}
+
+TEST(CReadManager, RejectsAWorkerWithoutAResultBeforeStartingMain)
+{
+	CReadManager::PartitionBatch batch;
+	constexpr std::array ranges{ 1, 0 };
+	const auto launch = [](int, std::atomic<bool>&) {
+		return std::future<EConvertResult>{};
+	};
+	bool mainRan = false;
+	const auto main = [&](int, std::atomic<bool>&) {
+		mainRan = true;
+		return RESULT_COMPLETE;
+	};
+	EXPECT_THROW((void)batch.Run(ranges, launch, main), std::future_error);
+	EXPECT_FALSE(mainRan);
+	EXPECT_EQ(0, batch.Started());
+	EXPECT_EQ(0, batch.Collected());
+}
+
+TEST(CReadManager, MainFailureDrainsEveryWorkerAndPreservesTheFirstException)
+{
+	CReadManager::PartitionBatch batch;
+	constexpr std::array ranges{ 6, 2, 0 };
+	int canceledWorkers = 0;
+	const auto launch = [&](int range, std::atomic<bool>& cancel) {
+		return std::async(std::launch::deferred, [&, range] {
+			if (cancel.load()) ++canceledWorkers;
+			if (range == 6) throw std::logic_error("worker");
+			return RESULT_COMPLETE;
+		});
+	};
+	const auto main = [](int, std::atomic<bool>&) -> EConvertResult {
+		throw std::runtime_error("main");
+	};
+	EXPECT_THROW((void)batch.Run(ranges, launch, main), std::runtime_error);
+	EXPECT_EQ(2, canceledWorkers);
+	EXPECT_EQ(2, batch.Started());
+	EXPECT_EQ(2, batch.Collected());
+}
+
+TEST(CReadManager, WorkerFailureStopsPublicationAndStillCollectsLaterWorkers)
+{
+	CReadManager::PartitionBatch batch;
+	constexpr std::array ranges{ 5, 3, 1 };
+	bool canceled = false;
+	const auto launch = [&](int range, std::atomic<bool>& cancel) {
+		return std::async(std::launch::deferred, [&, range] {
+			if (range == 5) throw std::runtime_error("worker");
+			canceled = cancel.load();
+			return RESULT_LOSESOME;
+		});
+	};
+	const auto main = [](int range, std::atomic<bool>&) {
+		EXPECT_EQ(1, range);
+		return RESULT_COMPLETE;
+	};
+	EXPECT_THROW((void)batch.Run(ranges, launch, main), std::runtime_error);
+	EXPECT_TRUE(canceled);
+	EXPECT_EQ(2, batch.Started());
+	EXPECT_EQ(2, batch.Collected());
+}
+
+TEST(CReadManager, CancellationOutranksLossAndAnEmptyReadResetsTheCounts)
+{
+	CReadManager::PartitionBatch batch;
+	constexpr std::array ranges{ 2, 0 };
+	const auto launch = [](int, std::atomic<bool>&) {
+		return std::async(std::launch::deferred, [] { return RESULT_LOSESOME; });
+	};
+	EXPECT_EQ(RESULT_FAILURE, batch.Run(ranges, launch, [](int, std::atomic<bool>&) {
+		return RESULT_FAILURE;
+	}));
+	EXPECT_EQ(1, batch.Collected());
+	EXPECT_EQ(RESULT_LOSESOME, batch.Run(ranges, launch, [](int, std::atomic<bool>&) {
+		return RESULT_COMPLETE;
+	}));
+	EXPECT_EQ(RESULT_COMPLETE, batch.Run({}, {}, {}));
+	EXPECT_EQ(0, batch.Started());
+	EXPECT_EQ(0, batch.Collected());
+}
+
+TEST(CDocLine, WrappedLayoutBorrowsOnlyTheRequestedLogicalSegment)
+{
+	CDocLine line;
+	line.SetDocLineString(L"abcd", 4, false);
+	CLayoutMgr manager;
+	CLayout layout(&line, CLogicPoint(2, 7), CLogicInt(2), COLORIDX_TEXT, CLayoutInt(0), nullptr);
+	EXPECT_EQ(CLogicInt(-1), CLayout::GetLogicLineNo_Safe(nullptr));
+	EXPECT_EQ(CLogicInt(7), CLayout::GetLogicLineNo_Safe(&layout));
+	EXPECT_EQ(&line, layout.GetDocLineRef());
+	const auto segment = layout.GetStringRef();
+	EXPECT_EQ(2, segment.GetLength());
+	EXPECT_EQ(line.GetPtr() + 2, segment.GetPtr());
+	EXPECT_EQ(CLayoutInt(2), layout.CalcLayoutOffset(manager));
+	EXPECT_EQ(CLayoutInt(5), layout.CalcLayoutOffset(manager, CLogicInt(1), CLayoutInt(4)));
 }
 
 TEST(CDocLine, IsEmptyLine)
@@ -69,9 +195,10 @@ TEST(CDocLine, GetPtr)
 		EXPECT_EQ(nullptr, line.GetPtr());
 	}
 	{
-		std::wstring_view s = L"てきとうなもじれつ";
+		constexpr std::wstring_view s = L"てきとうなもじれつ";
+		static_assert(std::in_range<int>(s.size()));
 		CDocLine line;
-		line.SetDocLineString(s.data(), s.length(), false);
+		line.SetDocLineString(s.data(), static_cast<int>(s.size()), false);
 		EXPECT_STREQ(line.GetPtr(), s.data());
 	}
 }
@@ -114,25 +241,18 @@ TEST(CDocLine, GetDocLineStrWithEOL)
 
 		// USE_STRICT_INT 定義時は別の関数が呼ばれる
 		int n2 = 123;
-		EXPECT_EQ(line.GetDocLineStrWithEOL(&n), line.GetPtr());
-		EXPECT_EQ(n, line.GetLengthWithEOL());
+		EXPECT_EQ(line.GetDocLineStrWithEOL(&n2), line.GetPtr());
+		EXPECT_EQ(n2, static_cast<int>(line.GetLengthWithEOL()));
 	}
 	{
 		CLogicInt n(123);
 		EXPECT_EQ(CDocLine::GetDocLineStrWithEOL_Safe(nullptr, &n), nullptr);
 		EXPECT_EQ(n, CLogicInt(0));
 
-#ifdef _MSC_VER
-		n = 123;
-		CDocLine* p = reinterpret_cast<CDocLine*>(0);
-		EXPECT_EQ(p->GetDocLineStrWithEOL(&n), nullptr);
-		EXPECT_EQ(n, CLogicInt(0));
-
-		// USE_STRICT_INT 定義時は別の関数が呼ばれる
-		int n2 = 123;
-		EXPECT_EQ(p->GetDocLineStrWithEOL(&n), nullptr);
-		EXPECT_EQ(n, 0);
-#endif
+		const CDocLineMgr empty;
+		n = CLogicInt(123);
+		EXPECT_EQ(nullptr, CDocLine::GetDocLineStrWithEOL_Safe(empty.GetLine(CLogicInt(0)), &n));
+		EXPECT_EQ(CLogicInt(0), n);
 	}
 }
 
@@ -150,17 +270,14 @@ TEST(CDocLine, GetStringRefWithEOL)
 		EXPECT_EQ(ref.GetLength(), line.GetLengthWithEOL());
 	}
 	{
-		CLogicInt n(123);
 		CStringRef ref = CDocLine::GetStringRefWithEOL_Safe(nullptr);
 		EXPECT_EQ(ref.GetPtr(), nullptr);
 		EXPECT_EQ(ref.GetLength(), 0);
 
-#ifdef _MSC_VER
-		CDocLine* p = reinterpret_cast<CDocLine*>(0);
-		ref = p->GetStringRefWithEOL();
-		EXPECT_EQ(ref.GetPtr(), nullptr);
-		EXPECT_EQ(ref.GetLength(), 0);
-#endif
+		const CDocLineMgr empty;
+		ref = CDocLine::GetStringRefWithEOL_Safe(empty.GetLine(CLogicInt(-1)));
+		EXPECT_EQ(nullptr, ref.GetPtr());
+		EXPECT_EQ(0, ref.GetLength());
 	}
 }
 

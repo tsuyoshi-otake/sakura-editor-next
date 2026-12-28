@@ -3,23 +3,38 @@
 
 #include "terminal/runtime/TerminalInstance.h"
 
-#include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include <utility>
 
 namespace {
 
 using namespace std::chrono_literals;
 
-struct FakeBackendState final {
+class FakeBackendState final {
+public:
+	explicit FakeBackendState(terminal::TerminalStartResult result = terminal::TerminalStartResult::Success())
+		: startResult(std::move(result)) {}
+
+	std::size_t StartCalls()
+	{
+		const std::lock_guard lock(mutex);
+		return startCalls;
+	}
+
+	std::size_t CloseCalls()
+	{
+		const std::lock_guard lock(mutex);
+		return closeCalls;
+	}
+
+private:
+	friend class FakeTerminalBackend;
+	const terminal::TerminalStartResult startResult;
 	std::mutex mutex;
 	std::condition_variable condition;
-	terminal::TerminalStartResult startResult = terminal::TerminalStartResult::Success();
-	std::deque<std::vector<std::uint8_t>> output;
 	bool closed{};
 	std::size_t startCalls{};
 	std::size_t closeCalls{};
@@ -40,22 +55,13 @@ public:
 	}
 
 	terminal::TerminalBackendReadResult ReadOutput(
-		std::span<std::uint8_t> destination, std::chrono::milliseconds timeout) override
+		std::span<std::uint8_t>, std::chrono::milliseconds timeout) override
 	{
 		std::unique_lock lock(m_state->mutex);
-		m_state->condition.wait_for(lock, timeout, [&] {
-			return m_state->closed || !m_state->output.empty();
-		});
-		if (m_state->output.empty()) {
-			return m_state->closed
-				? terminal::TerminalBackendReadResult{ terminal::TerminalBackendReadStatus::EndOfFile, 0, 0 }
-				: terminal::TerminalBackendReadResult{};
-		}
-		auto bytes = std::move(m_state->output.front());
-		m_state->output.pop_front();
-		const auto count = (std::min)(destination.size(), bytes.size());
-		std::copy_n(bytes.data(), count, destination.data());
-		return { terminal::TerminalBackendReadStatus::Data, count, 0 };
+		m_state->condition.wait_for(lock, timeout, [&] { return m_state->closed; });
+		return m_state->closed
+			? terminal::TerminalBackendReadResult{ terminal::TerminalBackendReadStatus::EndOfFile, 0, 0 }
+			: terminal::TerminalBackendReadResult{};
 	}
 
 	terminal::TerminalBackendWriteResult WriteInput(std::span<const std::uint8_t> source) override
@@ -103,13 +109,8 @@ private:
 
 terminal::TerminalCreateRequest MakeRequest(const std::uint64_t sessionId)
 {
-	terminal::TerminalCreateRequest request;
-	request.origin = terminal::TerminalInstanceOrigin::Interactive;
-	request.environmentPolicy = terminal::TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim;
-	request.sessionId.value = sessionId;
-	request.launch.executablePath = L"fake-terminal.exe";
-	request.launch.initialSize = { 80, 25 };
-	return request;
+	terminal::TerminalLaunchOptions launch{ L"fake-terminal.exe", {}, {}, { 80, 25 } };
+	return terminal::TerminalCreateRequest::Interactive({}, { sessionId }, {}, {}, std::move(launch));
 }
 
 terminal::TerminalRuntimeSessionFactory MakeFactory(
@@ -129,11 +130,23 @@ terminal::TerminalInstance MakeInstance(
 	terminal::TerminalInstanceEventCallback callback = {})
 {
 	terminal::TerminalRuntimeGeneration runtimeGeneration{ 1 };
-	terminal::TerminalInstanceDependencies dependencies;
-	dependencies.createSession = MakeFactory(state);
+	terminal::TerminalInstanceDependencies dependencies{ MakeFactory(state), {} };
 	return terminal::TerminalInstance(
 		terminal::TerminalInstanceId{ id }, runtimeGeneration, id, MakeRequest(id),
 		std::move(dependencies), std::move(callback));
+}
+
+TEST(TerminalInstanceLifecycle, CompletionBeforeOutputStillOwnsARevision)
+{
+	const terminal::TerminalInstanceOutcome pending;
+	EXPECT_FALSE(pending.IsQuiescent());
+	EXPECT_FALSE(pending.FinalContentRevision().has_value());
+	const auto completed = terminal::TerminalInstanceOutcome::AfterQuiescence(
+		terminal::TerminalInstanceOutcomeKind::StartFailed, {}, {}, ERROR_INVALID_PARAMETER);
+	EXPECT_TRUE(completed.IsQuiescent());
+	ASSERT_TRUE(completed.FinalContentRevision().has_value());
+	EXPECT_EQ(0u, completed.FinalContentRevision()->value);
+	EXPECT_EQ(ERROR_INVALID_PARAMETER, completed.PlatformErrorCode().value_or(0));
 }
 
 TEST(TerminalInstanceLifecycle, ReservedClosePublishesOneTerminalCancellation)
@@ -147,16 +160,16 @@ TEST(TerminalInstanceLifecycle, ReservedClosePublishesOneTerminalCancellation)
 	ASSERT_EQ(terminal::TerminalInstanceState::Terminalized, instance.State());
 	const auto outcome = instance.Outcome();
 	ASSERT_TRUE(outcome.has_value());
-	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartCancelled, outcome->kind);
+	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartCancelled, outcome->Kind());
 	EXPECT_TRUE(outcome->IsQuiescent());
-	EXPECT_EQ(0u, backendState->startCalls);
+	EXPECT_EQ(0u, backendState->StartCalls());
 	EXPECT_TRUE(instance.Start().Cancelled());
 }
 
 TEST(TerminalInstanceLifecycle, StartFailureIsTypedAndQuiesced)
 {
-	auto backendState = std::make_shared<FakeBackendState>();
-	backendState->startResult = terminal::TerminalStartResult::Failure(ERROR_FILE_NOT_FOUND, L"fake backend failure");
+	auto backendState = std::make_shared<FakeBackendState>(
+		terminal::TerminalStartResult::Failure(ERROR_FILE_NOT_FOUND, L"fake backend failure"));
 	std::atomic<unsigned> completed{};
 	auto instance = MakeInstance(2, backendState, [&](const terminal::TerminalInstanceEvent& event) {
 		if (event.kind == terminal::TerminalInstanceEventKind::Completed) completed.fetch_add(1);
@@ -168,10 +181,62 @@ TEST(TerminalInstanceLifecycle, StartFailureIsTypedAndQuiesced)
 	EXPECT_EQ(terminal::TerminalInstanceState::Terminalized, instance.State());
 	const auto outcome = instance.Outcome();
 	ASSERT_TRUE(outcome.has_value());
-	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartFailed, outcome->kind);
-	EXPECT_EQ(ERROR_FILE_NOT_FOUND, outcome->platformErrorCode.value_or(0));
+	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartFailed, outcome->Kind());
+	EXPECT_EQ(ERROR_FILE_NOT_FOUND, outcome->PlatformErrorCode().value_or(0));
 	EXPECT_TRUE(outcome->IsQuiescent());
 	EXPECT_EQ(1u, completed.load());
+}
+
+TEST(TerminalInstanceLifecycle, FactoryFaultCommitsOnceWithoutCopyingTheObserver)
+{
+	struct Observer final {
+		explicit Observer(unsigned& calls) : completed(calls) {}
+		Observer(Observer&&) = default;
+		Observer(const Observer& source) : completed(source.completed) { throw ERROR_INVALID_FUNCTION; }
+
+		void operator()(const terminal::TerminalInstanceEvent& event) const
+		{
+			if (event.kind == terminal::TerminalInstanceEventKind::Completed) ++completed;
+			else throw ERROR_CANCELLED;
+		}
+	private:
+		unsigned& completed;
+	};
+	unsigned completed = 0;
+	terminal::TerminalInstanceDependencies dependencies{ [](terminal::TerminalSessionCallbacks) -> std::unique_ptr<terminal::CTerminalSession> {
+		throw ERROR_GEN_FAILURE;
+	}, {} };
+	terminal::TerminalInstance instance(terminal::TerminalInstanceId{ 6 }, terminal::TerminalRuntimeGeneration{ 1 },
+		6, MakeRequest(6), std::move(dependencies), Observer{ completed });
+	const auto start = instance.Start();
+	EXPECT_EQ(terminal::TerminalInstanceStartStatus::StartFailed, start.status);
+	EXPECT_EQ(ERROR_UNHANDLED_EXCEPTION, start.errorCode);
+	instance.Close();
+	const auto outcome = instance.Outcome();
+	ASSERT_TRUE(outcome);
+	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartFailed, outcome->Kind());
+	EXPECT_EQ(ERROR_UNHANDLED_EXCEPTION, outcome->PlatformErrorCode().value_or(0));
+	EXPECT_TRUE(outcome->IsQuiescent());
+	EXPECT_EQ(1u, completed);
+}
+
+TEST(TerminalInstanceLifecycle, DestructionFromStartingEventCancelsBeforeBackendLaunch)
+{
+	const auto backend = std::make_shared<FakeBackendState>();
+	unsigned completed = 0;
+	std::unique_ptr<terminal::TerminalInstance> instance;
+	terminal::TerminalInstanceDependencies dependencies{ MakeFactory(backend), {} };
+	instance = std::make_unique<terminal::TerminalInstance>(terminal::TerminalInstanceId{ 7 },
+		terminal::TerminalRuntimeGeneration{ 1 }, 7, MakeRequest(7), std::move(dependencies),
+		[&](const terminal::TerminalInstanceEvent& event) {
+			if (event.state == terminal::TerminalInstanceState::Starting) instance.reset();
+			if (event.kind == terminal::TerminalInstanceEventKind::Completed) ++completed;
+		});
+	const auto start = instance->Start();
+	EXPECT_TRUE(start.Cancelled());
+	EXPECT_FALSE(instance);
+	EXPECT_EQ(0u, backend->StartCalls());
+	EXPECT_EQ(1u, completed);
 }
 
 TEST(TerminalInstanceLifecycle, CloseRequestedDuringReservationCancelsBeforeFactory)
@@ -180,10 +245,9 @@ TEST(TerminalInstanceLifecycle, CloseRequestedDuringReservationCancelsBeforeFact
 	std::atomic<bool> requested{};
 	terminal::TerminalInstance* current = nullptr;
 	terminal::TerminalRuntimeSessionFactory factory = MakeFactory(backendState);
-	terminal::TerminalInstanceDependencies dependencies;
-	dependencies.createSession = [factory, &current, &requested](terminal::TerminalSessionCallbacks callbacks) {
+	terminal::TerminalInstanceDependencies dependencies{ [factory, &current, &requested](terminal::TerminalSessionCallbacks callbacks) {
 		return factory(std::move(callbacks));
-	};
+	}, {} };
 	auto instance = std::make_unique<terminal::TerminalInstance>(
 		terminal::TerminalInstanceId{ 3 }, terminal::TerminalRuntimeGeneration{ 1 }, 3,
 		MakeRequest(3), std::move(dependencies), [&](const terminal::TerminalInstanceEvent& event) {
@@ -198,9 +262,9 @@ TEST(TerminalInstanceLifecycle, CloseRequestedDuringReservationCancelsBeforeFact
 	const auto start = instance->Start();
 	EXPECT_TRUE(start.Cancelled());
 	EXPECT_EQ(terminal::TerminalInstanceState::Terminalized, instance->State());
-	EXPECT_EQ(0u, backendState->startCalls);
+	EXPECT_EQ(0u, backendState->StartCalls());
 	ASSERT_TRUE(instance->Outcome().has_value());
-	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartCancelled, instance->Outcome()->kind);
+	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::StartCancelled, instance->Outcome()->Kind());
 }
 
 TEST(TerminalInstanceLifecycle, ExplicitClosePublishesOneClosedOutcome)
@@ -215,11 +279,11 @@ TEST(TerminalInstanceLifecycle, ExplicitClosePublishesOneClosedOutcome)
 	const auto close = instance.WaitForClose(std::chrono::steady_clock::now() + 2s);
 	EXPECT_EQ(terminal::TerminalInstanceCloseWaitStatus::Closed, close.status);
 	ASSERT_TRUE(close.outcome.has_value());
-	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::Closed, close.outcome->kind);
+	EXPECT_EQ(terminal::TerminalInstanceOutcomeKind::Closed, close.outcome->Kind());
 	EXPECT_TRUE(close.outcome->IsQuiescent());
 	EXPECT_EQ(terminal::TerminalInstanceState::Terminalized, instance.State());
 	EXPECT_EQ(1u, completed.load());
-	EXPECT_EQ(1u, backendState->closeCalls);
+	EXPECT_EQ(1u, backendState->CloseCalls());
 	EXPECT_EQ(terminal::TerminalInstanceCloseWaitStatus::Closed,
 		instance.WaitForClose(std::chrono::steady_clock::now() + 1s).status);
 	EXPECT_EQ(1u, completed.load());
@@ -230,8 +294,7 @@ TEST(TerminalInstanceLifecycle, LateSessionCallbackIsFencedAfterInstanceDestruct
 	auto backendState = std::make_shared<FakeBackendState>();
 	auto callbacksCopy = std::make_shared<terminal::TerminalSessionCallbacks>();
 	std::atomic<unsigned> events{};
-	terminal::TerminalInstanceDependencies dependencies;
-	dependencies.createSession = MakeFactory(backendState, callbacksCopy);
+	terminal::TerminalInstanceDependencies dependencies{ MakeFactory(backendState, callbacksCopy), {} };
 	{
 		terminal::TerminalInstance instance(
 			terminal::TerminalInstanceId{ 5 }, terminal::TerminalRuntimeGeneration{ 1 }, 5,

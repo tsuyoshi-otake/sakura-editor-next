@@ -40,9 +40,9 @@ public:
 	||  Attributes & Operations
 	*/
 	CNativeW GetPackedGFileString() const;	//!< 除外ファイル、除外フォルダーの設定を "-GFILE=" の設定に pack する
-	BOOL OnCbnDropDown( HWND hwndCtl, int wID ) override;
-	int DoModal( HINSTANCE, HWND, const WCHAR* );	/* モーダルダイアログの表示 */
-//	HWND DoModeless( HINSTANCE, HWND, const char* );	/* モードレスダイアログの表示 */
+	BOOL OnCbnDropDown(ControlSource control) override;
+	// The search and replace dialogs prepare different settings and resources.
+	virtual bool DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, const WCHAR* currentFile);
 
 	bool		m_bEnableThisText;
 	bool		m_bSelectOnceThisText;
@@ -77,7 +77,9 @@ protected:
 	/*
 	||  実装ヘルパ関数
 	*/
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	// Search and replace share input histories but have different output options.
+	void PrepareSearch(const WCHAR* currentFile);
+	BOOL OnInitDialog() override;
 	BOOL OnDestroy() override;
 	BOOL OnBnClicked(int wID) override;
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
@@ -85,6 +87,7 @@ protected:
 	void SetData( void ) override;	/* ダイアログデータの設定 */
 	int GetData( void ) override;	/* ダイアログデータの取得 */
 	void SetDataFromThisText(bool bChecked);	/* 現在編集中ファイルから検索チェックでの設定 */
-	static LRESULT CALLBACK OnFolderProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+	static LRESULT CALLBACK OnFolderProc(cxx::WindowMessage::Handle combo, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR subclass, DWORD_PTR context);
 };
 #endif /* SAKURA_CDLGGREP_01A0D5CB_326B_4C56_A527_C811F84FD8D8_H_ */

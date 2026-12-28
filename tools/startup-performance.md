@@ -7,8 +7,8 @@ Sakura 実行ファイルと同じ Markdown 入力について、プロセス起
 
 固定入力には [`startup-benchmark-sample.md`](startup-benchmark-sample.md) を使います。この
 サンプルは再現可能な合成データであり、機密の社内文書を複製していません。2026-07-30 の
-`Desktop\社内規定.md` に由来する比較値は、リポジトリ直下の
-[`CLAUDE.md`](../CLAUDE.md) を参照してください。本サンプルへその内容をコピーしては
+`Desktop\社内規定.md` に由来する比較値は、
+[起動計測の記録](../.claude/skills/startup-benchmarks/SKILL.md#startup-performance-baseline) を参照してください。本サンプルへその内容をコピーしては
 いけません。現在の固定サンプルは 1,249,037 bytes、5,604 行、SHA-256
 `80156fc08b7c91988fd79d7230342862ea0fe534147089ac9e6f5b29461c61b6` です。計測前にこの値または
 ファイルハッシュを確認し、入力が変わった結果を同列に比較しないでください。

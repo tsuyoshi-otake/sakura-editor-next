@@ -16,12 +16,12 @@ enum class TextMeasurementMode
     Console,
 };
 
-// NOTE: The same GraphemeState instance should be passed for a series of GraphemeNext *or* GraphemePrev calls,
-// but NOT between GraphemeNext *and* GraphemePrev ("exclusive OR"). They're also not reusable when the
-// CodepointWidthDetector::_legacy flag changes. Different functions treat these members differently.
+// Use the same GraphemeState for successive GraphemeNext calls within one scan.
+// Start with a new state after changing the measurement mode as the algorithms
+// interpret the saved state differently.
 struct GraphemeState
 {
-    // These are the [out] parameters for GraphemeNext/Prev.
+    // These are the [out] parameters for GraphemeNext.
     //
     // If a previous call returned false (= reached the end of the string), then on the first call with
     // the next string, beg/len will contain the parts of the grapheme cluster that are found in that
@@ -40,8 +40,8 @@ struct GraphemeState
     // width will always be between 0 or 2.
     int width = 0;
 
-    // If GraphemeNext/Prev return false (= reached the end of the string), they'll fill these struct
-    // members with some info so that we can check if it joins with the start of the next string argument.
+    // When GraphemeNext returns false at the end of a string, these members
+    // tell us whether the cluster joins with the start of the next string.
     // _state is stored ~flipped, so that we can differentiate between it being unset (0) and it being set to 0 (~0 = 255).
     int _state = 0;
     int _last = 0;
@@ -52,26 +52,16 @@ struct CodepointWidthDetector
     static CodepointWidthDetector& Singleton() noexcept;
 
     // Returns false if the end of the string has been reached.
-    bool GraphemeNext(GraphemeState& s, const std::wstring_view& str) noexcept;
-    bool GraphemePrev(GraphemeState& s, const std::wstring_view& str) noexcept;
+    bool GraphemeNext(GraphemeState& s, const std::wstring_view& str) const noexcept;
 
-    TextMeasurementMode GetMode() const noexcept;
-    int GetAmbiguousWidth() const noexcept;
-    void SetAmbiguousWidth(int width) noexcept;
-    void SetFallbackMethod(std::function<bool(const std::wstring_view&)> pfnFallback) noexcept;
     void Reset(TextMeasurementMode mode) noexcept;
 
 private:
-    bool _graphemeNext(GraphemeState& s, const std::wstring_view& str) const noexcept;
-    bool _graphemePrev(GraphemeState& s, const std::wstring_view& str) const noexcept;
-    bool _graphemeNextWcswidth(GraphemeState& s, const std::wstring_view& str) const noexcept;
-    bool _graphemePrevWcswidth(GraphemeState& s, const std::wstring_view& str) const noexcept;
-    bool _graphemeNextConsole(GraphemeState& s, const std::wstring_view& str) noexcept;
-    bool _graphemePrevConsole(GraphemeState& s, const std::wstring_view& str) noexcept;
-    __declspec(noinline) int _checkFallbackViaCache(char32_t codepoint) noexcept;
+    static bool _graphemeNext(GraphemeState& s, const std::wstring_view& str) noexcept;
+    static bool _graphemeNextWcswidth(GraphemeState& s, const std::wstring_view& str) noexcept;
+    static bool _graphemeNextConsole(GraphemeState& s, const std::wstring_view& str) noexcept;
 
-    std::unordered_map<char32_t, int> _fallbackCache;
-    std::function<bool(const std::wstring_view&)> _pfnFallbackMethod;
+    // Ambiguous glyphs are considered narrow by default. See microsoft/terminal#2066.
+    static constexpr int _ambiguousWidth = 1;
     TextMeasurementMode _mode = TextMeasurementMode::Graphemes;
-    int _ambiguousWidth = 1;
 };

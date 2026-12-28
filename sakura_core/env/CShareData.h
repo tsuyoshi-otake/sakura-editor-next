@@ -33,7 +33,10 @@
 #define SAKURA_CSHAREDATA_B25C0FA2_B810_4327_8EC6_0AF46D49593A_H_
 #pragma once
 
+#include <memory>
 #include <string>
+#include <vector>
+#include "cxx/WindowMessage.hpp"
 #include "CSelectLang.h"		// 2011.04.10 nasukoji
 #include "charset/charset.h"
 #include "util/design_template.h"
@@ -43,6 +46,7 @@
 // CShareData.hは、自分のInterfaceしか提供しません。別にDLLSHAREDATA.hをincludeすること。
 class CMutex;
 struct DLLSHAREDATA;
+struct EditInfo;
 struct SFileTree;
 struct STypeConfig;
 
@@ -73,13 +77,13 @@ public:
 	void RefreshString();	/* 言語選択後に共有メモリ内の文字列を更新する */
 	
 	//MRU系
-	BOOL IsPathOpened( const WCHAR* pszPath, HWND* phwndOwner ); /* 指定ファイルが開かれているか調べる */
-	BOOL ActiveAlreadyOpenedWindow( const WCHAR* pszPath, HWND* phwndOwner, ECodeType nCharCode );/* 指定ファイルが開かれているか調べつつ、多重オープン時の文字コード衝突も確認 */	// 2007.03.16
+	BOOL IsPathOpened( const WCHAR* pszPath, cxx::WindowMessage::Handle* phwndOwner ); /* 指定ファイルが開かれているか調べる */
+	BOOL ActiveAlreadyOpenedWindow( const WCHAR* pszPath, cxx::WindowMessage::Handle* phwndOwner, ECodeType nCharCode );/* 指定ファイルが開かれているか調べつつ、多重オープン時の文字コード衝突も確認 */	// 2007.03.16
 
 	//デバッグ  今は主にマクロ・外部コマンド実行用
 	void TraceOutString( const wchar_t* pszStr, int len = -1);	/* アウトプットウィンドウに出力(未加工文字列) */
-	void SetTraceOutSource( HWND hwnd ){ m_hwndTraceOutSource = hwnd; }	/* TraceOut起動元ウィンドウの設定 */
-	bool OpenDebugWindow( HWND hwnd, bool bAllwaysActive );	//!<  デバッグウィンドウを開く
+	void SetTraceOutSource( cxx::WindowMessage::Handle hwnd ){ m_hwndTraceOutSource = hwnd; }	/* TraceOut起動元ウィンドウの設定 */
+	bool OpenDebugWindow( cxx::WindowMessage::Handle hwnd, bool bAllwaysActive );	//!<  デバッグウィンドウを開く
 
 	[[nodiscard]] bool IsPrivateSettings( void ) const noexcept;
 
@@ -91,11 +95,11 @@ public:
 	//! control-only state (type settings, initial shared data) exists only then;
 	//! a process that attached to an existing mapping must not act as the control
 	//! process, because that mapping still belongs to a previous session (#423).
-	[[nodiscard]] bool CreatedSharedMemory() const noexcept { return m_createdSharedMemory; }
+	[[nodiscard]] bool CreatedSharedMemory() const noexcept { return m_typeSettings != nullptr; }
 
 	//タイプ別設定(コントロールプロセス専用)
-	void CreateTypeSettings();
-	std::vector<STypeConfig*>& GetTypeSettings();
+	using TypeSettings = std::vector<std::unique_ptr<STypeConfig>>;
+	TypeSettings& GetTypeSettings();
 
 	// 国際化対応のための文字列を変更する(コントロールプロセス専用)
 	void ConvertLangValues(std::vector<std::wstring>& values, bool bSetValues);
@@ -111,23 +115,22 @@ protected:
 	*/
 
 	//	Jan. 30, 2005 genta 初期化関数の分割
-	void InitKeyword(DLLSHAREDATA* pShareData);
-	bool InitKeyAssign(DLLSHAREDATA* pShareData); // 2007.11.04 genta 起動中止のため値を返す
-	void RefreshKeyAssignString(DLLSHAREDATA* pShareData);
-	void	InitToolButtons(DLLSHAREDATA* pShareData) const;
-	void InitTypeConfigs(DLLSHAREDATA* pShareData, std::vector<STypeConfig*>& types);
+	static void InitKeyword(DLLSHAREDATA* pShareData);
+	static bool InitKeyAssign(DLLSHAREDATA* pShareData); // 2007.11.04 genta 起動中止のため値を返す
+	static void RefreshKeyAssignString(DLLSHAREDATA* pShareData);
+	static void InitToolButtons(DLLSHAREDATA* pShareData);
+	void InitTypeConfigs(DLLSHAREDATA* pShareData, TypeSettings& types);
 	void InitPopupMenu(DLLSHAREDATA* pShareData);
 
-public:
-	static void InitFileTree(SFileTree*);
-
 private:
+	// Return the window which answered the file-info request. If requested, copy
+	// that same reply before displaying a warning or activating another frame.
+	[[nodiscard]] cxx::WindowMessage::Handle FindOpenDocument(const WCHAR* path, EditInfo* reply) const;
 	CSelectLang m_cSelectLang;			// メッセージリソースDLL読み込み用（プロセスに1個）		// 2011.04.10 nasukoji
 	HANDLE			m_hFileMap = nullptr;
 	DLLSHAREDATA*	m_pShareData = nullptr;
-	std::vector<STypeConfig*>* 	m_pvTypeSettings = nullptr;	//	(コントロールプロセスのみ)
-	bool			m_createdSharedMemory = false;
-	HWND			m_hwndTraceOutSource = nullptr;	// TraceOutA()起動元ウィンドウ（いちいち起動元を指定しなくてすむように）
+	std::unique_ptr<TypeSettings> m_typeSettings;	//	(コントロールプロセスのみ)
+	cxx::WindowMessage::Handle			m_hwndTraceOutSource = nullptr;	// TraceOutA()起動元ウィンドウ（いちいち起動元を指定しなくてすむように）
 };
 
 #endif /* SAKURA_CSHAREDATA_B25C0FA2_B810_4327_8EC6_0AF46D49593A_H_ */

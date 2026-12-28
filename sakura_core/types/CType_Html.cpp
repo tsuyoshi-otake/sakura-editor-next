@@ -8,9 +8,8 @@
 
 #include "StdAfx.h"
 #include "types/CType.h"
-#include "doc/CEditDoc.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
+#include "mem/CNativeW.h"
 #include "outline/CFuncInfoArr.h"
 #include "view/colors/EColorIndexType.h"
 
@@ -19,18 +18,17 @@
 //Feb. 7, 2001 JEPRO .cc/cp/c++/.hpp/hxx/hh/hp/h++を追加	//Mar. 15, 2001 JEPRO .hmを追加
 //Feb. 2, 2005 genta 苦情が多いのでシングルクォートの色分けはHTMLでは行わない
 //2012.01.03 シングルクォートの色分けをする
-void CType_Html::InitTypeConfigImp(STypeConfig* pType)
+void CType_Html::InitTypeConfigImp(LanguageDefaults defaults)
 {
-	wcscpy( pType->m_szTypeName, L"HTML" );
-	wcscpy( pType->m_szTypeExts, L"html,htm,shtml,plg" );
+	defaults.Identify(L"HTML", L"html,htm,shtml,plg");
 
 	//設定
-	pType->m_cBlockComments[0].SetBlockCommentRule( L"<!--", L"-->" );	/* ブロックコメントデリミタ */
-	pType->m_nStringType = STRING_LITERAL_HTML;							/* 文字列区切り記号エスケープ方法 */
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
-	pType->m_nKeyWordSetIdx[0] = 1;										/* キーワードセット */
-	pType->m_eDefaultOutline = OUTLINE_HTML;							/* アウトライン解析方法 */
-	pType->m_ColorInfoArr[COLORIDX_SSTRING].m_bDisp = true;				//シングルクォートの色分けOFF
+	defaults.BlockComment(0, L"<!--", L"-->" );	/* ブロックコメントデリミタ */
+	defaults.StringType(STRING_LITERAL_HTML);							/* 文字列区切り記号エスケープ方法 */
+	defaults.SingleLineStrings(); // 文字列は行内のみ
+	defaults.KeywordSet(0, 1);										/* キーワードセット */
+	defaults.OutlineParser(OUTLINE_HTML);							/* アウトライン解析方法 */
+	defaults.ShowColor(COLORIDX_SSTRING, true);				//シングルクォートの色分けOFF
 }
 
 /*! HTML アウトライン解析
@@ -51,6 +49,7 @@ void CDocOutline::MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml)
 	int				j;
 	int				k;
 	bool			bEndTag;
+	const bool bExtEol = IsExtEolEnabled();
 	bool			bCommentTag = false;
 	bool			bCDATA = false;
 	bool			bParaTag = false;	//	2008.08.15 aroka
@@ -79,9 +78,9 @@ void CDocOutline::MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml)
 	for(k=0;k<=6;k++){
 		nHeadDepth[k] = -1;
 	}
-	for(nLineCount=CLogicInt(0);nLineCount<m_pcDocRef->m_cDocLineMgr.GetLineCount();nLineCount++)
+	for(nLineCount=CLogicInt(0);nLineCount<GetLineCount();++nLineCount)
 	{
-		pLineBuf	=	m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+		pLineBuf	=	GetLine(nLineCount, &nLineLen);
 		if( !pLineBuf )
 		{
 			break;
@@ -260,10 +259,7 @@ void CDocOutline::MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml)
 
 					CLayoutPoint ptPos;
 
-					m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-						CLogicPoint(i, nLineCount),
-						&ptPos
-					);
+					if (!TryLogicToLayout(CLogicPoint(i, nLineCount), &ptPos)) return;
 
 					if( nLabelType!=LT_EMPTY ){
 						// 終了タグなしを除く全てのタグらしきものを判定
@@ -275,7 +271,7 @@ void CDocOutline::MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml)
 							bool bLoop = true;
 							while (bLoop && pLine) {
 								for (; j < nLineLen - i; j++) {
-									if (pLine[j] == L'/' && pLine[j+1]== L'>') {
+									if (pLine[j] == L'/' && j + 1 < nLineLen - i && pLine[j+1]== L'>') {
 										bEndTag = true; // <emptytag />
 										bLoop = false;
 										j+=2;
@@ -287,8 +283,10 @@ void CDocOutline::MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml)
 									}
 								}
 								if (bLoop) {
-									nLineCount++;
-									pLineBuf = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+									// A tag may be unfinished while the user edits the last line.
+									if (++nLineCount >= GetLineCount()) return;
+									pLineBuf = GetLine(nLineCount, &nLineLen);
+									if (!pLineBuf) return;
 									pLine = pLineBuf;
 									j = 0;
 									i = 0;
@@ -299,7 +297,6 @@ void CDocOutline::MakeTopicList_html(CFuncInfoArr* pcFuncInfoArr, bool bXml)
 							if(!bEndTag)
 							{
 								szTitle[k++]	=	L' ';
-								bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
 								for (; i+j < nLineLen && k < int(std::size(szTitle)) -1 ; k++, j++) {
 									if (pLine[j]==L'<' || WCODE::IsLineDelimiter(pLine[j], bExtEol)){
 										j--;

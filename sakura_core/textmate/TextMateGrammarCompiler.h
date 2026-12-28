@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "textmate/TextMateGrammarModel.h"
@@ -57,12 +58,19 @@ const TextMateRule* ResolveInclude(
 //! unrecognized shape. Compilation continues past these; only a handful of
 //! structural problems (see `GrammarCompileResult::Succeeded`) are fatal.
 struct GrammarCompileDiagnostic final {
-	std::wstring message;
+	const std::wstring message;
 };
 
 struct GrammarCompileResult final {
-	std::unique_ptr<Grammar> grammar;
-	std::vector<GrammarCompileDiagnostic> diagnostics;
+	const std::shared_ptr<const Grammar> grammar;
+	const std::vector<GrammarCompileDiagnostic> diagnostics;
+
+	[[nodiscard]] static GrammarCompileResult Failure(std::wstring message)
+	{
+		std::vector<GrammarCompileDiagnostic> errors;
+		errors.emplace_back(std::move(message));
+		return { {}, std::move(errors) };
+	}
 
 	[[nodiscard]] bool Succeeded() const noexcept { return grammar != nullptr; }
 };
@@ -83,6 +91,9 @@ public:
 	//! best-effort value plus a diagnostic, matching vscode-textmate's tolerance
 	//! for slightly-malformed real-world grammars.
 	[[nodiscard]] static GrammarCompileResult Compile(const TextMateGrammarValue& root);
+
+private:
+	class Builder;
 };
 
 } // namespace textmate

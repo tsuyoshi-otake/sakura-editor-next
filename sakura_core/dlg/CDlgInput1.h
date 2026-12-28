@@ -15,39 +15,27 @@
 #define SAKURA_CDLGINPUT1_43CB765B_D257_4DBC_85E9_D2587B7E9D8E_H_
 #pragma once
 
-#include "mem/CNativeW.h"
+#include <string>
+#include "dlg/CDialog.h"
 
-class CDlgInput1;
-
-/*-----------------------------------------------------------------------
-クラスの宣言
------------------------------------------------------------------------*/
-/*!
-	@brief １行入力ダイアログボックス
-*/
-class CDlgInput1
+//! １行入力ダイアログボックス
+class CDlgInput1 final : private CDialog
 {
 public:
-	BOOL DoModal( HINSTANCE hInstApp, HWND hwndParent, const WCHAR* pszTitle,
-				  const WCHAR* pszMessage, size_t bufferSize, WCHAR* pszText );
+	CDlgInput1() : CDialog(false, false) {}
 
-	/*
-	||  Attributes & Operations
-	*/
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);	/* ダイアログのメッセージ処理 */
+	//! text has room for maxChars plus its terminator. Only IDOK publishes a value.
+	BOOL DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, const WCHAR* title,
+		const WCHAR* message, std::size_t maxChars, WCHAR* text);
 
-	HINSTANCE	m_hInstance;	/* アプリケーションインスタンスのハンドル */
-	HWND		m_hwndParent;	/* オーナーウィンドウのハンドル */
-	HWND		m_hWnd;			/* このダイアログのハンドル */
+private:
+	BOOL OnInitDialog() override;
+	BOOL OnBnClicked(int id) override;
+	LPVOID GetHelpIdTable() override;
 
-	const WCHAR*	m_pszTitle;		/* ダイアログタイトル */
-	const WCHAR*	m_pszMessage;	/* メッセージ */
-	int			m_nMaxTextLen;	/* 入力サイズ上限 */
-//	char*		m_pszText;		/* テキスト */
-	CNativeW	m_cmemText;		/* テキスト */
-protected:
-	/*
-	||  実装ヘルパ関数
-	*/
+	std::wstring m_title;
+	std::wstring m_message;
+	std::wstring m_text;
+	int m_maxChars = 0;
 };
 #endif /* SAKURA_CDLGINPUT1_43CB765B_D257_4DBC_85E9_D2587B7E9D8E_H_ */

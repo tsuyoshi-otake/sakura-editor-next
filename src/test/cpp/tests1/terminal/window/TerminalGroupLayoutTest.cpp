@@ -1,5 +1,5 @@
 #include "pch.h"
-#include "terminal/window/TerminalGroupLayout.h"
+#include "terminal/presentation/TerminalGroupLayout.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,11 +17,11 @@ std::vector<std::uint64_t> DepthFirstLeaves( const terminal::TerminalPaneGroup& 
 	const std::function<void(std::size_t)> walk = [&]( std::size_t nodeIndex ) {
 		if( nodeIndex >= group.nodes.size() ) return;
 		const auto& node = group.nodes[nodeIndex];
-		if( node.children.empty() ) {
-			if( node.leafId != 0 ) leaves.push_back(node.leafId);
+		if( node.Children().empty() ) {
+			if( node.LeafId() != 0 ) leaves.push_back(node.LeafId());
 			return;
 		}
-		for( const auto child : node.children ) walk(child);
+		for( const auto child : node.Children() ) walk(child);
 	};
 	walk(group.root);
 	return leaves;
@@ -39,13 +39,13 @@ void ExpectModelInvariants( const terminal::TerminalGroupLayout& layout )
 		const std::function<void(std::size_t)> walk = [&]( std::size_t nodeIndex ) {
 			ASSERT_LT(nodeIndex, group->nodes.size());
 			const auto& node = group->nodes[nodeIndex];
-			if( node.children.empty() ) return;
+			if( node.Children().empty() ) return;
 			// A reachable split keeps at least two children, each with a
 			// positive weight.
-			EXPECT_GE(node.children.size(), 2u);
-			EXPECT_EQ(node.children.size(), node.weights.size());
-			for( const auto weight : node.weights ) EXPECT_GT(weight, 0);
-			for( const auto child : node.children ) {
+			EXPECT_GE(node.Children().size(), 2u);
+			EXPECT_EQ(node.Children().size(), node.Weights().size());
+			for( const auto weight : node.Weights() ) EXPECT_GT(weight, 0);
+			for( const auto child : node.Children() ) {
 				EXPECT_NE(child, nodeIndex);
 				walk(child);
 			}
@@ -129,11 +129,11 @@ TEST(TerminalGroupLayout, InsertPaneSplitInsertsBesideTargetOnSameAxis)
 	ASSERT_LT(group->root, group->nodes.size());
 	const auto& root = group->nodes[group->root];
 	// The second same-axis split joined the existing row, not a nested split.
-	ASSERT_EQ(3u, root.children.size());
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, root.orientation);
-	for( const auto child : root.children ) {
+	ASSERT_EQ(3u, root.Children().size());
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, root.Orientation());
+	for( const auto child : root.Children() ) {
 		ASSERT_LT(child, group->nodes.size());
-		EXPECT_TRUE(group->nodes[child].children.empty());
+		EXPECT_TRUE(group->nodes[child].Children().empty());
 	}
 }
 
@@ -148,12 +148,12 @@ TEST(TerminalGroupLayout, InsertPaneSplitWrapsTargetLeafOnDifferentAxis)
 	ASSERT_TRUE(group != nullptr);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 2, 3 }), group->tabIds);
 	const auto& root = group->nodes[group->root];
-	ASSERT_EQ(2u, root.children.size());
-	const auto& wrapped = group->nodes[root.children[1]];
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, wrapped.orientation);
-	ASSERT_EQ(2u, wrapped.children.size());
-	EXPECT_EQ(2u, group->nodes[wrapped.children[0]].leafId);
-	EXPECT_EQ(3u, group->nodes[wrapped.children[1]].leafId);
+	ASSERT_EQ(2u, root.Children().size());
+	const auto& wrapped = group->nodes[root.Children()[1]];
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, wrapped.Orientation());
+	ASSERT_EQ(2u, wrapped.Children().size());
+	EXPECT_EQ(2u, group->nodes[wrapped.Children()[0]].LeafId());
+	EXPECT_EQ(3u, group->nodes[wrapped.Children()[1]].LeafId());
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical,
 		layout.PaneOrientationForTab(0, 3));
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal,
@@ -181,8 +181,8 @@ TEST(TerminalGroupLayout, RemoveTabCollapsesParentWithOneChild)
 	const auto* group = layout.GroupAt(0);
 	ASSERT_TRUE(group != nullptr);
 	EXPECT_EQ(std::vector<std::uint64_t>{ 2 }, group->tabIds);
-	EXPECT_TRUE(group->nodes[group->root].children.empty());
-	EXPECT_EQ(2u, group->nodes[group->root].leafId);
+	EXPECT_TRUE(group->nodes[group->root].Children().empty());
+	EXPECT_EQ(2u, group->nodes[group->root].LeafId());
 }
 
 TEST(TerminalGroupLayout, RemoveTabKeepsTwoOrMoreChildren)
@@ -197,8 +197,8 @@ TEST(TerminalGroupLayout, RemoveTabKeepsTwoOrMoreChildren)
 	ASSERT_TRUE(group != nullptr);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 3 }), group->tabIds);
 	const auto& root = group->nodes[group->root];
-	EXPECT_EQ(2u, root.children.size());
-	EXPECT_EQ(2u, root.weights.size());
+	EXPECT_EQ(2u, root.Children().size());
+	EXPECT_EQ(2u, root.Weights().size());
 }
 
 TEST(TerminalGroupLayout, RemoveTabErasesEmptyGroupAndActivatesTheGroupNowAtItsIndex)
@@ -283,10 +283,10 @@ TEST(TerminalGroupLayout, ApplyDividerResizeSplitsTheCombinedWeightByExtent)
 	ExpectModelInvariants(layout);
 	group = layout.GroupAt(0);
 	const auto& node = group->nodes[root];
-	ASSERT_EQ(2u, node.weights.size());
+	ASSERT_EQ(2u, node.Weights().size());
 	// A quarter of the combined extent becomes a quarter of the combined weight.
-	EXPECT_EQ(500, node.weights[0]);
-	EXPECT_EQ(1500, node.weights[1]);
+	EXPECT_EQ(500, node.Weights()[0]);
+	EXPECT_EQ(1500, node.Weights()[1]);
 }
 
 TEST(TerminalGroupLayout, ApplyDividerResizeClampsToPositiveWeights)
@@ -297,8 +297,8 @@ TEST(TerminalGroupLayout, ApplyDividerResizeClampsToPositiveWeights)
 	const auto root = layout.GroupAt(0)->root;
 	EXPECT_TRUE(layout.ApplyDividerResize(0, root, 0, 0, 1000));
 	const auto& node = layout.GroupAt(0)->nodes[root];
-	EXPECT_EQ(1, node.weights[0]);
-	EXPECT_EQ(1999, node.weights[1]);
+	EXPECT_EQ(1, node.Weights()[0]);
+	EXPECT_EQ(1999, node.Weights()[1]);
 	ExpectModelInvariants(layout);
 }
 
@@ -312,7 +312,7 @@ TEST(TerminalGroupLayout, ApplyDividerResizeRejectsInvalidPositions)
 	EXPECT_FALSE(layout.ApplyDividerResize(0, root + 99, 0, 100, 1000));
 	EXPECT_FALSE(layout.ApplyDividerResize(0, root, 1, 100, 1000));
 	const auto& node = layout.GroupAt(0)->nodes[root];
-	EXPECT_EQ((std::vector<int>{ 1000, 1000 }), node.weights);
+	EXPECT_EQ((std::vector<int>{ 1000, 1000 }), node.Weights());
 	ExpectModelInvariants(layout);
 }
 
@@ -321,19 +321,18 @@ TEST(TerminalGroupLayout, NormalizeGroupRepairsMalformedWeights)
 	terminal::TerminalGroupLayout layout;
 	layout.EnsureGroupForTab(9);
 	terminal::TerminalPaneGroup malformed;
-	malformed.nodes.resize(3);
-	malformed.nodes[0].children = { 1, 2 };
-	malformed.nodes[0].weights = { 5, -3 };
-	malformed.nodes[0].orientation = terminal::TerminalPaneOrientation::Horizontal;
-	malformed.nodes[1].leafId = 1;
-	malformed.nodes[2].leafId = 2;
+	using Node = terminal::TerminalPaneLayoutTreeNode;
+	malformed.nodes = {
+		Node::Split(terminal::TerminalPaneOrientation::Horizontal, { 1, 2 }, { 5, -3 }),
+		Node::Leaf(1), Node::Leaf(2),
+	};
 	malformed.tabIds = { 42 };
 	malformed.root = 0;
 	layout.ReplaceGroup(0, malformed);
 	layout.NormalizeGroup(0);
 	ExpectModelInvariants(layout);
 	const auto* group = layout.GroupAt(0);
-	EXPECT_EQ((std::vector<int>{ 1000, 1000 }), group->nodes[group->root].weights);
+	EXPECT_EQ((std::vector<int>{ 1000, 1000 }), group->nodes[group->root].Weights());
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 2 }), group->tabIds);
 }
 
@@ -420,12 +419,10 @@ terminal::TerminalPaneGroup SplitPairGroup( std::uint64_t first, std::uint64_t s
 	std::vector<int> weights = { 600, 400 } )
 {
 	terminal::TerminalPaneGroup group;
-	group.nodes.resize(3);
-	group.nodes[0].leafId = first;
-	group.nodes[1].leafId = second;
-	group.nodes[2].children = { 0, 1 };
-	group.nodes[2].weights = std::move(weights);
-	group.nodes[2].orientation = orientation;
+	using Node = terminal::TerminalPaneLayoutTreeNode;
+	group.nodes = {
+		Node::Leaf(first), Node::Leaf(second), Node::Split(orientation, { 0, 1 }, std::move(weights)),
+	};
 	group.root = 2;
 	group.tabIds = { first, second };
 	return group;
@@ -447,8 +444,8 @@ TEST(TerminalGroupLayout, InstallGroupAppendsAValidTreeWithoutActivatingIt)
 	ASSERT_TRUE(group != nullptr);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 2, 3 }), group->tabIds);
 	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical,
-		group->nodes[group->root].orientation);
-	EXPECT_EQ((std::vector<int>{ 600, 400 }), group->nodes[group->root].weights);
+		group->nodes[group->root].Orientation());
+	EXPECT_EQ((std::vector<int>{ 600, 400 }), group->nodes[group->root].Weights());
 	EXPECT_EQ(1u, layout.FindGroup(2));
 	EXPECT_EQ(1u, layout.FindGroup(3));
 	// Groups() exposes the ordered projection for the layout snapshot.
@@ -469,7 +466,8 @@ TEST(TerminalGroupLayout, InstallGroupRejectsMalformedTreesWithoutMutating)
 		outOfRange.root = 7;
 		EXPECT_FALSE(attempt.InstallGroup(std::move(outOfRange)));
 		auto badChild = SplitPairGroup(2, 3);
-		badChild.nodes[2].children = { 0, 9 };
+		badChild.nodes[2] = terminal::TerminalPaneLayoutTreeNode::Split(
+			badChild.nodes[2].Orientation(), { 0, 9 }, badChild.nodes[2].Weights());
 		EXPECT_FALSE(attempt.InstallGroup(std::move(badChild)));
 		EXPECT_EQ(1u, attempt.GroupCount());
 		EXPECT_EQ(baseline.tabIds, attempt.GroupAt(0)->tabIds);
@@ -481,17 +479,20 @@ TEST(TerminalGroupLayout, InstallGroupRejectsMalformedTreesWithoutMutating)
 	{
 		auto attempt = layout;
 		auto cyclic = SplitPairGroup(2, 3);
-		cyclic.nodes[2].children = { 2, 1 };
+		cyclic.nodes[2] = terminal::TerminalPaneLayoutTreeNode::Split(
+			cyclic.nodes[2].Orientation(), { 2, 1 }, cyclic.nodes[2].Weights());
 		EXPECT_FALSE(attempt.InstallGroup(std::move(cyclic)));
 		auto tooSmall = SplitPairGroup(2, 3);
-		tooSmall.nodes[2].children = { 0 };
-		tooSmall.nodes[2].weights = { 600 };
+		tooSmall.nodes[2] = terminal::TerminalPaneLayoutTreeNode::Split(
+			terminal::TerminalPaneOrientation::Horizontal, { 0 }, { 600 });
 		EXPECT_FALSE(attempt.InstallGroup(std::move(tooSmall)));
 		auto deadWeight = SplitPairGroup(2, 3);
-		deadWeight.nodes[2].weights = { 600, 0 };
+		deadWeight.nodes[2] = terminal::TerminalPaneLayoutTreeNode::Split(
+			deadWeight.nodes[2].Orientation(), deadWeight.nodes[2].Children(), { 600, 0 });
 		EXPECT_FALSE(attempt.InstallGroup(std::move(deadWeight)));
 		auto shortWeights = SplitPairGroup(2, 3);
-		shortWeights.nodes[2].weights = { 600 };
+		shortWeights.nodes[2] = terminal::TerminalPaneLayoutTreeNode::Split(
+			shortWeights.nodes[2].Orientation(), shortWeights.nodes[2].Children(), { 600 });
 		EXPECT_FALSE(attempt.InstallGroup(std::move(shortWeights)));
 		EXPECT_EQ(1u, attempt.GroupCount());
 		EXPECT_EQ(baseline.tabIds, attempt.GroupAt(0)->tabIds);
@@ -502,12 +503,16 @@ TEST(TerminalGroupLayout, InstallGroupRejectsMalformedTreesWithoutMutating)
 	{
 		auto attempt = layout;
 		auto reusedLeaf = SplitPairGroup(2, 3);
-		reusedLeaf.nodes[2].children = { 0, 0 };
+		reusedLeaf.nodes[2] = terminal::TerminalPaneLayoutTreeNode::Split(
+			reusedLeaf.nodes[2].Orientation(), { 0, 0 }, reusedLeaf.nodes[2].Weights());
 		EXPECT_FALSE(attempt.InstallGroup(std::move(reusedLeaf)));
 		EXPECT_FALSE(attempt.InstallGroup(SplitPairGroup(1, 4)));
 		auto wrongOrder = SplitPairGroup(2, 3);
 		wrongOrder.tabIds = { 3, 2 };
 		EXPECT_FALSE(attempt.InstallGroup(std::move(wrongOrder)));
+		auto missingTab = SplitPairGroup(2, 3);
+		missingTab.tabIds = { 2 };
+		EXPECT_FALSE(attempt.InstallGroup(std::move(missingTab)));
 		auto extraTab = SplitPairGroup(2, 3);
 		extraTab.tabIds = { 2, 3, 4 };
 		EXPECT_FALSE(attempt.InstallGroup(std::move(extraTab)));
@@ -525,11 +530,11 @@ TEST(TerminalGroupLayout, InstallGroupIgnoresUnreachableDeadNodes)
 	layout.EnsureGroupForTab(1);
 	auto group = SplitPairGroup(2, 3);
 	// Dead data left over from a collapse is carried along, never validated.
-	terminal::TerminalPaneLayoutTreeNode dead;
-	dead.leafId = 42;
+	const auto dead = terminal::TerminalPaneLayoutTreeNode::Leaf(42);
 	group.nodes.insert(group.nodes.begin(), dead);
 	// Shift every index by one for the inserted node.
-	group.nodes[3].children = { 1, 2 };
+	group.nodes[3] = terminal::TerminalPaneLayoutTreeNode::Split(
+		group.nodes[3].Orientation(), { 1, 2 }, group.nodes[3].Weights());
 	group.root = 3;
 	EXPECT_TRUE(layout.InstallGroup(std::move(group)).has_value());
 	ExpectModelInvariants(layout);
@@ -575,6 +580,43 @@ TEST(TerminalGroupLayout, InstancesInOrderFollowsNestedLeafOrder)
 	layout.AppendGroup(3);
 	ExpectModelInvariants(layout);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 4, 2, 3 }), layout.InstancesInOrder());
+}
+
+TEST(TerminalGroupLayout, ActivePaneVisitStopsAtTheFirstRejectedLeafInDisplayOrder)
+{
+	terminal::TerminalGroupLayout layout;
+	layout.EnsureGroupForTab(1);
+	ASSERT_TRUE(layout.InsertPaneSplit(0, 1, 2, terminal::TerminalPaneOrientation::Horizontal));
+	ASSERT_TRUE(layout.InsertPaneSplit(0, 1, 4, terminal::TerminalPaneOrientation::Vertical));
+	layout.AppendGroup(3);
+	std::vector<std::uint64_t> calls;
+	EXPECT_FALSE(layout.VisitActivePanes([&](auto id) {
+		calls.push_back(id);
+		return id != 4;
+	}));
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 4 }), calls);
+	calls.clear();
+	EXPECT_TRUE(layout.VisitActivePanes([&](auto id) {
+		calls.push_back(id);
+		return true;
+	}));
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 4, 2 }), calls);
+}
+
+TEST(TerminalGroupLayout, ReentrantGroupChangeStopsTheOldPaneVisit)
+{
+	terminal::TerminalGroupLayout layout;
+	layout.EnsureGroupForTab(1);
+	ASSERT_TRUE(layout.InsertPaneSplit(0, 1, 2, terminal::TerminalPaneOrientation::Horizontal));
+	std::vector<std::uint64_t> calls;
+	EXPECT_FALSE(layout.VisitActivePanes([&](auto id) {
+		calls.push_back(id);
+		layout.SetActiveGroup(layout.AppendGroup(3));
+		return true;
+	}));
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), calls);
+	ASSERT_NE(nullptr, layout.ActiveGroup());
+	EXPECT_EQ((std::vector<std::uint64_t>{ 3 }), layout.ActiveGroup()->tabIds);
 }
 
 TEST(TerminalGroupLayout, SplitPositionOfNamesTheLeafPositions)
@@ -630,10 +672,10 @@ TEST(TerminalGroupLayout, UnsplitAppendsAndPreservesTheOldGroup)
 		EXPECT_EQ(left.tabIds, right.tabIds);
 		ASSERT_EQ(left.nodes.size(), right.nodes.size());
 		for( std::size_t j = 0; j < left.nodes.size(); ++j ) {
-			EXPECT_EQ(left.nodes[j].leafId, right.nodes[j].leafId);
-			EXPECT_EQ(left.nodes[j].children, right.nodes[j].children);
-			EXPECT_EQ(left.nodes[j].weights, right.nodes[j].weights);
-			EXPECT_EQ(left.nodes[j].orientation, right.nodes[j].orientation);
+			EXPECT_EQ(left.nodes[j].LeafId(), right.nodes[j].LeafId());
+			EXPECT_EQ(left.nodes[j].Children(), right.nodes[j].Children());
+			EXPECT_EQ(left.nodes[j].Weights(), right.nodes[j].Weights());
+			EXPECT_EQ(left.nodes[j].Orientation(), right.nodes[j].Orientation());
 		}
 	}
 }
@@ -699,10 +741,10 @@ TEST(TerminalGroupLayout, SwapKeepsWeightsAndSupportsCrossGroupLeaves)
 	ASSERT_TRUE(layout.InsertPaneSplit(0, 1, 2, terminal::TerminalPaneOrientation::Horizontal));
 	const auto root = layout.GroupAt(0)->root;
 	ASSERT_TRUE(layout.ApplyDividerResize(0, root, 0, 250, 1000));
-	const auto weights = layout.GroupAt(0)->nodes[root].weights;
+	const auto weights = layout.GroupAt(0)->nodes[root].Weights();
 	EXPECT_EQ(terminal::TerminalLayoutEdit::Changed, layout.Swap(1, 2));
 	ExpectModelInvariants(layout);
-	EXPECT_EQ(weights, layout.GroupAt(0)->nodes[root].weights);
+	EXPECT_EQ(weights, layout.GroupAt(0)->nodes[root].Weights());
 	EXPECT_EQ((std::vector<std::uint64_t>{ 2, 1 }), layout.GroupAt(0)->tabIds);
 	EXPECT_EQ(terminal::TerminalLayoutEdit::Unchanged, layout.Swap(1, 1));
 	EXPECT_EQ(terminal::TerminalLayoutEdit::Unchanged, layout.Swap(1, 99));
@@ -712,7 +754,7 @@ TEST(TerminalGroupLayout, SwapKeepsWeightsAndSupportsCrossGroupLeaves)
 	ExpectModelInvariants(layout);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 2, 3 }), layout.GroupAt(0)->tabIds);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), layout.GroupAt(1)->tabIds);
-	EXPECT_EQ(weights, layout.GroupAt(0)->nodes[root].weights);
+	EXPECT_EQ(weights, layout.GroupAt(0)->nodes[root].Weights());
 }
 
 //! tmux swap-pane relative targets wrap and a lone pane has no target.
@@ -746,10 +788,10 @@ void ExpectSameLayoutState( const terminal::TerminalGroupLayout& expected,
 		EXPECT_EQ(left.tabIds, right.tabIds);
 		ASSERT_EQ(left.nodes.size(), right.nodes.size());
 		for( std::size_t j = 0; j < left.nodes.size(); ++j ) {
-			EXPECT_EQ(left.nodes[j].leafId, right.nodes[j].leafId);
-			EXPECT_EQ(left.nodes[j].children, right.nodes[j].children);
-			EXPECT_EQ(left.nodes[j].weights, right.nodes[j].weights);
-			EXPECT_EQ(left.nodes[j].orientation, right.nodes[j].orientation);
+			EXPECT_EQ(left.nodes[j].LeafId(), right.nodes[j].LeafId());
+			EXPECT_EQ(left.nodes[j].Children(), right.nodes[j].Children());
+			EXPECT_EQ(left.nodes[j].Weights(), right.nodes[j].Weights());
+			EXPECT_EQ(left.nodes[j].Orientation(), right.nodes[j].Orientation());
 		}
 	}
 }
@@ -814,8 +856,8 @@ TEST(TerminalGroupLayout, MoveInstanceInsertsBesideTargetOnTheSameAxis)
 	const auto* group = layout.GroupAt(0);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 4, 2, 3 }), group->tabIds);
 	const auto& rootNode = group->nodes[group->root];
-	ASSERT_EQ(4u, rootNode.children.size());
-	EXPECT_EQ((std::vector<int>{ 1000, 1000, 1000, 1000 }), rootNode.weights);
+	ASSERT_EQ(4u, rootNode.Children().size());
+	EXPECT_EQ((std::vector<int>{ 1000, 1000, 1000, 1000 }), rootNode.Weights());
 	EXPECT_EQ(0u, layout.ActiveGroupIndex());
 }
 
@@ -835,15 +877,15 @@ TEST(TerminalGroupLayout, MoveInstanceWrapsTheTargetOnADifferentAxis)
 	// Removing 1 left [2, 3]; wrapping 2 gives root [split{2,1}, 3].
 	EXPECT_EQ((std::vector<std::uint64_t>{ 2, 1, 3 }), group->tabIds);
 	const auto& root = group->nodes[group->root];
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, root.orientation);
-	ASSERT_EQ(2u, root.children.size());
-	const auto& wrapped = group->nodes[root.children[0]];
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, wrapped.orientation);
-	ASSERT_EQ(2u, wrapped.children.size());
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Horizontal, root.Orientation());
+	ASSERT_EQ(2u, root.Children().size());
+	const auto& wrapped = group->nodes[root.Children()[0]];
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, wrapped.Orientation());
+	ASSERT_EQ(2u, wrapped.Children().size());
 	// After keeps the target first; the weights are equal.
-	EXPECT_EQ(2u, group->nodes[wrapped.children[0]].leafId);
-	EXPECT_EQ(1u, group->nodes[wrapped.children[1]].leafId);
-	EXPECT_EQ((std::vector<int>{ 1000, 1000 }), wrapped.weights);
+	EXPECT_EQ(2u, group->nodes[wrapped.Children()[0]].LeafId());
+	EXPECT_EQ(1u, group->nodes[wrapped.Children()[1]].LeafId());
+	EXPECT_EQ((std::vector<int>{ 1000, 1000 }), wrapped.Weights());
 }
 
 //! The same wrap with side Before puts the source in front of the target.
@@ -859,10 +901,10 @@ TEST(TerminalGroupLayout, MoveInstanceWrapBeforePutsTheSourceFirst)
 	const auto* group = layout.GroupAt(0);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 2, 1 }), group->tabIds);
 	const auto& root = group->nodes[group->root];
-	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, root.orientation);
-	ASSERT_EQ(2u, root.children.size());
-	EXPECT_EQ(2u, group->nodes[root.children[0]].leafId);
-	EXPECT_EQ(1u, group->nodes[root.children[1]].leafId);
+	EXPECT_EQ(terminal::TerminalPaneOrientation::Vertical, root.Orientation());
+	ASSERT_EQ(2u, root.Children().size());
+	EXPECT_EQ(2u, group->nodes[root.Children()[0]].LeafId());
+	EXPECT_EQ(1u, group->nodes[root.Children()[1]].LeafId());
 }
 
 //! A drop across groups removes the source's emptied group and activates
@@ -939,7 +981,7 @@ TEST(TerminalGroupLayout, MoveGroupMovesTheWholeGroupBesideTheTargets)
 	layout.AppendGroup(3);
 	layout.AppendGroup(4);
 	layout.AppendGroup(5);
-	const auto splitWeights = layout.GroupAt(0)->nodes[layout.GroupAt(0)->root].weights;
+	const auto splitWeights = layout.GroupAt(0)->nodes[layout.GroupAt(0)->root].Weights();
 	// A lower-indexed group dropped on a row lands right after the target's
 	// group: [[1,2],[3],[4],[5]] becomes [[3],[4],[1,2],[5]].
 	EXPECT_EQ(terminal::TerminalLayoutEdit::Changed, layout.MoveGroup(1, 4));
@@ -947,8 +989,8 @@ TEST(TerminalGroupLayout, MoveGroupMovesTheWholeGroupBesideTheTargets)
 	EXPECT_EQ((std::vector<std::uint64_t>{ 3, 4, 1, 2, 5 }), layout.InstancesInOrder());
 	const auto* moved = layout.GroupAt(2);
 	ASSERT_TRUE(moved != nullptr);
-	EXPECT_EQ(2u, moved->nodes[moved->root].children.size());
-	EXPECT_EQ(splitWeights, moved->nodes[moved->root].weights);
+	EXPECT_EQ(2u, moved->nodes[moved->root].Children().size());
+	EXPECT_EQ(splitWeights, moved->nodes[moved->root].Weights());
 	// A higher-indexed group lands right before the target's group:
 	// [[3],[4],[1,2],[5]] becomes [[5],[3],[4],[1,2]].
 	EXPECT_EQ(terminal::TerminalLayoutEdit::Changed, layout.MoveGroup(5, 3));
@@ -1041,7 +1083,7 @@ TEST(TerminalGroupLayout, MoveGroupToEndMovesTheGroupAndTracksEachActivePosition
 		EXPECT_EQ(2u, layout.ActiveGroupIndex());
 		EXPECT_EQ((std::vector<std::uint64_t>{ 1, 2 }), layout.ActiveGroup()->tabIds);
 		// The moved tree is unchanged.
-		EXPECT_EQ(2u, layout.GroupAt(2)->nodes[layout.GroupAt(2)->root].children.size());
+		EXPECT_EQ(2u, layout.GroupAt(2)->nodes[layout.GroupAt(2)->root].Children().size());
 	}
 	// The active group sits before the moved group.
 	{

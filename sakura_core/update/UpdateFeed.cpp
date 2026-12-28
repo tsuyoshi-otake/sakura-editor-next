@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
 	Copyright (C) 2026, Sakura Editor Organization
 
@@ -10,6 +10,7 @@
 
 #include <sakura/serialization/JsoncDocument.h>
 
+#include <algorithm>
 #include <variant>
 
 namespace update {
@@ -24,18 +25,14 @@ constexpr std::size_t kMaximumOwnerLength = 128;
 constexpr std::size_t kMaximumRepositoryLength = 128;
 constexpr std::size_t kSha256HexLength = 64;
 
-std::wstring ToLowerAscii(std::wstring_view value)
+constexpr wchar_t LowerAscii(wchar_t character) noexcept
 {
-	std::wstring result(value);
-	for (auto& character : result) {
-		if (character >= L'A' && character <= L'Z') character = static_cast<wchar_t>(character - L'A' + L'a');
-	}
-	return result;
+	return character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character;
 }
 
-bool EqualsIgnoringAsciiCase(std::wstring_view left, std::wstring_view right)
+bool EqualsIgnoringAsciiCase(std::wstring_view left, std::wstring_view right) noexcept
 {
-	return left.size() == right.size() && ToLowerAscii(left) == ToLowerAscii(right);
+	return std::ranges::equal(left, right, {}, LowerAscii, LowerAscii);
 }
 
 bool StartsWithIgnoringAsciiCase(std::wstring_view value, std::wstring_view prefix)
@@ -50,14 +47,12 @@ bool IsSafePathSegment(std::wstring_view value, std::size_t maximumLength) noexc
 {
 	if (value.empty() || value.size() > maximumLength) return false;
 	if (value == L"." || value == L"..") return false;
-	for (const auto character : value) {
-		const bool allowed = (character >= L'A' && character <= L'Z')
+	return std::ranges::all_of(value, [](wchar_t character) {
+		return (character >= L'A' && character <= L'Z')
 			|| (character >= L'a' && character <= L'z')
 			|| (character >= L'0' && character <= L'9')
 			|| character == L'-' || character == L'_' || character == L'.';
-		if (!allowed) return false;
-	}
-	return true;
+	});
 }
 
 std::wstring_view StripGitSuffix(std::wstring_view value)
@@ -133,18 +128,24 @@ std::optional<std::wstring> ParseAssetDigest(std::wstring_view digest)
 {
 	constexpr std::wstring_view prefix = L"sha256:";
 	if (!StartsWithIgnoringAsciiCase(digest, prefix)) return std::nullopt;
-	const auto hex = ToLowerAscii(digest.substr(prefix.size()));
-	if (hex.size() != kSha256HexLength) return std::nullopt;
-	for (const auto character : hex) {
-		const bool isHex = (character >= L'0' && character <= L'9') || (character >= L'a' && character <= L'f');
-		if (!isHex) return std::nullopt;
-	}
+	const auto encoded = digest.substr(prefix.size());
+	if (encoded.size() != kSha256HexLength) return std::nullopt;
+	std::wstring hex(encoded.size(), L'0');
+	std::ranges::transform(encoded, hex.begin(), LowerAscii);
+	if (!std::ranges::all_of(hex, [](wchar_t ch) {
+		return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
+	})) return std::nullopt;
 	return hex;
 }
 
 struct ReleaseCandidate final {
-	UpdateVersion version;
-	const JsoncValue::Object* release = nullptr;
+	// The candidate borrows the selected node from the parsed feed until BuildUpdate.
+	ReleaseCandidate(UpdateVersion parsedVersion, const JsoncValue::Object& source) noexcept
+		: version(parsedVersion), release(source) {}
+	ReleaseCandidate(UpdateVersion, const JsoncValue::Object&&) = delete;
+
+	const UpdateVersion version;
+	const JsoncValue::Object& release;
 };
 
 //! One release object, screened against upstream's two exclusion flags and the
@@ -158,7 +159,7 @@ std::optional<ReleaseCandidate> ScreenRelease(const JsoncValue& value, bool& mal
 	if (malformed) return std::nullopt;
 	const auto version = ParseReleaseTag(StringMember(*release, L"tag_name"));
 	if (!version) return std::nullopt;
-	return ReleaseCandidate{ *version, release };
+	return ReleaseCandidate{ *version, *release };
 }
 
 //! Finds the asset whose name is exactly the installer this build's own
@@ -168,8 +169,8 @@ std::optional<ReleaseCandidate> ScreenRelease(const JsoncValue& value, bool& mal
 //! payload — is involved.
 UpdateFeedResult BuildUpdate(const ReleaseCandidate& candidate, const UpdateFeedRequest& request)
 {
-	const auto expectedName = BuildUpdateAssetName(candidate.version, request.architecture);
-	const auto* assetsValue = Member(*candidate.release, L"assets");
+	auto expectedName = BuildUpdateAssetName(candidate.version, request.architecture);
+	const auto* assetsValue = Member(candidate.release, L"assets");
 	const JsoncValue::Array* assets = assetsValue == nullptr ? nullptr : AsArray(*assetsValue);
 	if (assets == nullptr) {
 		return { EUpdateFeedOutcome::NoEligibleAsset, std::nullopt,
@@ -187,7 +188,7 @@ UpdateFeedResult BuildUpdate(const ReleaseCandidate& candidate, const UpdateFeed
 				L"The installer " + expectedName + L" has not finished uploading." };
 		}
 
-		const auto downloadUrl = StringMember(*asset, L"browser_download_url");
+		auto downloadUrl = StringMember(*asset, L"browser_download_url");
 		if (!StartsWithIgnoringAsciiCase(downloadUrl, L"https://")) {
 			return { EUpdateFeedOutcome::NoEligibleAsset, std::nullopt,
 				L"The installer " + expectedName + L" has no HTTPS download address." };
@@ -200,16 +201,10 @@ UpdateFeedResult BuildUpdate(const ReleaseCandidate& candidate, const UpdateFeed
 				L"The installer " + expectedName + L" reports no size." };
 		}
 
-		Update update{};
-		update.version = candidate.version;
-		update.tagName = StringMember(*candidate.release, L"tag_name");
-		update.assetName = expectedName;
-		update.downloadUrl = downloadUrl;
-		update.sizeBytes = *size;
-		update.sha256 = ParseAssetDigest(StringMember(*asset, L"digest"));
-		update.releaseUrl = StringMember(*candidate.release, L"html_url");
-		update.releaseNotes = StringMember(*candidate.release, L"body");
-		return { EUpdateFeedOutcome::UpdateAvailable, std::move(update), {} };
+		Update candidateUpdate{ candidate.version, StringMember(candidate.release, L"tag_name"),
+			std::move(expectedName), std::move(downloadUrl), *size, ParseAssetDigest(StringMember(*asset, L"digest")),
+			StringMember(candidate.release, L"html_url"), StringMember(candidate.release, L"body") };
+		return { EUpdateFeedOutcome::UpdateAvailable, std::move(candidateUpdate), {} };
 	}
 
 	return { EUpdateFeedOutcome::NoEligibleAsset, std::nullopt,
@@ -257,8 +252,8 @@ std::wstring BuildLatestReleaseUrl(const GitHubRepositoryRef& repository)
 
 std::wstring BuildUpdateAssetName(const UpdateVersion& version, std::wstring_view architecture)
 {
-	return L"sakura_install" + std::to_wstring(version.major) + L"-" + std::to_wstring(version.minor)
-		+ L"-" + std::to_wstring(version.patch) + L"-" + std::to_wstring(version.revision)
+	return L"sakura_install" + std::to_wstring(version.Major()) + L"-" + std::to_wstring(version.Minor())
+		+ L"-" + std::to_wstring(version.Patch()) + L"-" + std::to_wstring(version.Revision())
 		+ L"-" + std::wstring(architecture) + L".exe";
 }
 
@@ -271,12 +266,12 @@ UpdateFeedResult ParseGitHubReleaseFeed(std::string_view utf8, const UpdateFeedR
 
 	auto parsed = CJsoncDocument::Parse(utf8);
 	if (!parsed.Succeeded()) {
-		const bool tooLarge = parsed.diagnostic.has_value()
-			&& (parsed.diagnostic->code == EJsoncDiagnosticCode::InputTooLarge
-				|| parsed.diagnostic->code == EJsoncDiagnosticCode::MaximumNodesExceeded
-				|| parsed.diagnostic->code == EJsoncDiagnosticCode::MaximumDepthExceeded
-				|| parsed.diagnostic->code == EJsoncDiagnosticCode::MaximumStringLengthExceeded
-				|| parsed.diagnostic->code == EJsoncDiagnosticCode::MaximumKeyLengthExceeded);
+		const bool tooLarge = parsed.Diagnostic() != nullptr
+			&& (parsed.Diagnostic()->code == EJsoncDiagnosticCode::InputTooLarge
+				|| parsed.Diagnostic()->code == EJsoncDiagnosticCode::MaximumNodesExceeded
+				|| parsed.Diagnostic()->code == EJsoncDiagnosticCode::MaximumDepthExceeded
+				|| parsed.Diagnostic()->code == EJsoncDiagnosticCode::MaximumStringLengthExceeded
+				|| parsed.Diagnostic()->code == EJsoncDiagnosticCode::MaximumKeyLengthExceeded);
 		return { tooLarge ? EUpdateFeedOutcome::ResponseTooLarge : EUpdateFeedOutcome::InvalidResponse,
 			std::nullopt,
 			tooLarge ? std::wstring(L"The release listing was larger than this editor will parse.")
@@ -287,13 +282,13 @@ UpdateFeedResult ParseGitHubReleaseFeed(std::string_view utf8, const UpdateFeedR
 	std::optional<ReleaseCandidate> best;
 	const auto consider = [&best](std::optional<ReleaseCandidate> candidate) {
 		if (!candidate) return;
-		if (!best || candidate->version > best->version) best = candidate;
+		if (!best || candidate->version > best->version) best.emplace(*candidate);
 	};
 
-	if (const auto* array = AsArray(*parsed.value)) {
+	if (const auto* array = AsArray(*parsed.Document())) {
 		for (const auto& entry : *array) consider(ScreenRelease(entry, malformed));
-	} else if (AsObject(*parsed.value) != nullptr) {
-		consider(ScreenRelease(*parsed.value, malformed));
+	} else if (AsObject(*parsed.Document()) != nullptr) {
+		consider(ScreenRelease(*parsed.Document(), malformed));
 	} else {
 		malformed = true;
 	}

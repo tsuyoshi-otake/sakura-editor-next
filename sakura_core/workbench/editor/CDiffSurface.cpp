@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/editor/CDiffSurface.h"
 #include "CSelectLang.h"
@@ -79,7 +80,7 @@ CDiffSurface::~CDiffSurface()
 	ReleaseFont();
 }
 
-HWND CDiffSurface::Open(HINSTANCE hInstance, HWND hwndParent)
+cxx::WindowMessage::Handle CDiffSurface::Open(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
 	if (hInstance == nullptr || hwndParent == nullptr || GetHwnd() != nullptr) return nullptr;
 	if (RegisterWC(hInstance, nullptr, nullptr, ::LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, kWindowClass) == 0
@@ -95,7 +96,7 @@ HWND CDiffSurface::Open(HINSTANCE hInstance, HWND hwndParent)
 		Destroy();
 		return nullptr;
 	}
-	::SendMessageW(m_hwndClose, WM_SETFONT, reinterpret_cast<WPARAM>(m_font), TRUE);
+	cxx::WindowMessage::Send<void>(m_hwndClose, WM_SETFONT, m_font, TRUE);
 	LayoutChildren();
 	return GetHwnd();
 }
@@ -105,7 +106,7 @@ void CDiffSurface::Destroy() noexcept
 	if (GetHwnd() != nullptr && ::IsWindow(GetHwnd())) {
 		CWnd::DestroyWindow();
 	} else {
-		_SetHwnd(nullptr);
+		DetachWindow();
 		m_hwndClose = nullptr;
 	}
 	ReleaseCodiconFont();
@@ -145,10 +146,15 @@ void CDiffSurface::SetPalette(const theme::ThemePalette& palette) noexcept
 	if (GetHwnd() != nullptr) ::InvalidateRect(GetHwnd(), nullptr, FALSE);
 }
 
+const SDiffSurfaceContent& CDiffSurface::Content() const noexcept
+{
+	static const SDiffSurfaceContent empty;
+	return m_content ? *m_content : empty;
+}
+
 void CDiffSurface::ShowDiff(SDiffSurfaceContent content)
 {
-	m_content = std::move(content);
-	m_hasContent = true;
+	m_content.emplace(std::move(content));
 	m_scrollOffset = 0;
 	// A selection names rows of the comparison that is on screen. Carrying one
 	// across a new comparison would name rows of a file the user is no longer
@@ -160,8 +166,7 @@ void CDiffSurface::ShowDiff(SDiffSurfaceContent content)
 
 void CDiffSurface::ClearDiff()
 {
-	m_content = {};
-	m_hasContent = false;
+	m_content.reset();
 	m_scrollOffset = 0;
 	ClearSelection();
 	UpdateScrollRange();
@@ -176,7 +181,7 @@ bool CDiffSurface::HasSelection() const noexcept
 bool CDiffSurface::SelectedRowRange(int& firstRow, int& lastRow) const noexcept
 {
 	if (!HasSelection()) return false;
-	const int rowCount = static_cast<int>(m_content.rows.size());
+	const int rowCount = static_cast<int>(Content().Rows().size());
 	if (rowCount <= 0) return false;
 	int first = (std::min)(m_selectionAnchorRow, m_selectionFocusRow);
 	int last = (std::max)(m_selectionAnchorRow, m_selectionFocusRow);
@@ -287,10 +292,10 @@ void CDiffSurface::ReleaseCodiconFont() noexcept
 void CDiffSurface::DrawCloseButton(const DRAWITEMSTRUCT& draw) noexcept
 {
 	const bool selected = (draw.itemState & (ODS_SELECTED | ODS_HOTLIGHT)) != 0;
-	const COLORREF backgroundColor = selected ? m_palette.panel.ToColorRef() : m_palette.raised.ToColorRef();
+	const COLORREF backgroundColor = selected ? m_palette.Color(theme::ColorRole::Panel).ToColorRef() : m_palette.Color(theme::ColorRole::Raised).ToColorRef();
 	FillSolid(draw.hDC, draw.rcItem, backgroundColor);
 	if ((draw.itemState & ODS_FOCUS) != 0) {
-		if (const HBRUSH border = ::CreateSolidBrush(m_palette.border.ToColorRef()); border != nullptr) {
+		if (const HBRUSH border = ::CreateSolidBrush(m_palette.Color(theme::ColorRole::Border).ToColorRef()); border != nullptr) {
 			::FrameRect(draw.hDC, &draw.rcItem, border);
 			::DeleteObject(border);
 		}
@@ -304,7 +309,7 @@ void CDiffSurface::DrawCloseButton(const DRAWITEMSTRUCT& draw) noexcept
 		draw.rcItem.left + (width - side) / 2 + side,
 		draw.rcItem.top + (height - side) / 2 + side };
 	const auto glyph = workbench::icons::FindCodiconGlyph(L"close");
-	const COLORREF color = m_palette.secondaryText.ToColorRef();
+	const COLORREF color = m_palette.Color(theme::ColorRole::SecondaryText).ToColorRef();
 	if (!PaintFontGlyph(draw.hDC, iconBox, AcquireCodiconFont(side), glyph.value_or(L'\0'), color)) {
 		workbench::icons::codicons::Draw(draw.hDC, iconBox,
 			workbench::icons::codicons::Icon::Close, color);
@@ -342,7 +347,7 @@ int CDiffSurface::RowHeight() const noexcept
 
 int CDiffSurface::HeaderHeight() const noexcept
 {
-	if (m_host == Host::EditorTab) return m_content.truncated ? ScaleDip(24) : 0;
+	if (m_host == Host::EditorTab) return Content().Truncated() ? ScaleDip(24) : 0;
 	return ScaleDip(44);
 }
 
@@ -353,7 +358,7 @@ int CDiffSurface::ContentTop() const noexcept
 
 int CDiffSurface::GutterWidth(HDC dc) const
 {
-	const std::size_t lineCount = (std::max)(m_content.originalLines.size(), m_content.modifiedLines.size());
+	const std::size_t lineCount = (std::max)(Content().OriginalLines().size(), Content().ModifiedLines().size());
 	int digits = 1;
 	for (std::size_t remaining = lineCount; remaining >= 10; remaining /= 10) ++digits;
 	digits = (std::max)(digits, 2);
@@ -365,7 +370,7 @@ int CDiffSurface::GutterWidth(HDC dc) const
 void CDiffSurface::UpdateScrollRange()
 {
 	const int rowHeight = RowHeight();
-	m_contentHeight = static_cast<int>(m_content.rows.size()) * rowHeight;
+	m_contentHeight = static_cast<int>(Content().Rows().size()) * rowHeight;
 	RECT client{};
 	if (GetHwnd() != nullptr) ::GetClientRect(GetHwnd(), &client);
 	const int viewportHeight = (std::max)(1, static_cast<int>(client.bottom) - ContentTop());
@@ -392,8 +397,8 @@ void CDiffSurface::ScrollTo(int offset) noexcept
 int CDiffSurface::RowAtPoint(int y) const noexcept
 {
 	const int rowHeight = RowHeight();
-	if (rowHeight <= 0 || !m_hasContent) return -1;
-	const int rowCount = static_cast<int>(m_content.rows.size());
+	if (rowHeight <= 0 || !HasDiff()) return -1;
+	const int rowCount = static_cast<int>(Content().Rows().size());
 	if (rowCount <= 0) return -1;
 	const int contentTop = ContentTop();
 	if (y < contentTop) return -1;
@@ -412,7 +417,7 @@ bool CDiffSurface::IsRowSelected(int row) const noexcept
 
 void CDiffSurface::MoveSelectionTo(int row, bool extend)
 {
-	const int rowCount = static_cast<int>(m_content.rows.size());
+	const int rowCount = static_cast<int>(Content().Rows().size());
 	if (rowCount <= 0) return;
 	const int clamped = (std::max)(0, (std::min)(row, rowCount - 1));
 	if (!extend || m_selectionAnchorRow < 0) m_selectionAnchorRow = clamped;
@@ -450,19 +455,19 @@ void CDiffSurface::PaintSide(HDC dc, const RECT& column, int headerBottom, bool 
 
 	const int gutter = GutterWidth(dc);
 	const RECT gutterRect{ column.left, headerBottom, column.left + gutter, column.bottom };
-	FillSolid(dc, gutterRect, m_palette.editorGutterBackground.ToColorRef());
+	FillSolid(dc, gutterRect, m_palette.Color(theme::ColorRole::EditorGutterBackground).ToColorRef());
 
-	const std::vector<std::wstring>& lines = original ? m_content.originalLines : m_content.modifiedLines;
+	const std::vector<std::wstring>& lines = original ? Content().OriginalLines() : Content().ModifiedLines();
 	const int viewportHeight = (std::max)(1, static_cast<int>(column.bottom) - headerBottom);
-	const int rowCount = static_cast<int>(m_content.rows.size());
+	const int rowCount = static_cast<int>(Content().Rows().size());
 	const int firstRow = (std::max)(0, m_scrollOffset / rowHeight);
 	const int lastRow = (std::min)(rowCount, (m_scrollOffset + viewportHeight) / rowHeight + 1);
 	const COLORREF wash = original
-		? m_palette.diffRemovedLineBackground.ToColorRef()
-		: m_palette.diffInsertedLineBackground.ToColorRef();
+		? m_palette.Color(theme::ColorRole::DiffRemovedLineBackground).ToColorRef()
+		: m_palette.Color(theme::ColorRole::DiffInsertedLineBackground).ToColorRef();
 
 	for (int index = firstRow; index < lastRow; ++index) {
-		const SDiffSurfaceRow& row = m_content.rows[static_cast<std::size_t>(index)];
+		const SDiffSurfaceRow& row = Content().Rows()[static_cast<std::size_t>(index)];
 		const int top = headerBottom + index * rowHeight - m_scrollOffset;
 		const RECT rowRect{ column.left, top, column.right, top + rowHeight };
 		const int number = original ? row.originalLineNumber : row.modifiedLineNumber;
@@ -475,10 +480,10 @@ void CDiffSurface::PaintSide(HDC dc, const RECT& column, int headerBottom, bool 
 			// VS Code paints a CSS diagonal stripe where one side has no line at all.
 			// GDI has no gradient/stripe primitive, so a hatch brush is the native
 			// stand-in; this divergence is recorded in workbench/scm/CLAUDE.md.
-			FillSolid(dc, rowRect, selected ? m_palette.accent.ToColorRef() : m_palette.canvas.ToColorRef());
+			FillSolid(dc, rowRect, selected ? m_palette.Color(theme::ColorRole::Accent).ToColorRef() : m_palette.Color(theme::ColorRole::Canvas).ToColorRef());
 			// The background mode is already TRANSPARENT, so the hatch leaves the
 			// fill below it visible and a selected empty row still reads as empty.
-			if (const HBRUSH hatch = ::CreateHatchBrush(HS_FDIAGONAL, m_palette.diffDiagonalFill.ToColorRef());
+			if (const HBRUSH hatch = ::CreateHatchBrush(HS_FDIAGONAL, m_palette.Color(theme::ColorRole::DiffDiagonalFill).ToColorRef());
 				hatch != nullptr) {
 				::FillRect(dc, &rowRect, hatch);
 				::DeleteObject(hatch);
@@ -486,7 +491,7 @@ void CDiffSurface::PaintSide(HDC dc, const RECT& column, int headerBottom, bool 
 			continue;
 		}
 		if (selected) {
-			FillSolid(dc, rowRect, m_palette.accent.ToColorRef());
+			FillSolid(dc, rowRect, m_palette.Color(theme::ColorRole::Accent).ToColorRef());
 		} else if (row.changed) {
 			// The wash covers the line-number margin too, exactly as the diff editor
 			// tints the whole changed line upstream.
@@ -495,15 +500,15 @@ void CDiffSurface::PaintSide(HDC dc, const RECT& column, int headerBottom, bool 
 		const RECT numberRect{ column.left, top, column.left + gutter - ScaleDip(6), top + rowHeight };
 		const std::wstring numberText = std::to_wstring(number);
 		const COLORREF numberColor = selected
-			? m_palette.highlightText.ToColorRef()
-			: (row.changed ? m_palette.editorLineNumberActiveForeground : m_palette.editorLineNumberForeground).ToColorRef();
+			? m_palette.Color(theme::ColorRole::HighlightText).ToColorRef()
+			: (row.changed ? m_palette.Color(theme::ColorRole::EditorLineNumberActiveForeground) : m_palette.Color(theme::ColorRole::EditorLineNumberForeground)).ToColorRef();
 		::SetTextColor(dc, numberColor);
 		RECT numberBounds = numberRect;
 		::DrawTextW(dc, numberText.c_str(), -1, &numberBounds, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 		const std::size_t lineIndex = static_cast<std::size_t>(number - 1);
 		if (lineIndex >= lines.size()) continue;
 		RECT textBounds{ column.left + gutter + ScaleDip(6), top, column.right - ScaleDip(4), top + rowHeight };
-		::SetTextColor(dc, selected ? m_palette.highlightText.ToColorRef() : m_palette.primaryText.ToColorRef());
+		::SetTextColor(dc, selected ? m_palette.Color(theme::ColorRole::HighlightText).ToColorRef() : m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 		::DrawTextW(dc, lines[lineIndex].c_str(), -1, &textBounds,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS | DT_END_ELLIPSIS);
 	}
@@ -529,7 +534,7 @@ void CDiffSurface::Paint()
 
 void CDiffSurface::PaintContent(HDC dc, const RECT& client)
 {
-	FillSolid(dc, client, m_palette.canvas.ToColorRef());
+	FillSolid(dc, client, m_palette.Color(theme::ColorRole::Canvas).ToColorRef());
 
 	const int padding = ScaleDip(10);
 	const int headerHeight = HeaderHeight();
@@ -539,59 +544,58 @@ void CDiffSurface::PaintContent(HDC dc, const RECT& client)
 	if (headerHeight > 0) {
 		const bool standalone = m_host == Host::Standalone;
 		const RECT header{ 0, 0, client.right, headerHeight };
-		FillSolid(dc, header, m_palette.raised.ToColorRef());
+		FillSolid(dc, header, m_palette.Color(theme::ColorRole::Raised).ToColorRef());
 		const int reserved = standalone ? padding + ScaleDip(28) : 0;
 		int titleRight = (std::max<int>)(padding, static_cast<int>(client.right) - padding - reserved);
-		if (m_content.truncated) {
+		if (Content().Truncated()) {
 			const int noteLeft = standalone ? (std::max)(padding, titleRight - ScaleDip(200)) : padding;
 			const auto label = LocalizedString(STR_WORKBENCH_DIFF_COMPARISON_TRUNCATED, L"Comparison truncated");
-			PaintText(dc, label.c_str(), RECT{ noteLeft, 0, titleRight, headerHeight }, m_palette.warning.ToColorRef(),
+			PaintText(dc, label.c_str(), RECT{ noteLeft, 0, titleRight, headerHeight }, m_palette.Color(theme::ColorRole::Warning).ToColorRef(),
 				(standalone ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 			titleRight = (std::max)(padding, noteLeft - ScaleDip(8));
 		}
 		if (standalone) {
-			const auto title = m_content.title.empty()
-				? LocalizedString(STR_WORKBENCH_DIFF_TITLE, L"Diff") : m_content.title;
+			const auto title = Content().Title().empty()
+				? LocalizedString(STR_WORKBENCH_DIFF_TITLE, L"Diff") : Content().Title();
 			PaintText(dc, title.c_str(), RECT{ padding, 0, titleRight, headerHeight },
-				m_palette.primaryText.ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, true);
+				m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, true);
 		}
 	}
 
 	const int mid = static_cast<int>(client.right) / 2;
 	const RECT caption{ 0, headerHeight, client.right, contentTop };
-	FillSolid(dc, caption, m_palette.panel.ToColorRef());
-	PaintText(dc, m_content.originalLabel.c_str(), RECT{ padding, caption.top, (std::max)(padding, mid - padding), caption.bottom },
-		m_palette.descriptionText.ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-	PaintText(dc, m_content.modifiedLabel.c_str(), RECT{ mid + padding, caption.top, (std::max<int>)(mid + padding, static_cast<int>(client.right) - padding), caption.bottom },
-		m_palette.descriptionText.ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+	FillSolid(dc, caption, m_palette.Color(theme::ColorRole::Panel).ToColorRef());
+	PaintText(dc, Content().OriginalLabel().c_str(), RECT{ padding, caption.top, (std::max)(padding, mid - padding), caption.bottom },
+		m_palette.Color(theme::ColorRole::DescriptionText).ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+	PaintText(dc, Content().ModifiedLabel().c_str(), RECT{ mid + padding, caption.top, (std::max<int>)(mid + padding, static_cast<int>(client.right) - padding), caption.bottom },
+		m_palette.Color(theme::ColorRole::DescriptionText).ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-	if (!m_hasContent || m_content.rows.empty()) {
-		const auto message = m_hasContent
+	if (!HasDiff() || Content().Rows().empty()) {
+		const auto message = HasDiff()
 			? LocalizedString(STR_WORKBENCH_DIFF_IDENTICAL, L"The two sides are identical.")
 			: LocalizedString(STR_WORKBENCH_DIFF_NO_COMPARISON, L"No comparison is open.");
 		PaintText(dc, message.c_str(), RECT{ padding, contentTop + ScaleDip(16), (std::max<int>)(padding, static_cast<int>(client.right) - padding), client.bottom },
-			m_palette.disabledText.ToColorRef(), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+			m_palette.Color(theme::ColorRole::DisabledText).ToColorRef(), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
 		return;
 	}
 
 	PaintSide(dc, RECT{ 0, contentTop, mid, client.bottom }, contentTop, true);
 	PaintSide(dc, RECT{ mid + 1, contentTop, client.right, client.bottom }, contentTop, false);
-	FillSolid(dc, RECT{ mid, headerHeight, mid + 1, client.bottom }, m_palette.border.ToColorRef());
+	FillSolid(dc, RECT{ mid, headerHeight, mid + 1, client.bottom }, m_palette.Color(theme::ColorRole::Border).ToColorRef());
 }
 
 void CDiffSurface::InvokeClose()
 {
 	if (!m_onCloseRequested) return;
-	try {
-		m_onCloseRequested();
-	} catch (...) {
-		// Callbacks are composition-owned; keep the surface alive.
+	// Only the composition root can close this surface.
+	if (!platform::foundation::CallbackBoundary::Try(m_onCloseRequested)) {
+		::OutputDebugStringW(L"Sakura Editor NEXT: diff close request failed.\n");
 	}
 }
 
 bool CDiffSurface::HandleSelectionKey(std::uint32_t key, bool extend, bool control)
 {
-	const int rowCount = static_cast<int>(m_content.rows.size());
+	const int rowCount = static_cast<int>(Content().Rows().size());
 	const int focus = m_selectionFocusRow;
 	switch (key) {
 	case VK_UP:
@@ -635,7 +639,7 @@ bool CDiffSurface::HandleSelectionKey(std::uint32_t key, bool extend, bool contr
 	return false;
 }
 
-LRESULT CDiffSurface::DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+LRESULT CDiffSurface::DispatchEvent(cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp)
 {
 	switch (msg) {
 	case WM_SHOWWINDOW:
@@ -700,7 +704,7 @@ LRESULT CDiffSurface::DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			// exist, so a drag cannot select a row the comparison does not have.
 			const int y = GET_Y_LPARAM(lp);
 			const int rowHeight = RowHeight();
-			const int rowCount = static_cast<int>(m_content.rows.size());
+			const int rowCount = static_cast<int>(Content().Rows().size());
 			if (rowCount > 0 && rowHeight > 0) {
 				const int row = (std::max)(0, (std::min)(rowCount - 1,
 					(y - ContentTop() + m_scrollOffset) / rowHeight));
@@ -733,14 +737,15 @@ LRESULT CDiffSurface::DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		ReleaseCodiconFont();
 		EnsureFont();
 		if (m_font != nullptr && m_hwndClose != nullptr) {
-			::SendMessageW(m_hwndClose, WM_SETFONT, reinterpret_cast<WPARAM>(m_font), TRUE);
+			cxx::WindowMessage::Send<void>(m_hwndClose, WM_SETFONT, m_font, TRUE);
 		}
 		LayoutChildren();
 		UpdateScrollRange();
 		::InvalidateRect(hwnd, nullptr, FALSE);
 		return 0;
 	case WM_COMMAND:
-		if (LOWORD(wp) == kCloseButtonId) {
+		if (LOWORD(wp) == kCloseButtonId
+			&& (lp == 0 || (HIWORD(wp) == BN_CLICKED && cxx::WindowMessage::Sender(lp) == m_hwndClose))) {
 			InvokeClose();
 			return 0;
 		}
@@ -755,8 +760,7 @@ LRESULT CDiffSurface::DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_NCDESTROY:
 		m_hwndClose = nullptr;
-		_SetHwnd(nullptr);
-		::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+		DetachWindow();
 		return ::DefWindowProcW(hwnd, msg, wp, lp);
 	default:
 		break;

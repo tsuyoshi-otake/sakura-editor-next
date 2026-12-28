@@ -10,6 +10,10 @@
 #include "platform/profiles/UserDataProfileRegistry.h"
 
 #include <algorithm>
+#include <iterator>
+#include <string_view>
+#include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace platform::profiles {
@@ -54,6 +58,14 @@ bool HasEmptyOrDuplicate(const StringVector& values)
 	return false;
 }
 
+void AppendLegacyAliases(std::vector<std::pair<std::wstring, UserDataProfileId>>& associations,
+	const std::vector<std::wstring>& aliases, const UserDataProfileId& profileId)
+{
+	std::ranges::for_each(aliases, [&](const auto& alias) {
+		associations.emplace_back(alias, profileId);
+	});
+}
+
 bool IsCreatableKind(UserDataProfileKind kind) noexcept
 {
 	return kind == UserDataProfileKind::Normal || kind == UserDataProfileKind::Transient;
@@ -75,11 +87,6 @@ std::uint64_t UserDataProfileRegistry::Revision() const noexcept
 const UserDataProfileId& UserDataProfileRegistry::DefaultProfileId() const noexcept
 {
 	return m_defaultProfileId;
-}
-
-std::vector<UserDataProfileDescriptor> UserDataProfileRegistry::ListProfiles() const
-{
-	return m_profiles;
 }
 
 std::optional<UserDataProfileDescriptor> UserDataProfileRegistry::FindProfile(const UserDataProfileId& profileId) const
@@ -108,30 +115,27 @@ std::optional<UserDataProfileId> UserDataProfileRegistry::FindProfileForEmptyWin
 
 UserDataProfileOperationResult UserDataProfileRegistry::Create(UserDataProfileCreateRequest request)
 {
-	if (request.profileId.empty() || request.displayName.empty()
-		|| !IsCreatableKind(request.kind) || HasEmptyOrDuplicate(request.legacyAliases)) {
-		return Complete(UserDataProfileOperationStatus::InvalidArgument, request.profileId);
+	if (request.ProfileId().empty() || request.DisplayName().empty()
+		|| !IsCreatableKind(request.Kind()) || HasEmptyOrDuplicate(request.LegacyAliases())) {
+		return Complete(UserDataProfileOperationStatus::InvalidArgument, request.ProfileId());
 	}
-	if (FindProfileIndex(request.profileId)) {
-		return Complete(UserDataProfileOperationStatus::DuplicateProfileId, request.profileId);
+	if (FindProfileIndex(request.ProfileId())) {
+		return Complete(UserDataProfileOperationStatus::DuplicateProfileId, request.ProfileId());
 	}
 	if (std::any_of(m_profiles.begin(), m_profiles.end(), [&request](const auto& profile) {
-		return profile.displayName == request.displayName;
+		return profile.DisplayName() == request.DisplayName();
 	})) {
-		return Complete(UserDataProfileOperationStatus::DuplicateDisplayName, request.profileId);
+		return Complete(UserDataProfileOperationStatus::DuplicateDisplayName, request.ProfileId());
 	}
-	for (const auto& alias : request.legacyAliases) {
-		if (FindAssociation(m_legacyAliases, alias) != m_legacyAliases.end()) {
-			return Complete(UserDataProfileOperationStatus::DuplicateLegacyAlias, request.profileId);
-		}
+	if (std::ranges::any_of(request.LegacyAliases(), [this](const auto& alias) {
+		return FindAssociation(m_legacyAliases, alias) != m_legacyAliases.end();
+	})) {
+		return Complete(UserDataProfileOperationStatus::DuplicateLegacyAlias, request.ProfileId());
 	}
 
-	m_profiles.push_back({ request.profileId, std::move(request.displayName), request.kind,
-		std::move(request.legacyAliases), request.resourceInheritance });
-	for (const auto& alias : m_profiles.back().legacyAliases) {
-		m_legacyAliases.emplace_back(alias, m_profiles.back().profileId);
-	}
-	return Complete(UserDataProfileOperationStatus::Applied, m_profiles.back().profileId);
+	m_profiles.emplace_back(std::move(request));
+	AppendLegacyAliases(m_legacyAliases, m_profiles.back().LegacyAliases(), m_profiles.back().ProfileId());
+	return Complete(UserDataProfileOperationStatus::Applied, m_profiles.back().ProfileId());
 }
 
 UserDataProfileOperationResult UserDataProfileRegistry::Rename(const UserDataProfileId& profileId, std::wstring displayName)
@@ -146,15 +150,15 @@ UserDataProfileOperationResult UserDataProfileRegistry::Rename(const UserDataPro
 	if (displayName.empty()) {
 		return Complete(UserDataProfileOperationStatus::InvalidArgument, profileId);
 	}
-	if (m_profiles[*index].displayName == displayName) {
+	if (m_profiles[*index].DisplayName() == displayName) {
 		return Complete(UserDataProfileOperationStatus::NoChange, profileId);
 	}
 	if (std::any_of(m_profiles.begin(), m_profiles.end(), [&profileId, &displayName](const auto& profile) {
-		return profile.profileId != profileId && profile.displayName == displayName;
+		return profile.ProfileId() != profileId && profile.DisplayName() == displayName;
 	})) {
 		return Complete(UserDataProfileOperationStatus::DuplicateDisplayName, profileId);
 	}
-	m_profiles[*index].displayName = std::move(displayName);
+	m_profiles[*index].m_displayName = std::move(displayName);
 	return Complete(UserDataProfileOperationStatus::Applied, profileId);
 }
 
@@ -191,7 +195,7 @@ UserDataProfileOperationResult UserDataProfileRegistry::SetLegacyAliases(
 	if (HasEmptyOrDuplicate(legacyAliases)) {
 		return Complete(UserDataProfileOperationStatus::InvalidArgument, profileId);
 	}
-	if (m_profiles[*index].legacyAliases == legacyAliases) {
+	if (m_profiles[*index].LegacyAliases() == legacyAliases) {
 		return Complete(UserDataProfileOperationStatus::NoChange, profileId);
 	}
 	for (const auto& alias : legacyAliases) {
@@ -203,10 +207,8 @@ UserDataProfileOperationResult UserDataProfileRegistry::SetLegacyAliases(
 	m_legacyAliases.erase(std::remove_if(m_legacyAliases.begin(), m_legacyAliases.end(), [&profileId](const auto& alias) {
 		return alias.second == profileId;
 	}), m_legacyAliases.end());
-	m_profiles[*index].legacyAliases = std::move(legacyAliases);
-	for (const auto& alias : m_profiles[*index].legacyAliases) {
-		m_legacyAliases.emplace_back(alias, profileId);
-	}
+	m_profiles[*index].m_legacyAliases = std::move(legacyAliases);
+	AppendLegacyAliases(m_legacyAliases, m_profiles[*index].LegacyAliases(), profileId);
 	return Complete(UserDataProfileOperationStatus::Applied, profileId);
 }
 
@@ -276,65 +278,65 @@ UserDataProfileOperationResult UserDataProfileRegistry::DisassociateEmptyWindow(
 	return Complete(UserDataProfileOperationStatus::Applied, profileId, EraseUnassociatedTransientProfiles());
 }
 
-UserDataProfileOperationResult UserDataProfileRegistry::ApplyLegacyMigration(LegacyUserDataProfileMigrationRequest request)
+UserDataProfileOperationResult UserDataProfileRegistry::ApplyLegacyMigration(const LegacyUserDataProfileMigrationRequest& request)
 {
-	const auto& profile = request.profile;
-	if (profile.profileId.empty() || profile.displayName.empty() || !IsCreatableKind(profile.kind)
-		|| HasEmptyOrDuplicate(profile.legacyAliases) || HasDuplicateWorkspaceUri(request.workspaceUris)
-		|| HasEmptyOrDuplicate(request.emptyWindowIds)) {
-		return Complete(UserDataProfileOperationStatus::InvalidArgument, profile.profileId);
+	const auto& profile = request.Profile();
+	if (profile.ProfileId().empty() || profile.DisplayName().empty() || !IsCreatableKind(profile.Kind())
+		|| HasEmptyOrDuplicate(profile.LegacyAliases()) || HasDuplicateWorkspaceUri(request.WorkspaceUris())
+		|| HasEmptyOrDuplicate(request.EmptyWindowIds())) {
+		return Complete(UserDataProfileOperationStatus::InvalidArgument, profile.ProfileId());
 	}
-	const auto profileIndex = FindProfileIndex(profile.profileId);
+	const auto profileIndex = FindProfileIndex(profile.ProfileId());
 	if (!profileIndex && std::any_of(m_profiles.begin(), m_profiles.end(), [&profile](const auto& existing) {
-		return existing.displayName == profile.displayName;
+		return existing.DisplayName() == profile.DisplayName();
 	})) {
-		return Complete(UserDataProfileOperationStatus::DuplicateDisplayName, profile.profileId);
+		return Complete(UserDataProfileOperationStatus::DuplicateDisplayName, profile.ProfileId());
 	}
-	for (const auto& alias : profile.legacyAliases) {
+	for (const auto& alias : profile.LegacyAliases()) {
 		const auto found = FindAssociation(m_legacyAliases, alias);
-		if (found != m_legacyAliases.end() && found->second != profile.profileId) {
-			return Complete(UserDataProfileOperationStatus::DuplicateLegacyAlias, profile.profileId);
+		if (found != m_legacyAliases.end() && found->second != profile.ProfileId()) {
+			return Complete(UserDataProfileOperationStatus::DuplicateLegacyAlias, profile.ProfileId());
 		}
 	}
-	for (const auto& workspaceUri : request.workspaceUris) {
+	for (const auto& workspaceUri : request.WorkspaceUris()) {
 		const auto found = FindWorkspaceAssociation(m_workspaceAssociations, workspaceUri);
-		if (found != m_workspaceAssociations.end() && found->second != profile.profileId) {
-			return Complete(UserDataProfileOperationStatus::AssociationConflict, profile.profileId);
+		if (found != m_workspaceAssociations.end() && found->second != profile.ProfileId()) {
+			return Complete(UserDataProfileOperationStatus::AssociationConflict, profile.ProfileId());
 		}
 	}
-	for (const auto& emptyWindowId : request.emptyWindowIds) {
+	for (const auto& emptyWindowId : request.EmptyWindowIds()) {
 		const auto found = FindAssociation(m_emptyWindowAssociations, emptyWindowId);
-		if (found != m_emptyWindowAssociations.end() && found->second != profile.profileId) {
-			return Complete(UserDataProfileOperationStatus::AssociationConflict, profile.profileId);
+		if (found != m_emptyWindowAssociations.end() && found->second != profile.ProfileId()) {
+			return Complete(UserDataProfileOperationStatus::AssociationConflict, profile.ProfileId());
 		}
 	}
 
 	bool changed = false;
 	if (!profileIndex) {
-		m_profiles.push_back({ profile.profileId, profile.displayName, profile.kind, {}, profile.resourceInheritance });
+		m_profiles.push_back({ profile.ProfileId(), profile.DisplayName(), profile.Kind(), {}, profile.ResourceInheritance() });
 		changed = true;
 	}
-	const auto currentIndex = FindProfileIndex(profile.profileId);
-	for (const auto& alias : profile.legacyAliases) {
+	const auto currentIndex = FindProfileIndex(profile.ProfileId());
+	for (const auto& alias : profile.LegacyAliases()) {
 		if (FindAssociation(m_legacyAliases, alias) == m_legacyAliases.end()) {
-			m_profiles[*currentIndex].legacyAliases.emplace_back(alias);
-			m_legacyAliases.emplace_back(alias, profile.profileId);
+			m_profiles[*currentIndex].m_legacyAliases.emplace_back(alias);
+			m_legacyAliases.emplace_back(alias, profile.ProfileId());
 			changed = true;
 		}
 	}
-	for (const auto& workspaceUri : request.workspaceUris) {
+	for (const auto& workspaceUri : request.WorkspaceUris()) {
 		if (FindWorkspaceAssociation(m_workspaceAssociations, workspaceUri) == m_workspaceAssociations.end()) {
-			m_workspaceAssociations.emplace_back(workspaceUri, profile.profileId);
+			m_workspaceAssociations.emplace_back(workspaceUri, profile.ProfileId());
 			changed = true;
 		}
 	}
-	for (const auto& emptyWindowId : request.emptyWindowIds) {
+	for (const auto& emptyWindowId : request.EmptyWindowIds()) {
 		if (FindAssociation(m_emptyWindowAssociations, emptyWindowId) == m_emptyWindowAssociations.end()) {
-			m_emptyWindowAssociations.emplace_back(emptyWindowId, profile.profileId);
+			m_emptyWindowAssociations.emplace_back(emptyWindowId, profile.ProfileId());
 			changed = true;
 		}
 	}
-	return Complete(changed ? UserDataProfileOperationStatus::Applied : UserDataProfileOperationStatus::NoChange, profile.profileId);
+	return Complete(changed ? UserDataProfileOperationStatus::Applied : UserDataProfileOperationStatus::NoChange, profile.ProfileId());
 }
 
 UserDataProfileOperationResult UserDataProfileRegistry::CleanupTransientProfiles()
@@ -347,20 +349,20 @@ UserDataProfileOperationResult UserDataProfileRegistry::CleanupTransientProfiles
 UserDataProfileResolveResult UserDataProfileRegistry::Resolve(const UserDataProfileResolveRequest& request) const
 {
 	auto resolved = [this](const UserDataProfileId& profileId, UserDataProfileResolveSource source) {
-		const auto profile = FindProfile(profileId);
+		auto profile = FindProfile(profileId);
 		return UserDataProfileResolveResult{ profile ? UserDataProfileResolveStatus::Resolved : UserDataProfileResolveStatus::ExplicitProfileNotFound,
-			m_revision, source, profile };
+			m_revision, source, std::move(profile) };
 	};
-	if (request.explicitProfileId) {
-		return resolved(*request.explicitProfileId, UserDataProfileResolveSource::ExplicitProfile);
+	if (request.ExplicitProfileId()) {
+		return resolved(*request.ExplicitProfileId(), UserDataProfileResolveSource::ExplicitProfile);
 	}
-	if (request.workspaceUri) {
-		if (const auto profileId = FindProfileForWorkspace(*request.workspaceUri)) {
+	if (request.Workspace()) {
+		if (const auto profileId = FindProfileForWorkspace(*request.Workspace())) {
 			return resolved(*profileId, UserDataProfileResolveSource::WorkspaceAssociation);
 		}
 	}
-	if (request.emptyWindowId) {
-		if (const auto profileId = FindProfileForEmptyWindow(*request.emptyWindowId)) {
+	if (request.EmptyWindow()) {
+		if (const auto profileId = FindProfileForEmptyWindow(*request.EmptyWindow())) {
 			return resolved(*profileId, UserDataProfileResolveSource::EmptyWindowAssociation);
 		}
 	}
@@ -369,26 +371,27 @@ UserDataProfileResolveResult UserDataProfileRegistry::Resolve(const UserDataProf
 
 UserDataProfileRegistrySnapshot UserDataProfileRegistry::Snapshot(bool includeTransientProfiles) const
 {
-	UserDataProfileRegistrySnapshot snapshot;
-	snapshot.revision = m_revision;
-	snapshot.defaultProfileId = m_defaultProfileId;
+	if (includeTransientProfiles) {
+		return { m_revision, m_defaultProfileId, m_profiles, m_workspaceAssociations, m_emptyWindowAssociations };
+	}
+	// String views refer to the live registry for the duration of this const
+	// operation. Filter both association lists against one set of durable IDs.
+	std::unordered_set<std::wstring_view> persisted;
+	std::vector<UserDataProfileDescriptor> profiles;
 	for (const auto& profile : m_profiles) {
-		if (includeTransientProfiles || profile.kind != UserDataProfileKind::Transient) {
-			snapshot.profiles.push_back(profile);
-		}
+		if (profile.Kind() == UserDataProfileKind::Transient) continue;
+		persisted.emplace(profile.ProfileId());
+		profiles.push_back(profile);
 	}
-	const auto isPersisted = [&snapshot](const UserDataProfileId& profileId) {
-		return std::any_of(snapshot.profiles.begin(), snapshot.profiles.end(), [&profileId](const auto& profile) {
-			return profile.profileId == profileId;
+	const auto filter = [&persisted](const auto& entries) {
+		std::decay_t<decltype(entries)> retained;
+		std::ranges::copy_if(entries, std::back_inserter(retained), [&persisted](const auto& entry) {
+			return persisted.contains(entry.second);
 		});
+		return retained;
 	};
-	for (const auto& association : m_workspaceAssociations) {
-		if (isPersisted(association.second)) snapshot.workspaceAssociations.push_back(association);
-	}
-	for (const auto& association : m_emptyWindowAssociations) {
-		if (isPersisted(association.second)) snapshot.emptyWindowAssociations.push_back(association);
-	}
-	return snapshot;
+	return { m_revision, m_defaultProfileId, std::move(profiles),
+		filter(m_workspaceAssociations), filter(m_emptyWindowAssociations) };
 }
 
 UserDataProfileSnapshotStatus UserDataProfileRegistry::ReplaceSnapshot(UserDataProfileRegistrySnapshot snapshot)
@@ -396,22 +399,22 @@ UserDataProfileSnapshotStatus UserDataProfileRegistry::ReplaceSnapshot(UserDataP
 	if (!IsValidSnapshot(snapshot)) return UserDataProfileSnapshotStatus::Invalid;
 
 	std::vector<std::pair<std::wstring, UserDataProfileId>> aliases;
-	for (const auto& profile : snapshot.profiles) {
-		for (const auto& alias : profile.legacyAliases) aliases.emplace_back(alias, profile.profileId);
+	for (const auto& profile : snapshot.Profiles()) {
+		AppendLegacyAliases(aliases, profile.LegacyAliases(), profile.ProfileId());
 	}
-	m_revision = snapshot.revision;
-	m_defaultProfileId = std::move(snapshot.defaultProfileId);
-	m_profiles = std::move(snapshot.profiles);
+	m_revision = snapshot.Revision();
+	m_defaultProfileId = std::move(snapshot.m_defaultProfileId);
+	m_profiles = std::move(snapshot.m_profiles);
 	m_legacyAliases = std::move(aliases);
-	m_workspaceAssociations = std::move(snapshot.workspaceAssociations);
-	m_emptyWindowAssociations = std::move(snapshot.emptyWindowAssociations);
+	m_workspaceAssociations = std::move(snapshot.m_workspaceAssociations);
+	m_emptyWindowAssociations = std::move(snapshot.m_emptyWindowAssociations);
 	return UserDataProfileSnapshotStatus::Applied;
 }
 
 std::optional<UserDataProfileRegistry::ProfileIndex> UserDataProfileRegistry::FindProfileIndex(const UserDataProfileId& profileId) const
 {
 	const auto found = std::find_if(m_profiles.begin(), m_profiles.end(), [&profileId](const auto& profile) {
-		return profile.profileId == profileId;
+		return profile.ProfileId() == profileId;
 	});
 	if (found == m_profiles.end()) {
 		return std::nullopt;
@@ -430,8 +433,8 @@ std::size_t UserDataProfileRegistry::EraseUnassociatedTransientProfiles()
 {
 	std::vector<UserDataProfileId> removedProfileIds;
 	for (const auto& profile : m_profiles) {
-		if (profile.kind == UserDataProfileKind::Transient && !HasAssociation(profile.profileId)) {
-			removedProfileIds.emplace_back(profile.profileId);
+		if (profile.Kind() == UserDataProfileKind::Transient && !HasAssociation(profile.ProfileId())) {
+			removedProfileIds.emplace_back(profile.ProfileId());
 		}
 	}
 	for (const auto& profileId : removedProfileIds) {
@@ -446,26 +449,26 @@ std::size_t UserDataProfileRegistry::EraseUnassociatedTransientProfiles()
 	return removedProfileIds.size();
 }
 
-bool UserDataProfileRegistry::IsValidSnapshot(const UserDataProfileRegistrySnapshot& snapshot) const
+bool UserDataProfileRegistry::IsValidSnapshot(const UserDataProfileRegistrySnapshot& snapshot)
 {
-	if (snapshot.defaultProfileId.empty() || snapshot.profiles.empty() || snapshot.profiles.size() > 256
-		|| snapshot.workspaceAssociations.size() > 1024 || snapshot.emptyWindowAssociations.size() > 1024) return false;
+	if (snapshot.DefaultProfileId().empty() || snapshot.Profiles().empty() || snapshot.Profiles().size() > 256
+		|| snapshot.WorkspaceAssociations().size() > 1024 || snapshot.EmptyWindowAssociations().size() > 1024) return false;
 	std::vector<UserDataProfileId> profileIds;
 	std::vector<std::wstring> displayNames;
 	std::vector<std::wstring> aliases;
 	bool foundDefault = false;
-	for (const auto& profile : snapshot.profiles) {
-		if (profile.profileId.empty() || profile.displayName.empty() || profile.profileId.size() > 256
-			|| profile.displayName.size() > 1024 || HasEmptyOrDuplicate(profile.legacyAliases)) return false;
-		if (std::find(profileIds.begin(), profileIds.end(), profile.profileId) != profileIds.end()
-			|| std::find(displayNames.begin(), displayNames.end(), profile.displayName) != displayNames.end()) return false;
-		profileIds.push_back(profile.profileId);
-		displayNames.push_back(profile.displayName);
-		if (profile.profileId == snapshot.defaultProfileId) {
-			if (profile.kind != UserDataProfileKind::Default || foundDefault) return false;
+	for (const auto& profile : snapshot.Profiles()) {
+		if (profile.ProfileId().empty() || profile.DisplayName().empty() || profile.ProfileId().size() > 256
+			|| profile.DisplayName().size() > 1024 || HasEmptyOrDuplicate(profile.LegacyAliases())) return false;
+		if (std::find(profileIds.begin(), profileIds.end(), profile.ProfileId()) != profileIds.end()
+			|| std::find(displayNames.begin(), displayNames.end(), profile.DisplayName()) != displayNames.end()) return false;
+		profileIds.push_back(profile.ProfileId());
+		displayNames.push_back(profile.DisplayName());
+		if (profile.ProfileId() == snapshot.DefaultProfileId()) {
+			if (profile.Kind() != UserDataProfileKind::Default || foundDefault) return false;
 			foundDefault = true;
-		} else if (profile.kind == UserDataProfileKind::Default) return false;
-		for (const auto& alias : profile.legacyAliases) {
+		} else if (profile.Kind() == UserDataProfileKind::Default) return false;
+		for (const auto& alias : profile.LegacyAliases()) {
 			if (std::find(aliases.begin(), aliases.end(), alias) != aliases.end()) return false;
 			aliases.push_back(alias);
 		}
@@ -473,15 +476,17 @@ bool UserDataProfileRegistry::IsValidSnapshot(const UserDataProfileRegistrySnaps
 	if (!foundDefault) return false;
 	if (HasDuplicateWorkspaceUri([&snapshot] {
 		std::vector<WorkspaceUri> result;
-		result.reserve(snapshot.workspaceAssociations.size());
-		for (const auto& association : snapshot.workspaceAssociations) result.push_back(association.first);
+		result.reserve(snapshot.WorkspaceAssociations().size());
+		std::ranges::for_each(snapshot.WorkspaceAssociations(), [&result](const auto& association) {
+			result.push_back(association.first);
+		});
 		return result;
 	}())) return false;
 	std::vector<EmptyWindowId> emptyWindowIds;
-	for (const auto& association : snapshot.workspaceAssociations) {
-		if (association.second.empty() || std::find(profileIds.begin(), profileIds.end(), association.second) == profileIds.end()) return false;
-	}
-	for (const auto& association : snapshot.emptyWindowAssociations) {
+	if (std::ranges::any_of(snapshot.WorkspaceAssociations(), [&profileIds](const auto& association) {
+		return association.second.empty() || std::find(profileIds.begin(), profileIds.end(), association.second) == profileIds.end();
+	})) return false;
+	for (const auto& association : snapshot.EmptyWindowAssociations()) {
 		if (association.first.empty() || association.second.empty()
 			|| std::find(profileIds.begin(), profileIds.end(), association.second) == profileIds.end()
 			|| std::find(emptyWindowIds.begin(), emptyWindowIds.end(), association.first) != emptyWindowIds.end()) return false;
@@ -490,14 +495,14 @@ bool UserDataProfileRegistry::IsValidSnapshot(const UserDataProfileRegistrySnaps
 	return true;
 }
 
-bool UserDataProfileRegistrySnapshot::operator==(const UserDataProfileRegistrySnapshot& other) const
+bool UserDataProfileRegistrySnapshot::SameContent(const UserDataProfileRegistrySnapshot& other) const
 {
-	if (revision != other.revision || defaultProfileId != other.defaultProfileId || profiles != other.profiles
-		|| workspaceAssociations.size() != other.workspaceAssociations.size()
-		|| emptyWindowAssociations != other.emptyWindowAssociations) return false;
-	for (std::size_t index = 0; index < workspaceAssociations.size(); ++index) {
-		const auto& left = workspaceAssociations[index];
-		const auto& right = other.workspaceAssociations[index];
+	if (m_defaultProfileId != other.m_defaultProfileId || m_profiles != other.m_profiles
+		|| m_workspaceAssociations.size() != other.m_workspaceAssociations.size()
+		|| m_emptyWindowAssociations != other.m_emptyWindowAssociations) return false;
+	for (std::size_t index = 0; index < m_workspaceAssociations.size(); ++index) {
+		const auto& left = m_workspaceAssociations[index];
+		const auto& right = other.m_workspaceAssociations[index];
 		if (left.second != right.second || !::platform::uri::UriIdentityService::IsEqual(left.first, right.first)) return false;
 	}
 	return true;

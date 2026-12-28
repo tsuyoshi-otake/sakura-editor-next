@@ -9,6 +9,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -89,6 +90,14 @@ class RemoteFixtureTests(unittest.TestCase):
                     self.assertEqual("saved before sync", self.git(folder, "show", "stash@{0}:Hello.txt"))
                     self.assertEqual("M Hello.txt", self.git(folder, "status", "--porcelain"))
                     self.assertIn(b"mine", (folder / "Hello.txt").read_bytes())
+        probes = self.root / contract["editFolder"] / "file-kinds"
+        target = probes / "target"
+        self.assertEqual(b"link target\n", target.read_bytes())
+        self.assertEqual(0o640, stat.S_IMODE(target.stat().st_mode))
+        self.assertEqual(2, target.stat().st_nlink)
+        self.assertTrue(target.samefile(probes / "alias"))
+        self.assertEqual("target", os.readlink(probes / "symlink"))
+        self.assertTrue(stat.S_ISFIFO((probes / "pipe").lstat().st_mode))
         settings = self.root / contract["editFolder"] / ".vscode" / "settings.json"
         self.assertEqual({"editor.minimap.enabled": False, "editor.guides.indentation": False},
                          json.loads(settings.read_bytes()))

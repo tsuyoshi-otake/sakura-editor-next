@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace workbench::commands {
 
@@ -35,19 +36,26 @@ inline constexpr std::size_t kMaximumApiCommandStringLength = 8192;
 //! which is the point of registering the API command at all.
 //!
 struct ApiDiffArguments final {
-	std::wstring originalUri;
-	std::wstring modifiedUri;
-	//! Upstream's optional `title`. Empty means the argument was absent.
-	std::wstring title;
+	ApiDiffArguments(std::wstring original, std::wstring modified, std::wstring caption)
+		: originalUri(std::move(original)), modifiedUri(std::move(modified)), title(std::move(caption)) {}
 
-	[[nodiscard]] bool operator==(const ApiDiffArguments&) const = default;
+	const std::wstring originalUri;
+	const std::wstring modifiedUri;
+	//! Upstream's optional `title`. Empty means the argument was absent.
+	const std::wstring title;
+
+private:
+	friend bool operator==(const ApiDiffArguments&, const ApiDiffArguments&) = default;
 };
 
 //!
 //! @brief Upstream `vscode.open`'s arguments: `[resource, options, label]`.
 //!
 struct ApiOpenArguments final {
-	std::wstring resourceUri;
+	ApiOpenArguments(std::wstring resource, std::optional<bool> editorOverride, std::wstring caption)
+		: resourceUri(std::move(resource)), overrideEditor(editorOverride), label(std::move(caption)) {}
+
+	const std::wstring resourceUri;
 	//!
 	//! @brief `TextDocumentShowOptions.override`, VS Code's editor override.
 	//!
@@ -57,11 +65,12 @@ struct ApiOpenArguments final {
 	//! `false` are therefore different requests and are kept apart here even
 	//! though this product has no custom editors to override yet.
 	//!
-	std::optional<bool> overrideEditor;
+	const std::optional<bool> overrideEditor;
 	//! Upstream's optional `label`. Empty means the argument was absent.
-	std::wstring label;
+	const std::wstring label;
 
-	[[nodiscard]] bool operator==(const ApiOpenArguments&) const = default;
+private:
+	friend bool operator==(const ApiOpenArguments&, const ApiOpenArguments&) = default;
 };
 
 [[nodiscard]] std::string BuildApiDiffArguments(const ApiDiffArguments& arguments);

@@ -205,24 +205,21 @@ std::vector<GitMenuItem> BuildGitHistoryItemContextMenu(const ScmTextResolver& t
 	};
 }
 
-std::optional<GitActionButton> BuildGitCommitActionButton(bool hasChanges, bool enabled)
+std::optional<GitActionButton> BuildGitCommitActionButton(
+	bool hasChanges, bool enabled, const ScmTextResolver& text)
 {
 	if (!hasChanges) return std::nullopt;
-	GitActionButton button;
-	button.title = L"$(check) Commit";
-	button.commandId = "git.commit";
-	button.enabled = enabled;
-	// Upstream's secondary commands are two groups: the local commit variants,
-	// followed by post-commit actions. The native popup cannot draw Codicons, so
-	// the titles stay bare while the command payload preserves the operation.
-	button.secondaryCommands = {
-		Item("git.commit", L"Commit"),
-		Item("git.commitAmend", L"Commit (Amend)"),
+	// Resolve the labels where each command and argument list are chosen.
+	// Translating a label can never change which post-commit action it invokes.
+	auto title = L"$(check) " + Text(text, EScmTextKey::GitCommitAction, L"Commit");
+	std::vector<GitMenuItem> actions{
+		Item("git.commit", Text(text, EScmTextKey::GitCommitAction, L"Commit")),
+		Item("git.commitAmend", Text(text, EScmTextKey::GitCommitAmendAction, L"Commit (Amend)")),
 		Separator(),
-		Item("git.commit", L"Commit & Push", R"(["git.push"])"),
-		Item("git.commit", L"Commit & Sync", R"(["git.sync"])"),
+		Item("git.commit", Text(text, EScmTextKey::GitCommitAndPushAction, L"Commit & Push"), R"(["git.push"])"),
+		Item("git.commit", Text(text, EScmTextKey::GitCommitAndSyncAction, L"Commit & Sync"), R"(["git.sync"])"),
 	};
-	return button;
+	return GitActionButton{ std::move(title), "git.commit", enabled, std::move(actions) };
 }
 
 } // namespace workbench::scm

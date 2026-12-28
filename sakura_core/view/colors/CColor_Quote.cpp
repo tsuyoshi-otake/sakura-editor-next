@@ -13,8 +13,9 @@
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 class CLayoutColorQuoteInfo : public CLayoutColorInfo{
 public:
-	std::wstring m_tag;
-	int m_nColorTypeIndex;
+	CLayoutColorQuoteInfo(const std::wstring& tag, int index) : m_tag(tag), m_nColorTypeIndex(index) {}
+	const std::wstring m_tag;
+	const int m_nColorTypeIndex;
 	bool IsEqual(const CLayoutColorInfo* p) const override{
 		if( !p ){
 			return false;
@@ -27,27 +28,11 @@ public:
 	}
 };
 
-void CColor_Quote::Update(void)
+void CColor_Quote::OnTypeChanged()
 {
-	const CEditDoc* pCEditDoc = CEditDoc::GetInstance(0);
-	m_pTypeData = &pCEditDoc->m_cDocType.GetDocumentAttribute();
-	m_nStringType = m_pTypeData->m_nStringType;
-	int nEspaceTypeList[] = {
-		STRING_LITERAL_CPP,
-		STRING_LITERAL_PLSQL,
-		STRING_LITERAL_HTML,
-		STRING_LITERAL_CPP,
-		STRING_LITERAL_CPP,
-	};
-	m_nEscapeType = nEspaceTypeList[m_nStringType];
-	bool* pbEscapeEndList[] = {
-		&m_bEscapeEnd,
-		nullptr,
-		nullptr,
-		nullptr,
-		&m_bEscapeEnd,
-	};
-	m_pbEscapeEnd = pbEscapeEndList[m_nStringType];
+	const auto type = m_pTypeData->Syntax().StringType();
+	m_nEscapeType = type == STRING_LITERAL_PLSQL || type == STRING_LITERAL_HTML
+		? type : STRING_LITERAL_CPP;
 }
 
 void CColor_Quote::SetStrategyColorInfo(const CLayoutColorInfo* colorInfo)
@@ -64,13 +49,10 @@ void CColor_Quote::SetStrategyColorInfo(const CLayoutColorInfo* colorInfo)
 	}
 }
 
-CLayoutColorInfo* CColor_Quote::GetStrategyColorInfo() const
+std::unique_ptr<CLayoutColorInfo> CColor_Quote::GetStrategyColorInfo() const
 {
 	if( 0 < m_nColorTypeIndex ){
-		CLayoutColorQuoteInfo* info = new CLayoutColorQuoteInfo();
-		info->m_tag = m_tag;
-		info->m_nColorTypeIndex = m_nColorTypeIndex;
-		return info;
+		return std::make_unique<CLayoutColorQuoteInfo>(m_tag, m_nColorTypeIndex);
 	}
 	return nullptr;
 }
@@ -117,7 +99,7 @@ bool CColor_Quote::BeginColor(const CStringRef& cStr, int nPos)
 
 	if( cStr.At(nPos) == m_cQuote ){
 		m_nCOMMENTEND = -1;
-		int nStringType = m_pTypeData->m_nStringType;
+		int nStringType = m_pTypeData->Syntax().StringType();
 		bool bPreString = true;
 		/* クォーテーション文字列の終端があるか */
 		switch( nStringType ){
@@ -170,19 +152,21 @@ bool CColor_Quote::BeginColor(const CStringRef& cStr, int nPos)
 		default:
 			break;
 		}
-		m_bEscapeEnd = false;
+		bool escapedLineEnd = false;
 		if( bPreString ){
-			m_nCOMMENTEND = Match_Quote( m_cQuote, nPos + 1, cStr, m_nEscapeType, m_pbEscapeEnd );
+			const bool allowContinuation = nStringType == STRING_LITERAL_CPP || nStringType == STRING_LITERAL_PYTHON;
+			m_nCOMMENTEND = Match_Quote(m_cQuote, nPos + 1, cStr, m_nEscapeType,
+				allowContinuation ? &escapedLineEnd : nullptr);
 			m_nColorTypeIndex = 0;
 		}
 
 		// 「文字列は行内のみ」(C++ Raw String、Pythonのlong string、@""は特別)
-		if( m_pTypeData->m_bStringLineOnly && !m_bEscapeEnd
+		if( m_pTypeData->Syntax().SingleLineStrings() && !escapedLineEnd
 				&& m_nCOMMENTEND == cStr.GetLength() + 1 ){
 			// 終了文字列がない場合は行末までを色分け
-			if( m_pTypeData->m_bStringEndLine ){
+			if( m_pTypeData->Syntax().ColorToLineEnd() ){
 				// 改行コードを除く
-				if( 0 < cStr.GetLength() && WCODE::IsLineDelimiter(cStr[cStr.GetLength()-1], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+				if( 0 < cStr.GetLength() && IsLineDelimiter(cStr[cStr.GetLength()-1]) ){
 					if( 1 < cStr.GetLength() && cStr[cStr.GetLength()-2] == WCODE::CR
 							&& cStr[cStr.GetLength()-1] == WCODE::LF ){
 						m_nCOMMENTEND = cStr.GetLength() - 2;
@@ -233,18 +217,17 @@ bool CColor_Quote::EndColor(const CStringRef& cStr, int nPos)
 	return false;
 }
 
-int CColor_Quote::Match_Quote( wchar_t wcQuote, int nPos, const CStringRef& cLineStr, int escapeType, bool* pbEscapeEnd )
+int CColor_Quote::Match_Quote( wchar_t wcQuote, int nPos, const CStringRef& cLineStr, int escapeType, bool* pbEscapeEnd ) const
 {
-	int nCharChars;
 	int i;
 	for( i = nPos; i < cLineStr.GetLength(); ++i ){
 		// 2005-09-02 D.S.Koba GetSizeOfChar
-		nCharChars = (Int)t_max(CLogicInt(1), CNativeW::GetSizeOfChar( cLineStr.GetPtr(), cLineStr.GetLength(), i ));
+		const int nCharChars = (Int)t_max(CLogicInt(1), CNativeW::GetSizeOfChar( cLineStr.GetPtr(), cLineStr.GetLength(), i ));
 		if( escapeType == STRING_LITERAL_CPP ){
 			// エスケープ \"
 			if( 1 == nCharChars && cLineStr[i] == L'\\' ){
 				++i;
-				if( i < cLineStr.GetLength() && WCODE::IsLineDelimiter(cLineStr[i], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+				if( i < cLineStr.GetLength() && IsLineDelimiter(cLineStr[i]) ){
 					if( pbEscapeEnd ){
 						*pbEscapeEnd = true;
 					}

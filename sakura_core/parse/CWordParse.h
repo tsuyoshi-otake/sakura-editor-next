@@ -139,7 +139,7 @@ BOOL IsURL( const wchar_t* pszLine, size_t nLineLen, int* pnMatchLen)
 //! URLマッチ結果構造体
 struct SUrlMatchResult {
 	//! マッチしたURL文字列
-	std::wstring_view matched;
+	const std::wstring_view matched;
 
 	//!	コンストラクター
 	explicit SUrlMatchResult(std::wstring_view line, size_t offset, ptrdiff_t matchLen)

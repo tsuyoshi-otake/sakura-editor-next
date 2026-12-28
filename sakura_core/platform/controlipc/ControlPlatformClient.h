@@ -13,14 +13,15 @@
 #include <sakura/controlipc/ControlIpcTransport.h>
 #include <sakura/controlipc/ControlPlatformEndpoint.h>
 #include "platform/controlipc/ControlProfileRpc.h"
+#include "platform/controlipc/ControlProjectLaunchRpc.h"
 #include "platform/controlipc/ControlStorageRpc.h"
 #include <sakura/storage/StorageSnapshotCache.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -59,19 +60,40 @@ enum class EControlPlatformRetryClass : std::uint8_t {
 	MutationConflictDoNotRetry,
 };
 
-struct ControlPlatformClientResult {
-	EControlPlatformClientOutcome outcome = EControlPlatformClientOutcome::Stopped;
-	EControlPlatformRetryClass retryClass = EControlPlatformRetryClass::None;
-	EControlIpcTerminalStatus terminalStatus = EControlIpcTerminalStatus::InternalError;
-	EControlPlatformEndpointDiscoveryDisposition discoveryDisposition =
-		EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure;
-	EControlIpcTransportDisconnectReason transportReason = EControlIpcTransportDisconnectReason::None;
-	std::wstring diagnostic;
+class ControlPlatformClientResult final {
+public:
+	ControlPlatformClientResult() : ControlPlatformClientResult(EControlPlatformClientOutcome::Stopped) {}
+	explicit ControlPlatformClientResult(EControlPlatformClientOutcome outcome)
+		: ControlPlatformClientResult(outcome, EControlPlatformRetryClass::None) {}
+	ControlPlatformClientResult(EControlPlatformClientOutcome outcome,
+		EControlPlatformRetryClass retryClass,
+		EControlIpcTerminalStatus terminalStatus = EControlIpcTerminalStatus::InternalError,
+		EControlPlatformEndpointDiscoveryDisposition discoveryDisposition = EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
+		EControlIpcTransportDisconnectReason transportReason = EControlIpcTransportDisconnectReason::None,
+		std::wstring diagnostic = {})
+		: m_outcome(outcome), m_retryClass(retryClass), m_terminalStatus(terminalStatus),
+		  m_discoveryDisposition(discoveryDisposition), m_transportReason(transportReason),
+		  m_diagnostic(std::move(diagnostic)) {}
+
+	[[nodiscard]] EControlPlatformClientOutcome Outcome() const noexcept { return m_outcome; }
+	[[nodiscard]] EControlPlatformRetryClass RetryClass() const noexcept { return m_retryClass; }
+	[[nodiscard]] EControlIpcTerminalStatus TerminalStatus() const noexcept { return m_terminalStatus; }
+	[[nodiscard]] EControlPlatformEndpointDiscoveryDisposition DiscoveryDisposition() const noexcept { return m_discoveryDisposition; }
+	[[nodiscard]] EControlIpcTransportDisconnectReason TransportReason() const noexcept { return m_transportReason; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
 
 	[[nodiscard]] bool IsReady() const noexcept
 	{
-		return outcome == EControlPlatformClientOutcome::Ready || outcome == EControlPlatformClientOutcome::AlreadyReady;
+		return m_outcome == EControlPlatformClientOutcome::Ready || m_outcome == EControlPlatformClientOutcome::AlreadyReady;
 	}
+
+private:
+	EControlPlatformClientOutcome m_outcome;
+	EControlPlatformRetryClass m_retryClass;
+	EControlIpcTerminalStatus m_terminalStatus;
+	EControlPlatformEndpointDiscoveryDisposition m_discoveryDisposition;
+	EControlIpcTransportDisconnectReason m_transportReason;
+	std::wstring m_diagnostic;
 };
 
 //! Terminal result of one editor-originated control-storage mutation.  This is
@@ -89,15 +111,54 @@ enum class EControlPlatformMutationOutcome : std::uint8_t {
 	Failed,
 };
 
-struct ControlPlatformMutationResult {
-	EControlPlatformMutationOutcome outcome = EControlPlatformMutationOutcome::Failed;
-	storage::StorageMutationResult storageResult;
-	EControlIpcTerminalStatus terminalStatus = EControlIpcTerminalStatus::InternalError;
-	EControlPlatformEndpointDiscoveryDisposition discoveryDisposition =
-		EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure;
-	EControlIpcTransportDisconnectReason transportReason = EControlIpcTransportDisconnectReason::None;
-	std::wstring diagnostic;
+//! Storage and profile operations share the same race with a requested
+//! resnapshot. Keep the original receipt and diagnostics even if the cache
+//! generation changed while the operation was outstanding.
+template<class OutcomeType, class Receipt>
+class ControlPlatformOperationResult final {
+public:
+	ControlPlatformOperationResult() : ControlPlatformOperationResult(OutcomeType::Failed) {}
+	explicit ControlPlatformOperationResult(OutcomeType outcome)
+		: ControlPlatformOperationResult(outcome, {}) {}
+	ControlPlatformOperationResult(OutcomeType outcome, Receipt receipt,
+		EControlIpcTerminalStatus terminalStatus = EControlIpcTerminalStatus::InternalError,
+		EControlPlatformEndpointDiscoveryDisposition discoveryDisposition =
+			EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure,
+		EControlIpcTransportDisconnectReason transportReason = EControlIpcTransportDisconnectReason::None,
+		std::wstring diagnostic = {})
+		: m_outcome(outcome), m_receipt(std::move(receipt)), m_terminalStatus(terminalStatus),
+		  m_discoveryDisposition(discoveryDisposition), m_transportReason(transportReason), m_diagnostic(std::move(diagnostic)) {}
+
+	[[nodiscard]] OutcomeType Outcome() const noexcept { return m_outcome; }
+	[[nodiscard]] const Receipt& Received() const noexcept { return m_receipt; }
+	[[nodiscard]] Receipt TakeReceipt() && { return std::move(m_receipt); }
+	[[nodiscard]] EControlIpcTerminalStatus TerminalStatus() const noexcept { return m_terminalStatus; }
+	[[nodiscard]] EControlPlatformEndpointDiscoveryDisposition DiscoveryDisposition() const noexcept { return m_discoveryDisposition; }
+	[[nodiscard]] EControlIpcTransportDisconnectReason TransportReason() const noexcept { return m_transportReason; }
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+	[[nodiscard]] std::wstring TakeDiagnostic() && noexcept { return std::move(m_diagnostic); }
+
+	//! A competing cache invalidation cannot authorize replay of a dispatched
+	//! write with an ambiguous result, or replace a shutdown or failure.
+	[[nodiscard]] ControlPlatformOperationResult AfterResnapshot() &&
+	{
+		if (m_outcome != OutcomeType::Stopped && m_outcome != OutcomeType::Failed &&
+			m_outcome != OutcomeType::RetryWithSameOperationId) {
+			m_outcome = OutcomeType::ResnapshotRequired;
+		}
+		return std::move(*this);
+	}
+
+private:
+	OutcomeType m_outcome;
+	Receipt m_receipt;
+	EControlIpcTerminalStatus m_terminalStatus;
+	EControlPlatformEndpointDiscoveryDisposition m_discoveryDisposition;
+	EControlIpcTransportDisconnectReason m_transportReason;
+	std::wstring m_diagnostic;
 };
+
+using ControlPlatformMutationResult = ControlPlatformOperationResult<EControlPlatformMutationOutcome, storage::StorageMutationResult>;
 
 //! Terminal result of one editor-originated user-data profile operation.  The
 //! response is copied only after the authenticated, generation-pinned channel
@@ -113,17 +174,10 @@ enum class EControlPlatformProfileOutcome : std::uint8_t {
 	Failed,
 };
 
-struct ControlPlatformProfileResult {
-	EControlPlatformProfileOutcome outcome = EControlPlatformProfileOutcome::Failed;
-	std::optional<ControlProfileRpcResponse> response;
-	EControlIpcTerminalStatus terminalStatus = EControlIpcTerminalStatus::InternalError;
-	EControlPlatformEndpointDiscoveryDisposition discoveryDisposition =
-		EControlPlatformEndpointDiscoveryDisposition::ResourceOrIoFailure;
-	EControlIpcTransportDisconnectReason transportReason = EControlIpcTransportDisconnectReason::None;
-	//! Deliberately generic transport/protocol text; never a profile identity,
-	//! profile document, endpoint name, or filesystem path.
-	std::wstring diagnostic;
-};
+//! Diagnostics are generic protocol text. They must never carry a profile
+//! identity, profile document, endpoint name, or filesystem path.
+using ControlPlatformProfileResult =
+	ControlPlatformOperationResult<EControlPlatformProfileOutcome, std::optional<ControlProfileRpcResponse>>;
 
 //! Endpoint discovery seam. Implementations return only a copied, untrusted snapshot.
 class IControlPlatformEndpointReader {
@@ -171,6 +225,25 @@ public:
 	virtual void Close() noexcept = 0;
 };
 
+//! Caller-owned lifetime of one acknowledged publish. Hold this local object
+//! until the launched child finishes its handoff. Destruction withdraws the
+//! original pipe even when the child never started. It may outlive the client.
+class ProjectLaunchPublication final {
+public:
+	ProjectLaunchPublication() noexcept = default;
+	~ProjectLaunchPublication() noexcept;
+	ProjectLaunchPublication(const ProjectLaunchPublication&) = delete;
+	ProjectLaunchPublication& operator=(const ProjectLaunchPublication&) = delete;
+
+private:
+	friend class CControlPlatformClient;
+	friend class CEditorControlPlatformRuntime;
+	[[nodiscard]] bool Retain(const std::shared_ptr<IControlPlatformClientChannel>& channel) noexcept;
+	void Release() noexcept;
+
+	std::atomic<std::shared_ptr<IControlPlatformClientChannel>> m_channel{};
+};
+
 //! Production adapter. Tests should inject IControlPlatformClientChannel instead of creating pipes.
 class CControlPlatformNamedPipeChannel final : public IControlPlatformClientChannel {
 public:
@@ -184,21 +257,80 @@ private:
 	CControlIpcNamedPipeClient m_client;
 };
 
-struct ControlPlatformClientOptions {
-	//! Both identifiers are immutable inputs supplied by process composition.
-	std::string profileId;
-	std::wstring profileHash;
-	//! Anti-rollback floor copied from the first trusted endpoint descriptor.
-	//! Zero is reserved for tests or composition paths without a prior descriptor.
-	std::uint64_t minimumGeneration = 0;
-	std::chrono::milliseconds exchangeDeadline = std::chrono::seconds(5);
-	std::chrono::milliseconds retryBaseDelay = std::chrono::milliseconds(50);
-	std::chrono::milliseconds retryMaximumDelay = std::chrono::seconds(5);
-	std::uint32_t maximumRetryAttempts = 5;
-	//! Deterministic salt used to spread retries without a sleep or ambient RNG dependency.
-	std::uint32_t retryJitterSalt = 0;
-	std::function<std::chrono::steady_clock::time_point()> now;
-	std::function<std::unique_ptr<IControlPlatformClientChannel>()> channelFactory;
+//! The initial endpoint reader and the connected client use the same retry
+//! schedule. Each owner keeps its own attempt count. Salt comes from process
+//! composition, so tests can use deterministic jitter without an ambient RNG.
+class ControlPlatformRetryPolicy final {
+public:
+	ControlPlatformRetryPolicy() noexcept : ControlPlatformRetryPolicy(0) {}
+	explicit ControlPlatformRetryPolicy(std::uint32_t jitterSalt) noexcept
+		: ControlPlatformRetryPolicy(jitterSalt, 5) {}
+	ControlPlatformRetryPolicy(std::uint32_t jitterSalt, std::uint32_t maximumAttempts,
+		std::chrono::milliseconds baseDelay = std::chrono::milliseconds(50),
+		std::chrono::milliseconds maximumDelay = std::chrono::seconds(5)) noexcept
+		: m_jitterSalt(jitterSalt), m_maximumAttempts(maximumAttempts), m_baseDelay(baseDelay), m_maximumDelay(maximumDelay) {}
+
+	[[nodiscard]] bool IsValid() const noexcept { return m_baseDelay.count() > 0 && m_maximumDelay >= m_baseDelay; }
+	[[nodiscard]] bool Exhausted(std::uint32_t attempts) const noexcept { return attempts >= m_maximumAttempts; }
+	[[nodiscard]] std::chrono::milliseconds DelayFor(std::uint32_t attempt) const noexcept;
+
+private:
+	std::uint32_t m_jitterSalt;
+	std::uint32_t m_maximumAttempts;
+	std::chrono::milliseconds m_baseDelay;
+	std::chrono::milliseconds m_maximumDelay;
+};
+
+//! Timing and transport dependencies exist before discovery. An empty clock
+//! or channel factory selects the production implementation.
+class ControlPlatformConnectionPolicy final {
+public:
+	using Clock = std::function<std::chrono::steady_clock::time_point()>;
+	using ChannelFactory = std::function<std::unique_ptr<IControlPlatformClientChannel>()>;
+
+	ControlPlatformConnectionPolicy() : ControlPlatformConnectionPolicy(ControlPlatformRetryPolicy{}) {}
+	explicit ControlPlatformConnectionPolicy(ControlPlatformRetryPolicy retry)
+		: ControlPlatformConnectionPolicy(retry, std::chrono::seconds(5)) {}
+	ControlPlatformConnectionPolicy(ControlPlatformRetryPolicy retry,
+		std::chrono::milliseconds exchangeDeadline,
+		ChannelFactory channelFactory = {}, Clock now = {})
+		: m_retry(retry), m_exchangeDeadline(exchangeDeadline), m_channelFactory(std::move(channelFactory)), m_now(std::move(now)) {}
+
+	[[nodiscard]] bool IsValid() const noexcept { return m_exchangeDeadline.count() > 0 && m_retry.IsValid(); }
+	[[nodiscard]] const ControlPlatformRetryPolicy& Retry() const noexcept { return m_retry; }
+	[[nodiscard]] std::chrono::milliseconds ExchangeDeadline() const noexcept { return m_exchangeDeadline; }
+	[[nodiscard]] std::unique_ptr<IControlPlatformClientChannel> CreateChannel() const;
+	[[nodiscard]] std::chrono::steady_clock::time_point Now() const
+	{
+		return m_now ? m_now() : std::chrono::steady_clock::now();
+	}
+
+private:
+	ControlPlatformRetryPolicy m_retry;
+	std::chrono::milliseconds m_exchangeDeadline;
+	ChannelFactory m_channelFactory;
+	Clock m_now;
+};
+
+//! Freeze the authority and anti-rollback floor together. Zero is reserved
+//! for a composition path without a previously trusted descriptor.
+class ControlPlatformClientOptions final {
+public:
+	ControlPlatformClientOptions(std::string profileId, std::wstring profileHash, std::uint64_t minimumGeneration,
+		ControlPlatformConnectionPolicy connection)
+		: m_profileId(std::move(profileId)), m_profileHash(std::move(profileHash)),
+		  m_minimumGeneration(minimumGeneration), m_connection(std::move(connection)) {}
+
+	[[nodiscard]] const std::string& ProfileId() const noexcept { return m_profileId; }
+	[[nodiscard]] const std::wstring& ProfileHash() const noexcept { return m_profileHash; }
+	[[nodiscard]] std::uint64_t MinimumGeneration() const noexcept { return m_minimumGeneration; }
+	[[nodiscard]] const ControlPlatformConnectionPolicy& Connection() const noexcept { return m_connection; }
+
+private:
+	std::string m_profileId;
+	std::wstring m_profileHash;
+	std::uint64_t m_minimumGeneration;
+	ControlPlatformConnectionPolicy m_connection;
 };
 
 /*! 
@@ -244,6 +376,11 @@ public:
 		RetryWithSameOperationId, and the caller-owned operationId is untouched.
 	*/
 	[[nodiscard]] ControlPlatformProfileResult ExecuteProfile(const ControlProfileRpcRequest& request);
+	//! Ready-only transfer on one fresh authenticated channel. Never replay on loss.
+	//! A decoded refusal carries a status. Missing or invalid replies return nullopt.
+	//! Publish requires an empty caller-owned publication. Other operations take no handle.
+	[[nodiscard]] std::optional<ProjectLaunchResponse> ExecuteProjectLaunch(
+		const ProjectLaunchRequest& request, ProjectLaunchPublication* publication = nullptr);
 
 	[[nodiscard]] EControlPlatformClientState GetState() const noexcept;
 	[[nodiscard]] std::uint64_t GetPinnedGeneration() const noexcept;
@@ -275,27 +412,14 @@ private:
 	[[nodiscard]] ControlPlatformClientResult ValidateSingleTerminalResponse(const ControlIpcFrame& request,
 		const std::vector<ControlIpcFrame>& responses, EControlIpcKind expectedKind, ControlIpcFrame& response);
 	[[nodiscard]] std::optional<std::uint64_t> NextRequestId() noexcept;
-	[[nodiscard]] std::chrono::steady_clock::time_point Now() const;
-	[[nodiscard]] std::chrono::milliseconds RetryDelayFor(std::uint32_t attempt) const noexcept;
-	void InvalidateCache();
+	[[nodiscard]] std::optional<std::chrono::steady_clock::time_point> ReadClock() const noexcept;
+	[[nodiscard]] bool TryInvalidateCache() noexcept;
 
-	ControlPlatformClientOptions m_options;
+	const ControlPlatformClientOptions m_options;
 	IControlPlatformEndpointReader& m_endpointReader;
 	storage::CStorageSnapshotCache& m_cache;
-	mutable std::mutex m_mutex;
-	EControlPlatformClientState m_state = EControlPlatformClientState::ReconnectRequired;
-	bool m_stopping = false;
-	bool m_attemptInFlight = false;
-	//! Shares m_activeChannel with bootstrap/profile/storage work so
-	//! Stop/RequireResnapshot can cancel exactly one in-flight external operation.
-	bool m_mutationInFlight = false;
-	bool m_resnapshotRequested = false;
-	std::uint64_t m_pinnedGeneration = 0;
-	std::uint64_t m_minimumGeneration = 0;
-	std::uint64_t m_nextRequestId = 1;
-	std::uint32_t m_retryAttempts = 0;
-	std::optional<std::chrono::steady_clock::time_point> m_nextRetry;
-	std::shared_ptr<IControlPlatformClientChannel> m_activeChannel;
+	class Session;
+	const std::unique_ptr<Session> m_session;
 };
 
 } // namespace platform::controlipc

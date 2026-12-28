@@ -48,42 +48,42 @@ private:
 };
 
 struct RemoteEntry {
-	std::wstring path; // Relative to the open Linux folder. Empty denotes root.
-	std::wstring name;
-	std::wstring type; // file, directory, symlink or other
+	std::wstring path{}; // Relative to the open Linux folder. Empty denotes root.
+	std::wstring name{};
+	std::wstring type{}; // file, directory, symlink or other
 	std::uint64_t size{};
 	std::int64_t mtimeNs{};
 	std::uint32_t mode{};
 	std::uint64_t links{};
-	RemoteVersion version;
+	RemoteVersion version{};
 };
 
 struct RemoteFileResult {
 	std::uint64_t epoch{};
-	std::wstring errorCode;
-	std::wstring message;
+	std::wstring errorCode{};
+	std::wstring message{};
 	[[nodiscard]] bool Succeeded() const noexcept { return epoch != 0 && errorCode.empty(); }
 	[[nodiscard]] bool OutcomeUnknown() const noexcept { return errorCode == L"outcome_unknown"; }
 };
 
 struct RemoteMetadata : RemoteFileResult {
-	RemoteEntry entry;
+	RemoteEntry entry{};
 };
 
 struct RemotePage : RemoteFileResult {
-	std::vector<RemoteEntry> entries;
-	std::optional<RemoteCursor> nextCursor;
+	std::vector<RemoteEntry> entries{};
+	std::optional<RemoteCursor> nextCursor{};
 	std::size_t unsupportedNames{};
 };
 
 struct RemoteContent : RemoteFileResult {
-	std::vector<std::uint8_t> bytes;
-	RemoteVersion version;
+	std::vector<std::uint8_t> bytes{};
+	RemoteVersion version{};
 };
 
 //! Only directory invalidations. No file content, version or save decision.
 struct RemoteChanges : RemoteFileResult {
-	std::vector<std::wstring> paths;
+	std::vector<std::wstring> paths{};
 };
 
 //! UI-thread asynchronous operations. The session outlives this service. Poll

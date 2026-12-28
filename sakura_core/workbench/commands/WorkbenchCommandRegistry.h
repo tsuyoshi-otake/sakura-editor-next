@@ -7,16 +7,17 @@
 #pragma once
 
 #include "sakura_rc.h"
+#include "workbench/commands/ExplorerCommandIds.h"
 #include "workbench/commands/WorkbenchContextKeyService.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,10 +41,11 @@ enum class EWorkbenchCommandSurface : std::uint8_t {
 
 //! `legacyFunctionCode` is an integer compatibility alias, never an EFunctionCode dependency.
 struct WorkbenchCommandSurfaceBinding {
-	EWorkbenchCommandSurface surface = EWorkbenchCommandSurface::CommandPalette;
-	std::string slotId;
-	std::optional<std::int32_t> legacyFunctionCode;
-	[[nodiscard]] bool operator==(const WorkbenchCommandSurfaceBinding&) const noexcept = default;
+	const EWorkbenchCommandSurface surface = EWorkbenchCommandSurface::CommandPalette;
+	const std::string slotId;
+	const std::optional<std::int32_t> legacyFunctionCode;
+	[[nodiscard]] friend bool operator==(const WorkbenchCommandSurfaceBinding&,
+		const WorkbenchCommandSurfaceBinding&) noexcept = default;
 };
 
 enum class EWorkbenchCommandExecutorTarget : std::uint8_t {
@@ -56,16 +58,16 @@ enum class EWorkbenchCommandExecutorTarget : std::uint8_t {
 };
 
 struct WorkbenchCommandDescriptor {
-	std::string id;
-	std::string title;
-	WorkbenchCommandOwner owner;
-	std::string whenClause;
-	std::string enablementClause;
-	EWorkbenchCommandExecutorTarget executorTarget = EWorkbenchCommandExecutorTarget::None;
-	std::vector<WorkbenchCommandSurfaceBinding> surfaceBindings;
+	const std::string id;
+	const std::string title;
+	const WorkbenchCommandOwner owner;
+	const std::string whenClause;
+	const std::string enablementClause;
+	const EWorkbenchCommandExecutorTarget executorTarget = EWorkbenchCommandExecutorTarget::None;
+	const std::vector<WorkbenchCommandSurfaceBinding> surfaceBindings;
 	//! Resource identifier owned by the presentation layer; zero means no built-in resource.
 	//! The registry never loads this resource, which keeps it independent of UI language state.
-	std::uint32_t titleResourceId = 0;
+	const std::uint32_t titleResourceId = 0;
 };
 
 enum class EWorkbenchCommandExecutionStatus : std::uint8_t {
@@ -78,11 +80,19 @@ enum class EWorkbenchCommandExecutionStatus : std::uint8_t {
 };
 
 struct WorkbenchCommandExecutionResult {
-	EWorkbenchCommandExecutionStatus status = EWorkbenchCommandExecutionStatus::Failed;
-	std::string detail;
+	WorkbenchCommandExecutionResult() = default;
+	WorkbenchCommandExecutionResult(EWorkbenchCommandExecutionStatus outcome, std::string detail) noexcept
+		: status(outcome), m_detail(std::move(detail)) {}
 
+	const EWorkbenchCommandExecutionStatus status = EWorkbenchCommandExecutionStatus::Failed;
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EWorkbenchCommandExecutionStatus::Succeeded; }
+	[[nodiscard]] const std::string& Detail() const noexcept { return m_detail; }
+
+private:
+	std::string m_detail;
 };
+
+static_assert(std::is_nothrow_move_constructible_v<WorkbenchCommandExecutionResult>);
 
 using WorkbenchCommandExecutor = std::function<WorkbenchCommandExecutionResult()>;
 
@@ -104,60 +114,60 @@ using WorkbenchCommandArgumentExecutor =
 
 //! Optional bindings supplied by the native composition root. Empty executors remain explicitly Unsupported.
 struct WorkbenchBuiltinCommandExecutors {
-	WorkbenchCommandExecutor showCommands;
-	WorkbenchCommandExecutor openSettings;
-	WorkbenchCommandExecutor openFolder;
-	WorkbenchCommandExecutor newUntitledFile;
-	WorkbenchCommandExecutor newWindow;
-	WorkbenchCommandExecutor openFile;
+	const WorkbenchCommandExecutor showCommands;
+	const WorkbenchCommandExecutor openSettings;
+	const WorkbenchCommandExecutor openFolder;
+	const WorkbenchCommandExecutor newUntitledFile;
+	const WorkbenchCommandExecutor newWindow;
+	const WorkbenchCommandExecutor openFile;
 	//! Present the connected provider's picker, with no caller-supplied path.
-	WorkbenchCommandExecutor remoteOpenFile;
-	WorkbenchCommandExecutor openWorkspace;
-	WorkbenchCommandExecutor openRecent;
-	WorkbenchCommandExecutor clearRecentFiles;
-	WorkbenchCommandExecutor addRootFolder;
-	WorkbenchCommandExecutor saveWorkspaceAs;
-	WorkbenchCommandExecutor duplicateWorkspaceInNewWindow;
-	WorkbenchCommandExecutor save;
-	WorkbenchCommandExecutor saveAs;
+	const WorkbenchCommandExecutor remoteOpenFile;
+	const WorkbenchCommandExecutor openWorkspace;
+	const WorkbenchCommandExecutor openRecent;
+	const WorkbenchCommandExecutor clearRecentFiles;
+	const WorkbenchCommandExecutor addRootFolder;
+	const WorkbenchCommandExecutor saveWorkspaceAs;
+	const WorkbenchCommandExecutor duplicateWorkspaceInNewWindow;
+	const WorkbenchCommandExecutor save;
+	const WorkbenchCommandExecutor saveAs;
 	//! Explicit Linux workspace picker for the active editor. No URI or path
 	//! arguments. Absence keeps Save As local-only on every command surface.
-	WorkbenchCommandExecutor remoteSaveAs;
-	WorkbenchCommandExecutor saveAll;
-	WorkbenchCommandExecutor revert;
-	WorkbenchCommandExecutor closeActiveEditor;
-	WorkbenchCommandExecutor closeFolder;
-	WorkbenchCommandExecutor closeWindow;
-	WorkbenchCommandExecutor quit;
-	WorkbenchCommandExecutor openGlobalKeybindings;
-	WorkbenchCommandExecutor toggleSidebarVisibility;
-	WorkbenchCommandExecutor toggleMaximizedPanel;
-	WorkbenchCommandExecutor activityBarLocationDefault;
-	WorkbenchCommandExecutor activityBarLocationTop;
-	WorkbenchCommandExecutor activityBarLocationBottom;
-	WorkbenchCommandExecutor showExplorer;
-	WorkbenchCommandExecutor showExtensions;
-	WorkbenchCommandExecutor showProblems;
-	WorkbenchCommandExecutor toggleOutput;
-	WorkbenchCommandExecutor remoteMenu;
+	const WorkbenchCommandExecutor remoteSaveAs;
+	const WorkbenchCommandExecutor saveAll;
+	const WorkbenchCommandExecutor revert;
+	const WorkbenchCommandExecutor closeActiveEditor;
+	const WorkbenchCommandExecutor closeFolder;
+	const WorkbenchCommandExecutor closeWindow;
+	const WorkbenchCommandExecutor quit;
+	const WorkbenchCommandExecutor openGlobalKeybindings;
+	const WorkbenchCommandExecutor toggleSidebarVisibility;
+	const WorkbenchCommandExecutor toggleMaximizedPanel;
+	const WorkbenchCommandExecutor activityBarLocationDefault;
+	const WorkbenchCommandExecutor activityBarLocationTop;
+	const WorkbenchCommandExecutor activityBarLocationBottom;
+	const WorkbenchCommandExecutor showExplorer;
+	const WorkbenchCommandExecutor showExtensions;
+	const WorkbenchCommandExecutor showProblems;
+	const WorkbenchCommandExecutor toggleOutput;
+	const WorkbenchCommandExecutor remoteMenu;
 	//! One native session owner dispatches the exact registered debug command ID.
-	std::function<WorkbenchCommandExecutionResult(std::string_view commandId)> debugCommand;
-	WorkbenchCommandExecutor selectTheme;
-	WorkbenchCommandExecutor showNotifications;
-	WorkbenchCommandExecutor hideNotifications;
-	WorkbenchCommandExecutor toggleStatusbarVisibility;
-	WorkbenchCommandExecutor texBuild;
-	WorkbenchCommandExecutor texView;
-	WorkbenchCommandExecutor markdownShowPreview;
-	WorkbenchCommandExecutor markdownShowPreviewToSide;
-	WorkbenchCommandExecutor markdownShowLockedPreviewToSide;
-	WorkbenchCommandExecutor markdownShowSource;
-	WorkbenchCommandExecutor markdownShowPreviewSecuritySelector;
-	WorkbenchCommandExecutor markdownPreviewRefresh;
-	WorkbenchCommandExecutor markdownPreviewToggleLock;
-	WorkbenchCommandExecutor markdownReopenAsPreview;
-	WorkbenchCommandExecutor markdownReopenAsSource;
-	WorkbenchCommandExecutor markdownTogglePreview;
+	const std::function<WorkbenchCommandExecutionResult(std::string_view commandId)> debugCommand;
+	const WorkbenchCommandExecutor selectTheme;
+	const WorkbenchCommandExecutor showNotifications;
+	const WorkbenchCommandExecutor hideNotifications;
+	const WorkbenchCommandExecutor toggleStatusbarVisibility;
+	const WorkbenchCommandExecutor texBuild;
+	const WorkbenchCommandExecutor texView;
+	const WorkbenchCommandExecutor markdownShowPreview;
+	const WorkbenchCommandExecutor markdownShowPreviewToSide;
+	const WorkbenchCommandExecutor markdownShowLockedPreviewToSide;
+	const WorkbenchCommandExecutor markdownShowSource;
+	const WorkbenchCommandExecutor markdownShowPreviewSecuritySelector;
+	const WorkbenchCommandExecutor markdownPreviewRefresh;
+	const WorkbenchCommandExecutor markdownPreviewToggleLock;
+	const WorkbenchCommandExecutor markdownReopenAsPreview;
+	const WorkbenchCommandExecutor markdownReopenAsSource;
+	const WorkbenchCommandExecutor markdownTogglePreview;
 	//! VS Code's own **API commands** (`workbench/api/common/apiCommands.ts`).
 	//! They exist so that any contributor - the built-in Git provider included -
 	//! can open a comparison, a resource, or the native folder picker without
@@ -167,12 +177,12 @@ struct WorkbenchBuiltinCommandExecutors {
 	//! arguments. `vscode.openFolder` accepts the empty invocation contributed by
 	//! the SCM ViewWelcome and lets the native handler reject unsupported URI
 	//! payloads explicitly.
-	WorkbenchCommandArgumentExecutor vscodeDiff;
-	WorkbenchCommandArgumentExecutor vscodeOpen;
-	WorkbenchCommandArgumentExecutor vscodeOpenFolder;
+	const WorkbenchCommandArgumentExecutor vscodeDiff;
+	const WorkbenchCommandArgumentExecutor vscodeOpen;
+	const WorkbenchCommandArgumentExecutor vscodeOpenFolder;
 	//! Optional authority-specific handler. Local open remains disabled remotely.
-	WorkbenchCommandArgumentExecutor remoteVscodeOpen;
-	WorkbenchCommandArgumentExecutor remoteVscodeDiff;
+	const WorkbenchCommandArgumentExecutor remoteVscodeOpen;
+	const WorkbenchCommandArgumentExecutor remoteVscodeDiff;
 };
 
 /*!
@@ -185,10 +195,10 @@ struct WorkbenchBuiltinCommandExecutors {
 	`Unsupported` - the sanctioned typed boundary.
 */
 struct WorkbenchGitCommandExecutors {
-	WorkbenchCommandExecutor checkout;
-	WorkbenchCommandExecutor checkoutDetached;
-	WorkbenchCommandExecutor branch;
-	WorkbenchCommandExecutor branchFrom;
+	const WorkbenchCommandExecutor checkout{};
+	const WorkbenchCommandExecutor checkoutDetached;
+	const WorkbenchCommandExecutor branch;
+	const WorkbenchCommandExecutor branchFrom;
 	//! Repository-creation-scoped: unlike every other member of this struct,
 	//! `git.init`, `git.clone`, and `git.cloneRecursive` are the commands upstream still offers
 	//! when **no** repository is open at all - their entire purpose is to
@@ -196,66 +206,66 @@ struct WorkbenchGitCommandExecutors {
 	//! the `skipFolderPrompt` boolean the built-in provider's `viewsWelcome`
 	//! button passes (`git.init true`) as its argument payload; both clone
 	//! commands take no argument, exactly like their upstream zero-parameter handlers.
-	WorkbenchCommandArgumentExecutor init;
-	WorkbenchCommandExecutor clone;
-	WorkbenchCommandExecutor cloneRecursive;
+	const WorkbenchCommandArgumentExecutor init;
+	const WorkbenchCommandExecutor clone;
+	const WorkbenchCommandExecutor cloneRecursive;
 	//! Resource-scoped: upstream declares these on `scm/resourceState/context`
 	//! and passes the selected `SourceControlResourceState` values as arguments.
 	//! Which rows, and which group each row came from, is the whole operand.
-	WorkbenchCommandArgumentExecutor stage;
-	WorkbenchCommandArgumentExecutor unstage;
-	WorkbenchCommandArgumentExecutor clean;
+	const WorkbenchCommandArgumentExecutor stage;
+	const WorkbenchCommandArgumentExecutor unstage;
+	const WorkbenchCommandArgumentExecutor clean;
 	//! `git.openChange`. Resource-scoped like the three above, and for the same
 	//! reason: the operand is one row, and which group that row came from decides
 	//! whether the comparison is HEAD-against-index or index-against-working-tree.
-	WorkbenchCommandArgumentExecutor openChange;
+	const WorkbenchCommandArgumentExecutor openChange;
 	//! Group-scoped: upstream declares these on `scm/resourceGroup/context`, and
 	//! their handlers take only the repository. The group is implied by the
 	//! command, so they need no payload.
-	WorkbenchCommandExecutor stageAll;
-	WorkbenchCommandExecutor unstageAll;
-	WorkbenchCommandExecutor cleanAll;
+	const WorkbenchCommandExecutor stageAll;
+	const WorkbenchCommandExecutor unstageAll;
+	const WorkbenchCommandExecutor cleanAll;
 	//! Repository-scoped: upstream's `commitWithAnyInput` reads the message off
 	//! its own SCM input box, while the action button optionally carries one
 	//! post-commit command (`["git.push"]` or `["git.sync"]`).
-	WorkbenchCommandArgumentExecutor commit;
-	WorkbenchCommandExecutor commitAmend;
-	WorkbenchCommandExecutor undoCommit;
+	const WorkbenchCommandArgumentExecutor commit;
+	const WorkbenchCommandExecutor commitAmend;
+	const WorkbenchCommandExecutor undoCommit;
 	//! Diff-editor-scoped: upstream's handlers take no operand at all. They read
 	//! the active diff editor and its current selections, so the operand is the
 	//! editor state at the moment of invocation rather than anything a caller
 	//! could pass.
-	WorkbenchCommandExecutor stageSelectedRanges;
-	WorkbenchCommandExecutor unstageSelectedRanges;
+	const WorkbenchCommandExecutor stageSelectedRanges;
+	const WorkbenchCommandExecutor unstageSelectedRanges;
 	//! Remote-scoped: upstream's `fetch`, `pull`, `push`, `sync`, and `publish`
 	//! handlers take only the repository. Which remote, which branch, and whether
 	//! to rebase come from the repository's own HEAD/upstream state or from a
 	//! Quick Pick, never from a caller's payload. The rebase and prune variants
 	//! are separate commands upstream, so they are separate executors here rather
 	//! than one executor reading a flag a caller invented.
-	WorkbenchCommandExecutor fetch;
-	WorkbenchCommandExecutor fetchPrune;
-	WorkbenchCommandExecutor fetchAll;
-	WorkbenchCommandExecutor pull;
-	WorkbenchCommandExecutor pullRebase;
-	WorkbenchCommandExecutor push;
-	WorkbenchCommandExecutor sync;
-	WorkbenchCommandExecutor syncRebase;
-	WorkbenchCommandExecutor publish;
+	const WorkbenchCommandExecutor fetch;
+	const WorkbenchCommandExecutor fetchPrune;
+	const WorkbenchCommandExecutor fetchAll;
+	const WorkbenchCommandExecutor pull;
+	const WorkbenchCommandExecutor pullRebase;
+	const WorkbenchCommandExecutor push;
+	const WorkbenchCommandExecutor sync;
+	const WorkbenchCommandExecutor syncRebase;
+	const WorkbenchCommandExecutor publish;
 	//! Repository-scoped, and the two `scm/title` actions that are not about a
 	//! resource at all: `git.refresh` re-reads the repository's status, and
 	//! `git.showOutput` reveals the Git output channel. Upstream's handlers take
 	//! the repository and nothing else, so neither carries a payload.
-	WorkbenchCommandExecutor refresh;
-	WorkbenchCommandExecutor showOutput;
+	const WorkbenchCommandExecutor refresh;
+	const WorkbenchCommandExecutor showOutput;
 	//! History-item-scoped: upstream's `scm/historyItem/context` copy commands
 	//! receive the clicked commit. The payload is that commit's id, built by
 	//! `BuildGitHistoryItemArguments`; the message itself is looked up in the
 	//! history the view already holds rather than carried across the boundary.
-	WorkbenchCommandArgumentExecutor copyCommitId;
-	WorkbenchCommandArgumentExecutor copyCommitMessage;
+	const WorkbenchCommandArgumentExecutor copyCommitId;
+	const WorkbenchCommandArgumentExecutor copyCommitMessage;
 	//! Optional Linux provider. The current SCM selection is its only operand.
-	std::function<WorkbenchCommandExecutionResult(std::string_view)> remoteGit;
+	const std::function<WorkbenchCommandExecutionResult(std::string_view)> remoteGit;
 };
 
 /*!
@@ -279,28 +289,29 @@ struct WorkbenchGitCommandExecutors {
 struct WorkbenchExplorerCommandExecutors {
 	//! View-title actions use the current Explorer selection/root and carry no
 	//! serialized resource payload.  The native Explorer resolves that operand.
-	WorkbenchCommandExecutor createFileFromExplorer;
-	WorkbenchCommandExecutor createFolderFromExplorer;
-	WorkbenchCommandExecutor refreshFilesExplorer;
-	WorkbenchCommandExecutor collapseExplorerFolders;
+	const WorkbenchCommandExecutor createFileFromExplorer;
+	const WorkbenchCommandExecutor createFolderFromExplorer;
+	const WorkbenchCommandExecutor refreshFilesExplorer;
+	const WorkbenchCommandExecutor collapseExplorerFolders;
 	//! `explorer.newFile` / `explorer.newFolder`. The resource is the directory
 	//! the new entry is created in.
-	WorkbenchCommandArgumentExecutor newFile;
-	WorkbenchCommandArgumentExecutor newFolder;
+	const WorkbenchCommandArgumentExecutor newFile;
+	const WorkbenchCommandArgumentExecutor newFolder;
 	//! `renameFile` (F2). The resource is the entry being renamed; the new name
 	//! comes from the Explorer's inline input, exactly as upstream's handler
 	//! reads it from the tree's rename box rather than from the argument list.
-	WorkbenchCommandArgumentExecutor renameFile;
-	//! `moveFileToTrash` (Delete) and `deleteFile` (Shift+Delete). Two distinct
-	//! upstream commands, never one executor reading a flag: "Delete" moves to
-	//! the recycle bin and "Delete Permanently" does not.
-	WorkbenchCommandArgumentExecutor moveFileToTrash;
-	WorkbenchCommandArgumentExecutor deleteFile;
-	WorkbenchCommandArgumentExecutor copyFilePath;
-	WorkbenchCommandArgumentExecutor copyRelativeFilePath;
+	const WorkbenchCommandArgumentExecutor renameFile;
+	//! Separate bindings keep either operation independently unsupported. The
+	//! registry supplies the operation when binding each command ID, outside
+	//! the serialized resource payload.
+	using RemovalExecutor = std::function<WorkbenchCommandExecutionResult(std::string_view, EExplorerRemoval)>;
+	const RemovalExecutor moveFileToTrash;
+	const RemovalExecutor removePermanently;
+	const WorkbenchCommandArgumentExecutor copyFilePath;
+	const WorkbenchCommandArgumentExecutor copyRelativeFilePath;
 	//! `revealFileInOS`, upstream's native-window command whose label is
 	//! platform-selected; on Windows it is "Reveal in File Explorer".
-	WorkbenchCommandArgumentExecutor revealFileInOS;
+	const WorkbenchCommandArgumentExecutor revealFileInOS;
 };
 
 /*!
@@ -323,11 +334,11 @@ struct WorkbenchExplorerCommandExecutors {
 	unavailable *right now* is different from not being implemented.
 */
 struct WorkbenchUpdateCommandExecutors {
-	WorkbenchCommandExecutor checkForUpdates;
-	WorkbenchCommandExecutor downloadUpdate;
-	WorkbenchCommandExecutor applyUpdate;
-	WorkbenchCommandExecutor quitAndInstall;
-	WorkbenchCommandExecutor showUpdateInfo;
+	const WorkbenchCommandExecutor checkForUpdates;
+	const WorkbenchCommandExecutor downloadUpdate;
+	const WorkbenchCommandExecutor applyUpdate;
+	const WorkbenchCommandExecutor quitAndInstall;
+	const WorkbenchCommandExecutor showUpdateInfo;
 };
 
 /*!
@@ -346,17 +357,17 @@ struct WorkbenchUpdateCommandExecutors {
 	take no argument.
 */
 struct WorkbenchTaskCommandExecutors {
-	WorkbenchCommandExecutor runTask;
-	WorkbenchCommandExecutor build;
-	WorkbenchCommandExecutor test;
-	WorkbenchCommandExecutor showLog;
+	const WorkbenchCommandExecutor runTask;
+	const WorkbenchCommandExecutor build;
+	const WorkbenchCommandExecutor test;
+	const WorkbenchCommandExecutor showLog;
 	//! Only a host with a Linux task implementation may opt into remote dispatch.
-	std::function<WorkbenchCommandExecutionResult(std::string_view)> remoteTask;
+	const std::function<WorkbenchCommandExecutionResult(std::string_view)> remoteTask;
 };
 
 struct WorkbenchTerminalCommandExecutors {
-	WorkbenchCommandExecutor unsplit;
-	WorkbenchCommandExecutor join;
+	const WorkbenchCommandExecutor unsplit{};
+	const WorkbenchCommandExecutor join{};
 };
 
 /*!
@@ -379,46 +390,46 @@ struct WorkbenchTerminalCommandExecutors {
 */
 struct WorkbenchProblemsViewCommandExecutors {
 	//! `problems.action.open` (Enter) and `problems.action.openToSide` (Ctrl+Enter).
-	WorkbenchCommandExecutor open;
-	WorkbenchCommandExecutor openToSide;
+	const WorkbenchCommandExecutor open;
+	const WorkbenchCommandExecutor openToSide;
 	//! `problems.action.copy` / `problems.action.copyMessage` /
 	//! `problems.action.copyRelatedInformationMessage` context commands.
-	WorkbenchCommandExecutor copy;
-	WorkbenchCommandExecutor copyMessage;
-	WorkbenchCommandExecutor copyRelatedInformationMessage;
+	const WorkbenchCommandExecutor copy;
+	const WorkbenchCommandExecutor copyMessage;
+	const WorkbenchCommandExecutor copyRelatedInformationMessage;
 	//! `problems.action.clearFilterText` (Escape in the filter) /
 	//! `problems.action.focusFilter` (Ctrl+F) /
 	//! `problems.action.focusProblemsFromFilter` (Ctrl+Down in the filter).
-	WorkbenchCommandExecutor clearFilterText;
-	WorkbenchCommandExecutor focusFilter;
-	WorkbenchCommandExecutor focusProblemsFromFilter;
+	const WorkbenchCommandExecutor clearFilterText;
+	const WorkbenchCommandExecutor focusFilter;
+	const WorkbenchCommandExecutor focusProblemsFromFilter;
 	//! Palette-only message layout pair.
-	WorkbenchCommandExecutor showMultilineMessage;
-	WorkbenchCommandExecutor showSinglelineMessage;
+	const WorkbenchCommandExecutor showMultilineMessage;
+	const WorkbenchCommandExecutor showSinglelineMessage;
 	//! `problems.action.showQuickFixes` - unsupported without a fix service.
-	WorkbenchCommandExecutor showQuickFixes;
+	const WorkbenchCommandExecutor showQuickFixes;
 	//! The viewFilterSubmenu severity/scope toggles.
-	WorkbenchCommandExecutor toggleErrors;
-	WorkbenchCommandExecutor toggleWarnings;
-	WorkbenchCommandExecutor toggleInfos;
-	WorkbenchCommandExecutor toggleActiveFile;
+	const WorkbenchCommandExecutor toggleErrors;
+	const WorkbenchCommandExecutor toggleWarnings;
+	const WorkbenchCommandExecutor toggleInfos;
+	const WorkbenchCommandExecutor toggleActiveFile;
 	//! `...toggleExcludedFiles` - unsupported without a files-exclude store.
-	WorkbenchCommandExecutor toggleExcludedFiles;
+	const WorkbenchCommandExecutor toggleExcludedFiles;
 	//! `MenuId.ViewTitle`: collapseAll and the viewAsTree/viewAsTable pair.
-	WorkbenchCommandExecutor collapseAll;
-	WorkbenchCommandExecutor viewAsTree;
-	WorkbenchCommandExecutor viewAsTable;
+	const WorkbenchCommandExecutor collapseAll;
+	const WorkbenchCommandExecutor viewAsTree;
+	const WorkbenchCommandExecutor viewAsTable;
 	//! `workbench.actions.view.toggleProblems` (status bar + palette) and
 	//! `workbench.action.showErrorsWarnings` (keybinding-registered opener).
-	WorkbenchCommandExecutor toggleProblems;
-	WorkbenchCommandExecutor showErrorsWarnings;
+	const WorkbenchCommandExecutor toggleProblems;
+	const WorkbenchCommandExecutor showErrorsWarnings;
 	//! `editor.action.marker.nextInFiles`/`prevInFiles` (Go menu + palette +
 	//! F8/Shift+F8) and `editor.action.marker.next`/`prev` (palette +
 	//! Alt+F8/Shift+Alt+F8) from upstream `gotoError.ts`.
-	WorkbenchCommandExecutor markerNextInFiles;
-	WorkbenchCommandExecutor markerPrevInFiles;
-	WorkbenchCommandExecutor markerNext;
-	WorkbenchCommandExecutor markerPrev;
+	const WorkbenchCommandExecutor markerNextInFiles;
+	const WorkbenchCommandExecutor markerPrevInFiles;
+	const WorkbenchCommandExecutor markerNext;
+	const WorkbenchCommandExecutor markerPrev;
 };
 
 /*!
@@ -439,19 +450,19 @@ struct WorkbenchProblemsViewCommandExecutors {
 struct WorkbenchOutputViewCommandExecutors {
 	//! `MenuId.ViewTitle` group `navigation` and `MenuId.CommandPalette`:
 	//! clear the active channel.
-	WorkbenchCommandExecutor clearOutput;
+	const WorkbenchCommandExecutor clearOutput;
 	//! `MenuId.ViewTitle`: lock/unlock scroll, tooltips `Turn Auto Scrolling
 	//! Off`/`Turn Auto Scrolling On` by `outputScrollLock` state.
-	WorkbenchCommandExecutor toggleAutoScroll;
+	const WorkbenchCommandExecutor toggleAutoScroll;
 	//! `...` submenu: `workbench.action.openActiveLogOutputFile` /
 	//! `workbench.action.saveActiveLogOutputAs`.
-	WorkbenchCommandExecutor openActiveLogOutputFile;
-	WorkbenchCommandExecutor saveActiveLogOutputAs;
+	const WorkbenchCommandExecutor openActiveLogOutputFile;
+	const WorkbenchCommandExecutor saveActiveLogOutputAs;
 	//! Command Palette: `workbench.action.showOutputChannels`.
-	WorkbenchCommandExecutor showOutputChannels;
+	const WorkbenchCommandExecutor showOutputChannels;
 	//! Escape in the Output filter:
 	//! `workbench.actions.workbench.panel.output.clearFilterText`.
-	WorkbenchCommandExecutor clearFilterText;
+	const WorkbenchCommandExecutor clearFilterText;
 };
 
 //! Upstream's title-bar entry, registered into `MenuId.TitleBarUpdate` at
@@ -497,38 +508,42 @@ enum class EWorkbenchCommandRegistrationStatus : std::uint8_t {
 };
 
 struct WorkbenchCommandRegistrationResult {
-	EWorkbenchCommandRegistrationStatus status = EWorkbenchCommandRegistrationStatus::Invalid;
-	std::uint64_t revision{};
+	const EWorkbenchCommandRegistrationStatus status = EWorkbenchCommandRegistrationStatus::Invalid;
+	const std::uint64_t revision{};
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EWorkbenchCommandRegistrationStatus::Succeeded; }
 };
 
 struct ResolvedWorkbenchCommandSurface {
-	std::string commandId;
-	WorkbenchCommandSurfaceBinding binding;
+	const std::string commandId;
+	const WorkbenchCommandSurfaceBinding binding;
 };
 
 /*! 
 	@brief Pure, window-local command registry shared by palettes, menus, activity, and keys.
 
+	A registration publishes an immutable descriptor and its executors together.
+	Removal revokes future lookups. An invocation already selected may finish
+	with the original executor even if that owner unregisters during the call.
 	The registry owns command descriptors and their executor callback only. It does
 	not know about HWNDs, CEditWnd, extension services, or named-pipe transports.
 */
 class WorkbenchCommandRegistry final {
 public:
-	WorkbenchCommandRegistry() = default;
+	WorkbenchCommandRegistry();
+	~WorkbenchCommandRegistry();
 	WorkbenchCommandRegistry(const WorkbenchCommandRegistry&) = delete;
 	WorkbenchCommandRegistry& operator=(const WorkbenchCommandRegistry&) = delete;
 
 	[[nodiscard]] WorkbenchCommandRegistrationResult Register(
-		WorkbenchCommandDescriptor descriptor, WorkbenchCommandExecutor executor = {});
+		const WorkbenchCommandDescriptor& descriptor, WorkbenchCommandExecutor executor = {});
 	//! `Register` for a command whose executor needs the invocation's arguments.
 	//! Deliberately a distinct name rather than an overload: `Register(d, {})`
 	//! would otherwise become ambiguous, and which executor shape a command has
 	//! is worth stating at the call site.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterWithArguments(
-		WorkbenchCommandDescriptor descriptor, WorkbenchCommandArgumentExecutor executor);
+		const WorkbenchCommandDescriptor& descriptor, WorkbenchCommandArgumentExecutor executor);
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterBuiltinCommands(
-		WorkbenchBuiltinCommandExecutors executors = {});
+		const WorkbenchBuiltinCommandExecutors& executors = {});
 	//! Registers the built-in Git provider's repository-creation commands
 	//! (`git.init`, `git.clone`, `git.cloneRecursive`) and its branch commands (`git.checkout`,
 	//! `git.checkoutDetached`, `git.branch`, `git.branchFrom`) and its working-
@@ -541,7 +556,7 @@ public:
 	//! titles and repository context. Creation does not require a repository.
 	//! Only git.refresh can reach the read-only remote provider.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterGitCommands(
-		WorkbenchGitCommandExecutors executors = {});
+		const WorkbenchGitCommandExecutors& executors = {});
 	//! Registers the Files Explorer's file-operation commands
 	//! (`explorer.newFile`, `explorer.newFolder`, `renameFile`,
 	//! `moveFileToTrash`, `deleteFile`, `copyFilePath`,
@@ -551,13 +566,13 @@ public:
 	//! yet. Windows resource handlers require `workbenchReady && !remoteName`; see
 	//! `MakeExplorerResourceDescriptor` in the implementation file.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterExplorerCommands(
-		WorkbenchExplorerCommandExecutors executors = {});
+		const WorkbenchExplorerCommandExecutors& executors = {});
 	//! Registers the update surfaces as one atomic batch: upstream's five Command
 	//! Palette actions, its eight state-scoped `7_update` gear entries, and the
 	//! title-bar entry `workbench.actions.updateIndicator`, using upstream's own
 	//! stable IDs, titles, and `updateState` clauses.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterUpdateCommands(
-		WorkbenchUpdateCommandExecutors executors = {});
+		const WorkbenchUpdateCommandExecutors& executors = {});
 	//! Registers the Tasks commands (`workbench.action.tasks.runTask`,
 	//! `workbench.action.tasks.build`, `workbench.action.tasks.test`,
 	//! `workbench.action.tasks.showLog`) as one atomic batch, using upstream's
@@ -565,9 +580,9 @@ public:
 	//! appear in the Terminal menu and all four appear in the Command Palette,
 	//! while only `build` carries a keybinding binding.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterTaskCommands(
-		WorkbenchTaskCommandExecutors executors = {});
+		const WorkbenchTaskCommandExecutors& executors = {});
 	//! Registers the Terminal Unsplit and Join palette commands as one atomic batch.
-	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterTerminalCommands(WorkbenchTerminalCommandExecutors executors = {});
+	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterTerminalCommands(const WorkbenchTerminalCommandExecutors& executors = {});
 	//! Registers the Problems view command family as one atomic batch, using
 	//! upstream's own stable IDs from `markers.ts`/`markers.contribution.ts`:
 	//! the `problems.action.*` marker/filter commands, the
@@ -575,14 +590,14 @@ public:
 	//! view-title actions, `workbench.actions.view.toggleProblems`, and
 	//! `workbench.action.showErrorsWarnings`.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterProblemsViewCommands(
-		WorkbenchProblemsViewCommandExecutors executors = {});
+		const WorkbenchProblemsViewCommandExecutors& executors = {});
 	//! Registers the Output view command family as one atomic batch, using
 	//! upstream's own stable IDs from `output.contribution.ts`: the
 	//! `workbench.output.action.*` view-title actions, the
 	//! `workbench.action.*LogOutput*` `...` entries, and
 	//! `workbench.action.showOutputChannels`.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterOutputViewCommands(
-		WorkbenchOutputViewCommandExecutors executors = {});
+		const WorkbenchOutputViewCommandExecutors& executors = {});
 	[[nodiscard]] WorkbenchCommandRegistrationResult DisposeOwner(const WorkbenchCommandOwner& owner);
 	[[nodiscard]] std::optional<WorkbenchCommandDescriptor> Find(std::string_view commandId) const;
 	[[nodiscard]] std::optional<ResolvedWorkbenchCommandSurface> ResolveSurface(
@@ -613,23 +628,13 @@ public:
 	[[nodiscard]] static bool IsValidCommandId(std::string_view value) noexcept;
 
 private:
-	struct Entry {
-		WorkbenchCommandDescriptor descriptor;
-		WorkbenchCommandExecutor executor;
-		//! At most one of the two is ever bound. A command with neither is the
-		//! sanctioned typed `Unsupported` boundary.
-		WorkbenchCommandArgumentExecutor argumentExecutor;
-		//! Exclusive dispatch for a remote window. Never retry a local executor.
-		WorkbenchCommandExecutor remoteExecutor{};
-		WorkbenchCommandArgumentExecutor remoteArgumentExecutor{};
-	};
+	class Entry;
+	class Catalog;
 	//! Registers a whole batch or none of it. A conflict against an already
 	//! registered command, or between two members of the batch, leaves the
 	//! registry untouched.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterAtomicBatch(std::vector<Entry> batch);
-	mutable std::mutex m_mutex;
-	std::uint64_t m_revision{};
-	std::map<std::string, Entry, std::less<>> m_entries;
+	const std::unique_ptr<Catalog> m_catalog;
 };
 
 } // namespace workbench::commands

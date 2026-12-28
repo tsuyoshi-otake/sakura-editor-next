@@ -26,16 +26,16 @@ namespace {
 using Value = platform::serialization::JsoncValue;
 using State = LocalDebugState;
 
-launch::LaunchConfiguration Sample(std::wstring name = L"Sample")
+launch::LaunchConfiguration Sample(std::wstring name = L"Sample", Value::Object fields = {})
 {
-	return { .name = std::move(name), .type = L"debugpy", .request = L"launch",
-		.raw = { { L"program", Value(std::wstring(L"${workspaceFolder}/probe.py")) } } };
+	fields.insert_or_assign(L"program", Value(std::wstring(L"${workspaceFolder}/probe.py")));
+	return { std::move(name), L"debugpy", L"launch", std::move(fields) };
 }
 
 struct Wire {
-	dap::CDapProtocolCodec codec;
-	std::vector<dap::DapMessage> sent;
-	std::string data;
+	dap::CDapProtocolCodec codec{};
+	std::vector<dap::DapMessage> sent{};
+	std::string data{};
 	std::uint64_t sequence{};
 	int closed{};
 	bool online{ true };
@@ -50,14 +50,14 @@ struct Wire {
 
 	void Event(const std::string& name, const std::string& body = "{}")
 	{
-		Receive(dap::DapEvent{ .seq = ++sequence, .event = name, .bodyJson = body });
+		Receive(dap::DapEvent{ ++sequence, name, body });
 	}
 
 	const dap::DapRequest* Last(const std::string& name) const
 	{
 		for (auto item = sent.rbegin(); item != sent.rend(); ++item) {
 			const auto* request = std::get_if<dap::DapRequest>(&*item);
-			if (request && request->command == name) return request;
+			if (request && request->Command() == name) return request;
 		}
 		return nullptr;
 	}
@@ -66,8 +66,7 @@ struct Wire {
 	{
 		const auto* request = Last(name);
 		ASSERT_NE(nullptr, request) << name;
-		Receive(dap::DapResponse{ .seq = ++sequence, .requestSeq = request->seq,
-			.success = error.empty(), .command = name, .message = error, .bodyJson = body });
+		Receive(dap::DapResponse{ ++sequence, request->Sequence(), error.empty(), name, error, body });
 	}
 };
 
@@ -126,14 +125,15 @@ protected:
 
 TEST_F(LocalDebugServiceTest, ResolvesFolderFileAndArgumentsWithoutAllowingAdapterOverride)
 {
-	auto input = Sample();
-	input.raw[L"args"] = Value(Value::Array{ Value(std::wstring(L"${file}")), Value(std::wstring(L"a\"b\tc")) });
+	Value::Object fields;
+	fields[L"args"] = Value(Value::Array{ Value(std::wstring(L"${file}")), Value(std::wstring(L"a\"b\tc")) });
+	const auto input = Sample(L"Sample", fields);
 	std::wstring error;
 	const auto launch = ResolveLocalDebugLaunch(input, root, path, error);
 	ASSERT_TRUE(launch);
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(launch->arguments);
 	ASSERT_TRUE(parsed.Succeeded());
-	const auto& object = std::get<Value::Object>(parsed.value->Value());
+	const auto& object = std::get<Value::Object>(parsed.Document()->Value());
 	EXPECT_EQ(path, std::get<std::wstring>(object.at(L"program").Value()));
 	EXPECT_EQ(root, std::get<std::wstring>(object.at(L"cwd").Value()));
 	EXPECT_EQ(L"internalConsole", std::get<std::wstring>(object.at(L"console").Value()));
@@ -142,8 +142,10 @@ TEST_F(LocalDebugServiceTest, ResolvesFolderFileAndArgumentsWithoutAllowingAdapt
 	EXPECT_EQ(path, std::get<std::wstring>(args[0].Value()));
 	EXPECT_EQ(L"a\"b\tc", std::get<std::wstring>(args[1].Value()));
 	EXPECT_FALSE(service.Start(input, root, L""));
-	input.raw[L"python"] = Value(std::wstring(L"workspace.exe"));
-	EXPECT_FALSE(service.Start(input, root, path));
+	fields[L"python"] = Value(std::wstring(L"workspace.exe"));
+	EXPECT_FALSE(ResolveLocalDebugLaunch(Sample(L"Sample", fields), root, path, error));
+	EXPECT_EQ(L"Unsupported debugpy launch property: python", error);
+	EXPECT_FALSE(service.Start(Sample(L"Sample", std::move(fields)), root, path));
 	EXPECT_TRUE(wire->sent.empty());
 	EXPECT_FALSE(service.NeedsPolling());
 }
@@ -156,7 +158,7 @@ TEST_F(LocalDebugServiceTest, BreakpointStackScopeInspectionAndContinueUseTheSto
 	Initialize();
 	EXPECT_EQ(nullptr, wire->Last("configurationDone"));
 	ASSERT_NE(nullptr, wire->Last("setBreakpoints"));
-	EXPECT_NE(std::string::npos, wire->Last("setBreakpoints")->argumentsJson->find(R"("line":3)"));
+	EXPECT_NE(std::string::npos, wire->Last("setBreakpoints")->ArgumentsJson()->find(R"("line":3)"));
 	wire->Reply("setBreakpoints", R"({"breakpoints":[{"verified":true}]})");
 	service.Poll();
 	Pause();
@@ -182,7 +184,7 @@ TEST_F(LocalDebugServiceTest, BreakpointStackScopeInspectionAndContinueUseTheSto
 	EXPECT_EQ(State::Running, service.State());
 	EXPECT_TRUE(service.Snapshot().variables.empty());
 	ASSERT_TRUE(service.ToggleBreakpoint(path, 3));
-	EXPECT_NE(std::string::npos, wire->Last("setBreakpoints")->argumentsJson->find(R"("breakpoints":[])"));
+	EXPECT_NE(std::string::npos, wire->Last("setBreakpoints")->ArgumentsJson()->find(R"("breakpoints":[])"));
 	ASSERT_TRUE(service.Stop());
 	wire->Reply("disconnect");
 	service.Poll();
@@ -213,6 +215,9 @@ TEST_F(LocalDebugServiceTest, IndependentConsolesRetainResultsAndFinalizePending
 	Initialize();
 	Pause();
 	const auto other = service.Snapshot().activeSessionId;
+	ASSERT_NE(first.activeSessionId, other);
+	EXPECT_FALSE(service.SelectSession(0));
+	EXPECT_EQ(other, service.Snapshot().activeSessionId);
 	previous->online = false;
 	wire->Event("output", R"({"category":"stderr","output":"second output\n"})");
 	service.Poll();
@@ -270,7 +275,20 @@ TEST(LocalDebugServiceLive, PythonAdapterStopsInspectsEvaluatesAndContinues)
 		{
 			std::error_code error;
 			std::filesystem::remove(file, error);
-			std::filesystem::remove(file.parent_path(), error);
+			EXPECT_FALSE(error) << error.message();
+			// Windows can still hold a directory handle briefly after the job is empty.
+			using namespace std::chrono_literals;
+			const auto deadline = std::chrono::steady_clock::now() + 1s;
+			auto delay = 5ms;
+			const auto folder = file.parent_path();
+			while (!std::filesystem::remove(folder, error)) {
+				if (error != std::error_code(ERROR_SHARING_VIOLATION, std::system_category())) break;
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= deadline) break;
+				const auto jitter = std::chrono::milliseconds(::GetCurrentThreadId() % 5);
+				std::this_thread::sleep_until((std::min)(deadline, now + delay + jitter));
+				delay = (std::min)(delay * 2, 80ms);
+			}
 			EXPECT_FALSE(error) << error.message();
 		}
 	} cleanup{ path };

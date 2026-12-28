@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -26,9 +26,17 @@ namespace textmate {
 //! are unspecified filler. `byteToUtf16Offset.size() == bytes.size() + 1`,
 //! with the final entry mapping one-past-the-end of the byte buffer to the
 //! UTF-16 length of the (sanitized) line.
-struct Utf8LineBuffer final {
-	std::string bytes;
-	std::vector<std::size_t> byteToUtf16Offset;
+class Utf8LineBuffer final {
+public:
+	[[nodiscard]] std::string_view Bytes() const noexcept { return m_bytes; }
+	[[nodiscard]] std::size_t Utf16OffsetOf(std::size_t byteOffset) const noexcept;
+	[[nodiscard]] std::size_t ByteOffsetOf(std::size_t utf16Offset) const noexcept;
+
+private:
+	friend Utf8LineBuffer EncodeLineForSearch(std::wstring_view);
+	Utf8LineBuffer() = default;
+	std::string m_bytes;
+	std::vector<std::size_t> m_offsets;
 };
 
 //! Encodes `line` to UTF-8 and builds `byteToUtf16Offset`. A lone (unpaired)

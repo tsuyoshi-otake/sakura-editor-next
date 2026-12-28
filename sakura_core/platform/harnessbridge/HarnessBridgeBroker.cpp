@@ -5,27 +5,108 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <iterator>
 #include <limits>
+#include <list>
+#include <map>
+#include <mutex>
+#include <new>
+#include <stdexcept>
 
 namespace platform::harnessbridge {
 
+namespace {
+
+enum class MessageDedupeState : std::uint8_t {
+	Pending,
+	Inflight,
+	Acknowledged,
+	Rejected,
+};
+
+} // namespace
+
+class CHarnessBridgeBroker::EndpointState final {
+	friend class CHarnessBridgeBroker;
+public:
+	EndpointState(const HarnessEndpointRegistration& endpoint, const HarnessBridgeTargetDescriptor& target,
+		std::size_t limit)
+		: registration(endpoint.EndpointId(), endpoint.DisplayName(), endpoint.Scope(), endpoint.Grants(),
+			  (std::min)(endpoint.MaximumQueue(), limit)), authority(target) {}
+
+private:
+	const HarnessEndpointRegistration registration;
+	HarnessBridgeTargetDescriptor authority;
+	std::list<HarnessMessageDelivery> queued;
+	std::list<HarnessMessageDelivery> inflight;
+	std::size_t queuedBytes = 0;
+	std::size_t inflightBytes = 0;
+};
+
+class CHarnessBridgeBroker::MessageDedupeRecord final {
+	friend class CHarnessBridgeBroker;
+public:
+	MessageDedupeRecord(const HarnessMessage& message, const std::array<std::uint8_t, 32>& digest)
+		: sender(message.Sender()), recipient(message.Recipient()), runId(message.RunId()), replyTo(message.ReplyTo()),
+		  hopCount(message.HopCount()), type(message.Type()), deadline(message.Deadline()),
+		  payloadBytes(message.Payload().size()), payloadDigest(digest) {}
+
+private:
+	const HarnessEndpointId sender;
+	const HarnessEndpointId recipient;
+	const HarnessRunId runId;
+	const HarnessMessageId replyTo;
+	const std::uint8_t hopCount;
+	const std::string type;
+	const std::chrono::steady_clock::time_point deadline;
+	const std::size_t payloadBytes;
+	const std::array<std::uint8_t, 32> payloadDigest;
+	MessageDedupeState state = MessageDedupeState::Pending;
+};
+
+// The broker keeps terminal results and bounded dedupe history across restarts.
+// All queues, wait predicates and lifecycle transitions share one lock.
+class CHarnessBridgeBroker::Session final {
+	friend class CHarnessBridgeBroker;
+	std::mutex mutex;
+	std::condition_variable condition;
+	EHarnessBrokerState state = EHarnessBrokerState::Stopped;
+	std::uint64_t stopRevision = 0;
+	std::map<HarnessEndpointId, EndpointState> endpoints;
+	std::map<HarnessMessageId, MessageDedupeRecord> messageRecords;
+	std::list<HarnessMessageId> dedupeOrder;
+	std::map<HarnessRunId, std::optional<HarnessRunResult>> runs;
+};
+
 bool HarnessOpaqueId::IsValid() const noexcept
 {
-	for (const auto byte : value) if (byte != 0) return true;
-	return false;
+	return std::any_of(value.begin(), value.end(), [](auto byte) { return byte != 0; });
+}
+
+HarnessBrokerLimits HarnessBrokerLimits::Normalized() const noexcept
+{
+	constexpr std::size_t minimum = 1;
+	return {
+		(std::max)(minimum, maximumEndpoints),
+		(std::max)(minimum, maximumQueuedMessagesPerEndpoint),
+		(std::max)(minimum, maximumInflightMessagesPerEndpoint),
+		(std::max)(minimum, maximumMessagePayloadBytes),
+		(std::max)(minimum, maximumQueuedMessageBytesPerEndpoint),
+		(std::max)(minimum, maximumDedupeRecords),
+		(std::min)(maximumHopCount, std::size_t{ 255 }),
+		(std::max)(minimum, maximumRuns),
+	};
+}
+
+void HarnessMessageDelivery::RecordRedelivery() noexcept
+{
+	if (m_attempt != (std::numeric_limits<std::uint64_t>::max)()) ++m_attempt;
 }
 
 CHarnessBridgeBroker::CHarnessBridgeBroker(const HarnessBrokerLimits limits)
-	: m_limits(limits)
+	: m_limits(limits.Normalized()), m_session(std::make_unique<Session>())
 {
-	m_limits.maximumEndpoints = (std::max)(std::size_t{ 1 }, m_limits.maximumEndpoints);
-	m_limits.maximumQueuedMessagesPerEndpoint = (std::max)(std::size_t{ 1 }, m_limits.maximumQueuedMessagesPerEndpoint);
-	m_limits.maximumInflightMessagesPerEndpoint = (std::max)(std::size_t{ 1 }, m_limits.maximumInflightMessagesPerEndpoint);
-	m_limits.maximumMessagePayloadBytes = (std::max)(std::size_t{ 1 }, m_limits.maximumMessagePayloadBytes);
-	m_limits.maximumQueuedMessageBytesPerEndpoint = (std::max)(std::size_t{ 1 }, m_limits.maximumQueuedMessageBytesPerEndpoint);
-	m_limits.maximumDedupeRecords = (std::max)(std::size_t{ 1 }, m_limits.maximumDedupeRecords);
-	m_limits.maximumHopCount = (std::min)(m_limits.maximumHopCount, std::size_t{ 255 });
-	m_limits.maximumRuns = (std::max)(std::size_t{ 1 }, m_limits.maximumRuns);
 }
 
 CHarnessBridgeBroker::~CHarnessBridgeBroker()
@@ -35,45 +116,49 @@ CHarnessBridgeBroker::~CHarnessBridgeBroker()
 
 EHarnessBrokerStatus CHarnessBridgeBroker::Start() noexcept
 {
-	std::lock_guard lock(m_mutex);
-	if (m_state == EHarnessBrokerState::Running) return EHarnessBrokerStatus::Succeeded;
-	if (m_state == EHarnessBrokerState::Stopping) return EHarnessBrokerStatus::BrokerStopping;
-	m_state = EHarnessBrokerState::Running;
-	m_condition.notify_all();
+	std::lock_guard lock(m_session->mutex);
+	if (m_session->state == EHarnessBrokerState::Running) return EHarnessBrokerStatus::Succeeded;
+	if (m_session->state == EHarnessBrokerState::Stopping) return EHarnessBrokerStatus::BrokerStopping;
+	m_session->state = EHarnessBrokerState::Running;
+	m_session->condition.notify_all();
 	return EHarnessBrokerStatus::Accepted;
 }
 
 void CHarnessBridgeBroker::Stop() noexcept
 {
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_state == EHarnessBrokerState::Stopped) return;
-		m_state = EHarnessBrokerState::Stopping;
-		for (auto& [id, result] : m_runs) {
+		std::lock_guard lock(m_session->mutex);
+		if (m_session->state == EHarnessBrokerState::Stopped) return;
+		m_session->state = EHarnessBrokerState::Stopping;
+		for (auto& [id, result] : m_session->runs) {
 			(void)id;
 			if (!result) result = HarnessRunResult{ id, EHarnessRunTerminalStatus::Cancelled, 0, 0 };
 		}
-		m_endpoints.clear();
-		m_state = EHarnessBrokerState::Stopped;
+		// Stop rejects the same outstanding deliveries as unregister. Leaving
+		// them Pending would exhaust the dedupe budget after a restart.
+		for (const auto& entry : m_session->endpoints) RejectEndpointMessagesLocked(entry.second);
+		m_session->endpoints.clear();
+		++m_session->stopRevision;
+		m_session->state = EHarnessBrokerState::Stopped;
 	}
-	m_condition.notify_all();
+	m_session->condition.notify_all();
 }
 
 EHarnessBrokerState CHarnessBridgeBroker::State() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_state;
+	std::lock_guard lock(m_session->mutex);
+	return m_session->state;
 }
 
 bool CHarnessBridgeBroker::IsRunningLocked() const noexcept
 {
-	return m_state == EHarnessBrokerState::Running;
+	return m_session->state == EHarnessBrokerState::Running;
 }
 
 bool CHarnessBridgeBroker::IsValidText(const std::string_view value, const std::size_t limit) noexcept
 {
 	if (value.empty() || value.size() > limit) return false;
-	for (const auto character : value) if (character == '\0') return false;
+	if (value.find('\0') != std::string_view::npos) return false;
 	return IsValidHarnessBridgeUtf8(std::span<const std::uint8_t>(
 		reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
 }
@@ -105,7 +190,9 @@ std::optional<std::array<std::uint8_t, 32>> CHarnessBridgeBroker::ComputePayload
 	}
 	try {
 		if (succeeded) object.resize(objectBytes);
-	} catch (...) {
+	} catch (const std::bad_alloc&) {
+		succeeded = false;
+	} catch (const std::length_error&) {
 		succeeded = false;
 	}
 	if (succeeded) {
@@ -134,89 +221,93 @@ bool CHarnessBridgeBroker::MatchesDedupeRecord(
 	const MessageDedupeRecord& record, const HarnessMessage& message,
 	const std::array<std::uint8_t, 32>& payloadDigest) noexcept
 {
-	return record.sender == message.sender && record.recipient == message.recipient
-		&& record.runId == message.runId && record.replyTo == message.replyTo
-		&& record.hopCount == message.hopCount && record.type == message.type
-		&& record.deadline == message.deadline && record.payloadBytes == message.payload.size()
+	return record.sender == message.Sender() && record.recipient == message.Recipient()
+		&& record.runId == message.RunId() && record.replyTo == message.ReplyTo()
+		&& record.hopCount == message.HopCount() && record.type == message.Type()
+		&& record.deadline == message.Deadline() && record.payloadBytes == message.Payload().size()
 		&& record.payloadDigest == payloadDigest;
 }
 
-bool CHarnessBridgeBroker::EnsureDedupeCapacityLocked() noexcept
+bool CHarnessBridgeBroker::EnqueueLocked(EndpointState& recipient, const HarnessMessage& message,
+	const std::array<std::uint8_t, 32>& digest)
 {
-	if (m_messageRecords.size() < m_limits.maximumDedupeRecords) return true;
-	for (auto order = m_dedupeOrder.begin(); order != m_dedupeOrder.end(); ++order) {
-		const auto record = m_messageRecords.find(*order);
-		if (record == m_messageRecords.end()) {
-			m_dedupeOrder.erase(order);
-			return true;
-		}
-		if (record->second.state == MessageDedupeState::Acknowledged
-			|| record->second.state == MessageDedupeState::Rejected) {
-			m_messageRecords.erase(record);
-			m_dedupeOrder.erase(order);
-			return true;
-		}
+	auto retire = m_session->dedupeOrder.end();
+	if (m_session->messageRecords.size() >= m_limits.maximumDedupeRecords) {
+		retire = std::find_if(m_session->dedupeOrder.begin(), m_session->dedupeOrder.end(), [this](const auto& id) {
+			const auto record = m_session->messageRecords.find(id);
+			return record == m_session->messageRecords.end()
+				|| record->second.state == MessageDedupeState::Acknowledged
+				|| record->second.state == MessageDedupeState::Rejected;
+		});
+		if (retire == m_session->dedupeOrder.end()) return false;
 	}
-	return false;
+
+	// Allocate the queue and ordering nodes first. If any allocation fails,
+	// neither the old dedupe entry nor the recipient's queue has changed.
+	std::list<HarnessMessageDelivery> pending;
+	pending.push_back({ message, 1 });
+	std::list<HarnessMessageId> order{ message.MessageId() };
+	if (!m_session->messageRecords.try_emplace(message.MessageId(), message, digest).second) return false;
+	if (retire != m_session->dedupeOrder.end()) {
+		m_session->messageRecords.erase(*retire);
+		m_session->dedupeOrder.erase(retire);
+	}
+	m_session->dedupeOrder.splice(m_session->dedupeOrder.end(), order);
+	recipient.queued.splice(recipient.queued.end(), pending);
+	recipient.queuedBytes += message.Payload().size();
+	return true;
 }
 
-void CHarnessBridgeBroker::RejectEndpointMessagesLocked(EndpointState& endpoint) noexcept
+void CHarnessBridgeBroker::RejectEndpointMessagesLocked(const EndpointState& endpoint) noexcept
 {
-	for (const auto& delivery : endpoint.queued) {
-		const auto record = m_messageRecords.find(delivery.message.messageId);
-		if (record != m_messageRecords.end()) record->second.state = MessageDedupeState::Rejected;
-	}
-	for (const auto& [messageId, delivery] : endpoint.inflight) {
-		(void)delivery;
-		const auto record = m_messageRecords.find(messageId);
-		if (record != m_messageRecords.end()) record->second.state = MessageDedupeState::Rejected;
-	}
+	const auto reject = [this](const HarnessMessageDelivery& delivery) {
+		const auto record = m_session->messageRecords.find(delivery.Message().MessageId());
+		if (record != m_session->messageRecords.end()) record->second.state = MessageDedupeState::Rejected;
+	};
+	std::for_each(endpoint.queued.begin(), endpoint.queued.end(), reject);
+	std::for_each(endpoint.inflight.begin(), endpoint.inflight.end(), reject);
 }
 
 HarnessBrokerResult CHarnessBridgeBroker::RegisterEndpoint(const HarnessEndpointRegistration& registration,
 	const HarnessBridgeTargetDescriptor& authority)
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
-	if (!IsValidId(registration.endpointId) || !IsValidText(registration.displayName, 128)
-		|| !IsValidText(registration.scope, 256) || registration.grants == EHarnessGrant::None
-		|| registration.maximumQueue == 0 || !IsValidAuthority(authority)) {
+	if (!IsValidId(registration.EndpointId()) || !IsValidText(registration.DisplayName(), 128)
+		|| !IsValidText(registration.Scope(), 256) || registration.Grants() == EHarnessGrant::None
+		|| registration.MaximumQueue() == 0 || !IsValidAuthority(authority)) {
 		return { EHarnessBrokerStatus::InvalidRequest };
 	}
-	if (m_endpoints.find(registration.endpointId) != m_endpoints.end()) return { EHarnessBrokerStatus::Duplicate };
-	if (m_endpoints.size() >= m_limits.maximumEndpoints) return { EHarnessBrokerStatus::ResourceExhausted };
-	EndpointState state;
-	state.registration = registration;
-	state.authority = authority;
-	state.registration.maximumQueue = (std::min)(registration.maximumQueue, m_limits.maximumQueuedMessagesPerEndpoint);
-	m_endpoints.emplace(registration.endpointId, std::move(state));
+	if (m_session->endpoints.find(registration.EndpointId()) != m_session->endpoints.end()) return { EHarnessBrokerStatus::Duplicate };
+	if (m_session->endpoints.size() >= m_limits.maximumEndpoints) return { EHarnessBrokerStatus::ResourceExhausted };
+	m_session->endpoints.try_emplace(registration.EndpointId(), registration, authority, m_limits.maximumQueuedMessagesPerEndpoint);
 	return { EHarnessBrokerStatus::Accepted };
 }
 
 HarnessBrokerResult CHarnessBridgeBroker::UnregisterEndpoint(const HarnessEndpointId& endpoint,
 	const HarnessBridgeTargetDescriptor& authority)
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
-	const auto it = m_endpoints.find(endpoint);
-	if (it == m_endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
+	const auto it = m_session->endpoints.find(endpoint);
+	if (it == m_session->endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
 	if (!IsValidAuthority(authority) || it->second.authority != authority) {
 		return { EHarnessBrokerStatus::AccessDenied };
 	}
 	RejectEndpointMessagesLocked(it->second);
-	m_endpoints.erase(it);
+	m_session->endpoints.erase(it);
 	return { EHarnessBrokerStatus::Succeeded };
 }
 
 std::vector<HarnessEndpointInfo> CHarnessBridgeBroker::ListEndpoints() const
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	std::vector<HarnessEndpointInfo> result;
-	result.reserve(m_endpoints.size());
-	for (const auto& [id, state] : m_endpoints) {
+	result.reserve(m_session->endpoints.size());
+	for (const auto& [id, state] : m_session->endpoints) {
 		(void)id;
-		result.push_back({ state.registration.endpointId, state.registration.displayName,
-			state.registration.scope, state.registration.grants });
+		result.push_back({ state.registration.EndpointId(), state.registration.DisplayName(),
+			state.registration.Scope(), state.registration.Grants() });
 	}
 	return result;
 }
@@ -224,41 +315,34 @@ std::vector<HarnessEndpointInfo> CHarnessBridgeBroker::ListEndpoints() const
 HarnessBrokerResult CHarnessBridgeBroker::SendEndpointMessage(const HarnessMessage& message,
 	const HarnessBridgeTargetDescriptor& authority)
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
-	if (!IsValidId(message.messageId) || !IsValidId(message.sender) || !IsValidId(message.recipient)
-		|| !IsValidText(message.type, 128) || message.payload.size() > m_limits.maximumMessagePayloadBytes
-		|| message.hopCount > m_limits.maximumHopCount) return { EHarnessBrokerStatus::InvalidRequest };
-	if (message.deadline != std::chrono::steady_clock::time_point{} && message.deadline <= std::chrono::steady_clock::now()) {
+	if (!IsValidId(message.MessageId()) || !IsValidId(message.Sender()) || !IsValidId(message.Recipient())
+		|| !IsValidText(message.Type(), 128) || message.Payload().size() > m_limits.maximumMessagePayloadBytes
+		|| message.HopCount() > m_limits.maximumHopCount) return { EHarnessBrokerStatus::InvalidRequest };
+	if (message.Deadline() != std::chrono::steady_clock::time_point{} && message.Deadline() <= std::chrono::steady_clock::now()) {
 		return { EHarnessBrokerStatus::DeadlineExceeded };
 	}
-	const auto payloadDigest = ComputePayloadDigest(message.payload);
+	const auto payloadDigest = ComputePayloadDigest(message.Payload());
 	if (!payloadDigest) return { EHarnessBrokerStatus::ResourceExhausted };
-	const auto sender = m_endpoints.find(message.sender);
-	const auto recipient = m_endpoints.find(message.recipient);
-	if (sender == m_endpoints.end() || recipient == m_endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
+	const auto sender = m_session->endpoints.find(message.Sender());
+	const auto recipient = m_session->endpoints.find(message.Recipient());
+	if (sender == m_session->endpoints.end() || recipient == m_session->endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
 	if (!IsValidAuthority(authority) || sender->second.authority != authority) {
 		return { EHarnessBrokerStatus::AccessDenied };
 	}
-	if (!HasGrant(sender->second.registration.grants, EHarnessGrant::Message)
-		|| !HasGrant(recipient->second.registration.grants, EHarnessGrant::Message)) return { EHarnessBrokerStatus::AccessDenied };
-	const auto existing = m_messageRecords.find(message.messageId);
-	if (existing != m_messageRecords.end()) {
+	if (!HasGrant(sender->second.registration.Grants(), EHarnessGrant::Message)
+		|| !HasGrant(recipient->second.registration.Grants(), EHarnessGrant::Message)) return { EHarnessBrokerStatus::AccessDenied };
+	const auto existing = m_session->messageRecords.find(message.MessageId());
+	if (existing != m_session->messageRecords.end()) {
 		return { MatchesDedupeRecord(existing->second, message, *payloadDigest)
 			? EHarnessBrokerStatus::Duplicate : EHarnessBrokerStatus::Conflict };
 	}
-	if (recipient->second.queued.size() >= recipient->second.registration.maximumQueue
-		|| message.payload.size() > m_limits.maximumQueuedMessageBytesPerEndpoint
-		|| recipient->second.queuedBytes > m_limits.maximumQueuedMessageBytesPerEndpoint - message.payload.size()) return { EHarnessBrokerStatus::ResourceExhausted };
-	if (!EnsureDedupeCapacityLocked()) return { EHarnessBrokerStatus::ResourceExhausted };
-	recipient->second.queued.push_back({ message, 1 });
-	recipient->second.queuedBytes += message.payload.size();
-	m_messageRecords.emplace(message.messageId, MessageDedupeRecord{
-		message.sender, message.recipient, message.runId, message.replyTo,
-		message.hopCount, message.type, message.deadline, message.payload.size(),
-		*payloadDigest, MessageDedupeState::Pending });
-	m_dedupeOrder.push_back(message.messageId);
-	m_condition.notify_all();
+	if (recipient->second.queued.size() >= recipient->second.registration.MaximumQueue()
+		|| message.Payload().size() > m_limits.maximumQueuedMessageBytesPerEndpoint
+		|| recipient->second.queuedBytes > m_limits.maximumQueuedMessageBytesPerEndpoint - message.Payload().size()) return { EHarnessBrokerStatus::ResourceExhausted };
+	if (!EnqueueLocked(recipient->second, message, *payloadDigest)) return { EHarnessBrokerStatus::ResourceExhausted };
+	m_session->condition.notify_all();
 	return { EHarnessBrokerStatus::Accepted };
 }
 
@@ -266,132 +350,141 @@ HarnessBrokerResult CHarnessBridgeBroker::ReceiveMessages(const HarnessEndpointI
 	const std::size_t maximumMessages, const std::chrono::steady_clock::time_point deadline,
 	const HarnessBridgeTargetDescriptor& authority)
 {
-	std::unique_lock lock(m_mutex);
+	std::unique_lock lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
 	if (!IsValidId(recipient) || maximumMessages == 0) return { EHarnessBrokerStatus::InvalidRequest };
 	const auto end = (deadline == std::chrono::steady_clock::time_point{}) ? std::chrono::steady_clock::now() : deadline;
+	const auto revision = m_session->stopRevision;
 	const auto ready = [&] {
-		const auto it = m_endpoints.find(recipient);
-		return m_state != EHarnessBrokerState::Running || (it != m_endpoints.end()
+		const auto it = m_session->endpoints.find(recipient);
+		return revision != m_session->stopRevision || m_session->state != EHarnessBrokerState::Running || (it != m_session->endpoints.end()
 			&& (!it->second.inflight.empty() || !it->second.queued.empty()));
 	};
-	if (!ready() && deadline != std::chrono::steady_clock::time_point{} && !m_condition.wait_until(lock, end, ready)) {
+	if (!ready() && deadline != std::chrono::steady_clock::time_point{} && !m_session->condition.wait_until(lock, end, ready)) {
 		return { EHarnessBrokerStatus::DeadlineExceeded };
 	}
-	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
-	const auto it = m_endpoints.find(recipient);
-	if (it == m_endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
+	if (!IsRunningLocked() || revision != m_session->stopRevision) return { EHarnessBrokerStatus::BrokerStopping };
+	const auto it = m_session->endpoints.find(recipient);
+	if (it == m_session->endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
 	if (!IsValidAuthority(authority) || it->second.authority != authority) {
 		return { EHarnessBrokerStatus::AccessDenied };
 	}
-	if (!HasGrant(it->second.registration.grants, EHarnessGrant::Message)) return { EHarnessBrokerStatus::AccessDenied };
-	HarnessBrokerResult result;
-	for (const auto& messageId : it->second.inflightOrder) {
-		if (result.messages.size() >= maximumMessages) break;
-		const auto inflight = it->second.inflight.find(messageId);
-		if (inflight == it->second.inflight.end()) continue;
-		if (inflight->second.deliveryAttempt != (std::numeric_limits<std::uint64_t>::max)()) {
-			++inflight->second.deliveryAttempt;
-		}
-		result.messages.push_back(inflight->second);
-	}
-	const auto remaining = maximumMessages - result.messages.size();
-	const auto availableInflight = m_limits.maximumInflightMessagesPerEndpoint - it->second.inflight.size();
-	const auto count = (std::min)({ remaining, availableInflight, it->second.queued.size() });
+	if (!HasGrant(it->second.registration.Grants(), EHarnessGrant::Message)) return { EHarnessBrokerStatus::AccessDenied };
+	auto& endpoint = it->second;
+	const auto repeated = (std::min)(maximumMessages, endpoint.inflight.size());
+	const auto remaining = maximumMessages - repeated;
+	const auto available = m_limits.maximumInflightMessagesPerEndpoint - endpoint.inflight.size();
+	const auto count = (std::min)({ remaining, available, endpoint.queued.size() });
 	std::size_t incomingBytes = 0;
-	for (std::size_t index = 0; index < count; ++index) {
-		const auto& delivery = it->second.queued[index];
-		if (incomingBytes > m_limits.maximumQueuedMessageBytesPerEndpoint - delivery.message.payload.size()) return { EHarnessBrokerStatus::ResourceExhausted };
-		incomingBytes += delivery.message.payload.size();
+	auto after = endpoint.queued.begin();
+	for (std::size_t index = 0; index < count; ++index, ++after) {
+		const auto bytes = after->Message().Payload().size();
+		if (incomingBytes > m_limits.maximumQueuedMessageBytesPerEndpoint - bytes) {
+			return { EHarnessBrokerStatus::ResourceExhausted };
+		}
+		incomingBytes += bytes;
 	}
-	if (it->second.inflightBytes > m_limits.maximumQueuedMessageBytesPerEndpoint - incomingBytes) {
+	if (endpoint.inflightBytes > m_limits.maximumQueuedMessageBytesPerEndpoint - incomingBytes) {
 		return { EHarnessBrokerStatus::ResourceExhausted };
 	}
-	for (std::size_t index = 0; index < count; ++index) {
-		auto delivery = std::move(it->second.queued.front());
-		it->second.queued.pop_front();
-		it->second.queuedBytes -= delivery.message.payload.size();
-		it->second.inflightBytes += delivery.message.payload.size();
-		it->second.inflight.emplace(delivery.message.messageId, delivery);
-		it->second.inflightOrder.push_back(delivery.message.messageId);
-		const auto record = m_messageRecords.find(delivery.message.messageId);
-		if (record != m_messageRecords.end()) record->second.state = MessageDedupeState::Inflight;
-		result.messages.push_back(std::move(delivery));
+
+	// Construct the entire response before committing delivery attempts. The
+	// subsequent list transfer keeps order and cannot lose a message to a
+	// failed allocation between removing it and recording it as in flight.
+	std::vector<HarnessMessageDelivery> deliveries;
+	deliveries.reserve(repeated + count);
+	std::copy_n(endpoint.inflight.begin(), repeated, std::back_inserter(deliveries));
+	std::copy(endpoint.queued.begin(), after, std::back_inserter(deliveries));
+	auto previous = endpoint.inflight.begin();
+	for (std::size_t index = 0; index < repeated; ++index, ++previous) {
+		previous->RecordRedelivery();
+		deliveries[index].RecordRedelivery();
 	}
-	result.status = EHarnessBrokerStatus::Succeeded;
-	return result;
+	for (auto next = endpoint.queued.begin(); next != after; ++next) {
+		const auto record = m_session->messageRecords.find(next->Message().MessageId());
+		if (record != m_session->messageRecords.end()) record->second.state = MessageDedupeState::Inflight;
+	}
+	endpoint.inflight.splice(endpoint.inflight.end(), endpoint.queued, endpoint.queued.begin(), after);
+	endpoint.queuedBytes -= incomingBytes;
+	endpoint.inflightBytes += incomingBytes;
+	return { EHarnessBrokerStatus::Succeeded, std::move(deliveries), {} };
 }
 
 HarnessBrokerResult CHarnessBridgeBroker::AcknowledgeMessage(const HarnessEndpointId& recipient,
 	const HarnessMessageId& messageId, const HarnessBridgeTargetDescriptor& authority)
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
-	const auto endpoint = m_endpoints.find(recipient);
-	if (endpoint == m_endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
+	const auto endpoint = m_session->endpoints.find(recipient);
+	if (endpoint == m_session->endpoints.end()) return { EHarnessBrokerStatus::UnknownEndpoint };
 	if (!IsValidAuthority(authority) || endpoint->second.authority != authority) {
 		return { EHarnessBrokerStatus::AccessDenied };
 	}
-	if (!HasGrant(endpoint->second.registration.grants, EHarnessGrant::Message)) return { EHarnessBrokerStatus::AccessDenied };
-	const auto record = m_messageRecords.find(messageId);
-	if (record != m_messageRecords.end() && record->second.recipient != recipient) {
+	if (!HasGrant(endpoint->second.registration.Grants(), EHarnessGrant::Message)) return { EHarnessBrokerStatus::AccessDenied };
+	const auto record = m_session->messageRecords.find(messageId);
+	if (record != m_session->messageRecords.end() && record->second.recipient != recipient) {
 		return { EHarnessBrokerStatus::AccessDenied };
 	}
-	if (record != m_messageRecords.end() && record->second.state == MessageDedupeState::Acknowledged) {
+	if (record != m_session->messageRecords.end() && record->second.state == MessageDedupeState::Acknowledged) {
 		return { EHarnessBrokerStatus::Succeeded };
 	}
-	const auto inflight = endpoint->second.inflight.find(messageId);
-	if (inflight == endpoint->second.inflight.end()) return { EHarnessBrokerStatus::UnknownMessage };
-	endpoint->second.inflightBytes -= inflight->second.message.payload.size();
-	endpoint->second.inflight.erase(inflight);
-	const auto order = std::find(endpoint->second.inflightOrder.begin(),
-		endpoint->second.inflightOrder.end(), messageId);
-	if (order != endpoint->second.inflightOrder.end()) endpoint->second.inflightOrder.erase(order);
-	if (record != m_messageRecords.end()) record->second.state = MessageDedupeState::Acknowledged;
+	auto& pending = endpoint->second.inflight;
+	const auto inflight = std::find_if(pending.begin(), pending.end(), [&](const auto& delivery) {
+		return delivery.Message().MessageId() == messageId;
+	});
+	if (inflight == pending.end()) return { EHarnessBrokerStatus::UnknownMessage };
+	endpoint->second.inflightBytes -= inflight->Message().Payload().size();
+	pending.erase(inflight);
+	if (record != m_session->messageRecords.end()) record->second.state = MessageDedupeState::Acknowledged;
 	return { EHarnessBrokerStatus::Succeeded };
 }
 
 HarnessBrokerResult CHarnessBridgeBroker::PublishRunResult(const HarnessRunResult& result)
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
-	if (!IsValidId(result.runId)) return { EHarnessBrokerStatus::InvalidRequest };
-	const auto existing = m_runs.find(result.runId);
-	if (existing != m_runs.end() && existing->second) return { EHarnessBrokerStatus::AlreadyTerminal };
-	if (existing == m_runs.end() && m_runs.size() >= m_limits.maximumRuns) return { EHarnessBrokerStatus::ResourceExhausted };
-	if (existing == m_runs.end()) m_runs.emplace(result.runId, result);
+	if (!IsValidId(result.RunId())) return { EHarnessBrokerStatus::InvalidRequest };
+	const auto existing = m_session->runs.find(result.RunId());
+	if (existing != m_session->runs.end() && existing->second) return { EHarnessBrokerStatus::AlreadyTerminal };
+	if (existing == m_session->runs.end() && m_session->runs.size() >= m_limits.maximumRuns) return { EHarnessBrokerStatus::ResourceExhausted };
+	if (existing == m_session->runs.end()) m_session->runs.emplace(result.RunId(), result);
 	else existing->second = result;
-	m_condition.notify_all();
+	m_session->condition.notify_all();
 	return { EHarnessBrokerStatus::Accepted, {}, result };
 }
 
 HarnessBrokerResult CHarnessBridgeBroker::BeginRun(const HarnessRunId& run)
 {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_session->mutex);
 	if (!IsRunningLocked()) return { EHarnessBrokerStatus::BrokerStopping };
 	if (!IsValidId(run)) return { EHarnessBrokerStatus::InvalidRequest };
-	if (m_runs.find(run) != m_runs.end()) return { EHarnessBrokerStatus::Duplicate };
-	if (m_runs.size() >= m_limits.maximumRuns) return { EHarnessBrokerStatus::ResourceExhausted };
-	m_runs.emplace(run, std::nullopt);
+	if (m_session->runs.find(run) != m_session->runs.end()) return { EHarnessBrokerStatus::Duplicate };
+	if (m_session->runs.size() >= m_limits.maximumRuns) return { EHarnessBrokerStatus::ResourceExhausted };
+	m_session->runs.emplace(run, std::nullopt);
 	return { EHarnessBrokerStatus::Accepted };
 }
 
 HarnessBrokerResult CHarnessBridgeBroker::WaitRun(const HarnessRunId& run,
 	const std::chrono::steady_clock::time_point deadline) const
 {
-	std::unique_lock lock(m_mutex);
+	std::unique_lock lock(m_session->mutex);
 	if (!IsValidId(run)) return { EHarnessBrokerStatus::InvalidRequest };
+	const auto revision = m_session->stopRevision;
 	const auto ready = [&] {
-		const auto it = m_runs.find(run);
-		return (it != m_runs.end() && it->second.has_value()) || m_state != EHarnessBrokerState::Running;
+		const auto it = m_session->runs.find(run);
+		return (it != m_session->runs.end() && it->second.has_value())
+			|| revision != m_session->stopRevision || m_session->state != EHarnessBrokerState::Running;
 	};
 	if (!ready()) {
-		if (deadline == std::chrono::steady_clock::time_point{} || !m_condition.wait_until(lock, deadline, ready)) {
+		if (deadline == std::chrono::steady_clock::time_point{} || !m_session->condition.wait_until(lock, deadline, ready)) {
 			return { EHarnessBrokerStatus::DeadlineExceeded };
 		}
 	}
-	const auto it = m_runs.find(run);
-	if (it == m_runs.end() || !it->second) return { m_state == EHarnessBrokerState::Running ? EHarnessBrokerStatus::UnknownRun : EHarnessBrokerStatus::BrokerStopping };
+	const auto it = m_session->runs.find(run);
+	if (it == m_session->runs.end() || !it->second) {
+		return { revision == m_session->stopRevision && IsRunningLocked()
+			? EHarnessBrokerStatus::UnknownRun : EHarnessBrokerStatus::BrokerStopping };
+	}
 	return { EHarnessBrokerStatus::Succeeded, {}, it->second };
 }
 

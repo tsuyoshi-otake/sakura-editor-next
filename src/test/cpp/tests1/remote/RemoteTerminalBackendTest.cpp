@@ -36,18 +36,17 @@ RemoteSessionSnapshot BoundProject()
 	snapshot.sessionId = L"first-session";
 	snapshot.options = { RemoteKind::Wsl, L"Ubuntu", L"/work" };
 	snapshot.canonicalPath = snapshot.options.workspace;
-	snapshot.hello = { { L"user", std::wstring(L"account") }, { L"uid", std::int64_t{ 1000 } },
-		{ L"machineId", std::wstring(64, L'a') } };
-	snapshot.folder = { { L"path", snapshot.canonicalPath }, { L"device", std::int64_t{ 1 } },
-		{ L"inode", std::int64_t{ 12 } } };
+	using Json = remote::RemoteObject::mapped_type;
+	snapshot.hello = { { L"user", Json(std::wstring(L"account")) }, { L"uid", Json(std::int64_t{ 1000 }) },
+		{ L"machineId", Json(std::wstring(64, L'a')) } };
+	snapshot.folder = { { L"path", Json(snapshot.canonicalPath) }, { L"device", Json(std::int64_t{ 1 }) },
+		{ L"inode", Json(std::int64_t{ 12 }) } };
 	return snapshot;
 }
 
 TerminalLaunchOptions LinuxOptions()
 {
-	TerminalLaunchOptions launch;
-	launch.executablePath = L"/bin/bash";
-	launch.initialSize = { 80, 24 };
+	TerminalLaunchOptions launch{ L"/bin/bash", {}, {}, { 80, 24 } };
 	return launch;
 }
 
@@ -60,20 +59,20 @@ bool WaitRunning(const RemoteTerminalStatus& status, std::chrono::seconds timeou
 }
 
 struct Scenario {
-	bool changedRoot = false;
-	bool loseAck = false;
-	bool invalidOutput = false;
-	bool signalled = false;
-	bool supportsTasks = true;
-	bool rejectTask = false;
-	bool loseTaskAck = false;
-	std::string taskRequest;
-	std::atomic_uint taskLaunches = 0;
-	std::atomic_bool pauseStartup = false;
-	std::atomic_uint launches = 0;
-	std::atomic_uint inputOffers = 0;
-	std::atomic_uint closed = 0;
-	std::atomic_bool resized = false;
+	bool changedRoot{};
+	bool loseAck{};
+	bool invalidOutput{};
+	bool signalled{};
+	bool supportsTasks{ true };
+	bool rejectTask{};
+	bool loseTaskAck{};
+	std::string taskRequest{};
+	std::atomic_uint taskLaunches{};
+	std::atomic_bool pauseStartup{};
+	std::atomic_uint launches{};
+	std::atomic_uint inputOffers{};
+	std::atomic_uint closed{};
+	std::atomic_bool resized{};
 };
 
 class Channel final : public IRemoteTransport {
@@ -143,9 +142,9 @@ private:
 };
 
 struct Harness {
-	std::shared_ptr<Scenario> test = std::make_shared<Scenario>();
-	std::shared_ptr<RemoteTerminalStatus> status = std::make_shared<RemoteTerminalStatus>();
-	std::unique_ptr<ITerminalBackend> backend;
+	const std::shared_ptr<Scenario> test = std::make_shared<Scenario>();
+	const std::shared_ptr<RemoteTerminalStatus> status = std::make_shared<RemoteTerminalStatus>();
+	std::unique_ptr<ITerminalBackend> backend{};
 
 	explicit Harness(decltype(&CreateRemoteTerminalBackend) create = CreateRemoteTerminalBackend)
 		: backend(create(BoundProject(), status, [scenario = test] { return std::make_unique<Channel>(scenario); })) {}
@@ -156,8 +155,8 @@ constexpr std::array<std::uint8_t, 3> kBytes{ 0, 0xff, 3 };
 TerminalLaunchOptions TaskOptions()
 {
 	auto launch = LinuxOptions();
-	launch.executablePath = L"./bin/test";
-	launch.workingDirectory = L"/work/sub dir";
+	launch.SetCommand(L"./bin/test", launch.Arguments());
+	launch.SetContext(L"/work/sub dir", launch.InitialSize());
 	return launch;
 }
 
@@ -166,9 +165,9 @@ TEST(RemoteTerminalBackendTest, TaskUsesOneTypedExecAndDisablesFileTransfer)
 	Harness h(CreateRemoteTaskBackend);
 	ASSERT_TRUE(h.backend);
 	auto launch = TaskOptions();
-	launch.arguments = { L"", L"$HOME;* ' \"\\\n\t", L"\u65e5" };
-	launch.environmentOverrides = { { L"Path", L"quoted \"value\"" }, { L"PATH", L"/bin" },
-		{ L"empty", L"" }, { L"delete", std::nullopt } };
+	launch.SetCommand(launch.ExecutablePath(), { L"", L"$HOME;* ' \"\\\n\t", L"\u65e5" });
+	launch.ReplaceEnvironment({ { L"Path", L"quoted \"value\"" }, { L"PATH", L"/bin" },
+		{ L"empty", L"" }, { L"delete", std::nullopt } });
 	EXPECT_TRUE(IsValidRemoteTaskLaunch(launch, L"/work"));
 	EXPECT_TRUE(IsValidRemoteTaskLaunch(launch, L"/"));
 	EXPECT_FALSE(IsValidRemoteTaskLaunch(launch, L""));
@@ -189,13 +188,13 @@ TEST(RemoteTerminalBackendTest, TaskUsesOneTypedExecAndDisablesFileTransfer)
 	EXPECT_EQ(0U, h.test->launches.load());
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(h.test->taskRequest);
 	ASSERT_TRUE(parsed.Succeeded());
-	const auto& object = std::get<RemoteObject>(parsed.value->Value());
+	const auto& object = std::get<RemoteObject>(parsed.Document()->Value());
 	const auto& params = std::get<RemoteObject>(object.at(L"params").Value());
 	ASSERT_EQ(6U, params.size());
 	EXPECT_EQ(24, std::get<std::int64_t>(params.at(L"rows").Value()));
 	EXPECT_EQ(80, std::get<std::int64_t>(params.at(L"columns").Value()));
-	EXPECT_EQ(launch.executablePath, std::get<std::wstring>(params.at(L"executable").Value()));
-	EXPECT_EQ(launch.workingDirectory, std::get<std::wstring>(params.at(L"cwd").Value()));
+	EXPECT_EQ(launch.ExecutablePath(), std::get<std::wstring>(params.at(L"executable").Value()));
+	EXPECT_EQ(launch.WorkingDirectory(), std::get<std::wstring>(params.at(L"cwd").Value()));
 	EXPECT_EQ(LR"(["","$HOME;* ' \"\\\u000a\u0009",")" L"\u65e5\"]",
 		std::get<std::wstring>(params.at(L"arguments").Value()));
 	constexpr auto expectedEnvironment = LR"({"Path":"quoted \"value\"","PATH":"/bin","empty":"","delete":null})";
@@ -209,8 +208,8 @@ TEST(RemoteTerminalBackendTest, TaskPreservesSignalAndExplicitShellArguments)
 	h.test->signalled = true;
 	ASSERT_TRUE(h.backend);
 	auto launch = LinuxOptions();
-	launch.workingDirectory = L"/work";
-	launch.arguments = { L"-c", L"printf '%s' 'literal text'" };
+	launch.SetContext(L"/work", launch.InitialSize());
+	launch.SetCommand(launch.ExecutablePath(), { L"-c", L"printf '%s' 'literal text'" });
 	ASSERT_TRUE(h.backend->Start(launch).succeeded);
 	ASSERT_TRUE(WaitRunning(*h.status));
 	EXPECT_EQ(TerminalBackendWriteStatus::Completed, h.backend->WriteInput(kBytes).status);
@@ -239,41 +238,41 @@ TEST(RemoteTerminalBackendTest, TaskRejectsInvalidPathsHarnessAndUnboundedInputB
 	};
 	auto launch = TaskOptions();
 	for (const auto cwd : { L"", L".", L"C:\\work", L"/Work", L"/work2", L"/work/..", L"/work//sub" }) {
-		launch.workingDirectory = cwd;
+		launch.SetContext(cwd, launch.InitialSize());
 		reject(launch);
 	}
 	launch = TaskOptions();
 	for (const auto exe : { L"", L"C:\\cmd.exe", L"../test", L"././test", L"/bin//test", L"//bin/test", L"x\n" }) {
-		launch.executablePath = exe;
+		launch.SetCommand(exe, launch.Arguments());
 		reject(launch);
 	}
 	launch = TaskOptions();
-	launch.prependPathDirectories = { L"C:\\harness" };
+	launch.PrependChildPath(L"C:\\harness");
 	reject(launch);
 	launch = TaskOptions();
 	for (const auto key : { L"", L"1", L"A=B", L"x-y", L"Sakura_test", L"harness_path", L"WSLENV", L"wsl_interop" }) {
-		launch.environmentOverrides = { { key, L"value" } };
+		launch.ReplaceEnvironment({ { key, L"value" } });
 		reject(launch);
 	}
-	launch.environmentOverrides = { { L"var", L"" }, { L"var", std::nullopt } };
+	launch.ReplaceEnvironment({ { L"var", L"" }, { L"var", std::nullopt } });
 	reject(launch);
-	launch.executablePath = L"make";
-	launch.environmentOverrides = { { L"PATH", std::nullopt } };
+	launch.SetCommand(L"make", launch.Arguments());
+	launch.ReplaceEnvironment({ { L"PATH", std::nullopt } });
 	reject(launch);
 	launch = TaskOptions();
-	launch.arguments = { std::wstring(L"x\0y", 3) };
+	launch.SetCommand(launch.ExecutablePath(), { std::wstring(L"x\0y", 3) });
 	reject(launch);
-	launch.arguments = { std::wstring(1, static_cast<wchar_t>(0xd800)) };
+	launch.SetCommand(launch.ExecutablePath(), { std::wstring(1, static_cast<wchar_t>(0xd800)) });
 	reject(launch);
-	launch.arguments = { std::wstring(11000, L'\u65e5') };
+	launch.SetCommand(launch.ExecutablePath(), { std::wstring(11000, L'\u65e5') });
 	reject(launch);
-	launch.arguments.assign(257, L"");
+	launch.SetCommand(launch.ExecutablePath(), std::vector<std::wstring>(257, L""));
 	reject(launch);
-	launch.arguments.assign(4, std::wstring(32768, L'x'));
+	launch.SetCommand(launch.ExecutablePath(), std::vector<std::wstring>(4, std::wstring(32768, L'x')));
 	reject(launch);
-	launch.arguments.clear();
+	launch.SetCommand(launch.ExecutablePath(), {});
 	for (int i = 0; i < 257; ++i)
-		launch.environmentOverrides.push_back({ L"key" + std::to_wstring(i), L"" });
+		launch.OverrideEnvironment({ L"key" + std::to_wstring(i), L"" });
 	reject(launch);
 	h.backend->Close();
 	EXPECT_EQ(0U, h.test->taskLaunches.load());
@@ -290,7 +289,7 @@ TEST(RemoteTerminalBackendTest, TaskFailsClosedOnMismatchMissingCapabilityOrUnco
 		h.test->rejectTask = reason == ERROR_OPEN_FAILED;
 		h.test->loseTaskAck = reason == ERROR_CONNECTION_ABORTED;
 		auto launch = TaskOptions();
-		launch.executablePath = L"make";
+		launch.SetCommand(L"make", launch.Arguments());
 		ASSERT_TRUE(h.backend->Start(launch).succeeded);
 		const auto exit = h.backend->WaitForExit(3s);
 		ASSERT_EQ(TerminalBackendExitStatus::Failed, exit.status);
@@ -338,16 +337,16 @@ TEST(RemoteTerminalBackendTest, RejectsUnboundProjectsAndLocalLaunchFieldsWithou
 	Harness h;
 	ASSERT_TRUE(h.backend);
 	auto launch = LinuxOptions();
-	launch.workingDirectory = L"C:\\workspace";
+	launch.SetContext(L"C:\\workspace", launch.InitialSize());
 	EXPECT_FALSE(h.backend->Start(launch).succeeded);
 	launch = LinuxOptions();
-	launch.arguments.emplace_back(L"-c");
+	launch.SetCommand(launch.ExecutablePath(), { L"-c" });
 	EXPECT_FALSE(h.backend->Start(launch).succeeded);
 	launch = LinuxOptions();
-	launch.environmentOverrides.push_back({ L"PATH", L"C:\\bin" });
+	launch.OverrideEnvironment({ L"PATH", L"C:\\bin" });
 	EXPECT_FALSE(h.backend->Start(launch).succeeded);
 	launch = LinuxOptions();
-	launch.executablePath = L"cmd.exe";
+	launch.SetCommand(L"cmd.exe", launch.Arguments());
 	EXPECT_FALSE(h.backend->Start(launch).succeeded);
 	EXPECT_EQ(0U, h.test->launches.load());
 	EXPECT_FALSE(h.backend->GetProcessIdentity());

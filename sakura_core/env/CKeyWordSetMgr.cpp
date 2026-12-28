@@ -18,7 +18,9 @@
 */
 #include "StdAfx.h"
 #include "CKeyWordSetMgr.h"
+#include <cstdlib>
 #include <limits>
+#include <type_traits>
 #include "basis/CMyString.h"
 
 //! 1ブロック当たりのキーワード数
@@ -34,15 +36,7 @@ inline int GetAlignmentSize( int nSize )
 	@note CKeyWordSetMgrは共有メモリ構造体に埋め込まれているため，
 	そのままではコンストラクタが動かないことに注意．
 */
-CKeyWordSetMgr::CKeyWordSetMgr( void )
-{
-	m_nCurrentKeyWordSetIdx = 0;
-	m_nKeyWordSetNum = 0;
-	m_nStartIdx[0] = 0;
-	m_nStartIdx[1] = 0;
-	m_nStartIdx[MAX_SETNUM] = 0;
-	return;
-}
+CKeyWordSetMgr::CKeyWordSetMgr() = default;
 
 /*!
 	@brief 全キーワードセットの削除と初期化
@@ -85,8 +79,7 @@ bool CKeyWordSetMgr::AddKeyWordSet(
 		--m_nKeyWordSetNum;	//	キーワードセットの追加をキャンセルする
 		return false;
 	}
-	wcsncpy( m_szSetNameArr[nIdx], pszSetName, _countof(m_szSetNameArr[nIdx]) - 1 );
-	m_szSetNameArr[nIdx][_countof(m_szSetNameArr[nIdx]) - 1] = L'\0';
+	auto_strcpy_s(m_szSetNameArr[nIdx], pszSetName);
 	m_bKEYWORDCASEArr[nIdx] = bKEYWORDCASE;
 	m_nKeyWordNumArr[nIdx] = 0;
 	m_IsSorted[nIdx] = 0;	//MIK 2000.12.01 binary search
@@ -130,9 +123,9 @@ bool CKeyWordSetMgr::DelKeyWordSet( int nIdx )
 
 	@param nIdx [in] セット番号 0～キーワードセット数-1
 */
-const wchar_t* CKeyWordSetMgr::GetTypeName( int nIdx )
+const wchar_t* CKeyWordSetMgr::GetTypeName(int nIdx) const
 {
-	if( nIdx < 0 || m_nKeyWordSetNum <= nIdx ){
+	if (nIdx < 0 || nIdx >= m_nKeyWordSetNum || nIdx >= MAX_SETNUM) {
 		return nullptr;
 	}
 	return m_szSetNameArr[nIdx];
@@ -147,8 +140,7 @@ const wchar_t* CKeyWordSetMgr::SetTypeName( int nIdx, const wchar_t* name )
 	if( nullptr == name || nIdx < 0 || m_nKeyWordSetNum <= nIdx ){
 		return nullptr;
 	}
-	wcsncpy( m_szSetNameArr[nIdx], name, MAX_SETNAMELEN );
-	m_szSetNameArr[nIdx][MAX_SETNAMELEN] = L'\0';
+	auto_strcpy_s(m_szSetNameArr[nIdx], name);
 	return m_szSetNameArr[nIdx];
 }
 
@@ -161,53 +153,34 @@ int CKeyWordSetMgr::GetKeyWordNum( int nIdx )
 	return m_nKeyWordNumArr[nIdx];
 }
 
-/*! ｎ番目のセットのｍ番目のキーワードを返す
-
-	@param nIdx [in] キーワードセット番号
-	@param nIdx2 [in] キーワード番号
-*/
-const wchar_t* CKeyWordSetMgr::GetKeyWord( int nIdx, LPARAM lParam )
+// Check the full signed item index before narrowing it to an offset in the
+// shared array. A stale list entry must never wrap to another keyword.
+int CKeyWordSetMgr::KeyWordOffset(int set, std::ptrdiff_t index) const noexcept
 {
-	if( nIdx < 0 || m_nKeyWordSetNum <= nIdx ){
-		return nullptr;
-	}
-	auto nIdx2 = int(lParam);
-	if( nIdx2 < 0 || m_nKeyWordNumArr[nIdx] <= nIdx2 ){
-		return nullptr;
-	}
-	return m_szKeyWordArr[m_nStartIdx[nIdx] + nIdx2];
+	if (set < 0 || set >= m_nKeyWordSetNum || set >= MAX_SETNUM) return -1;
+	if (index < 0 || index >= m_nKeyWordNumArr[set]) return -1;
+	const int start = m_nStartIdx[set];
+	if (start < 0 || start >= MAX_KEYWORDNUM || m_nKeyWordNumArr[set] > MAX_KEYWORDNUM - start) return -1;
+	return start + static_cast<int>(index);
 }
 
-//! ｎ番目のセットのｍ番目のキーワードを編集
-const wchar_t* CKeyWordSetMgr::UpdateKeyWord(
-	int				nIdx,		//!< [in] キーワードセット番号
-	LPARAM			lParam,		//!< [in] キーワード番号
-	const WCHAR*	pszKeyWord	//!< [in] 設定するキーワード
-)
+const wchar_t* CKeyWordSetMgr::GetKeyWord(int set, std::ptrdiff_t index) const noexcept
 {
-	int i;
-	if( nIdx < 0 || m_nKeyWordSetNum <= nIdx ){
-		return nullptr;
+	const int offset = KeyWordOffset(set, index);
+	return offset < 0 ? nullptr : m_szKeyWordArr[offset];
+}
+
+const wchar_t* CKeyWordSetMgr::UpdateKeyWord(int set, std::ptrdiff_t index, const wchar_t* keyword)
+{
+	const int offset = KeyWordOffset(set, index);
+	if (offset < 0 || !keyword || !*keyword) return nullptr;
+	const int end = m_nStartIdx[set] + m_nKeyWordNumArr[set];
+	for (int i = m_nStartIdx[set]; i < end; ++i) {
+		if (wcscmp(m_szKeyWordArr[i], keyword) == 0) return nullptr;
 	}
-	auto nIdx2 = int(lParam);
-	if( nIdx2 < 0 || m_nKeyWordNumArr[nIdx] <= nIdx2 ){
-		return nullptr;
-	}
-	/* 0バイトの長さのキーワードは編集しない */
-	if( pszKeyWord[0] == L'\0' ){
-		return nullptr;
-	}
-	/* 重複したキーワードは編集しない */
-	for( i = m_nStartIdx[nIdx]; i < m_nStartIdx[nIdx] + m_nKeyWordNumArr[nIdx]; ++i ){
-		if( 0 == wcscmp( m_szKeyWordArr[i], pszKeyWord ) ){
-			return nullptr;
-		}
-	}
-	m_IsSorted[nIdx] = 0;	//MIK 2000.12.01 binary search
-	wchar_t* p = m_szKeyWordArr[m_nStartIdx[nIdx] + nIdx2];
-	wcsncpy( p, pszKeyWord, MAX_KEYWORDLEN );
-	p[MAX_KEYWORDLEN] = L'\0';
-	return p;
+	m_IsSorted[set] = 0;
+	auto_strcpy_s(m_szKeyWordArr[offset], MAX_KEYWORDLEN + 1, keyword);
+	return m_szKeyWordArr[offset];
 }
 
 /*! ｎ番目のセットにキーワードを追加
@@ -222,7 +195,7 @@ const wchar_t* CKeyWordSetMgr::UpdateKeyWord(
 int CKeyWordSetMgr::AddKeyWord( int nIdx, const wchar_t* pszKeyWord )
 {
 	int  i;
-	if( m_nKeyWordSetNum <= nIdx ){
+	if( nIdx < 0 || m_nKeyWordSetNum <= nIdx || nIdx >= MAX_SETNUM ){
 		return 1;
 	}
 // 2004.07.29 Moca
@@ -234,7 +207,7 @@ int CKeyWordSetMgr::AddKeyWord( int nIdx, const wchar_t* pszKeyWord )
 //	}
 
 	/* 0バイトの長さのキーワードは登録しない */
-	if( pszKeyWord[0] == L'\0' ){
+	if( !pszKeyWord || pszKeyWord[0] == L'\0' ){
 		return 3;
 	}
 	/* 重複したキーワードは登録しない */
@@ -255,39 +228,19 @@ int CKeyWordSetMgr::AddKeyWord( int nIdx, const wchar_t* pszKeyWord )
 	return 0;
 }
 
-/*! ｎ番目のセットのｍ番目のキーワードを削除
-
-	@param nIdx [in] キーワードセット番号
-	@param nIdx2 [in] キーワード番号
-*/
-int CKeyWordSetMgr::DelKeyWord( int nIdx, LPARAM lParam )
+int CKeyWordSetMgr::DelKeyWord(int set, std::ptrdiff_t index)
 {
-	if( nIdx < 0 || m_nKeyWordSetNum <= nIdx ){
-		return 1;
+	if (set < 0 || set >= m_nKeyWordSetNum || set >= MAX_SETNUM) return 1;
+	const int offset = KeyWordOffset(set, index);
+	if (offset < 0) return 2;
+	const auto removedLength = wcslen(m_szKeyWordArr[offset]);
+	const int last = m_nStartIdx[set] + m_nKeyWordNumArr[set] - 1;
+	for (int i = offset; i < last; ++i) {
+		wcscpy(m_szKeyWordArr[i], m_szKeyWordArr[i + 1]);
 	}
-	auto nIdx2 = int(lParam);
-	if( nIdx2 < 0 ||  m_nKeyWordNumArr[nIdx] <= nIdx2 ){
-		return 2;
-	}
-	if( 0 >= m_nKeyWordNumArr[nIdx]	){
-		return 3;	//	登録数が0なら上の条件で引っかかるのでここには来ない？
-	}
-	size_t nDelKeywordLen = wcslen( m_szKeyWordArr[m_nStartIdx[nIdx] + nIdx2] );
-	int  i;
-	int  endPos = m_nStartIdx[nIdx] + m_nKeyWordNumArr[nIdx] - 1;
-	for( i = m_nStartIdx[nIdx] + nIdx2; i < endPos; ++i ){
-		wcscpy( m_szKeyWordArr[i], m_szKeyWordArr[i + 1] );
-	}
-	m_nKeyWordNumArr[nIdx]--;
-
 	// 2005.01.26 Moca 1つずらすだけなので、ソートの状態は保持される
-	// m_IsSorted[nIdx] = 0;	//MIK 2000.12.01 binary search
-	KeyWordReAlloc( nIdx, m_nKeyWordNumArr[nIdx] );	// 2004.07.29 Moca
-
-	// 2014.05.04 Moca キーワード長の再計算
-	if( nDelKeywordLen == m_nKeyWordMaxLenArr[nIdx] ){
-		KeywordMaxLen(nIdx);
-	}
+	KeyWordReAlloc(set, --m_nKeyWordNumArr[set]);
+	if (removedLength == m_nKeyWordMaxLenArr[set]) KeywordMaxLen(set);
 	return 0;
 }
 
@@ -297,26 +250,19 @@ int CKeyWordSetMgr::DelKeyWord( int nIdx, LPARAM lParam )
 	@param nIdx [in] キーワードセット番号
 
 */
-typedef int (__cdecl *qsort_callback)(const void *, const void *);
 void CKeyWordSetMgr::SortKeyWord( int nIdx )
 {
-	//nIdxのセットをソートする。
-	if( m_bKEYWORDCASEArr[nIdx] ) {
-		qsort(
-			m_szKeyWordArr[m_nStartIdx[nIdx]],
-			m_nKeyWordNumArr[nIdx],
-			sizeof(m_szKeyWordArr[0]),
-			(qsort_callback)wcscmp
-		);
-	}
-	else {
-		qsort(
-			m_szKeyWordArr[m_nStartIdx[nIdx]],
-			m_nKeyWordNumArr[nIdx],
-			sizeof(m_szKeyWordArr[0]),
-			(qsort_callback)_wcsicmp
-		);
-	}
+	// nIdxのセットをソートする。Each shared record is a complete fixed-width row.
+	using Keyword = std::remove_reference_t<decltype(m_szKeyWordArr[0])>;
+	using Compare = int (__cdecl *)(const void*, const void*);
+	constexpr Compare sensitive = [](const void* a, const void* b) {
+		return wcscmp(*static_cast<const Keyword*>(a), *static_cast<const Keyword*>(b));
+	};
+	constexpr Compare insensitive = [](const void* a, const void* b) {
+		return _wcsicmp(*static_cast<const Keyword*>(a), *static_cast<const Keyword*>(b));
+	};
+	std::qsort(m_szKeyWordArr + m_nStartIdx[nIdx], m_nKeyWordNumArr[nIdx], sizeof(Keyword),
+		m_bKEYWORDCASEArr[nIdx] ? sensitive : insensitive);
 	KeywordMaxLen(nIdx);
 	m_IsSorted[nIdx] = 1;
 	return;
@@ -324,15 +270,11 @@ void CKeyWordSetMgr::SortKeyWord( int nIdx )
 
 void CKeyWordSetMgr::KeywordMaxLen(int nIdx)
 {
-	int i;
-	int len;
 	int nMaxLen = 0;
 	const int nEnd = m_nStartIdx[nIdx] + m_nKeyWordNumArr[nIdx];
-	for( i = m_nStartIdx[nIdx]; i < nEnd; i++ ){
-		len = static_cast<int>(wcslen( m_szKeyWordArr[i] ));
-		if( nMaxLen < len ){
-			nMaxLen = len;
-		}
+	for (int i = m_nStartIdx[nIdx]; i < nEnd; ++i) {
+		const int length = static_cast<int>(wcslen(m_szKeyWordArr[i]));
+		if (nMaxLen < length) nMaxLen = length;
 	}
 	m_nKeyWordMaxLenArr[nIdx] = nMaxLen;
 }

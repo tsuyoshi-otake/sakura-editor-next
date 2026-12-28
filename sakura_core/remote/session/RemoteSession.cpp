@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/session/RemoteSession.h"
 
 #include "remote/identity/RemoteIdentity.h"
@@ -15,6 +16,7 @@
 #include <condition_variable>
 #include <deque>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -169,7 +171,7 @@ bool Decode(std::string_view frame, RemoteReply& reply)
 	if (frame.empty() || frame.size() > kRemoteFrameBytes || frame.find('\n') != frame.size() - 1) return false;
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(frame.substr(0, frame.size() - 1));
 	if (!parsed.Succeeded()) return false;
-	const auto* object = std::get_if<RemoteObject>(&parsed.value->Value());
+	const auto* object = std::get_if<RemoteObject>(&parsed.Document()->Value());
 	if (!object || object->size() != 4) return false;
 	const auto* version = Field<std::int64_t>(*object, L"v");
 	const auto* id = Field<std::int64_t>(*object, L"id");
@@ -193,11 +195,17 @@ bool Decode(std::string_view frame, RemoteReply& reply)
 	return true;
 }
 
-struct Request {
-	std::uint64_t id{};
+class Request {
+	friend class Worker;
+	friend RemoteTransportResult Rpc(IRemoteTransport&, std::stop_token, const Request&, RemoteReply&);
+	const std::uint64_t id;
 	std::string frame;
-	RemoteDeadline deadline;
+	const RemoteDeadline deadline;
 	std::wstring selection; // Only the one-way browse -> workspace transition.
+
+public:
+	Request(std::uint64_t sequence, std::string encoded, RemoteDeadline expires, std::wstring folder)
+		: id(sequence), frame(std::move(encoded)), deadline(expires), selection(std::move(folder)) {}
 };
 
 RemoteTransportResult Rpc(IRemoteTransport& transport, std::stop_token stop, const Request& request, RemoteReply& reply)
@@ -269,7 +277,75 @@ namespace {
 
 // The UI owns callbacks. The worker owns the connection and never touches a
 // window or callback, even when an OS error races an explicit disconnect.
-struct Worker {
+class Worker final {
+public:
+	Worker(const RemoteSession::TransportFactory& factory, const RemoteSessionSnapshot& initial)
+		: thread([this](std::stop_token stop, const RemoteSession::TransportFactory& create,
+			RemoteSessionSnapshot snapshot) { Run(stop, create, std::move(snapshot)); }, factory, initial)
+	{
+	}
+
+	~Worker() { RequestStop(); }
+
+	bool Enqueue(Request request)
+	{
+		{
+			std::lock_guard lock(mutex);
+			if (finished) return false;
+			queued.push_back(std::move(request));
+		}
+		wake.notify_one();
+		return true;
+	}
+
+	//! Transfer at most one event under the worker lock. The session must
+	//! release a finished worker before invoking any user callbacks.
+	enum class Event { Idle, Updated, Replied, Finished };
+	Event Poll(RemoteSessionSnapshot& state, std::uint64_t& inFlight, std::optional<RemoteReply>& reply)
+	{
+		std::unique_lock lock(mutex);
+		if (finished) {
+			inFlight = executing;
+			reply = std::move(completed);
+			const bool closing = state.state == State::Closing;
+			state.localCleanupConfirmed = cleanupConfirmed;
+			state.state = closing && cleanupConfirmed ? State::Disconnected : State::Failed;
+			if (!closing) {
+				state.errorCode = std::move(failure.errorCode);
+				state.diagnostic = std::move(failure.message);
+			} else if (!cleanupConfirmed) {
+				state.errorCode = L"cleanup_unknown";
+				state.diagnostic = L"Windows could not confirm remote client cleanup.";
+			}
+			return Event::Finished;
+		}
+		if (state.state == State::Closing) return Event::Idle;
+		if (ready) {
+			state = std::move(*ready);
+			ready.reset();
+			return Event::Updated;
+		}
+		if (state.state == State::Connecting && bootstrapping) {
+			state.state = State::Bootstrapping;
+			return Event::Updated;
+		}
+		if (!completed) return Event::Idle;
+		reply = std::exchange(completed, std::nullopt);
+		lock.unlock();
+		wake.notify_one();
+		return Event::Replied;
+	}
+
+	std::uint64_t Cancel(std::optional<RemoteReply>& reply)
+	{
+		RequestStop();
+		std::lock_guard lock(mutex);
+		reply = std::exchange(completed, std::nullopt);
+		queued.clear();
+		return executing;
+	}
+
+private:
 	std::mutex mutex;
 	std::condition_variable wake;
 	std::deque<Request> queued;
@@ -282,23 +358,21 @@ struct Worker {
 	RemoteTransportResult failure;
 	std::jthread thread;
 
-	~Worker()
+	void RequestStop() noexcept
 	{
 		thread.request_stop();
 		wake.notify_all();
-		// The last declared member joins before the shared data is destroyed.
 	}
 
 	void Run(std::stop_token stop, const RemoteSession::TransportFactory& factory, RemoteSessionSnapshot session)
 	{
 		std::unique_ptr<IRemoteTransport> transport;
 		RemoteTransportResult outcome;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			transport = factory();
 			if (transport) outcome = Serve(stop, *transport, session);
 			else outcome = { L"transport_missing", L"Remote transport is unavailable.", {} };
-		}
-		catch (...) {
+		})) {
 			outcome = { L"transport_error", L"The remote connection failed.", {} };
 		}
 		const bool closed = !transport || transport->Close();
@@ -371,10 +445,15 @@ struct Worker {
 
 struct RemoteSession::Impl {
 	struct Pending {
-		std::uint64_t id{};
-		std::size_t bytes{};
-		bool mayCommit{};
+		const std::uint64_t id;
+		const std::size_t bytes;
+		const bool mayCommit;
+	private:
+		friend struct Impl;
 		Callback callback;
+	public:
+		Pending(std::uint64_t sequence, std::size_t size, bool canCommit, Callback listener)
+			: id(sequence), bytes(size), mayCommit(canCommit), callback(std::move(listener)) {}
 	};
 
 	explicit Impl(TransportFactory create) : factory(std::move(create)) {}
@@ -398,13 +477,9 @@ struct RemoteSession::Impl {
 		state.state = State::Connecting;
 		state.localCleanupConfirmed = false;
 		sequence = 2; // hello and browse/openFolder are reserved.
-		try {
-			worker = std::make_unique<Worker>();
-			worker->thread = std::jthread([owner = worker.get(), create = factory, initial = state](std::stop_token stop) mutable {
-				owner->Run(stop, create, std::move(initial));
-			});
-		}
-		catch (...) {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			worker = std::make_unique<Worker>(factory, state);
+		})) {
 			worker.reset();
 			state.state = State::Failed;
 			state.localCleanupConfirmed = true;
@@ -421,22 +496,59 @@ struct RemoteSession::Impl {
 			return false;
 		auto frame = Encode(sequence + 1, method, params);
 		if (frame.empty() || frame.size() > kMaxQueuedBytes - bytes) return false;
-		{
-			std::lock_guard lock(worker->mutex);
-			if (worker->finished) return false;
-			++sequence;
-			if (selection.empty()) {
-				pending.push_back({ sequence, frame.size(), MayCommit(method), std::move(callback) });
-				bytes += frame.size();
-			}
-			else state.state = State::Bootstrapping;
-			worker->queued.push_back({ sequence, std::move(frame), Clock::now() + kRequestTimeout, std::move(selection) });
+		// Reserve callback storage before publication. Once Enqueue succeeds,
+		// splicing cannot allocate or leave an admitted request without an owner.
+		const auto size = frame.size();
+		const bool selecting = !selection.empty();
+		std::list<Pending> staged;
+		if (!selecting) staged.emplace_back(sequence + 1, size, MayCommit(method), std::move(callback));
+		if (!worker->Enqueue({ sequence + 1, std::move(frame), Clock::now() + kRequestTimeout,
+			std::move(selection) })) return false;
+		++sequence;
+		if (selecting) state.state = State::Bootstrapping;
+		else {
+			pending.splice(pending.end(), staged);
+			bytes += size;
 		}
-		worker->wake.notify_one();
 		return true;
 	}
 
-	void CancelPending(std::uint64_t executing, std::optional<RemoteReply> completed = {})
+	const RemoteSessionSnapshot& Snapshot() const noexcept { return state; }
+	bool HasPending() const noexcept { return !pending.empty(); }
+
+	bool Poll()
+	{
+		if (!worker) return false;
+		std::uint64_t executing{};
+		std::optional<RemoteReply> reply;
+		switch (worker->Poll(state, executing, reply)) {
+		case Worker::Event::Idle: return false;
+		case Worker::Event::Updated: return true;
+		case Worker::Event::Finished:
+			worker.reset();
+			CancelPending(executing, std::move(reply));
+			return true;
+		case Worker::Event::Replied:
+			auto request = std::move(pending.front());
+			pending.pop_front();
+			bytes -= request.bytes;
+			request.callback(std::move(*reply));
+			return true;
+		}
+		return false;
+	}
+
+	void Disconnect()
+	{
+		if (!worker || state.state == State::Closing) return;
+		state.state = State::Closing;
+		std::optional<RemoteReply> reply;
+		const auto executing = worker->Cancel(reply);
+		CancelPending(executing, std::move(reply));
+	}
+
+private:
+	void CancelPending(std::uint64_t executing, std::optional<RemoteReply> completed)
 	{
 		const auto epoch = state.epoch;
 		auto remaining = std::exchange(pending, {});
@@ -461,7 +573,7 @@ struct RemoteSession::Impl {
 	RemoteSessionSnapshot state;
 	std::uint64_t sequence = 0;
 	std::size_t bytes = 0;
-	std::deque<Pending> pending;
+	std::list<Pending> pending;
 	std::unique_ptr<Worker> worker;
 };
 
@@ -481,7 +593,7 @@ bool RemoteSession::BeginBrowse(RemoteConnectionOptions options)
 
 bool RemoteSession::OpenBrowsedFolder(std::wstring absolute)
 {
-	if (!Snapshot().browsing || !m_impl->pending.empty() || !IsRemoteWorkspaceValid(absolute)) return false;
+	if (!Snapshot().browsing || m_impl->HasPending() || !IsRemoteWorkspaceValid(absolute)) return false;
 	const RemoteObject params{ { L"path", Value(absolute) } };
 	return m_impl->Queue(L"openFolder", params, {}, std::move(absolute));
 }
@@ -509,67 +621,12 @@ bool RemoteSession::CanSend(std::wstring_view method) const noexcept
 
 bool RemoteSession::Poll()
 {
-	auto& impl = *m_impl;
-	if (!impl.worker) return false;
-	auto& worker = *impl.worker;
-	auto& state = impl.state;
-	std::unique_lock lock(worker.mutex);
-	if (worker.finished) {
-		const bool closing = state.state == State::Closing;
-		const auto executing = worker.executing;
-		auto reply = std::move(worker.completed);
-		state.localCleanupConfirmed = worker.cleanupConfirmed;
-		state.state = closing && worker.cleanupConfirmed ? State::Disconnected : State::Failed;
-		if (!closing) {
-			state.errorCode = std::move(worker.failure.errorCode);
-			state.diagnostic = std::move(worker.failure.message);
-		}
-		else if (!worker.cleanupConfirmed) {
-			state.errorCode = L"cleanup_unknown";
-			state.diagnostic = L"Windows could not confirm remote client cleanup.";
-		}
-		lock.unlock();
-		impl.worker.reset();
-		impl.CancelPending(executing, std::move(reply));
-		return true;
-	}
-	if (state.state == State::Closing) return false;
-	if (worker.ready) {
-		state = std::move(*worker.ready);
-		worker.ready.reset();
-		return true;
-	}
-	if (state.state == State::Connecting && worker.bootstrapping) {
-		state.state = State::Bootstrapping;
-		return true;
-	}
-	if (!worker.completed) return false;
-	auto reply = std::move(*worker.completed);
-	worker.completed.reset();
-	auto request = std::move(impl.pending.front());
-	impl.pending.pop_front();
-	impl.bytes -= request.bytes;
-	lock.unlock();
-	worker.wake.notify_one();
-	request.callback(std::move(reply));
-	return true;
+	return m_impl->Poll();
 }
 
 void RemoteSession::Disconnect()
 {
-	auto& impl = *m_impl;
-	if (!impl.worker || impl.state.state == State::Closing) return;
-	impl.state.state = State::Closing;
-	auto& worker = *impl.worker;
-	worker.thread.request_stop();
-	worker.wake.notify_all();
-	std::unique_lock lock(worker.mutex);
-	const auto executing = worker.executing;
-	auto reply = std::move(worker.completed);
-	worker.completed.reset();
-	worker.queued.clear();
-	lock.unlock();
-	impl.CancelPending(executing, std::move(reply));
+	m_impl->Disconnect();
 }
 
 bool RemoteSession::IsConnected() const noexcept
@@ -579,7 +636,7 @@ bool RemoteSession::IsConnected() const noexcept
 
 const RemoteSessionSnapshot& RemoteSession::Snapshot() const noexcept
 {
-	return m_impl->state;
+	return m_impl->Snapshot();
 }
 
 } // namespace remote

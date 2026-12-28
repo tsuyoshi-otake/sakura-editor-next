@@ -14,15 +14,29 @@
 */
 
 #include "StdAfx.h"
-#include "doc/CEditDoc.h"
+#include <algorithm>
+#include <array>
+#include <optional>
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
 #include "outline/CFuncInfoArr.h"
 #include "CSelectLang.h"
 
 /** Erlang アウトライン解析 管理＆解析
 */
-struct COutlineErlang {
+class COutlineErlang final {
+public:
+	struct Function final {
+		Function(CLogicInt start, const wchar_t (&displayName)[64]) noexcept
+			: line(start), name(std::to_array(displayName)) {}
+		const CLogicInt line;
+		const std::array<wchar_t, 64> name;
+	};
+
+	// A candidate may span lines. Only a complete head owns a display name
+	// and start position that the caller can append to the outline.
+	[[nodiscard]] std::optional<Function> Parse( const wchar_t* buf, int linelen, CLogicInt linenum );
+
+private:
 	enum {
 		STATE_NORMAL,	//!< 解析中でない
 		STATE_FUNC_CANDIDATE_FIN,	//!< 関数らしきもの(行頭のatom)を解析済み
@@ -33,40 +47,35 @@ struct COutlineErlang {
 	} m_state = STATE_NORMAL;
 
 	wchar_t m_func[64] = {};		//!< 関数名(Arity含む) = 表示名
-	unsigned m_lnum = 0;			//!< 関数の行番号
+	CLogicInt m_lnum{0};			//!< 関数の行番号
 	unsigned m_argcount = 0;		//!< 発見した引数の数
 	wchar_t m_parenthesis[32] = {};	//!< 括弧のネストを管理するもの
 	unsigned m_parenthesis_ptr = 0;	//!< 括弧のネストレベル
-	
-	bool parse( const wchar_t* buf, int linelen, CLogicInt linenum );
 	
 	const wchar_t* ScanFuncName( const wchar_t* buf, const wchar_t* end, const wchar_t* p );
 	const wchar_t* EnterArgs( const wchar_t* end, const wchar_t* p );
 	const wchar_t* ScanArgs1( const wchar_t* end, const wchar_t* p );
 	const wchar_t* ScanArgs( const wchar_t* end, const wchar_t* p );
 	const wchar_t* EnterCond( const wchar_t* end, const wchar_t* p );
-	const wchar_t* GetFuncName() const { return m_func; }
-	[[nodiscard]] CLogicInt GetFuncLine() const { return CLogicInt(m_lnum); }
 
-private:
 	// helper functions
-	bool IS_ATOM_HEAD( wchar_t wc )
+	static bool IS_ATOM_HEAD( wchar_t wc )
 	{
 		return ( L'a' <= wc && wc <= L'z' )
 			|| ( wc == L'_' ) || ( wc == L'@' );
 	}
 
-	bool IS_ALNUM( wchar_t wc )
+	static bool IS_ALNUM( wchar_t wc )
 	{
 		return IS_ATOM_HEAD(wc) || ( L'A' <= wc && wc <= L'Z' ) || ( L'0' <= wc && wc <= L'9' );
 	}
 
-	bool IS_COMMENT( wchar_t wc )
+	static bool IS_COMMENT( wchar_t wc )
 	{
 		return ( wc == L'%' );
 	}
 
-	bool IS_SPACE( wchar_t wc )
+	static bool IS_SPACE( wchar_t wc )
 	{
 		return ( wcschr( L" \t\r\n", wc ) != nullptr );
 	}
@@ -87,14 +96,14 @@ const wchar_t* COutlineErlang::ScanFuncName( const wchar_t* buf, const wchar_t* 
 {
 	assert( m_state == STATE_NORMAL );
 
-	if( p > buf || ! ( IS_ATOM_HEAD( *p ) || *p == L'\'' )) {
+	if( p >= end || p > buf || ! ( IS_ATOM_HEAD( *p ) || *p == L'\'' )) {
 		return end;
 	}
 	
 	if( *p == L'\'' ){
 		do {
 			++p;
-		} while( *p != L'\'' && p < end );
+		} while( p < end && *p != L'\'' );
 		if( p >= end ){
 			// invalid atom
 			return p;
@@ -104,7 +113,7 @@ const wchar_t* COutlineErlang::ScanFuncName( const wchar_t* buf, const wchar_t* 
 	else {
 		do {
 			++p;
-		} while( IS_ALNUM( *p ) && p < end );
+		} while( p < end && IS_ALNUM( *p ) );
 	}
 	
 	auto len = p - buf;
@@ -112,7 +121,7 @@ const wchar_t* COutlineErlang::ScanFuncName( const wchar_t* buf, const wchar_t* 
 		++buf;
 		len -= 2;
 	}
-	::wcsncpy_s( m_func, buf, len );
+	::wcsncpy_s( m_func, buf, (std::min)(static_cast<std::size_t>(len), std::size(m_func) - 1) );
 	m_state = STATE_FUNC_CANDIDATE_FIN;
 	return p;
 }
@@ -128,7 +137,7 @@ const wchar_t* COutlineErlang::EnterArgs( const wchar_t* end, const wchar_t* p )
 {
 	assert( m_state == STATE_FUNC_CANDIDATE_FIN );
 
-	while( IS_SPACE( *p ) && p < end )
+	while( p < end && IS_SPACE( *p ) )
 		p++;
 	
 	if( p >= end )
@@ -163,7 +172,7 @@ const wchar_t* COutlineErlang::ScanArgs1( const wchar_t* end, const wchar_t* p )
 {
 	assert( m_state == STATE_FUNC_ARGS1 );
 	
-	while( IS_SPACE( *p ) && p < end )
+	while( p < end && IS_SPACE( *p ) )
 		p++;
 
 	if( p >= end )
@@ -290,19 +299,15 @@ const wchar_t* COutlineErlang::ScanArgs( const wchar_t* end, const wchar_t* p )
 */
 const wchar_t* COutlineErlang::EnterCond( const wchar_t* end, const wchar_t* p )
 {
-	while( IS_SPACE( *p ) && p < end )
+	while( p < end && IS_SPACE( *p ) )
 		p++;
 
 	if( p >= end )
 		return end;
 
-	if( p + 1 < end && wcsncmp_literal( p, L"->" ) == 0){
-		p += 2;
+	if( (end - p >= 2 && wcsncmp_literal( p, L"->" ) == 0)
+		|| (end - p >= 4 && wcsncmp_literal( p, L"when" ) == 0) ){
 		m_state = STATE_FUNC_FOUND;
-	}
-	else if( p + 3 < end && wcsncmp_literal( p, L"when" ) == 0 ){
-		m_state = STATE_FUNC_FOUND;
-		p += 4;
 	}
 	else if( IS_COMMENT( *p )){
 		return end;
@@ -319,13 +324,10 @@ const wchar_t* COutlineErlang::EnterCond( const wchar_t* end, const wchar_t* p )
 	@param[in] linelen 行の長さ
 	@param[in] linenum 行番号
 */
-bool COutlineErlang::parse( const wchar_t* buf, int linelen, CLogicInt linenum )
+std::optional<COutlineErlang::Function> COutlineErlang::Parse( const wchar_t* buf, int linelen, CLogicInt linenum )
 {
 	const wchar_t* pos = buf;
 	const wchar_t* const end = buf + linelen;
-	if( m_state == STATE_FUNC_FOUND ){
-		m_state = STATE_NORMAL;
-	}
 	if( m_state == STATE_NORMAL ){
 		pos = ScanFuncName( buf, end, pos );
 		if( m_state != STATE_NORMAL ){
@@ -343,15 +345,17 @@ bool COutlineErlang::parse( const wchar_t* buf, int linelen, CLogicInt linenum )
 			case STATE_FUNC_ARGS_FIN:
 				pos = EnterCond( end, pos ); break;
 			default:
-				PleaseReportToAuthor(nullptr, L"COutlineErlang::parse Unknown State: %d", m_state );
-				break;
+				PleaseReportToAuthor(nullptr, L"COutlineErlang::Parse Unknown State: %d", m_state );
+				m_state = STATE_NORMAL;
+				return std::nullopt;
 		}
 		if( m_state == STATE_FUNC_FOUND ){
 			build_arity( m_argcount );
-			break;
+			m_state = STATE_NORMAL;
+			return Function{m_lnum, m_func};
 		}
 	}
-	return m_state == STATE_FUNC_FOUND;
+	return std::nullopt;
 }
 
 /** 関数名の後ろに Arity (引数の数)を付加する
@@ -383,32 +387,25 @@ void COutlineErlang::build_arity( int arity )
 */
 void CDocOutline::MakeFuncList_Erlang( CFuncInfoArr* pcFuncInfoArr )
 {
-	COutlineErlang erl_state_machine;
-	CLogicInt	nLineCount;
+	COutlineErlang parser;
+	const auto lineCount = GetLineCount();
+	for( CLogicInt line{0}; line < lineCount; ++line ){
+		CLogicInt length;
+		const auto* text = GetLine(line, &length);
+		if( !text || IsCancellationRequested() ) return;
+		const auto function = parser.Parse(text, length, line);
+		if( !function ) continue;
 
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
-		CLogicInt nLineLen;
-
-		const wchar_t* pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
-		if( erl_state_machine.parse( pLine, nLineLen, nLineCount )){
-			/*
-			  カーソル位置変換
-			  物理位置(行頭からのバイト数、折り返し無し行位置)
-			  →
-			  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
-			*/
-			CLayoutPoint ptPosXY;
-			m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-				CLogicPoint(CLogicInt(0), erl_state_machine.GetFuncLine()),
-				&ptPosXY
-			);
-			pcFuncInfoArr->AppendData(
-				erl_state_machine.GetFuncLine() + CLogicInt(1),
-				ptPosXY.GetY2() + CLayoutInt(1),
-				erl_state_machine.GetFuncName(),
-				0,
-				0
-			);
-		}
+		// The logical and wrapped positions refer to the start of the head,
+		// which may be several lines before its guard or body.
+		CLayoutPoint position;
+		if( !TryLogicToLayout(CLogicPoint(CLogicInt(0), function->line), &position) ) continue;
+		pcFuncInfoArr->AppendData(
+			function->line + CLogicInt(1),
+			position.GetY2() + CLayoutInt(1),
+			function->name.data(),
+			0,
+			0
+		);
 	}
 }

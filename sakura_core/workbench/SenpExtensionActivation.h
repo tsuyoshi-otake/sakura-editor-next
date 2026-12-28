@@ -13,6 +13,9 @@ enum class SenpExtensionActivationState : std::uint8_t {
 	Dormant, Queued, Preparing, Active, Failed, Busy, Unsupported, Disabled, Stopped,
 };
 
+//! Visibility cannot restart a failed session. Only a user retry can.
+enum class SenpActivationTrigger : std::uint8_t { Visibility, ExplicitRetry };
+
 using SenpExtensionPublicationFactory = std::function<std::optional<SenpOwnerPublicationOptions>(
 	const senp::ExtensionDescriptor&, const senp::ContributionOwnerIdentity&)>;
 
@@ -34,7 +37,7 @@ public:
 		std::int64_t workspaceRevision, std::int64_t accountGeneration,
 		senp::CSenpRuntimeSession::Time now) noexcept;
 	[[nodiscard]] senp::OwnerChangeResult RequestView(std::wstring_view viewId,
-		senp::CSenpRuntimeSession::Time now, bool explicitRetry = false) noexcept;
+		senp::CSenpRuntimeSession::Time now, SenpActivationTrigger trigger) noexcept;
 	[[nodiscard]] bool Poll(senp::CSenpRuntimeSession::Time now) noexcept;
 	[[nodiscard]] std::optional<SenpExtensionActivationState> State(std::wstring_view extensionId) const noexcept;
 	[[nodiscard]] std::optional<senp::ContributionOwnerIdentity> ActiveOwner(std::wstring_view extensionId) const;

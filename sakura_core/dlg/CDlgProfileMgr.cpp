@@ -14,6 +14,8 @@
 #include "dlg/CDlgProfileMgr.h"
 #include "dlg/CDlgInput1.h"
 #include "env/CDataProfile.h"
+#include <algorithm>
+#include <utility>
 #include "util/file.h"
 #include "util/shell.h"
 #include "util/window.h"
@@ -40,8 +42,8 @@ const DWORD p_helpids[] = {
 //! コマンドラインだけでプロファイルが確定するか調べる
 bool CDlgProfileMgr::TrySelectProfile( CCommandLine* pcCommandLine ) noexcept
 {
-	SProfileSettings settings;
-	bool bSettingLoaded = ReadProfSettings( settings );
+	Settings settings;
+	const bool bSettingLoaded = TransferSettings(settings, false);
 
 	bool bDialog;
 	if( pcCommandLine->IsProfileMgr() ){		// コマンドラインでプロファイルマネージャの表示が指定されている
@@ -74,9 +76,11 @@ CDlgProfileMgr::CDlgProfileMgr()
 }
 
 /*! モーダルダイアログの表示 */
-int CDlgProfileMgr::DoModal( HINSTANCE hInstance, HWND hwndParent, LPARAM lParam )
+int CDlgProfileMgr::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_PROFILEMGR, lParam );
+	if (GetHwnd()) return FALSE;
+	m_strProfileName.clear();
+	return CDialog::DoModal(hInstance, hwndParent, IDD_PROFILEMGR) == TRUE;
 }
 
 /*!
@@ -121,85 +125,64 @@ void CDlgProfileMgr::SetData()
 
 void CDlgProfileMgr::SetData( int nSelIndex )
 {
-	HWND	hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-
-	ApiWrap::List_ResetContent( hwndList );
-	SProfileSettings settings;
-	ReadProfSettings( settings );
-	std::wstring strdef = L"(default)";
-	if( settings.m_nDefaultIndex == 0 ){
-		strdef += L"*";
-	}
-	ApiWrap::List_AddString( hwndList, strdef.c_str() );
-	CTextWidthCalc calc( hwndList );
-	calc.SetDefaultExtend( CTextWidthCalc::WIDTH_MARGIN_SCROLLBER );
-	int count = (int)settings.m_vProfList.size();
-	for(int i = 0; i < count; i++){
-		std::wstring str = settings.m_vProfList[i];
-		if( settings.m_nDefaultIndex == i + 1 ){
-			str += L"*";
+	const auto list = GetItemHwnd(IDC_LIST_PROFILE);
+	if (!list) return;
+	ApiWrap::List_ResetContent(list);
+	m_profiles = {};
+	TransferSettings(m_profiles, false);
+	CTextWidthCalc width(list);
+	width.SetDefaultExtend(CTextWidthCalc::WIDTH_MARGIN_SCROLLBER);
+	// Keep the marker and the default entry out of persisted names.
+	const int count = static_cast<int>(m_profiles.m_vProfList.size());
+	for (int index = 0; index <= count; ++index) {
+		std::wstring label = index ? m_profiles.m_vProfList[index - 1] : L"(default)";
+		if (m_profiles.m_nDefaultIndex == index) label += L"*";
+		if (ApiWrap::List_AddString(list, label.c_str()) != index) {
+			CloseDialog(FALSE);
+			return;
 		}
-		ApiWrap::List_AddString( hwndList, str.c_str() );
-		calc.SetTextWidthIfMax( str.c_str() );
+		width.SetTextWidthIfMax(label.c_str());
 	}
-	ApiWrap::List_SetHorizontalExtent( hwndList, calc.GetCx() );
-	if( nSelIndex == -1 ){
-		nSelIndex = settings.m_nDefaultIndex;
-	}
-	if( nSelIndex < 0 ){
-		nSelIndex = 0;
-	}
-	ApiWrap::List_SetCurSel( hwndList, nSelIndex );
-	DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_DELETE, nSelIndex != 0 );
-	DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_RENAME, nSelIndex != 0 );
-
-	DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_DEFCLEAR, settings.m_nDefaultIndex != -1 );
-	CheckDlgButtonBool( GetHwnd(), IDC_CHECK_PROF_DEFSTART, settings.m_bDefaultSelect );
+	ApiWrap::List_SetHorizontalExtent(list, width.GetCx());
+	if (nSelIndex == -1) nSelIndex = m_profiles.m_nDefaultIndex;
+	if (nSelIndex < 0 || nSelIndex > count) nSelIndex = 0;
+	ApiWrap::List_SetCurSel(list, nSelIndex);
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_PROF_DELETE, nSelIndex > 0);
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_PROF_RENAME, nSelIndex > 0);
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_PROF_DEFCLEAR, m_profiles.m_nDefaultIndex != -1);
+	CheckDlgButtonBool(GetHwnd(), IDC_CHECK_PROF_DEFSTART, m_profiles.m_bDefaultSelect);
 }
 
-template <size_t cchText>
-static bool MyList_GetText(HWND hwndList, int index, WCHAR(&szText)[cchText])
+int CDlgProfileMgr::SelectedIndex() const
 {
-	ApiWrap::List_GetText( hwndList, index, szText );
-	WCHAR* pos = wcschr( szText, L'*' );
-	if( pos != nullptr ){
-		*pos = L'\0';
-		return true;
-	}
-	return false;
+	const auto list = GetItemHwnd(IDC_LIST_PROFILE);
+	if (!list) return LB_ERR;
+	const int row = ApiWrap::List_GetCurSel(list);
+	const int count = static_cast<int>(m_profiles.m_vProfList.size());
+	if (row < 0 || row > count || ApiWrap::List_GetCount(list) != count + 1) return LB_ERR;
+	return row;
 }
 
-/*! ダイアログデータの取得 */
 int CDlgProfileMgr::GetData()
 {
 	return GetData(true);
 }
 
-int CDlgProfileMgr::GetData(bool bStart)
+int CDlgProfileMgr::GetData(bool start)
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	int nCurIndex = ApiWrap::List_GetCurSel(hwndList);
-	WCHAR szText[_MAX_PATH];
-	MyList_GetText( hwndList, nCurIndex, szText );
-	m_strProfileName = szText;
-	if( m_strProfileName == L"(default)" ){
-		m_strProfileName.clear();
+	const int row = SelectedIndex();
+	if (row == LB_ERR) return FALSE;
+	if (start) {
+		if (row && m_profiles.m_vProfList[row - 1].size() >= _MAX_PATH) return FALSE;
+		m_strProfileName = row ? m_profiles.m_vProfList[row - 1] : L"";
 	}
-	bool bDefaultSelect = IsDlgButtonCheckedBool( GetHwnd(), IDC_CHECK_PROF_DEFSTART );
-	SProfileSettings settings;
-	ReadProfSettings( settings );
-	bool bWrtie = false;
-	if( settings.m_bDefaultSelect != bDefaultSelect ){
-		bWrtie = true;
+	const bool select = IsDlgButtonCheckedBool(GetHwnd(), IDC_CHECK_PROF_DEFSTART);
+	if (m_profiles.m_bDefaultSelect != select || (select && start)) {
+		auto next = m_profiles;
+		if (select && start) next.m_nDefaultIndex = row;
+		Commit(std::move(next), row);
 	}
-	if( bDefaultSelect && bStart ){
-		bWrtie = true;
-		SetDefaultProf( nCurIndex );
-	}
-	if( bWrtie ){
-		UpdateIni();
-	}
-	return 1;
+	return TRUE;
 }
 
 BOOL CDlgProfileMgr::OnBnClicked( int wID )
@@ -218,26 +201,14 @@ BOOL CDlgProfileMgr::OnBnClicked( int wID )
 		break;
 
 	case IDC_BUTTON_PROF_DEFSET:
-		{
-			HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-			int nSelIndex = ApiWrap::List_GetCurSel( hwndList );
-			SetDefaultProf(nSelIndex);
-			UpdateIni();
-			ApiWrap::List_SetCurSel( hwndList, nSelIndex );
-			DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_DEFCLEAR, true );
-		}
-		break;
-
-	case IDC_BUTTON_PROF_DEFCLEAR:
-		{
-			HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-			int nSelIndex = ApiWrap::List_GetCurSel( hwndList );
-			ClearDefaultProf();
-			UpdateIni();
-			ApiWrap::List_SetCurSel( hwndList, nSelIndex );
-			DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_DEFCLEAR, false );
-		}
-		break;
+	case IDC_BUTTON_PROF_DEFCLEAR: {
+		const int row = SelectedIndex();
+		if (row == LB_ERR) return TRUE;
+		auto next = m_profiles;
+		next.m_nDefaultIndex = wID == IDC_BUTTON_PROF_DEFSET ? row : -1;
+		Commit(std::move(next), row);
+		return TRUE;
+	}
 
 	case IDC_BUTTON_HELP:
 		/* 「検索」のヘルプ */
@@ -245,8 +216,7 @@ BOOL CDlgProfileMgr::OnBnClicked( int wID )
 		break;
 
 	case IDOK:
-		GetData();
-		CloseDialog( 1 );
+		CloseDialog(GetData());
 		return TRUE;
 	case IDCANCEL:
 		GetData(false);
@@ -258,73 +228,41 @@ BOOL CDlgProfileMgr::OnBnClicked( int wID )
 	return FALSE;
 }
 
-INT_PTR CDlgProfileMgr::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgProfileMgr::OnLbnSelChange(ControlSource control)
 {
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-	switch( wMsg ){
-	case WM_COMMAND:
-		{
-			if( LOWORD(wParam) == IDC_LIST_PROFILE ){
-				switch( HIWORD(wParam) ){
-				case LBN_SELCHANGE:
-				{
-					HWND hwndList = (HWND)lParam;
-					int nIdx = ApiWrap::List_GetCurSel( hwndList );
-					DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_DELETE, nIdx != 0 );
-					DlgItem_Enable( GetHwnd(), IDC_BUTTON_PROF_RENAME, nIdx != 0 );
-					return TRUE;
-				}
-				default:
-					break;
-				}
-			}
-		}
-	default:
-		break;
-	}
-	return result;
+	if (control.id != IDC_LIST_PROFILE || control.sender != GetItemHwnd(control.id)) return FALSE;
+	const bool editable = SelectedIndex() > 0;
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_PROF_DELETE, editable);
+	DlgItem_Enable(GetHwnd(), IDC_BUTTON_PROF_RENAME, editable);
+	return TRUE;
 }
 
-void CDlgProfileMgr::UpdateIni()
+void CDlgProfileMgr::Commit(Settings next, int selected)
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	SProfileSettings settings;
-	ReadProfSettings( settings );
-	int nCount = ApiWrap::List_GetCount( hwndList );
-	settings.m_vProfList.clear();
-	settings.m_nDefaultIndex = -1;
-	for( int i = 0; i < nCount; i++ ){
-		WCHAR szProfileName[_MAX_PATH];
-		if( MyList_GetText( hwndList, i, szProfileName ) ){
-			settings.m_nDefaultIndex = i;
-		}
-		if( 0 < i ){
-			std::wstring str = szProfileName;
-			settings.m_vProfList.push_back( str );
-		}
-	}
-	settings.m_bDefaultSelect = IsDlgButtonCheckedBool( GetHwnd(), IDC_CHECK_PROF_DEFSTART );
-
-	if( !WriteProfSettings( settings ) ){
-		ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_WRITE) );
-	}
+	next.m_bDefaultSelect = IsDlgButtonCheckedBool(GetHwnd(), IDC_CHECK_PROF_DEFSTART);
+	if (!TransferSettings(next, true)) ErrorMessage(GetHwnd(), LS(STR_DLGPROFILE_ERR_WRITE));
+	// Always redisplay the persisted values, including after a write failure.
+	SetData(selected);
 }
 
-static bool IsProfileDuplicate(HWND hwndList, LPCWSTR szProfName, int skipIndex)
+bool CDlgProfileMgr::CanUseName(const wchar_t* name, int skipIndex) const
 {
-	int nCount = ApiWrap::List_GetCount( hwndList );
-	for( int i = 0; i < nCount; i++ ){
-		if( skipIndex == i ){
-			continue;
-		}
-		WCHAR szProfileName[_MAX_PATH];
-		MyList_GetText( hwndList, i, szProfileName );
-		if( 0 == wmemicmp( szProfName, szProfileName ) ){
-			return true;
+	const std::wstring_view candidate(name);
+	if (candidate.empty()) return false;
+	if (candidate == L".." || candidate.find_first_of(L"/\\*?<>&|:\"'\t") != candidate.npos) {
+		ErrorMessage(GetHwnd(), LS(STR_DLGPROFILE_ERR_INVALID_CHAR));
+		return false;
+	}
+	const int count = static_cast<int>(m_profiles.m_vProfList.size());
+	for (int i = 0; i <= count; ++i) {
+		if (i == skipIndex) continue;
+		const auto* existing = i ? m_profiles.m_vProfList[i - 1].c_str() : L"(default)";
+		if (wmemicmp(name, existing) == 0) {
+			ErrorMessage(GetHwnd(), LS(STR_DLGPROFILE_ERR_ALREADY));
+			return false;
 		}
 	}
-	return false;
+	return true;
 }
 
 void CDlgProfileMgr::CreateProf()
@@ -338,88 +276,53 @@ void CDlgProfileMgr::CreateProf()
 	if( !cDlgInput1.DoModal(::GetModuleHandle(nullptr), GetHwnd(), strTitle.c_str(), strMessage.c_str(), max_size - 1, szText) ){
 		return;
 	}
-	if( szText[0] == L'\0' ){
-		return;
-	}
-	std::wstring strText = szText;
-	static const WCHAR szReservedChars[] = L"/\\*?<>&|:\"'\t";
-	for( int x = 0; x < int(std::size(szReservedChars)); ++x ){
-		if( strText.npos != strText.find(szReservedChars[x]) ){
-			ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_INVALID_CHAR) );
-			return;
-		}
-	}
-	if( 0 == wcscmp( szText, L".." ) ){
-		ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_INVALID_CHAR) );
-		return;
-	}
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	if( IsProfileDuplicate( hwndList, szText, -1 ) ){
-		ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_ALREADY) );
-		return;
-	}
+	const int selected = SelectedIndex();
+	if (selected == LB_ERR || !CanUseName(szText, -1)) return;
 	std::wstring strProfDir = GetProfileMgrFileName(szText);
 	if( IsFileExists(strProfDir.c_str(), true) ){
 		ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_FILE) );
 		return;
 	}
 
-	ApiWrap::List_AddString( hwndList, szText );
-	int sel = ApiWrap::List_GetCurSel( hwndList );
-	UpdateIni();
-	SetData(sel);
+	auto next = m_profiles;
+	next.m_vProfList.emplace_back(szText);
+	Commit(std::move(next), selected);
 }
 
 void CDlgProfileMgr::DeleteProf()
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	int nCurIndex = ApiWrap::List_GetCurSel(hwndList);
-	ApiWrap::List_DeleteString( hwndList, nCurIndex );
-	UpdateIni();
-	if( ApiWrap::List_GetCount( hwndList ) <= nCurIndex ){
-		nCurIndex--;
-	}
-	SetData(nCurIndex);
+	const int row = SelectedIndex();
+	if (row <= 0) return;
+	auto next = m_profiles;
+	next.m_vProfList.erase(next.m_vProfList.begin() + row - 1);
+	if (next.m_nDefaultIndex == row) next.m_nDefaultIndex = -1;
+	else if (next.m_nDefaultIndex > row) --next.m_nDefaultIndex;
+	const int selected = std::min(row, static_cast<int>(next.m_vProfList.size()));
+	Commit(std::move(next), selected);
 }
 
 void CDlgProfileMgr::RenameProf()
 {
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	CDlgInput1 cDlgInput1;
-	int nCurIndex = ApiWrap::List_GetCurSel(hwndList);
-	WCHAR szText[_MAX_PATH];
-	bool bDefault = MyList_GetText( hwndList, nCurIndex, szText );
-	WCHAR szTextOld[_MAX_PATH];
-	wcscpy( szTextOld, szText );
-	std::wstring strTitle = LS(STR_DLGPROFILE_RENAME_TITLE);
-	std::wstring strMessage = LS(STR_DLGPROFILE_RENAME_MSG);
-	int max_size = _MAX_PATH;
-	if( !cDlgInput1.DoModal(::GetModuleHandle(nullptr), GetHwnd(), strTitle.c_str(), strMessage.c_str(), max_size - 1, szText) ){
-		return;
-	}
-	if( szText[0] == L'\0' ){
-		return;
-	}
-	if( 0 == wcscmp( szTextOld, szText ) ){
-		return; // 未変更
-	}
-	std::wstring strText = szText;
-	static const WCHAR szReservedChars[] = L"/\\*?<>&|:\"'\t";
-	for( int x = 0; x < int(std::size(szReservedChars)); ++x ){
-		if( strText.npos != strText.find(szReservedChars[x]) ){
-			ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_INVALID_CHAR) );
-			return;
-		}
-	}
-	if( 0 == wcscmp( szText, L".." ) ){
-		ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_INVALID_CHAR) );
-		return;
-	}
-	if( IsProfileDuplicate( hwndList, szText, nCurIndex ) ){
-		ErrorMessage( GetHwnd(), LS(STR_DLGPROFILE_ERR_ALREADY) );
-		return;
-	}
-	std::wstring strProfDirOld = GetProfileMgrFileName(szTextOld);
+	const int row = SelectedIndex();
+	if (row <= 0) return;
+	const auto previous = m_profiles.m_vProfList[row - 1];
+	WCHAR szText[_MAX_PATH]{};
+	if (previous.size() >= std::size(szText)) return;
+	wcscpy_s(szText, previous.c_str());
+	const std::wstring title = LS(STR_DLGPROFILE_RENAME_TITLE);
+	const std::wstring message = LS(STR_DLGPROFILE_RENAME_MSG);
+	CDlgInput1 input;
+	if (!input.DoModal(::GetModuleHandle(nullptr), GetHwnd(), title.c_str(), message.c_str(),
+		std::size(szText) - 1, szText)) return;
+	CommitRename(row, previous, szText);
+}
+
+void CDlgProfileMgr::CommitRename(int row, const std::wstring& previous, const wchar_t* szText)
+{
+	// 名前入力中に対象が変わっていないことを確認してからディレクトリを変更する。
+	if (row != SelectedIndex() || previous != m_profiles.m_vProfList[row - 1]
+		|| previous == szText || !CanUseName(szText, row)) return;
+	std::wstring strProfDirOld = GetProfileMgrFileName(previous);
 	std::wstring strProfDir = GetProfileMgrFileName(szText);
 	if( IsFileExists(strProfDirOld.c_str(), false) ){
 		if( !IsFileExists(strProfDirOld.c_str(), true) ){
@@ -436,40 +339,12 @@ void CDlgProfileMgr::RenameProf()
 			}
 		}
 	}
-	if( bDefault ){
-		wcscat(szText, L"*");
-	}
-	ApiWrap::List_DeleteString( hwndList, nCurIndex );
-	ApiWrap::List_InsertString( hwndList, nCurIndex, szText );
-	UpdateIni();
-	SetData(nCurIndex);
+	auto next = m_profiles;
+	next.m_vProfList[row - 1] = szText;
+	Commit(std::move(next), row);
 }
 
-void CDlgProfileMgr::SetDefaultProf(int index)
-{
-	ClearDefaultProf();
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	WCHAR szProfileName[_MAX_PATH];
-	MyList_GetText( hwndList, index, szProfileName );
-	ApiWrap::List_DeleteString( hwndList, index );
-	wcscat( szProfileName, L"*" );
-	ApiWrap::List_InsertString( hwndList, index, szProfileName );
-}
-
-void CDlgProfileMgr::ClearDefaultProf()
-{
-	HWND hwndList = GetItemHwnd( IDC_LIST_PROFILE );
-	int nCount = ApiWrap::List_GetCount( hwndList );
-	for( int i = 0; i < nCount; i++ ){
-		WCHAR szProfileName[_MAX_PATH];
-		if( MyList_GetText( hwndList, i, szProfileName ) ){
-			ApiWrap::List_DeleteString( hwndList, i );
-			ApiWrap::List_InsertString( hwndList, i, szProfileName );
-		}
-	}
-}
-
-static bool IOProfSettings( SProfileSettings& settings, bool bWrite )
+bool CDlgProfileMgr::TransferSettings(Settings& settings, bool bWrite)
 {
 	CDataProfile cProf;
 	if( bWrite ){
@@ -514,21 +389,6 @@ static bool IOProfSettings( SProfileSettings& settings, bool bWrite )
 		}
 	}
 	return true;
-}
-
-bool CDlgProfileMgr::ReadProfSettings( SProfileSettings& settings )
-{
-	settings.m_szDllLanguage[0] = L'\0';
-	settings.m_nDefaultIndex = 0;
-	settings.m_vProfList.clear();
-	settings.m_bDefaultSelect = false;
-
-	return IOProfSettings( settings, false );
-}
-
-bool CDlgProfileMgr::WriteProfSettings( SProfileSettings& settings )
-{
-	return IOProfSettings( settings, true );
 }
 
 LPVOID CDlgProfileMgr::GetHelpIdTable(void)

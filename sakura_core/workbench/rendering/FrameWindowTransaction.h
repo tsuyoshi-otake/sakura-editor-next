@@ -39,9 +39,10 @@ enum class EFrameWindowSurfaceRole : std::uint8_t {
 }
 
 struct FrameWindowSurfaceSpec final {
-	FrameSurfaceId surfaceId = 0;
-	std::string hostId;
-	bool visible = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::string hostId{};
+	const bool visible = false;
+	const std::uint64_t surfaceLifetimeEpoch = 1;
 };
 
 enum class EFrameWindowTransactionStatus : std::uint8_t {
@@ -55,9 +56,9 @@ enum class EFrameWindowTransactionStatus : std::uint8_t {
 };
 
 struct FrameWindowTransactionResult final {
-	EFrameWindowTransactionStatus status = EFrameWindowTransactionStatus::Invalid;
-	std::size_t acceptedSurfaceCount = 0;
-	std::size_t rejectedSurfaceCount = 0;
+	const EFrameWindowTransactionStatus status = EFrameWindowTransactionStatus::Invalid;
+	const std::size_t acceptedSurfaceCount = 0;
+	const std::size_t rejectedSurfaceCount = 0;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -66,12 +67,12 @@ struct FrameWindowTransactionResult final {
 };
 
 struct FrameWindowTransactionTelemetry final {
-	std::uint64_t layoutTransactions = 0;
-	std::uint64_t contentRequests = 0;
-	std::uint64_t deviceTransactions = 0;
-	std::uint64_t committedSurfaces = 0;
-	std::uint64_t partialTransactions = 0;
-	std::uint64_t rejectedSurfaceOperations = 0;
+	const std::uint64_t layoutTransactions = 0;
+	const std::uint64_t contentRequests = 0;
+	const std::uint64_t deviceTransactions = 0;
+	const std::uint64_t committedSurfaces = 0;
+	const std::uint64_t partialTransactions = 0;
+	const std::uint64_t rejectedSurfaceOperations = 0;
 };
 
 //! Pure, bounded per-window transaction boundary.
@@ -91,8 +92,7 @@ public:
 	FrameWindowTransaction& operator=(FrameWindowTransaction&&) = delete;
 
 	[[nodiscard]] FrameWindowTransactionResult OpenSurface(
-		const FrameWindowSurfaceSpec& spec,
-		std::uint64_t surfaceLifetimeEpoch = 1);
+		const FrameWindowSurfaceSpec& spec);
 	[[nodiscard]] FrameWindowTransactionResult CloseSurface(
 		FrameSurfaceId surfaceId) noexcept;
 	[[nodiscard]] FrameWindowTransactionResult Close() noexcept;
@@ -117,23 +117,13 @@ public:
 	[[nodiscard]] std::uint64_t LayoutEpoch() const noexcept { return m_layoutEpoch; }
 	[[nodiscard]] std::uint64_t DeviceEpoch() const noexcept { return m_deviceEpoch; }
 	[[nodiscard]] std::size_t Size() const noexcept { return m_surfaces.size(); }
-	[[nodiscard]] const FrameWindowTransactionTelemetry& Telemetry() const noexcept
-	{
-		return m_telemetry;
-	}
+	[[nodiscard]] FrameWindowTransactionTelemetry Telemetry() const noexcept;
 
 private:
-	struct Entry final {
-		explicit Entry(const FrameSurfaceId surfaceId) noexcept
-			: state(surfaceId)
-		{
-		}
-
-		FrameSurfaceCommitState state;
-	};
-
-	[[nodiscard]] Entry* Find(FrameSurfaceId surfaceId) noexcept;
-	[[nodiscard]] const Entry* Find(FrameSurfaceId surfaceId) const noexcept;
+	template<typename Operation>
+	[[nodiscard]] FrameWindowTransactionResult ApplyToOpenSurfaces(Operation operation) noexcept;
+	[[nodiscard]] FrameSurfaceCommitState* Find(FrameSurfaceId surfaceId) noexcept;
+	[[nodiscard]] const FrameSurfaceCommitState* Find(FrameSurfaceId surfaceId) const noexcept;
 	[[nodiscard]] FrameWindowTransactionResult SingleResult(
 		const FrameSurfaceAdapterResult& result) noexcept;
 
@@ -141,8 +131,13 @@ private:
 	std::uint64_t m_layoutEpoch = 1;
 	std::uint64_t m_deviceEpoch = 1;
 	bool m_closed = false;
-	std::vector<std::unique_ptr<Entry>> m_surfaces;
-	FrameWindowTransactionTelemetry m_telemetry;
+	std::vector<std::unique_ptr<FrameSurfaceCommitState>> m_surfaces;
+	std::uint64_t m_layoutTransactions = 0;
+	std::uint64_t m_contentRequests = 0;
+	std::uint64_t m_deviceTransactions = 0;
+	std::uint64_t m_committedSurfaces = 0;
+	std::uint64_t m_partialTransactions = 0;
+	std::uint64_t m_rejectedSurfaceOperations = 0;
 };
 
 } // namespace workbench::rendering

@@ -21,22 +21,20 @@ HarnessOperationId OperationId(std::uint8_t value)
 	return id;
 }
 
-TerminalInputBatch MakeBatch()
+TerminalInputBatch MakeBatch(std::vector<TerminalInputAction> actions)
 {
-	TerminalInputBatch batch;
-	batch.operationId = OperationId(1);
-	batch.target.runtimeGeneration = TerminalRuntimeGeneration{ 1 };
-	batch.target.instanceId = TerminalInstanceId{ 1 };
-	batch.deadline = std::chrono::steady_clock::now() + std::chrono::minutes(1);
-	return batch;
+	TerminalTargetCoordinate target;
+	target.runtimeGeneration = TerminalRuntimeGeneration{ 1 };
+	target.instanceId = TerminalInstanceId{ 1 };
+	return { OperationId(1), target, std::move(actions), 1,
+		std::chrono::steady_clock::now() + std::chrono::minutes(1) };
 }
 
 TEST(TerminalInputBatch, CommitsLiteralAndNamedKeyExactlyOnce)
 {
-	auto batch = MakeBatch();
-	batch.actions.push_back({ TerminalInputActionKind::LiteralText, u"echo ready", TerminalNamedKey::Enter });
-	batch.actions.push_back({ TerminalInputActionKind::NamedKey, {}, TerminalNamedKey::Enter });
-
+	const auto batch = MakeBatch({
+		{ TerminalInputActionKind::LiteralText, u"echo ready", TerminalNamedKey::Enter },
+		{ TerminalInputActionKind::NamedKey, {}, TerminalNamedKey::Enter } });
 	SakuraTerminalInputAdapter adapter;
 	std::vector<std::uint8_t> committed;
 	std::size_t commitCount{};
@@ -55,10 +53,9 @@ TEST(TerminalInputBatch, CommitsLiteralAndNamedKeyExactlyOnce)
 
 TEST(TerminalInputBatch, InvalidUtf16DoesNotPartiallyCommit)
 {
-	auto batch = MakeBatch();
-	batch.actions.push_back({ TerminalInputActionKind::LiteralText, u"valid", TerminalNamedKey::Enter });
-	batch.actions.push_back({ TerminalInputActionKind::LiteralText, std::u16string(1, u'\xd800'), TerminalNamedKey::Enter });
-
+	const auto batch = MakeBatch({
+		{ TerminalInputActionKind::LiteralText, u"valid", TerminalNamedKey::Enter },
+		{ TerminalInputActionKind::LiteralText, std::u16string(1, u'\xd800'), TerminalNamedKey::Enter } });
 	SakuraTerminalInputAdapter adapter;
 	std::size_t commitCount{};
 	TerminalInputBatchCommitter committer;
@@ -74,9 +71,8 @@ TEST(TerminalInputBatch, InvalidUtf16DoesNotPartiallyCommit)
 
 TEST(TerminalInputBatch, EncodesPasteMarkersBeforeTheSingleCommit)
 {
-	auto batch = MakeBatch();
-	batch.actions.push_back({ TerminalInputActionKind::PasteText, u"two lines\n", TerminalNamedKey::Enter });
-
+	const auto batch = MakeBatch({
+		{ TerminalInputActionKind::PasteText, u"two lines\n", TerminalNamedKey::Enter } });
 	SakuraTerminalInputAdapter adapter;
 	std::string committed;
 	TerminalInputBatchCommitter committer;
@@ -92,9 +88,8 @@ TEST(TerminalInputBatch, EncodesPasteMarkersBeforeTheSingleCommit)
 
 TEST(TerminalInputBatch, QueueFullIsTypedAndIsNotRetried)
 {
-	auto batch = MakeBatch();
-	batch.actions.push_back({ TerminalInputActionKind::LiteralText, u"x", TerminalNamedKey::Enter });
-
+	const auto batch = MakeBatch({
+		{ TerminalInputActionKind::LiteralText, u"x", TerminalNamedKey::Enter } });
 	SakuraTerminalInputAdapter adapter;
 	std::size_t commitCount{};
 	TerminalInputBatchCommitter committer;
@@ -108,11 +103,22 @@ TEST(TerminalInputBatch, QueueFullIsTypedAndIsNotRetried)
 	EXPECT_EQ(1u, commitCount);
 }
 
+TEST(TerminalInputBatch, OversizedEncodingDoesNotPublishAnEncodedPrefix)
+{
+	const auto batch = MakeBatch({
+		{ TerminalInputActionKind::LiteralText, u"ok", TerminalNamedKey::Enter },
+		{ TerminalInputActionKind::LiteralText, u"long", TerminalNamedKey::Enter } });
+	SakuraTerminalInputAdapter adapter;
+	TerminalInputBatchEncoder encoder({ .maximumEncodedBytes = 3 });
+	const auto result = encoder.Encode(batch, adapter, false);
+	EXPECT_EQ(ETerminalInputBatchEncodeCode::ResourceExhausted, result.code);
+	EXPECT_TRUE(result.bytes.empty());
+}
+
 TEST(TerminalInputBatch, OversizedEncodingDoesNotReachTheQueue)
 {
-	auto batch = MakeBatch();
-	batch.actions.push_back({ TerminalInputActionKind::LiteralText, u"12345", TerminalNamedKey::Enter });
-
+	const auto batch = MakeBatch({
+		{ TerminalInputActionKind::LiteralText, u"12345", TerminalNamedKey::Enter } });
 	SakuraTerminalInputAdapter adapter;
 	std::size_t commitCount{};
 	TerminalInputBatchLimits limits;

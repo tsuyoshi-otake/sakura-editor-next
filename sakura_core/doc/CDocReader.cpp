@@ -6,6 +6,8 @@
 */
 #include "StdAfx.h"
 #include "CDocReader.h"
+#include <cstdlib>
+#include <limits>
 #include "logic/CDocLine.h"
 #include "logic/CDocLineMgr.h"
 #include "CSelectLang.h"
@@ -17,19 +19,24 @@
 */
 wchar_t* CDocReader::GetAllData(int* pnDataLen)
 {
-	int			nDataLen;
-	int			nLineLen;
-	const CDocLine* 	pDocLine;
-
-	pDocLine = m_pcDocLineMgr->GetDocLineTop();
-	nDataLen = 0;
+	*pnDataLen = 0;
+	// Preserve the caller's free() contract and int character count. Budget
+	// two CRLF units per line plus the final NUL before allocating anything.
+	constexpr int limit = (std::numeric_limits<int>::max)() - 1;
+	int nDataLen = 0;
+	const auto* pDocLine = m_pcDocLineMgr->GetDocLineTop();
 	while( nullptr != pDocLine ){
-		//	Oct. 7, 2002 YAZAKI
-		nDataLen += pDocLine->GetLengthWithoutEOL() + 2;	//	\r\nを追加して返すため+2する。
+		const int length = pDocLine->GetLengthWithoutEOL();
+		if (length < 0 || length > limit - nDataLen - 2) {
+			TopErrorMessage(nullptr, LS(STR_ERR_DLGDOCLM6), limit);
+			return nullptr;
+		}
+		// Oct. 7, 2002 YAZAKI
+		nDataLen += length + 2;
 		pDocLine = pDocLine->GetNextLine();
 	}
 
-	wchar_t* pData = (wchar_t*)malloc( (nDataLen + 1) * sizeof(wchar_t) );
+	auto* pData = static_cast<wchar_t*>(std::malloc((nDataLen + 1) * sizeof(wchar_t)));
 	if( nullptr == pData ){
 		TopErrorMessage( nullptr, LS(STR_ERR_DLGDOCLM6), nDataLen + 1 );
 		return nullptr;
@@ -39,7 +46,7 @@ wchar_t* CDocReader::GetAllData(int* pnDataLen)
 	nDataLen = 0;
 	while( nullptr != pDocLine ){
 		//	Oct. 7, 2002 YAZAKI
-		nLineLen = pDocLine->GetLengthWithoutEOL();
+		const int nLineLen = pDocLine->GetLengthWithoutEOL();
 		if( 0 < nLineLen ){
 			wmemcpy( &pData[nDataLen], pDocLine->GetPtr(), nLineLen );
 			nDataLen += nLineLen;
@@ -55,14 +62,8 @@ wchar_t* CDocReader::GetAllData(int* pnDataLen)
 
 const wchar_t* CDocReader::GetLineStr( CLogicInt nLine, CLogicInt* pnLineLen )
 {
-	const CDocLine* pDocLine;
-	pDocLine = m_pcDocLineMgr->GetLine( nLine );
-	if( nullptr == pDocLine ){
-		*pnLineLen = CLogicInt(0);
-		return nullptr;
-	}
-	// 2002/2/10 aroka CMemory のメンバ変数に直接アクセスしない(inline化されているので速度的な問題はない)
-	return pDocLine->GetDocLineStrWithEOL( pnLineLen );
+	// 2002/2/10 aroka CMemory のメンバ変数に直接アクセスしない
+	return CDocLine::GetDocLineStrWithEOL_Safe(m_pcDocLineMgr->GetLine(nLine), pnLineLen);
 }
 
 /*!
@@ -91,16 +92,12 @@ const wchar_t* CDocReader::GetLineStrWithoutEOL( CLogicInt nLine, int* pnLineLen
 */
 const wchar_t* CDocReader::GetFirstLinrStr( int* pnLineLen )
 {
-	const wchar_t* pszLine;
-	if( CLogicInt(0) == m_pcDocLineMgr->GetLineCount() ){
-		pszLine = nullptr;
+	const auto* line = m_pcDocLineMgr->GetLine(CLogicInt(0));
+	if( !line ){
 		*pnLineLen = 0;
-	}else{
-		pszLine = m_pcDocLineMgr->GetDocLineTop()->GetDocLineStrWithEOL( pnLineLen );
-
-		m_pcDocLineMgr->m_pDocLineCurrent = const_cast<CDocLine*>(m_pcDocLineMgr->GetDocLineTop()->GetNextLine());
+		return nullptr;
 	}
-	return pszLine;
+	return line->GetDocLineStrWithEOL(pnLineLen);
 }
 
 /*!
@@ -108,20 +105,15 @@ const wchar_t* CDocReader::GetFirstLinrStr( int* pnLineLen )
 
 	@param pnLineLen [out] 行の長さが返る。
 	@return 次行の先頭へのポインタ。
-	GetFirstLinrStr()が呼び出されていないとNULLが返る
+	行をまだ取得していない場合と、終端に達した場合はNULLが返る。
 
 */
 const wchar_t* CDocReader::GetNextLinrStr( int* pnLineLen )
 {
-	const wchar_t* pszLine;
-	if( nullptr == m_pcDocLineMgr->m_pDocLineCurrent ){
-		pszLine = nullptr;
+	const auto* line = m_pcDocLineMgr->ReadNextLine();
+	if( !line ){
 		*pnLineLen = 0;
+		return nullptr;
 	}
-	else{
-		pszLine = m_pcDocLineMgr->m_pDocLineCurrent->GetDocLineStrWithEOL( pnLineLen );
-
-		m_pcDocLineMgr->m_pDocLineCurrent = m_pcDocLineMgr->m_pDocLineCurrent->GetNextLine();
-	}
-	return pszLine;
+	return line->GetDocLineStrWithEOL(pnLineLen);
 }

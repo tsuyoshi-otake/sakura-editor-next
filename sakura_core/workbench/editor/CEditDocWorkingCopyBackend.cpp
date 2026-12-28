@@ -6,9 +6,10 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "workbench/editor/CEditDocWorkingCopyBackend.h"
 
-#include "CEditApp.h"
 #include "basis/CEol.h"
 #include "charset/charset.h"
 #include "cmd/COpeBlk.h"
@@ -17,6 +18,8 @@
 #include "io/CFileLoad.h"
 #include <sakura/uri/UriIdentity.h>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <string_view>
 
 namespace workbench::editor {
@@ -25,46 +28,46 @@ namespace {
 
 bool IsRemoteResource(const EditorDocumentIdentity& identity) noexcept
 {
-	return identity.resource && identity.resource->Scheme() == L"vscode-remote";
+	return identity.Resource() && identity.Resource()->Scheme() == L"vscode-remote";
 }
 
 // A legacy reopen command is dispatched inside one empty operation block.
 // It remains owned by the commander, which releases it on return.
 bool HasPendingEdits(const CDocEditor& editor) noexcept
 {
-	const auto* block = editor.m_pcOpeBlk;
+	const auto* block = editor.CurrentOperation();
 	return block && (block->GetNum() != 0 || block->GetRefCount() != 1);
 }
 
-class SoundMuteGuard final {
-public:
-	explicit SoundMuteGuard(bool active) noexcept
-		: m_active(active)
-	{
-		if (m_active) CEditApp::getInstance()->m_cSoundSet.MuteOn();
-	}
-	~SoundMuteGuard()
-	{
-		if (m_active) CEditApp::getInstance()->m_cSoundSet.MuteOff();
-	}
-	SoundMuteGuard(const SoundMuteGuard&) = delete;
-	SoundMuteGuard& operator=(const SoundMuteGuard&) = delete;
+// A legacy save can dispatch UI callbacks. Restore the caller's feedback depth
+// before returning either a native result or a fault to the coordinator.
+template<class Save>
+EditorWorkingCopyBackendResult SaveWithFeedback(IDocSaveInteraction& interaction,
+	const EditorWorkingCopyBackendRequest& source, Save&& save) noexcept
+{
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		ScopedSaveFeedback feedback(interaction, source.saveOptions.suppressFeedback);
+		return save();
+	}, []() noexcept { return EditorWorkingCopyBackendResult{}; });
+}
 
-private:
-	bool m_active = false;
-};
+EditorWorkingCopyBackendResult SavedFile(std::uint64_t version, std::optional<EditorDocumentIdentity> identity)
+{
+	if (!identity) return {};
+	return { EEditorWorkingCopyBackendStatus::Succeeded, version, std::move(identity) };
+}
 
 } // namespace
 
 struct CEditDocWorkingCopyBackend::PreparedRevert {
 	explicit PreparedRevert(CEditDoc& doc)
 		: path(doc.m_cDocFile.GetFilePath())
-		, originalFile(doc.m_cDocFile.m_sFileInfo)
+		, originalFile(doc.m_cDocFile.CaptureFileInfo())
 		, revision(doc.m_cDocLineMgr.GetTextRevision())
 		, generation(doc.m_cLayoutMgr.GetLayoutGeneration())
 		, originalDirty(doc.m_cDocEditor.IsModified())
 		, originalEol(doc.m_cDocEditor.GetNewLineCode().GetType())
-		, reader(doc.m_cDocType.GetDocumentAttribute().m_encoding)
+		, reader(doc.m_cDocType.GetDocumentAttribute().Encoding())
 	{
 		lines.SetMemoryResource(doc.m_cDocLineMgr.GetMemoryResource());
 	}
@@ -77,7 +80,7 @@ struct CEditDocWorkingCopyBackend::PreparedRevert {
 			lines.GetMemoryResource() == doc.m_cDocLineMgr.GetMemoryResource() &&
 			originalDirty == doc.m_cDocEditor.IsModified() &&
 			originalEol == doc.m_cDocEditor.GetNewLineCode().GetType() &&
-			originalFile.Matches(doc.m_cDocFile.m_sFileInfo) &&
+			originalFile.Matches(doc.m_cDocFile.CaptureFileInfo()) &&
 			path == std::wstring_view(doc.m_cDocFile.GetFilePath());
 	}
 
@@ -87,7 +90,7 @@ struct CEditDocWorkingCopyBackend::PreparedRevert {
 		FILETIME write{};
 		if (encoding == CODE_AUTODETECT ||
 			reader.FileOpen(path.c_str(), sizeof(void*) == 8, encoding,
-				GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode(), &bom,
+				legacy::shareddata::RequireSharedDataCapabilities().Settings().AutoMimeDecode(), &bom,
 				CFileLoad::OpenMode::StableSnapshot) != encoding ||
 			!reader.GetFileTime(nullptr, nullptr, &write)) return false;
 		file.SetCodeSet(encoding, bom);
@@ -101,8 +104,8 @@ struct CEditDocWorkingCopyBackend::PreparedRevert {
 			if (status != RESULT_COMPLETE) return false;
 			append.AddLineStrXMove(&line);
 		}
-		const auto& defaults = doc.m_cDocType.GetDocumentAttribute().m_encoding;
-		eol = encoding == defaults.m_eDefaultCodetype ? defaults.m_eDefaultEoltype : EEolType::cr_and_lf;
+		const auto& defaults = doc.m_cDocType.GetDocumentAttribute().Encoding();
+		eol = defaults.EolFor(encoding);
 		if (const auto* first = lines.GetDocLineTop(); first && first->GetEol().IsValid()) {
 			eol = first->GetEol().GetType();
 		}
@@ -114,10 +117,8 @@ struct CEditDocWorkingCopyBackend::PreparedRevert {
 	{
 		doc.m_cDocLineMgr.SwapRevertLines(lines);
 		doc.m_cLayoutMgr.SwapRevertLayout(layout);
-		doc.m_cDocEditor.m_cOpeBuf.SwapRevertHistory(history);
-		std::swap(doc.m_cDocFile.m_sFileInfo, file);
-		doc.m_cDocEditor.SetNewLineCode(applied ? originalEol : eol);
-		doc.m_cDocEditor.SetModified(applied && originalDirty, false);
+		doc.m_cDocEditor.SwapRevertState(history, eol, dirty);
+		doc.m_cDocFile.SwapRevertFileInfo(file);
 		applied = !applied;
 	}
 
@@ -138,113 +139,85 @@ private:
 	COpeBuf history;
 	SFileInfo file;
 	EEolType eol = EEolType::none;
+	bool dirty = false;
 	bool applied = false;
 };
 
-CEditDocWorkingCopyBackend::CEditDocWorkingCopyBackend(CEditDoc& document) noexcept
-	: m_document(document)
+CEditDocWorkingCopyBackend::CEditDocWorkingCopyBackend(CEditDoc& document, IDocSaveInteraction& saveInteraction) noexcept
+	: m_document(document), m_saveInteraction(saveInteraction)
 {
 }
 
 CEditDocWorkingCopyBackend::~CEditDocWorkingCopyBackend()
 {
-	if (m_revert) RollbackPreparedRevert({ m_revertSequence });
+	if (m_revert) RollbackPreparedRevert(EditorWorkingCopyRevertTransaction{ m_revertSequence });
 }
 
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::Save(const EditorWorkingCopyBackendRequest& request)
 {
 	if (m_document.IsRemoteDocument() || IsRemoteResource(request.identity)) {
-		return { .status = EEditorWorkingCopyBackendStatus::Unsupported };
+		return { EEditorWorkingCopyBackendStatus::Unsupported, 0 };
 	}
 	if (!request.identity.IsValid()) {
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
+		return { EEditorWorkingCopyBackendStatus::Failed, 0 };
 	}
 
-	try {
-		SoundMuteGuard feedback(request.saveOptions.suppressFeedback);
-		if (m_document.m_cDocFileOperation.FileSave()) {
-			auto resultingIdentity = CurrentFileIdentity();
-			if (!resultingIdentity) return { .status = EEditorWorkingCopyBackendStatus::Failed };
-			return {
-				.status = EEditorWorkingCopyBackendStatus::Succeeded,
-				.successfulVersion = request.version,
-				.resultingIdentity = std::move(resultingIdentity),
-			};
+	return SaveWithFeedback(m_saveInteraction, request, [&] {
+		if (!m_document.m_cDocFileOperation.FileSave(m_saveInteraction)) {
+			return FromLegacyResult(m_document.m_cDocFileOperation.GetLastSaveResult(), request.version);
 		}
-		return FromLegacyResult(m_document.m_cDocFileOperation.GetLastSaveResult(), request.version);
-	}
-	catch (...) {
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
-	}
+		return SavedFile(request.version, CurrentFileIdentity());
+	});
 }
 
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::SaveAs(const EditorWorkingCopySaveAsBackendRequest& request)
 {
 	if (m_document.IsRemoteDocument() || IsRemoteResource(request.source.identity)
 		|| (request.targetIdentity && IsRemoteResource(*request.targetIdentity))) {
-		return { .status = EEditorWorkingCopyBackendStatus::Unsupported };
+		return { EEditorWorkingCopyBackendStatus::Unsupported, 0 };
 	}
 	if (!request.source.identity.IsValid()) {
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
+		return { EEditorWorkingCopyBackendStatus::Failed, 0 };
 	}
 
-	try {
-		const auto encoding = ToLegacyEncoding(request.source.saveOptions.encodingId);
-		if (!encoding) return { .status = EEditorWorkingCopyBackendStatus::Failed };
-		const auto lineEnding = ToLegacyLineEnding(request.source.saveOptions.lineEnding);
-		bool saved = false;
-		SoundMuteGuard feedback(request.source.saveOptions.suppressFeedback);
+	const auto& options = request.source.saveOptions;
+	const auto encoding = ToLegacyEncoding(options.encodingId);
+	if (!encoding) return {};
+	const auto lineEnding = ToLegacyLineEnding(options.lineEnding);
+	return SaveWithFeedback(m_saveInteraction, request.source, [&]() -> EditorWorkingCopyBackendResult {
+		std::wstring path;
 		if (request.targetIdentity) {
 			const auto& target = *request.targetIdentity;
-			if (!target.IsValid() || !target.resource || target.opaqueId) {
-				return { .status = EEditorWorkingCopyBackendStatus::Failed };
-			}
-			auto targetPath = target.resource->ToWindowsPath();
-			if (!targetPath) return { .status = EEditorWorkingCopyBackendStatus::Failed };
-			saved = m_document.m_cDocFileOperation.FileSaveAs(
-				targetPath.value->c_str(), *encoding, lineEnding, false);
+			if (!target.IsValid() || !target.Resource() || target.OpaqueId()) return {};
+			auto targetPath = target.Resource()->ToWindowsPath();
+			if (!targetPath) return {};
+			path = std::move(targetPath).TakeValue();
+		} else if (!options.suggestedTarget.empty() && !Utf8ToWideStrict(options.suggestedTarget, path)) {
+			return {};
 		}
-		else {
-			std::wstring suggestedTarget;
-			if (!request.source.saveOptions.suggestedTarget.empty()
-				&& !Utf8ToWideStrict(request.source.saveOptions.suggestedTarget, suggestedTarget)) {
-				return { .status = EEditorWorkingCopyBackendStatus::Failed };
-			}
-			saved = m_document.m_cDocFileOperation.FileSaveAs(
-				suggestedTarget.empty() ? nullptr : suggestedTarget.c_str(), *encoding, lineEnding, true);
-		}
-
-		if (!saved) {
+		const bool selectTarget = !request.targetIdentity;
+		if (!m_document.m_cDocFileOperation.FileSaveAs(m_saveInteraction,
+			selectTarget && path.empty() ? nullptr : path.c_str(), *encoding, lineEnding, selectTarget)) {
 			return FromLegacyResult(m_document.m_cDocFileOperation.GetLastSaveResult(), request.source.version);
 		}
-
-		auto resultingIdentity = CurrentFileIdentity();
-		if (!resultingIdentity) return { .status = EEditorWorkingCopyBackendStatus::Failed };
-		return {
-			.status = EEditorWorkingCopyBackendStatus::Succeeded,
-			.successfulVersion = request.source.version,
-			.resultingIdentity = std::move(resultingIdentity),
-		};
-	}
-	catch (...) {
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
-	}
+		return SavedFile(request.source.version, CurrentFileIdentity());
+	});
 }
 
 EditorWorkingCopyBackendRevertPrepareResult CEditDocWorkingCopyBackend::PrepareRevert(const EditorWorkingCopyBackendRequest& request)
 {
 	if (m_document.IsRemoteDocument() || IsRemoteResource(request.identity)
-		|| !request.identity.resource || request.identity.opaqueId) {
-		return { .result = { .status = EEditorWorkingCopyBackendStatus::Unsupported } };
+		|| !request.identity.Resource() || request.identity.OpaqueId()) {
+		return { { EEditorWorkingCopyBackendStatus::Unsupported, 0 }, {} };
 	}
 	constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
 	if (m_revert || m_revertSequence == maximum || request.version == maximum ||
 		HasPendingEdits(m_document.m_cDocEditor) || m_document.m_cDocLineMgr.IsMutating() ||
 		m_document.m_cLayoutMgr.GetLayoutGeneration() == maximum) return {};
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> EditorWorkingCopyBackendRevertPrepareResult {
 		const auto current = CurrentFileIdentity();
 		if (!current || !request.identity.IsValid() ||
-			!platform::uri::UriIdentityService::IsEqual(*request.identity.resource, *current->resource)) return {};
+			!platform::uri::UriIdentityService::IsEqual(*request.identity.Resource(), *current->Resource())) return {};
 		const auto overrideEncoding = ToLegacyEncoding(request.revertEncodingId);
 		if (!overrideEncoding) return {};
 		const auto encoding = request.revertEncodingId ? *overrideEncoding : m_document.m_cDocFile.GetLoadedCodeSet();
@@ -252,13 +225,12 @@ EditorWorkingCopyBackendRevertPrepareResult CEditDocWorkingCopyBackend::PrepareR
 		if (!stage->Load(m_document, encoding)) return {};
 		m_revert = std::move(stage);
 		return {
-			.result = { .status = EEditorWorkingCopyBackendStatus::Succeeded, .successfulVersion = request.version + 1 },
-			.transaction = { ++m_revertSequence },
+			{ EEditorWorkingCopyBackendStatus::Succeeded, request.version + 1 },
+			EditorWorkingCopyRevertTransaction{ ++m_revertSequence },
 		};
-	}
-	catch (...) {
+	}, [&]() -> EditorWorkingCopyBackendRevertPrepareResult {
 		return {};
-	}
+	});
 }
 
 EEditorWorkingCopyBackendRevertApplyStatus CEditDocWorkingCopyBackend::ApplyPreparedRevert(
@@ -286,30 +258,25 @@ void CEditDocWorkingCopyBackend::RollbackPreparedRevert(EditorWorkingCopyRevertT
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::PrepareClose(const EditorWorkingCopyBackendRequest& request)
 {
 	if (!request.identity.IsValid()) {
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
+		return { EEditorWorkingCopyBackendStatus::Failed, 0 };
 	}
 
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> EditorWorkingCopyBackendResult {
 		if (m_document.m_cDocFileOperation.PrepareFileClose(request.suppressCloseConfirmation)) {
-			return { .status = EEditorWorkingCopyBackendStatus::Succeeded, .successfulVersion = request.version };
+			return { EEditorWorkingCopyBackendStatus::Succeeded, request.version };
 		}
 		return FromLegacyResult(m_document.m_cDocFileOperation.GetLastCloseResult(), request.version);
-	}
-	catch (...) {
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
-	}
+	}, []() noexcept { return EditorWorkingCopyBackendResult{}; });
 }
 
 void CEditDocWorkingCopyBackend::CommitClose(const EditorWorkingCopyBackendRequest& request) noexcept
 {
 	// CDocFileOperation contains the best-effort per-step isolation. Keep a final guard here because
 	// the IEditorWorkingCopyBackend contract guarantees no exception after the core close commits.
-	try {
+	(void)platform::foundation::CallbackBoundary::Try([&] {
 		m_document.m_cDocFileOperation.CommitFileClose(
 			request.closeDisposition == EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument);
-	}
-	catch (...) {
-	}
+	});
 }
 
 std::optional<EditorDocumentIdentity> CEditDocWorkingCopyBackend::CurrentFileIdentity() const
@@ -318,7 +285,7 @@ std::optional<EditorDocumentIdentity> CEditDocWorkingCopyBackend::CurrentFileIde
 	if (!file.GetFilePathClass().IsValidPath()) return std::nullopt;
 	auto uri = platform::uri::Uri::FromWindowsPath(file.GetFilePath());
 	if (!uri) return std::nullopt;
-	return EditorDocumentIdentity{ .resource = std::move(*uri.value) };
+	return EditorDocumentIdentity::FromResource(std::move(uri).TakeValue());
 }
 
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::FromLegacyResult(EDocFileOperationResult result,
@@ -326,12 +293,12 @@ EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::FromLegacyResult(EDoc
 {
 	switch (result) {
 	case EDocFileOperationResult::Succeeded:
-		return { .status = EEditorWorkingCopyBackendStatus::Succeeded, .successfulVersion = successfulVersion };
+		return { EEditorWorkingCopyBackendStatus::Succeeded, successfulVersion };
 	case EDocFileOperationResult::Cancelled:
-		return { .status = EEditorWorkingCopyBackendStatus::Cancelled };
+		return { EEditorWorkingCopyBackendStatus::Cancelled, 0 };
 	case EDocFileOperationResult::Failed:
 	default:
-		return { .status = EEditorWorkingCopyBackendStatus::Failed };
+		return { EEditorWorkingCopyBackendStatus::Failed, 0 };
 	}
 }
 
@@ -367,12 +334,16 @@ bool CEditDocWorkingCopyBackend::Utf8ToWideStrict(const std::string& value, std:
 	const auto length = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
 	if (length <= 0) return false;
 	try {
-		converted.resize(static_cast<std::size_t>(length));
-	} catch (...) {
+		std::wstring candidate(static_cast<std::size_t>(length), L'\0');
+		if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+			candidate.data(), length) != length) return false;
+		converted.swap(candidate);
+		return true;
+	} catch (const std::bad_alloc&) {
+		return false;
+	} catch (const std::length_error&) {
 		return false;
 	}
-	return ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-		converted.data(), length) == length;
 }
 
 } // namespace workbench::editor

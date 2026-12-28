@@ -7,6 +7,7 @@
 #pragma once
 
 #include "workbench/rendering/FrameDeviceDomainModel.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/rendering/FramePresentationSurfaceRegistry.h"
 #include "workbench/rendering/FrameRuntimeTelemetry.h"
 
@@ -16,7 +17,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <limits>
+#include <tuple>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -58,24 +60,24 @@ struct FramePresentationOwnerOptions final {
 	// resources are no longer created from this option: a target must be
 	// explicitly registered per stable surface below. This prevents an empty
 	// global swapchain from ever being attached over UI-owned pixels.
-	HWND targetWindow = nullptr;
-	std::uint32_t width = 1;
-	std::uint32_t height = 1;
-	std::uint32_t bufferCount = 2;
-	bool allowHardware = true;
-	bool allowWarp = true;
-	bool allowHardwareReprobe = true;
-	bool forceSoftware = false;
-	bool presentDoNotWait = true;
-	bool enableDebugLayer = false;
+	const cxx::WindowMessage::Handle targetWindow = nullptr;
+	const std::uint32_t width = 1;
+	const std::uint32_t height = 1;
+	const std::uint32_t bufferCount = 2;
+	const bool allowHardware = true;
+	const bool allowWarp = true;
+	const bool allowHardwareReprobe = true;
+	const bool forceSoftware = false;
+	const bool presentDoNotWait = true;
+	const bool enableDebugLayer = false;
 	// Fault injection is deterministic and owner-thread-only. It is useful for
 	// proving Hardware -> WARP -> software terminal transitions without a GPU.
-	bool failHardwareCreation = false;
-	bool failWarpCreation = false;
-	bool failCompositionCreation = false;
-	std::size_t maximumSoftwareBytes = 64u * 1024u * 1024u;
-	std::size_t maximumNativeSurfaceBytes = 64u * 1024u * 1024u;
-	std::size_t maximumSurfaceCount = 256;
+	const bool failHardwareCreation = false;
+	const bool failWarpCreation = false;
+	const bool failCompositionCreation = false;
+	const std::size_t maximumSoftwareBytes = 64u * 1024u * 1024u;
+	const std::size_t maximumNativeSurfaceBytes = 64u * 1024u * 1024u;
+	const std::size_t maximumSurfaceCount = 256;
 };
 
 //! Native target registration for one stable logical surface.
@@ -85,22 +87,27 @@ struct FramePresentationOwnerOptions final {
 //! HWND, posts to it, or waits for its UI thread. x/y are offsets in the
 //! target's client coordinate space and are applied to that surface's visual.
 struct FrameNativeSurfaceRegistration final {
-	FramePresentationSurfaceSpec presentation{};
-	HWND targetWindow = nullptr;
-	LONG x = 0;
-	LONG y = 0;
+	const FramePresentationSurfaceSpec presentation{};
+	const cxx::WindowMessage::Handle targetWindow = nullptr;
+	const LONG x = 0;
+	const LONG y = 0;
 
-	[[nodiscard]] bool IsValid() const noexcept
+	//! Logical-only registrations are admissible. Check the borrowed native
+	//! target only at the composition boundary, on the presentation owner.
+	[[nodiscard]] bool HasLiveTarget() const noexcept
 	{
-		return presentation.surfaceId != 0
-			&& presentation.surfaceLifetimeEpoch != 0
-			&& presentation.deviceEpoch != 0
-			&& presentation.layoutEpoch != 0
-			&& presentation.width != 0
-			&& presentation.height != 0
-			&& presentation.width <= kFrameMaximumNativeSurfaceDimension
-			&& presentation.height <= kFrameMaximumNativeSurfaceDimension;
+		return targetWindow && ::IsWindow(targetWindow) != FALSE;
 	}
+
+	//! Geometry determines which swap chain and visual can be reused. A
+	//! lifetime or target change must create an independent resource set.
+	[[nodiscard]] bool CanReuseVisual(const FrameNativeSurfaceRegistration& next) const noexcept
+	{
+		return targetWindow && targetWindow == next.targetWindow && std::tie(x, y) == std::tie(next.x, next.y)
+			&& presentation.SameGeometry(next.presentation);
+	}
+
+	[[nodiscard]] bool IsValid() const noexcept;
 };
 
 using FrameNativeSurfaceSpec = FrameNativeSurfaceRegistration;
@@ -118,75 +125,79 @@ using FrameNativeSurfaceSpec = FrameNativeSurfaceRegistration;
 //! dirtyRect.width * 4).  The owner still uploads the same destination box,
 //! but never requires a full-surface CPU allocation for that path.
 struct FrameNativeSurfaceFrame final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t surfaceLifetimeEpoch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::uint64_t displayEpoch = 0;
-	std::uint64_t layoutEpoch = 0;
-	std::uint64_t requestId = 0;
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	std::uint32_t pitch = 0;
-	RECT dirtyRect{};
-	bool compactDirtyPayload = false;
-	std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t surfaceLifetimeEpoch = 0;
+	const std::uint64_t deviceEpoch = 0;
+	const std::uint64_t displayEpoch = 0;
+	const std::uint64_t layoutEpoch = 0;
+	const std::uint64_t requestId = 0;
+	const std::uint32_t width = 0;
+	const std::uint32_t height = 0;
+	const std::uint32_t pitch = 0;
+	const RECT dirtyRect{};
+	const bool compactDirtyPayload = false;
+	const std::shared_ptr<const std::vector<std::uint8_t>> pixels{};
 
-	[[nodiscard]] bool IsValid() const noexcept
-	{
-		if (surfaceId == 0 || surfaceLifetimeEpoch == 0 || deviceEpoch == 0
-			|| displayEpoch == 0 || layoutEpoch == 0 || requestId == 0
-			|| width == 0 || height == 0
-			|| width > kFrameMaximumNativeSurfaceDimension
-			|| height > kFrameMaximumNativeSurfaceDimension
-			|| width > (std::numeric_limits<std::uint32_t>::max)() / 4u
-			|| !pixels) {
-			return false;
-		}
-		const RECT full{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
-		const bool fullSurface = dirtyRect.left == 0 && dirtyRect.top == 0
-			&& dirtyRect.right == 0 && dirtyRect.bottom == 0;
-		if (!fullSurface && (dirtyRect.left < full.left || dirtyRect.top < full.top
-			|| dirtyRect.right > full.right || dirtyRect.bottom > full.bottom
-			|| dirtyRect.left >= dirtyRect.right || dirtyRect.top >= dirtyRect.bottom)) {
-			return false;
-		}
-		if (fullSurface && compactDirtyPayload) return false;
-		const auto payloadWidth = fullSurface
-			? width : static_cast<std::uint32_t>(dirtyRect.right - dirtyRect.left);
-		const auto payloadHeight = fullSurface
-			? height : static_cast<std::uint32_t>(dirtyRect.bottom - dirtyRect.top);
-		if (payloadWidth > (std::numeric_limits<std::uint32_t>::max)() / 4u
-			|| pitch == 0 || pitch < payloadWidth * 4u
-			|| payloadHeight > (std::numeric_limits<std::size_t>::max)() / pitch) {
-			return false;
-		}
-		const auto requiredBytes = static_cast<std::size_t>(pitch) * payloadHeight;
-		return requiredBytes <= pixels->size();
-	}
-
-	[[nodiscard]] std::size_t PayloadBytes() const noexcept
-	{
-		const bool compact = compactDirtyPayload
-			&& dirtyRect.right > dirtyRect.left && dirtyRect.bottom > dirtyRect.top;
-		const auto rows = compact
-			? static_cast<std::size_t>(dirtyRect.bottom - dirtyRect.top)
-			: static_cast<std::size_t>(height);
-		if (pitch == 0 || rows > (std::numeric_limits<std::size_t>::max)() / pitch) {
-			return 0;
-		}
-		return static_cast<std::size_t>(pitch) * rows;
-	}
+	[[nodiscard]] bool IsValid() const noexcept;
+	[[nodiscard]] std::size_t PayloadBytes() const noexcept;
 };
 
+//! One validated copy is shared by the owner and its depth-one mailbox.
 struct FrameSoftwarePublication final {
-	std::uint32_t width = 0;
-	std::uint32_t height = 0;
-	std::uint32_t pitch = 0;
-	std::uint64_t deviceEpoch = 0;
-	std::vector<std::uint8_t> pixels;
+	FrameSoftwarePublication(std::uint32_t frameWidth, std::uint32_t frameHeight,
+		std::uint32_t rowPitch, std::uint64_t epoch, std::span<const std::uint8_t> data)
+		: width(frameWidth), height(frameHeight), pitch(rowPitch), deviceEpoch(epoch),
+		  pixels(data.begin(), data.end()) {}
+
+	const std::uint32_t width;
+	const std::uint32_t height;
+	const std::uint32_t pitch;
+	const std::uint64_t deviceEpoch;
+	const std::vector<std::uint8_t> pixels;
 };
 
-struct FramePresentationOwnerTelemetry final {
+//! Only the presentation owner records attempts and completions. Runtime
+//! readers receive a value copy across the existing owner mutex.
+class FramePresentationOwnerTelemetry final {
+public:
+	[[nodiscard]] std::uint64_t HardwareCreationAttempts() const noexcept { return hardwareCreationAttempts; }
+	[[nodiscard]] std::uint64_t HardwareCreationFailures() const noexcept { return hardwareCreationFailures; }
+	[[nodiscard]] std::uint64_t WarpCreationAttempts() const noexcept { return warpCreationAttempts; }
+	[[nodiscard]] std::uint64_t WarpCreationFailures() const noexcept { return warpCreationFailures; }
+	[[nodiscard]] std::uint64_t PresentCalls() const noexcept { return presentCalls; }
+	[[nodiscard]] std::uint64_t PresentSuccesses() const noexcept { return presentSuccesses; }
+	[[nodiscard]] std::uint64_t PresentBackpressureSkips() const noexcept { return presentBackpressureSkips; }
+	[[nodiscard]] std::uint64_t PresentNotReadySkips() const noexcept { return presentNotReadySkips; }
+	[[nodiscard]] std::uint64_t PresentDeviceLosses() const noexcept { return presentDeviceLosses; }
+	[[nodiscard]] std::uint64_t PresentFailures() const noexcept { return presentFailures; }
+	[[nodiscard]] std::int64_t LastPresentResult() const noexcept { return lastPresentResult; }
+	[[nodiscard]] std::uint64_t LastPresentDurationMicroseconds() const noexcept { return lastPresentDurationMicroseconds; }
+	[[nodiscard]] std::uint64_t MaximumPresentDurationMicroseconds() const noexcept { return maximumPresentDurationMicroseconds; }
+	[[nodiscard]] std::uint64_t ResizeCalls() const noexcept { return resizeCalls; }
+	[[nodiscard]] std::uint64_t CompositionCommits() const noexcept { return compositionCommits; }
+	[[nodiscard]] std::uint64_t SoftwarePublications() const noexcept { return softwarePublications; }
+	[[nodiscard]] std::uint64_t NativeUnavailableFallbacks() const noexcept { return nativeUnavailableFallbacks; }
+	[[nodiscard]] std::uint64_t NativeSurfaceRegistrations() const noexcept { return nativeSurfaceRegistrations; }
+	[[nodiscard]] std::uint64_t NativeSurfaceResourceCreations() const noexcept { return nativeSurfaceResourceCreations; }
+	[[nodiscard]] std::uint64_t NativeSurfaceResourceFailures() const noexcept { return nativeSurfaceResourceFailures; }
+	[[nodiscard]] std::uint64_t NativeSurfaceUploadCalls() const noexcept { return nativeSurfaceUploadCalls; }
+	[[nodiscard]] std::uint64_t NativeSurfaceUploadBytes() const noexcept { return nativeSurfaceUploadBytes; }
+	[[nodiscard]] std::uint64_t NativeSurfaceDirtyRectUpdates() const noexcept { return nativeSurfaceDirtyRectUpdates; }
+	[[nodiscard]] std::uint64_t ReadbackObservations() const noexcept { return readbackObservations; }
+	[[nodiscard]] std::uint64_t ReadbackCompletions() const noexcept { return readbackCompletions; }
+	[[nodiscard]] std::uint64_t ReadbackBytes() const noexcept { return readbackBytes; }
+	[[nodiscard]] std::uint64_t LastReadbackRequestId() const noexcept { return lastReadbackRequestId; }
+	[[nodiscard]] std::uint64_t DeviceLossRecoveries() const noexcept { return deviceLossRecoveries; }
+	[[nodiscard]] std::uint64_t FailedTransitions() const noexcept { return failedTransitions; }
+
+private:
+	friend class FramePresentationOwner;
+
+	void RecordNativeUnavailable() noexcept;
+	void RecordUpload(std::uint64_t bytes, bool partial) noexcept;
+	void RecordPresentResult(std::int64_t result, std::uint64_t duration) noexcept;
+	void RecordReadback(const FrameReadbackObservation& observation) noexcept;
+
 	std::uint64_t hardwareCreationAttempts = 0;
 	std::uint64_t hardwareCreationFailures = 0;
 	std::uint64_t warpCreationAttempts = 0;
@@ -219,10 +230,10 @@ struct FramePresentationOwnerTelemetry final {
 };
 
 struct FramePresentationOwnerResult final {
-	EFramePresentationOwnerStatus status = EFramePresentationOwnerStatus::Invalid;
-	EFramePresentationOwnerState state = EFramePresentationOwnerState::Failed;
-	HRESULT hresult = S_OK;
-	std::uint64_t deviceEpoch = 0;
+	const EFramePresentationOwnerStatus status = EFramePresentationOwnerStatus::Invalid;
+	const EFramePresentationOwnerState state = EFramePresentationOwnerState::Failed;
+	const HRESULT hresult = S_OK;
+	const std::uint64_t deviceEpoch = 0;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -317,7 +328,7 @@ public:
 	{
 		return m_telemetry;
 	}
-	[[nodiscard]] const FrameDeviceDomainTelemetry& DeviceTelemetry() const noexcept
+	[[nodiscard]] FrameDeviceDomainTelemetry DeviceTelemetry() const noexcept
 	{
 		return m_deviceDomain.Telemetry();
 	}
@@ -335,7 +346,9 @@ public:
 	{
 		return m_nativeSurfaceRegistrations.size();
 	}
-	[[nodiscard]] const FrameSoftwarePublication& LastSoftwarePublication() const noexcept
+	//! Owner-thread view. A retained publication survives replacement. Empty
+	//! until the first successful software commit.
+	[[nodiscard]] std::shared_ptr<const FrameSoftwarePublication> LastSoftwarePublication() const noexcept
 	{
 		return m_lastSoftwarePublication;
 	}
@@ -385,7 +398,8 @@ private:
 	void SetFallbackState() noexcept;
 	void SetFailed(HRESULT failure) noexcept;
 
-	FramePresentationOwnerOptions m_options;
+	const FramePresentationOwnerOptions m_options;
+	const std::uint32_t m_bufferCount;
 	std::unique_ptr<GpuResources> m_gpu;
 	FrameDeviceDomainModel m_deviceDomain;
 	FramePresentationSurfaceRegistry m_surfaceRegistry;
@@ -400,12 +414,12 @@ private:
 	// publication mailbox lock-free at the ownership boundary without the
 	// deprecated free-function atomic_load/store/exchange overloads.
 	std::atomic<std::shared_ptr<const FrameSoftwarePublication>> m_softwareMailbox;
-	FrameSoftwarePublication m_lastSoftwarePublication;
-	std::unordered_map<FrameSurfaceId, FrameNativeSurfaceRegistration>
+	std::shared_ptr<const FrameSoftwarePublication> m_lastSoftwarePublication;
+	std::unordered_map<FrameSurfaceId, std::optional<FrameNativeSurfaceRegistration>>
 		m_nativeSurfaceRegistrations;
 	std::unordered_map<FrameSurfaceId, std::unique_ptr<NativeSurfaceResources>>
 		m_nativeSurfaces;
-	std::unordered_map<HWND, std::unique_ptr<NativeTargetResources>>
+	std::unordered_map<cxx::WindowMessage::Handle, std::unique_ptr<NativeTargetResources>>
 		m_nativeTargets;
 };
 

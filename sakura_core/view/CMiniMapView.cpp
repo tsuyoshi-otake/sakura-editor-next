@@ -9,10 +9,11 @@
 #include "StdAfx.h"
 #include "view/CMiniMapView.h"
 
-#include "doc/CEditDoc.h"
+#include "window/CEditWnd.h"
 
-BOOL CMiniMapView::Create( HWND hWndParent )
+BOOL CMiniMapView::Create()
 {
-	auto pcEditDoc = CEditDoc::getInstance();
-	return CEditView::Create( hWndParent, pcEditDoc, -1, FALSE, true );
+	auto& frame = Frame();
+	if (!frame.GetDocument() || !frame.GetHwnd()) return FALSE;
+	return CEditView::Create(frame.GetHwnd(), frame.GetDocument(), -1, FALSE, true);
 }

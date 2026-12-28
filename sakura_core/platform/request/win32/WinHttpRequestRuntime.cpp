@@ -6,6 +6,7 @@
 */
 
 #include <sakura/request/win32/WinHttpRequestRuntime.h>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <windows.h>
 #include <winhttp.h>
@@ -109,29 +110,26 @@ ETransportFailure FailureForWinHttpError(DWORD error) noexcept
 
 bool IsHeaderNameValid(std::wstring_view name) noexcept
 {
-	if (name.empty()) return false;
-	for (const auto character : name) {
+	return !name.empty() && std::ranges::all_of(name, [](wchar_t character) {
 		if ((character >= L'0' && character <= L'9') || (character >= L'A' && character <= L'Z') ||
-			(character >= L'a' && character <= L'z')) continue;
+			(character >= L'a' && character <= L'z')) return true;
 		switch (character) {
 		case L'!': case L'#': case L'$': case L'%': case L'&': case L'\'': case L'*': case L'+':
-		case L'-': case L'.': case L'^': case L'_': case L'`': case L'|': case L'~': continue;
+		case L'-': case L'.': case L'^': case L'_': case L'`': case L'|': case L'~': return true;
 		default: return false;
 		}
-	}
-	return true;
+	});
 }
 
 bool IsRequestShapeValid(const TransportRequest& request) noexcept
 {
-	if (request.method.empty() || request.url.empty() || request.url.find(L'\0') != std::wstring::npos || request.limits.maxResponseHeaderBytes == 0 ||
-		request.limits.maxResponseBodyBytes == 0) return false;
-	if (request.limits.timeout && *request.limits.timeout <= std::chrono::milliseconds::zero()) return false;
-	if (!IsHeaderNameValid(request.method)) return false;
-	for (const auto& header : request.headers) {
-		if (!IsHeaderNameValid(header.name) || header.value.find_first_of(L"\r\n") != std::wstring::npos) return false;
-	}
-	return true;
+	if (request.Method().empty() || request.Url().empty() || request.Url().find(L'\0') != std::wstring::npos || request.Limits().MaxResponseHeaderBytes() == 0 ||
+		request.Limits().MaxResponseBodyBytes() == 0) return false;
+	if (request.Limits().Timeout() && *request.Limits().Timeout() <= std::chrono::milliseconds::zero()) return false;
+	if (!IsHeaderNameValid(request.Method())) return false;
+	return std::ranges::all_of(request.Headers(), [](const HttpHeader& header) {
+		return IsHeaderNameValid(header.Name()) && header.Value().find_first_of(L"\r\n") == std::wstring::npos;
+	});
 }
 
 bool IsManualProxyValid(std::wstring_view proxyUrl, std::wstring& proxyName)
@@ -186,10 +184,10 @@ bool CrackTargetUrl(std::wstring_view url, std::wstring& host, INTERNET_PORT& po
 
 std::optional<std::chrono::steady_clock::time_point> EffectiveDeadline(const TransportRequest& request)
 {
-	if (request.deadline || !request.limits.timeout) return request.deadline;
+	if (request.Deadline() || !request.Limits().Timeout()) return request.Deadline();
 	const auto now = std::chrono::steady_clock::now();
 	const auto maximum = std::chrono::steady_clock::time_point::max() - now;
-	return *request.limits.timeout >= maximum ? std::chrono::steady_clock::time_point::max() : now + *request.limits.timeout;
+	return *request.Limits().Timeout() >= maximum ? std::chrono::steady_clock::time_point::max() : now + *request.Limits().Timeout();
 }
 
 int RemainingTimeoutMilliseconds(const std::optional<std::chrono::steady_clock::time_point>& deadline)
@@ -225,34 +223,37 @@ bool DisableAutomaticLogon(HINTERNET session)
 
 bool DecodeCredentialSecret(const RequestCredential& credential, WipedWideString& decoded)
 {
-	if (credential.secret.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
-		credential.userName.find(L'\0') != std::wstring::npos) return false;
-	if (credential.secret.empty()) return true;
+	if (credential.Secret().size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+		credential.UserName().find(L'\0') != std::wstring::npos) return false;
+	if (credential.Secret().empty()) return true;
 	const int count = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-		reinterpret_cast<const char*>(credential.secret.data()), static_cast<int>(credential.secret.size()), nullptr, 0);
+		reinterpret_cast<const char*>(credential.Secret().data()), static_cast<int>(credential.Secret().size()), nullptr, 0);
 	if (count <= 0) return false;
 	decoded.Value().resize(static_cast<std::size_t>(count));
 	return ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-		reinterpret_cast<const char*>(credential.secret.data()), static_cast<int>(credential.secret.size()), decoded.Value().data(), count) == count;
+		reinterpret_cast<const char*>(credential.Secret().data()), static_cast<int>(credential.Secret().size()), decoded.Value().data(), count) == count;
 }
 
 bool ApplyCredential(HINTERNET request, const RequestCredential& credential, DWORD target, DWORD scheme)
 {
 	WipedWideString secret;
 	if (!DecodeCredentialSecret(credential, secret)) return false;
-	return ::WinHttpSetCredentials(request, target, scheme, credential.userName.c_str(), secret.CStr(), nullptr) != FALSE;
+	return ::WinHttpSetCredentials(request, target, scheme, credential.UserName().c_str(), secret.CStr(), nullptr) != FALSE;
 }
 
-bool AppendHeader(std::wstring& allHeaders, const HttpHeader& header)
+bool AppendHeaders(std::wstring& allHeaders, const std::vector<HttpHeader>& headers)
 {
 	constexpr std::size_t suffixLength = 4; // ": " + CRLF
-	if (header.name.size() > std::numeric_limits<std::size_t>::max() - header.value.size() ||
-		header.name.size() + header.value.size() > std::numeric_limits<std::size_t>::max() - suffixLength ||
-		allHeaders.size() > std::numeric_limits<std::size_t>::max() - header.name.size() - header.value.size() - suffixLength) return false;
-	allHeaders.append(header.name);
-	allHeaders.append(L": ");
-	allHeaders.append(header.value);
-	allHeaders.append(L"\r\n");
+	// Keep repeated fields in request order and stop before appending an overflowing field.
+	for (const auto& header : headers) {
+		if (header.Name().size() > std::numeric_limits<std::size_t>::max() - header.Value().size() ||
+			header.Name().size() + header.Value().size() > std::numeric_limits<std::size_t>::max() - suffixLength ||
+			allHeaders.size() > std::numeric_limits<std::size_t>::max() - header.Name().size() - header.Value().size() - suffixLength) return false;
+		allHeaders.append(header.Name());
+		allHeaders.append(L": ");
+		allHeaders.append(header.Value());
+		allHeaders.append(L"\r\n");
+	}
 	return true;
 }
 
@@ -289,26 +290,29 @@ bool ReadResponseHeaders(HINTERNET request, std::size_t limit, std::vector<HttpH
 
 TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, const IRequestCancellation* cancellation)
 {
-	try {
-		if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
+	if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
+	// The request, connection and session are released before reporting a
+	// failed attempt to the caller. Never let a sink exception escape the
+	// transport or cause another chunk to be delivered.
+	return foundation::CallbackBoundary::Invoke([&]() -> TransportResult {
 		if (!IsRequestShapeValid(request)) return Failure(ETransportFailure::Protocol);
 		const auto deadline = EffectiveDeadline(request);
 		if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
-		if (request.proxy.outcome != EProxySelectionOutcome::Selected) return Failure(ETransportFailure::UnsupportedProxyPolicy);
+		if (request.Proxy().Outcome() != EProxySelectionOutcome::Selected) return Failure(ETransportFailure::UnsupportedProxyPolicy);
 
 		DWORD accessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
 		std::wstring manualProxyName;
-		switch (request.proxy.mode) {
+		switch (request.Proxy().Mode()) {
 		case EProxyMode::Direct:
-			if (request.proxy.proxyUrl) return Failure(ETransportFailure::UnsupportedProxyPolicy);
+			if (request.Proxy().ProxyUrl()) return Failure(ETransportFailure::UnsupportedProxyPolicy);
 			accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
 			break;
 		case EProxyMode::System:
-			if (request.proxy.proxyUrl) return Failure(ETransportFailure::UnsupportedProxyPolicy);
-			accessType = request.proxy.bypassed ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+			if (request.Proxy().ProxyUrl()) return Failure(ETransportFailure::UnsupportedProxyPolicy);
+			accessType = request.Proxy().Bypassed() ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
 			break;
 		case EProxyMode::Manual:
-			if (!request.proxy.proxyUrl || request.proxy.bypassed || !IsManualProxyValid(*request.proxy.proxyUrl, manualProxyName)) {
+			if (!request.Proxy().ProxyUrl() || request.Proxy().Bypassed() || !IsManualProxyValid(*request.Proxy().ProxyUrl(), manualProxyName)) {
 				return Failure(ETransportFailure::UnsupportedProxyPolicy);
 			}
 			accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
@@ -321,7 +325,7 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 		std::wstring objectName;
 		INTERNET_PORT port = 0;
 		bool secure = false;
-		if (!CrackTargetUrl(request.url, host, port, objectName, secure)) return Failure(ETransportFailure::Protocol);
+		if (!CrackTargetUrl(request.Url(), host, port, objectName, secure)) return Failure(ETransportFailure::Protocol);
 		if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
 		if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 
@@ -339,7 +343,7 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 		if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
 		if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 
-		InternetHandle winHttpRequest(::WinHttpOpenRequest(connection.Get(), request.method.c_str(), objectName.c_str(), nullptr,
+		InternetHandle winHttpRequest(::WinHttpOpenRequest(connection.Get(), request.Method().c_str(), objectName.c_str(), nullptr,
 			WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0));
 		if (!winHttpRequest) return Failure(FailureForWinHttpError(::GetLastError()));
 		if (!SetRemainingTimeouts(winHttpRequest.Get(), deadline) || !DisableAutomaticRedirects(winHttpRequest.Get())) {
@@ -347,16 +351,14 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 		}
 
 		std::wstring headers;
-		for (const auto& header : request.headers) {
-			if (!AppendHeader(headers, header)) return Failure(ETransportFailure::Protocol);
-		}
-		if (headers.size() > std::numeric_limits<DWORD>::max() || request.body.size() > std::numeric_limits<DWORD>::max()) return Failure(ETransportFailure::Protocol);
+		if (!AppendHeaders(headers, request.Headers())) return Failure(ETransportFailure::Protocol);
+		if (headers.size() > std::numeric_limits<DWORD>::max() || request.Body().size() > std::numeric_limits<DWORD>::max()) return Failure(ETransportFailure::Protocol);
 		if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
 		if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 		if (!SetRemainingTimeouts(winHttpRequest.Get(), deadline)) return Failure(HasTimedOut(deadline) ? ETransportFailure::Timeout : ETransportFailure::Network);
 		if (!::WinHttpSendRequest(winHttpRequest.Get(), headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.data(),
-			static_cast<DWORD>(headers.size()), request.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<std::uint8_t*>(request.body.data()),
-			static_cast<DWORD>(request.body.size()), static_cast<DWORD>(request.body.size()), 0)) return Failure(FailureForWinHttpError(::GetLastError()));
+			static_cast<DWORD>(headers.size()), request.Body().empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<std::uint8_t*>(request.Body().data()),
+			static_cast<DWORD>(request.Body().size()), static_cast<DWORD>(request.Body().size()), 0)) return Failure(FailureForWinHttpError(::GetLastError()));
 		if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
 		if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 		if (!SetRemainingTimeouts(winHttpRequest.Get(), deadline)) return Failure(HasTimedOut(deadline) ? ETransportFailure::Timeout : ETransportFailure::Network);
@@ -364,7 +366,8 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 		if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
 		if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 
-		HttpResponse response;
+		std::vector<HttpHeader> responseHeaders;
+		std::vector<std::uint8_t> responseBody;
 		DWORD statusCode = 0;
 		DWORD statusCodeBytes = sizeof(statusCode);
 		if (!::WinHttpQueryHeaders(winHttpRequest.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -372,10 +375,10 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 		const std::optional<RequestCredential>* credential = nullptr;
 		DWORD expectedTarget = 0;
 		if (statusCode == 401) {
-			credential = &request.serverCredential;
+			credential = &request.ServerCredential();
 			expectedTarget = WINHTTP_AUTH_TARGET_SERVER;
 		} else if (statusCode == 407) {
-			credential = &request.proxyCredential;
+			credential = &request.ProxyCredential();
 			expectedTarget = WINHTTP_AUTH_TARGET_PROXY;
 		}
 		if (credential && *credential) {
@@ -389,8 +392,8 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 			if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 			if (!SetRemainingTimeouts(winHttpRequest.Get(), deadline)) return Failure(HasTimedOut(deadline) ? ETransportFailure::Timeout : ETransportFailure::Network);
 			if (!::WinHttpSendRequest(winHttpRequest.Get(), headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.data(),
-				static_cast<DWORD>(headers.size()), request.body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<std::uint8_t*>(request.body.data()),
-				static_cast<DWORD>(request.body.size()), static_cast<DWORD>(request.body.size()), 0)) return Failure(FailureForWinHttpError(::GetLastError()));
+				static_cast<DWORD>(headers.size()), request.Body().empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<std::uint8_t*>(request.Body().data()),
+				static_cast<DWORD>(request.Body().size()), static_cast<DWORD>(request.Body().size()), 0)) return Failure(FailureForWinHttpError(::GetLastError()));
 			if (IsCancelled(cancellation)) return Failure(ETransportFailure::Network);
 			if (HasTimedOut(deadline)) return Failure(ETransportFailure::Timeout);
 			if (!SetRemainingTimeouts(winHttpRequest.Get(), deadline)) return Failure(HasTimedOut(deadline) ? ETransportFailure::Timeout : ETransportFailure::Network);
@@ -401,19 +404,18 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 			if (!::WinHttpQueryHeaders(winHttpRequest.Get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 				WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusCodeBytes, WINHTTP_NO_HEADER_INDEX)) return Failure(FailureForWinHttpError(::GetLastError()));
 		}
-		response.statusCode = static_cast<int>(statusCode);
-		if (!ReadResponseHeaders(winHttpRequest.Get(), request.limits.maxResponseHeaderBytes, response.headers)) {
+		if (!ReadResponseHeaders(winHttpRequest.Get(), request.Limits().MaxResponseHeaderBytes(), responseHeaders)) {
 			DWORD rawBytes = 0;
 			::WinHttpQueryHeaders(winHttpRequest.Get(), WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &rawBytes, WINHTTP_NO_HEADER_INDEX);
-			return Failure(rawBytes > request.limits.maxResponseHeaderBytes ? ETransportFailure::ResponseHeaderLimitExceeded : ETransportFailure::Protocol);
+			return Failure(rawBytes > request.Limits().MaxResponseHeaderBytes() ? ETransportFailure::ResponseHeaderLimitExceeded : ETransportFailure::Protocol);
 		}
 
 		// bodySink が設定され、かつ成功応答（2xx）のときだけ本体をメモリーに溜め込まず
 		// chunk ごとに sink へ流す。3xx/401/407/429/503 等の制御用応答は呼び出し元
 		// （RequestService）がヘッダーだけで判断するため、これらは従来どおり
-		// response.body に溜めて返す（sink は無視する）。streamedBytes は sink 経路専用の
-		// 「これまでに消費したバイト数」で、response.body.size() の代わりに上限判定へ使う。
-		const bool streamToSink = static_cast<bool>(request.bodySink) && response.statusCode >= 200 && response.statusCode < 300;
+		// responseBody に溜めて返す（sink は無視する）。streamedBytes は sink 経路専用の
+		// 「これまでに消費したバイト数」で、responseBody.size() の代わりに上限判定へ使う。
+		const bool streamToSink = static_cast<bool>(request.BodySink()) && statusCode >= 200 && statusCode < 300;
 		std::vector<std::uint8_t> chunkBuffer;
 		if (streamToSink) chunkBuffer.resize(kReadChunkBytes);
 		std::size_t streamedBytes = 0;
@@ -425,8 +427,8 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 			DWORD available = 0;
 			if (!::WinHttpQueryDataAvailable(winHttpRequest.Get(), &available)) return Failure(FailureForWinHttpError(::GetLastError()));
 			if (available == 0) break;
-			const std::size_t consumedSoFar = streamToSink ? streamedBytes : response.body.size();
-			if (static_cast<std::size_t>(available) > request.limits.maxResponseBodyBytes - consumedSoFar) {
+			const std::size_t consumedSoFar = streamToSink ? streamedBytes : responseBody.size();
+			if (static_cast<std::size_t>(available) > request.Limits().MaxResponseBodyBytes() - consumedSoFar) {
 				return Failure(ETransportFailure::ResponseBodyLimitExceeded);
 			}
 			DWORD remaining = available;
@@ -437,30 +439,33 @@ TransportResult WinHttpRequestTransport::Send(const TransportRequest& request, c
 				const DWORD toRead = std::min(remaining, kReadChunkBytes);
 				if (streamToSink) {
 					const auto previousStreamed = streamedBytes;
-					if (toRead > request.limits.maxResponseBodyBytes - previousStreamed) return Failure(ETransportFailure::ResponseBodyLimitExceeded);
+					if (toRead > request.Limits().MaxResponseBodyBytes() - previousStreamed) return Failure(ETransportFailure::ResponseBodyLimitExceeded);
 					DWORD read = 0;
 					if (!::WinHttpReadData(winHttpRequest.Get(), chunkBuffer.data(), toRead, &read)) return Failure(FailureForWinHttpError(::GetLastError()));
 					if (read == 0) return Failure(ETransportFailure::Protocol);
-					if (!request.bodySink(chunkBuffer.data(), static_cast<std::size_t>(read))) return Failure(ETransportFailure::SinkFailure);
+					const auto consumed = foundation::CallbackBoundary::Invoke([&] {
+						return request.BodySink()(chunkBuffer.data(), static_cast<std::size_t>(read));
+					}, []() noexcept { return false; });
+					if (!consumed) return Failure(ETransportFailure::SinkFailure);
 					streamedBytes = previousStreamed + read;
 					remaining -= read;
 				} else {
-					const auto previousSize = response.body.size();
-					if (toRead > request.limits.maxResponseBodyBytes - previousSize) return Failure(ETransportFailure::ResponseBodyLimitExceeded);
-					response.body.resize(previousSize + toRead);
+					const auto previousSize = responseBody.size();
+					if (toRead > request.Limits().MaxResponseBodyBytes() - previousSize) return Failure(ETransportFailure::ResponseBodyLimitExceeded);
+					responseBody.resize(previousSize + toRead);
 					DWORD read = 0;
-					if (!::WinHttpReadData(winHttpRequest.Get(), response.body.data() + previousSize, toRead, &read)) return Failure(FailureForWinHttpError(::GetLastError()));
-					response.body.resize(previousSize + read);
+					if (!::WinHttpReadData(winHttpRequest.Get(), responseBody.data() + previousSize, toRead, &read)) return Failure(FailureForWinHttpError(::GetLastError()));
+					responseBody.resize(previousSize + read);
 					if (read == 0) return Failure(ETransportFailure::Protocol);
 					remaining -= read;
 				}
 			}
 		}
-		response.finalUrl = request.url;
-		return { std::move(response), ETransportFailure::None };
-	} catch (...) {
+		return TransportResult{ HttpResponse{ static_cast<int>(statusCode), std::move(responseHeaders),
+			std::move(responseBody), request.Url() } };
+	}, []() noexcept {
 		return Failure(ETransportFailure::Network);
-	}
+	});
 }
 
 std::chrono::system_clock::time_point Win32RequestClock::Now() const

@@ -1,5 +1,5 @@
 /*! @file
- * @brief Version-pinned replacement of selected Linux literal or whole-word hits.
+ * @brief Version-pinned replacement of selected Linux search hits.
  */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
@@ -19,31 +19,36 @@
 
 namespace remote {
 
+class RemoteNativeSearch;
+
 //! One pinned path after publication or a verified no-op.
 class RemoteReplaceReceipt final {
 public:
-	RemoteReplaceReceipt(std::wstring path, RemoteVersion version, std::size_t replaced);
+	RemoteReplaceReceipt(std::wstring path, RemoteVersion version, std::size_t replaced, std::size_t checked);
 	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
 	[[nodiscard]] const RemoteVersion& Version() const noexcept { return m_version; }
+	//! Replayed source hits, including regex substitutions that produced identical text.
+	[[nodiscard]] std::size_t Checked() const noexcept { return m_checked; }
 	[[nodiscard]] std::size_t Replaced() const noexcept { return m_replaced; }
 private:
 	std::wstring m_path;
 	RemoteVersion m_version;
 	std::size_t m_replaced;
+	std::size_t m_checked;
 };
 
 struct RemoteReplaceResult : RemoteFileResult {
 	//! The originating scope survives view detachment, cancellation and disconnect.
-	RemoteConnectionOptions scope;
+	RemoteConnectionOptions scope{};
 	//! Last attempted path, or the first unstarted file on cancellation between files.
-	std::wstring path;
+	std::wstring path{};
 	std::size_t replaced{}; // total changed hits across completed files
-	RemoteVersion version; // single-file callers
+	RemoteVersion version{}; // single-file callers
 	//! In request order. On failure the current file and all later files
 	//! are excluded. An unknown outcome is never a receipt.
 	[[nodiscard]] std::span<const RemoteReplaceReceipt> Completed() const noexcept { return m_completed; }
 	//! Append the acknowledgement for path and advance the changed-hit count together.
-	void RecordConfirmed(RemoteVersion committed, std::size_t changes);
+	void RecordConfirmed(RemoteVersion committed, std::size_t changes, std::size_t checked = 0);
 private:
 	friend class RemoteReplace;
 	std::vector<RemoteReplaceReceipt> m_completed;
@@ -59,7 +64,9 @@ public:
 	using Id = std::uint64_t;
 	using Callback = std::function<void(RemoteReplaceResult)>;
 
-	RemoteReplace(RemoteSession& session, RemoteFiles& files);
+	//! Optional native evaluator must outlive this service. No native result
+	//! can be replayed by a literal-only consumer.
+	RemoteReplace(RemoteSession& session, RemoteFiles& files, RemoteNativeSearch* evaluator = nullptr);
 	~RemoteReplace();
 	RemoteReplace(const RemoteReplace&) = delete;
 	RemoteReplace& operator=(const RemoteReplace&) = delete;

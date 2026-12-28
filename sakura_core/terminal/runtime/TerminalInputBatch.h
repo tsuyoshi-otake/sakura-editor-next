@@ -34,8 +34,8 @@ enum class ETerminalInputBatchEncodeCode : std::uint8_t {
 };
 
 struct TerminalInputBatchEncodingResult final {
-	ETerminalInputBatchEncodeCode code{ ETerminalInputBatchEncodeCode::InvalidInput };
-	std::vector<std::uint8_t> bytes;
+	const ETerminalInputBatchEncodeCode code{ ETerminalInputBatchEncodeCode::InvalidInput };
+	const std::vector<std::uint8_t> bytes{};
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -47,7 +47,7 @@ struct TerminalInputBatchEncodingResult final {
 class TerminalInputBatchEncoder final {
 public:
 	TerminalInputBatchEncoder() = default;
-	explicit TerminalInputBatchEncoder(TerminalInputBatchLimits limits) noexcept;
+	explicit TerminalInputBatchEncoder(const TerminalInputBatchLimits& limits) noexcept;
 
 	[[nodiscard]] TerminalInputBatchEncodingResult Encode(
 		const TerminalInputBatch& batch,
@@ -65,7 +65,7 @@ using TerminalInputCommitSink =
 class TerminalInputBatchCommitter final {
 public:
 	TerminalInputBatchCommitter() = default;
-	explicit TerminalInputBatchCommitter(TerminalInputBatchLimits limits) noexcept;
+	explicit TerminalInputBatchCommitter(const TerminalInputBatchLimits& limits) noexcept;
 
 	[[nodiscard]] TerminalInputResult EncodeAndCommit(
 		const TerminalInputBatch& batch,

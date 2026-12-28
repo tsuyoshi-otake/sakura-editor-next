@@ -56,13 +56,13 @@ public:
 		@param [in] x 描画するX座標
 		@param [in] y 描画するY座標
 		@param [in] imageNo 描画するアイコン番号
-		@param [in] fStyle 描画スタイル
-		@param [in] cx アイコン幅
-		@param [in] cy アイコン高さ
+		@param [in] enabled 描画スタイル
+		@param [in] width アイコン幅
+		@param [in] height アイコン高さ
 	*/
 	bool DrawToolIcon( HDC drawdc, LONG x, LONG y,
-		int imageNo, bool enabled, LONG cx, LONG cy ) const;
-	bool DrawToolIcon( uint32_t* pixels, int imageNo, bool enabled, LONG cx, LONG cy ) const;
+		int imageNo, bool enabled, LONG width, LONG height ) const;
+	bool DrawToolIcon( uint32_t* pixels, int imageNo, bool enabled, LONG width, LONG height ) const;
 
 	//! アイコン数を返す
 	int  Count(void) const;	//	アイコン数

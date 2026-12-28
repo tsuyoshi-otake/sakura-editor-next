@@ -184,6 +184,17 @@ TEST(testIsMailAddress, CheckAwithAtmark)
 	ASSERT_SAME(FALSE, szTest, int(std::size(szTest)) - 1, NULL);
 }
 
+TEST(testIsMailAddress, MatchEndsAtTheSuppliedBoundaryEvenWhenAnotherDotFollows)
+{
+	constexpr wchar_t buffer[] = L" a@b.c.more";
+	int length = -1;
+	ASSERT_TRUE(IsMailAddress(buffer, 1, 6, &length));
+	EXPECT_EQ(5, length);
+	length = -1;
+	EXPECT_FALSE(IsMailAddress(buffer, 6, 6, &length));
+	EXPECT_EQ(-1, length);
+}
+
 TEST(testIsMailAddress, OffsetParameter)
 {
 	/*
@@ -236,8 +247,8 @@ TEST(testIsMailAddress, OffsetParameter2)
 	const wchar_t* const TextEnd          = Text + 22;
 
 	struct Result {
-		bool is_address;
-		int  length;
+		const bool is_address;
+		const int length;
 	};
 	const Result FalseResult = {false, 0};
 	auto ExpectedResult = [=](const wchar_t* p1, const wchar_t* p2, const wchar_t* p3) -> Result
@@ -288,8 +299,9 @@ TEST(testIsMailAddress, OffsetParameter2)
 	for (const wchar_t* p1 = Text; p1 != TextEnd; ++p1)   // p1 is a pointer to buffer.
 	for (const wchar_t* p2 = Text; p2 != TextEnd; ++p2)   // p2 is a pointer to address.
 	for (const wchar_t* p3 = Text; p3 != TextEnd; ++p3) { // p3 is a pointer to the end of buffer.
-		Result actual = {false, 0};
-		actual.is_address = IsMailAddress(p1, p2 - p1, p3 - p1, &(actual.length));
+		int length = 0;
+		const bool matches = IsMailAddress(p1, p2 - p1, p3 - p1, &length);
+		const Result actual{ matches, length };
 
 		EXPECT_TRUE(IsEqualResult(ExpectedResult(p1, p2, p3), actual))
 		<< "1st param of IsMailAddress: pszBuf is \"" << (p1 <= p3 ? std::wstring(p1, p3) : L"") << "\"\n"

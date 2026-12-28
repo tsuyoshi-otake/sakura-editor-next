@@ -3,6 +3,7 @@
 #include "pch.h"
 #include "senp/SenpToolGrants.h"
 
+#include <functional>
 #include <memory>
 
 namespace {
@@ -11,9 +12,16 @@ using platform::controlipc::ControlIpcSessionContext;
 
 constexpr auto kNow = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
 
-ContributionOwnerIdentity Owner(std::wstring extensionId = L"sample.github")
+struct OwnerValues final {
+	const std::wstring extensionId = L"sample.github";
+	const std::wstring packageDigest = std::wstring(64, L'a');
+	const std::int64_t generation = 7;
+	const std::int64_t workspaceRevision = 11;
+	const std::int64_t accountGeneration = 13;
+};
+ContributionOwnerIdentity Owner(const OwnerValues& values = {})
 {
-	return { std::move(extensionId), std::wstring(64, L'a'), 7, 11, 13 };
+	return { values.extensionId, values.packageDigest, values.generation, values.workspaceRevision, values.accountGeneration };
 }
 
 SenpApprovedToolOwner Approved(std::wstring profileId = L"profile-1",
@@ -31,15 +39,61 @@ public:
 	std::optional<SenpApprovedToolOwner> Resolve(
 		std::wstring_view, std::wstring_view) const override
 	{
+		if (m_onResolve) m_onResolve();
 		if (m_throw) throw std::runtime_error("authority unavailable");
 		return m_value;
 	}
 	void Set(SenpApprovedToolOwner value) { m_value = std::move(value); }
 	void SetThrow(bool value) noexcept { m_throw = value; }
+	void OnResolve(std::function<void()> callback) { m_onResolve = std::move(callback); }
 private:
+	std::function<void()> m_onResolve;
 	SenpApprovedToolOwner m_value;
 	bool m_throw{};
 };
+
+TEST(SenpToolGrants, ClosingConnectionDuringAuthorityLookupPreventsLateGrant)
+{
+	auto authority = std::make_shared<Authority>(Approved());
+	CSenpToolGrants grants(authority);
+	auto session = grants.OpenSession({ 31, 1701 });
+	ASSERT_TRUE(session);
+	const SenpToolGrantRequest request(L"profile-1", Owner(), SenpToolCapability::GitHubRepositoryRead);
+	authority->OnResolve([&] { session->Close(); });
+	const auto result = session->Issue(request, kNow);
+	EXPECT_EQ(SenpToolGrantIssueStatus::Closed, result.Status());
+	EXPECT_TRUE(result.GrantId().empty());
+	EXPECT_EQ(0u, grants.Size());
+}
+
+TEST(SenpToolGrants, ProfileRevocationDuringValidationWinsOverApproval)
+{
+	auto authority = std::make_shared<Authority>(Approved());
+	CSenpToolGrants grants(authority);
+	auto session = grants.OpenSession({ 31, 1701 });
+	ASSERT_TRUE(session);
+	const SenpToolGrantRequest request(L"profile-1", Owner(), SenpToolCapability::GitHubRepositoryRead);
+	const auto issued = session->Issue(request, kNow);
+	ASSERT_EQ(SenpToolGrantIssueStatus::Granted, issued.Status());
+	authority->OnResolve([&] { grants.RevokeProfile(request.ProfileId()); });
+	EXPECT_EQ(SenpToolGrantCheck::Invalid, session->Validate(issued.GrantId(), request, kNow));
+	EXPECT_EQ(0u, grants.Size());
+}
+
+TEST(SenpToolGrants, RevocationWinsEvenIfTheAuthorityThenThrows)
+{
+	auto authority = std::make_shared<Authority>(Approved());
+	CSenpToolGrants grants(authority);
+	auto session = grants.OpenSession({ 31, 1701 });
+	ASSERT_TRUE(session);
+	const SenpToolGrantRequest request(L"profile-1", Owner(), SenpToolCapability::GitHubRepositoryRead);
+	const auto issued = session->Issue(request, kNow);
+	ASSERT_EQ(SenpToolGrantIssueStatus::Granted, issued.Status());
+	authority->OnResolve([&] { grants.Close(); });
+	authority->SetThrow(true);
+	EXPECT_EQ(SenpToolGrantCheck::Closed, session->Validate(issued.GrantId(), request, kNow));
+	EXPECT_EQ(0u, grants.Size());
+}
 
 TEST(SenpToolGrants, TrustedAuthorityMustMatchProfileExtensionDigestEnablementAndCapability)
 {
@@ -98,11 +152,11 @@ TEST(SenpToolGrants, OpaqueHandleNeverAuthorizesAnotherConnectionOrOwnerScope)
 		auto capability = SenpToolCapability::GitHubRepositoryRead;
 		switch (mismatch) {
 		case 0: profile = L"profile-2"; break;
-		case 1: owner.extensionId = L"other.github"; break;
-		case 2: owner.packageDigest.assign(64, L'b'); break;
-		case 3: ++owner.generation; break;
-		case 4: ++owner.workspaceRevision; break;
-		case 5: ++owner.accountGeneration; break;
+		case 1: owner = Owner({ .extensionId = L"other.github" }); break;
+		case 2: owner = Owner({ .packageDigest = std::wstring(64, L'b') }); break;
+		case 3: owner = Owner({ .generation = owner.Generation() + 1 }); break;
+		case 4: owner = Owner({ .workspaceRevision = owner.WorkspaceRevision() + 1 }); break;
+		case 5: owner = Owner({ .accountGeneration = owner.AccountGeneration() + 1 }); break;
 		}
 		EXPECT_EQ(SenpToolGrantCheck::WrongScope, session->Validate(issued.GrantId(),
 			SenpToolGrantRequest(std::move(profile), std::move(owner), capability), kNow));
@@ -148,7 +202,7 @@ TEST(SenpToolGrants, RevocationTargetsExactConnectionOwnerAndProfileBeforeClose)
 	firstSession.reset();
 	EXPECT_EQ(SenpToolGrantCheck::Granted, secondSession->Validate(second.GrantId(), request, kNow));
 	EXPECT_EQ(1U, grants.Size());
-	grants.RevokeOwner(L"profile-1", Owner(L"other.github"));
+	grants.RevokeOwner(L"profile-1", Owner({ .extensionId = L"other.github" }));
 	EXPECT_EQ(1U, grants.Size());
 	grants.RevokeOwner(L"profile-1", Owner());
 	EXPECT_EQ(0U, grants.Size());
@@ -177,11 +231,11 @@ TEST(SenpToolGrants, InvalidRequestsAndBoundedCapacityFailClosed)
 		auto capability = SenpToolCapability::GitHubRepositoryRead;
 		switch (mismatch) {
 		case 0: profile = L"../profile"; break;
-		case 1: owner.extensionId = L"UPPER"; break;
-		case 2: owner.packageDigest[0] = L'X'; break;
-		case 3: owner.generation = 0; break;
-		case 4: owner.workspaceRevision = -1; break;
-		case 5: owner.accountGeneration = -1; break;
+		case 1: owner = Owner({ .extensionId = L"UPPER" }); break;
+		case 2: owner = Owner({ .packageDigest = L"X" + std::wstring(63, L'a') }); break;
+		case 3: owner = Owner({ .generation = 0 }); break;
+		case 4: owner = Owner({ .workspaceRevision = -1 }); break;
+		case 5: owner = Owner({ .accountGeneration = -1 }); break;
 		case 6: capability = SenpToolCapability::None; break;
 		}
 		EXPECT_EQ(SenpToolGrantIssueStatus::InvalidRequest,

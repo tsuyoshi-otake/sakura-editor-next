@@ -16,6 +16,7 @@
 #include "util/shell.h"
 #include "util/window.h"
 #include "apiwrap/StdControl.h"
+#include "cxx/ResourceHolder.hpp"
 #include "CSelectLang.h"
 #include "env/DLLSHAREDATA.h"
 #include "sakura.hh"
@@ -33,20 +34,18 @@ const DWORD p_helpids[] = {
 	0, 0
 };
 
-//  Constructors
-CDlgTypeAscertain::CDlgTypeAscertain()
-	: m_psi(nullptr)
+CDlgTypeAscertain::CDlgTypeAscertain(std::wstring importFile, std::wstring targetName, std::wstring fileTypeName)
+	: m_importFile(std::move(importFile))
+	, m_targetName(std::move(targetName))
+	, m_fileTypeName(std::move(fileTypeName))
 {
 }
 
-// モーダルダイアログの表示
-int CDlgTypeAscertain::DoModal( HINSTANCE hInstance, HWND hwndParent, SAscertainInfo* psAscertainInfo )
+std::optional<CDlgTypeAscertain::Selection> CDlgTypeAscertain::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent)
 {
-	m_psi = psAscertainInfo;
-
-	m_psi->nColorType = -1;
-
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_TYPE_ASCERTAIN, (LPARAM)nullptr );
+	m_selection.reset();
+	if (CDialog::DoModal(instance, parent, IDD_TYPE_ASCERTAIN) != TRUE) return std::nullopt;
+	return std::exchange(m_selection, std::nullopt);
 }
 
 // ボタンクリック
@@ -57,21 +56,24 @@ BOOL CDlgTypeAscertain::OnBnClicked( int wID )
 		/* 「タイプ別設定インポート」のヘルプ */
 		MyWinHelp( GetHwnd(), HELP_CONTEXT, HLP000338 );
 		return TRUE;
-	case IDOK:
-		WCHAR	buff1[_MAX_PATH + 20];
-		wchar_t	buff2[_MAX_PATH + 20];
-
-		m_psi->bAddType = IsDlgButtonCheckedBool( GetHwnd(), IDC_RADIO_TYPE_ADD );
-		m_psi->sColorFile.clear();
-		m_psi->nColorType = ApiWrap::Combo_GetCurSel( GetItemHwnd( IDC_COMBO_COLORS ) ) - 1;
-		if (m_psi->nColorType >= MAX_TYPES && ApiWrap::Combo_GetLBText( GetItemHwnd( IDC_COMBO_COLORS ), m_psi->nColorType + 1, buff1)) {
-			if (swscanf( buff1, L"File -- %ls", buff2 ) > 0) {
-				m_psi->sColorFile = buff2;
-				m_psi->nColorType = MAX_TYPES;
+	case IDOK: {
+		const bool addType = IsDlgButtonCheckedBool(GetHwnd(), IDC_RADIO_TYPE_ADD);
+		const auto combo = GetItemHwnd(IDC_COMBO_COLORS);
+		int colorType = ApiWrap::Combo_GetCurSel(combo) - 1;
+		std::wstring colorFile;
+		if (colorType >= MAX_TYPES) {
+			WCHAR label[_MAX_PATH + 20];
+			WCHAR filename[_MAX_PATH + 20];
+			if (ApiWrap::Combo_GetLBText(combo, colorType + 1, label) > 0
+				&& swscanf_s(label, L"File -- %ls", filename, static_cast<unsigned>(std::size(filename))) > 0) {
+				colorFile = filename;
+				colorType = MAX_TYPES;
 			}
 		}
-		::EndDialog( GetHwnd(), TRUE );
+		m_selection.emplace(colorType, std::move(colorFile), addType);
+		::EndDialog(GetHwnd(), TRUE);
 		return TRUE;
+	}
 	case IDCANCEL:
 		::EndDialog( GetHwnd(), FALSE );
 		return TRUE;
@@ -86,58 +88,56 @@ BOOL CDlgTypeAscertain::OnBnClicked( int wID )
 void CDlgTypeAscertain::SetData( void )
 {
 	// タイプ名設定
-	std::wstring typeNameTo = m_psi->sTypeNameTo + L"(&B)";
+	std::wstring typeNameTo = m_targetName + L"(&B)";
 	::SetWindowText( GetItemHwnd( IDC_RADIO_TYPE_TO    ), typeNameTo.c_str() );
-	::SetWindowText( GetItemHwnd( IDC_STATIC_TYPE_FILE ), m_psi->sTypeNameFile.c_str() );
+	::SetWindowText( GetItemHwnd( IDC_STATIC_TYPE_FILE ), m_fileTypeName.c_str() );
 
 	::CheckDlgButton( GetHwnd(), IDC_RADIO_TYPE_ADD, TRUE );
 
-	int		nIdx;
-	HWND	hwndCombo;
 	WCHAR	szText[_MAX_PATH + 10];
-	hwndCombo = GetItemHwnd( IDC_COMBO_COLORS );
+	const auto hwndCombo = GetItemHwnd(IDC_COMBO_COLORS);
 	/* コンボボックスを空にする */
 	ApiWrap::Combo_ResetContent( hwndCombo );
 	/* 一行目はそのまま */
 	ApiWrap::Combo_AddString( hwndCombo, LS(STR_DLGTYPEASC_IMPORT) );
 
 	// エディタ内の設定
-	for (nIdx = 0; nIdx < GetDllShareData().m_nTypesCount; ++nIdx) {
+	// A combo insertion can dispatch messages. Bound this pass by the original
+	// count and let the manager revalidate each type before reading it.
+	const auto count = m_pShareData->TypeCount();
+	CDocTypeManager types;
+	for (int nIdx = 0; nIdx < count && nIdx < MAX_TYPES; ++nIdx) {
 		const STypeConfigMini* type = nullptr;
-		if( !CDocTypeManager().GetTypeConfigMini( CTypeConfig(nIdx), &type ) ){
+		if (!types.GetTypeConfigMini(CTypeConfig(nIdx), &type)) {
 			continue;
 		}
-		if (type->m_szTypeExts[0] != L'\0' ) {		/* タイプ属性：拡張子リスト */
+		if (type->Extensions()[0] != L'\0' ) {		/* タイプ属性：拡張子リスト */
 			auto_sprintf( szText, L"%s (%s)",
-				type->m_szTypeName,	/* タイプ属性：名称 */
-				type->m_szTypeExts	/* タイプ属性：拡張子リスト */
+				type->Name(),	/* タイプ属性：名称 */
+				type->Extensions()	/* タイプ属性：拡張子リスト */
 			);
 		}
 		else{
 			auto_sprintf( szText, L"%s",
-				type->m_szTypeName	/* タイプ属性：拡称 */
+				type->Name()	/* タイプ属性：拡称 */
 			);
 		}
 		ApiWrap::Combo_AddString( hwndCombo, szText );
 	}
 	// 読込色設定ファイル設定
-	HANDLE	hFind;
-	WIN32_FIND_DATA	wf;
-	BOOL	bFind;
-	WCHAR	sTrgCol[_MAX_PATH + 1];
-
-	::SplitPath_FolderAndFile( m_psi->sImportFile.c_str(), sTrgCol, nullptr );
-	wcscat( sTrgCol, L"\\*.col" );
-	for (bFind = ( ( hFind = FindFirstFile( sTrgCol, &wf ) ) != INVALID_HANDLE_VALUE );
-		bFind;
-		bFind = FindNextFile( hFind, &wf )) {
-		if ( (wf.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-			// 読込色設定ファイル発見
-			auto_sprintf( szText, L"File -- %s", wf.cFileName );
-			ApiWrap::Combo_AddString( hwndCombo, szText );
-		}
+	WCHAR folder[_MAX_PATH + 1]{};
+	::SplitPath_FolderAndFile(m_importFile.c_str(), folder, nullptr);
+	const auto pattern = std::wstring(folder) + L"\\*.col";
+	WIN32_FIND_DATAW file{};
+	const auto first = ::FindFirstFileW(pattern.c_str(), &file);
+	if (first != INVALID_HANDLE_VALUE) {
+		cxx::ResourceHolder<&::FindClose> find(first);
+		do {
+			if (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+			auto_sprintf(szText, L"File -- %s", file.cFileName);
+			ApiWrap::Combo_AddString(hwndCombo, szText);
+		} while (::FindNextFileW(find.get(), &file));
 	}
-	FindClose( hFind );
 
 	// コンボボックスのデフォルト選択
 	ApiWrap::Combo_SetCurSel( hwndCombo, 0 );

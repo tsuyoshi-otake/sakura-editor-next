@@ -31,7 +31,8 @@ bool CConvert_CodeAutoToSjis::DoConvert(CNativeW* pcData)
 
 	// バイナリシーケンスの文字コードを自動検出する
 	CCodeMediator m(m_sEncodingConfig);
-	ECodeType eCodeType = m.CheckKanjiCode(LPCSTR(cmemSjis.GetRawPtr()), size_t(cmemSjis.GetRawLength()));
+	const ECodeType eCodeType = m.CheckKanjiCode(
+		reinterpret_cast<const char*>(cmemSjis.GetRawPtr()), static_cast<size_t>(cmemSjis.GetRawLength()));
 
 	// 検出された文字コードに基づいて変換に使うCCodeBaseを生成する
 	std::unique_ptr<CCodeBase> pcCodeBase;
@@ -39,7 +40,7 @@ bool CConvert_CodeAutoToSjis::DoConvert(CNativeW* pcData)
 	{
 	case CODE_JIS:
 		// JIS変換はbase64デコードを行うモードを使う
-		pcCodeBase = std::unique_ptr<CCodeBase>(CCodeFactory::CreateCodeBase(CODE_JIS, true));
+		pcCodeBase = CCodeFactory::CreateCodeBase(CODE_JIS, true);
 		break;
 
 	case CODE_EUC:

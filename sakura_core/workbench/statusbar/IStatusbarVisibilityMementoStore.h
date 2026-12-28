@@ -15,13 +15,13 @@ enum class EStatusbarMementoLoadStatus : std::uint8_t { Loaded, NotFound, Invali
 enum class EStatusbarMementoSaveStatus : std::uint8_t { Persisted, NotDirty, Conflict, Unavailable, Failed };
 
 struct StatusbarMementoLoadResult final {
-	EStatusbarMementoLoadStatus status = EStatusbarMementoLoadStatus::Failed;
-	std::optional<std::vector<std::string>> hiddenIds;
-	std::wstring diagnostic;
+	const EStatusbarMementoLoadStatus status = EStatusbarMementoLoadStatus::Failed;
+	const std::optional<std::vector<std::string>> hiddenIds;
+	const std::wstring diagnostic;
 };
 struct StatusbarMementoSaveResult final {
-	EStatusbarMementoSaveStatus status = EStatusbarMementoSaveStatus::Failed;
-	std::wstring diagnostic;
+	const EStatusbarMementoSaveStatus status = EStatusbarMementoSaveStatus::Failed;
+	const std::wstring diagnostic;
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EStatusbarMementoSaveStatus::Persisted || status == EStatusbarMementoSaveStatus::NotDirty;

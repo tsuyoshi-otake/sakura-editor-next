@@ -9,6 +9,8 @@
 #define SAKURA_COMMONCONTROL_27CF9891_7D70_469F_8AC4_155FA493D7CC_H_
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
+#include <span>
 #include <CommCtrl.h> // コモンコントロール
 
 namespace ApiWrap
@@ -16,83 +18,142 @@ namespace ApiWrap
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                      ステータスバー                         //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	inline LRESULT StatusBar_SetText(HWND hwndStatus, WPARAM opt, const WCHAR* str)
+	inline bool StatusBar_SetText(cxx::WindowMessage::Handle control, int partAndStyle, const WCHAR* text)
 	{
-		return ::SendMessage( hwndStatus, SB_SETTEXT, opt, (LPARAM)str );
+		return cxx::WindowMessage::Send<bool>(control, SB_SETTEXTW, partAndStyle, text);
 	}
-	inline LRESULT StatusBar_GetText(HWND hwndStatus, WPARAM opt, WCHAR* str)
+	inline LRESULT StatusBar_GetTextLength(cxx::WindowMessage::Handle control, int part)
 	{
-		return ::SendMessage( hwndStatus, SB_GETTEXT, opt, (LPARAM)str );
+		return cxx::WindowMessage::Send<>(control, SB_GETTEXTLENGTHW, part);
 	}
-	inline LRESULT StatusBar_GetTextLength(HWND hwndStatus, WPARAM opt)
+	inline bool StatusBar_GetText(cxx::WindowMessage::Handle control, int part, std::span<WCHAR> text)
 	{
-		return ::SendMessage( hwndStatus, SB_GETTEXTLENGTH, opt, (LPARAM)0 );
+		// SB_GETTEXT does not accept a buffer length. Never request owner-drawn data as text.
+		const auto info = StatusBar_GetTextLength(control, part);
+		if ((HIWORD(info) & SBT_OWNERDRAW) || text.size() <= LOWORD(info)) return false;
+		text.front() = L'\0';
+		const auto reply = cxx::WindowMessage::Send(control, SB_GETTEXTW, part, text.data());
+		return LOWORD(reply) == LOWORD(info) && HIWORD(reply) == HIWORD(info);
 	}
-	inline LRESULT StatusBar_GetRect(HWND hwndStatus, WPARAM opt, RECT* rect)
+	inline bool StatusBar_GetRect(cxx::WindowMessage::Handle control, int part, RECT& rect)
 	{
-		return ::SendMessage( hwndStatus, SB_GETRECT, opt, (LPARAM)rect );
+		return cxx::WindowMessage::Send<bool>(control, SB_GETRECT, part, &rect);
+	}
+	inline bool StatusBar_SetParts(cxx::WindowMessage::Handle control, std::span<const int> edges)
+	{
+		if (edges.empty() || edges.size() > 256) return false;
+		return cxx::WindowMessage::Send<bool>(control, SB_SETPARTS, edges.size(), edges.data());
 	}
 
-	inline int StatusBar_SetParts(HWND hwndCtl, int num, int* positions)		{ return (int)(DWORD)::SendMessage(hwndCtl, SB_SETPARTS, (WPARAM)num, (LPARAM)positions); }
-
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                      HotKey コントロール                    //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	inline LRESULT HotKey_GetHotKey(HWND hwndCtl)								{ return (LRESULT)::SendMessage(hwndCtl, HKM_GETHOTKEY, 0L, 0L); }
-	inline void HotKey_SetHotKey(HWND hwndCtl, DWORD vk_code, DWORD modifier)	{ ::SendMessage(hwndCtl, HKM_SETHOTKEY, MAKEWORD(vk_code, modifier), 0L); }
-
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                  プログレスバー コントロール                //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	inline int Progress_SetRange(HWND hwndCtl, int minimum, int maximum)	{ return (int)(DWORD)::SendMessage(hwndCtl, PBM_SETRANGE, 0L, MAKELPARAM(minimum, maximum)); }
-	inline int Progress_SetPos(HWND hwndCtl, int position)					{ return (int)(DWORD)::SendMessage(hwndCtl, PBM_SETPOS, (WPARAM)position, 0L); }
-	inline void Progress_SetMarquee(HWND hwndCtl, BOOL mode, int updateTime)	{ ::SendMessage(hwndCtl, PBM_SETMARQUEE, mode, updateTime); }
-
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                      Up-Down コントロール                   //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	// 利用箇所がテスト不可領域なので削除できない。
-	[[deprecated("use apiwrap::GetUpDownPos instead.")]]
-	inline LRESULT UpDown_GetPos(HWND hwndCtl)							{ return (LRESULT)(ULONG_PTR)::SendMessage(hwndCtl, UDM_GETPOS, 0L, 0L); }
-
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                      Rebar コントロール                     //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	inline int Rebar_InsertBand(HWND hwndCtl, int index, REBARBANDINFO* info)	{ return (int)(DWORD)::SendMessage(hwndCtl, RB_INSERTBAND, (WPARAM)index, (LPARAM)info); }
-	inline int Rebar_SetbarInfo(HWND hwndCtl, REBARINFO* info)					{ return (int)(DWORD)::SendMessage(hwndCtl, RB_SETBARINFO, 0L, (LPARAM)info); }
-
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                      Toolbar コントロール                   //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	inline BOOL Toolbar_AddButtons(HWND hwndCtl, int num, TBBUTTON* buttons)		{ return (BOOL)(DWORD)::SendMessage(hwndCtl, TB_ADDBUTTONS, (WPARAM)num, (LPARAM)buttons); }
-	inline void Toolbar_ButtonStructSize(HWND hwndCtl, int size)					{ ::SendMessage(hwndCtl, TB_BUTTONSTRUCTSIZE, (WPARAM)size, 0L); }
-	inline BOOL Toolbar_CheckButton(HWND hwndCtl, int id, BOOL enable )				{ return (BOOL)(DWORD)::SendMessage(hwndCtl, TB_CHECKBUTTON, (WPARAM)id, MAKELONG(enable, 0)); }
-	inline BOOL Toolbar_EnableButton(HWND hwndCtl, int id, BOOL enable )			{ return (BOOL)(DWORD)::SendMessage(hwndCtl, TB_ENABLEBUTTON, (WPARAM)id, MAKELONG(enable, 0)); }
-	inline int Toolbar_GetBitmap(HWND hwndCtl, int index)							{ return (int)(DWORD)::SendMessage(hwndCtl, TB_GETBITMAP, (WPARAM)index, 0L); }
-	inline DWORD Toolbar_GetButtonSize(HWND hwndCtl)								{ return (DWORD)::SendMessage(hwndCtl, TB_GETBUTTONSIZE, 0L, 0L); }
-	inline BOOL Toolbar_GetItemRect(HWND hwndCtl, int index, RECT* rect)			{ return (BOOL)(DWORD)::SendMessage(hwndCtl, TB_GETITEMRECT, (WPARAM)index, (LPARAM)rect); }
-	inline int Toolbar_GetRows(HWND hwndCtl)										{ return (int)(DWORD)::SendMessage(hwndCtl, TB_GETROWS, 0L, 0L); }
-	inline int Toolbar_Hittest(HWND hwndCtl, POINT* point)							{ return (int)(DWORD)::SendMessage(hwndCtl, TB_HITTEST, 0L, (LPARAM)point); }
-	inline int Toolbar_SetButtonInfo(HWND hwndCtl, int index, TBBUTTONINFO* info)	{ return (int)(DWORD)::SendMessage(hwndCtl, TB_SETBUTTONINFO, (WPARAM)index, (LPARAM)info); }
-	inline BOOL Toolbar_SetButtonSize(HWND hwndCtl, int width, int height)			{ return (BOOL)(DWORD)::SendMessage(hwndCtl, TB_SETBUTTONSIZE, 0L, MAKELONG(width, height)); }
-	inline DWORD Toolbar_SetExtendedStyle(HWND hwndCtl, DWORD styles)				{ return (DWORD)::SendMessage(hwndCtl, TB_SETEXTENDEDSTYLE, 0L, (LPARAM)styles); }
-	inline int Toolbar_GetState(HWND hwndCtl, int index)							{ return (int)::SendMessage(hwndCtl, TB_GETSTATE, (WPARAM)index, 0L); }
-	inline BOOL Toolbar_SetState(HWND hwndCtl, int index, WORD state)				{ return (BOOL)::SendMessage(hwndCtl, TB_SETSTATE, (WPARAM)index, state); }
-	inline HIMAGELIST Toolbar_SetImageList(HWND hwndCtl, int index, HIMAGELIST hImageList) { return (HIMAGELIST)::SendMessage(hwndCtl, TB_SETIMAGELIST, (WPARAM)index, (LPARAM)hImageList); }
-	inline HIMAGELIST Toolbar_SetDisabledImageList(HWND hwndCtl, int index, HIMAGELIST hImageList) { return (HIMAGELIST)::SendMessage(hwndCtl, TB_SETDISABLEDIMAGELIST, (WPARAM)index, (LPARAM)hImageList); }
-	inline int Toolbar_LoadImages(HWND hwndCtl, int id) { return (int)::SendMessage(hwndCtl, TB_LOADIMAGES, (WPARAM)id, (LPARAM)HINST_COMMCTRL); }
-	inline void Toolbar_AutoSize(HWND hwndCtl) { ::SendMessage(hwndCtl, TB_AUTOSIZE, 0, 0); }
-	inline BOOL Toolbar_SetBitmapSize(HWND hwndCtl, int width, int height) {
-		return (BOOL)::SendMessage(hwndCtl, TB_SETBITMAPSIZE, 0, MAKELPARAM(width, height));
+	// ホットキー
+	inline LRESULT HotKey_GetHotKey(cxx::WindowMessage::Handle control)
+	{
+		return cxx::WindowMessage::Send<>(control, HKM_GETHOTKEY);
+	}
+	inline void HotKey_SetHotKey(cxx::WindowMessage::Handle control, DWORD key, DWORD modifiers)
+	{
+		cxx::WindowMessage::Send<void>(control, HKM_SETHOTKEY, MAKEWORD(key, modifiers));
 	}
 
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	//                      Tooltip コントロール                   //
-	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	inline BOOL Tooltip_AddTool(HWND hwndCtl, TOOLINFO* info)			{ return (BOOL)(DWORD)::SendMessage(hwndCtl, TTM_ADDTOOL, 0L, (LPARAM)info); }
-	inline int Tooltip_SetMaxTipWidth(HWND hwndCtl, int width)			{ return (int)(DWORD)::SendMessage(hwndCtl, TTM_SETMAXTIPWIDTH, 0L, (LPARAM)width); }
-	inline void Tooltip_UpdateTipText(HWND hwndCtl, TOOLINFO* info)		{ ::SendMessage(hwndCtl, TTM_UPDATETIPTEXT, 0L, (LPARAM)info); }
-	inline void Tooltip_Activate(HWND hwndCtl, BOOL enable)				{ ::SendMessage(hwndCtl, TTM_ACTIVATE, (WPARAM)enable, (LPARAM)0); }
+	// プログレスバー
+	inline int Progress_SetRange(cxx::WindowMessage::Handle control, int minimum, int maximum)
+	{
+		return cxx::WindowMessage::Send<int>(control, PBM_SETRANGE, 0, MAKELPARAM(minimum, maximum));
+	}
+	inline int Progress_SetPos(cxx::WindowMessage::Handle control, int position)
+	{
+		return cxx::WindowMessage::Send<int>(control, PBM_SETPOS, position);
+	}
+	inline void Progress_SetMarquee(cxx::WindowMessage::Handle control, BOOL enabled, int updateTime)
+	{
+		cxx::WindowMessage::Send<void>(control, PBM_SETMARQUEE, enabled, updateTime);
+	}
+
+	// リバー
+	inline bool Rebar_InsertBand(cxx::WindowMessage::Handle control, int index, const REBARBANDINFO& info)
+	{
+		return cxx::WindowMessage::Send<bool>(control, RB_INSERTBANDW, index, &info);
+	}
+	inline bool Rebar_SetbarInfo(cxx::WindowMessage::Handle control, const REBARINFO& info)
+	{
+		return cxx::WindowMessage::Send<bool>(control, RB_SETBARINFO, 0, &info);
+	}
+
+	// ツールバー
+	inline bool Toolbar_AddButton(cxx::WindowMessage::Handle control, const TBBUTTON& button)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TB_ADDBUTTONSW, 1, &button);
+	}
+	inline void Toolbar_ButtonStructSize(cxx::WindowMessage::Handle control)
+	{
+		cxx::WindowMessage::Send<void>(control, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON));
+	}
+	inline DWORD Toolbar_GetButtonSize(cxx::WindowMessage::Handle control)
+	{
+		return cxx::WindowMessage::Send<DWORD>(control, TB_GETBUTTONSIZE);
+	}
+	inline bool Toolbar_GetItemRect(cxx::WindowMessage::Handle control, int index, RECT* rect)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TB_GETITEMRECT, index, rect);
+	}
+	inline int Toolbar_GetRows(cxx::WindowMessage::Handle control)
+	{
+		return cxx::WindowMessage::Send<int>(control, TB_GETROWS);
+	}
+	inline int Toolbar_Hittest(cxx::WindowMessage::Handle control, const POINT* point)
+	{
+		return cxx::WindowMessage::Send<int>(control, TB_HITTEST, 0, point);
+	}
+	inline bool Toolbar_SetButtonInfo(cxx::WindowMessage::Handle control, int command, const TBBUTTONINFO* info)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TB_SETBUTTONINFOW, command, info);
+	}
+	inline bool Toolbar_SetButtonSize(cxx::WindowMessage::Handle control, int width, int height)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TB_SETBUTTONSIZE, 0, MAKELPARAM(width, height));
+	}
+	inline DWORD Toolbar_SetExtendedStyle(cxx::WindowMessage::Handle control, DWORD styles)
+	{
+		return cxx::WindowMessage::Send<DWORD>(control, TB_SETEXTENDEDSTYLE, 0, styles);
+	}
+	inline int Toolbar_GetState(cxx::WindowMessage::Handle control, int command)
+	{
+		return cxx::WindowMessage::Send<int>(control, TB_GETSTATE, command);
+	}
+	inline bool Toolbar_SetState(cxx::WindowMessage::Handle control, int command, WORD state)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TB_SETSTATE, command, state);
+	}
+	inline HIMAGELIST Toolbar_SetImageList(cxx::WindowMessage::Handle control, int index, HIMAGELIST images)
+	{
+		return cxx::WindowMessage::Send<HIMAGELIST>(control, TB_SETIMAGELIST, index, images);
+	}
+	inline HIMAGELIST Toolbar_SetDisabledImageList(cxx::WindowMessage::Handle control, int index, HIMAGELIST images)
+	{
+		return cxx::WindowMessage::Send<HIMAGELIST>(control, TB_SETDISABLEDIMAGELIST, index, images);
+	}
+	inline bool Toolbar_SetBitmapSize(cxx::WindowMessage::Handle control, int width, int height)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TB_SETBITMAPSIZE, 0, MAKELPARAM(width, height));
+	}
+
+	// ツールチップ
+	inline bool Tooltip_AddTool(cxx::WindowMessage::Handle control, const TOOLINFO* info)
+	{
+		return cxx::WindowMessage::Send<bool>(control, TTM_ADDTOOLW, 0, info);
+	}
+	inline int Tooltip_SetMaxTipWidth(cxx::WindowMessage::Handle control, int width)
+	{
+		return cxx::WindowMessage::Send<int>(control, TTM_SETMAXTIPWIDTH, 0, width);
+	}
+	inline void Tooltip_UpdateTipText(cxx::WindowMessage::Handle control, const TOOLINFO* info)
+	{
+		cxx::WindowMessage::Send<void>(control, TTM_UPDATETIPTEXTW, 0, info);
+	}
+	inline void Tooltip_Activate(cxx::WindowMessage::Handle control, BOOL enable)
+	{
+		cxx::WindowMessage::Send<void>(control, TTM_ACTIVATE, enable);
+	}
 }
 
 #endif /* SAKURA_COMMONCONTROL_27CF9891_7D70_469F_8AC4_155FA493D7CC_H_ */

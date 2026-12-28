@@ -39,12 +39,12 @@ private:
 class CModifyVisitor{
 public:
 	//状態
-	bool IsLineModified(const CDocLine* pcDocLine, int nSaveSeq) const;
-	int GetLineModifiedSeq(const CDocLine* pcDocLine) const;
-	void SetLineModified(CDocLine* pcDocLine, int nModifiedSeq);
+	static bool IsLineModified(const CDocLine* pcDocLine, int nSaveSeq);
+	static int GetLineModifiedSeq(const CDocLine* pcDocLine);
+	static void SetLineModified(CDocLine* pcDocLine, int nModifiedSeq);
 
 	//一括操作
-	void ResetAllModifyFlag(CDocLineMgr* pcDocLineMgr, int nSeq);	// 行変更状態をすべてリセット
+	static void ResetAllModifyFlag(CDocLineMgr* pcDocLineMgr, int nSeq);	// 行変更状態をすべてリセット
 };
 
 #endif /* SAKURA_CMODIFYMANAGER_12000875_531F_42DC_A6B0_231385193CB8_H_ */

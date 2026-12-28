@@ -7,7 +7,7 @@
  */
 #pragma once
 
-#include "remote/identity/RemoteIdentity.h"
+#include "workbench/projects/RemoteProjectCatalogIdentity.h"
 #include <sakura/uri/UriIdentity.h>
 
 #include <cstddef>
@@ -29,14 +29,7 @@ enum class EProjectKind : std::uint8_t {
 
 //! A Project is a saved navigation entry. It never owns or replaces the active
 //! WorkspaceContext; opening its URI goes through the existing workspace path.
-struct ProjectEntry final {
-	EProjectKind kind{ EProjectKind::Folder };
-	platform::uri::Uri uri;
-	std::optional<std::wstring> label;
-	//! Required for vscode-remote only. Carries the previously accepted
-	//! account and root, not session state or credentials.
-	std::optional<remote::RemoteProjectIdentity> remoteIdentity;
-};
+using ProjectEntry = project_catalog::SavedWorkspaceEntry<EProjectKind>;
 
 //! Use for page selection and branch caches. An authority may be shared
 //! between users, and its spelling and POSIX path are case-sensitive.
@@ -54,8 +47,8 @@ enum class EProjectCatalogState : std::uint8_t {
 };
 
 struct ProjectCatalogResult final {
-	EProjectCatalogOutcome outcome{ EProjectCatalogOutcome::Failed };
-	std::string diagnostic;
+	const EProjectCatalogOutcome outcome{ EProjectCatalogOutcome::Failed };
+	const std::string diagnostic;
 };
 
 enum class EProjectCatalogStoreLoadStatus : std::uint8_t {
@@ -66,9 +59,9 @@ enum class EProjectCatalogStoreLoadStatus : std::uint8_t {
 };
 
 struct ProjectCatalogStoreLoadResult final {
-	EProjectCatalogStoreLoadStatus status{ EProjectCatalogStoreLoadStatus::Failed };
-	std::optional<std::string> payload;
-	std::string diagnostic;
+	const EProjectCatalogStoreLoadStatus status{ EProjectCatalogStoreLoadStatus::Failed };
+	const std::optional<std::string> payload;
+	const std::string diagnostic;
 };
 
 enum class EProjectCatalogStoreSaveStatus : std::uint8_t {
@@ -79,8 +72,8 @@ enum class EProjectCatalogStoreSaveStatus : std::uint8_t {
 };
 
 struct ProjectCatalogStoreSaveResult final {
-	EProjectCatalogStoreSaveStatus status{ EProjectCatalogStoreSaveStatus::Failed };
-	std::string diagnostic;
+	const EProjectCatalogStoreSaveStatus status{ EProjectCatalogStoreSaveStatus::Failed };
+	const std::string diagnostic;
 };
 
 class IProjectCatalogStore {
@@ -101,7 +94,7 @@ enum class EProjectMoveStatus : std::uint8_t {
 
 struct ProjectMoveResult final {
 	EProjectMoveStatus status{ EProjectMoveStatus::UnknownProject };
-	std::vector<ProjectEntry> entries;
+	std::vector<ProjectEntry> entries{};
 };
 
 //! #416: move `project` so it sits immediately before `before`, or at the end
@@ -151,6 +144,12 @@ public:
 		const std::optional<ProjectEntry>& before) override;
 
 	[[nodiscard]] static std::optional<ProjectEntry> Normalize(ProjectEntry entry);
+
+	//! Exact single-record evidence for an explicit new-window command. No credentials or session state.
+	[[nodiscard]] static std::optional<std::string> RemoteLaunchEvidence(const ProjectEntry& entry);
+	//! A child only connects using its own registry snapshot after a unique, exact match.
+	[[nodiscard]] static std::optional<remote::RemoteProjectIdentity> ResolveRemoteLaunch(
+		const std::vector<ProjectEntry>& registered, std::string_view evidence);
 
 private:
 	[[nodiscard]] static std::optional<std::vector<ProjectEntry>> Decode(

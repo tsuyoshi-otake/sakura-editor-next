@@ -9,8 +9,7 @@ first. `CEditDoc` remains the native integration point during P1. Process
 inversion belongs to P2 and native view/UI migration to P3. Preserve real VS Code
 behavior at the Workbench boundary and freeze the existing Sakura editing and
 encoding behavior before porting it. Any observable change needs separate
-specification review. [Repository rule](../CLAUDE.md#highest-priority-rule-real-vs-code-compatibility-not-a-look-alike)
-(`CLAUDE.md:3–45`) · [Phase plan and amendment](https://github.com/tsuyoshi-otake/sakura-editor-next/issues/267)
+specification review. [Repository rule](../CLAUDE.md#vs-code-compatibility-takes-priority) · [Phase plan and amendment](https://github.com/tsuyoshi-otake/sakura-editor-next/issues/267)
 · [Design issue](https://github.com/tsuyoshi-otake/sakura-editor-next/issues/425)
 
 ## 1. Current-state inventory
@@ -62,7 +61,7 @@ document. Use the existing Editor Core identity and lifecycle contract and
 replace its text projection at the adapter boundary, preserving the current
 persisted format. (`sakura_core/workbench/editor/document/DocumentSession.cpp:18–56,60–136,139–188`,
 `sakura_core/workbench/editor/persistence/CEditDocWorkingCopyPersistenceAdapter.cpp:116–154,169–192,382–404`,
-`sakura_core/workbench/editor/CLAUDE.md:42–79,114–125`)
+[identity](subsystems/workbench/editor.md#identity-and-ownership) and [persistence](subsystems/workbench/editor.md#backup-and-session-persistence))
 
 The Editor Core owns input identity, group membership and active selection.
 The same canonical resource can share a Working Copy under the pure contract.
@@ -71,7 +70,7 @@ independent identity, content version and persistence fence through save and
 close, the zero-input state, and the typed `Unsupported` terminal on native
 Revert until its full rollback contract is verified. Use the existing
 `EditorCommandIds.h` command IDs at the adapter boundary.
-(`sakura_core/workbench/editor/CLAUDE.md:42–79,138–169`)
+([Working Copy operations](subsystems/workbench/editor.md#working-copy-state-and-operations) and [lifecycle](subsystems/workbench/editor.md#lifecycle-integration-boundary))
 
 ## 2. Document text reader fan-in
 
@@ -219,7 +218,7 @@ relative to `src/test/cpp/tests1/`.
 | --- | --- | --- |
 | Logical text, indexing and revision. Preserve empty/EOF representation, split/join, inclusive/exclusive endpoints, range deltas, invalidation on a missed or full record, and revision stability on rewrap. (`sakura_core/agent/CSearchAgent.cpp:762–865,1094–1243`, `sakura_core/doc/logic/CDocLineMgr.cpp:169–265,276–357`, `sakura_core/doc/CLAUDE.md:24–39`) | `test-cdoclinemgr.cpp:12,124` — `CDocLineMgr.ListManipulations`, `RandomAccess`. `test-cdocline.cpp:42,79,102,139,209` — `CDocLine.GetLengthWithoutEOL`, `GetLengthWithEOL`, `GetDocLineStrWithEOL`, `GetStringRefWithEOL`, `SetDocLineStringMove`. `test-csearchagent.cpp:103–469,828–1109` — `CSearchAgent.ReplaceData1` through `ReplaceData10`, `CDocLineMgrTextEditLog.InsertAfterFinalEol`, `DeleteFinalEolRecordsTwoLines`, `OverflowYieldsFullInvalidation`, `PushFailureClearsTheLogSoConsumersSeeAGap`. `textmate/TextMateLineCacheTest.cpp:691,873,882` — `TextMateLineCacheTest.ApplyEditsFromRealReplaceDataMarksExpectedLines`, `RandomRealEditsMatchFromScratchOracle`, `RandomRealEditsMatchFromScratchOracleRealGrammar`. | Golden replay covering revision and line metadata after actual commands, recovery and rewrap. Worker/caller publication boundaries and pointer-to-snapshot migration. |
 | Undo/redo grouping and dirty state. Preserve nested command grouping, empty blocks, multi-edit replay ordering, redo truncation, save-point dirty flags and per-line change sequences. (`sakura_core/cmd/COpeBuf.cpp:61–131`, `sakura_core/view/CEditView.cpp:3035–3058`, `sakura_core/cmd/CViewCommander_Edit.cpp:318–350,579–616`, `sakura_core/doc/CDocEditor.cpp:124–131`, `sakura_core/docplus/CModifyManager.cpp:20–32`) | `test-csearchagent.cpp:62,70,78,91` — `CDeleteOpe.Dump001`, `CInsertOpe.Dump001`, `COpeBlk.AppendOpe001`, `AppendOpe101`. `workbench/SenpReadonlyWorkbenchTest.cpp:284,427` — `SenpReadonlyWorkbench.NativeSwitchRetainsSelectionScrollAndExecutableUndo`, `RealCEditDocTextAndUndoBufferSurviveReadonlyLifetime`. | No dedicated full command grouping matrix located. Freeze typing, paste, replace-all, macro/nested dispatch, box edits, repeat counts, edit-after-undo and save followed by undo/redo before cutover. |
-| Caret and selection. Preserve logical offset, visual row/column and desired column, direction/anchor, virtual space, selection clearing, and pane behavior across edits/undo/redo. `CViewSelect` owns the range and `SelectionSession` owns its anchor. (`sakura_core/view/CEditView_Command_New.cpp:775–830,870–942`, `sakura_core/cmd/CViewCommander_Edit.cpp:335–350,445–482,596–616,720–732`, `sakura_core/workbench/editor/CLAUDE.md:12–29`) | `workbench/SenpReadonlyWorkbenchTest.cpp:284` — `SenpReadonlyWorkbench.NativeSwitchRetainsSelectionScrollAndExecutableUndo` covers retention at a surface switch. `test-cnative.cpp:774,781,887,901` — `CNativeW.GetSizeOfChar_SurrogatePair`, `GetSizeOfChar_IVS`, `GetCharNext`, `GetCharPrev` cover underlying boundaries. | No direct native caret/selection trace of a grouped command, undo and redo located. Include box/reversed ranges, tabs, wide characters, surrogate pairs, IVS, wrap boundaries, EOF and inactive panes. |
+| Caret and selection. Preserve logical offset, visual row/column and desired column, direction/anchor, virtual space, selection clearing, and pane behavior across edits/undo/redo. `CViewSelect` owns the range and `SelectionSession` owns its anchor. (`sakura_core/view/CEditView_Command_New.cpp:775–830,870–942`, `sakura_core/cmd/CViewCommander_Edit.cpp:335–350,445–482,596–616,720–732`, [editor boundary](subsystems/workbench/editor.md#scope-and-dependency-direction)) | `workbench/SenpReadonlyWorkbenchTest.cpp:284` — `SenpReadonlyWorkbench.NativeSwitchRetainsSelectionScrollAndExecutableUndo` covers retention at a surface switch. `test-cnative.cpp:774,781,887,901` — `CNativeW.GetSizeOfChar_SurrogatePair`, `GetSizeOfChar_IVS`, `GetCharNext`, `GetCharPrev` cover underlying boundaries. | No direct native caret/selection trace of a grouped command, undo and redo located. Include box/reversed ranges, tabs, wide characters, surrogate pairs, IVS, wrap boundaries, EOF and inactive panes. |
 | EOL and file metadata. Preserve mixed CR/LF/CRLF and existing extended NEL/LS/PS policy, trailing EOL/EOF, BOM/encoding, and the first logical line's EOL when present, with the legacy fallback otherwise. Ordinary save requests no normalization. Explicit EOL save normalizes live text as an undo-recorded pre-save action and restores the view position through the visitor. (`sakura_core/doc/logic/CDocLine.cpp:46–77`, `sakura_core/io/CFileLoad.cpp:250–268,423–445,471–598`, `sakura_core/doc/CDocEditor.cpp:98–112`, `sakura_core/doc/CDocFileOperation.cpp:424–461`, `sakura_core/agent/CSaveAgent.cpp:81–105`, `sakura_core/doc/CDocVisitor.cpp:15–89`) | `test-ceol.cpp:17,50,91` — `CEol.CEol`, `CEolTest.test`, `DetectEolTest.test`. `test-ccodebase.cpp:640,692` — `GetBomTest.test`, `GetEolTest.test`. `test-file.cpp:965,1190,1227` — `CFileLoadScannerBounds.Utf32CrLfPairRemainsOneEol`, `FileLoadOptionsTest.PreparedReaderPreservesExtendedEolBoundaries`, `ExtendedEolPolicyIsStableUntilReopen`. | End-to-end mixed-EOL byte round trip across load partitions and save groups, with/without final EOL or BOM. Freeze save normalization followed by cancel, failure and undo. |
 | Raw code units and encoding. Preserve length-bearing NUL, valid pairs and unpaired UTF-16 units through the model. The Sakura converter maps raw bytes to U+DC00–U+DCFF where its mode does so and reverses that mapping where supported. Strict Working Copy UTF-8 capture has a separate contract. Preserve per-codec distinctions between success, loss and failure. (`sakura_core/doc/logic/CDocLine.cpp:62–76`, `sakura_core/charset/CCodeBase.h:101–120`, `sakura_core/charset/CUtf8.cpp:66–103,164–185`, `sakura_core/workbench/editor/persistence/CEditDocWorkingCopyPersistenceAdapter.cpp:116–154,174–192`) | `test-ccodebase.cpp:155,220,266,326,387,420,453,497,530,563,596` — `CCodeBase.codeSJis`, `codeJis`, `codeEucJp`, `codeLatin1`, `codeUtf8`, `codeUtf8_OracleImplementation` (CESU-8), `codeUtf7`, `codeUtf16Le`, `codeUtf16Be`, `codeUtf32Le`, `codeUtf32Be`. `test-codechecker.cpp:10,24` — `ConvertToUtf32.SurrogatePair`, `BinaryOnSurrogate`. `test-file.cpp:924,981,1104,1123,1164,1180,1209,1343` — `CFileLoadScannerBounds.Utf32ShortInputLengthsAreSafeAndPreserved`, `EbcdicTrailingMarkerDoesNotReadPastBuffer`, `DiffFileLoadRouteTest.Utf32LeAndBeReadValidLinesAndShortTails`, `EbcdicValidLinesAndTrailingMarkerUseDiffReader`, `FileLoadOptionsTest.MimeOptionIsAppliedOnEachOpenAndReopen`, `AutoDetectionUsesConstructionSnapshot`, `PreparedUtf7ReaderResetsPreviousDecodedLineOffset`, `PreparedReadersOwnConvertersWithInheritedMimeOptions`. `test-csearchagent.cpp:576` — `CSearchAgent.Utf16DispatchCallerFindsFirstLastNulSurrogateAndMultipleMatches`. | All 256 escape bytes, malformed suffixes and isolated high and low units in insert/edit/undo/save, plus detection ties, code-page flag/locale fixtures, MIME switches and strict Working Copy capture of malformed native units. |
 | Layout and wrap. Preserve wrap row starts/lengths, EOL display width and EOF row, tab/TSV placement, indentation, word wrap and Japanese kinsoku, logical ↔ visual maps, and the resulting caret and scroll. Rewrap leaves logical revision intact. (`sakura_core/doc/layout/CLayout.h:60–99`, `sakura_core/doc/layout/CLayoutMgr.cpp:493–525,798–1040`, `sakura_core/doc/layout/CLayoutMgr_New.cpp:36–154`, `sakura_core/doc/layout/CLayoutMgr_DoLayout.cpp:162–399,520–575,666–783`, `sakura_core/doc/CLAUDE.md:37–39`) | `test-ctextmetrics.cpp:16,29,315–409` — `IndentDecorationLayout.ProjectsVisualColumnsIntoEditorLayoutUnits`, `IndentGuideLayout.MeasuresLeadingSpacesAndTabsInVisualColumns`, `CTextMetrics.GenerateDxArray1` through `GenerateDxArray8`, `CalcTextWidth`, `CalcTextWidth2`. `test-cnative.cpp:792,840` — `CNativeW.GetKetaOfChar`, `GetHabaOfChar`. These exercise metrics and unit helpers. | Full/incremental layout row and mapping oracle **unverified**. Add a matrix of fonts, widths, ambiguous ranges and punctuation, coloring across a range, multi-pane changes, cancellation, and worker/serial equivalence. |
@@ -369,7 +368,7 @@ the manifest and transient receipts under an isolated task directory
 (`$env:DOC_MIGRATION_RUN` points to the manifest). The manifest pins revision,
 baseline/candidate artifacts and digests, supported contexts, corpus, seeds,
 numeric gates, suite filters, host data and timeouts. CI and test owners use
-the in-repository profile isolation and timeout guidance (`src/test/CLAUDE.md:100–129`).
+the in-repository profile isolation and timeout guidance ([Running Tests](subsystems/tests.md#running-tests)).
 Check for surviving runners/editor children at the end of every run with
 parent-first cleanup, then assert an empty scoped job/process set. Execute
 UI checks in an isolated interactive session.
@@ -419,7 +418,7 @@ above. Validate inherited baselines using the existing startup tool and its
 readiness semantics (`tools/measure-startup-performance.ps1:15–22,6416–6424`,
 `tools/startup-performance.md:8–29`). For changes affecting visible layout,
 include isolated CopyFromScreen/PrintWindow paired capture and noise-floor
-checks per `CLAUDE.md:138–146`. Preserve baseline data and process receipts.
+checks per [window capture and verification guidance](../CLAUDE.md#changes-and-verification). Preserve baseline data and process receipts.
 For example, the planned runner can invoke the existing commands below
 with its bounded process wrapper after both comparison builds are available.
 Use the same startup arguments and corpus with a separate receipt directory
@@ -467,7 +466,7 @@ pwsh -NoProfile -File tools/measure-startup-performance.ps1 -SakuraExe .\x64\Rel
    limits for pinned snapshots and long lines. If a reference mismatch with
    real VS Code or a platform constraint is found, record the observed
    discrepancy and get a specification decision before behavioral change.
-   (`CLAUDE.md:3–45`, `sakura_core/doc/layout/CLayoutMgr.cpp:798–1040`,
+   ([VS Code compatibility](../CLAUDE.md#vs-code-compatibility-takes-priority), `sakura_core/doc/layout/CLayoutMgr.cpp:798–1040`,
    `sakura_core/window/CEditWnd.cpp:14496–14510`)
 5. **Adoption evidence and bake.** Approve AMD/Intel host matrix,
    per-cell weights, no-reversal threshold, memory/copy budgets, exact

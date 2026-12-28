@@ -7,11 +7,11 @@ namespace workbench::rendering {
 
 FrameBackpressureController::FrameBackpressureController(
 	FrameBackpressureOptions options) noexcept
-	: m_options(options)
+	: m_options{
+		.generalCapacity = std::max<std::size_t>(options.generalCapacity, 1),
+		.reservedEditorCapacity = std::max<std::size_t>(options.reservedEditorCapacity, 1),
+	}
 {
-	m_options.generalCapacity = std::max<std::size_t>(m_options.generalCapacity, 1);
-	m_options.reservedEditorCapacity = std::max<std::size_t>(
-		m_options.reservedEditorCapacity, 1);
 }
 
 FrameBackpressureResult FrameBackpressureController::Result(
@@ -162,27 +162,30 @@ FrameBackpressureResult FrameBackpressureController::TryPresent(
 
 FrameBackpressureSnapshot FrameBackpressureController::Snapshot() const noexcept
 {
-	FrameBackpressureSnapshot snapshot;
-	snapshot.generalDepth = m_generalDepth;
-	snapshot.generalCapacity = m_options.generalCapacity;
-	snapshot.editorDepth = m_editorDepth;
-	snapshot.editorCapacity = m_options.reservedEditorCapacity;
-	snapshot.saturationEvents = m_saturationEvents;
-	snapshot.backpressureSkips = m_backpressureSkips;
-	snapshot.presentedFrames = m_presentedFrames;
-	for (const auto& source : m_surfaces) {
-		if (source.surfaceId == 0) continue;
-		auto& target = snapshot.surfaces[snapshot.surfaceCount++];
-		target.surfaceId = source.surfaceId;
-		target.latestRequestId = source.latestRequestId;
-		target.presentedRequestId = source.presentedRequestId;
-		target.skippedPresentations = source.skippedPresentations;
-		target.backpressureSkips = source.backpressureSkips;
-		target.editorReserved = source.editorReserved;
-		target.closed = source.closed;
-		target.pending = source.pending;
-	}
-	return snapshot;
+	const auto observeSurface = [](const SurfaceSlot& source) noexcept
+		-> std::optional<FrameBackpressureSurfaceSnapshot> {
+		if (source.surfaceId == 0) return std::nullopt;
+		return FrameBackpressureSurfaceSnapshot{
+			.surfaceId = source.surfaceId,
+			.latestRequestId = source.latestRequestId,
+			.presentedRequestId = source.presentedRequestId,
+			.skippedPresentations = source.skippedPresentations,
+			.backpressureSkips = source.backpressureSkips,
+			.editorReserved = source.editorReserved,
+			.pending = source.pending,
+			.closed = source.closed,
+		};
+	};
+	return {
+		.generalDepth = m_generalDepth,
+		.generalCapacity = m_options.generalCapacity,
+		.editorDepth = m_editorDepth,
+		.editorCapacity = m_options.reservedEditorCapacity,
+		.saturationEvents = m_saturationEvents,
+		.backpressureSkips = m_backpressureSkips,
+		.presentedFrames = m_presentedFrames,
+		.surfaces = { m_surfaces, observeSurface },
+	};
 }
 
 } // namespace workbench::rendering

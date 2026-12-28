@@ -2,10 +2,12 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
 #include "senp/SenpContributionOwners.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
 #include <thread>
 
 namespace senp {
+using platform::foundation::CallbackBoundary;
 namespace {
 using Clock = std::chrono::steady_clock;
 using Time = CSenpRuntimeSession::Time;
@@ -19,14 +21,25 @@ bool IsDigest(const std::wstring_view digest) noexcept
 		return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f');
 	});
 }
-struct CallGuard {
-	bool& entered;
-	explicit CallGuard(bool& value) : entered(value) { entered = true; }
-	~CallGuard() { entered = false; }
-};
 } // namespace
 
 struct CSenpContributionOwners::Impl {
+private:
+	friend class CSenpContributionOwners;
+	// A destructor reached from a runtime callback must leave the current slot
+	// and its iterator alive until the outermost service call has unwound.
+	class Call final {
+	public:
+		explicit Call(Impl& owner) noexcept : m_owner(owner) { owner.entered = this; }
+		~Call() {
+			if (m_retained && !m_owner.closed) (void)m_owner.Terminate();
+			m_owner.entered = nullptr;
+		}
+		void Retain(std::unique_ptr<Impl> owner) noexcept { m_retained = std::move(owner); }
+	private:
+		Impl& m_owner;
+		std::unique_ptr<Impl> m_retained;
+	};
 	//! One prepared/active/retiring host slot. State belongs exclusively to
 	//! CSenpContributionOwners and its Impl, which together sequence
 	//! preparation, activation, draining and retirement; the fields are
@@ -43,14 +56,14 @@ struct CSenpContributionOwners::Impl {
 		std::wstring activationId;
 		Phase phase{ Phase::Preparing };
 		Time deadline;
-		bool joinAttempted{};
-		bool joined{};
+		enum class JoinState { Pending, Failed, Joined };
+		JoinState join{ JoinState::Pending };
 	};
 	EffectRuntimeFactory factory;
 	std::vector<std::unique_ptr<Slot>> slots;
 	std::vector<OwnerChangeResult> transitions;
 	std::int64_t generation{};
-	bool entered{};
+	Call* entered{};
 	bool closed{};
 	//! This service lives on the window UI thread; every public entry except
 	//! teardown refuses a call from anywhere else and mutates nothing (#339).
@@ -64,21 +77,12 @@ struct CSenpContributionOwners::Impl {
 		// Signal every process before joining any worker. This avoids serializing
 		// four full deadlines while other owners remain callable.
 		for (auto it = slots.begin(); it != slots.end();) {
-			auto& slot = **it;
-			try {
-				if (!slot.joined) {
-					slot.joinAttempted = true; // Explicit Close may retry a failed join once.
-					slot.runtime->Join();
-					slot.joined = true;
-				}
-				const auto state = slot.runtime->Snapshot();
-				if (state.workerExited && state.processExitConfirmed) { it = slots.erase(it); continue; }
-			} catch (...) {}
-			slot.phase = Phase::CleanupFailed;
-			++it;
+			if (Collect(**it, Clock::now(), Cleanup::Shutdown)) it = slots.erase(it);
+			else ++it;
 		}
 		return slots.empty();
 	}
+public:
 	explicit Impl(EffectRuntimeFactory create) : factory(std::move(create))
 	{
 		slots.reserve(kMaximumHosts);
@@ -87,18 +91,18 @@ struct CSenpContributionOwners::Impl {
 			return std::make_unique<CSenpEffectRuntime>(std::move(launch));
 		};
 	}
+private:
 	Slot* Current(const std::wstring_view id) const noexcept
 	{
-		for (const auto& slot : slots) if (slot->phase == Phase::Active && slot->owner.extensionId == id) return slot.get();
-		return nullptr;
+		const auto match = std::ranges::find_if(slots, [id](const auto& slot) {
+			return slot->phase == Phase::Active && slot->owner.ExtensionId() == id;
+		});
+		return match == slots.end() ? nullptr : match->get();
 	}
 	void Finish(const Slot& slot, const OwnerChangeStatus status) noexcept
 	{
 		for (auto& result : transitions) {
-			if (result.owner.generation == slot.owner.generation && result.status == OwnerChangeStatus::Accepted) {
-				result.status = status;
-				break;
-			}
+			if (result.Finish(slot.owner, status)) break;
 		}
 	}
 	void Retire(Slot& slot, const effect::StopReason reason, const OwnerChangeStatus status, const Time now) noexcept
@@ -109,33 +113,52 @@ struct CSenpContributionOwners::Impl {
 		slot.deadline = now + 3s;
 		Finish(slot, status);
 		slot.publication->Revoke(reason);
-		try { slot.runtime->Stop(reason); }
-		catch (...) { slot.phase = Phase::CleanupFailed; }
+		if (!CallbackBoundary::Try([&] { slot.runtime->Stop(reason); })) slot.phase = Phase::CleanupFailed;
 	}
-	bool Collect(Slot& slot, const Time now) noexcept
+	enum class Cleanup { Poll, Shutdown };
+	static bool Collect(Slot& slot, const Time now, Cleanup mode) noexcept
 	{
-		try {
-			const auto state = slot.runtime->Snapshot();
-			if (!state.workerExited) {
-				if (now >= slot.deadline) slot.phase = Phase::CleanupFailed;
-				return false;
+		// Only an explicit shutdown retries a failed Join. A successful Join
+		// is never repeated while we wait for physical process confirmation.
+		if (mode == Cleanup::Poll && slot.join == Slot::JoinState::Failed) return false;
+		const auto failed = [&]() noexcept {
+			slot.phase = Phase::CleanupFailed;
+			return false;
+		};
+		return CallbackBoundary::Invoke([&] {
+			if (mode == Cleanup::Poll) {
+				const auto state = slot.runtime->Snapshot();
+				if (!state.workerExited) {
+					if (now >= slot.deadline) return failed();
+					return false;
+				}
+				if (slot.join == Slot::JoinState::Joined) return state.processExitConfirmed || failed();
 			}
-			if (!slot.joined) {
-				if (slot.joinAttempted) { slot.phase = Phase::CleanupFailed; return false; }
-				slot.joinAttempted = true;
+			if (slot.join != Slot::JoinState::Joined) {
+				slot.join = Slot::JoinState::Failed;
 				slot.runtime->Join();
-				slot.joined = true;
+				slot.join = Slot::JoinState::Joined;
 			}
-			if (slot.runtime->Snapshot().processExitConfirmed) return true;
-		} catch (...) {}
-		slot.phase = Phase::CleanupFailed;
-		return false;
+			const auto exit = slot.runtime->Snapshot();
+			if (!exit.workerExited || !exit.processExitConfirmed) return failed();
+			return true;
+		}, failed);
 	}
-	bool Matches(const Slot& slot, const InvocationResult& result) const noexcept
+	void Start(Slot& slot, Time now) noexcept
 	{
-		return result.context.ownerGeneration == slot.owner.generation
-			&& result.context.workspaceRevision == slot.owner.workspaceRevision
-			&& result.context.accountGeneration == slot.owner.accountGeneration;
+		const bool started = CallbackBoundary::Invoke([&] {
+			auto admission = slot.runtime->Start();
+			if (admission.status != AdmissionStatus::Accepted) return false;
+			slot.activationId = std::move(admission.operationId);
+			return true;
+		}, []() noexcept { return false; });
+		if (!started) Retire(slot, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, now);
+	}
+	static bool Matches(const Slot& slot, const InvocationResult& result) noexcept
+	{
+		return result.context.ownerGeneration == slot.owner.Generation()
+			&& result.context.workspaceRevision == slot.owner.WorkspaceRevision()
+			&& result.context.accountGeneration == slot.owner.AccountGeneration();
 	}
 	void Drain(Slot& slot, const Time now)
 	{
@@ -164,7 +187,7 @@ struct CSenpContributionOwners::Impl {
 					Retire(slot, effect::StopReason::Updated, OwnerChangeStatus::Failed, now);
 					return;
 				}
-				if (auto* previous = Current(slot.owner.extensionId))
+				if (auto* previous = Current(slot.owner.ExtensionId()))
 					Retire(*previous, effect::StopReason::Updated, OwnerChangeStatus::Cancelled, now);
 				slot.phase = Phase::Active;
 			}
@@ -183,8 +206,11 @@ CSenpContributionOwners::CSenpContributionOwners(EffectRuntimeFactory factory)
 // a service callback still leaves finalization to the outer call.
 CSenpContributionOwners::~CSenpContributionOwners()
 {
-	if (m_impl->entered) return;
-	CallGuard guard(m_impl->entered);
+	if (auto* call = m_impl->entered) {
+		call->Retain(std::move(m_impl));
+		return;
+	}
+	Impl::Call guard(*m_impl);
 	(void)m_impl->Terminate();
 }
 
@@ -192,26 +218,25 @@ OwnerChangeResult CSenpContributionOwners::Prepare(EffectRuntimeLaunch launch, s
 	PrepareOwnerPublication publication, const Time now)
 {
 	auto& s = *m_impl;
-	if (!s.OnUiThread()) return { OwnerChangeStatus::Failed };
-	if (s.closed) return { OwnerChangeStatus::Stopped };
+	if (!s.OnUiThread()) return OwnerChangeResult{ OwnerChangeStatus::Failed };
+	if (s.closed) return OwnerChangeResult{ OwnerChangeStatus::Stopped };
 	if (s.entered || s.slots.size() >= kMaximumHosts || s.transitions.size() >= kMaximumTransitions)
-		return { OwnerChangeStatus::Busy };
-	if (!publication) return { OwnerChangeStatus::Unsupported };
+		return OwnerChangeResult{ OwnerChangeStatus::Busy };
+	if (!publication) return OwnerChangeResult{ OwnerChangeStatus::Unsupported };
 	if (!IsDigest(packageDigest) || !IsDigest(launch.moduleSha256) || launch.hostExecutable.empty()
 		|| launch.modulePath.empty() || launch.hostExecutable.size() > 32767 || launch.modulePath.size() > 32767
-		|| s.generation == effect::kMaximumCounter) return { OwnerChangeStatus::InvalidRequest };
+		|| s.generation == effect::kMaximumCounter) return OwnerChangeResult{ OwnerChangeStatus::InvalidRequest };
 	for (const auto& slot : s.slots) {
-		if (slot->owner.extensionId == launch.extensionId && slot->phase == Phase::Preparing)
-			return { OwnerChangeStatus::Busy };
+		if (slot->owner.ExtensionId() == launch.extensionId && slot->phase == Phase::Preparing)
+			return OwnerChangeResult{ OwnerChangeStatus::Busy };
 	}
-	CallGuard guard(s.entered);
-	Impl::Slot* admitted{};
-	try {
+	Impl::Call guard(s);
+	return CallbackBoundary::Invoke([&]() -> OwnerChangeResult {
 		launch.generation = ++s.generation;
 		launch.context.ownerGeneration = launch.generation;
 		launch.context.operationId = L"prepare";
 		if (!effect::Validate({ 2, 1, launch.generation, effect::Activate{ launch.context, launch.extensionId } }))
-			return { OwnerChangeStatus::InvalidRequest };
+			return OwnerChangeResult{ OwnerChangeStatus::InvalidRequest };
 		auto slot = std::make_unique<Impl::Slot>();
 		slot->owner = { launch.extensionId, std::move(packageDigest), launch.generation,
 			launch.context.workspaceRevision, launch.context.accountGeneration };
@@ -220,40 +245,32 @@ OwnerChangeResult CSenpContributionOwners::Prepare(EffectRuntimeLaunch launch, s
 		slot->deadline = now + kMaximumColdStart;
 		const auto* previous = s.Current(launch.extensionId);
 		slot->publication = publication(slot->owner, previous ? &previous->owner : nullptr);
-		if (!slot->publication) return { OwnerChangeStatus::Unsupported };
+		if (!slot->publication) return OwnerChangeResult{ OwnerChangeStatus::Unsupported };
 		slot->runtime = s.factory(std::move(launch));
-		if (!slot->runtime) return { OwnerChangeStatus::Failed };
+		if (!slot->runtime) return OwnerChangeResult{ OwnerChangeStatus::Failed };
+		// Prepare both identity copies before admission. Both vectors already
+		// have bounded capacity. After insertion Start owns exactly one receipt
+		// even when the runtime throws, without copying the identity again.
 		OwnerChangeResult result{ OwnerChangeStatus::Accepted, slot->owner };
 		s.transitions.push_back(result);
-		admitted = slot.get();
 		s.slots.push_back(std::move(slot));
-		const auto started = admitted->runtime->Start();
-		if (started.status != AdmissionStatus::Accepted)
-			s.Retire(*admitted, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, now);
-		else admitted->activationId = started.operationId;
+		s.Start(*s.slots.back(), now);
 		return result;
-	} catch (...) {
-		if (admitted) {
-			s.Retire(*admitted, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, now);
-			// Admission reserved its single terminal receipt before Start.
-			return { OwnerChangeStatus::Accepted, admitted->owner };
-		}
-		return { OwnerChangeStatus::Failed };
-	}
+	}, []() noexcept { return OwnerChangeResult{ OwnerChangeStatus::Failed }; });
 }
 
 void CSenpContributionOwners::Poll(const Time now)
 {
 	auto& s = *m_impl;
 	if (!s.OnUiThread() || s.entered) return; // The outer bounded drain retains finalization ownership.
-	CallGuard guard(s.entered);
+	Impl::Call guard(s);
 	for (auto it = s.slots.begin(); it != s.slots.end();) {
 		auto& slot = **it;
 		if (slot.phase == Phase::Preparing || slot.phase == Phase::Active) {
-			try { s.Drain(slot, now); }
-			catch (...) { s.Retire(slot, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, now); }
+			if (!CallbackBoundary::Try([&] { s.Drain(slot, now); }))
+				s.Retire(slot, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, now);
 		}
-		if ((slot.phase == Phase::Retiring || slot.phase == Phase::CleanupFailed) && s.Collect(slot, now))
+		if ((slot.phase == Phase::Retiring || slot.phase == Phase::CleanupFailed) && Impl::Collect(slot, now, Impl::Cleanup::Poll))
 			it = s.slots.erase(it);
 		else ++it;
 	}
@@ -263,9 +280,9 @@ bool CSenpContributionOwners::Revoke(const std::wstring_view extensionId, const 
 {
 	auto& s = *m_impl;
 	if (!s.OnUiThread() || s.entered) return false;
-	CallGuard guard(s.entered);
+	Impl::Call guard(s);
 	bool found{};
-	for (auto& slot : s.slots) if (slot->owner.extensionId == extensionId) {
+	for (auto& slot : s.slots) if (slot->owner.ExtensionId() == extensionId) {
 		s.Retire(*slot, reason, OwnerChangeStatus::Cancelled, Clock::now());
 		found = true;
 	}
@@ -278,32 +295,34 @@ InvocationAdmission CSenpContributionOwners::Submit(const ContributionOwnerIdent
 	auto& s = *m_impl;
 	if (!s.OnUiThread()) return { AdmissionStatus::Unavailable };
 	if (s.entered) return { AdmissionStatus::Busy };
-	auto* slot = s.Current(owner.extensionId);
+	auto* slot = s.Current(owner.ExtensionId());
 	if (s.closed || !slot || slot->owner != owner) return { AdmissionStatus::Unavailable };
 	if (requestGeneration < 0) return { AdmissionStatus::InvalidRequest };
-	CallGuard guard(s.entered);
-	try {
-		return slot->runtime->Submit({ {}, owner.generation, owner.workspaceRevision, owner.accountGeneration, requestGeneration },
+	Impl::Call guard(s);
+	return CallbackBoundary::Invoke([&] {
+		return slot->runtime->Submit({ {}, owner.Generation(), owner.WorkspaceRevision(), owner.AccountGeneration(), requestGeneration },
 			std::move(event), deadline);
-	} catch (...) {
+	}, [&]() noexcept {
 		s.Retire(*slot, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, Clock::now());
-		return { AdmissionStatus::Unavailable };
-	}
+		return InvocationAdmission{ AdmissionStatus::Unavailable };
+	});
 }
 
 bool CSenpContributionOwners::Cancel(const ContributionOwnerIdentity& owner, const std::wstring_view operationId)
 {
 	auto& s = *m_impl;
 	if (!s.OnUiThread() || s.entered || !IsCurrent(owner)) return false;
-	CallGuard guard(s.entered);
-	auto& slot = *s.Current(owner.extensionId);
-	try { return slot.runtime->Cancel(operationId); }
-	catch (...) { s.Retire(slot, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, Clock::now()); return false; }
+	Impl::Call guard(s);
+	auto& slot = *s.Current(owner.ExtensionId());
+	return CallbackBoundary::Invoke([&] { return slot.runtime->Cancel(operationId); }, [&]() noexcept {
+		s.Retire(slot, effect::StopReason::HostUnavailable, OwnerChangeStatus::Failed, Clock::now());
+		return false;
+	});
 }
 
 bool CSenpContributionOwners::IsCurrent(const ContributionOwnerIdentity& owner) const noexcept
 {
-	const auto* current = m_impl->OnUiThread() ? m_impl->Current(owner.extensionId) : nullptr;
+	const auto* current = m_impl->OnUiThread() ? m_impl->Current(owner.ExtensionId()) : nullptr;
 	return !m_impl->closed && current && current->owner == owner;
 }
 
@@ -311,7 +330,7 @@ std::optional<OwnerChangeResult> CSenpContributionOwners::TakeTransition()
 {
 	if (!m_impl->OnUiThread() || m_impl->entered) return std::nullopt;
 	auto& values = m_impl->transitions;
-	const auto found = std::ranges::find_if(values, [](const auto& result) { return result.status != OwnerChangeStatus::Accepted; });
+	const auto found = std::ranges::find_if(values, [](const auto& result) { return result.Status() != OwnerChangeStatus::Accepted; });
 	if (found == values.end()) return std::nullopt;
 	OwnerChangeResult result = std::move(*found);
 	values.erase(found);
@@ -337,7 +356,7 @@ bool CSenpContributionOwners::Close() noexcept
 {
 	auto& s = *m_impl;
 	if (!s.OnUiThread() || s.entered) return false;
-	CallGuard guard(s.entered);
+	Impl::Call guard(s);
 	return s.Terminate();
 }
 

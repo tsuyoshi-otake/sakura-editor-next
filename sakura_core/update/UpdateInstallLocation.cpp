@@ -92,17 +92,12 @@ UpdateInstallTarget ResolveInstallTarget(
 	const UpdateFileExistsPredicate& fileExists,
 	const UpdateFileExistsPredicate& directoryExists)
 {
-	UpdateInstallTarget target;
-	target.type = EUpdateType::Archive;
-
 	// The running copy is itself an installation, so it is the one to update,
 	// and its own directory is where Setup has to write. Asking the executable
 	// rather than the registry is what keeps a correctly installed copy
 	// updatable when the uninstall key is missing or unreadable.
 	if (IsInnoSetupInstall(executablePath, fileExists)) {
-		target.type = EUpdateType::Setup;
-		target.installDirectory = executablePath.parent_path().wstring();
-		return target;
+		return { EUpdateType::Setup, executablePath.parent_path().wstring() };
 	}
 
 	// This copy was not installed, but a real installation is recorded and
@@ -113,10 +108,9 @@ UpdateInstallTarget ResolveInstallTarget(
 	// `sakura_core/update/CLAUDE.md`.
 	if (installedLocation && !installedLocation->empty() && directoryExists
 		&& directoryExists(std::filesystem::path(*installedLocation))) {
-		target.type = EUpdateType::Setup;
-		target.installDirectory = *installedLocation;
+		return { EUpdateType::Setup, *installedLocation };
 	}
-	return target;
+	return {};
 }
 
 UpdateInstallLocation::UpdateInstallLocation(std::filesystem::path executablePath)

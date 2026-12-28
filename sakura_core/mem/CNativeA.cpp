@@ -66,7 +66,7 @@ void CNativeA::AppendStringF(const char* pszData, ...)
 	va_list v;
 	va_start(v, pszData);
 	int len = _vsnprintf_s(buf, std::size(buf), _TRUNCATE, pszData, v);
-	int e = errno;
+	[[maybe_unused]] const int e = errno;
 	va_end(v);
 
 	if (len == -1) {
@@ -101,7 +101,7 @@ void CNativeA::AllocStringBuffer( size_t nDataLen )
 
 const CNativeA& CNativeA::operator += ( char ch )
 {
-	char szChar[2]={ch,'\0'};
+	const char szChar[2] = { ch, '\0' };
 	AppendString(szChar);
 	return *this;
 }

@@ -45,7 +45,8 @@ public static class SenpViewProbe {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr window, IntPtr rect, IntPtr region, uint flags);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam, uint flags, uint timeout, out IntPtr result);
@@ -86,7 +87,12 @@ public static class SenpViewProbe {
         }
         return true;
     }
-    public static Point PlaceInsideWorkArea(IntPtr window) {
+    static bool Contains(Rect r, Point p) {
+        return p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom;
+    }
+    public static void PlaceInsideWorkArea(IntPtr window) {
+        Point cursor;
+        if (!GetCursorPos(out cursor)) throw new InvalidOperationException("Pointer position unavailable.");
         Rect outer;
         if (!GetWindowRect(window, out outer)) throw new InvalidOperationException("Probe geometry unavailable.");
         int width = outer.Right - outer.Left, height = outer.Bottom - outer.Top;
@@ -97,9 +103,12 @@ public static class SenpViewProbe {
             return true;
         }, IntPtr.Zero)) throw new InvalidOperationException("Desktop work areas unavailable.");
         for (int left = 0; left < workAreaCount; ++left) for (int right = left + 1; right < workAreaCount; ++right) {
-            if (workAreas[right].Bottom <= workAreas[left].Bottom) continue;
+            // A moving pointer over a pane changes its title actions between
+            // captures. Prefer a different monitor without moving the pointer.
+            if (!Contains(workAreas[left], cursor) || Contains(workAreas[right], cursor)) continue;
             Rect swap = workAreas[left]; workAreas[left] = workAreas[right]; workAreas[right] = swap;
         }
+        bool activate = false;
         for (int areaIndex = 0; areaIndex < workAreaCount; ++areaIndex) {
             Rect work = workAreas[areaIndex];
             if (width > work.Right - work.Left || height > work.Bottom - work.Top) continue;
@@ -107,15 +116,31 @@ public static class SenpViewProbe {
             int[] ys = { work.Bottom - height - 16, work.Top + 16, work.Top + (work.Bottom - work.Top - height) / 2 };
             foreach (int y in ys) foreach (int x in xs) {
                 if (x < work.Left || y < work.Top || x + width > work.Right || y + height > work.Bottom) continue;
-                if (!SetWindowPos(window, (IntPtr)(-1), x, y, 0, 0, 0x11)) continue;
-                DwmFlush();
-                if (!IsUnoccluded(window)) continue;
+                // A visible fixture can remain behind the foreground application.
+                // Try non-activating placement first, then allow activation if a
+                // different placement is needed. Only change this probe's Z order.
+                const uint noSize = 0x0001, noMove = 0x0002, noActivate = 0x0010, showWindow = 0x0040;
+                uint flags = noSize | showWindow | (activate ? 0u : noActivate);
+                if (!SetWindowPos(window, (IntPtr)(-1), x, y, 0, 0, flags)) continue;
+                // An animating first show can still return the old hit-test
+                // target. Wait up to 16 composition frames for this placement.
+                for (int frame = 0; frame < 16; ++frame) {
+                    if (DwmFlush() < 0 || IsUnoccluded(window)) break;
+                }
+                if (!IsUnoccluded(window)) {
+                    SetWindowPos(window, (IntPtr)(-2), 0, 0, 0, 0, noMove | noSize | noActivate);
+                    activate = true;
+                    continue;
+                }
+                Rect placed;
+                if (GetWindowRect(window, out placed) && GetCursorPos(out cursor) && !Contains(placed, cursor)) return;
                 Point[] parking = {
                     new Point { X = work.Right - 2, Y = work.Bottom - 2 },
                     new Point { X = work.Left + 2, Y = work.Top + 2 }
                 };
                 foreach (Point point in parking)
-                    if (point.X < x || point.X >= x + width || point.Y < y || point.Y >= y + height) return point;
+                    if ((point.X < x || point.X >= x + width || point.Y < y || point.Y >= y + height)
+                        && SetCursorPos(point.X, point.Y)) return;
             }
         }
         throw new InvalidOperationException("No unoccluded work-area placement is available for the owned probe window.");
@@ -266,12 +291,13 @@ try {
     # The helper process starts hidden; display only its identified visual
     # fixture after native preparation and the command receiver are ready.
     [void][SenpViewProbe]::ShowWindow($window, 5)
+    # STARTF_USESHOWWINDOW can consume the first show request as SW_HIDE.
+    if (-not [SenpViewProbe]::IsWindowVisible($window)) { [void][SenpViewProbe]::ShowWindow($window, 5) }
     # Only this run-owned probe is made topmost. Its bounded cleanup destroys it;
     # no user window is hidden, restyled or closed to obtain an unoccluded trial.
-    $cursorParkingPoint = [SenpViewProbe]::PlaceInsideWorkArea($window)
+    [SenpViewProbe]::PlaceInsideWorkArea($window)
     [void][SenpViewProbe]::SetForegroundWindow($window)
     [void][SenpViewProbe]::DwmFlush()
-    [void][SenpViewProbe]::SetCursorPos($cursorParkingPoint.X, $cursorParkingPoint.Y)
     # Observe the show-animation settling without PrintWindow or forced paint.
     # Stable native rectangles alone cannot prove the composited frame is ready.
     $settling = [Diagnostics.Stopwatch]::StartNew(); $stableFrames = 0

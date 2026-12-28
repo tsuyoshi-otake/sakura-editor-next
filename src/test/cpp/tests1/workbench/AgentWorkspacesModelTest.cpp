@@ -10,12 +10,20 @@ namespace {
 worktree::GitWorktreeRecord Record(std::wstring path, std::wstring identity,
 	std::string branch = "refs/heads/main")
 {
-	return {
-		.path = std::move(path),
-		.identity = std::move(identity),
-		.head = "0123456789abcdef",
-		.branch = std::move(branch),
-	};
+	return { { std::move(path), std::move(identity) }, "0123456789abcdef", std::move(branch) };
+}
+
+TEST(AgentWorkspacesModel, RejectsConflictingCurrentRowsWithoutPublishingASelection)
+{
+	const AgentWorkspacesProjectionResult projection(std::vector<AgentWorktreeRow>{
+		{ .identity = L"first", .windowState = EAgentWorktreeWindowState::ThisWindow },
+		{ .identity = L"second", .windowState = EAgentWorktreeWindowState::ThisWindow },
+	}, L"first");
+	EXPECT_EQ(EAgentWorkspacesProjectionStatus::AmbiguousCurrentWorktree, projection.Status());
+	EXPECT_TRUE(projection.Rows().empty());
+	EXPECT_FALSE(projection.CurrentIndex());
+	EXPECT_FALSE(projection.SelectedIndex());
+	EXPECT_EQ(nullptr, projection.CurrentRow());
 }
 
 TEST(AgentWorkspacesModel, SelectsTheLongestContainingWorktreeForAnOpenedSubdirectory)
@@ -32,14 +40,14 @@ TEST(AgentWorkspacesModel, SelectsTheLongestContainingWorktreeForAnOpenedSubdire
 	const auto result = ProjectAgentWorkspaces(records, L"C:\\repo\\feature\\src", {}, resolver);
 
 	ASSERT_TRUE(result.Succeeded());
-	ASSERT_EQ(1U, result.currentIndex);
-	ASSERT_EQ(1U, result.selectedIndex);
-	ASSERT_EQ(2U, result.rows.size());
-	EXPECT_EQ(EAgentWorktreeWindowState::OpenInNewWindow, result.rows[0].windowState);
-	EXPECT_EQ(EAgentWorktreeWindowState::ThisWindow, result.rows[1].windowState);
-	EXPECT_EQ(L"feature", result.rows[1].name);
-	EXPECT_EQ(L"feature", result.rows[1].branch);
-	EXPECT_EQ(L"0123456", result.rows[1].head);
+	ASSERT_EQ(1U, result.CurrentIndex());
+	ASSERT_EQ(1U, result.SelectedIndex());
+	ASSERT_EQ(2U, result.Rows().size());
+	EXPECT_EQ(EAgentWorktreeWindowState::OpenInNewWindow, result.Rows()[0].windowState);
+	EXPECT_EQ(EAgentWorktreeWindowState::ThisWindow, result.Rows()[1].windowState);
+	EXPECT_EQ(L"feature", result.Rows()[1].name);
+	EXPECT_EQ(L"feature", result.Rows()[1].branch);
+	EXPECT_EQ(L"0123456", result.Rows()[1].head);
 }
 
 TEST(AgentWorkspacesModel, DoesNotTreatACommonTextPrefixAsAContainingWorktree)
@@ -56,9 +64,9 @@ TEST(AgentWorkspacesModel, DoesNotTreatACommonTextPrefixAsAContainingWorktree)
 	const auto result = ProjectAgentWorkspaces(records, L"C:\\repo2\\src", {}, resolver);
 
 	ASSERT_TRUE(result.Succeeded());
-	ASSERT_EQ(1U, result.currentIndex);
-	EXPECT_EQ(EAgentWorktreeWindowState::OpenInNewWindow, result.rows[0].windowState);
-	EXPECT_EQ(EAgentWorktreeWindowState::ThisWindow, result.rows[1].windowState);
+	ASSERT_EQ(1U, result.CurrentIndex());
+	EXPECT_EQ(EAgentWorktreeWindowState::OpenInNewWindow, result.Rows()[0].windowState);
+	EXPECT_EQ(EAgentWorktreeWindowState::ThisWindow, result.Rows()[1].windowState);
 }
 
 TEST(AgentWorkspacesModel, ResolvesAPhysicalAliasWithABoundedFallback)
@@ -79,18 +87,16 @@ TEST(AgentWorkspacesModel, ResolvesAPhysicalAliasWithABoundedFallback)
 	const auto result = ProjectAgentWorkspaces(records, L"S:\\src", {}, resolver);
 
 	ASSERT_TRUE(result.Succeeded());
-	ASSERT_EQ(0U, result.currentIndex);
+	ASSERT_EQ(0U, result.CurrentIndex());
 	EXPECT_EQ(3U, calls);
 }
 
 TEST(AgentWorkspacesModel, PreservesSelectionAndProjectsDetachedAndSafetyFlags)
 {
 	auto current = Record(L"C:\\repo", L"c:\\repo");
-	auto selected = Record(L"C:\\other", L"c:\\other", "");
-	selected.branch.reset();
-	selected.detached = true;
-	selected.locked = true;
-	selected.prunable = true;
+	const worktree::GitWorktreeRecord selected{
+		{ L"C:\\other", L"c:\\other" }, "0123456789abcdef", std::nullopt, std::string{}, std::string{},
+	};
 	const std::vector records{ current, selected };
 	const AgentDirectoryIdentityResolver resolver = [](std::wstring_view) {
 		return std::optional(std::wstring(L"c:\\repo"));
@@ -99,11 +105,11 @@ TEST(AgentWorkspacesModel, PreservesSelectionAndProjectsDetachedAndSafetyFlags)
 	const auto result = ProjectAgentWorkspaces(records, L"C:\\repo", L"c:\\other", resolver);
 
 	ASSERT_TRUE(result.Succeeded());
-	ASSERT_EQ(1U, result.selectedIndex);
-	EXPECT_EQ(L"Detached", result.rows[1].branch);
-	EXPECT_TRUE(result.rows[1].detached);
-	EXPECT_TRUE(result.rows[1].locked);
-	EXPECT_TRUE(result.rows[1].prunable);
+	ASSERT_EQ(1U, result.SelectedIndex());
+	EXPECT_EQ(L"Detached", result.Rows()[1].branch);
+	EXPECT_TRUE(result.Rows()[1].detached);
+	EXPECT_TRUE(result.Rows()[1].locked);
+	EXPECT_TRUE(result.Rows()[1].prunable);
 }
 
 TEST(AgentWorkspacesModel, FailsClosedWithoutResolvingAnUnboundedRecordSet)
@@ -121,8 +127,8 @@ TEST(AgentWorkspacesModel, FailsClosedWithoutResolvingAnUnboundedRecordSet)
 
 	const auto result = ProjectAgentWorkspaces(records, L"C:\\missing", {}, resolver);
 
-	EXPECT_EQ(EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable, result.status);
-	EXPECT_TRUE(result.rows.empty());
+	EXPECT_EQ(EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable, result.Status());
+	EXPECT_TRUE(result.Rows().empty());
 	EXPECT_EQ(1U, calls);
 }
 
@@ -130,12 +136,12 @@ TEST(AgentWorkspacesModel, ReportsEmptyAndInvalidWorkspaceInputsExplicitly)
 {
 	const std::vector<worktree::GitWorktreeRecord> records;
 	EXPECT_EQ(EAgentWorkspacesProjectionStatus::NoWorkspace,
-		ProjectAgentWorkspaces(records, L"").status);
+		ProjectAgentWorkspaces(records, L"").Status());
 	const AgentDirectoryIdentityResolver failing = [](std::wstring_view) {
 		return std::optional<std::wstring>{};
 	};
 	EXPECT_EQ(EAgentWorkspacesProjectionStatus::InvalidWorkspacePath,
-		ProjectAgentWorkspaces(records, L"C:\\missing", {}, failing).status);
+		ProjectAgentWorkspaces(records, L"C:\\missing", {}, failing).Status());
 }
 
 } // namespace

@@ -55,7 +55,7 @@ public:
 	void ClearAll(void);//	アイテムを削除～。
 	bool GetEditInfo( int num, EditInfo* pfi ) const;				//	番号で指定したEditInfo（情報をまるごと）
 	bool GetEditInfo( const WCHAR* pszPath, EditInfo* pfi ) const;	//	ファイル名で指定したEditInfo（情報をまるごと）
-	void Add( EditInfo* pEditInfo );		//	*pEditInfoを追加する。
+	void Add( const EditInfo* pEditInfo );		//	*pEditInfoを追加する。
 
 private:
 	CRecentFile	m_cRecentFile;	//履歴	//@@@ 2003.04.08 MIK

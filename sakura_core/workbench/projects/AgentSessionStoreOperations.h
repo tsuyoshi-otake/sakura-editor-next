@@ -26,8 +26,8 @@ namespace workbench::projects {
 //! nothing is ever resolved against the editor's CWD. Devin uses the
 //! executable discovery already resolved (AgentSessionDiscoveryRoots).
 struct AgentSessionCommandTools final {
-	std::wstring codexCommand;	//! codex.exe, else the npm shim codex.cmd, through PATH
-	std::wstring commandProcessor;	//! absolute %ComSpec%; only used to run codex.cmd
+	std::wstring codexCommand{};	//! codex.exe, else the npm shim codex.cmd, through PATH
+	std::wstring commandProcessor{};	//! absolute %ComSpec%; only used to run codex.cmd
 };
 [[nodiscard]] AgentSessionCommandTools ResolveAgentSessionCommandTools();
 
@@ -44,10 +44,10 @@ struct AgentSessionStoreServices final {
 };
 
 struct AgentSessionStoreContext final {
-	AgentSessionDiscoveryRoots roots;
-	AgentSessionCommandTools tools;
-	AgentSessionStoreServices services;
-	std::uint32_t commandTimeoutMilliseconds = 30000;
+	AgentSessionDiscoveryRoots roots{};
+	AgentSessionCommandTools tools{};
+	AgentSessionStoreServices services{};
+	std::uint32_t commandTimeoutMilliseconds{ 30000 };
 };
 
 //! Both operations are synchronous; run them off the UI thread. `folder` is

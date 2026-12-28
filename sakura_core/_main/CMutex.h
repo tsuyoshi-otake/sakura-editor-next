@@ -26,8 +26,8 @@ class CMutex
 
 public:
 	CMutex( BOOL bInitialOwner, LPCWSTR pszName, LPSECURITY_ATTRIBUTES psa = nullptr )
+		: m_hObj(::CreateMutex( psa, bInitialOwner, pszName ))
 	{
-		m_hObj = ::CreateMutex( psa, bInitialOwner, pszName );
 	}
 	CMutex(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
@@ -84,7 +84,7 @@ class LockGuard {
 
 	EXCLUSIVE_OBJECT& o_;
 public:
-	LockGuard(EXCLUSIVE_OBJECT& ex) : o_( ex ){
+	explicit LockGuard(EXCLUSIVE_OBJECT& ex) : o_( ex ){
 		o_.Lock();
 	}
 	template<class PARAM>

@@ -1,8 +1,8 @@
 #if defined(ABI_FIXTURE_PACK_VALUE)
 
 struct SakuraAbiFixtureValue {
-	char tag;
-	long long payload;
+	const char tag;
+	const long long payload;
 };
 
 SakuraAbiFixtureValue sakura_abi_fixture_provider() noexcept {

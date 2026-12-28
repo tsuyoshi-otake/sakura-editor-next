@@ -21,25 +21,18 @@ struct SEncodingConfig;
 
 #include "_main/global.h"
 
-struct tagEncodingInfo {
-	ECodeType eCodeID;  // 文字コード識別番号
-	int nSpecific;	// 評価値1
-	int nPoints;	// 評価値2
-};
-typedef struct tagEncodingInfo  MBCODE_INFO, WCCODE_INFO;
-
 /*
 	○　評価値の使い方　○
 
 	SJIS, JIS, EUCJP, UTF-8, UTF-7 の場合：
 
-	typedef名 MBCODE_INFO
+	m_aMbcInfo
 	評価値１ → 固有バイト数
 	評価値２ → ポイント数（特有バイト数 － 不正バイト数）
 
 	UTF-16 UTF-16BE の場合：
 
-	typedef名 WCCODE_INFO
+	m_aWcInfo
 	評価値１ → ワイド文字の改行の個数
 	評価値２ → 不正バイト数
 */
@@ -77,52 +70,63 @@ public:
 	CESI(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
 	virtual ~CESI() { ; }
-	explicit CESI( const SEncodingConfig& ref ) : m_pEncodingConfig(&ref) {
-		m_dwStatus = ESI_NOINFORMATION;
-		m_nTargetDataLen = -1;
-		m_eMetaName = CODE_NONE;
-	}
+	// The caller owns the encoding settings for the lifetime of this detector.
+	explicit CESI( const SEncodingConfig& ref ) : m_pEncodingConfig(&ref) {}
 
 	//! 日本語コードセット判定
 	ECodeType CheckKanjiCode(const char* buff, size_t size) noexcept;
 
 protected:
-	ECodeType DetectUnicodeBom(const char* pS, size_t nLen) noexcept;
+	static ECodeType DetectUnicodeBom(const char* pS, size_t nLen) noexcept;
 
 	//! 調査結果の情報を格納
 	void SetInformation( const char *pS, size_t nLen );
 
-	//! 添え字に使われる優先順位表を作成
-	void InitPriorityTable( void );
+private:
+	// Publish all three fields together so the ranking cannot observe a new
+	// code with the previous candidate's score.
+	class Evaluation final {
+	public:
+		Evaluation() noexcept = default;
+		Evaluation(ECodeType code, int specific, int points) noexcept
+			: m_code(code), m_specific(specific), m_points(points) {}
+		[[nodiscard]] ECodeType Code() const noexcept { return m_code; }
+		[[nodiscard]] int Specific() const noexcept { return m_specific; }
+		[[nodiscard]] int Points() const noexcept { return m_points; }
+
+	private:
+		ECodeType m_code = CODE_NONE;
+		int m_specific = 0;
+		int m_points = 0;
+	};
+
+	ECodeType DetectMBCode() noexcept;
+	ECodeType DetectUnicode() noexcept;
 
 	//	**** 全般
 	// マルチバイト系とUNICODE系とでそれぞれ情報の格納先が違う。
 	// 以下の関数で吸収する
-	int GetIndexById( const ECodeType eCodeType ) const; //!< 文字コードID から情報格納先インデックスを生成
+	static int GetIndexById( const ECodeType eCodeType ); //!< 文字コードID から情報格納先インデックスを生成
 
 	// データセッタ/ゲッター
 	void SetEvaluation( const ECodeType eCodeId, const int v1, const int v2 );
 	void GetEvaluation( const ECodeType eCodeId, int *pv1, int *pv2 ) const;
 
 	//! 調査対象となったデータの長さ（8bit 単位）
-	int m_nTargetDataLen;
+	int m_nTargetDataLen = -1;
 
 	//! 判定結果を格納するもの
-	unsigned int m_dwStatus;
+	unsigned int m_dwStatus = ESI_NOINFORMATION;
 
-public:
 
 	// m_dwStatus のセッター／ゲッター
 	void SetStatus( DWORD inf ){ m_dwStatus |= inf; }
 	DWORD GetStatus( void ) const { return m_dwStatus; }
 
 	// m_nTargetDataLen のセッター／ゲッター
-protected:
 	void SetDataLen(const size_t n) noexcept { if( n < 1 ){ m_nTargetDataLen = 0; }else{ m_nTargetDataLen = static_cast<int>(n); } }
-public:
 	int GetDataLen( void ) const { return m_nTargetDataLen; }
 
-protected:
 	/*
 		文字列の文字コード情報を収集する
 	*/
@@ -138,20 +142,19 @@ protected:
 	void GetEncodingInfo_latin1( const char* pS, const int nLen );
 	void GetEncodingInfo_meta( const char* pS, const int nLen );
 
-	bool _CheckUtf16Eol( const char* pS, const size_t nLen, const bool bbig_endian );
-	inline bool _CheckUtf16EolLE( const char* p, const size_t n ){ return _CheckUtf16Eol( p, n, false ); }
-	inline bool _CheckUtf16EolBE( const char* p, const size_t n ){ return _CheckUtf16Eol( p, n, true ); }
+	static bool _CheckUtf16Eol( const char* pS, const size_t nLen, const bool bbig_endian );
+	static bool _CheckUtf16EolLE( const char* p, const size_t n ){ return _CheckUtf16Eol( p, n, false ); }
+	static bool _CheckUtf16EolBE( const char* p, const size_t n ){ return _CheckUtf16Eol( p, n, true ); }
 
-public:
 	//
 	//	**** マルチバイト判定関係の変数その他
 	//
 	static const int NUM_OF_MBCODE = (CODE_CODEMAX - 2);
-	MBCODE_INFO m_aMbcInfo[NUM_OF_MBCODE];   //!< SJIS, JIS, EUCJP, UTF8, UTF7 情報（優先度に従って格納される）
-	MBCODE_INFO* m_apMbcInfo[NUM_OF_MBCODE]; //!< 評価順にソートされた SJIS, JIS, EUCJP, UTF8, UTF7, CESU8 の情報
-	int m_nMbcSjisHankata;                   //!< SJIS 半角カタカナのバイト数
-	int m_nMbcEucZenHirakata;                //!< EUC 全角ひらがなカタカナのバイト数
-	int m_nMbcEucZen;                        //!< EUC 全角のバイト数
+	Evaluation m_aMbcInfo[NUM_OF_MBCODE];   //!< SJIS, JIS, EUCJP, UTF8, UTF7 情報（優先度に従って格納される）
+	const Evaluation* m_apMbcInfo[NUM_OF_MBCODE]{}; //!< 評価順にソートされた SJIS, JIS, EUCJP, UTF8, UTF7, CESU8 の情報
+	int m_nMbcSjisHankata = 0;                   //!< SJIS 半角カタカナのバイト数
+	int m_nMbcEucZenHirakata = 0;                //!< EUC 全角ひらがなカタカナのバイト数
+	int m_nMbcEucZen = 0;                        //!< EUC 全角のバイト数
 
 	//! マルチバイト系の捜査結果を、ポイントが大きい順にソート。 ソートした結果は、m_apMbcInfo に格納
 	void SortMBCInfo( void );
@@ -160,9 +163,9 @@ public:
 	bool IsAmbiguousEucAndSjis( void ){
 		// EUC と SJIS がトップ2に上がった時
 		// かつ、EUC と SJIS のポイント数が同数のとき
-		if( ((m_apMbcInfo[0]->eCodeID == CODE_SJIS && m_apMbcInfo[1]->eCodeID == CODE_EUC)
-		     || (m_apMbcInfo[1]->eCodeID == CODE_SJIS && m_apMbcInfo[0]->eCodeID == CODE_EUC))
-		 && m_apMbcInfo[0]->nPoints == m_apMbcInfo[1]->nPoints
+		if( ((m_apMbcInfo[0]->Code() == CODE_SJIS && m_apMbcInfo[1]->Code() == CODE_EUC)
+		     || (m_apMbcInfo[1]->Code() == CODE_SJIS && m_apMbcInfo[0]->Code() == CODE_EUC))
+		 && m_apMbcInfo[0]->Points() == m_apMbcInfo[1]->Points()
 		){
 			return true;
 		}
@@ -173,38 +176,34 @@ public:
 	bool IsAmbiguousUtf8AndCesu8( void ){
 		// UTF-8 と SJIS がトップ2に上がった時
 		// かつ、UTF-8 と SJIS のポイント数が同数のとき
-		if( ((m_apMbcInfo[0]->eCodeID == CODE_UTF8 && m_apMbcInfo[1]->eCodeID == CODE_CESU8)
-		     || (m_apMbcInfo[1]->eCodeID == CODE_UTF8 && m_apMbcInfo[0]->eCodeID == CODE_CESU8))
-		 && m_apMbcInfo[0]->nPoints == m_apMbcInfo[1]->nPoints
+		if( ((m_apMbcInfo[0]->Code() == CODE_UTF8 && m_apMbcInfo[1]->Code() == CODE_CESU8)
+		     || (m_apMbcInfo[1]->Code() == CODE_UTF8 && m_apMbcInfo[0]->Code() == CODE_CESU8))
+		 && m_apMbcInfo[0]->Points() == m_apMbcInfo[1]->Points()
 		){
 			return true;
 		}
 		return false;
 	}
 
-protected:
 	void GuessEucOrSjis( void );	//!< EUC か SJIS かを判定
 	void GuessUtf8OrCesu8( void );	//!< UTF-8 か CESU-8 かを判定
-public:
 	//
 	// 	**** UTF-16 判定関係の変数その他
 	//
-	WCCODE_INFO m_aWcInfo[ESI_WCIDX_MAX];  //!< UTF-16 LE/BE 情報
-	EBOMType m_eWcBomType;          //!< m_pWcInfo から推測される BOM の種類
-	ECodeType m_eMetaName;          //!< エンコーディング名からの種類判別
+	Evaluation m_aWcInfo[ESI_WCIDX_MAX];  //!< UTF-16 LE/BE 情報
+	EBOMType m_eWcBomType = ESI_BOMTYPE_UNKNOWN;          //!< m_pWcInfo から推測される BOM の種類
+	ECodeType m_eMetaName = CODE_NONE;          //!< エンコーディング名からの種類判別
 
 	EBOMType GetBOMType(void) const { return m_eWcBomType; }
 	ECodeType GetMetaName() const { return m_eMetaName; }
 
-protected:
 	//! BOMの種類を推測して m_eWcBomType を設定
 	void GuessUtf16Bom( void );
-	ECodeType AutoDetectByXML( const char* pBuf, int nSize );
-	ECodeType AutoDetectByHTML( const char* pBuf, int nSize );
-	ECodeType AutoDetectByCoding( const char* pBuf, int nSize );
+	static ECodeType AutoDetectByXML( const char* pBuf, int nSize );
+	static ECodeType AutoDetectByHTML( const char* pBuf, int nSize );
+	static ECodeType AutoDetectByCoding( const char* pBuf, int nSize );
 
-public:
-	const SEncodingConfig* m_pEncodingConfig;
+	const SEncodingConfig* const m_pEncodingConfig;
 
 #ifdef _DEBUG
 public:

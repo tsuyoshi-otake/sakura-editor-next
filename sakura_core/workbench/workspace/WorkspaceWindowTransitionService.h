@@ -20,13 +20,29 @@ enum class EWorkspaceWindowTransitionOutcome : std::uint8_t {
 	Failed,
 };
 
+//! The transition owns a managed target until the successor signals ready.
+//! A caller-owned target (including Save As) must survive every failure.
 struct WorkspaceWindowTransitionRequest final {
-	//! Replacement invokes dirty preflight and closes the current window only
-	//! after the launched successor has acknowledged ready.
-	bool replaceCurrentWindow = false;
-	//! A managed/untitled target is deleted if launch or ready observation fails.
-	//! User-selected Save As targets deliberately leave this false.
-	bool deleteStagedTargetOnFailure = false;
+	enum class Window : std::uint8_t { KeepCurrent, ReplaceCurrent };
+	enum class TargetOwner : std::uint8_t { Caller, Transition };
+
+	constexpr WorkspaceWindowTransitionRequest() noexcept = default;
+	constexpr WorkspaceWindowTransitionRequest(Window window, TargetOwner owner) noexcept
+		: m_window(window), m_owner(owner) {}
+
+	[[nodiscard]] constexpr bool ReplacesCurrentWindow() const noexcept
+	{
+		return m_window == Window::ReplaceCurrent;
+	}
+
+	[[nodiscard]] constexpr bool OwnsTargetUntilReady() const noexcept
+	{
+		return m_owner == TargetOwner::Transition;
+	}
+
+private:
+	Window m_window = Window::KeepCurrent;
+	TargetOwner m_owner = TargetOwner::Caller;
 };
 
 class IWorkspaceWindowTransitionHost {
@@ -49,7 +65,7 @@ public:
 	[[nodiscard]] static EWorkspaceWindowTransitionOutcome Execute(
 		const WorkspaceWindowTransitionRequest& request, IWorkspaceWindowTransitionHost& host)
 	{
-		if (request.replaceCurrentWindow) {
+		if (request.ReplacesCurrentWindow()) {
 			const auto preflight = host.PrepareReplacement();
 			if (preflight != EWorkspaceWindowTransitionOutcome::Succeeded) {
 				return FinalizePreReadyFailure(request, preflight, host);
@@ -59,7 +75,7 @@ public:
 		if (launch != EWorkspaceWindowTransitionOutcome::Succeeded) {
 			return FinalizePreReadyFailure(request, launch, host);
 		}
-		if (!request.replaceCurrentWindow) return EWorkspaceWindowTransitionOutcome::Succeeded;
+		if (!request.ReplacesCurrentWindow()) return EWorkspaceWindowTransitionOutcome::Succeeded;
 		return host.CloseCurrentWindowOnce();
 	}
 
@@ -69,7 +85,7 @@ private:
 		EWorkspaceWindowTransitionOutcome original,
 		IWorkspaceWindowTransitionHost& host)
 	{
-		if (!request.deleteStagedTargetOnFailure) return original;
+		if (!request.OwnsTargetUntilReady()) return original;
 		// Cleanup is part of the managed-target transaction, including a dirty
 		// preflight rejection before any successor is launched.  Preserve a user
 		// cancellation when cleanup succeeds; an undeleted managed target is a

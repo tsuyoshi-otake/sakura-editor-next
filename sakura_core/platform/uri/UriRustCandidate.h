@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 constexpr std::uint32_t SAKURA_URI_CANDIDATE_ABI_VERSION_V1 = 1;
 
@@ -145,18 +146,31 @@ namespace platform::uri::rust_candidate {
 //! Copied candidate output.  This is a test/shadow value and is not a
 //! production URI identity authority.
 struct Value final {
-	std::wstring scheme;
-	std::wstring authority;
-	std::wstring path;
-	std::optional<std::wstring> query;
-	std::optional<std::wstring> fragment;
-	bool hasAuthority = false;
-	std::wstring serialized;
+	const std::wstring scheme;
+	const std::wstring authority;
+	const std::wstring path;
+	const std::optional<std::wstring> query;
+	const std::optional<std::wstring> fragment;
+	const bool hasAuthority = false;
+	const std::wstring serialized;
 };
 
 struct Result final {
-	std::optional<Value> value;
-	SakuraUriCandidateStatus status = SakuraUriCandidateStatus::InternalError;
+	// Construct immutable components in the optional's storage. In particular
+	// no second allocation or copy is needed after the ABI write has succeeded.
+	Result(std::wstring scheme, std::wstring authority, std::wstring path,
+		std::optional<std::wstring> query, std::optional<std::wstring> fragment,
+		bool hasAuthority, std::wstring serialized) noexcept
+		: value(std::in_place, std::move(scheme), std::move(authority), std::move(path),
+			std::move(query), std::move(fragment), hasAuthority, std::move(serialized)),
+		  status(SakuraUriCandidateStatus::Ok) {}
+
+	explicit Result(SakuraUriCandidateStatus failure) noexcept
+		: value(std::nullopt), status(failure == SakuraUriCandidateStatus::Ok
+			? SakuraUriCandidateStatus::InternalError : failure) {}
+
+	const std::optional<Value> value;
+	const SakuraUriCandidateStatus status;
 
 	explicit operator bool() const noexcept { return value.has_value(); }
 };
@@ -165,13 +179,13 @@ struct Result final {
 //! performs no filesystem lookup, identity comparison, or provider selection.
 [[nodiscard]] Result Parse(std::wstring_view text) noexcept;
 
-//! Runs the two-pass Rust FromComponents candidate with copied UTF-16 inputs.
+//! Borrows UTF-16 inputs for the two synchronous Rust calls. Only output is retained.
 [[nodiscard]] Result FromComponents(
-	std::wstring scheme,
-	std::wstring authority,
-	std::wstring path,
-	std::optional<std::wstring> query = std::nullopt,
-	std::optional<std::wstring> fragment = std::nullopt,
+	std::wstring_view scheme,
+	std::wstring_view authority,
+	std::wstring_view path,
+	const std::optional<std::wstring>& query = std::nullopt,
+	const std::optional<std::wstring>& fragment = std::nullopt,
 	bool hasAuthority = false) noexcept;
 
 } // namespace platform::uri::rust_candidate

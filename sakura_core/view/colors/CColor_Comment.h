@@ -23,10 +23,10 @@ public:
 	bool EndColor(const CStringRef& cStr, int nPos) override;
 	bool Disp() const override{
 		// タイプ別設定 『カラー』プロパティのコメントのリストアイテムのチェックが付いているか
-		if (!m_pTypeData->m_ColorInfoArr[COLORIDX_COMMENT].m_bDisp)
+		if (!m_pTypeData->Syntax().Colors()[COLORIDX_COMMENT].Visible())
 			return false;
 		// 行型コメントの始点記号が入力されているか
-		auto& lineComment = m_pTypeData->m_cLineComment;
+		auto& lineComment = m_pTypeData->Syntax().LineComment();
 		for (int i = 0; i < COMMENT_DELIMITER_NUM; ++i) {
 			if (lineComment.getLineComment(i)[0])
 				return true;
@@ -41,26 +41,24 @@ public:
 
 class CColor_BlockComment final : public CColorStrategy{
 public:
-	CColor_BlockComment(EColorIndexType nType) : m_nType(nType), m_nCOMMENTEND(0){}
-	void Update(void) override {
-		const CEditDoc* pCEditDoc = CEditDoc::GetInstance(0);
-		m_pTypeData = &pCEditDoc->m_cDocType.GetDocumentAttribute();
-		m_pcBlockComment = &m_pTypeData->m_cBlockComments[m_nType - COLORIDX_BLOCK1];
-	}
+	explicit CColor_BlockComment(EColorIndexType nType) : m_nType(nType), m_nCOMMENTEND(0){}
 	EColorIndexType GetStrategyColor() const override{ return m_nType; }
 	void InitStrategyStatus() override{ m_nCOMMENTEND = 0; }
 	bool BeginColor(const CStringRef& cStr, int nPos) override;
 	bool EndColor(const CStringRef& cStr, int nPos) override;
 	bool Disp() const override{
 		// タイプ別設定 『カラー』プロパティのコメントのリストアイテムのチェックが付いているか
-		if (!m_pTypeData->m_ColorInfoArr[COLORIDX_COMMENT].m_bDisp)
+		if (!m_pTypeData->Syntax().Colors()[COLORIDX_COMMENT].Visible())
 			return false;
 		// ブロック型の始点・終端記号が入力されているか
 		return m_pcBlockComment->getBlockFromLen() > 0 && m_pcBlockComment->getBlockToLen() > 0;
 	}
 private:
+	void OnTypeChanged() override {
+		m_pcBlockComment = &m_pTypeData->Syntax().BlockComments()[m_nType - COLORIDX_BLOCK1];
+	}
 	EColorIndexType m_nType;
-	const CBlockComment* m_pcBlockComment;
+	const CBlockComment* m_pcBlockComment = nullptr;
 	int m_nCOMMENTEND;
 };
 #endif /* SAKURA_CCOLOR_COMMENT_C056FE79_A77B_4451_AA5E_1FA5517C0EC1_H_ */

@@ -41,7 +41,7 @@ enum class EGitDiffSource : std::uint8_t {
 //! @brief One resolved side of a comparison.
 //!
 struct GitDiffEndpoint final {
-	EGitDiffSource source{ EGitDiffSource::WorkingTree };
+	const EGitDiffSource source{ EGitDiffSource::WorkingTree };
 	//!
 	//! @brief The git treeish, already through upstream's `sanitizeRef`.
 	//!
@@ -49,12 +49,16 @@ struct GitDiffEndpoint final {
 	//! and that is exactly what upstream's `toGitUri(uri, '')` means. `source` is
 	//! what says whether this field is used at all.
 	//!
-	std::wstring ref;
+	const std::wstring ref;
 	//! Repository-relative, with forward slashes, matching upstream's
 	//! `sanitizeRelativePath`. Git accepts nothing else after a `:`.
-	std::wstring path;
+	const std::wstring path;
 
-	[[nodiscard]] bool operator==(const GitDiffEndpoint&) const = default;
+	[[nodiscard]] bool operator==(const GitDiffEndpoint& other) const
+	{
+		return source == other.source && ref == other.ref
+			&& path == other.path;
+	}
 };
 
 //!
@@ -75,30 +79,47 @@ enum class EGitDiffCommandKind : std::uint8_t {
 //! @brief One row's comparison, as upstream's `getResources` collapses it.
 //!
 struct GitDiffInput final {
-	EGitDiffCommandKind kind{ EGitDiffCommandKind::None };
 	//! Upstream's `leftUri`. Present exactly when `kind` is `Diff`.
-	std::optional<GitDiffEndpoint> original;
+	const std::optional<GitDiffEndpoint> original;
 	//! Upstream's `rightUri`. Absent only when `kind` is `None`.
-	std::optional<GitDiffEndpoint> modified;
+	const std::optional<GitDiffEndpoint> modified;
 	//! Upstream's `getTitle()`, already carrying the basename. Empty exactly
 	//! where upstream's `default` arm returns `''`.
-	std::wstring title;
+	const std::wstring title;
 
-	[[nodiscard]] bool operator==(const GitDiffInput&) const = default;
+	//! Only the endpoints decide which operation is available. A row without
+	//! a right-hand resource must never dispatch a comparison.
+	[[nodiscard]] EGitDiffCommandKind Kind() const noexcept
+	{
+		if (!modified) return EGitDiffCommandKind::None;
+		return original ? EGitDiffCommandKind::Diff : EGitDiffCommandKind::Open;
+	}
+
+	[[nodiscard]] bool operator==(const GitDiffInput& other) const
+	{
+		return original == other.original && modified == other.modified
+			&& title == other.title;
+	}
 };
 
 //!
 //! @brief One published row, as the diff resolver needs to see it.
 //!
-struct GitDiffRow final {
-	EGitFileStatus status{ EGitFileStatus::Modified };
+class GitDiffRow final {
+public:
+	//! Fill a row from one parsed change, given the status its area produced.
+	GitDiffRow(const GitChange& change, EGitFileStatus status, bool stagedInIndex);
+	[[nodiscard]] EGitFileStatus Status() const noexcept { return m_status; }
 	//! Upstream's `resource.resourceUri`: the name the row renders. For a rename
 	//! or a copy that is the **new** path, which is also what porcelain v2 puts
-	//! in `GitChange::path`.
-	std::wstring path;
+	//! in `GitChange::Path()`.
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_path; }
 	//! Upstream's `resource.original`: the pre-rename path. Equal to `path` when
 	//! git reported no rename, so a caller never has to special-case it.
-	std::wstring originalPath;
+	[[nodiscard]] const std::wstring& OriginalPath() const noexcept
+	{
+		return m_originalPath.empty() ? m_path : m_originalPath;
+	}
 	//!
 	//! @brief The same path also has a row in Staged Changes.
 	//!
@@ -107,11 +128,14 @@ struct GitDiffRow final {
 	//! against HEAD when nothing is. Getting this wrong shows the user a diff
 	//! that silently includes their staged work.
 	//!
-	bool stagedInIndex{};
-};
+	[[nodiscard]] bool StagedInIndex() const noexcept { return m_stagedInIndex; }
 
-//! Fill a row from one parsed change, given the status its area produced.
-[[nodiscard]] GitDiffRow MakeGitDiffRow(const GitChange& change, EGitFileStatus status, bool stagedInIndex);
+private:
+	EGitFileStatus m_status;
+	std::wstring m_path;
+	std::wstring m_originalPath;
+	bool m_stagedInIndex;
+};
 
 //! Upstream's `Resource.getTitle()`, unlocalized.
 [[nodiscard]] std::wstring BuildGitDiffTitle(
@@ -139,11 +163,14 @@ inline constexpr std::wstring_view kGitUriScheme = L"git";
 //!
 struct GitUriParams final {
 	//! Upstream's `uri.fsPath`: an absolute Windows path.
-	std::wstring path;
+	const std::wstring path;
 	//! Empty is the index, exactly as in `GitDiffEndpoint::ref`.
-	std::wstring ref;
+	const std::wstring ref;
 
-	[[nodiscard]] bool operator==(const GitUriParams&) const = default;
+	[[nodiscard]] bool operator==(const GitUriParams& other) const
+	{
+		return path == other.path && ref == other.ref;
+	}
 };
 
 //! Serialize a `git:` URI query. Upstream's member order, which a consumer
@@ -185,20 +212,26 @@ struct GitUriParams final {
 //! is what says where the lines went.
 //!
 struct GitLineRange final {
-	int startLineNumber{ 1 };
-	int endLineNumberExclusive{ 1 };
+	const int startLineNumber{ 1 };
+	const int endLineNumberExclusive{ 1 };
 
 	[[nodiscard]] bool IsEmpty() const noexcept { return startLineNumber == endLineNumberExclusive; }
 	[[nodiscard]] int Length() const noexcept { return endLineNumberExclusive - startLineNumber; }
-	[[nodiscard]] bool operator==(const GitLineRange&) const = default;
+	[[nodiscard]] bool operator==(const GitLineRange& other) const
+	{
+		return startLineNumber == other.startLineNumber && endLineNumberExclusive == other.endLineNumberExclusive;
+	}
 };
 
 //! VS Code's `LineRangeMapping`: one changed region, on both sides.
 struct GitLineRangeMapping final {
-	GitLineRange original;
-	GitLineRange modified;
+	const GitLineRange original;
+	const GitLineRange modified;
 
-	[[nodiscard]] bool operator==(const GitLineRangeMapping&) const = default;
+	[[nodiscard]] bool operator==(const GitLineRangeMapping& other) const
+	{
+		return original == other.original && modified == other.modified;
+	}
 };
 
 //!
@@ -211,10 +244,13 @@ struct GitLineRangeMapping final {
 //! being mistaken for a complete one.
 //!
 struct GitLineDiff final {
-	std::vector<GitLineRangeMapping> changes;
-	bool hitTimeout{};
+	const std::vector<GitLineRangeMapping> changes;
+	const bool hitTimeout{};
 
-	[[nodiscard]] bool operator==(const GitLineDiff&) const = default;
+	[[nodiscard]] bool operator==(const GitLineDiff& other) const
+	{
+		return changes == other.changes && hitTimeout == other.hitTimeout;
+	}
 };
 
 //!
@@ -246,13 +282,17 @@ struct GitDiffViewRow final {
 	//! line in a changed region as a deletion and a present modified line as an
 	//! insertion, so this one flag plus the two line numbers is the whole
 	//! rendering decision.
-	bool changed{};
+	const bool changed{};
 	//! 1-based line on the original side, or `0` when this row has none.
-	int originalLineNumber{};
+	const int originalLineNumber{};
 	//! 1-based line on the modified side, or `0` when this row has none.
-	int modifiedLineNumber{};
+	const int modifiedLineNumber{};
 
-	[[nodiscard]] bool operator==(const GitDiffViewRow&) const = default;
+	[[nodiscard]] bool operator==(const GitDiffViewRow& other) const
+	{
+		return changed == other.changed && originalLineNumber == other.originalLineNumber
+			&& modifiedLineNumber == other.modifiedLineNumber;
+	}
 };
 
 //!

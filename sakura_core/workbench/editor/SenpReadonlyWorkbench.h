@@ -5,31 +5,54 @@
 #include "workbench/editor/EditorCoreService.h"
 
 #include <memory>
+#include <utility>
 
 namespace workbench::editor {
 
 //! Composition supplies this exact authorized scope; labels never authorize an owner.
-struct SenpReadonlyScope final {
-	std::string extensionId;
-	std::int64_t ownerGeneration{}, workspaceRevision{}, accountGeneration{};
-	bool operator==(const SenpReadonlyScope&) const = default;
+class SenpReadonlyScope final {
+public:
+	SenpReadonlyScope() = default;
+	SenpReadonlyScope(std::string extensionId, std::int64_t generation, std::int64_t workspace, std::int64_t account)
+		: m_extensionId(std::move(extensionId)), m_generation(generation), m_workspace(workspace), m_account(account) {}
+	[[nodiscard]] const std::string& ExtensionId() const noexcept { return m_extensionId; }
+	[[nodiscard]] std::int64_t OwnerGeneration() const noexcept { return m_generation; }
+	[[nodiscard]] std::int64_t WorkspaceRevision() const noexcept { return m_workspace; }
+	[[nodiscard]] std::int64_t AccountGeneration() const noexcept { return m_account; }
+private:
+	friend bool operator==(const SenpReadonlyScope&, const SenpReadonlyScope&) = default;
+	std::string m_extensionId;
+	std::int64_t m_generation{}, m_workspace{}, m_account{};
 };
 enum class ReadonlyInputSource : std::uint8_t { Senp, Git };
+//! A registration is built only after the core input ID has been allocated.
 struct SenpReadonlyInput final {
-	std::string inputId;
-	SenpReadonlyScope scope;
-	std::wstring resourceId;
-	std::wstring title;
+	SenpReadonlyInput(std::string id, SenpReadonlyScope grant, std::wstring resource,
+		std::wstring label, ReadonlyInputSource kind = ReadonlyInputSource::Senp)
+		: inputId(std::move(id)), scope(std::move(grant)), resourceId(std::move(resource)),
+		title(std::move(label)), source(kind) {}
+	const std::string inputId;
+	const SenpReadonlyScope scope;
+	const std::wstring resourceId;
+	const std::wstring title;
 	//! Git snapshots use their actual git: URI. They have no extension authority.
-	ReadonlyInputSource source{ ReadonlyInputSource::Senp };
+	const ReadonlyInputSource source;
 	[[nodiscard]] bool IsGit() const noexcept { return source == ReadonlyInputSource::Git; }
 };
 enum class SenpReadonlyStatus : std::uint8_t {
 	Succeeded, Reused, NotFound, Invalid, LimitReached, Conflict, Closed, Failed
 };
 struct SenpReadonlyOpenResult final {
-	SenpReadonlyStatus status{ SenpReadonlyStatus::Failed };
-	std::string inputId;
+	SenpReadonlyOpenResult(SenpReadonlyStatus value, std::string id = {}) noexcept
+		: status(value), m_inputId(std::move(id)) {}
+	const SenpReadonlyStatus status;
+	[[nodiscard]] const std::string& InputId() const noexcept { return m_inputId; }
+	//! A failed bind whose rollback failed still owns the published input.
+	[[nodiscard]] SenpReadonlyOpenResult FailedBinding() && noexcept {
+		return { SenpReadonlyStatus::Failed, std::move(m_inputId) };
+	}
+private:
+	std::string m_inputId;
 };
 enum class SenpEditorCommandRoute : std::uint8_t {
 	Legacy, Workbench, ReadonlySurface, CloseReadonly, NotApplicable, NoActiveInput
@@ -62,8 +85,9 @@ public:
 	//! Unknown editor commands fail closed while a readonly input is active.
 	[[nodiscard]] SenpEditorCommandRoute Route(std::string_view commandId) const;
 private:
-	[[nodiscard]] SenpReadonlyOpenResult Register(SenpReadonlyInput input, EditorDocumentIdentity identity);
-	struct Impl;
+	[[nodiscard]] SenpReadonlyOpenResult Register(SenpReadonlyScope scope, std::wstring resourceId,
+		std::wstring title, ReadonlyInputSource source, EditorDocumentIdentity identity);
+	class Impl;
 	std::unique_ptr<Impl> m_impl;
 };
 

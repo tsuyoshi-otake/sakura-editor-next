@@ -17,9 +17,9 @@
 
 #include "StdAfx.h"
 #include "extmodule/CMigemo.h"
+#include <memory>
 
-#include "env/CShareData.h"
-#include "env/DLLSHAREDATA.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "charset/CUtf8.h"
 #include "charset/codechecker.h"
 #include "util/module.h"
@@ -82,48 +82,36 @@ bool CMigemo::DeinitDllImp(void)
 	return true;
 }
 
-LPCWSTR CMigemo::GetDllNameImp([[maybe_unused]] int nIndex)
+LPCWSTR CMigemo::GetDllNameImp(int nIndex)
 {
-	static SFilePath szMigemoDll;
-
-	// 相対パスはiniファイル基準（またはexeファイル基準）の絶対パスに変換
-	GetInidirOrExedir(szMigemoDll, GetDllShareData().m_Common.m_sHelper.m_szMigemoDll);
-
-	// 指定されたパスが存在する場合はそれを使う
-	if (std::filesystem::path dllPath{ szMigemoDll }; fexist(dllPath)) {
-		return szMigemoDll;
-	}
-
-	// デフォルトのDLL名を返す
+	// A configured file and the fallback name are alternative resolutions
+	// of a single candidate. CDllImp already tried any explicit argument.
+	if (nIndex != 0) return nullptr;
+	const auto configured = legacy::shareddata::RequireSharedDataCapabilities()
+		.Settings().MigemoDllPath();
+	GetInidirOrExedir(m_resolvedDll, configured.c_str());
+	if (fexist(std::filesystem::path{m_resolvedDll})) return m_resolvedDll;
 	return L"migemo.dll";
-}
-
-std::string_view CMigemo::_migemo_query(const std::string& query) noexcept
-{
-	assert(IsAvailable());
-	assert(m_migemo);
-	return (LPCSTR)(*m_migemo_query)(m_migemo, LPBYTE(query.c_str()));
 }
 
 std::wstring CMigemo::migemo_query_w(std::wstring_view query) noexcept
 {
+	assert(IsAvailable());
+	assert(m_migemo);
 	try {
 		const UINT codePage = m_bUtf8 ? CP_UTF8 : CP_SJIS;
-		const auto found = _migemo_query(cxx::to_string(query, codePage));
-		const auto ret = cxx::to_wstring(found, codePage);
-		_migemo_release(found);
-		return ret;
-
+		const auto encoded = cxx::to_string(query, codePage);
+		const auto release = [this](unsigned char* result) noexcept {
+			m_migemo_release(m_migemo, result);
+		};
+		// Keep the provider's pointer and deleter together even if decoding fails.
+		const std::unique_ptr<unsigned char, decltype(release)> found(
+			m_migemo_query(m_migemo, reinterpret_cast<const unsigned char*>(encoded.c_str())), release);
+		if (!found) return std::wstring(query);
+		return cxx::to_wstring(reinterpret_cast<const char*>(found.get()), codePage);
 	} catch (const std::invalid_argument&) {
 		return std::wstring(query);
 	}
-}
-
-void CMigemo::_migemo_release(std::string_view found) noexcept
-{
-	assert(IsAvailable());
-	assert(m_migemo);
-	(*m_migemo_release)(m_migemo, LPBYTE(found.data()));
 }
 
 int CMigemo::_migemo_load(int dict_id, const std::filesystem::path& dict_file) noexcept
@@ -149,7 +137,11 @@ int CMigemo::migemo_load_all() noexcept
 	}
 
 	if (!migemo_is_enable()) {
-		std::filesystem::path dictPath = GetDllShareData().m_Common.m_sHelper.m_szMigemoDict;
+		// Explicit DLL loading can precede the settings mapping. The dictionary
+		// is optional until first use, and a later call can retry after setup.
+		const auto shared = legacy::shareddata::TryOpenSharedDataCapabilities();
+		if (!shared) return 0;
+		const std::filesystem::path dictPath = shared->Settings().MigemoDictionaryPath();
 
 		std::filesystem::path path;
 		if (dictPath.empty()) {

@@ -23,6 +23,9 @@
 #include "StdAfx.h"
 #include "prop/CPropCommon.h"
 #include "env/CShareData.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include <algorithm>
+#include <unordered_map>
 #include "env/DLLSHAREDATA.h"
 #include "env/CDocTypeManager.h"
 #include "CEditApp.h"
@@ -32,120 +35,21 @@
 #include "sakura_rc.h"
 #include "apiwrap/DarkMode.h"
 
-int	CPropCommon::SearchIntArr( int nKey, int* pnArr, int nArrNum )
+void CommonSettingsPage::StartPageRefresh(cxx::WindowMessage::Handle page, sakura::win32::WindowTimer& timer)
 {
-	int i;
-	for( i = 0; i < nArrNum; ++i ){
-		if( nKey == pnArr[i] ){
-			return i;
-		}
-	}
-	return -1;
+	if (timer.Arm(page, 1, 300)) return;
+	timer.Stop();
+	// Initialize the button state once even if periodic refresh is unavailable.
+	::SendMessageW(page, WM_TIMER, 1, 0);
+	WarningMessage(page, LS(STR_VIEW_TIMER));
 }
 
-/*!
-	プロパティページごとのWindow Procedureを引数に取ることで
-	処理の共通化を狙った．
-
-	@param DispatchPage 真のWindow Procedureのメンバ関数ポインタ
-	@param hwndDlg ダイアログボックスのWindow Handlw
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CPropCommon::DlgProc(
-	INT_PTR (CPropCommon::*DispatchPage)( HWND, UINT, WPARAM, LPARAM ),
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam
-)
-{
-	PROPSHEETPAGE*	pPsp;
-	CPropCommon*	pCPropCommon;
-	switch( uMsg ){
-	case WM_INITDIALOG:
-		pPsp = (PROPSHEETPAGE*)lParam;
-		pCPropCommon = ( CPropCommon* )(pPsp->lParam);
-		if( nullptr != pCPropCommon ){
-			UpdateDialogFont( hwndDlg );
-			DarkMode::setDarkWndSafe(hwndDlg);
-			return (pCPropCommon->*DispatchPage)( hwndDlg, uMsg, wParam, pPsp->lParam );
-		}else{
-			return FALSE;
-		}
-	default:
-		// Modified by KEITA for WIN64 2003.9.6
-		pCPropCommon = ( CPropCommon* )::GetWindowLongPtr( hwndDlg, DWLP_USER );
-		if( nullptr != pCPropCommon ){
-			return (pCPropCommon->*DispatchPage)( hwndDlg, uMsg, wParam, lParam );
-		}else{
-			return FALSE;
-		}
-	}
-}
-//	To Here Jun. 2, 2001 genta
-
-// 独立ウィンドウ用 2013.3.14 aroka
-INT_PTR CPropCommon::DlgProc2(
-	INT_PTR (CPropCommon::*DispatchPage)( HWND, UINT, WPARAM, LPARAM ),
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam
-)
-{
-	CPropCommon*	pCPropCommon;
-	switch( uMsg ){
-	case WM_INITDIALOG:
-		pCPropCommon = ( CPropCommon* )(lParam);
-		if( nullptr != pCPropCommon ){
-			UpdateDialogFont( hwndDlg );
-			DarkMode::setDarkWndSafe(hwndDlg);
-			return (pCPropCommon->*DispatchPage)( hwndDlg, uMsg, IDOK, lParam );
-		}else{
-			return FALSE;
-		}
-	default:
-		// Modified by KEITA for WIN64 2003.9.6
-		pCPropCommon = ( CPropCommon* )::GetWindowLongPtr( hwndDlg, DWLP_USER );
-		if( nullptr != pCPropCommon ){
-			return (pCPropCommon->*DispatchPage)( hwndDlg, uMsg, wParam, lParam );
-		}else{
-			return FALSE;
-		}
-	}
-}
-
-//	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
-CPropCommon::CPropCommon()
-{
-	{
-		static_assert( sizeof(CPropGeneral)   - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropWin)       - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropMainMenu)  - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropToolbar)   - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropTab)       - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropStatusbar) - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropEdit)      - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropFile)      - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropFileName)  - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropBackup)    - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropFormat)    - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropGrep)      - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropKeybind)   - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropCustmenu)  - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropKeyword)   - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropHelper)    - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropMacro)     - sizeof(CPropCommon) == 0 );
-		static_assert( sizeof(CPropPlugin)    - sizeof(CPropCommon) == 0 );
-	}
-
-	/* 共有データ構造体のアドレスを返す */
-	m_pShareData = &GetDllShareData();
-
-	return;
-}
-
+CPropCommon::CPropCommon() = default;
 CPropCommon::~CPropCommon() = default;
 
 /* 初期化 */
 //@@@ 2002.01.03 YAZAKI m_tbMyButtonなどをCShareDataからCMenuDrawerへ移動したことによる修正。
-void CPropCommon::Create( HWND hwndParent, CImageListMgr* pcIcons, CMenuDrawer* pMenuDrawer )
+void CPropCommon::Create( cxx::WindowMessage::Handle hwndParent, CImageListMgr* pcIcons, CMenuDrawer* pMenuDrawer )
 {
 	m_hwndParent = hwndParent;	/* オーナーウィンドウのハンドル */
 	m_pcIcons = pcIcons;
@@ -153,7 +57,7 @@ void CPropCommon::Create( HWND hwndParent, CImageListMgr* pcIcons, CMenuDrawer* 
 	// 2007.11.02 ryoji マクロ設定を変更したあと、画面を閉じないでカスタムメニュー、ツールバー、
 	//                  キー割り当ての画面に切り替えた時に各画面でマクロ設定の変更が反映されるよう、
 	//                  m_Common.m_sMacro.m_MacroTable（ローカルメンバ）でm_cLookupを初期化する
-	m_cLookup.Init( m_Common.m_sMacro.m_MacroTable, &m_Common );	//	機能名・番号resolveクラス．
+	m_cLookup.Bind(m_Common);	//	機能名・番号resolveクラス．
 
 //@@@ 2002.01.03 YAZAKI m_tbMyButtonなどをCShareDataからCMenuDrawerへ移動したことによる修正。
 	m_pcMenuDrawer = pMenuDrawer;
@@ -161,123 +65,83 @@ void CPropCommon::Create( HWND hwndParent, CImageListMgr* pcIcons, CMenuDrawer* 
 	return;
 }
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	「共通設定」プロパティシートの作成時に必要な情報を
-	保持する構造体
-*/
-struct ComPropSheetInfo {
-	int m_nTabNameId;										//!< TABの表示名
-	unsigned int resId;										//!< Property sheetに対応するDialog resource
-	INT_PTR (CALLBACK *DProc)(HWND, UINT, WPARAM, LPARAM);	//!< Dialog Procedure
-};
-//	To Here Jun. 2, 2001 genta
-
 //	キーワード：共通設定タブ順序(プロパティシート)
 /*! プロパティシートの作成
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
 INT_PTR CPropCommon::DoPropertySheet( int nPageNum, bool bTrayProc )
 {
-	INT_PTR				nRet;
-	int					nIdx;
-
 	m_bTrayProc = bTrayProc;
-
-	//	From Here Jun. 2, 2001 genta
-	//	Feb. 11, 2007 genta URLをTABと入れ換え	// 2007.02.13 順序変更（TABをWINの次に）
-	//!	「共通設定」プロパティシートの作成時に必要な情報の配列．
-	//	順序変更 Win,Toolbar,Tab,Statusbarの順に、File,FileName 順に	2008/6/22 Uchi 
-	//	DProcの変更	2010/5/9 Uchi
-	static const ComPropSheetInfo ComPropSheetInfoList[] = {
-		{ STR_PROPCOMMON_GENERAL,	IDD_PROP_GENERAL,	CPropGeneral::DlgProc_page },
-		{ STR_PROPCOMMON_WINDOW,	IDD_PROP_WIN,		CPropWin::DlgProc_page },
-		{ STR_PROPCOMMON_MAINMENU,	IDD_PROP_MAINMENU,	CPropMainMenu::DlgProc_page },	// 2010/5/8 Uchi
-		{ STR_PROPCOMMON_TOOLBAR,	IDD_PROP_TOOLBAR,	CPropToolbar::DlgProc_page },
-		{ STR_PROPCOMMON_TABS,		IDD_PROP_TAB,		CPropTab::DlgProc_page },
-		{ STR_PROPCOMMON_STATBAR,	IDD_PROP_STATUSBAR,	CPropStatusbar::DlgProc_page },	// 文字コード表示指定	2008/6/21	Uchi
-		{ STR_PROPCOMMON_EDITING,	IDD_PROP_EDIT,		CPropEdit::DlgProc_page },
-		{ STR_PROPCOMMON_FILE,		IDD_PROP_FILE,		CPropFile::DlgProc_page },
-		{ STR_PROPCOMMON_FILENAME,	IDD_PROP_FNAME,		CPropFileName::DlgProc_page },
-		{ STR_PROPCOMMON_BACKUP,	IDD_PROP_BACKUP,	CPropBackup::DlgProc_page },
-		{ STR_PROPCOMMON_FORMAT,	IDD_PROP_FORMAT,	CPropFormat::DlgProc_page },
-		{ STR_PROPCOMMON_SEARCH,	IDD_PROP_GREP,		CPropGrep::DlgProc_page },	// 2006.08.23 ryoji タイトル変更（Grep -> 検索）
-		{ STR_PROPCOMMON_KEYS,		IDD_PROP_KEYBIND,	CPropKeybind::DlgProc_page },
-		{ STR_PROPCOMMON_CUSTMENU,	IDD_PROP_CUSTMENU,	CPropCustmenu::DlgProc_page },
-		{ STR_PROPCOMMON_KEYWORD,	IDD_PROP_KEYWORD,	CPropKeyword::DlgProc_page },
-		{ STR_PROPCOMMON_SUPPORT,	IDD_PROP_HELPER,	CPropHelper::DlgProc_page },
-		{ STR_PROPCOMMON_MACRO,		IDD_PROP_MACRO,		CPropMacro::DlgProc_page },
-		{ STR_PROPCOMMON_PLUGIN,	IDD_PROP_PLUGIN,	CPropPlugin::DlgProc_page },
+	CPropGeneral generalPage(*this);
+	CPropWin winPage(*this);
+	CPropMainMenu mainMenuPage(*this);
+	CPropToolbar toolbarPage(*this);
+	CPropTab tabPage(*this);
+	CPropStatusbar statusbarPage(*this);
+	CPropEdit editPage(*this);
+	CPropFile filePage(*this);
+	CPropFileName fileNamePage(*this);
+	CPropBackup backupPage(*this);
+	CPropFormat formatPage(*this);
+	CPropGrep grepPage(*this);
+	CPropKeybind keybindPage(*this);
+	CPropCustmenu custmenuPage(*this);
+	CPropKeyword keywordPage(*this);
+	CPropHelper helperPage(*this);
+	CPropMacro macroPage(*this);
+	CPropPlugin pluginPage(*this);
+	const PROPSHEETPAGE pages[] = {
+		generalPage.Describe(STR_PROPCOMMON_GENERAL, IDD_PROP_GENERAL),
+		winPage.Describe(STR_PROPCOMMON_WINDOW, IDD_PROP_WIN),
+		mainMenuPage.Describe(STR_PROPCOMMON_MAINMENU, IDD_PROP_MAINMENU),
+		toolbarPage.Describe(STR_PROPCOMMON_TOOLBAR, IDD_PROP_TOOLBAR),
+		tabPage.Describe(STR_PROPCOMMON_TABS, IDD_PROP_TAB),
+		statusbarPage.Describe(STR_PROPCOMMON_STATBAR, IDD_PROP_STATUSBAR),
+		editPage.Describe(STR_PROPCOMMON_EDITING, IDD_PROP_EDIT),
+		filePage.Describe(STR_PROPCOMMON_FILE, IDD_PROP_FILE),
+		fileNamePage.Describe(STR_PROPCOMMON_FILENAME, IDD_PROP_FNAME),
+		backupPage.Describe(STR_PROPCOMMON_BACKUP, IDD_PROP_BACKUP),
+		formatPage.Describe(STR_PROPCOMMON_FORMAT, IDD_PROP_FORMAT),
+		grepPage.Describe(STR_PROPCOMMON_SEARCH, IDD_PROP_GREP),
+		keybindPage.Describe(STR_PROPCOMMON_KEYS, IDD_PROP_KEYBIND),
+		custmenuPage.Describe(STR_PROPCOMMON_CUSTMENU, IDD_PROP_CUSTMENU),
+		keywordPage.Describe(STR_PROPCOMMON_KEYWORD, IDD_PROP_KEYWORD),
+		helperPage.Describe(STR_PROPCOMMON_SUPPORT, IDD_PROP_HELPER),
+		macroPage.Describe(STR_PROPCOMMON_MACRO, IDD_PROP_MACRO),
+		pluginPage.Describe(STR_PROPCOMMON_PLUGIN, IDD_PROP_PLUGIN),
 	};
+	static_assert(std::size(pages) == ID_PROPCOM_PAGENUM_MAX);
+	return PropertyPage::ShowSheet(m_hwndParent, STR_PROPCOMMON, STR_ERR_DLGPROPCOMMON24, pages,
+		nPageNum == -1 ? static_cast<int>(m_nPageNum) : nPageNum);
+}
 
-	std::wstring		sTabname[std::size(ComPropSheetInfoList)];
-	PROPSHEETPAGE		psp[std::size(ComPropSheetInfoList)];
-	for( nIdx = 0; nIdx < int(std::size(ComPropSheetInfoList)); nIdx++ ){
-		sTabname[nIdx] = LS(ComPropSheetInfoList[nIdx].m_nTabNameId);
+CPropCommon::KeywordAssignments::KeywordAssignments(int typeId, const int* indices)
+	: m_typeId(typeId)
+{
+	std::copy_n(indices, m_indices.size(), m_indices.begin());
+}
 
-		PROPSHEETPAGE *p = &psp[nIdx];
-		memset_raw( p, 0, sizeof_raw( *p ) );
-		p->dwSize      = sizeof_raw( *p );
-		p->dwFlags     = PSP_USETITLE | PSP_HASHELP;
-		p->hInstance   = CSelectLang::getLangRsrcInstance();
-		p->pszTemplate = MAKEINTRESOURCE( ComPropSheetInfoList[nIdx].resId );
-		p->pszIcon     = nullptr;
-		p->pfnDlgProc  = ComPropSheetInfoList[nIdx].DProc;
-		p->pszTitle    = sTabname[nIdx].c_str();
-		p->lParam      = (LPARAM)this;
-		p->pfnCallback = nullptr;
+bool CPropCommon::KeywordAssignments::Uses(int set) const noexcept
+{
+	return std::ranges::find(m_indices, set) != m_indices.end();
+}
+
+void CPropCommon::KeywordAssignments::Remove(int set) noexcept
+{
+	for (auto& index : m_indices) {
+		if (index == set) index = -1;
+		else if (index > set) --index;
 	}
-	//	To Here Jun. 2, 2001 genta
+}
 
-	PROPSHEETHEADER psh = { sizeof(PROPSHEETHEADER) };
-	psh.dwSize     = sizeof(PROPSHEETHEADER);
-	psh.dwFlags    = PSH_NOAPPLYNOW | PSH_PROPSHEETPAGE | PSH_USEPAGELANG;
-	psh.hwndParent = m_hwndParent;
-	psh.hInstance  = CSelectLang::getLangRsrcInstance();
-	psh.pszIcon    = nullptr;
-	psh.pszCaption = LS( STR_PROPCOMMON );	//L"共通設定";
-	psh.nPages     = nIdx;
+void CPropCommon::KeywordAssignments::CopyTo(int* indices) const noexcept
+{
+	std::ranges::copy(m_indices, indices);
+}
 
-	//- 20020106 aroka # psh.nStartPage は unsigned なので負にならない
-	if( -1 == nPageNum ){
-		psh.nStartPage = m_nPageNum;
-	}else
-	if( 0 > nPageNum ){			//- 20020106 aroka
-		psh.nStartPage = 0;
-	}else{
-		psh.nStartPage = nPageNum;
-	}
-	if( psh.nPages - 1 < psh.nStartPage ){
-		psh.nStartPage = psh.nPages - 1;
-	}
-
-	psh.ppsp = psp;
-	psh.pfnCallback = nullptr;
-
-	nRet = MyPropertySheet( &psh );	// 2007.05.24 ryoji 独自拡張プロパティシート
-	if( -1 == nRet ){
-		WCHAR*	pszMsgBuf;
-		::FormatMessage(
-			FORMAT_MESSAGE_ALLOCATE_BUFFER |
-			FORMAT_MESSAGE_FROM_SYSTEM |
-			FORMAT_MESSAGE_IGNORE_INSERTS,
-			nullptr,
-			::GetLastError(),
-			MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),	// デフォルト言語
-			(LPWSTR)&pszMsgBuf,
-			0,
-			nullptr
-		);
-		PleaseReportToAuthor(
-			nullptr,
-			LS(STR_ERR_DLGPROPCOMMON24),
-			psh.nStartPage,
-			pszMsgBuf
-		);
-		::LocalFree( pszMsgBuf );
-	}
-
-	return nRet;
+bool CPropCommon::AppliedTabsGrouped() const noexcept
+{
+	return legacy::shareddata::OpenSharedDataCapabilities(*m_pShareData).Settings().GroupsTabsInOneWindow();
 }
 
 /*!	ShareDataから一時領域へ設定をコピーする
@@ -287,35 +151,35 @@ INT_PTR CPropCommon::DoPropertySheet( int nPageNum, bool bTrayProc )
 
 	@date 2002.12.11 Moca CEditDoc::OpenPropertySheetから移動
 */
-void CPropCommon::InitData( const int* tempTypeKeywordSet, const WCHAR* name, const WCHAR* exts )
+bool CPropCommon::InitData(const int* tempTypeKeywordSet, const WCHAR* name, const WCHAR* exts)
 {
-	m_Common = m_pShareData->m_Common;
+	m_initialized = false;
+	m_keywordAssignments.clear();
+	m_nKeywordSet1 = -1;
 	m_tempTypeName[0] = L'\0';
 	m_tempTypeExts[0] = L'\0';
 
-	//2002/04/25 YAZAKI STypeConfig全体を保持する必要はない。
-	if( tempTypeKeywordSet ){
+	const int count = m_pShareData->TypeCount();
+	if (count < 0 || count > MAX_TYPES) return false;
+	m_Common = m_pShareData->CommonSettings();
+	m_keywordAssignments.reserve(count + (tempTypeKeywordSet ? 1 : 0));
+	if (tempTypeKeywordSet) {
 		m_nKeywordSet1 = tempTypeKeywordSet[0];
-		wcscpy(m_tempTypeName, name);
-		wcscpy(m_tempTypeExts, exts);
-		SKeywordSetIndex indexs;
-		indexs.typeId = -1;
-		for( int j = 0; j < MAX_KEYWORDSET_PER_TYPE; j++ ){
-			indexs.index[j] = tempTypeKeywordSet[j];
-		}
-		m_Types_nKeyWordSetIdx.push_back(indexs);
+		if (name) wcsncpy_s(m_tempTypeName, name, _TRUNCATE);
+		if (exts) wcsncpy_s(m_tempTypeExts, exts, _TRUNCATE);
+		m_keywordAssignments.emplace_back(-1, tempTypeKeywordSet);
 	}
-	int i;
-	for( i = 0; i < GetDllShareData().m_nTypesCount; ++i ){
-		SKeywordSetIndex indexs;
+
+	// 全タイプの設定本体は保持せず、対象 ID とキーワード割り当てを対で保存する。
+	CDocTypeManager types;
+	for (int i = 0; i < count; ++i) {
 		STypeConfig type;
-		CDocTypeManager().GetTypeConfig(CTypeConfig(i), type);
-		indexs.typeId = type.m_id;
-		for( int j = 0; j < MAX_KEYWORDSET_PER_TYPE; j++ ){
-			indexs.index[j] = type.m_nKeyWordSetIdx[j];
-		}
-		m_Types_nKeyWordSetIdx.push_back(indexs);
+		// -1 はタイプ別画面の一時選択専用。保存済みの型として受け付けない。
+		if (!types.GetTypeConfig(CTypeConfig(i), type) || type.Id() == -1) return false;
+		m_keywordAssignments.emplace_back(type.Id(), type.Syntax().KeywordSets());
 	}
+	m_initialized = true;
+	return true;
 }
 
 /*!	ShareData に 設定を適用・コピーする
@@ -323,37 +187,54 @@ void CPropCommon::InitData( const int* tempTypeKeywordSet, const WCHAR* name, co
 	@note ShareDataにコピーするだけなので，更新要求などは，利用する側で処理してもらう
 	@date 2002.12.11 Moca CEditDoc::OpenPropertySheetから移動
 */
-void CPropCommon::ApplyData( int* tempTypeKeywordSet )
+bool CPropCommon::ApplyData(int* tempTypeKeywordSet)
 {
-	m_pShareData->m_Common = m_Common;
+	if (!m_initialized) return false;
+	const bool hasTemporary = !m_keywordAssignments.empty() && m_keywordAssignments.front().IsTemporary();
+	if (hasTemporary != (tempTypeKeywordSet != nullptr)) return false;
 
-	int i;
-	const int nSize = (int)m_Types_nKeyWordSetIdx.size();
-	int nBegin = 0;
-	if( tempTypeKeywordSet ){
-		for( int j = 0; j < MAX_KEYWORDSET_PER_TYPE; j++ ){
-			tempTypeKeywordSet[j] = m_Types_nKeyWordSetIdx[0].index[j];
-		}
-		nBegin = 1;
+	// 編集中に並び替えられた型にも ID で追従する。削除された型は更新しない。
+	const int count = m_pShareData->TypeCount();
+	if (count < 0 || count > MAX_TYPES) return false;
+	CDocTypeManager types;
+	std::unordered_map<int, int> positions;
+	positions.reserve(count);
+	for (int i = 0; i < count; ++i) {
+		const STypeConfigMini* mini = nullptr;
+		if (!types.GetTypeConfigMini(CTypeConfig(i), &mini)) return false;
+		positions.try_emplace(mini->Id(), i);
 	}
-	for( i = nBegin; i < nSize; ++i ){
-		CTypeConfig configIdx = CDocTypeManager().GetDocumentTypeOfId( m_Types_nKeyWordSetIdx[i].typeId );
-		if( configIdx.IsValidType() ){
-			STypeConfig type;
-			CDocTypeManager().GetTypeConfig(configIdx, type);
-			//2002/04/25 YAZAKI STypeConfig全体を保持する必要はない。
-			/* 変更された設定値のコピー */
-			for( int j = 0; j < MAX_KEYWORDSET_PER_TYPE; j++ ){
-				type.m_nKeyWordSetIdx[j] = m_Types_nKeyWordSetIdx[i].index[j];
-			}
-			CDocTypeManager().SetTypeConfig(configIdx, type);
+
+	m_initialized = false;
+	// トレイとの同期通信中に再初期化されても、今回の割り当てを借用し続けない。
+	const auto assignments = std::move(m_keywordAssignments);
+	m_pShareData->EditCommonSettings() = m_Common;
+	bool complete = true;
+	for (const auto& assignment : assignments) {
+		if (assignment.IsTemporary()) {
+			assignment.CopyTo(tempTypeKeywordSet);
+			continue;
 		}
+		const auto current = positions.find(assignment.TypeId());
+		if (current == positions.end()) continue;
+		const CTypeConfig index(current->second);
+		STypeConfig type;
+		if (!types.GetTypeConfig(index, type) || type.Id() != assignment.TypeId()) {
+			// トレイへの問い合わせ中に設定が変わった場合も別の型を上書きしない。
+			complete = false;
+			continue;
+		}
+		std::array<int, MAX_KEYWORDSET_PER_TYPE> indices{};
+		assignment.CopyTo(indices.data());
+		type.SetKeywordSets(indices);
+		if (!types.SetTypeConfig(index, type)) complete = false;
 	}
+	return complete;
 }
 
 /* ヘルプ */
 //Stonee, 2001/05/18 機能番号からヘルプトピック番号を調べるようにした
-void CPropCommon::OnHelp( HWND hwndParent, int nPageID )
+void CommonSettingsPage::OnHelp( cxx::WindowMessage::Handle hwndParent, int nPageID )
 {
 	int		nContextID;
 	switch( nPageID ){
@@ -428,49 +309,4 @@ void CPropCommon::OnHelp( HWND hwndParent, int nPageID )
 		MyWinHelp( hwndParent, HELP_CONTEXT, nContextID );	// 2006.10.10 ryoji MyWinHelpに変更に変更
 	}
 	return;
-}
-
-/*!	コントロールにフォント設定する
-	@date 2013.04.24 Uchi
-*/
-HFONT CPropCommon::SetCtrlFont( HWND hwndDlg, int idc_ctrl, const LOGFONT& lf )
-{
-	HFONT	hFont;
-	HWND	hCtrl;
-
-	// 論理フォントを作成
-	hCtrl = ::GetDlgItem( hwndDlg, idc_ctrl );
-	hFont = ::CreateFontIndirect( &lf );
-	if (hFont) {
-		// フォントの設定
-		::SendMessage( hCtrl, WM_SETFONT, (WPARAM)hFont, MAKELPARAM(FALSE, 0) );
-	}
-
-	return hFont;
-}
-
-/*!	フォントラベルにフォントとフォント名設定する
-	@date 2013.04.24 Uchi
-*/
-HFONT CPropCommon::SetFontLabel( HWND hwndDlg, int idc_static, const LOGFONT& lf, int nps )
-{
-	HFONT	hFont;
-	WCHAR	szFontName[80];
-	LOGFONT lfTemp;
-	lfTemp = lf;
-
-	// 大きすぎるフォントは小さく表示
-	LONG limitSize = ::DpiPointsToPixels( 16 );
-	if ( lfTemp.lfHeight < -limitSize ) {
-		lfTemp.lfHeight = -limitSize;
-	}
-
-	hFont = SetCtrlFont( hwndDlg, idc_static, lfTemp );
-
-	// フォント名の設定
-	auto_sprintf( szFontName, nps % 10 ? L"%s(%.1fpt)" : L"%s(%.0fpt)",
-		lf.lfFaceName, double(nps)/10 );
-	ApiWrap::DlgItem_SetText( hwndDlg, idc_static, szFontName );
-
-	return hFont;
 }

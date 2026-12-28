@@ -26,10 +26,10 @@ namespace workbench::projects {
 //! Where each provider keeps its history. An empty member disables that
 //! provider; discovery never guesses another location.
 struct AgentSessionDiscoveryRoots final {
-	std::wstring claudeConfigDirectory;	//! %CLAUDE_CONFIG_DIR%, else %USERPROFILE%\.claude
-	std::wstring codexHome;	//! %CODEX_HOME%, else %USERPROFILE%\.codex
-	std::wstring piAgentDirectory;	//! %PI_CODING_AGENT_DIR% / %TAU_CODING_AGENT_DIR%, else %USERPROFILE%\.pi\agent
-	std::wstring devinExecutable;	//! devin.exe resolved through PATH, never the CWD
+	std::wstring claudeConfigDirectory{};	//! %CLAUDE_CONFIG_DIR%, else %USERPROFILE%\.claude
+	std::wstring codexHome{};	//! %CODEX_HOME%, else %USERPROFILE%\.codex
+	std::wstring piAgentDirectory{};	//! %PI_CODING_AGENT_DIR% / %TAU_CODING_AGENT_DIR%, else %USERPROFILE%\.pi\agent
+	std::wstring devinExecutable{};	//! devin.exe resolved through PATH, never the CWD
 };
 
 //! Reads the environment once. A set but relative override disables its
@@ -37,23 +37,23 @@ struct AgentSessionDiscoveryRoots final {
 [[nodiscard]] AgentSessionDiscoveryRoots ResolveAgentSessionDiscoveryRoots();
 
 struct AgentSessionDiscoveryLimits final {
-	std::size_t maximumSessionsPerProvider = 20;
-	std::size_t maximumSessions = 20;
+	std::size_t maximumSessionsPerProvider{ 20 };
+	std::size_t maximumSessions{ 20 };
 	//! #408: AgentSessionIdentity values (pinned and archived sessions) that
 	//! are read before anything else and never count towards
 	//! maximumSessionsPerProvider, so a marked session stays listed however
 	//! many newer ones exist. maximumSessions still bounds the merged result.
-	std::vector<std::wstring> requiredIdentities;
-	std::size_t headBytes = 256u * 1024u;
-	std::size_t tailBytes = 256u * 1024u;
+	std::vector<std::wstring> requiredIdentities{};
+	std::size_t headBytes{ 256u * 1024u };
+	std::size_t tailBytes{ 256u * 1024u };
 	//! Codex rollouts begin with a ~20 KB `session_meta` line and can grow to
 	//! gigabytes, so only a head is read.
-	std::size_t codexHeadBytes = 64u * 1024u;
-	std::size_t maximumFileReadsPerProvider = 256;
-	std::size_t maximumDirectoryEntries = 20000;
-	std::size_t maximumCodexIndexBytes = 4u * 1024u * 1024u;
-	std::uint32_t devinTimeoutMilliseconds = 5000;
-	std::size_t devinMaximumOutputBytes = 1024u * 1024u;
+	std::size_t codexHeadBytes{ 64u * 1024u };
+	std::size_t maximumFileReadsPerProvider{ 256 };
+	std::size_t maximumDirectoryEntries{ 20000 };
+	std::size_t maximumCodexIndexBytes{ 4u * 1024u * 1024u };
+	std::uint32_t devinTimeoutMilliseconds{ 5000 };
+	std::size_t devinMaximumOutputBytes{ 1024u * 1024u };
 };
 
 //! #408: the limits for a Sessions view that shows `displayCount` unmarked

@@ -2,6 +2,8 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
+
 #include "workbench/editor/SenpReadonlyDocumentView.h"
 #include "workbench/editor/SenpTextResourceView.h"
 
@@ -65,7 +67,7 @@ public:
 	~SenpReadonlyDocumentHost();
 	SenpReadonlyDocumentHost(const SenpReadonlyDocumentHost&) = delete;
 	SenpReadonlyDocumentHost& operator=(const SenpReadonlyDocumentHost&) = delete;
-	[[nodiscard]] bool Create(HWND parent);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent);
 	[[nodiscard]] SenpDocumentHostState Sync();
 	void SetStyle(const theme::ThemePalette& palette, const LOGFONT& font, unsigned int dpi);
 	void RefreshStrings() noexcept;
@@ -95,7 +97,7 @@ public:
 	[[nodiscard]] markdown::PreviewFindResult Find(std::wstring_view query, bool previous = false, bool matchCase = false);
 	//! The host root. Its WM_SETFOCUS resolves the currently selected body, so it
 	//! is both the surface window and the stable focus proxy for this document.
-	[[nodiscard]] HWND Window() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept;
 private:
 	class Impl;
 	std::unique_ptr<Impl> m_impl;

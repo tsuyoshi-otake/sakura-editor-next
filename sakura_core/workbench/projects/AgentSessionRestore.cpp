@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <numeric>
+#include <span>
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/projects/AgentSessionRestore.h"
 
@@ -55,9 +59,8 @@ bool IsValidSessionList(const std::vector<std::wstring>& sessions) noexcept
 	if (sessions.size() > kMaximumAgentSessionRestoreSessions) return false;
 	for (std::size_t index = 0; index < sessions.size(); ++index) {
 		if (!IsValidAgentSessionIdentity(sessions[index])) return false;
-		for (std::size_t earlier = 0; earlier < index; ++earlier) {
-			if (sessions[earlier] == sessions[index]) return false;
-		}
+		const auto prior = std::span(sessions).first(index);
+		if (std::ranges::find(prior, sessions[index]) != prior.end()) return false;
 	}
 	return true;
 }
@@ -106,20 +109,14 @@ bool IsValidRestoreLayout(const AgentSessionRestoreLayout& layout,
 				return true;
 			}
 			if (node.children.size() < 2 || node.weights.size() != node.children.size()) return false;
-			for (const auto weight : node.weights) {
-				if (weight <= 0) return false;
-			}
-			for (const auto child : node.children) {
-				if (child == nodeIndex || !walk(child)) return false;
-			}
-			return true;
+			if (std::ranges::any_of(node.weights, [](auto weight) { return weight <= 0; })) return false;
+			// Depth-first traversal must preserve the serialized leaf order.
+			return std::accumulate(node.children.begin(), node.children.end(), true,
+				[&](bool valid, auto child) { return valid && child != nodeIndex && walk(child); });
 		};
 		if (!walk(group.root) || visited.size() != group.nodes.size()) return false;
 	}
-	for (const auto used : referenced) {
-		if (!used) return false;
-	}
-	return leafOrder == sessions;
+	return std::ranges::all_of(referenced, [](bool used) { return used; }) && leafOrder == sessions;
 }
 
 bool IsValidState(const AgentSessionRestoreState& state)
@@ -195,7 +192,8 @@ void AppendIdentityList(std::string& out, const std::vector<std::wstring>& sessi
 	for (std::size_t index = 0; index < sessions.size(); ++index) {
 		if (index != 0) out.push_back(',');
 		out.push_back('"');
-		for (const wchar_t character : sessions[index]) out.push_back(static_cast<char>(character));
+		std::ranges::transform(sessions[index], std::back_inserter(out),
+			[](wchar_t character) { return static_cast<char>(character); });
 		out.push_back('"');
 	}
 	out.push_back(']');
@@ -432,10 +430,9 @@ std::optional<EAgentSessionProvider> AgentSessionIdentityProvider(
 	const auto colon = identity.find(L':');
 	if (colon == std::wstring_view::npos) return std::nullopt;
 	const auto key = identity.substr(0, colon);
-	for (std::size_t index = 0; index < kProviderKeys.size(); ++index) {
-		if (kProviderKeys[index] == key) return kProviders[index];
-	}
-	return std::nullopt;
+	const auto match = std::ranges::find(kProviderKeys, key);
+	if (match == kProviderKeys.end()) return std::nullopt;
+	return kProviders[static_cast<std::size_t>(match - kProviderKeys.begin())];
 }
 
 AgentSessionRecordDiscovery PlanAgentSessionRecordDiscovery(
@@ -676,7 +673,7 @@ std::optional<AgentSessionRestoreState> DecodeAgentSessionRestoreState(const std
 	if (payload.empty() || payload.size() > kMaximumRestorePayloadBytes) return std::nullopt;
 	const auto parsed = platform::serialization::CJsoncDocument::Parse(payload);
 	if (!parsed.Succeeded()) return std::nullopt;
-	const auto* root = std::get_if<JsoncValue::Object>(&parsed.value->Value());
+	const auto* root = std::get_if<JsoncValue::Object>(&parsed.Document()->Value());
 	if (root == nullptr) return std::nullopt;
 	const auto version = root->find(L"version");
 	const auto entries = root->find(L"projects");
@@ -885,11 +882,11 @@ AgentSessionRestoreOutcome DispatchAgentSessionRestore(
 		.dropped = plan.dropped,
 	};
 	if (plan.status != EAgentSessionRestoreStatus::Ready || !install) return outcome;
-	try {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		const auto result = install(plan);
 		outcome.resumed = result.resumed;
 		outcome.failed = result.failed;
-	} catch (...) {
+	})) {
 		// A failed install counts every planned leaf; what it half-built is
 		// the install operation's own cleanup duty.
 		for (const auto& group : plan.groups) outcome.failed += group.leaves.size();

@@ -20,10 +20,10 @@ TEST(UpdateVersion, ParsesTheFourFieldProductVersionAndRendersItBack)
 {
 	const auto parsed = ParseProductVersion(L"3.1.0.7221");
 	ASSERT_TRUE(parsed.has_value());
-	EXPECT_EQ(3u, parsed->major);
-	EXPECT_EQ(1u, parsed->minor);
-	EXPECT_EQ(0u, parsed->patch);
-	EXPECT_EQ(7221u, parsed->revision);
+	EXPECT_EQ(3u, parsed->Major());
+	EXPECT_EQ(1u, parsed->Minor());
+	EXPECT_EQ(0u, parsed->Patch());
+	EXPECT_EQ(7221u, parsed->Revision());
 	EXPECT_EQ(L"3.1.0.7221", parsed->ToProductVersion());
 	EXPECT_EQ(L"v3.1.0-build.7221", parsed->ToReleaseTag());
 }

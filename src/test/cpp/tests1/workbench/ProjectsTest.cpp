@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 
 #include "CSelectLang.h"
 #include "ScopedLanguageSelection.h"
@@ -13,6 +15,7 @@
 #include "workbench/projects/ProjectCatalogService.h"
 #include "workbench/projects/ProjectsModel.h"
 
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -27,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -54,8 +58,8 @@ constexpr char kProfileId[] = "0123456789abcdef0123456789abcdef";
 Uri FileUri(std::wstring path)
 {
 	auto parsed = Uri::FromWindowsPath(path);
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return parsed.Value().value();
 }
 
 ProjectEntry ProjectFolder(std::wstring path, std::optional<std::wstring> label = std::nullopt)
@@ -80,26 +84,36 @@ ProjectEntry RemoteProject(std::wstring target = L"DevBox", std::wstring path = 
 
 class ScriptedProjectStore final : public IProjectCatalogStore {
 public:
+	void Supply(std::string payload)
+	{
+		m_payload = std::move(payload);
+	}
+
+	void QueueSave(ProjectCatalogStoreSaveResult result) { m_saves.push_back(std::move(result)); }
+	[[nodiscard]] int Loads() const noexcept { return m_loads; }
+	[[nodiscard]] const std::vector<std::string>& Saved() const noexcept { return m_saved; }
+
 	ProjectCatalogStoreLoadResult Load() override
 	{
-		++loads;
-		return load;
+		++m_loads;
+		if (!m_payload) return { EProjectCatalogStoreLoadStatus::NotFound, std::nullopt, {} };
+		return { EProjectCatalogStoreLoadStatus::Succeeded, m_payload, {} };
 	}
 
 	ProjectCatalogStoreSaveResult Save(std::string payload) override
 	{
-		saved.push_back(std::move(payload));
-		if (saves.empty()) return { EProjectCatalogStoreSaveStatus::Succeeded, {} };
-		auto result = std::move(saves.front());
-		saves.pop_front();
+		m_saved.push_back(std::move(payload));
+		if (m_saves.empty()) return { EProjectCatalogStoreSaveStatus::Succeeded, {} };
+		auto result = std::move(m_saves.front());
+		m_saves.pop_front();
 		return result;
 	}
 
-	ProjectCatalogStoreLoadResult load{
-		EProjectCatalogStoreLoadStatus::NotFound, std::nullopt, {} };
-	std::deque<ProjectCatalogStoreSaveResult> saves;
-	std::vector<std::string> saved;
-	int loads = 0;
+private:
+	std::optional<std::string> m_payload;
+	std::deque<ProjectCatalogStoreSaveResult> m_saves;
+	std::vector<std::string> m_saved;
+	int m_loads = 0;
 };
 
 EditorControlStorageCacheCoordinateResult Coordinates(const std::uint64_t revision)
@@ -109,22 +123,17 @@ EditorControlStorageCacheCoordinateResult Coordinates(const std::uint64_t revisi
 		EditorControlStorageCacheCoordinates{ kProfileId, 7, revision }, {} };
 }
 
-workbench::agent::AgentWorkspacesProjectionResult Worktrees()
+workbench::agent::AgentWorkspacesProjectionResult Worktrees(bool restrictLinked = false)
 {
 	using namespace workbench::agent;
-	return {
-		.status = EAgentWorkspacesProjectionStatus::Succeeded,
-		.rows = {
-			{ .path = L"C:\\repo", .identity = L"c:\\repo", .name = L"sakura-editor-next",
-				.branch = L"main", .windowState = EAgentWorktreeWindowState::ThisWindow },
-			{ .path = L"C:\\worktrees\\feature", .identity = L"c:\\worktrees\\feature",
-				.name = L"feature", .branch = L"feature" },
-			{ .path = L"C:\\worktrees\\fix", .identity = L"c:\\worktrees\\fix",
-				.name = L"fix", .branch = L"fix" },
-		},
-		.currentIndex = 0,
-		.selectedIndex = 0,
-	};
+	return AgentWorkspacesProjectionResult(std::vector<AgentWorktreeRow>{
+		{ .path = L"C:\\repo", .identity = L"c:\\repo", .name = L"sakura-editor-next",
+			.branch = L"main", .windowState = EAgentWorktreeWindowState::ThisWindow },
+		{ .path = L"C:\\worktrees\\feature", .identity = L"c:\\worktrees\\feature",
+			.name = L"feature", .branch = L"feature", .locked = restrictLinked },
+		{ .path = L"C:\\worktrees\\fix", .identity = L"c:\\worktrees\\fix",
+			.name = L"fix", .branch = L"fix", .prunable = restrictLinked },
+	});
 }
 
 class ScriptedBranchRunner final : public workbench::worktree::IGitWorktreeListRunner {
@@ -140,11 +149,10 @@ public:
 			std::atomic<int>& active;
 			~ActiveGuard() { --active; }
 		} guard{ m_active };
-		{
-			std::lock_guard lock(m_mutex);
-			m_calls.push_back(request.repositoryPath);
-		}
+		std::unique_lock lock(m_mutex);
+		m_calls.push_back(request.repositoryPath);
 		if (m_block) {
+			lock.unlock();
 			const auto waited = ::WaitForSingleObject(cancellation, 5000);
 			return { waited == WAIT_OBJECT_0
 				? workbench::worktree::EGitWorktreeCommandStatus::Cancelled
@@ -154,6 +162,10 @@ public:
 		if (found == branches.end()) {
 			return { workbench::worktree::EGitWorktreeCommandStatus::Failed, 128 };
 		}
+		const auto branchName = found->second;
+		const auto extra = linked.find(request.repositoryPath);
+		const auto worktrees = extra == linked.end() ? LinkedWorktrees{} : extra->second;
+		lock.unlock();
 		std::string path;
 		path.reserve(request.repositoryPath.size());
 		for (const wchar_t character : request.repositoryPath) {
@@ -166,42 +178,51 @@ public:
 		output.push_back('\0');
 		output += "HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 		output.push_back('\0');
-		output += "branch refs/heads/" + found->second;
+		output += "branch refs/heads/" + branchName;
 		output.push_back('\0');
 		output.push_back('\0');
-		if (const auto extra = linked.find(request.repositoryPath); extra != linked.end()) {
-			for (const auto& [linkedPath, branch] : extra->second) {
-				output += "worktree " + linkedPath;
-				output.push_back('\0');
-				output += "HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-				output.push_back('\0');
-				output += "branch refs/heads/" + branch;
-				output.push_back('\0');
-				output.push_back('\0');
-			}
+		for (const auto& [linkedPath, branch] : worktrees) {
+			output += "worktree " + linkedPath;
+			output.push_back('\0');
+			output += "HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+			output.push_back('\0');
+			output += "branch refs/heads/" + branch;
+			output.push_back('\0');
+			output.push_back('\0');
 		}
-		workbench::worktree::GitWorktreeCommandResult result;
-		result.status = workbench::worktree::EGitWorktreeCommandStatus::Succeeded;
-		result.exitCode = 0;
-		result.standardOutput.assign(output.begin(), output.end());
-		return result;
+		return { workbench::worktree::EGitWorktreeCommandStatus::Succeeded, 0,
+			std::vector<std::uint8_t>(output.begin(), output.end()) };
 	}
 
-	void Block() noexcept { m_block = true; }
+	void ConfigureBranch(std::wstring root, std::string branch)
+	{
+		std::lock_guard lock(m_mutex);
+		branches.emplace(std::move(root), std::move(branch));
+	}
+	void Link(std::wstring root, std::string path, std::string branch)
+	{
+		std::lock_guard lock(m_mutex);
+		linked[std::move(root)].emplace_back(std::move(path), std::move(branch));
+	}
+	void Block()
+	{
+		std::lock_guard lock(m_mutex);
+		m_block = true;
+	}
 	[[nodiscard]] int Active() const noexcept { return m_active.load(); }
 	[[nodiscard]] int MaximumActive() const noexcept { return m_maxActive.load(); }
-	[[nodiscard]] std::vector<std::wstring> Calls() const
+	[[nodiscard]] std::vector<std::wstring> Calls()
 	{
 		std::lock_guard lock(m_mutex);
 		return m_calls;
 	}
 
+private:
 	std::map<std::wstring, std::string> branches;
 	//! Linked worktrees listed after a repository's own, as ASCII path and branch.
-	std::map<std::wstring, std::vector<std::pair<std::string, std::string>>> linked;
-
-private:
-	mutable std::mutex m_mutex;
+	using LinkedWorktrees = std::vector<std::pair<std::string, std::string>>;
+	std::map<std::wstring, LinkedWorktrees> linked{};
+	std::mutex m_mutex;
 	std::vector<std::wstring> m_calls;
 	std::atomic<int> m_active{};
 	std::atomic<int> m_maxActive{};
@@ -211,32 +232,48 @@ private:
 class TemporaryProjectRoots final {
 public:
 	TemporaryProjectRoots()
+		: base(ReserveDirectory()), current(base / L"current"), other(base / L"other")
 	{
-		base = std::filesystem::temp_directory_path()
-			/ (L"sakura-project-branches-" + std::to_wstring(::GetCurrentProcessId())
-				+ L"-" + std::to_wstring(::GetTickCount64()));
-		current = base / L"current";
-		other = base / L"other";
-		std::filesystem::create_directories(current);
-		std::filesystem::create_directories(other);
+		std::error_code error;
+		if (!std::filesystem::create_directory(current, error)
+			|| !std::filesystem::create_directory(other, error)) {
+			std::filesystem::remove_all(base, error);
+			throw std::runtime_error("Failed to create project root fixtures");
+		}
 	}
+
+	TemporaryProjectRoots(const TemporaryProjectRoots&) = delete;
+	TemporaryProjectRoots& operator=(const TemporaryProjectRoots&) = delete;
 
 	~TemporaryProjectRoots()
 	{
 		std::error_code error;
 		std::filesystem::remove_all(base, error);
+		EXPECT_FALSE(error);
 	}
 
-	std::filesystem::path base;
-	std::filesystem::path current;
-	std::filesystem::path other;
+	const std::filesystem::path base;
+	const std::filesystem::path current;
+	const std::filesystem::path other;
+
+private:
+	static std::filesystem::path ReserveDirectory()
+	{
+		const auto directory = std::filesystem::temp_directory_path();
+		const auto prefix = L"sakura-project-branches-" + std::to_wstring(::GetCurrentProcessId())
+			+ L"-" + std::to_wstring(::GetTickCount64()) + L"-";
+		for (int attempt = 0; attempt < 16; ++attempt) {
+			auto candidate = directory / (prefix + std::to_wstring(attempt));
+			if (std::filesystem::create_directory(candidate)) return candidate;
+		}
+		throw std::runtime_error("Cannot reserve a unique project test directory");
+	}
 };
 
 ProjectGitDiscoveryFactory DiscoveryFactory(const std::shared_ptr<ScriptedBranchRunner>& runner)
 {
 	return [runner] {
-		workbench::worktree::GitWorktreeDiscoveryLimits limits;
-		limits.retry.maximumAttempts = 1;
+		const workbench::worktree::GitWorktreeDiscoveryLimits limits{ .retry = { .maximumAttempts = 1 } };
 		return std::make_unique<workbench::worktree::GitWorktreeDiscoverySource>(
 			runner, std::make_shared<workbench::worktree::SystemGitWorktreeRetryJitterSource>(),
 			limits);
@@ -244,22 +281,22 @@ ProjectGitDiscoveryFactory DiscoveryFactory(const std::shared_ptr<ScriptedBranch
 }
 
 //! The tooltip control of this thread whose one tool is the whole list window.
-HWND FindListTooltip(const HWND list)
+cxx::WindowMessage::Handle FindListTooltip(const cxx::WindowMessage::Handle list)
 {
 	struct Search final {
-		HWND list;
-		HWND found;
+		const cxx::WindowMessage::Handle list;
+		cxx::WindowMessage::Handle found{};
 	} search{ list, nullptr };
-	(void)::EnumThreadWindows(::GetCurrentThreadId(), [](HWND window, LPARAM data) -> BOOL {
+	(void)::EnumThreadWindows(::GetCurrentThreadId(), [](cxx::WindowMessage::Handle window, cxx::WindowMessage::Long data) -> BOOL {
 		auto& state = *reinterpret_cast<Search*>(data);
 		wchar_t className[64]{};
 		if (::GetClassNameW(window, className, static_cast<int>(std::size(className))) == 0
 			|| std::wstring_view(className) != TOOLTIPS_CLASSW) return TRUE;
-		const auto count = static_cast<UINT>(::SendMessageW(window, TTM_GETTOOLCOUNT, 0, 0));
+		const auto count = static_cast<UINT>(cxx::WindowMessage::Send(window, TTM_GETTOOLCOUNT, 0, 0));
 		for (UINT index = 0; index < count; ++index) {
 			TOOLINFOW tool{};
 			tool.cbSize = sizeof(tool);
-			if (::SendMessageW(window, TTM_ENUMTOOLSW, index, reinterpret_cast<LPARAM>(&tool)) != FALSE
+			if (cxx::WindowMessage::Send(window, TTM_ENUMTOOLSW, index, cxx::WindowMessage::ToLong(&tool)) != FALSE
 				&& (tool.uFlags & TTF_IDISHWND) != 0
 				&& tool.uId == reinterpret_cast<UINT_PTR>(state.list)) {
 				state.found = window;
@@ -267,11 +304,11 @@ HWND FindListTooltip(const HWND list)
 			}
 		}
 		return TRUE;
-	}, reinterpret_cast<LPARAM>(&search));
+	}, cxx::WindowMessage::ToLong(&search));
 	return search.found;
 }
 
-std::wstring ListTooltipText(const HWND tooltip, const HWND list)
+std::wstring ListTooltipText(const cxx::WindowMessage::Handle tooltip, const cxx::WindowMessage::Handle list)
 {
 	std::wstring text(1024, L'\0');
 	TOOLINFOW tool{};
@@ -279,25 +316,46 @@ std::wstring ListTooltipText(const HWND tooltip, const HWND list)
 	tool.hwnd = ::GetParent(list);
 	tool.uId = reinterpret_cast<UINT_PTR>(list);
 	tool.lpszText = text.data();
-	(void)::SendMessageW(tooltip, TTM_GETTEXTW, text.size(), reinterpret_cast<LPARAM>(&tool));
+	(void)cxx::WindowMessage::Send(tooltip, TTM_GETTEXTW, text.size(), cxx::WindowMessage::ToLong(&tool));
 	text.resize(std::wcslen(text.c_str()));
 	return text;
 }
 
-std::vector<std::wstring> ListBoxRows(const HWND list)
+using ProjectHost = cxx::ResourceHolder<&::DestroyWindow>;
+
+[[nodiscard]] ProjectHost CreateProjectHost(int width, int height)
 {
+	return ProjectHost{ ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, width, height,
+		nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr) };
+}
+
+std::vector<std::wstring> ListBoxRows(cxx::WindowMessage::Handle list)
+{
+	if (!list || !::IsWindow(list)) {
+		ADD_FAILURE() << "Projects list is no longer available";
+		return {};
+	}
+	const int count = cxx::WindowMessage::Send<int>(list, LB_GETCOUNT);
+	if (count < 0) {
+		ADD_FAILURE() << "Cannot read Projects list size";
+		return {};
+	}
 	std::vector<std::wstring> result;
-	const auto count = static_cast<int>(::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	result.reserve(static_cast<std::size_t>(count));
 	for (int index = 0; index < count; ++index) {
-		const auto length = static_cast<int>(::SendMessageW(list, LB_GETTEXTLEN, index, 0));
-		if (length < 0) continue;
-		std::wstring text(static_cast<std::size_t>(length) + 1U, L'\0');
-		const auto copied = static_cast<int>(::SendMessageW(list, LB_GETTEXT,
-			index, reinterpret_cast<LPARAM>(text.data())));
-		if (copied >= 0) {
-			text.resize(static_cast<std::size_t>(copied));
-			result.push_back(std::move(text));
+		const int length = cxx::WindowMessage::Send<int>(list, LB_GETTEXTLEN, index);
+		if (length < 0) {
+			ADD_FAILURE() << "Cannot read Projects row length at " << index;
+			return {};
 		}
+		std::wstring text(static_cast<std::size_t>(length) + 1U, L'\0');
+		const int copied = cxx::WindowMessage::Send<int>(list, LB_GETTEXT, index, text.data());
+		if (copied < 0 || copied > length) {
+			ADD_FAILURE() << "Cannot read Projects row at " << index;
+			return {};
+		}
+		text.resize(static_cast<std::size_t>(copied));
+		result.push_back(std::move(text));
 	}
 	return result;
 }
@@ -317,55 +375,97 @@ TEST(ProjectCatalogService, PersistsStableEntriesSeparatelyFromRecentHistory)
 
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(1U, snapshot.size());
-	ASSERT_TRUE(snapshot[0].label.has_value());
-	EXPECT_EQ(L"Renamed", *snapshot[0].label);
-	ASSERT_EQ(2U, script->saved.size());
-	EXPECT_NE(std::string::npos, script->saved.back().find("Renamed"));
+	ASSERT_TRUE(snapshot[0].Label().has_value());
+	EXPECT_EQ(L"Renamed", *snapshot[0].Label());
+	ASSERT_EQ(2U, script->Saved().size());
+	EXPECT_NE(std::string::npos, script->Saved().back().find("Renamed"));
 }
 
 TEST(ProjectCatalogService, RemoteBindingsMigrateLocalEntriesAndPreserveExactTargetsAndOrder)
 {
 	auto store = std::make_unique<ScriptedProjectStore>();
 	auto* script = store.get();
-	script->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///C:/Local","label":"Pinned"}]})", {} };
+	script->Supply(R"({"version":1,"entries":[{"kind":"folder","uri":"file:///C:/Local","label":"Pinned"}]})");
 	CProjectCatalogService service(std::move(store));
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
 	const auto alice = RemoteProject();
 	const auto bob = RemoteProject(L"DevBox", L"/home/dev/App", L"bob");
 	const auto distro = RemoteProject(L"Ubuntu", L"/home/dev/App", L"alice", remote::RemoteKind::Wsl);
-	auto workspace = RemoteProject(L"DevBox", L"/home/dev/Team.code-workspace");
-	workspace.kind = EProjectKind::Workspace;
+	const auto target = RemoteProject(L"DevBox", L"/home/dev/Team.code-workspace");
+	const ProjectEntry workspace{ EProjectKind::Workspace, target.Uri(), target.Label(), target.RemoteIdentity() };
 	const std::vector<ProjectEntry> remotes{ alice, bob, RemoteProject(L"devbox"),
 		RemoteProject(L"DevBox", L"/home/dev/app"), distro, workspace };
 	for (const auto& entry : remotes) {
 		ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.RecordSuccessfulOpen(entry).outcome);
 	}
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.RecordSuccessfulOpen(alice).outcome);
-	ASSERT_FALSE(script->saved.empty());
-	const auto& payload = script->saved.back();
+	ASSERT_FALSE(script->Saved().empty());
+	const auto& payload = script->Saved().back();
 	EXPECT_NE(std::string::npos, payload.find("\"version\":2"));
 	for (const auto key : { "password", "sessionId", "token", "privateKey", "target", "options" }) {
 		EXPECT_EQ(std::string::npos, payload.find(key));
 	}
-	script->load = { EProjectCatalogStoreLoadStatus::Succeeded, payload, {} };
+	script->Supply(payload);
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
 	const auto loaded = service.Snapshot();
 	ASSERT_EQ(remotes.size() + 1, loaded.size());
-	EXPECT_EQ(L"Pinned", loaded.front().label);
+	EXPECT_EQ(L"Pinned", loaded.front().Label());
 	for (std::size_t i = 0; i < remotes.size(); ++i) {
-		EXPECT_EQ(remotes[i].kind, loaded[i + 1].kind);
-		EXPECT_EQ(remotes[i].remoteIdentity, loaded[i + 1].remoteIdentity);
-		EXPECT_EQ(remotes[i].uri.ToString(), loaded[i + 1].uri.ToString());
+		EXPECT_EQ(remotes[i].Kind(), loaded[i + 1].Kind());
+		EXPECT_EQ(remotes[i].RemoteIdentity(), loaded[i + 1].RemoteIdentity());
+		EXPECT_EQ(remotes[i].Uri().ToString(), loaded[i + 1].Uri().ToString());
 	}
 	EXPECT_NE(ProjectComparisonKey(alice), ProjectComparisonKey(bob));
 	EXPECT_NE(ProjectComparisonKey(alice), ProjectComparisonKey(remotes[2]));
-	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Remove(alice.uri).outcome);
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Remove(alice.Uri()).outcome);
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Move(bob, alice).outcome);
-	EXPECT_EQ(bob.remoteIdentity, service.Snapshot()[1].remoteIdentity);
+	EXPECT_EQ(bob.RemoteIdentity(), service.Snapshot()[1].RemoteIdentity());
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Remove(alice).outcome);
 	EXPECT_EQ(remotes.size(), service.Snapshot().size());
-	EXPECT_EQ(bob.remoteIdentity, service.Snapshot()[1].remoteIdentity);
+	EXPECT_EQ(bob.RemoteIdentity(), service.Snapshot()[1].RemoteIdentity());
+}
+
+TEST(ProjectCatalogService, ChildResolvesOnlyOneUnmodifiedRegistrationFromItsOwnProfile)
+{
+	const auto first = RemoteProject();
+	const auto second = RemoteProject(L"DevBox", L"/home/dev/app");
+	const auto local = ProjectFolder(L"C:\\local");
+	const auto distro = RemoteProject(L"Ubuntu", L"/home/dev/App", L"alice", remote::RemoteKind::Wsl);
+	const std::vector<ProjectEntry> registered{ local, second, first, distro };
+	for (const auto& project : { first, second, distro }) {
+		const auto evidence = CProjectCatalogService::RemoteLaunchEvidence(project);
+		ASSERT_TRUE(evidence);
+		EXPECT_EQ(project.RemoteIdentity(), CProjectCatalogService::ResolveRemoteLaunch(registered, *evidence));
+		EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch({}, *evidence));
+		EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch({ project, project }, *evidence));
+		EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch(registered, *evidence + " "));
+	}
+	EXPECT_FALSE(CProjectCatalogService::RemoteLaunchEvidence(local));
+	EXPECT_FALSE(CProjectCatalogService::RemoteLaunchEvidence({ first.Kind(), first.Uri(), first.Label() }));
+	EXPECT_FALSE(CProjectCatalogService::RemoteLaunchEvidence(
+		{ EProjectKind::Workspace, first.Uri(), first.Label(), first.RemoteIdentity() }));
+	EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch(registered, ""));
+	EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch(registered, "{"));
+}
+
+TEST(ProjectCatalogService, ChildRejectsStaleRemoteEvidenceAfterAccountOrRootChanges)
+{
+	const auto first = RemoteProject();
+	const auto evidence = CProjectCatalogService::RemoteLaunchEvidence(first);
+	ASSERT_TRUE(evidence);
+	for (const auto& other : { RemoteProject(L"devbox"), RemoteProject(L"DevBox", L"/home/dev/app"),
+			RemoteProject(L"DevBox", L"/home/dev/App", L"bob") }) {
+		EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch({ other }, *evidence));
+	}
+	auto identity = *first.RemoteIdentity();
+	++identity.device;
+	const ProjectEntry rebound{ first.Kind(), first.Uri(), first.Label(), identity };
+	EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch({ rebound }, *evidence));
+	EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch({ first, rebound }, *evidence));
+	identity = *first.RemoteIdentity();
+	identity.machineId.assign(64, L'b');
+	EXPECT_FALSE(CProjectCatalogService::ResolveRemoteLaunch(
+		{ { first.Kind(), first.Uri(), first.Label(), identity } }, *evidence));
 }
 
 TEST(ProjectCatalogService, RemoteRebindingAndDamagedEvidenceNeverReplaceAcceptedProjects)
@@ -376,35 +476,38 @@ TEST(ProjectCatalogService, RemoteRebindingAndDamagedEvidenceNeverReplaceAccepte
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
 	const auto original = RemoteProject();
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.RecordSuccessfulOpen(original).outcome);
-	auto replaced = original;
-	++replaced.remoteIdentity->device;
+	ASSERT_TRUE(original.RemoteIdentity());
+	const auto withBinding = [&](remote::RemoteProjectIdentity identity) {
+		return ProjectEntry{ original.Kind(), original.Uri(), original.Label(), std::move(identity) };
+	};
+	auto changed = *original.RemoteIdentity();
+	++changed.device;
+	const auto replaced = withBinding(changed);
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Remove(replaced).outcome);
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Move(replaced, std::nullopt).outcome);
-	replaced = original;
-	replaced.remoteIdentity->machineId.assign(64, L'b');
-	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
-	replaced = original;
-	replaced.remoteIdentity->options.target = L"redirect";
-	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
-	replaced = original;
-	replaced.remoteIdentity.reset();
-	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
-	replaced = original;
-	replaced.uri = FileUri(L"C:\\local");
-	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
-	ASSERT_EQ(1U, script->saved.size());
-	auto corrupt = script->saved.front();
+	changed = *original.RemoteIdentity();
+	changed.machineId.assign(64, L'b');
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(withBinding(changed)).outcome);
+	changed = *original.RemoteIdentity();
+	changed.options.target = L"redirect";
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(withBinding(changed)).outcome);
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(
+		{ original.Kind(), original.Uri(), original.Label() }).outcome);
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(
+		{ original.Kind(), FileUri(L"C:\\local"), original.Label(), original.RemoteIdentity() }).outcome);
+	ASSERT_EQ(1U, script->Saved().size());
+	auto corrupt = script->Saved().front();
 	const auto start = corrupt.find("\"binding\":{");
 	ASSERT_NE(std::string::npos, start);
 	corrupt.insert(start + std::string_view("\"binding\":{").size(), "\"unknown\":0,");
-	script->load = { EProjectCatalogStoreLoadStatus::Succeeded, corrupt, {} };
+	script->Supply(corrupt);
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Load().outcome);
 	EXPECT_EQ(EProjectCatalogState::Unavailable, service.State());
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(ProjectFolder(L"C:\\ok")).outcome);
-	EXPECT_EQ(1U, script->saved.size());
+	EXPECT_EQ(1U, script->Saved().size());
 	ASSERT_EQ(1U, service.Snapshot().size());
-	EXPECT_EQ(original.remoteIdentity, service.Snapshot().front().remoteIdentity);
+	EXPECT_EQ(original.RemoteIdentity(), service.Snapshot().front().RemoteIdentity());
 }
 
 TEST(ProjectsModel, RemoteRowsRequireALiveMatchingBindingAndNeverDisplayLocalWorktrees)
@@ -414,18 +517,19 @@ TEST(ProjectsModel, RemoteRowsRequireALiveMatchingBindingAndNeverDisplayLocalWor
 		RemoteProject(L"Ubuntu", L"/", L"alice", remote::RemoteKind::Wsl) };
 	const auto localWorktrees = Worktrees();
 	const auto offline = ProjectProjects(entries, {}, &localWorktrees, true);
-	ASSERT_EQ(3U, offline.rows.size());
+	ASSERT_EQ(3U, offline.Rows().size());
 	EXPECT_FALSE(offline.currentProjectIndex);
-	EXPECT_EQ(L"App \u2014 SSH: DevBox (alice)", offline.rows[0].label);
-	EXPECT_EQ(L"/ \u2014 WSL: Ubuntu (alice)", offline.rows[2].label);
-	EXPECT_EQ(L"Disconnected", offline.rows[0].trailing);
+	EXPECT_EQ(L"App \u2014 SSH: DevBox (alice)", offline.Rows()[0].label);
+	EXPECT_EQ(L"/ \u2014 WSL: Ubuntu (alice)", offline.Rows()[2].label);
+	EXPECT_EQ(L"Disconnected", offline.Rows()[0].trailing);
 	const auto active = ProjectProjects(entries, {}, &localWorktrees, true, {}, {}, {}, {}, {}, {}, {},
-		entries[1].remoteIdentity);
-	ASSERT_EQ(3U, active.rows.size());
+		entries[1].RemoteIdentity());
+	ASSERT_EQ(3U, active.Rows().size());
 	EXPECT_EQ(1U, active.currentProjectIndex);
-	EXPECT_EQ(L"Disconnected", active.rows[0].trailing);
-	EXPECT_TRUE(active.rows[1].trailing.empty());
-	auto changed = entries[1].remoteIdentity;
+	EXPECT_EQ(L"Disconnected", active.Rows()[0].trailing);
+	EXPECT_TRUE(active.Rows()[1].trailing.empty());
+	auto changed = entries[1].RemoteIdentity();
+	ASSERT_TRUE(changed);
 	++changed->uid;
 	EXPECT_FALSE(CurrentProjectIndex(entries, {}, changed));
 }
@@ -441,18 +545,18 @@ TEST(ProjectCatalogService, RemovesOnlyTheSavedProjectAndTreatsARepeatAsIdempote
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded,
 		service.RecordSuccessfulOpen(ProjectFolder(L"D:\\other")).outcome);
 
-	const auto savesBeforeRemove = script->saved.size();
+	const auto savesBeforeRemove = script->Saved().size();
 	EXPECT_EQ(EProjectCatalogOutcome::Succeeded,
 		service.Remove(FileUri(L"c:\\repo")).outcome);
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(1U, snapshot.size());
 	EXPECT_TRUE(platform::uri::UriIdentityService::IsEqual(
-		FileUri(L"D:\\other"), snapshot[0].uri));
-	EXPECT_EQ(savesBeforeRemove + 1U, script->saved.size());
+		FileUri(L"D:\\other"), snapshot[0].Uri()));
+	EXPECT_EQ(savesBeforeRemove + 1U, script->Saved().size());
 
 	EXPECT_EQ(EProjectCatalogOutcome::Succeeded,
 		service.Remove(FileUri(L"C:\\repo")).outcome);
-	EXPECT_EQ(savesBeforeRemove + 1U, script->saved.size());
+	EXPECT_EQ(savesBeforeRemove + 1U, script->Saved().size());
 }
 
 TEST(ProjectCatalogService, FailedRemovePreservesTheAcceptedCatalogSnapshot)
@@ -463,7 +567,7 @@ TEST(ProjectCatalogService, FailedRemovePreservesTheAcceptedCatalogSnapshot)
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded,
 		service.RecordSuccessfulOpen(ProjectFolder(L"C:\\repo")).outcome);
-	script->saves.push_back({ EProjectCatalogStoreSaveStatus::Failed, "injected failure" });
+	script->QueueSave({ EProjectCatalogStoreSaveStatus::Failed, "injected failure" });
 
 	const auto removed = service.Remove(FileUri(L"C:\\repo"));
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, removed.outcome);
@@ -471,7 +575,7 @@ TEST(ProjectCatalogService, FailedRemovePreservesTheAcceptedCatalogSnapshot)
 	const auto snapshot = service.Snapshot();
 	ASSERT_EQ(1U, snapshot.size());
 	EXPECT_TRUE(platform::uri::UriIdentityService::IsEqual(
-		FileUri(L"C:\\repo"), snapshot[0].uri));
+		FileUri(L"C:\\repo"), snapshot[0].Uri()));
 }
 
 // #416: the pure reorder is addressed by identity, and a move downwards
@@ -483,12 +587,14 @@ TEST(ProjectCatalogService, MoveProjectEntryReordersByIdentity)
 	};
 	const auto names = [](const ProjectMoveResult& result) {
 		std::vector<std::wstring> paths;
-		for (const auto& entry : result.entries) paths.push_back(entry.uri.ToString());
+		std::ranges::transform(result.entries, std::back_inserter(paths),
+			[](const auto& entry) { return entry.Uri().ToString(); });
 		return paths;
 	};
 	const auto order = [&entries](std::initializer_list<std::size_t> indices) {
 		std::vector<std::wstring> paths;
-		for (const auto index : indices) paths.push_back(entries[index].uri.ToString());
+		std::ranges::transform(indices, std::back_inserter(paths),
+			[&entries](const auto& index) { return entries[index].Uri().ToString(); });
 		return paths;
 	};
 	const auto upward = MoveProjectEntry(entries, FileUri(L"C:\\c"), FileUri(L"C:\\a"));
@@ -532,15 +638,15 @@ std::string CatalogPayload(std::initializer_list<const wchar_t*> paths)
 		EXPECT_EQ(EProjectCatalogOutcome::Succeeded,
 			writer.RecordSuccessfulOpen(ProjectFolder(path)).outcome);
 	}
-	return script->saved.empty() ? std::string{} : script->saved.back();
+	return script->Saved().empty() ? std::string{} : script->Saved().back();
 }
 
 std::vector<std::wstring> CatalogOrder(const std::vector<ProjectEntry>& entries)
 {
 	std::vector<std::wstring> paths;
 	for (const auto& entry : entries) {
-		const auto path = entry.uri.ToWindowsPath();
-		paths.push_back(path.value ? *path.value : entry.uri.ToString());
+		const auto path = entry.Uri().ToWindowsPath();
+		paths.push_back(path.Value() ? *path.Value() : entry.Uri().ToString());
 	}
 	return paths;
 }
@@ -551,8 +657,7 @@ TEST(ProjectCatalogService, MoveChangesTheOrderAndTheOrderSurvivesASaveAndALoad)
 {
 	auto store = std::make_unique<ScriptedProjectStore>();
 	auto* script = store.get();
-	store->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-		CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c" }), {} };
+	store->Supply(CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c" }));
 	CProjectCatalogService service(std::move(store));
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
 
@@ -560,10 +665,10 @@ TEST(ProjectCatalogService, MoveChangesTheOrderAndTheOrderSurvivesASaveAndALoad)
 		service.Move(FileUri(L"C:\\c"), FileUri(L"C:\\a")).outcome);
 	const std::vector<std::wstring> moved{ L"C:\\c", L"C:\\a", L"C:\\b" };
 	EXPECT_EQ(moved, CatalogOrder(service.Snapshot()));
-	ASSERT_EQ(1U, script->saved.size());
+	ASSERT_EQ(1U, script->Saved().size());
 
 	auto reader = std::make_unique<ScriptedProjectStore>();
-	reader->load = { EProjectCatalogStoreLoadStatus::Succeeded, script->saved.back(), {} };
+	reader->Supply(script->Saved().back());
 	CProjectCatalogService reloaded(std::move(reader));
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, reloaded.Load().outcome);
 	EXPECT_EQ(moved, CatalogOrder(reloaded.Snapshot()));
@@ -577,8 +682,7 @@ TEST(ProjectCatalogService, MoveThatChangesNothingOrNamesAnUnknownProjectPerform
 {
 	auto store = std::make_unique<ScriptedProjectStore>();
 	auto* script = store.get();
-	store->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-		CatalogPayload({ L"C:\\a", L"C:\\b" }), {} };
+	store->Supply(CatalogPayload({ L"C:\\a", L"C:\\b" }));
 	CProjectCatalogService service(std::move(store));
 	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
 
@@ -590,7 +694,7 @@ TEST(ProjectCatalogService, MoveThatChangesNothingOrNamesAnUnknownProjectPerform
 		service.Move(FileUri(L"C:\\z"), std::nullopt).outcome);
 	EXPECT_EQ(EProjectCatalogOutcome::Failed,
 		service.Move(FileUri(L"C:\\b"), FileUri(L"C:\\z")).outcome);
-	EXPECT_TRUE(script->saved.empty());
+	EXPECT_TRUE(script->Saved().empty());
 	const std::vector<std::wstring> unchanged{ L"C:\\a", L"C:\\b" };
 	EXPECT_EQ(unchanged, CatalogOrder(service.Snapshot()));
 
@@ -605,17 +709,16 @@ TEST(ProjectCatalogService, MoveConflictReloadsAndAppliesOnceOrFailsClosed)
 		// Another window added D meanwhile; "C before A" still means the same.
 		auto store = std::make_unique<ScriptedProjectStore>();
 		auto* script = store.get();
-		store->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-			CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c" }), {} };
+		store->Supply(CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c" }));
 		CProjectCatalogService service(std::move(store));
 		ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
-		script->load.payload = CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c", L"C:\\d" });
-		script->saves.push_back({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
+		script->Supply(CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c", L"C:\\d" }));
+		script->QueueSave({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
 
 		EXPECT_EQ(EProjectCatalogOutcome::Succeeded,
 			service.Move(FileUri(L"C:\\c"), FileUri(L"C:\\a")).outcome);
-		EXPECT_EQ(2, script->loads);
-		ASSERT_EQ(2U, script->saved.size());
+		EXPECT_EQ(2, script->Loads());
+		ASSERT_EQ(2U, script->Saved().size());
 		const std::vector<std::wstring> expected{ L"C:\\c", L"C:\\a", L"C:\\b", L"C:\\d" };
 		EXPECT_EQ(expected, CatalogOrder(service.Snapshot()));
 	}
@@ -623,17 +726,16 @@ TEST(ProjectCatalogService, MoveConflictReloadsAndAppliesOnceOrFailsClosed)
 		// The reload no longer holds C: the move fails and writes nothing more.
 		auto store = std::make_unique<ScriptedProjectStore>();
 		auto* script = store.get();
-		store->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-			CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c" }), {} };
+		store->Supply(CatalogPayload({ L"C:\\a", L"C:\\b", L"C:\\c" }));
 		CProjectCatalogService service(std::move(store));
 		ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
-		script->load.payload = CatalogPayload({ L"C:\\a", L"C:\\b" });
-		script->saves.push_back({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
+		script->Supply(CatalogPayload({ L"C:\\a", L"C:\\b" }));
+		script->QueueSave({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
 
 		EXPECT_EQ(EProjectCatalogOutcome::Failed,
 			service.Move(FileUri(L"C:\\c"), FileUri(L"C:\\a")).outcome);
-		EXPECT_EQ(2, script->loads);
-		EXPECT_EQ(1U, script->saved.size());
+		EXPECT_EQ(2, script->Loads());
+		EXPECT_EQ(1U, script->Saved().size());
 		const std::vector<std::wstring> reloaded{ L"C:\\a", L"C:\\b" };
 		EXPECT_EQ(reloaded, CatalogOrder(service.Snapshot()));
 	}
@@ -641,15 +743,14 @@ TEST(ProjectCatalogService, MoveConflictReloadsAndAppliesOnceOrFailsClosed)
 		// A second Conflict after the reload is terminal; no third attempt.
 		auto store = std::make_unique<ScriptedProjectStore>();
 		auto* script = store.get();
-		store->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-			CatalogPayload({ L"C:\\a", L"C:\\b" }), {} };
+		store->Supply(CatalogPayload({ L"C:\\a", L"C:\\b" }));
 		CProjectCatalogService service(std::move(store));
 		ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
-		script->saves.push_back({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
-		script->saves.push_back({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
+		script->QueueSave({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
+		script->QueueSave({ EProjectCatalogStoreSaveStatus::Conflict, "stale revision" });
 		EXPECT_EQ(EProjectCatalogOutcome::Failed,
 			service.Move(FileUri(L"C:\\b"), FileUri(L"C:\\a")).outcome);
-		EXPECT_EQ(2U, script->saved.size());
+		EXPECT_EQ(2U, script->Saved().size());
 		const std::vector<std::wstring> unchanged{ L"C:\\a", L"C:\\b" };
 		EXPECT_EQ(unchanged, CatalogOrder(service.Snapshot()));
 	}
@@ -659,8 +760,7 @@ TEST(ProjectCatalogService, CorruptEntriesFailClosedWithoutReplacingAcceptedStat
 {
 	auto store = std::make_unique<ScriptedProjectStore>();
 	auto* script = store.get();
-	store->load = { EProjectCatalogStoreLoadStatus::Succeeded,
-		R"({"version":1,"entries":[{"kind":"bad","uri":"file:///C:/repo"}]})", {} };
+	store->Supply(R"({"version":1,"entries":[{"kind":"bad","uri":"file:///C:/repo"}]})");
 	CProjectCatalogService service(std::move(store));
 
 	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Load().outcome);
@@ -668,17 +768,14 @@ TEST(ProjectCatalogService, CorruptEntriesFailClosedWithoutReplacingAcceptedStat
 	EXPECT_TRUE(service.Snapshot().empty());
 	EXPECT_EQ(EProjectCatalogOutcome::Failed,
 		service.RecordSuccessfulOpen(ProjectFolder(L"C:\\repo")).outcome);
-	EXPECT_TRUE(script->saved.empty());
+	EXPECT_TRUE(script->Saved().empty());
 }
 
 // #416: the drop gaps lie between blocks (a Project row and its child rows).
 TEST(ProjectsModel, DropGapHitTestUsesBlocksAndTheNearestGap)
 {
 	const auto row = [](const EProjectsRowKind kind, const std::size_t project) {
-		ProjectsRow result;
-		result.kind = kind;
-		result.projectIndex = project;
-		return result;
+		return ProjectsRow{ .kind = kind, .projectIndex = project };
 	};
 	// Project 1 is current and expanded: rows 2..5 are its children.
 	const std::vector<ProjectsRow> rows{
@@ -730,7 +827,6 @@ TEST(ProjectsModel, PreferredProjectIndexSelectsThatProjectRow)
 		ProjectFolder(L"C:\\a"), ProjectFolder(L"C:\\b"), ProjectFolder(L"C:\\c"),
 	};
 	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Empty;
 	const auto first = ProjectProjects(projects, workspace, nullptr, false, {},
 		EProjectsRowKind::Project);
 	ASSERT_TRUE(first.selectedRowIndex.has_value());
@@ -747,33 +843,32 @@ TEST(ProjectsModel, GroupsCurrentCheckoutAndCollapsesTheRemainingWorktrees)
 		ProjectFolder(L"C:\\repo", L"sakura-editor-next"),
 		ProjectFolder(L"D:\\other", L"other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	auto worktrees = Worktrees();
 
 	const auto collapsed = ProjectProjects(projects, workspace, &worktrees, false);
-	ASSERT_EQ(4U, collapsed.rows.size());
-	EXPECT_EQ(EProjectsRowKind::Project, collapsed.rows[0].kind);
-	EXPECT_TRUE(collapsed.rows[0].currentProject);
-	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, collapsed.rows[1].kind);
-	EXPECT_TRUE(collapsed.rows[1].primaryWorktree);
-	EXPECT_EQ(L"main", collapsed.rows[1].label);
-	EXPECT_TRUE(collapsed.rows[1].description.empty());
-	EXPECT_EQ(EProjectsRowKind::WorktreesToggle, collapsed.rows[2].kind);
-	EXPECT_EQ(2U, collapsed.rows[2].hiddenWorktreeCount);
+	ASSERT_EQ(4U, collapsed.Rows().size());
+	EXPECT_EQ(EProjectsRowKind::Project, collapsed.Rows()[0].kind);
+	EXPECT_TRUE(collapsed.Rows()[0].currentProject);
+	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, collapsed.Rows()[1].kind);
+	EXPECT_TRUE(collapsed.Rows()[1].primaryWorktree);
+	EXPECT_EQ(L"main", collapsed.Rows()[1].label);
+	EXPECT_TRUE(collapsed.Rows()[1].description.empty());
+	EXPECT_EQ(EProjectsRowKind::WorktreesToggle, collapsed.Rows()[2].kind);
+	EXPECT_EQ(2U, collapsed.Rows()[2].hiddenWorktreeCount);
 	EXPECT_EQ(L"Show linked worktrees, 2 linked worktrees",
-		ProjectsAccessibleLabel(collapsed.rows[2]));
+		ProjectsAccessibleLabel(collapsed.Rows()[2]));
 	EXPECT_NE(std::wstring::npos,
-		ProjectsAccessibleLabel(collapsed.rows[1]).find(L"Primary, This Window"));
-	EXPECT_EQ(EProjectsRowKind::Project, collapsed.rows[3].kind);
+		ProjectsAccessibleLabel(collapsed.Rows()[1]).find(L"Primary, This Window"));
+	EXPECT_EQ(EProjectsRowKind::Project, collapsed.Rows()[3].kind);
 
 	const auto expanded = ProjectProjects(projects, workspace, &worktrees, true);
-	ASSERT_EQ(6U, expanded.rows.size());
-	EXPECT_EQ(EProjectsRowKind::Worktree, expanded.rows[3].kind);
-	EXPECT_EQ(L"feature", expanded.rows[3].label);
-	EXPECT_EQ(EProjectsRowKind::Worktree, expanded.rows[4].kind);
-	EXPECT_EQ(EProjectsRowKind::Project, expanded.rows[5].kind);
+	ASSERT_EQ(6U, expanded.Rows().size());
+	EXPECT_EQ(EProjectsRowKind::Worktree, expanded.Rows()[3].kind);
+	EXPECT_EQ(L"feature", expanded.Rows()[3].label);
+	EXPECT_EQ(EProjectsRowKind::Worktree, expanded.Rows()[4].kind);
+	EXPECT_EQ(EProjectsRowKind::Project, expanded.Rows()[5].kind);
 
 	ProjectsTexts texts;
 	texts.currentFolder = L"Current localized";
@@ -784,42 +879,43 @@ TEST(ProjectsModel, GroupsCurrentCheckoutAndCollapsesTheRemainingWorktrees)
 	texts.thisWindow = L"Window localized";
 	const auto localized = ProjectProjects(projects, workspace, &worktrees, false,
 		{}, std::nullopt, {}, texts);
-	EXPECT_EQ(L"Current localized", localized.rows[0].description);
-	EXPECT_EQ(L"Folder localized", localized.rows[3].description);
-	EXPECT_EQ(L"main", localized.rows[1].label);
-	EXPECT_EQ(L"Show localized, Linked count: 2", ProjectsAccessibleLabel(localized.rows[2], texts));
+	EXPECT_EQ(L"Current localized", localized.Rows()[0].description);
+	EXPECT_EQ(L"Folder localized", localized.Rows()[3].description);
+	EXPECT_EQ(L"main", localized.Rows()[1].label);
+	EXPECT_EQ(L"Show localized, Linked count: 2", ProjectsAccessibleLabel(localized.Rows()[2], texts));
 	EXPECT_EQ(L"main, Primary localized, Window localized",
-		ProjectsAccessibleLabel(localized.rows[1], texts));
+		ProjectsAccessibleLabel(localized.Rows()[1], texts));
 }
 
 TEST(ProjectsModel, SummarizesCommonMixedAndUnavailableProjectBranches)
 {
 	const std::vector<ProjectRepositoryBranchObservation> common{
-		{ .label = L"main", .succeeded = true },
-		{ .label = L"MAIN", .succeeded = true },
+		ProjectRepositoryBranchObservation(L"main"),
+		ProjectRepositoryBranchObservation(L"MAIN"),
 	};
 	const auto commonSummary = SummarizeProjectBranches(common, true);
-	EXPECT_EQ(EProjectBranchSummaryStatus::Ready, commonSummary.status);
-	EXPECT_EQ(L"main", commonSummary.label);
+	EXPECT_EQ(2U, commonSummary.RepositoryCount());
+	EXPECT_EQ(EProjectBranchSummaryStatus::Ready, commonSummary.Status());
+	EXPECT_EQ(L"main", commonSummary.Label());
 
 	const std::vector<ProjectRepositoryBranchObservation> mixed{
-		{ .label = L"main", .succeeded = true },
-		{ .label = L"feature/projects", .succeeded = true },
+		ProjectRepositoryBranchObservation(L"main"),
+		ProjectRepositoryBranchObservation(L"feature/projects"),
 	};
 	const auto mixedSummary = SummarizeProjectBranches(mixed, true);
-	EXPECT_EQ(EProjectBranchSummaryStatus::Mixed, mixedSummary.status);
-	EXPECT_EQ(L"2 branches", mixedSummary.label);
+	EXPECT_EQ(EProjectBranchSummaryStatus::Mixed, mixedSummary.Status());
+	EXPECT_EQ(L"2 branches", mixedSummary.Label());
 
 	const std::vector<ProjectRepositoryBranchObservation> unavailable{
-		{ .label = L"main", .succeeded = true },
-		{ .unavailable = true },
+		ProjectRepositoryBranchObservation(L"main"),
+		ProjectRepositoryBranchObservation::Unavailable(),
 	};
 	EXPECT_EQ(EProjectBranchSummaryStatus::Unavailable,
-		SummarizeProjectBranches(unavailable, true).status);
+		SummarizeProjectBranches(unavailable, true).Status());
 	EXPECT_EQ(EProjectBranchSummaryStatus::Loading,
-		SummarizeProjectBranches(common, false).status);
+		SummarizeProjectBranches(common, false).Status());
 	EXPECT_EQ(EProjectBranchSummaryStatus::Bounded,
-		SummarizeProjectBranches(common, true, true).status);
+		SummarizeProjectBranches(common, true, true).Status());
 	workbench::agent::AgentWorktreeRow detached{
 		.name = L"checkout", .head = L"abcdef0", .detached = true };
 	EXPECT_EQ(L"Detached @ abcdef0", ProjectWorktreeBranchLabel(detached));
@@ -831,12 +927,12 @@ TEST(ProjectsModel, SummarizesCommonMixedAndUnavailableProjectBranches)
 	texts.branchesFormat = L"Branches: {0}";
 	texts.repositoriesFormat = L"Repositories: {0}+";
 	texts.detached = L"Detached localized";
-	EXPECT_EQ(L"main", SummarizeProjectBranches(common, true, false, texts).label);
-	EXPECT_EQ(L"Branches: 2", SummarizeProjectBranches(mixed, true, false, texts).label);
-	EXPECT_EQ(L"Repositories: 2+", SummarizeProjectBranches(common, true, true, texts).label);
-	EXPECT_EQ(L"Loading localized", SummarizeProjectBranches(common, false, false, texts).label);
-	EXPECT_EQ(L"No repository localized", SummarizeProjectBranches({}, true, false, texts).label);
-	EXPECT_EQ(L"Unavailable localized", SummarizeProjectBranches(unavailable, true, false, texts).label);
+	EXPECT_EQ(L"main", SummarizeProjectBranches(common, true, false, texts).Label());
+	EXPECT_EQ(L"Branches: 2", SummarizeProjectBranches(mixed, true, false, texts).Label());
+	EXPECT_EQ(L"Repositories: 2+", SummarizeProjectBranches(common, true, true, texts).Label());
+	EXPECT_EQ(L"Loading localized", SummarizeProjectBranches(common, false, false, texts).Label());
+	EXPECT_EQ(L"No repository localized", SummarizeProjectBranches({}, true, false, texts).Label());
+	EXPECT_EQ(L"Unavailable localized", SummarizeProjectBranches(unavailable, true, false, texts).Label());
 	EXPECT_EQ(L"Detached localized @ abcdef0", ProjectWorktreeBranchLabel(detached, texts));
 }
 
@@ -849,14 +945,28 @@ TEST(ProjectsModel, PlansCurrentProjectFirstWithCaseInsensitiveDedupeAndBounds)
 	};
 	const auto plan = PlanProjectBranchDiscovery(targets, 2, 3);
 	ASSERT_EQ(3U, plan.requests.size());
-	EXPECT_EQ(L"project-b", plan.requests[0].identity);
-	EXPECT_EQ(L"C:\\B", plan.requests[0].repositoryRoot);
-	EXPECT_EQ(L"project-a", plan.requests[1].identity);
-	EXPECT_EQ(L"C:\\A", plan.requests[1].repositoryRoot);
-	EXPECT_EQ(L"project-b", plan.requests[2].identity);
-	EXPECT_EQ(L"C:\\B2", plan.requests[2].repositoryRoot);
+	EXPECT_EQ(L"project-b", plan.requests[0].Identity());
+	EXPECT_EQ(L"C:\\B", plan.requests[0].RepositoryRoot());
+	EXPECT_EQ(L"project-a", plan.requests[1].Identity());
+	EXPECT_EQ(L"C:\\A", plan.requests[1].RepositoryRoot());
+	EXPECT_EQ(L"project-b", plan.requests[2].Identity());
+	EXPECT_EQ(L"C:\\B2", plan.requests[2].RepositoryRoot());
 	EXPECT_TRUE(plan.truncatedProjects[0]);
 	EXPECT_TRUE(plan.truncatedProjects[1]);
+}
+
+TEST(ProjectsModel, ExhaustedDiscoveryBudgetMarksOnlyProjectsWithRemainingRoots)
+{
+	const std::vector<ProjectBranchDiscoveryTarget> targets{
+		{ .identity = L"empty", .repositoryRoots = {} },
+		{ .identity = L"one", .repositoryRoots = { L"C:\\one", L"C:\\ONE" } },
+		{ .identity = L"two", .repositoryRoots = { L"C:\\two", L"C:\\two-more" }, .currentProject = true },
+	};
+	const auto plan = PlanProjectBranchDiscovery(targets, 1024, 2);
+	ASSERT_EQ(2U, plan.requests.size());
+	EXPECT_EQ(2U, plan.requests[0].ProjectIndex());
+	EXPECT_EQ(1U, plan.requests[1].ProjectIndex());
+	EXPECT_EQ((std::vector<bool>{ false, false, true }), plan.truncatedProjects);
 }
 
 TEST(ProjectsModel, GivesEveryCatalogProjectOneRequestBeforeUsingTheGlobalBudgetForExtras)
@@ -874,11 +984,11 @@ TEST(ProjectsModel, GivesEveryCatalogProjectOneRequestBeforeUsingTheGlobalBudget
 	}
 	const auto plan = PlanProjectBranchDiscovery(targets, 8, kMaximumProjects);
 	ASSERT_EQ(kMaximumProjects, plan.requests.size());
-	EXPECT_EQ(kMaximumProjects - 1U, plan.requests.front().projectIndex);
+	EXPECT_EQ(kMaximumProjects - 1U, plan.requests.front().ProjectIndex());
 	std::vector<bool> scheduled(kMaximumProjects, false);
 	for (const auto& request : plan.requests) {
-		EXPECT_EQ(0U, request.repositoryIndex);
-		scheduled[request.projectIndex] = true;
+		EXPECT_EQ(0U, request.RepositoryIndex());
+		scheduled[request.ProjectIndex()] = true;
 	}
 	EXPECT_TRUE(std::ranges::all_of(scheduled, [](const bool value) { return value; }));
 	EXPECT_TRUE(std::ranges::all_of(plan.truncatedProjects,
@@ -891,22 +1001,21 @@ TEST(ProjectsModel, ExposesBranchSummaryForUnselectedProjectWithoutChangingSelec
 		ProjectFolder(L"C:\\repo", L"Current"),
 		ProjectFolder(L"D:\\other", L"Other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	const std::vector<ProjectBranchSummary> summaries{
-		{ .status = EProjectBranchSummaryStatus::Ready, .label = L"main", .repositoryCount = 1 },
-		{ .status = EProjectBranchSummaryStatus::Ready, .label = L"feature/other", .repositoryCount = 1 },
+		{ EProjectBranchSummaryStatus::Ready, L"main", 1 },
+		{ EProjectBranchSummaryStatus::Ready, L"feature/other", 1 },
 	};
 
 	const auto projection = ProjectProjects(projects, workspace, nullptr, false, summaries);
-	ASSERT_EQ(2U, projection.rows.size());
+	ASSERT_EQ(2U, projection.Rows().size());
 	ASSERT_EQ(0U, projection.currentProjectIndex);
 	ASSERT_EQ(0U, projection.selectedRowIndex);
-	EXPECT_EQ(L"main", projection.rows[0].trailing);
-	EXPECT_EQ(L"feature/other", projection.rows[1].trailing);
+	EXPECT_EQ(L"main", projection.Rows()[0].trailing);
+	EXPECT_EQ(L"feature/other", projection.Rows()[1].trailing);
 	EXPECT_NE(std::wstring::npos,
-		ProjectsAccessibleLabel(projection.rows[1]).find(L"feature/other"));
+		ProjectsAccessibleLabel(projection.Rows()[1]).find(L"feature/other"));
 }
 
 TEST(ProjectsModel, UsesWorkspaceIdentityAndPreservesUnsafeWorktreeStates)
@@ -915,24 +1024,20 @@ TEST(ProjectsModel, UsesWorkspaceIdentityAndPreservesUnsafeWorktreeStates)
 		ProjectFolder(L"C:\\repo", L"folder"),
 		ProjectWorkspace(L"C:\\workspaces\\product.code-workspace", L"product"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Workspace;
-	workspace.workspaceConfigUri = FileUri(L"C:\\workspaces\\product.code-workspace");
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
-	auto worktrees = Worktrees();
-	worktrees.rows[1].locked = true;
-	worktrees.rows[2].prunable = true;
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Workspace,
+		FileUri(L"C:\\workspaces\\product.code-workspace"), { { FileUri(L"C:\\repo"), L"repo" } }, {} };
+	const auto worktrees = Worktrees(true);
 
 	const auto projection = ProjectProjects(projects, workspace, &worktrees, true);
-	ASSERT_EQ(6U, projection.rows.size());
+	ASSERT_EQ(6U, projection.Rows().size());
 	ASSERT_EQ(1U, projection.currentProjectIndex);
-	EXPECT_FALSE(projection.rows[0].currentProject);
-	EXPECT_TRUE(projection.rows[1].currentProject);
-	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, projection.rows[2].kind);
-	EXPECT_FALSE(projection.rows[4].enabled);
+	EXPECT_FALSE(projection.Rows()[0].currentProject);
+	EXPECT_TRUE(projection.Rows()[1].currentProject);
+	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, projection.Rows()[2].kind);
+	EXPECT_FALSE(projection.Rows()[4].enabled);
 	EXPECT_NE(std::wstring::npos,
-		ProjectsAccessibleLabel(projection.rows[4]).find(L"Unavailable"));
-	EXPECT_FALSE(projection.rows[5].enabled);
+		ProjectsAccessibleLabel(projection.Rows()[4]).find(L"Unavailable"));
+	EXPECT_FALSE(projection.Rows()[5].enabled);
 }
 
 TEST(ProjectsModel, AgentRowsSitBetweenCurrentWorktreeAndToggleOnTheCurrentProjectOnly)
@@ -941,9 +1046,8 @@ TEST(ProjectsModel, AgentRowsSitBetweenCurrentWorktreeAndToggleOnTheCurrentProje
 		ProjectFolder(L"C:\\repo", L"sakura-editor-next"),
 		ProjectFolder(L"D:\\other", L"other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	auto worktrees = Worktrees();
 	const std::vector<ProjectAgentEntry> agents{
 		{ .identity = L"terminal-instance:3", .terminalId = 3,
@@ -953,29 +1057,29 @@ TEST(ProjectsModel, AgentRowsSitBetweenCurrentWorktreeAndToggleOnTheCurrentProje
 
 	const auto projection = ProjectProjects(projects, workspace, &worktrees, false,
 		{}, std::nullopt, {}, {}, agents);
-	ASSERT_EQ(6U, projection.rows.size());
-	EXPECT_EQ(EProjectsRowKind::Project, projection.rows[0].kind);
-	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, projection.rows[1].kind);
-	ASSERT_EQ(EProjectsRowKind::Agent, projection.rows[2].kind);
-	ASSERT_TRUE(projection.rows[2].agentIndex.has_value());
-	EXPECT_EQ(0U, *projection.rows[2].agentIndex);
-	EXPECT_EQ(L"Claude Code", projection.rows[2].label);
+	ASSERT_EQ(6U, projection.Rows().size());
+	EXPECT_EQ(EProjectsRowKind::Project, projection.Rows()[0].kind);
+	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, projection.Rows()[1].kind);
+	ASSERT_EQ(EProjectsRowKind::Agent, projection.Rows()[2].kind);
+	ASSERT_TRUE(projection.Rows()[2].agentIndex.has_value());
+	EXPECT_EQ(0U, *projection.Rows()[2].agentIndex);
+	EXPECT_EQ(L"Claude Code", projection.Rows()[2].label);
 	// The row shows the product name only (Herdr's default agent row); the
 	// agent's session name is hover text, not a second visible column.
-	EXPECT_TRUE(projection.rows[2].description.empty());
-	EXPECT_EQ(L"fix login bug", projection.rows[2].tooltip);
-	EXPECT_TRUE(projection.rows[2].currentProject);
-	EXPECT_TRUE(projection.rows[2].enabled);
-	EXPECT_EQ(L"Claude Code", ProjectsAccessibleLabel(projection.rows[2]));
-	ASSERT_EQ(EProjectsRowKind::Agent, projection.rows[3].kind);
-	ASSERT_TRUE(projection.rows[3].agentIndex.has_value());
-	EXPECT_EQ(1U, *projection.rows[3].agentIndex);
-	EXPECT_EQ(L"Devin", projection.rows[3].label);
-	EXPECT_TRUE(projection.rows[3].description.empty());
-	EXPECT_TRUE(projection.rows[3].tooltip.empty());
-	EXPECT_EQ(EProjectsRowKind::WorktreesToggle, projection.rows[4].kind);
-	EXPECT_EQ(EProjectsRowKind::Project, projection.rows[5].kind);
-	EXPECT_FALSE(projection.rows[5].currentProject);
+	EXPECT_TRUE(projection.Rows()[2].description.empty());
+	EXPECT_EQ(L"fix login bug", projection.Rows()[2].tooltip);
+	EXPECT_TRUE(projection.Rows()[2].currentProject);
+	EXPECT_TRUE(projection.Rows()[2].enabled);
+	EXPECT_EQ(L"Claude Code", ProjectsAccessibleLabel(projection.Rows()[2]));
+	ASSERT_EQ(EProjectsRowKind::Agent, projection.Rows()[3].kind);
+	ASSERT_TRUE(projection.Rows()[3].agentIndex.has_value());
+	EXPECT_EQ(1U, *projection.Rows()[3].agentIndex);
+	EXPECT_EQ(L"Devin", projection.Rows()[3].label);
+	EXPECT_TRUE(projection.Rows()[3].description.empty());
+	EXPECT_TRUE(projection.Rows()[3].tooltip.empty());
+	EXPECT_EQ(EProjectsRowKind::WorktreesToggle, projection.Rows()[4].kind);
+	EXPECT_EQ(EProjectsRowKind::Project, projection.Rows()[5].kind);
+	EXPECT_FALSE(projection.Rows()[5].currentProject);
 }
 
 TEST(ProjectsModel, AgentRowsFollowTheProjectWithoutWorktreesAndRequireACurrentProject)
@@ -984,39 +1088,35 @@ TEST(ProjectsModel, AgentRowsFollowTheProjectWithoutWorktreesAndRequireACurrentP
 		ProjectFolder(L"C:\\repo", L"repo"),
 		ProjectFolder(L"D:\\other", L"other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	const std::vector<ProjectAgentEntry> agents{
 		{ .identity = L"terminal-instance:3", .terminalId = 3, .name = L"Claude Code" },
 	};
 
 	const auto projection = ProjectProjects(projects, workspace, nullptr, false,
 		{}, std::nullopt, {}, {}, agents);
-	ASSERT_EQ(3U, projection.rows.size());
-	EXPECT_EQ(EProjectsRowKind::Project, projection.rows[0].kind);
-	EXPECT_EQ(EProjectsRowKind::Agent, projection.rows[1].kind);
-	EXPECT_EQ(0U, projection.rows[1].projectIndex);
-	EXPECT_EQ(EProjectsRowKind::Project, projection.rows[2].kind);
-	EXPECT_EQ(1U, projection.rows[2].projectIndex);
+	ASSERT_EQ(3U, projection.Rows().size());
+	EXPECT_EQ(EProjectsRowKind::Project, projection.Rows()[0].kind);
+	EXPECT_EQ(EProjectsRowKind::Agent, projection.Rows()[1].kind);
+	EXPECT_EQ(0U, projection.Rows()[1].projectIndex);
+	EXPECT_EQ(EProjectsRowKind::Project, projection.Rows()[2].kind);
+	EXPECT_EQ(1U, projection.Rows()[2].projectIndex);
 
 	// A failed/empty worktree projection does not suppress the Agent rows.
-	auto failedWorktrees = Worktrees();
-	failedWorktrees.status = workbench::agent::EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable;
-	failedWorktrees.currentIndex.reset();
-	failedWorktrees.rows.clear();
+	const workbench::agent::AgentWorkspacesProjectionResult failedWorktrees(
+		workbench::agent::EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable);
 	const auto failed = ProjectProjects(projects, workspace, &failedWorktrees, false,
 		{}, std::nullopt, {}, {}, agents);
-	ASSERT_EQ(3U, failed.rows.size());
-	EXPECT_EQ(EProjectsRowKind::Agent, failed.rows[1].kind);
+	ASSERT_EQ(3U, failed.Rows().size());
+	EXPECT_EQ(EProjectsRowKind::Agent, failed.Rows()[1].kind);
 
 	// No current project: agent rows are never emitted.
 	config::WorkspaceContextSnapshot empty;
-	empty.kind = config::EWorkspaceKind::Empty;
 	const auto orphaned = ProjectProjects(projects, empty, nullptr, false,
 		{}, std::nullopt, {}, {}, agents);
-	ASSERT_EQ(2U, orphaned.rows.size());
-	EXPECT_TRUE(std::ranges::none_of(orphaned.rows, [](const auto& row) {
+	ASSERT_EQ(2U, orphaned.Rows().size());
+	EXPECT_TRUE(std::ranges::none_of(orphaned.Rows(), [](const auto& row) {
 		return row.kind == EProjectsRowKind::Agent;
 	}));
 }
@@ -1024,9 +1124,8 @@ TEST(ProjectsModel, AgentRowsFollowTheProjectWithoutWorktreesAndRequireACurrentP
 TEST(ProjectsModel, AgentRowShowsOnlyTheNameAndKeepsTheSessionTitleForHover)
 {
 	const std::vector<ProjectEntry> projects{ ProjectFolder(L"C:\\repo", L"repo") };
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	const std::vector<ProjectAgentEntry> agents{
 		{ .identity = L"terminal-instance:1", .terminalId = 1,
 			.name = L"Claude Code", .sessionTitle = L"Claude Code" },
@@ -1038,15 +1137,15 @@ TEST(ProjectsModel, AgentRowShowsOnlyTheNameAndKeepsTheSessionTitleForHover)
 
 	const auto projection = ProjectProjects(projects, workspace, nullptr, false,
 		{}, std::nullopt, {}, {}, agents);
-	ASSERT_EQ(4U, projection.rows.size());
-	for( std::size_t index = 1; index < projection.rows.size(); ++index ) {
-		EXPECT_TRUE(projection.rows[index].description.empty()) << index;
-		EXPECT_EQ(projection.rows[index].label, ProjectsAccessibleLabel(projection.rows[index])) << index;
+	ASSERT_EQ(4U, projection.Rows().size());
+	for( std::size_t index = 1; index < projection.Rows().size(); ++index ) {
+		EXPECT_TRUE(projection.Rows()[index].description.empty()) << index;
+		EXPECT_EQ(projection.Rows()[index].label, ProjectsAccessibleLabel(projection.Rows()[index])) << index;
 	}
 	// A title that only repeats the product name, or no title, has no hover.
-	EXPECT_TRUE(projection.rows[1].tooltip.empty());
-	EXPECT_TRUE(projection.rows[2].tooltip.empty());
-	EXPECT_EQ(L"Fix login bug", projection.rows[3].tooltip);
+	EXPECT_TRUE(projection.Rows()[1].tooltip.empty());
+	EXPECT_TRUE(projection.Rows()[2].tooltip.empty());
+	EXPECT_EQ(L"Fix login bug", projection.Rows()[3].tooltip);
 }
 
 TEST(ProjectsModel, PreferredAgentIdentitySelectsTheMatchingRowAndFallsBackWhenUnknown)
@@ -1055,9 +1154,8 @@ TEST(ProjectsModel, PreferredAgentIdentitySelectsTheMatchingRowAndFallsBackWhenU
 		ProjectFolder(L"C:\\repo", L"repo"),
 		ProjectFolder(L"D:\\other", L"other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	const std::vector<ProjectAgentEntry> agents{
 		{ .identity = L"terminal-instance:3", .terminalId = 3, .name = L"Claude Code" },
 		{ .identity = L"terminal-instance:9", .terminalId = 9, .name = L"Devin" },
@@ -1066,14 +1164,14 @@ TEST(ProjectsModel, PreferredAgentIdentitySelectsTheMatchingRowAndFallsBackWhenU
 	const auto matched = ProjectProjects(projects, workspace, nullptr, false,
 		{}, EProjectsRowKind::Agent, {}, {}, agents, L"terminal-instance:9");
 	ASSERT_TRUE(matched.selectedRowIndex.has_value());
-	EXPECT_EQ(EProjectsRowKind::Agent, matched.rows[*matched.selectedRowIndex].kind);
-	EXPECT_EQ(L"Devin", matched.rows[*matched.selectedRowIndex].label);
+	EXPECT_EQ(EProjectsRowKind::Agent, matched.Rows()[*matched.selectedRowIndex].kind);
+	EXPECT_EQ(L"Devin", matched.Rows()[*matched.selectedRowIndex].label);
 
 	const auto unmatched = ProjectProjects(projects, workspace, nullptr, false,
 		{}, EProjectsRowKind::Agent, {}, {}, agents, L"terminal-instance:404");
 	ASSERT_TRUE(unmatched.selectedRowIndex.has_value());
-	EXPECT_EQ(EProjectsRowKind::Project, unmatched.rows[*unmatched.selectedRowIndex].kind);
-	EXPECT_TRUE(unmatched.rows[*unmatched.selectedRowIndex].currentProject);
+	EXPECT_EQ(EProjectsRowKind::Project, unmatched.Rows()[*unmatched.selectedRowIndex].kind);
+	EXPECT_TRUE(unmatched.Rows()[*unmatched.selectedRowIndex].currentProject);
 }
 
 // #411: the Sessions View lists the folder's sessions newest first, as top-level
@@ -1095,21 +1193,20 @@ TEST(ProjectsModel, SessionsViewListsTheFolderSessionsApartFromTheProjectTree)
 		ProjectFolder(L"C:\\repo", L"repo"),
 		ProjectFolder(L"D:\\other", L"other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	auto worktrees = Worktrees();
 	const std::vector<ProjectAgentEntry> agents{
 		{ .identity = L"terminal-instance:3", .terminalId = 3, .name = L"Claude Code" },
 	};
 	const auto tree = ProjectProjects(projects, workspace, &worktrees, false,
 		{}, std::nullopt, {}, {}, agents, {});
-	ASSERT_EQ(5U, tree.rows.size());
-	EXPECT_EQ(EProjectsRowKind::Project, tree.rows[0].kind);
-	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, tree.rows[1].kind);
-	EXPECT_EQ(EProjectsRowKind::Agent, tree.rows[2].kind);
-	EXPECT_EQ(EProjectsRowKind::WorktreesToggle, tree.rows[3].kind);
-	EXPECT_EQ(EProjectsRowKind::Project, tree.rows[4].kind);
+	ASSERT_EQ(5U, tree.Rows().size());
+	EXPECT_EQ(EProjectsRowKind::Project, tree.Rows()[0].kind);
+	EXPECT_EQ(EProjectsRowKind::CurrentWorktree, tree.Rows()[1].kind);
+	EXPECT_EQ(EProjectsRowKind::Agent, tree.Rows()[2].kind);
+	EXPECT_EQ(EProjectsRowKind::WorktreesToggle, tree.Rows()[3].kind);
+	EXPECT_EQ(EProjectsRowKind::Project, tree.Rows()[4].kind);
 
 	constexpr std::int64_t now = 1'000'000;
 	const std::vector<AgentSessionRecord> sessions{
@@ -1236,39 +1333,67 @@ TEST(ProjectsPage, DeleteRemovesTheCatalogEntryWithoutChangingWorkspaceState)
 		ProjectFolder(L"D:\\other", L"Other"),
 	};
 	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Empty;
 	std::optional<Uri> removedUri;
 	int removeCalls = 0;
+	bool failRemoval = true;
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [] { return std::wstring{}; };
-	options.repositoryRoots = [](const ProjectEntry&) {
-		return std::optional(std::vector<std::wstring>{});
-	};
-	options.activateProject = [](const ProjectEntry&, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.activateWorktree = [](std::wstring_view, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.removeProject = [&projects, &removedUri, &removeCalls](const ProjectEntry& project) {
-		++removeCalls;
-		removedUri = project.uri;
-		std::erase_if(projects, [&project](const auto& candidate) {
-			return platform::uri::UriIdentityService::IsEqual(candidate.uri, project.uri);
-		});
-		return EProjectsRemovalStatus::Removed;
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [] { return std::wstring{}; },
+		.repositoryRoots = [](const ProjectEntry&) {
+			return std::optional(std::vector<std::wstring>{});
+		},
+		.activateProject = [](const ProjectEntry&, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.activateWorktree = [](std::wstring_view, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.removeProject = [&projects, &removedUri, &removeCalls, &failRemoval](const ProjectEntry& project) {
+			if (std::exchange(failRemoval, false)) throw std::runtime_error("catalog write");
+			++removeCalls;
+			removedUri = project.Uri();
+			std::erase_if(projects, [&project](const auto& candidate) {
+				return platform::uri::UriIdentityService::IsEqual(candidate.Uri(), project.Uri());
+			});
+			return EProjectsRemovalStatus::Removed;
+		},
 	};
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 320, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(320, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	EXPECT_FALSE(CreateProjectsPage(nullptr, options));
+	// Registration can fail after retaining a copy of the listener. The
+	// rejected page must unregister once and leave that copy safe to call.
+	std::function<void()> lateNotification;
+	unsigned int detachments{};
+	const ProjectsPageOptions rejected{
+		.projects = options.projects,
+		.workspace = options.workspace,
+		.workspaceRoot = options.workspaceRoot,
+		.repositoryRoots = options.repositoryRoots,
+		.activateProject = options.activateProject,
+		.activateWorktree = options.activateWorktree,
+		.removeProject = options.removeProject,
+		.agentsChanged = [&](std::function<void()> listener) {
+			if (!listener) {
+				++detachments;
+				return;
+			}
+			lateNotification = std::move(listener);
+			throw std::runtime_error("registration");
+		},
+	};
+	EXPECT_FALSE(CreateProjectsPage(hostWindow, rejected));
+	ASSERT_TRUE(lateNotification);
+	EXPECT_EQ(1U, detachments);
+	lateNotification();
+	EXPECT_EQ(nullptr, ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(
-		hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -1286,30 +1411,57 @@ TEST(ProjectsPage, DeleteRemovesTheCatalogEntryWithoutChangingWorkspaceState)
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
 
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
-	const HWND list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
+	const auto list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
 	ASSERT_NE(nullptr, list);
-	ASSERT_EQ(2, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
-	ASSERT_NE(LB_ERR, ::SendMessageW(list, LB_SETCURSEL, 1, 0));
+	ASSERT_EQ(2, cxx::WindowMessage::Send(list, LB_GETCOUNT, 0, 0));
+	ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(list, LB_SETCURSEL, 1, 0));
 	MSG message{};
 	message.hwnd = list;
 	message.message = WM_KEYDOWN;
 	message.wParam = VK_DELETE;
+	EXPECT_TRUE(nativePage->PreTranslateProjection(message));
+	EXPECT_FALSE(removedUri);
+	EXPECT_EQ(0, removeCalls);
+	EXPECT_EQ(2, cxx::WindowMessage::Send(list, LB_GETCOUNT, 0, 0));
+	EXPECT_EQ(1, cxx::WindowMessage::Send(list, LB_GETCURSEL, 0, 0));
 	EXPECT_TRUE(nativePage->PreTranslateProjection(message));
 
 	EXPECT_EQ(1, removeCalls);
 	ASSERT_TRUE(removedUri.has_value());
 	EXPECT_TRUE(platform::uri::UriIdentityService::IsEqual(FileUri(L"D:\\other"), *removedUri));
 	ASSERT_EQ(1U, projects.size());
-	EXPECT_TRUE(platform::uri::UriIdentityService::IsEqual(FileUri(L"C:\\repo"), projects[0].uri));
-	EXPECT_EQ(config::EWorkspaceKind::Empty, workspace.kind);
-	EXPECT_EQ(1, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	EXPECT_TRUE(platform::uri::UriIdentityService::IsEqual(FileUri(L"C:\\repo"), projects[0].Uri()));
+	EXPECT_EQ(config::EWorkspaceKind::Empty, workspace.Kind());
+	EXPECT_EQ(1, cxx::WindowMessage::Send(list, LB_GETCOUNT, 0, 0));
 
 	nativePage->DeactivateProjection();
+	using workbench::viewcontainer::EViewContainerPageDetachStatus;
+	using workbench::viewcontainer::EViewContainerPageReparentStatus;
+	ASSERT_EQ(EViewContainerPageDetachStatus::Detached, page->Detach(host));
+	EXPECT_EQ(EViewContainerPageReparentStatus::Failed, page->Reparent(cxx::WindowMessage::ToWord(list)));
+	EXPECT_EQ(hostWindow, ::GetParent(pageWindow));
+
+	// The physical parking parent can also serve as the first logical host.
+	auto secondHost = CreateProjectHost(320, 400);
+	ASSERT_TRUE(secondHost);
+	const auto secondId = cxx::WindowMessage::ToWord(secondHost.get());
+	ASSERT_EQ(EViewContainerPageReparentStatus::Reparented, page->Reparent(secondId));
+	EXPECT_EQ(secondHost.get(), ::GetParent(pageWindow));
+	ASSERT_EQ(EViewContainerPageReparentStatus::Reparented, page->Reparent(0));
+	EXPECT_EQ(hostWindow, ::GetParent(pageWindow));
+	ASSERT_EQ(EViewContainerPageReparentStatus::Reparented, page->Reparent(secondId));
+
+	// Losing the parking window cannot steal the child from its live host.
+	parking.reset(nullptr);
+	EXPECT_EQ(EViewContainerPageReparentStatus::Failed, page->Reparent(0));
+	EXPECT_EQ(secondHost.get(), ::GetParent(pageWindow));
+	secondHost.reset(nullptr);
+	EXPECT_FALSE(::IsWindow(pageWindow));
+	EXPECT_EQ(EViewContainerPageReparentStatus::Failed, page->Reparent(secondId));
 	EXPECT_EQ(workbench::viewcontainer::EViewContainerPageCloseStatus::Closed, page->Close());
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 // #407: the Projects list draws the same VS Code overlay the Explorer and
@@ -1322,30 +1474,29 @@ TEST(ProjectsPage, ListUsesTheSharedOverlayScrollbarAndScrollsByWheel)
 			L"Repository " + std::to_wstring(index)));
 	}
 	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Empty;
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [] { return std::wstring{}; };
-	options.repositoryRoots = [](const ProjectEntry&) {
-		return std::optional(std::vector<std::wstring>{});
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [] { return std::wstring{}; },
+		.repositoryRoots = [](const ProjectEntry&) {
+			return std::optional(std::vector<std::wstring>{});
+		},
+		.activateProject = [](const ProjectEntry&, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.activateWorktree = [](std::wstring_view, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
 	};
-	options.activateProject = [](const ProjectEntry&, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.activateWorktree = [](std::wstring_view, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 320, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(320, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(
-		hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -1363,15 +1514,15 @@ TEST(ProjectsPage, ListUsesTheSharedOverlayScrollbarAndScrollsByWheel)
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
 
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
-	const HWND list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
+	const auto list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
 	ASSERT_NE(nullptr, list);
-	ASSERT_EQ(40, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	ASSERT_EQ(40, cxx::WindowMessage::Send(list, LB_GETCOUNT, 0, 0));
 
 	// The overlay is the list's sibling, at the list's right edge, and the
 	// list no longer shows the platform bar.
-	const HWND scrollbar = ::FindWindowExW(
+	const auto scrollbar = ::FindWindowExW(
 		pageWindow, nullptr, L"SakuraWorkbenchOverlayScrollbar", nullptr);
 	ASSERT_NE(nullptr, scrollbar);
 	EXPECT_NE(0L, ::GetWindowLongPtrW(scrollbar, GWL_STYLE) & WS_VISIBLE);
@@ -1388,10 +1539,10 @@ TEST(ProjectsPage, ListUsesTheSharedOverlayScrollbarAndScrollsByWheel)
 	// A list box with a hidden bar ignores the wheel; the page scrolls it.
 	UINT linesPerNotch = 3;
 	(void)::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &linesPerNotch, 0);
-	ASSERT_EQ(0, ::SendMessageW(list, LB_GETTOPINDEX, 0, 0));
-	(void)::SendMessageW(list, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+	ASSERT_EQ(0, cxx::WindowMessage::Send(list, LB_GETTOPINDEX, 0, 0));
+	(void)cxx::WindowMessage::Send(list, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
 	if (linesPerNotch != 0) {
-		EXPECT_GT(::SendMessageW(list, LB_GETTOPINDEX, 0, 0), 0);
+		EXPECT_GT(cxx::WindowMessage::Send(list, LB_GETTOPINDEX, 0, 0), 0);
 	}
 	EXPECT_EQ(0L, ::GetWindowLongPtrW(list, GWL_STYLE) & WS_VSCROLL);
 
@@ -1399,7 +1550,6 @@ TEST(ProjectsPage, ListUsesTheSharedOverlayScrollbarAndScrollsByWheel)
 	EXPECT_EQ(workbench::viewcontainer::EViewContainerPageCloseStatus::Closed, page->Close());
 	EXPECT_FALSE(::IsWindow(scrollbar));
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorkspace)
@@ -1413,42 +1563,40 @@ TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorksp
 		ProjectFolder(roots.current.wstring(), L"Current"),
 		ProjectFolder(roots.other.wstring(), L"Other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.workspaceIdentityKey = L"current-project";
-	workspace.revision = 17;
-	workspace.folders.push_back({ FileUri(roots.current.wstring()), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 17, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(roots.current.wstring()), L"repo" } }, L"current-project" };
 	const auto runner = std::make_shared<ScriptedBranchRunner>();
-	runner->branches.emplace(roots.current.wstring(), "main");
-	runner->branches.emplace(roots.other.wstring(), "feature/other");
+	runner->ConfigureBranch(roots.current.wstring(), "main");
+	runner->ConfigureBranch(roots.other.wstring(), "feature/other");
 	int activationCalls = 0;
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [&roots] { return roots.current.wstring(); };
-	options.repositoryRoots = [](const ProjectEntry& project) {
-		const auto path = project.uri.ToWindowsPath();
-		return path.value ? std::optional(std::vector<std::wstring>{ *path.value })
-			: std::nullopt;
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [&roots] { return roots.current.wstring(); },
+		.repositoryRoots = [](const ProjectEntry& project) {
+			const auto path = project.Uri().ToWindowsPath();
+			return path.Value() ? std::optional(std::vector<std::wstring>{ *path.Value() })
+				: std::nullopt;
+		},
+		.activateProject = [&activationCalls](const ProjectEntry&, bool) {
+			++activationCalls;
+			return EProjectsActivationStatus::Failed;
+		},
+		.activateWorktree = [&activationCalls](std::wstring_view, bool) {
+			++activationCalls;
+			return EProjectsActivationStatus::Failed;
+		},
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+		.gitDiscoveryFactory = DiscoveryFactory(runner),
 	};
-	options.activateProject = [&activationCalls](const ProjectEntry&, bool) {
-		++activationCalls;
-		return EProjectsActivationStatus::Failed;
-	};
-	options.activateWorktree = [&activationCalls](std::wstring_view, bool) {
-		++activationCalls;
-		return EProjectsActivationStatus::Failed;
-	};
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-	options.gitDiscoveryFactory = DiscoveryFactory(runner);
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 420, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(420, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -1462,13 +1610,13 @@ TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorksp
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
 
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
-	const HWND list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
+	const auto list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
 	ASSERT_NE(nullptr, list);
 	std::vector<std::wstring> rows;
 	for (int attempt = 0; attempt < 200; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
 		rows = ListBoxRows(list);
 		if (std::ranges::any_of(rows, [](const auto& row) {
 			return row.find(L"Other, Folder, feature/other") != std::wstring::npos;
@@ -1478,10 +1626,9 @@ TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorksp
 	std::string rowDiagnostic;
 	for (const auto& row : rows) {
 		if (!rowDiagnostic.empty()) rowDiagnostic += " | ";
-		for (const wchar_t character : row) {
-			rowDiagnostic.push_back(static_cast<unsigned int>(character) <= 0x7fU
-				? static_cast<char>(character) : '?');
-		}
+		std::ranges::transform(row, std::back_inserter(rowDiagnostic), [](wchar_t character) {
+			return static_cast<unsigned int>(character) <= 0x7fU ? static_cast<char>(character) : '?';
+		});
 	}
 	EXPECT_TRUE(std::ranges::any_of(rows, [](const auto& row) {
 		return row.find(L"Current, Current Folder, main") != std::wstring::npos;
@@ -1490,9 +1637,9 @@ TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorksp
 		return row.find(L"Other, Folder, feature/other") != std::wstring::npos;
 	})) << rowDiagnostic;
 	EXPECT_EQ(0, activationCalls);
-	EXPECT_EQ(17U, workspace.revision);
-	EXPECT_EQ(L"current-project", workspace.workspaceIdentityKey);
-	EXPECT_EQ(0, ::SendMessageW(list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(17U, workspace.Revision());
+	EXPECT_EQ(L"current-project", workspace.IdentityKey());
+	EXPECT_EQ(0, cxx::WindowMessage::Send(list, LB_GETCURSEL, 0, 0));
 	const auto calls = runner->Calls();
 	ASSERT_EQ(2U, calls.size());
 	EXPECT_EQ(roots.current.wstring(), calls[0]);
@@ -1506,8 +1653,8 @@ TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorksp
 	}));
 
 	// Language changes update the retained native rows without Git or workspace work.
-	const auto otherIndex = ::SendMessageW(list, LB_GETCOUNT, 0, 0) - 1;
-	(void)::SendMessageW(list, LB_SETCURSEL, otherIndex, 0);
+	const auto otherIndex = cxx::WindowMessage::Send(list, LB_GETCOUNT, 0, 0) - 1;
+	(void)cxx::WindowMessage::Send(list, LB_SETCURSEL, otherIndex, 0);
 	const auto originalRows = ListBoxRows(list);
 	const std::pair<const wchar_t*, const wchar_t*> locales[] = {
 		{ L"", L"\u30d7\u30ed\u30b8\u30a7\u30af\u30c8" },
@@ -1528,46 +1675,45 @@ TEST(ProjectsPage, ShowsUnselectedProjectBranchWithoutActivatingOrMutatingWorksp
 		const auto expected = L"Other, " + std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_PROJECTS_FOLDER))
 			+ L", feature/other";
 		EXPECT_EQ(expected, translatedRows.back());
-		EXPECT_EQ(otherIndex, ::SendMessageW(list, LB_GETCURSEL, 0, 0));
+		EXPECT_EQ(otherIndex, cxx::WindowMessage::Send(list, LB_GETCURSEL, 0, 0));
 		EXPECT_EQ(2U, runner->Calls().size());
 		EXPECT_EQ(0, activationCalls);
-		EXPECT_EQ(17U, workspace.revision);
+		EXPECT_EQ(17U, workspace.Revision());
 	}
 	EXPECT_EQ(originalRows, ListBoxRows(list));
 
 	EXPECT_EQ(workbench::viewcontainer::EViewContainerPageCloseStatus::Closed, page->Close());
 	EXPECT_EQ(0, runner->Active());
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 TEST(ProjectsPage, RefreshSupersessionAndCloseFinalizeEachInFlightBranchDiscovery)
 {
 	std::vector<ProjectEntry> projects{ ProjectFolder(L"C:\\repo", L"Repository") };
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(L"C:\\repo"), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(L"C:\\repo"), L"repo" } }, {} };
 	const auto runner = std::make_shared<ScriptedBranchRunner>();
 	runner->Block();
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [] { return std::wstring(L"C:\\repo"); };
-	options.repositoryRoots = [](const ProjectEntry&) {
-		return std::optional(std::vector<std::wstring>{ L"C:\\repo" });
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [] { return std::wstring(L"C:\\repo"); },
+		.repositoryRoots = [](const ProjectEntry&) {
+			return std::optional(std::vector<std::wstring>{ L"C:\\repo" });
+		},
+		.activateProject = [](const ProjectEntry&, bool) { return EProjectsActivationStatus::Failed; },
+		.activateWorktree = [](std::wstring_view, bool) { return EProjectsActivationStatus::Failed; },
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+		.gitDiscoveryFactory = DiscoveryFactory(runner),
 	};
-	options.activateProject = [](const ProjectEntry&, bool) { return EProjectsActivationStatus::Failed; };
-	options.activateWorktree = [](std::wstring_view, bool) { return EProjectsActivationStatus::Failed; };
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-	options.gitDiscoveryFactory = DiscoveryFactory(runner);
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 320, 300, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(320, 300);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -1581,11 +1727,11 @@ TEST(ProjectsPage, RefreshSupersessionAndCloseFinalizeEachInFlightBranchDiscover
 		std::this_thread::sleep_for(5ms);
 	}
 	ASSERT_EQ(1, runner->Active());
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
 	nativePage->RefreshProjectionContent();
 	for (int attempt = 0; attempt < 200 && runner->Calls().size() < 2U; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
 		std::this_thread::sleep_for(5ms);
 	}
 	ASSERT_EQ(2U, runner->Calls().size());
@@ -1599,7 +1745,6 @@ TEST(ProjectsPage, RefreshSupersessionAndCloseFinalizeEachInFlightBranchDiscover
 	EXPECT_EQ(0, runner->Active());
 	EXPECT_EQ(2U, runner->Calls().size());
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
@@ -1609,63 +1754,62 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 		ProjectFolder(roots.current.wstring(), L"Current"),
 		ProjectFolder(roots.other.wstring(), L"Other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(roots.current.wstring()), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(roots.current.wstring()), L"repo" } }, {} };
 	const auto runner = std::make_shared<ScriptedBranchRunner>();
-	runner->branches.emplace(roots.current.wstring(), "main");
+	runner->ConfigureBranch(roots.current.wstring(), "main");
 	// One linked worktree puts the collapsed worktrees group after the agent row.
 	std::string linkedPath;
-	for (const wchar_t character : (roots.base / L"linked").wstring()) {
-		linkedPath.push_back(static_cast<char>(character));
-	}
-	runner->linked[roots.current.wstring()] = { { linkedPath, "feature" } };
+	std::ranges::transform((roots.base / L"linked").wstring(), std::back_inserter(linkedPath),
+		[](wchar_t character) { return static_cast<char>(character); });
+	runner->Link(roots.current.wstring(), linkedPath, "feature");
 
 	std::vector<ProjectAgentEntry> agents;
 	std::vector<bool> refreshFlags;
 	std::function<void()> agentsChanged;
 	std::optional<std::uint64_t> activatedTerminal;
-
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [&roots] { return roots.current.wstring(); };
-	options.repositoryRoots = [](const ProjectEntry& project) {
-		const auto path = project.uri.ToWindowsPath();
-		return path.value ? std::optional(std::vector<std::wstring>{ *path.value })
-			: std::nullopt;
-	};
 	int agentActivations = 0;
 	int workspaceActivations = 0;
-	options.activateProject = [&workspaceActivations](const ProjectEntry&, bool) {
-		++workspaceActivations;
-		return EProjectsActivationStatus::Failed;
-	};
-	options.activateWorktree = [&workspaceActivations](std::wstring_view, bool) {
-		++workspaceActivations;
-		return EProjectsActivationStatus::Failed;
-	};
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-	options.gitDiscoveryFactory = DiscoveryFactory(runner);
-	options.agents = [&agents, &refreshFlags](bool refresh) {
-		refreshFlags.push_back(refresh);
-		return agents;
-	};
-	options.activateAgent = [&activatedTerminal, &agentActivations](std::uint64_t terminalId) {
-		activatedTerminal = terminalId;
-		++agentActivations;
-		return EProjectsActivationStatus::FocusedCurrentWindow;
-	};
-	options.agentsChanged = [&agentsChanged](std::function<void()> listener) {
-		agentsChanged = std::move(listener);
+
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [&roots] { return roots.current.wstring(); },
+		.repositoryRoots = [](const ProjectEntry& project) {
+			const auto path = project.Uri().ToWindowsPath();
+			return path.Value() ? std::optional(std::vector<std::wstring>{ *path.Value() })
+				: std::nullopt;
+		},
+		.activateProject = [&workspaceActivations](const ProjectEntry&, bool) {
+			++workspaceActivations;
+			return EProjectsActivationStatus::Failed;
+		},
+		.activateWorktree = [&workspaceActivations](std::wstring_view, bool) {
+			++workspaceActivations;
+			return EProjectsActivationStatus::Failed;
+		},
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+		.gitDiscoveryFactory = DiscoveryFactory(runner),
+		.agents = [&agents, &refreshFlags](bool refresh) {
+			refreshFlags.push_back(refresh);
+			return agents;
+		},
+		.activateAgent = [&activatedTerminal, &agentActivations](std::uint64_t terminalId) {
+			activatedTerminal = terminalId;
+			++agentActivations;
+			return EProjectsActivationStatus::FocusedCurrentWindow;
+		},
+		.agentsChanged = [&agentsChanged](std::function<void()> listener) {
+			agentsChanged = std::move(listener);
+		},
 	};
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 420, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(420, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -1679,9 +1823,9 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
 
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
-	const HWND list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
+	const auto list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
 	ASSERT_NE(nullptr, list);
 	// Activation pulls agents(true) once; no agent rows exist yet.
 	ASSERT_EQ(1U, refreshFlags.size());
@@ -1694,7 +1838,7 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	};
 	std::vector<std::wstring> rows;
 	for (int attempt = 0; attempt < 400; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
 		rows = ListBoxRows(list);
 		if (runner->Calls().size() == 2U && runner->Active() == 0
 			&& std::ranges::any_of(rows, isCurrentWorktreeRow)) break;
@@ -1703,14 +1847,13 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	std::string rowDiagnostic;
 	for (const auto& row : rows) {
 		if (!rowDiagnostic.empty()) rowDiagnostic += " | ";
-		for (const wchar_t character : row) {
-			rowDiagnostic.push_back(static_cast<unsigned int>(character) <= 0x7fU
-				? static_cast<char>(character) : '?');
-		}
+		std::ranges::transform(row, std::back_inserter(rowDiagnostic), [](wchar_t character) {
+			return static_cast<unsigned int>(character) <= 0x7fU ? static_cast<char>(character) : '?';
+		});
 	}
 	ASSERT_TRUE(std::ranges::any_of(rows, isCurrentWorktreeRow)) << rowDiagnostic;
 	ASSERT_EQ(2U, runner->Calls().size());
-	(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
+	(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
 
 	// A change notification posts one message, rebuilds with agents(false),
 	// and never restarts Git discovery.
@@ -1722,6 +1865,10 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	for (int attempt = 0; attempt < 100; ++attempt) {
 		MSG pump{};
 		while (::PeekMessageW(&pump, pageWindow, 0, 0, PM_REMOVE)) {
+			if (pump.message == WM_QUIT) {
+				::PostQuitMessage(static_cast<int>(pump.wParam));
+				FAIL() << "Quit requested before Projects processed the agent change";
+			}
 			::TranslateMessage(&pump);
 			::DispatchMessageW(&pump);
 		}
@@ -1746,13 +1893,12 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 
 	// Hovering the agent row offers its session name as the list's tooltip;
 	// hovering a row without hover text offers none.
-	const HWND tooltip = FindListTooltip(list);
+	const auto tooltip = FindListTooltip(list);
 	ASSERT_NE(nullptr, tooltip);
 	const auto hoverRow = [list](const std::ptrdiff_t index) {
 		RECT item{};
-		EXPECT_NE(LB_ERR, ::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-			reinterpret_cast<LPARAM>(&item)));
-		(void)::SendMessageW(list, WM_MOUSEMOVE, 0,
+		EXPECT_NE(LB_ERR, cxx::WindowMessage::Send(list, LB_GETITEMRECT, index, &item));
+		(void)cxx::WindowMessage::Send(list, WM_MOUSEMOVE, 0,
 			MAKELPARAM((item.left + item.right) / 2, (item.top + item.bottom) / 2));
 	};
 	hoverRow(agentRow - rows.begin());
@@ -1764,13 +1910,13 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	// Below the last row is not a row, even though LISTBOX reports the nearest one.
 	RECT client{};
 	ASSERT_TRUE(::GetClientRect(list, &client));
-	(void)::SendMessageW(list, WM_MOUSEMOVE, 0, MAKELPARAM(client.right / 2, client.bottom - 2));
+	(void)cxx::WindowMessage::Send(list, WM_MOUSEMOVE, 0, MAKELPARAM(client.right / 2, client.bottom - 2));
 	EXPECT_TRUE(ListTooltipText(tooltip, list).empty());
 
 	// Enter on the Agent row activates it by terminal id.
 	for (int index = 0; index < static_cast<int>(rows.size()); ++index) {
 		if (rows[static_cast<std::size_t>(index)].find(L"Claude Code") != std::wstring::npos) {
-			ASSERT_NE(LB_ERR, ::SendMessageW(list, LB_SETCURSEL, index, 0));
+			ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(list, LB_SETCURSEL, index, 0));
 			break;
 		}
 	}
@@ -1788,36 +1934,35 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	// selects it, because opening it would switch the workspace.
 	const auto rowCenter = [list](const std::ptrdiff_t index) {
 		RECT item{};
-		EXPECT_NE(LB_ERR, ::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-			reinterpret_cast<LPARAM>(&item)));
+		EXPECT_NE(LB_ERR, cxx::WindowMessage::Send(list, LB_GETITEMRECT, index, &item));
 		return MAKELPARAM((item.left + item.right) / 2, (item.top + item.bottom) / 2);
 	};
-	const LPARAM agentPoint = rowCenter(agentRow - rows.begin());
-	const LPARAM worktreePoint = rowCenter(worktreeRow - rows.begin());
+	const cxx::WindowMessage::Long agentPoint = rowCenter(agentRow - rows.begin());
+	const cxx::WindowMessage::Long worktreePoint = rowCenter(worktreeRow - rows.begin());
 	activatedTerminal.reset();
-	(void)::SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, worktreePoint);
-	(void)::SendMessageW(list, WM_LBUTTONUP, 0, worktreePoint);
-	EXPECT_EQ(worktreeRow - rows.begin(), ::SendMessageW(list, LB_GETCURSEL, 0, 0));
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONDOWN, MK_LBUTTON, worktreePoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, worktreePoint);
+	EXPECT_EQ(worktreeRow - rows.begin(), cxx::WindowMessage::Send(list, LB_GETCURSEL, 0, 0));
 	EXPECT_EQ(1, agentActivations);
 	EXPECT_EQ(0, workspaceActivations);
-	(void)::SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, agentPoint);
-	(void)::SendMessageW(list, WM_LBUTTONUP, 0, agentPoint);
-	EXPECT_EQ(agentRow - rows.begin(), ::SendMessageW(list, LB_GETCURSEL, 0, 0));
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONDOWN, MK_LBUTTON, agentPoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, agentPoint);
+	EXPECT_EQ(agentRow - rows.begin(), cxx::WindowMessage::Send(list, LB_GETCURSEL, 0, 0));
 	EXPECT_EQ(2, agentActivations);
 	ASSERT_TRUE(activatedTerminal.has_value());
 	EXPECT_EQ(7U, *activatedTerminal);
 	// A press that leaves the row before its release is not a click.
-	(void)::SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, agentPoint);
-	(void)::SendMessageW(list, WM_LBUTTONUP, 0, worktreePoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONDOWN, MK_LBUTTON, agentPoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, worktreePoint);
 	EXPECT_EQ(2, agentActivations);
 	// The second press of a double click belongs to LBN_DBLCLK; its release
 	// must not open the row a third time.
-	(void)::SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, agentPoint);
-	(void)::SendMessageW(list, WM_LBUTTONUP, 0, agentPoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONDOWN, MK_LBUTTON, agentPoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, agentPoint);
 	EXPECT_EQ(3, agentActivations);
-	(void)::SendMessageW(list, WM_LBUTTONDBLCLK, MK_LBUTTON, agentPoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONDBLCLK, MK_LBUTTON, agentPoint);
 	EXPECT_EQ(4, agentActivations);
-	(void)::SendMessageW(list, WM_LBUTTONUP, 0, agentPoint);
+	(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, agentPoint);
 	EXPECT_EQ(4, agentActivations);
 	EXPECT_EQ(0, workspaceActivations);
 
@@ -1826,17 +1971,17 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	const auto toggleIndex = (agentRow - rows.begin()) + 1;
 	ASSERT_LT(static_cast<std::size_t>(toggleIndex), rows.size());
 	const auto collapsedCount = rows.size();
-	const LPARAM togglePoint = rowCenter(toggleIndex);
+	const cxx::WindowMessage::Long togglePoint = rowCenter(toggleIndex);
 	const auto clickToggle = [list, togglePoint](const bool doubleClick) {
-		(void)::SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, togglePoint);
-		(void)::SendMessageW(list, WM_LBUTTONUP, 0, togglePoint);
+		(void)cxx::WindowMessage::Send(list, WM_LBUTTONDOWN, MK_LBUTTON, togglePoint);
+		(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, togglePoint);
 		if (!doubleClick) return;
-		(void)::SendMessageW(list, WM_LBUTTONDBLCLK, MK_LBUTTON, togglePoint);
-		(void)::SendMessageW(list, WM_LBUTTONUP, 0, togglePoint);
+		(void)cxx::WindowMessage::Send(list, WM_LBUTTONDBLCLK, MK_LBUTTON, togglePoint);
+		(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, togglePoint);
 	};
 	clickToggle(false);
 	EXPECT_EQ(collapsedCount + 1U, ListBoxRows(list).size());
-	EXPECT_EQ(toggleIndex, ::SendMessageW(list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(toggleIndex, cxx::WindowMessage::Send(list, LB_GETCURSEL, 0, 0));
 	clickToggle(false);
 	EXPECT_EQ(collapsedCount, ListBoxRows(list).size());
 	clickToggle(true);
@@ -1850,7 +1995,6 @@ TEST(ProjectsPage, AgentNotificationAddsRowsAndActivatesWithoutGitRediscovery)
 	EXPECT_EQ(workbench::viewcontainer::EViewContainerPageCloseStatus::Closed, page->Close());
 	EXPECT_FALSE(static_cast<bool>(agentsChanged));
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 namespace {
@@ -1862,55 +2006,54 @@ struct CatalogReorderPage final {
 		ProjectFolder(L"C:\\beta", L"Beta"),
 		ProjectFolder(L"C:\\gamma", L"Gamma"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	std::vector<std::pair<std::wstring, std::optional<std::wstring>>> moves;
-	int activations = 0;
-	int catalogReads = 0;
-	int repositoryReads = 0;
-	bool failMoves = false;
-	HWND hostWindow = nullptr;
-	HWND list = nullptr;
-	std::unique_ptr<workbench::viewcontainer::IViewContainerPage> page;
+	config::WorkspaceContextSnapshot workspace{};
+	std::vector<std::pair<std::wstring, std::optional<std::wstring>>> moves{};
+	int activations{};
+	int catalogReads{};
+	int repositoryReads{};
+	bool failMoves{};
+	ProjectHost parking{ nullptr };
+	cxx::WindowMessage::Handle list{};
+	std::unique_ptr<workbench::viewcontainer::IViewContainerPage> page{};
 	workbench::viewcontainer::IViewContainerPageProjection* nativePage = nullptr;
 
 	void Open()
 	{
-		workspace.kind = config::EWorkspaceKind::Empty;
-		ProjectsPageOptions options;
-		options.projects = [this] {
-			++catalogReads;
-			return std::optional(projects);
+		const ProjectsPageOptions options{
+			.projects = [this] {
+				++catalogReads;
+				return std::optional(projects);
+			},
+			.workspace = [this] { return workspace; },
+			.workspaceRoot = [] { return std::wstring{}; },
+			.repositoryRoots = [this](const ProjectEntry&) {
+				++repositoryReads;
+				return std::optional(std::vector<std::wstring>{});
+			},
+			.activateProject = [this](const ProjectEntry&, bool) {
+				++activations;
+				return EProjectsActivationStatus::FocusedCurrentWindow;
+			},
+			.activateWorktree = [](std::wstring_view, bool) {
+				return EProjectsActivationStatus::Failed;
+			},
+			.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+			.moveProject = [this](const ProjectEntry& project, const std::optional<ProjectEntry>& before) {
+				moves.emplace_back(*project.Uri().ToWindowsPath().ToOptional(),
+					before ? std::optional(*before->Uri().ToWindowsPath().ToOptional()) : std::nullopt);
+				if (failMoves) return EProjectsMoveStatus::Failed;
+				auto moved = MoveProjectEntry(projects, project.Uri(),
+					before ? std::optional(before->Uri()) : std::nullopt);
+				projects = std::move(moved.entries);
+				return EProjectsMoveStatus::Moved;
+			},
 		};
-		options.workspace = [this] { return workspace; };
-		options.workspaceRoot = [] { return std::wstring{}; };
-		options.repositoryRoots = [this](const ProjectEntry&) {
-			++repositoryReads;
-			return std::optional(std::vector<std::wstring>{});
-		};
-		options.activateProject = [this](const ProjectEntry&, bool) {
-			++activations;
-			return EProjectsActivationStatus::FocusedCurrentWindow;
-		};
-		options.activateWorktree = [](std::wstring_view, bool) {
-			return EProjectsActivationStatus::Failed;
-		};
-		options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-		options.moveProject = [this](const ProjectEntry& project, const std::optional<ProjectEntry>& before) {
-			moves.emplace_back(*project.uri.ToWindowsPath().value,
-				before ? std::optional(*before->uri.ToWindowsPath().value) : std::nullopt);
-			if (failMoves) return EProjectsMoveStatus::Failed;
-			auto moved = MoveProjectEntry(projects, project.uri,
-				before ? std::optional(before->uri) : std::nullopt);
-			projects = std::move(moved.entries);
-			return EProjectsMoveStatus::Moved;
-		};
-		hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-			0, 0, 320, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+		parking = CreateProjectHost(320, 400);
+		const auto hostWindow = parking.get();
 		ASSERT_NE(nullptr, hostWindow);
-		page = CreateProjectsPage(hostWindow, std::move(options));
+		page = CreateProjectsPage(hostWindow, options);
 		ASSERT_NE(nullptr, page);
-		const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(
-			hostWindow);
+		const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 		ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 			page->Reparent(nativeHost));
 		const workbench::viewcontainer::ViewContainerPageHost host{
@@ -1926,11 +2069,11 @@ struct CatalogReorderPage final {
 		nativePage->LayoutProjection(bounds, bounds, 96);
 		nativePage->SetProjectionVisible(true);
 		nativePage->ActivateProjection();
-		const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+		const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 		ASSERT_NE(nullptr, pageWindow);
 		list = ::FindWindowExW(pageWindow, nullptr, L"LISTBOX", nullptr);
 		ASSERT_NE(nullptr, list);
-		ASSERT_EQ(3, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+		ASSERT_EQ(3, cxx::WindowMessage::Send(list, LB_GETCOUNT, 0, 0));
 	}
 
 	~CatalogReorderPage()
@@ -1939,18 +2082,16 @@ struct CatalogReorderPage final {
 		if (nativePage != nullptr) nativePage->DeactivateProjection();
 		if (page) (void)page->Close();
 		page.reset();
-		if (hostWindow != nullptr) ::DestroyWindow(hostWindow);
 	}
 
 	[[nodiscard]] RECT Row(const int index) const
 	{
 		RECT item{};
-		EXPECT_NE(LB_ERR, ::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-			reinterpret_cast<LPARAM>(&item)));
+		EXPECT_NE(LB_ERR, cxx::WindowMessage::Send(list, LB_GETITEMRECT, index, &item));
 		return item;
 	}
 
-	[[nodiscard]] static LPARAM At(const int x, const int y) { return MAKELPARAM(x, y); }
+	[[nodiscard]] static cxx::WindowMessage::Long At(const int x, const int y) { return MAKELPARAM(x, y); }
 
 	//! Press on `row`'s centre and move past the system drag threshold.
 	void BeginDrag(const int row) const
@@ -1958,19 +2099,19 @@ struct CatalogReorderPage final {
 		const RECT item = Row(row);
 		const int x = (item.left + item.right) / 2;
 		const int y = (item.top + item.bottom) / 2;
-		(void)::SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, At(x, y));
+		(void)cxx::WindowMessage::Send(list, WM_LBUTTONDOWN, MK_LBUTTON, At(x, y));
 		const int step = std::max(::GetSystemMetrics(SM_CXDRAG), ::GetSystemMetrics(SM_CYDRAG)) + 2;
-		(void)::SendMessageW(list, WM_MOUSEMOVE, MK_LBUTTON, At(x + step, y));
+		(void)cxx::WindowMessage::Send(list, WM_MOUSEMOVE, MK_LBUTTON, At(x + step, y));
 	}
 
 	void MoveTo(const int y) const
 	{
-		(void)::SendMessageW(list, WM_MOUSEMOVE, MK_LBUTTON, At(40, y));
+		(void)cxx::WindowMessage::Send(list, WM_MOUSEMOVE, MK_LBUTTON, At(40, y));
 	}
 
 	void ReleaseAt(const int y) const
 	{
-		(void)::SendMessageW(list, WM_LBUTTONUP, 0, At(40, y));
+		(void)cxx::WindowMessage::Send(list, WM_LBUTTONUP, 0, At(40, y));
 	}
 
 	//! Re-shows the page, which refreshes from the catalog and rebuilds every row.
@@ -1985,7 +2126,8 @@ struct CatalogReorderPage final {
 	[[nodiscard]] std::vector<std::wstring> Labels() const
 	{
 		std::vector<std::wstring> names;
-		for (const auto& entry : projects) names.push_back(*entry.label);
+		std::ranges::transform(projects, std::back_inserter(names),
+			[](const auto& entry) { return *entry.Label(); });
 		return names;
 	}
 };
@@ -2022,7 +2164,7 @@ TEST(ProjectsPage, DragAndDropMovesTheProjectAndKeepsItSelected)
 	EXPECT_EQ(fixture.list, ::GetCapture());
 	fixture.MoveTo(fixture.Row(0).top + 2);
 	// The list's own press-and-move selection does not follow the pointer.
-	EXPECT_EQ(2, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(2, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 	fixture.ReleaseAt(fixture.Row(0).top + 2);
 
 	ASSERT_EQ(1U, fixture.moves.size());
@@ -2033,7 +2175,7 @@ TEST(ProjectsPage, DragAndDropMovesTheProjectAndKeepsItSelected)
 	ASSERT_EQ(3U, rows.size());
 	EXPECT_NE(std::wstring::npos, rows[0].find(L"Gamma"));
 	EXPECT_NE(std::wstring::npos, rows[1].find(L"Alpha"));
-	EXPECT_EQ(0, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(0, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 	EXPECT_NE(fixture.list, ::GetCapture());
 
 	// Downwards past the end: the bottom half of the last row means the end.
@@ -2044,7 +2186,7 @@ TEST(ProjectsPage, DragAndDropMovesTheProjectAndKeepsItSelected)
 	EXPECT_EQ(L"C:\\gamma", fixture.moves[1].first);
 	EXPECT_EQ(std::nullopt, fixture.moves[1].second);
 	EXPECT_EQ((std::vector<std::wstring>{ L"Alpha", L"Beta", L"Gamma" }), fixture.Labels());
-	EXPECT_EQ(2, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(2, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 
 	// A drop where the Project already is does not reach the catalog.
 	fixture.BeginDrag(1);
@@ -2067,17 +2209,17 @@ TEST(ProjectsPage, ClickAndDoubleClickOnAProjectRowNeverMoveIt)
 	fixture.Open();
 	if (::testing::Test::HasFatalFailure()) return;
 	const RECT item = fixture.Row(1);
-	const LPARAM centre = CatalogReorderPage::At(40, (item.top + item.bottom) / 2);
+	const cxx::WindowMessage::Long centre = CatalogReorderPage::At(40, (item.top + item.bottom) / 2);
 	// A press and a release, with a move inside the threshold, is a click.
-	(void)::SendMessageW(fixture.list, WM_LBUTTONDOWN, MK_LBUTTON, centre);
-	(void)::SendMessageW(fixture.list, WM_MOUSEMOVE, MK_LBUTTON,
+	(void)cxx::WindowMessage::Send(fixture.list, WM_LBUTTONDOWN, MK_LBUTTON, centre);
+	(void)cxx::WindowMessage::Send(fixture.list, WM_MOUSEMOVE, MK_LBUTTON,
 		CatalogReorderPage::At(41, (item.top + item.bottom) / 2));
-	(void)::SendMessageW(fixture.list, WM_LBUTTONUP, 0, centre);
-	EXPECT_EQ(1, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	(void)cxx::WindowMessage::Send(fixture.list, WM_LBUTTONUP, 0, centre);
+	EXPECT_EQ(1, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 	EXPECT_EQ(0, fixture.activations);
 	// The double click still switches the Project.
-	(void)::SendMessageW(fixture.list, WM_LBUTTONDBLCLK, MK_LBUTTON, centre);
-	(void)::SendMessageW(fixture.list, WM_LBUTTONUP, 0, centre);
+	(void)cxx::WindowMessage::Send(fixture.list, WM_LBUTTONDBLCLK, MK_LBUTTON, centre);
+	(void)cxx::WindowMessage::Send(fixture.list, WM_LBUTTONUP, 0, centre);
 	EXPECT_EQ(1, fixture.activations);
 	EXPECT_TRUE(fixture.moves.empty());
 	EXPECT_EQ((std::vector<std::wstring>{ L"Alpha", L"Beta", L"Gamma" }), fixture.Labels());
@@ -2092,14 +2234,14 @@ TEST(ProjectsPage, EscapeALostCaptureOrAReleaseOutsideTheRowsCancelTheDrag)
 
 	fixture.BeginDrag(2);
 	fixture.MoveTo(top);
-	(void)::SendMessageW(fixture.list, WM_KEYDOWN, VK_ESCAPE, 0);
+	(void)cxx::WindowMessage::Send(fixture.list, WM_KEYDOWN, VK_ESCAPE, 0);
 	EXPECT_NE(fixture.list, ::GetCapture());
 	fixture.ReleaseAt(top);
 
 	fixture.BeginDrag(2);
 	fixture.MoveTo(top);
 	ASSERT_EQ(fixture.list, ::GetCapture());
-	(void)::SetCapture(fixture.hostWindow);
+	(void)::SetCapture(fixture.parking.get());
 	(void)::ReleaseCapture();
 	fixture.ReleaseAt(top);
 
@@ -2130,12 +2272,12 @@ TEST(ProjectsPage, ARowRebuildDuringADragKeepsTheDragUntilItsProjectIsGone)
 
 	// Another window removed the dragged Project: the rebuild cancels the drag.
 	fixture.BeginDrag(2);
-	std::erase_if(fixture.projects, [](const ProjectEntry& entry) { return *entry.label == L"Beta"; });
+	std::erase_if(fixture.projects, [](const ProjectEntry& entry) { return *entry.Label() == L"Beta"; });
 	fixture.Rebuild();
 	EXPECT_NE(fixture.list, ::GetCapture());
 	fixture.ReleaseAt(top);
 	EXPECT_EQ(1U, fixture.moves.size());
-	EXPECT_EQ(2, ::SendMessageW(fixture.list, LB_GETCOUNT, 0, 0));
+	EXPECT_EQ(2, cxx::WindowMessage::Send(fixture.list, LB_GETCOUNT, 0, 0));
 }
 
 TEST(ProjectsPage, AltUpAndAltDownMoveTheSelectedProjectOnePlace)
@@ -2143,33 +2285,33 @@ TEST(ProjectsPage, AltUpAndAltDownMoveTheSelectedProjectOnePlace)
 	CatalogReorderPage fixture;
 	fixture.Open();
 	if (::testing::Test::HasFatalFailure()) return;
-	const auto press = [&fixture](const WPARAM key) {
+	const auto press = [&fixture](const cxx::WindowMessage::Word key) {
 		MSG message{};
 		message.hwnd = fixture.list;
 		message.message = WM_SYSKEYDOWN;
 		message.wParam = key;
-		message.lParam = static_cast<LPARAM>(1U << 29U);	// the Alt context bit
+		message.lParam = cxx::WindowMessage::ToLong(1U << 29U);	// the Alt context bit
 		return fixture.nativePage->PreTranslateProjection(message);
 	};
 
-	ASSERT_NE(LB_ERR, ::SendMessageW(fixture.list, LB_SETCURSEL, 1, 0));
+	ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(fixture.list, LB_SETCURSEL, 1, 0));
 	EXPECT_TRUE(press(VK_UP));
 	EXPECT_EQ((std::vector<std::wstring>{ L"Beta", L"Alpha", L"Gamma" }), fixture.Labels());
-	EXPECT_EQ(0, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(0, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 	// The first Project cannot move up.
 	EXPECT_TRUE(press(VK_UP));
 	EXPECT_EQ(1U, fixture.moves.size());
 
 	EXPECT_TRUE(press(VK_DOWN));
 	EXPECT_EQ((std::vector<std::wstring>{ L"Alpha", L"Beta", L"Gamma" }), fixture.Labels());
-	EXPECT_EQ(1, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(1, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 	EXPECT_TRUE(press(VK_DOWN));
 	EXPECT_EQ((std::vector<std::wstring>{ L"Alpha", L"Gamma", L"Beta" }), fixture.Labels());
 	ASSERT_EQ(3U, fixture.moves.size());
 	EXPECT_EQ(L"C:\\beta", fixture.moves[2].first);
 	EXPECT_EQ(std::nullopt, fixture.moves[2].second);
 	// The last Project cannot move down.
-	EXPECT_EQ(2, ::SendMessageW(fixture.list, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(2, cxx::WindowMessage::Send(fixture.list, LB_GETCURSEL, 0, 0));
 	EXPECT_TRUE(press(VK_DOWN));
 	EXPECT_EQ(3U, fixture.moves.size());
 	// Other Alt keys are not the page's.
@@ -2245,22 +2387,22 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 		ProjectFolder(roots.current.wstring(), L"Current"),
 		ProjectFolder(roots.other.wstring(), L"Other"),
 	};
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(roots.current.wstring()), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(roots.current.wstring()), L"repo" } }, {} };
 	const auto runner = std::make_shared<ScriptedBranchRunner>();
-	runner->branches.emplace(roots.current.wstring(), "main");
+	runner->ConfigureBranch(roots.current.wstring(), "main");
 
 	// The provider runs on the page's worker. It blocks until the test
 	// releases it, or returns nullopt as soon as the page signals stop.
 	struct SessionProbe final {
-		std::mutex mutex;
-		std::vector<std::wstring> folders;
-		std::vector<DWORD> threads;
+		std::mutex mutex{};
+		std::vector<std::wstring> folders{};
+		std::vector<DWORD> threads{};
 		std::atomic<int> stopped{ 0 };
 	};
 	const auto probe = std::make_shared<SessionProbe>();
-	const HANDLE release = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	const cxx::ResourceHolder<&::CloseHandle> releaseEvent{ ::CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+	const auto release = releaseEvent.get();
 	ASSERT_NE(nullptr, release);
 	constexpr std::int64_t now = 1'000'000;
 	const std::wstring codexId = L"019a0000-0000-7000-8000-000000000001";
@@ -2271,53 +2413,54 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	};
 	std::vector<std::pair<AgentSessionRecord, std::wstring>> resumed;
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [&roots] { return roots.current.wstring(); };
-	options.repositoryRoots = [](const ProjectEntry& project) {
-		const auto path = project.uri.ToWindowsPath();
-		return path.value ? std::optional(std::vector<std::wstring>{ *path.value })
-			: std::nullopt;
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [&roots] { return roots.current.wstring(); },
+		.repositoryRoots = [](const ProjectEntry& project) {
+			const auto path = project.Uri().ToWindowsPath();
+			return path.Value() ? std::optional(std::vector<std::wstring>{ *path.Value() })
+				: std::nullopt;
+		},
+		.activateProject = [](const ProjectEntry&, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.activateWorktree = [](std::wstring_view, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+		.gitDiscoveryFactory = DiscoveryFactory(runner),
+		// The first discovery finds both sessions; later ones find only Claude's.
+		.agentSessions = [probe, release, available](ProjectAgentSessionsQuery query, HANDLE stop)
+			-> std::optional<std::vector<AgentSessionRecord>> {
+			std::size_t call = 0;
+			{
+				std::lock_guard lock(probe->mutex);
+				probe->folders.push_back(std::move(query.folder));
+				probe->threads.push_back(::GetCurrentThreadId());
+				call = probe->folders.size();
+			}
+			const HANDLE handles[] = { release, stop };
+			if (::WaitForMultipleObjects(2, handles, FALSE, 10'000) != WAIT_OBJECT_0) {
+				++probe->stopped;
+				return std::nullopt;
+			}
+			if (call == 1U) return available;
+			return std::vector<AgentSessionRecord>{ available[1] };
+		},
+		.resumeAgentSession = [&resumed](const AgentSessionRecord& session, std::wstring_view folder) {
+			resumed.emplace_back(session, std::wstring(folder));
+			return EProjectsActivationStatus::FocusedCurrentWindow;
+		},
+		.nowUnixSeconds = [] { return std::int64_t{ 1'000'000 }; },
 	};
-	options.activateProject = [](const ProjectEntry&, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.activateWorktree = [](std::wstring_view, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-	options.gitDiscoveryFactory = DiscoveryFactory(runner);
-	// The first discovery finds both sessions; later ones find only Claude's.
-	options.agentSessions = [probe, release, available](ProjectAgentSessionsQuery query, HANDLE stop)
-		-> std::optional<std::vector<AgentSessionRecord>> {
-		std::size_t call = 0;
-		{
-			std::lock_guard lock(probe->mutex);
-			probe->folders.push_back(std::move(query.folder));
-			probe->threads.push_back(::GetCurrentThreadId());
-			call = probe->folders.size();
-		}
-		const HANDLE handles[] = { release, stop };
-		if (::WaitForMultipleObjects(2, handles, FALSE, 10'000) != WAIT_OBJECT_0) {
-			++probe->stopped;
-			return std::nullopt;
-		}
-		if (call == 1U) return available;
-		return std::vector<AgentSessionRecord>{ available[1] };
-	};
-	options.resumeAgentSession = [&resumed](const AgentSessionRecord& session, std::wstring_view folder) {
-		resumed.emplace_back(session, std::wstring(folder));
-		return EProjectsActivationStatus::FocusedCurrentWindow;
-	};
-	options.nowUnixSeconds = [] { return std::int64_t{ 1'000'000 }; };
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 420, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(420, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -2331,12 +2474,15 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
 
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
 	// #411: the container holds two Views, Projects and Sessions, each with its
 	// own list under its own pane header.
-	const HWND projectsList = ::GetDlgItem(pageWindow, 1);
-	const HWND sessionsList = ::GetDlgItem(pageWindow, 2);
+	const auto projectsList = ::GetDlgItem(pageWindow, 1);
+	const auto sessionsList = ::GetDlgItem(pageWindow, 2);
+	ASSERT_NE(projectsList, sessionsList);
+	ASSERT_EQ(pageWindow, ::GetParent(projectsList));
+	ASSERT_EQ(pageWindow, ::GetParent(sessionsList));
 	ASSERT_NE(nullptr, projectsList);
 	ASSERT_NE(nullptr, sessionsList);
 	const auto contains = [](const std::vector<std::wstring>& rows, const std::wstring_view text) {
@@ -2344,7 +2490,7 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	};
 	using Span = std::pair<LONG, LONG>;
 	//! A list's top and bottom in page coordinates; every list spans the width.
-	const auto span = [pageWindow](const HWND list) {
+	const auto span = [pageWindow](const cxx::WindowMessage::Handle list) {
 		RECT rect{};
 		EXPECT_TRUE(::GetWindowRect(list, &rect));
 		::MapWindowPoints(nullptr, pageWindow, reinterpret_cast<POINT*>(&rect), 2);
@@ -2352,13 +2498,12 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 		EXPECT_EQ(420, rect.right);
 		return Span{ rect.top, rect.bottom };
 	};
-	const auto shown = [](const HWND list) {
+	const auto shown = [](const cxx::WindowMessage::Handle list) {
 		return (::GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE) != 0;
 	};
-	const auto rowPoint = [](const HWND list, const int index) {
+	const auto rowPoint = [](const cxx::WindowMessage::Handle list, const int index) {
 		RECT row{};
-		EXPECT_NE(LB_ERR, ::SendMessageW(list, LB_GETITEMRECT, static_cast<WPARAM>(index),
-			reinterpret_cast<LPARAM>(&row)));
+		EXPECT_NE(LB_ERR, cxx::WindowMessage::Send(list, LB_GETITEMRECT, index, &row));
 		return MAKELPARAM((row.left + row.right) / 2, (row.top + row.bottom) / 2);
 	};
 
@@ -2374,7 +2519,7 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	const auto isCurrentWorktreeRow = [](const std::wstring& row) { return row.starts_with(L"main, "); };
 	std::vector<std::wstring> rows;
 	for (int attempt = 0; attempt < 400; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
 		rows = ListBoxRows(projectsList);
 		if (runner->Active() == 0 && std::ranges::any_of(rows, isCurrentWorktreeRow)) break;
 		std::this_thread::sleep_for(5ms);
@@ -2387,7 +2532,7 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	const std::wstring claudeRow = L"[current] Fix login bug, Claude Code, 2h";
 	ASSERT_NE(FALSE, ::SetEvent(release));
 	for (int attempt = 0; attempt < 400; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7073, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7073, 0);
 		if (contains(ListBoxRows(sessionsList), claudeRow)) break;
 		std::this_thread::sleep_for(5ms);
 	}
@@ -2410,17 +2555,17 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 
 	// Hover names the provider, the id, and how to resume. Both Views share
 	// the page's one tooltip.
-	const HWND tooltip = FindListTooltip(sessionsList);
+	const auto tooltip = FindListTooltip(sessionsList);
 	ASSERT_NE(nullptr, tooltip);
 	EXPECT_EQ(tooltip, FindListTooltip(projectsList));
-	(void)::SendMessageW(sessionsList, WM_MOUSEMOVE, 0, rowPoint(sessionsList, claudeIndex));
+	(void)cxx::WindowMessage::Send(sessionsList, WM_MOUSEMOVE, 0, rowPoint(sessionsList, claudeIndex));
 	EXPECT_EQ(L"[current] Fix login bug\nClaude Code - " + claudeId + L"\nDouble-click to resume in a new terminal",
 		ListTooltipText(tooltip, sessionsList));
 
 	// Double-click resumes the session in its own folder, and so does Enter.
-	ASSERT_NE(LB_ERR, ::SendMessageW(sessionsList, LB_SETCURSEL, claudeIndex, 0));
-	(void)::SendMessageW(pageWindow, WM_COMMAND,
-		MAKEWPARAM(::GetDlgCtrlID(sessionsList), LBN_DBLCLK), reinterpret_cast<LPARAM>(sessionsList));
+	ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(sessionsList, LB_SETCURSEL, claudeIndex, 0));
+	(void)cxx::WindowMessage::Send(pageWindow, WM_COMMAND,
+		MAKEWPARAM(::GetDlgCtrlID(sessionsList), LBN_DBLCLK), cxx::WindowMessage::ToLong(sessionsList));
 	ASSERT_EQ(1U, resumed.size());
 	EXPECT_EQ(available[1], resumed[0].first);
 	EXPECT_TRUE(IsSameAgentSessionFolder(roots.current.wstring(), resumed[0].second));
@@ -2428,17 +2573,17 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	enter.hwnd = sessionsList;
 	enter.message = WM_KEYDOWN;
 	enter.wParam = VK_RETURN;
-	ASSERT_NE(LB_ERR, ::SendMessageW(sessionsList, LB_SETCURSEL, codexIndex, 0));
+	ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(sessionsList, LB_SETCURSEL, codexIndex, 0));
 	EXPECT_TRUE(nativePage->PreTranslateProjection(enter));
 	ASSERT_EQ(2U, resumed.size());
 	EXPECT_EQ(available[0], resumed[1].first);
 
 	// #412: a single click on a session row only selects it, because resuming
 	// starts a process.
-	const LPARAM claudePoint = rowPoint(sessionsList, claudeIndex);
-	(void)::SendMessageW(sessionsList, WM_LBUTTONDOWN, MK_LBUTTON, claudePoint);
-	(void)::SendMessageW(sessionsList, WM_LBUTTONUP, 0, claudePoint);
-	EXPECT_EQ(claudeIndex, ::SendMessageW(sessionsList, LB_GETCURSEL, 0, 0));
+	const cxx::WindowMessage::Long claudePoint = rowPoint(sessionsList, claudeIndex);
+	(void)cxx::WindowMessage::Send(sessionsList, WM_LBUTTONDOWN, MK_LBUTTON, claudePoint);
+	(void)cxx::WindowMessage::Send(sessionsList, WM_LBUTTONUP, 0, claudePoint);
+	EXPECT_EQ(claudeIndex, cxx::WindowMessage::Send(sessionsList, LB_GETCURSEL, 0, 0));
 	EXPECT_EQ(2U, resumed.size());
 
 	// #416: the Sessions list is ordered by pin and recency, so it offers no
@@ -2446,11 +2591,11 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	// press-and-move selection, which follows the pointer to the other row.
 	{
 		const auto sessionRowsBefore = ListBoxRows(sessionsList);
-		const LPARAM codexPoint = rowPoint(sessionsList, codexIndex);
-		(void)::SendMessageW(sessionsList, WM_LBUTTONDOWN, MK_LBUTTON, claudePoint);
-		(void)::SendMessageW(sessionsList, WM_MOUSEMOVE, MK_LBUTTON, codexPoint);
-		EXPECT_EQ(codexIndex, ::SendMessageW(sessionsList, LB_GETCURSEL, 0, 0));
-		(void)::SendMessageW(sessionsList, WM_LBUTTONUP, 0, codexPoint);
+		const cxx::WindowMessage::Long codexPoint = rowPoint(sessionsList, codexIndex);
+		(void)cxx::WindowMessage::Send(sessionsList, WM_LBUTTONDOWN, MK_LBUTTON, claudePoint);
+		(void)cxx::WindowMessage::Send(sessionsList, WM_MOUSEMOVE, MK_LBUTTON, codexPoint);
+		EXPECT_EQ(codexIndex, cxx::WindowMessage::Send(sessionsList, LB_GETCURSEL, 0, 0));
+		(void)cxx::WindowMessage::Send(sessionsList, WM_LBUTTONUP, 0, codexPoint);
 		EXPECT_NE(sessionsList, ::GetCapture());
 		EXPECT_EQ(sessionRowsBefore, ListBoxRows(sessionsList));
 		EXPECT_EQ(2U, resumed.size());
@@ -2459,8 +2604,8 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	// A click on a pane header collapses that View and gives its space to the
 	// other one; the press and the release must both land on the header.
 	const auto clickPage = [pageWindow](const int pressY, const int releaseY) {
-		(void)::SendMessageW(pageWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, pressY));
-		(void)::SendMessageW(pageWindow, WM_LBUTTONUP, 0, MAKELPARAM(100, releaseY));
+		(void)cxx::WindowMessage::Send(pageWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, pressY));
+		(void)cxx::WindowMessage::Send(pageWindow, WM_LBUTTONUP, 0, MAKELPARAM(100, releaseY));
 	};
 	clickPage(211, 100);
 	EXPECT_TRUE(shown(sessionsList));
@@ -2487,15 +2632,15 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 
 	// Dragging the sash moves the boundary, measured from the drag's origin;
 	// neither body shrinks below VS Code's 120-DIP minimum.
-	(void)::SendMessageW(pageWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 200));
-	(void)::SendMessageW(pageWindow, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(100, 150));
+	(void)cxx::WindowMessage::Send(pageWindow, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 200));
+	(void)cxx::WindowMessage::Send(pageWindow, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(100, 150));
 	EXPECT_EQ(Span(22, 148), span(projectsList));
 	EXPECT_EQ(Span(172, 400), span(sessionsList));
-	(void)::SendMessageW(pageWindow, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(100, 0));
+	(void)cxx::WindowMessage::Send(pageWindow, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(100, 0));
 	EXPECT_EQ(Span(22, 140), span(projectsList));
 	EXPECT_EQ(Span(164, 400), span(sessionsList));
-	(void)::SendMessageW(pageWindow, WM_LBUTTONUP, 0, MAKELPARAM(100, 0));
-	(void)::SendMessageW(pageWindow, WM_MOUSEMOVE, 0, MAKELPARAM(100, 300));
+	(void)cxx::WindowMessage::Send(pageWindow, WM_LBUTTONUP, 0, MAKELPARAM(100, 0));
+	(void)cxx::WindowMessage::Send(pageWindow, WM_MOUSEMOVE, 0, MAKELPARAM(100, 300));
 	EXPECT_EQ(Span(164, 400), span(sessionsList));
 	// The split survives a collapse and an expand.
 	clickPage(153, 153);
@@ -2510,8 +2655,8 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	EXPECT_TRUE(nativePage->PreTranslateProjection(refresh));
 	EXPECT_TRUE(contains(ListBoxRows(sessionsList), codexRow));
 	for (int attempt = 0; attempt < 400; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7073, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7073, 0);
 		rows = ListBoxRows(sessionsList);
 		if (!contains(rows, codexRow) && runner->Active() == 0) break;
 		std::this_thread::sleep_for(5ms);
@@ -2544,8 +2689,6 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	EXPECT_EQ(2U, resumed.size());
 	EXPECT_EQ(0, runner->Active());
 	page.reset();
-	::DestroyWindow(hostWindow);
-	::CloseHandle(release);
 }
 
 // #410: an agent CLI writes its session file only after the first message, so
@@ -2561,9 +2704,8 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 
 	TemporaryProjectRoots roots;
 	std::vector<ProjectEntry> projects{ ProjectFolder(roots.current.wstring(), L"Current") };
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(roots.current.wstring()), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(roots.current.wstring()), L"repo" } }, {} };
 	constexpr std::int64_t now = 1'000'000;
 	std::vector<ProjectAgentEntry> agents{ { L"terminal-instance:1", 1, L"Codex", L"" } };
 	std::function<void()> agentsChanged;
@@ -2571,46 +2713,47 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 	std::atomic<bool> covering{ false };
 	const std::wstring codexId = L"019a0000-0000-7000-8000-000000000001";
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [&roots] { return roots.current.wstring(); };
-	options.repositoryRoots = [](const ProjectEntry&) {
-		return std::optional(std::vector<std::wstring>{});
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [&roots] { return roots.current.wstring(); },
+		.repositoryRoots = [](const ProjectEntry&) {
+			return std::optional(std::vector<std::wstring>{});
+		},
+		.activateProject = [](const ProjectEntry&, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.activateWorktree = [](std::wstring_view, bool) {
+			return EProjectsActivationStatus::Failed;
+		},
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+		.agents = [&agents](bool) { return agents; },
+		.activateAgent = [](std::uint64_t) { return EProjectsActivationStatus::Failed; },
+		.agentsChanged = [&agentsChanged](std::function<void()> listener) {
+			agentsChanged = std::move(listener);
+		},
+		// Until `covering`, the folder has no Codex session, only an unrelated
+		// Claude Code one named after the call, which shows when each discovery
+		// was accepted. Afterwards it has one Codex session as recent as the agent row.
+		.agentSessions = [&calls, &covering, codexId](ProjectAgentSessionsQuery, HANDLE)
+			-> std::optional<std::vector<AgentSessionRecord>> {
+			const int call = ++calls;
+			if (!covering.load()) {
+				return std::vector<AgentSessionRecord>{ { EAgentSessionProvider::ClaudeCode,
+					L"claude-" + std::to_wstring(call), L"Unrelated " + std::to_wstring(call), now } };
+			}
+			return std::vector<AgentSessionRecord>{
+				{ EAgentSessionProvider::Codex, codexId, L"Catch-up session", now } };
+		},
+		.nowUnixSeconds = [] { return now; },
 	};
-	options.activateProject = [](const ProjectEntry&, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.activateWorktree = [](std::wstring_view, bool) {
-		return EProjectsActivationStatus::Failed;
-	};
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-	options.agents = [&agents](bool) { return agents; };
-	options.activateAgent = [](std::uint64_t) { return EProjectsActivationStatus::Failed; };
-	options.agentsChanged = [&agentsChanged](std::function<void()> listener) {
-		agentsChanged = std::move(listener);
-	};
-	// Until `covering`, the folder has no Codex session, only an unrelated
-	// Claude Code one named after the call, which shows when each discovery
-	// was accepted. Afterwards it has one Codex session as recent as the agent row.
-	options.agentSessions = [&calls, &covering, codexId](ProjectAgentSessionsQuery, HANDLE)
-		-> std::optional<std::vector<AgentSessionRecord>> {
-		const int call = ++calls;
-		if (!covering.load()) {
-			return std::vector<AgentSessionRecord>{ { EAgentSessionProvider::ClaudeCode,
-				L"claude-" + std::to_wstring(call), L"Unrelated " + std::to_wstring(call), now } };
-		}
-		return std::vector<AgentSessionRecord>{
-			{ EAgentSessionProvider::Codex, codexId, L"Catch-up session", now } };
-	};
-	options.nowUnixSeconds = [] { return now; };
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 420, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	auto parking = CreateProjectHost(420, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented,
 		page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
@@ -2624,9 +2767,9 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
 
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
-	const HWND sessionsList = ::GetDlgItem(pageWindow, 2);
+	const auto sessionsList = ::GetDlgItem(pageWindow, 2);
 	ASSERT_NE(nullptr, sessionsList);
 	const auto hasRow = [sessionsList](const std::wstring& prefix) {
 		return std::ranges::any_of(ListBoxRows(sessionsList), [&prefix](const std::wstring& row) {
@@ -2637,7 +2780,7 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 	// the Sessions View shows the row that discovery returned.
 	const auto settle = [pageWindow, &hasRow](const std::wstring& prefix) {
 		for (int attempt = 0; attempt < 400; ++attempt) {
-			(void)::SendMessageW(pageWindow, WM_TIMER, 0x7073, 0);
+			(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7073, 0);
 			if (hasRow(prefix)) return true;
 			std::this_thread::sleep_for(5ms);
 		}
@@ -2646,7 +2789,7 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 	const auto unrelated = [](const int call) {
 		return L"Unrelated " + std::to_wstring(call) + L", Claude Code";
 	};
-	const auto catchUpTick = [pageWindow] { (void)::SendMessageW(pageWindow, WM_TIMER, 0x7074, 0); };
+	const auto catchUpTick = [pageWindow] { (void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7074, 0); };
 	const std::wstring catchUpRow = L"Catch-up session, Codex";
 
 	ASSERT_TRUE(settle(unrelated(1)));
@@ -2668,7 +2811,18 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 	covering = true;
 	agents = { { L"terminal-instance:2", 2, L"Codex", L"" } };
 	ASSERT_TRUE(static_cast<bool>(agentsChanged));
-	(void)::SendMessageW(pageWindow, WM_APP + 0x72, 0, 0);
+	// A raw message has no pending notification to consume. Drive the real
+	// registered callback, including deduplication during a burst.
+	constexpr UINT changed = WM_APP + 0x72;
+	MSG notification{};
+	ASSERT_FALSE(::PeekMessageW(&notification, pageWindow, changed, changed, PM_NOREMOVE));
+	agentsChanged();
+	agentsChanged();
+	ASSERT_TRUE(::PeekMessageW(&notification, pageWindow, changed, changed, PM_REMOVE));
+	ASSERT_EQ(pageWindow, notification.hwnd);
+	MSG duplicate{};
+	EXPECT_FALSE(::PeekMessageW(&duplicate, pageWindow, changed, changed, PM_NOREMOVE));
+	::DispatchMessageW(&notification);
 	ASSERT_TRUE(settle(catchUpRow));
 	EXPECT_EQ(14, calls.load());
 	catchUpTick();
@@ -2679,7 +2833,6 @@ TEST(ProjectsPage, CatchUpRediscoversUntilEachAgentHasItsOwnSessionWithinTheAtte
 	nativePage->DeactivateProjection();
 	EXPECT_EQ(workbench::viewcontainer::EViewContainerPageCloseStatus::Closed, page->Close());
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 TEST(ControlPlatformProjectCatalogStore, UsesDedicatedProfileUserAddress)
@@ -2699,15 +2852,15 @@ TEST(ControlPlatformProjectCatalogStore, UsesDedicatedProfileUserAddress)
 		},
 		.operationIdFactory = [] { return std::string("project-catalog-test"); },
 	};
-	CControlPlatformProjectCatalogStore store(kProfileId, std::move(dependencies));
+	CControlPlatformProjectCatalogStore store(kProfileId, std::move(dependencies), kProjectCatalogStorageKey);
 	EXPECT_EQ(EProjectCatalogStoreLoadStatus::NotFound, store.Load().status);
 	EXPECT_EQ(EProjectCatalogStoreSaveStatus::Succeeded,
 		store.Save("{\"version\":1,\"entries\":[]}").status);
 	ASSERT_TRUE(request.has_value());
-	ASSERT_EQ(1U, request->mutations.size());
-	EXPECT_EQ(EStorageTarget::User, request->mutations[0].target);
+	ASSERT_EQ(1U, request->Mutations().size());
+	EXPECT_EQ(EStorageTarget::User, request->Mutations()[0].Target());
 	EXPECT_EQ(StorageAddress(EStorageScope::Profile, kProfileId,
-		"workbench.projects", "state"), request->mutations[0].address);
+		"workbench.projects", "state"), request->Mutations()[0].Address());
 }
 
 // #408: pinned sessions lead, the display count bounds the unmarked ones, and
@@ -2729,7 +2882,8 @@ TEST(ProjectsModel, SessionsViewOrdersPinnedThenListedThenTheArchivedGroup)
 
 	const auto labels = [](const AgentSessionsProjection& projection) {
 		std::vector<std::wstring> result;
-		for (const auto& row : projection.rows) result.push_back(row.label);
+		std::ranges::transform(projection.rows, std::back_inserter(result),
+			[](const auto& row) { return row.label; });
 		return result;
 	};
 	const auto collapsed = ProjectAgentSessions(input);
@@ -2816,9 +2970,9 @@ TEST(ControlPlatformProjectCatalogStore, SessionViewStateUsesItsOwnKeyUnderThePr
 	ASSERT_TRUE(payload.has_value());
 	EXPECT_EQ(EProjectCatalogStoreSaveStatus::Succeeded, store.Save(*payload).status);
 	ASSERT_TRUE(request.has_value());
-	ASSERT_EQ(1U, request->mutations.size());
-	EXPECT_EQ(EStorageTarget::User, request->mutations[0].target);
-	EXPECT_EQ(expected, request->mutations[0].address);
+	ASSERT_EQ(1U, request->Mutations().size());
+	EXPECT_EQ(EStorageTarget::User, request->Mutations()[0].Target());
+	EXPECT_EQ(expected, request->Mutations()[0].Address());
 }
 
 namespace {
@@ -2835,8 +2989,8 @@ public:
 		return true;
 	}
 
-	AgentSessionViewState state;
-	int loads = 0;
+	AgentSessionViewState state{};
+	int loads{};
 };
 
 } // namespace
@@ -2861,11 +3015,10 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 
 	TemporaryProjectRoots roots;
 	std::vector<ProjectEntry> projects{ ProjectFolder(roots.current.wstring(), L"Current") };
-	config::WorkspaceContextSnapshot workspace;
-	workspace.kind = config::EWorkspaceKind::Folder;
-	workspace.folders.push_back({ FileUri(roots.current.wstring()), L"repo" });
+	const config::WorkspaceContextSnapshot workspace{ 0, 0, config::EWorkspaceKind::Folder,
+		std::nullopt, { { FileUri(roots.current.wstring()), L"repo" } }, {} };
 	const auto runner = std::make_shared<ScriptedBranchRunner>();
-	runner->branches.emplace(roots.current.wstring(), "main");
+	runner->ConfigureBranch(roots.current.wstring(), "main");
 
 	constexpr std::int64_t now = 1'000'000;
 	const std::wstring codexId = L"019a0000-0000-7000-8000-000000000001";
@@ -2877,12 +3030,12 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 
 	//! The agents' stores as the worker threads see them.
 	struct Stores final {
-		std::mutex mutex;
-		std::vector<AgentSessionRecord> sessions;
-		std::vector<ProjectAgentSessionsQuery> queries;
-		std::vector<std::wstring> renames;	//! "<identity>|<folder is current>|<title>"
-		std::vector<std::wstring> removals;
-		std::vector<DWORD> operationThreads;
+		std::mutex mutex{};
+		std::vector<AgentSessionRecord> sessions{};
+		std::vector<ProjectAgentSessionsQuery> queries{};
+		std::vector<std::wstring> renames{};	//! "<identity>|<folder is current>|<title>"
+		std::vector<std::wstring> removals{};
+		std::vector<DWORD> operationThreads{};
 		EAgentSessionOperationStatus renameStatus{ EAgentSessionOperationStatus::Succeeded };
 		EAgentSessionOperationStatus removeStatus{ EAgentSessionOperationStatus::Succeeded };
 	};
@@ -2913,32 +3066,13 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	std::optional<std::pair<EAgentSessionCommand, std::size_t>> choice;
 	const std::wstring currentFolder = roots.current.wstring();
 
-	ProjectsPageOptions options;
-	options.projects = [&projects] { return std::optional(projects); };
-	options.workspace = [&workspace] { return workspace; };
-	options.workspaceRoot = [&roots] { return roots.current.wstring(); };
-	options.repositoryRoots = [](const ProjectEntry& project) {
-		const auto path = project.uri.ToWindowsPath();
-		return path.value ? std::optional(std::vector<std::wstring>{ *path.value }) : std::nullopt;
-	};
-	options.activateProject = [](const ProjectEntry&, bool) { return EProjectsActivationStatus::Failed; };
-	options.activateWorktree = [](std::wstring_view, bool) { return EProjectsActivationStatus::Failed; };
-	options.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; };
-	options.gitDiscoveryFactory = DiscoveryFactory(runner);
-	options.agentSessions = [stores](ProjectAgentSessionsQuery query, HANDLE)
-		-> std::optional<std::vector<AgentSessionRecord>> {
-		std::lock_guard lock(stores->mutex);
-		stores->queries.push_back(std::move(query));
-		return stores->sessions;
-	};
-	options.resumeAgentSession = [&resumed](const AgentSessionRecord& session, std::wstring_view folder) {
-		resumed.emplace_back(session, std::wstring(folder));
-		return EProjectsActivationStatus::FocusedCurrentWindow;
-	};
-	options.nowUnixSeconds = [] { return std::int64_t{ 1'000'000 }; };
-	auto& seams = options.sessionManagement;
+	ProjectAgentSessionManagement seams;
 	seams.viewState = [&viewState]() -> IAgentSessionViewStateService* { return &viewState; };
-	seams.promptTitle = [&enteredTitle](const AgentSessionRecord&) { return enteredTitle; };
+	bool failPrompt = false;
+	seams.promptTitle = [&](const AgentSessionRecord&) {
+		if (std::exchange(failPrompt, false)) throw std::runtime_error("prompt");
+		return enteredTitle;
+	};
 	seams.confirmDelete = [&confirmations, &confirmDelete](const AgentSessionRecord& session, const bool permanent) {
 		confirmations.emplace_back(AgentSessionIdentity(session), permanent);
 		return confirmDelete;
@@ -2947,9 +3081,10 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 		copied.emplace_back(text);
 		return true;
 	};
-	seams.rename = [stores, currentFolder](AgentSessionRecord session, std::wstring folder, std::wstring title, HANDLE) {
+	seams.rename = [stores, currentFolder](const AgentSessionRecord& session, const std::wstring& folder, const std::wstring& title, HANDLE) {
 		std::lock_guard lock(stores->mutex);
 		stores->operationThreads.push_back(::GetCurrentThreadId());
+		if (title == L"Worker exception") throw std::runtime_error("rename");
 		stores->renames.push_back(AgentSessionIdentity(session)
 			+ (IsSameAgentSessionFolder(folder, currentFolder) ? L"|current|" : L"|other|") + title);
 		if (stores->renameStatus == EAgentSessionOperationStatus::Succeeded) {
@@ -2977,20 +3112,47 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 		-> std::optional<std::size_t> {
 		menus.push_back(offered);
 		if (!choice) return std::nullopt;
-		for (std::size_t index = 0; index < offered.size(); ++index) {
-			if (offered[index].command == choice->first && offered[index].displayCount == choice->second) return index;
-		}
+		const auto match = std::ranges::find_if(offered, [&choice](const auto& item) {
+			return item.command == choice->first && item.displayCount == choice->second;
+		});
+		if (match != offered.end()) return static_cast<std::size_t>(match - offered.begin());
 		ADD_FAILURE() << "menu " << menus.size() << " does not offer command "
 			<< static_cast<int>(choice->first) << " among " << offered.size() << " entries";
 		return std::nullopt;
 	};
 
-	const HWND hostWindow = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-		0, 0, 420, 400, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	const ProjectsPageOptions options{
+		.projects = [&projects] { return std::optional(projects); },
+		.workspace = [&workspace] { return workspace; },
+		.workspaceRoot = [&roots] { return roots.current.wstring(); },
+		.repositoryRoots = [](const ProjectEntry& project) {
+			const auto path = project.Uri().ToWindowsPath();
+			return path.Value() ? std::optional(std::vector<std::wstring>{ *path.Value() }) : std::nullopt;
+		},
+		.activateProject = [](const ProjectEntry&, bool) { return EProjectsActivationStatus::Failed; },
+		.activateWorktree = [](std::wstring_view, bool) { return EProjectsActivationStatus::Failed; },
+		.removeProject = [](const ProjectEntry&) { return EProjectsRemovalStatus::Failed; },
+		.gitDiscoveryFactory = DiscoveryFactory(runner),
+		.agentSessions = [stores](ProjectAgentSessionsQuery query, HANDLE)
+			-> std::optional<std::vector<AgentSessionRecord>> {
+			std::lock_guard lock(stores->mutex);
+			stores->queries.push_back(std::move(query));
+			return stores->sessions;
+		},
+		.resumeAgentSession = [&resumed](const AgentSessionRecord& session, std::wstring_view folder) {
+			resumed.emplace_back(session, std::wstring(folder));
+			return EProjectsActivationStatus::FocusedCurrentWindow;
+		},
+		.sessionManagement = std::move(seams),
+		.nowUnixSeconds = [] { return std::int64_t{ 1'000'000 }; },
+	};
+
+	auto parking = CreateProjectHost(420, 400);
+	const auto hostWindow = parking.get();
 	ASSERT_NE(nullptr, hostWindow);
-	auto page = CreateProjectsPage(hostWindow, std::move(options));
+	auto page = CreateProjectsPage(hostWindow, options);
 	ASSERT_NE(nullptr, page);
-	const auto nativeHost = reinterpret_cast<workbench::viewcontainer::ViewContainerNativeHandle>(hostWindow);
+	const auto nativeHost = cxx::WindowMessage::ToWord(hostWindow);
 	ASSERT_EQ(workbench::viewcontainer::EViewContainerPageReparentStatus::Reparented, page->Reparent(nativeHost));
 	const workbench::viewcontainer::ViewContainerPageHost host{
 		"workbench.parts.sidebar", workbench::layout::EViewContainerLocation::Sidebar, nativeHost };
@@ -3001,9 +3163,9 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	nativePage->LayoutProjection(bounds, bounds, 96);
 	nativePage->SetProjectionVisible(true);
 	nativePage->ActivateProjection();
-	const HWND pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
+	const auto pageWindow = ::FindWindowExW(hostWindow, nullptr, L"SakuraProjectsPage", nullptr);
 	ASSERT_NE(nullptr, pageWindow);
-	const HWND sessionsList = ::GetDlgItem(pageWindow, 2);
+	const auto sessionsList = ::GetDlgItem(pageWindow, 2);
 	ASSERT_NE(nullptr, sessionsList);
 
 	const std::wstring codexRow = L"Add a sessions node, Codex, 2m";
@@ -3014,9 +3176,9 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	//! and at least `queries` discoveries have run.
 	const auto waitFor = [&](const Rows& expected, const std::size_t queries) {
 		for (int attempt = 0; attempt < 600; ++attempt) {
-			(void)::SendMessageW(pageWindow, WM_TIMER, 0x7072, 0);
-			(void)::SendMessageW(pageWindow, WM_TIMER, 0x7075, 0);
-			(void)::SendMessageW(pageWindow, WM_TIMER, 0x7073, 0);
+			(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7072, 0);
+			(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7075, 0);
+			(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7073, 0);
 			if (queryCount() >= queries && ListBoxRows(sessionsList) == expected) return;
 			std::this_thread::sleep_for(5ms);
 		}
@@ -3032,16 +3194,17 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	//! A right click on the row with this text, in screen coordinates.
 	const auto rightClick = [&](const std::wstring& text) {
 		RECT row{};
-		ASSERT_NE(LB_ERR, ::SendMessageW(sessionsList, LB_GETITEMRECT, static_cast<WPARAM>(rowIndex(text)),
-			reinterpret_cast<LPARAM>(&row)));
+		ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(sessionsList, LB_GETITEMRECT, cxx::WindowMessage::ToWord(rowIndex(text)),
+			cxx::WindowMessage::ToLong(&row)));
 		POINT point{ (row.left + row.right) / 2, (row.top + row.bottom) / 2 };
 		ASSERT_NE(FALSE, ::ClientToScreen(sessionsList, &point));
-		(void)::SendMessageW(sessionsList, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(sessionsList),
+		(void)cxx::WindowMessage::Send(sessionsList, WM_CONTEXTMENU, cxx::WindowMessage::ToWord(sessionsList),
 			MAKELPARAM(point.x, point.y));
 	};
 	const auto commands = [](const std::vector<AgentSessionMenuItem>& menu) {
 		std::vector<EAgentSessionCommand> result;
-		for (const auto& item : menu) result.push_back(item.command);
+		std::ranges::transform(menu, std::back_inserter(result),
+			[](const auto& item) { return item.command; });
 		return result;
 	};
 	using Command = EAgentSessionCommand;
@@ -3053,9 +3216,9 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	EXPECT_TRUE(IsSameAgentSessionFolder(currentFolder, lastQuery().folder));
 
 	// A right click selects the row under it and offers that row's menu.
-	ASSERT_NE(LB_ERR, ::SendMessageW(sessionsList, LB_SETCURSEL, 0, 0));
+	ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(sessionsList, LB_SETCURSEL, 0, 0));
 	rightClick(claudeRow);
-	EXPECT_EQ(1, ::SendMessageW(sessionsList, LB_GETCURSEL, 0, 0));
+	EXPECT_EQ(1, cxx::WindowMessage::Send(sessionsList, LB_GETCURSEL, 0, 0));
 	ASSERT_EQ(1U, menus.size());
 	EXPECT_EQ((std::vector<Command>{ Command::Resume, Command::Rename, Command::Pin, Command::Archive,
 		Command::CopyId, Command::CopyResumeCommand, Command::Delete, Command::ShowCount, Command::ShowCount,
@@ -3076,9 +3239,9 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	EXPECT_EQ(Command::Unpin, menus.back()[2].command);
 
 	// Shift+F10 (position -1) opens the menu of the selected row: archive Pi.
-	ASSERT_NE(LB_ERR, ::SendMessageW(sessionsList, LB_SETCURSEL, rowIndex(piRow), 0));
+	ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(sessionsList, LB_SETCURSEL, rowIndex(piRow), 0));
 	choice = { Command::Archive, 0 };
-	(void)::SendMessageW(sessionsList, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(sessionsList), static_cast<LPARAM>(-1));
+	(void)cxx::WindowMessage::Send(sessionsList, WM_CONTEXTMENU, cxx::WindowMessage::ToWord(sessionsList), cxx::WindowMessage::ToLong(-1));
 	EXPECT_EQ((std::vector<std::wstring>{ piIdentity }), viewState.state.archived);
 	const std::wstring archivedRow = L"Archived (1)";
 	waitFor({ claudeRow + pinnedSuffix, codexRow, archivedRow }, 3);
@@ -3102,11 +3265,11 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	// A single click opens the group; its rows offer Unarchive and no Pin.
 	const auto clickRow = [&](const std::wstring& text) {
 		RECT row{};
-		ASSERT_NE(LB_ERR, ::SendMessageW(sessionsList, LB_GETITEMRECT, static_cast<WPARAM>(rowIndex(text)),
-			reinterpret_cast<LPARAM>(&row)));
-		const LPARAM point = MAKELPARAM((row.left + row.right) / 2, (row.top + row.bottom) / 2);
-		(void)::SendMessageW(sessionsList, WM_LBUTTONDOWN, MK_LBUTTON, point);
-		(void)::SendMessageW(sessionsList, WM_LBUTTONUP, 0, point);
+		ASSERT_NE(LB_ERR, cxx::WindowMessage::Send(sessionsList, LB_GETITEMRECT, cxx::WindowMessage::ToWord(rowIndex(text)),
+			cxx::WindowMessage::ToLong(&row)));
+		const cxx::WindowMessage::Long point = MAKELPARAM((row.left + row.right) / 2, (row.top + row.bottom) / 2);
+		(void)cxx::WindowMessage::Send(sessionsList, WM_LBUTTONDOWN, MK_LBUTTON, point);
+		(void)cxx::WindowMessage::Send(sessionsList, WM_LBUTTONUP, 0, point);
 	};
 	clickRow(archivedRow);
 	EXPECT_EQ((Rows{ claudeRow + pinnedSuffix, codexRow, archivedRow, piRow }), ListBoxRows(sessionsList));
@@ -3161,7 +3324,7 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	}
 	rightClick(piRow);
 	for (int attempt = 0; attempt < 600 && failures.size() < 2U; ++attempt) {
-		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7075, 0);
+		(void)cxx::WindowMessage::Send(pageWindow, WM_TIMER, 0x7075, 0);
 		std::this_thread::sleep_for(5ms);
 	}
 	ASSERT_EQ(2U, failures.size());
@@ -3201,11 +3364,23 @@ TEST(ProjectsPage, SessionContextMenuManagesTheRowItWasOpenedFor)
 	waitFor({ renamedRow, piRow }, 9);
 	EXPECT_TRUE(viewState.state.pinned.empty());
 
+	// A prompt fault never starts a worker. If the following accepted
+	// command faults on its worker, Close observes and reports it once.
+	const auto priorFailures = failures.size();
+	choice = { Command::Rename, 0 };
+	failPrompt = true;
+	rightClick(piRow);
+	ASSERT_EQ(priorFailures + 1, failures.size());
+	EXPECT_EQ(std::pair(Command::Rename, EAgentSessionOperationStatus::Failed), failures.back());
+	enteredTitle = L"Worker exception";
+	rightClick(piRow);
 	nativePage->DeactivateProjection();
 	EXPECT_EQ(workbench::viewcontainer::EViewContainerPageCloseStatus::Closed, page->Close());
+	ASSERT_EQ(priorFailures + 2, failures.size());
+	EXPECT_EQ(std::pair(Command::Rename, EAgentSessionOperationStatus::Failed), failures.back());
+	EXPECT_EQ(9U, queryCount());
 	EXPECT_EQ(0, runner->Active());
 	page.reset();
-	::DestroyWindow(hostWindow);
 }
 
 TEST(ProjectsPage, RowTextSplitGivesTheLabelPriorityOverTheTrailingText)

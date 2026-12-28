@@ -16,6 +16,8 @@
 #define SAKURA_CNORMALPROCESS_F2808B31_61DC_4BE0_8661_9626478AC7F9_H_
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
+
 #include <memory>
 
 #include "global.h"
@@ -41,11 +43,12 @@ class CNormalProcess final : public CProcess {
 public:
 	//コンストラクタ・デストラクタ
 	CNormalProcess( HINSTANCE hInstance, LPCWSTR lpCmdLine );
-	~CNormalProcess();
+	~CNormalProcess() override;
 	[[nodiscard]] std::shared_ptr<terminal::CTerminalRuntimeService>
 		GetTerminalRuntimeService() const noexcept override;
 	[[nodiscard]] std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService>
 		GetTerminalLaunchProfiles() const noexcept override;
+	[[nodiscard]] bool OpenRemoteProjectWindow(std::wstring profileId, std::string evidence) override;
 
 protected:
 	//プロセスハンドラ
@@ -55,7 +58,7 @@ protected:
 
 	//実装補助
 	HANDLE _GetInitializeMutex(bool& abandoned) const; // 2002/2/8 aroka
-	void	OpenFiles(HWND hEditWnd) const;
+	void	OpenFiles(cxx::WindowMessage::Handle hEditWnd, int maxFiles) const;
 
 private:
 	bool StartEditorControlPlatform();

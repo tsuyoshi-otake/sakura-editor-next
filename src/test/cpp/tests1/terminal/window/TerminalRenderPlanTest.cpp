@@ -2,14 +2,15 @@
 #include "pch.h"
 
 #include "terminal/model/TerminalModel.h"
-#include "terminal/window/TerminalDWriteRenderer.h"
-#include "terminal/window/TerminalRenderPlan.h"
+#include "terminal/presentation/TerminalDWriteRenderer.h"
+#include "terminal/presentation/TerminalRenderPlan.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <string_view>
 
@@ -30,30 +31,26 @@ public:
 	std::uint64_t Generation() const noexcept override { return generation; }
 };
 
-TerminalRenderStyle ResolveStyle(void*, const TerminalAttributes&, bool selected) noexcept
+TerminalRenderStyle ResolveStyle(const void*, const TerminalAttributes&, bool selected) noexcept
 {
 	return { RGB(0xDC, 0xDF, 0xE4), selected ? RGB(0x40, 0x50, 0x70) : RGB(0x28, 0x2C, 0x34),
 		false, false, false, selected };
 }
 
-struct CountingStyleResolverContext final {
-	std::size_t calls{};
-};
-
 TerminalRenderStyle CountingStyle(const TerminalAttributes& attributes, bool selected) noexcept
 {
-	const auto value = attributes.foreground.value;
+	const auto value = attributes.Foreground().value;
 	return {
 		RGB(static_cast<BYTE>((value >> 16) & 0xFF), static_cast<BYTE>((value >> 8) & 0xFF),
 			static_cast<BYTE>(value & 0xFF)),
 		selected ? RGB(0x40, 0x50, 0x70) : RGB(0x28, 0x2C, 0x34),
-		attributes.bold, attributes.underline, attributes.inverse, selected, false,
+		attributes.Bold(), attributes.Underline(), attributes.Inverse(), selected, false,
 	};
 }
 
-TerminalRenderStyle ResolveCountingStyle(void* context, const TerminalAttributes& attributes, bool selected) noexcept
+TerminalRenderStyle ResolveCountingStyle(const void* context, const TerminalAttributes& attributes, bool selected) noexcept
 {
-	++static_cast<CountingStyleResolverContext*>(context)->calls;
+	++static_cast<const std::reference_wrapper<std::size_t>*>(context)->get();
 	return CountingStyle(attributes, selected);
 }
 
@@ -63,7 +60,7 @@ struct SurfaceStyleCase final {
 	bool usesSurfaceDefaultBackground{};
 };
 
-TerminalRenderStyle ResolveSurfaceStyle(void* context, const TerminalAttributes&, bool selected) noexcept
+TerminalRenderStyle ResolveSurfaceStyle(const void* context, const TerminalAttributes&, bool selected) noexcept
 {
 	const auto& style = *static_cast<const SurfaceStyleCase*>(context);
 	return { RGB(0xDC, 0xDF, 0xE4), style.background, false, false, style.inverse, selected,
@@ -119,7 +116,7 @@ TEST(TerminalRenderPlan, AsciiBypassesClassifierAndDWrite)
 TEST(TerminalRenderPlan, ElidesBackgroundOnlyForOptedInSemanticSurfaceDefault)
 {
 	struct Case final {
-		const char* name;
+		const char* name{};
 		bool surfaceCleared{};
 		bool usesSurfaceDefault{};
 		COLORREF background{};
@@ -177,13 +174,13 @@ TEST(TerminalRenderPlan, PreservesModelWidthsForUnicodeClusters)
 {
 	TerminalModel model(32, 1);
 	Print(model, U"\u65E5e\u0301\u2764\uFE0F\U0001F469\u200D\U0001F4BB\U0001F1EF\U0001F1F5\U0001F44D\U0001F3FD");
-	ASSERT_GE(model.Rows()[0].cells.size(), 12u);
-	EXPECT_EQ(2u, model.Rows()[0].cells[0].width);
-	EXPECT_EQ(L"e\u0301", model.Rows()[0].cells[2].Text());
-	EXPECT_EQ(2u, model.Rows()[0].cells[3].width);
-	EXPECT_EQ(5u, model.Rows()[0].cells[5].length);
-	EXPECT_EQ(4u, model.Rows()[0].cells[7].length);
-	EXPECT_EQ(4u, model.Rows()[0].cells[9].length);
+	ASSERT_GE(model.Rows()[0].StoredCells().size(), 12u);
+	EXPECT_EQ(2u, model.Rows()[0].StoredCells()[0].width);
+	EXPECT_EQ(L"e\u0301", model.Rows()[0].StoredCells()[2].Text());
+	EXPECT_EQ(2u, model.Rows()[0].StoredCells()[3].width);
+	EXPECT_EQ(5u, model.Rows()[0].StoredCells()[5].length);
+	EXPECT_EQ(4u, model.Rows()[0].StoredCells()[7].length);
+	EXPECT_EQ(4u, model.Rows()[0].StoredCells()[9].length);
 
 	RecordingClassifier classifier;
 	classifier.classification = TerminalRenderClassification::ShapedFallback;
@@ -222,7 +219,8 @@ TEST(TerminalRenderPlan, WarmCapacityStopsGrowing)
 TEST(TerminalRenderPlan, CachesOnlyImmediatelyPreviousStyleWithinBuild)
 {
 	RecordingClassifier classifier;
-	CountingStyleResolverContext context;
+	std::size_t calls = 0;
+	const auto context = std::ref(calls);
 	TerminalRenderPlan plan;
 
 	// Repeated default attributes resolve once within a Build, but the cache is
@@ -233,36 +231,36 @@ TEST(TerminalRenderPlan, CachesOnlyImmediatelyPreviousStyleWithinBuild)
 	repeatedInput.styleResolver = &ResolveCountingStyle;
 	repeatedInput.styleResolverContext = &context;
 	ASSERT_TRUE(plan.Build(repeatedInput));
-	EXPECT_EQ(1u, context.calls);
+	EXPECT_EQ(1u, calls);
 	ASSERT_EQ(1u, plan.GdiRuns().size());
 	EXPECT_EQ(CountingStyle({}, false), plan.GdiRuns()[0].style);
 
 	ASSERT_TRUE(plan.Build(repeatedInput));
-	EXPECT_EQ(2u, context.calls);
+	EXPECT_EQ(2u, calls);
 
 	// A -> B -> A must resolve all three transitions: only the immediately
 	// preceding key is eligible for reuse, never a non-adjacent key.
 	const TerminalAttributes attributesA{ TerminalColor::Rgb(0x11, 0x22, 0x33), {}, true, false, false };
 	const TerminalAttributes attributesB{ TerminalColor::Rgb(0xAA, 0xBB, 0xCC), {}, false, true, false };
 	TerminalModel transitions(3, 1);
-	transitions.SetForeground(attributesA.foreground);
-	transitions.SetBold(attributesA.bold);
+	transitions.SetForeground(attributesA.Foreground());
+	transitions.SetBold(attributesA.Bold());
 	transitions.Print(U'A');
-	transitions.SetForeground(attributesB.foreground);
-	transitions.SetBold(attributesB.bold);
-	transitions.SetUnderline(attributesB.underline);
+	transitions.SetForeground(attributesB.Foreground());
+	transitions.SetBold(attributesB.Bold());
+	transitions.SetUnderline(attributesB.Underline());
 	transitions.Print(U'B');
-	transitions.SetForeground(attributesA.foreground);
-	transitions.SetBold(attributesA.bold);
-	transitions.SetUnderline(attributesA.underline);
+	transitions.SetForeground(attributesA.Foreground());
+	transitions.SetBold(attributesA.Bold());
+	transitions.SetUnderline(attributesA.Underline());
 	transitions.Print(U'C');
-	context.calls = 0;
+	calls = 0;
 	TerminalRenderPlan transitionPlan;
 	auto transitionInput = Input(transitions, classifier, 1, { 0, 0, 24, 16 });
 	transitionInput.styleResolver = &ResolveCountingStyle;
 	transitionInput.styleResolverContext = &context;
 	ASSERT_TRUE(transitionPlan.Build(transitionInput));
-	EXPECT_EQ(3u, context.calls);
+	EXPECT_EQ(3u, calls);
 	ASSERT_EQ(3u, transitionPlan.GdiRuns().size());
 	const std::array expectedTransitionStyles{
 		CountingStyle(attributesA, false), CountingStyle(attributesB, false), CountingStyle(attributesA, false),
@@ -274,7 +272,7 @@ TEST(TerminalRenderPlan, CachesOnlyImmediatelyPreviousStyleWithinBuild)
 	// resolves three times even though the attributes stay identical.
 	TerminalModel selection(3, 1);
 	Print(selection, U"XYZ");
-	context.calls = 0;
+	calls = 0;
 	TerminalRenderPlan selectionPlan;
 	auto selectionInput = Input(selection, classifier, 1, { 0, 0, 24, 16 });
 	selectionInput.styleResolver = &ResolveCountingStyle;
@@ -283,7 +281,7 @@ TEST(TerminalRenderPlan, CachesOnlyImmediatelyPreviousStyleWithinBuild)
 	selectionInput.selectionAnchor = { 0, 1 };
 	selectionInput.selectionActive = { 0, 2 };
 	ASSERT_TRUE(selectionPlan.Build(selectionInput));
-	EXPECT_EQ(3u, context.calls);
+	EXPECT_EQ(3u, calls);
 	ASSERT_EQ(3u, selectionPlan.GdiRuns().size());
 	const std::array expectedSelectionStyles{
 		CountingStyle({}, false), CountingStyle({}, true), CountingStyle({}, false),

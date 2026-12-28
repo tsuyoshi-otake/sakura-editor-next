@@ -26,18 +26,10 @@
 */
 [[nodiscard]] static double GetPositionInTable( const std::vector<double>& vTable, double nValue )
 {
-	double nPosition = (double)vTable.size() - 0.5;
-	for( size_t i = 0; i < vTable.size(); ++i ){
-		if( nValue <= vTable[i] ){
-			if( nValue == vTable[i] ){
-				nPosition = (double)i;
-			}else{
-				nPosition = (double)i - 0.5;
-			}
-			break;
-		}
-	}
-	return nPosition;
+	const auto next = std::find_if(vTable.begin(), vTable.end(),
+		[nValue](double threshold) { return nValue <= threshold; });
+	const auto position = static_cast<double>(next - vTable.begin());
+	return next != vTable.end() && *next == nValue ? position : position - 0.5;
 }
 
 /*!

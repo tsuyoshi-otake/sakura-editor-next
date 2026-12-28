@@ -21,20 +21,19 @@ inline CEditDoc* CViewCommander::GetDocument()
 }
 inline CEditWnd* CViewCommander::GetEditWindow()
 {
-	return &GetEditWnd();
+	return &m_pCommanderView->Frame();
 }
-inline HWND CViewCommander::GetMainWindow()
+inline cxx::WindowMessage::Handle CViewCommander::GetMainWindow()
 {
-	return ::GetParent( m_pCommanderView->m_hwndParent );
+	return ::GetParent( m_pCommanderView->GetPaneWindow() );
 }
 inline COpeBlk* CViewCommander::GetOpeBlk()
 {
-	return GetDocument()->m_cDocEditor.m_pcOpeBlk;
+	return GetDocument()->m_cDocEditor.CurrentOperation();
 }
-inline void CViewCommander::SetOpeBlk(COpeBlk* p)
+inline COpeBlk& CViewCommander::EnsureOpeBlk()
 {
-	GetDocument()->m_cDocEditor.m_pcOpeBlk = p;
-	GetDocument()->m_cDocEditor.m_nOpeBlkRedawCount = 0;
+	return GetDocument()->m_cDocEditor.EnsureOperation();
 }
 inline const CLayoutRange& CViewCommander::GetSelect() const
 {

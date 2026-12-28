@@ -16,6 +16,8 @@ pwsh -NoProfile -File tools/verify-remote-development.ps1 -Transport Wsl -Scenar
    python3 -I tools/new-remote-development-fixture.py "$HOME/tmp/senext-proof-01"
    ```
 
+   `files` の実接続試験には更新後の生成スクリプトで作った環境が必要です。編集用フォルダーの下の `file-kinds` にハードリンク、シンボリックリンク、名前付きパイプを用意します。各項目の種類・モード・リンク数と読み取り拒否の理由を照合し、既存の宛先への名前変更が拒否された後に、元のバイト列と宛先の版が変わらないことを検証します。後始末は試験が排他的に作成したファイルの版を指定して行います。
+
 2. 成功時に表示される JSON の相対パスを、作成先の絶対パスに連結して Windows 側に設定します。`workspace` を `SAKURA_REMOTE_TEST_FOLDER`、`editFolder` を `SAKURA_REMOTE_TEST_EDIT_FOLDER`、`gitFolder` を書き込み試験用の `SAKURA_REMOTE_TEST_GIT_FOLDER` に使います。タスクを試験する場合は `taskFolder` を `SAKURA_REMOTE_TEST_TASK_FOLDER` に設定します。同期も試す場合は `syncFolder` を `SAKURA_REMOTE_TEST_SYNC_FOLDER` に設定し、`SAKURA_REMOTE_TEST_SYNC=1` を指定します。`SAKURA_REMOTE_TEST_GIT_FILE` は `Hello.txt`、`SAKURA_REMOTE_TEST_QUERY` は `senext-on-linux` です。
 3. ポート転送も試す場合は Linux 側の別の端末で次のサーバーを起動し、Windows 側で `SAKURA_PORTS_TEST_HTTP_PORT` を `18080` に設定します。試験後はその端末で Ctrl+C を押して停止します。
 
@@ -61,3 +63,14 @@ pwsh -NoProfile -File tools/verify-remote-development.ps1 -Transport Ssh -Scenar
 - **終了コード 2** は一部確認済み (`partial`) または未確認 (`not-covered`) です。実機の指定が不足したケースは `not-run`、GoogleTest のスキップは `skipped` と記録します。個別の `passed` だけでは Windows の操作と Linux 側の状態を通したシナリオ全体の合格にはなりません。全件合格用の終了コード 0 は現在返しません。
 - **終了コード 1** はテスト失敗、指定ケースの欠落、起動失敗、タイムアウト、または回収失敗を示します。入力が無効な場合は証拠ディレクトリを変更せず終了します。
 - タイムアウトは全ケース共通で、終了確認の時間も含みます。ランナーは自分のジョブと一時プロファイルだけを片付けます。Linux 側のプロセス一覧やユーザーが別に起動した HTTP サーバーは管理しません。Windows の回収成功だけで Linux 側の停止を判断しないでください。
+
+
+### ブラウザーで転送先を確認する
+
+専用の HTTP フィクスチャを起動し、上記の接続先と `SAKURA_PORTS_TEST_HTTP_PORT` を設定します。
+`SAKURA_PORTS_TEST_BROWSER=1` をテストプロセスだけに設定し、`tests1.exe` で
+`PortForwardingController.WslWorkspaceLoopbackForwarding` または
+`PortForwardingController.SshWorkspaceLoopbackForwarding` を単独実行します。
+最初の転送が成功すると Windows 側の URL が標準出力に表示されます。
+45秒以内にその URL をブラウザーで開き、本文 `sakura-ports-ok` を確認してください。
+テスト終了後はリスナーが閉じます。テストの合格だけではブラウザー表示を確認したことにはなりません。

@@ -30,7 +30,7 @@ std::optional<std::vector<WorkspaceResourceDescriptor>> DescribeWorkspaceFolderR
 			folderUri.Scheme(), folderUri.Authority(), basePath + L".vscode/" + name,
 			std::nullopt, std::nullopt, folderUri.HasAuthority());
 		if (!resource) return std::nullopt;
-		result.push_back({ member, std::move(*resource.value), EWorkspaceResourceContentMode::WholeDocument });
+		result.emplace_back(member, std::move(resource).TakeValue(), EWorkspaceResourceContentMode::WholeDocument);
 	}
 	return result;
 }

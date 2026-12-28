@@ -10,13 +10,13 @@
 #include "env/CReadManager.h"
 #include "_main/CAppMode.h"
 #include "_main/CControlTray.h"
-#include "CEditApp.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include "cxx/WindowMessage.hpp"
 #include "env/CDocTypeManager.h"
 #include "env/CShareData.h"
 #include "doc/CEditDoc.h"
 #include "view/CEditView.h"
 #include "window/CEditWnd.h"
-#include "uiparts/CVisualProgress.h"
 #include "util/file.h"
 #include "io/CFileLoad.h"
 #include "apiwrap/StdApi.h"
@@ -88,6 +88,7 @@ ECallbackResult CLoadAgent::OnCheckLoad(SLoadInfo* pLoadInfo)
 {
 	CEditDoc* pcDoc = GetListeningDoc();
 
+	cxx::WindowMessage::Handle hWndOwner = nullptr;
 	// リロード要求の場合は、継続。
 	if(pLoadInfo->bRequestReload)goto next;
 
@@ -96,7 +97,6 @@ ECallbackResult CLoadAgent::OnCheckLoad(SLoadInfo* pLoadInfo)
 		std::vector<std::wstring> files;
 		SLoadInfo sLoadInfo(L"", CODE_AUTODETECT, false);
 		bool bDlgResult = pcDoc->m_cDocFileOperation.OpenFileDialog(
-			CEditWnd::getInstance()->GetHwnd(),
 			pLoadInfo->cFilePath,	//指定されたフォルダー
 			&sLoadInfo,
 			files
@@ -113,7 +113,7 @@ ECallbackResult CLoadAgent::OnCheckLoad(SLoadInfo* pLoadInfo)
 				sFilesLoadInfo.cFilePath = files[i].c_str();
 				CControlTray::OpenNewEditor(
 					G_AppInstance(),
-					CEditWnd::getInstance()->GetHwnd(),
+					pcDoc->RequireEditorWindow().GetHwnd(),
 					sFilesLoadInfo,
 					nullptr,
 					true
@@ -124,7 +124,6 @@ ECallbackResult CLoadAgent::OnCheckLoad(SLoadInfo* pLoadInfo)
 	}
 
 	// 他のウィンドウで既に開かれている場合は、それをアクティブにする
-	HWND	hWndOwner;
 	if( CShareData::getInstance()->ActiveAlreadyOpenedWindow(pLoadInfo->cFilePath, &hWndOwner, pLoadInfo->eCharCode) ){
 		pLoadInfo->bOpened = true;
 		return CALLBACK_INTERRUPT;
@@ -135,21 +134,23 @@ ECallbackResult CLoadAgent::OnCheckLoad(SLoadInfo* pLoadInfo)
 		&& pLoadInfo->eWindowDisposition != ELoadWindowDisposition::ReplaceCurrentEditor){
 		pLoadInfo->bDelegated = CControlTray::OpenNewEditor(
 			G_AppInstance(),
-			CEditWnd::getInstance()->GetHwnd(),
+			pcDoc->RequireEditorWindow().GetHwnd(),
 			*pLoadInfo
 		);
 		return CALLBACK_INTERRUPT;
 	}
 
 next:
+	const auto settings = legacy::shareddata::RequireSharedDataCapabilities().Settings();
+	const auto largeFileMiB = settings.LargeFileWarningMiB();
 	// オプション：開こうとしたファイルが存在しないとき警告する
-	if( GetDllShareData().m_Common.m_sFile.GetAlertIfFileNotExist() ){
+	if( settings.WarnIfMissing() ){
 		if(!fexist(pLoadInfo->cFilePath)){
 			InfoBeep();
 			//	Feb. 15, 2003 genta Popupウィンドウを表示しないように．
 			//	ここでステータスメッセージを使っても画面に表示されない．
 			TopInfoMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				pcDoc->RequireEditorWindow().GetHwnd(),
 				LS(STR_NOT_EXSIST_SAVE),	//Mar. 24, 2001 jepro 若干修正
 				pLoadInfo->cFilePath.GetBufferPointer()
 			);
@@ -172,7 +173,7 @@ next:
 		if(!cFile.IsFileReadable()){
 			if( bLock ) pcDoc->m_cDocFileOperation.DoFileLock(false);
 			ErrorMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				pcDoc->RequireEditorWindow().GetHwnd(),
 				LS(STR_LOADAGENT_ERR_OPEN),
 				pLoadInfo->cFilePath.c_str()
 			);
@@ -198,7 +199,7 @@ next:
 			//   ここでエラーを出さずに OnLoad に突入させてしまうと CFileLoad::FileOpen が例外を吐くので、
 			//   この段階でエラーを出して処理を中断させる。
 			ErrorMessage(
-				CEditWnd::getInstance()->GetHwnd(),
+				pcDoc->RequireEditorWindow().GetHwnd(),
 				LS(STR_LOADAGENT_BIG_ERROR),
 				pLoadInfo->cFilePath.c_str(),
 				CFileLoad::GetSizeStringForHuman(nFileSize.QuadPart).c_str(),
@@ -208,20 +209,14 @@ next:
 		}
 
 		// ファイルサイズがユーザー設定の閾値以上の場合は警告ダイアログを出す
-		if (GetDllShareData().m_Common.m_sFile.m_bAlertIfLargeFile) {
-			// GetDllShareData().m_Common.m_sFile.m_nAlertFileSize はMB単位
-			if( (nFileSize.QuadPart>>20) >= (GetDllShareData().m_Common.m_sFile.m_nAlertFileSize) ){
-				// 本当に開いて良いかどうかの警告ダイアログ
-				int nRet = MYMESSAGEBOX( CEditWnd::getInstance()->GetHwnd(),
-					MB_ICONQUESTION | MB_YESNO | MB_TOPMOST,
-					GSTR_APPNAME,
-					LS(STR_LOADAGENT_BIG_WARNING),
-					pLoadInfo->cFilePath.c_str(),
-					GetDllShareData().m_Common.m_sFile.m_nAlertFileSize );
-				if( nRet != IDYES ){
-					return CALLBACK_INTERRUPT;
-				}
-			}
+		if (largeFileMiB && (nFileSize.QuadPart >> 20) >= *largeFileMiB) {
+			const int answer = MYMESSAGEBOX( pcDoc->RequireEditorWindow().GetHwnd(),
+				MB_ICONQUESTION | MB_YESNO | MB_TOPMOST,
+				GSTR_APPNAME,
+				LS(STR_LOADAGENT_BIG_WARNING),
+				pLoadInfo->cFilePath.c_str(),
+				*largeFileMiB );
+			if (answer != IDYES) return CALLBACK_INTERRUPT;
 		}
 	}
 
@@ -249,7 +244,7 @@ ELoadResult CLoadAgent::OnLoad(const SLoadInfo& sLoadInfo)
 
 		// 文書種別確定
 		pcDoc->m_cDocType.SetDocumentType( sLoadInfo.nType, true );
-		auto& editWnd = *CEditWnd::getInstance();
+		auto& editWnd = pcDoc->RequireEditorWindow();
 		editWnd.m_pcViewFontMiniMap->UpdateFont(&editWnd.GetLogfont());
 		InitCharWidthCache( editWnd.m_pcViewFontMiniMap->GetLogfont(), CWM_FONT_MINIMAP );
 		SelectCharWidthCache( CWM_FONT_EDIT, editWnd.GetLogfontCacheMode() );
@@ -282,14 +277,14 @@ ELoadResult CLoadAgent::OnLoad(const SLoadInfo& sLoadInfo)
 		if(fexist(sLoadInfo.cFilePath)){
 			//CDocLineMgrの構成
 			CReadManager cReader;
-			CProgressSubject* pOld = CEditApp::getInstance()->GetVisualProgress()->CProgressListener::Listen(&cReader);
-			EConvertResult eReadResult = cReader.ReadFile_To_CDocLineMgr(
-				&pcDoc->m_cDocLineMgr,
-				sLoadInfo,
-				&pcDoc->m_cDocFile.m_sFileInfo
-			);
-			eRet = ToLoadResult(eReadResult);
-			CEditApp::getInstance()->GetVisualProgress()->CProgressListener::Listen(pOld);
+			pcDoc->RunWithProgress(cReader, [&] {
+				eRet = ToLoadResult(cReader.ReadFile_To_CDocLineMgr(
+					pcDoc->RequireEditorWindow(),
+					pcDoc->m_cDocLineMgr,
+					sLoadInfo,
+					pcDoc->m_cDocFile
+				));
+			});
 			if (eRet == LOADED_FAILURE) {
 				// A cancelled/failed read must never be published as an empty successful
 				// document.  Remove any partial native data before the finalization barrier.
@@ -300,9 +295,7 @@ ELoadResult CLoadAgent::OnLoad(const SLoadInfo& sLoadInfo)
 		else{
 			// 存在しないときもドキュメントに文字コードを反映する
 			const STypeConfig& types = pcDoc->m_cDocType.GetDocumentAttribute();
-			pcDoc->m_cDocFile.SetCodeSet( sLoadInfo.eCharCode,
-				( sLoadInfo.eCharCode == types.m_encoding.m_eDefaultCodetype ) ?
-					types.m_encoding.m_bDefaultBom : CCodeTypeName( sLoadInfo.eCharCode ).IsBomDefOn() );
+			pcDoc->m_cDocFile.SetCodeSet(sLoadInfo.eCharCode, types.Encoding().BomFor(sLoadInfo.eCharCode));
 		}
 	}
 
@@ -311,28 +304,22 @@ ELoadResult CLoadAgent::OnLoad(const SLoadInfo& sLoadInfo)
 	// 「指定桁で折り返す」以外の時は折り返し幅をMAXLINEKETASで初期化する
 	// 「右端で折り返す」は、この後のOnSize()で再設定される
 	const STypeConfig& ref = pcDoc->m_cDocType.GetDocumentAttribute();
-	CKetaXInt nMaxLineKetas = ref.m_nMaxLineKetas;
-	if( ref.m_nTextWrapMethod != WRAP_SETTING_WIDTH )
+	CKetaXInt nMaxLineKetas = ref.Layout().WrapWidth();
+	if( ref.Layout().WrapMethod() != WRAP_SETTING_WIDTH )
 		nMaxLineKetas = CKetaXInt(MAXLINEKETAS);
 
 	// テキストの折り返し方法
 	// CLayoutMgr::CreateLayoutで参照されるのでここで設定
-	pcDoc->m_nTextWrapMethodCur = pcDoc->m_cDocType.GetDocumentAttribute().m_nTextWrapMethod;
+	pcDoc->m_nTextWrapMethodCur = pcDoc->m_cDocType.GetDocumentAttribute().Layout().WrapMethod();
 
-	// ファイルを読んだらタブ位置を再計算
-	// この後のSetLayoutInfoの中でもCTsvModeInfo::CalcTabLengthを呼ぶ所があるが
-	// TsvModeの変化がない場合にはそこでは呼ばれないので必要な場合はここでやっておく
-	if (ref.m_nTsvMode != TSV_MODE_NONE) {
-		pcDoc->m_cLayoutMgr.m_tsvInfo.m_nTsvMode = ref.m_nTsvMode;
-		pcDoc->m_cLayoutMgr.m_tsvInfo.CalcTabLength(pcDoc->m_cLayoutMgr.m_pcDocLineMgr);
-	}
+	// A new document invalidates the previous field widths even in the same mode.
+	pcDoc->m_cLayoutMgr.RebuildTabStops(ref.Layout().TsvMode());
 
-	CProgressSubject* pOld = CEditApp::getInstance()->GetVisualProgress()->CProgressListener::Listen(&pcDoc->m_cLayoutMgr);
-	pcDoc->m_cLayoutMgr.SetLayoutInfo( true, true, ref, ref.m_nTabSpace, ref.m_nTsvMode, nMaxLineKetas, CLayoutXInt(-1), &GetEditWnd().GetLogfont() );
-	pcDoc->m_cLayoutMgr.MarkFreshLoadLayoutComplete();
-	GetEditWnd().ClearViewCaretPosInfo();
-	
-	CEditApp::getInstance()->GetVisualProgress()->CProgressListener::Listen(pOld);
+	pcDoc->RunWithProgress(pcDoc->m_cLayoutMgr, [&] {
+		pcDoc->m_cLayoutMgr.SetLayoutInfo( true, true, ref, ref.Layout().TabWidth(), ref.Layout().TsvMode(), nMaxLineKetas, CLayoutXInt(-1), &pcDoc->RequireEditorWindow().GetLogfont() );
+		pcDoc->m_cLayoutMgr.MarkFreshLoadLayoutComplete();
+		pcDoc->RequireEditorWindow().ClearViewCaretPosInfo();
+	});
 
 	return eRet;
 }
@@ -342,13 +329,13 @@ void CLoadAgent::OnAfterLoad([[maybe_unused]] const SLoadInfo& sLoadInfo)
 	CEditDoc* pcDoc = GetListeningDoc();
 
 	/* 親ウィンドウのタイトルを更新 */
-	GetEditWnd().UpdateCaption();
+	pcDoc->RequireEditorWindow().UpdateCaption();
 
 	// -- -- ※ InitAllViewでやってたこと -- -- //	// 2009.08.28 nasukoji	CEditView::OnAfterLoad()からここに移動
 	pcDoc->m_nCommandExecNum=0;
 
 	// テキストの折り返し方法を初期化
-	pcDoc->m_nTextWrapMethodCur = pcDoc->m_cDocType.GetDocumentAttribute().m_nTextWrapMethod;	// 折り返し方法
+	pcDoc->m_nTextWrapMethodCur = pcDoc->m_cDocType.GetDocumentAttribute().Layout().WrapMethod();	// 折り返し方法
 	pcDoc->m_bTextWrapMethodCurTemp = false;													// 一時設定適用中を解除
 	pcDoc->m_blfCurTemp = false;
 	pcDoc->m_bTabSpaceCurTemp = false;
@@ -373,16 +360,15 @@ ELoadFinalizationStatus CLoadAgent::OnFinalLoad(ELoadResult eLoadResult)
 		CAppMode::getInstance()->SetViewMode(true);
 	}
 
-	//再描画 $$不足
-	// CEditWnd::getInstance()->GetActiveView().SetDrawSwitch(true);
-	bool bDraw = CEditWnd::getInstance()->GetActiveView().GetDrawSwitch();
-	if( bDraw && !CEditWnd::getInstance()->IsStartupDrawSuppressed() ){
-		CEditWnd::getInstance()->Views_RedrawAll(); //ビュー再描画
-		InvalidateRect( CEditWnd::getInstance()->GetHwnd(), nullptr, TRUE );
+	auto& frame = pcDoc->RequireEditorWindow();
+	if (frame.GetActiveView().GetDrawSwitch() && !frame.IsStartupDrawSuppressed()) {
+		frame.Views_RedrawAll();
+		InvalidateRect(pcDoc->RequireEditorWindow().GetHwnd(), nullptr, TRUE);
 	}
-	CCaret& cCaret = CEditWnd::getInstance()->GetActiveView().GetCaret();
-	cCaret.MoveCursor(cCaret.GetCaretLayoutPos(),true);
-	CEditWnd::getInstance()->GetActiveView().AdjustScrollBars();
+	// Redrawing and moving the caret can each change the active pane.
+	auto& caret = pcDoc->RequireEditorWindow().GetActiveView().GetCaret();
+	caret.MoveCursor(caret.GetCaretLayoutPos(), true);
+	pcDoc->RequireEditorWindow().GetActiveView().AdjustScrollBars();
 	return ELoadFinalizationStatus::Succeeded;
 }
 

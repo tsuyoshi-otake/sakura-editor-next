@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,82 +32,97 @@ namespace {
 
 WorkbenchContributionSnapshot Contribute(WorkbenchContributionRegistry& registry)
 {
-	auto snapshot = registry.Snapshot();
-	snapshot.viewContainers.push_back({ { .id = "sample.movable", .title = "Movable", .location = EViewContainerLocation::Sidebar, .order = 40,
-		.supportedLocations = { EViewContainerLocation::Sidebar, EViewContainerLocation::Panel } } });
-	snapshot.viewContainers.push_back({ { .id = "sample.fixed", .title = "Fixed", .location = EViewContainerLocation::Panel, .order = 50,
-		.supportedLocations = { EViewContainerLocation::Panel } } });
-	snapshot.views.push_back({ { .id = "sample.movable.view", .containerId = "sample.movable", .title = "Movable view", .order = 20, .canToggleVisibility = true, .canMove = true } });
-	snapshot.views.push_back({ { .id = "sample.fixed.view", .containerId = "sample.fixed", .title = "Fixed view", .order = 10, .canToggleVisibility = false, .canMove = false } });
-	return snapshot;
+	const auto snapshot = registry.Snapshot();
+	auto containers = snapshot.ViewContainers();
+	auto views = snapshot.Views();
+	containers.emplace_back(WorkbenchViewContainerDescriptor{
+		.id = "sample.movable", .title = "Movable", .location = EViewContainerLocation::Sidebar, .order = 40,
+		.supportedLocations = { EViewContainerLocation::Sidebar, EViewContainerLocation::Panel } });
+	containers.emplace_back(WorkbenchViewContainerDescriptor{
+		.id = "sample.fixed", .title = "Fixed", .location = EViewContainerLocation::Panel, .order = 50,
+		.supportedLocations = { EViewContainerLocation::Panel } });
+	views.emplace_back(WorkbenchViewDescriptor{
+		.id = "sample.movable.view", .containerId = "sample.movable", .title = "Movable view", .order = 20,
+		.canToggleVisibility = true, .canMove = true });
+	views.emplace_back(WorkbenchViewDescriptor{
+		.id = "sample.fixed.view", .containerId = "sample.fixed", .title = "Fixed view", .order = 10,
+		.canToggleVisibility = false, .canMove = false });
+	return { snapshot.Revision(), snapshot.Parts(), std::move(containers), std::move(views), snapshot.Owners() };
 }
 
 const WorkbenchViewContainerDescriptor& ContainerDescriptor(
 	const WorkbenchContributionSnapshot& snapshot, std::string_view id)
 {
-	const auto found = std::find_if(snapshot.viewContainers.begin(), snapshot.viewContainers.end(),
-		[id](const auto& value) { return value.descriptor.id == id; });
-	EXPECT_NE(snapshot.viewContainers.end(), found);
-	return found->descriptor;
+	const auto found = std::find_if(snapshot.ViewContainers().begin(), snapshot.ViewContainers().end(),
+		[id](const auto& value) { return value.Descriptor().id == id; });
+	EXPECT_NE(snapshot.ViewContainers().end(), found);
+	return found->Descriptor();
 }
 
-WorkbenchViewContainerDescriptor& ContainerDescriptor(
-	WorkbenchContributionSnapshot& snapshot, std::string_view id)
+WorkbenchContributionSnapshot ExplorerAt(const WorkbenchContributionSnapshot& original,
+	EViewContainerLocation location, SupportedViewContainerLocations supported)
 {
-	const auto found = std::find_if(snapshot.viewContainers.begin(), snapshot.viewContainers.end(),
-		[id](const auto& value) { return value.descriptor.id == id; });
-	EXPECT_NE(snapshot.viewContainers.end(), found);
-	return found->descriptor;
+	auto containers = original.ViewContainers();
+	const auto item = std::ranges::find_if(containers, [](const auto& registered) {
+		return registered.Descriptor().id == ids::viewContainer::Explorer;
+	});
+	if (item != containers.end()) {
+		const auto& source = item->Descriptor();
+		*item = RegisteredWorkbenchViewContainer{
+			{ source.id, source.title, location, source.order, source.icon, source.hideIfEmpty, supported }, item->Owner() };
+	}
+	return { original.Revision(), original.Parts(), std::move(containers), original.Views(), original.Owners() };
 }
 
 void ExpectSameSnapshot(const WorkbenchLayoutStateSnapshot& expected,
 	const WorkbenchLayoutStateSnapshot& actual)
 {
-	EXPECT_EQ(expected.schemaVersion, actual.schemaVersion);
-	EXPECT_EQ(expected.generation, actual.generation);
-	EXPECT_EQ(expected.revision, actual.revision);
-	EXPECT_EQ(expected.parts, actual.parts);
-	EXPECT_EQ(expected.containers, actual.containers);
-	EXPECT_EQ(expected.views, actual.views);
-	EXPECT_EQ(expected.activeContainers, actual.activeContainers);
-	EXPECT_EQ(expected.panelAlignment, actual.panelAlignment);
-	EXPECT_EQ(expected.focus, actual.focus);
+	EXPECT_EQ(expected.SchemaVersion(), actual.SchemaVersion());
+	EXPECT_EQ(expected.ContainerOrderBaseline(), actual.ContainerOrderBaseline());
+	EXPECT_EQ(expected.Generation(), actual.Generation());
+	EXPECT_EQ(expected.Revision(), actual.Revision());
+	EXPECT_EQ(expected.Parts(), actual.Parts());
+	EXPECT_EQ(expected.Containers(), actual.Containers());
+	EXPECT_EQ(expected.Views(), actual.Views());
+	EXPECT_EQ(expected.ActiveContainers(), actual.ActiveContainers());
+	EXPECT_EQ(expected.PanelAlignment(), actual.PanelAlignment());
+	EXPECT_EQ(expected.Focus(), actual.Focus());
 }
 
 const WorkbenchPartState& Part(const WorkbenchLayoutStateSnapshot& snapshot, std::string_view id)
 {
-	const auto found = std::find_if(snapshot.parts.begin(), snapshot.parts.end(), [id](const auto& value) { return value.partId == id; });
-	EXPECT_NE(snapshot.parts.end(), found);
+	const auto found = std::find_if(snapshot.Parts().begin(), snapshot.Parts().end(), [id](const auto& value) { return value.PartId() == id; });
+	EXPECT_NE(snapshot.Parts().end(), found);
 	return *found;
 }
 
 const WorkbenchViewContainerState& Container(const WorkbenchLayoutStateSnapshot& snapshot, std::string_view id)
 {
-	const auto found = std::find_if(snapshot.containers.begin(), snapshot.containers.end(), [id](const auto& value) { return value.containerId == id; });
-	EXPECT_NE(snapshot.containers.end(), found);
+	const auto found = std::find_if(snapshot.Containers().begin(), snapshot.Containers().end(), [id](const auto& value) { return value.ContainerId() == id; });
+	EXPECT_NE(snapshot.Containers().end(), found);
 	return *found;
 }
 
 const WorkbenchViewState& View(const WorkbenchLayoutStateSnapshot& snapshot, std::string_view id)
 {
-	const auto found = std::find_if(snapshot.views.begin(), snapshot.views.end(), [id](const auto& value) { return value.viewId == id; });
-	EXPECT_NE(snapshot.views.end(), found);
+	const auto found = std::find_if(snapshot.Views().begin(), snapshot.Views().end(), [id](const auto& value) { return value.ViewId() == id; });
+	EXPECT_NE(snapshot.Views().end(), found);
 	return *found;
 }
 
 bool HasPart(const WorkbenchLayoutStateSnapshot& snapshot, std::string_view id)
 {
-	return std::any_of(snapshot.parts.begin(), snapshot.parts.end(), [id](const auto& value) { return value.partId == id; });
+	return std::any_of(snapshot.Parts().begin(), snapshot.Parts().end(), [id](const auto& value) { return value.PartId() == id; });
 }
 
 bool HasContainer(const WorkbenchLayoutStateSnapshot& snapshot, std::string_view id)
 {
-	return std::any_of(snapshot.containers.begin(), snapshot.containers.end(), [id](const auto& value) { return value.containerId == id; });
+	return std::any_of(snapshot.Containers().begin(), snapshot.Containers().end(), [id](const auto& value) { return value.ContainerId() == id; });
 }
 
 bool HasView(const WorkbenchLayoutStateSnapshot& snapshot, std::string_view id)
 {
-	return std::any_of(snapshot.views.begin(), snapshot.views.end(), [id](const auto& value) { return value.viewId == id; });
+	return std::any_of(snapshot.Views().begin(), snapshot.Views().end(), [id](const auto& value) { return value.ViewId() == id; });
 }
 
 std::vector<WorkbenchLayoutTransactionChange> AtomicLayoutChanges()
@@ -119,10 +135,54 @@ std::vector<WorkbenchLayoutTransactionChange> AtomicLayoutChanges()
 			.location = EWorkbenchViewContainerLocation::AuxiliaryBar, .order = 72 },
 		WorkbenchLayoutActivateViewChange{ .viewId = std::string(ids::view::Outline) },
 		WorkbenchLayoutSetFocusChange{ .focus = {
-			.partId = std::string(ids::part::Auxiliarybar),
-			.containerId = std::string(ids::viewContainer::Explorer),
-			.viewId = std::string(ids::view::Outline) } },
+			std::string(ids::part::Auxiliarybar),
+			std::string(ids::viewContainer::Explorer),
+			std::string(ids::view::Outline),
+		} },
 	};
+}
+
+TEST(WorkbenchLayoutStateService, EditingADetachedMementoDoesNotMutatePublishedState)
+{
+	WorkbenchContributionRegistry registry;
+	WorkbenchLayoutStateService state(Contribute(registry));
+	const auto retained = state.Snapshot();
+	ASSERT_TRUE(HasPart(retained, ids::part::Panel));
+	auto draft = state.MementoSnapshot();
+	ASSERT_FALSE(draft.Parts().empty());
+	ASSERT_FALSE(draft.Containers().empty());
+	ASSERT_FALSE(draft.Views().empty());
+	draft.EditParts().clear();
+	draft.EditContainers().clear();
+	draft.EditViews().clear();
+	draft.SetSource(10, 17);
+	EXPECT_TRUE(HasPart(state.Snapshot(), ids::part::Panel));
+	draft.SetFocus({ std::nullopt, "future.container", "future.view" });
+	draft.Selections().Select(EWorkbenchViewContainerLocation::Panel, "future.container");
+	ExpectSameSnapshot(retained, state.Snapshot());
+	ExpectSameSnapshot(retained, state.MementoSnapshot());
+}
+
+TEST(WorkbenchLayoutStateService, IndependentLocationsRejectUnknownSelectionWithoutChangingAnyPart)
+{
+	using Location = EWorkbenchViewContainerLocation;
+	WorkbenchActiveContainerState selected;
+	selected.Select(Location::SideBar, "explorer");
+	selected.Select(Location::Panel, "output");
+	selected.Select(Location::AuxiliaryBar, "secondary");
+	EXPECT_EQ(selected.At(Location::SideBar), "explorer");
+	EXPECT_EQ(selected.At(Location::Panel), "output");
+	EXPECT_EQ(selected.At(Location::AuxiliaryBar), "secondary");
+	const auto saved = selected;
+	const auto unknown = static_cast<Location>(255);
+	EXPECT_TRUE(ContainerPartId(unknown).empty());
+	EXPECT_THROW(selected.Select(unknown, "unrelated"), std::out_of_range);
+	EXPECT_THROW((void)selected.At(unknown), std::out_of_range);
+	EXPECT_EQ(selected, saved);
+	selected.Select(Location::Panel, std::nullopt);
+	EXPECT_FALSE(selected.At(Location::Panel));
+	EXPECT_EQ(selected.At(Location::SideBar), "explorer");
+	EXPECT_EQ(selected.At(Location::AuxiliaryBar), "secondary");
 }
 
 TEST(WorkbenchLayoutTransaction, CommitsOneRevisionAndOneOrderedCallbackThenReplaysExactly)
@@ -130,7 +190,7 @@ TEST(WorkbenchLayoutTransaction, CommitsOneRevisionAndOneOrderedCallbackThenRepl
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	std::vector<WorkbenchLayoutChangeBatch> notifications;
-	auto subscription = state.Subscribe(
+	auto subscription = state.Observe(
 		[&notifications](const auto& batch) { notifications.push_back(batch); });
 	ASSERT_TRUE(subscription);
 	const ApplyWorkbenchLayoutTransactionRequest request{
@@ -144,45 +204,53 @@ TEST(WorkbenchLayoutTransaction, CommitsOneRevisionAndOneOrderedCallbackThenRepl
 	EXPECT_FALSE(committed.replayed);
 	EXPECT_FALSE(committed.failedChangeIndex);
 	ASSERT_TRUE(committed.changeBatch);
-	EXPECT_EQ(0U, committed.changeBatch->baseRevision);
-	EXPECT_EQ(1U, committed.changeBatch->revision);
-	ASSERT_EQ(6U, committed.changeBatch->changes.size());
+	EXPECT_EQ(committed.Snapshot().Generation(), committed.changeBatch->Generation());
+	EXPECT_EQ(0U, committed.changeBatch->BaseRevision());
+	EXPECT_EQ(1U, committed.changeBatch->Revision());
+	ASSERT_EQ(6U, committed.changeBatch->Changes().size());
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::PartVisibilityChanged,
-		committed.changeBatch->changes[0].kind);
+		committed.changeBatch->Changes()[0].kind);
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::ContainerMoved,
-		committed.changeBatch->changes[1].kind);
+		committed.changeBatch->Changes()[1].kind);
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::ContainerActivated,
-		committed.changeBatch->changes[2].kind);
+		committed.changeBatch->Changes()[2].kind);
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::ContainerActivated,
-		committed.changeBatch->changes[3].kind);
+		committed.changeBatch->Changes()[3].kind);
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::ViewRevealed,
-		committed.changeBatch->changes[4].kind);
+		committed.changeBatch->Changes()[4].kind);
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::FocusChanged,
-		committed.changeBatch->changes[5].kind);
-	EXPECT_TRUE(Part(committed.snapshot, ids::part::Auxiliarybar).visible);
+		committed.changeBatch->Changes()[5].kind);
+	EXPECT_TRUE(Part(committed.Snapshot(), ids::part::Auxiliarybar).Visible());
 	EXPECT_EQ(EWorkbenchViewContainerLocation::AuxiliaryBar,
-		Container(committed.snapshot, ids::viewContainer::Explorer).location);
+		Container(committed.Snapshot(), ids::viewContainer::Explorer).Location());
 	EXPECT_EQ(std::string(ids::view::Outline),
-		*Container(committed.snapshot, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_EQ(std::string(ids::part::Auxiliarybar), *committed.snapshot.focus.partId);
+		*Container(committed.Snapshot(), ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_EQ(std::string(ids::part::Auxiliarybar), *committed.Snapshot().Focus().PartId());
 	ASSERT_EQ(1U, notifications.size());
-	EXPECT_EQ(committed.changeBatch->changes.size(), notifications.front().changes.size());
+	EXPECT_EQ(committed.changeBatch->Changes().size(), notifications.front().Changes().size());
+	EXPECT_EQ(committed.changeBatch->Changes().data(), notifications.front().Changes().data());
 
 	const auto replayed = state.ApplyTransaction(request);
+	EXPECT_EQ(&committed.Snapshot(), &replayed.Snapshot());
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, replayed.status);
 	EXPECT_TRUE(replayed.replayed);
 	EXPECT_EQ(1U, replayed.revision);
 	EXPECT_EQ(1U, notifications.size());
-	ExpectSameSnapshot(committed.snapshot, state.Snapshot());
+	ExpectSameSnapshot(committed.Snapshot(), state.Snapshot());
 
-	auto conflicting = request;
-	conflicting.changes.back() = WorkbenchLayoutSetFocusChange{
-		.focus = { .partId = std::string(ids::part::Editor) } };
+	auto otherChanges = request.changes;
+	otherChanges.pop_back();
+	otherChanges.emplace_back(WorkbenchLayoutSetFocusChange{
+		.focus = WorkbenchFocusState{ std::string(ids::part::Editor) } });
+	const ApplyWorkbenchLayoutTransactionRequest conflicting{
+		.operation = request.operation,
+		.changes = std::move(otherChanges),
+	};
 	const auto conflict = state.ApplyTransaction(conflicting);
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Conflict, conflict.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::OperationIdConflict, conflict.reason);
 	EXPECT_EQ(1U, notifications.size());
-	ExpectSameSnapshot(committed.snapshot, state.Snapshot());
+	ExpectSameSnapshot(committed.Snapshot(), state.Snapshot());
 }
 
 TEST(WorkbenchLayoutTransaction, InjectedFailureAndThrowAtEveryIndexAreTypedAndLeaveNoPartialStateOrIntent)
@@ -200,7 +268,7 @@ TEST(WorkbenchLayoutTransaction, InjectedFailureAndThrowAtEveryIndexAreTypedAndL
 		const auto before = state.Snapshot();
 		const auto mementoBefore = state.MementoSnapshot();
 		std::vector<WorkbenchLayoutChangeBatch> notifications;
-		auto subscription = state.Subscribe(
+		auto subscription = state.Observe(
 			[&notifications](const auto& batch) { notifications.push_back(batch); });
 		ASSERT_TRUE(subscription);
 		WorkbenchLayoutStateServiceTestAccess::SetTransactionChangeHook(state,
@@ -221,7 +289,7 @@ TEST(WorkbenchLayoutTransaction, InjectedFailureAndThrowAtEveryIndexAreTypedAndL
 		ASSERT_TRUE(failed.failedChangeIndex);
 		EXPECT_EQ(failureIndex, *failed.failedChangeIndex);
 		EXPECT_FALSE(failed.changeBatch);
-		ExpectSameSnapshot(before, failed.snapshot);
+		ExpectSameSnapshot(before, failed.Snapshot());
 		ExpectSameSnapshot(before, state.Snapshot());
 		ExpectSameSnapshot(mementoBefore, state.MementoSnapshot());
 		EXPECT_TRUE(notifications.empty());
@@ -284,7 +352,7 @@ TEST(WorkbenchLayoutTransaction, RejectsInvalidUnknownUnsupportedAndStaleSequenc
 		const auto before = state.Snapshot();
 		const auto mementoBefore = state.MementoSnapshot();
 		std::vector<WorkbenchLayoutChangeBatch> notifications;
-		auto subscription = state.Subscribe(
+		auto subscription = state.Observe(
 			[&notifications](const auto& batch) { notifications.push_back(batch); });
 		EXPECT_TRUE(subscription);
 		const auto rejected = state.ApplyTransaction({
@@ -336,7 +404,7 @@ TEST(WorkbenchLayoutTransaction, RejectsInvalidUnknownUnsupportedAndStaleSequenc
 TEST(WorkbenchLayoutTransaction, RejectsEmptyAndOversizedInputAndKeepsReplayBounded)
 {
 	WorkbenchContributionRegistry registry;
-	WorkbenchLayoutStateService state(registry.Snapshot(), 1, 1);
+	WorkbenchLayoutStateService state(registry.Snapshot(), { .maxCompletedOperations = 1 });
 	const auto before = state.Snapshot();
 	const auto empty = state.ApplyTransaction({
 		.operation = { .operationId = "atomic-empty", .expectedRevision = 0 },
@@ -372,15 +440,15 @@ TEST(WorkbenchLayoutTransaction, RejectsEmptyAndOversizedInputAndKeepsReplayBoun
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Conflict, evicted.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::RevisionConflict, evicted.reason);
 	EXPECT_FALSE(evicted.replayed);
-	EXPECT_EQ(2U, state.Snapshot().revision);
+	EXPECT_EQ(2U, state.Snapshot().Revision());
 }
 
 TEST(WorkbenchContributionRegistry, BuiltinsDeclareOnlyValidatedSupportedLocations)
 {
 	WorkbenchContributionRegistry registry;
 	const auto base = registry.Snapshot();
-	EXPECT_EQ(base.viewContainers.end(), std::ranges::find_if(base.viewContainers, [](const auto& entry) {
-		return entry.descriptor.id == ids::viewContainer::Projects;
+	EXPECT_EQ(base.ViewContainers().end(), std::ranges::find_if(base.ViewContainers(), [](const auto& entry) {
+		return entry.Descriptor().id == ids::viewContainer::Projects;
 	}));
 	const std::array containers{ WorkbenchViewContainerDescriptor{
 		.id = std::string(ids::viewContainer::Projects),
@@ -402,7 +470,7 @@ TEST(WorkbenchContributionRegistry, BuiltinsDeclareOnlyValidatedSupportedLocatio
 	EXPECT_FALSE(registry.RegisterExtensionContributions(containers, views));
 	const auto snapshot = registry.Snapshot();
 	ASSERT_TRUE(WorkbenchContributionRegistry::IsValidContributionSnapshot(snapshot));
-	EXPECT_EQ(2U, snapshot.revision);
+	EXPECT_EQ(2U, snapshot.Revision());
 
 	const auto& explorer = ContainerDescriptor(snapshot, ids::viewContainer::Explorer);
 	EXPECT_TRUE(explorer.supportedLocations.Contains(EViewContainerLocation::Sidebar));
@@ -414,12 +482,12 @@ TEST(WorkbenchContributionRegistry, BuiltinsDeclareOnlyValidatedSupportedLocatio
 	EXPECT_TRUE(agent.supportedLocations.Contains(EViewContainerLocation::Sidebar));
 	EXPECT_TRUE(agent.supportedLocations.Contains(EViewContainerLocation::AuxiliaryBar));
 	EXPECT_FALSE(agent.supportedLocations.Contains(EViewContainerLocation::Panel));
-	const auto worktree = std::ranges::find_if(snapshot.views, [](const auto& entry) {
-		return entry.descriptor.id == ids::view::Projects;
+	const auto worktree = std::ranges::find_if(snapshot.Views(), [](const auto& entry) {
+		return entry.Descriptor().id == ids::view::Projects;
 	});
-	ASSERT_NE(snapshot.views.end(), worktree);
-	EXPECT_EQ(ids::viewContainer::Projects, worktree->descriptor.containerId);
-	EXPECT_EQ("sakura.projects", worktree->descriptor.provider);
+	ASSERT_NE(snapshot.Views().end(), worktree);
+	EXPECT_EQ(ids::viewContainer::Projects, worktree->Descriptor().containerId);
+	EXPECT_EQ("sakura.projects", worktree->Descriptor().provider);
 	EXPECT_EQ("project", agent.icon);
 
 	const auto& problems = ContainerDescriptor(snapshot, ids::viewContainer::Problems);
@@ -428,40 +496,48 @@ TEST(WorkbenchContributionRegistry, BuiltinsDeclareOnlyValidatedSupportedLocatio
 	EXPECT_FALSE(problems.supportedLocations.Contains(EViewContainerLocation::AuxiliaryBar));
 }
 
+TEST(WorkbenchContributionRegistry, EqualityIncludesPresentationMovementAndUnsupportedLocations)
+{
+	const auto sidebar = EViewContainerLocation::Sidebar;
+	const auto panel = EViewContainerLocation::Panel;
+	const SupportedViewContainerLocations both{ sidebar, panel };
+	EXPECT_EQ(both, (SupportedViewContainerLocations{ panel, sidebar, sidebar }));
+	EXPECT_NE(both, (SupportedViewContainerLocations{ sidebar, panel, static_cast<EViewContainerLocation>(255) }));
+	EXPECT_NE(WorkbenchPartDescriptor("part", "Part", true), WorkbenchPartDescriptor("part", "Part", false));
+	const WorkbenchViewContainerDescriptor page{ "page", "Page", sidebar, 1, "project", true, both };
+	EXPECT_EQ(page, (WorkbenchViewContainerDescriptor{ "page", "Page", sidebar, 1, "project", true, both }));
+	EXPECT_NE(page, (WorkbenchViewContainerDescriptor{ "page", "Page", sidebar, 1, "other", true, both }));
+	EXPECT_NE(page, (WorkbenchViewContainerDescriptor{ "page", "Page", sidebar, 1, "project", true, { sidebar } }));
+	const WorkbenchViewDescriptor view{ "view", "page", "View", 1, true, true, "provider" };
+	EXPECT_EQ(view, (WorkbenchViewDescriptor{ "view", "page", "View", 1, true, true, "provider" }));
+	EXPECT_NE(view, (WorkbenchViewDescriptor{ "view", "page", "View", 1, true, false, "provider" }));
+	EXPECT_NE(view, (WorkbenchViewDescriptor{ "view", "page", "View", 1, true, true, "other" }));
+}
+
 TEST(WorkbenchContributionRegistry, RejectsEmptyInvalidAndPartialDescriptorBatches)
 {
 	WorkbenchContributionRegistry registry;
 	const auto original = registry.Snapshot();
 
-	auto empty = original;
-	auto& emptyDescriptor = ContainerDescriptor(empty, ids::viewContainer::Explorer);
-	emptyDescriptor.supportedLocations = {};
-	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(empty));
-
-	auto invalid = original;
-	auto& invalidDescriptor = ContainerDescriptor(invalid, ids::viewContainer::Explorer);
-	invalidDescriptor.supportedLocations = { EViewContainerLocation::Sidebar,
-		static_cast<EViewContainerLocation>(255) };
-	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(invalid));
-
-	auto missingDefault = original;
-	auto& missingDefaultDescriptor = ContainerDescriptor(missingDefault, ids::viewContainer::Explorer);
-	missingDefaultDescriptor.supportedLocations = { EViewContainerLocation::AuxiliaryBar };
-	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(missingDefault));
-
-	auto invalidDefault = original;
-	auto& invalidDefaultDescriptor = ContainerDescriptor(invalidDefault, ids::viewContainer::Explorer);
-	invalidDefaultDescriptor.location = static_cast<EViewContainerLocation>(255);
-	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(invalidDefault));
-
-	auto duplicate = original;
-	duplicate.viewContainers.push_back(duplicate.viewContainers.front());
-	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(duplicate));
+	const auto invalid = static_cast<EViewContainerLocation>(255);
+	const auto& explorer = ContainerDescriptor(original, ids::viewContainer::Explorer);
+	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(
+		ExplorerAt(original, explorer.location, {})));
+	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(
+		ExplorerAt(original, explorer.location, { EViewContainerLocation::Sidebar, invalid })));
+	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(
+		ExplorerAt(original, explorer.location, { EViewContainerLocation::AuxiliaryBar })));
+	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot(
+		ExplorerAt(original, invalid, explorer.supportedLocations)));
+	auto duplicate = original.ViewContainers();
+	duplicate.push_back(duplicate.front());
+	EXPECT_FALSE(WorkbenchContributionRegistry::IsValidContributionSnapshot({
+		original.Revision(), original.Parts(), std::move(duplicate), original.Views(), original.Owners() }));
 
 	const auto unchanged = registry.Snapshot();
-	EXPECT_EQ(original.parts.size(), unchanged.parts.size());
-	EXPECT_EQ(original.viewContainers.size(), unchanged.viewContainers.size());
-	EXPECT_EQ(original.views.size(), unchanged.views.size());
+	EXPECT_EQ(original.Parts().size(), unchanged.Parts().size());
+	EXPECT_EQ(original.ViewContainers().size(), unchanged.ViewContainers().size());
+	EXPECT_EQ(original.Views().size(), unchanged.Views().size());
 	EXPECT_EQ(ContainerDescriptor(original, ids::viewContainer::Explorer).id,
 		ContainerDescriptor(unchanged, ids::viewContainer::Explorer).id);
 }
@@ -473,12 +549,11 @@ TEST(WorkbenchContributionRegistry, InvalidReconcileBatchCannotPartiallyRegister
 	const auto before = state.Snapshot();
 	const auto mementoBefore = state.MementoSnapshot();
 	std::vector<WorkbenchLayoutChangeBatch> notifications;
-	auto subscription = state.Subscribe(
+	auto subscription = state.Observe(
 		[&notifications](const auto& batch) { notifications.push_back(batch); });
 	ASSERT_TRUE(subscription);
 
-	auto invalid = registry.Snapshot();
-	ContainerDescriptor(invalid, ids::viewContainer::Explorer).supportedLocations = {};
+	const auto invalid = ExplorerAt(registry.Snapshot(), EViewContainerLocation::Sidebar, {});
 	const auto result = state.Reconcile(invalid, {
 		.operation = { .operationId = "reject-invalid-contribution-batch" },
 	});
@@ -496,21 +571,21 @@ TEST(WorkbenchLayoutStateService, InitializesCanonicalIdsAndKeepsRightPartSepara
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	const auto snapshot = state.Snapshot();
 
-	EXPECT_EQ(0U, snapshot.revision);
-	EXPECT_EQ(EWorkbenchPartPosition::Right, Part(snapshot, ids::part::Auxiliarybar).position);
-	EXPECT_EQ(EWorkbenchPartPosition::Left, Part(snapshot, ids::part::Sidebar).position);
-	EXPECT_TRUE(Part(snapshot, ids::part::Sidebar).visible);
-	EXPECT_FALSE(Part(snapshot, ids::part::Panel).visible);
-	EXPECT_FALSE(Part(snapshot, ids::part::Auxiliarybar).visible);
+	EXPECT_EQ(0U, snapshot.Revision());
+	EXPECT_EQ(EWorkbenchPartPosition::Right, Part(snapshot, ids::part::Auxiliarybar).Position());
+	EXPECT_EQ(EWorkbenchPartPosition::Left, Part(snapshot, ids::part::Sidebar).Position());
+	EXPECT_TRUE(Part(snapshot, ids::part::Sidebar).Visible());
+	EXPECT_FALSE(Part(snapshot, ids::part::Panel).Visible());
+	EXPECT_FALSE(Part(snapshot, ids::part::Auxiliarybar).Visible());
 	// The Auxiliary Bar Part exists as a physical right-side Part with no built-in
 	// ViewContainer, exactly like VS Code's empty Secondary Side Bar. Outline stays an
 	// Explorer view rather than the legacy tool's unrelated "right edge" alias.
-	EXPECT_FALSE(std::any_of(snapshot.containers.begin(), snapshot.containers.end(),
-		[](const auto& value) { return value.location == EWorkbenchViewContainerLocation::AuxiliaryBar; }));
-	EXPECT_FALSE(snapshot.activeContainers.auxiliaryBar.has_value());
-	EXPECT_EQ(std::string(ids::view::Explorer), *Container(snapshot, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_EQ(std::string(ids::viewContainer::Explorer), *snapshot.activeContainers.sideBar);
-	EXPECT_EQ(std::string(ids::viewContainer::Problems), *snapshot.activeContainers.panel);
+	EXPECT_FALSE(std::any_of(snapshot.Containers().begin(), snapshot.Containers().end(),
+		[](const auto& value) { return value.Location() == EWorkbenchViewContainerLocation::AuxiliaryBar; }));
+	EXPECT_FALSE(snapshot.ActiveContainers().At(EWorkbenchViewContainerLocation::AuxiliaryBar).has_value());
+	EXPECT_EQ(std::string(ids::view::Explorer), *Container(snapshot, ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_EQ(std::string(ids::viewContainer::Explorer), *snapshot.ActiveContainers().At(EWorkbenchViewContainerLocation::SideBar));
+	EXPECT_EQ(std::string(ids::viewContainer::Problems), *snapshot.ActiveContainers().At(EWorkbenchViewContainerLocation::Panel));
 	EXPECT_TRUE(HasView(snapshot, ids::view::Outline));
 }
 
@@ -526,7 +601,7 @@ TEST(WorkbenchLayoutStateService, ContainerAndViewActivationPreserveSelectionAnd
 		state.ActivateContainer({ .operation = { .operationId = "select-scm" },
 			.containerId = std::string(ids::viewContainer::SourceControl) }).status);
 	EXPECT_EQ(std::string(ids::viewContainer::SourceControl),
-		*state.Snapshot().activeContainers.sideBar);
+		*state.Snapshot().ActiveContainers().At(EWorkbenchViewContainerLocation::SideBar));
 
 	const auto explorer = state.ActivateContainer({
 		.operation = { .operationId = "restore-explorer" },
@@ -534,7 +609,7 @@ TEST(WorkbenchLayoutStateService, ContainerAndViewActivationPreserveSelectionAnd
 	});
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, explorer.status);
 	EXPECT_EQ(std::string(ids::view::Outline),
-		*Container(explorer.snapshot, ids::viewContainer::Explorer).activeViewId);
+		*Container(explorer.Snapshot(), ids::viewContainer::Explorer).ActiveViewId());
 
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.ActivateContainer({ .operation = { .operationId = "select-scm-again" },
@@ -545,8 +620,8 @@ TEST(WorkbenchLayoutStateService, ContainerAndViewActivationPreserveSelectionAnd
 	});
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, alreadySelectedView.status);
 	EXPECT_EQ(std::string(ids::viewContainer::Explorer),
-		*alreadySelectedView.snapshot.activeContainers.sideBar);
-	EXPECT_FALSE(alreadySelectedView.snapshot.focus.viewId);
+		*alreadySelectedView.Snapshot().ActiveContainers().At(EWorkbenchViewContainerLocation::SideBar));
+	EXPECT_FALSE(alreadySelectedView.Snapshot().Focus().ViewId());
 }
 
 TEST(WorkbenchLayoutStateService, ActiveSideBarContainerIgnoresTheNestedViewSelection)
@@ -563,12 +638,12 @@ TEST(WorkbenchLayoutStateService, ActiveSideBarContainerIgnoresTheNestedViewSele
 			.viewId = std::string(ids::view::Outline) }).status);
 	const auto outlineActive = state.Snapshot();
 	EXPECT_EQ(std::string(ids::view::Outline),
-		*Container(outlineActive, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_EQ(std::string(ids::viewContainer::Explorer), *outlineActive.activeContainers.sideBar);
-	EXPECT_TRUE(Container(outlineActive, ids::viewContainer::Explorer).visible);
+		*Container(outlineActive, ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_EQ(std::string(ids::viewContainer::Explorer), *outlineActive.ActiveContainers().At(EWorkbenchViewContainerLocation::SideBar));
+	EXPECT_TRUE(Container(outlineActive, ids::viewContainer::Explorer).Visible());
 	EXPECT_EQ(EWorkbenchViewContainerLocation::SideBar,
-		Container(outlineActive, ids::viewContainer::Explorer).location);
-	EXPECT_TRUE(Part(outlineActive, ids::part::Sidebar).visible);
+		Container(outlineActive, ids::viewContainer::Explorer).Location());
+	EXPECT_TRUE(Part(outlineActive, ids::part::Sidebar).Visible());
 
 	// Hiding the Part is the whole effect of the toggle gesture: the container selection
 	// survives so the next click can restore exactly the same Primary Side Bar content.
@@ -576,10 +651,10 @@ TEST(WorkbenchLayoutStateService, ActiveSideBarContainerIgnoresTheNestedViewSele
 		state.SetPartVisibility({ .operation = { .operationId = "collapse-sidebar" },
 			.partId = std::string(ids::part::Sidebar), .visible = false }).status);
 	const auto collapsed = state.Snapshot();
-	EXPECT_FALSE(Part(collapsed, ids::part::Sidebar).visible);
-	EXPECT_EQ(std::string(ids::viewContainer::Explorer), *collapsed.activeContainers.sideBar);
+	EXPECT_FALSE(Part(collapsed, ids::part::Sidebar).Visible());
+	EXPECT_EQ(std::string(ids::viewContainer::Explorer), *collapsed.ActiveContainers().At(EWorkbenchViewContainerLocation::SideBar));
 	EXPECT_EQ(std::string(ids::view::Outline),
-		*Container(collapsed, ids::viewContainer::Explorer).activeViewId);
+		*Container(collapsed, ids::viewContainer::Explorer).ActiveViewId());
 }
 
 TEST(WorkbenchLayoutStateService, FocusRequiresAVisibleActiveCoherentHierarchy)
@@ -589,32 +664,40 @@ TEST(WorkbenchLayoutStateService, FocusRequiresAVisibleActiveCoherentHierarchy)
 
 	const auto wrongPart = state.SetFocus({
 		.operation = { .operationId = "focus-wrong-part" },
-		.focus = { .partId = std::string(ids::part::Editor),
-			.containerId = std::string(ids::viewContainer::Explorer),
-			.viewId = std::string(ids::view::Explorer) },
+		.focus = {
+			std::string(ids::part::Editor),
+			std::string(ids::viewContainer::Explorer),
+			std::string(ids::view::Explorer),
+		},
 	});
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, wrongPart.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::InconsistentHierarchy, wrongPart.reason);
 
 	const auto wrongContainer = state.SetFocus({
 		.operation = { .operationId = "focus-wrong-container" },
-		.focus = { .containerId = std::string(ids::viewContainer::Explorer),
-			.viewId = std::string(ids::view::SourceControl) },
+		.focus = {
+			std::nullopt,
+			std::string(ids::viewContainer::Explorer),
+			std::string(ids::view::SourceControl),
+		},
 	});
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, wrongContainer.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::InconsistentHierarchy, wrongContainer.reason);
 
 	const auto inactive = state.SetFocus({
 		.operation = { .operationId = "focus-inactive" },
-		.focus = { .containerId = std::string(ids::viewContainer::SourceControl) },
+		.focus = { std::nullopt, std::string(ids::viewContainer::SourceControl) },
 	});
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, inactive.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::TargetNotActive, inactive.reason);
 
 	const auto hiddenPanel = state.SetFocus({
 		.operation = { .operationId = "focus-hidden-panel" },
-		.focus = { .containerId = std::string(ids::viewContainer::Problems),
-			.viewId = std::string(ids::view::Problems) },
+		.focus = {
+			std::nullopt,
+			std::string(ids::viewContainer::Problems),
+			std::string(ids::view::Problems),
+		},
 	});
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, hiddenPanel.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::TargetNotVisible, hiddenPanel.reason);
@@ -633,17 +716,17 @@ TEST(WorkbenchLayoutStateService, ToggleActivateAndFocusAreSeparateStateTransiti
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.ActivateView({ .operation = { .operationId = "activate-movable" }, .viewId = "sample.movable.view" }).status);
 	auto snapshot = state.Snapshot();
-	EXPECT_FALSE(Part(snapshot, ids::part::Panel).visible);
-	EXPECT_EQ("sample.movable.view", *Container(snapshot, "sample.movable").activeViewId);
-	EXPECT_TRUE(View(snapshot, "sample.movable.view").visible);
-	EXPECT_FALSE(snapshot.focus.viewId);
+	EXPECT_FALSE(Part(snapshot, ids::part::Panel).Visible());
+	EXPECT_EQ("sample.movable.view", *Container(snapshot, "sample.movable").ActiveViewId());
+	EXPECT_TRUE(View(snapshot, "sample.movable.view").Visible());
+	EXPECT_FALSE(snapshot.Focus().ViewId());
 
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
-		state.SetFocus({ .operation = { .operationId = "focus-movable" }, .focus = { .containerId = "sample.movable", .viewId = "sample.movable.view" } }).status);
+		state.SetFocus({ .operation = { .operationId = "focus-movable" }, .focus = { std::nullopt, "sample.movable", "sample.movable.view" } }).status);
 	snapshot = state.Snapshot();
-	EXPECT_EQ("sample.movable", *snapshot.focus.containerId);
-	EXPECT_EQ("sample.movable.view", *snapshot.focus.viewId);
-	EXPECT_FALSE(Part(snapshot, ids::part::Panel).visible);
+	EXPECT_EQ("sample.movable", *snapshot.Focus().ContainerId());
+	EXPECT_EQ("sample.movable.view", *snapshot.Focus().ViewId());
+	EXPECT_FALSE(Part(snapshot, ids::part::Panel).Visible());
 }
 
 TEST(WorkbenchLayoutStateService, HidingOrMovingTheFocusedHierarchyFallsBackToEditor)
@@ -655,27 +738,25 @@ TEST(WorkbenchLayoutStateService, HidingOrMovingTheFocusedHierarchyFallsBackToEd
 			.viewId = "sample.movable.view" }).status);
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.SetFocus({ .operation = { .operationId = "focus-sample-before-hide" },
-			.focus = { .partId = std::string(ids::part::Sidebar),
-				.containerId = "sample.movable", .viewId = "sample.movable.view" } }).status);
+			.focus = { std::string(ids::part::Sidebar), "sample.movable", "sample.movable.view" } }).status);
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.SetPartVisibility({ .operation = { .operationId = "hide-focused-sidebar" },
 			.partId = std::string(ids::part::Sidebar), .visible = false }).status);
-	EXPECT_EQ(std::string(ids::part::Editor), *state.Snapshot().focus.partId);
-	EXPECT_FALSE(state.Snapshot().focus.containerId);
+	EXPECT_EQ(std::string(ids::part::Editor), *state.Snapshot().Focus().PartId());
+	EXPECT_FALSE(state.Snapshot().Focus().ContainerId());
 
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.SetPartVisibility({ .operation = { .operationId = "show-sidebar-again" },
 			.partId = std::string(ids::part::Sidebar), .visible = true }).status);
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.SetFocus({ .operation = { .operationId = "focus-sample-before-move" },
-			.focus = { .partId = std::string(ids::part::Sidebar),
-				.containerId = "sample.movable", .viewId = "sample.movable.view" } }).status);
+			.focus = { std::string(ids::part::Sidebar), "sample.movable", "sample.movable.view" } }).status);
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.MoveView({ .operation = { .operationId = "move-focused-sample" },
 			.viewId = "sample.movable.view", .targetContainerId = "sample.fixed", .order = -3 }).status);
-	EXPECT_EQ(std::string(ids::part::Editor), *state.Snapshot().focus.partId);
-	EXPECT_FALSE(state.Snapshot().focus.containerId);
-	EXPECT_FALSE(state.Snapshot().focus.viewId);
+	EXPECT_EQ(std::string(ids::part::Editor), *state.Snapshot().Focus().PartId());
+	EXPECT_FALSE(state.Snapshot().Focus().ContainerId());
+	EXPECT_FALSE(state.Snapshot().Focus().ViewId());
 }
 
 TEST(WorkbenchLayoutStateService, AppliesCapabilitiesAndUsesStableViewMoveState)
@@ -684,15 +765,15 @@ TEST(WorkbenchLayoutStateService, AppliesCapabilitiesAndUsesStableViewMoveState)
 	WorkbenchLayoutStateService state(Contribute(registry));
 	const auto moved = state.MoveView({ .operation = { .operationId = "move-movable" }, .viewId = "sample.movable.view", .targetContainerId = "sample.fixed", .order = -3 });
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, moved.status);
-	EXPECT_EQ("sample.fixed", View(state.Snapshot(), "sample.movable.view").containerId);
-	EXPECT_EQ(-3, View(state.Snapshot(), "sample.movable.view").order);
+	EXPECT_EQ("sample.fixed", View(state.Snapshot(), "sample.movable.view").ContainerId());
+	EXPECT_EQ(-3, View(state.Snapshot(), "sample.movable.view").Order());
 
 	const auto fixed = state.MoveView({ .operation = { .operationId = "move-fixed" }, .viewId = "sample.fixed.view", .targetContainerId = "sample.movable", .order = 4 });
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Unsupported, fixed.status);
 	const auto container = state.MoveContainer({ .operation = { .operationId = "move-container" }, .containerId = "sample.movable", .location = EWorkbenchViewContainerLocation::Panel, .order = -1 });
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, container.status);
-	EXPECT_EQ(EWorkbenchViewContainerLocation::Panel, Container(state.Snapshot(), "sample.movable").location);
-	EXPECT_EQ(-1, Container(state.Snapshot(), "sample.movable").order);
+	EXPECT_EQ(EWorkbenchViewContainerLocation::Panel, Container(state.Snapshot(), "sample.movable").Location());
+	EXPECT_EQ(-1, Container(state.Snapshot(), "sample.movable").Order());
 	const auto fixedContainer = state.MoveContainer({ .operation = { .operationId = "move-fixed-container" }, .containerId = "sample.fixed", .location = EWorkbenchViewContainerLocation::SideBar, .order = 1 });
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Unsupported, fixedContainer.status);
 }
@@ -704,7 +785,7 @@ TEST(WorkbenchLayoutStateService, UnsupportedContainerLocationPreservesAllIntent
 	const auto before = state.Snapshot();
 	const auto mementoBefore = state.MementoSnapshot();
 	std::vector<WorkbenchLayoutChangeBatch> notifications;
-	auto subscription = state.Subscribe(
+	auto subscription = state.Observe(
 		[&notifications](const auto& batch) { notifications.push_back(batch); });
 	ASSERT_TRUE(subscription);
 
@@ -718,7 +799,7 @@ TEST(WorkbenchLayoutStateService, UnsupportedContainerLocationPreservesAllIntent
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::CapabilityNotSupported, unsupported.reason);
 	EXPECT_FALSE(unsupported.replayed);
 	EXPECT_FALSE(unsupported.changeBatch.has_value());
-	ExpectSameSnapshot(before, unsupported.snapshot);
+	ExpectSameSnapshot(before, unsupported.Snapshot());
 	ExpectSameSnapshot(before, state.Snapshot());
 	ExpectSameSnapshot(mementoBefore, state.MementoSnapshot());
 	EXPECT_TRUE(notifications.empty());
@@ -735,17 +816,17 @@ TEST(WorkbenchLayoutStateService, UnsupportedContainerLocationPreservesAllIntent
 	EXPECT_FALSE(allowed.replayed);
 	EXPECT_EQ(1U, allowed.revision);
 	ASSERT_TRUE(allowed.changeBatch.has_value());
-	EXPECT_EQ(0U, allowed.changeBatch->baseRevision);
-	EXPECT_EQ(1U, allowed.changeBatch->revision);
-	ASSERT_FALSE(allowed.changeBatch->changes.empty());
+	EXPECT_EQ(0U, allowed.changeBatch->BaseRevision());
+	EXPECT_EQ(1U, allowed.changeBatch->Revision());
+	ASSERT_FALSE(allowed.changeBatch->Changes().empty());
 	EXPECT_EQ(EWorkbenchLayoutChangeKind::ContainerMoved,
-		allowed.changeBatch->changes.front().kind);
+		allowed.changeBatch->Changes().front().kind);
 	EXPECT_EQ(EWorkbenchViewContainerLocation::AuxiliaryBar,
-		Container(allowed.snapshot, ids::viewContainer::Explorer).location);
+		Container(allowed.Snapshot(), ids::viewContainer::Explorer).Location());
 	ASSERT_EQ(1U, notifications.size());
-	EXPECT_EQ(0U, notifications.front().baseRevision);
-	EXPECT_EQ(1U, notifications.front().revision);
-	EXPECT_EQ(allowed.changeBatch->changes.size(), notifications.front().changes.size());
+	EXPECT_EQ(0U, notifications.front().BaseRevision());
+	EXPECT_EQ(1U, notifications.front().Revision());
+	EXPECT_EQ(allowed.changeBatch->Changes().size(), notifications.front().Changes().size());
 }
 
 TEST(WorkbenchLayoutStateService, EnforcesCasAndExactBoundedReplay)
@@ -757,8 +838,9 @@ TEST(WorkbenchLayoutStateService, EnforcesCasAndExactBoundedReplay)
 	const auto committed = state.SetPartExtent(request);
 	const auto replayed = state.SetPartExtent(request);
 	const auto stale = state.SetPartVisibility({ .operation = { .operationId = "stale", .expectedRevision = 0 }, .partId = std::string(ids::part::Panel), .visible = false });
-	auto conflicting = request;
-	conflicting.committedExtentDip = 301;
+	const SetWorkbenchPartExtentRequest conflicting{
+		.operation = request.operation, .partId = request.partId, .committedExtentDip = 301,
+	};
 	const auto conflict = state.SetPartExtent(conflicting);
 
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, committed.status);
@@ -768,7 +850,46 @@ TEST(WorkbenchLayoutStateService, EnforcesCasAndExactBoundedReplay)
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::RevisionConflict, stale.reason);
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Conflict, conflict.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationReason::OperationIdConflict, conflict.reason);
-	EXPECT_EQ(1U, state.Snapshot().revision);
+	EXPECT_EQ(1U, state.Snapshot().Revision());
+}
+
+TEST(WorkbenchLayoutTransaction, AFailedChangeDoesNotDisplaceTheLastReplayAtCapacity)
+{
+	WorkbenchContributionRegistry registry;
+	WorkbenchLayoutStateService state(registry.Snapshot(), { .maxCompletedOperations = 1 });
+	const SetWorkbenchPartExtentRequest resize{
+		.operation = { .operationId = "only-retained", .expectedRevision = 0 },
+		.partId = std::string(ids::part::Sidebar),
+		.committedExtentDip = 300,
+	};
+	const auto saved = state.SetPartExtent(resize);
+	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, saved.status);
+
+	const ApplyWorkbenchLayoutTransactionRequest reveal{
+		.operation = { .operationId = "candidate", .expectedRevision = saved.revision },
+		.changes = { WorkbenchLayoutSetPartVisibilityChange{
+			.partId = std::string(ids::part::Panel), .visible = true } },
+	};
+	WorkbenchLayoutStateServiceTestAccess::SetTransactionChangeHook(state,
+		[](std::size_t) -> bool { throw std::bad_alloc(); });
+	const auto refused = state.ApplyTransaction(reveal);
+	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Failed, refused.status);
+	EXPECT_EQ(EWorkbenchLayoutOperationReason::InternalFailure, refused.reason);
+	EXPECT_EQ(0U, refused.failedChangeIndex);
+	ExpectSameSnapshot(saved.Snapshot(), state.Snapshot());
+	const auto retained = state.SetPartExtent(resize);
+	EXPECT_TRUE(retained.replayed);
+	ExpectSameSnapshot(saved.Snapshot(), retained.Snapshot());
+
+	WorkbenchLayoutStateServiceTestAccess::SetTransactionChangeHook(state, {});
+	const auto accepted = state.ApplyTransaction(reveal);
+	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, accepted.status);
+	EXPECT_FALSE(accepted.replayed);
+	EXPECT_TRUE(state.ApplyTransaction(reveal).replayed);
+	const auto evicted = state.SetPartExtent(resize);
+	EXPECT_FALSE(evicted.replayed);
+	EXPECT_EQ(EWorkbenchLayoutOperationReason::RevisionConflict, evicted.reason);
+	ExpectSameSnapshot(accepted.Snapshot(), state.Snapshot());
 }
 
 TEST(WorkbenchLayoutStateService, RejectsInvalidPersistedEnumsWithoutMutation)
@@ -784,7 +905,7 @@ TEST(WorkbenchLayoutStateService, RejectsInvalidPersistedEnumsWithoutMutation)
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, invalidAlignment.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, invalidLocation.status);
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Invalid, invalidExtent.status);
-	EXPECT_EQ(0U, state.Snapshot().revision);
+	EXPECT_EQ(0U, state.Snapshot().Revision());
 }
 
 
@@ -796,8 +917,8 @@ TEST(WorkbenchLayoutStateService, DeliversOrderedNotificationsAndIsolatesThrowin
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	std::vector<std::uint64_t> revisions;
-	auto throwing = state.Subscribe([](const WorkbenchLayoutChangeBatch&) { throw std::runtime_error("expected"); });
-	auto recorder = state.Subscribe([&revisions](const WorkbenchLayoutChangeBatch& batch) { revisions.push_back(batch.revision); });
+	auto throwing = state.Observe([](const WorkbenchLayoutChangeBatch&) { throw std::runtime_error("expected"); });
+	auto recorder = state.Observe([&revisions](const WorkbenchLayoutChangeBatch& batch) { revisions.push_back(batch.Revision()); });
 	ASSERT_TRUE(throwing && recorder);
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded,
 		state.SetPartVisibility({ .operation = { .operationId = "show" }, .partId = std::string(ids::part::Panel), .visible = true }).status);
@@ -815,20 +936,28 @@ TEST(WorkbenchLayoutStateService, QueuesObserverTriggeredMutationWithoutRecursiv
 	bool delivering = false;
 	bool recursivelyDelivered = false;
 	std::optional<WorkbenchLayoutOperationResult> nestedResult;
-	auto subscription = state.Subscribe([&](const WorkbenchLayoutChangeBatch& batch) {
+	std::unique_ptr<IWorkbenchLayoutSubscription> removed;
+	std::unique_ptr<IWorkbenchLayoutSubscription> added;
+	std::vector<std::uint64_t> lateRevisions;
+	EXPECT_FALSE(state.Observe({}));
+	auto subscription = state.Observe([&](const WorkbenchLayoutChangeBatch& batch) {
 		if (delivering) recursivelyDelivered = true;
 		delivering = true;
-		revisions.push_back(batch.revision);
-		if (batch.revision == 1) {
-			nestedResult = state.SetPartVisibility({
-				.operation = { .operationId = "observer-hide-panel", .expectedRevision = batch.revision },
+		revisions.push_back(batch.Revision());
+		if (batch.Revision() == 1) {
+			nestedResult.emplace(state.SetPartVisibility({
+				.operation = { .operationId = "observer-hide-panel", .expectedRevision = batch.Revision() },
 				.partId = std::string(ids::part::Panel),
 				.visible = false,
-			});
+			}));
+			// The first batch already has a snapshot. The queued revision has not begun delivery.
+			removed->Unsubscribe();
+			added = state.Observe([&](const auto& later) { lateRevisions.push_back(later.Revision()); });
 		}
 		delivering = false;
 	});
-	ASSERT_TRUE(subscription);
+	removed = state.Observe([](const auto&) { ADD_FAILURE() << "disconnected during this batch"; });
+	ASSERT_TRUE(subscription && removed);
 
 	const auto initial = state.SetPartVisibility({
 		.operation = { .operationId = "observer-show-panel", .expectedRevision = 0 },
@@ -841,7 +970,41 @@ TEST(WorkbenchLayoutStateService, QueuesObserverTriggeredMutationWithoutRecursiv
 	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, nestedResult->status);
 	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 2 }), revisions);
 	EXPECT_FALSE(recursivelyDelivered);
-	EXPECT_FALSE(Part(state.Snapshot(), ids::part::Panel).visible);
+	EXPECT_FALSE(removed->IsSubscribed());
+	ASSERT_TRUE(added && added->IsSubscribed());
+	EXPECT_EQ((std::vector<std::uint64_t>{ 2 }), lateRevisions);
+	EXPECT_FALSE(Part(state.Snapshot(), ids::part::Panel).Visible());
+}
+
+TEST(WorkbenchLayoutStateService, ClosingDuringDeliveryCancelsPendingCallbacks)
+{
+	WorkbenchContributionRegistry registry;
+	auto state = std::make_unique<WorkbenchLayoutStateService>(registry.Snapshot());
+	std::vector<std::uint64_t> revisions;
+	auto closing = state->Observe([&](const auto& batch) {
+		revisions.push_back(batch.Revision());
+		if (batch.Revision() != 1) return;
+		const auto queued = state->ApplyTransaction({
+			.operation = { .operationId = "queued", .expectedRevision = batch.Revision() },
+			.changes = AtomicLayoutChanges(),
+		});
+		EXPECT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, queued.status);
+		EXPECT_EQ(2U, queued.revision);
+		state.reset();
+		EXPECT_EQ(1U, batch.Revision());
+	});
+	auto skipped = state->Observe([](const auto&) { ADD_FAILURE() << "callback after service shutdown"; });
+	ASSERT_TRUE(closing && skipped);
+	const auto shown = state->SetPartVisibility({
+		.operation = { .operationId = "show-before-close" },
+		.partId = std::string(ids::part::Panel), .visible = true,
+	});
+	EXPECT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, shown.status);
+	EXPECT_FALSE(state);
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), revisions);
+	EXPECT_FALSE(closing->IsSubscribed());
+	EXPECT_FALSE(skipped->IsSubscribed());
+	skipped->Unsubscribe();
 }
 
 TEST(WorkbenchLayoutStateService, HydratesValidMementoAtomicallyWithoutRevisionOrNotification)
@@ -849,26 +1012,26 @@ TEST(WorkbenchLayoutStateService, HydratesValidMementoAtomicallyWithoutRevisionO
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	std::vector<WorkbenchLayoutChangeBatch> notifications;
-	auto subscription = state.Subscribe([&](const auto& batch) { notifications.push_back(batch); });
+	auto subscription = state.Observe([&](const auto& batch) { notifications.push_back(batch); });
 	ASSERT_TRUE(subscription);
 	auto persisted = state.Snapshot();
-	persisted.parts = { { .partId = std::string(ids::part::Sidebar), .visible = false,
-		.position = EWorkbenchPartPosition::Left, .committedExtentDip = 320 } };
-	persisted.containers = { { .containerId = "deferred.container", .location = EWorkbenchViewContainerLocation::Panel,
-		.order = -7, .visible = true, .activeViewId = "deferred.view" } };
-	persisted.views = { { .viewId = "deferred.view", .containerId = "deferred.container", .order = -9, .visible = false } };
-	persisted.focus = { .containerId = "deferred.container", .viewId = "deferred.view" };
-	persisted.panelAlignment = EWorkbenchPanelAlignment::Right;
+	persisted.EditParts() = { { std::string(ids::part::Sidebar), false,
+		EWorkbenchPartPosition::Left, 320 } };
+	persisted.EditContainers() = { { "deferred.container", EWorkbenchViewContainerLocation::Panel,
+		-7, true, "deferred.view" } };
+	persisted.EditViews() = { { "deferred.view", "deferred.container", -9, false } };
+	persisted.SetFocus({ std::nullopt, "deferred.container", "deferred.view" });
+	persisted.SetPanelAlignment(EWorkbenchPanelAlignment::Right);
 
 	const auto hydrated = state.HydrateInitialState(persisted);
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, hydrated.status);
-	EXPECT_EQ(0U, hydrated.snapshot.revision);
-	EXPECT_FALSE(Part(hydrated.snapshot, ids::part::Sidebar).visible);
-	EXPECT_EQ(320U, *Part(hydrated.snapshot, ids::part::Sidebar).committedExtentDip);
-	EXPECT_TRUE(HasContainer(hydrated.snapshot, "deferred.container"));
-	EXPECT_TRUE(HasView(hydrated.snapshot, "deferred.view"));
-	EXPECT_FALSE(hydrated.snapshot.focus.viewId);
-	EXPECT_EQ(EWorkbenchPanelAlignment::Right, hydrated.snapshot.panelAlignment);
+	EXPECT_EQ(0U, hydrated.Snapshot().Revision());
+	EXPECT_FALSE(Part(hydrated.Snapshot(), ids::part::Sidebar).Visible());
+	EXPECT_EQ(320U, *Part(hydrated.Snapshot(), ids::part::Sidebar).CommittedExtentDip());
+	EXPECT_TRUE(HasContainer(hydrated.Snapshot(), "deferred.container"));
+	EXPECT_TRUE(HasView(hydrated.Snapshot(), "deferred.view"));
+	EXPECT_FALSE(hydrated.Snapshot().Focus().ViewId());
+	EXPECT_EQ(EWorkbenchPanelAlignment::Right, hydrated.Snapshot().PanelAlignment());
 	EXPECT_TRUE(notifications.empty());
 }
 
@@ -881,20 +1044,19 @@ TEST(WorkbenchLayoutStateService, HydrationFromAnOlderOrderBaselineRestoresTheSh
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	auto persisted = state.Snapshot();
-	persisted.containerOrderBaseline = 0;
-	auto explorer = std::find_if(persisted.containers.begin(), persisted.containers.end(),
-		[](const auto& container) { return container.containerId == ids::viewContainer::Explorer; });
-	ASSERT_NE(persisted.containers.end(), explorer);
-	const auto shippedOrder = explorer->order;
-	explorer->order = 9'000;
-	explorer->visible = false;
+	persisted.SetContainerOrderBaseline(0);
+	auto explorer = std::find_if(persisted.EditContainers().begin(), persisted.EditContainers().end(),
+		[](const auto& container) { return container.ContainerId() == ids::viewContainer::Explorer; });
+	ASSERT_NE(persisted.EditContainers().end(), explorer);
+	const auto shippedOrder = explorer->Order();
+	*explorer = { explorer->ContainerId(), explorer->Location(), 9'000, false, explorer->ActiveViewId() };
 
 	const auto hydrated = state.HydrateInitialState(persisted);
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, hydrated.status);
-	const auto& restored = Container(hydrated.snapshot, ids::viewContainer::Explorer);
-	EXPECT_EQ(shippedOrder, restored.order);
+	const auto& restored = Container(hydrated.Snapshot(), ids::viewContainer::Explorer);
+	EXPECT_EQ(shippedOrder, restored.Order());
 	// Only the ordinal is retired. What the user chose about the container stands.
-	EXPECT_FALSE(restored.visible);
+	EXPECT_FALSE(restored.Visible());
 }
 
 TEST(WorkbenchLayoutStateService, HydrationAtTheCurrentOrderBaselineKeepsAUserArrangedOrder)
@@ -902,15 +1064,15 @@ TEST(WorkbenchLayoutStateService, HydrationAtTheCurrentOrderBaselineKeepsAUserAr
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	auto persisted = state.Snapshot();
-	ASSERT_EQ(kWorkbenchViewContainerOrderBaseline, persisted.containerOrderBaseline);
-	auto explorer = std::find_if(persisted.containers.begin(), persisted.containers.end(),
-		[](const auto& container) { return container.containerId == ids::viewContainer::Explorer; });
-	ASSERT_NE(persisted.containers.end(), explorer);
-	explorer->order = 9'000;
+	ASSERT_EQ(kWorkbenchViewContainerOrderBaseline, persisted.ContainerOrderBaseline());
+	auto explorer = std::find_if(persisted.EditContainers().begin(), persisted.EditContainers().end(),
+		[](const auto& container) { return container.ContainerId() == ids::viewContainer::Explorer; });
+	ASSERT_NE(persisted.EditContainers().end(), explorer);
+	*explorer = { explorer->ContainerId(), explorer->Location(), 9'000, explorer->Visible(), explorer->ActiveViewId() };
 
 	const auto hydrated = state.HydrateInitialState(persisted);
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, hydrated.status);
-	EXPECT_EQ(9'000, Container(hydrated.snapshot, ids::viewContainer::Explorer).order);
+	EXPECT_EQ(9'000, Container(hydrated.Snapshot(), ids::viewContainer::Explorer).Order());
 }
 
 TEST(WorkbenchLayoutStateService, AnUnregisteredContainerFromAnOlderBaselineDoesNotCarryItsOrderBack)
@@ -923,9 +1085,9 @@ TEST(WorkbenchLayoutStateService, AnUnregisteredContainerFromAnOlderBaselineDoes
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	auto persisted = state.Snapshot();
-	persisted.containerOrderBaseline = 0;
-	persisted.containers.push_back(WorkbenchViewContainerState{ .containerId = "sample.movable",
-		.location = EWorkbenchViewContainerLocation::SideBar, .order = 5, .visible = true });
+	persisted.SetContainerOrderBaseline(0);
+	persisted.EditContainers().push_back(WorkbenchViewContainerState{ "sample.movable",
+		EWorkbenchViewContainerLocation::SideBar, 5, true });
 
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, state.HydrateInitialState(persisted).status);
 	const auto result = state.Reconcile(Contribute(registry), {
@@ -934,7 +1096,7 @@ TEST(WorkbenchLayoutStateService, AnUnregisteredContainerFromAnOlderBaselineDoes
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, result.status);
 
 	// 40 is the descriptor's order. 5 is what the stale memento asked for.
-	EXPECT_EQ(40, Container(state.Snapshot(), "sample.movable").order);
+	EXPECT_EQ(40, Container(state.Snapshot(), "sample.movable").Order());
 }
 
 TEST(WorkbenchLayoutStateService, AnUnregisteredContainerAtTheCurrentBaselineKeepsItsPersistedOrder)
@@ -942,9 +1104,9 @@ TEST(WorkbenchLayoutStateService, AnUnregisteredContainerAtTheCurrentBaselineKee
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	auto persisted = state.Snapshot();
-	ASSERT_EQ(kWorkbenchViewContainerOrderBaseline, persisted.containerOrderBaseline);
-	persisted.containers.push_back(WorkbenchViewContainerState{ .containerId = "sample.movable",
-		.location = EWorkbenchViewContainerLocation::SideBar, .order = 5, .visible = true });
+	ASSERT_EQ(kWorkbenchViewContainerOrderBaseline, persisted.ContainerOrderBaseline());
+	persisted.EditContainers().push_back(WorkbenchViewContainerState{ "sample.movable",
+		EWorkbenchViewContainerLocation::SideBar, 5, true });
 
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, state.HydrateInitialState(persisted).status);
 	const auto result = state.Reconcile(Contribute(registry), {
@@ -953,7 +1115,7 @@ TEST(WorkbenchLayoutStateService, AnUnregisteredContainerAtTheCurrentBaselineKee
 	ASSERT_EQ(EWorkbenchLayoutOperationStatus::Succeeded, result.status);
 
 	// The user moved this one. The package's descriptor does not get to undo that.
-	EXPECT_EQ(5, Container(state.Snapshot(), "sample.movable").order);
+	EXPECT_EQ(5, Container(state.Snapshot(), "sample.movable").Order());
 }
 
 TEST(WorkbenchLayoutStateService, HydrationRejectsUnsupportedRegisteredLocationAtomically)
@@ -963,20 +1125,20 @@ TEST(WorkbenchLayoutStateService, HydrationRejectsUnsupportedRegisteredLocationA
 	const auto before = state.Snapshot();
 	const auto mementoBefore = state.MementoSnapshot();
 	std::vector<WorkbenchLayoutChangeBatch> notifications;
-	auto subscription = state.Subscribe(
+	auto subscription = state.Observe(
 		[&notifications](const auto& batch) { notifications.push_back(batch); });
 	ASSERT_TRUE(subscription);
 
 	auto persisted = before;
-	auto explorer = std::find_if(persisted.containers.begin(), persisted.containers.end(),
-		[](const auto& container) { return container.containerId == ids::viewContainer::Explorer; });
-	ASSERT_NE(persisted.containers.end(), explorer);
-	explorer->location = EWorkbenchViewContainerLocation::Panel;
-	explorer->order = -91;
+	auto explorer = std::find_if(persisted.EditContainers().begin(), persisted.EditContainers().end(),
+		[](const auto& container) { return container.ContainerId() == ids::viewContainer::Explorer; });
+	ASSERT_NE(persisted.EditContainers().end(), explorer);
+	*explorer = { explorer->ContainerId(), EWorkbenchViewContainerLocation::Panel, -91,
+		explorer->Visible(), explorer->ActiveViewId() };
 
 	const auto hydrated = state.HydrateInitialState(persisted);
 	EXPECT_EQ(EWorkbenchLayoutHydrationStatus::InvalidSnapshot, hydrated.status);
-	ExpectSameSnapshot(before, hydrated.snapshot);
+	ExpectSameSnapshot(before, hydrated.Snapshot());
 	ExpectSameSnapshot(before, state.Snapshot());
 	ExpectSameSnapshot(mementoBefore, state.MementoSnapshot());
 	EXPECT_TRUE(notifications.empty());
@@ -987,22 +1149,21 @@ TEST(WorkbenchLayoutStateService, HydrationResolvesActiveViewAfterPersistedViewP
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(Contribute(registry));
 	auto persisted = state.Snapshot();
-	auto moved = std::find_if(persisted.views.begin(), persisted.views.end(),
-		[](const auto& view) { return view.viewId == "sample.movable.view"; });
-	auto target = std::find_if(persisted.containers.begin(), persisted.containers.end(),
-		[](const auto& container) { return container.containerId == "sample.fixed"; });
-	ASSERT_NE(persisted.views.end(), moved);
-	ASSERT_NE(persisted.containers.end(), target);
-	moved->containerId = "sample.fixed";
-	moved->order = -25;
-	target->activeViewId = "sample.movable.view";
+	auto moved = std::find_if(persisted.EditViews().begin(), persisted.EditViews().end(),
+		[](const auto& view) { return view.ViewId() == "sample.movable.view"; });
+	auto target = std::find_if(persisted.EditContainers().begin(), persisted.EditContainers().end(),
+		[](const auto& container) { return container.ContainerId() == "sample.fixed"; });
+	ASSERT_NE(persisted.EditViews().end(), moved);
+	ASSERT_NE(persisted.EditContainers().end(), target);
+	*moved = { moved->ViewId(), "sample.fixed", -25, moved->Visible() };
+	*target = { target->ContainerId(), target->Location(), target->Order(), target->Visible(), "sample.movable.view" };
 
 	const auto hydrated = state.HydrateInitialState(persisted);
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, hydrated.status);
-	EXPECT_EQ("sample.fixed", View(hydrated.snapshot, "sample.movable.view").containerId);
-	EXPECT_EQ(-25, View(hydrated.snapshot, "sample.movable.view").order);
-	ASSERT_TRUE(Container(hydrated.snapshot, "sample.fixed").activeViewId);
-	EXPECT_EQ("sample.movable.view", *Container(hydrated.snapshot, "sample.fixed").activeViewId);
+	EXPECT_EQ("sample.fixed", View(hydrated.Snapshot(), "sample.movable.view").ContainerId());
+	EXPECT_EQ(-25, View(hydrated.Snapshot(), "sample.movable.view").Order());
+	ASSERT_TRUE(Container(hydrated.Snapshot(), "sample.fixed").ActiveViewId());
+	EXPECT_EQ("sample.movable.view", *Container(hydrated.Snapshot(), "sample.fixed").ActiveViewId());
 }
 
 TEST(WorkbenchLayoutStateService, MementoSnapshotPreservesDeferredFocusAndActiveViewIntent)
@@ -1010,31 +1171,34 @@ TEST(WorkbenchLayoutStateService, MementoSnapshotPreservesDeferredFocusAndActive
 	WorkbenchContributionRegistry registry;
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	auto persisted = state.Snapshot();
-	auto explorer = std::find_if(persisted.containers.begin(), persisted.containers.end(),
-		[](const auto& container) { return container.containerId == ids::viewContainer::Explorer; });
-	ASSERT_NE(persisted.containers.end(), explorer);
-	explorer->activeViewId = "deferred.explorer.view";
-	persisted.views.push_back({ .viewId = "deferred.explorer.view",
-		.containerId = std::string(ids::viewContainer::Explorer), .order = -41, .visible = true });
-	persisted.focus = { .containerId = std::string(ids::viewContainer::Explorer),
-		.viewId = "deferred.explorer.view" };
+	auto explorer = std::find_if(persisted.EditContainers().begin(), persisted.EditContainers().end(),
+		[](const auto& container) { return container.ContainerId() == ids::viewContainer::Explorer; });
+	ASSERT_NE(persisted.EditContainers().end(), explorer);
+	*explorer = { explorer->ContainerId(), explorer->Location(), explorer->Order(), explorer->Visible(), "deferred.explorer.view" };
+	persisted.EditViews().push_back({ "deferred.explorer.view",
+		std::string(ids::viewContainer::Explorer), -41, true });
+	persisted.SetFocus({
+		std::nullopt,
+		std::string(ids::viewContainer::Explorer),
+		"deferred.explorer.view",
+	});
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, state.HydrateInitialState(persisted).status);
 
 	const auto live = state.Snapshot();
-	ASSERT_TRUE(Container(live, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_NE("deferred.explorer.view", *Container(live, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_FALSE(live.focus.viewId);
+	ASSERT_TRUE(Container(live, ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_NE("deferred.explorer.view", *Container(live, ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_FALSE(live.Focus().ViewId());
 	const auto memento = state.MementoSnapshot();
-	ASSERT_TRUE(Container(memento, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_EQ("deferred.explorer.view", *Container(memento, ids::viewContainer::Explorer).activeViewId);
-	ASSERT_TRUE(memento.focus.viewId);
-	EXPECT_EQ("deferred.explorer.view", *memento.focus.viewId);
+	ASSERT_TRUE(Container(memento, ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_EQ("deferred.explorer.view", *Container(memento, ids::viewContainer::Explorer).ActiveViewId());
+	ASSERT_TRUE(memento.Focus().ViewId());
+	EXPECT_EQ("deferred.explorer.view", *memento.Focus().ViewId());
 
 	WorkbenchLayoutStateService restored(registry.Snapshot());
 	ASSERT_EQ(EWorkbenchLayoutHydrationStatus::Succeeded, restored.HydrateInitialState(memento).status);
 	const auto roundTripped = restored.MementoSnapshot();
-	EXPECT_EQ("deferred.explorer.view", *Container(roundTripped, ids::viewContainer::Explorer).activeViewId);
-	EXPECT_EQ("deferred.explorer.view", *roundTripped.focus.viewId);
+	EXPECT_EQ("deferred.explorer.view", *Container(roundTripped, ids::viewContainer::Explorer).ActiveViewId());
+	EXPECT_EQ("deferred.explorer.view", *roundTripped.Focus().ViewId());
 }
 
 TEST(WorkbenchLayoutStateService, InvalidHydrationLeavesDefaultStateUntouched)
@@ -1043,19 +1207,19 @@ TEST(WorkbenchLayoutStateService, InvalidHydrationLeavesDefaultStateUntouched)
 	WorkbenchLayoutStateService state(registry.Snapshot());
 	const auto defaults = state.Snapshot();
 	auto invalid = defaults;
-	invalid.parts = {
-		{ .partId = std::string(ids::part::Sidebar), .visible = false, .position = EWorkbenchPartPosition::Left },
-		{ .partId = std::string(ids::part::Sidebar), .visible = true, .position = EWorkbenchPartPosition::Left },
+	invalid.EditParts() = {
+		{ std::string(ids::part::Sidebar), false, EWorkbenchPartPosition::Left },
+		{ std::string(ids::part::Sidebar), true, EWorkbenchPartPosition::Left },
 	};
 	const auto hydrated = state.HydrateInitialState(invalid);
 	EXPECT_EQ(EWorkbenchLayoutHydrationStatus::InvalidSnapshot, hydrated.status);
 	const auto after = state.Snapshot();
-	EXPECT_EQ(defaults.revision, after.revision);
-	EXPECT_EQ(defaults.parts, after.parts);
-	EXPECT_EQ(defaults.containers, after.containers);
-	EXPECT_EQ(defaults.views, after.views);
-	EXPECT_EQ(defaults.panelAlignment, after.panelAlignment);
-	EXPECT_EQ(defaults.focus, after.focus);
+	EXPECT_EQ(defaults.Revision(), after.Revision());
+	EXPECT_EQ(defaults.Parts(), after.Parts());
+	EXPECT_EQ(defaults.Containers(), after.Containers());
+	EXPECT_EQ(defaults.Views(), after.Views());
+	EXPECT_EQ(defaults.PanelAlignment(), after.PanelAlignment());
+	EXPECT_EQ(defaults.Focus(), after.Focus());
 }
 
 

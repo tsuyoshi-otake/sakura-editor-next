@@ -11,14 +11,13 @@
 
 #include <sakura/filesystem/IFileService.h>
 #include "workbench/workspace/WorkspaceArtifactDocumentService.h"
-#include "workbench/WorkerRetirementService.h"
 
-#include <condition_variable>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <thread>
+#include <utility>
 #include <vector>
 
 namespace workbench::workspace {
@@ -38,13 +37,26 @@ enum class EWorkspaceArtifactDocumentSourceStatus : std::uint8_t {
 };
 
 struct WorkspaceArtifactDocumentSourceResult final {
-	EWorkspaceArtifactDocumentSourceStatus status = EWorkspaceArtifactDocumentSourceStatus::ReadFailed;
-	std::optional<platform::filesystem::EFileResultStatus> fileStatus;
-	std::vector<WorkspaceArtifactDocumentResult> documents;
+	WorkspaceArtifactDocumentSourceResult(EWorkspaceArtifactDocumentSourceStatus outcome,
+		std::optional<platform::filesystem::EFileResultStatus> failure = {},
+		std::vector<WorkspaceArtifactDocumentResult> documents = {}, bool finalized = false) noexcept
+		: status(outcome), fileStatus(failure), retirementFinalized(finalized), m_documents(std::move(documents)) {}
+
+	const EWorkspaceArtifactDocumentSourceStatus status;
+	const std::optional<platform::filesystem::EFileResultStatus> fileStatus;
 	//! Stop returns after handing live threads to the bounded reaper. These
-	//! fields expose that finalization is pending without making the caller wait.
-	bool retirementPending = false;
-	bool retirementFinalized = false;
+	//! two outcomes are mutually exclusive for a successful Stop.
+	const bool retirementFinalized;
+
+	[[nodiscard]] const std::vector<WorkspaceArtifactDocumentResult>& Documents() const noexcept
+	{
+		return m_documents;
+	}
+
+	[[nodiscard]] bool RetirementPending() const noexcept
+	{
+		return status == EWorkspaceArtifactDocumentSourceStatus::Stopped && !retirementFinalized;
+	}
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -53,15 +65,19 @@ struct WorkspaceArtifactDocumentSourceResult final {
 			|| status == EWorkspaceArtifactDocumentSourceStatus::Reloaded
 			|| status == EWorkspaceArtifactDocumentSourceStatus::Stopped;
 	}
+
+private:
+	// Move the batch out of the controller without copying document diagnostics.
+	std::vector<WorkspaceArtifactDocumentResult> m_documents;
 };
 
 //! Every request is a complete immutable topology. The generation must advance
 //! whenever the workspace identity/topology changes; revisions are assigned by
 //! this controller for each completed filesystem operation.
 struct WorkspaceArtifactDocumentSourceRequest final {
-	std::uint64_t generation = 0;
-	std::vector<platform::uri::Uri> workspaceFolders;
-	std::optional<platform::uri::Uri> workspaceConfiguration;
+	const std::uint64_t generation = 0;
+	const std::vector<platform::uri::Uri> workspaceFolders;
+	const std::optional<platform::uri::Uri> workspaceConfiguration;
 };
 
 //! Production composition boundary: it retains shared ownership of the
@@ -84,9 +100,9 @@ public:
 	//! Installs watches after an initial bounded snapshot. Watch capability gaps
 	//! are best effort; successful reads remain usable without a watch backend.
 	[[nodiscard]] WorkspaceArtifactDocumentSourceResult Start(
-		WorkspaceArtifactDocumentSourceRequest request, ReloadCallback callback = {}) noexcept;
+		const WorkspaceArtifactDocumentSourceRequest& request, ReloadCallback callback = {}) noexcept;
 	//! Replaces the topology and schedules one deduplicated rebuild/reload.
-	[[nodiscard]] WorkspaceArtifactDocumentSourceResult Update(WorkspaceArtifactDocumentSourceRequest request) noexcept;
+	[[nodiscard]] WorkspaceArtifactDocumentSourceResult Update(const WorkspaceArtifactDocumentSourceRequest& request) noexcept;
 	//! Performs one bounded reload while started. Read/parse failures preserve the
 	//! last accepted service document; only NotFound removes a contribution.
 	[[nodiscard]] WorkspaceArtifactDocumentSourceResult Reload() noexcept;
@@ -100,35 +116,9 @@ public:
 
 private:
 	struct SharedState;
-	struct WatchSlot;
-	struct ReloadOneResult;
 
 	[[nodiscard]] static EWorkspaceArtifactDocumentSourceStatus ValidateRequest(
 		const WorkspaceArtifactDocumentSourceRequest& request) noexcept;
-	[[nodiscard]] bool StartWorkersLocked(const std::shared_ptr<SharedState>& state);
-	[[nodiscard]] WorkspaceArtifactDocumentSourceResult StopLocked() noexcept;
-	static void CancelAndRetireWorkers(const std::shared_ptr<SharedState>& state) noexcept;
-	static void MarkThreadFinished(const std::shared_ptr<SharedState>& state) noexcept;
-	[[nodiscard]] static bool BeginDocumentOperation(const std::shared_ptr<SharedState>& state) noexcept;
-	static void EndDocumentOperation(const std::shared_ptr<SharedState>& state) noexcept;
-	static void RebuildTopology(const std::shared_ptr<SharedState>& state) noexcept;
-	static void DispatchMain(const std::shared_ptr<SharedState>& state) noexcept;
-	static void WorkerMain(const std::shared_ptr<SharedState>& state,
-		const std::shared_ptr<WatchSlot>& slot) noexcept;
-	static void Queue(const std::shared_ptr<SharedState>& state, bool rebuild) noexcept;
-	[[nodiscard]] static bool CanDispatch(const std::shared_ptr<SharedState>& state) noexcept;
-	[[nodiscard]] static bool IsRelevant(const WatchSlot& slot, std::size_t targetIndex,
-		const platform::filesystem::FileWatchEvent& event) noexcept;
-	[[nodiscard]] static WorkspaceArtifactDocumentSourceResult ReloadSnapshot(
-		const std::shared_ptr<SharedState>& state) noexcept;
-	[[nodiscard]] static ReloadOneResult ReloadOne(
-		const std::shared_ptr<SharedState>& state,
-		EWorkspaceArtifactDocumentKind kind,
-		EWorkspaceArtifactDocumentSource source,
-		const std::optional<platform::uri::Uri>& folderUri,
-		const platform::uri::Uri& resource,
-		std::uint64_t generation) noexcept;
-	[[nodiscard]] static std::uint64_t NextRevision(const std::shared_ptr<SharedState>& state) noexcept;
 
 	std::shared_ptr<platform::filesystem::IFileService> m_fileService;
 	std::shared_ptr<CWorkspaceArtifactDocumentService> m_documentService;
@@ -137,7 +127,9 @@ private:
 	//! complete lifecycle or roll it back; ordinary Reload reads remain outside
 	//! this gate and are fenced immediately before their service mutation.
 	std::mutex m_lifecycleMutex;
-	std::shared_ptr<SharedState> m_state;
+	// Reload and dispatcher-origin checks take a snapshot before the lifecycle
+	// lock, even while another Start publishes a replacement generation.
+	std::atomic<std::shared_ptr<SharedState>> m_state;
 };
 
 } // namespace workbench::workspace

@@ -13,39 +13,49 @@
 #pragma once
 
 #include "basis/SakuraBasis.h"
-#include "env/CSakuraEnvironment.h"	//env::ShareDataClient
+#include "config/maxdata.h"
+#include "cxx/WindowMessage.hpp"
+#include "util/StaticType.h"
+#include <optional>
 
-// 2004/06/21 novice タグジャンプ機能追加
-//! タグジャンプ情報
-struct TagJump {
-	HWND		hwndReferer;				//!< 参照元ウィンドウ
-	CLogicPoint	point;						//!< ライン, カラム
-};
-
-//共有メモリ内構造体
-//2004/06/21 タグジャンプ機能追加
-//2005.04.03 MIK キーワード指定タグジャンプ
-struct SShare_TagJump{
-	//型
-	typedef StaticVector<
-		StaticString<_MAX_PATH>,
-		MAX_TAGJUMP_KEYWORD
-	>					ATagJumpKeywords;
-
-	//データ
-	int					m_TagJumpNum;					//!< タグジャンプ情報の有効データ数
-	int					m_TagJumpTop;					//!< スタックの一番上の位置
-	TagJump				m_TagJump[MAX_TAGJUMPNUM];		//!< タグジャンプ情報
-	ATagJumpKeywords	m_aTagJumpKeywords;
-	BOOL				m_bTagJumpICase;				//!< 大文字小文字を同一視
-	BOOL				m_bTagJumpPartialMatch;				//!< 文字列の途中にマッチ
-};
-
-class CTagJumpManager : private env::ShareDataClient {
+// The referring window is a borrowed identity, checked by the receiving
+// command before use. The logical position belongs to that same window.
+class TagJump final {
 public:
-	//タグジャンプ関連	// 2004/06/21 novice タグジャンプ機能追加
-	void PushTagJump(const TagJump * pTagJump);		//!< タグジャンプ情報の保存
-	bool PopTagJump(TagJump *pTagJump);				//!< タグジャンプ情報の参照
+	TagJump() = default;
+	TagJump(cxx::WindowMessage::Handle source, CLogicPoint position) noexcept
+		: m_source(source), m_position(position) {}
+	[[nodiscard]] cxx::WindowMessage::Handle Source() const noexcept { return m_source; }
+	[[nodiscard]] const CLogicPoint& Position() const noexcept { return m_position; }
+
+private:
+	cxx::WindowMessage::Handle m_source{};
+	CLogicPoint m_position;
 };
 
+// Shared-memory layout: preserve field order, sizes and the historical
+// convention that the first push stores the entry at slot one.
+struct SShare_TagJump {
+	void Reset() noexcept;
+	void Push(TagJump item) noexcept;
+	[[nodiscard]] std::optional<TagJump> Pop() noexcept;
+	[[nodiscard]] int Count() const noexcept { return m_TagJumpNum; }
+	[[nodiscard]] int Top() const noexcept { return m_TagJumpTop; }
+	[[nodiscard]] int KeywordCount() const noexcept { return m_aTagJumpKeywords.size(); }
+	[[nodiscard]] bool IgnoreCase() const noexcept { return m_bTagJumpICase != FALSE; }
+	[[nodiscard]] bool PartialMatch() const noexcept { return m_bTagJumpPartialMatch != FALSE; }
+	void SetMatchOptions(bool ignoreCase, bool partialMatch) noexcept;
+
+private:
+	friend class CRecentTagjumpKeyword;
+	friend class CShareData_IO;
+	using ATagJumpKeywords = StaticVector<StaticString<_MAX_PATH>, MAX_TAGJUMP_KEYWORD>;
+
+	int m_TagJumpNum{};
+	int m_TagJumpTop{};
+	TagJump m_TagJump[MAX_TAGJUMPNUM]{};
+	ATagJumpKeywords m_aTagJumpKeywords{};
+	BOOL m_bTagJumpICase{};
+	BOOL m_bTagJumpPartialMatch{};
+};
 #endif /* SAKURA_CTAGJUMPMANAGER_487A43FC_EB78_44CF_B1E4_6FD78EF1F35A_H_ */

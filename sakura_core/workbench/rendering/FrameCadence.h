@@ -16,20 +16,20 @@ struct FrameCadenceInput final {
 	// deliberately independent from the refresh-rate value: a monitor can keep
 	// the same nominal rate while its output, VRR policy, or compositor timing
 	// domain changes.  Zero means that the source has not published an epoch.
-	std::uint64_t displayEpoch = 0;
+	const std::uint64_t displayEpoch = 0;
 	// Zero means that the compositor rate is not available. The display rate is
 	// then used, followed by the explicit 60 Hz default.
-	std::uint32_t displayRefreshRateHz = 0;
-	std::uint32_t compositorRefreshRateHz = 0;
-	std::uint32_t minimumRefreshRateHz = 1;
-	std::uint32_t maximumRefreshRateHz = 1000;
+	const std::uint32_t displayRefreshRateHz = 0;
+	const std::uint32_t compositorRefreshRateHz = 0;
+	const std::uint32_t minimumRefreshRateHz = 1;
+	const std::uint32_t maximumRefreshRateHz = 1000;
 };
 
 struct FrameCadenceResult final {
-	std::uint64_t displayEpoch = 0;
-	std::uint32_t effectiveRefreshRateHz = 0;
-	std::chrono::microseconds refreshInterval{ 0 };
-	bool valid = false;
+	const std::uint64_t displayEpoch = 0;
+	const std::uint32_t effectiveRefreshRateHz = 0;
+	const std::chrono::microseconds refreshInterval{ 0 };
+	const bool valid = false;
 };
 
 //! Explicit cadence math. This type never creates a timer or waits.

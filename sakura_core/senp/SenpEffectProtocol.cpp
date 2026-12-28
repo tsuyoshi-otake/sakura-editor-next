@@ -13,7 +13,15 @@ namespace senp::effect {
 namespace {
 using Json = platform::serialization::JsoncValue;
 
-template<class T> struct NamedMember { std::wstring_view name; T& value; };
+template<class T> class NamedMember final {
+public:
+	NamedMember(std::wstring_view name, T& value) noexcept : m_name(name), m_value(value) {}
+	[[nodiscard]] std::wstring_view Name() const noexcept { return m_name; }
+	[[nodiscard]] T& Value() const noexcept { return m_value; }
+private:
+	std::wstring_view m_name;
+	T& m_value;
+};
 template<class T> NamedMember<T> Member(std::wstring_view name, T& value) { return { name, value }; }
 template<class T> struct IsVector : std::false_type {};
 template<class T> struct IsVector<std::vector<T>> : std::true_type {};
@@ -42,7 +50,6 @@ bool Id(std::wstring_view value, bool empty = false)
 		});
 }
 
-template<class T> bool Rules(const T&) { return true; }
 bool Rules(const OperationContext& v) { return Id(v.operationId) && v.operationId.size() <= 96 && v.ownerGeneration > 0; }
 bool Rules(const Field& v) { return Text(v.name, 1024) && Text(v.value, 4096); }
 bool Rules(const Remote& v) { return Text(v.name, 256) && Text(v.url, 4096); }
@@ -254,9 +261,13 @@ public:
 			}
 			accepted = true;
 		} else accepted = Transfer(*this, value);
-		return accepted && Rules(value);
+		if constexpr (requires { Rules(value); }) {
+			return accepted && Rules(value);
+		} else {
+			return accepted;
+		}
 	}
-	template<class... Fields> bool Record(Fields... fields)
+	template<class... Fields> bool Record(const Fields&... fields)
 	{
 		const auto* object = std::get_if<Json::Object>(&m_json.Value());
 		if (!object || object->size() != sizeof...(fields)) return false;
@@ -278,10 +289,10 @@ public:
 		return ReadAlternative(value, *name, object->at(L"data"), names);
 	}
 private:
-	template<class T> static bool ReadMember(const Json::Object& object, NamedMember<T> member)
+	template<class T> static bool ReadMember(const Json::Object& object, const NamedMember<T>& member)
 	{
-		const auto found = object.find(member.name);
-		return found != object.end() && Reader(found->second).Value(member.value);
+		const auto found = object.find(member.Name());
+		return found != object.end() && Reader(found->second).Value(member.Value());
 	}
 	template<std::size_t Index = 0, class... T> static bool ReadAlternative(std::variant<T...>& value,
 		std::wstring_view name, const Json& data, std::initializer_list<std::wstring_view> names)
@@ -309,18 +320,25 @@ class Writer final {
 public:
 	template<class T> bool Value(const T& value)
 	{
-		if (++m_nodes > 65536 || !Rules(value)) return false;
+		if (++m_nodes > 65536) return false;
+		if constexpr (requires { Rules(value); }) {
+			if (!Rules(value)) return false;
+		}
 		if constexpr (std::is_same_v<T, std::wstring>) return Text(value, 262144) && String(value);
 		else if constexpr (std::is_same_v<T, std::int64_t>) return value >= 0 && Append(std::to_string(value));
 		else if constexpr (std::is_same_v<T, bool>) return Append(value ? "true" : "false");
 		else if constexpr (IsVector<T>::value) {
 			if (value.size() > kMaximumItems || !Append("[")) return false;
-			bool first = true;
-			for (const auto& item : value) { if (!Separator(first) || !Value(item)) return false; }
+			// Effects are applied in wire order. A rejected item or delimiter
+			// ends this frame before any subsequent item is serialized.
+			for (std::size_t index = 0; index < value.size(); ++index) {
+				if (index != 0 && !Append(",")) return false;
+				if (!Value(value[index])) return false;
+			}
 			return Append("]");
 		} else return Transfer(*this, value);
 	}
-	template<class... Fields> bool Record(Fields... fields)
+	template<class... Fields> bool Record(const Fields&... fields)
 	{
 		bool first = true;
 		return Append("{") && (WriteMember(fields, first) && ...) && Append("}");
@@ -384,9 +402,9 @@ private:
 		}
 		return Append("\"");
 	}
-	template<class T> bool WriteMember(NamedMember<T> member, bool& first)
+	template<class T> bool WriteMember(const NamedMember<T>& member, bool& first)
 	{
-		return Separator(first) && String(member.name) && Append(":") && Value(member.value);
+		return Separator(first) && String(member.Name()) && Append(":") && Value(member.Value());
 	}
 	std::size_t m_nodes = 0;
 	std::string m_output;
@@ -399,7 +417,7 @@ std::optional<Envelope> Decode(std::string_view json)
 	if (json.empty() || json.size() > kMaximumFrameBytes) return std::nullopt;
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(json);
 	Envelope value;
-	if (!parsed.Succeeded() || !Reader(*parsed.value).Value(value)) return std::nullopt;
+	if (!parsed.Succeeded() || !Reader(*parsed.Document()).Value(value)) return std::nullopt;
 	return value;
 }
 

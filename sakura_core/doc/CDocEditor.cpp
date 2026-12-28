@@ -7,11 +7,12 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "CDocEditor.h"
+#include "cmd/COpeBlk.h"
 #include "CEditDoc.h"
 #include "doc/logic/CDocLine.h"
 #include "doc/logic/CDocLineMgr.h"
-#include "env/DLLSHAREDATA.h"
 #include "_main/CAppMode.h"
 #include "basis/CEol.h"
 #include "window/CEditWnd.h"
@@ -20,16 +21,67 @@
 #include "parse/DetectIndentationStyle.h"
 #include "charset/charcode.h"
 #include <limits>
+#include <utility>
 
-CDocEditor::CDocEditor(CEditDoc* pcDoc)
-: m_pcDocRef(pcDoc)
+CDocEditor::~CDocEditor() = default;
+
+COpeBlk& CDocEditor::EnsureOperation()
+{
+	if (!m_operation) {
+		m_operation = std::make_unique<COpeBlk>();
+		m_redrawExclusions = 0;
+	}
+	return *m_operation;
+}
+
+int CDocEditor::FinishOperation()
+{
+	if (!m_operation || m_operation->Release() != 0) return 0;
+	const int count = m_operation->GetNum();
+	if (count == 0) {
+		m_operation.reset();
+	} else {
+		m_cOpeBuf.AppendOpeBlk(std::move(m_operation));
+	}
+	return count;
+}
+
+COpeBlk* CDocEditor::StepHistory(HistoryStep step, bool& modified)
+{
+	return step == HistoryStep::Undo
+		? m_cOpeBuf.DoUndo(&modified)
+		: m_cOpeBuf.DoRedo(&modified);
+}
+
+void CDocEditor::RecordSavedRevision() noexcept
+{
+	m_cOpeBuf.SetNoModified();
+	m_bIsDocModified = false;
+}
+
+void CDocEditor::InvalidateSavedRevision() noexcept
+{
+	m_cOpeBuf.InvalidateNoModified();
+	m_bIsDocModified = true;
+}
+
+void CDocEditor::SwapRevertState(COpeBuf& history, EEolType& eol, bool& modified) noexcept
+{
+	m_cOpeBuf.SwapRevertHistory(history);
+	const auto previous = m_cNewLineCode.GetType();
+	SetNewLineCode(eol);
+	eol = previous;
+	std::swap(m_bIsDocModified, modified);
+}
+
+CDocEditor::CDocEditor(CEditDoc& document)
+: m_document(document)
 , m_cNewLineCode( EEolType::cr_and_lf )		//	New Line Type
-, m_pcOpeBlk( nullptr )
 , m_bInsMode( true )	// Oct. 2, 2005 genta
 , m_bIsDocModified( false )	/* 変更フラグ */ // Jan. 22, 2002 genta 型変更
 {
 	//	Oct. 2, 2005 genta 挿入モード
-	this->SetInsMode( GetDllShareData().m_Common.m_sGeneral.m_bIsINSMode );
+	this->SetInsMode( legacy::shareddata::RequireSharedDataCapabilities().Settings().StartInInsertMode() );
 }
 
 /*! 変更フラグの設定
@@ -43,7 +95,7 @@ CDocEditor::CDocEditor(CEditDoc* pcDoc)
 void CDocEditor::SetModified( bool flag, bool redraw)
 {
 	if( redraw ){
-		GetEditWnd().m_cDlgFuncList.NotifyDocModification();
+		m_document.RequireEditorWindow().m_cDlgFuncList.NotifyDocModification();
 	}
 
 	if( m_bIsDocModified == flag )	//	変更がなければ何もしない
@@ -51,13 +103,13 @@ void CDocEditor::SetModified( bool flag, bool redraw)
 
 	m_bIsDocModified = flag;
 	if( redraw )
-		GetEditWnd().UpdateCaption();
+		m_document.RequireEditorWindow().UpdateCaption();
 }
 
 void CDocEditor::OnBeforeLoad([[maybe_unused]] SLoadInfo* sLoadInfo)
 {
 	//ビューのテキスト選択解除
-	GetEditWnd().Views_DisableSelectArea(true);
+	m_document.RequireEditorWindow().Views_DisableSelectArea(true);
 }
 
 void CDocEditor::OnAfterLoad(const SLoadInfo& sLoadInfo)
@@ -65,12 +117,11 @@ void CDocEditor::OnAfterLoad(const SLoadInfo& sLoadInfo)
 	CEditDoc* pcDoc = GetListeningDoc();
 	const STypeConfig& type = pcDoc->m_cDocType.GetDocumentAttribute();
 
-	if (type.m_bDetectIndentationStyleOnFileLoad) {
+	if (type.Indentation().DetectOnLoad()) {
 		// インデントスタイル検出
 		// 現時点の実装ではレイアウトには影響しないのでここで実行する
-		IndentationStyle indentStyle{};
-		DetectIndentationStyle(pcDoc, 256, indentStyle);
-		auto& bInsSpace = pcDoc->m_cDocType.GetDocumentAttributeWrite().m_bInsSpace;
+		const auto indentStyle = DetectIndentationStyle(pcDoc, 256);
+		auto& inputType = pcDoc->m_cDocType.GetDocumentAttributeWrite();
 		auto setTemporaryTabSpaceKetas = [&]() {
 			// タブ幅を一時的に設定
 			pcDoc->m_bTabSpaceCurTemp = true;
@@ -80,12 +131,12 @@ void CDocEditor::OnAfterLoad(const SLoadInfo& sLoadInfo)
 		if (indentStyle.character == IndentationStyle::Character::Spaces) { // 半角空白でインデント
 			if (indentStyle.tabSpace > 0) { // インデント幅が検出できた場合のみ設定
 				// スペースの挿入設定を有効化
-				bInsSpace = true;
+				inputType.SetInsertSpaces(true);
 				setTemporaryTabSpaceKetas();
 			}
 		}else if (indentStyle.character == IndentationStyle::Character::Tabs) { // タブ文字でインデント
 			// スペースの挿入設定を無効化
-			bInsSpace = false;
+			inputType.SetInsertSpaces(false);
 			if (indentStyle.tabSpace == -1) {
 				// タブ幅は元のままで変更しない
 			}
@@ -100,8 +151,8 @@ void CDocEditor::OnAfterLoad(const SLoadInfo& sLoadInfo)
 	//	May 12, 2000 genta
 	//	編集用改行コードの設定
 	{
-		if ( pcDoc->m_cDocFile.GetCodeSet() == type.m_encoding.m_eDefaultCodetype ){
-			SetNewLineCode( type.m_encoding.m_eDefaultEoltype );	// 2011.01.24 ryoji デフォルトEOL
+		if ( pcDoc->m_cDocFile.GetCodeSet() == type.Encoding().DefaultCode() ){
+			SetNewLineCode( type.Encoding().DefaultEol() );	// 2011.01.24 ryoji デフォルトEOL
 		}
 		else{
 			SetNewLineCode( EEolType::cr_and_lf );
@@ -115,7 +166,7 @@ void CDocEditor::OnAfterLoad(const SLoadInfo& sLoadInfo)
 
 	//	Nov. 20, 2000 genta
 	//	IME状態の設定
-	this->SetImeMode( pcDoc->m_cDocType.GetDocumentAttribute().m_nImeState );
+	this->SetImeMode( pcDoc->m_cDocType.GetDocumentAttribute().ImeState() );
 
 	// カレントディレクトリの変更
 	::SetCurrentDirectory( pcDoc->m_cDocFile.GetFilePathClass().GetDirPath().c_str() );
@@ -125,12 +176,9 @@ void CDocEditor::OnAfterLoad(const SLoadInfo& sLoadInfo)
 
 void CDocEditor::OnAfterSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 {
-	CEditDoc* pcDoc = GetListeningDoc();
+	const CEditDoc* pcDoc = GetListeningDoc();
 
-	this->SetModified(false,false);	//	Jan. 22, 2002 genta 関数化 更新フラグのクリア
-
-	/* 現在位置で無変更な状態になったことを通知 */
-	this->m_cOpeBuf.SetNoModified();
+	RecordSavedRevision();
 
 	// カレントディレクトリの変更
 	::SetCurrentDirectory( pcDoc->m_cDocFile.GetFilePathClass().GetDirPath().c_str() );
@@ -147,7 +195,7 @@ void CDocEditor::SetImeMode( int mode )
 {
 	DWORD	conv, sent;
 	HIMC	hIme;
-	HWND	hwnd = GetEditWnd().GetActiveView().GetHwnd();
+	const auto hwnd = m_document.RequireEditorWindow().GetActiveView().GetHwnd();
 
 	hIme = ImmGetContext( hwnd ); //######大丈夫？ // 2013.06.04 EditWndからViewに変更
 
@@ -186,7 +234,7 @@ void CDocEditor::SetImeMode( int mode )
 }
 //	To Here Nov. 20, 2000 genta
 
-bool CDocEditor::IsEnablePaste() const
+bool CDocEditor::IsEnablePaste()
 {
 	return CClipboard::HasValidData();
 }
@@ -207,13 +255,13 @@ void CDocEditAgent::AddLineStrX( const wchar_t* pData, int nDataLen )
 	CDocLine* pDocLine = m_pcDocLineMgr->AddNewLine();
 
 	//インスタンス設定
-	pDocLine->SetDocLineString(pData, nDataLen, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol);
+	pDocLine->SetDocLineString(pData, nDataLen, legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol());
 }
 
 bool CDocEditAgent::AppendDecodedLines(std::wstring_view content, std::size_t maxLines)
 {
 	std::size_t count = 0;
-	const bool extendedEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool extendedEol = legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol();
 	std::size_t lineStart = 0;
 	std::size_t index = 0;
 	while (index < content.size()) {
@@ -252,5 +300,5 @@ void CDocEditAgent::AddLineStrXMove(CNativeW* pcData)
 	// The decoded CNativeW is owned by the reader until this point.  Moving it
 	// directly into CDocLine removes the otherwise unavoidable final line copy.
 	CDocLine* pDocLine = m_pcDocLineMgr->AddNewLine();
-	pDocLine->SetDocLineStringMove(pcData, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol);
+	pDocLine->SetDocLineStringMove(pcData, legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol());
 }

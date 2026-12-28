@@ -62,12 +62,8 @@ public:
 #endif
 	const wchar_t*	GetDocLineStrWithEOL(CLogicInt* pnLen) const //###仮の名前、仮の対処
 	{
-		if(this){ // TODO: Remove "this" check
-			*pnLen = GetLengthWithEOL(); return GetPtr();
-		}
-		else{
-			*pnLen = 0; return nullptr;
-		}
+		*pnLen = GetLengthWithEOL();
+		return GetPtr();
 	}
 	static const wchar_t* GetDocLineStrWithEOL_Safe(const CDocLine* docline, CLogicInt* pnLen) //###仮の名前、仮の対処
 	{
@@ -80,12 +76,7 @@ public:
 	}
 	CStringRef GetStringRefWithEOL() const //###仮の名前、仮の対処
 	{
-		if(this){ // TODO: Remove "this" check
-			return CStringRef(GetPtr(),GetLengthWithEOL());
-		}
-		else{
-			return CStringRef(nullptr,0);
-		}
+		return CStringRef(GetPtr(), GetLengthWithEOL());
 	}
 	static CStringRef GetStringRefWithEOL_Safe(const CDocLine* docline) //###仮の名前、仮の対処
 	{
@@ -122,15 +113,32 @@ private: //####
 private:
 	CNativeW	m_cLine;	//!< データ  2007.10.11 kobake ポインタではなく、実体を持つように変更
 public:
-	//拡張情報 $$分離中
-	struct MarkType{
-		CLineModified	m_cModified;	//変更フラグ
-		CLineBookmarked	m_cBookmarked;	//ブックマーク
-		CLineFuncList	m_cFuncList;	//関数リストマーク
-		CLineDiffed		m_cDiffmarked;	//DIFF差分情報
+	// Marks travel together when an edit removes and recreates the following
+	// line.  Readers can retain a value without borrowing a deleted line.
+	class Marks final {
+	public:
+		[[nodiscard]] int Sequence() const noexcept { return m_modified.GetSeq(); }
+		[[nodiscard]] bool Bookmarked() const noexcept { return m_bookmark; }
+		[[nodiscard]] bool FunctionList() const noexcept { return m_functionList.GetFuncListMark(); }
+		[[nodiscard]] EDiffMark Diff() const noexcept { return m_diff; }
+
+	private:
+		friend class CDocLine;
+		CLineModified m_modified;
+		CLineBookmarked m_bookmark;
+		CLineFuncList m_functionList;
+		CLineDiffed m_diff;
 	};
-	MarkType m_sMark;
+
+	[[nodiscard]] const Marks& GetMarks() const noexcept { return m_marks; }
+	void RestoreMarks(const Marks& marks) noexcept { m_marks = marks; }
+	void SetModificationSequence(int sequence) noexcept { m_marks.m_modified = sequence; }
+	void SetBookmark(bool enabled) noexcept { m_marks.m_bookmark = enabled; }
+	void SetFunctionListMark(bool enabled) noexcept { m_marks.m_functionList = enabled; }
+	void SetDiffMark(EDiffMark diff) noexcept { m_marks.m_diff = diff; }
+
 private:
+	Marks m_marks;
 	CEol		m_cEol;		//!< 行末コード
 
 	DISALLOW_COPY_AND_ASSIGN(CDocLine);

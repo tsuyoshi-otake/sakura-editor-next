@@ -43,21 +43,23 @@ const std::wstring versionStr{ LTEXT(VERSION_STR) };
  * resourceIdが0でないときはresourceIdに対応するリソース文字列を使う
  * resourceIdが0のときはsourceを使う
  */
-struct SExpectedStr {
+class SExpectedStr final {
 	WORD resourceId = 0;
 	std::wstring source{};
 
-	constexpr /* implicit */ SExpectedStr(int expected)
+public:
+
+	explicit constexpr SExpectedStr(int expected)
 		: resourceId(static_cast<WORD>(expected))
 	{
 	}
 
-	constexpr /* implicit */ SExpectedStr(const std::wstring& expected)
+	explicit constexpr SExpectedStr(const std::wstring& expected)
 		: source(expected)
 	{
 	}
 
-	/* implicit */ SExpectedStr(const std::filesystem::path& expected)
+	explicit SExpectedStr(const std::filesystem::path& expected)
 		: SExpectedStr(expected.native())
 	{
 	}
@@ -210,20 +212,20 @@ TEST_F(CSakuraEnvironmentTest, ExpandParameter_mixed)
 {
 	const auto& type = pcEditDoc->m_cDocType.GetDocumentAttribute();
 
-	auto& sFileInfo = pcEditDoc->m_cDocFile.m_sFileInfo;
+	auto& file = pcEditDoc->m_cDocFile;
 
-	pcEditDoc->m_cDocFile.SetFilePath(testDataPath.c_str());
+	file.SetFilePath(testDataPath.c_str());
 
 	// ファイルを開く
-	CFileLoad cfl(type.m_encoding);
+	CFileLoad cfl(type.Encoding());
 	bool bBigFile = false;
 	bool bBom = false;
-	cfl.FileOpen(testDataPath.c_str(), bBigFile, CODE_UTF8, GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode(), &bBom);
-	sFileInfo.SetBomExist(bBom);
+	cfl.FileOpen(testDataPath.c_str(), bBigFile, CODE_UTF8, pcEditWnd->GetActiveView().ViewSettings().m_sFile.GetAutoMIMEdecode(), &bBom);
+	file.SetLoadedBom(bBom);
 
 	// ファイル時刻の取得
 	if (FILETIME ft{}; cfl.GetFileTime(nullptr, nullptr, &ft)) {
-		sFileInfo.SetFileTime(ft);
+		file.SetFileTime(ft);
 	}
 
 	EXPECT_THAT(ExpandParameter(L"$F"), StrEq(testDataPath.c_str()));
@@ -282,12 +284,18 @@ TEST_F(CSakuraEnvironmentTest, GetDlgInitialDir001)
 	// カレントディレクトリーを変更する
 	::SetCurrentDirectoryW(dummyDir.c_str());
 
+	auto& edit = pcEditWnd->GetShareData()->EditCommonSettings().m_sEdit;
 	bool isControlProcess = true;
+	EXPECT_FALSE(CSakuraEnvironment::GetUntitledDirectory());
 
 	EXPECT_THAT(CSakuraEnvironment::GetDlgInitialDir(isControlProcess), StrEq(dummyDir.c_str()));
 
 	CMRUFolder cMRU;
 	cMRU.Add(mru1Dir.c_str());
+	EXPECT_FALSE(CSakuraEnvironment::GetUntitledDirectory());
+	edit.m_eOpenDialogDir = OPENDIALOGDIR_MRU;
+	EXPECT_EQ(mru1Dir.native(), CSakuraEnvironment::GetUntitledDirectory());
+	edit.m_eOpenDialogDir = OPENDIALOGDIR_CUR;
 
 	EXPECT_THAT(CSakuraEnvironment::GetDlgInitialDir(isControlProcess), StrEq(mru1Dir.c_str()));
 
@@ -297,8 +305,9 @@ TEST_F(CSakuraEnvironmentTest, GetDlgInitialDir001)
 
 	EXPECT_THAT(CSakuraEnvironment::GetDlgInitialDir(isControlProcess), StrEq(dummyDir.c_str()));
 
-	GetDllShareData().m_Common.m_sEdit.m_eOpenDialogDir = OPENDIALOGDIR_SEL;
-	GetDllShareData().m_Common.m_sEdit.m_OpenDialogSelDir = exePath.parent_path();
+	edit.m_eOpenDialogDir = OPENDIALOGDIR_SEL;
+	edit.m_OpenDialogSelDir = exePath.parent_path();
+	EXPECT_EQ(exePath.parent_path().native(), CSakuraEnvironment::GetUntitledDirectory());
 	EXPECT_THAT(CSakuraEnvironment::GetDlgInitialDir(isControlProcess), StrEq(exePath.parent_path().c_str()));
 
 	isControlProcess = true;
@@ -310,11 +319,12 @@ TEST_F(CSakuraEnvironmentTest, GetDlgInitialDir001)
 	pcEditDoc->m_cDocFile.SetFilePath(L"");
 
 	// 不正な値を入れて例外発生をチェックする
-	GetDllShareData().m_Common.m_sEdit.m_eOpenDialogDir = EOpenDialogDir(3);
+	edit.m_eOpenDialogDir = EOpenDialogDir(3);
+	EXPECT_FALSE(CSakuraEnvironment::GetUntitledDirectory());
 	EXPECT_ANY_THROW(CSakuraEnvironment::GetDlgInitialDir(isControlProcess));
 
 	// 設定を元に戻しておく
-	GetDllShareData().m_Common.m_sEdit.m_eOpenDialogDir = OPENDIALOGDIR_CUR;
+	edit.m_eOpenDialogDir = OPENDIALOGDIR_CUR;
 }
 
 /*!

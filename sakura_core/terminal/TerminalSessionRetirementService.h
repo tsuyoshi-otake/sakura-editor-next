@@ -4,17 +4,17 @@
 */
 #pragma once
 
+#include "platform/foundation/RetirementReapers.h"
 #include "terminal/session/TerminalSession.h"
 
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -46,19 +46,20 @@ enum class TerminalSessionRetirementPhase : std::uint8_t {
 };
 
 struct TerminalSessionRetirementSnapshot final {
-	TerminalSessionRetirementStatus status{ TerminalSessionRetirementStatus::Pending };
-	TerminalSessionRetirementPhase phase{ TerminalSessionRetirementPhase::Reserved };
-	TerminalSessionState sessionState{ TerminalSessionState::Idle };
-	TerminalSessionCloseWaitStatus waitStatus{ TerminalSessionCloseWaitStatus::InProgress };
+	const TerminalSessionRetirementStatus status{ TerminalSessionRetirementStatus::Pending };
+	const TerminalSessionRetirementPhase phase{ TerminalSessionRetirementPhase::Reserved };
+	const TerminalSessionState sessionState{ TerminalSessionState::Idle };
+	const TerminalSessionCloseWaitStatus waitStatus{ TerminalSessionCloseWaitStatus::InProgress };
 };
 
 class TerminalSessionRetirementObservation final {
 public:
 	[[nodiscard]] TerminalSessionRetirementSnapshot Snapshot() const noexcept
 	{
+		const auto phase = m_phase.load(std::memory_order_acquire);
 		return {
 			m_status.load(std::memory_order_acquire),
-			m_phase.load(std::memory_order_acquire),
+			phase,
 			m_sessionState.load(std::memory_order_acquire),
 			m_waitStatus.load(std::memory_order_acquire),
 		};
@@ -94,8 +95,8 @@ private:
 };
 
 struct TerminalSessionRetirementResult final {
-	TerminalSessionRetirementStatus status{ TerminalSessionRetirementStatus::Failed };
-	std::shared_ptr<TerminalSessionRetirementObservation> observation;
+	const TerminalSessionRetirementStatus status{ TerminalSessionRetirementStatus::Failed };
+	const std::shared_ptr<TerminalSessionRetirementObservation> observation;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -189,25 +190,21 @@ public:
 
 	static TerminalSessionRetirementService& Instance() noexcept
 	{
-		// A session can remain in third-party/ConPTY shutdown after the window has
-		// gone away.  Deliberately leak the service so static destruction cannot
-		// turn that external stall into a process-shutdown join.
-		static TerminalSessionRetirementService* const service = new TerminalSessionRetirementService();
-		return *service;
+		return Reapers::Instance();
 	}
 
 	//! Reserves a finalizer slot without waiting for any existing session.
 	[[nodiscard]] std::optional<Reservation> TryReserve() noexcept
 	{
-		std::lock_guard lock(m_mutex);
-		if( m_reaperCount == 0 ) return std::nullopt;
+		auto lock = m_reapers.Lock();
+		if( m_reapers.Started() == 0 ) return std::nullopt;
 		for( std::size_t index = 0; index < m_slots.size(); ++index ) {
 			auto& slot = m_slots[index];
 			if( slot.state != ESlotState::Free ) continue;
 			std::shared_ptr<TerminalSessionRetirementObservation> observation;
 			try {
 				observation = std::make_shared<TerminalSessionRetirementObservation>();
-			} catch( ... ) {
+			} catch( const std::bad_alloc& ) {
 				return std::nullopt;
 			}
 			slot.state = ESlotState::Reserved;
@@ -232,7 +229,7 @@ public:
 			return { TerminalSessionRetirementStatus::InvalidSession, observation };
 		}
 
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		if( !IsValidReservationLocked(reservation) ) {
 			MarkRejected(observation, TerminalSessionRetirementStatus::InvalidReservation);
 			return { TerminalSessionRetirementStatus::InvalidReservation, observation };
@@ -250,7 +247,7 @@ public:
 		observation->SetStatus(TerminalSessionRetirementStatus::Retired);
 		observation->SetPhase(TerminalSessionRetirementPhase::Queued);
 		reservation.Disarm();
-		m_ready.notify_one();
+		m_reapers.NotifyOne();
 		return { TerminalSessionRetirementStatus::Retired, observation };
 	}
 
@@ -260,7 +257,7 @@ public:
 	{
 		std::size_t queued = 0;
 		{
-			std::lock_guard lock(m_mutex);
+			auto lock = m_reapers.Lock();
 			for( auto& slot : m_slots ) {
 				if( slot.state != ESlotState::Quarantined || m_queuedCount >= m_queue.size() ) break;
 				slot.state = ESlotState::Queued;
@@ -273,19 +270,19 @@ public:
 				++queued;
 			}
 		}
-		if( queued != 0 ) m_ready.notify_all();
+		if( queued != 0 ) m_reapers.NotifyAll();
 		return queued;
 	}
 
 	[[nodiscard]] std::size_t ReservedOrPendingCount() const noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		return m_admittedCount;
 	}
 
 	[[nodiscard]] std::size_t QuarantinedCount() const noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		std::size_t count = 0;
 		for( const auto& slot : m_slots ) if( slot.state == ESlotState::Quarantined ) ++count;
 		return count;
@@ -300,24 +297,21 @@ private:
 		Quarantined,
 	};
 
-	struct Slot final {
+	class Slot final {
+		friend class TerminalSessionRetirementService;
+
 		ESlotState state{ ESlotState::Free };
 		std::uint64_t generation{ 1 };
 		std::unique_ptr<CTerminalSession> session;
 		std::shared_ptr<TerminalSessionRetirementObservation> observation;
 	};
 
-	TerminalSessionRetirementService() noexcept
-	{
-		for( auto& reaper : m_reapers ) {
-			try {
-				reaper = std::jthread([this](std::stop_token stopToken) { ReaperMain(stopToken); });
-				++m_reaperCount;
-			} catch( ... ) {
-				break;
-			}
-		}
-	}
+	using Reapers = platform::foundation::RetirementReapers<TerminalSessionRetirementService, kReaperThreads>;
+	friend Reapers;
+
+	explicit TerminalSessionRetirementService(Reapers& reapers) noexcept : m_reapers(reapers) {}
+	TerminalSessionRetirementService(const TerminalSessionRetirementService&) = delete;
+	TerminalSessionRetirementService& operator=(const TerminalSessionRetirementService&) = delete;
 
 	static void MarkRejected(
 		const std::shared_ptr<TerminalSessionRetirementObservation>& observation,
@@ -339,7 +333,7 @@ private:
 
 	void ReleaseReservation( const std::size_t index, const std::uint64_t generation ) noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		if( index >= m_slots.size() ) return;
 		auto& slot = m_slots[index];
 		if( slot.state != ESlotState::Reserved || slot.generation != generation ) return;
@@ -360,15 +354,12 @@ private:
 	void ReaperMain( const std::stop_token stopToken ) noexcept
 	{
 		for( ;; ) {
-			std::size_t index = m_slots.size();
+			std::size_t index;
 			std::unique_ptr<CTerminalSession> session;
 			std::shared_ptr<TerminalSessionRetirementObservation> observation;
 			{
-				std::unique_lock lock(m_mutex);
-				m_ready.wait(lock, [this, stopToken] {
-					return stopToken.stop_requested() || m_queuedCount != 0;
-				});
-				if( m_queuedCount == 0 && stopToken.stop_requested() ) return;
+				auto lock = m_reapers.Lock();
+				if (!m_reapers.Wait(lock, stopToken, [this] { return m_queuedCount != 0; })) return;
 				index = m_queue[m_queueHead];
 				m_queueHead = (m_queueHead + 1) % m_queue.size();
 				--m_queuedCount;
@@ -388,6 +379,8 @@ private:
 				}
 				completed = wait.IsQuiescent();
 			}
+			// Backend cleanup can run user code. Keep it outside the queue lock.
+			if( completed ) session.reset();
 			if( observation ) {
 				observation->SetStatus(completed
 					? TerminalSessionRetirementStatus::Retired
@@ -397,24 +390,24 @@ private:
 					: TerminalSessionRetirementPhase::Quarantined);
 			}
 
-			std::lock_guard lock(m_mutex);
+			auto lock = m_reapers.Lock();
 			auto& slot = m_slots[index];
-			slot.session = std::move(session);
-			slot.observation = std::move(observation);
-			if( completed ) ReleaseSlotLocked(slot);
-			else slot.state = ESlotState::Quarantined;
+			if( completed ) {
+				ReleaseSlotLocked(slot);
+			} else {
+				slot.session = std::move(session);
+				slot.observation = std::move(observation);
+				slot.state = ESlotState::Quarantined;
+			}
 		}
 	}
 
-	mutable std::mutex m_mutex;
-	std::condition_variable m_ready;
+	Reapers& m_reapers;
 	std::array<Slot, kMaximumSessions> m_slots{};
 	std::array<std::size_t, kMaximumSessions> m_queue{};
 	std::size_t m_queueHead = 0;
 	std::size_t m_queuedCount = 0;
 	std::size_t m_admittedCount = 0;
-	std::array<std::jthread, kReaperThreads> m_reapers{};
-	std::size_t m_reaperCount = 0;
 };
 
 //! Couples a pre-admitted retirement slot to one live terminal session.
@@ -423,6 +416,11 @@ private:
 //! hands it to the service.  A failed handoff is fatal rather than silently
 //! releasing a live worker, which keeps the ownership invariant explicit.
 class TerminalSessionRetirementLease final {
+	class AdmissionKey final {
+		friend class TerminalSessionRetirementLease;
+		AdmissionKey() = default;
+	};
+
 public:
 	static std::unique_ptr<TerminalSessionRetirementLease> TryCreate() noexcept
 	{
@@ -430,11 +428,21 @@ public:
 		auto reservation = service.TryReserve();
 		if( !reservation ) return nullptr;
 		try {
-			return std::unique_ptr<TerminalSessionRetirementLease>(
-				new TerminalSessionRetirementLease(service, std::move(*reservation)));
-		} catch( ... ) {
+			return std::make_unique<TerminalSessionRetirementLease>(
+				AdmissionKey{}, service, std::move(*reservation));
+		} catch( const std::bad_alloc& ) {
 			return nullptr;
 		}
+	}
+
+	TerminalSessionRetirementLease(
+		AdmissionKey,
+		TerminalSessionRetirementService& service,
+		TerminalSessionRetirementService::Reservation&& reservation) noexcept
+		: m_service(service)
+		, m_observation(reservation.Observation())
+		, m_reservation(std::move(reservation))
+	{
 	}
 
 	TerminalSessionRetirementLease( const TerminalSessionRetirementLease& ) = delete;
@@ -456,16 +464,14 @@ public:
 	[[nodiscard]] const CTerminalSession* Session() const noexcept { return m_session.get(); }
 
 	//! Requests close and transfers the session without waiting.
+	//! The result and the lease keep the original observation after handoff.
 	[[nodiscard]] TerminalSessionRetirementResult RetireNow() noexcept
 	{
 		if( !m_session ) return { TerminalSessionRetirementStatus::InvalidSession, m_observation };
 		if( !m_reservation ) return { TerminalSessionRetirementStatus::InvalidReservation, m_observation };
 		m_session->BeginClose();
 		auto result = m_service.Handoff(m_session, std::move(*m_reservation));
-		if( result.Accepted() ) {
-			m_reservation.reset();
-			m_observation = std::move(result.observation);
-		}
+		if( result.Accepted() ) m_reservation.reset();
 		return result;
 	}
 
@@ -475,18 +481,9 @@ public:
 	}
 
 private:
-	TerminalSessionRetirementLease(
-		TerminalSessionRetirementService& service,
-		TerminalSessionRetirementService::Reservation&& reservation) noexcept
-		: m_service(service)
-		, m_observation(reservation.Observation())
-		, m_reservation(std::move(reservation))
-	{
-	}
-
 	TerminalSessionRetirementService& m_service;
 	std::unique_ptr<CTerminalSession> m_session;
-	std::shared_ptr<TerminalSessionRetirementObservation> m_observation;
+	const std::shared_ptr<TerminalSessionRetirementObservation> m_observation;
 	std::optional<TerminalSessionRetirementService::Reservation> m_reservation;
 };
 

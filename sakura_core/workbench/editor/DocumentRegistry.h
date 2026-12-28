@@ -17,14 +17,13 @@ namespace workbench::editor {
 //! The owning EditorCoreService serializes all access to this pure model.
 class DocumentRegistry final {
 public:
+	//! Only the state needed for the pending event crosses the reference boundary.
+	//! Returning a receipt after acquisition must not allocate or throw.
 	struct AcquireResult {
-		EditorDocumentSnapshot document;
-		bool added = false;
-		bool authoritativeStateConflict = false;
-	};
-	struct ReleaseResult {
-		EditorDocumentSnapshot document;
-		bool disposed = false;
+		const bool added = false;
+		const bool authoritativeStateConflict = false;
+		const std::uint64_t documentRevision = 0;
+		const bool dirty = false;
 	};
 
 	//! Adds a resolver-owned reference. This is intentionally independent of visible editor inputs.
@@ -33,27 +32,36 @@ public:
 	[[nodiscard]] AcquireResult AcquireInput(const ResolvedEditorDocument& document);
 	//! Adds an input reference to a resolver/opened document without receiving a second resolver state payload.
 	[[nodiscard]] std::optional<AcquireResult> AcquireExistingInput(const std::wstring& documentKey);
-	[[nodiscard]] std::optional<ReleaseResult> ReleaseResolver(const std::wstring& documentKey);
-	[[nodiscard]] std::optional<ReleaseResult> ReleaseInput(const std::wstring& documentKey);
-	//! Non-allocating reference rollback/transfer primitive for an already prepared editor-group commit.
-	//! Callers must already have captured every public snapshot they need for notifications.
-	[[nodiscard]] bool ReleaseInputReferenceWithoutSnapshot(const std::wstring& documentKey) noexcept;
+	//! Non-allocating release of exactly one reference. False means none was held.
+	[[nodiscard]] bool ReleaseResolver(const std::wstring& documentKey) noexcept;
+	[[nodiscard]] bool ReleaseInput(const std::wstring& documentKey) noexcept;
 	[[nodiscard]] std::optional<EditorDocumentSnapshot> Find(const std::wstring& documentKey) const;
 	[[nodiscard]] bool SetState(const std::wstring& documentKey, bool dirty, std::uint64_t documentRevision);
 	[[nodiscard]] std::vector<EditorDocumentSnapshot> Snapshot() const;
 
 private:
-	struct Entry {
-		EditorDocumentIdentity identity;
-		std::uint64_t documentRevision = 0;
-		bool dirty = false;
-		std::size_t inputReferenceCount = 0;
-		std::size_t resolverReferenceCount = 0;
+	enum class Reference { Input, Resolver };
+
+	class Entry final {
+	public:
+		explicit Entry(const ResolvedEditorDocument& source);
+		[[nodiscard]] bool Matches(const ResolvedEditorDocument& source) const noexcept;
+		[[nodiscard]] AcquireResult Acquire(Reference owner, bool added = false) noexcept;
+		[[nodiscard]] bool Release(Reference owner) noexcept;
+		[[nodiscard]] bool Unreferenced() const noexcept;
+		[[nodiscard]] bool SetState(bool dirty, std::uint64_t revision) noexcept;
+		[[nodiscard]] EditorDocumentSnapshot Snapshot(const std::wstring& key) const;
+
+	private:
+		const EditorDocumentIdentity m_identity;
+		std::uint64_t m_revision;
+		bool m_dirty;
+		std::size_t m_inputs{};
+		std::size_t m_resolvers{};
 	};
 
-	[[nodiscard]] AcquireResult Acquire(const ResolvedEditorDocument& document, bool resolverReference);
-	[[nodiscard]] std::optional<ReleaseResult> Release(const std::wstring& documentKey, bool resolverReference);
-	[[nodiscard]] static EditorDocumentSnapshot ToSnapshot(const std::wstring& key, const Entry& entry);
+	[[nodiscard]] AcquireResult Acquire(const ResolvedEditorDocument& document, Reference owner);
+	[[nodiscard]] bool Release(const std::wstring& documentKey, Reference owner) noexcept;
 
 	std::map<std::wstring, Entry> m_entries;
 };

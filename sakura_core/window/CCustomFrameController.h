@@ -18,6 +18,7 @@
 #include <vector>
 #include <utility>
 
+#include "cxx/WindowMessage.hpp"
 #include "theme/CThemeService.h"
 #include "window/CClientMenuBar.h"
 #include "window/CCustomTitleBar.h"
@@ -98,9 +99,11 @@ enum class CustomFramePopupPlacementKind : unsigned char {
 //! after the work-area clamp and is kept in the result so the geometry can be tested
 //! without creating a native menu.
 struct CustomFramePopupPlacement final {
-	POINT point{};
-	UINT flags = 0;
-	RECT bounds{};
+	constexpr CustomFramePopupPlacement(POINT origin, UINT menuFlags, RECT popupBounds) noexcept
+		: point(origin), flags(menuFlags), bounds(popupBounds) {}
+	const POINT point;
+	const UINT flags;
+	const RECT bounds;
 };
 
 //! Calculates the one coordinate/flag combination used by the custom-frame Account
@@ -232,29 +235,67 @@ enum class CustomFrameAccountMenuState : unsigned char {
 //! One account/provider parent in the Account popup. `label` is already localized
 //! by the producer (for example, "account label (provider label)"). Every detail
 //! row is deliberately read-only and is rendered disabled by the native adapter.
-struct CustomFrameAccountMenuParent final {
-	std::wstring label;
-	std::vector<std::wstring> detailRows;
+class CustomFrameAccountMenuParent final {
+public:
+	CustomFrameAccountMenuParent(std::wstring label, std::vector<std::wstring> details) noexcept
+		: m_label(std::move(label)), m_details(std::move(details)) {}
+	[[nodiscard]] const std::wstring& Label() const noexcept { return m_label; }
+	[[nodiscard]] const std::vector<std::wstring>& DetailRows() const noexcept { return m_details; }
+private:
+	std::wstring m_label;
+	std::vector<std::wstring> m_details;
 };
 
-//! HWND-free input owned by the frame controller. The fallback labels are supplied
-//! by the composition root so loading/unavailable states remain explicit and
-//! localized even though the frame has no account-provider knowledge.
-struct CustomFrameAccountMenuModel final {
-	CustomFrameAccountMenuState state = CustomFrameAccountMenuState::Absent;
-	std::vector<CustomFrameAccountMenuParent> parents;
-	std::wstring absentFallback;
-	std::wstring loadingFallback;
-	std::wstring unavailableFallback;
+//! One provider snapshot, independent of native menus. Only Available may
+//! contribute rows. The composition root supplies a localized fallback for
+//! the current state, or the unavailable label if all Available rows fail validation.
+class CustomFrameAccountMenuModel final {
+public:
+	CustomFrameAccountMenuModel() = default;
+	CustomFrameAccountMenuModel(CustomFrameAccountMenuState state, std::wstring fallback,
+		std::vector<CustomFrameAccountMenuParent> parents = {}) noexcept
+		: m_state(state), m_fallback(std::move(fallback))
+	{
+		if (state == CustomFrameAccountMenuState::Available) m_parents = std::move(parents);
+	}
+	[[nodiscard]] CustomFrameAccountMenuState State() const noexcept { return m_state; }
+	[[nodiscard]] const std::wstring& FallbackLabel() const noexcept { return m_fallback; }
+	[[nodiscard]] const std::vector<CustomFrameAccountMenuParent>& Parents() const noexcept { return m_parents; }
+private:
+	CustomFrameAccountMenuState m_state = CustomFrameAccountMenuState::Absent;
+	std::wstring m_fallback;
+	std::vector<CustomFrameAccountMenuParent> m_parents;
 };
 
-//! The validated, pure menu projection consumed by the native HMENU builder.
-//! Empty labels/details are removed; an Available snapshot with no usable parent
-//! becomes Unavailable rather than producing an empty or actionable popup.
-struct CustomFrameAccountMenuProjection final {
-	CustomFrameAccountMenuState state = CustomFrameAccountMenuState::Absent;
-	std::vector<CustomFrameAccountMenuParent> parents;
-	std::wstring fallbackLabel;
+//! The native builder consumes a complete result. A nonempty set of
+//! read-only parents and the fallback row are mutually exclusive.
+class CustomFrameAccountMenuProjection final {
+public:
+	CustomFrameAccountMenuProjection() = default;
+
+	[[nodiscard]] static CustomFrameAccountMenuProjection Fallback(
+		CustomFrameAccountMenuState state, std::wstring label) noexcept
+	{
+		return { state, {}, std::move(label) };
+	}
+	[[nodiscard]] static CustomFrameAccountMenuProjection Available(
+		std::vector<CustomFrameAccountMenuParent> parents) noexcept
+	{
+		return { CustomFrameAccountMenuState::Available, std::move(parents), {} };
+	}
+
+	[[nodiscard]] CustomFrameAccountMenuState State() const noexcept { return m_state; }
+	[[nodiscard]] const auto& Parents() const noexcept { return m_parents; }
+	[[nodiscard]] const std::wstring& FallbackLabel() const noexcept { return m_fallbackLabel; }
+
+private:
+	CustomFrameAccountMenuProjection(CustomFrameAccountMenuState state,
+		std::vector<CustomFrameAccountMenuParent> parents, std::wstring label) noexcept
+		: m_state(state), m_parents(std::move(parents)), m_fallbackLabel(std::move(label)) {}
+
+	CustomFrameAccountMenuState m_state = CustomFrameAccountMenuState::Absent;
+	std::vector<CustomFrameAccountMenuParent> m_parents;
+	std::wstring m_fallbackLabel;
 };
 
 //! Projects account-provider presentation data without HWND/HMENU side effects.
@@ -280,7 +321,7 @@ public:
 	CCustomFrameController(const CCustomFrameController&) = delete;
 	CCustomFrameController& operator=(const CCustomFrameController&) = delete;
 
-	void Attach(HWND window, theme::ThemeMode savedMode) noexcept;
+	void Attach(cxx::WindowMessage::Handle window, theme::ThemeMode savedMode) noexcept;
 	void Detach() noexcept;
 	[[nodiscard]] bool IsAttached() const noexcept { return m_window != nullptr; }
 
@@ -338,7 +379,8 @@ public:
 	[[nodiscard]] int TitleHeight() const noexcept { return ScaleCustomFrameDip(34, m_dpi); }
 
 	//! May be used during WM_NCCREATE before CEditWnd's normal dispatch is enabled.
-	[[nodiscard]] bool HandleWindowMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) noexcept;
+	[[nodiscard]] bool HandleWindowMessage(UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, LRESULT& result) noexcept;
 	[[nodiscard]] bool PreTranslateMessage(MSG& message) noexcept;
 	void Paint(HDC dc, const RECT& paintRect) noexcept;
 	void InvalidateTitle() const noexcept;
@@ -350,10 +392,11 @@ public:
 	void ShowAccountMenuAt(POINT screenPoint) noexcept;
 	//! `rightAlign` selects the shared title-bar GlobalCompositeBar alignment.
 	void ShowManageMenuAt(POINT screenPoint, bool rightAlign = false) noexcept;
-	static LRESULT CALLBACK ResizeOverlayWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK ResizeOverlayWindowProc(cxx::WindowMessage::Handle window,
+		UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
-	[[nodiscard]] HWND AccessibilityWindow() const noexcept override { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle AccessibilityWindow() const noexcept override { return m_window; }
 	[[nodiscard]] std::shared_ptr<accessibility::CustomUiAutomationLifetime> AccessibilityLifetime() const noexcept override { return m_accessibilityLifetime; }
 	[[nodiscard]] std::wstring AccessibilityName() const override;
 	[[nodiscard]] std::wstring AccessibilityAutomationId() const override { return L"Sakura.WindowChrome"; }
@@ -390,19 +433,15 @@ private:
 	void SetPressedControl(CustomFrameControl control) noexcept;
 	void ClearAccessibilityFocus() noexcept;
 	[[nodiscard]] bool IsCaptionButton(LRESULT hit) const noexcept;
-	[[nodiscard]] bool HandleTitleControlMouseMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) noexcept;
+	[[nodiscard]] bool HandleTitleControlMouseMessage(UINT message, POINT clientPoint, LRESULT& result) noexcept;
 	void InvokeTitleControl(CustomFrameControl control) noexcept;
 	void ShowLayoutMenu(const RECT& anchor) noexcept;
 	void ShowAccountMenu(const RECT& anchor) noexcept;
 	void ShowAccountMenuAt(POINT screenPoint, bool titleBar) noexcept;
 	void ShowManageMenu(const RECT& anchor) noexcept;
-	struct ResizeOverlaySlot {
-		CCustomFrameController* owner = nullptr;
-		CustomFrameResizeEdge edge = CustomFrameResizeEdge::Top;
-		HWND window = nullptr;
-	};
-
-	HWND m_window = nullptr;
+	// Borrowed parent. Each input overlay is owned by this attachment and
+	// disconnects its message target before the parent can be forgotten.
+	cxx::WindowMessage::Handle m_window = nullptr;
 	UINT m_dpi = 96;
 	UINT m_physicalDpi = 96;
 	int m_uiScalePercent = 100;
@@ -428,6 +467,6 @@ private:
 	bool m_trackingNonClientLeave = false;
 	bool m_trackingTitleControlLeave = false;
 	int m_accessibilityFocusedNode = -1;
-	std::array<ResizeOverlaySlot, static_cast<size_t>(CustomFrameResizeEdge::Count)> m_resizeOverlays{};
+	std::array<cxx::WindowMessage::Handle, static_cast<size_t>(CustomFrameResizeEdge::Count)> m_resizeOverlays{};
 	std::shared_ptr<accessibility::CustomUiAutomationLifetime> m_accessibilityLifetime = std::make_shared<accessibility::CustomUiAutomationLifetime>();
 };

@@ -8,7 +8,6 @@
 
 #include "platform/controlipc/ControlSenpClient.h"
 #include "platform/controlipc/ControlStorageRpc.h"
-#include <sakura/controlipc/ProfileAuthorityIdentity.h>
 
 #include <algorithm>
 #include <limits>
@@ -34,7 +33,7 @@ ControlSenpClientResult Result(EControlSenpClientOutcome outcome, EControlIpcTer
 
 bool IsExactTerminalResponse(const ControlIpcFrame& frame) noexcept
 {
-	return frame.header.flags == (EControlIpcFlags::Response | EControlIpcFlags::Terminal);
+	return frame.Header().Flags() == (EControlIpcFlags::Response | EControlIpcFlags::Terminal);
 }
 
 /*!
@@ -110,7 +109,9 @@ ControlSenpClientResult CControlSenpClient::Connect()
 	}
 
 	std::shared_ptr<IControlPlatformClientChannel> channel;
-	const auto fail = [this, &channel](ControlSenpClientResult result) {
+	// Consume the caller's result by value on return. Its lifetime covers
+	// Release and any reentrant Stop that can replace this outcome.
+	const auto fail = [this, &channel](ControlSenpClientResult&& result) -> ControlSenpClientResult {
 		Release(channel, true);
 		std::scoped_lock lock(*m_mutex);
 		if (m_stopped) return Result(EControlSenpClientOutcome::Stopped, EControlIpcTerminalStatus::Cancelled);
@@ -119,23 +120,21 @@ ControlSenpClientResult CControlSenpClient::Connect()
 	};
 
 	try {
-		ControlPlatformEndpointReadRequirements requirements;
-		requirements.minimumGeneration = floor;
+		const ControlPlatformEndpointReadRequirements requirements{ .minimumGeneration = floor };
 		const auto discovered = m_endpointReader.ReadDetailed(requirements);
-		if (!discovered.IsDiscovered() || !discovered.snapshot) {
+		if (!discovered.IsDiscovered()) {
 			return fail(Result(EControlSenpClientOutcome::EndpointUnavailable,
 				EControlIpcTerminalStatus::ServerStopping, L"control platform endpoint is not available",
-				discovered.disposition));
+				discovered.Disposition()));
 		}
-		const auto& endpoint = *discovered.snapshot;
-		if (!profiles::IsCanonicalProfileAuthorityId(endpoint.profileId)
-			|| endpoint.profileId != m_options.ProfileId()) {
+		const auto& endpoint = *discovered.Snapshot();
+		if (!endpoint.MatchesAuthority(m_options.ProfileId())) {
 			return fail(Result(EControlSenpClientOutcome::EndpointUnavailable,
 				EControlIpcTerminalStatus::ProfileMismatch, L"control platform endpoint profile mismatch"));
 		}
 		// Answered before the general snapshot classification so a rolled-back
 		// control process is reported as what it is, not as a stale endpoint.
-		if (endpoint.generation == 0 || endpoint.generation < floor) {
+		if (endpoint.Generation() == 0 || endpoint.Generation() < floor) {
 			return fail(Result(EControlSenpClientOutcome::GenerationChanged,
 				EControlIpcTerminalStatus::GenerationMismatch, L"control platform generation rolled back"));
 		}
@@ -164,12 +163,12 @@ ControlSenpClientResult CControlSenpClient::Connect()
 		}
 
 		const auto connected = channel->Connect(endpoint, m_options.ExchangeDeadline());
-		if (!connected.success) {
+		if (!connected.Succeeded()) {
 			return fail(Result(EControlSenpClientOutcome::ConnectionLost,
-				connected.reason == EControlIpcTransportDisconnectReason::DeadlineExceeded
+				connected.Reason() == EControlIpcTransportDisconnectReason::DeadlineExceeded
 					? EControlIpcTerminalStatus::DeadlineExceeded : EControlIpcTerminalStatus::InternalError,
 				L"SENP client connection failed", EControlPlatformEndpointDiscoveryDisposition::Discovered,
-				connected.reason));
+				connected.Reason()));
 		}
 
 		std::optional<std::uint64_t> helloId;
@@ -186,40 +185,40 @@ ControlSenpClientResult CControlSenpClient::Connect()
 			EControlIpcFlags::Request, *helloId, 0 }, *helloPayload };
 		std::vector<ControlIpcFrame> responses;
 		const auto exchange = channel->Exchange(hello, responses, m_options.ExchangeDeadline());
-		if (!exchange.success) {
+		if (!exchange.Succeeded()) {
 			return fail(Result(EControlSenpClientOutcome::ConnectionLost,
-				exchange.reason == EControlIpcTransportDisconnectReason::DeadlineExceeded
+				exchange.Reason() == EControlIpcTransportDisconnectReason::DeadlineExceeded
 					? EControlIpcTerminalStatus::DeadlineExceeded : EControlIpcTerminalStatus::InternalError,
 				L"SENP client hello transport loss", EControlPlatformEndpointDiscoveryDisposition::Discovered,
-				exchange.reason));
+				exchange.Reason()));
 		}
 		if (responses.size() != 1) {
 			return fail(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"SENP client hello returned other than one terminal response"));
 		}
 		const auto& helloAck = responses.front();
-		if (!IsExactTerminalResponse(helloAck) || helloAck.header.requestId != hello.header.requestId
-			|| helloAck.header.majorVersion != kControlIpcMajorVersion
-			|| helloAck.header.minorVersion > kControlIpcMinorVersion || helloAck.header.generation == 0) {
+		if (!IsExactTerminalResponse(helloAck) || helloAck.Header().RequestId() != hello.Header().RequestId()
+			|| helloAck.Header().MajorVersion() != kControlIpcMajorVersion
+			|| helloAck.Header().MinorVersion() > kControlIpcMinorVersion || helloAck.Header().Generation() == 0) {
 			return fail(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"malformed SENP client hello response"));
 		}
-		if (helloAck.header.kind == EControlIpcKind::Error) {
-			const auto error = DecodeControlIpcError(helloAck.payload);
+		if (helloAck.Header().Kind() == EControlIpcKind::Error) {
+			const auto error = DecodeControlIpcError(helloAck.Payload());
 			return fail(Result(EControlSenpClientOutcome::ProtocolError,
-				error ? error->status : EControlIpcTerminalStatus::ProtocolError,
+				error ? error->Status() : EControlIpcTerminalStatus::ProtocolError,
 				L"control platform refused the SENP client hello"));
 		}
-		if (helloAck.header.kind != EControlIpcKind::HelloAck) {
+		if (helloAck.Header().Kind() != EControlIpcKind::HelloAck) {
 			return fail(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"unexpected SENP client hello response"));
 		}
-		const auto acknowledged = DecodeControlStorageHello(helloAck.payload);
+		const auto acknowledged = DecodeControlStorageHello(helloAck.Payload());
 		if (!acknowledged || *acknowledged != m_options.ProfileId()) {
 			return fail(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProfileMismatch,
 				L"SENP client hello profile mismatch"));
 		}
-		if (helloAck.header.generation != endpoint.generation || helloAck.header.generation < floor) {
+		if (helloAck.Header().Generation() != endpoint.Generation() || helloAck.Header().Generation() < floor) {
 			return fail(Result(EControlSenpClientOutcome::GenerationChanged,
 				EControlIpcTerminalStatus::GenerationMismatch, L"SENP client hello generation mismatch"));
 		}
@@ -232,8 +231,8 @@ ControlSenpClientResult CControlSenpClient::Connect()
 				return Result(EControlSenpClientOutcome::Stopped, EControlIpcTerminalStatus::Cancelled);
 			}
 			m_state = EControlSenpClientState::Connected;
-			m_pinnedGeneration = helloAck.header.generation;
-			m_minimumGeneration = helloAck.header.generation;
+			m_pinnedGeneration = helloAck.Header().Generation();
+			m_minimumGeneration = helloAck.Header().Generation();
 			++m_connectionEpoch;
 			m_busy = false;
 		}
@@ -282,7 +281,7 @@ ControlSenpClientResult CControlSenpClient::Execute(const ControlSenpRpcRequest&
 		m_busy = true;
 	}
 
-	const auto finish = [this, &channel](ControlSenpClientResult result, bool drop) {
+	const auto finish = [this, &channel](ControlSenpClientResult&& result, bool drop) -> ControlSenpClientResult {
 		Release(channel, drop);
 		return result;
 	};
@@ -293,52 +292,52 @@ ControlSenpClientResult CControlSenpClient::Execute(const ControlSenpRpcRequest&
 			std::move(*fields) };
 		std::vector<ControlIpcFrame> responses;
 		const auto exchange = channel->Exchange(frame, responses, m_options.ExchangeDeadline());
-		if (!exchange.success) {
+		if (!exchange.Succeeded()) {
 			// The answer is unknown, so the grant state of this connection is
 			// unknown too. Dropping it is the only fail-closed outcome.
 			return finish(Result(EControlSenpClientOutcome::ConnectionLost,
-				exchange.reason == EControlIpcTransportDisconnectReason::DeadlineExceeded
+				exchange.Reason() == EControlIpcTransportDisconnectReason::DeadlineExceeded
 					? EControlIpcTerminalStatus::DeadlineExceeded : EControlIpcTerminalStatus::InternalError,
 				L"SENP request transport loss", EControlPlatformEndpointDiscoveryDisposition::Discovered,
-				exchange.reason), true);
+				exchange.Reason()), true);
 		}
 		if (responses.size() != 1) {
 			return finish(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"SENP exchange returned other than one terminal response"), true);
 		}
 		const auto& candidate = responses.front();
-		if (!IsExactTerminalResponse(candidate) || candidate.header.requestId != frame.header.requestId
-			|| candidate.header.majorVersion != kControlIpcMajorVersion
-			|| candidate.header.minorVersion > kControlIpcMinorVersion) {
+		if (!IsExactTerminalResponse(candidate) || candidate.Header().RequestId() != frame.Header().RequestId()
+			|| candidate.Header().MajorVersion() != kControlIpcMajorVersion
+			|| candidate.Header().MinorVersion() > kControlIpcMinorVersion) {
 			return finish(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"malformed SENP terminal response"), true);
 		}
-		if (candidate.header.generation != generation) {
+		if (candidate.Header().Generation() != generation) {
 			return finish(Result(EControlSenpClientOutcome::GenerationChanged,
 				EControlIpcTerminalStatus::GenerationMismatch, L"SENP response generation mismatch"), true);
 		}
-		if (candidate.header.kind == EControlIpcKind::Error) {
-			const auto error = DecodeControlIpcError(candidate.payload);
+		if (candidate.Header().Kind() == EControlIpcKind::Error) {
+			const auto error = DecodeControlIpcError(candidate.Payload());
 			if (!error) {
 				return finish(Result(EControlSenpClientOutcome::ProtocolError,
 					EControlIpcTerminalStatus::ProtocolError, L"malformed SENP error response"), true);
 			}
-			return finish(Result(error->status == EControlIpcTerminalStatus::GenerationMismatch
+			return finish(Result(error->Status() == EControlIpcTerminalStatus::GenerationMismatch
 				? EControlSenpClientOutcome::GenerationChanged : EControlSenpClientOutcome::ProtocolError,
-				error->status, L"control platform returned a terminal SENP error"),
-				!KeepsConnectionOpen(error->status));
+				error->Status(), L"control platform returned a terminal SENP error"),
+				!KeepsConnectionOpen(error->Status()));
 		}
-		if (candidate.header.kind != EControlIpcKind::SenpResponse) {
+		if (candidate.Header().Kind() != EControlIpcKind::SenpResponse) {
 			return finish(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"unexpected SENP response kind"), true);
 		}
-		auto decodedFields = DecodeControlIpcFields(candidate.payload);
-		if (decodedFields.outcome != EControlIpcFieldDecodeOutcome::Decoded || decodedFields.fields.size() != 1
-			|| decodedFields.fields.front().tag != static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload)) {
+		auto decodedFields = DecodeControlIpcFields(candidate.Payload());
+		if (decodedFields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded || decodedFields.Fields().size() != 1
+			|| decodedFields.Fields().front().Tag() != static_cast<std::uint16_t>(EControlIpcFieldTag::SenpPayload)) {
 			return finish(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"malformed SENP response envelope"), true);
 		}
-		auto decoded = DecodeControlSenpRpcResponse(decodedFields.fields.front().value);
+		auto decoded = DecodeControlSenpRpcResponse(decodedFields.Fields().front().Value());
 		if (!decoded) {
 			return finish(Result(EControlSenpClientOutcome::ProtocolError, EControlIpcTerminalStatus::ProtocolError,
 				L"malformed SENP response payload"), true);

@@ -20,6 +20,7 @@
 #include "global.h"
 
 #include <optional>
+#include <memory>
 
 class CProcess;
 
@@ -58,13 +59,12 @@ public:
 	[[nodiscard]] static std::optional<DWORD> ControlStartRetryDelayMs(
 		DWORD exitCode, unsigned int completedAttempts, unsigned int jitter) noexcept;
 
-	CProcess* Create( HINSTANCE hInstance, LPCWSTR lpCmdLine );
+	[[nodiscard]] static std::unique_ptr<CProcess> Create( HINSTANCE hInstance, LPCWSTR lpCmdLine );
 
 private:
-	bool	IsValidVersion() const;
-	bool	ProfileSelect(HINSTANCE hInstance, LPCWSTR lpCmdLine) const;
-	void	MigrateVirtualStoreIniForSelectedProfile() const;
-	bool	IsStartingControlProcess() const;
+	static bool ProfileSelect(HINSTANCE hInstance, LPCWSTR lpCmdLine);
+	static void MigrateVirtualStoreIniForSelectedProfile();
+	static bool IsStartingControlProcess();
 };
 
 #endif /* SAKURA_CPROCESSFACTORY_5006562F_7795_40FF_AA4C_FFB94842F7C5_H_ */

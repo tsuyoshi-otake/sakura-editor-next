@@ -20,11 +20,27 @@ namespace senp {
 
 class ISenpManagementService;
 
-struct IndentDecoration final {
-	std::uint32_t visualStart = 0;
-	std::uint32_t visualLength = 0;
-	std::uint32_t depth = 0;
-	[[nodiscard]] bool operator==(const IndentDecoration&) const = default;
+//! A validated slot is sorted and moved as a value. Consumers never edit
+//! its range or depth independently after the provider reply is decoded.
+class IndentDecoration final {
+public:
+	constexpr IndentDecoration() noexcept = default;
+	constexpr IndentDecoration(std::uint32_t start, std::uint32_t length, std::uint32_t depth) noexcept
+		: m_visualStart(start), m_visualLength(length), m_depth(depth) {}
+	[[nodiscard]] constexpr std::uint32_t VisualStart() const noexcept { return m_visualStart; }
+	[[nodiscard]] constexpr std::uint32_t VisualLength() const noexcept { return m_visualLength; }
+	[[nodiscard]] constexpr std::uint32_t Depth() const noexcept { return m_depth; }
+	//! Overlay order is by starting column, then depth, then covered length.
+	[[nodiscard]] bool Precedes(const IndentDecoration& other) const noexcept {
+		if (m_visualStart != other.m_visualStart) return m_visualStart < other.m_visualStart;
+		if (m_depth != other.m_depth) return m_depth < other.m_depth;
+		return m_visualLength < other.m_visualLength;
+	}
+private:
+	[[nodiscard]] friend bool operator==(const IndentDecoration&, const IndentDecoration&) = default;
+	std::uint32_t m_visualStart{};
+	std::uint32_t m_visualLength{};
+	std::uint32_t m_depth{};
 };
 
 enum class ERuntimeState : std::uint8_t {
@@ -35,14 +51,14 @@ enum class ERuntimeState : std::uint8_t {
 };
 
 struct RuntimeSnapshot final {
-	ERuntimeState state = ERuntimeState::Created;
-	std::uint64_t revision = 0;
-	std::size_t activeHosts = 0;
+	const ERuntimeState state = ERuntimeState::Created;
+	const std::uint64_t revision = 0;
+	const std::size_t activeHosts = 0;
 	//! Carries the repeated-crash diagnostic ("Extension host terminated
 	//! unexpectedly 3 times within the last 5 minutes: <id>") while a retired
 	//! identity stays in the desired set; with several retired identities only
 	//! the first (in identity order) is named.
-	std::wstring diagnostic;
+	const std::wstring diagnostic;
 };
 
 //! Owns isolated extension host processes and an asynchronous decoration cache.
@@ -81,15 +97,9 @@ enum class EDecorateResult : std::uint8_t {
 //! Decodes a v1 reply into `slots`, classifying the answer so a rejected or
 //! out-of-bounds result is told apart from a dead host. A `decorations` reply
 //! whose slots fail validation is `Rejected`; an `error` reply is `Rejected`
-//! only for the `extensionRejected` provider code.
+//! only for the `extensionRejected` provider code. The JSON must be strict.
+//! Every slot's line is an index into the request's lines array, below lineCount.
 [[nodiscard]] EDecorateResult ClassifyDecorationReply(std::string_view response,
-	std::uint32_t lineCount,
-	std::vector<std::pair<std::uint32_t, IndentDecoration>>& slots);
-
-//! Decodes a v1 "decorations" reply into `slots`. The reply is strict JSON,
-//! not configuration JSONC. Every slot's `line` is a caller-assigned index
-//! within the request's `lines` array and must be below `lineCount`.
-[[nodiscard]] bool ParseDecorationSlots(std::string_view response,
 	std::uint32_t lineCount,
 	std::vector<std::pair<std::uint32_t, IndentDecoration>>& slots);
 
@@ -120,16 +130,29 @@ public:
 //! extension hosts, repainting the requester, and the crash clock. Hooks are
 //! constructor-injected per instance, never global; an empty std::function
 //! means the production path.
-struct SenpRuntimeHooks final {
-	std::function<std::unique_ptr<ISenpExtensionHost>()> hostFactory;
-	//! Called from the worker thread after a result was cached. Empty means
-	//! `InvalidateRect(hwnd, nullptr, FALSE)` on a live window.
-	std::function<void(std::uintptr_t)> repaint;
-	//! The clock the per-extension crash window is counted against. Empty
-	//! means `std::chrono::steady_clock::now`.
-	std::function<std::chrono::steady_clock::time_point()> clock;
-	//! Empty means the `sakura-senp-host.exe` beside this executable.
-	std::wstring hostExecutable;
+class SenpRuntimeHooks final {
+public:
+	using HostFactory = std::function<std::unique_ptr<ISenpExtensionHost>()>;
+	using Repaint = std::function<void(std::uintptr_t)>;
+	using Clock = std::function<std::chrono::steady_clock::time_point()>;
+
+	SenpRuntimeHooks() = default;
+	explicit SenpRuntimeHooks(std::wstring executable) noexcept : m_executable(std::move(executable)) {}
+	SenpRuntimeHooks(HostFactory factory, Repaint repaint, Clock clock) noexcept
+		: m_factory(std::move(factory)), m_repaint(std::move(repaint)), m_clock(std::move(clock)) {}
+	[[nodiscard]] const HostFactory& Factory() const noexcept { return m_factory; }
+	//! An empty path selects the sakura-senp-host.exe beside this executable.
+	[[nodiscard]] const std::wstring& Executable() const noexcept { return m_executable; }
+	//! Called on the worker after caching. Empty selects native invalidation.
+	[[nodiscard]] const Repaint& OnRepaint() const noexcept { return m_repaint; }
+	[[nodiscard]] std::chrono::steady_clock::time_point Now() const {
+		return m_clock ? m_clock() : std::chrono::steady_clock::now();
+	}
+private:
+	HostFactory m_factory;
+	Repaint m_repaint;
+	Clock m_clock;
+	std::wstring m_executable;
 };
 
 } // namespace detail

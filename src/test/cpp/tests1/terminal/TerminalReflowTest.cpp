@@ -10,8 +10,8 @@
 #include "terminal/model/TerminalReflow.h"
 #include "terminal/parser/TerminalParser.h"
 #include "terminal/runtime/TerminalCaptureExtraction.h"
-#include "terminal/window/TerminalLink.h"
-#include "terminal/window/TerminalRenderMapping.h"
+#include "terminal/presentation/TerminalLink.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -59,7 +59,7 @@ std::vector<std::wstring> LogicalLines( const TerminalModel& model, bool include
 	std::wstring current;
 	auto visit = [&]( const terminal::TerminalRow& row ) {
 		current += RowWrittenText(row, false);
-		if( !row.wrapped ) {
+		if( !row.Wrapped() ) {
 			lines.push_back(std::move(current));
 			current.clear();
 		}
@@ -163,7 +163,7 @@ std::string SyntheticRepaint( const TerminalModel& model, std::size_t columns, s
 	std::wstring current;
 	for( const auto& row : model.Rows() ) {
 		current += RowWrittenText(row, false);
-		if( !row.wrapped ) {
+		if( !row.Wrapped() ) {
 			lines.push_back(std::move(current));
 			current.clear();
 		}
@@ -262,7 +262,7 @@ TEST(TerminalReflow, WideningNeverMovesHistoryRowsOntoTheScreen)
 		return lines;
 	};
 	EXPECT_EQ(nonEmpty(before), nonEmpty(after));
-	for( const auto& row : model.Rows() ) EXPECT_EQ(40u, row.cells.size());
+	for( const auto& row : model.Rows() ) EXPECT_EQ(40u, row.StoredCells().size());
 }
 
 TEST(TerminalReflow, OneRowLineThatStillFitsKeepsCellsAndAttributesExactly)
@@ -273,11 +273,11 @@ TEST(TerminalReflow, OneRowLineThatStillFitsKeepsCellsAndAttributesExactly)
 	model.Resize(20, 2);
 	const auto& row = model.Rows()[0];
 	for( std::size_t column = 0; column < 8; ++column )
-		EXPECT_EQ(3, row.AttributesAt(column).foreground.value);
+		EXPECT_EQ(3, row.AttributesAt(column).Foreground().value);
 	// Padding added by the truncate/pad path carries default attributes.
 	EXPECT_EQ(terminal::TerminalAttributes{}, row.AttributesAt(19));
 	model.Resize(30, 2);
-	EXPECT_EQ(3, model.Rows()[0].AttributesAt(7).foreground.value);
+	EXPECT_EQ(3, model.Rows()[0].AttributesAt(7).Foreground().value);
 	EXPECT_EQ(terminal::TerminalAttributes{}, model.Rows()[0].AttributesAt(29));
 
 	// A colored erase extends past the stored text. It must survive a
@@ -292,11 +292,11 @@ TEST(TerminalReflow, OneRowLineThatStillFitsKeepsCellsAndAttributesExactly)
 	ASSERT_EQ(1u, model.ScrollbackSize());
 	const auto& history = model.Scrollback()[0];
 	EXPECT_EQ(40u, history.Columns());
-	EXPECT_EQ(8u, history.cells.size());
+	EXPECT_EQ(8u, history.StoredCells().size());
 	EXPECT_EQ(L" ", history.CellAt(7).Text());
-	EXPECT_EQ(3u, history.AttributesAt(7).foreground.value);
+	EXPECT_EQ(3u, history.AttributesAt(7).Foreground().value);
 	EXPECT_TRUE(history.CellAt(29).Text().empty());
-	EXPECT_EQ(6u, history.AttributesAt(29).background.value);
+	EXPECT_EQ(6u, history.AttributesAt(29).Background().value);
 	EXPECT_EQ(terminal::TerminalAttributes{}, history.AttributesAt(30));
 }
 
@@ -394,7 +394,7 @@ TEST(TerminalReflow, EraseDisplayAboveKeepsRowsBelowSeparate)
 	// The newest history row lost its leader flag: the erased rows above
 	// the cursor were its continuations, so no line glues onto history.
 	ASSERT_FALSE(model.Scrollback().empty());
-	EXPECT_FALSE(model.Scrollback()[model.ScrollbackSize() - 1].wrapped);
+	EXPECT_FALSE(model.Scrollback()[model.ScrollbackSize() - 1].Wrapped());
 	const auto lines = LogicalLines(model);
 	ASSERT_FALSE(lines.empty());
 	EXPECT_EQ(L"0123456789", lines.front());
@@ -489,19 +489,20 @@ TEST(TerminalReflow, CaptureJoinDropsTheUnwrittenTailOfAWrappedRow)
 	Print(model, U"012345678\u65e5cd\r\n");
 	Print(model, U"x\r\n"); // scrolls the leader row into history
 	ASSERT_GT(model.ScrollbackSize(), 0u);
-	terminal::TerminalCaptureExtractionRequest request;
-	request.joinWrappedLines = true;
-	request.startLine = -1; // include the wrapped history row the line starts on
+	const terminal::TerminalCaptureExtractionRequest request{
+		.startLine = -1, // include the wrapped history row the line starts on
+		.joinWrappedLines = true,
+	};
 	const auto extracted = terminal::ExtractTerminalCapture(model, request);
-	ASSERT_EQ(terminal::TerminalCaptureResultCode::Succeeded, extracted.code);
+	ASSERT_EQ(terminal::TerminalCaptureResultCode::Succeeded, extracted.Code());
 	// A wrapped row contributes up to its last written cell: the unwritten
 	// gap at the wrap point never enters the joined text.  The line's final
 	// row keeps its cell positions (join pads its unwritten tail), so the
 	// joined text is the line followed by that row's padding.
 	bool joined = false;
-	for( const auto& line : extracted.lines ) {
-		EXPECT_EQ(std::u16string::npos, line.text.find(u" \u65e5"));
-		if( line.text == u"012345678\u65e5cd      " ) joined = true;
+	for( const auto& line : extracted.Lines() ) {
+		EXPECT_EQ(std::u16string::npos, line.Text().find(u" \u65e5"));
+		if( line.Text() == u"012345678\u65e5cd      " ) joined = true;
 	}
 	EXPECT_TRUE(joined);
 }
@@ -512,7 +513,7 @@ TEST(TerminalReflow, LinkJoinsAcrossAWideCellGapAtTheRightEdge)
 	Print(model, U"https://a\u65e5bc.de/x"); // the wide char wraps, leaving a gap
 	const auto link = terminal::DetectTerminalWebLink(model, { 1, 2 });
 	ASSERT_TRUE(link);
-	EXPECT_EQ(L"https://a\u65e5bc.de/x", link->uri);
+	EXPECT_EQ(L"https://a\u65e5bc.de/x", link->Uri());
 }
 
 TEST(TerminalReflow, WideCellThatDoesNotFitStartsTheNextRowLeavingAGap)
@@ -525,8 +526,8 @@ TEST(TerminalReflow, WideCellThatDoesNotFitStartsTheNextRowLeavingAGap)
 	EXPECT_EQ(L"0123456789\u65e5\u65e5XY", lines[0]);
 	bool continuationWithoutLead = false;
 	for( const auto& row : model.Rows() ) {
-		for( std::size_t column = 1; column < row.cells.size(); ++column ) {
-			if( row.cells[column].continuation && row.cells[column - 1].Text() != L"\u65e5" )
+		for( std::size_t column = 1; column < row.StoredCells().size(); ++column ) {
+			if( row.StoredCells()[column].continuation && row.StoredCells()[column - 1].Text() != L"\u65e5" )
 				continuationWithoutLead = true;
 		}
 	}
@@ -709,7 +710,7 @@ std::vector<std::wstring> ScrollbackLineTexts( const TerminalModel& model )
 	std::wstring current;
 	for( const auto& row : model.Scrollback() ) {
 		current += RowWrittenText(row, false);
-		if( !row.wrapped ) {
+		if( !row.Wrapped() ) {
 			lines.push_back(std::move(current));
 			current.clear();
 		}
@@ -766,7 +767,7 @@ TEST(TerminalReflow, AutowrapAtRegionBottomKeepsTheJoinedLine)
 	// R2(d) exempts the autowrap path from the seam clear, so the moved
 	// leader keeps its flag and the whole line stays joined.
 	Print(model, U"0123456789AB");
-	EXPECT_TRUE(model.Rows()[2].wrapped);
+	EXPECT_TRUE(model.Rows()[2].Wrapped());
 	const auto lines = LogicalLines(model);
 	EXPECT_NE(lines.end(), std::find(lines.begin(), lines.end(), L"0123456789AB"));
 }
@@ -777,14 +778,14 @@ TEST(TerminalReflow, ScrollingAWholeTopRegionClearsNoFlagBelow)
 	for( std::size_t line = 0; line < 14; ++line ) Print(model, U"filler\r\n");
 	Print(model, U"01234567890123456789ABCDE");
 	// Rows 14-16 form one joined line; row 15 is a wrapped leader.
-	ASSERT_TRUE(model.Rows()[15].wrapped);
+	ASSERT_TRUE(model.Rows()[15].Wrapped());
 	model.SetScrollRegion(0, 9);
 	model.ScrollUp(10); // the whole region scrolls; nothing below it may change
-	EXPECT_TRUE(model.Rows()[15].wrapped);
+	EXPECT_TRUE(model.Rows()[15].Wrapped());
 	// DeleteLines through the region bottom has the same underflow.
 	model.SetCursorPosition(0, 0);
 	model.DeleteLines(999);
-	EXPECT_TRUE(model.Rows()[15].wrapped);
+	EXPECT_TRUE(model.Rows()[15].Wrapped());
 	const auto lines = LogicalLines(model);
 	EXPECT_NE(lines.end(), std::find(lines.begin(), lines.end(), L"01234567890123456789ABCDE"));
 }
@@ -845,10 +846,10 @@ TEST(TerminalReflow, EraseDisplayClearsThroughTheLastRow)
 	// The next printable character fires the autowrap on the last row.
 	// The region scroll it triggers leaves the flag standing there.
 	Print(model, U"A");
-	ASSERT_TRUE(model.Rows()[2].wrapped);
+	ASSERT_TRUE(model.Rows()[2].Wrapped());
 	model.SetScrollRegion(0, 2);
 	model.EraseDisplay(2);
-	EXPECT_FALSE(model.Rows()[2].wrapped);
+	EXPECT_FALSE(model.Rows()[2].Wrapped());
 }
 
 TEST(TerminalReflow, ReflowDropsTheColoredUnwrittenTailOfAWrappedRow)

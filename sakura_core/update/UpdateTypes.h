@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "update/UpdateVersion.h"
 
@@ -65,36 +66,68 @@ enum class EUpdateMode : std::uint8_t {
 [[nodiscard]] std::optional<EUpdateMode> ParseUpdateModeId(std::string_view id) noexcept;
 
 //! Upstream `IUpdate`, narrowed to what a GitHub Release actually carries.
-struct Update final {
-	//! `3.1.0.7221`, the four-field product version of the candidate build.
-	UpdateVersion version;
-	//! `v3.1.0-build.7221`.
-	std::wstring tagName;
-	//! `sakura_install3-1-0-7221-x64.exe`.
-	std::wstring assetName;
-	std::wstring downloadUrl;
-	std::uint64_t sizeBytes = 0;
-	//! Lowercase hex, from the asset's `digest` field. Absent when the release
-	//! predates GitHub's digest field; verification then rests on `sizeBytes`
-	//! alone and the state machine says so in its diagnostic.
-	std::optional<std::wstring> sha256;
-	std::wstring releaseUrl;
-	//! The release body, used by `update.showUpdateInfo`.
-	std::wstring releaseNotes;
+//! Each candidate binds the complete product version, release tag, installer,
+//! digest and release-page data. An absent GitHub digest remains observable so
+//! the service can refuse to stage an unverified installer.
+class Update final {
+public:
+	Update(UpdateVersion version, std::wstring tagName, std::wstring assetName, std::wstring downloadUrl,
+		std::uint64_t sizeBytes, std::optional<std::wstring> sha256, std::wstring releaseUrl,
+		std::wstring releaseNotes = {})
+		: m_version(version), m_tagName(std::move(tagName)), m_assetName(std::move(assetName)),
+		  m_downloadUrl(std::move(downloadUrl)), m_sizeBytes(sizeBytes), m_sha256(std::move(sha256)),
+		  m_releaseUrl(std::move(releaseUrl)), m_releaseNotes(std::move(releaseNotes)) {}
 
-	[[nodiscard]] bool operator==(const Update&) const = default;
+	[[nodiscard]] UpdateVersion Version() const noexcept { return m_version; }
+	[[nodiscard]] const std::wstring& TagName() const noexcept { return m_tagName; }
+	[[nodiscard]] const std::wstring& AssetName() const noexcept { return m_assetName; }
+	[[nodiscard]] const std::wstring& DownloadUrl() const noexcept { return m_downloadUrl; }
+	[[nodiscard]] std::uint64_t SizeBytes() const noexcept { return m_sizeBytes; }
+	[[nodiscard]] const std::optional<std::wstring>& Sha256() const noexcept { return m_sha256; }
+	[[nodiscard]] const std::wstring& ReleaseUrl() const noexcept { return m_releaseUrl; }
+	[[nodiscard]] const std::wstring& ReleaseNotes() const noexcept { return m_releaseNotes; }
+	friend bool operator==(const Update&, const Update&) = default;
+
+private:
+	UpdateVersion m_version;
+	std::wstring m_tagName;
+	std::wstring m_assetName;
+	std::wstring m_downloadUrl;
+	std::uint64_t m_sizeBytes;
+	std::optional<std::wstring> m_sha256;
+	std::wstring m_releaseUrl;
+	std::wstring m_releaseNotes;
 };
 
-struct UpdateState final {
-	EUpdateStateType type = EUpdateStateType::Uninitialized;
-	//! Meaningful from `AvailableForDownload` onwards.
-	EUpdateType updateType = EUpdateType::Setup;
-	std::optional<Update> update;
-	//! Why the state machine landed here. Empty on the ordinary paths; a
-	//! user-facing sentence on every fail-closed path.
-	std::wstring reason;
+//! One published observation. Candidate and target survive apply, cancellation
+//! and restart transitions. Idle and disabled states carry a diagnostic when
+//! the service cannot proceed.
+class UpdateState final {
+public:
+	UpdateState(EUpdateStateType type = EUpdateStateType::Uninitialized,
+		EUpdateType updateType = EUpdateType::Setup, std::optional<Update> update = {}, std::wstring reason = {})
+		: m_type(type), m_updateType(updateType), m_update(std::move(update)), m_reason(std::move(reason)) {}
 
-	[[nodiscard]] bool operator==(const UpdateState&) const = default;
+	[[nodiscard]] EUpdateStateType Type() const noexcept { return m_type; }
+	[[nodiscard]] EUpdateType UpdateType() const noexcept { return m_updateType; }
+	[[nodiscard]] const std::optional<Update>& Candidate() const noexcept { return m_update; }
+	[[nodiscard]] const std::wstring& Reason() const noexcept { return m_reason; }
+
+	//! Consume an owned snapshot after the service has checked admission.
+	//! Starting a download retires any release-page guidance.
+	[[nodiscard]] UpdateState TransitionTo(EUpdateStateType next) && noexcept
+	{
+		if (next == EUpdateStateType::Downloading) m_reason.clear();
+		return { next, m_updateType, std::move(m_update), std::move(m_reason) };
+	}
+
+	friend bool operator==(const UpdateState&, const UpdateState&) = default;
+
+private:
+	EUpdateStateType m_type;
+	EUpdateType m_updateType;
+	std::optional<Update> m_update;
+	std::wstring m_reason;
 };
 
 //! Upstream `ACTIONABLE_STATES` in `updateTitleBarEntry.ts`. The title-bar

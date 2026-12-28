@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "cxx/FileHandle.hpp"
 
 #include "workbench/projects/AgentSessionDiscovery.h"
 #include "workbench/projects/AgentSessionHistory.h"
 #include "workbench/projects/AgentSessionLiveRecord.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -64,32 +67,38 @@ void WriteFile(const std::filesystem::path& path, const std::string_view content
 		ASSERT_TRUE(stream.good()) << path.string();
 		stream.write(content.data(), static_cast<std::streamsize>(content.size()));
 	}
-	const HANDLE file = ::CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+	const auto opened = cxx::AdoptFileHandle(::CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
 		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL, nullptr);
-	ASSERT_NE(INVALID_HANDLE_VALUE, file);
+		FILE_ATTRIBUTE_NORMAL, nullptr));
+	ASSERT_TRUE(opened);
 	ULARGE_INTEGER value{};
 	value.QuadPart = FileTimeTicks(unixSeconds);
 	FILETIME time{};
 	time.dwLowDateTime = value.LowPart;
 	time.dwHighDateTime = value.HighPart;
-	EXPECT_NE(FALSE, ::SetFileTime(file, nullptr, nullptr, &time));
-	::CloseHandle(file);
+	EXPECT_NE(FALSE, ::SetFileTime(opened.get(), nullptr, nullptr, &time));
 }
 
 class TemporaryAgentHomes final {
 public:
+	// Pi embeds the absolute workspace path in a directory below this root.
+	// Keep the repeated prefix short enough for the standard Windows file APIs.
 	TemporaryAgentHomes()
+		: base(std::filesystem::temp_directory_path()
+			/ (L"ash-" + std::to_wstring(::GetCurrentProcessId()) + L"-" + std::to_wstring(::GetTickCount64())))
+		, folder(base / L"repo")
+		, roots{ (base / L"claude").wstring(), (base / L"codex").wstring(), (base / L"pi").wstring(), {} }
 	{
-		base = std::filesystem::temp_directory_path()
-			/ (L"sakura-agent-sessions-" + std::to_wstring(::GetCurrentProcessId())
-				+ L"-" + std::to_wstring(::GetTickCount64()));
-		folder = base / L"repo";
-		std::filesystem::create_directories(folder);
-		roots.claudeConfigDirectory = (base / L"claude").wstring();
-		roots.codexHome = (base / L"codex").wstring();
-		roots.piAgentDirectory = (base / L"pi").wstring();
+		if (!std::filesystem::create_directory(base)) throw std::runtime_error("Agent test directory already exists");
+		std::error_code error;
+		if (!std::filesystem::create_directory(folder, error)) {
+			std::error_code ignored;
+			std::filesystem::remove(base, ignored);
+			throw std::filesystem::filesystem_error("Create agent test workspace", folder, error);
+		}
 	}
+	TemporaryAgentHomes(const TemporaryAgentHomes&) = delete;
+	TemporaryAgentHomes& operator=(const TemporaryAgentHomes&) = delete;
 
 	~TemporaryAgentHomes()
 	{
@@ -114,9 +123,9 @@ public:
 		return std::filesystem::path(roots.codexHome) / L"sessions" / L"2026" / L"11" / L"09";
 	}
 
-	std::filesystem::path base;
-	std::filesystem::path folder;
-	AgentSessionDiscoveryRoots roots;
+	const std::filesystem::path base;
+	const std::filesystem::path folder;
+	const AgentSessionDiscoveryRoots roots;
 };
 
 std::string ClaudeTranscript(const std::wstring_view cwd, const std::string_view title)
@@ -160,7 +169,7 @@ public:
 	ManualResetEvent(const ManualResetEvent&) = delete;
 	ManualResetEvent& operator=(const ManualResetEvent&) = delete;
 
-	HANDLE handle;
+	const HANDLE handle;
 };
 
 //! A Devin session lock the way a running Devin holds it: the whole byte range
@@ -728,6 +737,17 @@ TEST(AgentSessionHistory, LiveClaudeCodeSessionIsReadFromTheRecordOfTheRunningPr
 	WriteFile(record.parent_path() / L"4244.json", ClaudeLiveRecord(4242, kClaudeId, 1000), 1'700'000'000);
 	EXPECT_FALSE(read({ { 4244, 1000 } }).has_value());
 
+	// A size rejection must release the file for a subsequent exclusive open.
+	auto oversized = ClaudeLiveRecord(4242, kClaudeId, 1000);
+	oversized.resize(64u * 1024u + 1u, ' ');
+	WriteFile(record, oversized, 1'700'000'200);
+	EXPECT_FALSE(read({ { 4242, 1000 } }).has_value());
+	{
+		const auto exclusive = cxx::AdoptFileHandle(::CreateFileW(record.c_str(), GENERIC_READ, 0, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+		EXPECT_TRUE(exclusive);
+	}
+
 	// Codex and Pi keep no live record, and an empty root turns a provider off.
 	for (const auto provider : { EAgentSessionProvider::Codex, EAgentSessionProvider::Pi,
 		EAgentSessionProvider::Devin }) {
@@ -771,6 +791,12 @@ TEST(AgentSessionHistory, LiveDevinSessionIsReadFromTheLockTheRunningProcessHold
 	// A pid no lock names, and a process that started after every write.
 	EXPECT_FALSE(read({ { 7000, FileTimeTicks(start) } }).has_value());
 	EXPECT_FALSE(read({ { 5000, FileTimeTicks(start + 1000) } }).has_value());
+
+	// The invalid PID path must release both the file and its mapped view.
+	const auto exclusive = cxx::AdoptFileHandle(::CreateFileW((locks / L"garbled.lock").c_str(), GENERIC_WRITE,
+		0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+	ASSERT_TRUE(exclusive);
+	EXPECT_TRUE(::SetEndOfFile(exclusive.get()));
 }
 
 // #448: at window close one provider that does not return must not discard what
@@ -934,7 +960,10 @@ TEST(AgentSessionDiscovery, RequiredIdentitiesAreReadFirstAndDoNotCountAgainstTh
 
 	const auto ids = [](const std::optional<std::vector<AgentSessionRecord>>& sessions) {
 		std::vector<std::wstring> result;
-		if (sessions) for (const auto& session : *sessions) result.push_back(AgentSessionIdentity(session));
+		if (sessions) {
+		std::ranges::transform(*sessions, std::back_inserter(result),
+			[](const auto& session) { return AgentSessionIdentity(session); });
+	}
 		return result;
 	};
 	AgentSessionDiscoveryLimits limits;

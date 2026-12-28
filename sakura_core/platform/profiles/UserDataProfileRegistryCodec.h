@@ -20,10 +20,24 @@ enum class UserDataProfileRegistryCodecStatus : unsigned char {
 	TooLarge,
 };
 
-struct UserDataProfileRegistryDecodeResult {
-	UserDataProfileRegistryCodecStatus status = UserDataProfileRegistryCodecStatus::Invalid;
-	UserDataProfileRegistrySnapshot snapshot;
-	[[nodiscard]] bool Decoded() const noexcept { return status == UserDataProfileRegistryCodecStatus::Decoded; }
+class UserDataProfileRegistryDecodeResult final {
+public:
+	UserDataProfileRegistryDecodeResult() : UserDataProfileRegistryDecodeResult(UserDataProfileRegistryCodecStatus::Invalid) {}
+	explicit UserDataProfileRegistryDecodeResult(UserDataProfileRegistryCodecStatus status)
+		: UserDataProfileRegistryDecodeResult(status, {}) {}
+	UserDataProfileRegistryDecodeResult(UserDataProfileRegistryCodecStatus status,
+		UserDataProfileRegistrySnapshot snapshot)
+		: m_status(status), m_snapshot(std::move(snapshot)) {}
+
+	[[nodiscard]] UserDataProfileRegistryCodecStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const UserDataProfileRegistrySnapshot& Snapshot() const noexcept { return m_snapshot; }
+
+	[[nodiscard]] bool Decoded() const noexcept { return m_status == UserDataProfileRegistryCodecStatus::Decoded; }
+	[[nodiscard]] UserDataProfileRegistrySnapshot TakeSnapshot() && noexcept { return std::move(m_snapshot); }
+
+private:
+	UserDataProfileRegistryCodecStatus m_status;
+	UserDataProfileRegistrySnapshot m_snapshot;
 };
 
 //! This UTF-8 Base64 format contains only profile metadata, inheritance flags and

@@ -11,6 +11,12 @@ using terminal::TerminalPresetAction;
 using terminal::TerminalPresetKey;
 using terminal::TerminalShortcutPreset;
 
+struct ChordCase final {
+	const std::uint32_t virtualKey{};
+	const bool shift{};
+	const TerminalPresetAction action{};
+};
+
 TerminalPresetKey Key( std::uint32_t virtualKey, bool shift = false, bool control = false, bool alt = false )
 {
 	TerminalPresetKey key;
@@ -53,7 +59,7 @@ TEST(TerminalShortcutPreset, TmuxDoubleQuoteSplitsDownOnBothUsAndJisLayouts)
 
 TEST(TerminalShortcutPreset, TmuxChordTableCoversThePanelActions)
 {
-	const struct { std::uint32_t virtualKey; bool shift; TerminalPresetAction action; } cases[]{
+	constexpr ChordCase cases[]{
 		{ 'C', false, TerminalPresetAction::NewTerminal },
 		{ 'X', false, TerminalPresetAction::ClosePane },
 		{ '7', true, TerminalPresetAction::CloseTerminal },
@@ -89,7 +95,7 @@ TEST(TerminalShortcutPreset, ScreenUsesItsOwnPrefixAndRegionChords)
 	const auto armed = ResolveTerminalPresetKey(TerminalShortcutPreset::Screen, false, Key('A', false, true));
 	ASSERT_TRUE(armed.prefixArmed);
 
-	const struct { std::uint32_t virtualKey; bool shift; TerminalPresetAction action; } cases[]{
+	constexpr ChordCase cases[]{
 		{ VK_OEM_5, true, TerminalPresetAction::SplitRight },
 		{ 'S', true, TerminalPresetAction::SplitDown },
 		{ 'C', false, TerminalPresetAction::NewTerminal },
@@ -156,14 +162,14 @@ TEST(TerminalShortcutPreset, IdentifiersRoundTripAndRejectUnknownValues)
 //! tmux binds swap-pane and break-pane; Screen has no corresponding defaults.
 TEST(TerminalShortcutPreset, TmuxSwapAndBreakChordsDoNotChangeScreen)
 {
-	const struct { std::uint32_t key; TerminalPresetAction action; } cases[]{
-		{ VK_OEM_4, TerminalPresetAction::SwapPanePrevious },
-		{ VK_OEM_6, TerminalPresetAction::SwapPaneNext },
-		{ '1', TerminalPresetAction::BreakPane },
+	constexpr ChordCase cases[]{
+		{ VK_OEM_4, true, TerminalPresetAction::SwapPanePrevious },
+		{ VK_OEM_6, true, TerminalPresetAction::SwapPaneNext },
+		{ '1', true, TerminalPresetAction::BreakPane },
 	};
 	for( const auto& testCase : cases ) {
-		EXPECT_EQ(testCase.action, ResolveTerminalPresetKey(TerminalShortcutPreset::Tmux, true, Key(testCase.key, true)).action);
-		EXPECT_EQ(TerminalPresetAction::None, ResolveTerminalPresetKey(TerminalShortcutPreset::Screen, true, Key(testCase.key, true)).action);
+		EXPECT_EQ(testCase.action, ResolveTerminalPresetKey(TerminalShortcutPreset::Tmux, true, Key(testCase.virtualKey, testCase.shift)).action);
+		EXPECT_EQ(TerminalPresetAction::None, ResolveTerminalPresetKey(TerminalShortcutPreset::Screen, true, Key(testCase.virtualKey, testCase.shift)).action);
 	}
 	const auto digit = ResolveTerminalPresetKey(TerminalShortcutPreset::Tmux, true, Key('1'));
 	EXPECT_EQ(TerminalPresetAction::SelectTerminal, digit.action);

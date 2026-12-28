@@ -7,8 +7,10 @@
 
 #include "workbench/projects/AgentSessionRestore.h"
 #include "workbench/projects/AgentSessionRestoreService.h"
-#include "terminal/window/TerminalAgentPresence.h"
+#include "terminal/presentation/TerminalAgentPresence.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -63,9 +65,10 @@ std::vector<std::wstring> RecordIdentities(const std::vector<LiveAgentSessionSou
 	const std::vector<AgentSessionRecord>& sessions)
 {
 	std::vector<std::wstring> identities;
-	for (auto& claim : RecordLiveAgentSessionsByTab(agents, sessions)) {
-		identities.push_back(std::move(claim.identity));
-	}
+	auto claims = RecordLiveAgentSessionsByTab(agents, sessions);
+	identities.reserve(claims.size());
+	std::ranges::transform(claims, std::back_inserter(identities),
+		[](auto& claim) { return std::move(claim.identity); });
 	return identities;
 }
 
@@ -89,10 +92,10 @@ std::vector<std::wstring> RecordedSessionsOf(const Service& service, const std::
 }
 
 struct StoreScript final {
-	std::deque<ProjectCatalogStoreLoadResult> loads;
-	std::deque<EProjectCatalogStoreSaveStatus> saves;
-	std::vector<std::string> saved;
-	int loadCalls = 0;
+	std::deque<ProjectCatalogStoreLoadResult> loads{};
+	std::deque<EProjectCatalogStoreSaveStatus> saves{};
+	std::vector<std::string> saved{};
+	int loadCalls{};
 };
 
 class ScriptedStore final : public IProjectCatalogStore {

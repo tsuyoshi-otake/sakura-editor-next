@@ -36,13 +36,13 @@ public:
 	using Storage = std::variant<std::monostate, bool, std::int64_t, double, std::wstring, Array, Object>;
 
 	TextMateGrammarValue() = default;
-	TextMateGrammarValue(std::nullptr_t) noexcept : m_value(std::monostate{}) {}
-	TextMateGrammarValue(bool value) : m_value(value) {}
-	TextMateGrammarValue(std::int64_t value) : m_value(value) {}
-	TextMateGrammarValue(double value) : m_value(value) {}
-	TextMateGrammarValue(std::wstring value) : m_value(std::move(value)) {}
-	TextMateGrammarValue(Array value) : m_value(std::move(value)) {}
-	TextMateGrammarValue(Object value) : m_value(std::move(value)) {}
+	explicit TextMateGrammarValue(std::nullptr_t) noexcept : m_value(std::monostate{}) {}
+	explicit TextMateGrammarValue(bool value) : m_value(value) {}
+	explicit TextMateGrammarValue(std::int64_t value) : m_value(value) {}
+	explicit TextMateGrammarValue(double value) : m_value(value) {}
+	explicit TextMateGrammarValue(std::wstring value) : m_value(std::move(value)) {}
+	explicit TextMateGrammarValue(Array value) : m_value(std::move(value)) {}
+	explicit TextMateGrammarValue(Object value) : m_value(std::move(value)) {}
 
 	[[nodiscard]] bool IsNull() const noexcept { return std::holds_alternative<std::monostate>(m_value); }
 	[[nodiscard]] bool IsBool() const noexcept { return std::holds_alternative<bool>(m_value); }

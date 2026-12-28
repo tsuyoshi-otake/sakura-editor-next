@@ -22,7 +22,7 @@ EditorDocumentIdentity ResourceIdentity(const wchar_t* value)
 {
 	auto uri = platform::uri::Uri::Parse(value);
 	EXPECT_TRUE(uri);
-	return { .resource = std::move(*uri.value) };
+	return EditorDocumentIdentity::FromResource(std::move(uri).TakeValue());
 }
 
 EditorSessionInputDescriptor RecoveredInput(std::string inputId = "recovered.input",
@@ -30,7 +30,7 @@ EditorSessionInputDescriptor RecoveredInput(std::string inputId = "recovered.inp
 {
 	return {
 		.inputId = std::move(inputId),
-		.inputTypeId = std::string(CWorkingCopyPersistenceCodec::kTextInputTypeId),
+		.inputTypeId = std::string(kWorkingCopyTextInputTypeId),
 		.workingCopyIdentity = std::move(identity),
 		.stateVersion = 1,
 		.state = "{}",
@@ -59,13 +59,13 @@ TEST(EditorCoreRecoveredInputAdopter, OpensRecoveredInputInactiveIntoAnEmptyPrim
 	const auto snapshot = core.Snapshot();
 	ASSERT_EQ(1U, snapshot.group.inputs.size());
 	EXPECT_EQ(input.inputId, snapshot.group.inputs[0].descriptor.inputId);
-	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.resource);
-	ASSERT_TRUE(identity.resource);
-	EXPECT_EQ(identity.resource->ToString(), snapshot.group.inputs[0].descriptor.documentIdentity.resource->ToString());
+	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.Resource());
+	ASSERT_TRUE(identity.Resource());
+	EXPECT_EQ(identity.Resource()->ToString(), snapshot.group.inputs[0].descriptor.documentIdentity.Resource()->ToString());
 	EXPECT_FALSE(snapshot.group.activeInputId);
 	ASSERT_EQ(1U, snapshot.documents.size());
-	ASSERT_TRUE(snapshot.documents[0].identity.resource);
-	EXPECT_EQ(identity.resource->ToString(), snapshot.documents[0].identity.resource->ToString());
+	ASSERT_TRUE(snapshot.documents[0].identity.Resource());
+	EXPECT_EQ(identity.Resource()->ToString(), snapshot.documents[0].identity.Resource()->ToString());
 	EXPECT_EQ(42U, snapshot.documents[0].documentRevision);
 	EXPECT_TRUE(snapshot.documents[0].dirty);
 }
@@ -91,9 +91,11 @@ TEST(EditorCoreRecoveredInputAdopter, RejectsInvalidRecoveryRequestWithoutMutati
 {
 	EditorCoreService core;
 	EditorCoreRecoveredInputAdopter adopter(core);
-	auto input = RecoveredInput("recovered.input",
-		{ "workbench.editor.text", "file:///C:/workspace/invalid.txt", std::nullopt });
-	input.inputTypeId.clear();
+	const EditorSessionInputDescriptor input{
+		.inputId = "recovered.input", .inputTypeId = {},
+		.workingCopyIdentity = { "workbench.editor.text", "file:///C:/workspace/invalid.txt", std::nullopt },
+		.stateVersion = 1, .state = "{}", .backupGeneration = 7,
+	};
 
 	EXPECT_FALSE(adopter.AdoptInactive(input, ResourceIdentity(L"file:///C:/workspace/invalid.txt"), 1));
 	EXPECT_TRUE(core.Snapshot().group.inputs.empty());
@@ -112,9 +114,9 @@ TEST(EditorCoreRecoveredInputAdopter, MapsNonSuccessCoreResultToFalse)
 	EXPECT_FALSE(adopter.AdoptInactive(input, ResourceIdentity(L"file:///C:/workspace/second.txt"), 2));
 	const auto snapshot = core.Snapshot();
 	ASSERT_EQ(1U, snapshot.group.inputs.size());
-	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.resource);
-	ASSERT_TRUE(firstIdentity.resource);
-	EXPECT_EQ(firstIdentity.resource->ToString(), snapshot.group.inputs[0].descriptor.documentIdentity.resource->ToString());
+	ASSERT_TRUE(snapshot.group.inputs[0].descriptor.documentIdentity.Resource());
+	ASSERT_TRUE(firstIdentity.Resource());
+	EXPECT_EQ(firstIdentity.Resource()->ToString(), snapshot.group.inputs[0].descriptor.documentIdentity.Resource()->ToString());
 	EXPECT_EQ(1U, snapshot.documents[0].documentRevision);
 }
 
@@ -129,6 +131,23 @@ TEST(EditorCoreRecoveredInputAdopter, RejectsPersistenceAndCoreIdentityMismatchO
 	EXPECT_FALSE(adopter.AdoptInactive(input, other, 1));
 	EXPECT_FALSE(adopter.AdoptInactive(input, ResourceIdentity(L"file:///C:/workspace/persisted.txt"), 0));
 	EXPECT_TRUE(core.Snapshot().group.inputs.empty());
+}
+
+TEST(EditorCoreRecoveredInputAdopter, PreservesRemotePathCaseAcrossAdoptionAndRollback)
+{
+	EditorCoreService core;
+	EditorCoreRecoveredInputAdopter adopter(core);
+	const auto upper = ResourceIdentity(L"vscode-remote://ssh-remote+host/A:/work/recovered.txt");
+	const auto lower = ResourceIdentity(L"vscode-remote://ssh-remote+host/a:/work/recovered.txt");
+	const auto input = RecoveredInput("remote.input",
+		{ "workbench.editor.text", "vscode-remote://ssh-remote+host/A:/work/recovered.txt", std::nullopt });
+	EXPECT_FALSE(adopter.AdoptInactive(input, lower, 7));
+	EXPECT_TRUE(core.Snapshot().group.inputs.empty());
+	ASSERT_TRUE(adopter.AdoptInactive(input, upper, 7));
+	EXPECT_FALSE(adopter.RollbackInactive(input, lower, 7));
+	ASSERT_EQ(1U, core.Snapshot().group.inputs.size());
+	EXPECT_TRUE(adopter.RollbackInactive(input, upper, 7));
+	EXPECT_TRUE(core.Snapshot().documents.empty());
 }
 
 TEST(EditorCoreRecoveredInputAdopter, RollsBackOnlyTheExactStillInactiveRecovery)
@@ -151,7 +170,7 @@ TEST(EditorCoreRecoveredInputAdopter, NeverRollsBackAnActivatedRecovery)
 {
 	EditorCoreService core;
 	EditorCoreRecoveredInputAdopter adopter(core);
-	const EditorDocumentIdentity identity{ .opaqueId = "untitled.recovered" };
+	const auto identity = EditorDocumentIdentity::FromOpaque("untitled.recovered");
 	const auto input = RecoveredInput();
 	ASSERT_TRUE(adopter.AdoptInactive(input, identity, 4));
 	const auto beforeShow = core.Snapshot();

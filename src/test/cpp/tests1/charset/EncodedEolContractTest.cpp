@@ -6,6 +6,7 @@
 
 #include "pch.h"
 
+#include <iterator>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -34,9 +35,7 @@ std::vector<Record> ReplayRanges(
 	std::vector<Record> records;
 	for (const auto& range : ranges) {
 		const auto part = ScanRange(scanner, format, extendedEol, data, range.begin, range.end);
-		for (const auto& record : part) {
-			records.push_back(record);
-		}
+		std::ranges::copy(part, std::back_inserter(records));
 	}
 	return records;
 }
@@ -135,9 +134,8 @@ TEST(EncodedEolContract, EverySplitSeedLandsOnALineStartAndReplaysTheSingleScan)
 		const auto single = ScanRange(scanner, c.format, c.extendedEol, data, 0, size);
 		const size_t plannedEnd = scanner.GetNextLineOffset(size);
 		std::set<size_t> lineStarts{0, plannedEnd};
-		for (const auto& record : single) {
-			lineStarts.insert(record.offset + record.width);
-		}
+		std::ranges::transform(single, std::inserter(lineStarts, lineStarts.end()),
+			[](const auto& record) { return record.offset + record.width; });
 		for (size_t seed = 0; seed <= size; ++seed) {
 			SCOPED_TRACE(testing::Message() << "seed=" << seed);
 			const size_t split = scanner.GetNextLineOffset(seed);
@@ -204,9 +202,8 @@ TEST(EncodedEolContract, EofTerminalsOfThePartitionPlannerAreFrozen)
 	const auto cases = LoadCases();
 	ASSERT_FALSE(cases.empty());
 	std::set<std::string> corpusIds;
-	for (const auto& c : cases) {
-		corpusIds.insert(c.id);
-	}
+	std::ranges::transform(cases, std::inserter(corpusIds, corpusIds.end()),
+		[](const auto& entry) { return entry.id; });
 	for (const auto& terminal : kEofTerminals) {
 		EXPECT_TRUE(corpusIds.contains(terminal.id)) << terminal.id;
 	}
@@ -287,9 +284,8 @@ TEST(EncodedEolContract, GeneratedFilesAtThePartitionThresholdReplayTheSingleSca
 
 				// The image exercises every delimiter kind (extended on) or only CR/LF/CRLF (extended off).
 				std::set<EEolType> kinds;
-				for (const auto& record : single) {
-					kinds.insert(record.kind);
-				}
+				std::ranges::transform(single, std::inserter(kinds, kinds.end()),
+					[](const auto& record) { return record.kind; });
 				EXPECT_EQ(extendedEol ? 6u : 3u, kinds.size());
 				// About 230 lines of 4-5 KiB (about 140 delimited records without the extended EOLs); see BuildImage.
 				EXPECT_GT(single.size(), 100u);

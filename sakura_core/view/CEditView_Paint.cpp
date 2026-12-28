@@ -7,7 +7,9 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
 #include <cmath>
+#include <optional>
 #include <vector>
 #include <array>
 #include <limits.h>
@@ -247,10 +249,10 @@ public:
 			}
 		}
 		if( brightest > 0 ) {
-			for( auto& coverage : m_coverage ) {
-				coverage = static_cast<std::uint8_t>((coverage * 255 + brightest / 2)
-					/ brightest);
-			}
+			std::transform(m_coverage.begin(), m_coverage.end(), m_coverage.begin(),
+				[brightest](std::uint8_t coverage) {
+					return static_cast<std::uint8_t>((coverage * 255 + brightest / 2) / brightest);
+				});
 		}
 		ReleaseGdi();
 		return !m_coverage.empty();
@@ -374,22 +376,21 @@ void CEditView_Paint::Call_OnPaint(
 	CMyRect rcRuler(pView->GetTextArea().GetAreaLeft(),0,pView->GetTextArea().GetAreaRight(),pView->GetTextArea().GetAreaTop());
 	CMyRect rcBody(pView->GetTextArea().GetAreaLeft(),pView->GetTextArea().GetAreaTop(),pView->GetTextArea().GetAreaRight(),pView->GetTextArea().GetAreaBottom());
 
-	//領域を作成 -> rc
-	std::vector<CMyRect> rcs;
-	rcs.reserve(3);
-	if(nPaintFlag & PAINT_LINENUMBER)rcs.push_back(rcLineNumber);
-	if(nPaintFlag & PAINT_RULER)rcs.push_back(rcRuler);
-	if(nPaintFlag & PAINT_BODY)rcs.push_back(rcBody);
-	if(rcs.size()==0)return;
+	// 最初に指定された領域を起点とし、未指定の原点を描画範囲に含めない。
+	std::optional<CMyRect> damage;
+	const auto includeRegion = [nPaintFlag, &damage](int flag, const CMyRect& region) {
+		if ((nPaintFlag & flag) == 0) return;
+		damage = damage ? MergeRect(*damage, region) : region;
+	};
+	includeRegion(PAINT_LINENUMBER, rcLineNumber);
+	includeRegion(PAINT_RULER, rcRuler);
+	includeRegion(PAINT_BODY, rcBody);
+	if (!damage) return;
 	pView->MarkRenderDamage(editor::rendering::EEditViewDamage::BaseText);
-	CMyRect rc=rcs[0];
-	int nSize = (int)rcs.size();
-	for(int i=1;i<nSize;i++)
-		rc=MergeRect(rc,rcs[i]);
 
 	//描画
 	PAINTSTRUCT	ps;
-	ps.rcPaint = rc;
+	ps.rcPaint = *damage;
 	HDC hdc = pView->GetDC();
 	pView->OnPaint( hdc, &ps, bUseMemoryDC );
 	pView->ReleaseDC( hdc );
@@ -424,7 +425,7 @@ void CEditView::RedrawAll()
 	GetCaret().ShowCaretPosInfo();
 
 	// 親ウィンドウのタイトルを更新
-	GetEditWnd().UpdateCaption();
+	Frame().UpdateCaption();
 
 	//	Jul. 9, 2005 genta	選択範囲の情報をステータスバーへ表示
 	GetSelectionInfo().PrintSelectionInfoMsg();
@@ -528,7 +529,7 @@ void CEditView::DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg)
 	const STypeConfig& typeConfig = doc.m_cDocType.GetDocumentAttribute();
 
 	CMyRect rcImagePos;
-	switch( typeConfig.m_backImgPos ){
+	switch( typeConfig.Background().Placement() ){
 	case BGIMAGE_TOP_LEFT:
 	case BGIMAGE_BOTTOM_LEFT:
 	case BGIMAGE_CENTER_LEFT:
@@ -545,10 +546,10 @@ void CEditView::DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg)
 		rcImagePos.left = area.GetAreaLeft() + area.GetAreaWidth()/2 - doc.m_nBackImgWidth/2;
 		break;
 	default:
-		assert_warning(0 != typeConfig.m_backImgPos);
+		assert_warning(0 != typeConfig.Background().Placement());
 		break;
 	}
-	switch( typeConfig.m_backImgPos ){
+	switch( typeConfig.Background().Placement() ){
 	case BGIMAGE_TOP_LEFT:
 	case BGIMAGE_TOP_RIGHT:
 	case BGIMAGE_TOP_CENTER:
@@ -565,29 +566,29 @@ void CEditView::DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg)
 		rcImagePos.top  = area.GetAreaTop() + area.GetAreaHeight()/2 - doc.m_nBackImgHeight/2;
 		break;
 	default:
-		assert_warning(0 != typeConfig.m_backImgPos);
+		assert_warning(0 != typeConfig.Background().Placement());
 		break;
 	}
-	rcImagePos.left += typeConfig.m_backImgPosOffset.x;
-	rcImagePos.top  += typeConfig.m_backImgPosOffset.y;
+	rcImagePos.left += typeConfig.Background().Offset().x;
+	rcImagePos.top  += typeConfig.Background().Offset().y;
 	// スクロール時の画面の端を作画するときの位置あたりへ移動
-	if( typeConfig.m_backImgScrollX ){
-		int tile = typeConfig.m_backImgRepeatX ? doc.m_nBackImgWidth : INT_MAX;
+	if( typeConfig.Background().ScrollX() ){
+		int tile = typeConfig.Background().RepeatX() ? doc.m_nBackImgWidth : INT_MAX;
 		Int posX = (area.GetViewLeftCol() % tile) * GetTextMetrics().GetCharPxWidth();
 		rcImagePos.left -= posX % tile;
 	}
-	if( typeConfig.m_backImgScrollY ){
-		int tile = typeConfig.m_backImgRepeatY ? doc.m_nBackImgHeight : INT_MAX;
+	if( typeConfig.Background().ScrollY() ){
+		int tile = typeConfig.Background().RepeatY() ? doc.m_nBackImgHeight : INT_MAX;
 		Int posY = (area.GetViewTopLine() % tile) * GetTextMetrics().GetHankakuDy();
 		rcImagePos.top -= posY % tile;
 	}
-	if( typeConfig.m_backImgRepeatX ){
+	if( typeConfig.Background().RepeatX() ){
 		if( 0 < rcImagePos.left ){
 			// rcImagePos.left = rcImagePos.left - (rcImagePos.left / doc.m_nBackImgWidth + 1) * doc.m_nBackImgWidth;
 			rcImagePos.left = rcImagePos.left % doc.m_nBackImgWidth - doc.m_nBackImgWidth;
 		}
 	}
-	if( typeConfig.m_backImgRepeatY ){
+	if( typeConfig.Background().RepeatY() ){
 		if( 0 < rcImagePos.top ){
 			// rcImagePos.top = rcImagePos.top - (rcImagePos.top / doc.m_nBackImgHeight + 1) * doc.m_nBackImgHeight;
 			rcImagePos.top = rcImagePos.top % doc.m_nBackImgHeight - doc.m_nBackImgHeight;
@@ -606,7 +607,7 @@ void CEditView::DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg)
 	BLENDFUNCTION bf;
 	bf.BlendOp = AC_SRC_OVER;
 	bf.BlendFlags = 0;
-	bf.SourceConstantAlpha = typeConfig.m_backImgOpacity;
+	bf.SourceConstantAlpha = typeConfig.Background().Opacity();
 	bf.AlphaFormat = AC_SRC_ALPHA;
 	for(; rcImagePos.top <= nYEnd; ){
 		for(; rcImagePos.left <= nXEnd; ){
@@ -634,7 +635,7 @@ void CEditView::DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg)
 			}
 			rcImagePos.left  += doc.m_nBackImgWidth;
 			rcImagePos.right += doc.m_nBackImgWidth;
-			if( !typeConfig.m_backImgRepeatX ){
+			if( !typeConfig.Background().RepeatX() ){
 				break;
 			}
 		}
@@ -642,32 +643,28 @@ void CEditView::DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg)
 		rcImagePos.right = rcImagePosOrg.right;
 		rcImagePos.top    += doc.m_nBackImgHeight;
 		rcImagePos.bottom += doc.m_nBackImgHeight;
-		if( !typeConfig.m_backImgRepeatY ){
+		if( !typeConfig.Background().RepeatY() ){
 			break;
 		}
 	}
 	if( rcBltAll.left != INT_MAX ){
 		// 上下左右ななめの隙間を埋める
 		CMyRect rcFill;
-		LONG& x1 = rc.left;
-		LONG& x2 = rcBltAll.left;
-		LONG& x3 = rcBltAll.right;
-		LONG& x4 = rc.right;
-		LONG& y1 = rc.top;
-		LONG& y2 = rcBltAll.top;
-		LONG& y3 = rcBltAll.bottom;
-		LONG& y4 = rc.bottom;
-		if( y1 < y2 ){
-			rcFill.SetLTRB(x1,y1, x4,y2); MyFillRect(hdc, rcFill);
+		if (rc.top < rcBltAll.top) {
+			rcFill.SetLTRB(rc.left, rc.top, rc.right, rcBltAll.top);
+			MyFillRect(hdc, rcFill);
 		}
-		if( x1 < x2 ){
-			rcFill.SetLTRB(x1,y2, x2,y3); MyFillRect(hdc, rcFill);
+		if (rc.left < rcBltAll.left) {
+			rcFill.SetLTRB(rc.left, rcBltAll.top, rcBltAll.left, rcBltAll.bottom);
+			MyFillRect(hdc, rcFill);
 		}
-		if( x3 < x4 ){
-			rcFill.SetLTRB(x3,y2, x4,y3); MyFillRect(hdc, rcFill);
+		if (rcBltAll.right < rc.right) {
+			rcFill.SetLTRB(rcBltAll.right, rcBltAll.top, rc.right, rcBltAll.bottom);
+			MyFillRect(hdc, rcFill);
 		}
-		if( y3 < y4 ){
-			rcFill.SetLTRB(x1,y3, x4,y4); MyFillRect(hdc, rcFill);
+		if (rcBltAll.bottom < rc.bottom) {
+			rcFill.SetLTRB(rc.left, rcBltAll.bottom, rc.right, rc.bottom);
+			MyFillRect(hdc, rcFill);
 		}
 	}
 	::SetBkColor(hdc, colorOld);
@@ -706,9 +703,6 @@ CColor3Setting CEditView::GetColorIndex(
 	const CLayout* pcLayoutLineFirst = pcLayout;
 	CLayoutYInt nLineNumFirst = nLineNum;
 	{
-		// 2002/2/10 aroka CMemory変更
-		pInfo->m_pLineOfLogic = pcLayout->GetDocLineRef()->GetPtr();
-
 		// 論理行の最初のレイアウト情報を取得 -> pcLayoutLineFirst
 		while( 0 != pcLayoutLineFirst->GetLogicOffset() ){
 			pcLayoutLineFirst = pcLayoutLineFirst->GetPrevLayout();
@@ -723,7 +717,7 @@ CColor3Setting CEditView::GetColorIndex(
 		// 2005.11.20 Moca 色が正しくないことがある問題に対処
 		eRet = pcLayoutLineFirst->GetColorTypePrev();	/* 現在の色を指定 */	// 02/12/18 ai
 		colorInfo = pcLayoutLineFirst->GetColorInfo();
-		pInfo->m_nPosInLogic = pcLayoutLineFirst->GetLogicOffset();
+		pInfo->SetPosInLogic(pcLayoutLineFirst->GetLogicOffset());
 
 		//CColorStrategyPool初期化
 		CColorStrategyPool* pool = CColorStrategyPool::getInstance();
@@ -747,44 +741,34 @@ CColor3Setting CEditView::GetColorIndex(
 		//};
 		//pInfo->pDispPos->SetLayoutLineRef(CLayoutInt(TmpVisitor::CalcLayoutIndex(pcLayout)));
 		// 2013.12.11 Moca カレント行の色替えで必要になりました
-		pInfo->m_pDispPos->SetLayoutLineRef(nLineNumFirst);
+		pInfo->Position().SetLayoutLineRef(nLineNumFirst);
 	}
 
 	//文字列参照
 	const CDocLine* pcDocLine = pcLayout->GetDocLineRef();
 	CStringRef cLineStr(pcDocLine->GetPtr(),pcDocLine->GetLengthWithEOL());
 
-	//color strategy
-	CColorStrategyPool* pool = CColorStrategyPool::getInstance();
-	pInfo->m_pStrategy = pool->GetStrategyByColor(eRet);
-	if(pInfo->m_pStrategy){
-		pInfo->m_pStrategy->InitStrategyStatus();
-		pInfo->m_pStrategy->SetStrategyColorInfo(colorInfo);
-	}
+	pInfo->RestoreStrategy(eRet, colorInfo);
 
 	const CLayout* pcLayoutNext = pcLayoutLineFirst->GetNextLayout();
 	CLayoutYInt nLineNumScan = nLineNumFirst;
 	int nPosTo = pcLayout->GetLogicOffset() + t_min(nIndex, (int)pcLayout->GetLengthWithEOL() - 1);
-	while(pInfo->m_nPosInLogic <= nPosTo){
-		if( bPrev && pInfo->m_nPosInLogic == nPosTo )
+	while(pInfo->GetPosInLogic() <= nPosTo){
+		if( bPrev && pInfo->GetPosInLogic() == nPosTo )
 			break;
 
 		//色切替
 		pInfo->CheckChangeColor(cLineStr);
 
 		//1文字進む
-		pInfo->m_nPosInLogic += CNativeW::GetSizeOfChar(
-									cLineStr.GetPtr(),
-									cLineStr.GetLength(),
-									pInfo->m_nPosInLogic
-								);
+		pInfo->AdvanceInLogic(CNativeW::GetSizeOfChar(cLineStr, pInfo->GetPosInLogic()));
 		// Advance only onto a wrap row of this logical line. The next logical
 		// line starts at offset zero, so an offset test alone would count one
 		// row per scanned character and leave the row reference off screen.
 		if( pcLayoutNext && pcLayoutNext->GetLogicOffset() != 0
-			&& pcLayoutNext->GetLogicOffset() <= pInfo->m_nPosInLogic ){
+			&& pcLayoutNext->GetLogicOffset() <= pInfo->GetPosInLogic() ){
 			nLineNumScan++;
-			pInfo->m_pDispPos->SetLayoutLineRef(nLineNumScan);
+			pInfo->Position().SetLayoutLineRef(nLineNumScan);
 			pcLayoutNext = pcLayoutNext->GetNextLayout();
 		}
 	}
@@ -812,13 +796,13 @@ void CEditView::SetCurrentColor( CGraphics& gr, EColorIndexType eColorIndex,  EC
 	int		nColorIdxBg = ToColorInfoArrIndex(eColorIndexBg);
 
 	//実際に色を設定
-	const ColorInfo& info  = m_pTypeData->m_ColorInfoArr[nColorIdx];
-	const ColorInfo& info2 = m_pTypeData->m_ColorInfoArr[nColorIdx2];
-	const ColorInfo& infoBg = m_pTypeData->m_ColorInfoArr[nColorIdxBg];
+	const ColorInfo& info  = m_pTypeData->Syntax().Colors()[nColorIdx];
+	const ColorInfo& info2 = m_pTypeData->Syntax().Colors()[nColorIdx2];
+	const ColorInfo& infoBg = m_pTypeData->Syntax().Colors()[nColorIdxBg];
 	COLORREF fgcolor = GetTextColorByColorInfo2(info, info2);
 	// 2012.11.21 背景色がテキストとおなじなら背景色はカーソル行背景
-	const ColorInfo& info3 = (info2.m_sColorAttr.m_cBACK == m_crBack ? infoBg : info2);
-	COLORREF bkcolor = (nColorIdx == nColorIdx2) ? info3.m_sColorAttr.m_cBACK : GetBackColorByColorInfo2(info, info3);
+	const ColorInfo& info3 = (info2.Colors().Background() == m_crBack ? infoBg : info2);
+	COLORREF bkcolor = (nColorIdx == nColorIdx2) ? info3.Colors().Background() : GetBackColorByColorInfo2(info, info3);
 	const theme::ThemeSyntaxStyle* syntaxStyle = nullptr;
 	if (eColorIndex != COLORIDX_SELECT && eColorIndex2 != COLORIDX_SELECT) {
 		if (const auto* syntaxPalette = theme::CThemeService::ActiveColorThemeSyntaxPalette()) {
@@ -833,43 +817,40 @@ void CEditView::SetCurrentColor( CGraphics& gr, EColorIndexType eColorIndex,  EC
 		// TextMate tokens inherit editor.background. The legacy type palette may
 		// still be dark while a Light workbench theme is active, so establish the
 		// editor canvas before layering projected syntax colors over it.
-		bkcolor = editorPalette->canvas.ToColorRef();
+		bkcolor = editorPalette->Color(theme::ColorRole::Canvas).ToColorRef();
 		if (eColorIndex == COLORIDX_TEXT || eColorIndex2 == COLORIDX_TEXT
 			|| syntaxStyle != nullptr) {
-			fgcolor = editorPalette->primaryText.ToColorRef();
+			fgcolor = editorPalette->Color(theme::ColorRole::PrimaryText).ToColorRef();
 		}
 	}
 	const auto applyThemeColor = [](const std::optional<theme::ThemeColor>& color, COLORREF base) noexcept {
-		if (!color || color->alpha == 0) return base;
-		if (color->alpha == 0xFF) return color->ToColorRef();
-		return MakeColor2(color->ToColorRef(), base, color->alpha);
+		if (!color || color->Alpha() == 0) return base;
+		if (color->Alpha() == 0xFF) return color->ToColorRef();
+		return MakeColor2(color->ToColorRef(), base, color->Alpha());
 	};
 	if (syntaxStyle != nullptr) {
-		bkcolor = applyThemeColor(syntaxStyle->background, bkcolor);
-		fgcolor = applyThemeColor(syntaxStyle->foreground, fgcolor);
+		bkcolor = applyThemeColor(syntaxStyle->Background(), bkcolor);
+		fgcolor = applyThemeColor(syntaxStyle->Foreground(), fgcolor);
 	}
 	if( m_bMiniMap && editorPalette != nullptr ){
-		bkcolor = editorPalette->minimapBackground.ToColorRef();
+		bkcolor = editorPalette->Color(theme::ColorRole::MinimapBackground).ToColorRef();
 		fgcolor = MakeColor2(fgcolor, bkcolor,
-			editorPalette->minimapForegroundOpacity.alpha);
+			editorPalette->Color(theme::ColorRole::MinimapForegroundOpacity).Alpha());
 	}
 	gr.SetTextForeColor(fgcolor);
 	gr.SetTextBackColor(bkcolor);
-	SFONT sFont;
-	sFont.m_sFontAttr = (info.m_sColorAttr.m_cTEXT != info.m_sColorAttr.m_cBACK) ? info.m_sFontAttr : info2.m_sFontAttr;
+	auto attributes = (info.Colors().Text() != info.Colors().Background()) ? info.Font() : info2.Font();
 	if (syntaxStyle != nullptr) {
-		sFont.m_sFontAttr.m_bBoldFont = sFont.m_sFontAttr.m_bBoldFont || syntaxStyle->bold;
-		sFont.m_sFontAttr.m_bUnderLine = sFont.m_sFontAttr.m_bUnderLine || syntaxStyle->underline;
+		attributes = { attributes.Bold() || syntaxStyle->Bold(), attributes.Underline() || syntaxStyle->Underline() };
 	}
-	sFont.m_hFont = GetFontset().ChooseFontHandle( 0, sFont.m_sFontAttr );
-	gr.SetMyFont(sFont);
+	gr.SetMyFont(GetFontset().ChooseFont(0, attributes));
 }
 
 const std::vector<textmate::TextMateToken>* CEditView::GetTextMateTokens(
 	CLogicInt logicalLine)
 {
 	if( logicalLine < 0 || m_pcEditDoc == nullptr ) return nullptr;
-	auto* service = GetEditWnd().GetSenpLanguageService();
+	auto* service = Frame().GetSenpLanguageService();
 	if( service == nullptr ) {
 		m_textMateSession.reset();
 		m_textMateCache.Reset(0);
@@ -878,7 +859,7 @@ const std::vector<textmate::TextMateToken>* CEditView::GetTextMateTokens(
 
 	const std::uint64_t textRevision = m_pcEditDoc->m_cDocLineMgr.GetTextRevision();
 	const std::uint64_t serviceRevision = service->Revision();
-	const std::wstring resourcePath = m_pcEditDoc->m_cDocFile.GetFilePath();
+	const auto identity = m_pcEditDoc->m_cDocType.LanguageResourceIdentity();
 	const std::size_t logicalLineCount = static_cast<std::size_t>(
 		static_cast<int>(m_pcEditDoc->m_cDocLineMgr.GetLineCount()));
 	const auto firstLineText = [this]() -> std::wstring_view {
@@ -889,15 +870,21 @@ const std::vector<textmate::TextMateToken>* CEditView::GetTextMateTokens(
 				static_cast<std::size_t>(first->GetLengthWithoutEOL()));
 	};
 
+	// Match the decoded filename only when selecting a grammar. The URI
+	// identifies the cache entry and never reaches the grammar matcher.
+	const auto createSession = [&]() {
+		return service->CreateSession(m_pcEditDoc->m_cDocType.LanguageFileName(), firstLineText());
+	};
+
 	if( m_textMateServiceRevision != serviceRevision
-		|| m_textMateResourcePath != resourcePath ) {
+		|| m_textMateResourceIdentity != identity ) {
 		// Language service or file identity changed: full session rebuild.
 		m_textMateSession.reset();
 		m_textMateServiceRevision = serviceRevision;
-		m_textMateResourcePath = resourcePath;
+		m_textMateResourceIdentity = identity;
 		m_textMateTextRevision = textRevision;
 		m_textMateCache.Reset(logicalLineCount);
-		m_textMateSession = service->CreateSession(resourcePath, firstLineText());
+		m_textMateSession = createSession();
 	} else if( textRevision != m_textMateTextRevision ) {
 		// Text changed: replay the bounded edit log into the line cache.
 		// A layout-only rewrap does not move the text revision, so it keeps
@@ -924,12 +911,10 @@ const std::vector<textmate::TextMateToken>* CEditView::GetTextMateTokens(
 		// the document was still empty is re-selected once content arrives)
 		// or an uncollectable edit-log gap. Ordinary edits, including line-0
 		// edits, never re-select.
-		bool reselect = !collected;
-		for( const auto& e : edits ) {
-			if( e.full ) { reselect = true; break; }
-		}
+		const bool reselect = !collected || std::any_of(edits.begin(), edits.end(),
+			[](const auto& edit) { return edit.full; });
 		if( reselect ) {
-			auto candidate = service->CreateSession(resourcePath, firstLineText());
+			auto candidate = createSession();
 			const bool keep = candidate != nullptr && m_textMateSession != nullptr
 				&& candidate->LanguageId() == m_textMateSession->LanguageId();
 			if( !keep ) {
@@ -954,8 +939,7 @@ const std::vector<textmate::TextMateToken>* CEditView::GetTextMateTokens(
 		},
 		[this](std::wstring_view text, const textmate::RuleStackHandle& prev,
 			textmate::RuleStackHandle& next) {
-			auto result = m_textMateSession->TokenizeLine(text, prev, next);
-			return std::move(result.tokens);
+			return m_textMateSession->TokenizeLine(text, prev, next);
 		});
 	m_textMateTokenizeBudget -= ensured.tokenized;
 
@@ -994,26 +978,26 @@ void CEditView::ApplyTextMateTokenStyle(SColorStrategyInfo& info,
 	if( underlying >= COLORIDX_SEARCH && underlying <= COLORIDX_SEARCHTAIL ) return;
 	const auto* tokenColors = theme::CThemeService::ActiveColorThemeTokenColors();
 	if( tokenColors == nullptr ) return;
-	const auto style = theme::TextMateScopeColorResolver::Resolve(token->scopes, *tokenColors);
-	if( !style.matched ) return;
+	const auto style = theme::TextMateScopeColorResolver::Resolve(token->Scopes(), *tokenColors);
+	if( !style.Matched() ) return;
 	const auto apply = [](const theme::ThemeColor& color, COLORREF base) noexcept {
-		if( color.alpha == 0 ) return base;
-		return color.alpha == 0xFF ? color.ToColorRef()
-			: MakeColor2(color.ToColorRef(), base, color.alpha);
+		if( color.Alpha() == 0 ) return base;
+		return color.Alpha() == 0xFF ? color.ToColorRef()
+			: MakeColor2(color.ToColorRef(), base, color.Alpha());
 	};
-	if( style.foreground ) {
-		COLORREF foreground = apply(*style.foreground, ::GetTextColor(info.m_gr));
+	if( style.Foreground() ) {
+		COLORREF foreground = apply(*style.Foreground(), ::GetTextColor(info.Graphics()));
 		if( m_bMiniMap ) {
 			if( const auto* editorPalette = theme::CThemeService::ActiveColorThemePalette() ) {
 				foreground = MakeColor2(foreground,
-					editorPalette->minimapBackground.ToColorRef(),
-					editorPalette->minimapForegroundOpacity.alpha);
+					editorPalette->Color(theme::ColorRole::MinimapBackground).ToColorRef(),
+					editorPalette->Color(theme::ColorRole::MinimapForegroundOpacity).Alpha());
 			}
 		}
-		info.m_gr.SetTextForeColor(foreground);
+		info.Graphics().SetTextForeColor(foreground);
 	}
-	if( style.background ) {
-		info.m_gr.SetTextBackColor(apply(*style.background, ::GetBkColor(info.m_gr)));
+	if( style.Background() ) {
+		info.Graphics().SetTextBackColor(apply(*style.Background(), ::GetBkColor(info.Graphics())));
 	}
 }
 
@@ -1053,28 +1037,28 @@ inline COLORREF MakeColor2(COLORREF a, COLORREF b, int alpha)
 
 COLORREF CEditView::GetTextColorByColorInfo2(const ColorInfo& info, const ColorInfo& info2)
 {
-	if( info.m_sColorAttr.m_cTEXT != info.m_sColorAttr.m_cBACK ){
-		return info.m_sColorAttr.m_cTEXT;
+	if( info.Colors().Text() != info.Colors().Background() ){
+		return info.Colors().Text();
 	}
 	// 反転表示
-	if( info.m_sColorAttr.m_cBACK == m_crBack ){
-		return  info2.m_sColorAttr.m_cTEXT ^ 0x00FFFFFF;
+	if( info.Colors().Background() == m_crBack ){
+		return  info2.Colors().Text() ^ 0x00FFFFFF;
 	}
 	int alpha = 255*30/100; // 30%
-	return MakeColor2(info.m_sColorAttr.m_cTEXT, info2.m_sColorAttr.m_cTEXT, alpha);
+	return MakeColor2(info.Colors().Text(), info2.Colors().Text(), alpha);
 }
 
 COLORREF CEditView::GetBackColorByColorInfo2(const ColorInfo& info, const ColorInfo& info2)
 {
-	if( info.m_sColorAttr.m_cTEXT != info.m_sColorAttr.m_cBACK ){
-		return info.m_sColorAttr.m_cBACK;
+	if( info.Colors().Text() != info.Colors().Background() ){
+		return info.Colors().Background();
 	}
 	// 反転表示
-	if( info.m_sColorAttr.m_cBACK == m_crBack ){
-		return  info2.m_sColorAttr.m_cBACK ^ 0x00FFFFFF;
+	if( info.Colors().Background() == m_crBack ){
+		return  info2.Colors().Background() ^ 0x00FFFFFF;
 	}
 	int alpha = 255*30/100; // 30%
-	return MakeColor2(info.m_sColorAttr.m_cBACK, info2.m_sColorAttr.m_cBACK, alpha);
+	return MakeColor2(info.Colors().Background(), info2.Colors().Background(), alpha);
 }
 
 void CEditView::DrawMiniMapFrame(HDC hdc)
@@ -1089,13 +1073,13 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 	CTypeSupport textType(this, COLORIDX_TEXT);
 	const auto* activePalette = theme::CThemeService::ActiveColorThemePalette();
 	const COLORREF background = activePalette != nullptr
-		? activePalette->minimapBackground.ToColorRef() : textType.GetBackColor();
+		? activePalette->Color(theme::ColorRole::MinimapBackground).ToColorRef() : textType.GetBackColor();
 	const auto pixelCount = static_cast<std::size_t>(width)
 		* static_cast<std::size_t>(height);
 	m_miniMapFramePixels.assign(pixelCount, MiniMapDibPixel(background));
-	const bool autoHidden = m_miniMapOptions.autohide == minimap::AutoHide::MouseOver
+	const bool autoHidden = m_miniMapOptions.AutoHideMode() == minimap::AutoHide::MouseOver
 		? !m_bMiniMapMouseOver && !m_bMiniMapMouseDown
-		: m_miniMapOptions.autohide == minimap::AutoHide::Scroll
+		: m_miniMapOptions.AutoHideMode() == minimap::AutoHide::Scroll
 			&& !m_bMiniMapScrollVisible && !m_bMiniMapMouseOver && !m_bMiniMapMouseDown;
 	if( autoHidden ) {
 		PresentMiniMapPixels(hdc, client, m_miniMapFramePixels);
@@ -1117,7 +1101,7 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 	// in bounded paint turns, but keep the already complete overview raster while
 	// catch-up is pending. Once the final logical line is available the readiness
 	// bit below changes and the overview is rebuilt exactly once with token colors.
-	const auto* languageService = GetEditWnd().GetSenpLanguageService();
+	const auto* languageService = Frame().GetSenpLanguageService();
 	const std::uint64_t languageServiceRevision = languageService == nullptr
 		? 0 : languageService->Revision();
 	bool textMateAvailable = false;
@@ -1138,12 +1122,12 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 		styleFingerprint *= 1099511628211ULL;
 	};
 	for( int index = 0; index < COLORIDX_LAST; ++index ) {
-		const auto& color = m_pTypeData->m_ColorInfoArr[index];
-		mixStyle(color.m_sColorAttr.m_cTEXT);
-		mixStyle(color.m_sColorAttr.m_cBACK);
-		mixStyle(color.m_sFontAttr.m_bBoldFont ? 1U : 0U);
+		const auto& color = m_pTypeData->Syntax().Colors()[index];
+		mixStyle(color.Colors().Text());
+		mixStyle(color.Colors().Background());
+		mixStyle(color.Font().Bold() ? 1U : 0U);
 	}
-	const LOGFONT& miniMapFont = m_pcViewFont->GetLogfont();
+	const LOGFONT& miniMapFont = GetFontset().GetLogfont();
 	mixStyle(static_cast<std::uint64_t>(miniMapFont.lfWeight));
 	mixStyle(static_cast<std::uint64_t>(miniMapFont.lfItalic));
 	mixStyle(static_cast<std::uint64_t>(miniMapFont.lfCharSet));
@@ -1156,18 +1140,11 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 	mixStyle(textMateAvailable ? 1U : 0U);
 	mixStyle(textMateReady ? 1U : 0U);
 	const auto layoutGeneration = m_pcEditDoc->m_cLayoutMgr.GetLayoutGeneration();
-	const auto cacheMatches = m_miniMapOverviewCache.valid
-		&& m_miniMapOverviewCache.document == m_pcEditDoc
-		&& m_miniMapOverviewCache.layoutGeneration == layoutGeneration
-		&& m_miniMapOverviewCache.styleFingerprint == styleFingerprint
-		&& m_miniMapOverviewCache.lineCount == lineCount
-		&& m_miniMapOverviewCache.width == width
-		&& m_miniMapOverviewCache.height == height
-		&& m_miniMapOverviewCache.background == background
-		&& minimap::HasSameOverviewRendering(
-			m_miniMapOverviewCache.options, m_miniMapOptions)
-		&& minimap::HasSameOverviewIdentity(
-			m_miniMapOverviewCache.geometry, geometry);
+	const MiniMapRasterKey key{
+		*m_pcEditDoc, layoutGeneration, styleFingerprint, width, background,
+		m_miniMapOptions, geometry
+	};
+	const bool cacheMatches = m_miniMapOverviewCache && m_miniMapOverviewCache->key == key;
 	if( !cacheMatches ) {
 		const bool traceCache = CStartupTrace::IsCollectingStartupDocumentMetrics();
 		LARGE_INTEGER cacheBuildStart{};
@@ -1176,26 +1153,16 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 		}
 		// Build into a local value and publish only after the complete overview is
 		// ready, so paint never observes a partially rebuilt cache.
-		MiniMapOverviewCache next;
-		next.document = m_pcEditDoc;
-		next.layoutGeneration = layoutGeneration;
-		next.styleFingerprint = styleFingerprint;
-		next.lineCount = lineCount;
-		next.width = width;
-		next.height = height;
-		next.background = background;
-		next.options = m_miniMapOptions;
-		next.geometry = geometry;
-		next.pixels.assign(pixelCount, MiniMapDibPixel(background));
+		std::vector<std::uint32_t> raster(pixelCount, MiniMapDibPixel(background));
 		const auto dpi = GetHwnd() == nullptr ? 96U : ::GetDpiForWindow(GetHwnd());
 		const int glyphScale = (std::max)(1,
-			::MulDiv((std::clamp)(m_miniMapOptions.scale, 1, 3), static_cast<int>(dpi), 96));
+			::MulDiv(m_miniMapOptions.Scale(), static_cast<int>(dpi), 96));
 		const int leftPadding = (std::max)(2, ::MulDiv(4, static_cast<int>(dpi), 96));
-		const int maxColumn = (std::clamp)(m_miniMapOptions.maxColumn, 1, 10000);
+		const int maxColumn = m_miniMapOptions.MaxColumn();
 		const int tabSize = (std::max)(1,
 			static_cast<int>(m_pcEditDoc->m_cLayoutMgr.GetTabSpaceKetas()));
 		MiniMapCharAtlas characterAtlas;
-		const bool drawCharacterGlyphs = m_miniMapOptions.renderCharacters
+		const bool drawCharacterGlyphs = m_miniMapOptions.RenderCharacters()
 			&& characterAtlas.Create(hdc, miniMapFont, glyphScale);
 		CGraphics graphics(hdc);
 		std::int64_t visitedLines = 0;
@@ -1221,14 +1188,12 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 
 			DispPos position(1, 1);
 			position.SetLayoutLineRef(CLayoutInt(static_cast<int>(sourceLine)));
-			SColorStrategyInfo colorInfo(hdc);
-			colorInfo.m_pcView = this;
-			colorInfo.m_pDispPos = &position;
+			SColorStrategyInfo colorInfo(*this, position, hdc);
 			CColor3Setting currentColor = GetColorIndex(layout,
 				CLayoutYInt(static_cast<int>(sourceLine)), 0, &colorInfo, true);
-			colorInfo.m_nPosInLogic = layout->GetLogicOffset();
-			SetCurrentColor(graphics, currentColor.eColorIndex2,
-				currentColor.eColorIndex2, COLORIDX_TEXT);
+			colorInfo.SetPosInLogic(layout->GetLogicOffset());
+			SetCurrentColor(graphics, currentColor.WithoutSelection(),
+				currentColor.WithoutSelection(), COLORIDX_TEXT);
 			COLORREF characterColor = ::GetTextColor(hdc);
 			int visualColumn = (std::max)(0, static_cast<int>(layout->GetIndent()));
 
@@ -1244,31 +1209,31 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 				if( textMateTokens == nullptr || offset < 0 ) return nullptr;
 				const auto tokenPosition = static_cast<std::size_t>(offset);
 				while( textMateIndex < textMateTokens->size()
-					&& (*textMateTokens)[textMateIndex].utf16End <= tokenPosition ) {
+					&& (*textMateTokens)[textMateIndex].Utf16End() <= tokenPosition ) {
 					++textMateIndex;
 				}
 				if( textMateIndex >= textMateTokens->size() ) return nullptr;
 				const auto& token = (*textMateTokens)[textMateIndex];
-				return token.utf16Start <= tokenPosition && tokenPosition < token.utf16End
+				return token.Contains(tokenPosition)
 					? &token : nullptr;
 			};
 			const textmate::TextMateToken* activeTextMateToken = tokenAt(begin);
 			ApplyTextMateTokenStyle(colorInfo, activeTextMateToken);
 			characterColor = ::GetTextColor(hdc);
 			for( int offset = begin; offset < end && visualColumn < maxColumn; ) {
-				colorInfo.m_nPosInLogic = CLogicInt(offset);
+				colorInfo.SetPosInLogic(CLogicInt(offset));
 				const textmate::TextMateToken* nextTextMateToken = tokenAt(offset);
 				if( nextTextMateToken != activeTextMateToken ) {
-					SetCurrentColor(graphics, currentColor.eColorIndex2,
-						currentColor.eColorIndex2, COLORIDX_TEXT);
+					SetCurrentColor(graphics, currentColor.WithoutSelection(),
+						currentColor.WithoutSelection(), COLORIDX_TEXT);
 					activeTextMateToken = nextTextMateToken;
 					ApplyTextMateTokenStyle(colorInfo, activeTextMateToken);
 					characterColor = ::GetTextColor(hdc);
 				}
 				if( colorInfo.CheckChangeColor(CStringRef(lineText, logicalLength)) ) {
 					colorInfo.DoChangeColor(&currentColor);
-					SetCurrentColor(graphics, currentColor.eColorIndex2,
-						currentColor.eColorIndex2, COLORIDX_TEXT);
+					SetCurrentColor(graphics, currentColor.WithoutSelection(),
+						currentColor.WithoutSelection(), COLORIDX_TEXT);
 					ApplyTextMateTokenStyle(colorInfo, activeTextMateToken);
 					characterColor = ::GetTextColor(hdc);
 				}
@@ -1288,13 +1253,13 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 					const int glyphRight = glyphLeft + glyphAdvance;
 					if( glyphLeft >= width ) break;
 					if( drawCharacterGlyphs && !whitespace ) {
-						(void)characterAtlas.Paint(next.pixels, width, height,
+						(void)characterAtlas.Paint(raster, width, height,
 							glyphLeft, lineTop, lineBottom - lineTop,
 							character, characterColor);
 					} else if( !whitespace && glyphRight > glyphLeft ) {
 						// If the character DIB cannot be created, fail visibly as the
 						// same block renderer used by renderCharacters=false.
-						PaintMiniMapBlock(next.pixels, width, height,
+						PaintMiniMapBlock(raster, width, height,
 							glyphLeft, lineTop, characterColumns, glyphScale,
 							lineBottom - lineTop, characterColor);
 					}
@@ -1304,8 +1269,7 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 			}
 		}
 
-		next.valid = true;
-		m_miniMapOverviewCache = std::move(next);
+		m_miniMapOverviewCache.emplace(key, std::move(raster));
 		if (traceCache) {
 			LARGE_INTEGER cacheBuildEnd{};
 			::QueryPerformanceCounter(&cacheBuildEnd);
@@ -1315,11 +1279,10 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 	} else {
 		CStartupTrace::AccumulateStartupMiniMapCacheLookup(true);
 	}
-	if( m_miniMapOverviewCache.pixels.size()
-		== static_cast<std::size_t>(width) * static_cast<std::size_t>(height) ) {
-		m_miniMapFramePixels = m_miniMapOverviewCache.pixels;
+	if( m_miniMapOverviewCache && m_miniMapOverviewCache->pixels.size() == pixelCount ) {
+		m_miniMapFramePixels = m_miniMapOverviewCache->pixels;
 	}
-	const bool sliderVisible = m_miniMapOptions.showSlider == minimap::ShowSlider::Always
+	const bool sliderVisible = m_miniMapOptions.SliderVisibility() == minimap::ShowSlider::Always
 		|| m_bMiniMapMouseOver || m_bMiniMapMouseDown;
 	if( sliderVisible ) {
 		const auto band = geometry.viewport;
@@ -1334,12 +1297,12 @@ void CEditView::DrawMiniMapFrame(HDC hdc)
 		BYTE sliderAlpha = m_bMiniMapMouseDown ? 72 : m_bMiniMapMouseOver ? 48 : 32;
 		if( const auto* palette = theme::CThemeService::ActiveColorThemePalette() ) {
 			const auto& source = m_bMiniMapMouseDown
-				? palette->minimapSliderActiveBackground
+				? palette->Color(theme::ColorRole::MinimapSliderActiveBackground)
 				: m_bMiniMapMouseOver
-					? palette->minimapSliderHoverBackground
-					: palette->minimapSliderBackground;
+					? palette->Color(theme::ColorRole::MinimapSliderHoverBackground)
+					: palette->Color(theme::ColorRole::MinimapSliderBackground);
 			sliderColor = source.ToColorRef();
-			sliderAlpha = source.alpha;
+			sliderAlpha = source.Alpha();
 		}
 		BlendMiniMapRectangle(m_miniMapFramePixels, width, height,
 			viewport, sliderColor, sliderAlpha);
@@ -1355,7 +1318,7 @@ void CEditView::SetMiniMapOptions(const minimap::Options& options)
 	const bool overviewChanged = !minimap::HasSameOverviewRendering(
 		m_miniMapOptions, options);
 	m_miniMapOptions = options;
-	if( overviewChanged ) m_miniMapOverviewCache = {};
+	if( overviewChanged ) m_miniMapOverviewCache.reset();
 	if( GetHwnd() != nullptr ) {
 		::InvalidateRect(GetHwnd(), nullptr, FALSE);
 	}
@@ -1375,17 +1338,16 @@ minimap::Layout CEditView::CalculateMiniMapLayout() const noexcept
 	if( !m_bMiniMap || GetHwnd() == nullptr || m_pcEditDoc == nullptr ) return {};
 	RECT client{};
 	if( !::GetClientRect(GetHwnd(), &client) ) return {};
-	const CEditView& activeView = GetEditWnd().GetActiveView();
-	auto effectiveOptions = m_miniMapOptions;
+	const CEditView& activeView = Frame().GetActiveView();
 	const auto dpi = ::GetDpiForWindow(GetHwnd());
-	effectiveOptions.scale = (std::max)(1,
-		::MulDiv((std::clamp)(effectiveOptions.scale, 1, 3), static_cast<int>(dpi), 96));
-	return minimap::CalculateLayout(effectiveOptions, {
+	const int deviceScale = (std::max)(1, ::MulDiv(m_miniMapOptions.Scale(), static_cast<int>(dpi), 96));
+	return minimap::CalculateLayout(m_miniMapOptions, {
 		.lineCount = static_cast<std::int64_t>(m_pcEditDoc->m_cLayoutMgr.GetLineCount()),
 		.editorTopLine = static_cast<std::int64_t>(activeView.GetTextArea().GetViewTopLine()),
 		.editorVisibleLines = static_cast<std::int64_t>((std::max)(CLayoutInt(1),
 			activeView.GetTextArea().GetBottomLine() - activeView.GetTextArea().GetViewTopLine())),
 		.height = client.bottom - client.top,
+		.deviceScale = deviceScale,
 	});
 }
 
@@ -1429,7 +1391,7 @@ void CEditView::FillAlphaOverlay(
 
 void CEditView::OnPaint( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp )
 {
-	if (GetEditWnd().m_pPrintPreview) {
+	if (Frame().m_pPrintPreview) {
 		return;
 	}
 	RequestGdiFrame();
@@ -1439,7 +1401,7 @@ void CEditView::OnPaint( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp 
 	m_textMateTokenizeBudget = 128;
 	if( m_bMiniMap ){
 		const bool measureStartupPaint = CStartupTrace::IsEnabled()
-			&& GetEditWnd().IsStartupDrawCommitting();
+			&& Frame().IsStartupDrawCommitting();
 		LARGE_INTEGER begin{};
 		if (measureStartupPaint) {
 			::QueryPerformanceCounter(&begin);
@@ -1448,15 +1410,12 @@ void CEditView::OnPaint( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp 
 		if (measureStartupPaint) {
 			LARGE_INTEGER end{};
 			::QueryPerformanceCounter(&end);
-			GetEditWnd().RecordStartupMiniMapPaint(end.QuadPart - begin.QuadPart);
+			Frame().RecordStartupMiniMapPaint(end.QuadPart - begin.QuadPart);
 		}
 		CaptureNativeSurface(_hdc, pPs->rcPaint);
 		return;
 	}
-	bool bChangeFont = false;
-	if( bChangeFont ){
-		SelectCharWidthCache( CWM_FONT_MINIMAP, CWM_CACHE_LOCAL );
-	}
+	// DrawMiniMapFrame above owns minimap rendering. Text uses the editor cache throughout.
 	const bool traceFirstContentPaint = m_nMyIndex == 0 && CStartupTrace::IsAwaitingFirstContentPaint();
 	if (traceFirstContentPaint) {
 		CStartupTrace::Mark(CStartupTrace::Event::FirstContentPaintBegin);
@@ -1467,11 +1426,8 @@ void CEditView::OnPaint( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp 
 		CStartupTrace::Mark(CStartupTrace::Event::FirstContentPaintEnd, contentPainted ? 1 : 0);
 		CStartupTrace::FlushFirstContentPaintMetrics();
 	}
-	if( bChangeFont ){
-		SelectCharWidthCache( CWM_FONT_EDIT, GetEditWnd().GetLogfontCacheMode() );
-	}
 	if (contentPainted && m_nMyIndex == 0) {
-		GetEditWnd().RecordFirstStartupContentPaint();
+		Frame().RecordFirstStartupContentPaint();
 	}
 }
 
@@ -1487,7 +1443,6 @@ void CEditView::OnPaint( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp 
 bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp )
 {
 //	MY_RUNNINGTIMER( cRunningTimer, "CEditView::OnPaint" );
-	CGraphics gr(_hdc);
 
 	// 2004.01.28 Moca デスクトップに作画しないように
 	if( nullptr == GetHwnd() || nullptr == _hdc )return false;
@@ -1509,7 +1464,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 	if( bDrawFromComptibleBmp
 		&& m_hdcCompatDC && m_hbmpCompatBMP ){
 		::BitBlt(
-			gr,
+			_hdc,
 			pPs->rcPaint.left,
 			pPs->rcPaint.top,
 			pPs->rcPaint.right - pPs->rcPaint.left,
@@ -1519,9 +1474,9 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 			pPs->rcPaint.top,
 			SRCCOPY
 		);
-		if ( GetEditWnd().GetActivePane() == m_nMyIndex ){
+		if ( Frame().GetActivePane() == m_nMyIndex ){
 			/* アクティブペインは、アンダーライン描画 */
-			GetCaret().m_cUnderLine.CaretUnderLineON( true, false );
+			GetCaret().DrawHighlight(false);
 		}
 		return false;
 	}
@@ -1540,7 +1495,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 
 	// キャレットを隠す
 	bool bCaretShowFlag_Old = GetCaret().GetCaretShowFlag();	// 2008.06.09 ryoji
-	GetCaret().HideCaret_( this->GetHwnd() ); // 2002/07/22 novice
+	GetCaret().HideNativeCaret(); // 2002/07/22 novice
 
 	RECT			rc;
 	int				nLineHeight = GetTextMetrics().GetHankakuDy();
@@ -1551,25 +1506,20 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 
 //@@@ 2001.11.17 add start MIK
 	//変更があればタイプ設定を行う。
-	if( m_pTypeData->m_bUseRegexKeyword || m_cRegexKeyword->m_bUseRegexKeyword ) //OFFなのに前回のデータが残ってる
-	{
-		//タイプ別設定をする。設定済みかどうかは呼び先でチェックする。
-		m_cRegexKeyword->RegexKeySetTypes(m_pTypeData);
-	}
+	m_cRegexKeyword->RegexKeySetTypes(m_pTypeData);
 //@@@ 2001.11.17 add end MIK
 
 	bool bTransText = IsBkBitmap();
 	// メモリＤＣを利用した再描画の場合は描画先のＤＣを切り替える
-	HDC hdcOld = nullptr;
 	// 2007.09.09 Moca bUseMemoryDCを有効化。
 	// bUseMemoryDC = FALSE;
-	BOOL bUseMemoryDC = (m_hdcCompatDC != nullptr);
-	assert_warning(gr != m_hdcCompatDC);
+	const bool bUseMemoryDC = m_hdcCompatDC != nullptr;
+	assert_warning(_hdc != m_hdcCompatDC);
+	// Select the drawing target once. The original DC remains the destination
+	// of the final blit and never owns the back buffer's drawing state.
+	CGraphics gr(bUseMemoryDC ? m_hdcCompatDC : _hdc);
 	bool bClipping = false;
-	if( bUseMemoryDC ){
-		hdcOld = gr;
-		gr = m_hdcCompatDC;
-	}else{
+	if (!bUseMemoryDC) {
 		if( bTransText || pPs->rcPaint.bottom - pPs->rcPaint.top <= 2 || pPs->rcPaint.right - pPs->rcPaint.left <= 2 ){
 			// 透過処理の場合フォントの輪郭が重ね塗りになるため自分でクリッピング領域を設定
 			// 2以下はたぶんアンダーライン・カーソル行縦線の作画
@@ -1577,15 +1527,13 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 			gr.SetClipping(pPs->rcPaint);
 			bClipping = true;
 		}
-	}
 
-	/* 03/02/18 対括弧の強調表示(消去) ai */
-	if( !bUseMemoryDC ){
+		/* 03/02/18 対括弧の強調表示(消去) ai */
 		// MemoryDCだとスクロール時に先に括弧だけ表示されて不自然なので後でやる。
 		DrawBracketPair( false );
 	}
 
-	CEditView& cActiveView = GetEditWnd().GetActiveView();
+	CEditView& cActiveView = Frame().GetActiveView();
 	m_nPageViewTop = cActiveView.GetTextArea().GetViewTopLine();
 	m_nPageViewBottom = cActiveView.GetTextArea().GetBottomLine();
 
@@ -1615,13 +1563,13 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 	//	From Here Sep. 7, 2001 genta
 	//	Sep. 23, 2002 genta 行番号非表示でも行番号色の帯があるので隙間を埋める
 	if( GetTextArea().GetTopYohaku() ){
-		if( bTransText && m_pTypeData->m_ColorInfoArr[COLORIDX_GYOU].m_sColorAttr.m_cBACK == cTextType.GetBackColor() ){
+		if( bTransText && m_pTypeData->Syntax().Colors()[COLORIDX_GYOU].Colors().Background() == cTextType.GetBackColor() ){
 		}else{
 			rc.left   = 0;
 			rc.top    = GetTextArea().GetRulerHeight();
 			rc.right  = GetTextArea().GetLineNumberWidth(); //	Sep. 23 ,2002 genta 余白はテキスト色のまま残す
 			rc.bottom = GetTextArea().GetAreaTop();
-			gr.SetTextBackColor(m_pTypeData->m_ColorInfoArr[COLORIDX_GYOU].m_sColorAttr.m_cBACK);
+			gr.SetTextBackColor(m_pTypeData->Syntax().Colors()[COLORIDX_GYOU].Colors().Background());
 			gr.FillMyRectTextBackColor(rc);
 		}
 	}
@@ -1694,13 +1642,13 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 	/* アクティブペインは、アンダーライン描画 */
-	const bool bDrawUnderLine = GetEditWnd().GetActivePane() == m_nMyIndex;
+	const bool bDrawUnderLine = Frame().GetActivePane() == m_nMyIndex;
 	// カーソル行アンダーライン描画を行描画ループ内で行うかどうか
 	const bool bDrawUnderLineWithoutDelay =
 		bDrawUnderLine
 		&& !bUseMemoryDC  // メモリDCを利用しない場合はアンダーライン描画を行描画の直後に行う事でちらつきを抑える
-		&& !m_pTypeData->m_ColorInfoArr[COLORIDX_CURSORVLINE].m_bDisp  // カーソル行より下にあるカーソル位置縦線が消えてしまうので、非表示設定でのみ行う
-		&& m_pTypeData->m_nLineSpace > 0  // 行間を0以下にすると、カーソル行アンダーラインの位置が一つ下の行に含まれるようになるため、レンダリングの対象行が変わるので、行間が0より大きい場合のみ行う
+		&& !m_pTypeData->Syntax().Colors()[COLORIDX_CURSORVLINE].Visible()  // カーソル行より下にあるカーソル位置縦線が消えてしまうので、非表示設定でのみ行う
+		&& m_pTypeData->Layout().LineSpace() > 0  // 行間を0以下にすると、カーソル行アンダーラインの位置が一つ下の行に含まれるようになるため、レンダリングの対象行が変わるので、行間が0より大きい場合のみ行う
 		;
 
 	//必要な行を描画する	// 2009.03.26 ryoji 行番号のみ描画を通常の行描画と分離（効率化）
@@ -1727,10 +1675,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 		}
 	}else{
 		auto caretY = GetCaret().GetCaretLayoutPos().GetY2();
-		SColorStrategyInfo sInfo(gr);
-		sInfo.m_pDispPos = &sPos;
-		sInfo.m_pcView = this;
-		sInfo.m_collectStartupPaintMetrics = traceFirstContentWork;
+		SColorStrategyInfo sInfo(*this, sPos, gr, traceFirstContentWork);
 		while(sPos.GetLayoutLineRef() <= nLayoutLineTo)
 		{
 			if( m_pRenderState && m_pRenderState->HasPaintContinuation() ){
@@ -1761,7 +1706,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 
 			if(bDispResult){
 				// EOF再描画対応
-				nLayoutLineTo++;
+				++nLayoutLineTo;
 				int nBackImageTop = pPs->rcPaint.bottom;
 				pPs->rcPaint.bottom += nLineHeight;
 				if(bClipping){
@@ -1782,7 +1727,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 				break;
 			}
 			if (bDrawUnderLineWithoutDelay && nCurrLine == caretY) {
-				GetCaret().m_cUnderLine.CaretUnderLineON(true, false);
+				GetCaret().DrawHighlight(false);
 			}
 		}
 	}
@@ -1811,7 +1756,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 		DrawBracketPair( false );
 
 		::BitBlt(
-			hdcOld,
+			_hdc,
 			pPs->rcPaint.left,
 			pPs->rcPaint.top,
 			pPs->rcPaint.right - pPs->rcPaint.left,
@@ -1827,7 +1772,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 	//     アンダーライン描画をメモリDCからのコピー前処理から後に移動
 	if ( bDrawUnderLine && !bDrawUnderLineWithoutDelay ){
 		/* アクティブペインは、アンダーライン描画 */
-		GetCaret().m_cUnderLine.CaretUnderLineON( true, false );
+		GetCaret().DrawHighlight(false);
 	}
 	// To Here 2007.09.09 Moca
 
@@ -1836,7 +1781,7 @@ bool CEditView::OnPaint2( HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp
 
 	/* キャレットを現在位置に表示します */
 	if( bCaretShowFlag_Old )	// 2008.06.09 ryoji
-		GetCaret().ShowCaret_( this->GetHwnd() ); // 2002/07/22 novice
+		GetCaret().ShowNativeCaret(); // 2002/07/22 novice
 	if (traceFirstContentWork) {
 		CStartupTrace::Mark(CStartupTrace::Event::FirstContentPaintFinishEnd);
 	}
@@ -1881,20 +1826,17 @@ bool CEditView::DrawLogicLine(
 	pool->NotifyOnStartScanLogic();
 	bool bSkipBeforeLayout = pool->IsSkipBeforeLayout();
 
-	//DispPosを保存しておく
-	pInfo->m_sDispPosBegin = *pInfo->m_pDispPos;
-	// A resumed row already carries its saved draw column, but the selection
-	// highlight measures from column zero.
-	pInfo->m_sDispPosBegin.ResetDrawCol();
+	auto& drawPos = pInfo->Position();
+	pInfo->SaveLineStart();
 	const auto paintCursor = m_pRenderState
 		? m_pRenderState->PaintCursor()
 		: std::optional<editor::rendering::EditViewPaintCursor>{};
 	const auto currentLayoutLine = static_cast<std::int64_t>(
-		pInfo->m_pDispPos->GetLayoutLineRef());
+		drawPos.GetLayoutLineRef());
 	const bool resumePaintLine = paintCursor
 		&& paintCursor->layoutLine == currentLayoutLine;
 	if( m_pRenderState && m_pRenderState->PaintQuantumRemaining() == 0 ){
-		const CLayout* pcLayout = pInfo->m_pDispPos->GetLayoutRef();
+		const CLayout* pcLayout = pInfo->GetLayout();
 		m_pRenderState->SavePaintCursor(
 			currentLayoutLine,
 			pcLayout ? static_cast<std::int64_t>(pcLayout->GetLogicOffset()) : 0,
@@ -1903,14 +1845,14 @@ bool CEditView::DrawLogicLine(
 	}
 
 	//処理する文字位置
-	pInfo->m_nPosInLogic = CLogicInt(0); //☆開始
+	pInfo->SetPosInLogic(CLogicInt(0)); //☆開始
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//          論理行データの取得 -> pLine, pLineLen              //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	// 前行の最終設定色
 	{
-		const CLayout* pcLayout = pInfo->m_pDispPos->GetLayoutRef();
+		const CLayout* pcLayout = pInfo->GetLayout();
 		if( bSkipBeforeLayout ){
 			EColorIndexType eRet = COLORIDX_TEXT;
 			const CLayoutColorInfo* colorInfo = nullptr;
@@ -1918,47 +1860,43 @@ bool CEditView::DrawLogicLine(
 				eRet = pcLayout->GetColorTypePrev(); // COLORIDX_TEXTのはず
 				colorInfo = pcLayout->GetColorInfo();
 			}
-			pInfo->m_pStrategy = pool->GetStrategyByColor(eRet);
-			if( pInfo->m_pStrategy ){
-				pInfo->m_pStrategy->InitStrategyStatus();
-				pInfo->m_pStrategy->SetStrategyColorInfo(colorInfo);
-			}
+			pInfo->RestoreStrategy(eRet, colorInfo);
 		}else{
 		const int resumeOffset = resumePaintLine && paintCursor && pcLayout
 			? static_cast<int>(paintCursor->logicOffset
 				- static_cast<std::int64_t>(pcLayout->GetLogicOffset()))
 			: 0;
 		CColor3Setting cColor = GetColorIndex(
-			pcLayout, pInfo->m_pDispPos->GetLayoutLineRef(), resumeOffset, pInfo, true);
+			pcLayout, drawPos.GetLayoutLineRef(), resumeOffset, pInfo, true);
 		if( resumePaintLine ){
 			// GetColorIndex reconstructs syntax state from the logical-line start;
 			// restore the exact UTF-16 cursor after that scan.
-			pInfo->m_nPosInLogic = CLogicInt(paintCursor->logicOffset);
+			pInfo->SetPosInLogic(CLogicInt(paintCursor->logicOffset));
 		}
-		SetCurrentColor(pInfo->m_gr, cColor.eColorIndex, cColor.eColorIndex2, cColor.eColorIndexBg);
+		SetCurrentColor(pInfo->Graphics(), cColor.Foreground(), cColor.WithoutSelection(), cColor.Background());
 		}
 	}
 
 	//開始ロジック位置を算出
 	{
-		const CLayout* pcLayout = pInfo->m_pDispPos->GetLayoutRef();
+		const CLayout* pcLayout = pInfo->GetLayout();
 		// GetColorIndex scans from the logical-line start to reconstruct syntax
 		// state.  A resumed paint must retain the exact UTF-16 position saved by
 		// the previous quantum instead of restarting at this layout row.
 		if( resumePaintLine && paintCursor ){
-			pInfo->m_nPosInLogic = CLogicInt(paintCursor->logicOffset);
+			pInfo->SetPosInLogic(CLogicInt(paintCursor->logicOffset));
 		}else{
-			pInfo->m_nPosInLogic = pcLayout?pcLayout->GetLogicOffset():CLogicInt(0);
+			pInfo->SetPosInLogic(pcLayout?pcLayout->GetLogicOffset():CLogicInt(0));
 		}
 	}
 
 	for (;;) {
 		//対象行が描画範囲外だったら終了
-		if( GetTextArea().GetBottomLine() < pInfo->m_pDispPos->GetLayoutLineRef() ){
-			pInfo->m_pDispPos->SetLayoutLineRef(nLineTo + CLayoutInt(1));
+		if( GetTextArea().GetBottomLine() < drawPos.GetLayoutLineRef() ){
+			drawPos.SetLayoutLineRef(nLineTo + CLayoutInt(1));
 			break;
 		}
-		if( nLineTo < pInfo->m_pDispPos->GetLayoutLineRef() ){
+		if( nLineTo < drawPos.GetLayoutLineRef() ){
 			break;
 		}
 
@@ -1971,17 +1909,17 @@ bool CEditView::DrawLogicLine(
 		}
 
 		//行を進める
-		CLogicInt nOldLogicLineNo = CLayout::GetLogicLineNo_Safe(pInfo->m_pDispPos->GetLayoutRef());
-		pInfo->m_pDispPos->ForwardDrawLine(1);		//描画Y座標＋＋
-		pInfo->m_pDispPos->ForwardLayoutLineRef(1);	//レイアウト行＋＋
+		CLogicInt nOldLogicLineNo = CLayout::GetLogicLineNo_Safe(pInfo->GetLayout());
+		drawPos.ForwardDrawLine(1);		//描画Y座標＋＋
+		drawPos.ForwardLayoutLineRef(1);	//レイアウト行＋＋
 
 		// ロジック行を描画し終わったら抜ける
-		if(CLayout::GetLogicLineNo_Safe(pInfo->m_pDispPos->GetLayoutRef()) != nOldLogicLineNo){
+		if(CLayout::GetLogicLineNo_Safe(pInfo->GetLayout()) != nOldLogicLineNo){
 			break;
 		}
 
 		// nLineToを超えたら抜ける
-		if(pInfo->m_pDispPos->GetLayoutLineRef() >= nLineTo + CLayoutInt(1)){
+		if(drawPos.GetLayoutLineRef() >= nLineTo + CLayoutInt(1)){
 			break;
 		}
 	}
@@ -1998,47 +1936,37 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	bool bDispEOF = false;
 	CTypeSupport cTextType(this,COLORIDX_TEXT);
 
-	const CLayout* pcLayout = pInfo->m_pDispPos->GetLayoutRef(); //m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY( pInfo->pDispPos->GetLayoutLineRef() );
+	auto& drawPos = pInfo->Position();
+	auto& graphics = pInfo->Graphics();
+	const CLayout* pcLayout = pInfo->GetLayout();
 	const auto paintCursor = m_pRenderState
 		? m_pRenderState->PaintCursor()
 		: std::optional<editor::rendering::EditViewPaintCursor>{};
 	const auto currentLayoutLine = static_cast<std::int64_t>(
-		pInfo->m_pDispPos->GetLayoutLineRef());
+		drawPos.GetLayoutLineRef());
 	const bool resumePaintLine = paintCursor
 		&& paintCursor->layoutLine == currentLayoutLine;
-
-	// レイアウト情報
-	if( pcLayout ){
-		pInfo->m_pLineOfLogic = pcLayout->GetDocLineRef()->GetPtr();
-	}
-	else{
-		pInfo->m_pLineOfLogic = nullptr;
-	}
 
 	//文字列参照
 	const CDocLine* pcDocLine = pInfo->GetDocLine();
 	CStringRef cLineStr = CDocLine::GetStringRefWithEOL_Safe(pcDocLine);
 
 	// 描画範囲外の場合は色切替だけで抜ける
-	if(pInfo->m_pDispPos->GetDrawPos().y < GetTextArea().GetAreaTop()){
+	if(drawPos.GetDrawPos().y < GetTextArea().GetAreaTop()){
 		if(pcLayout){
 			bool bChange = false;
 			int nPosTo = pcLayout->GetLogicOffset() + pcLayout->GetLengthWithEOL();
 			CColor3Setting cColor;
-			while(pInfo->m_nPosInLogic < nPosTo){
+			while(pInfo->GetPosInLogic() < nPosTo){
 				//色切替
 				bChange |= pInfo->CheckChangeColor(cLineStr);
 
 				//1文字進む
-				pInfo->m_nPosInLogic += CNativeW::GetSizeOfChar(
-											cLineStr.GetPtr(),
-											cLineStr.GetLength(),
-											pInfo->m_nPosInLogic
-										);
+				pInfo->AdvanceInLogic(CNativeW::GetSizeOfChar(cLineStr, pInfo->GetPosInLogic()));
 			}
 			if( bChange ){
 				pInfo->DoChangeColor(&cColor);
-				SetCurrentColor(pInfo->m_gr, cColor.eColorIndex, cColor.eColorIndex2, cColor.eColorIndexBg);
+				SetCurrentColor(graphics, cColor.Foreground(), cColor.WithoutSelection(), cColor.Background());
 			}
 		}
 		return false;
@@ -2048,12 +1976,15 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	int nLineHeight = GetTextMetrics().GetHankakuDy();  //行の縦幅？
 	CTypeSupport	cCaretLineBg(this, COLORIDX_CARETLINEBG);
 	CTypeSupport	cEvenLineBg(this, COLORIDX_EVENLINEBG);
-	CTypeSupport&	cBackType = (cCaretLineBg.IsDisp() &&
-		GetCaret().GetCaretLayoutPos().GetY() == pInfo->m_pDispPos->GetLayoutLineRef() && !m_bMiniMap
-			? cCaretLineBg
-			: cEvenLineBg.IsDisp() && pInfo->m_pDispPos->GetLayoutLineRef() % 2 == 1 && !m_bMiniMap
-				? cEvenLineBg
-				: cTextType);
+	CTypeSupport& cBackType = [&]() -> CTypeSupport& {
+		if (m_bMiniMap) return cTextType;
+		const auto layoutLine = drawPos.GetLayoutLineRef();
+		if (cCaretLineBg.IsDisp() && GetCaret().GetCaretLayoutPos().GetY() == layoutLine) {
+			return cCaretLineBg;
+		}
+		if (cEvenLineBg.IsDisp() && layoutLine % 2 == 1) return cEvenLineBg;
+		return cTextType;
+	}();
 	bool bTransText = IsBkBitmap();
 	if( bTransText ){
 		bTransText = cBackType.GetBackColor() == cTextType.GetBackColor();
@@ -2063,16 +1994,16 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	//                        行番号描画                           //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	GetTextDrawer().DispLineNumber(
-		pInfo->m_gr,
-		pInfo->m_pDispPos->GetLayoutLineRef(),
-		pInfo->m_pDispPos->GetDrawPos().y
+		graphics,
+		drawPos.GetLayoutLineRef(),
+		drawPos.GetDrawPos().y
 	);
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                       本文描画開始                          //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	if( !resumePaintLine ){
-		pInfo->m_pDispPos->ResetDrawCol();
+		drawPos.ResetDrawCol();
 	}
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -2081,30 +2012,23 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	if( pcLayout && pcLayout->GetIndent()!=0 && !resumePaintLine )
 	{
 		RECT rcClip;
-		if(!bTransText && GetTextArea().GenerateClipRect(&rcClip, *pInfo->m_pDispPos, pcLayout->GetIndent())){
-			cBackType.FillBack(pInfo->m_gr,rcClip);
+		if(!bTransText && GetTextArea().GenerateClipRect(&rcClip, drawPos, pcLayout->GetIndent())){
+			cBackType.FillBack(graphics,rcClip);
 		}
 		//描画位置進める
-		pInfo->m_pDispPos->ForwardDrawCol(pcLayout->GetIndent());
+		drawPos.ForwardDrawCol(pcLayout->GetIndent());
 	}
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         本文描画                            //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	bool bSkipRight = false; // 続きを描画しなくていい場合はスキップする
 	if(pcLayout){
-		const CLayout* pcLayoutNext = pcLayout->GetNextLayout();
-		if( nullptr == pcLayoutNext ){
-			bSkipRight = true;
-		}else if( pcLayoutNext->GetLogicOffset() == 0 ){
-			bSkipRight = true; // 次の行は別のロジック行なのでスキップ可能
-		}
-		if( !bSkipRight ){
-			bSkipRight = CColorStrategyPool::getInstance()->IsSkipBeforeLayout();
-		}
-	}
-	//行終端または折り返しに達するまでループ
-	if(pcLayout){
+		// 続きを描画しなくていい場合はスキップする。次が別のロジック行なら常に可能。
+		const auto* next = pcLayout->GetNextLayout();
+		const bool bSkipRight = !next || next->GetLogicOffset() == 0
+			|| CColorStrategyPool::getInstance()->IsSkipBeforeLayout();
+
+		//行終端または折り返しに達するまでループ
 		const auto* textMateTokens = GetTextMateTokens(
 			CLayout::GetLogicLineNo_Safe(pcLayout));
 		std::size_t textMateIndex = 0;
@@ -2112,17 +2036,17 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 			if( textMateTokens == nullptr || offset < 0 ) return nullptr;
 			const auto position = static_cast<std::size_t>(offset);
 			while( textMateIndex < textMateTokens->size()
-				&& (*textMateTokens)[textMateIndex].utf16End <= position ) {
+				&& (*textMateTokens)[textMateIndex].Utf16End() <= position ) {
 				++textMateIndex;
 			}
 			if( textMateIndex >= textMateTokens->size() ) return nullptr;
 			const auto& token = (*textMateTokens)[textMateIndex];
-			return token.utf16Start <= position && position < token.utf16End
+			return token.Contains(position)
 				? &token : nullptr;
 		};
-		int nPosBgn = pInfo->m_nPosInLogic; // Logic
+		int nPosBgn = pInfo->GetPosInLogic(); // Logic
 		int nPosLength = 0;
-		CLayoutInt nDrawX = pInfo->m_pDispPos->GetDrawCol(); // Layout
+		CLayoutInt nDrawX = drawPos.GetDrawCol(); // Layout
 		const int nDrawBlockLen = 1000; // ExtTextOutの長さ制限にかからない適当な値
 		int nPosTo = pcLayout->GetLogicOffset() + pcLayout->GetLengthWithEOL();
 		CFigureManager* pcFigureManager = CFigureManager::getInstance();
@@ -2130,7 +2054,7 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 		const textmate::TextMateToken* activeTextMateToken = tokenAt(nPosBgn);
 		ApplyTextMateTokenStyle(*pInfo, activeTextMateToken);
 		bool paintYielded = false;
-		while(pInfo->m_nPosInLogic < nPosTo){
+		while(pInfo->GetPosInLogic() < nPosTo){
 			if( m_pRenderState && !m_pRenderState->ConsumePaintWork() ){
 				paintYielded = true;
 				break;
@@ -2152,7 +2076,7 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 			if (CFigure_Text::IsRenderType_Block(prevRenderType) &&
 				(renderTypeBoundary || lengthBoundary || textMateBoundary)) {
 				if (0 < nPosLength) {
-					if (pInfo->m_collectStartupPaintMetrics) {
+					if (pInfo->CollectStartupPaintMetrics()) {
 						CStartupTrace::AccumulateFirstContentTextBoundary(
 							renderTypeBoundary, lengthBoundary, false, false);
 					}
@@ -2162,7 +2086,7 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 				}
 			}
 			if( textMateBoundary ) {
-				SetCurrentColor(pInfo->m_gr, pInfo->GetCurrentColor(),
+				SetCurrentColor(graphics, pInfo->GetCurrentColor(),
 					pInfo->GetCurrentColor2(), pInfo->GetCurrentColorBg());
 				activeTextMateToken = nextTextMateToken;
 				ApplyTextMateTokenStyle(*pInfo, activeTextMateToken);
@@ -2171,12 +2095,12 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 
 			//色切替
 			const bool colorChanged = pInfo->CheckChangeColor(cLineStr);
-			if (pInfo->m_collectStartupPaintMetrics) {
+			if (pInfo->CollectStartupPaintMetrics()) {
 				CStartupTrace::AccumulateFirstContentTextScan(is_text, colorChanged);
 			}
 			if( colorChanged ){
 				if (0 < nPosLength) {
-					if (pInfo->m_collectStartupPaintMetrics) {
+					if (pInfo->CollectStartupPaintMetrics()) {
 						CStartupTrace::AccumulateFirstContentTextBoundary(false, false, true, false);
 					}
 					CFigure_Text::DrawImpBlock(pInfo, nPosBgn, nPosLength);
@@ -2185,7 +2109,7 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 				}
 				CColor3Setting cColor;
 				pInfo->DoChangeColor(&cColor);
-				SetCurrentColor(pInfo->m_gr, cColor.eColorIndex, cColor.eColorIndex2, cColor.eColorIndexBg);
+				SetCurrentColor(graphics, cColor.Foreground(), cColor.WithoutSelection(), cColor.Background());
 				ApplyTextMateTokenStyle(*pInfo, activeTextMateToken);
 			}
 
@@ -2198,23 +2122,23 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 				cFigure.DrawImp(pInfo);
 				nPosBgn = nPosInLogic = pInfo->GetPosInLogic();
 				nPosLength = 0;
-				nDrawX = pInfo->m_pDispPos->GetDrawCol();
+				nDrawX = drawPos.GetDrawCol();
 			}
 			if( bSkipRight && GetTextArea().GetRightCol() < nDrawX ){
 				if (0 < nPosLength) {
-					if (pInfo->m_collectStartupPaintMetrics) {
+					if (pInfo->CollectStartupPaintMetrics()) {
 						CStartupTrace::AccumulateFirstContentTextBoundary(false, false, false, true);
 					}
 					CFigure_Text::DrawImpBlock(pInfo, nPosBgn, nPosLength);
 					nPosBgn = nPosInLogic;
 				}
-				pInfo->m_nPosInLogic = nPosTo;
+				pInfo->SetPosInLogic(CLogicInt(nPosTo));
 				nPosLength = nPosTo - nPosBgn;
 				break;
 			}
 		}
 		if (0 < nPosLength) {
-			if (pInfo->m_collectStartupPaintMetrics) {
+			if (pInfo->CollectStartupPaintMetrics()) {
 				CStartupTrace::AccumulateFirstContentTextBoundary(false, false, false, true);
 			}
 			CFigure_Text::DrawImpBlock(pInfo, nPosBgn, nPosLength);
@@ -2226,8 +2150,8 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 			if( m_pRenderState ){
 				m_pRenderState->SavePaintCursor(
 					currentLayoutLine,
-					static_cast<std::int64_t>(pInfo->m_nPosInLogic),
-					static_cast<std::int64_t>(pInfo->m_pDispPos->GetDrawCol()));
+					static_cast<std::int64_t>(pInfo->GetPosInLogic()),
+					static_cast<std::int64_t>(drawPos.GetDrawCol()));
 			}
 			return false;
 		}
@@ -2237,7 +2161,7 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	// result schedules bounded work in the isolated host and returns immediately.
 	if( pcLayout && pcLayout->GetLogicOffset() == 0 && !m_bMiniMap
 		&& !theme::CThemeService::IsHighContrastActive() ){
-		if( auto* runtime = GetEditWnd().GetSenpRuntime() ){
+		if( auto* runtime = Frame().GetSenpRuntime() ){
 			std::size_t lineLength = static_cast<std::size_t>(cLineStr.GetLength());
 			while( lineLength > 0 && (cLineStr.GetPtr()[lineLength - 1] == L'\r'
 				|| cLineStr.GetPtr()[lineLength - 1] == L'\n') ) --lineLength;
@@ -2249,11 +2173,11 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 				const CLayoutInt viewLeft = GetTextArea().GetViewLeftCol();
 				const int layoutUnitsPerColumn = static_cast<int>(
 					GetTextMetrics().GetLayoutXDefault());
-				RECT body{ GetTextArea().GetAreaLeft(), pInfo->m_pDispPos->GetDrawPos().y,
-					GetTextArea().GetAreaRight(), pInfo->m_pDispPos->GetDrawPos().y + nLineHeight };
+				RECT body{ GetTextArea().GetAreaLeft(), drawPos.GetDrawPos().y,
+					GetTextArea().GetAreaRight(), drawPos.GetDrawPos().y + nLineHeight };
 				for( const auto& decoration : *decorations ){
 					const auto layoutRange = view::indent_decoration::ProjectVisualColumns(
-						decoration.visualStart, decoration.visualLength, layoutUnitsPerColumn);
+						decoration.VisualStart(), decoration.VisualLength(), layoutUnitsPerColumn);
 					if( !layoutRange ) continue;
 					if( CLayoutInt(layoutRange->end) <= viewLeft ) continue;
 					const CLayoutInt relativeStart = CLayoutInt(layoutRange->start)
@@ -2265,12 +2189,12 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 					if( left >= body.right ) break;
 					const int right = GetTextArea().GetAreaLeft()
 						+ static_cast<int>(GetTextMetrics().GetCharPxWidth(relativeEnd));
-					RECT band{ left, pInfo->m_pDispPos->GetDrawPos().y,
-						right, pInfo->m_pDispPos->GetDrawPos().y + nLineHeight };
+					RECT band{ left, drawPos.GetDrawPos().y,
+						right, drawPos.GetDrawPos().y + nLineHeight };
 					RECT clipped{};
 					if( ::IntersectRect(&clipped, &band, &body) ){
-						FillAlphaOverlay(pInfo->m_gr, clipped,
-							IndentDecorationColor(decoration.depth), kIndentDecorationAlpha);
+						FillAlphaOverlay(graphics, clipped,
+							IndentDecorationColor(decoration.Depth()), kIndentDecorationAlpha);
 					}
 				}
 			}
@@ -2294,19 +2218,19 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 				GetTextMetrics().GetLayoutXDefault());
 			const CLayoutInt viewLeft = GetTextArea().GetViewLeftCol();
 			const int lineWidth = static_cast<int>((std::max)(1L, DpiScaleX(1)));
-			const int top = pInfo->m_pDispPos->GetDrawPos().y;
+			const int top = drawPos.GetDrawPos().y;
 			RECT body{ GetTextArea().GetAreaLeft(), top,
 				GetTextArea().GetAreaRight(), top + nLineHeight };
 			theme::ThemeColor guideColor = theme::CThemeService::PaletteFor(
-				GetDllShareData().m_Common.m_sWindow.m_bDarkMode
+				ViewSettings().m_sWindow.m_bDarkMode
 					? theme::ThemeMode::Dark : theme::ThemeMode::Light)
-				.editorIndentGuideBackground;
+				.Color(theme::ColorRole::EditorIndentGuideBackground);
 			if( theme::CThemeService::IsHighContrastActive() ){
 				guideColor = theme::CThemeService::HighContrastPalette()
-					.editorIndentGuideBackground;
+					.Color(theme::ColorRole::EditorIndentGuideBackground);
 			}else if( const auto* activePalette =
 				theme::CThemeService::ActiveColorThemePalette() ){
-				guideColor = activePalette->editorIndentGuideBackground;
+				guideColor = activePalette->Color(theme::ColorRole::EditorIndentGuideBackground);
 			}
 			for( std::uint32_t column = 0; column < indentColumns; ){
 				const auto projected = view::indent_decoration::ProjectVisualColumns(
@@ -2320,8 +2244,8 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 					RECT guide{ left, top, left + lineWidth, top + nLineHeight };
 					RECT clipped{};
 					if( ::IntersectRect(&clipped, &guide, &body) ){
-						FillAlphaOverlay(pInfo->m_gr, clipped,
-							guideColor.ToColorRef(), guideColor.alpha);
+						FillAlphaOverlay(graphics, clipped,
+							guideColor.ToColorRef(), guideColor.Alpha());
 					}
 				}
 				if( column > std::numeric_limits<std::uint32_t>::max() - tabSize ) break;
@@ -2334,48 +2258,48 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	void _DispEOF( CGraphics& gr, DispPos* pDispPos, const CEditView* pcView);
 	if(pcLayout && pcLayout->GetNextLayout()==nullptr && pcLayout->GetLayoutEol().GetLen()==0){
 		// 有文字行のEOF
-		_DispEOF(pInfo->m_gr,pInfo->m_pDispPos,this);
+		_DispEOF(graphics,&drawPos,this);
 		bDispEOF = true;
 	}
-	else if(!pcLayout && pInfo->m_pDispPos->GetLayoutLineRef()==m_pcEditDoc->m_cLayoutMgr.GetLineCount()){
+	else if(!pcLayout && drawPos.GetLayoutLineRef()==m_pcEditDoc->m_cLayoutMgr.GetLineCount()){
 		// 空行のEOF
 		const CLayout* pBottom = m_pcEditDoc->m_cLayoutMgr.GetBottomLayout();
-		if(pBottom==nullptr || (pBottom && pBottom->GetLayoutEol().GetLen())){
-			_DispEOF(pInfo->m_gr,pInfo->m_pDispPos,this);
+		if (!pBottom || pBottom->GetLayoutEol().GetLen()) {
+			_DispEOF(graphics,&drawPos,this);
 			bDispEOF = true;
 		}
 	}
 
 	// 必要なら折り返し記号描画
 	if(pcLayout && pcLayout->GetLayoutEol().GetLen()==0 && pcLayout->GetNextLayout()!=nullptr){
-		_DispWrap(pInfo->m_gr,pInfo->m_pDispPos,this,pInfo->m_pDispPos->GetLayoutLineRef());
+		_DispWrap(graphics,&drawPos,this,drawPos.GetLayoutLineRef());
 	}
 
 	// 行末背景描画
 	RECT rcClip;
-	bool rcClipRet = GetTextArea().GenerateClipRectRight(&rcClip,*pInfo->m_pDispPos);
+	bool rcClipRet = GetTextArea().GenerateClipRectRight(&rcClip,drawPos);
 	if(rcClipRet){
 		if( !bTransText ){
-			cBackType.FillBack(pInfo->m_gr,rcClip);
+			cBackType.FillBack(graphics,rcClip);
 		}
 		CTypeSupport cSelectType(this, COLORIDX_SELECT);
 		if( GetSelectionInfo().IsTextSelected() && cSelectType.IsDisp() ){
 			// 選択範囲の指定色：必要ならテキストのない部分の矩形選択を作画
-			CLayoutRange selectArea = GetSelectionInfo().GetSelectAreaLine(pInfo->m_pDispPos->GetLayoutLineRef(), pcLayout);
+			CLayoutRange selectArea = GetSelectionInfo().GetSelectAreaLine(drawPos.GetLayoutLineRef(), pcLayout);
 			// 2010.10.04 スクロール分の足し忘れ
 			CPixelXInt nSelectFromPx =  GetTextMetrics().GetCharPxWidth(selectArea.GetFrom().x - GetTextArea().GetViewLeftCol());
 			CPixelXInt nSelectToPx   = GetTextMetrics().GetCharPxWidth(selectArea.GetTo().x - GetTextArea().GetViewLeftCol());
 			if( nSelectFromPx < nSelectToPx && selectArea.GetTo().x != INT_MAX ){
 				RECT rcSelect; // Pixel
-				rcSelect.top    = pInfo->m_pDispPos->GetDrawPos().y;
-				rcSelect.bottom = pInfo->m_pDispPos->GetDrawPos().y + GetTextMetrics().GetHankakuDy();
+				rcSelect.top    = drawPos.GetDrawPos().y;
+				rcSelect.bottom = drawPos.GetDrawPos().y + GetTextMetrics().GetHankakuDy();
 				rcSelect.left   = GetTextArea().GetAreaLeft() + nSelectFromPx;
 				rcSelect.right  = GetTextArea().GetAreaLeft() + nSelectToPx;
 				RECT rcDraw;
 				if( ::IntersectRect(&rcDraw, &rcClip, &rcSelect) ){
 					COLORREF color = GetBackColorByColorInfo2(cSelectType.GetColorInfo(), cBackType.GetColorInfo());
 					if( color != cBackType.GetBackColor() ){
-						pInfo->m_gr.FillSolidMyRect(rcDraw, color);
+						graphics.FillSolidMyRect(rcDraw, color);
 					}
 				}
 			}
@@ -2385,9 +2309,9 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	// ノート線描画
 	if( !m_bMiniMap ){
 		GetTextDrawer().DispNoteLine(
-			pInfo->m_gr,
-			pInfo->m_pDispPos->GetDrawPos().y,
-			pInfo->m_pDispPos->GetDrawPos().y + nLineHeight,
+			graphics,
+			drawPos.GetDrawPos().y,
+			drawPos.GetDrawPos().y + nLineHeight,
 			GetTextArea().GetAreaLeft(),
 			GetTextArea().GetAreaRight()
 		);
@@ -2395,9 +2319,9 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 
 	// 指定桁縦線描画
 	GetTextDrawer().DispVerticalLines(
-		pInfo->m_gr,
-		pInfo->m_pDispPos->GetDrawPos().y,
-		pInfo->m_pDispPos->GetDrawPos().y + nLineHeight,
+		graphics,
+		drawPos.GetDrawPos().y,
+		drawPos.GetDrawPos().y + nLineHeight,
 		CLayoutInt(0),
 		CLayoutInt(-1)
 	);
@@ -2405,18 +2329,18 @@ bool CEditView::DrawLayoutLine(SColorStrategyInfo* pInfo)
 	// 折り返し桁縦線描画
 	if( !m_bMiniMap ){
 		GetTextDrawer().DispWrapLine(
-			pInfo->m_gr,
-			pInfo->m_pDispPos->GetDrawPos().y,
-			pInfo->m_pDispPos->GetDrawPos().y + nLineHeight
+			graphics,
+			drawPos.GetDrawPos().y,
+			drawPos.GetDrawPos().y + nLineHeight
 		);
 	}
 
 	// 反転描画
 	if( pcLayout && GetSelectionInfo().IsTextSelected() ){
 		DispTextSelected(
-			pInfo->m_gr,
-			pInfo->m_pDispPos->GetLayoutLineRef(),
-			CMyPoint(pInfo->m_sDispPosBegin.GetDrawPos().x, pInfo->m_pDispPos->GetDrawPos().y),
+			graphics,
+			drawPos.GetLayoutLineRef(),
+			CMyPoint(pInfo->LineStartX(), drawPos.GetDrawPos().y),
 			pcLayout->CalcLayoutWidth(m_pcEditDoc->m_cLayoutMgr)
 				+ CLayoutInt(pcLayout->GetLayoutEol().GetLen()
 					? (CTypeSupport(this, COLORIDX_EOL).IsDisp()
@@ -2457,7 +2381,6 @@ void CEditView::DispTextSelected(
 	RECT		rcClip;
 	int			nLineHeight = GetTextMetrics().GetHankakuDy();
 	int			nCharWidth = GetTextMetrics().GetCharPxWidth();
-	HRGN		hrgnDraw;
 	const CLayout* pcLayout = m_pcEditDoc->m_cLayoutMgr.SearchLineByLayoutY( nLineNum );
 	const CLayoutRange& sSelect = GetSelectionInfo().GetSelectionRange();
 
@@ -2499,8 +2422,8 @@ void CEditView::DispTextSelected(
 				sSelect.IsLineOne() &&
 				sSelect.GetFrom().x >= GetTextArea().GetViewLeftCol())
 			{
-				HWND hWnd = ::GetForegroundWindow();
-				if( hWnd && (hWnd == GetEditWnd().m_cDlgFind.GetHwnd() || hWnd == GetEditWnd().m_cDlgReplace.GetHwnd()) ){
+				auto hWnd = ::GetForegroundWindow();
+				if( hWnd && (hWnd == Frame().m_cDlgFind.GetHwnd() || hWnd == Frame().m_cDlgReplace.GetHwnd()) ){
 					rcClip.right = rcClip.left + 2;
 					bOMatch = true;
 				}
@@ -2523,7 +2446,7 @@ void CEditView::DispTextSelected(
 			const HBRUSH dcBrush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
 			const HBRUSH hBrushOld = static_cast<HBRUSH>(::SelectObject(hdc, dcBrush));
 			const COLORREF oldBrushColor = ::SetDCBrushColor(hdc, SELECTEDAREA_RGB);
-			hrgnDraw = ::CreateRectRgn( rcClip.left, rcClip.top, rcClip.right, rcClip.bottom );
+			const auto hrgnDraw = ::CreateRectRgn( rcClip.left, rcClip.top, rcClip.right, rcClip.bottom );
 			::PaintRgn( hdc, hrgnDraw );
 			::DeleteObject( hrgnDraw );
 

@@ -33,8 +33,8 @@ HttpResponse Response(int statusCode, std::initializer_list<HttpHeader> headers 
 
 class FakeTransport final : public IRequestTransport {
 public:
-	std::deque<TransportResult> results;
-	std::vector<TransportRequest> requests;
+	void Respond(TransportResult result) { results.push_back(std::move(result)); }
+	[[nodiscard]] const auto& Sent() const noexcept { return requests; }
 
 	TransportResult Send(const TransportRequest& request, const IRequestCancellation*) override
 	{
@@ -44,39 +44,25 @@ public:
 		results.pop_front();
 		return result;
 	}
+private:
+	std::deque<TransportResult> results;
+	std::vector<TransportRequest> requests;
 };
 
 class FakeProxyService final : public IProxyService {
 public:
-	ProxySelection selection{};
-	std::deque<ProxySelection> selections;
-	std::vector<ProxyRequest> requests;
-
-	ProxySelection SelectProxy(
-		const ProxyRequest& request,
-		std::optional<std::chrono::steady_clock::time_point>,
-		const IRequestCancellation*) override
+	ProxySelection SelectProxy(const ProxyRequest&,
+		std::optional<std::chrono::steady_clock::time_point>, const IRequestCancellation*) override
 	{
-		requests.push_back(request);
-		if (!selections.empty()) {
-			auto next = std::move(selections.front());
-			selections.pop_front();
-			return next;
-		}
-		return selection;
+		return {};
 	}
 };
 
 class FakeCredentialService final : public ICredentialService {
 public:
-	std::vector<CredentialRequest> requests;
-
-	std::optional<RequestCredential> GetCredential(
-		const CredentialRequest& request,
-		std::optional<std::chrono::steady_clock::time_point>,
-		const IRequestCancellation*) override
+	std::optional<RequestCredential> GetCredential(const CredentialRequest&,
+		std::optional<std::chrono::steady_clock::time_point>, const IRequestCancellation*) override
 	{
-		requests.push_back(request);
 		return RequestCredential{ L"pilot-user", { 0x01, 0x02 } };
 	}
 };
@@ -86,20 +72,27 @@ public:
 	std::chrono::system_clock::time_point Now() const override { return std::chrono::system_clock::time_point{}; }
 	std::chrono::steady_clock::time_point SteadyNow() const override { return m_now; }
 
+	void Advance(std::chrono::milliseconds elapsed) { m_now += elapsed; }
+
+private:
 	std::chrono::steady_clock::time_point m_now{};
 };
 
 class FakeScheduler final : public IRequestScheduler {
 public:
-	std::vector<std::chrono::milliseconds> waits;
-	FakeClock* clock = nullptr;
+	explicit FakeScheduler(FakeClock* timer = nullptr) noexcept : clock(timer) {}
+	[[nodiscard]] const auto& Waits() const noexcept { return waits; }
 
 	bool WaitFor(std::chrono::milliseconds delay, const IRequestCancellation*) override
 	{
 		waits.push_back(delay);
-		if (clock) clock->m_now += delay;
+		if (clock) clock->Advance(delay);
 		return true;
 	}
+
+private:
+	std::vector<std::chrono::milliseconds> waits;
+	FakeClock* const clock;
 };
 
 class FakeJitterSource final : public IRetryJitterSource {
@@ -108,9 +101,9 @@ public:
 };
 
 class FakeResponseCache final : public IResponseCache {
-public:
 	std::unordered_map<std::wstring, HttpResponse> values;
 
+public:
 	std::optional<HttpResponse> Get(std::wstring_view key) override
 	{
 		const auto found = values.find(std::wstring(key));
@@ -124,8 +117,10 @@ public:
 };
 
 class FakeCancellation final : public IRequestCancellation {
-public:
 	bool cancelled = false;
+
+public:
+	void Cancel() noexcept { cancelled = true; }
 	bool IsCancellationRequested() const noexcept override { return cancelled; }
 };
 
@@ -144,13 +139,13 @@ RequestService CreateService(
 
 bool HasHeader(const TransportRequest& request, std::wstring_view name)
 {
-	return std::any_of(request.headers.begin(), request.headers.end(), [name](const HttpHeader& header) {
-		if (header.name.size() != name.size()) return false;
+	return std::any_of(request.Headers().begin(), request.Headers().end(), [name](const HttpHeader& header) {
+		if (header.Name().size() != name.size()) return false;
 		for (std::size_t index = 0; index < name.size(); ++index) {
 			const auto lower = [](wchar_t value) {
 				return value >= L'A' && value <= L'Z' ? value - L'A' + L'a' : value;
 			};
-			if (lower(header.name[index]) != lower(name[index])) return false;
+			if (lower(header.Name()[index]) != lower(name[index])) return false;
 		}
 		return true;
 	});
@@ -166,16 +161,16 @@ bool CancellationIsTerminalBeforeTransport()
 	FakeJitterSource jitter;
 	auto service = CreateService(transport, proxy, credentials, clock, scheduler, jitter);
 	FakeCancellation cancellation;
-	cancellation.cancelled = true;
+	cancellation.Cancel();
 	const auto result = service.Execute({ L"GET", L"https://example.test/cancel" }, &cancellation);
-	return result.outcome == ERequestOutcome::Cancelled && transport.requests.empty();
+	return result.Outcome() == ERequestOutcome::Cancelled && transport.Sent().empty();
 }
 
 bool RelativeRedirectIsResolvedByRequestCore()
 {
 	FakeTransport transport;
-	transport.results.push_back({ Response(302, { { L"Location", L"child" } }) });
-	transport.results.push_back({ Response(200) });
+	transport.Respond(TransportResult{ Response(302, { { L"Location", L"child" } }) });
+	transport.Respond(TransportResult{ Response(200) });
 	FakeProxyService proxy;
 	FakeCredentialService credentials;
 	FakeClock clock;
@@ -183,8 +178,8 @@ bool RelativeRedirectIsResolvedByRequestCore()
 	FakeJitterSource jitter;
 	auto service = CreateService(transport, proxy, credentials, clock, scheduler, jitter);
 	const auto result = service.Execute({ L"GET", L"https://example.test/parent/start" });
-	return result && result.redirectCount == 1 && transport.requests.size() == 2
-		&& transport.requests[1].url == L"https://example.test/parent/child";
+	return result && result.RedirectCount() == 1 && transport.Sent().size() == 2
+		&& transport.Sent()[1].Url() == L"https://example.test/parent/child";
 }
 
 bool OfflineCacheHasNoTransportFallback()
@@ -196,38 +191,36 @@ bool OfflineCacheHasNoTransportFallback()
 	FakeScheduler scheduler;
 	FakeJitterSource jitter;
 	FakeResponseCache cache;
-	cache.values.emplace(L"GET https://example.test/cached", Response(200));
+	cache.Put(L"GET https://example.test/cached", Response(200));
 	auto service = CreateService(transport, proxy, credentials, clock, scheduler, jitter, &cache);
 	const auto hit = service.Execute({ L"GET", L"https://example.test/cached", {}, {}, ERequestCachePolicy::OfflineOnly });
 	const auto miss = service.Execute({ L"GET", L"https://example.test/missing", {}, {}, ERequestCachePolicy::OfflineOnly });
-	return hit && hit.fromCache && miss.outcome == ERequestOutcome::OfflineCacheMiss && transport.requests.empty();
+	return hit && hit.FromCache() && miss.Outcome() == ERequestOutcome::OfflineCacheMiss && transport.Sent().empty();
 }
 
 bool RetryAfterIsBoundedAndScheduled()
 {
 	FakeTransport transport;
-	transport.results.push_back({ Response(429, { { L"Retry-After", L"100000" } }) });
-	transport.results.push_back({ Response(200) });
+	transport.Respond(TransportResult{ Response(429, { { L"Retry-After", L"100000" } }) });
+	transport.Respond(TransportResult{ Response(200) });
 	FakeProxyService proxy;
 	FakeCredentialService credentials;
 	FakeClock clock;
-	FakeScheduler scheduler;
-	scheduler.clock = &clock;
+	FakeScheduler scheduler(&clock);
 	FakeJitterSource jitter;
-	RequestServiceOptions options;
-	options.initialRetryDelay = std::chrono::milliseconds(100);
-	options.maxRetryDelay = std::chrono::milliseconds(500);
+	const RequestServiceOptions options{ .initialRetryDelay = std::chrono::milliseconds(100),
+		.maxRetryDelay = std::chrono::milliseconds(500) };
 	auto service = CreateService(transport, proxy, credentials, clock, scheduler, jitter, nullptr, options);
 	const auto result = service.Execute({ L"GET", L"https://example.test/rate-limited" });
-	return result && result.retryCount == 1 && scheduler.waits.size() == 1
-		&& scheduler.waits.front() == std::chrono::milliseconds(500) && transport.requests.size() == 2;
+	return result && result.RetryCount() == 1 && scheduler.Waits().size() == 1
+		&& scheduler.Waits().front() == std::chrono::milliseconds(500) && transport.Sent().size() == 2;
 }
 
 bool CrossOriginRedirectDropsSensitiveHeaders()
 {
 	FakeTransport transport;
-	transport.results.push_back({ Response(302, { { L"Location", L"https://other.test/final" } }) });
-	transport.results.push_back({ Response(200) });
+	transport.Respond(TransportResult{ Response(302, { { L"Location", L"https://other.test/final" } }) });
+	transport.Respond(TransportResult{ Response(200) });
 	FakeProxyService proxy;
 	FakeCredentialService credentials;
 	FakeClock clock;
@@ -241,17 +234,17 @@ bool CrossOriginRedirectDropsSensitiveHeaders()
 		{ L"Host", L"example.test" },
 		{ L"X-Stays", L"yes" },
 	} });
-	return result && transport.requests.size() == 2
-		&& !HasHeader(transport.requests[1], L"Authorization")
-		&& !HasHeader(transport.requests[1], L"Cookie")
-		&& !HasHeader(transport.requests[1], L"Proxy-Authorization")
-		&& !HasHeader(transport.requests[1], L"Host")
-		&& HasHeader(transport.requests[1], L"X-Stays");
+	return result && transport.Sent().size() == 2
+		&& !HasHeader(transport.Sent()[1], L"Authorization")
+		&& !HasHeader(transport.Sent()[1], L"Cookie")
+		&& !HasHeader(transport.Sent()[1], L"Proxy-Authorization")
+		&& !HasHeader(transport.Sent()[1], L"Host")
+		&& HasHeader(transport.Sent()[1], L"X-Stays");
 }
 
 struct TestCase {
-	std::string_view name;
-	bool (*run)();
+	const std::string_view name;
+	bool (*const run)();
 };
 
 constexpr std::array kTests{

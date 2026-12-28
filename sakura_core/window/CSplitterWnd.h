@@ -18,7 +18,9 @@
 
 #include "CWnd.h"
 
-struct DLLSHAREDATA;
+#include "cxx/WindowMessage.hpp"
+
+class CEditWnd;
 
 /*-----------------------------------------------------------------------
 クラスの宣言
@@ -39,19 +41,19 @@ public:
 	/*
 	||  Constructors
 	*/
-	CSplitterWnd();
-	~CSplitterWnd();
+	explicit CSplitterWnd(CEditWnd& frame);
 private: // 2002/2/3 aroka
 	/*
 	||  Attributes & Operations
 	*/
-	DLLSHAREDATA*	m_pShareData;
+	// The containing frame owns both this splitter and all its views.
+	CEditWnd& m_frame;
 
 	int				m_nAllSplitRows = 1;		/* 分割行数 */
 	int				m_nAllSplitCols = 1;		/* 分割桁数 */
 	int				m_nVSplitPos = 0;			/* 垂直分割位置 */
 	int				m_nHSplitPos = 0;			/* 水平分割位置 */
-	HWND			m_ChildWndArr[MAXCOUNTOFVIEW];		/* 子ウィンドウ配列 */
+	cxx::WindowMessage::Handle m_ChildWndArr[MAXCOUNTOFVIEW]{};		/* 子ウィンドウ配列 */
 	int				m_nChildWndCount = 0;		/*!< 有効な子ウィンドウ配列の数 */
 	HCURSOR			m_hcurOld = nullptr;		/* もとのマウスカーソル */
 	int				m_bDragging = 0;			/* 分割バーをドラッグ中か */
@@ -59,8 +61,8 @@ private: // 2002/2/3 aroka
 	int				m_nDragPosY = 0;			/* ドラッグ位置Ｙ */
 	int				m_nActivePane = 0;			/* アクティブなペイン */
 public: // 2002/2/3 aroka
-	HWND Create( HWND hwndParent );	/* 初期化 */
-	void SetChildWndArr(HWND* hwndEditViewArr);	/* 子ウィンドウの設定 */
+	[[nodiscard]] bool Create();
+	void RefreshViews();
 	void DoSplit(int nHorizontal, int nVertical);	/* ウィンドウの分割 */
 	void SetActivePane(int nIndex);	/* アクティブペインの設定 */
 	int GetPrevPane( void );	/* 前のペインを返す */
@@ -71,24 +73,24 @@ public: // 2002/2/3 aroka
 	void VSplitOnOff( void );	/* 縦分割ＯＮ／ＯＦＦ */
 	void HSplitOnOff( void );	/* 横分割ＯＮ／ＯＦＦ */
 	void VHSplitOnOff( void );	/* 縦横分割ＯＮ／ＯＦＦ */
-//	LRESULT DispatchEvent( HWND, UINT, WPARAM, LPARAM );	/* ダイアログのメッセージ処理 */
 	int GetAllSplitRows(){ return m_nAllSplitRows;} // 2002/2/3 aroka
 	int GetAllSplitCols(){ return m_nAllSplitCols;} // 2002/2/3 aroka
-protected:
-	/* 仮想関数 */
-	LRESULT DispatchEvent_WM_APP(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;/* アプリケーション定義のメッセージ(WM_APP <= msg <= 0xBFFF) */
+	LRESULT DispatchEvent(cxx::WindowMessage::Handle window, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long param) override;
 
-	/* 仮想関数 メッセージ処理 詳しくは実装を参照 */
-	LRESULT OnSize(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;	/* ウィンドウサイズの変更処理 */
-	LRESULT OnPaint(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;	/* 描画処理 */
-	LRESULT OnMouseMove(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override; /* マウス移動時の処理 */
-	LRESULT OnLButtonDown(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;	/* マウス左ボタン押下時の処理 */
-	LRESULT OnLButtonUp(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;	/* マウス左ボタン解放時の処理 */
-	LRESULT OnLButtonDblClk(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;	/* マウス左ボタンダブルクリック時の処理 */
+private:
+	LRESULT DispatchEvent_WM_APP(cxx::WindowMessage::Handle, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long param) override;
+	void Paint(cxx::WindowMessage::Handle window);
+	void ResizePanes();
+	void TrackSplit(int x, int y);
+	void BeginSplit(int x, int y);
+	void EndSplit();
+	void ToggleSplit(int x, int y);
+
 	/*
 	||  実装ヘルパ関数
 	*/
-	void DrawFrame(HDC hdc, RECT* prc);	/* 分割フレーム描画 */
 	int HitTestSplitter(int xPos, int yPos);	/* 分割バーへのヒットテスト */
 	void DrawSplitter(int xPos, int yPos, int bEraseOld);	/* 分割トラッカーの表示 */
 };

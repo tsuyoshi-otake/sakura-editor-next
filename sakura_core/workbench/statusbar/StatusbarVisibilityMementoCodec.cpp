@@ -11,7 +11,8 @@
 
 #include <picojson/picojson.h>
 
-#include <set>
+#include <exception>
+#include <unordered_set>
 
 namespace workbench::statusbar {
 
@@ -21,7 +22,10 @@ std::optional<std::string> StatusbarVisibilityMementoCodec::Encode(
 	try {
 		if (hiddenIds.size() > kMaximumStatusbarEntries) return std::nullopt;
 		picojson::array values;
-		std::set<std::string, std::less<>> unique;
+		values.reserve(hiddenIds.size());
+		// The input owns every string through serialization.
+		std::unordered_set<std::string_view> unique;
+		unique.reserve(hiddenIds.size());
 		for (const auto& id : hiddenIds) {
 			if (!StatusbarViewModel::IsValidId(id) || !unique.emplace(id).second) return std::nullopt;
 			values.emplace_back(id);
@@ -29,7 +33,7 @@ std::optional<std::string> StatusbarVisibilityMementoCodec::Encode(
 		const std::string payload = picojson::value(std::move(values)).serialize();
 		if (payload.size() > platform::storage::kMaximumStorageStringBytes) return std::nullopt;
 		return payload;
-	} catch (...) {
+	} catch (const std::exception&) {
 		return std::nullopt;
 	}
 }
@@ -47,15 +51,18 @@ std::optional<std::vector<std::string>> StatusbarVisibilityMementoCodec::Decode(
 		const auto& array = root.get<picojson::array>();
 		if (array.size() > kMaximumStatusbarEntries) return std::nullopt;
 		std::vector<std::string> result;
-		std::set<std::string, std::less<>> unique;
+		result.reserve(array.size());
+		// The parse tree stays alive until all ids have been validated.
+		std::unordered_set<std::string_view> unique;
+		unique.reserve(array.size());
 		for (const auto& value : array) {
 			if (!value.is<std::string>()) return std::nullopt;
-			auto id = value.get<std::string>();
+			const auto& id = value.get<std::string>();
 			if (!StatusbarViewModel::IsValidId(id) || !unique.emplace(id).second) return std::nullopt;
-			result.emplace_back(std::move(id));
+			result.push_back(id);
 		}
 		return result;
-	} catch (...) {
+	} catch (const std::exception&) {
 		return std::nullopt;
 	}
 }

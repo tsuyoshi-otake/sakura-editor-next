@@ -31,7 +31,8 @@ struct LogTimestamp final {
 	int second{};
 	int millisecond{};
 
-	[[nodiscard]] bool operator==(const LogTimestamp&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const LogTimestamp&, const LogTimestamp&) noexcept = default;
 };
 
 [[nodiscard]] LogTimestamp CurrentLocalLogTimestamp() noexcept;
@@ -57,8 +58,8 @@ inline constexpr std::size_t kRetainedLogSessions = 10;
 
 //! One editor process's session: `<root>/<session>/window1`.
 struct LogSessionLayout final {
-	std::filesystem::path root;
-	std::wstring sessionName;
+	std::filesystem::path root{};
+	std::wstring sessionName{};
 
 	[[nodiscard]] std::filesystem::path SessionFolder() const { return root / sessionName; }
 	[[nodiscard]] std::filesystem::path WindowFolder() const { return SessionFolder() / std::wstring(kLogWindowFolderName); }

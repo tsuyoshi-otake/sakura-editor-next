@@ -16,6 +16,7 @@
 #define SAKURA_CTEXTSTREAM_CF4FEC73_4575_4B80_98F7_CFCBC0B433CD_H_
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "CStream.h"
@@ -27,9 +28,9 @@ class CCodeBase;
 class CTextInputStream : public CStream{
 public:
 	//コンストラクタ・デストラクタ
-	CTextInputStream(const WCHAR* pszPath);
+	explicit CTextInputStream(const WCHAR* pszPath);
 	CTextInputStream();
-	virtual ~CTextInputStream();
+	~CTextInputStream() override;
 
 	//操作
 	void			ReadLineW(std::wstring& line);
@@ -47,12 +48,12 @@ class CTextOutputStream final : public COutputStream{
 
 public:
 	//コンストラクタ・デストラクタ
-	CTextOutputStream(const WCHAR* pszPath, ECodeType eCodeType = CODE_UTF8, bool bExceptionMode = false, bool bBom = true);
+	explicit CTextOutputStream(const WCHAR* pszPath, ECodeType eCodeType = CODE_UTF8, bool bExceptionMode = false, bool bBom = true);
 	CTextOutputStream(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CTextOutputStream(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
-	virtual ~CTextOutputStream();
+	~CTextOutputStream() override;
 
 	//文字列書込。改行を入れたい場合は、文字列内に'\n'を含めること。(クラス側で適切な改行コードに変換して出力します)
 	void WriteString(const wchar_t* szData, int nLen = -1);
@@ -62,13 +63,13 @@ public:
 	void WriteInt(int n);
 
 private:
-	CCodeBase* m_pcCodeBase;
+	std::unique_ptr<CCodeBase> m_pcCodeBase;
 };
 
 //テキスト入力ストリーム。相対パスの場合はINIファイルのパスからの相対パスとして開く。
 class CTextInputStream_AbsIni final : public CTextInputStream{
 public:
-	CTextInputStream_AbsIni(const WCHAR* pszPath, bool bOrExedir = true);
+	explicit CTextInputStream_AbsIni(const WCHAR* pszPath, bool bOrExedir = true);
 };
 
 #endif /* SAKURA_CTEXTSTREAM_CF4FEC73_4575_4B80_98F7_CFCBC0B433CD_H_ */

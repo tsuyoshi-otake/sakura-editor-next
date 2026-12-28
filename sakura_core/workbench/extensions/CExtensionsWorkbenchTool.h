@@ -6,6 +6,8 @@ SPDX-License-Identifier: Zlib
 */
 #pragma once
 
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "theme/CThemeService.h"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/controls/COverlayScrollbar.h"
@@ -22,8 +24,8 @@ SPDX-License-Identifier: Zlib
 
 namespace senp {
 class ISenpManagementService;
-struct ExtensionDescriptor;
-struct ManagementSnapshot;
+class ExtensionDescriptor;
+class ManagementSnapshot;
 }
 
 namespace workbench {
@@ -33,7 +35,7 @@ struct SenpWindowExtensionExclusion;
 namespace workbench::extensions {
 
 //! Native projection of the first-party SENP extensions View. Package validation and
-//! activation remain in SENP services; this class owns only HWND state.
+//! activation remain in SENP services; this class owns only cxx::WindowMessage::Handle state.
 class CExtensionsWorkbenchTool final : public IWorkbenchTool {
 public:
 	CExtensionsWorkbenchTool() = default;
@@ -41,21 +43,21 @@ public:
 	CExtensionsWorkbenchTool(const CExtensionsWorkbenchTool&) = delete;
 	CExtensionsWorkbenchTool& operator=(const CExtensionsWorkbenchTool&) = delete;
 
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
 	bool PreTranslateMessage(MSG& message) override;
 	void Close() override;
 	void SetVisible(bool visible) noexcept;
-	bool Reparent(HWND parent) noexcept;
+	bool Reparent(cxx::WindowMessage::Handle parent) noexcept;
 	void SetPalette(const theme::ThemePalette& palette);
 	void SetManagementService(senp::ISenpManagementService* service) noexcept;
 	//! Test seam replacing MessageBoxW: hooks can answer programmatically and
 	//! simulate a Close() mid-modal to prove post-modal re-validation. An empty
 	//! hook keeps the real modal.
 	void SetMessageBoxHook(
-		std::function<int(HWND, const std::wstring&, const std::wstring&, UINT)> hook) noexcept
+		std::function<int(cxx::WindowMessage::Handle, const std::wstring&, const std::wstring&, UINT)> hook) noexcept
 	{
 		m_messageBox = std::move(hook);
 	}
@@ -85,7 +87,7 @@ public:
 	void InstallDeveloperPackage();
 	[[nodiscard]] bool CanInstallDeveloperPackage() const noexcept { return m_service != nullptr; }
 
-	[[nodiscard]] HWND GetHwnd() const noexcept { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_window.get(); }
 
 	//! Row-action kinds: Install/Uninstall on built-ins; Enable/Disable plus
 	//! Uninstall on installed non-built-ins; Uninstall only on invalid rows.
@@ -105,26 +107,47 @@ public:
 	};
 
 private:
-	struct ExtensionRow final {
-		std::wstring name;
-		std::wstring description;
-		std::wstring publisher;
-		std::wstring status;
-		bool deEmphasized = false;
+	class ExtensionRow final {
+		friend class CExtensionsWorkbenchTool;
+	public:
+		ExtensionRow(std::wstring title, std::wstring detail, std::wstring author,
+			std::wstring statusText, bool disabled)
+			: name(std::move(title)), description(std::move(detail)), publisher(std::move(author)),
+			  status(std::move(statusText)), deEmphasized(disabled) {}
+	private:
+		std::wstring name{};
+		std::wstring description{};
+		std::wstring publisher{};
+		std::wstring status{};
+		bool deEmphasized{};
 	};
-	struct ActionButtonState final {
-		HWND window = nullptr;
+	// A modal or a service callback may rebuild the rows or close the view.
+	// The request owns the identity and never retains the button's window.
+	struct RowCommand final {
+		const std::wstring extensionId;
+		const std::wstring stateName;
+		const ERowAction action;
+		const ERowTarget target;
+
+		RowCommand(const std::wstring& id, const std::wstring& stateFile,
+			ERowAction requestedAction, ERowTarget requestedTarget)
+			: extensionId(id), stateName(stateFile), action(requestedAction), target(requestedTarget) {}
+	};
+	class ActionButtonState final {
+		friend class CExtensionsWorkbenchTool;
+		[[nodiscard]] RowCommand Command() const { return { extensionId, stateName, action, target }; }
+		cxx::WindowMessage::Handle window = nullptr;
 		std::wstring extensionId;
 		//! The `profiles/` state file name for Invalid targets (`<id>.json` is
 		//! derived for Package targets).
 		std::wstring stateName;
-		std::wstring label;
+		std::wstring label{};
 		RECT bounds{};
-		int preferredWidth = 0;
+		int preferredWidth{};
 		std::size_t rowIndex = 0;
 		ERowAction action = ERowAction::Install;
 		ERowTarget target = ERowTarget::BuiltIn;
-		bool visible = false;
+		bool visible{};
 		bool hovered = false;
 		bool trackingMouse = false;
 	};
@@ -133,10 +156,10 @@ private:
 		Cancelled,
 		Failed,
 	};
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
-	static LRESULT CALLBACK ActionButtonSubclassProc(HWND window, UINT message, WPARAM wParam,
-		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
-	LRESULT HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	static LRESULT CALLBACK ActionButtonSubclassProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam,
+		cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
+	LRESULT HandleMessage(const MSG& event);
 	void ApplyLayout();
 	void RecreateDerivedFonts();
 	void ReleaseDerivedFonts() noexcept;
@@ -152,7 +175,7 @@ private:
 	void InstallBuiltIn(std::wstring_view extensionId);
 	void UninstallBuiltIn(std::wstring_view extensionId);
 	void SetPackageEnabled(std::wstring_view extensionId, bool enabled);
-	void UninstallPackage(const ActionButtonState& row);
+	void UninstallPackage(const RowCommand& row);
 	//! The service/window pair a modal may have torn down while pumping
 	//! messages. Any path that continues after a ShowModalMessageBox return
 	//! checks it again before touching the service.
@@ -169,7 +192,7 @@ private:
 	[[nodiscard]] EDeveloperPackageInstallResult InstallDeveloperPackagePath(
 		std::wstring_view packagePath);
 	void HandleDroppedFiles(HDROP drop) noexcept;
-	[[nodiscard]] ActionButtonState* FindActionButton(HWND window) noexcept;
+	[[nodiscard]] ActionButtonState* FindActionButton(cxx::WindowMessage::Handle window) noexcept;
 	//! The banner's text: the management diagnostic first, then the runtime
 	//! one; the single strip clips whatever will not fit.
 	[[nodiscard]] std::wstring ComposeDiagnosticText(const std::wstring& management) const;
@@ -178,8 +201,7 @@ private:
 	void UpdateContentMetrics();
 	[[nodiscard]] int DiagnosticHeight() const noexcept;
 
-	HWND m_parent = nullptr;
-	HWND m_window = nullptr;
+	cxx::ResourceHolder<&::DestroyWindow> m_window;
 	RECT m_bounds{};
 	unsigned int m_dpi = 96;
 	theme::ThemePalette m_palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
@@ -196,7 +218,7 @@ private:
 	std::function<std::optional<workbench::SenpWindowExtensionExclusion>(std::wstring_view)> m_exclusionQuery;
 	std::function<std::wstring()> m_runtimeDiagnosticQuery;
 	std::function<void()> m_extensionsChanged;
-	std::function<int(HWND, const std::wstring&, const std::wstring&, UINT)> m_messageBox;
+	std::function<int(cxx::WindowMessage::Handle, const std::wstring&, const std::wstring&, UINT)> m_messageBox;
 	int m_scrollOffset = 0;
 	int m_contentHeight = 0;
 	bool m_active = false;

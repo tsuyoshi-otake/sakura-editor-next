@@ -23,7 +23,13 @@
 
 #include "StdAfx.h"
 #include "CViewCommander.h"
+#include "cxx/WindowMessage.hpp"
 #include "CViewCommander_inline.h"
+
+#include <algorithm>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include "_main/CControlTray.h"
 #include "util/os.h"
@@ -31,28 +37,14 @@
 #include "env/CShareData.h"
 #include "config/system_constants.h"
 
-namespace cmd::window {
-
-/*!
- * @brief 編集ウインドウのウインドウハンドルを取得する
- *
- * @throws 編集ウインドウが未作成のとき
- */
-_Ret_maybenull_
-HWND GetMainWindow()
-{
-	return GetEditWnd().GetHwnd();
-}
-
 /*!
  * @brief 上下に分割
  *
  * @date 2000/09/17 jepro 説明の「縦」を「上下に」に変更
  */
-void Command_SPLIT_V( void )
+void CViewCommander::Command_SPLIT_V()
 {
-	GetEditWnd().m_cSplitterWnd.VSplitOnOff();
-	return;
+	GetEditWindow()->m_cSplitterWnd.VSplitOnOff();
 }
 
 /*!
@@ -60,10 +52,9 @@ void Command_SPLIT_V( void )
  *
  * @date 2000/09/17 jepro 説明の「横」を「左右に」に変更
  */
-void Command_SPLIT_H( void )
+void CViewCommander::Command_SPLIT_H()
 {
-	GetEditWnd().m_cSplitterWnd.HSplitOnOff();
-	return;
+	GetEditWindow()->m_cSplitterWnd.HSplitOnOff();
 }
 
 /*!
@@ -71,54 +62,33 @@ void Command_SPLIT_H( void )
  *
  * @date 2000/09/17 jepro 説明に「に」を追加
  */
-void Command_SPLIT_VH( void )
+void CViewCommander::Command_SPLIT_VH()
 {
-	GetEditWnd().m_cSplitterWnd.VHSplitOnOff();
-	return;
+	GetEditWindow()->m_cSplitterWnd.VHSplitOnOff();
 }
 
-/* 編集ウィンドウを最大化 */
-void Command_WINMAXIMIZE()
+// A macro may switch the foreground window. Target the frame that owns
+// the command's view, just as for the splitter above.
+void CViewCommander::ShowEditorWindow(int showCommand)
 {
-	if (const auto hEditWnd = GetMainWindow()) {
-		::ShowWindow(hEditWnd, SW_MAXIMIZE);
-	}
-	return;
+	if (const auto hwnd = GetEditWindow()->GetHwnd()) ::ShowWindow(hwnd, showCommand);
 }
-
-/* 編集ウィンドウを最小化 */
-void Command_WINMINIMIZE()
-{
-	if (const auto hEditWnd = GetMainWindow()) {
-		::ShowWindow(hEditWnd, SW_MINIMIZE);
-	}
-	return;
-}
-
-/* 編集ウィンドウを元のサイズに戻す */
-void Command_WINRESTORE()
-{
-	if (const auto hEditWnd = GetMainWindow()) {
-		::ShowWindow(hEditWnd, SW_RESTORE);
-	}
-	return;
-}
-
-} // namespace cmd::window
 
 /* ウィンドウを閉じる */
 void CViewCommander::Command_WINCLOSE( void )
 {
-	/* 閉じる */
-	::PostMessage( GetMainWindow(), MYWM_CLOSE, 0, 								// 2007.02.13 ryoji WM_CLOSE→MYWM_CLOSEに変更
-		(LPARAM)CAppNodeManager::getInstance()->GetNextTab( GetMainWindow() ) );	// タブまとめ時、次のタブに移動	2013/4/10 Uchi
+	// MYWM_CLOSE keeps the next-tab handoff on the initiating frame.
+	const auto frame = GetEditWindow()->GetHwnd();
+	if (!frame) return;
+	const auto nextTab = CAppNodeManager::getInstance()->GetNextTab(frame);
+	::PostMessage(frame, MYWM_CLOSE, 0, cxx::WindowMessage::ToLong(nextTab));
 	return;
 }
 
 /* すべてのウィンドウを閉じる */	//Oct. 7, 2000 jepro 「編集ウィンドウの全終了」という説明を左記のように変更
 void CViewCommander::Command_FILECLOSEALL( void )
 {
-	int nGroup = CAppNodeManager::getInstance()->GetEditNode( GetMainWindow() )->GetGroup();
+	int nGroup = CAppNodeGroupHandle( GetMainWindow() );
 	CControlTray::CloseAllEditor( TRUE, GetMainWindow(), FALSE, nGroup );	// 2006.12.25, 2007.02.13 ryoji 引数追加
 	return;
 }
@@ -127,23 +97,16 @@ void CViewCommander::Command_FILECLOSEALL( void )
 // 2009.12.26 syat このウィンドウ以外を閉じるとの兼用化
 void CViewCommander::Command_TAB_CLOSEOTHER( void )
 {
-	int nGroup = 0;
-
-	// ウィンドウ一覧を取得する
-	EditNode* pEditNode;
-	int nCount = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNode, TRUE );
-	if( 0 >= nCount )return;
-
-	for( int i = 0; i < nCount; i++ ){
-		if( pEditNode[i].m_hWnd == GetMainWindow() ){
-			pEditNode[i].m_hWnd = nullptr;		//自分自身は閉じない
-			nGroup = pEditNode[i].m_nGroup;
-		}
-	}
-
-	//終了要求を出す
-	CAppNodeGroupHandle(nGroup).RequestCloseEditor( pEditNode, nCount, FALSE, TRUE, GetMainWindow() );
-	delete []pEditNode;
+	auto editors = CAppNodeManager::getInstance()->GetOpenedWindowArr(true);
+	if (editors.empty()) return;
+	const auto owner = GetMainWindow();
+	int group = 0;
+	std::erase_if(editors, [&](const EditNode& node) {
+		if (node.GetHwnd() != owner) return false;
+		group = node.GroupId();
+		return true;
+	});
+	CAppNodeGroupHandle(group).RequestCloseEditor(editors, FALSE, TRUE, owner);
 	return;
 }
 
@@ -164,7 +127,7 @@ void CViewCommander::Command_WINLIST( int nCommandFrom )
 void CViewCommander::Command_DLGWINLIST( void )
 {
 	DWORD dwPid;
-	HWND hwnd = GetDllShareData().m_sHandles.m_hwndTray;
+	const auto hwnd = GetEditWindow()->GetShareData()->Endpoints().TrayWindow();
 	::GetWindowThreadProcessId(hwnd, &dwPid);
 	::AllowSetForegroundWindow(dwPid);
 	::PostMessage(hwnd, MYWM_DLGWINLIST, 0, 0);
@@ -182,267 +145,138 @@ void CViewCommander::Command_DLGWINLIST( void )
 */
 void CViewCommander::Command_CASCADE( void )
 {
-	int i;
-
-	/* 現在開いている編集窓のリストを取得する */
-	EditNode*	pEditNodeArr;
-	int			nRowNum = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNodeArr, TRUE/*FALSE*/, TRUE );
-
-	if( nRowNum > 0 ){
-		struct WNDARR {
-			HWND	hWnd;
-			int		newX;
-			int		newY;
-		};
-
-		WNDARR*	pWndArr = new WNDARR[nRowNum];
-		int		count = 0;	//	処理対象ウィンドウカウント
-		// Mar. 20, 2004 genta 現在のウィンドウを末尾に持っていくのに使う
-		int		current_win_index = -1;
-
-		// -----------------------------------------
-		//	ウィンドウ(ハンドル)リストの作成
-		// -----------------------------------------
-
-		for( i = 0; i < nRowNum; ++i ){
-			if( ::IsIconic( pEditNodeArr[i].GetHwnd() ) ){	//	最小化しているウィンドウは無視。
-				continue;
-			}
-			if( !::IsWindowVisible( pEditNodeArr[i].GetHwnd() ) ){	//	不可視ウィンドウは無視。
-				continue;
-			}
-			//	Mar. 20, 2004 genta
-			//	現在のウィンドウを末尾に持っていくためここではスキップ
-			if( pEditNodeArr[i].GetHwnd() == CEditWnd::getInstance()->GetHwnd() ){
-				current_win_index = i;
-				continue;
-			}
-			pWndArr[count].hWnd = pEditNodeArr[i].GetHwnd();
-			count++;
+	// ワーク領域の計算、全ウィンドウの復元、Z 順の配置を別々に行う。
+	// 途中でメッセージ処理が走っても、配置先と座標の組を取り違えない。
+	class CascadeTarget final {
+	public:
+		explicit CascadeTarget(cxx::WindowMessage::Handle window) noexcept : m_window(window) {}
+		void SetOrigin(int x, int y) noexcept { m_origin = { x, y }; }
+		void Restore() const { ::ShowWindow(m_window, SW_RESTORE | SW_SHOWNA); }
+		void PlaceBelow(const CascadeTarget* above, int width, int height) const
+		{
+			::SetWindowPos(m_window, above ? above->m_window : HWND_TOP,
+				m_origin.x, m_origin.y, width, height, above ? SWP_NOACTIVATE : 0);
 		}
 
-		//	Mar. 20, 2004 genta
-		//	現在のウィンドウを末尾に挿入 inspired by crayonzen
-		if( current_win_index >= 0 ){
-			pWndArr[count].hWnd = pEditNodeArr[current_win_index].GetHwnd();
-			count++;
-		}
+	private:
+		const cxx::WindowMessage::Handle m_window;
+		POINT m_origin{};
+	};
 
-		//	デスクトップサイズを得る
-		RECT	rcDesktop;
-		//	May 01, 2004 genta マルチモニタ対応
-		::GetMonitorWorkRect( m_pCommanderView->GetHwnd(), &rcDesktop );
-		
-		int width = (rcDesktop.right - rcDesktop.left ) * 4 / 5; // Mar. 9, 2003 genta 整数演算のみにする
-		int height = (rcDesktop.bottom - rcDesktop.top ) * 4 / 5;
-		int w_delta = ::GetSystemMetrics(SM_CXSIZEFRAME) + ::GetSystemMetrics(SM_CXSIZE);
-		int h_delta = ::GetSystemMetrics(SM_CYSIZEFRAME) + ::GetSystemMetrics(SM_CYSIZE);
-		int w_offset = rcDesktop.left; //Mar. 19, 2004 crayonzen 絶対値だとエクスプローラーのウィンドウに重なるので
-		int h_offset = rcDesktop.top; //初期値をデスクトップ内に収める。
-
-		// -----------------------------------------
-		//	座標計算
-		//
-		//	Mar. 19, 2004 crayonzen
-		//		左上をデスクトップ領域に合わせる(タスクバーが上・左にある場合のため)．
-		//		ウィンドウが右下からはみ出たら左上に戻るが，
-		//		2周目以降は開始位置を右にずらしてアイコンが見えるようにする．
-		//
-		//	Mar. 20, 2004 genta ここでは計算値を保管するだけでウィンドウの再配置は行わない
-		// -----------------------------------------
-
-		int roundtrip = 0; //２度目の描画以降で使用するカウント
-		int sw_offset = w_delta; //右スライドの幅
-
-		for(i = 0; i < count; ++i ){
-			if (w_offset + width > rcDesktop.right || h_offset + height > rcDesktop.bottom){
-				++roundtrip;
-				if ((rcDesktop.right - rcDesktop.left) - sw_offset * roundtrip < width){
-					//	これ以上右にずらせないときはしょうがないから左上に戻る
-					roundtrip = 0;
-				}
-				//	ウィンドウ領域の左上にセット
-				//	craonzen 初期値修正(２度目以降の描画で少しづつスライド)
-				w_offset = rcDesktop.left + sw_offset * roundtrip;
-				h_offset = rcDesktop.top;
-			}
-			
-			pWndArr[i].newX = w_offset;
-			pWndArr[i].newY = h_offset;
-
-			w_offset += w_delta;
-			h_offset += h_delta;
-		}
-
-		// -----------------------------------------
-		//	最大化/非表示解除
-		//	最大化されたウィンドウを元に戻す．これがないと，最大化ウィンドウが
-		//	最大化状態のまま並び替えられてしまい，その後最大化動作が変になる．
-		//
-		//	Sep. 04, 2004 genta
-		// -----------------------------------------
-		for( i = 0; i < count; i++ ){
-			::ShowWindow( pWndArr[i].hWnd, SW_RESTORE | SW_SHOWNA );
-		}
-
-		// -----------------------------------------
-		//	ウィンドウ配置
-		//
-		//	Mar. 20, 2004 genta APIを素直に使ってZ-Orderの上から下の順で並べる．
-		// -----------------------------------------
-
-		// まずカレントを最前面に
-		i = count - 1;
-
-		if (0 <= i) {
-			::SetWindowPos(
-				pWndArr[i].hWnd, HWND_TOP,
-				pWndArr[i].newX, pWndArr[i].newY,
-				width, height,
-				0
-			);
-		}
-
-		// 残りを1つずつ下に入れていく
-		while( --i >= 0 ){
-			::SetWindowPos(
-				pWndArr[i].hWnd, pWndArr[i + 1].hWnd,
-				pWndArr[i].newX, pWndArr[i].newY,
-				width, height,
-				SWP_NOACTIVATE
-			);
-		}
-
-		delete [] pWndArr;
-		delete [] pEditNodeArr;
+	const auto nodes = CAppNodeManager::getInstance()->GetOpenedWindowArr(true, true);
+	const auto active = GetEditWindow()->GetHwnd();
+	std::vector<CascadeTarget> targets;
+	targets.reserve(nodes.size());
+	bool includeActive = false;
+	for (const auto& node : nodes) {
+		const auto hwnd = node.GetHwnd();
+		if (::IsIconic(hwnd) || !::IsWindowVisible(hwnd)) continue;
+		// Mar. 20, 2004 genta 現在のウィンドウは末尾に挿入する。
+		if (hwnd == active) includeActive = true;
+		else targets.emplace_back(hwnd);
 	}
-	return;
+	if (includeActive) targets.emplace_back(active);
+	if (targets.empty()) return;
+
+	//	デスクトップサイズを得る
+	RECT	rcDesktop;
+	//	May 01, 2004 genta マルチモニタ対応
+	::GetMonitorWorkRect( m_pCommanderView->GetHwnd(), &rcDesktop );
+
+	int width = (rcDesktop.right - rcDesktop.left ) * 4 / 5; // Mar. 9, 2003 genta 整数演算のみにする
+	int height = (rcDesktop.bottom - rcDesktop.top ) * 4 / 5;
+	int w_delta = ::GetSystemMetrics(SM_CXSIZEFRAME) + ::GetSystemMetrics(SM_CXSIZE);
+	int h_delta = ::GetSystemMetrics(SM_CYSIZEFRAME) + ::GetSystemMetrics(SM_CYSIZE);
+	int w_offset = rcDesktop.left; //Mar. 19, 2004 crayonzen 絶対値だとエクスプローラーのウィンドウに重なるので
+	int h_offset = rcDesktop.top; //初期値をデスクトップ内に収める。
+
+	// -----------------------------------------
+	//	座標計算
+	//
+	//	Mar. 19, 2004 crayonzen
+	//		左上をデスクトップ領域に合わせる(タスクバーが上・左にある場合のため)．
+	//		ウィンドウが右下からはみ出たら左上に戻るが，
+	//		2周目以降は開始位置を右にずらしてアイコンが見えるようにする．
+	//
+	//	Mar. 20, 2004 genta ここでは計算値を保管するだけでウィンドウの再配置は行わない
+	// -----------------------------------------
+
+	int roundtrip = 0; //２度目の描画以降で使用するカウント
+	int sw_offset = w_delta; //右スライドの幅
+
+	for (auto& target : targets) {
+		if (w_offset + width > rcDesktop.right || h_offset + height > rcDesktop.bottom){
+			++roundtrip;
+			if ((rcDesktop.right - rcDesktop.left) - sw_offset * roundtrip < width){
+				//	これ以上右にずらせないときはしょうがないから左上に戻る
+				roundtrip = 0;
+			}
+			//	ウィンドウ領域の左上にセット
+			//	craonzen 初期値修正(２度目以降の描画で少しづつスライド)
+			w_offset = rcDesktop.left + sw_offset * roundtrip;
+			h_offset = rcDesktop.top;
+		}
+
+		target.SetOrigin(w_offset, h_offset);
+
+		w_offset += w_delta;
+		h_offset += h_delta;
+	}
+
+	// -----------------------------------------
+	//	最大化/非表示解除
+	//	最大化されたウィンドウを元に戻す．これがないと，最大化ウィンドウが
+	//	最大化状態のまま並び替えられてしまい，その後最大化動作が変になる．
+	//
+	//	Sep. 04, 2004 genta
+	// -----------------------------------------
+	for (const auto& target : targets) target.Restore();
+
+	// -----------------------------------------
+	//	ウィンドウ配置
+	//
+	//	Mar. 20, 2004 genta APIを素直に使ってZ-Orderの上から下の順で並べる．
+	// -----------------------------------------
+
+	const CascadeTarget* above = nullptr;
+	for (auto it = targets.rbegin(); it != targets.rend(); ++it) {
+		it->PlaceBelow(above, width, height);
+		above = &*it;
+	}
 }
 
-//上下に並べて表示
-void CViewCommander::Command_TILE_V( void )
+// 上下・左右のいずれも同じ対象を同じ順序で並べ、操作元にフォーカスを戻す。
+void CViewCommander::TileEditorWindows(TileDirection direction)
 {
-	int i;
+	const auto nodes = CAppNodeManager::getInstance()->GetOpenedWindowArr(true, true);
+	if (nodes.empty()) return;
 
-	/* 現在開いている編集窓のリストを取得する */
-	EditNode*	pEditNodeArr;
-	int			nRowNum = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNodeArr, TRUE/*FALSE*/, TRUE );
+	const auto active = GetEditWindow()->GetHwnd();
+	RECT desktop{};
+	::GetMonitorWorkRect(m_pCommanderView->GetHwnd(), &desktop);
 
-	if( nRowNum > 0 ){
-		HWND*	phwndArr = new HWND[nRowNum];
-		int		count = 0;
-		//	デスクトップサイズを得る
-		RECT	rcDesktop;
-		//	May 01, 2004 genta マルチモニタ対応
-		::GetMonitorWorkRect( m_pCommanderView->GetHwnd(), &rcDesktop );
-		for( i = 0; i < nRowNum; ++i ){
-			if( ::IsIconic( pEditNodeArr[i].GetHwnd() ) ){	//	最小化しているウィンドウは無視。
-				continue;
-			}
-			if( !::IsWindowVisible( pEditNodeArr[i].GetHwnd() ) ){	//	不可視ウィンドウは無視。
-				continue;
-			}
-			//	From Here Jul. 28, 2002 genta
-			//	現在のウィンドウを先頭に持ってくる
-			if( pEditNodeArr[i].GetHwnd() == CEditWnd::getInstance()->GetHwnd() ){
-				phwndArr[count] = phwndArr[0];
-				phwndArr[0] = CEditWnd::getInstance()->GetHwnd();
-			}
-			else {
-				phwndArr[count] = pEditNodeArr[i].GetHwnd();
-			}
-			//	To Here Jul. 28, 2002 genta
-			count++;
-		}
-		if( count == 0 ){
-			delete[] phwndArr;
-			delete[] pEditNodeArr;
-			return;
-		}
-		int height = (rcDesktop.bottom - rcDesktop.top ) / count;
-		for(i = 0; i < count; ++i ){
-			//	Jul. 21, 2002 genta
-			::ShowWindow( phwndArr[i], SW_RESTORE );
-			::SetWindowPos(
-				phwndArr[i], nullptr,
-				rcDesktop.left, rcDesktop.top + height * i, //Mar. 19, 2004 crayonzen 上端調整
-				rcDesktop.right - rcDesktop.left, height,
-				SWP_NOOWNERZORDER | SWP_NOZORDER
-			);
-		}
-		::SetFocus( phwndArr[0] );	// Aug. 17, 2002 MIK
-
-		delete [] phwndArr;
-		delete [] pEditNodeArr;
+	std::vector<cxx::WindowMessage::Handle> windows;
+	windows.reserve(nodes.size());
+	for (const auto& node : nodes) {
+		const auto hwnd = node.GetHwnd();
+		if (::IsIconic(hwnd) || !::IsWindowVisible(hwnd)) continue;
+		windows.push_back(hwnd);
+		// Jul. 28, 2002 genta 現在のウィンドウと先頭だけを入れ替える。
+		if (hwnd == active) std::swap(windows.front(), windows.back());
 	}
-	return;
-}
+	if (windows.empty()) return;
 
-//左右に並べて表示
-void CViewCommander::Command_TILE_H( void )
-{
-	int i;
-
-	/* 現在開いている編集窓のリストを取得する */
-	EditNode*	pEditNodeArr;
-	int			nRowNum = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNodeArr, TRUE/*FALSE*/, TRUE );
-
-	if( nRowNum > 0 ){
-		HWND*	phwndArr = new HWND[nRowNum];
-		int		count = 0;
-		//	デスクトップサイズを得る
-		RECT	rcDesktop;
-		//	May 01, 2004 genta マルチモニタ対応
-		::GetMonitorWorkRect( m_pCommanderView->GetHwnd(), &rcDesktop );
-		for( i = 0; i < nRowNum; ++i ){
-			if( ::IsIconic( pEditNodeArr[i].GetHwnd() ) ){	//	最小化しているウィンドウは無視。
-				continue;
-			}
-			if( !::IsWindowVisible( pEditNodeArr[i].GetHwnd() ) ){	//	不可視ウィンドウは無視。
-				continue;
-			}
-			//	From Here Jul. 28, 2002 genta
-			//	現在のウィンドウを先頭に持ってくる
-			if( pEditNodeArr[i].GetHwnd() == CEditWnd::getInstance()->GetHwnd() ){
-				phwndArr[count] = phwndArr[0];
-				phwndArr[0] = CEditWnd::getInstance()->GetHwnd();
-			}
-			else {
-				phwndArr[count] = pEditNodeArr[i].GetHwnd();
-			}
-			//	To Here Jul. 28, 2002 genta
-			count++;
-		}
-		if (count == 0) {
-			delete[] phwndArr;
-			delete[] pEditNodeArr;
-			return;
-		}
-		int width = (rcDesktop.right - rcDesktop.left ) / count;
-		for(i = 0; i < count; ++i ){
-			//	Jul. 21, 2002 genta
-			::ShowWindow( phwndArr[i], SW_RESTORE );
-			::SetWindowPos(
-				phwndArr[i], nullptr,
-				width * i + rcDesktop.left, rcDesktop.top, // Oct. 18, 2003 genta タスクバーが左にある場合を考慮
-				width, rcDesktop.bottom - rcDesktop.top,
-				SWP_NOOWNERZORDER | SWP_NOZORDER
-			);
-		}
-		::SetFocus( phwndArr[0] );	// Aug. 17, 2002 MIK
-		delete [] phwndArr;
-		delete [] pEditNodeArr;
+	const int count = static_cast<int>(windows.size());
+	const bool rows = direction == TileDirection::Rows;
+	const int width = (desktop.right - desktop.left) / (rows ? 1 : count);
+	const int height = (desktop.bottom - desktop.top) / (rows ? count : 1);
+	for (int i = 0; i < count; ++i) {
+		::ShowWindow(windows[i], SW_RESTORE);
+		::SetWindowPos(windows[i], nullptr,
+			desktop.left + (rows ? 0 : width * i), desktop.top + (rows ? height * i : 0),
+			width, height, SWP_NOOWNERZORDER | SWP_NOZORDER);
 	}
-	return;
-}
-
-//	from CViewCommander_New.cpp
-/*! 常に手前に表示
-	@date 2004.09.21 Moca
-*/
-void CViewCommander::Command_WINTOPMOST( LPARAM lparam )
-{
-	GetEditWindow()->WindowTopMost( int(lparam) );
+	::SetFocus(windows.front()); // Aug. 17, 2002 MIK
 }
 
 //Start 2004.07.14 Kazika 追加
@@ -457,13 +291,14 @@ void CViewCommander::Command_WINTOPMOST( LPARAM lparam )
 void CViewCommander::Command_BIND_WINDOW( void )
 {
 	//タブモードであるならば
-	if (GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd)
+	if (m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWnd)
 	{
 		//タブウィンドウの設定を変更
-		GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin = !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin;
+		auto& multiWindow = GetEditWindow()->GetShareData()->EditCommonSettings().m_sTabBar.m_bDispTabWndMultiWin;
+		multiWindow = !multiWindow;
 
 		// まとめるときは WS_EX_TOPMOST 状態を同期する	// 2007.05.18 ryoji
-		if( !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin )
+		if( !m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWndMultiWin )
 		{
 			GetEditWindow()->WindowTopMost(
 				( (DWORD)::GetWindowLongPtr( GetEditWindow()->GetHwnd(), GWL_EXSTYLE ) & WS_EX_TOPMOST )? 1: 2
@@ -475,8 +310,8 @@ void CViewCommander::Command_BIND_WINDOW( void )
 		CAppNodeManager::getInstance()->ResetGroupId();
 		CAppNodeGroupHandle(0).PostMessageToAllEditors(
 			MYWM_TAB_WINDOW_NOTIFY,						//タブウィンドウイベント
-			(WPARAM)((GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin) ? TWNT_MODE_DISABLE : TWNT_MODE_ENABLE),//タブモード有効/無効化イベント
-			(LPARAM)GetEditWindow()->GetHwnd(),	//CEditWndのウィンドウハンドル
+			cxx::WindowMessage::ToWord(m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWndMultiWin ? TWNT_MODE_DISABLE : TWNT_MODE_ENABLE),//タブモード有効/無効化イベント
+			cxx::WindowMessage::ToLong(GetEditWindow()->GetHwnd()),	//CEditWndのウィンドウハンドル
 			m_pCommanderView->GetHwnd());									//自分自身
 		//End 2004.08.27 Kazika
 	}
@@ -486,8 +321,8 @@ void CViewCommander::Command_BIND_WINDOW( void )
 /* グループを閉じる */	// 2007.06.20 ryoji 追加
 void CViewCommander::Command_GROUPCLOSE( void )
 {
-	if( GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd && !GetDllShareData().m_Common.m_sTabBar.m_bDispTabWndMultiWin ){
-		int nGroup = CAppNodeManager::getInstance()->GetEditNode( GetMainWindow() )->GetGroup();
+	if( m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWnd && !m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWndMultiWin ){
+		int nGroup = CAppNodeGroupHandle( GetMainWindow() );
 		CControlTray::CloseAllEditor( TRUE, GetMainWindow(), TRUE, nGroup );
 	}
 	return;
@@ -559,28 +394,14 @@ void CViewCommander::Command_TAB_JOINTPREV( void )
 /* 左をすべて閉じる */		// 2008.11.22 syat
 void CViewCommander::Command_TAB_CLOSELEFT( void )
 {
-	if( GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd ){
-		int nGroup = 0;
-
-		// ウィンドウ一覧を取得する
-		EditNode* pEditNode;
-		int nCount = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNode, TRUE );
-		BOOL bSelfFound = FALSE;
-		if( 0 >= nCount )return;
-
-		for( int i = 0; i < nCount; i++ ){
-			if( pEditNode[i].m_hWnd == GetMainWindow() ){
-				pEditNode[i].m_hWnd = nullptr;		//自分自身は閉じない
-				nGroup = pEditNode[i].m_nGroup;
-				bSelfFound = TRUE;
-			}else if( bSelfFound ){
-				pEditNode[i].m_hWnd = nullptr;		//右は閉じない
-			}
-		}
-
-		//終了要求を出す
-		CAppNodeGroupHandle(nGroup).RequestCloseEditor( pEditNode, nCount, FALSE, TRUE, GetMainWindow() );
-		delete []pEditNode;
+	if( m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWnd ){
+		const auto editors = CAppNodeManager::getInstance()->GetOpenedWindowArr(true);
+		if (editors.empty()) return;
+		const auto owner = GetMainWindow();
+		const auto self = std::ranges::find(editors, owner, &EditNode::GetHwnd);
+		const auto group = self == editors.end() ? 0 : self->GroupId();
+		const std::span<const EditNode> targets(editors.begin(), self);
+		CAppNodeGroupHandle(group).RequestCloseEditor(targets, FALSE, TRUE, owner);
 	}
 	return;
 }
@@ -588,28 +409,14 @@ void CViewCommander::Command_TAB_CLOSELEFT( void )
 /* 右をすべて閉じる */		// 2008.11.22 syat
 void CViewCommander::Command_TAB_CLOSERIGHT( void )
 {
-	if( GetDllShareData().m_Common.m_sTabBar.m_bDispTabWnd ){
-		int nGroup = 0;
-
-		// ウィンドウ一覧を取得する
-		EditNode* pEditNode;
-		int nCount = CAppNodeManager::getInstance()->GetOpenedWindowArr( &pEditNode, TRUE );
-		BOOL bSelfFound = FALSE;
-		if( 0 >= nCount )return;
-
-		for( int i = 0; i < nCount; i++ ){
-			if( pEditNode[i].m_hWnd == GetMainWindow() ){
-				pEditNode[i].m_hWnd = nullptr;		//自分自身は閉じない
-				nGroup = pEditNode[i].m_nGroup;
-				bSelfFound = TRUE;
-			}else if( !bSelfFound ){
-				pEditNode[i].m_hWnd = nullptr;		//左は閉じない
-			}
-		}
-
-		//終了要求を出す
-		CAppNodeGroupHandle(nGroup).RequestCloseEditor( pEditNode, nCount, FALSE, TRUE, GetMainWindow() );
-		delete []pEditNode;
+	if( m_pCommanderView->ViewSettings().m_sTabBar.m_bDispTabWnd ){
+		const auto editors = CAppNodeManager::getInstance()->GetOpenedWindowArr(true);
+		if (editors.empty()) return;
+		const auto owner = GetMainWindow();
+		const auto self = std::ranges::find(editors, owner, &EditNode::GetHwnd);
+		const auto group = self == editors.end() ? 0 : self->GroupId();
+		const std::span<const EditNode> targets(self == editors.end() ? self : self + 1, editors.end());
+		CAppNodeGroupHandle(group).RequestCloseEditor(targets, FALSE, TRUE, owner);
 	}
 	return;
 }
@@ -617,11 +424,10 @@ void CViewCommander::Command_TAB_CLOSERIGHT( void )
 //縦方向に最大化
 void CViewCommander::Command_MAXIMIZE_V( void )
 {
-	HWND	hwndFrame;
-	RECT	rcOrg;
-	RECT	rcDesktop;
-	hwndFrame = GetMainWindow();
-	::GetWindowRect( hwndFrame, &rcOrg );
+	const auto hwndFrame = GetEditWindow()->GetHwnd();
+	RECT rcOrg{};
+	RECT rcDesktop{};
+	if (!hwndFrame || !::GetWindowRect(hwndFrame, &rcOrg)) return;
 	//	May 01, 2004 genta マルチモニタ対応
 	::GetMonitorWorkRect( hwndFrame, &rcDesktop );
 	::SetWindowPos(
@@ -637,12 +443,10 @@ void CViewCommander::Command_MAXIMIZE_V( void )
 //横方向に最大化
 void CViewCommander::Command_MAXIMIZE_H( void )
 {
-	HWND	hwndFrame;
-	RECT	rcOrg;
-	RECT	rcDesktop;
-
-	hwndFrame = GetMainWindow();
-	::GetWindowRect( hwndFrame, &rcOrg );
+	const auto hwndFrame = GetEditWindow()->GetHwnd();
+	RECT rcOrg{};
+	RECT rcDesktop{};
+	if (!hwndFrame || !::GetWindowRect(hwndFrame, &rcOrg)) return;
 	//	May 01, 2004 genta マルチモニタ対応
 	::GetMonitorWorkRect( hwndFrame, &rcDesktop );
 	::SetWindowPos(
@@ -658,26 +462,14 @@ void CViewCommander::Command_MAXIMIZE_H( void )
 /* すべて最小化 */	//	Sept. 17, 2000 jepro 説明の「全て」を「すべて」に統一
 void CViewCommander::Command_MINIMIZE_ALL( void )
 {
-	HWND*	phWndArr;
-	int		i;
-	int		j;
-	j = GetDllShareData().m_sNodes.m_nEditArrNum;
-	if( 0 == j ){
-		return;
-	}
-	phWndArr = new HWND[j];
-	for( i = 0; i < j; ++i ){
-		phWndArr[i] = GetDllShareData().m_sNodes.m_pEditArr[i].GetHwnd();
-	}
-	for( i = 0; i < j; ++i ){
-		if( IsSakuraMainWindow( phWndArr[i] ) )
-		{
-			if( ::IsWindowVisible( phWndArr[i] ) )
-				::ShowWindow( phWndArr[i], SW_MINIMIZE );
+	// ウィンドウ操作が共有配列を変更し得るので、ロック中に順序を保った一覧を取得する。
+	const auto windows = CAppNodeManager::getInstance()->GetOpenedWindowArr(false);
+	for (const auto& node : windows) {
+		const auto hwnd = node.GetHwnd();
+		if (IsSakuraMainWindow(hwnd) && ::IsWindowVisible(hwnd)) {
+			::ShowWindow(hwnd, SW_MINIMIZE);
 		}
 	}
-	delete [] phWndArr;
-	return;
 }
 
 /* 再描画 */

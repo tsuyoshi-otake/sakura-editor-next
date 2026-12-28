@@ -5,7 +5,9 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "view/CEditView.h" // SColorStrategyInfo
+#include "env/CKeyWordSetMgr.h"
+#include "parse/CWordParse.h"
+#include "types/CType.h"
 #include "CColor_KeywordSet.h"
 #include <limits>
 #include "mem/CNativeW.h"
@@ -20,8 +22,9 @@ static int NextWordBreak( const CStringRef& str, const int start );
 //                     キーワードセット                        //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
-CColor_KeywordSet::CColor_KeywordSet()
-: m_nKeywordIndex(0)
+CColor_KeywordSet::CColor_KeywordSet(CKeyWordSetMgr& keywords) noexcept
+: m_keywords(keywords)
+, m_nKeywordIndex(0)
 , m_nCOMMENTEND(0)
 {
 }
@@ -29,7 +32,7 @@ CColor_KeywordSet::CColor_KeywordSet()
 // 2005.01.13 MIK 強調キーワード数追加に伴う配列化
 bool CColor_KeywordSet::BeginColor(const CStringRef& cStr, int nPos)
 {
-	if( ! cStr.IsValid() ) {
+	if( !cStr.IsValid() || nPos < 0 || nPos >= cStr.GetLength() ) {
 		return false; // どうにもできない。
 	}
 
@@ -52,37 +55,26 @@ bool CColor_KeywordSet::BeginColor(const CStringRef& cStr, int nPos)
 
 	const int posNextWordHead = NextWordBreak( cStr, nPos );
 	for( int i = 0; i < MAX_KEYWORDSET_PER_TYPE; ++i ) {
-		if( ! m_pTypeData->m_ColorInfoArr[ COLORIDX_KEYWORD1 + i ].m_bDisp ) {
+		if( ! m_pTypeData->Syntax().Colors()[ COLORIDX_KEYWORD1 + i ].Visible() ) {
 			continue; // 色設定が非表示なのでスキップ。
 		}
-		const int iKwdSet = m_pTypeData->m_nKeyWordSetIdx[i];
-		if( iKwdSet == -1 ) {
-			continue; // キーワードセットが設定されていないのでスキップ。
+		const int iKwdSet = m_pTypeData->Syntax().KeywordSets()[i];
+		if (iKwdSet < 0 || iKwdSet >= m_keywords.m_nKeyWordSetNum || iKwdSet >= MAX_SETNUM) {
+			continue;
 		}
-		int posWordEnd = nPos; ///< nPos...posWordEndがキーワード。
-		int posWordEndCandidate = posNextWordHead; ///< nPos...posWordEndCandidateはキーワード候補。
-		do {
-			const int ret = GetDllShareData().m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.SearchKeyWord2( iKwdSet, cStr.GetPtr() + nPos, posWordEndCandidate - nPos );
-			if( 0 <= ret ) {
-				// 登録されたキーワードだった。
-				posWordEnd = posWordEndCandidate;
-				if( ret == std::numeric_limits<int>::max() ) {
-					// より長いキーワードも存在するので延長してリトライ。
-					continue;
-				}
-				break;
-			} else if( ret == -1 ) {
-				// 登録されたキーワードではなかった。
-				break;
-			} else if( ret == -2 ) {
-				// 長さが足りなかったので延長してリトライ。
-				continue;
-			} else {
-				// 登録されたキーワードではなかった？
-				// CKeyWordSetMgr::SearchKeyWord2()から想定外の戻り値。
-				break;
-			}
-		} while( posWordEndCandidate < cStr.GetLength() && ((posWordEndCandidate = NextWordBreak( cStr, posWordEndCandidate )) != 0) );
+		// Retain the longest complete match while the manager reports a
+		// longer prefix. A failed word break must not retry at the same offset.
+		int posWordEnd = nPos;
+		int candidate = posNextWordHead;
+		while (nPos < candidate && candidate <= cStr.GetLength()) {
+			const int result = m_keywords.SearchKeyWord2(iKwdSet, cStr.GetPtr() + nPos, candidate - nPos);
+			if (result >= 0) posWordEnd = candidate;
+			if (result != -2 && result != (std::numeric_limits<int>::max)()) break;
+			if (candidate == cStr.GetLength()) break;
+			const int next = NextWordBreak(cStr, candidate);
+			if (next <= candidate) break;
+			candidate = next;
+		}
 
 		// nPos...posWordEnd がキーワード。
 		if( nPos < posWordEnd ) {

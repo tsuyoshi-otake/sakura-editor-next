@@ -22,8 +22,8 @@ namespace {
 platform::uri::Uri Uri(std::wstring_view text)
 {
 	const auto parsed = platform::uri::Uri::Parse(text);
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 MarkerRange Range(std::uint32_t startLine, std::uint32_t startColumn,
@@ -34,18 +34,12 @@ MarkerRange Range(std::uint32_t startLine, std::uint32_t startColumn,
 
 ProblemMarker Marker(MarkerRange range, EMarkerSeverity severity, std::string message)
 {
-	ProblemMarker marker;
-	marker.range = range;
-	marker.severity = severity;
-	marker.message = std::move(message);
-	return marker;
+	return { range, severity, std::move(message) };
 }
 
 ProblemsSnapshot Snapshot(std::vector<ProblemResourceSnapshot> resources)
 {
-	ProblemsSnapshot snapshot;
-	snapshot.resources = std::move(resources);
-	return snapshot;
+	return { 0, false, 0, std::move(resources) };
 }
 
 ProblemResourceSnapshot Resource(std::wstring_view uri, std::vector<ProblemMarker> markers)

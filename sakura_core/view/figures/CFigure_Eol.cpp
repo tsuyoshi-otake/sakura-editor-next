@@ -45,10 +45,10 @@ bool CFigure_Eol::Match(const wchar_t* pText, int nTextLen) const
 //$$ 高速化可能。
 bool CFigure_Eol::DrawImp(SColorStrategyInfo* pInfo)
 {
-	CEditView* pcView = pInfo->m_pcView;
+	CEditView* pcView = &pInfo->View();
 
 	// 改行取得
-	const CLayout* pcLayout = pInfo->m_pDispPos->GetLayoutRef();
+	const CLayout* pcLayout = pInfo->GetLayout();
 	CEol cEol = pcLayout->GetLayoutEol();
 	if(cEol.GetLen()){
 		// CFigureSpace::DrawImp_StyleSelectもどき。選択・検索色を優先する
@@ -63,8 +63,8 @@ bool CFigure_Eol::DrawImp(SColorStrategyInfo* pInfo)
 		COLORREF crBack;
 		bool bSelecting = pInfo->GetCurrentColor() != pInfo->GetCurrentColor2();
 		bool blendColor = bSelecting && cCurrentType.GetTextColor() == cCurrentType.GetBackColor(); // 選択混合色
-		CTypeSupport& currentStyle = blendColor ? cCurrentType2 : cCurrentType;
-		CTypeSupport *pcText, *pcBack;
+		const CTypeSupport& currentStyle = blendColor ? cCurrentType2 : cCurrentType;
+		const CTypeSupport *pcText, *pcBack;
 		if( bSelecting && !blendColor ){
 			// 選択文字色固定指定
 			pcText = &cCurrentType;
@@ -87,19 +87,17 @@ bool CFigure_Eol::DrawImp(SColorStrategyInfo* pInfo)
 		}
 		crBack = ResolveVisibleWhitespaceBackground(
 			pInfo->GetCurrentColor(), pInfo->GetCurrentColor2(),
-			::GetBkColor(pInfo->m_gr), crBack);
-		pInfo->m_gr.PushTextForeColor(crText);
-		pInfo->m_gr.PushTextBackColor(crBack);
+			::GetBkColor(pInfo->Graphics()), crBack);
+		pInfo->Graphics().PushTextForeColor(crText);
+		pInfo->Graphics().PushTextBackColor(crBack);
 		bool bTrans = pcView->IsBkBitmap() && cTextType.GetBackColor() == crBack;
-		SFONT sFont;
-		sFont.m_sFontAttr.m_bBoldFont = cSpaceType.IsBoldFont() || currentStyle.IsBoldFont();
-		sFont.m_sFontAttr.m_bUnderLine = cSpaceType.HasUnderLine();
-		sFont.m_hFont = pInfo->m_pcView->GetFontset().ChooseFontHandle( 0, sFont.m_sFontAttr );
-		pInfo->m_gr.PushMyFont(sFont);
+		const SFontAttr attributes{ cSpaceType.IsBoldFont() || currentStyle.IsBoldFont(), cSpaceType.HasUnderLine() };
+		const auto sFont = pInfo->View().GetFontset().ChooseFont(0, attributes);
+		pInfo->Graphics().PushMyFont(sFont);
 
-		DispPos sPos(*pInfo->m_pDispPos);	// 現在位置を覚えておく
+		DispPos sPos(pInfo->Position());	// 現在位置を覚えておく
 
-		if (crText != m_clrPen || m_hPen == nullptr) {
+		if (m_hPen == nullptr || crText != m_clrPen) {
 			if (m_hPen != nullptr) {
 				::DeleteObject(m_hPen);
 			}
@@ -107,14 +105,14 @@ bool CFigure_Eol::DrawImp(SColorStrategyInfo* pInfo)
 			m_clrPen = crText;
 		}
 
-		_DispEOL(pInfo->m_gr, pInfo->m_pDispPos, cEol, pcView, bTrans, m_hPen);
+		_DispEOL(pInfo->Graphics(), &pInfo->Position(), cEol, pcView, bTrans, m_hPen);
 		DrawImp_StylePop(pInfo);
 		DrawImp_DrawUnderline(pInfo, sPos);
 
-		pInfo->m_nPosInLogic+=cEol.GetLen();
+		pInfo->AdvanceInLogic(CLogicInt(cEol.GetLen()));
 	}else{
 		// 無限ループ対策
-		pInfo->m_nPosInLogic += 1;
+		pInfo->AdvanceInLogic(CLogicInt(1));
 		assert_warning( 1 );
 	}
 
@@ -220,7 +218,7 @@ void _DispEOF(
 	cEofType.SetGraphicsState_WhileThisObj(gr);
 	int fontNo = WCODE::GetFontNo('E');
 	int nHeightMargin = pcView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
-	pcView->GetTextDrawer().DispText(gr, pDispPos, nHeightMargin, szEof, nEofLen, bTrans);
+	pcView->GetTextDrawer().DispText(gr, pDispPos, nHeightMargin, szEof, nEofLen, bTrans, false);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -309,7 +307,7 @@ void _DrawEOL(
 )
 {
 	int sx, sy;	//	矢印の先頭
-	HPEN hPenOld = (HPEN)SelectObject(gr, hPen);
+	const auto hPenOld = ::SelectObject(gr, hPen);
 
 	switch( cEol.GetType() ){
 	case EEolType::cr_and_lf:	//	下左矢印

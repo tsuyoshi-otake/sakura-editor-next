@@ -7,6 +7,8 @@
 
 #include "pch.h"
 
+#include <algorithm>
+#include <iterator>
 #include <gtest/gtest.h>
 
 #include "config/WorkspaceContextTypes.h"
@@ -31,17 +33,17 @@ platform::uri::Uri ParseUri(const wchar_t* text)
 {
 	auto parsed = platform::uri::Uri::Parse(text);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 WorkspaceContextSnapshot Context(
 	EWorkspaceKind kind, std::uint64_t generation, std::initializer_list<platform::uri::Uri> folders)
 {
-	WorkspaceContextSnapshot context;
-	context.kind = kind;
-	context.generation = generation;
-	for (const auto& folder : folders) context.folders.push_back({ folder, folder.ToString() });
-	return context;
+	std::vector<WorkspaceFolderDescriptor> descriptors;
+	descriptors.reserve(folders.size());
+	std::ranges::transform(folders, std::back_inserter(descriptors),
+		[](const auto& folder) { return WorkspaceFolderDescriptor(folder, folder.ToString()); });
+	return { generation, 0, kind, std::nullopt, std::move(descriptors), {} };
 }
 
 WorkspaceArtifactDocumentUpdate Update(
@@ -80,8 +82,8 @@ TEST(FolderTaskCatalogRegistry, EmptyFolderAndMultiRootContextsHaveOnlyExplicitF
 	EXPECT_EQ(EFolderTaskCatalogRegistryStatus::Applied,
 		registry.Reconcile(Context(EWorkspaceKind::Folder, 4, { engine }), artifacts).status);
 	ASSERT_EQ(1U, registry.Snapshot().folders.size());
-	EXPECT_TRUE(Folder(registry.Snapshot(), 0).catalog.definitions.empty());
-	EXPECT_FALSE(Folder(registry.Snapshot(), 0).catalog.sourceUri);
+	EXPECT_TRUE(Folder(registry.Snapshot(), 0).Catalog().Definitions().empty());
+	EXPECT_FALSE(Folder(registry.Snapshot(), 0).Catalog().SourceUri());
 
 	EXPECT_EQ(EFolderTaskCatalogRegistryStatus::Applied,
 		registry.Reconcile(Context(EWorkspaceKind::Workspace, 5, { engine, tools }), artifacts).status);
@@ -110,12 +112,14 @@ TEST(FolderTaskCatalogRegistry, FolderOverrideAndWorkspaceFallbackRemainIndepend
 	const auto toolsSnapshot = registry.SnapshotForFolder(tools);
 	ASSERT_TRUE(engineSnapshot);
 	ASSERT_TRUE(toolsSnapshot);
-	ASSERT_EQ(1U, engineSnapshot->catalog.definitions.size());
-	ASSERT_EQ(1U, toolsSnapshot->catalog.definitions.size());
-	EXPECT_EQ(L"engine", engineSnapshot->catalog.definitions.front().label);
-	EXPECT_EQ(L"workspace", toolsSnapshot->catalog.definitions.front().label);
-	EXPECT_EQ(engineTasks.ToString(), engineSnapshot->catalog.sourceUri->ToString());
-	EXPECT_EQ(workspace.ToString(), toolsSnapshot->catalog.sourceUri->ToString());
+	EXPECT_EQ(engine.ToString(), engineSnapshot->FolderUri().ToString());
+	EXPECT_EQ(tools.ToString(), toolsSnapshot->FolderUri().ToString());
+	ASSERT_EQ(1U, engineSnapshot->Catalog().Definitions().size());
+	ASSERT_EQ(1U, toolsSnapshot->Catalog().Definitions().size());
+	EXPECT_EQ(L"engine", engineSnapshot->Catalog().Definitions().front().Label());
+	EXPECT_EQ(L"workspace", toolsSnapshot->Catalog().Definitions().front().Label());
+	EXPECT_EQ(engineTasks.ToString(), engineSnapshot->Catalog().SourceUri()->ToString());
+	EXPECT_EQ(workspace.ToString(), toolsSnapshot->Catalog().SourceUri()->ToString());
 }
 
 TEST(FolderTaskCatalogRegistry, FolderOrderIsIdentityNoOpAndTopologyChangesOnlyAffectedSlots)
@@ -150,16 +154,16 @@ TEST(FolderTaskCatalogRegistry, RemovingFolderDocumentCanFallBackToOlderWorkspac
 	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, folderTasks, 16, 9,
 		R"json({"version":"2.0.0","tasks":[{"label":"folder-new","command":"folder"}]})json", engine)).Succeeded());
 	ASSERT_TRUE(registry.Reconcile(Context(EWorkspaceKind::Folder, 16, { engine }), artifacts).Succeeded());
-	EXPECT_EQ(L"folder-new", registry.SnapshotForFolder(engine)->catalog.definitions.front().label);
+	EXPECT_EQ(L"folder-new", registry.SnapshotForFolder(engine)->Catalog().Definitions().front().Label());
 
 	ASSERT_TRUE(artifacts.Remove(Removal(EWorkspaceArtifactDocumentSource::Folder, folderTasks, 16, 10, engine)).Succeeded());
 	EXPECT_EQ(EFolderTaskCatalogRegistryStatus::Applied,
 		registry.Reconcile(Context(EWorkspaceKind::Folder, 16, { engine }), artifacts).status);
 	const auto fallback = registry.SnapshotForFolder(engine);
 	ASSERT_TRUE(fallback);
-	ASSERT_EQ(1U, fallback->catalog.definitions.size());
-	EXPECT_EQ(L"workspace-old", fallback->catalog.definitions.front().label);
-	EXPECT_EQ(1U, fallback->catalog.revision);
+	ASSERT_EQ(1U, fallback->Catalog().Definitions().size());
+	EXPECT_EQ(L"workspace-old", fallback->Catalog().Definitions().front().Label());
+	EXPECT_EQ(1U, fallback->Catalog().Revision());
 }
 
 TEST(FolderTaskCatalogRegistry, GenerationResetAndKnownAbsencePublishEmptyPresentFolderSlot)
@@ -176,8 +180,8 @@ TEST(FolderTaskCatalogRegistry, GenerationResetAndKnownAbsencePublishEmptyPresen
 		registry.Reconcile(Context(EWorkspaceKind::Folder, 21, { engine }), artifacts).status);
 	const auto reset = registry.SnapshotForFolder(engine);
 	ASSERT_TRUE(reset);
-	EXPECT_TRUE(reset->catalog.definitions.empty());
-	EXPECT_FALSE(reset->catalog.sourceUri);
+	EXPECT_TRUE(reset->Catalog().Definitions().empty());
+	EXPECT_FALSE(reset->Catalog().SourceUri());
 	EXPECT_EQ(21U, registry.Snapshot().generation);
 }
 
@@ -194,7 +198,7 @@ TEST(FolderTaskCatalogRegistry, InvalidArtifactRetainsServiceLastGoodAndRegistry
 		R"json({"tasks":{"version":"2.0.0","tasks":"bad"}})json")).Succeeded());
 	EXPECT_EQ(EFolderTaskCatalogRegistryStatus::NoChange,
 		registry.Reconcile(Context(EWorkspaceKind::Folder, 25, { engine }), artifacts).status);
-	EXPECT_EQ(L"good", registry.SnapshotForFolder(engine)->catalog.definitions.front().label);
+	EXPECT_EQ(L"good", registry.SnapshotForFolder(engine)->Catalog().Definitions().front().Label());
 }
 
 TEST(FolderTaskCatalogRegistry, StoppedArtifactBatchDoesNotPublishASeparatelyReadEmptyTopology)
@@ -211,7 +215,7 @@ TEST(FolderTaskCatalogRegistry, StoppedArtifactBatchDoesNotPublishASeparatelyRea
 	EXPECT_EQ(EFolderTaskCatalogRegistryStatus::CatalogRejected,
 		registry.Reconcile(Context(EWorkspaceKind::Folder, 29, { engine }), artifacts).status);
 	EXPECT_EQ(accepted.revision, registry.Snapshot().revision);
-	EXPECT_EQ(L"good", registry.SnapshotForFolder(engine)->catalog.definitions.front().label);
+	EXPECT_EQ(L"good", registry.SnapshotForFolder(engine)->Catalog().Definitions().front().Label());
 }
 
 TEST(FolderTaskCatalogRegistry, BuildAndTestPromptWithoutAnExplicitRunnableDefault)
@@ -233,12 +237,12 @@ TEST(FolderTaskCatalogRegistry, BuildAndTestPromptWithoutAnExplicitRunnableDefau
 	const auto build = SelectTaskCommandCandidates(folders, L"build");
 	EXPECT_FALSE(build.runDirectly);
 	ASSERT_EQ(2U, build.candidates.size());
-	EXPECT_EQ(L"debug", build.candidates[0].label);
-	EXPECT_EQ(L"release", build.candidates[1].label);
+	EXPECT_EQ(L"debug", build.candidates[0].Label());
+	EXPECT_EQ(L"release", build.candidates[1].Label());
 	const auto test = SelectTaskCommandCandidates(folders, L"test");
 	EXPECT_FALSE(test.runDirectly);
 	ASSERT_EQ(1U, test.candidates.size());
-	EXPECT_EQ(L"unit", test.candidates.front().label);
+	EXPECT_EQ(L"unit", test.candidates.front().Label());
 	EXPECT_EQ(4U, SelectTaskCommandCandidates(folders, {}).candidates.size());
 }
 
@@ -259,7 +263,7 @@ TEST(FolderTaskCatalogRegistry, OnlyOneDistinctDefaultMayBypassTheGroupPicker)
 	const auto single = SelectTaskCommandCandidates(registry.Snapshot().folders, L"test");
 	ASSERT_EQ(1U, single.candidates.size());
 	EXPECT_TRUE(single.runDirectly);
-	EXPECT_EQ(L"workspace", single.candidates.front().command);
+	EXPECT_EQ(L"workspace", single.candidates.front().Command());
 	const auto missing = SelectTaskCommandCandidates(registry.Snapshot().folders, L"build");
 	EXPECT_FALSE(missing.runDirectly);
 	EXPECT_TRUE(missing.candidates.empty());
@@ -275,7 +279,7 @@ TEST(FolderTaskCatalogRegistry, OnlyOneDistinctDefaultMayBypassTheGroupPicker)
 	ASSERT_EQ(2U, multiple.candidates.size());
 	EXPECT_FALSE(multiple.runDirectly);
 	// Registry snapshots enumerate slots by identity, not workspace order.
-	EXPECT_THAT((std::vector<std::wstring>{ multiple.candidates[0].command, multiple.candidates[1].command }),
+	EXPECT_THAT((std::vector<std::wstring>{ multiple.candidates[0].Command(), multiple.candidates[1].Command() }),
 		::testing::UnorderedElementsAre(L"engine", L"workspace"));
 }
 

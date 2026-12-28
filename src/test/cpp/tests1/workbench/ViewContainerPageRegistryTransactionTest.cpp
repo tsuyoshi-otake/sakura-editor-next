@@ -10,6 +10,7 @@
 
 #include "workbench/viewcontainer/ViewContainerPageRegistry.h"
 
+#include <array>
 #include <memory>
 #include <string>
 #include <utility>
@@ -20,11 +21,8 @@ namespace {
 
 [[nodiscard]] ViewContainerPageDescriptor Descriptor(std::string id)
 {
-	return {
-		.containerId = std::move(id),
-		.supportedLocations = { layout::EViewContainerLocation::Sidebar },
-		.factory = [] { return std::unique_ptr<IViewContainerPage>{}; },
-	};
+	return { std::move(id), { layout::EViewContainerLocation::Sidebar },
+		[] { return std::unique_ptr<IViewContainerPage>{}; } };
 }
 
 TEST(ViewContainerPageRegistryTransaction, PublishesPreparedBatchExactlyOnce)
@@ -37,13 +35,18 @@ TEST(ViewContainerPageRegistryTransaction, PublishesPreparedBatchExactlyOnce)
 	ASSERT_EQ(2U, prepared.PreparedCount());
 	ASSERT_TRUE(registry.CanCommit(prepared));
 	EXPECT_EQ(nullptr, registry.Find("sample.first"));
-	EXPECT_EQ(EViewContainerPageRegistrationStatus::Registered,
-		registry.Commit(std::move(prepared)).status);
+	const auto first = registry.Commit(prepared);
+	EXPECT_EQ(EViewContainerPageRegistrationStatus::Registered, first.status);
+	EXPECT_EQ(2U, first.registeredCount);
 	EXPECT_NE(nullptr, registry.Find("sample.first"));
 	EXPECT_NE(nullptr, registry.Find("sample.second"));
+	EXPECT_EQ(2U, registry.Size());
 	EXPECT_FALSE(registry.CanCommit(prepared));
-	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		registry.Commit(std::move(prepared)).status);
+	const auto replay = registry.Commit(prepared);
+	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed, replay.status);
+	EXPECT_EQ(0U, replay.registeredCount);
+	EXPECT_NE(nullptr, registry.Find("sample.first"));
+	EXPECT_NE(nullptr, registry.Find("sample.second"));
 	EXPECT_EQ(2U, registry.Size());
 }
 
@@ -51,22 +54,35 @@ TEST(ViewContainerPageRegistryTransaction, RejectsStaleAndForeignPreparedBatches
 {
 	ViewContainerPageRegistry registry;
 	ViewContainerPageRegistry other;
-	auto stale = registry.PrepareBatch({ Descriptor("sample.stale") });
-	auto foreign = registry.PrepareBatch({ Descriptor("sample.foreign") });
-	EXPECT_FALSE(other.CanCommit(foreign));
-	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		other.Commit(std::move(foreign)).status);
-	EXPECT_TRUE(registry.CanCommit(foreign));
+	// Two candidates share one owner and base revision. Only the second is
+	// offered to a foreign registry. Rejection must leave both committable.
+	std::array pending{
+		registry.PrepareBatch({ Descriptor("sample.stale") }),
+		registry.PrepareBatch({ Descriptor("sample.foreign") }),
+	};
+	EXPECT_FALSE(other.CanCommit(pending.back()));
+	const auto rejected = other.Commit(pending.back());
+	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed, rejected.status);
+	EXPECT_EQ(0U, rejected.registeredCount);
+	EXPECT_EQ(0U, other.Size());
+	for (const auto& batch : pending) {
+		EXPECT_TRUE(registry.CanCommit(batch));
+	}
 	ASSERT_EQ(EViewContainerPageRegistrationStatus::Registered,
 		registry.RegisterBatch({ Descriptor("sample.current") }).status);
 
-	EXPECT_FALSE(registry.CanCommit(stale));
-	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		registry.Commit(std::move(stale)).status);
-	EXPECT_EQ(nullptr, registry.Find("sample.stale"));
-	EXPECT_FALSE(registry.CanCommit(foreign));
-	EXPECT_EQ(nullptr, registry.Find("sample.foreign"));
-	EXPECT_EQ(1U, registry.Size());
+	// A real publication now invalidates both batches, including the one
+	// whose earlier submission was rejected by the foreign owner.
+	for (auto& batch : pending) {
+		EXPECT_FALSE(registry.CanCommit(batch));
+		const auto stale = registry.Commit(batch);
+		EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed, stale.status);
+		EXPECT_EQ(0U, stale.registeredCount);
+		EXPECT_EQ(nullptr, registry.Find("sample.stale"));
+		EXPECT_EQ(nullptr, registry.Find("sample.foreign"));
+		EXPECT_NE(nullptr, registry.Find("sample.current"));
+		EXPECT_EQ(1U, registry.Size());
+	}
 }
 
 TEST(ViewContainerPageRegistryTransaction, InvalidPreparationLeavesRegistryUnchanged)
@@ -79,7 +95,7 @@ TEST(ViewContainerPageRegistryTransaction, InvalidPreparationLeavesRegistryUncha
 	EXPECT_FALSE(prepared.Succeeded());
 	EXPECT_FALSE(registry.CanCommit(prepared));
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
-		registry.Commit(std::move(prepared)).status);
+		registry.Commit(prepared).status);
 	EXPECT_EQ(0U, registry.Size());
 }
 

@@ -269,10 +269,11 @@ bool CEditApp::Create(
 								std::make_unique<workbench::editor::persistence::EditorWorkingCopyLifecycleBridge>(
 								inputs->TakeWorkingCopyScope(), *m_workingCopyLifecycle, *m_workingCopyContextSource);
 							m_pcEditWnd = std::make_unique<CEditWnd>(
+								*m_pcEditDoc,
 								*m_editorCoreService,
 								*m_editorServiceLegacyAdapter, *m_legacyEditorBackend, *m_workingCopyCoordinator,
 								*m_workingCopyLifecycleBridge, *m_workbenchRuntime);
-							return m_pcEditWnd->Create(m_pcEditDoc.get(), &m_cIcons, inputs->GetGroupId(),
+							return m_pcEditWnd->Create(&m_cIcons, inputs->GetGroupId(),
 								inputs->TakeSenpToolReadsFactory())
 								? LifecycleSucceeded() : LifecycleFailed();
 						}
@@ -374,7 +375,7 @@ bool CEditApp::FinalizePlatformServices()
 	bool finalized = true;
 	if (m_workbenchRuntime) {
 		const auto stopped = m_workbenchRuntime->Stop();
-		if (stopped.snapshot.state != workbench::EWorkbenchRuntimeState::Stopped) {
+		if (stopped.Snapshot().state != workbench::EWorkbenchRuntimeState::Stopped) {
 			::OutputDebugStringW(L"Workbench runtime did not reach Stopped during editor shutdown.\n");
 			finalized = false;
 		}
@@ -388,10 +389,7 @@ workbench::editor::persistence::EditorWorkingCopyLifecycleResult CEditApp::Resto
 {
 	using namespace workbench::editor::persistence;
 	if (!m_workingCopyLifecycleBridge || !m_pcEditDoc || !m_pcEditWnd) {
-		return {
-			.status = EEditorWorkingCopyLifecycleStatus::Failed,
-			.reason = EEditorWorkingCopyLifecycleReason::InvalidSnapshot,
-		};
+		return { EEditorWorkingCopyLifecycleStatus::Failed, EEditorWorkingCopyLifecycleReason::InvalidSnapshot };
 	}
 	auto result = m_workingCopyLifecycleBridge->Restore(policy, true);
 	if (result.status == EEditorWorkingCopyLifecycleStatus::Succeeded) {
@@ -400,45 +398,27 @@ workbench::editor::persistence::EditorWorkingCopyLifecycleResult CEditApp::Resto
 		// the persisted (or explicit legacy one-input migrated) selection visible.
 		// Any failure after that native commit is terminal for startup: the durable
 		// backup is deliberately left intact for a later recovery attempt.
-		if (!result.restoredInputId || !result.effectiveActiveInputId) {
-			result.status = EEditorWorkingCopyLifecycleStatus::Failed;
-			result.reason = EEditorWorkingCopyLifecycleReason::NativeProjectionFailed;
-			return result;
+		if (!result.RestoredInputId() || !result.EffectiveActiveInputId()) {
+			return std::move(result).ProjectionFailed(EEditorWorkingCopyLifecycleReason::NativeProjectionFailed);
 		}
 		try {
 			m_pcEditDoc->OnChangeSetting(true, false, false);
 		}
 		catch (const std::exception&) {
-			result.status = EEditorWorkingCopyLifecycleStatus::Failed;
-			result.reason = EEditorWorkingCopyLifecycleReason::NativeProjectionFailed;
-			return result;
+			return std::move(result).ProjectionFailed(EEditorWorkingCopyLifecycleReason::NativeProjectionFailed);
 		}
 		switch (m_pcEditWnd->ReconcileRecoveredEditorInput(
-			*result.restoredInputId, *result.effectiveActiveInputId)) {
+			*result.RestoredInputId(), *result.EffectiveActiveInputId())) {
 		case ERecoveredEditorProjectionResult::Succeeded:
 			break;
 		case ERecoveredEditorProjectionResult::CoreActivationFailed:
-			result.status = EEditorWorkingCopyLifecycleStatus::Failed;
-			result.reason = EEditorWorkingCopyLifecycleReason::CoreActivationFailed;
-			break;
+			return std::move(result).ProjectionFailed(EEditorWorkingCopyLifecycleReason::CoreActivationFailed);
 		case ERecoveredEditorProjectionResult::InvalidRecovery:
 		case ERecoveredEditorProjectionResult::NativeProjectionFailed:
-			result.status = EEditorWorkingCopyLifecycleStatus::Failed;
-			result.reason = EEditorWorkingCopyLifecycleReason::NativeProjectionFailed;
-			break;
+			return std::move(result).ProjectionFailed(EEditorWorkingCopyLifecycleReason::NativeProjectionFailed);
 		}
 	}
 	return result;
-}
-
-workbench::editor::EditorCoreService* CEditApp::GetEditorCoreService() noexcept
-{
-	return m_editorCoreService.get();
-}
-
-const workbench::editor::EditorCoreService* CEditApp::GetEditorCoreService() const noexcept
-{
-	return m_editorCoreService.get();
 }
 
 /*! 共通設定 プロパティシート */

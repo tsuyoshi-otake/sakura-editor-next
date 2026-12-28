@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/scm/GitHubRepositoryStatus.h"
 
@@ -91,16 +92,16 @@ constexpr std::size_t kGhVisibilityErrorBytes = 64u * 1024u;
 [[nodiscard]] std::optional<std::string> ReadOriginUrl(std::wstring_view workspaceRoot, HANDLE stop,
 	const GitOutputSink& sink)
 {
-	GitExecutionRequest request;
-	request.workingDirectory = std::wstring(workspaceRoot);
-	request.arguments = { L"remote", L"get-url", L"origin" };
-	request.policy = EGitRequestPolicy::PassiveRepositoryRead;
-	request.timeoutMilliseconds = kGitRemoteTimeoutMilliseconds;
-	request.maximumOutputBytes = kGitRemoteOutputBytes;
+	const GitExecutionRequest request{
+		.workingDirectory = std::wstring(workspaceRoot),
+		.arguments = { L"remote", L"get-url", L"origin" },
+		.policy = EGitRequestPolicy::PassiveRepositoryRead,
+		.timeoutMilliseconds = kGitRemoteTimeoutMilliseconds,
+		.maximumOutputBytes = kGitRemoteOutputBytes,
+	};
 	const auto result = RunGitLogged(request, stop, sink);
 	if (!result.Succeeded()) return std::nullopt;
-	return Trim(std::string_view(
-		reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size()));
+	return Trim(result.OutputBytes());
 }
 
 } // namespace
@@ -117,7 +118,7 @@ EGitHubRepositoryVisibility QueryGitHubRepositoryVisibility(const GitHubReposito
 	if (!platform::IsAbsoluteWindowsPath(workspaceRoot)) return EGitHubRepositoryVisibility::Unknown;
 
 	platform::process::BoundedProcessRequest request(*executable, std::wstring(workspaceRoot),
-		{ L"repo", L"view", Widen(std::string(kGitHubHost) + "/" + repository.owner + "/" + repository.repo),
+		{ L"repo", L"view", Widen(std::string(kGitHubHost) + "/" + repository.FullName()),
 			L"--json", L"visibility", L"--jq", L".visibility" });
 	request.SetEnvironmentOverrides({
 		{ L"GH_FORCE_TTY", L"0" },
@@ -165,26 +166,22 @@ std::optional<GitHubRepositoryRef> ParseGitHubRemoteUrl(std::string_view url)
 
 EGitHubRepositoryVisibility ParseGitHubVisibility(std::string_view standardOutput) noexcept
 {
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> EGitHubRepositoryVisibility {
 		const std::string word = Trim(standardOutput);
 		if (EqualsIgnoreCase(word, "PUBLIC")) return EGitHubRepositoryVisibility::Public;
 		if (EqualsIgnoreCase(word, "PRIVATE")) return EGitHubRepositoryVisibility::Private;
 		if (EqualsIgnoreCase(word, "INTERNAL")) return EGitHubRepositoryVisibility::Internal;
-	}
-	catch (...) {
-	}
-	return EGitHubRepositoryVisibility::Unknown;
+		return EGitHubRepositoryVisibility::Unknown;
+	}, [] { return EGitHubRepositoryVisibility::Unknown; });
 }
 
 std::wstring BuildGitHubRepositoryLabel(
 	const GitHubRepositoryStatus& status, const GitHubRepositoryLabelText& text)
 {
-	if (!status.repository) return {};
-	const bool restricted = status.visibility == EGitHubRepositoryVisibility::Private
-		|| status.visibility == EGitHubRepositoryVisibility::Internal;
-	std::wstring label = restricted ? L"$(lock) " : L"$(repo) ";
-	label += Widen(status.repository->owner + "/" + status.repository->repo);
-	if (const auto& word = VisibilityWord(status.visibility, text); !word.empty()) {
+	if (!status.Repository()) return {};
+	std::wstring label = status.IsRestricted() ? L"$(lock) " : L"$(repo) ";
+	label += Widen(status.Repository()->FullName());
+	if (const auto& word = VisibilityWord(status.Visibility(), text); !word.empty()) {
 		label += L"  ";
 		label += word;
 	}
@@ -194,9 +191,9 @@ std::wstring BuildGitHubRepositoryLabel(
 std::wstring BuildGitHubRepositoryTooltip(
 	const GitHubRepositoryStatus& status, const GitHubRepositoryLabelText& text)
 {
-	if (!status.repository) return {};
-	std::wstring tooltip = Widen(std::string(kGitHubHost) + "/" + status.repository->owner + "/" + status.repository->repo);
-	if (const auto& word = VisibilityWord(status.visibility, text); !word.empty()) {
+	if (!status.Repository()) return {};
+	std::wstring tooltip = Widen(std::string(kGitHubHost) + "/" + status.Repository()->FullName());
+	if (const auto& word = VisibilityWord(status.Visibility(), text); !word.empty()) {
 		tooltip += L" (";
 		tooltip += word;
 		tooltip += L")";

@@ -40,258 +40,132 @@ LPVOID CDlgSameColor::GetHelpIdTable( void )
 	return (LPVOID)p_helpids;
 }
 
-CDlgSameColor::CDlgSameColor()
+BOOL CDlgSameColor::OnLbnSelChange(ControlSource control)
 {
-	return;
+	if (control.id != IDC_LIST_COLORS || control.sender != GetItemHwnd(control.id)) return FALSE;
+	ShowItems(control.sender);
+	return TRUE;
 }
 
-CDlgSameColor::~CDlgSameColor()
+HBRUSH CDlgSameColor::OnListBoxColor(cxx::WindowMessage::Handle source, HDC dc)
 {
-	return;
+	if (source != GetItemHwnd(IDC_LIST_ITEMINFO)) return nullptr;
+	::SetTextColor(dc, ::GetSysColor(COLOR_WINDOWTEXT));
+	::SetBkMode(dc, TRANSPARENT);
+	return ::GetSysColorBrush(COLOR_BTNFACE);
 }
 
-/*!
-	標準以外のメッセージを捕捉する
-*/
-INT_PTR CDlgSameColor::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
+bool CDlgSameColor::DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent,
+	SColorAttr::Channel channel, STypeConfig& types, COLORREF replacement)
 {
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-	switch( wMsg ){
-	case WM_COMMAND:
-		// 色選択リストボックスの選択が変更された場合の処理
-		if( IDC_LIST_COLORS == LOWORD(wParam) && LBN_SELCHANGE == HIWORD(wParam) ){
-			OnSelChangeListColors( (HWND)lParam );
-		}
-		break;
+	if (GetHwnd()) return false;
+	m_channel = channel;
+	m_replacement = replacement;
+	m_rows.clear();
+	m_labels.clear();
+	m_selected.clear();
+	const bool text = channel == SColorAttr::Channel::Text;
+	const auto excluded = text ? COLOR_ATTRIB_NO_TEXT : COLOR_ATTRIB_NO_BACK;
+	const auto& colors = types.Syntax().Colors();
+	for (int index = 0; index < COLORIDX_LAST; ++index) {
+		if (g_ColorAttributeArr[index].fAttribute & excluded) continue;
+		const auto& item = colors[index];
+		const COLORREF color = item.Colors().Value(channel);
+		if (color == replacement) continue;
+		auto [group, added] = m_labels.try_emplace(color);
+		if (added) m_rows.push_back(color);
+		group->second.emplace_back(item.Name());
+	}
+	if (CDialog::DoModal(instance, parent, IDD_SAMECOLOR) != IDOK) return false;
+	for (const auto color : m_selected) types.ReplaceColor(channel, color, replacement);
+	return true;
+}
 
-	case WM_CTLCOLORLISTBOX:
-		{
-			// 項目リストの背景色を設定する処理
-			HWND hwndLB = (HWND)lParam;
-			if( IDC_LIST_ITEMINFO == ::GetDlgCtrlID( hwndLB ) ){
-				HDC hdcLB = (HDC)wParam;
-				::SetTextColor( hdcLB, ::GetSysColor( COLOR_WINDOWTEXT ) );
-				::SetBkMode( hdcLB, TRANSPARENT );
-				return (INT_PTR)::GetSysColorBrush( COLOR_BTNFACE );
-			}
+BOOL CDlgSameColor::OnInitDialog()
+{
+	const auto result = CDialog::OnInitDialog();
+	const auto sample = GetItemHwnd(IDC_STATIC_COLOR);
+	const auto list = GetItemHwnd(IDC_LIST_COLORS);
+	if (!::SetWindowSubclass(sample, ColorControlProc, IDC_STATIC_COLOR, m_replacement)
+		|| !::SetWindowSubclass(list, ColorControlProc, IDC_LIST_COLORS, 0)) {
+		CloseDialog(IDCANCEL);
+		return FALSE;
+	}
+	::SetWindowTextW(GetHwnd(), LS(m_channel == SColorAttr::Channel::Text ? STR_DLGSMCLR_BTN1 : STR_DLGSMCLR_BTN2));
+	for (int i = 0; i < static_cast<int>(m_rows.size()); ++i) {
+		const auto label = std::to_wstring(m_rows[i]);
+		if (ApiWrap::List_AddString(list, label.c_str()) != i ||
+			ApiWrap::List_SetItemData(list, i, FALSE) == LB_ERR) {
+			CloseDialog(IDCANCEL);
+			return FALSE;
 		}
-		break;
-
-	default:
-		break;
+	}
+	if (!m_rows.empty()) {
+		ApiWrap::List_SetCurSel(list, 0);
+		ShowItems(list);
 	}
 	return result;
 }
 
-/*! モーダルダイアログの表示
-	@param wID [in] タイプ別設定ダイアログで押されたボタンID
-	@param pTypes  [in,out] タイプ別設定データ
-	@param cr [in] 指定色
-
-	@date 2006.04.26 ryoji 新規作成
-*/
-int CDlgSameColor::DoModal( HINSTANCE hInstance, HWND hwndParent, WORD wID, STypeConfig* pTypes, COLORREF cr )
+BOOL CDlgSameColor::OnBnClicked(int id)
 {
-	m_wID = wID;
-	m_pTypes = pTypes;
-	m_cr = cr;
-
-	(void)CDialog::DoModal( hInstance, hwndParent, IDD_SAMECOLOR, (LPARAM)nullptr );
-
-	return TRUE;
-}
-
-/*! WM_INITDIALOG 処理
-	@date 2006.04.26 ryoji 新規作成
-*/
-BOOL CDlgSameColor::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
-{
-	BOOL bRet = CDialog::OnInitDialog( hwndDlg, wParam, lParam );
-
-	HWND hwndStatic = GetItemHwnd( IDC_STATIC_COLOR );
-	HWND hwndList = GetItemHwnd( IDC_LIST_COLORS );
-
-	// 指定色スタティック、色選択リストをサブクラス化
-	::SetWindowSubclass(hwndStatic, &ColorStatic_SubclassProc, 0, (DWORD_PTR)this);
-	::SetWindowSubclass(hwndList, &ColorList_SubclassProc, 0, 0);
-
-	WCHAR szText[30];
-	int nItem;
-	int i;
-
-	switch( m_wID )	// タイプ別設定ダイアログで押されたボタンID
-	{
-	case IDC_BUTTON_SAMETEXTCOLOR:
-		// タイプ別設定から文字色を重複しないように取り出す
-		::SetWindowText( GetHwnd(), LS(STR_DLGSMCLR_BTN1) );
-		for( i = 0; i < COLORIDX_LAST; ++i ){
-			if( 0 != (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_TEXT) )
-				continue;
-			if( m_cr != m_pTypes->m_ColorInfoArr[i].m_sColorAttr.m_cTEXT ){
-				_ultow( m_pTypes->m_ColorInfoArr[i].m_sColorAttr.m_cTEXT, szText, 10 );
-				if( LB_ERR == ApiWrap::List_FindStringExact( hwndList, -1, szText ) ){
-					nItem = ApiWrap::List_AddString( hwndList, szText );
-					ApiWrap::List_SetItemData( hwndList, nItem, FALSE ); 
-				}
-			}
-		}
-		break;
-
-	case IDC_BUTTON_SAMEBKCOLOR:
-		// タイプ別設定から背景色を重複しないように取り出す
-		::SetWindowText( GetHwnd(), LS(STR_DLGSMCLR_BTN2) );
-		for( i = 0; i < COLORIDX_LAST; ++i ){
-			if( 0 != (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
-				continue;
-			if( m_cr != m_pTypes->m_ColorInfoArr[i].m_sColorAttr.m_cBACK ){
-				_ultow( m_pTypes->m_ColorInfoArr[i].m_sColorAttr.m_cBACK, szText, 10 );
-				if( LB_ERR == ApiWrap::List_FindStringExact( hwndList, -1, szText ) ){
-					nItem = ApiWrap::List_AddString( hwndList, szText );
-					ApiWrap::List_SetItemData( hwndList, nItem, FALSE ); 
-				}
-			}
-		}
-		break;
-
-	default:
-		CloseDialog( IDCANCEL );
-		break;
-	}
-
-	if( 0 < ApiWrap::List_GetCount( hwndList ) ){
-		ApiWrap::List_SetCurSel( hwndList, 0 );
-		OnSelChangeListColors( hwndList );
-	}
-
-	return bRet;
-}
-
-/*! BN_CLICKED 処理
-	@date 2006.04.26 ryoji 新規作成
-*/
-BOOL CDlgSameColor::OnBnClicked( int wID )
-{
-	HWND hwndList = GetItemHwnd( IDC_LIST_COLORS );
-	int nItemNum = ApiWrap::List_GetCount( hwndList );
-	BOOL bCheck;
-	int i;
-	int j;
-
-	switch( wID ){
-	case IDC_BUTTON_HELP:
-		// ヘルプ	// 2006.10.07 ryoji
-		MyWinHelp( GetHwnd(), HELP_CONTEXT, HLP000316 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
+	if (id == IDC_BUTTON_HELP) {
+		MyWinHelp(GetHwnd(), HELP_CONTEXT, HLP000316);
 		return TRUE;
-
-	case IDC_BUTTON_SELALL:
-	case IDC_BUTTON_SELNOTING:
-		// 全選択／全解除の処理
-		bCheck = (wID == IDC_BUTTON_SELALL);
-		for( i = 0; i < nItemNum; ++i ){
-			ApiWrap::List_SetItemData( hwndList, i, bCheck );
-		}
-		::InvalidateRect( hwndList, nullptr, TRUE );
-		break;
-
-	case IDOK:
-		// タイプ別設定から選択色と同色のものを取り出して指定色に一括変更する
-		WCHAR szText[30];
-		LPWSTR pszStop;
-		COLORREF cr;
-
-		for( i = 0; i < nItemNum; ++i ){
-			bCheck = (BOOL)ApiWrap::List_GetItemData( hwndList, i );
-			if( bCheck ){
-				ApiWrap::List_GetText( hwndList, i, szText );
-				cr = wcstoul( szText, &pszStop, 10 );
-
-				switch( m_wID )
-				{
-				case IDC_BUTTON_SAMETEXTCOLOR:
-					for( j = 0; j < COLORIDX_LAST; ++j ){
-						if( cr == m_pTypes->m_ColorInfoArr[j].m_sColorAttr.m_cTEXT ){
-							m_pTypes->m_ColorInfoArr[j].m_sColorAttr.m_cTEXT = m_cr;
-						}
-					}
-					break;
-
-				case IDC_BUTTON_SAMEBKCOLOR:
-					for( j = 0; j < COLORIDX_LAST; ++j ){
-						if( cr == m_pTypes->m_ColorInfoArr[j].m_sColorAttr.m_cBACK ){
-							m_pTypes->m_ColorInfoArr[j].m_sColorAttr.m_cBACK = m_cr;
-						}
-					}
-					break;
-
-				default:
-					break;
-				}
-			}
-		}
-		break;
-
-	case IDCANCEL:
-		break;
-	default:
-		break;
 	}
-	return CDialog::OnBnClicked( wID );
+	const auto list = GetItemHwnd(IDC_LIST_COLORS);
+	const int count = ApiWrap::List_GetCount(list);
+	if (id == IDC_BUTTON_SELALL || id == IDC_BUTTON_SELNOTING) {
+		for (int i = 0; i < count; ++i) ApiWrap::List_SetItemData(list, i, id == IDC_BUTTON_SELALL);
+		::InvalidateRect(list, nullptr, TRUE);
+		return TRUE;
+	}
+	if (id == IDOK) {
+		m_selected.clear();
+		if (static_cast<size_t>(count) != m_rows.size()) return CDialog::OnBnClicked(IDCANCEL);
+		for (int i = 0; i < count; ++i) {
+			const auto checked = ApiWrap::List_GetItemData(list, i);
+			if (checked == LB_ERR) return CDialog::OnBnClicked(IDCANCEL);
+			if (checked) m_selected.push_back(m_rows[i]);
+		}
+	}
+	return CDialog::OnBnClicked(id);
 }
 
 /*! WM_DRAWITEM 処理
 	@date 2006.04.26 ryoji 新規作成
 */
-BOOL CDlgSameColor::OnDrawItem( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+BOOL CDlgSameColor::OnDrawItem(const DRAWITEMSTRUCT& item)
 {
-	LPDRAWITEMSTRUCT pDis = (LPDRAWITEMSTRUCT)lParam;	// 項目描画情報
-	if( IDC_LIST_COLORS != pDis->CtlID )	// オーナー描画にしているのは色選択リストだけ
-		return TRUE;
-
-	//描画対象
-	CGraphics gr(pDis->hDC);
-
-	//
-	// 色選択リストの描画処理
-	//
-	RECT		rc;
-	WCHAR		szText[30];
-	LPWSTR		pszStop;
-	COLORREF	cr;
-
-	ApiWrap::List_GetText( pDis->hwndItem, pDis->itemID, szText );
-	cr = wcstoul( szText, &pszStop, 10 );
-
-	rc = pDis->rcItem;
+	if (item.CtlID != IDC_LIST_COLORS || item.hwndItem != GetItemHwnd(IDC_LIST_COLORS)
+		|| item.itemID >= m_rows.size()) return TRUE;
+	CGraphics gr(item.hDC);
+	const auto cr = m_rows[item.itemID];
 
 	// アイテム矩形塗りつぶし
-	::MyFillRect( gr, pDis->rcItem, COLOR_WINDOW );
+	::MyFillRect( gr, item.rcItem, COLOR_WINDOW );
 
 	// アイテムが選択状態
-	if( pDis->itemState & ODS_SELECTED ){
-		rc = pDis->rcItem;
-		rc.left += (rc.bottom - rc.top);
-		::MyFillRect( gr, rc, COLOR_HIGHLIGHT );
+	if( item.itemState & ODS_SELECTED ){
+		auto highlight = item.rcItem;
+		highlight.left += highlight.bottom - highlight.top;
+		::MyFillRect( gr, highlight, COLOR_HIGHLIGHT );
 	}
 
 	// アイテムにフォーカスがある
-	if( pDis->itemState & ODS_FOCUS ){
-		::DrawFocusRect( gr, &pDis->rcItem );
+	if( item.itemState & ODS_FOCUS ){
+		::DrawFocusRect( gr, &item.rcItem );
 	}
 
 	// チェックボックス表示
-	rc = pDis->rcItem;
-	rc.top += 2;
-	rc.bottom -= 2;
-	rc.left += 2;
-	rc.right = rc.left + (rc.bottom - rc.top);
+	RECT rc = CheckBoxRect(item.rcItem);
 	UINT uState =  DFCS_BUTTONCHECK | DFCS_FLAT;
-	if( FALSE != (BOOL)pDis->itemData )
+	if (item.itemData != 0)
 		uState |= DFCS_CHECKED;		// チェック状態
 	::DrawFrameControl( gr, &rc, DFC_BUTTON, uState );
 
 	// 色見本矩形
-	rc = pDis->rcItem;
+	rc = item.rcItem;
 	rc.left += rc.bottom - rc.top + 2;
 	rc.top += 2;
 	rc.bottom -= 2;
@@ -303,169 +177,68 @@ BOOL CDlgSameColor::OnDrawItem( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
 	return TRUE;
 }
 
-/*! 色選択リストの LBN_SELCHANGE 処理
-	@date 2006.05.01 ryoji 新規作成
-*/
-BOOL CDlgSameColor::OnSelChangeListColors( HWND hwndCtl )
+void CDlgSameColor::ShowItems(cxx::WindowMessage::Handle list)
 {
-	// 色選択リストで現在フォーカスのある色について
-	// タイプ別設定から同色の項目を取り出して項目リストに表示する
-	HWND hwndListInfo;
-	COLORREF cr;
-	WCHAR szText[30];
-	LPWSTR pszStop;
-	int i;
-	int j;
-
-	hwndListInfo = GetItemHwnd( IDC_LIST_ITEMINFO );
-	ApiWrap::List_ResetContent( hwndListInfo );
-
-	i = ApiWrap::List_GetCaretIndex( hwndCtl );
-	if( LB_ERR != i ){
-		ApiWrap::List_GetText( hwndCtl, i, szText );
-		cr = wcstoul( szText, &pszStop, 10 );
-
-		switch( m_wID )
-		{
-		case IDC_BUTTON_SAMETEXTCOLOR:
-			for( j = 0; j < COLORIDX_LAST; ++j ){
-				if( 0 != (g_ColorAttributeArr[i].fAttribute & COLOR_ATTRIB_NO_TEXT) )
-					continue;
-				if( cr == m_pTypes->m_ColorInfoArr[j].m_sColorAttr.m_cTEXT ){
-					ApiWrap::List_AddString( hwndListInfo, m_pTypes->m_ColorInfoArr[j].m_szName);
-				}
-			}
-			break;
-
-		case IDC_BUTTON_SAMEBKCOLOR:
-			for( j = 0; j < COLORIDX_LAST; ++j ){
-				if( 0 != (g_ColorAttributeArr[j].fAttribute & COLOR_ATTRIB_NO_BACK) )	// 2006.12.18 ryoji フラグ利用で簡素化
-					continue;
-				if( cr == m_pTypes->m_ColorInfoArr[j].m_sColorAttr.m_cBACK ){
-					ApiWrap::List_AddString( hwndListInfo, m_pTypes->m_ColorInfoArr[j].m_szName);
-				}
-			}
-			break;
-
-		default:
-			break;
-		}
-	}
-
-	return TRUE;
+	const auto info = GetItemHwnd(IDC_LIST_ITEMINFO);
+	ApiWrap::List_ResetContent(info);
+	const auto row = static_cast<size_t>(ApiWrap::List_GetCaretIndex(list));
+	if (row >= m_rows.size()) return;
+	for (const auto& label : m_labels.at(m_rows[row])) ApiWrap::List_AddString(info, label.c_str());
 }
 
-/*! サブクラス化された指定色スタティックのウィンドウプロシージャ
-	@date 2006.04.26 ryoji 新規作成
-*/
-LRESULT CALLBACK CDlgSameColor::ColorStatic_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData )
+RECT CDlgSameColor::CheckBoxRect(RECT row) noexcept
 {
-	HDC			hDC;
-	RECT		rc;
-
-	auto pCDlgSameColor = (CDlgSameColor *)dwRefData;
-
-	switch( uMsg ){
-	case WM_PAINT:
-		// ウィンドウ描画
-		PAINTSTRUCT ps;
-
-		hDC = ::BeginPaint( hwnd, &ps );
-
-		// 色見本矩形
-		::GetClientRect( hwnd, &rc );
-		rc.left += 2;
-		rc.top += 2;
-		rc.right -=2;
-		rc.bottom -= 2;
-		{
-			CGraphics gr(hDC);
-			gr.SetBrushColor( pCDlgSameColor->m_cr );
-			gr.SetPen( ::GetSysColor(COLOR_3DSHADOW) );
-			::RoundRect( gr, rc.left, rc.top, rc.right, rc.bottom, 5, 5 );
-		}
-		::EndPaint( hwnd, &ps );
-		return (LRESULT)0;
-
-	case WM_ERASEBKGND:
-		// 背景描画
-		hDC = (HDC)wParam;
-		::GetClientRect( hwnd, &rc );
-
-		// 親にWM_CTLCOLORSTATICを送って背景ブラシを取得し、背景描画する
-		{
-			HBRUSH	hBrush = (HBRUSH)::SendMessageAny( GetParent( hwnd ), WM_CTLCOLORSTATIC, wParam, (LPARAM)hwnd );
-			::MyFillRect( hDC, rc, hBrush );
-		}
-		return (LRESULT)1;
-
-	case WM_DESTROY:
-		// サブクラス化解除
-		::RemoveWindowSubclass(hwnd, &ColorStatic_SubclassProc, uIdSubclass);
-		return (LRESULT)0;
-
-	default:
-		break;
-	}
-
-	return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+	row.top += 2;
+	row.bottom -= 2;
+	row.left += 2;
+	row.right = row.left + row.bottom - row.top;
+	return row;
 }
 
-/*! サブクラス化された色選択リストのウィンドウプロシージャ
-	@date 2006.04.26 ryoji 新規作成
-*/
-LRESULT CALLBACK CDlgSameColor::ColorList_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, [[maybe_unused]] DWORD_PTR dwRefData )
+LRESULT CALLBACK CDlgSameColor::ColorControlProc(cxx::WindowMessage::Handle control, UINT message,
+	cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR id, DWORD_PTR color)
 {
-	POINT po;
-	RECT rcItem;
-	RECT rc;
-	int nItemNum;
-	int i;
-
-	switch( uMsg ){
-	case WM_LBUTTONUP:
-		// マウスボタン下にある項目の選択／選択解除をトグルする
-		po.x = LOWORD(lParam);	// horizontal position of cursor
-		po.y = HIWORD(lParam);	// vertical position of cursor
-		nItemNum = ApiWrap::List_GetCount( hwnd );
-		for( i = 0; i < nItemNum; ++i ){
-			ApiWrap::List_GetItemRect( hwnd, i, &rcItem );
-			rc = rcItem;
-			rc.top += 2;
-			rc.bottom -= 2;
-			rc.left += 2;
-			rc.right = rc.left + (rc.bottom - rc.top);
-			if( ::PtInRect( &rc, po ) ){
-				BOOL bCheck;
-				bCheck = !(BOOL)ApiWrap::List_GetItemData( hwnd, i );
-				ApiWrap::List_SetItemData( hwnd, i, bCheck );
-				::InvalidateRect( hwnd, &rcItem, TRUE );
-				break;
+	if (message == WM_NCDESTROY) {
+		::RemoveWindowSubclass(control, ColorControlProc, id);
+	} else if (id == IDC_STATIC_COLOR) {
+		RECT bounds{};
+		if (message == WM_PAINT) {
+			PAINTSTRUCT paint{};
+			const auto dc = ::BeginPaint(control, &paint);
+			if (dc && ::GetClientRect(control, &bounds)) {
+				::InflateRect(&bounds, -2, -2);
+				CGraphics graphics(dc);
+				graphics.SetBrushColor(static_cast<COLORREF>(color));
+				graphics.SetPen(::GetSysColor(COLOR_3DSHADOW));
+				::RoundRect(graphics, bounds.left, bounds.top, bounds.right, bounds.bottom, 5, 5);
+			}
+			::EndPaint(control, &paint);
+			return 0;
+		}
+		if (message == WM_ERASEBKGND) {
+			const auto dc = reinterpret_cast<HDC>(word);
+			const auto brush = cxx::WindowMessage::Send<HBRUSH>(::GetParent(control), WM_CTLCOLORSTATIC, dc, control);
+			if (dc && brush && ::GetClientRect(control, &bounds) && ::FillRect(dc, &bounds, brush)) return 1;
+		}
+	} else if (id == IDC_LIST_COLORS) {
+		int row = LB_ERR;
+		RECT bounds{};
+		if (message == WM_LBUTTONUP) {
+			const auto hit = cxx::WindowMessage::Send<DWORD>(control, LB_ITEMFROMPOINT, 0, value);
+			const int candidate = LOWORD(hit);
+			if (!HIWORD(hit) && ApiWrap::List_GetItemRect(control, candidate, &bounds) != LB_ERR) {
+				const auto check = CheckBoxRect(bounds);
+				if (::PtInRect(&check, MessagePoint(value))) row = candidate;
+			}
+		} else if (message == WM_KEYUP && word == VK_SPACE) {
+			row = ApiWrap::List_GetCaretIndex(control);
+		}
+		if (row != LB_ERR) {
+			const auto checked = ApiWrap::List_GetItemData(control, row);
+			if (checked != LB_ERR && ApiWrap::List_SetItemData(control, row, !checked) != LB_ERR) {
+				::InvalidateRect(control, message == WM_LBUTTONUP ? &bounds : nullptr, TRUE);
 			}
 		}
-		break;
-
-	case WM_KEYUP:
-		// フォーカス項目の選択／選択解除をトグルする
-		if( VK_SPACE == wParam ){
-			BOOL bCheck;
-			i = ApiWrap::List_GetCaretIndex( hwnd );
-			if( LB_ERR != i ){
-				bCheck = !(BOOL)ApiWrap::List_GetItemData( hwnd, i );
-				ApiWrap::List_SetItemData( hwnd, i, bCheck );
-				::InvalidateRect( hwnd, nullptr, TRUE );
-			}
-		}
-		break;
-
-	case WM_DESTROY:
-		// サブクラス化解除
-		::RemoveWindowSubclass(hwnd, &ColorList_SubclassProc, uIdSubclass);
-		return (LRESULT)0;
-
-	default:
-		break;
 	}
-
-	return ::DefSubclassProc(hwnd, uMsg, wParam, lParam);
+	return ::DefSubclassProc(control, message, word, value);
 }

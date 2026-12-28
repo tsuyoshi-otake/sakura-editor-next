@@ -39,15 +39,33 @@ TEST(OnigmoRegexEngineTest, Search_ReportsWholeMatchAndCaptureOffsets)
 	const auto line = EncodeLineForSearch(L"xxabbcy");
 	const auto match = pattern->Search(line, 0);
 	ASSERT_TRUE(match.has_value());
-	ASSERT_GE(match->groups.size(), 2u);
+	ASSERT_GE(match->Groups().size(), 2u);
 
 	EXPECT_TRUE(match->WholeMatch().participated);
 	EXPECT_EQ(2u, match->WholeMatch().utf16Begin);
 	EXPECT_EQ(6u, match->WholeMatch().utf16End);
 
-	EXPECT_TRUE(match->groups[1].participated);
-	EXPECT_EQ(3u, match->groups[1].utf16Begin);
-	EXPECT_EQ(5u, match->groups[1].utf16End);
+	EXPECT_TRUE(match->Groups()[1].participated);
+	EXPECT_EQ(3u, match->Groups()[1].utf16Begin);
+	EXPECT_EQ(5u, match->Groups()[1].utf16End);
+}
+
+TEST(OnigmoRegexEngineTest, SearchMapsSurrogatesAndUnmatchedGroupsToTheOriginalLine)
+{
+	const auto line = EncodeLineForSearch(L"x\U0001F33Cy");
+	EXPECT_EQ(1u, line.ByteOffsetOf(1));
+	EXPECT_EQ(5u, line.ByteOffsetOf(3));
+	EXPECT_EQ(3u, line.Utf16OffsetOf(5));
+	EXPECT_EQ(4u, line.Utf16OffsetOf(line.Bytes().size()));
+	const auto pattern = OnigmoPattern::Compile("(z)?(y)", nullptr);
+	ASSERT_TRUE(pattern);
+	const auto match = pattern->Search(line, 3);
+	ASSERT_TRUE(match);
+	ASSERT_EQ(3u, match->Groups().size());
+	EXPECT_FALSE(match->Groups()[1].participated);
+	EXPECT_TRUE(match->Groups()[2].participated);
+	EXPECT_EQ(3u, match->Groups()[2].utf16Begin);
+	EXPECT_EQ(4u, match->WholeMatch().utf16End);
 }
 
 TEST(OnigmoRegexEngineTest, Search_NoMatch_ReturnsNullopt)

@@ -13,7 +13,6 @@
 #include "workbench/logs/LogSession.h"
 #include "workbench/output/IOutputService.h"
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -78,7 +77,7 @@ public:
 	using FailingChanged = std::function<void(bool failing)>;
 
 	COutputLogFileWriter(std::filesystem::path windowFolder, std::shared_ptr<ILogFileSystem> files,
-		OutputLogFileWriterLimits limits = {}, FailingChanged onFailingChanged = {});
+		const OutputLogFileWriterLimits limits = {}, FailingChanged onFailingChanged = {});
 	~COutputLogFileWriter();
 	COutputLogFileWriter(const COutputLogFileWriter&) = delete;
 	COutputLogFileWriter& operator=(const COutputLogFileWriter&) = delete;
@@ -96,10 +95,14 @@ public:
 	void Stop() noexcept;
 
 	[[nodiscard]] const std::filesystem::path& WindowFolder() const noexcept { return m_windowFolder; }
-	[[nodiscard]] OutputLogFileWriterDiagnostics Diagnostics() const noexcept;
+	[[nodiscard]] OutputLogFileWriterDiagnostics Diagnostics() noexcept;
 
 private:
 	struct PendingWrite final {
+		PendingWrite(std::filesystem::path path, std::string payload)
+			: relativePath(std::move(path)), bytes(std::move(payload)) {}
+	private:
+		friend class COutputLogFileWriter;
 		std::filesystem::path relativePath;
 		std::string bytes;
 	};
@@ -120,17 +123,16 @@ private:
 	const std::shared_ptr<ILogFileSystem> m_files;
 	const OutputLogFileWriterLimits m_limits;
 	const FailingChanged m_onFailingChanged;
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::condition_variable m_wake;
 	std::vector<PendingWrite> m_pending;
 	std::size_t m_pendingBytes{};
-	bool m_started{};
 	bool m_stopping{};
-	std::atomic_bool m_stopRequested{};
-	std::thread m_worker;
 	OutputLogFileWriterDiagnostics m_diagnostics;
 	//! Worker-only: directories already created.
 	std::vector<std::filesystem::path> m_createdDirectories;
+	//! Construct only on Start. Destroy before any state used while draining.
+	std::optional<std::jthread> m_worker;
 };
 
 /*!
@@ -148,7 +150,7 @@ public:
 	using Clock = std::function<LogTimestamp()>;
 
 	CFileBackedOutputService(output::IOutputService& provider, COutputLogFileWriter& writer,
-		Clock clock = CurrentLocalLogTimestamp);
+		const Clock clock = CurrentLocalLogTimestamp);
 
 	[[nodiscard]] output::OutputOperationResult CreateChannel(const output::OutputCreateChannelRequest& request) override;
 	[[nodiscard]] output::OutputOperationResult AppendOutput(const output::OutputTextMutationRequest& request) override;
@@ -162,8 +164,7 @@ public:
 	[[nodiscard]] output::OutputOperationResult Stop() noexcept override;
 	[[nodiscard]] output::OutputProviderHealthSnapshot Health() const noexcept override;
 	[[nodiscard]] output::OutputServiceSnapshot Snapshot() const override;
-	[[nodiscard]] std::optional<output::OutputServiceSubscriptionId> Subscribe(output::OutputServiceListener listener) override;
-	void Unsubscribe(output::OutputServiceSubscriptionId subscriptionId) noexcept override;
+	[[nodiscard]] output::OutputSubscription Observe(output::OutputServiceListener listener) override;
 
 	//! Waits for any append in flight to reach the writer, then accepts no more
 	//! file copies. The runtime calls it after the provider stopped and before
@@ -174,7 +175,7 @@ public:
 	//! The file backing `channelId` of `ownerId`, or nothing when that channel
 	//! is not a live Log channel. The file exists once a line was written.
 	[[nodiscard]] std::optional<std::filesystem::path> LogFileFor(
-		std::string_view ownerId, std::string_view channelId) const;
+		std::string_view ownerId, std::string_view channelId);
 
 private:
 	using ChannelKey = std::pair<std::string, std::string>;
@@ -184,7 +185,7 @@ private:
 	const Clock m_clock;
 	//! Held across the provider call and the queueing so the file order is the
 	//! channel order. Recursive: a provider listener may append from inside.
-	mutable std::recursive_mutex m_mutex;
+	std::recursive_mutex m_mutex;
 	std::map<ChannelKey, std::filesystem::path> m_logChannels;
 	bool m_quiesced{};
 };

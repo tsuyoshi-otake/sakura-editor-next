@@ -23,9 +23,11 @@ struct DecodeDirection {
 	using Output = std::uint16_t;
 
 	//! A decode produces one unit per input byte at most (four bytes make two units, six bytes of CESU-8 make two).
-	static constexpr std::uint64_t kMaxExpansion = 1;
 	//! A decode keeps every byte, giving an unreadable one a binary unit, so it never reports loss.
-	static constexpr std::uint32_t kMaxLossy = 0;
+	static bool ValidOutput(const SakuraDocumentCodecUtf8ResultV1& result, std::uint64_t bytes) noexcept
+	{
+		return result.lossy == 0 && result.output_length <= bytes;
+	}
 
 	static void SetInput(Request& request, const void* data, std::uint64_t length) noexcept
 	{
@@ -57,9 +59,11 @@ struct EncodeDirection {
 	using Output = std::uint8_t;
 
 	//! An encode produces three bytes per input unit at most (a BMP unit; a pair makes four or six bytes for two units).
-	static constexpr std::uint64_t kMaxExpansion = 3;
 	//! An encode reports 1 when an unpaired surrogate outside U+DC00..U+DCFF became '?'.
-	static constexpr std::uint32_t kMaxLossy = 1;
+	static bool ValidOutput(const SakuraDocumentCodecUtf8ResultV1& result, std::uint64_t units) noexcept
+	{
+		return result.lossy <= 1 && result.output_length <= units * 3;
+	}
 
 	static void SetInput(Request& request, const void* data, std::uint64_t length) noexcept
 	{
@@ -87,16 +91,15 @@ struct EncodeDirection {
 
 template <class Direction>
 struct Converted final {
+	Converted(std::vector<typename Direction::Output> output, bool lostUnits) noexcept
+		: elements(std::move(output)), lossy(lostUnits), status(SakuraDocumentCodecStatus::Ok) {}
+	explicit Converted(SakuraDocumentCodecStatus error) noexcept
+		: elements{}, lossy(false), status(error) {}
+
 	const std::vector<typename Direction::Output> elements;
 	const bool lossy;
 	const SakuraDocumentCodecStatus status;
 };
-
-template <class Direction>
-Converted<Direction> Failure(SakuraDocumentCodecStatus status)
-{
-	return { {}, false, status };
-}
 
 // A valid header around length and loss fields that the exports ignore on entry.
 SakuraDocumentCodecUtf8ResultV1 EmptyResult() noexcept
@@ -116,9 +119,8 @@ bool IsValidResult(const SakuraDocumentCodecUtf8ResultV1& result, std::size_t in
 		&& result.abi_version == SAKURA_DOCUMENT_CODEC_ABI_VERSION_V1
 		&& result.reserved0 == 0
 		&& result.reserved[0] == 0
-		&& result.lossy <= Direction::kMaxLossy
 		&& inputLength <= SAKURA_DOCUMENT_CODEC_UTF8_MAX_INPUT_V1
-		&& result.output_length <= static_cast<std::uint64_t>(inputLength) * Direction::kMaxExpansion;
+		&& Direction::ValidOutput(result, static_cast<std::uint64_t>(inputLength));
 }
 
 template <class Direction>
@@ -132,8 +134,8 @@ Converted<Direction> Convert(ECodeType code, const void* data, std::size_t lengt
 
 	SakuraDocumentCodecUtf8ResultV1 measure = EmptyResult();
 	const auto measured = Direction::Measure(&request, &measure);
-	if (measured != SakuraDocumentCodecStatus::Ok) return Failure<Direction>(measured);
-	if (!IsValidResult<Direction>(measure, length)) return Failure<Direction>(SakuraDocumentCodecStatus::InternalError);
+	if (measured != SakuraDocumentCodecStatus::Ok) return Converted<Direction>(measured);
+	if (!IsValidResult<Direction>(measure, length)) return Converted<Direction>(SakuraDocumentCodecStatus::InternalError);
 
 	std::vector<typename Direction::Output> elements(static_cast<std::size_t>(measure.output_length));
 	typename Direction::Buffer buffer{};
@@ -143,13 +145,13 @@ Converted<Direction> Convert(ECodeType code, const void* data, std::size_t lengt
 
 	SakuraDocumentCodecUtf8ResultV1 output = EmptyResult();
 	const auto status = Direction::Write(&request, &buffer, &output);
-	if (status != SakuraDocumentCodecStatus::Ok) return Failure<Direction>(status);
+	if (status != SakuraDocumentCodecStatus::Ok) return Converted<Direction>(status);
 	if (!IsValidResult<Direction>(output, length)
 		|| output.output_length != measure.output_length
 		|| output.lossy != measure.lossy) {
-		return Failure<Direction>(SakuraDocumentCodecStatus::InternalError);
+		return Converted<Direction>(SakuraDocumentCodecStatus::InternalError);
 	}
-	return { std::move(elements), output.lossy != 0, SakuraDocumentCodecStatus::Ok };
+	return { std::move(elements), output.lossy != 0 };
 }
 
 } // namespace
@@ -160,16 +162,16 @@ Utf8DecodeResult DecodeUtf8(ECodeType code, const void* bytes, std::size_t lengt
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 	try {
 		const auto converted = Convert<DecodeDirection>(code, bytes, lengthBytes);
-		if (converted.status != SakuraDocumentCodecStatus::Ok) return { std::nullopt, converted.status };
-		return { std::wstring(converted.elements.begin(), converted.elements.end()), SakuraDocumentCodecStatus::Ok };
+		if (converted.status != SakuraDocumentCodecStatus::Ok) return Utf8DecodeResult(converted.status);
+		return Utf8DecodeResult(std::wstring(converted.elements.begin(), converted.elements.end()));
 	} catch (const std::exception&) {
-		return { std::nullopt, SakuraDocumentCodecStatus::InternalError };
+		return Utf8DecodeResult(SakuraDocumentCodecStatus::InternalError);
 	}
 #else
 	(void)code;
 	(void)bytes;
 	(void)lengthBytes;
-	return { std::nullopt, SakuraDocumentCodecStatus::Unsupported };
+	return Utf8DecodeResult(SakuraDocumentCodecStatus::Unsupported);
 #endif
 }
 
@@ -178,20 +180,16 @@ Utf8EncodeResult EncodeUtf8(ECodeType code, const wchar_t* units, std::size_t le
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 	try {
 		const auto converted = Convert<EncodeDirection>(code, units, lengthUnits);
-		if (converted.status != SakuraDocumentCodecStatus::Ok) return { std::nullopt, false, converted.status };
-		return {
-			std::string(converted.elements.begin(), converted.elements.end()),
-			converted.lossy,
-			SakuraDocumentCodecStatus::Ok,
-		};
+		if (converted.status != SakuraDocumentCodecStatus::Ok) return Utf8EncodeResult(converted.status);
+		return { std::string(converted.elements.begin(), converted.elements.end()), converted.lossy };
 	} catch (const std::exception&) {
-		return { std::nullopt, false, SakuraDocumentCodecStatus::InternalError };
+		return Utf8EncodeResult(SakuraDocumentCodecStatus::InternalError);
 	}
 #else
 	(void)code;
 	(void)units;
 	(void)lengthUnits;
-	return { std::nullopt, false, SakuraDocumentCodecStatus::Unsupported };
+	return Utf8EncodeResult(SakuraDocumentCodecStatus::Unsupported);
 #endif
 }
 

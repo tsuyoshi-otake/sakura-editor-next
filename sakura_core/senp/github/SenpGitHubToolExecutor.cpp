@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <limits>
+#include <numeric>
 #include <utility>
 
 namespace senp::github {
@@ -389,8 +390,10 @@ std::optional<GhJobLogRequest> BuildJobLogRequest(const GhSelectedRepository& re
 	if (!IsDecimalId(value)) return std::nullopt;
 	// IsDecimalId already bounds the value to nineteen digits with no leading
 	// zero, which cannot overflow an unsigned 64-bit accumulator.
-	std::uint64_t jobId{};
-	for (const wchar_t digit : value) jobId = jobId * 10 + static_cast<std::uint64_t>(digit - L'0');
+	const auto jobId = std::accumulate(value.begin(), value.end(), std::uint64_t{},
+		[](std::uint64_t total, wchar_t digit) {
+			return total * 10 + static_cast<std::uint64_t>(digit - L'0');
+		});
 	if (jobId == 0) return std::nullopt;
 	return GhJobLogRequest(repository.Hostname(), repository.Owner(), repository.Repository(), jobId);
 }
@@ -458,8 +461,8 @@ EControlSenpRpcStatus CSenpGitHubToolExecutor::Ensure(const SenpToolExecutionSco
 	});
 	if (m_scopes.size() >= MaximumScopes()) return EControlSenpRpcStatus::ResourceExhausted;
 	const auto profileId = Narrow(scope.ProfileId());
-	const auto extensionId = Narrow(scope.Owner().extensionId);
-	const auto digest = PackageDigest(scope.Owner().packageDigest);
+	const auto extensionId = Narrow(scope.Owner().ExtensionId());
+	const auto digest = PackageDigest(scope.Owner().PackageDigest());
 	if (!profileId || !extensionId || !digest) return EControlSenpRpcStatus::InvalidRequest;
 	auto created = std::make_unique<ScopeState>();
 	created->scope = scope;
@@ -467,8 +470,8 @@ EControlSenpRpcStatus CSenpGitHubToolExecutor::Ensure(const SenpToolExecutionSco
 	// liveness is proved by the broker before every call reaching this object.
 	created->resourceScope = { *profileId, *extensionId, *digest,
 		"connection-" + std::to_string(scope.SessionId()) + "-" + std::to_string(scope.ClientProcessId()),
-		scope.Owner().generation, scope.Owner().workspaceRevision, scope.Owner().accountGeneration,
-		scope.Owner().generation };
+		scope.Owner().Generation(), scope.Owner().WorkspaceRevision(), scope.Owner().AccountGeneration(),
+		scope.Owner().Generation() };
 	state = created.get();
 	m_scopes.push_back(std::move(created));
 	return EControlSenpRpcStatus::Succeeded;
@@ -480,7 +483,7 @@ try {
 	if (scope.ProfileId().empty() || command.ReadId().empty()) return EControlSenpRpcStatus::InvalidRequest;
 	// A zero account generation means no account has been adopted for the profile.
 	// That is not an authentication failure and must not be answered as one.
-	if (scope.Owner().accountGeneration <= 0 || scope.Owner().generation <= 0) return EControlSenpRpcStatus::NotConnected;
+	if (scope.Owner().AccountGeneration() <= 0 || scope.Owner().Generation() <= 0) return EControlSenpRpcStatus::NotConnected;
 	if (!m_profiles) return EControlSenpRpcStatus::Unavailable;
 	// The broker admits the closed operation set before anything reaches here.
 	// Naming it again is not distrust of the broker: this object has to know
@@ -527,7 +530,7 @@ try {
 	}
 
 	const auto key = GhReadResourceKey(scope.ProfileId(),
-		static_cast<std::uint64_t>(scope.Owner().accountGeneration),
+		static_cast<std::uint64_t>(scope.Owner().AccountGeneration()),
 		repository->RepositoryIdentity(), *request);
 	const auto canonical = CanonicalKey(key);
 	const auto existing = std::ranges::find_if(state->reads,
@@ -654,8 +657,11 @@ std::optional<effect::ToolCompleted> CSenpGitHubToolExecutor::Publish(ScopeState
 	// written below, so nothing is parsed for it.
 	std::wstring body;
 	if (page.status == GhRepositoryResponseStatus::Succeeded) {
-		const auto projected = page.document
-			? ProjectRepositoryPageDocument(read.shape, std::move(*page.document))
+		// A shared page has one validated DOM. Transfer it exactly once; any
+		// following publication reads the retained bytes instead of a moved DOM.
+		auto document = std::move(page.document);
+		const auto projected = document
+			? ProjectRepositoryPageDocument(read.shape, std::move(*document))
 			: ProjectRepositoryPage(read.shape, page.body);
 		if (!projected) return Refused(read.readId, L"page-unprojectable");
 		if (projected->size() > MaximumInlineBodyBytes()) return Refused(read.readId, L"page-too-large");
@@ -679,17 +685,17 @@ std::optional<effect::ToolCompleted> CSenpGitHubToolExecutor::Publish(ScopeState
 			auto accepted = true;
 			while (accepted && offset < bytes.size()) {
 				const auto size = (std::min)(SenpTextResourceStore::kChunkBytes, bytes.size() - offset);
-				accepted = m_store.Append(state.resourceScope, created.handle, offset,
+				accepted = m_store.Append(state.resourceScope, created.Handle(), offset,
 					bytes.substr(offset, size)) == TextResourceResult::Accepted;
 				offset += size;
 			}
-			if (accepted && m_store.Finish(state.resourceScope, created.handle, TextResourceEnd::Complete)
+			if (accepted && m_store.Finish(state.resourceScope, created.Handle(), TextResourceEnd::Complete)
 				== TextResourceResult::Accepted) {
-				state.resources.push_back(created.handle);
-				read.resource = created.handle;
-				handle = created.handle;
+				state.resources.push_back(created.Handle());
+				read.resource = created.Handle();
+				handle = created.Handle();
 			} else {
-				(void)m_store.Release(state.resourceScope, created.handle);
+				(void)m_store.Release(state.resourceScope, created.Handle());
 			}
 		}
 	}
@@ -817,7 +823,7 @@ try {
 	// other profile's is intact.
 	ReleaseMatching([&](const SenpToolExecutionScope& scope) {
 		return scope.ProfileId() == profileId
-			&& scope.Owner().accountGeneration != currentAccountGeneration;
+			&& scope.Owner().AccountGeneration() != currentAccountGeneration;
 	});
 	lock.unlock();
 	m_wakeWorker.notify_all();
@@ -849,7 +855,7 @@ try {
 	const auto chunk = log != state->logs.end()
 		? log->store->Read(log->resourceScope, handle, static_cast<std::size_t>(offset), length)
 		: m_store.Read(state->resourceScope, handle, static_cast<std::size_t>(offset), length);
-	switch (chunk.result) {
+	switch (chunk.Result()) {
 	case TextResourceResult::Accepted: break;
 	case TextResourceResult::NotFound: return EControlSenpRpcStatus::NotFound;
 	case TextResourceResult::Expired: return EControlSenpRpcStatus::Expired;
@@ -858,13 +864,13 @@ try {
 	}
 	response.SetResourceHandle(std::wstring(handle));
 	response.SetResourceOffset(offset);
-	response.SetResourceBytes(chunk.bytes);
-	response.SetResourceState(static_cast<std::uint8_t>(chunk.state));
-	response.SetResourceEnd(static_cast<std::uint8_t>(chunk.end));
+	response.SetResourceBytes(chunk.Bytes());
+	response.SetResourceState(static_cast<std::uint8_t>(chunk.State()));
+	response.SetResourceEnd(static_cast<std::uint8_t>(chunk.End()));
 	// The whole chunk as the store answered it. The editor decides from these
 	// whether it has reached the end; nothing here decides that on its behalf.
-	response.SetResourceLength(chunk.length);
-	response.SetResourceRevision(chunk.revision);
+	response.SetResourceLength(chunk.Length());
+	response.SetResourceRevision(chunk.Revision());
 	return EControlSenpRpcStatus::Succeeded;
 } catch (const std::exception&) {
 	return EControlSenpRpcStatus::Unavailable;
@@ -1075,7 +1081,7 @@ try {
 	// The account generation the scope was admitted against is the fence: a
 	// reconnect that adopted a new account cannot satisfy this download.
 	std::optional<GhAuthenticatedAccount> account;
-	if (connection) account = connection->Acquire(job.resourceScope.accountGeneration);
+	if (connection) account = connection->Acquire(job.resourceScope.AccountGeneration());
 	if (!account) {
 		RecordLog(job, { job.readId, effect::CompletionStatus::HostUnavailable, L"", L"unauthorized" }, false);
 		return;

@@ -28,12 +28,12 @@ public:
 
 	JsoncValue() = default;
 	JsoncValue(std::nullptr_t) noexcept : m_value(std::monostate{}) {}
-	JsoncValue(bool value) : m_value(value) {}
-	JsoncValue(std::int64_t value) : m_value(value) {}
-	JsoncValue(double value) : m_value(value) {}
-	JsoncValue(std::wstring value) : m_value(std::move(value)) {}
-	JsoncValue(Array value) : m_value(std::move(value)) {}
-	JsoncValue(Object value) : m_value(std::move(value)) {}
+	explicit JsoncValue(bool value) : m_value(value) {}
+	explicit JsoncValue(std::int64_t value) : m_value(value) {}
+	explicit JsoncValue(double value) : m_value(value) {}
+	explicit JsoncValue(std::wstring value) : m_value(std::move(value)) {}
+	explicit JsoncValue(Array value) : m_value(std::move(value)) {}
+	explicit JsoncValue(Object value) : m_value(std::move(value)) {}
 
 	[[nodiscard]] const Storage& Value() const noexcept { return m_value; }
 
@@ -58,17 +58,34 @@ enum class EJsoncDiagnosticCode : std::uint8_t {
 	MaximumKeyLengthExceeded,
 };
 
-struct JsoncDiagnostic final {
-	EJsoncDiagnosticCode code = EJsoncDiagnosticCode::None;
-	std::size_t byteOffset = 0;
-	std::string message;
+class JsoncDiagnostic final {
+public:
+	JsoncDiagnostic(EJsoncDiagnosticCode error, std::size_t offset, std::string message)
+		: code(error), byteOffset(offset), m_message(std::move(message)) {}
+
+	const EJsoncDiagnosticCode code;
+	const std::size_t byteOffset;
+	[[nodiscard]] const std::string& Message() const noexcept { return m_message; }
+
+private:
+	std::string m_message;
 };
 
-struct JsoncDocumentParseResult final {
-	std::optional<JsoncValue> value;
-	std::optional<JsoncDiagnostic> diagnostic;
+//! A document and its rejection diagnostic are mutually exclusive. Readers
+//! borrow the selected alternative. A consuming projection can move the DOM
+//! directly without copying large arrays and strings.
+class JsoncDocumentParseResult final {
+public:
+	explicit JsoncDocumentParseResult(JsoncValue value) : m_result(std::move(value)) {}
+	explicit JsoncDocumentParseResult(JsoncDiagnostic error) : m_result(std::move(error)) {}
 
-	[[nodiscard]] bool Succeeded() const noexcept { return value.has_value() && !diagnostic.has_value(); }
+	[[nodiscard]] bool Succeeded() const noexcept { return Document() != nullptr; }
+	[[nodiscard]] const JsoncValue* Document() const noexcept { return std::get_if<JsoncValue>(&m_result); }
+	[[nodiscard]] const JsoncDiagnostic* Diagnostic() const noexcept { return std::get_if<JsoncDiagnostic>(&m_result); }
+	[[nodiscard]] JsoncValue TakeDocument() && { return std::get<JsoncValue>(std::move(m_result)); }
+
+private:
+	std::variant<JsoncValue, JsoncDiagnostic> m_result;
 };
 
 //! Side-effect-free JSONC reader. It accepts line/block comments and trailing

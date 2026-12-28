@@ -26,8 +26,12 @@
 #define SAKURA_CEDITWND_6C771A35_3CC8_4932_BF15_823C40487A9F_H_
 #pragma once
 
+#include "util/WindowTimer.h"
+
 #include <shellapi.h>// HDROP
 #include <array>
+#include <utility>
+#include "cxx/WindowMessage.hpp"
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -55,6 +59,7 @@
 #include "dlg/CDlgSetCharSet.h"
 #include "outline/CDlgFuncList.h"
 #include "env/CHokanMgr.h"
+#include "env/CSakuraEnvironment.h"
 #include "util/design_template.h"
 #include "doc/CDocListener.h"
 #include "uiparts/CMenuDrawer.h"
@@ -85,6 +90,7 @@ class CEditDoc;
 class CCustomFrameController;
 class CDiffSurface;
 struct CEditWndFrameRuntimeState;
+class WindowProjectionGate;
 struct SDiffSurfaceContent;
 namespace config {
 class ConfigurationSubscription;
@@ -111,11 +117,8 @@ class IMarkdownRemoteImageFetcher;
 struct ParseOptions;
 }
 namespace update {
+class IUpdateSubscription;
 class UpdateComposition;
-//! Repeating the alias keeps `update/IUpdateService.h` out of this header; an
-//! identical alias redeclaration is the same declaration, so the two cannot
-//! drift into different types without a compile error here.
-using UpdateServiceSubscriptionId = std::uint64_t;
 }
 namespace senp {
 class ISenpLanguageService;
@@ -142,18 +145,19 @@ class AccountDiscoveryService;
 }
 namespace layout {
 class IWorkbenchLayoutSubscription;
-struct WorkbenchLayoutStateSnapshot;
+class WorkbenchLayoutStateSnapshot;
 enum class EWorkbenchViewContainerLocation : std::uint8_t;
 }
 namespace icons {
 }
 namespace win32 {
 class PaneCompositeProjectionService;
-struct PaneCompositeFocusProjection;
-struct PaneCompositeHostState;
+class PaneCompositeFocusProjection;
+class PaneCompositeHostState;
 enum class EPaneCompositeHostApplyStatus : std::uint8_t;
 }
 namespace commands {
+enum class EExplorerRemoval : std::uint8_t;
 class WorkbenchCommandRegistry;
 struct WorkbenchCommandExecutionResult;
 }
@@ -186,7 +190,7 @@ class CCommandPaletteOverlay;
 }
 namespace tasks {
 struct TaskCommandSelection;
-struct TaskExecutionOperationResult;
+class TaskExecutionOperationResult;
 struct TaskConfigurationDefinition;
 }
 namespace editor {
@@ -220,27 +224,30 @@ struct EditorWorkingCopyCompletionToken;
 #define ID_TOOLBAR		100
 
 struct STabGroupInfo {
-	HWND			hwndTop = nullptr;
+private:
+	friend class CEditWnd;
+	cxx::WindowMessage::Handle			hwndTop = nullptr;
 	WINDOWPLACEMENT	wpTop = {};
 
+public:
 	STabGroupInfo() = default;
 
 	bool IsValid() const noexcept { return hwndTop != nullptr; }
 };
 
-//! Parameter-preserving request at the legacy command/workbench migration seam.
+//! Preserve the three save parameters accepted by the working-copy adapter.
+//! The fourth argument belongs to other commands such as F_FILEOPEN2 and
+//! remains with the legacy dispatcher when the adapter declines a command.
 //! functionCode retains its FA_* source flags; the adapter decodes only its low word.
 class SLegacyEditorFunctionCommand final {
 public:
 	SLegacyEditorFunctionCommand(EFunctionCode functionCode, bool redraw,
-		std::intptr_t lparam1, std::intptr_t lparam2,
-		std::intptr_t lparam3, std::intptr_t lparam4) noexcept
+		std::intptr_t lparam1, std::intptr_t lparam2, std::intptr_t lparam3) noexcept
 		: m_functionCode(functionCode)
 		, m_redraw(redraw)
 		, m_lparam1(lparam1)
 		, m_lparam2(lparam2)
 		, m_lparam3(lparam3)
-		, m_lparam4(lparam4)
 	{
 	}
 
@@ -249,7 +256,6 @@ public:
 	[[nodiscard]] std::intptr_t Parameter1() const noexcept { return m_lparam1; }
 	[[nodiscard]] std::intptr_t Parameter2() const noexcept { return m_lparam2; }
 	[[nodiscard]] std::intptr_t Parameter3() const noexcept { return m_lparam3; }
-	[[nodiscard]] std::intptr_t Parameter4() const noexcept { return m_lparam4; }
 
 private:
 	const EFunctionCode m_functionCode;
@@ -257,7 +263,6 @@ private:
 	const std::intptr_t m_lparam1;
 	const std::intptr_t m_lparam2;
 	const std::intptr_t m_lparam3;
-	const std::intptr_t m_lparam4;
 };
 
 //! A handled operation never falls back to the legacy implementation, including
@@ -276,7 +281,7 @@ public:
 
 	[[nodiscard]] const std::optional<workbench::editor::EditorWorkingCopyOperationResult>&
 		Operation() const noexcept { return m_operation; }
-	void SetOperation(workbench::editor::EditorWorkingCopyOperationResult value) { m_operation = std::move(value); }
+	void SetOperation(workbench::editor::EditorWorkingCopyOperationResult value) { m_operation.emplace(std::move(value)); }
 
 private:
 	bool m_handled = false;
@@ -390,6 +395,7 @@ class CEditWnd
 	: public TSingleInstance<CEditWnd>
 , public CDocListenerEx
 , public sakura::editor::IEditorFrameEventSink
+, private env::ShareDataClient
 {
 private:
 	using AccelHolder = cxx::ResourceHolder<&::DestroyAcceleratorTable>;
@@ -409,8 +415,9 @@ public:
 	//! File-menu slot. Zero means the slot is intentionally omitted in Empty.
 	[[nodiscard]] static UINT CloseWorkspaceMenuLabelResource(config::EWorkspaceKind kind) noexcept;
 
-	CEditWnd();
+	explicit CEditWnd(CEditDoc& document);
 	CEditWnd(
+		CEditDoc& document,
 		workbench::editor::EditorCoreService& editorCore,
 		workbench::editor::CEditorServiceLegacyAdapter& editorServiceAdapter,
 		workbench::editor::CEditDocLegacyEditorBackend& legacyEditorBackend,
@@ -425,8 +432,7 @@ public:
 	//	Mar. 7, 2002 genta 文書タイプ用引数追加
 	// 2007.06.26 ryoji グループ指定引数追加
 	//! 作成
-	HWND Create(
-		const CEditDoc*	pcEditDoc,
+	cxx::WindowMessage::Handle Create(
 		CImageListMgr*	pcIcons,
 		int				nGroup,
 		workbench::editor::SenpOwnerToolReadsFactory senpToolReadsFactory
@@ -441,7 +447,7 @@ public:
 	void DestroySelfIfOwned() noexcept;
 	void	_GetTabGroupInfo(STabGroupInfo* pTabGroupInfo, int& nGroup) const;
 	void	_GetWindowRectForInit(CMyRect* rcResult, int nGroup, const STabGroupInfo& sTabGroupInfo) const;	//!< ウィンドウ生成用の矩形を取得
-	HWND _CreateMainWindow(int nGroup, const STabGroupInfo& sTabGroupInfo);
+	cxx::WindowMessage::Handle _CreateMainWindow(int nGroup, const STabGroupInfo& sTabGroupInfo);
 	void _AdjustInMonitor(const STabGroupInfo& sTabGroupInfo);
 
 	void OpenDocumentWhenStart(
@@ -479,6 +485,8 @@ public:
 	[[nodiscard]] bool AdoptLegacyUntitledInput(std::string_view kind);
 	//! Explicit New Text File, including a request handed off from a sibling tab.
 	[[nodiscard]] bool CreateUntitledEditorInput();
+	//! Used once on explicit project-window startup, before adopting a document.
+	[[nodiscard]] bool ReceiveRemoteProjectWindow(std::string_view evidence);
 	//! Selects the one recovered core input and immediately applies the resulting
 	//! authoritative snapshot to this native window.  The legacy document is only
 	//! a prepared backing object; it is never consulted to infer the active input.
@@ -490,6 +498,11 @@ public:
 	[[nodiscard]] bool ReopenWorkingCopy(ECodeType encoding);
 	//! A remote save initiated by a close prompt must finish asynchronously.
 	[[nodiscard]] bool ConfirmRemoteClose();
+	//! The window owns the search destination even when no file is active.
+	//! A disconnected remote must never acquire the Win32 Grep fallback.
+	enum class GrepTarget { Local, Remote, Unavailable };
+	[[nodiscard]] GrepTarget CurrentGrepTarget() const noexcept;
+	void ShowRemoteGrep(bool replace, CEditView* source);
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         イベント                            //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -507,38 +520,33 @@ public:
 
 	//管理
 	void MessageLoop( void );								/* メッセージループ */
-	LRESULT DispatchEvent(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);	/* メッセージ処理 */
+	LRESULT DispatchEvent(cxx::WindowMessage::Handle hWnd, UINT Msg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);	/* メッセージ処理 */
 	[[nodiscard]] sakura::editor::EditorFrameEffect HandleEditorFrameEvent(
 		const sakura::editor::EditorFrameEvent& event) override;
-	void AttachMainWindowEarly(HWND hWnd);
-	LRESULT DispatchBootstrapEvent(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);
+	void AttachMainWindowEarly(cxx::WindowMessage::Handle hWnd);
+	LRESULT DispatchBootstrapEvent(cxx::WindowMessage::Handle hWnd, UINT Msg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	[[nodiscard]] bool IsDispatchReady() const noexcept { return m_dispatchReady; }
 
 	//各種イベント
-	LRESULT OnPaint(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam);	/* 描画処理 */
-	LRESULT OnSize(WPARAM wParam, LPARAM lParam);	/* WM_SIZE 処理 */
-	LRESULT OnSize2(WPARAM wParam, LPARAM lParam, bool bUpdateStatus);
-	LRESULT OnLButtonUp(WPARAM wParam, LPARAM lParam);
-	LRESULT OnLButtonDown(WPARAM wParam, LPARAM lParam);
-	LRESULT OnMouseMove(WPARAM wParam, LPARAM lParam);
-	LRESULT OnSetCursor(WPARAM wParam, LPARAM lParam);
-	LRESULT OnCaptureChanged(LPARAM lParam);
-	HWND HoveredScrollTarget(LPARAM lParam) const noexcept;
-	LRESULT OnMouseWheel(WPARAM wParam, LPARAM lParam);
-	BOOL DoMouseWheel( WPARAM wParam, LPARAM lParam );	// マウスホイール処理	// 2007.10.16 ryoji
-	LRESULT OnHScroll(WPARAM wParam, LPARAM lParam);
-	LRESULT OnVScroll(WPARAM wParam, LPARAM lParam);
-	int	OnClose(HWND hWndActive, bool bGrepNoConfirm);	/* 終了時の処理 */
+	LRESULT OnPaint(cxx::WindowMessage::Handle window);	/* 描画処理 */
+	LRESULT OnLButtonUp();
+	LRESULT OnLButtonDown(POINT point);
+	LRESULT OnMouseMove(POINT point);
+	LRESULT OnSetCursor(cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	LRESULT OnCaptureChanged(cxx::WindowMessage::Handle capture);
+	cxx::WindowMessage::Handle HoveredScrollTarget(POINT screen) const noexcept;
+	bool DoMouseWheel(POINT screen, short delta);	// マウスホイール処理	// 2007.10.16 ryoji
+	int	OnClose(cxx::WindowMessage::Handle hWndActive, bool bGrepNoConfirm);	/* 終了時の処理 */
 	void OnDropFiles(HDROP hDrop);	/* ファイルがドロップされた */
 	BOOL OnPrintPageSetting( void );/* 印刷ページ設定 */
-	LRESULT OnTimer(WPARAM wParam, LPARAM lParam);	// WM_TIMER 処理	// 2007.04.03 ryoji
+	LRESULT OnTimer(UINT_PTR timerId);	// WM_TIMER 処理	// 2007.04.03 ryoji
 	void OnEditTimer( void );	/* タイマーの処理 */
-	void	OnCaptionTimer() const;
+	void	OnCaptionTimer();
 	void OnSysMenuTimer( void );
-	void OnCommand(WORD wNotifyCode, WORD wID, HWND hwndCtl);
-	LRESULT OnNcLButtonDown(WPARAM wp, LPARAM lp);
-	LRESULT OnNcLButtonUp(WPARAM wp, LPARAM lp);
-	LRESULT OnLButtonDblClk(WPARAM wp, LPARAM lp);
+	void OnCommand(WORD wNotifyCode, WORD wID, cxx::WindowMessage::Handle hwndCtl);
+	LRESULT OnNcLButtonDown(cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp);
+	LRESULT OnNcLButtonUp(cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp);
+	LRESULT OnLButtonDblClk(cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp);
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                           通知                              //
@@ -658,7 +666,7 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                        ビュー管理                           //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	LRESULT Views_DispatchEvent(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	LRESULT Views_DispatchEvent(cxx::WindowMessage::Handle hwnd, UINT msg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	bool CreateEditViewBySplit(int nViewCount);
 	void InitAllViews(bool keepCaret = false);
 	void Views_RedrawAll();
@@ -674,15 +682,19 @@ public:
 	//	Aug. 14, 2005 genta TAB幅と折り返し位置の更新
 	void ChangeLayoutParam( bool bShowProgress, CKetaXInt nTabSize, int nTsvMode, CKetaXInt nMaxLineKetas );
 	//	Aug. 14, 2005 genta
-	CLogicPointEx* SavePhysPosOfAllView();
-	void RestorePhysPosOfAllView( CLogicPointEx* pptPosArray );
+	// 画面分割ごとに中央行、選択の両端（現在・旧）、カーソルの順で保持する。
+	using ViewPositions = std::vector<std::array<CLogicPointEx, 6>>;
+	[[nodiscard]] ViewPositions SavePhysPosOfAllView();
+	void RestorePhysPosOfAllView(const ViewPositions& positions);
+	bool HasSavedFontPositions() const noexcept { return !m_savedFontPositions.empty(); }
+	[[nodiscard]] ViewPositions TakeSavedFontPositions() noexcept { return std::exchange(m_savedFontPositions, {}); }
 	// 互換BMPによる画面バッファ 2007.09.09 Moca
 	void Views_DeleteCompatibleBitmap(); //!< CEditViewの画面バッファを削除
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                       各種アクセサ                          //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	HWND			GetHwnd()		const	{ return m_hWnd; }
+	cxx::WindowMessage::Handle			GetHwnd()		const	{ return m_hWnd; }
 	CMenuDrawer&	GetMenuDrawer()			{ return m_cMenuDrawer; }
 	CEditDoc*		GetDocument()           { return m_pcEditDoc; }
 	const CEditDoc*	GetDocument() const     { return m_pcEditDoc; }
@@ -721,15 +733,15 @@ protected:
 
 protected:
 	//ドロップダウンメニュー
-	int	CreateFileDropDownMenu(HWND hwnd);	//開く(ドロップダウン)	//@@@ 2002.06.15 MIK
+	int	CreateFileDropDownMenu(cxx::WindowMessage::Handle hwnd);	//開く(ドロップダウン)	//@@@ 2002.06.15 MIK
 
 	//タイマー
-	void	Timer_ONOFF(bool bStart) const; /* 更新の開始／停止 20060128 aroka */
+	void	Timer_ONOFF(bool bStart); /* 更新の開始／停止 20060128 aroka */
 
 	// メニュー
 	//! 先頭・末尾・連続した区切り線を取り除く。空グループを含むメニューでのみ効果がある。
 	static void RemoveRedundantMenuSeparators(HMENU hMenu);
-	void CheckFreeSubMenu(HWND hWnd, HMENU hMenu, UINT uPos);		// メニューバーの無効化を検査	2010/6/18 Uchi
+	void CheckFreeSubMenu(HMENU hMenu, UINT uPos);		// メニューバーの無効化を検査	2010/6/18 Uchi
 	void CheckFreeSubMenuSub(HMENU hMenu, int nLv);			// メニューバーの無効化を検査	2010/6/18 Uchi
 	[[nodiscard]] HMENU GetMainMenuHandle() const noexcept;
 
@@ -760,7 +772,6 @@ public:
 	STDMETHODIMP Drop(LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect);
 
 	//フォーカス管理
-	int GetCurrentFocus() const{ return m_nCurrentFocus; }
 	void SetCurrentFocus(int n){ m_nCurrentFocus = n; }
 
 	const LOGFONT&	GetLogfont(bool bTempSetting = true);
@@ -907,7 +918,8 @@ private:
 	[[nodiscard]] bool ConnectRemoteFolder(const remote::RemoteProjectIdentity* saved, bool sameTarget);
 	[[nodiscard]] bool PollRemoteWindow();
 	[[nodiscard]] bool AllowRemoteTransition() const;
-	void CloseRemoteWindow(bool restoreLocal = true) noexcept;
+	enum class RemoteWindowExit { RestoreLocal, SwitchFolder, Shutdown };
+	void CloseRemoteWindow(RemoteWindowExit next = RemoteWindowExit::RestoreLocal) noexcept;
 	void BindRemoteTasks();
 	void MoveRemoteCaret(std::uint32_t line, std::uint32_t column);
 	[[nodiscard]] std::wstring RemoteDocumentResourceUri() const;
@@ -930,7 +942,7 @@ private:
 	[[nodiscard]] bool ShowRemoteGitComparison(const remote::RemoteGitComparison& result, std::wstring title);
 	void ShowRemoteGitText(std::wstring resource, std::wstring title, std::wstring_view text);
 	bool OpenRemoteFile(std::wstring path, const remote::RemoteVersion* pinned = nullptr,
-		std::int64_t line = 0, int column = 0);
+		std::int64_t line = 0, int column = 0, std::optional<ECodeType> searchEncoding = std::nullopt);
 	enum class RemoteInputChange { None, Opened, SavedAs };
 	void FinishRemoteOperation(const remote::RemoteFileResult& result, RemoteInputChange change = RemoteInputChange::None);
 	void DiscardRemoteRecovery() noexcept;
@@ -988,7 +1000,9 @@ private:
 		CloseTarget target = CloseTarget::Editor,
 		std::optional<std::string> revertEncodingId = std::nullopt);
 	void DispatchEditorFunction(EFunctionCode functionCode);
-	[[nodiscard]] bool SynchronizeLegacyDocumentState(bool dirty, bool contentChanged);
+	[[nodiscard]] bool SynchronizeLegacyDocumentState(bool dirty, bool contentChanged,
+		std::string_view inputId = {});
+	[[nodiscard]] bool ObserveLocalWorkingCopy();
 	void ClearDocumentStatus();
 	[[nodiscard]] std::string NextEditorOperationId(std::string_view prefix);
 	[[nodiscard]] bool ActiveInputMatchesCurrentFile() const;
@@ -1102,13 +1116,13 @@ private:
 	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteExplorerRenameFile(
 		std::string_view argumentsJson);
 	//! Runs `moveFileToTrash` and `deleteFile`. They are two registered commands,
-	//! never one reading a flag, but their confirmation/delete/error flow is one
-	//! shape, so both executors bind here with the trash decision already made.
+	//! with a fixed operation supplied by the registry. The payload identifies
+	//! only the resource. Each attempt requires its own confirmation.
 	//! A declined confirmation is `Succeeded`, as upstream's cancelled dialog
 	//! resolves the command without error; a trash failure offers upstream's
 	//! permanent-delete fallback prompt before reporting failure.
 	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteExplorerDelete(
-		std::string_view argumentsJson, bool useTrash);
+		std::string_view argumentsJson, workbench::commands::EExplorerRemoval operation);
 	//! Runs `copyFilePath` / `copyRelativeFilePath`: puts the resource's absolute
 	//! path, or its label relative to the workspace root, on the clipboard.
 	//! `git.copyCommitId` / `git.copyCommitMessage`. `message` selects which of
@@ -1150,16 +1164,20 @@ private:
 	[[nodiscard]] bool SetBuiltinPartVisibility(std::string_view partId, bool visible);
 	[[nodiscard]] bool SetBuiltinPartExtent(std::string_view partId, int extentDip);
 	[[nodiscard]] bool SetBuiltinViewVisibility(std::string_view viewId, bool visible);
+	enum class LayoutTarget { View, Container };
+	[[nodiscard]] bool ActivateLayoutTarget(LayoutTarget target, std::string_view id, bool requestFocus);
 	[[nodiscard]] bool ActivateBuiltinWorkbenchView(std::string_view viewId, bool requestFocus);
 	[[nodiscard]] bool ActivateWorkbenchViewContainer(
 		std::string_view containerId, bool requestFocus);
 	[[nodiscard]] bool IsBuiltinWorkbenchViewActive(std::string_view viewId) const;
 	//! True when `containerId` is the active ViewContainer of a visible Primary Side Bar.
-	[[nodiscard]] bool IsSidebarViewContainerActive(std::string_view containerId) const;
-	[[nodiscard]] bool IsAuxiliaryViewContainerActive(std::string_view containerId) const;
+	[[nodiscard]] bool IsViewContainerActive(workbench::layout::EWorkbenchViewContainerLocation location,
+		std::string_view containerId) const;
 	[[nodiscard]] workbench::commands::WorkbenchEditorCommandContext BuildWorkbenchEditorCommandContext() const;
 	[[nodiscard]] workbench::commands::WorkbenchScmCommandContext BuildWorkbenchScmCommandContext() const;
 	[[nodiscard]] workbench::commands::WorkbenchUpdateCommandContext BuildWorkbenchUpdateCommandContext() const;
+	[[nodiscard]] workbench::commands::WorkbenchCommandProjection BuildWorkbenchCommandProjection(
+		bool recentlyOpenedAvailable) const;
 	[[nodiscard]] bool RefreshWorkbenchCommandContext();
 	//! `argumentsJson` is the invocation's `Command.arguments` payload. Empty is
 	//! the argument-less invocation every surface but the SCM view produces, and
@@ -1178,9 +1196,7 @@ private:
 	[[nodiscard]] bool EnsureQuickInputOverlay();
 	[[nodiscard]] bool ShowCommandPalette();
 	[[nodiscard]] bool ExecuteToggleSidebarVisibilityCommand();
-	[[nodiscard]] bool ExecuteShowExplorerCommand();
-	[[nodiscard]] bool ExecuteShowExtensionsCommand();
-	[[nodiscard]] bool ExecuteShowOutputCommand(bool requestFocus = true);
+	[[nodiscard]] bool RevealBuiltinView(std::string_view viewId, bool requestFocus);
 	//! One registered Output view command (`workbench.output.action.*`,
 	//! `workbench.action.*LogOutput*`, `workbench.action.showOutputChannels`).
 	//! View-local state dispatches to the panel tool, service mutations go
@@ -1256,13 +1272,16 @@ private:
 		Control view has not rendered.
 	*/
 	void SyncScmActivityBadge();
-	//! `scm.countBadge` resolved through the same profile/workspace/folder target
-	//! the other settings reads use. Returns the registered default when unset.
 	//! The profile/workspace/folder target every workbench settings read uses.
 	//! A Folder workspace names its own folder as the workspace identity; the
 	//! configuration service rejects a folder target that has no workspace.
 	[[nodiscard]] config::ConfigurationTarget BuildWorkbenchConfigurationTarget() const;
-	[[nodiscard]] std::wstring ReadScmCountBadgeSetting() const;
+	class PresentationSettings;
+	enum class ProfileWrite { Saved, Rejected, Failed };
+	[[nodiscard]] ProfileWrite PersistProfileChoice(std::string_view key, std::wstring_view value);
+	void SyncCurrentViewContainers();
+	//! An absent scm.countBadge uses the registered default "all".
+	[[nodiscard]] bool IsScmCountBadgeEnabled() const;
 	//! Resolves `scm.inputMinLineCount` / `scm.inputMaxLineCount` through the same
 	//! profile/workspace/folder target and hands them to the Source Control view.
 	void ApplyScmInputLineCountSetting();
@@ -1366,11 +1385,8 @@ private:
 	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ApplyMarkdownPreviewCommandResult(
 		const markdown::MarkdownPreviewCommandResult& result);
 
-	//共有データ
-	DLLSHAREDATA*	m_pShareData = &GetDllShareData();
-
 	//ドキュメント
-	CEditDoc* 		m_pcEditDoc = &GetEditDoc();
+	CEditDoc* const m_pcEditDoc;
 	// Non-owning migration seams composed by CEditApp. Unit-only CEditWnd instances
 	// may leave them null and retain the legacy-only behavior.
 	workbench::editor::CEditorServiceLegacyAdapter* m_editorServiceAdapter = nullptr;
@@ -1383,21 +1399,19 @@ private:
 	std::unique_ptr<workbench::editor::SenpReadonlyEditorController> m_senpReadonlyEditors;
 	//! A shared callback-only gate lets service notifications outlive this window
 	//! without retaining or dereferencing CEditWnd from a model callback thread.
-	struct WorkbenchServiceProjectionGate;
-	std::shared_ptr<WorkbenchServiceProjectionGate> m_workbenchServiceProjectionGate;
+	std::shared_ptr<WindowProjectionGate> m_workbenchServiceProjectionGate;
 	//! Resolves `owner/repo` and Public/Private off the UI thread; it only posts a message.
 	std::unique_ptr<workbench::scm::CGitHubRepositoryStatusService> m_repositoryStatusService;
 	//! Whether the status service currently names a repository (the entry's provider visibility).
 	bool m_repositoryStatusPresent = false;
 	//! Configuration callbacks never touch CEditWnd directly; they coalesce a
 	//! message through this gate and are disconnected before workbench teardown.
-	struct ThemeConfigurationGate;
-	std::shared_ptr<ThemeConfigurationGate> m_themeConfigurationGate;
+	std::shared_ptr<WindowProjectionGate> m_themeConfigurationGate;
 	std::unique_ptr<config::ConfigurationSubscription> m_themeConfigurationSubscription;
 	//! Running-only borrows from m_workbenchRuntime. They are released after the
 	//! gate is disconnected and their exact subscriptions are removed.
 	workbench::problems::MarkerService* m_markerService = nullptr;
-	std::optional<workbench::problems::MarkerSubscriptionId> m_markerSubscriptionId;
+	workbench::problems::MarkerSubscription m_markerSubscription;
 	//! Live `editor.action.marker.*` session - the port of upstream's per-editor
 	//! MarkerController model. Dropped when the active document or the resource
 	//! filter changes, like upstream's `onDidChangeModel`/`matches` teardown.
@@ -1410,23 +1424,22 @@ private:
 	bool m_problemsVisibility = true;
 	bool m_problemsShowCurrentInStatus = false;
 	workbench::output::IOutputService* m_outputService = nullptr;
-	std::optional<workbench::output::OutputServiceSubscriptionId> m_outputSubscriptionId;
+	workbench::output::OutputSubscription m_outputSubscription;
 	//! The window's own update stack. Owned rather than borrowed because the
 	//! update service has no runtime owner: it is composed from configuration and
 	//! the build's own identity, both of which are available per window.
 	std::unique_ptr<update::UpdateComposition> m_updateComposition;
 	//! Update notifications arrive on the service's worker thread; like the
 	//! service-projection gate this one only ever posts to an HWND.
-	struct UpdateStateGate;
-	std::shared_ptr<UpdateStateGate> m_updateStateGate;
-	std::optional<update::UpdateServiceSubscriptionId> m_updateSubscriptionId;
+	std::shared_ptr<WindowProjectionGate> m_updateStateGate;
+	std::unique_ptr<update::IUpdateSubscription> m_updateSubscription;
 	//! The last committed `updateState` id, read and written on the UI thread
 	//! only. It is the single source the context projection, the title-bar
 	//! indicator, and the gear entry all derive from, so they cannot disagree.
 	std::string m_updateStateId{ "uninitialized" };
 
 	//自ウィンドウ
-	HWND			m_hWnd = nullptr;
+	cxx::WindowMessage::Handle			m_hWnd = nullptr;
 	std::unique_ptr<CCustomFrameController> m_customFrame;
 	bool			m_dispatchReady = false;
 	//! True while a wheel message is synchronously forwarded to a hovered child.
@@ -1478,6 +1491,8 @@ private:
 	//! Set only while a coordinator backend call may synchronously raise OnAfterSave.
 	//! The RAII scope restores it on every completion path, including a legacy exception.
 	bool m_workingCopyBackendEffectInProgress = false;
+	//! Last accepted native edit. The native revision is independent of the Core version.
+	std::optional<std::uint64_t> m_observedDirtyTextRevision;
 	bool m_saveAllInProgress = false;
 	//! Set only after the real legacy save/discard/cancel preflight accepted a
 	//! replacement.  The subsequent close consumes it exactly once so the user is
@@ -1520,7 +1535,13 @@ private:
 	std::unique_ptr<debug::window::DebugWorkbenchTool> m_runAndDebug;
 	std::unique_ptr<debug::window::DebugWorkbenchTool> m_debugConsole;
 	std::unique_ptr<workbench::ports::CPortsTool> m_portsTool;
-	bool m_workbenchSessionTimer = false;
+	sakura::win32::WindowTimer m_workbenchSessionTimer;
+	sakura::win32::WindowTimer m_chordTimer;
+	sakura::win32::WindowTimer m_editTimer;
+	sakura::win32::WindowTimer m_toolbarTimer;
+	sakura::win32::WindowTimer m_captionTimer;
+	sakura::win32::WindowTimer m_systemMenuTimer;
+	sakura::win32::WindowTimer m_firstIdleTimer;
 	//! Both side bars borrow their ViewContainer controls from this shared pool, so a
 	//! container survives being moved from one physical Part to the other.
 	std::shared_ptr<workbench::viewcontainer::CViewContainerPages> m_viewContainerPages;
@@ -1616,6 +1637,7 @@ private:
 	//! notification for the same open cannot spawn a second batch.
 	std::wstring m_agentSessionRestoreIdentity;
 	std::future<std::optional<std::vector<workbench::projects::AgentSessionRecord>>> m_agentSessionRestore;
+	sakura::win32::WindowTimer m_agentSessionRestoreTimer;
 	HANDLE m_agentSessionRestoreStop = nullptr;
 	std::wstring m_agentSessionRestoreFolder;
 	//! The stored record for the open in flight: identities plus the recorded
@@ -1644,11 +1666,19 @@ private:
 	int m_markdownPreviewMinimapWidth = 0;
 	bool m_markdownPreviewMinimapOnLeft = false;
 	bool m_resizingMarkdownPreview = false;
+	//! A reentrant resize replaces geometry but cannot cancel a status refresh.
+	struct LayoutRequest {
+		LayoutRequest(int sizeMode, sakura::editor::EditorFrameSize clientSize, bool refresh) noexcept
+			: mode(sizeMode), size(clientSize), refreshStatus(refresh) {}
+		const int mode;
+		const sakura::editor::EditorFrameSize size;
+		const bool refreshStatus;
+	};
+	void LayoutClientRect(int mode, const RECT& client, bool refreshStatus);
+	LRESULT RequestLayout(const LayoutRequest& request);
+	LRESULT ApplyLayout(const LayoutRequest& request);
 	bool m_layoutInProgress = false;
-	bool m_layoutPending = false;
-	WPARAM m_pendingLayoutWParam = SIZE_RESTORED;
-	LPARAM m_pendingLayoutLParam = 0;
-	bool m_pendingLayoutUpdateStatus = false;
+	std::optional<LayoutRequest> m_pendingLayout;
 	StartupDrawState m_startupDrawState = StartupDrawState::Inactive;
 	bool m_startupSavedDrawSwitch = true;
 	bool m_startupCommitLayoutAllowed = false;
@@ -1658,7 +1688,7 @@ private:
 	std::int64_t m_startupMiniMapPaintCount = 0;
 	std::int64_t m_startupMiniMapImmediateUpdateCount = 0;
 	int m_startupShowCommand = SW_SHOW;
-	HWND m_startupPreviousTabWindow = nullptr;
+	cxx::WindowMessage::Handle m_startupPreviousTabWindow = nullptr;
 	workbench::CWorkbenchPanelHost* m_resizingWorkbenchPanel = nullptr;
 	//! A layout notification observed inside a resize paint is applied at the
 	//! gesture's explicit commit/cancel terminal state, never by cancelling it.
@@ -1685,10 +1715,10 @@ public:
 	CMainToolBar	m_cToolbar{ this };			//!< ツールバー
 	CTabWnd			m_cTabWnd;			//!< タブウインドウ	//@@@ 2003.05.31 MIK
 	CFuncKeyWnd		m_cFuncKeyWnd;		//!< ファンクションバー
-	CMainStatusBar	m_cStatusBar{ this };		//!< ステータスバー
+	CMainStatusBar	m_cStatusBar{ *this };		//!< ステータスバー
 	CPrintPreviewHolder	m_pPrintPreview = nullptr;	//!< 印刷プレビュー表示情報。必要になったときのみインスタンスを生成する。
 
-	CSplitterWnd	m_cSplitterWnd;		//!< 分割フレーム
+	CSplitterWnd	m_cSplitterWnd{ *this };		//!< 分割フレーム
 	CEditView*		m_pcDragSourceView = nullptr;	//!< ドラッグ元のビュー
 	CViewFontHolder		m_pcViewFont = std::make_unique<CViewFont>(&GetLogfont());		//!< フォント
 	CViewFontHolder		m_pcViewFontMiniMap = std::make_unique<CViewFont>(&GetLogfont(), true);		//!< フォント
@@ -1699,7 +1729,7 @@ public:
 	CDlgJump		m_cDlgJump;			// 「指定行へジャンプ」ダイアログ
 	CDlgGrep		m_cDlgGrep;			// Grepダイアログ
 	CDlgGrepReplace	m_cDlgGrepReplace;	// Grep置換ダイアログ
-	CDlgFuncList	m_cDlgFuncList;		// アウトライン解析結果ダイアログ
+	CDlgFuncList	m_cDlgFuncList{ this };		// アウトライン解析結果ダイアログ
 	CHokanMgr		m_cHokanMgr;		// 入力補完
 	CDlgSetCharSet	m_cDlgSetCharSet;	// 「文字コードセット設定」ダイアログ
 
@@ -1707,7 +1737,7 @@ private:
 	// 2010.04.10 Moca  public -> private. 起動直後は[0]のみ有効 4つとは限らないので注意
 	CEditViewsArray	m_pcEditViewArr{};	//!< ビュー
 	CEditView*		m_pcEditView;		//!< 有効なビュー
-	CMiniMapView	m_cMiniMapView;		//!< ミニマップ
+	CMiniMapView	m_cMiniMapView{ *this };		//!< ミニマップ
 	minimap::Options m_miniMapOptions{};
 	bool m_indentGuidesEnabled = true;
 	int				m_nActivePaneIndex = 0;	//!< 有効なビューのindex
@@ -1719,22 +1749,23 @@ private:
 
 	//状態
 	bool			m_bIsActiveApp = false;		//!< 自アプリがアクティブかどうか	// 2007.03.08 ryoji
-	LPWSTR			m_pszLastCaption = nullptr;
+	std::wstring	m_lastCaption;
 	SMenubarMessage m_pszMenubarMessage;		//!< メニューバー右端に表示するメッセージ
 public:
-	int				m_nTimerCount;		//!< OnTimer用 2003.08.29 wmlhq
-	CLogicPointEx*	m_posSaveAry = nullptr;		//!< フォント変更前の座標
+	int				m_nTimerCount = 0;		//!< OnTimer用 2003.08.29 wmlhq
+
 private:
+	ViewPositions m_savedFontPositions;
 	int				m_nCurrentFocus = 0;	//!< 現在のフォーカス情報
 	int				m_nWinSizeType = SIZE_RESTORED;	//!< サイズ変更のタイプ。SIZE_MAXIMIZED, SIZE_MINIMIZED 等。
-	BOOL			m_bPageScrollByWheel;		//!< ホイール操作によるページスクロールあり	// 2009.01.17 nasukoji
-	BOOL			m_bHorizontalScrollByWheel;	//!< ホイール操作による横スクロールあり		// 2009.01.17 nasukoji
-	AccelHolder		m_hAccel = nullptr;			//!< ウィンドウ毎のアクセラレータテーブルのハンドル
+	BOOL			m_bPageScrollByWheel = FALSE;		//!< ホイール操作によるページスクロールあり	// 2009.01.17 nasukoji
+	BOOL			m_bHorizontalScrollByWheel = FALSE;	//!< ホイール操作による横スクロールあり		// 2009.01.17 nasukoji
+	AccelHolder		m_hAccel;			//!< ウィンドウ毎のアクセラレータテーブルのハンドル
 
 	//フォント・イメージ
-	FontHolder		m_hFontCaretPosInfo = nullptr;	//!< キャレットの行桁位置表示用フォント
-	int				m_nCaretPosInfoCharWidth;	//!< キャレットの行桁位置表示用フォントの幅
-	int				m_nCaretPosInfoCharHeight;	//!< キャレットの行桁位置表示用フォントの高さ
+	FontHolder		m_hFontCaretPosInfo;	//!< キャレットの行桁位置表示用フォント
+	int				m_nCaretPosInfoCharWidth = 0;	//!< キャレットの行桁位置表示用フォントの幅
+	int				m_nCaretPosInfoCharHeight = 0;	//!< キャレットの行桁位置表示用フォントの高さ
 
 	//D&Dフラグ
 	bool			m_bDragMode = false;
@@ -1749,6 +1780,5 @@ public:
 };
 
 CEditWnd* GetEditWndPtr() noexcept;
-CEditWnd& GetEditWnd();
 
 #endif /* SAKURA_CEDITWND_6C771A35_3CC8_4932_BF15_823C40487A9F_H_ */

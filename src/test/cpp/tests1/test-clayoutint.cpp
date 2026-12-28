@@ -9,6 +9,9 @@
 #include <Windows.h>
 
 #include "basis/SakuraBasis.h"
+#include "basis/CMySize.h"
+#include <type_traits>
+#include <utility>
 
 /*!
  * @brief 加算演算子のテスト
@@ -57,6 +60,7 @@ TEST( CLayoutInt, OperatorDivision )
 
 	//EXPECT_TRUE( a == c / b );
 	EXPECT_TRUE( a == c / 3 );
+	EXPECT_TRUE( b == c / 2 );
 	//EXPECT_TRUE( a == 6 / b );
 }
 
@@ -245,4 +249,51 @@ TEST( CLayoutInt, OperatorCastToCLaxInteger )
 	la = (Int) a;
 
 	EXPECT_TRUE( la == 1 );
+}
+
+TEST(CoordinateTypes, NativeGeometryNeedsExplicitConversionAndRangesRetainValueSemantics)
+{
+	static_assert(!std::is_convertible_v<POINT, CMyPoint>);
+	static_assert(!std::is_convertible_v<RECT, CMyRect>);
+	static_assert(!std::is_convertible_v<SIZE, CMySize>);
+	static_assert(!std::is_convertible_v<SLayoutPoint, CLayoutPoint>);
+	static_assert(!std::is_convertible_v<SLogicPoint, CLogicPoint>);
+	static_assert(std::is_nothrow_move_constructible_v<CLogicRange>);
+	static_assert(std::is_nothrow_move_assignable_v<CLayoutRange>);
+	static_assert(sizeof(CMyPoint) == sizeof(POINT));
+	static_assert(sizeof(CMyRect) == sizeof(RECT));
+	static_assert(sizeof(CMySize) == sizeof(SIZE));
+#ifdef USE_STRICT_INT
+	static_assert(!std::is_convertible_v<int, Int>);
+	static_assert(std::is_convertible_v<CLayoutInt, Int>);
+#endif
+	const CMyPoint point(POINT{ -5, 10 });
+	const CMyRect rect(RECT{ -5, 10, 7, 16 });
+	const CMySize size(SIZE{ 12, 6 });
+	EXPECT_EQ(point, rect.UpperLeft());
+	EXPECT_EQ(size.cx, rect.Width());
+	EXPECT_EQ(size.cy, rect.Height());
+	const CLayoutRange original(CLayoutPoint(9, 5), CLayoutPoint(2, 3));
+	auto copy = original;
+	copy.SetFrom(CLayoutPoint(1, 2));
+	const CLayoutRange moved = std::move(copy);
+	EXPECT_EQ(CLayoutPoint(9, 5), original.GetFrom());
+	EXPECT_EQ(CLayoutPoint(1, 2), moved.GetFrom());
+	EXPECT_EQ(original.GetTo(), moved.GetTo());
+}
+
+TEST(CLayoutRect, ReverseCornersUnionAndHalfOpenHits)
+{
+	const auto rect = CLayoutRect::FromCorners(CLayoutPoint(7, 9), CLayoutPoint(1, 3));
+	EXPECT_EQ(CLayoutPoint(1, 3), rect.UpperLeft());
+	EXPECT_EQ(CLayoutPoint(7, 9), rect.LowerRight());
+	EXPECT_TRUE(rect.PtInRect(CLayoutPoint(1, 3)));
+	EXPECT_TRUE(rect.PtInRect(CLayoutPoint(6, 8)));
+	EXPECT_FALSE(rect.PtInRect(CLayoutPoint(7, 8)));
+	EXPECT_FALSE(rect.PtInRect(CLayoutPoint(6, 9)));
+
+	const auto joined = rect.United(CLayoutRect::FromCorners(CLayoutPoint(-1, 11), CLayoutPoint(2, 6)));
+	EXPECT_EQ(CLayoutPoint(-1, 3), joined.UpperLeft());
+	EXPECT_EQ(CLayoutPoint(7, 11), joined.LowerRight());
+	EXPECT_EQ(CLayoutPoint(1, 3), rect.UpperLeft());
 }

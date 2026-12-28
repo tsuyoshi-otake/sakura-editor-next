@@ -7,8 +7,7 @@
 
 #include <array>
 #include <chrono>
-#include <map>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,30 +15,46 @@
 namespace platform::harnessbridge {
 
 struct HarnessCapabilityContext final {
-	std::uint64_t bridgeEpoch = 0;
-	std::uint64_t runtimeGeneration = 0;
-	std::uint64_t sessionId = 0;
-	std::uint64_t paneId = 0;
+	const std::uint64_t bridgeEpoch = 0;
+	const std::uint64_t runtimeGeneration = 0;
+	const std::uint64_t sessionId = 0;
+	const std::uint64_t paneId = 0;
 	//! A zero/zero process pair creates a terminal-job-scoped credential. Such a
 	//! credential is accepted only by the authenticated-session path after its
 	//! OS callback has proven the connecting PID and creation time belong to the
 	//! target instance's job. A nonzero pair pins one exact process identity.
-	std::uint32_t processId = 0;
-	std::uint64_t processCreationTime = 0;
+	const std::uint32_t processId = 0;
+	const std::uint64_t processCreationTime = 0;
 	// Optional target identity fields. They are populated for full Harness
 	// sessions while the original six-field context remains source-compatible.
-	std::string profileId;
-	std::uint64_t profileGeneration = 0;
-	std::array<std::uint8_t, 16> editorId{};
-	std::uint64_t instanceGeneration = 0;
-	std::uint64_t windowId = 0;
-	std::uint64_t instanceId = 0;
+	const std::string profileId;
+	const std::uint64_t profileGeneration = 0;
+	const std::array<std::uint8_t, 16> editorId{};
+	const std::uint64_t instanceGeneration = 0;
+	const std::uint64_t windowId = 0;
+	const std::uint64_t instanceId = 0;
+
+	[[nodiscard]] static HarnessCapabilityContext ForTerminalJob(const HarnessBridgeTargetDescriptor& target);
+	[[nodiscard]] static HarnessCapabilityContext ForProcess(const HarnessBridgeTargetDescriptor& target,
+		std::uint32_t pid, std::uint64_t creationTime);
 };
 
+//! Every copy owns and clears its secret. The immutable ID and grant mask
+//! remain available to finish the handshake after the key has been erased.
 struct HarnessCapabilityCredential final {
-	HarnessOpaqueId id;
-	std::array<std::uint8_t, 32> secret{};
-	EHarnessGrant grants = EHarnessGrant::None;
+	HarnessCapabilityCredential() = default;
+	HarnessCapabilityCredential(HarnessOpaqueId identity, const std::array<std::uint8_t, 32>& bytes,
+		EHarnessGrant allowed) noexcept : id(identity), grants(allowed), m_secret(bytes) {}
+	HarnessCapabilityCredential(const HarnessCapabilityCredential&) = default;
+	HarnessCapabilityCredential& operator=(const HarnessCapabilityCredential&) = delete;
+	~HarnessCapabilityCredential();
+	[[nodiscard]] const auto& Secret() const noexcept { return m_secret; }
+	void ClearSecret() noexcept;
+
+	const HarnessOpaqueId id{};
+	const EHarnessGrant grants{ EHarnessGrant::None };
+private:
+	std::array<std::uint8_t, 32> m_secret{};
 };
 
 enum class EHarnessCapabilityCheck : std::uint8_t {
@@ -56,13 +71,16 @@ enum class EHarnessCapabilityCheck : std::uint8_t {
 //! Stores only bounded capability records. Secrets are never serialized by this class.
 class CHarnessBridgeCapabilityStore final {
 public:
-	CHarnessBridgeCapabilityStore() = default;
+	CHarnessBridgeCapabilityStore();
+	~CHarnessBridgeCapabilityStore();
 	CHarnessBridgeCapabilityStore(const CHarnessBridgeCapabilityStore&) = delete;
 	CHarnessBridgeCapabilityStore& operator=(const CHarnessBridgeCapabilityStore&) = delete;
 
+	//! A zero time point chooses the five-minute default. Terminal jobs
+	//! explicitly pass the maximum time point and revoke on retirement.
 	[[nodiscard]] std::optional<HarnessCapabilityCredential> Issue(
 		const HarnessCapabilityContext& context, EHarnessGrant grants,
-		std::chrono::steady_clock::time_point expiresAt = {});
+		std::chrono::steady_clock::time_point expiresAt);
 	void Revoke(const HarnessOpaqueId& id) noexcept;
 	void RevokeAll() noexcept;
 	[[nodiscard]] EHarnessCapabilityCheck Check(const HarnessCapabilityCredential& credential,
@@ -81,15 +99,8 @@ public:
 	[[nodiscard]] std::size_t Size() const noexcept;
 
 private:
-	struct Record final {
-		HarnessCapabilityCredential credential;
-		HarnessCapabilityContext context;
-		std::chrono::steady_clock::time_point expiresAt{};
-		bool revoked = false;
-	};
-
-	mutable std::mutex m_mutex;
-	std::map<HarnessOpaqueId, Record> m_records;
+	class Registry;
+	const std::unique_ptr<Registry> m_registry;
 };
 
 } // namespace platform::harnessbridge

@@ -6,6 +6,7 @@
 */
 #pragma once
 
+#include "cxx/WindowMessage.hpp"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/decorations/FileDecorationModel.h"
 #include "workbench/rendering/FrameNativeSurfacePayloadAdapter.h"
@@ -20,16 +21,34 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::explorer {
 
 //! A filesystem entry returned by one non-recursive directory enumeration.
-struct ExplorerEntry {
-	std::wstring name;
-	std::wstring path;
-	bool isDirectory = false;
-	bool isReparsePoint = false;
+class ExplorerEntry final {
+public:
+	ExplorerEntry(std::wstring name, std::wstring path, bool directory, bool reparsePoint = false) noexcept
+		: m_name(std::move(name)), m_path(std::move(path)), m_directory(directory), m_reparsePoint(reparsePoint) {}
+
+	[[nodiscard]] const auto& Name() const noexcept { return m_name; }
+	[[nodiscard]] const auto& Path() const noexcept { return m_path; }
+	[[nodiscard]] bool IsDirectory() const noexcept { return m_directory; }
+	[[nodiscard]] bool IsReparsePoint() const noexcept { return m_reparsePoint; }
+
+	//! Transfer the enumeration record into its permanent tree node.
+	void MoveTo(std::wstring& name, std::wstring& path) && noexcept
+	{
+		name = std::move(m_name);
+		path = std::move(m_path);
+	}
+
+private:
+	std::wstring m_name;
+	std::wstring m_path;
+	bool m_directory;
+	bool m_reparsePoint;
 };
 
 //! The worker always reaches one of these states.  Stopped is terminal.
@@ -44,23 +63,23 @@ enum class ExplorerWorkerState : unsigned char {
 //! values are bootstrap fallbacks; production injection maps each field from a
 //! VS Code Side Bar semantic role in CViewContainerPages.
 struct ExplorerPalette {
-	COLORREF background = RGB(0x20, 0x23, 0x2A);
-	COLORREF text = RGB(0xE8, 0xEB, 0xF0);
-	COLORREF secondaryText = RGB(0xA8, 0xAE, 0xB8);
-	COLORREF border = RGB(0x38, 0x3E, 0x49);
-	COLORREF focus = RGB(0xEB, 0x6A, 0x9A);
-	COLORREF inactiveSelection = RGB(0x38, 0x3E, 0x49);
-	COLORREF hover = RGB(0x2A, 0x2E, 0x36);
-	COLORREF selectionText = RGB(0xFF, 0xFF, 0xFF);
-	std::optional<COLORREF> selectionOutline;
-	std::optional<COLORREF> inactiveSelectionOutline;
-	COLORREF button = RGB(0xEB, 0x6A, 0x9A);
-	COLORREF buttonHover = RGB(0xF2, 0x83, 0xAD);
-	COLORREF buttonText = RGB(0xFF, 0xFF, 0xFF);
-	COLORREF scrollbarThumb = RGB(0x38, 0x3E, 0x49);
-	COLORREF scrollbarThumbHover = RGB(0x8B, 0x91, 0x9B);
-	COLORREF scrollbarThumbActive = RGB(0x8B, 0x91, 0x9B);
-	COLORREF scrollbarTrackHover = RGB(0x2A, 0x2E, 0x36);
+	const COLORREF background = RGB(0x20, 0x23, 0x2A);
+	const COLORREF text = RGB(0xE8, 0xEB, 0xF0);
+	const COLORREF secondaryText = RGB(0xA8, 0xAE, 0xB8);
+	const COLORREF border = RGB(0x38, 0x3E, 0x49);
+	const COLORREF focus = RGB(0xEB, 0x6A, 0x9A);
+	const COLORREF inactiveSelection = RGB(0x38, 0x3E, 0x49);
+	const COLORREF hover = RGB(0x2A, 0x2E, 0x36);
+	const COLORREF selectionText = RGB(0xFF, 0xFF, 0xFF);
+	const std::optional<COLORREF> selectionOutline{};
+	const std::optional<COLORREF> inactiveSelectionOutline{};
+	const COLORREF button = RGB(0xEB, 0x6A, 0x9A);
+	const COLORREF buttonHover = RGB(0xF2, 0x83, 0xAD);
+	const COLORREF buttonText = RGB(0xFF, 0xFF, 0xFF);
+	const COLORREF scrollbarThumb = RGB(0x38, 0x3E, 0x49);
+	const COLORREF scrollbarThumbHover = RGB(0x8B, 0x91, 0x9B);
+	const COLORREF scrollbarThumbActive = RGB(0x8B, 0x91, 0x9B);
+	const COLORREF scrollbarTrackHover = RGB(0x2A, 0x2E, 0x36);
 	/*!
 		@brief The resolved `gitDecoration.*` colors, indexed by decoration role.
 
@@ -70,7 +89,7 @@ struct ExplorerPalette {
 		resolved colors and does not read the theme service to paint a row.
 		`EFileDecorationColor::None` occupies index 0 and is never drawn.
 	*/
-	std::array<COLORREF, 11> decorationColors{
+	const std::array<COLORREF, 11> decorationColors{
 		RGB(0xCC, 0xCC, 0xCC), // None, never used
 		RGB(0x81, 0xB8, 0x8B), // added
 		RGB(0xE2, 0xC0, 0x8D), // modified
@@ -99,7 +118,8 @@ struct ExplorerDecorationOptions final {
 	//! `explorer.decorations.badges`, default true.
 	bool badges{ true };
 
-	[[nodiscard]] bool operator==(const ExplorerDecorationOptions&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const ExplorerDecorationOptions&, const ExplorerDecorationOptions&) noexcept = default;
 };
 
 //! Matches VS Code's editor-opening intent: a selection previews, while an
@@ -120,9 +140,10 @@ enum class ExplorerEditorActivationAction : unsigned char {
 
 //! Ordered workspace entry. Only the absolute local path carries resource identity.
 struct ExplorerWorkspaceFolder {
-	std::wstring path;
-	std::wstring displayName;
-	[[nodiscard]] bool operator==(const ExplorerWorkspaceFolder&) const noexcept = default;
+	std::wstring path{};
+	std::wstring displayName{};
+	[[nodiscard]]
+	friend bool operator==(const ExplorerWorkspaceFolder&, const ExplorerWorkspaceFolder&) noexcept = default;
 };
 
 //! UI-thread callbacks bound to exactly one RemoteFiles connection. List may
@@ -202,8 +223,8 @@ struct ExplorerWelcomeBlock final {
 }
 
 struct ExplorerEditorActivationPlan final {
-	ExplorerEditorActivationAction action = ExplorerEditorActivationAction::OpenNewEditor;
-	bool nextEditorIsPreview = false;
+	const ExplorerEditorActivationAction action = ExplorerEditorActivationAction::OpenNewEditor;
+	const bool nextEditorIsPreview = false;
 };
 
 [[nodiscard]] constexpr ExplorerEditorActivationPlan PlanExplorerEditorActivation(
@@ -259,7 +280,7 @@ public:
 	CExplorerTool(const CExplorerTool&) = delete;
 	CExplorerTool& operator=(const CExplorerTool&) = delete;
 
-	bool Create(HWND parent) override;
+	bool Create(cxx::WindowMessage::Handle parent) override;
 	void Layout(const RECT& contentRect, unsigned int dpi) override;
 	void Activate() override;
 	void Deactivate() override;
@@ -331,7 +352,7 @@ public:
 	void SetDecorationOptions(ExplorerDecorationOptions options);
 	[[nodiscard]] ExplorerDecorationOptions GetDecorationOptions() const noexcept;
 	[[nodiscard]] ExplorerWorkerState GetWorkerState() const noexcept;
-	[[nodiscard]] HWND GetHwnd() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept;
 
 	//! Installs the asynchronous native presentation boundary. The sink owns
 	//! registration and GPU work; this view only publishes retained paint pixels.
@@ -353,7 +374,7 @@ public:
 	[[nodiscard]] static bool IsReparsePoint(DWORD attributes) noexcept;
 	[[nodiscard]] static bool CanExpand(const ExplorerEntry& entry) noexcept;
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 
 private:
 	struct Impl;

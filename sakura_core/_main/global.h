@@ -81,8 +81,8 @@ enum EBarChangeNotifyType {
 #define COLOR_ATTRIB_NO_EFFECTS		0x00000F00
 
 struct SColorAttributeData{
-	const WCHAR*	szName;
-	unsigned int	fAttribute;
+	const WCHAR* const	szName;
+	const unsigned int	fAttribute;
 };
 extern const SColorAttributeData g_ColorAttributeArr[];
 
@@ -142,28 +142,26 @@ enum ESearchDirection{
 };
 
 //2007.09.06 kobake 追加
-struct SSearchOption{
-//	ESearchDirection	eDirection;
-//	bool	bPrevOrNext;	//!< false==前方検索 true==後方検索
-	bool	bRegularExp;	//!< true==正規表現
-	bool	bLoHiCase;		//!< true==英大文字小文字の区別
-	bool	bWordOnly;		//!< true==単語のみ検索
-
-	// コンストラクタ
+// The three independent flags keep the mapped CommonSetting representation.
+// Replace an option as a unit when a command, dialog or profile supplies it.
+struct SSearchOption {
 	SSearchOption() noexcept;
-	SSearchOption(
-		bool _bRegularExp,
-		bool _bLoHiCase,
-		bool _bWordOnly
-	) noexcept;
+	SSearchOption(bool regularExpression, bool matchCase, bool wholeWords) noexcept;
 
-	// 操作
-	void Reset();
+	[[nodiscard]] bool UsesRegex() const noexcept { return m_regularExpression; }
+	[[nodiscard]] bool MatchCase() const noexcept { return m_matchCase; }
+	[[nodiscard]] bool WholeWords() const noexcept { return m_wholeWords; }
+	[[nodiscard]] SSearchOption AsLiteral() const noexcept { return { false, m_matchCase, false }; }
+	[[nodiscard]] SSearchOption ForIncrementalRegex() const noexcept { return { true, false, m_wholeWords }; }
+	void Reset() noexcept;
+	friend bool operator==(const SSearchOption&, const SSearchOption&) = default;
 
-	//演算子
-	bool operator == (const SSearchOption& rhs) const noexcept;
-	bool operator != (const SSearchOption& rhs) const noexcept;
+private:
+	bool m_regularExpression;
+	bool m_matchCase;
+	bool m_wholeWords;
 };
+static_assert(sizeof(SSearchOption) == 3 * sizeof(bool));
 
 HINSTANCE G_AppInstance();
 

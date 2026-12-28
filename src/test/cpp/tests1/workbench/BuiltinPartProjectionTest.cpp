@@ -34,7 +34,7 @@ using workbench::win32::ProjectBuiltinWorkbench;
 WorkbenchLayoutStateSnapshot Sample()
 {
 	WorkbenchLayoutStateSnapshot snapshot;
-	snapshot.parts = {
+	snapshot.EditParts() = {
 		{ std::string(workbench::layout::ids::part::Panel), false, EWorkbenchPartPosition::Bottom, std::nullopt },
 		{ "publisher.future.part", false, static_cast<EWorkbenchPartPosition>(255),
 			workbench::layout::kMaximumWorkbenchLayoutCommittedExtentDip + 1U },
@@ -53,7 +53,7 @@ void ExpectNoProjection(const workbench::win32::BuiltinPartProjectionResult& res
 WorkbenchLayoutStateSnapshot ActiveSurfaceSample()
 {
 	auto snapshot = Sample();
-	snapshot.containers = {
+	snapshot.EditContainers() = {
 		{ std::string(workbench::layout::ids::viewContainer::Explorer),
 			workbench::layout::EWorkbenchViewContainerLocation::SideBar, 0, true,
 			std::string(workbench::layout::ids::view::Explorer) },
@@ -61,7 +61,7 @@ WorkbenchLayoutStateSnapshot ActiveSurfaceSample()
 			workbench::layout::EWorkbenchViewContainerLocation::Panel, 0, true,
 			std::string(workbench::layout::ids::view::Terminal) },
 	};
-	snapshot.views = {
+	snapshot.EditViews() = {
 		{ std::string(workbench::layout::ids::view::Explorer),
 			std::string(workbench::layout::ids::viewContainer::Explorer), 0, true },
 		{ std::string(workbench::layout::ids::view::Terminal),
@@ -69,10 +69,10 @@ WorkbenchLayoutStateSnapshot ActiveSurfaceSample()
 	};
 	// VS Code's Secondary Side Bar starts empty: it holds a ViewContainer only after the
 	// user moves one there, so the default sample has no active auxiliary container.
-	snapshot.activeContainers = {
-		.sideBar = std::string(workbench::layout::ids::viewContainer::Explorer),
-		.panel = std::string(workbench::layout::ids::viewContainer::Terminal),
-	};
+	snapshot.Selections().Select(workbench::layout::EWorkbenchViewContainerLocation::SideBar,
+		std::string(workbench::layout::ids::viewContainer::Explorer));
+	snapshot.Selections().Select(workbench::layout::EWorkbenchViewContainerLocation::Panel,
+		std::string(workbench::layout::ids::viewContainer::Terminal));
 	return snapshot;
 }
 
@@ -85,17 +85,10 @@ void ExpectNoActiveSurfaceProjection(const workbench::win32::BuiltinActiveSurfac
 void SelectActiveSurface(WorkbenchLayoutStateSnapshot& snapshot, std::string_view containerId,
 	std::string_view viewId, workbench::layout::EWorkbenchViewContainerLocation location)
 {
-	snapshot.containers = { { std::string(containerId), location, 0, true, std::string(viewId) } };
-	snapshot.views = { { std::string(viewId), std::string(containerId), 0, true } };
-	snapshot.activeContainers = {};
-	switch (location) {
-	case workbench::layout::EWorkbenchViewContainerLocation::SideBar:
-		snapshot.activeContainers.sideBar = std::string(containerId); break;
-	case workbench::layout::EWorkbenchViewContainerLocation::Panel:
-		snapshot.activeContainers.panel = std::string(containerId); break;
-	case workbench::layout::EWorkbenchViewContainerLocation::AuxiliaryBar:
-		snapshot.activeContainers.auxiliaryBar = std::string(containerId); break;
-	}
+	snapshot.EditContainers() = { { std::string(containerId), location, 0, true, std::string(viewId) } };
+	snapshot.EditViews() = { { std::string(viewId), std::string(containerId), 0, true } };
+	snapshot.Selections() = {};
+	snapshot.Selections().Select(location, std::string(containerId));
 }
 
 } // namespace
@@ -104,7 +97,7 @@ TEST(BuiltinPartProjection, ProjectsBuiltinsOrderIndependentlyAndIgnoresUnrelate
 {
 	const auto snapshot = Sample();
 	auto reordered = snapshot;
-	std::ranges::reverse(reordered.parts);
+	std::ranges::reverse(reordered.EditParts());
 
 	const auto first = ProjectBuiltinParts(snapshot);
 	const auto second = ProjectBuiltinParts(reordered);
@@ -127,7 +120,7 @@ TEST(BuiltinPartProjection, ProjectsBuiltinsOrderIndependentlyAndIgnoresUnrelate
 TEST(BuiltinPartProjection, RejectsUnsupportedSchemaWithoutProjection)
 {
 	auto snapshot = Sample();
-	snapshot.schemaVersion = workbench::layout::kWorkbenchLayoutStateSchemaVersion + 1U;
+	snapshot.SetSchemaVersion(workbench::layout::kWorkbenchLayoutStateSchemaVersion + 1U);
 
 	const auto result = ProjectBuiltinParts(snapshot);
 	EXPECT_EQ(EBuiltinPartProjectionStatus::UnsupportedSchema, result.status);
@@ -137,8 +130,8 @@ TEST(BuiltinPartProjection, RejectsUnsupportedSchemaWithoutProjection)
 TEST(BuiltinPartProjection, RejectsMissingRequiredPartWithoutProjection)
 {
 	auto snapshot = Sample();
-	snapshot.parts.erase(std::ranges::find(snapshot.parts,
-		std::string(workbench::layout::ids::part::Panel), &WorkbenchPartState::partId));
+	snapshot.EditParts().erase(std::ranges::find(snapshot.EditParts(),
+		std::string(workbench::layout::ids::part::Panel), &WorkbenchPartState::PartId));
 
 	const auto result = ProjectBuiltinParts(snapshot);
 	EXPECT_EQ(EBuiltinPartProjectionStatus::MissingRequiredPart, result.status);
@@ -148,7 +141,7 @@ TEST(BuiltinPartProjection, RejectsMissingRequiredPartWithoutProjection)
 TEST(BuiltinPartProjection, RejectsDuplicateRequiredPartWithoutProjection)
 {
 	auto snapshot = Sample();
-	snapshot.parts.push_back({ std::string(workbench::layout::ids::part::Sidebar), true,
+	snapshot.EditParts().push_back({ std::string(workbench::layout::ids::part::Sidebar), true,
 		EWorkbenchPartPosition::Left, 300U });
 
 	const auto result = ProjectBuiltinParts(snapshot);
@@ -159,9 +152,9 @@ TEST(BuiltinPartProjection, RejectsDuplicateRequiredPartWithoutProjection)
 TEST(BuiltinPartProjection, RejectsUnsupportedRequiredPositionWithoutProjection)
 {
 	auto snapshot = Sample();
-	for (auto& part : snapshot.parts) {
-		if (part.partId == workbench::layout::ids::part::Panel) {
-			part.position = EWorkbenchPartPosition::Right;
+	for (auto& part : snapshot.EditParts()) {
+		if (part.PartId() == workbench::layout::ids::part::Panel) {
+			part = { part.PartId(), part.Visible(), EWorkbenchPartPosition::Right, part.CommittedExtentDip() };
 		}
 	}
 
@@ -173,9 +166,9 @@ TEST(BuiltinPartProjection, RejectsUnsupportedRequiredPositionWithoutProjection)
 TEST(BuiltinPartProjection, RejectsOversizedRequiredExtentWithoutProjection)
 {
 	auto snapshot = Sample();
-	for (auto& part : snapshot.parts) {
-		if (part.partId == workbench::layout::ids::part::Auxiliarybar) {
-			part.committedExtentDip = workbench::layout::kMaximumWorkbenchLayoutCommittedExtentDip + 1U;
+	for (auto& part : snapshot.EditParts()) {
+		if (part.PartId() == workbench::layout::ids::part::Auxiliarybar) {
+			part = { part.PartId(), part.Visible(), part.Position(), workbench::layout::kMaximumWorkbenchLayoutCommittedExtentDip + 1U };
 		}
 	}
 
@@ -187,9 +180,9 @@ TEST(BuiltinPartProjection, RejectsOversizedRequiredExtentWithoutProjection)
 TEST(BuiltinPartProjection, RejectsZeroRequiredExtentWithoutProjection)
 {
 	auto snapshot = Sample();
-	for (auto& part : snapshot.parts) {
-		if (part.partId == workbench::layout::ids::part::Sidebar) {
-			part.committedExtentDip = 0U;
+	for (auto& part : snapshot.EditParts()) {
+		if (part.PartId() == workbench::layout::ids::part::Sidebar) {
+			part = { part.PartId(), part.Visible(), part.Position(), 0U };
 		}
 	}
 
@@ -214,10 +207,13 @@ TEST(BuiltinPartProjection, ProjectsAllSupportedActiveSurfacesWithoutAssigningFo
 TEST(BuiltinPartProjection, ProjectsEverySupportedContainerViewPair)
 {
 	struct ExpectedSurface {
-		std::string_view containerId;
-		std::string_view viewId;
-		workbench::layout::EWorkbenchViewContainerLocation location;
-		BuiltinActiveSurface surface;
+		constexpr ExpectedSurface(std::string_view container, std::string_view view,
+			workbench::layout::EWorkbenchViewContainerLocation placement, BuiltinActiveSurface expected) noexcept
+			: containerId(container), viewId(view), location(placement), surface(expected) {}
+		const std::string_view containerId;
+		const std::string_view viewId;
+		const workbench::layout::EWorkbenchViewContainerLocation location;
+		const BuiltinActiveSurface surface;
 	};
 	constexpr std::array expected{
 		ExpectedSurface{ workbench::layout::ids::viewContainer::Explorer,
@@ -276,11 +272,11 @@ TEST(BuiltinPartProjection, ProjectsExplicitCoherentFocusButNeverInfersItFromAct
 	EXPECT_FALSE(withoutFocus.projection->focus.has_value());
 
 	auto explicitFocus = std::move(absentFocus);
-	explicitFocus.focus = {
-		.partId = std::string(workbench::layout::ids::part::Sidebar),
-		.containerId = std::string(workbench::layout::ids::viewContainer::Explorer),
-		.viewId = std::string(workbench::layout::ids::view::Explorer),
-	};
+	explicitFocus.SetFocus({
+		std::string(workbench::layout::ids::part::Sidebar),
+		std::string(workbench::layout::ids::viewContainer::Explorer),
+		std::string(workbench::layout::ids::view::Explorer),
+	});
 	const auto withFocus = ProjectBuiltinActiveSurfaces(explicitFocus);
 	ASSERT_TRUE(withFocus.Succeeded());
 	ASSERT_TRUE(withFocus.projection.has_value());
@@ -291,9 +287,10 @@ TEST(BuiltinPartProjection, ProjectsExplicitCoherentFocusButNeverInfersItFromAct
 TEST(BuiltinPartProjection, ProjectsEditorOnlyFallbackFocusToTheFocusOnlyEditorSurface)
 {
 	auto snapshot = ActiveSurfaceSample();
-	snapshot.parts.push_back({ std::string(workbench::layout::ids::part::Editor), true,
+	snapshot.EditParts().push_back({ std::string(workbench::layout::ids::part::Editor), true,
 		EWorkbenchPartPosition::Center, std::nullopt });
-	snapshot.focus.partId = std::string(workbench::layout::ids::part::Editor);
+	snapshot.SetFocus({ std::string(workbench::layout::ids::part::Editor),
+		snapshot.Focus().ContainerId(), snapshot.Focus().ViewId() });
 
 	const auto result = ProjectBuiltinActiveSurfaces(snapshot);
 	ASSERT_TRUE(result.Succeeded());
@@ -305,9 +302,12 @@ TEST(BuiltinPartProjection, ProjectsEditorOnlyFallbackFocusToTheFocusOnlyEditorS
 TEST(BuiltinPartProjection, RejectsUnsupportedActiveSurfaceWithoutAffectingPhysicalProjection)
 {
 	struct UnsupportedSurface {
-		std::string_view containerId;
-		std::string_view viewId;
-		workbench::layout::EWorkbenchViewContainerLocation location;
+		constexpr UnsupportedSurface(std::string_view container, std::string_view view,
+			workbench::layout::EWorkbenchViewContainerLocation placement) noexcept
+			: containerId(container), viewId(view), location(placement) {}
+		const std::string_view containerId;
+		const std::string_view viewId;
+		const workbench::layout::EWorkbenchViewContainerLocation location;
 	};
 	constexpr std::array unsupported{
 		UnsupportedSurface{ workbench::layout::ids::viewContainer::RunAndDebug,
@@ -375,11 +375,11 @@ TEST(BuiltinPartProjection, LeavesFocusOnAContributedViewContainerUnprojectedIns
 	auto snapshot = ActiveSurfaceSample();
 	SelectActiveSurface(snapshot, "claude-sidebar-secondary", "claude.view.sidebar",
 		workbench::layout::EWorkbenchViewContainerLocation::AuxiliaryBar);
-	snapshot.focus = {
-		.partId = std::string(workbench::layout::ids::part::Auxiliarybar),
-		.containerId = std::string("claude-sidebar-secondary"),
-		.viewId = std::string("claude.view.sidebar"),
-	};
+	snapshot.SetFocus({
+		std::string(workbench::layout::ids::part::Auxiliarybar),
+		std::string("claude-sidebar-secondary"),
+		std::string("claude.view.sidebar"),
+	});
 
 	const auto result = ProjectBuiltinActiveSurfaces(snapshot);
 	ASSERT_EQ(EBuiltinActiveSurfaceProjectionStatus::Succeeded, result.status);
@@ -446,28 +446,33 @@ TEST(BuiltinPartProjection, ProjectsSideBarContainersMovedIntoTheSecondarySideBa
 TEST(BuiltinPartProjection, RejectsMalformedActiveAndFocusHierarchiesWithoutPartialProjection)
 {
 	auto activeMismatch = ActiveSurfaceSample();
-	activeMismatch.views.front().containerId = std::string(workbench::layout::ids::viewContainer::Terminal);
+	auto& moved = activeMismatch.EditViews().front();
+	moved = { moved.ViewId(), std::string(workbench::layout::ids::viewContainer::Terminal),
+		moved.Order(), moved.Visible() };
 	const auto malformedActive = ProjectBuiltinActiveSurfaces(activeMismatch);
 	EXPECT_EQ(EBuiltinActiveSurfaceProjectionStatus::InvalidActiveView, malformedActive.status);
 	ExpectNoActiveSurfaceProjection(malformedActive);
 
 	auto focusMismatch = ActiveSurfaceSample();
-	focusMismatch.focus = {
-		.partId = std::string(workbench::layout::ids::part::Sidebar),
-		.containerId = std::string(workbench::layout::ids::viewContainer::Explorer),
-		.viewId = std::string(workbench::layout::ids::view::Terminal),
-	};
+	focusMismatch.SetFocus({
+		std::string(workbench::layout::ids::part::Sidebar),
+		std::string(workbench::layout::ids::viewContainer::Explorer),
+		std::string(workbench::layout::ids::view::Terminal),
+	});
 	const auto malformedFocus = ProjectBuiltinActiveSurfaces(focusMismatch);
 	EXPECT_EQ(EBuiltinActiveSurfaceProjectionStatus::InconsistentHierarchy, malformedFocus.status);
 	ExpectNoActiveSurfaceProjection(malformedFocus);
 
 	auto omittedPartFocus = ActiveSurfaceSample();
-	omittedPartFocus.focus = {
-		.containerId = std::string(workbench::layout::ids::viewContainer::Explorer),
-		.viewId = std::string(workbench::layout::ids::view::Explorer),
-	};
-	for (auto& part : omittedPartFocus.parts) {
-		if (part.partId == workbench::layout::ids::part::Sidebar) part.visible = false;
+	omittedPartFocus.SetFocus({
+		std::nullopt,
+		std::string(workbench::layout::ids::viewContainer::Explorer),
+		std::string(workbench::layout::ids::view::Explorer),
+	});
+	for (auto& part : omittedPartFocus.EditParts()) {
+		if (part.PartId() == workbench::layout::ids::part::Sidebar) {
+			part = { part.PartId(), false, part.Position(), part.CommittedExtentDip() };
+		}
 	}
 	const auto hiddenImpliedPart = ProjectBuiltinActiveSurfaces(omittedPartFocus);
 	EXPECT_EQ(EBuiltinActiveSurfaceProjectionStatus::InconsistentHierarchy, hiddenImpliedPart.status);
@@ -478,9 +483,9 @@ TEST(BuiltinPartProjection, ProjectsActiveSurfacesOrderIndependently)
 {
 	const auto snapshot = ActiveSurfaceSample();
 	auto reordered = snapshot;
-	std::ranges::reverse(reordered.parts);
-	std::ranges::reverse(reordered.containers);
-	std::ranges::reverse(reordered.views);
+	std::ranges::reverse(reordered.EditParts());
+	std::ranges::reverse(reordered.EditContainers());
+	std::ranges::reverse(reordered.EditViews());
 
 	const auto first = ProjectBuiltinActiveSurfaces(snapshot);
 	const auto second = ProjectBuiltinActiveSurfaces(reordered);

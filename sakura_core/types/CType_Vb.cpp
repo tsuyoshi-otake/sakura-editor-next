@@ -8,30 +8,28 @@
 
 #include "StdAfx.h"
 #include "types/CType.h"
-#include "doc/CEditDoc.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
+#include "mem/CNativeW.h"
 #include "outline/CFuncInfoArr.h"
 #include "view/colors/EColorIndexType.h"
 
 /* Visual Basic */
 //JUl. 10, 2001 JEPRO VB   ユーザーに贈る
 //Jul. 09, 2001 JEPRO 追加 //Dec. 16, 2002 MIK追加 // Feb. 19, 2006 genta .vb追加
-void CType_Vb::InitTypeConfigImp(STypeConfig* pType)
+void CType_Vb::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"Visual Basic" );
-	wcscpy( pType->m_szTypeExts, L"bas,frm,cls,ctl,pag,dob,dsr,vb" );
+	defaults.Identify(L"Visual Basic", L"bas,frm,cls,ctl,pag,dob,dsr,vb");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"'", -1 );				/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_VB;						/* アウトライン解析方法 */
-	pType->m_nKeyWordSetIdx[0]  = 13;							/* キーワードセット */
-	pType->m_nKeyWordSetIdx[1] = 14;							/* キーワードセット2 */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;		/* 半角数値を色分け表示 */
-	pType->m_nStringType = STRING_LITERAL_PLSQL;				/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
-	pType->m_ColorInfoArr[COLORIDX_SSTRING].m_bDisp = false;	//シングルクォーテーション文字列を色分け表示しない
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
+	defaults.LineComment( 0, L"'", -1 );				/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_VB);						/* アウトライン解析方法 */
+	defaults.KeywordSet(0, 13);							/* キーワードセット */
+	defaults.KeywordSet(1, 14);							/* キーワードセット2 */
+	defaults.ShowColor(COLORIDX_DIGIT, true);		/* 半角数値を色分け表示 */
+	defaults.StringType(STRING_LITERAL_PLSQL);				/* 文字列区切り記号エスケープ方法  0=[\"][\'] 1=[""][''] */
+	defaults.ShowColor(COLORIDX_SSTRING, false);	//シングルクォーテーション文字列を色分け表示しない
+	defaults.SingleLineStrings(); // 文字列は行内のみ
 }
 
 //	From Here June 23, 2001 N.Nakatani
@@ -53,25 +51,23 @@ void CDocOutline::MakeFuncList_VisualBasic( CFuncInfoArr* pcFuncInfoArr )
 	const wchar_t*	pLine;
 	CLogicInt		nLineLen = CLogicInt(0);//: 2002/2/3 aroka 警告対策：初期化
 	int			i;
-	int			nCharChars;
 	wchar_t		szWordPrev[256];	// Aug 7, 2003 little YOSHI  VBの名前付け規則より255文字に拡張
 	wchar_t		szWord[256];		// Aug 7, 2003 little YOSHI  VBの名前付け規則より255文字に拡張
 	int			nWordIdx = 0;
 	int			nMode;
 	wchar_t		szFuncName[256];	// Aug 7, 2003 little YOSHI  VBの名前付け規則より255文字に拡張
 	CLogicInt	nFuncLine(0);
-	int			nFuncId;
 	int			nParseCnt = 0;
 	bool		bClass;			// クラスモジュールフラグ
 	bool		bProcedure;		// プロシージャフラグ（プロシージャ内ではTrue）
-	bool		bDQuote;		// ダブルクォーテーションフラグ（ダブルクォーテーションがきたらTrue）
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool bExtEol = IsExtEolEnabled();
 
 	// 調べるファイルがクラスモジュールのときはType、Constの挙動が異なるのでフラグを立てる
 	bClass	= false;
-	auto filelen = int(wcslen(m_pcDocRef->m_cDocFile.GetFilePath()));
+	const auto* filePath = GetFilePath();
+	const auto filelen = int(wcslen(filePath));
 	if ( 4 < filelen ) {
-		if ( 0 == _wcsicmp((m_pcDocRef->m_cDocFile.GetFilePath() + filelen - 4), L".cls") ) {
+		if ( 0 == _wcsicmp((filePath + filelen - 4), L".cls") ) {
 			bClass	= true;
 		}
 	}
@@ -82,18 +78,19 @@ void CDocOutline::MakeFuncList_VisualBasic( CFuncInfoArr* pcFuncInfoArr )
 	pLine = nullptr;
 	bProcedure	= false;
 	CLogicInt		nLineCount;
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
+	for( nLineCount = CLogicInt(0); nLineCount <  GetLineCount(); ++nLineCount ){
 		if( nullptr != pLine ){
 			if( L'_' != pLine[nLineLen-1]){
 				nParseCnt = 0;
 			}
 		}
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
-		nFuncId = 0;
-		bDQuote	= false;
+		pLine = GetLine(nLineCount, &nLineLen);
+		if (!pLine) break;
+		int nFuncId = 0;
+		bool bDQuote = false;	// ダブルクォーテーションフラグ（ダブルクォーテーションがきたらTrue）
 		for( i = 0; i < nLineLen; ++i ){
 			// 2005-09-02 D.S.Koba GetSizeOfChar
-			nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
+			int nCharChars = CNativeW::GetSizeOfChar( pLine, nLineLen, i );
 			if(	0 == nCharChars ){
 				nCharChars = 1;
 			}
@@ -245,7 +242,7 @@ void CDocOutline::MakeFuncList_VisualBasic( CFuncInfoArr* pcFuncInfoArr )
 						  → レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 						*/
 						CLayoutPoint ptPosXY;
-						m_pcDocRef->m_cLayoutMgr.LogicToLayout(	CLogicPoint(CLogicInt(0), nFuncLine - CLogicInt(1)), &ptPosXY );
+						if (!TryLogicToLayout(CLogicPoint(CLogicInt(0), nFuncLine - CLogicInt(1)), &ptPosXY)) return;
 						pcFuncInfoArr->AppendData( nFuncLine, ptPosXY.GetY2() + CLayoutInt(1) , szFuncName, nFuncId );
 						nParseCnt = 0;
 						nFuncId	= 0;	// Jul 10, 2003  little YOSHI  論理和を使用するため、必ず初期化

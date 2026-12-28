@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/output/IOutputService.h"
 #include "workbench/output/OutputService.h"
@@ -34,7 +35,7 @@ namespace {
 
 OutputOwner ConformanceOwner(std::string ownerId, const std::uint64_t generation = 1)
 {
-	return { .ownerId = std::move(ownerId), .generation = generation };
+	return { std::move(ownerId), generation };
 }
 
 OutputOperation ConformanceOperation(
@@ -126,8 +127,8 @@ OutputDisposeOwnerRequest ConformanceDisposeOwner(
 }
 
 struct ProviderPair final {
-	std::unique_ptr<OutputService> cpp;
-	std::unique_ptr<OutputServiceRustProvider> rust;
+	const std::unique_ptr<OutputService> cpp;
+	const std::unique_ptr<OutputServiceRustProvider> rust;
 };
 
 ProviderPair MakeProviderPair(const OutputServiceLimits& limits = {})
@@ -172,15 +173,15 @@ void ExpectSnapshotParity(
 	const OutputServiceSnapshot& expected,
 	const OutputServiceSnapshot& actual)
 {
-	EXPECT_EQ(expected.revision, actual.revision);
-	EXPECT_EQ(expected.stopped, actual.stopped);
+	EXPECT_EQ(expected.Revision(), actual.Revision());
+	EXPECT_EQ(expected.Stopped(), actual.Stopped());
 	// droppedNotificationCount is advisory and belongs to the C++ dispatcher
 	// owned by each provider. It is intentionally not part of authority parity.
-	EXPECT_EQ(expected.activeChannelId, actual.activeChannelId);
-	ASSERT_EQ(expected.channels.size(), actual.channels.size());
-	for (std::size_t index = 0; index < expected.channels.size(); ++index) {
-		const auto& expectedChannel = expected.channels[index];
-		const auto& actualChannel = actual.channels[index];
+	EXPECT_EQ(expected.ActiveChannelId(), actual.ActiveChannelId());
+	ASSERT_EQ(expected.Channels().size(), actual.Channels().size());
+	for (std::size_t index = 0; index < expected.Channels().size(); ++index) {
+		const auto& expectedChannel = expected.Channels()[index];
+		const auto& actualChannel = actual.Channels()[index];
 		EXPECT_EQ(expectedChannel.channelId, actualChannel.channelId);
 		EXPECT_EQ(expectedChannel.label, actualChannel.label);
 		EXPECT_EQ(expectedChannel.owner, actualChannel.owner);
@@ -200,7 +201,7 @@ void ExpectSnapshotsExactlyEqual(
 	const OutputServiceSnapshot& actual)
 {
 	ExpectSnapshotParity(expected, actual);
-	EXPECT_EQ(expected.droppedNotificationCount, actual.droppedNotificationCount);
+	EXPECT_EQ(expected.DroppedNotificationCount(), actual.DroppedNotificationCount());
 }
 
 void AppendSnapshotU32(std::vector<std::uint8_t>& bytes, const std::uint32_t value)
@@ -261,61 +262,85 @@ void AppendSnapshotOptionalBytes(
 }
 
 struct EncodedSnapshotFixture final {
-	std::vector<std::uint8_t> bytes;
-	std::size_t stoppedOffset{};
-	std::size_t activePresenceOffset{};
-	std::size_t activeDataOffset{};
-	std::size_t channelCountOffset{};
-	std::size_t channelIdDataOffset{};
-	std::size_t labelDataOffset{};
-	std::size_t ownerIdDataOffset{};
-	std::size_t ownerGenerationOffset{};
-	std::size_t channelKindOffset{};
-	std::size_t languagePresenceOffset{};
-	std::size_t visibleOffset{};
-	std::size_t preservedFocusOffset{};
-	std::size_t logLevelOffset{};
-	std::size_t logMessageLengthOffset{};
-	std::size_t logMessageDataOffset{};
+	const std::vector<std::uint8_t> bytes;
+	const std::size_t stoppedOffset{};
+	const std::size_t activePresenceOffset{};
+	const std::size_t activeDataOffset{};
+	const std::size_t channelCountOffset{};
+	const std::size_t channelIdDataOffset{};
+	const std::size_t labelDataOffset{};
+	const std::size_t ownerIdDataOffset{};
+	const std::size_t ownerGenerationOffset{};
+	const std::size_t channelKindOffset{};
+	const std::size_t languagePresenceOffset{};
+	const std::size_t visibleOffset{};
+	const std::size_t preservedFocusOffset{};
+	const std::size_t logLevelOffset{};
+	const std::size_t logMessageLengthOffset{};
+	const std::size_t logMessageDataOffset{};
 };
 
 EncodedSnapshotFixture MakeEncodedSnapshotFixture()
 {
-	EncodedSnapshotFixture fixture;
-	fixture.bytes.insert(fixture.bytes.end(),
+	std::vector<std::uint8_t> bytes;
+	bytes.insert(bytes.end(),
 		kOutputServiceRustSnapshotMagicV1.begin(), kOutputServiceRustSnapshotMagicV1.end());
-	AppendSnapshotU64(fixture.bytes, 7);
-	fixture.stoppedOffset = fixture.bytes.size();
-	fixture.bytes.push_back(0);
-	AppendSnapshotU64(fixture.bytes, 3);
-	fixture.activePresenceOffset = fixture.bytes.size();
-	fixture.bytes.push_back(1);
-	AppendSnapshotBytes(fixture.bytes, "z.log", &fixture.activeDataOffset);
-	fixture.channelCountOffset = fixture.bytes.size();
-	AppendSnapshotU64(fixture.bytes, 1);
-	AppendSnapshotBytes(fixture.bytes, "z.log", &fixture.channelIdDataOffset);
-	AppendSnapshotBytes(fixture.bytes, "Diagnostics", &fixture.labelDataOffset);
-	AppendSnapshotBytes(fixture.bytes, "owner.test", &fixture.ownerIdDataOffset);
-	fixture.ownerGenerationOffset = fixture.bytes.size();
-	AppendSnapshotU64(fixture.bytes, 2);
-	fixture.channelKindOffset = fixture.bytes.size();
-	fixture.bytes.push_back(static_cast<std::uint8_t>(EOutputChannelKind::Log));
-	AppendSnapshotOptionalBytes(fixture.bytes, "plaintext", &fixture.languagePresenceOffset);
-	AppendSnapshotOptionalBytes(fixture.bytes, "conformance");
-	fixture.visibleOffset = fixture.bytes.size();
-	fixture.bytes.push_back(1);
-	fixture.preservedFocusOffset = fixture.bytes.size();
-	fixture.bytes.push_back(1);
-	AppendSnapshotU64(fixture.bytes, 4);
-	AppendSnapshotBytes(fixture.bytes, "");
-	AppendSnapshotU64(fixture.bytes, 1);
-	fixture.logLevelOffset = fixture.bytes.size();
-	AppendSnapshotU32(fixture.bytes, static_cast<std::uint32_t>(EOutputLogLevel::Warning));
-	AppendSnapshotBytes(fixture.bytes, "warning", &fixture.logMessageDataOffset,
-		&fixture.logMessageLengthOffset);
-	AppendSnapshotOptionalBytes(fixture.bytes, "logger");
-	AppendSnapshotBytes(fixture.bytes, "warning");
-	return fixture;
+	AppendSnapshotU64(bytes, 7);
+	const auto stoppedOffset = bytes.size();
+	bytes.push_back(0);
+	AppendSnapshotU64(bytes, 3);
+	const auto activePresenceOffset = bytes.size();
+	bytes.push_back(1);
+	std::size_t activeDataOffset{};
+	AppendSnapshotBytes(bytes, "z.log", &activeDataOffset);
+	const auto channelCountOffset = bytes.size();
+	AppendSnapshotU64(bytes, 1);
+	std::size_t channelIdDataOffset{};
+	AppendSnapshotBytes(bytes, "z.log", &channelIdDataOffset);
+	std::size_t labelDataOffset{};
+	AppendSnapshotBytes(bytes, "Diagnostics", &labelDataOffset);
+	std::size_t ownerIdDataOffset{};
+	AppendSnapshotBytes(bytes, "owner.test", &ownerIdDataOffset);
+	const auto ownerGenerationOffset = bytes.size();
+	AppendSnapshotU64(bytes, 2);
+	const auto channelKindOffset = bytes.size();
+	bytes.push_back(static_cast<std::uint8_t>(EOutputChannelKind::Log));
+	std::size_t languagePresenceOffset{};
+	AppendSnapshotOptionalBytes(bytes, "plaintext", &languagePresenceOffset);
+	AppendSnapshotOptionalBytes(bytes, "conformance");
+	const auto visibleOffset = bytes.size();
+	bytes.push_back(1);
+	const auto preservedFocusOffset = bytes.size();
+	bytes.push_back(1);
+	AppendSnapshotU64(bytes, 4);
+	AppendSnapshotBytes(bytes, "");
+	AppendSnapshotU64(bytes, 1);
+	const auto logLevelOffset = bytes.size();
+	AppendSnapshotU32(bytes, static_cast<std::uint32_t>(EOutputLogLevel::Warning));
+	std::size_t logMessageLengthOffset{};
+	std::size_t logMessageDataOffset{};
+	AppendSnapshotBytes(bytes, "warning", &logMessageDataOffset,
+		&logMessageLengthOffset);
+	AppendSnapshotOptionalBytes(bytes, "logger");
+	AppendSnapshotBytes(bytes, "warning");
+	return {
+		.bytes = std::move(bytes),
+		.stoppedOffset = stoppedOffset,
+		.activePresenceOffset = activePresenceOffset,
+		.activeDataOffset = activeDataOffset,
+		.channelCountOffset = channelCountOffset,
+		.channelIdDataOffset = channelIdDataOffset,
+		.labelDataOffset = labelDataOffset,
+		.ownerIdDataOffset = ownerIdDataOffset,
+		.ownerGenerationOffset = ownerGenerationOffset,
+		.channelKindOffset = channelKindOffset,
+		.languagePresenceOffset = languagePresenceOffset,
+		.visibleOffset = visibleOffset,
+		.preservedFocusOffset = preservedFocusOffset,
+		.logLevelOffset = logLevelOffset,
+		.logMessageLengthOffset = logMessageLengthOffset,
+		.logMessageDataOffset = logMessageDataOffset,
+	};
 }
 
 TEST(OutputServiceRustSnapshotCodec, DecodesValidV1Snapshot)
@@ -323,16 +348,16 @@ TEST(OutputServiceRustSnapshotCodec, DecodesValidV1Snapshot)
 	const auto fixture = MakeEncodedSnapshotFixture();
 	const auto decoded = DecodeOutputServiceRustSnapshotV1(fixture.bytes);
 	ASSERT_TRUE(decoded.has_value());
-	EXPECT_EQ(7U, decoded->revision);
-	EXPECT_FALSE(decoded->stopped);
-	EXPECT_EQ(3U, decoded->droppedNotificationCount);
-	ASSERT_EQ(std::optional<std::string>("z.log"), decoded->activeChannelId);
-	ASSERT_EQ(1U, decoded->channels.size());
-	const auto& channel = decoded->channels.front();
+	EXPECT_EQ(7U, decoded->Revision());
+	EXPECT_FALSE(decoded->Stopped());
+	EXPECT_EQ(3U, decoded->DroppedNotificationCount());
+	ASSERT_EQ(std::optional<std::string>("z.log"), decoded->ActiveChannelId());
+	ASSERT_EQ(1U, decoded->Channels().size());
+	const auto& channel = decoded->Channels().front();
 	EXPECT_EQ("z.log", channel.channelId);
 	EXPECT_EQ("Diagnostics", channel.label);
-	EXPECT_EQ("owner.test", channel.owner.ownerId);
-	EXPECT_EQ(2U, channel.owner.generation);
+	EXPECT_EQ("owner.test", channel.owner.Id());
+	EXPECT_EQ(2U, channel.owner.Generation());
 	EXPECT_EQ(EOutputChannelKind::Log, channel.kind);
 	EXPECT_EQ(std::optional<std::string>("plaintext"), channel.metadata.languageId);
 	EXPECT_EQ(std::optional<std::string>("conformance"), channel.metadata.source);
@@ -349,76 +374,77 @@ TEST(OutputServiceRustSnapshotCodec, DecodesValidV1Snapshot)
 
 TEST(OutputServiceRustSnapshotCodec, RejectsMalformedV1Snapshots)
 {
-	const auto expectRejected = [](const char* const description, auto mutate) {
+	const auto fixture = MakeEncodedSnapshotFixture();
+	const auto expectRejected = [&fixture](const char* const description, auto mutate) {
 		SCOPED_TRACE(description);
-		auto fixture = MakeEncodedSnapshotFixture();
-		mutate(fixture);
-		EXPECT_FALSE(DecodeOutputServiceRustSnapshotV1(fixture.bytes).has_value());
+		auto bytes = fixture.bytes;
+		mutate(bytes);
+		EXPECT_FALSE(DecodeOutputServiceRustSnapshotV1(bytes).has_value());
 	};
 
-	expectRejected("empty input", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes.clear();
+	expectRejected("empty input", [&](std::vector<std::uint8_t>& bytes) {
+		bytes.clear();
 	});
-	expectRejected("truncated input", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes.pop_back();
+	expectRejected("truncated input", [&](std::vector<std::uint8_t>& bytes) {
+		bytes.pop_back();
 	});
-	expectRejected("wrong magic", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes.front() ^= 0xff;
+	expectRejected("wrong magic", [&](std::vector<std::uint8_t>& bytes) {
+		bytes.front() ^= 0xff;
 	});
-	expectRejected("invalid stopped boolean", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.stoppedOffset] = 2;
+	expectRejected("invalid stopped boolean", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.stoppedOffset] = 2;
 	});
-	expectRejected("invalid active presence", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.activePresenceOffset] = 2;
+	expectRejected("invalid active presence", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.activePresenceOffset] = 2;
 	});
-	expectRejected("invalid visible boolean", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.visibleOffset] = 2;
+	expectRejected("invalid visible boolean", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.visibleOffset] = 2;
 	});
-	expectRejected("invalid preserved-focus boolean", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.preservedFocusOffset] = 2;
+	expectRejected("invalid preserved-focus boolean", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.preservedFocusOffset] = 2;
 	});
-	expectRejected("invalid active stable identifier", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.activeDataOffset] = ' ';
+	expectRejected("invalid active stable identifier", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.activeDataOffset] = ' ';
 	});
-	expectRejected("invalid channel stable identifier", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.channelIdDataOffset] = ' ';
+	expectRejected("invalid channel stable identifier", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.channelIdDataOffset] = ' ';
 	});
-	expectRejected("invalid owner stable identifier", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.ownerIdDataOffset] = ' ';
+	expectRejected("invalid owner stable identifier", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.ownerIdDataOffset] = ' ';
 	});
-	expectRejected("zero owner generation", [](EncodedSnapshotFixture& fixture) {
-		ReplaceSnapshotU64(fixture.bytes, fixture.ownerGenerationOffset, 0);
+	expectRejected("zero owner generation", [&](std::vector<std::uint8_t>& bytes) {
+		ReplaceSnapshotU64(bytes, fixture.ownerGenerationOffset, 0);
 	});
-	expectRejected("invalid channel kind", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.channelKindOffset] = 2;
+	expectRejected("invalid channel kind", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.channelKindOffset] = 2;
 	});
-	expectRejected("invalid optional presence", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.languagePresenceOffset] = 2;
+	expectRejected("invalid optional presence", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.languagePresenceOffset] = 2;
 	});
-	expectRejected("invalid UTF-8 label", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.labelDataOffset] = 0xff;
+	expectRejected("invalid UTF-8 label", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.labelDataOffset] = 0xff;
 	});
-	expectRejected("invalid UTF-8 log message", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes[fixture.logMessageDataOffset] = 0xff;
+	expectRejected("invalid UTF-8 log message", [&](std::vector<std::uint8_t>& bytes) {
+		bytes[fixture.logMessageDataOffset] = 0xff;
 	});
-	expectRejected("invalid log level", [](EncodedSnapshotFixture& fixture) {
-		ReplaceSnapshotU32(fixture.bytes, fixture.logLevelOffset, 5);
+	expectRejected("invalid log level", [&](std::vector<std::uint8_t>& bytes) {
+		ReplaceSnapshotU32(bytes, fixture.logLevelOffset, 5);
 	});
-	expectRejected("empty log message", [](EncodedSnapshotFixture& fixture) {
-		ReplaceSnapshotU64(fixture.bytes, fixture.logMessageLengthOffset, 0);
-		fixture.bytes.erase(
-			fixture.bytes.begin() + static_cast<std::ptrdiff_t>(fixture.logMessageDataOffset),
-			fixture.bytes.begin() + static_cast<std::ptrdiff_t>(fixture.logMessageDataOffset + 7));
+	expectRejected("empty log message", [&](std::vector<std::uint8_t>& bytes) {
+		ReplaceSnapshotU64(bytes, fixture.logMessageLengthOffset, 0);
+		bytes.erase(
+			bytes.begin() + static_cast<std::ptrdiff_t>(fixture.logMessageDataOffset),
+			bytes.begin() + static_cast<std::ptrdiff_t>(fixture.logMessageDataOffset + 7));
 	});
-	expectRejected("channel count exceeds remaining bytes", [](EncodedSnapshotFixture& fixture) {
-		ReplaceSnapshotU64(fixture.bytes, fixture.channelCountOffset,
+	expectRejected("channel count exceeds remaining bytes", [&](std::vector<std::uint8_t>& bytes) {
+		ReplaceSnapshotU64(bytes, fixture.channelCountOffset,
 			std::numeric_limits<std::uint64_t>::max());
 	});
-	expectRejected("truncated active string", [](EncodedSnapshotFixture& fixture) {
-		ReplaceSnapshotU64(fixture.bytes, fixture.activeDataOffset - sizeof(std::uint64_t), 1000);
+	expectRejected("truncated active string", [&](std::vector<std::uint8_t>& bytes) {
+		ReplaceSnapshotU64(bytes, fixture.activeDataOffset - sizeof(std::uint64_t), 1000);
 	});
-	expectRejected("trailing bytes", [](EncodedSnapshotFixture& fixture) {
-		fixture.bytes.push_back(0);
+	expectRejected("trailing bytes", [&](std::vector<std::uint8_t>& bytes) {
+		bytes.push_back(0);
 	});
 }
 
@@ -470,9 +496,9 @@ TEST(OutputServiceProviderConformance, EveryAcceptedMutationKindMatchesCppAuthor
 	const auto twoChannelCppSnapshot = providers.cpp->Snapshot();
 	const auto twoChannelRustSnapshot = providers.rust->Snapshot();
 	ExpectSnapshotsExactlyEqual(twoChannelCppSnapshot, twoChannelRustSnapshot);
-	ASSERT_EQ(2U, twoChannelCppSnapshot.channels.size());
-	EXPECT_EQ("a.log", twoChannelCppSnapshot.channels[0].channelId);
-	EXPECT_EQ("z.output", twoChannelCppSnapshot.channels[1].channelId);
+	ASSERT_EQ(2U, twoChannelCppSnapshot.Channels().size());
+	EXPECT_EQ("a.log", twoChannelCppSnapshot.Channels()[0].channelId);
+	EXPECT_EQ("z.output", twoChannelCppSnapshot.Channels()[1].channelId);
 
 	const auto appendOutput = ConformanceText(
 		"all-kinds.append-output", owner, "z.output", "first output");
@@ -539,7 +565,57 @@ TEST(OutputServiceProviderConformance, EveryAcceptedMutationKindMatchesCppAuthor
 	const auto rustSnapshot = providers.rust->Snapshot();
 	ExpectSnapshotsExactlyEqual(cppSnapshot, rustSnapshot);
 	ExpectSnapshotParity(cppSnapshot, rustSnapshot);
-	EXPECT_TRUE(cppSnapshot.channels.empty());
+	EXPECT_TRUE(cppSnapshot.Channels().empty());
+}
+
+TEST(OutputServiceProviderConformance, ReplayCannotRestoreAnObsoleteActiveChannel)
+{
+	auto providers = MakeProviderPair();
+	AssertRustProviderReady(providers);
+	const auto owner = ConformanceOwner("selection.owner");
+	const auto first = ConformanceCreate("selection.first", owner, "a.first");
+	const auto second = ConformanceCreate("selection.second", owner, "z.second");
+	ExpectResultParity(providers.cpp->CreateChannel(first), providers.rust->CreateChannel(first));
+	ExpectResultParity(providers.cpp->CreateChannel(second), providers.rust->CreateChannel(second));
+	const auto show = ConformanceShow("selection.show", owner, first.channelId);
+	ExpectResultParity(providers.cpp->Show(show), providers.rust->Show(show));
+	const auto original = providers.rust->Snapshot();
+	ExpectSnapshotsExactlyEqual(providers.cpp->Snapshot(), original);
+	ASSERT_EQ(first.channelId, original.ActiveChannelId());
+
+	// Dispose without subscribers so the adapter has not yet queried Rust's
+	// fallback. Avoid a Snapshot between these calls: it would refresh the
+	// selection and mask the stale advisory id on the next notification.
+	const auto dispose = ConformanceChannel("selection.dispose", owner, first.channelId);
+	const auto disposed = providers.rust->Dispose(dispose);
+	ExpectResultParity(providers.cpp->Dispose(dispose), disposed);
+	ASSERT_EQ(EOutputOperationStatus::Succeeded, disposed.status);
+	const auto replayed = providers.rust->Dispose(dispose);
+	ExpectResultParity(providers.cpp->Dispose(dispose), replayed);
+	ASSERT_EQ(EOutputOperationStatus::Replayed, replayed.status);
+	EXPECT_EQ(disposed.revision, replayed.revision);
+	const auto queries = providers.rust->Health().counters.activeChannelCalls;
+
+	std::vector<OutputServiceChange> cppChanges;
+	std::vector<OutputServiceChange> rustChanges;
+	auto cppConnection = providers.cpp->Observe([&](const auto& change) { cppChanges.push_back(change); });
+	auto rustConnection = providers.rust->Observe([&](const auto& change) { rustChanges.push_back(change); });
+	ASSERT_TRUE(cppConnection);
+	ASSERT_TRUE(rustConnection);
+	const auto append = ConformanceText("selection.append", owner, second.channelId, "after replay");
+	ExpectResultParity(providers.cpp->AppendOutput(append), providers.rust->AppendOutput(append));
+	ASSERT_EQ(1U, cppChanges.size());
+	ASSERT_EQ(1U, rustChanges.size());
+	EXPECT_EQ(cppChanges.front().revision, rustChanges.front().revision);
+	EXPECT_EQ(cppChanges.front().ActiveChannelId(), rustChanges.front().ActiveChannelId());
+	EXPECT_EQ(second.channelId, rustChanges.front().ActiveChannelId());
+	ExpectSnapshotsExactlyEqual(providers.cpp->Snapshot(), providers.rust->Snapshot());
+	const auto counters = providers.rust->Health().counters;
+	EXPECT_EQ(queries + 1, counters.activeChannelCalls);
+	EXPECT_EQ(1U, counters.replayedOperations);
+	EXPECT_EQ(counters.mutationCalls,
+		counters.acceptedOperations + counters.replayedOperations + counters.rejectedOperations);
+	EXPECT_EQ(0U, counters.boundaryFailures);
 }
 
 TEST(OutputServiceProviderConformance, ActiveChannelAtStableIdLimitMatchesCppAuthority)
@@ -548,8 +624,10 @@ TEST(OutputServiceProviderConformance, ActiveChannelAtStableIdLimitMatchesCppAut
 	AssertRustProviderReady(providers);
 	std::vector<OutputServiceChange> cppChanges;
 	std::vector<OutputServiceChange> rustChanges;
-	ASSERT_TRUE(providers.cpp->Subscribe([&](const auto& change) { cppChanges.push_back(change); }));
-	ASSERT_TRUE(providers.rust->Subscribe([&](const auto& change) { rustChanges.push_back(change); }));
+	auto cppConnection = providers.cpp->Observe([&](const auto& change) { cppChanges.push_back(change); });
+	ASSERT_TRUE(cppConnection);
+	auto rustConnection = providers.rust->Observe([&](const auto& change) { rustChanges.push_back(change); });
+	ASSERT_TRUE(rustConnection);
 	const auto owner = ConformanceOwner("active-limit.owner");
 	const std::string channelId(kMaximumOutputStableIdBytes, 'a');
 	const auto create = ConformanceCreate("active-limit.create", owner, channelId);
@@ -561,12 +639,12 @@ TEST(OutputServiceProviderConformance, ActiveChannelAtStableIdLimitMatchesCppAut
 	const auto cppSnapshot = providers.cpp->Snapshot();
 	const auto rustSnapshot = providers.rust->Snapshot();
 	ExpectSnapshotsExactlyEqual(cppSnapshot, rustSnapshot);
-	ASSERT_TRUE(rustSnapshot.activeChannelId.has_value());
-	EXPECT_EQ(channelId, *rustSnapshot.activeChannelId);
+	ASSERT_TRUE(rustSnapshot.ActiveChannelId().has_value());
+	EXPECT_EQ(channelId, *rustSnapshot.ActiveChannelId());
 	ASSERT_EQ(1U, cppChanges.size());
 	ASSERT_EQ(1U, rustChanges.size());
-	EXPECT_EQ(cppChanges.front().activeChannelId, rustChanges.front().activeChannelId);
-	EXPECT_EQ(channelId, rustChanges.front().activeChannelId);
+	EXPECT_EQ(cppChanges.front().ActiveChannelId(), rustChanges.front().ActiveChannelId());
+	EXPECT_EQ(channelId, rustChanges.front().ActiveChannelId());
 	// A known-empty authority has exactly this new channel after acceptance.
 	// Reproduce its advisory identity without an active-channel FFI query.
 	EXPECT_EQ(0U, providers.rust->Health().counters.activeChannelCalls);
@@ -576,11 +654,11 @@ TEST(OutputServiceProviderConformance, ActiveChannelAtStableIdLimitMatchesCppAut
 	const auto otherOwner = ConformanceOwner("active-limit.other");
 	const auto other = ConformanceCreate("active-limit.other-create", otherOwner, "z.other");
 	ExpectResultParity(providers.cpp->CreateChannel(other), providers.rust->CreateChannel(other));
-	const auto replacement = ConformanceCreate("active-limit.replace", ConformanceOwner(owner.ownerId, 2), "zz.replacement");
+	const auto replacement = ConformanceCreate("active-limit.replace", ConformanceOwner(owner.Id(), 2), "zz.replacement");
 	ExpectResultParity(providers.cpp->CreateChannel(replacement), providers.rust->CreateChannel(replacement));
 	ASSERT_EQ(3U, rustChanges.size());
-	EXPECT_EQ(cppChanges.back().activeChannelId, rustChanges.back().activeChannelId);
-	EXPECT_EQ(std::optional<std::string>("z.other"), rustChanges.back().activeChannelId);
+	EXPECT_EQ(cppChanges.back().ActiveChannelId(), rustChanges.back().ActiveChannelId());
+	EXPECT_EQ(std::optional<std::string>("z.other"), rustChanges.back().ActiveChannelId());
 	EXPECT_GT(providers.rust->Health().counters.activeChannelCalls, 0U);
 	ExpectSnapshotsExactlyEqual(providers.cpp->Snapshot(), providers.rust->Snapshot());
 }
@@ -692,8 +770,8 @@ TEST(OutputServiceProviderConformance, OwnerGenerationReplacementAndFencingMatch
 	});
 	ExpectExpectedResult(replacementResult, EOutputOperationStatus::Succeeded,
 		EOutputOperationReason::None, 4);
-	ASSERT_EQ(1U, providers.cpp->Snapshot().channels.size());
-	EXPECT_EQ("new.output", providers.cpp->Snapshot().channels.front().channelId);
+	ASSERT_EQ(1U, providers.cpp->Snapshot().Channels().size());
+	EXPECT_EQ("new.output", providers.cpp->Snapshot().Channels().front().channelId);
 
 	const auto lateOldAppend = ConformanceText(
 		"generation.late-old-append", firstGeneration, "old.output", "fenced");
@@ -797,9 +875,9 @@ TEST(OutputServiceProviderConformance, BoundedLimitsAndUtf8TruncationMatch)
 	ExpectExpectedResult(suffixTextResult, EOutputOperationStatus::Succeeded,
 		EOutputOperationReason::None, 5);
 	const auto truncated = providers.cpp->Snapshot();
-	ASSERT_EQ(1U, truncated.channels.size());
-	EXPECT_EQ("b\xE3\x81\x82x", truncated.channels.front().text);
-	EXPECT_EQ(1U, truncated.channels.front().droppedCharacterCount);
+	ASSERT_EQ(1U, truncated.Channels().size());
+	EXPECT_EQ("b\xE3\x81\x82x", truncated.Channels().front().text);
+	EXPECT_EQ(1U, truncated.Channels().front().droppedCharacterCount);
 
 	const auto oversizedText = ConformanceText(
 		"bounded.oversized", owner, "bounded.output", "12345");
@@ -975,8 +1053,8 @@ TEST(OutputServiceProviderConformance, SnapshotDeterminismStopAndPostStopResults
 	const auto rustStopped = providers.rust->Snapshot();
 	ExpectSnapshotsExactlyEqual(cppStopped, rustStopped);
 	ExpectSnapshotParity(cppStopped, rustStopped);
-	EXPECT_TRUE(cppStopped.stopped);
-	EXPECT_TRUE(cppStopped.channels.empty());
+	EXPECT_TRUE(cppStopped.Stopped());
+	EXPECT_TRUE(cppStopped.Channels().empty());
 }
 
 void VerifyConcurrentSnapshotRetirement(IOutputService& service)
@@ -993,25 +1071,25 @@ void VerifyConcurrentSnapshotRetirement(IOutputService& service)
 		ConformanceText("snapshot-readers.seed", owner, "snapshot-readers.output",
 			std::string(initialBytes, 'x'))).status);
 	const auto pinned = service.Snapshot();
-	ASSERT_EQ(3U, pinned.revision);
-	ASSERT_EQ(1U, pinned.channels.size());
+	ASSERT_EQ(3U, pinned.Revision());
+	ASSERT_EQ(1U, pinned.Channels().size());
 
 	const auto verify = [&](const OutputServiceSnapshot& snapshot) {
-		if (snapshot.stopped) {
-			EXPECT_EQ(4U + appendCount, snapshot.revision);
-			EXPECT_TRUE(snapshot.channels.empty());
-			EXPECT_FALSE(snapshot.activeChannelId);
+		if (snapshot.Stopped()) {
+			EXPECT_EQ(4U + appendCount, snapshot.Revision());
+			EXPECT_TRUE(snapshot.Channels().empty());
+			EXPECT_FALSE(snapshot.ActiveChannelId());
 			return;
 		}
-		EXPECT_GE(snapshot.revision, 3U);
-		EXPECT_LE(snapshot.revision, 3U + appendCount);
-		if (snapshot.channels.size() != 1 || snapshot.revision < 3U) {
+		EXPECT_GE(snapshot.Revision(), 3U);
+		EXPECT_LE(snapshot.Revision(), 3U + appendCount);
+		if (snapshot.Channels().size() != 1 || snapshot.Revision() < 3U) {
 			ADD_FAILURE() << "Snapshot must contain one complete committed revision";
 			return;
 		}
-		const auto& channel = snapshot.channels.front();
+		const auto& channel = snapshot.Channels().front();
 		EXPECT_EQ("snapshot-readers.output", channel.channelId);
-		EXPECT_EQ(initialBytes + snapshot.revision - 3U, channel.text.size());
+		EXPECT_EQ(initialBytes + snapshot.Revision() - 3U, channel.text.size());
 		EXPECT_EQ(channel.text, channel.projectedText);
 		EXPECT_TRUE(std::all_of(channel.text.begin(), channel.text.end(), [](char c) { return c == 'x'; }));
 	};
@@ -1025,7 +1103,7 @@ void VerifyConcurrentSnapshotRetirement(IOutputService& service)
 	readers.reserve(readerCount);
 	for (std::size_t index = 0; index < readerCount; ++index) {
 		readers.emplace_back([&, index] {
-			try {
+			if (!platform::foundation::CallbackBoundary::Try([&] {
 				retained[index] = service.Snapshot();
 				verify(retained[index]);
 				{
@@ -1037,14 +1115,14 @@ void VerifyConcurrentSnapshotRetirement(IOutputService& service)
 						return;
 					}
 				}
-				std::uint64_t lastRevision = retained[index].revision;
+				std::uint64_t lastRevision = retained[index].Revision();
 				for (std::size_t read = 0; read < readCount; ++read) {
 					const auto snapshot = service.Snapshot();
 					verify(snapshot);
-					EXPECT_GE(snapshot.revision, lastRevision);
-					lastRevision = snapshot.revision;
+					EXPECT_GE(snapshot.Revision(), lastRevision);
+					lastRevision = snapshot.Revision();
 				}
-			} catch (...) {
+			})) {
 				ADD_FAILURE() << "Concurrent snapshot reader threw";
 			}
 		});
@@ -1067,7 +1145,7 @@ void VerifyConcurrentSnapshotRetirement(IOutputService& service)
 	// retained by readers, including the revision captured before they started.
 	for (const auto& snapshot : retained) ExpectSnapshotsExactlyEqual(pinned, snapshot);
 	verify(pinned);
-	EXPECT_EQ(3U, pinned.revision);
+	EXPECT_EQ(3U, pinned.Revision());
 }
 
 TEST(OutputServiceProviderConformance, RustDecodedSnapshotCachePreservesValuesAndInvalidates)
@@ -1085,7 +1163,7 @@ TEST(OutputServiceProviderConformance, RustDecodedSnapshotCachePreservesValuesAn
 	const auto cppCold = providers.cpp->Snapshot();
 	const auto rustCold = providers.rust->Snapshot();
 	ExpectSnapshotParity(cppCold, rustCold);
-	ASSERT_EQ(1U, rustCold.channels.size());
+	ASSERT_EQ(1U, rustCold.Channels().size());
 	const auto coldHealth = providers.rust->Health();
 
 	const auto rustWarm = providers.rust->Snapshot();
@@ -1094,11 +1172,11 @@ TEST(OutputServiceProviderConformance, RustDecodedSnapshotCachePreservesValuesAn
 	EXPECT_EQ(coldHealth.counters.snapshotCalls + 1, warmHealth.counters.snapshotCalls);
 	EXPECT_EQ(coldHealth.counters.ffiCalls, warmHealth.counters.ffiCalls);
 
-	// Snapshot() returns a caller-owned value; mutating it must not mutate the
-	// immutable observation retained by the provider.
+	// Replacing the caller-owned value must leave the cached observation intact.
 	auto callerOwned = rustCold;
-	callerOwned.channels.clear();
-	callerOwned.activeChannelId.reset();
+	callerOwned = { callerOwned.Revision(), callerOwned.Stopped(), callerOwned.DroppedNotificationCount(), {}, {} };
+	EXPECT_TRUE(callerOwned.Channels().empty());
+	EXPECT_FALSE(callerOwned.ActiveChannelId());
 	const auto afterCallerMutation = providers.rust->Snapshot();
 	ExpectSnapshotsExactlyEqual(rustWarm, afterCallerMutation);
 
@@ -1114,8 +1192,8 @@ TEST(OutputServiceProviderConformance, RustDecodedSnapshotCachePreservesValuesAn
 	const auto afterRefresh = providers.rust->Health();
 	EXPECT_EQ(beforeRefresh.counters.snapshotCalls + 1, afterRefresh.counters.snapshotCalls);
 	EXPECT_GT(afterRefresh.counters.ffiCalls, beforeRefresh.counters.ffiCalls);
-	ASSERT_EQ(1U, rustRefreshed.channels.size());
-	EXPECT_EQ("cached append", rustRefreshed.channels.front().text);
+	ASSERT_EQ(1U, rustRefreshed.Channels().size());
+	EXPECT_EQ("cached append", rustRefreshed.Channels().front().text);
 	ExpectSnapshotParity(providers.cpp->Snapshot(), rustRefreshed);
 
 	const auto rustRewarmed = providers.rust->Snapshot();
@@ -1152,8 +1230,8 @@ TEST(OutputServiceProviderConformance, RustDecodedSnapshotCachePreservesValuesAn
 	const auto afterStop = providers.rust->Health();
 	const auto stopped = providers.rust->Snapshot();
 	const auto afterFirstStoppedSnapshot = providers.rust->Health();
-	EXPECT_TRUE(stopped.stopped);
-	EXPECT_TRUE(stopped.channels.empty());
+	EXPECT_TRUE(stopped.Stopped());
+	EXPECT_TRUE(stopped.Channels().empty());
 	// A validated Stop result is the terminal snapshot receipt: Stop and token
 	// destruction are the only ABI calls; no post-stop snapshot round-trip is
 	// needed to establish the same empty/stopped observation.
@@ -1182,10 +1260,11 @@ void RunAdvisoryFifoAndReentrancyConformance(IOutputService& service)
 	OutputOperationResult reentrantMutationResult{};
 	const auto owner = ConformanceOwner("advisory.owner");
 
-	ASSERT_TRUE(service.Subscribe([](const OutputServiceChange&) {
+	auto throwingConnection = service.Observe([](const OutputServiceChange&) {
 		throw std::runtime_error("advisory listener failure");
-	}));
-	const auto recordingSubscription = service.Subscribe([&](const OutputServiceChange& change) {
+	});
+	ASSERT_TRUE(throwingConnection);
+	auto recordingSubscription = service.Observe([&](const OutputServiceChange& change) {
 		++callbackDepth;
 		maximumCallbackDepth = std::max(maximumCallbackDepth, callbackDepth);
 		changes.push_back(change);
@@ -1209,14 +1288,14 @@ void RunAdvisoryFifoAndReentrancyConformance(IOutputService& service)
 	ASSERT_EQ(2U, changes.size());
 	EXPECT_EQ(2U, changes[0].revision);
 	EXPECT_EQ(EOutputChangeKind::ChannelCreated, changes[0].kind);
-	EXPECT_EQ("advisory.output", changes[0].channelId);
+	EXPECT_EQ("advisory.output", changes[0].ChannelId());
 	EXPECT_EQ(3U, changes[1].revision);
 	EXPECT_EQ(EOutputChangeKind::ContentAppended, changes[1].kind);
-	EXPECT_EQ("advisory.output", changes[1].channelId);
-	EXPECT_EQ(std::optional<std::string>("advisory.output"), changes[0].activeChannelId);
-	EXPECT_EQ(std::optional<std::string>("advisory.output"), changes[1].activeChannelId);
+	EXPECT_EQ("advisory.output", changes[1].ChannelId());
+	EXPECT_EQ(std::optional<std::string>("advisory.output"), changes[0].ActiveChannelId());
+	EXPECT_EQ(std::optional<std::string>("advisory.output"), changes[1].ActiveChannelId());
 
-	service.Unsubscribe(*recordingSubscription);
+	recordingSubscription.reset();
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, service.Stop().status);
 }
 
@@ -1225,7 +1304,7 @@ void RunCallbackOriginStopConformance(IOutputService& service)
 	std::optional<OutputOperationResult> callbackStop;
 	std::optional<OutputOperationResult> callbackRepeatedStop;
 	std::size_t callbacks{};
-	const auto subscription = service.Subscribe([&](const OutputServiceChange&) {
+	const auto subscription = service.Observe([&](const OutputServiceChange&) {
 		++callbacks;
 		if (callbacks != 1) return;
 		callbackStop = service.Stop();
@@ -1281,6 +1360,55 @@ TEST(OutputServiceProviderConformance, AdvisoryCallbacksAreFifoNonRecursiveAndCo
 	EXPECT_EQ(EOutputProviderBoundaryStatus::Ok, rustHealth.lastBoundaryStatus);
 }
 
+TEST(OutputServiceProviderConformance, ObserverCopyAndFinalReleaseCanInspectProvider)
+{
+	auto providers = MakeProviderPair();
+	AssertRustProviderReady(providers);
+	const auto exercise = [](IOutputService& service) {
+		class Capture final {
+		public:
+			Capture(IOutputService& provider, bool& released) : m_provider(provider), m_released(released) {}
+			~Capture()
+			{
+				m_released = m_provider.Snapshot().Stopped();
+			}
+			void Inspect() const { EXPECT_EQ(EOutputProviderLifecycle::Ready, m_provider.Health().lifecycle); }
+
+		private:
+			IOutputService& m_provider;
+			bool& m_released;
+		};
+		class Observer final {
+		public:
+			Observer(std::shared_ptr<Capture> capture, bool& delivered)
+				: m_capture(std::move(capture)), m_delivered(delivered) {}
+			Observer(const Observer& other) : m_capture(other.m_capture), m_delivered(other.m_delivered)
+			{
+				m_capture->Inspect();
+			}
+			Observer(Observer&&) noexcept = default;
+			void operator()(const OutputServiceChange&) const { m_delivered = true; }
+
+		private:
+			std::shared_ptr<Capture> m_capture;
+			bool& m_delivered;
+		};
+		bool delivered = false;
+		bool released = false;
+		auto registration = service.Observe(Observer(std::make_shared<Capture>(service, released), delivered));
+		ASSERT_TRUE(registration);
+		const auto create = service.CreateChannel(
+			ConformanceCreate("observe.create", ConformanceOwner("observe.owner"), "observe.output"));
+		ASSERT_EQ(EOutputOperationStatus::Succeeded, create.status);
+		EXPECT_TRUE(delivered);
+		EXPECT_FALSE(released);
+		EXPECT_EQ(EOutputOperationStatus::Succeeded, service.Stop().status);
+		EXPECT_TRUE(released);
+	};
+	exercise(*providers.cpp);
+	exercise(*providers.rust);
+}
+
 TEST(OutputServiceProviderConformance, CallbackOriginStopDefersAndExternalRetryCompletes)
 {
 	auto providers = MakeProviderPair();
@@ -1290,16 +1418,16 @@ TEST(OutputServiceProviderConformance, CallbackOriginStopDefersAndExternalRetryC
 }
 
 struct BoundedNotificationOutcome final {
-	OutputOperationResult createResult{};
-	OutputOperationResult appendResult{};
-	OutputOperationResult replaceResult{};
-	OutputOperationResult stopResult{};
-	std::size_t blockerCallbackCount{};
-	std::size_t unsubscribedCallbackCount{};
-	bool externalStopBlocked{};
-	OutputProviderHealthSnapshot healthBeforeTimedMutations;
-	OutputProviderHealthSnapshot healthAfterTimedMutations;
-	OutputServiceSnapshot snapshot;
+	const OutputOperationResult createResult{};
+	const OutputOperationResult appendResult{};
+	const OutputOperationResult replaceResult{};
+	const OutputOperationResult stopResult{};
+	const std::size_t blockerCallbackCount{};
+	const std::size_t unsubscribedCallbackCount{};
+	const bool externalStopBlocked{};
+	const OutputProviderHealthSnapshot healthBeforeTimedMutations;
+	const OutputProviderHealthSnapshot healthAfterTimedMutations;
+	const OutputServiceSnapshot snapshot;
 };
 
 std::optional<BoundedNotificationOutcome> RunBoundedNotificationConformance(
@@ -1313,7 +1441,7 @@ std::optional<BoundedNotificationOutcome> RunBoundedNotificationConformance(
 	std::size_t blockerCallbackCount{};
 	std::size_t unsubscribedCallbackCount{};
 
-	const auto blocker = service.Subscribe([&](const OutputServiceChange&) {
+	auto blocker = service.Observe([&](const OutputServiceChange&) {
 		std::unique_lock lock(callbackMutex);
 		++blockerCallbackCount;
 		if (blockerCallbackCount == 1) {
@@ -1326,12 +1454,12 @@ std::optional<BoundedNotificationOutcome> RunBoundedNotificationConformance(
 		ADD_FAILURE() << "bounded notification blocker subscription failed";
 		return std::nullopt;
 	}
-	const auto toUnsubscribe = service.Subscribe([&](const OutputServiceChange&) {
+	auto toUnsubscribe = service.Observe([&](const OutputServiceChange&) {
 		++unsubscribedCallbackCount;
 	});
 	if (!toUnsubscribe) {
 		ADD_FAILURE() << "bounded notification unsubscribe subscription failed";
-		service.Unsubscribe(*blocker);
+		blocker.reset();
 		return std::nullopt;
 	}
 
@@ -1353,8 +1481,8 @@ std::optional<BoundedNotificationOutcome> RunBoundedNotificationConformance(
 		}
 		callbackCondition.notify_all();
 		creator.join();
-		service.Unsubscribe(*blocker);
-		service.Unsubscribe(*toUnsubscribe);
+		blocker.reset();
+		toUnsubscribe.reset();
 		(void)service.Stop();
 		ADD_FAILURE() << "bounded notification callback did not start in time";
 		return std::nullopt;
@@ -1364,7 +1492,7 @@ std::optional<BoundedNotificationOutcome> RunBoundedNotificationConformance(
 	// pending slot, while the third accepted mutation drops only its advisory
 	// notification. Removing the second listener while the first callback is
 	// active must prevent its copied subscription ID from being invoked.
-	service.Unsubscribe(*toUnsubscribe);
+	toUnsubscribe.reset();
 	const auto healthBeforeTimedMutations = service.Health();
 	const auto appendResult = service.AppendOutput(
 		ConformanceText("bounded-notification.append", owner,
@@ -1468,8 +1596,8 @@ TEST(OutputServiceProviderConformance, BoundedAdvisoryDropUnsubscribeAndExternal
 	EXPECT_EQ(1U, rust->blockerCallbackCount);
 	EXPECT_EQ(0U, cpp->unsubscribedCallbackCount);
 	EXPECT_EQ(0U, rust->unsubscribedCallbackCount);
-	EXPECT_EQ(1U, cpp->snapshot.droppedNotificationCount);
-	EXPECT_EQ(cpp->snapshot.droppedNotificationCount, rust->snapshot.droppedNotificationCount);
+	EXPECT_EQ(1U, cpp->snapshot.DroppedNotificationCount());
+	EXPECT_EQ(cpp->snapshot.DroppedNotificationCount(), rust->snapshot.DroppedNotificationCount());
 	const auto& rustBefore = rust->healthBeforeTimedMutations.counters;
 	const auto& rustAfter = rust->healthAfterTimedMutations.counters;
 	EXPECT_EQ(2U, rustAfter.mutationCalls - rustBefore.mutationCalls);
@@ -1480,8 +1608,8 @@ TEST(OutputServiceProviderConformance, BoundedAdvisoryDropUnsubscribeAndExternal
 	EXPECT_EQ(1U, rustAfter.advisoryDroppedNotifications
 		- rustBefore.advisoryDroppedNotifications);
 	ExpectSnapshotsExactlyEqual(cpp->snapshot, rust->snapshot);
-	EXPECT_TRUE(cpp->snapshot.stopped);
-	EXPECT_TRUE(cpp->snapshot.channels.empty());
+	EXPECT_TRUE(cpp->snapshot.Stopped());
+	EXPECT_TRUE(cpp->snapshot.Channels().empty());
 }
 
 #endif
@@ -1500,7 +1628,7 @@ TEST(OutputServiceRustProvider, ReportsCompileSelectedAvailabilityWithoutFunctio
 	EXPECT_TRUE(health.available);
 	EXPECT_EQ(EOutputProviderFault::None, health.fault);
 	EXPECT_EQ(1U, health.counters.initializationAttempts);
-	EXPECT_EQ(1U, provider.Snapshot().revision);
+	EXPECT_EQ(1U, provider.Snapshot().Revision());
 	const auto stop = provider.Stop();
 	ExpectExpectedResult(stop, EOutputOperationStatus::Succeeded,
 		EOutputOperationReason::None, 2);
@@ -1508,8 +1636,8 @@ TEST(OutputServiceRustProvider, ReportsCompileSelectedAvailabilityWithoutFunctio
 	EXPECT_EQ(EOutputProviderKind::Rust, terminal.kind);
 	EXPECT_EQ(EOutputProviderLifecycle::Stopped, terminal.lifecycle);
 	EXPECT_FALSE(provider.IsAvailable());
-	EXPECT_TRUE(provider.Snapshot().stopped);
-	EXPECT_EQ(2U, provider.Snapshot().revision);
+	EXPECT_TRUE(provider.Snapshot().Stopped());
+	EXPECT_EQ(2U, provider.Snapshot().Revision());
 #else
 	static_assert(!OutputServiceRustProvider::IsCompiledIn());
 	OutputServiceRustProvider provider;
@@ -1536,13 +1664,13 @@ TEST(OutputServiceRustProvider, ReportsCompileSelectedAvailabilityWithoutFunctio
 		EOutputOperationReason::InvalidPayload, 1);
 	const auto after = provider.Snapshot();
 	ExpectSnapshotsExactlyEqual(before, after);
-	EXPECT_TRUE(after.channels.empty());
+	EXPECT_TRUE(after.Channels().empty());
 	const auto stop = provider.Stop();
 	ExpectExpectedResult(stop, EOutputOperationStatus::Succeeded,
 		EOutputOperationReason::None, 1);
 	const auto terminal = provider.Snapshot();
-	EXPECT_TRUE(terminal.stopped);
-	EXPECT_EQ(1U, terminal.revision);
+	EXPECT_TRUE(terminal.Stopped());
+	EXPECT_EQ(1U, terminal.Revision());
 	const auto repeatedStop = provider.Stop();
 	ExpectExpectedResult(repeatedStop, EOutputOperationStatus::Succeeded,
 		EOutputOperationReason::None, 1);
@@ -1551,7 +1679,7 @@ TEST(OutputServiceRustProvider, ReportsCompileSelectedAvailabilityWithoutFunctio
 			"unavailable.output", "ignored"));
 	ExpectExpectedResult(postStop, EOutputOperationStatus::Stopped,
 		EOutputOperationReason::None, 1);
-	EXPECT_FALSE(provider.Subscribe([](const OutputServiceChange&) {}));
+	EXPECT_FALSE(provider.Observe([](const OutputServiceChange&) {}));
 	const auto stoppedHealth = provider.Health();
 	EXPECT_EQ(EOutputProviderLifecycle::Stopped, stoppedHealth.lifecycle);
 	EXPECT_EQ(EOutputProviderFault::Unavailable, stoppedHealth.fault);

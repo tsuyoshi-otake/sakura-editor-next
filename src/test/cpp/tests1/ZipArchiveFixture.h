@@ -13,8 +13,8 @@
 namespace tests1 {
 
 struct ZipArchiveEntry {
-	std::string name;
-	std::string content;
+	const std::string name;
+	const std::string content;
 };
 
 std::vector<ZipArchiveEntry> ReadZipArchive(const std::filesystem::path& zipPath);

@@ -23,11 +23,7 @@ public:
 	{
 		SetLTRB(l,t,r,b);
 	}
-	CMyRect(const RECT& rc)
-	{
-		RECT* p=this;
-		*p=rc;
-	}
+	explicit CMyRect(const RECT& rc) noexcept : RECT(rc) {}
 
 	//演算子
 

@@ -14,34 +14,25 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 
 namespace workbench::editor::persistence {
 namespace {
 
-[[nodiscard]] bool IsSameDocumentIdentity(const EditorDocumentIdentity& left,
-	const EditorDocumentIdentity& right) noexcept
-{
-	try {
-		std::wstring leftKey;
-		std::wstring rightKey;
-		return left.IsValid() && right.IsValid()
-			&& left.TryComparisonKey(leftKey) && right.TryComparisonKey(rightKey)
-			&& leftKey == rightKey;
-	}
-	catch (...) {
-		return false;
-	}
-}
+// Borrow keys and indices only from the detached snapshot being projected.
+// Inactive fallback must not rescan the entire registry for each input.
+using DocumentsByKey = std::unordered_map<std::wstring_view, std::size_t>;
 
 [[nodiscard]] std::optional<WorkingCopyPersistenceIdentity> ToPersistenceIdentity(
 	const EditorDocumentIdentity& identity) noexcept
 {
 	try {
-		WorkingCopyPersistenceIdentity result{
-			.typeId = std::string(CWorkingCopyPersistenceCodec::kTextInputTypeId),
-		};
-		if (identity.resource) {
-			const auto text = identity.resource->ToString();
+		std::optional<std::string> resource;
+		if (identity.Resource()) {
+			const auto text = identity.Resource()->ToString();
 			if (text.empty() || text.find(L'\0') != std::wstring::npos
 				|| text.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
 				return std::nullopt;
@@ -57,40 +48,38 @@ namespace {
 					static_cast<int>(text.size()), encoded.data(), required, nullptr, nullptr) != required) {
 				return std::nullopt;
 			}
-			result.canonicalResource = std::move(encoded);
+			resource.emplace(std::move(encoded));
 		}
-		else if (identity.opaqueId
-			&& IsValidWorkingCopyPersistenceUtf8(*identity.opaqueId, false,
-				kMaximumWorkingCopyPersistenceIdBytes)) {
-			result.opaqueId = *identity.opaqueId;
-		}
-		else {
-			return std::nullopt;
-		}
+		WorkingCopyPersistenceIdentity result(
+			std::string(kWorkingCopyTextInputTypeId), std::move(resource), identity.OpaqueId());
 		return result.IsValid() ? std::optional{ std::move(result) } : std::nullopt;
 	}
-	catch (...) {
+	catch (const std::bad_alloc&) {
+		return std::nullopt;
+	}
+	catch (const std::length_error&) {
 		return std::nullopt;
 	}
 }
 
 [[nodiscard]] std::optional<CEditDocWorkingCopyCaptureContext> CaptureCandidate(
-	const EditorCoreSnapshot& snapshot, const EditorInputSnapshot& input)
+	const EditorCoreSnapshot& snapshot, const DocumentsByKey& documents, const EditorInputSnapshot& input)
 {
 	if (!IsValidWorkingCopyPersistenceId(input.descriptor.inputId)
 		|| !input.descriptor.IsValid() || input.documentKey.empty()) return std::nullopt;
-	const auto document = std::find_if(snapshot.documents.begin(), snapshot.documents.end(),
-		[&](const EditorDocumentSnapshot& candidate) { return candidate.documentKey == input.documentKey; });
-	if (document == snapshot.documents.end()
-		|| document->documentRevision == 0
-		|| document->documentRevision > kMaximumWorkingCopyPersistenceGeneration
-		|| !IsSameDocumentIdentity(input.descriptor.documentIdentity, document->identity)
+	const auto found = documents.find(input.documentKey);
+	if (found == documents.end()) return std::nullopt;
+	const auto& document = snapshot.documents[found->second];
+	if (!document.documentRevision || document.documentRevision > kMaximumWorkingCopyPersistenceGeneration) return std::nullopt;
+	std::wstring key;
+	if (!input.descriptor.documentIdentity.TryComparisonKey(key) || key != input.documentKey
+		|| !document.identity.TryComparisonKey(key) || key != input.documentKey
 		|| !ToPersistenceIdentity(input.descriptor.documentIdentity)) return std::nullopt;
 	return CEditDocWorkingCopyCaptureContext{
 		.inputId = input.descriptor.inputId,
-		.inputTypeId = std::string(CWorkingCopyPersistenceCodec::kTextInputTypeId),
+		.inputTypeId = std::string(kWorkingCopyTextInputTypeId),
 		.documentIdentity = input.descriptor.documentIdentity,
-		.documentRevision = document->documentRevision,
+		.documentRevision = document.documentRevision,
 	};
 }
 
@@ -117,7 +106,12 @@ EditorCoreWorkingCopyCaptureContextSource::CurrentCaptureContext() const
 				return candidate.descriptor.inputId == *snapshot.group.activeInputId;
 			});
 		if (input == snapshot.group.inputs.end()) return std::nullopt;
-		if (auto active = CaptureCandidate(snapshot, *input)) return active;
+		DocumentsByKey documents;
+		documents.reserve(snapshot.documents.size());
+		for (std::size_t i = 0; i < snapshot.documents.size(); ++i) {
+			if (!documents.emplace(snapshot.documents[i].documentKey, i).second) return std::nullopt;
+		}
+		if (auto active = CaptureCandidate(snapshot, documents, *input)) return active;
 
 		// A readonly editor can be active while this process still owns one dirty
 		// native CEditDoc. Capture that exact retained working copy for Hot Exit.
@@ -126,14 +120,17 @@ EditorCoreWorkingCopyCaptureContextSource::CurrentCaptureContext() const
 		std::optional<CEditDocWorkingCopyCaptureContext> retained;
 		for (const auto& candidate : snapshot.group.inputs) {
 			if (candidate.descriptor.inputId == *snapshot.group.activeInputId) continue;
-			auto context = CaptureCandidate(snapshot, candidate);
+			auto context = CaptureCandidate(snapshot, documents, candidate);
 			if (!context) continue;
 			if (retained) return std::nullopt;
-			retained = std::move(context);
+			retained.emplace(std::move(*context));
 		}
 		return retained;
 	}
-	catch (...) {
+	catch (const std::bad_alloc&) {
+		return std::nullopt;
+	}
+	catch (const std::length_error&) {
 		return std::nullopt;
 	}
 }
@@ -143,11 +140,10 @@ EditorCoreWorkingCopyCaptureContextSource::CurrentChange() const
 {
 	const auto context = CurrentCaptureContext();
 	if (!context) return std::nullopt;
-	const auto identity = ToPersistenceIdentity(context->documentIdentity);
+	auto identity = ToPersistenceIdentity(context->documentIdentity);
 	if (!identity) return std::nullopt;
 	return EditorWorkingCopyCurrentChange{
-		.identity = *identity,
-		.contentVersion = context->documentRevision,
+		std::move(*identity), context->documentRevision,
 	};
 }
 

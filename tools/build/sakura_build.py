@@ -650,6 +650,12 @@ def parser() -> argparse.ArgumentParser:
         help="stable-test-id=runner-id::selector; required when an existing selector was renamed",
     )
     inventory_refresh_runtime.add_argument(
+        "--enable",
+        action="append",
+        default=[],
+        help="stable-test-id being re-enabled by an explicit --remap to an enabled selector",
+    )
+    inventory_refresh_runtime.add_argument(
         "--retire",
         action="append",
         default=[],
@@ -1390,6 +1396,7 @@ def _run_test_inventory(args, repo: Path) -> int:
                     source_dirty,
                     args.timeout_seconds,
                     retire=args.retire,
+                    enable=args.enable,
                 )
                 report.update({
                     "ok": True,

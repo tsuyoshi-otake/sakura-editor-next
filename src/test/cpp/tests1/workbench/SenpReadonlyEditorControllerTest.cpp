@@ -2,6 +2,8 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
 #include "../FixtureTree.h"
+#include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include <gtest/gtest.h>
 #include "workbench/editor/SenpReadonlyEditorController.h"
 #include "workbench/editor/CDiffSurface.h"
@@ -22,7 +24,8 @@ namespace {
 class SenpReadonlyEditorControllerTest : public testing::Test {
 protected:
 	EditorCoreService core;
-	HWND parent{}, legacy{}, detail{};
+	cxx::ResourceHolder<&::DestroyWindow> parent;
+	cxx::WindowMessage::Handle legacy{}, detail{};
 	std::unique_ptr<SenpReadonlyEditorController> controller;
 	std::string detailId;
 	int copied{}, selected{}, findShown{}, next{}, previous{}, closed{};
@@ -33,7 +36,7 @@ protected:
 	SenpReadonlyStatus refreshCloseStatus{ SenpReadonlyStatus::Failed };
 	bool nestedRefreshResult{ true };
 
-	static LRESULT CALLBACK Hook(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+	static LRESULT CALLBACK Hook(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam,
 		UINT_PTR, DWORD_PTR context)
 	{
 		auto& fixture = *reinterpret_cast<SenpReadonlyEditorControllerTest*>(context);
@@ -46,14 +49,14 @@ protected:
 
 	void SetUp() override
 	{
-		const EditorDocumentIdentity identity{ .opaqueId = "controller-legacy" };
+		const auto identity = EditorDocumentIdentity::FromOpaque("controller-legacy");
 		ASSERT_EQ(EEditorOperationStatus::Succeeded, core.OpenResolvedInput({
 			.operation = { "controller.fixture.open" }, .input = { "legacy", identity },
 			.resolvedDocument = ResolvedEditorDocument{ identity, 7, true },
 		}).status);
 		parent = ::CreateWindowExW(0, L"STATIC", L"SENP editor controller", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			80, 80, 560, 380, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-		ASSERT_NE(nullptr, parent);
+		ASSERT_NE(nullptr, parent.get());
 		legacy = Child(L"EDIT", L"legacy", ES_MULTILINE);
 		ASSERT_NE(nullptr, legacy);
 		::ShowWindow(parent, SW_SHOWNOACTIVATE);
@@ -64,11 +67,13 @@ protected:
 	void TearDown() override
 	{
 		if (controller) { (void)controller->Shutdown(); controller.reset(); }
-		if (detail && ::IsWindow(detail)) ::DestroyWindow(detail);
-		if (parent) { ::DestroyWindow(parent); EXPECT_FALSE(::IsWindow(parent)); }
+		const auto owner = parent.get();
+		parent.reset(nullptr);
+		EXPECT_FALSE(::IsWindow(owner));
+		EXPECT_FALSE(::IsWindow(detail));
 	}
 
-	HWND Child(const wchar_t* kind, const wchar_t* text, DWORD style)
+	cxx::WindowMessage::Handle Child(const wchar_t* kind, const wchar_t* text, DWORD style)
 	{
 		return ::CreateWindowExW(0, kind, text, WS_CHILD | WS_TABSTOP | style,
 			0, 0, 0, 0, parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
@@ -97,7 +102,7 @@ protected:
 				++closed;
 			},
 		});
-		detailId = result.inputId;
+		detailId = result.InputId();
 		return result;
 	}
 };
@@ -144,6 +149,15 @@ TEST_F(SenpReadonlyEditorControllerTest, GitTabEscapeClearsSelectionAndStandalon
 		::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
 		EXPECT_EQ(mode == CDiffSurface::Host::Standalone, requested);
 		if (mode == CDiffSurface::Host::EditorTab) EXPECT_FALSE(view.SelectedRowRange(first, last));
+		view.ShowDiff({ L"empty", L"Index", L"Worktree", {}, {}, {} });
+		EXPECT_TRUE(view.HasDiff());
+		EXPECT_EQ(L"empty", view.Title());
+		EXPECT_TRUE(view.Content().Rows().empty());
+		EXPECT_FALSE(view.SelectedRowRange(first, last));
+		view.ClearDiff();
+		EXPECT_FALSE(view.HasDiff());
+		EXPECT_TRUE(view.Title().empty());
+		EXPECT_TRUE(view.Content().OriginalLines().empty());
 	}
 }
 
@@ -225,8 +239,8 @@ TEST_F(SenpReadonlyEditorControllerTest, GitSnapshotsAreSeparateReadonlyInputsWi
 	EXPECT_EQ(head, controller->Workbench().Find(headId)->resourceId);
 	for (const auto& input : opened.group.inputs) {
 		if (input.descriptor.inputId != headId) continue;
-		ASSERT_TRUE(input.descriptor.documentIdentity.resource);
-		EXPECT_EQ(head, input.descriptor.documentIdentity.resource->ToString());
+		ASSERT_TRUE(input.descriptor.documentIdentity.Resource());
+		EXPECT_EQ(head, input.descriptor.documentIdentity.Resource()->ToString());
 	}
 	ASSERT_TRUE(controller->IsGitActive());
 	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("actions.find"));
@@ -313,13 +327,11 @@ TEST_F(SenpReadonlyEditorControllerTest, GitBlobReadsUseCommittedAndStagedBytesE
 		}
 	} cleanup{ root };
 	const auto git = [&](const std::vector<std::wstring>& args) {
-		scm::GitExecutionRequest request;
-		request.workingDirectory = root.wstring();
-		request.arguments = { L"-c", L"user.name=SakuraTest", L"-c", L"user.email=test.invalid",
+		std::vector<std::wstring> arguments{ L"-c", L"user.name=SakuraTest", L"-c", L"user.email=test.invalid",
 			L"-c", L"core.autocrlf=false", L"-c", L"commit.gpgSign=false",
 			L"-c", L"core.hooksPath=" + (root / L"no-hooks").wstring() };
-		request.arguments.insert(request.arguments.end(), args.begin(), args.end());
-		return scm::RunGit(request, nullptr);
+		arguments.insert(arguments.end(), args.begin(), args.end());
+		return scm::RunGit({ .workingDirectory = root.wstring(), .arguments = std::move(arguments) }, nullptr);
 	};
 	ASSERT_TRUE(git({ L"init" }).Succeeded());
 	const auto file = root / L"a.txt";
@@ -335,8 +347,8 @@ TEST_F(SenpReadonlyEditorControllerTest, GitBlobReadsUseCommittedAndStagedBytesE
 		ASSERT_TRUE(endpoint);
 		const auto bytes = git(scm::BuildGitShowArguments(*endpoint));
 		if (!expected) { EXPECT_FALSE(bytes.Succeeded()); return; }
-		ASSERT_TRUE(bytes.Succeeded()) << bytes.standardError;
-		const auto text = scm::DecodeGitOutput(std::string(bytes.standardOutput.begin(), bytes.standardOutput.end()));
+		ASSERT_TRUE(bytes.Succeeded()) << bytes.StandardError();
+		const auto text = scm::DecodeGitOutput(bytes.OutputBytes());
 		ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->OpenGit(parent, uri, L"a.txt", text,
 			theme::CThemeService::PaletteFor(theme::ThemeMode::Dark), 96,
 			[expected](std::wstring_view value) { return value == expected; }));
@@ -358,7 +370,7 @@ TEST_F(SenpReadonlyEditorControllerTest, GitBlobReadsUseCommittedAndStagedBytesE
 
 TEST_F(SenpReadonlyEditorControllerTest, FailedSurfaceBindingRollsBackTheNewCoreInput)
 {
-	HWND foreign = ::CreateWindowExW(0, L"STATIC", L"foreign", WS_OVERLAPPEDWINDOW,
+	auto foreign = ::CreateWindowExW(0, L"STATIC", L"foreign", WS_OVERLAPPEDWINDOW,
 		0, 0, 100, 100, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	ASSERT_NE(nullptr, foreign);
 	const auto before = core.Snapshot().group.inputs.size();
@@ -378,6 +390,56 @@ TEST_F(SenpReadonlyEditorControllerTest, ExternalCoreCloseReleasesTheBorrowedSur
 	EXPECT_EQ(SenpSurfaceProjection::Applied, controller->Apply(true));
 	EXPECT_EQ(1, closed);
 	EXPECT_TRUE(::IsWindowVisible(legacy));
+	EXPECT_EQ(SenpSurfaceProjection::Applied, controller->Apply());
+	EXPECT_EQ(1, closed);
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, FailedFinalizerIsReportedAfterUnbindingAndNeverRepeated)
+{
+	detail = Child(L"EDIT", L"readonly", ES_READONLY);
+	ASSERT_NE(nullptr, detail);
+	const auto opened = controller->Open({ "sample.details", 3, 4, 5 }, L"issue/297", L"Issue 297", detail, detail, {
+		.closed = [this] {
+			++closed;
+			EXPECT_EQ(nullptr, ::GetPropW(detail, L"Sakura.Senp.EditorSurfaceOwner"));
+			throw std::runtime_error("finalizer failed");
+		},
+	});
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, opened.status);
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->Show(opened.InputId()));
+	EXPECT_EQ(SenpReadonlyStatus::Failed, controller->Close(opened.InputId()));
+	EXPECT_EQ(1, closed);
+	EXPECT_TRUE(::IsWindowVisible(legacy));
+	EXPECT_EQ(nullptr, controller->Workbench().Find(opened.InputId()));
+	EXPECT_EQ(SenpReadonlyStatus::NotFound, controller->Close(opened.InputId()));
+	EXPECT_EQ(SenpReadonlyStatus::Succeeded, controller->Shutdown());
+	EXPECT_EQ(1, closed);
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, ReentrantProjectionCannotRetireAnExecutingCommand)
+{
+	detail = Child(L"EDIT", L"readonly", ES_READONLY);
+	ASSERT_NE(nullptr, detail);
+	const auto opened = controller->Open({ "sample.details", 3, 4, 5 }, L"issue/297", L"Issue 297", detail, detail, {
+		.copy = [this]() -> bool {
+			const auto snapshot = core.Snapshot();
+			EXPECT_EQ(EEditorOperationStatus::Succeeded,
+				core.CloseInput({ { "controller.external.copy.close", snapshot.revision }, detailId }).status);
+			EXPECT_EQ(SenpSurfaceProjection::Unavailable, controller->Apply());
+			EXPECT_NE(nullptr, ::GetPropW(detail, L"Sakura.Senp.EditorSurfaceOwner"));
+			EXPECT_EQ(0, closed);
+			throw std::runtime_error("copy failed");
+		},
+		.closed = [this] { ++closed; },
+	});
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, opened.status);
+	detailId = opened.InputId();
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->Show(detailId));
+	EXPECT_EQ(SenpReadonlyCommandStatus::Failed, controller->Execute("editor.action.clipboardCopyAction"));
+	EXPECT_EQ(0, closed);
+	EXPECT_EQ(SenpSurfaceProjection::Applied, controller->Apply());
+	EXPECT_EQ(nullptr, ::GetPropW(detail, L"Sakura.Senp.EditorSurfaceOwner"));
+	EXPECT_EQ(1, closed);
 	EXPECT_EQ(SenpSurfaceProjection::Applied, controller->Apply());
 	EXPECT_EQ(1, closed);
 }
@@ -420,12 +482,12 @@ TEST_F(SenpReadonlyEditorControllerTest, RefreshStringsBlocksReentrantMutationAn
 	EXPECT_EQ(SenpReadonlyStatus::Conflict, refreshCloseStatus);
 	EXPECT_FALSE(nestedRefreshResult);
 	EXPECT_EQ(1, refreshCalls);
-	ASSERT_NE(nullptr, controller->Workbench().Find(opened.inputId));
+	ASSERT_NE(nullptr, controller->Workbench().Find(opened.InputId()));
 
 	throwDuringRefresh = true;
 	EXPECT_FALSE(controller->RefreshStrings());
 	EXPECT_EQ(2, refreshCalls);
-	ASSERT_NE(nullptr, controller->Workbench().Find(opened.inputId));
+	ASSERT_NE(nullptr, controller->Workbench().Find(opened.InputId()));
 
 	EXPECT_TRUE(controller->RefreshStrings());
 	EXPECT_EQ(3, refreshCalls);

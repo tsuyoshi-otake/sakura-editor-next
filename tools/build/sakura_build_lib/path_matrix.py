@@ -51,8 +51,10 @@ def _terminate_process_tree(process: subprocess.Popen[str]) -> None:
     if os.name == "nt":
         subprocess.run(
             ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
+            # Localized taskkill output is not the child protocol. Its code
+            # page can differ from the Python host, and no caller consumes it.
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             check=False,
         )
     else:

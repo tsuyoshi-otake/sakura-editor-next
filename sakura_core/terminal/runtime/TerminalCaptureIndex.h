@@ -12,23 +12,36 @@
 #include <cstdint>
 #include <deque>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace terminal {
 
-struct TerminalChangeRecord final {
-	TerminalContentRevision revision;
-	std::uint64_t screenEpoch{};
-	std::vector<TerminalRowRange> dirtyScreenRanges;
-	std::uint64_t appendedHistoryBeginOrdinal{};
-	std::uint64_t appendedHistoryEndOrdinal{};
-	std::uint64_t evictedThroughOrdinal{};
-	bool fullInvalidation{};
+//! The index alone can normalize the staged ranges. Published records never
+//! change their revision or their history boundaries.
+class TerminalChangeRecord final {
+public:
+	TerminalChangeRecord(TerminalContentRevision revision, std::uint64_t screenEpoch,
+		std::vector<TerminalRowRange> dirty, std::uint64_t historyBegin, std::uint64_t historyEnd,
+		std::uint64_t evictedThrough, bool fullInvalidation)
+		: m_revision(revision), m_screenEpoch(screenEpoch), m_dirtyScreenRanges(std::move(dirty)),
+		  m_appendedHistoryBeginOrdinal(historyBegin), m_appendedHistoryEndOrdinal(historyEnd),
+		  m_evictedThroughOrdinal(evictedThrough), m_fullInvalidation(fullInvalidation) {}
+
+private:
+	friend class TerminalCaptureIndex;
+	const TerminalContentRevision m_revision;
+	const std::uint64_t m_screenEpoch;
+	std::vector<TerminalRowRange> m_dirtyScreenRanges;
+	const std::uint64_t m_appendedHistoryBeginOrdinal;
+	const std::uint64_t m_appendedHistoryEndOrdinal;
+	const std::uint64_t m_evictedThroughOrdinal;
+	const bool m_fullInvalidation;
 };
 
 struct TerminalCaptureIndexLimits final {
-	std::size_t maximumRecords{ 256 };
-	std::size_t maximumRangesPerRecord{ 4096 };
+	const std::size_t maximumRecords{ 256 };
+	const std::size_t maximumRangesPerRecord{ 4096 };
 };
 
 enum class ETerminalCaptureIndexRecordCode : std::uint8_t {
@@ -46,14 +59,14 @@ enum class ETerminalCaptureDeltaCode : std::uint8_t {
 };
 
 struct TerminalCaptureDelta final {
-	ETerminalCaptureDeltaCode code{ ETerminalCaptureDeltaCode::InvalidCursor };
-	std::vector<TerminalRowRange> dirtyScreenRanges;
-	std::uint64_t appendedHistoryBeginOrdinal{};
-	std::uint64_t appendedHistoryEndOrdinal{};
-	TerminalCaptureCursor earliestCursor;
-	TerminalCaptureCursor nextCursor;
-	bool gap{};
-	bool resyncSnapshot{};
+	const ETerminalCaptureDeltaCode code{ ETerminalCaptureDeltaCode::InvalidCursor };
+	const std::vector<TerminalRowRange> dirtyScreenRanges{};
+	const std::uint64_t appendedHistoryBeginOrdinal{};
+	const std::uint64_t appendedHistoryEndOrdinal{};
+	const TerminalCaptureCursor earliestCursor{};
+	const TerminalCaptureCursor nextCursor{};
+	const bool gap{};
+	const bool resyncSnapshot{};
 };
 
 //! Bounded metadata-only journal for context-efficient terminal capture.
@@ -69,7 +82,7 @@ public:
 		std::uint64_t screenEpoch,
 		TerminalContentRevision initialRevision,
 		std::uint64_t scrollbackBaseOrdinal,
-		TerminalCaptureIndexLimits limits = {});
+		const TerminalCaptureIndexLimits& limits = {});
 
 	[[nodiscard]] ETerminalCaptureIndexRecordCode Record(TerminalChangeRecord change);
 	[[nodiscard]] ETerminalCaptureIndexRecordCode ResetScreen(

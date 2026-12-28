@@ -1,4 +1,4 @@
-/*! @file */
+﻿/*! @file */
 /*
  * Copyright (C) 2026, Sakura Editor Organization
  *
@@ -95,13 +95,13 @@ namespace {
 	result += L" (";
 	result += code;
 	result += L"): ";
-	// `JsoncDiagnostic::message` is narrow (UTF-8/ASCII); DecodeUtf8ToWide would
+	// `JsoncDiagnostic::Message()` is narrow (UTF-8/ASCII); DecodeUtf8ToWide would
 	// pull in TextMateUtf8.h for a single diagnostic string, so convert inline
 	// via the same MultiByteToWideChar path used there is unnecessary here:
 	// diagnostic messages are ASCII by construction in JsoncDocument's
 	// implementation, so a byte-for-byte widen is sufficient and avoids an
 	// extra include for this one call site.
-	result.append(diagnostic.message.begin(), diagnostic.message.end());
+	result.append(diagnostic.Message().begin(), diagnostic.Message().end());
 	return result;
 }
 
@@ -112,17 +112,13 @@ GrammarCompileResult TextMateJsonGrammarLoader::Load(std::string_view utf8Source
 	const platform::serialization::JsoncDocumentParseResult parseResult = platform::serialization::CJsoncDocument::Parse(utf8Source);
 
 	if (!parseResult.Succeeded()) {
-		GrammarCompileResult result;
-		GrammarCompileDiagnostic diagnostic;
-		diagnostic.message = parseResult.diagnostic.has_value()
-			? DescribeJsoncDiagnostic(*parseResult.diagnostic)
+		return GrammarCompileResult::Failure(parseResult.Diagnostic() != nullptr
+			? DescribeJsoncDiagnostic(*parseResult.Diagnostic())
 			: L"JSON parse failed with no diagnostic detail (unexpected: JsoncDocumentParseResult contract "
-			  L"guarantees a diagnostic whenever value is absent).";
-		result.diagnostics.push_back(std::move(diagnostic));
-		return result;
+			  L"guarantees a diagnostic whenever value is absent).");
 	}
 
-	const TextMateGrammarValue root = ConvertJsoncValue(*parseResult.value);
+	const TextMateGrammarValue root = ConvertJsoncValue(*parseResult.Document());
 	return TextMateGrammarCompiler::Compile(root);
 }
 

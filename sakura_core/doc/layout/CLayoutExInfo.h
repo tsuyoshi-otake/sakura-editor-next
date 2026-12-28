@@ -9,7 +9,7 @@
 #define SAKURA_CLAYOUTEXINFO_735DC1F2_72C6_4B21_934B_7D9F8C234154_H_
 #pragma once
 
-#include "util/design_template.h"
+#include <memory>
 
 class CLayoutColorInfo{
 public:
@@ -21,27 +21,23 @@ public:
 class CLayoutExInfo
 {
 public:
-	CLayoutExInfo() : m_colorInfo(nullptr){}
-	~CLayoutExInfo(){
-		delete m_colorInfo;
+	CLayoutExInfo() = default;
+	CLayoutExInfo(const CLayoutExInfo&) = delete;
+	CLayoutExInfo& operator=(const CLayoutExInfo&) = delete;
+
+	void SetColorInfo(std::unique_ptr<CLayoutColorInfo> color) noexcept {
+		m_colorInfo = std::move(color);
 	}
-	void SetColorInfo(CLayoutColorInfo* p){
-		if( m_colorInfo ){
-			delete m_colorInfo;
-		}
-		m_colorInfo = p;
+	void SetColorInfo(CLayoutColorInfo* p) noexcept {
+		if (p != m_colorInfo.get()) m_colorInfo.reset(p);
 	}
-	const CLayoutColorInfo* GetColorInfo() const{
-		return m_colorInfo;
+	const CLayoutColorInfo* GetColorInfo() const noexcept {
+		return m_colorInfo.get();
 	}
-	CLayoutColorInfo* DetachColorInfo(){
-		CLayoutColorInfo* p = m_colorInfo;
-		m_colorInfo = nullptr;
-		return p;
+	[[nodiscard]] CLayoutColorInfo* DetachColorInfo() noexcept {
+		return m_colorInfo.release();
 	}
 private:
-	CLayoutColorInfo* m_colorInfo;
-
-	DISALLOW_COPY_AND_ASSIGN(CLayoutExInfo);
+	std::unique_ptr<CLayoutColorInfo> m_colorInfo;
 };
 #endif /* SAKURA_CLAYOUTEXINFO_735DC1F2_72C6_4B21_934B_7D9F8C234154_H_ */

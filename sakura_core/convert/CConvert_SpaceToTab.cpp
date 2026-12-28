@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <memory>
 #include "CConvert_SpaceToTab.h"
 #include "charset/charcode.h"
 #include "basis/CEol.h"
@@ -18,16 +19,11 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 
 	const wchar_t*	pLine;
 	int			nLineLen;
-	wchar_t*	pDes;
 	int			nBgn;
 	int			i;
 	int			nPosDes;
-	int			nPosX;
 	CEol		cEol;
 
-	BOOL		bSpace = FALSE;	//スペースの処理中かどうか
-	int		j;
-	int		nStartPos;
 
 	nBgn = 0;
 	nPosDes = 0;
@@ -41,22 +37,22 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 	if( 0 >= nPosDes ){
 		return false;
 	}
-	pDes = new wchar_t[nPosDes + 1];
+	auto pDes = std::make_unique_for_overwrite<wchar_t[]>(nPosDes + 1);
 	nBgn = 0;
 	nPosDes = 0;
 	/* CRLFで区切られる「行」を返す。CRLFは行長に加えない */
 	while( nullptr != ( pLine = GetNextLineW( pcData->GetStringPtr(), pcData->GetStringLength(), &nLineLen, &nBgn, &cEol, m_bExtEol ) ) ){
 		if( 0 < nLineLen ){
 			// 先頭行については開始桁位置を考慮する（さらに折り返し関連の対策が必要？）
-			nPosX = (pcData->GetStringPtr() == pLine)? m_nStartColumn: 0;	// 処理中のiに対応する表示桁位置
-			bSpace = FALSE;	//直前がスペースか
-			nStartPos = 0;	// スペースの先頭
+			int nPosX = (pcData->GetStringPtr() == pLine)? m_nStartColumn: 0;	// 処理中のiに対応する表示桁位置
+			bool bSpace = false;	//直前がスペースか
+			int nStartPos = 0;	// スペースの先頭
 			for( i = 0; i < nLineLen; ++i ){
 				if( SPACE == pLine[i] || TAB == pLine[i] ){
-					if( bSpace == FALSE ){
+					if( !bSpace ){
 						nStartPos = nPosX;
 					}
-					bSpace = TRUE;
+					bSpace = true;
 					if( SPACE == pLine[i] ){
 						nPosX++;
 					}else if( TAB == pLine[i] ){
@@ -68,7 +64,7 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 							pDes[nPosDes] = SPACE;
 							nPosDes++;
 						} else{
-							for( j = nStartPos / m_nTabWidth; j < (nPosX / m_nTabWidth); j++ ){
+							for( int j = nStartPos / m_nTabWidth; j < (nPosX / m_nTabWidth); j++ ){
 								pDes[nPosDes] = TAB;
 								nPosDes++;
 								nStartPos += m_nTabWidth - ( nStartPos % m_nTabWidth );
@@ -76,7 +72,7 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 							//	2003.08.05 Moca
 							//	変換後にTABが1つも入らない場合にスペースを詰めすぎて
 							//	バッファをはみ出すのを修正
-							for( j = nStartPos; j < nPosX; j++ ){
+							for( int j = nStartPos; j < nPosX; j++ ){
 								pDes[nPosDes] = SPACE;
 								nPosDes++;
 							}
@@ -86,7 +82,7 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 					if(WCODE::IsZenkaku(pLine[i], m_cCache)) nPosX++;	//全角文字ずれ対応 2008.10.17 matsumo
 					pDes[nPosDes] = pLine[i];
 					nPosDes++;
-					bSpace = FALSE;
+					bSpace = false;
 				}
 			}
 			//for( ; i < nLineLen; ++i ){
@@ -99,7 +95,7 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 					nPosDes++;
 				} else{
 					//for( j = nStartPos - 1; (j + m_nTabWidth) <= nPosX + 1; j+=m_nTabWidth ){
-					for( j = nStartPos / m_nTabWidth; j < (nPosX / m_nTabWidth); j++ ){
+					for( int j = nStartPos / m_nTabWidth; j < (nPosX / m_nTabWidth); j++ ){
 						pDes[nPosDes] = TAB;
 						nPosDes++;
 						nStartPos += m_nTabWidth - ( nStartPos % m_nTabWidth );
@@ -107,7 +103,7 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 					//	2003.08.05 Moca
 					//	変換後にTABが1つも入らない場合にスペースを詰めすぎて
 					//	バッファをはみ出すのを修正
-					for( j = nStartPos; j < nPosX; j++ ){
+					for( int j = nStartPos; j < nPosX; j++ ){
 						pDes[nPosDes] = SPACE;
 						nPosDes++;
 					}
@@ -121,8 +117,6 @@ bool CConvert_SpaceToTab::DoConvert(CNativeW* pcData)
 	}
 	pDes[nPosDes] = L'\0';
 
-	pcData->SetString( pDes, nPosDes );
-	delete [] pDes;
-	pDes = nullptr;
+	pcData->SetString( pDes.get(), nPosDes );
 	return true;
 }

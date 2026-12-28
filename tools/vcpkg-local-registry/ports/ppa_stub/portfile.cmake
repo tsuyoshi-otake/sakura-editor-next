@@ -12,9 +12,18 @@ set(VCPKG_POLICY_DLLS_WITHOUT_LIBS enabled)
 set(VCPKG_POLICY_EMPTY_INCLUDE_FOLDER enabled)
 set(VCPKG_POLICY_MISMATCHED_NUMBER_OF_BINARIES enabled)
 
+set(PPA_STUB_CONFIGURE_OPTIONS)
+if(VCPKG_TARGET_IS_MINGW)
+  # The test runner stages only this MODULE, without the MSYS2 runtime directory.
+  list(APPEND PPA_STUB_CONFIGURE_OPTIONS
+    "-DCMAKE_MODULE_LINKER_FLAGS=-static -static-libgcc -static-libstdc++"
+  )
+endif()
+
 vcpkg_cmake_configure(
   SOURCE_PATH "${PPA_STUB_SOURCE_DIR}"
   OPTIONS
+    ${PPA_STUB_CONFIGURE_OPTIONS}
     "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${CURRENT_BUILDTREES_DIR}/sakura-runtime"
 )
 

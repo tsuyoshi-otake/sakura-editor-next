@@ -7,8 +7,10 @@ SPDX-License-Identifier: Zlib
 #include "StdAfx.h"
 
 #include "senp/SenpRuntimeService.h"
+#include "cxx/WindowMessage.hpp"
 
 #include "senp/SenpChildJob.h"
+#include "platform/foundation/NativeWorkerThread.h"
 #include "senp/SenpManagementService.h"
 #include "workbench/commands/CommandArgumentsJson.h"
 #include <sakura/serialization/JsoncDocument.h>
@@ -23,7 +25,6 @@ SPDX-License-Identifier: Zlib
 #include <mutex>
 #include <set>
 #include <thread>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -170,7 +171,7 @@ bool ReadExactTimed(HANDLE pipe, HANDLE process, void* bytes, std::size_t length
 class HostProcess final : public detail::ISenpExtensionHost {
 public:
 	explicit HostProcess(std::wstring hostExecutable) : m_hostExecutable(std::move(hostExecutable)) {}
-	~HostProcess() { Close(); }
+	~HostProcess() override { Close(); }
 	HostProcess(const HostProcess&) = delete;
 	HostProcess& operator=(const HostProcess&) = delete;
 
@@ -280,7 +281,24 @@ private:
 	bool m_assignedToJob = false;
 };
 
-struct PendingLine final {
+class PendingLine final {
+public:
+	PendingLine(std::string encoded, std::size_t offset, std::size_t length, std::uint32_t tab,
+		std::uintptr_t requester, std::size_t cost) noexcept
+		: key(std::move(encoded)), textOffset(offset), units(length), tabSize(tab), repaintWindow(requester), bytes(cost) {}
+	//! The queue retains a requester token, never ownership of an editor.
+	//! Resolve it only after the result is visible and the lock is released.
+	void Repaint(const detail::SenpRuntimeHooks& hooks) const {
+		if (!repaintWindow) return;
+		if (const auto& notify = hooks.OnRepaint()) {
+			notify(repaintWindow);
+			return;
+		}
+		const auto window = cxx::WindowMessage::Sender(repaintWindow);
+		if (::IsWindow(window)) ::InvalidateRect(window, nullptr, FALSE);
+	}
+private:
+	friend class DecorationWorker;
 	//! "<generation>:<tabSize>:<UTF-8 line>"; the only copy of the line text,
 	//! re-decoded from `textOffset` when the worker builds the frame.
 	std::string key;
@@ -299,11 +317,16 @@ static_assert(2U * kMaximumKeyBytes + sizeof(PendingLine) <= kMaximumPendingByte
 
 //! The `(id, modulePath, moduleSha256)` triple that decides whether a host
 //! survives a management revision change.
-struct ExtensionIdentity final {
+class ExtensionIdentity final {
+public:
+	ExtensionIdentity(std::wstring extension, std::wstring path, std::wstring digest) noexcept
+		: id(std::move(extension)), modulePath(std::move(path)), moduleSha256(std::move(digest)) {}
+	[[nodiscard]] auto operator<=>(const ExtensionIdentity&) const = default;
+private:
+	friend class DecorationWorker;
 	std::wstring id;
 	std::wstring modulePath;
 	std::wstring moduleSha256;
-	[[nodiscard]] auto operator<=>(const ExtensionIdentity&) const = default;
 };
 
 //! Retired identities and the diagnostic each one surfaces.
@@ -318,67 +341,66 @@ constexpr auto kExtensionHostCrashWindow = std::chrono::minutes(5);
 constexpr std::size_t kExtensionHostCrashLimit = 3;
 using CrashMap = std::map<ExtensionIdentity, std::deque<std::chrono::steady_clock::time_point>>;
 
-struct LiveHost final {
+class LiveHost final {
+public:
+	LiveHost(ExtensionIdentity extension, std::unique_ptr<detail::ISenpExtensionHost> instance) noexcept
+		: identity(std::move(extension)), host(std::move(instance)) {}
+private:
+	friend class DecorationWorker;
 	ExtensionIdentity identity;
 	std::unique_ptr<detail::ISenpExtensionHost> host;
 };
 
-class CWin32SenpRuntimeService final : public ISenpRuntimeService {
+class DecorationWorker final : public std::enable_shared_from_this<DecorationWorker> {
 public:
-	explicit CWin32SenpRuntimeService(ISenpManagementService& management,
+	explicit DecorationWorker(ISenpManagementService& management,
 		detail::SenpRuntimeHooks hooks)
 		: m_management(management), m_hooks(std::move(hooks)) {}
-	~CWin32SenpRuntimeService() override { Stop(); }
 
-	[[nodiscard]] bool Start() override
+	[[nodiscard]] bool Start()
 	{
 		std::lock_guard lock(m_mutex);
-		if (m_snapshot.state == ERuntimeState::Ready || m_snapshot.state == ERuntimeState::ReadyWithDiagnostics) return true;
-		if (m_snapshot.state == ERuntimeState::Stopped) return false;
-		m_stop = false;
-		m_worker = std::thread([this] { WorkerMain(); });
-		m_snapshot.state = ERuntimeState::Ready;
-		++m_snapshot.revision;
+		if (m_stop) return false;
+		if (m_state == ERuntimeState::Ready || m_state == ERuntimeState::ReadyWithDiagnostics) return true;
+		try {
+			m_worker = platform::foundation::CNativeWorkerThread::Start<DecorationWorker, &DecorationWorker::WorkerMain>(this);
+		} catch (const std::exception&) {
+			StoppedLocked();
+			return false;
+		}
+		m_state = ERuntimeState::Ready;
+		++m_revision;
 		return true;
 	}
 
-	void Stop() noexcept override
+	void Stop() noexcept
 	{
-		try {
-			{
-				std::lock_guard lock(m_mutex);
-				if (m_snapshot.state == ERuntimeState::Stopped) return;
-				m_stop = true;
-			}
-			m_changed.notify_all();
-			if (m_worker.joinable()) m_worker.join();
+		bool onWorker;
+		{
 			std::lock_guard lock(m_mutex);
-			m_pending.clear();
-			m_pendingBytes = 0;
-			m_pendingKeys.clear();
-			InvalidateCacheLocked();
-			m_snapshot.activeHosts = 0;
-			m_snapshot.state = ERuntimeState::Stopped;
-			++m_snapshot.revision;
-		} catch (...) {
+			m_stop = true;
+			onWorker = m_workerId == std::this_thread::get_id();
 		}
+		m_changed.notify_all();
+		// A repaint callback can request shutdown. It cannot wait on itself
+		// or on another caller joining this worker.
+		if (onWorker) return;
+		std::lock_guard join(m_joinMutex);
+		if (m_worker.Started()) (void)m_worker.Join();
+		std::lock_guard lock(m_mutex);
+		StoppedLocked();
 	}
 
-	void NotifyExtensionsChanged() noexcept override
+	void NotifyExtensionsChanged() noexcept
 	{
-		try {
-			std::lock_guard lock(m_mutex);
-			++m_extensionSetGeneration;
-			InvalidateCacheLocked();
-			m_pending.clear();
-			m_pendingBytes = 0;
-			m_pendingKeys.clear();
-		} catch (...) {
-		}
+		std::lock_guard lock(m_mutex);
+		if (m_stop) return;
+		++m_extensionSetGeneration;
+		DiscardDecorationsLocked();
 	}
 
 	[[nodiscard]] std::optional<std::vector<IndentDecoration>> RequestIndentDecorations(
-		std::wstring_view line, std::uint32_t tabSize, std::uintptr_t repaintWindow) override
+		std::wstring_view line, std::uint32_t tabSize, std::uintptr_t repaintWindow)
 	{
 		if (line.size() > kMaximumLineUnits || tabSize == 0 || tabSize > 32) {
 			return std::vector<IndentDecoration>{};
@@ -399,7 +421,7 @@ public:
 		key.push_back(':');
 		const std::size_t textOffset = key.size();
 		key += utf8;
-		if (m_snapshot.state != ERuntimeState::Ready && m_snapshot.state != ERuntimeState::ReadyWithDiagnostics) {
+		if (m_stop || (m_state != ERuntimeState::Ready && m_state != ERuntimeState::ReadyWithDiagnostics)) {
 			return std::vector<IndentDecoration>{};
 		}
 		if (const auto found = m_cache.find(key); found != m_cache.end()) {
@@ -414,33 +436,44 @@ public:
 		if (m_pendingBytes + bytes > kMaximumPendingBytes) return std::vector<IndentDecoration>{};
 		m_pendingKeys.insert(key);
 		m_pendingBytes += bytes;
-		m_pending.push_back({ std::move(key), textOffset, line.size(), tabSize, repaintWindow, bytes });
+		m_pending.emplace_back(std::move(key), textOffset, line.size(), tabSize, repaintWindow, bytes);
 		m_changed.notify_one();
 		return std::nullopt;
 	}
 
-	[[nodiscard]] RuntimeSnapshot Snapshot() const override
+	[[nodiscard]] RuntimeSnapshot Snapshot()
 	{
 		std::lock_guard lock(m_mutex);
-		return m_snapshot;
+		return { m_state, m_revision, m_activeHosts, m_diagnostic };
 	}
 
 private:
-	void Repaint(std::uintptr_t repaintWindow) noexcept
+	// Invalidate both sides of the pending/cache invariant in one lock
+	// acquisition. Neither cancellation nor shutdown needs to allocate.
+	void DiscardDecorationsLocked() noexcept
 	{
-		if (repaintWindow == 0) return;
-		if (m_hooks.repaint) {
-			m_hooks.repaint(repaintWindow);
-			return;
-		}
-		const HWND repaint = reinterpret_cast<HWND>(repaintWindow);
-		if (::IsWindow(repaint)) ::InvalidateRect(repaint, nullptr, FALSE);
+		m_pending.clear();
+		m_pendingBytes = 0;
+		m_pendingKeys.clear();
+		InvalidateCacheLocked();
+	}
+
+	void StoppedLocked()
+	{
+		if (m_state == ERuntimeState::Stopped) return;
+		m_stop = true;
+		m_workerId = {};
+		m_retryPending = false;
+		DiscardDecorationsLocked();
+		m_activeHosts = 0;
+		m_state = ERuntimeState::Stopped;
+		++m_revision;
 	}
 
 	//! Drops every cached result. Called only when the effective host set or
 	//! the extension-set generation changed - never as an overflow policy,
 	//! where oldest-first eviction is the contract.
-	void InvalidateCacheLocked()
+	void InvalidateCacheLocked() noexcept
 	{
 		m_cache.clear();
 		m_cacheOrder.clear();
@@ -468,11 +501,11 @@ private:
 
 	void PublishHostSetLocked(std::size_t activeHosts, const RetiredHosts& retired)
 	{
-		m_snapshot.activeHosts = activeHosts;
-		m_snapshot.diagnostic = RetirementDiagnostic(retired);
-		m_snapshot.state = m_snapshot.diagnostic.empty()
+		m_activeHosts = activeHosts;
+		m_diagnostic = RetirementDiagnostic(retired);
+		m_state = m_diagnostic.empty()
 			? ERuntimeState::Ready : ERuntimeState::ReadyWithDiagnostics;
-		++m_snapshot.revision;
+		++m_revision;
 	}
 
 	//! The snapshot names the first retired identity's reason; no retired
@@ -487,7 +520,7 @@ private:
 	//! and the answer is how many remain inside it.
 	[[nodiscard]] std::size_t RecordCrash(CrashMap& crashes, const ExtensionIdentity& identity)
 	{
-		const auto now = m_hooks.clock ? m_hooks.clock() : std::chrono::steady_clock::now();
+		const auto now = m_hooks.Now();
 		auto& recent = crashes[identity];
 		while (!recent.empty() && now - recent.front() >= kExtensionHostCrashWindow) {
 			recent.pop_front();
@@ -548,7 +581,7 @@ private:
 			if (retired.contains(identity)
 				|| std::ranges::find(hosts, identity, &LiveHost::identity) != hosts.end()) continue;
 			auto host = factory();
-			if (host->Open(identity.modulePath, identity.moduleSha256)) {
+			if (host && host->Open(identity.modulePath, identity.moduleSha256)) {
 				hosts.push_back({ identity, std::move(host) });
 			} else if (RecordCrash(crashes, identity) >= kExtensionHostCrashLimit) {
 				retired.emplace(identity, CrashRetirementDiagnostic(identity));
@@ -562,7 +595,7 @@ private:
 		if (changed) InvalidateCacheLocked();
 		// Releasing a retirement changes no live host, but its diagnostic
 		// must still clear.
-		if (changed || diagnostic != m_snapshot.diagnostic) {
+		if (changed || diagnostic != m_diagnostic) {
 			PublishHostSetLocked(hosts.size(), retired);
 		}
 		if (retry) m_retryPending = true;
@@ -576,9 +609,9 @@ private:
 		const std::function<std::unique_ptr<detail::ISenpExtensionHost>()>& factory)
 	{
 		desired.clear();
-		for (const auto& extension : management.extensions) {
-			if (!extension.enabled || !extension.contributesIndentDecorations) continue;
-			desired.insert({ extension.id, extension.modulePath, extension.moduleSha256 });
+		for (const auto& extension : management.Extensions()) {
+			if (!extension.Enabled() || !extension.ContributesIndentDecorations()) continue;
+			desired.insert({ extension.Id(), extension.ModulePath(), extension.ModuleSha256() });
 		}
 		bool changed = false;
 		for (auto it = hosts.begin(); it != hosts.end();) {
@@ -634,23 +667,39 @@ private:
 		for (std::size_t index = 0; index < batch.size(); ++index) {
 			auto& decorations = results[index];
 			std::sort(decorations.begin(), decorations.end(), [](const auto& left, const auto& right) {
-				return std::tie(left.visualStart, left.depth, left.visualLength)
-					< std::tie(right.visualStart, right.depth, right.visualLength);
+				return left.Precedes(right);
 			});
 			{
 				std::lock_guard lock(m_mutex);
+				// A prior repaint in this batch may have revoked the owner.
+				if (m_stop) return;
 				m_pendingKeys.erase(batch[index].key);
 				StoreResultLocked(std::move(batch[index].key), std::move(decorations));
 			}
-			Repaint(batch[index].repaintWindow);
+			batch[index].Repaint(m_hooks);
 		}
 	}
 
-	void WorkerMain() noexcept
+	void WorkerMain()
 	{
+		// A callback may release the public service. The private queue and
+		// hosts must live through the callback and publish one final snapshot.
+		const auto keepAlive = shared_from_this();
+		struct Finish final {
+			DecorationWorker& worker;
+			~Finish()
+			{
+				std::lock_guard lock(worker.m_mutex);
+				worker.StoppedLocked();
+			}
+		} finish{ *this };
+		{
+			std::lock_guard lock(m_mutex);
+			m_workerId = std::this_thread::get_id();
+		}
 		const auto factory = [this]() -> std::unique_ptr<detail::ISenpExtensionHost> {
-			if (m_hooks.hostFactory) return m_hooks.hostFactory();
-			return std::make_unique<HostProcess>(m_hooks.hostExecutable);
+			if (const auto& createHost = m_hooks.Factory()) return createHost();
+			return std::make_unique<HostProcess>(m_hooks.Executable());
 		};
 		std::vector<LiveHost> hosts;
 		RetiredHosts retired;
@@ -688,6 +737,7 @@ private:
 				std::lock_guard lock(m_mutex);
 				// NotifyExtensionsChanged may have emptied the queue while
 				// the reconcile ran.
+				if (m_stop) break;
 				if (m_pending.empty()) continue;
 				// Front tabSize only, FIFO (R2): other tabSizes wait for the
 				// next pass instead of widening this frame.
@@ -708,7 +758,12 @@ private:
 		}
 	}
 
-	struct CacheEntry final {
+	class CacheEntry final {
+	public:
+		CacheEntry(std::list<std::string>::iterator position, std::vector<IndentDecoration> slots, std::size_t cost) noexcept
+			: order(position), decorations(std::move(slots)), bytes(cost) {}
+	private:
+		friend class DecorationWorker;
 		std::list<std::string>::iterator order;
 		std::vector<IndentDecoration> decorations;
 		std::size_t bytes = 0;
@@ -716,9 +771,11 @@ private:
 
 	ISenpManagementService& m_management;
 	const detail::SenpRuntimeHooks m_hooks;
-	mutable std::mutex m_mutex;
+	std::mutex m_mutex;
 	std::condition_variable m_changed;
-	std::thread m_worker;
+	std::mutex m_joinMutex;
+	std::thread::id m_workerId;
+	platform::foundation::CNativeWorkerThread m_worker;
 	bool m_stop = false;
 	//! Wakes the worker so a crashed-but-restartable identity is reopened at
 	//! this boundary. Set by FailHost and by an OpenMissingHosts pass whose
@@ -733,7 +790,33 @@ private:
 	std::unordered_map<std::string, CacheEntry> m_cache;
 	std::size_t m_cacheBytes = 0;
 	std::uint64_t m_extensionSetGeneration = 0;
-	RuntimeSnapshot m_snapshot;
+	// The worker owns all four fields under m_mutex. Snapshot publishes one
+	// immutable observation without exposing a writable copy of the state.
+	ERuntimeState m_state{ ERuntimeState::Created };
+	std::uint64_t m_revision{};
+	std::size_t m_activeHosts{};
+	std::wstring m_diagnostic;
+};
+
+// The public service owns shutdown. The running callback retains only the
+// private state, so a last-owner release in a hook cannot invalidate its stack.
+class CWin32SenpRuntimeService final : public ISenpRuntimeService {
+public:
+	CWin32SenpRuntimeService(ISenpManagementService& management, detail::SenpRuntimeHooks hooks)
+		: m_worker(std::make_shared<DecorationWorker>(management, std::move(hooks))) {}
+	~CWin32SenpRuntimeService() override { Stop(); }
+	bool Start() override { return m_worker->Start(); }
+	void Stop() noexcept override { m_worker->Stop(); }
+	void NotifyExtensionsChanged() noexcept override { m_worker->NotifyExtensionsChanged(); }
+	std::optional<std::vector<IndentDecoration>> RequestIndentDecorations(
+		std::wstring_view line, std::uint32_t tabSize, std::uintptr_t repaintWindow) override
+	{
+		return m_worker->RequestIndentDecorations(line, tabSize, repaintWindow);
+	}
+	RuntimeSnapshot Snapshot() const override { return m_worker->Snapshot(); }
+
+private:
+	const std::shared_ptr<DecorationWorker> m_worker;
 };
 
 } // namespace
@@ -743,7 +826,7 @@ namespace detail {
 bool AcceptExtensionHello(std::string_view response)
 {
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(response);
-	const auto* root = parsed.Succeeded() ? std::get_if<JsoncValue::Object>(&parsed.value->Value()) : nullptr;
+	const auto* root = parsed.Succeeded() ? std::get_if<JsoncValue::Object>(&parsed.Document()->Value()) : nullptr;
 	if (root == nullptr || root->size() != 3) return false;
 	const auto type = root->find(L"type");
 	const auto protocol = root->find(L"protocol");
@@ -759,7 +842,7 @@ EDecorateResult ClassifyDecorationReply(std::string_view response, std::uint32_t
 	std::vector<std::pair<std::uint32_t, IndentDecoration>>& slots)
 {
 	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(response);
-	const auto* root = parsed.Succeeded() ? std::get_if<JsoncValue::Object>(&parsed.value->Value()) : nullptr;
+	const auto* root = parsed.Succeeded() ? std::get_if<JsoncValue::Object>(&parsed.Document()->Value()) : nullptr;
 	if (root == nullptr) return EDecorateResult::Failed;
 	const auto type = root->find(L"type");
 	const auto* typeText = type == root->end() ? nullptr : std::get_if<std::wstring>(&type->second.Value());
@@ -804,12 +887,6 @@ EDecorateResult ClassifyDecorationReply(std::string_view response, std::uint32_t
 				static_cast<std::uint32_t>(*length), static_cast<std::uint32_t>(*depth) } });
 	}
 	return EDecorateResult::Succeeded;
-}
-
-bool ParseDecorationSlots(std::string_view response, std::uint32_t lineCount,
-	std::vector<std::pair<std::uint32_t, IndentDecoration>>& slots)
-{
-	return ClassifyDecorationReply(response, lineCount, slots) == EDecorateResult::Succeeded;
 }
 
 } // namespace detail

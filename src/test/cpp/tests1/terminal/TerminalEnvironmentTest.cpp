@@ -38,24 +38,52 @@ const std::wstring* FindBlockEntry( const std::vector<std::wstring>& entries, st
 	return nullptr;
 }
 
+TEST(TerminalEnvironment, PreparingOneChildPreservesTheOriginalProfile)
+{
+	TerminalLaunchOptions profile{ L"shell.exe", { L"-NoLogo" }, {}, { 0, 40 } };
+	profile.OverrideEnvironment({ L"SCOPE", L"profile" });
+	auto child = profile;
+	child.PrepareContext(L"C:\\project");
+	child.SetCommand(L"runner.exe", { L"--file", L"input" });
+	child.AppendEnvironment({ { L"UNSET", std::nullopt } });
+	child.PrependChildPath(L"C:\\tools");
+
+	EXPECT_EQ(L"shell.exe", profile.ExecutablePath());
+	EXPECT_EQ((std::vector<std::wstring>{ L"-NoLogo" }), profile.Arguments());
+	EXPECT_TRUE(profile.WorkingDirectory().empty());
+	EXPECT_EQ(0, profile.InitialSize().Columns());
+	EXPECT_EQ(1u, profile.EnvironmentOverrides().size());
+	EXPECT_TRUE(profile.PrependPathDirectories().empty());
+	EXPECT_EQ(L"runner.exe", child.ExecutablePath());
+	EXPECT_EQ((std::vector<std::wstring>{ L"--file", L"input" }), child.Arguments());
+	EXPECT_EQ(L"C:\\project", child.WorkingDirectory());
+	EXPECT_EQ(1, child.InitialSize().Columns());
+	EXPECT_EQ(40, child.InitialSize().Rows());
+	ASSERT_EQ(2u, child.EnvironmentOverrides().size());
+	EXPECT_EQ(L"SCOPE", child.EnvironmentOverrides()[0].Name());
+	EXPECT_EQ(L"UNSET", child.EnvironmentOverrides()[1].Name());
+	EXPECT_FALSE(child.EnvironmentOverrides()[1].Value());
+	EXPECT_EQ((std::vector<std::wstring>{ L"C:\\tools" }), child.PrependPathDirectories());
+}
+
 TEST(TerminalEnvironment, AppliesOverridesAndScopedPathWithoutMutatingInputs)
 {
 	const std::vector<std::wstring> inherited{
 		L"NO_COLOR=1", L"PATH=C:\\Windows\\System32", L"TERM=dumb", L"UNCHANGED=value"
 	};
 	TerminalLaunchOptions options;
-	options.environmentOverrides = {
+	options.ReplaceEnvironment({
 		{ L"SAKURA_HARNESS_PIPE", L"\\\\.\\pipe\\sakura-harness-test" },
 		{ L"UNCHANGED", std::nullopt },
-	};
-	options.prependPathDirectories = { L"C:\\Program Files\\Sakura Editor\\terminal-tools" };
+	});
+	options.PrependChildPath(L"C:\\Program Files\\Sakura Editor\\terminal-tools");
 
 	const auto result = BuildTerminalEnvironmentBlock(options, inherited);
 	ASSERT_TRUE(result.Succeeded());
-	ASSERT_GE(result.block.size(), 2U);
-	EXPECT_EQ(L'\0', result.block[result.block.size() - 1]);
-	EXPECT_EQ(L'\0', result.block[result.block.size() - 2]);
-	const auto entries = DecodeBlock(result.block);
+	ASSERT_GE(result.Block().size(), 2U);
+	EXPECT_EQ(L'\0', result.Block()[result.Block().size() - 1]);
+	EXPECT_EQ(L'\0', result.Block()[result.Block().size() - 2]);
+	const auto entries = DecodeBlock(result.Block());
 	EXPECT_EQ(nullptr, FindBlockEntry(entries, L"NO_COLOR"));
 	EXPECT_EQ(nullptr, FindBlockEntry(entries, L"UNCHANGED"));
 	ASSERT_NE(nullptr, FindBlockEntry(entries, L"PATH"));
@@ -70,11 +98,11 @@ TEST(TerminalEnvironment, AppliesOverridesAndScopedPathWithoutMutatingInputs)
 TEST(TerminalEnvironment, RejectsDuplicateCaseInsensitiveOverrides)
 {
 	TerminalLaunchOptions options;
-	options.environmentOverrides = { { L"TOKEN", L"one" }, { L"token", L"two" } };
+	options.ReplaceEnvironment({ { L"TOKEN", L"one" }, { L"token", L"two" } });
 	const auto result = BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{});
 	EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidOverride, result.status);
-	EXPECT_TRUE(result.block.empty());
-	options.environmentOverrides = { { L"\u00c4_VAR", L"one" }, { L"\u00e4_var", L"two" } };
+	EXPECT_TRUE(result.Block().empty());
+	options.ReplaceEnvironment({ { L"\u00c4_VAR", L"one" }, { L"\u00e4_var", L"two" } });
 	EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidOverride,
 		BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{}).status);
 }
@@ -85,11 +113,11 @@ TEST(TerminalEnvironment, ChildOverlayReplacesInheritedUnicodeNamesAndSortsByKey
 		L"\u00c4_VAR=parent", L"\u00e4_var=duplicate", L"BUILD0=keep", L"BUILD=old"
 	};
 	TerminalLaunchOptions options;
-	options.environmentOverrides = { { L"\u00e4_var", L"child=value" }, { L"Build", L"" } };
+	options.ReplaceEnvironment({ { L"\u00e4_var", L"child=value" }, { L"Build", L"" } });
 
 	const auto result = BuildTerminalEnvironmentBlock(options, inherited);
 	ASSERT_TRUE(result.Succeeded());
-	const auto entries = DecodeBlock(result.block);
+	const auto entries = DecodeBlock(result.Block());
 	ASSERT_GE(entries.size(), 2U);
 	EXPECT_EQ(L"Build=", entries[0]);
 	EXPECT_EQ(L"BUILD0=keep", entries[1]);
@@ -102,13 +130,12 @@ TEST(TerminalEnvironment, ChildOverlayReplacesInheritedUnicodeNamesAndSortsByKey
 
 TEST(TerminalEnvironment, RejectsRelativeOrDelimitedPathDirectories)
 {
-	TerminalLaunchOptions options;
-	options.prependPathDirectories = { L"relative\\tools" };
-	EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidPathDirectory,
-		BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{}).status);
-	options.prependPathDirectories = { L"C:\\trusted;C:\\other" };
-	EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidPathDirectory,
-		BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{}).status);
+	for( const auto* directory : { L"relative\\tools", L"C:\\trusted;C:\\other" } ) {
+		TerminalLaunchOptions options;
+		options.PrependChildPath(directory);
+		EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidPathDirectory,
+			BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{}).status);
+	}
 }
 
 TEST(TerminalEnvironment, PrependsTrustedDirectoryExactlyOnce)
@@ -117,14 +144,12 @@ TEST(TerminalEnvironment, PrependsTrustedDirectoryExactlyOnce)
 		L"PATH=C:\\Program Files\\Sakura Editor\\terminal-tools\\;C:\\Windows\\System32"
 	};
 	TerminalLaunchOptions options;
-	options.prependPathDirectories = {
-		L"c:\\program files\\sakura editor\\terminal-tools",
-		L"C:\\Program Files\\Sakura Editor\\terminal-tools\\",
-	};
+	options.PrependChildPath(L"c:\\program files\\sakura editor\\terminal-tools");
+	options.PrependChildPath(L"C:\\Program Files\\Sakura Editor\\terminal-tools\\");
 
 	const auto result = BuildTerminalEnvironmentBlock(options, inherited);
 	ASSERT_TRUE(result.Succeeded());
-	const auto entries = DecodeBlock(result.block);
+	const auto entries = DecodeBlock(result.Block());
 	ASSERT_NE(nullptr, FindBlockEntry(entries, L"PATH"));
 	EXPECT_EQ(inherited.front(), *FindBlockEntry(entries, L"PATH"));
 }
@@ -137,7 +162,7 @@ TEST(TerminalEnvironment, RejectsOversizedEnvironmentBeforeCreateProcess)
 	}
 	const auto result = BuildTerminalEnvironmentBlock(TerminalLaunchOptions{}, inherited);
 	EXPECT_EQ(TerminalEnvironmentBuildStatus::TooLarge, result.status);
-	EXPECT_TRUE(result.block.empty());
+	EXPECT_TRUE(result.Block().empty());
 }
 
 } // namespace

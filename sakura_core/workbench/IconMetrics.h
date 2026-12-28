@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <tuple>
 
 namespace workbench::icons {
 
@@ -14,22 +15,37 @@ namespace workbench::icons {
 constexpr int kActivityIconDip = 20;
 constexpr int kStatusIconDip = 16;
 constexpr int kLineStrokeDip = 1;
-constexpr int kStatusIconLeadingInsetDip = 4;
-constexpr int kStatusIconTextGapDip = 4;
 constexpr int kStatusItemInsetDip = 4;
 constexpr int kStatusItemAdjacentGapDip = 8;
 constexpr int kNativeStatusPartChromeDip = 0;
 static_assert(kStatusItemAdjacentGapDip == 2 * kStatusItemInsetDip);
 
 struct IconRect {
-	int left = 0;
-	int top = 0;
-	int right = 0;
-	int bottom = 0;
+	constexpr IconRect() noexcept : IconRect(0, 0, 0, 0) {}
+	constexpr IconRect(int x1, int y1, int x2, int y2) noexcept
+		: left(x1), top(y1), right(x2), bottom(y2) {}
+
+	const int left;
+	const int top;
+	const int right;
+	const int bottom;
 
 	[[nodiscard]] constexpr int Width() const noexcept { return right - left; }
 	[[nodiscard]] constexpr int Height() const noexcept { return bottom - top; }
-	[[nodiscard]] constexpr bool operator==(const IconRect&) const noexcept = default;
+	[[nodiscard]] constexpr bool operator==(const IconRect& other) const noexcept
+	{
+		return std::tie(left, top, right, bottom) == std::tie(other.left, other.top, other.right, other.bottom);
+	}
+
+	//! A square never exceeds either edge of its host. The same rounding
+	//! convention applies to glyph placement and the SVG viewport.
+	[[nodiscard]] constexpr IconRect CenteredSquare(int maximumSide) const noexcept
+	{
+		const int side = std::max(0, std::min({ maximumSide, Width(), Height() }));
+		const int x = left + (Width() - side) / 2;
+		const int y = top + (Height() - side) / 2;
+		return { x, y, x + side, y + side };
+	}
 };
 
 [[nodiscard]] constexpr int ScaleDip(int dip, unsigned int dpi) noexcept
@@ -41,11 +57,6 @@ struct IconRect {
 [[nodiscard]] constexpr int LineStrokePixels(unsigned int dpi) noexcept
 {
 	return std::max(1, ScaleDip(kLineStrokeDip, dpi));
-}
-
-[[nodiscard]] constexpr int StatusTextInsetPixels(unsigned int dpi) noexcept
-{
-	return ScaleDip(kStatusIconLeadingInsetDip + kStatusIconDip + kStatusIconTextGapDip, dpi);
 }
 
 [[nodiscard]] constexpr int StatusItemHorizontalPaddingPixels(unsigned int dpi) noexcept
@@ -68,19 +79,7 @@ struct IconRect {
 //! Centers an icon's optical square inside a caller-owned physical-pixel rectangle.
 [[nodiscard]] constexpr IconRect CenteredIconBounds(IconRect bounds, int iconDip, unsigned int dpi) noexcept
 {
-	const int side = std::min({ ScaleDip(iconDip, dpi), std::max(0, bounds.Width()), std::max(0, bounds.Height()) });
-	const int left = bounds.left + (bounds.Width() - side) / 2;
-	const int top = bounds.top + (bounds.Height() - side) / 2;
-	return { left, top, left + side, top + side };
-}
-
-//! Places a status icon before its label while preserving the label's established hit rectangle.
-[[nodiscard]] constexpr IconRect LeadingStatusIconBounds(IconRect bounds, unsigned int dpi) noexcept
-{
-	const int side = std::min(ScaleDip(kStatusIconDip, dpi), std::max(0, bounds.Height()));
-	const int left = std::min(bounds.right, bounds.left + ScaleDip(kStatusIconLeadingInsetDip, dpi));
-	const int top = bounds.top + (bounds.Height() - side) / 2;
-	return { left, top, std::min(bounds.right, left + side), top + side };
+	return bounds.CenteredSquare(ScaleDip(iconDip, dpi));
 }
 
 } // namespace workbench::icons

@@ -24,8 +24,6 @@ public:
 
 private:
 	[[nodiscard]] std::optional<platform::storage::StorageAddress> Address() const noexcept;
-	[[nodiscard]] bool IsExpectedProfile(
-		const platform::controlipc::EditorControlStorageCacheCoordinates& coordinates) const noexcept;
 
 	platform::controlipc::CEditorControlPlatformRuntime& m_runtime;
 	const std::string m_canonicalProfileId;

@@ -1,15 +1,20 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "workbench/editor/SenpReadonlyDocumentHost.h"
+#include "workbench/editor/SenpEditorSurfaceSwitcher.h"
+#include "cxx/ResourceHolder.hpp"
 #include "markdown/CMarkdownPreviewWnd.h"
 #include "theme/CThemeService.h"
 #include "CSelectLang.h"
 #include <CommCtrl.h>
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace workbench::editor {
+using cxx::WindowMessage;
 namespace {
 constexpr UINT kSectionControl = 1;
 std::wstring Localized(UINT id, const wchar_t* fallback)
@@ -19,8 +24,8 @@ std::wstring Localized(UINT id, const wchar_t* fallback)
 }
 bool SameOwner(const SenpReadonlyScope& document, const senp::TextResourceScope& resource)
 {
-	return resource.extensionId == document.extensionId && resource.ownerGeneration == document.ownerGeneration
-		&& resource.workspaceRevision == document.workspaceRevision && resource.accountGeneration == document.accountGeneration;
+	return resource.ExtensionId() == document.ExtensionId() && resource.OwnerGeneration() == document.OwnerGeneration()
+		&& resource.WorkspaceRevision() == document.WorkspaceRevision() && resource.AccountGeneration() == document.AccountGeneration();
 }
 std::wstring Notice(SenpDocumentHostState state, SenpDocumentState model)
 {
@@ -54,24 +59,33 @@ class SenpReadonlyDocumentHost::Impl {
 		SenpDocumentPageKind kind{ SenpDocumentPageKind::Structured };
 		std::wstring label;
 		SenpStructuredSectionRange sections;
-		std::unique_ptr<SenpReadonlyDocumentView> structured;
+		std::shared_ptr<SenpReadonlyDocumentView> structured;
 		std::shared_ptr<TextBody> text;
 	public:
 		Page() = default;
-		HWND Window() const noexcept { return structured ? structured->Window() : text && text->view ? text->view->Window() : nullptr; }
-		HWND Focus() const noexcept { return structured ? structured->FocusWindow() : text && text->view ? text->view->FocusWindow() : nullptr; }
+		[[nodiscard]] BorrowedEditorSurface Borrow() const noexcept {
+			if (structured) return { structured->Window(), structured->FocusWindow() };
+			if (text && text->view) return { text->view->Window(), text->view->FocusWindow() };
+			return { nullptr, nullptr };
+		}
+		[[nodiscard]] WindowMessage::Handle Window() const noexcept { return Borrow().Window(); }
 	};
 	SenpReadonlyDocument& model;
 	rendering::FrameSurfaceId firstSurfaceId;
 	const ISenpReadonlyTextResources* resources;
 	SenpTextResourceView::CopySink copy;
-	HWND root{}, selector{}, label{}, notice{};
+	// The native parent destroys these child controls. WM_NCDESTROY also
+	// relinquishes our root if an outer window initiates the teardown.
+	cxx::ResourceHolder<&::DestroyWindow> root;
+	WindowMessage::Handle selector{}, label{}, notice{};
 	SenpDocumentHostState state{ SenpDocumentHostState::Unavailable };
 	std::vector<Page> pages;
 	std::optional<std::size_t> active;
 	std::optional<std::uint64_t> generation;
 	std::optional<SenpDocumentTextRead> inFlight;
 	std::uint64_t nextTicket{};
+	bool refreshing{};
+	bool clearingPages{};
 	theme::ThemePalette palette{ theme::CThemeService::PaletteFor(theme::ThemeMode::Dark) };
 	theme::CThemeFont chromeFont;
 	LOGFONT editorFont{};
@@ -86,17 +100,25 @@ class SenpReadonlyDocumentHost::Impl {
 	private:
 	Page* Current() noexcept { return active && *active < pages.size() ? &pages[*active] : nullptr; }
 	void ClearPages() noexcept {
+		if (clearingPages) return;
+		clearingPages = true;
 		active.reset(); inFlight.reset();
-		for (auto& page : pages) {
+		// DestroyWindow can synchronously return focus to the host. A command
+		// during teardown must neither delete the closing view under its window
+		// procedure nor create another copy of the next document generation.
+		auto retiring = std::exchange(pages, {});
+		for (auto& page : retiring) {
 			if (page.structured) page.structured->Close();
 			if (page.text && page.text->view) page.text->view->Close();
 		}
-		pages.clear();
+		retiring.clear();
 		if (selector) ::SendMessageW(selector, CB_RESETCONTENT, 0, 0);
+		clearingPages = false;
 	}
 	void Close() noexcept {
+		if (state == SenpDocumentHostState::Closed) return;
 		state = SenpDocumentHostState::Closed; ClearPages();
-		if (root) { auto window = root; root = nullptr; ::DestroyWindow(window); }
+		root.reset(nullptr);
 		selector = label = notice = nullptr; copy = {};
 	}
 	void LayoutChildren(bool repaint = true) {
@@ -126,14 +148,16 @@ class SenpReadonlyDocumentHost::Impl {
 		::RedrawWindow(root, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
 	}
 	SenpDocumentHostState Terminal(SenpDocumentHostState result) {
-		ClearPages(); state = result;
+		ClearPages();
+		if (state == SenpDocumentHostState::Closed) return state;
+		state = result;
 		if (notice) { const auto text = Notice(state, model.State()); ::SetWindowTextW(notice, text.c_str()); }
 		LayoutChildren(); return state;
 	}
 	bool Authorized() const {
-		for (const auto& page : pages)
-			if (page.text && (!resources || !resources->IsCurrent(page.text->scope, page.text->handle))) return false;
-		return true;
+		return std::ranges::all_of(pages, [&](const auto& page) {
+			return !page.text || (resources && resources->IsCurrent(page.text->scope, page.text->handle));
+		});
 	}
 	bool Select(std::size_t index, bool focus) {
 		if (state != SenpDocumentHostState::Ready || generation != model.Generation() || model.State() != SenpDocumentState::Ready
@@ -146,31 +170,47 @@ class SenpReadonlyDocumentHost::Impl {
 				if (!page.text->view->Create(root)) { Terminal(SenpDocumentHostState::Failed); return false; }
 				page.text->view->SetStyle(palette, dpi);
 			} else {
-				page.structured = std::make_unique<SenpReadonlyDocumentView>(model, firstSurfaceId + index, page.sections);
+				page.structured = std::make_shared<SenpReadonlyDocumentView>(model, firstSurfaceId + index, page.sections);
 				page.structured->SetCopySink(copy);
 				if (!page.structured->Create(root)) { Terminal(SenpDocumentHostState::Failed); return false; }
 				page.structured->SetStyle(palette, editorFont, dpi);
 			}
 			if (!page.Window()) { Terminal(SenpDocumentHostState::Failed); return false; }
 		}
-		if (auto* previous = Current(); previous && previous->Window() != page.Window()) ::ShowWindow(previous->Window(), SW_HIDE);
-		active = index; ::SendMessageW(selector, CB_SETCURSEL, index, 0);
+		// Do not retain a reference into pages across native callbacks. They
+		// may close the host or replace the document before focus is handed off.
+		const auto target = page.Borrow();
+		const auto isCurrent = [&]() noexcept {
+			return state == SenpDocumentHostState::Ready && generation == model.Generation()
+				&& index < pages.size() && pages[index].Window() == target.Window() && target.BelongsTo(root);
+		};
+		if (const auto* previous = Current(); previous && previous->Window() != target.Window()) ::ShowWindow(previous->Window(), SW_HIDE);
+		if (!isCurrent()) return false;
+		const auto selected = [&]() noexcept { return isCurrent() && active == index; };
+		active = index;
+		::SendMessageW(selector, CB_SETCURSEL, index, 0);
+		if (!selected()) return false;
 		// Publish one frame after the page is shown. Repainting inside the layout
 		// pass would first present the vacated host with no page, then the page.
 		LayoutChildren(false);
-		if (state != SenpDocumentHostState::Ready) return false;
-		::ShowWindow(page.Window(), SW_SHOWNA);
+		if (!selected()) return false;
+		::ShowWindow(target.Window(), SW_SHOWNA);
+		if (!selected()) return false;
 		Repaint();
-		if (focus) ::SetFocus(page.Focus());
-		return true;
+		if (!selected()) return false;
+		if (focus && target.Contains(target.Focus())) ::SetFocus(target.Focus());
+		return selected();
 	}
 	SenpDocumentHostState Sync() {
 		if (!root || state == SenpDocumentHostState::Closed) return state;
+		if (clearingPages) return SenpDocumentHostState::Unavailable;
 		if (generation == model.Generation()) {
 			if (state == SenpDocumentHostState::Ready && !Authorized()) return Terminal(SenpDocumentHostState::Denied);
 			return state;
 		}
-		ClearPages(); generation = model.Generation();
+		ClearPages();
+		if (!root || state == SenpDocumentHostState::Closed) return state;
+		generation = model.Generation();
 		if (model.State() != SenpDocumentState::Ready) return Terminal(SenpDocumentHostState::Unavailable);
 		const auto document = model.Content();
 		if (!document || !senp::effect::ValidateDocument(*document)) return Terminal(SenpDocumentHostState::Failed);
@@ -201,7 +241,7 @@ class SenpReadonlyDocumentHost::Impl {
 			auto& page = pages[index]; std::size_t count = 0, ordinal = 0;
 			for (std::size_t other = 0; other < pages.size(); ++other) if (pages[other].kind == page.kind) { ++count; if (other <= index) ++ordinal; }
 			if (count > 1) page.label += L" " + std::to_wstring(ordinal);
-			if (::SendMessageW(selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(page.label.c_str())) < 0)
+			if (::SendMessageW(selector, CB_ADDSTRING, 0, WindowMessage::ToLong(page.label.c_str())) < 0)
 				return Terminal(SenpDocumentHostState::Failed);
 		}
 		state = SenpDocumentHostState::Ready;
@@ -213,10 +253,10 @@ class SenpReadonlyDocumentHost::Impl {
 	}
 	void Style() {
 		if (!chromeFont.Recreate(theme::ThemeFontKind::Chrome, dpi)) { Close(); return; }
-		for (auto window : { selector, label, notice }) if (window) ::SendMessageW(window, WM_SETFONT, reinterpret_cast<WPARAM>(chromeFont.Get()), FALSE);
+		for (auto window : { selector, label, notice }) if (window) ::SendMessageW(window, WM_SETFONT, WindowMessage::ToWord(chromeFont.Get()), FALSE);
 		if (selector) {
 			::SendMessageW(selector, CB_SETITEMHEIGHT, 0, ::MulDiv(24, dpi, 96));
-			::SendMessageW(selector, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), ::MulDiv(24, dpi, 96));
+			::SendMessageW(selector, CB_SETITEMHEIGHT, WindowMessage::ToWord(-1), ::MulDiv(24, dpi, 96));
 		}
 		for (auto& page : pages) {
 			if (page.structured) page.structured->SetStyle(palette, editorFont, dpi);
@@ -227,9 +267,9 @@ class SenpReadonlyDocumentHost::Impl {
 	void Draw(const DRAWITEMSTRUCT& item) const {
 		if (item.CtlID != kSectionControl) return;
 		const bool selected = (item.itemState & ODS_SELECTED) != 0;
-		::SetDCBrushColor(item.hDC, (selected ? palette.accent : palette.inputBackground).ToColorRef());
+		::SetDCBrushColor(item.hDC, (selected ? palette.Color(theme::ColorRole::Accent) : palette.Color(theme::ColorRole::InputBackground)).ToColorRef());
 		::FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
-		::SetTextColor(item.hDC, (selected ? palette.highlightText : palette.primaryText).ToColorRef());
+		::SetTextColor(item.hDC, (selected ? palette.Color(theme::ColorRole::HighlightText) : palette.Color(theme::ColorRole::PrimaryText)).ToColorRef());
 		::SetBkMode(item.hDC, TRANSPARENT);
 		const auto previous = ::SelectObject(item.hDC, chromeFont.Get());
 		RECT text = item.rcItem; text.left += ::MulDiv(6, dpi, 96);
@@ -238,39 +278,52 @@ class SenpReadonlyDocumentHost::Impl {
 		if ((item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) ::DrawFocusRect(item.hDC, &item.rcItem);
 		::SelectObject(item.hDC, previous);
 	}
-	static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR context) {
+	static LRESULT CALLBACK Procedure(WindowMessage::Handle window, UINT message, WindowMessage::Word wParam, WindowMessage::Long lParam, UINT_PTR, DWORD_PTR context) {
 		auto& self = *reinterpret_cast<Impl*>(context);
 		try {
 			switch (message) {
 			case WM_SIZE: self.LayoutChildren(); return 0;
-			case WM_SETFOCUS: if (auto* page = self.CommandPage()) ::SetFocus(page->Focus()); return 0;
+			case WM_SETFOCUS:
+				if (auto* page = self.CommandPage()) {
+					const auto target = page->Borrow();
+					if (target.BelongsTo(window) && target.Contains(target.Focus())) ::SetFocus(target.Focus());
+				}
+				return 0;
 			case WM_COMMAND:
-				if (reinterpret_cast<HWND>(lParam) == self.selector && HIWORD(wParam) == CBN_SELCHANGE) {
+				if (self.selector && WindowMessage::Sender(lParam) == self.selector && HIWORD(wParam) == CBN_SELCHANGE) {
 					const auto index = ::SendMessageW(self.selector, CB_GETCURSEL, 0, 0);
 					if (index >= 0) (void)self.Select(static_cast<std::size_t>(index), false);
 					return 0;
 				}
 				break;
 			case WM_MEASUREITEM:
-				if (wParam == kSectionControl) { reinterpret_cast<MEASUREITEMSTRUCT*>(lParam)->itemHeight = ::MulDiv(24, self.dpi, 96); return TRUE; }
+				if (lParam && wParam == kSectionControl) { reinterpret_cast<MEASUREITEMSTRUCT*>(lParam)->itemHeight = ::MulDiv(24, self.dpi, 96); return TRUE; }
 				break;
-			case WM_DRAWITEM: self.Draw(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)); return TRUE;
+			case WM_DRAWITEM:
+				if (const auto item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+					item && self.selector && item->hwndItem == self.selector) {
+					self.Draw(*item);
+					return TRUE;
+				}
+				break;
 			case WM_CTLCOLORLISTBOX: case WM_CTLCOLORSTATIC: {
-				const auto background = (message == WM_CTLCOLORLISTBOX ? self.palette.inputBackground : self.palette.canvas).ToColorRef();
-				::SetTextColor(reinterpret_cast<HDC>(wParam), self.palette.primaryText.ToColorRef());
+				const auto background = (message == WM_CTLCOLORLISTBOX ? self.palette.Color(theme::ColorRole::InputBackground) : self.palette.Color(theme::ColorRole::Canvas)).ToColorRef();
+				::SetTextColor(reinterpret_cast<HDC>(wParam), self.palette.Color(theme::ColorRole::PrimaryText).ToColorRef());
 				::SetBkColor(reinterpret_cast<HDC>(wParam), background); ::SetDCBrushColor(reinterpret_cast<HDC>(wParam), background);
 				return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
 			}
 			case WM_ERASEBKGND: {
-				RECT bounds{}; ::GetClientRect(window, &bounds); ::SetDCBrushColor(reinterpret_cast<HDC>(wParam), self.palette.canvas.ToColorRef());
+				RECT bounds{}; ::GetClientRect(window, &bounds); ::SetDCBrushColor(reinterpret_cast<HDC>(wParam), self.palette.Color(theme::ColorRole::Canvas).ToColorRef());
 				::FillRect(reinterpret_cast<HDC>(wParam), &bounds, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH))); return 1;
 			}
 			case WM_PAINT: {
-				PAINTSTRUCT paint{}; const auto dc = ::BeginPaint(window, &paint); ::SetDCBrushColor(dc, self.palette.canvas.ToColorRef());
+				PAINTSTRUCT paint{}; const auto dc = ::BeginPaint(window, &paint); ::SetDCBrushColor(dc, self.palette.Color(theme::ColorRole::Canvas).ToColorRef());
 				::FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH))); ::EndPaint(window, &paint); return 0;
 			}
 			case WM_NCDESTROY:
-				self.root = self.selector = self.label = self.notice = nullptr; self.state = SenpDocumentHostState::Closed;
+				(void)self.root.release();
+				self.selector = self.label = self.notice = nullptr;
+				self.state = SenpDocumentHostState::Closed;
 				self.ClearPages(); self.copy = {}; ::RemoveWindowSubclass(window, Procedure, 1); break;
 			default: break;
 			}
@@ -283,7 +336,7 @@ SenpReadonlyDocumentHost::SenpReadonlyDocumentHost(SenpReadonlyDocument& model, 
 	const ISenpReadonlyTextResources* resources, SenpTextResourceView::CopySink copy)
 	: m_impl(std::make_unique<Impl>(model, id, resources, std::move(copy))) {}
 SenpReadonlyDocumentHost::~SenpReadonlyDocumentHost() { m_impl->Close(); }
-bool SenpReadonlyDocumentHost::Create(HWND parent) {
+bool SenpReadonlyDocumentHost::Create(WindowMessage::Handle parent) {
 	auto& self = *m_impl;
 	if (self.root || self.state == SenpDocumentHostState::Closed || !::IsWindow(parent)) return false;
 	try {
@@ -307,37 +360,62 @@ void SenpReadonlyDocumentHost::SetStyle(const theme::ThemePalette& palette, cons
 void SenpReadonlyDocumentHost::RefreshStrings() noexcept
 {
 	auto& self = *m_impl;
-	if (!self.root || self.state == SenpDocumentHostState::Closed) return;
-	try {
+	if (!self.root || self.state == SenpDocumentHostState::Closed || self.refreshing) return;
+	self.refreshing = true;
+	const auto generation = self.generation;
+	const auto count = self.pages.size();
+	const auto current = [&]() noexcept {
+		return self.root && self.state != SenpDocumentHostState::Closed
+			&& self.generation == generation && self.pages.size() == count;
+	};
+	const bool refreshed = platform::foundation::CallbackBoundary::Invoke([&] {
 		const auto sectionLabel = Localized(STR_WORKBENCH_DOCUMENT_SECTION, L"&Section");
-		::SetWindowTextW(self.label, sectionLabel.c_str());
 		const auto active = self.active;
-		::SendMessageW(self.selector, CB_RESETCONTENT, 0, 0);
 		std::size_t textPageCount = 0, detailPageCount = 0;
 		for (const auto& page : self.pages) {
 			if (page.kind == SenpDocumentPageKind::TextResource) ++textPageCount;
 			else ++detailPageCount;
 		}
+		// Stage every string before resetting the selector. Native messages
+		// can close this host or replace the generation while they run.
+		std::vector<std::wstring> labels;
+		labels.reserve(count);
 		std::size_t textPageOrdinal = 0, detailPageOrdinal = 0;
-		for (std::size_t i = 0; i < self.pages.size(); ++i) {
-			auto& page = self.pages[i];
+		for (const auto& page : self.pages) {
 			const bool textPage = page.kind == SenpDocumentPageKind::TextResource;
-			page.label = textPage ? Localized(STR_WORKBENCH_DOCUMENT_TEXT_OUTPUT, L"Text output")
+			auto label = textPage ? Localized(STR_WORKBENCH_DOCUMENT_TEXT_OUTPUT, L"Text output")
 				: Localized(STR_WORKBENCH_DOCUMENT_DETAILS, L"Details");
 			const auto ordinal = textPage ? ++textPageOrdinal : ++detailPageOrdinal;
-			if ((textPage ? textPageCount : detailPageCount) > 1) page.label += L" " + std::to_wstring(ordinal);
-			if (::SendMessageW(self.selector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(page.label.c_str())) < 0) {
-				self.Close(); return;
-			}
-			if (page.structured) page.structured->RefreshStrings();
-			if (page.text && page.text->view) page.text->view->RefreshStrings();
+			if ((textPage ? textPageCount : detailPageCount) > 1) label += L" " + std::to_wstring(ordinal);
+			labels.push_back(std::move(label));
 		}
-		if (active && *active < self.pages.size()) ::SendMessageW(self.selector, CB_SETCURSEL, *active, 0);
+		::SetWindowTextW(self.label, sectionLabel.c_str());
+		if (!current()) return false;
+		::SendMessageW(self.selector, CB_RESETCONTENT, 0, 0);
+		if (!current()) return false;
+		for (std::size_t i = 0; i < count; ++i) {
+			if (::SendMessageW(self.selector, CB_ADDSTRING, 0, WindowMessage::ToLong(labels[i].c_str())) < 0
+				|| !current()) return false;
+			self.pages[i].label = std::move(labels[i]);
+			const auto structured = self.pages[i].structured;
+			const auto text = self.pages[i].text;
+			if (structured) structured->RefreshStrings();
+			if (!current()) return false;
+			if (text && text->view) text->view->RefreshStrings();
+			if (!current()) return false;
+		}
+		if (active && *active < count) ::SendMessageW(self.selector, CB_SETCURSEL, *active, 0);
+		if (!current()) return false;
 		if (self.state != SenpDocumentHostState::Ready || self.model.State() != SenpDocumentState::Ready) {
-			const auto text = Notice(self.state, self.model.State()); ::SetWindowTextW(self.notice, text.c_str());
+			const auto text = Notice(self.state, self.model.State());
+			::SetWindowTextW(self.notice, text.c_str());
 		}
+		if (!current()) return false;
 		::RedrawWindow(self.root, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_NOERASE);
-	} catch (...) { self.Close(); }
+		return true;
+	}, []() noexcept { return false; });
+	self.refreshing = false;
+	if (!refreshed && current()) self.Close();
 }
 void SenpReadonlyDocumentHost::Layout(const RECT& bounds, unsigned int dpi) {
 	if (!m_impl->root || bounds.right < bounds.left || bounds.bottom < bounds.top) return;
@@ -379,9 +457,9 @@ SenpTextViewResult SenpReadonlyDocumentHost::ApplyText(const SenpDocumentTextRea
 		if (!self.inFlight || *self.inFlight != request || self.state != SenpDocumentHostState::Ready) return SenpTextViewResult::Stale;
 		self.inFlight.reset();
 		for (auto& page : self.pages) if (page.text && page.text->view && page.text->scope == request.Scope() && page.text->handle == request.Handle()) {
-			if (chunk.offset != request.Offset() || chunk.bytes.size() > request.Count()) { page.text->view->Fail(); return SenpTextViewResult::Invalid; }
+			if (chunk.Offset() != request.Offset() || chunk.Bytes().size() > request.Count()) { page.text->view->Fail(); return SenpTextViewResult::Invalid; }
 			const auto result = page.text->view->Apply(request.Scope(), chunk);
-			if (result == SenpTextViewResult::Applied) page.text->readReady = page.text->readReady || !chunk.bytes.empty();
+			if (result == SenpTextViewResult::Applied) page.text->readReady = page.text->readReady || !chunk.Bytes().empty();
 			else if (result != SenpTextViewResult::Closed) page.text->view->Fail();
 			return result;
 		}
@@ -433,6 +511,6 @@ markdown::PreviewFindResult SenpReadonlyDocumentHost::Find(std::wstring_view que
 		}
 	} catch (const std::exception&) { m_impl->Close(); } return markdown::PreviewFindResult::Unavailable;
 }
-HWND SenpReadonlyDocumentHost::Window() const noexcept { return m_impl->root; }
+WindowMessage::Handle SenpReadonlyDocumentHost::Window() const noexcept { return m_impl->root.get(); }
 
 } // namespace workbench::editor

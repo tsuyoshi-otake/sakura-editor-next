@@ -3,6 +3,7 @@
 #pragma once
 
 #include <windows.h>
+#include "cxx/WindowMessage.hpp"
 #include <functional>
 #include "senp/SenpTextResource.h"
 
@@ -35,7 +36,7 @@ public:
 	~SenpTextResourceView();
 	SenpTextResourceView(const SenpTextResourceView&) = delete;
 	SenpTextResourceView& operator=(const SenpTextResourceView&) = delete;
-	[[nodiscard]] bool Create(HWND parent);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent);
 	[[nodiscard]] bool LoadSnapshot(std::wstring_view text);
 	[[nodiscard]] SenpTextViewResult Apply(const senp::TextResourceScope& scope, const senp::TextResourceChunk& chunk);
 	void Fail(senp::TextResourceEnd reason = senp::TextResourceEnd::Failed) noexcept;
@@ -50,8 +51,8 @@ public:
 	void SelectAll() noexcept;
 	[[nodiscard]] bool Copy();
 	[[nodiscard]] std::wstring SelectedText(bool currentLineIfEmpty = false) const;
-	[[nodiscard]] HWND Window() const noexcept;
-	[[nodiscard]] HWND FocusWindow() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle FocusWindow() const noexcept;
 	[[nodiscard]] SenpTextViewport Viewport() const noexcept;
 private:
 	struct Impl;

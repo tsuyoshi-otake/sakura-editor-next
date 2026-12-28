@@ -44,15 +44,14 @@ public:
 	class CMark {
 	public:
 		//	constructor
-		CMark( const CLogicPoint& pt ) : m_ptLogic(pt) { }
+		explicit CMark( const CLogicPoint& pt ) : m_ptLogic(pt) { }
 
 		CLogicPoint GetPosition() const { return m_ptLogic; }
 		void SetPosition(const CLogicPoint& pt) { m_ptLogic = pt; }
 
-		bool IsValid(void) const { return true; }
-
-		bool operator==(CMark &r) const { return m_ptLogic.y == r.m_ptLogic.y; }
-		bool operator!=(CMark &r) const { return m_ptLogic.y != r.m_ptLogic.y; }
+		// Marks on the same logical line compare equal regardless of their columns.
+		bool operator==(const CMark& other) const { return m_ptLogic.y == other.m_ptLogic.y; }
+		bool operator!=(const CMark& other) const { return !(*this == other); }
 
 	private:
 		CLogicPoint m_ptLogic;

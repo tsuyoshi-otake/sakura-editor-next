@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/editor/RemoteEditor.h"
 
 #include "charset/CCodeFactory.h"
@@ -30,22 +31,26 @@ RemoteFileResult Failure(const wchar_t* code, const wchar_t* message)
 
 bool Editing(const CEditDoc& doc) noexcept
 {
-	const auto* block = doc.m_cDocEditor.m_pcOpeBlk;
+	const auto* block = doc.m_cDocEditor.CurrentOperation();
 	return doc.m_cDocLineMgr.IsMutating() || (block && (block->GetNum() || block->GetRefCount() != 1));
 }
 
-struct NativeVersion {
+class NativeVersion final {
+public:
 	explicit NativeVersion(CEditDoc& doc)
-		: revision(doc.m_cDocLineMgr.GetTextRevision()), file(doc.m_cDocFile.m_sFileInfo),
+		: revision(doc.m_cDocLineMgr.GetTextRevision()), file(doc.m_cDocFile.CaptureFileInfo()),
 		  eol(doc.m_cDocEditor.GetNewLineCode().GetType()), dirty(doc.m_cDocEditor.IsModified()) {}
 
 	bool Matches(CEditDoc& doc) const noexcept
 	{
 		return !Editing(doc) && revision == doc.m_cDocLineMgr.GetTextRevision()
-			&& file.Matches(doc.m_cDocFile.m_sFileInfo) && eol == doc.m_cDocEditor.GetNewLineCode().GetType()
+			&& file.Matches(doc.m_cDocFile.CaptureFileInfo()) && eol == doc.m_cDocEditor.GetNewLineCode().GetType()
 			&& dirty == doc.m_cDocEditor.IsModified();
 	}
 
+	[[nodiscard]] EEolType Eol() const noexcept { return eol; }
+
+private:
 	std::uint64_t revision;
 	SFileInfo file;
 	EEolType eol;
@@ -62,23 +67,34 @@ bool ValidText(std::wstring_view text)
 
 // Keep the same charset converters as local files. Reject a lossy conversion
 // in either direction instead of silently editing replacement characters.
-bool Decode(CEditDoc& doc, const Bytes& bytes, ECodeType& encoding, bool& bom, std::wstring& text)
+bool Decode(CEditDoc& doc, const Bytes& bytes, ECodeType& encoding, bool& bom, std::wstring& text,
+	std::optional<ECodeType> searchEncoding)
 {
+	const auto raw = bytes.empty() ? std::string_view{}
+		: std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+	if (searchEncoding) {
+		const auto signature = raw.starts_with("\xff\xfe") ? CODE_UNICODE
+			: raw.starts_with("\xfe\xff") ? CODE_UNICODEBE : CODE_UTF8;
+		encoding = *searchEncoding == CODE_AUTODETECT ? signature : *searchEncoding;
+		if (encoding == CODE_SJIS) {
+			if (signature != CODE_UTF8 || raw.starts_with("\xef\xbb\xbf")) return false;
+		} else if (encoding != signature) return false;
+	} else if (bytes.empty()) encoding = CODE_UTF8;
+	else {
+		CCodeMediator detector(doc.m_cDocType.GetDocumentAttribute().Encoding());
+		encoding = detector.CheckKanjiCode(raw.data(), (std::min<std::size_t>)(raw.size(), 32768));
+	}
 	if (bytes.empty()) {
-		encoding = CODE_UTF8;
 		bom = false;
 		return true;
 	}
-	const std::string_view raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-	CCodeMediator detector(doc.m_cDocType.GetDocumentAttribute().m_encoding);
-	encoding = detector.CheckKanjiCode(raw.data(), (std::min<std::size_t>)(raw.size(), 32768));
 	if (!IsValidCodeOrCPType(encoding)) return false;
 	const auto decoded = CCodeFactory::LoadFromCode(encoding, raw);
-	if (!decoded || !ValidText(decoded.destination) || decoded.destination.empty()) return false;
-	const auto encoded = CCodeFactory::ConvertToCode(encoding, decoded.destination);
-	if (!encoded || encoded.destination != raw) return false;
-	bom = decoded.destination.front() == 0xFEFF;
-	text = decoded.destination.substr(bom ? 1 : 0);
+	if (!decoded || !ValidText(decoded.Destination()) || decoded.Destination().empty()) return false;
+	const auto encoded = CCodeFactory::ConvertToCode(encoding, decoded.Destination());
+	if (!encoded || encoded.Destination() != raw) return false;
+	bom = decoded.Destination().front() == 0xFEFF;
+	text = decoded.Destination().substr(bom ? 1 : 0);
 	return true;
 }
 
@@ -104,18 +120,18 @@ std::optional<Bytes> Encode(CEditDoc& doc)
 	const auto encoding = doc.GetDocumentEncoding();
 	if (!IsValidCodeOrCPType(encoding)) return std::nullopt;
 	const auto encoded = CCodeFactory::ConvertToCode(encoding, text);
-	if (!encoded || encoded.destination.empty() || encoded.destination.size() > RemoteEditor::kMaximumBytes) {
+	if (!encoded || encoded.Destination().empty() || encoded.Destination().size() > RemoteEditor::kMaximumBytes) {
 		return std::nullopt;
 	}
-	const auto decoded = CCodeFactory::LoadFromCode(encoding, encoded.destination);
-	if (!decoded || decoded.destination != text) return std::nullopt;
-	return Bytes(encoded.destination.begin(), encoded.destination.end());
+	const auto decoded = CCodeFactory::LoadFromCode(encoding, encoded.Destination());
+	if (!decoded || decoded.Destination() != text) return std::nullopt;
+	return Bytes(encoded.Destination().begin(), encoded.Destination().end());
 }
 
 // Stage all allocations before touching the live line list. After Exchange
 // this object owns the previous text, layout, history and file metadata until
 // the workbench accepts the corresponding resource identity.
-struct NativeStage {
+class NativeStage final {
 	CDocLineMgr lines;
 	CLayoutMgr layout;
 	COpeBuf history;
@@ -123,7 +139,9 @@ struct NativeStage {
 	EEolType eol = EEolType::line_feed;
 	bool dirty = false;
 
-	bool Prepare(CEditDoc& doc, const Bytes& bytes, const RemoteDraft* recovered)
+public:
+	bool Prepare(CEditDoc& doc, const Bytes& bytes, const RemoteDraft* recovered,
+		std::optional<ECodeType> searchEncoding)
 	{
 		std::wstring text;
 		ECodeType encoding{};
@@ -138,7 +156,7 @@ struct NativeStage {
 			eol = static_cast<EEolType>(recovered->eol);
 			dirty = true;
 			history.InvalidateNoModified();
-		} else if (!Decode(doc, bytes, encoding, bom, text)) {
+		} else if (!Decode(doc, bytes, encoding, bom, text, searchEncoding)) {
 			return false;
 		}
 		file.SetCodeSet(encoding, bom);
@@ -155,28 +173,31 @@ struct NativeStage {
 	{
 		doc.m_cDocLineMgr.SwapRevertLines(lines);
 		doc.m_cLayoutMgr.SwapRevertLayout(layout);
-		doc.m_cDocEditor.m_cOpeBuf.SwapRevertHistory(history);
-		std::swap(file, doc.m_cDocFile.m_sFileInfo);
-		const auto previousEol = doc.m_cDocEditor.GetNewLineCode().GetType();
-		doc.m_cDocEditor.SetNewLineCode(eol);
-		eol = previousEol;
-		const auto previousDirty = doc.m_cDocEditor.IsModified();
-		doc.m_cDocEditor.SetModified(dirty, false);
-		dirty = previousDirty;
+		doc.m_cDocEditor.SwapRevertState(history, eol, dirty);
+		doc.m_cDocFile.SwapRevertFileInfo(file);
 	}
 };
 
-void Notify(RemoteEditor::Completion completion, RemoteFileResult result) noexcept
+void Notify(const RemoteEditor::Completion& completion, RemoteFileResult result) noexcept
 {
 	if (!completion) return;
-	try { completion(std::move(result)); }
-	catch (...) { /* The operation is already terminal. Never retry a write. */ }
+	/* The operation is already terminal. Never retry a write. */
+	(void)platform::foundation::CallbackBoundary::Try([&] { completion(std::move(result)); });
 }
 
 } // namespace
 
 struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	struct Binding {
+		Binding(RemoteProjectIdentity identity, std::wstring relative, std::wstring resource, RemoteVersion token,
+			Bytes original, std::optional<Bytes> pendingWrite, RecoveryLease owner,
+			std::optional<ECodeType> requested = std::nullopt)
+			: project(std::move(identity)), path(std::move(relative)), uri(std::move(resource)),
+			  version(std::move(token)), baseline(std::move(original)), unconfirmed(std::move(pendingWrite)),
+			  lease(std::move(owner)), searchEncoding(requested) {}
+	private:
+		friend struct Impl;
+		friend class RemoteEditor;
 		RemoteProjectIdentity project;
 		std::wstring path;
 		std::wstring uri;
@@ -184,10 +205,16 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		Bytes baseline;
 		std::optional<Bytes> unconfirmed;
 		RecoveryLease lease;
+		std::optional<ECodeType> searchEncoding;
 		bool discarded = false;
 		std::optional<std::wstring> saveAsPath;
 	};
 	struct Destination {
+		explicit Destination(std::wstring relative, std::optional<RemoteVersion> current = {})
+			: path(std::move(relative)), expected(std::move(current)) {}
+	private:
+		friend struct Impl;
+		friend class RemoteEditor;
 		std::wstring path;
 		std::optional<RemoteVersion> expected;
 		// Both strings are prepared before publication. URI installation and
@@ -197,8 +224,13 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	};
 	enum class Kind { Save, Reload, Rebind, Restore, KeepOriginal };
 	struct Operation {
-		Kind kind = Kind::Rebind;
-		NativeVersion source;
+		Operation(Kind intent, NativeVersion revision, Adopt publish)
+			: kind(intent), source(std::move(revision)), adopt(std::move(publish)) {}
+	private:
+		friend struct Impl;
+		friend class RemoteEditor;
+		const Kind kind = Kind::Rebind;
+		const NativeVersion source;
 		Adopt adopt;
 		Completion completion;
 		RemoteFiles::Id id{};
@@ -209,6 +241,8 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	Impl(CEditDoc& doc, RemoteSession& session, RemoteFiles& files)
 		: document(doc), connection(session), storage(files) {}
 
+private:
+	friend class RemoteEditor;
 	CEditDoc& document;
 	RemoteSession& connection;
 	RemoteFiles& storage;
@@ -221,11 +255,16 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	std::chrono::steady_clock::time_point nextCheckpoint{};
 	std::optional<RemoteFileResult> recoveryFailure;
 	struct Offer {
+		Offer(RemoteProjectIdentity identity, std::uint64_t generation, NativeVersion revision, bool fromDisk)
+			: project(std::move(identity)), epoch(generation), source(std::move(revision)), offline(fromDisk) {}
+	private:
+		friend struct Impl;
+		friend class RemoteEditor;
 		RemoteProjectIdentity project;
-		std::uint64_t epoch{};
-		NativeVersion source;
+		const std::uint64_t epoch{};
+		const NativeVersion source;
 		RecoveryResult record;
-		bool offline = false;
+		const bool offline = false;
 
 		// RemoteFileResult reserves zero for failure. Before the first
 		// connection use a local receipt only, never a RemoteVersion.
@@ -248,13 +287,13 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	void Retire(RecoveryLease lease) noexcept
 	{
 		if (!lease || !recovery) return;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			if (!recovery->Remove(std::move(lease), [weak = weak_from_this()](RecoveryResult result) {
 				if (const auto self = weak.lock(); self && !result.status.Succeeded()) {
 					self->recoveryFailure = std::move(result.status);
 				}
 			})) recoveryFailure = BackupError();
-		} catch (...) {
+		})) {
 			recoveryFailure.emplace();
 		}
 	}
@@ -270,7 +309,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		if (!text || !lastCheckpoint->Matches(document)) return false;
 		RemoteDraft draft{ binding->path, binding->baseline, {}, std::move(*text),
 			static_cast<int>(document.GetDocumentEncoding()), document.GetDocumentBomExist(),
-			static_cast<unsigned>(lastCheckpoint->eol) };
+			static_cast<unsigned>(lastCheckpoint->Eol()) };
 		if (pending && pending->kind == Kind::Save) {
 			draft.submitted = pending->submitted;
 			if (pending->destination) draft.saveAsPath = pending->destination->path;
@@ -303,9 +342,9 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		}
 		if (lastCheckpoint && (lastCheckpoint->Matches(document)
 			|| (!shutdown && std::chrono::steady_clock::now() < nextCheckpoint))) return;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			if (!Checkpoint()) recoveryFailure = BackupError();
-		} catch (...) {
+		})) {
 			recoveryFailure.emplace();
 		}
 	}
@@ -338,26 +377,27 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	void Probe(const RemoteProjectIdentity* saved, Completion completion)
 	{
 		if (!completion) return;
-		if (!recovery) return Notify(std::move(completion), Failure(L"disabled", L"Remote recovery is disabled."));
+		if (!recovery) return Notify(completion, Failure(L"disabled", L"Remote recovery is disabled."));
 		if (pending || probing || !AvailableForRestore()) {
-			return Notify(std::move(completion), Failure(L"busy", L"An unused editor is required for recovery."));
+			return Notify(completion, Failure(L"busy", L"An unused editor is required for recovery."));
 		}
-		try {
+		bool probeDeclined = false;
+		if (platform::foundation::CallbackBoundary::Try([&] {
 			offer.reset();
 			const auto& session = connection.Snapshot();
 			if (saved && (!IsValidRemoteProjectIdentity(*saved) || !OfflineFor(*saved))) {
-				return Notify(std::move(completion), Failure(L"binding_mismatch", L"Select the matching offline project."));
+				return Notify(completion, Failure(L"binding_mismatch", L"Select the matching offline project."));
 			}
 			auto project = saved ? std::optional(*saved) : BuildRemoteProjectIdentity(session);
-			if (!project) return Notify(std::move(completion), Failure(L"disconnected", L"The workspace is offline."));
-			offer.emplace(Offer{ std::move(*project), session.epoch, NativeVersion(document), {}, saved != nullptr });
+			if (!project) return Notify(completion, Failure(L"disconnected", L"The workspace is offline."));
+			offer.emplace(std::move(*project), session.epoch, NativeVersion(document), saved != nullptr);
 			probing = true;
-			if (recovery->Probe(offer->project, [weak = weak_from_this(), completion](RecoveryResult result) mutable {
+			if (recovery->Probe(offer->project, [weak = weak_from_this(), completion](RecoveryResult result) {
 				const auto self = weak.lock();
 				if (!self || self->closing) return;
 				self->probing = false;
 				auto status = std::move(result.status);
-				try {
+				if (!platform::foundation::CallbackBoundary::Try([&] {
 					if (!self->OfferCurrent()) {
 						status = Failure(L"document_changed", L"The editor or workspace changed during recovery.");
 					} else if (status.Succeeded()) {
@@ -366,19 +406,20 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 							status = BackupError();
 						}
 					}
-				} catch (...) { status = BackupError(); }
+				})) { status = BackupError(); }
 				if (status.Succeeded() && result.draft) self->offer->record = std::move(result);
 				else self->offer.reset();
-				Notify(std::move(completion), std::move(status));
+				Notify(completion, std::move(status));
 			})) return;
-		} catch (...) { /* Release a partially prepared offer. */ }
+			probeDeclined = true;
+		}) && !probeDeclined) return;
 		offer.reset();
 		probing = false;
-		Notify(std::move(completion), BackupError());
+		Notify(completion, BackupError());
 	}
 
 	RemoteFileResult Install(std::wstring path, std::wstring uri, RemoteContent content, const Adopt& adopt,
-		const RecoveryResult* recovered = nullptr)
+		const RecoveryResult* recovered = nullptr, std::optional<ECodeType> searchEncoding = std::nullopt)
 	{
 		if (!content.Succeeded()) return std::move(static_cast<RemoteFileResult&>(content));
 		const auto& session = connection.Snapshot();
@@ -390,7 +431,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		}
 		if (content.bytes.size() > kMaximumBytes) return Failure(L"too_large", L"The remote editor byte limit was exceeded.");
 		return InstallBound(Binding{ std::move(*project), std::move(path), std::move(uri),
-			std::move(content.version), std::move(content.bytes), {}, recovered ? recovered->lease : RecoveryLease{} },
+			std::move(content.version), std::move(content.bytes), {}, recovered ? recovered->lease : RecoveryLease{}, searchEncoding },
 			content.epoch, adopt, recovered ? &*recovered->draft : nullptr);
 	}
 
@@ -408,7 +449,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	{
 		const NativeVersion source(document);
 		NativeStage stage;
-		if (!stage.Prepare(document, candidate.baseline, recovered)) {
+		if (!stage.Prepare(document, candidate.baseline, recovered, candidate.searchEncoding)) {
 			return Failure(L"unsupported_content", L"The file is not losslessly editable within the native editor limits.");
 		}
 		if (recovered && recovered->saveAsPath) {
@@ -436,7 +477,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		};
 		exchange();
 		bool accepted = false;
-		try { accepted = adopt(); } catch (...) {}
+		(void)platform::foundation::CallbackBoundary::Try([&] { accepted = adopt(); });
 		if (!accepted) exchange();
 		applying = false;
 		if (!accepted) return Failure(L"adoption_failed", L"The workbench did not accept the remote document.");
@@ -457,13 +498,12 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		}
 		if (op->kind == Kind::Restore) offer.reset();
 		pending.reset();
-		Notify(std::move(op->completion), std::move(result));
+		Notify(std::exchange(op->completion, {}), std::move(result));
 	}
 
 	void KeepDirty() noexcept
 	{
-		document.m_cDocEditor.m_cOpeBuf.InvalidateNoModified();
-		document.m_cDocEditor.SetModified(true, false);
+		document.m_cDocEditor.InvalidateSavedRevision();
 	}
 
 	bool AdoptDestination(Operation& op) noexcept
@@ -477,7 +517,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		applying = true;
 		exchange();
 		bool accepted = false;
-		try { accepted = op.adopt(); } catch (...) {}
+		(void)platform::foundation::CallbackBoundary::Try([&] { accepted = op.adopt(); });
 		if (!accepted) exchange();
 		applying = false;
 		return accepted;
@@ -509,8 +549,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 			binding->baseline = std::move(op->submitted);
 			binding->version = std::move(result.entry.version);
 			if (op->source.Matches(document)) {
-				document.m_cDocEditor.m_cOpeBuf.SetNoModified();
-				document.m_cDocEditor.SetModified(false, false);
+				document.m_cDocEditor.RecordSavedRevision();
 				document.SetDocumentEncoding(document.GetDocumentEncoding(), document.GetDocumentBomExist());
 				Retire(std::move(binding->lease));
 			} else {
@@ -526,29 +565,30 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		if (!IsOpen() || !binding->version.Matches(connection.Snapshot(), binding->path)) {
 			return Finish(op, Failure(L"stale_version", L"The document or session changed before saving."));
 		}
-		try {
+		platform::foundation::CallbackBoundary::Invoke([&] {
 			const auto& path = op->destination ? op->destination->path : binding->path;
 			const auto expected = op->destination ? op->destination->expected : std::optional(binding->version);
 			op->id = storage.Write(path, expected, op->submitted,
 				[weak = weak_from_this(), op](RemoteMetadata result) {
 					if (const auto self = weak.lock()) self->Written(op, std::move(result));
 				});
-		} catch (...) {
+		}, [this, &op] {
+			// The provider can deliver a terminal result inline before throwing.
 			if (op != pending) return;
 			MarkUnconfirmed(*op);
 			Finish(op, Failure(L"outcome_unknown", L"The remote write could not be confirmed."));
-		}
+		});
 	}
 
 	void StartRead(const std::shared_ptr<Operation>& op, const std::wstring& path)
 	{
 		// A synchronous callback may finish this operation and start another.
 		// Only the request that entered Stat owns this failure.
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			op->id = storage.Stat(path, [weak = weak_from_this(), op](RemoteMetadata metadata) {
 				if (const auto self = weak.lock()) self->Read(op, std::move(metadata));
 			});
-		} catch (...) {
+		})) {
 			if (op == pending) Finish(op, Failure(L"editor_error", L"The remote read could not be started."));
 		}
 	}
@@ -556,27 +596,30 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	void Restore(bool offline, bool consent, Adopt adopt, Completion completion)
 	{
 		if (!completion) return;
-		if (pending || probing || applying) return Notify(std::move(completion), Failure(L"busy", L"The editor is busy."));
+		if (pending || probing || applying) return Notify(completion, Failure(L"busy", L"The editor is busy."));
 		if (!consent) {
 			offer.reset();
-			return Notify(std::move(completion), Failure(L"consent_required", L"Recovery was declined."));
+			return Notify(completion, Failure(L"consent_required", L"Recovery was declined."));
 		}
 		std::shared_ptr<Operation> op;
-		try {
+		bool prepared = false;
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			if (!adopt || !OfferCurrent() || offer->offline != offline || !offer->record.draft) {
 				offer.reset();
-				return Notify(std::move(completion), Failure(L"document_changed", L"The recovery offer is no longer current."));
+				return Notify(completion, Failure(L"document_changed", L"The recovery offer is no longer current."));
 			}
 			if (offline) {
 				auto result = InstallOffline(adopt);
 				offer.reset();
-				return Notify(std::move(completion), std::move(result));
+				return Notify(completion, std::move(result));
 			}
-			op = std::make_shared<Operation>(Operation{ Kind::Restore, NativeVersion(document), std::move(adopt), {} });
-		} catch (...) {
+			op = std::make_shared<Operation>(Kind::Restore, NativeVersion(document), std::move(adopt));
+			prepared = true;
+		})) {
 			offer.reset();
-			return Notify(std::move(completion), BackupError());
+			return Notify(completion, BackupError());
 		}
+		if (!prepared) return;
 		op->completion = std::move(completion);
 		pending = op;
 		StartRead(op, offer->record.draft->path);
@@ -586,7 +629,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	{
 		if (op != pending) return;
 		if (!content.Succeeded()) return Finish(op, std::move(content));
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			const auto& session = connection.Snapshot();
 			if (op->kind == Kind::Restore) {
 				if (!OfferCurrent()) {
@@ -624,8 +667,8 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 			if (!op->source.Matches(document)) {
 				return Finish(op, Failure(L"document_changed", L"The document was edited while reloading."));
 			}
-			Finish(op, Install(binding->path, binding->uri, std::move(content), op->adopt));
-		} catch (...) {
+			Finish(op, Install(binding->path, binding->uri, std::move(content), op->adopt, nullptr, binding->searchEncoding));
+		})) {
 			Finish(op, Failure(L"editor_error", L"The remote contents could not be applied."));
 		}
 	}
@@ -637,12 +680,12 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 		if (metadata.entry.type != L"file" || metadata.entry.size > kMaximumBytes) {
 			return Finish(op, Failure(L"unsupported_content", L"Select a regular file within the editor byte limit."));
 		}
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			op->id = storage.Read(metadata.entry.path, std::move(metadata.entry.version), kMaximumBytes,
 				[weak = weak_from_this(), op](RemoteContent content) {
 					if (const auto self = weak.lock()) self->ReadComplete(op, std::move(content));
 				});
-		} catch (...) {
+		})) {
 			Finish(op, Failure(L"editor_error", L"The remote read could not be started."));
 		}
 	}
@@ -652,7 +695,7 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 	{
 		if (!completion) return;
 		const auto reject = [&](const wchar_t* code, const wchar_t* message) {
-			Notify(std::move(completion), Failure(code, message));
+			Notify(completion, Failure(code, message));
 		};
 		if (pending || applying || Editing(document)) return reject(L"busy", L"The editor is busy.");
 		if (!IsOpen()) return reject(L"not_open", L"No remote document is open.");
@@ -673,7 +716,8 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 			return reject(L"dirty", L"Reloading would discard local edits.");
 		}
 		std::shared_ptr<Operation> op;
-		try {
+		bool prepared = false;
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			const auto& session = connection.Snapshot();
 			if (session.state != RemoteSessionState::Ready) return reject(L"disconnected", L"The remote workspace is offline.");
 			if (!MatchesRemoteReconnect(binding->project, session)) return reject(L"binding_mismatch", L"The remote workspace identity changed.");
@@ -706,24 +750,26 @@ struct RemoteEditor::Impl : std::enable_shared_from_this<Impl> {
 					target.documentUri = target.uri;
 				}
 			}
-			op = std::make_shared<Operation>(Operation{ kind, NativeVersion(document), std::move(adopt), {} });
+			op = std::make_shared<Operation>(kind, NativeVersion(document), std::move(adopt));
 			op->destination = std::move(destination);
 			if (kind == Kind::Save) {
 				auto bytes = Encode(document);
 				if (!bytes) return reject(L"unsupported_content", L"The document cannot be encoded without loss within the byte limit.");
 				op->submitted = std::move(*bytes);
 			}
-		} catch (...) {
+			prepared = true;
+		})) {
 			return reject(L"editor_error", L"The document could not be prepared.");
 		}
+		if (!prepared) return;
 		op->completion = std::move(completion);
 		pending = op;
 		if (kind != Kind::Save) return StartRead(op, op->destination ? op->destination->path : binding->path);
 		document.m_remoteWritePending = true;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			if (!recovery) IssueWrite(op);
 			else if (!Checkpoint(op)) Finish(op, BackupError());
-		} catch (...) {
+		})) {
 			if (op == pending) Finish(op, BackupError());
 		}
 	}
@@ -745,8 +791,8 @@ RemoteEditor::~RemoteEditor()
 		op->completion = {};
 		op->adopt = {};
 		if (op->id) {
-			try { state->storage.Cancel(op->id); }
-			catch (...) { /* The file service still owns any staged upload. */ }
+			/* The file service still owns any staged upload. */
+			(void)platform::foundation::CallbackBoundary::Try([&] { state->storage.Cancel(op->id); });
 		}
 	}
 }
@@ -774,7 +820,8 @@ std::optional<std::wstring> RemoteEditor::WorkingText() const
 	return CaptureText(m_impl->document, true);
 }
 
-RemoteFileResult RemoteEditor::Open(std::wstring path, platform::uri::Uri uri, RemoteContent content, const Adopt& adopt)
+RemoteFileResult RemoteEditor::Open(std::wstring path, platform::uri::Uri uri, RemoteContent content, const Adopt& adopt,
+	std::optional<ECodeType> searchEncoding)
 {
 	const auto state = m_impl;
 	if (Busy() || Editing(state->document)) return Failure(L"busy", L"The editor is busy.");
@@ -784,8 +831,7 @@ RemoteFileResult RemoteEditor::Open(std::wstring path, platform::uri::Uri uri, R
 	if (state->document.m_cDocFile.GetFilePathClass().IsValidPath()) {
 		return Failure(L"local_document", L"Close the local file before opening a remote file.");
 	}
-	try { return state->Install(std::move(path), uri.ToString(), std::move(content), adopt); }
-	catch (...) { return Failure(L"editor_error", L"The native editor could not prepare the remote file."); }
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> RemoteFileResult { return state->Install(std::move(path), uri.ToString(), std::move(content), adopt, nullptr, searchEncoding); }, [&]() -> RemoteFileResult { return Failure(L"editor_error", L"The native editor could not prepare the remote file."); });
 }
 
 void RemoteEditor::Save(bool allowOptimistic, Completion completion)
@@ -830,10 +876,10 @@ bool RemoteEditor::EnableRecovery(std::filesystem::path profileDirectory)
 {
 	const auto state = m_impl;
 	if (state->recovery || Busy()) return false;
-	try {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 		state->recovery = std::make_unique<RemoteRecovery>(std::move(profileDirectory));
 		return true;
-	} catch (...) { return false; }
+	}, [&]() -> bool { return false; });
 }
 
 std::optional<RemoteFileResult> RemoteEditor::PollRecovery()

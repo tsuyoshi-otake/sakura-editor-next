@@ -17,6 +17,7 @@
 */
 
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include "CProcessFactory.h"
 #include "CControlProcess.h"
 #include "CNormalProcess.h"
@@ -46,7 +47,7 @@ class CProcess;
 	@date 2002/01/08
 	@date 2006/04/10 ryoji
 */
-CProcess* CProcessFactory::Create( HINSTANCE hInstance, LPCWSTR lpCmdLine )
+std::unique_ptr<CProcess> CProcessFactory::Create( HINSTANCE hInstance, LPCWSTR lpCmdLine )
 {
 	CStartupTrace::Mark(CStartupTrace::Event::FactoryBegin);
 	// 言語環境を初期化する
@@ -61,11 +62,7 @@ CProcess* CProcessFactory::Create( HINSTANCE hInstance, LPCWSTR lpCmdLine )
 	// once that final profile is available, before a process can initialize settings.
 	MigrateVirtualStoreIniForSelectedProfile();
 
-	CProcess* process = nullptr;
-	if( !IsValidVersion() ){
-		CStartupTrace::Mark(CStartupTrace::Event::FactoryEnd);
-		return nullptr;
-	}
+	std::unique_ptr<CProcess> process;
 
 	// プロセスクラスを生成する
 	//
@@ -78,17 +75,17 @@ CProcess* CProcessFactory::Create( HINSTANCE hInstance, LPCWSTR lpCmdLine )
 	//
 	if( IsStartingControlProcess() ){
 		CStartupTrace::SetRole(CStartupTrace::Role::Control);
-			process = new CControlProcess( hInstance, lpCmdLine );
+			process = std::make_unique<CControlProcess>( hInstance, lpCmdLine );
 	}
 	else{
 		CStartupTrace::SetRole(CStartupTrace::Role::Editor);
-			process = new CNormalProcess( hInstance, lpCmdLine );
+			process = std::make_unique<CNormalProcess>( hInstance, lpCmdLine );
 	}
 	CStartupTrace::Mark(CStartupTrace::Event::FactoryEnd, process ? 1 : 0);
 	return process;
 }
 
-bool CProcessFactory::ProfileSelect(HINSTANCE hInstance, LPCWSTR lpCmdLine) const
+bool CProcessFactory::ProfileSelect(HINSTANCE hInstance, LPCWSTR lpCmdLine)
 {
 	//	May 30, 2000 genta
 	//	実行ファイル名をもとに漢字コードを固定する．
@@ -99,12 +96,16 @@ bool CProcessFactory::ProfileSelect(HINSTANCE hInstance, LPCWSTR lpCmdLine) cons
 		CCommandLine::getInstance()->ParseCommandLine(lpCmdLine);
 	}
 
+	const auto* const command = CCommandLine::getInstance();
+	if (command->IsProjectWindow() && !command->CanReceiveProject()) return false;
+
 	// コマンドラインオプションから起動プロファイルを判定する
 	bool profileSelected = CDlgProfileMgr::TrySelectProfile( CCommandLine::getInstance() );
 	if( !profileSelected ){
+		if (command->IsProjectWindow()) return false;
 		CDlgProfileMgr dlgProf;
-		if( dlgProf.DoModal( hInstance, nullptr, 0 ) ){
-			CCommandLine::getInstance()->SetProfileName( dlgProf.m_strProfileName.c_str() );
+		if( dlgProf.DoModal(hInstance, nullptr) ){
+			CCommandLine::getInstance()->SetProfileName( dlgProf.SelectedName() );
 		}else{
 			return false; // プロファイルマネージャで「閉じる」を選んだ。プロセス終了
 		}
@@ -112,7 +113,7 @@ bool CProcessFactory::ProfileSelect(HINSTANCE hInstance, LPCWSTR lpCmdLine) cons
 	return true;
 }
 
-void CProcessFactory::MigrateVirtualStoreIniForSelectedProfile() const
+void CProcessFactory::MigrateVirtualStoreIniForSelectedProfile()
 {
 	WCHAR executablePath[MAX_PATH]{};
 	const int executablePathLength = ::GetModuleFileName(
@@ -127,28 +128,12 @@ void CProcessFactory::MigrateVirtualStoreIniForSelectedProfile() const
 }
 
 /*!
-	@brief Windowsバージョンのチェック
-	
-	Windows 95以上，Windows NT4.0以上であることを確認する．
-	Windows 95系では残りリソースのチェックも行う．
-	
-	@author aroka
-	@date 2002/01/03
-*/
-bool CProcessFactory::IsValidVersion() const
-{
-	// Windowsバージョンは廃止。
-	// 動作可能バージョン(=windows7以降)でなければ起動できない。
-	return true;
-}
-
-/*!
 	@brief コマンドラインに -NOWIN があるかを判定する。
 	
 	@author aroka
 	@date 2002/01/03 作成 2002/01/18 変更
 */
-bool CProcessFactory::IsStartingControlProcess() const
+bool CProcessFactory::IsStartingControlProcess()
 {
 	return CCommandLine::getInstance()->IsNoWindow();
 }
@@ -229,8 +214,7 @@ bool CProcessFactory::IsStartingControlProcess() const
 	}
 
 	//	プロセスの起動
-	PROCESS_INFORMATION p;
-	STARTUPINFO s;
+	STARTUPINFOW s{};
 
 	s.cb          = sizeof( s );
 	s.lpReserved  = nullptr;
@@ -258,45 +242,24 @@ bool CProcessFactory::IsStartingControlProcess() const
 	const auto jitterSeed = static_cast<unsigned int>(::GetTickCount64() ^ ::GetCurrentProcessId());
 	for (unsigned int attempt = 1;; ++attempt) {
 		//常駐プロセス起動
-		DWORD dwCreationFlag = CREATE_DEFAULT_ERROR_MODE;
+		HandleHolder hProcess{ nullptr };
+		DWORD pid{};
+		// CreateProcessW may modify its command buffer, including on a retry.
+		WCHAR command[std::size(szCmdLineBuf)];
+		wcscpy_s(command, szCmdLineBuf);
 		CStartupTrace::Mark(CStartupTrace::Event::ControlSpawnBegin);
-	#ifdef _DEBUG
-	//	dwCreationFlag |= DEBUG_PROCESS; //2007.09.22 kobake デバッグ用フラグ
-	#endif
-		BOOL bCreateResult = ::CreateProcess(
-			szEXE,				// 実行可能モジュールの名前
-			szCmdLineBuf,		// コマンドラインの文字列
-			nullptr,				// セキュリティ記述子
-			nullptr,				// セキュリティ記述子
-			FALSE,				// ハンドルの継承オプション
-			dwCreationFlag,		// 作成のフラグ
-			nullptr,				// 新しい環境ブロック
-			nullptr,				// カレントディレクトリの名前
-			&s,					// スタートアップ情報
-			&p					// プロセス情報
-		);
-		if( !bCreateResult ){
-			CStartupTrace::Mark(CStartupTrace::Event::ControlSpawnEnd);
-			//	失敗
-			WCHAR* pMsg;
-			::FormatMessage( FORMAT_MESSAGE_ALLOCATE_BUFFER |
-							FORMAT_MESSAGE_IGNORE_INSERTS |
-							FORMAT_MESSAGE_FROM_SYSTEM,
-							nullptr,
-							::GetLastError(),
-							MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-							(LPWSTR)&pMsg,
-							0,
-							nullptr
-			);
-			ErrorMessage( nullptr, L"\'%s\'\nプロセスの起動に失敗しました。\n%s", szEXE, pMsg );
-			::LocalFree( (HLOCAL)pMsg );	//	エラーメッセージバッファを解放
+		const auto error = platform::process::ChildProcessLaunch::Control(hProcess, pid, szEXE, command, s);
+		CStartupTrace::Mark(CStartupTrace::Event::ControlSpawnEnd, pid);
+		if (error != ERROR_SUCCESS) {
+			WCHAR message[1024]{};
+			if (!::FormatMessageW(FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_FROM_SYSTEM,
+				nullptr, error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), message,
+				static_cast<DWORD>(std::size(message)), nullptr)) {
+				swprintf_s(message, L"Win32 error %lu", error);
+			}
+			ErrorMessage( nullptr, L"\'%s\'\nプロセスの起動に失敗しました。\n%s", szEXE, message );
 			return false;
 		}
-
-		HandleHolder hProcess{ p.hProcess };
-		HandleHolder hThread{ p.hThread };
-		CStartupTrace::Mark(CStartupTrace::Event::ControlSpawnEnd, p.dwProcessId);
 
 		// 初期化完了を待つ
 		std::array handles{ hEvent.get(), hProcess.get()};

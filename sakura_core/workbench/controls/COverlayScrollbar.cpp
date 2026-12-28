@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/controls/COverlayScrollbar.h"
 
 #include <windowsx.h>
@@ -41,50 +42,55 @@ bool COverlayScrollbar::EnsureClass(HINSTANCE instance)
 	return ::RegisterClassExW(&windowClass) != 0 || ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-bool COverlayScrollbar::Create(HWND parent, HWND target, SetTopRowCallback setTopRow,
-	OverlayScrollbarSource source, OverlayScrollbarOrientation orientation)
+bool COverlayScrollbar::Create(cxx::WindowMessage::Handle parent, cxx::WindowMessage::Handle target,
+	SetTopRowCallback setTopRow, OverlayScrollbarSource source)
 {
-	if (m_window != nullptr || parent == nullptr || target == nullptr || !setTopRow) return false;
+	// Creation itself sends messages. Reserve the binding before those callbacks,
+	// including the interval before WM_NCCREATE publishes the native handle.
+	if (m_setTopRow || parent == nullptr || target == nullptr || !setTopRow) return false;
 	auto instance = reinterpret_cast<HINSTANCE>(::GetWindowLongPtrW(parent, GWLP_HINSTANCE));
 	if (instance == nullptr) instance = ::GetModuleHandleW(nullptr);
 	if (!EnsureClass(instance)) return false;
+	const auto binding = std::make_shared<const SetTopRowCallback>(std::move(setTopRow));
+	m_setTopRow = binding;
 	m_parent = parent;
 	m_target = target;
 	m_source = source;
-	m_orientation = orientation;
-	m_setTopRow = std::move(setTopRow);
-	m_window = ::CreateWindowExW(0, kOverlayScrollbarClass, L"", WS_CHILD | WS_CLIPSIBLINGS,
+	const auto window = ::CreateWindowExW(0, kOverlayScrollbarClass, L"", WS_CHILD | WS_CLIPSIBLINGS,
 		0, 0, 0, 0, parent, nullptr, instance, this);
-	if (m_window == nullptr) {
-		Detach();
-		return false;
-	}
-	return true;
+	// Parent notification can already have destroyed or replaced this child.
+	// Complete only the binding that started this creation.
+	if (window == nullptr && m_setTopRow == binding) Detach();
+	return StillBound(window, this, binding);
 }
 
 void COverlayScrollbar::Destroy() noexcept
 {
-	EndDrag(true);
-	if (m_window != nullptr) ::DestroyWindow(m_window);
+	const auto window = m_window;
 	Detach();
+	if (!window) return;
+	if (::GetCapture() == window) ::ReleaseCapture();
+	::DestroyWindow(window);
 }
 
 void COverlayScrollbar::Detach() noexcept
 {
+	if (m_window && ::GetWindowLongPtrW(m_window, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(this)) {
+		::SetWindowLongPtrW(m_window, GWLP_USERDATA, 0);
+	}
 	m_window = nullptr;
 	m_parent = nullptr;
 	m_target = nullptr;
 	m_source = OverlayScrollbarSource::TargetWindowBar;
-	m_orientation = OverlayScrollbarOrientation::Vertical;
 	m_bounds = RECT{};
 	m_hasBounds = false;
 	m_hideNativeBar = false;
-	m_setTopRow = nullptr;
 	m_scrollModel.reset();
 	m_hover = false;
 	m_trackingMouseLeave = false;
 	m_dragging = false;
 	m_thumbGrabOffset = 0;
+	m_setTopRow.reset();
 }
 
 void COverlayScrollbar::SetScrollModel(const OverlayScrollbarModel& model) noexcept
@@ -139,15 +145,14 @@ void COverlayScrollbar::Paint(HDC dc) const
 	const auto layout = GetLayout();
 	if (dc == nullptr) return;
 	const bool active = m_hover || m_dragging;
-	if (const HBRUSH background = ::CreateSolidBrush(active ? m_colors.trackHover : m_colors.background);
+	if (const HBRUSH background = ::CreateSolidBrush(m_colors.Track(active));
 		background != nullptr) {
 		::FillRect(dc, &layout.track, background);
 		::DeleteObject(background);
 	}
 	if (!layout.scrollable) return;
 	const RECT thumb = layout.thumb;
-	const COLORREF thumbColor = m_dragging ? m_colors.thumbActive
-		: (m_hover ? m_colors.thumbHover : m_colors.thumb);
+	const COLORREF thumbColor = m_colors.Thumb(m_hover, m_dragging);
 	if (const HBRUSH thumbBrush = ::CreateSolidBrush(thumbColor);
 		thumbBrush != nullptr) {
 		::FillRect(dc, &thumb, thumbBrush);
@@ -174,16 +179,25 @@ void COverlayScrollbar::EndDrag(bool releaseCapture) noexcept
 	const bool wasInteractive = m_dragging;
 	m_dragging = false;
 	m_thumbGrabOffset = 0;
-	if (releaseCapture && m_window != nullptr && ::GetCapture() == m_window) ::ReleaseCapture();
 	if (wasInteractive) Invalidate();
+	if (releaseCapture && m_window != nullptr && ::GetCapture() == m_window) ::ReleaseCapture();
+}
+
+bool COverlayScrollbar::StillBound(cxx::WindowMessage::Handle window,
+	const COverlayScrollbar* owner, const ScrollBinding& binding) noexcept
+{
+	return window && binding && ::GetWindowLongPtrW(window, GWLP_USERDATA) == reinterpret_cast<LONG_PTR>(owner)
+		&& owner->m_window == window && owner->m_setTopRow == binding;
 }
 
 void COverlayScrollbar::ScrollToPosition(int position)
 {
-	if (!m_setTopRow) return;
+	const auto window = m_window;
+	const auto binding = m_setTopRow;
+	if (!binding) return;
 	const auto layout = GetLayout();
-	m_setTopRow(std::clamp(position, 0, layout.maximumOffset));
-	Update();
+	(*binding)(std::clamp(position, 0, layout.maximumOffset));
+	if (StillBound(window, this, binding)) Update();
 }
 
 void COverlayScrollbar::DragTo(int pointerPosition)
@@ -205,7 +219,7 @@ void COverlayScrollbar::DragTo(int pointerPosition)
 	ScrollToPosition(static_cast<int>((static_cast<long long>(layout.maximumOffset) * position) / travel));
 }
 
-HWND COverlayScrollbar::ScrolledWindow() const noexcept
+cxx::WindowMessage::Handle COverlayScrollbar::ScrolledWindow() const noexcept
 {
 	// A hidden ScrollbarControl target only stores metadata, so focus and wheel
 	// input belong to its owner. Other sources use the target as the surface.
@@ -287,11 +301,16 @@ void COverlayScrollbar::Update()
 	Invalidate();
 }
 
-LRESULT CALLBACK COverlayScrollbar::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK COverlayScrollbar::WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam)
 {
 	if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+		auto* owner = static_cast<COverlayScrollbar*>(create->lpCreateParams);
+		if (owner == nullptr || owner->m_window || !owner->m_setTopRow) return FALSE;
+		const auto data = reinterpret_cast<LONG_PTR>(owner);
+		::SetWindowLongPtrW(window, GWLP_USERDATA, data);
+		if (::GetWindowLongPtrW(window, GWLP_USERDATA) != data) return FALSE;
+		owner->m_window = window;
 	}
 	auto* self = reinterpret_cast<COverlayScrollbar*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 	if (self == nullptr) return ::DefWindowProcW(window, message, wParam, lParam);
@@ -322,14 +341,15 @@ LRESULT CALLBACK COverlayScrollbar::WindowProc(HWND window, UINT message, WPARAM
 		const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		const auto layout = self->GetLayout();
 		if (!layout.scrollable) return 0;
+		const auto binding = self->m_setTopRow;
 		::SetFocus(self->ScrolledWindow());
+		if (!StillBound(window, self, binding)) return 0;
 		const int pointer = self->IsHorizontal() ? point.x : point.y;
 		const int thumbStart = static_cast<int>(self->IsHorizontal() ? layout.thumb.left : layout.thumb.top);
 		const int thumbEnd = static_cast<int>(self->IsHorizontal() ? layout.thumb.right : layout.thumb.bottom);
 		if (pointer >= thumbStart && pointer < thumbEnd) {
 			self->m_dragging = true;
 			self->m_thumbGrabOffset = pointer - thumbStart;
-			::SetCapture(window);
 		} else {
 			const int extent = self->IsHorizontal()
 				? layout.track.right - layout.track.left : layout.track.bottom - layout.track.top;
@@ -340,9 +360,15 @@ LRESULT CALLBACK COverlayScrollbar::WindowProc(HWND window, UINT message, WPARAM
 			self->ScrollToPosition(travel > 0
 				? static_cast<int>((static_cast<long long>(layout.maximumOffset) * sliderPosition) / travel)
 				: 0);
+			if (!StillBound(window, self, binding)) return 0;
 			self->m_dragging = true;
 			self->m_thumbGrabOffset = thumbExtent / 2;
-			::SetCapture(window);
+		}
+		::SetCapture(window);
+		if (!StillBound(window, self, binding)) return 0;
+		if (::GetCapture() != window) {
+			self->EndDrag(false);
+			return 0;
 		}
 		self->UpdateHover(point);
 		self->Invalidate();
@@ -351,16 +377,23 @@ LRESULT CALLBACK COverlayScrollbar::WindowProc(HWND window, UINT message, WPARAM
 	case WM_LBUTTONUP:
 		self->EndDrag(true);
 		return 0;
-	case WM_MOUSEWHEEL:
-		if (const HWND scrolled = self->ScrolledWindow(); scrolled != nullptr) {
-			(void)::SendMessageW(scrolled, message, wParam, lParam);
-		}
-		self->Update();
-		return 0;
-	case WM_NCDESTROY:
+	case WM_CAPTURECHANGED:
 		self->EndDrag(false);
-		self->m_window = nullptr;
+		return 0;
+	case WM_CANCELMODE:
+		self->EndDrag(true);
+		return 0;
+	case WM_MOUSEWHEEL: {
+		const auto binding = self->m_setTopRow;
+		if (const auto scrolled = self->ScrolledWindow()) {
+			cxx::WindowMessage::Send<void>(scrolled, message, wParam, lParam);
+		}
+		if (StillBound(window, self, binding)) self->Update();
+		return 0;
+	}
+	case WM_NCDESTROY:
 		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+		if (self->m_window == window) self->Detach();
 		break;
 	default:
 		break;

@@ -4,7 +4,7 @@
   <PropertyGroup>
     <SakuraModulesSchemaVersion>4</SakuraModulesSchemaVersion>
     <SakuraModulesGeneratorVersion>0.3.8</SakuraModulesGeneratorVersion>
-    <SakuraSemanticGraphHash>sha256:6431ea74fe3f5085eb130df7aecd28dba2dccc1a819e31dd0e0a5b21cca3e952</SakuraSemanticGraphHash>
+    <SakuraSemanticGraphHash>sha256:9225b6e1e84d7b07114f273f417d604c396ed817829e260fbd481c2b7a954e0d</SakuraSemanticGraphHash>
     <SakuraBuildContextId>msvc-x64-release</SakuraBuildContextId>
   </PropertyGroup>
 </Project>

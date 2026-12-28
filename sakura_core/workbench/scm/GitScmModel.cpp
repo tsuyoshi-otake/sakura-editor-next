@@ -43,27 +43,6 @@ int ParseSigned(std::string_view value)
 	return result;
 }
 
-GitChange MakeChange(
-	const wchar_t indexStatus,
-	const wchar_t worktreeStatus,
-	std::wstring path,
-	const bool conflicted = false,
-	std::wstring originalPath = {})
-{
-	const bool untracked = indexStatus == L'?' && worktreeStatus == L'?';
-	const wchar_t status = conflicted ? L'!' : untracked ? L'U'
-		: worktreeStatus != L'.' ? worktreeStatus : indexStatus != L'.' ? indexStatus : L'M';
-	return {
-		.status = status,
-		.path = std::move(path),
-		.indexStatus = indexStatus,
-		.worktreeStatus = worktreeStatus,
-		.untracked = untracked,
-		.conflicted = conflicted,
-		.originalPath = std::move(originalPath),
-	};
-}
-
 } // namespace
 
 EGitStatusRefreshDisposition ClassifyGitStatusRefresh(EGitExecutionStatus status) noexcept
@@ -75,34 +54,40 @@ EGitStatusRefreshDisposition ClassifyGitStatusRefresh(EGitExecutionStatus status
 
 GitScmState ParsePorcelainV2(std::string_view bytes)
 {
-	GitScmState state;
+	bool repository = false;
+	std::wstring branch;
+	std::wstring commit;
+	std::wstring upstream;
+	int ahead = 0;
+	int behind = 0;
+	std::vector<GitChange> changes;
 	std::size_t position = 0;
 	while (position < bytes.size()) {
 		const auto end = bytes.find('\0', position);
 		const auto record = bytes.substr(position, end == std::string_view::npos ? bytes.size() - position : end - position);
 		position = end == std::string_view::npos ? bytes.size() : end + 1;
 		if (record.starts_with("# branch.oid ")) {
-			state.repository = true;
+			repository = true;
 			// `(initial)` means there is no commit yet, which is upstream's
 			// undefined `HEAD.commit`, not an object name to display.
 			const auto oid = record.substr(13);
-			if (oid != "(initial)") state.commit = FromUtf8(oid);
+			if (oid != "(initial)") commit = FromUtf8(oid);
 		} else if (record.starts_with("# branch.head ")) {
-			state.repository = true;
-			state.branch = FromUtf8(record.substr(14));
+			repository = true;
+			branch = FromUtf8(record.substr(14));
 			// A detached HEAD has no branch name upstream either; naming it
 			// "detached HEAD" would invent a branch that does not exist, and the
 			// short object name is what VS Code shows in that state.
-			if (state.branch == L"(detached)") state.branch.clear();
+			if (branch == L"(detached)") branch.clear();
 		} else if (record.starts_with("# branch.upstream ")) {
-			state.upstream = FromUtf8(record.substr(18));
+			upstream = FromUtf8(record.substr(18));
 		} else if (record.starts_with("# branch.ab ")) {
 			const auto values = record.substr(12);
 			const auto separator = values.find(' ');
-			state.ahead = ParseSigned(values.substr(0, separator));
-			if (separator != std::string_view::npos) state.behind = -ParseSigned(values.substr(separator + 1));
+			ahead = ParseSigned(values.substr(0, separator));
+			if (separator != std::string_view::npos) behind = -ParseSigned(values.substr(separator + 1));
 		} else if (record.starts_with("? ")) {
-			state.changes.push_back(MakeChange(L'?', L'?', FromUtf8(record.substr(2))));
+			changes.emplace_back(FromUtf8(record.substr(2)), L'?', L'?');
 		} else if (record.starts_with("! ")) {
 			continue;
 		} else if (!record.empty() && (record[0] == '1' || record[0] == '2' || record[0] == 'u')) {
@@ -120,11 +105,12 @@ GitScmState ParsePorcelainV2(std::string_view bytes)
 					originalPath = FromUtf8(original);
 					position = originalEnd == std::string_view::npos ? bytes.size() : originalEnd + 1;
 				}
-				state.changes.push_back(MakeChange(x, y, FromUtf8(path), record[0] == 'u', std::move(originalPath)));
+				changes.emplace_back(FromUtf8(path), x, y, record[0] == 'u', std::move(originalPath));
 			}
 		}
 	}
-	return state;
+	return { repository, std::move(branch), std::move(commit), std::move(upstream),
+		ahead, behind, std::move(changes) };
 }
 
 std::optional<EGitFileStatus> ClassifyGitFileStatus(const GitChange& change, EGitChangeArea area) noexcept
@@ -132,9 +118,9 @@ std::optional<EGitFileStatus> ClassifyGitFileStatus(const GitChange& change, EGi
 	// Upstream's first switch is on `raw.x + raw.y`, and every one of its cases
 	// returns before the per-area switches run. A conflicted or untracked path
 	// therefore has exactly one status no matter which area asks for it.
-	if (change.conflicted) {
-		const wchar_t ours = change.indexStatus;
-		const wchar_t theirs = change.worktreeStatus;
+	if (change.Conflicted()) {
+		const wchar_t ours = change.IndexStatus();
+		const wchar_t theirs = change.WorktreeStatus();
 		if (ours == L'D' && theirs == L'D') return EGitFileStatus::BothDeleted;
 		if (ours == L'A' && theirs == L'U') return EGitFileStatus::AddedByUs;
 		if (ours == L'U' && theirs == L'D') return EGitFileStatus::DeletedByThem;
@@ -149,10 +135,10 @@ std::optional<EGitFileStatus> ClassifyGitFileStatus(const GitChange& change, EGi
 		// git never said existed.
 		return std::nullopt;
 	}
-	if (change.untracked) return EGitFileStatus::Untracked;
+	if (change.Untracked()) return EGitFileStatus::Untracked;
 
 	if (area == EGitChangeArea::Index) {
-		switch (change.indexStatus) {
+		switch (change.IndexStatus()) {
 		case L'M': return EGitFileStatus::IndexModified;
 		case L'A': return EGitFileStatus::IndexAdded;
 		case L'D': return EGitFileStatus::IndexDeleted;
@@ -165,7 +151,7 @@ std::optional<EGitFileStatus> ClassifyGitFileStatus(const GitChange& change, EGi
 		return std::nullopt;
 	}
 
-	switch (change.worktreeStatus) {
+	switch (change.WorktreeStatus()) {
 	case L'M': return EGitFileStatus::Modified;
 	case L'D': return EGitFileStatus::Deleted;
 	case L'A': return EGitFileStatus::IntentToAdd;

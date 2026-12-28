@@ -81,7 +81,7 @@ CSubject* CListener::Listen(
 )
 {
 	//操作前の参照を取得
-	auto pOld = GetListeningSubject();
+	auto* const pOld = m_pcSubjectRef;
 
 	//古いサブジェクトを解放
 	_EndListen();

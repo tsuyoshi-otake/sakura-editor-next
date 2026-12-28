@@ -23,14 +23,13 @@ using update::InstallerInvocation;
 using update::QuoteInstallerArgument;
 using update::kUpdateRelaunchSwitch;
 
+constexpr wchar_t kInstaller[] = LR"(C:\Users\dev\AppData\Local\sakura-editor-next\update\7300\sakura_install3-1-0-7300-x64.exe)";
+constexpr wchar_t kDirectory[] = LR"(C:\Program Files\sakura)";
+constexpr wchar_t kLog[] = LR"(C:\Users\dev\AppData\Local\sakura-editor-next\update\7300\install.log)";
+
 InstallerInvocation Invocation()
 {
-	InstallerInvocation invocation;
-	invocation.installerPath = LR"(C:\Users\dev\AppData\Local\sakura-editor-next\update\7300\sakura_install3-1-0-7300-x64.exe)";
-	invocation.installDirectory = LR"(C:\Program Files\sakura)";
-	invocation.logPath = LR"(C:\Users\dev\AppData\Local\sakura-editor-next\update\7300\install.log)";
-	invocation.relaunchAfterInstall = true;
-	return invocation;
+	return { kInstaller, kDirectory, kLog, true };
 }
 
 bool Contains(const std::vector<std::wstring>& arguments, std::wstring_view value)
@@ -69,9 +68,7 @@ TEST(UpdateInstallerCommandLine, OmitsTheTwoSwitchesThePackageWouldRejectOrRegre
 
 TEST(UpdateInstallerCommandLine, DropsTheRelaunchSwitchAndTheLogWhenTheyAreNotWanted)
 {
-	auto invocation = Invocation();
-	invocation.relaunchAfterInstall = false;
-	invocation.logPath.clear();
+	const InstallerInvocation invocation{ kInstaller, kDirectory, {}, false };
 	const auto arguments = BuildInstallerArguments(invocation);
 	ASSERT_TRUE(arguments.has_value());
 	const std::vector<std::wstring> expected{
@@ -85,14 +82,12 @@ TEST(UpdateInstallerCommandLine, DropsTheRelaunchSwitchAndTheLogWhenTheyAreNotWa
 
 TEST(UpdateInstallerCommandLine, NormalizesATrailingSeparatorWithoutEatingADriveRoot)
 {
-	auto invocation = Invocation();
-	invocation.installDirectory = LR"(C:\Program Files\sakura\)";
+	const InstallerInvocation invocation{ kInstaller, LR"(C:\Program Files\sakura\)", kLog, true };
 	const auto trimmed = BuildInstallerArguments(invocation);
 	ASSERT_TRUE(trimmed.has_value());
 	EXPECT_TRUE(Contains(*trimmed, LR"(/DIR=C:\Program Files\sakura)"));
 
-	invocation.installDirectory = LR"(C:\)";
-	const auto root = BuildInstallerArguments(invocation);
+	const auto root = BuildInstallerArguments({ kInstaller, LR"(C:\)", kLog, true });
 	ASSERT_TRUE(root.has_value());
 	EXPECT_TRUE(Contains(*root, LR"(/DIR=C:\)"));
 }
@@ -101,48 +96,36 @@ TEST(UpdateInstallerCommandLine, RefusesAnInvocationThatCouldReinstallSomewhereU
 {
 	// An empty or relative install directory means "let Setup choose", which
 	// during a silent reinstall can only choose wrongly.
-	auto noDirectory = Invocation();
-	noDirectory.installDirectory.clear();
+	const InstallerInvocation noDirectory{ kInstaller, {}, kLog, true };
 	EXPECT_FALSE(BuildInstallerArguments(noDirectory).has_value());
 
-	auto relativeDirectory = Invocation();
-	relativeDirectory.installDirectory = L"sakura";
+	const InstallerInvocation relativeDirectory{ kInstaller, L"sakura", kLog, true };
 	EXPECT_FALSE(BuildInstallerArguments(relativeDirectory).has_value());
 
-	auto noInstaller = Invocation();
-	noInstaller.installerPath.clear();
+	const InstallerInvocation noInstaller{ {}, kDirectory, kLog, true };
 	EXPECT_FALSE(BuildInstallerArguments(noInstaller).has_value());
 
-	auto relativeInstaller = Invocation();
-	relativeInstaller.installerPath = L"sakura_install3-1-0-7300-x64.exe";
+	const InstallerInvocation relativeInstaller{ L"sakura_install3-1-0-7300-x64.exe", kDirectory, kLog, true };
 	EXPECT_FALSE(BuildInstallerArguments(relativeInstaller).has_value());
 
-	auto notAnExecutable = Invocation();
-	notAnExecutable.installerPath = LR"(C:\staging\sakura_install3-1-0-7300-x64.zip)";
+	const InstallerInvocation notAnExecutable{ LR"(C:\staging\sakura_install3-1-0-7300-x64.zip)", kDirectory, kLog, true };
 	EXPECT_FALSE(BuildInstallerArguments(notAnExecutable).has_value());
 
-	auto quotedInstaller = Invocation();
-	quotedInstaller.installerPath = LR"(C:\staging\evil".exe)";
+	const InstallerInvocation quotedInstaller{ LR"(C:\staging\evil".exe)", kDirectory, kLog, true };
 	EXPECT_FALSE(BuildInstallerArguments(quotedInstaller).has_value());
 
-	auto relativeLog = Invocation();
-	relativeLog.logPath = L"install.log";
+	const InstallerInvocation relativeLog{ kInstaller, kDirectory, L"install.log", true };
 	EXPECT_FALSE(BuildInstallerArguments(relativeLog).has_value());
 }
 
 TEST(UpdateInstallerCommandLine, AcceptsAUncInstallationAndACaseInsensitiveExecutableSuffix)
 {
-	auto unc = Invocation();
-	unc.installerPath = LR"(\\build\share\sakura_install3-1-0-7300-x64.EXE)";
-	unc.installDirectory = LR"(\\build\share\sakura)";
-	unc.logPath = LR"(\\build\share\install.log)";
+	const InstallerInvocation unc{ LR"(\\build\share\sakura_install3-1-0-7300-x64.EXE)", LR"(\\build\share\sakura)", LR"(\\build\share\install.log)", true };
 	const auto arguments = BuildInstallerArguments(unc);
 	ASSERT_TRUE(arguments.has_value());
 	EXPECT_TRUE(Contains(*arguments, LR"(/DIR=\\build\share\sakura)"));
 
-	auto forwardSlashes = Invocation();
-	forwardSlashes.installerPath = L"C:/staging/sakura_install3-1-0-7300-x64.exe";
-	forwardSlashes.installDirectory = L"C:/Program Files/sakura";
+	const InstallerInvocation forwardSlashes{ L"C:/staging/sakura_install3-1-0-7300-x64.exe", L"C:/Program Files/sakura", kLog, true };
 	EXPECT_TRUE(BuildInstallerArguments(forwardSlashes).has_value());
 }
 
@@ -187,14 +170,11 @@ TEST(UpdateInstallerCommandLine, PutsTheInstallerPathFirstOnTheCreateProcessComm
 	EXPECT_EQ(kExpectedCommandLine, *commandLine);
 
 	// A profile path containing a space becomes one quoted argv[0], not two arguments.
-	auto spaced = Invocation();
-	spaced.installerPath = LR"(C:\Users\Dev User\update\sakura_install3-1-0-7300-x64.exe)";
-	spaced.logPath.clear();
+	const InstallerInvocation spaced{ LR"(C:\Users\Dev User\update\sakura_install3-1-0-7300-x64.exe)", kDirectory, {}, true };
 	const auto spacedCommandLine = BuildInstallerCommandLine(spaced);
 	ASSERT_TRUE(spacedCommandLine.has_value());
 	EXPECT_EQ(kExpectedSpacedCommandLine, *spacedCommandLine);
 
-	auto refused = Invocation();
-	refused.installDirectory.clear();
+	const InstallerInvocation refused{ kInstaller, {}, kLog, true };
 	EXPECT_FALSE(BuildInstallerCommandLine(refused).has_value());
 }

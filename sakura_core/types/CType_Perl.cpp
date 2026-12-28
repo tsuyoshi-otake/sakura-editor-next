@@ -8,29 +8,28 @@
 
 #include "StdAfx.h"
 #include "types/CType.h"
-#include "doc/CEditDoc.h"
+#include "util/string_ex.h"
 #include "doc/CDocOutline.h"
-#include "doc/logic/CDocLine.h"
+#include "mem/CNativeW.h"
 #include "outline/CFuncInfoArr.h"
 #include "view/colors/EColorIndexType.h"
 
 /* Perl */
 //Jul. 08, 2001 JEPRO Perl ユーザーに贈る
 //Jul. 08, 2001 JEPRO 追加
-void CType_Perl::InitTypeConfigImp(STypeConfig* pType)
+void CType_Perl::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"Perl" );
-	wcscpy( pType->m_szTypeExts, L"cgi,pl,pm" );
+	defaults.Identify(L"Perl", L"cgi,pl,pm");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L"#", -1 );					/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_PERL;						/* アウトライン解析方法 */
-	pType->m_nKeyWordSetIdx[0]  = 11;								/* キーワードセット */
-	pType->m_nKeyWordSetIdx[1] = 12;								/* キーワードセット2 */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;			/* 半角数値を色分け表示 */
-	pType->m_ColorInfoArr[COLORIDX_BRACKET_PAIR].m_bDisp = true;	//対括弧の強調をデフォルトON	//Sep. 21, 2002 genta
-	pType->m_bStringLineOnly = true; // 文字列は行内のみ
+	defaults.LineComment( 0, L"#", -1 );					/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_PERL);						/* アウトライン解析方法 */
+	defaults.KeywordSet(0, 11);								/* キーワードセット */
+	defaults.KeywordSet(1, 12);								/* キーワードセット2 */
+	defaults.ShowColor(COLORIDX_DIGIT, true);			/* 半角数値を色分け表示 */
+	defaults.ShowColor(COLORIDX_BRACKET_PAIR, true);	//対括弧の強調をデフォルトON	//Sep. 21, 2002 genta
+	defaults.SingleLineStrings(); // 文字列は行内のみ
 }
 
 //	From Here Sep 8, 2000 genta
@@ -58,11 +57,12 @@ void CDocOutline::MakeFuncList_Perl( CFuncInfoArr* pcFuncInfoArr )
 	int			nWordIdx = 0;
 	int			nMaxWordLeng = 70;
 	int			nMode;
-	bool bExtEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	const bool bExtEol = IsExtEolEnabled();
 
 	CLogicInt	nLineCount;
-	for( nLineCount = CLogicInt(0); nLineCount <  m_pcDocRef->m_cDocLineMgr.GetLineCount(); ++nLineCount ){
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+	for( nLineCount = CLogicInt(0); nLineCount <  GetLineCount(); ++nLineCount ){
+		pLine = GetLine(nLineCount, &nLineLen);
+		if (!pLine) break;
 		nMode = 0;
 		for( i = 0; i < nLineLen; ++i ){
 			/* 1バイト文字だけを処理する */
@@ -143,10 +143,7 @@ void CDocOutline::MakeFuncList_Perl( CFuncInfoArr* pcFuncInfoArr )
 					  レイアウト位置(行頭からの表示桁位置、折り返しあり行位置)
 					*/
 					CLayoutPoint ptPosXY;
-					m_pcDocRef->m_cLayoutMgr.LogicToLayout(
-						CLogicPoint(CLogicInt(0), nLineCount),
-						&ptPosXY
-					);
+					if (!TryLogicToLayout(CLogicPoint(CLogicInt(0), nLineCount), &ptPosXY)) return;
 					//	Mar. 9, 2001
 					pcFuncInfoArr->AppendData( nLineCount + CLogicInt(1), ptPosXY.GetY2() + CLayoutInt(1), szWord, 0 );
 

@@ -6,14 +6,16 @@
 */
 #pragma once
 
+#include "terminal/contract/TerminalTargetTypes.h"
 #include "terminal/model/TerminalModel.h"
 #include "terminal/session/TerminalSession.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <compare>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -25,58 +27,18 @@
 
 namespace terminal {
 
-//! Numeric IDs are intentionally not interchangeable, even though their wire
-//! representation is an unsigned 64-bit value. Zero is reserved as invalid.
-template<typename Tag>
-struct TerminalNumericId final {
-	std::uint64_t value{};
-
-	[[nodiscard]] constexpr bool IsValid() const noexcept { return value != 0; }
-	explicit constexpr operator bool() const noexcept { return IsValid(); }
-	friend constexpr bool operator==(const TerminalNumericId&, const TerminalNumericId&) noexcept = default;
-	friend constexpr auto operator<=>(const TerminalNumericId&, const TerminalNumericId&) noexcept = default;
-};
-
-struct ProfileAuthorityGenerationTag;
-struct BridgeEpochTag;
-struct TerminalRuntimeGenerationTag;
-struct TerminalSessionIdTag;
-struct TerminalWindowIdTag;
-struct TerminalPaneIdTag;
-struct TerminalInstanceIdTag;
-struct TerminalTopologyRevisionTag;
 struct TerminalContentRevisionTag;
 struct HarnessRequestIdTag;
 
-using ProfileAuthorityGeneration = TerminalNumericId<ProfileAuthorityGenerationTag>;
-using BridgeEpoch = TerminalNumericId<BridgeEpochTag>;
-using TerminalRuntimeGeneration = TerminalNumericId<TerminalRuntimeGenerationTag>;
-using TerminalSessionId = TerminalNumericId<TerminalSessionIdTag>;
-using TerminalWindowId = TerminalNumericId<TerminalWindowIdTag>;
-using TerminalPaneId = TerminalNumericId<TerminalPaneIdTag>;
-using TerminalInstanceId = TerminalNumericId<TerminalInstanceIdTag>;
-using TerminalTopologyRevision = TerminalNumericId<TerminalTopologyRevisionTag>;
 using TerminalContentRevision = TerminalNumericId<TerminalContentRevisionTag>;
 using HarnessRequestId = TerminalNumericId<HarnessRequestIdTag>;
-
-struct EditorInstanceId final {
-	std::array<std::uint8_t, 16> value{};
-
-	[[nodiscard]] bool IsValid() const noexcept
-	{
-		for (const auto byte : value) if (byte != 0) return true;
-		return false;
-	}
-	friend constexpr bool operator==(const EditorInstanceId&, const EditorInstanceId&) noexcept = default;
-};
 
 struct BridgeId final {
 	std::array<std::uint8_t, 16> value{};
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
-		for (const auto byte : value) if (byte != 0) return true;
-		return false;
+		return std::ranges::any_of(value, [](auto byte) { return byte != 0; });
 	}
 	friend constexpr bool operator==(const BridgeId&, const BridgeId&) noexcept = default;
 };
@@ -86,8 +48,7 @@ struct HarnessOperationId final {
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
-		for (const auto byte : value) if (byte != 0) return true;
-		return false;
+		return std::ranges::any_of(value, [](auto byte) { return byte != 0; });
 	}
 	friend constexpr bool operator==(const HarnessOperationId&, const HarnessOperationId&) noexcept = default;
 };
@@ -97,8 +58,7 @@ struct HarnessMessageId final {
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
-		for (const auto byte : value) if (byte != 0) return true;
-		return false;
+		return std::ranges::any_of(value, [](auto byte) { return byte != 0; });
 	}
 	friend constexpr bool operator==(const HarnessMessageId&, const HarnessMessageId&) noexcept = default;
 };
@@ -108,25 +68,9 @@ struct HarnessRunId final {
 
 	[[nodiscard]] bool IsValid() const noexcept
 	{
-		for (const auto byte : value) if (byte != 0) return true;
-		return false;
+		return std::ranges::any_of(value, [](auto byte) { return byte != 0; });
 	}
 	friend constexpr bool operator==(const HarnessRunId&, const HarnessRunId&) noexcept = default;
-};
-
-struct TerminalTargetCoordinate final {
-	std::string profileId;
-	ProfileAuthorityGeneration profileGeneration;
-	EditorInstanceId editorId;
-	BridgeEpoch bridgeEpoch;
-	TerminalRuntimeGeneration runtimeGeneration;
-	std::uint64_t instanceGeneration{};
-	TerminalSessionId sessionId;
-	TerminalWindowId windowId;
-	TerminalPaneId paneId;
-	TerminalInstanceId instanceId;
-
-	friend bool operator==(const TerminalTargetCoordinate&, const TerminalTargetCoordinate&) = default;
 };
 
 enum class TerminalInstanceOrigin : std::uint8_t {
@@ -170,67 +114,155 @@ enum class TerminalInstanceOutcomeKind : std::uint8_t {
 
 //! Durable instance outcome. It is published only after the session's backend
 //! and I/O workers have reached their quiescence boundary.
-struct TerminalInstanceOutcome final {
-	TerminalInstanceOutcomeKind kind{ TerminalInstanceOutcomeKind::Failed };
-	std::optional<std::uint32_t> processExitCode;
-	std::optional<std::uint32_t> platformErrorCode;
-	bool backendQuiesced{};
-	bool readerQuiesced{};
-	bool writerQuiesced{};
-	TerminalContentRevision finalContentRevision;
-
-	[[nodiscard]] bool IsQuiescent() const noexcept
+class TerminalInstanceOutcome final {
+public:
+	//! State transitions publish one outcome after all three workers have
+	//! quiesced. An empty value is not a completion notification.
+	TerminalInstanceOutcome() = default;
+	[[nodiscard]] static TerminalInstanceOutcome AfterQuiescence(TerminalInstanceOutcomeKind kind,
+		TerminalContentRevision revision, std::optional<std::uint32_t> exitCode, std::uint32_t error) noexcept
 	{
-		return backendQuiesced && readerQuiesced && writerQuiesced;
+		TerminalInstanceOutcome result;
+		result.m_kind = kind;
+		result.m_finalContentRevision = revision;
+		result.m_processExitCode = exitCode;
+		if (error != 0) result.m_platformErrorCode = error;
+		return result;
 	}
+
+	[[nodiscard]] TerminalInstanceOutcomeKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] std::optional<std::uint32_t> ProcessExitCode() const noexcept { return m_processExitCode; }
+	[[nodiscard]] std::optional<std::uint32_t> PlatformErrorCode() const noexcept { return m_platformErrorCode; }
+	//! Revision zero is valid when termination precedes the first output.
+	//! Absence means the workers have not yet published a terminal outcome.
+	[[nodiscard]] std::optional<TerminalContentRevision> FinalContentRevision() const noexcept
+	{
+		return m_finalContentRevision;
+	}
+	[[nodiscard]] bool IsQuiescent() const noexcept { return FinalContentRevision().has_value(); }
+
+private:
+	TerminalInstanceOutcomeKind m_kind{ TerminalInstanceOutcomeKind::Failed };
+	std::optional<std::uint32_t> m_processExitCode;
+	std::optional<std::uint32_t> m_platformErrorCode;
+	std::optional<TerminalContentRevision> m_finalContentRevision;
 };
 
-struct TerminalCreateRequest final {
-	HarnessOperationId operationId;
-	//! Reserved identity is supplied to launch decoration before the session is
-	//! constructed. It fences bridge metadata from a late replacement.
-	TerminalInstanceId instanceId;
-	std::uint64_t instanceGeneration{};
-	TerminalInstanceOrigin origin{ TerminalInstanceOrigin::Interactive };
-	TerminalChildEnvironmentPolicy environmentPolicy{ TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim };
-	TerminalSessionId sessionId;
-	std::optional<TerminalWindowId> windowId;
-	TerminalPaneId paneId;
-	TerminalLaunchOptions launch;
-	std::optional<std::string> taskRunId;
+class TerminalCreateRequest final {
+public:
+	using Output = std::function<void(std::span<const std::uint8_t>)>;
+
+	[[nodiscard]] static TerminalCreateRequest Interactive(HarnessOperationId operation,
+		TerminalSessionId session, std::optional<TerminalWindowId> window, TerminalPaneId pane,
+		TerminalLaunchOptions launch)
+	{
+		TerminalCreateRequest request;
+		request.m_operationId = operation;
+		request.m_sessionId = session;
+		request.m_windowId = window;
+		request.m_paneId = pane;
+		request.m_launch = std::move(launch);
+		return request;
+	}
+
+	[[nodiscard]] static TerminalCreateRequest Task(HarnessOperationId operation,
+		TerminalChildEnvironmentPolicy policy, TerminalLaunchOptions launch, std::string runId, Output output)
+	{
+		TerminalCreateRequest request;
+		request.m_operationId = operation;
+		request.m_origin = TerminalInstanceOrigin::Task;
+		request.m_environmentPolicy = policy;
+		request.m_launch = std::move(launch);
+		request.m_taskRunId = std::move(runId);
+		request.m_taskOutput = std::move(output);
+		return request;
+	}
+
+	[[nodiscard]] HarnessOperationId OperationId() const noexcept { return m_operationId; }
+	[[nodiscard]] TerminalInstanceId InstanceId() const noexcept { return m_instanceId; }
+	[[nodiscard]] std::uint64_t InstanceGeneration() const noexcept { return m_instanceGeneration; }
+	[[nodiscard]] TerminalInstanceOrigin Origin() const noexcept { return m_origin; }
+	[[nodiscard]] TerminalChildEnvironmentPolicy EnvironmentPolicy() const noexcept { return m_environmentPolicy; }
+	[[nodiscard]] TerminalSessionId SessionId() const noexcept { return m_sessionId; }
+	[[nodiscard]] const std::optional<TerminalWindowId>& WindowId() const noexcept { return m_windowId; }
+	[[nodiscard]] TerminalPaneId PaneId() const noexcept { return m_paneId; }
+	[[nodiscard]] const TerminalLaunchOptions& Launch() const noexcept { return m_launch; }
+	[[nodiscard]] const std::optional<std::string>& TaskRunId() const noexcept { return m_taskRunId; }
+
+private:
+	friend class CTerminalRuntimeService;
+	friend class TerminalInstance;
+	TerminalCreateRequest() = default;
+
+	HarnessOperationId m_operationId{};
+	//! Only the runtime stamps the reserved identity before launch decoration.
+	TerminalInstanceId m_instanceId{};
+	std::uint64_t m_instanceGeneration{};
+	TerminalInstanceOrigin m_origin{ TerminalInstanceOrigin::Interactive };
+	TerminalChildEnvironmentPolicy m_environmentPolicy{ TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim };
+	TerminalSessionId m_sessionId{};
+	std::optional<TerminalWindowId> m_windowId;
+	TerminalPaneId m_paneId{};
+	TerminalLaunchOptions m_launch;
+	std::optional<std::string> m_taskRunId;
 	//! Observes each task read once, before any tab is required to exist.
-	std::function<void(std::span<const std::uint8_t>)> taskOutput;
+	Output m_taskOutput;
 };
 
-struct TerminalInstanceSnapshot final {
-	TerminalTargetCoordinate coordinate;
-	TerminalInstanceOrigin origin{ TerminalInstanceOrigin::Interactive };
-	TerminalChildEnvironmentPolicy environmentPolicy{ TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim };
-	std::optional<std::string> taskRunId;
-	TerminalInstanceState state{ TerminalInstanceState::Reserved };
-	TerminalSessionState sessionState{ TerminalSessionState::Idle };
-	std::uint32_t errorCode{};
-	TerminalContentRevision contentRevision;
-	std::wstring processName;
-	std::wstring profileLabel;
-	std::wstring sequenceTitle;
-	std::wstring initialWorkingDirectory;
-	std::size_t columns{};
-	std::size_t rows{};
-	std::size_t scrollbackSize{};
-	std::size_t scrollbackLimit{};
-	bool alternateScreen{};
-	//! Model-owned history ordinals and layout epoch: retained scrollback
-	//! row i is ordinal historyEvictedTotal + i + 1 in layoutGeneration's
-	//! coordinate space.  The capture index derives its coordinates from
-	//! these, independent of who consumed the scrollback change.
-	std::uint64_t historyAppendedTotal{};
-	std::uint64_t historyEvictedTotal{};
-	std::uint64_t layoutGeneration{};
-	std::optional<TerminalInstanceOutcome> outcome;
-	//! True once any Interactive input (keys, paste, send-keys, sendText) was
-	//! accepted. Protocol replies the terminal sends by itself do not count.
-	bool interactiveInputAccepted{};
+//! One observation spans the session state and the model revision. The
+//! strings belong to this value so moving it out of a callback cannot allocate.
+class TerminalInstanceSnapshot final {
+public:
+	struct Activity final {
+		const TerminalInstanceOrigin origin{ TerminalInstanceOrigin::Interactive };
+		const TerminalChildEnvironmentPolicy environmentPolicy{ TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim };
+		const TerminalInstanceState state{ TerminalInstanceState::Reserved };
+		const TerminalSessionState sessionState{ TerminalSessionState::Idle };
+		const std::uint32_t errorCode{};
+		const std::optional<TerminalInstanceOutcome> outcome{};
+		//! Protocol replies never count as interactive input.
+		const bool interactiveInputAccepted{};
+	};
+
+	struct Grid final {
+		const TerminalContentRevision contentRevision{};
+		const std::size_t columns{};
+		const std::size_t rows{};
+		const std::size_t scrollbackSize{};
+		const std::size_t scrollbackLimit{};
+		const bool alternateScreen{};
+		//! Model-owned history ordinals and layout epoch. Retained scrollback
+		//! row i is ordinal historyEvictedTotal + i + 1 in layoutGeneration's
+		//! coordinate space, independent of who consumed the scrollback change.
+		const std::uint64_t historyAppendedTotal{};
+		const std::uint64_t historyEvictedTotal{};
+		const std::uint64_t layoutGeneration{};
+	};
+
+	TerminalInstanceSnapshot() = default;
+	TerminalInstanceSnapshot(TerminalTargetCoordinate coordinate, std::optional<std::string> taskRunId,
+		std::wstring processName, std::wstring profileLabel, std::wstring sequenceTitle,
+		std::wstring initialWorkingDirectory, Activity lifecycle, Grid model) noexcept
+		: activity(lifecycle), grid(model), m_coordinate(std::move(coordinate)), m_taskRunId(std::move(taskRunId)),
+		  m_processName(std::move(processName)), m_profileLabel(std::move(profileLabel)),
+		  m_sequenceTitle(std::move(sequenceTitle)), m_initialWorkingDirectory(std::move(initialWorkingDirectory)) {}
+
+	const Activity activity{};
+	const Grid grid{};
+	[[nodiscard]] const TerminalTargetCoordinate& Coordinate() const noexcept { return m_coordinate; }
+	[[nodiscard]] const std::optional<std::string>& TaskRunId() const noexcept { return m_taskRunId; }
+	[[nodiscard]] const std::wstring& ProcessName() const noexcept { return m_processName; }
+	[[nodiscard]] const std::wstring& ProfileLabel() const noexcept { return m_profileLabel; }
+	[[nodiscard]] const std::wstring& SequenceTitle() const noexcept { return m_sequenceTitle; }
+	[[nodiscard]] const std::wstring& InitialWorkingDirectory() const noexcept { return m_initialWorkingDirectory; }
+
+private:
+	TerminalTargetCoordinate m_coordinate{};
+	std::optional<std::string> m_taskRunId;
+	std::wstring m_processName;
+	std::wstring m_profileLabel;
+	std::wstring m_sequenceTitle;
+	std::wstring m_initialWorkingDirectory;
 };
 
 enum class TerminalInstanceStartStatus : std::uint8_t {
@@ -242,9 +274,9 @@ enum class TerminalInstanceStartStatus : std::uint8_t {
 };
 
 struct TerminalInstanceStartResult final {
-	TerminalInstanceStartStatus status{ TerminalInstanceStartStatus::Unavailable };
-	std::uint32_t errorCode{};
-	std::wstring diagnostic;
+	const TerminalInstanceStartStatus status{ TerminalInstanceStartStatus::Unavailable };
+	const std::uint32_t errorCode{};
+	const std::wstring diagnostic{};
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == TerminalInstanceStartStatus::Started; }
 	[[nodiscard]] bool Cancelled() const noexcept { return status == TerminalInstanceStartStatus::StartCancelled; }
@@ -258,8 +290,8 @@ enum class TerminalInstanceCloseWaitStatus : std::uint8_t {
 };
 
 struct TerminalInstanceCloseWaitResult final {
-	TerminalInstanceCloseWaitStatus status{ TerminalInstanceCloseWaitStatus::Unavailable };
-	std::optional<TerminalInstanceOutcome> outcome;
+	const TerminalInstanceCloseWaitStatus status{ TerminalInstanceCloseWaitStatus::Unavailable };
+	const std::optional<TerminalInstanceOutcome> outcome{};
 
 	[[nodiscard]] bool IsQuiescent() const noexcept
 	{
@@ -284,14 +316,14 @@ enum class TerminalInstanceEventKind : std::uint8_t {
 };
 
 struct TerminalInstanceEvent final {
-	TerminalInstanceEventKind kind{ TerminalInstanceEventKind::StateChanged };
-	TerminalTargetCoordinate coordinate;
-	TerminalInstanceState state{ TerminalInstanceState::Reserved };
-	TerminalSessionState sessionState{ TerminalSessionState::Idle };
-	std::uint32_t errorCode{};
-	std::optional<TerminalInstanceOutcome> outcome;
+	const TerminalInstanceEventKind kind{ TerminalInstanceEventKind::StateChanged };
+	const TerminalTargetCoordinate coordinate{};
+	const TerminalInstanceState state{ TerminalInstanceState::Reserved };
+	const TerminalSessionState sessionState{ TerminalSessionState::Idle };
+	const std::uint32_t errorCode{};
+	const std::optional<TerminalInstanceOutcome> outcome{};
 	//! Present only for JobProcess.
-	std::optional<TerminalJobProcessEvent> jobProcess;
+	const std::optional<TerminalJobProcessEvent> jobProcess{};
 };
 
 using TerminalInstanceEventCallback = std::function<void(const TerminalInstanceEvent&)>;
@@ -301,11 +333,17 @@ using TerminalRuntimeEventCallback = TerminalInstanceEventCallback;
 //! through CTerminalSession without making runtime code depend on ConPTY.
 using TerminalRuntimeSessionFactory = std::function<std::unique_ptr<CTerminalSession>(TerminalSessionCallbacks)>;
 
-struct TerminalInstanceDependencies final {
-	TerminalRuntimeSessionFactory createSession;
+class TerminalInstanceDependencies final {
+public:
+	TerminalInstanceDependencies(TerminalRuntimeSessionFactory factory, TerminalTargetCoordinate coordinateBase)
+		: m_createSession(std::move(factory)), m_coordinateBase(std::move(coordinateBase)) {}
+
+private:
+	friend class TerminalInstance;
+	TerminalRuntimeSessionFactory m_createSession;
 	//! Immutable process authority coordinates copied into every instance before
 	//! its reserved instance/session/window/pane coordinates are applied.
-	TerminalTargetCoordinate coordinateBase;
+	TerminalTargetCoordinate m_coordinateBase;
 };
 
 //! The capture-index view of one resize.  The model's scrollback change is
@@ -314,7 +352,7 @@ struct TerminalInstanceDependencies final {
 //! under the model lock, replayed through the drain at the resize's own
 //! revision so the index records it in content-revision order.
 struct TerminalPendingResizeRecord final {
-	TerminalContentRevision revision;
+	TerminalContentRevision revision{};
 	std::uint64_t historyAppendedTotal{};
 	std::uint64_t historyEvictedTotal{};
 	std::uint64_t layoutGeneration{};
@@ -324,26 +362,45 @@ struct TerminalPendingResizeRecord final {
 	bool droppedPriorRecords{};
 };
 
-struct TerminalInstanceDrainResult final {
-	bool found{};
-	bool sessionRunning{};
-	bool sequenceChanged{};
-	bool synchronizedOutputCommitted{};
-	bool protocolInputPending{};
-	bool protocolInputRejected{};
-	std::size_t bytesDrained{};
-	TerminalScrollbackChange scrollbackChange;
-	std::vector<std::size_t> dirtyRows;
-	TerminalContentRevision contentRevision;
+class TerminalInstanceDrainResult final {
+public:
+	[[nodiscard]] bool Found() const noexcept { return m_found; }
+	[[nodiscard]] bool SessionRunning() const noexcept { return m_sessionRunning; }
+	[[nodiscard]] bool SequenceChanged() const noexcept { return m_sequenceChanged; }
+	[[nodiscard]] bool SynchronizedOutputCommitted() const noexcept { return m_synchronizedOutputCommitted; }
+	[[nodiscard]] bool ProtocolInputPending() const noexcept { return m_protocolInputPending; }
+	[[nodiscard]] bool ProtocolInputRejected() const noexcept { return m_protocolInputRejected; }
+	[[nodiscard]] std::size_t BytesDrained() const noexcept { return m_bytesDrained; }
+	[[nodiscard]] const TerminalScrollbackChange& ScrollbackChange() const noexcept { return m_scrollbackChange; }
+	[[nodiscard]] const std::vector<std::size_t>& DirtyRows() const noexcept { return m_dirtyRows; }
+	[[nodiscard]] TerminalContentRevision ContentRevision() const noexcept { return m_contentRevision; }
+	[[nodiscard]] const std::vector<TerminalPendingResizeRecord>& ResizeRecords() const noexcept { return m_resizeRecords; }
+	[[nodiscard]] std::uint64_t HistoryAppendedTotal() const noexcept { return m_historyAppendedTotal; }
+	[[nodiscard]] std::uint64_t HistoryEvictedTotal() const noexcept { return m_historyEvictedTotal; }
+	[[nodiscard]] std::uint64_t LayoutGeneration() const noexcept { return m_layoutGeneration; }
+	[[nodiscard]] const std::optional<std::wstring>& ClipboardWrite() const noexcept { return m_clipboardWrite; }
+
+private:
+	friend class TerminalInstance;
+	bool m_found{};
+	bool m_sessionRunning{};
+	bool m_sequenceChanged{};
+	bool m_synchronizedOutputCommitted{};
+	bool m_protocolInputPending{};
+	bool m_protocolInputRejected{};
+	std::size_t m_bytesDrained{};
+	TerminalScrollbackChange m_scrollbackChange{};
+	std::vector<std::size_t> m_dirtyRows{};
+	TerminalContentRevision m_contentRevision{};
 	//! Resize-time scrollback changes waiting for this drain, in the order
 	//! their revisions were allocated.
-	std::vector<TerminalPendingResizeRecord> resizeRecords;
+	std::vector<TerminalPendingResizeRecord> m_resizeRecords{};
 	//! Model-owned lifetime history totals and layout epoch at drain time.
-	std::uint64_t historyAppendedTotal{};
-	std::uint64_t historyEvictedTotal{};
-	std::uint64_t layoutGeneration{};
+	std::uint64_t m_historyAppendedTotal{};
+	std::uint64_t m_historyEvictedTotal{};
+	std::uint64_t m_layoutGeneration{};
 	//! Latest OSC 52 clipboard write decoded during this drain.
-	std::optional<std::wstring> clipboardWrite;
+	std::optional<std::wstring> m_clipboardWrite{};
 };
 
 struct TerminalInstanceResizeResult final {
@@ -388,17 +445,17 @@ enum class TerminalNamedKey : std::uint8_t {
 };
 
 struct TerminalInputAction final {
-	TerminalInputActionKind kind{ TerminalInputActionKind::LiteralText };
-	std::u16string text;
-	TerminalNamedKey key{ TerminalNamedKey::Enter };
+	const TerminalInputActionKind kind{ TerminalInputActionKind::LiteralText };
+	const std::u16string text{};
+	const TerminalNamedKey key{ TerminalNamedKey::Enter };
 };
 
 struct TerminalInputBatch final {
-	HarnessOperationId operationId;
-	TerminalTargetCoordinate target;
-	std::vector<TerminalInputAction> actions;
-	std::uint16_t repeatCount{ 1 };
-	std::chrono::steady_clock::time_point deadline{};
+	const HarnessOperationId operationId{};
+	const TerminalTargetCoordinate target{};
+	const std::vector<TerminalInputAction> actions{};
+	const std::uint16_t repeatCount{ 1 };
+	const std::chrono::steady_clock::time_point deadline{};
 };
 
 enum class TerminalInputResultCode : std::uint8_t {
@@ -416,18 +473,18 @@ enum class TerminalInputResultCode : std::uint8_t {
 };
 
 struct TerminalInputResult final {
-	TerminalInputResultCode code{ TerminalInputResultCode::NotRunning };
-	std::uint32_t errorCode{};
-	TerminalContentRevision contentRevision;
+	const TerminalInputResultCode code{ TerminalInputResultCode::NotRunning };
+	const std::uint32_t errorCode{};
+	const TerminalContentRevision contentRevision{};
 };
 
 struct TerminalCaptureCoordinates final {
-	TerminalRuntimeGeneration runtimeGeneration;
-	TerminalInstanceId instanceId;
-	std::uint64_t instanceGeneration{};
-	std::uint64_t screenEpoch{};
-	TerminalContentRevision revision;
-	std::uint64_t scrollbackBaseOrdinal{};
+	const TerminalRuntimeGeneration runtimeGeneration{};
+	const TerminalInstanceId instanceId{};
+	const std::uint64_t instanceGeneration{};
+	const std::uint64_t screenEpoch{};
+	const TerminalContentRevision revision{};
+	const std::uint64_t scrollbackBaseOrdinal{};
 };
 
 struct TerminalRowRange final {
@@ -438,23 +495,34 @@ struct TerminalRowRange final {
 };
 
 struct TerminalCaptureCursor final {
-	std::uint8_t version{ 1 };
-	TerminalRuntimeGeneration runtimeGeneration;
-	TerminalInstanceId instanceId;
-	std::uint64_t instanceGeneration{};
-	std::uint64_t screenEpoch{};
-	TerminalContentRevision revision;
-	std::uint64_t scrollbackBaseOrdinal{};
+	const std::uint8_t version{ 1 };
+	const TerminalRuntimeGeneration runtimeGeneration{};
+	const TerminalInstanceId instanceId{};
+	const std::uint64_t instanceGeneration{};
+	const std::uint64_t screenEpoch{};
+	const TerminalContentRevision revision{};
+	const std::uint64_t scrollbackBaseOrdinal{};
 
 	friend constexpr bool operator==(const TerminalCaptureCursor&, const TerminalCaptureCursor&) noexcept = default;
 };
 
-struct TerminalCapturedLine final {
-	std::int64_t firstRow{};
-	std::int64_t lastRow{};
-	bool wrapped{};
-	bool joined{};
-	std::u16string text;
+class TerminalCapturedLine final {
+public:
+	TerminalCapturedLine(std::int64_t row, bool wrapped, std::u16string text)
+		: m_firstRow(row), m_lastRow(row), m_wrapped(wrapped), m_text(std::move(text)) {}
+
+	[[nodiscard]] std::int64_t FirstRow() const noexcept { return m_firstRow; }
+	[[nodiscard]] std::int64_t LastRow() const noexcept { return m_lastRow; }
+	[[nodiscard]] bool Wrapped() const noexcept { return m_wrapped; }
+	[[nodiscard]] bool Joined() const noexcept { return FirstRow() != LastRow(); }
+	[[nodiscard]] const std::u16string& Text() const noexcept { return m_text; }
+
+private:
+	friend class TerminalCaptureExtractionResult;
+	std::int64_t m_firstRow;
+	std::int64_t m_lastRow;
+	bool m_wrapped;
+	std::u16string m_text;
 };
 
 struct TerminalCaptureLimits final {
@@ -485,27 +553,27 @@ enum class TerminalCaptureTruncationReason : std::uint8_t {
 };
 
 struct TerminalCaptureRequest final {
-	HarnessOperationId operationId;
-	TerminalTargetCoordinate target;
-	std::optional<std::int64_t> startLine;
-	std::optional<std::int64_t> endLine;
-	bool joinWrappedLines{};
-	std::optional<TerminalCaptureCursor> since;
-	TerminalCaptureLimits limits;
-	std::chrono::steady_clock::time_point deadline{};
+	const HarnessOperationId operationId{};
+	const TerminalTargetCoordinate target{};
+	const std::optional<std::int64_t> startLine{};
+	const std::optional<std::int64_t> endLine{};
+	const bool joinWrappedLines{};
+	const std::optional<TerminalCaptureCursor> since{};
+	const TerminalCaptureLimits limits{};
+	const std::chrono::steady_clock::time_point deadline{};
 };
 
 struct TerminalCaptureResult final {
-	TerminalCaptureResultCode code{ TerminalCaptureResultCode::NotRunning };
-	TerminalCaptureCoordinates coordinates;
-	std::vector<TerminalCapturedLine> lines;
-	TerminalCaptureCursor earliestCursor;
-	TerminalCaptureCursor nextCursor;
-	bool alternateScreen{};
-	bool gap{};
-	bool resyncSnapshot{};
-	bool truncated{};
-	TerminalCaptureTruncationReason truncationReason{ TerminalCaptureTruncationReason::None };
+	const TerminalCaptureResultCode code{ TerminalCaptureResultCode::NotRunning };
+	const TerminalCaptureCoordinates coordinates{};
+	const std::vector<TerminalCapturedLine> lines{};
+	const TerminalCaptureCursor earliestCursor{};
+	const TerminalCaptureCursor nextCursor{};
+	const bool alternateScreen{};
+	const bool gap{};
+	const bool resyncSnapshot{};
+	const bool truncated{};
+	const TerminalCaptureTruncationReason truncationReason{ TerminalCaptureTruncationReason::None };
 };
 
 //! Common operation status used by topology, snapshot, resize, and runtime
@@ -529,10 +597,10 @@ enum class TerminalRuntimeOperationCode : std::uint8_t {
 };
 
 struct TerminalCreateResult final {
-	TerminalRuntimeOperationCode code{ TerminalRuntimeOperationCode::InternalError };
-	TerminalInstanceId instanceId;
-	std::uint64_t instanceGeneration{};
-	std::optional<TerminalInstanceOutcome> outcome;
+	const TerminalRuntimeOperationCode code{ TerminalRuntimeOperationCode::InternalError };
+	const TerminalInstanceId instanceId{};
+	const std::uint64_t instanceGeneration{};
+	const std::optional<TerminalInstanceOutcome> outcome{};
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
@@ -541,127 +609,132 @@ struct TerminalCreateResult final {
 };
 
 struct TerminalSnapshotRequest final {
-	TerminalTargetCoordinate target;
+	const TerminalTargetCoordinate target{};
 };
 
 struct TerminalSnapshotResult final {
-	TerminalRuntimeOperationCode code;
-	std::optional<TerminalInstanceSnapshot> snapshot;
+	const TerminalRuntimeOperationCode code{};
+	const std::optional<TerminalInstanceSnapshot> snapshot{};
 };
 
 struct TerminalResizeRequest final {
-	HarnessOperationId operationId;
-	TerminalTargetCoordinate target;
-	TerminalSize size;
-	std::chrono::steady_clock::time_point deadline{};
+	const HarnessOperationId operationId{};
+	const TerminalTargetCoordinate target{};
+	const TerminalSize size{};
+	const std::chrono::steady_clock::time_point deadline{};
 };
 
 struct TerminalResizeResult final {
-	TerminalRuntimeOperationCode code;
+	const TerminalRuntimeOperationCode code{};
 };
 
 struct TerminalTopologyResult final {
-	TerminalRuntimeOperationCode code{ TerminalRuntimeOperationCode::InternalError };
-	TerminalTopologyRevision revision;
-	std::optional<TerminalSessionId> sessionId;
-	std::optional<TerminalWindowId> windowId;
-	std::optional<TerminalPaneId> paneId;
-	std::optional<TerminalInstanceId> instanceId;
+	const TerminalRuntimeOperationCode code{ TerminalRuntimeOperationCode::InternalError };
+	const TerminalTopologyRevision revision{};
+	const std::optional<TerminalSessionId> sessionId{};
+	const std::optional<TerminalWindowId> windowId{};
+	const std::optional<TerminalPaneId> paneId{};
+	const std::optional<TerminalInstanceId> instanceId{};
 };
 
 struct TerminalSessionCreateRequest final {
-	HarnessOperationId operationId;
-	TerminalSessionId sessionId;
-	std::string name;
-	bool detached{ true };
+	const HarnessOperationId operationId{};
+	const TerminalSessionId sessionId{};
+	const std::string name{};
+	const bool detached{ true };
 	//! Optional per-instance launch requested by a UI projection. The runtime
 	//! still resolves and decorates a private copy before session creation.
-	std::optional<TerminalLaunchOptions> launch;
+	const std::optional<TerminalLaunchOptions> launch{};
 };
 
 struct TerminalWindowCreateRequest final {
-	HarnessOperationId operationId;
-	TerminalSessionId sessionId;
-	std::optional<TerminalWindowId> windowId;
-	std::string name;
-	bool detached{ true };
-	std::optional<TerminalLaunchOptions> launch;
-};
-
-enum class TerminalPaneOrientation : std::uint8_t {
-	Horizontal,
-	Vertical,
+	const HarnessOperationId operationId{};
+	const TerminalSessionId sessionId{};
+	const std::optional<TerminalWindowId> windowId{};
+	const std::string name{};
+	const bool detached{ true };
+	const std::optional<TerminalLaunchOptions> launch{};
 };
 
 struct TerminalPaneSplitRequest final {
-	HarnessOperationId operationId;
-	TerminalPaneId paneId;
-	TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
-	bool detached{};
-	std::optional<TerminalLaunchOptions> launch;
+	const HarnessOperationId operationId{};
+	const TerminalPaneId paneId{};
+	const TerminalPaneOrientation orientation{ TerminalPaneOrientation::Horizontal };
+	const bool detached{};
+	const std::optional<TerminalLaunchOptions> launch{};
 };
 
 struct TerminalWindowSelectRequest final {
-	HarnessOperationId operationId;
-	TerminalWindowId windowId;
+	const HarnessOperationId operationId{};
+	const TerminalWindowId windowId{};
 };
 
 struct TerminalPaneSelectRequest final {
-	HarnessOperationId operationId;
-	TerminalPaneId paneId;
+	const HarnessOperationId operationId{};
+	const TerminalPaneId paneId{};
 };
 
 struct TerminalPaneCloseRequest final {
-	HarnessOperationId operationId;
-	TerminalPaneId paneId;
+	const HarnessOperationId operationId{};
+	const TerminalPaneId paneId{};
 };
 
 struct TerminalWindowCloseRequest final {
-	HarnessOperationId operationId;
-	TerminalWindowId windowId;
+	const HarnessOperationId operationId{};
+	const TerminalWindowId windowId{};
 };
 
 struct TerminalSessionCloseRequest final {
-	HarnessOperationId operationId;
-	TerminalSessionId sessionId;
+	const HarnessOperationId operationId{};
+	const TerminalSessionId sessionId{};
 };
 
 class TerminalSubscription final {
 public:
+	//! Dispatch snapshots hold weak references. A callback already admitted on
+	//! another thread can finish, but cannot keep this route open after Reset.
+	class Listener final {
+	public:
+		explicit Listener(TerminalRuntimeEventCallback callback) noexcept
+			: m_callback(std::move(callback)) {}
+
+		void Deliver(const TerminalInstanceEvent& event) const
+		{
+			if (m_active.load()) m_callback(event);
+		}
+	private:
+		friend class TerminalSubscription;
+		std::atomic<bool> m_active{ true };
+		const TerminalRuntimeEventCallback m_callback;
+	};
+
 	TerminalSubscription() noexcept = default;
-	explicit TerminalSubscription(std::function<void()> release) noexcept
-		: m_release(std::move(release))
-	{
-	}
 	TerminalSubscription(const TerminalSubscription&) = delete;
 	TerminalSubscription& operator=(const TerminalSubscription&) = delete;
-	TerminalSubscription(TerminalSubscription&& other) noexcept
-		: m_release(std::move(other.m_release))
-	{
-	}
+	TerminalSubscription(TerminalSubscription&&) noexcept = default;
 	TerminalSubscription& operator=(TerminalSubscription&& other) noexcept
 	{
 		if (this != &other) {
 			Reset();
-			m_release = std::move(other.m_release);
+			m_listener = std::move(other.m_listener);
 		}
 		return *this;
 	}
 	~TerminalSubscription() { Reset(); }
 
-	explicit operator bool() const noexcept { return static_cast<bool>(m_release); }
+	explicit operator bool() const noexcept { return static_cast<bool>(m_listener); }
 	void Reset() noexcept
 	{
-		if (!m_release) return;
-		try {
-			m_release();
-		} catch (...) {
-		}
-		m_release = {};
+		if (!m_listener) return;
+		m_listener->m_active.store(false);
+		m_listener.reset();
 	}
 
 private:
-	std::function<void()> m_release;
+	friend class ITerminalRuntimeService;
+	explicit TerminalSubscription(std::shared_ptr<Listener> listener) noexcept
+		: m_listener(std::move(listener)) {}
+	std::shared_ptr<Listener> m_listener;
 };
 
 enum class TerminalRuntimeCloseWaitStatus : std::uint8_t {

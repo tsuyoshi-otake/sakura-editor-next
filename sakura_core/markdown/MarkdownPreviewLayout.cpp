@@ -67,8 +67,8 @@ PreviewPaneLayout CalculateMarkdownPreviewLayout(int left, int right, unsigned i
 	const auto dividerWidth = std::min(available, std::max(1, ScaleDip(1, dpi)));
 	const auto contentWidth = available - dividerWidth;
 	int editorWidth = contentWidth;
-	int previewWidth = 0;
 	if (contentWidth > 1) {
+		int previewWidth;
 		const auto minimumEditor = ScaleDip(kMinimumEditorWidthDip, dpi);
 		const auto minimumPreview = ScaleDip(kMinimumPreviewWidthDip, dpi);
 		const auto preferredPreview = ScaleDip(kPreferredPreviewWidthDip, dpi);

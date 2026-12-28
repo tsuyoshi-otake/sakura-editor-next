@@ -5,13 +5,16 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <exception>
 
 #include "workbench/agent/AgentWorkspacesModel.h"
+#include "cxx/ResourceHolder.hpp"
 
 #include <Windows.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <utility>
 #include <vector>
 
 namespace workbench::agent {
@@ -35,18 +38,18 @@ std::wstring Utf8ToWide(std::string_view value)
 
 std::wstring DisplayName(const worktree::GitWorktreeRecord& record)
 {
-	const std::filesystem::path path(record.path);
+	const std::filesystem::path path(record.Path());
 	auto name = path.filename().wstring();
 	if (name.empty()) name = path.root_name().wstring();
-	return name.empty() ? record.path : name;
+	return name.empty() ? record.Path() : name;
 }
 
 std::wstring BranchLabel(const worktree::GitWorktreeRecord& record)
 {
-	if (record.bare) return L"Bare";
-	if (record.detached || !record.branch) return L"Detached";
+	if (record.Bare()) return L"Bare";
+	if (record.Detached() || !record.Branch()) return L"Detached";
 	constexpr std::string_view prefix = "refs/heads/";
-	const std::string_view branch = *record.branch;
+	const std::string_view branch = *record.Branch();
 	return Utf8ToWide(branch.starts_with(prefix) ? branch.substr(prefix.size()) : branch);
 }
 
@@ -79,15 +82,12 @@ std::optional<std::wstring> ResolvePhysicalDirectoryIdentity(
 			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 			FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 		if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
-		struct HandleCloser final {
-			HANDLE value;
-			~HandleCloser() { if (value != INVALID_HANDLE_VALUE) ::CloseHandle(value); }
-		} closer{ handle };
-		DWORD required = ::GetFinalPathNameByHandleW(handle, nullptr, 0,
+		const cxx::ResourceHolder<&::CloseHandle> directory{ handle };
+		DWORD required = ::GetFinalPathNameByHandleW(directory.get(), nullptr, 0,
 			FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
 		if (required == 0 || required > 32767) return std::nullopt;
 		std::vector<wchar_t> buffer(static_cast<std::size_t>(required) + 1U, L'\0');
-		const DWORD written = ::GetFinalPathNameByHandleW(handle, buffer.data(),
+		const DWORD written = ::GetFinalPathNameByHandleW(directory.get(), buffer.data(),
 			static_cast<DWORD>(buffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
 		if (written == 0 || written >= buffer.size()) return std::nullopt;
 		std::wstring result(buffer.data(), written);
@@ -107,9 +107,32 @@ std::optional<std::wstring> ResolvePhysicalDirectoryIdentity(
 		result = std::move(normalized);
 		while (result.size() > 4 && result.back() == L'\\') result.pop_back();
 		return result;
-	} catch (...) {
+	} catch (const std::exception&) {
 		return std::nullopt;
 	}
+}
+
+AgentWorkspacesProjectionResult::AgentWorkspacesProjectionResult(
+	std::vector<AgentWorktreeRow> rows, std::wstring_view selectedIdentity)
+	: m_status(EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable)
+{
+	std::optional<std::size_t> current;
+	std::optional<std::size_t> selected;
+	for (std::size_t index = 0; index < rows.size(); ++index) {
+		if (rows[index].windowState == EAgentWorktreeWindowState::ThisWindow) {
+			if (current) {
+				m_status = EAgentWorkspacesProjectionStatus::AmbiguousCurrentWorktree;
+				return;
+			}
+			current = index;
+		}
+		if (!selected && !selectedIdentity.empty() && rows[index].identity == selectedIdentity) selected = index;
+	}
+	if (!current) return;
+	m_rows = std::move(rows);
+	m_currentIndex = current;
+	m_selectedIndex = selected.value_or(*current);
+	m_status = EAgentWorkspacesProjectionStatus::Succeeded;
 }
 
 AgentWorkspacesProjectionResult ProjectAgentWorkspaces(
@@ -118,19 +141,15 @@ AgentWorkspacesProjectionResult ProjectAgentWorkspaces(
 	const std::wstring_view selectedIdentity,
 	const AgentDirectoryIdentityResolver& identityResolver)
 {
-	AgentWorkspacesProjectionResult result;
 	if (workspacePath.empty()) {
-		result.status = EAgentWorkspacesProjectionStatus::NoWorkspace;
-		return result;
+		return AgentWorkspacesProjectionResult(EAgentWorkspacesProjectionStatus::NoWorkspace);
 	}
 	if (!identityResolver) {
-		result.status = EAgentWorkspacesProjectionStatus::InvalidWorkspacePath;
-		return result;
+		return AgentWorkspacesProjectionResult(EAgentWorkspacesProjectionStatus::InvalidWorkspacePath);
 	}
 	const auto physicalWorkspace = identityResolver(workspacePath);
 	if (!physicalWorkspace) {
-		result.status = EAgentWorkspacesProjectionStatus::InvalidWorkspacePath;
-		return result;
+		return AgentWorkspacesProjectionResult(EAgentWorkspacesProjectionStatus::InvalidWorkspacePath);
 	}
 
 	std::optional<std::size_t> currentIndex;
@@ -143,63 +162,40 @@ AgentWorkspacesProjectionResult ProjectAgentWorkspaces(
 			currentSpecificity = physicalWorktree.size();
 			ambiguous = false;
 		} else if (physicalWorktree.size() == currentSpecificity
-			&& records[index].identity != records[*currentIndex].identity) {
+			&& records[index].Identity() != records[*currentIndex].Identity()) {
 			ambiguous = true;
 		}
 	};
 	// Git normally reports the final DOS path it registered. This fast path is
 	// O(N) string work and keeps directory handles off the UI path.
 	for (std::size_t index = 0; index < records.size(); ++index) {
-		consider(index, records[index].identity);
+		consider(index, records[index].Identity());
 	}
 	// A junction, symlink, or SUBST alias may make the registered lexical path
 	// differ from the opened folder's final path. Resolve a bounded fallback set;
 	// a repository with more records fails closed instead of doing unbounded I/O.
 	if (!currentIndex && records.size() <= kMaximumPhysicalFallbackRecords) {
 		for (std::size_t index = 0; index < records.size(); ++index) {
-			const auto physicalWorktree = identityResolver(records[index].path);
+			const auto physicalWorktree = identityResolver(records[index].Path());
 			if (physicalWorktree) consider(index, *physicalWorktree);
 		}
 	}
 	if (ambiguous) {
-		result.status = EAgentWorkspacesProjectionStatus::AmbiguousCurrentWorktree;
-		return result;
+		return AgentWorkspacesProjectionResult(EAgentWorkspacesProjectionStatus::AmbiguousCurrentWorktree);
 	}
 	if (!currentIndex) {
-		result.status = EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable;
-		return result;
+		return AgentWorkspacesProjectionResult(EAgentWorkspacesProjectionStatus::CurrentWorktreeUnavailable);
 	}
 
-	result.rows.reserve(records.size());
+	std::vector<AgentWorktreeRow> rows;
+	rows.reserve(records.size());
 	for (std::size_t index = 0; index < records.size(); ++index) {
 		const auto& record = records[index];
-		result.rows.push_back({
-			.path = record.path,
-			.identity = record.identity,
-			.name = DisplayName(record),
-			.branch = BranchLabel(record),
-			.head = HeadLabel(record.head),
-			.windowState = currentIndex && *currentIndex == index
-				? EAgentWorktreeWindowState::ThisWindow
-				: EAgentWorktreeWindowState::OpenInNewWindow,
-			.detached = record.detached,
-			.bare = record.bare,
-			.locked = record.locked,
-			.prunable = record.prunable,
-		});
+		rows.emplace_back(record.Path(), record.Identity(), DisplayName(record), BranchLabel(record), HeadLabel(record.Head()),
+			*currentIndex == index ? EAgentWorktreeWindowState::ThisWindow : EAgentWorktreeWindowState::OpenInNewWindow,
+			record.Detached(), record.Bare(), record.Locked(), record.Prunable());
 	}
-	result.currentIndex = currentIndex;
-	if (!selectedIdentity.empty()) {
-		const auto selected = std::ranges::find(result.rows, selectedIdentity,
-			&AgentWorktreeRow::identity);
-		if (selected != result.rows.end()) {
-			result.selectedIndex = static_cast<std::size_t>(selected - result.rows.begin());
-		}
-	}
-	if (!result.selectedIndex && currentIndex) result.selectedIndex = currentIndex;
-	if (!result.selectedIndex && !result.rows.empty()) result.selectedIndex = 0;
-	result.status = EAgentWorkspacesProjectionStatus::Succeeded;
-	return result;
+	return AgentWorkspacesProjectionResult(std::move(rows), selectedIdentity);
 }
 
 } // namespace workbench::agent

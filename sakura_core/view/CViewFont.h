@@ -11,11 +11,13 @@
 
 #include "doc/CDocTypeSetting.h" // ColorInfo !!
 
+struct SFONT;
+
 class CViewFont{
 	using Me = CViewFont;
 
 public:
-	CViewFont(const LOGFONT *plf, bool bMiniMap = false)
+	explicit CViewFont(const LOGFONT *plf, bool bMiniMap = false)
 	{
 		m_bMiniMap = bMiniMap;
 		CreateFonts(plf);
@@ -35,6 +37,8 @@ public:
 		CreateFonts(plf);
 	}
 
+	// 属性と実際に選んだフォントは同じ設定から一度に確定する。
+	[[nodiscard]] SFONT ChooseFont(int fontNo, SFontAttr attributes) const;
 	HFONT ChooseFontHandle( int fontNo, SFontAttr sFontAttr ) const;		/* フォントを選ぶ */
 
 	HFONT GetFontHan() const
@@ -59,7 +63,5 @@ private:
 	LOGFONT	m_LogFont;
 	bool	m_bMiniMap;
 };
-
-CViewFont* GetViewFont(bool isMiniMap);
 
 #endif /* SAKURA_CVIEWFONT_650DC4AC_DEA2_4652_B47A_6CA998C2F9EF_H_ */

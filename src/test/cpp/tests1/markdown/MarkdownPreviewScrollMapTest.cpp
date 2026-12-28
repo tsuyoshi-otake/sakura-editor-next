@@ -8,21 +8,16 @@
 namespace markdown {
 namespace {
 
-struct RenderLine final {
-	std::size_t sourceLine = 0;
-	int top = 0;
-};
-
 //! Source lines 0, 2, 5 and 9 render at four ascending rows. The gaps are the
 //! blank/continuation lines a Markdown block absorbs.
-[[nodiscard]] std::vector<RenderLine> SampleLines()
+[[nodiscard]] std::vector<PreviewScrollRow> SampleLines()
 {
 	return { { 0, 0 }, { 2, 40 }, { 5, 90 }, { 9, 150 } };
 }
 
 TEST(MarkdownPreviewScrollMap, EmptyLayoutMapsNeitherDirection)
 {
-	const std::vector<RenderLine> empty;
+	const std::vector<PreviewScrollRow> empty;
 	EXPECT_FALSE(PreviewTopForSourceLine(empty, 0).has_value());
 	EXPECT_FALSE(PreviewTopForSourceLine(empty, 7).has_value());
 	EXPECT_FALSE(SourceLineForPreviewScroll(empty, 0).has_value());
@@ -73,18 +68,28 @@ TEST(MarkdownPreviewScrollMap, RoundTripFromARenderedRowIsStable)
 {
 	const auto lines = SampleLines();
 	for (const auto& line : lines) {
-		const auto top = PreviewTopForSourceLine(lines, line.sourceLine);
+		const auto top = PreviewTopForSourceLine(lines, line.SourceLine());
 		ASSERT_TRUE(top.has_value());
 		const auto back = SourceLineForPreviewScroll(lines, *top);
 		ASSERT_TRUE(back.has_value());
-		EXPECT_EQ(line.sourceLine, *back);
+		EXPECT_EQ(line.SourceLine(), *back);
 		EXPECT_EQ(top, PreviewTopForSourceLine(lines, *back));
 	}
 }
 
+TEST(MarkdownPreviewScrollMap, RestoringAnAnchorAfterLineInsertionPreservesItsOffset)
+{
+	const std::vector<PreviewScrollRow> before{ { 1, 8 }, { 2, 28 }, { 2, 48 } };
+	const auto saved = CapturePreviewScrollAnchor(before, 53);
+	ASSERT_TRUE(saved);
+	const std::vector<PreviewScrollRow> after{ { 0, 8 }, { 1, 28 }, { 2, 48 }, { 2, 68 } };
+	EXPECT_EQ(73, RestorePreviewScrollAnchor(after, *saved));
+	EXPECT_EQ(2u, SourceLineForPreviewScroll(after, 73));
+}
+
 TEST(MarkdownPreviewScrollMap, ASingleRenderedRowAbsorbsEveryPosition)
 {
-	const std::vector<RenderLine> lines = { { 3, 12 } };
+	const std::vector<PreviewScrollRow> lines = { { 3, 12 } };
 	EXPECT_EQ(12, PreviewTopForSourceLine(lines, 0));
 	EXPECT_EQ(12, PreviewTopForSourceLine(lines, 3));
 	EXPECT_EQ(12, PreviewTopForSourceLine(lines, 99));

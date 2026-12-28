@@ -8,12 +8,15 @@
 #include "StdAfx.h"
 
 #include "config/CConfigurationService.h"
+#include "config/ChangeListeners.h"
 
+#include <iterator>
 #include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cctype>
-#include <deque>
+#include <array>
+#include <type_traits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -67,9 +70,8 @@ std::wstring SourceIdKey(std::string_view sourceId)
 {
 	std::wstring result;
 	result.reserve(sourceId.size());
-	for (const unsigned char character : sourceId) {
-		result.push_back(static_cast<wchar_t>(character));
-	}
+	std::transform(sourceId.begin(), sourceId.end(), std::back_inserter(result),
+		[](unsigned char character) { return static_cast<wchar_t>(character); });
 	return result;
 }
 
@@ -237,13 +239,11 @@ bool SatisfiesConstraint(const ConfigurationValue& value, const ConfigurationVal
 			return false;
 		}
 		if (constraint.arrayItemsMustBeStrings) {
-			for (const auto& item : *array) {
-				const auto string = std::get_if<std::wstring>(&item.Value());
-				if (!string || (constraint.maximumArrayItemStringLength
-					&& string->size() > *constraint.maximumArrayItemStringLength)) {
-					return false;
-				}
-			}
+			return std::all_of(array->begin(), array->end(), [&constraint](const auto& item) {
+				const auto* text = std::get_if<std::wstring>(&item.Value());
+				return text && (!constraint.maximumArrayItemStringLength
+					|| text->size() <= *constraint.maximumArrayItemStringLength);
+			});
 		}
 	}
 	return true;
@@ -366,20 +366,32 @@ std::wstring ReplaceRequestIdentity(
 	return identity;
 }
 
-struct PreparedBatchReplacement final {
-	ConfigurationSource source;
-	std::map<std::string, ConfigurationValue, std::less<>> entries;
-	std::optional<std::uint64_t> expectedRevision;
-	std::wstring sourceIdentity;
+using EntryMap = std::map<std::string, ConfigurationValue, std::less<>>;
+
+// Keep a validated replacement movable until its owner commits the batch.
+// Sources are borrowed only for this synchronous ReplaceSources call.
+class PreparedBatchReplacement final {
+public:
+	PreparedBatchReplacement(const ConfigurationSourceReplacement& input, std::wstring identity, EntryMap entries)
+		: source(input.source), expectedRevision(input.expectedRevision),
+		  sourceIdentity(std::move(identity)), m_entries(std::move(entries)) {}
+
+	const ConfigurationSource& source;
+	const std::optional<std::uint64_t> expectedRevision;
+	const std::wstring sourceIdentity;
+	[[nodiscard]] const auto& Entries() const noexcept { return m_entries; }
+	[[nodiscard]] EntryMap TakeEntries() && noexcept { return std::move(m_entries); }
+
+private:
+	EntryMap m_entries;
 };
 
 std::wstring ReplaceSourcesRequestIdentity(const std::vector<PreparedBatchReplacement>& replacements)
 {
 	std::vector<const PreparedBatchReplacement*> ordered;
 	ordered.reserve(replacements.size());
-	for (const auto& replacement : replacements) {
-		ordered.push_back(&replacement);
-	}
+	std::transform(replacements.begin(), replacements.end(), std::back_inserter(ordered),
+		[](const auto& replacement) { return &replacement; });
 	std::sort(ordered.begin(), ordered.end(), [](const auto* left, const auto* right) {
 		return left->sourceIdentity < right->sourceIdentity;
 	});
@@ -392,8 +404,8 @@ std::wstring ReplaceSourcesRequestIdentity(const std::vector<PreparedBatchReplac
 		AppendIdentityComponent(identity, std::to_wstring(replacement->source.priority));
 		AppendIdentityComponent(identity,
 			replacement->expectedRevision ? std::to_wstring(*replacement->expectedRevision) : L"none");
-		AppendIdentityComponent(identity, std::to_wstring(replacement->entries.size()));
-		for (const auto& [key, value] : replacement->entries) {
+		AppendIdentityComponent(identity, std::to_wstring(replacement->Entries().size()));
+		for (const auto& [key, value] : replacement->Entries()) {
 			AppendIdentityComponent(identity, SourceIdKey(key));
 			AppendValueIdentity(identity, value);
 		}
@@ -418,85 +430,6 @@ ConfigurationBatchResult InvalidBatch(EConfigurationOutcome outcome, std::string
 	return { outcome, {}, std::move(diagnostic) };
 }
 
-} // namespace
-
-struct CConfigurationService::State final {
-	struct SourceRecord final {
-		ConfigurationSource source;
-		std::wstring layerIdentity;
-		std::map<std::string, ConfigurationValue, std::less<>> entries;
-		std::uint64_t revision = 0;
-	};
-	struct CompletedOperation final {
-		std::wstring requestIdentity;
-		ConfigurationResult result;
-	};
-	struct CompletedBatchOperation final {
-		std::wstring requestIdentity;
-		ConfigurationBatchResult result;
-	};
-
-	static constexpr std::size_t kMaximumCompletedOperations = 1024;
-	mutable std::mutex mutex;
-	std::map<std::string, ConfigurationDescriptor, std::less<>> descriptors;
-	std::map<std::wstring, SourceRecord, std::less<>> sources;
-	std::map<std::wstring, CompletedOperation, std::less<>> completedOperations;
-	std::deque<std::wstring> completedOperationOrder;
-	std::map<std::wstring, CompletedBatchOperation, std::less<>> completedBatchOperations;
-	std::deque<std::wstring> completedBatchOperationOrder;
-	std::map<std::uint64_t, ConfigurationListener> listeners;
-	std::uint64_t nextListenerId = 1;
-	// This tracks committed service transactions independently of the
-	// per-source revisions used for compare-and-swap writes.
-	std::uint64_t committedRevision = 0;
-};
-
-namespace {
-
-using State = CConfigurationService::State;
-
-std::optional<ConfigurationResult> ReplayOrOperationIdConflictLocked(
-	const State& state,
-	const std::wstring& sourceIdentity,
-	std::string_view operationId,
-	const std::wstring& requestIdentity
-)
-{
-	const auto completed = state.completedOperations.find(CompletedOperationIdentity(sourceIdentity, operationId));
-	if (completed == state.completedOperations.end()) {
-		return std::nullopt;
-	}
-	if (completed->second.requestIdentity == requestIdentity) {
-		return ConfigurationResult { EConfigurationOutcome::Replayed, completed->second.result.revision, "operationId was already completed" };
-	}
-	return ConfigurationResult { EConfigurationOutcome::OperationIdConflict, completed->second.result.revision, "operationId was already used for a different request" };
-}
-
-void RememberCompletedOperationLocked(
-	State& state,
-	const std::wstring& sourceIdentity,
-	std::string_view operationId,
-	std::wstring requestIdentity,
-	const ConfigurationResult& result
-)
-{
-	if (result.outcome != EConfigurationOutcome::Applied
-		&& result.outcome != EConfigurationOutcome::NoChange
-		&& result.outcome != EConfigurationOutcome::Conflict) {
-		return;
-	}
-	const auto completedIdentity = CompletedOperationIdentity(sourceIdentity, operationId);
-	if (state.completedOperations.find(completedIdentity) != state.completedOperations.end()) {
-		return;
-	}
-	while (state.completedOperationOrder.size() >= State::kMaximumCompletedOperations) {
-		state.completedOperations.erase(state.completedOperationOrder.front());
-		state.completedOperationOrder.pop_front();
-	}
-	state.completedOperationOrder.push_back(completedIdentity);
-	state.completedOperations.emplace(completedIdentity, State::CompletedOperation { std::move(requestIdentity), result });
-}
-
 std::wstring BatchCompletedOperationIdentity(std::string_view operationId)
 {
 	std::wstring identity;
@@ -505,51 +438,102 @@ std::wstring BatchCompletedOperationIdentity(std::string_view operationId)
 	return identity;
 }
 
-std::optional<ConfigurationBatchResult> ReplayOrBatchOperationIdConflictLocked(
-	const State& state,
-	std::string_view operationId,
-	const std::wstring& requestIdentity
-)
-{
-	const auto completed = state.completedBatchOperations.find(BatchCompletedOperationIdentity(operationId));
-	if (completed == state.completedBatchOperations.end()) {
-		return std::nullopt;
-	}
-	auto result = completed->second.result;
-	if (completed->second.requestIdentity == requestIdentity) {
-		result.outcome = EConfigurationOutcome::Replayed;
-		result.diagnostic = "operationId was already completed";
-		return result;
-	}
-	result.outcome = EConfigurationOutcome::OperationIdConflict;
-	result.diagnostic = "operationId was already used for a different batch request";
-	return result;
-}
+// Called while the service transaction owns the model lock. A completed
+// request and its eviction order share one owner. Only map insertion can
+// allocate; publishing the key into the fixed FIFO cannot fail afterwards.
+template<class Result>
+class CompletionLog final {
+	struct Record final {
+		const std::wstring fingerprint;
+		const Result result;
+	};
 
-void RememberCompletedBatchOperationLocked(
-	State& state,
-	std::string_view operationId,
-	std::wstring requestIdentity,
-	const ConfigurationBatchResult& result
-)
-{
-	if (result.outcome != EConfigurationOutcome::Applied
-		&& result.outcome != EConfigurationOutcome::NoChange
-		&& result.outcome != EConfigurationOutcome::Conflict) {
-		return;
+public:
+	[[nodiscard]] std::optional<Result> Replay(const std::wstring& key, const std::wstring& fingerprint) const
+	{
+		const auto found = m_records.find(key);
+		if (found == m_records.end()) return std::nullopt;
+		const bool same = found->second.fingerprint == fingerprint;
+		const auto outcome = same ? EConfigurationOutcome::Replayed : EConfigurationOutcome::OperationIdConflict;
+		if constexpr (std::is_same_v<Result, ConfigurationResult>) {
+			return std::optional<Result>(std::in_place, outcome, found->second.result.revision,
+				same ? "operationId was already completed" : "operationId was already used for a different request");
+		} else {
+			return std::optional<Result>(std::in_place, outcome, found->second.result.revisions,
+				same ? "operationId was already completed" : "operationId was already used for a different batch request");
+		}
 	}
-	const auto completedIdentity = BatchCompletedOperationIdentity(operationId);
-	if (state.completedBatchOperations.find(completedIdentity) != state.completedBatchOperations.end()) {
-		return;
+
+	void Remember(const std::wstring& key, const std::wstring& fingerprint, const Result& result)
+	{
+		if (result.outcome != EConfigurationOutcome::Applied && result.outcome != EConfigurationOutcome::NoChange
+			&& result.outcome != EConfigurationOutcome::Conflict) return;
+		const auto [entry, added] = m_records.try_emplace(key, fingerprint, result);
+		if (!added) return;
+		// A map key has a stable address until its own eviction.
+		if (const auto* oldest = m_fifo[m_next]) m_records.erase(m_records.find(*oldest));
+		m_fifo[m_next] = &entry->first;
+		m_next = (m_next + 1) % m_fifo.size();
 	}
-	while (state.completedBatchOperationOrder.size() >= State::kMaximumCompletedOperations) {
-		state.completedBatchOperations.erase(state.completedBatchOperationOrder.front());
-		state.completedBatchOperationOrder.pop_front();
-	}
-	state.completedBatchOperationOrder.push_back(completedIdentity);
-	state.completedBatchOperations.emplace(completedIdentity,
-		State::CompletedBatchOperation { std::move(requestIdentity), result });
-}
+
+private:
+	std::map<std::wstring, Record, std::less<>> m_records;
+	std::array<const std::wstring*, 1024> m_fifo{};
+	std::size_t m_next = 0;
+};
+
+} // namespace
+
+struct CConfigurationService::State final {
+	class SourceRecord final {
+	public:
+		explicit SourceRecord(const ConfigurationSource& origin)
+			: source(origin), layerIdentity(LayerIdentity(source.scope, source.target)) {}
+
+		const ConfigurationSource source;
+		const std::wstring layerIdentity;
+		[[nodiscard]] const auto& Entries() const noexcept { return m_entries; }
+		[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+
+		void Update(const std::string& key, const std::optional<ConfigurationValue>& value)
+		{
+			if (value) m_entries.insert_or_assign(key, *value);
+			else m_entries.erase(key);
+			++m_revision;
+		}
+		void Replace(EntryMap entries) noexcept
+		{
+			m_entries.swap(entries);
+			++m_revision;
+		}
+
+	private:
+		EntryMap m_entries;
+		std::uint64_t m_revision = 0;
+	};
+
+	// A transaction holds the model lock until its snapshot or queued
+	// change is complete. Notification delivery begins after the guard dies.
+	[[nodiscard]] std::lock_guard<std::mutex> Lock() { return std::lock_guard(m_mutex); }
+	[[nodiscard]] const auto& Descriptors() const noexcept { return descriptors; }
+	[[nodiscard]] const auto& Sources() const noexcept { return sources; }
+
+private:
+	friend class CConfigurationService;
+	using Observers = detail::ChangeListeners<std::vector<ConfigurationChange>, ConfigurationListener, ConfigurationSubscription>;
+	const std::shared_ptr<Observers> observers = std::make_shared<Observers>();
+	std::mutex m_mutex;
+	std::map<std::string, ConfigurationDescriptor, std::less<>> descriptors;
+	std::map<std::wstring, SourceRecord, std::less<>> sources;
+	CompletionLog<ConfigurationResult> completedOperations;
+	CompletionLog<ConfigurationBatchResult> completedBatchOperations;
+	// One revision per committed transaction, independently of per-source CAS.
+	std::uint64_t committedRevision = 0;
+};
+
+namespace {
+
+using State = CConfigurationService::State;
 
 bool HasMatchingSourcePriority(const State::SourceRecord& record, const ConfigurationSource& source)
 {
@@ -563,20 +547,20 @@ std::vector<ConfigurationProvenance> CollectProvenanceLocked(
 )
 {
 	std::vector<ConfigurationProvenance> result;
-	const auto descriptor = state.descriptors.find(key);
-	if (descriptor == state.descriptors.end()) {
+	const auto descriptor = state.Descriptors().find(key);
+	if (descriptor == state.Descriptors().end()) {
 		return result;
 	}
-	result.push_back({ EConfigurationScope::Default, "descriptor", 0, descriptor->second.defaultValue });
+	result.emplace_back(EConfigurationScope::Default, "descriptor", 0, descriptor->second.defaultValue);
 	for (const auto scope : { EConfigurationScope::Application, EConfigurationScope::Profile, EConfigurationScope::Workspace, EConfigurationScope::Folder, EConfigurationScope::LanguageOverride }) {
 		const auto targetLayer = LayerIdentity(scope, target);
 		std::vector<const State::SourceRecord*> candidates;
-		for (const auto& [identity, source] : state.sources) {
+		for (const auto& [identity, source] : state.Sources()) {
 			(void)identity;
 			if (source.source.scope != scope || source.layerIdentity != targetLayer) {
 				continue;
 			}
-			if (source.entries.find(key) != source.entries.end()) {
+			if (source.Entries().find(key) != source.Entries().end()) {
 				candidates.push_back(&source);
 			}
 		}
@@ -585,9 +569,10 @@ std::vector<ConfigurationProvenance> CollectProvenanceLocked(
 				? left->source.sourceId < right->source.sourceId
 				: left->source.priority < right->source.priority;
 		});
-		for (const auto* source : candidates) {
-			result.push_back({ scope, source->source.sourceId, source->revision, source->entries.find(key)->second, source->source.priority });
-		}
+		std::for_each(candidates.begin(), candidates.end(), [&](const auto* source) {
+			result.emplace_back(scope, source->source.sourceId, source->Revision(),
+				source->Entries().find(key)->second, source->source.priority);
+		});
 	}
 	return result;
 }
@@ -604,58 +589,31 @@ ConfigurationValue EffectiveLocked(const State& state, const std::string& key, c
 	return SelectEffectiveValueLocked(provenance);
 }
 
-void Notify(const std::shared_ptr<State>& state, const std::vector<ConfigurationChange>& changes)
-{
-	if (changes.empty()) {
-		return;
-	}
-	std::vector<std::uint64_t> listenerIds;
-	{
-		std::lock_guard lock(state->mutex);
-		for (const auto& [id, listener] : state->listeners) {
-			(void)listener;
-			listenerIds.push_back(id);
-		}
-	}
-	for (const auto id : listenerIds) {
-		ConfigurationListener listener;
-		{
-			std::lock_guard lock(state->mutex);
-			const auto found = state->listeners.find(id);
-			if (found == state->listeners.end()) {
-				continue;
-			}
-			listener = found->second;
-		}
-		try {
-			listener(changes);
-		} catch (...) {
-			// Listener code is an observer boundary. Its failure must not prevent
-			// other listeners from seeing a committed configuration transition.
-		}
-	}
-}
-
 } // namespace
 
-CConfigurationService::CConfigurationService(std::vector<ConfigurationDescriptor> descriptors)
+CConfigurationService::CConfigurationService(const std::vector<ConfigurationDescriptor>& descriptors)
 	: m_state(std::make_shared<State>())
 {
-	for (auto& descriptor : descriptors) {
+	for (const auto& descriptor : descriptors) {
 		if (!IsCanonicalKey(descriptor.key) || !descriptor.defaultValue.IsValid()
 			|| !IsConstraintWellFormed(descriptor.valueConstraint)
 			|| !SatisfiesConstraint(descriptor.defaultValue, descriptor.valueConstraint)
 			|| descriptor.permittedScopes.empty()) {
 			continue;
 		}
-		descriptor.permittedScopes.erase(std::remove(descriptor.permittedScopes.begin(), descriptor.permittedScopes.end(), EConfigurationScope::Default), descriptor.permittedScopes.end());
-		if (!descriptor.permittedScopes.empty()) {
-			m_state->descriptors.emplace(descriptor.key, std::move(descriptor));
+		auto scopes = descriptor.permittedScopes;
+		std::erase(scopes, EConfigurationScope::Default);
+		if (!scopes.empty()) {
+			m_state->descriptors.try_emplace(descriptor.key, descriptor.key, descriptor.defaultValue,
+				std::move(scopes), descriptor.valueConstraint);
 		}
 	}
 }
 
-CConfigurationService::~CConfigurationService() = default;
+CConfigurationService::~CConfigurationService()
+{
+	m_state->observers->Close();
+}
 
 ConfigurationLookupResult CConfigurationService::GetValue(const std::string& key, const ConfigurationTarget& target) const
 {
@@ -669,31 +627,29 @@ ConfigurationReadSnapshotResult CConfigurationService::ReadSnapshot(
 ) const
 {
 	if (!IsContextValid(target)) {
-		return { EConfigurationOutcome::InvalidScope, std::nullopt,
+		return { EConfigurationOutcome::InvalidScope, {},
 			"target has an invalid URI/profile/language combination" };
 	}
-	for (const auto& key : keys) {
-		if (!IsCanonicalKey(key)) {
-			return { EConfigurationOutcome::InvalidKey, std::nullopt,
-				"every key must be a canonical dotted identifier" };
-		}
+	if (!std::all_of(keys.begin(), keys.end(), IsCanonicalKey)) {
+		return { EConfigurationOutcome::InvalidKey, {},
+			"every key must be a canonical dotted identifier" };
 	}
 
-	std::lock_guard lock(m_state->mutex);
-	for (const auto& key : keys) {
-		if (m_state->descriptors.find(key) == m_state->descriptors.end()) {
-			return { EConfigurationOutcome::InvalidKey, std::nullopt,
-				"every key must be registered by a descriptor" };
-		}
+	const auto lock = m_state->Lock();
+	const State& model = *m_state;
+	if (std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
+		return !model.descriptors.contains(key);
+	})) {
+		return { EConfigurationOutcome::InvalidKey, {},
+			"every key must be registered by a descriptor" };
 	}
 
-	ConfigurationReadSnapshot snapshot;
-	snapshot.revision = m_state->committedRevision;
-	snapshot.values.reserve(keys.size());
-	for (const auto& key : keys) {
-		snapshot.values.push_back(EffectiveLocked(*m_state, key, target));
-	}
-	return { EConfigurationOutcome::Applied, std::move(snapshot), {} };
+	std::vector<ConfigurationValue> values;
+	values.reserve(keys.size());
+	std::transform(keys.begin(), keys.end(), std::back_inserter(values),
+		[&](const auto& key) { return EffectiveLocked(model, key, target); });
+	return { EConfigurationOutcome::Applied,
+		std::make_shared<const ConfigurationReadSnapshot>(model.committedRevision, std::move(values)), {} };
 }
 
 ConfigurationInspection CConfigurationService::Inspect(const std::string& key, const ConfigurationTarget& target) const
@@ -704,11 +660,12 @@ ConfigurationInspection CConfigurationService::Inspect(const std::string& key, c
 	if (!IsContextValid(target)) {
 		return { EConfigurationOutcome::InvalidScope, std::nullopt, {}, "target has an invalid URI/profile/language combination" };
 	}
-	std::lock_guard lock(m_state->mutex);
-	if (m_state->descriptors.find(key) == m_state->descriptors.end()) {
+	const auto lock = m_state->Lock();
+	const State& model = *m_state;
+	if (model.descriptors.find(key) == model.descriptors.end()) {
 		return { EConfigurationOutcome::InvalidKey, std::nullopt, {}, "key is not registered by a descriptor" };
 	}
-	auto provenance = CollectProvenanceLocked(*m_state, key, target);
+	auto provenance = CollectProvenanceLocked(model, key, target);
 	auto effectiveValue = SelectEffectiveValueLocked(provenance);
 	return { EConfigurationOutcome::Applied, std::move(effectiveValue), std::move(provenance), {} };
 }
@@ -730,9 +687,9 @@ ConfigurationResult CConfigurationService::Update(const ConfigurationUpdate& req
 	}
 
 	std::vector<ConfigurationChange> changes;
-	ConfigurationResult result;
-	{
-		std::unique_lock lock(m_state->mutex);
+	bool shouldDrain = false;
+	const auto answer = [&]() -> ConfigurationResult {
+		const auto lock = m_state->Lock();
 		const auto descriptor = m_state->descriptors.find(request.key);
 		if (descriptor == m_state->descriptors.end()) {
 			return Invalid(EConfigurationOutcome::InvalidKey, "key is not registered by a descriptor");
@@ -746,7 +703,8 @@ ConfigurationResult CConfigurationService::Update(const ConfigurationUpdate& req
 
 		const auto sourceId = SourceIdentity(request.source);
 		const auto requestIdentity = UpdateRequestIdentity(request);
-		if (const auto replayed = ReplayOrOperationIdConflictLocked(*m_state, sourceId, request.operationId, requestIdentity)) {
+		const auto completedId = CompletedOperationIdentity(sourceId, request.operationId);
+		if (const auto replayed = m_state->completedOperations.Replay(completedId, requestIdentity)) {
 			return *replayed;
 		}
 		auto source = m_state->sources.find(sourceId);
@@ -755,47 +713,41 @@ ConfigurationResult CConfigurationService::Update(const ConfigurationUpdate& req
 				return Invalid(EConfigurationOutcome::InvalidSource, "source priority cannot change after the source is created");
 			}
 		}
-		const auto currentRevision = source == m_state->sources.end() ? 0 : source->second.revision;
+		const auto currentRevision = source == m_state->sources.end() ? 0 : source->second.Revision();
 		if (request.expectedRevision && *request.expectedRevision != currentRevision) {
-			result = { EConfigurationOutcome::Conflict, currentRevision, "expectedRevision does not match source revision" };
-			RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+			const ConfigurationResult result{ EConfigurationOutcome::Conflict, currentRevision, "expectedRevision does not match source revision" };
+			m_state->completedOperations.Remember(completedId, requestIdentity, result);
 			return result;
 		}
 
 		auto before = EffectiveLocked(*m_state, request.key, request.source.target);
 		if (source == m_state->sources.end()) {
 			if (!request.value) {
-				result = { EConfigurationOutcome::NoChange, 0, "key is absent from source" };
-				RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+				const ConfigurationResult result{ EConfigurationOutcome::NoChange, 0, "key is absent from source" };
+				m_state->completedOperations.Remember(completedId, requestIdentity, result);
 				return result;
 			}
-			State::SourceRecord record;
-			record.source = request.source;
-			record.layerIdentity = LayerIdentity(request.source.scope, request.source.target);
-			source = m_state->sources.emplace(sourceId, std::move(record)).first;
+			source = m_state->sources.try_emplace(sourceId, request.source).first;
 		}
-		auto existing = source->second.entries.find(request.key);
-		if ((!request.value && existing == source->second.entries.end()) || (request.value && existing != source->second.entries.end() && existing->second == *request.value)) {
-			result = { EConfigurationOutcome::NoChange, source->second.revision, "source already has the requested value" };
-			RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+		auto existing = source->second.Entries().find(request.key);
+		if ((!request.value && existing == source->second.Entries().end()) || (request.value && existing != source->second.Entries().end() && existing->second == *request.value)) {
+			const ConfigurationResult result{ EConfigurationOutcome::NoChange, source->second.Revision(), "source already has the requested value" };
+			m_state->completedOperations.Remember(completedId, requestIdentity, result);
 			return result;
 		}
-		if (request.value) {
-			source->second.entries.insert_or_assign(request.key, *request.value);
-		} else {
-			source->second.entries.erase(existing);
-		}
-		++source->second.revision;
+		source->second.Update(request.key, request.value);
 		++m_state->committedRevision;
-		result = { EConfigurationOutcome::Applied, source->second.revision, {} };
-		RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+		const ConfigurationResult result{ EConfigurationOutcome::Applied, source->second.Revision(), {} };
+		m_state->completedOperations.Remember(completedId, requestIdentity, result);
 		auto after = EffectiveLocked(*m_state, request.key, request.source.target);
 		if (before != after) {
-			changes.push_back({ request.key, request.source.target, std::move(before), std::move(after) });
+			changes.emplace_back(request.key, request.source.target, std::move(before), std::move(after));
 		}
-	}
-	Notify(m_state, changes);
-	return result;
+		shouldDrain = !changes.empty() && m_state->observers->Enqueue(std::move(changes));
+		return result;
+	}();
+	if (shouldDrain) State::Observers::Drain(m_state->observers);
+	return answer;
 }
 
 ConfigurationResult CConfigurationService::ReplaceSource(const ConfigurationReplaceSource& request)
@@ -822,9 +774,9 @@ ConfigurationResult CConfigurationService::ReplaceSource(const ConfigurationRepl
 	}
 
 	std::vector<ConfigurationChange> changes;
-	ConfigurationResult result;
-	{
-		std::unique_lock lock(m_state->mutex);
+	bool shouldDrain = false;
+	const auto answer = [&]() -> ConfigurationResult {
+		const auto lock = m_state->Lock();
 		for (const auto& [key, value] : replacement) {
 			(void)value;
 			const auto descriptor = m_state->descriptors.find(key);
@@ -845,7 +797,8 @@ ConfigurationResult CConfigurationService::ReplaceSource(const ConfigurationRepl
 		}
 		const auto sourceId = SourceIdentity(request.source);
 		const auto requestIdentity = ReplaceRequestIdentity(request, replacement);
-		if (const auto replayed = ReplayOrOperationIdConflictLocked(*m_state, sourceId, request.operationId, requestIdentity)) {
+		const auto completedId = CompletedOperationIdentity(sourceId, request.operationId);
+		if (const auto replayed = m_state->completedOperations.Replay(completedId, requestIdentity)) {
 			return *replayed;
 		}
 		auto source = m_state->sources.find(sourceId);
@@ -854,26 +807,26 @@ ConfigurationResult CConfigurationService::ReplaceSource(const ConfigurationRepl
 				return Invalid(EConfigurationOutcome::InvalidSource, "source priority cannot change after the source is created");
 			}
 		}
-		const auto currentRevision = source == m_state->sources.end() ? 0 : source->second.revision;
+		const auto currentRevision = source == m_state->sources.end() ? 0 : source->second.Revision();
 		if (request.expectedRevision && *request.expectedRevision != currentRevision) {
-			result = { EConfigurationOutcome::Conflict, currentRevision, "expectedRevision does not match source revision" };
-			RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+			const ConfigurationResult result{ EConfigurationOutcome::Conflict, currentRevision, "expectedRevision does not match source revision" };
+			m_state->completedOperations.Remember(completedId, requestIdentity, result);
 			return result;
 		}
 		if (source == m_state->sources.end() && replacement.empty()) {
-			result = { EConfigurationOutcome::NoChange, 0, "source is already empty" };
-			RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+			const ConfigurationResult result{ EConfigurationOutcome::NoChange, 0, "source is already empty" };
+			m_state->completedOperations.Remember(completedId, requestIdentity, result);
 			return result;
 		}
-		if (source != m_state->sources.end() && source->second.entries == replacement) {
-			result = { EConfigurationOutcome::NoChange, source->second.revision, "source already has the replacement model" };
-			RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
+		if (source != m_state->sources.end() && source->second.Entries() == replacement) {
+			const ConfigurationResult result{ EConfigurationOutcome::NoChange, source->second.Revision(), "source already has the replacement model" };
+			m_state->completedOperations.Remember(completedId, requestIdentity, result);
 			return result;
 		}
 
 		std::set<std::string, std::less<>> affectedKeys;
 		if (source != m_state->sources.end()) {
-			for (const auto& [key, value] : source->second.entries) {
+			for (const auto& [key, value] : source->second.Entries()) {
 				(void)value;
 				if (m_state->descriptors.find(key) != m_state->descriptors.end()) {
 					affectedKeys.insert(key);
@@ -886,30 +839,32 @@ ConfigurationResult CConfigurationService::ReplaceSource(const ConfigurationRepl
 				affectedKeys.insert(key);
 			}
 		}
-		std::map<std::string, ConfigurationValue, std::less<>> before;
-		for (const auto& key : affectedKeys) {
-			before.emplace(key, EffectiveLocked(*m_state, key, request.source.target));
-		}
+		// The set has already deduplicated and ordered the notification keys.
+		// Keep that order across replacement without another per-key lookup.
+		std::vector<std::pair<std::string, ConfigurationValue>> before;
+		before.reserve(affectedKeys.size());
+		std::transform(affectedKeys.begin(), affectedKeys.end(), std::back_inserter(before),
+			[&](const auto& key) {
+				return std::pair{ key, EffectiveLocked(*m_state, key, request.source.target) };
+			});
 		if (source == m_state->sources.end()) {
-			State::SourceRecord record;
-			record.source = request.source;
-			record.layerIdentity = LayerIdentity(request.source.scope, request.source.target);
-			source = m_state->sources.emplace(sourceId, std::move(record)).first;
+			source = m_state->sources.try_emplace(sourceId, request.source).first;
 		}
-		source->second.entries = std::move(replacement);
-		++source->second.revision;
+		source->second.Replace(std::move(replacement));
 		++m_state->committedRevision;
-		result = { EConfigurationOutcome::Applied, source->second.revision, {} };
-		RememberCompletedOperationLocked(*m_state, sourceId, request.operationId, requestIdentity, result);
-		for (const auto& key : affectedKeys) {
+		const ConfigurationResult result{ EConfigurationOutcome::Applied, source->second.Revision(), {} };
+		m_state->completedOperations.Remember(completedId, requestIdentity, result);
+		for (auto& [key, previous] : before) {
 			auto after = EffectiveLocked(*m_state, key, request.source.target);
-			if (before.find(key)->second != after) {
-				changes.push_back({ key, request.source.target, before.find(key)->second, std::move(after) });
+			if (previous != after) {
+				changes.emplace_back(std::move(key), request.source.target, std::move(previous), std::move(after));
 			}
 		}
-	}
-	Notify(m_state, changes);
-	return result;
+		shouldDrain = !changes.empty() && m_state->observers->Enqueue(std::move(changes));
+		return result;
+	}();
+	if (shouldDrain) State::Observers::Drain(m_state->observers);
+	return answer;
 }
 
 ConfigurationBatchResult CConfigurationService::ReplaceSources(const ConfigurationReplaceSources& request)
@@ -934,15 +889,13 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 			return InvalidBatch(EConfigurationOutcome::InvalidSource, std::move(sourceDiagnostic));
 		}
 
-		PreparedBatchReplacement replacement;
-		replacement.source = requested.source;
-		replacement.expectedRevision = requested.expectedRevision;
-		replacement.sourceIdentity = SourceIdentity(requested.source);
-		if (!sourceIdentities.emplace(replacement.sourceIdentity).second) {
+		auto identity = SourceIdentity(requested.source);
+		EntryMap entries;
+		if (!sourceIdentities.emplace(identity).second) {
 			return InvalidBatch(EConfigurationOutcome::InvalidSource,
 				"batch contains the same source more than once");
 		}
-		for (const auto& entry : requested.entries) {
+		for (const auto& entry : requested.Entries()) {
 			if (!IsCanonicalKey(entry.key)) {
 				return InvalidBatch(EConfigurationOutcome::InvalidKey,
 					"batch replacement contains a non-canonical key");
@@ -951,26 +904,29 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 				return InvalidBatch(EConfigurationOutcome::InvalidValue,
 					"batch replacement contains a non-finite value");
 			}
-			if (!replacement.entries.emplace(entry.key, entry.value).second) {
+			if (!entries.emplace(entry.key, entry.value).second) {
 				return InvalidBatch(EConfigurationOutcome::InvalidSource,
 					"batch replacement contains a duplicate key");
 			}
 		}
-		prepared.emplace_back(std::move(replacement));
+		prepared.emplace_back(requested, std::move(identity), std::move(entries));
 	}
 	const auto requestIdentity = ReplaceSourcesRequestIdentity(prepared);
 
 	struct AffectedValue final {
-		std::string key;
-		ConfigurationTarget target;
-		ConfigurationValue before;
+		AffectedValue(const std::string& name, const ConfigurationTarget& owner, ConfigurationValue original)
+			: key(name), target(owner), before(std::move(original)) {}
+
+		const std::string key;
+		const ConfigurationTarget& target;
+		const ConfigurationValue before;
 	};
 	std::vector<ConfigurationChange> changes;
-	ConfigurationBatchResult result;
-	{
-		std::unique_lock lock(m_state->mutex);
+	bool shouldDrain = false;
+	const auto answer = [&]() -> ConfigurationBatchResult {
+		const auto lock = m_state->Lock();
 		for (const auto& replacement : prepared) {
-			for (const auto& [key, value] : replacement.entries) {
+			for (const auto& [key, value] : replacement.Entries()) {
 				(void)value;
 				const auto descriptor = m_state->descriptors.find(key);
 				if (descriptor == m_state->descriptors.end()) {
@@ -989,12 +945,23 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 				}
 			}
 		}
-		if (const auto replayed = ReplayOrBatchOperationIdConflictLocked(
-				*m_state, request.operationId, requestIdentity)) {
+		const auto completedId = BatchCompletedOperationIdentity(request.operationId);
+		if (const auto replayed = m_state->completedBatchOperations.Replay(completedId, requestIdentity)) {
 			return *replayed;
 		}
 
-		result.revisions.reserve(prepared.size());
+		std::vector<std::uint64_t> revisions;
+		revisions.reserve(prepared.size());
+		const auto completed = [&](EConfigurationOutcome outcome, std::string diagnostic) {
+			std::vector<ConfigurationSourceRevision> snapshot;
+			snapshot.reserve(prepared.size());
+			for (std::size_t i = 0; i < prepared.size(); ++i) {
+				snapshot.emplace_back(prepared[i].source, revisions[i]);
+			}
+			const ConfigurationBatchResult terminal{ outcome, std::move(snapshot), std::move(diagnostic) };
+			m_state->completedBatchOperations.Remember(completedId, requestIdentity, terminal);
+			return terminal;
+		};
 		bool revisionConflict = false;
 		for (const auto& replacement : prepared) {
 			const auto source = m_state->sources.find(replacement.sourceIdentity);
@@ -1003,17 +970,14 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 				return InvalidBatch(EConfigurationOutcome::InvalidSource,
 					"source priority cannot change after the source is created");
 			}
-			const auto currentRevision = source == m_state->sources.end() ? 0 : source->second.revision;
-			result.revisions.push_back({ replacement.source, currentRevision });
+			const auto currentRevision = source == m_state->sources.end() ? 0 : source->second.Revision();
+			revisions.push_back(currentRevision);
 			if (replacement.expectedRevision && *replacement.expectedRevision != currentRevision) {
 				revisionConflict = true;
 			}
 		}
 		if (revisionConflict) {
-			result.outcome = EConfigurationOutcome::Conflict;
-			result.diagnostic = "one or more expected revisions do not match their source revisions";
-			RememberCompletedBatchOperationLocked(*m_state, request.operationId, requestIdentity, result);
-			return result;
+			return completed(EConfigurationOutcome::Conflict, "one or more expected revisions do not match their source revisions");
 		}
 
 		std::vector<bool> changed(prepared.size(), false);
@@ -1021,15 +985,12 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 		for (std::size_t index = 0; index < prepared.size(); ++index) {
 			const auto source = m_state->sources.find(prepared[index].sourceIdentity);
 			changed[index] = source == m_state->sources.end()
-				? !prepared[index].entries.empty()
-				: source->second.entries != prepared[index].entries;
+				? !prepared[index].Entries().empty()
+				: source->second.Entries() != prepared[index].Entries();
 			anyChanged = anyChanged || changed[index];
 		}
 		if (!anyChanged) {
-			result.outcome = EConfigurationOutcome::NoChange;
-			result.diagnostic = "every source already has the requested replacement model";
-			RememberCompletedBatchOperationLocked(*m_state, request.operationId, requestIdentity, result);
-			return result;
+			return completed(EConfigurationOutcome::NoChange, "every source already has the requested replacement model");
 		}
 
 		std::map<std::wstring, AffectedValue, std::less<>> affected;
@@ -1040,14 +1001,14 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 			std::set<std::string, std::less<>> keys;
 			const auto source = m_state->sources.find(prepared[index].sourceIdentity);
 			if (source != m_state->sources.end()) {
-				for (const auto& [key, value] : source->second.entries) {
+				for (const auto& [key, value] : source->second.Entries()) {
 					(void)value;
 					if (m_state->descriptors.find(key) != m_state->descriptors.end()) {
 						keys.insert(key);
 					}
 				}
 			}
-			for (const auto& [key, value] : prepared[index].entries) {
+			for (const auto& [key, value] : prepared[index].Entries()) {
 				(void)value;
 				if (m_state->descriptors.find(key) != m_state->descriptors.end()) {
 					keys.insert(key);
@@ -1057,11 +1018,8 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 				std::wstring affectedIdentity = TargetIdentity(prepared[index].source.target);
 				AppendIdentityComponent(affectedIdentity, SourceIdKey(key));
 				if (affected.find(affectedIdentity) == affected.end()) {
-					affected.emplace(std::move(affectedIdentity), AffectedValue {
-						key,
-						prepared[index].source.target,
-						EffectiveLocked(*m_state, key, prepared[index].source.target),
-					});
+					const auto& target = prepared[index].source.target;
+					affected.try_emplace(std::move(affectedIdentity), key, target, EffectiveLocked(*m_state, key, target));
 				}
 			}
 		}
@@ -1072,52 +1030,31 @@ ConfigurationBatchResult CConfigurationService::ReplaceSources(const Configurati
 			}
 			auto source = m_state->sources.find(prepared[index].sourceIdentity);
 			if (source == m_state->sources.end()) {
-				State::SourceRecord record;
-				record.source = prepared[index].source;
-				record.layerIdentity = LayerIdentity(
-					prepared[index].source.scope, prepared[index].source.target);
-				source = m_state->sources.emplace(
-					prepared[index].sourceIdentity, std::move(record)).first;
+				source = m_state->sources.try_emplace(prepared[index].sourceIdentity, prepared[index].source).first;
 			}
-			source->second.entries = prepared[index].entries;
-			++source->second.revision;
-			result.revisions[index].revision = source->second.revision;
+			source->second.Replace(std::move(prepared[index]).TakeEntries());
+			revisions[index] = source->second.Revision();
 		}
 		++m_state->committedRevision;
-		result.outcome = EConfigurationOutcome::Applied;
-		result.diagnostic.clear();
-		RememberCompletedBatchOperationLocked(*m_state, request.operationId, requestIdentity, result);
+		const auto result = completed(EConfigurationOutcome::Applied, {});
 
 		for (auto& [identity, value] : affected) {
 			(void)identity;
 			auto after = EffectiveLocked(*m_state, value.key, value.target);
 			if (value.before != after) {
-				changes.push_back({ value.key, value.target, std::move(value.before), std::move(after) });
+				changes.emplace_back(value.key, value.target, value.before, std::move(after));
 			}
 		}
-	}
-	Notify(m_state, changes);
-	return result;
+		shouldDrain = !changes.empty() && m_state->observers->Enqueue(std::move(changes));
+		return result;
+	}();
+	if (shouldDrain) State::Observers::Drain(m_state->observers);
+	return answer;
 }
 
-ConfigurationSubscription CConfigurationService::Subscribe(ConfigurationListener listener)
+ConfigurationSubscription CConfigurationService::ObserveChanges(ConfigurationListener listener)
 {
-	if (!listener) {
-		return {};
-	}
-	std::uint64_t id;
-	{
-		std::lock_guard lock(m_state->mutex);
-		id = m_state->nextListenerId++;
-		m_state->listeners.emplace(id, std::move(listener));
-	}
-	std::weak_ptr<State> state = m_state;
-	return ConfigurationSubscription([state = std::move(state), id]() noexcept {
-		if (const auto locked = state.lock()) {
-			std::lock_guard lock(locked->mutex);
-			locked->listeners.erase(id);
-		}
-	});
+	return m_state->observers->Observe(std::move(listener));
 }
 
 } // namespace config

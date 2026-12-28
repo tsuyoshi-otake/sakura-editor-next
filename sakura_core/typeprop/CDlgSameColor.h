@@ -16,8 +16,9 @@
 #pragma once
 
 #include "dlg/CDialog.h"
-
-struct STypeConfig;
+#include "types/CType.h"
+#include <unordered_map>
+#include <vector>
 
 /*!	@brief 文字色／背景色統一ダイアログ
 
@@ -27,24 +28,27 @@ struct STypeConfig;
 class CDlgSameColor final : public CDialog
 {
 public:
-	CDlgSameColor();
-	~CDlgSameColor();
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, WORD wID, STypeConfig* pTypes, COLORREF cr );		//!< モーダルダイアログの表示
+	//! Only accepted colors are applied. No pointer to the editable settings is
+	//! retained across modal callbacks.
+	bool DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, SColorAttr::Channel channel,
+		STypeConfig& types, COLORREF replacement);
 
-protected:
-
+private:
 	LPVOID GetHelpIdTable( void ) override;
-	INT_PTR DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;	//! ダイアログのメッセージ処理
-	BOOL OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam ) override;			//!< WM_INITDIALOG 処理
+	BOOL OnLbnSelChange(ControlSource control) override;
+	HBRUSH OnListBoxColor(cxx::WindowMessage::Handle source, HDC dc) override;
+	BOOL OnInitDialog() override;			//!< WM_INITDIALOG 処理
 	BOOL OnBnClicked( int wID ) override;							//!< BN_CLICKED 処理
-	BOOL OnDrawItem( WPARAM wParam, LPARAM lParam ) override;	//!< WM_DRAWITEM 処理
-	BOOL OnSelChangeListColors( HWND hwndCtl );					//!< 色選択リストの LBN_SELCHANGE 処理
+	BOOL OnDrawItem(const DRAWITEMSTRUCT& item) override;	//!< WM_DRAWITEM 処理
+	void ShowItems(cxx::WindowMessage::Handle list);
+	static LRESULT CALLBACK ColorControlProc(cxx::WindowMessage::Handle control, UINT message,
+		cxx::WindowMessage::Word word, cxx::WindowMessage::Long value, UINT_PTR id, DWORD_PTR color);
+	static RECT CheckBoxRect(RECT row) noexcept;
 
-	static LRESULT CALLBACK ColorStatic_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData );	//!< サブクラス化された指定色スタティックのウィンドウプロシージャ
-	static LRESULT CALLBACK ColorList_SubclassProc( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData );	//!< サブクラス化された色選択リストのウィンドウプロシージャ
-
-	WORD m_wID = 0;			//!< タイプ別設定ダイアログ（親ダイアログ）で押されたボタンID
-	STypeConfig* m_pTypes = nullptr;	//!< タイプ別設定データ
-	COLORREF m_cr = 0;		//!< 指定色
+	SColorAttr::Channel m_channel = SColorAttr::Channel::Text;
+	COLORREF m_replacement = 0;
+	std::vector<COLORREF> m_rows;
+	std::unordered_map<COLORREF, std::vector<std::wstring>> m_labels;
+	std::vector<COLORREF> m_selected;
 };
 #endif /* SAKURA_CDLGSAMECOLOR_181C0F46_A420_4A62_A543_FE2B88C20FBE_H_ */

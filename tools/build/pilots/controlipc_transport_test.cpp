@@ -53,19 +53,13 @@ ControlIpcFrame Request(std::uint64_t id = 41)
 ControlIpcFrame ResponseFor(const ControlIpcFrame& request)
 {
 	return { { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::StorageSnapshotResponse,
-		EControlIpcFlags::Response | EControlIpcFlags::Terminal, request.header.requestId, request.header.generation },
+		EControlIpcFlags::Response | EControlIpcFlags::Terminal, request.Header().RequestId(), request.Header().Generation() },
 		{ 0x42 } };
 }
 
 ControlIpcNamedPipeOptions Options(std::wstring name)
 {
-	ControlIpcNamedPipeOptions options;
-	options.pipeName = std::move(name);
-	options.maximumSessions = 2;
-	options.maximumQueuedBytes = 64 * 1024;
-	options.readBufferBytes = 7;
-	options.ioTimeout = 1500ms;
-	return options;
+	return { std::move(name), 2, 64 * 1024, 7, 1500ms };
 }
 
 class EchoHandler final : public IControlIpcFrameHandler {
@@ -89,14 +83,14 @@ bool RoundTripUsesOnlyThePublicTransportContract()
 	auto handler = std::make_shared<EchoHandler>();
 	CControlIpcNamedPipeServer server(handler);
 	const auto name = UniquePipeName();
-	if (!server.Start(Options(name)).success) return false;
+	if (!server.Start(Options(name)).Succeeded()) return false;
 	CControlIpcNamedPipeClient client;
-	if (!client.Connect(name, ::GetCurrentProcessId(), 1500ms).success) return false;
+	if (!client.Connect(name, ::GetCurrentProcessId(), 1500ms).Succeeded()) return false;
 	std::vector<ControlIpcFrame> responses;
-	const bool exchanged = client.Exchange(Request(), responses, 1500ms).success
+	const bool exchanged = client.Exchange(Request(), responses, 1500ms).Succeeded()
 		&& responses.size() == 1
-		&& responses.front().header.kind == EControlIpcKind::StorageSnapshotResponse
-		&& responses.front().header.requestId == 41;
+		&& responses.front().Header().Kind() == EControlIpcKind::StorageSnapshotResponse
+		&& responses.front().Header().RequestId() == 41;
 	client.Close();
 	server.Stop();
 	return exchanged && !server.IsRunning();
@@ -105,34 +99,30 @@ bool RoundTripUsesOnlyThePublicTransportContract()
 bool InvalidOptionsAreProtocolTerminals()
 {
 	CControlIpcNamedPipeServer server(std::make_shared<EchoHandler>());
-	ControlIpcNamedPipeOptions options;
-	options.pipeName = L"not-a-control-pipe";
-	const auto invalidName = server.Start(options);
-	if (invalidName.success || invalidName.reason != EControlIpcTransportDisconnectReason::ProtocolError) return false;
-	options.pipeName = UniquePipeName();
-	options.maximumSessions = 0;
-	const auto invalidSessions = server.Start(options);
-	return !invalidSessions.success && invalidSessions.reason == EControlIpcTransportDisconnectReason::ProtocolError;
+	const auto invalidName = server.Start(ControlIpcNamedPipeOptions{ L"not-a-control-pipe" });
+	if (invalidName.Succeeded() || invalidName.Reason() != EControlIpcTransportDisconnectReason::ProtocolError) return false;
+	const auto invalidSessions = server.Start({ UniquePipeName(), 0 });
+	return !invalidSessions.Succeeded() && invalidSessions.Reason() == EControlIpcTransportDisconnectReason::ProtocolError;
 }
 
 bool InvalidDeadlineIsTimeoutTerminal()
 {
 	CControlIpcNamedPipeClient client;
 	const auto result = client.Connect(UniquePipeName(), ::GetCurrentProcessId(), 0ms);
-	return !result.success && result.reason == EControlIpcTransportDisconnectReason::DeadlineExceeded;
+	return !result.Succeeded() && result.Reason() == EControlIpcTransportDisconnectReason::DeadlineExceeded;
 }
 
 bool MissingHandlerIsCallbackTerminal()
 {
 	CControlIpcNamedPipeServer server(nullptr);
 	const auto result = server.Start(Options(UniquePipeName()));
-	return !result.success && result.reason == EControlIpcTransportDisconnectReason::CallbackFailed;
+	return !result.Succeeded() && result.Reason() == EControlIpcTransportDisconnectReason::CallbackFailed;
 }
 
 bool StopIsIdempotentAndWithdrawsTheServer()
 {
 	CControlIpcNamedPipeServer server(std::make_shared<EchoHandler>());
-	if (!server.Start(Options(UniquePipeName())).success) return false;
+	if (!server.Start(Options(UniquePipeName())).Succeeded()) return false;
 	server.Stop();
 	server.Stop();
 	return !server.IsRunning() && server.ActiveSessionCount() == 0 && server.CompletedSessions().empty();

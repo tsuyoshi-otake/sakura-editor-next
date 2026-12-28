@@ -5,6 +5,9 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
+#include <span>
+#include <sakura/foundation/CallbackBoundary.h>
 #include "platform/process/AllowlistedEnvironment.h"
 #include "platform/process/BoundedProcessRunner.h"
 
@@ -62,14 +65,11 @@ public:
 	explicit WideEnvironmentGuard(std::vector<wchar_t>& block) noexcept : m_block(&block) {}
 	~WideEnvironmentGuard()
 	{
-		if (m_values) {
-			for (auto& value : *m_values) {
-				if (!value.empty()) ::SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
-			}
-		}
-		if (m_block && !m_block->empty()) {
-			::SecureZeroMemory(m_block->data(), m_block->size() * sizeof(wchar_t));
-		}
+		const auto wipe = [](std::span<wchar_t> buffer) noexcept {
+			if (!buffer.empty()) ::SecureZeroMemory(buffer.data(), buffer.size_bytes());
+		};
+		if (m_values) std::for_each(m_values->begin(), m_values->end(), wipe);
+		if (m_block) wipe(*m_block);
 	}
 	WideEnvironmentGuard(const WideEnvironmentGuard&) = delete;
 	WideEnvironmentGuard& operator=(const WideEnvironmentGuard&) = delete;
@@ -172,9 +172,9 @@ DrainStatus DrainPipe(HANDLE pipe, std::vector<std::uint8_t>& sink, const std::s
 		sink.insert(sink.end(), buffer.begin(), buffer.begin() + read);
 		bool accepted = true;
 		if (observer) {
-			try {
+			if (!platform::foundation::CallbackBoundary::Try([&] {
 				accepted = observer->OnOutput(stream, std::span<const std::uint8_t>(buffer.data(), read));
-			} catch (...) {
+			})) {
 				accepted = false;
 			}
 		}
@@ -361,17 +361,14 @@ try {
 	startup.lpAttributeList = attributes;
 
 	auto commandLine = BuildWindowsCommandLine(request.ExecutablePath(), request.Arguments());
-	PROCESS_INFORMATION process{};
-	const BOOL created = ::CreateProcessW(request.ExecutablePath().c_str(), commandLine.data(), nullptr, nullptr, TRUE,
-		CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, environment.data(),
-		request.WorkingDirectory().c_str(), &startup.StartupInfo, &process);
+	ChildProcessLaunch::Handle processHandle{ nullptr };
+	const bool created = ChildProcessLaunch::Redirected(processHandle, request.ExecutablePath().c_str(),
+		commandLine.data(), startup, request.WorkingDirectory().c_str(), environment.data());
 	outputWrite.Reset();
 	errorWrite.Reset();
 	inputRead.Reset();
 	if (!created) return Terminal(EBoundedProcessStatus::LaunchFailed);
 
-	ScopedHandle processHandle(process.hProcess);
-	ScopedHandle threadHandle(process.hThread);
 	BoundedProcessResult result(EBoundedProcessStatus::Succeeded);
 	result.m_sensitiveStandardOutput = request.SensitiveStandardOutput();
 	result.m_standardOutput.reserve(request.MaximumStandardOutputBytes());
@@ -382,7 +379,7 @@ try {
 		? ::CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr);
 	if (request.StandardInputCloseEvent() != nullptr && writerRelease.Get() == nullptr) {
 		(void)::TerminateJobObject(job.Get(), ERROR_CANCELLED);
-		(void)::WaitForSingleObject(processHandle.Get(), 1000);
+		(void)::WaitForSingleObject(processHandle.get(), 1000);
 		return Terminal(EBoundedProcessStatus::LaunchFailed);
 	}
 	std::jthread writer([ownedHandle = std::move(inputWrite), payload = request.StandardInput(),
@@ -425,13 +422,13 @@ try {
 			status = EBoundedProcessStatus::TimedOut;
 			break;
 		}
-		exited = ::WaitForSingleObject(processHandle.Get(), kPollMilliseconds) == WAIT_OBJECT_0;
+		exited = ::WaitForSingleObject(processHandle.get(), kPollMilliseconds) == WAIT_OBJECT_0;
 	}
 	if (!exited) {
 		if (!::TerminateJobObject(job.Get(), ERROR_CANCELLED)) {
-			(void)::TerminateProcess(processHandle.Get(), ERROR_CANCELLED);
+			(void)::TerminateProcess(processHandle.get(), ERROR_CANCELLED);
 		}
-		(void)::WaitForSingleObject(processHandle.Get(), 1000);
+		(void)::WaitForSingleObject(processHandle.get(), 1000);
 	} else {
 		// The root may exit while a descendant still owns stdin or another
 		// inherited handle. End the owned tree before joining the writer.
@@ -445,7 +442,7 @@ try {
 		return result;
 	}
 	DWORD exitCode{};
-	if (!::GetExitCodeProcess(processHandle.Get(), &exitCode)) {
+	if (!::GetExitCodeProcess(processHandle.get(), &exitCode)) {
 		result.m_status = EBoundedProcessStatus::Failed;
 		return result;
 	}

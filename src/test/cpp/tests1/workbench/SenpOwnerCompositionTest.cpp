@@ -1,9 +1,11 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "../senp/TestExtensionPackages.h"
 #include <gtest/gtest.h>
 
 #include "cxx/ResourceHolder.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "env/ShareDataTestSuite.hpp"
 #include "outline/CDlgFuncList.h"
 #include "workbench/SenpOwnerComposition.h"
@@ -224,10 +226,10 @@ public:
 	explicit CompositionBody(viewcontainer::SenpViewBodyHost host) : m_host(std::move(host))
 	{
 		m_window = ::CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 1, 1,
-			m_host.parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+			m_host.Parent(), nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	}
 	~CompositionBody() override { Close(); }
-	HWND Window() const noexcept override { return m_window; }
+	cxx::WindowMessage::Handle Window() const noexcept override { return m_window.get(); }
 	void Layout(const RECT& bounds, unsigned int) noexcept override
 	{
 		if (m_window) (void)::SetWindowPos(m_window, nullptr, bounds.left, bounds.top,
@@ -248,7 +250,8 @@ public:
 	void Close() noexcept override
 	{
 		m_host = {};
-		m_window.reset(nullptr);
+		if (::IsWindow(m_window.get())) m_window.reset(nullptr);
+		else (void)m_window.release();
 	}
 private:
 	viewcontainer::SenpViewBodyHost m_host;
@@ -283,25 +286,17 @@ protected:
 		return false;
 	}
 
-	static senp::ManagementSnapshot Packages()
+	static senp::test::PackageCatalog Packages()
 	{
-		senp::ExtensionDescriptor extension;
-		extension.id = L"sample.factory";
-		extension.enabled = true;
-		extension.modulePath = L"extension.wasm";
-		extension.moduleSha256.assign(64, L'a');
-		extension.archiveSha256.assign(64, L'b');
-		extension.runtime.schemaVersion = 2;
-		extension.runtime.abi = L"sakura:senp/extension@3.0.0";
-		extension.runtime.activationEvents = { L"onView:sample.tree" };
-		extension.runtime.capabilities = {};
-		extension.runtime.commands = {};
-		extension.views = { { L"sample.tree", L"sample.container", L"Sample", L"senp.tree", 1 } };
-		return { senp::EManagementState::Ready, 1, { std::move(extension) } };
+		senp::ExtensionDescriptor extension({ .id = L"sample.factory", .modulePath = L"extension.wasm",
+			.moduleSha256 = std::wstring(64, L'a'), .archiveSha256 = std::wstring(64, L'b'), .enabled = true },
+			{}, {}, {}, { { L"sample.tree", L"sample.container", L"Sample", L"senp.tree", 1 } },
+			{ 2, L"sakura:senp/extension@3.0.0", { L"onView:sample.tree" } });
+		return senp::test::PackageCatalog(std::move(extension));
 	}
 
 	SenpOwnerPublicationOptions NativeOptions(std::shared_ptr<CompositionTargetState> state,
-		std::string suffix = {}) const
+		const std::string& suffix = {}) const
 	{
 		std::vector<SenpOwnerTreeContribution> trees;
 		trees.emplace_back(layout::WorkbenchViewDescriptor{
@@ -341,41 +336,41 @@ TEST_F(SenpOwnerComposition, ActivationIsLazyDeduplicatedAndReenabledWithNewScop
 	ASSERT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
 	EXPECT_EQ(0, starts);
 	EXPECT_EQ(SenpExtensionActivationState::Dormant, activation.State(L"sample.factory"));
-	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"foreign.tree", Clock::now()).status);
-	const auto pending = activation.RequestView(L"sample.tree", Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, pending.status);
-	EXPECT_EQ(pending.owner, activation.RequestView(L"sample.tree", Clock::now()).owner);
+	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"foreign.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
+	const auto pending = activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, pending.Status());
+	EXPECT_EQ(pending.Owner(), activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Owner());
 	ASSERT_TRUE(activation.Poll(Clock::now()));
 	ASSERT_EQ(SenpExtensionActivationState::Active, activation.State(L"sample.factory"));
-	EXPECT_EQ(pending.owner, activation.ActiveOwner(L"sample.factory"));
-	EXPECT_EQ(senp::OwnerChangeStatus::Activated, activation.RequestView(L"sample.tree", Clock::now(), true).status);
+	EXPECT_EQ(pending.Owner(), activation.ActiveOwner(L"sample.factory"));
+	EXPECT_EQ(senp::OwnerChangeStatus::Activated, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::ExplicitRetry).Status());
 	EXPECT_EQ(1, starts);
 	auto malformed = packages;
-	++malformed.revision;
-	malformed.extensions.push_back(malformed.extensions[0]);
+	malformed.NextRevision();
+	malformed.Add(malformed.First());
 	EXPECT_FALSE(activation.Synchronize(malformed, 7, 9, Clock::now()));
-	EXPECT_EQ(pending.owner, activation.ActiveOwner(L"sample.factory"));
+	EXPECT_EQ(pending.Owner(), activation.ActiveOwner(L"sample.factory"));
 	EXPECT_TRUE(pages.Contains("sample.container"));
-	++packages.revision;
-	packages.extensions[0].enabled = false;
+	packages.NextRevision();
+	senp::test::Revise(packages.First(), { .enabled = false });
 	ASSERT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Disabled, activation.State(L"sample.factory"));
 	EXPECT_FALSE(pages.Contains("sample.container"));
 	ASSERT_TRUE(activation.Poll(Clock::now()));
-	++packages.revision;
-	packages.extensions[0].enabled = true;
+	packages.NextRevision();
+	senp::test::Revise(packages.First(), { .enabled = true });
 	ASSERT_TRUE(activation.Synchronize(packages, 8, 10, Clock::now()));
 	ASSERT_TRUE(activation.Poll(Clock::now()));
 	const auto current = activation.ActiveOwner(L"sample.factory");
 	ASSERT_TRUE(current);
-	EXPECT_NE(pending.owner.generation, current->generation);
-	EXPECT_EQ(8, current->workspaceRevision);
-	EXPECT_EQ(10, current->accountGeneration);
+	EXPECT_NE(pending.Owner().Generation(), current->Generation());
+	EXPECT_EQ(8, current->WorkspaceRevision());
+	EXPECT_EQ(10, current->AccountGeneration());
 	EXPECT_EQ(2, starts);
 	EXPECT_TRUE(activation.Close());
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	EXPECT_FALSE(activation.Synchronize(packages, 8, 10, Clock::now()));
-	EXPECT_EQ(senp::OwnerChangeStatus::Stopped, activation.RequestView(L"sample.tree", Clock::now()).status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Stopped, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
 	pages.Close();
 }
 
@@ -392,26 +387,26 @@ TEST_F(SenpOwnerComposition, ActivationSerializesDistinctOwnersWithoutRestarting
 	});
 	auto state = std::make_shared<CompositionTargetState>();
 	CSenpExtensionActivation activation(composition, L"host.exe", [&](const auto& descriptor, const auto&) {
-		return std::optional(NativeOptions(state, descriptor.id == L"sample.second" ? "2" : ""));
+		return std::optional(NativeOptions(state, descriptor.Id() == L"sample.second" ? "2" : ""));
 	});
 	auto packages = Packages();
-	auto second = packages.extensions[0];
-	second.id = L"sample.second";
-	second.views = { { L"sample.tree2", L"sample.container2", L"Sample", L"senp.tree", 1 } };
-	second.runtime.activationEvents = { L"onView:sample.tree2" };
-	packages.extensions.push_back(std::move(second));
+	auto second = packages.First();
+	senp::test::Revise(second, { .id = L"sample.second",
+		.views = std::vector<senp::ViewContribution>{ { L"sample.tree2", L"sample.container2", L"Sample", L"senp.tree", 1 } },
+		.runtime = senp::RuntimeContribution{ 2, second.Runtime().Abi(), { L"onView:sample.tree2" } } });
+	packages.Add(std::move(second));
 	ASSERT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, activation.RequestView(L"sample.tree", Clock::now()).status);
-	EXPECT_EQ(senp::OwnerChangeStatus::Busy, activation.RequestView(L"sample.tree2", Clock::now()).status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
+	EXPECT_EQ(senp::OwnerChangeStatus::Busy, activation.RequestView(L"sample.tree2", Clock::now(), SenpActivationTrigger::Visibility).Status());
 	EXPECT_EQ(SenpExtensionActivationState::Queued, activation.State(L"sample.second"));
 	EXPECT_EQ(1, starts);
-	EXPECT_EQ(senp::OwnerChangeStatus::Busy, activation.RequestView(L"sample.tree2", Clock::now(), true).status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Busy, activation.RequestView(L"sample.tree2", Clock::now(), SenpActivationTrigger::ExplicitRetry).Status());
 	ASSERT_TRUE(activation.Poll(Clock::now()));
 	EXPECT_EQ(2, starts);
 	ASSERT_TRUE(activation.Poll(Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Active, activation.State(L"sample.factory"));
 	EXPECT_EQ(SenpExtensionActivationState::Active, activation.State(L"sample.second"));
-	EXPECT_EQ(2U, catalog.Snapshot().owners.size());
+	EXPECT_EQ(2U, catalog.Snapshot().Owners().size());
 	EXPECT_TRUE(pages.Contains("sample.container"));
 	EXPECT_TRUE(pages.Contains("sample.container2"));
 	EXPECT_TRUE(activation.Close());
@@ -435,31 +430,31 @@ TEST_F(SenpOwnerComposition, ActivationFailuresRemainTerminalAndRejectMalformedA
 	});
 	auto packages = Packages();
 	ASSERT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
-	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now()).status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
 	for (int n = 0; n < 5; ++n) {
 		EXPECT_TRUE(activation.Poll(Clock::now()));
 		EXPECT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
-		EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now()).status);
+		EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
 	}
 	EXPECT_EQ(1, factories);
 	EXPECT_EQ(0, starts);
-	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), true).status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::ExplicitRetry).Status());
 	EXPECT_EQ(2, factories);
 	auto invalid = packages;
-	++invalid.revision;
-	invalid.extensions.push_back(invalid.extensions[0]);
+	invalid.NextRevision();
+	invalid.Add(invalid.First());
 	EXPECT_FALSE(activation.Synchronize(invalid, 7, 9, Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Unsupported, activation.State(L"sample.factory"));
 	invalid = packages;
-	invalid.revision = 0;
+	invalid.ResetRevision();
 	EXPECT_FALSE(activation.Synchronize(invalid, 7, 9, Clock::now()));
-	++packages.revision;
-	packages.extensions[0].runtime.activationEvents.clear();
+	packages.NextRevision();
+	senp::test::Revise(packages.First(), { .runtime = senp::RuntimeContribution{ 2, packages.First().Runtime().Abi() } });
 	ASSERT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
-	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now()).status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
 	EXPECT_EQ(SenpExtensionActivationState::Unsupported, activation.State(L"sample.factory"));
 	EXPECT_EQ(2, factories);
-	packages.state = senp::EManagementState::Failed;
+	packages.Fail();
 	EXPECT_FALSE(activation.Synchronize(packages, 7, 9, Clock::now()));
 	EXPECT_FALSE(activation.State(L"sample.factory"));
 	EXPECT_TRUE(activation.Close());
@@ -485,11 +480,11 @@ TEST_F(SenpOwnerComposition, APackageListedForAnotherRuntimeAbiIsUnsupportedWith
 	// world as incompatible (#299). The host could not instantiate it, so it is
 	// never started and never reaches the generic "could not be activated".
 	auto packages = Packages();
-	packages.extensions[0].runtime.abi = L"sakura:senp/extension@2.0.0";
-	packages.extensions[0].runtime.compatible = false;
+	senp::test::Revise(packages.First(), { .runtime = senp::RuntimeContribution{ 2, L"sakura:senp/extension@2.0.0",
+		packages.First().Runtime().ActivationEvents(), {}, false } });
 	ASSERT_TRUE(activation.Synchronize(packages, 7, 9, Clock::now()));
 	EXPECT_EQ(SenpExtensionActivationState::Unsupported, activation.State(L"sample.factory"));
-	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), true).status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::ExplicitRetry).Status());
 	EXPECT_EQ(0, factories);
 	EXPECT_EQ(0, starts);
 	EXPECT_TRUE(activation.Close());
@@ -511,11 +506,11 @@ TEST_F(SenpOwnerComposition, CloseRetainsFailedRuntimeCleanupUntilExitIsConfirme
 		return std::optional(NativeOptions(state));
 	});
 	ASSERT_TRUE(activation.Synchronize(Packages(), 7, 9, Clock::now()));
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, activation.RequestView(L"sample.tree", Clock::now()).status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, activation.RequestView(L"sample.tree", Clock::now(), SenpActivationTrigger::Visibility).Status());
 	ASSERT_TRUE(activation.Poll(Clock::now()));
 	EXPECT_FALSE(activation.Close());
 	EXPECT_FALSE(activation.Close());
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	EXPECT_FALSE(pages.Contains("sample.container"));
 	exitConfirmed = true;
 	EXPECT_TRUE(activation.Close());
@@ -546,7 +541,7 @@ TEST_F(SenpOwnerComposition, FactoryUsesAllocatedOwnerAndRejectsReentrancy)
 			prepared = owner;
 			EXPECT_FALSE(launched);
 			EXPECT_EQ(senp::OwnerChangeStatus::Busy, composition.Activate(launch,
-				std::wstring(64, L'b'), SenpOwnerPublicationFactory{}, Clock::now()).status);
+				std::wstring(64, L'b'), SenpOwnerPublicationFactory{}, Clock::now()).Status());
 			EXPECT_FALSE(composition.Close());
 			std::vector<SenpOwnerTreeContribution> trees;
 			trees.emplace_back(layout::WorkbenchViewDescriptor{
@@ -561,23 +556,23 @@ TEST_F(SenpOwnerComposition, FactoryUsesAllocatedOwnerAndRejectsReentrancy)
 					return std::make_unique<CompositionBody>(std::move(host));
 				});
 		}, Clock::now());
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.Status());
 	ASSERT_TRUE(prepared);
 	ASSERT_TRUE(launched);
-	EXPECT_EQ(*prepared, accepted.owner);
-	EXPECT_EQ(prepared->generation, launched->generation);
-	EXPECT_EQ(prepared->generation, launched->context.ownerGeneration);
-	EXPECT_NE(999, prepared->generation);
-	EXPECT_EQ(7, prepared->workspaceRevision);
-	EXPECT_EQ(9, prepared->accountGeneration);
+	EXPECT_EQ(*prepared, accepted.Owner());
+	EXPECT_EQ(prepared->Generation(), launched->generation);
+	EXPECT_EQ(prepared->Generation(), launched->context.ownerGeneration);
+	EXPECT_NE(999, prepared->Generation());
+	EXPECT_EQ(7, prepared->WorkspaceRevision());
+	EXPECT_EQ(9, prepared->AccountGeneration());
 	EXPECT_TRUE(composition.Poll(Clock::now()));
 	const auto terminal = composition.TakeTransition();
 	ASSERT_TRUE(terminal);
-	EXPECT_EQ(senp::OwnerChangeStatus::Activated, terminal->status);
+	EXPECT_EQ(senp::OwnerChangeStatus::Activated, terminal->Status());
 	EXPECT_EQ(1, calls);
 	EXPECT_TRUE(composition.Close());
 	EXPECT_EQ(1, state->Revokes());
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	pages.Close();
 }
 
@@ -595,21 +590,60 @@ TEST_F(SenpOwnerComposition, FailedFactoryStartsNoRuntimeAndLeavesNoPublication)
 	const senp::EffectRuntimeLaunch launch{ .hostExecutable = L"host.exe", .modulePath = L"extension.wasm",
 		.moduleSha256 = std::wstring(64, L'a'), .extensionId = L"sample.factory" };
 	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, composition.Activate(launch, std::wstring(64, L'b'),
-		SenpOwnerPublicationFactory{}, Clock::now()).status);
+		SenpOwnerPublicationFactory{}, Clock::now()).Status());
 	EXPECT_EQ(senp::OwnerChangeStatus::Unsupported, composition.Activate(launch, std::wstring(64, L'b'),
 		[](const senp::ContributionOwnerIdentity&) -> std::optional<SenpOwnerPublicationOptions> { return {}; },
-		Clock::now()).status);
+		Clock::now()).Status());
 	EXPECT_EQ(senp::OwnerChangeStatus::Failed, composition.Activate(launch, std::wstring(64, L'b'),
 		[](const senp::ContributionOwnerIdentity&) -> std::optional<SenpOwnerPublicationOptions> {
 			throw std::runtime_error("factory failure");
-		}, Clock::now()).status);
+		}, Clock::now()).Status());
 	EXPECT_EQ(0, starts);
 	EXPECT_EQ(0U, composition.Snapshot().preparing);
 	EXPECT_FALSE(composition.TakeTransition());
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	EXPECT_TRUE(composition.Close());
 	EXPECT_EQ(senp::OwnerChangeStatus::Stopped, composition.Activate(launch, std::wstring(64, L'b'),
-		SenpOwnerPublicationFactory{}, Clock::now()).status);
+		SenpOwnerPublicationFactory{}, Clock::now()).Status());
+	pages.Close();
+}
+
+TEST_F(SenpOwnerComposition, ThrowingReplacementFactoryPreservesActiveOwner)
+{
+	layout::WorkbenchContributionRegistry catalog;
+	CDlgFuncList dialog;
+	viewcontainer::CViewContainerPages pages(dialog);
+	ASSERT_TRUE(pages.Create(m_owner.get()));
+	int starts{};
+	CSenpOwnerComposition composition(catalog, pages, [&](senp::EffectRuntimeLaunch launch) {
+		++starts;
+		return std::make_unique<CompositionRuntime>(std::move(launch));
+	});
+	const senp::EffectRuntimeLaunch launch{ .hostExecutable = L"host.exe", .modulePath = L"extension.wasm",
+		.moduleSha256 = std::wstring(64, L'a'), .extensionId = L"sample.factory",
+		.context = { .workspaceRevision = 7, .accountGeneration = 9 } };
+	auto state = std::make_shared<CompositionTargetState>();
+	const auto original = composition.Activate(launch, std::wstring(64, L'b'), NativeOptions(state), Clock::now());
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, original.Status());
+	ASSERT_TRUE(composition.Poll(Clock::now()));
+	const auto receipt = composition.TakeTransition();
+	ASSERT_TRUE(receipt);
+	ASSERT_EQ(senp::OwnerChangeStatus::Activated, receipt->Status());
+	const auto replacement = composition.Activate(launch, std::wstring(64, L'c'),
+		[&](const auto&) -> std::optional<SenpOwnerPublicationOptions> {
+			EXPECT_FALSE(composition.Revoke(launch.extensionId, senp::effect::StopReason::Disabled));
+			EXPECT_FALSE(composition.Poll(Clock::now()));
+			throw std::runtime_error("replacement factory failed");
+		}, Clock::now());
+	EXPECT_EQ(senp::OwnerChangeStatus::Failed, replacement.Status());
+	EXPECT_TRUE(composition.IsCurrent(original.Owner()));
+	EXPECT_FALSE(composition.TakeTransition());
+	EXPECT_EQ(1, starts);
+	EXPECT_EQ(0, state->Revokes());
+	EXPECT_TRUE(pages.Contains("sample.container"));
+	EXPECT_TRUE(composition.Poll(Clock::now()));
+	EXPECT_TRUE(composition.Close());
+	EXPECT_EQ(1, state->Revokes());
 	pages.Close();
 }
 
@@ -661,13 +695,13 @@ TEST_F(SenpOwnerComposition, RealSamplePublishesTwoTreesAndStructuredDocument)
 		.extensionId = L"sakura-senp-sample",
 		.context = { .workspaceRevision = 3, .accountGeneration = 0 },
 	}, std::wstring(digest.begin(), digest.end()), std::move(publication), now);
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.Status());
 	std::optional<senp::OwnerChangeResult> transition;
 	ASSERT_TRUE(Await(composition, [&] {
 		transition = composition.TakeTransition();
 		return transition.has_value();
 	}, kActivationWait));
-	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->Status());
 	ASSERT_EQ(2U, providers.size());
 	ASSERT_TRUE(pages.Contains("sample.senp"));
 
@@ -689,7 +723,7 @@ TEST_F(SenpOwnerComposition, RealSamplePublishesTwoTreesAndStructuredDocument)
 
 	EXPECT_TRUE(composition.Close());
 	EXPECT_EQ(1, target->Revokes());
-	EXPECT_TRUE(catalog.Snapshot().owners.empty());
+	EXPECT_TRUE(catalog.Snapshot().Owners().empty());
 	pages.Close();
 }
 
@@ -747,13 +781,13 @@ TEST_F(SenpOwnerComposition, RealGithubIssuesAndPullRequestsReachNativeProviders
 		.extensionId = L"sakura-github-pull-requests",
 		.context = { .workspaceRevision = 3, .accountGeneration = 4 },
 	}, std::wstring(digest.begin(), digest.end()), std::move(publication), now);
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.Status());
 	std::optional<senp::OwnerChangeResult> transition;
 	ASSERT_TRUE(Await(composition, [&] {
 		transition = composition.TakeTransition();
 		return transition.has_value();
 	}, kActivationWait));
-	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->Status());
 	ASSERT_EQ(2U, providers.size());
 
 	providers.at(L"issues:github")->SetVisible(true, Clock::now());
@@ -765,10 +799,10 @@ TEST_F(SenpOwnerComposition, RealGithubIssuesAndPullRequestsReachNativeProviders
 	const auto& model = providers.at(L"issues:github")->Model();
 	const auto issue = model.Node(L"issue:11:7");
 	ASSERT_TRUE(issue);
-	EXPECT_EQ(L"#7 Visible issue", issue->item.label);
+	EXPECT_EQ(L"#7 Visible issue", issue->Item().Label());
 	const auto root = model.Node(L"");
 	ASSERT_TRUE(root);
-	EXPECT_EQ(L"issues:open:2", root->nextCursor);
+	EXPECT_EQ(L"issues:open:2", root->NextCursor());
 
 	ASSERT_TRUE(providers.at(L"issues:github")->Select(L"issue:11:7"));
 	ASSERT_TRUE(providers.at(L"issues:github")->Execute(L"issue:11:7"));
@@ -788,7 +822,7 @@ TEST_F(SenpOwnerComposition, RealGithubIssuesAndPullRequestsReachNativeProviders
 	const auto comment = providers.at(L"issues:github")->Model().Node(L"comment:91");
 	ASSERT_TRUE(comment);
 	EXPECT_EQ(L"comments:2", providers.at(L"issues:github")->Model().Node(
-		L"issue:11:7")->nextCursor);
+		L"issue:11:7")->NextCursor());
 	ASSERT_TRUE(providers.at(L"issues:github")->Select(L"comment:91"));
 	ASSERT_TRUE(providers.at(L"issues:github")->Execute(L"comment:91"));
 	ASSERT_TRUE(Await(composition, [&] { return target->Publishes() == 2; }));
@@ -805,7 +839,7 @@ TEST_F(SenpOwnerComposition, RealGithubIssuesAndPullRequestsReachNativeProviders
 	}));
 	const auto pull = providers.at(L"pr:github")->Model().Node(L"pull:51:8");
 	ASSERT_TRUE(pull);
-	EXPECT_EQ(L"#8 Cross-fork change", pull->item.label);
+	EXPECT_EQ(L"#8 Cross-fork change", pull->Item().Label());
 	ASSERT_TRUE(providers.at(L"pr:github")->Select(L"pull:51:8"));
 	ASSERT_TRUE(providers.at(L"pr:github")->Execute(L"pull:51:8"));
 	ASSERT_TRUE(Await(composition, [&] { return target->Publishes() == 3; }));
@@ -891,13 +925,13 @@ TEST_F(SenpOwnerComposition, RealGithubActionsReachNativeProviders)
 		.extensionId = L"sakura-github-actions",
 		.context = { .workspaceRevision = 3, .accountGeneration = 4 },
 	}, std::wstring(digest.begin(), digest.end()), std::move(publication), now);
-	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Accepted, accepted.Status());
 	std::optional<senp::OwnerChangeResult> transition;
 	ASSERT_TRUE(Await(composition, [&] {
 		transition = composition.TakeTransition();
 		return transition.has_value();
 	}, kActivationWait));
-	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->status);
+	ASSERT_EQ(senp::OwnerChangeStatus::Activated, transition->Status());
 	ASSERT_EQ(2U, providers.size());
 
 
@@ -910,11 +944,11 @@ TEST_F(SenpOwnerComposition, RealGithubActionsReachNativeProviders)
     ExpectRead(*target, L"workflowRuns", L"31");
     // Upstream's run row: the number under WORKFLOWS, state as the icon, and
     // status and trigger in the tooltip rather than in the row text.
-    const auto runItem = provider->Model().Node(L"run:51:2")->item;
-    EXPECT_EQ(L"#8", runItem.label);
-    EXPECT_EQ(L"resources/icons/workflowruns/wr_inprogress.svg", runItem.icon);
-    EXPECT_TRUE(runItem.description.empty());
-    EXPECT_EQ(L"Attempt #2 In progress\n\nRe-run", runItem.tooltip);
+    const auto runItem = provider->Model().Node(L"run:51:2")->Item();
+    EXPECT_EQ(L"#8", runItem.Label());
+    EXPECT_EQ(L"resources/icons/workflowruns/wr_inprogress.svg", runItem.Icon());
+    EXPECT_TRUE(runItem.Description().empty());
+    EXPECT_EQ(L"Attempt #2 In progress\n\nRe-run", runItem.Tooltip());
     EXPECT_EQ(L"run", runItem.ContextValue());
     // As upstream, a run lists its latest attempt's jobs and then, for a rerun,
     // "Previous attempts". The earlier attempts need no read of their own.
@@ -922,7 +956,7 @@ TEST_F(SenpOwnerComposition, RealGithubActionsReachNativeProviders)
     ASSERT_TRUE(Await(composition, [&] { return provider->Model().Node(L"previous:51:2").has_value(); }));
     ExpectRead(*target, L"runAttemptJobs", L"51", L"2");
     ASSERT_TRUE(provider->Model().Node(L"job:51:2:72").has_value());
-    EXPECT_EQ(L"job", provider->Model().Node(L"job:51:2:72")->item.ContextValue());
+    EXPECT_EQ(L"job", provider->Model().Node(L"job:51:2:72")->Item().ContextValue());
     // An unfinished job has no log yet, so its row draws no inline action.
     EXPECT_TRUE(provider->ItemActions(L"job:51:2:72").empty());
     EXPECT_EQ(3, target->ToolReads());
@@ -949,14 +983,14 @@ TEST_F(SenpOwnerComposition, RealGithubActionsReachNativeProviders)
     ExpectRead(*target, L"runAttemptJobs", L"51", L"1");
     ASSERT_EQ(tree::TreeResult::Applied, provider->SetExpanded(L"job:51:1:71", true, Clock::now()));
     ASSERT_TRUE(Await(composition, [&] { return provider->Model().Node(L"step:51:1:71:7").has_value(); }));
-    const auto jobItem = provider->Model().Node(L"job:51:1:71")->item;
-    EXPECT_EQ(L"resources/icons/workflowruns/wr_success.svg", jobItem.icon);
-    EXPECT_EQ(L"Succeeded in 1m 30s", jobItem.tooltip);
+    const auto jobItem = provider->Model().Node(L"job:51:1:71")->Item();
+    EXPECT_EQ(L"resources/icons/workflowruns/wr_success.svg", jobItem.Icon());
+    EXPECT_EQ(L"Succeeded in 1m 30s", jobItem.Tooltip());
     EXPECT_EQ(L"job completed", jobItem.ContextValue());
-    const auto stepItem = provider->Model().Node(L"step:51:1:71:7")->item;
-    EXPECT_EQ(L"Compile", stepItem.label);
-    EXPECT_EQ(L"resources/icons/steps/step_queued.svg", stepItem.icon);
-    EXPECT_TRUE(stepItem.description.empty());
+    const auto stepItem = provider->Model().Node(L"step:51:1:71:7")->Item();
+    EXPECT_EQ(L"Compile", stepItem.Label());
+    EXPECT_EQ(L"resources/icons/steps/step_queued.svg", stepItem.Icon());
+    EXPECT_TRUE(stepItem.Description().empty());
     EXPECT_EQ(L"step", stepItem.ContextValue());
     ASSERT_TRUE(provider->Select(L"job:51:1:71"));
     ASSERT_TRUE(provider->Execute(L"job:51:1:71"));

@@ -24,26 +24,12 @@ namespace til // Terminal Implementation Library. Also: "Today I Learned"
         static_assert(std::is_unsigned_v<UnderlyingType>);
 
     public:
-        static constexpr enumset from_bits(UnderlyingType data) noexcept
-        {
-            enumset result;
-            result._data = data;
-            return result;
-        }
-
         // Method Description:
         // - Constructs a new bitset with the given list of positions set to true.
         TIL_ENUMSET_VARARG
         constexpr enumset(Args... positions) noexcept :
             _data{ to_underlying(positions...) }
         {
-        }
-
-        // Method Description:
-        // - Returns the underlying bit positions as a copy.
-        constexpr UnderlyingType bits() const noexcept
-        {
-            return _data;
         }
 
         // Method Description:
@@ -57,35 +43,12 @@ namespace til // Terminal Implementation Library. Also: "Today I Learned"
         }
 
         // Method Description:
-        // - Returns true if any of the bits are set to true.
-        constexpr bool any() const noexcept
-        {
-            return _data != 0;
-        }
-
-        // Method Description:
         // - Returns true if any of the bits in the given positions are true.
         TIL_ENUMSET_VARARG
         constexpr bool any(Args... positions) const noexcept
         {
             const auto mask = to_underlying(positions...);
             return (_data & mask) != 0;
-        }
-
-        // Method Description:
-        // - Returns true if all of the bits are set to true.
-        constexpr bool all() const noexcept
-        {
-            return _data == ~UnderlyingType{ 0 };
-        }
-
-        // Method Description:
-        // - Returns true if all of the bits in the given positions are true.
-        TIL_ENUMSET_VARARG
-        constexpr bool all(Args... positions) const noexcept
-        {
-            const auto mask = to_underlying(positions...);
-            return (_data & mask) == mask;
         }
 
         // Method Description:
@@ -115,15 +78,6 @@ namespace til // Terminal Implementation Library. Also: "Today I Learned"
         constexpr enumset& reset(Args... positions) noexcept
         {
             _data &= ~to_underlying(positions...);
-            return *this;
-        }
-
-        // Method Description:
-        // - Flips the bit at the given position.
-        TIL_ENUMSET_VARARG
-        constexpr enumset& flip(Args... positions) noexcept
-        {
-            _data ^= to_underlying(positions...);
             return *this;
         }
 

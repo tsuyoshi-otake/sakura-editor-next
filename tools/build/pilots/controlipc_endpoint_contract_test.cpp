@@ -45,14 +45,8 @@ std::filesystem::path UniqueProfileDirectory()
 ControlPlatformEndpointSnapshot Snapshot(
 	std::wstring_view profileHash, ControlPlatformEndpointLifecycle lifecycle, std::uint64_t generation)
 {
-	return {
-		.controlProcessId = ::GetCurrentProcessId(),
-		.generation = generation,
-		.lifecycle = lifecycle,
-		.profileHash = std::wstring(profileHash),
-		.pipeName = BuildControlPipeName(profileHash),
-		.profileId = std::string(kProfileId),
-	};
+	return { ::GetCurrentProcessId(), generation, lifecycle, std::wstring(profileHash),
+		BuildControlPipeName(profileHash), std::string(kProfileId) };
 }
 
 bool PublishesAndDiscoversTheTypedEndpoint()
@@ -64,26 +58,26 @@ bool PublishesAndDiscoversTheTypedEndpoint()
 	CControlPlatformEndpoint control;
 	std::wstring diagnostic;
 	if (!control.CreateForControl(profile, diagnostic)) return false;
-	if (control.ReadDetailed({ .requireLiveControlProcess = false }).disposition !=
+	if (control.ReadDetailed({ .requireLiveControlProcess = false }).Disposition() !=
 		EControlPlatformEndpointDiscoveryDisposition::NotPublished) return false;
 
 	if (!control.Publish(Snapshot(profileHash, ControlPlatformEndpointLifecycle::Starting, 1), diagnostic)) return false;
-	if (control.ReadDetailed({ .requireLiveControlProcess = false }).disposition !=
+	if (control.ReadDetailed({ .requireLiveControlProcess = false }).Disposition() !=
 		EControlPlatformEndpointDiscoveryDisposition::NotAccepting) return false;
 
 	CControlPlatformEndpoint editor;
 	const auto opened = editor.OpenForEditorDetailed(profile);
-	if (opened.disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) return false;
-	if (editor.ReadDetailed({ .requireLiveControlProcess = false }).disposition !=
+	if (opened.Disposition() != EControlPlatformEndpointDiscoveryDisposition::Discovered) return false;
+	if (editor.ReadDetailed({ .requireLiveControlProcess = false }).Disposition() !=
 		EControlPlatformEndpointDiscoveryDisposition::NotAccepting) return false;
 
 	if (!control.Publish(Snapshot(profileHash, ControlPlatformEndpointLifecycle::Accepting, 7), diagnostic)) return false;
 	const auto accepted = editor.ReadDetailed({ .minimumGeneration = 6, .requireLiveControlProcess = false });
-	if (!accepted.IsDiscovered() || accepted.snapshot->generation != 7 ||
-		accepted.snapshot->profileId != kProfileId) return false;
+	if (!accepted.IsDiscovered() || accepted.Snapshot()->Generation() != 7 ||
+		accepted.Snapshot()->ProfileId() != kProfileId) return false;
 
 	editor.Close();
-	return editor.ReadDetailed({ .requireLiveControlProcess = false }).disposition ==
+	return editor.ReadDetailed({ .requireLiveControlProcess = false }).Disposition() ==
 		EControlPlatformEndpointDiscoveryDisposition::Closed;
 }
 
@@ -93,8 +87,11 @@ bool RejectsMutatedIdentityAndStaleGenerations()
 	auto valid = Snapshot(hash, ControlPlatformEndpointLifecycle::Accepting, 9);
 	if (!CControlPlatformEndpoint::IsSnapshotUsable(valid, hash, { .minimumGeneration = 9,
 		.requireLiveControlProcess = false })) return false;
-	valid.pipeName.back() = valid.pipeName.back() == L'a' ? L'b' : L'a';
-	if (CControlPlatformEndpoint::IsSnapshotUsable(valid, hash, { .requireLiveControlProcess = false })) return false;
+	auto damaged = valid.PipeName();
+	damaged.back() = damaged.back() == L'a' ? L'b' : L'a';
+	const ControlPlatformEndpointSnapshot malformed{ valid.ControlProcessId(), valid.Generation(), valid.Lifecycle(),
+		valid.ProfileHash(), std::move(damaged), valid.ProfileId() };
+	if (CControlPlatformEndpoint::IsSnapshotUsable(malformed, hash, { .requireLiveControlProcess = false })) return false;
 	valid = Snapshot(hash, ControlPlatformEndpointLifecycle::Accepting, 8);
 	return CControlPlatformEndpoint::ClassifySnapshot(valid, hash, { .minimumGeneration = 9,
 		.requireLiveControlProcess = false }) == EControlPlatformEndpointDiscoveryDisposition::DeadOrStale;
@@ -105,7 +102,7 @@ bool CloseIsTerminalAndIdempotent()
 	CControlPlatformEndpoint endpoint;
 	endpoint.Close();
 	endpoint.Close();
-	return endpoint.ReadDetailed().disposition == EControlPlatformEndpointDiscoveryDisposition::Closed;
+	return endpoint.ReadDetailed().Disposition() == EControlPlatformEndpointDiscoveryDisposition::Closed;
 }
 
 bool ValidatesCanonicalProfileAuthorityIdentity()

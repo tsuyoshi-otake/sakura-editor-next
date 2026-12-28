@@ -13,6 +13,7 @@
 #include <CommCtrl.h>
 #include <winsock.h>
 #include <chrono>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -71,9 +72,9 @@ TEST(PortForwardingController, RejectsUnboundAndInvalidConnectionsWithoutLaunchi
 	EXPECT_FALSE(controller.Forward(3000, 4000));
 	EXPECT_EQ(1, starts);
 	const auto snapshot = controller.Snapshot();
-	ASSERT_EQ(1u, snapshot.ports.size());
-	EXPECT_EQ(EPortForwardingState::Failed, snapshot.ports.front().state);
-	EXPECT_FALSE(snapshot.ports.front().localAddress);
+	ASSERT_EQ(1u, snapshot.Ports().size());
+	EXPECT_EQ(EPortForwardingState::Failed, snapshot.Ports().front().State());
+	EXPECT_FALSE(snapshot.Ports().front().LocalAddress());
 }
 
 TEST(PortForwardingController, PublishesAfterReadinessAndReleasesBeforeRetry)
@@ -93,14 +94,14 @@ TEST(PortForwardingController, PublishesAfterReadinessAndReleasesBeforeRetry)
 	EXPECT_FALSE(controller.Forward(3000, 43001));
 	EXPECT_FALSE(controller.Poll());
 	auto snapshot = controller.Snapshot();
-	ASSERT_EQ(1u, snapshot.ports.size());
-	EXPECT_EQ(EPortForwardingState::Forwarding, snapshot.ports[0].state);
-	EXPECT_FALSE(snapshot.ports[0].localAddress);
+	ASSERT_EQ(1u, snapshot.Ports().size());
+	EXPECT_EQ(EPortForwardingState::Forwarding, snapshot.Ports()[0].State());
+	EXPECT_FALSE(snapshot.Ports()[0].LocalAddress());
 	*state = PortTunnelState::AddressUnavailable;
 	ASSERT_TRUE(controller.Poll());
 	snapshot = controller.Snapshot();
-	ASSERT_TRUE(snapshot.ports[0].error.has_value());
-	EXPECT_EQ(EPortForwardingState::Failed, snapshot.ports[0].state);
+	ASSERT_TRUE(snapshot.Ports()[0].Error().has_value());
+	EXPECT_EQ(EPortForwardingState::Failed, snapshot.Ports()[0].State());
 	EXPECT_EQ(1, retired);
 
 	*state = PortTunnelState::Ready;
@@ -109,16 +110,16 @@ TEST(PortForwardingController, PublishesAfterReadinessAndReleasesBeforeRetry)
 	EXPECT_FALSE(controller.Poll());
 	EXPECT_EQ(2, starts);
 	snapshot = controller.Snapshot();
-	ASSERT_EQ(1u, snapshot.ports.size());
-	const auto& port = snapshot.ports.front();
-	EXPECT_EQ(EPortForwardingState::Forwarded, port.state);
-	EXPECT_EQ(EPortPrivacy::ConstantPrivate, port.privacy);
-	EXPECT_EQ(3000, port.remoteEndpoint.port);
-	EXPECT_EQ("127.0.0.1:43000", port.localAddress);
+	ASSERT_EQ(1u, snapshot.Ports().size());
+	const auto& port = snapshot.Ports().front();
+	EXPECT_EQ(EPortForwardingState::Forwarded, port.State());
+	EXPECT_EQ(EPortPrivacy::ConstantPrivate, port.Privacy());
+	EXPECT_EQ(3000, port.RemoteEndpoint().Port());
+	EXPECT_EQ("127.0.0.1:43000", port.LocalAddress());
 	ASSERT_TRUE(controller.Stop(3000));
 	EXPECT_FALSE(controller.Stop(3000));
 	EXPECT_EQ(2, retired);
-	EXPECT_EQ(EPortForwardingState::Stopped, controller.Snapshot().ports.at(0).state);
+	EXPECT_EQ(EPortForwardingState::Stopped, controller.Snapshot().Ports().at(0).State());
 }
 
 TEST(PortForwardingController, DisconnectAndReplacementFenceLateReadiness)
@@ -139,25 +140,25 @@ TEST(PortForwardingController, DisconnectAndReplacementFenceLateReadiness)
 	*states[0] = PortTunnelState::Ready;
 	EXPECT_FALSE(controller.Poll());
 	EXPECT_FALSE(controller.SetConnection(Session(1)));
-	EXPECT_FALSE(controller.Snapshot().ports.at(0).localAddress);
+	EXPECT_FALSE(controller.Snapshot().Ports().at(0).LocalAddress());
 	*states[1] = PortTunnelState::Ready;
 	ASSERT_TRUE(controller.Poll());
-	EXPECT_EQ(4001, controller.Snapshot().ports.at(0).localPort);
+	EXPECT_EQ(4001, controller.Snapshot().Ports().at(0).LocalPort());
 	EXPECT_EQ(4001, controller.ForwardedLocalPort(8000));
 	*states[1] = PortTunnelState::ConnectionFailed;
 	EXPECT_FALSE(controller.ForwardedLocalPort(8000));
 	ASSERT_TRUE(controller.Poll());
 	EXPECT_EQ(2, retired);
-	EXPECT_EQ(EPortForwardingState::Stopped, controller.Snapshot().ports.at(0).state);
+	EXPECT_EQ(EPortForwardingState::Stopped, controller.Snapshot().Ports().at(0).State());
 	ASSERT_TRUE(controller.Forward(8000, 4002));
 	controller.Disconnect();
 	EXPECT_EQ(3, retired);
 	EXPECT_FALSE(controller.IsConnected());
 	EXPECT_FALSE(controller.SetConnection(Session(2)));
-	EXPECT_TRUE(controller.Snapshot().ports.empty());
+	EXPECT_TRUE(controller.Snapshot().Ports().empty());
 	*states.back() = PortTunnelState::Ready;
 	EXPECT_FALSE(controller.Poll());
-	EXPECT_TRUE(controller.Snapshot().ports.empty());
+	EXPECT_TRUE(controller.Snapshot().Ports().empty());
 }
 
 TEST(PortForwardingController, NativePanelHidesLocalAddressUntilReadyAndKeepsItDuringFocusChanges)
@@ -221,9 +222,10 @@ public:
 	TestSocket(const TestSocket&) = delete;
 	TestSocket& operator=(const TestSocket&) = delete;
 	SOCKET Get() const { return m_socket; }
+	bool IsOpen() const noexcept { return m_socket != INVALID_SOCKET; }
 	void Close()
 	{
-		if (m_socket != INVALID_SOCKET) ::closesocket(m_socket);
+		if (IsOpen()) ::closesocket(m_socket);
 		m_socket = INVALID_SOCKET;
 	}
 	std::uint16_t Bind()
@@ -302,14 +304,14 @@ TEST(PortForwardingController, LocalRelayExchangesBinaryBytesAndReleasesListener
 	ASSERT_TRUE(controller.SetConnection(Session(1)));
 	ASSERT_TRUE(controller.Forward(remote, local));
 	ASSERT_TRUE(WaitForTerminalStart(controller));
-	ASSERT_EQ(EPortForwardingState::Failed, controller.Snapshot().ports.at(0).state);
+	ASSERT_EQ(EPortForwardingState::Failed, controller.Snapshot().Ports().at(0).State());
 	reservation.Close();
 	ASSERT_TRUE(controller.Forward(remote, local));
 	ASSERT_TRUE(WaitForTerminalStart(controller));
-	ASSERT_EQ(EPortForwardingState::Forwarded, controller.Snapshot().ports.at(0).state);
+	ASSERT_EQ(EPortForwardingState::Forwarded, controller.Snapshot().Ports().at(0).State());
 	ASSERT_TRUE(server.Readable());
 	TestSocket probe(::accept(server.Get(), nullptr, nullptr));
-	ASSERT_NE(INVALID_SOCKET, probe.Get());
+	ASSERT_TRUE(probe.IsOpen());
 	probe.Close();
 	TestSocket client;
 	ASSERT_TRUE(client.Connect(local));
@@ -317,12 +319,12 @@ TEST(PortForwardingController, LocalRelayExchangesBinaryBytesAndReleasesListener
 	ASSERT_EQ(7, ::send(client.Get(), payload.data(), 7, 0));
 	ASSERT_TRUE(server.Readable());
 	TestSocket destination(::accept(server.Get(), nullptr, nullptr));
-	ASSERT_NE(INVALID_SOCKET, destination.Get());
+	ASSERT_TRUE(destination.IsOpen());
 	EXPECT_EQ(payload, destination.Receive(payload.size()));
 	ASSERT_EQ(4, ::send(destination.Get(), "pong", 4, 0));
 	EXPECT_EQ("pong", client.Receive(4));
 	controller.Disconnect();
-	EXPECT_TRUE(controller.Snapshot().ports.empty());
+	EXPECT_TRUE(controller.Snapshot().Ports().empty());
 	EXPECT_TRUE(client.Readable());
 	EXPECT_TRUE(client.Receive(1).empty());
 	TestSocket after;
@@ -398,11 +400,11 @@ void ExerciseRemotePorts(PortConnection session, const std::wstring& sshConfig)
 	ASSERT_TRUE(controller.SetConnection(session));
 	ASSERT_TRUE(controller.Forward(remotePort, firstPort));
 	ASSERT_TRUE(WaitForTerminalStart(controller));
-	const auto conflict = controller.Snapshot().ports.at(0);
-	ASSERT_EQ(EPortForwardingState::Failed, conflict.state);
-	ASSERT_TRUE(conflict.error.has_value());
-	EXPECT_EQ(static_cast<std::uint32_t>(PortTunnelState::AddressUnavailable), conflict.error->code);
-	EXPECT_FALSE(conflict.localAddress);
+	const auto conflict = controller.Snapshot().Ports().at(0);
+	ASSERT_EQ(EPortForwardingState::Failed, conflict.State());
+	ASSERT_TRUE(conflict.Error().has_value());
+	EXPECT_EQ(static_cast<std::uint32_t>(PortTunnelState::AddressUnavailable), conflict.Error()->Code());
+	EXPECT_FALSE(conflict.LocalAddress());
 	first.Close();
 	auto stale = session;
 	++stale.epoch;
@@ -410,9 +412,9 @@ void ExerciseRemotePorts(PortConnection session, const std::wstring& sshConfig)
 	ASSERT_TRUE(controller.SetConnection(stale));
 	ASSERT_TRUE(controller.Forward(remotePort, firstPort));
 	ASSERT_TRUE(WaitForTerminalStart(controller));
-	const auto mismatch = controller.Snapshot().ports.at(0);
-	ASSERT_EQ(EPortForwardingState::Failed, mismatch.state);
-	EXPECT_FALSE(mismatch.localAddress);
+	const auto mismatch = controller.Snapshot().Ports().at(0);
+	ASSERT_EQ(EPortForwardingState::Failed, mismatch.State());
+	EXPECT_FALSE(mismatch.LocalAddress());
 	EXPECT_FALSE(controller.ForwardedLocalPort(remotePort));
 	TestSocket rejected;
 	EXPECT_FALSE(rejected.Connect(firstPort));
@@ -425,17 +427,17 @@ void ExerciseRemotePorts(PortConnection session, const std::wstring& sshConfig)
 			ASSERT_TRUE(controller.SetConnection(session));
 		}
 		ASSERT_TRUE(controller.Forward(remotePort, local));
-		const auto pending = controller.Snapshot().ports.at(0);
-		EXPECT_EQ(EPortForwardingState::Forwarding, pending.state);
-		EXPECT_FALSE(pending.localAddress);
+		const auto pending = controller.Snapshot().Ports().at(0);
+		EXPECT_EQ(EPortForwardingState::Forwarding, pending.State());
+		EXPECT_FALSE(pending.LocalAddress());
 		ASSERT_TRUE(WaitForTerminalStart(controller));
-		const auto active = controller.Snapshot().ports.at(0);
-		ASSERT_EQ(EPortForwardingState::Forwarded, active.state);
-		EXPECT_EQ(session.epoch, active.owner.generation);
-		EXPECT_EQ(EPortPrivacy::ConstantPrivate, active.privacy);
-		EXPECT_EQ(remotePort, active.remoteEndpoint.port);
+		const auto active = controller.Snapshot().Ports().at(0);
+		ASSERT_EQ(EPortForwardingState::Forwarded, active.State());
+		EXPECT_EQ(session.epoch, active.Owner().Generation());
+		EXPECT_EQ(EPortPrivacy::ConstantPrivate, active.Privacy());
+		EXPECT_EQ(remotePort, active.RemoteEndpoint().Port());
 		EXPECT_EQ(local, controller.ForwardedLocalPort(remotePort));
-		EXPECT_EQ("127.0.0.1:" + std::to_string(local), active.localAddress);
+		EXPECT_EQ("127.0.0.1:" + std::to_string(local), active.LocalAddress());
 		TestSocket client;
 		ASSERT_TRUE(client.Connect(local));
 		constexpr char request[] = "GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -449,12 +451,18 @@ void ExerciseRemotePorts(PortConnection session, const std::wstring& sshConfig)
 		ASSERT_TRUE(body == "sakura-ports-ok" || body == "sakura-ports-ok\n" || body == "sakura-ports-ok\r\n");
 		client.Close();
 		if (local == firstPort) {
+			// Optional manual check. Keep the actual controller-owned listener open
+			// only for the disposable HTTP fixture. A timer cannot prove a browser visit.
+			if (PortTestSetting(L"SAKURA_PORTS_TEST_BROWSER") == L"1") {
+				std::cout << "Browser check (45 s) http://127.0.0.1:" << local << "/" << std::endl;
+				std::this_thread::sleep_for(std::chrono::seconds(45));
+			}
 			controller.Disconnect();
 			EXPECT_FALSE(controller.SetConnection(session));
-			EXPECT_TRUE(controller.Snapshot().ports.empty());
+			EXPECT_TRUE(controller.Snapshot().Ports().empty());
 		} else {
 			ASSERT_TRUE(controller.Stop(remotePort));
-			EXPECT_EQ(EPortForwardingState::Stopped, controller.Snapshot().ports.at(0).state);
+			EXPECT_EQ(EPortForwardingState::Stopped, controller.Snapshot().Ports().at(0).State());
 		}
 		EXPECT_FALSE(controller.Poll());
 		TestSocket closed;

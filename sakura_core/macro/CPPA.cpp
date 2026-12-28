@@ -17,6 +17,8 @@
 
 #include "StdAfx.h"
 #include "CPPA.h"
+#include <bit>
+#include <cstring>
 #include "view/CEditView.h"
 #include "func/Funccode.h"
 #include "CMacro.h"
@@ -25,8 +27,6 @@
 #include "env/DLLSHAREDATA.h"
 #include "_os/OleTypes.h"
 #include "util/tchar_convert.h"
-
-#define NEVER_USED_PARAM(p) ((void)p)
 
 // 2003.06.01 Moca
 #define omGet (0)
@@ -51,6 +51,7 @@ CPPA::~CPPA()
  */
 bool CPPA::Execute(CEditView* pcEditView, int flags) const
 {
+	if (!pcEditView || !m_fnExecute) return false;
 	//PPAの多重起動禁止 2008.10.22 syat
 	if ( CPPA::m_bIsRunning ) {
 		MYMESSAGEBOX( pcEditView->GetHwnd(), MB_OK, LS(STR_ERR_DLGPPA7), LS(STR_ERR_DLGPPA1) );
@@ -58,25 +59,10 @@ bool CPPA::Execute(CEditView* pcEditView, int flags) const
 		CPPA::m_bIsRunning = false;
 		return false;
 	}
-	CPPA::m_bIsRunning = true;
-
-	PpaExecInfo info;
-	info.m_pcEditView = pcEditView;
-	info.m_bError = false;			//	2003.06.01 Moca
-	info.m_cMemDebug.SetString("");	//	2003.06.01 Moca
-	info.m_commandflags = flags | FA_FROMMACRO;	//	2007.07.22 genta
-	
-	//	実行前にインスタンスを待避する
-	PpaExecInfo* old_instance = m_CurInstance;
-	m_CurInstance = &info;
+	PpaExecInfo info(*pcEditView, flags | FA_FROMMACRO);
+	const ActiveExecution execution(info);
 	m_fnExecute();
-	
-	//	マクロ実行完了後はここに戻ってくる
-	m_CurInstance = old_instance;
-
-	//PPAの多重起動禁止 2008.10.22 syat
-	CPPA::m_bIsRunning = false;
-	return !info.m_bError;
+	return !info.HasError();
 }
 
 LPCWSTR CPPA::GetDllNameImp([[maybe_unused]] int nIndex)
@@ -151,15 +137,16 @@ bool CPPA::InitDllImp()
 	if( ! RegisterEntries(table) )
 		return false;
 
-	SetIntFunc(&stdIntFunc);
-	SetStrFunc(&stdStrFunc);
-	SetProc(&stdProc);
+	// PPA.DLL の登録関数はコールバックのアドレスを void* で受け取る。
+	m_fnSetIntFunc(std::bit_cast<void*>(&stdIntFunc));
+	m_fnSetStrFunc(std::bit_cast<void*>(&stdStrFunc));
+	m_fnSetProc(std::bit_cast<void*>(&stdProc));
 
 	// 2003.06.01 Moca エラーメッセージを追加
-	SetErrProc(&stdError);
-	SetStrObj(&stdStrObj);	// UserErrorMes用
+	m_fnSetErrProc(std::bit_cast<void*>(&stdError));
+	m_fnSetStrObj(std::bit_cast<void*>(&stdStrObj));	// UserErrorMes用
 #if PPADLL_VER >= 123
-	SetFinishProc(&stdFinishProc);
+	m_fnSetFinishProc(std::bit_cast<void*>(&stdFinishProc));
 #endif
 
 	SetDefine( "sakura-editor" );	// 2003.06.01 Moca SAKURAエディタ用独自関数を準備
@@ -214,14 +201,7 @@ std::string CPPA::GetDeclarations(const MacroFuncInfo& cMacroFuncInfo)
 	args.reserve(8);
 
 	for (int i = 0; i < 8; ++i) {
-		VARTYPE vt = VT_EMPTY;
-		if( i < 4 ){
-			vt = cMacroFuncInfo.m_varArguments[i];
-		}else{
-			if( cMacroFuncInfo.m_pData && i < cMacroFuncInfo.m_pData->m_nArgMinSize ){
-				vt = cMacroFuncInfo.m_pData->m_pVarArgEx[i - 4];
-			}
-		}
+		const VARTYPE vt = cMacroFuncInfo.DeclaredArgumentType(i);
 		if ( vt == VT_EMPTY ){
 			break;
 		}
@@ -259,74 +239,32 @@ std::string CPPA::GetDeclarations(const MacroFuncInfo& cMacroFuncInfo)
 	}
 }
 
-/*!
- * CPPAマクロ関数呼出コールバックをテストできるようI/Fを公開する関数。
- *
- * 既存コードをできるだけ改変せずにテストできるよう作成。
- * 可能であれば、そのうち消す。
- */
-/* static */ int CPPA::CallStrObj(
-	PpaExecInfo& info,
-	int index,
-	bool isSetMode,
-	LPSTR* ResultValue
-)
+// ユーザー定義文字列型オブジェクト。デバッグ用文字列は実行単位で保持する。
+void __stdcall CPPA::stdStrObj(const char*, int index, BYTE mode, int* error, char** value)
 {
-	// PPA実行情報をセットする
-	m_CurInstance = &info;
-
-	// CPPAマクロ呼出コールバックを呼び出す
-	auto funcName = LPCSTR(nullptr);
-	int errCd = 0;
-	stdStrObj(funcName, index, isSetMode ? 1 : 0, & errCd, ResultValue);
-
-	// PPA実行情報をクリアする
-	m_CurInstance = nullptr;
-
-	return errCd;
-}
-
-/*! ユーザー定義文字列型オブジェクト
-	現在は、デバッグ用文字列を設定する為のみ
-*/
-void __stdcall CPPA::stdStrObj(const char* ObjName, int Index, BYTE GS_Mode, int* Err_CD, char** Value)
-{
-	NEVER_USED_PARAM(ObjName);
-	*Err_CD = 0;
-	switch(Index){
-	case 2:
-		switch(GS_Mode){
-		case omGet:
-			*Value = m_CurInstance->m_cMemDebug.GetStringPtr();
-			break;
-		case omSet:
-			m_CurInstance->m_cMemDebug.SetString(*Value);
-			break;
-		default:
-			break;
-		}
-		break;
-	default:
-		*Err_CD = -1;
+	if (!error) return;
+	if (!m_CurInstance) {
+		*error = -1;
+		return;
 	}
+	if (mode != omGet && mode != omSet) {
+		*error = index == 2 ? 0 : -1;
+		return;
+	}
+	*error = CallStrObj(*m_CurInstance, index, mode == omSet, value);
 }
 
-/*!
- * CPPAエラー情報コールバックをテストできるようI/Fを公開する関数。
- *
- * 既存コードをできるだけ改変せずにテストできるよう作成。
- * 可能であれば、そのうち消す。
- */
-/* static */ void CPPA::CallErrorProc(PpaExecInfo& info, int Err_CD, _In_opt_z_ LPCSTR Err_Mes)
+int CPPA::CallStrObj(PpaExecInfo& info, int index, bool isSetMode, LPSTR* value)
 {
-	// PPA実行情報をセットする
-	m_CurInstance = &info;
+	if (index != 2 || !value) return -1;
+	if (isSetMode) info.m_cMemDebug.SetString(*value);
+	else *value = info.m_cMemDebug.GetStringPtr();
+	return 0;
+}
 
-	// CPPAエラー情報コールバックを呼び出す
-	stdError(Err_CD, Err_Mes);
-
-	// PPA実行情報をクリアする
-	m_CurInstance = nullptr;
+void __stdcall CPPA::stdError(int error, const char* message)
+{
+	if (m_CurInstance) CallErrorProc(*m_CurInstance, error, message);
 }
 
 /*! ユーザー定義関数のエラーメッセージの作成
@@ -342,12 +280,12 @@ void __stdcall CPPA::stdStrObj(const char* ObjName, int Index, BYTE GS_Mode, int
 
 	@date 2003.06.01 Moca
 */
-void __stdcall CPPA::stdError( int Err_CD, const char* Err_Mes )
+void CPPA::CallErrorProc(PpaExecInfo& info, int Err_CD, _In_opt_z_ LPCSTR Err_Mes)
 {
-	if( false != m_CurInstance->m_bError ){
+	if( false != info.m_bError ){
 		return;
 	}
-	m_CurInstance->m_bError = true; // 関数内で関数を呼ぶ場合等、2回表示されるのを防ぐ
+	info.m_bError = true; // 関数内で関数を呼ぶ場合等、2回表示されるのを防ぐ
 
 	WCHAR szMes[2048]; // 2048あれば足りるかと
 	const WCHAR* pszErr = szMes;
@@ -381,279 +319,112 @@ void __stdcall CPPA::stdError( int Err_CD, const char* Err_Mes )
 			}
 		}
 	}
-	if( 0 == m_CurInstance->m_cMemDebug.GetStringLength() ){
-		MYMESSAGEBOX( m_CurInstance->m_pcEditView->GetHwnd(), MB_OK, LS(STR_ERR_DLGPPA7), L"%s", pszErr );
+	if( 0 == info.m_cMemDebug.GetStringLength() ){
+		MYMESSAGEBOX( info.m_view.GetHwnd(), MB_OK, LS(STR_ERR_DLGPPA7), L"%s", pszErr );
 	}
 	else{
-		MYMESSAGEBOX( m_CurInstance->m_pcEditView->GetHwnd(), MB_OK, LS(STR_ERR_DLGPPA7), L"%s\n%hs", pszErr, m_CurInstance->m_cMemDebug.GetStringPtr() );
+		MYMESSAGEBOX( info.m_view.GetHwnd(), MB_OK, LS(STR_ERR_DLGPPA7), L"%s\n%hs", pszErr, info.m_cMemDebug.GetStringPtr() );
 	}
 }
 
-/*!
- * CPPAマクロ呼出コールバックをテストできるようI/Fを公開する関数。
- *
- * 既存コードをできるだけ改変せずにテストできるよう作成。
- * 可能であれば、そのうち消す。
- */
-/* static */ int CPPA::CallProc(
-	PpaExecInfo& info,
-	EFunctionCode eFuncCd,
-	std::span<LPCSTR> arguments
-)
+// プロシージャ実行。2007.07.20 genta Index と一緒にフラグを渡す。
+void __stdcall CPPA::stdProc(const char*, int index, const char** args, int count, int* error)
 {
-	// PPA実行情報をセットする
-	m_CurInstance = &info;
-
-	// CPPAマクロ呼出コールバックを呼び出す
-	auto funcName = LPCSTR(nullptr);
-	auto ppArguments = std::data(arguments);
-	int errCd = 0;
-	stdProc(funcName, int(eFuncCd), ppArguments, int(std::size(arguments)), &errCd);
-
-	// PPA実行情報をクリアする
-	m_CurInstance = nullptr;
-
-	return errCd;
+	DispatchCallback(index, args, count, error, CallProc);
 }
 
-//----------------------------------------------------------------------
-/** プロシージャ実行callback
-
-	@date 2007.07.20 genta Indexと一緒にフラグを渡す
-*/
-void __stdcall CPPA::stdProc(
-	const char*		FuncName [[maybe_unused]],
-	const int		_Index,
-	const char**	Arguments,
-	const int		ArgSize,
-	int*			Err_CD
-)
+int CPPA::CallProc(PpaExecInfo& info, EFunctionCode command, std::span<LPCSTR> arguments)
 {
-	*Err_CD = 0;
-
-	auto tmpArguments = std::vector<std::wstring>();
-
-	//Argumentをwchar_t[]に変換 -> tmpArguments
-	auto tmpArguments2 = std::vector<LPCWSTR>(ArgSize);
-	auto tmpArgLengths = std::vector<int>(ArgSize);
-	for (int i = 0; i < ArgSize; ++i) {
-		if (Arguments[i]) {
-			tmpArguments.emplace_back(cxx::to_wstring(Arguments[i], CP_SJIS));
-			tmpArguments2[i] = std::data(tmpArguments.back());
-			tmpArgLengths[i] = int(std::size(tmpArguments.back()));
-		}
-		else{
-			tmpArguments2[i]=nullptr;
-			tmpArgLengths[i]=0;
-		}
+	// 変換済み文字列のアドレスは全引数の登録が済むまで移動させない。
+	// HandleCommand は未指定の固定引数を nullptr として参照する。
+	std::vector<std::wstring> strings;
+	strings.reserve(arguments.size());
+	const auto capacity = std::max<size_t>(CMacro::MaxArguments, arguments.size());
+	std::vector<LPCWSTR> values(capacity);
+	std::vector<int> lengths(capacity);
+	for (size_t i = 0; i < arguments.size(); ++i) {
+		if (!arguments[i]) continue;
+		const auto& converted = strings.emplace_back(cxx::to_wstring(arguments[i], CP_SJIS));
+		values[i] = converted.c_str();
+		lengths[i] = static_cast<int>(converted.size());
 	}
+	const auto id = static_cast<EFunctionCode>(command | info.m_commandflags);
+	return CMacro::HandleCommand(&info.m_view, id, values.data(), lengths.data(),
+		static_cast<int>(arguments.size())) ? 0 : int(command) + 1;
+}
 
-	//処理
-	if (const auto bRet = CMacro::HandleCommand(m_CurInstance->m_pcEditView, static_cast<EFunctionCode>(_Index | m_CurInstance->m_commandflags), std::data(tmpArguments2), std::data(tmpArgLengths), ArgSize); !bRet) {
-		*Err_CD = _Index + 1;
+// 整数値を返す関数を処理する。2003.02.24 Moca
+void __stdcall CPPA::stdIntFunc(const char*, int index, const char** args, int count,
+	int* error, int* result)
+{
+	DispatchCallback(index, args, count, error, CallIntFunc, result);
+}
+
+int CPPA::CallIntFunc(PpaExecInfo& info, EFunctionCode command, std::span<LPCSTR> arguments, int* result)
+{
+	if (!result) return int(command) + 1;
+	*result = 0;
+	Variant value;
+	if (!CallHandleFunction(info, command, arguments, value.Data)) return int(command) + 1;
+	switch (value.Data.vt) {
+	case VT_I4: *result = value.Data.lVal; break;
+	case VT_INT: *result = value.Data.intVal; break;
+	case VT_UINT: *result = value.Data.uintVal; break;
+	default: return -2; // 2003.06.01 Moca 値変更
 	}
+	return 0;
 }
 
-/*!
- * CPPAマクロ関数呼出コールバックをテストできるようI/Fを公開する関数。
- *
- * 既存コードをできるだけ改変せずにテストできるよう作成。
- * 可能であれば、そのうち消す。
- */
-/* static */ int CPPA::CallIntFunc(
-	PpaExecInfo& info,
-	EFunctionCode eFuncCd,
-	std::span<LPCSTR> arguments,
-	int* ResultValue
-)
+// 文字列を返す関数を処理する。2003.02.24 Moca
+void __stdcall CPPA::stdStrFunc(const char*, int index, const char** args, int count,
+	int* error, char** result)
 {
-	// PPA実行情報をセットする
-	m_CurInstance = &info;
-
-	// CPPAマクロ呼出コールバックを呼び出す
-	auto funcName = LPCSTR(nullptr);
-	auto ppArguments = std::data(arguments);
-	int errCd = 0;
-	stdIntFunc(funcName, int(eFuncCd), ppArguments, int(std::size(arguments)), &errCd, ResultValue);
-
-	// PPA実行情報をクリアする
-	m_CurInstance = nullptr;
-
-	return errCd;
+	DispatchCallback(index, args, count, error, CallStrFunc, result);
 }
 
-//----------------------------------------------------------------------
-/*!
-	整数値を返す関数を処理する
-
-	PPAから呼びだされる
-	@author Moca
-	@date 2003.02.24 Moca
-*/
-void __stdcall CPPA::stdIntFunc(
-	const char* FuncName, const int Index,
-	const char* Argument[], const int ArgSize, int* Err_CD,
-	int* ResultValue)
+int CPPA::CallStrFunc(PpaExecInfo& info, EFunctionCode command, std::span<LPCSTR> arguments, LPSTR* result)
 {
-	NEVER_USED_PARAM(FuncName);
-	VARIANT Ret;
-	::VariantInit(&Ret);
-
-	*ResultValue = 0;
-	*Err_CD = 0;
-	if( false != CallHandleFunction(Index, Argument, ArgSize, &Ret) ){
-		switch( Ret.vt ){
-		case VT_I4:
-			*ResultValue = Ret.lVal;
-			break;
-		case VT_INT:
-			*ResultValue = Ret.intVal;
-			break;
-		case VT_UINT:
-			*ResultValue = Ret.uintVal;
-			break;
-		default:
-			*Err_CD = -2; // 2003.06.01 Moca 値変更
-		}
-		::VariantClear(&Ret);
-		return;
+	if (!result) return int(command) + 1;
+	Variant value;
+	if (!CallHandleFunction(info, command, arguments, value.Data) || value.Data.vt != VT_BSTR) {
+		info.m_cMemRet.SetString("");
+		*result = info.m_cMemRet.GetStringPtr();
+		return int(command) + 1;
 	}
-	*Err_CD = Index + 1; // 2003.06.01 Moca
-	::VariantClear(&Ret);
-	return;
+	const auto bytes = Wrap(&value.Data.bstrVal)->ToAnsi();
+	info.m_cMemRet.SetString(bytes.data(), bytes.size());
+	*result = info.m_cMemRet.GetStringPtr();
+	return 0;
 }
 
-/*!
- * CPPAマクロ関数呼出コールバックをテストできるようI/Fを公開する関数。
- *
- * 既存コードをできるだけ改変せずにテストできるよう作成。
- * 可能であれば、そのうち消す。
- */
-/* static */ int CPPA::CallStrFunc(
-	PpaExecInfo& info,
-	EFunctionCode eFuncCd,
-	std::span<LPCSTR> arguments,
-	LPSTR* ResultValue
-)
+// 文字列で与えられた引数を VARIANT/BSTR に変換して CMacro::HandleFunction を呼び出す。
+bool CPPA::CallHandleFunction(PpaExecInfo& info, EFunctionCode command,
+	std::span<LPCSTR> arguments, VARIANT& result)
 {
-	// PPA実行情報をセットする
-	m_CurInstance = &info;
+	if (command < F_FUNCTION_FIRST) return false;
+	const auto* signature = CSMacroMgr::GetFuncInfoByID(command);
+	if (!signature) return false;
 
-	// CPPAマクロ呼出コールバックを呼び出す
-	auto funcName = LPCSTR(nullptr);
-	auto ppArguments = std::data(arguments);
-	int errCd = 0;
-	stdStrFunc(funcName, int(eFuncCd), ppArguments, int(std::size(arguments)), &errCd, ResultValue);
-
-	// PPA実行情報をクリアする
-	m_CurInstance = nullptr;
-
-	return errCd;
-}
-
-//----------------------------------------------------------------------
-/*!
-	文字列を返す関数を処理する
-
-	PPAから呼びだされる
-	@date 2003.02.24 Moca CallHandleFunction対応
-*/
-void __stdcall CPPA::stdStrFunc(
-	const char* FuncName, const int Index,
-	const char* Argument[], const int ArgSize, int* Err_CD,
-	char** ResultValue)
-{
-	NEVER_USED_PARAM(FuncName);
-
-	VARIANT Ret;
-	::VariantInit(&Ret);
-	*Err_CD = 0;
-
-	if (CallHandleFunction(Index, Argument, ArgSize, &Ret) &&
-		VT_BSTR == Ret.vt) {
-			int len;
-			char* buf;
-			Wrap(&Ret.bstrVal)->Get(&buf,&len);
-			m_CurInstance->m_cMemRet.SetString(buf,len); // Mar. 9, 2003 genta
-			delete[] buf;
-			*ResultValue = m_CurInstance->m_cMemRet.GetStringPtr();
-			::VariantClear(&Ret);
-			return;
-	}
-	::VariantClear(&Ret);
-	*Err_CD = Index + 1;
-	*ResultValue = const_cast<char*>("");
-	return;
-}
-
-/*!
-	引数型変換
-
-	文字列で与えられた引数をVARIANT/BSTRに変換してCMacro::HandleFunction()を呼びだす
-	@author Moca
-*/
-bool CPPA::CallHandleFunction(
-	const int Index, const char* Arg[],
-	int ArgSize, VARIANT* Result )
-{
-	int i, ArgCnt;
-	const int maxArgSize = 8;
-	VARIANT vtArg[maxArgSize];
-	const MacroFuncInfo* mfi;
-	bool Ret;
-
-	mfi = CSMacroMgr::GetFuncInfoByID(Index);
-	for( i=0; i<maxArgSize && i<ArgSize; i++ ){
-		::VariantInit( &vtArg[i] );
-	}
-	for(i=0, ArgCnt=0; i<maxArgSize && i<ArgSize; i++ ){
-		VARTYPE type = VT_EMPTY;
-		if( i < 4 ){
-			type = mfi->m_varArguments[i];
-		}else{
-			if( mfi->m_pData && i < mfi->m_pData->m_nArgMinSize ){
-				type = mfi->m_pData->m_pVarArgEx[i - 4];
-			}
-		}
-		if(VT_EMPTY == type){
-			break;
-		}
-
-		switch( type ){
-		case VT_I4:
-		{
-			vtArg[i].vt = VT_I4;
-			vtArg[i].lVal = atoi( Arg[i] );
-			break;
-		}
-		case VT_BSTR:
-		{
-			SysString S(Arg[i],lstrlenA(Arg[i]));
-			Wrap(&vtArg[i])->Receive(S);
-			break;
-		}
-		default:
-			for( i=0; i<maxArgSize && i<ArgSize; i++ ){
-				::VariantClear( &vtArg[i] );
-			}
+	CMacro::FunctionArguments storage;
+	const auto values = storage.Values();
+	size_t count = 0;
+	for (; count < values.size() && count < arguments.size(); ++count) {
+		const auto type = signature->DeclaredArgumentType(count);
+		if (type == VT_EMPTY) break;
+		const auto* argument = arguments[count];
+		if (!argument) return false;
+		auto& value = values[count];
+		if (type == VT_I4) {
+			value.vt = VT_I4;
+			value.lVal = atoi(argument);
+		} else if (type == VT_BSTR) {
+			SysString text(argument, std::strlen(argument));
+			Wrap(&value)->Receive(text);
+		} else {
 			return false;
 		}
-		ArgCnt++;
 	}
-
-	if(Index >= F_FUNCTION_FIRST)
-	{
-		Ret = CMacro::HandleFunction(m_CurInstance->m_pcEditView, (EFunctionCode)Index, vtArg, ArgCnt, *Result);
-		for( i=0; i<maxArgSize && i<ArgSize; i++ ){
-			::VariantClear( &vtArg[i] );
-		}
-		return Ret;
-	}else{
-		for( i=0; i<maxArgSize && i<ArgSize; i++ ){
-			::VariantClear( &vtArg[i] );
-		}
-		return false;
-	}
+	return CMacro::HandleFunction(&info.m_view, command, values.data(), static_cast<int>(count), result);
 }
 
 #if PPADLL_VER >= 123

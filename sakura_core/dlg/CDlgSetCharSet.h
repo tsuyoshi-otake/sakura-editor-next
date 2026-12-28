@@ -24,33 +24,20 @@ enum ECodeType : int;
 class CDlgSetCharSet final : public CDialog
 {
 public:
-	/*
-	||  Constructors
-	*/
-	CDlgSetCharSet();
-	/*
-	||  Attributes & Operations
-	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, ECodeType* pnCharSet, bool* pbBom );	/* モーダルダイアログの表示 */
+	//! Publish the encoding and BOM together only after a confirmed selection.
+	bool DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, ECodeType& code, bool& bom);
 
-	ECodeType*	m_pnCharSet = nullptr;			// 文字コードセット
-	bool*		m_pbBom = nullptr;				// BOM
+private:
+	ECodeType m_code{};
+	bool m_bom = false;
 
-	HWND		m_hwndCharSet;
-	HWND		m_hwndCheckBOM;
-
-protected:
-	/*
-	||  実装ヘルパ関数
-	*/
-	BOOL	OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL	OnInitDialog() override;
 	BOOL	OnBnClicked(int wID) override;
-	BOOL	OnCbnSelChange(HWND hwndCtl, int wID) override;
+	BOOL	OnCbnSelChange(ControlSource control) override;
 	LPVOID	GetHelpIdTable( void ) override;
 
 	void	SetData( void ) override;	/* ダイアログデータの設定 */
 	int 	GetData( void ) override;	/* ダイアログデータの取得 */
 
-	void	SetBOM( void );		// BOM の設定
 };
 #endif /* SAKURA_CDLGSETCHARSET_82E8A81C_64D0_45DE_BECC_4721CCC93FEB_H_ */

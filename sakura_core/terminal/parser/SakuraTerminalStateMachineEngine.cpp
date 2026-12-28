@@ -165,14 +165,14 @@ bool SakuraTerminalStateMachineEngine::ActionEscDispatch( Microsoft::Console::Vi
 
 bool SakuraTerminalStateMachineEngine::ActionVt52EscDispatch(
 	Microsoft::Console::VirtualTerminal::VTID,
-	Microsoft::Console::VirtualTerminal::VTParameters )
+	const Microsoft::Console::VirtualTerminal::VTParameters& )
 {
 	return true;
 }
 
 bool SakuraTerminalStateMachineEngine::ActionCsiDispatch(
 	Microsoft::Console::VirtualTerminal::VTID id,
-	Microsoft::Console::VirtualTerminal::VTParameters parameters )
+	const Microsoft::Console::VirtualTerminal::VTParameters& parameters )
 {
 	FlushPendingSurrogate();
 	const auto text = IdentifierText(id);
@@ -203,7 +203,7 @@ bool SakuraTerminalStateMachineEngine::ActionCsiDispatch(
 
 SakuraTerminalStateMachineEngine::StringHandler SakuraTerminalStateMachineEngine::ActionDcsDispatch(
 	Microsoft::Console::VirtualTerminal::VTID,
-	Microsoft::Console::VirtualTerminal::VTParameters )
+	const Microsoft::Console::VirtualTerminal::VTParameters& )
 {
 	// An empty handler makes the upstream state machine enter DCS-ignore. SIXEL,
 	// file transfer, and arbitrary host passthrough remain disabled.
@@ -218,7 +218,7 @@ bool SakuraTerminalStateMachineEngine::ActionOscDispatch( std::size_t parameter,
 }
 
 bool SakuraTerminalStateMachineEngine::ActionSs3Dispatch(
-	wchar_t, Microsoft::Console::VirtualTerminal::VTParameters )
+	wchar_t, const Microsoft::Console::VirtualTerminal::VTParameters& )
 {
 	return true;
 }

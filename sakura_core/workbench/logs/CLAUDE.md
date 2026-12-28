@@ -148,9 +148,9 @@ shows.
   leave it stale until some unrelated marker change. A successful write
   resets the delay.
 - The parent folder is created again before each write.
-- The marker listener holds a shared state object, never the writer, because
-  `MarkerService::Unsubscribe` does not wait for a delivery that already
-  copied the listener.
+- Keep the marker observation until Stop. A delivery already captured in a
+  batch can finish after disconnection, so the listener holds shared state
+  and never accesses the writer.
 - Stop unsubscribes and joins without a final write. The last file stays after
   the window closed.
 

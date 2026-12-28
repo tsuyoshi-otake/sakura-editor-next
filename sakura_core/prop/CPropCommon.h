@@ -25,6 +25,12 @@
 
 #include "func/CFuncLookup.h"
 #include "env/CommonSetting.h"
+#include "env/CSakuraEnvironment.h"
+#include <array>
+#include <memory>
+#include <span>
+#include "util/WindowTimer.h"
+#include "prop/PropertyPage.h"
 
 struct DLLSHAREDATA;
 class CImageListMgr;
@@ -67,7 +73,7 @@ enum PropComSheetOrder {
 
 	@date 2002.2.17 YAZAKI CShareDataのインスタンスは、CProcessにひとつあるのみ。
 */
-class CPropCommon
+class CPropCommon : protected env::ShareDataClient
 {
 public:
 	/*
@@ -77,7 +83,7 @@ public:
 	~CPropCommon();
 	//	Sep. 29, 2001 genta マクロクラスを渡すように;
 //@@@ 2002.01.03 YAZAKI m_tbMyButtonなどをCShareDataからCMenuDrawerへ移動したことによる修正。
-	void Create( HWND hwndParent, CImageListMgr* pcIcons, CMenuDrawer* pMenuDrawer );	/* 初期化 */
+	void Create( cxx::WindowMessage::Handle hwndParent, CImageListMgr* pcIcons, CMenuDrawer* pMenuDrawer );	/* 初期化 */
 
 	/*
 	||  Attributes & Operations
@@ -85,443 +91,402 @@ public:
 	INT_PTR DoPropertySheet(int nPageNum, bool bTrayProc);	/* プロパティシートの作成 */
 
 	// 2002.12.11 Moca 追加
-	void InitData(const int* tempTypeKeywordSet = nullptr, const WCHAR* name = nullptr, const WCHAR* exts = nullptr );	//!< DLLSHAREDATAから一時データ領域に設定を複製する
-	void ApplyData(int* tempTypeKeywordSet = nullptr );	//!< 一時データ領域からにDLLSHAREDATA設定をコピーする
-	int GetPageNum(){ return m_nPageNum; }
+	[[nodiscard]] bool InitData(const int* tempTypeKeywordSet = nullptr, const WCHAR* name = nullptr, const WCHAR* exts = nullptr );	//!< DLLSHAREDATAから一時データ領域に設定を複製する
+	[[nodiscard]] bool ApplyData(int* tempTypeKeywordSet = nullptr );	//!< 一時データ領域からにDLLSHAREDATA設定をコピーする
+	[[nodiscard]] int GetPageNum() const noexcept { return m_nPageNum; }
+	[[nodiscard]] cxx::WindowMessage::Handle ParentWindow() const noexcept { return m_hwndParent; }
+	[[nodiscard]] bool AppliedTabsGrouped() const noexcept;
 
-	//
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-
-	HWND				m_hwndParent = nullptr;	/* オーナーウィンドウのハンドル */
-	HWND				m_hwndThis = nullptr;		/* このダイアログのハンドル */
-	PropComSheetOrder	m_nPageNum = ID_PROPCOM_PAGENUM_GENERAL;
-	DLLSHAREDATA*		m_pShareData;
+protected:
+	cxx::WindowMessage::Handle m_hwndParent = nullptr;
+	PropComSheetOrder m_nPageNum = ID_PROPCOM_PAGENUM_GENERAL;
 	int					m_nKeywordSet1 = -1;
 	//	Oct. 16, 2000 genta
-	CImageListMgr*	m_pcIcons;	//	Image List
+	CImageListMgr*	m_pcIcons = nullptr;	//	Image List
 	
 	//	Oct. 2, 2001 genta 外部マクロ追加に伴う，対応部分の別クラス化
 	//	Oct. 15, 2001 genta Lookupはダイアログボックス内で別インスタンスを作るように
 	//	(検索対象として，設定用common領域を指すようにするため．)
 	CFuncLookup			m_cLookup;
 
-	CMenuDrawer*		m_pcMenuDrawer;
+	CMenuDrawer*		m_pcMenuDrawer = nullptr;
 	/*
 	|| ダイアログデータ
 	*/
 	CommonSetting	m_Common;
 
 	// 2005.01.13 MIK セット数増加
-	struct SKeywordSetIndex{
-		int typeId;
-		int index[MAX_KEYWORDSET_PER_TYPE];
+	class KeywordAssignments final {
+	public:
+		KeywordAssignments(int typeId, const int* indices);
+		[[nodiscard]] int TypeId() const noexcept { return m_typeId; }
+		[[nodiscard]] bool IsTemporary() const noexcept { return m_typeId == -1; }
+		[[nodiscard]] bool Uses(int set) const noexcept;
+		void Remove(int set) noexcept;
+		void CopyTo(int* indices) const noexcept;
+
+	private:
+		int m_typeId;
+		std::array<int, MAX_KEYWORDSET_PER_TYPE> m_indices;
 	};
-	std::vector<SKeywordSetIndex>	m_Types_nKeyWordSetIdx;
-	WCHAR			m_tempTypeName[MAX_TYPES_NAME];	//!< タイプ属性：名称
-	WCHAR			m_tempTypeExts[MAX_TYPES_EXTS];	//!< タイプ属性：拡張子リスト
-	bool			m_bTrayProc;
-	HFONT			m_hKeywordHelpFont;		//!< キーワードヘルプ フォント ハンドル
-	HFONT			m_hTabFont;				//!< タブ フォント ハンドル
+	std::vector<KeywordAssignments> m_keywordAssignments;
+	WCHAR			m_tempTypeName[MAX_TYPES_NAME]{};	//!< タイプ属性：名称
+	WCHAR			m_tempTypeExts[MAX_TYPES_EXTS]{};	//!< タイプ属性：拡張子リスト
+	bool m_bTrayProc = false;
 
-protected:
-	/*
-	||  実装ヘルパ関数
-	*/
-	void OnHelp(HWND hwndParent, int nPageID);	/* ヘルプ */
-	int	SearchIntArr(int nKey, int* pnArr, int nArrNum);
-//	void DrawToolBarItemList( DRAWITEMSTRUCT* );	/* ツールバーボタンリストのアイテム描画 */
-//	void DrawColorButton( DRAWITEMSTRUCT* , COLORREF );	/* 色ボタンの描画 */ // 2002.11.09 Moca 未使用
-//	BOOL SelectColor( HWND , COLORREF* );	/* 色選択ダイアログ */
-
-	//	Jun. 2, 2001 genta
-	//	Event Handler, Dialog Procedureの見直し
-	//	Global関数だったDialog procedureをclassのstatic methodとして
-	//	組み込んだ．
-	//	ここから以下 Macroまで配置の見直しとstatic methodの追加
-
-	//! 汎用ダイアログプロシージャ
-	static INT_PTR DlgProc(
-		INT_PTR (CPropCommon::*DispatchPage)( HWND, UINT, WPARAM, LPARAM ),
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-	static INT_PTR DlgProc2( //独立ウィンドウ用
-		INT_PTR (CPropCommon::*DispatchPage)( HWND, UINT, WPARAM, LPARAM ),
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-	typedef	INT_PTR (CPropCommon::*pDispatchPage)( HWND, UINT, WPARAM, LPARAM );
-
-	int nLastPos_Macro; //!< 前回フォーカスのあった場所
-	int m_nLastPos_FILENAME; //!< 前回フォーカスのあった場所 ファイル名タブ用
-
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-	void Import(HWND hwndDlg);	//!< インポートする
-	void Export(HWND hwndDlg);	//!< エクスポートする
-
-	HFONT SetCtrlFont( HWND hwndDlg, int idc_static, const LOGFONT& lf );			//!< コントロールにフォント設定する		// 2013/4/24 Uchi
-	HFONT SetFontLabel( HWND hwndDlg, int idc_static, const LOGFONT& lf, int nps );	//!< フォントラベルにフォントとフォント名設定する	// 2013/4/24 Uchi
+private:
+	bool m_initialized = false;
+	friend class CommonSettingsPage;
+	friend class CPropKeyword;
+	friend class CPropToolbar;
+	friend class CPropPlugin;
 };
 
-/*!
-	@brief 共通設定プロパティページクラス
+//! All pages edit one draft. Controls, timers and transient selections belong to their own page.
+class CommonSettingsPage : public PropertyPage {
+public:
+	explicit CommonSettingsPage(CPropCommon& sheet) noexcept : m_sheet(sheet), m_Common(sheet.m_Common) {}
 
-	1つのプロパティページ毎に定義
-	Dialog procedureとEvent Dispatcherがページごとにある．
-	変数の定義はCPropCommonで行う
-*/
+protected:
+	CPropCommon& m_sheet;
+	CommonSetting& m_Common;
+	void ActivatePage(PropComSheetOrder page) noexcept { m_sheet.m_nPageNum = page; }
+	[[nodiscard]] CFuncLookup& Lookup() noexcept { return m_sheet.m_cLookup; }
+	static void StartPageRefresh(cxx::WindowMessage::Handle page, sakura::win32::WindowTimer& timer);
+	static void OnHelp(cxx::WindowMessage::Handle hwndParent, int page);
+};
+
 //==============================================================
 //!	全般ページ
-class CPropGeneral final : CPropCommon
+class CPropGeneral final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
+	using CommonSettingsPage::CommonSettingsPage;
+private:
 	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	BOOL m_wasImeOpen = FALSE;
 };
 
 //==============================================================
 //!	ファイルページ
-class CPropFile final : CPropCommon
+class CPropFile final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
 	//	Aug. 21, 2000 genta
-	void EnableFilePropInput(HWND hwndDlg);	//	ファイル設定のON/OFF
+	static void EnableFilePropInput(cxx::WindowMessage::Handle hwndDlg);	//	ファイル設定のON/OFF
+
+	BOOL m_wasImeOpen = FALSE;
 };
 
 //==============================================================
 //!	キー割り当てページ
-class CPropKeybind final : CPropCommon
+class CPropKeybind final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
-	void Import(HWND hwndDlg);	//!< インポートする
-	void Export(HWND hwndDlg);	//!< エクスポートする
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	void ChangeKeyList(HWND hwndDlg); /* キーリストをチェックボックスの状態に合わせて更新する*/
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+
+	void Import(cxx::WindowMessage::Handle hwndDlg);	//!< インポートする
+	void Export(cxx::WindowMessage::Handle hwndDlg);	//!< エクスポートする
+
+	void ChangeKeyList(cxx::WindowMessage::Handle hwndDlg); /* キーリストをチェックボックスの状態に合わせて更新する*/
+
+	sakura::win32::WindowTimer m_keybindRefresh;
 };
 
 //==============================================================
 //!	ツールバーページ
-class CPropToolbar final : CPropCommon
+class CPropToolbar final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
 	void DrawToolBarItemList(DRAWITEMSTRUCT* pDis);	/* ツールバーボタンリストのアイテム描画 */
+
+	sakura::win32::WindowTimer m_toolbarRefresh;
+	int m_listItemHeight = 0;
 };
 
 //==============================================================
 //!	キーワードページ
-class CPropKeyword final : CPropCommon
+class CPropKeyword final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-	static INT_PTR CALLBACK DlgProc_dialog(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
+	[[nodiscard]] bool EditTypeKeywords(cxx::WindowMessage::Handle owner,
+		std::span<int, MAX_KEYWORDSET_PER_TYPE> sets, const WCHAR* name, const WCHAR* extensions);
 private:
-	void SetKeyWordSet(HWND hwndDlg, int nIdx);	/* 指定キーワードセットの設定 */
-	void DispKeywordCount( HWND hwndDlg );
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
 
-	void Edit_List_KeyWord(HWND hwndDlg, HWND hwndLIST_KEYWORD);		//!< リスト中で選択されているキーワードを編集する
-	void Delete_List_KeyWord(HWND hwndDlg, HWND hwndLIST_KEYWORD);	//!< リスト中で選択されているキーワードを削除する
-	void Import_List_KeyWord(HWND hwndDlg, HWND hwndLIST_KEYWORD);	//!< リスト中のキーワードをインポートする
-	void Export_List_KeyWord(HWND hwndDlg, HWND hwndLIST_KEYWORD);	//!< リスト中のキーワードをエクスポートする
-	void Clean_List_KeyWord(HWND hwndDlg, HWND hwndLIST_KEYWORD);		//!< リスト中のキーワードを整理する 2005.01.26 Moca
+	void SetKeyWordSet(cxx::WindowMessage::Handle hwndDlg, int nIdx);	/* 指定キーワードセットの設定 */
+	void DispKeywordCount( cxx::WindowMessage::Handle hwndDlg );
+
+	void Edit_List_KeyWord(cxx::WindowMessage::Handle hwndDlg, cxx::WindowMessage::Handle hwndLIST_KEYWORD);		//!< リスト中で選択されているキーワードを編集する
+	void Delete_List_KeyWord(cxx::WindowMessage::Handle hwndDlg, cxx::WindowMessage::Handle hwndLIST_KEYWORD);	//!< リスト中で選択されているキーワードを削除する
+	void Import_List_KeyWord(cxx::WindowMessage::Handle hwndDlg, cxx::WindowMessage::Handle hwndLIST_KEYWORD);	//!< リスト中のキーワードをインポートする
+	void Export_List_KeyWord(cxx::WindowMessage::Handle hwndDlg, cxx::WindowMessage::Handle hwndLIST_KEYWORD);	//!< リスト中のキーワードをエクスポートする
+	void Clean_List_KeyWord(cxx::WindowMessage::Handle hwndDlg, cxx::WindowMessage::Handle hwndLIST_KEYWORD);		//!< リスト中のキーワードを整理する 2005.01.26 Moca
+
+	sakura::win32::WindowTimer m_keywordRefresh;
 };
 
 //==============================================================
 //!	カスタムメニューページ
-class CPropCustmenu final : CPropCommon
+class CPropCustmenu final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
+	using CommonSettingsPage::CommonSettingsPage;
+private:
 	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	void SetDataMenuList(HWND hwndDlg, int nIdx);
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-	void Import(HWND hwndDlg);	//!< カスタムメニュー設定をインポートする
-	void Export(HWND hwndDlg);	//!< カスタムメニュー設定をエクスポートする
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void SetDataMenuList(cxx::WindowMessage::Handle hwndDlg, int nIdx);
+	void Import(cxx::WindowMessage::Handle hwndDlg);	//!< カスタムメニュー設定をインポートする
+	void Export(cxx::WindowMessage::Handle hwndDlg);	//!< カスタムメニュー設定をエクスポートする
+
+	sakura::win32::WindowTimer m_customMenuRefresh;
+	int m_specialFuncsNum = -1;
 };
 
 //==============================================================
 //!	書式ページ
-class CPropFormat final : CPropCommon
+class CPropFormat final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	void ChangeDateExample( HWND hwndDlg );
-	void ChangeTimeExample( HWND hwndDlg );
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	void ChangeDateExample( cxx::WindowMessage::Handle hwndDlg );
+	void ChangeTimeExample( cxx::WindowMessage::Handle hwndDlg );
 
 	//	Sept. 10, 2000 JEPRO	次行を追加
-	void EnableFormatPropInput( HWND hwndDlg );	//	書式設定のON/OFF
+	static void EnableFormatPropInput( cxx::WindowMessage::Handle hwndDlg );	//	書式設定のON/OFF
 };
 
 //==============================================================
 //!	支援ページ
-class CPropHelper final : CPropCommon
+class CPropHelper final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
+	using CommonSettingsPage::CommonSettingsPage;
+private:
 	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	HFONT m_hKeywordHelpFont = nullptr;
 };
 
 //==============================================================
 //!	バックアップページ
-class CPropBackup final : CPropCommon
+class CPropBackup final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
 	//	Aug. 16, 2000 genta
-	void EnableBackupInput(HWND hwndDlg);	//	バックアップ設定のON/OFF
+	static void EnableBackupInput(cxx::WindowMessage::Handle hwndDlg);	//	バックアップ設定のON/OFF
 	//	20051107 aroka
-	void UpdateBackupFile(HWND hwndDlg);	//	バックアップファイルの詳細設定
+	void UpdateBackupFile(cxx::WindowMessage::Handle hwndDlg);	//	バックアップファイルの詳細設定
 };
 
 //==============================================================
 //!	ウィンドウページ
-class CPropWin final : CPropCommon
+class CPropWin final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
 	//	Sept. 9, 2000 JEPRO		次行を追加
-	void EnableWinPropInput( HWND hwndDlg) ;	//	ウィンドウ設定のON/OFF
+	static void EnableWinPropInput( cxx::WindowMessage::Handle hwndDlg) ;	//	ウィンドウ設定のON/OFF
+
+	BOOL m_wasImeOpen = FALSE;
 };
 
 //==============================================================
 //!	タブ動作ページ
-class CPropTab final : CPropCommon
+class CPropTab final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	void EnableTabPropInput(HWND hwndDlg);
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	static void EnableTabPropInput(cxx::WindowMessage::Handle hwndDlg);
+
+	HFONT m_hTabFont = nullptr;
 };
 
 //==============================================================
 //!	編集ページ
-class CPropEdit final : CPropCommon
+class CPropEdit final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	void EnableEditPropInput( HWND hwndDlg );
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	static void EnableEditPropInput( cxx::WindowMessage::Handle hwndDlg );
 };
 
 //==============================================================
 //!	検索ページ
-class CPropGrep final : CPropCommon
+class CPropGrep final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	void SetRegexpVersion(HWND hwndDlg); // 2007.08.12 genta バージョン表示
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	static void SetRegexpVersion(cxx::WindowMessage::Handle hwndDlg); // 2007.08.12 genta バージョン表示
 };
 
 //==============================================================
 //!	マクロページ
-class CPropMacro final : CPropCommon
+class CPropMacro final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	void InitDialog( HWND hwndDlg );//!< Macroページの初期化
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	static void InitDialog( cxx::WindowMessage::Handle hwndDlg );//!< Macroページの初期化
 	//	To Here Jun. 2, 2001 genta
-	void SetMacro2List_Macro( HWND hwndDlg );//!< Macroデータの設定
-	void SelectBaseDir_Macro( HWND hwndDlg );//!< Macroディレクトリの選択
-	void SelectDir_Python(HWND hwndDlg);//!< Pythonディレクトリの選択
-	void OnFileDropdown_Macro( HWND hwndDlg );//!< ファイルドロップダウンが開かれるとき
-	void CheckListPosition_Macro( HWND hwndDlg );//!< リストビューのFocus位置確認
-	static int CALLBACK DirCallback_Macro( HWND hwnd, UINT uMsg, LPARAM lParam, LPARAM lpData );
+	static void SetMacro2List_Macro( cxx::WindowMessage::Handle hwndDlg );//!< Macroデータの設定
+	static void SelectBaseDir_Macro( cxx::WindowMessage::Handle hwndDlg );//!< Macroディレクトリの選択
+	static void SelectDir_Python(cxx::WindowMessage::Handle hwndDlg);//!< Pythonディレクトリの選択
+	static void OnFileDropdown_Macro( cxx::WindowMessage::Handle hwndDlg );//!< ファイルドロップダウンが開かれるとき
+	void CheckListPosition_Macro( cxx::WindowMessage::Handle hwndDlg );//!< リストビューのFocus位置確認
+	static int CALLBACK DirCallback_Macro( cxx::WindowMessage::Handle hwnd, UINT uMsg, cxx::WindowMessage::Long lParam, cxx::WindowMessage::Long lpData );
+
+	int nLastPos_Macro = 0;
+	BOOL m_wasImeOpen = FALSE;
 };
 
 //==============================================================
 //!	ファイル名表示ページ
-class CPropFileName final : CPropCommon
+class CPropFileName final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	static int SetListViewItem_FILENAME( HWND hListView, int, LPWSTR, LPWSTR, bool );//!<ListViewのアイテムを設定
-	static void GetListViewItem_FILENAME( HWND hListView, int, LPWSTR, LPWSTR );//!<ListViewのアイテムを取得
-	static int MoveListViewItem_FILENAME( HWND hListView, int, int );//!<ListViewのアイテムを移動する
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	void GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	static int SetListViewItem_FILENAME( cxx::WindowMessage::Handle hListView, int, LPWSTR, LPWSTR, bool );//!<ListViewのアイテムを設定
+	static void GetListViewItem_FILENAME( cxx::WindowMessage::Handle hListView, int, LPWSTR, LPWSTR );//!<ListViewのアイテムを取得
+	static int MoveListViewItem_FILENAME( cxx::WindowMessage::Handle hListView, int, int );//!<ListViewのアイテムを移動する
+
+	int m_nLastPos_FILENAME = 0;
+	BOOL m_wasImeOpen = FALSE;
 };
 
 //==============================================================
 //!	ステータスバーページ
-class CPropStatusbar final : CPropCommon
+class CPropStatusbar final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
+	using CommonSettingsPage::CommonSettingsPage;
+private:
 	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
 };
 
 //==============================================================
 //!	プラグインページ
-class CPropPlugin final : CPropCommon
+class CPropPlugin final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-	std::wstring GetReadMeFile(const std::wstring& sName);	//	Readme ファイルの取得
+	using CommonSettingsPage::CommonSettingsPage;
+	static std::wstring GetReadMeFile(const std::wstring& sName);	//	Readme ファイルの取得
 	bool BrowseReadMe(const std::wstring& sReadMeName);		//	Readme ファイルの表示
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-
 private:
-	void SetData_LIST(HWND hwndDlg);
-	void InitDialog( HWND hwndDlg );	//!< Pluginページの初期化
-	void EnablePluginPropInput(HWND hwndDlg);
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+
+	void SetData_LIST(cxx::WindowMessage::Handle hwndDlg);
+	static void InitDialog( cxx::WindowMessage::Handle hwndDlg );	//!< Pluginページの初期化
+	static void EnablePluginPropInput(cxx::WindowMessage::Handle hwndDlg);
 };
 
 //==============================================================
 //!	メインメニューページ
-class CPropMainMenu final : CPropCommon
+class CPropMainMenu final : public CommonSettingsPage
 {
 public:
-	//!	Dialog Procedure
-	static INT_PTR CALLBACK DlgProc_page(
-		HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam );
-protected:
-	//! Message Handler
-	INT_PTR DispatchEvent(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam);
-	void SetData(HWND hwndDlg);	//!< ダイアログデータの設定
-	int  GetData(HWND hwndDlg);	//!< ダイアログデータの取得
-	void Import(HWND hwndDlg);	//!< メニュー設定をインポートする
-	void Export(HWND hwndDlg);	//!< メニュー設定をエクスポートする
-
+	using CommonSettingsPage::CommonSettingsPage;
 private:
-	bool GetDataTree(HWND hwndTree, HTREEITEM htiTrg, int nLevel);
+	//! Message Handler
+	INT_PTR DispatchEvent(const Event& event) override;
+	void SetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの設定
+	int  GetData(cxx::WindowMessage::Handle hwndDlg);	//!< ダイアログデータの取得
+	void Import(cxx::WindowMessage::Handle hwndDlg);	//!< メニュー設定をインポートする
+	void Export(cxx::WindowMessage::Handle hwndDlg);	//!< メニュー設定をエクスポートする
 
-	bool Check_MainMenu(HWND hwndTree, std::wstring& sErrMsg);						// メニューの検査
-	bool Check_MainMenu_Sub(HWND hwndTree, HTREEITEM htiTrg, int nLevel, std::wstring& sErrMsg);	// メニューの検査
-	static LRESULT CALLBACK TreeViewProc(HWND hwndTree, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+	class MenuCheck;
+	bool GetDataTree(cxx::WindowMessage::Handle hwndTree, HTREEITEM htiTrg, int nLevel, bool& hasOptions, CommonSetting_MainMenu& menu);
+
+	bool Check_MainMenu(cxx::WindowMessage::Handle hwndTree, std::wstring& sErrMsg);						// メニューの検査
+	bool Check_MainMenu_Sub(cxx::WindowMessage::Handle hwndTree, HTREEITEM htiTrg, int nLevel, std::wstring& sErrMsg, MenuCheck& check);	// メニューの検査
+	static LRESULT CALLBACK TreeViewProc(cxx::WindowMessage::Handle hwndTree, UINT uMsg, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+
+	sakura::win32::WindowTimer m_mainMenuRefresh;
+	class MainMenuDraft;
+	// モーダル子画面を開いたイベントは、復帰まで元の編集中データを保持する。
+	std::shared_ptr<MainMenuDraft> m_mainMenuDraft;
 };
 #endif /* SAKURA_CPROPCOMMON_82053028_AB71_4E4C_AE50_0E46E173828C_H_ */

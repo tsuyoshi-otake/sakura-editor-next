@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "theme/CThemeService.h"
+#include "workbench/icons/CodiconGlyphPainter.h"
+#include "cxx/WindowMessage.hpp"
 
 //! Removes visual mnemonic syntax while preserving the HMENU text used by keyboard handling.
 [[nodiscard]] std::wstring FormatClientMenuDisplayText(std::wstring_view text);
@@ -28,10 +30,10 @@
 
 //! The result of VS Code `MenuBar.updateOverflowAction()` for one measured pass:
 //! which leading menus stay visible and whether the More/hamburger button renders.
-struct ClientMenuOverflowPlan {
-	int shownCount = 0;       //!< Leading top-level menus kept visible (`numMenusShown`).
-	bool overflowVisible = false; //!< Whether the overflow button is rendered at all.
-	bool hamburgerOnly = false;   //!< `overflow-menu-only`: the button is the only visible item.
+struct ClientMenuOverflowPlan final {
+	const int shownCount = 0;       //!< Leading top-level menus kept visible (`numMenusShown`).
+	const bool overflowVisible = false; //!< Whether the overflow button is rendered at all.
+	const bool hamburgerOnly = false;   //!< `overflow-menu-only`: the button is the only visible item.
 };
 
 //! Ports `updateOverflowAction` from `src/vs/base/browser/ui/menu/menubar.ts`:
@@ -54,7 +56,7 @@ struct ClientMenuOverflowPlan {
 class CClientMenuBar final {
 public:
 	CClientMenuBar() noexcept = default;
-	~CClientMenuBar() noexcept;
+	~CClientMenuBar() noexcept = default;
 	CClientMenuBar(const CClientMenuBar&) = delete;
 	CClientMenuBar& operator=(const CClientMenuBar&) = delete;
 
@@ -63,9 +65,9 @@ public:
 
 	void SetBounds(const RECT& bounds) noexcept;
 	[[nodiscard]] const RECT& GetBounds() const noexcept { return m_bounds; }
-	[[nodiscard]] int MeasurePreferredWidth(HWND owner, HFONT font, UINT dpi) const noexcept;
-	void UpdateItemLayout(HWND owner, HFONT font, UINT dpi) noexcept;
-	void Paint(HWND owner, HDC dc, HFONT font, const theme::ThemePalette& palette, bool active) const noexcept;
+	[[nodiscard]] int MeasurePreferredWidth(cxx::WindowMessage::Handle owner, HFONT font, UINT dpi) const noexcept;
+	void UpdateItemLayout(cxx::WindowMessage::Handle owner, HFONT font, UINT dpi) noexcept;
+	void Paint(cxx::WindowMessage::Handle owner, HDC dc, HFONT font, const theme::ThemePalette& palette, bool active) noexcept;
 
 	//! `overflow-menu-only`: only the hamburger button renders. The frame then
 	//! shrinks the menu rectangle to the overflow width, as upstream's 38px class.
@@ -75,10 +77,10 @@ public:
 	}
 
 	//! Handles client mouse messages whose point lies in the title/menu strip.
-	[[nodiscard]] bool HandleMouseMessage(HWND owner, UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) noexcept;
+	[[nodiscard]] bool HandleMouseMessage(cxx::WindowMessage::Handle owner, UINT message, POINT clientPoint, LRESULT& result) noexcept;
 	//! Runs before the editor accelerator table so Alt/F10 and menu navigation keep standard semantics.
-	[[nodiscard]] bool PreTranslateMessage(HWND owner, MSG& message) noexcept;
-	void CancelKeyboardMode(HWND owner) noexcept;
+	[[nodiscard]] bool PreTranslateMessage(cxx::WindowMessage::Handle owner, const MSG& message) noexcept;
+	void CancelKeyboardMode(cxx::WindowMessage::Handle owner) noexcept;
 
 	[[nodiscard]] int HitTestItem(POINT clientPoint) const noexcept;
 	[[nodiscard]] bool ContainsPoint(POINT clientPoint) const noexcept;
@@ -88,11 +90,10 @@ public:
 	[[nodiscard]] RECT AccessibilityItemBounds(int index) const noexcept;
 	[[nodiscard]] bool AccessibilityItemEnabled(int index) const noexcept;
 	[[nodiscard]] int AccessibilityFocusedItem() const noexcept { return m_keyboardMode ? m_keyboardItem : -1; }
-	[[nodiscard]] bool InvokeAccessibilityItem(HWND owner, int index) noexcept;
-	void SetAccessibilityFocusedItem(HWND owner, int index) noexcept;
+	[[nodiscard]] bool InvokeAccessibilityItem(cxx::WindowMessage::Handle owner, int index) noexcept;
+	void SetAccessibilityFocusedItem(cxx::WindowMessage::Handle owner, int index) noexcept;
 
 private:
-	struct PopupTrackingState;
 	class PopupTrackingScope;
 
 	[[nodiscard]] std::wstring ItemText(int index) const;
@@ -104,24 +105,21 @@ private:
 	{
 		return m_overflowVisible ? m_numMenusShown : -1;
 	}
-	[[nodiscard]] bool OpenItem(HWND owner, int index, bool fromKeyboard, int overflowTriggerIndex = -1) noexcept;
-	[[nodiscard]] UINT TrackOverflowPopup(HWND owner, const RECT& anchor, int triggerIndex) noexcept;
-	static LRESULT CALLBACK PopupMenuMessageFilter(int code, WPARAM wParam, LPARAM lParam) noexcept;
-	void SetHotItem(HWND owner, int index) noexcept;
-	void Invalidate(HWND owner) const noexcept;
+	[[nodiscard]] bool OpenItem(cxx::WindowMessage::Handle owner, int index, bool fromKeyboard, int overflowTriggerIndex = -1) noexcept;
+	[[nodiscard]] UINT TrackOverflowPopup(cxx::WindowMessage::Handle owner, const RECT& anchor, int triggerIndex) noexcept;
+	[[nodiscard]] bool PrepareSubmenu(cxx::WindowMessage::Handle owner, int index, HMENU submenu) const noexcept;
+	void SetHotItem(cxx::WindowMessage::Handle owner, int index) noexcept;
+	void Invalidate(cxx::WindowMessage::Handle owner) const noexcept;
 	//! Drops hot/pressed/keyboard state for rendered items a new layout removed,
 	//! as the frame already does for collapsed title controls.
-	void ClearHiddenItemState(HWND owner) noexcept;
-	[[nodiscard]] HFONT AcquireCodiconFont(int height) const noexcept;
-	void ReleaseCodiconFont() const noexcept;
+	void ClearHiddenItemState(cxx::WindowMessage::Handle owner) noexcept;
 
 	HMENU m_menu = nullptr;
 	RECT m_bounds{};
 	std::vector<RECT> m_itemBounds;
 	int m_numMenusShown = 0;
 	bool m_overflowVisible = false;
-	mutable HFONT m_codiconFont = nullptr;
-	mutable int m_codiconFontHeight = 0;
+	workbench::icons::CCodiconGlyphFont m_codiconFont;
 	int m_hotItem = -1;
 	int m_pressedItem = -1;
 	int m_keyboardItem = -1;
@@ -130,5 +128,4 @@ private:
 	bool m_altChord = false;
 	bool m_trackingMouseLeave = false;
 
-	static thread_local PopupTrackingState* s_popupTrackingState;
 };

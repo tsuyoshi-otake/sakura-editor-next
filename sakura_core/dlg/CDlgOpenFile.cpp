@@ -21,55 +21,94 @@
 #include "StdAfx.h"
 #include "dlg/CDlgOpenFile.h"
 
-#include "env/DLLSHAREDATA.h"
+#include "util/file.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
+#include <utility>
 
-extern std::shared_ptr<IDlgOpenFile> New_CDlgOpenFile_CommonFileDialog();
-extern std::shared_ptr<IDlgOpenFile> New_CDlgOpenFile_CommonItemDialog();
+std::unique_ptr<IDlgOpenFile> New_CDlgOpenFile_CommonFileDialog(std::shared_ptr<const FileDialogRequest> request);
+std::unique_ptr<IDlgOpenFile> New_CDlgOpenFile_CommonItemDialog(std::shared_ptr<const FileDialogRequest> request);
+
+namespace {
+std::wstring InitialFolder(LPCWSTR path)
+{
+	WCHAR drive[_MAX_DRIVE]{};
+	WCHAR directory[_MAX_DIR]{};
+	if (!path || !*path) {
+		WCHAR executable[_MAX_PATH + 1]{};
+		::GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+		_wsplitpath_s(executable, drive, std::size(drive), directory, std::size(directory),
+			nullptr, 0, nullptr, 0);
+		return std::wstring(drive) + directory;
+	}
+
+	my_splitpath_w(path, drive, directory, nullptr, nullptr);
+	const auto folder = std::wstring(drive) + directory;
+	WCHAR absolute[_MAX_PATH]{};
+	return ::GetLongFileName(folder.c_str(), absolute) ? std::wstring(absolute) : folder;
+}
+}
+
+FileDialogRequest::FileDialogRequest(cxx::WindowMessage::Handle owner, LPCWSTR filter, LPCWSTR path,
+	const std::vector<LPCWSTR>& files, const std::vector<LPCWSTR>& folders)
+	: parent(owner)
+	, useCommonItem(legacy::shareddata::RequireSharedDataCapabilities().Settings().UseCommonItemDialog())
+	, wildcard(filter ? filter : L"*.*")
+	, initialFolder(InitialFolder(path))
+	, recentFiles(files.begin(), files.end())
+	, recentFolders(folders.begin(), folders.end())
+{}
 
 CDlgOpenFile::CDlgOpenFile() = default;
 
-void CDlgOpenFile::Create(
-	HINSTANCE					hInstance,
-	HWND						hwndParent,
-	const WCHAR*				pszUserWildCard,
-	const WCHAR*				pszDefaultPath,
-	const std::vector<LPCWSTR>& vMRU,
-	const std::vector<LPCWSTR>& vOPENFOLDER
-) {
-	if( GetDllShareData().m_Common.m_sEdit.m_bVistaStyleFileDialog ){
-		m_pImpl = New_CDlgOpenFile_CommonItemDialog();
-	}
-	else {
-		m_pImpl = New_CDlgOpenFile_CommonFileDialog();
-	}
-	m_pImpl->Create(hInstance, hwndParent, pszUserWildCard, pszDefaultPath, vMRU, vOPENFOLDER);
+void CDlgOpenFile::Create(cxx::WindowMessage::Handle parent, LPCWSTR filter, LPCWSTR path,
+	const std::vector<LPCWSTR>& files, const std::vector<LPCWSTR>& folders)
+{
+	m_request = std::make_shared<const FileDialogRequest>(parent, filter, path, files, folders);
 }
 
-inline bool CDlgOpenFile::DoModal_GetOpenFileName(
+// A modal callback may display another picker, or call Create with new input.
+// Each invocation pins its own snapshot and owns its hooks and COM subscription.
+std::unique_ptr<IDlgOpenFile> CDlgOpenFile::NewDialog() const
+{
+	const auto request = m_request;
+	if (!request || (request->parent && !::IsWindow(request->parent))) return nullptr;
+	return request->useCommonItem ? New_CDlgOpenFile_CommonItemDialog(request)
+		: New_CDlgOpenFile_CommonFileDialog(request);
+}
+
+bool CDlgOpenFile::DoModal_GetOpenFileName(
 	std::span<WCHAR> szPath,
 	EFilter eAddFileter)
 {
-	return m_pImpl->DoModal_GetOpenFileName(szPath, eAddFileter);
+	if (szPath.size() < _MAX_PATH || szPath.size() > UINT_MAX
+		|| !std::wmemchr(szPath.data(), L'\0', szPath.size())) return false;
+	const auto dialog = NewDialog();
+	return dialog && dialog->DoModal_GetOpenFileName(szPath, eAddFileter);
 }
 
-inline bool CDlgOpenFile::DoModal_GetSaveFileName( std::span<WCHAR> szPath )
+bool CDlgOpenFile::DoModal_GetSaveFileName( std::span<WCHAR> szPath )
 {
-	return m_pImpl->DoModal_GetSaveFileName(szPath);
+	if (szPath.size() < _MAX_PATH || szPath.size() > UINT_MAX
+		|| !std::wmemchr(szPath.data(), L'\0', szPath.size())) return false;
+	const auto dialog = NewDialog();
+	return dialog && dialog->DoModal_GetSaveFileName(szPath);
 }
 
-inline bool CDlgOpenFile::DoModalOpenDlg(
+bool CDlgOpenFile::DoModalOpenDlg(
 	SLoadInfo* pLoadInfo,
 	std::vector<std::wstring>* pFilenames,
 	bool bOptions)
 {
-	return m_pImpl->DoModalOpenDlg(pLoadInfo, pFilenames, bOptions);
+	const auto dialog = NewDialog();
+	return dialog && pLoadInfo && dialog->DoModalOpenDlg(pLoadInfo, pFilenames, bOptions);
 }
 
-inline bool CDlgOpenFile::DoModalSaveDlg(
+bool CDlgOpenFile::DoModalSaveDlg(
 	SSaveInfo* pSaveInfo,
 	bool bSimpleMode)
 {
-	return m_pImpl->DoModalSaveDlg(pSaveInfo, bSimpleMode);
+	const auto dialog = NewDialog();
+	return dialog && pSaveInfo && dialog->DoModalSaveDlg(pSaveInfo, bSimpleMode);
 }
 
 /* static */
@@ -77,14 +116,16 @@ inline bool CDlgOpenFile::DoModalSaveDlg(
 	@note 実行ファイルのパスor設定ファイルのパスが含まれる場合は相対パスに変換
 */
 BOOL CDlgOpenFile::SelectFile(
-	HWND parent,
-	HWND hwndCtl,
+	cxx::WindowMessage::Handle parent,
+	cxx::WindowMessage::Handle hwndCtl,
 	const WCHAR* filter,
 	bool resolvePath,
 	EFilter eAddFilter)
 {
+	if (!parent || !hwndCtl || !::IsChild(parent, hwndCtl)) return FALSE;
+	const auto controlId = ::GetDlgCtrlID(hwndCtl);
 	CDlgOpenFile cDlgOpenFile;
-	WCHAR			szFilePath[_MAX_PATH + 1];
+	WCHAR szFilePath[_MAX_PATH + 1]{};
 	WCHAR			szPath[_MAX_PATH + 1];
 	::GetWindowText( hwndCtl, szFilePath, int(std::size(szFilePath)) );
 	// 2003.06.23 Moca 相対パスは実行ファイルからのパスとして開く
@@ -96,7 +137,6 @@ BOOL CDlgOpenFile::SelectFile(
 	}
 	/* ファイルオープンダイアログの初期化 */
 	cDlgOpenFile.Create(
-		::GetModuleHandle(nullptr),
 		parent,
 		filter,
 		szPath
@@ -108,8 +148,8 @@ BOOL CDlgOpenFile::SelectFile(
 		}else{
 			fileName = szPath;
 		}
-		::SetWindowText( hwndCtl, fileName );
-		return TRUE;
+		if (!::IsChild(parent, hwndCtl) || ::GetDlgCtrlID(hwndCtl) != controlId) return FALSE;
+		return ::SetWindowTextW(hwndCtl, fileName);
 	}
 	return FALSE;
 }

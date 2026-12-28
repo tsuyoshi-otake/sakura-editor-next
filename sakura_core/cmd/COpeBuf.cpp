@@ -28,15 +28,7 @@ COpeBuf::COpeBuf()
 }
 
 /* COpeBufクラス消滅 */
-COpeBuf::~COpeBuf()
-{
-	/* 操作ブロックの配列を削除する */
-	int size = (int)m_vCOpeBlkArr.size();
-	for( int i = 0; i < size; ++i ){
-		SAFE_DELETE(m_vCOpeBlkArr[i]);
-	}
-	m_vCOpeBlkArr.clear();
-}
+COpeBuf::~COpeBuf() = default;
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                           状態                              //
@@ -59,18 +51,15 @@ bool COpeBuf::IsEnableRedo() const
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /* 操作の追加 */
-bool COpeBuf::AppendOpeBlk( COpeBlk* pcOpeBlk )
+bool COpeBuf::AppendOpeBlk( std::unique_ptr<COpeBlk> pcOpeBlk )
 {
 	/* 現在位置より後ろ（アンドゥ対象）がある場合は、消去 */
 	int size = (int)m_vCOpeBlkArr.size();
 	if( m_nCurrentPointer < size ){
-		for( int i = m_nCurrentPointer; i < size; ++i ){
-			SAFE_DELETE(m_vCOpeBlkArr[i]);
-		}
 		m_vCOpeBlkArr.resize(m_nCurrentPointer);
 	}
 	/* 配列のメモリサイズを調整 */
-	m_vCOpeBlkArr.push_back(pcOpeBlk);
+	m_vCOpeBlkArr.push_back(std::move(pcOpeBlk));
 	m_nCurrentPointer++;
 	return true;
 }
@@ -86,10 +75,6 @@ void COpeBuf::SwapRevertHistory( COpeBuf& staged ) noexcept
 void COpeBuf::ClearAll()
 {
 	/* 操作ブロックの配列を削除する */
-	int size = (int)m_vCOpeBlkArr.size();
-	for( int i = 0; i < size; ++i ){
-		SAFE_DELETE(m_vCOpeBlkArr[i]);
-	}
 	m_vCOpeBlkArr.clear();
 	m_nCurrentPointer = 0;	/* 現在位置 */
 	m_nNoModifiedIndex = 0;	/* 無変更な状態になった位置 */
@@ -118,7 +103,7 @@ COpeBlk* COpeBuf::DoUndo( bool* pbModified )
 	}else{
 		*pbModified = true;
 	}
-	return m_vCOpeBlkArr[m_nCurrentPointer];
+	return m_vCOpeBlkArr[m_nCurrentPointer].get();
 }
 
 /* 現在のRedo対象の操作ブロックを返す */
@@ -129,7 +114,7 @@ COpeBlk* COpeBuf::DoRedo( bool* pbModified )
 	if( !IsEnableRedo() ){
 		return nullptr;
 	}
-	pcOpeBlk = m_vCOpeBlkArr[m_nCurrentPointer];
+	pcOpeBlk = m_vCOpeBlkArr[m_nCurrentPointer].get();
 	m_nCurrentPointer++;
 	if( m_nCurrentPointer == m_nNoModifiedIndex ){		/* 無変更な状態になった位置 */
 		*pbModified = false;

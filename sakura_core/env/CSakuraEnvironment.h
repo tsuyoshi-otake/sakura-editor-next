@@ -9,19 +9,21 @@
 #define SAKURA_CSAKURAENVIRONMENT_4B226B3A_5208_4C29_9D2E_E42DA8EFD875_H_
 #pragma once
 
+#include <optional>
 #include <string>
+#include "cxx/WindowMessage.hpp"
 
 struct DLLSHAREDATA;
 
 class CEditWnd;
-
-DLLSHAREDATA& GetDllShareData();
 
 class CSakuraEnvironment{
 public:
 	static CEditWnd* GetMainWindow();
 	static void ExpandParameter(const wchar_t* pszSource, wchar_t* pszBuffer, int nBufferLen);
 	static std::wstring GetDlgInitialDir(bool bControlProcess = false);
+	//! No change for "current directory" or an empty recent-folder list.
+	[[nodiscard]] static std::optional<std::wstring> GetUntitledDirectory();
 
 	static void ResolvePath(WCHAR* pszPath); //!< ショートカットの解決とロングファイル名へ変換を行う。
 private:
@@ -31,17 +33,23 @@ private:
 
 //ウィンドウ管理
 /* 指定ウィンドウが、編集ウィンドウのフレームウィンドウかどうか調べる */
-BOOL IsSakuraMainWindow( HWND hWnd );
+BOOL IsSakuraMainWindow( cxx::WindowMessage::Handle hWnd );
 
 namespace env {
 
 /*!
  * @brief 共有メモリ依存オブジェクトの基底クラス
  *
- * @note 初期化する前に共有メモリを初期化しておく必要がある。
+ * CShareData がマッピングを所有する。利用側はアンマップ前に破棄する。
+ * 既定は共有データ必須。初期化前にも表示するダイアログだけが任意の借用を選ぶ。
  */
-struct ShareDataClient {
-	DLLSHAREDATA* m_pShareData = &GetDllShareData();
+class ShareDataClient {
+protected:
+	enum class ShareDataRequirement { Required, Optional };
+
+	explicit ShareDataClient(ShareDataRequirement requirement = ShareDataRequirement::Required);
+
+	DLLSHAREDATA* const m_pShareData;
 };
 
 } // namespace env

@@ -1,26 +1,10 @@
-# Phase 6 Launch Configuration Guidance
+# Launch catalog
 
-## Ownership
-
-`CLaunchConfigurationCatalog` is a pure, bounded semantic catalog over one
-resolved Launch artifact. It retains opaque adapter-specific fields but does
-not interpret them as DAP messages, spawn an adapter, resolve variables, or own
-a debug session.
-
-- Copy and validate the entire configuration/compound set before commit.
-  Duplicate names, invalid compounds/references, bad schema, and capacity
-  failures preserve the last-good catalog.
-- Source generation and revision are monotonic fences. A missing source is
-  cleared only by an explicit `Clear`; corrupt input is never treated as
-  absence.
-- Compound references must resolve inside the same accepted catalog. A later
-  adapter may expand a compound, but it must not mutate catalog truth.
-- Multi-root launch selection is folder-scoped. Never silently collapse it to
-  the first folder or mix independent source revisions.
-- `Stop` is terminal and prevents later Apply/Clear calls from reviving state.
-
-## Verified Checkpoint
-
-`LaunchConfigurationCatalog.*` passes 5/5. Adapter discovery, variable
-substitution, DAP process/session ownership, Run and Debug UI, and compound
-execution are not implied by this catalog.
+- `CLaunchConfigurationCatalog` validates a bounded set of configurations and
+  compounds from one resolved Launch artifact. Preserve opaque adapter fields.
+  Variable resolution and execution belong to [the runtime](../CLAUDE.md).
+- Reject duplicate names, invalid schema, unresolved or duplicate references,
+  capacity failures and stale generations or revisions without partial changes.
+  Resolve compounds within the accepted folder snapshot. Never pick the first root.
+- Only explicit `Clear` removes a missing source. Preserve last-good data on
+  corruption. Stop rejects later Apply and Clear. Test with `LaunchConfigurationCatalog.*`.

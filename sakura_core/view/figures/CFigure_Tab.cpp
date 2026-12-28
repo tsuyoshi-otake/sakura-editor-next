@@ -72,16 +72,14 @@ void CFigure_Tab::DispSpace(CGraphics& gr, DispPos* pDispPos, CEditView* pcView,
 	rcClip2.bottom = sPos.GetDrawPos().y + nLineHeight;
 
 	if( pArea->IsRectIntersected(rcClip2) ){
-		if( cTabType.IsDisp() && TABARROW_STRING == m_pTypeData->m_bTabArrow ){	//タブ通常表示	//@@@ 2003.03.26 MIK
-			std::wstring szForeViewString = m_pTypeData->m_szTabViewString;
+		if( cTabType.IsDisp() && TABARROW_STRING == m_pTypeData->Layout().TabArrow() ){	//タブ通常表示	//@@@ 2003.03.26 MIK
+			std::wstring szForeViewString = m_pTypeData->Layout().TabLabel();
 			if (szForeViewString.length() < nTabDispWidth) {
 				szForeViewString.append(nTabDispWidth - szForeViewString.length(), L' ');
 			}
 			int fontNo = WCODE::GetFontNo(szForeViewString[0]);
 			if( fontNo ){
-				SFONT sFont;
-				sFont.m_sFontAttr = gr.GetCurrentMyFontAttr();
-				sFont.m_hFont = pcView->GetFontset().ChooseFontHandle(fontNo, sFont.m_sFontAttr);
+				const auto sFont = pcView->GetFontset().ChooseFont(fontNo, gr.GetCurrentMyFontAttr());
 				gr.PushMyFont(sFont);
 			}
 			int nHeightMargin = pcView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
@@ -120,7 +118,7 @@ void CFigure_Tab::DispSpace(CGraphics& gr, DispPos* pDispPos, CEditView* pcView,
 				//	太字かどうか設定も見る様にする 2013/4/11 Uchi
 				// 2013.06.21 novice 文字色、太字をCGraphicsから取得
 
-				if( TABARROW_SHORT == m_pTypeData->m_bTabArrow ){
+				if( TABARROW_SHORT == m_pTypeData->Layout().TabArrow() ){
 					if( rcClip2.left <= sPos.GetDrawPos().x ){ // Apr. 1, 2003 MIK 行番号と重なる
 						_DrawTabArrow(
 							gr,
@@ -128,11 +126,11 @@ void CFigure_Tab::DispSpace(CGraphics& gr, DispPos* pDispPos, CEditView* pcView,
 							sPos.GetDrawPos().y,
 							pMetrics->GetHankakuWidth(),
 							pMetrics->GetHankakuHeight(),
-							gr.GetCurrentMyFontBold() || m_pTypeData->m_ColorInfoArr[COLORIDX_TAB].m_sFontAttr.m_bBoldFont,
+							gr.GetCurrentMyFontBold() || m_pTypeData->Syntax().Colors()[COLORIDX_TAB].Font().Bold(),
 							gr.GetCurrentTextForeColor()
 						);
 					}
-				} else if( TABARROW_LONG == m_pTypeData->m_bTabArrow ){
+				} else if( TABARROW_LONG == m_pTypeData->Layout().TabArrow() ){
 					int	nPosLeft = rcClip2.left > sPos.GetDrawPos().x ? rcClip2.left : sPos.GetDrawPos().x;
 					_DrawTabArrow(
 						gr,
@@ -140,7 +138,7 @@ void CFigure_Tab::DispSpace(CGraphics& gr, DispPos* pDispPos, CEditView* pcView,
 						sPos.GetDrawPos().y,
 						static_cast<Int>(nTabLayoutWidth) - (nPosLeft - sPos.GetDrawPos().x),	// Tab Area一杯に 2013/4/11 Uchi
 						pMetrics->GetHankakuHeight(),
-						gr.GetCurrentMyFontBold() || m_pTypeData->m_ColorInfoArr[COLORIDX_TAB].m_sFontAttr.m_bBoldFont,
+						gr.GetCurrentMyFontBold() || m_pTypeData->Syntax().Colors()[COLORIDX_TAB].Font().Bold(),
 						gr.GetCurrentTextForeColor()
 					);
 				}

@@ -23,6 +23,7 @@
 #include "mem/CMemory.h"
 #include <tchar.h>
 #include <string.h>
+#include <string_view>
 #include "debug/CRunningTimer.h"
 #include "charset/charcode.h"  // 2006.06.28 rastiv
 #include "io/CTextStream.h"
@@ -31,6 +32,8 @@
 #include "env/CSakuraEnvironment.h"
 #include "CSelectLang.h"
 #include "util/string_ex.h"
+#include <algorithm>
+#include <cwchar>
 
 /* コマンドラインオプション用定数 */
 #define CMDLINEOPT_R			1002 //!< ビューモード
@@ -64,6 +67,7 @@
 #define CMDLINEOPT_FOLDER		503  //!< ワークベンチの作業フォルダー
 #define CMDLINEOPT_WORKSPACE	504  //!< ワークベンチのワークスペース構成ファイル
 #define CMDLINEOPT_EXPLORERPREVIEW 505 //!< Explorerの置換可能なプレビュー入力
+#define CMDLINEOPT_PROJECTWINDOW 507 //!< Receive a specific registration through the authenticated Control channel.
 #define CMDLINEOPT_NEWUNTITLED 506 //!< Explicit New Text File in a new editor process
 
 /*!
@@ -86,97 +90,88 @@ int CCommandLine::CheckCommandLine(
 	/*!
 		コマンドラインオプション解析用構造体配列
 	*/
-	struct _CmdLineOpt {
-		LPCWSTR opt;	//!< オプション文字列
-		int len;		//!< オプションの文字列長（計算を省くため）
-		int value;		//!< 変換後の値
-		bool bLen0;
+	struct Option {
+		const std::wstring_view name;
+		const int code = 0;
+		const bool allowEmpty = false;
 	};
 
 	/*!
 		コマンドラインオプション
 		後ろに引数を取らないもの
 	*/
-	static const _CmdLineOpt _COptWoA[] = {
-		{L"R",			1,	CMDLINEOPT_R, false},
-		{L"-",			1,	CMDLINEOPT_NOMOREOPT, false},
-		{L"NOWIN",		5,	CMDLINEOPT_NOWIN, false},
-		{L"GREPMODE",	8,	CMDLINEOPT_GREPMODE, false},
-		{L"GREPDLG",		7,	CMDLINEOPT_GREPDLG, false},
-		{L"DEBUGMODE",	9,	CMDLINEOPT_DEBUGMODE, false},
-		{L"PROFMGR",		7,	CMDLINEOPT_PROFMGR, false},
-		{L"EXPLORERPREVIEW", 15, CMDLINEOPT_EXPLORERPREVIEW, false},
-		{L"NEWUNTITLED", 11, CMDLINEOPT_NEWUNTITLED, false},
-		{nullptr, 0, 0}
+	static constexpr Option flags[] = {
+		{L"R", CMDLINEOPT_R},
+		{L"-", CMDLINEOPT_NOMOREOPT},
+		{L"NOWIN", CMDLINEOPT_NOWIN},
+		{L"GREPMODE", CMDLINEOPT_GREPMODE},
+		{L"GREPDLG", CMDLINEOPT_GREPDLG},
+		{L"DEBUGMODE", CMDLINEOPT_DEBUGMODE},
+		{L"PROFMGR", CMDLINEOPT_PROFMGR},
+		{L"EXPLORERPREVIEW", CMDLINEOPT_EXPLORERPREVIEW},
+		{L"NEWUNTITLED", CMDLINEOPT_NEWUNTITLED},
+		{L"PROJECTWINDOW", CMDLINEOPT_PROJECTWINDOW},
 	};
 
 	/*!
 		コマンドラインオプション
 		後ろに引数を取るもの
 	*/
-	static const _CmdLineOpt _COptWithA[] = {
-		{L"@",		1,			CMDLINEOPT_AT, false},
-		{L"X",		1,			CMDLINEOPT_X, false},
-		{L"Y",		1,			CMDLINEOPT_Y, false},
-		{L"VX",		2,			CMDLINEOPT_VX, false},
-		{L"VY",		2,			CMDLINEOPT_VY, false},
-		{L"SX",		2,			CMDLINEOPT_SX, false},
-		{L"SY",		2,			CMDLINEOPT_SY, false},
-		{L"WX",		2,			CMDLINEOPT_WX, false},
-		{L"WY",		2,			CMDLINEOPT_WY, false},
-		{L"CODE",	4,			CMDLINEOPT_CODE, false},	// 2002/09/20 Moca _COptWoAから移動
-		{L"TYPE",	4,			CMDLINEOPT_TYPE, false},	//!< タイプ別設定 Mar. 7, 2002 genta
-		{L"GKEY",	4,			CMDLINEOPT_GKEY, false},
-		{L"GREPR",	5,			CMDLINEOPT_GREPR, true},
-		{L"GFILE",	5,			CMDLINEOPT_GFILE, false},
-		{L"GFOLDER",	7,			CMDLINEOPT_GFOLDER, false},
-		{L"GOPT",	4,			CMDLINEOPT_GOPT, false},
-		{L"GCODE",	5,			CMDLINEOPT_GCODE, false},	// 2002/09/21 Moca 追加
-		{L"GROUP",	5,			CMDLINEOPT_GROUP, false},	// 2007.06.26 ryoji
-		{L"M",		1,			CMDLINEOPT_M, false},		// 2009.06.14 syat
-		{L"MTYPE",	5,			CMDLINEOPT_MTYPE, false},	// 2009.06.14 syat
-		{L"PROF",	4,			CMDLINEOPT_PROF, true},	// 2013.12.20 Moca
-		{L"FOLDER",	6,			CMDLINEOPT_FOLDER, false},
-		{L"WORKSPACE",	9,			CMDLINEOPT_WORKSPACE, false},
-		{nullptr, 0, 0}
+	static constexpr Option options[] = {
+		{L"@", CMDLINEOPT_AT},
+		{L"X", CMDLINEOPT_X},
+		{L"Y", CMDLINEOPT_Y},
+		{L"VX", CMDLINEOPT_VX},
+		{L"VY", CMDLINEOPT_VY},
+		{L"SX", CMDLINEOPT_SX},
+		{L"SY", CMDLINEOPT_SY},
+		{L"WX", CMDLINEOPT_WX},
+		{L"WY", CMDLINEOPT_WY},
+		{L"CODE", CMDLINEOPT_CODE},	// 2002/09/20 Moca _COptWoAから移動
+		{L"TYPE", CMDLINEOPT_TYPE},	//!< タイプ別設定 Mar. 7, 2002 genta
+		{L"GKEY", CMDLINEOPT_GKEY},
+		{L"GREPR", CMDLINEOPT_GREPR, true},
+		{L"GFILE", CMDLINEOPT_GFILE},
+		{L"GFOLDER", CMDLINEOPT_GFOLDER},
+		{L"GOPT", CMDLINEOPT_GOPT},
+		{L"GCODE", CMDLINEOPT_GCODE},	// 2002/09/21 Moca 追加
+		{L"GROUP", CMDLINEOPT_GROUP},	// 2007.06.26 ryoji
+		{L"M", CMDLINEOPT_M},		// 2009.06.14 syat
+		{L"MTYPE", CMDLINEOPT_MTYPE},	// 2009.06.14 syat
+		{L"PROF", CMDLINEOPT_PROF, true},	// 2013.12.20 Moca
+		{L"FOLDER", CMDLINEOPT_FOLDER},
+		{L"WORKSPACE", CMDLINEOPT_WORKSPACE},
 	};
 
-	const _CmdLineOpt *ptr;
-	int len = lstrlen( str );
+	const std::wstring_view token(str);
+	const auto separator = token.find_first_of(L"=:");
+	const auto name = token.substr(0, separator);
+	const auto matches = [name](const Option& item) {
+		return name.size() == item.name.size() && wmemicmp(name.data(), item.name.data(), name.size()) == 0;
+	};
 
-	//	引数がある場合を先に確認
-	for( ptr = _COptWithA; ptr->opt != nullptr; ptr++ )
-	{
-		if( len >= ptr->len &&	//	長さが足りているか
-			( str[ptr->len] == '=' || str[ptr->len] == ':' ) &&	//	オプション部分の長さチェック
-			wmemicmp( str, ptr->opt, ptr->len ) == 0 )	//	文字列の比較	// 2006.10.25 ryoji memcmp() -> _memicmp()
-		{
-			*arg = str + ptr->len + 1;				// 引数開始位置
-			*arglen = len - ptr->len - 1;
-			if (**arg == '"') {						// 引数先頭に"があれば削除
-				(*arg)++;
-				(*arglen)--;
-				if (*arglen > 0 && (*arg)[(*arglen)-1] == '"') {	// 引数末尾に"があれば削除
-					(*arg)[(*arglen)-1] = '\0';
-					(*arglen)--;
-				}
-			}
-			if (*arglen <= 0 && !(ptr->bLen0)) {
-				return 0;		//2010.06.12 syat 値なしはオプションとして認めない
-			}
-			return ptr->value;
-		}
+	if (separator == std::wstring_view::npos) {
+		const auto flag = std::find_if(std::begin(flags), std::end(flags), matches);
+		if (flag == std::end(flags)) return 0;
+		*arglen = 0;
+		return flag->code;
 	}
 
-	//	引数がない場合
-	for( ptr = _COptWoA; ptr->opt != nullptr; ptr++ )
-	{
-		if( len == ptr->len &&	//	長さチェック
-			wmemicmp( str, ptr->opt, ptr->len ) == 0 )	//	文字列の比較
-		{
-			*arglen = 0;
-			return ptr->value;
+	for (const auto& item : options) {
+		if (!matches(item)) {
+			continue;
 		}
+		*arg = str + separator + 1;
+		*arglen = static_cast<int>(token.size() - separator - 1);
+		if (**arg == L'"') { // 引数先頭と末尾の引用符を取り除く
+			(*arg)++;
+			(*arglen)--;
+			if (*arglen > 0 && (*arg)[*arglen - 1] == L'"') {
+				(*arg)[*arglen - 1] = L'\0';
+				(*arglen)--;
+			}
+		}
+		return *arglen > 0 || item.allowEmpty ? item.code : 0;
 	}
 	return 0;	//	該当無し
 }
@@ -230,7 +225,7 @@ void CCommandLine::ParseKanjiCodeFromFileName(LPWSTR pszExeFileName, int cchExeF
 			if (WCODE::Is09(pszExeFileName[k])) {
 				ECodeType n = (ECodeType)_wtoi(&pszExeFileName[k]);
 				if (IsValidCodeOrCPType(n)) {
-					m_fi.m_nCharCode = n;
+					m_fi.SetEncoding(n, false);
 				}
 			}
 			break;
@@ -281,17 +276,17 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 	}
 	if( bFind ){
 		CSakuraEnvironment::ResolvePath(szPath);
-		wcscpy( m_fi.m_szPath, szPath );	/* ファイル名 */
+		if (!m_fi.TrySetPath(szPath)) return;	/* ファイル名 */
 		nPos = i + 1;
 	}else{
-		m_fi.m_szPath[0] = L'\0';
+		(void)m_fi.TrySetPath({});
 		nPos = 0;
 	}
 
-	CNativeW cmResponseFile = L"";
-	LPWSTR pszCmdLineWork = new WCHAR[lstrlen( pszCmdLineSrc ) + 1];
-	wcscpy( pszCmdLineWork, pszCmdLineSrc );
-	int nCmdLineWorkLen = lstrlen( pszCmdLineWork );
+	CNativeW cmResponseFile{ L"" };
+	std::wstring commandLine(pszCmdLineSrc);
+	LPWSTR pszCmdLineWork = commandLine.data();
+	const int nCmdLineWorkLen = static_cast<int>(commandLine.size());
 	LPWSTR pszToken = my_strtok<WCHAR>( pszCmdLineWork, nCmdLineWorkLen, &nPos, L" " );
 	while( pszToken != nullptr )
 	{
@@ -312,7 +307,7 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 				//	引数がダブルクォート1つの場合に，その1つを最初と最後の1つずつと
 				//	見間違えて，インデックス-1にアクセスしてしまうのを防ぐために長さをチェックする
 				//	ファイル名の後ろにあるOptionを解析するため，ループは継続
-				int len = lstrlen( pszToken + 1 );
+				const int len = static_cast<int>(std::wcslen(pszToken + 1));
 				if( len > 0 ){
 					cmWork.SetString( &pszToken[1], len - ( pszToken[len] == L'"' ? 1 : 0 ));
 					cmWork.Replace( L"\"\"", L"\"" );
@@ -358,8 +353,8 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 
 			if (szPath[0] != L'\0') {
 				CSakuraEnvironment::ResolvePath(szPath);
-				if (m_fi.m_szPath[0] == L'\0') {
-					wcscpy(m_fi.m_szPath, szPath );
+				if (m_fi.Path()[0] == L'\0') {
+					if (!m_fi.TrySetPath(szPath)) return;
 				}
 				else {
 					m_vFiles.push_back( szPath );
@@ -383,36 +378,36 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 				break;
 			case CMDLINEOPT_X: //	X
 				/* 行桁指定を1開始にした */
-				m_fi.m_ptCursor.x = AtoiOptionInt( arg ) - 1;
+				m_fi.SetCaret({ CLogicInt(AtoiOptionInt(arg) - 1), m_fi.Caret().y });
 				break;
 			case CMDLINEOPT_Y:	//	Y
-				m_fi.m_ptCursor.y = AtoiOptionInt( arg ) - 1;
+				m_fi.SetCaret({ m_fi.Caret().x, CLogicInt(AtoiOptionInt(arg) - 1) });
 				break;
 			case CMDLINEOPT_VX:	// VX
 				/* 行桁指定を1開始にした */
-				m_fi.m_nViewLeftCol = CLayoutInt( AtoiOptionInt( arg ) - 1 );
+				m_fi.SetViewOrigin({ CLayoutInt(AtoiOptionInt(arg) - 1), m_fi.ViewOrigin().y });
 				break;
 			case CMDLINEOPT_VY:	//	VY
 				/* 行桁指定を1開始にした */
-				m_fi.m_nViewTopLine = CLayoutInt( AtoiOptionInt( arg ) - 1 );
+				m_fi.SetViewOrigin({ m_fi.ViewOrigin().x, CLayoutInt(AtoiOptionInt(arg) - 1) });
 				break;
 			case CMDLINEOPT_SX: //	SX
-				m_fi.m_nWindowSizeX = AtoiOptionInt( arg ) - 1;
+				m_fi.SetWindowSize({ AtoiOptionInt(arg) - 1, m_fi.WindowSize().cy });
 				break;
 			case CMDLINEOPT_SY:	//	SY
-				m_fi.m_nWindowSizeY = AtoiOptionInt( arg ) - 1;
+				m_fi.SetWindowSize({ m_fi.WindowSize().cx, AtoiOptionInt(arg) - 1 });
 				break;
 			case CMDLINEOPT_WX: //	WX
-				m_fi.m_nWindowOriginX = AtoiOptionInt( arg );
+				m_fi.SetWindowOrigin({ AtoiOptionInt(arg), m_fi.WindowOrigin().y });
 				break;
 			case CMDLINEOPT_WY:	//	WY
-				m_fi.m_nWindowOriginY = AtoiOptionInt( arg );
+				m_fi.SetWindowOrigin({ m_fi.WindowOrigin().x, AtoiOptionInt(arg) });
 				break;
 			case CMDLINEOPT_TYPE:	//	TYPE
-				::wcsncpy_s( m_fi.m_szDocType, arg, _TRUNCATE );
+				m_fi.SetDocType(arg);
 				break;
 			case CMDLINEOPT_CODE:	//	CODE
-				m_fi.m_nCharCode = (ECodeType)AtoiOptionInt( arg );
+				m_fi.SetEncoding(static_cast<ECodeType>(AtoiOptionInt(arg)), false);
 				break;
 			case CMDLINEOPT_R:	//	R
 				m_bViewMode = true;
@@ -422,99 +417,39 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 				break;
 			case CMDLINEOPT_GREPMODE:	//	GREPMODE
 				m_bGrepMode = true;
-				if( L'\0' == m_fi.m_szDocType[0] ){
-					wcscpy( m_fi.m_szDocType , L"grepout" );
+				if( L'\0' == m_fi.DocType()[0] ){
+					m_fi.SetDocType(L"grepout");
 				}
 				break;
 			case CMDLINEOPT_GREPDLG:	//	GREPDLG
 				m_bGrepDlg = true;
 				break;
-			case CMDLINEOPT_GKEY:	//	GKEY
-				//	前後の""を取り除く
-				m_gi.cmGrepKey.SetString( arg, nArgLen );
-				m_gi.cmGrepKey.Replace( L"\"\"", L"\"" );
+			case CMDLINEOPT_GKEY:
+				m_gi.SetArgument(GrepInfo::Argument::Key, {arg, static_cast<size_t>(nArgLen)});
 				break;
-			case CMDLINEOPT_GREPR:	//	GREPR
-				//	前後の""を取り除く
-				m_gi.cmGrepRep.SetString( arg, nArgLen );
-				m_gi.cmGrepRep.Replace( L"\"\"", L"\"" );
-				m_gi.bGrepReplace = true;
+			case CMDLINEOPT_GREPR:
+				m_gi.SetArgument(GrepInfo::Argument::Replacement, {arg, static_cast<size_t>(nArgLen)});
 				break;
-			case CMDLINEOPT_GFILE:	//	GFILE
-				//	前後の""を取り除く
-				m_gi.cmGrepFile.SetString( arg, nArgLen );
-				m_gi.cmGrepFile.Replace( L"\"\"", L"\"" );
+			case CMDLINEOPT_GFILE:
+				m_gi.SetArgument(GrepInfo::Argument::Files, {arg, static_cast<size_t>(nArgLen)});
 				break;
-			case CMDLINEOPT_GFOLDER:	//	GFOLDER
-				m_gi.cmGrepFolder.SetString( arg, nArgLen );
-				m_gi.cmGrepFolder.Replace( L"\"\"", L"\"" );
+			case CMDLINEOPT_GFOLDER:
+				m_gi.SetArgument(GrepInfo::Argument::Folder, {arg, static_cast<size_t>(nArgLen)});
 				break;
-			case CMDLINEOPT_GOPT:	//	GOPT
-				for( ; *arg != '\0' ; ++arg ){
-					switch( *arg ){
-					case 'X':
-						m_gi.bGrepCurFolder = true;	break;
-					case 'U':
-						m_gi.bGrepStdout = true;	break;
-					case 'H':
-						m_gi.bGrepHeader = false;	break;
-					case 'S':
-						// サブフォルダーからも検索する
-						m_gi.bGrepSubFolder = true;	break;
-					case 'L':
-						// 英大文字と英小文字を区別する
-						m_gi.sGrepSearchOption.bLoHiCase = true;	break;
-					case 'R':
-						// 正規表現
-						m_gi.sGrepSearchOption.bRegularExp = true;	break;
-					case 'K':
-						// 文字コード自動判別
-						// 2002/09/21 Moca 互換性保持のための処理
-						m_gi.nGrepCharSet = CODE_AUTODETECT;	break;
-					case 'P':
-						// 結果出力：[行を出力]/該当部分/否マッチ行
-						m_gi.nGrepOutputLineType = 1;	break;
-					case 'N':
-						// 結果出力：行を出力/該当部分/[否マッチ行]
-						m_gi.nGrepOutputLineType = 2;	break;
-					case 'W':
-						// 単語単位で探す
-						m_gi.sGrepSearchOption.bWordOnly = true;	break;
-					case '1':
-						// Grep: 出力形式
-						m_gi.nGrepOutputStyle = 1;	break;
-					case '2':
-						// Grep: 出力形式
-						m_gi.nGrepOutputStyle = 2;	break;
-					case '3':
-						// Grep: 出力形式
-						m_gi.nGrepOutputStyle = 3;	break;
-					case 'F':
-						m_gi.bGrepOutputFileOnly = true;	break;
-					case 'B':
-						m_gi.bGrepOutputBaseFolder = true;	break;
-					case 'D':
-						m_gi.bGrepSeparateFolder = true;	break;
-					case 'C':
-						m_gi.bGrepPaste = true;	break;
-					case 'O':
-						m_gi.bGrepBackup = true;	break;
-					default:
-						break;
-					}
-				}
+			case CMDLINEOPT_GOPT:
+				m_gi.ApplyFlags({arg, static_cast<size_t>(nArgLen)});
 				break;
-			// 2002/09/21 Moca Grepでの文字コードセット 追加
 			case CMDLINEOPT_GCODE:
-				m_gi.nGrepCharSet = (ECodeType)AtoiOptionInt( arg );	break;
+				m_gi.SetEncoding(static_cast<ECodeType>(AtoiOptionInt(arg)));
+				break;
 			case CMDLINEOPT_GROUP:	// GROUP	// 2007.06.26 ryoji
 				m_nGroup = AtoiOptionInt( arg );
 				break;
 			case CMDLINEOPT_DEBUGMODE:
 				m_bDebugMode = true;
 				// 2010.06.16 Moca -TYPE=output 扱いとする
-				if( L'\0' == m_fi.m_szDocType[0] ){
-					wcscpy( m_fi.m_szDocType , L"output" );
+				if( L'\0' == m_fi.DocType()[0] ){
+					m_fi.SetDocType(L"output");
 				}
 				break;
 			case CMDLINEOPT_NOMOREOPT:	// 2007.09.09 genta これ以降引数無効
@@ -547,6 +482,9 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 			case CMDLINEOPT_EXPLORERPREVIEW:
 				m_bExplorerPreview = true;
 				break;
+			case CMDLINEOPT_PROJECTWINDOW:
+				m_projectWindow = true;
+				break;
 			case CMDLINEOPT_NEWUNTITLED:
 				m_bNewUntitled = true;
 				break;
@@ -556,7 +494,6 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 		}
 		pszToken = my_strtok<WCHAR>( pszCmdLineWork, nCmdLineWorkLen, &nPos, L" " );
 	}
-	delete [] pszCmdLineWork;
 
 	// レスポンスファイル解析
 	if( cmResponseFile.GetStringLength() && bResponse ){
@@ -572,4 +509,13 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 	}
 
 	return;
+}
+
+bool CCommandLine::CanReceiveProject() const noexcept
+{
+	return IsProjectWindow() && !IsSetWorkspaceFolder() && !IsSetWorkspaceConfig()
+		&& !IsNewUntitled() && !IsDebugMode() && !IsGrepMode() && !IsGrepDlg()
+		&& !IsViewMode() && !IsExplorerPreview() && !IsProfileMgr() && !IsNoWindow()
+		&& GetFileNum() == 0 && GetEditInfoRef().Path()[0] == L'\0'
+		&& (!GetMacro() || !*GetMacro()) && (!GetMacroType() || !*GetMacroType());
 }

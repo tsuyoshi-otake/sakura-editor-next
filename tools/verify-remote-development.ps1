@@ -30,6 +30,7 @@ $exe = Join-Path $repo "x64\$Configuration\tests1.exe"
 $session = "RemoteSessionLiveTest.$Transport"
 $development = "RemoteDevelopmentLiveTest.$Transport"
 $edit = "RemoteEditLiveTest.$Transport"
+$fileKinds = "RemoteFileKindsLiveTest.$Transport"
 $openFile = "RemoteOpenFileLiveTest.$Transport"
 $markdown = "RemoteMarkdownLiveTest.$Transport"
 $tex = "RemoteTexLiveTest.$Transport"
@@ -40,7 +41,7 @@ $gitWrite = "RemoteGitLiveTest.$Transport"
 $gitSync = "RemoteGitSyncLiveTest.$Transport"
 $tasks = "RemoteTaskLiveTest.$Transport"
 $transfer = "RemoteTransferLiveTest.$Transport"
-$live = @($session, $development, $edit, $openFile, $markdown, $tex, $terminal, $ports, $gitWrite, $gitSync, $transfer, $explorer, $tasks)
+$live = @($session, $development, $edit, $fileKinds, $openFile, $markdown, $tex, $terminal, $ports, $gitWrite, $gitSync, $transfer, $explorer, $tasks)
 $leaves = @('terminal-launch', 'terminal-job-control', 'terminal-io', 'terminal-reconnect', 'terminal-integration')
 $plan = [ordered]@{
     identity = @(
@@ -60,6 +61,7 @@ $plan = [ordered]@{
         'RemoteFilesTest.PathsUsePosixComponentsAndUtf8ByteLimits'
         'RemoteFilesTest.PageKeepsCaseSymlinksAndSkippedNameCountAndConsumesCursorOnce'
         'RemoteFilesTest.ReadsBoundedChunksAndPinsVersionUntilEof'
+        $fileKinds
         $session
     )
     save = @(
@@ -273,7 +275,7 @@ $plan.terminal = @($leaves | ForEach-Object { $plan[$_] } | Sort-Object -Unique)
 # regression passes. The complete acceptance matrix remains in issue #318.
 $missing = @{
     identity = 'Simultaneous multi-host, account and profile isolation across real windows'
-    files = 'Live filesystem metadata, links, special files and destructive fallback checks'
+    files = 'Full-window file operations, destructive fallback and permission changes during commit'
     save = 'Real disconnect, disk-full and external-writer injection across commit boundaries'
     restore = 'Application crash and offline recovery against a retargeted host'
     encoding = 'Byte, metadata, undo and IME parity against the Windows baseline'
@@ -335,7 +337,7 @@ function Get-LiveBlocker([string]$Case, [hashtable]$Settings) {
     $targetKey = if ($Transport -eq 'Wsl') { 'SAKURA_REMOTE_TEST_WSL_DISTRO' } else { 'SAKURA_REMOTE_TEST_SSH_HOST' }
     $target = [Environment]::GetEnvironmentVariable($targetKey)
     if ($target -cnotmatch '\A[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}\z') { return "Missing or invalid $targetKey" }
-    $folder = if ($Case -in @($edit, $openFile, $explorer, $markdown, $tex)) { $env:SAKURA_REMOTE_TEST_EDIT_FOLDER } else { $env:SAKURA_REMOTE_TEST_FOLDER }
+    $folder = if ($Case -in @($edit, $fileKinds, $openFile, $explorer, $markdown, $tex)) { $env:SAKURA_REMOTE_TEST_EDIT_FOLDER } else { $env:SAKURA_REMOTE_TEST_FOLDER }
     if ($Case -eq $tasks) {
         $folder = $env:SAKURA_REMOTE_TEST_TASK_FOLDER
         if ($folder -cnotmatch '/senext-tasks-fixture\z') {
@@ -357,7 +359,7 @@ function Get-LiveBlocker([string]$Case, [hashtable]$Settings) {
     if ($Case -eq $transfer -and $env:SAKURA_REMOTE_TEST_TRANSFER -cne '1') {
         return 'Missing SAKURA_REMOTE_TEST_TRANSFER=1 opt-in for the Linux transfer fixture'
     }
-    if ($Case -in @($edit, $openFile, $explorer, $markdown, $tex) -and $folder -cnotmatch '/senext-edit-fixture\z') {
+    if ($Case -in @($edit, $fileKinds, $openFile, $explorer, $markdown, $tex) -and $folder -cnotmatch '/senext-edit-fixture\z') {
         return 'A separate SAKURA_REMOTE_TEST_EDIT_FOLDER ending in /senext-edit-fixture is required'
     }
     if ($folder -notmatch '^/[^/]+/[^/]' -or $folder -match '(?:^|/)\.{1,2}(?:/|$)|//|/$|[\\\x00-\x1f]' -or
@@ -372,7 +374,7 @@ function Get-LiveBlocker([string]$Case, [hashtable]$Settings) {
         $Settings.SAKURA_REMOTE_TEST_SSH_CONFIG = $config
     }
     $Settings[$targetKey] = $target
-    if ($Case -in @($edit, $openFile, $explorer, $markdown, $tex)) { $Settings.SAKURA_REMOTE_TEST_EDIT_FOLDER = $folder }
+    if ($Case -in @($edit, $fileKinds, $openFile, $explorer, $markdown, $tex)) { $Settings.SAKURA_REMOTE_TEST_EDIT_FOLDER = $folder }
     elseif ($Case -eq $tasks) { $Settings.SAKURA_REMOTE_TEST_TASK_FOLDER = $folder }
     elseif ($Case -eq $gitSync) {
         $Settings.SAKURA_REMOTE_TEST_SYNC = '1'

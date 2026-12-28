@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -51,18 +52,6 @@ std::wstring RepositoryName(std::wstring_view root)
 	return std::wstring(separator == std::wstring_view::npos ? root : root.substr(separator + 1));
 }
 
-ScmResourceGroupState MakeGroup(const ScmOwner& owner, std::string_view handle, std::string_view id,
-	std::string_view label, bool hideWhenEmpty)
-{
-	ScmResourceGroupState group;
-	group.owner = owner;
-	group.providerHandle = std::string(handle);
-	group.id = std::string(id);
-	group.label = std::string(label);
-	group.hideWhenEmpty = hideWhenEmpty;
-	return group;
-}
-
 std::string LocalizedLabel(const GitDiffTextResolver& text, std::string_view key,
 	std::string_view fallback)
 {
@@ -95,33 +84,25 @@ std::optional<ScmCommand> MakeChangeCommand(const GitDiffRow& row, std::wstring_
 	const GitDiffTextResolver& text)
 {
 	const auto input = ResolveGitDiffInput(row, text);
-	ScmCommand command;
-	command.title = LocalizedLabel(text, "GitScmOpen", "Open");
-	switch (input.kind) {
+	auto title = LocalizedLabel(text, "GitScmOpen", "Open");
+	switch (input.Kind()) {
 	case EGitDiffCommandKind::Diff: {
-		commands::ApiDiffArguments arguments;
-		arguments.originalUri = BuildGitDiffEndpointUri(*input.original, repositoryRoot);
-		arguments.modifiedUri = BuildGitDiffEndpointUri(*input.modified, repositoryRoot);
-		arguments.title = input.title;
+		const commands::ApiDiffArguments arguments{
+			BuildGitDiffEndpointUri(*input.original, repositoryRoot),
+			BuildGitDiffEndpointUri(*input.modified, repositoryRoot), input.title };
 		// A side whose path will not join onto the root cannot be read either, so
 		// publishing the command would only move the refusal to the click.
 		if (arguments.originalUri.empty() || arguments.modifiedUri.empty()) return std::nullopt;
-		command.command = "vscode.diff";
-		command.argumentsJson = commands::BuildApiDiffArguments(arguments);
-		return command;
+		return ScmCommand{ "vscode.diff", std::move(title), {}, commands::BuildApiDiffArguments(arguments) };
 	}
 	case EGitDiffCommandKind::Open: {
-		commands::ApiOpenArguments arguments;
-		arguments.resourceUri = BuildGitDiffEndpointUri(*input.modified, repositoryRoot);
-		// Upstream passes `override: false` for a both-modified conflict and
-		// leaves it undefined otherwise. Absent and `false` are different
-		// requests, so the distinction is carried rather than flattened.
-		if (row.status == EGitFileStatus::BothModified) arguments.overrideEditor = false;
-		arguments.label = input.title;
+		// Only a both-modified conflict explicitly requests the default editor.
+		const commands::ApiOpenArguments arguments{
+			BuildGitDiffEndpointUri(*input.modified, repositoryRoot),
+			row.Status() == EGitFileStatus::BothModified ? std::optional<bool>(false) : std::nullopt,
+			input.title };
 		if (arguments.resourceUri.empty()) return std::nullopt;
-		command.command = "vscode.open";
-		command.argumentsJson = commands::BuildApiOpenArguments(arguments);
-		return command;
+		return ScmCommand{ "vscode.open", std::move(title), {}, commands::BuildApiOpenArguments(arguments) };
 	}
 	case EGitDiffCommandKind::None:
 	default:
@@ -133,7 +114,7 @@ std::optional<ScmCommand> MakeChangeCommand(const GitDiffRow& row, std::wstring_
 bool HasAnyGroup(const GitScmState& state, EUntrackedChangesPolicy policy,
 	bool GitResourceGroupSet::* member) noexcept
 {
-	return std::any_of(state.changes.begin(), state.changes.end(),
+	return std::any_of(state.Changes().begin(), state.Changes().end(),
 		[policy, member](const GitChange& change) { return ClassifyChange(change, policy).*member; });
 }
 
@@ -173,12 +154,8 @@ void AppendStageResources(const GitChange& change, const GitResourceGroupSet& gr
 		// one are different rows, and the discard confirmation's "restore"
 		// wording follows the row it is about. Asking the same predicate the
 		// view's strike-through asks keeps them from diverging.
-		resources.push_back({
-			.path = change.path,
-			.group = group,
-			.untracked = change.untracked,
-			.deleted = IsGitFileStatusStruckThrough(status),
-		});
+		const bool isDeletion = IsGitFileStatusStruckThrough(status);
+		resources.emplace_back(change.Path(), group, change.Untracked(), isDeletion);
 	});
 }
 
@@ -199,11 +176,11 @@ bool IsStagedInIndex(const GitChange& change, const GitResourceGroupSet& groups)
 GitResourceGroupSet ClassifyChange(const GitChange& change, EUntrackedChangesPolicy policy) noexcept
 {
 	GitResourceGroupSet groups;
-	if (change.conflicted) {
+	if (change.Conflicted()) {
 		groups.merge = true;
 		return groups;
 	}
-	if (change.untracked) {
+	if (change.Untracked()) {
 		switch (policy) {
 		case EUntrackedChangesPolicy::Separate: groups.untracked = true; break;
 		case EUntrackedChangesPolicy::Hidden: break;
@@ -212,8 +189,8 @@ GitResourceGroupSet ClassifyChange(const GitChange& change, EUntrackedChangesPol
 		}
 		return groups;
 	}
-	if (change.indexStatus != L'.' && change.indexStatus != L'\0') groups.index = true;
-	if (change.worktreeStatus != L'.' && change.worktreeStatus != L'\0') groups.workingTree = true;
+	if (change.IndexStatus() != L'.' && change.IndexStatus() != L'\0') groups.index = true;
+	if (change.WorktreeStatus() != L'.' && change.WorktreeStatus() != L'\0') groups.workingTree = true;
 	// Porcelain v2 always fills XY for a tracked change, but a caller that built a
 	// GitChange by hand must still land somewhere rather than vanish.
 	if (!groups.Any()) groups.workingTree = true;
@@ -249,7 +226,7 @@ std::optional<EGitFileStatus> GitDecorationStatus(const GitChange& change,
 
 std::string_view GitCheckoutStatusIcon(const GitScmState& state, EUntrackedChangesPolicy policy) noexcept
 {
-	if (state.branch.empty()) return "$(git-commit)";
+	if (state.Branch().empty()) return "$(git-commit)";
 	if (HasAnyGroup(state, policy, &GitResourceGroupSet::merge)) return "$(git-branch-conflicts)";
 	if (HasAnyGroup(state, policy, &GitResourceGroupSet::index)) return "$(git-branch-staged-changes)";
 	if (HasAnyGroup(state, policy, &GitResourceGroupSet::workingTree)
@@ -261,12 +238,12 @@ std::string_view GitCheckoutStatusIcon(const GitScmState& state, EUntrackedChang
 
 std::string GitHeadShortName(const GitScmState& state)
 {
-	if (!state.branch.empty()) return ToUtf8(state.branch);
+	if (!state.Branch().empty()) return ToUtf8(state.Branch());
 	// Upstream's `headShortName` writes `substr(0, 8)` literally. It does **not**
 	// read `git.commitShortHashLength`, whose default is 7 and which only governs
 	// the Quick Pick's object-name descriptions. Unifying the two would make this
 	// item disagree with the real VS Code status bar by one character.
-	const auto commit = ToUtf8(state.commit);
+	const auto commit = ToUtf8(state.Commit());
 	return commit.size() > 8 ? commit.substr(0, 8) : commit;
 }
 
@@ -285,83 +262,69 @@ std::string GitHeadLabel(const GitScmState& state, EUntrackedChangesPolicy polic
 
 ScmCommand BuildCheckoutStatusBarCommand(const GitScmState& state, EUntrackedChangesPolicy policy)
 {
-	ScmCommand command;
-	command.command = "git.checkout";
 	auto label = GitHeadLabel(state, policy);
 	// Upstream's label is empty only when there is no HEAD at all, and its icon
 	// is empty in exactly that case too. A blank status item would be
 	// unclickable, so an unborn HEAD is named rather than left as a gap.
 	if (label.empty()) label = "HEAD";
-	command.title = std::string(GitCheckoutStatusIcon(state, policy)) + " " + label;
-	command.tooltip = label + ", Checkout Branch/Tag...";
-	command.argumentsJson = "[]";
-	return command;
+	return { "git.checkout", std::string(GitCheckoutStatusIcon(state, policy)) + " " + label,
+		label + ", Checkout Branch/Tag..." };
 }
 
 ScmCommand BuildSyncStatusBarCommand(const GitScmState& state)
 {
-	ScmCommand command;
-	command.argumentsJson = "[]";
-	if (state.upstream.empty()) {
-		command.command = "git.publish";
-		command.title = "$(cloud-upload) Publish Branch";
+	if (state.Upstream().empty()) {
 		// Upstream distinguishes `Publish to {0}` from `Publish to...` by the
 		// number of registered remote-source publishers. There is no publisher
 		// registry here, so it uses the general form rather than naming a
 		// remote it has not resolved.
-		command.tooltip = "Publish Branch";
-		return command;
+		return { "git.publish", "$(cloud-upload) Publish Branch", "Publish Branch" };
 	}
-	command.command = "git.sync";
-	command.title = "$(sync)";
+	std::string title = "$(sync)";
 	// `syncTooltip`. The upstream ref is already the full `remote/name` string,
 	// which is what upstream interpolates into these two placeholders.
-	const auto upstream = ToUtf8(state.upstream);
-	if (state.ahead == 0 && state.behind == 0) {
-		command.tooltip = "Synchronize Changes";
-		return command;
+	const auto upstream = ToUtf8(state.Upstream());
+	if (state.Ahead() == 0 && state.Behind() == 0) {
+		return { "git.sync", std::move(title), "Synchronize Changes" };
 	}
-	command.title += " " + std::to_string(state.behind) + "\xe2\x86\x93 "
-		+ std::to_string(state.ahead) + "\xe2\x86\x91";
+	std::string tooltip;
+	title += " " + std::to_string(state.Behind()) + "\xe2\x86\x93 "
+		+ std::to_string(state.Ahead()) + "\xe2\x86\x91";
 	// Upstream's first branch also covers a remote it knows to be read-only.
 	// Remote metadata is not read here, so only the "nothing to push" half of
 	// that condition is evaluated; a read-only remote with local commits gets
 	// the push wording instead of the pull wording.
-	if (state.ahead == 0) {
-		command.tooltip = "Pull " + std::to_string(state.behind) + " commits from " + upstream;
-	} else if (state.behind == 0) {
-		command.tooltip = "Push " + std::to_string(state.ahead) + " commits to " + upstream;
+	if (state.Ahead() == 0) {
+		tooltip = "Pull " + std::to_string(state.Behind()) + " commits from " + upstream;
+	} else if (state.Behind() == 0) {
+		tooltip = "Push " + std::to_string(state.Ahead()) + " commits to " + upstream;
 	} else {
-		command.tooltip = "Pull " + std::to_string(state.behind) + " and push "
-			+ std::to_string(state.ahead) + " commits between " + upstream;
+		tooltip = "Pull " + std::to_string(state.Behind()) + " and push "
+			+ std::to_string(state.Ahead()) + " commits between " + upstream;
 	}
-	return command;
+	return { "git.sync", std::move(title), std::move(tooltip) };
 }
 
 GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repositoryRoot,
 	const GitScmState& state, EUntrackedChangesPolicy policy, const GitDiffTextResolver& text,
 	const GitReadOnlyUriResolver& readOnly)
 {
-	GitPublication publication;
-	auto& provider = publication.provider;
-	provider.owner = owner;
-	provider.handle = std::string(kGitProviderId);
-	provider.id = std::string(kGitProviderId);
+	std::vector<GitResourceDecoration> decorations;
+	std::vector<GitResourceOperand> operands;
+	std::vector<std::wstring> rejectedPaths;
 	// `label` is the source-control system, `name` is this repository. Upstream
 	// derives `name` from `basename(rootUri)` and falls back to `label`; the
 	// repository row renders `name` and puts `label` in its title.
-	provider.label = std::string(kGitProviderLabel);
+	auto name = readOnly ? ToUtf8(repositoryRoot.substr(repositoryRoot.rfind(L'/') + 1))
+		: ToUtf8(RepositoryName(repositoryRoot));
+	auto root = readOnly ? readOnly({}) : platform::uri::Uri::FromWindowsPath(repositoryRoot).ToOptional();
+	if (readOnly && !root) rejectedPaths.emplace_back(repositoryRoot);
+	ScmProviderState provider{ owner, std::string(kGitProviderId), std::string(kGitProviderId),
+		std::string(kGitProviderLabel), std::move(name), std::move(root) };
 	if (readOnly) {
-		provider.name = ToUtf8(repositoryRoot.substr(repositoryRoot.rfind(L'/') + 1));
-		provider.rootUri = readOnly({});
-		if (!provider.rootUri) publication.rejectedPaths.emplace_back(repositoryRoot);
-		provider.inputBox.enabled = false;
-		provider.inputBox.visible = false;
+		provider.ConfigureInput({ {}, {}, false, false }, std::nullopt, std::nullopt, {});
 	}
 	else {
-		provider.name = ToUtf8(RepositoryName(repositoryRoot));
-		provider.rootUri = platform::uri::Uri::FromWindowsPath(repositoryRoot).value;
-		provider.inputBox.value.clear();
 		// `updateInputBoxPlaceholder` resolves the shortcut and branch through the
 		// same composition boundary as the rest of the SCM strings. The fallback
 		// keeps headless publishers and older callers useful without a resolver.
@@ -370,43 +333,37 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 		const std::string fallback = headShortName.empty()
 			? std::string("Message (Ctrl+Enter to commit)")
 			: "Message (Ctrl+Enter to commit on \"" + headShortName + "\")";
-		provider.inputBox.placeholder = headShortName.empty()
+		auto placeholder = headShortName.empty()
 			? LocalizedLabel(text, "GitCommitMessage", {}, fallback)
 			: LocalizedLabel(text, "GitCommitMessageOnBranch", headShortNameWide, fallback);
-		provider.inputBox.enabled = true;
-		provider.inputBox.visible = true;
-
-		ScmCommand accept;
-		accept.command = "git.commit";
-		accept.title = "Commit";
-		accept.argumentsJson = "[]";
-		provider.acceptInputCommand = accept;
-		provider.statusBarCommands = { BuildCheckoutStatusBarCommand(state, policy), BuildSyncStatusBarCommand(state) };
+		provider.ConfigureInput({ {}, std::move(placeholder), true, true }, std::nullopt,
+			ScmCommand{ "git.commit", "Commit", {} },
+			{ BuildCheckoutStatusBarCommand(state, policy), BuildSyncStatusBarCommand(state) });
 	}
 
 	// Upstream declaration order; the SCM view renders groups in this order.
-	auto merge = MakeGroup(owner, provider.handle, kGitMergeGroupId,
-		LocalizedLabel(text, "GitScmMergeChanges", kGitMergeGroupLabel), true);
+	auto mergeLabel = LocalizedLabel(text, "GitScmMergeChanges", kGitMergeGroupLabel);
+	std::vector<ScmResourceState> merge;
 	// Upstream drives this one from `git.alwaysShowStagedChangesResourceGroup`,
 	// whose default is false, so Staged Changes hides itself while empty. The
 	// setting is not readable here yet; hard-coding its default is what keeps the
 	// empty state identical to a stock VS Code instead of inventing a third
 	// behaviour.
-	auto index = MakeGroup(owner, provider.handle, kGitIndexGroupId,
-		LocalizedLabel(text, "GitScmStagedChanges", kGitIndexGroupLabel), true);
-	auto workingTree = MakeGroup(owner, provider.handle, kGitWorkingTreeGroupId,
-		LocalizedLabel(text, "GitScmChanges", kGitWorkingTreeGroupLabel), false);
-	auto untracked = MakeGroup(owner, provider.handle, kGitUntrackedGroupId,
-		LocalizedLabel(text, "GitScmUntrackedChanges", kGitUntrackedGroupLabel), true);
+	auto indexLabel = LocalizedLabel(text, "GitScmStagedChanges", kGitIndexGroupLabel);
+	std::vector<ScmResourceState> index;
+	auto workingTreeLabel = LocalizedLabel(text, "GitScmChanges", kGitWorkingTreeGroupLabel);
+	std::vector<ScmResourceState> workingTree;
+	auto untrackedLabel = LocalizedLabel(text, "GitScmUntrackedChanges", kGitUntrackedGroupLabel);
+	std::vector<ScmResourceState> untracked;
 
 	std::vector<GitStageResource> operandScratch;
-	for (const auto& change : state.changes) {
+	for (const auto& change : state.Changes()) {
 		const auto groups = ClassifyChange(change, policy);
 		if (!groups.Any()) continue;
-		auto uri = readOnly ? readOnly(change.path) :
-			platform::uri::Uri::FromWindowsPath(JoinRepositoryPath(repositoryRoot, change.path)).value;
+		auto uri = readOnly ? readOnly(change.Path()) :
+			platform::uri::Uri::FromWindowsPath(JoinRepositoryPath(repositoryRoot, change.Path())).ToOptional();
 		if (!uri) {
-			publication.rejectedPaths.push_back(change.path);
+			rejectedPaths.push_back(change.Path());
 			continue;
 		}
 		// Upstream's `sanitizeRef('~')` searches the index group for the path, not
@@ -418,7 +375,7 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 		// compares HEAD with the index while the Changes row compares the index
 		// with the worktree, so one shared row would describe one of them wrongly.
 		ForEachPublishedRow(change, groups, [&](EGitResourceGroup group, EGitFileStatus status) {
-			ScmResourceGroupState* target = nullptr;
+			std::vector<ScmResourceState>* target = nullptr;
 			switch (group) {
 			case EGitResourceGroup::Merge: target = &merge; break;
 			case EGitResourceGroup::Index: target = &index; break;
@@ -426,14 +383,12 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 			case EGitResourceGroup::Untracked: target = &untracked; break;
 			}
 			if (!target) return;
-			ScmResourceState resource{ *uri };
+			std::optional<ScmCommand> command;
 			if (!readOnly) {
-				resource.command = MakeChangeCommand(
-					MakeGitDiffRow(change, status, stagedInIndex), repositoryRoot, text);
+				command = MakeChangeCommand(GitDiffRow(change, status, stagedInIndex), repositoryRoot, text);
 			}
-			resource.tooltip = std::string(GitFileStatusText(status));
-			resource.strikeThrough = IsGitFileStatusStruckThrough(status);
-			target->resources.push_back(std::move(resource));
+			target->emplace_back(*uri, std::move(command), std::string(GitFileStatusText(status)),
+				IsGitFileStatusStruckThrough(status), false, std::nullopt, std::nullopt, std::string{});
 		});
 
 		// One badge per file even when the file occupies two rows, because
@@ -441,7 +396,7 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 		// published no row gets none, rather than a badge for a row that is not
 		// on screen.
 		if (const auto decoration = GitDecorationStatus(change, groups)) {
-			publication.decorations.push_back(
+			decorations.push_back(
 				{ uri->ToString(), GitFileStatusLetter(*decoration), *decoration });
 		}
 		if (readOnly) continue;
@@ -449,23 +404,31 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 		// into the groups above, so each operand names exactly one rendered row.
 		operandScratch.clear();
 		AppendStageResources(change, groups, operandScratch);
-		for (auto& operand : operandScratch) {
-			publication.operands.push_back({ uri->ToString(), std::move(operand) });
-		}
+		std::ranges::transform(operandScratch, std::back_inserter(operands), [&](auto& operand) {
+			return GitResourceOperand{ uri->ToString(), std::move(operand) };
+		});
 	}
 
-	const auto total = merge.resources.size() + index.resources.size()
-		+ workingTree.resources.size() + untracked.resources.size();
-	provider.count = static_cast<std::int32_t>(total);
-	provider.groups = { std::move(merge), std::move(index), std::move(workingTree), std::move(untracked) };
-	return publication;
+	const auto total = merge.size() + index.size() + workingTree.size() + untracked.size();
+	std::vector<ScmResourceGroupState> groups;
+	groups.reserve(4);
+	groups.emplace_back(owner, provider.Handle(), std::string(kGitMergeGroupId), std::move(mergeLabel),
+		true, std::string{}, std::move(merge));
+	groups.emplace_back(owner, provider.Handle(), std::string(kGitIndexGroupId), std::move(indexLabel),
+		true, std::string{}, std::move(index));
+	groups.emplace_back(owner, provider.Handle(), std::string(kGitWorkingTreeGroupId), std::move(workingTreeLabel),
+		false, std::string{}, std::move(workingTree));
+	groups.emplace_back(owner, provider.Handle(), std::string(kGitUntrackedGroupId), std::move(untrackedLabel),
+		true, std::string{}, std::move(untracked));
+	provider.ReplaceGroups(std::move(groups), static_cast<std::int32_t>(total));
+	return { std::move(provider), std::move(decorations), std::move(operands), std::move(rejectedPaths) };
 }
 
 std::vector<GitStageResource> CollectGitStageResources(const GitScmState& state, EUntrackedChangesPolicy policy)
 {
 	std::vector<GitStageResource> resources;
-	if (!state.repository) return resources;
-	for (const auto& change : state.changes) {
+	if (!state.IsRepository()) return resources;
+	for (const auto& change : state.Changes()) {
 		const auto groups = ClassifyChange(change, policy);
 		if (!groups.Any()) continue;
 		AppendStageResources(change, groups, resources);
@@ -476,13 +439,13 @@ std::vector<GitStageResource> CollectGitStageResources(const GitScmState& state,
 std::vector<GitDiffRowEntry> CollectGitDiffRows(const GitScmState& state, EUntrackedChangesPolicy policy)
 {
 	std::vector<GitDiffRowEntry> rows;
-	if (!state.repository) return rows;
-	for (const auto& change : state.changes) {
+	if (!state.IsRepository()) return rows;
+	for (const auto& change : state.Changes()) {
 		const auto groups = ClassifyChange(change, policy);
 		if (!groups.Any()) continue;
 		const bool stagedInIndex = IsStagedInIndex(change, groups);
 		ForEachPublishedRow(change, groups, [&](EGitResourceGroup group, EGitFileStatus status) {
-			rows.push_back({ group, MakeGitDiffRow(change, status, stagedInIndex) });
+			rows.push_back({ group, GitDiffRow(change, status, stagedInIndex) });
 		});
 	}
 	return rows;
@@ -494,20 +457,16 @@ std::vector<decorations::FileDecorationEntry> BuildGitFileDecorationEntries(
 	std::vector<decorations::FileDecorationEntry> entries;
 	entries.reserve(decorations.size());
 	for (const auto& decoration : decorations) {
-		const auto parsed = platform::uri::Uri::Parse(decoration.resourceUri);
+		const auto parsed = platform::uri::Uri::Parse(decoration.ResourceUri());
 		if (!parsed) continue;
-		const auto path = parsed.value->ToWindowsPath();
+		auto path = parsed.Value()->ToWindowsPath();
 		if (!path) continue;
-		decorations::FileDecorationEntry entry;
-		entry.path = *path.value;
-		entry.decoration.badge.assign(1, decoration.letter);
 		// `GitFileStatusText` is upstream's unlocalized status text, which is ASCII,
 		// so widening it needs no encoding conversion.
-		const std::string_view tooltip = GitFileStatusText(decoration.status);
-		entry.decoration.tooltip.assign(tooltip.begin(), tooltip.end());
-		entry.decoration.color = GitFileStatusDecorationColor(decoration.status);
-		entry.decoration.propagate = DoesGitFileStatusPropagate(decoration.status);
-		entries.push_back(std::move(entry));
+		const std::string_view tooltip = GitFileStatusText(decoration.Status());
+		entries.emplace_back(std::move(path).TakeValue(), decorations::FileDecoration{
+			std::wstring(1, decoration.Letter()), std::wstring(tooltip.begin(), tooltip.end()),
+			GitFileStatusDecorationColor(decoration.Status()), DoesGitFileStatusPropagate(decoration.Status()) });
 	}
 	return entries;
 }
@@ -528,7 +487,7 @@ EScmOperationStatus GitScmPublisher::Publish(std::wstring_view repositoryRoot, c
 	EUntrackedChangesPolicy policy, const GitDiffTextResolver& text, const GitReadOnlyUriResolver& readOnly)
 {
 	if (m_service == nullptr || !m_owner.IsValid()) return EScmOperationStatus::NotApplicable;
-	if (repositoryRoot.empty() || !state.repository) return Retract();
+	if (repositoryRoot.empty() || !state.IsRepository()) return Retract();
 	// A supplied resolver may have changed its language between calls while the
 	// repository state stayed identical. Replaying the old provider in that case
 	// would leave stale group labels and diff titles visible, so only the
@@ -543,50 +502,46 @@ EScmOperationStatus GitScmPublisher::Publish(std::wstring_view repositoryRoot, c
 	// observable in a half-applied state, where the branch has already changed
 	// but the file list still belongs to the previous one.
 	auto publication = BuildGitPublication(m_owner, repositoryRoot, state, policy, text, readOnly);
-	if (readOnly && !publication.rejectedPaths.empty()) return EScmOperationStatus::InvalidPayload;
+	if (readOnly && !publication.RejectedPaths().empty()) return EScmOperationStatus::InvalidPayload;
 	// The build is pure and always yields an empty box; the typed message belongs
 	// to the publisher, not to the repository state, so a refresh triggered by an
 	// unrelated file change cannot discard it.
-	if (!readOnly) publication.provider.inputBox.value = m_inputBox.value;
-	ScmCreateProviderRequest create;
-	create.provider = std::move(publication.provider);
+	std::optional<std::string> draft;
+	if (!readOnly) draft = m_inputBox.Value();
+	const ScmCreateProviderRequest create{ publication.TakeProvider(std::move(draft)) };
+	// Stage the replay cache before publishing. Once the service accepts the
+	// revision its matching draft, row tables and cache transfer without allocating.
+	auto nextInput = create.provider.InputBox();
+	std::wstring nextRoot(repositoryRoot);
+	auto nextState = state;
 	const auto result = m_service->CreateProvider(create);
 	if (!result.Succeeded()) return result.status;
-	m_inputBox = create.provider.inputBox;
+	m_inputBox = std::move(nextInput);
 	m_created = true;
-	m_decorations = std::move(publication.decorations);
-	m_operands = std::move(publication.operands);
-
-	m_lastRoot = repositoryRoot;
-	m_lastState = state;
+	publication.TransferRows(m_decorations, m_operands);
+	m_lastRoot = std::move(nextRoot);
+	m_lastState = std::move(nextState);
 	m_lastPolicy = policy;
 	return EScmOperationStatus::Succeeded;
 }
 
 EScmOperationStatus GitScmPublisher::SetInputBoxValue(std::string value)
 {
-	if (m_created && !m_inputBox.enabled) return EScmOperationStatus::NotApplicable;
-	if (m_inputBox.value == value) return EScmOperationStatus::Replayed;
-	m_inputBox.value = std::move(value);
+	if (m_created && !m_inputBox.Enabled()) return EScmOperationStatus::NotApplicable;
+	if (m_inputBox.Value() == value) return EScmOperationStatus::Replayed;
+	m_inputBox.ReplaceDraft(std::move(value));
 	if (m_service == nullptr || !m_owner.IsValid() || !m_created) return EScmOperationStatus::NotApplicable;
 
 	// Carry the whole last-published box rather than a freshly defaulted one, so
 	// the placeholder naming the branch survives an operation that changes only
 	// what the user typed.
-	ScmInputBoxUpdateRequest update;
-	update.owner = m_owner;
-	update.handle = m_handle;
-	update.inputBox = m_inputBox;
-	return m_service->UpdateInputBox(update).status;
+	return m_service->UpdateInputBox({ m_owner, m_handle, m_inputBox }).status;
 }
 
 EScmOperationStatus GitScmPublisher::Retract()
 {
 	if (m_service == nullptr || !m_created) return EScmOperationStatus::NotApplicable;
-	ScmDisposeProviderRequest dispose;
-	dispose.owner = m_owner;
-	dispose.handle = m_handle;
-	const auto result = m_service->DisposeProvider(dispose);
+	const auto result = m_service->DisposeProvider({ m_owner, m_handle });
 	m_created = false;
 	m_lastRoot.clear();
 	m_lastState = {};

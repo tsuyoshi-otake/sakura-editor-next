@@ -18,6 +18,7 @@
 
 #include "StdAfx.h"
 #include "prop/CPropCommon.h"
+#include <string_view>
 #include "env/DLLSHAREDATA.h"
 #include "util/shell.h"
 #include "util/string_ex2.h"
@@ -27,6 +28,21 @@
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 #include "sakura.hh"
+
+// 自動実行列の O/T/S は読み取りと編集時の両方で同じ意味を持つ。
+// 1 行に複数指定でき、同じトリガーが複数行にあれば後の行を採用する。
+static void ReadAutoMacroAssignments(std::wstring_view flags, int index,
+	int& onOpened, int& onTypeChanged, int& onSave)
+{
+	for (const auto flag : flags) {
+		switch (flag) {
+		case L'O': onOpened = index; break;
+		case L'T': onTypeChanged = index; break;
+		case L'S': onSave = index; break;
+		default: break;
+		}
+	}
+}
 
 //! Popup Help用ID
 //@@@ 2001.12.22 Start by MIK: Popup Help
@@ -50,20 +66,6 @@ static const DWORD p_helpids[] = {	//11700
 };
 //@@@ 2001.12.22 End
 
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropMacro::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropMacro::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -82,14 +84,15 @@ static bool isImeUndesirable(int id)
 	@param wParam パラメータ1
 	@param lParam パラメータ2
 */
-INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CPropMacro::DispatchEvent(const Event& event)
 {
-	NMHDR*		pNMHDR;
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
+	const auto* pNMHDR = event.Notification();
 	int			idCtrl;
 
 	WORD		wNotifyCode;
 	WORD		wID;
-	HWND		hwndCtl;
+	cxx::WindowMessage::Handle		hwndCtl;
 
 	switch( uMsg ){
 
@@ -97,12 +100,10 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 		/* ダイアログデータの設定 Macro */
 		InitDialog( hwndDlg );
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		//	Oct. 5, 2002 genta エディット コントロールに入力できるテキストの長さを制限する
-		ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_MACRONAME ), _countof( m_Common.m_sMacro.m_MacroTable[0].m_szName ) - 1 );
-		ApiWrap::Combo_LimitText( ::GetDlgItem( hwndDlg, IDC_MACROPATH ), _countof( m_Common.m_sMacro.m_MacroTable[0].m_szFile ) - 1 );
+		ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_MACRONAME ), MACRONAME_MAX - 1 );
+		ApiWrap::Combo_LimitText( ::GetDlgItem( hwndDlg, IDC_MACROPATH ), _MAX_PATH );
 		// 2003.06.23 Moca
 		ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_MACRODIR ), std::size( m_Common.m_sMacro.m_szMACROFOLDER ) - 1 );
 		ApiWrap::EditCtl_LimitText( ::GetDlgItem( hwndDlg, IDC_MACROCANCELTIMER ), 4 );
@@ -110,7 +111,6 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 		return TRUE;
 	case WM_NOTIFY:
 		idCtrl = (int)wParam;
-		pNMHDR = (NMHDR*)lParam;
 		switch( idCtrl ){
 		case IDC_MACROLIST:
 			switch( pNMHDR->code ){
@@ -132,7 +132,7 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_MACRO;
+				ActivatePage(ID_PROPCOM_PAGENUM_MACRO);
 				return TRUE;
 			default:
 				break;
@@ -144,7 +144,7 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 	case WM_COMMAND:
 		wNotifyCode = HIWORD(wParam);	/* 通知コード */
 		wID = LOWORD(wParam);			/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 
 		switch( wNotifyCode ){
 		/* ボタン／チェックボックスがクリックされた */
@@ -175,11 +175,11 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 		// From Here 2003.06.23 Moca マクロフォルダーの最後の\がなければ付ける
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			switch( wID ){
 			case IDC_MACRODIR:
 				{
@@ -202,20 +202,8 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 		break;	/* WM_COMMAND */
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -228,58 +216,39 @@ INT_PTR CPropMacro::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARA
 
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
-void CPropMacro::SetData( HWND hwndDlg )
+void CPropMacro::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	int index;
-	LVITEM sItem;
 
 	//	マクロデータ
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
 	
 	for( index = 0; index < MAX_CUSTMACRO; ++index ){
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 1;
-		sItem.pszText = m_pShareData->m_Common.m_sMacro.m_MacroTable[index].m_szName;
-		ListView_SetItem( hListView, &sItem );
-
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 2;
-		sItem.pszText = m_pShareData->m_Common.m_sMacro.m_MacroTable[index].m_szFile;
-		ListView_SetItem( hListView, &sItem );
-
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 3;
-		sItem.pszText = const_cast<WCHAR*>(m_pShareData->m_Common.m_sMacro.m_MacroTable[index].m_bReloadWhenExecute ? L"on" : L"off");
-		ListView_SetItem( hListView, &sItem );
+		const auto& record = m_Common.m_sMacro.m_MacroTable[index];
+		const auto showColumn = [&](int column, const WCHAR* text) {
+			ListView_SetItemText(hListView, index, column, const_cast<WCHAR*>(text));
+		};
+		showColumn(1, record.Name());
+		showColumn(2, record.File());
+		showColumn(3, record.ReloadWhenExecute() ? L"on" : L"off");
 
 		// 自動実行マクロ	// 2006.09.01 ryoji
 		WCHAR szText[8];
 		szText[0] = L'\0';
-		if( index == m_pShareData->m_Common.m_sMacro.m_nMacroOnOpened )
+		if( index == m_Common.m_sMacro.m_nMacroOnOpened )
 			::wcsncat_s(szText, L"O", _TRUNCATE);
-		if( index == m_pShareData->m_Common.m_sMacro.m_nMacroOnTypeChanged )
+		if( index == m_Common.m_sMacro.m_nMacroOnTypeChanged )
 			::wcsncat_s(szText, L"T", _TRUNCATE);
-		if( index == m_pShareData->m_Common.m_sMacro.m_nMacroOnSave )
+		if( index == m_Common.m_sMacro.m_nMacroOnSave )
 			::wcsncat_s(szText, L"S", _TRUNCATE);
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 4;
-		sItem.pszText = szText;
-		ListView_SetItem( hListView, &sItem );
+		showColumn(4, szText);
 	}
 	
 	//	マクロディレクトリ
-	ApiWrap::DlgItem_SetText( hwndDlg, IDC_MACRODIR, /*m_pShareData->*/m_Common.m_sMacro.m_szMACROFOLDER );
+	ApiWrap::DlgItem_SetText( hwndDlg, IDC_MACRODIR, m_Common.m_sMacro.m_szMACROFOLDER );
 
 	//	Pythonディレクトリ
-	ApiWrap::DlgItem_SetText(hwndDlg, IDC_PYTHONDIR, /*m_pShareData->*/m_Common.m_sMacro.m_szPythonDirectory);
+	ApiWrap::DlgItem_SetText(hwndDlg, IDC_PYTHONDIR, m_Common.m_sMacro.m_szPythonDirectory);
 
 	nLastPos_Macro = -1;
 	
@@ -304,10 +273,9 @@ void CPropMacro::SetData( HWND hwndDlg )
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
 
-int CPropMacro::GetData( HWND hwndDlg )
+void CPropMacro::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	int index;
-	LVITEM sItem;
 
 	// 自動実行マクロ変数初期化	// 2006.09.01 ryoji
 	m_Common.m_sMacro.m_nMacroOnOpened = -1;
@@ -315,63 +283,28 @@ int CPropMacro::GetData( HWND hwndDlg )
 	m_Common.m_sMacro.m_nMacroOnSave = -1;
 
 	//	マクロデータ
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
 
 	for( index = 0; index < MAX_CUSTMACRO; ++index ){
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 1;
-		sItem.cchTextMax = MACRONAME_MAX - 1;
-//@@@ 2002.01.03 YAZAKI 共通設定『マクロ』がタブを切り替えるだけで設定が保存されないように。
-		sItem.pszText = /*m_pShareData->*/m_Common.m_sMacro.m_MacroTable[index].m_szName;
-		ListView_GetItem( hListView, &sItem );
-
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 2;
-		sItem.cchTextMax = _MAX_PATH;
-//@@@ 2002.01.03 YAZAKI 共通設定『マクロ』がタブを切り替えるだけで設定が保存されないように。
-		sItem.pszText = /*m_pShareData->*/m_Common.m_sMacro.m_MacroTable[index].m_szFile;
-		ListView_GetItem( hListView, &sItem );
-
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 3;
-		WCHAR buf[MAX_PATH];
-		sItem.pszText = buf;
-		sItem.cchTextMax = MAX_PATH;
-		ListView_GetItem( hListView, &sItem );
-		if ( wcscmp(buf, L"on") == 0){
-			m_Common.m_sMacro.m_MacroTable[index].m_bReloadWhenExecute = true;
-		}
-		else {
-			m_Common.m_sMacro.m_MacroTable[index].m_bReloadWhenExecute = false;
-		}
-
-		// 自動実行マクロ	// 2006.09.01 ryoji
-		memset_raw( &sItem, 0, sizeof( sItem ));
-		sItem.iItem = index;
-		sItem.mask = LVIF_TEXT;
-		sItem.iSubItem = 4;
-		WCHAR szText[8];
-		sItem.pszText = szText;
-		sItem.cchTextMax = int(std::size(szText));
-		ListView_GetItem( hListView, &sItem );
-		int i;
-		int nLen;
-		nLen = ::lstrlen(szText);
-		for( i = 0; i < nLen; i++)
-		{
-			if( szText[i] == L'O' )
-				m_Common.m_sMacro.m_nMacroOnOpened = index;
-			if( szText[i] == L'T' )
-				m_Common.m_sMacro.m_nMacroOnTypeChanged = index;
-			if( szText[i] == L'S' )
-				m_Common.m_sMacro.m_nMacroOnSave = index;
-		}
+		const auto readColumn = [&](int column, auto& text) {
+			LVITEMW row{};
+			row.iItem = index;
+			row.mask = LVIF_TEXT;
+			row.iSubItem = column;
+			row.pszText = text;
+			row.cchTextMax = static_cast<int>(std::size(text));
+			return ListView_GetItem(hListView, &row) != FALSE;
+		};
+		WCHAR name[MACRONAME_MAX]{};
+		WCHAR file[_MAX_PATH + 1]{};
+		WCHAR reload[8]{};
+		WCHAR szText[8]{};
+		if (!readColumn(1, name) || !readColumn(2, file)
+			|| !readColumn(3, reload) || !readColumn(4, szText)) continue;
+		m_Common.m_sMacro.m_MacroTable[index] = MacroRec::From(name, file, wcscmp(reload, L"on") == 0);
+		auto& settings = m_Common.m_sMacro;
+		ReadAutoMacroAssignments(szText, index, settings.m_nMacroOnOpened,
+			settings.m_nMacroOnTypeChanged, settings.m_nMacroOnSave);
 	}
 
 	//	マクロディレクトリ
@@ -386,18 +319,16 @@ int CPropMacro::GetData( HWND hwndDlg )
 	WCHAR szCancelTimer[16] = {0};
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_MACROCANCELTIMER, szCancelTimer, int(std::size(szCancelTimer)) );
 	m_Common.m_sMacro.m_nMacroCancelTimer = _wtoi(szCancelTimer);
-
-	return TRUE;
 }
 
 struct ColumnData_CPropMacro_Init {
-	int titleId;
-	int width;
+	const int titleId;
+	const int width;
 };
 
-void CPropMacro::InitDialog( HWND hwndDlg )
+void CPropMacro::InitDialog( cxx::WindowMessage::Handle hwndDlg )
 {
-	struct ColumnData_CPropMacro_Init ColumnList[] = {
+	static constexpr ColumnData_CPropMacro_Init ColumnList[] = {
 		{ STR_PROPCOMMACR_LIST1, 40 },
 		{ STR_PROPCOMMACR_LIST2, 200 },
 		{ STR_PROPCOMMACR_LIST3, 150 },
@@ -406,7 +337,7 @@ void CPropMacro::InitDialog( HWND hwndDlg )
 	};
 
 	//	ListViewの初期化
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
 	if( hListView == nullptr ){
 		PleaseReportToAuthor( hwndDlg, L"PropComMacro::InitDlg::NoListView" );
 		return;	//	よくわからんけど失敗した	
@@ -452,7 +383,7 @@ void CPropMacro::InitDialog( HWND hwndDlg )
 	}
 	
 	// 登録先指定 ComboBoxの初期化
-	HWND hNumCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_MACROID );
+	auto hNumCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_MACROID );
 	for( pos = 0; pos < MAX_CUSTMACRO ; ++pos ){
 		wchar_t buf[10];
 		auto_sprintf( buf, L"%d", pos );
@@ -469,13 +400,13 @@ void CPropMacro::InitDialog( HWND hwndDlg )
 	ApiWrap::Combo_SetCurSel( hNumCombo, 0 );
 }
 
-void CPropMacro::SetMacro2List_Macro( HWND hwndDlg )
+void CPropMacro::SetMacro2List_Macro( cxx::WindowMessage::Handle hwndDlg )
 {
 	int index;
 	LVITEM sItem;
 	
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
-	HWND hNum = ::GetDlgItem( hwndDlg, IDC_COMBO_MACROID );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
+	auto hNum = ::GetDlgItem( hwndDlg, IDC_COMBO_MACROID );
 
 	//	設定先取得
 	index = ApiWrap::Combo_GetCurSel( hNum );
@@ -517,7 +448,7 @@ void CPropMacro::SetMacro2List_Macro( HWND hwndDlg )
 	int nMacroOnOpened = -1;
 	int nMacroOnTypeChanged = -1;
 	int nMacroOnSave = -1;
-	WCHAR szText[8];
+	WCHAR szText[8]{};
 	int iItem;
 	for( iItem = 0; iItem < MAX_CUSTMACRO; iItem++){
 		memset_raw( &sItem, 0, sizeof( sItem ));
@@ -526,19 +457,8 @@ void CPropMacro::SetMacro2List_Macro( HWND hwndDlg )
 		sItem.iSubItem = 4;
 		sItem.pszText = szText;
 		sItem.cchTextMax = int(std::size(szText));
-		ListView_GetItem( hListView, &sItem );
-		int i;
-		int nLen;
-		nLen = ::lstrlen(szText);
-		for( i = 0; i < nLen; i++)
-		{
-			if( szText[i] == L'O' )
-				nMacroOnOpened = iItem;
-			if( szText[i] == L'T' )
-				nMacroOnTypeChanged = iItem;
-			if( szText[i] == L'S' )
-				nMacroOnSave = iItem;
-		}
+		if (!ListView_GetItem(hListView, &sItem)) continue;
+		ReadAutoMacroAssignments(szText, iItem, nMacroOnOpened, nMacroOnTypeChanged, nMacroOnSave);
 	}
 	if( ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_MacroOnOpened ) )
 		nMacroOnOpened = index;
@@ -574,7 +494,7 @@ void CPropMacro::SetMacro2List_Macro( HWND hwndDlg )
 
 	@param hwndDlg [in] ダイアログボックスのウィンドウハンドル
 */
-void CPropMacro::SelectBaseDir_Macro( HWND hwndDlg )
+void CPropMacro::SelectBaseDir_Macro( cxx::WindowMessage::Handle hwndDlg )
 {
 	WCHAR szDir[_MAX_PATH];
 
@@ -596,7 +516,7 @@ void CPropMacro::SelectBaseDir_Macro( HWND hwndDlg )
 	}
 }
 
-void CPropMacro::SelectDir_Python(HWND hwndDlg)
+void CPropMacro::SelectDir_Python(cxx::WindowMessage::Handle hwndDlg)
 {
 	WCHAR szDir[_MAX_PATH];
 	ApiWrap::DlgItem_GetText(hwndDlg, IDC_PYTHONDIR, szDir, int(std::size(szDir)));
@@ -618,10 +538,10 @@ void CPropMacro::SelectDir_Python(HWND hwndDlg)
 
 	@param hwndDlg [in] ダイアログボックスのウィンドウハンドル
 */
-void CPropMacro::OnFileDropdown_Macro( HWND hwndDlg )
+void CPropMacro::OnFileDropdown_Macro( cxx::WindowMessage::Handle hwndDlg )
 {
 	HANDLE hFind;
-	HWND hCombo = ::GetDlgItem( hwndDlg, IDC_MACROPATH );
+	auto hCombo = ::GetDlgItem( hwndDlg, IDC_MACROPATH );
 
 	WCHAR path[_MAX_PATH * 2];
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_MACRODIR, path, int(std::size(path)) );
@@ -660,10 +580,10 @@ void CPropMacro::OnFileDropdown_Macro( HWND hwndDlg )
     FindClose(hFind);
 }
 
-void CPropMacro::CheckListPosition_Macro( HWND hwndDlg )
+void CPropMacro::CheckListPosition_Macro( cxx::WindowMessage::Handle hwndDlg )
 {
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
-	HWND hNum = ::GetDlgItem( hwndDlg, IDC_COMBO_MACROID );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_MACROLIST );
+	auto hNum = ::GetDlgItem( hwndDlg, IDC_COMBO_MACROID );
 	
 	//	現在のFocus取得
 	int current = ListView_GetNextItem( hListView, -1, LVNI_SELECTED);
@@ -718,23 +638,11 @@ void CPropMacro::CheckListPosition_Macro( HWND hwndDlg )
 	sItem.iItem = current;
 	sItem.mask = LVIF_TEXT;
 	sItem.iSubItem = 4;
-	WCHAR szText[8];
+	WCHAR szText[8]{};
 	sItem.pszText = szText;
 	sItem.cchTextMax = int(std::size(szText));
-	ListView_GetItem( hListView, &sItem );
-	int i;
-	int nLen;
-	nLen = ::lstrlen(szText);
-	::CheckDlgButton( hwndDlg, IDC_CHECK_MacroOnOpened, false );
-	::CheckDlgButton( hwndDlg, IDC_CHECK_MacroOnTypeChanged, false );
-	::CheckDlgButton( hwndDlg, IDC_CHECK_MacroOnSave, false );
-	for( i = 0; i < nLen; i++)
-	{
-		if( szText[i] == L'O' )
-			::CheckDlgButton( hwndDlg, IDC_CHECK_MacroOnOpened, true );
-		if( szText[i] == L'T' )
-			::CheckDlgButton( hwndDlg, IDC_CHECK_MacroOnTypeChanged, true );
-		if( szText[i] == L'S' )
-			::CheckDlgButton( hwndDlg, IDC_CHECK_MacroOnSave, true );
-	}
+	const std::wstring_view flags = ListView_GetItem(hListView, &sItem) ? szText : L"";
+	::CheckDlgButton(hwndDlg, IDC_CHECK_MacroOnOpened, flags.find(L'O') != std::wstring_view::npos);
+	::CheckDlgButton(hwndDlg, IDC_CHECK_MacroOnTypeChanged, flags.find(L'T') != std::wstring_view::npos);
+	::CheckDlgButton(hwndDlg, IDC_CHECK_MacroOnSave, flags.find(L'S') != std::wstring_view::npos);
 }

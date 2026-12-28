@@ -6,7 +6,9 @@
 #include "workbench/viewcontainer/IViewContainerPageProjection.h"
 #include "workbench/viewcontainer/ViewContainerPageRegistry.h"
 #include "workbench/viewcontainer/ViewPaneLayout.h"
+#include "cxx/WindowMessage.hpp"
 #include <functional>
+#include <utility>
 
 namespace workbench::viewcontainer {
 
@@ -16,7 +18,12 @@ namespace workbench::viewcontainer {
 class ISenpViewBody {
 public:
 	virtual ~ISenpViewBody() = default;
-	[[nodiscard]] virtual HWND Window() const noexcept = 0;
+	[[nodiscard]] virtual cxx::WindowMessage::Handle Window() const noexcept = 0;
+	[[nodiscard]] bool MountedIn(cxx::WindowMessage::Handle parent) const noexcept
+	{
+		const auto window = Window();
+		return ::IsWindow(window) && parent && ::GetParent(window) == parent;
+	}
 	virtual void Layout(const RECT& bounds, unsigned int dpi) noexcept = 0;
 	virtual void SetVisible(bool visible) noexcept = 0;
 	virtual void SetPalette(const theme::ThemePalette& palette, layout::EViewContainerLocation location) noexcept = 0;
@@ -46,28 +53,76 @@ private:
 	[[nodiscard]]
 	friend bool operator==(const SenpViewTitleAction&, const SenpViewTitleAction&) = default;
 };
-struct SenpViewBodyHost final {
-	HWND parent{};
-	//! Report focus and pointer entry/exit from any descendant after its native
-	//! state changes. The projection coalesces this into one posted UI update.
-	//! The body must discard this callback on Close; it never outlives the body.
-	std::function<void()> interactionChanged;
-	//! Report a fatal native-body failure. The native callback must not throw
-	//! or destroy the calling body; it marks the publication cohort unusable.
-	//! Discard on Close together with interactionChanged.
-	std::function<void()> projectionFailed;
+//! A body borrows its parent and owns the notifications until its first
+//! terminal transition. Reentrant interaction can release the body.
+class SenpViewBodyHost final {
+public:
+	SenpViewBodyHost() = default;
+	SenpViewBodyHost(cxx::WindowMessage::Handle parent, std::function<void()> changed,
+		std::function<void()> failed = {}) noexcept
+		: m_parent(parent), m_interactionChanged(std::move(changed)), m_projectionFailed(std::move(failed)) {}
+	SenpViewBodyHost(SenpViewBodyHost&&) noexcept = default;
+	SenpViewBodyHost& operator=(SenpViewBodyHost&&) noexcept = default;
+	[[nodiscard]] cxx::WindowMessage::Handle Parent() const noexcept { return m_parent; }
+	//! Report focus and pointer entry/exit after a descendant changes state.
+	//! The projection coalesces these into a single posted UI update.
+	void NotifyInteraction() const { if (const auto notify = m_interactionChanged) notify(); }
+	//! Stop interactions before teardown. A failure may report once after
+	//! cleanup. The callback must not throw or destroy the calling body.
+	[[nodiscard]] std::function<void()> DetachNotifications() noexcept {
+		auto report = std::exchange(m_projectionFailed, {});
+		m_interactionChanged = {};
+		return report;
+	}
+private:
+	cxx::WindowMessage::Handle m_parent{};
+	std::function<void()> m_interactionChanged;
+	std::function<void()> m_projectionFailed;
 };
 using SenpViewBodyFactory = std::function<std::unique_ptr<ISenpViewBody>(SenpViewBodyHost host)>;
-struct SenpNativeViewDefinition final {
+class SenpNativeViewDefinition final {
+public:
+	SenpNativeViewDefinition(layout::WorkbenchViewDescriptor view, SenpViewBodyFactory factory,
+		std::vector<SenpViewTitleAction> titleActions = {}, bool collapsed = false,
+		int preferred = 180, int minimum = kViewPaneMinimumBodyDip) noexcept
+		: descriptor(std::move(view)), createBody(std::move(factory)), actions(std::move(titleActions)),
+		  initiallyCollapsed(collapsed), preferredBodyDip(preferred), minimumBodyDip(minimum) {}
+	[[nodiscard]] const auto& Descriptor() const noexcept { return descriptor; }
+private:
+	friend class CSenpViewContainers;
 	layout::WorkbenchViewDescriptor descriptor;
 	SenpViewBodyFactory createBody;
 	std::vector<SenpViewTitleAction> actions;
-	bool initiallyCollapsed{};
-	int preferredBodyDip{ 180 };
-	int minimumBodyDip{ kViewPaneMinimumBodyDip };
+	bool initiallyCollapsed;
+	int preferredBodyDip;
+	int minimumBodyDip;
 };
-struct SenpViewContainerOptions final {
-	HWND parkingParent{};
+
+//! Borrowed staging window for inactive views. Never use a stale parent to
+//! create or detach a pane after the host has been torn down.
+class SenpParkingParent final {
+public:
+	SenpParkingParent() = default;
+	explicit SenpParkingParent(cxx::WindowMessage::Handle window) noexcept : m_window(window) {}
+	[[nodiscard]] cxx::WindowMessage::Handle Window() const noexcept {
+		return ::IsWindow(m_window) ? m_window : nullptr;
+	}
+private:
+	cxx::WindowMessage::Handle m_window{};
+};
+
+class SenpViewContainerOptions final {
+public:
+	SenpViewContainerOptions(cxx::WindowMessage::Handle parent, layout::WorkbenchContributionOwner contribution,
+		std::vector<layout::WorkbenchViewContainerDescriptor> destinations, std::vector<SenpNativeViewDefinition> definitions,
+		std::function<bool(std::string_view)> focus, std::function<bool(std::string_view, std::string_view)> command) noexcept
+		: parkingParent(parent), owner(std::move(contribution)), containers(std::move(destinations)),
+		  views(std::move(definitions)), requestFocus(std::move(focus)), execute(std::move(command)) {}
+	[[nodiscard]] const auto& Containers() const noexcept { return containers; }
+	[[nodiscard]] const auto& Views() const noexcept { return views; }
+private:
+	friend class CSenpViewContainers;
+	SenpParkingParent parkingParent;
 	layout::WorkbenchContributionOwner owner;
 	std::vector<layout::WorkbenchViewContainerDescriptor> containers;
 	std::vector<SenpNativeViewDefinition> views;
@@ -81,14 +136,14 @@ enum class ESenpViewProjectionStatus : std::uint8_t {
 	Applied, Invalid, Unsupported, Conflict, Failed, Stopped,
 };
 struct SenpViewPaneSnapshot final {
-	std::string viewId;
-	std::string containerId;
-	HWND pane{};
-	HWND header{};
-	HWND body{};
-	bool collapsed{};
-	bool visible{};
-	int preferredBodyDip{};
+	const std::string viewId;
+	const std::string containerId;
+	const cxx::WindowMessage::Handle pane{};
+	const cxx::WindowMessage::Handle header{};
+	const cxx::WindowMessage::Handle body{};
+	const bool collapsed{};
+	const bool visible{};
+	const int preferredBodyDip{};
 };
 
 //! UI-thread-owned native View cohort for one contribution generation. Views

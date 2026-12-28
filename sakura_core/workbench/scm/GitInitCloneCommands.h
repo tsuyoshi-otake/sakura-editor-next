@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -95,10 +96,11 @@ using ScmTextResolver = std::function<std::wstring(EScmTextKey, std::wstring_vie
 //! display name and the filesystem path upstream reads from
 //! `WorkspaceFolder.name` / `WorkspaceFolder.uri.fsPath`.
 struct GitInitWorkspaceFolder final {
-	std::wstring name;
-	std::wstring path;
+	const std::wstring name;
+	const std::wstring path;
 
-	[[nodiscard]] bool operator==(const GitInitWorkspaceFolder&) const = default;
+	[[nodiscard]]
+	friend bool operator==(const GitInitWorkspaceFolder&, const GitInitWorkspaceFolder&) = default;
 };
 
 //! One selectable row in the "which folder" picker `git.init` shows when more
@@ -107,12 +109,16 @@ struct GitInitWorkspaceFolder final {
 //! `{ label, description, folder }` / trailing `{ label: 'Choose Folder...' }`
 //! item shapes from `extensions/git/src/commands.ts`'s `init` command.
 struct GitInitFolderPickItem final {
-	std::wstring label;
-	std::wstring description;
+	const std::wstring label;
+	const std::wstring description;
 	//! Empty for the trailing "Choose Folder..." row, which names no folder.
-	std::wstring path;
+	const std::wstring path;
 
-	[[nodiscard]] bool operator==(const GitInitFolderPickItem&) const = default;
+	[[nodiscard]] bool operator==(const GitInitFolderPickItem& other) const
+	{
+		return label == other.label && description == other.description
+			&& path == other.path;
+	}
 };
 
 //! Presents the folder-pick list built by `BuildGitInitFolderPickItems` and
@@ -171,37 +177,42 @@ enum class EGitInitPostAction : std::uint8_t {
 };
 
 struct GitInitCommandResult final {
-	EGitInitCommandStatus status{ EGitInitCommandStatus::Failed };
+	const EGitInitCommandStatus status{ EGitInitCommandStatus::Failed };
 	//! The initialized repository's absolute path. Empty unless `status ==
 	//! Succeeded`.
-	std::wstring repositoryPath;
-	EGitInitPostAction postAction{ EGitInitPostAction::OfferToOpen };
+	const std::wstring repositoryPath;
+	const EGitInitPostAction postAction{ EGitInitPostAction::OfferToOpen };
 	//! Populated for every non-`Succeeded` status: the failure text on
 	//! `Failed`, and the reason the command stopped on `Cancelled`.
-	std::wstring message;
+	const std::wstring message;
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitInitCommandStatus::Succeeded; }
-	[[nodiscard]] bool operator==(const GitInitCommandResult&) const = default;
+	[[nodiscard]] bool operator==(const GitInitCommandResult& other) const
+	{
+		return status == other.status && postAction == other.postAction
+			&& repositoryPath == other.repositoryPath && message == other.message;
+	}
 };
 
 /*!
 	@brief Everything `git.init` needs, injected. Deliberately HWND-free.
 */
+//! Capture the workspace and its handlers together before opening a modal dialog.
 struct GitInitCommandContext final {
 	//! Every currently open workspace folder, in upstream's
 	//! `workspace.workspaceFolders` order. Empty for the Empty workbench state.
-	std::vector<GitInitWorkspaceFolder> openFolders;
+	const std::vector<GitInitWorkspaceFolder> openFolders;
 	//! The user's home directory, for the guard in
 	//! `IsGitInitHomeDirectoryGuardTriggered`. Upstream reads `os.homedir()`.
-	std::wstring homeDirectory;
+	const std::wstring homeDirectory;
 
-	GitInitCommandInvoker run;
-	GitInitFolderPickPresenter folderPick;
-	GitFolderBrowser browseForFolder;
-	GitPromptPresenter confirm;
-	GitMessagePresenter message;
+	const GitInitCommandInvoker run;
+	const GitInitFolderPickPresenter folderPick;
+	const GitFolderBrowser browseForFolder;
+	const GitPromptPresenter confirm;
+	const GitMessagePresenter message;
 	//! Optional presentation resolver. Empty keeps the model's English fallback.
-	ScmTextResolver text;
+	const ScmTextResolver text;
 };
 
 //! Upstream's `Choose Folder...` row is always appended after the real
@@ -319,48 +330,59 @@ enum class EGitCloneCommandStatus : std::uint8_t {
 //! upstream setting at its documented default rather than reading
 //! configuration that cannot yet be read — see `CLAUDE.md`'s "Divergences".
 struct GitCloneOptions final {
-	bool recurseSubmodules{ false };
+	const bool recurseSubmodules{ false };
 
-	[[nodiscard]] bool operator==(const GitCloneOptions&) const = default;
+	[[nodiscard]] bool operator==(const GitCloneOptions& other) const
+	{
+		return recurseSubmodules == other.recurseSubmodules;
+	}
 };
 
 //! The resolved inputs to a clone, produced by `RunGitClonePrepare` and
 //! consumed by `RunGitCloneExecute`. A value here means every prompt the
 //! upstream flow shows has already been answered.
 struct GitCloneRequest final {
-	std::wstring url;
+	const std::wstring url;
 	//! The full destination directory the repository will be cloned into —
 	//! upstream's `parentPath` joined with `DeriveGitCloneFolderName(url)`.
-	std::wstring destinationPath;
+	const std::wstring destinationPath;
 
-	[[nodiscard]] bool operator==(const GitCloneRequest&) const = default;
+	[[nodiscard]] bool operator==(const GitCloneRequest& other) const
+	{
+		return url == other.url && destinationPath == other.destinationPath;
+	}
 };
 
 struct GitCloneCommandResult final {
-	EGitCloneCommandStatus status{ EGitCloneCommandStatus::Failed };
-	std::wstring repositoryPath;
+	const EGitCloneCommandStatus status{ EGitCloneCommandStatus::Failed };
+	const std::wstring repositoryPath;
 	//! Populated for every non-`Succeeded` status.
-	std::wstring message;
+	const std::wstring message;
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitCloneCommandStatus::Succeeded; }
-	[[nodiscard]] bool operator==(const GitCloneCommandResult&) const = default;
+	[[nodiscard]] bool operator==(const GitCloneCommandResult& other) const
+	{
+		return status == other.status && repositoryPath == other.repositoryPath
+			&& message == other.message;
+	}
 };
 
 /*!
 	@brief Everything `git.clone`'s prepare phase needs, injected. HWND-free.
 */
+//! Keep the destination policy and presenters fixed across the two modal prompts.
 struct GitCloneCommandContext final {
 	//! The user's home directory, passed as `browseForParentDirectory`'s
 	//! starting directory — the same role `GitInitCommandContext::
 	//! homeDirectory` plays for `git.init`'s folder browser.
-	std::wstring homeDirectory;
+	const std::wstring homeDirectory;
 
-	GitCloneUrlPresenter promptForUrl;
-	GitFolderBrowser browseForParentDirectory;
-	GitPathExistsPredicate pathState;
-	GitPromptPresenter confirm;
-	GitMessagePresenter message;
-	ScmTextResolver text;
+	const GitCloneUrlPresenter promptForUrl;
+	const GitFolderBrowser browseForParentDirectory;
+	const GitPathExistsPredicate pathState;
+	const GitPromptPresenter confirm;
+	const GitMessagePresenter message;
+	const ScmTextResolver text;
 };
 
 //! Upstream's `getRepositoryName` (`extensions/git-base/src/remoteSource.ts` /
@@ -468,20 +490,38 @@ enum class EGitScmWelcomeActionKind : std::uint8_t {
 //! exact id and JSON arguments accepted by `CommandCallback`; guide actions
 //! have no command id or arguments and are handled by the native presenter.
 struct GitScmWelcomeAction final {
-	std::wstring label;
-	std::string command;
-	std::string argumentsJson;
-	EGitScmWelcomeActionKind kind{ EGitScmWelcomeActionKind::Command };
+	const std::wstring label;
+	const std::string command;
+	const std::string argumentsJson;
+	const EGitScmWelcomeActionKind kind{ EGitScmWelcomeActionKind::Command };
 
-	[[nodiscard]] bool operator==(const GitScmWelcomeAction&) const = default;
+	[[nodiscard]] bool operator==(const GitScmWelcomeAction& other) const
+	{
+		return kind == other.kind && command == other.command
+			&& argumentsJson == other.argumentsJson && label == other.label;
+	}
 };
 
-struct GitScmWelcomeModel final {
-	EGitScmWelcomeContent content{ EGitScmWelcomeContent::None };
-	std::wstring message;
-	std::vector<GitScmWelcomeAction> actions;
+//! Replace the message and all of its actions as one presentation. A failure
+//! while resolving localized strings must leave the previous actions intact.
+class GitScmWelcomeModel final {
+public:
+	GitScmWelcomeModel() = default;
+	GitScmWelcomeModel(EGitScmWelcomeContent content, std::wstring message, std::vector<GitScmWelcomeAction> actions)
+		: m_content(content), m_message(std::move(message)), m_actions(std::move(actions)) {}
 
-	[[nodiscard]] bool operator==(const GitScmWelcomeModel&) const = default;
+	[[nodiscard]] EGitScmWelcomeContent Content() const noexcept { return m_content; }
+	[[nodiscard]] const std::wstring& Message() const noexcept { return m_message; }
+	[[nodiscard]] const std::vector<GitScmWelcomeAction>& Actions() const noexcept { return m_actions; }
+	[[nodiscard]] bool operator==(const GitScmWelcomeModel& other) const
+	{
+		return m_content == other.m_content && m_message == other.m_message && m_actions == other.m_actions;
+	}
+
+private:
+	EGitScmWelcomeContent m_content{ EGitScmWelcomeContent::None };
+	std::wstring m_message;
+	std::vector<GitScmWelcomeAction> m_actions;
 };
 
 //!

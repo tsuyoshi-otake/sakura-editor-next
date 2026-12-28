@@ -35,9 +35,9 @@ enum class EFrameFaultStatus : std::uint8_t {
 };
 
 struct FrameFaultResult final {
-	EFrameFaultStatus status = EFrameFaultStatus::Invalid;
-	EFrameFaultState state = EFrameFaultState::Failed;
-	std::uint64_t deviceEpoch = 1;
+	const EFrameFaultStatus status = EFrameFaultStatus::Invalid;
+	const EFrameFaultState state = EFrameFaultState::Failed;
+	const std::uint64_t deviceEpoch = 1;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -47,13 +47,13 @@ struct FrameFaultResult final {
 };
 
 struct FrameFaultSnapshot final {
-	EFrameFaultState state = EFrameFaultState::Ready;
-	std::uint64_t deviceEpoch = 1;
-	std::uint64_t injectedFailures = 0;
-	std::uint64_t recoveries = 0;
-	std::uint64_t softwareFallbacks = 0;
-	EFrameFaultBoundary lastBoundary = EFrameFaultBoundary::Present;
-	long lastFailureCode = 0;
+	const EFrameFaultState state = EFrameFaultState::Ready;
+	const std::uint64_t deviceEpoch = 1;
+	const std::uint64_t injectedFailures = 0;
+	const std::uint64_t recoveries = 0;
+	const std::uint64_t softwareFallbacks = 0;
+	const EFrameFaultBoundary lastBoundary = EFrameFaultBoundary::Present;
+	const long lastFailureCode = 0;
 };
 
 //! Deterministic owner-thread fault transition model for C8 harnesses.
@@ -70,10 +70,16 @@ public:
 	[[nodiscard]] FrameFaultResult Recover(
 		bool hardwareAvailable, bool warpAvailable) noexcept;
 	[[nodiscard]] FrameFaultResult Close() noexcept;
-	[[nodiscard]] FrameFaultSnapshot Snapshot() const noexcept { return m_snapshot; }
+	[[nodiscard]] FrameFaultSnapshot Snapshot() const noexcept;
 
 private:
-	FrameFaultSnapshot m_snapshot;
+	EFrameFaultState m_state = EFrameFaultState::Ready;
+	std::uint64_t m_deviceEpoch = 1;
+	std::uint64_t m_injectedFailures = 0;
+	std::uint64_t m_recoveries = 0;
+	std::uint64_t m_softwareFallbacks = 0;
+	EFrameFaultBoundary m_lastBoundary = EFrameFaultBoundary::Present;
+	long m_lastFailureCode = 0;
 };
 
 } // namespace workbench::rendering

@@ -85,15 +85,13 @@ OutlineToolLifecycle AdvanceOutlineToolLifecycle(
 	return current;
 }
 
-OutlineToolLayout NormalizeOutlineToolLayout( const RECT& contentRect, unsigned int dpi ) noexcept
+OutlineToolLayout::OutlineToolLayout( const RECT& contentRect, unsigned int dpi ) noexcept
+	: m_dpi(dpi == 0 ? kDefaultDpi : dpi)
 {
-	OutlineToolLayout layout;
-	layout.bounds.left = std::max<LONG>( 0, contentRect.left );
-	layout.bounds.top = std::max<LONG>( 0, contentRect.top );
-	layout.bounds.right = std::max( layout.bounds.left, contentRect.right );
-	layout.bounds.bottom = std::max( layout.bounds.top, contentRect.bottom );
-	layout.dpi = dpi == 0 ? 96 : dpi;
-	return layout;
+	m_bounds.left = (std::max<LONG>)(0, contentRect.left);
+	m_bounds.top = (std::max<LONG>)(0, contentRect.top);
+	m_bounds.right = (std::max)(m_bounds.left, contentRect.right);
+	m_bounds.bottom = (std::max)(m_bounds.top, contentRect.bottom);
 }
 
 bool ShouldShowOutlineDialog( OutlineToolLifecycle lifecycle ) noexcept
@@ -111,15 +109,12 @@ bool ShouldRelayoutOutlineAfterReload(
 
 COLORREF OutlineBackgroundColor( const theme::ThemePalette& palette ) noexcept
 {
-	return palette.sideBar.ToColorRef();
+	return palette.Color(theme::ColorRole::SideBar).ToColorRef();
 }
 
 COutlineWorkbenchTool::COutlineWorkbenchTool( CDlgFuncList& dialog ) noexcept
-	: m_dialog(&dialog)
+	: m_dialog(dialog)
 {
-	m_dialog->SetWorkbenchNativeSurfaceSubmitter([this]( HDC dc, const RECT& rect ) noexcept {
-		(void)SubmitNativeSurface( dc, rect );
-	});
 }
 
 COutlineWorkbenchTool::~COutlineWorkbenchTool()
@@ -127,24 +122,23 @@ COutlineWorkbenchTool::~COutlineWorkbenchTool()
 	Close();
 }
 
-bool COutlineWorkbenchTool::Create( HWND parent )
+bool COutlineWorkbenchTool::Create( cxx::WindowMessage::Handle parent )
 {
-	if( m_dialog == nullptr || parent == nullptr || m_lifecycle == OutlineToolLifecycle::Closed ) return false;
-	if( m_lifecycle != OutlineToolLifecycle::Idle ) return parent == m_parent;
-
-	m_parent = parent;
-	m_dialog->SetWorkbenchParent( parent );
-	m_dialog->SetWorkbenchMode( true );
-	m_lifecycle = AdvanceOutlineToolLifecycle( m_lifecycle, OutlineToolEvent::Create );
+	if( m_lifecycle == OutlineToolLifecycle::Closed ) return false;
+	if( m_lifecycle != OutlineToolLifecycle::Idle ) return m_dialog.HasWorkbenchHost(parent);
+	if( !m_dialog.AttachWorkbenchHost(parent, [this]( HDC dc, const RECT& rect ) noexcept {
+		(void)SubmitNativeSurface(dc, rect);
+	}) ) return false;
+	m_lifecycle = AdvanceOutlineToolLifecycle(m_lifecycle, OutlineToolEvent::Create);
 	return true;
 }
 
 void COutlineWorkbenchTool::Layout( const RECT& contentRect, unsigned int dpi )
 {
 	if( m_lifecycle == OutlineToolLifecycle::Closed ) return;
-	m_layout = NormalizeOutlineToolLayout( contentRect, dpi );
-	if( m_font.Dpi() != m_layout.dpi ){
-		(void)m_font.Recreate( theme::ThemeFontKind::Chrome, m_layout.dpi );
+	m_layout = OutlineToolLayout(contentRect, dpi);
+	if( m_font.Dpi() != m_layout.Dpi() ){
+		(void)m_font.Recreate( theme::ThemeFontKind::Chrome, m_layout.Dpi() );
 		RecreateSymbolImages();
 		m_appearanceDirty = true;
 	}
@@ -156,14 +150,10 @@ void COutlineWorkbenchTool::Activate()
 	if( m_lifecycle == OutlineToolLifecycle::Idle || m_lifecycle == OutlineToolLifecycle::Closed ) return;
 	m_lifecycle = AdvanceOutlineToolLifecycle( m_lifecycle, OutlineToolEvent::Activate );
 	ApplyLayout();
-	const auto window = GetDialogWindow();
+	const auto window = GetHwnd();
 	if( window == nullptr ) return;
-	HWND focusTarget = ::GetNextDlgTabItem( window, nullptr, FALSE );
-	if( focusTarget != nullptr
-		&& (!::IsWindowVisible(focusTarget) || !::IsWindowEnabled(focusTarget)) ) {
-		focusTarget = nullptr;
-	}
-	::SetFocus( focusTarget != nullptr ? focusTarget : window );
+	const auto first = ::GetNextDlgTabItem(window, nullptr, FALSE);
+	::SetFocus(first && ::IsWindowVisible(first) && ::IsWindowEnabled(first) ? first : window);
 }
 
 void COutlineWorkbenchTool::Deactivate()
@@ -175,7 +165,7 @@ void COutlineWorkbenchTool::Deactivate()
 bool COutlineWorkbenchTool::PreTranslateMessage( MSG& message )
 {
 	if( m_lifecycle != OutlineToolLifecycle::Active ) return false;
-	const auto window = GetDialogWindow();
+	const auto window = GetHwnd();
 	if( window == nullptr || (message.hwnd != window && !::IsChild(window, message.hwnd)) ) return false;
 	return ::IsDialogMessageW( window, &message ) != FALSE;
 }
@@ -183,35 +173,23 @@ bool COutlineWorkbenchTool::PreTranslateMessage( MSG& message )
 void COutlineWorkbenchTool::Close()
 {
 	if( m_lifecycle == OutlineToolLifecycle::Closed ) return;
-	if( m_dialog != nullptr ) m_dialog->SetWorkbenchNativeSurfaceSubmitter({});
+	const bool attached = m_lifecycle != OutlineToolLifecycle::Idle;
+	// Destruction can synchronously reenter the owner. Close the gate first.
+	m_lifecycle = AdvanceOutlineToolLifecycle(m_lifecycle, OutlineToolEvent::Close);
+	if( attached ) m_dialog.DetachWorkbenchHost();
 	(void)m_nativeSurface.Close();
-	const auto window = GetDialogWindow();
-	if( m_dialog != nullptr ) {
-		// Stop the snapshot worker while the dialog still owns its result gate.
-		// Close joins before the HWND is destroyed, so no worker can post into a
-		// reclaimed dialog or outlive this tool.
-		m_dialog->StopWorkbenchOutlineWorker();
-	}
-	if( window != nullptr ) ::DestroyWindow( window );
-	if( m_dialog != nullptr ) {
-		m_dialog->SetWorkbenchMode( false );
-		m_dialog->SetWorkbenchParent( nullptr );
-	}
-	m_parent = nullptr;
-	m_appliedWindow = nullptr;
-	m_appearanceWindow = nullptr;
-	m_hasAppliedLayout = false;
+	m_projectedChild = nullptr;
+	m_appliedLayout.reset();
 	if( m_symbolImages != nullptr ){
 		::ImageList_Destroy( m_symbolImages );
 		m_symbolImages = nullptr;
 	}
-	m_lifecycle = AdvanceOutlineToolLifecycle( m_lifecycle, OutlineToolEvent::Close );
 }
 
 void COutlineWorkbenchTool::SetVisible( bool visible ) noexcept
 {
 	m_visible = visible;
-	const auto window = GetDialogWindow();
+	const auto window = GetHwnd();
 	if( window != nullptr && (::IsWindowVisible(window) != FALSE) != visible ) {
 		::ShowWindow(window, visible ? SW_SHOWNA : SW_HIDE);
 	}
@@ -251,7 +229,7 @@ void COutlineWorkbenchTool::SetPalette( const theme::ThemePalette& palette )
 	if( m_palette == palette ){
 		// The frame reapplies the native child theme before projecting its
 		// palette, even when the selected workbench theme did not change.
-		if( GetDialogWindow() != nullptr ) m_dialog->SyncColor();
+		if( GetHwnd() != nullptr ) m_dialog.SyncColor();
 		return;
 	}
 	m_palette = palette;
@@ -260,37 +238,27 @@ void COutlineWorkbenchTool::SetPalette( const theme::ThemePalette& palette )
 	ApplyAppearance();
 }
 
-bool COutlineWorkbenchTool::Reparent( HWND parent ) noexcept
-{
-	if( m_dialog == nullptr || parent == nullptr || m_lifecycle == OutlineToolLifecycle::Closed ) return false;
-	if( m_parent == parent ) return true;
-	m_parent = parent;
-	m_dialog->SetWorkbenchParent( parent );
-	// The dialog is created lazily by the existing Command_FUNCLIST path.  When it does
-	// not exist yet, updating the recorded workbench parent is the whole operation.
-	if( const auto window = GetDialogWindow(); window != nullptr ){
-		if( ::SetParent( window, parent ) == nullptr ) return false;
-		m_hasAppliedLayout = false;
-		ApplyLayout();
-	}
-	return true;
-}
-
 void COutlineWorkbenchTool::ApplyLayout() noexcept
 {
-	const auto window = GetDialogWindow();
-	if( window == nullptr ) return;
-	const LONG width = m_layout.bounds.right - m_layout.bounds.left;
-	const LONG height = m_layout.bounds.bottom - m_layout.bounds.top;
-	if( !m_hasAppliedLayout || m_appliedWindow != window || !(m_appliedLayout == m_layout) ){
-		::SetWindowPos( window, nullptr, m_layout.bounds.left, m_layout.bounds.top, width, height,
-			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER
-			| SWP_NOCOPYBITS | SWP_NOREDRAW );
-		m_appliedWindow = window;
-		m_appliedLayout = m_layout;
-		m_hasAppliedLayout = true;
+	const auto window = GetHwnd();
+	if( !window ) return;
+	if( m_projectedChild != window ) {
+		m_projectedChild = window;
+		m_appliedLayout.reset();
+		m_appearanceDirty = true;
 	}
-	if( m_appearanceDirty || m_appearanceWindow != window ) ApplyAppearance();
+	if( m_appliedLayout != m_layout ) {
+		const auto requested = m_layout;
+		const auto& bounds = requested.Bounds();
+		if( ::SetWindowPos(window, nullptr, bounds.left, bounds.top,
+			bounds.right - bounds.left, bounds.bottom - bounds.top,
+			SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW) ) {
+			if( window != GetHwnd() || requested != m_layout ) return;
+			m_appliedLayout = requested;
+		}
+	}
+	if( m_appearanceDirty ) ApplyAppearance();
+	if( window != GetHwnd() ) return;
 	// SHOW_RELOAD creates the child with SW_HIDE while the right panel is already
 	// visible.  The outline must become visible on this layout pass without making
 	// the panel active; Activate() remains the only focus-changing path.
@@ -302,24 +270,22 @@ void COutlineWorkbenchTool::ApplyLayout() noexcept
 
 void COutlineWorkbenchTool::ApplyAppearance() noexcept
 {
-	if( m_dialog == nullptr || GetDialogWindow() == nullptr ) return;
-	const auto window = GetDialogWindow();
-	if( !m_appearanceDirty && m_appearanceWindow == window ) return;
-	const unsigned int dpi = m_layout.dpi == 0 ? kDefaultDpi : m_layout.dpi;
+	const auto window = GetHwnd();
+	if( !window || (!m_appearanceDirty && m_projectedChild == window) ) return;
+	const auto dpi = m_layout.Dpi();
 	if( m_font.Get() == nullptr ) (void)m_font.Recreate( theme::ThemeFontKind::Chrome, dpi );
 	if( m_symbolImages == nullptr ) RecreateSymbolImages();
-	const COLORREF selection = BlendColor( m_palette.raised.ToColorRef(), m_palette.border.ToColorRef() );
-	m_dialog->SetWorkbenchAppearance(
-		m_palette.primaryText.ToColorRef(),
+	const COLORREF selection = BlendColor( m_palette.Color(theme::ColorRole::Raised).ToColorRef(), m_palette.Color(theme::ColorRole::Border).ToColorRef() );
+	m_dialog.SetWorkbenchAppearance(
+		m_palette.Color(theme::ColorRole::PrimaryText).ToColorRef(),
 		OutlineBackgroundColor(m_palette),
-		m_palette.raised.ToColorRef(),
+		m_palette.Color(theme::ColorRole::Raised).ToColorRef(),
 		selection,
-		m_palette.highlightText.ToColorRef(),
+		m_palette.Color(theme::ColorRole::HighlightText).ToColorRef(),
 		m_font.Get(),
 		ScaleDip(kOutlineRowHeightDip, dpi),
 		m_symbolImages );
-	m_appearanceWindow = window;
-	m_appearanceDirty = false;
+	if( window == GetHwnd() ) m_appearanceDirty = false;
 }
 
 void COutlineWorkbenchTool::RecreateSymbolImages() noexcept
@@ -329,7 +295,7 @@ void COutlineWorkbenchTool::RecreateSymbolImages() noexcept
 		::ImageList_Destroy( m_symbolImages );
 		m_symbolImages = nullptr;
 	}
-	const int size = (std::max)(8, ScaleDip(kSymbolImageSizeDip, m_layout.dpi));
+	const int size = (std::max)(8, ScaleDip(kSymbolImageSizeDip, m_layout.Dpi()));
 	const int imageCount = CDlgFuncList::WorkbenchSymbolImageCount();
 	HIMAGELIST images = ::ImageList_Create( size, size, ILC_COLOR24, imageCount, imageCount );
 	if( images == nullptr ) return;
@@ -358,7 +324,7 @@ void COutlineWorkbenchTool::RecreateSymbolImages() noexcept
 		clearBitmap();
 		DrawCodiconGlyph(
 			colorDc, size, CDlgFuncList::WorkbenchSymbolCodiconName(imageIndex),
-			m_palette.secondaryText.ToColorRef() );
+			m_palette.Color(theme::ColorRole::SecondaryText).ToColorRef() );
 		(void)::ImageList_Add(images, colorBitmap, nullptr);
 	}
 
@@ -369,11 +335,11 @@ void COutlineWorkbenchTool::RecreateSymbolImages() noexcept
 	m_symbolImages = images;
 }
 
-HWND COutlineWorkbenchTool::GetDialogWindow() const noexcept
+cxx::WindowMessage::Handle COutlineWorkbenchTool::GetHwnd() const noexcept
 {
-	if( m_dialog == nullptr ) return nullptr;
-	const HWND window = m_dialog->GetHwnd();
-	return window != nullptr && ::IsWindow(window) ? window : nullptr;
+	if( !ShouldShowOutlineDialog(m_lifecycle) ) return nullptr;
+	const auto window = m_dialog.GetHwnd();
+	return window && m_dialog.HasWorkbenchHost(::GetParent(window)) ? window : nullptr;
 }
 
 } // namespace workbench::outline

@@ -23,8 +23,8 @@ namespace {
 platform::uri::Uri Uri(std::wstring_view text)
 {
 	const auto parsed = platform::uri::Uri::Parse(text);
-	EXPECT_TRUE(parsed.value.has_value());
-	return *parsed.value;
+	EXPECT_TRUE(parsed.Value().has_value());
+	return *parsed.Value();
 }
 
 MarkerRange Range(std::uint32_t startLine, std::uint32_t startColumn,
@@ -35,19 +35,13 @@ MarkerRange Range(std::uint32_t startLine, std::uint32_t startColumn,
 
 ProblemMarker Marker(MarkerRange range, EMarkerSeverity severity, std::string message)
 {
-	ProblemMarker marker;
-	marker.range = range;
-	marker.severity = severity;
-	marker.message = std::move(message);
-	return marker;
+	return { range, severity, std::move(message) };
 }
 
 //! 1 リソース 1 コレクションのスナップショットを積むヘルパー。
 ProblemsSnapshot Snapshot(std::vector<ProblemResourceSnapshot> resources)
 {
-	ProblemsSnapshot snapshot;
-	snapshot.resources = std::move(resources);
-	return snapshot;
+	return { 0, false, 0, std::move(resources) };
 }
 
 ProblemResourceSnapshot Resource(std::wstring_view uri, std::vector<ProblemMarker> markers)
@@ -96,14 +90,14 @@ TEST(MarkerNavigationModel, BuildFiltersHintMarkersAndNonMatchingResources)
 		EMarkerSortOrder::Severity);
 	ASSERT_EQ(2u, all.size());
 	// resourceUri は `resource.toString()` の canonical 形 (%3A は復号される)。
-	EXPECT_EQ(L"file:///c:/src/a.cpp", all[0].resourceUri);
-	EXPECT_EQ(EMarkerSeverity::Error, all[0].severity);
-	EXPECT_EQ(EMarkerSeverity::Warning, all[1].severity);
+	EXPECT_EQ(L"file:///c:/src/a.cpp", all[0].ResourceUri());
+	EXPECT_EQ(EMarkerSeverity::Error, all[0].Severity());
+	EXPECT_EQ(EMarkerSeverity::Warning, all[1].Severity());
 
 	const auto onlyB = BuildMarkerNavigationMarkers(snapshot,
 		std::optional<std::wstring>(L"file:///c%3A/src/b.cpp"), EMarkerSortOrder::Severity);
 	ASSERT_EQ(1u, onlyB.size());
-	EXPECT_EQ(L"file:///c:/src/b.cpp", onlyB[0].resourceUri);
+	EXPECT_EQ(L"file:///c:/src/b.cpp", onlyB[0].ResourceUri());
 }
 
 TEST(MarkerNavigationModel, SeverityOrderIsResourceThenSeverityThenStart)
@@ -124,11 +118,11 @@ TEST(MarkerNavigationModel, SeverityOrderIsResourceThenSeverityThenStart)
 		EMarkerSortOrder::Severity);
 	// resource 先、a.cpp の Error が先頭。b.cpp 内は severity → start。
 	ASSERT_EQ(5u, markers.size());
-	EXPECT_EQ(L"a-err", markers[0].message);
-	EXPECT_EQ(L"err", markers[1].message);
-	EXPECT_EQ(L"warn", markers[2].message);
-	EXPECT_EQ(L"info-early", markers[3].message);
-	EXPECT_EQ(L"info-late", markers[4].message);
+	EXPECT_EQ(L"a-err", markers[0].Message());
+	EXPECT_EQ(L"err", markers[1].Message());
+	EXPECT_EQ(L"warn", markers[2].Message());
+	EXPECT_EQ(L"info-early", markers[3].Message());
+	EXPECT_EQ(L"info-late", markers[4].Message());
 }
 
 TEST(MarkerNavigationModel, PositionOrderIsResourceThenStartThenSeverity)
@@ -145,9 +139,9 @@ TEST(MarkerNavigationModel, PositionOrderIsResourceThenStartThenSeverity)
 		EMarkerSortOrder::Position);
 	// position 順では start が先、同点なら severity。
 	ASSERT_EQ(3u, markers.size());
-	EXPECT_EQ(L"err", markers[0].message);
-	EXPECT_EQ(L"info-early", markers[1].message);
-	EXPECT_EQ(L"warn", markers[2].message);
+	EXPECT_EQ(L"err", markers[0].Message());
+	EXPECT_EQ(L"info-early", markers[1].Message());
+	EXPECT_EQ(L"warn", markers[2].Message());
 }
 
 TEST(MarkerNavigationModel, MatchesFollowsUpstreamFilterRules)
@@ -187,7 +181,7 @@ TEST(MarkerNavigationModel, FirstMoveSelectsTheContainingMarker)
 	EXPECT_EQ(1u, selected->markerIndex);
 	EXPECT_EQ(2u, selected->ordinal);
 	EXPECT_EQ(3u, selected->total);
-	EXPECT_EQ(L"inside", model.MarkerAt(selected->markerIndex).message);
+	EXPECT_EQ(L"inside", model.MarkerAt(selected->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, FirstMoveBeforeMarkerSelectsItOrThePreviousOnBackward)
@@ -204,14 +198,14 @@ TEST(MarkerNavigationModel, FirstMoveBeforeMarkerSelectsItOrThePreviousOnBackwar
 		EMarkerSortOrder::Severity);
 	// position (2,0) は middle の手前: fwd はそのまま middle を選択する。
 	forward.Move(true, L"file:///c%3A/a.cpp", { 2, 0 }, kNoWords);
-	EXPECT_EQ(L"middle", forward.MarkerAt(forward.Selected()->markerIndex).message);
+	EXPECT_EQ(L"middle", forward.MarkerAt(forward.Selected()->markerIndex).Message());
 
 	CMarkerNavigationModel backward(std::nullopt,
 		BuildMarkerNavigationMarkers(snapshot, std::nullopt, EMarkerSortOrder::Severity),
 		EMarkerSortOrder::Severity);
 	// upstream `wentPast && !fwd` -> `_nextIdx -= 1`: 逆行は 1 つ前の first。
 	backward.Move(false, L"file:///c%3A/a.cpp", { 2, 0 }, kNoWords);
-	EXPECT_EQ(L"first", backward.MarkerAt(backward.Selected()->markerIndex).message);
+	EXPECT_EQ(L"first", backward.MarkerAt(backward.Selected()->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, FirstMovePastTheLastMarkerWrapsForwardAndSticksBackward)
@@ -227,13 +221,13 @@ TEST(MarkerNavigationModel, FirstMovePastTheLastMarkerWrapsForwardAndSticksBackw
 		EMarkerSortOrder::Severity);
 	// ファイル末尾を過ぎた: fwd は先頭へ巻き戻る。
 	forward.Move(true, L"file:///c%3A/a.cpp", { 9, 0 }, kNoWords);
-	EXPECT_EQ(L"first", forward.MarkerAt(forward.Selected()->markerIndex).message);
+	EXPECT_EQ(L"first", forward.MarkerAt(forward.Selected()->markerIndex).Message());
 
 	CMarkerNavigationModel backward(std::nullopt,
 		BuildMarkerNavigationMarkers(snapshot, std::nullopt, EMarkerSortOrder::Severity),
 		EMarkerSortOrder::Severity);
 	backward.Move(false, L"file:///c%3A/a.cpp", { 9, 0 }, kNoWords);
-	EXPECT_EQ(L"last", backward.MarkerAt(backward.Selected()->markerIndex).message);
+	EXPECT_EQ(L"last", backward.MarkerAt(backward.Selected()->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, FirstMoveInAResourceWithoutMarkersUsesInsertionIndex)
@@ -251,14 +245,14 @@ TEST(MarkerNavigationModel, FirstMoveInAResourceWithoutMarkersUsesInsertionIndex
 		EMarkerSortOrder::Severity);
 	// m.cpp はマーカー無し: fwd は挿入位置 (z.cpp の index) をそのまま選ぶ。
 	forward.Move(true, L"file:///c%3A/m.cpp", { 0, 0 }, kNoWords);
-	EXPECT_EQ(L"z", forward.MarkerAt(forward.Selected()->markerIndex).message);
+	EXPECT_EQ(L"z", forward.MarkerAt(forward.Selected()->markerIndex).Message());
 
 	CMarkerNavigationModel backward(std::nullopt,
 		BuildMarkerNavigationMarkers(snapshot, std::nullopt, EMarkerSortOrder::Severity),
 		EMarkerSortOrder::Severity);
 	// 逆行は挿入位置の 1 つ手前 (a.cpp)。
 	backward.Move(false, L"file:///c%3A/m.cpp", { 0, 0 }, kNoWords);
-	EXPECT_EQ(L"a", backward.MarkerAt(backward.Selected()->markerIndex).message);
+	EXPECT_EQ(L"a", backward.MarkerAt(backward.Selected()->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, SubsequentMovesAdvanceAndWrapAround)
@@ -274,14 +268,14 @@ TEST(MarkerNavigationModel, SubsequentMovesAdvanceAndWrapAround)
 		EMarkerSortOrder::Severity);
 
 	model.Move(true, L"file:///c%3A/a.cpp", { 0, 1 }, kNoWords);
-	EXPECT_EQ(L"first", model.MarkerAt(model.Selected()->markerIndex).message);
+	EXPECT_EQ(L"first", model.MarkerAt(model.Selected()->markerIndex).Message());
 	// _nextIdx が居る限り +1/-1 の周回だけをする。
 	model.Move(true, L"file:///c%3A/a.cpp", { 0, 1 }, kNoWords);
-	EXPECT_EQ(L"second", model.MarkerAt(model.Selected()->markerIndex).message);
+	EXPECT_EQ(L"second", model.MarkerAt(model.Selected()->markerIndex).Message());
 	model.Move(true, L"file:///c%3A/a.cpp", { 0, 1 }, kNoWords);
-	EXPECT_EQ(L"first", model.MarkerAt(model.Selected()->markerIndex).message);
+	EXPECT_EQ(L"first", model.MarkerAt(model.Selected()->markerIndex).Message());
 	model.Move(false, L"file:///c%3A/a.cpp", { 0, 1 }, kNoWords);
-	EXPECT_EQ(L"second", model.MarkerAt(model.Selected()->markerIndex).message);
+	EXPECT_EQ(L"second", model.MarkerAt(model.Selected()->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, EmptyRangeMarkerExpandsThroughTheWordProvider)
@@ -299,7 +293,7 @@ TEST(MarkerNavigationModel, EmptyRangeMarkerExpandsThroughTheWordProvider)
 	// upstream `model.getWordAtPosition`: 空レンジを単語へ拡げてから包含判定。
 	const CMarkerNavigationModel::WordAtPosition words =
 		[](MarkerNavigationPosition position) -> std::optional<std::pair<std::uint32_t, std::uint32_t>> {
-			if (position == MarkerNavigationPosition{ 1, 4 }) {
+			if (position.IsAt(1, 4)) {
 				return std::pair<std::uint32_t, std::uint32_t>{ 2, 7 };
 			}
 			return std::nullopt;
@@ -307,7 +301,7 @@ TEST(MarkerNavigationModel, EmptyRangeMarkerExpandsThroughTheWordProvider)
 	model.Move(true, L"file:///c%3A/a.cpp", { 1, 5 }, words);
 	const auto selected = model.Selected();
 	ASSERT_TRUE(selected.has_value());
-	EXPECT_EQ(L"empty", model.MarkerAt(selected->markerIndex).message);
+	EXPECT_EQ(L"empty", model.MarkerAt(selected->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, SetMarkersKeepsIndexWhenContentIsUnchanged)
@@ -327,6 +321,7 @@ TEST(MarkerNavigationModel, SetMarkersKeepsIndexWhenContentIsUnchanged)
 
 	// 同一内容の updateMarker では _nextIdx を保持する。
 	EXPECT_FALSE(model.SetMarkers(build()));
+	EXPECT_EQ(2u, model.MarkerCount());
 	EXPECT_EQ(1u, model.Selected()->markerIndex);
 
 	// 内容が変われば upstream と同じく -1 に戻る。
@@ -334,7 +329,23 @@ TEST(MarkerNavigationModel, SetMarkersKeepsIndexWhenContentIsUnchanged)
 	changed.push_back(MarkerNavigationMarker{ L"file:///c%3A/a.cpp", Range(9, 0, 9, 3),
 		EMarkerSeverity::Error, L"third" });
 	EXPECT_TRUE(model.SetMarkers(std::move(changed)));
+	EXPECT_EQ(3u, model.MarkerCount());
 	EXPECT_FALSE(model.Selected().has_value());
+}
+
+TEST(MarkerNavigationModel, AnEditedMessageAtTheSameRangeStartsANewNavigationRun)
+{
+	const auto makeMarker = [](std::wstring message) {
+		return MarkerNavigationMarker{ L"file:///c:/a.cpp", Range(0, 0, 0, 3),
+			EMarkerSeverity::Warning, std::move(message) };
+	};
+	CMarkerNavigationModel model(std::nullopt, { makeMarker(L"first") }, EMarkerSortOrder::Severity);
+	model.Move(true, L"file:///c:/a.cpp", { 0, 1 }, kNoWords);
+	ASSERT_TRUE(model.Selected());
+	EXPECT_FALSE(model.SetMarkers({ makeMarker(L"first") }));
+	ASSERT_TRUE(model.Selected());
+	EXPECT_TRUE(model.SetMarkers({ makeMarker(L"changed") }));
+	EXPECT_FALSE(model.Selected());
 }
 
 TEST(MarkerNavigationModel, ResetIndexReinitializesFromTheCaretOnNextMove)
@@ -355,7 +366,7 @@ TEST(MarkerNavigationModel, ResetIndexReinitializesFromTheCaretOnNextMove)
 	EXPECT_FALSE(model.Selected().has_value());
 	// リセット後の move はキャレット基準で初期化し直す。
 	model.Move(true, L"file:///c%3A/a.cpp", { 4, 1 }, kNoWords);
-	EXPECT_EQ(L"second", model.MarkerAt(model.Selected()->markerIndex).message);
+	EXPECT_EQ(L"second", model.MarkerAt(model.Selected()->markerIndex).Message());
 }
 
 TEST(MarkerNavigationModel, EmptyModelMovesNowhereAndSelectsNothing)

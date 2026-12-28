@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "senp/github/GhRepositoryRead.h"
 #include "senp/github/GhText.h"
 
@@ -289,86 +290,88 @@ GhRepositoryResponse::GhRepositoryResponse(const GhRepositoryResponseStatus stat
 
 GhRepositoryResponse CGhRepositoryReader::Read(GhAuthenticatedAccount& account,
 	const GhToolProbe& probe, const GhRepositoryReadRequest& request, HANDLE stop) const
-try {
+{
+	// Preserve the admitted page even if an injected process fails before
+	// delivering an envelope. Never publish a partially decoded document.
 	const auto page = CurrentPage(request);
-	// The remote parser admits any https:// host; a read is admitted only for
-	// the authenticated account's own host, so it can never aim gh at a host
-	// the token was not issued for. This is the same check the job-log path
-	// already makes before it builds a process.
-	if (!EqualsInsensitive(account.Identity().Hostname(), request.Hostname())) {
-		return Terminal(GhRepositoryResponseStatus::InvalidRequest, page);
-	}
-	const auto prepared = m_policy.PrepareRepositoryRead(probe, request);
-	if (prepared.Status() != GhRepositoryReadStatus::Succeeded) {
-		if (prepared.Status() == GhRepositoryReadStatus::InvalidRequest) {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> GhRepositoryResponse {
+		// The remote parser admits any https:// host; a read is admitted only for
+		// the authenticated account's own host, so it can never aim gh at a host
+		// the token was not issued for. This is the same check the job-log path
+		// already makes before it builds a process.
+		if (!EqualsInsensitive(account.Identity().Hostname(), request.Hostname())) {
 			return Terminal(GhRepositoryResponseStatus::InvalidRequest, page);
 		}
-		if (prepared.Status() == GhRepositoryReadStatus::UnsupportedVersion) {
-			return Terminal(GhRepositoryResponseStatus::UnsupportedVersion, page);
+		const auto prepared = m_policy.PrepareRepositoryRead(probe, request);
+		if (prepared.Status() != GhRepositoryReadStatus::Succeeded) {
+			if (prepared.Status() == GhRepositoryReadStatus::InvalidRequest) {
+				return Terminal(GhRepositoryResponseStatus::InvalidRequest, page);
+			}
+			if (prepared.Status() == GhRepositoryReadStatus::UnsupportedVersion) {
+				return Terminal(GhRepositoryResponseStatus::UnsupportedVersion, page);
+			}
+			return Terminal(GhRepositoryResponseStatus::ToolUnavailable, page);
 		}
-		return Terminal(GhRepositoryResponseStatus::ToolUnavailable, page);
-	}
-	const auto outcome = account.Credential().RunAuthenticated(prepared.Arguments(),
-		kReadTimeoutMilliseconds, kMaximumRepositoryReadOutputBytes, kReadErrorBytes, stop);
-	// A capture cut at the output bound can still carry a well-formed header
-	// block; what ran out is the capture, so it reports the limit regardless of
-	// how much of the envelope survived.
-	if (outcome.Status() == platform::process::EBoundedProcessStatus::OutputLimitExceeded) {
-		return Terminal(GhRepositoryResponseStatus::OutputLimitExceeded, page);
-	}
-	auto envelope = ParseEnvelope(outcome.StandardOutput());
-	if (!envelope) {
-		return Terminal(outcome.Status() == platform::process::EBoundedProcessStatus::Succeeded
-			|| !outcome.StandardOutput().empty() ? GhRepositoryResponseStatus::InvalidEnvelope
-			: ProcessTerminal(outcome.Status()), page);
-	}
-	if (envelope->Status() == 304 && envelope->Body().empty()) {
-		return { GhRepositoryResponseStatus::NotModified, 304, {}, envelope->Etag(), page, std::nullopt };
-	}
-	if (envelope->Status() == 401) return { GhRepositoryResponseStatus::Unauthorized, 401, {}, envelope->Etag(), page, std::nullopt };
-	if (envelope->Status() == 429 || (envelope->Status() == 403
-		&& (envelope->RetryAfterSeconds() || envelope->RetryAfterUnixSeconds()
-			|| envelope->RateLimitRemaining().value_or(1U) == 0U))) {
-		return { GhRepositoryResponseStatus::RateLimited, envelope->Status(), {}, envelope->Etag(), page,
-			std::nullopt, envelope->RetryAfterSeconds(), envelope->RateLimitResetUnixSeconds(),
-			envelope->RetryAfterUnixSeconds() };
-	}
-	if (envelope->Status() == 403) return { GhRepositoryResponseStatus::Forbidden, 403, {}, envelope->Etag(), page, std::nullopt };
-	if (envelope->Status() == 404) return { GhRepositoryResponseStatus::NotFound, 404, {}, envelope->Etag(), page, std::nullopt };
-	if (envelope->Status() != 200 || outcome.Status() != platform::process::EBoundedProcessStatus::Succeeded) {
-		return { GhRepositoryResponseStatus::Failed, envelope->Status(), {}, envelope->Etag(), page, std::nullopt };
-	}
-	if (!envelope->HasJsonContent()) {
-		return { GhRepositoryResponseStatus::InvalidEnvelope, 200, {}, envelope->Etag(), page, std::nullopt };
-	}
-	// The strict parser owns the byte bound: it refuses a body over
-	// kMaximumRepositoryPageBodyBytes as InputTooLarge before building any DOM.
-	// That and every other parser resource limit mean the page is too large;
-	// only malformed JSON is invalid.
-	const auto& bodyBytes = envelope->Body();
-	const std::string_view body(reinterpret_cast<const char*>(bodyBytes.data()), bodyBytes.size());
-	const auto parsed = platform::serialization::CJsoncDocument::ParseStrict(body);
-	if (!parsed.Succeeded()) {
-		const auto code = parsed.diagnostic ? parsed.diagnostic->code
-			: platform::serialization::EJsoncDiagnosticCode::None;
-		return { IsParserResourceLimit(code) ? GhRepositoryResponseStatus::OutputLimitExceeded
-			: GhRepositoryResponseStatus::InvalidJson, 200, {}, envelope->Etag(), page, std::nullopt };
-	}
-	const auto& value = parsed.value->Value();
-	if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(value)
-		&& !std::holds_alternative<platform::serialization::JsoncValue::Array>(value)) {
-		return { GhRepositoryResponseStatus::InvalidJson, 200, {}, envelope->Etag(), page, std::nullopt };
-	}
-	const auto etag = envelope->Etag();
-	const auto nextPage = envelope->NextPage();
-	auto response = GhRepositoryResponse{ GhRepositoryResponseStatus::Succeeded, 200,
-		envelope->TakeBody(), etag, page, nextPage };
-	// The validating parse's DOM rides along: projection consumes it instead
-	// of parsing the same page a second time.
-	response.SetDocument(std::move(*parsed.value));
-	return response;
-} catch (...) {
-	return Terminal(GhRepositoryResponseStatus::Failed, CurrentPage(request));
+		const auto outcome = account.Credential().RunAuthenticated(prepared.Arguments(),
+			kReadTimeoutMilliseconds, kMaximumRepositoryReadOutputBytes, kReadErrorBytes, stop);
+		// A capture cut at the output bound can still carry a well-formed header
+		// block; what ran out is the capture, so it reports the limit regardless of
+		// how much of the envelope survived.
+		if (outcome.Status() == platform::process::EBoundedProcessStatus::OutputLimitExceeded) {
+			return Terminal(GhRepositoryResponseStatus::OutputLimitExceeded, page);
+		}
+		auto envelope = ParseEnvelope(outcome.StandardOutput());
+		if (!envelope) {
+			return Terminal(outcome.Status() == platform::process::EBoundedProcessStatus::Succeeded
+				|| !outcome.StandardOutput().empty() ? GhRepositoryResponseStatus::InvalidEnvelope
+				: ProcessTerminal(outcome.Status()), page);
+		}
+		if (envelope->Status() == 304 && envelope->Body().empty()) {
+			return { GhRepositoryResponseStatus::NotModified, 304, {}, envelope->Etag(), page, std::nullopt };
+		}
+		if (envelope->Status() == 401) return { GhRepositoryResponseStatus::Unauthorized, 401, {}, envelope->Etag(), page, std::nullopt };
+		if (envelope->Status() == 429 || (envelope->Status() == 403
+			&& (envelope->RetryAfterSeconds() || envelope->RetryAfterUnixSeconds()
+				|| envelope->RateLimitRemaining().value_or(1U) == 0U))) {
+			return { GhRepositoryResponseStatus::RateLimited, envelope->Status(), {}, envelope->Etag(), page,
+				std::nullopt, envelope->RetryAfterSeconds(), envelope->RateLimitResetUnixSeconds(),
+				envelope->RetryAfterUnixSeconds() };
+		}
+		if (envelope->Status() == 403) return { GhRepositoryResponseStatus::Forbidden, 403, {}, envelope->Etag(), page, std::nullopt };
+		if (envelope->Status() == 404) return { GhRepositoryResponseStatus::NotFound, 404, {}, envelope->Etag(), page, std::nullopt };
+		if (envelope->Status() != 200 || outcome.Status() != platform::process::EBoundedProcessStatus::Succeeded) {
+			return { GhRepositoryResponseStatus::Failed, envelope->Status(), {}, envelope->Etag(), page, std::nullopt };
+		}
+		if (!envelope->HasJsonContent()) {
+			return { GhRepositoryResponseStatus::InvalidEnvelope, 200, {}, envelope->Etag(), page, std::nullopt };
+		}
+		// The strict parser owns the byte bound: it refuses a body over
+		// kMaximumRepositoryPageBodyBytes as InputTooLarge before building any DOM.
+		// That and every other parser resource limit mean the page is too large;
+		// only malformed JSON is invalid.
+		const auto& bodyBytes = envelope->Body();
+		const std::string_view body(reinterpret_cast<const char*>(bodyBytes.data()), bodyBytes.size());
+		auto parsed = platform::serialization::CJsoncDocument::ParseStrict(body);
+		if (!parsed.Succeeded()) {
+			const auto code = parsed.Diagnostic() ? parsed.Diagnostic()->code
+				: platform::serialization::EJsoncDiagnosticCode::None;
+			return { IsParserResourceLimit(code) ? GhRepositoryResponseStatus::OutputLimitExceeded
+				: GhRepositoryResponseStatus::InvalidJson, 200, {}, envelope->Etag(), page, std::nullopt };
+		}
+		const auto& value = parsed.Document()->Value();
+		if (!std::holds_alternative<platform::serialization::JsoncValue::Object>(value)
+			&& !std::holds_alternative<platform::serialization::JsoncValue::Array>(value)) {
+			return { GhRepositoryResponseStatus::InvalidJson, 200, {}, envelope->Etag(), page, std::nullopt };
+		}
+		const auto etag = envelope->Etag();
+		const auto nextPage = envelope->NextPage();
+		auto response = GhRepositoryResponse{ GhRepositoryResponseStatus::Succeeded, 200,
+			envelope->TakeBody(), etag, page, nextPage };
+		// The validating parse's DOM rides along: projection consumes it instead
+		// of parsing the same page a second time.
+		response.SetDocument(std::move(parsed).TakeDocument());
+		return response;
+	}, [page] { return Terminal(GhRepositoryResponseStatus::Failed, page); });
 }
 
 } // namespace senp::github

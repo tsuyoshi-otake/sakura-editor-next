@@ -12,11 +12,10 @@
 static size_t GetFilterLength(const wchar_t* filter)
 {
 	size_t length = 0;
-	size_t i = 0;
-	while (!(filter[i] == L'\0' && filter[i+1] == L'\0')) {
-		++i;
+	while (filter[length] != L'\0' || filter[length + 1] != L'\0') {
+		++length;
 	}
-	return i + 2;
+	return length + 2;
 }
 
 TEST(CFileExt, Construct)

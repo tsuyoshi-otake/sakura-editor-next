@@ -5,9 +5,11 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 
 #include "update/Win32UpdateLauncher.h"
 
+#include <algorithm>
 #include <ShellAPI.h>
 
 #include <filesystem>
@@ -36,10 +38,9 @@ bool IsLaunchableReleaseUrl(std::wstring_view url) noexcept
 	}
 	// A control character or a quote in a URL means the string is not what it
 	// claims to be; refuse rather than normalize it into something launchable.
-	for (const wchar_t ch : url) {
-		if (ch < 0x20 || ch == 0x7F || ch == L'"' || ch == L'<' || ch == L'>') return false;
-	}
-	return true;
+	return std::ranges::none_of(url, [](wchar_t ch) {
+		return ch < 0x20 || ch == 0x7F || ch == L'"' || ch == L'<' || ch == L'>';
+	});
 }
 
 bool Win32UpdateLauncher::LaunchInstaller(const InstallerInvocation& invocation)
@@ -62,27 +63,12 @@ bool Win32UpdateLauncher::LaunchInstaller(const InstallerInvocation& invocation)
 
 	STARTUPINFOW startup = {};
 	startup.cb = sizeof(startup);
-	PROCESS_INFORMATION process = {};
-
-	const BOOL created = ::CreateProcessW(
-		nullptr,
-		mutableCommandLine.data(),
-		nullptr,
-		nullptr,
-		FALSE,
-		// Detached and in its own process group, so neither this process exiting
-		// nor a console Ctrl event can take the installer down with it.
+	// Setup outlives this launcher. Detach it from console events and close
+	// both parent-side handles immediately without waiting on the installer.
+	platform::process::ChildProcessLaunch installer;
+	return installer.Start(nullptr, mutableCommandLine.data(), startup,
 		DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-		nullptr,
-		workingDirectory.empty() ? nullptr : workingDirectory.c_str(),
-		&startup,
-		&process);
-	if (!created) return false;
-
-	// Nothing waits on the installer; only the handles are ours to release.
-	if (process.hThread != nullptr) ::CloseHandle(process.hThread);
-	if (process.hProcess != nullptr) ::CloseHandle(process.hProcess);
-	return true;
+		workingDirectory.empty() ? nullptr : workingDirectory.c_str()) == ERROR_SUCCESS;
 }
 
 bool Win32UpdateLauncher::OpenReleasePage(std::wstring_view url)

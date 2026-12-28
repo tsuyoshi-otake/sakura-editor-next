@@ -19,6 +19,8 @@
 #pragma once
 
 #include "theme/CThemeService.h"
+#include "cxx/WindowMessage.hpp"
+#include <memory>
 
 #include <Windows.h>
 
@@ -41,13 +43,31 @@ inline constexpr unsigned int kOverlayScrollbarThicknessDip = 10;
 
 //! Theme tokens the overlay paints with, mapped by the owning view from its own
 //! palette so this component never depends on a particular palette type.
-struct OverlayScrollbarColors {
-	COLORREF background = RGB(0x20, 0x23, 0x2A);
-	COLORREF trackHover = RGB(0x2A, 0x2E, 0x36);
-	COLORREF thumb = RGB(0x38, 0x3E, 0x49);
-	COLORREF thumbHover = RGB(0x8B, 0x91, 0x9B);
-	COLORREF thumbActive = RGB(0x8B, 0x91, 0x9B);
-	[[nodiscard]] constexpr bool operator==(const OverlayScrollbarColors&) const noexcept = default;
+class OverlayScrollbarColors final {
+public:
+	constexpr OverlayScrollbarColors() noexcept = default;
+	constexpr OverlayScrollbarColors(COLORREF track, COLORREF activeTrack, COLORREF thumb,
+		COLORREF hoverThumb, COLORREF activeThumb) noexcept
+		: m_track(track), m_activeTrack(activeTrack), m_thumb(thumb),
+		  m_hoverThumb(hoverThumb), m_activeThumb(activeThumb) {}
+
+	[[nodiscard]] constexpr COLORREF Track(bool active) const noexcept
+	{
+		return active ? m_activeTrack : m_track;
+	}
+	[[nodiscard]] constexpr COLORREF Thumb(bool hover, bool dragging) const noexcept
+	{
+		return dragging ? m_activeThumb : (hover ? m_hoverThumb : m_thumb);
+	}
+	[[nodiscard]]
+	friend constexpr bool operator==(const OverlayScrollbarColors&, const OverlayScrollbarColors&) noexcept = default;
+
+private:
+	COLORREF m_track = RGB(0x20, 0x23, 0x2A);
+	COLORREF m_activeTrack = RGB(0x2A, 0x2E, 0x36);
+	COLORREF m_thumb = RGB(0x38, 0x3E, 0x49);
+	COLORREF m_hoverThumb = RGB(0x8B, 0x91, 0x9B);
+	COLORREF m_activeThumb = RGB(0x8B, 0x91, 0x9B);
 };
 
 //! Resolves VS Code's translucent scrollbar tokens over the concrete surface
@@ -56,13 +76,13 @@ struct OverlayScrollbarColors {
 [[nodiscard]] constexpr OverlayScrollbarColors ResolveOverlayScrollbarColors(
 	const theme::ThemePalette& palette, theme::ThemeColor surface) noexcept
 {
-	const theme::ThemeColor track = theme::CompositeThemeColor(palette.scrollbarBackground, surface);
+	const theme::ThemeColor track = theme::CompositeThemeColor(palette.Color(theme::ColorRole::ScrollbarBackground), surface);
 	return {
 		track.ToColorRef(),
 		track.ToColorRef(),
-		theme::CompositeThemeColor(palette.scrollbarSliderBackground, track).ToColorRef(),
-		theme::CompositeThemeColor(palette.scrollbarSliderHoverBackground, track).ToColorRef(),
-		theme::CompositeThemeColor(palette.scrollbarSliderActiveBackground, track).ToColorRef(),
+		theme::CompositeThemeColor(palette.Color(theme::ColorRole::ScrollbarSliderBackground), track).ToColorRef(),
+		theme::CompositeThemeColor(palette.Color(theme::ColorRole::ScrollbarSliderHoverBackground), track).ToColorRef(),
+		theme::CompositeThemeColor(palette.Color(theme::ColorRole::ScrollbarSliderActiveBackground), track).ToColorRef(),
 	};
 }
 
@@ -131,6 +151,8 @@ public:
 	using SetTopRowCallback = std::function<void(int position)>;
 
 	COverlayScrollbar() = default;
+	explicit COverlayScrollbar(OverlayScrollbarOrientation orientation) noexcept
+		: m_orientation(orientation) {}
 	~COverlayScrollbar();
 	COverlayScrollbar(const Me&) = delete;
 	Me& operator=(const Me&) = delete;
@@ -140,6 +162,10 @@ public:
 	/*!
 		@brief Creates the overlay over `target` as a child of `parent`
 
+		Only one creation or live binding can own this overlay. If a synchronous
+		callback destroys or replaces the child, the original Create returns false
+		and leaves any replacement intact.
+
 		@param parent The window the overlay is positioned in, normally the same
 		       parent the target control has.
 		@param target The scrolling surface whose native state the overlay reads,
@@ -148,9 +174,8 @@ public:
 		       can cover the slider after scrolling.
 		@param setTopRow Applied when the user drags the thumb or clicks the track.
 	*/
-	[[nodiscard]] bool Create(HWND parent, HWND target, SetTopRowCallback setTopRow,
-		OverlayScrollbarSource source = OverlayScrollbarSource::TargetWindowBar,
-		OverlayScrollbarOrientation orientation = OverlayScrollbarOrientation::Vertical);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, cxx::WindowMessage::Handle target,
+		SetTopRowCallback setTopRow, OverlayScrollbarSource source);
 
 	//! Destroys the overlay window. Safe to call when it was never created.
 	void Destroy() noexcept;
@@ -158,7 +183,7 @@ public:
 	//! Forgets the overlay window without destroying it, for a parent-destroyed path.
 	void Detach() noexcept;
 
-	[[nodiscard]] HWND Get() const noexcept { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle Get() const noexcept { return m_window; }
 
 	void SetDpi(unsigned int dpi) noexcept { m_dpi = dpi == 0 ? 96u : dpi; }
 
@@ -204,7 +229,7 @@ private:
 
 	[[nodiscard]] int ScaleDip(int value) const noexcept;
 	//! The window that owns the scrolled content, for focus and wheel routing.
-	[[nodiscard]] HWND ScrolledWindow() const noexcept;
+	[[nodiscard]] cxx::WindowMessage::Handle ScrolledWindow() const noexcept;
 	[[nodiscard]] Layout GetLayout() const noexcept;
 	void Paint(HDC dc) const;
 	void UpdateHover(POINT point);
@@ -216,18 +241,24 @@ private:
 	void EndDrag(bool releaseCapture) noexcept;
 	void ScrollToPosition(int position);
 
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	// Focus, wheel forwarding and model callbacks can synchronously revoke this
+	// binding. A replacement must not inherit the initiating gesture.
+	using ScrollBinding = std::shared_ptr<const SetTopRowCallback>;
+	[[nodiscard]] static bool StillBound(cxx::WindowMessage::Handle window,
+		const COverlayScrollbar* owner, const ScrollBinding& binding) noexcept;
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message,
+		cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	[[nodiscard]] static bool EnsureClass(HINSTANCE instance);
 
-	HWND m_window{};
-	HWND m_parent{};
-	HWND m_target{};
+	cxx::WindowMessage::Handle m_window{};
+	cxx::WindowMessage::Handle m_parent{};
+	cxx::WindowMessage::Handle m_target{};
 	OverlayScrollbarSource m_source = OverlayScrollbarSource::TargetWindowBar;
-	OverlayScrollbarOrientation m_orientation = OverlayScrollbarOrientation::Vertical;
+	const OverlayScrollbarOrientation m_orientation = OverlayScrollbarOrientation::Vertical;
 	RECT m_bounds{};
 	bool m_hasBounds{};
 	bool m_hideNativeBar{};
-	SetTopRowCallback m_setTopRow;
+	ScrollBinding m_setTopRow;
 	std::optional<OverlayScrollbarModel> m_scrollModel;
 	OverlayScrollbarColors m_colors;
 	unsigned int m_dpi = 96;

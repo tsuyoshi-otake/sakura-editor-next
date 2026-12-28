@@ -19,6 +19,7 @@
 class COpeBlk;
 
 #include "cmd/COpe.h"
+#include <memory>
 #include <vector>
 
 /*-----------------------------------------------------------------------
@@ -44,7 +45,7 @@ public:
 
 	//インターフェース
 	int GetNum() const{ return (int)m_ppCOpeArr.size(); }	//!< 操作の数を返す
-	bool AppendOpe( COpe* pcOpe );							//!< 操作の追加
+	bool AppendOpe( std::unique_ptr<COpe> pcOpe );							//!< 操作の追加
 	COpe* GetOpe( int nIndex );								//!< 操作を返す
 	void AddRef() { m_refCount++; }	//!< 参照カウンタ増加
 	int Release() { return m_refCount > 0 ? --m_refCount : 0; }	//!< 参照カウンタ減少
@@ -56,7 +57,7 @@ public:
 
 private:
 	//メンバ変数
-	std::vector<COpe*>	m_ppCOpeArr;	//!< 操作の配列
+	std::vector<std::unique_ptr<COpe>>	m_ppCOpeArr;	//!< 操作の配列
 
 	//参照カウンタ
 	//　HandleCommand内から再帰的にHandleCommandが呼ばれる場合、

@@ -8,6 +8,7 @@
 #include "CVisualProgress.h"
 #include "CWaitCursor.h"
 #include "window/CEditWnd.h"
+#include "doc/CEditDoc.h"
 #include "apiwrap/CommonControl.h"
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -18,10 +19,7 @@ CVisualProgress::CVisualProgress()
 {
 }
 
-CVisualProgress::~CVisualProgress()
-{
-	SAFE_DELETE(m_pcWaitCursor);
-}
+CVisualProgress::~CVisualProgress() = default;
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                        ロード前後                           //
@@ -29,12 +27,20 @@ CVisualProgress::~CVisualProgress()
 
 void CVisualProgress::OnBeforeLoad([[maybe_unused]] SLoadInfo* sLoadInfo)
 {
-	_Begin();
+	Begin(m_loading);
 }
 
 void CVisualProgress::OnAfterLoad([[maybe_unused]] const SLoadInfo& sLoadInfo)
 {
-	_End();
+	End(m_loading);
+}
+
+ELoadFinalizationStatus CVisualProgress::OnFinalLoad(ELoadResult)
+{
+	// A thrown read or listener skips OnAfterLoad. A completed load has already
+	// released its progress indication and must leave any subsequent save alone.
+	End(m_loading);
+	return ELoadFinalizationStatus::Succeeded;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -43,12 +49,12 @@ void CVisualProgress::OnAfterLoad([[maybe_unused]] const SLoadInfo& sLoadInfo)
 
 void CVisualProgress::OnBeforeSave([[maybe_unused]] const SSaveInfo& sSaveInfo)
 {
-	_Begin();
+	Begin(m_saving);
 }
 
 void CVisualProgress::OnFinalSave([[maybe_unused]] ESaveResult eSaveResult)
 {
-	_End();
+	End(m_saving);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -57,52 +63,70 @@ void CVisualProgress::OnFinalSave([[maybe_unused]] ESaveResult eSaveResult)
 
 void CVisualProgress::OnProgress(int nPer)
 {
-	_Doing(nPer);
-}
-
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-//                         実装補助                            //
-// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-
-void CVisualProgress::_Begin()
-{
-	//砂時計
-	if(!m_pcWaitCursor){
-		m_pcWaitCursor = new CWaitCursor( CEditWnd::getInstance()->GetHwnd() );
+	const auto* const owner = FindOwner();
+	if (!owner) return;
+	const auto control = owner->m_cStatusBar.GetProgressHwnd();
+	if (!control || (FileOperationActive() && control != m_control)) return;
+	// A standalone layout may also publish progress without a file operation.
+	if (control != m_control) {
+		m_control = control;
+		m_lastPercent = -1;
 	}
-
-	//プログレスバー
-	HWND hwndProgress = CEditWnd::getInstance()->m_cStatusBar.GetProgressHwnd();
-	if( hwndProgress ){
-		CEditWnd::getInstance()->m_cStatusBar.ShowProgressBar(true);
-		//範囲設定・リセット
-		ApiWrap::Progress_SetRange( hwndProgress, 0, 101 );
-		ApiWrap::Progress_SetPos( hwndProgress, 0);
+	if (m_lastPercent == nPer) return;
+	m_lastPercent = nPer;
+	// 2013.06.10 Moca Vista/7等でプログレスバーがアニメーションで遅れる対策
+	ApiWrap::Progress_SetPos(control, nPer + 1);
+	if (control == m_control && StillOwnsControl(owner, control) && m_lastPercent == nPer) {
+		ApiWrap::Progress_SetPos(control, nPer);
 	}
 }
 
-void CVisualProgress::_Doing(int nPer)
+CEditWnd* CVisualProgress::FindOwner() const noexcept
 {
-	//プログレスバー更新
-	HWND hwndProgress = CEditWnd::getInstance()->m_cStatusBar.GetProgressHwnd();
-	if(hwndProgress){
-		if( nOldValue != nPer ){
-			ApiWrap::Progress_SetPos( hwndProgress, nPer + 1 ); // 2013.06.10 Moca Vista/7等でプログレスバーがアニメーションで遅れる対策
-			ApiWrap::Progress_SetPos( hwndProgress, nPer );
-			nOldValue = nPer;
-		}
-	}
+	const auto* const doc = GetListeningDoc();
+	return doc ? doc->FindEditorWindow() : nullptr;
 }
 
-void CVisualProgress::_End()
+// Every synchronous update can close or replace the document window.
+// Reacquire the owner before inspecting the native control.
+bool CVisualProgress::StillOwnsControl(const CEditWnd* expected, cxx::WindowMessage::Handle control) const noexcept
 {
-	//プログレスバー
-	HWND hwndProgress = CEditWnd::getInstance()->m_cStatusBar.GetProgressHwnd();
-	if( hwndProgress ){
-		ApiWrap::Progress_SetPos( hwndProgress, 0);
-		CEditWnd::getInstance()->m_cStatusBar.ShowProgressBar(false);
-	}
+	const auto* const current = FindOwner();
+	return current && current == expected && current->m_cStatusBar.GetProgressHwnd() == control;
+}
 
-	//砂時計
-	SAFE_DELETE(m_pcWaitCursor);
+void CVisualProgress::Begin(bool& active)
+{
+	if (active) return;
+	active = true;
+	if (m_pcWaitCursor) return;
+	const auto* const owner = FindOwner();
+	if (!owner) return;
+	m_lastPercent = -1;
+	m_control = owner->m_cStatusBar.GetProgressHwnd();
+	m_pcWaitCursor = std::make_unique<CWaitCursor>(owner->GetHwnd());
+	const auto control = m_control;
+	if (!control || !StillOwnsControl(owner, control)) return;
+	owner->m_cStatusBar.ShowProgressBar(true);
+	ApiWrap::Progress_SetRange(control, 0, 101);
+	ApiWrap::Progress_SetPos(control, 0);
+}
+
+void CVisualProgress::End(bool& active)
+{
+	if (!active) return;
+	active = false;
+	if (FileOperationActive()) return;
+	const auto control = m_control;
+	m_control = nullptr;
+	m_lastPercent = -1;
+	// Release this cursor even if the window (or progress control) has gone.
+	const auto cursor = std::move(m_pcWaitCursor);
+	const auto* const owner = FindOwner();
+	if (!control || !owner || owner->m_cStatusBar.GetProgressHwnd() != control) return;
+	ApiWrap::Progress_SetPos(control, 0);
+	// The synchronous control message may have started another load or save.
+	if (!FileOperationActive() && StillOwnsControl(owner, control)) {
+		owner->m_cStatusBar.ShowProgressBar(false);
+	}
 }

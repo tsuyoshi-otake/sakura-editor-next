@@ -12,6 +12,17 @@
 
 class CDataProfile;
 class CMenuDrawer;
+struct SShare_SearchKeywords;
+struct SShare_History;
+struct DLLSHAREDATA;
+struct CommonSetting_View;
+struct CommonSetting_ToolBar;
+struct CommonSetting_Plugin;
+struct CommonSetting_Statusbar;
+struct CommonSetting_SpecialKeyword;
+struct CommonSetting_Macro;
+struct CommonSetting_FileName;
+struct CommonSetting;
 struct CommonSetting_CustomMenu; // defined CommonSetting.h
 struct CommonSetting_MainMenu; // defined CommonSetting.h
 struct CommonSetting_KeyBind;	// defined CommonSetting.h
@@ -84,25 +95,23 @@ protected:
 	static bool ShareData_IO_2( bool bRead );	/* 共有データの保存 */
 
 	// Feb. 12, 2006 D.S.Koba
-	static void ShareData_IO_Mru( CDataProfile& cProfile );
-	static void ShareData_IO_Keys( CDataProfile& cProfile );
-	static void ShareData_IO_Grep( CDataProfile& cProfile );
-	static void ShareData_IO_Folders( CDataProfile& cProfile );
-	static void ShareData_IO_Cmd( CDataProfile& cProfile );
-	static void ShareData_IO_Nickname( CDataProfile& cProfile );
-	static void ShareData_IO_Common( CDataProfile& cProfile );
-	static void ShareData_IO_Toolbar( CDataProfile& cProfile, CMenuDrawer* pcMenuDrawer );
-	static void ShareData_IO_CustMenu( CDataProfile& cProfile );
-	static void ShareData_IO_Font( CDataProfile& cProfile );
-	static void ShareData_IO_KeyBind( CDataProfile& cProfile );
-	static void ShareData_IO_Print( CDataProfile& cProfile );
-	static void ShareData_IO_Types( CDataProfile& cProfile );
-	static void ShareData_IO_KeyWords( CDataProfile& cProfile );
-	static void ShareData_IO_Macro( CDataProfile& cProfile );
-	static void ShareData_IO_Statusbar( CDataProfile& cProfile );	// 2008/6/21 Uchi
-	static void ShareData_IO_Plugin( CDataProfile& cProfile, CMenuDrawer* pcMenuDrawer );	// 2009/11/30 syat
-	static void ShareData_IO_MainMenu( CDataProfile& cProfile );		// 2010/5/15 Uchi
-	static void ShareData_IO_Other( CDataProfile& cProfile );
+	static void ShareData_IO_Mru( CDataProfile& cProfile, SShare_History& sectionData );
+	static void ShareData_IO_Keys( CDataProfile& cProfile, SShare_SearchKeywords& sectionData );
+	static void ShareData_IO_Grep( CDataProfile& cProfile, SShare_SearchKeywords& sectionData );
+	static void ShareData_IO_Folders( CDataProfile& cProfile, DLLSHAREDATA& sectionData );
+	static void ShareData_IO_Cmd( CDataProfile& cProfile, SShare_History& sectionData );
+	static void ShareData_IO_Nickname( CDataProfile& cProfile, CommonSetting_FileName& sectionData );
+	static void ShareData_IO_Common( CDataProfile& cProfile, CommonSetting& common );
+	static void ShareData_IO_Toolbar( CDataProfile& cProfile, CommonSetting_ToolBar& toolbar, const CMenuDrawer& menuDrawer, const CommonSetting_Plugin& plugins );
+	static void ShareData_IO_Font( CDataProfile& cProfile, CommonSetting_View& view );
+	static void ShareData_IO_Print( CDataProfile& cProfile, DLLSHAREDATA& sectionData );
+	static void ShareData_IO_Types( CDataProfile& cProfile, DLLSHAREDATA& sectionData );
+	static void ShareData_IO_KeyWords( CDataProfile& cProfile, CommonSetting_SpecialKeyword& sectionData );
+	static void ShareData_IO_Macro( CDataProfile& cProfile, CommonSetting_Macro& sectionData );
+	static void ShareData_IO_Statusbar( CDataProfile& cProfile, CommonSetting_Statusbar& statusbar );	// 2008/6/21 Uchi
+	static void ShareData_IO_Plugin( CDataProfile& cProfile, CommonSetting& common, CMenuDrawer& menuDrawer );	// 2009/11/30 syat
+	static void ShareData_IO_MainMenu( CDataProfile& cProfile, CommonSetting_MainMenu& mainmenu, const CommonSetting_Plugin& plugins );		// 2010/5/15 Uchi
+	static void ShareData_IO_Other( CDataProfile& cProfile, DLLSHAREDATA& sectionData );
 
 public:
 	static void ShareData_IO_FileTree( CDataProfile& cProfile, SFileTree& fileTree, const WCHAR* pszSecName );
@@ -111,13 +120,14 @@ public:
 	static void ShareData_IO_Type_One( CDataProfile& cProfile, STypeConfig& types, const WCHAR* pszSecName);	// 2010/04/12 Uchi 分離
 
 public:
-	static void IO_CustMenu( CDataProfile& cProfile, CommonSetting_CustomMenu& menu, bool bOutCmdName);
-	static void IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& sKeyBind, bool bOutCmdName);		// 2012.11.22 aroka
-	static void IO_MainMenu( CDataProfile& c, CommonSetting_MainMenu& s, bool b ){		// 2010/5/15 Uchi
-		IO_MainMenu(c, nullptr, s, b);
+	// プラグイン番号は入出力対象の設定内だけで有効。編集中は同じ作業コピーの表を渡す。
+	static void IO_CustMenu( CDataProfile& cProfile, CommonSetting_CustomMenu& menu, bool bOutCmdName, const CommonSetting_Plugin& plugins);
+	static void IO_KeyBind( CDataProfile& cProfile, CommonSetting_KeyBind& sKeyBind, bool bOutCmdName, const CommonSetting_Plugin& plugins);		// 2012.11.22 aroka
+	static void IO_MainMenu( CDataProfile& c, CommonSetting_MainMenu& s, bool b, const CommonSetting_Plugin& plugins ){		// 2010/5/15 Uchi
+		IO_MainMenu(c, nullptr, s, b, plugins);
 	}
 	static void IO_MainMenu( CDataProfile& cProfile, std::vector<std::wstring>* pData,
-		CommonSetting_MainMenu& mainmenu, bool bOutCmdName);
+		CommonSetting_MainMenu& mainmenu, bool bOutCmdName, const CommonSetting_Plugin& plugins);
 	static void IO_ColorSet( CDataProfile* pcProfile, const WCHAR* pszSecName, ColorInfo* pColorInfoArr );	/* 色設定 I/O */ // Feb. 12, 2006 D.S.Koba
 };
 #endif /* SAKURA_CSHAREDATA_IO_B154E0E0_C606_468E_A3B7_767DDA1DE6EE_H_ */

@@ -15,10 +15,11 @@
 
 CRecentCmd::CRecentCmd()
 {
+	auto& history = GetShareData()->History();
 	Create(
-		GetShareData()->m_sHistory.m_aCommands.dataPtr(),
-		GetShareData()->m_sHistory.m_aCommands.dataPtr()->GetBufferCount(),
-		&GetShareData()->m_sHistory.m_aCommands._GetSizeRef(),
+		history.m_aCommands.dataPtr(),
+		history.m_aCommands.dataPtr()->GetBufferCount(),
+		&history.m_aCommands._GetSizeRef(),
 		nullptr,
 		MAX_CMDARR,
 		nullptr
@@ -61,7 +62,7 @@ int CRecentCmd::CompareItem( const CCmdString* p1, LPCWSTR p2 ) const
 
 void CRecentCmd::CopyItem( CCmdString* dst, LPCWSTR src ) const
 {
-	wcscpy(*dst,src);
+	dst->assign(src);
 }
 
 bool CRecentCmd::ValidateReceiveType( LPCWSTR p ) const

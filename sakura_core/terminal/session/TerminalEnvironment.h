@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace terminal {
@@ -23,14 +24,19 @@ enum class TerminalEnvironmentBuildStatus : std::uint8_t {
 	ReadFailed,
 };
 
-struct TerminalEnvironmentBuildResult {
-	TerminalEnvironmentBuildStatus status{ TerminalEnvironmentBuildStatus::ReadFailed };
-	std::vector<wchar_t> block;
+class TerminalEnvironmentBuildResult final {
+public:
+	TerminalEnvironmentBuildResult(TerminalEnvironmentBuildStatus result, std::vector<wchar_t> environment)
+		: status(result), m_block(std::move(environment)) {}
+	const TerminalEnvironmentBuildStatus status;
+	[[nodiscard]] bool Succeeded() const noexcept { return status == TerminalEnvironmentBuildStatus::Succeeded; }
+	[[nodiscard]] const std::vector<wchar_t>& Block() const noexcept { return m_block; }
+	//! CreateProcess takes a writable buffer. Transfer it with the launch,
+	//! keeping the validated representation read-only for other consumers.
+	[[nodiscard]] std::vector<wchar_t> TakeBlock() && noexcept { return std::move(m_block); }
 
-	[[nodiscard]] bool Succeeded() const noexcept
-	{
-		return status == TerminalEnvironmentBuildStatus::Succeeded;
-	}
+private:
+	std::vector<wchar_t> m_block;
 };
 
 //! Builds a sorted, double-NUL-terminated Windows environment block without

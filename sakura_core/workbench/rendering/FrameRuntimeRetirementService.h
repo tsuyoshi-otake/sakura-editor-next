@@ -1,16 +1,18 @@
 #pragma once
 
+#include <sakura/foundation/CallbackBoundary.h>
+#include "platform/foundation/RetirementReapers.h"
 #include "FrameCoordinatorRuntime.h"
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <mutex>
+#include <new>
 #include <optional>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -39,24 +41,25 @@ enum class EFrameRuntimeRetirementPhase : uint8_t {
 };
 
 struct FrameRuntimeRetirementSnapshot final {
-	EFrameRuntimeRetirementStatus status = EFrameRuntimeRetirementStatus::Pending;
-	EFrameRuntimeRetirementPhase phase = EFrameRuntimeRetirementPhase::Reserved;
-	EFrameCoordinatorRuntimeState runtimeState = EFrameCoordinatorRuntimeState::Created;
-	EFrameCoordinatorRuntimeStatus beginStatus = EFrameCoordinatorRuntimeStatus::NotStarted;
-	EFrameCoordinatorRuntimeStatus waitStatus = EFrameCoordinatorRuntimeStatus::NotStarted;
+	const EFrameRuntimeRetirementStatus status = EFrameRuntimeRetirementStatus::Pending;
+	const EFrameRuntimeRetirementPhase phase = EFrameRuntimeRetirementPhase::Reserved;
+	const EFrameCoordinatorRuntimeState runtimeState = EFrameCoordinatorRuntimeState::Created;
+	const EFrameCoordinatorRuntimeStatus beginStatus = EFrameCoordinatorRuntimeStatus::NotStarted;
+	const EFrameCoordinatorRuntimeStatus waitStatus = EFrameCoordinatorRuntimeStatus::NotStarted;
 };
 
 class FrameRuntimeRetirementObservation final {
 public:
 	FrameRuntimeRetirementSnapshot Snapshot() const noexcept
 	{
-		FrameRuntimeRetirementSnapshot snapshot;
-		snapshot.status = m_status.load(std::memory_order_acquire);
-		snapshot.phase = m_phase.load(std::memory_order_acquire);
-		snapshot.runtimeState = m_runtimeState.load(std::memory_order_acquire);
-		snapshot.beginStatus = m_beginStatus.load(std::memory_order_acquire);
-		snapshot.waitStatus = m_waitStatus.load(std::memory_order_acquire);
-		return snapshot;
+		const auto phase = m_phase.load(std::memory_order_acquire);
+		return {
+			m_status.load(std::memory_order_acquire),
+			phase,
+			m_runtimeState.load(std::memory_order_acquire),
+			m_beginStatus.load(std::memory_order_acquire),
+			m_waitStatus.load(std::memory_order_acquire),
+		};
 	}
 
 private:
@@ -95,8 +98,8 @@ private:
 };
 
 struct FrameRuntimeRetirementResult final {
-	EFrameRuntimeRetirementStatus status = EFrameRuntimeRetirementStatus::Failed;
-	std::shared_ptr<FrameRuntimeRetirementObservation> observation;
+	const EFrameRuntimeRetirementStatus status = EFrameRuntimeRetirementStatus::Failed;
+	const std::shared_ptr<FrameRuntimeRetirementObservation> observation;
 
 	bool Accepted() const noexcept
 	{
@@ -184,14 +187,13 @@ public:
 
 	static FrameRuntimeRetirementService& Instance() noexcept
 	{
-		static FrameRuntimeRetirementService* service = new FrameRuntimeRetirementService();
-		return *service;
+		return Reapers::Instance();
 	}
 
 	std::optional<Reservation> TryReserve() noexcept
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_reaperCount != kReaperThreads) {
+		auto lock = m_reapers.Lock();
+		if (m_reapers.Started() != kReaperThreads) {
 			return std::nullopt;
 		}
 
@@ -209,7 +211,7 @@ public:
 		std::shared_ptr<FrameRuntimeRetirementObservation> observation;
 		try {
 			observation = std::make_shared<FrameRuntimeRetirementObservation>();
-		} catch (...) {
+		} catch (const std::bad_alloc&) {
 			return std::nullopt;
 		}
 
@@ -288,7 +290,7 @@ public:
 
 	std::size_t ReservedOrPendingCount() const noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		return m_reservedOrPendingCount;
 	}
 
@@ -306,7 +308,9 @@ private:
 		std::unique_ptr<FrameCoordinatorRuntime>,
 		std::thread>;
 
-	struct Slot final {
+	class Slot final {
+		friend class FrameRuntimeRetirementService;
+
 		ESlotState state = ESlotState::Free;
 		uint64_t generation = 1;
 		RetiredItem item;
@@ -314,25 +318,18 @@ private:
 		std::shared_ptr<void> lifetime;
 	};
 
-	FrameRuntimeRetirementService() noexcept
-	{
-		for (std::size_t i = 0; i < kReaperThreads; ++i) {
-			try {
-				m_reapers[i] = std::jthread([this](std::stop_token stopToken) {
-					ReaperMain(stopToken);
-				});
-				++m_reaperCount;
-			} catch (...) {
-				break;
-			}
-		}
-	}
+	using Reapers = platform::foundation::RetirementReapers<FrameRuntimeRetirementService, kReaperThreads>;
+	friend Reapers;
+
+	explicit FrameRuntimeRetirementService(Reapers& reapers) noexcept : m_reapers(reapers) {}
+	FrameRuntimeRetirementService(const FrameRuntimeRetirementService&) = delete;
+	FrameRuntimeRetirementService& operator=(const FrameRuntimeRetirementService&) = delete;
 
 	~FrameRuntimeRetirementService() = default;
 
 	bool IsValidReservation(const Reservation& reservation) const noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		return reservation.m_owner == this
 			&& reservation.m_index < kMaximumSlots
 			&& m_slots[reservation.m_index].state == ESlotState::Reserved
@@ -347,7 +344,7 @@ private:
 		std::shared_ptr<void> lifetime,
 		EnqueueItem&& enqueueItem) noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		if (reservation.m_owner != this
 			|| reservation.m_index >= kMaximumSlots
 			|| m_slots[reservation.m_index].state != ESlotState::Reserved
@@ -369,7 +366,7 @@ private:
 			observation->SetPhase(EFrameRuntimeRetirementPhase::Queued);
 		}
 		reservation.Disarm();
-		m_ready.notify_one();
+		m_reapers.NotifyOne();
 		return {EFrameRuntimeRetirementStatus::Retired, observation};
 	}
 
@@ -387,7 +384,7 @@ private:
 		const std::size_t index,
 		const uint64_t generation) noexcept
 	{
-		std::lock_guard lock(m_mutex);
+		auto lock = m_reapers.Lock();
 		if (index >= kMaximumSlots) {
 			return;
 		}
@@ -417,19 +414,13 @@ private:
 	void ReaperMain(const std::stop_token stopToken) noexcept
 	{
 		for (;;) {
-			std::size_t index = kMaximumSlots;
+			std::size_t index;
 			RetiredItem item;
 			std::shared_ptr<FrameRuntimeRetirementObservation> observation;
 			std::shared_ptr<void> lifetime;
 			{
-				std::unique_lock lock(m_mutex);
-				m_ready.wait(lock, [this, stopToken] {
-					return stopToken.stop_requested() || m_queuedCount != 0;
-				});
-				if (m_queuedCount == 0 && stopToken.stop_requested()) {
-					return;
-				}
-
+				auto lock = m_reapers.Lock();
+				if (!m_reapers.Wait(lock, stopToken, [this] { return m_queuedCount != 0; })) return;
 				index = m_queue[m_queueHead];
 				m_queueHead = (m_queueHead + 1) % kMaximumSlots;
 				--m_queuedCount;
@@ -470,7 +461,7 @@ private:
 						try {
 							retired.join();
 							completed = true;
-						} catch (...) {
+						} catch (const std::system_error&) {
 							// Keep ownership in the bounded quarantine slot. A failed
 							// join must never escape this noexcept reaper or detach.
 						}
@@ -478,6 +469,9 @@ private:
 				},
 				item);
 
+			// A lifetime may release another reservation in its destructor.
+			// Keep failed items intact, but release completed work outside the lock.
+			if (completed) lifetime.reset();
 			if (observation) {
 				observation->SetStatus(
 					completed ? EFrameRuntimeRetirementStatus::Retired
@@ -488,29 +482,26 @@ private:
 			}
 
 			{
-				std::lock_guard lock(m_mutex);
+				auto lock = m_reapers.Lock();
 				Slot& slot = m_slots[index];
-				slot.item = std::move(item);
-				slot.observation = std::move(observation);
-				slot.lifetime = std::move(lifetime);
 				if (completed) {
 					ReleaseSlotLocked(slot);
 				} else {
+					slot.item = std::move(item);
+					slot.observation = std::move(observation);
+					slot.lifetime = std::move(lifetime);
 					slot.state = ESlotState::Quarantined;
 				}
 			}
 		}
 	}
 
-	mutable std::mutex m_mutex;
-	std::condition_variable m_ready;
+	Reapers& m_reapers;
 	std::array<Slot, kMaximumSlots> m_slots;
 	std::array<std::size_t, kMaximumSlots> m_queue{};
-	std::array<std::jthread, kReaperThreads> m_reapers;
 	std::size_t m_queueHead = 0;
 	std::size_t m_queuedCount = 0;
 	std::size_t m_reservedOrPendingCount = 0;
-	std::size_t m_reaperCount = 0;
 };
 
 /*
@@ -519,6 +510,11 @@ private:
  * exit after creation transfers both objects to the bounded service.
  */
 class FrameRuntimeRetirementLease final {
+	class AdmissionKey final {
+		friend class FrameRuntimeRetirementLease;
+		AdmissionKey() = default;
+	};
+
 public:
 	static std::unique_ptr<FrameRuntimeRetirementLease> TryCreate(
 		const FrameCoordinatorRuntimeOptions& options = {}) noexcept
@@ -526,14 +522,24 @@ public:
 		auto& service = FrameRuntimeRetirementService::Instance();
 		auto reservation = service.TryReserve();
 		if (!reservation.has_value()) return nullptr;
-		try {
-			auto lease = std::unique_ptr<FrameRuntimeRetirementLease>(
-				new FrameRuntimeRetirementLease(service, std::move(*reservation)));
+		return platform::foundation::CallbackBoundary::Invoke([&] {
+			auto lease = std::make_unique<FrameRuntimeRetirementLease>(
+				AdmissionKey{}, service, std::move(*reservation));
 			lease->m_runtime = std::make_unique<FrameCoordinatorRuntime>(options);
 			return lease;
-		} catch (...) {
+		}, []() noexcept -> std::unique_ptr<FrameRuntimeRetirementLease> {
 			return nullptr;
-		}
+		});
+	}
+
+	FrameRuntimeRetirementLease(
+		AdmissionKey,
+		FrameRuntimeRetirementService& service,
+		FrameRuntimeRetirementService::Reservation&& reservation) noexcept
+		: m_service(service)
+		, m_observation(reservation.Observation())
+		, m_reservation(std::move(reservation))
+	{
 	}
 
 	FrameRuntimeRetirementLease(const FrameRuntimeRetirementLease&) = delete;
@@ -564,10 +570,7 @@ public:
 			return {EFrameRuntimeRetirementStatus::InvalidReservation, m_observation};
 		}
 		auto result = m_service.Retire(m_runtime, std::move(*m_reservation));
-		if (result.Accepted()) {
-			m_reservation.reset();
-			m_observation = result.observation;
-		}
+		if (result.Accepted()) m_reservation.reset();
 		return result;
 	}
 
@@ -577,18 +580,9 @@ public:
 	}
 
 private:
-	FrameRuntimeRetirementLease(
-		FrameRuntimeRetirementService& service,
-		FrameRuntimeRetirementService::Reservation&& reservation) noexcept
-		: m_service(service)
-		, m_observation(reservation.Observation())
-		, m_reservation(std::move(reservation))
-	{
-	}
-
 	FrameRuntimeRetirementService& m_service;
 	std::unique_ptr<FrameCoordinatorRuntime> m_runtime;
-	std::shared_ptr<FrameRuntimeRetirementObservation> m_observation;
+	const std::shared_ptr<FrameRuntimeRetirementObservation> m_observation;
 	std::optional<FrameRuntimeRetirementService::Reservation> m_reservation;
 };
 

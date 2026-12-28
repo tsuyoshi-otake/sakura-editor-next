@@ -10,15 +10,14 @@
 
 #include <Windows.h>
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <mutex>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <utility>
 #include <vector>
 
 #include "workbench/scm/GitCommandRunner.h"
@@ -86,19 +85,29 @@ inline constexpr std::uint32_t kDefaultAccountCommandTimeoutMilliseconds = 5000;
 inline constexpr std::size_t kDefaultAccountCommandOutputBytes = 256u * 1024u;
 
 struct AccountDiscoveryRequest final {
-	std::wstring workingDirectory;
-	std::uint32_t timeoutMilliseconds{kDefaultAccountCommandTimeoutMilliseconds};
-	std::size_t maximumOutputBytes{kDefaultAccountCommandOutputBytes};
-	AccountDiscoveryLimits limits{};
+	const std::wstring workingDirectory;
+	const std::uint32_t timeoutMilliseconds{kDefaultAccountCommandTimeoutMilliseconds};
+	const std::size_t maximumOutputBytes{kDefaultAccountCommandOutputBytes};
+	const AccountDiscoveryLimits limits{};
 
 	[[nodiscard]] bool IsValid() const noexcept;
 };
 
-struct AccountGitIdentity final {
-	std::wstring userName;
-	std::wstring userEmail;
+class AccountGitIdentity final {
+public:
+	AccountGitIdentity(std::wstring name, std::wstring email)
+		: m_name(std::move(name)), m_email(std::move(email)) {}
+	[[nodiscard]] const std::wstring& UserName() const noexcept { return m_name; }
+	[[nodiscard]] const std::wstring& UserEmail() const noexcept { return m_email; }
+	//! Identity comparisons preserve the exact display spelling of both fields.
+	[[nodiscard]] bool operator==(const AccountGitIdentity& other) const noexcept
+	{
+		return m_name == other.m_name && m_email == other.m_email;
+	}
 
-	[[nodiscard]] bool operator==(const AccountGitIdentity&) const noexcept = default;
+private:
+	std::wstring m_name;
+	std::wstring m_email;
 };
 
 //! gh reports the authentication state separately from the active marker.
@@ -111,24 +120,55 @@ enum class EGitHubAccountState : std::uint8_t {
 };
 
 struct GitHubCliAccount final {
-	std::wstring host;
-	std::wstring login;
-	std::wstring gitProtocol;
-	bool active{};
-	EGitHubAccountState state{EGitHubAccountState::Unknown};
+	const std::wstring host;
+	const std::wstring login;
+	const std::wstring gitProtocol;
+	const bool active{};
+	const EGitHubAccountState state{EGitHubAccountState::Unknown};
 
-	[[nodiscard]] bool operator==(const GitHubCliAccount&) const noexcept = default;
+	//! A changed active selection or authentication state is observable even
+	//! when the host and login still identify the same account.
+	[[nodiscard]] bool operator==(const GitHubCliAccount& other) const noexcept
+	{
+		return active == other.active && state == other.state && host == other.host
+			&& login == other.login && gitProtocol == other.gitProtocol;
+	}
 };
 
-struct AccountDiscoverySnapshot final {
-	EAccountDiscoveryState state{EAccountDiscoveryState::Stopped};
-	EAccountSourceState gitState{EAccountSourceState::Unavailable};
-	EAccountSourceState githubState{EAccountSourceState::Unavailable};
-	std::optional<AccountGitIdentity> gitIdentity;
-	std::vector<GitHubCliAccount> githubAccounts;
-	std::uint64_t revision{};
+//! A self-contained read of both sources. Only the refresh owner may stamp
+//! a revision or replace a non-terminal result before publishing it.
+class AccountDiscoverySnapshot final {
+	friend class AccountDiscoveryService;
+public:
+	AccountDiscoverySnapshot(EAccountDiscoveryState state = EAccountDiscoveryState::Stopped,
+		EAccountSourceState git = EAccountSourceState::Unavailable,
+		EAccountSourceState github = EAccountSourceState::Unavailable,
+		std::optional<AccountGitIdentity> identity = {}, std::vector<GitHubCliAccount> accounts = {}) noexcept
+		: m_state(state), m_gitState(git), m_githubState(github),
+		  m_gitIdentity(std::move(identity)), m_githubAccounts(std::move(accounts)) {}
 
-	[[nodiscard]] bool operator==(const AccountDiscoverySnapshot&) const noexcept = default;
+	[[nodiscard]] EAccountDiscoveryState State() const noexcept { return m_state; }
+	[[nodiscard]] EAccountSourceState GitState() const noexcept { return m_gitState; }
+	[[nodiscard]] EAccountSourceState GitHubState() const noexcept { return m_githubState; }
+	[[nodiscard]] const auto& GitIdentity() const noexcept { return m_gitIdentity; }
+	[[nodiscard]] const auto& GitHubAccounts() const noexcept { return m_githubAccounts; }
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+	//! Distinct publications can be rejected before comparing bounded account
+	//! lists. Equal revisions from independent services still compare by value.
+	[[nodiscard]] bool operator==(const AccountDiscoverySnapshot& other) const noexcept
+	{
+		return m_revision == other.m_revision && m_state == other.m_state
+			&& m_gitState == other.m_gitState && m_githubState == other.m_githubState
+			&& m_gitIdentity == other.m_gitIdentity && m_githubAccounts == other.m_githubAccounts;
+	}
+
+private:
+	EAccountDiscoveryState m_state;
+	EAccountSourceState m_gitState;
+	EAccountSourceState m_githubState;
+	std::optional<AccountGitIdentity> m_gitIdentity;
+	std::vector<GitHubCliAccount> m_githubAccounts;
+	std::uint64_t m_revision = 0;
 };
 
 //! Parser result intentionally contains only display-safe account data.
@@ -139,36 +179,53 @@ enum class EGitHubAuthParseStatus : std::uint8_t {
 	Oversized,
 };
 
-struct GitHubAuthParseResult final {
-	EGitHubAuthParseStatus status{EGitHubAuthParseStatus::Invalid};
-	std::vector<GitHubCliAccount> accounts;
+class GitHubAuthParseResult final {
+public:
+	GitHubAuthParseResult(EGitHubAuthParseStatus outcome = EGitHubAuthParseStatus::Invalid,
+		std::vector<GitHubCliAccount> accounts = {}) noexcept
+		: status(outcome), m_accounts(std::move(accounts)) {}
 
+	const EGitHubAuthParseStatus status;
 	[[nodiscard]] bool Succeeded() const noexcept
 	{
 		return status == EGitHubAuthParseStatus::Ready
 			|| status == EGitHubAuthParseStatus::Partial;
 	}
+	[[nodiscard]] const auto& Accounts() const noexcept { return m_accounts; }
+	[[nodiscard]] std::vector<GitHubCliAccount> TakeAccounts() && noexcept { return std::move(m_accounts); }
+
+private:
+	std::vector<GitHubCliAccount> m_accounts;
 };
 
 //! The safe gh runner accepts no caller-supplied command arguments. The
 //! implementation always invokes exactly `auth status --json hosts`.
 struct GhAuthStatusRequest final {
-	std::wstring workingDirectory;
-	std::uint32_t timeoutMilliseconds{kDefaultAccountCommandTimeoutMilliseconds};
-	std::size_t maximumOutputBytes{kDefaultAccountCommandOutputBytes};
-	AccountDiscoveryLimits limits{};
+	const std::wstring workingDirectory;
+	const std::uint32_t timeoutMilliseconds{kDefaultAccountCommandTimeoutMilliseconds};
+	const std::size_t maximumOutputBytes{kDefaultAccountCommandOutputBytes};
+	const AccountDiscoveryLimits limits{};
 
 	[[nodiscard]] bool IsValid() const noexcept;
 };
 
-struct GhAuthStatusResult final {
-	EAccountCommandStatus status{EAccountCommandStatus::InvalidRequest};
-	int exitCode{-1};
+class GhAuthStatusResult final {
+public:
+	GhAuthStatusResult(EAccountCommandStatus outcome = EAccountCommandStatus::InvalidRequest,
+		int code = -1, GitHubAuthParseResult records = {}) noexcept
+		: status(outcome), exitCode(code), m_records(std::move(records)) {}
+
+	const EAccountCommandStatus status;
+	const int exitCode;
 	//! Only parser status and display-safe records cross this process boundary.
 	//! Raw stdout is consumed and destroyed inside RunGhAuthStatus, so token,
 	//! scope, and token-source members cannot escape through this result.
-	EGitHubAuthParseStatus parseStatus{EGitHubAuthParseStatus::Invalid};
-	std::vector<GitHubCliAccount> accounts;
+	[[nodiscard]] EGitHubAuthParseStatus ParseStatus() const noexcept { return m_records.status; }
+	[[nodiscard]] bool Empty() const noexcept { return m_records.Accounts().empty(); }
+	[[nodiscard]] auto TakeAccounts() && noexcept { return std::move(m_records).TakeAccounts(); }
+
+private:
+	GitHubAuthParseResult m_records;
 };
 
 using GhAuthStatusRunner = std::function<GhAuthStatusResult(
@@ -178,8 +235,8 @@ using GitAccountRunner = std::function<scm::GitExecutionResult(
 	const scm::GitExecutionRequest&, HANDLE stop)>;
 
 struct AccountDiscoveryRunners final {
-	GitAccountRunner runGit;
-	GhAuthStatusRunner runGhAuthStatus;
+	const GitAccountRunner runGit;
+	const GhAuthStatusRunner runGhAuthStatus;
 };
 
 //! Parse the `hosts` object returned by `gh auth status --json hosts`.
@@ -214,8 +271,8 @@ namespace detail {
 //! platform::security::VerifyGitHubCliTrust; tests substitute both so each
 //! branch is covered without a real gh.exe or a real signature.
 struct GhExecutableGate final {
-	std::function<std::optional<std::wstring>()> resolveExecutable;
-	std::function<bool(std::wstring_view)> verifyExecutableTrust;
+	const std::function<std::optional<std::wstring>()> resolveExecutable;
+	const std::function<bool(std::wstring_view)> verifyExecutableTrust;
 };
 
 //! The gate-checking RunGhAuthStatus. The public overload binds the real
@@ -253,13 +310,11 @@ the worker, and publishes Stopped before returning.
 */
 class AccountDiscoveryService final {
 public:
-	explicit AccountDiscoveryService(
-		AccountDiscoveryFunction discover = {},
-		AccountDiscoveryRequest defaults = {});
+	AccountDiscoveryService();
+	explicit AccountDiscoveryService(AccountDiscoveryFunction discover);
+	//! The refresh supplies the directory. Defaults supply its time, output and account limits.
+	AccountDiscoveryService(AccountDiscoveryFunction discover, AccountDiscoveryRequest defaults);
 	~AccountDiscoveryService();
-
-	AccountDiscoveryService(const AccountDiscoveryService&) = delete;
-	AccountDiscoveryService& operator=(const AccountDiscoveryService&) = delete;
 
 	[[nodiscard]] EAccountRefreshResult RequestRefresh(std::wstring workingDirectory);
 	[[nodiscard]] AccountDiscoverySnapshot Snapshot() const;
@@ -268,21 +323,8 @@ public:
 	void Stop() noexcept;
 
 private:
-	[[nodiscard]] std::uint64_t NextRevisionLocked() noexcept;
-	void PublishWorkerResult(AccountDiscoverySnapshot result) noexcept;
-
-	const AccountDiscoveryFunction m_discover;
-	const AccountDiscoveryRequest m_defaults;
-	mutable std::mutex m_mutex;
-	std::condition_variable m_condition;
-	std::thread m_worker;
-	std::thread::id m_workerId{};
-	HANDLE m_stopEvent{};
-	AccountDiscoverySnapshot m_snapshot;
-	bool m_workerRunning{};
-	bool m_stopJoining{};
-	bool m_stopping{};
-	std::uint64_t m_revision{};
+	class RefreshWorker;
+	const std::unique_ptr<RefreshWorker> m_worker;
 };
 
 } // namespace workbench::account

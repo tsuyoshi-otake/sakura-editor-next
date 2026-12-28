@@ -5,11 +5,12 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/TerminalAgentPresence.h"
+#include "terminal/presentation/TerminalAgentPresence.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
+#include <iterator>
 
 namespace terminal {
 namespace {
@@ -223,9 +224,7 @@ std::wstring TerminalAgentSessionTitle( const std::wstring_view sequenceTitle )
 {
 	std::wstring cleaned;
 	cleaned.reserve(sequenceTitle.size());
-	for( const wchar_t character : sequenceTitle ) {
-		if( !IsControlCharacter(character) ) cleaned.push_back(character);
-	}
+	std::ranges::remove_copy_if(sequenceTitle, std::back_inserter(cleaned), IsControlCharacter);
 	std::wstring_view view(cleaned);
 	while( !view.empty() && (IsSessionTitleBlank(view.front()) || IsLeadingStatusGlyph(view.front())) ) {
 		view.remove_prefix(1);
@@ -327,7 +326,8 @@ std::vector<std::uint32_t> TerminalAgentPresenceTracker::AgentProcessIds(
 	const auto found = m_tabs.find(tabId);
 	if( found == m_tabs.end() ) return result;
 	result.reserve(found->second.agentProcesses.size());
-	for( const auto& process : found->second.agentProcesses ) result.push_back(process.processId);
+	std::ranges::transform(found->second.agentProcesses, std::back_inserter(result),
+		&TerminalBackendJobProcess::processId);
 	return result;
 }
 
@@ -337,11 +337,10 @@ std::vector<TerminalBackendJobProcess> TerminalAgentPresenceTracker::AgentProces
 	std::vector<TerminalBackendJobProcess> result;
 	const auto found = m_tabs.find(tabId);
 	if( found == m_tabs.end() || !found->second.resolved ) return result;
-	for( const auto& process : found->second.agentProcesses ) {
-		if( TerminalAgentKindFromImageFileName(process.imageFileName) == found->second.resolved ) {
-			result.push_back(process);
-		}
-	}
+	std::ranges::copy_if(found->second.agentProcesses, std::back_inserter(result),
+		[resolved = found->second.resolved](const auto& process) {
+			return TerminalAgentKindFromImageFileName(process.imageFileName) == resolved;
+		});
 	std::stable_sort(result.begin(), result.end(), []( const auto& left, const auto& right ) {
 		// 0 means unknown, so it never counts as the oldest.
 		return left.creationTime != 0 && (right.creationTime == 0 || left.creationTime < right.creationTime);

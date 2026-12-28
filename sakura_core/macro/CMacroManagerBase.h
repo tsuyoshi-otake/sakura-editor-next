@@ -16,25 +16,18 @@
 #pragma once
 
 #include <Windows.h>
+#include <functional>
 class CEditView;
-
-class CMacroBeforeAfter {
-public:
-	CMacroBeforeAfter() : m_nOpeBlkCount(0), m_bDrawSwitchOld(true){};
-	virtual ~CMacroBeforeAfter(){};
-	virtual void ExecKeyMacroBefore( class CEditView* pcEditView, int flags );
-	virtual void ExecKeyMacroAfter( class CEditView* pcEditView, int flags, bool bRet );
-private:
-	int m_nOpeBlkCount;
-	bool m_bDrawSwitchOld;
-};
 
 /*!
 	@brief マクロを処理するエンジン部分の基底クラス
 
 */
-class CMacroManagerBase : CMacroBeforeAfter {
+class CMacroManagerBase {
 public:
+	//! Execute synchronously against the initiating view. Every nested call
+	//! restores its own operation depth and draw switch, including on failure.
+	static bool InvokeInView(CEditView& view, const std::function<bool()>& invoke);
 
 	/*! キーボードマクロの実行
 	

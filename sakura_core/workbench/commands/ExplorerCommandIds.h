@@ -8,9 +8,17 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
 namespace workbench::commands {
+
+//! The registered command fixes the operation. No caller-supplied URI
+//! or optional argument can turn a Recycle Bin request into a permanent one.
+enum class EExplorerRemoval : std::uint8_t {
+	RecycleBin,
+	Permanent,
+};
 
 //! These are VS Code's own command IDs (fileActions.contribution.ts and the
 //! electron-browser revealFileInOS contribution), not a parallel naming scheme.

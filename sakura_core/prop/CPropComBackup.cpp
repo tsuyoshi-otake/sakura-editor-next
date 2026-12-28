@@ -20,6 +20,7 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "prop/CPropCommon.h"
 #include "util/shell.h"
 #include "util/window.h"
@@ -60,28 +61,16 @@ static const DWORD p_helpids[] = {	//10000
 };
 //@@@ 2001.02.04 End
 
-//	From Here Jun. 2, 2001 genta
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropBackup::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropBackup::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
-//	To Here Jun. 2, 2001 genta
 
 /* メッセージ処理 */
-INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CPropBackup::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	const auto hWndDlg = hwndDlg;
 
 	WORD		wNotifyCode;
 	WORD		wID;
-	NMHDR*		pNMHDR;
+	const auto* pNMHDR = event.Notification();
 //	int			nDummy;
 //	int			nCharChars;
 
@@ -90,8 +79,6 @@ INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 	case WM_INITDIALOG:
 		/* ダイアログデータの設定 Backup */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		/* ユーザーがエディット コントロールに入力できるテキストの長さを制限する */
 		//	Oct. 5, 2002 genta バックアップフォルダー名の入力サイズを指定
@@ -103,7 +90,6 @@ INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 		return TRUE;
 
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 			switch( pNMHDR->code ){
 			case PSN_HELP:
@@ -115,7 +101,7 @@ INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_BACKUP;
+				ActivatePage(ID_PROPCOM_PAGENUM_BACKUP);
 				return TRUE;
 			default:
 				break;
@@ -156,7 +142,7 @@ INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 					ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_BACKUPFOLDER, szFolder, int(std::size(szFolder)));
 
 					if( SelectDir( hwndDlg, LS(STR_PROPCOMBK_SEL_FOLDER), szFolder, szFolder ) ){
-						wcscpy( m_Common.m_sBackup.m_szBackUpFolder, szFolder );
+						wcscpy_s( m_Common.m_sBackup.m_szBackUpFolder, szFolder );
 						ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_BACKUPFOLDER, m_Common.m_sBackup.m_szBackUpFolder );
 					}
 					UpdateBackupFile( hwndDlg );
@@ -185,20 +171,8 @@ INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -212,7 +186,7 @@ INT_PTR CPropBackup::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 		IDC_RADIO_BACKUP_TYPE2
 		を廃止してレイアウト変更
 */
-void CPropBackup::SetData( HWND hwndDlg )
+void CPropBackup::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 //	BOOL	bRet;
 
@@ -307,7 +281,7 @@ void CPropBackup::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 */
-int CPropBackup::GetData( HWND hwndDlg )
+int CPropBackup::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	/* バックアップの作成 */
 	m_Common.m_sBackup.m_bBackUp = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_BACKUP );
@@ -421,13 +395,13 @@ int CPropBackup::GetData( HWND hwndDlg )
 	                       ・詳細設定OFF項目が非表示ではなかったので隠れていてもTooltipヘルプが表示される
 	                       ・詳細設定ONなのにバックアップ作成OFFだと詳細設定OFF項目のほうが表示される
 */
-static inline void ShowEnable(HWND hWnd, BOOL bShow, BOOL bEnable)
+static inline void ShowEnable(cxx::WindowMessage::Handle hWnd, BOOL bShow, BOOL bEnable)
 {
 	::ShowWindow( hWnd, bShow? SW_SHOW: SW_HIDE );
 	::EnableWindow( hWnd, bEnable && bShow );		// bShow=false,bEnable=trueの場合ショートカットキーが変な動きをするので修正	2010/5/27 Uchi
 }
 
-void CPropBackup::EnableBackupInput(HWND hwndDlg)
+void CPropBackup::EnableBackupInput(cxx::WindowMessage::Handle hwndDlg)
 {
 	#define SHOWENABLE(id, show, enable) ShowEnable( ::GetDlgItem( hwndDlg, id ), show, enable )
 
@@ -484,7 +458,7 @@ void CPropBackup::EnableBackupInput(HWND hwndDlg)
 	@note 詳細設定切り替え時のデフォルトをオプションに合わせるため、
 		m_szBackUpPathAdvanced を更新する
 */
-void CPropBackup::UpdateBackupFile(HWND hwndDlg)	//	バックアップファイルの詳細設定
+void CPropBackup::UpdateBackupFile(cxx::WindowMessage::Handle hwndDlg)	//	バックアップファイルの詳細設定
 {
 	wchar_t temp[MAX_PATH];
 	/* バックアップを作成するファイル */ // 20051107 aroka

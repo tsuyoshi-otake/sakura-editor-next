@@ -6,6 +6,10 @@
  */
 
 #include "StdAfx.h"
+#include "platform/foundation/ListenerRegistry.h"
+#include <numeric>
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/tasks/TaskExecutionService.h"
 
@@ -19,11 +23,33 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 
 namespace workbench::tasks {
 namespace {
+
+using TaskListenerRegistry = platform::foundation::ListenerRegistry<
+	std::uint64_t, TaskExecutionListener, ITaskExecutionSubscription>;
+
+// A reservation must reach both its lookup and its replay journal before
+// becoming visible. The caller holds the service mutex for the whole scope.
+template<class Map>
+class PendingInsertion final {
+public:
+	PendingInsertion(Map& entries, typename Map::iterator position) noexcept
+		: m_entries(entries), m_position(position) {}
+	PendingInsertion(const PendingInsertion&) = delete;
+	PendingInsertion& operator=(const PendingInsertion&) = delete;
+	~PendingInsertion() { if (!m_committed) m_entries.erase(m_position); }
+	void Commit() noexcept { m_committed = true; }
+
+private:
+	Map& m_entries;
+	const typename Map::iterator m_position;
+	bool m_committed{};
+};
 
 constexpr std::size_t kMaximumOperationIdBytes = 160;
 constexpr std::size_t kMaximumDiagnosticCharacters = 4'096;
@@ -47,22 +73,22 @@ bool IsBoundedArgument(const std::wstring_view value) noexcept
 
 bool IsValidStartDefinition(const TaskExecutionStartRequest& request) noexcept
 {
-	const auto& definition = request.definition;
-	if (!definition.IsRunnable() || !IsBoundedText(definition.label, kMaximumTaskLabelCharacters)
-		|| !IsBoundedText(definition.command) || definition.arguments.size() > kMaximumTaskArguments
-		|| definition.environment.size() > 64
-		|| (definition.workingDirectory && !IsBoundedText(*definition.workingDirectory))
-		|| request.initialSize.columns == 0 || request.initialSize.rows == 0
-		|| request.initialSize.columns > kMaximumTerminalColumns || request.initialSize.rows > kMaximumTerminalRows) return false;
-	std::size_t total = definition.label.size() + definition.command.size();
-	if (definition.workingDirectory) total += definition.workingDirectory->size();
-	for (const auto& argument : definition.arguments) {
+	const auto& definition = request.Definition();
+	if (!definition.IsRunnable() || !IsBoundedText(definition.Label(), kMaximumTaskLabelCharacters)
+		|| !IsBoundedText(definition.Command()) || definition.Arguments().size() > kMaximumTaskArguments
+		|| definition.Environment().size() > 64
+		|| (definition.WorkingDirectory() && !IsBoundedText(*definition.WorkingDirectory()))
+		|| request.InitialSize().Empty()
+		|| request.InitialSize().Columns() > kMaximumTerminalColumns || request.InitialSize().Rows() > kMaximumTerminalRows) return false;
+	std::size_t total = definition.Label().size() + definition.Command().size();
+	if (definition.WorkingDirectory()) total += definition.WorkingDirectory()->size();
+	for (const auto& argument : definition.Arguments()) {
 		// Empty arguments are meaningful process/shell tokens and must survive
 		// unchanged; only their size and control-character content are bounded.
 		if (!IsBoundedArgument(argument) || argument.size() > kMaximumTaskPayloadCharacters - total) return false;
 		total += argument.size();
 	}
-	for (const auto& [name, value] : definition.environment) {
+	for (const auto& [name, value] : definition.Environment()) {
 		if (!IsBoundedText(name, 128) || name.find(L'=') != std::wstring::npos
 			|| value.size() > 16 * 1024 || value.find(L'\0') != std::wstring::npos) return false;
 		total += name.size() + value.size();
@@ -92,30 +118,31 @@ bool ResolveLinuxDirectory(const std::wstring& folder, std::wstring& directory)
 
 // Resolve exactly once, against the artifact's own folder. Text inserted from
 // the filesystem must never be reparsed as a template or executable script.
-bool PrepareTaskLaunch(const TaskExecutionStartRequest& request, TaskTerminalLaunchRequest& launch)
+std::optional<TaskTerminalLaunchRequest> PrepareTaskLaunch(const TaskExecutionStartRequest& request)
 {
-	const auto& definition = request.definition;
+	const auto& definition = request.Definition();
+	std::optional<TaskRemoteScope> remoteScope;
 	std::wstring folder;
-	const bool linuxSource = definition.sourceUri && definition.sourceUri->Scheme() == L"vscode-remote";
-	const bool linuxFolder = definition.folderUri && definition.folderUri->Scheme() == L"vscode-remote";
+	const bool linuxSource = definition.SourceUri() && definition.SourceUri()->Scheme() == L"vscode-remote";
+	const bool linuxFolder = definition.FolderUri() && definition.FolderUri()->Scheme() == L"vscode-remote";
 	if (linuxSource || linuxFolder) {
-		if (!linuxSource || !linuxFolder) return false;
-		const auto& source = *definition.sourceUri;
-		const auto& root = *definition.folderUri;
-		launch.remoteScope = TaskRemoteScope{ root, definition.generation };
-		if (!launch.remoteScope->IsValid() || !source.HasAuthority() || source.Query() || source.Fragment() ||
-			source.Authority() != root.Authority()) return false;
+		if (!linuxSource || !linuxFolder) return std::nullopt;
+		const auto& source = *definition.SourceUri();
+		const auto& root = *definition.FolderUri();
+		remoteScope.emplace(root, definition.Generation());
+		if (!remoteScope->IsValid() || !source.HasAuthority() || source.Query() || source.Fragment() ||
+			source.Authority() != root.Authority()) return std::nullopt;
 		folder = root.Path();
 		const auto expected = folder + (folder == L"/" ? L".vscode/tasks.json" : L"/.vscode/tasks.json");
-		if (source.Path() != expected) return false;
+		if (source.Path() != expected) return std::nullopt;
 	}
-	else if (definition.folderUri) {
-		auto path = definition.folderUri->ToWindowsPath();
-		if (!path || !IsBoundedText(*path.value) || !std::filesystem::path(*path.value).is_absolute()) return false;
-		folder = std::move(*path.value);
+	else if (definition.FolderUri()) {
+		auto path = definition.FolderUri()->ToWindowsPath();
+		if (!path || !IsBoundedText(*path.Value()) || !std::filesystem::path(*path.Value()).is_absolute()) return std::nullopt;
+		folder = std::move(path).TakeValue();
 	}
 	constexpr std::wstring_view placeholder = L"${workspaceFolder}";
-	std::size_t total = definition.label.size();
+	std::size_t total = definition.Label().size();
 	const auto expand = [&](std::wstring_view input, std::wstring& result, std::size_t maximum = 4096) {
 		while (true) {
 			const auto pos = input.find(L"${");
@@ -131,62 +158,73 @@ bool PrepareTaskLaunch(const TaskExecutionStartRequest& request, TaskTerminalLau
 		total += result.size();
 		return total <= kMaximumTaskPayloadCharacters;
 	};
-	launch.executionKind = definition.executionKind;
-	auto& options = launch.terminalLaunchOptions;
-	options.initialSize = request.initialSize;
-	if (definition.workingDirectory) {
-		if (!expand(*definition.workingDirectory, options.workingDirectory)) return false;
+	std::wstring workingDirectory;
+	std::wstring executable;
+	std::vector<std::wstring> processArguments;
+	std::vector<terminal::TerminalEnvironmentOverride> overrides;
+	if (definition.WorkingDirectory()) {
+		if (!expand(*definition.WorkingDirectory(), workingDirectory)) return std::nullopt;
 		if (linuxFolder) {
-			total -= options.workingDirectory.size();
-			if (!ResolveLinuxDirectory(folder, options.workingDirectory)) return false;
-			total += options.workingDirectory.size();
+			total -= workingDirectory.size();
+			if (!ResolveLinuxDirectory(folder, workingDirectory)) return std::nullopt;
+			total += workingDirectory.size();
 		}
 		else {
-			const std::filesystem::path directory(options.workingDirectory);
+			const std::filesystem::path directory(workingDirectory);
 			if (directory.is_relative()) {
-				if (folder.empty() || directory.has_root_path()) return false;
-				total -= options.workingDirectory.size();
-				options.workingDirectory = (std::filesystem::path(folder) / directory).lexically_normal().native();
-				if (!IsBoundedText(options.workingDirectory)) return false;
-				total += options.workingDirectory.size();
+				if (folder.empty() || directory.has_root_path()) return std::nullopt;
+				total -= workingDirectory.size();
+				workingDirectory = (std::filesystem::path(folder) / directory).lexically_normal().native();
+				if (!IsBoundedText(workingDirectory)) return std::nullopt;
+				total += workingDirectory.size();
 			}
 		}
 	}
 	else {
-		options.workingDirectory = folder;
+		workingDirectory = folder;
 		total += folder.size();
 	}
-	const bool shell = launch.executionKind == ETaskExecutionKind::Shell;
-	if (shell && definition.command.find(placeholder) != std::wstring::npos) {
+	std::wstring shellCommand;
+	std::vector<std::wstring> shellArguments;
+	bool shellCommandIsPath = false;
+	const bool shell = definition.ExecutionKind() == ETaskExecutionKind::Shell;
+	if (shell && definition.Command().find(placeholder) != std::wstring::npos) {
 		// Only support the executable form. Substituting user-controlled paths
 		// into arbitrary shell source would require a shell-specific parser.
-		if (!definition.command.starts_with(placeholder) || definition.command.size() <= placeholder.size()
-			|| (definition.command[placeholder.size()] != L'/' &&
-				(linuxFolder || definition.command[placeholder.size()] != L'\\'))) return false;
-		launch.shellCommandIsPath = true;
+		if (!definition.Command().starts_with(placeholder) || definition.Command().size() <= placeholder.size()
+			|| (definition.Command()[placeholder.size()] != L'/' &&
+				(linuxFolder || definition.Command()[placeholder.size()] != L'\\'))) return std::nullopt;
+		shellCommandIsPath = true;
 	}
-	if (!expand(definition.command, shell ? launch.shellCommand : options.executablePath)) return false;
-	if (linuxFolder && launch.shellCommandIsPath && !IsLinuxPath(launch.shellCommand)) return false;
-	auto& arguments = shell ? launch.shellArguments : options.arguments;
-	arguments.reserve(definition.arguments.size());
-	for (const auto& argument : definition.arguments) {
-		if (!expand(argument, arguments.emplace_back())) return false;
-	}
-	options.environmentOverrides.reserve(definition.environment.size());
-	for (const auto& [name, value] : definition.environment) {
-		if (linuxFolder && name.find(L"${") != name.npos) return false;
+	if (!expand(definition.Command(), shell ? shellCommand : executable)) return std::nullopt;
+	if (linuxFolder && shellCommandIsPath && !IsLinuxPath(shellCommand)) return std::nullopt;
+	auto& arguments = shell ? shellArguments : processArguments;
+	arguments.reserve(definition.Arguments().size());
+	const auto& sources = definition.Arguments();
+	if (!std::accumulate(sources.begin(), sources.end(), true, [&](bool valid, const auto& argument) {
+		return valid && expand(argument, arguments.emplace_back());
+	})) return std::nullopt;
+	overrides.reserve(definition.Environment().size());
+	for (const auto& [name, value] : definition.Environment()) {
+		if (linuxFolder && name.find(L"${") != name.npos) return std::nullopt;
 		total += name.size();
 		std::wstring resolved;
-		if (!expand(value, resolved, 16 * 1024)) return false;
-		options.environmentOverrides.push_back({ name, std::move(resolved) });
+		if (!expand(value, resolved, 16 * 1024)) return std::nullopt;
+		overrides.push_back({ name, std::move(resolved) });
 	}
-	return true;
+	terminal::TerminalLaunchOptions options{ std::move(executable), std::move(processArguments),
+		std::move(workingDirectory), request.InitialSize() };
+	options.ReplaceEnvironment(std::move(overrides));
+	return std::optional<TaskTerminalLaunchRequest>(std::in_place,
+		definition.ExecutionKind(), std::move(options), std::move(shellCommand),
+		std::move(shellArguments), shellCommandIsPath, std::move(remoteScope));
 }
 
-std::wstring BoundedDiagnostic(std::wstring value)
+std::wstring BoundedDiagnostic(const std::wstring_view value) noexcept
 {
-	if (value.size() > kMaximumDiagnosticCharacters) value.resize(kMaximumDiagnosticCharacters);
-	return value;
+	// A missing diagnostic must never prevent the terminal transition itself.
+	try { return std::wstring(value.substr(0, kMaximumDiagnosticCharacters)); }
+	catch (const std::bad_alloc&) { return {}; }
 }
 
 void AppendToken(std::string& destination, const std::string_view value)
@@ -204,33 +242,34 @@ void AppendWideToken(std::string& destination, const std::wstring_view value)
 
 void AppendOperation(std::string& destination, const TaskExecutionOperation& operation)
 {
-	AppendToken(destination, operation.operationId);
-	AppendToken(destination, operation.expectedRevision ? std::to_string(*operation.expectedRevision) : "-");
+	AppendToken(destination, operation.Id());
+	AppendToken(destination, operation.ExpectedRevision() ? std::to_string(*operation.ExpectedRevision()) : "-");
 }
 
 std::string StartFingerprint(const TaskExecutionStartRequest& request)
 {
 	std::string result("start;");
-	AppendOperation(result, request.operation);
-	AppendWideToken(result, request.definition.label);
-	AppendToken(result, std::to_string(static_cast<unsigned int>(request.definition.executionKind)));
-	AppendWideToken(result, request.definition.command);
-	AppendToken(result, std::to_string(request.definition.arguments.size()));
-	for (const auto& argument : request.definition.arguments) AppendWideToken(result, argument);
-	AppendWideToken(result, request.definition.workingDirectory.value_or(L""));
-	AppendWideToken(result, request.definition.folderUri ? request.definition.folderUri->ToString() : L"");
-	if (request.definition.folderUri && request.definition.folderUri->Scheme() == L"vscode-remote") {
-		AppendWideToken(result, request.definition.sourceUri->ToString());
-		AppendToken(result, std::to_string(request.definition.generation));
-		AppendToken(result, std::to_string(request.definition.revision));
+	AppendOperation(result, request.Operation());
+	const auto& definition = request.Definition();
+	AppendWideToken(result, definition.Label());
+	AppendToken(result, std::to_string(static_cast<unsigned int>(definition.ExecutionKind())));
+	AppendWideToken(result, definition.Command());
+	AppendToken(result, std::to_string(definition.Arguments().size()));
+	for (const auto& argument : definition.Arguments()) AppendWideToken(result, argument);
+	AppendWideToken(result, definition.WorkingDirectory().value_or(L""));
+	AppendWideToken(result, definition.FolderUri() ? definition.FolderUri()->ToString() : L"");
+	if (definition.FolderUri() && definition.FolderUri()->Scheme() == L"vscode-remote") {
+		AppendWideToken(result, definition.SourceUri()->ToString());
+		AppendToken(result, std::to_string(definition.Generation()));
+		AppendToken(result, std::to_string(definition.Revision()));
 	}
-	AppendToken(result, std::to_string(request.definition.environment.size()));
-	for (const auto& [name, value] : request.definition.environment) {
+	AppendToken(result, std::to_string(definition.Environment().size()));
+	for (const auto& [name, value] : definition.Environment()) {
 		AppendWideToken(result, name);
 		AppendWideToken(result, value);
 	}
-	AppendToken(result, std::to_string(request.initialSize.columns));
-	AppendToken(result, std::to_string(request.initialSize.rows));
+	AppendToken(result, std::to_string(request.InitialSize().Columns()));
+	AppendToken(result, std::to_string(request.InitialSize().Rows()));
 	return result;
 }
 
@@ -280,6 +319,9 @@ bool TaskRemoteScope::Matches(const TaskRemoteScope& other) const noexcept
 struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 	enum class EStopLifecycle : std::uint8_t { Active, Stopping, Stopped };
 	struct Run final {
+	private:
+		friend struct Impl;
+		friend class TaskExecutionService;
 		std::uint64_t id{};
 		std::wstring label;
 		ETaskExecutionKind executionKind{};
@@ -292,35 +334,45 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 		std::string closingFingerprint;
 		ETaskExecutionOperationReason closeFailureReason{ ETaskExecutionOperationReason::None };
 		bool startupInFlight{};
-		bool stopCloseInitiated{};
-		bool stopCloseWaited{};
 	};
-	struct CompletedOperation final {
+	class CompletedOperation final {
+		friend struct Impl;
+		friend class TaskExecutionService;
 		std::string fingerprint;
 		TaskExecutionOperationResult result;
+	public:
+		CompletedOperation(std::string key, const TaskExecutionOperationResult& outcome)
+			: fingerprint(std::move(key)), result(outcome) {}
 	};
-	struct PendingNotification final {
+	class PendingNotification final {
+		friend struct Impl;
 		TaskExecutionServiceChange change;
-		std::vector<TaskExecutionListener> listeners;
+		std::vector<std::shared_ptr<const TaskExecutionListener>> targets;
+	public:
+		PendingNotification() = default;
+		PendingNotification(TaskExecutionServiceChange event, TaskListenerRegistry& subscriptions)
+			: change(std::move(event)), targets(subscriptions.Snapshot()) {}
 	};
 
-	mutable std::mutex mutex;
+private:
+	friend class TaskExecutionService;
+	std::mutex mutex;
 	std::condition_variable startupCondition;
 	std::condition_variable stopCondition;
 	std::condition_variable notificationDrainCondition;
 	std::shared_ptr<ITaskExecutionSessionFactory> factory;
-	TaskExecutionServiceLimits limits;
-	TaskRunObserverFactory runObserverFactory;
+	const TaskExecutionServiceLimits limits;
+	const TaskRunObserverFactory runObserverFactory;
 	std::map<std::uint64_t, Run> runs;
 	std::map<std::string, CompletedOperation, std::less<>> completedOperations;
 	std::deque<std::string> completedOperationOrder;
-	std::map<TaskExecutionSubscriptionId, TaskExecutionListener> subscriptions;
+	const std::shared_ptr<TaskListenerRegistry> subscriptions = std::make_shared<TaskListenerRegistry>();
 	std::deque<PendingNotification> pendingNotifications;
 	std::uint64_t revision{ 1 };
 	std::uint64_t nextRunId{ 1 };
 	std::size_t activeRunCount{};
 	std::uint64_t droppedNotificationCount{};
-	TaskExecutionSubscriptionId nextSubscriptionId{ 1 };
+	std::uint64_t nextSubscriptionId{ 1 };
 	bool drainingNotifications{};
 	std::thread::id notificationDrainerThread;
 	bool stopped{};
@@ -331,6 +383,7 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 	TaskExecutionOperationResult completedStopResult;
 	bool dispatcherDeferredStopRequested{};
 	inline static thread_local Impl* s_notificationDispatchingImpl{};
+public:
 
 	[[nodiscard]] bool TakeDispatcherDeferredStopRequest()
 	{
@@ -346,8 +399,9 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 		// per-run terminal diagnostic remains in the snapshot, while this avoids a
 		// final string allocation from trapping every later Stop caller in Stopping.
 		result.diagnostic.clear();
+		// Stop already rejected further admissions. Release captures outside the model lock.
+		subscriptions->Clear();
 		std::lock_guard lock(mutex);
-		subscriptions.clear();
 		result.revision = revision;
 		completedStopResult.status = result.status;
 		completedStopResult.reason = result.reason;
@@ -369,8 +423,7 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 		// to Stop recursively from the dispatcher.
 		if (s_notificationDispatchingImpl == this) return;
 		if (!TakeDispatcherDeferredStopRequest()) return;
-		try { (void)Stop(); }
-		catch (...) {
+		if (!platform::foundation::CallbackBoundary::Try([&] { (void)Stop(); })) {
 			// Stop publishes a terminal result after it becomes the owner. If an
 			// exception happened before ownership, retain one request for a later
 			// safe notification boundary instead of losing it.
@@ -381,16 +434,8 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 
 	explicit Impl(std::shared_ptr<ITaskExecutionSessionFactory> initialFactory, TaskExecutionServiceLimits initialLimits,
 		TaskRunObserverFactory initialObserverFactory)
-		: factory(std::move(initialFactory)), limits(std::move(initialLimits)),
-		runObserverFactory(std::move(initialObserverFactory))
-	{
-		if (limits.maximumActiveRuns == 0) limits.maximumActiveRuns = 1;
-		if (limits.maximumRetainedRuns == 0) limits.maximumRetainedRuns = 1;
-		if (limits.maximumSubscriptions == 0) limits.maximumSubscriptions = 1;
-		if (limits.maximumRememberedOperations == 0) limits.maximumRememberedOperations = 1;
-		if (limits.maximumPendingNotifications == 0) limits.maximumPendingNotifications = 1;
-		if (limits.sessionCloseTimeout < std::chrono::milliseconds::zero()) limits.sessionCloseTimeout = std::chrono::milliseconds::zero();
-	}
+		: factory(std::move(initialFactory)), limits(initialLimits.Effective()),
+		runObserverFactory(std::move(initialObserverFactory)) {}
 
 	[[nodiscard]] TaskExecutionOperationResult Current(const ETaskExecutionOperationStatus status, const ETaskExecutionOperationReason reason) const noexcept
 	{
@@ -403,8 +448,12 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 			found->second = CompletedOperation { std::move(fingerprint), result };
 			return;
 		}
-		completedOperations.emplace(operationId, CompletedOperation { std::move(fingerprint), result });
+		// Commit the lookup and its eviction position together. An allocation
+		// failure must not leave an invisible, permanently retained reservation.
+		const auto entry = completedOperations.emplace(operationId, CompletedOperation{ std::move(fingerprint), result }).first;
+		PendingInsertion pending(completedOperations, entry);
 		completedOperationOrder.push_back(std::move(operationId));
+		pending.Commit();
 		while (completedOperationOrder.size() > limits.maximumRememberedOperations) {
 			const auto oldest = std::move(completedOperationOrder.front());
 			completedOperationOrder.pop_front();
@@ -414,7 +463,7 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 
 	[[nodiscard]] std::optional<TaskExecutionOperationResult> ReplayLocked(const TaskExecutionOperation& operation, const std::string_view fingerprint)
 	{
-		const auto found = completedOperations.find(operation.operationId);
+		const auto found = completedOperations.find(operation.Id());
 		if (found == completedOperations.end()) return std::nullopt;
 		if (found->second.fingerprint != fingerprint) return Current(ETaskExecutionOperationStatus::Conflict, ETaskExecutionOperationReason::OperationIdConflict);
 		auto result = found->second.result;
@@ -423,20 +472,22 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 		return result;
 	}
 
+	void RecordDroppedNotificationLocked() noexcept
+	{
+		if (droppedNotificationCount != std::numeric_limits<std::uint64_t>::max()) ++droppedNotificationCount;
+	}
+
 	void QueueNotificationLocked(const Run& run)
 	{
 		if (pendingNotifications.size() >= limits.maximumPendingNotifications) {
-			if (droppedNotificationCount != std::numeric_limits<std::uint64_t>::max()) ++droppedNotificationCount;
+			RecordDroppedNotificationLocked();
 			return;
 		}
-		try {
-			PendingNotification pending { { revision, run.id, ChangeForState(run.state), run.state }, {} };
-			pending.listeners.reserve(subscriptions.size());
-			for (const auto& subscription : subscriptions) pending.listeners.push_back(subscription.second);
-			pendingNotifications.push_back(std::move(pending));
-		}
-		catch (...) {
-			if (droppedNotificationCount != std::numeric_limits<std::uint64_t>::max()) ++droppedNotificationCount;
+		if (!platform::foundation::CallbackBoundary::Try([&] {
+			pendingNotifications.emplace_back(
+				TaskExecutionServiceChange{ revision, run.id, ChangeForState(run.state), run.state }, *subscriptions);
+		})) {
+			RecordDroppedNotificationLocked();
 		}
 	}
 
@@ -457,9 +508,16 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 			drainingNotifications = true;
 			notificationDrainerThread = std::this_thread::get_id();
 		}
+		// Copying or destroying a listener can also reenter Stop. Defer it until
+		// this dispatcher has released every acquired batch.
+		class DispatchScope final {
+			Impl* previous;
+		public:
+			explicit DispatchScope(Impl* current) : previous(Impl::s_notificationDispatchingImpl) { Impl::s_notificationDispatchingImpl = current; }
+			~DispatchScope() { Impl::s_notificationDispatchingImpl = previous; }
+		} dispatchScope(this);
 		for (;;) {
 			PendingNotification pending;
-			std::vector<TaskExecutionListener> listeners;
 			{
 				std::lock_guard lock(mutex);
 				if (pendingNotifications.empty()) {
@@ -470,16 +528,20 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 				}
 				pending = std::move(pendingNotifications.front());
 				pendingNotifications.pop_front();
-				listeners = std::move(pending.listeners);
+			}
+			std::vector<TaskExecutionListener> listeners;
+			if (!platform::foundation::CallbackBoundary::Try([&] {
+				listeners.reserve(pending.targets.size());
+				std::ranges::transform(pending.targets, std::back_inserter(listeners),
+					[](const auto& target) -> const TaskExecutionListener& { return *target; });
+			})) {
+				std::lock_guard lock(mutex);
+				RecordDroppedNotificationLocked();
+				continue;
 			}
 			for (const auto& listener : listeners) {
-				struct DispatchScope final {
-					Impl* previous{};
-					explicit DispatchScope(Impl* current) : previous(Impl::s_notificationDispatchingImpl) { Impl::s_notificationDispatchingImpl = current; }
-					~DispatchScope() { Impl::s_notificationDispatchingImpl = previous; }
-				} dispatchScope(this);
-				try { listener(pending.change); }
-				catch (...) { /* Listener faults are isolated from service progress. */ }
+				/* Listener faults are isolated from service progress. */
+				(void)platform::foundation::CallbackBoundary::Try([&] { listener(pending.change); });
 			}
 		}
 	}
@@ -505,55 +567,50 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 			if (found == runs.end() || IsTerminalTaskRunState(found->second.state)) return;
 			observer = found->second.observer;
 		}
-		if (!observer) return;
-		try { observer->OnOutput(bytes); }
-		catch (...) { /* A host worker must never observe a model/listener fault. */ }
+		if (observer) observer->OnOutput(bytes);
 	}
 
-	// Terminal ownership is recorded before this call, so a throwing observer can
-	// never strand a run between states; delivery precedes listener notifications
-	// so observers of the terminal change already see the finalized projection.
-	static void DeliverRunTerminalNoexcept(
-		const std::shared_ptr<ITaskRunObserver>& observer,
-		const ETaskExecutionRunState state, const std::uint32_t exitCode,
-		const std::wstring& diagnostic) noexcept
+	// Exit, startup failure and joined close all compete for one terminal
+	// transition. Prepare any optional storage before updating the run so an
+	// allocation failure cannot leave a terminal run consuming an active slot.
+	void FinishRun(const std::uint64_t runId, const ETaskExecutionRunState state,
+		const std::uint32_t exitCode, const std::wstring_view message,
+		const ETaskExecutionOperationReason failure = ETaskExecutionOperationReason::SessionCloseHostFailure)
 	{
-		if (!observer) return;
-		try { observer->OnTerminal(state, exitCode, diagnostic); }
-		catch (...) { /* Observer faults are isolated from service progress. */ }
-	}
-
-	void CompleteFromSession(const std::uint64_t runId, const TaskSessionExit exit)
-	{
+		const auto diagnostic = BoundedDiagnostic(message);
+		auto snapshotDiagnostic = BoundedDiagnostic(diagnostic);
 		std::shared_ptr<ITaskRunObserver> observer;
-		ETaskExecutionRunState terminalState{};
-		std::uint32_t terminalExitCode{};
-		std::wstring terminalDiagnostic;
+		std::shared_ptr<ITaskExecutionSession> retired;
 		{
 			std::lock_guard lock(mutex);
 			const auto found = runs.find(runId);
 			if (found == runs.end() || IsTerminalTaskRunState(found->second.state)) return;
-			const bool wasClosing = found->second.state == ETaskExecutionRunState::Closing;
-			found->second.state = exit.kind == ETaskSessionExitKind::Exited ? ETaskExecutionRunState::Exited
-				: exit.kind == ETaskSessionExitKind::Cancelled ? ETaskExecutionRunState::Cancelled : ETaskExecutionRunState::Failed;
-			found->second.exitCode = exit.exitCode;
-			found->second.diagnostic = BoundedDiagnostic(exit.diagnostic);
-			if (wasClosing && exit.kind == ETaskSessionExitKind::Failed) {
-				found->second.closeFailureReason = ETaskExecutionOperationReason::SessionCloseHostFailure;
+			auto& run = found->second;
+			if (run.state == ETaskExecutionRunState::Closing && state == ETaskExecutionRunState::Failed) {
+				run.closeFailureReason = failure;
 			}
-			found->second.session.reset();
+			run.state = state;
+			run.exitCode = exitCode;
+			run.diagnostic = std::move(snapshotDiagnostic);
+			retired = std::move(run.session);
+			observer = std::move(run.observer);
 			if (activeRunCount != 0) --activeRunCount;
 			if (revision != std::numeric_limits<std::uint64_t>::max()) ++revision;
-			// Captured before pruning can erase this run's record.
-			observer = found->second.observer;
-			terminalState = found->second.state;
-			terminalExitCode = found->second.exitCode;
-			terminalDiagnostic = found->second.diagnostic;
-			QueueNotificationLocked(found->second);
+			QueueNotificationLocked(run);
 			PruneTerminalRunsLocked();
 		}
-		DeliverRunTerminalNoexcept(observer, terminalState, terminalExitCode, terminalDiagnostic);
+		// The session destructor can enter host code. The observer must finish
+		// the projection before listeners see the terminal notification.
+		retired.reset();
+		if (observer) observer->OnTerminal(state, exitCode, diagnostic);
 		DeliverNotifications();
+	}
+
+	void CompleteFromSession(const std::uint64_t runId, const TaskSessionExit& exit)
+	{
+		const auto state = exit.Kind() == ETaskSessionExitKind::Exited ? ETaskExecutionRunState::Exited
+			: exit.Kind() == ETaskSessionExitKind::Cancelled ? ETaskExecutionRunState::Cancelled : ETaskExecutionRunState::Failed;
+		FinishRun(runId, state, exit.ExitCode(), exit.Diagnostic());
 		ProcessDeferredStop();
 	}
 
@@ -567,7 +624,7 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 		startupCondition.notify_all();
 	}
 
-	[[nodiscard]] std::chrono::steady_clock::time_point CloseDeadline() const
+	[[nodiscard]] std::chrono::steady_clock::time_point CloseDeadline()
 	{
 		std::lock_guard lock(mutex);
 		return stopDeadline.value_or(std::chrono::steady_clock::now() + limits.sessionCloseTimeout);
@@ -582,83 +639,17 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 		return session->WaitForClose(deadline);
 	}
 
-	void FinalizeClose(const std::uint64_t runId, const TaskExecutionSessionCloseResult& closeResult)
+	void FinalizeCloseAfterQuiescence(const std::uint64_t runId, const TaskExecutionSessionCloseResult& result)
 	{
-		std::shared_ptr<ITaskRunObserver> observer;
-		ETaskExecutionRunState terminalState{};
-		std::uint32_t terminalExitCode{};
-		std::wstring terminalDiagnostic;
-		{
-			std::lock_guard lock(mutex);
-			const auto found = runs.find(runId);
-			if (found == runs.end() || IsTerminalTaskRunState(found->second.state)) return;
-			auto& run = found->second;
-			if (closeResult.kind == ETaskExecutionSessionCloseKind::Closed) {
-				run.state = ETaskExecutionRunState::Closed;
-				run.exitCode = 0;
-				run.diagnostic.clear();
-			}
-			else {
-				run.state = ETaskExecutionRunState::Failed;
-				run.exitCode = closeResult.errorCode;
-				run.diagnostic = BoundedDiagnostic(closeResult.diagnostic.empty()
-					? closeResult.kind == ETaskExecutionSessionCloseKind::TimedOut
-						? L"task session close timed out"
-						: L"task session close failed"
-					: closeResult.diagnostic);
-				run.closeFailureReason = closeResult.kind == ETaskExecutionSessionCloseKind::TimedOut
-					? ETaskExecutionOperationReason::SessionCloseTimedOut : ETaskExecutionOperationReason::SessionCloseHostFailure;
-			}
-			run.session.reset();
-			if (activeRunCount != 0) --activeRunCount;
-			if (revision != std::numeric_limits<std::uint64_t>::max()) ++revision;
-			observer = run.observer;
-			terminalState = run.state;
-			terminalExitCode = run.exitCode;
-			terminalDiagnostic = run.diagnostic;
-			QueueNotificationLocked(run);
-			PruneTerminalRunsLocked();
-		}
-		DeliverRunTerminalNoexcept(observer, terminalState, terminalExitCode, terminalDiagnostic);
-		DeliverNotifications();
-	}
-
-	// The session-result contract already proves quiescence. If recording its
-	// diagnostic allocates unsuccessfully, preserve that ownership guarantee with
-	// an allocation-free terminal fallback rather than leaving Stop half-finished.
-	void FinalizeCloseAfterQuiescence(const std::uint64_t runId, const TaskExecutionSessionCloseResult& closeResult) noexcept
-	{
-		try {
-			FinalizeClose(runId, closeResult);
+		if (result.Kind() == ETaskExecutionSessionCloseKind::Closed) {
+			FinishRun(runId, ETaskExecutionRunState::Closed, 0, {});
 			return;
 		}
-		catch (...) {
-			std::shared_ptr<ITaskRunObserver> observer;
-			ETaskExecutionRunState terminalState{};
-			std::uint32_t terminalExitCode{};
-			{
-				std::lock_guard lock(mutex);
-				const auto found = runs.find(runId);
-				if (found == runs.end() || IsTerminalTaskRunState(found->second.state)) return;
-				auto& run = found->second;
-				run.state = closeResult.kind == ETaskExecutionSessionCloseKind::Closed ? ETaskExecutionRunState::Closed : ETaskExecutionRunState::Failed;
-				run.exitCode = closeResult.errorCode;
-				run.diagnostic.clear();
-				run.closeFailureReason = closeResult.kind == ETaskExecutionSessionCloseKind::TimedOut
-					? ETaskExecutionOperationReason::SessionCloseTimedOut : ETaskExecutionOperationReason::SessionCloseHostFailure;
-				run.session.reset();
-				if (activeRunCount != 0) --activeRunCount;
-				if (revision != std::numeric_limits<std::uint64_t>::max()) ++revision;
-				observer = run.observer;
-				terminalState = run.state;
-				terminalExitCode = run.exitCode;
-				QueueNotificationLocked(run);
-				PruneTerminalRunsLocked();
-			}
-			DeliverRunTerminalNoexcept(observer, terminalState, terminalExitCode, {});
-			try { DeliverNotifications(); }
-			catch (...) { /* Listener delivery is advisory after terminal ownership is recorded. */ }
-		}
+		const bool timedOut = result.Kind() == ETaskExecutionSessionCloseKind::TimedOut;
+		std::wstring_view diagnostic = result.Diagnostic();
+		if (diagnostic.empty()) diagnostic = timedOut ? L"task session close timed out" : L"task session close failed";
+		FinishRun(runId, ETaskExecutionRunState::Failed, result.ErrorCode(), diagnostic,
+			timedOut ? ETaskExecutionOperationReason::SessionCloseTimedOut : ETaskExecutionOperationReason::SessionCloseHostFailure);
 	}
 
 	[[nodiscard]] TaskExecutionOperationResult CompleteCloseOperationLocked(
@@ -675,21 +666,37 @@ struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 			result.reason = run.closeFailureReason == ETaskExecutionOperationReason::None
 				? ETaskExecutionOperationReason::SessionCloseHostFailure : run.closeFailureReason;
 		}
-		RememberLocked(request.operation.operationId, std::string(fingerprint), result);
+		RememberLocked(request.operation.Id(), std::string(fingerprint), result);
 		return result;
 	}
 };
 
+TaskExecutionServiceLimits TaskExecutionServiceLimits::Effective() const noexcept
+{
+	const auto capacity = [](std::size_t value) { return value ? value : std::size_t{ 1 }; };
+	return { capacity(maximumActiveRuns), capacity(maximumRetainedRuns), capacity(maximumSubscriptions),
+		capacity(maximumRememberedOperations), capacity(maximumPendingNotifications),
+		(std::max)(sessionCloseTimeout, std::chrono::milliseconds::zero()) };
+}
+
+TaskExecutionService::TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory)
+	: TaskExecutionService(std::move(factory), TaskExecutionServiceLimits{}) {}
+
+TaskExecutionService::TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory,
+	TaskExecutionServiceLimits limits)
+	: TaskExecutionService(std::move(factory), limits, {}) {}
+
 TaskExecutionService::TaskExecutionService(std::shared_ptr<ITaskExecutionSessionFactory> factory,
 	TaskExecutionServiceLimits limits, TaskRunObserverFactory runObserverFactory)
-	: m_impl(std::make_shared<Impl>(std::move(factory), std::move(limits), std::move(runObserverFactory)))
+	: m_impl(std::make_shared<Impl>(std::move(factory), limits, std::move(runObserverFactory)))
 {
 }
 
 TaskExecutionService::~TaskExecutionService()
 {
-	try { (void)Stop(); }
-	catch (...) { /* Destruction cannot propagate a host shutdown allocation failure. */ }
+	// Stop publishes the terminal result for any concurrent callers. An
+	// exceptional wait in this destructor cannot escape to its owner.
+	(void)platform::foundation::CallbackBoundary::Try([&] { (void)m_impl->Stop(); });
 }
 
 void TaskExecutionService::ProcessDeferredStop()
@@ -708,17 +715,17 @@ bool TaskExecutionService::IsValidOperationId(const std::string_view value) noex
 
 TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStartRequest& request)
 {
-	if (!IsValidOperationId(request.operation.operationId)) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidOperationId };
-	if ((request.definition.executionKind != ETaskExecutionKind::Shell
-			&& request.definition.executionKind != ETaskExecutionKind::Process)
-		|| request.definition.unsupportedCapabilities != ETaskUnsupportedCapability::None) {
+	if (!IsValidOperationId(request.Operation().Id())) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidOperationId };
+	if ((request.Definition().ExecutionKind() != ETaskExecutionKind::Shell
+			&& request.Definition().ExecutionKind() != ETaskExecutionKind::Process)
+		|| request.Definition().UnsupportedCapabilities() != ETaskUnsupportedCapability::None) {
 		return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::UnsupportedTask };
 	}
 	if (!IsValidStartDefinition(request)) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidTask };
-	TaskTerminalLaunchRequest launch;
-	if (!PrepareTaskLaunch(request, launch)) {
-		return { .status = ETaskExecutionOperationStatus::Rejected, .reason = ETaskExecutionOperationReason::UnsupportedTask,
-			.diagnostic = L"The task's folder, variables or expanded launch options could not be resolved." };
+	const auto launch = PrepareTaskLaunch(request);
+	if (!launch) {
+		return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::UnsupportedTask,
+			0, std::nullopt, 0, L"The task's folder, variables or expanded launch options could not be resolved." };
 	}
 	const auto fingerprint = StartFingerprint(request);
 	std::uint64_t runId{};
@@ -726,8 +733,8 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 	{
 		std::lock_guard lock(m_impl->mutex);
 		if (m_impl->stopped) return m_impl->Current(ETaskExecutionOperationStatus::Stopped, ETaskExecutionOperationReason::None);
-		if (const auto replay = m_impl->ReplayLocked(request.operation, fingerprint)) return *replay;
-		if (request.operation.expectedRevision && *request.operation.expectedRevision != m_impl->revision) {
+		if (const auto replay = m_impl->ReplayLocked(request.Operation(), fingerprint)) return *replay;
+		if (request.Operation().ExpectedRevision() && *request.Operation().ExpectedRevision() != m_impl->revision) {
 			return m_impl->Current(ETaskExecutionOperationStatus::StaleRevision, ETaskExecutionOperationReason::ExpectedRevisionMismatch);
 		}
 		if (!m_impl->factory) return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::FactoryUnavailable);
@@ -737,46 +744,40 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 		if (m_impl->nextRunId == std::numeric_limits<std::uint64_t>::max() || m_impl->revision == std::numeric_limits<std::uint64_t>::max()) {
 			return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidTask);
 		}
-		runId = m_impl->nextRunId++;
+		runId = m_impl->nextRunId;
 		Impl::Run reservedRun;
 		reservedRun.id = runId;
-		reservedRun.label = request.definition.label;
-		reservedRun.executionKind = request.definition.executionKind;
+		reservedRun.label = request.Definition().Label();
+		reservedRun.executionKind = request.Definition().ExecutionKind();
 		reservedRun.startupInFlight = true;
-		m_impl->runs.emplace(runId, std::move(reservedRun));
+		const auto run = m_impl->runs.emplace(runId, std::move(reservedRun)).first;
+		PendingInsertion pending(m_impl->runs, run);
+		m_impl->RememberLocked(request.Operation().Id(), fingerprint,
+			{ ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::None, m_impl->revision + 1, runId });
+		pending.Commit();
+		++m_impl->nextRunId;
 		++m_impl->activeRunCount;
 		++m_impl->inFlightStartCount;
 		++m_impl->revision;
-		m_impl->QueueNotificationLocked(m_impl->runs.at(runId));
-		m_impl->RememberLocked(request.operation.operationId, fingerprint,
-			{ ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::None, m_impl->revision, runId });
+		m_impl->QueueNotificationLocked(run->second);
 		factory = m_impl->factory;
 	}
-	struct StartupFinalizer final {
-		std::shared_ptr<Impl> impl;
-		std::uint64_t runId{};
-		bool completed{};
-		void Complete() noexcept
-		{
-			if (!completed) {
-				impl->EndStartup(runId);
-				completed = true;
-			}
-		}
+	// The reservation is now visible. Release it exactly once after all host
+	// work, including a late session's close, and then honor deferred Stop.
+	class StartupFinalizer final {
+	public:
+		StartupFinalizer(std::shared_ptr<Impl> owner, std::uint64_t id) noexcept
+			: m_owner(std::move(owner)), m_id(id) {}
 		~StartupFinalizer()
 		{
-			Complete();
-			// Covers every exceptional Start exit as well as the normal explicit
-			// finish path; ProcessDeferredStop waits for this in-flight reservation
-			// to clear before it may become the Stop owner.
-			impl->ProcessDeferredStop();
+			m_owner->EndStartup(m_id);
+			m_owner->ProcessDeferredStop();
 		}
-	} startupFinalizer { m_impl, runId };
+	private:
+		const std::shared_ptr<Impl> m_owner;
+		const std::uint64_t m_id;
+	} startupFinalizer{ m_impl, runId };
 	m_impl->DeliverNotifications();
-	auto finishStartup = [&] {
-		startupFinalizer.Complete();
-		ProcessDeferredStop();
-	};
 	bool stoppedBeforeCreation{};
 	TaskExecutionOperationResult stoppedBeforeCreationResult;
 	{
@@ -789,8 +790,7 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 	if (stoppedBeforeCreation) {
 		// No factory call was made, so there is no host resource to join. This
 		// Start invocation owns terminal completion for its reservation.
-		m_impl->FinalizeClose(runId, TaskExecutionSessionCloseResult::Closed());
-		finishStartup();
+		m_impl->FinalizeCloseAfterQuiescence(runId, TaskExecutionSessionCloseResult::Closed());
 		return stoppedBeforeCreationResult;
 	}
 
@@ -798,9 +798,9 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 	// output chunk and the single terminal transition are observable from the
 	// first byte. A factory that throws or declines leaves the run unobserved.
 	if (m_impl->runObserverFactory) {
-		std::shared_ptr<ITaskRunObserver> observer;
-		try { observer = m_impl->runObserverFactory(runId, request.definition); }
-		catch (...) { observer.reset(); }
+		auto observer = platform::foundation::CallbackBoundary::Invoke(
+			[&] { return m_impl->runObserverFactory(runId, request.Definition()); },
+			[]() noexcept { return std::shared_ptr<ITaskRunObserver>{}; });
 		if (observer) {
 			std::lock_guard lock(m_impl->mutex);
 			if (const auto found = m_impl->runs.find(runId);
@@ -810,37 +810,59 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 		}
 	}
 
-	const std::weak_ptr<Impl> weakImpl = m_impl;
-	const TaskExecutionSessionCallbacks callbacks { [weakImpl, runId](TaskSessionExit exit) {
-		try {
-			if (const auto impl = weakImpl.lock()) impl->CompleteFromSession(runId, std::move(exit));
-		}
-		catch (...) { /* A host worker must never observe a model/listener fault. */ }
-	}, [weakImpl, runId](const std::span<const std::uint8_t> bytes) {
-		try {
-			if (const auto impl = weakImpl.lock()) impl->ForwardRunOutput(runId, bytes);
-		}
-		catch (...) { /* A host worker must never observe a model/listener fault. */ }
-	} };
-	std::unique_ptr<ITaskExecutionSession> created;
-	try { created = factory->Create(callbacks); }
-	catch (...) { created.reset(); }
-	if (!created) {
-		m_impl->CompleteFromSession(runId, { ETaskSessionExitKind::Failed, 0, L"task terminal factory did not create a session" });
-		TaskExecutionOperationResult result;
+	auto rejectStart = [&](const ETaskExecutionOperationReason reason, const std::uint32_t errorCode,
+		const std::wstring_view diagnostic, const bool ownsTerminal, const terminal::TerminalInstanceId terminalId = {}) {
+		TaskExecutionOperationResult result{ ETaskExecutionOperationStatus::Rejected, reason, 0, runId, errorCode,
+			BoundedDiagnostic(diagnostic), terminalId };
 		{
+			// A terminal listener may replay Start synchronously. Replace the
+			// provisional success before exposing the failure to that listener.
 			std::lock_guard lock(m_impl->mutex);
-			result = { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::FactoryUnavailable, m_impl->revision, runId };
-			m_impl->RememberLocked(request.operation.operationId, fingerprint, result);
-			if (const auto found = m_impl->runs.find(runId); found != m_impl->runs.end() && !found->second.closingOperationId.empty()) {
-				TaskExecutionRunMutationRequest closeRequest { { found->second.closingOperationId, std::nullopt }, runId };
-				(void)m_impl->CompleteCloseOperationLocked(closeRequest, found->second.closingFingerprint);
+			if (const auto remembered = m_impl->completedOperations.find(request.Operation().Id());
+				remembered != m_impl->completedOperations.end() && remembered->second.result.runId == runId) {
+				remembered->second.result = { result.status, reason, m_impl->revision, runId, errorCode,
+					BoundedDiagnostic(diagnostic), terminalId };
 			}
 		}
-		finishStartup();
+		if (ownsTerminal) m_impl->FinishRun(runId, ETaskExecutionRunState::Failed, errorCode, diagnostic);
+		std::lock_guard lock(m_impl->mutex);
+		result.revision = m_impl->revision;
+		if (!m_impl->stopped) m_impl->RememberLocked(request.Operation().Id(), fingerprint, result);
+		if (const auto found = m_impl->runs.find(runId); found != m_impl->runs.end()
+			&& found->second.state == ETaskExecutionRunState::Failed && !found->second.closingOperationId.empty()) {
+			TaskExecutionRunMutationRequest closeRequest{ { found->second.closingOperationId, std::nullopt }, runId };
+			(void)m_impl->CompleteCloseOperationLocked(closeRequest, found->second.closingFingerprint);
+		}
 		return result;
+	};
+
+	// The callback objects and the shared session control block are part of
+	// creation. If the latter allocation fails, the unique owner still joins
+	// the host before this reservation becomes terminal.
+	std::unique_ptr<ITaskExecutionSession> created;
+	std::shared_ptr<ITaskExecutionSession> session;
+	const bool factoryReturned = platform::foundation::CallbackBoundary::Try([&] {
+		const std::weak_ptr<Impl> weakImpl = m_impl;
+		const TaskExecutionSessionCallbacks callbacks{
+			[weakImpl, runId](TaskSessionExit exit) noexcept {
+				if (const auto impl = weakImpl.lock()) impl->CompleteFromSession(runId, exit);
+			},
+			[weakImpl, runId](const std::span<const std::uint8_t> bytes) noexcept {
+				if (const auto impl = weakImpl.lock()) impl->ForwardRunOutput(runId, bytes);
+			}
+		};
+		created = factory->Create(callbacks);
+		session = std::move(created);
+	});
+	if (!session) {
+		if (created) {
+			created->BeginClose();
+			(void)created->WaitForClose(m_impl->CloseDeadline());
+		}
+		const auto diagnostic = factoryReturned ? L"task terminal factory did not create a session"
+			: L"task terminal factory threw an exception";
+		return rejectStart(ETaskExecutionOperationReason::FactoryUnavailable, 0, diagnostic, true);
 	}
-	const auto session = std::shared_ptr<ITaskExecutionSession>(std::move(created));
 	bool cancelledBeforeStart{};
 	bool closingBeforeStart{};
 	bool terminalBeforeStart{};
@@ -860,7 +882,6 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 	if (stoppedAfterCreation) {
 		const auto closeResult = Impl::CloseSession(session, m_impl->CloseDeadline());
 		m_impl->FinalizeCloseAfterQuiescence(runId, closeResult);
-		finishStartup();
 		return stoppedResult;
 	}
 	if (terminalBeforeStart) {
@@ -871,21 +892,19 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 			const auto found = m_impl->runs.find(runId);
 			result = { ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::None, m_impl->revision, runId,
 				found == m_impl->runs.end() ? 0 : found->second.exitCode, found == m_impl->runs.end() ? L"task closed before session start" : found->second.diagnostic };
-			m_impl->RememberLocked(request.operation.operationId, fingerprint, result);
+			m_impl->RememberLocked(request.Operation().Id(), fingerprint, result);
 		}
-		finishStartup();
 		return result;
 	}
 	if (cancelledBeforeStart) {
-		m_impl->CompleteFromSession(runId, { ETaskSessionExitKind::Cancelled, 0, L"task cancelled before session start" });
+		m_impl->FinishRun(runId, ETaskExecutionRunState::Cancelled, 0, L"task cancelled before session start");
 		(void)Impl::CloseSession(session, m_impl->CloseDeadline());
 		TaskExecutionOperationResult result;
 		{
 			std::lock_guard lock(m_impl->mutex);
 			result = { ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::None, m_impl->revision, runId };
-			m_impl->RememberLocked(request.operation.operationId, fingerprint, result);
+			m_impl->RememberLocked(request.Operation().Id(), fingerprint, result);
 		}
-		finishStartup();
 		return result;
 	}
 	if (closingBeforeStart) {
@@ -900,52 +919,59 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 				(void)m_impl->CompleteCloseOperationLocked(closeRequest, found->second.closingFingerprint);
 			}
 			startResult = { ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::None, m_impl->revision, runId };
-			m_impl->RememberLocked(request.operation.operationId, fingerprint, startResult);
+			m_impl->RememberLocked(request.Operation().Id(), fingerprint, startResult);
 		}
-		finishStartup();
 		return startResult;
 	}
 
-	TaskExecutionSessionStartResult startResult;
-	try { startResult = session->Start(launch); }
-	catch (...) { startResult = TaskExecutionSessionStartResult::Failure(0, L"task session start threw an exception"); }
-	if (!startResult.succeeded) {
-		m_impl->CompleteFromSession(runId, { ETaskSessionExitKind::Failed, startResult.errorCode, std::move(startResult.diagnostic) });
-	}
-	else {
+	auto startResult = TaskExecutionSessionStartResult::Failure(0, {});
+	bool ownsFailure = true;
+	if (!platform::foundation::CallbackBoundary::Try([&] { startResult = session->Start(*launch); })) {
+		// Start may throw after launching the host. Claim the published session
+		// unless a concurrent close, Stop or exit already took responsibility.
 		{
 			std::lock_guard lock(m_impl->mutex);
-			if (!m_impl->stopped) {
-				if (const auto found = m_impl->runs.find(runId); found != m_impl->runs.end() && found->second.state == ETaskExecutionRunState::Starting) {
-					found->second.state = ETaskExecutionRunState::Running;
-					++m_impl->revision;
-					m_impl->QueueNotificationLocked(found->second);
-				}
+			const auto found = m_impl->runs.find(runId);
+			ownsFailure = found != m_impl->runs.end() && found->second.session == session
+				&& found->second.state != ETaskExecutionRunState::Closing;
+			if (ownsFailure) found->second.session.reset();
+		}
+		if (ownsFailure) (void)Impl::CloseSession(session, m_impl->CloseDeadline());
+		startResult = TaskExecutionSessionStartResult::Failure(0, BoundedDiagnostic(L"task session start threw an exception"));
+	}
+	if (!startResult.Succeeded()) {
+		return rejectStart(ETaskExecutionOperationReason::SessionStartFailed, startResult.ErrorCode(),
+			startResult.Diagnostic(), ownsFailure, startResult.TerminalId());
+	}
+	{
+		std::lock_guard lock(m_impl->mutex);
+		if (!m_impl->stopped) {
+			if (const auto found = m_impl->runs.find(runId); found != m_impl->runs.end() && found->second.state == ETaskExecutionRunState::Starting) {
+				found->second.state = ETaskExecutionRunState::Running;
+				++m_impl->revision;
+				m_impl->QueueNotificationLocked(found->second);
 			}
 		}
-		m_impl->DeliverNotifications();
 	}
+	m_impl->DeliverNotifications();
 	TaskExecutionOperationResult result;
 	{
 		std::lock_guard lock(m_impl->mutex);
-		result = { startResult.succeeded ? ETaskExecutionOperationStatus::Started : ETaskExecutionOperationStatus::Rejected,
-			startResult.succeeded ? ETaskExecutionOperationReason::None : ETaskExecutionOperationReason::SessionStartFailed,
-			m_impl->revision, runId, startResult.errorCode, BoundedDiagnostic(startResult.diagnostic),
-			startResult.terminalInstanceId };
-		m_impl->RememberLocked(request.operation.operationId, fingerprint, result);
+		result = { ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::None, m_impl->revision,
+			runId, startResult.ErrorCode(), BoundedDiagnostic(startResult.Diagnostic()), startResult.TerminalId() };
+		m_impl->RememberLocked(request.Operation().Id(), fingerprint, result);
 		if (const auto found = m_impl->runs.find(runId); found != m_impl->runs.end()
 			&& found->second.state == ETaskExecutionRunState::Failed && !found->second.closingOperationId.empty()) {
 			TaskExecutionRunMutationRequest closeRequest { { found->second.closingOperationId, std::nullopt }, runId };
 			(void)m_impl->CompleteCloseOperationLocked(closeRequest, found->second.closingFingerprint);
 		}
 	}
-	finishStartup();
 	return result;
 }
 
 TaskExecutionOperationResult TaskExecutionService::Cancel(const TaskExecutionRunMutationRequest& request)
 {
-	if (!IsValidOperationId(request.operation.operationId)) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidOperationId };
+	if (!IsValidOperationId(request.operation.Id())) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidOperationId };
 	const auto fingerprint = MutationFingerprint("cancel", request);
 	std::shared_ptr<ITaskExecutionSession> session;
 	TaskExecutionOperationResult result;
@@ -953,27 +979,27 @@ TaskExecutionOperationResult TaskExecutionService::Cancel(const TaskExecutionRun
 		std::lock_guard lock(m_impl->mutex);
 		if (m_impl->stopped) return m_impl->Current(ETaskExecutionOperationStatus::Stopped, ETaskExecutionOperationReason::None);
 		if (const auto replay = m_impl->ReplayLocked(request.operation, fingerprint)) return *replay;
-		if (request.operation.expectedRevision && *request.operation.expectedRevision != m_impl->revision) return m_impl->Current(ETaskExecutionOperationStatus::StaleRevision, ETaskExecutionOperationReason::ExpectedRevisionMismatch);
+		if (request.operation.ExpectedRevision() && *request.operation.ExpectedRevision() != m_impl->revision) return m_impl->Current(ETaskExecutionOperationStatus::StaleRevision, ETaskExecutionOperationReason::ExpectedRevisionMismatch);
 		const auto found = m_impl->runs.find(request.runId);
 		if (found == m_impl->runs.end()) return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::RunNotFound);
 		if (IsTerminalTaskRunState(found->second.state)) return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::RunAlreadyTerminal);
 		if (found->second.state == ETaskExecutionRunState::Closing) return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::RunClosing);
+		result = { ETaskExecutionOperationStatus::Succeeded, ETaskExecutionOperationReason::None, m_impl->revision + 1, request.runId };
+		m_impl->RememberLocked(request.operation.Id(), fingerprint, result);
 		found->second.state = ETaskExecutionRunState::Cancelling;
 		++m_impl->revision;
 		m_impl->QueueNotificationLocked(found->second);
 		session = found->second.session;
-		result = { ETaskExecutionOperationStatus::Succeeded, ETaskExecutionOperationReason::None, m_impl->revision, request.runId };
-		m_impl->RememberLocked(request.operation.operationId, fingerprint, result);
 	}
 	m_impl->DeliverNotifications();
-	if (session) { try { session->RequestCancel(); } catch (...) {} }
+	if (session) session->RequestCancel();
 	ProcessDeferredStop();
 	return result;
 }
 
 TaskExecutionOperationResult TaskExecutionService::Close(const TaskExecutionRunMutationRequest& request)
 {
-	if (!IsValidOperationId(request.operation.operationId)) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidOperationId };
+	if (!IsValidOperationId(request.operation.Id())) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidOperationId };
 	const auto fingerprint = MutationFingerprint("close", request);
 	std::shared_ptr<ITaskExecutionSession> session;
 	{
@@ -983,16 +1009,16 @@ TaskExecutionOperationResult TaskExecutionService::Close(const TaskExecutionRunM
 		const auto found = m_impl->runs.find(request.runId);
 		if (found == m_impl->runs.end()) return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::RunNotFound);
 		if (found->second.state == ETaskExecutionRunState::Closing) {
-			if (found->second.closingOperationId == request.operation.operationId && found->second.closingFingerprint == fingerprint) {
+			if (found->second.closingOperationId == request.operation.Id() && found->second.closingFingerprint == fingerprint) {
 				return { ETaskExecutionOperationStatus::Started, ETaskExecutionOperationReason::SessionClosePending, m_impl->revision, request.runId };
 			}
 			return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::RunClosing);
 		}
-		if (request.operation.expectedRevision && *request.operation.expectedRevision != m_impl->revision) return m_impl->Current(ETaskExecutionOperationStatus::StaleRevision, ETaskExecutionOperationReason::ExpectedRevisionMismatch);
+		if (request.operation.ExpectedRevision() && *request.operation.ExpectedRevision() != m_impl->revision) return m_impl->Current(ETaskExecutionOperationStatus::StaleRevision, ETaskExecutionOperationReason::ExpectedRevisionMismatch);
 		if (IsTerminalTaskRunState(found->second.state)) return m_impl->Current(ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::RunAlreadyTerminal);
-		found->second.state = ETaskExecutionRunState::Closing;
-		found->second.closingOperationId = request.operation.operationId;
+		found->second.closingOperationId = request.operation.Id();
 		found->second.closingFingerprint = fingerprint;
+		found->second.state = ETaskExecutionRunState::Closing;
 		++m_impl->revision;
 		m_impl->QueueNotificationLocked(found->second);
 		session = found->second.session;
@@ -1022,14 +1048,7 @@ TaskExecutionOperationResult TaskExecutionService::Impl::Stop()
 {
 	TaskExecutionOperationResult result;
 	std::chrono::steady_clock::time_point deadline;
-	bool unownedSessionFailure{};
-	struct StopTerminal final {
-		std::shared_ptr<ITaskRunObserver> observer;
-		ETaskExecutionRunState state{};
-		std::uint32_t exitCode{};
-		std::wstring diagnostic;
-	};
-	std::vector<StopTerminal> stopTerminals;
+	std::shared_ptr<ITaskExecutionSessionFactory> retiredFactory;
 	{
 		std::unique_lock lock(mutex);
 		if (s_notificationDispatchingImpl == this) {
@@ -1054,105 +1073,70 @@ TaskExecutionOperationResult TaskExecutionService::Impl::Stop()
 			run.state = ETaskExecutionRunState::Closing;
 			if (revision != std::numeric_limits<std::uint64_t>::max()) ++revision;
 			QueueNotificationLocked(run);
-			if (!run.session && !run.startupInFlight) {
-				run.state = ETaskExecutionRunState::Failed;
-				run.diagnostic.clear();
-				run.closeFailureReason = ETaskExecutionOperationReason::SessionCloseHostFailure;
-				if (activeRunCount != 0) --activeRunCount;
-				if (revision != std::numeric_limits<std::uint64_t>::max()) ++revision;
-				try { stopTerminals.push_back({ run.observer, run.state, run.exitCode, run.diagnostic }); }
-				catch (...) { /* Terminal ownership is already recorded; delivery is advisory. */ }
-				QueueNotificationLocked(run);
-				unownedSessionFailure = true;
-			}
 		}
-		factory.reset();
+		retiredFactory = std::move(factory);
 		completedOperations.clear();
 		completedOperationOrder.clear();
 		PruneTerminalRunsLocked();
 		result = { ETaskExecutionOperationStatus::Succeeded, ETaskExecutionOperationReason::None, revision };
 	}
-	struct StopPublicationScope final {
-		Impl& impl;
-		TaskExecutionOperationResult& result;
-		bool active{ true };
-		~StopPublicationScope() { if (active) impl.PublishStopResultNoexcept(result); }
-		void Publish() noexcept
-		{
-			if (!active) return;
-			impl.PublishStopResultNoexcept(result);
-			active = false;
-		}
-	} publication { *this, result };
-
-	try {
-		for (const auto& terminal : stopTerminals) {
-			DeliverRunTerminalNoexcept(terminal.observer, terminal.state, terminal.exitCode, terminal.diagnostic);
-		}
+	// From this point every path publishes a terminal outcome for joining
+	// callers. No session can be published after stopped was set. A late
+	// factory result is joined by its Start owner using the same deadline.
+	retiredFactory.reset();
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		DeliverNotifications();
-		ETaskExecutionOperationReason failureReason = unownedSessionFailure
-			? ETaskExecutionOperationReason::SessionCloseHostFailure : ETaskExecutionOperationReason::None;
-		std::uint32_t failureCode{};
-		// Phase 1: mark and invoke every published session before waiting on any one.
-		for (;;) {
-		std::uint64_t runId{};
-		std::shared_ptr<ITaskExecutionSession> session;
+		auto reject = [&](const ETaskExecutionOperationReason reason, const std::uint32_t code = 0) {
+			if (result.status == ETaskExecutionOperationStatus::Rejected) return;
+			result.status = ETaskExecutionOperationStatus::Rejected;
+			result.reason = reason;
+			result.errorCode = code;
+		};
+
+		// Advance by stable run ID. A completion can erase a retained record
+		// while host code runs, so never keep an iterator across a host call.
+		auto visitSessions = [&](auto visit) {
+			std::uint64_t cursor{};
+			for (;;) {
+				std::shared_ptr<ITaskExecutionSession> session;
+				{
+					std::lock_guard lock(mutex);
+					auto next = runs.upper_bound(cursor);
+					while (next != runs.end() && IsTerminalTaskRunState(next->second.state)) ++next;
+					if (next == runs.end()) return;
+					cursor = next->first;
+					session = next->second.session;
+					if (!session && next->second.startupInFlight) continue;
+				}
+				if (session) {
+					visit(cursor, *session);
+				} else {
+					FinishRun(cursor, ETaskExecutionRunState::Failed, 0, L"task session was unavailable during shutdown");
+					reject(ETaskExecutionOperationReason::SessionCloseHostFailure);
+				}
+			}
+		};
+		visitSessions([](std::uint64_t, ITaskExecutionSession& session) { session.BeginClose(); });
+		visitSessions([&](const std::uint64_t runId, ITaskExecutionSession& session) {
+			const auto close = session.WaitForClose(deadline);
+			FinalizeCloseAfterQuiescence(runId, close);
+			if (close.Kind() != ETaskExecutionSessionCloseKind::Closed) {
+				reject(close.Kind() == ETaskExecutionSessionCloseKind::TimedOut
+					? ETaskExecutionOperationReason::SessionCloseTimedOut : ETaskExecutionOperationReason::SessionCloseHostFailure,
+					close.ErrorCode());
+			}
+		});
 		{
-			std::lock_guard lock(mutex);
-			const auto found = std::find_if(runs.begin(), runs.end(), [](const auto& entry) {
-				return !IsTerminalTaskRunState(entry.second.state) && entry.second.session && !entry.second.stopCloseInitiated;
-			});
-			if (found == runs.end()) break;
-			runId = found->first;
-			found->second.stopCloseInitiated = true;
-			session = found->second.session;
-		}
-		session->BeginClose();
-		}
-		// Phase 2: every wait receives the same absolute deadline, bounding total stop latency.
-		for (;;) {
-		std::uint64_t runId{};
-		std::shared_ptr<ITaskExecutionSession> session;
-		{
-			std::lock_guard lock(mutex);
-			const auto found = std::find_if(runs.begin(), runs.end(), [](const auto& entry) {
-				return !IsTerminalTaskRunState(entry.second.state) && entry.second.session
-					&& entry.second.stopCloseInitiated && !entry.second.stopCloseWaited;
-			});
-			if (found == runs.end()) break;
-			runId = found->first;
-			found->second.stopCloseWaited = true;
-			session = found->second.session;
-		}
-		const auto closeResult = session->WaitForClose(deadline);
-		FinalizeCloseAfterQuiescence(runId, closeResult);
-		if (closeResult.kind != ETaskExecutionSessionCloseKind::Closed && failureReason == ETaskExecutionOperationReason::None) {
-			failureReason = closeResult.kind == ETaskExecutionSessionCloseKind::TimedOut
-				? ETaskExecutionOperationReason::SessionCloseTimedOut : ETaskExecutionOperationReason::SessionCloseHostFailure;
-			failureCode = closeResult.errorCode;
-		}
-		}
-		bool startupFinished{};
-		{
-		std::unique_lock lock(mutex);
-		startupFinished = startupCondition.wait_until(lock, deadline, [this] { return inFlightStartCount == 0; });
-		}
-		if (!startupFinished && failureReason == ETaskExecutionOperationReason::None) {
-			failureReason = ETaskExecutionOperationReason::SessionCloseTimedOut;
+			std::unique_lock lock(mutex);
+			if (!startupCondition.wait_until(lock, deadline, [this] { return inFlightStartCount == 0; })) {
+				reject(ETaskExecutionOperationReason::SessionCloseTimedOut);
+			}
 		}
 		DrainNotificationsForStop();
-		if (failureReason != ETaskExecutionOperationReason::None) {
-			result.status = ETaskExecutionOperationStatus::Rejected;
-			result.reason = failureReason;
-			result.errorCode = failureCode;
-		}
-	}
-	catch (...) {
-		// Publication remains owned by this scope even if an implementation detail
-		// (for example a condition-variable failure) aborts the shutdown walk.
+	})) {
 		result = { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::SessionCloseHostFailure };
 	}
-	publication.Publish();
+	PublishStopResultNoexcept(result);
 	return result;
 }
 
@@ -1164,26 +1148,24 @@ TaskExecutionOperationResult TaskExecutionService::Stop()
 TaskExecutionServiceSnapshot TaskExecutionService::Snapshot() const
 {
 	std::lock_guard lock(m_impl->mutex);
-	TaskExecutionServiceSnapshot snapshot { m_impl->revision, m_impl->stopped, m_impl->droppedNotificationCount, {} };
-	snapshot.runs.reserve(m_impl->runs.size());
-	for (const auto& [id, run] : m_impl->runs) snapshot.runs.push_back({ id, run.label, run.executionKind, run.state, run.exitCode, run.diagnostic });
-	return snapshot;
+	std::vector<TaskExecutionRunSnapshot> runs;
+	runs.reserve(m_impl->runs.size());
+	for (const auto& [id, run] : m_impl->runs) {
+		runs.emplace_back(id, run.label, run.executionKind, run.state, run.exitCode, run.diagnostic);
+	}
+	return { m_impl->revision, m_impl->stopped, m_impl->droppedNotificationCount, std::move(runs) };
 }
 
-std::optional<TaskExecutionSubscriptionId> TaskExecutionService::Subscribe(TaskExecutionListener listener)
+TaskExecutionSubscription TaskExecutionService::Observe(TaskExecutionListener listener)
 {
-	if (!listener) return std::nullopt;
+	if (!listener) return {};
+	const auto target = std::make_shared<const TaskExecutionListener>(std::move(listener));
 	std::lock_guard lock(m_impl->mutex);
-	if (m_impl->stopped || m_impl->subscriptions.size() >= m_impl->limits.maximumSubscriptions || m_impl->nextSubscriptionId == std::numeric_limits<TaskExecutionSubscriptionId>::max()) return std::nullopt;
-	const auto id = m_impl->nextSubscriptionId++;
-	m_impl->subscriptions.emplace(id, std::move(listener));
-	return id;
-}
-
-void TaskExecutionService::Unsubscribe(const TaskExecutionSubscriptionId subscriptionId) noexcept
-{
-	std::lock_guard lock(m_impl->mutex);
-	m_impl->subscriptions.erase(subscriptionId);
+	if (m_impl->stopped || m_impl->nextSubscriptionId == std::numeric_limits<std::uint64_t>::max()) return {};
+	auto connection = TaskListenerRegistry::AttachPrepared(
+		m_impl->subscriptions, m_impl->nextSubscriptionId, target, m_impl->limits.maximumSubscriptions);
+	if (connection) ++m_impl->nextSubscriptionId;
+	return connection;
 }
 
 } // namespace workbench::tasks

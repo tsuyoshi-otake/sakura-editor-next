@@ -10,7 +10,7 @@ namespace {
 std::wstring RowText( const terminal::TerminalRow& row )
 {
 	std::wstring result;
-	for( const auto& cell : row.cells ) if( !cell.continuation ) result.append(cell.Text());
+	for( const auto& cell : row.StoredCells() ) if( !cell.continuation ) result.append(cell.Text());
 	return result;
 }
 
@@ -24,7 +24,7 @@ TEST(TerminalParser, StreamsSplitUtf8AndSplitVtSequences)
 	parser.Feed("\x1b[3");
 	parser.Feed("1mX");
 	EXPECT_EQ(L"\u65e5X", RowText(model.Rows()[0]));
-	EXPECT_EQ(terminal::TerminalColor::Indexed(1), model.Rows()[0].AttributesAt(2).foreground);
+	EXPECT_EQ(terminal::TerminalColor::Indexed(1), model.Rows()[0].AttributesAt(2).Foreground());
 }
 
 TEST(TerminalParser, StreamsWideAndCombiningText)
@@ -34,7 +34,7 @@ TEST(TerminalParser, StreamsWideAndCombiningText)
 	parser.Feed("\xE6\x97\xA5" "e\xCC");
 	parser.Feed("\x81");
 	EXPECT_EQ(3u, model.CursorColumn());
-	EXPECT_EQ(L"e\u0301", model.Rows()[0].cells[2].Text());
+	EXPECT_EQ(L"e\u0301", model.Rows()[0].StoredCells()[2].Text());
 }
 
 TEST(TerminalParser, AppliesSixteenIndexedAndTrueColors)
@@ -42,9 +42,9 @@ TEST(TerminalParser, AppliesSixteenIndexedAndTrueColors)
 	terminal::TerminalModel model(12, 2);
 	terminal::TerminalParser parser(model);
 	parser.Feed("\x1b[91mA\x1b[38;5;202mB\x1b[48;2;1;2;3mC");
-	EXPECT_EQ(terminal::TerminalColor::Indexed(9), model.Rows()[0].AttributesAt(0).foreground);
-	EXPECT_EQ(terminal::TerminalColor::Indexed(202), model.Rows()[0].AttributesAt(1).foreground);
-	EXPECT_EQ(terminal::TerminalColor::Rgb(1, 2, 3), model.Rows()[0].AttributesAt(2).background);
+	EXPECT_EQ(terminal::TerminalColor::Indexed(9), model.Rows()[0].AttributesAt(0).Foreground());
+	EXPECT_EQ(terminal::TerminalColor::Indexed(202), model.Rows()[0].AttributesAt(1).Foreground());
+	EXPECT_EQ(terminal::TerminalColor::Rgb(1, 2, 3), model.Rows()[0].AttributesAt(2).Background());
 }
 
 TEST(TerminalParser, ResetsPowerShellAnsiBlackToThemeDefault)
@@ -52,8 +52,8 @@ TEST(TerminalParser, ResetsPowerShellAnsiBlackToThemeDefault)
 	terminal::TerminalModel model(8, 1);
 	terminal::TerminalParser parser(model);
 	parser.Feed("\x1b[30mP\x1b[0mS");
-	EXPECT_EQ(terminal::TerminalColor::Indexed(0), model.Rows()[0].AttributesAt(0).foreground);
-	EXPECT_EQ(terminal::TerminalColorKind::Default, model.Rows()[0].AttributesAt(1).foreground.kind);
+	EXPECT_EQ(terminal::TerminalColor::Indexed(0), model.Rows()[0].AttributesAt(0).Foreground());
+	EXPECT_EQ(terminal::TerminalColorKind::Default, model.Rows()[0].AttributesAt(1).Foreground().kind);
 }
 
 TEST(TerminalParser, StreamsColonDelimitedExtendedSgrColorsAcrossFeedBoundaries)
@@ -65,11 +65,11 @@ TEST(TerminalParser, StreamsColonDelimitedExtendedSgrColorsAcrossFeedBoundaries)
 	parser.Feed(":9mB\x1b[38:5:201mI\x1b[48:5:202mJ");
 
 	const auto& foreground = model.Rows()[0].AttributesAt(0);
-	EXPECT_TRUE(foreground.bold);
-	EXPECT_EQ(terminal::TerminalColor::Rgb(12, 34, 56), foreground.foreground);
-	EXPECT_EQ(terminal::TerminalColor::Rgb(7, 8, 9), model.Rows()[0].AttributesAt(1).background);
-	EXPECT_EQ(terminal::TerminalColor::Indexed(201), model.Rows()[0].AttributesAt(2).foreground);
-	EXPECT_EQ(terminal::TerminalColor::Indexed(202), model.Rows()[0].AttributesAt(3).background);
+	EXPECT_TRUE(foreground.Bold());
+	EXPECT_EQ(terminal::TerminalColor::Rgb(12, 34, 56), foreground.Foreground());
+	EXPECT_EQ(terminal::TerminalColor::Rgb(7, 8, 9), model.Rows()[0].AttributesAt(1).Background());
+	EXPECT_EQ(terminal::TerminalColor::Indexed(201), model.Rows()[0].AttributesAt(2).Foreground());
+	EXPECT_EQ(terminal::TerminalColor::Indexed(202), model.Rows()[0].AttributesAt(3).Background());
 }
 
 TEST(TerminalParser, LeavesUnsupportedSgrSubparametersUndispatched)
@@ -78,8 +78,8 @@ TEST(TerminalParser, LeavesUnsupportedSgrSubparametersUndispatched)
 	terminal::TerminalParser parser(model);
 	parser.Feed("\x1b[1;4:3mX");
 	const auto& attributes = model.Rows()[0].AttributesAt(0);
-	EXPECT_FALSE(attributes.bold);
-	EXPECT_FALSE(attributes.underline);
+	EXPECT_FALSE(attributes.Bold());
+	EXPECT_FALSE(attributes.Underline());
 }
 
 TEST(TerminalParser, AppliesAndResetsBoldUnderlineAndInverse)
@@ -88,13 +88,13 @@ TEST(TerminalParser, AppliesAndResetsBoldUnderlineAndInverse)
 	terminal::TerminalParser parser(model);
 	parser.Feed("\x1b[1;4;7mA\x1b[0mB");
 	const auto& emphasized = model.Rows()[0].AttributesAt(0);
-	EXPECT_TRUE(emphasized.bold);
-	EXPECT_TRUE(emphasized.underline);
-	EXPECT_TRUE(emphasized.inverse);
+	EXPECT_TRUE(emphasized.Bold());
+	EXPECT_TRUE(emphasized.Underline());
+	EXPECT_TRUE(emphasized.Inverse());
 	const auto& reset = model.Rows()[0].AttributesAt(1);
-	EXPECT_FALSE(reset.bold);
-	EXPECT_FALSE(reset.underline);
-	EXPECT_FALSE(reset.inverse);
+	EXPECT_FALSE(reset.Bold());
+	EXPECT_FALSE(reset.Underline());
+	EXPECT_FALSE(reset.Inverse());
 }
 
 TEST(TerminalParser, HandlesCarriageReturnLineFeedBackspaceAndTab)
@@ -103,7 +103,7 @@ TEST(TerminalParser, HandlesCarriageReturnLineFeedBackspaceAndTab)
 	terminal::TerminalParser parser(model);
 	parser.Feed("ab\bZ\rQ\n\tX");
 	EXPECT_EQ(L"QZ", RowText(model.Rows()[0]));
-	EXPECT_EQ(L"X", model.Rows()[1].cells[8].Text());
+	EXPECT_EQ(L"X", model.Rows()[1].StoredCells()[8].Text());
 }
 
 TEST(TerminalParser, HandlesCursorEraseSaveRestoreAndScrollRegion)
@@ -121,19 +121,19 @@ TEST(TerminalParser, HandlesTuiCharacterInsertionDeletionAndErase)
 	terminal::TerminalModel model(8, 2);
 	terminal::TerminalParser parser(model);
 	parser.Feed("abcdef\x1b[3G\x1b[2X");
-	EXPECT_TRUE(model.Rows()[0].cells[2].Text().empty());
-	EXPECT_TRUE(model.Rows()[0].cells[3].Text().empty());
-	EXPECT_EQ(L"e", model.Rows()[0].cells[4].Text());
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[2].Text().empty());
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[3].Text().empty());
+	EXPECT_EQ(L"e", model.Rows()[0].StoredCells()[4].Text());
 
 	model.Reset();
 	parser.Reset();
 	parser.Feed("abcdef\x1b[3G\x1b[2@");
-	EXPECT_TRUE(model.Rows()[0].cells[2].Text().empty());
-	EXPECT_TRUE(model.Rows()[0].cells[3].Text().empty());
-	EXPECT_EQ(L"c", model.Rows()[0].cells[4].Text());
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[2].Text().empty());
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[3].Text().empty());
+	EXPECT_EQ(L"c", model.Rows()[0].StoredCells()[4].Text());
 	parser.Feed("\x1b[2P");
-	EXPECT_EQ(L"c", model.Rows()[0].cells[2].Text());
-	EXPECT_EQ(L"f", model.Rows()[0].cells[5].Text());
+	EXPECT_EQ(L"c", model.Rows()[0].StoredCells()[2].Text());
+	EXPECT_EQ(L"f", model.Rows()[0].StoredCells()[5].Text());
 }
 
 TEST(TerminalParser, HandlesTuiLineInsertionDeletionAndVerticalPosition)
@@ -241,8 +241,8 @@ TEST(TerminalParser, RendersClaudeStyleAlternateScreenFrameAsOneCommittedUpdate)
 	EXPECT_EQ(L"Ready in sakuracode", RowText(model.Rows()[2]));
 	EXPECT_EQ(L"> ", RowText(model.Rows()[9]));
 	EXPECT_NE(std::wstring::npos, RowText(model.Rows()[11]).find(L"master | 196 changes"));
-	EXPECT_EQ(terminal::TerminalColor::Rgb(235, 110, 80), model.Rows()[0].AttributesAt(0).foreground);
-	EXPECT_TRUE(model.Rows()[11].AttributesAt(0).inverse);
+	EXPECT_EQ(terminal::TerminalColor::Rgb(235, 110, 80), model.Rows()[0].AttributesAt(0).Foreground());
+	EXPECT_TRUE(model.Rows()[11].AttributesAt(0).Inverse());
 	EXPECT_FALSE(model.ConsumeDirtyRows().empty());
 }
 
@@ -315,6 +315,17 @@ TEST(TerminalParser, Osc52WritesDecodedUtf8ToTheClipboardButNeverAnswersReads)
 	EXPECT_FALSE(model.ConsumeClipboardWrite().has_value());
 }
 
+TEST(TerminalParser, ResetDiscardsPendingUtf8AndEscapeStateTogether)
+{
+	terminal::TerminalModel model(8, 2);
+	terminal::TerminalParser parser(model);
+	parser.Feed("\x1b[12;\xE3\x81");
+	parser.Reset();
+	parser.Flush();
+	parser.Feed("AB");
+	EXPECT_EQ(L"AB", RowText(model.Rows()[0]));
+}
+
 TEST(TerminalParser, ReplacesIncompleteUtf8OnlyWhenFlushed)
 {
 	terminal::TerminalModel model(8, 2);
@@ -360,7 +371,7 @@ TEST(TerminalParser, StreamsTenMiBOfAnsiTextWithoutCorruptingTheTerminalModel)
 		const auto text = RowText(row);
 		if( text.find(L"FINAL-\u65E5-G") == std::wstring::npos ) continue;
 		foundFinalRecord = true;
-		EXPECT_EQ(terminal::TerminalColor::Indexed(2), row.AttributesAt(9).foreground);
+		EXPECT_EQ(terminal::TerminalColor::Indexed(2), row.AttributesAt(9).Foreground());
 	}
 	EXPECT_TRUE(foundFinalRecord);
 }

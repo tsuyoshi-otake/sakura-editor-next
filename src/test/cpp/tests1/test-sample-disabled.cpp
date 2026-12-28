@@ -5,112 +5,43 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include <gtest/gtest-spi.h>
 
-/*!
-	DISABLED テストのサンプル1
+// 失敗例そのものを実行し、失敗の種類と診断を検証する。
+// fixture 名、別名、個別テストのいずれにも無効化用の接頭辞は不要。
+class FailureExample : public ::testing::Test {};
 
-	- このテスト fixture は通常実行されません
-	- `--gtest_also_run_disabled_tests` オプションを指定して実行することにより明示的に実行できます。
-
-	https://github.com/google/googletest/blob/9d4cde44a4a3952cf21861f9370b3bed9265dfd7/googletest/docs/advanced.md#temporarily-disabling-tests
-*/
-class DISABLED_TestsIncomplte1 : public ::testing::Test
+TEST_F(FailureExample, NonfatalEquality)
 {
-protected:
-	/*!
-		テスト前の準備
-	*/
-	virtual void SetUp()
-	{
-	}
-
-	/*!
-		テスト後の後始末
-	*/
-	virtual void TearDown()
-	{
-	}
-};
-
-/*!
-	DISABLED テストのサンプル
-*/
-TEST_F(DISABLED_TestsIncomplte1, Test1)
-{
-	/* テストに問題があって失敗している例 */
-	EXPECT_EQ(4, 1 + 2);
+	EXPECT_NONFATAL_FAILURE(EXPECT_EQ(4, 1 + 2), "1 + 2");
 }
 
-/*!
-	DISABLED テストのサンプル
-*/
-TEST_F(DISABLED_TestsIncomplte1, Test2)
+TEST_F(FailureExample, FatalEquality)
 {
-	/* テストに問題があって失敗している例 */
-	EXPECT_EQ(4, 1 + 2);
+	EXPECT_FATAL_FAILURE(ASSERT_EQ(4, 1 + 2), "1 + 2");
 }
 
-/*!
-	DISABLED テストのサンプル2
+using AliasedFailureExample = FailureExample;
 
-	- このテスト fixture は通常実行されません
-	- クラス名に DISABLED_ を含まない
-	- typedef した名前に DISABLED_ をつけて fixture にする
-	- `--gtest_also_run_disabled_tests` オプションを指定して実行することにより明示的に実行できます。
-
-	https://github.com/google/googletest/blob/9d4cde44a4a3952cf21861f9370b3bed9265dfd7/googletest/docs/advanced.md#temporarily-disabling-tests
-*/
-class TestsIncomplte2 : public ::testing::Test
+TEST_F(AliasedFailureExample, NonfatalFailureContinues)
 {
-protected:
-	/*!
-		テスト前の準備
-	*/
-	virtual void SetUp()
-	{
-	}
-
-	/*!
-		テスト後の後始末
-	*/
-	virtual void TearDown()
-	{
-	}
-};
-
-/*!
-	fixture 全体を無効化するために、DISABLED_ をつけた名前を typedef する
-*/
-typedef TestsIncomplte2 DISABLED_TestsIncomplte2;
-
-/*!
-	DISABLED テストのサンプル
-*/
-TEST_F(DISABLED_TestsIncomplte2, Test1)
-{
-	/* テストに問題があって失敗している例 */
-	EXPECT_EQ(4, 1 + 2);
+	bool continued = false;
+	EXPECT_NONFATAL_FAILURE({
+		EXPECT_EQ(4, 1 + 2);
+		continued = true;
+	}, "1 + 2");
+	EXPECT_TRUE(continued);
 }
 
-/*!
-	DISABLED テストのサンプル
-*/
-TEST_F(DISABLED_TestsIncomplte2, Test2)
+TEST_F(AliasedFailureExample, FatalFailureStops)
 {
-	/* テストに問題があって失敗している例 */
-	EXPECT_EQ(4, 1 + 2);
+	EXPECT_FATAL_FAILURE({
+		ASSERT_EQ(4, 1 + 2);
+		ADD_FAILURE() << "unreachable";
+	}, "1 + 2");
 }
 
-/*!
-	DISABLED テストのサンプル
-
-	- このテストは通常実行されません
-	- `--gtest_also_run_disabled_tests` オプションを指定して実行することにより明示的に実行できます。
-
-	https://github.com/google/googletest/blob/9d4cde44a4a3952cf21861f9370b3bed9265dfd7/googletest/docs/advanced.md#temporarily-disabling-tests
-*/
-TEST(test, DISABLED_IncomplteTest)
+TEST(FailureExampleWithoutFixture, CustomDiagnostic)
 {
-	/* テストに問題があって失敗している例 */
-	EXPECT_EQ(4, 1 + 2);
+	EXPECT_NONFATAL_FAILURE(EXPECT_EQ(4, 1 + 2) << "incorrect sum", "incorrect sum");
 }

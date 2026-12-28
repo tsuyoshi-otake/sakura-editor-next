@@ -16,9 +16,9 @@ CBinaryInputStream::CBinaryInputStream(LPCWSTR pszFilePath)
 int CBinaryInputStream::GetLength()
 {
 	long nCur = ftell(GetFp());
-	fseek(GetFp(), 0, SEEK_END);
+	SeekEnd(0);
 	long nDataLen = ftell(GetFp());
-	fseek(GetFp(), nCur, SEEK_SET);
+	SeekSet(nCur);
 	return nDataLen;
 }
 

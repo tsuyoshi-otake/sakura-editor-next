@@ -32,6 +32,8 @@ public:
 
 private:
 	struct Lease {
+	private:
+		friend class PortForwardingController;
 		std::unique_ptr<IPortTunnel> tunnel;
 		std::uint16_t localPort{};
 		bool published{};

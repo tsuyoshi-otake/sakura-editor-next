@@ -21,24 +21,24 @@ constexpr std::size_t kGraphHistoryCount = 50;
 
 GitExecutionRequest MakeGitStatusRefreshRequest(const std::wstring& root)
 {
-	GitExecutionRequest request;
-	request.workingDirectory = root;
-	request.arguments = { L"status", L"--porcelain=v2", L"--branch", L"-z", L"--untracked-files=normal" };
-	request.policy = EGitRequestPolicy::PassiveRepositoryRead;
-	request.timeoutMilliseconds = 3000;
-	request.maximumOutputBytes = kMaximumStatusBytes;
-	return request;
+	return {
+		.workingDirectory = root,
+		.arguments = { L"status", L"--porcelain=v2", L"--branch", L"-z", L"--untracked-files=normal" },
+		.policy = EGitRequestPolicy::PassiveRepositoryRead,
+		.timeoutMilliseconds = 3000,
+		.maximumOutputBytes = kMaximumStatusBytes,
+	};
 }
 
 GitExecutionRequest MakeGitHistoryRefreshRequest(const std::wstring& root)
 {
-	GitExecutionRequest request;
-	request.workingDirectory = root;
-	request.arguments = MakeGitHistoryArguments(kGraphHistoryCount);
-	request.policy = EGitRequestPolicy::PassiveRepositoryRead;
-	request.timeoutMilliseconds = 3000;
-	request.maximumOutputBytes = kMaximumStatusBytes;
-	return request;
+	return {
+		.workingDirectory = root,
+		.arguments = MakeGitHistoryArguments(kGraphHistoryCount),
+		.policy = EGitRequestPolicy::PassiveRepositoryRead,
+		.timeoutMilliseconds = 3000,
+		.maximumOutputBytes = kMaximumStatusBytes,
+	};
 }
 
 GitStatusRefreshOutcome RunGitStatusRefresh(
@@ -49,29 +49,27 @@ GitStatusRefreshOutcome RunGitStatusRefresh(
 {
 	GitStatusRefreshOutcome outcome;
 	const auto execution = RunGitLogged(MakeGitStatusRefreshRequest(root), stop, sink, run);
-	if (execution.status == EGitExecutionStatus::Cancelled) {
+	if (execution.Status() == EGitExecutionStatus::Cancelled) {
 		outcome.cancelled = true;
 		return outcome;
 	}
-	outcome.execution = execution.status;
-	outcome.failureReason = execution.standardError;
+	outcome.execution = execution.Status();
+	outcome.failureReason = execution.StandardError();
 	if (execution.Succeeded()) {
-		outcome.state = ParsePorcelainV2({ reinterpret_cast<const char*>(execution.standardOutput.data()),
-			execution.standardOutput.size() });
+		outcome.state = ParsePorcelainV2(execution.OutputBytes());
 	}
 	// Only a repository has a history to read, and a repository with no commit
 	// at all makes `git log` fail; that failure is reported as "unavailable"
 	// rather than as an empty history.
-	if (execution.Succeeded() && outcome.state.repository) {
+	if (execution.Succeeded() && outcome.state.IsRepository()) {
 		const auto history = RunGitLogged(MakeGitHistoryRefreshRequest(root), stop, sink, run);
-		if (history.status == EGitExecutionStatus::Cancelled) {
+		if (history.Status() == EGitExecutionStatus::Cancelled) {
 			outcome.cancelled = true;
 			return outcome;
 		}
 		if (history.Succeeded()) {
 			outcome.historyRead = true;
-			outcome.history = ParseGitHistory({ reinterpret_cast<const char*>(history.standardOutput.data()),
-				history.standardOutput.size() });
+			outcome.history = ParseGitHistory(history.OutputBytes());
 		}
 	}
 	return outcome;

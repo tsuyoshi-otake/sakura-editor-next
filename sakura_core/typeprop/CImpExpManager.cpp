@@ -12,7 +12,12 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <algorithm>
+#include <filesystem>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include "CImpExpManager.h"
 #include "typeprop/CDlgTypeAscertain.h"
 
@@ -80,52 +85,56 @@ static       wchar_t	WSTR_MAINMENU_HEAD_V1[]	= L"SakuraEditorMainMenu Ver1";
 
 static       wchar_t	WSTR_FILETREE_HEAD_V1[]	= L"SakuraEditorFileTree_Ver1";
 
-// Exportファイル名の作成
-//	  タイプ名などファイルとして扱うことを考えていない文字列を扱う
-//		2010/4/12 Uchi
-static wchar_t* MakeExportFileName(wchar_t* res, const wchar_t* trg, const wchar_t* ext)
-{
-	wchar_t		conv[_MAX_PATH+1];
-	wchar_t*	p;
+namespace {
 
-	wcscpy( conv, trg );
+// 履歴はダイアログの初期値。選択中の別の操作による履歴変更は取り込まない。
+class SettingsFileDialog final : private env::ShareDataClient {
+public:
+	enum class Mode { Import, Export };
 
-	p = conv;
-	while ( (p = wcspbrk( p, L"\t\\:*?\"<>|" )) != nullptr ) {
-		// ファイル名に使えない文字を _ に置き換える
-		*p++ = L'_';
+	SettingsFileDialog(cxx::WindowMessage::Handle parent, const WCHAR* extension)
+		: m_initialFolder(m_pShareData->History().ImportFolder().c_str())
+	{
+		m_dialog.Create(parent, extension, m_initialFolder.c_str());
 	}
-	p = conv;
-	while ( (p = wcspbrk( p, L"/" )) != nullptr ) {
-		// ファイル名に使えない文字を ／ に置き換える
-		*p++ = L'／';
-	}
-	auto_snprintf_s(res, _MAX_PATH, L"%ls.%ls", conv, ext);
 
-	return res;
-}
+	[[nodiscard]] std::optional<std::wstring> Choose(Mode mode, const std::wstring& suggestion)
+	{
+		WCHAR path[_MAX_PATH + 1]{};
+		if (!suggestion.empty()) {
+			const auto initial = m_initialFolder / suggestion;
+			if (initial.native().size() < std::size(path)) wcscpy_s(path, initial.c_str());
+		}
+		const bool accepted = mode == Mode::Import
+			? m_dialog.DoModal_GetOpenFileName(path)
+			: m_dialog.DoModal_GetSaveFileName(path);
+		if (!accepted) return std::nullopt;
+		return std::wstring(path);
+	}
+
+	// インポートは内容確認後、エクスポートは保存先決定後に履歴を更新する。
+	void Remember(const std::wstring& selected) const
+	{
+		auto folder = std::filesystem::path(selected).parent_path();
+		if (folder.empty()) return;
+		folder /= L"";
+		m_pShareData->History().SetImportFolder(folder.native());
+	}
+
+private:
+	const std::filesystem::path m_initialFolder;
+	CDlgOpenFile m_dialog;
+};
+
+} // namespace
 
 // インポート ファイル指定付き
-bool CImpExpManager::ImportUI( HINSTANCE hInstance, HWND hwndParent )
+bool CImpExpManager::ImportUI( HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent )
 {
-	/* ファイルオープンダイアログの初期化 */
-	CDlgOpenFile	cDlgOpenFile;
-	cDlgOpenFile.Create(
-		hInstance,
-		hwndParent,
-		GetDefaultExtension(),
-		GetDllShareData().m_sHistory.m_szIMPORTFOLDER // インポート用フォルダー
-	);
-	WCHAR	szPath[_MAX_PATH + 1];
-	szPath[0] = L'\0';
-	if( !GetFileName().empty() ){
-		wcscpy( szPath, GetFullPath().c_str());
-	}
-	if( !cDlgOpenFile.DoModal_GetOpenFileName( szPath ) ){
-		return false;
-	}
-
-	const std::wstring sPath = szPath;
+	SettingsFileDialog dialog(hwndParent, GetDefaultExtension());
+	const auto selection = dialog.Choose(SettingsFileDialog::Mode::Import, GetFileName());
+	if (!selection) return false;
+	const auto& sPath = *selection;
 	std::wstring	sErrMsg;
 
 	// 確認
@@ -137,7 +146,7 @@ bool CImpExpManager::ImportUI( HINSTANCE hInstance, HWND hwndParent )
 	}
 
 	// Import Folderの設定
-	SetImportFolder( szPath );
+	dialog.Remember(sPath);
 
 	// Import
 	if (!Import( sPath, sErrMsg )) {
@@ -153,30 +162,13 @@ bool CImpExpManager::ImportUI( HINSTANCE hInstance, HWND hwndParent )
 }
 
 // エクスポート ファイル指定付き
-bool CImpExpManager::ExportUI( HINSTANCE hInstance, HWND hwndParent )
+bool CImpExpManager::ExportUI(HINSTANCE, cxx::WindowMessage::Handle hwndParent)
 {
-	/* ファイルオープンダイアログの初期化 */
-	CDlgOpenFile	cDlgOpenFile;
-	cDlgOpenFile.Create(
-		hInstance,
-		hwndParent,
-		GetDefaultExtension(),
-		GetDllShareData().m_sHistory.m_szIMPORTFOLDER // インポート用フォルダー
-	);
-	WCHAR			szPath[_MAX_PATH + 1];
-	szPath[0] = L'\0';
-	if( !GetFileName().empty() ){
-		wcscpy( szPath, GetFullPath().c_str());
-	}
-	if( !cDlgOpenFile.DoModal_GetSaveFileName( szPath ) ){
-		return false;
-	}
-
-	// Import Folderの設定
-	SetImportFolder( szPath );
-
-	// Export
-	const std::wstring sPath = szPath;
+	SettingsFileDialog dialog(hwndParent, GetDefaultExtension());
+	const auto selection = dialog.Choose(SettingsFileDialog::Mode::Export, GetFileName());
+	if (!selection) return false;
+	const auto& sPath = *selection;
+	dialog.Remember(sPath);
 	std::wstring	sErrMsg;
 
 	if (!Export( sPath, sErrMsg )) {
@@ -193,7 +185,7 @@ bool CImpExpManager::ExportUI( HINSTANCE hInstance, HWND hwndParent )
 }
 
 // インポート確認
-bool CImpExpManager::ImportAscertain( [[maybe_unused]] HINSTANCE hInstance, [[maybe_unused]] HWND hwndParent, [[maybe_unused]] const std::wstring& sFileName, [[maybe_unused]] std::wstring& sErrMsg )
+bool CImpExpManager::ImportAscertain( [[maybe_unused]] HINSTANCE hInstance, [[maybe_unused]] cxx::WindowMessage::Handle hwndParent, [[maybe_unused]] const std::wstring& sFileName, [[maybe_unused]] std::wstring& sErrMsg )
 {
 	return true;
 }
@@ -211,17 +203,23 @@ const wchar_t* CImpExpManager::GetOriginExtension()
 // ファイル名の初期値を設定
 void CImpExpManager::SetBaseName(const std::wstring& sBase)
 {
-	wchar_t		wbuff[_MAX_PATH + 1];
-
-	m_sBase = sBase;
-	m_sOriginName = MakeExportFileName( wbuff, sBase.c_str(), GetOriginExtension() );
+	// タイプ名などに含まれるファイル名禁止文字を置換する。
+	constexpr std::wstring_view invalid = L"\t\\:*?\"<>|";
+	auto name = sBase.substr(0, _MAX_PATH - 1);
+	for (auto& ch : name) {
+		if (ch == L'/') ch = L'／';
+		else if (invalid.find(ch) != std::wstring_view::npos) ch = L'_';
+	}
+	name += L'.';
+	name += GetOriginExtension();
+	m_sOriginName = name.substr(0, _MAX_PATH - 1);
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                          タイプ別設定                       //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 // インポート確認
-bool CImpExpType::ImportAscertain( HINSTANCE hInstance, HWND hwndParent, const std::wstring& sFileName, std::wstring& sErrMsg )
+bool CImpExpType::ImportAscertain( HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent, const std::wstring& sFileName, std::wstring& sErrMsg )
 {
 	const auto& sPath = sFileName;
 
@@ -240,7 +238,7 @@ bool CImpExpType::ImportAscertain( HINSTANCE hInstance, HWND hwndParent, const s
 		sErrMsg = LS(STR_IMPEXP_ERR_TYPE);
 		return false;
 	}
-	if ((unsigned int)nStructureVersion != m_pShareData->m_vStructureVersion) {
+	if ((unsigned int)nStructureVersion != m_pShareData->StructureVersion()) {
 		std::wstring	strKeyVerValue = L"?";
 		m_cProfile.IOProfileData(szSecInfo, szKeyVersion, strKeyVerValue);
 		int nRet = ConfirmMessage( hwndParent,
@@ -252,27 +250,18 @@ bool CImpExpType::ImportAscertain( HINSTANCE hInstance, HWND hwndParent, const s
 	}
 
 	// 確認＆色指定
-	CDlgTypeAscertain::SAscertainInfo	sAscertainInfo;
-	CDlgTypeAscertain	cDlgTypeAscertain;
-	wchar_t szLabel[1024];
-	STypeConfig TmpType;
-
-	// パラメータの設定
-	sAscertainInfo.sImportFile = sPath;
-	ApiWrap::List_GetText( m_hwndList, m_nIdx, szLabel );
-	sAscertainInfo.sTypeNameTo = szLabel;
+	wchar_t szLabel[1024]{};
+	ApiWrap::List_GetText(m_hwndList, m_nIdx, szLabel);
+	std::wstring targetName = szLabel;
 	szLabel[0] = L'\0';
 	m_cProfile.IOProfileData(szSecTypes, L"szTypeName", StringBufferW(szLabel));
-	sAscertainInfo.sTypeNameFile = szLabel;
+	CDlgTypeAscertain dialog(sPath, std::move(targetName), szLabel);
+	const auto selected = dialog.DoModal(hInstance, hwndParent);
+	if (!selected) return false;
 
-	// 確認
-	if (!cDlgTypeAscertain.DoModal( hInstance, hwndParent, &sAscertainInfo )) {
-		return false;
-	}
-
-	m_nColorType = sAscertainInfo.nColorType;
-	m_sColorFile = sAscertainInfo.sColorFile;
-	m_bAddType   = sAscertainInfo.bAddType;
+	m_nColorType = selected->ColorType();
+	m_sColorFile = selected->ColorFile();
+	m_bAddType = selected->AddType();
 
 	return true;
 }
@@ -280,6 +269,8 @@ bool CImpExpType::ImportAscertain( HINSTANCE hInstance, HWND hwndParent, const s
 // インポート
 bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 {
+	// 同梱ファイルの基準は記憶されたフォルダーではなく、今回のタイプ設定ファイル。
+	const auto folder = std::filesystem::path(sFileName).parent_path();
 	std::wstring	files = L"";
 	std::wstring TmpMsg;
 	decltype(m_Types.m_ColorInfoArr)	colorInfoArr{};				// 色設定配列(バックアップ)
@@ -289,12 +280,12 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 	if (m_nColorType >= MAX_TYPES) {
 		// 色設定インポート
 		CImpExpColors	cImpExpColors( colorInfoArr );
-		if (cImpExpColors.Import( cImpExpColors.MakeFullPath( m_sColorFile ), TmpMsg)) {
+		if (cImpExpColors.Import( (folder / m_sColorFile).native(), TmpMsg)) {
 			files += std::wstring(L"\n") + m_sColorFile;
 		}
 		else {
 			// 失敗したら基本をコピー(メッセージは出さない)
-			memcpy( &colorInfoArr, GetDllShareData().m_TypeBasis.m_ColorInfoArr, sizeof(colorInfoArr) );
+			std::ranges::copy(m_pShareData->BaseType().m_ColorInfoArr, std::begin(colorInfoArr));
 			files += std::wstring(L"\n× ") + m_sColorFile;	// 失敗
 		}
 	}
@@ -302,7 +293,7 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 		// 色指定(内部)
 		STypeConfig type;
 		CDocTypeManager().GetTypeConfig(CTypeConfig(m_nColorType), type);
-		memcpy( &colorInfoArr, type.m_ColorInfoArr, sizeof(colorInfoArr) );
+		std::ranges::copy(type.m_ColorInfoArr, std::begin(colorInfoArr));
 	}
 
 	// 読み込み
@@ -323,22 +314,17 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 	if (m_nColorType >= 0 ) {
 		// 色指定あり
 		for (i = 0; i < int(std::size(colorInfoArr)); i++) {
-			bool bDisp = m_Types.m_ColorInfoArr[i].m_bDisp;
+			bool bDisp = m_Types.m_ColorInfoArr[i].Visible();
 			m_Types.m_ColorInfoArr[i] = colorInfoArr[i];
-			m_Types.m_ColorInfoArr[i].m_bDisp = bDisp;		// 表示フラグはファイルのものを使用する
+			m_Types.m_ColorInfoArr[i].SetVisible(bDisp);		// 表示フラグはファイルのものを使用する
 		}
 	}
 
 	// 共通設定との連結部
 	wchar_t	szKeyName[64];
 	wchar_t	szKeyData[1024];
-	int		nIdx;
-	int		nPlug = 0;
-	int		nDataLen;
-	wchar_t* pSlashPos;
 	wchar_t	szFileName[_MAX_PATH+1];
-	bool	bCase;
-	CommonSetting& common = m_pShareData->m_Common;
+	CommonSetting& common = m_pShareData->EditCommonSettings();
 
 	// 強調キーワード
 	CKeyWordSetMgr&	cKeyWordSetMgr = common.m_sSpecialKeyword.m_CKeyWordSetMgr;
@@ -346,7 +332,7 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 		//types.m_nKeyWordSetIdx[i] = -1;
 		auto_sprintf( szKeyName, szKeyKeywordTemp, i+1 );
 		if (m_cProfile.IOProfileData(szSecTypeEx, szKeyName, StringBufferW(szKeyData))) {
-			nIdx = cKeyWordSetMgr.SearchKeyWordSet( szKeyData );
+			int nIdx = cKeyWordSetMgr.SearchKeyWordSet( szKeyData );
 			if (nIdx < 0) {
 				// エントリ作成
 				cKeyWordSetMgr.AddKeyWordSet( szKeyData, false );
@@ -354,7 +340,7 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 			}
 			if (nIdx >= 0) {
 				auto_sprintf( szKeyName, szKeyKeywordCaseTemp, i+1 );
-				bCase = false;		// 大文字小文字区別しない (Defaule)
+				bool bCase = false;	// 既定では大文字小文字を区別しない
 				m_cProfile.IOProfileData( szSecTypeEx, szKeyName, bCase );
 
 				// キーワード定義ファイル入力
@@ -363,7 +349,7 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 				auto_sprintf( szKeyName, szKeyKeywordFileTemp, i+1 );
 				szFileName[0] = L'\0';
 				if (m_cProfile.IOProfileData(szSecTypeEx, szKeyName, StringBufferW(szFileName))) {
-					if( cImpExpKeyWord.Import( cImpExpKeyWord.MakeFullPath( szFileName ), TmpMsg )) {
+					if( cImpExpKeyWord.Import( (folder / szFileName).native(), TmpMsg )) {
 						files += std::wstring(L"\n") + szFileName;
 					} else {
 						files += std::wstring(L"\n× ") + szFileName;	// 失敗
@@ -374,49 +360,29 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 		}
 	}
 
-	// Plugin
-	//  アウトライン解析方法
-	CommonSetting_Plugin& plugin = common.m_sPlugin;
-	if (m_cProfile.IOProfileData(szSecTypeEx, szKeyPluginOutlineId, StringBufferW(szKeyData))) {
-		nDataLen = (int)wcsnlen( szKeyData, _countof(szKeyData) );
-		pSlashPos = wcschr( szKeyData, L'/' );
-		nIdx = -1;
-		for (i = 0; i < MAX_PLUGIN; i++) {
-			if (wcsncmp(szKeyData, plugin.m_PluginTable[i].m_szId, pSlashPos ? pSlashPos-szKeyData : nDataLen) == 0) {
-				nIdx = i;
-				if (pSlashPos) {	// スラッシュの後ろのプラグIDを取得
-					nPlug = _wtoi( pSlashPos + 1 );
-				} else {
-					nPlug = 0;
-				}
-				break;
-			}
+	// プラグイン ID とスラッシュの後ろのプラグ ID を同じ規則で読み取る。
+	// 2010.08.21 先頭 (0) も有効。従来の ID の前方一致とテーブルの順序を維持する。
+	const auto readPlugin = [this, &common](const wchar_t* key) -> std::optional<EFunctionCode> {
+		wchar_t buffer[1024]{};
+		if (!m_cProfile.IOProfileData(szSecTypeEx, key, StringBufferW(buffer))) return std::nullopt;
+		const std::wstring_view value(buffer, wcsnlen(buffer, std::size(buffer)));
+		const auto slash = value.find(L'/');
+		const auto id = value.substr(0, slash);
+		const auto& plugin = common.m_sPlugin;
+		for (int index = 0; index < MAX_PLUGIN; ++index) {
+			if (wcsncmp(id.data(), plugin.m_PluginTable[index].m_szId, id.size()) != 0) continue;
+			const int plug = slash == std::wstring_view::npos ? 0 : _wtoi(buffer + slash + 1);
+			return CPlug::GetPluginFunctionCode(index, plug);
 		}
-		// 2010.08.21 0が範囲から漏れていた
-		if (nIdx >= 0) {
-			m_Types.m_eDefaultOutline = CPlug::GetOutlineType( CPlug::GetPluginFunctionCode(nIdx, nPlug) );
-		}
+		return std::nullopt;
+	};
+	// アウトライン解析方法
+	if (const auto code = readPlugin(szKeyPluginOutlineId)) {
+		m_Types.m_eDefaultOutline = CPlug::GetOutlineType(*code);
 	}
-	//  スマートインデント
-	if (m_cProfile.IOProfileData(szSecTypeEx, szKeyPluginSmartIndentId, StringBufferW(szKeyData))) {
-		nDataLen = (int)wcsnlen( szKeyData, _countof(szKeyData) );
-		pSlashPos = wcschr( szKeyData, L'/' );
-		nIdx = -1;
-		for (i = 0; i < MAX_PLUGIN; i++) {
-			if (wcsncmp(szKeyData, plugin.m_PluginTable[i].m_szId, pSlashPos ? pSlashPos-szKeyData : nDataLen) == 0) {
-				nIdx = i;
-				if (pSlashPos) {	// スラッシュの後ろのプラグIDを取得
-					nPlug = _wtoi( pSlashPos + 1 );
-				} else {
-					nPlug = 0;
-				}
-				break;
-			}
-		}
-		// 2010.08.21 0が範囲から漏れていた
-		if (nIdx >= 0) {
-			m_Types.m_eSmartIndent = CPlug::GetSmartIndentType( CPlug::GetPluginFunctionCode(nIdx, nPlug) );
-		}
+	// スマートインデント
+	if (const auto code = readPlugin(szKeyPluginSmartIndentId)) {
+		m_Types.m_eSmartIndent = CPlug::GetSmartIndentType(*code);
 	}
 
 	sErrMsg = LS(STR_IMPEXP_OK_IMPORT);
@@ -428,6 +394,8 @@ bool CImpExpType::Import( const std::wstring& sFileName, std::wstring& sErrMsg )
 // エクスポート
 bool CImpExpType::Export( const std::wstring& sFileName, std::wstring& sErrMsg )
 {
+	// 同梱ファイルの基準は記憶されたフォルダーではなく、今回のタイプ設定ファイル。
+	const auto folder = std::filesystem::path(sFileName).parent_path();
 	CDataProfile	cProfile;
 
 	cProfile.SetWritingMode();
@@ -435,33 +403,29 @@ bool CImpExpType::Export( const std::wstring& sFileName, std::wstring& sErrMsg )
 	CShareData_IO::ShareData_IO_Type_One( cProfile , m_Types, szSecTypes );
 
 	// 共通設定との連結部
-	int		i;
 	wchar_t	szKeyName[64];
 	wchar_t buff[MAX_SETNAMELEN+1];
 	wchar_t	szFileName[_MAX_PATH+1];
-	bool	bCase;
 	std::wstring	files = L"";
 	std::wstring	sTmpMsg;
-	int		nIdx;
-	CommonSetting& common  = m_pShareData->m_Common;
+	CommonSetting& common  = m_pShareData->EditCommonSettings();
 
 	// 強調キーワード
 	CKeyWordSetMgr&	cKeyWordSetMgr = common.m_sSpecialKeyword.m_CKeyWordSetMgr;
-	for (i=0; i < MAX_KEYWORDSET_PER_TYPE; i++) {
-		if (m_Types.m_nKeyWordSetIdx[i] >= 0) {
-			nIdx = m_Types.m_nKeyWordSetIdx[i];
+	for (int i=0; i < MAX_KEYWORDSET_PER_TYPE; i++) {
+		if (const int nIdx = m_Types.m_nKeyWordSetIdx[i]; nIdx >= 0) {
 			auto_sprintf( szKeyName, szKeyKeywordTemp, i+1 );
 			wcscpy( buff, cKeyWordSetMgr.GetTypeName( nIdx ));
 			cProfile.IOProfileData(szSecTypeEx, szKeyName, StringBufferW(buff));
 
 			// 大文字小文字区別
-			bCase = common.m_sSpecialKeyword.m_CKeyWordSetMgr.GetKeyWordCase( nIdx );
+			bool bCase = cKeyWordSetMgr.GetKeyWordCase( nIdx );
 
 			// キーワード定義ファイル出力
-			CImpExpKeyWord	cImpExpKeyWord( common, m_Types.m_nKeyWordSetIdx[i], bCase );
-			cImpExpKeyWord.SetBaseName( common.m_sSpecialKeyword.m_CKeyWordSetMgr.GetTypeName( nIdx ));
+			CImpExpKeyWord	cImpExpKeyWord( common, nIdx, bCase );
+			cImpExpKeyWord.SetBaseName( cKeyWordSetMgr.GetTypeName( nIdx ));
 
-			if ( cImpExpKeyWord.Export( cImpExpKeyWord.GetFullPath(), sTmpMsg ) ) {
+			if ( cImpExpKeyWord.Export( (folder / cImpExpKeyWord.GetFileName()).native(), sTmpMsg ) ) {
 				wcscpy( szFileName, cImpExpKeyWord.GetFileName().c_str());
 				auto_sprintf( szKeyName, szKeyKeywordFileTemp, i+1 );
 				if (cProfile.IOProfileData(szSecTypeEx, szKeyName, StringBufferW(szFileName))) {
@@ -503,16 +467,11 @@ bool CImpExpType::Export( const std::wstring& sFileName, std::wstring& sErrMsg )
 	}
 
 	// Version
-	DLLSHAREDATA* pShare = &GetDllShareData();
-	int		nStructureVersion;
+	const auto version = m_pShareData->ProductVersion();
+	int nStructureVersion = static_cast<int>(m_pShareData->StructureVersion());
 	wchar_t	wbuff[_MAX_PATH + 1];
-	auto_sprintf( wbuff, L"%d.%d.%d.%d", 
-				HIWORD( pShare->m_sVersion.m_dwProductVersionMS ),
-				LOWORD( pShare->m_sVersion.m_dwProductVersionMS ),
-				HIWORD( pShare->m_sVersion.m_dwProductVersionLS ),
-				LOWORD( pShare->m_sVersion.m_dwProductVersionLS ) );
+	version.Format(wbuff);
 	cProfile.IOProfileData(szSecInfo, szKeyVersion, StringBufferW(wbuff));
-	nStructureVersion = int(pShare->m_vStructureVersion);
 	cProfile.IOProfileData( szSecInfo, szKeyStructureVersion, nStructureVersion );
 
 	// 書き込み
@@ -632,7 +591,7 @@ bool CImpExpRegex::Import( const std::wstring& sFileName, std::wstring& sErrMsg 
 		if( k == -1 ){
 			/* 日本語名からインデックス番号に変換する */
 			for(int m = 0; m < COLORIDX_LAST; m++){
-				if( wcscmp(m_Types.m_ColorInfoArr[m].m_szName, pColorNameInLine) == 0 ){
+				if( wcscmp(m_Types.m_ColorInfoArr[m].Name(), pColorNameInLine) == 0 ){
 					k = m;
 					break;
 				}
@@ -661,7 +620,7 @@ bool CImpExpRegex::Import( const std::wstring& sFileName, std::wstring& sErrMsg 
 			continue;
 		}
 		std::copy(pRegexKeywordInLine, pRegexKeywordInLine + regKeyLen + 1, &pKeyword[keywordPos]);
-		regexKeyArr[count].m_nColorIndex = k;
+		regexKeyArr[count] = RegexKeywordInfo(k);
 		count++;
 		keywordPos += regKeyLen + 1;
 	}
@@ -687,7 +646,7 @@ bool CImpExpRegex::Export( const std::wstring& sFileName, std::wstring& sErrMsg 
 	{
 		if( regex[0] == L'\0' ) break;
 		
-		const WCHAR* name  = GetColorNameByIndex(m_Types.m_RegexKeywordArr[i].m_nColorIndex);
+		const WCHAR* name  = GetColorNameByIndex(m_Types.m_RegexKeywordArr[i].ColorIndex());
 		out.WriteF( L"RxKey[%03d]=%s,%ls\n", i, name, regex);
 
 		for(; *regex != '\0'; regex++ ){}
@@ -802,26 +761,23 @@ bool CImpExpKeyHelp::Import( const std::wstring& sFileName, std::wstring& sErrMs
 		//Path
 		// p3 points into buff; end-p3 gives the remaining length without scanning the string.
 		if (const auto end = std::data(buff) + std::size(buff);
-			std::size(m_Types.m_KeyHelpArr[i].m_szPath) <= end - p3) {
-			auto_sprintf( msgBuff, LS(STR_IMPEXP_DIC_LENGTH), int(m_Types.m_KeyHelpArr[i].m_szPath.size()) - 1 );
+			std::size(m_Types.m_KeyHelpArr[i].Path()) <= end - p3) {
+			auto_sprintf( msgBuff, LS(STR_IMPEXP_DIC_LENGTH), int(m_Types.m_KeyHelpArr[i].Path().size()) - 1 );
 			sErrMsg = msgBuff;
 			++invalid_record;
 			continue;
 		}
 
 		//良さそうなら
-		m_Types.m_KeyHelpArr[i].m_bUse = (b_enable_flag!=0);	// 2007.02.03 genta
-		wcsncpy_s(m_Types.m_KeyHelpArr[i].m_szAbout, p4, _TRUNCATE);	// 2026.06.23 bounded copy (defense in depth)
-		m_Types.m_KeyHelpArr[i].m_szPath = p3;				// 2026.06.23 StaticString::operator= copies with bounds + NUL
+		// The shared record bounds both copies even after input validation.
+		m_Types.m_KeyHelpArr[i].Configure(b_enable_flag != 0, p4, p3);
 		i++;
 	}
 	in.Close();
 
 	// 空きがあるなら番兵を設定
 	if( i < int(std::size(m_Types.m_KeyHelpArr)) ){
-		m_Types.m_KeyHelpArr[i].m_bUse = false;
-		m_Types.m_KeyHelpArr[i].m_szAbout[0] = L'\0';
-		m_Types.m_KeyHelpArr[i].m_szPath[0]  = L'\0';
+		m_Types.m_KeyHelpArr[i].Configure(false, L"", L"");
 	}
 	m_Types.m_nKeyHelpNum = i;
 
@@ -852,9 +808,9 @@ bool CImpExpKeyHelp::Export( const std::wstring& sFileName, std::wstring& sErrMs
 		out.WriteF(
 			L"KDct[%02d]=%d,%s,%s\n",
 			i,
-			m_Types.m_KeyHelpArr[i].m_bUse?1:0,
-			m_Types.m_KeyHelpArr[i].m_szAbout,
-			m_Types.m_KeyHelpArr[i].m_szPath.c_str()
+			m_Types.m_KeyHelpArr[i].Enabled()?1:0,
+			m_Types.m_KeyHelpArr[i].Description(),
+			m_Types.m_KeyHelpArr[i].Path().c_str()
 		);
 	}
 	out.Close();
@@ -900,7 +856,7 @@ bool CImpExpKeybind::Import( const std::wstring& sFileName, std::wstring& sErrMs
 		in.IOProfileData(szSecInfo, L"KEYBIND_COUNT", sKeyBind.m_nKeyNameArrNum);
 		if (sKeyBind.m_nKeyNameArrNum < 0 || sKeyBind.m_nKeyNameArrNum > KEYNAME_SIZE){	bVer3=false; bVer4=false; } //範囲チェック
 
-		CShareData_IO::IO_KeyBind(in, sKeyBind, true);	// 2008/5/25 Uchi
+		if (bVer3 || bVer4) CShareData_IO::IO_KeyBind(in, sKeyBind, true, m_Common.m_sPlugin);	// 2008/5/25 Uchi
 	}
 
 	if (!bVer3 && !bVer4) {
@@ -916,11 +872,10 @@ bool CImpExpKeybind::Import( const std::wstring& sFileName, std::wstring& sErrMs
 		bVer2 = true;
 		if ( wcscmp(szLine.c_str(), WSTR_KEYBIND_HEAD2) != 0)	bVer2 = false;
 		// カウントチェック
-		int	i, cnt;
 		if ( bVer2 ) {
 			int	an;
 			szLine = in2.ReadLineW();
-			cnt = swscanf(szLine.c_str(), L"Count=%d", &an);
+			const int cnt = swscanf_s(szLine.c_str(), L"Count=%d", &an);
 			if ( cnt != 1 || an < 0 || an > KEYNAME_SIZE ) {
 				bVer2 = false;
 			}
@@ -930,19 +885,19 @@ bool CImpExpKeybind::Import( const std::wstring& sFileName, std::wstring& sErrMs
 		}
 		if ( bVer2 ) {
 			//各要素取得
-			for(i = 0; i < KEYNAME_SIZE; i++) {
-				int n, kc, nc;
+			for(int i = 0; i < KEYNAME_SIZE; i++) {
+				int n, nc = 0;
+				unsigned int kc = 0;
 				//値 -> szData
 				wchar_t szData[1024];
-				wcsncpy(szData, in2.ReadLineW().c_str(), int(std::size(szData)) - 1);
-				szData[std::size(szData) - 1] = L'\0';
+				auto_strcpy_s(szData, in2.ReadLineW());
 
 				//解析開始
-				cnt = swscanf(szData, L"KeyBind[%03d]=%04x,%n",
+				const int cnt = swscanf_s(szData, L"KeyBind[%03d]=%04x,%n",
 												&n,   &kc, &nc);
 				if( cnt !=2 && cnt !=3 )	{ bVer2= false; break;}
-				if( i != n ) break;
-				sKeyBind.m_pKeyNameArr[i].m_nKeyCode = (short)kc;
+				if (i != n || nc == 0 || !CommonSetting_KeyBind::IsKeyCode(kc)) { bVer2 = false; break; }
+				sKeyBind.m_pKeyNameArr[i].SetKeyCode(static_cast<short>(kc));
 				wchar_t* p = szData + nc;
 
 				//後に続くトークン
@@ -966,12 +921,11 @@ bool CImpExpKeybind::Import( const std::wstring& sFileName, std::wstring& sErrMs
 							n2 = F_DEFAULT;
 						}
 					}
-					sKeyBind.m_pKeyNameArr[i].m_nFuncCodeArr[j] = n2;
+					sKeyBind.m_pKeyNameArr[i].Assign(j, n2);
 					p = q + 1;
 				}
 
-				wcsncpy(sKeyBind.m_pKeyNameArr[i].m_szKeyName, p, _countof(sKeyBind.m_pKeyNameArr[i].m_szKeyName)-1);
-				sKeyBind.m_pKeyNameArr[i].m_szKeyName[_countof(sKeyBind.m_pKeyNameArr[i].m_szKeyName)-1] = '\0';
+				sKeyBind.m_pKeyNameArr[i].SetName(p);
 			}
 		}
 	}
@@ -985,16 +939,16 @@ bool CImpExpKeybind::Import( const std::wstring& sFileName, std::wstring& sErrMs
 	//memcpy_raw( m_Common.m_sKeyBind.m_pKeyNameArr, pKeyNameArr, sizeof_raw( pKeyNameArr ) );
 	int nKeyNameArrUsed = m_Common.m_sKeyBind.m_nKeyNameArrNum; // 使用済み領域
 	for( int j=sKeyBind.m_nKeyNameArrNum-1; j>=0; j-- ){
-		if( (bVer2 || bVer3) && sKeyBind.m_pKeyNameArr[j].m_nKeyCode <= 0 ){ // マウスコードは先頭に固定されている KeyCodeが同じなのでKeyNameで判別
+		if( (bVer2 || bVer3) && sKeyBind.m_pKeyNameArr[j].KeyCode() <= 0 ){ // マウスコードは先頭に固定されている KeyCodeが同じなのでKeyNameで判別
 			for( int im=0; im< MOUSEFUNCTION_KEYBEGIN; im++ ){
-				if( wcscmp( sKeyBind.m_pKeyNameArr[j].m_szKeyName, m_Common.m_sKeyBind.m_pKeyNameArr[im].m_szKeyName ) == 0 ){
+				if( wcscmp( sKeyBind.m_pKeyNameArr[j].Name(), m_Common.m_sKeyBind.m_pKeyNameArr[im].Name() ) == 0 ){
 					m_Common.m_sKeyBind.m_pKeyNameArr[im] = sKeyBind.m_pKeyNameArr[j];
 				}
 			}
 		}
 		else{
 			// 割り当て済みキーコードは上書き
-			int idx = sKeyBind.m_VKeyToKeyNameArr[sKeyBind.m_pKeyNameArr[j].m_nKeyCode];
+			int idx = sKeyBind.m_VKeyToKeyNameArr[sKeyBind.m_pKeyNameArr[j].KeyCode()];
 			if( idx != KEYNAME_SIZE ){
 				m_Common.m_sKeyBind.m_pKeyNameArr[idx] = sKeyBind.m_pKeyNameArr[j];
 			}
@@ -1002,11 +956,11 @@ bool CImpExpKeybind::Import( const std::wstring& sFileName, std::wstring& sErrMs
 	}
 	// 未割り当てのキーコードは空き領域が一杯になるまで追加
 	for( int j2=0; j2<sKeyBind.m_nKeyNameArrNum; j2++ ){
-		int idx = sKeyBind.m_VKeyToKeyNameArr[sKeyBind.m_pKeyNameArr[j2].m_nKeyCode];
+		int idx = sKeyBind.m_VKeyToKeyNameArr[sKeyBind.m_pKeyNameArr[j2].KeyCode()];
 		if( idx == KEYNAME_SIZE ){// not assigned
-			if (nKeyNameArrUsed < 0 || KEYNAME_SIZE < nKeyNameArrUsed) continue;
+			if (nKeyNameArrUsed < 0 || nKeyNameArrUsed >= KEYNAME_SIZE) continue;
 			m_Common.m_sKeyBind.m_pKeyNameArr[nKeyNameArrUsed] = sKeyBind.m_pKeyNameArr[j2];
-			sKeyBind.m_VKeyToKeyNameArr[sKeyBind.m_pKeyNameArr[j2].m_nKeyCode] = (BYTE)nKeyNameArrUsed++;
+			sKeyBind.m_VKeyToKeyNameArr[sKeyBind.m_pKeyNameArr[j2].KeyCode()] = (BYTE)nKeyNameArrUsed++;
 		}
 	}
 	m_Common.m_sKeyBind.m_nKeyNameArrNum = nKeyNameArrUsed;
@@ -1041,7 +995,7 @@ bool CImpExpKeybind::Export( const std::wstring& sFileName, std::wstring& sErrMs
 	cProfile.IOProfileData(szSecInfo, L"KEYBIND_COUNT", m_Common.m_sKeyBind.m_nKeyNameArrNum );
 
 	//内容
-	CShareData_IO::IO_KeyBind(cProfile, m_Common.m_sKeyBind, true);
+	CShareData_IO::IO_KeyBind(cProfile, m_Common.m_sKeyBind, true, m_Common.m_sPlugin);
 
 	// 書き込み
 	if (!cProfile.WriteProfile( strPath.c_str(), WSTR_KEYBIND_HEAD4)) {
@@ -1081,7 +1035,7 @@ bool CImpExpCustMenu::Import( const std::wstring& sFileName, std::wstring& sErrM
 		return false;
 	}
 
-	CShareData_IO::IO_CustMenu(cProfile,m_Common.m_sCustomMenu, true);			// 2008/5/24 Uchi
+	CShareData_IO::IO_CustMenu(cProfile,m_Common.m_sCustomMenu, true, m_Common.m_sPlugin);			// 2008/5/24 Uchi
 
 	return true;
 }
@@ -1115,7 +1069,7 @@ bool CImpExpCustMenu::Export( const std::wstring& sFileName, std::wstring& sErrM
 	cProfile.IOProfileData(szSecInfo, L"MAX_CUSTOM_MENU", iWork );
 	
 	//内容
-	CShareData_IO::IO_CustMenu(cProfile, *menu, true);
+	CShareData_IO::IO_CustMenu(cProfile, *menu, true, m_Common.m_sPlugin);
 
 	// 書き込み
 	if (!cProfile.WriteProfile( strPath.c_str(), WSTR_CUSTMENU_HEAD_V2)) {
@@ -1145,10 +1099,10 @@ bool CImpExpKeyWord::Import( const std::wstring& sFileName, std::wstring& sErrMs
 		std::wstring szLine = in.ReadLineW();
 
 		// コメント無視
-		if (szLine.length() == 0) {
+		if (szLine.empty()) {
 			continue;
 		}
-		if (2 <= szLine.length() && 0 == wmemcmp( szLine.c_str(), L"//", 2 )) {
+		if (szLine.starts_with(L"//")) {
 			if (szLine == WSTR_CASE_TRUE) {
 				m_bCase = true;
 			}
@@ -1158,14 +1112,11 @@ bool CImpExpKeyWord::Import( const std::wstring& sFileName, std::wstring& sErrMs
 			continue;
 		}
 		
-		//解析
-		if( 0 < szLine.length() ){
-			/* ｎ番目のセットにキーワードを追加 */
-			int nRetValue = m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.AddKeyWord( m_nIdx, szLine.c_str() );
-			if( 2 == nRetValue ){
-				bAddError = true;
-				break;
-			}
+		/* ｎ番目のセットにキーワードを追加 */
+		const int result = m_Common.m_sSpecialKeyword.m_CKeyWordSetMgr.AddKeyWord(m_nIdx, szLine.c_str());
+		if (result == 2) {
+			bAddError = true;
+			break;
 		}
 	}
 	in.Close();
@@ -1245,7 +1196,7 @@ bool CImpExpMainMenu::Import( const std::wstring& sFileName, std::wstring& sErrM
 		return false;
 	}
 
-	CShareData_IO::IO_MainMenu(cProfile,m_Common.m_sMainMenu, true);
+	CShareData_IO::IO_MainMenu(cProfile,m_Common.m_sMainMenu, true, m_Common.m_sPlugin);
 
 	return true;
 }
@@ -1276,7 +1227,7 @@ bool CImpExpMainMenu::Export( const std::wstring& sFileName, std::wstring& sErrM
 	cProfile.IOProfileData(szSecInfo, L"MENU_VERSION", StringBufferW(WSTR_MAINMENU_HEAD_V1));
 	
 	//内容
-	CShareData_IO::IO_MainMenu(cProfile, *menu, true);
+	CShareData_IO::IO_MainMenu(cProfile, *menu, true, m_Common.m_sPlugin);
 
 	// 書き込み
 	if (!cProfile.WriteProfile( strPath.c_str(), WSTR_MAINMENU_HEAD_V1)) {

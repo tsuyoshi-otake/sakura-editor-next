@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -136,20 +137,34 @@ inline constexpr std::string_view kGitOutputChannelLabel = "Git";
 //! logging is best-effort and must never gate whether the git command itself
 //! runs.
 //!
-struct GitOutputSink {
-	output::IOutputService* service{};
-	output::OutputOwner owner;
+class GitOutputSink final {
+public:
+	using AppendId = std::function<std::optional<std::string>()>;
+
+	GitOutputSink() = default;
+	//! The composition root lends the service until the last logging worker joins.
+	GitOutputSink(output::IOutputService* service, output::OutputOwner owner, std::string createId, AppendId nextId)
+		: m_service(service), m_owner(std::move(owner)), m_createId(std::move(createId)), m_nextId(std::move(nextId)) {}
+
+	//! Best effort. A failed channel creation or append cannot undo a git command.
+	[[nodiscard]] bool EnsureChannel() const noexcept;
+	void Mirror(const GitExecutionRequest& request, std::chrono::milliseconds elapsed,
+		const GitExecutionResult& result) const noexcept;
+
+private:
+	output::IOutputService* m_service{};
+	output::OutputOwner m_owner{};
 	//! A stable id reused across every `RunGitLogged` call for this owner
 	//! generation; see `EnsureGitOutputChannel`'s contract above. Left empty
 	//! only when `service` is null.
-	std::string createOperationId;
+	std::string m_createId;
 	//! Invoked once per `RunGitLogged` call to obtain a *fresh* operation id
-	//! for that call's `AppendLog` mutation -- unlike `createOperationId`,
+	//! for that call's `AppendLog` mutation -- unlike `m_createId`,
 	//! reusing the same id here would make every invocation after the first
 	//! replay the first one's (now stale) log text instead of appending new
 	//! text. Returning `std::nullopt` (an exhausted id budget) skips logging
 	//! for that one call without failing the git command itself.
-	std::function<std::optional<std::string>()> nextAppendOperationId;
+	AppendId m_nextId;
 };
 
 //!
@@ -166,7 +181,7 @@ struct GitOutputSink {
 //! call `RunGit` synchronously today) or from a background worker thread (as
 //! the periodic status refresh in `CScmWorkbenchTool` already does). Every
 //! call must supply its own fresh `HANDLE stop` and its own
-//! `nextAppendOperationId` sequence; nothing here is safe to share
+//! append id sequence; nothing here is safe to share
 //! concurrently between two in-flight calls except the supplied output provider,
 //! which must satisfy the thread-safe `IOutputService` contract.
 //!

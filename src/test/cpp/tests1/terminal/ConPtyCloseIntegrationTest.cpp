@@ -35,11 +35,8 @@ TEST(ConPtyCloseIntegration, ImmediatelyClosingCmdSessionIsBoundedTerminalAndIde
 		GTEST_SKIP() << "cmd.exe system directory is unavailable.";
 	}
 
-	terminal::TerminalLaunchOptions options;
-	options.executablePath.assign(systemDirectory, directoryLength);
-	options.executablePath += L"\\cmd.exe";
-	options.arguments = { L"/d", L"/q" };
-	options.initialSize = { 80, 25 };
+	terminal::TerminalLaunchOptions options{ std::wstring(systemDirectory, directoryLength) + L"\\cmd.exe", { L"/d", L"/q" },
+		{}, { 80, 25 } };
 
 	terminal::CTerminalSession session(terminal::CreateConPtyTerminalBackend());
 	const auto start = session.Start(options);

@@ -16,6 +16,9 @@
 #ifndef SAKURA_CDLGTAGJUMPLIST_D44C3C98_9BF7_4B99_923B_9005CD54872F_H_
 #define SAKURA_CDLGTAGJUMPLIST_D44C3C98_9BF7_4B99_923B_9005CD54872F_H_
 #pragma once
+#include <memory>
+#include "util/WindowTimer.h"
+#include "cxx/WindowMessage.hpp"
 
 #include "dlg/CDialog.h"
 #include "recent/CRecentTagjumpKeyword.h"
@@ -39,13 +42,13 @@ public:
 	/*
 	||  Constructors
 	*/
-	CDlgTagJumpList(bool bDirectTagJump);
-	~CDlgTagJumpList();
+	explicit CDlgTagJumpList(bool bDirectTagJump);
+	~CDlgTagJumpList() override;
 
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モーダルダイアログの表示 */
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);	/* モーダルダイアログの表示 */
 
 	//	@@ 2005.03.31 MIK 階層パラメータを追加
 //	bool AddParamA( const ACHAR*, const ACHAR*, int, const ACHAR*, const ACHAR*, int depth, int baseDirId );	//登録
@@ -59,36 +62,35 @@ protected:
 	/*
 	||  実装ヘルパ関数
 	*/
-	BOOL	OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL	OnInitDialog() override;
 	BOOL	OnDestroy( void ) override;
 	BOOL	OnBnClicked(int wID) override;
-	INT_PTR DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam ) override;
-	BOOL	OnSize( WPARAM wParam, LPARAM lParam ) override;
-	BOOL	OnMinMaxInfo( LPARAM lParam );
+	BOOL	OnSize(bool maximized) override;
+	BOOL	OnMinMaxInfo(MINMAXINFO& limits) override;
 	BOOL	OnNotify(NMHDR* pNMHDR) override;
 	//	@@ 2005.03.31 MIK キーワード入力エリアのイベント処理
-	BOOL	OnCbnSelChange( HWND hwndCtl, int wID ) override;
-	BOOL	OnCbnEditChange( HWND hwndCtl, int wID ) override;
-	//BOOL	OnEnChange( HWND hwndCtl, int wID ) override;
-	BOOL	OnTimer( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam ) override;
+	BOOL	OnCbnSelChange(ControlSource control) override;
+	BOOL	OnCbnEditChange(ControlSource control) override;
+	BOOL	OnTimer(UINT_PTR timerId) override;
 	LPVOID	GetHelpIdTable( void ) override;
 
 private:
-	struct STagFindState {
-		int   m_nDepth;
-		int   m_nMatchAll;
-		int   m_nNextMode;
-		int   m_nLoop;
-		bool  m_bJumpPath;
-		WCHAR m_szCurPath[1024];
+	class STagFindState {
+		friend class CDlgTagJumpList;
+		int   m_nDepth{};
+		int   m_nMatchAll{};
+		int   m_nNextMode{};
+		int   m_nLoop{};
+		bool  m_bJumpPath{};	// 親以外のパスの移動先指定
+		WCHAR m_szCurPath[1024]{};
 	};
 
 	struct STagSearchRule {
-		bool bTagJumpExactMatch;
-		bool bTagJumpPartialMatch;
-		bool bTagJumpICase;
-		int baseDirId;
-		int nTop;
+		const bool bTagJumpExactMatch;
+		const bool bTagJumpPartialMatch;
+		const bool bTagJumpICase;
+		const int baseDirId;
+		const int nTop;
 	};
 
 	void	StopTimer( void );
@@ -98,7 +100,7 @@ private:
 	int		GetData( void ) override;	/* ダイアログデータの取得 */
 	void	UpdateData(bool bInit);	//	@@ 2005.03.31 MIK
 
-	WCHAR	*GetNameByType( const WCHAR type, const WCHAR *name );	//タイプを名前に変換する。
+	std::wstring GetNameByType(WCHAR type, const WCHAR* name);	//タイプを名前に変換する。
 	int		SearchBestTag( void );	//もっとも確率の高そうなインデックスを返す。
 	//	@@ 2005.03.31 MIK
 	const WCHAR *GetFileName( void );
@@ -109,9 +111,9 @@ private:
 	void find_key( const wchar_t* keyword );
 	int find_key_core(int  nTop, const wchar_t* keyword, bool bTagJumpPartialMatch, bool bTagJumpExactMatch, bool bTagJumpICase, bool bTagJumpICaseByTags, int  nDefaultNextMode);
 	bool parseTagsLine(ACHAR s[][1024], ACHAR* szLineData, int* n2, int nTagFormat);
-	bool ReadTagsParameter(FILE* fp, bool bTagJumpICaseByTags, STagFindState* state, CSortedTagJumpList& cList, int* nTagFormat, bool* bSorted, bool* bFoldcase, bool* bTagJumpICase, PTCHAR szNextPath, int* baseDirId);
-	void find_key_for_BinarySearch( FILE* fp, const ACHAR* paszKeyword, int nTagFormat, STagFindState* state, const STagSearchRule* rule );
-	void find_key_for_LinearSearch( FILE* fp, const ACHAR* paszKeyword, int nTagFormat, STagFindState* state, const STagSearchRule* rule, bool bSorted, bool bFoldcase, int length );
+	bool ReadTagsParameter(FILE* fp, bool bTagJumpICaseByTags, STagFindState* state, CSortedTagJumpList& cList, int* nTagFormat, bool* bSorted, bool* bFoldcase, bool* bTagJumpICase, WCHAR (&szNextPath)[1024], int* baseDirId);
+	void find_key_for_BinarySearch( FILE* fp, const ACHAR* paszKeyword, int nTagFormat, STagFindState* state, const STagSearchRule& rule );
+	void find_key_for_LinearSearch( FILE* fp, const ACHAR* paszKeyword, int nTagFormat, STagFindState* state, const STagSearchRule& rule, bool bSorted, bool bFoldcase, int length );
 
 	bool IsDirectTagJump();
 
@@ -132,22 +134,22 @@ private:
 	WCHAR	*m_pszFileName = nullptr;	//!< 編集中のファイル名
 	wchar_t	*m_pszKeyword = nullptr;	//!< キーワード(DoModalのlParam!=0を指定した場合に指定できる)
 	int		m_nLoop = -1;		//!< さかのぼれる階層数
-	CSortedTagJumpList*	m_pcList = nullptr;	//!< タグジャンプ情報
-	UINT_PTR	m_nTimerId = 0;		//!< タイマ番号
+	std::unique_ptr<CSortedTagJumpList> m_pcList;	//!< タグジャンプ情報
+	sakura::win32::WindowTimer m_searchTimer;
 	BOOL	m_bTagJumpICase = FALSE;	//!< 大文字小文字を同一視
 	BOOL	m_bTagJumpPartialMatch = FALSE;	//!< 文字列の途中にマッチ
-	BOOL	m_bTagJumpExactMatch; //!< 完全一致(画面無し)
+	BOOL	m_bTagJumpExactMatch = FALSE; //!< 完全一致(画面無し)
 
 	int 	m_nTop = 0;			//!< ページめくりの表示の先頭(0開始)
 	bool	m_bNextItem = false;	//!< まだ次にヒットするものがある
 
 	// 絞り込み検索用
-	STagFindState* m_psFindPrev = nullptr; //!< 前回の最後に検索した状態
-	STagFindState* m_psFind0Match = nullptr; //!< 前回の1つもHitしなかった最後のtags
+	std::unique_ptr<STagFindState> m_psFindPrev; //!< 前回の最後に検索した状態
+	std::unique_ptr<STagFindState> m_psFind0Match; //!< 前回の1つもHitしなかった最後のtags
 
-	CNativeW	m_strOldKeyword = { L"" };	//!< 前回のキーワード
-	BOOL	m_bOldTagJumpICase;	//!< 前回の大文字小文字を同一視
-	BOOL	m_bOldTagJumpPartialMatch;	//!< 前回の文字列の途中にマッチ
+	CNativeW	m_strOldKeyword{ L"" };	//!< 前回のキーワード
+	BOOL	m_bOldTagJumpICase = FALSE;	//!< 前回の大文字小文字を同一視
+	BOOL	m_bOldTagJumpPartialMatch = FALSE;	//!< 前回の文字列の途中にマッチ
 
 	CRecentTagjumpKeyword	m_cRecentKeyword;
 

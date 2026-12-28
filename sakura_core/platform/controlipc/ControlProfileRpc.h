@@ -6,18 +6,19 @@
 */
 #pragma once
 
-#include <sakura/controlipc/ControlIpcTransport.h>
+#include <sakura/controlipc/ControlIpcProtocol.h>
 #include "platform/controlipc/ControlStorageRpc.h"
 #include "platform/profiles/ControlUserDataProfileRegistry.h"
 
-#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace platform::controlipc {
-
-class IControlPlatformClientChannel;
 
 //! The one-byte operation discriminator is part of the versioned ProfileRequest payload.
 enum class EControlProfileRpcOperation : std::uint8_t {
@@ -36,22 +37,65 @@ enum class EControlProfileRpcOperation : std::uint8_t {
 };
 
 //! Editor command model. Profile and empty-window IDs are opaque values; a workspace is a URI, never a path.
-struct ControlProfileRpcRequest {
-	EControlProfileRpcOperation operation = EControlProfileRpcOperation::Snapshot;
-	profiles::ControlUserDataProfileRegistryMutation mutation;
-	profiles::UserDataProfileCreateRequest create;
-	profiles::UserDataProfileId profileId;
-	std::wstring displayName;
-	std::optional<profiles::WorkspaceUri> workspaceUri;
-	std::optional<profiles::EmptyWindowId> emptyWindowId;
-	std::string document;
+class ControlProfileRpcRequest final {
+public:
+	ControlProfileRpcRequest() : ControlProfileRpcRequest(EControlProfileRpcOperation::Snapshot) {}
+	explicit ControlProfileRpcRequest(EControlProfileRpcOperation operation)
+		: ControlProfileRpcRequest(operation, {}) {}
+	ControlProfileRpcRequest(EControlProfileRpcOperation operation,
+		profiles::ControlUserDataProfileRegistryMutation mutation,
+		profiles::UserDataProfileCreateRequest create = {}, profiles::UserDataProfileId profileId = {},
+		std::wstring displayName = {}, std::optional<profiles::WorkspaceUri> workspaceUri = {},
+		std::optional<profiles::EmptyWindowId> emptyWindowId = {}, std::string document = {})
+		: m_operation(operation), m_mutation(std::move(mutation)), m_create(std::move(create)),
+		  m_profileId(std::move(profileId)), m_displayName(std::move(displayName)),
+		  m_workspaceUri(std::move(workspaceUri)), m_emptyWindowId(std::move(emptyWindowId)),
+		  m_document(std::move(document)) {}
+
+	[[nodiscard]] EControlProfileRpcOperation Operation() const noexcept { return m_operation; }
+	[[nodiscard]] const profiles::ControlUserDataProfileRegistryMutation& Mutation() const noexcept { return m_mutation; }
+	[[nodiscard]] const profiles::UserDataProfileCreateRequest& Create() const noexcept { return m_create; }
+	[[nodiscard]] const profiles::UserDataProfileId& ProfileId() const noexcept { return m_profileId; }
+	[[nodiscard]] const std::wstring& DisplayName() const noexcept { return m_displayName; }
+	[[nodiscard]] const std::optional<profiles::WorkspaceUri>& Workspace() const noexcept { return m_workspaceUri; }
+	[[nodiscard]] const std::optional<profiles::EmptyWindowId>& EmptyWindow() const noexcept { return m_emptyWindowId; }
+	[[nodiscard]] const std::string& Document() const noexcept { return m_document; }
+
+	[[nodiscard]] profiles::UserDataProfileResolveRequest Selection() const
+	{
+		return { m_profileId.empty() ? std::nullopt : std::optional{ m_profileId }, m_workspaceUri, m_emptyWindowId };
+	}
+
+private:
+	EControlProfileRpcOperation m_operation;
+	profiles::ControlUserDataProfileRegistryMutation m_mutation;
+	profiles::UserDataProfileCreateRequest m_create;
+	profiles::UserDataProfileId m_profileId;
+	std::wstring m_displayName;
+	std::optional<profiles::WorkspaceUri> m_workspaceUri;
+	std::optional<profiles::EmptyWindowId> m_emptyWindowId;
+	std::string m_document;
 };
 
-//! Terminal command response. snapshotDocument uses the durable profile-document codec and is bounded by that codec.
-struct ControlProfileRpcResponse {
-	EControlIpcTerminalStatus terminalStatus = EControlIpcTerminalStatus::InternalError;
-	profiles::ControlUserDataProfileRegistryResult result;
-	std::string snapshotDocument;
+//! Terminal command response. snapshotDocument uses the bounded durable profile codec.
+class ControlProfileRpcResponse final {
+public:
+	ControlProfileRpcResponse() : ControlProfileRpcResponse(EControlIpcTerminalStatus::InternalError) {}
+	explicit ControlProfileRpcResponse(EControlIpcTerminalStatus terminalStatus)
+		: ControlProfileRpcResponse(terminalStatus, {}) {}
+	ControlProfileRpcResponse(EControlIpcTerminalStatus terminalStatus,
+		profiles::ControlUserDataProfileRegistryResult result, std::string snapshotDocument = {})
+		: m_terminalStatus(terminalStatus), m_result(std::move(result)),
+		  m_snapshotDocument(std::move(snapshotDocument)) {}
+
+	[[nodiscard]] EControlIpcTerminalStatus TerminalStatus() const noexcept { return m_terminalStatus; }
+	[[nodiscard]] const profiles::ControlUserDataProfileRegistryResult& Result() const noexcept { return m_result; }
+	[[nodiscard]] const std::string& SnapshotDocument() const noexcept { return m_snapshotDocument; }
+
+private:
+	EControlIpcTerminalStatus m_terminalStatus;
+	profiles::ControlUserDataProfileRegistryResult m_result;
+	std::string m_snapshotDocument;
 };
 
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> EncodeControlProfileRpcRequest(const ControlProfileRpcRequest& request);
@@ -70,22 +114,6 @@ private:
 	[[nodiscard]] ControlIpcFrame ErrorFor(const ControlIpcFrame& request, EControlIpcTerminalStatus status) const noexcept;
 	ControlStorageRpcSessionIdentity m_identity;
 	std::shared_ptr<profiles::ControlUserDataProfileRegistry> m_registry;
-};
-
-//! Editor-facing command client for an authenticated, Hello-complete control channel.
-//! Cancellation before dispatch and local deadline expiry are terminal client results; the
-//! synchronous server intentionally has no deceptive in-flight cancellation state.
-class CControlProfileRpcClient final {
-public:
-	explicit CControlProfileRpcClient(IControlPlatformClientChannel& channel, std::uint64_t generation,
-		std::chrono::milliseconds deadline = std::chrono::seconds(5)) noexcept;
-	[[nodiscard]] ControlProfileRpcResponse Execute(const ControlProfileRpcRequest& request, bool cancelled = false) noexcept;
-
-private:
-	IControlPlatformClientChannel& m_channel;
-	std::uint64_t m_generation;
-	std::chrono::milliseconds m_deadline;
-	std::uint64_t m_nextRequestId = 1;
 };
 
 } // namespace platform::controlipc

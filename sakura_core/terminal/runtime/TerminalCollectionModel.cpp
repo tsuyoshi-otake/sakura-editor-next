@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace terminal::runtime::topology {
@@ -26,7 +29,7 @@ bool IsValidUtf8(const std::string& value) noexcept
 	for (std::size_t index = 0; index < value.size();) {
 		const auto first = static_cast<unsigned char>(value[index]);
 		if (first < 0x80U) {
-			if (first == 0 || first < 0x20U || first == 0x7fU) return false;
+			if (first < 0x20U || first == 0x7fU) return false;
 			++index;
 			continue;
 		}
@@ -75,8 +78,9 @@ bool IsZeroWeight(const std::uint16_t weight) noexcept
 TerminalLayoutNode TerminalLayoutNode::Leaf(const TerminalPaneId paneId, const TerminalInstanceId instanceId) noexcept
 {
 	TerminalLayoutNode node;
-	node.kind = TerminalLayoutNodeKind::Pane;
-	node.pane = { paneId, instanceId };
+	node.m_kind = TerminalLayoutNodeKind::Pane;
+	node.m_paneId = paneId;
+	node.m_instanceId = instanceId;
 	return node;
 }
 
@@ -84,14 +88,62 @@ TerminalLayoutNode TerminalLayoutNode::Split(const TerminalPaneOrientation orien
 	std::vector<TerminalLayoutNode> children, std::vector<std::uint16_t> weights)
 {
 	TerminalLayoutNode node;
-	node.kind = TerminalLayoutNodeKind::Split;
-	node.orientation = orientation;
-	node.children = std::move(children);
-	if (weights.size() != node.children.size() || std::any_of(weights.begin(), weights.end(), IsZeroWeight)) {
-		weights.assign(node.children.size(), 1);
+	node.m_kind = TerminalLayoutNodeKind::Split;
+	node.m_orientation = orientation;
+	node.m_children = std::move(children);
+	if (weights.size() != node.m_children.size() || std::any_of(weights.begin(), weights.end(), IsZeroWeight)) {
+		weights.assign(node.m_children.size(), 1);
 	}
-	node.weights = std::move(weights);
+	node.m_weights = std::move(weights);
 	return node;
+}
+
+//! Reserved IDs stay spent if insertion throws. Until publication the new
+//! records must not become an orphaned window, pane or session.
+class TerminalCollectionModel::PendingCreation final {
+public:
+	PendingCreation(TerminalCollectionModel& owner, TerminalSessionId session,
+		TerminalWindowId window, TerminalPaneId pane) noexcept
+		: m_owner(&owner), m_session(session), m_window(window), m_pane(pane) {}
+	PendingCreation(const PendingCreation&) = delete;
+	PendingCreation& operator=(const PendingCreation&) = delete;
+	~PendingCreation()
+	{
+		if (!m_owner) return;
+		if (m_pane) m_owner->m_panes.erase(m_pane);
+		if (m_window) m_owner->m_windows.erase(m_window);
+		if (m_session) m_owner->m_sessions.erase(m_session);
+	}
+	void Commit() noexcept { m_owner = nullptr; }
+
+private:
+	TerminalCollectionModel* m_owner;
+	const TerminalSessionId m_session;
+	const TerminalWindowId m_window;
+	const TerminalPaneId m_pane;
+};
+
+void TerminalCollectionModel::SessionState::Add(TerminalWindowId window, bool detached)
+{
+	m_order.push_back(window);
+	if (!detached || !m_activeWindow) m_activeWindow = window;
+}
+
+void TerminalCollectionModel::SessionState::Remove(TerminalWindowId window) noexcept
+{
+	const auto found = std::find(m_order.begin(), m_order.end(), window);
+	if (found == m_order.end()) return;
+	const auto next = m_order.erase(found);
+	if (m_activeWindow != window) return;
+	m_activeWindow = m_order.empty() ? TerminalWindowId{} : next == m_order.end() ? m_order.back() : *next;
+}
+
+bool TerminalCollectionModel::WindowState::RemovePane(const std::vector<std::size_t>& path,
+	TerminalPaneId pane, TerminalPaneId fallback)
+{
+	if (!RemoveAtPath(m_root, path, 0)) return false;
+	if (m_activePane == pane) m_activePane = fallback;
+	return true;
 }
 
 TerminalCollectionModel::TerminalCollectionModel()
@@ -115,10 +167,7 @@ TerminalCollectionModel::TerminalCollectionModel(TerminalCollectionLimits limits
 
 TerminalTopologyResult TerminalCollectionModel::BaseResult(const ETerminalTopologyResultCode code) const noexcept
 {
-	TerminalTopologyResult result;
-	result.code = code;
-	result.revision = m_revision;
-	return result;
+	return { code, m_revision };
 }
 
 TerminalTopologyResult TerminalCollectionModel::CheckMutation(
@@ -141,23 +190,21 @@ void TerminalCollectionModel::AdvanceRevision() noexcept
 bool TerminalCollectionModel::IsNameAvailable(const std::string& name,
 	const std::optional<TerminalSessionId> except) const noexcept
 {
-	for (const auto id : m_order) {
-		if (except && id == *except) continue;
+	return std::ranges::none_of(m_order, [&](const auto id) {
+		if (except && id == *except) return false;
 		const auto it = m_sessions.find(id);
-		if (it != m_sessions.end() && it->second.name == name) return false;
-	}
-	return true;
+		return it != m_sessions.end() && it->second.name == name;
+	});
 }
 
 bool TerminalCollectionModel::IsWindowNameAvailable(const SessionState& session, const std::string& name,
 	const std::optional<TerminalWindowId> except) const noexcept
 {
-	for (const auto id : session.order) {
-		if (except && id == *except) continue;
+	return std::ranges::none_of(session.Order(), [&](const auto id) {
+		if (except && id == *except) return false;
 		const auto it = m_windows.find(id);
-		if (it != m_windows.end() && it->second.name == name) return false;
-	}
-	return true;
+		return it != m_windows.end() && it->second.name == name;
+	});
 }
 
 bool TerminalCollectionModel::AllocateSessionId(TerminalSessionId& id) noexcept
@@ -204,8 +251,8 @@ bool TerminalCollectionModel::IsValidName(const std::string& value, const std::s
 
 bool TerminalCollectionModel::HasPane(const TerminalLayoutNode& node, const TerminalPaneId id) const noexcept
 {
-	if (node.IsLeaf()) return node.pane.paneId == id;
-	return std::any_of(node.children.begin(), node.children.end(), [this, id](const auto& child) {
+	if (node.IsLeaf()) return node.m_paneId == id;
+	return std::any_of(node.m_children.begin(), node.m_children.end(), [this, id](const auto& child) {
 		return HasPane(child, id);
 	});
 }
@@ -213,10 +260,10 @@ bool TerminalCollectionModel::HasPane(const TerminalLayoutNode& node, const Term
 bool TerminalCollectionModel::FindPanePath(const TerminalLayoutNode& node, const TerminalPaneId id,
 	std::vector<std::size_t>& path) const
 {
-	if (node.IsLeaf()) return node.pane.paneId == id;
-	for (std::size_t index = 0; index < node.children.size(); ++index) {
+	if (node.IsLeaf()) return node.m_paneId == id;
+	for (std::size_t index = 0; index < node.m_children.size(); ++index) {
 		path.push_back(index);
-		if (FindPanePath(node.children[index], id, path)) return true;
+		if (FindPanePath(node.m_children[index], id, path)) return true;
 		path.pop_back();
 	}
 	return false;
@@ -224,13 +271,19 @@ bool TerminalCollectionModel::FindPanePath(const TerminalLayoutNode& node, const
 
 std::vector<TerminalPaneId> TerminalCollectionModel::Leaves(const TerminalLayoutNode& node)
 {
-	if (node.IsLeaf()) return { node.pane.paneId };
 	std::vector<TerminalPaneId> result;
-	for (const auto& child : node.children) {
-		auto leaves = Leaves(child);
-		result.insert(result.end(), leaves.begin(), leaves.end());
-	}
+	const auto collect = [&](const auto& self, const TerminalLayoutNode& current) -> void {
+		if (current.IsLeaf()) result.push_back(current.PaneId());
+		else for (const auto& child : current.Children()) self(self, child);
+	};
+	collect(collect, node);
 	return result;
+}
+
+void TerminalCollectionModel::ErasePaneRecords(const TerminalLayoutNode& node) noexcept
+{
+	if (node.IsLeaf()) m_panes.erase(node.PaneId());
+	else for (const auto& child : node.Children()) ErasePaneRecords(child);
 }
 
 bool TerminalCollectionModel::RemoveAtPath(TerminalLayoutNode& node, const std::vector<std::size_t>& path,
@@ -238,18 +291,18 @@ bool TerminalCollectionModel::RemoveAtPath(TerminalLayoutNode& node, const std::
 {
 	if (node.IsLeaf() || depth >= path.size()) return false;
 	const auto childIndex = path[depth];
-	if (childIndex >= node.children.size()) return false;
+	if (childIndex >= node.m_children.size()) return false;
 	if (depth + 1 == path.size()) {
-		node.children.erase(node.children.begin() + static_cast<std::ptrdiff_t>(childIndex));
-		if (node.children.size() == 1) {
-			TerminalLayoutNode replacement = std::move(node.children.front());
+		node.m_children.erase(node.m_children.begin() + static_cast<std::ptrdiff_t>(childIndex));
+		if (node.m_children.size() == 1) {
+			TerminalLayoutNode replacement = std::move(node.m_children.front());
 			node = std::move(replacement);
-		} else if (!node.children.empty()) {
-			node.weights.erase(node.weights.begin() + static_cast<std::ptrdiff_t>(childIndex));
+		} else if (!node.m_children.empty()) {
+			node.m_weights.erase(node.m_weights.begin() + static_cast<std::ptrdiff_t>(childIndex));
 		}
 		return true;
 	}
-	return RemoveAtPath(node.children[childIndex], path, depth + 1);
+	return RemoveAtPath(node.m_children[childIndex], path, depth + 1);
 }
 
 bool TerminalCollectionModel::SplitAtPath(TerminalLayoutNode& node, const std::vector<std::size_t>& path,
@@ -258,26 +311,26 @@ bool TerminalCollectionModel::SplitAtPath(TerminalLayoutNode& node, const std::v
 	if (depth == path.size()) return false;
 	if (node.IsLeaf()) return false;
 	const auto childIndex = path[depth];
-	if (childIndex >= node.children.size()) return false;
+	if (childIndex >= node.m_children.size()) return false;
 	if (depth + 1 == path.size()) {
-		if (!node.children[childIndex].IsLeaf()) return false;
-		if (node.orientation == orientation) {
-			node.children.insert(node.children.begin() + static_cast<std::ptrdiff_t>(childIndex + 1), newLeaf);
-			node.weights.assign(node.children.size(), 1);
+		if (!node.m_children[childIndex].IsLeaf()) return false;
+		if (node.m_orientation == orientation) {
+			node.m_children.insert(node.m_children.begin() + static_cast<std::ptrdiff_t>(childIndex + 1), newLeaf);
+			node.m_weights.assign(node.m_children.size(), 1);
 		} else {
 			std::vector<TerminalLayoutNode> children;
-			children.push_back(node.children[childIndex]);
+			children.push_back(node.m_children[childIndex]);
 			children.push_back(newLeaf);
-			node.children[childIndex] = TerminalLayoutNode::Split(orientation, std::move(children), { 1, 1 });
+			node.m_children[childIndex] = TerminalLayoutNode::Split(orientation, std::move(children), { 1, 1 });
 		}
 		return true;
 	}
-	return SplitAtPath(node.children[childIndex], path, depth + 1, orientation, newLeaf);
+	return SplitAtPath(node.m_children[childIndex], path, depth + 1, orientation, newLeaf);
 }
 
 TerminalTopologyResult TerminalCollectionModel::CreateSession(const TerminalSessionCreateRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	if (m_order.size() >= m_limits.maximumSessions || !CanAdvanceRevision()) {
 		return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
@@ -310,43 +363,28 @@ TerminalTopologyResult TerminalCollectionModel::CreateSession(const TerminalSess
 	if (!IsValidName(sessionName, m_limits.maximumNameBytes) || !IsNameAvailable(sessionName)) {
 		return BaseResult(ETerminalTopologyResultCode::NameConflict);
 	}
-	SessionState session{ sessionId, sessionName, {}, {} };
+	SessionState session{ sessionId, sessionName };
+	PendingCreation staged(*this, sessionId, windowId, paneId);
 	if (request.createInitialWindow) {
 		const auto windowName = request.initialWindowName.empty() ? std::to_string(windowId.value) : request.initialWindowName;
 		if (!IsValidName(windowName, m_limits.maximumNameBytes)
 			|| !IsWindowNameAvailable(session, windowName)) return BaseResult(ETerminalTopologyResultCode::NameConflict);
-		session.order.push_back(windowId);
-		session.activeWindow = windowId;
+		session.Add(windowId, false);
 		m_windows.emplace(windowId, WindowState{ windowId, windowName, TerminalLayoutNode::Leaf(paneId, instanceId), paneId });
 		m_panes.emplace(paneId, PaneState{ paneId, instanceId, sessionId, windowId });
 	}
 	m_sessions.emplace(sessionId, std::move(session));
 	m_order.push_back(sessionId);
+	staged.Commit();
 	m_activeSession = sessionId;
 	AdvanceRevision();
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.changed = true;
-	result.sessionId = sessionId;
-	if (request.createInitialWindow) {
-		result.windowId = windowId;
-		result.paneId = paneId;
-		result.instanceId = instanceId;
-	}
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::CreateSession(std::string name,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	TerminalSessionCreateRequest request;
-	request.name = std::move(name);
-	request.expectedRevision = expectedRevision;
-	return CreateSession(request);
+	if (!request.createInitialWindow) return { ETerminalTopologyResultCode::Succeeded, m_revision, sessionId, {}, {}, {}, true };
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, sessionId, windowId, paneId, instanceId, true };
 }
 
 TerminalTopologyResult TerminalCollectionModel::CreateTerminalWindow(const TerminalWindowCreateRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	const auto sessionIt = m_sessions.find(request.sessionId);
 	if (sessionIt == m_sessions.end()) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
@@ -370,34 +408,19 @@ TerminalTopologyResult TerminalCollectionModel::CreateTerminalWindow(const Termi
 		|| !IsWindowNameAvailable(sessionIt->second, windowName)) {
 		return BaseResult(ETerminalTopologyResultCode::NameConflict);
 	}
-	sessionIt->second.order.push_back(windowId);
-	if (!request.detached || !sessionIt->second.activeWindow.IsValid()) sessionIt->second.activeWindow = windowId;
+	PendingCreation staged(*this, {}, windowId, paneId);
 	m_windows.emplace(windowId, WindowState{ windowId, windowName, TerminalLayoutNode::Leaf(paneId, instanceId), paneId });
 	m_panes.emplace(paneId, PaneState{ paneId, instanceId, request.sessionId, windowId });
+	sessionIt->second.Add(windowId, request.detached);
+	staged.Commit();
 	if (!request.detached || !m_activeSession) m_activeSession = request.sessionId;
 	AdvanceRevision();
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.changed = true;
-	result.sessionId = request.sessionId;
-	result.windowId = windowId;
-	result.paneId = paneId;
-	result.instanceId = instanceId;
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::CreateTerminalWindow(TerminalSessionId sessionId, std::string name,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	TerminalWindowCreateRequest request;
-	request.sessionId = sessionId;
-	request.name = std::move(name);
-	request.expectedRevision = expectedRevision;
-	return CreateTerminalWindow(request);
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, windowId, paneId, instanceId, true };
 }
 
 TerminalTopologyResult TerminalCollectionModel::SplitPane(const TerminalPaneSplitRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	if (!IsValidOrientation(request.orientation)) return BaseResult(ETerminalTopologyResultCode::InvalidRequest);
 	const auto sessionIt = m_sessions.find(request.sessionId);
@@ -405,14 +428,14 @@ TerminalTopologyResult TerminalCollectionModel::SplitPane(const TerminalPaneSpli
 	const auto paneIt = m_panes.find(request.paneId);
 	if (sessionIt == m_sessions.end() || windowIt == m_windows.end() || paneIt == m_panes.end()
 		|| paneIt->second.sessionId != request.sessionId || paneIt->second.windowId != request.windowId
-		|| !Contains(sessionIt->second.order, request.windowId) || !HasPane(windowIt->second.root, request.paneId)) {
+		|| !Contains(sessionIt->second.Order(), request.windowId) || !HasPane(windowIt->second.Root(), request.paneId)) {
 		return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	}
 	if (m_panes.size() >= m_limits.maximumPanes || !CanAdvanceRevision()) {
 		return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
 	}
 	std::vector<std::size_t> path;
-	if (!FindPanePath(windowIt->second.root, request.paneId, path)) {
+	if (!FindPanePath(windowIt->second.Root(), request.paneId, path)) {
 		return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	}
 	TerminalPaneId newPaneId;
@@ -421,7 +444,7 @@ TerminalTopologyResult TerminalCollectionModel::SplitPane(const TerminalPaneSpli
 		return BaseResult(ETerminalTopologyResultCode::IdentityExhausted);
 	}
 	const auto newLeaf = TerminalLayoutNode::Leaf(newPaneId, newInstanceId);
-	TerminalLayoutNode replacement = windowIt->second.root;
+	TerminalLayoutNode replacement = windowIt->second.Root();
 	if (path.empty()) {
 		std::vector<TerminalLayoutNode> children;
 		children.push_back(replacement);
@@ -430,91 +453,52 @@ TerminalTopologyResult TerminalCollectionModel::SplitPane(const TerminalPaneSpli
 	} else if (!SplitAtPath(replacement, path, 0, request.orientation, newLeaf)) {
 		return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	}
-	windowIt->second.root = std::move(replacement);
 	m_panes.emplace(newPaneId, PaneState{ newPaneId, newInstanceId, request.sessionId, request.windowId });
+	windowIt->second.CommitLayout(std::move(replacement), request.detached ? windowIt->second.ActivePane() : newPaneId);
 	if (!request.detached) {
-		windowIt->second.activePane = newPaneId;
-		sessionIt->second.activeWindow = request.windowId;
+		sessionIt->second.Select(request.windowId);
 		m_activeSession = request.sessionId;
 	}
 	AdvanceRevision();
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.changed = true;
-	result.sessionId = request.sessionId;
-	result.windowId = request.windowId;
-	result.paneId = newPaneId;
-	result.instanceId = newInstanceId;
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::SplitPane(TerminalSessionId sessionId, TerminalWindowId windowId,
-	TerminalPaneId paneId, const TerminalPaneOrientation orientation,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	TerminalPaneSplitRequest request;
-	request.sessionId = sessionId;
-	request.windowId = windowId;
-	request.paneId = paneId;
-	request.orientation = orientation;
-	request.expectedRevision = expectedRevision;
-	return SplitPane(request);
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, request.windowId, newPaneId, newInstanceId, true };
 }
 
 TerminalTopologyResult TerminalCollectionModel::SelectSession(const TerminalSessionSelectRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	if (m_sessions.find(request.sessionId) == m_sessions.end()) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.sessionId = request.sessionId;
-	if (!m_activeSession || *m_activeSession != request.sessionId) {
+	const bool changed = !m_activeSession || *m_activeSession != request.sessionId;
+	if (changed) {
 		if (!CanAdvanceRevision()) return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
 		m_activeSession = request.sessionId;
 		AdvanceRevision();
-		result.revision = m_revision;
-		result.changed = true;
 	}
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::SelectSession(TerminalSessionId sessionId,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	return SelectSession({ sessionId, expectedRevision });
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, {}, {}, {}, changed };
 }
 
 TerminalTopologyResult TerminalCollectionModel::SelectWindow(const TerminalWindowSelectRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	const auto sessionIt = m_sessions.find(request.sessionId);
 	const auto windowIt = m_windows.find(request.windowId);
-	if (sessionIt == m_sessions.end() || windowIt == m_windows.end() || !Contains(sessionIt->second.order, request.windowId)) {
+	if (sessionIt == m_sessions.end() || windowIt == m_windows.end() || !Contains(sessionIt->second.Order(), request.windowId)) {
 		return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	}
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.sessionId = request.sessionId;
-	result.windowId = request.windowId;
-	if (!m_activeSession || *m_activeSession != request.sessionId || sessionIt->second.activeWindow != request.windowId) {
+	const bool changed = !m_activeSession || *m_activeSession != request.sessionId || sessionIt->second.ActiveWindow() != request.windowId;
+	if (changed) {
 		if (!CanAdvanceRevision()) return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
 		m_activeSession = request.sessionId;
-		sessionIt->second.activeWindow = request.windowId;
+		sessionIt->second.Select(request.windowId);
 		AdvanceRevision();
-		result.revision = m_revision;
-		result.changed = true;
 	}
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::SelectWindow(TerminalSessionId sessionId, TerminalWindowId windowId,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	return SelectWindow({ sessionId, windowId, expectedRevision });
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, request.windowId, {}, {}, changed };
 }
 
 TerminalTopologyResult TerminalCollectionModel::SelectPane(const TerminalPaneSelectRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	const auto paneIt = m_panes.find(request.paneId);
 	if (paneIt == m_panes.end()) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
@@ -523,30 +507,16 @@ TerminalTopologyResult TerminalCollectionModel::SelectPane(const TerminalPaneSel
 	const auto sessionIt = m_sessions.find(paneIt->second.sessionId);
 	const auto windowIt = m_windows.find(paneIt->second.windowId);
 	if (sessionIt == m_sessions.end() || windowIt == m_windows.end()) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.sessionId = paneIt->second.sessionId;
-	result.windowId = paneIt->second.windowId;
-	result.paneId = request.paneId;
-	if (!m_activeSession || *m_activeSession != paneIt->second.sessionId
-		|| sessionIt->second.activeWindow != paneIt->second.windowId || windowIt->second.activePane != request.paneId) {
+	const bool changed = !m_activeSession || *m_activeSession != paneIt->second.sessionId
+		|| sessionIt->second.ActiveWindow() != paneIt->second.windowId || windowIt->second.ActivePane() != request.paneId;
+	if (changed) {
 		if (!CanAdvanceRevision()) return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
 		m_activeSession = paneIt->second.sessionId;
-		sessionIt->second.activeWindow = paneIt->second.windowId;
-		windowIt->second.activePane = request.paneId;
+		sessionIt->second.Select(paneIt->second.windowId);
+		windowIt->second.Select(request.paneId);
 		AdvanceRevision();
-		result.revision = m_revision;
-		result.changed = true;
 	}
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::SelectPane(TerminalPaneId paneId,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	TerminalPaneSelectRequest request;
-	request.paneId = paneId;
-	request.expectedRevision = expectedRevision;
-	return SelectPane(request);
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, paneIt->second.sessionId, paneIt->second.windowId, request.paneId, {}, changed };
 }
 
 void TerminalCollectionModel::RemoveWindowRecords(const TerminalSessionId sessionId, const TerminalWindowId windowId)
@@ -554,30 +524,20 @@ void TerminalCollectionModel::RemoveWindowRecords(const TerminalSessionId sessio
 	const auto sessionIt = m_sessions.find(sessionId);
 	const auto windowIt = m_windows.find(windowId);
 	if (sessionIt == m_sessions.end() || windowIt == m_windows.end()) return;
-	const auto leaves = Leaves(windowIt->second.root);
-	for (const auto paneId : leaves) m_panes.erase(paneId);
-	const auto removedIndex = static_cast<std::size_t>(std::distance(sessionIt->second.order.begin(),
-		std::find(sessionIt->second.order.begin(), sessionIt->second.order.end(), windowId)));
-	sessionIt->second.order.erase(sessionIt->second.order.begin() + static_cast<std::ptrdiff_t>(removedIndex));
+	ErasePaneRecords(windowIt->second.Root());
+	sessionIt->second.Remove(windowId);
 	m_windows.erase(windowIt);
-	if (sessionIt->second.order.empty()) {
-		RemoveSessionRecords(sessionId);
-		return;
-	}
-	if (sessionIt->second.activeWindow == windowId) {
-		const auto fallbackIndex = std::min(removedIndex, sessionIt->second.order.size() - 1);
-		sessionIt->second.activeWindow = sessionIt->second.order[fallbackIndex];
-	}
+	if (sessionIt->second.Order().empty()) RemoveSessionRecords(sessionId);
 }
 
 void TerminalCollectionModel::RemoveSessionRecords(const TerminalSessionId sessionId)
 {
 	const auto sessionIt = m_sessions.find(sessionId);
 	if (sessionIt == m_sessions.end()) return;
-	for (const auto windowId : sessionIt->second.order) {
+	for (const auto windowId : sessionIt->second.Order()) {
 		const auto windowIt = m_windows.find(windowId);
 		if (windowIt == m_windows.end()) continue;
-		for (const auto paneId : Leaves(windowIt->second.root)) m_panes.erase(paneId);
+		ErasePaneRecords(windowIt->second.Root());
 		m_windows.erase(windowIt);
 	}
 	m_sessions.erase(sessionIt);
@@ -593,18 +553,18 @@ void TerminalCollectionModel::RemoveSessionRecords(const TerminalSessionId sessi
 
 TerminalTopologyResult TerminalCollectionModel::ClosePane(const TerminalPaneCloseRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	const auto paneIt = m_panes.find(request.paneId);
 	const auto sessionIt = m_sessions.find(request.sessionId);
 	const auto windowIt = m_windows.find(request.windowId);
 	if (paneIt == m_panes.end() || sessionIt == m_sessions.end() || windowIt == m_windows.end()
 		|| paneIt->second.sessionId != request.sessionId || paneIt->second.windowId != request.windowId
-		|| !Contains(sessionIt->second.order, request.windowId) || !HasPane(windowIt->second.root, request.paneId)) {
+		|| !Contains(sessionIt->second.Order(), request.windowId) || !HasPane(windowIt->second.Root(), request.paneId)) {
 		return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	}
 	if (!CanAdvanceRevision()) return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
-	const auto leaves = Leaves(windowIt->second.root);
+	const auto leaves = Leaves(windowIt->second.Root());
 	const auto targetIt = std::find(leaves.begin(), leaves.end(), request.paneId);
 	if (targetIt == leaves.end()) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	const auto targetIndex = static_cast<std::size_t>(std::distance(leaves.begin(), targetIt));
@@ -612,118 +572,76 @@ TerminalTopologyResult TerminalCollectionModel::ClosePane(const TerminalPaneClos
 		RemoveWindowRecords(request.sessionId, request.windowId);
 	} else {
 		std::vector<std::size_t> path;
-		if (!FindPanePath(windowIt->second.root, request.paneId, path) || path.empty()
-			|| !RemoveAtPath(windowIt->second.root, path, 0)) {
+		const auto fallback = leaves[targetIndex + 1 < leaves.size() ? targetIndex + 1 : targetIndex - 1];
+		if (!FindPanePath(windowIt->second.Root(), request.paneId, path) || path.empty()
+			|| !windowIt->second.RemovePane(path, request.paneId, fallback)) {
 			return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 		}
 		m_panes.erase(request.paneId);
-		const auto remaining = Leaves(windowIt->second.root);
-		if (windowIt->second.activePane == request.paneId) {
-			windowIt->second.activePane = remaining[std::min(targetIndex, remaining.size() - 1)];
-		}
-		sessionIt->second.activeWindow = request.windowId;
+		sessionIt->second.Select(request.windowId);
 		m_activeSession = request.sessionId;
 	}
 	AdvanceRevision();
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.changed = true;
-	result.sessionId = request.sessionId;
-	result.windowId = request.windowId;
-	result.paneId = request.paneId;
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::ClosePane(TerminalSessionId sessionId, TerminalWindowId windowId,
-	TerminalPaneId paneId, const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	return ClosePane({ sessionId, windowId, paneId, expectedRevision });
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, request.windowId, request.paneId, {}, true };
 }
 
 TerminalTopologyResult TerminalCollectionModel::CloseWindow(const TerminalWindowCloseRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	const auto sessionIt = m_sessions.find(request.sessionId);
 	if (sessionIt == m_sessions.end() || m_windows.find(request.windowId) == m_windows.end()
-		|| !Contains(sessionIt->second.order, request.windowId)) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
+		|| !Contains(sessionIt->second.Order(), request.windowId)) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	if (!CanAdvanceRevision()) return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
 	RemoveWindowRecords(request.sessionId, request.windowId);
 	AdvanceRevision();
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.changed = true;
-	result.sessionId = request.sessionId;
-	result.windowId = request.windowId;
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::CloseWindow(TerminalSessionId sessionId, TerminalWindowId windowId,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	return CloseWindow({ sessionId, windowId, expectedRevision });
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, request.windowId, {}, {}, true };
 }
 
 TerminalTopologyResult TerminalCollectionModel::CloseSession(const TerminalSessionCloseRequest& request)
 {
-	auto result = CheckMutation(request.expectedRevision);
+	const auto result = CheckMutation(request.expectedRevision);
 	if (!result.Succeeded()) return result;
 	if (m_sessions.find(request.sessionId) == m_sessions.end()) return BaseResult(ETerminalTopologyResultCode::TargetMissing);
 	if (!CanAdvanceRevision()) return BaseResult(ETerminalTopologyResultCode::ResourceExhausted);
 	RemoveSessionRecords(request.sessionId);
 	AdvanceRevision();
-	result = BaseResult(ETerminalTopologyResultCode::Succeeded);
-	result.changed = true;
-	result.sessionId = request.sessionId;
-	return result;
-}
-
-TerminalTopologyResult TerminalCollectionModel::CloseSession(TerminalSessionId sessionId,
-	const std::optional<TerminalTopologyRevision> expectedRevision)
-{
-	return CloseSession({ sessionId, expectedRevision });
+	return { ETerminalTopologyResultCode::Succeeded, m_revision, request.sessionId, {}, {}, {}, true };
 }
 
 TerminalWindowSnapshot TerminalCollectionModel::MakeWindowSnapshot(const TerminalSessionId sessionId,
 	const WindowState& window) const
 {
-	TerminalWindowSnapshot snapshot;
-	snapshot.id = window.id;
-	snapshot.name = window.name;
-	snapshot.root = window.root;
-	snapshot.activePane = window.activePane;
-	for (const auto paneId : Leaves(window.root)) {
+	std::vector<TerminalPaneSnapshot> panes;
+	for (const auto paneId : Leaves(window.Root())) {
 		const auto paneIt = m_panes.find(paneId);
 		if (paneIt != m_panes.end()) {
-			snapshot.panes.push_back({ paneIt->second.id, paneIt->second.instanceId, sessionId, window.id });
+			panes.push_back({ paneIt->second.id, paneIt->second.instanceId, sessionId, window.id });
 		}
 	}
-	return snapshot;
+	return { window.id, window.name, window.Root(), window.ActivePane(), std::move(panes) };
 }
 
 TerminalSessionSnapshot TerminalCollectionModel::MakeSessionSnapshot(const SessionState& session) const
 {
-	TerminalSessionSnapshot snapshot;
-	snapshot.id = session.id;
-	snapshot.name = session.name;
-	snapshot.order = session.order;
-	snapshot.activeWindow = session.activeWindow;
-	for (const auto windowId : session.order) {
+	std::vector<TerminalWindowSnapshot> windows;
+	windows.reserve(session.Order().size());
+	for (const auto windowId : session.Order()) {
 		const auto windowIt = m_windows.find(windowId);
-		if (windowIt != m_windows.end()) snapshot.windows.push_back(MakeWindowSnapshot(session.id, windowIt->second));
+		if (windowIt != m_windows.end()) windows.push_back(MakeWindowSnapshot(session.id, windowIt->second));
 	}
-	return snapshot;
+	return { session.id, session.name, session.Order(), session.ActiveWindow(), std::move(windows) };
 }
 
 TerminalCollectionSnapshot TerminalCollectionModel::Snapshot() const
 {
-	TerminalCollectionSnapshot snapshot;
-	snapshot.revision = m_revision;
-	snapshot.activeSession = m_activeSession;
-	snapshot.order = m_order;
+	std::vector<TerminalSessionSnapshot> sessions;
+	sessions.reserve(m_order.size());
 	for (const auto sessionId : m_order) {
 		const auto sessionIt = m_sessions.find(sessionId);
-		if (sessionIt != m_sessions.end()) snapshot.sessions.push_back(MakeSessionSnapshot(sessionIt->second));
+		if (sessionIt != m_sessions.end()) sessions.push_back(MakeSessionSnapshot(sessionIt->second));
 	}
-	return snapshot;
+	return { m_revision, m_activeSession, m_order, std::move(sessions) };
 }
 
 std::optional<TerminalSessionSnapshot> TerminalCollectionModel::FindSession(const TerminalSessionId id) const
@@ -738,7 +656,7 @@ std::optional<TerminalWindowSnapshot> TerminalCollectionModel::FindWindow(const 
 {
 	const auto sessionIt = m_sessions.find(sessionId);
 	const auto windowIt = m_windows.find(id);
-	if (sessionIt == m_sessions.end() || windowIt == m_windows.end() || !Contains(sessionIt->second.order, id)) {
+	if (sessionIt == m_sessions.end() || windowIt == m_windows.end() || !Contains(sessionIt->second.Order(), id)) {
 		return std::nullopt;
 	}
 	return MakeWindowSnapshot(sessionId, windowIt->second);
@@ -752,58 +670,61 @@ std::optional<TerminalPaneSnapshot> TerminalCollectionModel::FindPane(const Term
 }
 
 bool TerminalCollectionModel::ValidateInvariants() const noexcept
-{
+try {
 	if (m_order.size() != m_sessions.size() || m_sessions.size() > m_limits.maximumSessions
 		|| m_windows.size() > m_limits.maximumWindows || m_panes.size() > m_limits.maximumPanes) return false;
 	if (m_activeSession && !Contains(m_order, *m_activeSession)) return false;
-	std::vector<TerminalSessionId> seenSessions;
-	std::vector<TerminalWindowId> seenWindows;
-	std::vector<TerminalPaneId> seenPanes;
+	std::unordered_set<TerminalSessionId, IdHash<TerminalSessionId>> seenSessions;
+	std::unordered_set<TerminalWindowId, IdHash<TerminalWindowId>> seenWindows;
+	std::unordered_set<TerminalPaneId, IdHash<TerminalPaneId>> seenPanes;
 	for (const auto sessionId : m_order) {
 		const auto sessionIt = m_sessions.find(sessionId);
 		if (sessionIt == m_sessions.end() || !sessionId.IsValid()
-			|| Contains(seenSessions, sessionId) || !IsValidName(sessionIt->second.name, m_limits.maximumNameBytes)) return false;
-		seenSessions.push_back(sessionId);
-		for (std::size_t i = 0; i < sessionIt->second.order.size(); ++i) {
-			const auto windowId = sessionIt->second.order[i];
-			if (!windowId.IsValid() || Contains(seenWindows, windowId)
+			|| !seenSessions.insert(sessionId).second || !IsValidName(sessionIt->second.name, m_limits.maximumNameBytes)) return false;
+
+		for (std::size_t i = 0; i < sessionIt->second.Order().size(); ++i) {
+			const auto windowId = sessionIt->second.Order()[i];
+			if (!windowId.IsValid() || !seenWindows.insert(windowId).second
 				|| m_windows.find(windowId) == m_windows.end()) return false;
-			seenWindows.push_back(windowId);
-			for (std::size_t j = 0; j < i; ++j) if (sessionIt->second.order[j] == windowId) return false;
+
 		}
-		if (sessionIt->second.order.empty()) {
-			if (sessionIt->second.activeWindow.IsValid()) return false;
-		} else if (!Contains(sessionIt->second.order, sessionIt->second.activeWindow)) return false;
-		for (const auto windowId : sessionIt->second.order) {
+		if (sessionIt->second.Order().empty()) {
+			if (sessionIt->second.ActiveWindow().IsValid()) return false;
+		} else if (!Contains(sessionIt->second.Order(), sessionIt->second.ActiveWindow())) return false;
+		for (const auto windowId : sessionIt->second.Order()) {
 			const auto windowIt = m_windows.find(windowId);
 			if (windowIt == m_windows.end() || !IsValidName(windowIt->second.name, m_limits.maximumNameBytes)) return false;
-			const auto leaves = Leaves(windowIt->second.root);
-			if (leaves.empty() || !Contains(leaves, windowIt->second.activePane)) return false;
+			const auto leaves = Leaves(windowIt->second.Root());
+			if (leaves.empty() || !Contains(leaves, windowIt->second.ActivePane())) return false;
 			for (const auto paneId : leaves) {
-				if (!paneId.IsValid() || Contains(seenPanes, paneId)) return false;
+				if (!paneId.IsValid() || !seenPanes.insert(paneId).second) return false;
 				const auto paneIt = m_panes.find(paneId);
 				if (paneIt == m_panes.end() || paneIt->second.sessionId != sessionId || paneIt->second.windowId != windowId
 					|| paneIt->second.instanceId.value == 0) return false;
-				seenPanes.push_back(paneId);
+
 			}
 		}
 	}
 	if (seenWindows.size() != m_windows.size() || seenPanes.size() != m_panes.size()) return false;
 	for (const auto& [id, window] : m_windows) {
-		if (!id.IsValid() || window.root.IsLeaf() && (!window.root.pane.paneId.IsValid() || window.root.pane.instanceId.value == 0)) return false;
+		if (!id.IsValid() || window.Root().IsLeaf() && (!window.Root().m_paneId.IsValid() || window.Root().m_instanceId.value == 0)) return false;
 		const auto validateNode = [](const auto& self, const TerminalLayoutNode& node) -> bool {
-			if (node.IsLeaf()) return node.children.empty() && node.weights.empty() && node.pane.paneId.IsValid()
-				&& node.pane.instanceId.IsValid();
-			if (!TerminalCollectionModel::IsValidOrientation(node.orientation) || node.children.size() < 2
-				|| node.weights.size() != node.children.size()) return false;
-			for (std::size_t i = 0; i < node.children.size(); ++i) {
-				if (node.weights[i] == 0 || !self(self, node.children[i])) return false;
+			if (node.IsLeaf()) return node.m_children.empty() && node.m_weights.empty() && node.m_paneId.IsValid()
+				&& node.m_instanceId.IsValid();
+			if (!TerminalCollectionModel::IsValidOrientation(node.m_orientation) || node.m_children.size() < 2
+				|| node.m_weights.size() != node.m_children.size()) return false;
+			for (std::size_t i = 0; i < node.m_children.size(); ++i) {
+				if (node.m_weights[i] == 0 || !self(self, node.m_children[i])) return false;
 			}
 			return true;
 		};
-		if (!validateNode(validateNode, window.root)) return false;
+		if (!validateNode(validateNode, window.Root())) return false;
 	}
 	return true;
+} catch (const std::bad_alloc&) {
+	return false;
+} catch (const std::length_error&) {
+	return false;
 }
 
 } // namespace terminal::runtime::topology

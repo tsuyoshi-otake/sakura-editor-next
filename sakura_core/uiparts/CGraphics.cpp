@@ -11,6 +11,7 @@
 
 #include "StdAfx.h"
 #include "CGraphics.h"
+#include "cxx/ResourceHolder.hpp"
 #include "util/std_macro.h"
 #include "apiwrap/StdApi.h"
 
@@ -203,7 +204,7 @@ void CGraphics::RestoreTextColors()
 void CGraphics::PushMyFont(const SFONT& sFont)
 {
 	//設定
-	HFONT hFontOld = (HFONT)SelectObject(m_hdc, sFont.m_hFont);
+	HFONT hFontOld = reinterpret_cast<HFONT>(SelectObject(m_hdc, sFont.Handle()));
 
 	//記録
 	if(m_vFonts.empty()){
@@ -218,14 +219,14 @@ void CGraphics::PopMyFont()
 	//戻す
 	if(m_vFonts.size()>=2){
 		m_vFonts.pop_back();
-		SelectObject(m_hdc, m_vFonts.back().m_hFont);
+		SelectObject(m_hdc, m_vFonts.back().Handle());
 	}
 }
 
 void CGraphics::ClearMyFont()
 {
 	if(!m_vFonts.empty()){
-		SelectObject(m_hdc, m_vFonts[0].m_hFont);
+		SelectObject(m_hdc, m_vFonts[0].Handle());
 		m_vFonts.clear();
 	}
 }
@@ -237,7 +238,7 @@ void CGraphics::ClearMyFont()
 void CGraphics::PushPen(COLORREF color, int nPenWidth, int nStyle)
 {
 	HPEN hpnNew = CreatePen(nStyle,nPenWidth,color);
-	HPEN hpnOld = (HPEN)SelectObject(m_hdc,hpnNew);
+	HPEN hpnOld = reinterpret_cast<HPEN>(SelectObject(m_hdc,hpnNew));
 	m_vPens.push_back(hpnNew);
 	if(!m_hpnOrg){
 		m_hpnOrg = hpnOld;
@@ -285,21 +286,6 @@ void CGraphics::ClearPen()
 	m_vPens.clear();
 }
 
-//$$note: 高速化
-COLORREF CGraphics::GetPenColor() const
-{
-	if(m_vPens.size()){
-		LOGPEN logpen;
-		if(GetObject(m_vPens.back(), sizeof(logpen), &logpen)){
-			return logpen.lopnColor;
-		}
-	}
-	else{
-		return 0;
-	}
-	return 0;
-}
-
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                          ブラシ                             //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -308,7 +294,7 @@ void CGraphics::_InitBrushColor()
 {
 	if(m_vBrushes.empty()){
 		//元のブラシを取得
-		HBRUSH hbrOrg = (HBRUSH)::SelectObject(m_hdc,::GetStockObject(NULL_BRUSH));
+		HBRUSH hbrOrg = reinterpret_cast<HBRUSH>(::SelectObject(m_hdc,::GetStockObject(NULL_BRUSH)));
 		::SelectObject(m_hdc,hbrOrg); //元に戻す
 		//保存
 		m_vBrushes.push_back(hbrOrg);
@@ -321,7 +307,7 @@ void CGraphics::PushBrushColor(COLORREF color)
 
 	_InitBrushColor();
 	//新しく作成→HDCに設定→スタックに保存
-	HBRUSH hbrNew = (color!=(COLORREF)-1)?CreateSolidBrush(color):(HBRUSH)GetStockObject(NULL_BRUSH);
+	HBRUSH hbrNew = (color!=(COLORREF)-1)?CreateSolidBrush(color):reinterpret_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
 	::SelectObject(m_hdc,hbrNew);
 	m_vBrushes.push_back(hbrNew);
 }
@@ -388,8 +374,10 @@ void CGraphics::DrawDropRect(LPCRECT lpRectNew, SIZE sizeNew, LPCRECT lpRectLast
 	if(!lpRectNew && !lpRectLast)
 		return;
 
-	HWND hwndDt = ::GetDesktopWindow();
-	HDC hdc = ::GetDCEx(hwndDt, nullptr, DCX_WINDOW | DCX_CACHE | DCX_LOCKWINDOWUPDATE);
+	const auto desktop = ::GetDesktopWindow();
+	cxx::ResourceHolder<&::ReleaseDC> hdc(desktop);
+	hdc = ::GetDCEx(desktop, nullptr, DCX_WINDOW | DCX_CACHE | DCX_LOCKWINDOWUPDATE);
+	if (!hdc) return;
 
 	HRGN hRgnNew = nullptr;
 	HRGN hRgnUpdate = nullptr;
@@ -412,7 +400,7 @@ void CGraphics::DrawDropRect(LPCRECT lpRectNew, SIZE sizeNew, LPCRECT lpRectLast
 	::GetClipBox(hdc, &rc);
 
 	HBRUSH hBrush = GetDropRectBrush();
-	HBRUSH hBrushOld = (HBRUSH)::SelectObject(hdc, hBrush);
+	HBRUSH hBrushOld = reinterpret_cast<HBRUSH>(::SelectObject(hdc, hBrush));
 
 	::PatBlt(hdc, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, PATINVERT);
 
@@ -421,8 +409,6 @@ void CGraphics::DrawDropRect(LPCRECT lpRectNew, SIZE sizeNew, LPCRECT lpRectLast
 
 	if(hRgnNew) ::DeleteObject(hRgnNew);
 	if(hRgnUpdate) ::DeleteObject(hRgnUpdate);
-
-	::ReleaseDC(hwndDt, hdc);
 }
 
 void CGraphics::DrawRect(int x1, int y1, int x2, int y2)

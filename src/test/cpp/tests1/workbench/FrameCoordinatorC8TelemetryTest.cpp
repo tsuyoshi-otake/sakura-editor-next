@@ -159,10 +159,10 @@ TEST(FrameCoordinatorC8Telemetry, StalledSurfaceDoesNotBlockReadySurface)
 	ASSERT_EQ(2u, stalled->surfaceId);
 
 	const auto cohort = model.AssembleCommit(1, 1, 1);
-	ASSERT_EQ(1u, cohort.publications.size());
-	EXPECT_EQ(1u, cohort.publications.front().ticket.surfaceId);
-	ASSERT_EQ(1u, cohort.lateSurfaces.size());
-	EXPECT_EQ(2u, cohort.lateSurfaces.front().surfaceId);
+	ASSERT_EQ(1u, cohort.Publications().size());
+	EXPECT_EQ(1u, cohort.Publications().front().ticket.surfaceId);
+	ASSERT_EQ(1u, cohort.LateSurfaces().size());
+	EXPECT_EQ(2u, cohort.LateSurfaces().front().surfaceId);
 }
 
 TEST(FrameCoordinatorC8Telemetry, GeneralSaturationLeavesReservedEditorProgress)
@@ -197,8 +197,8 @@ TEST(FrameCoordinatorC8Telemetry, PresentBackpressureSkipsWithoutBusyRetry)
 	EXPECT_EQ(EFrameBackpressureStatus::SkippedBackpressure,
 		controller.TryPresent(20, false).status);
 	const auto skipped = controller.Snapshot();
-	ASSERT_EQ(1u, skipped.surfaceCount);
-	EXPECT_TRUE(skipped.surfaces.front().pending);
+	ASSERT_EQ(1u, skipped.surfaces.size());
+	EXPECT_TRUE(skipped.surfaces.At(0)->pending);
 	EXPECT_EQ(1u, skipped.backpressureSkips);
 
 	EXPECT_EQ(EFrameBackpressureStatus::Replaced,
@@ -206,8 +206,11 @@ TEST(FrameCoordinatorC8Telemetry, PresentBackpressureSkipsWithoutBusyRetry)
 	EXPECT_EQ(EFrameBackpressureStatus::Presented,
 		controller.TryPresent(20, true).status);
 	const auto presented = controller.Snapshot();
-	EXPECT_EQ(2u, presented.surfaces.front().presentedRequestId);
-	EXPECT_FALSE(presented.surfaces.front().pending);
+	ASSERT_EQ(1u, presented.surfaces.size());
+	EXPECT_EQ(2u, presented.surfaces.At(0)->presentedRequestId);
+	EXPECT_FALSE(presented.surfaces.At(0)->pending);
+	EXPECT_TRUE(skipped.surfaces.At(0)->pending);
+	EXPECT_EQ(nullptr, skipped.surfaces.At(1));
 }
 
 TEST(FrameCoordinatorC8Telemetry, CadenceUsesRefreshRateAndDoesNotBusyRetry)
@@ -249,8 +252,10 @@ TEST(FrameCoordinatorC8Telemetry, TelemetryKeepsBoundedLatencyAndSurfaceProgress
 	EXPECT_EQ(2000u, snapshot.requestToPublicationLatency.PercentileUpperBound(95));
 	EXPECT_EQ(2000u, snapshot.uiHandlerDuration.PercentileUpperBound(99));
 	EXPECT_EQ(100u, snapshot.lockWaitDuration.PercentileUpperBound(99));
-	ASSERT_EQ(2u, snapshot.surfaceCount);
-	for (const auto& surface : snapshot.surfaces) {
+	ASSERT_EQ(2u, snapshot.surfaces.size());
+	EXPECT_EQ(nullptr, snapshot.surfaces.At(snapshot.surfaces.size()));
+	for (std::size_t index = 0; index < snapshot.surfaces.size(); ++index) {
+		const auto& surface = *snapshot.surfaces.At(index);
 		if (surface.surfaceId == 30) {
 			EXPECT_EQ(1u, surface.publishedFrames);
 			EXPECT_EQ(1u, surface.latestPublishedRequestId);
@@ -260,6 +265,40 @@ TEST(FrameCoordinatorC8Telemetry, TelemetryKeepsBoundedLatencyAndSurfaceProgress
 			EXPECT_EQ(1u, surface.backpressureEvents);
 		}
 	}
+}
+
+TEST(FrameCoordinatorC8Telemetry, FullSurfaceTablePreservesPriorSamplesAndContinuesCounting)
+{
+	FrameRuntimeTelemetry telemetry;
+	const auto empty = telemetry.Snapshot();
+	EXPECT_EQ(0u, empty.surfaces.size());
+	EXPECT_EQ(nullptr, empty.surfaces.At(0));
+	for (FrameSurfaceId id = 1; id <= kFrameTelemetrySurfaceSlotCount; ++id) {
+		telemetry.RecordRequest(id, 1, 1000);
+	}
+	const auto full = telemetry.Snapshot();
+	telemetry.RecordRequest(kFrameTelemetrySurfaceSlotCount + 1, 2, 2000);
+	telemetry.RecordPublication(1, 1, 3000);
+	const auto after = telemetry.Snapshot();
+	ASSERT_EQ(kFrameTelemetrySurfaceSlotCount, full.surfaces.size());
+	ASSERT_EQ(full.surfaces.size(), after.surfaces.size());
+	EXPECT_EQ(0u, full.surfaceSlotSaturationEvents);
+	EXPECT_EQ(1u, after.surfaceSlotSaturationEvents);
+	EXPECT_EQ(kFrameTelemetrySurfaceSlotCount + 1, after.requestCount);
+	EXPECT_EQ(1u, after.publicationCount);
+	EXPECT_EQ(nullptr, after.surfaces.At(kFrameTelemetrySurfaceSlotCount));
+	std::size_t published = 0;
+	for (std::size_t index = 0; index < full.surfaces.size(); ++index) {
+		const auto& initial = *full.surfaces.At(index);
+		const auto& current = *after.surfaces.At(index);
+		EXPECT_EQ(initial.surfaceId, current.surfaceId);
+		EXPECT_EQ(0u, initial.publishedFrames);
+		if (current.surfaceId == 1) {
+			EXPECT_EQ(1u, current.publishedFrames);
+			++published;
+		}
+	}
+	EXPECT_EQ(1u, published);
 }
 
 TEST(FrameCoordinatorC8Telemetry, DeviceLossFaultHasExplicitRecoveryAndClose)
@@ -282,11 +321,11 @@ TEST(FrameCoordinatorC8Telemetry, DeviceLossFaultHasExplicitRecoveryAndClose)
 TEST(FrameCoordinatorC8Telemetry,
 	RuntimeWiresRefreshCadenceAndLatestOnlyPublication)
 {
-	FrameCoordinatorRuntimeOptions options;
-	options.presentationOwner.forceSoftware = true;
-	options.cadence.displayRefreshRateHz = 120;
-	options.backpressure.generalCapacity = 1;
-	options.backpressure.reservedEditorCapacity = 1;
+	const FrameCoordinatorRuntimeOptions options{
+		.presentationOwner = { .forceSoftware = true },
+		.cadence = { .displayRefreshRateHz = 120 },
+		.backpressure = { .generalCapacity = 1, .reservedEditorCapacity = 1 },
+	};
 	FrameCoordinatorRuntime runtime(options);
 
 	const auto cadence = runtime.Cadence();
@@ -328,7 +367,7 @@ TEST(FrameCoordinatorC8Telemetry,
 	// independently without waiting or busy retrying.
 	const auto latestPublication = TakePublication(runtime);
 	ASSERT_TRUE(latestPublication);
-	ASSERT_EQ(2u, latestPublication->publications.front().ticket.requestId);
+	ASSERT_EQ(2u, latestPublication->Publications().front().ticket.requestId);
 
 	ASSERT_TRUE(runtime.BeginClose().Accepted());
 	EXPECT_EQ(EFrameCoordinatorRuntimeStatus::Succeeded, runtime.Wait().status);
@@ -337,9 +376,10 @@ TEST(FrameCoordinatorC8Telemetry,
 TEST(FrameCoordinatorC8Telemetry,
 	RuntimeConsumesExplicitNativeReadinessCadenceAndReadbackBoundaries)
 {
-	FrameCoordinatorRuntimeOptions options;
-	options.presentationOwner.forceSoftware = true;
-	options.cadence.displayEpoch = 1;
+	const FrameCoordinatorRuntimeOptions options{
+		.presentationOwner = { .forceSoftware = true },
+		.cadence = { .displayEpoch = 1 },
+	};
 	FrameCoordinatorRuntime runtime(options);
 
 	ASSERT_TRUE(runtime.RegisterPresentedSurface(FramePresentationSurfaceSpec{
@@ -404,7 +444,7 @@ TEST(FrameCoordinatorC8Telemetry,
 	EXPECT_EQ(2u, presentationSnapshot->deviceEpoch);
 	EXPECT_EQ(2u, presentationSnapshot->layoutEpoch);
 	EXPECT_EQ(1u, presentationSnapshot->lastPresentedRequestId);
-	EXPECT_EQ(1u, runtime.PresentationTelemetry().presentNotReadySkips);
+	EXPECT_EQ(1u, runtime.PresentationTelemetry().PresentNotReadySkips());
 	EXPECT_EQ(2u, telemetry.displayEpoch);
 	EXPECT_EQ(1u, telemetry.nativePresentAttempts);
 	EXPECT_EQ(1u, telemetry.nativePresentNotReadySkips);
@@ -423,11 +463,10 @@ TEST(FrameCoordinatorC8Telemetry,
 	// instead of inventing a refresh rate in this production-runtime trial.
 	FrameCadenceSource cadenceSource;
 	const auto cadenceObservation = cadenceSource.Observe(::GetDesktopWindow());
-	FrameCoordinatorRuntimeOptions options;
-	options.presentationOwner.forceSoftware = true;
-	options.presentationOwner.allowHardware = false;
-	options.presentationOwner.allowWarp = false;
-	options.cadence = cadenceObservation.input;
+	const FrameCoordinatorRuntimeOptions options{
+		.presentationOwner = { .allowHardware = false, .allowWarp = false, .forceSoftware = true },
+		.cadence = cadenceObservation.input,
+	};
 	FrameCoordinatorRuntime runtime(options);
 
 	const auto running = WaitForValue<FrameCoordinatorRuntimeSnapshot>([&]()

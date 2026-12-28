@@ -65,7 +65,7 @@ class CSenpOwnerProjection final : private ISenpEffectTarget {
 public:
 	CSenpOwnerProjection(senp::CSenpContributionOwners& owners,
 		senp::ContributionOwnerIdentity owner, ISenpOwnerProjectionTarget& target);
-	~CSenpOwnerProjection();
+	~CSenpOwnerProjection() override;
 	CSenpOwnerProjection(const CSenpOwnerProjection&) = delete;
 	CSenpOwnerProjection& operator=(const CSenpOwnerProjection&) = delete;
 

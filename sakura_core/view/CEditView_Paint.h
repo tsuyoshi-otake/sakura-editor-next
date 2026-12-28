@@ -19,9 +19,11 @@ class CEditView;
 namespace view::indent_decoration {
 
 struct LayoutRange final {
-	int start = 0;
-	int end = 0;
-	[[nodiscard]] bool operator==(const LayoutRange&) const = default;
+	const int start;
+	const int end;
+
+private:
+	[[nodiscard]] friend constexpr bool operator==(const LayoutRange&, const LayoutRange&) = default;
 };
 
 //! Projects SENP visual columns into the editor's pixel-based layout units.

@@ -17,16 +17,15 @@
 /* アセンブラ */
 //	2004.05.01 MIK/genta
 //Mar. 10, 2001 JEPRO	半角数値を色分け表示
-void CType_Asm::InitTypeConfigImp(STypeConfig* pType)
+void CType_Asm::InitTypeConfigImp(LanguageDefaults defaults)
 {
 	//名前と拡張子
-	wcscpy( pType->m_szTypeName, L"アセンブラ" );
-	wcscpy( pType->m_szTypeExts, L"asm" );
+	defaults.Identify(L"アセンブラ", L"asm");
 
 	//設定
-	pType->m_cLineComment.CopyTo( 0, L";", -1 );			/* 行コメントデリミタ */
-	pType->m_eDefaultOutline = OUTLINE_ASM;					/* アウトライン解析方法 */
-	pType->m_ColorInfoArr[COLORIDX_DIGIT].m_bDisp = true;
+	defaults.LineComment( 0, L";", -1 );			/* 行コメントデリミタ */
+	defaults.OutlineParser(OUTLINE_ASM);					/* アウトライン解析方法 */
+	defaults.ShowColor(COLORIDX_DIGIT, true);
 }
 
 /*! アセンブラ アウトライン解析
@@ -40,7 +39,7 @@ void CDocOutline::MakeTopicList_asm( CFuncInfoArr* pcFuncInfoArr )
 
 	nTotalLine = m_pcDocRef->m_cDocLineMgr.GetLineCount();
 
-	for( CLogicInt nLineCount = CLogicInt(0); nLineCount < nTotalLine; nLineCount++ ){
+	for( CLogicInt nLineCount = CLogicInt(0); nLineCount < nTotalLine; ++nLineCount ){
 		const WCHAR* pLine;
 		CLogicInt nLineLen;
 		WCHAR* pTmpLine;
@@ -52,7 +51,7 @@ void CDocOutline::MakeTopicList_asm( CFuncInfoArr* pcFuncInfoArr )
 		WCHAR* p;
 
 		//1行取得する。
-		pLine = m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount)->GetDocLineStrWithEOL(&nLineLen);
+		pLine = CDocLine::GetDocLineStrWithEOL_Safe(m_pcDocRef->m_cDocLineMgr.GetLine(nLineCount), &nLineLen);
 		if( pLine == nullptr ) break;
 
 		//作業用にコピーを作成する。バイナリがあったらその後ろは知らない。
@@ -85,7 +84,7 @@ void CDocOutline::MakeTopicList_asm( CFuncInfoArr* pcFuncInfoArr )
 
 		if( token[ 0 ] != nullptr ){	//トークンが1個以上ある
 			int nFuncId = -1;
-			WCHAR* entry_token = nullptr;
+			const WCHAR* entry_token = nullptr;
 
 			length = (int)wcslen( token[ 0 ] );
 			if( length >= 2

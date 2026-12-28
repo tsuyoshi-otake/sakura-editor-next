@@ -41,15 +41,15 @@ StorageAddress MementoAddress()
 WorkbenchLayoutStateSnapshot Sample()
 {
 	WorkbenchLayoutStateSnapshot snapshot;
-	snapshot.parts = { { "workbench.parts.editor", true, workbench::layout::EWorkbenchPartPosition::Center, std::nullopt } };
+	snapshot.EditParts() = { { "workbench.parts.editor", true, workbench::layout::EWorkbenchPartPosition::Center, std::nullopt } };
 	return snapshot;
 }
 
 std::string Payload(const WorkbenchLayoutStateSnapshot& snapshot)
 {
 	const auto encoded = CWorkbenchLayoutMementoCodec::Encode(snapshot);
-	EXPECT_TRUE(encoded.Succeeded()) << encoded.diagnostic;
-	return encoded.payload;
+	EXPECT_TRUE(encoded.Succeeded()) << encoded.Diagnostic();
+	return encoded.Payload();
 }
 
 EditorControlStorageCacheCoordinateResult Coordinates(std::uint64_t revision)
@@ -59,9 +59,19 @@ EditorControlStorageCacheCoordinateResult Coordinates(std::uint64_t revision)
 		EditorControlStorageCacheCoordinates{ kProfileId, 9, revision }, {} };
 }
 
-struct Script final {
+class Script final {
+public:
+	Script(std::deque<EditorControlStorageCacheCoordinateResult> reads, std::optional<StorageEntry> initial,
+		std::deque<EditorControlStorageApplyResult> responses)
+		: coordinates(std::move(reads)), entry(std::move(initial)), applyResults(std::move(responses)) {}
+
+	[[nodiscard]] int FindCount() const noexcept { return finds; }
+	[[nodiscard]] const auto& Requests() const noexcept { return requests; }
+
+private:
+	friend ControlPlatformWorkbenchLayoutMementoStoreDependencies Dependencies(Script&);
 	std::deque<EditorControlStorageCacheCoordinateResult> coordinates;
-	std::optional<StorageEntry> entry;
+	const std::optional<StorageEntry> entry;
 	std::deque<EditorControlStorageApplyResult> applyResults;
 	std::vector<StorageMutationRequest> requests;
 	int finds = 0;
@@ -71,7 +81,10 @@ ControlPlatformWorkbenchLayoutMementoStoreDependencies Dependencies(Script& scri
 {
 	return {
 		.storageCacheCoordinates = [&script] {
-			EXPECT_FALSE(script.coordinates.empty());
+			if (script.coordinates.empty()) {
+				ADD_FAILURE() << "unexpected coordinate read";
+				return EditorControlStorageCacheCoordinateResult{};
+			}
 			auto result = script.coordinates.front();
 			script.coordinates.pop_front();
 			return result;
@@ -83,7 +96,10 @@ ControlPlatformWorkbenchLayoutMementoStoreDependencies Dependencies(Script& scri
 		},
 		.apply = [&script](const StorageMutationRequest& request) {
 			script.requests.push_back(request);
-			EXPECT_FALSE(script.applyResults.empty());
+			if (script.applyResults.empty()) {
+				ADD_FAILURE() << "unexpected mutation";
+				return EditorControlStorageApplyResult{};
+			}
 			auto result = script.applyResults.front();
 			script.applyResults.pop_front();
 			return result;
@@ -94,122 +110,108 @@ ControlPlatformWorkbenchLayoutMementoStoreDependencies Dependencies(Script& scri
 
 EditorControlStorageApplyResult ApplyResult(EEditorControlStorageApplyCode code, std::uint64_t revision = 0)
 {
-	EditorControlStorageApplyResult result;
-	result.code = code;
-	if (revision != 0) result.storageResult = platform::storage::StorageMutationResult{
-		platform::storage::EStorageMutationStatus::Succeeded, revision, false, {}, std::nullopt };
-	return result;
+	if (revision == 0) return EditorControlStorageApplyResult{ code };
+	return { code, platform::storage::StorageMutationResult{
+		platform::storage::EStorageMutationStatus::Succeeded, revision, false, {}, std::nullopt } };
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, LoadRequiresOneCoherentGlobalStorageRevision)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(42) };
-	script.entry = StorageEntry{ MementoAddress(), EStorageTarget::Machine, Payload(Sample()), 41 };
+	Script script{ { Coordinates(41), Coordinates(42) },
+		StorageEntry{ MementoAddress(), EStorageTarget::Machine, Payload(Sample()), 41 }, {} };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	const auto result = store.Load();
 	EXPECT_EQ(EWorkbenchLayoutMementoLoadStatus::Unavailable, result.status);
 	EXPECT_FALSE(result.snapshot.has_value());
-	EXPECT_EQ(1, script.finds);
+	EXPECT_EQ(1, script.FindCount());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, WrongTargetIsInvalidAndCannotBeOverwritten)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.entry = StorageEntry{ MementoAddress(), EStorageTarget::User, Payload(Sample()), 41 };
+	Script script{ { Coordinates(41), Coordinates(41) },
+		StorageEntry{ MementoAddress(), EStorageTarget::User, Payload(Sample()), 41 }, {} };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	EXPECT_EQ(EWorkbenchLayoutMementoLoadStatus::InvalidStoredMemento, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::Failed, store.Save(Sample()).status);
-	EXPECT_TRUE(script.requests.empty());
+	EXPECT_TRUE(script.Requests().empty());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, CorruptPayloadIsPreservedAndCannotBeOverwritten)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.entry = StorageEntry{ MementoAddress(), EStorageTarget::Machine, "{not valid json", 41 };
+	Script script{ { Coordinates(41), Coordinates(41) },
+		StorageEntry{ MementoAddress(), EStorageTarget::Machine, "{not valid json", 41 }, {} };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	EXPECT_EQ(EWorkbenchLayoutMementoLoadStatus::InvalidStoredMemento, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::Failed, store.Save(Sample()).status);
-	EXPECT_TRUE(script.requests.empty());
+	EXPECT_TRUE(script.Requests().empty());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, ExistingCanonicalPayloadIsNotDirty)
 {
 	const auto payload = Payload(Sample());
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.entry = StorageEntry{ MementoAddress(), EStorageTarget::Machine, payload, 41 };
+	Script script{ { Coordinates(41), Coordinates(41) },
+		StorageEntry{ MementoAddress(), EStorageTarget::Machine, payload, 41 }, {} };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	ASSERT_EQ(EWorkbenchLayoutMementoLoadStatus::Loaded, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::NotDirty, store.Save(Sample()).status);
-	EXPECT_TRUE(script.requests.empty());
+	EXPECT_TRUE(script.Requests().empty());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, PersistUsesCapturedGlobalRevisionCas)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.applyResults = { ApplyResult(EEditorControlStorageApplyCode::Succeeded, 42) };
+	Script script{ { Coordinates(41), Coordinates(41) }, std::nullopt, { ApplyResult(EEditorControlStorageApplyCode::Succeeded, 42) } };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	ASSERT_EQ(EWorkbenchLayoutMementoLoadStatus::NotFound, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::Persisted, store.Save(Sample()).status);
-	ASSERT_EQ(1U, script.requests.size());
-	ASSERT_TRUE(script.requests.front().expectedRevision.has_value());
-	EXPECT_EQ(41U, *script.requests.front().expectedRevision);
-	ASSERT_EQ(1U, script.requests.front().mutations.size());
-	EXPECT_EQ(EStorageTarget::Machine, script.requests.front().mutations.front().target);
+	ASSERT_EQ(1U, script.Requests().size());
+	ASSERT_TRUE(script.Requests().front().ExpectedRevision().has_value());
+	EXPECT_EQ(41U, *script.Requests().front().ExpectedRevision());
+	ASSERT_EQ(1U, script.Requests().front().Mutations().size());
+	EXPECT_EQ(EStorageTarget::Machine, script.Requests().front().Mutations().front().Target());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, ConflictIsTerminalAndDoesNotRetry)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.applyResults = { ApplyResult(EEditorControlStorageApplyCode::ConflictResnapshotScheduled) };
+	Script script{ { Coordinates(41), Coordinates(41) }, std::nullopt, { ApplyResult(EEditorControlStorageApplyCode::ConflictResnapshotScheduled) } };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	ASSERT_EQ(EWorkbenchLayoutMementoLoadStatus::NotFound, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::Conflict, store.Save(Sample()).status);
-	EXPECT_EQ(1U, script.requests.size());
+	EXPECT_EQ(1U, script.Requests().size());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, AmbiguousRetryReusesTheExactImmutableRequestAndOperationId)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.applyResults = {
+	Script script{ { Coordinates(41), Coordinates(41) }, std::nullopt, {
 		ApplyResult(EEditorControlStorageApplyCode::RetryWithSameOperationId),
 		ApplyResult(EEditorControlStorageApplyCode::Succeeded, 42),
-	};
+	} };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	ASSERT_EQ(EWorkbenchLayoutMementoLoadStatus::NotFound, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::Persisted, store.Save(Sample()).status);
-	ASSERT_EQ(2U, script.requests.size());
-	EXPECT_EQ(script.requests[0], script.requests[1]);
-	EXPECT_EQ("workbench.layout-test-operation-1", script.requests[0].operationId);
+	ASSERT_EQ(2U, script.Requests().size());
+	EXPECT_EQ(script.Requests()[0], script.Requests()[1]);
+	EXPECT_EQ("workbench.layout-test-operation-1", script.Requests()[0].OperationId());
 }
 
 TEST(ControlPlatformWorkbenchLayoutMementoStore, ASecondAmbiguousOutcomeExhaustsTheSingleRetry)
 {
-	Script script;
-	script.coordinates = { Coordinates(41), Coordinates(41) };
-	script.applyResults = {
+	Script script{ { Coordinates(41), Coordinates(41) }, std::nullopt, {
 		ApplyResult(EEditorControlStorageApplyCode::RetryWithSameOperationId),
 		ApplyResult(EEditorControlStorageApplyCode::RetryWithSameOperationId),
-	};
+	} };
 	CControlPlatformWorkbenchLayoutMementoStore store(kProfileId, Dependencies(script));
 
 	ASSERT_EQ(EWorkbenchLayoutMementoLoadStatus::NotFound, store.Load().status);
 	EXPECT_EQ(EWorkbenchLayoutMementoSaveStatus::RetryExhausted, store.Save(Sample()).status);
-	ASSERT_EQ(2U, script.requests.size());
-	EXPECT_EQ(script.requests[0], script.requests[1]);
+	ASSERT_EQ(2U, script.Requests().size());
+	EXPECT_EQ(script.Requests()[0], script.Requests()[1]);
 }
 
 } // namespace

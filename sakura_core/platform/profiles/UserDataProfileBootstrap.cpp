@@ -78,37 +78,37 @@ UserDataProfileBootstrapResult Failed(UserDataProfileBootstrapStatus status)
 
 bool IsValidSnapshot(const UserDataProfileRegistrySnapshot& snapshot) noexcept
 {
-	if (!IsOpaqueUserDataProfileId(snapshot.defaultProfileId) || snapshot.profiles.empty() || snapshot.profiles.size() > kMaximumProfiles
-		|| snapshot.workspaceAssociations.size() > kMaximumAssociations || snapshot.emptyWindowAssociations.size() > kMaximumAssociations) return false;
+	if (!IsOpaqueUserDataProfileId(snapshot.DefaultProfileId()) || snapshot.Profiles().empty() || snapshot.Profiles().size() > kMaximumProfiles
+		|| snapshot.WorkspaceAssociations().size() > kMaximumAssociations || snapshot.EmptyWindowAssociations().size() > kMaximumAssociations) return false;
 
 	bool foundDefault = false;
-	for (auto current = snapshot.profiles.begin(); current != snapshot.profiles.end(); ++current) {
-		if (!IsOpaqueUserDataProfileId(current->profileId) || current->displayName.empty() || current->displayName.size() > 1024
-			|| !IsKnownProfileKind(current->kind)) return false;
-		if (std::any_of(snapshot.profiles.begin(), current, [&current](const auto& existing) {
-			return existing.profileId == current->profileId || existing.displayName == current->displayName;
+	for (auto current = snapshot.Profiles().begin(); current != snapshot.Profiles().end(); ++current) {
+		if (!IsOpaqueUserDataProfileId(current->ProfileId()) || current->DisplayName().empty() || current->DisplayName().size() > 1024
+			|| !IsKnownProfileKind(current->Kind())) return false;
+		if (std::any_of(snapshot.Profiles().begin(), current, [&current](const auto& existing) {
+			return existing.ProfileId() == current->ProfileId() || existing.DisplayName() == current->DisplayName();
 		})) return false;
-		if (current->profileId == snapshot.defaultProfileId) {
-			if (current->kind != UserDataProfileKind::Default || foundDefault) return false;
+		if (current->ProfileId() == snapshot.DefaultProfileId()) {
+			if (current->Kind() != UserDataProfileKind::Default || foundDefault) return false;
 			foundDefault = true;
-		} else if (current->kind == UserDataProfileKind::Default) return false;
+		} else if (current->Kind() == UserDataProfileKind::Default) return false;
 	}
 	if (!foundDefault) return false;
 
 	auto containsProfile = [&snapshot](const UserDataProfileId& profileId) {
-		return std::any_of(snapshot.profiles.begin(), snapshot.profiles.end(), [&profileId](const auto& profile) {
-			return profile.profileId == profileId;
+		return std::any_of(snapshot.Profiles().begin(), snapshot.Profiles().end(), [&profileId](const auto& profile) {
+			return profile.ProfileId() == profileId;
 		});
 	};
-	for (auto current = snapshot.workspaceAssociations.begin(); current != snapshot.workspaceAssociations.end(); ++current) {
+	for (auto current = snapshot.WorkspaceAssociations().begin(); current != snapshot.WorkspaceAssociations().end(); ++current) {
 		if (!containsProfile(current->second)
-			|| std::any_of(snapshot.workspaceAssociations.begin(), current, [&current](const auto& existing) {
+			|| std::any_of(snapshot.WorkspaceAssociations().begin(), current, [&current](const auto& existing) {
 				return ::platform::uri::UriIdentityService::IsEqual(existing.first, current->first);
 			})) return false;
 	}
-	for (auto current = snapshot.emptyWindowAssociations.begin(); current != snapshot.emptyWindowAssociations.end(); ++current) {
+	for (auto current = snapshot.EmptyWindowAssociations().begin(); current != snapshot.EmptyWindowAssociations().end(); ++current) {
 		if (!IsStableEmptyWindowIdentity(current->first) || !containsProfile(current->second)
-			|| std::any_of(snapshot.emptyWindowAssociations.begin(), current, [&current](const auto& existing) {
+			|| std::any_of(snapshot.EmptyWindowAssociations().begin(), current, [&current](const auto& existing) {
 				return existing.first == current->first;
 			})) return false;
 	}
@@ -118,28 +118,28 @@ bool IsValidSnapshot(const UserDataProfileRegistrySnapshot& snapshot) noexcept
 std::optional<UserDataProfileDescriptor> FindProfile(
 	const UserDataProfileRegistrySnapshot& snapshot, const UserDataProfileId& profileId)
 {
-	const auto found = std::find_if(snapshot.profiles.begin(), snapshot.profiles.end(), [&profileId](const auto& profile) {
-		return profile.profileId == profileId;
+	const auto found = std::find_if(snapshot.Profiles().begin(), snapshot.Profiles().end(), [&profileId](const auto& profile) {
+		return profile.ProfileId() == profileId;
 	});
-	return found == snapshot.profiles.end() ? std::nullopt : std::optional<UserDataProfileDescriptor>(*found);
+	return found == snapshot.Profiles().end() ? std::nullopt : std::optional<UserDataProfileDescriptor>(*found);
 }
 
 std::optional<UserDataProfileId> FindWorkspaceProfile(
 	const UserDataProfileRegistrySnapshot& snapshot, const WorkspaceUri& workspaceUri)
 {
-	const auto found = std::find_if(snapshot.workspaceAssociations.begin(), snapshot.workspaceAssociations.end(), [&workspaceUri](const auto& association) {
+	const auto found = std::find_if(snapshot.WorkspaceAssociations().begin(), snapshot.WorkspaceAssociations().end(), [&workspaceUri](const auto& association) {
 		return ::platform::uri::UriIdentityService::IsEqual(association.first, workspaceUri);
 	});
-	return found == snapshot.workspaceAssociations.end() ? std::nullopt : std::optional<UserDataProfileId>(found->second);
+	return found == snapshot.WorkspaceAssociations().end() ? std::nullopt : std::optional<UserDataProfileId>(found->second);
 }
 
 std::optional<UserDataProfileId> FindEmptyWindowProfile(
 	const UserDataProfileRegistrySnapshot& snapshot, const EmptyWindowId& emptyWindowId)
 {
-	const auto found = std::find_if(snapshot.emptyWindowAssociations.begin(), snapshot.emptyWindowAssociations.end(), [&emptyWindowId](const auto& association) {
+	const auto found = std::find_if(snapshot.EmptyWindowAssociations().begin(), snapshot.EmptyWindowAssociations().end(), [&emptyWindowId](const auto& association) {
 		return association.first == emptyWindowId;
 	});
-	return found == snapshot.emptyWindowAssociations.end() ? std::nullopt : std::optional<UserDataProfileId>(found->second);
+	return found == snapshot.EmptyWindowAssociations().end() ? std::nullopt : std::optional<UserDataProfileId>(found->second);
 }
 
 } // namespace
@@ -147,12 +147,13 @@ std::optional<UserDataProfileId> FindEmptyWindowProfile(
 bool IsStableEmptyWindowIdentity(const EmptyWindowId& value) noexcept
 {
 	constexpr std::wstring_view kPrefix = L"empty-window:";
-	if (value.size() < kPrefix.size() + 8 || value.size() > kPrefix.size() + 128 || value.substr(0, kPrefix.size()) != kPrefix) return false;
-	for (const wchar_t character : value.substr(kPrefix.size())) {
-		if (!((character >= L'a' && character <= L'z') || (character >= L'A' && character <= L'Z')
-			|| (character >= L'0' && character <= L'9') || character == L'-' || character == L'_')) return false;
-	}
-	return true;
+	const std::wstring_view identity(value);
+	if (!identity.starts_with(kPrefix)) return false;
+	const auto suffix = identity.substr(kPrefix.size());
+	return suffix.size() >= 8 && suffix.size() <= 128 && std::all_of(suffix.begin(), suffix.end(), [](wchar_t character) {
+		return (character >= L'a' && character <= L'z') || (character >= L'A' && character <= L'Z')
+			|| (character >= L'0' && character <= L'9') || character == L'-' || character == L'_';
+	});
 }
 
 UserDataProfileResourceUris::UserDataProfileResourceUris(
@@ -185,50 +186,50 @@ UserDataProfileBootstrapSnapshot::UserDataProfileBootstrapSnapshot(
 UserDataProfileBootstrapResult ResolveUserDataProfileBootstrap(
 	const UserDataProfileBootstrapRequest& request, const UserDataProfileRegistrySnapshot& registrySnapshot)
 {
-	if (!IsCanonicalProfileAuthorityId(request.controlAuthority.authorityId)) {
+	if (!IsCanonicalProfileAuthorityId(request.ControlAuthority().AuthorityId())) {
 		return Failed(UserDataProfileBootstrapStatus::InvalidControlAuthorityId);
 	}
-	if (request.controlAuthority.generation == 0) {
+	if (request.ControlAuthority().Generation() == 0) {
 		return Failed(UserDataProfileBootstrapStatus::InvalidControlAuthorityGeneration);
 	}
-	if (!IsNormalizedAbsoluteWindowsDirectory(request.controlProfileRoot)) {
+	if (!IsNormalizedAbsoluteWindowsDirectory(request.ControlProfileRoot())) {
 		return Failed(UserDataProfileBootstrapStatus::InvalidControlProfileRoot);
 	}
 	if (!IsValidSnapshot(registrySnapshot)) return Failed(UserDataProfileBootstrapStatus::InvalidRegistrySnapshot);
-	if (request.selection.explicitProfileId && !IsOpaqueUserDataProfileId(*request.selection.explicitProfileId)) {
+	if (request.Selection().ExplicitProfileId() && !IsOpaqueUserDataProfileId(*request.Selection().ExplicitProfileId())) {
 		return Failed(UserDataProfileBootstrapStatus::InvalidProfileId);
 	}
-	if (request.selection.emptyWindowId && !IsStableEmptyWindowIdentity(*request.selection.emptyWindowId)) {
+	if (request.Selection().EmptyWindow() && !IsStableEmptyWindowIdentity(*request.Selection().EmptyWindow())) {
 		return Failed(UserDataProfileBootstrapStatus::InvalidEmptyWindowIdentity);
 	}
 
 	UserDataProfileResolveSource selectionSource = UserDataProfileResolveSource::DefaultProfile;
 	std::optional<UserDataProfileDescriptor> selectedProfile;
-	if (request.selection.explicitProfileId) {
+	if (request.Selection().ExplicitProfileId()) {
 		selectionSource = UserDataProfileResolveSource::ExplicitProfile;
-		selectedProfile = FindProfile(registrySnapshot, *request.selection.explicitProfileId);
+		selectedProfile = FindProfile(registrySnapshot, *request.Selection().ExplicitProfileId());
 		if (!selectedProfile) return Failed(UserDataProfileBootstrapStatus::ProfileNotFound);
-	} else if (request.selection.workspaceUri) {
-		if (const auto profileId = FindWorkspaceProfile(registrySnapshot, *request.selection.workspaceUri)) {
+	} else if (request.Selection().Workspace()) {
+		if (const auto profileId = FindWorkspaceProfile(registrySnapshot, *request.Selection().Workspace())) {
 			selectionSource = UserDataProfileResolveSource::WorkspaceAssociation;
 			selectedProfile = FindProfile(registrySnapshot, *profileId);
 		}
 	}
-	if (!selectedProfile && request.selection.emptyWindowId) {
-		if (const auto profileId = FindEmptyWindowProfile(registrySnapshot, *request.selection.emptyWindowId)) {
+	if (!selectedProfile && request.Selection().EmptyWindow()) {
+		if (const auto profileId = FindEmptyWindowProfile(registrySnapshot, *request.Selection().EmptyWindow())) {
 			selectionSource = UserDataProfileResolveSource::EmptyWindowAssociation;
 			selectedProfile = FindProfile(registrySnapshot, *profileId);
 		}
 	}
-	if (!selectedProfile) selectedProfile = FindProfile(registrySnapshot, registrySnapshot.defaultProfileId);
+	if (!selectedProfile) selectedProfile = FindProfile(registrySnapshot, registrySnapshot.DefaultProfileId());
 	if (!selectedProfile) return Failed(UserDataProfileBootstrapStatus::InvalidRegistrySnapshot);
 
 	std::wstring profileRoot;
-	if (request.resourceRootMode == UserDataProfileResourceRootMode::ProfileIdNamespace) {
-		profileRoot = JoinWindowsPath(request.controlProfileRoot, L"user-data-profiles\\" + selectedProfile->profileId);
-	} else if (request.resourceRootMode == UserDataProfileResourceRootMode::LegacyControlRootForDefault
-		&& selectedProfile->kind == UserDataProfileKind::Default && selectedProfile->profileId == registrySnapshot.defaultProfileId) {
-		profileRoot = request.controlProfileRoot;
+	if (request.ResourceRootMode() == UserDataProfileResourceRootMode::ProfileIdNamespace) {
+		profileRoot = JoinWindowsPath(request.ControlProfileRoot(), L"user-data-profiles\\" + selectedProfile->ProfileId());
+	} else if (request.ResourceRootMode() == UserDataProfileResourceRootMode::LegacyControlRootForDefault
+		&& selectedProfile->Kind() == UserDataProfileKind::Default && selectedProfile->ProfileId() == registrySnapshot.DefaultProfileId()) {
+		profileRoot = request.ControlProfileRoot();
 	} else {
 		return Failed(UserDataProfileBootstrapStatus::InvalidResourceRootMode);
 	}
@@ -246,11 +247,11 @@ UserDataProfileBootstrapResult ResolveUserDataProfileBootstrap(
 	}
 
 	UserDataProfileResourceUris resources(
-		std::move(*profileHome.value), std::move(*settings.value), std::move(*keybindings.value),
-		std::move(*snippets.value), std::move(*tasks.value),
-		std::move(*globalState.value), std::move(*workingCopies.value), std::move(*workbenchLayout.value));
+		std::move(profileHome).TakeValue(), std::move(settings).TakeValue(), std::move(keybindings).TakeValue(),
+		std::move(snippets).TakeValue(), std::move(tasks).TakeValue(),
+		std::move(globalState).TakeValue(), std::move(workingCopies).TakeValue(), std::move(workbenchLayout).TakeValue());
 	return { UserDataProfileBootstrapStatus::Resolved,
-		UserDataProfileBootstrapSnapshot(request.controlAuthority, registrySnapshot.revision, selectionSource,
+		UserDataProfileBootstrapSnapshot(request.ControlAuthority(), registrySnapshot.Revision(), selectionSource,
 			std::move(*selectedProfile), std::move(resources)) };
 }
 
@@ -259,7 +260,7 @@ UserDataProfileBootstrapResult ResolveUserDataProfileBootstrap(
 {
 	const auto decoded = DecodeUserDataProfileRegistryDocument(registryDocument);
 	if (!decoded.Decoded()) return Failed(UserDataProfileBootstrapStatus::InvalidRegistryDocument);
-	return ResolveUserDataProfileBootstrap(request, decoded.snapshot);
+	return ResolveUserDataProfileBootstrap(request, decoded.Snapshot());
 }
 
 UserDataProfileBootstrapResult ResolveUserDataProfileBootstrap(

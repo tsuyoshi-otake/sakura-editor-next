@@ -34,21 +34,20 @@ using LogicLineContentLookup = std::function<std::wstring_view(std::uint32_t zer
 //! behavior -- but a caller that wants to warn the user (for example "the
 //! diagnostic's line no longer exists") can act on it.
 struct MarkerPositionClamp final {
-	bool line = false;
-	bool column = false;
+	const bool line = false;
+	const bool column = false;
 
 	[[nodiscard]] bool Any() const noexcept { return line || column; }
-	[[nodiscard]] bool operator==(const MarkerPositionClamp&) const noexcept = default;
 };
 
 struct ConvertedLogicPosition final {
-	CLogicPoint position;
-	MarkerPositionClamp clamp;
+	const CLogicPoint position;
+	const MarkerPositionClamp clamp;
 };
 
 struct ConvertedLogicRange final {
-	ConvertedLogicPosition start;
-	ConvertedLogicPosition end;
+	const ConvertedLogicPosition start;
+	const ConvertedLogicPosition end;
 };
 
 //! Converts one zero-based VS Code `Position` (line, UTF-16-code-unit

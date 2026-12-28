@@ -9,10 +9,11 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "window/CEditWnd.h"
 
-#include "terminal/window/CTerminalTool.h"
+#include "terminal/presentation/CTerminalTool.h"
 #include "workbench/IWorkbenchRuntime.h"
 #include "workbench/layout/WorkbenchIds.h"
 #include "workbench/projects/AgentSessionDiscovery.h"
@@ -20,6 +21,9 @@
 #include "workbench/projects/AgentSessionRestore.h"
 #include "workbench/projects/AgentSessionRestoreService.h"
 #include "workbench/projects/CProjectsPage.h"
+
+#include <algorithm>
+#include <iterator>
 
 workbench::projects::EProjectsActivationStatus CEditWnd::ResumeAgentSessionInTerminal(
 	const workbench::projects::AgentSessionRecord& session, const std::wstring_view folder)
@@ -35,7 +39,8 @@ workbench::projects::EProjectsActivationStatus CEditWnd::ResumeAgentSessionInTer
 	// Code's sendText(text, true), the line ends with CR.
 	std::string input;
 	input.reserve(command->size() + 1U);
-	for (const wchar_t character : *command) input.push_back(static_cast<char>(character));
+	std::ranges::transform(*command, std::back_inserter(input),
+		[](wchar_t character) { return static_cast<char>(character); });
 	input.push_back('\r');
 	// Create the terminal before revealing the view, so revealing an
 	// empty Terminal does not start a second, default terminal. A terminal
@@ -59,7 +64,7 @@ bool CEditWnd::AgentSessionRestoreEnabled() const
 {
 	if (m_workbenchRuntime == nullptr) return false;
 	bool enabled = true;	// mirrors the descriptor default
-	try {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		const auto lookup = m_workbenchRuntime->Configuration().GetValue(
 			"sakura.projects.restoreAgentSessions", BuildWorkbenchConfigurationTarget());
 		if (lookup.value) {
@@ -67,7 +72,7 @@ bool CEditWnd::AgentSessionRestoreEnabled() const
 				enabled = *value;
 			}
 		}
-	} catch (...) {
+	})) {
 		// An unreadable setting takes the registered default rather than
 		// whatever this window happened to hold.
 		enabled = true;
@@ -87,13 +92,13 @@ void CEditWnd::PersistLiveAgentSessions(const std::wstring_view folder) noexcept
 	std::vector<LiveAgentSessionSource> agents;
 	AgentSessionDiscoveryRoots roots;
 	{
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			// A tab that is gone can no longer host the session it was resumed
 			// with, so the known-identity map is pruned against every live tab
 			// -- not just the ones presence resolved, which would drop a
 			// resumed terminal whose agent has not announced itself yet.
 			std::vector<std::uint64_t> liveTabs;
-			for (const auto& tab : m_terminalTool->Tabs()) liveTabs.push_back(tab.id);
+			for (const auto& tab : m_terminalTool->Tabs()) liveTabs.push_back(tab.Id());
 			for (auto it = m_resumedAgentSessions.begin(); it != m_resumedAgentSessions.end();) {
 				it = std::find(liveTabs.begin(), liveTabs.end(), it->first) == liveTabs.end()
 					? m_resumedAgentSessions.erase(it) : std::next(it);
@@ -127,7 +132,7 @@ void CEditWnd::PersistLiveAgentSessions(const std::wstring_view folder) noexcept
 					.liveSessionIdentity = std::move(live),
 					.startedUnixSeconds = record.startedUnixSeconds, .tabId = record.tabId });
 			}
-		} catch (...) {
+		})) {
 			agents.clear();
 		}
 	}
@@ -144,7 +149,7 @@ void CEditWnd::PersistLiveAgentSessions(const std::wstring_view folder) noexcept
 			plan.providers, std::chrono::milliseconds(1500)));
 	} catch (const std::exception&) {
 	}
-	try {
+	(void)platform::foundation::CallbackBoundary::Try([&] {
 		// Each claim names the tab it landed on, so the layout can put the
 		// identity on that tab's leaf; a live agent that ends up unclaimed is
 		// recorded as a plain shell leaf, never guessed (#415 Phase 3).
@@ -156,7 +161,7 @@ void CEditWnd::PersistLiveAgentSessions(const std::wstring_view folder) noexcept
 		for (const auto& claim : claims) claimsByTab[claim.tabId] = claim.identity;
 		std::unordered_map<std::uint64_t, std::wstring> tabDirectories;
 		for (const auto& tab : m_terminalTool->Tabs()) {
-			tabDirectories[tab.id] = tab.initialWorkingDirectory;
+			tabDirectories[tab.Id()] = tab.InitialWorkingDirectory();
 		}
 		const auto snapshot = m_terminalTool->GroupLayoutSnapshot();
 		AgentSessionRestoreLayout layout;
@@ -178,36 +183,36 @@ void CEditWnd::PersistLiveAgentSessions(const std::wstring_view folder) noexcept
 				[&](const std::size_t nodeIndex) -> std::optional<std::size_t> {
 				if (nodeIndex >= group.nodes.size()) return std::nullopt;
 				const auto& node = group.nodes[nodeIndex];
-				if (node.children.empty()) {
+				if (node.Children().empty()) {
 					AgentSessionRestoreLeaf leaf;
-					const auto claim = claimsByTab.find(node.leafId);
+					const auto claim = claimsByTab.find(node.LeafId());
 					if (claim != claimsByTab.end()) {
 						leaf.session = claim->second;
 						identities.push_back(claim->second);
 					} else {
-						const auto directory = tabDirectories.find(node.leafId);
+						const auto directory = tabDirectories.find(node.LeafId());
 						leaf.shell = directory != tabDirectories.end()
 							&& !directory->second.empty()
 							? directory->second : std::wstring(folder);
 					}
 					const std::size_t newLeaf = layout.leaves.size();
 					layout.leaves.push_back(std::move(leaf));
-					leafIndexByTab[node.leafId] = newLeaf;
+					leafIndexByTab[node.LeafId()] = newLeaf;
 					recorded.nodes.push_back({ .leaf = newLeaf });
 					return recorded.nodes.size() - 1;
 				}
 				std::vector<std::size_t> children;
-				for (const auto child : node.children) {
+				for (const auto child : node.Children()) {
 					if (const auto emitted = emit(child)) children.push_back(*emitted);
 				}
 				if (children.empty()) return std::nullopt;
 				recorded.nodes.push_back({
 					.leaf = std::nullopt,
-					.orientation = node.orientation == terminal::TerminalPaneOrientation::Vertical
+					.orientation = node.Orientation() == terminal::TerminalPaneOrientation::Vertical
 						? AgentSessionRestoreOrientation::Vertical
 						: AgentSessionRestoreOrientation::Horizontal,
 					.children = std::move(children),
-					.weights = node.weights,
+					.weights = node.Weights(),
 				});
 				return recorded.nodes.size() - 1;
 			};
@@ -232,8 +237,7 @@ void CEditWnd::PersistLiveAgentSessions(const std::wstring_view folder) noexcept
 			recordedLayout = std::move(recordedLayout)](AgentSessionRestoreState& state) {
 			return SetAgentSessionRestoreEntry(state, folder, identities, recordedLayout);
 		});
-	} catch (...) {
-	}
+	});
 }
 
 void CEditWnd::BeginAgentSessionRestore() noexcept
@@ -241,9 +245,9 @@ void CEditWnd::BeginAgentSessionRestore() noexcept
 	using namespace workbench::projects;
 	if (m_workbenchRuntime == nullptr || !AgentSessionRestoreEnabled()) return;
 	std::wstring identityKey;
-	try {
-		identityKey = m_workbenchRuntime->WorkspaceContext().Snapshot().workspaceIdentityKey;
-	} catch (...) {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		identityKey = m_workbenchRuntime->WorkspaceContext().Snapshot().IdentityKey();
+	})) {
 		return;
 	}
 	// One attempt per open; the marker moves with each accepted switch so
@@ -267,34 +271,33 @@ void CEditWnd::BeginAgentSessionRestore() noexcept
 	// registry, so returning to a Project reattaches agents that never
 	// stopped. Resuming their sessions again would run two agents on one
 	// session: a projection that already hosts an agent restores nothing.
-	try {
+	bool canRestore = false;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
 		if (m_terminalTool != nullptr && !m_terminalTool->AgentPresence(true).empty()) return;
-	} catch (...) {
+		canRestore = true;
+	})) {
 		return;
 	}
-	m_agentSessionRestoreFolder = folder;
-	m_agentSessionRestoreRecorded = std::move(*recorded);
-	try {
-		m_agentSessionRestoreStop = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-		if (m_agentSessionRestoreStop == nullptr) throw std::bad_alloc();
+	if (!canRestore) return;
+	const auto startDiscovery = [&] {
+		m_agentSessionRestoreFolder = folder;
+		m_agentSessionRestoreRecorded = std::move(*recorded);
 		m_agentSessionRestore = std::async(std::launch::async,
-			[folder = m_agentSessionRestoreFolder,
-				recorded = m_agentSessionRestoreRecorded.sessions,
-				stop = m_agentSessionRestoreStop]() mutable {
+			[](const auto& folder, auto recorded, auto stop) {
 				// Every recorded identity must surface when it still exists,
 				// however many newer sessions the folder gained meanwhile.
 				AgentSessionDiscoveryLimits limits;
 				limits.requiredIdentities = std::move(recorded);
 				return DiscoverAgentSessions(folder, ResolveAgentSessionDiscoveryRoots(),
 					limits, stop);
-			});
-	} catch (...) {
-		CancelAgentSessionRestore();
-		return;
-	}
-	if (GetHwnd() == nullptr
-		|| ::SetTimer(GetHwnd(), IDT_AGENT_SESSION_RESTORE, 50, nullptr) == 0) {
-		// Nothing could observe the completion: cancel and fail closed.
+			}, m_agentSessionRestoreFolder, m_agentSessionRestoreRecorded.sessions, m_agentSessionRestoreStop);
+	};
+	// Discovery borrows the stop event. Never launch without it. A failed
+	// start or timer arm uses the same cancellation, join and close order.
+	m_agentSessionRestoreStop = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (m_agentSessionRestoreStop == nullptr
+		|| !platform::foundation::CallbackBoundary::Try(startDiscovery)
+		|| !m_agentSessionRestoreTimer.Arm(GetHwnd(), IDT_AGENT_SESSION_RESTORE, 50)) {
 		CancelAgentSessionRestore();
 	}
 }
@@ -302,15 +305,13 @@ void CEditWnd::BeginAgentSessionRestore() noexcept
 void CEditWnd::PollAgentSessionRestore() noexcept
 {
 	using namespace workbench::projects;
-	const HWND hwnd = GetHwnd();
 	if (!m_agentSessionRestore.valid()) {
-		if (hwnd != nullptr) (void)::KillTimer(hwnd, IDT_AGENT_SESSION_RESTORE);
+		m_agentSessionRestoreTimer.Stop();
 		return;
 	}
 	if (m_agentSessionRestore.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
 	std::optional<std::vector<AgentSessionRecord>> sessions;
-	try { sessions = m_agentSessionRestore.get(); }
-	catch (...) { sessions.reset(); }
+	if (!platform::foundation::CallbackBoundary::Try([&] { sessions = m_agentSessionRestore.get(); })) { sessions.reset(); }
 	const auto folder = m_agentSessionRestoreFolder;
 	const auto recorded = m_agentSessionRestoreRecorded;
 	m_agentSessionRestore = {};
@@ -320,7 +321,7 @@ void CEditWnd::PollAgentSessionRestore() noexcept
 	}
 	m_agentSessionRestoreFolder.clear();
 	m_agentSessionRestoreRecorded = {};
-	if (hwnd != nullptr) (void)::KillTimer(hwnd, IDT_AGENT_SESSION_RESTORE);
+	m_agentSessionRestoreTimer.Stop();
 	if (!sessions) {
 		::OutputDebugStringW(L"Sakura Editor NEXT: agent session restore discovery failed or was cancelled.\n");
 		return;
@@ -341,14 +342,13 @@ void CEditWnd::PollAgentSessionRestore() noexcept
 	// same folder must not resume sessions this window is now running. This
 	// window records them again when it leaves the Project or closes.
 	if (plan.status == EAgentSessionRestoreStatus::Ready && m_workbenchRuntime != nullptr) {
-		try {
+		(void)platform::foundation::CallbackBoundary::Try([&] {
 			if (auto* const service = m_workbenchRuntime->AgentSessionRestore(); service != nullptr) {
 				(void)service->Update([&folder](AgentSessionRestoreState& state) {
 					return SetAgentSessionRestoreEntry(state, folder, {});
 				});
 			}
-		} catch (...) {
-		}
+		});
 	}
 	wchar_t message[256];
 	(void)_snwprintf_s(message, _TRUNCATE,
@@ -463,11 +463,11 @@ workbench::projects::AgentSessionRestoreInstallResult CEditWnd::InstallAgentSess
 
 void CEditWnd::CancelAgentSessionRestore() noexcept
 {
-	if (GetHwnd() != nullptr) (void)::KillTimer(GetHwnd(), IDT_AGENT_SESSION_RESTORE);
+	m_agentSessionRestoreTimer.Stop();
 	if (m_agentSessionRestoreStop != nullptr) (void)::SetEvent(m_agentSessionRestoreStop);
 	if (m_agentSessionRestore.valid()) {
 		// The discovery contract bounds this wait: it returns once stop is set.
-		try { (void)m_agentSessionRestore.get(); } catch (...) {}
+		(void)platform::foundation::CallbackBoundary::Try([&] { (void)m_agentSessionRestore.get(); });
 		m_agentSessionRestore = {};
 	}
 	if (m_agentSessionRestoreStop != nullptr) {

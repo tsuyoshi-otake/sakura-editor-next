@@ -39,8 +39,8 @@ bool CColor_RegexKeyword::EndColor([[maybe_unused]] const CStringRef& cStr, int 
 
 void CColor_RegexKeyword::OnStartScanLogic()
 {
-	CEditView* pcView = CColorStrategyPool::getInstance()->GetCurrentView();
-	if( m_pTypeData->m_bUseRegexKeyword ){
+	if (const auto* pcView = CColorStrategyPool::getInstance()->GetCurrentView();
+		m_pTypeData->Syntax().UsesRegexKeywords()) {
 		pcView->m_cRegexKeyword->RegexKeyLineStart();
 	}
 }

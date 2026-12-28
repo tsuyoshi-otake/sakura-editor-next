@@ -21,14 +21,16 @@ layout::WorkbenchContributionSnapshot TwoViews(std::string secondProvider = "sen
 			.title = "States", .order = 20, .provider = std::move(secondProvider) },
 	};
 	EXPECT_TRUE(registry.RegisterExtensionContributions(containers, views));
-	auto snapshot = registry.Snapshot();
-	std::erase_if(snapshot.viewContainers, [](const auto& entry) {
-		return entry.descriptor.id != "sample.senp";
+	const auto snapshot = registry.Snapshot();
+	auto selectedContainers = snapshot.ViewContainers();
+	auto selectedViews = snapshot.Views();
+	std::erase_if(selectedContainers, [](const auto& entry) {
+		return entry.Descriptor().id != "sample.senp";
 	});
-	std::erase_if(snapshot.views, [](const auto& entry) {
-		return entry.descriptor.containerId != "sample.senp";
+	std::erase_if(selectedViews, [](const auto& entry) {
+		return entry.Descriptor().containerId != "sample.senp";
 	});
-	return snapshot;
+	return { snapshot.Revision(), snapshot.Parts(), std::move(selectedContainers), std::move(selectedViews), snapshot.Owners() };
 }
 
 TEST(HostViewContainerProjection, GroupsMultipleViewsIntoOneNativeContainerFactory)
@@ -46,10 +48,10 @@ TEST(HostViewContainerProjection, GroupsMultipleViewsIntoOneNativeContainerFacto
 	const auto projected = ProjectHostViewPages(TwoViews(), providers);
 	ASSERT_EQ(EHostViewPageProjectionStatus::Projected, projected.status);
 	ASSERT_EQ(1U, projected.descriptors.size());
-	EXPECT_EQ("sample.senp", projected.descriptors[0].containerId);
+	EXPECT_EQ("sample.senp", projected.descriptors[0].ContainerId());
 	EXPECT_EQ("sample.senp", requestedContainer);
 	EXPECT_EQ(1, factoryCalls);
-	EXPECT_TRUE(projected.descriptors[0].supportedLocations.Contains(
+	EXPECT_TRUE(projected.descriptors[0].Supports(
 		layout::EViewContainerLocation::AuxiliaryBar));
 }
 

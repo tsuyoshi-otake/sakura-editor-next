@@ -61,5 +61,23 @@ TEST(FrameCadenceSource, InvalidateDoesNotResetTheEpochToAnImplicitZero)
 	EXPECT_EQ(source.DisplayEpoch(), second.input.displayEpoch);
 }
 
+TEST(FrameCadenceSource, MissingWindowKeepsThePreviousSampleUntilExplicitInvalidation)
+{
+	FrameCadenceSource source;
+	const auto previous = source.Observe(::GetDesktopWindow());
+	const auto missing = source.Observe(nullptr);
+	EXPECT_FALSE(missing.monitorObserved);
+	EXPECT_FALSE(missing.HasExternalClock());
+	EXPECT_EQ(previous.input.displayEpoch, missing.input.displayEpoch);
+	EXPECT_EQ(previous.input.displayRefreshRateHz, missing.input.displayRefreshRateHz);
+	EXPECT_EQ(previous.input.compositorRefreshRateHz, missing.input.compositorRefreshRateHz);
+	source.Invalidate();
+	const auto invalidated = source.Observe(nullptr);
+	EXPECT_GT(invalidated.input.displayEpoch, missing.input.displayEpoch);
+	EXPECT_EQ(0u, invalidated.input.displayRefreshRateHz);
+	EXPECT_EQ(0u, invalidated.input.compositorRefreshRateHz);
+	EXPECT_EQ(60u, FrameCadence::Calculate(invalidated.input).effectiveRefreshRateHz);
+}
+
 } // namespace
 } // namespace workbench::rendering

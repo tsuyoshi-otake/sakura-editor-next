@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "_main/TerminalHarnessProcessRuntime.h"
 
 #include <sakura/harnessbridge/HarnessBridgeAuthenticatedSession.h>
@@ -26,7 +27,9 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <system_error>
 #include <utility>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -82,31 +85,25 @@ std::optional<std::wstring> Utf8ToWide(const std::string_view value)
 
 bool HasTrustedTools(const std::filesystem::path& directory) noexcept
 {
-	try {
-		if (!directory.is_absolute() || !std::filesystem::is_directory(directory)) return false;
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		std::error_code error;
+		if (!directory.is_absolute() || !std::filesystem::is_directory(directory, error)) return false;
 		for (const auto* name : { L"sakura-tmux.exe", L"tmux.exe", L"sakura-harness.exe" }) {
-			if (!std::filesystem::is_regular_file(directory / name)) return false;
+			if (!std::filesystem::is_regular_file(directory / name, error)) return false;
 		}
 		return true;
-	} catch (...) {
-		return false;
-	}
+	}, []() noexcept { return false; });
 }
 
 HarnessBridgeTargetDescriptor ToBridgeTarget(const terminal::TerminalTargetCoordinate& source)
 {
-	HarnessBridgeTargetDescriptor target;
-	target.profileId = source.profileId;
-	target.profileGeneration = source.profileGeneration.value;
-	target.editorId = source.editorId.value;
-	target.bridgeEpoch = source.bridgeEpoch.value;
-	target.runtimeGeneration = source.runtimeGeneration.value;
-	target.instanceGeneration = source.instanceGeneration;
-	target.sessionId = source.sessionId.value;
-	target.windowId = source.windowId.value;
-	target.paneId = source.paneId.value;
-	target.instanceId = source.instanceId.value;
-	return target;
+	return {
+		.profileId = source.profileId, .profileGeneration = source.profileGeneration.value,
+		.editorId = source.editorId.value, .bridgeEpoch = source.bridgeEpoch.value,
+		.runtimeGeneration = source.runtimeGeneration.value, .instanceGeneration = source.instanceGeneration,
+		.sessionId = source.sessionId.value, .windowId = source.windowId.value,
+		.paneId = source.paneId.value, .instanceId = source.instanceId.value,
+	};
 }
 
 terminal::TerminalTargetCoordinate ToTerminalTarget(const HarnessBridgeTargetDescriptor& source)
@@ -125,34 +122,127 @@ terminal::TerminalTargetCoordinate ToTerminalTarget(const HarnessBridgeTargetDes
 	return target;
 }
 
-HarnessCapabilityContext ToCapabilityContext(const HarnessBridgeTargetDescriptor& target)
-{
-	HarnessCapabilityContext context;
-	context.bridgeEpoch = target.bridgeEpoch;
-	context.runtimeGeneration = target.runtimeGeneration;
-	context.sessionId = target.sessionId;
-	context.paneId = target.paneId;
-	context.profileId = target.profileId;
-	context.profileGeneration = target.profileGeneration;
-	context.editorId = target.editorId;
-	context.instanceGeneration = target.instanceGeneration;
-	context.windowId = target.windowId;
-	context.instanceId = target.instanceId;
-	return context;
-}
+//! Each runtime generation owns a distinct launch/revocation target. A delayed
+//! completion from an old runtime must never revoke a new instance's grant.
+class TerminalLaunchContext final {
+public:
+	TerminalLaunchContext(terminal::TerminalTargetCoordinate coordinate, std::wstring endpoint,
+		std::filesystem::path tools)
+		: coordinateBase(std::move(coordinate)), endpointHash(std::move(endpoint)),
+		  terminalToolsDirectory(std::move(tools)) {}
+
+	CHarnessBridgeCapabilityStore& Store() noexcept { return capabilities; }
+
+	void SetReady(bool value) noexcept
+	{
+		const std::lock_guard lock(capabilityMutex);
+		ready = value;
+	}
+
+	[[nodiscard]] bool IsReady() noexcept
+	{
+		const std::lock_guard lock(capabilityMutex);
+		return ready;
+	}
+
+	void RevokeAll() noexcept
+	{
+		const std::lock_guard lock(capabilityMutex);
+		instanceCapabilities.clear();
+		capabilities.RevokeAll();
+	}
+
+	void DecorateLaunch(const terminal::TerminalCreateRequest& request,
+		terminal::TerminalLaunchOptions& launch)
+	{
+		const auto eraseHarness = [&launch] {
+			launch.OverrideEnvironment({ std::wstring(kHarnessEndpointEnvironmentName), std::nullopt });
+			launch.OverrideEnvironment({ std::wstring(kHarnessTargetEnvironmentName), std::nullopt });
+			launch.OverrideEnvironment({ std::wstring(kHarnessCapabilityEnvironmentName), std::nullopt });
+		};
+		if (request.Origin() != terminal::TerminalInstanceOrigin::Interactive
+			|| request.EnvironmentPolicy() != terminal::TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim) {
+			eraseHarness();
+			return;
+		}
+		const std::lock_guard lock(capabilityMutex);
+		if (!ready || !request.InstanceId().IsValid()
+			|| request.InstanceGeneration() == 0 || !request.SessionId().IsValid()
+			|| !request.PaneId().IsValid() || !request.WindowId() || !request.WindowId()->IsValid()) {
+			launch.InvalidateCommand();
+			return;
+		}
+
+		auto coordinate = coordinateBase;
+		coordinate.instanceGeneration = request.InstanceGeneration();
+		coordinate.sessionId = request.SessionId();
+		coordinate.windowId = *request.WindowId();
+		coordinate.paneId = request.PaneId();
+		coordinate.instanceId = request.InstanceId();
+		const auto target = ToBridgeTarget(coordinate);
+		const auto credential = capabilities.Issue(HarnessCapabilityContext::ForTerminalJob(target),
+			EHarnessGrant::Message | EHarnessGrant::ConsoleRead | EHarnessGrant::SendInput
+				| EHarnessGrant::ManageTerminal,
+			std::chrono::steady_clock::time_point::max());
+		const auto endpointValue = EncodeHarnessEndpointEnvironment(endpointHash);
+		const auto targetValue = EncodeHarnessTargetEnvironment(target);
+		const auto credentialValue = credential ? EncodeHarnessCapabilityEnvironment(*credential) : std::nullopt;
+		if (!credential || !endpointValue || !targetValue || !credentialValue) {
+			if (credential) capabilities.Revoke(credential->id);
+			launch.InvalidateCommand();
+			return;
+		}
+		instanceCapabilities[request.InstanceId()] = credential->id;
+		launch.OverrideEnvironment({ std::wstring(kHarnessEndpointEnvironmentName), *endpointValue });
+		launch.OverrideEnvironment({ std::wstring(kHarnessTargetEnvironmentName), *targetValue });
+		launch.OverrideEnvironment({ std::wstring(kHarnessCapabilityEnvironmentName), *credentialValue });
+		launch.OverrideEnvironment({ L"NoDefaultCurrentDirectoryInExePath", std::wstring(L"1") });
+		launch.PrependChildPath(terminalToolsDirectory.native());
+	}
+
+	void OnRuntimeEvent(const terminal::TerminalInstanceEvent& event) noexcept
+	{
+		if (event.kind != terminal::TerminalInstanceEventKind::Completed) return;
+		HarnessOpaqueId credential;
+		{
+			const std::lock_guard lock(capabilityMutex);
+			const auto current = instanceCapabilities.find(event.coordinate.instanceId);
+			if (current == instanceCapabilities.end()) return;
+			credential = current->second;
+			instanceCapabilities.erase(current);
+		}
+		capabilities.Revoke(credential);
+	}
+
+private:
+	const terminal::TerminalTargetCoordinate coordinateBase;
+	const std::wstring endpointHash;
+	const std::filesystem::path terminalToolsDirectory;
+	CHarnessBridgeCapabilityStore capabilities;
+	std::mutex capabilityMutex;
+	std::map<terminal::TerminalInstanceId, HarnessOpaqueId> instanceCapabilities;
+	bool ready{};
+};
 
 } // namespace
 
 struct CTerminalHarnessProcessRuntime::Impl final {
 	explicit Impl(TerminalHarnessProcessRuntimeOptions value) : options(std::move(value)) {}
 
-	bool InitializeIdentity(std::wstring& diagnostic) noexcept
+	[[nodiscard]] bool Start(std::wstring& diagnostic) noexcept;
+	void Stop() noexcept;
+	[[nodiscard]] bool IsReady() const noexcept { return launches && launches->IsReady(); }
+	[[nodiscard]] auto RuntimeService() const noexcept { return runtime; }
+	[[nodiscard]] auto LaunchProfiles() const noexcept { return profiles; }
+
+private:
+	bool InitializeIdentity(std::wstring& diagnostic)
 	{
-		if (options.profileId.empty() || options.profileGeneration == 0) {
+		if (options.ProfileId().empty() || options.ProfileGeneration() == 0) {
 			diagnostic = L"Terminal Harness identity is incomplete.";
 			return false;
 		}
-		const auto profileWide = Utf8ToWide(options.profileId);
+		const auto profileWide = Utf8ToWide(options.ProfileId());
 		const auto epoch = RandomNonzeroU64();
 		const auto generation = RandomNonzeroU64();
 		if (!profileWide || !epoch || !generation || !FillRandom(editorId) || !FillRandom(bridgeId)) {
@@ -170,92 +260,43 @@ struct CTerminalHarnessProcessRuntime::Impl final {
 		return true;
 	}
 
-	void DecorateLaunch(const terminal::TerminalCreateRequest& request,
-		terminal::TerminalLaunchOptions& launch)
+	[[nodiscard]] bool BindLaunches(std::shared_ptr<TerminalLaunchContext> context)
 	{
-		const auto eraseHarness = [&launch] {
-			launch.environmentOverrides.push_back({ std::wstring(kHarnessEndpointEnvironmentName), std::nullopt });
-			launch.environmentOverrides.push_back({ std::wstring(kHarnessTargetEnvironmentName), std::nullopt });
-			launch.environmentOverrides.push_back({ std::wstring(kHarnessCapabilityEnvironmentName), std::nullopt });
-		};
-		if (request.origin != terminal::TerminalInstanceOrigin::Interactive
-			|| request.environmentPolicy != terminal::TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim) {
-			eraseHarness();
-			return;
-		}
-		if (!ready || !trustedTools || !runtime || !request.instanceId.IsValid()
-			|| request.instanceGeneration == 0 || !request.sessionId.IsValid()
-			|| !request.paneId.IsValid() || !request.windowId || !request.windowId->IsValid()) {
-			launch.executablePath.clear();
-			return;
-		}
-
-		auto coordinate = coordinateBase;
-		coordinate.instanceGeneration = request.instanceGeneration;
-		coordinate.sessionId = request.sessionId;
-		coordinate.windowId = *request.windowId;
-		coordinate.paneId = request.paneId;
-		coordinate.instanceId = request.instanceId;
-		const auto target = ToBridgeTarget(coordinate);
-		const auto credential = capabilities.Issue(ToCapabilityContext(target),
-			EHarnessGrant::Message | EHarnessGrant::ConsoleRead | EHarnessGrant::SendInput
-				| EHarnessGrant::ManageTerminal,
-			std::chrono::steady_clock::time_point::max());
-		const auto endpointValue = EncodeHarnessEndpointEnvironment(endpointHash);
-		const auto targetValue = EncodeHarnessTargetEnvironment(target);
-		const auto credentialValue = credential ? EncodeHarnessCapabilityEnvironment(*credential) : std::nullopt;
-		if (!credential || !endpointValue || !targetValue || !credentialValue) {
-			if (credential) capabilities.Revoke(credential->id);
-			launch.executablePath.clear();
-			return;
-		}
-		{
-			const std::lock_guard lock(capabilityMutex);
-			instanceCapabilities[request.instanceId] = credential->id;
-		}
-		launch.environmentOverrides.push_back({ std::wstring(kHarnessEndpointEnvironmentName), *endpointValue });
-		launch.environmentOverrides.push_back({ std::wstring(kHarnessTargetEnvironmentName), *targetValue });
-		launch.environmentOverrides.push_back({ std::wstring(kHarnessCapabilityEnvironmentName), *credentialValue });
-		launch.environmentOverrides.push_back({ L"NoDefaultCurrentDirectoryInExePath", std::wstring(L"1") });
-		launch.prependPathDirectories.push_back(options.terminalToolsDirectory.native());
+		auto route = runtime->ObserveEvents(context, &TerminalLaunchContext::OnRuntimeEvent);
+		if (!route) return false;
+		runtimeSubscription = std::move(route);
+		launches = std::move(context);
+		return true;
 	}
 
-	void RevokeInstance(const terminal::TerminalInstanceId instanceId) noexcept
+	void DisableLaunches() noexcept
 	{
-		HarnessOpaqueId credential;
-		bool found = false;
-		{
-			const std::lock_guard lock(capabilityMutex);
-			const auto current = instanceCapabilities.find(instanceId);
-			if (current != instanceCapabilities.end()) {
-				credential = current->second;
-				instanceCapabilities.erase(current);
-				found = true;
-			}
-		}
-		if (found) capabilities.Revoke(credential);
+		if (launches) launches->SetReady(false);
 	}
 
-	TerminalHarnessProcessRuntimeOptions options;
+	void StopLaunches() noexcept
+	{
+		runtimeSubscription.Reset();
+		if (launches) launches->RevokeAll();
+	}
+
+	std::shared_ptr<TerminalLaunchContext> launches;
+	terminal::TerminalSubscription runtimeSubscription;
+	const TerminalHarnessProcessRuntimeOptions options;
 	std::wstring profileIdWide;
 	std::array<std::uint8_t, 16> editorId{};
 	std::array<std::uint8_t, 16> bridgeId{};
 	std::uint64_t bridgeEpoch{};
 	std::uint64_t runtimeGeneration{};
 	std::wstring endpointHash;
-	terminal::TerminalTargetCoordinate coordinateBase;
 	std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profiles;
 	std::shared_ptr<terminal::CTerminalRuntimeService> runtime;
-	terminal::TerminalSubscription runtimeSubscription;
-	terminal::tmux::TmuxWaitChannelService waitChannels;
+	// Shutdown is terminal for a channel service. A new runtime generation
+	// owns fresh channels, which must outlive the adapter borrowing them.
+	std::optional<terminal::tmux::TmuxWaitChannelService> waitChannels;
 	std::unique_ptr<terminal::tmux::TmuxRuntimeAdapter> tmux;
-	CHarnessBridgeCapabilityStore capabilities;
 	std::shared_ptr<CHarnessBridgeAuthenticatedSessionFactory> sessionFactory;
 	std::unique_ptr<CHarnessBridgeServiceHost> host;
-	std::mutex capabilityMutex;
-	std::map<terminal::TerminalInstanceId, HarnessOpaqueId> instanceCapabilities;
-	bool trustedTools{};
-	bool ready{};
 };
 
 CTerminalHarnessProcessRuntime::CTerminalHarnessProcessRuntime(TerminalHarnessProcessRuntimeOptions options)
@@ -270,143 +311,157 @@ CTerminalHarnessProcessRuntime::~CTerminalHarnessProcessRuntime()
 
 bool CTerminalHarnessProcessRuntime::Start(std::wstring& diagnostic) noexcept
 {
-	if (!m_impl) {
-		diagnostic = L"Terminal Harness composition is unavailable.";
-		return false;
-	}
-	if (m_impl->ready) {
-		diagnostic.clear();
-		return true;
-	}
-	try {
-		if (!m_impl->InitializeIdentity(diagnostic)) return false;
-		m_impl->trustedTools = HasTrustedTools(m_impl->options.terminalToolsDirectory);
-		m_impl->profiles = std::make_shared<terminal::CDefaultTerminalLaunchProfileService>();
-		m_impl->coordinateBase.profileId = m_impl->options.profileId;
-		m_impl->coordinateBase.profileGeneration = { m_impl->options.profileGeneration };
-		m_impl->coordinateBase.editorId.value = m_impl->editorId;
-		m_impl->coordinateBase.bridgeEpoch = { m_impl->bridgeEpoch };
-		m_impl->coordinateBase.runtimeGeneration = { m_impl->runtimeGeneration };
+	return m_impl->Start(diagnostic);
+}
 
-		terminal::TerminalRuntimeServiceDependencies dependencies;
-		dependencies.createSession = [](terminal::TerminalSessionCallbacks callbacks) {
+bool CTerminalHarnessProcessRuntime::Impl::Start(std::wstring& diagnostic) noexcept
+{
+	// Contain allocations in identity construction, listener registration,
+	// and error formatting at the owner that can undo every partial stage.
+	return platform::foundation::CallbackBoundary::Invoke([&] {
+		if (IsReady()) {
+			diagnostic.clear();
+			return true;
+		}
+		if (runtime) Stop();
+		if (!InitializeIdentity(diagnostic)) return false;
+		const bool trustedTools = HasTrustedTools(options.TerminalToolsDirectory());
+		profiles = std::make_shared<terminal::CDefaultTerminalLaunchProfileService>();
+		terminal::TerminalTargetCoordinate coordinateBase;
+		coordinateBase.profileId = options.ProfileId();
+		coordinateBase.profileGeneration = { options.ProfileGeneration() };
+		coordinateBase.editorId.value = editorId;
+		coordinateBase.bridgeEpoch = { bridgeEpoch };
+		coordinateBase.runtimeGeneration = { runtimeGeneration };
+
+		auto boundCreateSession = [](terminal::TerminalSessionCallbacks callbacks) {
 			return std::make_unique<terminal::CTerminalSession>(
 				terminal::CreateConPtyTerminalBackend(), std::move(callbacks));
 		};
-		const auto profiles = m_impl->profiles;
-		dependencies.resolveLaunch = [profiles](const terminal::TerminalSize size,
+		auto boundResolveLaunch = [catalog = profiles](const terminal::TerminalSize size,
 			const std::wstring_view workingDirectory) {
-			return profiles->Resolve(size, workingDirectory);
+			return catalog->Resolve(size, workingDirectory);
 		};
-		dependencies.decorateLaunch = [impl = m_impl.get()](const terminal::TerminalCreateRequest& request,
-			terminal::TerminalLaunchOptions& launch) { impl->DecorateLaunch(request, launch); };
-		dependencies.defaultWorkingDirectory = m_impl->options.defaultWorkingDirectory.native();
-		dependencies.coordinateBase = m_impl->coordinateBase;
-		m_impl->runtime = std::make_shared<terminal::CTerminalRuntimeService>(
-			std::move(dependencies), terminal::TerminalRuntimeGeneration{ m_impl->runtimeGeneration });
-		m_impl->runtimeSubscription = m_impl->runtime->Subscribe([impl = m_impl.get()](
-			const terminal::TerminalInstanceEvent& event) {
-			if (event.kind == terminal::TerminalInstanceEventKind::Completed) {
-				impl->RevokeInstance(event.coordinate.instanceId);
-			}
-		});
-		const auto runtime = m_impl->runtime;
-		m_impl->tmux = std::make_unique<terminal::tmux::TmuxRuntimeAdapter>(
+		const auto context = std::make_shared<TerminalLaunchContext>(coordinateBase,
+			endpointHash, options.TerminalToolsDirectory());
+		auto boundDecorateLaunch = [weak = std::weak_ptr<TerminalLaunchContext>(context)](
+			const terminal::TerminalCreateRequest& request, terminal::TerminalLaunchOptions& launch) {
+			if (const auto owner = weak.lock()) owner->DecorateLaunch(request, launch);
+			else launch.InvalidateCommand();
+		};
+		auto boundDefaultWorkingDirectory = options.DefaultWorkingDirectory().native();
+		auto boundCoordinateBase = coordinateBase;
+		terminal::TerminalRuntimeServiceDependencies dependencies{
+			std::move(boundCreateSession), std::move(boundResolveLaunch), std::move(boundDecorateLaunch),
+			{}, std::move(boundCoordinateBase), std::move(boundDefaultWorkingDirectory), { 80, 24 } };
+		runtime = std::make_shared<terminal::CTerminalRuntimeService>(
+			std::move(dependencies), terminal::TerminalRuntimeGeneration{ runtimeGeneration });
+		if (!BindLaunches(context)) {
+			diagnostic = L"Terminal Harness could not observe terminal completion.";
+			Stop();
+			return false;
+		}
+		waitChannels.emplace();
+		tmux = std::make_unique<terminal::tmux::TmuxRuntimeAdapter>(
 			*runtime,
-			[runtime] { return runtime->CollectionSnapshot(); },
-			[runtime](const terminal::TerminalInstanceId id)
+			[service = runtime] { return service->CollectionSnapshot(); },
+			[service = runtime](const terminal::TerminalInstanceId id)
 				-> std::optional<terminal::TerminalInstanceSnapshot> {
-				const auto* instance = runtime->Instance(id);
+				const auto* instance = service->Instance(id);
 				return instance ? std::optional<terminal::TerminalInstanceSnapshot>(instance->Snapshot())
 					: std::nullopt;
 			},
-			m_impl->waitChannels);
+			*waitChannels);
 
-		HarnessBridgeSessionFences fences;
-		fences.target = ToBridgeTarget(m_impl->coordinateBase);
-		fences.bridgeId = m_impl->bridgeId;
+		const HarnessBridgeSessionFences fences{ ToBridgeTarget(coordinateBase), bridgeId };
 		HarnessBridgePeerProcessCallbacks processCallbacks;
 		processCallbacks.queryCreationTime = QueryProcessCreationTime;
-		processCallbacks.isJobMember = [impl = m_impl.get()](const HarnessBridgeTargetDescriptor& target,
+		processCallbacks.isJobMember = [this](const HarnessBridgeTargetDescriptor& target,
 			const std::uint32_t pid, const std::uint64_t creationTime) {
-			return impl->runtime && impl->runtime->OwnsProcess(ToTerminalTarget(target), pid, creationTime);
+			return runtime && runtime->OwnsProcess(ToTerminalTarget(target), pid, creationTime);
 		};
-		m_impl->sessionFactory = std::make_shared<CHarnessBridgeAuthenticatedSessionFactory>(
-			std::move(fences), m_impl->capabilities, std::move(processCallbacks),
-			[impl = m_impl.get()](const HarnessBridgeSessionContext&, const HarnessBridgeFrame&) {
-				if (!impl->host || !impl->tmux) return std::shared_ptr<IHarnessBridgeOperationDispatcher>{};
+		sessionFactory = std::make_shared<CHarnessBridgeAuthenticatedSessionFactory>(
+			fences, launches->Store(), std::move(processCallbacks),
+			[this](const HarnessBridgeSessionContext&, const HarnessBridgeFrame&) {
+				if (!host || !tmux) return std::shared_ptr<IHarnessBridgeOperationDispatcher>{};
 				return std::static_pointer_cast<IHarnessBridgeOperationDispatcher>(
 					std::make_shared<CHarnessBridgeOperationDispatcher>(
-						&impl->host->Broker(), impl->tmux.get()));
-			});
-		m_impl->host = std::make_unique<CHarnessBridgeServiceHost>(m_impl->sessionFactory);
+						&host->Broker(), tmux.get(), HarnessBridgeOperationDispatcherOptions{}));
+			}, HarnessBridgeAuthenticatedSessionOptions{});
+		host = std::make_unique<CHarnessBridgeServiceHost>(sessionFactory);
 
-		HarnessEditorEndpointDescriptor descriptor;
-		descriptor.endpointHash = m_impl->endpointHash;
-		descriptor.profileId = m_impl->profileIdWide;
-		descriptor.editorId = m_impl->editorId;
-		descriptor.bridgeId = m_impl->bridgeId;
-		descriptor.profileGeneration = m_impl->options.profileGeneration;
-		descriptor.bridgeEpoch = m_impl->bridgeEpoch;
-		descriptor.runtimeGeneration = m_impl->runtimeGeneration;
-		descriptor.lifecycle = EHarnessBridgeLifecycle::Starting;
-		descriptor.serverPid = ::GetCurrentProcessId();
-		descriptor.serverProcessCreationTime = QueryProcessCreationTime(descriptor.serverPid).value_or(0);
-		descriptor.pipeName = BuildHarnessPipeName(m_impl->endpointHash);
+		const auto pid = ::GetCurrentProcessId();
+		const HarnessEditorEndpointDescriptor descriptor{
+			.endpointHash = endpointHash, .profileId = profileIdWide,
+			.editorId = editorId, .bridgeId = bridgeId,
+			.profileGeneration = options.ProfileGeneration(),
+			.bridgeEpoch = bridgeEpoch, .runtimeGeneration = runtimeGeneration,
+			.lifecycle = EHarnessBridgeLifecycle::Starting, .serverPid = pid,
+			.serverProcessCreationTime = QueryProcessCreationTime(pid).value_or(0),
+			.pipeName = BuildHarnessPipeName(endpointHash),
+		};
 		if (descriptor.serverProcessCreationTime == 0
-			|| m_impl->host->Start(std::move(descriptor), diagnostic) != EHarnessBridgeHostStartResult::Started) {
+			|| host->Start(descriptor, diagnostic) != EHarnessBridgeHostStartResult::Started) {
 			if (diagnostic.empty()) diagnostic = L"Terminal Harness Bridge failed to start.";
 			return false;
 		}
-		if (!m_impl->trustedTools) {
+		if (!trustedTools) {
 			diagnostic = L"Terminal Harness tools are missing from the trusted Sakura terminal-tools directory.";
-			m_impl->host->Stop();
+			host->Stop();
 			return false;
 		}
-		m_impl->ready = true;
+		launches->SetReady(true);
 		diagnostic.clear();
 		return true;
-	} catch (...) {
-		diagnostic = L"Terminal Harness composition raised an unexpected error.";
+	}, [&]() noexcept {
 		Stop();
+		diagnostic.clear();
+		(void)platform::foundation::CallbackBoundary::Try([&] {
+			diagnostic = L"Terminal Harness composition raised an unexpected error.";
+		});
 		return false;
-	}
+	});
 }
 
 void CTerminalHarnessProcessRuntime::Stop() noexcept
 {
-	if (!m_impl) return;
-	m_impl->ready = false;
-	if (m_impl->host) m_impl->host->Stop();
-	if (m_impl->tmux) m_impl->tmux->BeginShutdown();
-	m_impl->runtimeSubscription.Reset();
-	m_impl->capabilities.RevokeAll();
-	if (m_impl->runtime) {
-		m_impl->runtime->BeginClose();
-		static_cast<void>(m_impl->runtime->WaitForClose(std::chrono::steady_clock::now()
+	m_impl->Stop();
+}
+
+void CTerminalHarnessProcessRuntime::Impl::Stop() noexcept
+{
+	DisableLaunches();
+	if (host) host->Stop();
+	if (tmux) tmux->BeginShutdown();
+	StopLaunches();
+	if (runtime) {
+		runtime->BeginClose();
+		static_cast<void>(runtime->WaitForClose(std::chrono::steady_clock::now()
 			+ terminal::CTerminalSession::kGracefulCloseTimeout
 			+ terminal::CTerminalSession::kForcedCloseTimeout));
 	}
-	m_impl->host.reset();
-	m_impl->sessionFactory.reset();
-	m_impl->tmux.reset();
-	m_impl->runtime.reset();
-	m_impl->profiles.reset();
+	host.reset();
+	sessionFactory.reset();
+	tmux.reset();
+	waitChannels.reset();
+	runtime.reset();
+	profiles.reset();
+	launches.reset();
 }
 
 std::shared_ptr<terminal::CTerminalRuntimeService>
 CTerminalHarnessProcessRuntime::RuntimeService() const noexcept
 {
-	return m_impl ? m_impl->runtime : nullptr;
+	return m_impl->RuntimeService();
 }
 
 std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService>
 CTerminalHarnessProcessRuntime::LaunchProfiles() const noexcept
 {
-	return m_impl ? m_impl->profiles : nullptr;
+	return m_impl->LaunchProfiles();
 }
 
 bool CTerminalHarnessProcessRuntime::IsReady() const noexcept
 {
-	return m_impl && m_impl->ready;
+	return m_impl && m_impl->IsReady();
 }

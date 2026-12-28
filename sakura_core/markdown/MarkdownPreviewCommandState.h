@@ -48,15 +48,15 @@ enum class MarkdownPreviewCommandOutcome : std::uint8_t {
 };
 
 struct MarkdownPreviewHostCapabilities final {
-	bool sideEditorGroup = false;
-	bool securitySelector = false;
+	const bool sideEditorGroup{};
+	const bool securitySelector = false;
 };
 
 struct MarkdownPreviewCommandResult final {
-	MarkdownPreviewCommandOutcome outcome = MarkdownPreviewCommandOutcome::NotApplicable;
-	bool presentationChanged = false;
-	bool identityChanged = false;
-	bool lockChanged = false;
+	const MarkdownPreviewCommandOutcome outcome = MarkdownPreviewCommandOutcome::NotApplicable;
+	const bool presentationChanged = false;
+	const bool identityChanged = false;
+	const bool lockChanged = false;
 };
 
 //! Pure command state for the native preview projection. Exact VS Code commands

@@ -14,8 +14,8 @@ Abstract:
 
 #pragma once
 
+#include "WindowsTerminalCompat.h"
 #include "IStateMachineEngine.hpp"
-#include "tracing.hpp"
 #include <memory>
 
 namespace Microsoft::Console::VirtualTerminal
@@ -37,24 +37,6 @@ namespace Microsoft::Console::VirtualTerminal
     // the their indexes.
     static_assert(MAX_PARAMETER_COUNT * MAX_SUBPARAMETER_COUNT <= 256);
 
-    // When we encounter something like a RIS (hard reset), ConPTY must re-enable
-    // modes that it relies on (like the Win32 Input Mode). To do this, the VT
-    // parser tells it the positions of any such relevant VT sequences.
-    enum class InjectionType : size_t
-    {
-        RIS, // All of the below
-        DECSET_FOCUS, // CSI ? 1004 h
-        W32IM, // CSI ? 9001 h
-
-        Count,
-    };
-
-    struct Injection
-    {
-        InjectionType type;
-        size_t offset;
-    };
-
     class StateMachine final
     {
 #ifdef UNIT_TESTING
@@ -64,34 +46,16 @@ namespace Microsoft::Console::VirtualTerminal
 
     public:
         template<typename T>
-        StateMachine(std::unique_ptr<T> engine) noexcept :
+        explicit StateMachine(std::unique_ptr<T> engine) noexcept :
             StateMachine(std::move(engine), std::is_same_v<T, class InputStateMachineEngine>)
         {
         }
         StateMachine(std::unique_ptr<IStateMachineEngine> engine, const bool isEngineForInput) noexcept;
 
-        enum class Mode : size_t
-        {
-            AcceptC1,
-            Ansi,
-        };
-
-        void SetParserMode(const Mode mode, const bool enabled) noexcept;
-        bool GetParserMode(const Mode mode) const noexcept;
-
         void ProcessCharacter(const wchar_t wch);
         void ProcessString(const std::wstring_view string);
-        bool IsProcessingLastCharacter() const noexcept;
-
-        void InjectSequence(InjectionType type);
-        const til::small_vector<Injection, 8>& GetInjections() const noexcept;
-
-        void OnCsiComplete(const std::function<void()> callback);
         void ResetState() noexcept;
         bool FlushToTerminal();
-
-        const IStateMachineEngine& Engine() const noexcept;
-        IStateMachineEngine& Engine() noexcept;
 
     private:
         void _ActionExecute(const wchar_t wch);
@@ -156,12 +120,10 @@ namespace Microsoft::Console::VirtualTerminal
         void _EventDcsPassThrough(const wchar_t wch);
         void _EventSosPmApcString(const wchar_t wch) noexcept;
 
-        void _AccumulateTo(const wchar_t wch, VTInt& value) noexcept;
+        static void _AccumulateTo(const wchar_t wch, VTInt& value) noexcept;
 
         template<typename TLambda>
         bool _SafeExecute(TLambda&& lambda);
-
-        void _ExecuteCsiCompleteCallback();
 
         enum class VTStates
         {
@@ -187,18 +149,24 @@ namespace Microsoft::Console::VirtualTerminal
             SosPmApcString
         };
 
-        Microsoft::Console::VirtualTerminal::ParserTracing _trace;
+        Microsoft::Console::VirtualTerminal::NoOpParserTracing _trace{};
 
         std::unique_ptr<IStateMachineEngine> _engine;
         const bool _isEngineForInput;
 
         VTStates _state;
 
+        enum class Mode : size_t
+        {
+            AcceptC1,
+            Ansi,
+        };
+
         til::enumset<Mode> _parserMode{ Mode::Ansi };
 
         std::wstring_view _currentString;
-        size_t _runOffset;
-        size_t _runSize;
+        size_t _runOffset{};
+        size_t _runSize{};
 
         // Construct current run.
         //
@@ -223,12 +191,5 @@ namespace Microsoft::Console::VirtualTerminal
         IStateMachineEngine::StringHandler _dcsStringHandler;
 
         std::optional<std::wstring> _cachedSequence;
-        til::small_vector<Injection, 8> _injections;
-
-        // This is tracked per state machine instance so that separate calls to Process*
-        //   can start and finish a sequence.
-        bool _processingLastCharacter;
-
-        std::function<void()> _onCsiCompleteCallback;
     };
 }

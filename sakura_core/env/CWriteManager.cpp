@@ -30,11 +30,11 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 )
 {
 	EConvertResult		nRetVal = RESULT_COMPLETE;
-	std::unique_ptr<CCodeBase> pcCodeBase( CCodeFactory::CreateCodeBase(sSaveInfo.eCharCode,0) );
+	std::unique_ptr<CCodeBase> pcCodeBase( CCodeFactory::CreateCodeBase(sSaveInfo.Encoding(),0) );
 
 	{
 		// 変換テスト
-		CNativeW buffer = L"abcde";
+		CNativeW buffer{ L"abcde" };
 		CMemory tmp;
 		EConvertResult e = pcCodeBase->UnicodeToCode( buffer, &tmp );
 		if(e==RESULT_FAILURE){
@@ -42,7 +42,7 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 			ErrorMessage(
 				CEditWnd::getInstance()->GetHwnd(),
 				LS(STR_FILESAVE_CONVERT_ERROR),
-				sSaveInfo.cFilePath.c_str()
+				sSaveInfo.Path().c_str()
 			);
 			return nRetVal;
 		}
@@ -51,7 +51,7 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 	try
 	{
 		//ファイルオープン
-		CBinaryOutputStream out(sSaveInfo.cFilePath,true);
+		CBinaryOutputStream out(sSaveInfo.Path(),true);
 
 		//各行出力
 		int			nLineNumber = 0;
@@ -64,7 +64,7 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 				CNativeW cstrSrc;
 				CMemory cstrBomCheck;
 				pcCodeBase->GetBom( &cstrBomCheck );
-				if( sSaveInfo.bBomExist && 0 < cstrBomCheck.GetRawLength() ){
+				if( sSaveInfo.WriteBom() && 0 < cstrBomCheck.GetRawLength() ){
 					// 1行目にはBOMを付加する。エンコーダでbomがある場合のみ付加する。
 					CUnicode().GetBom( cstrSrc._GetMemory() );
 				}
@@ -80,7 +80,7 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 					ErrorMessage(
 						CEditWnd::getInstance()->GetHwnd(),
 						LS(STR_FILESAVE_CONVERT_ERROR),
-						sSaveInfo.cFilePath.c_str()
+						sSaveInfo.Path().c_str()
 					);
 					throw CError_FileWrite();
 				}
@@ -123,7 +123,7 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 					ErrorMessage(
 						CEditWnd::getInstance()->GetHwnd(),
 						LS(STR_FILESAVE_CONVERT_ERROR),
-						sSaveInfo.cFilePath.c_str()
+						sSaveInfo.Path().c_str()
 					);
 					break;
 				}
@@ -143,7 +143,7 @@ EConvertResult CWriteManager::WriteFile_From_CDocLineMgr(
 		ErrorMessage(
 			CEditWnd::getInstance()->GetHwnd(),
 			LS(STR_SAVEAGENT_OTHER_APP),
-			sSaveInfo.cFilePath.c_str()
+			sSaveInfo.Path().c_str()
 		);
 		nRetVal = RESULT_FAILURE;
 	}

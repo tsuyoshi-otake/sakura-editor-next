@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -45,19 +46,10 @@ std::vector<std::uint8_t> Bytes(std::string_view value)
 senp::ManagementSnapshot Packages(std::uint64_t revision = kManagementRevision,
 	senp::EManagementState state = senp::EManagementState::Ready)
 {
-	senp::ExtensionDescriptor extension;
-	extension.id = kExtension;
-	extension.archiveSha256 = Digest();
-	extension.installed = true;
-	extension.enabled = true;
-	extension.runtime.schemaVersion = 2;
-	extension.runtime.abi = L"sakura:senp/extension@3.0.0";
-	extension.runtime.capabilities = { L"workbench.views.tree", L"tools.github.repository.read" };
-	senp::ManagementSnapshot snapshot;
-	snapshot.state = state;
-	snapshot.revision = revision;
-	snapshot.extensions = { std::move(extension) };
-	return snapshot;
+	senp::ExtensionDescriptor extension({ .id = kExtension, .archiveSha256 = Digest(),
+		.installed = true, .enabled = true }, {}, {}, {}, {},
+		{ 2, L"sakura:senp/extension@3.0.0", {}, { L"workbench.views.tree", L"tools.github.repository.read" } });
+	return { state, revision, { std::move(extension) } };
 }
 
 //! Opt-in stand-in for a `git` or `gh` child that is already running when the
@@ -217,12 +209,15 @@ public:
 		return { senp::EManagementOperationStatus::Succeeded, Packages(kManagementRevision + 1) };
 	}
 	void Stop() noexcept override
-	try {
-		m_log->push_back(L"stop:" + m_profileHome);
-	} catch (const std::exception&) {
+	{
+		try {
+			m_log->push_back(L"stop:" + m_profileHome);
+		} catch (const std::exception&) {
+			// A failed trace allocation cannot escape the noexcept shutdown callback.
+		}
 	}
 	senp::ManagementSnapshot Snapshot() const override { return Packages(); }
-	std::uint64_t Revision() const override { return Packages().revision; }
+	std::uint64_t Revision() const override { return Packages().Revision(); }
 private:
 	std::shared_ptr<std::vector<std::wstring>> m_log;
 	std::wstring m_profileHome;
@@ -447,7 +442,7 @@ std::shared_ptr<profiles::ControlUserDataProfileRegistry> Registry()
 	// answers for, rather than that the test simply stopped writing one.
 	auto workspace = ::platform::uri::Uri::FromWindowsPath(kWorkspaceRoot);
 	EXPECT_TRUE(workspace);
-	EXPECT_TRUE(registry->AssociateWorkspace(kProfile, std::move(*workspace.value),
+	EXPECT_TRUE(registry->AssociateWorkspace(kProfile, std::move(workspace).TakeValue(),
 		{ "associate-workspace", std::nullopt }).Succeeded());
 	return registry;
 }
@@ -507,7 +502,7 @@ std::wstring WorkspaceFolder(const wchar_t* root = kWorkspaceRoot)
 {
 	auto uri = ::platform::uri::Uri::FromWindowsPath(root);
 	EXPECT_TRUE(uri);
-	return uri ? uri.value->ToString() : std::wstring();
+	return uri ? uri.Value()->ToString() : std::wstring();
 }
 
 //! The job-log read the editor sends once it holds a grant: the same argument
@@ -556,14 +551,14 @@ ControlIpcFrame RequestFrame(const ControlSenpRpcRequest& request, std::uint64_t
 
 std::optional<ControlSenpRpcResponse> ReadResponse(const ControlIpcFrameDispatchResult& result)
 {
-	if (result.responseFrames.size() != 1) return std::nullopt;
-	const auto& frame = result.responseFrames.front();
-	if (frame.header.kind != EControlIpcKind::SenpResponse) return std::nullopt;
-	const auto fields = DecodeControlIpcFields(frame.payload);
-	if (fields.outcome != EControlIpcFieldDecodeOutcome::Decoded || fields.fields.size() != 1) {
+	if (result.ResponseFrames().size() != 1) return std::nullopt;
+	const auto& frame = result.ResponseFrames().front();
+	if (frame.Header().Kind() != EControlIpcKind::SenpResponse) return std::nullopt;
+	const auto fields = DecodeControlIpcFields(frame.Payload());
+	if (fields.Outcome() != EControlIpcFieldDecodeOutcome::Decoded || fields.Fields().size() != 1) {
 		return std::nullopt;
 	}
-	return DecodeControlSenpRpcResponse(fields.fields.front().value);
+	return DecodeControlSenpRpcResponse(fields.Fields().front().Value());
 }
 
 EControlSenpRpcStatus Issue(IControlIpcSessionHandler& session, std::uint64_t requestId,
@@ -701,12 +696,12 @@ TEST(ControlSenpPackageSource, StartsOneServicePerProfileHomeAndRefusesUnusableP
 
 	const auto started = source.Refresh(kProfileHome);
 	ASSERT_TRUE(started.has_value());
-	EXPECT_EQ(kManagementRevision, started->revision);
+	EXPECT_EQ(kManagementRevision, started->Revision());
 	// Restarting would reload the built-in catalog and install default packages
 	// again, which a permission refresh may not cost.
 	const auto refreshed = source.Refresh(kProfileHome);
 	ASSERT_TRUE(refreshed.has_value());
-	EXPECT_EQ(kManagementRevision + 1, refreshed->revision);
+	EXPECT_EQ(kManagementRevision + 1, refreshed->Revision());
 	ASSERT_EQ(2U, log->size());
 	EXPECT_EQ(std::wstring(L"start:") + kProfileHome, (*log)[0]);
 	EXPECT_EQ(std::wstring(L"refresh:") + kProfileHome, (*log)[1]);
@@ -1070,24 +1065,28 @@ TEST(ControlSenpComposition, CloseIsIdempotentAndLeavesNoConnectionAbleToReachAG
 
 TEST(ControlSenpComposition, DestructionReleasesTheExecutorAndEveryConnectionLifecycle)
 {
-	Fakes fakes;
-	const auto toolUses = fakes.Tool().use_count();
-	const auto connectionUses = fakes.Connection().use_count();
+	std::optional<Fakes> fakes(std::in_place);
+	const std::weak_ptr<FakeToolPlatform> tool = fakes->Tool();
+	const std::weak_ptr<FakeConnectionPlatform> connection = fakes->Connection();
 	{
-		CControlSenpComposition composition(Options(), Registry(), fakes.Dependencies());
+		CControlSenpComposition composition(Options(), Registry(), fakes->Dependencies());
 		ASSERT_TRUE(composition.RequestRefresh(kProfile));
 		ASSERT_TRUE(composition.WaitForIdle(kIdleTimeoutMilliseconds));
 		// A connected profile means a connection lifecycle exists inside the
 		// composition, holding the platform it was adopted through.
 		ASSERT_EQ(gh::GhConnectionState::Connected, composition.ConnectionState(kProfile));
-		EXPECT_GT(fakes.Connection().use_count(), connectionUses);
+		// Drop the fixture's strong references after adoption. The composition
+		// must keep both platforms alive without help from the test.
+		fakes.reset();
+		EXPECT_FALSE(tool.expired());
+		EXPECT_FALSE(connection.expired());
 	}
 	// The executor owns the profile source, which owns the revocation sink the
 	// lifecycles report to, which reaches back to the executor. Held strongly
 	// that is a cycle, and destroying the composition would leak the executor's
 	// worker, the source and every lifecycle with its platform.
-	EXPECT_EQ(toolUses, fakes.Tool().use_count());
-	EXPECT_EQ(connectionUses, fakes.Connection().use_count());
+	EXPECT_TRUE(tool.expired());
+	EXPECT_TRUE(connection.expired());
 }
 
 TEST(ControlSenpComposition, AccountRevocationReachesARunningJobLogThroughTheBoundSink)

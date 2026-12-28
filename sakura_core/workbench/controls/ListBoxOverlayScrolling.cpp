@@ -5,13 +5,14 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 #include "workbench/controls/ListBoxOverlayScrolling.h"
 
 #include <algorithm>
 
 namespace workbench::controls {
 
-OverlayScrollbarModel ListBoxOverlayScrollbarModel(HWND list) noexcept
+OverlayScrollbarModel ListBoxOverlayScrollbarModel(cxx::WindowMessage::Handle list) noexcept
 {
 	if (list == nullptr) return {};
 	const int count = std::max(0,
@@ -27,7 +28,7 @@ OverlayScrollbarModel ListBoxOverlayScrollbarModel(HWND list) noexcept
 	return { .contentExtent = count, .viewportExtent = viewport, .offset = top };
 }
 
-void ScrollListBoxByWheel(HWND list, WPARAM wParam) noexcept
+void ScrollListBoxByWheel(cxx::WindowMessage::Handle list, cxx::WindowMessage::Word wParam) noexcept
 {
 	if (list == nullptr) return;
 	const int count = static_cast<int>(::SendMessageW(list, LB_GETCOUNT, 0, 0));
@@ -53,7 +54,7 @@ void ScrollListBoxByWheel(HWND list, WPARAM wParam) noexcept
 	const int top = static_cast<int>(::SendMessageW(list, LB_GETTOPINDEX, 0, 0));
 	const int next = std::clamp(top + rows, 0, std::max(0, count - 1));
 	if (next == top) return;
-	(void)::SendMessageW(list, LB_SETTOPINDEX, static_cast<WPARAM>(next), 0);
+	(void)::SendMessageW(list, LB_SETTOPINDEX, cxx::WindowMessage::ToWord(next), 0);
 }
 
 } // namespace workbench::controls

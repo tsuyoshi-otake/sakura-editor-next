@@ -5,8 +5,10 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "UriRustCandidate.h"
+#include <exception>
 
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace platform::uri::rust_candidate {
@@ -25,7 +27,7 @@ SakuraUriCandidateSpanV1 Span(std::wstring_view value) noexcept
 	return result;
 }
 
-SakuraUriCandidateBufferV1 Buffer(std::wstring& value) noexcept
+SakuraUriCandidateBufferV1 Buffer(std::span<wchar_t> value) noexcept
 {
 	SakuraUriCandidateBufferV1 result{};
 	result.struct_size = sizeof(result);
@@ -60,11 +62,11 @@ bool IsValidMeasure(const SakuraUriCandidateMeasureV1& measure) noexcept
 
 bool Resize(std::wstring& value, std::uint64_t length) noexcept
 {
-	if (length > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) return false;
+	if (length > value.max_size()) return false;
 	try {
 		value.resize(static_cast<std::size_t>(length));
 		return true;
-	} catch (...) {
+	} catch (const std::exception&) {
 		return false;
 	}
 }
@@ -87,12 +89,12 @@ bool ResizeBuffers(
 }
 
 SakuraUriCandidateBuffersV1 Buffers(
-	std::wstring& scheme,
-	std::wstring& authority,
-	std::wstring& path,
-	std::wstring& query,
-	std::wstring& fragment,
-	std::wstring& serialized) noexcept
+	std::span<wchar_t> scheme,
+	std::span<wchar_t> authority,
+	std::span<wchar_t> path,
+	std::span<wchar_t> query,
+	std::span<wchar_t> fragment,
+	std::span<wchar_t> serialized) noexcept
 {
 	SakuraUriCandidateBuffersV1 result{};
 	result.struct_size = sizeof(result);
@@ -124,19 +126,13 @@ Result MakeResult(
 		|| output.query_length != query.size()
 		|| output.fragment_length != fragment.size()
 		|| output.serialized_length != serialized.size()) {
-		return { std::nullopt, status == SakuraUriCandidateStatus::Ok
-			? SakuraUriCandidateStatus::InternalError : status };
+		return Result(status);
 	}
 
-	Value value;
-	value.scheme = std::move(scheme);
-	value.authority = std::move(authority);
-	value.path = std::move(path);
-	if (output.has_query != 0) value.query = std::move(query);
-	if (output.has_fragment != 0) value.fragment = std::move(fragment);
-	value.hasAuthority = output.has_authority != 0;
-	value.serialized = std::move(serialized);
-	return { std::move(value), SakuraUriCandidateStatus::Ok };
+	return { std::move(scheme), std::move(authority), std::move(path),
+		output.has_query != 0 ? std::optional{std::move(query)} : std::nullopt,
+		output.has_fragment != 0 ? std::optional{std::move(fragment)} : std::nullopt,
+		output.has_authority != 0, std::move(serialized) };
 }
 
 Result ParseImpl(std::wstring_view text) noexcept
@@ -144,8 +140,8 @@ Result ParseImpl(std::wstring_view text) noexcept
 	SakuraUriCandidateSpanV1 input = Span(text);
 	SakuraUriCandidateMeasureV1 measure = EmptyMeasure();
 	const auto measured = sakura_uri_candidate_parse_measure_v1(&input, &measure);
-	if (measured != SakuraUriCandidateStatus::Ok) return { std::nullopt, measured };
-	if (!IsValidMeasure(measure)) return { std::nullopt, SakuraUriCandidateStatus::InternalError };
+	if (measured != SakuraUriCandidateStatus::Ok) return Result(measured);
+	if (!IsValidMeasure(measure)) return Result(SakuraUriCandidateStatus::InternalError);
 
 	std::wstring scheme;
 	std::wstring authority;
@@ -154,7 +150,7 @@ Result ParseImpl(std::wstring_view text) noexcept
 	std::wstring fragment;
 	std::wstring serialized;
 	if (!ResizeBuffers(measure, scheme, authority, path, query, fragment, serialized)) {
-		return { std::nullopt, SakuraUriCandidateStatus::InternalError };
+		return Result(SakuraUriCandidateStatus::InternalError);
 	}
 	const auto buffers = Buffers(scheme, authority, path, query, fragment, serialized);
 	SakuraUriCandidateOutputV1 output = EmptyMeasure();
@@ -164,11 +160,11 @@ Result ParseImpl(std::wstring_view text) noexcept
 }
 
 Result FromComponentsImpl(
-	std::wstring scheme,
-	std::wstring authority,
-	std::wstring path,
-	std::optional<std::wstring> query,
-	std::optional<std::wstring> fragment,
+	std::wstring_view scheme,
+	std::wstring_view authority,
+	std::wstring_view path,
+	const std::optional<std::wstring>& query,
+	const std::optional<std::wstring>& fragment,
 	bool hasAuthority) noexcept
 {
 	SakuraUriCandidateComponentsV1 input{};
@@ -185,8 +181,8 @@ Result FromComponentsImpl(
 
 	SakuraUriCandidateMeasureV1 measure = EmptyMeasure();
 	const auto measured = sakura_uri_candidate_from_components_measure_v1(&input, &measure);
-	if (measured != SakuraUriCandidateStatus::Ok) return { std::nullopt, measured };
-	if (!IsValidMeasure(measure)) return { std::nullopt, SakuraUriCandidateStatus::InternalError };
+	if (measured != SakuraUriCandidateStatus::Ok) return Result(measured);
+	if (!IsValidMeasure(measure)) return Result(SakuraUriCandidateStatus::InternalError);
 
 	std::wstring outputScheme;
 	std::wstring outputAuthority;
@@ -195,7 +191,7 @@ Result FromComponentsImpl(
 	std::wstring outputFragment;
 	std::wstring serialized;
 	if (!ResizeBuffers(measure, outputScheme, outputAuthority, outputPath, outputQuery, outputFragment, serialized)) {
-		return { std::nullopt, SakuraUriCandidateStatus::InternalError };
+		return Result(SakuraUriCandidateStatus::InternalError);
 	}
 	const auto buffers = Buffers(outputScheme, outputAuthority, outputPath, outputQuery, outputFragment, serialized);
 	SakuraUriCandidateOutputV1 output = EmptyMeasure();
@@ -212,29 +208,28 @@ Result Parse(std::wstring_view text) noexcept
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 	try {
 		return ParseImpl(text);
-	} catch (...) {
-		return { std::nullopt, SakuraUriCandidateStatus::InternalError };
+	} catch (const std::exception&) {
+		return Result(SakuraUriCandidateStatus::InternalError);
 	}
 #else
 	(void)text;
-	return { std::nullopt, SakuraUriCandidateStatus::Unsupported };
+	return Result(SakuraUriCandidateStatus::Unsupported);
 #endif
 }
 
 Result FromComponents(
-	std::wstring scheme,
-	std::wstring authority,
-	std::wstring path,
-	std::optional<std::wstring> query,
-	std::optional<std::wstring> fragment,
+	std::wstring_view scheme,
+	std::wstring_view authority,
+	std::wstring_view path,
+	const std::optional<std::wstring>& query,
+	const std::optional<std::wstring>& fragment,
 	bool hasAuthority) noexcept
 {
 #if defined(SAKURA_UTF16_RUST_CANDIDATE)
 	try {
-		return FromComponentsImpl(std::move(scheme), std::move(authority), std::move(path),
-			std::move(query), std::move(fragment), hasAuthority);
-	} catch (...) {
-		return { std::nullopt, SakuraUriCandidateStatus::InternalError };
+		return FromComponentsImpl(scheme, authority, path, query, fragment, hasAuthority);
+	} catch (const std::exception&) {
+		return Result(SakuraUriCandidateStatus::InternalError);
 	}
 #else
 	(void)scheme;
@@ -243,7 +238,7 @@ Result FromComponents(
 	(void)query;
 	(void)fragment;
 	(void)hasAuthority;
-	return { std::nullopt, SakuraUriCandidateStatus::Unsupported };
+	return Result(SakuraUriCandidateStatus::Unsupported);
 #endif
 }
 

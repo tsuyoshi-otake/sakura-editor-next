@@ -2,7 +2,9 @@
 #include "pch.h"
 #include "terminal/model/TerminalModel.h"
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <unordered_set>
 
 namespace {
@@ -10,7 +12,7 @@ namespace {
 std::wstring RowText( const terminal::TerminalRow& row )
 {
 	std::wstring result;
-	for( const auto& cell : row.cells ) if( !cell.continuation ) result.append(cell.Text());
+	for( const auto& cell : row.StoredCells() ) if( !cell.continuation ) result.append(cell.Text());
 	return result;
 }
 
@@ -32,9 +34,9 @@ TEST(TerminalModel, StoresWideAndCombiningGraphemesWithoutPerCellHeapStorage)
 	model.Print(U'e');
 	model.Print(U'\u0301');
 	EXPECT_EQ(3u, model.CursorColumn());
-	EXPECT_EQ(2u, model.Rows()[0].cells[0].width);
-	EXPECT_TRUE(model.Rows()[0].cells[1].continuation);
-	EXPECT_EQ(L"e\u0301", model.Rows()[0].cells[2].Text());
+	EXPECT_EQ(2u, model.Rows()[0].StoredCells()[0].width);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[1].continuation);
+	EXPECT_EQ(L"e\u0301", model.Rows()[0].StoredCells()[2].Text());
 }
 
 TEST(TerminalModel, PrintsBoxBlockAndShadeCharactersAsNarrowCells)
@@ -47,8 +49,8 @@ TEST(TerminalModel, PrintsBoxBlockAndShadeCharactersAsNarrowCells)
 	}
 
 	for( std::size_t column = 0; column < 3; ++column ) {
-		EXPECT_EQ(1u, model.Rows()[0].cells[column].width);
-		EXPECT_FALSE(model.Rows()[0].cells[column].continuation);
+		EXPECT_EQ(1u, model.Rows()[0].StoredCells()[column].width);
+		EXPECT_FALSE(model.Rows()[0].StoredCells()[column].continuation);
 	}
 }
 
@@ -64,13 +66,13 @@ TEST(TerminalModel, OverwritingWideLeadWithNarrowClearsItsContinuation)
 	model.Print(U'x');
 
 	EXPECT_EQ(1u, model.CursorColumn());
-	EXPECT_EQ(L"x", model.Rows()[0].cells[0].Text());
-	EXPECT_EQ(1u, model.Rows()[0].cells[0].width);
-	EXPECT_FALSE(model.Rows()[0].cells[0].continuation);
-	EXPECT_TRUE(model.Rows()[0].cells[1].Text().empty());
-	EXPECT_FALSE(model.Rows()[0].cells[1].continuation);
-	EXPECT_EQ(narrowForeground, model.Rows()[0].AttributesAt(0).foreground);
-	EXPECT_EQ(wideForeground, model.Rows()[0].AttributesAt(1).foreground);
+	EXPECT_EQ(L"x", model.Rows()[0].StoredCells()[0].Text());
+	EXPECT_EQ(1u, model.Rows()[0].StoredCells()[0].width);
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[0].continuation);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[1].Text().empty());
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[1].continuation);
+	EXPECT_EQ(narrowForeground, model.Rows()[0].AttributesAt(0).Foreground());
+	EXPECT_EQ(wideForeground, model.Rows()[0].AttributesAt(1).Foreground());
 }
 
 TEST(TerminalModel, OverwritingWideContinuationClearsItsLead)
@@ -85,14 +87,14 @@ TEST(TerminalModel, OverwritingWideContinuationClearsItsLead)
 	model.Print(U'x');
 
 	EXPECT_EQ(2u, model.CursorColumn());
-	EXPECT_TRUE(model.Rows()[0].cells[0].Text().empty());
-	EXPECT_EQ(1u, model.Rows()[0].cells[0].width);
-	EXPECT_FALSE(model.Rows()[0].cells[0].continuation);
-	EXPECT_EQ(L"x", model.Rows()[0].cells[1].Text());
-	EXPECT_EQ(1u, model.Rows()[0].cells[1].width);
-	EXPECT_FALSE(model.Rows()[0].cells[1].continuation);
-	EXPECT_EQ(wideForeground, model.Rows()[0].AttributesAt(0).foreground);
-	EXPECT_EQ(narrowForeground, model.Rows()[0].AttributesAt(1).foreground);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[0].Text().empty());
+	EXPECT_EQ(1u, model.Rows()[0].StoredCells()[0].width);
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[0].continuation);
+	EXPECT_EQ(L"x", model.Rows()[0].StoredCells()[1].Text());
+	EXPECT_EQ(1u, model.Rows()[0].StoredCells()[1].width);
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[1].continuation);
+	EXPECT_EQ(wideForeground, model.Rows()[0].AttributesAt(0).Foreground());
+	EXPECT_EQ(narrowForeground, model.Rows()[0].AttributesAt(1).Foreground());
 }
 
 TEST(TerminalModel, WideOverwriteClearsTheDisplacedRightHalfBeforeReflow)
@@ -104,7 +106,7 @@ TEST(TerminalModel, WideOverwriteClearsTheDisplacedRightHalfBeforeReflow)
 
 	for( const auto columns : { 12u, 16u } ) {
 		if( columns != model.Columns() ) model.Resize(columns, 2);
-		const auto& cells = model.Rows()[0].cells;
+		const auto& cells = model.Rows()[0].StoredCells();
 		EXPECT_EQ(L"\u672C", cells[0].Text());
 		EXPECT_TRUE(cells[1].continuation);
 		EXPECT_FALSE(cells[2].continuation);
@@ -120,7 +122,7 @@ TEST(TerminalModel, SameSizeNotificationPreservesPendingAutowrap)
 	model.Resize(4, 2);
 	model.Print(U'E');
 	EXPECT_EQ(L"ABCD", RowText(model.Rows()[0]));
-	EXPECT_TRUE(model.Rows()[0].wrapped);
+	EXPECT_TRUE(model.Rows()[0].Wrapped());
 	EXPECT_EQ(L"E", RowText(model.Rows()[1]));
 }
 
@@ -131,8 +133,8 @@ TEST(TerminalModel, KeepsCommonEmojiZwjSequenceInOneWideCell)
 	model.Print(U'\u200D');
 	model.Print(U'\U0001F4BB');
 	EXPECT_EQ(2u, model.CursorColumn());
-	EXPECT_EQ(5u, model.Rows()[0].cells[0].length);
-	EXPECT_TRUE(model.Rows()[0].cells[1].continuation);
+	EXPECT_EQ(5u, model.Rows()[0].StoredCells()[0].length);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[1].continuation);
 }
 
 TEST(TerminalModel, KeepsFlagAndSkinToneSequencesInSingleWideCells)
@@ -143,10 +145,10 @@ TEST(TerminalModel, KeepsFlagAndSkinToneSequencesInSingleWideCells)
 	model.Print(U'\U0001F44D');
 	model.Print(U'\U0001F3FD');
 	EXPECT_EQ(4u, model.CursorColumn());
-	EXPECT_EQ(4u, model.Rows()[0].cells[0].length);
-	EXPECT_EQ(4u, model.Rows()[0].cells[2].length);
-	EXPECT_TRUE(model.Rows()[0].cells[1].continuation);
-	EXPECT_TRUE(model.Rows()[0].cells[3].continuation);
+	EXPECT_EQ(4u, model.Rows()[0].StoredCells()[0].length);
+	EXPECT_EQ(4u, model.Rows()[0].StoredCells()[2].length);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[1].continuation);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[3].continuation);
 }
 
 TEST(TerminalModel, EmojiVariationSelectorCanGrowPreviousCellWidth)
@@ -159,11 +161,11 @@ TEST(TerminalModel, EmojiVariationSelectorCanGrowPreviousCellWidth)
 	model.Print(U'\u2764');
 	model.Print(U'\uFE0F');
 	EXPECT_EQ(2u, model.CursorColumn());
-	EXPECT_EQ(2u, model.Rows()[0].cells[0].length);
-	EXPECT_EQ(2u, model.Rows()[0].cells[0].width);
-	EXPECT_TRUE(model.Rows()[0].cells[1].continuation);
-	EXPECT_FALSE(model.Rows()[0].cells[2].continuation);
-	EXPECT_EQ(L"Z", model.Rows()[0].cells[3].Text());
+	EXPECT_EQ(2u, model.Rows()[0].StoredCells()[0].length);
+	EXPECT_EQ(2u, model.Rows()[0].StoredCells()[0].width);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[1].continuation);
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[2].continuation);
+	EXPECT_EQ(L"Z", model.Rows()[0].StoredCells()[3].Text());
 }
 
 TEST(TerminalModel, DoesNotAllocateCellsForUnattachedZeroWidthCodepoints)
@@ -172,18 +174,18 @@ TEST(TerminalModel, DoesNotAllocateCellsForUnattachedZeroWidthCodepoints)
 	model.Print(U'A');
 	model.Print(U'\u05B0'); // Hebrew point sheva extends the preceding base.
 	EXPECT_EQ(1u, model.CursorColumn());
-	EXPECT_EQ(L"A\u05B0", model.Rows()[0].cells[0].Text());
+	EXPECT_EQ(L"A\u05B0", model.Rows()[0].StoredCells()[0].Text());
 
 	// These format characters are independently measured as zero-width and do
 	// not extend the preceding grapheme. They must not create blank cells.
 	model.Print(U'\u200B');
 	model.Print(U'\u2060');
 	EXPECT_EQ(1u, model.CursorColumn());
-	EXPECT_TRUE(model.Rows()[0].cells[1].Text().empty());
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[1].Text().empty());
 
 	model.Print(U'B');
 	EXPECT_EQ(2u, model.CursorColumn());
-	EXPECT_EQ(L"B", model.Rows()[0].cells[1].Text());
+	EXPECT_EQ(L"B", model.Rows()[0].StoredCells()[1].Text());
 }
 
 TEST(TerminalModel, CapsScrollbackAndStopsGrowingAtConfiguredLimit)
@@ -277,8 +279,12 @@ TEST(TerminalModel, FullScreenScrollMovesRowsToScrollbackAndReusesBoundedRowBuff
 	EXPECT_EQ(L"d", RowText(model.Scrollback()[1]));
 
 	std::unordered_set<const terminal::TerminalCell*> cellBuffers;
-	for( const auto& row : model.Rows() ) cellBuffers.insert(row.cells.data());
-	for( const auto& row : model.Scrollback() ) cellBuffers.insert(row.cells.data());
+	const auto rememberBuffers = [&cellBuffers](const auto& rows) {
+		std::transform(rows.begin(), rows.end(), std::inserter(cellBuffers, cellBuffers.end()),
+			[](const auto& row) { return row.StoredCells().data(); });
+	};
+	rememberBuffers(model.Rows());
+	rememberBuffers(model.Scrollback());
 	for( const auto character : { U'e', U'f', U'g', U'h' } ) {
 		model.Print(character);
 		model.ExecuteControl(L'\r');
@@ -286,8 +292,8 @@ TEST(TerminalModel, FullScreenScrollMovesRowsToScrollbackAndReusesBoundedRowBuff
 	}
 	EXPECT_EQ(L"g", RowText(model.Scrollback()[0]));
 	EXPECT_EQ(L"h", RowText(model.Scrollback()[1]));
-	for( const auto& row : model.Rows() ) EXPECT_TRUE(cellBuffers.contains(row.cells.data()));
-	for( const auto& row : model.Scrollback() ) EXPECT_TRUE(cellBuffers.contains(row.cells.data()));
+	for( const auto& row : model.Rows() ) EXPECT_TRUE(cellBuffers.contains(row.StoredCells().data()));
+	for( const auto& row : model.Scrollback() ) EXPECT_TRUE(cellBuffers.contains(row.StoredCells().data()));
 }
 
 TEST(TerminalModel, PartialScrollRegionRotatesOnlyItsRowsAndKeepsOuterRows)
@@ -334,8 +340,8 @@ TEST(TerminalModel, AlternateScreenRestoresMainRenditionAndSavedCursorState)
 	model.SaveCursor();
 
 	model.SetAlternateScreen(false);
-	EXPECT_EQ(terminal::TerminalColor::Indexed(2), model.CurrentAttributes().foreground);
-	EXPECT_EQ(terminal::TerminalColor::Indexed(4), model.CurrentAttributes().background);
+	EXPECT_EQ(terminal::TerminalColor::Indexed(2), model.CurrentAttributes().Foreground());
+	EXPECT_EQ(terminal::TerminalColor::Indexed(4), model.CurrentAttributes().Background());
 	model.SetCursorPosition(0, 0);
 	model.RestoreCursor();
 	EXPECT_EQ(3u, model.CursorColumn());
@@ -352,12 +358,12 @@ TEST(TerminalModel, ResizesSavedMainScreenWhileAlternateScreenIsActive)
 
 	ASSERT_EQ(4u, model.Rows().size());
 	for( const auto& row : model.Rows() ) {
-		EXPECT_EQ(12u, row.cells.size());
-		EXPECT_EQ(12u, row.cellAttributes.size());
+		EXPECT_EQ(12u, row.StoredCells().size());
+		EXPECT_EQ(12u, row.DenseAttributes().size());
 	}
 	model.SetCursorPosition(11, 3);
 	model.Print(U'Z');
-	EXPECT_EQ(L"Z", model.Rows()[3].cells[11].Text());
+	EXPECT_EQ(L"Z", model.Rows()[3].StoredCells()[11].Text());
 }
 
 TEST(TerminalModel, ResizeShrinkingRepairsWideCellsOnActiveAndSavedMainScreens)
@@ -370,14 +376,14 @@ TEST(TerminalModel, ResizeShrinkingRepairsWideCellsOnActiveAndSavedMainScreens)
 	model.Print(U'\u65E5');
 	model.Resize(3, 1);
 
-	ASSERT_EQ(3u, model.Rows()[0].cells.size());
-	EXPECT_TRUE(model.Rows()[0].cells[2].Text().empty());
-	EXPECT_EQ(1u, model.Rows()[0].cells[2].width);
-	EXPECT_FALSE(model.Rows()[0].cells[2].continuation);
+	ASSERT_EQ(3u, model.Rows()[0].StoredCells().size());
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[2].Text().empty());
+	EXPECT_EQ(1u, model.Rows()[0].StoredCells()[2].width);
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[2].continuation);
 	model.SetAlternateScreen(false);
-	EXPECT_TRUE(model.Rows()[0].cells[2].Text().empty());
-	EXPECT_EQ(1u, model.Rows()[0].cells[2].width);
-	EXPECT_FALSE(model.Rows()[0].cells[2].continuation);
+	EXPECT_TRUE(model.Rows()[0].StoredCells()[2].Text().empty());
+	EXPECT_EQ(1u, model.Rows()[0].StoredCells()[2].width);
+	EXPECT_FALSE(model.Rows()[0].StoredCells()[2].continuation);
 }
 
 // The shrink tests below follow xterm.js Buffer.resize (#374): rows below the
@@ -534,12 +540,12 @@ TEST(TerminalModel, EraseAndScrollBlanksUseCurrentBackgroundRendition)
 	model.Print(U'X');
 	model.EraseLine(2);
 	for( std::size_t column = 0; column < model.Columns(); ++column ) {
-		EXPECT_EQ(background, model.Rows()[0].AttributesAt(column).background);
+		EXPECT_EQ(background, model.Rows()[0].AttributesAt(column).Background());
 	}
 	model.SetScrollRegion(0, 1);
 	model.ScrollUp(1);
 	for( std::size_t column = 0; column < model.Columns(); ++column ) {
-		EXPECT_EQ(background, model.Rows()[1].AttributesAt(column).background);
+		EXPECT_EQ(background, model.Rows()[1].AttributesAt(column).Background());
 	}
 }
 
@@ -563,10 +569,10 @@ TEST(TerminalModel, KeepsAttributesAsContiguousRuns)
 	model.Print(U'b');
 	model.ResetAttributes();
 	model.Print(U'c');
-	ASSERT_EQ(2u, model.Rows()[0].attributeRuns.size());
-	EXPECT_EQ(2u, model.Rows()[0].attributeRuns[0].length);
-	EXPECT_EQ(terminal::TerminalColor::Indexed(1), model.Rows()[0].AttributesAt(0).foreground);
-	EXPECT_EQ(terminal::TerminalColorKind::Default, model.Rows()[0].AttributesAt(2).foreground.kind);
+	ASSERT_EQ(2u, model.Rows()[0].AttributeRuns().size());
+	EXPECT_EQ(2u, model.Rows()[0].AttributeRuns()[0].Length());
+	EXPECT_EQ(terminal::TerminalColor::Indexed(1), model.Rows()[0].AttributesAt(0).Foreground());
+	EXPECT_EQ(terminal::TerminalColorKind::Default, model.Rows()[0].AttributesAt(2).Foreground().kind);
 }
 
 TEST(TerminalModel, AlternatingAttributesRemainContiguousRunsWithConstantTimeCellLookup)
@@ -579,13 +585,13 @@ TEST(TerminalModel, AlternatingAttributesRemainContiguousRunsWithConstantTimeCel
 	}
 
 	const auto& row = model.Rows()[0];
-	ASSERT_EQ(columns, row.attributeRuns.size());
-	ASSERT_EQ(columns, row.cellAttributes.size());
+	ASSERT_EQ(columns, row.AttributeRuns().size());
+	ASSERT_EQ(columns, row.DenseAttributes().size());
 	for( std::size_t column = 0; column < columns; ++column ) {
-		EXPECT_EQ(column, row.attributeRuns[column].start);
-		EXPECT_EQ(1u, row.attributeRuns[column].length);
+		EXPECT_EQ(column, row.AttributeRuns()[column].Start());
+		EXPECT_EQ(1u, row.AttributeRuns()[column].Length());
 		EXPECT_EQ(terminal::TerminalColor::Indexed(static_cast<std::uint8_t>(column % 2 == 0 ? 1 : 2)),
-			row.AttributesAt(column).foreground);
+			row.AttributesAt(column).Foreground());
 	}
 }
 
@@ -604,14 +610,14 @@ TEST(TerminalModel, CapsFiveThousandRowsOfOneHundredTwentyColumnAttributeStorage
 	EXPECT_EQ(scrollbackLines, model.ScrollbackLimit());
 	for( const auto& row : model.Scrollback() ) {
 		EXPECT_EQ(columns, row.Columns());
-		EXPECT_EQ(1u, row.cells.size());
-		EXPECT_LT(row.cells.capacity(), columns);
-		EXPECT_EQ(0u, row.cellAttributes.capacity());
+		EXPECT_EQ(1u, row.StoredCells().size());
+		EXPECT_LT(row.StoredCells().capacity(), columns);
+		EXPECT_EQ(0u, row.DenseAttributes().capacity());
 		EXPECT_EQ(L"x", row.CellAt(0).Text());
 		EXPECT_TRUE(row.CellAt(columns - 1).Text().empty());
 		EXPECT_EQ(terminal::TerminalAttributes{}, row.AttributesAt(columns - 1));
-		EXPECT_EQ(1u, row.attributeRuns.size());
-		EXPECT_EQ(columns, row.attributeRuns.front().length);
+		EXPECT_EQ(1u, row.AttributeRuns().size());
+		EXPECT_EQ(columns, row.AttributeRuns().front().Length());
 	}
 
 	// Reuse a history slot. A written space and a wide continuation are
@@ -623,15 +629,15 @@ TEST(TerminalModel, CapsFiveThousandRowsOfOneHundredTwentyColumnAttributeStorage
 	model.ExecuteControl(L'\r');
 	model.ExecuteControl(L'\n');
 	const auto& newest = model.Scrollback()[scrollbackLines - 1];
-	ASSERT_EQ(3u, newest.cells.size());
+	ASSERT_EQ(3u, newest.StoredCells().size());
 	EXPECT_EQ(L" ", newest.CellAt(0).Text());
 	EXPECT_EQ(2u, newest.CellAt(1).width);
 	EXPECT_TRUE(newest.CellAt(2).continuation);
 	EXPECT_EQ(terminal::TerminalAttributes{}, newest.AttributesAt(2));
-	EXPECT_EQ(4u, newest.AttributesAt(3).background.value);
-	EXPECT_EQ(4u, newest.AttributesAt(columns - 1).background.value);
+	EXPECT_EQ(4u, newest.AttributesAt(3).Background().value);
+	EXPECT_EQ(4u, newest.AttributesAt(columns - 1).Background().value);
 	EXPECT_EQ(terminal::TerminalAttributes{}, newest.AttributesAt(columns));
-	EXPECT_EQ(columns, model.Rows()[0].cellAttributes.size());
+	EXPECT_EQ(columns, model.Rows()[0].DenseAttributes().size());
 }
 
 TEST(TerminalModel, RecyclesAlternatingLinesButReleasesOldCellAndColorBursts)
@@ -648,17 +654,17 @@ TEST(TerminalModel, RecyclesAlternatingLinesButReleasesOldCellAndColorBursts)
 	};
 	write(120);
 	const auto& slot = model.Scrollback()[0];
-	const auto cells = slot.cells.data();
-	const auto runs = slot.attributeRuns.data();
+	const auto cells = slot.StoredCells().data();
+	const auto runs = slot.AttributeRuns().data();
 	write(24);
 	write(120);
-	EXPECT_EQ(cells, slot.cells.data());
-	EXPECT_EQ(runs, slot.attributeRuns.data());
-	EXPECT_EQ(7u, slot.AttributesAt(119).foreground.value);
+	EXPECT_EQ(cells, slot.StoredCells().data());
+	EXPECT_EQ(runs, slot.AttributeRuns().data());
+	EXPECT_EQ(7u, slot.AttributesAt(119).Foreground().value);
 	write(24);
 	write(24);
-	EXPECT_LT(slot.cells.capacity(), 120u);
-	EXPECT_LT(slot.attributeRuns.capacity(), 120u);
+	EXPECT_LT(slot.StoredCells().capacity(), 120u);
+	EXPECT_LT(slot.AttributeRuns().capacity(), 120u);
 	EXPECT_EQ(120u, slot.Columns());
 	EXPECT_EQ(L"x", slot.CellAt(23).Text());
 	EXPECT_TRUE(slot.CellAt(24).Text().empty());
@@ -684,9 +690,9 @@ TEST(TerminalModel, ProcessesOneMillionScrollbackLinesWithBoundedResizeStorage)
 	ASSERT_EQ(terminal::TerminalModel::kMaxScrollbackLines, model.ScrollbackLimit());
 	for( const auto& row : model.Scrollback() ) {
 		EXPECT_EQ(columns, row.Columns());
-		EXPECT_EQ(1u, row.cells.size());
-		EXPECT_EQ(0u, row.cellAttributes.capacity());
-		EXPECT_EQ(1u, row.attributeRuns.size());
+		EXPECT_EQ(1u, row.StoredCells().size());
+		EXPECT_EQ(0u, row.DenseAttributes().capacity());
+		EXPECT_EQ(1u, row.AttributeRuns().size());
 	}
 
 	// A terminal resize must update retained history as well as the visible
@@ -695,15 +701,15 @@ TEST(TerminalModel, ProcessesOneMillionScrollbackLinesWithBoundedResizeStorage)
 	model.Resize(16, 6);
 	for( const auto& row : model.Scrollback() ) {
 		EXPECT_EQ(16u, row.Columns());
-		EXPECT_LE(row.cells.size(), 1u);
-		EXPECT_EQ(0u, row.cellAttributes.capacity());
+		EXPECT_LE(row.StoredCells().size(), 1u);
+		EXPECT_EQ(0u, row.DenseAttributes().capacity());
 	}
 	model.Resize(4, 2);
 	EXPECT_LE(model.ScrollbackSize(), terminal::TerminalModel::kMaxScrollbackLines);
 	for( const auto& row : model.Scrollback() ) {
 		EXPECT_EQ(4u, row.Columns());
-		EXPECT_LE(row.cells.size(), 1u);
-		EXPECT_EQ(0u, row.cellAttributes.capacity());
+		EXPECT_LE(row.StoredCells().size(), 1u);
+		EXPECT_EQ(0u, row.DenseAttributes().capacity());
 	}
 }
 

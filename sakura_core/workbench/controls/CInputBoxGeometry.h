@@ -21,7 +21,7 @@
 */
 #pragma once
 
-#include <Windows.h>
+#include "cxx/WindowMessage.hpp"
 
 #include <algorithm>
 
@@ -67,9 +67,9 @@ namespace workbench::controls {
 	@brief Measures one text line of `font` in `owner`'s device context.
 
 	Returns `TEXTMETRICW::tmHeight`, or zero when the measurement is unavailable
-	(no window, no DC). Callers cache the result per DPI; a zero result means
+	(no window, no DC or unusable requested font). Callers cache the result per DPI; a zero result means
 	"not measured yet" and must select a fallback rather than being stored.
 */
-[[nodiscard]] int MeasureTextLineHeight(HWND owner, HFONT font) noexcept;
+[[nodiscard]] int MeasureTextLineHeight(cxx::WindowMessage::Handle owner, HFONT font) noexcept;
 
 } // namespace workbench::controls

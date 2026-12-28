@@ -39,7 +39,7 @@ public:
 
 public:
 	CFileLoad();
-	CFileLoad( const SEncodingConfig& encode );
+	explicit CFileLoad( const SEncodingConfig& encode );
 	~CFileLoad( void );
 
 	void Prepare( const CFileLoad& other, size_t nOffsetBegin, size_t nOffsetEnd );

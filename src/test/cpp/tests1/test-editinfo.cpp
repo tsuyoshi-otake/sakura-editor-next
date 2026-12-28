@@ -5,7 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
-#include <tchar.h>
+#include <string>
 #include <Windows.h>
 
 #include "basis/EditInfo.h"
@@ -19,23 +19,23 @@
  */
 bool operator == (const EditInfo& lhs, const EditInfo& rhs) noexcept {
 	if (&lhs == &rhs) return true;
-	return 0 == wcsncmp(lhs.m_szPath, rhs.m_szPath, int(std::size(lhs.m_szPath)))
-		&& lhs.m_nCharCode == rhs.m_nCharCode
-		&& lhs.m_bBom == rhs.m_bBom
-		&& 0 == wcsncmp(lhs.m_szDocType, rhs.m_szDocType, int(std::size(lhs.m_szDocType)))
-		&& lhs.m_nTypeId == rhs.m_nTypeId
-		&& lhs.m_nViewTopLine == rhs.m_nViewTopLine
-		&& lhs.m_nViewLeftCol == rhs.m_nViewLeftCol
-		&& lhs.m_ptCursor == rhs.m_ptCursor
-		&& lhs.m_bIsModified == rhs.m_bIsModified
-		&& lhs.m_bIsGrep == rhs.m_bIsGrep
-		&& 0 == wcsncmp(lhs.m_szGrepKey, rhs.m_szGrepKey, int(std::size(lhs.m_szGrepKey)))
-		&& lhs.m_bIsDebug == rhs.m_bIsDebug
-		&& 0 == wcsncmp(lhs.m_szMarkLines, rhs.m_szMarkLines, int(std::size(lhs.m_szMarkLines)))
-		&& lhs.m_nWindowSizeX == rhs.m_nWindowSizeX
-		&& lhs.m_nWindowSizeY == rhs.m_nWindowSizeY
-		&& lhs.m_nWindowOriginX == rhs.m_nWindowOriginX
-		&& lhs.m_nWindowOriginY == rhs.m_nWindowOriginY;
+	return 0 == wcscmp(lhs.Path(), rhs.Path())
+		&& lhs.Encoding() == rhs.Encoding()
+		&& lhs.HasBom() == rhs.HasBom()
+		&& 0 == wcscmp(lhs.DocType(), rhs.DocType())
+		&& lhs.TypeId() == rhs.TypeId()
+		&& lhs.ViewOrigin().y == rhs.ViewOrigin().y
+		&& lhs.ViewOrigin().x == rhs.ViewOrigin().x
+		&& lhs.Caret() == rhs.Caret()
+		&& lhs.IsModified() == rhs.IsModified()
+		&& lhs.IsGrep() == rhs.IsGrep()
+		&& 0 == wcscmp(lhs.GrepKey(), rhs.GrepKey())
+		&& lhs.IsDebug() == rhs.IsDebug()
+		&& 0 == wcscmp(lhs.Bookmarks(), rhs.Bookmarks())
+		&& lhs.WindowSize().cx == rhs.WindowSize().cx
+		&& lhs.WindowSize().cy == rhs.WindowSize().cy
+		&& lhs.WindowOrigin().x == rhs.WindowOrigin().x
+		&& lhs.WindowOrigin().y == rhs.WindowOrigin().y;
 }
 
 /*!
@@ -80,73 +80,56 @@ TEST(EditInfo, operatorNotEqual)
 {
 	EditInfo value, other;
 
-	wcscpy_s(value.m_szPath, L"test");
-	ASSERT_NE(value, other);
-	value.m_szPath[0] = 0;
-	
-	value.m_nCharCode = CODE_JIS;
-	ASSERT_NE(value, other);
-	value.m_nCharCode = other.m_nCharCode;
+	const auto expectChange = [&] {
+		EXPECT_NE(value, other);
+		value = other;
+	};
+	ASSERT_TRUE(value.TrySetPath(L"test"));
+	expectChange();
+	value.SetEncoding(CODE_JIS, other.HasBom());
+	expectChange();
+	value.SetEncoding(other.Encoding(), !other.HasBom());
+	expectChange();
+	value.SetDocType(L"test");
+	expectChange();
+	value.SetTypeId(1234);
+	expectChange();
+	value.SetViewOrigin({ CLayoutInt(1234), other.ViewOrigin().y });
+	expectChange();
+	value.SetViewOrigin({ other.ViewOrigin().x, CLayoutInt(1234) });
+	expectChange();
+	value.SetCaret({ 1234, 5678 });
+	expectChange();
+	value.SetModified(!other.IsModified());
+	expectChange();
+	value.SetWindowMode(!other.IsGrep(), other.GrepKey(), other.IsDebug());
+	expectChange();
+	value.SetWindowMode(other.IsGrep(), L"test", other.IsDebug());
+	expectChange();
+	value.SetWindowMode(other.IsGrep(), other.GrepKey(), !other.IsDebug());
+	expectChange();
+	value.SetBookmarks(L"test");
+	expectChange();
+	value.SetWindowSize({ 1234, other.WindowSize().cy });
+	expectChange();
+	value.SetWindowSize({ other.WindowSize().cx, 1234 });
+	expectChange();
+	value.SetWindowOrigin({ 1234, other.WindowOrigin().y });
+	expectChange();
+	value.SetWindowOrigin({ other.WindowOrigin().x, 1234 });
+	expectChange();
+}
 
-	value.m_bBom = !other.m_bBom;
-	ASSERT_NE(value, other);
-	value.m_bBom = other.m_bBom;
-
-	wcscpy_s(value.m_szDocType, L"test");
-	ASSERT_NE(value, other);
-	value.m_szDocType[0] = 0;
-
-	value.m_nTypeId = 1234;
-	ASSERT_NE(value, other);
-	value.m_nTypeId = other.m_nTypeId;
-
-	value.m_nViewTopLine = 1234;
-	ASSERT_NE(value, other);
-	value.m_nViewTopLine = other.m_nViewTopLine;
-
-	value.m_nViewLeftCol = 1234;
-	ASSERT_NE(value, other);
-	value.m_nViewLeftCol = other.m_nViewLeftCol;
-
-	value.m_ptCursor = CLogicPoint(1234, 5678);
-	ASSERT_NE(value, other);
-	value.m_ptCursor = other.m_ptCursor;
-
-	value.m_bIsModified = !other.m_bIsModified;
-	ASSERT_NE(value, other);
-	value.m_bIsModified = other.m_bIsModified;
-
-	value.m_bIsGrep = !other.m_bIsGrep;
-	ASSERT_NE(value, other);
-	value.m_bIsGrep = other.m_bIsGrep;
-
-	wcscpy_s(value.m_szGrepKey, L"test");
-	ASSERT_NE(value, other);
-	value.m_szGrepKey[0] = 0;
-
-	value.m_bIsDebug = !other.m_bIsDebug;
-	ASSERT_NE(value, other);
-	value.m_bIsDebug = other.m_bIsDebug;
-
-	wcscpy_s(value.m_szMarkLines, L"test");
-	ASSERT_NE(value, other);
-	value.m_szMarkLines[0] = 0;
-
-	value.m_nWindowSizeX = 1234;
-	ASSERT_NE(value, other);
-	value.m_nWindowSizeX = other.m_nWindowSizeX;
-
-	value.m_nWindowSizeY = 1234;
-	ASSERT_NE(value, other);
-	value.m_nWindowSizeY = other.m_nWindowSizeY;
-
-	value.m_nWindowOriginX = 1234;
-	ASSERT_NE(value, other);
-	value.m_nWindowOriginX = other.m_nWindowOriginX;
-
-	value.m_nWindowOriginY = 1234;
-	ASSERT_NE(value, other);
-	value.m_nWindowOriginY = other.m_nWindowOriginY;
+TEST(EditInfo, PathRejectsTruncationAndRetainsLastRepresentableValue)
+{
+	EditInfo value;
+	const std::wstring maximum(EditInfo::PathCapacity - 1, L'x');
+	ASSERT_TRUE(value.TrySetPath(maximum));
+	EXPECT_FALSE(value.TrySetPath(maximum + L"x"));
+	EXPECT_FALSE(value.TrySetPath(std::wstring_view(L"ab\0cd", 5)));
+	EXPECT_EQ(maximum, value.Path());
+	ASSERT_TRUE(value.TrySetPath(std::wstring_view(value.Path()).substr(1)));
+	EXPECT_EQ(maximum.substr(1), value.Path());
 }
 
 /*!
@@ -162,7 +145,7 @@ TEST(EditInfo, operatorEqualAndNotEqual)
 	EXPECT_FALSE(v1 != v2);
 
 	// 初期値と値を変えた値の比較(不一致になる)
-	v2.m_nWindowOriginY = 1234;
+	v2.SetWindowOrigin({ v2.WindowOrigin().x, 1234 });
 	EXPECT_FALSE(v1 == v2);
 	EXPECT_TRUE(v1 != v2);
 }

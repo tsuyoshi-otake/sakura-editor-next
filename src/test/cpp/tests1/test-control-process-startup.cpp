@@ -26,11 +26,11 @@ TEST(ControlProcessStartup, WaitResultDistinguishesReadyExitTimeoutAndWaitFailur
 
 TEST(ControlProcessStartup, MapsGenerationRollbackToAStableLauncherExitCode)
 {
-	platform::controlipc::ControlPlatformRuntimeResult result;
-	result.code = platform::controlipc::EControlPlatformRuntimeResultCode::StorageOpenFailed;
-	result.storageOpenResult = platform::storage::StorageAuthorityOpenResult{
-		platform::storage::EStorageAuthorityOpenStatus::GenerationRollback,
-		"profile authority generation is behind durable storage", true };
+	const platform::controlipc::ControlPlatformRuntimeResult result{
+		platform::controlipc::EControlPlatformRuntimeResultCode::StorageOpenFailed,
+		platform::storage::StorageAuthorityOpenResult{
+			platform::storage::EStorageAuthorityOpenStatus::GenerationRollback,
+			"profile authority generation is behind durable storage", true } };
 
 	EXPECT_EQ(static_cast<DWORD>(EControlProcessStartupExitCode::ControlPlatformStorageGenerationRollback),
 		CControlProcess::StartupExitCodeFor(result));

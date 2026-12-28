@@ -6,6 +6,7 @@
 */
 
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
 
 #include "theme/CThemeService.h"
 
@@ -29,9 +30,10 @@ std::optional<std::vector<theme::ThemeTokenColorRule>> g_activeColorThemeTokenCo
 	return { GetRValue(color), GetGValue(color), GetBValue(color) };
 }
 
-int CALLBACK FindFontFamilyProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM parameter)
+int CALLBACK FindFontFamilyProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, cxx::WindowMessage::Long parameter) noexcept
 {
-	*reinterpret_cast<bool*>(parameter) = true;
+	// IsFontFamilyInstalled loans the result flag for this synchronous enumeration.
+	if (parameter) *reinterpret_cast<bool*>(parameter) = true;
 	return 0;
 }
 
@@ -48,7 +50,7 @@ int CALLBACK FindFontFamilyProc(const LOGFONTW*, const TEXTMETRICW*, DWORD, LPAR
 	query.lfCharSet = DEFAULT_CHARSET;
 	::wcsncpy_s(query.lfFaceName, faceName, _TRUNCATE);
 	bool found = false;
-	::EnumFontFamiliesExW(dc, &query, FindFontFamilyProc, reinterpret_cast<LPARAM>(&found), 0);
+	::EnumFontFamiliesExW(dc, &query, FindFontFamilyProc, cxx::WindowMessage::ToLong(&found), 0);
 	::ReleaseDC(nullptr, dc);
 	return found;
 }
@@ -122,7 +124,7 @@ bool CThemeFont::Recreate(ThemeFontKind kind, UINT dpi, int pointSize) noexcept
 	return true;
 }
 
-bool CThemeFont::RecreateForWindow(ThemeFontKind kind, HWND window, int pointSize) noexcept
+bool CThemeFont::RecreateForWindow(ThemeFontKind kind, cxx::WindowMessage::Handle window, int pointSize) noexcept
 {
 	const UINT dpi = window == nullptr ? kDefaultDpi : ::GetDpiForWindow(window);
 	return Recreate(kind, dpi, pointSize);
@@ -167,27 +169,72 @@ ThemePalette CThemeService::HighContrastPalette() noexcept
 	// upstream deliberately keeps. This product resolves one High Contrast palette
 	// from system colors and has no hcDark/hcLight kind to select between, so the
 	// `highContrast` (dark) set is used for both; see theme/CLAUDE.md.
-	ThemePalette palette{ window, face, face, frame, windowText, grayText, windowText, grayText, highlight, highlightText,
-		face, face, highlight, highlight, face, face, face, window, windowText, windowText,
-		window, window, window, highlight, highlight, highlightText, highlight, highlight, highlightText,
-		{ 0xA1, 0xE3, 0xAD }, { 0xE2, 0xC0, 0x8D }, { 0xC7, 0x4E, 0x39 }, { 0x73, 0xC9, 0x91 },
-		{ 0xE2, 0xC0, 0x8D }, { 0xC7, 0x4E, 0x39 }, { 0x73, 0xC9, 0x91 }, { 0xA7, 0xA8, 0xA9 },
-		{ 0xC7, 0x4E, 0x39 }, { 0x8D, 0xB9, 0xE2 },
-		face, face, frame, highlight, highlightText, face, highlightText,
-		{ 0x00, 0x00, 0x00, 0x00 }, frame, frame, frame, windowText };
-	palette.editorIndentGuideBackground = windowText;
-	// `icon.foreground` registers #FFFFFF / #292929 for the two contrast kinds,
-	// which is the system window text of each.
-	palette.listDropBetweenBackground = windowText;
-	// `list.dropBackground` registers no High Contrast value upstream, so the row
-	// a dragged item hovers over takes the system selection/highlight color to
-	// stay visible rather than an arbitrary theme wash.
-	palette.listDropBackground = highlight;
-	// Upstream defaults `terminal.dropBackground` to `editorGroup.dropBackground`,
-	// whose High Contrast value is the highlight color at 50% alpha. The role is
-	// painted by a translucent overlay window, so its alpha is kept like the
-	// minimapSlider roles rather than being composited away.
-	palette.terminalDropBackground = { highlight.red, highlight.green, highlight.blue, 0x80 };
+	ThemePalette palette{
+		{ ColorRole::Canvas, window },
+		{ ColorRole::Panel, face },
+		{ ColorRole::Raised, face },
+		{ ColorRole::Border, frame },
+		{ ColorRole::PrimaryText, windowText },
+		{ ColorRole::SecondaryText, grayText },
+		{ ColorRole::DescriptionText, windowText },
+		{ ColorRole::DisabledText, grayText },
+		{ ColorRole::Accent, highlight },
+		{ ColorRole::HighlightText, highlightText },
+		{ ColorRole::TitleBar, face },
+		{ ColorRole::ActivityBar, face },
+		{ ColorRole::Danger, highlight },
+		{ ColorRole::Warning, highlight },
+		{ ColorRole::BottomPanel, face },
+		{ ColorRole::SideBar, face },
+		{ ColorRole::TerminalBackground, face },
+		{ ColorRole::EditorGutterBackground, window },
+		{ ColorRole::EditorLineNumberForeground, windowText },
+		{ ColorRole::EditorLineNumberActiveForeground, windowText },
+		{ ColorRole::DiffInsertedLineBackground, window },
+		{ ColorRole::DiffRemovedLineBackground, window },
+		{ ColorRole::DiffDiagonalFill, window },
+		{ ColorRole::SearchMatchHighlightBackground, highlight },
+		{ ColorRole::ButtonBackground, highlight },
+		{ ColorRole::ButtonForeground, highlightText },
+		{ ColorRole::ButtonHoverBackground, highlight },
+		{ ColorRole::ActivityBarBadgeBackground, highlight },
+		{ ColorRole::ActivityBarBadgeForeground, highlightText },
+		{ ColorRole::GitAddedResourceForeground, { 0xA1, 0xE3, 0xAD } },
+		{ ColorRole::GitModifiedResourceForeground, { 0xE2, 0xC0, 0x8D } },
+		{ ColorRole::GitDeletedResourceForeground, { 0xC7, 0x4E, 0x39 } },
+		{ ColorRole::GitRenamedResourceForeground, { 0x73, 0xC9, 0x91 } },
+		{ ColorRole::GitStageModifiedResourceForeground, { 0xE2, 0xC0, 0x8D } },
+		{ ColorRole::GitStageDeletedResourceForeground, { 0xC7, 0x4E, 0x39 } },
+		{ ColorRole::GitUntrackedResourceForeground, { 0x73, 0xC9, 0x91 } },
+		{ ColorRole::GitIgnoredResourceForeground, { 0xA7, 0xA8, 0xA9 } },
+		{ ColorRole::GitConflictingResourceForeground, { 0xC7, 0x4E, 0x39 } },
+		{ ColorRole::GitSubmoduleResourceForeground, { 0x8D, 0xB9, 0xE2 } },
+		{ ColorRole::QuickInputBackground, face },
+		{ ColorRole::InputBackground, face },
+		{ ColorRole::InputBorder, frame },
+		{ ColorRole::ListActiveSelectionBackground, highlight },
+		{ ColorRole::ListActiveSelectionForeground, highlightText },
+		{ ColorRole::ListHoverBackground, face },
+		{ ColorRole::ListFocusAndSelectionOutline, highlightText },
+		{ ColorRole::ScrollbarBackground, { 0x00, 0x00, 0x00, 0x00 } },
+		{ ColorRole::ScrollbarSliderBackground, frame },
+		{ ColorRole::ScrollbarSliderHoverBackground, frame },
+		{ ColorRole::ScrollbarSliderActiveBackground, frame },
+		{ ColorRole::EditorWhitespaceForeground, windowText },
+		{ ColorRole::EditorIndentGuideBackground, windowText },
+		// `icon.foreground` registers #FFFFFF / #292929 for the two contrast kinds,
+		// which is the system window text of each.
+		{ ColorRole::ListDropBetweenBackground, windowText },
+		// `list.dropBackground` registers no High Contrast value upstream, so the row
+		// a dragged item hovers over takes the system selection/highlight color to
+		// stay visible rather than an arbitrary theme wash.
+		{ ColorRole::ListDropBackground, highlight },
+		// Upstream defaults `terminal.dropBackground` to `editorGroup.dropBackground`,
+		// whose High Contrast value is the highlight color at 50% alpha. The role is
+		// painted by a translucent overlay window, so its alpha is kept like the
+		// minimapSlider roles rather than being composited away.
+		{ ColorRole::TerminalDropBackground, highlight.WithAlpha(0x80) },
+	};
 	return palette;
 }
 

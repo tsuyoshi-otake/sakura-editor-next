@@ -91,14 +91,14 @@ enum eOutlineNativeNamesId{
 	STR2_OUTLINE_MAX
 };
 
-const WCHAR* pszOutlineNames[] = {
+static constexpr const WCHAR* pszOutlineNames[] = {
 	L"XML",
 	L"C",
 	L"C++",
 };
 
 //アウトライン解析方法・標準ルール
-TYPE_NAME_ID<EOutlineType> OlmArr[] = {
+static constexpr TYPE_NAME_ID<int> OlmArr[] = {
 	{ OUTLINE_C_CPP,	STR_OUTLINE_CPP },
 	{ OUTLINE_C,		STR2_OUTLINE_C },
 	{ OUTLINE_CPP,		STR2_OUTLINE_CPP },
@@ -117,13 +117,13 @@ TYPE_NAME_ID<EOutlineType> OlmArr[] = {
 	{ OUTLINE_TEXT,		STR_OUTLINE_TEXT }		//Jul. 08, 2001 JEPRO 常に最後尾におく
 };
 
-TYPE_NAME_ID<ETabArrow> TabArrowArr[] = {
+static constexpr TYPE_NAME_ID<ETabArrow> TabArrowArr[] = {
 	{ TABARROW_STRING,	STR_TAB_SYMBOL_CHARA },			//L"文字指定"
 	{ TABARROW_SHORT,	STR_TAB_SYMBOL_SHORT_ARROW },	//L"短い矢印"
 	{ TABARROW_LONG,	STR_TAB_SYMBOL_LONG_ARROW },	//L"長い矢印"
 };
 
-TYPE_NAME_ID<ESmartIndentType> SmartIndentArr[] = {
+static constexpr TYPE_NAME_ID<int> SmartIndentArr[] = {
 	{ SMARTINDENT_NONE,	STR_SMART_INDENT_NONE },
 	{ SMARTINDENT_CPP,	STR_SMART_INDENT_C_CPP },
 };
@@ -133,44 +133,40 @@ TYPE_NAME_ID<ESmartIndentType> SmartIndentArr[] = {
 	@sa CLayoutMgr::SetLayoutInfo()
 	@date Oct. 1, 2002 genta 
 */
-TYPE_NAME_ID<int> IndentTypeArr[] = {
+static constexpr TYPE_NAME_ID<int> IndentTypeArr[] = {
 	{ 0, STR_WRAP_INDENT_NONE },	//L"なし"
 	{ 1, STR_WRAP_INDENT_TX2X },	//L"tx2x"
 	{ 2, STR_WRAP_INDENT_BOL },		//L"論理行先頭"
 };
 
 // 2008.05.30 nasukoji	テキストの折り返し方法
-TYPE_NAME_ID<int> WrapMethodArr[] = {
+static constexpr TYPE_NAME_ID<int> WrapMethodArr[] = {
 	{ WRAP_NO_TEXT_WRAP,	STR_WRAP_METHOD_NO_WRAP },	//L"折り返さない"
 	{ WRAP_SETTING_WIDTH,	STR_WRAP_METHOD_SPEC_WIDTH },	//L"指定桁で折り返す"
 	{ WRAP_WINDOW_WIDTH,	STR_WRAP_METHOD_WIN_WIDTH },	//L"右端で折り返す"
 };
 
 // TSVモード
-TYPE_NAME_ID<int> TsvModeArr[] = {
+static constexpr TYPE_NAME_ID<int> TsvModeArr[] = {
 	{ TSV_MODE_NONE,		STR_TSV_MODE_NONE },	//L"通常"
 	{ TSV_MODE_TSV,			STR_TSV_MODE_TSV },		//L"TSV"
 	{ TSV_MODE_CSV,			STR_TSV_MODE_CSV },		//L"CSV"
 };
 
 //静的メンバ
-std::vector<TYPE_NAME_ID2<EOutlineType> > CPropTypes::m_OlmArr;	//!<アウトライン解析ルール配列
-std::vector<TYPE_NAME_ID2<ESmartIndentType> > CPropTypes::m_SIndentArr;	//!<スマートインデントルール配列
-
-//スクリーンタブの初期化
-void CPropTypesScreen::CPropTypes_Screen()
+namespace {
+TypeMethodList& OutlineMethods()
 {
-	//プラグイン無効の場合、ここで静的メンバを初期化する。プラグイン有効の場合はAddXXXMethod内で初期化する。
-	if( m_OlmArr.empty() ){
-		InitTypeNameId2(m_OlmArr, OlmArr, int(std::size(OlmArr)));	//アウトライン解析ルール
-	}
-	if( m_SIndentArr.empty() ){
-		InitTypeNameId2(m_SIndentArr, SmartIndentArr, int(std::size(SmartIndentArr)));	//スマートインデントルール
-	}
+	static TypeMethodList methods(OlmArr, pszOutlineNames);
+	return methods;
 }
 
-// IMEのオープン状態復帰用
-static BOOL s_isImmOpenBkup;
+TypeMethodList& SmartIndentMethods()
+{
+	static TypeMethodList methods(SmartIndentArr);
+	return methods;
+}
+} // namespace
 
 // IMEを使用したくないコントロールのID判定
 static bool isImeUndesirable(int id)
@@ -187,28 +183,21 @@ static bool isImeUndesirable(int id)
 }
 
 /* Screen メッセージ処理 */
-INT_PTR CPropTypesScreen::DispatchEvent(
-	HWND		hwndDlg,	// handle to dialog box
-	UINT		uMsg,		// message
-	WPARAM		wParam,		// first message parameter
-	LPARAM		lParam 		// second message parameter
-)
+INT_PTR CPropTypesScreen::DispatchEvent(const Event& event)
 {
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
 	const auto hWndDlg = hwndDlg;
 
 	WORD		wNotifyCode;
 	WORD		wID;
-	HWND		hwndCtl;
-	NMHDR*		pNMHDR;
+	cxx::WindowMessage::Handle		hwndCtl;
+	const auto* pNMHDR = event.Notification();
 
 	switch( uMsg ){
 
 	case WM_INITDIALOG:
-		m_hwndThis = hwndDlg;
 		/* ダイアログデータの設定 Screen */
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		// エディットコントロールの入力文字数制限
 		ApiWrap::EditCtl_LimitText( GetDlgItem( hwndDlg, IDC_EDIT_TYPENAME        ), int(std::size(m_Types.m_szTypeName)) - 1 );
@@ -231,14 +220,14 @@ INT_PTR CPropTypesScreen::DispatchEvent(
 	case WM_COMMAND:
 		wNotifyCode	= HIWORD(wParam);	/* 通知コード */
 		wID			= LOWORD(wParam);	/* 項目ID､ コントロールID､ またはアクセラレータID */
-		hwndCtl		= (HWND) lParam;	/* コントロールのハンドル */
+		hwndCtl		= cxx::WindowMessage::Sender(lParam);	/* コントロールのハンドル */
 		switch( wNotifyCode ){
 		case CBN_SELCHANGE:
 			switch( wID ){
 			case IDC_CHECK_TAB_ARROW:
 				{
 					// Mar. 31, 2003 genta 矢印表示のON/OFFをTAB文字列設定に連動させる
-					HWND hwndCombo = ::GetDlgItem( hwndDlg, IDC_CHECK_TAB_ARROW );
+					auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_CHECK_TAB_ARROW );
 					int nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
 					if( TABARROW_STRING == TabArrowArr[nSelPos].nMethod ){
 						::EnableWindow( ::GetDlgItem( hwndDlg, IDC_EDIT_TABVIEWSTRING ), TRUE );
@@ -290,7 +279,7 @@ INT_PTR CPropTypesScreen::DispatchEvent(
 						lf = m_Types.m_lf;
 					}
 					else{
-						lf = m_pShareData->m_Common.m_sView.m_lf;
+						lf = m_sheet.m_pShareData->CommonSettings().m_sView.m_lf;
 					}
 
 					bool bFixedFont = false;
@@ -333,18 +322,17 @@ INT_PTR CPropTypesScreen::DispatchEvent(
 			break;	/* BN_CLICKED */
 		case EN_SETFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, FALSE, &s_isImmOpenBkup);
+				ImeSetOpen(hwndCtl, FALSE, &m_wasImeOpen);
 			break;
 		case EN_KILLFOCUS:
 			if (isImeUndesirable(wID))
-				ImeSetOpen(hwndCtl, s_isImmOpenBkup, nullptr);
+				ImeSetOpen(hwndCtl, m_wasImeOpen, nullptr);
 			break;
 		default:
 			break;
 		}
 		break;	/* WM_COMMAND */
 	case WM_NOTIFY:
-		pNMHDR = (NMHDR*)lParam;
 
 			switch( pNMHDR->code ){
 			case PSN_HELP:
@@ -357,7 +345,7 @@ INT_PTR CPropTypesScreen::DispatchEvent(
 				return TRUE;
 //@@@ 2002.01.03 YAZAKI 最後に表示していたシートを正しく覚えていないバグ修正
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPTYPE_PAGENUM_SCREEN;
+				ActivatePage(ID_PROPTYPE_PAGENUM_SCREEN);
 				return TRUE;
 			default:
 				break;
@@ -372,20 +360,8 @@ INT_PTR CPropTypesScreen::DispatchEvent(
 
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids1 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-//		break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.11.17 add start MIK
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids1 );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids1);
 //@@@ 2001.11.17 add end MIK
 
 	case WM_DESTROY:
@@ -402,7 +378,7 @@ INT_PTR CPropTypesScreen::DispatchEvent(
 }
 
 /* ダイアログデータの設定 Screen */
-void CPropTypesScreen::SetData( HWND hwndDlg )
+void CPropTypesScreen::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_TYPENAME, m_Types.m_szTypeName );	//設定の名前
 	ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_TYPEEXTS, m_Types.m_szTypeExts );	//ファイル拡張子
@@ -410,7 +386,7 @@ void CPropTypesScreen::SetData( HWND hwndDlg )
 	//レイアウト
 	{
 		// 2008.05.30 nasukoji	テキストの折り返し方法
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_WRAPMETHOD );
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_WRAPMETHOD );
 		ApiWrap::Combo_ResetContent( hwndCombo );
 		int		nSelPos = 0;
 		for( int i = 0; i < int(std::size(WrapMethodArr)); ++i ){
@@ -464,21 +440,9 @@ void CPropTypesScreen::SetData( HWND hwndDlg )
 		::CheckDlgButtonBool( hwndDlg, IDC_CHECK_INDENT_WSPACE, m_Types.m_bAutoIndent_ZENSPACE );
 
 		/* スマートインデント種別 */
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_SMARTINDENT );
-		ApiWrap::Combo_ResetContent( hwndCombo );
-		int		nSelPos = 0;
-		int nSize = (int)m_SIndentArr.size();
-		for( int i = 0; i < nSize; ++i ){
-			if( m_SIndentArr[i].pszName == nullptr ){
-				ApiWrap::Combo_InsertString( hwndCombo, i, LS(m_SIndentArr[i].nNameId) );
-			}else{
-				ApiWrap::Combo_InsertString( hwndCombo, i, m_SIndentArr[i].pszName );
-			}
-			if( m_SIndentArr[i].nMethod == m_Types.m_eSmartIndent ){	/* スマートインデント種別 */
-				nSelPos = i;
-			}
-		}
-		ApiWrap::Combo_SetCurSel( hwndCombo, nSelPos );
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_SMARTINDENT );
+		int nSelPos = SmartIndentMethods().Populate(hwndCombo, m_Types.m_eSmartIndent);
+		ApiWrap::Combo_SetCurSel(hwndCombo, nSelPos);
 
 		// その他のインデント対象文字
 		ApiWrap::DlgItem_SetText( hwndDlg, IDC_EDIT_INDENTCHARS, m_Types.m_szIndentChars );
@@ -503,24 +467,8 @@ void CPropTypesScreen::SetData( HWND hwndDlg )
 	//2002.04.01 YAZAKI ルールファイル関連追加
 	{
 		//標準ルールのコンボボックス初期化
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_OUTLINES );
-		ApiWrap::Combo_ResetContent( hwndCombo );
-		int		nSelPos = 0;
-		int nSize = (int)m_OlmArr.size();
-		for( int i = 0; i < nSize; ++i ){
-			if( m_OlmArr[i].pszName == nullptr ){
-				if( m_OlmArr[i].nNameId < STR2_OUTLINE_MAX ){
-					ApiWrap::Combo_InsertString( hwndCombo, i, pszOutlineNames[m_OlmArr[i].nNameId] );
-				}else{
-					ApiWrap::Combo_InsertString( hwndCombo, i, LS(m_OlmArr[i].nNameId) );
-				}
-			}else{
-				ApiWrap::Combo_InsertString( hwndCombo, i, m_OlmArr[i].pszName );
-			}
-			if( m_OlmArr[i].nMethod == m_Types.m_eDefaultOutline ){	/* アウトライン解析方法 */
-				nSelPos = i;
-			}
-		}
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_OUTLINES );
+		const int nSelPos = OutlineMethods().Populate(hwndCombo, m_Types.m_eDefaultOutline);
 
 		//ルールファイル	// 2003.06.23 Moca ルールファイル名は使わなくてもセットしておく
 		::EnableWindow( ::GetDlgItem( hwndDlg, IDC_EDIT_OUTLINERULEFILE ), TRUE );
@@ -578,7 +526,7 @@ void CPropTypesScreen::SetData( HWND hwndDlg )
 }
 
 /* ダイアログデータの取得 Screen */
-int CPropTypesScreen::GetData( HWND hwndDlg )
+void CPropTypesScreen::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_TYPENAME, m_Types.m_szTypeName, int(std::size(m_Types.m_szTypeName)) );	// 設定の名前
 	ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_TYPEEXTS, m_Types.m_szTypeExts, int(std::size(m_Types.m_szTypeExts)) );	// ファイル拡張子
@@ -586,7 +534,7 @@ int CPropTypesScreen::GetData( HWND hwndDlg )
 	//レイアウト
 	{
 		// 2008.05.30 nasukoji	テキストの折り返し方法
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_WRAPMETHOD );
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_WRAPMETHOD );
 		int		nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
 		m_Types.m_nTextWrapMethod = WrapMethodArr[nSelPos].nMethod;		// テキストの折り返し方法
 
@@ -648,10 +596,9 @@ int CPropTypesScreen::GetData( HWND hwndDlg )
 		m_Types.m_bAutoIndent_ZENSPACE = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_INDENT_WSPACE );
 
 		/* スマートインデント種別 */
-		HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_SMARTINDENT );
-		int		nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
-		if( nSelPos >= 0 ){
-			m_Types.m_eSmartIndent = m_SIndentArr[nSelPos].nMethod;	/* スマートインデント種別 */
+		auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_SMARTINDENT );
+		if (const auto selected = TypeMethodList::Selected(hwndCombo)) {
+			m_Types.m_eSmartIndent = static_cast<ESmartIndentType>(*selected);
 		}
 
 		/* その他のインデント対象文字 */
@@ -659,8 +606,10 @@ int CPropTypesScreen::GetData( HWND hwndDlg )
 
 		// 折り返し行インデント	//	Oct. 1, 2002 genta コンボボックスに変更
 		hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_INDENTLAYOUT );
-		nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
-		m_Types.m_nIndentLayout = IndentTypeArr[nSelPos].nMethod;	/* 折り返し部インデント種別 */
+		const auto nSelPos = ApiWrap::Combo_GetCurSel(hwndCombo);
+		if (0 <= nSelPos && static_cast<size_t>(nSelPos) < std::size(IndentTypeArr)) {
+			m_Types.m_nIndentLayout = IndentTypeArr[nSelPos].nMethod;
+		}	/* 折り返し部インデント種別 */
 
 		// 改行時に末尾の空白を削除	//2005.10.11 ryoji
 		m_Types.m_bRTrimPrevLine = ::IsDlgButtonCheckedBool( hwndDlg, IDC_CHECK_RTRIM_PREVLINE );
@@ -671,10 +620,9 @@ int CPropTypesScreen::GetData( HWND hwndDlg )
 	{
 		//標準ルール
 		if ( !::IsDlgButtonChecked( hwndDlg, IDC_RADIO_OUTLINERULEFILE) ){
-			HWND	hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_OUTLINES );
-			int		nSelPos = ApiWrap::Combo_GetCurSel( hwndCombo );
-			if( nSelPos >= 0 ){
-				m_Types.m_eDefaultOutline = m_OlmArr[nSelPos].nMethod;	/* アウトライン解析方法 */
+			auto hwndCombo = ::GetDlgItem( hwndDlg, IDC_COMBO_OUTLINES );
+			if (const auto selected = TypeMethodList::Selected(hwndCombo)) {
+				m_Types.m_eDefaultOutline = static_cast<EOutlineType>(*selected);
 			}
 		}
 		//ルールファイル
@@ -694,7 +642,7 @@ int CPropTypesScreen::GetData( HWND hwndDlg )
 			lf = m_Types.m_lf;
 		}
 		else{
-			lf = m_pShareData->m_Common.m_sView.m_lf;
+			lf = m_sheet.m_pShareData->CommonSettings().m_sView.m_lf;
 		}
 	}
 
@@ -715,56 +663,26 @@ int CPropTypesScreen::GetData( HWND hwndDlg )
 			ApiWrap::DlgItem_GetText( hwndDlg, IDC_EDIT_KINSOKUKUTO, m_Types.m_szKinsokuKuto, int(std::size(m_Types.m_szKinsokuKuto)) );	// 2009.08.07 ryoji
 		}	//@@@ 2002.04.08 MIK end
 	}
-
-	return TRUE;
 }
 
 //アウトライン解析ルールの追加
 void CPropTypesScreen::AddOutlineMethod(int nMethod, const WCHAR* pszName)
 {
-	if( m_OlmArr.empty() ){
-		InitTypeNameId2(m_OlmArr, OlmArr, int(std::size(OlmArr)));	//アウトライン解析ルール
-	}
-	TYPE_NAME_ID2<EOutlineType> method;
-	method.nMethod = (EOutlineType)nMethod;
-	method.nNameId = 0;
-	method.pszName = _wcsdup( pszName );
-	m_OlmArr.push_back(method);
+	OutlineMethods().Add(nMethod, pszName);
 }
 
 void CPropTypesScreen::RemoveOutlineMethod(int nMethod, [[maybe_unused]] const WCHAR* szName)
 {
-	int nSize = (int)m_OlmArr.size();
-	for(int i = 0; i < nSize; i++ ){
-		if( m_OlmArr[i].nMethod == (EOutlineType)nMethod ){
-			free( m_OlmArr[i].pszName );
-			m_OlmArr.erase( m_OlmArr.begin() + i );
-			break;
-		}
-	}
+	OutlineMethods().Remove(nMethod);
 }
 
 //スマートインデントルールの追加
 void CPropTypesScreen::AddSIndentMethod(int nMethod, const WCHAR* pszName)
 {
-	if( m_SIndentArr.empty() ){
-		InitTypeNameId2(m_SIndentArr, SmartIndentArr, int(std::size(SmartIndentArr)));	//スマートインデントルール
-	}
-	TYPE_NAME_ID2<ESmartIndentType> method;
-	method.nMethod = (ESmartIndentType)nMethod;
-	method.nNameId = 0;
-	method.pszName = _wcsdup( pszName );
-	m_SIndentArr.push_back(method);
+	SmartIndentMethods().Add(nMethod, pszName);
 }
 
 void CPropTypesScreen::RemoveSIndentMethod(int nMethod, [[maybe_unused]] const WCHAR* szName)
 {
-	int nSize = (int)m_SIndentArr.size();
-	for(int i = 0; i < nSize; i++ ){
-		if( m_SIndentArr[i].nMethod == (ESmartIndentType)nMethod ){
-			free( m_SIndentArr[i].pszName );
-			m_SIndentArr.erase( m_SIndentArr.begin() + i );
-			break;
-		}
-	}
+	SmartIndentMethods().Remove(nMethod);
 }

@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 //! VS Code 互換の workbench 層で使う、Win32 UI 非依存の URI 値型。
 namespace platform::uri {
@@ -37,7 +38,33 @@ enum class EUriWindowsPathError : std::uint8_t {
 	InvalidFileUri,
 };
 
-struct UriParseResult;
+class Uri;
+
+//! URI と Windows path の変換結果。値とエラーは変換処理だけが決定する。
+//! 読み取り中は値を共有し、所有権の移動は消費側で明示する。
+template<class T, class ErrorCode>
+class UriConversionResult final {
+public:
+	explicit operator bool() const noexcept { return m_value.has_value(); }
+	[[nodiscard]] ErrorCode Error() const noexcept { return m_error; }
+	[[nodiscard]] const std::optional<T>& Value() const & noexcept { return m_value; }
+	const std::optional<T>& Value() const && = delete;
+
+	//! 成功を確認した呼び出し元へ値を移す。失敗時は bad_optional_access。
+	[[nodiscard]] T TakeValue() && { return std::move(m_value).value(); }
+	//! エラーの種類を区別しない境界では失敗を nullopt として渡す。
+	[[nodiscard]] std::optional<T> ToOptional() && noexcept { return std::move(m_value); }
+
+private:
+	friend class Uri;
+	explicit UriConversionResult(T&& value) noexcept : m_value(std::move(value)), m_error(ErrorCode::None) {}
+	explicit UriConversionResult(ErrorCode error) noexcept : m_error(error) {}
+
+	std::optional<T> m_value;
+	ErrorCode m_error;
+};
+
+using UriParseResult = UriConversionResult<Uri, EUriParseError>;
 
 //! 不変な URI 値。
 //!
@@ -73,7 +100,7 @@ public:
 	std::wstring ToString() const;
 
 	//! file URI を Windows drive/UNC path に変換する。I/O や正規化は行わない。
-	struct WindowsPathResult;
+	using WindowsPathResult = UriConversionResult<std::wstring, EUriWindowsPathError>;
 	WindowsPathResult ToWindowsPath() const;
 
 private:
@@ -92,22 +119,6 @@ private:
 	std::optional<std::wstring> m_query;
 	std::optional<std::wstring> m_fragment;
 	bool m_hasAuthority = false;
-};
-
-//! URI の生成・parse 結果。成功時だけ value を参照する。
-struct UriParseResult {
-	std::optional<Uri> value;
-	EUriParseError error = EUriParseError::None;
-
-	explicit operator bool() const noexcept { return value.has_value(); }
-};
-
-//! file URI の Windows path 変換結果。成功時だけ value を参照する。
-struct Uri::WindowsPathResult {
-	std::optional<std::wstring> value;
-	EUriWindowsPathError error = EUriWindowsPathError::None;
-
-	explicit operator bool() const noexcept { return value.has_value(); }
 };
 
 //! non-file URI の path にだけ適用する文字大小の比較規則。

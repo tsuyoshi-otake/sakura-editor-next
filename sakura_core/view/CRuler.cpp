@@ -90,19 +90,19 @@ void CRuler::DrawRulerCaret( CGraphics& gr )
 void CRuler::DrawRulerBg(CGraphics& gr)
 {
 	//必要なインターフェース
-	CommonSetting* pCommon=&GetDllShareData().m_Common;
+	const auto height = m_pEditView->ViewSettings().m_sWindow.m_nRulerHeight;
 
 	//サポート
 	CTypeSupport cRulerType(m_pEditView,COLORIDX_RULER);
 
 	// フォント設定 (ルーラー上の数字用)
-	if (m_hFont && m_nRulerHeight != pCommon->m_sWindow.m_nRulerHeight) {
+	if (m_hFont && m_nRulerHeight != height) {
 		::DeleteObject( m_hFont );
 		m_hFont = nullptr;
 	}
 	if (m_hFont == nullptr) {
 		LOGFONT	lf = {0};
-		lf.lfHeight			= DpiScaleY(1 - pCommon->m_sWindow.m_nRulerHeight);	//	2002/05/13 ai
+		lf.lfHeight			= DpiScaleY(1 - height);	//	2002/05/13 ai
 		lf.lfWidth			= 0;
 		lf.lfEscapement		= 0;
 		lf.lfOrientation	= 0;
@@ -119,7 +119,7 @@ void CRuler::DrawRulerBg(CGraphics& gr)
 		lf.lfPitchAndFamily	= 34;
 		wcscpy_s( lf.lfFaceName, L"Arial" );
 		m_hFont = ::CreateFontIndirect( &lf );
-		m_nRulerHeight = pCommon->m_sWindow.m_nRulerHeight;
+		m_nRulerHeight = height;
 	}
 	assert(m_hFont != nullptr);
 	HFONT hFontOld = (HFONT)::SelectObject( gr, m_hFont );

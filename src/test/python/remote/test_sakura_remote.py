@@ -473,6 +473,50 @@ class RemoteAgentTests(unittest.TestCase):
         self.call("search", query="x\ny", caseSensitive=True, error="invalid_params")
         self.call("search", query="x", caseSensitive=True, regex=True, error="invalid_params")
 
+    def test_native_candidates_bound_scope_and_versions_without_returning_content(self):
+        folder = self.root / "src"
+        folder.mkdir()
+        for leaf in ("sub", "skip", ".git"):
+            (folder / leaf).mkdir()
+            (folder / leaf / "A.txt").write_bytes(b"needle")
+        (folder / "a.txt").write_bytes(b"other")
+        (folder / "x.txt").write_bytes(b"excluded")
+        (folder / "sample.md").write_bytes(b"excluded")
+        (folder / "\U0001f331.txt").write_bytes(b"x")
+        (folder / "bad.txt").write_bytes(b"\0")
+        (folder / "q.txt").symlink_to("a.txt")
+        request = dict(mode="nativeCandidates", folder="src", recursive=True,
+                       include="?.txt", exclude="x.*", excludeFolders="skip", encoding="auto")
+        response = self.call("search", **request)
+        self.assertFalse(response["truncated"])
+        self.assertEqual(response["skipped"], 1)
+        self.assertCountEqual([item["path"] for item in response["files"]],
+                              ["src/a.txt", "src/sub/A.txt", "src/\U0001f331.txt"])
+        for item in response["files"]:
+            self.assertEqual(set(item), {"path", "version", "size"})
+            self.assertEqual(item["version"], self.call("stat", path=item["path"])["version"])
+            self.assertEqual(item["size"], (self.root / item["path"]).stat().st_size)
+        request["recursive"] = False
+        self.assertCountEqual([item["path"] for item in self.call("search", **request)["files"]],
+                              ["src/a.txt", "src/\U0001f331.txt"])
+        for invalid in ({"query": ".*"}, {"recursive": 1}, {"include": [""]}, {"exclude": "a/b"}, {"include": "a\n\nb"},
+                        {"encoding": "guess"}, {"excludeFolders": "\n".join(["x"] * 33)}, {"folder": "src/.git"}):
+            self.call("search", error="invalid_params", **{**request, **invalid})
+
+    def test_native_candidates_keep_windows_codec_authority_and_no_link_following(self):
+        (self.root / "legacy").write_bytes("日本語".encode("cp932"))
+        (self.root / "be").write_bytes(b"\xfe\xff" + "左\n右".encode("utf-16-be"))
+        (self.root / "le").write_bytes(b"\xff\xfe" + "左\n右".encode("utf-16-le"))
+        (self.root / "utf8").write_bytes(b"\xef\xbb\xbf" + "日本語".encode())
+        (self.root / "link").symlink_to("legacy")
+        request = dict(mode="nativeCandidates", folder="", recursive=True,
+                       include="", exclude="", excludeFolders="")
+        for codec, expected in (("auto", ["utf8", "le", "be"]), ("utf8", ["utf8"]),
+                                ("utf16le", ["le"]), ("utf16be", ["be"]), ("cp932", ["legacy"])):
+            response = self.call("search", encoding=codec, **request)
+            self.assertCountEqual([item["path"] for item in response["files"]], expected)
+            self.assertEqual(response["skipped"], 5 - len(expected))
+
     def test_word_candidates_and_native_folding_are_bounded_literal_data(self):
         sample = "needleBox _needle needle2 " * 400 + "\r\n"
         sample += "🌱 Needle NEEDLE 🌱日本語 日本 カタカナ ひらがな\r\n.* x"

@@ -18,27 +18,26 @@ ControlIpcFrame Request(EControlIpcKind kind = EControlIpcKind::SenpRequest)
 
 void Hello(IControlIpcSessionHandler& session, ControlIpcSessionContext peer = kPeer)
 {
-	auto frame = Request(EControlIpcKind::Hello);
-	frame.header.generation = 0;
-	frame.payload = *EncodeControlStorageHello(kProfile);
+	const ControlIpcFrame frame{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::Hello,
+		EControlIpcFlags::Request, 41, 0 }, *EncodeControlStorageHello(kProfile) };
 	const auto result = session.HandleFrame(peer, frame);
-	ASSERT_EQ(1U, result.responseFrames.size());
-	ASSERT_EQ(EControlIpcKind::HelloAck, result.responseFrames.front().header.kind);
+	ASSERT_EQ(1U, result.ResponseFrames().size());
+	ASSERT_EQ(EControlIpcKind::HelloAck, result.ResponseFrames().front().Header().Kind());
 }
 
 void ExpectError(const ControlIpcFrameDispatchResult& result, EControlIpcTerminalStatus status,
 	EControlIpcSessionDecision decision = EControlIpcSessionDecision::Close)
 {
-	ASSERT_EQ(1U, result.responseFrames.size());
-	const auto& frame = result.responseFrames.front();
-	EXPECT_EQ(EControlIpcKind::Error, frame.header.kind);
-	EXPECT_EQ(EControlIpcFlags::Response | EControlIpcFlags::Terminal, frame.header.flags);
-	EXPECT_EQ(9U, frame.header.generation);
-	const auto error = DecodeControlIpcError(frame.payload);
+	ASSERT_EQ(1U, result.ResponseFrames().size());
+	const auto& frame = result.ResponseFrames().front();
+	EXPECT_EQ(EControlIpcKind::Error, frame.Header().Kind());
+	EXPECT_EQ(EControlIpcFlags::Response | EControlIpcFlags::Terminal, frame.Header().Flags());
+	EXPECT_EQ(9U, frame.Header().Generation());
+	const auto error = DecodeControlIpcError(frame.Payload());
 	ASSERT_TRUE(error);
-	EXPECT_EQ(status, error->status);
-	EXPECT_TRUE(error->diagnostic.empty());
-	EXPECT_EQ(decision, result.decision);
+	EXPECT_EQ(status, error->Status());
+	EXPECT_TRUE(error->Diagnostic().empty());
+	EXPECT_EQ(decision, result.Decision());
 }
 
 enum class Failure { None, Refuse, FactoryThrow, DispatchThrow, Empty, Multiple,
@@ -67,22 +66,27 @@ private:
 		ControlIpcFrameDispatchResult HandleFrame(const ControlIpcSessionContext& peer, const ControlIpcFrame& request) override
 		{
 			++m_owner.m_calls;
-			EXPECT_EQ(m_context.sessionId, peer.sessionId);
-			EXPECT_EQ(m_context.clientProcessId, peer.clientProcessId);
+			EXPECT_EQ(m_context.SessionId(), peer.SessionId());
+			EXPECT_EQ(m_context.ClientProcessId(), peer.ClientProcessId());
 			if (m_owner.m_failure == Failure::DispatchThrow) throw std::runtime_error("private tool result");
-			auto response = request;
-			response.header.kind = EControlIpcKind::SenpResponse;
-			response.header.flags = EControlIpcFlags::Response | EControlIpcFlags::Terminal;
+			const auto& header = request.Header();
+			auto major = header.MajorVersion();
+			auto generation = header.Generation();
+			auto id = header.RequestId();
+			auto kind = EControlIpcKind::SenpResponse;
+			auto flags = EControlIpcFlags::Response | EControlIpcFlags::Terminal;
+			auto payload = request.Payload();
 			switch (m_owner.m_failure) {
-			case Failure::Kind: response.header.kind = EControlIpcKind::ProfileResponse; break;
-			case Failure::Generation: ++response.header.generation; break;
-			case Failure::RequestId: ++response.header.requestId; break;
-			case Failure::Version: ++response.header.majorVersion; break;
-			case Failure::Flags: response.header.flags = EControlIpcFlags::Response; break;
-			case Failure::Oversize: response.payload.resize(kControlIpcMaximumFrameBytes); break;
-			case Failure::MalformedError: response.header.kind = EControlIpcKind::Error; break;
+			case Failure::Kind: kind = EControlIpcKind::ProfileResponse; break;
+			case Failure::Generation: ++generation; break;
+			case Failure::RequestId: ++id; break;
+			case Failure::Version: ++major; break;
+			case Failure::Flags: flags = EControlIpcFlags::Response; break;
+			case Failure::Oversize: payload.resize(kControlIpcMaximumFrameBytes); break;
+			case Failure::MalformedError: kind = EControlIpcKind::Error; break;
 			default: break;
 			}
+			ControlIpcFrame response{ { major, header.MinorVersion(), kind, flags, id, generation }, std::move(payload) };
 			if (m_owner.m_failure == Failure::Empty) return {};
 			if (m_owner.m_failure == Failure::Multiple) return { { response, response }, EControlIpcSessionDecision::KeepOpen };
 			if (m_owner.m_failure == Failure::Decision) return { { response }, static_cast<EControlIpcSessionDecision>(99) };
@@ -117,15 +121,15 @@ TEST(ControlPlatformSenpRpc, HelloPrecedesOneLazySessionAndPipeDestructionReleas
 	EXPECT_EQ(0U, handler->Created());
 	for (int call = 0; call < 2; ++call) {
 		const auto result = session->HandleFrame(kPeer, Request());
-		ASSERT_EQ(1U, result.responseFrames.size());
-		EXPECT_EQ(EControlIpcKind::SenpResponse, result.responseFrames.front().header.kind);
-		EXPECT_EQ(41U, result.responseFrames.front().header.requestId);
-		EXPECT_EQ(EControlIpcSessionDecision::KeepOpen, result.decision);
+		ASSERT_EQ(1U, result.ResponseFrames().size());
+		EXPECT_EQ(EControlIpcKind::SenpResponse, result.ResponseFrames().front().Header().Kind());
+		EXPECT_EQ(41U, result.ResponseFrames().front().Header().RequestId());
+		EXPECT_EQ(EControlIpcSessionDecision::KeepOpen, result.Decision());
 	}
 	EXPECT_EQ(1U, handler->Created());
 	EXPECT_EQ(2U, handler->Calls());
-	EXPECT_EQ(kPeer.sessionId, handler->Peer().sessionId);
-	EXPECT_EQ(kPeer.clientProcessId, handler->Peer().clientProcessId);
+	EXPECT_EQ(kPeer.SessionId(), handler->Peer().SessionId());
+	EXPECT_EQ(kPeer.ClientProcessId(), handler->Peer().ClientProcessId());
 	session.reset();
 	EXPECT_EQ(1U, handler->Destroyed());
 }
@@ -136,11 +140,10 @@ TEST(ControlPlatformSenpRpc, MissingCompositionIsExplicitlyUnsupportedWithoutBre
 	auto session = adapter->CreateSession(kPeer);
 	Hello(*session);
 	ExpectError(session->HandleFrame(kPeer, Request()), EControlIpcTerminalStatus::UnsupportedVersion, EControlIpcSessionDecision::KeepOpen);
-	auto request = Request(EControlIpcKind::StorageSnapshotRequest);
-	request.payload.clear();
+	const ControlIpcFrame request{ Request(EControlIpcKind::StorageSnapshotRequest).Header(), {} };
 	const auto result = session->HandleFrame(kPeer, request);
-	ASSERT_EQ(1U, result.responseFrames.size());
-	EXPECT_EQ(EControlIpcKind::StorageSnapshotResponse, result.responseFrames.front().header.kind);
+	ASSERT_EQ(1U, result.ResponseFrames().size());
+	EXPECT_EQ(EControlIpcKind::StorageSnapshotResponse, result.ResponseFrames().front().Header().Kind());
 }
 
 TEST(ControlPlatformSenpRpc, InvalidEnvelopeOrPeerCannotCreateOrRetryAHandler)
@@ -151,19 +154,27 @@ TEST(ControlPlatformSenpRpc, InvalidEnvelopeOrPeerCannotCreateOrRetryAHandler)
 		auto adapter = Adapter(handler);
 		auto session = adapter->CreateSession(kPeer);
 		Hello(*session);
-		auto peer = kPeer;
-		auto request = Request();
+		const ControlIpcSessionContext peer{ kPeer.SessionId() + (variant == 0 ? 1U : 0U),
+			kPeer.ClientProcessId() + (variant == 1 ? 1U : 0U) };
+		const auto base = Request();
+		auto major = base.Header().MajorVersion();
+		auto generation = base.Header().Generation();
+		auto id = base.Header().RequestId();
+		auto flags = base.Header().Flags();
+		auto payload = base.Payload();
 		auto status = EControlIpcTerminalStatus::InvalidRequest;
 		switch (variant) {
-		case 0: ++peer.sessionId; status = EControlIpcTerminalStatus::AccessDenied; break;
-		case 1: ++peer.clientProcessId; status = EControlIpcTerminalStatus::AccessDenied; break;
-		case 2: ++request.header.generation; status = EControlIpcTerminalStatus::GenerationMismatch; break;
-		case 3: ++request.header.majorVersion; status = EControlIpcTerminalStatus::UnsupportedVersion; break;
-		case 4: request.header.requestId = 0; break;
-		case 5: request.header.flags = EControlIpcFlags::Request | EControlIpcFlags::Terminal; break;
-		case 6: request.header.flags = EControlIpcFlags::Response; break;
-		case 7: request.payload.resize(kControlIpcMaximumFrameBytes); break;
+		case 0: status = EControlIpcTerminalStatus::AccessDenied; break;
+		case 1: status = EControlIpcTerminalStatus::AccessDenied; break;
+		case 2: ++generation; status = EControlIpcTerminalStatus::GenerationMismatch; break;
+		case 3: ++major; status = EControlIpcTerminalStatus::UnsupportedVersion; break;
+		case 4: id = 0; break;
+		case 5: flags = EControlIpcFlags::Request | EControlIpcFlags::Terminal; break;
+		case 6: flags = EControlIpcFlags::Response; break;
+		case 7: payload.resize(kControlIpcMaximumFrameBytes); break;
 		}
+		const ControlIpcFrame request{ { major, base.Header().MinorVersion(), base.Header().Kind(), flags, id, generation },
+			std::move(payload) };
 		ExpectError(session->HandleFrame(peer, request), status);
 		ExpectError(session->HandleFrame(kPeer, Request()), EControlIpcTerminalStatus::ServerStopping);
 		EXPECT_EQ(0U, handler->Created());
@@ -212,7 +223,7 @@ TEST(ControlPlatformSenpRpc, ExplicitCloseReleasesSessionBeforeReturningTerminal
 	auto session = adapter->CreateSession(kPeer);
 	Hello(*session);
 	const auto result = session->HandleFrame(kPeer, Request());
-	EXPECT_EQ(EControlIpcSessionDecision::Close, result.decision);
+	EXPECT_EQ(EControlIpcSessionDecision::Close, result.Decision());
 	EXPECT_EQ(1U, handler->Destroyed());
 	ExpectError(session->HandleFrame(kPeer, Request()), EControlIpcTerminalStatus::ServerStopping);
 	EXPECT_EQ(1U, handler->Calls());

@@ -18,7 +18,7 @@ bool CColor_LineComment::BeginColor(const CStringRef& cStr, int nPos)
 	if(!cStr.IsValid())return false;
 
 	// 行コメント
-	if( m_pTypeData->m_cLineComment.Match( nPos, cStr )	//@@@ 2002.09.22 YAZAKI
+	if( m_pTypeData->Syntax().LineComment().Match( nPos, cStr )	//@@@ 2002.09.22 YAZAKI
 	){
 		return true;
 	}
@@ -33,7 +33,7 @@ bool CColor_LineComment::EndColor(const CStringRef& cStr, int nPos)
 	}
 
 	//改行
-	if( WCODE::IsLineDelimiter(cStr[nPos], GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol) ){
+	if( IsLineDelimiter(cStr[nPos]) ){
 		return true;
 	}
 

@@ -26,24 +26,15 @@ using Arguments = std::vector<std::wstring>;
 
 [[nodiscard]] GitExecutionResult Ok(std::string_view standardOutput = {})
 {
-	GitExecutionResult result;
-	result.status = EGitExecutionStatus::Succeeded;
-	result.exitCode = 0;
-	result.standardOutput.assign(standardOutput.begin(), standardOutput.end());
-	return result;
+	return { EGitExecutionStatus::Succeeded, 0, { standardOutput.begin(), standardOutput.end() } };
 }
 
 [[nodiscard]] GitExecutionResult Failure(std::string_view standardError, std::string_view standardOutput = {})
 {
-	GitExecutionResult result;
-	// A non-zero exit is still `Failed` only when the process never ran; a git
-	// that ran and refused reports `Succeeded` with a non-zero exit code — see
-	// `GitCommandRunner.h`'s own doc comment.
-	result.status = EGitExecutionStatus::Succeeded;
-	result.exitCode = 1;
-	result.standardOutput.assign(standardOutput.begin(), standardOutput.end());
-	result.standardError.assign(standardError);
-	return result;
+	// Exercise a runner reporting process completion with a non-zero exit:
+	// the command still failed and must retain its own error message.
+	return { EGitExecutionStatus::Succeeded, 1,
+		{ standardOutput.begin(), standardOutput.end() }, std::string(standardError) };
 }
 
 [[nodiscard]] ScmTextResolver JapaneseScmText()
@@ -58,17 +49,12 @@ using Arguments = std::vector<std::wstring>;
 
 [[nodiscard]] GitExecutionResult CancelledExecution()
 {
-	GitExecutionResult result;
-	result.status = EGitExecutionStatus::Cancelled;
-	result.exitCode = -1;
-	return result;
+	return GitExecutionResult{ EGitExecutionStatus::Cancelled };
 }
 
 [[nodiscard]] GitExecutionResult MissingGit()
 {
-	GitExecutionResult result;
-	result.status = EGitExecutionStatus::GitUnavailable;
-	return result;
+	return GitExecutionResult{ EGitExecutionStatus::GitUnavailable };
 }
 
 //! Records every `git.init` interaction and answers from scripted queues, the
@@ -97,11 +83,16 @@ public:
 	bool hasConfirm{ true };
 	bool hasRun{ true };
 
-	[[nodiscard]] GitInitCommandContext Context()
+	[[nodiscard]] GitInitCommandContext Context(std::vector<GitInitWorkspaceFolder> folders = {},
+		std::wstring home = {}, ScmTextResolver text = {})
 	{
-		GitInitCommandContext context;
+		GitInitCommandInvoker run;
+		GitInitFolderPickPresenter folderPick;
+		GitFolderBrowser browseForFolder;
+		GitPromptPresenter confirm;
+		GitMessagePresenter notify;
 		if (hasRun) {
-			context.run = [this](std::wstring_view workingDirectory, const Arguments& arguments) {
+			run = [this](std::wstring_view workingDirectory, const Arguments& arguments) {
 				invocations.emplace_back(std::wstring(workingDirectory), arguments);
 				if (invocations.size() <= responses.size()) {
 					return responses[invocations.size() - 1];
@@ -109,9 +100,9 @@ public:
 				return Ok();
 			};
 		}
-		context.message = [this](std::wstring_view message) { messages.emplace_back(message); };
+		notify = [this](std::wstring_view message) { messages.emplace_back(message); };
 		if (hasFolderPick) {
-			context.folderPick = [this](const std::vector<GitInitFolderPickItem>& items, std::wstring_view placeholder)
+			folderPick = [this](const std::vector<GitInitFolderPickItem>& items, std::wstring_view placeholder)
 				-> std::optional<std::size_t> {
 				folderPickItems.push_back(items);
 				folderPickPlaceholders.emplace_back(placeholder);
@@ -122,7 +113,7 @@ public:
 			};
 		}
 		if (hasBrowseForFolder) {
-			context.browseForFolder = [this](std::wstring_view openLabel, std::wstring_view startingDirectory)
+			browseForFolder = [this](std::wstring_view openLabel, std::wstring_view startingDirectory)
 				-> std::optional<std::wstring> {
 				browseCalls.emplace_back(std::wstring(openLabel), std::wstring(startingDirectory));
 				if (browseCalls.size() <= browseResults.size()) {
@@ -132,7 +123,7 @@ public:
 			};
 		}
 		if (hasConfirm) {
-			context.confirm = [this](const GitPrompt& prompt) -> std::optional<std::size_t> {
+			confirm = [this](const GitPrompt& prompt) -> std::optional<std::size_t> {
 				prompts.push_back(prompt);
 				if (prompts.size() <= confirmations.size()) {
 					return confirmations[prompts.size() - 1];
@@ -140,7 +131,15 @@ public:
 				return std::size_t{ 0 };
 			};
 		}
-		return context;
+		return {
+			.openFolders = std::move(folders), .homeDirectory = std::move(home),
+			.run = std::move(run),
+			.folderPick = std::move(folderPick),
+			.browseForFolder = std::move(browseForFolder),
+			.confirm = std::move(confirm),
+			.message = std::move(notify),
+			.text = std::move(text),
+		};
 	}
 };
 
@@ -170,9 +169,13 @@ public:
 
 	[[nodiscard]] GitCloneCommandContext Context()
 	{
-		GitCloneCommandContext context;
+		GitCloneUrlPresenter promptForUrl;
+		GitFolderBrowser browseForParentDirectory;
+		GitPathExistsPredicate pathState;
+		GitPromptPresenter confirm;
+		GitMessagePresenter notify;
 		if (hasPromptForUrl) {
-			context.promptForUrl = [this](std::wstring_view prompt, std::wstring_view, std::wstring_view)
+			promptForUrl = [this](std::wstring_view prompt, std::wstring_view, std::wstring_view)
 				-> std::optional<std::wstring> {
 				urlPrompts.emplace_back(prompt);
 				if (urlPrompts.size() <= urlAnswers.size()) {
@@ -182,7 +185,7 @@ public:
 			};
 		}
 		if (hasBrowseForParentDirectory) {
-			context.browseForParentDirectory = [this](std::wstring_view openLabel, std::wstring_view startingDirectory)
+			browseForParentDirectory = [this](std::wstring_view openLabel, std::wstring_view startingDirectory)
 				-> std::optional<std::wstring> {
 				browseCalls.emplace_back(std::wstring(openLabel), std::wstring(startingDirectory));
 				if (browseCalls.size() <= browseResults.size()) {
@@ -192,7 +195,7 @@ public:
 			};
 		}
 		if (hasPathState) {
-			context.pathState = [this](std::wstring_view path) {
+			pathState = [this](std::wstring_view path) {
 				pathStateQueries.emplace_back(path);
 				if (pathStateQueries.size() <= pathStateAnswers.size()) {
 					return pathStateAnswers[pathStateQueries.size() - 1];
@@ -201,13 +204,19 @@ public:
 			};
 		}
 		if (hasConfirm) {
-			context.confirm = [this](const GitPrompt& prompt) -> std::optional<std::size_t> {
+			confirm = [this](const GitPrompt& prompt) -> std::optional<std::size_t> {
 				prompts.push_back(prompt);
 				return std::size_t{ 0 };
 			};
 		}
-		context.message = [this](std::wstring_view message) { messages.emplace_back(message); };
-		return context;
+		notify = [this](std::wstring_view message) { messages.emplace_back(message); };
+		return {
+			.promptForUrl = std::move(promptForUrl),
+			.browseForParentDirectory = std::move(browseForParentDirectory),
+			.pathState = std::move(pathState),
+			.confirm = std::move(confirm),
+			.message = std::move(notify),
+		};
 	}
 };
 
@@ -323,8 +332,7 @@ TEST(GitInitCloneCommands, RunGitInitSkipFolderPromptWithOneOpenFolderRunsWithNo
 {
 	FakeGitInit fake;
 	fake.responses.push_back(Ok());
-	GitInitCommandContext context = fake.Context();
-	context.openFolders = { GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } };
+	const auto context = fake.Context({ GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } });
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/true);
 
@@ -355,11 +363,10 @@ TEST(GitInitCloneCommands, RunGitInitSkipFolderPromptWithTwoOpenFoldersFallsThro
 {
 	FakeGitInit fake;
 	fake.folderPicks.push_back(std::nullopt);
-	GitInitCommandContext context = fake.Context();
-	context.openFolders = {
+	const auto context = fake.Context({
 		GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" },
 		GitInitWorkspaceFolder{ L"docs", L"C:\\repo\\docs" },
-	};
+	});
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/true);
 
@@ -376,9 +383,8 @@ TEST(GitInitCloneCommands, RunGitInitPickingAnOpenFolderSkipsTheHomeDirectoryGua
 	FakeGitInit fake;
 	fake.folderPicks.push_back(std::size_t{ 0 }); // The first open folder.
 	fake.responses.push_back(Ok());
-	GitInitCommandContext context = fake.Context();
-	context.homeDirectory = L"C:\\repo"; // Would trip the guard if it applied.
-	context.openFolders = { GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } };
+	// Would trip the guard if it applied.
+	const auto context = fake.Context({ GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } }, L"C:\\repo");
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/false);
 
@@ -408,8 +414,7 @@ TEST(GitInitCloneCommands, RunGitInitChooseFolderInTheHomeDirectoryAsksForConfir
 	fake.browseResults.push_back(std::wstring(L"C:\\Users\\dev"));
 	fake.confirmations.push_back(std::size_t{ 0 }); // "Initialize Repository".
 	fake.responses.push_back(Ok());
-	GitInitCommandContext context = fake.Context();
-	context.homeDirectory = L"C:\\Users\\dev";
+	const auto context = fake.Context({}, L"C:\\Users\\dev");
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/false);
 
@@ -427,8 +432,7 @@ TEST(GitInitCloneCommands, RunGitInitDecliningTheHomeDirectoryGuardIsCancelledAn
 	fake.folderPicks.push_back(std::size_t{ 0 });
 	fake.browseResults.push_back(std::wstring(L"C:\\Users\\dev"));
 	fake.confirmations.push_back(std::nullopt); // Dismissed.
-	GitInitCommandContext context = fake.Context();
-	context.homeDirectory = L"C:\\Users\\dev";
+	const auto context = fake.Context({}, L"C:\\Users\\dev");
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/false);
 
@@ -442,8 +446,7 @@ TEST(GitInitCloneCommands, RunGitInitChooseFolderOutsideTheHomeDirectorySkipsThe
 	fake.folderPicks.push_back(std::size_t{ 0 });
 	fake.browseResults.push_back(std::wstring(L"C:\\repo\\new"));
 	fake.responses.push_back(Ok());
-	GitInitCommandContext context = fake.Context();
-	context.homeDirectory = L"C:\\Users\\dev";
+	const auto context = fake.Context({}, L"C:\\Users\\dev");
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/false);
 
@@ -459,8 +462,7 @@ TEST(GitInitCloneCommands, RunGitInitAGitFailureIsReportedAndSentToMessage)
 {
 	FakeGitInit fake;
 	fake.responses.push_back(Failure("fatal: unable to create directory\n"));
-	GitInitCommandContext context = fake.Context();
-	context.openFolders = { GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } };
+	const auto context = fake.Context({ GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } });
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/true);
 
@@ -474,11 +476,9 @@ TEST(GitInitCloneCommands, RunGitInitMissingGitUsesLocalizedGuidance)
 {
 	FakeGitInit fake;
 	fake.responses.push_back(MissingGit());
-	auto context = fake.Context();
-	context.openFolders = { GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } };
-	context.text = [](EScmTextKey key, std::wstring_view) {
+	const auto context = fake.Context({ GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } }, {}, [](EScmTextKey key, std::wstring_view) {
 		return key == EScmTextKey::GitUnavailable ? std::wstring(L"Install Git and restart.") : std::wstring{};
-	};
+	});
 	const auto result = RunGitInit(context, /*skipFolderPrompt=*/true);
 	EXPECT_EQ(EGitInitCommandStatus::Failed, result.status);
 	EXPECT_EQ(L"Install Git and restart.", result.message);
@@ -515,8 +515,7 @@ TEST(GitInitCloneCommands, RunGitInitWithNoConfirmPresenterFailsWhenTheGuardWoul
 	fake.hasConfirm = false;
 	fake.folderPicks.push_back(std::size_t{ 0 });
 	fake.browseResults.push_back(std::wstring(L"C:\\Users\\dev"));
-	GitInitCommandContext context = fake.Context();
-	context.homeDirectory = L"C:\\Users\\dev";
+	const auto context = fake.Context({}, L"C:\\Users\\dev");
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/false);
 
@@ -528,8 +527,7 @@ TEST(GitInitCloneCommands, RunGitInitWithNoInvokerFails)
 {
 	FakeGitInit fake;
 	fake.hasRun = false;
-	GitInitCommandContext context = fake.Context();
-	context.openFolders = { GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } };
+	const auto context = fake.Context({ GitInitWorkspaceFolder{ L"app", L"C:\\repo\\app" } });
 
 	const GitInitCommandResult result = RunGitInit(context, /*skipFolderPrompt=*/true);
 
@@ -569,8 +567,7 @@ TEST(GitInitCloneCommands, BuildGitCloneArgumentsIsCloneUrlThenDestination)
 
 TEST(GitInitCloneCommands, BuildGitCloneArgumentsAppendsRecurseSubmodulesWhenRequested)
 {
-	GitCloneOptions options;
-	options.recurseSubmodules = true;
+	const GitCloneOptions options{ .recurseSubmodules = true };
 
 	EXPECT_EQ(
 		Arguments({ L"clone", L"u", L"d", L"--recurse-submodules" }),
@@ -719,7 +716,7 @@ TEST(GitInitCloneCommands, RunGitCloneExecuteWithNoInvokerReportsInvalidRequest)
 
 	const GitExecutionResult result = RunGitCloneExecute(request, {}, GitCloneInvoker{}, nullptr);
 
-	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.status);
+	EXPECT_EQ(EGitExecutionStatus::InvalidRequest, result.Status());
 }
 
 TEST(GitInitCloneCommands, RunGitCloneCompleteOnSuccessNamesTheDestinationAsTheRepository)
@@ -772,8 +769,8 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelIsNoneWithARepositoryOpen)
 	const GitScmWelcomeModel model = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::Folder, /*hasRepository=*/true);
 
-	EXPECT_EQ(EGitScmWelcomeContent::None, model.content);
-	EXPECT_TRUE(model.actions.empty());
+	EXPECT_EQ(EGitScmWelcomeContent::None, model.Content());
+	EXPECT_TRUE(model.Actions().empty());
 }
 
 TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersInitWithAnOpenFolderAndNoRepository)
@@ -781,12 +778,12 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersInitWithAnOpenFolderAndN
 	const GitScmWelcomeModel model = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::Folder, /*hasRepository=*/false, JapaneseScmText());
 
-	EXPECT_EQ(EGitScmWelcomeContent::FolderNoRepository, model.content);
-	ASSERT_EQ(1U, model.actions.size());
-	EXPECT_EQ("git.init", model.actions[0].command);
-	EXPECT_EQ("[true]", model.actions[0].argumentsJson);
-	EXPECT_EQ(EGitScmWelcomeActionKind::Command, model.actions[0].kind);
-	EXPECT_EQ(L"\u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u521d\u671f\u5316", model.actions[0].label);
+	EXPECT_EQ(EGitScmWelcomeContent::FolderNoRepository, model.Content());
+	ASSERT_EQ(1U, model.Actions().size());
+	EXPECT_EQ("git.init", model.Actions()[0].command);
+	EXPECT_EQ("[true]", model.Actions()[0].argumentsJson);
+	EXPECT_EQ(EGitScmWelcomeActionKind::Command, model.Actions()[0].kind);
+	EXPECT_EQ(L"\u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u521d\u671f\u5316", model.Actions()[0].label);
 }
 
 TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersOpenFolderThenCloneWithNoFolderOpen)
@@ -794,16 +791,16 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersOpenFolderThenCloneWithN
 	const GitScmWelcomeModel model = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::Empty, /*hasRepository=*/false);
 
-	EXPECT_EQ(EGitScmWelcomeContent::EmptyWorkbench, model.content);
-	ASSERT_EQ(2U, model.actions.size());
-	EXPECT_EQ("vscode.openFolder", model.actions[0].command);
-	EXPECT_TRUE(model.actions[0].argumentsJson.empty());
-	EXPECT_EQ(EGitScmWelcomeActionKind::Command, model.actions[0].kind);
-	EXPECT_EQ(L"Open Folder", model.actions[0].label);
-	EXPECT_EQ("git.cloneRecursive", model.actions[1].command);
-	EXPECT_TRUE(model.actions[1].argumentsJson.empty());
-	EXPECT_EQ(EGitScmWelcomeActionKind::Command, model.actions[1].kind);
-	EXPECT_EQ(L"Clone Repository", model.actions[1].label);
+	EXPECT_EQ(EGitScmWelcomeContent::EmptyWorkbench, model.Content());
+	ASSERT_EQ(2U, model.Actions().size());
+	EXPECT_EQ("vscode.openFolder", model.Actions()[0].command);
+	EXPECT_TRUE(model.Actions()[0].argumentsJson.empty());
+	EXPECT_EQ(EGitScmWelcomeActionKind::Command, model.Actions()[0].kind);
+	EXPECT_EQ(L"Open Folder", model.Actions()[0].label);
+	EXPECT_EQ("git.cloneRecursive", model.Actions()[1].command);
+	EXPECT_TRUE(model.Actions()[1].argumentsJson.empty());
+	EXPECT_EQ(EGitScmWelcomeActionKind::Command, model.Actions()[1].kind);
+	EXPECT_EQ(L"Clone Repository", model.Actions()[1].label);
 }
 
 TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersInitForWorkspaceWithFolders)
@@ -811,11 +808,11 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersInitForWorkspaceWithFold
 	const GitScmWelcomeModel model = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::WorkspaceWithFolders, /*hasRepository=*/false, JapaneseScmText());
 
-	EXPECT_EQ(EGitScmWelcomeContent::WorkspaceNoRepository, model.content);
-	ASSERT_EQ(1U, model.actions.size());
-	EXPECT_EQ("git.init", model.actions[0].command);
-	EXPECT_TRUE(model.actions[0].argumentsJson.empty());
-	EXPECT_EQ(L"\u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u521d\u671f\u5316", model.actions[0].label);
+	EXPECT_EQ(EGitScmWelcomeContent::WorkspaceNoRepository, model.Content());
+	ASSERT_EQ(1U, model.Actions().size());
+	EXPECT_EQ("git.init", model.Actions()[0].command);
+	EXPECT_TRUE(model.Actions()[0].argumentsJson.empty());
+	EXPECT_EQ(L"\u30ea\u30dd\u30b8\u30c8\u30ea\u3092\u521d\u671f\u5316", model.Actions()[0].label);
 }
 
 TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersAddFolderForEmptyWorkspace)
@@ -823,11 +820,11 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelOffersAddFolderForEmptyWorkspa
 	const GitScmWelcomeModel model = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::WorkspaceWithoutFolders, /*hasRepository=*/false);
 
-	EXPECT_EQ(EGitScmWelcomeContent::EmptyWorkspace, model.content);
-	ASSERT_EQ(1U, model.actions.size());
-	EXPECT_EQ("workbench.action.addRootFolder", model.actions[0].command);
-	EXPECT_TRUE(model.actions[0].argumentsJson.empty());
-	EXPECT_EQ(L"Add Folder to Workspace", model.actions[0].label);
+	EXPECT_EQ(EGitScmWelcomeContent::EmptyWorkspace, model.Content());
+	ASSERT_EQ(1U, model.Actions().size());
+	EXPECT_EQ("workbench.action.addRootFolder", model.Actions()[0].command);
+	EXPECT_TRUE(model.Actions()[0].argumentsJson.empty());
+	EXPECT_EQ(L"Add Folder to Workspace", model.Actions()[0].label);
 }
 
 TEST(GitInitCloneCommands, BuildGitScmWelcomeModelInitAndCloneAreMutuallyExclusive)
@@ -844,16 +841,16 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelInitAndCloneAreMutuallyExclusi
 	const GitScmWelcomeModel emptyModel = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::Empty, false);
 
-	EXPECT_NE(folderModel.content, emptyModel.content);
-	for (const GitScmWelcomeAction& action : folderModel.actions) {
+	EXPECT_NE(folderModel.Content(), emptyModel.Content());
+	for (const GitScmWelcomeAction& action : folderModel.Actions()) {
 		EXPECT_NE("git.clone", action.command);
 	}
-	for (const GitScmWelcomeAction& action : workspaceModel.actions) EXPECT_EQ("git.init", action.command);
-	for (const GitScmWelcomeAction& action : emptyWorkspaceModel.actions) {
+	for (const GitScmWelcomeAction& action : workspaceModel.Actions()) EXPECT_EQ("git.init", action.command);
+	for (const GitScmWelcomeAction& action : emptyWorkspaceModel.Actions()) {
 		EXPECT_NE("git.init", action.command);
 		EXPECT_NE("git.cloneRecursive", action.command);
 	}
-	for (const GitScmWelcomeAction& action : emptyModel.actions) {
+	for (const GitScmWelcomeAction& action : emptyModel.Actions()) {
 		EXPECT_NE("git.init", action.command);
 		EXPECT_NE("workbench.action.addRootFolder", action.command);
 	}
@@ -875,13 +872,13 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelMissingGitShowsOnlyTheTroubles
 	}) {
 		const GitScmWelcomeModel model = BuildGitScmWelcomeModel(
 			state, /*hasRepository=*/false, text, EGitExecutionStatus::GitUnavailable);
-		EXPECT_EQ(EGitScmWelcomeContent::MissingGit, model.content);
-		EXPECT_EQ(L"Install Git and restart.", model.message);
-		ASSERT_EQ(1U, model.actions.size());
-		EXPECT_EQ(EGitScmWelcomeActionKind::OpenTroubleshootingGuide, model.actions[0].kind);
-		EXPECT_EQ(L"Localized details", model.actions[0].label);
-		EXPECT_TRUE(model.actions[0].command.empty());
-		EXPECT_TRUE(model.actions[0].argumentsJson.empty());
+		EXPECT_EQ(EGitScmWelcomeContent::MissingGit, model.Content());
+		EXPECT_EQ(L"Install Git and restart.", model.Message());
+		ASSERT_EQ(1U, model.Actions().size());
+		EXPECT_EQ(EGitScmWelcomeActionKind::OpenTroubleshootingGuide, model.Actions()[0].kind);
+		EXPECT_EQ(L"Localized details", model.Actions()[0].label);
+		EXPECT_TRUE(model.Actions()[0].command.empty());
+		EXPECT_TRUE(model.Actions()[0].argumentsJson.empty());
 	}
 }
 
@@ -893,16 +890,16 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelUnknownAndLaunchFailureRetainN
 	}) {
 		const GitScmWelcomeModel folder = BuildGitScmWelcomeModel(
 			EGitScmWelcomeWorkspaceState::Folder, false, {}, status);
-		EXPECT_EQ(EGitScmWelcomeContent::FolderNoRepository, folder.content);
-		ASSERT_EQ(1U, folder.actions.size());
-		EXPECT_EQ("git.init", folder.actions[0].command);
+		EXPECT_EQ(EGitScmWelcomeContent::FolderNoRepository, folder.Content());
+		ASSERT_EQ(1U, folder.Actions().size());
+		EXPECT_EQ("git.init", folder.Actions()[0].command);
 
 		const GitScmWelcomeModel empty = BuildGitScmWelcomeModel(
 			EGitScmWelcomeWorkspaceState::Empty, false, {}, status);
-		EXPECT_EQ(EGitScmWelcomeContent::EmptyWorkbench, empty.content);
-		ASSERT_EQ(2U, empty.actions.size());
-		EXPECT_EQ("vscode.openFolder", empty.actions[0].command);
-		EXPECT_EQ("git.cloneRecursive", empty.actions[1].command);
+		EXPECT_EQ(EGitScmWelcomeContent::EmptyWorkbench, empty.Content());
+		ASSERT_EQ(2U, empty.Actions().size());
+		EXPECT_EQ("vscode.openFolder", empty.Actions()[0].command);
+		EXPECT_EQ("git.cloneRecursive", empty.Actions()[1].command);
 	}
 }
 
@@ -912,14 +909,14 @@ TEST(GitInitCloneCommands, BuildGitScmWelcomeModelRecoveryRestoresWorkspaceActio
 		EGitScmWelcomeWorkspaceState::Folder, false, {}, EGitExecutionStatus::GitUnavailable);
 	const GitScmWelcomeModel recovered = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::Folder, false, {}, EGitExecutionStatus::Succeeded);
-	EXPECT_EQ(EGitScmWelcomeContent::MissingGit, missing.content);
-	EXPECT_EQ(kGitUnavailableFallback, missing.message);
-	ASSERT_EQ(1U, missing.actions.size());
-	EXPECT_EQ(L"Details", missing.actions[0].label);
+	EXPECT_EQ(EGitScmWelcomeContent::MissingGit, missing.Content());
+	EXPECT_EQ(kGitUnavailableFallback, missing.Message());
+	ASSERT_EQ(1U, missing.Actions().size());
+	EXPECT_EQ(L"Details", missing.Actions()[0].label);
 	EXPECT_EQ(BuildGitScmWelcomeModel(EGitScmWelcomeWorkspaceState::Folder, false), recovered);
 
 	const GitScmWelcomeModel withProvider = BuildGitScmWelcomeModel(
 		EGitScmWelcomeWorkspaceState::Folder, true, {}, EGitExecutionStatus::GitUnavailable);
-	EXPECT_EQ(EGitScmWelcomeContent::None, withProvider.content);
-	EXPECT_TRUE(withProvider.actions.empty());
+	EXPECT_EQ(EGitScmWelcomeContent::None, withProvider.Content());
+	EXPECT_TRUE(withProvider.Actions().empty());
 }

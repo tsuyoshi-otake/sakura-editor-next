@@ -1,6 +1,6 @@
 /*! @file */
 #include "pch.h"
-#include "terminal/window/TerminalWheelInput.h"
+#include "terminal/presentation/TerminalWheelInput.h"
 
 #include <Windows.h>
 

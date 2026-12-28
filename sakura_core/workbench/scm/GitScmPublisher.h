@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -57,7 +58,8 @@ struct GitResourceGroupSet final {
 	bool untracked{};
 
 	[[nodiscard]] bool Any() const noexcept { return merge || index || workingTree || untracked; }
-	[[nodiscard]] bool operator==(const GitResourceGroupSet&) const noexcept = default;
+	[[nodiscard]]
+	friend bool operator==(const GitResourceGroupSet&, const GitResourceGroupSet&) noexcept = default;
 };
 
 //! File the change the way upstream's model state update does.
@@ -137,10 +139,13 @@ struct GitResourceGroupSet final {
 //! concept it does not own, and an extension-contributed provider simply has no
 //! entry rather than an invented one.
 //!
-struct GitResourceDecoration final {
-	//! `Uri::ToString()` of the resource, which is the join key.
-	std::wstring resourceUri;
-	wchar_t letter{ L'M' };
+class GitResourceDecoration final {
+public:
+	GitResourceDecoration(std::wstring uri, wchar_t letter, EGitFileStatus status)
+		: m_uri(std::move(uri)), m_letter(letter), m_status(status) {}
+	//! Uri::ToString() of the resource, which is the join key.
+	[[nodiscard]] const std::wstring& ResourceUri() const noexcept { return m_uri; }
+	[[nodiscard]] wchar_t Letter() const noexcept { return m_letter; }
 	/*!
 		@brief The status the badge was derived from.
 
@@ -150,7 +155,12 @@ struct GitResourceDecoration final {
 		decoration the SCM view badges without either surface resolving a theme
 		color for the other.
 	*/
-	EGitFileStatus status{ EGitFileStatus::Modified };
+	[[nodiscard]] EGitFileStatus Status() const noexcept { return m_status; }
+
+private:
+	std::wstring m_uri;
+	wchar_t m_letter;
+	EGitFileStatus m_status;
 };
 
 /*!
@@ -175,27 +185,61 @@ struct GitResourceDecoration final {
 //! legitimately occupies a row in Staged Changes and one in Changes, and those
 //! two rows stage and unstage different things.
 //!
-struct GitResourceOperand final {
-	//! `Uri::ToString()` of the resource, which is half the join key.
-	std::wstring resourceUri;
-	//! The operand itself; `resource.group` is the other half of the key.
-	GitStageResource resource;
+class GitResourceOperand final {
+public:
+	GitResourceOperand(std::wstring uri, GitStageResource resource)
+		: m_uri(std::move(uri)), m_resource(std::move(resource)) {}
+	//! The resource URI and group jointly identify one row.
+	[[nodiscard]] const std::wstring& ResourceUri() const noexcept { return m_uri; }
+	[[nodiscard]] const GitStageResource& Resource() const noexcept { return m_resource; }
+
+private:
+	std::wstring m_uri;
+	GitStageResource m_resource;
 };
 
 //! One fully built provider snapshot, ready to be applied to the service.
-struct GitPublication final {
-	ScmProviderState provider;
+class GitPublication final {
+public:
+	GitPublication(ScmProviderState provider, std::vector<GitResourceDecoration> decorations,
+		std::vector<GitResourceOperand> operands, std::vector<std::wstring> rejectedPaths)
+		: m_provider(std::move(provider)), m_decorations(std::move(decorations)),
+		m_operands(std::move(operands)), m_rejectedPaths(std::move(rejectedPaths)) {}
+
+	[[nodiscard]] const ScmProviderState& Provider() const noexcept { return m_provider; }
 	//! One entry per published resource URI, in group order.
-	std::vector<GitResourceDecoration> decorations;
+	[[nodiscard]] const std::vector<GitResourceDecoration>& Decorations() const noexcept { return m_decorations; }
 	//! One entry per published *row*, in the change walk's order rather than in
 	//! group order — the groups are four separate lists, and a consumer joins on
 	//! `(resourceUri, resource.group)` instead of on position. Derived by the same
 	//! walk that builds the groups, so a row the view renders and the operand a
 	//! menu names cannot describe different things.
-	std::vector<GitResourceOperand> operands;
+	[[nodiscard]] const std::vector<GitResourceOperand>& Operands() const noexcept { return m_operands; }
 	//! Paths that could not be expressed as a file URI. Reported rather than
 	//! dropped, so an unrepresentable path is never mistaken for a clean tree.
-	std::vector<std::wstring> rejectedPaths;
+	[[nodiscard]] const std::vector<std::wstring>& RejectedPaths() const noexcept { return m_rejectedPaths; }
+
+	//! Apply a local draft only when consuming the complete provider. The
+	//! read-only publication has no input and receives no draft.
+	[[nodiscard]] ScmProviderState TakeProvider(std::optional<std::string> draft) noexcept
+	{
+		if (draft) m_provider.RestoreDraft(std::move(*draft));
+		return std::move(m_provider);
+	}
+
+	//! Replace the two lookup tables together after the provider is accepted.
+	void TransferRows(std::vector<GitResourceDecoration>& decorations,
+		std::vector<GitResourceOperand>& operands) noexcept
+	{
+		decorations = std::move(m_decorations);
+		operands = std::move(m_operands);
+	}
+
+private:
+	ScmProviderState m_provider;
+	std::vector<GitResourceDecoration> m_decorations;
+	std::vector<GitResourceOperand> m_operands;
+	std::vector<std::wstring> m_rejectedPaths;
 };
 
 //!
@@ -248,12 +292,22 @@ using GitReadOnlyUriResolver = std::function<std::optional<platform::uri::Uri>(s
 //! operand — the same path legitimately occupies a row in Staged Changes and a
 //! row in Changes, and those two rows compare different pairs of texts.
 //!
-struct GitDiffRowEntry final {
-	//! Half the join key; `row.path` is the other half.
-	EGitResourceGroup group{ EGitResourceGroup::WorkingTree };
-	GitDiffRow row;
+class GitDiffRowEntry final {
+public:
+	GitDiffRowEntry(EGitResourceGroup group, GitDiffRow row)
+		: m_group(group), m_row(std::move(row)) {}
 
-	[[nodiscard]] bool operator==(const GitDiffRowEntry&) const = default;
+	[[nodiscard]] EGitResourceGroup Group() const noexcept { return m_group; }
+	[[nodiscard]] const GitDiffRow& Row() const noexcept { return m_row; }
+
+	[[nodiscard]] bool Matches(EGitResourceGroup group, std::wstring_view path) const noexcept
+	{
+		return m_group == group && m_row.Path() == path;
+	}
+
+private:
+	EGitResourceGroup m_group;
+	GitDiffRow m_row;
 };
 
 //!
@@ -267,7 +321,7 @@ struct GitDiffRowEntry final {
 //! is what keeps the diff a command opens from being the one a stale snapshot
 //! described.
 //!
-//! `GitDiffRow::stagedInIndex` is decided per change rather than per row,
+//! `GitDiffRow::StagedInIndex()` is decided per change rather than per row,
 //! because upstream's `sanitizeRef('~')` looks the path up in the index group
 //! regardless of which group's row was clicked.
 //!
@@ -313,7 +367,7 @@ public:
 	[[nodiscard]] EScmOperationStatus SetInputBoxValue(std::string value);
 
 	//! The last recorded commit message. Empty before anything was typed.
-	[[nodiscard]] const std::string& InputBoxValue() const noexcept { return m_inputBox.value; }
+	[[nodiscard]] const std::string& InputBoxValue() const noexcept { return m_inputBox.Value(); }
 	//! The last published box, whose placeholder names the branch being committed to.
 	[[nodiscard]] const ScmInputBoxState& InputBox() const noexcept { return m_inputBox; }
 

@@ -98,19 +98,19 @@ std::optional<platform::uri::Uri> CanonicalizeUri(const platform::uri::Uri& uri)
 {
 	if (_wcsicmp(uri.Scheme().c_str(), L"file") == 0) {
 		const auto windowsPath = uri.ToWindowsPath();
-		if (!windowsPath.value) return std::nullopt;
-		auto path = *windowsPath.value;
+		if (!windowsPath.Value()) return std::nullopt;
+		auto path = *windowsPath.Value();
 		std::replace(path.begin(), path.end(), L'/', L'\\');
 		if (path.size() >= 2U && path[1] == L':' && path[0] >= L'a' && path[0] <= L'z') {
 			path[0] = static_cast<wchar_t>(path[0] - L'a' + L'A');
 		}
 		auto reparsed = platform::uri::Uri::FromWindowsPath(path);
 		if (!reparsed) return std::nullopt;
-		return std::move(*reparsed.value);
+		return std::move(reparsed).TakeValue();
 	}
 	auto reparsed = platform::uri::Uri::Parse(uri.ToString());
 	if (!reparsed) return std::nullopt;
-	return std::move(*reparsed.value);
+	return std::move(reparsed).TakeValue();
 }
 
 bool IsWorkspaceUri(const platform::uri::Uri& uri) noexcept
@@ -135,8 +135,8 @@ std::optional<ERecentlyOpenedWorkspaceKind> ParseKind(std::wstring_view value) n
 
 std::optional<RecentlyOpenedWorkspaceEntry> NormalizeForStorage(RecentlyOpenedWorkspaceEntry entry)
 {
-	if (!project_catalog::ValidBinding(entry.uri, entry.remoteIdentity,
-		entry.kind == ERecentlyOpenedWorkspaceKind::Workspace)) return std::nullopt;
+	if (!project_catalog::ValidBinding(entry.Uri(), entry.RemoteIdentity(),
+		entry.Kind() == ERecentlyOpenedWorkspaceKind::Workspace)) return std::nullopt;
 	return CRecentlyOpenedWorkspaceService::Normalize(std::move(entry));
 }
 
@@ -162,9 +162,9 @@ RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::Load()
 			loaded.diagnostic.empty() ? "recent workspace store read failed" : loaded.diagnostic };
 	}
 	std::string diagnostic;
-	const auto decoded = Decode(*loaded.payload, diagnostic);
+	auto decoded = Decode(*loaded.payload, diagnostic);
 	if (!decoded) return { ERecentlyOpenedWorkspaceOutcome::Failed, std::move(diagnostic) };
-	m_entries = *decoded;
+	m_entries = std::move(*decoded);
 	m_failedLoad = false;
 	return { ERecentlyOpenedWorkspaceOutcome::Succeeded, std::move(diagnostic) };
 }
@@ -184,10 +184,10 @@ RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::RecordSuccessfulO
 		next.push_back(*normalized);
 		for (const auto& current : m_entries) {
 			if (project_catalog::SameAccount(current, *normalized)) {
-				if (current.remoteIdentity != normalized->remoteIdentity) {
+				if (current.RemoteIdentity() != normalized->RemoteIdentity()) {
 					return { ERecentlyOpenedWorkspaceOutcome::Failed, "recent workspace binding changed" };
 				}
-				if (!next.front().label) next.front().label = current.label;
+				if (!next.front().Label() && current.Label()) next.front() = normalized->WithFallbackLabel(current.Label());
 			} else if (next.size() < kMaximumRecentlyOpenedWorkspaces) next.push_back(current);
 		}
 		const auto saved = SaveEntries(next);
@@ -219,7 +219,7 @@ RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::RemoveConfirmedNo
 		std::vector<RecentlyOpenedWorkspaceEntry> next;
 		next.reserve(m_entries.size());
 		for (const auto& current : m_entries) {
-			if (current.remoteIdentity || !platform::uri::UriIdentityService::IsEqual(current.uri, *canonical)) {
+			if (current.RemoteIdentity() || !platform::uri::UriIdentityService::IsEqual(current.Uri(), *canonical)) {
 				next.push_back(current);
 			}
 		}
@@ -264,12 +264,11 @@ RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::Clear()
 
 std::optional<RecentlyOpenedWorkspaceEntry> CRecentlyOpenedWorkspaceService::Normalize(RecentlyOpenedWorkspaceEntry entry)
 {
-	if (!IsValidLabel(entry.label)) return std::nullopt;
-	const auto uri = CanonicalizeUri(entry.uri);
+	if (!IsValidLabel(entry.Label())) return std::nullopt;
+	auto uri = CanonicalizeUri(entry.Uri());
 	if (!uri || uri->Path().empty() || uri->Query() || uri->Fragment()) return std::nullopt;
-	if (entry.kind == ERecentlyOpenedWorkspaceKind::Workspace && !IsWorkspaceUri(*uri)) return std::nullopt;
-	entry.uri = *uri;
-	return entry;
+	if (entry.Kind() == ERecentlyOpenedWorkspaceKind::Workspace && !IsWorkspaceUri(*uri)) return std::nullopt;
+	return std::move(entry).WithCanonicalUri(std::move(*uri));
 }
 
 bool CRecentlyOpenedWorkspaceService::IsValidLabel(const std::optional<std::wstring>& label) noexcept
@@ -289,7 +288,7 @@ std::optional<std::vector<RecentlyOpenedWorkspaceEntry>> CRecentlyOpenedWorkspac
 		diagnostic = "recent workspace payload is malformed";
 		return std::nullopt;
 	}
-	const auto* root = std::get_if<JsoncValue::Object>(&parsed.value->Value());
+	const auto* root = std::get_if<JsoncValue::Object>(&parsed.Document()->Value());
 	if (!root) { diagnostic = "recent workspace payload root is not an object"; return std::nullopt; }
 	const auto version = root->find(L"version");
 	const auto entries = root->find(L"entries");
@@ -314,16 +313,16 @@ std::optional<std::vector<RecentlyOpenedWorkspaceEntry>> CRecentlyOpenedWorkspac
 		const auto uriText = StringMember(*object, L"uri");
 		if (!kind || !uriText) { ignored = true; continue; }
 		const auto parsedKind = ParseKind(*kind);
-		const auto parsedUri = platform::uri::Uri::Parse(*uriText);
+		auto parsedUri = platform::uri::Uri::Parse(*uriText);
 		std::optional<std::wstring> label;
 		if (object->contains(L"label")) label = StringMember(*object, L"label");
 		if (!parsedKind || !parsedUri || (object->contains(L"label") && !label)) { ignored = true; continue; }
 		std::optional<remote::RemoteProjectIdentity> binding;
-		if (!project_catalog::DecodeBinding(*versionValue, *object, *parsedUri.value, *uriText, binding)) {
+		if (!project_catalog::DecodeBinding(*versionValue, *object, *parsedUri.Value(), *uriText, binding)) {
 			ignored = true;
 			continue;
 		}
-		auto entry = NormalizeForStorage({ *parsedKind, std::move(*parsedUri.value), std::move(label), std::move(binding) });
+		auto entry = NormalizeForStorage({ *parsedKind, std::move(parsedUri).TakeValue(), std::move(label), std::move(binding) });
 		if (!entry) { ignored = true; continue; }
 		if (std::ranges::any_of(result, [&entry](const auto& existing) {
 			return project_catalog::SameAccount(existing, *entry);
@@ -342,27 +341,27 @@ std::optional<std::string> CRecentlyOpenedWorkspaceService::Encode(const std::ve
 {
 	if (entries.size() > kMaximumRecentlyOpenedWorkspaces) return std::nullopt;
 	const bool hasRemote = std::ranges::any_of(entries, [](const auto& entry) {
-		return entry.remoteIdentity.has_value();
+		return entry.RemoteIdentity().has_value();
 	});
 	std::string result = hasRemote ? "{\"version\":2,\"entries\":[" : "{\"version\":1,\"entries\":[";
 	for (std::size_t index = 0; index < entries.size(); ++index) {
 		const auto normalized = NormalizeForStorage(entries[index]);
 		if (!normalized) return std::nullopt;
-		const auto uri = QuoteJson(normalized->uri.ToString());
+		const auto uri = QuoteJson(normalized->Uri().ToString());
 		if (!uri) return std::nullopt;
 		if (index != 0) result.push_back(',');
 		result += "{\"kind\":\"";
-		result += KindText(normalized->kind);
+		result += KindText(normalized->Kind());
 		result += "\",\"uri\":";
 		result += *uri;
-		if (normalized->label) {
-			const auto label = QuoteJson(*normalized->label);
+		if (normalized->Label()) {
+			const auto label = QuoteJson(*normalized->Label());
 			if (!label) return std::nullopt;
 			result += ",\"label\":";
 			result += *label;
 		}
-		if (normalized->remoteIdentity
-			&& !project_catalog::AppendBinding(result, *normalized->remoteIdentity, QuoteJson)) return std::nullopt;
+		if (normalized->RemoteIdentity()
+			&& !project_catalog::AppendBinding(result, *normalized->RemoteIdentity(), QuoteJson)) return std::nullopt;
 		result.push_back('}');
 		if (result.size() > kMaximumPayloadBytes) return std::nullopt;
 	}

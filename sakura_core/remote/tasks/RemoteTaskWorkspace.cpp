@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "remote/tasks/RemoteTaskWorkspace.h"
 #include "remote/identity/RemoteIdentity.h"
 #include "remote/files/RemoteFiles.h"
@@ -18,6 +19,8 @@ namespace tasks = workbench::tasks;
 // exited. Its generation book shares ownership of these two sinks, so the
 // last delivery can finish without retaining the session or the HWND.
 struct RemoteTaskWorkspace::Projection {
+private:
+	friend class RemoteTaskWorkspace;
 	workbench::problems::MarkerService markers;
 	workbench::output::OutputService output;
 	tasks::CTaskMarkerGenerationBook generations;
@@ -46,8 +49,7 @@ RemoteTaskWorkspace::RemoteTaskWorkspace(RemoteSession& session, RemoteFiles& fi
 	auto observer = tasks::MakeTaskRunObserverFactory(Markers(), Output(),
 		std::shared_ptr<tasks::CTaskMarkerGenerationBook>(m_projection, &m_projection->generations),
 		tasks::RemoteTaskObservation{ *root, state.epoch });
-	tasks::TaskExecutionServiceLimits limits;
-	limits.maximumActiveRuns = 4;
+	const tasks::TaskExecutionServiceLimits limits{ .maximumActiveRuns = 4 };
 	m_execution = std::make_unique<tasks::TaskExecutionService>(std::move(factory), limits, std::move(observer));
 	m_epoch = state.epoch;
 }
@@ -86,13 +88,12 @@ tasks::TaskCommandSelection RemoteTaskWorkspace::Select(std::wstring_view group)
 void RemoteTaskWorkspace::Start(Definition definition, std::string operation, Confirm confirm, Completion complete)
 {
 	if (!complete) return;
-	if (!Ready() || definition.generation != m_epoch) return complete(L"disconnected", {});
+	if (!Ready() || definition.Generation() != m_epoch) return complete(L"disconnected", {});
 	if (Busy()) return complete(L"busy", {});
 	if (!confirm) return complete(L"cancelled", {});
 	m_prompting = true;
 	bool consent = false;
-	try { consent = confirm(definition); }
-	catch (...) {
+	if (!platform::foundation::CallbackBoundary::Try([&] { consent = confirm(definition); })) {
 		m_prompting = false;
 		return complete(L"prompt_failed", {});
 	}
@@ -102,9 +103,7 @@ void RemoteTaskWorkspace::Start(Definition definition, std::string operation, Co
 
 	// Validate may complete inline. Keep a separate copy for the actual
 	// launch, so argument evaluation order cannot move the selection early.
-	tasks::TaskExecutionStartRequest request;
-	request.operation.operationId = std::move(operation);
-	request.definition = definition;
+	tasks::TaskExecutionStartRequest request{ tasks::TaskExecutionOperation{ std::move(operation) }, definition };
 	m_catalog.Validate(definition, [this, request = std::move(request), complete = std::move(complete)](bool current) {
 		if (!Ready()) return complete(L"disconnected", {});
 		if (!current) return complete(L"conflict", {});

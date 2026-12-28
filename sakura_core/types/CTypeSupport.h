@@ -46,7 +46,7 @@ public:
 	{
 		assert(0 <= m_nColorIdx);
 		m_pTypes = &pEditView->m_pcEditDoc->m_cDocType.GetDocumentAttribute();
-		m_pColorInfoArr = &m_pTypes->m_ColorInfoArr[m_nColorIdx];
+		m_pColorInfoArr = &m_pTypes->Syntax().Colors()[m_nColorIdx];
 
 		m_gr = nullptr;
 	}
@@ -69,17 +69,17 @@ public:
 	{
 		if (const auto* palette = theme::CThemeService::ActiveColorThemePalette()) {
 			if (m_nColorIdx == ToColorInfoArrIndex(COLORIDX_TEXT)) {
-				return palette->primaryText.ToColorRef();
+				return palette->Color(theme::ColorRole::PrimaryText).ToColorRef();
 			}
 			if (IsThemeEditorWhitespaceColor(static_cast<EColorIndexType>(m_nColorIdx))) {
 				return theme::CompositeThemeColor(
-					palette->editorWhitespaceForeground, palette->canvas).ToColorRef();
+					palette->Color(theme::ColorRole::EditorWhitespaceForeground), palette->Color(theme::ColorRole::Canvas)).ToColorRef();
 			}
 			if (m_nColorIdx == ToColorInfoArrIndex(COLORIDX_RULER)) {
-				return palette->editorLineNumberForeground.ToColorRef();
+				return palette->Color(theme::ColorRole::EditorLineNumberForeground).ToColorRef();
 			}
 		}
-		return m_pColorInfoArr->m_sColorAttr.m_cTEXT;
+		return m_pColorInfoArr->Colors().Text();
 	}
 
 	//!背景色
@@ -87,34 +87,34 @@ public:
 	{
 		if (const auto* palette = theme::CThemeService::ActiveColorThemePalette()) {
 			if (m_nColorIdx == ToColorInfoArrIndex(COLORIDX_TEXT)) {
-				return palette->canvas.ToColorRef();
+				return palette->Color(theme::ColorRole::Canvas).ToColorRef();
 			}
 			if (IsThemeEditorWhitespaceColor(static_cast<EColorIndexType>(m_nColorIdx))) {
-				return palette->canvas.ToColorRef();
+				return palette->Color(theme::ColorRole::Canvas).ToColorRef();
 			}
 			if (m_nColorIdx == ToColorInfoArrIndex(COLORIDX_RULER)) {
-				return palette->editorGutterBackground.ToColorRef();
+				return palette->Color(theme::ColorRole::EditorGutterBackground).ToColorRef();
 			}
 		}
-		return m_pColorInfoArr->m_sColorAttr.m_cBACK;
+		return m_pColorInfoArr->Colors().Background();
 	}
 
 	//!表示するかどうか
 	bool IsDisp() const
 	{
-		return m_pColorInfoArr->m_bDisp;
+		return m_pColorInfoArr->Visible();
 	}
 
 	//!太字かどうか
 	bool IsBoldFont() const
 	{
-		return m_pColorInfoArr->m_sFontAttr.m_bBoldFont;
+		return m_pColorInfoArr->Font().Bold();
 	}
 
 	//!下線を持つかどうか
 	bool HasUnderLine() const
 	{
-		return m_pColorInfoArr->m_sFontAttr.m_bUnderLine;
+		return m_pColorInfoArr->Font().Underline();
 	}
 
 	const ColorInfo& GetColorInfo() const
@@ -135,10 +135,7 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	SFONT GetTypeFont()
 	{
-		SFONT sFont;
-		sFont.m_sFontAttr = m_pColorInfoArr->m_sFontAttr;
-		sFont.m_hFont = m_pFontset->ChooseFontHandle( 0, m_pColorInfoArr->m_sFontAttr );
-		return sFont;
+		return m_pFontset->ChooseFont(0, m_pColorInfoArr->Font());
 	}
 	void SetGraphicsState_WhileThisObj(CGraphics& gr)
 	{

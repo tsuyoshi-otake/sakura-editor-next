@@ -10,6 +10,7 @@
 
 #include "workbench/layout/WorkbenchIds.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -21,8 +22,11 @@ namespace workbench::win32 {
 namespace {
 
 struct RequiredBuiltinPart {
-	std::string_view id;
-	layout::EWorkbenchPartPosition position;
+	const std::string_view id;
+	const layout::EWorkbenchPartPosition position;
+
+	constexpr RequiredBuiltinPart(std::string_view partId, layout::EWorkbenchPartPosition edge) noexcept
+		: id(partId), position(edge) {}
 };
 
 constexpr std::array kRequiredBuiltinParts{
@@ -56,11 +60,19 @@ constexpr std::uint32_t kPanelLocations =
 	LocationBit(layout::EWorkbenchViewContainerLocation::Panel);
 
 struct NativeSurfaceMapping {
-	std::string_view containerId;
-	std::string_view viewId;
+	const std::string_view containerId;
+	const std::string_view viewId;
 	//! Every location whose native host can render this surface.
-	std::uint32_t locations;
-	BuiltinActiveSurface surface;
+	const std::uint32_t locations;
+	const BuiltinActiveSurface surface;
+
+	constexpr NativeSurfaceMapping(std::string_view container, std::string_view view, std::uint32_t hosts,
+		BuiltinActiveSurface nativeSurface) noexcept
+		: containerId(container), viewId(view), locations(hosts), surface(nativeSurface) {}
+	[[nodiscard]] constexpr bool Supports(layout::EWorkbenchViewContainerLocation location) const noexcept
+	{
+		return (locations & LocationBit(location)) != 0;
+	}
 };
 
 constexpr std::array kNativeSurfaceMappings{
@@ -94,12 +106,12 @@ constexpr std::array kNativeSurfaceMappings{
 
 template<typename T>
 [[nodiscard]] const T* FindUniqueById(const std::vector<T>& states, std::string_view id,
-	std::string T::* idMember, bool& duplicate) noexcept
+	const std::string& (T::*idMember)() const noexcept, bool& duplicate) noexcept
 {
 	const T* found = nullptr;
 	duplicate = false;
 	for (const auto& state : states) {
-		if (std::string_view(state.*idMember) != id) continue;
+		if (std::string_view((state.*idMember)()) != id) continue;
 		if (found != nullptr) {
 			duplicate = true;
 			return nullptr;
@@ -112,10 +124,10 @@ template<typename T>
 [[nodiscard]] const NativeSurfaceMapping* FindNativeSurface(std::string_view containerId,
 	std::string_view viewId) noexcept
 {
-	for (const auto& mapping : kNativeSurfaceMappings) {
-		if (mapping.containerId == containerId && mapping.viewId == viewId) return &mapping;
-	}
-	return nullptr;
+	const auto found = std::ranges::find_if(kNativeSurfaceMappings, [&](const auto& mapping) {
+		return mapping.containerId == containerId && mapping.viewId == viewId;
+	});
+	return found != kNativeSurfaceMappings.end() ? &*found : nullptr;
 }
 
 //! Every ViewContainer VS Code itself declares, whether or not this shell can render it.
@@ -142,45 +154,11 @@ constexpr std::array kBuiltinViewContainerIds{
 //! closed as UnsupportedSurface.
 [[nodiscard]] bool IsBuiltinViewContainer(std::string_view containerId) noexcept
 {
-	for (const auto& id : kBuiltinViewContainerIds) {
-		if (id == containerId) return true;
-	}
-	return false;
+	return std::ranges::find(kBuiltinViewContainerIds, containerId) != kBuiltinViewContainerIds.end();
 }
 
-[[nodiscard]] std::string_view PartIdForLocation(layout::EWorkbenchViewContainerLocation location) noexcept
-{
-	switch (location) {
-	case layout::EWorkbenchViewContainerLocation::SideBar: return layout::ids::part::Sidebar;
-	case layout::EWorkbenchViewContainerLocation::Panel: return layout::ids::part::Panel;
-	case layout::EWorkbenchViewContainerLocation::AuxiliaryBar: return layout::ids::part::Auxiliarybar;
-	}
-	return {};
-}
-
-struct ActiveLocation {
-	layout::EWorkbenchViewContainerLocation location;
-	const std::optional<std::string> layout::WorkbenchActiveContainerState::* activeId;
-	std::optional<BuiltinActiveSurface> BuiltinActiveSurfaceProjection::* surface;
-};
-
-constexpr std::array kActiveLocations{
-	ActiveLocation{ layout::EWorkbenchViewContainerLocation::SideBar,
-		&layout::WorkbenchActiveContainerState::sideBar, &BuiltinActiveSurfaceProjection::sidebar },
-	ActiveLocation{ layout::EWorkbenchViewContainerLocation::Panel,
-		&layout::WorkbenchActiveContainerState::panel, &BuiltinActiveSurfaceProjection::panel },
-	ActiveLocation{ layout::EWorkbenchViewContainerLocation::AuxiliaryBar,
-		&layout::WorkbenchActiveContainerState::auxiliaryBar, &BuiltinActiveSurfaceProjection::auxiliaryBar },
-};
-
-[[nodiscard]] const ActiveLocation* FindActiveLocation(
-	layout::EWorkbenchViewContainerLocation location) noexcept
-{
-	for (const auto& activeLocation : kActiveLocations) {
-		if (activeLocation.location == location) return &activeLocation;
-	}
-	return nullptr;
-}
+using Location = layout::EWorkbenchViewContainerLocation;
+constexpr std::array kActiveLocations{ Location::SideBar, Location::Panel, Location::AuxiliaryBar };
 
 [[nodiscard]] BuiltinActiveSurfaceProjectionResult NativeSurfaceFailure(
 	EBuiltinActiveSurfaceProjectionStatus status) noexcept
@@ -192,14 +170,14 @@ constexpr std::array kActiveLocations{
 
 BuiltinPartProjectionResult ProjectBuiltinParts(const layout::WorkbenchLayoutStateSnapshot& snapshot)
 {
-	if (snapshot.schemaVersion != layout::kWorkbenchLayoutStateSchemaVersion) {
+	if (snapshot.SchemaVersion() != layout::kWorkbenchLayoutStateSchemaVersion) {
 		return { EBuiltinPartProjectionStatus::UnsupportedSchema, std::nullopt };
 	}
 
 	std::array<const layout::WorkbenchPartState*, kRequiredBuiltinParts.size()> parts{};
 	std::array<std::size_t, kRequiredBuiltinParts.size()> counts{};
-	for (const auto& part : snapshot.parts) {
-		const auto requiredIndex = RequiredPartIndex(part.partId);
+	for (const auto& part : snapshot.Parts()) {
+		const auto requiredIndex = RequiredPartIndex(part.PartId());
 		if (!requiredIndex) continue;
 		++counts[*requiredIndex];
 		if (counts[*requiredIndex] == 1) parts[*requiredIndex] = &part;
@@ -212,20 +190,20 @@ BuiltinPartProjectionResult ProjectBuiltinParts(const layout::WorkbenchLayoutSta
 
 	for (std::size_t index = 0; index < parts.size(); ++index) {
 		const auto& part = *parts[index];
-		if (part.position != kRequiredBuiltinParts[index].position) {
+		if (part.Position() != kRequiredBuiltinParts[index].position) {
 			return { EBuiltinPartProjectionStatus::UnsupportedPosition, std::nullopt };
 		}
-		if (part.committedExtentDip
-			&& (*part.committedExtentDip == 0
-				|| *part.committedExtentDip > layout::kMaximumWorkbenchLayoutCommittedExtentDip)) {
+		if (part.CommittedExtentDip()
+			&& (*part.CommittedExtentDip() == 0
+				|| *part.CommittedExtentDip() > layout::kMaximumWorkbenchLayoutCommittedExtentDip)) {
 			return { EBuiltinPartProjectionStatus::InvalidExtent, std::nullopt };
 		}
 	}
 
 	BuiltinPartProjection projection{
-		{ parts[0]->visible, parts[0]->committedExtentDip },
-		{ parts[1]->visible, parts[1]->committedExtentDip },
-		{ parts[2]->visible, parts[2]->committedExtentDip },
+		{ parts[0]->Visible(), parts[0]->CommittedExtentDip() },
+		{ parts[1]->Visible(), parts[1]->CommittedExtentDip() },
+		{ parts[2]->Visible(), parts[2]->CommittedExtentDip() },
 	};
 	return { EBuiltinPartProjectionStatus::Succeeded, std::move(projection) };
 }
@@ -233,139 +211,145 @@ BuiltinPartProjectionResult ProjectBuiltinParts(const layout::WorkbenchLayoutSta
 BuiltinActiveSurfaceProjectionResult ProjectBuiltinActiveSurfaces(
 	const layout::WorkbenchLayoutStateSnapshot& snapshot)
 {
-	if (snapshot.schemaVersion != layout::kWorkbenchLayoutStateSchemaVersion) {
+	if (snapshot.SchemaVersion() != layout::kWorkbenchLayoutStateSchemaVersion) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::UnsupportedSchema);
 	}
 
-	BuiltinActiveSurfaceProjection projection;
-	for (const auto& activeLocation : kActiveLocations) {
-		const auto& activeId = snapshot.activeContainers.*(activeLocation.activeId);
+	// Keep partially resolved surfaces local. Publish all three positions and
+	// their independently validated focus target only after every check passes.
+	std::array<std::optional<BuiltinActiveSurface>, kActiveLocations.size()> surfaces{};
+	const auto publish = [&](std::optional<BuiltinActiveSurface> focus = std::nullopt) {
+		return BuiltinActiveSurfaceProjectionResult{ EBuiltinActiveSurfaceProjectionStatus::Succeeded,
+			BuiltinActiveSurfaceProjection{ surfaces[0], surfaces[1], surfaces[2], focus } };
+	};
+	for (std::size_t index = 0; index < kActiveLocations.size(); ++index) {
+		const auto activeLocation = kActiveLocations[index];
+		const auto& activeId = snapshot.ActiveContainers().At(activeLocation);
 		if (!activeId) continue;
 		// Unknown persisted containers have no built-in native surface. Leave the slot unset so
 		// stale state cannot abort projection of the supported shell.
 		if (!IsBuiltinViewContainer(*activeId)) continue;
 
 		bool duplicateContainer = false;
-		const auto* container = FindUniqueById(snapshot.containers, *activeId,
-			&layout::WorkbenchViewContainerState::containerId, duplicateContainer);
+		const auto* container = FindUniqueById(snapshot.Containers(), *activeId,
+			&layout::WorkbenchViewContainerState::ContainerId, duplicateContainer);
 		if (duplicateContainer) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::DuplicateContainer);
-		if (container == nullptr || container->location != activeLocation.location || !container->visible) {
+		if (container == nullptr || container->Location() != activeLocation || !container->Visible()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidActiveContainer);
 		}
-		if (!container->activeViewId) {
+		if (!container->ActiveViewId()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidActiveView);
 		}
 
 		bool duplicateView = false;
-		const auto* view = FindUniqueById(snapshot.views, *container->activeViewId,
-			&layout::WorkbenchViewState::viewId, duplicateView);
+		const auto* view = FindUniqueById(snapshot.Views(), *container->ActiveViewId(),
+			&layout::WorkbenchViewState::ViewId, duplicateView);
 		if (duplicateView) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::DuplicateView);
-		if (view == nullptr || view->containerId != container->containerId || !view->visible) {
+		if (view == nullptr || view->ContainerId() != container->ContainerId() || !view->Visible()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidActiveView);
 		}
 
-		const auto* mapping = FindNativeSurface(container->containerId, view->viewId);
-		if (mapping == nullptr || (mapping->locations & LocationBit(activeLocation.location)) == 0) {
+		const auto* mapping = FindNativeSurface(container->ContainerId(), view->ViewId());
+		if (mapping == nullptr || !mapping->Supports(activeLocation)) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::UnsupportedSurface);
 		}
-		projection.*(activeLocation.surface) = mapping->surface;
+		surfaces[index] = mapping->surface;
 	}
 
-	const auto& focus = snapshot.focus;
-	if (!focus.partId && !focus.containerId && !focus.viewId) {
-		return { EBuiltinActiveSurfaceProjectionStatus::Succeeded, std::move(projection) };
+	const auto& focus = snapshot.Focus();
+	if (!focus.PartId() && !focus.ContainerId() && !focus.ViewId()) {
+		return publish();
 	}
-	if (!focus.viewId && !focus.containerId) {
+	if (!focus.ViewId() && !focus.ContainerId()) {
 		bool duplicatePart = false;
-		const auto* part = FindUniqueById(snapshot.parts, *focus.partId,
-			&layout::WorkbenchPartState::partId, duplicatePart);
+		const auto* part = FindUniqueById(snapshot.Parts(), *focus.PartId(),
+			&layout::WorkbenchPartState::PartId, duplicatePart);
 		if (duplicatePart) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InconsistentHierarchy);
-		if (part == nullptr || !part->visible) {
+		if (part == nullptr || !part->Visible()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 		}
-		if (part->partId == layout::ids::part::Editor) projection.focus = BuiltinActiveSurface::Editor;
+		if (part->PartId() == layout::ids::part::Editor) return publish(BuiltinActiveSurface::Editor);
 		// Other valid part-only focus states have no supported ViewContainer/View host.
-		return { EBuiltinActiveSurfaceProjectionStatus::Succeeded, std::move(projection) };
+		return publish();
 	}
 
 	const layout::WorkbenchViewContainerState* focusedContainer = nullptr;
-	if (focus.containerId) {
+	if (focus.ContainerId()) {
 		bool duplicateContainer = false;
-		focusedContainer = FindUniqueById(snapshot.containers, *focus.containerId,
-			&layout::WorkbenchViewContainerState::containerId, duplicateContainer);
+		focusedContainer = FindUniqueById(snapshot.Containers(), *focus.ContainerId(),
+			&layout::WorkbenchViewContainerState::ContainerId, duplicateContainer);
 		if (duplicateContainer) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::DuplicateContainer);
-		if (focusedContainer == nullptr || !focusedContainer->visible) {
+		if (focusedContainer == nullptr || !focusedContainer->Visible()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 		}
 	}
 
 	const layout::WorkbenchViewState* focusedView = nullptr;
-	if (focus.viewId) {
+	if (focus.ViewId()) {
 		bool duplicateView = false;
-		focusedView = FindUniqueById(snapshot.views, *focus.viewId,
-			&layout::WorkbenchViewState::viewId, duplicateView);
+		focusedView = FindUniqueById(snapshot.Views(), *focus.ViewId(),
+			&layout::WorkbenchViewState::ViewId, duplicateView);
 		if (duplicateView) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::DuplicateView);
-		if (focusedView == nullptr || !focusedView->visible) {
+		if (focusedView == nullptr || !focusedView->Visible()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 		}
-		if (focusedContainer != nullptr && focusedContainer->containerId != focusedView->containerId) {
+		if (focusedContainer != nullptr && focusedContainer->ContainerId() != focusedView->ContainerId()) {
 			return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InconsistentHierarchy);
 		}
 		if (focusedContainer == nullptr) {
 			bool duplicateContainer = false;
-			focusedContainer = FindUniqueById(snapshot.containers, focusedView->containerId,
-				&layout::WorkbenchViewContainerState::containerId, duplicateContainer);
+			focusedContainer = FindUniqueById(snapshot.Containers(), focusedView->ContainerId(),
+				&layout::WorkbenchViewContainerState::ContainerId, duplicateContainer);
 			if (duplicateContainer) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::DuplicateContainer);
-			if (focusedContainer == nullptr || !focusedContainer->visible) {
+			if (focusedContainer == nullptr || !focusedContainer->Visible()) {
 				return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 			}
 		}
 	}
 
 	// Unknown persisted focus has no built-in surface and is left unset.
-	if (!IsBuiltinViewContainer(focusedContainer->containerId)) {
-		return { EBuiltinActiveSurfaceProjectionStatus::Succeeded, std::move(projection) };
+	if (!IsBuiltinViewContainer(focusedContainer->ContainerId())) {
+		return publish();
 	}
-	if (!focusedContainer->activeViewId) {
+	if (!focusedContainer->ActiveViewId()) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 	}
 	bool duplicateActiveView = false;
-	const auto* activeView = FindUniqueById(snapshot.views, *focusedContainer->activeViewId,
-		&layout::WorkbenchViewState::viewId, duplicateActiveView);
+	const auto* activeView = FindUniqueById(snapshot.Views(), *focusedContainer->ActiveViewId(),
+		&layout::WorkbenchViewState::ViewId, duplicateActiveView);
 	if (duplicateActiveView) return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::DuplicateView);
-	if (activeView == nullptr || !activeView->visible || activeView->containerId != focusedContainer->containerId) {
+	if (activeView == nullptr || !activeView->Visible() || activeView->ContainerId() != focusedContainer->ContainerId()) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 	}
-	if (focusedView != nullptr && focusedView->viewId != activeView->viewId) {
+	if (focusedView != nullptr && focusedView->ViewId() != activeView->ViewId()) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 	}
 
-	const auto* mapping = FindNativeSurface(focusedContainer->containerId, activeView->viewId);
-	if (mapping == nullptr || (mapping->locations & LocationBit(focusedContainer->location)) == 0) {
+	const auto* mapping = FindNativeSurface(focusedContainer->ContainerId(), activeView->ViewId());
+	if (mapping == nullptr || !mapping->Supports(focusedContainer->Location())) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::UnsupportedSurface);
 	}
 	// The container's own committed location decides the Part, so a relocated container
 	// resolves against the Secondary Side Bar rather than its original home.
-	const auto* activeLocation = FindActiveLocation(focusedContainer->location);
-	if (activeLocation == nullptr) {
+	const auto location = focusedContainer->Location();
+	if (std::find(kActiveLocations.begin(), kActiveLocations.end(), location) == kActiveLocations.end()) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InconsistentHierarchy);
 	}
-	const auto& activeId = snapshot.activeContainers.*(activeLocation->activeId);
-	if (!activeId || *activeId != focusedContainer->containerId) {
+	const auto& activeId = snapshot.ActiveContainers().At(location);
+	if (!activeId || *activeId != focusedContainer->ContainerId()) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InvalidFocus);
 	}
 
-	const auto requiredPartId = PartIdForLocation(focusedContainer->location);
-	const auto& focusPartId = focus.partId ? *focus.partId : requiredPartId;
+	const auto requiredPartId = layout::ContainerPartId(focusedContainer->Location());
+	const auto& focusPartId = focus.PartId() ? *focus.PartId() : requiredPartId;
 	bool duplicatePart = false;
-	const auto* part = FindUniqueById(snapshot.parts, focusPartId,
-		&layout::WorkbenchPartState::partId, duplicatePart);
-	if (duplicatePart || part == nullptr || !part->visible || part->partId != requiredPartId) {
+	const auto* part = FindUniqueById(snapshot.Parts(), focusPartId,
+		&layout::WorkbenchPartState::PartId, duplicatePart);
+	if (duplicatePart || part == nullptr || !part->Visible() || part->PartId() != requiredPartId) {
 		return NativeSurfaceFailure(EBuiltinActiveSurfaceProjectionStatus::InconsistentHierarchy);
 	}
 
-	projection.focus = mapping->surface;
-	return { EBuiltinActiveSurfaceProjectionStatus::Succeeded, std::move(projection) };
+	return publish(mapping->surface);
 }
 
 BuiltinWorkbenchProjectionResult ProjectBuiltinWorkbench(

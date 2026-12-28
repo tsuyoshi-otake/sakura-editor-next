@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "StdAfx.h"
+#include "cxx/WindowMessage.hpp"
+#include <sakura/foundation/CallbackBoundary.h>
+#include "util/WindowTimer.h"
 #include "tex/TexPreview.h"
 
 #include "CSelectLang.h"
@@ -40,7 +43,7 @@ UINT Message(Status status)
 	}
 }
 
-void Export(HWND owner, const Pdf& document)
+void Export(cxx::WindowMessage::Handle owner, const Pdf& document)
 {
 	std::array<wchar_t, MAX_PATH> path{};
 	OPENFILENAMEW dialog{};
@@ -70,8 +73,8 @@ void Export(HWND owner, const Pdf& document)
 }
 
 struct Completed {
-	std::shared_ptr<const Pdf> document;
-	Page page;
+	std::shared_ptr<const Pdf> document{};
+	Page page{};
 };
 
 } // namespace
@@ -90,7 +93,7 @@ public:
 
 	bool Busy() const { return m_window && (m_pending.valid() || m_exporting); }
 
-	bool Open(HWND owner, const std::wstring& name)
+	bool Open(cxx::WindowMessage::Handle owner, const std::wstring& name)
 	{
 		if (!m_cancel) return false;
 		WNDCLASSW type{};
@@ -107,14 +110,14 @@ public:
 		work = screen.rcWork;
 		const int width = std::min<int>(::MulDiv(740, dpi, 96), work.right - work.left);
 		const int height = std::min<int>(::MulDiv(920, dpi, 96), work.bottom - work.top);
-		const HWND window = ::CreateWindowExW(0, kClass, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+		const auto window = ::CreateWindowExW(0, kClass, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			work.right - width, work.top, width, height, owner, nullptr, type.hInstance, this);
 		if (!window) return false;
 		const auto button = [&](int id, const std::wstring& label) {
-			const HWND control = ::CreateWindowExW(0, L"BUTTON", label.c_str(),
+			const auto control = ::CreateWindowExW(0, L"BUTTON", label.c_str(),
 				WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED, 0, 0, 1, 1, window,
 				reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), type.hInstance, nullptr);
-			if (control) ::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(::GetStockObject(DEFAULT_GUI_FONT)), 0);
+			if (control) ::SendMessageW(control, WM_SETFONT, cxx::WindowMessage::ToWord(::GetStockObject(DEFAULT_GUI_FONT)), 0);
 			return control != nullptr;
 		};
 		if (!button(kPrevious, Text(STR_WORKBENCH_TEX_PREV)) || !button(kNext, Text(STR_WORKBENCH_TEX_NEXT))
@@ -131,20 +134,20 @@ public:
 		m_status = Text(STR_WORKBENCH_TEX_WAIT);
 		m_page = {};
 		Controls();
-		if (!::SetTimer(m_window, kPoll, 60, nullptr)) return false;
-		try {
+		if (!m_poll.Arm(m_window, kPoll, 60)) return false;
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			m_pending = std::async(std::launch::async, [number, pdf = std::move(pdf), cancel = m_cancel,
-				source = std::move(source), build]() mutable -> Completed {
+				source = std::move(source), build]() -> Completed {
 				try {
-					if (!pdf) pdf = std::make_shared<Pdf>(LoadLocal(source, build, cancel));
-					if (pdf->status != Status::Ready) return { pdf, { pdf->status } };
-					return { pdf, RenderPage(pdf->bytes, number, cancel) };
+					const auto document = pdf ? pdf : std::make_shared<Pdf>(LoadLocal(source, build, cancel));
+					if (document->status != Status::Ready) return { document, { document->status } };
+					return { document, RenderPage(document->bytes, number, cancel) };
 				} catch (const std::exception&) {
 					return { {}, { build ? Status::BuildFailed : Status::PdfUnavailable } };
 				}
 			});
-		} catch (...) {
-			::KillTimer(m_window, kPoll);
+		})) {
+			m_poll.Stop();
 			return false;
 		}
 		return true;
@@ -154,7 +157,7 @@ private:
 	void Poll()
 	{
 		if (!m_pending.valid() || m_pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-		::KillTimer(m_window, kPoll);
+		m_poll.Stop();
 		auto completed = m_pending.get();
 		m_document = std::move(completed.document);
 		m_page = std::move(completed.page);
@@ -260,7 +263,7 @@ private:
 		::EndPaint(m_window, &paint);
 	}
 
-	static LRESULT CALLBACK Procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept
+	static LRESULT CALLBACK Procedure(cxx::WindowMessage::Handle window, UINT msg, cxx::WindowMessage::Word wp, cxx::WindowMessage::Long lp) noexcept
 	{
 		if (msg == WM_NCCREATE) {
 			auto* self = static_cast<PreviewWindow*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
@@ -271,16 +274,16 @@ private:
 		if (!self) return ::DefWindowProcW(window, msg, wp, lp);
 		if (msg == WM_NCDESTROY) {
 			::SetEvent(self->m_cancel);
-			::KillTimer(window, kPoll);
+			self->m_poll.Stop();
 			self->m_window = nullptr;
 			::SetWindowLongPtrW(window, GWLP_USERDATA, 0);
 			return ::DefWindowProcW(window, msg, wp, lp);
 		}
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> LRESULT {
 			const auto lifetime = self->weak_from_this().lock();
 			switch (msg) {
 			case WM_TIMER:
-				if (wp == kPoll) self->Poll();
+				if (self->m_poll.Matches(wp)) self->Poll();
 				return 0;
 			case WM_COMMAND:
 				if (LOWORD(wp) == kPrevious || LOWORD(wp) == kNext) self->ChangePage(LOWORD(wp) == kNext);
@@ -338,16 +341,17 @@ private:
 				return 0;
 			case WM_PAINT: self->Paint(); return 0;
 			}
-		} catch (...) {
-			::KillTimer(window, kPoll);
+			return ::DefWindowProcW(window, msg, wp, lp);
+		}, [&]() -> LRESULT {
+			self->m_poll.Stop();
 			::PostMessageW(window, WM_CLOSE, 0, 0);
 			return 0;
-		}
-		return ::DefWindowProcW(window, msg, wp, lp);
+		});
 	}
 
 	workbench::rendering::CGdiBackBuffer m_buffer;
-	HWND m_window{};
+	cxx::WindowMessage::Handle m_window{};
+	sakura::win32::WindowTimer m_poll;
 	HANDLE m_cancel = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	std::future<Completed> m_pending;
 	std::shared_ptr<const Pdf> m_document;
@@ -358,7 +362,7 @@ private:
 	bool m_exporting{};
 };
 
-PreviewResult PreviewLocal(std::shared_ptr<PreviewWindow>& window, HWND parent, std::wstring source, bool build)
+PreviewResult PreviewLocal(std::shared_ptr<PreviewWindow>& window, cxx::WindowMessage::Handle parent, std::wstring source, bool build)
 {
 	if (window && window->Busy()) return PreviewResult::Busy;
 	auto preview = std::make_shared<PreviewWindow>();
@@ -367,7 +371,7 @@ PreviewResult PreviewLocal(std::shared_ptr<PreviewWindow>& window, HWND parent, 
 	return PreviewResult::Started;
 }
 
-PreviewResult PreviewRemote(std::shared_ptr<PreviewWindow>& window, HWND parent, std::wstring resourceUri,
+PreviewResult PreviewRemote(std::shared_ptr<PreviewWindow>& window, cxx::WindowMessage::Handle parent, const std::wstring& resourceUri,
 	std::vector<std::uint8_t> bytes)
 {
 	if (window && window->Busy()) return PreviewResult::Busy;

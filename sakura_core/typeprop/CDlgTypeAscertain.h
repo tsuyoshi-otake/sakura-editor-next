@@ -15,6 +15,10 @@
 #define SAKURA_CDLGTYPEASCERTAIN_7000A035_D26C_4FB2_AE75_6A63F3F806B9_H_
 #pragma once
 
+#include <optional>
+#include <string>
+#include <utility>
+
 #include "dlg/CDialog.h"
 /*-----------------------------------------------------------------------
 クラスの宣言
@@ -25,21 +29,22 @@
 class CDlgTypeAscertain final : public CDialog
 {
 public:
-	// 型
-	struct SAscertainInfo {
-		std::wstring	sImportFile;	//!< in インポートファイル名
-		std::wstring	sTypeNameTo;	//!< in タイプ名（インポート先）
-		std::wstring	sTypeNameFile;	//!< in タイプ名（ファイルから）
-		int 			nColorType;		//!< out 文書種類(カラーコピー用)
-		std::wstring	sColorFile;		//!< out 色設定ファイル名
-		bool			bAddType;		//!< out タイプを追加する
+	class Selection final {
+	public:
+		Selection(int colorType, std::wstring colorFile, bool addType)
+			: m_colorType(colorType), m_colorFile(std::move(colorFile)), m_addType(addType) {}
+		[[nodiscard]] int ColorType() const noexcept { return m_colorType; }
+		[[nodiscard]] const std::wstring& ColorFile() const noexcept { return m_colorFile; }
+		[[nodiscard]] bool AddType() const noexcept { return m_addType; }
+
+	private:
+		int m_colorType;           //!< 文書種類(カラーコピー用)
+		std::wstring m_colorFile;  //!< 色設定ファイル名
+		bool m_addType;            //!< タイプを追加する
 	};
 
-public:
-	//  Constructors
-	CDlgTypeAscertain();
-	// モーダルダイアログの表示
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, SAscertainInfo* psAscertainInfo );	/* モーダルダイアログの表示 */
+	CDlgTypeAscertain(std::wstring importFile, std::wstring targetName, std::wstring fileTypeName);
+	[[nodiscard]] std::optional<Selection> DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent);
 
 protected:
 	// 実装ヘルパ関数
@@ -48,6 +53,9 @@ protected:
 	LPVOID GetHelpIdTable(void) override;
 
 private:
-	SAscertainInfo* m_psi;			// インターフェース
+	const std::wstring m_importFile;
+	const std::wstring m_targetName;
+	const std::wstring m_fileTypeName;
+	std::optional<Selection> m_selection;
 };
 #endif /* SAKURA_CDLGTYPEASCERTAIN_7000A035_D26C_4FB2_AE75_6A63F3F806B9_H_ */

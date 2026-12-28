@@ -43,7 +43,7 @@ std::optional<ControlPlatformEndpointSnapshot> CControlPlatformEndpointDiscovery
 	const ControlPlatformEndpointReadRequirements& requirements)
 {
 	auto result = ReadDetailed(requirements);
-	return std::move(result.snapshot);
+	return std::move(result).TakeSnapshot();
 }
 
 ControlPlatformEndpointDiscoveryResult CControlPlatformEndpointDiscoveryReader::ReadDetailed(
@@ -61,10 +61,10 @@ ControlPlatformEndpointDiscoveryResult CControlPlatformEndpointDiscoveryReader::
 
 	if (!m_open) {
 		auto opened = OpenLocked();
-		if (opened.disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) return opened;
+		if (opened.Disposition() != EControlPlatformEndpointDiscoveryDisposition::Discovered) return opened;
 	}
 	auto result = m_endpoint.ReadDetailed(requirements);
-	if (result.disposition == EControlPlatformEndpointDiscoveryDisposition::Discovered) {
+	if (result.Disposition() == EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 		return result;
 	}
 
@@ -73,11 +73,11 @@ ControlPlatformEndpointDiscoveryResult CControlPlatformEndpointDiscoveryReader::
 	// reopen so this reader never pins an unusable mapping across retries.
 	ReleaseLocked();
 	auto reopened = OpenLocked();
-	if (reopened.disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
+	if (reopened.Disposition() != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 		return reopened;
 	}
 	result = m_endpoint.ReadDetailed(requirements);
-	if (result.disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
+	if (result.Disposition() != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 		ReleaseLocked();
 	}
 	return result;
@@ -100,7 +100,7 @@ ControlPlatformEndpointDiscoveryResult CControlPlatformEndpointDiscoveryReader::
 			L"Control IPC endpoint descriptor changed before open" };
 	}
 	auto result = m_endpoint.OpenForEditorDetailed(m_profileDirectory);
-	if (result.disposition != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
+	if (result.Disposition() != EControlPlatformEndpointDiscoveryDisposition::Discovered) {
 		m_open = false;
 		return result;
 	}

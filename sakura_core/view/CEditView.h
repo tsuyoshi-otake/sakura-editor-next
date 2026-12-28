@@ -24,11 +24,14 @@
 #ifndef SAKURA_CEDITVIEW_54DE503F_6F97_4A16_8165_27F5F0D232E2_H_
 #define SAKURA_CEDITVIEW_54DE503F_6F97_4A16_8165_27F5F0D232E2_H_
 #pragma once
+#include <span>
+#include "cxx/WindowMessage.hpp"
 
 #include <Windows.h>
 #include <ObjIdl.h>  // LPDATAOBJECT
 #include <shellapi.h>  // HDROP
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -50,7 +53,6 @@
 #include "view/colors/EColorIndexType.h"
 #include "window/CTipWnd.h"
 #include "window/CAutoScrollWnd.h"
-#include "env/CDicMgr.h"
 #include "env/CMarkMgr.h"
 //	Jun. 26, 2001 genta	正規表現ライブラリの差し替え
 #include "extmodule/CBregexp.h"
@@ -60,6 +62,7 @@
 #include "basis/SakuraBasis.h"	// CLogicInt, CLayoutInt
 #include "util/container.h"		// vector_ex
 #include "util/design_template.h"
+#include "util/WindowTimer.h"
 #include "_os/CClipboard.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "view/CEditView_RenderingState.h"
@@ -68,6 +71,8 @@
 #include "senp/SenpLanguageService.h"
 #include "textmate/TextMateLineCache.h"
 
+struct CommonSetting;
+class CEditWnd;
 class CDropTarget; /// 2002/2/3 aroka ヘッダー軽量化
 class COpeBlk;///
 class CSplitBoxWnd;///
@@ -115,6 +120,7 @@ class CEditView
 , public CDocListenerEx
 {
 private:
+	CEditWnd& m_frame;
 	using CAutoMarkMgrHolder = std::unique_ptr<CAutoMarkMgr>;
 	using CCaretHolder = std::unique_ptr<CCaret>;
 	using CRulerHolder = std::unique_ptr<CRuler>;
@@ -134,7 +140,7 @@ public:
 	//! 2010.10.03 背景実装
 	bool IsBkBitmap() const{
 		return nullptr != m_pcEditDoc->m_hBackImg
-			&& 0 != GetDocument()->m_cDocType.GetDocumentAttribute().m_backImgOpacity;
+			&& 0 != GetDocument()->m_cDocType.GetDocumentAttribute().Background().Opacity();
 	}
 
 public:
@@ -152,12 +158,14 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 public:
 	/* Constructors */
-	CEditView( void );
-	~CEditView();
+	explicit CEditView(CEditWnd& frame);
+	[[nodiscard]] CEditWnd& Frame() const noexcept { return m_frame; }
+	[[nodiscard]] const CommonSetting& ViewSettings() const noexcept;
+	~CEditView() override;
 	void Close();
 	/* 初期化系メンバ関数 */
 	BOOL Create(
-		HWND		hwndParent,	//!< 親
+		cxx::WindowMessage::Handle hwndParent,	//!< 親
 		CEditDoc*	pcEditDoc,	//!< 参照するドキュメント
 		int			nMyIndex,	//!< ビューのインデックス
 		BOOL		bShow,		//!< 作成時に表示するかどうか
@@ -165,7 +173,10 @@ public:
 	);
 	void CopyViewStatus( CEditView* ) const;					/* 自分の表示状態を他のビューにコピー */
 
-	HWND GetHwnd() const { return m_hWnd; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_hWnd; }
+	//! Parent supplied to Create. The pane owns this view, never the reverse.
+	[[nodiscard]] cxx::WindowMessage::Handle GetPaneWindow() const noexcept { return m_hwndParent; }
+	[[nodiscard]] bool HasHorizontalScrollBar() const noexcept { return m_hwndHScrollBar != nullptr; }
 	void InvalidateRect(LPCRECT lpRect, BOOL bErase = FALSE) {
 		MarkRenderDamage(editor::rendering::EEditViewDamage::BaseText);
 		::InvalidateRect(m_hWnd, lpRect, bErase);
@@ -177,7 +188,7 @@ public:
 	int ReleaseDC(HDC hdc) const { return ::ReleaseDC(m_hWnd, hdc); }
 	BOOL CreateCaret(HBITMAP hBitmap, int nWidth, int nHeight) { return ::CreateCaret(m_hWnd, hBitmap, nWidth, nHeight); }
 	BOOL ClientToScreen(LPPOINT lpPoint) const { return ::ClientToScreen(m_hWnd, lpPoint); }
-	HWND SetFocus() { return ::SetFocus(m_hWnd); }
+	cxx::WindowMessage::Handle SetFocus() { return ::SetFocus(m_hWnd); }
 	BOOL GetClientRect(LPRECT lpRect) const { return ::GetClientRect(m_hWnd, lpRect); }
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -202,7 +213,8 @@ public:
 	//ドキュメントイベント
 	void OnAfterLoad(const SLoadInfo& sLoadInfo) override;
 	/* メッセージディスパッチャ */
-	LRESULT DispatchEvent(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
+	LRESULT DispatchEvent(cxx::WindowMessage::Handle hwnd, UINT uMsg,
+		cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	//
 	void OnChangeSetting();										/* 設定変更を反映させる */
 	void OnPaint(HDC _hdc, PAINTSTRUCT *pPs, BOOL bDrawFromComptibleBmp);			/* 通常の描画処理 */
@@ -241,7 +253,6 @@ public:
 	void SetMiniMapOptions(const minimap::Options& options);
 	[[nodiscard]] const minimap::Options& GetMiniMapOptions() const noexcept { return m_miniMapOptions; }
 	void SetIndentGuidesEnabled(bool enabled);
-	[[nodiscard]] bool AreIndentGuidesEnabled() const noexcept { return m_indentGuidesEnabled; }
 	[[nodiscard]] minimap::Layout CalculateMiniMapLayout() const noexcept;
 	void OnMiniMapMouseLeave();
 	void NavigateMiniMapToPointer(int y, bool centerViewport);
@@ -250,7 +261,7 @@ public:
 	void FillAlphaOverlay(HDC target, const RECT& rectangle, COLORREF color, BYTE alpha) noexcept;
 	HDC GetBackImageDC(HDC hdc);
 	void DrawBackImage(HDC hdc, RECT& rcPaint, HDC hdcBgImg);
-	void OnTimer(HWND hwnd, UINT uMsg, UINT_PTR idEvent, DWORD dwTime);
+	void OnTimer(UINT_PTR idEvent);
 	//ウィンドウ
 	void OnSize(int cx, int cy);							/* ウィンドウサイズの変更処理 */
 	void OnMove(int x, int y, int nWidth, int nHeight);
@@ -261,23 +272,28 @@ public:
 	CLayoutInt  OnVScroll(int nScrollCode, int nPos);							/* 垂直スクロールバーメッセージ処理 */
 	CLayoutInt  OnHScroll(int nScrollCode, int nPos);							/* 水平スクロールバーメッセージ処理 */
 	//マウス
-	void OnLBUTTONDOWN(WPARAM fwKeys, int _xPos, int _yPos);				/* マウス左ボタン押下 */
-	void OnMOUSEMOVE(WPARAM fwKeys, int xPos_, int yPos_);				/* マウス移動のメッセージ処理 */
-	void OnLBUTTONUP(WPARAM fwKeys, int xPos, int yPos);				/* マウス左ボタン開放のメッセージ処理 */
-	void OnLBUTTONDBLCLK(WPARAM fwKeys, int _xPos, int _yPos);			/* マウス左ボタンダブルクリック */
-	void OnRBUTTONDOWN(WPARAM fwKeys, int xPos, int yPos);				/* マウス右ボタン押下 */
-	void OnRBUTTONUP(WPARAM fwKeys, int xPos, int yPos);				/* マウス右ボタン開放 */
+	void OnLBUTTONDOWN(cxx::WindowMessage::Word fwKeys, int _xPos, int _yPos);				/* マウス左ボタン押下 */
+	void OnMOUSEMOVE(cxx::WindowMessage::Word fwKeys, int xPos_, int yPos_);				/* マウス移動のメッセージ処理 */
+	void OnLBUTTONUP(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);				/* マウス左ボタン開放のメッセージ処理 */
+	void OnLBUTTONDBLCLK(cxx::WindowMessage::Word fwKeys, int _xPos, int _yPos);			/* マウス左ボタンダブルクリック */
+	void OnRBUTTONUP(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);				/* マウス右ボタン開放 */
 	void ShowMiniMapContextMenu(int xPos, int yPos);
-	void OnMBUTTONDOWN(WPARAM fwKeys, int xPos, int yPos);				/* マウス中ボタン押下 */
-	void OnMBUTTONUP(WPARAM fwKeys, int xPos, int yPos);				/* マウス中ボタン開放 */
-	void OnXLBUTTONDOWN(WPARAM fwKeys, int xPos, int yPos);			/* マウスサイドボタン1押下 */
-	void OnXLBUTTONUP(WPARAM fwKeys, int xPos, int yPos);				/* マウスサイドボタン1開放 */		// 2009.01.17 nasukoji
-	void OnXRBUTTONDOWN(WPARAM fwKeys, int xPos, int yPos);			/* マウスサイドボタン2押下 */
-	void OnXRBUTTONUP(WPARAM fwKeys, int xPos, int yPos);				/* マウスサイドボタン2開放 */		// 2009.01.17 nasukoji
-	LRESULT OnMOUSEWHEEL(WPARAM wParam, LPARAM lParam);				//!< 垂直マウスホイールのメッセージ処理
-	LRESULT OnMOUSEHWHEEL(WPARAM wParam, LPARAM lParam);			//!< 水平マウスホイールのメッセージ処理
-	LRESULT OnMOUSEWHEEL2(WPARAM wParam, LPARAM lParam, bool bHorizontalMsg, EFunctionCode nCmdFuncID);		//!< マウスホイールのメッセージ処理
-	bool IsSpecialScrollMode(int nSelect);					/* キー・マウスボタン状態よりスクロールモードを判定する */		// 2009.01.17 nasukoji
+	void OnMBUTTONDOWN(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);				/* マウス中ボタン押下 */
+	void OnMBUTTONUP(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);				/* マウス中ボタン開放 */
+	void OnXLBUTTONDOWN(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);			/* マウスサイドボタン1押下 */
+	void OnXLBUTTONUP(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);				/* マウスサイドボタン1開放 */		// 2009.01.17 nasukoji
+	void OnXRBUTTONDOWN(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);			/* マウスサイドボタン2押下 */
+	void OnXRBUTTONUP(cxx::WindowMessage::Word fwKeys, int xPos, int yPos);				/* マウスサイドボタン2開放 */		// 2009.01.17 nasukoji
+	//! Physical wheel messages use F_0 and resolve key bindings in the view.
+	//! A macro chooses its command explicitly and supplies a distance in wheel units.
+	struct WheelInput final {
+		const short delta = 0;
+		const bool horizontal = false;
+		const EFunctionCode command = F_0;
+		[[nodiscard]] static WheelInput FromCommand(EFunctionCode command, cxx::WindowMessage::Long distance) noexcept;
+	};
+	LRESULT ApplyWheelDelta(WheelInput input);
+	static bool IsSpecialScrollMode(int nSelect);			/* キー・マウスボタン状態よりスクロールモードを判定する */		// 2009.01.17 nasukoji
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                           描画                              //
@@ -327,8 +343,8 @@ public:
 	void RedrawLines( CLayoutYInt top, CLayoutYInt bottom );
 	//! Rebind cached editor colors and repaint after a workbench color-theme change.
 	void UpdateWorkbenchTheme() noexcept;
-	void CaretUnderLineON(bool bDraw, bool bDrawPaint, bool DisalbeUnderLine);						/* カーソル行アンダーラインのON */
-	void CaretUnderLineOFF(bool bDraw, bool bDrawPaint, bool bResetFlag, bool DisalbeUnderLine);				/* カーソル行アンダーラインのOFF */
+	void CaretUnderLineON(bool bDraw, bool bDrawPaint, bool disableUnderline);						/* カーソル行アンダーラインのON */
+	void CaretUnderLineOFF(CaretHighlightErase options, bool disableUnderline);				/* カーソル行アンダーラインのOFF */
 	bool GetDrawSwitch() const
 	{
 		return m_bDrawSWITCH;
@@ -368,8 +384,6 @@ public:
 	CLayoutInt  ScrollAtV(CLayoutInt nPos, BOOL bRedrawScrollBar = TRUE);		/* 指定上端行位置へスクロール */
 	CLayoutInt  ScrollAtH(CLayoutInt nPos, BOOL bRedrawScrollBar = TRUE);		/* 指定左端桁位置へスクロール */
 	//	From Here Sep. 11, 2004 genta ずれ維持の同期スクロール
-	CLayoutInt  ScrollByV( CLayoutInt vl ){	return ScrollAtV( GetTextArea().GetViewTopLine() + vl );}	/* 指定行スクロール*/
-	CLayoutInt  ScrollByH( CLayoutInt hl ){	return ScrollAtH( GetTextArea().GetViewLeftCol() + hl );}	/* 指定桁スクロール */
 	void ScrollDraw(CLayoutInt nScrollRowNum, CLayoutInt nScrollColNum, const RECT& rcScroll, const RECT& rcClip, const RECT& rcClip2);
 	void MiniMapRedraw(bool bUpdateAll);
 public:
@@ -416,7 +430,7 @@ public:
 	BOOL CheckTripleClick( CMyPoint ptMouse );							/* トリプルクリックをチェックする */	// 2007.10.02 nasukoji
 
 	bool ExecCmd(const WCHAR* pszCmd, int nFlgOpt, const WCHAR* pszCurDir, COutputAdapter* customOa = nullptr ) ;							// 子プロセスの標準出力をリダイレクトする
-	void AddToCmdArr(const WCHAR* szCmd);
+	static void AddToCmdArr(const WCHAR* szCmd);
 	BOOL ChangeCurRegexp(bool bRedrawIfChanged= true);									// 2002.01.16 hor 正規表現の検索パターンを必要に応じて更新する(ライブラリが使用できないときはFALSEを返す)
 	void SendStatusMessage( const WCHAR* msg );					// 2002.01.26 hor 検索／置換／ブックマーク検索時の状態をステータスバーに表示する
 	LRESULT SetReconvertStruct(PRECONVERTSTRING pReconv, bool bDocumentFeed = false);	/* 再変換用構造体を設定する 2002.04.09 minfu */
@@ -506,11 +520,11 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 public:
 	//2004.10.13 インクリメンタルサーチ関係
-	void TranslateCommand_isearch(EFunctionCode& nCommand, bool& bRedraw, LPARAM& lparam1, LPARAM& lparam2, LPARAM& lparam3,  LPARAM& lparam4 );
-	bool ProcessCommand_isearch(int	nCommand, bool	bRedraw, LPARAM	lparam1, LPARAM	lparam2, LPARAM	lparam3, LPARAM	lparam4 );
+	void TranslateCommand_isearch(EFunctionCode& command, cxx::WindowMessage::Long& argument);
+	bool ProcessCommand_isearch(EFunctionCode command, cxx::WindowMessage::Long argument);
 
 	//	Jan. 10, 2005 genta HandleCommandからgrep関連処理を分離
-	void TranslateCommand_grep(EFunctionCode& nCommand, bool& bRedraw, LPARAM& param1, LPARAM& param2, LPARAM& param3, LPARAM& param4 );
+	void TranslateCommand_grep(EFunctionCode& nCommand, bool& bRedraw, cxx::WindowMessage::Long& param1, cxx::WindowMessage::Long& param2, cxx::WindowMessage::Long& param3, cxx::WindowMessage::Long& param4 );
 
 	//	Jan. 10, 2005 インクリメンタルサーチ
 	bool IsISearchEnabled(int nCommand) const;
@@ -526,7 +540,15 @@ public:
 	};
 	BOOL KeyWordHelpSearchDict( LID_SKH nID, POINT* po, RECT* rc );	// 2006.04.10 fon
 
-	int IsSearchString(const CStringRef& cStr, CLogicInt nPos, CLogicInt* pnSearchStart, CLogicInt* pnSearchEnd) const;	/* 現在位置が検索文字列に該当するか */	//2002.02.08 hor 引数追加
+	// The compiled pattern borrows its text and regex engine from this view
+	// until the next compilation. Search consumers may match but not rebind it.
+	[[nodiscard]] bool CompileCurrentSearchPattern();
+	[[nodiscard]] const CSearchStringPattern& CurrentSearchPattern() noexcept { return m_sSearchPattern; }
+
+	// Matching updates the view's regex engine. On success copy the offsets
+	// before another search can replace the engine's current match.
+	[[nodiscard]] int MatchSearchHighlight(const CStringRef& text, CLogicInt position,
+		CLogicInt& start, CLogicInt& end);
 
 	void GetCurrentTextForSearch( CNativeW& cmemCurText, bool bStripMaxPath = true, bool bTrimSpaceTab = false );			/* 現在カーソル位置単語または選択範囲より検索等のキーを取得 */
 	bool GetCurrentTextForSearchDlg(CNativeW& cmemCurText, bool bGetHistory = false );		/* 現在カーソル位置単語または選択範囲より検索等のキーを取得（ダイアログ用） 2006.08.23 ryoji */
@@ -540,7 +562,8 @@ private:
 	void ISearchExec(LPCWSTR pszText);
 	void ISearchExec(bool bNext);
 	void ISearchBack(void) ;
-	void ISearchWordMake(void);
+	[[nodiscard]] bool ISearchWordMake();
+	[[nodiscard]] bool CompileSearchPattern(const std::wstring& key);
 	void ISearchSetStatusMsg(CNativeW* msg) const;
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -550,11 +573,11 @@ public:
 	//	Jun. 16, 2000 genta
 	bool  SearchBracket( const CLayoutPoint& ptPos, CLayoutPoint* pptLayoutNew, int* mode );	// 対括弧の検索		// modeの追加 02/09/18 ai
 	bool  SearchBracketForward( CLogicPoint ptPos, CLayoutPoint* pptLayoutNew,
-						const wchar_t* upChar, const wchar_t* dnChar, int* mode );	//	対括弧の前方検索	// modeの追加 02/09/19 ai
+						const wchar_t* upChar, const wchar_t* dnChar, const int* mode );	//	対括弧の前方検索	// modeの追加 02/09/19 ai
 	bool  SearchBracketBackward( CLogicPoint ptPos, CLayoutPoint* pptLayoutNew,
-						const wchar_t* dnChar, const wchar_t* upChar, int* mode );	//	対括弧の後方検索	// modeの追加 02/09/19 ai
+						const wchar_t* dnChar, const wchar_t* upChar, const int* mode );	//	対括弧の後方検索	// modeの追加 02/09/19 ai
 	void DrawBracketPair(bool bDraw);								/* 対括弧の強調表示 02/09/18 ai */
-	bool IsBracket(const wchar_t *pLine, CLogicInt x, CLogicInt size);					/* 括弧判定 03/01/09 ai */
+	static bool IsBracket(const wchar_t *pLine, CLogicInt x, CLogicInt size);					/* 括弧判定 03/01/09 ai */
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                           補完                              //
@@ -569,6 +592,9 @@ public:
 	void ShowHokanMgr( CNativeW& cmemData, BOOL bAutoDecided );
 
 	size_t HokanSearchByFile(const wchar_t* pszKey, bool bHokanLoHiCase, vector_ex<std::wstring>& vKouho, size_t nMaxKouho ); // 2003.06.25 Moca
+
+private:
+	bool HideActiveCompletion();
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         ジャンプ                            //
@@ -592,8 +618,8 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 public:
 	void AnalyzeDiffInfo( const char* pszDiffInfo, int nFlgFile12);	/* DIFF情報の解析 */	//@@@ 2002.05.25 MIK
-	BOOL MakeDiffTmpFile( WCHAR* filename, HWND hWnd, ECodeType code, bool bBom);	/* DIFF一時ファイル作成 */	//@@@ 2002.05.28 MIK	//2005.10.29 maru
-	BOOL MakeDiffTmpFile2( WCHAR* tmpName, const WCHAR* orgName, ECodeType code, ECodeType saveCode);
+	BOOL MakeDiffTmpFile( std::span<WCHAR> outputPath, cxx::WindowMessage::Handle hWnd, ECodeType code, bool bBom);	/* DIFF一時ファイル作成 */	//@@@ 2002.05.28 MIK	//2005.10.29 maru
+	BOOL MakeDiffTmpFile2( std::span<WCHAR> outputPath, const WCHAR* orgName, ECodeType code, ECodeType saveCode);
 	void ViewDiffInfo( const WCHAR* pszFile1, const WCHAR* pszFile2, int nFlgOpt, bool bUTF8);		/* DIFF差分表示 */		//2005.10.29 maru
 
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -606,7 +632,6 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                          その他                             //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
-	bool MiniMapCursorLineTip( POINT* po, RECT* rc, bool* pbHide );
 public:
 	BOOL OPEN_ExtFromtoExt( BOOL bCheckOnly, BOOL bBeepWhenMiss,
 							const WCHAR* file_ext[], const WCHAR* open_ext[],
@@ -627,7 +652,20 @@ public:
 //	2001/06/18 asa-o
 	bool  ShowKeywordHelp( POINT po, LPCWSTR pszHelp, LPRECT prcHokanWin);	// 補完ウィンドウ用のキーワードヘルプ表示
 	void SetUndoBuffer( bool bPaintLineNumber = false );			// アンドゥバッファの処理
-	HWND StartProgress();
+
+	//! Own the visibility and position of the view's status-bar progress for one edit.
+	class EditProgress final {
+	public:
+		EditProgress(CEditView& view, bool enabled);
+		EditProgress(const EditProgress&) = delete;
+		EditProgress& operator=(const EditProgress&) = delete;
+		~EditProgress() { Finish(); }
+		void Update(int completed, int total);
+		void Finish() noexcept;
+	private:
+		cxx::WindowMessage::Handle m_control;
+		int m_position = 0;
+	};
 
 	void	DragSelection();
 
@@ -636,36 +674,12 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 public:
 	//主要構成部品アクセス
-	CTextArea& GetTextArea()
-	{
-		assert(m_pcTextArea);
-		return *m_pcTextArea;
-	}
-	const CTextArea& GetTextArea() const
-	{
-		assert(m_pcTextArea);
-		return *m_pcTextArea;
-	}
-	CCaret& GetCaret()
-	{
-		assert(m_pcCaret);
-		return *m_pcCaret;
-	}
-	const CCaret& GetCaret() const
-	{
-		assert(m_pcCaret);
-		return *m_pcCaret;
-	}
-	CRuler& GetRuler()
-	{
-		assert(m_pcRuler);
-		return *m_pcRuler;
-	}
-	const CRuler& GetRuler() const
-	{
-		assert(m_pcRuler);
-		return *m_pcRuler;
-	}
+	CTextArea& GetTextArea() noexcept { return *m_pcTextArea; }
+	const CTextArea& GetTextArea() const noexcept { return *m_pcTextArea; }
+	CCaret& GetCaret() noexcept { return *m_pcCaret; }
+	const CCaret& GetCaret() const noexcept { return *m_pcCaret; }
+	CRuler& GetRuler() noexcept { return *m_pcRuler; }
+	const CRuler& GetRuler() const noexcept { return *m_pcRuler; }
 
 	//主要属性アクセス
 	CTextMetrics& GetTextMetrics(){ return m_cTextMetrics; }
@@ -674,16 +688,8 @@ public:
 	const CViewSelect& GetSelectionInfo() const{ return m_cViewSelect; }
 
 	//主要オブジェクトアクセス
-	CViewFont& GetFontset()
-	{
-		assert(m_pcViewFont);
-		return *m_pcViewFont;
-	}
-	const CViewFont& GetFontset() const
-	{
-		assert(m_pcViewFont);
-		return *m_pcViewFont;
-	}
+	CViewFont& GetFontset() noexcept { return m_viewFont.get(); }
+	const CViewFont& GetFontset() const noexcept { return m_viewFont.get(); }
 
 	//主要ヘルパアクセス
 	const CViewParser& GetParser() const{ return m_cParser; }
@@ -698,38 +704,46 @@ public:
 	CEditDoc*		m_pcEditDoc = GetListeningDoc();	//!< ドキュメント
 	const STypeConfig*	m_pTypeData = &m_pcEditDoc->m_cDocType.GetDocumentAttribute();
 
-	//主要構成部品
-	CTextAreaHolder	m_pcTextArea = std::make_unique<CTextArea>(this);
-	CCaretHolder	m_pcCaret = std::make_unique<CCaret>(this, m_pcEditDoc);
-	CRulerHolder	m_pcRuler = std::make_unique<CRuler>(this, m_pcEditDoc);
+private:
+	// All three components are mandatory. Construction either creates them
+	// with this view as their owner or fails before any reference escapes.
+	const CTextAreaHolder	m_pcTextArea = std::make_unique<CTextArea>(this);
+	const CCaretHolder	m_pcCaret = std::make_unique<CCaret>(this, m_pcEditDoc);
+	const CRulerHolder	m_pcRuler = std::make_unique<CRuler>(this, m_pcEditDoc);
 
+public:
 	//主要属性
 	CTextMetrics	m_cTextMetrics;
 	CViewSelect		m_cViewSelect;
 
-	//主要オブジェクト
-	CViewFont*		m_pcViewFont = GetViewFont(false);
+private:
+	// Frame owns both font sets and constructs them before any of its views.
+	// Bind the regular font before constructing helpers. Create selects the role.
+	std::reference_wrapper<CViewFont> m_viewFont;
 
+public:
 	//主要ヘルパ
 	CViewParser		m_cParser;
 	CTextDrawer		m_cTextDrawer;
 	CViewCommander	m_cCommander;
 
-public:
+private:
 	//ウィンドウ
-	HWND			m_hwndParent;		/* 親ウィンドウハンドル */
-	HWND			m_hwndVScrollBar = nullptr;	/* 垂直スクロールバーウィンドウハンドル */
+	cxx::WindowMessage::Handle m_hwndParent = nullptr;		/* 親ウィンドウハンドル */
+	cxx::WindowMessage::Handle m_hwndVScrollBar = nullptr;	/* 垂直スクロールバーウィンドウハンドル */
 	//! VS Code 風オーバーレイ縦スクロールバー。実体のスクロールバーコントロールは
 	//! スクロールモデルとして残したまま非表示にし、同じ矩形に重ねて描画する。
 	workbench::controls::COverlayScrollbar	m_cOverlayVScrollBar;
 	//! 同じくオーバーレイ横スクロールバー。Sakura 由来の 3D バーを置き換える。
-	workbench::controls::COverlayScrollbar	m_cOverlayHScrollBar;
+	workbench::controls::COverlayScrollbar m_cOverlayHScrollBar{workbench::controls::OverlayScrollbarOrientation::Horizontal};
 	int				m_nVScrollRate;		/* 垂直スクロールバーの縮尺 */
-	HWND			m_hwndHScrollBar = nullptr;	/* 水平スクロールバーウィンドウハンドル */
-	HWND			m_hwndSizeBox;		/* サイズボックスウィンドウハンドル */
-	HWND			m_hwndSizeBoxPlaceholder;	/* サイズボックス代替スタティックウィンドウハンドル */
-	CSplitBoxWnd*	m_pcsbwVSplitBox = nullptr;	/* 垂直分割ボックス */
-	CSplitBoxWnd*	m_pcsbwHSplitBox = nullptr;	/* 水平分割ボックス */
+	cxx::WindowMessage::Handle m_hwndHScrollBar = nullptr;	/* 水平スクロールバーウィンドウハンドル */
+	cxx::WindowMessage::Handle m_hwndSizeBox = nullptr;		/* サイズボックスウィンドウハンドル */
+	cxx::WindowMessage::Handle m_hwndSizeBoxPlaceholder = nullptr;	/* サイズボックス代替スタティックウィンドウハンドル */
+
+public:
+	std::unique_ptr<CSplitBoxWnd> m_pcsbwVSplitBox;	/* 垂直分割ボックス */
+	std::unique_ptr<CSplitBoxWnd> m_pcsbwHSplitBox;	/* 水平分割ボックス */
 	CAutoScrollWnd	m_cAutoScrollWnd;	//!< オートスクロール
 
 public:
@@ -756,7 +770,7 @@ public:
 
 public:
 	//D&D
-	CDropTarget*	m_pcDropTarget = nullptr;
+	std::unique_ptr<CDropTarget> m_pcDropTarget;
 	BOOL			m_bDragMode;	/* 選択テキストのドラッグ中か */
 	CLIPFORMAT		m_cfDragData;	/* ドラッグデータのクリップ形式 */	// 2008.06.20 ryoji
 	BOOL			m_bDragBoxData;	/* ドラッグデータは矩形か */
@@ -778,15 +792,24 @@ public:
 	CMyPoint		m_cMousePausePos;	// マウスの停止位置
 	bool			m_bHideMouse;
 
+	sakura::win32::WindowTimer m_autoScrollTimer;
+	sakura::win32::WindowTimer m_rollMouseTimer;
+	sakura::win32::WindowTimer m_miniMapHideTimer;
 	int				m_nAutoScrollMode = 0;		//!< オートスクロールモード
 	bool			m_bAutoScrollDragMode;		//!< ドラッグモード
 	CMyPoint		m_cAutoScrollMousePos;		//!< オートスクロールのマウス基準位置
 	bool			m_bAutoScrollVertical;		//!< 垂直スクロール可
 	bool			m_bAutoScrollHorizontal;	//!< 水平スクロール可
 
-	//検索
+private:
+	// CSearchStringPattern retains pointers into both owners. It must be
+	// destroyed first, including when the view never acquired a window.
+	std::wstring m_compiledSearchKey;
+	CBregexp m_CurRegexp;
 	CSearchStringPattern m_sSearchPattern;
-	mutable CBregexp	m_CurRegexp;				/*!< コンパイルデータ */
+
+public:
+	//検索
 	bool				m_bCurSrchKeyMark;			/* 検索文字列のマーク */
 	bool				m_bCurSearchUpdate;			//!< コンパイルデータ更新要求
 	int					m_nCurSearchKeySequence;	//!< 検索キーシーケンス
@@ -817,13 +840,12 @@ public:
 	CTipWnd			m_cTipWnd;				/* Tip表示ウィンドウ */
 	POINT			m_poTipCurPos;			/* Tip起動時のマウスカーソル位置 */
 	BOOL			m_bInMenuLoop;			/* メニュー モーダル ループに入っています */
-	CDicMgr			m_cDicMgr;				/* 辞書マネージャ */
 
 	WCHAR			m_szComposition[512]; // IMR_DOCUMENTFEED用入力中文字列データ
 
 	// IME
 private:
-	HWND			m_hWnd = nullptr;
+	cxx::WindowMessage::Handle			m_hWnd = nullptr;
 	// UI-thread ownership until the posted drop is dispatched or the view is destroyed.
 	bool m_acceptingDropFiles = false;
 	std::unordered_map<HGLOBAL, cxx::ResourceHolder<&::GlobalFree>> m_pendingDropFiles;
@@ -836,10 +858,10 @@ private:
 public:
 	// その他
 	CAutoMarkMgrHolder	m_cHistory = std::make_unique<CAutoMarkMgr>();	//	Jump履歴
-	CRegexKeyword*	m_cRegexKeyword = nullptr;	//@@@ 2001.11.17 add MIK
+	std::unique_ptr<CRegexKeyword> m_cRegexKeyword;	//@@@ 2001.11.17 add MIK
 	int				m_nMyIndex;	/* 分割状態 */
 	CMigemo*		m_pcmigemo;
-	bool			m_bMiniMap;
+	bool			m_bMiniMap = false;
 	bool			m_bMiniMapMouseDown;
 	bool			m_bMiniMapMouseOver = false;
 	bool			m_bMiniMapTrackingMouseLeave = false;
@@ -850,28 +872,47 @@ public:
 	minimap::Options m_miniMapOptions{};
 	bool m_indentGuidesEnabled = true;
 
-	struct MiniMapOverviewCache {
-		const CEditDoc* document = nullptr;
-		std::uint64_t layoutGeneration = 0;
-		std::uint64_t styleFingerprint = 0;
-		std::int64_t lineCount = 0;
-		int width = 0;
-		int height = 0;
-		COLORREF background = CLR_INVALID;
-		minimap::Options options{};
-		minimap::Layout geometry{};
-		// Top-down 32-bit BI_RGB pixels. Caching the complete raster keeps normal
-		// repaint to one transfer even when renderCharacters emits many glyphs.
-		std::vector<std::uint32_t> pixels;
-		bool valid = false;
+	struct MiniMapRasterKey final {
+		const CEditDoc* const document;
+		const std::uint64_t layoutGeneration;
+		const std::uint64_t styleFingerprint;
+		const int width;
+		const COLORREF background;
+		const minimap::Options options;
+		const minimap::OverviewIdentity geometry;
+
+		// Only the document identity is retained. A viewport move changes the
+		// raster key only if it changes the projected document window.
+		MiniMapRasterKey(const CEditDoc& source, std::uint64_t generation,
+			std::uint64_t style, int pixels, COLORREF backdrop,
+			const minimap::Options& settings, const minimap::Layout& projection) noexcept
+			: document(&source), layoutGeneration(generation), styleFingerprint(style),
+			  width(pixels), background(backdrop), options(settings),
+			  geometry(minimap::GetOverviewIdentity(projection)) {}
+
+		[[nodiscard]] bool operator==(const MiniMapRasterKey& other) const noexcept
+		{
+			return document == other.document && layoutGeneration == other.layoutGeneration
+				&& styleFingerprint == other.styleFingerprint && width == other.width
+				&& background == other.background && geometry == other.geometry
+				&& minimap::HasSameOverviewRendering(options, other.options);
+		}
 	};
-	MiniMapOverviewCache m_miniMapOverviewCache;
+	struct MiniMapOverviewCache final {
+		const MiniMapRasterKey key;
+		// Top-down 32-bit BI_RGB pixels. Only complete rasters are published.
+		const std::vector<std::uint32_t> pixels;
+
+		MiniMapOverviewCache(const MiniMapRasterKey& identity, std::vector<std::uint32_t>&& raster)
+			: key(identity), pixels(std::move(raster)) {}
+	};
+	std::optional<MiniMapOverviewCache> m_miniMapOverviewCache;
 	// Reused composition storage. A complete overview plus slider is assembled
 	// here and transferred to the window in one operation.
 	std::vector<std::uint32_t> m_miniMapFramePixels;
 	std::unique_ptr<senp::ISenpTextMateSession> m_textMateSession;
 	textmate::TextMateLineCache m_textMateCache;
-	std::wstring m_textMateResourcePath;
+	std::wstring m_textMateResourceIdentity;
 	std::uint64_t m_textMateTextRevision = 0;	//!< last applied CDocLineMgr text revision
 	std::uint64_t m_textMateServiceRevision = 0;
 	std::size_t m_textMateTokenizeBudget = 128;

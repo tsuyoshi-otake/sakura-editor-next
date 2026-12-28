@@ -179,7 +179,7 @@ struct GoldenRow {
 	const std::string_view codec;
 	const std::string_view direction;
 	const std::string_view group;
-	const Summary summary;
+	const Summary summary{};
 };
 
 inline constexpr std::initializer_list<GoldenRow> kExpectedRows{

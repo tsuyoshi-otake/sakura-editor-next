@@ -10,6 +10,7 @@
 
 #include <optional>
 #include <string_view>
+#include <utility>
 
 namespace terminal::tmux {
 
@@ -20,12 +21,21 @@ enum class TmuxTargetCode : std::uint8_t {
 	Ambiguous,
 };
 
-struct TmuxTargetResult final {
-	TmuxTargetCode code{ TmuxTargetCode::InvalidSyntax };
-	TmuxResolvedTarget target;
-	std::string diagnosticCode;
+class TmuxTargetResult final {
+public:
+	TmuxTargetResult() noexcept = default;
+	TmuxTargetResult(TmuxTargetCode status, TmuxResolvedTarget resolved, std::string_view diagnostic) noexcept
+		: code(status), diagnosticCode(diagnostic), m_target(std::move(resolved)) {}
+
+	const TmuxTargetCode code{ TmuxTargetCode::InvalidSyntax };
+	const std::string_view diagnosticCode{};
 
 	[[nodiscard]] bool Succeeded() const noexcept { return code == TmuxTargetCode::Succeeded; }
+	[[nodiscard]] const TmuxResolvedTarget& Target() const noexcept { return m_target; }
+	[[nodiscard]] TmuxResolvedTarget TakeTarget() && noexcept { return std::move(m_target); }
+
+private:
+	TmuxResolvedTarget m_target;
 };
 
 //! Resolves only exact tmux-shaped selectors against one immutable snapshot.

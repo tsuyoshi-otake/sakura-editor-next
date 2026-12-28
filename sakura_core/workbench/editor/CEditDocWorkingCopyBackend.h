@@ -13,6 +13,7 @@
 #include <optional>
 
 class CEditDoc;
+class IDocSaveInteraction;
 enum class EDocFileOperationResult : unsigned char;
 enum ECodeType : int;
 enum class EEolType : char;
@@ -30,6 +31,8 @@ namespace workbench::editor {
 class CEditDocWorkingCopyBackend final : public IEditorWorkingCopyBackend {
 public:
 	explicit CEditDocWorkingCopyBackend(CEditDoc& document) noexcept;
+	//! The synchronous save interaction must outlive this backend.
+	CEditDocWorkingCopyBackend(CEditDoc& document, IDocSaveInteraction& saveInteraction) noexcept;
 	~CEditDocWorkingCopyBackend() override;
 
 	[[nodiscard]] EditorWorkingCopyBackendResult Save(const EditorWorkingCopyBackendRequest& request) override;
@@ -52,6 +55,7 @@ private:
 	[[nodiscard]] static bool Utf8ToWideStrict(const std::string& value, std::wstring& converted) noexcept;
 
 	CEditDoc& m_document;
+	IDocSaveInteraction& m_saveInteraction;
 	struct PreparedRevert;
 	std::unique_ptr<PreparedRevert> m_revert;
 	std::uint64_t m_revertSequence = 0;

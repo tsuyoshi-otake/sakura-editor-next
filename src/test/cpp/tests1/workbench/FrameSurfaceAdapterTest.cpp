@@ -24,17 +24,18 @@ FrameSurfaceAdapterRequest RequestFor(
 	std::uint64_t lifetimeEpoch = 7, std::uint64_t contentGeneration = 11,
 	std::uint64_t layoutEpoch = 13, std::uint64_t deviceEpoch = 17,
 	std::string_view hostId = kHostId, bool visible = true,
-	std::uint64_t hostEpoch = 1, std::uint64_t visibilityEpoch = 1 )
+	std::uint64_t hostEpoch = 1, std::uint64_t visibilityEpoch = 1,
+	EFrameWorkClass workClass = EFrameWorkClass::Visible )
 {
 	return {
 		.surfaceId = surfaceId,
-		.hostId = std::string(hostId),
+		.hostId = FrameSurfaceHostId(hostId),
 		.surfaceLifetimeEpoch = lifetimeEpoch,
 		.requestId = requestId,
 		.contentGeneration = contentGeneration,
 		.layoutEpoch = layoutEpoch,
 		.deviceEpoch = deviceEpoch,
-		.workClass = EFrameWorkClass::Visible,
+		.workClass = workClass,
 		.visible = visible,
 		.hostEpoch = hostEpoch,
 		.visibilityEpoch = visibilityEpoch,
@@ -83,16 +84,16 @@ TEST(FrameSurfaceAdapter, RequestTicketCarriesAllEpochsHostAndVisibility)
 	ASSERT_TRUE(result.Accepted());
 	ASSERT_TRUE(result.ticket.has_value());
 	const auto& ticket = *result.ticket;
-	EXPECT_EQ(kSurfaceId, ticket.surfaceId);
-	EXPECT_EQ(kHostId, ticket.hostId);
-	EXPECT_EQ(7U, ticket.surfaceLifetimeEpoch);
-	EXPECT_EQ(1U, ticket.requestId);
-	EXPECT_EQ(11U, ticket.contentGeneration);
-	EXPECT_EQ(13U, ticket.layoutEpoch);
-	EXPECT_EQ(17U, ticket.deviceEpoch);
-	EXPECT_TRUE(ticket.visible);
-	EXPECT_EQ(1U, ticket.hostEpoch);
-	EXPECT_EQ(1U, ticket.visibilityEpoch);
+	EXPECT_EQ(kSurfaceId, ticket.request.surfaceId);
+	EXPECT_EQ(kHostId, ticket.request.hostId);
+	EXPECT_EQ(7U, ticket.request.surfaceLifetimeEpoch);
+	EXPECT_EQ(1U, ticket.request.requestId);
+	EXPECT_EQ(11U, ticket.request.contentGeneration);
+	EXPECT_EQ(13U, ticket.request.layoutEpoch);
+	EXPECT_EQ(17U, ticket.request.deviceEpoch);
+	EXPECT_TRUE(ticket.request.visible);
+	EXPECT_EQ(1U, ticket.request.hostEpoch);
+	EXPECT_EQ(1U, ticket.request.visibilityEpoch);
 	EXPECT_TRUE(adapter.IsCurrent(ticket));
 }
 
@@ -136,33 +137,33 @@ TEST(FrameSurfaceAdapter, RejectsWrongSurfaceAndEveryStaleEpoch)
 
 	EXPECT_EQ(EFrameSurfaceAdapterStatus::UnknownSurface,
 		adapter.Request(RequestFor(99)).status);
-	auto invalidHostEpoch = RequestFor();
-	invalidHostEpoch.hostEpoch = 0;
 	EXPECT_EQ(EFrameSurfaceAdapterStatus::Invalid,
-		adapter.Request(invalidHostEpoch).status);
-	auto invalidVisibilityEpoch = RequestFor();
-	invalidVisibilityEpoch.visibilityEpoch = 0;
+		adapter.Request(RequestFor(kSurfaceId, 1, 7, 11, 13, 17, kHostId, true, 0)).status);
 	EXPECT_EQ(EFrameSurfaceAdapterStatus::Invalid,
-		adapter.Request(invalidVisibilityEpoch).status);
+		adapter.Request(RequestFor(kSurfaceId, 1, 7, 11, 13, 17, kHostId, true, 1, 0)).status);
 
 	const auto accepted = adapter.Request(RequestFor());
 	ASSERT_TRUE(accepted.ticket.has_value());
 	const auto ticket = *accepted.ticket;
 
-	using TicketMutator = void (*)(FrameSurfaceAdapterTicket&);
-	const std::array<TicketMutator, 8> mutators{
-		[](FrameSurfaceAdapterTicket& value) { value.surfaceLifetimeEpoch = 8; },
-		[](FrameSurfaceAdapterTicket& value) { value.contentGeneration = 12; },
-		[](FrameSurfaceAdapterTicket& value) { value.layoutEpoch = 14; },
-		[](FrameSurfaceAdapterTicket& value) { value.deviceEpoch = 18; },
-		[](FrameSurfaceAdapterTicket& value) { value.hostId = "secondary-editor"; },
-		[](FrameSurfaceAdapterTicket& value) { value.visible = false; },
-		[](FrameSurfaceAdapterTicket& value) { value.hostEpoch = 2; },
-		[](FrameSurfaceAdapterTicket& value) { value.visibilityEpoch = 2; },
+	EXPECT_TRUE(ticket.SameSubmission(FrameSurfaceAdapterTicket{ RequestFor() }));
+	EXPECT_FALSE(FrameSurfaceAdapterTicket{}.SameSubmission(FrameSurfaceAdapterTicket{}));
+	const std::array staleRequests{
+		RequestFor(kSurfaceId, 1, 8),
+		RequestFor(kSurfaceId, 1, 7, 12),
+		RequestFor(kSurfaceId, 1, 7, 11, 14),
+		RequestFor(kSurfaceId, 1, 7, 11, 13, 18),
+		RequestFor(kSurfaceId, 1, 7, 11, 13, 17, "secondary-editor"),
+		RequestFor(kSurfaceId, 1, 7, 11, 13, 17, kHostId, false),
+		RequestFor(kSurfaceId, 1, 7, 11, 13, 17, kHostId, true, 2),
+		RequestFor(kSurfaceId, 1, 7, 11, 13, 17, kHostId, true, 1, 2),
+		RequestFor(kSurfaceId, 1, 7, 11, 13, 17, kHostId, true, 1, 1, EFrameWorkClass::Interactive),
 	};
-	for (const auto mutate : mutators) {
-		auto stale = ticket;
-		mutate(stale);
+	for (const auto& request : staleRequests) {
+		const FrameSurfaceAdapterTicket stale{ request };
+		EXPECT_FALSE(ticket.SameSubmission(stale));
+		EXPECT_FALSE(stale.SameSubmission(ticket));
+		EXPECT_FALSE(adapter.IsCurrent(stale));
 		EXPECT_EQ(EFrameSurfaceAdapterStatus::Stale, adapter.Commit(stale).status);
 	}
 
@@ -203,6 +204,7 @@ TEST(FrameSurfaceAdapter, HostEpochRejectsTicketAfterHostReturnsToOriginalId)
 	ASSERT_TRUE(old.ticket.has_value());
 
 	ASSERT_TRUE(adapter.SetHost("secondary-editor").Accepted());
+	EXPECT_EQ(kHostId, old.ticket->request.hostId);
 	EXPECT_EQ(2U, adapter.Snapshot().hostEpoch);
 	ASSERT_TRUE(adapter.SetHost(kHostId).Accepted());
 	EXPECT_EQ(3U, adapter.Snapshot().hostEpoch);

@@ -14,13 +14,7 @@
 #include "macro/CWSHManager.h"
 #include "CSelectLang.h"
 
-// デストラクタ
-CWSHPlugin::~CWSHPlugin(void)
-{
-	for( CPlug::ArrayIter it = m_plugs.begin(); it != m_plugs.end(); it++ ){
-		delete *it;
-	}
-}
+CWSHPlugin::~CWSHPlugin() = default;
 
 //プラグイン定義ファイルを読み込む
 bool CWSHPlugin::ReadPluginDef( CDataProfile *cProfile, CDataProfile *cProfileMlang )
@@ -54,43 +48,30 @@ bool CWSHPlugin::ReadPluginOption( [[maybe_unused]] CDataProfile *cProfile )
 //プラグを実行する
 bool CWSHPlugin::InvokePlug( CEditView* view, CPlug& plug, CWSHIfObj::List& params )
 {
+	if (!view) return false;
 	CWSHPlug& wshPlug = static_cast<CWSHPlug&>( plug );
-	CWSHMacroManager* pWsh = nullptr;
+	std::unique_ptr<CWSHMacroManager> loaded;
+	auto* pWsh = wshPlug.m_Wsh.get();
 
 	if( !m_bUseCache || wshPlug.m_Wsh == nullptr ){
 		CFilePath path( plug.m_cPlugin.GetFilePath( plug.m_sHandler ).c_str() );
 
-		pWsh = (CWSHMacroManager*)CWSHMacroManager::Creator( path.GetExt( true ) );
+		loaded = CWSHMacroManager::CreateForExtension(path.GetExt(true));
+		pWsh = loaded.get();
 		if( pWsh == nullptr ){ return false; }
 
 		BOOL bLoadResult = pWsh->LoadKeyMacro( G_AppInstance(), path );
 		if ( !bLoadResult ){
 			ErrorMessage( nullptr, LS(STR_WSHPLUG_LOADMACRO), static_cast<const WCHAR*>(path) );
-			delete pWsh;
 			return false;
 		}
 
-	}else{
-		pWsh = wshPlug.m_Wsh;
 	}
 
-	CPluginIfObj cPluginIfo(*this);		//Pluginオブジェクトを追加
-	cPluginIfo.AddRef();
-	cPluginIfo.SetPlugIndex( plug.m_id );	//実行中プラグ番号を提供
-	pWsh->AddParam( &cPluginIfo );
+	auto owner = CWSHIfObj::to_com_pointer(std::make_unique<CPluginIfObj>(*this, plug.m_id));
+	auto& plugin = *static_cast<CPluginIfObj*>(owner.GetInterfacePtr());
+	const bool result = pWsh->ExecPlugin(*view, FA_NONRECORD | FA_FROMMACRO, plugin, params);
 
-	pWsh->AddParam( params );			//パラメータを追加
-
-	pWsh->ExecKeyMacro2( view, FA_NONRECORD | FA_FROMMACRO );
-
-	pWsh->ClearParam();
-
-	if( m_bUseCache ){
-		wshPlug.m_Wsh = pWsh;
-	}else{
-		// 終わったら解放
-		delete pWsh;
-	}
-
-	return true;
+	if (m_bUseCache && loaded) wshPlug.m_Wsh = std::move(loaded);
+	return result;
 }

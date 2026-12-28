@@ -34,8 +34,12 @@
 #include "MermaidDiagram.h"
 
 #include <algorithm>
+#include <iterator>
+#include <numeric>
+#include <ranges>
 #include <limits>
 #include <map>
+#include <optional>
 #include <unordered_map>
 
 namespace markdown::mermaid {
@@ -107,12 +111,12 @@ constexpr std::size_t kNoIndex = std::numeric_limits<std::size_t>::max();
 	return statements;
 }
 
-struct EdgeToken {
-	std::size_t start = 0;
-	std::size_t end = 0;
-	EdgeStyle style = EdgeStyle::Solid;
-	bool arrow = true;
-	std::wstring label;
+struct EdgeToken final {
+	const std::size_t start{};
+	const std::size_t end{};
+	const EdgeStyle style{};
+	const bool arrow{};
+	const std::wstring_view label;
 };
 
 /*!
@@ -168,34 +172,26 @@ struct EdgeToken {
 /*!
 	@brief Finds the next link operator at or after `from`
 
-	@retval true  `token` describes the operator, including any label
-	@retval false No operator remains, or one is malformed
+	@return A complete token or no operator. A malformed link is reported separately.
 */
-[[nodiscard]] bool FindEdge(std::wstring_view source, std::size_t from, EdgeToken* token, bool* malformed)
+[[nodiscard]] std::optional<EdgeToken> FindEdge(std::wstring_view source, std::size_t from, bool* malformed)
 {
 	*malformed = false;
 	for (std::size_t index = from; index + 1 < source.size(); ++index) {
 		EdgeStyle style = EdgeStyle::Solid;
 		if (!OpensOperator(source, index, &style)) continue;
-		token->start = index;
-		token->style = style;
 		std::size_t end = 0;
 		bool arrow = true;
 		if (ReadCompleteOperator(source, index, style, &end, &arrow)) {
-			token->arrow = arrow;
-			token->end = end;
 			// `A -->|yes| B` carries the label after the operator.
 			std::size_t scan = end;
 			while (scan < source.size() && IsSpace(source[scan])) ++scan;
 			if (scan < source.size() && source[scan] == L'|') {
 				const auto closing = source.find(L'|', scan + 1);
-				if (closing == std::wstring_view::npos) { *malformed = true; return false; }
-				token->label.assign(Unquote(source.substr(scan + 1, closing - scan - 1)));
-				token->end = closing + 1;
-			} else {
-				token->label.clear();
+				if (closing == std::wstring_view::npos) { *malformed = true; return std::nullopt; }
+				return EdgeToken{ index, closing + 1, style, arrow, Unquote(source.substr(scan + 1, closing - scan - 1)) };
 			}
-			return true;
+			return EdgeToken{ index, end, style, arrow, {} };
 		}
 		// A labelled form: `A -- yes --> B`, `A -. no .-> B`, `A == x ==> B`.
 		const std::size_t openLength = 2;
@@ -203,87 +199,89 @@ struct EdgeToken {
 		while (scan + 1 < source.size()) {
 			std::size_t closeEnd = 0;
 			bool closeArrow = true;
-			const std::size_t candidate = style == EdgeStyle::Dotted ? scan : scan;
+			const std::size_t candidate = scan;
 			EdgeStyle candidateStyle = style;
 			if (style == EdgeStyle::Dotted) {
 				// The closing form is `.->` or `.-`, so back the scan onto the dot.
 				if (source[candidate] == L'.'
 					&& ReadCompleteOperator(source, candidate - 1, style, &closeEnd, &closeArrow)
 					&& closeEnd > candidate) {
-					token->arrow = closeArrow;
-					token->end = closeEnd;
-					token->label.assign(Unquote(source.substr(index + openLength,
-						candidate - 1 - (index + openLength))));
-					return true;
+					return EdgeToken{ index, closeEnd, style, closeArrow, Unquote(source.substr(index + openLength,
+						candidate - 1 - (index + openLength))) };
 				}
 			} else if (OpensOperator(source, candidate, &candidateStyle) && candidateStyle == style
 				&& ReadCompleteOperator(source, candidate, style, &closeEnd, &closeArrow)) {
-				token->arrow = closeArrow;
-				token->end = closeEnd;
-				token->label.assign(Unquote(source.substr(index + openLength,
-					candidate - (index + openLength))));
-				return true;
+				return EdgeToken{ index, closeEnd, style, closeArrow, Unquote(source.substr(index + openLength,
+					candidate - (index + openLength))) };
 			}
 			++scan;
 		}
 		*malformed = true;
-		return false;
+		return std::nullopt;
 	}
-	return false;
+	return std::nullopt;
 }
 
-struct ParsedNode {
-	std::wstring id;
-	std::wstring label;
-	NodeShape shape = NodeShape::Rectangle;
-	bool labelled = false;
+struct ParsedNode final {
+	const std::wstring_view id;
+	const std::wstring_view label;
+	const NodeShape shape{};
+	const bool labelled{};
 };
 
-/*!
-	@brief Reads one node reference, with its optional shape and label
-
-	@retval false The text is not a usable node reference
-*/
-[[nodiscard]] bool ParseNodeChunk(std::wstring_view chunk, ParsedNode* node)
+//! Parse a complete node reference without copying labels during lookups.
+[[nodiscard]] std::optional<ParsedNode> ParseNodeChunk(std::wstring_view chunk)
 {
 	chunk = Trim(chunk);
-	if (chunk.empty()) return false;
+	if (chunk.empty()) return std::nullopt;
 	std::size_t idLength = 0;
 	while (idLength < chunk.size() && IsIdentifierChar(chunk[idLength])) ++idLength;
-	if (idLength == 0) return false;
-	node->id.assign(chunk.substr(0, idLength));
-	node->label = node->id;
-	node->shape = NodeShape::Rectangle;
-	node->labelled = false;
-	auto rest = Trim(chunk.substr(idLength));
-	if (rest.empty()) return true;
-
+	if (idLength == 0) return std::nullopt;
+	const auto id = chunk.substr(0, idLength);
+	const auto rest = Trim(chunk.substr(idLength));
+	if (rest.empty()) return ParsedNode{ id, id, NodeShape::Rectangle, false };
+	NodeShape shape;
 	std::wstring_view open;
 	std::wstring_view close;
-	if (rest.starts_with(L"((")) { open = L"(("; close = L"))"; node->shape = NodeShape::Circle; }
-	else if (rest.starts_with(L"([")) { open = L"(["; close = L"])"; node->shape = NodeShape::Stadium; }
-	else if (rest.starts_with(L"{{")) { open = L"{{"; close = L"}}"; node->shape = NodeShape::Hexagon; }
-	else if (rest.starts_with(L"(")) { open = L"("; close = L")"; node->shape = NodeShape::Rounded; }
-	else if (rest.starts_with(L"{")) { open = L"{"; close = L"}"; node->shape = NodeShape::Rhombus; }
-	else if (rest.starts_with(L"[")) { open = L"["; close = L"]"; node->shape = NodeShape::Rectangle; }
-	else return false;
+	if (rest.starts_with(L"((")) { open = L"(("; close = L"))"; shape = NodeShape::Circle; }
+	else if (rest.starts_with(L"([")) { open = L"(["; close = L"])"; shape = NodeShape::Stadium; }
+	else if (rest.starts_with(L"{{")) { open = L"{{"; close = L"}}"; shape = NodeShape::Hexagon; }
+	else if (rest.starts_with(L"(")) { open = L"("; close = L")"; shape = NodeShape::Rounded; }
+	else if (rest.starts_with(L"{")) { open = L"{"; close = L"}"; shape = NodeShape::Rhombus; }
+	else if (rest.starts_with(L"[")) { open = L"["; close = L"]"; shape = NodeShape::Rectangle; }
+	else return std::nullopt;
 
-	if (!rest.ends_with(close)) return false;
-	node->label.assign(Unquote(rest.substr(open.size(), rest.size() - open.size() - close.size())));
-	if (node->label.empty()) node->label = node->id;
-	node->labelled = true;
-	return true;
+	if (!rest.ends_with(close)) return std::nullopt;
+	const auto label = Unquote(rest.substr(open.size(), rest.size() - open.size() - close.size()));
+	return ParsedNode{ id, label.empty() ? id : label, shape, true };
 }
 
 //! One entry in the layered graph, either a real node or an edge waypoint.
-struct LayoutEntry {
-	std::size_t node = kNoIndex;  //!< Index into Diagram::nodes, or kNoIndex for a waypoint
-	int rank = 0;
+class LayoutEntry final {
+public:
+	LayoutEntry(std::size_t ordinal, int level, int across, int along) noexcept
+		: node(ordinal), rank(level), breadth(across), depth(along) {}
+	const std::size_t node;  //!< Index into the diagram or kNoIndex for a waypoint
+	const int rank;
 	//! Extent across the rank and along the flow, before direction mapping.
-	int breadth = 0;
-	int depth = 0;
-	double position = 0.0;  //!< Centre along the breadth axis
-	int offset = 0;         //!< Start along the depth axis
+	const int breadth;
+	const int depth;
+
+	[[nodiscard]] double Position() const noexcept { return m_position; }
+	[[nodiscard]] int Offset() const noexcept { return m_offset; }
+	void CenterInRank(int origin, int thickness) noexcept { m_offset = origin + (thickness - depth) / 2; }
+	void CenterAt(double position) noexcept { m_position = position; }
+	void Rebase(double origin) noexcept { m_position -= origin; }
+	[[nodiscard]] double PlaceAfter(double cursor, int separation) noexcept
+	{
+		const auto half = breadth / 2.0;
+		m_position = std::max(cursor + half, m_position);
+		return m_position + half + separation;
+	}
+
+private:
+	double m_position = 0.0;  //!< Centre along the breadth axis
+	int m_offset = 0;         //!< Start along the depth axis
 };
 
 [[nodiscard]] bool ParseDirection(std::wstring_view value, Direction* direction) noexcept
@@ -323,21 +321,19 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 	const auto header = statements.front();
 	const auto keyword = FirstWord(header);
 	if (keyword != L"graph" && keyword != L"flowchart") return BuildOutcome::UnsupportedSyntax;
-	Direction direction = Direction::TopDown;
-	if (!ParseDirection(Trim(header.substr(keyword.size())), &direction)) {
+	Diagram built;
+	if (!ParseDirection(Trim(header.substr(keyword.size())), &built.direction)) {
 		return BuildOutcome::UnsupportedSyntax;
 	}
-
-	Diagram built;
-	built.direction = direction;
-	std::unordered_map<std::wstring, std::size_t> byId;
+	// The split statements view the source, which outlives this entire build.
+	std::unordered_map<std::wstring_view, std::size_t> byId;
 
 	const auto intern = [&built, &byId, &limits](const ParsedNode& parsed, bool* overflow) {
 		const auto existing = byId.find(parsed.id);
 		if (existing != byId.end()) {
-			auto& node = built.nodes[existing->second];
 			// A later statement may be the one that carries the shape and label.
 			if (parsed.labelled) {
+				auto& node = built.nodes[existing->second];
 				node.label = parsed.label;
 				node.shape = parsed.shape;
 			}
@@ -361,43 +357,38 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 
 		std::size_t cursor = 0;
 		std::size_t previous = kNoIndex;
-		EdgeToken pendingLink;
-		bool hasPendingLink = false;
+		std::optional<EdgeToken> pendingLink;
 		while (true) {
-			EdgeToken token;
 			bool malformed = false;
-			const bool hasEdge = FindEdge(statement, cursor, &token, &malformed);
+			const auto token = FindEdge(statement, cursor, &malformed);
 			if (malformed) return BuildOutcome::UnsupportedSyntax;
-			const auto chunk = hasEdge
-				? statement.substr(cursor, token.start - cursor)
+			const auto chunk = token
+				? statement.substr(cursor, token->start - cursor)
 				: statement.substr(cursor);
-			ParsedNode parsed;
-			if (!ParseNodeChunk(chunk, &parsed)) {
+			const auto parsed = ParseNodeChunk(chunk);
+			if (!parsed) {
 				// A statement that is neither a node nor a link is a feature this
 				// module does not model, so the whole diagram falls back.
 				return BuildOutcome::UnsupportedSyntax;
 			}
-			const auto current = intern(parsed, &overflow);
+			const auto current = intern(*parsed, &overflow);
 			if (overflow) return BuildOutcome::LimitExceeded;
-			if (hasPendingLink && previous != kNoIndex) {
+			if (pendingLink && previous != kNoIndex) {
 				if (built.edges.size() >= limits.maximumEdges) return BuildOutcome::LimitExceeded;
 				DiagramEdge edge;
 				edge.from = previous;
 				edge.to = current;
-				edge.style = pendingLink.style;
-				edge.arrow = pendingLink.arrow;
-				edge.label = pendingLink.label;
+				edge.style = pendingLink->style;
+				edge.arrow = pendingLink->arrow;
+				edge.label = pendingLink->label;
 				built.edges.push_back(std::move(edge));
 			}
 			previous = current;
-			hasPendingLink = false;
-			if (!hasEdge) break;
+			if (!token) break;
 			// The operator's style and label belong to the link that follows it.
-			pendingLink = token;
-			hasPendingLink = true;
-			cursor = token.end;
+			pendingLink.emplace(*token);
+			cursor = token->end;
 		}
-		if (hasPendingLink) return BuildOutcome::UnsupportedSyntax;
 	}
 	if (built.nodes.empty()) return BuildOutcome::UnsupportedSyntax;
 
@@ -459,9 +450,9 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 		if (!backEdge[edgeIndex]) ++pending[built.edges[edgeIndex].to];
 	}
 	std::vector<std::size_t> ready;
-	for (std::size_t node = 0; node < nodeCount; ++node) {
-		if (pending[node] == 0) ready.push_back(node);
-	}
+	ready.reserve(nodeCount);
+	std::ranges::copy_if(std::views::iota(std::size_t{}, nodeCount), std::back_inserter(ready),
+		[&pending](std::size_t node) { return pending[node] == 0; });
 	for (std::size_t head = 0; head < ready.size(); ++head) {
 		const auto node = ready[head];
 		for (const auto edgeIndex : outgoing[node]) {
@@ -476,14 +467,12 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 	std::vector<LayoutEntry> entries;
 	entries.reserve(nodeCount + built.edges.size());
 	std::vector<std::size_t> entryOfNode(nodeCount, kNoIndex);
+	// Derive layout and edge routing from the same orientation the published diagram exposes.
+	const auto direction = built.Flow();
 	const bool horizontal = direction == Direction::LeftRight || direction == Direction::RightLeft;
 	for (std::size_t node = 0; node < nodeCount; ++node) {
-		LayoutEntry entry;
-		entry.node = node;
-		entry.rank = rank[node];
-		entry.breadth = horizontal ? built.nodes[node].height : built.nodes[node].width;
-		entry.depth = horizontal ? built.nodes[node].width : built.nodes[node].height;
-		entries.push_back(entry);
+		entries.emplace_back(node, rank[node], horizontal ? built.nodes[node].height : built.nodes[node].width,
+			horizontal ? built.nodes[node].width : built.nodes[node].height);
 		entryOfNode[node] = entries.size() - 1;
 	}
 
@@ -492,17 +481,13 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 	for (std::size_t edgeIndex = 0; edgeIndex < built.edges.size(); ++edgeIndex) {
 		const auto& edge = built.edges[edgeIndex];
 		for (int level = rank[edge.from] + 1; level < rank[edge.to]; ++level) {
-			LayoutEntry entry;
-			entry.rank = level;
-			entry.breadth = 1;
-			entry.depth = 1;
-			entries.push_back(entry);
+			entries.emplace_back(kNoIndex, level, 1, 1);
 			waypoints[edgeIndex].push_back(entries.size() - 1);
 		}
 	}
 
-	int maximumRank = 0;
-	for (const auto& entry : entries) maximumRank = std::max(maximumRank, entry.rank);
+	const auto highest = std::ranges::max_element(entries, {}, &LayoutEntry::rank);
+	const int maximumRank = highest == entries.end() ? 0 : highest->rank;
 	std::vector<std::vector<std::size_t>> layers(static_cast<std::size_t>(maximumRank) + 1);
 	for (std::size_t index = 0; index < entries.size(); ++index) {
 		layers[static_cast<std::size_t>(entries[index].rank)].push_back(index);
@@ -530,7 +515,7 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 	// ------------------------------------------------------------ ordering
 	// Barycentre sweeps, alternating direction, exactly as dagre's order phase.
 	std::vector<double> order(entries.size(), 0.0);
-	for (auto& layer : layers) {
+	for (const auto& layer : layers) {
 		for (std::size_t position = 0; position < layer.size(); ++position) {
 			order[layer[position]] = static_cast<double>(position);
 		}
@@ -547,8 +532,8 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 					barycenter[position] = order[layer[position]];
 					continue;
 				}
-				double total = 0.0;
-				for (const auto neighbour : neighbours) total += order[neighbour];
+				const auto total = std::accumulate(neighbours.begin(), neighbours.end(), 0.0,
+					[&order](double sum, std::size_t neighbour) { return sum + order[neighbour]; });
 				barycenter[position] = total / static_cast<double>(neighbours.size());
 			}
 			std::vector<std::size_t> permutation(layer.size());
@@ -568,28 +553,26 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 
 	// -------------------------------------------------------- coordinates
 	int depthCursor = 0;
-	for (auto& layer : layers) {
-		int thickest = 0;
-		for (const auto index : layer) thickest = std::max(thickest, entries[index].depth);
+	for (const auto& layer : layers) {
+		const auto thickest = std::accumulate(layer.begin(), layer.end(), 0,
+			[&entries](int depth, std::size_t index) { return std::max(depth, entries[index].depth); });
 		for (const auto index : layer) {
 			// Centre a short node inside a rank made tall by a taller sibling.
-			entries[index].offset = depthCursor + (thickest - entries[index].depth) / 2;
+			entries[index].CenterInRank(depthCursor, thickest);
 		}
 		depthCursor += thickest + metrics.rankSeparation;
 	}
 	const auto totalDepth = std::max(0, depthCursor - metrics.rankSeparation);
 
-	const auto pack = [&entries, &metrics](std::vector<std::size_t>& layer) {
-		double cursor = 0.0;
-		for (const auto index : layer) {
-			const auto half = entries[index].breadth / 2.0;
-			cursor = std::max(cursor + half, entries[index].position);
-			entries[index].position = cursor;
-			cursor += half + metrics.nodeSeparation;
-		}
+	const auto pack = [&entries, &metrics](const std::vector<std::size_t>& layer) {
+		// Each placement uses the previous right edge. Preserve left-to-right order.
+		(void)std::accumulate(layer.begin(), layer.end(), 0.0,
+			[&entries, &metrics](double cursor, std::size_t index) {
+				return entries[index].PlaceAfter(cursor, metrics.nodeSeparation);
+			});
 	};
-	for (auto& layer : layers) {
-		for (const auto index : layer) entries[index].position = 0.0;
+	for (const auto& layer : layers) {
+		for (const auto index : layer) entries[index].CenterAt(0.0);
 		pack(layer);
 	}
 	// Pull each entry toward its neighbours, then re-pack so the order survives.
@@ -601,12 +584,12 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 			for (const auto entryIndex : layer) {
 				const auto& neighbours = downward ? up[entryIndex] : down[entryIndex];
 				if (neighbours.empty()) continue;
-				double total = 0.0;
-				for (const auto neighbour : neighbours) total += entries[neighbour].position;
-				entries[entryIndex].position = total / static_cast<double>(neighbours.size());
+				const auto total = std::accumulate(neighbours.begin(), neighbours.end(), 0.0,
+					[&entries](double sum, std::size_t neighbour) { return sum + entries[neighbour].Position(); });
+				entries[entryIndex].CenterAt(total / static_cast<double>(neighbours.size()));
 			}
 			std::stable_sort(layer.begin(), layer.end(),
-				[&entries](std::size_t a, std::size_t b) { return entries[a].position < entries[b].position; });
+				[&entries](std::size_t a, std::size_t b) { return entries[a].Position() < entries[b].Position(); });
 			pack(layer);
 		}
 	}
@@ -614,11 +597,11 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 	double minimumPosition = std::numeric_limits<double>::max();
 	double maximumPosition = std::numeric_limits<double>::lowest();
 	for (const auto& entry : entries) {
-		minimumPosition = std::min(minimumPosition, entry.position - entry.breadth / 2.0);
-		maximumPosition = std::max(maximumPosition, entry.position + entry.breadth / 2.0);
+		minimumPosition = std::min(minimumPosition, entry.Position() - entry.breadth / 2.0);
+		maximumPosition = std::max(maximumPosition, entry.Position() + entry.breadth / 2.0);
 	}
 	if (minimumPosition > maximumPosition) { minimumPosition = 0.0; maximumPosition = 0.0; }
-	for (auto& entry : entries) entry.position -= minimumPosition;
+	for (auto& entry : entries) entry.Rebase(minimumPosition);
 	const auto totalBreadth = static_cast<int>(maximumPosition - minimumPosition + 0.5);
 
 	// The layout is computed along abstract breadth/depth axes; only here does it
@@ -627,23 +610,23 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 		switch (direction) {
 		case Direction::TopDown:
 		case Direction::BottomUp:
-			return static_cast<int>(entry.position + 0.5) - extentAcross / 2;
+			return static_cast<int>(entry.Position() + 0.5) - extentAcross / 2;
 		case Direction::LeftRight:
-			return entry.offset;
+			return entry.Offset();
 		case Direction::RightLeft:
-			return totalDepth - entry.offset - extentAlong;
+			return totalDepth - entry.Offset() - extentAlong;
 		}
 		return 0;
 	};
 	const auto placeY = [&](const LayoutEntry& entry, int extentAcross, int extentAlong) {
 		switch (direction) {
 		case Direction::TopDown:
-			return entry.offset;
+			return entry.Offset();
 		case Direction::BottomUp:
-			return totalDepth - entry.offset - extentAlong;
+			return totalDepth - entry.Offset() - extentAlong;
 		case Direction::LeftRight:
 		case Direction::RightLeft:
-			return static_cast<int>(entry.position + 0.5) - extentAcross / 2;
+			return static_cast<int>(entry.Position() + 0.5) - extentAcross / 2;
 		}
 		return 0;
 	};
@@ -689,10 +672,7 @@ BuildOutcome BuildFlowchart(std::wstring_view source, const LayoutMetrics& metri
 				placeY(entry, entry.breadth, entry.depth) });
 		}
 		edge.points.push_back(forward ? entryAnchor(toNode) : exitAnchor(toNode));
-		const auto middle = edge.points.size() / 2;
-		const auto& a = edge.points[middle - 1];
-		const auto& b = edge.points[middle];
-		edge.labelCenter = { (a.x + b.x) / 2, (a.y + b.y) / 2 };
+
 	}
 
 	*diagram = std::move(built);

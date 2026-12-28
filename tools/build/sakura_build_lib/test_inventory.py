@@ -314,16 +314,20 @@ def refresh_runtime_mappings(
     timeout_seconds: int,
     *,
     retire: Collection[str] = (),
+    enable: Collection[str] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Refresh discovery while preserving stable IDs and rejecting silent loss.
 
     Existing runtime selectors keep their stable IDs. A disappeared selector is
     an error unless the caller explicitly maps its stable ID to a discovered
     runner/selector pair, or retires it because the test was deleted on
-    purpose. Newly discovered selectors extend the guarantee set.
+    purpose. Re-enabling a renamed case requires explicit approval by ID.
+    Newly discovered selectors extend the guarantee set.
     """
     validated = validate_inventory(inventory)
     retired_ids = set(retire)
+    requested_enables = set(enable)
+    enabled_ids: set[str] = set()
     discovered_by_runtime: dict[tuple[str, str], dict[str, Any]] = {}
     runner_discovery: list[dict[str, Any]] = []
     for runner_id in sorted(runners):
@@ -377,7 +381,12 @@ def refresh_runtime_mappings(
         if target_key in claimed:
             raise TestInventoryError("TEST_REMAP_COLLISION", f"multiple stable IDs map to runtime selector: {target_key}")
         current = discovered_by_runtime[target_key]
-        if current["status"] != old["status"]:
+        if (
+            old["test_id"] in requested_enables and target_key != old_key
+            and old["status"] == "disabled" and current["status"] == "enabled"
+        ):
+            enabled_ids.add(old["test_id"])
+        elif current["status"] != old["status"]:
             raise TestInventoryError(
                 "TEST_STATUS_CHANGED",
                 f"{old['test_id']} changed status from {old['status']} to {current['status']}",
@@ -386,7 +395,7 @@ def refresh_runtime_mappings(
         refreshed.append({
             "test_id": old["test_id"],
             "runtime": dict(current["runtime"]),
-            "status": old["status"],
+            "status": current["status"],
         })
         if target_key != old_key:
             applied_remaps.append({
@@ -398,6 +407,13 @@ def refresh_runtime_mappings(
         raise TestInventoryError(
             "TEST_RUNTIME_MISSING",
             f"{len(missing)} stable tests disappeared without explicit remap or retirement: {missing}",
+        )
+
+    unused = sorted(requested_enables - enabled_ids)
+    if unused:
+        raise TestInventoryError(
+            "TEST_ENABLE_INVALID",
+            f"expected explicit disabled-to-enabled remaps for stable IDs: {unused}",
         )
 
     additions: list[str] = []
@@ -441,6 +457,7 @@ def refresh_runtime_mappings(
         "additions": additions,
         "runtime_remaps": applied_remaps,
         "retired": retired,
+        "enabled": sorted(enabled_ids),
         "runners": runner_discovery,
     }
 

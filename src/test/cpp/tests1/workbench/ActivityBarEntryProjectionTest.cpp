@@ -15,30 +15,30 @@ namespace {
 layout::RegisteredWorkbenchViewContainer Container(std::string id,
 	layout::EViewContainerLocation location, std::int32_t order)
 {
-	return { { .id = std::move(id), .title = "Container", .location = location, .order = order } };
+	return layout::RegisteredWorkbenchViewContainer{ layout::WorkbenchViewContainerDescriptor{
+		.id = std::move(id), .title = "Container", .location = location, .order = order } };
 }
 
 TEST(ActivityBarEntryProjection, ProjectsTheRequestedSideBarLocation)
 {
-	layout::WorkbenchContributionSnapshot snapshot;
-	snapshot.viewContainers = {
+	const layout::WorkbenchContributionSnapshot snapshot{ 1, {}, {
 		Container("sidebar.first", layout::EViewContainerLocation::Sidebar, 10),
 		Container("auxiliary.first", layout::EViewContainerLocation::AuxiliaryBar, 0),
 		Container("sidebar.second", layout::EViewContainerLocation::Sidebar, 0),
-	};
+	}, {}, {} };
 	const std::array renderable{ std::string_view("sidebar.first"), std::string_view("auxiliary.first"),
 		std::string_view("sidebar.second") };
 	ActivityBarProjectionOptions options{ .renderableBuiltins = renderable };
 
 	const auto sidebar = ProjectActivityBarEntries(snapshot, options);
 	ASSERT_EQ(2U, sidebar.size());
-	EXPECT_EQ("sidebar.second", sidebar[0].id);
-	EXPECT_EQ("sidebar.first", sidebar[1].id);
+	EXPECT_EQ("sidebar.second", sidebar[0].Id());
+	EXPECT_EQ("sidebar.first", sidebar[1].Id());
 
 	const auto auxiliary = ProjectActivityBarEntries(snapshot, options,
 		layout::EViewContainerLocation::AuxiliaryBar);
 	ASSERT_EQ(1U, auxiliary.size());
-	EXPECT_EQ("auxiliary.first", auxiliary[0].id);
+	EXPECT_EQ("auxiliary.first", auxiliary[0].Id());
 
 	const auto panel = ProjectActivityBarEntries(snapshot, options,
 		layout::EViewContainerLocation::Panel);
@@ -56,7 +56,7 @@ TEST(ActivityBarEntryProjection, DefaultPrimaryBarFollowsVSCodeNavigationOrder)
 	const ActivityBarProjectionOptions options{ .renderableBuiltins = expected };
 	const auto entries = ProjectActivityBarEntries(registry.Snapshot(), options);
 	ASSERT_EQ(expected.size(), entries.size());
-	for (std::size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(expected[i], entries[i].id);
+	for (std::size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(expected[i], entries[i].Id());
 }
 
 TEST(ActivityBarEntryProjection, ExtensionContributedContainersSitBelowSourceControl)
@@ -93,18 +93,18 @@ TEST(ActivityBarEntryProjection, ExtensionContributedContainersSitBelowSourceCon
 	const auto entries = ProjectActivityBarEntries(registry.Snapshot(), options);
 	ASSERT_EQ(7U, entries.size());
 	// Declared 5, honoured as 5, so it keeps the seat above Explorer.
-	EXPECT_EQ("sakura.view.projects", entries[0].id);
-	EXPECT_EQ(std::string(layout::ids::viewContainer::Explorer), entries[1].id);
-	EXPECT_EQ(std::string(layout::ids::viewContainer::Search), entries[2].id);
-	EXPECT_EQ(std::string(layout::ids::viewContainer::SourceControl), entries[3].id);
+	EXPECT_EQ("sakura.view.projects", entries[0].Id());
+	EXPECT_EQ(std::string(layout::ids::viewContainer::Explorer), entries[1].Id());
+	EXPECT_EQ(std::string(layout::ids::viewContainer::Search), entries[2].Id());
+	EXPECT_EQ(std::string(layout::ids::viewContainer::SourceControl), entries[3].Id());
 	// Below Source Control, in the relative order the packages asked for.
-	EXPECT_EQ("github-pull-requests", entries[4].id);
-	EXPECT_EQ("github-actions", entries[5].id);
+	EXPECT_EQ("github-pull-requests", entries[4].Id());
+	EXPECT_EQ("github-actions", entries[5].Id());
 	// Extensions keeps the last seat, so the band never runs past the bar's end.
-	EXPECT_EQ(std::string(layout::ids::viewContainer::Extensions), entries[6].id);
+	EXPECT_EQ(std::string(layout::ids::viewContainer::Extensions), entries[6].Id());
 	// A manifest image path reaches the painter verbatim, beside codicon names.
-	EXPECT_EQ(L"github", entries[4].codicon);
-	EXPECT_EQ(L"resources/icons/light/explorer.svg", entries[5].codicon);
+	EXPECT_EQ(L"github", entries[4].Codicon());
+	EXPECT_EQ(L"resources/icons/light/explorer.svg", entries[5].Codicon());
 }
 
 TEST(ActivityBarEntryProjection, ManifestContainerIconsResolveToACodiconOrABoundedImagePath)
@@ -146,8 +146,8 @@ TEST(ActivityBarEntryProjection, OnlyTheHostsOwnNavigationEscapesTheBand)
 
 	const auto entries = ProjectActivityBarEntries(registry.Snapshot(), options);
 	ASSERT_EQ(2U, entries.size());
-	EXPECT_EQ(std::string(layout::ids::viewContainer::Explorer), entries[0].id);
-	EXPECT_EQ("impostor", entries[1].id);
+	EXPECT_EQ(std::string(layout::ids::viewContainer::Explorer), entries[0].Id());
+	EXPECT_EQ("impostor", entries[1].Id());
 }
 
 TEST(ActivityBarEntryProjection, ANegativeDeclaredOrderCannotEscapeTheExtensionBand)
@@ -161,11 +161,10 @@ TEST(ActivityBarEntryProjection, ANegativeDeclaredOrderCannotEscapeTheExtensionB
 
 TEST(ActivityBarEntryProjection, OptionsCanSelectTheAuxiliaryLocation)
 {
-	layout::WorkbenchContributionSnapshot snapshot;
-	snapshot.viewContainers = {
+	const layout::WorkbenchContributionSnapshot snapshot{ 1, {}, {
 		Container("sidebar", layout::EViewContainerLocation::Sidebar, 0),
 		Container("auxiliary", layout::EViewContainerLocation::AuxiliaryBar, 0),
-	};
+	}, {}, {} };
 	const std::array renderable{ std::string_view("sidebar"), std::string_view("auxiliary") };
 	ActivityBarProjectionOptions options{
 		.renderableBuiltins = renderable,
@@ -174,22 +173,21 @@ TEST(ActivityBarEntryProjection, OptionsCanSelectTheAuxiliaryLocation)
 
 	const auto entries = ProjectActivityBarEntries(snapshot, options);
 	ASSERT_EQ(1U, entries.size());
-	EXPECT_EQ("auxiliary", entries.front().id);
+	EXPECT_EQ("auxiliary", entries.front().Id());
 }
 
 TEST(ActivityBarEntryProjection, LiveLayoutOverridesContributionOrderAndLocation)
 {
-	layout::WorkbenchContributionSnapshot snapshot;
-	snapshot.viewContainers = {
+	const layout::WorkbenchContributionSnapshot snapshot{ 1, {}, {
 		Container("projects", layout::EViewContainerLocation::Sidebar, 5),
 		Container("explorer", layout::EViewContainerLocation::Sidebar, 10),
 		Container("search", layout::EViewContainerLocation::Sidebar, 20),
-	};
+	}, {}, {} };
 	layout::WorkbenchLayoutStateSnapshot layoutState;
-	layoutState.containers = {
-		{ .containerId = "projects", .location = layout::EWorkbenchViewContainerLocation::SideBar, .order = 30 },
-		{ .containerId = "explorer", .location = layout::EWorkbenchViewContainerLocation::AuxiliaryBar, .order = 10 },
-		{ .containerId = "search", .location = layout::EWorkbenchViewContainerLocation::SideBar, .order = 0 },
+	layoutState.EditContainers() = {
+		{ "projects", layout::EWorkbenchViewContainerLocation::SideBar, 30 },
+		{ "explorer", layout::EWorkbenchViewContainerLocation::AuxiliaryBar, 10 },
+		{ "search", layout::EWorkbenchViewContainerLocation::SideBar, 0 },
 	};
 	const std::array renderable{
 		std::string_view("projects"), std::string_view("explorer"), std::string_view("search") };
@@ -200,22 +198,21 @@ TEST(ActivityBarEntryProjection, LiveLayoutOverridesContributionOrderAndLocation
 
 	const auto primary = ProjectActivityBarEntries(snapshot, options);
 	ASSERT_EQ(2U, primary.size());
-	EXPECT_EQ("search", primary[0].id);
-	EXPECT_EQ("projects", primary[1].id);
+	EXPECT_EQ("search", primary[0].Id());
+	EXPECT_EQ("projects", primary[1].Id());
 	const auto auxiliary = ProjectActivityBarEntries(snapshot, options,
 		layout::EViewContainerLocation::AuxiliaryBar);
 	ASSERT_EQ(1U, auxiliary.size());
-	EXPECT_EQ("explorer", auxiliary[0].id);
+	EXPECT_EQ("explorer", auxiliary[0].Id());
 }
 
 TEST(ActivityBarEntryProjection, ReordersOnlyVisibleViewContainers)
 {
 	std::vector<ActivityBarEntry> entries{
-		{ .id = "projects", .label = L"Projects" },
-		{ .id = "hidden", .label = L"Hidden", .visible = false },
-		{ .id = "explorer", .label = L"Explorer" },
-		{ .id = std::string(kAccountsActivityId), .label = L"Accounts",
-			.kind = ActivityBarEntryKind::GlobalAction },
+		{ "projects", L"Projects" },
+		{ "hidden", L"Hidden", {}, ActivityBarEntryKind::ViewContainer, true, false },
+		{ "explorer", L"Explorer" },
+		{ std::string(kAccountsActivityId), L"Accounts", {}, ActivityBarEntryKind::GlobalAction },
 	};
 
 	const auto moved = ReorderActivityBarContainers(entries, "projects", 2);
@@ -226,18 +223,17 @@ TEST(ActivityBarEntryProjection, ReordersOnlyVisibleViewContainers)
 
 TEST(ActivityBarEntryProjection, ExtensionsUsesTheStableContainerIdAndCodicon)
 {
-	layout::WorkbenchContributionSnapshot snapshot;
-	snapshot.viewContainers = {
+	const layout::WorkbenchContributionSnapshot snapshot{ 1, {}, {
 		Container(std::string(layout::ids::viewContainer::Extensions),
 			layout::EViewContainerLocation::Sidebar, 50),
-	};
+	}, {}, {} };
 	const std::array renderable{ layout::ids::viewContainer::Extensions };
 	ActivityBarProjectionOptions options{ .renderableBuiltins = renderable };
 
 	const auto entries = ProjectActivityBarEntries(snapshot, options);
 	ASSERT_EQ(1U, entries.size());
-	EXPECT_EQ(layout::ids::viewContainer::Extensions, entries.front().id);
-	EXPECT_EQ(L"extensions", entries.front().codicon);
+	EXPECT_EQ(layout::ids::viewContainer::Extensions, entries.front().Id());
+	EXPECT_EQ(L"extensions", entries.front().Codicon());
 	EXPECT_EQ(STR_WORKBENCH_EXTENSIONS_TITLE,
 		ResolveBuiltinActivityTitleResourceId(layout::ids::viewContainer::Extensions));
 	EXPECT_EQ(STR_WORKBENCH_DEBUG_TITLE,
@@ -272,18 +268,17 @@ TEST(ActivityBarEntryProjection, ProjectsUsesOneStableContainerEntryAndProjectCo
 
 	const auto entries = ProjectActivityBarEntries(snapshot, options);
 	ASSERT_EQ(1U, entries.size());
-	EXPECT_EQ(layout::ids::viewContainer::Projects, entries.front().id);
-	EXPECT_EQ(L"project", entries.front().codicon);
-	EXPECT_EQ(L"Projects", entries.front().label);
+	EXPECT_EQ(layout::ids::viewContainer::Projects, entries.front().Id());
+	EXPECT_EQ(L"project", entries.front().Codicon());
+	EXPECT_EQ(L"Projects", entries.front().Label());
 }
 
 TEST(ActivityBarEntryProjection, InjectedResolverLocalizesBuiltinLabelWithoutChangingIdentity)
 {
-	layout::WorkbenchContributionSnapshot snapshot;
-	snapshot.viewContainers = {
+	const layout::WorkbenchContributionSnapshot snapshot{ 1, {}, {
 		Container(std::string(layout::ids::viewContainer::Extensions),
 			layout::EViewContainerLocation::Sidebar, 50),
-	};
+	}, {}, {} };
 	const std::array renderable{ layout::ids::viewContainer::Extensions };
 	const ActivityBarTitleResolver resolver = [](std::string_view id, std::wstring_view fallback) {
 		if (id == layout::ids::viewContainer::Extensions) return std::wstring(L"拡張機能");
@@ -296,9 +291,9 @@ TEST(ActivityBarEntryProjection, InjectedResolverLocalizesBuiltinLabelWithoutCha
 
 	const auto entries = ProjectActivityBarEntries(snapshot, options);
 	ASSERT_EQ(1U, entries.size());
-	EXPECT_EQ(layout::ids::viewContainer::Extensions, entries.front().id);
-	EXPECT_EQ(L"拡張機能", entries.front().label);
-	EXPECT_EQ(L"extensions", entries.front().codicon);
+	EXPECT_EQ(layout::ids::viewContainer::Extensions, entries.front().Id());
+	EXPECT_EQ(L"拡張機能", entries.front().Label());
+	EXPECT_EQ(L"extensions", entries.front().Codicon());
 }
 
 TEST(ActivityBarEntryProjection, InjectedResolverLocalizesGlobalActionsWithStableIdsAndCodicons)
@@ -312,14 +307,14 @@ TEST(ActivityBarEntryProjection, InjectedResolverLocalizesGlobalActionsWithStabl
 
 	AppendGlobalActivityActions(entries, resolver);
 	ASSERT_EQ(2U, entries.size());
-	EXPECT_EQ(kAccountsActivityId, entries[0].id);
-	EXPECT_EQ(L"アカウント", entries[0].label);
-	EXPECT_EQ(L"account", entries[0].codicon);
-	EXPECT_EQ(ActivityBarEntryKind::GlobalAction, entries[0].kind);
-	EXPECT_EQ(kManageActivityId, entries[1].id);
-	EXPECT_EQ(L"管理", entries[1].label);
-	EXPECT_EQ(L"settings-gear", entries[1].codicon);
-	EXPECT_EQ(ActivityBarEntryKind::GlobalAction, entries[1].kind);
+	EXPECT_EQ(kAccountsActivityId, entries[0].Id());
+	EXPECT_EQ(L"アカウント", entries[0].Label());
+	EXPECT_EQ(L"account", entries[0].Codicon());
+	EXPECT_EQ(ActivityBarEntryKind::GlobalAction, entries[0].Kind());
+	EXPECT_EQ(kManageActivityId, entries[1].Id());
+	EXPECT_EQ(L"管理", entries[1].Label());
+	EXPECT_EQ(L"settings-gear", entries[1].Codicon());
+	EXPECT_EQ(ActivityBarEntryKind::GlobalAction, entries[1].Kind());
 	EXPECT_EQ(STR_WORKBENCH_ACTIVITY_ACCOUNTS,
 		ResolveGlobalActivityTitleResourceId(kAccountsActivityId));
 	EXPECT_EQ(STR_WORKBENCH_ACTIVITY_MANAGE,

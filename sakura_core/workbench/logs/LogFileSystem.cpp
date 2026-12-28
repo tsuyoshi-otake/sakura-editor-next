@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/logs/LogFileSystem.h"
 
@@ -34,22 +35,22 @@ class CWin32LogFileSystem final : public ILogFileSystem {
 public:
 	bool CreateDirectories(const std::filesystem::path& directory) noexcept override
 	{
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 			const auto target = Extended(directory);
 			std::error_code error;
 			std::filesystem::create_directories(target, error);
 			return !error && std::filesystem::is_directory(target, error);
-		} catch (...) {
+		}, [&]() -> bool {
 			return false;
-		}
+		});
 	}
 
 	bool Append(const std::filesystem::path& file, std::string_view bytes) noexcept override
 	{
 		std::filesystem::path target;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			target = Extended(file);
-		} catch (...) {
+		})) {
 			return false;
 		}
 		const HANDLE handle = ::CreateFileW(target.c_str(), FILE_APPEND_DATA,
@@ -69,28 +70,28 @@ public:
 
 	std::optional<std::uint64_t> FileSize(const std::filesystem::path& file) noexcept override
 	{
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<std::uint64_t> {
 			const auto target = Extended(file);
 			WIN32_FILE_ATTRIBUTE_DATA data{};
 			if (!::GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &data)) return std::nullopt;
 			return (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-		} catch (...) {
+		}, [&]() -> std::optional<std::uint64_t> {
 			return std::nullopt;
-		}
+		});
 	}
 
 	bool MoveReplace(const std::filesystem::path& from, const std::filesystem::path& to) noexcept override
 	{
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 			return ::MoveFileExW(Extended(from).c_str(), Extended(to).c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
-		} catch (...) {
+		}, [&]() -> bool {
 			return false;
-		}
+		});
 	}
 
 	bool ReplaceContent(const std::filesystem::path& file, std::string_view bytes) noexcept override
 	{
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 			const auto target = Extended(file);
 			auto temporary = target;
 			temporary += L".tmp";
@@ -112,14 +113,14 @@ public:
 			}
 			(void)::DeleteFileW(temporary.c_str());
 			return false;
-		} catch (...) {
+		}, [&]() -> bool {
 			return false;
-		}
+		});
 	}
 
 	std::optional<std::vector<std::wstring>> ListDirectories(const std::filesystem::path& directory) noexcept override
 	{
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<std::vector<std::wstring>> {
 			std::vector<std::wstring> names;
 			std::error_code error;
 			for (std::filesystem::directory_iterator it(Extended(directory), error), end; !error && it != end; it.increment(error)) {
@@ -130,20 +131,20 @@ public:
 			}
 			if (error) return std::nullopt;
 			return names;
-		} catch (...) {
+		}, [&]() -> std::optional<std::vector<std::wstring>> {
 			return std::nullopt;
-		}
+		});
 	}
 
 	bool RemoveTree(const std::filesystem::path& directory) noexcept override
 	{
-		try {
+		return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
 			std::error_code error;
 			(void)std::filesystem::remove_all(Extended(directory), error);
 			return !error;
-		} catch (...) {
+		}, [&]() -> bool {
 			return false;
-		}
+		});
 	}
 };
 

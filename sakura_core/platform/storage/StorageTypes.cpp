@@ -67,23 +67,36 @@ bool IsValidStorageUtf8(std::string_view value, bool allowEmpty) noexcept
 
 bool StorageAddress::IsValid() const noexcept
 {
-	if (!IsValidStorageScope(scope)
-		|| scopeId.size() > kMaximumStorageAddressPartBytes
-		|| owner.size() > kMaximumStorageAddressPartBytes
-		|| key.size() > kMaximumStorageAddressPartBytes
-		|| !IsValidStorageUtf8(scopeId)
-		|| !IsValidStorageUtf8(owner, false)
-		|| !IsValidStorageUtf8(key, false)) {
+	if (!IsValidStorageScope(m_scope)
+		|| m_scopeId.size() > kMaximumStorageAddressPartBytes
+		|| m_owner.size() > kMaximumStorageAddressPartBytes
+		|| m_key.size() > kMaximumStorageAddressPartBytes
+		|| !IsValidStorageUtf8(m_scopeId)
+		|| !IsValidStorageUtf8(m_owner, false)
+		|| !IsValidStorageUtf8(m_key, false)) {
 		return false;
 	}
 
-	const bool needsScopeId = scope == EStorageScope::Profile || scope == EStorageScope::Workspace;
-	return needsScopeId ? !scopeId.empty() : scopeId.empty();
+	const bool needsScopeId = m_scope == EStorageScope::Profile || m_scope == EStorageScope::Workspace;
+	return needsScopeId ? !m_scopeId.empty() : m_scopeId.empty();
 }
 
 bool StorageAddress::operator<(const StorageAddress& other) const noexcept
 {
-	return std::tie(scope, scopeId, owner, key) < std::tie(other.scope, other.scopeId, other.owner, other.key);
+	return std::tie(m_scope, m_scopeId, m_owner, m_key) < std::tie(other.m_scope, other.m_scopeId, other.m_owner, other.m_key);
+}
+
+std::optional<StorageChange> StorageMutation::ChangeFrom(
+	const StorageEntry* existing, std::uint64_t nextRevision) const
+{
+	if (!m_value) {
+		if (!existing) return std::nullopt;
+		return StorageChange{ m_address, existing->Target(), std::nullopt };
+	}
+	if (existing && existing->Target() == m_target && existing->Value() == *m_value) {
+		return std::nullopt;
+	}
+	return StorageChange{ m_address, m_target, StorageEntry{ m_address, m_target, *m_value, nextRevision } };
 }
 
 } // namespace platform::storage

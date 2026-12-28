@@ -15,7 +15,9 @@
 
 #include "StdAfx.h"
 #include <algorithm>
+#include <numeric>
 #include "CDlgFavorite.h"
+#include "cxx/WindowMessage.hpp"
 #include "dlg/CDlgInput1.h"
 #include "env/DLLSHAREDATA.h"
 #include "func/Funccode.h"
@@ -67,175 +69,89 @@ static const SAnchorList anchorList[] = {
 };
 
 static int FormatFavoriteColumn( WCHAR*, int, int , bool );
-static int ListView_GetLParamInt( HWND, int );
-static int CALLBACK CompareListViewFunc( LPARAM, LPARAM, LPARAM );
-
-struct CompareListViewLParam
+// List controls store an index into the captured history, independent of
+// display order. The mapping can change during a nested dialog.
+void CDlgFavorite::FavoriteInfo::Capture()
 {
-	int         nSortColumn;
-	bool        bAbsOrder;
-	HWND        hwndListView;
-	const CRecent* pRecent;
-};
+	m_nViewCount = m_recent.GetViewCount();
+	const int count = std::min(m_recent.GetItemCount(), m_recent.GetArrayCount());
+	m_rows.clear();
+	if (count <= 0) return;
+	m_rows.reserve(count);
+	for (int i = 0; i < count; ++i) {
+		const auto* text = m_recent.GetItemText(i);
+		m_rows.emplace_back(text ? text : L"");
+	}
+}
 
-/*
-	CRecentの各実装クラスは DLLSHAREDATA へ直接アクセスしている。
-	履歴はほかのウィンドウが書き換える可能性があるため、
-	ダイアログがアクティブになった際に変更を確認し再取得するようになっている。
-	編集中は変更を確認していないので、裏でDLLSHAREDATAを変更されるとListViewと
-	DLLSHAREDATAが一致しない可能性もある。
-*/
+bool CDlgFavorite::FavoriteInfo::Matches(int index) const
+{
+	if (index < 0 || index >= Size() || index >= m_recent.GetItemCount()) return false;
+	const auto* text = m_recent.GetItemText(index);
+	return text && m_rows[index] == text;
+}
+
+bool CDlgFavorite::FavoriteInfo::Changed() const
+{
+	if (m_nViewCount != m_recent.GetViewCount() || Size() != m_recent.GetItemCount()) return true;
+	for (int i = 0; i < Size(); ++i) {
+		if (!Matches(i)) return true;
+	}
+	return false;
+}
+
+int CDlgFavorite::FavoriteInfo::RecordIndex(cxx::WindowMessage::Handle list, int row) const
+{
+	if (!list || row < 0) return -1;
+	LVITEMW item{};
+	item.mask = LVIF_PARAM;
+	item.iItem = row;
+	if (!ListView_GetItem(list, &item) || item.lParam < 0 || item.lParam >= Size()) return -1;
+	const auto index = static_cast<int>(item.lParam);
+	return Matches(index) ? index : -1;
+}
+
+bool CDlgFavorite::FavoriteInfo::MatchesEditTarget(cxx::WindowMessage::Handle list, int row,
+	int record, const std::wstring& original) const
+{
+	return record >= 0 && RecordIndex(list, row) == record && Text(record) == original;
+}
 
 CDlgFavorite::CDlgFavorite()
-	 : CDialog(true)
+	: CDialog(true)
+	, m_aFavoriteInfo{
+		{ m_cRecentFile, LS(STR_DLGFAV_FILE), IDC_LIST_FAVORITE_FILE, HistoryKind::RecentPath },
+		{ m_cRecentFolder, LS(STR_DLGFAV_FOLDER), IDC_LIST_FAVORITE_FOLDER, HistoryKind::RecentPath },
+		{ m_cRecentExceptMRU, LS(STR_DLGFAV_FF_EXCLUDE), IDC_LIST_FAVORITE_EXCEPTMRU, HistoryKind::EditableText },
+		{ m_cRecentSearch, LS(STR_DLGFAV_SEARCH), IDC_LIST_FAVORITE_SEARCH, HistoryKind::EditableText },
+		{ m_cRecentReplace, LS(STR_DLGFAV_REPLACE), IDC_LIST_FAVORITE_REPLACE, HistoryKind::EditableText },
+		{ m_cRecentGrepFile, LS(STR_DLGFAV_GREP_FILE), IDC_LIST_FAVORITE_GREP_FILE, HistoryKind::EditableText },
+		{ m_cRecentGrepFolder, LS(STR_DLGFAV_GREP_FOLDER), IDC_LIST_FAVORITE_GREP_FOLDER, HistoryKind::Path },
+		{ m_cRecentCmd, LS(STR_DLGFAV_EXT_COMMAND), IDC_LIST_FAVORITE_CMD, HistoryKind::EditableText },
+		{ m_cRecentCurDir, LS(STR_DLGFAV_CURRENT_DIR), IDC_LIST_FAVORITE_CUR_DIR, HistoryKind::Path },
+	}
+	, m_nCurrentTab(0)
 {
-	int	i;
-
-	m_nCurrentTab = 0;
 	m_szMsg[0] = L'\0';
 
 	/* サイズ変更時に位置を制御するコントロール数 */
 	static_assert( int(std::size(anchorList)) == int(std::size(m_rcItems)) );
 
-	{
-		i = 0;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentFile;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_FILE );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_FILE;
-		m_aFavoriteInfo[i].m_bHaveFavorite = true;
-		m_aFavoriteInfo[i].m_bFilePath  = true;
-		m_aFavoriteInfo[i].m_bHaveView  = true;
-		m_aFavoriteInfo[i].m_bEditable  = false;
-		m_aFavoriteInfo[i].m_bAddExcept = true;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentFolder;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_FOLDER );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_FOLDER;
-		m_aFavoriteInfo[i].m_bHaveFavorite = true;
-		m_aFavoriteInfo[i].m_bFilePath  = true;
-		m_aFavoriteInfo[i].m_bHaveView  = true;
-		m_aFavoriteInfo[i].m_bEditable  = false;
-		m_aFavoriteInfo[i].m_bAddExcept = true;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentExceptMRU;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_FF_EXCLUDE );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_EXCEPTMRU;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = false;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = true;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-		m_nExceptTab = i;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentSearch;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_SEARCH );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_SEARCH;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = false;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = true;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentReplace;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_REPLACE );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_REPLACE;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = false;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = true;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentGrepFile;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_GREP_FILE );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_GREP_FILE;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = false;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = true;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentGrepFolder;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_GREP_FOLDER );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_GREP_FOLDER;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = true;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = false;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentCmd;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_EXT_COMMAND );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_CMD;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = false;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = true;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = &m_cRecentCurDir;
-		m_aFavoriteInfo[i].m_strCaption = LS( STR_DLGFAV_CURRENT_DIR );
-		m_aFavoriteInfo[i].m_pszCaption = m_aFavoriteInfo[i].m_strCaption.c_str();
-		m_aFavoriteInfo[i].m_nId        = IDC_LIST_FAVORITE_CUR_DIR;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = true;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = false;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		i++;
-		m_aFavoriteInfo[i].m_pRecent    = nullptr;
-		m_aFavoriteInfo[i].m_pszCaption = nullptr;
-		m_aFavoriteInfo[i].m_nId        = -1;
-		m_aFavoriteInfo[i].m_bHaveFavorite = false;
-		m_aFavoriteInfo[i].m_bFilePath  = false;
-		m_aFavoriteInfo[i].m_bHaveView  = false;
-		m_aFavoriteInfo[i].m_bEditable  = false;
-		m_aFavoriteInfo[i].m_bAddExcept = false;
-
-		/* これ以上増やすときはテーブルサイズも書き換えてね */
-		assert( i < int(std::size(m_aFavoriteInfo)) );
-	}
-	for( i = 0; i < FAVORITE_INFO_MAX; i++ ){
-		m_aListViewInfo[i].hListView   = nullptr;
-		m_aListViewInfo[i].nSortColumn = -1;
-		m_aListViewInfo[i].bSortAscending = false;
-	}
 	m_ptDefaultSize.x = -1;
 	m_ptDefaultSize.y = -1;
 }
 
 CDlgFavorite::~CDlgFavorite()
 {
-	for( int nTab = 0; m_aFavoriteInfo[nTab].m_pRecent; nTab++ )
-	{
-		m_aFavoriteInfo[nTab].m_pRecent->Terminate();
+	for( auto& tab : m_aFavoriteInfo ){
+		tab.m_recent.Terminate();
 	}
 }
 
 /* モーダルダイアログの表示 */
-int CDlgFavorite::DoModal(
-	HINSTANCE	hInstance,
-	HWND		hwndParent,
-	LPARAM		lParam
-)
+int CDlgFavorite::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
-	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_FAVORITE, lParam );
+	return (int)CDialog::DoModal( hInstance, hwndParent, IDD_FAVORITE );
 }
 
 /* ダイアログデータの設定 */
@@ -243,7 +159,7 @@ void CDlgFavorite::SetData( void )
 {
 	int		nTab;
 
-	for( nTab = 0; nullptr != m_aFavoriteInfo[nTab].m_pRecent; nTab++ )
+	for( nTab = 0; nTab < FAVORITE_INFO_MAX; nTab++ )
 	{
 		SetDataOne( nTab, 0 );
 	}
@@ -261,50 +177,28 @@ void CDlgFavorite::SetData( void )
 */
 void CDlgFavorite::SetDataOne( int nIndex, int nLvItemIndex )
 {
-	HWND	hwndList;
-	LV_ITEM	lvi;
-	int		nNewFocus = -1;
-
-	const CRecent*  pRecent = m_aFavoriteInfo[nIndex].m_pRecent;
-
-	/* リスト */
-	hwndList = GetItemHwnd( m_aFavoriteInfo[nIndex].m_nId );
-	ListView_DeleteAllItems( hwndList );  /* リストを空にする */
-
-	const int   nViewCount = pRecent->GetViewCount();
-	const int   nItemCount = pRecent->GetItemCount();
-	m_aFavoriteInfo[nIndex].m_nViewCount = nViewCount;
-
-	WCHAR	tmp[1024];
-	for( int i = 0; i < nItemCount; i++ )
-	{
-		FormatFavoriteColumn( tmp, int(std::size(tmp)), i, i < nViewCount );
-		lvi.mask     = LVIF_TEXT | LVIF_PARAM;
-		lvi.pszText  = tmp;
-		lvi.iItem    = i;
-		lvi.iSubItem = 0;
-		lvi.lParam   = i;
-		ListView_InsertItem( hwndList, &lvi );
-
-		const WCHAR	*p = pRecent->GetItemText( i );
-		auto_snprintf_s(tmp, std::size(tmp), L"%s", p ? p : L"" );
-		lvi.mask     = LVIF_TEXT;
-		lvi.iItem    = i;
-		lvi.iSubItem = 1;
-		lvi.pszText  = tmp;
-		ListView_SetItem( hwndList, &lvi );
-
-		if( m_aFavoriteInfo[nIndex].m_bHaveFavorite )
-		{
-			ListView_SetCheckState( hwndList, i, (BOOL)pRecent->IsFavorite( i ) );
-		}
+	auto& tab = m_aFavoriteInfo[nIndex];
+	const auto hwndList = GetItemHwnd(tab.m_nId);
+	if (!hwndList) return;
+	tab.Capture();
+	ListView_DeleteAllItems(hwndList);
+	for (int i = 0; i < tab.Size(); ++i) {
+		WCHAR text[1024]{};
+		FormatFavoriteColumn(text, int(std::size(text)), i, i < tab.ViewCount());
+		LVITEMW item{};
+		item.mask = LVIF_TEXT | LVIF_PARAM;
+		item.pszText = text;
+		item.iItem = i;
+		item.lParam = i;
+		const int row = ListView_InsertItem(hwndList, &item);
+		if (row < 0) continue;
+		auto_snprintf_s(text, std::size(text), L"%s", tab.Text(i).c_str());
+		ListView_SetItemText(hwndList, row, 1, text);
+		if (tab.HasFavorites()) ListView_SetCheckState(hwndList, row, tab.m_recent.IsFavorite(i));
 	}
-
-	if( -1 != m_aListViewInfo[nIndex].nSortColumn ){
-		//ソートを維持
-		ListViewSort( m_aListViewInfo[nIndex], pRecent, m_aListViewInfo[nIndex].nSortColumn, false );
-	}
-
+	tab.RestoreOrder(hwndList);
+	const int nItemCount = ListView_GetItemCount(hwndList);
+	int nNewFocus = -1;
 	if( -1 != nLvItemIndex && nLvItemIndex < nItemCount )
 	{
 		nNewFocus = nLvItemIndex;
@@ -333,34 +227,29 @@ int CDlgFavorite::GetData( void )
 {
 	int		nTab;
 
-	for( nTab = 0; m_aFavoriteInfo[nTab].m_pRecent; nTab++ )
+	for( nTab = 0; nTab < FAVORITE_INFO_MAX; nTab++ )
 	{
-		if( m_aFavoriteInfo[nTab].m_bHaveFavorite )
+		if( m_aFavoriteInfo[nTab].HasFavorites() )
 		{
 			GetFavorite( nTab );
 
 			//リストを更新する。
-			CRecent* pRecent = m_aFavoriteInfo[nTab].m_pRecent;
-			pRecent->UpdateView();
+			m_aFavoriteInfo[nTab].m_recent.UpdateView();
 		}
 	}
 
 	return TRUE;
 }
 
-BOOL CDlgFavorite::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
+BOOL CDlgFavorite::OnInitDialog()
 {
-	HWND		hwndList;
-	HWND		hwndBaseList;
-	HWND		hwndTab;
+	const auto hwndDlg = GetHwnd();
 	TCITEM		tcitem;
 	LV_COLUMN	col;
 	RECT		rc;
 	int			nTab;
-	long		lngStyle;
 
-	_SetHwnd( hwndDlg );
-	::SetWindowLongPtr( GetHwnd(), DWLP_USER, lParam );
+	EnableDialogNotifications();
 
 	::GetWindowRect( hwndDlg, &rc );
 	m_ptDefaultSize.x = rc.right - rc.left;
@@ -373,7 +262,7 @@ BOOL CDlgFavorite::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	CreateSizeBox();
 	CDialog::OnSize();
 
-	RECT rcDialog = GetDllShareData().m_Common.m_sOthers.m_rcFavoriteDialog;
+	RECT rcDialog = m_pShareData->CommonSettings().m_sOthers.m_rcFavoriteDialog;
 	if( rcDialog.left != 0 ||
 		rcDialog.bottom != 0 ){
 		m_xPos = rcDialog.left;
@@ -384,7 +273,7 @@ BOOL CDlgFavorite::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 
 	//リストビューの表示位置を取得する。
 	m_nCurrentTab = 0;
-	hwndBaseList = ::GetDlgItem( hwndDlg, m_aFavoriteInfo[0].m_nId );
+	const auto hwndBaseList = GetItemHwnd(m_aFavoriteInfo[0].m_nId);
 	{
 		rc.left = rc.top = rc.right = rc.bottom = 0;
 		GetItemClientRect( m_aFavoriteInfo[0].m_nId, rc );
@@ -394,7 +283,7 @@ BOOL CDlgFavorite::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 	// ウィンドウのリサイズ
 	SetDialogPosSize();
 
-	hwndTab = ::GetDlgItem( hwndDlg, IDC_TAB_FAVORITE );
+	const auto hwndTab = GetItemHwnd(IDC_TAB_FAVORITE);
 	TabCtrl_DeleteAllItems( hwndTab );
 
 	GetItemClientRect( m_aFavoriteInfo[0].m_nId, rc );
@@ -425,10 +314,9 @@ BOOL CDlgFavorite::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		}
 	}
 
-	for( nTab = 0; m_aFavoriteInfo[nTab].m_pRecent; nTab++ )
+	for( nTab = 0; nTab < FAVORITE_INFO_MAX; nTab++ )
 	{
-		hwndList = GetDlgItem( hwndDlg, m_aFavoriteInfo[nTab].m_nId );
-		m_aListViewInfo[nTab].hListView = hwndList;
+		const auto hwndList = GetItemHwnd(m_aFavoriteInfo[nTab].m_nId);
 		
 		::MoveWindow( hwndList, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, FALSE );
 		::ShowWindow( hwndList, SW_HIDE );
@@ -443,34 +331,33 @@ BOOL CDlgFavorite::OnInitDialog( HWND hwndDlg, WPARAM wParam, LPARAM lParam )
 		col.mask     = LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM;
 		col.fmt      = LVCFMT_LEFT;
 		col.cx       = nSubItem1Cx;
-		col.pszText  = const_cast<WCHAR*>(m_aFavoriteInfo[nTab].m_pszCaption);
+		col.pszText  = const_cast<WCHAR*>(m_aFavoriteInfo[nTab].m_strCaption.c_str());
 		col.iSubItem = 1;
 		ListView_InsertColumn( hwndList, 1, &col );
 
 		/* 行選択 */
-		lngStyle = ListView_GetExtendedListViewStyle( hwndList );
+		auto lngStyle = ListView_GetExtendedListViewStyle( hwndList );
 		lngStyle |= LVS_EX_FULLROWSELECT;
-		if( m_aFavoriteInfo[nTab].m_bHaveFavorite ) lngStyle |= LVS_EX_CHECKBOXES;
+		if( m_aFavoriteInfo[nTab].HasFavorites() ) lngStyle |= LVS_EX_CHECKBOXES;
 		ListView_SetExtendedListViewStyle( hwndList, lngStyle );
 
 		/* タブ項目追加 */
 		tcitem.mask = TCIF_TEXT;
-		tcitem.pszText = const_cast<WCHAR*>(m_aFavoriteInfo[nTab].m_pszCaption);
+		tcitem.pszText = const_cast<WCHAR*>(m_aFavoriteInfo[nTab].m_strCaption.c_str());
 		TabCtrl_InsertItem( hwndTab, nTab, &tcitem );
 	}
 
-	hwndList = ::GetDlgItem( hwndDlg, m_aFavoriteInfo[m_nCurrentTab].m_nId );
-	::ShowWindow( hwndList, SW_SHOW );
+	::ShowWindow(hwndBaseList, SW_SHOW);
 	TabCtrl_SetCurSel( hwndTab, m_nCurrentTab );
 	//ChangeSlider( m_nCurrentTab );
 
-	return CDialog::OnInitDialog( GetHwnd(), wParam, lParam );
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgFavorite::OnDestroy( void )
 {
 	CDialog::OnDestroy();
-	RECT& rect = GetDllShareData().m_Common.m_sOthers.m_rcFavoriteDialog;
+	RECT& rect = m_pShareData->EditCommonSettings().m_sOthers.m_rcFavoriteDialog;
 	rect.left = m_xPos;
 	rect.top = m_yPos;
 	rect.right = rect.left + m_nWidth;
@@ -500,72 +387,43 @@ BOOL CDlgFavorite::OnBnClicked( int wID )
 
 	// 2010.03.20 Moca 「お気に入り以外かすべて削除」選択メッセージボックスを廃止し
 	//     それぞれのボタンに変更
-	//すべて削除
 	case IDC_BUTTON_CLEAR:
-		{
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, L"" );
-			CRecent	*pRecent = m_aFavoriteInfo[m_nCurrentTab].m_pRecent;
-			if( pRecent ){
-				const int nRet = ConfirmMessage( GetHwnd(), 
-					LS( STR_DLGFAV_CONF_DEL_FAV ),	// "最近使った%sの履歴を削除します。\nよろしいですか？\n"
-					m_aFavoriteInfo[m_nCurrentTab].m_pszCaption );
-				if( IDYES == nRet ){
-					pRecent->DeleteAllItem();
-					RefreshListOne( m_nCurrentTab );
-					UpdateUIState();
-				}
-			}
-		}
-		return TRUE;
-	//お気に入り以外削除
 	case IDC_BUTTON_DELETE_NOFAVORATE:
-		{
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, L"" );
-			if( m_aFavoriteInfo[m_nCurrentTab].m_bHaveFavorite ){
-				int const nRet = ConfirmMessage( GetHwnd(), 
-					LS( STR_DLGFAV_CONF_DEL_NOTFAV ),	// "最近使った%sの履歴のお気に入り以外を削除します。\nよろしいですか？"
-					m_aFavoriteInfo[m_nCurrentTab].m_pszCaption );
-				CRecent * const pRecent = m_aFavoriteInfo[m_nCurrentTab].m_pRecent;
-				if( IDYES == nRet && pRecent ){
-					GetFavorite( m_nCurrentTab );
-					pRecent->DeleteItemsNoFavorite();
-					pRecent->UpdateView();
-					RefreshListOne( m_nCurrentTab );
-					UpdateUIState();
+	case IDC_BUTTON_DELETE_NOTFOUND: {
+		const auto owner = GetHwnd();
+		const int index = m_nCurrentTab;
+		auto& tab = m_aFavoriteInfo[index];
+		ApiWrap::DlgItem_SetText(owner, IDC_STATIC_FAVORITE_MSG, L"");
+		if (wID == IDC_BUTTON_DELETE_NOFAVORATE && !tab.HasFavorites()) return TRUE;
+		if (wID == IDC_BUTTON_DELETE_NOTFOUND && !tab.IsFilePath()) return TRUE;
+		const auto prompt = wID == IDC_BUTTON_CLEAR ? STR_DLGFAV_CONF_DEL_FAV
+			: wID == IDC_BUTTON_DELETE_NOFAVORATE ? STR_DLGFAV_CONF_DEL_NOTFAV : STR_DLGFAV_CONF_DEL_PATH;
+		if (ConfirmMessage(owner, LS(prompt), tab.m_strCaption.c_str()) != IDYES) return TRUE;
+		// 確認中に別タブへ切り替わっても、その履歴を削除しない。
+		if (!GetHwnd() || GetHwnd() != owner || m_nCurrentTab != index) return TRUE;
+		auto& recent = tab.m_recent;
+		if (wID == IDC_BUTTON_CLEAR) {
+			recent.DeleteAllItem();
+		} else {
+			GetFavorite(index);
+			if (wID == IDC_BUTTON_DELETE_NOFAVORATE) {
+				recent.DeleteItemsNoFavorite();
+			} else {
+				// 存在しないパスは末尾から削除する。
+				for (int i = recent.GetItemCount() - 1; i >= 0; --i) {
+					const auto* text = recent.GetItemText(i);
+					std::vector<WCHAR> path(wcslen(text) + 2);
+					auto_strcpy_s(path, text);
+					CutLastYenFromDirectoryPath(path.data());
+					if (!IsFileExists(path.data(), false)) recent.DeleteItem(i);
 				}
 			}
+			recent.UpdateView();
 		}
+		RefreshListOne(index);
+		UpdateUIState();
 		return TRUE;
-	// 存在しない項目 を削除
-	case IDC_BUTTON_DELETE_NOTFOUND:
-		{
-			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, L"" );
-			if( m_aFavoriteInfo[m_nCurrentTab].m_bFilePath ){
-				const int nRet = ConfirmMessage( GetHwnd(), 
-					LS( STR_DLGFAV_CONF_DEL_PATH ),	// "最近使った%sの存在しないパスを削除します。\nよろしいですか？"
-					m_aFavoriteInfo[m_nCurrentTab].m_pszCaption );
-				CRecent * const pRecent = m_aFavoriteInfo[m_nCurrentTab].m_pRecent;
-				if( IDYES == nRet && pRecent ){
-					GetFavorite( m_nCurrentTab );
-
-					// 存在しないパスの削除
-					for( int i = pRecent->GetItemCount() - 1; i >= 0; i-- ){
-						size_t nLen = wcslen(pRecent->GetItemText(i));
-						std::vector<WCHAR> vecPath(nLen + 2);
-						WCHAR* szPath = &vecPath[0];
-						wcscpy( szPath, pRecent->GetItemText(i) );
-						CutLastYenFromDirectoryPath(szPath);
-						if( false == IsFileExists(szPath, false ) ){
-							pRecent->DeleteItem(i);
-						}
-					}
-					pRecent->UpdateView();
-					RefreshListOne( m_nCurrentTab );
-					UpdateUIState();
-				}
-			}
-		}
-		return TRUE;
+	}
 	//選択項目の削除
 	case IDC_BUTTON_DELETE_SELECTED:
 		{
@@ -587,28 +445,17 @@ BOOL CDlgFavorite::OnBnClicked( int wID )
 
 BOOL CDlgFavorite::OnNotify(NMHDR* pNMHDR)
 {
-	HWND	hwndTab;
-	HWND	hwndList;
-
-	hwndTab = GetItemHwnd( IDC_TAB_FAVORITE );
-	if(pNMHDR->hwndFrom == hwndTab )
-	{
-		switch(pNMHDR->code )
-		{
-		case TCN_SELCHANGE:
+	const auto hwndTab = GetItemHwnd(IDC_TAB_FAVORITE);
+	if (hwndTab && pNMHDR->hwndFrom == hwndTab) {
+		if (pNMHDR->code == TCN_SELCHANGE) {
 			TabSelectChange(false);
 			return TRUE;
-			//break;
-		default:
-			break;
 		}
-	}else{
-		hwndList = m_aListViewInfo[m_nCurrentTab].hListView;
-		if( hwndList == pNMHDR->hwndFrom )
-		{
-			NM_LISTVIEW* pnlv = (NM_LISTVIEW*)pNMHDR;
-			switch(pNMHDR->code )
-			{
+	} else {
+		auto& tab = m_aFavoriteInfo[m_nCurrentTab];
+		const auto hwndList = GetItemHwnd(tab.m_nId);
+		if (hwndList && hwndList == pNMHDR->hwndFrom) {
+			switch (pNMHDR->code) {
 			case NM_DBLCLK:
 				EditItem();
 				return TRUE;
@@ -623,16 +470,14 @@ BOOL CDlgFavorite::OnNotify(NMHDR* pNMHDR)
 
 			// ListViewヘッダークリック:ソートする
 			case LVN_COLUMNCLICK:
-				ListViewSort(
-					m_aListViewInfo[m_nCurrentTab],
-					m_aFavoriteInfo[m_nCurrentTab].m_pRecent,
-					pnlv->iSubItem, true );
+				tab.Sort(hwndList, reinterpret_cast<const NMLISTVIEW*>(pNMHDR)->iSubItem);
 				return TRUE;
 			
 			// ListViewでDeleteキーが押された:削除
 			case LVN_KEYDOWN:
 			{
-				switch( ((NMLVKEYDOWN*)pNMHDR)->wVKey )
+				const WORD key = reinterpret_cast<const NMLVKEYDOWN*>(pNMHDR)->wVKey;
+				switch (key)
 				{
 				case VK_DELETE:
 					DeleteSelected();
@@ -641,7 +486,6 @@ BOOL CDlgFavorite::OnNotify(NMHDR* pNMHDR)
 					{
 						POINT po;
 						RECT rc;
-						hwndList = GetItemHwnd( m_aFavoriteInfo[m_nCurrentTab].m_nId );
 						::GetWindowRect( hwndList, &rc );
 						po.x = rc.left;
 						po.y = rc.top;
@@ -651,25 +495,14 @@ BOOL CDlgFavorite::OnNotify(NMHDR* pNMHDR)
 				default:
 					break;
 				}
-				int nIdx = getCtrlKeyState();
-				WORD wKey = ((NMLVKEYDOWN*)pNMHDR)->wVKey;
-				if( (wKey == VK_NEXT && nIdx == _CTRL) ){
-					int next = m_nCurrentTab + 1;
-					if( int(std::size(m_aFavoriteInfo)) - 1 <= next ){
-						next = 0;
-					}
-					TabCtrl_SetCurSel( GetItemHwnd(IDC_TAB_FAVORITE), next );
-					TabSelectChange(true);
-					return FALSE;
-				}else if( (wKey == VK_PRIOR && nIdx == _CTRL) ){
-					int prev = m_nCurrentTab - 1;
-					if( prev < 0 ){
-						prev = int(std::size(m_aFavoriteInfo)) - 2;
-					}
-					TabCtrl_SetCurSel( GetItemHwnd(IDC_TAB_FAVORITE), prev );
+				if ((key == VK_NEXT || key == VK_PRIOR) && getCtrlKeyState() == _CTRL) {
+					const int step = key == VK_NEXT ? 1 : -1;
+					const int next = (m_nCurrentTab + step + FAVORITE_INFO_MAX) % FAVORITE_INFO_MAX;
+					TabCtrl_SetCurSel(hwndTab, next);
 					TabSelectChange(true);
 					return FALSE;
 				}
+				break;
 			}
 			default:
 				break;
@@ -684,48 +517,26 @@ BOOL CDlgFavorite::OnNotify(NMHDR* pNMHDR)
 void CDlgFavorite::TabSelectChange(bool bSetFocus)
 {
 	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, L"" );
-	HWND hwndTab = GetItemHwnd( IDC_TAB_FAVORITE );
-	int nIndex = TabCtrl_GetCurSel( hwndTab );
-	if( -1 != nIndex )
-	{
-		//新しく表示する。
-		HWND hwndList = GetItemHwnd( m_aFavoriteInfo[nIndex].m_nId );
-		::ShowWindow( hwndList, SW_SHOW );
-
-		//現在表示中のリストを隠す。
-		HWND hwndList2 = GetItemHwnd( m_aFavoriteInfo[m_nCurrentTab].m_nId );
-		::ShowWindow( hwndList2, SW_HIDE );
-
-		if( bSetFocus ){
-			::SetFocus( hwndList );
-		}
-
-		m_nCurrentTab = nIndex;
-
-		UpdateUIState();
-
-		//ChangeSlider( nIndex );
+	const int index = TabCtrl_GetCurSel(GetItemHwnd(IDC_TAB_FAVORITE));
+	if (index < 0 || index >= FAVORITE_INFO_MAX) return;
+	const auto next = GetItemHwnd(m_aFavoriteInfo[index].m_nId);
+	if (!next) return;
+	if (index != m_nCurrentTab) {
+		const auto previous = GetItemHwnd(m_aFavoriteInfo[m_nCurrentTab].m_nId);
+		m_nCurrentTab = index;
+		::ShowWindow(next, SW_SHOW);
+		::ShowWindow(previous, SW_HIDE);
 	}
+	if (bSetFocus) ::SetFocus(next);
+	UpdateUIState();
 }
 
-BOOL CDlgFavorite::OnActivate( WPARAM wParam, LPARAM lParam )
+BOOL CDlgFavorite::OnActivate(bool active)
 {
-	switch( LOWORD( wParam ) )
-	{
-	case WA_ACTIVE:
-	case WA_CLICKACTIVE:
-		RefreshList();
-		ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, m_szMsg );
-		return TRUE;
-		//break;
-
-	case WA_INACTIVE:
-	default:
-		break;
-	}
-
-	/* 基底クラスメンバ */
-	return CDialog::OnActivate( wParam, lParam );
+	if (!active) return FALSE;
+	RefreshList();
+	ApiWrap::DlgItem_SetText(GetHwnd(), IDC_STATIC_FAVORITE_MSG, m_szMsg);
+	return TRUE;
 }
 
 LPVOID CDlgFavorite::GetHelpIdTable( void )
@@ -738,35 +549,18 @@ LPVOID CDlgFavorite::GetHelpIdTable( void )
 */
 bool CDlgFavorite::RefreshList( void )
 {
-	int		nTab;
-	bool	bret;
-	bool	ret_val = false;
-	WCHAR	msg[1024];
+	std::wstring msg;
 
-	msg[0] = L'\0';
 	m_szMsg[0] = L'\0';
 
-	//全リストの現在選択中のアイテムを取得する。
-	for( nTab = 0; nullptr != m_aFavoriteInfo[nTab].m_pRecent; nTab++ )
-	{
-		bret = RefreshListOne( nTab );
-		if( bret == true )
-		{
-			ret_val = true;
-		
-			if( msg[0] != L'\0' ) wcscat( msg, LS( STR_DLGFAV_DELIMITER ) );
-			wcscat( msg, m_aFavoriteInfo[nTab].m_pszCaption );
-		}
+	for (int index = 0; index < FAVORITE_INFO_MAX; ++index) {
+		if (!RefreshListOne(index)) continue;
+		if (!msg.empty()) msg += LS(STR_DLGFAV_DELIMITER);
+		msg += m_aFavoriteInfo[index].m_strCaption;
 	}
-
-	if( ret_val )
-	{
-		auto_snprintf_s(m_szMsg, std::size(m_szMsg),
-			LS( STR_DLGFAV_FAV_REFRESH ),	// "履歴(%s)が更新されたため編集中情報を破棄し再表示しました。"
-			msg );
-	}
-
-	return ret_val;
+	if (msg.empty()) return false;
+	auto_snprintf_s(m_szMsg, std::size(m_szMsg), LS(STR_DLGFAV_FAV_REFRESH), msg.c_str());
+	return true;
 }
 
 /*
@@ -774,63 +568,26 @@ bool CDlgFavorite::RefreshList( void )
 */
 bool CDlgFavorite::RefreshListOne( int nIndex )
 {
-	HWND	hwndList;
-	int		nCount;
-	int		nCurrentIndex;
-	int		nItemCount;
-	int		i;
-	BOOL	bret;
-	LVITEM	lvitem;
-
-	CRecent*	pRecent = m_aFavoriteInfo[nIndex].m_pRecent;
-	nItemCount    = pRecent->GetItemCount();
-	hwndList      = GetItemHwnd( m_aFavoriteInfo[nIndex].m_nId );
-	nCount        = ListView_GetItemCount( hwndList );
-	nCurrentIndex = ListView_GetNextItem( hwndList, -1, LVNI_SELECTED );
-	if( -1 == nCurrentIndex ) nCurrentIndex = ListView_GetNextItem( hwndList, -1, LVNI_FOCUSED );
-
-	if( nItemCount != nCount ) goto changed;	//個数が変わったので再構築
-
-	//お気に入り数が変わったので再構築
-	if( m_aFavoriteInfo[nIndex].m_nViewCount != pRecent->GetViewCount() ) goto changed;
-
-	for( i = 0; i < nCount; i++ )
-	{
-		WCHAR	szText[1024];
-		wmemset( szText, 0, int(std::size(szText)) );
-		memset_raw( &lvitem, 0, sizeof( lvitem ) );
-		lvitem.mask       = LVIF_TEXT | LVIF_PARAM;
-		lvitem.pszText    = szText;
-		lvitem.cchTextMax = int(std::size(szText));
-		lvitem.iItem      = i;
-		lvitem.iSubItem   = 1;
-		bret = ListView_GetItem( hwndList, &lvitem );
-		if( !bret ) goto changed;	//エラーなので再構築
-
-		//アイテム内容が変わったので再構築
-		if( lvitem.lParam != pRecent->FindItemByText( szText ) ) goto changed;
-	}
-
-	return false;
-
-changed:
-	SetDataOne( nIndex, nCurrentIndex );
-	
+	const auto& tab = m_aFavoriteInfo[nIndex];
+	const auto list = GetItemHwnd(tab.m_nId);
+	if (!list || (ListView_GetItemCount(list) == tab.Size() && !tab.Changed())) return false;
+	int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+	if (row == -1) row = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
+	SetDataOne(nIndex, row);
 	return true;
 }
 
 // お気に入りのフラグだけ適用
 void CDlgFavorite::GetFavorite( int nIndex )
 {
-	CRecent * const pRecent  = m_aFavoriteInfo[nIndex].m_pRecent;
-	const HWND      hwndList = m_aListViewInfo[nIndex].hListView;
-	if( m_aFavoriteInfo[nIndex].m_bHaveFavorite ){
-		const int nCount = ListView_GetItemCount( hwndList );
-		for( int i = 0; i < nCount; i++ ){
-			const int  recIndex = ListView_GetLParamInt( hwndList, i );
-			const BOOL bret = ListView_GetCheckState( hwndList, i );
-			pRecent->SetFavorite( recIndex, bret ? true : false );
-		}
+	CRecent& recent = m_aFavoriteInfo[nIndex].m_recent;
+	const auto& tab = m_aFavoriteInfo[nIndex];
+	const auto list = GetItemHwnd(tab.m_nId);
+	if (!list || !tab.HasFavorites()) return;
+	const int count = ListView_GetItemCount(list);
+	for (int row = 0; row < count; ++row) {
+		const int index = tab.RecordIndex(list, row);
+		if (index >= 0) recent.SetFavorite(index, ListView_GetCheckState(list, row) != FALSE);
 	}
 }
 
@@ -842,64 +599,60 @@ int CDlgFavorite::DeleteSelected()
 {
 	ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, L"" );
 	int     nDelItemCount = 0;
-	CRecent *pRecent = m_aFavoriteInfo[m_nCurrentTab].m_pRecent;
-	if( pRecent ){
-		HWND hwndList = m_aListViewInfo[m_nCurrentTab].hListView;
-		int nSelectedCount = ListView_GetSelectedCount(hwndList);
-		if( 0 < nSelectedCount ){
-			GetFavorite( m_nCurrentTab );
+	auto& tab = m_aFavoriteInfo[m_nCurrentTab];
+	const auto hwndList = GetItemHwnd(tab.m_nId);
+	int nSelectedCount = ListView_GetSelectedCount(hwndList);
+	if( 0 < nSelectedCount ){
+		auto& recent = tab.m_recent;
+		GetFavorite( m_nCurrentTab );
 
-			int nLastSelectedItem = -1;
-			std::vector<int> selRecIndexs;
+		int nLastSelectedItem = -1;
+		std::vector<int> selRecIndexs;
+		{
+			int nLvItem = -1;
+			while( (nLvItem = ListView_GetNextItem(hwndList, nLvItem, LVNI_SELECTED)) != -1 )
 			{
-				int nLvItem = -1;
-				while( (nLvItem = ListView_GetNextItem(hwndList, nLvItem, LVNI_SELECTED)) != -1 )
-				{
-					int nRecIndex = ListView_GetLParamInt(hwndList, nLvItem);
-					if( 0 <= nRecIndex ){
-						selRecIndexs.push_back( nRecIndex );
-						nLastSelectedItem = nLvItem;
+				const int nRecIndex = tab.RecordIndex(hwndList, nLvItem);
+				if( 0 <= nRecIndex ){
+					selRecIndexs.push_back( nRecIndex );
+					nLastSelectedItem = nLvItem;
+				}
+			}
+		}
+		std::sort(selRecIndexs.rbegin(),selRecIndexs.rend());
+		selRecIndexs.erase(std::unique(selRecIndexs.begin(), selRecIndexs.end()), selRecIndexs.end());
+		// 大きいほうから削除しないと、CRecent側のindexがずれる
+		nDelItemCount = std::accumulate(selRecIndexs.begin(), selRecIndexs.end(), 0,
+			[&recent](int count, int record) { return count + (recent.DeleteItem(record) ? 1 : 0); });
+		recent.UpdateView();
+		if( 0 < nDelItemCount ){
+			int nItem = nLastSelectedItem;
+			if( -1 != nItem ){
+				nItem += 1; // 削除したアイテムの次のアイテム
+				nItem -= nDelItemCount; // 新しい位置は、削除した分だけずれる
+				if( recent.GetItemCount() <= nItem ){
+					// 旧データの最後の要素が削除されているときは、
+					// 新データの最後を選択
+					nItem = recent.GetItemCount() -1;
+				}
+			}
+			int nLvTopIndex = ListView_GetTopIndex(hwndList);
+			SetDataOne(m_nCurrentTab, nItem);
+			if( 1 == nDelItemCount ){
+				// 1つ削除のときは、Yスクロール位置を保持
+				// 2つ以上は複雑なのでSetDataOneにおまかせする
+				nLvTopIndex = t_max(0, t_min(recent.GetItemCount() - 1, nLvTopIndex));
+				int nNowLvTopIndex = ListView_GetTopIndex(hwndList);
+				if( nNowLvTopIndex != nLvTopIndex ){
+					CMyRect rect;
+					if( ListView_GetItemRect(hwndList, nNowLvTopIndex, &rect, LVIR_BOUNDS) ){
+						// ListView_ScrollのY座標はpixel単位でスクロール変化分を指定
+						ListView_Scroll(hwndList, 0,
+							(nLvTopIndex - nNowLvTopIndex) * (rect.bottom - rect.top) );
 					}
 				}
 			}
-			std::sort(selRecIndexs.rbegin(),selRecIndexs.rend());
-			// 大きいほうから削除しないと、CRecent側のindexがずれる
-			size_t nSize = selRecIndexs.size();
-			for( size_t n = 0; n < nSize; n++ )
-			{
-				pRecent->DeleteItem(selRecIndexs[n]);
-				++nDelItemCount;
-			}
-			pRecent->UpdateView();
-			if( 0 < nDelItemCount ){
-				int nItem = nLastSelectedItem;
-				if( -1 != nItem ){
-					nItem += 1; // 削除したアイテムの次のアイテム
-					nItem -= nDelItemCount; // 新しい位置は、削除した分だけずれる
-					if( pRecent->GetItemCount() <= nItem ){
-						// 旧データの最後の要素が削除されているときは、
-						// 新データの最後を選択
-						nItem = pRecent->GetItemCount() -1;
-					}
-				}
-				int nLvTopIndex = ListView_GetTopIndex(hwndList);
-				SetDataOne(m_nCurrentTab, nItem);
-				if( 1 == nDelItemCount ){
-					// 1つ削除のときは、Yスクロール位置を保持
-					// 2つ以上は複雑なのでSetDataOneにおまかせする
-					nLvTopIndex = t_max(0, t_min(pRecent->GetItemCount() - 1, nLvTopIndex));
-					int nNowLvTopIndex = ListView_GetTopIndex(hwndList);
-					if( nNowLvTopIndex != nLvTopIndex ){
-						CMyRect rect;
-						if( ListView_GetItemRect(hwndList, nNowLvTopIndex, &rect, LVIR_BOUNDS) ){
-							// ListView_ScrollのY座標はpixel単位でスクロール変化分を指定
-							ListView_Scroll(hwndList, 0,
-								(nLvTopIndex - nNowLvTopIndex) * (rect.bottom - rect.top) );
-						}
-					}
-				}
-				UpdateUIState();
-			}
+			UpdateUIState();
 		}
 	}
 	return nDelItemCount;
@@ -907,20 +660,20 @@ int CDlgFavorite::DeleteSelected()
 
 void CDlgFavorite::UpdateUIState()
 {
-	CRecent& recent = *(m_aFavoriteInfo[m_nCurrentTab].m_pRecent);
+	const CRecent& recent = m_aFavoriteInfo[m_nCurrentTab].m_recent;
 
 	DlgItem_Enable( GetHwnd(), IDC_BUTTON_ADD_FAVORITE,
-		m_aFavoriteInfo[m_nCurrentTab].m_bEditable && recent.GetItemCount() <= recent.GetArrayCount() );
+		m_aFavoriteInfo[m_nCurrentTab].IsEditable() && recent.GetItemCount() <= recent.GetArrayCount() );
 
 	// 削除の有効・無効化
 	DlgItem_Enable( GetHwnd(), IDC_BUTTON_CLEAR,
 		0 < recent.GetItemCount() );
 
 	DlgItem_Enable( GetHwnd(), IDC_BUTTON_DELETE_NOFAVORATE,
-		m_aFavoriteInfo[m_nCurrentTab].m_bHaveFavorite && 0 < recent.GetItemCount() );
+		m_aFavoriteInfo[m_nCurrentTab].HasFavorites() && 0 < recent.GetItemCount() );
 
 	DlgItem_Enable( GetHwnd(), IDC_BUTTON_DELETE_NOTFOUND,
-		m_aFavoriteInfo[m_nCurrentTab].m_bFilePath && 0 < recent.GetItemCount() );
+		m_aFavoriteInfo[m_nCurrentTab].IsFilePath() && 0 < recent.GetItemCount() );
 
 	DlgItem_Enable( GetHwnd(), IDC_BUTTON_DELETE_SELECTED,
 		0 < recent.GetItemCount() );
@@ -928,58 +681,47 @@ void CDlgFavorite::UpdateUIState()
 
 void CDlgFavorite::AddItem()
 {
-	if( !m_aFavoriteInfo[m_nCurrentTab].m_bEditable ){
-		return;
-	}
-	CRecent& recent = *(m_aFavoriteInfo[m_nCurrentTab].m_pRecent);
-	size_t max_size = recent.GetTextMaxLength();
-	std::vector<WCHAR> vecAddText(max_size);
-	WCHAR* szAddText = &vecAddText[0];
-	szAddText[0] = L'\0';
-
-	CDlgInput1	cDlgInput1;
-	std::wstring strTitle = LS( STR_DLGFAV_ADD );
-	std::wstring strMessage = LS( STR_DLGFAV_ADD_PROMPT );
-	if( !cDlgInput1.DoModal( G_AppInstance(), GetHwnd(), strTitle.c_str(), strMessage.c_str(), max_size - 1, szAddText ) ){
-		return;
-	}
-
-	GetFavorite(m_nCurrentTab);
-	if( recent.AppendItemText(szAddText) ){
-		SetDataOne(m_nCurrentTab, -1);
+	const int index = m_nCurrentTab;
+	auto& tab = m_aFavoriteInfo[index];
+	if (!tab.IsEditable()) return;
+	const auto capacity = tab.m_recent.GetTextMaxLength();
+	if (capacity < 2) return;
+	std::vector<WCHAR> text(capacity);
+	CDlgInput1 input;
+	const std::wstring title = LS(STR_DLGFAV_ADD);
+	const std::wstring message = LS(STR_DLGFAV_ADD_PROMPT);
+	if (input.DoModal(G_AppInstance(), GetHwnd(), title.c_str(), message.c_str(), capacity - 1, text.data()) != TRUE) return;
+	if (index != m_nCurrentTab || !GetHwnd()) return;
+	if (tab.m_recent.AppendItemText(text.data())) {
+		SetDataOne(index, -1);
 		UpdateUIState();
 	}
 }
 
 void CDlgFavorite::EditItem()
 {
-	if( !m_aFavoriteInfo[m_nCurrentTab].m_bEditable ){
-		return;
-	}
-	HWND hwndList = m_aListViewInfo[m_nCurrentTab].hListView;
-	int nSelectedCount = ListView_GetSelectedCount(hwndList);
-	if( 0 < nSelectedCount ){
-		int nLvItem = -1;
-		nLvItem = ListView_GetNextItem(hwndList, nLvItem, LVNI_SELECTED);
-		if( -1 != nLvItem ) {
-			int nRecIndex = ListView_GetLParamInt(hwndList, nLvItem);
-			CRecent& recent = *(m_aFavoriteInfo[m_nCurrentTab].m_pRecent);
-			size_t max_size = recent.GetTextMaxLength();
-			std::vector<WCHAR> vecAddText(max_size);
-			WCHAR* szText = &vecAddText[0];
-			wcsncpy_s(szText, max_size, recent.GetItemText(nRecIndex), _TRUNCATE);
-			CDlgInput1	cDlgInput1;
-			std::wstring strTitle = LS( STR_DLGFAV_EDIT );
-			std::wstring strMessage = LS( STR_DLGFAV_EDIT_PROMPT );
-			if( !cDlgInput1.DoModal(G_AppInstance(), GetHwnd(), strTitle.c_str(), strMessage.c_str(), max_size - 1, szText) ){
-				return;
-			}
-			GetFavorite(m_nCurrentTab);
-			if( recent.EditItemText(nRecIndex, szText) ){
-				SetDataOne(m_nCurrentTab, nRecIndex);
-				UpdateUIState();
-			}
-		}
+	const int index = m_nCurrentTab;
+	auto& tab = m_aFavoriteInfo[index];
+	if (!tab.IsEditable()) return;
+	const auto list = GetItemHwnd(tab.m_nId);
+	const int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+	const int record = tab.RecordIndex(list, row);
+	if (record < 0) return;
+	const auto original = tab.Text(record);
+	const auto capacity = tab.m_recent.GetTextMaxLength();
+	if (capacity < 2) return;
+	std::vector<WCHAR> text(capacity);
+	wcsncpy_s(text.data(), capacity, original.c_str(), _TRUNCATE);
+	CDlgInput1 input;
+	const std::wstring title = LS(STR_DLGFAV_EDIT);
+	const std::wstring message = LS(STR_DLGFAV_EDIT_PROMPT);
+	if (input.DoModal(G_AppInstance(), GetHwnd(), title.c_str(), message.c_str(), capacity - 1, text.data()) != TRUE) return;
+	// WM_ACTIVATE can rebuild the history while the input dialog owns focus.
+	if (index != m_nCurrentTab || list != GetItemHwnd(tab.m_nId)
+		|| !tab.MatchesEditTarget(list, row, record, original)) return;
+	if (tab.m_recent.EditItemText(record, text.data())) {
+		SetDataOne(index, row);
+		UpdateUIState();
 	}
 }
 
@@ -993,26 +735,26 @@ void CDlgFavorite::RightMenu(POINT &menuPos)
 	const int MENU_DELETE_NOFAVORATE = 201;
 	const int MENU_DELETE_NOTFOUND = 202;
 	const int MENU_DELETE_SELECTED = 203;
-	CRecent& recent = *m_aFavoriteInfo[m_nCurrentTab].m_pRecent;
-	CRecent& exceptMRU = *m_aFavoriteInfo[m_nExceptTab].m_pRecent;
+	const CRecent& recent = m_aFavoriteInfo[m_nCurrentTab].m_recent;
+	CRecent& exceptMRU = m_cRecentExceptMRU;
 	
 	int iPos = 0;
 	int nEnable;
-	nEnable = (m_aFavoriteInfo[m_nCurrentTab].m_bEditable && 0 < recent.GetItemCount() ? 0 : MF_GRAYED);
+	nEnable = (m_aFavoriteInfo[m_nCurrentTab].IsEditable() && 0 < recent.GetItemCount() ? 0 : MF_GRAYED);
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_EDIT, LS( STR_DLGFAV_MENU_EDIT ) );
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_SEPARATOR, 0,	nullptr );
-	nEnable = (m_aFavoriteInfo[m_nCurrentTab].m_bEditable ? 0 : MF_GRAYED);
+	nEnable = (m_aFavoriteInfo[m_nCurrentTab].IsEditable() ? 0 : MF_GRAYED);
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_ADD_NEW, LS( STR_DLGFAV_MENU_ADD ) );
-	if( m_aFavoriteInfo[m_nCurrentTab].m_bAddExcept ){
+	if( m_aFavoriteInfo[m_nCurrentTab].m_kind == HistoryKind::RecentPath ){
 		nEnable = (exceptMRU.GetItemCount() <= exceptMRU.GetArrayCount() ? 0 : MF_GRAYED);
 		::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_ADD_EXCEPT, LS( STR_DLGFAV_MENU_EXCLUDE ) );
 	}
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_SEPARATOR, 0,	nullptr );
 	nEnable = (0 < recent.GetItemCount() ? 0 : MF_GRAYED);
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_DELETE_ALL, LS( STR_DLGFAV_MENU_DEL_ALL ) );
-	nEnable = (m_aFavoriteInfo[m_nCurrentTab].m_bHaveFavorite && 0 < recent.GetItemCount() ? 0 : MF_GRAYED);
+	nEnable = (m_aFavoriteInfo[m_nCurrentTab].HasFavorites() && 0 < recent.GetItemCount() ? 0 : MF_GRAYED);
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_DELETE_NOFAVORATE, LS( STR_DLGFAV_MENU_DEL_NOTFAV ) );
-	nEnable = (m_aFavoriteInfo[m_nCurrentTab].m_bFilePath && 0 < recent.GetItemCount() ? 0 : MF_GRAYED);
+	nEnable = (m_aFavoriteInfo[m_nCurrentTab].IsFilePath() && 0 < recent.GetItemCount() ? 0 : MF_GRAYED);
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_DELETE_NOTFOUND, LS( STR_DLGFAV_MENU_DEL_INVALID ) );
 	nEnable = (0 < recent.GetItemCount() ? 0 : MF_GRAYED);
 	::InsertMenu( hMenu, iPos++, MF_BYPOSITION | MF_STRING | nEnable, MENU_DELETE_SELECTED, LS( STR_DLGFAV_MENU_DEL_SEL ) );
@@ -1034,27 +776,31 @@ void CDlgFavorite::RightMenu(POINT &menuPos)
 	case MENU_ADD_EXCEPT:
 		{
 			ApiWrap::DlgItem_SetText( GetHwnd(), IDC_STATIC_FAVORITE_MSG, L"" );
-			CRecent *pRecent = m_aFavoriteInfo[m_nCurrentTab].m_pRecent;
-			if( pRecent ){
-				HWND hwndList = m_aListViewInfo[m_nCurrentTab].hListView;
-				int nSelectedCount = ListView_GetSelectedCount(hwndList);
-				if( 0 < nSelectedCount ){
-					int nLvItem = -1;
-					bool bAddFalse = false;
-					while( (nLvItem = ListView_GetNextItem(hwndList, nLvItem, LVNI_SELECTED)) != -1 ) {
-						int nRecIndex = ListView_GetLParamInt(hwndList, nLvItem);
-						if( exceptMRU.GetArrayCount() <= exceptMRU.GetItemCount() ){
-							bAddFalse = true;
-						}else{
-							exceptMRU.AppendItemText(pRecent->GetItemText(nRecIndex));
-						}
+			const auto hwndList = GetItemHwnd(m_aFavoriteInfo[m_nCurrentTab].m_nId);
+			const auto& sourceRecent = m_aFavoriteInfo[m_nCurrentTab].m_recent;
+			int nSelectedCount = ListView_GetSelectedCount(hwndList);
+			if( 0 < nSelectedCount ){
+				int nLvItem = -1;
+				bool bAddFalse = false;
+				while( (nLvItem = ListView_GetNextItem(hwndList, nLvItem, LVNI_SELECTED)) != -1 ) {
+					const int nRecIndex = m_aFavoriteInfo[m_nCurrentTab].RecordIndex(hwndList, nLvItem);
+					if (nRecIndex < 0) continue;
+					if( exceptMRU.GetArrayCount() <= exceptMRU.GetItemCount() ){
+						bAddFalse = true;
+					}else{
+						exceptMRU.AppendItemText(sourceRecent.GetItemText(nRecIndex));
 					}
-					if( bAddFalse ){
-						WarningMessage(GetHwnd(), LS( STR_DLGFAV_LIST_LIMIT_OVER ) );	// "除外リストがいっぱいで追加できませんでした。"
-					}
-					SetDataOne(m_nExceptTab, -1);
-					UpdateUIState();
 				}
+				if( bAddFalse ){
+					WarningMessage(GetHwnd(), LS( STR_DLGFAV_LIST_LIMIT_OVER ) );	// "除外リストがいっぱいで追加できませんでした。"
+				}
+				for( int tab = 0; tab < FAVORITE_INFO_MAX; ++tab ){
+					if( &m_aFavoriteInfo[tab].m_recent == &exceptMRU ){
+						SetDataOne(tab, -1);
+						break;
+					}
+				}
+				UpdateUIState();
 			}
 		}
 		break;
@@ -1087,109 +833,54 @@ int FormatFavoriteColumn(WCHAR* buf, int size, int index, bool view)
 	return auto_snprintf_s( buf, size, L"%c %s", c, (view ? L"  " : LS( STR_DLGFAV_HIDDEN )) );
 }
 
-/*!
-	ListViewのItem(index)からLParamをint型として取得
-*/
-static int ListView_GetLParamInt( HWND hwndList, int lvIndex )
+void CDlgFavorite::FavoriteInfo::Sort(cxx::WindowMessage::Handle list, int column)
 {
-	LV_ITEM	lvitem;
-	memset_raw( &lvitem, 0, sizeof(lvitem) );
-	lvitem.mask = LVIF_PARAM;
-	lvitem.iItem = lvIndex;
-	lvitem.iSubItem = 0;
-	if( ListView_GetItem( hwndList, &lvitem ) ){
-		return (int)lvitem.lParam;
-	}
-	return -1;
+	if (column != 0 && column != 1) return;
+	const bool ascending = column != m_column || !m_ascending;
+	const auto updateHeader = [&](int index, bool active) {
+		WCHAR text[200]{};
+		LVCOLUMNW header{};
+		header.mask = LVCF_TEXT;
+		header.pszText = text;
+		header.cchTextMax = int(std::size(text)) - 1;
+		if (!ListView_GetColumn(list, index, &header)) return;
+		const size_t length = wcslen(text);
+		if (length && (text[length - 1] == L'▼' || text[length - 1] == L'▲')) text[length - 1] = 0;
+		if (active) wcscat_s(text, ascending ? L"▼" : L"▲");
+		ListView_SetColumn(list, index, &header);
+	};
+	if (m_column >= 0 && m_column != column) updateHeader(m_column, false);
+	updateHeader(column, true);
+	m_column = column;
+	m_ascending = ascending;
+	ListView_SortItems(list, Compare, cxx::WindowMessage::ToLong(this));
 }
 
-/*!
-	
-	@param info [in,out] リストビューのソート状態情報
-	@param pRecent       ソートアイテム
-	@param column          ソートしたい列番号
-	@param bReverse      ソート済みの場合に降順に切り替える
-*/
-// static
-void CDlgFavorite::ListViewSort(ListViewSortInfo& info, const CRecent* pRecent, int column, bool bReverse )
+void CDlgFavorite::FavoriteInfo::RestoreOrder(cxx::WindowMessage::Handle list)
 {
-	CompareListViewLParam lparamInfo;
-	// ソート順の決定
-	if( info.nSortColumn != column ){
-		info.bSortAscending = true;
-	}else{
-		// ソート逆順(降順)
-		info.bSortAscending = (bReverse ? (!info.bSortAscending): true);
-	}
-	
-	// ヘッダー書き換え
-	WCHAR szHeader[200];
-	LV_COLUMN	col;
-	if( -1 != info.nSortColumn ){
-		// 元のソートの「 ▼」を取り除く
-		col.mask = LVCF_TEXT;
-		col.pszText = szHeader;
-		col.cchTextMax = int(std::size(szHeader));
-		col.iSubItem = 0;
-		ListView_GetColumn( info.hListView, info.nSortColumn, &col );
-		if (const auto nLen = int(wcslen(szHeader) - wcslen(L"▼")); 0 <= nLen) {
-			szHeader[nLen] = L'\0';
-		}
-		col.mask = LVCF_TEXT;
-		col.pszText = szHeader;
-		col.iSubItem = 0;
-		ListView_SetColumn( info.hListView, info.nSortColumn, &col );
-	}
-	// 「▼」を付加
-	col.mask = LVCF_TEXT;
-	col.pszText = szHeader;
-	col.cchTextMax = int(std::size(szHeader)) - 4;
-	col.iSubItem = 0;
-	ListView_GetColumn( info.hListView, column, &col );
-	wcscat(szHeader, info.bSortAscending ? L"▼" : L"▲");
-	col.mask = LVCF_TEXT;
-	col.pszText = szHeader;
-	col.iSubItem = 0;
-	ListView_SetColumn( info.hListView, column, &col );
-
-	info.nSortColumn = column;
-
-	lparamInfo.nSortColumn = column;
-	lparamInfo.hwndListView = info.hListView;
-	lparamInfo.pRecent = pRecent;
-	lparamInfo.bAbsOrder = info.bSortAscending;
-
-	ListView_SortItems( info.hListView, CompareListViewFunc, (LPARAM)&lparamInfo );
+	if (m_column < 0) return;
+	// Repopulating used to restore ascending order even after a reverse sort.
+	m_ascending = false;
+	Sort(list, m_column);
 }
 
-static int CALLBACK CompareListViewFunc( LPARAM lParamItem1, LPARAM lParamItem2, LPARAM lParamSort )
+int CALLBACK CDlgFavorite::FavoriteInfo::Compare(cxx::WindowMessage::Long first,
+	cxx::WindowMessage::Long second, cxx::WindowMessage::Long context)
 {
-	CompareListViewLParam* pCompInfo = reinterpret_cast<CompareListViewLParam*>(lParamSort);
-	int nRet = 0;
-	if(0 == pCompInfo->nSortColumn){
-		nRet = int(lParamItem1 - lParamItem2);
-	}else{
-		const CRecent* p = pCompInfo->pRecent;
-		nRet = wmemicmp(p->GetItemText((int)lParamItem1), p->GetItemText((int)lParamItem2));
-	}
-	return pCompInfo->bAbsOrder ? nRet : -nRet;
+	const auto& tab = *reinterpret_cast<const FavoriteInfo*>(context);
+	const auto& rows = tab.m_rows;
+	const auto left = static_cast<size_t>(first);
+	const auto right = static_cast<size_t>(second);
+	if (left >= rows.size() || right >= rows.size()) return (left < right) ? -1 : (left != right);
+	const int result = tab.m_column == 0 ? (left < right ? -1 : left != right)
+		: wmemicmp(rows[left].c_str(), rows[right].c_str());
+	return tab.m_ascending ? result : -result;
 }
 
-INT_PTR CDlgFavorite::DispatchEvent( HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam )
-{
-	INT_PTR result;
-	result = CDialog::DispatchEvent( hWnd, wMsg, wParam, lParam );
-
-	if( wMsg == WM_GETMINMAXINFO ){
-		return OnMinMaxInfo( lParam );
-	}
-	return result;
-}
-
-BOOL CDlgFavorite::OnSize( WPARAM wParam, LPARAM lParam )
+BOOL CDlgFavorite::OnSize(bool maximized)
 {
 	/* 基底クラスメンバ */
-	CDialog::OnSize( wParam, lParam );
+	CDialog::OnSize(maximized);
 
 	RECT rc;
 	POINT ptNew;
@@ -1198,26 +889,17 @@ BOOL CDlgFavorite::OnSize( WPARAM wParam, LPARAM lParam )
 	ptNew.y = rc.bottom - rc.top;
 
 	for( int i = 0 ; i < int(std::size(anchorList)); i++ ){
-		ResizeItem( GetItemHwnd(anchorList[i].id), m_ptDefaultSize, ptNew, m_rcItems[i], anchorList[i].anchor );
+		ResizeItem(anchorList[i], m_ptDefaultSize, ptNew, m_rcItems[i]);
 	}
 
 	for( int i = 0; i < FAVORITE_INFO_MAX; i++ ){
-		HWND hwndList = GetItemHwnd( m_aFavoriteInfo[i].m_nId );
-		ResizeItem( hwndList, m_ptDefaultSize, ptNew, m_rcListDefault, ANCHOR_ALL, (i==m_nCurrentTab) );
+		ResizeItem({ m_aFavoriteInfo[i].m_nId, ANCHOR_ALL }, m_ptDefaultSize, ptNew, m_rcListDefault, i == m_nCurrentTab);
 	}
 	::InvalidateRect( GetHwnd(), nullptr, TRUE );
 	return TRUE;
 }
 
-BOOL CDlgFavorite::OnMinMaxInfo( LPARAM lParam )
+BOOL CDlgFavorite::OnMinMaxInfo(MINMAXINFO& limits)
 {
-	LPMINMAXINFO lpmmi = (LPMINMAXINFO) lParam;
-	if( m_ptDefaultSize.x < 0 ){
-		return 0;
-	}
-	lpmmi->ptMinTrackSize.x = m_ptDefaultSize.x;
-	lpmmi->ptMinTrackSize.y = m_ptDefaultSize.y;
-	lpmmi->ptMaxTrackSize.x = m_ptDefaultSize.x*2;
-	lpmmi->ptMaxTrackSize.y = m_ptDefaultSize.y*2;
-	return 0;
+	return LimitResize(limits, m_ptDefaultSize, { 2, 2 });
 }

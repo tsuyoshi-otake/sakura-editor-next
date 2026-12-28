@@ -9,6 +9,9 @@
  */
 #pragma once
 
+#include "workbench/commands/ExplorerCommandIds.h"
+
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -17,15 +20,27 @@ namespace workbench::explorer {
 //! Localizable words for delete prompts. The model stays independent of native
 //! resources; production callers inject the active language's text.
 struct ExplorerDeleteConfirmationText final {
-	std::wstring trashFileTemplate{ L"Are you sure you want to delete '{0}'?" };
-	std::wstring trashFolderTemplate{ L"Are you sure you want to delete '{0}' and its contents?" };
-	std::wstring permanentFileTemplate{ L"Are you sure you want to permanently delete '{0}'?" };
-	std::wstring permanentFolderTemplate{ L"Are you sure you want to permanently delete '{0}' and its contents?" };
-	std::wstring trashDetail{ L"You can restore this file from the Recycle Bin." };
-	std::wstring permanentDetail{ L"This action is irreversible!" };
-	std::wstring trashButton{ L"&Move to Recycle Bin" };
-	std::wstring deleteButton{ L"&Delete" };
-	std::wstring trashFailedInstruction{ L"Failed to delete using the Recycle Bin. Do you want to permanently delete instead?" };
+	struct Prompt final {
+		const std::wstring fileTemplate;
+		const std::wstring folderTemplate;
+		const std::wstring detail;
+		const std::wstring primaryButton;
+	};
+
+	const Prompt recycleBin{
+		L"Are you sure you want to delete '{0}'?",
+		L"Are you sure you want to delete '{0}' and its contents?",
+		L"You can restore this file from the Recycle Bin.",
+		L"&Move to Recycle Bin",
+	};
+	const Prompt permanent{
+		L"Are you sure you want to permanently delete '{0}'?",
+		L"Are you sure you want to permanently delete '{0}' and its contents?",
+		L"This action is irreversible!",
+		L"&Delete",
+	};
+	const std::wstring trashFailedInstruction{
+		L"Failed to delete using the Recycle Bin. Do you want to permanently delete instead?" };
 };
 
 [[nodiscard]] inline std::wstring FormatExplorerDeleteInstruction(
@@ -45,15 +60,15 @@ struct ExplorerDeleteConfirmationText final {
 //! owns only the words and the severity so the dialog code never becomes a
 //! second wording authority.
 struct ExplorerDeleteConfirmation final {
-	std::wstring instruction;
-	std::wstring detail;
+	const std::wstring instruction;
+	const std::wstring detail;
 	//! Win32 mnemonic form: upstream's `&&` prefix collapses to one `&`.
-	std::wstring primaryButton;
+	const std::wstring primaryButton;
 	//! True renders the warning icon, matching upstream's severity for the
 	//! irreversible prompts; the trash prompt has no elevated severity.
-	bool isWarning = false;
+	const bool isWarning = false;
 
-	[[nodiscard]] bool operator==(const ExplorerDeleteConfirmation&) const = default;
+	friend bool operator==(const ExplorerDeleteConfirmation&, const ExplorerDeleteConfirmation&) = default;
 };
 
 //!
@@ -73,28 +88,17 @@ struct ExplorerDeleteConfirmation final {
 //!   "Do not ask me again" checkbox.
 //!
 [[nodiscard]] inline ExplorerDeleteConfirmation BuildExplorerDeleteConfirmation(
-	std::wstring_view resourceName, bool isDirectory, bool useTrash,
+	std::wstring_view resourceName, bool isDirectory, commands::EExplorerRemoval operation,
 	const ExplorerDeleteConfirmationText& text = {})
 {
-	ExplorerDeleteConfirmation confirmation;
-
-	const std::wstring_view instructionTemplate = useTrash
-		? (isDirectory ? text.trashFolderTemplate : text.trashFileTemplate)
-		: (isDirectory ? text.permanentFolderTemplate : text.permanentFileTemplate);
-	confirmation.instruction = FormatExplorerDeleteInstruction(instructionTemplate, resourceName);
-
-	if (useTrash) {
-		confirmation.detail = text.trashDetail;
-		confirmation.primaryButton = text.trashButton;
-		confirmation.isWarning = false;
-	}
-	else {
-		confirmation.detail = text.permanentDetail;
-		confirmation.primaryButton = text.deleteButton;
-		confirmation.isWarning = true;
-	}
-
-	return confirmation;
+	const bool permanent = operation == commands::EExplorerRemoval::Permanent;
+	const auto& prompt = permanent ? text.permanent : text.recycleBin;
+	return {
+		FormatExplorerDeleteInstruction(isDirectory ? prompt.folderTemplate : prompt.fileTemplate, resourceName),
+		prompt.detail,
+		prompt.primaryButton,
+		permanent,
+	};
 }
 
 //!
@@ -105,12 +109,27 @@ struct ExplorerDeleteConfirmation final {
 [[nodiscard]] inline ExplorerDeleteConfirmation BuildExplorerTrashFailedConfirmation(
 	const ExplorerDeleteConfirmationText& text = {})
 {
-	ExplorerDeleteConfirmation confirmation;
-	confirmation.instruction = text.trashFailedInstruction;
-	confirmation.detail = text.permanentDetail;
-	confirmation.primaryButton = text.deleteButton;
-	confirmation.isWarning = true;
-	return confirmation;
+	return { text.trashFailedInstruction, text.permanent.detail, text.permanent.primaryButton, true };
+}
+
+//! A cancelled or failed dialog grants no permission. Only a failed Recycle
+//! Bin operation can offer another attempt, always with its own irreversible
+//! warning. Preserve the last file-service result and diagnostic for the UI.
+template<class ReadText, class Confirm, class Remove>
+[[nodiscard]] auto ConfirmAndRemoveExplorerResource(
+	std::wstring_view name, bool isDirectory, commands::EExplorerRemoval operation,
+	ReadText readText, Confirm confirm, Remove remove) -> std::optional<decltype(remove(operation))>
+{
+	if (operation != commands::EExplorerRemoval::RecycleBin && operation != commands::EExplorerRemoval::Permanent) {
+		return std::nullopt;
+	}
+	if (!confirm(BuildExplorerDeleteConfirmation(name, isDirectory, operation, readText()))) {
+		return std::nullopt;
+	}
+	auto result = remove(operation);
+	if (result.Succeeded() || operation != commands::EExplorerRemoval::RecycleBin) return result;
+	if (!confirm(BuildExplorerTrashFailedConfirmation(readText()))) return std::nullopt;
+	return remove(commands::EExplorerRemoval::Permanent);
 }
 
 } // namespace workbench::explorer

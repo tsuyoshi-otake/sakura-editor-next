@@ -9,18 +9,28 @@
 #include "workbench/win32/PaneCompositeProjectionService.h"
 
 #include "workbench/layout/WorkbenchIds.h"
+#include <numeric>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <ranges>
-#include <set>
+#include <new>
+#include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace workbench::win32 {
 namespace {
 
 using Location = layout::EWorkbenchViewContainerLocation;
+using HostStates = std::array<PaneCompositeHostState, kPaneCompositeHostCount>;
+using platform::foundation::CallbackBoundary;
+
+static_assert(std::is_nothrow_move_constructible_v<PaneCompositeProjection>);
+static_assert(std::is_nothrow_move_constructible_v<HostStates>);
+static_assert(std::is_nothrow_move_assignable_v<std::optional<PaneCompositeHostState>>);
 
 constexpr std::array<Location, kPaneCompositeHostCount> kLocations{
 	Location::SideBar,
@@ -38,16 +48,6 @@ constexpr std::array<Location, kPaneCompositeHostCount> kLocations{
 	return kPaneCompositeHostCount;
 }
 
-[[nodiscard]] constexpr std::string_view PartIdForLocation(const Location location) noexcept
-{
-	switch (location) {
-	case Location::SideBar: return layout::ids::part::Sidebar;
-	case Location::Panel: return layout::ids::part::Panel;
-	case Location::AuxiliaryBar: return layout::ids::part::Auxiliarybar;
-	}
-	return {};
-}
-
 [[nodiscard]] constexpr layout::EWorkbenchPartPosition PartPositionForLocation(
 	const Location location) noexcept
 {
@@ -57,17 +57,6 @@ constexpr std::array<Location, kPaneCompositeHostCount> kLocations{
 	case Location::AuxiliaryBar: return layout::EWorkbenchPartPosition::Right;
 	}
 	return layout::EWorkbenchPartPosition::Center;
-}
-
-[[nodiscard]] const std::optional<std::string>& ActiveContainerForLocation(
-	const layout::WorkbenchActiveContainerState& state, const Location location) noexcept
-{
-	switch (location) {
-	case Location::SideBar: return state.sideBar;
-	case Location::Panel: return state.panel;
-	case Location::AuxiliaryBar: return state.auxiliaryBar;
-	}
-	return state.sideBar;
 }
 
 [[nodiscard]] bool IsValidExtent(const std::optional<std::uint32_t>& extent) noexcept
@@ -90,10 +79,33 @@ public:
 	{
 	}
 
-	struct PreparedState final {
-		PaneCompositePreparationToken token;
-		PaneCompositeProjection projection;
-		std::array<PaneCompositeHostState, kPaneCompositeHostCount> previous;
+private:
+	// Host callbacks can pump messages. Never allow a nested operation to cancel
+	// the current token, replace its rollback data or destroy a host mid-call.
+	class HostOperation final {
+	public:
+		explicit HostOperation(Impl& owner) noexcept : m_owner(owner) { m_owner.m_busy = true; }
+		~HostOperation() { m_owner.m_busy = false; }
+
+	private:
+		Impl& m_owner;
+	};
+
+	class PreparedState final {
+	public:
+		PreparedState(PaneCompositePreparationToken token, PaneCompositeProjection&& projection,
+			HostStates&& previous) noexcept
+			: m_token(token), m_projection(std::move(projection)), m_previous(std::move(previous)) {}
+
+		[[nodiscard]] bool Matches(PaneCompositePreparationToken token) const noexcept { return m_token == token; }
+		[[nodiscard]] const HostStates& Desired() const noexcept { return m_projection.hosts; }
+		[[nodiscard]] const HostStates& Previous() const noexcept { return m_previous; }
+		[[nodiscard]] PaneCompositeProjection Publish() && noexcept { return std::move(m_projection); }
+
+	private:
+		const PaneCompositePreparationToken m_token;
+		PaneCompositeProjection m_projection;
+		const HostStates m_previous;
 	};
 
 	[[nodiscard]] bool BindingsValid() const noexcept
@@ -118,11 +130,14 @@ public:
 		return found == m_bindings.end() ? nullptr : &*found;
 	}
 
-	[[nodiscard]] PaneCompositeHostBinding* BindingFor(const Location location) noexcept
+	[[nodiscard]] bool Apply(const Location location, const PaneCompositeHostState& state) const noexcept
 	{
-		const auto found = std::ranges::find(m_bindings, location,
-			&PaneCompositeHostBinding::location);
-		return found == m_bindings.end() ? nullptr : &*found;
+		const auto* binding = BindingFor(location);
+		if (!binding) return false;
+		const auto status = CallbackBoundary::Invoke([&] { return binding->applyState(state); },
+			[]() noexcept { return EPaneCompositeHostApplyStatus::Failed; });
+		return status == EPaneCompositeHostApplyStatus::Applied
+			|| status == EPaneCompositeHostApplyStatus::AlreadyApplied;
 	}
 
 	[[nodiscard]] std::array<std::optional<PaneCompositeHostState>, kPaneCompositeHostCount>
@@ -132,11 +147,8 @@ public:
 		for (const auto location : kLocations) {
 			const auto* binding = BindingFor(location);
 			if (binding == nullptr) continue;
-			try {
-				states[LocationIndex(location)] = binding->readState();
-			} catch (...) {
-				states[LocationIndex(location)].reset();
-			}
+			states[LocationIndex(location)] = CallbackBoundary::Invoke(binding->readState,
+				[]() noexcept { return std::optional<PaneCompositeHostState>{}; });
 		}
 		return states;
 	}
@@ -152,11 +164,11 @@ public:
 		return std::nullopt;
 	}
 
+public:
 	[[nodiscard]] PaneCompositePrepareResult Prepare(
 		const layout::WorkbenchLayoutStateSnapshot& snapshot) noexcept
 	{
 		PaneCompositePrepareResult result;
-		result.finalStates = ReadStates();
 		if (m_closed) {
 			result.status = EPaneCompositePrepareStatus::Closed;
 			return result;
@@ -165,114 +177,103 @@ public:
 			result.status = EPaneCompositePrepareStatus::Faulted;
 			return result;
 		}
-		if (m_prepared) {
+		if (m_busy || m_prepared) {
 			result.status = EPaneCompositePrepareStatus::Busy;
 			return result;
 		}
+		const HostOperation operation(*this);
+		result.finalStates = ReadStates();
 		if (!BindingsValid()) {
 			result.status = EPaneCompositePrepareStatus::HostUnavailable;
 			return result;
 		}
 		try {
-			if (snapshot.schemaVersion != layout::kWorkbenchLayoutStateSchemaVersion
-				|| snapshot.generation == 0) {
+			if (snapshot.SchemaVersion() != layout::kWorkbenchLayoutStateSchemaVersion
+				|| snapshot.Generation() == 0) {
 				result.status = EPaneCompositePrepareStatus::InvalidSnapshot;
 				return result;
 			}
 
-			PreparedState prepared;
-			prepared.projection.generation = snapshot.generation;
-			prepared.projection.revision = snapshot.revision;
-			std::set<std::string, std::less<>> activeIds;
+			PaneCompositeProjection projection;
+			projection.generation = snapshot.Generation();
+			projection.revision = snapshot.Revision();
+			HostStates previous;
 
 			for (const auto location : kLocations) {
 				const auto index = LocationIndex(location);
-				const auto partId = PartIdForLocation(location);
-				const auto first = std::ranges::find(snapshot.parts, partId,
-					&layout::WorkbenchPartState::partId);
-				if (first == snapshot.parts.end()) {
+				const auto partId = layout::ContainerPartId(location);
+				const auto first = std::ranges::find(snapshot.Parts(), partId,
+					&layout::WorkbenchPartState::PartId);
+				if (first == snapshot.Parts().end()) {
 					result.status = EPaneCompositePrepareStatus::MissingRequiredPart;
 					result.failedLocation = location;
 					return result;
 				}
-				if (std::ranges::count(snapshot.parts, partId,
-					&layout::WorkbenchPartState::partId) != 1) {
+				if (std::ranges::count(snapshot.Parts(), partId,
+					&layout::WorkbenchPartState::PartId) != 1) {
 					result.status = EPaneCompositePrepareStatus::DuplicateRequiredPart;
 					result.failedLocation = location;
 					return result;
 				}
-				if (first->position != PartPositionForLocation(location)) {
+				if (first->Position() != PartPositionForLocation(location)) {
 					result.status = EPaneCompositePrepareStatus::UnsupportedPartPosition;
 					result.failedLocation = location;
 					return result;
 				}
-				if (!IsValidExtent(first->committedExtentDip)) {
+				if (!IsValidExtent(first->CommittedExtentDip())) {
 					result.status = EPaneCompositePrepareStatus::InvalidExtent;
 					result.failedLocation = location;
 					return result;
 				}
 
-				auto& desired = prepared.projection.hosts[index];
-				desired.location = location;
-				desired.partId = std::string(partId);
-				desired.visible = first->visible;
-				desired.committedExtentDip = first->committedExtentDip;
-
-				const auto& activeId = ActiveContainerForLocation(snapshot.activeContainers, location);
+				const auto& activeId = snapshot.ActiveContainers().At(location);
 				if (activeId) {
-					if (!activeIds.emplace(*activeId).second) {
+					if (std::ranges::any_of(projection.hosts, [&](const auto& host) {
+						return host.ActiveContainerId() == activeId;
+					})) {
 						result.status = EPaneCompositePrepareStatus::DuplicateActiveContainer;
 						result.failedLocation = location;
 						return result;
 					}
-					const auto container = std::ranges::find(snapshot.containers, *activeId,
-						&layout::WorkbenchViewContainerState::containerId);
-					if (container == snapshot.containers.end() || !container->visible
-						|| container->location != location
-						|| std::ranges::count(snapshot.containers, *activeId,
-							&layout::WorkbenchViewContainerState::containerId) != 1) {
+					const auto container = std::ranges::find(snapshot.Containers(), *activeId,
+						&layout::WorkbenchViewContainerState::ContainerId);
+					if (container == snapshot.Containers().end() || !container->Visible()
+						|| container->Location() != location
+						|| std::ranges::count(snapshot.Containers(), *activeId,
+							&layout::WorkbenchViewContainerState::ContainerId) != 1) {
 						result.status = EPaneCompositePrepareStatus::InvalidActiveContainer;
 						result.failedLocation = location;
 						return result;
 					}
 					const auto* binding = BindingFor(location);
-					bool supported = false;
-					try {
-						supported = binding != nullptr && binding->supportsContainer(*activeId);
-					} catch (...) {
-						supported = false;
-					}
+					const bool supported = binding && CallbackBoundary::Invoke(
+						[&] { return binding->supportsContainer(*activeId); }, []() noexcept { return false; });
 					if (!supported) {
 						result.status = EPaneCompositePrepareStatus::UnsupportedContainerLocation;
 						result.failedLocation = location;
 						return result;
 					}
-					desired.activeContainerId = *activeId;
-					desired.attachedContainerId = *activeId;
 				}
 
 				const auto& current = result.finalStates[index];
-				if (!current || current->location != location
-					|| current->partId != partId) {
+				if (!current || current->Location() != location
+					|| current->PartId() != partId) {
 					result.status = EPaneCompositePrepareStatus::HostUnavailable;
 					result.failedLocation = location;
 					return result;
 				}
-				prepared.previous[index] = *current;
+				previous[index] = *current;
 				// An omitted logical extent means that this transaction does not request
 				// an extent change. Native hosts still expose their initialized positive
 				// extent, so compare the final frame against that observed value instead
 				// of treating absence as an observable native value.
-				if (!desired.committedExtentDip) {
-					desired.committedExtentDip = current->committedExtentDip;
-				}
+				const auto extent = first->CommittedExtentDip();
+				auto& desired = projection.hosts[index];
+				desired = PaneCompositeHostState{ location, partId, first->Visible(),
+					extent ? extent : current->CommittedExtentDip(), activeId, activeId };
 				const auto* binding = BindingFor(location);
-				bool canApply = false;
-				try {
-					canApply = binding != nullptr && binding->canApply(desired);
-				} catch (...) {
-					canApply = false;
-				}
+				const bool canApply = binding && CallbackBoundary::Invoke(
+					[&] { return binding->canApply(desired); }, []() noexcept { return false; });
 				if (!canApply) {
 					result.status = EPaneCompositePrepareStatus::HostPrepareFailed;
 					result.failedLocation = location;
@@ -280,7 +281,7 @@ public:
 				}
 			}
 
-			if (!ValidateFocus(snapshot, prepared.projection)) {
+			if (!ValidateFocus(snapshot, projection)) {
 				result.status = EPaneCompositePrepareStatus::InvalidFocus;
 				return result;
 			}
@@ -288,86 +289,87 @@ public:
 				result.status = EPaneCompositePrepareStatus::InternalFailure;
 				return result;
 			}
-			prepared.token.value = ++m_nextToken;
+			const PaneCompositePreparationToken token{ ++m_nextToken };
+			m_prepared.emplace(token, std::move(projection), std::move(previous));
 			result.status = EPaneCompositePrepareStatus::Prepared;
-			result.token = prepared.token;
-			m_prepared.emplace(std::move(prepared));
+			result.token = token;
 			return result;
-		} catch (...) {
+		} catch (const std::bad_alloc&) {
 			result.status = EPaneCompositePrepareStatus::InternalFailure;
-			return result;
+		} catch (const std::length_error&) {
+			result.status = EPaneCompositePrepareStatus::InternalFailure;
 		}
+		return result;
 	}
 
-	[[nodiscard]] bool ValidateFocus(const layout::WorkbenchLayoutStateSnapshot& snapshot,
-		PaneCompositeProjection& projection) const
+private:
+	[[nodiscard]] static bool ValidateFocus(const layout::WorkbenchLayoutStateSnapshot& snapshot,
+		PaneCompositeProjection& projection)
 	{
-		const auto& focus = snapshot.focus;
-		if (!focus.partId && !focus.containerId && !focus.viewId) return true;
-		if (focus.partId == layout::ids::part::Editor && !focus.containerId && !focus.viewId) {
+		const auto& focus = snapshot.Focus();
+		if (!focus.PartId() && !focus.ContainerId() && !focus.ViewId()) return true;
+		if (focus.PartId() == layout::ids::part::Editor && !focus.ContainerId() && !focus.ViewId()) {
 			projection.focus = PaneCompositeFocusProjection{
-				.partId = std::string(layout::ids::part::Editor) };
+				std::string(layout::ids::part::Editor), std::nullopt, std::nullopt, std::nullopt };
 			return true;
 		}
 
 		std::optional<Location> location;
 		const layout::WorkbenchViewContainerState* container = nullptr;
-		if (focus.containerId) {
-			const auto found = std::ranges::find(snapshot.containers, *focus.containerId,
-				&layout::WorkbenchViewContainerState::containerId);
-			if (found == snapshot.containers.end() || !found->visible
-				|| std::ranges::count(snapshot.containers, *focus.containerId,
-					&layout::WorkbenchViewContainerState::containerId) != 1) {
+		if (focus.ContainerId()) {
+			const auto found = std::ranges::find(snapshot.Containers(), *focus.ContainerId(),
+				&layout::WorkbenchViewContainerState::ContainerId);
+			if (found == snapshot.Containers().end() || !found->Visible()
+				|| std::ranges::count(snapshot.Containers(), *focus.ContainerId(),
+					&layout::WorkbenchViewContainerState::ContainerId) != 1) {
 				return false;
 			}
 			container = &*found;
-			location = found->location;
+			location = found->Location();
 			const auto index = LocationIndex(*location);
 			if (index >= projection.hosts.size()
-				|| projection.hosts[index].activeContainerId != focus.containerId
-				|| !projection.hosts[index].visible) {
+				|| projection.hosts[index].ActiveContainerId() != focus.ContainerId()
+				|| !projection.hosts[index].Visible()) {
 				return false;
 			}
 		}
-		if (!location && focus.partId) {
-			for (const auto candidate : kLocations) {
-				if (*focus.partId == PartIdForLocation(candidate)) {
-					location = candidate;
-					break;
-				}
-			}
+		if (!location && focus.PartId()) {
+			const auto match = std::ranges::find_if(kLocations, [&](const auto candidate) {
+				return *focus.PartId() == layout::ContainerPartId(candidate);
+			});
+			if (match != kLocations.end()) location = *match;
 		}
-		if (!location || (focus.partId && *focus.partId != PartIdForLocation(*location))) {
+		if (!location || (focus.PartId() && *focus.PartId() != layout::ContainerPartId(*location))) {
 			return false;
 		}
 		const auto index = LocationIndex(*location);
-		if (!projection.hosts[index].visible) return false;
-		if (focus.viewId) {
+		if (!projection.hosts[index].Visible()) return false;
+		if (focus.ViewId()) {
 			if (container == nullptr) return false;
-			const auto view = std::ranges::find(snapshot.views, *focus.viewId,
-				&layout::WorkbenchViewState::viewId);
-			if (view == snapshot.views.end() || !view->visible
-				|| view->containerId != container->containerId
-				|| container->activeViewId != focus.viewId
-				|| std::ranges::count(snapshot.views, *focus.viewId,
-					&layout::WorkbenchViewState::viewId) != 1) {
+			const auto view = std::ranges::find(snapshot.Views(), *focus.ViewId(),
+				&layout::WorkbenchViewState::ViewId);
+			if (view == snapshot.Views().end() || !view->Visible()
+				|| view->ContainerId() != container->ContainerId()
+				|| container->ActiveViewId() != focus.ViewId()
+				|| std::ranges::count(snapshot.Views(), *focus.ViewId(),
+					&layout::WorkbenchViewState::ViewId) != 1) {
 				return false;
 			}
 		}
 		projection.focus = PaneCompositeFocusProjection{
-			.partId = focus.partId ? *focus.partId : std::string(PartIdForLocation(*location)),
-			.location = location,
-			.containerId = focus.containerId,
-			.viewId = focus.viewId,
+			focus.PartId() ? *focus.PartId() : std::string(layout::ContainerPartId(*location)),
+			location,
+			focus.ContainerId(),
+			focus.ViewId(),
 		};
 		return true;
 	}
 
+public:
 	[[nodiscard]] PaneCompositeCommitResult Commit(
 		const PaneCompositePreparationToken token) noexcept
 	{
 		PaneCompositeCommitResult result;
-		result.finalStates = ReadStates();
 		if (m_closed) {
 			result.status = EPaneCompositeCommitStatus::Closed;
 			return result;
@@ -376,94 +378,63 @@ public:
 			result.status = EPaneCompositeCommitStatus::Faulted;
 			return result;
 		}
-		if (!m_prepared || m_prepared->token != token) {
+		if (m_busy || !m_prepared || !m_prepared->Matches(token)) {
 			result.status = EPaneCompositeCommitStatus::StalePreparation;
 			return result;
 		}
 
-		try {
-			std::optional<Location> failed;
-			bool verificationFailed = false;
-			for (const auto location : kLocations) {
-				auto* binding = BindingFor(location);
-				const auto& desired = m_prepared->projection.hosts[LocationIndex(location)];
-				EPaneCompositeHostApplyStatus applied = EPaneCompositeHostApplyStatus::Failed;
-				try {
-					applied = binding != nullptr ? binding->applyState(desired)
-						: EPaneCompositeHostApplyStatus::Failed;
-				} catch (...) {
-					applied = EPaneCompositeHostApplyStatus::Failed;
-				}
-				if (applied == EPaneCompositeHostApplyStatus::Failed) {
-					failed = location;
-					break;
-				}
-			}
-			if (!failed) {
-				result.finalStates = ReadStates();
-				std::array<PaneCompositeHostState, kPaneCompositeHostCount> desired;
-				for (const auto location : kLocations) {
-					desired[LocationIndex(location)] =
-						m_prepared->projection.hosts[LocationIndex(location)];
-				}
-				failed = FirstStateMismatch(result.finalStates, desired);
-				verificationFailed = failed.has_value();
-				if (!failed) {
-					m_lastCommitted = std::move(m_prepared->projection);
-					m_prepared.reset();
-					result.status = EPaneCompositeCommitStatus::Committed;
-					return result;
-				}
-			}
+		const HostOperation operation(*this);
+		// Prepare owns every string needed for verification and rollback. From
+		// the first native mutation on, only host callbacks may fail.
+		const auto& desired = m_prepared->Desired();
+		// Apply in host order. After the first failure no further native host
+		// may be touched until rollback has begun.
+		result.failedLocation = std::accumulate(kLocations.begin(), kLocations.end(),
+			std::optional<Location>{}, [&](std::optional<Location> failure, Location location) {
+				if (!failure && !Apply(location, desired[LocationIndex(location)])) failure = location;
+				return failure;
+			});
 
-			result.failedLocation = failed;
-			// A shared page pool can change an unvisited host's physical owner while
-			// attaching another host. Restore every staged owner, in reverse order.
-			for (auto iterator = kLocations.rbegin(); iterator != kLocations.rend(); ++iterator) {
-				auto* binding = BindingFor(*iterator);
-				const auto& previous = m_prepared->previous[LocationIndex(*iterator)];
-				EPaneCompositeHostApplyStatus restored = EPaneCompositeHostApplyStatus::Failed;
-				try {
-					restored = binding != nullptr ? binding->applyState(previous)
-						: EPaneCompositeHostApplyStatus::Failed;
-				} catch (...) {
-					restored = EPaneCompositeHostApplyStatus::Failed;
-				}
-				if (restored == EPaneCompositeHostApplyStatus::Failed
-					&& !result.compensationFailedLocation) {
-					result.compensationFailedLocation = *iterator;
-				}
-			}
+		const bool applied = !result.failedLocation;
+		if (applied) {
 			result.finalStates = ReadStates();
-			if (const auto mismatch = FirstStateMismatch(
-				result.finalStates, m_prepared->previous);
-				mismatch && !result.compensationFailedLocation) {
-				result.compensationFailedLocation = mismatch;
+			result.failedLocation = FirstStateMismatch(result.finalStates, desired);
+			if (!result.failedLocation) {
+				m_lastCommitted.emplace(std::move(*m_prepared).Publish());
+				m_prepared.reset();
+				result.status = EPaneCompositeCommitStatus::Committed;
+				return result;
 			}
-			m_prepared.reset();
-			if (result.compensationFailedLocation) {
-				m_faulted = true;
-				result.status = EPaneCompositeCommitStatus::CompensationFailed;
-			} else {
-				result.status = verificationFailed
-					? EPaneCompositeCommitStatus::HostVerificationFailedCompensated
-					: EPaneCompositeCommitStatus::HostCommitFailedCompensated;
-			}
-			return result;
-		} catch (...) {
-			m_faulted = true;
-			m_prepared.reset();
-			result.status = EPaneCompositeCommitStatus::InternalFailure;
-			result.finalStates = ReadStates();
-			return result;
 		}
+
+		// A shared page pool can change an unvisited host's physical owner while
+		// attaching another host. Restore every staged owner, in reverse order.
+		const auto& previous = m_prepared->Previous();
+		for (auto iterator = kLocations.rbegin(); iterator != kLocations.rend(); ++iterator) {
+			if (!Apply(*iterator, previous[LocationIndex(*iterator)]) && !result.compensationFailedLocation) {
+				result.compensationFailedLocation = *iterator;
+			}
+		}
+		result.finalStates = ReadStates();
+		const auto mismatch = FirstStateMismatch(result.finalStates, previous);
+		if (!result.compensationFailedLocation) result.compensationFailedLocation = mismatch;
+		m_prepared.reset();
+		if (result.compensationFailedLocation) {
+			m_faulted = true;
+			result.status = EPaneCompositeCommitStatus::CompensationFailed;
+		} else {
+			result.status = applied
+				? EPaneCompositeCommitStatus::HostVerificationFailedCompensated
+				: EPaneCompositeCommitStatus::HostCommitFailedCompensated;
+		}
+		return result;
 	}
 
 	[[nodiscard]] EPaneCompositeCancelStatus Cancel(
 		const PaneCompositePreparationToken token) noexcept
 	{
 		if (m_closed) return EPaneCompositeCancelStatus::Closed;
-		if (!m_prepared || m_prepared->token != token) {
+		if (m_busy || !m_prepared || !m_prepared->Matches(token)) {
 			return EPaneCompositeCancelStatus::StalePreparation;
 		}
 		m_prepared.reset();
@@ -471,44 +442,46 @@ public:
 	}
 
 	[[nodiscard]] PaneCompositeSupportedLocationsResult SupportedLocations(
-		const std::string_view containerId) const noexcept
+		const std::string_view containerId) noexcept
 	{
-		PaneCompositeSupportedLocationsResult result;
-		if (m_closed || m_faulted || containerId.empty() || !BindingsValid()) return result;
-		try {
+		if (m_closed || m_faulted || m_busy || containerId.empty() || !BindingsValid()) return {};
+		const HostOperation operation(*this);
+		// A partial capability list would advertise a different move policy.
+		return CallbackBoundary::Invoke([&] {
+			PaneCompositeSupportedLocationsResult result;
 			result.locations.reserve(kPaneCompositeHostCount);
 			for (const auto location : kLocations) {
 				const auto* binding = BindingFor(location);
-				if (binding != nullptr && binding->supportsContainer(containerId)) {
-					result.locations.push_back(location);
-				}
+				if (binding && binding->supportsContainer(containerId)) result.locations.push_back(location);
 			}
 			result.complete = true;
-		} catch (...) {
-			result.locations.clear();
-			result.complete = false;
-		}
-		return result;
+			return result;
+		}, []() noexcept { return PaneCompositeSupportedLocationsResult{}; });
 	}
 
 	[[nodiscard]] EPaneCompositeCloseStatus Close() noexcept
 	{
 		if (m_closed) return EPaneCompositeCloseStatus::AlreadyClosed;
+		if (m_busy) return EPaneCompositeCloseStatus::HostCloseFailed;
 		m_closed = true;
 		m_prepared.reset();
 		bool failed = false;
 		for (auto iterator = kLocations.rbegin(); iterator != kLocations.rend(); ++iterator) {
-			auto* binding = BindingFor(*iterator);
-			try {
-				if (binding == nullptr || !binding->closeProjection()) failed = true;
-			} catch (...) {
-				failed = true;
-			}
+			const auto* binding = BindingFor(*iterator);
+			if (!binding || !CallbackBoundary::Invoke(binding->closeProjection,
+				[]() noexcept { return false; })) failed = true;
 		}
 		return failed ? EPaneCompositeCloseStatus::HostCloseFailed
 			: EPaneCompositeCloseStatus::Closed;
 	}
 
+	[[nodiscard]] const PaneCompositeProjection* LastCommittedProjection() const noexcept
+	{
+		return m_lastCommitted ? &*m_lastCommitted : nullptr;
+	}
+
+private:
+	bool m_busy{};
 	std::array<PaneCompositeHostBinding, kPaneCompositeHostCount> m_bindings;
 	std::optional<PreparedState> m_prepared;
 	std::optional<PaneCompositeProjection> m_lastCommitted;
@@ -555,7 +528,7 @@ PaneCompositeSupportedLocationsResult PaneCompositeProjectionService::SupportedL
 
 const PaneCompositeProjection* PaneCompositeProjectionService::LastCommittedProjection() const noexcept
 {
-	return m_impl && m_impl->m_lastCommitted ? &*m_impl->m_lastCommitted : nullptr;
+	return m_impl ? m_impl->LastCommittedProjection() : nullptr;
 }
 
 EPaneCompositeCloseStatus PaneCompositeProjectionService::Close() noexcept

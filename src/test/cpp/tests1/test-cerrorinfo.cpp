@@ -6,12 +6,15 @@
 */
 #include "pch.h"
 #include "basis/CErrorInfo.h"
+#include <type_traits>
 
 /*!
  * @brief テンプレートクラスの機能確認
  */
 TEST(TComImpl, AddRef_Release)
 {
+	static_assert(!std::is_move_constructible_v<CErrorInfo>);
+	static_assert(!std::is_move_assignable_v<CErrorInfo>);
 	// IErrorInfoを生成する
 	auto pErrorInfo = MakeMsgError(L"test");
 
@@ -174,7 +177,7 @@ TEST(CErrorInfo, GetDescription)
 	// 説明を取得する
 	_bstr_t bstrDescription;
 	ASSERT_TRUE(SUCCEEDED(pErrorInfo->GetDescription(bstrDescription.GetAddress())));
-	ASSERT_STREQ(msg, (const wchar_t*)bstrDescription);
+	ASSERT_STREQ(msg, static_cast<const wchar_t*>(bstrDescription));
 }
 
 /*!
@@ -202,7 +205,7 @@ TEST(CErrorInfo, GetHelpFile)
 	// ヘルプファイルのパスを取得する
 	_bstr_t bstrHelpFile;
 	ASSERT_TRUE(SUCCEEDED(pErrorInfo->GetHelpFile(bstrHelpFile.GetAddress())));
-	ASSERT_EQ(nullptr, (const wchar_t*)bstrHelpFile);
+	ASSERT_EQ(nullptr, static_cast<const wchar_t*>(bstrHelpFile));
 }
 
 /*!
@@ -250,6 +253,6 @@ TEST(CErrorInfo, StandardUsageTest)
 	}
 	catch (const _com_error& ce) {
 		// 投げられた例外メッセージを取得できること
-		EXPECT_THAT(LPCWSTR(ce.Description()), StrEq(message));
+		EXPECT_THAT(static_cast<const wchar_t*>(ce.Description()), StrEq(message));
 	}
 }

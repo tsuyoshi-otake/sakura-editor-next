@@ -15,7 +15,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include <map>
+#include <sakura/foundation/CallbackBoundary.h>
 #include "doc/CDocListener.h"
 #include "doc/CEditDoc.h"
 
@@ -25,7 +25,7 @@ bool SLoadInfo::IsSamePath(LPCWSTR pszPath) const
 }
 bool SSaveInfo::IsSamePath(LPCWSTR pszPath) const
 {
-	return _wcsicmp(this->cFilePath,pszPath)==0;
+	return _wcsicmp(m_path, pszPath) == 0;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -98,16 +98,12 @@ ELoadFinalizationStatus CDocSubject::NotifyFinalLoad(ELoadResult eLoadResult) no
 	ELoadFinalizationStatus result = ELoadFinalizationStatus::Succeeded;
 	const int count = GetListenerCount();
 	for (int index = 0; index < count; ++index) {
-		try {
-			if (GetListener(index)->OnFinalLoad(eLoadResult) == ELoadFinalizationStatus::Failed) {
-				result = ELoadFinalizationStatus::Failed;
-			}
-		}
-		catch (...) {
-			// Finalization is an all-listener terminal barrier.  One broken listener
-			// must not prevent later listeners from releasing their state.
-			result = ELoadFinalizationStatus::Failed;
-		}
+		// Finalization is an all-listener barrier. Treat a thrown callback like a
+		// failed projection and still give every later listener its terminal.
+		const auto status = platform::foundation::CallbackBoundary::Invoke(
+			[this, index, eLoadResult] { return GetListener(index)->OnFinalLoad(eLoadResult); },
+			[]() noexcept { return ELoadFinalizationStatus::Failed; });
+		if (status == ELoadFinalizationStatus::Failed) result = status;
 	}
 	return result;
 }
@@ -143,9 +139,14 @@ CDocListener::~CDocListener()
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 #include "doc/CEditDoc.h"
 
+CDocListenerEx::CDocListenerEx(CEditDoc* pcDoc)
+	: CDocListener(pcDoc)
+{
+}
+
 CEditDoc* CDocListenerEx::GetListeningDoc() const
 {
-	return static_cast<CEditDoc*>(CDocListener::GetListeningDoc());
+	return static_cast<CEditDoc*>(GetListeningSubject());
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //

@@ -52,9 +52,9 @@ std::vector<std::uint8_t> ExpectedCancelAckBytes()
 
 std::vector<std::uint8_t> Encode(const ControlIpcFrame& frame)
 {
-	const auto result = EncodeControlIpcFrame(frame);
-	if (result.outcome != EControlIpcEncodeOutcome::Encoded) return {};
-	return result.bytes;
+	auto result = EncodeControlIpcFrame(frame);
+	if (result.Outcome() != EControlIpcEncodeOutcome::Encoded) return {};
+	return std::move(result).TakeBytes();
 }
 
 bool CanonicalFixtureFramesMatch()
@@ -75,35 +75,35 @@ bool FragmentedAndCoalescedDecodePreservesFrames()
 	const auto decoded = decoder.Feed(std::span<const std::uint8_t>(combined).subspan(2));
 	return decoded.Outcome() == EControlIpcDecodeOutcome::Decoded
 		&& decoded.Frames().size() == 2
-		&& decoded.Frames()[0].header.kind == EControlIpcKind::Hello
-		&& decoded.Frames()[1].header.kind == EControlIpcKind::CancelAck
-		&& decoded.Frames()[1].header.generation == 7;
+		&& decoded.Frames()[0].Header().Kind() == EControlIpcKind::Hello
+		&& decoded.Frames()[1].Header().Kind() == EControlIpcKind::CancelAck
+		&& decoded.Frames()[1].Header().Generation() == 7;
 }
 
 bool MinorVersionAndUtf8FieldsRemainCompatible()
 {
-	auto frame = CancelAckFrame();
-	frame.header.minorVersion = kControlIpcMinorVersion + 3;
+	const ControlIpcFrame frame{ { kControlIpcMajorVersion, kControlIpcMinorVersion + 3, EControlIpcKind::CancelAck,
+		EControlIpcFlags::Response | EControlIpcFlags::Terminal, 2, 7 }, {} };
 	const auto encoded = Encode(frame);
 	CControlIpcFrameDecoder decoder;
 	const auto decoded = decoder.Feed(encoded);
 	if (decoded.Outcome() != EControlIpcDecodeOutcome::Decoded || decoded.Frames().size() != 1
-		|| decoded.Frames()[0].header.minorVersion != kControlIpcMinorVersion + 3) return false;
+		|| decoded.Frames()[0].Header().MinorVersion() != kControlIpcMinorVersion + 3) return false;
 
 	ControlIpcFields fields;
 	if (!AddUtf8Field(fields, EControlIpcFieldTag::Diagnostic, "protocol fixture")) return false;
 	const auto fieldBytes = EncodeControlIpcFields(fields);
 	if (!fieldBytes) return false;
 	const auto restored = DecodeControlIpcFields(*fieldBytes);
-	const auto diagnostic = GetUtf8Field(restored.fields, EControlIpcFieldTag::Diagnostic);
-	return restored.outcome == EControlIpcFieldDecodeOutcome::Decoded && diagnostic && *diagnostic == "protocol fixture";
+	const auto diagnostic = GetUtf8Field(restored.Fields(), EControlIpcFieldTag::Diagnostic);
+	return restored.Outcome() == EControlIpcFieldDecodeOutcome::Decoded && diagnostic && *diagnostic == "protocol fixture";
 }
 
 bool InvalidDirectionIsRejectedBeforeTransport()
 {
-	auto invalid = CancelAckFrame();
-	invalid.header.flags = EControlIpcFlags::Request;
-	return EncodeControlIpcFrame(invalid).outcome == EControlIpcEncodeOutcome::InvalidFlags;
+	const ControlIpcFrame invalid{ { kControlIpcMajorVersion, kControlIpcMinorVersion, EControlIpcKind::CancelAck,
+		EControlIpcFlags::Request, 2, 7 }, {} };
+	return EncodeControlIpcFrame(invalid).Outcome() == EControlIpcEncodeOutcome::InvalidFlags;
 }
 
 bool StickyFailureHasExplicitResetTerminal()

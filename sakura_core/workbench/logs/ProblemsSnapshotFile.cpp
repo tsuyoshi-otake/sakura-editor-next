@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/logs/ProblemsSnapshotFile.h"
 
@@ -37,7 +38,7 @@ std::string EncodeProblemsSnapshotFile(const problems::ProblemsSnapshot& snapsho
 	std::string markers;
 	std::size_t written = 0;
 	bool truncated = false;
-	for (const auto& entry : panel.entries) {
+	for (const auto& entry : panel.Entries()) {
 		if (written >= limits.maximumMarkers) {
 			truncated = true;
 			break;
@@ -52,8 +53,8 @@ std::string EncodeProblemsSnapshotFile(const problems::ProblemsSnapshot& snapsho
 		markers += encoded;
 		++written;
 	}
-	std::string file = "{\n\"version\": 1,\n\"revision\": " + std::to_string(snapshot.revision)
-		+ ",\n\"markerCount\": " + std::to_string(panel.entries.size())
+	std::string file = "{\n\"version\": 1,\n\"revision\": " + std::to_string(snapshot.Revision())
+		+ ",\n\"markerCount\": " + std::to_string(panel.Entries().size())
 		+ ",\n\"truncated\": " + (truncated ? "true" : "false")
 		+ ",\n\"markers\": [";
 	file += markers;
@@ -62,13 +63,11 @@ std::string EncodeProblemsSnapshotFile(const problems::ProblemsSnapshot& snapsho
 }
 
 CProblemsSnapshotFileWriter::CProblemsSnapshotFileWriter(problems::MarkerService& markers, std::filesystem::path file,
-	std::shared_ptr<ILogFileSystem> files, std::chrono::milliseconds coalesce, ProblemsSnapshotFileLimits limits,
-	FailingChanged onFailingChanged)
+	std::shared_ptr<ILogFileSystem> files, WritePolicy policy, FailingChanged onFailingChanged)
 	: m_markers(markers)
 	, m_file(std::move(file))
 	, m_files(std::move(files))
-	, m_coalesce(coalesce)
-	, m_limits(limits)
+	, m_policy(policy)
 	, m_onFailingChanged(std::move(onFailingChanged))
 	, m_state(std::make_shared<State>())
 {
@@ -84,44 +83,36 @@ bool CProblemsSnapshotFileWriter::Start() noexcept
 	if (!m_files) return false;
 	{
 		std::lock_guard lock(m_state->mutex);
-		if (m_worker.joinable() || m_state->stopping) return m_worker.joinable();
+		if (m_state->stopping) return false;
+		if (m_worker) return true;
 		m_state->dirty = true;
 	}
-	try {
-		const auto subscribed = m_markers.Subscribe([state = m_state](const problems::MarkerChange&) {
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> bool {
+		m_subscription = m_markers.Observe([state = m_state](const problems::MarkerChange&) {
 			{
 				std::lock_guard lock(state->mutex);
 				state->dirty = true;
 			}
 			state->wake.notify_one();
-		});
-		if (subscribed.status != problems::EMarkerSubscriptionStatus::Subscribed || !subscribed.subscriptionId) {
-			return false;
-		}
-		m_subscription = subscribed.subscriptionId;
-		m_worker = std::thread([this] { WorkerMain(); });
+		}).Take();
+		if (!m_subscription) return false;
+		m_worker.emplace(&CProblemsSnapshotFileWriter::WorkerMain, this);
 		return true;
-	} catch (...) {
-		if (m_subscription) {
-			m_markers.Unsubscribe(*m_subscription);
-			m_subscription.reset();
-		}
+	}, [&]() -> bool {
+		m_subscription.reset();
 		return false;
-	}
+	});
 }
 
 void CProblemsSnapshotFileWriter::Stop() noexcept
 {
-	if (m_subscription) {
-		m_markers.Unsubscribe(*m_subscription);
-		m_subscription.reset();
-	}
+	m_subscription.reset();
 	{
 		std::lock_guard lock(m_state->mutex);
 		m_state->stopping = true;
 	}
 	m_state->wake.notify_all();
-	if (m_worker.joinable() && m_worker.get_id() != std::this_thread::get_id()) m_worker.join();
+	if (m_worker && m_worker->joinable() && m_worker->get_id() != std::this_thread::get_id()) m_worker->join();
 }
 
 std::uint64_t CProblemsSnapshotFileWriter::WrittenRevision() const noexcept
@@ -139,22 +130,22 @@ void CProblemsSnapshotFileWriter::WorkerMain() noexcept
 		state.wake.wait(lock, [&] { return state.stopping || state.dirty; });
 		if (state.stopping) return;
 		// Let a burst of changes settle into one write; Stop cuts the wait short.
-		if (state.wake.wait_for(lock, m_coalesce, [&] { return state.stopping; })) return;
+		if (state.wake.wait_for(lock, m_policy.coalesce, [&] { return state.stopping; })) return;
 		state.dirty = false;
 		lock.unlock();
 		bool written = false;
 		bool serviceStopped = false;
 		std::uint64_t revision = 0;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			const auto snapshot = m_markers.Snapshot();
-			revision = snapshot.revision;
-			serviceStopped = snapshot.stopped;
+			revision = snapshot.Revision();
+			serviceStopped = snapshot.Stopped();
 			if (!serviceStopped) {
 				// The folder may have been removed while the window runs.
 				(void)m_files->CreateDirectories(m_file.parent_path());
-				written = m_files->ReplaceContent(m_file, EncodeProblemsSnapshotFile(snapshot, m_limits));
+				written = m_files->ReplaceContent(m_file, EncodeProblemsSnapshotFile(snapshot, m_policy.limits));
 			}
-		} catch (...) {
+		})) {
 			written = false;
 		}
 		lock.lock();
@@ -165,10 +156,9 @@ void CProblemsSnapshotFileWriter::WorkerMain() noexcept
 		m_failing = !written;
 		if (changed && m_onFailingChanged) {
 			lock.unlock();
-			try {
+			(void)platform::foundation::CallbackBoundary::Try([&] {
 				m_onFailingChanged(!written);
-			} catch (...) {
-			}
+			});
 			lock.lock();
 		}
 		if (written) {

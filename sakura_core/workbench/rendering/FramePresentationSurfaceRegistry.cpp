@@ -11,10 +11,47 @@ FramePresentationSurfaceRegistry::FramePresentationSurfaceRegistry(
 {
 }
 
+FramePresentationSurfaceRegistry::Surface::Surface(const FramePresentationSurfaceSpec& spec) noexcept
+	: surfaceLifetimeEpoch(spec.surfaceLifetimeEpoch), deviceEpoch(spec.deviceEpoch),
+	  layoutEpoch(spec.layoutEpoch), width(spec.width), height(spec.height), visible(spec.visible)
+{
+}
+
+FramePresentationSurfaceSnapshot FramePresentationSurfaceRegistry::Surface::Snapshot(
+	FrameSurfaceId id) const noexcept
+{
+	return {
+		.surfaceId = id, .surfaceLifetimeEpoch = surfaceLifetimeEpoch,
+		.deviceEpoch = deviceEpoch, .layoutEpoch = layoutEpoch,
+		.width = width, .height = height, .state = state,
+		.lastPresentedRequestId = lastPresentedRequestId,
+		.visible = visible, .hasLastGoodContent = hasLastGoodContent,
+	};
+}
+
+FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Surface::Present(
+	std::uint64_t device, std::uint64_t layout, std::uint64_t request,
+	std::optional<bool> gdiVisibility) noexcept
+{
+	if (device != deviceEpoch || layout < layoutEpoch || request <= lastPresentedRequestId) {
+		return { EFramePresentationSurfaceStatus::Stale, state };
+	}
+	layoutEpoch = layout;
+	lastPresentedRequestId = request;
+	if (gdiVisibility.has_value()) {
+		visible = *gdiVisibility;
+		state = EFramePresentationSurfaceState::GdiFallback;
+	} else {
+		state = EFramePresentationSurfaceState::Ready;
+	}
+	hasLastGoodContent = true;
+	return { EFramePresentationSurfaceStatus::Succeeded, state };
+}
+
 FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Register(
 	const FramePresentationSurfaceSpec& spec)
 {
-	if (!IsValidSpec(spec)) return Result(
+	if (!spec.IsValid()) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
 	const auto iterator = m_surfaces.find(spec.surfaceId);
@@ -22,18 +59,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Register(
 		if (m_surfaces.size() >= m_maximumSurfaceCount) return Result(
 			EFramePresentationSurfaceStatus::Full,
 			EFramePresentationSurfaceState::Closed);
-		m_surfaces.emplace(spec.surfaceId, FramePresentationSurfaceSnapshot{
-			.surfaceId = spec.surfaceId,
-			.surfaceLifetimeEpoch = spec.surfaceLifetimeEpoch,
-			.deviceEpoch = spec.deviceEpoch,
-			.layoutEpoch = spec.layoutEpoch,
-			.width = spec.width,
-			.height = spec.height,
-			.state = EFramePresentationSurfaceState::Ready,
-			.lastPresentedRequestId = 0,
-			.visible = spec.visible,
-			.hasLastGoodContent = false,
-		});
+		m_surfaces.try_emplace(spec.surfaceId, spec);
 		return Result(EFramePresentationSurfaceStatus::Succeeded,
 			EFramePresentationSurfaceState::Ready);
 	}
@@ -46,15 +72,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Register(
 	}
 	if (spec.surfaceLifetimeEpoch < snapshot.surfaceLifetimeEpoch) return Result(
 		EFramePresentationSurfaceStatus::Stale, snapshot.state);
-	snapshot.surfaceLifetimeEpoch = spec.surfaceLifetimeEpoch;
-	snapshot.deviceEpoch = spec.deviceEpoch;
-	snapshot.layoutEpoch = spec.layoutEpoch;
-	snapshot.width = spec.width;
-	snapshot.height = spec.height;
-	snapshot.state = EFramePresentationSurfaceState::Ready;
-	snapshot.lastPresentedRequestId = 0;
-	snapshot.visible = spec.visible;
-	snapshot.hasLastGoodContent = false;
+	snapshot = Surface(spec);
 	return Result(EFramePresentationSurfaceStatus::Succeeded,
 		EFramePresentationSurfaceState::Ready);
 }
@@ -62,7 +80,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Register(
 FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Close(
 	const FrameSurfaceId surfaceId, const std::uint64_t surfaceLifetimeEpoch) noexcept
 {
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	snapshot->state = EFramePresentationSurfaceState::Closed;
@@ -77,7 +95,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Resize(
 	if (width == 0 || height == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	snapshot->width = width;
@@ -89,7 +107,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkPresented(
 	const FrameSurfaceId surfaceId, const std::uint64_t surfaceLifetimeEpoch,
 	const std::uint64_t deviceEpoch, const std::uint64_t requestId) noexcept
 {
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto current = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!current.Accepted()) return current;
 	return MarkPresented(surfaceId, surfaceLifetimeEpoch, deviceEpoch,
@@ -104,26 +122,16 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkPresented(
 	if (deviceEpoch == 0 || layoutEpoch == 0 || requestId == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
-	if (deviceEpoch != snapshot->deviceEpoch
-		|| layoutEpoch < snapshot->layoutEpoch
-		|| requestId <= snapshot->lastPresentedRequestId) {
-		return Result(EFramePresentationSurfaceStatus::Stale, snapshot->state);
-	}
-	snapshot->deviceEpoch = deviceEpoch;
-	snapshot->layoutEpoch = layoutEpoch;
-	snapshot->lastPresentedRequestId = requestId;
-	snapshot->state = EFramePresentationSurfaceState::Ready;
-	snapshot->hasLastGoodContent = true;
-	return Result(EFramePresentationSurfaceStatus::Succeeded, snapshot->state);
+	return snapshot->Present(deviceEpoch, layoutEpoch, requestId, std::nullopt);
 }
 
 FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkBackpressure(
 	const FrameSurfaceId surfaceId, const std::uint64_t surfaceLifetimeEpoch) noexcept
 {
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	snapshot->state = EFramePresentationSurfaceState::Backpressured;
@@ -137,7 +145,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkDeviceLost(
 	if (deviceEpoch == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	if (deviceEpoch < snapshot->deviceEpoch) return Result(
@@ -154,7 +162,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkSoftwareOnl
 	if (deviceEpoch == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	if (deviceEpoch < snapshot->deviceEpoch) return Result(
@@ -171,7 +179,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::ReprojectDevice
 	if (deviceEpoch == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	if (deviceEpoch <= snapshot->deviceEpoch) return Result(
@@ -193,26 +201,16 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkGdiFallback
 	if (deviceEpoch == 0 || layoutEpoch == 0 || requestId == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
 		EFramePresentationSurfaceState::Closed);
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
-	if (deviceEpoch != snapshot->deviceEpoch
-		|| layoutEpoch < snapshot->layoutEpoch
-		|| requestId <= snapshot->lastPresentedRequestId) {
-		return Result(EFramePresentationSurfaceStatus::Stale, snapshot->state);
-	}
-	snapshot->layoutEpoch = layoutEpoch;
-	snapshot->lastPresentedRequestId = requestId;
-	snapshot->visible = visible;
-	snapshot->state = EFramePresentationSurfaceState::GdiFallback;
-	snapshot->hasLastGoodContent = true;
-	return Result(EFramePresentationSurfaceStatus::Succeeded, snapshot->state);
+	return snapshot->Present(deviceEpoch, layoutEpoch, requestId, visible);
 }
 
 FramePresentationSurfaceResult FramePresentationSurfaceRegistry::MarkFailed(
 	const FrameSurfaceId surfaceId, const std::uint64_t surfaceLifetimeEpoch) noexcept
 {
-	FramePresentationSurfaceSnapshot* snapshot = nullptr;
+	Surface* snapshot = nullptr;
 	const auto result = FindCurrent(surfaceId, surfaceLifetimeEpoch, snapshot);
 	if (!result.Accepted()) return result;
 	snapshot->state = EFramePresentationSurfaceState::Failed;
@@ -224,7 +222,7 @@ std::optional<FramePresentationSurfaceSnapshot> FramePresentationSurfaceRegistry
 {
 	const auto iterator = m_surfaces.find(surfaceId);
 	if (iterator == m_surfaces.end()) return std::nullopt;
-	return iterator->second;
+	return iterator->second.Snapshot(surfaceId);
 }
 
 FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Result(
@@ -236,7 +234,7 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::Result(
 
 FramePresentationSurfaceResult FramePresentationSurfaceRegistry::FindCurrent(
 	const FrameSurfaceId surfaceId, const std::uint64_t surfaceLifetimeEpoch,
-	FramePresentationSurfaceSnapshot*& snapshot) noexcept
+	Surface*& snapshot) noexcept
 {
 	if (surfaceId == 0 || surfaceLifetimeEpoch == 0) return Result(
 		EFramePresentationSurfaceStatus::Invalid,
@@ -253,12 +251,26 @@ FramePresentationSurfaceResult FramePresentationSurfaceRegistry::FindCurrent(
 	return Result(EFramePresentationSurfaceStatus::Succeeded, snapshot->state);
 }
 
-bool FramePresentationSurfaceRegistry::IsValidSpec(
-	const FramePresentationSurfaceSpec& spec) noexcept
+bool FramePresentationSurfaceSpec::HasIdentity() const noexcept
 {
-	return spec.surfaceId != 0 && spec.surfaceLifetimeEpoch != 0
-		&& spec.deviceEpoch != 0 && spec.layoutEpoch != 0
-		&& spec.width != 0 && spec.height != 0;
+	return surfaceId != 0 && surfaceLifetimeEpoch != 0 && deviceEpoch != 0 && layoutEpoch != 0;
+}
+
+bool FramePresentationSurfaceSpec::IsValid() const noexcept
+{
+	return HasIdentity() && width != 0 && height != 0;
+}
+
+bool FramePresentationSurfaceSpec::IsValidPublication(
+	std::uint64_t displayEpoch, std::uint64_t requestId) const noexcept
+{
+	return IsValid() && displayEpoch != 0 && requestId != 0;
+}
+
+bool FramePresentationSurfaceSpec::SameGeometry(const FramePresentationSurfaceSpec& other) const noexcept
+{
+	return surfaceId == other.surfaceId && surfaceLifetimeEpoch == other.surfaceLifetimeEpoch
+		&& width == other.width && height == other.height;
 }
 
 } // namespace workbench::rendering

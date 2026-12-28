@@ -2,31 +2,27 @@
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "StdAfx.h"
 #include "workbench/tree/SenpTreeProvider.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 namespace workbench::tree {
 namespace {
-bool Id(std::wstring_view id)
-{
-	TreeItem value; value.id = id; value.label = L"id";
-	return TreeViewModel::ValidItem(value);
-}
 TreeItem Item(senp::effect::TreeItem value)
 {
-	TreeItem item;
-	item.id = std::move(value.id); item.label = std::move(value.label); item.description = std::move(value.description);
-	item.tooltip = std::move(value.tooltip); item.icon = std::move(value.icon); item.commandId = std::move(value.commandId);
-	item.arguments = std::move(value.arguments); item.SetContextValue(std::move(value.contextValue));
+	TreeItemCollapsibleState state;
 	switch (value.collapsibleState) {
-	case senp::effect::CollapsibleState::Leaf: item.collapsibleState = TreeItemCollapsibleState::None; break;
-	case senp::effect::CollapsibleState::Collapsed: item.collapsibleState = TreeItemCollapsibleState::Collapsed; break;
-	case senp::effect::CollapsibleState::Expanded: item.collapsibleState = TreeItemCollapsibleState::Expanded; break;
-	default: item.collapsibleState = static_cast<TreeItemCollapsibleState>(255); break;
+	case senp::effect::CollapsibleState::Leaf: state = TreeItemCollapsibleState::None; break;
+	case senp::effect::CollapsibleState::Collapsed: state = TreeItemCollapsibleState::Collapsed; break;
+	case senp::effect::CollapsibleState::Expanded: state = TreeItemCollapsibleState::Expanded; break;
+	default: state = static_cast<TreeItemCollapsibleState>(255); break;
 	}
-	return item;
+	return { std::move(value.id), std::move(value.label), state, std::move(value.description),
+		std::move(value.tooltip), std::move(value.icon), std::move(value.commandId), std::move(value.arguments),
+		std::move(value.contextValue) };
 }
 }
 
@@ -34,24 +30,27 @@ struct SenpTreeProvider::Impl {
 	struct Pending final { TreeLoadRequest request; senp::effect::OperationContext context; Time deadline; };
 private:
 	friend class SenpTreeProvider;
-	SenpTreeProviderOptions options;
+	const SenpTreeProviderOptions options;
 	TreeViewModel model;
 	std::map<std::uint64_t, Pending> pending;
 	std::set<std::wstring, std::less<>> commands;
 	ISenpTreeObserver* observer{};
 	std::int64_t lastRequestGeneration{};
+	enum class Delivery { Idle, Notifying, CloseRequested };
+	Delivery delivery{ Delivery::Idle };
 	bool visible{}, pumping{};
 public:
 	explicit Impl(SenpTreeProviderOptions value) : options(std::move(value))
 	{
-		if (!options.runtime || !Id(options.viewId) || options.scope.ownerGeneration <= 0
-			|| options.scope.workspaceRevision < 0 || options.scope.accountGeneration < 0 || options.commands.size() > 256)
+		if (!options.Runtime() || !TreeViewModel::ValidId(options.ViewId()) || options.Scope().ownerGeneration <= 0
+			|| options.Scope().workspaceRevision < 0 || options.Scope().accountGeneration < 0 || options.Commands().size() > 256)
 			throw std::invalid_argument("Invalid SENP tree provider options.");
-		for (const auto& command : options.commands) if (!Id(command) || !commands.insert(command).second)
-			throw std::invalid_argument("Invalid SENP tree command declaration.");
+		if (!std::ranges::all_of(options.Commands(), [&](const auto& command) {
+			return TreeViewModel::ValidId(command) && commands.insert(command).second;
+		})) throw std::invalid_argument("Invalid SENP tree command declaration.");
 		std::set<std::wstring, std::less<>> actions;
-		if (options.itemActions.size() > 8) throw std::invalid_argument("Too many SENP tree item actions.");
-		for (const auto& action : options.itemActions) {
+		if (options.ItemActions().size() > 8) throw std::invalid_argument("Too many SENP tree item actions.");
+		for (const auto& action : options.ItemActions()) {
 			const auto bounded = [](const std::vector<std::wstring>& values) {
 				return values.size() <= 8 && std::all_of(values.begin(), values.end(), [](const auto& v) { return !v.empty() && v.size() <= 1024; });
 			};
@@ -67,25 +66,44 @@ public:
 		return std::all_of(action.Contains().begin(), action.Contains().end(), [&](const auto& token) { return contextValue.find(token) != std::wstring_view::npos; })
 			&& std::all_of(action.Equals().begin(), action.Equals().end(), [&](const auto& value) { return contextValue == value; });
 	}
-	bool Current() const noexcept { return !model.IsClosed() && options.runtime->IsCurrent(); }
+	bool Current() const noexcept { return !model.IsClosed() && options.Runtime()->IsCurrent(); }
 	bool Scope(const senp::effect::OperationContext& context) const noexcept
 	{
-		return context.ownerGeneration == options.scope.ownerGeneration && context.workspaceRevision == options.scope.workspaceRevision
-			&& context.accountGeneration == options.scope.accountGeneration && context.requestGeneration > 0;
+		return context.ownerGeneration == options.Scope().ownerGeneration && context.workspaceRevision == options.Scope().workspaceRevision
+			&& context.accountGeneration == options.Scope().accountGeneration && context.requestGeneration > 0;
 	}
-	void Changed(std::wstring_view parentId) noexcept { if (observer) observer->TreeChanged(parentId); }
+	void Changed(std::wstring_view parentId) noexcept
+	{
+		if (!observer) return;
+		// A failed native post can revoke the observer and request shutdown.
+		// Finish the borrowed notification before releasing model or runtime state.
+		struct Borrow final {
+			Impl& owner;
+			const bool outermost;
+			explicit Borrow(Impl& provider) noexcept
+				: owner(provider), outermost(provider.delivery == Delivery::Idle) {
+				if (outermost) owner.delivery = Delivery::Notifying;
+			}
+			~Borrow() {
+				if (outermost && std::exchange(owner.delivery, Delivery::Idle) == Delivery::CloseRequested) owner.Close();
+			}
+		} borrow{ *this };
+		observer->TreeChanged(parentId);
+	}
 	void CancelTickets(const std::vector<std::uint64_t>& tickets) noexcept
 	{
 		for (const auto ticket : tickets) if (const auto it = pending.find(ticket); it != pending.end()) {
-			options.runtime->Cancel(it->second.context); pending.erase(it);
+			options.Runtime()->Cancel(it->second.context); pending.erase(it);
 		}
 	}
 	void Close() noexcept
 	{
+		if (model.IsClosed()) return;
+		if (delivery != Delivery::Idle) { delivery = Delivery::CloseRequested; return; }
 		visible = false;
 		// Cancel transport subscribers before freeing their context; the runtime
 		// owns physical cleanup even after this projection's authority is revoked.
-		for (const auto& [ticket, request] : pending) options.runtime->Cancel(request.context);
+		for (const auto& [ticket, request] : pending) options.Runtime()->Cancel(request.context);
 		pending.clear();
 		(void)model.Close();
 		Changed(L"");
@@ -95,20 +113,28 @@ public:
 		if (!Current() || !visible) return TreeResult::Unavailable;
 		auto admission = model.Begin(parentId, kind);
 		if (!admission.request) return admission.result;
-		const auto ticket = admission.request->ticket;
-		// Reserve ownership before Submit can accept any work.
-		auto [it, inserted] = pending.emplace(ticket, Pending{ std::move(*admission.request), {}, now + kLoadLifetime });
-		auto& request = it->second;
-		auto submitted = options.runtime->Submit({ options.viewId, request.request.parentId, request.request.cursor }, now + senp::CSenpRuntimeSession::kMaximumLifetime);
+		const auto ticket = admission.request->Ticket();
+		// Keep the immutable admission until the provider owns a transport
+		// slot. A failed allocation must settle the model's pending load too.
+		auto it = pending.end();
+		auto submitted = platform::foundation::CallbackBoundary::Invoke([&] {
+			auto [entry, inserted] = pending.emplace(ticket, Pending{ *admission.request, {}, now + kLoadLifetime });
+			if (!inserted) return SenpTreeAdmission{};
+			it = entry;
+			return options.Runtime()->Submit({ options.ViewId(), admission.request->ParentId(), admission.request->Cursor() },
+				now + senp::CSenpRuntimeSession::kMaximumLifetime);
+		}, [] { return SenpTreeAdmission{}; });
 		if (submitted.status != senp::AdmissionStatus::Accepted) {
-			(void)model.Fail(request.request, submitted.status == senp::AdmissionStatus::Busy
+			(void)model.Fail(*admission.request, submitted.status == senp::AdmissionStatus::Busy
 				? TreeFailureReason::ProviderBusy : TreeFailureReason::ProviderUnavailable);
-			pending.erase(it); Changed(parentId);
+			if (it != pending.end()) pending.erase(it);
+			Changed(parentId);
 			return submitted.status == senp::AdmissionStatus::Busy ? TreeResult::Busy : TreeResult::Unavailable;
 		}
-		if (!Scope(submitted.Context()) || !Id(submitted.Context().operationId) || submitted.Context().operationId.size() > 96
+		auto& request = it->second;
+		if (!Scope(submitted.Context()) || !TreeViewModel::ValidId(submitted.Context().operationId) || submitted.Context().operationId.size() > 96
 			|| submitted.Context().requestGeneration <= lastRequestGeneration) {
-			options.runtime->Cancel(submitted.Context());
+			options.Runtime()->Cancel(submitted.Context());
 			(void)model.Fail(request.request, TreeFailureReason::InvalidRequestIdentity);
 			pending.erase(it); Changed(parentId); return TreeResult::Invalid;
 		}
@@ -133,7 +159,9 @@ bool SenpTreeProvider::Observe(ISenpTreeObserver& observer) noexcept
 void SenpTreeProvider::Unobserve(ISenpTreeObserver& observer) noexcept { if (m_impl->observer == &observer) m_impl->observer = nullptr; }
 void SenpTreeProvider::SetVisible(bool visible, Time now)
 {
-	if (m_impl->model.IsClosed()) return;
+	// Native panes are parked hidden while the owner is still being prepared.
+	// Reasserting that state is not a request and cannot establish revocation.
+	if (m_impl->model.IsClosed() || (!visible && !m_impl->visible)) return;
 	if (!m_impl->Current()) { Close(); return; }
 	m_impl->visible = visible;
 	if (!visible) { m_impl->CancelTickets(m_impl->model.CancelAll()); m_impl->Changed(L""); }
@@ -146,14 +174,16 @@ void SenpTreeProvider::Pump(Time now)
 	if (!state.Current()) { Close(); return; }
 	for (auto it = state.pending.begin(); it != state.pending.end();) {
 		if (now < it->second.deadline) { ++it; continue; }
-		const auto parent = it->second.request.parentId;
-		(void)state.model.Fail(it->second.request, TreeFailureReason::RequestTimedOut);
-		state.options.runtime->Cancel(it->second.context); it = state.pending.erase(it);
-		state.Changed(parent);
+		auto timedOut = state.pending.extract(it++);
+		const auto& expired = timedOut.mapped();
+		(void)state.model.Fail(expired.request, TreeFailureReason::RequestTimedOut);
+		state.options.Runtime()->Cancel(expired.context);
+		state.Changed(expired.request.ParentId());
+		if (state.model.IsClosed()) return; // Close retired the remaining iterators.
 	}
 	// While the runtime delivers results, demand stays queued in the model; the
 	// owner pumps every subscriber again once delivery returns.
-	if (!state.visible || !state.options.runtime->CanSubmit()) return;
+	if (!state.visible || !state.options.Runtime()->CanSubmit()) return;
 	// One pass admits at most eight visible demands. Failed admissions are terminal,
 	// never put back into an immediate retry loop by paint, timer or other results.
 	struct DispatchGuard final { bool& flag; explicit DispatchGuard(bool& value) : flag(value) { flag = true; } ~DispatchGuard() { flag = false; } } guard(state.pumping);
@@ -173,8 +203,8 @@ TreeResult SenpTreeProvider::LoadNext(std::wstring_view parentId, Time now) { re
 TreeResult SenpTreeProvider::Retry(std::wstring_view parentId, Time now)
 {
 	const auto* node = m_impl->model.Inspect(parentId);
-	if (!node || node->state != TreeChildrenState::Failed) return TreeResult::Invalid;
-	return m_impl->Load(parentId, node->retryKind, now);
+	if (!node || node->State() != TreeChildrenState::Failed) return TreeResult::Invalid;
+	return m_impl->Load(parentId, node->RetryKind(), now);
 }
 void SenpTreeProvider::Refresh(Time now)
 {
@@ -191,22 +221,22 @@ bool SenpTreeProvider::Execute(std::wstring_view id)
 	auto& state = *m_impl;
 	if (!state.Current() || !state.visible) return false;
 	const auto* node = state.model.Inspect(id);
-	if (!node || node->item.commandId.empty() || !state.commands.contains(node->item.commandId) || !state.model.Select(id)) return false;
-	return state.options.runtime->Execute({ node->item.commandId, node->item.arguments });
+	if (!node || node->Item().CommandId().empty() || !state.commands.contains(node->Item().CommandId()) || !state.model.Select(id)) return false;
+	return state.options.Runtime()->Execute({ node->Item().CommandId(), node->Item().Arguments() });
 }
 bool SenpTreeProvider::ExecuteViewCommand(std::wstring_view commandId)
 {
 	auto& state = *m_impl;
 	if (!state.Current() || !state.commands.contains(commandId)) return false;
-	return state.options.runtime->Execute({ std::wstring(commandId), {} });
+	return state.options.Runtime()->Execute({ std::wstring(commandId), {} });
 }
 std::vector<SenpTreeItemAction> SenpTreeProvider::ItemActions(std::wstring_view id) const
 {
 	std::vector<SenpTreeItemAction> result;
 	const auto* node = m_impl->model.Inspect(id);
 	if (!node || id.empty()) return result;
-	for (const auto& action : m_impl->options.itemActions)
-		if (Impl::Matches(action, node->item.ContextValue())) result.push_back(action);
+	for (const auto& action : m_impl->options.ItemActions())
+		if (Impl::Matches(action, node->Item().ContextValue())) result.push_back(action);
 	return result;
 }
 bool SenpTreeProvider::ExecuteItemAction(std::wstring_view id, std::wstring_view commandId)
@@ -215,42 +245,54 @@ bool SenpTreeProvider::ExecuteItemAction(std::wstring_view id, std::wstring_view
 	if (!state.Current() || !state.visible || id.empty()) return false;
 	const auto* node = state.model.Inspect(id);
 	if (!node) return false;
-	const auto action = std::find_if(state.options.itemActions.begin(), state.options.itemActions.end(),
+	const auto action = std::find_if(state.options.ItemActions().begin(), state.options.ItemActions().end(),
 		[&](const auto& value) { return value.CommandId() == commandId; });
-	if (action == state.options.itemActions.end() || !Impl::Matches(*action, node->item.ContextValue())) return false;
+	if (action == state.options.ItemActions().end() || !Impl::Matches(*action, node->Item().ContextValue())) return false;
 	std::wstring itemId(id);
 	if (!state.model.Select(itemId)) return false;
-	return state.options.runtime->Execute({ std::wstring(commandId), { std::move(itemId) } });
+	return state.options.Runtime()->Execute({ std::wstring(commandId), { std::move(itemId) } });
 }
 TreeResult SenpTreeProvider::Apply(const senp::effect::OperationContext& context, senp::effect::PublishTreePage page, Time now)
 {
 	auto& state = *m_impl;
 	Pump(now);
 	const auto it = state.Find(context); if (it == state.pending.end()) return TreeResult::Stale;
-	const auto parent = it->second.request.parentId;
+	// The detached slot keeps the immutable request and its parent alive
+	// while projection or observer delivery can retire the remaining loads.
+	auto completed = state.pending.extract(it);
+	const auto& load = completed.mapped();
 	const auto reject = [&]() {
-		(void)state.model.Fail(it->second.request, TreeFailureReason::InvalidPage);
-		state.options.runtime->Cancel(it->second.context); state.pending.erase(it); state.Changed(parent); return TreeResult::Invalid;
+		(void)state.model.Fail(load.request, TreeFailureReason::InvalidPage);
+		state.options.Runtime()->Cancel(load.context);
+		state.Changed(load.request.ParentId());
+		return TreeResult::Invalid;
 	};
-	if (page.viewId != state.options.viewId || page.revision < 0 || page.items.size() > kMaximumTreePageItems) return reject();
-	TreeChildrenPage native;
-	native.parentId = std::move(page.parentId); native.nextCursor = std::move(page.nextCursor);
-	native.message = std::move(page.message); native.revision = static_cast<std::uint64_t>(page.revision);
+	if (page.viewId != state.options.ViewId() || page.revision < 0 || page.items.size() > kMaximumTreePageItems) return reject();
+	TreePageState pageState;
 	switch (page.status) {
-	case senp::effect::PageStatus::Complete: native.state = TreePageState::Complete; break;
-	case senp::effect::PageStatus::Partial: native.state = TreePageState::Partial; break;
-	case senp::effect::PageStatus::Empty: native.state = TreePageState::Empty; break;
-	case senp::effect::PageStatus::Failed: native.state = TreePageState::Failed; break;
+	case senp::effect::PageStatus::Complete: pageState = TreePageState::Complete; break;
+	case senp::effect::PageStatus::Partial: pageState = TreePageState::Partial; break;
+	case senp::effect::PageStatus::Empty: pageState = TreePageState::Empty; break;
+	case senp::effect::PageStatus::Failed: pageState = TreePageState::Failed; break;
 	default: return reject();
 	}
-	native.items.reserve(page.items.size());
-	for (auto& item : page.items) {
+	for (const auto& item : page.items) {
 		if (!item.commandId.empty() && !state.commands.contains(item.commandId)) return reject();
-		native.items.push_back(Item(std::move(item)));
 	}
-	const auto changed = state.model.Apply(it->second.request, std::move(native));
-	if (changed.result != TreeResult::Applied) state.options.runtime->Cancel(it->second.context);
-	state.pending.erase(it); state.CancelTickets(changed.Cancelled()); state.Changed(parent); Pump(now);
+	const auto changed = platform::foundation::CallbackBoundary::Invoke([&] {
+		std::vector<TreeItem> items;
+		items.reserve(page.items.size());
+		for (auto& item : page.items) items.push_back(Item(std::move(item)));
+		return state.model.Apply(load.request, { std::move(page.parentId), std::move(items),
+			static_cast<std::uint64_t>(page.revision), pageState, std::move(page.nextCursor), std::move(page.message) });
+	}, [&] {
+		(void)state.model.Fail(load.request, TreeFailureReason::LoadFailed);
+		return TreeChange{ TreeResult::Unavailable, {} };
+	});
+	if (changed.result != TreeResult::Applied) state.options.Runtime()->Cancel(load.context);
+	state.CancelTickets(changed.Cancelled());
+	state.Changed(load.request.ParentId());
+	Pump(now);
 	return changed.result;
 }
 TreeResult SenpTreeProvider::Failed(const senp::effect::OperationContext& context, senp::InvocationStatus status, Time now)
@@ -258,10 +300,13 @@ TreeResult SenpTreeProvider::Failed(const senp::effect::OperationContext& contex
 	Pump(now);
 	const auto it = m_impl->Find(context); if (it == m_impl->pending.end()) return TreeResult::Stale;
 	if (status == senp::InvocationStatus::EffectsReady) return TreeResult::Invalid;
-	const auto parent = it->second.request.parentId;
-	(void)m_impl->model.Fail(it->second.request, status == senp::InvocationStatus::TimedOut ? TreeFailureReason::ProviderTimedOut
+	auto failed = m_impl->pending.extract(it);
+	const auto& load = failed.mapped();
+	(void)m_impl->model.Fail(load.request, status == senp::InvocationStatus::TimedOut ? TreeFailureReason::ProviderTimedOut
 		: status == senp::InvocationStatus::Cancelled ? TreeFailureReason::Cancelled : TreeFailureReason::LoadFailed);
-	m_impl->options.runtime->Cancel(it->second.context); m_impl->pending.erase(it); m_impl->Changed(parent); Pump(now);
+	m_impl->options.Runtime()->Cancel(load.context);
+	m_impl->Changed(load.request.ParentId());
+	Pump(now);
 	return TreeResult::Applied;
 }
 void SenpTreeProvider::Close() noexcept { m_impl->Close(); }
@@ -273,6 +318,6 @@ std::optional<SenpTreeProvider::Time> SenpTreeProvider::NextDeadline() const noe
 	return result;
 }
 bool SenpTreeProvider::IsVisible() const noexcept { return m_impl->visible; }
-std::wstring_view SenpTreeProvider::ViewId() const noexcept { return m_impl->options.viewId; }
+std::wstring_view SenpTreeProvider::ViewId() const noexcept { return m_impl->options.ViewId(); }
 
 } // namespace workbench::tree

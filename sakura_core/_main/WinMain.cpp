@@ -21,6 +21,7 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include <Ole2.h>
 #include <locale.h>
 #include "_main/CCommandLine.h"
@@ -89,8 +90,13 @@ int WINAPI wWinMain(
 		::SetSearchPathMode( BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT );
 
 		setlocale( LC_ALL, "Japanese" ); //2007.08.16 kobake 追加
-		::OleInitialize( nullptr );	// 2009.01.07 ryoji 追加
 	}
+	// Both S_OK and S_FALSE take an OLE reference. Keep it until the
+	// process, its windows and command-line state have been destroyed.
+	struct OleSession final {
+		const HRESULT result = ::OleInitialize(nullptr);
+		~OleSession() { if (SUCCEEDED(result)) ::OleUninitialize(); }
+	} ole;
 	
 	//開発情報
 	DEBUG_TRACE(L"-- -- WinMain -- --\n");
@@ -104,20 +110,17 @@ int WINAPI wWinMain(
 	CCommandLine cCommandLine;
 
 	//プロセスの生成とメッセージループ
-	CProcessFactory aFactory;
-	CProcess *process = nullptr;
 	DWORD processExitCode = ERROR_SUCCESS;
-	try{
-		process = aFactory.Create( hInstance, lpCmdLine );
-		MY_TRACETIME( cRunningTimer, L"ProcessObject Created" );
-	}
-	catch(...){
-	}
-	if( nullptr != process ){
-		processExitCode = process->Run();
-		delete process;
-	}
-
-	::OleUninitialize();	// 2009.01.07 ryoji 追加
+	auto process = platform::foundation::CallbackBoundary::Invoke([&] {
+		auto created = CProcessFactory::Create(hInstance, lpCmdLine);
+		MY_TRACETIME(cRunningTimer, L"ProcessObject Created");
+		return created;
+	}, []() noexcept {
+		// Preserve the existing launcher exit-code contract. A cancelled
+		// profile dialog also returns no process, without this diagnostic.
+		::OutputDebugStringW(L"Process creation raised an unexpected exception.\n");
+		return std::unique_ptr<CProcess>{};
+	});
+	if (process) processExitCode = process->Run();
 	return static_cast<int>(processExitCode);
 }

@@ -25,6 +25,7 @@
 */
 #include "StdAfx.h"
 #include "CEditView.h"
+#include "cxx/ResourceHolder.hpp"
 #include "CRuler.h"
 #include "env/DLLSHAREDATA.h"
 #include "window/CEditWnd.h"
@@ -84,7 +85,7 @@ BOOL CEditView::CreateScrollBar()
 
 	/* スクロールバーの作成 */
 	m_hwndHScrollBar = nullptr;
-	if( GetDllShareData().m_Common.m_sWindow.m_bScrollBarHorz && !m_bMiniMap ){	/* 水平スクロールバーを使う */
+	if( ViewSettings().m_sWindow.m_bScrollBarHorz && !m_bMiniMap ){	/* 水平スクロールバーを使う */
 		m_hwndHScrollBar = ::CreateWindowEx(
 			0L,									/* no extended styles */
 			WC_SCROLLBAR,						/* scroll bar control class */
@@ -112,12 +113,11 @@ BOOL CEditView::CreateScrollBar()
 			[this]( int position ){
 				SyncScrollH( ScrollAtH( CLayoutInt( position ) ) );
 			},
-			workbench::controls::OverlayScrollbarSource::ScrollbarControl,
-			workbench::controls::OverlayScrollbarOrientation::Horizontal );
+			workbench::controls::OverlayScrollbarSource::ScrollbarControl );
 	}
 
 	/* サイズボックス */
-	if( GetDllShareData().m_Common.m_sWindow.m_nFUNCKEYWND_Place == 0 ){	/* ファンクションキー表示位置／0:上 1:下 */
+	if( ViewSettings().m_sWindow.m_nFUNCKEYWND_Place == 0 ){	/* ファンクションキー表示位置／0:上 1:下 */
 		::ShowWindow( m_hwndSizeBoxPlaceholder, SW_HIDE );
 		::ShowWindow( m_hwndSizeBox, SW_SHOW );
 	}else{
@@ -153,6 +153,17 @@ void CEditView::DestroyScrollBar()
 	::ShowWindow( m_hwndSizeBoxPlaceholder, SW_HIDE );
 }
 
+// The message carries only a 16-bit thumb position. Keep that value when
+// the control has been detached or the 32-bit query fails.
+static int ThumbPosition(cxx::WindowMessage::Handle bar, int code, int messagePosition)
+{
+	if (!bar || (code != SB_THUMBTRACK && code != SB_THUMBPOSITION)) return messagePosition;
+	SCROLLINFO info{};
+	info.cbSize = sizeof(info);
+	info.fMask = SIF_TRACKPOS;
+	return ::GetScrollInfo(bar, SB_CTL, &info) ? info.nTrackPos : messagePosition;
+}
+
 /*! 垂直スクロールバーメッセージ処理
 
 	@param nScrollCode [in]	スクロール種別 (Windowsから渡されるもの)
@@ -166,36 +177,26 @@ CLayoutInt CEditView::OnVScroll( int nScrollCode, int nPos )
 {
 	CLayoutInt nScrollVal = CLayoutInt(0);
 
-	// nPos 32bit対応
-	if( nScrollCode == SB_THUMBTRACK || nScrollCode == SB_THUMBPOSITION ){
-		if( m_hwndVScrollBar ){
-			HWND hWndScroll = m_hwndVScrollBar;
-			SCROLLINFO info;
-			info.cbSize = sizeof(SCROLLINFO);
-			info.fMask = SIF_TRACKPOS;
-			::GetScrollInfo(hWndScroll, SB_CTL, &info);
-			nPos = info.nTrackPos;
-		}
-	}
+	nPos = ThumbPosition(m_hwndVScrollBar, nScrollCode, nPos);
 
 	switch( nScrollCode ){
 	case SB_LINEDOWN:
 //		for( i = 0; i < 4; ++i ){
 //			ScrollAtV( GetTextArea().GetViewTopLine() + 1 );
 //		}
-		nScrollVal = ScrollAtV( GetTextArea().GetViewTopLine() + GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScrollLineNum );
+		nScrollVal = ScrollAtV( GetTextArea().GetViewTopLine() + ViewSettings().m_sGeneral.m_nRepeatedScrollLineNum );
 		break;
 	case SB_LINEUP:
 //		for( i = 0; i < 4; ++i ){
 //			ScrollAtV( GetTextArea().GetViewTopLine() - 1 );
 //		}
-		nScrollVal = ScrollAtV( GetTextArea().GetViewTopLine() - GetDllShareData().m_Common.m_sGeneral.m_nRepeatedScrollLineNum );
+		nScrollVal = ScrollAtV( GetTextArea().GetViewTopLine() - ViewSettings().m_sGeneral.m_nRepeatedScrollLineNum );
 		break;
 	case SB_PAGEDOWN:
 		nScrollVal = ScrollAtV( GetTextArea().GetBottomLine() );
 		break;
 	case SB_PAGEUP:
-		nScrollVal = ScrollAtV( GetTextArea().GetViewTopLine() - GetTextArea().m_nViewRowNum );
+		nScrollVal = ScrollAtV( GetTextArea().GetViewTopLine() - GetTextArea().VisibleRows() );
 		break;
 	case SB_THUMBPOSITION:
 		nScrollVal = ScrollAtV( CLayoutInt(nPos), FALSE );
@@ -207,7 +208,7 @@ CLayoutInt CEditView::OnVScroll( int nScrollCode, int nPos )
 		nScrollVal = ScrollAtV( CLayoutInt(0) );
 		break;
 	case SB_BOTTOM:
-		nScrollVal = ScrollAtV(( m_pcEditDoc->m_cLayoutMgr.GetLineCount() ) - GetTextArea().m_nViewRowNum );
+		nScrollVal = ScrollAtV(( m_pcEditDoc->m_cLayoutMgr.GetLineCount() ) - GetTextArea().VisibleRows() );
 		break;
 	default:
 		break;
@@ -229,17 +230,7 @@ CLayoutInt CEditView::OnHScroll( int nScrollCode, int nPos )
 	const CLayoutInt nHScrollNum = GetTextMetrics().GetLayoutXDefault(CKetaXInt(4));
 	CLayoutInt nScrollVal = CLayoutInt(0);
 
-	// nPos 32bit対応
-	if( nScrollCode == SB_THUMBTRACK || nScrollCode == SB_THUMBPOSITION ){
-		if( m_hwndHScrollBar ){
-			HWND hWndScroll = m_hwndHScrollBar;
-			SCROLLINFO info;
-			info.cbSize = sizeof(SCROLLINFO);
-			info.fMask = SIF_TRACKPOS;
-			::GetScrollInfo(hWndScroll, SB_CTL, &info);
-			nPos = info.nTrackPos;
-		}
-	}
+	nPos = ThumbPosition(m_hwndHScrollBar, nScrollCode, nPos);
 
 	GetRuler().SetRedrawFlag(); // YAZAKI
 	switch( nScrollCode ){
@@ -250,7 +241,7 @@ CLayoutInt CEditView::OnHScroll( int nScrollCode, int nPos )
 		nScrollVal = ScrollAtH( GetTextArea().GetViewLeftCol() + nHScrollNum );
 		break;
 	case SB_PAGELEFT:
-		nScrollVal = ScrollAtH( GetTextArea().GetViewLeftCol() - GetTextArea().m_nViewColNum );
+		nScrollVal = ScrollAtH( GetTextArea().GetViewLeftCol() - GetTextArea().VisibleColumns() );
 		break;
 	case SB_PAGERIGHT:
 		nScrollVal = ScrollAtH( GetTextArea().GetRightCol() );
@@ -268,7 +259,7 @@ CLayoutInt CEditView::OnHScroll( int nScrollCode, int nPos )
 		break;
 	case SB_RIGHT:
 		//	Aug. 14, 2005 genta 折り返し幅をLayoutMgrから取得するように
-		nScrollVal = ScrollAtH( m_pcEditDoc->m_cLayoutMgr.GetMaxLineKetas() - GetTextArea().m_nViewColNum );
+		nScrollVal = ScrollAtH( m_pcEditDoc->m_cLayoutMgr.GetMaxLineKetas() - GetTextArea().VisibleColumns() );
 		break;
 	default:
 		break;
@@ -276,9 +267,9 @@ CLayoutInt CEditView::OnHScroll( int nScrollCode, int nPos )
 	return nScrollVal;
 }
 
-static void setScrollInfoIfNeeded(HWND hWndScrollBar, int nMax, UINT nPage, int nPos, BOOL bRedraw)
+static void setScrollInfoIfNeeded(cxx::WindowMessage::Handle hWndScrollBar, int nMax, UINT nPage, int nPos, BOOL bRedraw)
 {
-	SCROLLINFO siPrev;
+	SCROLLINFO siPrev{};
 	siPrev.cbSize = sizeof(siPrev);
 	siPrev.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
 	if (!::GetScrollInfo( hWndScrollBar, SB_CTL, &siPrev )) {
@@ -302,7 +293,7 @@ static void setScrollInfoIfNeeded(HWND hWndScrollBar, int nMax, UINT nPage, int 
 		|| siPrev.nPage != nPage
 		|| siPrev.nPos != nPos)
 	{
-		SCROLLINFO si;
+		SCROLLINFO si{};
 		si.cbSize = sizeof( si );
 		si.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
 		si.nMin  = 0;
@@ -346,7 +337,7 @@ void CEditView::AdjustScrollBars( BOOL bRedraw )
 
 		setScrollInfoIfNeeded(m_hwndVScrollBar,
 							  (Int)nAllLines / nVScrollRate - 1,					/* 全行数 */
-							  (Int)GetTextArea().m_nViewRowNum / nVScrollRate,		/* 表示域の行数 */
+							  (Int)GetTextArea().VisibleRows() / nVScrollRate,		/* 表示域の行数 */
 							  (Int)GetTextArea().GetViewTopLine() / nVScrollRate,	/* 表示域の一番上の行(0開始) */
 							  bRedraw
 		);
@@ -356,7 +347,7 @@ void CEditView::AdjustScrollBars( BOOL bRedraw )
 		//	縦スクロールバーがDisableになったときは必ず全体が画面内に収まるように
 		//	スクロールさせる
 		//	2005.11.01 aroka 判定条件誤り修正 (バーが消えてもスクロールしない)
-		bEnable = ( GetTextArea().m_nViewRowNum < nAllLines );
+		bEnable = ( GetTextArea().VisibleRows() < nAllLines );
 		if( bEnable != (::IsWindowEnabled( m_hwndVScrollBar ) != 0) ){
 			::EnableWindow( m_hwndVScrollBar, bEnable? TRUE: FALSE );	// SIF_DISABLENOSCROLL 誤動作時の強制切替
 		}
@@ -369,13 +360,13 @@ void CEditView::AdjustScrollBars( BOOL bRedraw )
 		/* 水平スクロールバー */
 		setScrollInfoIfNeeded(m_hwndHScrollBar,
 							  (Int)GetRightEdgeForScrollBar() - 1,		// 2009.08.28 nasukoji	スクロールバー制御用の右端座標を取得
-							  (Int)GetTextArea().m_nViewColNum,			/* 表示域の桁数 */
+							  (Int)GetTextArea().VisibleColumns(),			/* 表示域の桁数 */
 							  (Int)GetTextArea().GetViewLeftCol(),		/* 表示域の一番左の桁(0開始) */
 							  bRedraw
 		);
 
 		//	2006.1.28 aroka 判定条件誤り修正 (バーが消えてもスクロールしない)
-		bEnable = ( GetTextArea().m_nViewColNum < GetRightEdgeForScrollBar() );
+		bEnable = ( GetTextArea().VisibleColumns() < GetRightEdgeForScrollBar() );
 		if( bEnable != (::IsWindowEnabled( m_hwndHScrollBar ) != 0) ){
 			::EnableWindow( m_hwndHScrollBar, bEnable? TRUE: FALSE );	// SIF_DISABLENOSCROLL 誤動作時の強制切替
 		}
@@ -387,7 +378,7 @@ void CEditView::AdjustScrollBars( BOOL bRedraw )
 	// VS Code の Markdown scroll sync: 表示先頭行が変わったらプレビューを追従させる。
 	// キャレット移動によるスクロール（ミニマップのドラッグを含む）は ScrollAtV を
 	// 通らず、ここが両方の経路が必ず通る合流点になる。
-	GetEditWnd().SyncMarkdownPreviewToEditorScroll( *this );
+	Frame().SyncMarkdownPreviewToEditorScroll( *this );
 	MarkRenderDamage(editor::rendering::EEditViewDamage::Scrollbar);
 
 }
@@ -408,8 +399,8 @@ CLayoutInt CEditView::ScrollAtV( CLayoutInt nPos, BOOL bRedrawScrollBar )
 	if( nPos < 0 ){
 		nPos = CLayoutInt(0);
 	}
-	else if( (m_pcEditDoc->m_cLayoutMgr.GetLineCount() + 2 )- GetTextArea().m_nViewRowNum < nPos ){
-		nPos = ( m_pcEditDoc->m_cLayoutMgr.GetLineCount() + CLayoutInt(2) ) - GetTextArea().m_nViewRowNum;
+	else if( (m_pcEditDoc->m_cLayoutMgr.GetLineCount() + 2 )- GetTextArea().VisibleRows() < nPos ){
+		nPos = ( m_pcEditDoc->m_cLayoutMgr.GetLineCount() + CLayoutInt(2) ) - GetTextArea().VisibleRows();
 		if( nPos < 0 ){
 			nPos = CLayoutInt(0);
 		}
@@ -421,7 +412,7 @@ CLayoutInt CEditView::ScrollAtV( CLayoutInt nPos, BOOL bRedrawScrollBar )
 	nScrollRowNum = GetTextArea().GetViewTopLine() - nPos;
 
 	/* スクロール */
-	if( t_abs( nScrollRowNum ) >= GetTextArea().m_nViewRowNum ){
+	if( t_abs( nScrollRowNum ) >= GetTextArea().VisibleRows() ){
 		GetTextArea().SetViewTopLine( CLayoutInt(nPos) );
 		CMyRect rect = GetTextArea().GetAreaRect();
 		rect.left = 0;
@@ -496,8 +487,8 @@ CLayoutInt CEditView::ScrollAtH( CLayoutInt nPos, BOOL bRedrawScrollBar )
 	//	Aug. 18, 2003 ryoji 変数のミスを修正
 	//	ウィンドウの幅をきわめて狭くしたときに編集領域が行番号から離れてしまうことがあった．
 	//	Aug. 14, 2005 genta 折り返し幅をLayoutMgrから取得するように
-	else if( GetRightEdgeForScrollBar() + GetWrapOverhang() - GetTextArea().m_nViewColNum  < nPos ){
-		nPos = GetRightEdgeForScrollBar() + GetWrapOverhang() - GetTextArea().m_nViewColNum ;
+	else if( GetRightEdgeForScrollBar() + GetWrapOverhang() - GetTextArea().VisibleColumns()  < nPos ){
+		nPos = GetRightEdgeForScrollBar() + GetWrapOverhang() - GetTextArea().VisibleColumns() ;
 		//	May 29, 2004 genta 折り返し幅よりウィンドウ幅が大きいときにWM_HSCROLLが来ると
 		//	nPosが負の値になることがあり，その場合にスクロールバーから編集領域が
 		//	離れてしまう．
@@ -511,7 +502,7 @@ CLayoutInt CEditView::ScrollAtH( CLayoutInt nPos, BOOL bRedrawScrollBar )
 	const CLayoutInt	nScrollColNum = GetTextArea().GetViewLeftCol() - nPos;
 
 	/* スクロール */
-	if( t_abs( nScrollColNum ) >= GetTextArea().m_nViewColNum /*|| abs( nScrollRowNum ) >= GetTextArea().m_nViewRowNum*/ ){
+	if( t_abs( nScrollColNum ) >= GetTextArea().VisibleColumns() /*|| abs( nScrollRowNum ) >= GetTextArea().VisibleRows()*/ ){
 		GetTextArea().SetViewLeftCol( nPos );
 		::InvalidateRect( GetHwnd(), nullptr, FALSE );
 	}else{
@@ -576,8 +567,8 @@ void CEditView::ScrollDraw(CLayoutInt nScrollRowNum, CLayoutInt nScrollColNum, c
 
 	// 背景は画面に対して固定か
 	bool bBackImgFixed = IsBkBitmap() &&
-		((0 != nScrollRowNum && !m_pTypeData->m_backImgScrollY) ||
-		 (0 != nScrollColNum && !m_pTypeData->m_backImgScrollX));
+		((0 != nScrollRowNum && !m_pTypeData->Background().ScrollY()) ||
+		 (0 != nScrollColNum && !m_pTypeData->Background().ScrollX()));
 	if( bBackImgFixed ){
 		CMyRect rcBody = area.GetAreaRect();
 		rcBody.left = 0; // 行番号も移動
@@ -605,7 +596,7 @@ void CEditView::ScrollDraw(CLayoutInt nScrollRowNum, CLayoutInt nScrollColNum, c
 
 		if( 0 < area.GetTopYohaku() &&
 		  IsBkBitmap() &&
-		  ((0 != nScrollRowNum && m_pTypeData->m_backImgScrollY) || (0 != nScrollColNum && m_pTypeData->m_backImgScrollX)) ){
+		  ((0 != nScrollRowNum && m_pTypeData->Background().ScrollY()) || (0 != nScrollColNum && m_pTypeData->Background().ScrollX())) ){
 			// Scrollのときにルーラー余白更新
 			CMyRect rcTopYohaku;
 			if( CTypeSupport(this, COLORIDX_TEXT).GetBackColor() == CTypeSupport(this, COLORIDX_GYOU).GetBackColor() ){
@@ -625,7 +616,7 @@ void CEditView::ScrollDraw(CLayoutInt nScrollRowNum, CLayoutInt nScrollColNum, c
 			}
 			ReleaseDC(hdcSelf);
 		}
-		if( IsBkBitmap() && 0 != nScrollColNum && m_pTypeData->m_backImgScrollX ){
+		if( IsBkBitmap() && 0 != nScrollColNum && m_pTypeData->Background().ScrollX() ){
 			// 行番号背景のために更新
 			CMyRect rcLineNum;
 			area.GenerateLineNumberRect(&rcLineNum);
@@ -659,8 +650,8 @@ void CEditView::ScrollDraw(CLayoutInt nScrollRowNum, CLayoutInt nScrollColNum, c
 void CEditView::MiniMapRedraw(bool bUpdateAll)
 {
 	(void)bUpdateAll;
-	if( this == &GetEditWnd().GetActiveView() && GetEditWnd().GetMiniMap().GetHwnd() ){
-		CEditView& miniMap = GetEditWnd().GetMiniMap();
+	if( this == &Frame().GetActiveView() && Frame().GetMiniMap().GetHwnd() ){
+		CEditView& miniMap = Frame().GetMiniMap();
 		miniMap.RevealMiniMapForScroll();
 		miniMap.MarkRenderDamage(
 			editor::rendering::EEditViewDamage::BaseText
@@ -668,7 +659,7 @@ void CEditView::MiniMapRedraw(bool bUpdateAll)
 		// The document-wide scale means a line-count or viewport change can affect
 		// every row. Painting is still bounded to O(height) GDI calls.
 		::InvalidateRect( miniMap.GetHwnd(), nullptr, FALSE );
-		GetEditWnd().RecordStartupMiniMapImmediateUpdate();
+		Frame().RecordStartupMiniMapImmediateUpdate();
 	}
 }
 
@@ -687,17 +678,13 @@ void CEditView::MiniMapRedraw(bool bUpdateAll)
 */
 void CEditView::SyncScrollV( CLayoutInt line )
 {
-	if( GetDllShareData().m_Common.m_sWindow.m_bSplitterWndVScroll && line != 0 
-		&& GetEditWnd().IsEnablePane(m_nMyIndex^0x01)
+	if( ViewSettings().m_sWindow.m_bSplitterWndVScroll && line != 0
+		&& Frame().IsEnablePane(m_nMyIndex^0x01)
 		&& 0 <= m_nMyIndex
 	){
-		CEditView&	editView = GetEditWnd().GetView(m_nMyIndex^0x01);
-#if 0
-		//	差分を保ったままスクロールする場合
-		editView.ScrollByV( line );
-#else
+		CEditView&	editView = Frame().GetView(m_nMyIndex^0x01);
+		// 同期時はスクロール差分ではなく縦位置そのものを一致させる。
 		editView.ScrollAtV( GetTextArea().GetViewTopLine() );
-#endif
 	}
 }
 
@@ -715,22 +702,22 @@ void CEditView::SyncScrollV( CLayoutInt line )
 */
 void CEditView::SyncScrollH( CLayoutInt col )
 {
-	if( GetDllShareData().m_Common.m_sWindow.m_bSplitterWndHScroll && col != 0
-		&& GetEditWnd().IsEnablePane(m_nMyIndex^0x02)
+	if( ViewSettings().m_sWindow.m_bSplitterWndHScroll && col != 0
+		&& Frame().IsEnablePane(m_nMyIndex^0x02)
 		&& 0 <= m_nMyIndex
 	){
-		CEditView&	cEditView = GetEditWnd().GetView(m_nMyIndex^0x02);
-		HDC			hdc = ::GetDC( cEditView.GetHwnd() );
-		
-#if 0
-		//	差分を保ったままスクロールする場合
-		cEditView.ScrollByH( col );
-#else
-		cEditView.ScrollAtH( GetTextArea().GetViewLeftCol() );
-#endif
+		CEditView&	cEditView = Frame().GetView(m_nMyIndex^0x02);
+		const auto target = cEditView.GetHwnd();
+		cxx::ResourceHolder<&::ReleaseDC> dc{ target };
+		if (target) dc.reset(::GetDC(target));
+
+		// 同期時は差分を保たず、横位置を一致させる。
+		cEditView.ScrollAtH(GetTextArea().GetViewLeftCol());
 		GetRuler().SetRedrawFlag(); //2002.02.25 Add By KK スクロール時ルーラー全体を描きなおす。
-		GetRuler().DispRuler( hdc );
-		::ReleaseDC( GetHwnd(), hdc );
+		if (dc && Frame().IsEnablePane(m_nMyIndex ^ 0x02) &&
+			target == Frame().GetView(m_nMyIndex ^ 0x02).GetHwnd()) {
+			GetRuler().DispRuler(dc.get());
+		}
 	}
 }
 
@@ -740,10 +727,10 @@ void CEditView::SyncScrollH( CLayoutInt col )
 CLayoutInt CEditView::GetWrapOverhang( void ) const
 {
 	CLayoutInt nMargin = GetTextMetrics().GetLayoutXDefault(CKetaXInt(1));	// 折り返し記号
-	if (!m_pTypeData->m_bKinsokuHide) {	// ぶら下げを隠す時はスキップ	2012/11/30 Uchi
-		if( m_pTypeData->m_bKinsokuRet )
+	if (!m_pTypeData->Wrapping().HideHangingText()) {	// ぶら下げを隠す時はスキップ	2012/11/30 Uchi
+		if( m_pTypeData->Wrapping().HangNewline() )
 			nMargin += GetTextMetrics().GetLayoutXDefault(CKetaXInt(1));	// 改行ぶら下げ
-		if( m_pTypeData->m_bKinsokuKuto )
+		if( m_pTypeData->Wrapping().HangPunctuation() )
 			nMargin += GetTextMetrics().GetLayoutXDefault(CKetaXInt(2));	// 句読点ぶら下げ
 	}
 	return CLayoutInt( nMargin );
@@ -810,7 +797,7 @@ CLayoutInt CEditView::GetRightEdgeForScrollBar( void )
 		}
 
 		// フリーカーソルモード かつ キャレット位置がテキストの幅より右側
-		if( GetDllShareData().m_Common.m_sGeneral.m_bIsFreeCursorMode && nRightEdge < GetCaret().GetCaretLayoutPos().GetX2() )
+		if( ViewSettings().m_sGeneral.m_bIsFreeCursorMode && nRightEdge < GetCaret().GetCaretLayoutPos().GetX2() )
 			nRightEdge = GetCaret().GetCaretLayoutPos().GetX2();
 
 		// 右マージン分（3桁）を考慮しつつnWidthを超えないようにする
@@ -827,10 +814,10 @@ void CEditView::UpdateOverlayVScrollBar()
 	if( nullptr == m_hwndVScrollBar ){
 		return;
 	}
-	const auto mode = GetDllShareData().m_Common.m_sWindow.m_bDarkMode
+	const auto mode = ViewSettings().m_sWindow.m_bDarkMode
 		? theme::ThemeMode::Dark : theme::ThemeMode::Light;
 	const auto palette = theme::CThemeService::EffectivePalette( mode );
-	const auto colors = workbench::controls::ResolveOverlayScrollbarColors(palette, palette.canvas);
+	const auto colors = workbench::controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::Canvas));
 	m_cOverlayVScrollBar.SetColors( colors );
 	m_cOverlayVScrollBar.SetDpi( std::max( 1u, ::GetDpiForWindow( GetHwnd() ) ) );
 	// 実体のコントロールは非表示なので、置き場所は明示的に与える。
@@ -847,10 +834,10 @@ void CEditView::UpdateOverlayHScrollBar()
 	if( nullptr == m_hwndHScrollBar ){
 		return;
 	}
-	const auto mode = GetDllShareData().m_Common.m_sWindow.m_bDarkMode
+	const auto mode = ViewSettings().m_sWindow.m_bDarkMode
 		? theme::ThemeMode::Dark : theme::ThemeMode::Light;
 	const auto palette = theme::CThemeService::EffectivePalette( mode );
-	const auto colors = workbench::controls::ResolveOverlayScrollbarColors(palette, palette.canvas);
+	const auto colors = workbench::controls::ResolveOverlayScrollbarColors(palette, palette.Color(theme::ColorRole::Canvas));
 	m_cOverlayHScrollBar.SetColors( colors );
 	m_cOverlayHScrollBar.SetDpi( std::max( 1u, ::GetDpiForWindow( GetHwnd() ) ) );
 	RECT rcBar{};

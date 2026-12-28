@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "TestExtensionPackages.h"
 #include "senp/SenpControlPackageAuthority.h"
 
 #include <memory>
@@ -17,36 +18,27 @@ constexpr std::uint64_t kRevision = 5;
 
 std::wstring Digest(const wchar_t fill = L'a') { return std::wstring(64, fill); }
 
-ExtensionDescriptor Extension(std::wstring id = L"sakura.github-pull-requests",
-	std::wstring digest = Digest())
+ExtensionDescriptor Extension(const std::wstring& id = L"sakura.github-pull-requests",
+	const std::wstring& digest = Digest())
 {
-	ExtensionDescriptor value;
-	value.id = std::move(id);
-	value.archiveSha256 = std::move(digest);
-	value.installed = true;
-	value.enabled = true;
-	value.runtime.schemaVersion = 2;
-	value.runtime.abi = L"sakura:senp/extension@3.0.0";
-	value.runtime.capabilities = { L"workbench.views.tree", L"tools.github.repository.read" };
+	senp::ExtensionDescriptor value({ .id = id, .archiveSha256 = digest,
+		.installed = true, .enabled = true }, {}, {}, {}, {},
+		{ 2, L"sakura:senp/extension@3.0.0", {}, { L"workbench.views.tree", L"tools.github.repository.read" } });
 	return value;
 }
 
 ManagementSnapshot Snapshot(std::vector<ExtensionDescriptor> extensions,
 	const EManagementState state = EManagementState::Ready, const std::uint64_t revision = kRevision)
 {
-	ManagementSnapshot value;
-	value.state = state;
-	value.revision = revision;
-	value.extensions = std::move(extensions);
-	return value;
+	return { state, revision, std::move(extensions) };
 }
 
 TEST(SenpControlPackageAuthority, ApprovesOnlyOwnersDeclaringAKnownToolCapability)
 {
 	auto onlyWorkbench = Extension(L"sakura.markdown");
-	onlyWorkbench.runtime.capabilities = { L"workbench.views.tree", L"workbench.documents.readonly" };
+	senp::test::Revise(onlyWorkbench, { .runtime = senp::RuntimeContribution{ 2, onlyWorkbench.Runtime().Abi(), {}, { L"workbench.views.tree", L"workbench.documents.readonly" } } });
 	auto unknownTool = Extension(L"sakura.other");
-	unknownTool.runtime.capabilities = { L"tools.github.repository.write" };
+	senp::test::Revise(unknownTool, { .runtime = senp::RuntimeContribution{ 2, unknownTool.Runtime().Abi(), {}, { L"tools.github.repository.write" } } });
 
 	CSenpControlPackageAuthority authority;
 	const auto published = authority.Publish(L"profile1",
@@ -69,11 +61,11 @@ TEST(SenpControlPackageAuthority, RefusesAPackageTheRuntimeCouldNotActivate)
 	for (int variant = 0; variant < 4; ++variant) {
 		auto extension = Extension();
 		switch (variant) {
-		case 0: extension.installed = false; break;
-		case 1: extension.enabled = false; break;
-		case 2: extension.runtime.schemaVersion = 1; break;
+		case 0: senp::test::Revise(extension, { .installed = false }); break;
+		case 1: senp::test::Revise(extension, { .enabled = false }); break;
+		case 2: senp::test::Revise(extension, { .runtime = senp::RuntimeContribution{ 1, extension.Runtime().Abi(), {}, extension.Runtime().Capabilities() } }); break;
 		// sakura_senp listed it for another runtime ABI (#299).
-		case 3: extension.runtime.compatible = false; break;
+		case 3: senp::test::Revise(extension, { .runtime = senp::RuntimeContribution{ 2, extension.Runtime().Abi(), {}, extension.Runtime().Capabilities(), false } }); break;
 		}
 		CSenpControlPackageAuthority authority;
 		const auto published = authority.Publish(L"profile1", Snapshot({ extension }));
@@ -88,8 +80,7 @@ TEST(SenpControlPackageAuthority, NeverGrantsAnInvalidListingRow)
 	// A package tool's kind:"invalid" row names a state entry it could not
 	// read; no row action, activation, or tool grant may treat it as enabled.
 	auto invalid = Extension(L"pkg-broken");
-	invalid.invalidCode = L"checksumMismatch";
-	invalid.invalidMessage = L"module/extension.wasm";
+	senp::test::Revise(invalid, { .invalidCode = L"checksumMismatch", .invalidMessage = L"module/extension.wasm" });
 	CSenpControlPackageAuthority authority;
 	const auto published = authority.Publish(L"profile1", Snapshot({ invalid }));
 	EXPECT_EQ(Status::Published, published.Status());
@@ -103,7 +94,7 @@ TEST(SenpControlPackageAuthority, AnEnabledDeveloperPackageGetsExactlyItsDeclare
 	// as any installed extension (VS Code parity). The grant is bound to the
 	// declared capability only: trust class never widens it.
 	auto developer = Extension(L"dev.github-reader", Digest(L'b'));
-	developer.trust = L"developer";
+	senp::test::Revise(developer, { .trust = L"developer" });
 	CSenpControlPackageAuthority authority;
 	const auto published = authority.Publish(L"profile1", Snapshot({ developer }));
 	EXPECT_EQ(Status::Published, published.Status());

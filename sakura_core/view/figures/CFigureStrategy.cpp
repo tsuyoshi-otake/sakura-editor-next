@@ -70,19 +70,21 @@ bool CFigure_Text::IsBlockRenderableCodeUnit(const wchar_t code) noexcept
 		|| (0xff61 <= code && code <= 0xff9f); // Halfwidth Katakana
 }
 
-FigureRenderType CFigure_Text::GetRenderType(SColorStrategyInfo* pInfo)
+FigureRenderType CFigure_Text::GetRenderType(const SColorStrategyInfo* pInfo)
 {
+	const auto* line = pInfo->GetDocLine();
+	const auto* text = line->GetPtr();
 	const int nIdx = pInfo->GetPosInLogic();
 	const int nLength =	CNativeW::GetSizeOfChar(
-						pInfo->m_pLineOfLogic,
-						pInfo->GetDocLine()->GetLengthWithoutEOL(),
+						text,
+						line->GetLengthWithoutEOL(),
 						nIdx
 					);
-	const int fontNo = (nLength == 2 ? WCODE::GetFontNo2(pInfo->m_pLineOfLogic[nIdx], pInfo->m_pLineOfLogic[nIdx+1]):
-			WCODE::GetFontNo(pInfo->m_pLineOfLogic[nIdx]));
+	const int fontNo = (nLength == 2 ? WCODE::GetFontNo2(text[nIdx], text[nIdx+1]):
+			WCODE::GetFontNo(text[nIdx]));
 	FigureRenderType nType = 0;
 	if(nLength == 1){
-		const wchar_t code = pInfo->m_pLineOfLogic[nIdx];
+		const wchar_t code = text[nIdx];
 		// IsBlockRenderableCodeUnit() is the wider of the two block predicates:
 		// it also admits the CJK bracket, dash, and quotation range that sits
 		// between otherwise block-safe Japanese text.
@@ -90,9 +92,9 @@ FigureRenderType CFigure_Text::GetRenderType(SColorStrategyInfo* pInfo)
 			nType = 1;
 		}
 	}
-	if (pInfo->m_collectStartupPaintMetrics && nType == 0) {
+	if (pInfo->CollectStartupPaintMetrics() && nType == 0) {
 		CStartupTrace::AccumulateFirstContentNonBlockText(
-			ClassifyNonBlockText(pInfo->m_pLineOfLogic[nIdx], nLength));
+			ClassifyNonBlockText(text[nIdx], nLength));
 	}
 	return (fontNo << 1) | nType;
 }
@@ -116,20 +118,22 @@ bool CFigure_Text::IsBlockSafeCodeUnit(const wchar_t code) noexcept
 
 int CFigure_Text::FowardChars(SColorStrategyInfo* pInfo)
 {
+	const auto* line = pInfo->GetDocLine();
+	const auto* text = line->GetPtr();
 	int nIdx = pInfo->GetPosInLogic();
 	int nLength =	CNativeW::GetSizeOfChar(	// サロゲートペア対策	2008.10.12 ryoji
-						pInfo->m_pLineOfLogic,
-						pInfo->GetDocLine()->GetLengthWithoutEOL(),
+						text,
+						line->GetLengthWithoutEOL(),
 						nIdx
 					);
-	pInfo->m_nPosInLogic += nLength;
-	if (!pInfo->m_collectStartupPaintMetrics) {
-		return pInfo->m_pcView->GetTextMetrics().CalcTextWidth3(pInfo->m_pLineOfLogic + nIdx, nLength);
+	pInfo->AdvanceInLogic(CLogicInt(nLength));
+	if (!pInfo->CollectStartupPaintMetrics()) {
+		return pInfo->View().GetTextMetrics().CalcTextWidth3(text + nIdx, nLength);
 	}
 	LARGE_INTEGER begin{};
 	::QueryPerformanceCounter(&begin);
-	const int width = pInfo->m_pcView->GetTextMetrics().CalcTextWidth3(
-		pInfo->m_pLineOfLogic + nIdx, nLength);
+	const int width = pInfo->View().GetTextMetrics().CalcTextWidth3(
+		text + nIdx, nLength);
 	LARGE_INTEGER end{};
 	::QueryPerformanceCounter(&end);
 	CStartupTrace::AccumulateFirstContentAdvanceWidth(end.QuadPart - begin.QuadPart, nLength);
@@ -138,57 +142,59 @@ int CFigure_Text::FowardChars(SColorStrategyInfo* pInfo)
 
 bool CFigure_Text::DrawImpBlock(SColorStrategyInfo* pInfo, int nPos, int nLength)
 {
+	const auto* line = pInfo->GetDocLine();
+	const auto* text = line->GetPtr();
 	int nIdx = nPos;
-	bool bTrans = pInfo->m_pcView->IsBkBitmap() && CTypeSupport(pInfo->m_pcView, COLORIDX_TEXT).GetBackColor() == GetBkColor(pInfo->m_gr);
+	bool bTrans = pInfo->View().IsBkBitmap() && CTypeSupport(&pInfo->View(), COLORIDX_TEXT).GetBackColor() == GetBkColor(pInfo->Graphics());
 	int nLengthFirst = CNativeW::GetSizeOfChar(
-						pInfo->m_pLineOfLogic,
-						pInfo->GetDocLine()->GetLengthWithoutEOL(),
+						text,
+						line->GetLengthWithoutEOL(),
 						nPos
 					);
 
 	// 先頭の文字のフォントを採用する。フォント判別は上位で行う必要がある
-	int fontNo = (nLengthFirst == 2 ? WCODE::GetFontNo2(pInfo->m_pLineOfLogic[nIdx], pInfo->m_pLineOfLogic[nIdx+1]):
-			WCODE::GetFontNo(pInfo->m_pLineOfLogic[nIdx]));
-	if (pInfo->m_collectStartupPaintMetrics) {
+	int fontNo = (nLengthFirst == 2 ? WCODE::GetFontNo2(text[nIdx], text[nIdx+1]):
+			WCODE::GetFontNo(text[nIdx]));
+	if (pInfo->CollectStartupPaintMetrics()) {
 		CStartupTrace::AccumulateFirstContentTextBlock(nLength, fontNo != 0);
 	}
 	if( fontNo ){
-		CTypeSupport cCurrentType(pInfo->m_pcView, pInfo->GetCurrentColor());	// 周辺の色（現在の指定色/選択色）
-		CTypeSupport cCurrentType2(pInfo->m_pcView, pInfo->GetCurrentColor2());	// 周辺の色（現在の指定色）
+		CTypeSupport cCurrentType(&pInfo->View(), pInfo->GetCurrentColor());	// 周辺の色（現在の指定色/選択色）
+		CTypeSupport cCurrentType2(&pInfo->View(), pInfo->GetCurrentColor2());	// 周辺の色（現在の指定色）
 		bool blendColor = pInfo->GetCurrentColor() != pInfo->GetCurrentColor2() && cCurrentType.GetTextColor() == cCurrentType.GetBackColor();
-		SFONT sFont;
-		sFont.m_sFontAttr.m_bBoldFont  = (blendColor ? cCurrentType2.IsBoldFont() : cCurrentType.IsBoldFont());
-		sFont.m_sFontAttr.m_bUnderLine = (blendColor ? cCurrentType2.HasUnderLine() : cCurrentType.HasUnderLine());
-		sFont.m_hFont = pInfo->m_pcView->GetFontset().ChooseFontHandle(fontNo, sFont.m_sFontAttr);
-		pInfo->m_gr.PushMyFont(sFont);
+		const SFontAttr attributes{ (blendColor ? cCurrentType2.IsBoldFont() : cCurrentType.IsBoldFont()), (blendColor ? cCurrentType2.HasUnderLine() : cCurrentType.HasUnderLine()) };
+		const auto sFont = pInfo->View().GetFontset().ChooseFont(fontNo, attributes);
+		pInfo->Graphics().PushMyFont(sFont);
 	}
-	int nHeightMargin = pInfo->m_pcView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
-	pInfo->m_pcView->GetTextDrawer().DispText(
-		pInfo->m_gr,
-		pInfo->m_pDispPos,
+	int nHeightMargin = pInfo->View().GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
+	pInfo->View().GetTextDrawer().DispText(
+		pInfo->Graphics(),
+		&pInfo->Position(),
 		nHeightMargin,
-		&pInfo->m_pLineOfLogic[nIdx],
+		&text[nIdx],
 		nLength,
 		bTrans,
-		pInfo->m_collectStartupPaintMetrics
+		pInfo->CollectStartupPaintMetrics()
 	);
 	if( fontNo ){
-		pInfo->m_gr.PopMyFont();
+		pInfo->Graphics().PopMyFont();
 	}
-	// pInfo->m_nPosInLogic += nLength; ここでは進めない
+	// pInfo->AdvanceInLogic(CLogicInt(nLength)); ここでは進めない
 	return true;
 }
 
 bool CFigure_Text::DrawImp(SColorStrategyInfo* pInfo)
 {
+	const auto* line = pInfo->GetDocLine();
+	const auto* text = line->GetPtr();
 	// 1文字前提
 	const int nLength = CNativeW::GetSizeOfChar(	// 行末以外はここでスキャン位置を１字進める
-		pInfo->m_pLineOfLogic,
-		pInfo->GetDocLine()->GetLengthWithoutEOL(),
+		text,
+		line->GetLengthWithoutEOL(),
 		pInfo->GetPosInLogic()
 		);
-	DrawImpBlock(pInfo, pInfo->m_nPosInLogic, nLength);
-	pInfo->m_nPosInLogic += nLength;
+	DrawImpBlock(pInfo, pInfo->GetPosInLogic(), nLength);
+	pInfo->AdvanceInLogic(CLogicInt(nLength));
 	return true;
 }
 
@@ -202,16 +208,15 @@ bool CFigure_Text::DrawImp(SColorStrategyInfo* pInfo)
 bool CFigureSpace::DrawImp(SColorStrategyInfo* pInfo)
 {
 	bool bTrans = DrawImp_StyleSelect(pInfo);
-	DispPos sPos(*pInfo->m_pDispPos);	// 現在位置を覚えておく
-	DispSpace(pInfo->m_gr, pInfo->m_pDispPos,pInfo->m_pcView, bTrans);	// 空白描画
+	DispPos sPos(pInfo->Position());	// 現在位置を覚えておく
+	DispSpace(pInfo->Graphics(), &pInfo->Position(), &pInfo->View(), bTrans);	// 空白描画
 	DrawImp_StylePop(pInfo);
 	DrawImp_DrawUnderline(pInfo, sPos);
 	// 1文字前提
-	pInfo->m_nPosInLogic += CNativeW::GetSizeOfChar(	// 行末以外はここでスキャン位置を１字進める
-		pInfo->m_pLineOfLogic,
-		pInfo->GetDocLine()->GetLengthWithoutEOL(),
-		pInfo->GetPosInLogic()
-		);
+	// 行末以外はここでスキャン位置を１字進める
+	const auto* line = pInfo->GetDocLine();
+	pInfo->AdvanceInLogic(CNativeW::GetSizeOfChar(
+		line->GetPtr(), line->GetLengthWithoutEOL(), pInfo->GetPosInLogic()));
 	return true;
 }
 
@@ -219,15 +224,13 @@ bool CFigureSpace::DrawImp_StyleSelect(SColorStrategyInfo* pInfo)
 {
 	// この DrawImp はここ（基本クラス）でデフォルト動作を実装しているが
 	// 仮想関数なので派生クラス側のオーバーライドで個別に仕様変更可能
-	CEditView* pcView = pInfo->m_pcView;
+	CEditView* pcView = &pInfo->View();
 
 	CTypeSupport cCurrentType(pcView, pInfo->GetCurrentColor());	// 周辺の色（現在の指定色/選択色）
 	CTypeSupport cCurrentType2(pcView, pInfo->GetCurrentColor2());	// 周辺の色（現在の指定色）
 	CTypeSupport cTextType(pcView, COLORIDX_TEXT);				// テキストの指定色
 	CTypeSupport cSpaceType(pcView, GetDispColorIdx());	// 空白の指定色
 	CTypeSupport cCurrentTypeBg(pcView, pInfo->GetCurrentColorBg());
-	CTypeSupport& cCurrentType1 = (cCurrentType.GetBackColor() == cTextType.GetBackColor() ? cCurrentTypeBg: cCurrentType);
-	CTypeSupport& cCurrentType3 = (cCurrentType2.GetBackColor() == cTextType.GetBackColor() ? cCurrentTypeBg: cCurrentType2);
 
 	// 空白記号類は特に明示指定した部分以外はなるべく周辺の指定に合わせるようにしてみた	// 2009.05.30 ryoji
 	// 例えば、下線を指定していない場合、正規表現キーワード内なら正規表現キーワード側の下線指定に従うほうが自然な気がする。
@@ -248,31 +251,31 @@ bool CFigureSpace::DrawImp_StyleSelect(SColorStrategyInfo* pInfo)
 	bool blendColor = pInfo->GetCurrentColor() != pInfo->GetCurrentColor2() && cCurrentType.GetTextColor() == cCurrentType.GetBackColor(); // 選択混合色
 	bool bBold;
 	if( blendColor ){
-		CTypeSupport& cText = cSpaceType.GetTextColor() == cTextType.GetTextColor() ? cCurrentType2 : cSpaceType;
-		CTypeSupport& cBack = cSpaceType.GetBackColor() == cTextType.GetBackColor() ? cCurrentType3 : cSpaceType;
+		const CTypeSupport& cCurrentType3 = (cCurrentType2.GetBackColor() == cTextType.GetBackColor() ? cCurrentTypeBg: cCurrentType2);
+		const CTypeSupport& cText = cSpaceType.GetTextColor() == cTextType.GetTextColor() ? cCurrentType2 : cSpaceType;
+		const CTypeSupport& cBack = cSpaceType.GetBackColor() == cTextType.GetBackColor() ? cCurrentType3 : cSpaceType;
 		crText = pcView->GetTextColorByColorInfo2(cCurrentType.GetColorInfo(), cText.GetColorInfo());
 		crBack = pcView->GetBackColorByColorInfo2(cCurrentType.GetColorInfo(), cBack.GetColorInfo());
 		bBold = cCurrentType2.IsBoldFont();
 	}else{
-		CTypeSupport& cText = cSpaceType.GetTextColor() == cTextType.GetTextColor() ? cCurrentType : cSpaceType;
-		CTypeSupport& cBack = cSpaceType.GetBackColor() == cTextType.GetBackColor() ? cCurrentType1 : cSpaceType;
+		const CTypeSupport& cCurrentType1 = (cCurrentType.GetBackColor() == cTextType.GetBackColor() ? cCurrentTypeBg: cCurrentType);
+		const CTypeSupport& cText = cSpaceType.GetTextColor() == cTextType.GetTextColor() ? cCurrentType : cSpaceType;
+		const CTypeSupport& cBack = cSpaceType.GetBackColor() == cTextType.GetBackColor() ? cCurrentType1 : cSpaceType;
 		crText = cText.GetTextColor();
 		crBack = cBack.GetBackColor();
 		bBold = cCurrentType.IsBoldFont();
 	}
 	crBack = ResolveVisibleWhitespaceBackground(
 		pInfo->GetCurrentColor(), pInfo->GetCurrentColor2(),
-		::GetBkColor(pInfo->m_gr), crBack);
+		::GetBkColor(pInfo->Graphics()), crBack);
 	//cSpaceType.SetGraphicsState_WhileThisObj(pInfo->gr);
 
-	pInfo->m_gr.PushTextForeColor(crText);
-	pInfo->m_gr.PushTextBackColor(crBack);
+	pInfo->Graphics().PushTextForeColor(crText);
+	pInfo->Graphics().PushTextBackColor(crBack);
 	// Figureが下線指定ならこちらで下線を指定。元の色のほうが下線指定なら、DrawImp_DrawUnderlineで下線だけ指定
-	SFONT sFont;
-	sFont.m_sFontAttr.m_bBoldFont = cSpaceType.IsBoldFont() || bBold;
-	sFont.m_sFontAttr.m_bUnderLine = cSpaceType.HasUnderLine();
-	sFont.m_hFont = pInfo->m_pcView->GetFontset().ChooseFontHandle( 0, sFont.m_sFontAttr );
-	pInfo->m_gr.PushMyFont(sFont);
+	const SFontAttr attributes{ cSpaceType.IsBoldFont() || bBold, cSpaceType.HasUnderLine() };
+	const auto sFont = pInfo->View().GetFontset().ChooseFont(0, attributes);
+	pInfo->Graphics().PushMyFont(sFont);
 	bool bTrans = pcView->IsBkBitmap() && cTextType.GetBackColor() == crBack;
 	return bTrans;
 }
@@ -284,11 +287,9 @@ COLORREF CFigureSpace::ResolveVisibleWhitespaceBackground(
 	if (theme::CThemeService::ActiveColorThemePalette() == nullptr) {
 		return fallback;
 	}
-	const auto isFindMatch = [](EColorIndexType color) noexcept {
-		return COLORIDX_SEARCH <= color && color <= COLORIDX_SEARCHTAIL;
-	};
-	if (current != underlying || current == COLORIDX_SELECT || underlying == COLORIDX_SELECT
-		|| isFindMatch(current) || isFindMatch(underlying)) {
+	// A different underlying style already requires the explicit background.
+	if (current != underlying || current == COLORIDX_SELECT
+		|| (COLORIDX_SEARCH <= current && current <= COLORIDX_SEARCHTAIL)) {
 		return fallback;
 	}
 	// SetCurrentColor has already projected TextMate foreground/background tokens
@@ -299,14 +300,14 @@ COLORREF CFigureSpace::ResolveVisibleWhitespaceBackground(
 
 void CFigureSpace::DrawImp_StylePop(SColorStrategyInfo* pInfo)
 {
-	pInfo->m_gr.PopTextForeColor();
-	pInfo->m_gr.PopTextBackColor();
-	pInfo->m_gr.PopMyFont();
+	pInfo->Graphics().PopTextForeColor();
+	pInfo->Graphics().PopTextBackColor();
+	pInfo->Graphics().PopMyFont();
 }
 
 void CFigureSpace::DrawImp_DrawUnderline(SColorStrategyInfo* pInfo, DispPos& sPos)
 {
-	CEditView* pcView = pInfo->m_pcView;
+	CEditView* pcView = &pInfo->View();
 
 	CTypeSupport cCurrentType(pcView, pInfo->GetCurrentColor());	// 周辺の色
 	bool blendColor = pInfo->GetCurrentColor() != pInfo->GetCurrentColor2() && cCurrentType.GetTextColor() == cCurrentType.GetBackColor(); // 選択混合色
@@ -318,22 +319,16 @@ void CFigureSpace::DrawImp_DrawUnderline(SColorStrategyInfo* pInfo, DispPos& sPo
 	{
 		int fontNo = WCODE::GetFontNo(' ');
 		// 下線を周辺の前景色で描画する
-		SFONT sFont;
-		sFont.m_sFontAttr.m_bBoldFont = false;
-		sFont.m_sFontAttr.m_bUnderLine = true;
-		sFont.m_hFont = pInfo->m_pcView->GetFontset().ChooseFontHandle( fontNo, sFont.m_sFontAttr );
-		pInfo->m_gr.PushMyFont(sFont);
+		const SFontAttr attributes{ false, true };
+		const auto sFont = pInfo->View().GetFontset().ChooseFont(fontNo, attributes);
+		pInfo->Graphics().PushMyFont(sFont);
 
-		int nHeightMargin = pInfo->m_pcView->GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
-		CLayoutXInt nColLength = CLayoutXInt(pInfo->m_pDispPos->GetDrawCol() - sPos.GetDrawCol());
+		int nHeightMargin = pInfo->View().GetTextMetrics().GetCharHeightMarginByFontNo(fontNo);
+		CLayoutXInt nColLength = CLayoutXInt(pInfo->Position().GetDrawCol() - sPos.GetDrawCol());
 		int nSpWidth = pcView->GetTextMetrics().CalcTextWidth3(L" ", 1);
 		int nLength = (Int)(nColLength + nSpWidth - 1) / nSpWidth;
-		wchar_t* pszText = new wchar_t[nLength];
-		std::vector<int> vDxArray(nLength);
-		for( int i = 0; i < nLength; i++ ){
-			pszText[i] = L' ';
-			vDxArray[i] = nSpWidth;
-		}
+		const std::wstring spaces(nLength, L' ');
+		const std::vector<int> advances(nLength, nSpWidth);
 		RECT rcClip2;
 		rcClip2.left = sPos.GetDrawPos().x;
 		rcClip2.right = rcClip2.left + (Int)(nColLength); // 前提条件：CLayoutInt == px
@@ -343,16 +338,15 @@ void CFigureSpace::DrawImp_DrawUnderline(SColorStrategyInfo* pInfo, DispPos& sPo
 		rcClip2.top = sPos.GetDrawPos().y;
 		rcClip2.bottom = sPos.GetDrawPos().y + sPos.GetCharHeight();
 		::ExtTextOut(
-			pInfo->m_gr,
+			pInfo->Graphics(),
 			sPos.GetDrawPos().x,
 			sPos.GetDrawPos().y + nHeightMargin,
 			ApiWrap::ExtTextOutOption() & ~(ETO_OPAQUE),
 			&rcClip2,
-			pszText,
+			spaces.data(),
 			nLength,
-			&vDxArray[0]
+			advances.data()
 		);
-		delete []pszText;
-		pInfo->m_gr.PopMyFont();
+		pInfo->Graphics().PopMyFont();
 	}
 }

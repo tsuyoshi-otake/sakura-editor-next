@@ -76,9 +76,10 @@ bool HasBoundedUriEncoding(const platform::uri::Uri& uri) noexcept
 std::wstring ToLowerInvariant(std::wstring_view value)
 {
 	std::wstring result(value);
-	for (auto& character : result) character = character <= 0x7f
-		? (character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character)
-		: static_cast<wchar_t>(std::towlower(character));
+	std::ranges::transform(result, result.begin(), [](wchar_t character) {
+		if (character > 0x7f) return static_cast<wchar_t>(std::towlower(character));
+		return character >= L'A' && character <= L'Z' ? static_cast<wchar_t>(character - L'A' + L'a') : character;
+	});
 	return result;
 }
 
@@ -90,7 +91,7 @@ std::optional<platform::uri::Uri> Canonicalize(const platform::uri::Uri& uri)
 	auto canonical = platform::uri::Uri::FromComponents(
 		ToLowerInvariant(uri.Scheme()), localFileAuthority ? std::wstring{} : uri.Authority(), uri.Path(),
 		uri.Query(), uri.Fragment(), isFile ? true : uri.HasAuthority());
-	return canonical ? std::move(canonical.value) : std::nullopt;
+	return std::move(canonical).ToOptional();
 }
 
 bool IsWorkspaceResourceUri(const platform::uri::Uri& uri) noexcept
@@ -154,10 +155,10 @@ bool IsValidUserDataProfileKind(platform::profiles::UserDataProfileKind kind) no
 
 bool IsUserDataDescriptorShapeValid(const platform::profiles::UserDataProfileDescriptor& descriptor) noexcept
 {
-	if (!platform::profiles::IsOpaqueUserDataProfileId(descriptor.profileId) || descriptor.displayName.empty()
-		|| descriptor.displayName.size() > 1024 || !IsValidUtf16(descriptor.displayName)
-		|| !IsValidUserDataProfileKind(descriptor.kind)) return false;
-	return std::all_of(descriptor.legacyAliases.begin(), descriptor.legacyAliases.end(), [](const std::wstring& alias) {
+	if (!platform::profiles::IsOpaqueUserDataProfileId(descriptor.ProfileId()) || descriptor.DisplayName().empty()
+		|| descriptor.DisplayName().size() > 1024 || !IsValidUtf16(descriptor.DisplayName())
+		|| !IsValidUserDataProfileKind(descriptor.Kind())) return false;
+	return std::all_of(descriptor.LegacyAliases().begin(), descriptor.LegacyAliases().end(), [](const std::wstring& alias) {
 		return !alias.empty() && alias.size() <= 1024 && IsValidUtf16(alias);
 	});
 }
@@ -186,26 +187,16 @@ bool IsUserDataProfileShapeValid(const platform::profiles::UserDataProfileBootst
 	const platform::profiles::ProfileBootstrapSnapshot& controlProfile) noexcept
 {
 	const auto& authority = profile.ControlAuthority();
-	if (!platform::profiles::IsCanonicalProfileAuthorityId(authority.authorityId)
-		|| authority.generation == 0 || authority.authorityId != controlProfile.ProfileId()
-		|| authority.generation != controlProfile.AuthorityGeneration()) return false;
+	if (!platform::profiles::IsCanonicalProfileAuthorityId(authority.AuthorityId())
+		|| authority.Generation() == 0 || authority.AuthorityId() != controlProfile.ProfileId()
+		|| authority.Generation() != controlProfile.AuthorityGeneration()) return false;
 	const auto& descriptor = profile.SelectedProfile();
 	return IsUserDataDescriptorShapeValid(descriptor)
-		&& profile.SelectedProfileId() == descriptor.profileId
+		&& profile.SelectedProfileId() == descriptor.ProfileId()
 		&& IsUserDataResourcesShapeValid(profile.Resources());
 }
 
-WorkbenchBootstrapResult Failed(EWorkbenchBootstrapStatus status)
-{
-	return { status, std::nullopt };
-}
-
 } // namespace
-
-bool WorkbenchBootstrapResult::Resolved() const noexcept
-{
-	return status == EWorkbenchBootstrapStatus::Resolved && context.has_value();
-}
 
 WorkbenchBootstrapContext::WorkbenchBootstrapContext(
 	platform::profiles::ProfileBootstrapSnapshot controlProfile,
@@ -223,85 +214,81 @@ WorkbenchBootstrapContext::WorkbenchBootstrapContext(
 {
 }
 
-WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(WorkbenchBootstrapRequest request)
+WorkbenchBootstrapResult ResolveWorkbenchBootstrapContext(
+	WorkbenchBootstrapRequest request, const WorkbenchLaunchTargets& targets)
 {
-	if (!IsProfileShapeValid(request.controlProfile)) return Failed(EWorkbenchBootstrapStatus::InvalidProfileSnapshot);
+	if (!IsProfileShapeValid(request.controlProfile)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidProfileSnapshot);
 	if (!IsUserDataProfileShapeValid(request.userDataProfile, request.controlProfile)) {
-		return Failed(EWorkbenchBootstrapStatus::InvalidUserDataProfileSnapshot);
+		return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidUserDataProfileSnapshot);
 	}
-	if (!IsBoundedIdentity(request.windowInstanceIdentity)) return Failed(EWorkbenchBootstrapStatus::InvalidWindowInstanceIdentity);
-	if (request.explicitFolderUri && (request.explicitWorkspaceConfigUri || !request.workspaceFolders.empty())) {
-		return Failed(EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
+	if (!IsBoundedIdentity(request.windowInstanceIdentity)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWindowInstanceIdentity);
+	if (targets.explicitFolderUri && (targets.explicitWorkspaceConfigUri || !targets.workspaceFolders.empty())) {
+		return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
 	}
-	if (!request.explicitWorkspaceConfigUri && !request.workspaceFolders.empty()) {
-		return Failed(EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
+	if (!targets.explicitWorkspaceConfigUri && !targets.workspaceFolders.empty()) {
+		return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
 	}
-	if (request.workspaceFolders.size() > kMaximumWorkspaceFolders) return Failed(EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
+	if (targets.workspaceFolders.size() > kMaximumWorkspaceFolders) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
 
 	std::optional<platform::uri::Uri> folder;
-	if (request.explicitFolderUri) {
-		folder = Canonicalize(*request.explicitFolderUri);
-		if (!folder || !IsWorkspaceResourceUri(*folder)) return Failed(EWorkbenchBootstrapStatus::InvalidFolderUri);
+	if (targets.explicitFolderUri) {
+		folder = Canonicalize(*targets.explicitFolderUri);
+		if (!folder || !IsWorkspaceResourceUri(*folder)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidFolderUri);
 	}
 	std::optional<platform::uri::Uri> workspaceConfig;
-	if (request.explicitWorkspaceConfigUri) {
-		workspaceConfig = Canonicalize(*request.explicitWorkspaceConfigUri);
-		if (!workspaceConfig || !IsWorkspaceResourceUri(*workspaceConfig)) return Failed(EWorkbenchBootstrapStatus::InvalidWorkspaceConfigUri);
+	if (targets.explicitWorkspaceConfigUri) {
+		workspaceConfig = Canonicalize(*targets.explicitWorkspaceConfigUri);
+		if (!workspaceConfig || !IsWorkspaceResourceUri(*workspaceConfig)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWorkspaceConfigUri);
 	}
 	std::optional<platform::uri::Uri> initialDocument;
-	if (request.initialDocumentUri) {
-		initialDocument = Canonicalize(*request.initialDocumentUri);
-		if (!initialDocument || !IsGeneralResourceUri(*initialDocument)) return Failed(EWorkbenchBootstrapStatus::InvalidInitialDocumentUri);
+	if (targets.initialDocumentUri) {
+		initialDocument = Canonicalize(*targets.initialDocumentUri);
+		if (!initialDocument || !IsGeneralResourceUri(*initialDocument)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidInitialDocumentUri);
 	}
 	std::optional<platform::uri::Uri> terminalDirectory;
-	if (request.terminalLaunchDirectoryUri) {
-		terminalDirectory = Canonicalize(*request.terminalLaunchDirectoryUri);
-		if (!terminalDirectory || !IsWorkspaceResourceUri(*terminalDirectory)) return Failed(EWorkbenchBootstrapStatus::InvalidTerminalLaunchDirectoryUri);
+	if (targets.terminalLaunchDirectoryUri) {
+		terminalDirectory = Canonicalize(*targets.terminalLaunchDirectoryUri);
+		if (!terminalDirectory || !IsWorkspaceResourceUri(*terminalDirectory)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidTerminalLaunchDirectoryUri);
 	}
 
 	config::WorkspaceContextSnapshot workspace;
-	workspace.generation = 1;
-	workspace.revision = 0;
 	if (folder) {
 		const auto key = platform::uri::UriIdentityService::MakeComparisonKey(*folder);
 		const auto displayName = DeriveFolderDisplayName(*folder);
-		if (!displayName) return Failed(EWorkbenchBootstrapStatus::InvalidFolderDisplayName);
+		if (!displayName) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidFolderDisplayName);
 		const auto identity = MakeIdentity(config::EWorkspaceKind::Folder, request.windowInstanceIdentity, std::nullopt, { key });
-		if (key.empty() || !identity) return Failed(EWorkbenchBootstrapStatus::InvalidFolderUri);
-		workspace.kind = config::EWorkspaceKind::Folder;
-		workspace.folders.push_back({ std::move(*folder), std::move(*displayName) });
-		workspace.workspaceIdentityKey = std::move(*identity);
+		if (key.empty() || !identity) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidFolderUri);
+		workspace = { 1, 0, config::EWorkspaceKind::Folder, std::nullopt,
+			{ { std::move(*folder), *displayName } }, *identity };
 	} else if (workspaceConfig) {
 		std::vector<std::wstring> folderKeys;
-		workspace.folders.reserve(request.workspaceFolders.size());
-		for (const auto& descriptor : request.workspaceFolders) {
+		std::vector<config::WorkspaceFolderDescriptor> folders;
+		folders.reserve(targets.workspaceFolders.size());
+		for (const auto& descriptor : targets.workspaceFolders) {
 			auto canonical = Canonicalize(descriptor.uri);
-			if (!canonical || !IsWorkspaceResourceUri(*canonical)) return Failed(EWorkbenchBootstrapStatus::InvalidFolderUri);
+			if (!canonical || !IsWorkspaceResourceUri(*canonical)) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidFolderUri);
 			if (!IsBoundedFolderDisplayName(descriptor.displayName)) {
-				return Failed(EWorkbenchBootstrapStatus::InvalidFolderDisplayName);
+				return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidFolderDisplayName);
 			}
 			const auto key = platform::uri::UriIdentityService::MakeComparisonKey(*canonical);
 			if (key.empty() || std::find(folderKeys.begin(), folderKeys.end(), key) != folderKeys.end()) {
-				return Failed(EWorkbenchBootstrapStatus::DuplicateWorkspaceFolderIdentity);
+				return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::DuplicateWorkspaceFolderIdentity);
 			}
 			folderKeys.push_back(key);
-			workspace.folders.push_back({ std::move(*canonical), descriptor.displayName });
+			folders.emplace_back(std::move(*canonical), descriptor.displayName);
 		}
 		const auto configKey = platform::uri::UriIdentityService::MakeComparisonKey(*workspaceConfig);
 		const auto identity = MakeIdentity(config::EWorkspaceKind::Workspace, request.windowInstanceIdentity, configKey, folderKeys);
-		if (configKey.empty() || !identity) return Failed(EWorkbenchBootstrapStatus::InvalidWorkspaceConfigUri);
-		workspace.kind = config::EWorkspaceKind::Workspace;
-		workspace.workspaceConfigUri = std::move(*workspaceConfig);
-		workspace.workspaceIdentityKey = std::move(*identity);
+		if (configKey.empty() || !identity) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWorkspaceConfigUri);
+		workspace = { 1, 0, config::EWorkspaceKind::Workspace, std::move(*workspaceConfig),
+			std::move(folders), *identity };
 	} else {
 		const auto identity = MakeIdentity(config::EWorkspaceKind::Empty, request.windowInstanceIdentity, std::nullopt, {});
-		if (!identity) return Failed(EWorkbenchBootstrapStatus::InvalidWindowInstanceIdentity);
-		workspace.kind = config::EWorkspaceKind::Empty;
-		workspace.workspaceIdentityKey = std::move(*identity);
+		if (!identity) return WorkbenchBootstrapResult(EWorkbenchBootstrapStatus::InvalidWindowInstanceIdentity);
+		workspace = { 1, 0, config::EWorkspaceKind::Empty, std::nullopt, {}, *identity };
 	}
 
-	return { EWorkbenchBootstrapStatus::Resolved,
-		WorkbenchBootstrapContext(std::move(request.controlProfile), std::move(request.userDataProfile),
+	return WorkbenchBootstrapResult{ WorkbenchBootstrapContext(std::move(request.controlProfile), std::move(request.userDataProfile),
 			std::move(request.windowInstanceIdentity), std::move(workspace),
 			std::move(initialDocument), std::move(terminalDirectory)) };
 }

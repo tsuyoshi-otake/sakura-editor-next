@@ -12,6 +12,8 @@
 #include "workbench/scm/GitRefModel.h"
 
 #include <algorithm>
+#include <iterator>
+#include <unordered_set>
 #include <utility>
 
 namespace workbench::scm {
@@ -63,7 +65,7 @@ namespace {
 [[nodiscard]] std::wstring ResolveText(const GitCommitCommandContext& context, std::string_view key,
 	std::wstring_view fallback, std::wstring_view argument0 = {}, std::wstring_view argument1 = {})
 {
-	return ResolveText(context.text, key, fallback, argument0, argument1);
+	return ResolveText(context.interaction.text, key, fallback, argument0, argument1);
 }
 
 [[nodiscard]] GitCommitCommandResult Succeeded(std::optional<std::wstring> inputBoxValue = std::nullopt)
@@ -88,8 +90,8 @@ namespace {
 
 void Notify(const GitCommitCommandContext& context, std::wstring_view message)
 {
-	if (context.message) {
-		context.message(message);
+	if (context.interaction.message) {
+		context.interaction.message(message);
 	}
 }
 
@@ -100,26 +102,35 @@ void Notify(const GitCommitCommandContext& context, std::wstring_view message)
 	return std::wstring(separator == std::wstring_view::npos ? path : path.substr(separator + 1));
 }
 
-//! `pathEquals`, which is case-insensitive on Windows and separator-agnostic.
-[[nodiscard]] bool PathEquals(std::wstring_view left, std::wstring_view right) noexcept
+//! Keep upstream's ASCII-only Windows path comparison even for a multi-file
+//! host: slash direction and letter case do not change staged membership.
+[[nodiscard]] wchar_t PathChar(wchar_t ch) noexcept
 {
-	if (left.size() != right.size()) return false;
-	for (std::size_t i = 0; i < left.size(); ++i) {
-		auto a = left[i];
-		auto b = right[i];
-		if (a == L'/') a = L'\\';
-		if (b == L'/') b = L'\\';
-		if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a - L'A' + L'a');
-		if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b - L'A' + L'a');
-		if (a != b) return false;
-	}
-	return true;
+	if (ch == L'/') return L'\\';
+	return ch >= L'A' && ch <= L'Z' ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
 }
 
-[[nodiscard]] bool IsStagedPath(const GitCommitRepositoryState& state, std::wstring_view path)
+void RetainStagedDocuments(const GitCommitRepositoryState& state, std::vector<std::wstring>& documents)
 {
-	return std::any_of(state.stagedPaths.begin(), state.stagedPaths.end(),
-		[path](const std::wstring& staged) { return PathEquals(staged, path); });
+	if (documents.empty()) return;
+	if (documents.size() == 1) {
+		// The native editor hosts one document. Do not index every path for it.
+		const auto& path = documents.front();
+		if (std::ranges::any_of(state.stagedPaths, [&](const auto& staged) {
+			return std::ranges::equal(staged, path, [](wchar_t a, wchar_t b) { return PathChar(a) == PathChar(b); });
+		})) return;
+		documents.clear();
+		return;
+	}
+
+	const auto key = [](std::wstring path) {
+		std::transform(path.begin(), path.end(), path.begin(), PathChar);
+		return path;
+	};
+	std::unordered_set<std::wstring> staged;
+	staged.reserve(state.StagedCount());
+	std::ranges::transform(state.stagedPaths, std::inserter(staged, staged.end()), key);
+	std::erase_if(documents, [&](const auto& document) { return !staged.contains(key(document)); });
 }
 
 [[nodiscard]] bool PathExists(const std::wstring& path)
@@ -138,9 +149,8 @@ void Notify(const GitCommitCommandContext& context, std::wstring_view message)
 [[nodiscard]] std::wstring AbsoluteGitDirectory(const GitCommitCommandContext& context)
 {
 	const auto result = context.run({ L"rev-parse", L"--absolute-git-dir" }, {});
-	if (!result.Succeeded() || result.exitCode != 0) return {};
-	auto directory = DecodeGitOutput(std::string_view(
-		reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size()));
+	if (!result.ExitedWithZero()) return {};
+	auto directory = DecodeGitOutput(result.OutputBytes());
 	while (!directory.empty() && (directory.back() == L'\n' || directory.back() == L'\r')) {
 		directory.pop_back();
 	}
@@ -178,8 +188,8 @@ struct GitInProgressState final {
 	const auto limits = GitPathChunkLimits::ForRepository(context.repositoryRoot);
 	for (const auto& arguments : BuildGitPathChunks(prefix, paths, limits)) {
 		const auto result = context.run(arguments, {});
-		if (!result.Succeeded() || result.exitCode != 0) {
-			auto message = DescribeGitFailure(result, context.text);
+		if (!result.ExitedWithZero()) {
+			auto message = DescribeGitFailure(result, context.interaction.text);
 			Notify(context, message);
 			return Failed(std::move(message));
 		}
@@ -198,7 +208,7 @@ struct GitInProgressState final {
 [[nodiscard]] std::wstring DescribeCommitFailure(
 	const GitCommitCommandContext& context, const GitExecutionResult& result)
 {
-	const auto& stderrText = result.standardError;
+	const auto& stderrText = result.StandardError();
 	const auto contains = [&stderrText](std::string_view needle) {
 		return stderrText.find(needle) != std::string::npos;
 	};
@@ -206,14 +216,14 @@ struct GitInProgressState final {
 		// Upstream maps this to `UnmergedChanges`, whose user-facing handler is the
 		// generic error display; the resolution path it would point at does not
 		// exist here, so git's own sentence is what the user gets.
-		return DescribeGitFailure(result, context.text);
+		return DescribeGitFailure(result, context.interaction.text);
 	}
 	if (contains("Aborting commit due to empty commit message")) {
 		return L"Commit operation was cancelled due to empty commit message.";
 	}
 	const auto configured = [&context](std::wstring_view key) {
 		const auto probe = context.run({ L"config", L"--get-all", std::wstring(key) }, {});
-		return probe.Succeeded() && probe.exitCode == 0 && !probe.standardOutput.empty();
+		return probe.ExitedWithZero() && !probe.StandardOutput().empty();
 	};
 	if (!configured(L"user.name") || !configured(L"user.email")) {
 		// Upstream's `NoUserNameConfigured` / `NoUserEmailConfigured` sentence,
@@ -221,17 +231,17 @@ struct GitInProgressState final {
 		// a button that does nothing is worse than no button.
 		return L"Make sure you configure your \"user.name\" and \"user.email\" in git.";
 	}
-	return DescribeGitFailure(result, context.text);
+	return DescribeGitFailure(result, context.interaction.text);
 }
 
 //! `git rev-list --parents -n 1 HEAD` yields `<commit> <parent>...`.
 [[nodiscard]] std::optional<std::size_t> HeadParentCount(const GitCommitCommandContext& context)
 {
 	const auto result = context.run({ L"rev-list", L"--parents", L"-n", L"1", L"HEAD" }, {});
-	if (!result.Succeeded() || result.exitCode != 0) return std::nullopt;
+	if (!result.ExitedWithZero()) return std::nullopt;
 	std::size_t tokens = 0;
 	bool inToken = false;
-	for (const auto byte : result.standardOutput) {
+	for (const auto byte : result.StandardOutput()) {
 		const bool space = byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n';
 		if (space) {
 			inToken = false;
@@ -266,9 +276,8 @@ struct GitInProgressState final {
 [[nodiscard]] std::optional<std::wstring> HeadCommitMessage(const GitCommitCommandContext& context)
 {
 	const auto result = context.run({ L"log", L"-1", L"--format=%B" }, {});
-	if (!result.Succeeded() || result.exitCode != 0) return std::nullopt;
-	auto text = DecodeGitOutput(std::string_view(
-		reinterpret_cast<const char*>(result.standardOutput.data()), result.standardOutput.size()));
+	if (!result.ExitedWithZero()) return std::nullopt;
+	auto text = DecodeGitOutput(result.OutputBytes());
 	// `%B` emits a trailing newline that is not part of the message.
 	while (!text.empty() && (text.back() == L'\n' || text.back() == L'\r')) {
 		text.pop_back();
@@ -280,13 +289,11 @@ struct GitInProgressState final {
 
 GitCommitInvocation BuildGitCommitInvocation(std::wstring_view message, const GitCommitOptions& options)
 {
-	GitCommitInvocation invocation;
-	auto& args = invocation.arguments;
-	args = { L"commit", L"--quiet" };
+	std::vector<std::wstring> args{ L"commit", L"--quiet" };
+	std::optional<std::string> standardInput;
 
 	if (!message.empty()) {
-		invocation.standardInput = ToUtf8(message);
-		invocation.writesStandardInput = true;
+		standardInput = ToUtf8(message);
 		args.push_back(L"--allow-empty-message");
 		args.push_back(L"--file");
 		args.push_back(L"-");
@@ -301,8 +308,7 @@ GitCommitInvocation BuildGitCommitInvocation(std::wstring_view message, const Gi
 			if (options.amend) {
 				args.push_back(L"--no-edit");
 			} else {
-				invocation.standardInput.clear();
-				invocation.writesStandardInput = true;
+				standardInput.emplace();
 				args.push_back(L"--file");
 				args.push_back(L"-");
 			}
@@ -318,90 +324,82 @@ GitCommitInvocation BuildGitCommitInvocation(std::wstring_view message, const Gi
 	if (options.requireUserConfig) {
 		args.insert(args.begin(), { L"-c", L"user.useConfigOnly=true" });
 	}
-	return invocation;
+	return { std::move(args), std::move(standardInput) };
 }
 
 GitCommitRepositoryState BuildGitCommitRepositoryState(std::wstring_view repositoryRoot,
 	const std::vector<GitStageResource>& resources, std::wstring_view headShortName, bool headHasCommit)
 {
-	GitCommitRepositoryState state;
-	state.headHasCommit = headHasCommit;
-	state.headShortName = headShortName;
+	std::size_t workingTreeCount = 0;
+	std::vector<std::wstring> stagedPaths;
 	bool anyTracked = false;
 	for (const auto& resource : resources) {
-		switch (resource.group) {
+		switch (resource.Group()) {
 		case EGitResourceGroup::Index:
-			++state.stagedCount;
-			state.stagedPaths.push_back(JoinRepositoryPath(repositoryRoot, resource.path));
+			stagedPaths.push_back(JoinRepositoryPath(repositoryRoot, resource.Path()));
 			break;
 		case EGitResourceGroup::WorkingTree:
-			++state.workingTreeCount;
-			if (!resource.untracked) anyTracked = true;
+			++workingTreeCount;
+			if (!resource.IsUntracked()) anyTracked = true;
 			break;
 		case EGitResourceGroup::Merge:
 		case EGitResourceGroup::Untracked:
 			break;
 		}
 	}
-	state.workingTreeAllUntracked = state.workingTreeCount > 0 && !anyTracked;
-	return state;
+	return {
+		.workingTreeCount = workingTreeCount,
+		.workingTreeAllUntracked = workingTreeCount > 0 && !anyTracked,
+		.headHasCommit = headHasCommit,
+		.headShortName = std::wstring(headShortName),
+		.stagedPaths = std::move(stagedPaths),
+	};
 }
 
 GitCommitPrompt BuildUnsavedDocumentsPrompt(const std::vector<std::wstring>& documents,
 	const GitRefTextResolver& text)
 {
-	GitCommitPrompt prompt;
-	prompt.message = documents.size() == 1
+	std::wstring message = documents.size() == 1
 		? ResolveText(text, "GitUnsavedOne", L"The following file has unsaved changes which won't be included in the commit if you proceed: {0}.\n\nWould you like to save it before committing?", BaseName(documents.front()))
 		: ResolveText(text, "GitUnsavedMany", L"There are {0} unsaved files.\n\nWould you like to save them before committing?", std::to_wstring(documents.size()));
-	prompt.choices = {
+	return { std::move(message), {}, {
 		ResolveText(text, "GitSaveAllCommitChanges", L"Save All & Commit Changes"),
-		ResolveText(text, "GitCommitChanges", L"Commit Changes") };
-	return prompt;
+		ResolveText(text, "GitCommitChanges", L"Commit Changes") }, true, true };
 }
 
 GitCommitPrompt BuildNoStagedChangesPrompt(const GitRefTextResolver& text)
 {
-	GitCommitPrompt prompt;
-	prompt.message = ResolveText(text, "GitNoStagedChanges", L"There are no staged changes to commit.\n\nWould you like to stage all your changes and commit them directly?");
-	prompt.choices = { ResolveText(text, "GitYes", L"Yes") };
-	return prompt;
+	std::wstring message = ResolveText(text, "GitNoStagedChanges", L"There are no staged changes to commit.\n\nWould you like to stage all your changes and commit them directly?");
+	return { std::move(message), {}, { ResolveText(text, "GitYes", L"Yes") }, true, true };
 }
 
 GitCommitPrompt BuildNoChangesPrompt(const GitRefTextResolver& text)
 {
-	GitCommitPrompt prompt;
-	prompt.message = ResolveText(text, "GitNoChanges", L"There are no changes to commit.");
-	prompt.choices = { ResolveText(text, "GitCreateEmptyCommit", L"Create Empty Commit") };
-	prompt.warning = false;
-	prompt.modal = false;
-	return prompt;
+	std::wstring message = ResolveText(text, "GitNoChanges", L"There are no changes to commit.");
+	return { std::move(message), {}, { ResolveText(text, "GitCreateEmptyCommit", L"Create Empty Commit") }, false, false };
 }
 
 GitCommitPrompt BuildNoVerifyCommitPrompt(const GitRefTextResolver& text)
 {
-	GitCommitPrompt prompt;
-	prompt.message = ResolveText(text, "GitNoVerifyWarning", L"You are about to commit your changes without verification, this skips pre-commit hooks and can be undesirable.\n\nAre you sure to continue?");
-	prompt.choices = { ResolveText(text, "GitOk", L"OK") };
-	return prompt;
+	std::wstring message = ResolveText(text, "GitNoVerifyWarning", L"You are about to commit your changes without verification, this skips pre-commit hooks and can be undesirable.\n\nAre you sure to continue?");
+	return { std::move(message), {}, { ResolveText(text, "GitOk", L"OK") }, true, true };
 }
 
 GitCommitPrompt BuildUndoMergeCommitPrompt(const GitRefTextResolver& text)
 {
-	GitCommitPrompt prompt;
-	prompt.message = ResolveText(text, "GitUndoMergeWarning", L"The last commit was a merge commit. Are you sure you want to undo it?");
-	prompt.choices = { ResolveText(text, "GitUndoMergeCommit", L"Undo merge commit") };
-	return prompt;
+	std::wstring message = ResolveText(text, "GitUndoMergeWarning", L"The last commit was a merge commit. Are you sure you want to undo it?");
+	return { std::move(message), {}, { ResolveText(text, "GitUndoMergeCommit", L"Undo merge commit") }, true, true };
 }
 
 GitCommitCommandResult RunGitCommit(const GitCommitCommandContext& context,
-	const GitCommitRepositoryState& state, std::wstring_view inputBoxValue, GitCommitOptions options)
+	const GitCommitRepositoryState& state, std::wstring_view inputBoxValue, const GitCommitOptions& options)
 {
 	if (!context.run) {
 		return Failed(ResolveText(context, "GitCommitNoInvoker", L"The commit command has no git invoker."));
 	}
 	const auto& config = context.configuration;
-	options.requireUserConfig = config.requireUserConfig;
+	auto all = options.all;
+	bool empty = options.empty;
 
 	// Upstream's `Repository.commit` never reaches `git commit` during a rebase;
 	// it continues the rebase instead. Read once, before any prompt, so the user
@@ -414,26 +412,24 @@ GitCommitCommandResult RunGitCommit(const GitCommitCommandContext& context,
 		return { EGitCommitCommandStatus::UnsupportedRebaseInProgress, std::move(message), std::nullopt };
 	}
 
-	bool enableSmartCommit = config.enableSmartCommit;
-	const bool noStagedChanges = state.stagedCount == 0;
+	const bool noStagedChanges = state.StagedCount() == 0;
 	const bool noUnstagedChanges = state.workingTreeCount == 0;
 
-	if (!options.empty) {
+	if (!empty) {
+		bool enableSmartCommit = config.enableSmartCommit;
 		if (config.promptToSaveFilesBeforeCommit) {
-			auto documents = context.dirtyDocuments ? context.dirtyDocuments() : std::vector<std::wstring>{};
-			if (config.promptToSaveStagedFilesOnly || state.stagedCount > 0) {
-				std::erase_if(documents, [&state](const std::wstring& document) {
-					return !IsStagedPath(state, document);
-				});
+			auto documents = context.interaction.dirtyDocuments ? context.interaction.dirtyDocuments() : std::vector<std::wstring>{};
+			if (config.promptToSaveStagedFilesOnly || state.StagedCount() > 0) {
+				RetainStagedDocuments(state, documents);
 			}
 			if (!documents.empty()) {
-				if (!context.confirm) {
+				if (!context.interaction.confirm) {
 					return Failed(ResolveText(context, "GitCommitNoConfirmation", L"The commit command has no confirmation presenter."));
 				}
-				const auto pick = context.confirm(BuildUnsavedDocumentsPrompt(documents, context.text));
+				const auto pick = context.interaction.confirm(BuildUnsavedDocumentsPrompt(documents, context.interaction.text));
 				if (!pick) return Cancelled();
 				if (*pick == 0) {
-					if (!context.saveDocuments || !context.saveDocuments()) {
+					if (!context.interaction.saveDocuments || !context.interaction.saveDocuments()) {
 						auto message = ResolveText(context, "GitUnsavedSaveFailed", L"The unsaved files could not be saved before committing.");
 						Notify(context, message);
 						return Failed(std::move(message));
@@ -447,10 +443,8 @@ GitCommitCommandResult RunGitCommit(const GitCommitCommandContext& context,
 					// guarded by `noStagedChanges`. Re-running `git status` here to
 					// reproduce a recomputation with no observable effect would cost
 					// an invocation and prove nothing.
-					std::erase_if(documents, [&state](const std::wstring& document) {
-						return !IsStagedPath(state, document);
-					});
-					if (!documents.empty()) {
+					// A nonempty index already filtered the exact set approved above.
+					if (!noStagedChanges) {
 						auto staged = RunPaths(context, BuildStagePrefix(false), documents);
 						if (!staged.Succeeded()) return staged;
 					}
@@ -461,38 +455,33 @@ GitCommitCommandResult RunGitCommit(const GitCommitCommandContext& context,
 		}
 
 		if (!noUnstagedChanges && noStagedChanges && !enableSmartCommit
-			&& options.all == EGitCommitAll::None && !options.amend) {
+			&& all == EGitCommitAll::None && !options.amend) {
 			if (!config.suggestSmartCommit) return NotApplicable();
-			if (!context.confirm) {
+			if (!context.interaction.confirm) {
 				return Failed(ResolveText(context, "GitCommitNoConfirmation", L"The commit command has no confirmation presenter."));
 			}
-			const auto pick = context.confirm(BuildNoStagedChangesPrompt(context.text));
+			const auto pick = context.interaction.confirm(BuildNoStagedChangesPrompt(context.interaction.text));
 			if (!pick) return Cancelled();
 			enableSmartCommit = true;
 		}
 
-		if (enableSmartCommit && options.all == EGitCommitAll::None) {
-			options.all = noStagedChanges ? EGitCommitAll::All : EGitCommitAll::None;
+		if (enableSmartCommit && all == EGitCommitAll::None) {
+			all = noStagedChanges ? EGitCommitAll::All : EGitCommitAll::None;
 		}
 	}
 
-	options.signCommit = config.enableCommitSigning ? std::optional<bool>(true) : std::nullopt;
-	if (config.alwaysSignOff) options.signoff = true;
-	if (config.useEditorAsCommitInput) {
-		options.useEditor = true;
-		if (config.verboseCommit) options.verbose = true;
-	}
+	const bool useEditor = options.useEditor || config.useEditorAsCommitInput;
 
 	if (((noStagedChanges && noUnstagedChanges)
-			|| (options.all == EGitCommitAll::None && noStagedChanges)
+			|| (all == EGitCommitAll::None && noStagedChanges)
 			|| (noStagedChanges && config.smartCommitChangesTrackedOnly && state.workingTreeAllUntracked))
-		&& !options.amend && !options.empty && !inProgress.merge) {
-		if (!context.confirm) {
+		&& !options.amend && !empty && !inProgress.merge) {
+		if (!context.interaction.confirm) {
 			return Failed(ResolveText(context, "GitCommitNoConfirmation", L"The commit command has no confirmation presenter."));
 		}
-		const auto pick = context.confirm(BuildNoChangesPrompt(context.text));
+		const auto pick = context.interaction.confirm(BuildNoChangesPrompt(context.interaction.text));
 		if (!pick) return NotApplicable();
-		options.empty = true;
+		empty = true;
 	}
 
 	if (options.noVerify) {
@@ -503,10 +492,10 @@ GitCommitCommandResult RunGitCommit(const GitCommitCommandContext& context,
 			return Failed(std::move(message));
 		}
 		if (config.confirmNoVerifyCommit) {
-			if (!context.confirm) {
+			if (!context.interaction.confirm) {
 				return Failed(ResolveText(context, "GitCommitNoConfirmation", L"The commit command has no confirmation presenter."));
 			}
-			const auto pick = context.confirm(BuildNoVerifyCommitPrompt(context.text));
+			const auto pick = context.interaction.confirm(BuildNoVerifyCommitPrompt(context.interaction.text));
 			if (!pick) return Cancelled();
 		}
 	}
@@ -516,37 +505,44 @@ GitCommitCommandResult RunGitCommit(const GitCommitCommandContext& context,
 	// message so `--amend --no-edit` keeps the previous one.
 	std::wstring message(inputBoxValue);
 	if (message.empty() && !config.useEditorAsCommitInput && !(options.amend && state.headHasCommit)) {
-		if (!context.promptForMessage) {
+		if (!context.interaction.promptForMessage) {
 			return Failed(ResolveText(context, "GitCommitNoMessagePrompt", L"The commit command has no commit-message prompt."));
 		}
 		const auto placeholder = state.headShortName.empty()
 			? ResolveText(context, "GitCommitMessage", L"Commit message")
 			: ResolveText(context, "GitCommitMessageOnBranch", L"Message (commit on \"{0}\")", state.headShortName);
-		const auto typed = context.promptForMessage(placeholder,
+		const auto typed = context.interaction.promptForMessage(placeholder,
 			ResolveText(context, "GitCommitMessagePrompt", L"Please provide a commit message"));
 		if (!typed) return Cancelled();
 		message = *typed;
 	}
-	if (message.empty() && !options.amend && !options.useEditor) {
+	if (message.empty() && !options.amend && !useEditor) {
 		return NotApplicable();
 	}
 
-	if (options.all != EGitCommitAll::None
+	if (all != EGitCommitAll::None
 		&& (config.smartCommitChangesTrackedOnly || config.untrackedChangesSeparated)) {
-		options.all = EGitCommitAll::Tracked;
+		all = EGitCommitAll::Tracked;
 	}
 
 	// `Repository.commit`'s staging step. `add([], …)` is `add -A -- .` upstream,
 	// so the whole worktree is staged rather than a listing of known rows; a file
 	// changed since the last refresh is therefore included, exactly as upstream.
-	if (options.all != EGitCommitAll::None) {
-		auto staged = RunPaths(context, BuildStagePrefix(options.all == EGitCommitAll::Tracked), { L"." });
+	if (all != EGitCommitAll::None) {
+		auto staged = RunPaths(context, BuildStagePrefix(all == EGitCommitAll::Tracked), { L"." });
 		if (!staged.Succeeded()) return staged;
 	}
 
-	const auto invocation = BuildGitCommitInvocation(message, options);
-	const auto result = context.run(invocation.arguments, invocation.standardInput);
-	if (!result.Succeeded() || result.exitCode != 0) {
+	const auto invocation = BuildGitCommitInvocation(message, {
+		.all = all, .amend = options.amend, .signoff = options.signoff || config.alwaysSignOff,
+		.empty = empty, .noVerify = options.noVerify,
+		.verbose = options.verbose || (config.useEditorAsCommitInput && config.verboseCommit),
+		.useEditor = useEditor,
+		.signCommit = config.enableCommitSigning ? std::optional<bool>(true) : std::nullopt,
+		.requireUserConfig = config.requireUserConfig,
+	});
+	const auto result = context.run(invocation.arguments, invocation.InputBytes());
+	if (!result.ExitedWithZero()) {
 		auto failure = DescribeCommitFailure(context, result);
 		Notify(context, failure);
 		return Failed(std::move(failure));
@@ -580,32 +576,26 @@ GitCommitCommandResult RunGitUndoCommit(
 	const auto restored = HeadCommitMessage(context);
 
 	if (*parents > 1) {
-		if (!context.confirm) {
+		if (!context.interaction.confirm) {
 			return Failed(L"The undo command has no confirmation presenter.");
 		}
-		const auto pick = context.confirm(BuildUndoMergeCommitPrompt(context.text));
+		const auto pick = context.interaction.confirm(BuildUndoMergeCommitPrompt(context.interaction.text));
 		if (!pick) return Cancelled();
 	}
 
-	if (*parents > 0) {
-		// `repository.reset('HEAD~')` is `reset --soft`, which keeps the undone
-		// commit's content staged. A mixed or hard reset would unstage or destroy
-		// it, which is a materially different operation from undoing the commit.
-		const auto result = context.run({ L"reset", L"--soft", L"HEAD~" }, {});
-		if (!result.Succeeded() || result.exitCode != 0) {
-			auto failure = DescribeGitFailure(result, context.text);
-			Notify(context, failure);
-			return Failed(std::move(failure));
-		}
-	} else {
-		// The first commit has no parent to reset onto, so upstream deletes the ref
-		// and then unstages everything.
-		const auto deleted = context.run({ L"update-ref", L"-d", L"HEAD" }, {});
-		if (!deleted.Succeeded() || deleted.exitCode != 0) {
-			auto failure = DescribeGitFailure(deleted, context.text);
-			Notify(context, failure);
-			return Failed(std::move(failure));
-		}
+	// A soft reset leaves the content staged. The first commit has no parent,
+	// so it instead removes HEAD. In either case a failed ref change is terminal:
+	// it must never fall through to the unborn-branch unstage operation.
+	const bool firstCommit = *parents == 0;
+	const auto headChange = firstCommit
+		? context.run({ L"update-ref", L"-d", L"HEAD" }, {})
+		: context.run({ L"reset", L"--soft", L"HEAD~" }, {});
+	if (!headChange.ExitedWithZero()) {
+		auto failure = DescribeGitFailure(headChange, context.interaction.text);
+		Notify(context, failure);
+		return Failed(std::move(failure));
+	}
+	if (firstCommit) {
 		auto unstaged = RunPaths(context, BuildUnstagePrefix(false), { L"." });
 		if (!unstaged.Succeeded()) return unstaged;
 	}

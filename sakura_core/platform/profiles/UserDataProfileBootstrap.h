@@ -20,16 +20,24 @@
 
 namespace platform::profiles {
 
-struct UserDataProfileBootstrapRequest;
-struct UserDataProfileBootstrapResult;
+class UserDataProfileBootstrapRequest;
+class UserDataProfileBootstrapResult;
 
 //! Pinned identity of the control endpoint that supplied a registry snapshot.
 //! This is intentionally separate from the selected user-data profile identity.
-struct ControlProfileAuthorityIdentity {
-	std::string authorityId;
-	std::uint64_t generation = 0;
+class ControlProfileAuthorityIdentity final {
+public:
+	ControlProfileAuthorityIdentity() : ControlProfileAuthorityIdentity({}, 0) {}
+	ControlProfileAuthorityIdentity(std::string authorityId, std::uint64_t generation)
+		: m_authorityId(std::move(authorityId)), m_generation(generation) {}
 
-	constexpr bool operator==(const ControlProfileAuthorityIdentity&) const = default;
+	[[nodiscard]] const std::string& AuthorityId() const noexcept { return m_authorityId; }
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+	friend bool operator==(const ControlProfileAuthorityIdentity&, const ControlProfileAuthorityIdentity&) = default;
+
+private:
+	std::string m_authorityId;
+	std::uint64_t m_generation;
 };
 
 //! Whether the selected profile uses its own opaque-ID namespace or the explicit
@@ -105,12 +113,33 @@ private:
 //! Pure input. ``controlProfileRoot`` is a normalized absolute Windows
 //! directory already selected by the control authority; this locator neither
 //! reads nor creates it. The named profile root is derived from profileId, not
-//! from UserDataProfileDescriptor::displayName.
-struct UserDataProfileBootstrapRequest {
-	ControlProfileAuthorityIdentity controlAuthority;
-	std::wstring controlProfileRoot;
-	UserDataProfileResolveRequest selection;
-	UserDataProfileResourceRootMode resourceRootMode = UserDataProfileResourceRootMode::ProfileIdNamespace;
+//! from UserDataProfileDescriptor::DisplayName().
+class UserDataProfileBootstrapRequest final {
+public:
+	UserDataProfileBootstrapRequest(ControlProfileAuthorityIdentity controlAuthority,
+		std::wstring controlProfileRoot, UserDataProfileResolveRequest selection = {},
+		UserDataProfileResourceRootMode resourceRootMode = UserDataProfileResourceRootMode::ProfileIdNamespace)
+		: m_controlAuthority(std::move(controlAuthority)), m_controlProfileRoot(std::move(controlProfileRoot)),
+		  m_selection(std::move(selection)), m_resourceRootMode(resourceRootMode) {}
+
+	[[nodiscard]] const ControlProfileAuthorityIdentity& ControlAuthority() const noexcept { return m_controlAuthority; }
+	[[nodiscard]] const std::wstring& ControlProfileRoot() const noexcept { return m_controlProfileRoot; }
+	[[nodiscard]] const UserDataProfileResolveRequest& Selection() const noexcept { return m_selection; }
+	[[nodiscard]] UserDataProfileResourceRootMode ResourceRootMode() const noexcept { return m_resourceRootMode; }
+
+	//! Resolve again with the same pinned identity and selectors. The resolver
+	//! still verifies that the selected descriptor is the Default profile.
+	[[nodiscard]] UserDataProfileBootstrapRequest ForLegacyDefault() &&
+	{
+		return { std::move(m_controlAuthority), std::move(m_controlProfileRoot), std::move(m_selection),
+			UserDataProfileResourceRootMode::LegacyControlRootForDefault };
+	}
+
+private:
+	ControlProfileAuthorityIdentity m_controlAuthority;
+	std::wstring m_controlProfileRoot;
+	UserDataProfileResolveRequest m_selection;
+	UserDataProfileResourceRootMode m_resourceRootMode;
 };
 
 //! Immutable-by-value composition input. The pinned authority stays distinct
@@ -121,7 +150,7 @@ public:
 	[[nodiscard]] std::uint64_t RegistryRevision() const noexcept { return m_registryRevision; }
 	[[nodiscard]] UserDataProfileResolveSource SelectionSource() const noexcept { return m_selectionSource; }
 	[[nodiscard]] const UserDataProfileDescriptor& SelectedProfile() const noexcept { return m_selectedProfile; }
-	[[nodiscard]] const UserDataProfileId& SelectedProfileId() const noexcept { return m_selectedProfile.profileId; }
+	[[nodiscard]] const UserDataProfileId& SelectedProfileId() const noexcept { return m_selectedProfile.ProfileId(); }
 	[[nodiscard]] const UserDataProfileResourceUris& Resources() const noexcept { return m_resources; }
 
 private:
@@ -143,14 +172,32 @@ private:
 		const UserDataProfileRegistrySnapshot& registrySnapshot);
 };
 
-struct UserDataProfileBootstrapResult {
-	UserDataProfileBootstrapStatus status = UserDataProfileBootstrapStatus::InvalidRegistrySnapshot;
-	std::optional<UserDataProfileBootstrapSnapshot> snapshot;
+class UserDataProfileBootstrapResult final {
+public:
+	UserDataProfileBootstrapResult()
+		: UserDataProfileBootstrapResult(UserDataProfileBootstrapStatus::InvalidRegistrySnapshot, std::nullopt) {}
+	UserDataProfileBootstrapResult(UserDataProfileBootstrapStatus status,
+		std::optional<UserDataProfileBootstrapSnapshot> snapshot)
+		: m_status(status), m_snapshot(std::move(snapshot)) {}
+
+	[[nodiscard]] UserDataProfileBootstrapStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] const std::optional<UserDataProfileBootstrapSnapshot>& Snapshot() const noexcept { return m_snapshot; }
 
 	[[nodiscard]] bool Resolved() const noexcept
 	{
-		return status == UserDataProfileBootstrapStatus::Resolved && snapshot.has_value();
+		return m_status == UserDataProfileBootstrapStatus::Resolved && m_snapshot.has_value();
 	}
+	[[nodiscard]] UserDataProfileBootstrapSnapshot TakeSnapshot() &&
+	{
+		auto snapshot = std::move(m_snapshot).value();
+		m_snapshot.reset();
+		m_status = UserDataProfileBootstrapStatus::InvalidRegistrySnapshot;
+		return snapshot;
+	}
+
+private:
+	UserDataProfileBootstrapStatus m_status;
+	std::optional<UserDataProfileBootstrapSnapshot> m_snapshot;
 };
 
 //! Resolves against a frozen registry snapshot. The snapshot is validated again

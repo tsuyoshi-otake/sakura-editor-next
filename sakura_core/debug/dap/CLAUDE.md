@@ -1,55 +1,17 @@
-# Phase 6 Debug Adapter Protocol Guidance
+# Debug Adapter Protocol
 
-## Codec Boundary
-
-`CDapProtocolCodec` owns only bounded incremental DAP framing and strict message
-validation. It has no process, pipe, socket, request table, timeout, breakpoint,
-stack, variable, evaluation, Debug Console, or window responsibility.
-
-- Accept only canonical `Content-Length` framing with CRLF delimiters. Bound
-  headers, bodies, JSON nesting, and completed messages before retaining them.
-- Validate UTF-8 and strict JSON before validating the DAP envelope. Do not
-  accept JSONC comments/trailing commas, duplicate members, unknown framing
-  headers, LF-only delimiters, or incomplete envelopes.
-- A malformed stream enters `Failed` and never scans ahead for a later header.
-  Recovery requires an explicit `Reset` for a new transport stream.
-- Completed messages preceding a later bad frame remain valid. An invalid
-  partial message is never appended.
-- `Stop` discards partial input and disables Feed/Encode until explicit Reset.
-
-## Session Boundary
-
-A DAP session layer must inject and exclusively own one byte transport, assign
-monotonic outgoing sequence numbers, bound and finalize every pending request,
-correlate responses exactly once, and expose server requests/events through
-fault-contained callbacks outside locks. Caller-driven timeout/cancellation is
-preferred over hidden polling/retry loops. Transport/codec failure, Close, and
-Stop must each finalize all pending requests and close the transport once.
-Serialize physical transport sends even when callers are concurrent. Sequence
-exhaustion and saturated advisory-drop accounting are explicit terminal/bounded
-conditions, not wraparound.
-
-An external Stop waits for active callbacks to drain. A callback-originated
-Stop returns a deferred result and is finalized at the safe outer delivery
-boundary. Callbacks borrow the session; destroying it inside one of those
-callbacks is unsupported.
-
-The Debug Console is a view over session evaluate/output events and never owns
-the adapter or transport. Stale session generations cannot append to a newer
-console.
-
-## Verified Checkpoint
-
-`DapProtocolCodec.*` passes 10/10 and `DapSession.*` passes 17/17. The session
-checkpoint proves monotonic client sequence allocation, bounded pending and
-completed request state, exact response correlation, one-response tombstones
-for cancelled/expired requests, server request/event delivery, caller-driven
-cancel/expiry, transport/codec terminal failure, listener fault containment,
-serialized physical sends, sequence exhaustion, callback-draining Stop,
-destructor finalization without borrowed-listener dispatch, and once-only
-transport close through an injected fake transport.
-
-The production adapter process/pipe transport, initialize/launch sequencing,
-server-request replies, breakpoint/stack/variable models, evaluation adapter,
-runtime ownership, and native Debug Console remain incomplete. Do not describe
-the pure session as a launchable debugger.
+- `CDapProtocolCodec` accepts only canonical Content-Length framing with CRLF,
+  strict UTF-8 and JSON, unique members and a valid envelope. Bound headers,
+  bodies, nesting and completed messages. Keep earlier complete frames on error.
+  Never resynchronize. Failure or Stop requires Reset on a new stream.
+- `CDapSession` exclusively owns the injected byte transport. Serialize sends,
+  allocate monotonic sequence numbers and correlate replies once. Bound pending
+  and retained requests, keep cancellation and expiry tombstones, reject sequence
+  exhaustion and saturate drop counts. Let the caller drive timeouts.
+- On transport or codec failure, Close or Stop, finalize every request and close
+  once. Dispatch server requests and events outside locks. Isolate listener faults.
+  External Stop drains callbacks. Finalize callback-originated Stop on return
+  from delivery. Never destroy the session from a borrowed callback.
+- Exercise `DapProtocolCodec.*` and `DapSession.*` with fragmented input, a bad
+  trailing frame, concurrent sends and listener teardown. Test the real adapter
+  separately under the [runtime rules](../CLAUDE.md).

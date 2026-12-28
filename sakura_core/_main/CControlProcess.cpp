@@ -16,9 +16,12 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 #include "CControlProcess.h"
 #include "CControlTray.h"
 #include "env/DLLSHAREDATA.h"
+#include <bit>
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "CCommandLine.h"
 #include "env/CShareData_IO.h"
 #include "debug/CRunningTimer.h"
@@ -182,11 +185,16 @@ bool CControlProcess::InitializeProcess()
 	// the mapping after the CP mutex is released. Attaching to it would leave the
 	// control-only type settings uncreated and LoadShareData would dereference
 	// them (#423). End with a typed outcome the launcher can retry instead.
-	if( !GetShareData().CreatedSharedMemory() ){
+	auto& owner = GetShareData();
+	if( !owner.CreatedSharedMemory() ){
 		m_startupExitCode = static_cast<DWORD>(EControlProcessStartupExitCode::ControlSharedDataStillInUse);
 		if (!m_launcherOwnsStartupError) {
 			TopErrorMessage(nullptr, L"%ls", StartupFailureMessage(m_startupExitCode).data());
 		}
+		return false;
+	}
+	auto* const mapping = owner.GetDllShareDataPtr();
+	if (!mapping) {
 		return false;
 	}
 	CStartupTrace::Mark(CStartupTrace::Event::ControlSharedDataReady);
@@ -210,27 +218,29 @@ bool CControlProcess::InitializeProcess()
 		return false;
 	}
 	/* ダークモード設定を反映する */
-	ApplyDarkModeSetting(GetDllShareData().m_Common.m_sWindow.m_bDarkMode);
+	ApplyDarkModeSetting(mapping->CommonSettings().m_sWindow.m_bDarkMode);
 
 	/* 言語を選択する */
-	CSelectLang::ChangeLang( GetDllShareData().m_Common.m_sWindow.m_szLanguageDll );
+	CSelectLang::ChangeLang( mapping->CommonSettings().m_sWindow.m_szLanguageDll );
 	RefreshString();
 
 	MY_TRACETIME( cRunningTimer, L"Before new CControlTray" );
 
 	/* タスクトレイにアイコン作成 */
-	m_pcTray = new CControlTray();
+	m_pcTray = std::make_unique<CControlTray>(owner);
 
 	MY_TRACETIME( cRunningTimer, L"After new CControlTray" );
 
-	HWND hwnd = m_pcTray->Create( GetProcessInstance() );
+	auto hwnd = m_pcTray->Create( GetProcessInstance() );
 	if( !hwnd ){
 		ErrorBeep();
 		if (!m_launcherOwnsStartupError) TopErrorMessage( nullptr, LS(STR_ERR_CTRLMTX3) );
 		return false;
 	}
 	SetMainWindow(hwnd);
-	GetDllShareData().m_sHandles.m_hwndTray = hwnd;
+	// Only the control process publishes the tray, after successful creation.
+	legacy::shareddata::OpenSharedDataCapabilities(*mapping).WindowEndpointWriter()
+		.SetTrayWindow(std::bit_cast<std::uintptr_t>(hwnd));
 	CStartupTrace::Mark(CStartupTrace::Event::ControlTrayCreated);
 
 	// 初期化完了イベントをシグナル状態にする。ランチャー所有イベントが
@@ -279,7 +289,9 @@ bool CControlProcess::MainLoop()
 void CControlProcess::OnExitProcess()
 {
 	StopControlPlatform();
-	GetDllShareData().m_sHandles.m_hwndTray = nullptr;
+	if (auto* const mapping = GetShareData().GetDllShareDataPtr()) {
+		legacy::shareddata::OpenSharedDataCapabilities(*mapping).WindowEndpointWriter().SetTrayWindow(0);
+	}
 	RunPendingUpdateInstaller();
 }
 
@@ -298,7 +310,7 @@ void CControlProcess::OnExitProcess()
 */
 void CControlProcess::RunPendingUpdateInstaller() noexcept
 {
-	try {
+	if (!platform::foundation::CallbackBoundary::Try([] {
 		auto root = update::UpdateStagingStore::DefaultRoot();
 		if (root.empty()) return;
 
@@ -310,8 +322,7 @@ void CControlProcess::RunPendingUpdateInstaller() noexcept
 			// next session reports. There is no UI left to show it in here.
 			::OutputDebugStringW(L"The staged update installer could not be started.\n");
 		}
-	}
-	catch (...) {
+	})) {
 		::OutputDebugStringW(L"Running the staged update installer raised an unexpected exception.\n");
 	}
 }
@@ -321,7 +332,7 @@ CControlProcess::~CControlProcess()
 	// InitializeProcess failures do not reach OnExitProcess. Keep destruction as
 	// the idempotent rollback owner for every partial startup branch.
 	StopControlPlatform();
-	delete m_pcTray;
+	m_pcTray.reset();
 
 	if( m_hMutexCP ){
 		::ReleaseMutex( m_hMutexCP );
@@ -340,17 +351,17 @@ DWORD CControlProcess::StartupExitCodeFor(
 	using platform::controlipc::EControlPlatformRuntimeResultCode;
 	using platform::storage::EStorageAuthorityOpenStatus;
 	using ExitCode = EControlProcessStartupExitCode;
-	if (result.code == EControlPlatformRuntimeResultCode::AuthorityFailed) {
+	if (result.Code() == EControlPlatformRuntimeResultCode::AuthorityFailed) {
 		return static_cast<DWORD>(ExitCode::ControlPlatformAuthorityFailed);
 	}
-	if (result.code == EControlPlatformRuntimeResultCode::StorageCreateFailed) {
+	if (result.Code() == EControlPlatformRuntimeResultCode::StorageCreateFailed) {
 		return static_cast<DWORD>(ExitCode::ControlPlatformStorageCreateFailed);
 	}
-	if (result.code != EControlPlatformRuntimeResultCode::StorageOpenFailed
-		|| !result.storageOpenResult) {
+	if (result.Code() != EControlPlatformRuntimeResultCode::StorageOpenFailed
+		|| !result.StorageOpenResult()) {
 		return static_cast<DWORD>(ExitCode::ControlPlatformFailed);
 	}
-	switch (result.storageOpenResult->status) {
+	switch (result.StorageOpenResult()->Status()) {
 	case EStorageAuthorityOpenStatus::WriterBusy:
 		return static_cast<DWORD>(ExitCode::ControlPlatformStorageWriterBusy);
 	case EStorageAuthorityOpenStatus::IoError:
@@ -425,62 +436,51 @@ DWORD CControlProcess::StartupFailureExitCode() const noexcept
 bool CControlProcess::StartControlPlatform()
 {
 	using namespace platform::controlipc;
-	try {
+	const auto failed = [this](DWORD exitCode) {
+		m_startupExitCode = exitCode;
+		if (!m_launcherOwnsStartupError) {
+			TopErrorMessage(nullptr, L"%ls", StartupFailureMessage(m_startupExitCode).data());
+		}
+		return false;
+	};
+	constexpr auto platformFailed = static_cast<DWORD>(EControlProcessStartupExitCode::ControlPlatformFailed);
+	return platform::foundation::CallbackBoundary::Invoke([&] {
 		if (m_controlPlatformRuntime) {
 			return m_controlPlatformRuntime->State() == EControlPlatformRuntimeState::Running;
 		}
 
 		const auto profileDirectory = TryGetResolvedProfileDirectory();
-		if (!profileDirectory) {
-			m_startupExitCode = static_cast<DWORD>(EControlProcessStartupExitCode::ControlPlatformFailed);
-			if (!m_launcherOwnsStartupError) {
-				TopErrorMessage(nullptr, L"%ls", StartupFailureMessage(m_startupExitCode).data());
-			}
-			return false;
-		}
-		ControlPlatformRuntimeOptions options;
-		options.profileDirectory = *profileDirectory;
-		// Each editor window retains one authenticated SENP connection for its
-		// whole lifetime, so the shared session budget must exceed the number
-		// of simultaneously open editor windows.
-		options.pipeOptions.maximumSessions = 16;
-		options.storageDirectory = platform::profiles::BuildProfilePlatformMetadataDirectory(*profileDirectory);
-		options.legacyProfileAlias = GetProfileName();
+		if (!profileDirectory) return failed(platformFailed);
+		// Each editor retains an authenticated SENP connection for its lifetime.
+		// Keep the shared session budget above the number of open windows.
+		ControlPlatformRuntimeOptions options{ *profileDirectory,
+			platform::profiles::BuildProfilePlatformMetadataDirectory(*profileDirectory), GetProfileName(),
+			ControlIpcNamedPipeOptions{ {}, 16 } };
 
 		auto runtime = std::make_unique<CControlPlatformRuntime>(std::move(options));
 		const auto result = runtime->Start();
-		if (result.code != EControlPlatformRuntimeResultCode::Running &&
-			result.code != EControlPlatformRuntimeResultCode::AlreadyRunning) {
-			m_startupExitCode = StartupExitCodeFor(result);
-			if (!m_launcherOwnsStartupError) {
-				TopErrorMessage(nullptr, L"%ls", StartupFailureMessage(m_startupExitCode).data());
-			}
-			return false;
+		if (result.Code() != EControlPlatformRuntimeResultCode::Running &&
+			result.Code() != EControlPlatformRuntimeResultCode::AlreadyRunning) {
+			return failed(StartupExitCodeFor(result));
 		}
 
 		m_controlPlatformRuntime = std::move(runtime);
 		return true;
-	}
-	catch (...) {
-		m_startupExitCode = static_cast<DWORD>(EControlProcessStartupExitCode::ControlPlatformFailed);
-		if (!m_launcherOwnsStartupError) {
-			TopErrorMessage(nullptr, L"%ls", StartupFailureMessage(m_startupExitCode).data());
-		}
-		return false;
-	}
+	}, [&] { return failed(platformFailed); });
 }
 
 void CControlProcess::StopControlPlatform() noexcept
 {
-	if (!m_controlPlatformRuntime) return;
-	try {
-		const auto result = m_controlPlatformRuntime->Stop();
-		if (result.state != platform::controlipc::EControlPlatformRuntimeState::Stopped) {
+	// Relinquish the member before Stop can re-enter process cleanup. The
+	// local owner survives both the diagnostic and the shutdown boundary.
+	auto runtime = std::move(m_controlPlatformRuntime);
+	if (!runtime) return;
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		const auto result = runtime->Stop();
+		if (result.State() != platform::controlipc::EControlPlatformRuntimeState::Stopped) {
 			::OutputDebugStringW(L"Control platform runtime did not reach Stopped during process shutdown.\n");
 		}
-	}
-	catch (...) {
+	})) {
 		::OutputDebugStringW(L"Control platform runtime shutdown raised an unexpected exception.\n");
 	}
-	m_controlPlatformRuntime.reset();
 }

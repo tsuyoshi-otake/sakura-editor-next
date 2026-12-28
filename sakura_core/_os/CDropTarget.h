@@ -19,41 +19,22 @@
 #pragma once
 
 #include <Unknwn.h>
-#include "util/design_template.h"
+#include <vector>
+#include "cxx/TComImpl.hpp"
+#include "cxx/WindowMessage.hpp"
 #include "util/os.h"
 
 class CDropTarget;
-class CYbInterfaceBase;
 class CEditWnd;	// 2008.06.20 ryoji
 class CEditView;// 2002/2/3 aroka ヘッダー軽量化
 
 /*-----------------------------------------------------------------------
 クラスの宣言
 -----------------------------------------------------------------------*/
-class COleLibrary
-{
-	using Me = COleLibrary;
-
-	friend class CYbInterfaceBase;
-private:
-//	DWORD m_dwCount;	// 2009.01.08 ryoji m_dwCount削除
-	COleLibrary();
-public:
-	COleLibrary(const Me&) = delete;
-	Me& operator = (const Me&) = delete;
-	COleLibrary(Me&&) noexcept = delete;
-	Me& operator = (Me&&) noexcept = delete;
-	~COleLibrary();
-private:
-	void Initialize();
-	void UnInitialize();
-};
-
 class CYbInterfaceBase
 {
 	using Me = CYbInterfaceBase;
 
-	static COleLibrary m_olelib;
 protected:
 	CYbInterfaceBase();
 	CYbInterfaceBase(const Me&) = delete;
@@ -70,13 +51,14 @@ class CYbInterfaceImpl : public BASEINTERFACE, public CYbInterfaceBase
 private:
 	static REFIID m_owniid;
 public:
-	CYbInterfaceImpl(){AddRef();}
-	STDMETHOD( QueryInterface )( REFIID riid, void** ppvObj )
-	{return QueryInterfaceImpl( this, m_owniid, riid, ppvObj );}
-	STDMETHOD_( ULONG, AddRef )( void )
-	{return 1;}
-	STDMETHOD_( ULONG, Release )( void )
-	{return 0;}
+	// The view or synchronous drag operation owns this object. COM calls
+	// borrow it; only the separately returned enumerator owns its references.
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObj) override
+	{
+		return QueryInterfaceImpl(this, m_owniid, riid, ppvObj);
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+	ULONG STDMETHODCALLTYPE Release() override { return 0; }
 };
 
 class CDropTarget : public CYbInterfaceImpl<IDropTarget>
@@ -87,8 +69,8 @@ public:
 	/*
 	||  Constructors
 	*/
-	CDropTarget( CEditWnd* );	// 2008.06.20 ryoji
-	CDropTarget( CEditView* );
+	explicit CDropTarget( CEditWnd* );	// 2008.06.20 ryoji
+	explicit CDropTarget( CEditView* );
 	CDropTarget(const Me&) = delete;
 	Me& operator = (const Me&) = delete;
 	CDropTarget(Me&&) noexcept = delete;
@@ -99,15 +81,15 @@ public:
 	*/
 private: // 2002/2/10 aroka アクセス権変更
 	CEditWnd*		m_pcEditWnd = nullptr;	// 2008.06.20 ryoji
-	HWND			m_hWnd_DropTarget = nullptr;
+	cxx::WindowMessage::Handle m_hWnd_DropTarget = nullptr;
 	CEditView*		m_pcEditView = nullptr;
 public:
-	BOOL			Register_DropTarget(HWND hWnd);
+	BOOL			Register_DropTarget(cxx::WindowMessage::Handle hWnd);
 	BOOL			Revoke_DropTarget( void );
-	STDMETHODIMP	DragEnter(LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect) override;
-	STDMETHODIMP	DragOver(DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect) override;
-	STDMETHODIMP	DragLeave( void ) override;
-	STDMETHODIMP	Drop(LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect) override;
+	HRESULT STDMETHODCALLTYPE DragEnter(LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect) override;
+	HRESULT STDMETHODCALLTYPE DragOver(DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect) override;
+	HRESULT STDMETHODCALLTYPE DragLeave() override;
+	HRESULT STDMETHODCALLTYPE Drop(LPDATAOBJECT pDataObject, DWORD dwKeyState, POINTL pt, LPDWORD pdwEffect) override;
 protected:
 	/*
 	||  実装ヘルパ関数
@@ -118,10 +100,10 @@ class CDropSource : public CYbInterfaceImpl<IDropSource> {
 private:
 	BOOL m_bLeft;
 public:
-	CDropSource( BOOL bLeft ):m_bLeft( bLeft ){}
+	explicit CDropSource( BOOL bLeft ):m_bLeft( bLeft ){}
 
-	STDMETHOD( QueryContinueDrag )( BOOL bEscapePressed, DWORD dwKeyState );
-	STDMETHOD( GiveFeedback )( DWORD dropEffect );
+	HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL bEscapePressed, DWORD dwKeyState) override;
+	HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD dropEffect) override;
 
 	DWORD	DoDragDrop(LPDATAOBJECT pDataObject, DWORD dwDesiredEffects);
 };
@@ -130,63 +112,47 @@ class CDataObject : public CYbInterfaceImpl<IDataObject> {
 private:
 	friend class CEnumFORMATETC;	// 2008.03.26 ryoji
 
-	struct DATA;
-	using PDATA = DATA*;
-
-	//Feb. 26, 2001, fixed by yebisuya sugoroku
-	struct DATA {
-		CLIPFORMAT	cfFormat = CF_UNICODETEXT;	//!< クリップボードフォーマット
-		LPBYTE		data = nullptr;				//!< データ
-		SIZE_T		size = 0ULL;				//!< データサイズ。バイト単位。
+	struct Format {
+		const CLIPFORMAT id;
+		const std::vector<BYTE> bytes;
 	};
-
-	int m_nFormat = 0;
-	PDATA m_pData = nullptr;
+	const Format* FindFormat(CLIPFORMAT id) const noexcept;
+	std::vector<Format> m_formats;
 
 public:
 	CDataObject (LPCWSTR lpszText, size_t nTextLen, BOOL bColumnSelect )
 	{
 		SetText( lpszText, nTextLen, bColumnSelect );
 	}
-	~CDataObject(){SetText( nullptr, 0, FALSE );}
 	void	SetText( LPCWSTR lpszText, size_t nTextLen, BOOL bColumnSelect );
 
-	STDMETHOD( GetData )( LPFORMATETC, LPSTGMEDIUM );
-	STDMETHOD( GetDataHere )( LPFORMATETC, LPSTGMEDIUM );
-	STDMETHOD( QueryGetData )( LPFORMATETC );
-	STDMETHOD( GetCanonicalFormatEtc )( LPFORMATETC, LPFORMATETC );
-	STDMETHOD( SetData )( LPFORMATETC, LPSTGMEDIUM, BOOL );
-	STDMETHOD( EnumFormatEtc )( DWORD, IEnumFORMATETC** );
-	STDMETHOD( DAdvise )( LPFORMATETC, DWORD, LPADVISESINK, LPDWORD );
-	STDMETHOD( DUnadvise )( DWORD );
-	STDMETHOD( EnumDAdvise )( LPENUMSTATDATA* );
+	HRESULT STDMETHODCALLTYPE GetData(LPFORMATETC, LPSTGMEDIUM) override;
+	HRESULT STDMETHODCALLTYPE GetDataHere(LPFORMATETC, LPSTGMEDIUM) override;
+	HRESULT STDMETHODCALLTYPE QueryGetData(LPFORMATETC) override;
+	HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(LPFORMATETC, LPFORMATETC) override;
+	HRESULT STDMETHODCALLTYPE SetData(LPFORMATETC, LPSTGMEDIUM, BOOL) override;
+	HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD, IEnumFORMATETC**) override;
+	HRESULT STDMETHODCALLTYPE DAdvise(LPFORMATETC, DWORD, LPADVISESINK, LPDWORD) override;
+	HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override;
+	HRESULT STDMETHODCALLTYPE EnumDAdvise(LPENUMSTATDATA*) override;
 
-	DISALLOW_COPY_AND_ASSIGN(CDataObject);
+	CDataObject(const CDataObject&) = delete;
+	CDataObject& operator=(const CDataObject&) = delete;
+	CDataObject(CDataObject&&) = delete;
+	CDataObject& operator=(CDataObject&&) = delete;
 };
 
 //! CEnumFORMATETC クラス
 //	2008.03.26 ryoji 新規作成
-class CEnumFORMATETC : public CYbInterfaceImpl<IEnumFORMATETC> {
+class CEnumFORMATETC final : public cxx::TComImpl<IEnumFORMATETC> {
 private:
-	LONG m_lRef = 1;
-	int m_nIndex = 0;
-	CDataObject* m_pcDataObject;
+	size_t m_nIndex = 0;
+	std::vector<CLIPFORMAT> m_formats;
 public:
-	CEnumFORMATETC(CDataObject* pcDataObject) : m_pcDataObject(pcDataObject) {}
-	STDMETHOD_( ULONG, AddRef )( void )
-	{return ::InterlockedIncrement(&m_lRef);}
-	STDMETHOD_( ULONG, Release )( void )
-	{
-		const LONG remaining = ::InterlockedDecrement(&m_lRef);
-		if( remaining == 0 ){
-			delete this;
-			return 0;	// 削除後なので m_lRef は使わない
-		}
-		return static_cast<ULONG>(remaining);
-	}
-	STDMETHOD( Next )(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched);
-	STDMETHOD( Skip )(ULONG celt);
-	STDMETHOD( Reset )(void);
-	STDMETHOD( Clone )(IEnumFORMATETC** ppenum);
+	explicit CEnumFORMATETC(const CDataObject* source);
+	HRESULT STDMETHODCALLTYPE Next(ULONG celt, FORMATETC* rgelt, ULONG* pceltFetched) override;
+	HRESULT STDMETHODCALLTYPE Skip(ULONG celt) override;
+	HRESULT STDMETHODCALLTYPE Reset() override;
+	HRESULT STDMETHODCALLTYPE Clone(IEnumFORMATETC** ppenum) override;
 };
 #endif /* SAKURA_CDROPTARGET_365C215D_E844_49BD_8E96_549970AE0A50_H_ */

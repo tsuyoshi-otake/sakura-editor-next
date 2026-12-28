@@ -26,16 +26,18 @@ public:
 
 	ELoadFinalizationStatus OnFinalLoad(ELoadResult result) override
 	{
-		++calls;
-		observed = result;
+		++m_calls;
+		m_observed = result;
 		if (m_throws) throw std::runtime_error("final load failure");
 		return m_result;
 	}
 
-	int calls = 0;
-	ELoadResult observed = LOADED_NOIMPLEMENT;
+	[[nodiscard]] int CallCount() const noexcept { return m_calls; }
+	[[nodiscard]] ELoadResult ObservedResult() const noexcept { return m_observed; }
 
 private:
+	int m_calls = 0;
+	ELoadResult m_observed = LOADED_NOIMPLEMENT;
 	ELoadFinalizationStatus m_result;
 	bool m_throws;
 };
@@ -47,6 +49,17 @@ TEST(LoadFinalization, MapsEveryReadTerminalWithoutPromotingFailure)
 	EXPECT_EQ(LOADED_FAILURE, CLoadAgent::ToLoadResult(RESULT_FAILURE));
 }
 
+TEST(LoadFinalization, AThrownCallbackAloneFailsTheBarrierAndPreservesTheReadTerminal)
+{
+	CDocSubject subject;
+	FinalLoadListener throws(subject, ELoadFinalizationStatus::Succeeded, true);
+	FinalLoadListener last(subject, ELoadFinalizationStatus::Succeeded);
+	EXPECT_EQ(ELoadFinalizationStatus::Failed, subject.NotifyFinalLoad(LOADED_OK));
+	EXPECT_EQ(1, throws.CallCount());
+	EXPECT_EQ(1, last.CallCount());
+	EXPECT_EQ(LOADED_OK, last.ObservedResult());
+}
+
 TEST(LoadFinalization, CallsEveryListenerAndAggregatesFailureAndExceptions)
 {
 	CDocSubject subject;
@@ -56,11 +69,11 @@ TEST(LoadFinalization, CallsEveryListenerAndAggregatesFailureAndExceptions)
 	FinalLoadListener afterException(subject, ELoadFinalizationStatus::Succeeded);
 
 	EXPECT_EQ(ELoadFinalizationStatus::Failed, subject.NotifyFinalLoad(LOADED_LOSESOME));
-	EXPECT_EQ(1, succeeds.calls);
-	EXPECT_EQ(1, fails.calls);
-	EXPECT_EQ(1, throws.calls);
-	EXPECT_EQ(1, afterException.calls);
-	EXPECT_EQ(LOADED_LOSESOME, afterException.observed);
+	EXPECT_EQ(1, succeeds.CallCount());
+	EXPECT_EQ(1, fails.CallCount());
+	EXPECT_EQ(1, throws.CallCount());
+	EXPECT_EQ(1, afterException.CallCount());
+	EXPECT_EQ(LOADED_LOSESOME, afterException.ObservedResult());
 }
 
 } // namespace

@@ -24,9 +24,9 @@ public:
 	//! The physical Part owns the button and popup; the contributing feature owns
 	//! only the command callback.
 	struct HeaderMenuItem final {
-		std::wstring title;
-		bool enabled = true;
-		std::function<void()> invoke;
+		const std::wstring title;
+		const bool enabled = true;
+		const std::function<void()> invoke;
 	};
 	//! Commits an extent to the authoritative layout model. Returning false leaves
 	//! this host at its previously committed extent.
@@ -41,7 +41,7 @@ public:
 	CWorkbenchPanelHost(const CWorkbenchPanelHost&) = delete;
 	CWorkbenchPanelHost& operator=(const CWorkbenchPanelHost&) = delete;
 
-	[[nodiscard]] bool Create(HWND parent, HINSTANCE instance, std::unique_ptr<IWorkbenchTool> tool);
+	[[nodiscard]] bool Create(cxx::WindowMessage::Handle parent, HINSTANCE instance, std::unique_ptr<IWorkbenchTool> tool);
 	void Layout(const RECT& bounds, unsigned int dpi);
 	void Show();
 	void Hide();
@@ -51,7 +51,10 @@ public:
 	void SetHeaderMenu(std::vector<HeaderMenuItem> items);
 	//! Refreshes locale-dependent control text after the selected resource changes.
 	void RefreshLocalizedText() noexcept;
-	void SetHeaderDragCallback(HeaderDragCallback callback) { m_headerDrag = std::move(callback); }
+	void SetHeaderDragCallback(HeaderDragCallback callback)
+	{
+		if (!m_closed) m_headerDrag = callback ? std::make_shared<const HeaderDragCallback>(std::move(callback)) : nullptr;
+	}
 	//! Applies a shared extent without entering resize state or invoking persistence.
 	void ApplyExtentDip(int extentDip);
 	//! Places the four-DIP interactive sash over the one-DIP visible Part boundary.
@@ -65,22 +68,25 @@ public:
 	[[nodiscard]] bool PreTranslateMessage(MSG& message);
 	void Close();
 
-	[[nodiscard]] HWND GetHwnd() const noexcept { return m_window; }
-	[[nodiscard]] HWND GetSashHwnd() const noexcept { return m_sashWindow; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetHwnd() const noexcept { return m_window; }
+	[[nodiscard]] cxx::WindowMessage::Handle GetSashHwnd() const noexcept { return m_sashWindow; }
 	[[nodiscard]] WorkbenchEdge GetEdge() const noexcept { return m_edge; }
 	[[nodiscard]] WorkbenchPanelState GetState() const noexcept { return m_state; }
 	[[nodiscard]] int GetExtentDip() const noexcept { return m_extentDip; }
 	[[nodiscard]] int GetPendingExtentDip() const noexcept { return m_pendingExtentDip; }
 	[[nodiscard]] unsigned int GetDpi() const noexcept { return m_dpi; }
 	[[nodiscard]] int GetHeaderHeightPixels() const noexcept;
-	static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
-	static LRESULT CALLBACK SashWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
-	static LRESULT CALLBACK HeaderMenuButtonSubclassProc(HWND window, UINT message,
-		WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data);
+	static LRESULT CALLBACK WindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	static LRESULT CALLBACK SashWindowProc(cxx::WindowMessage::Handle window, UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	static LRESULT CALLBACK HeaderMenuButtonSubclassProc(cxx::WindowMessage::Handle window, UINT message,
+		cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam, UINT_PTR id, DWORD_PTR data);
 
 private:
-	LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
-	LRESULT HandleSashMessage(UINT message, WPARAM wParam, LPARAM lParam);
+	enum class Child { Panel, Sash };
+	[[nodiscard]] static LRESULT DispatchChild(Child child, cxx::WindowMessage::Handle window, UINT message,
+		cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	LRESULT HandleMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
+	LRESULT HandleSashMessage(UINT message, cxx::WindowMessage::Word wParam, cxx::WindowMessage::Long lParam);
 	void LayoutTool();
 	void LayoutHeaderMenuButton();
 	void Paint();
@@ -102,16 +108,20 @@ private:
 	theme::CThemeFont m_font;
 	RECT m_bounds{};
 	rendering::CGdiBackBuffer m_backBuffer;
-	HWND m_window = nullptr;
-	HWND m_sashWindow = nullptr;
-	HWND m_headerMenuButton = nullptr;
-	std::unique_ptr<IWorkbenchTool> m_tool;
+	cxx::WindowMessage::Handle m_window = nullptr;
+	cxx::WindowMessage::Handle m_sashWindow = nullptr;
+	cxx::WindowMessage::Handle m_headerMenuButton = nullptr;
+	// The host owns shutdown. Each synchronous call pins the tool so closing
+	// the host from inside the call cannot destroy the running target.
+	std::shared_ptr<IWorkbenchTool> m_tool;
 	std::wstring m_title;
-	std::vector<HeaderMenuItem> m_headerMenu;
+	using HeaderMenu = std::vector<HeaderMenuItem>;
+	std::shared_ptr<const HeaderMenu> m_headerMenu;
 	HFONT m_codiconFont = nullptr;
 	int m_codiconFontHeight = 0;
-	CommitExtentCallback m_commitExtent;
-	HeaderDragCallback m_headerDrag;
+	std::shared_ptr<const CommitExtentCallback> m_commitExtent;
+	std::shared_ptr<const HeaderDragCallback> m_headerDrag;
+	bool m_committingExtent = false;
 	POINT m_headerDragOrigin{};
 	bool m_headerPressed = false;
 	bool m_headerDragging = false;

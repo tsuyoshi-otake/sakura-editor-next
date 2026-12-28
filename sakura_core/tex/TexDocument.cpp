@@ -37,7 +37,8 @@ Pdf ReadPdf(const fs::path& path)
 // Own just the directory created here and the expected PDF. Do not recurse
 // through a directory that could have acquired unrelated entries or links.
 struct Output {
-	fs::path folder, pdf;
+	fs::path folder{};
+	fs::path pdf{};
 	bool created{};
 	~Output()
 	{

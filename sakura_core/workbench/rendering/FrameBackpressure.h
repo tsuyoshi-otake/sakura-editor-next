@@ -29,13 +29,13 @@ enum class EFrameBackpressureStatus : std::uint8_t {
 };
 
 struct FrameBackpressureOptions final {
-	std::size_t generalCapacity = 8;
-	std::size_t reservedEditorCapacity = 1;
+	const std::size_t generalCapacity = 8;
+	const std::size_t reservedEditorCapacity = 1;
 };
 
 struct FrameBackpressureResult final {
-	EFrameBackpressureStatus status = EFrameBackpressureStatus::Invalid;
-	std::uint64_t requestId = 0;
+	const EFrameBackpressureStatus status = EFrameBackpressureStatus::Invalid;
+	const std::uint64_t requestId = 0;
 
 	[[nodiscard]] bool Accepted() const noexcept
 	{
@@ -45,27 +45,26 @@ struct FrameBackpressureResult final {
 };
 
 struct FrameBackpressureSurfaceSnapshot final {
-	FrameSurfaceId surfaceId = 0;
-	std::uint64_t latestRequestId = 0;
-	std::uint64_t presentedRequestId = 0;
-	std::uint64_t skippedPresentations = 0;
-	std::uint64_t backpressureSkips = 0;
-	bool editorReserved = false;
-	bool pending = false;
-	bool closed = false;
+	const FrameSurfaceId surfaceId = 0;
+	const std::uint64_t latestRequestId = 0;
+	const std::uint64_t presentedRequestId = 0;
+	const std::uint64_t skippedPresentations = 0;
+	const std::uint64_t backpressureSkips = 0;
+	const bool editorReserved = false;
+	const bool pending = false;
+	const bool closed = false;
 };
 
 struct FrameBackpressureSnapshot final {
-	std::size_t generalDepth = 0;
-	std::size_t generalCapacity = 0;
-	std::size_t editorDepth = 0;
-	std::size_t editorCapacity = 0;
-	std::uint64_t saturationEvents = 0;
-	std::uint64_t backpressureSkips = 0;
-	std::uint64_t presentedFrames = 0;
-	std::array<FrameBackpressureSurfaceSnapshot,
+	const std::size_t generalDepth = 0;
+	const std::size_t generalCapacity = 0;
+	const std::size_t editorDepth = 0;
+	const std::size_t editorCapacity = 0;
+	const std::uint64_t saturationEvents = 0;
+	const std::uint64_t backpressureSkips = 0;
+	const std::uint64_t presentedFrames = 0;
+	const FrameSurfaceSamples<FrameBackpressureSurfaceSnapshot,
 		kFrameBackpressureSurfaceSlotCount> surfaces{};
-	std::size_t surfaceCount = 0;
 };
 
 //! Owner-thread model for bounded work admission and no-wait presentation.
@@ -93,7 +92,8 @@ public:
 	[[nodiscard]] FrameBackpressureSnapshot Snapshot() const noexcept;
 
 private:
-	struct SurfaceSlot final {
+	class SurfaceSlot final {
+		friend class FrameBackpressureController;
 		FrameSurfaceId surfaceId = 0;
 		std::uint64_t latestRequestId = 0;
 		std::uint64_t presentedRequestId = 0;

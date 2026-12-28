@@ -39,18 +39,18 @@ DurableUserDataProfileRegistryResult DurableUserDataProfileRegistryService::Load
 {
 	const auto snapshot = m_storage.Snapshot();
 	const auto address = Address();
-	const auto entry = std::find_if(snapshot.entries.begin(), snapshot.entries.end(), [&address](const auto& value) {
-		return value.address == address && value.target == ::platform::storage::EStorageTarget::Machine;
+	const auto entry = std::find_if(snapshot.Entries().begin(), snapshot.Entries().end(), [&address](const auto& value) {
+		return value.Address() == address && value.Target() == ::platform::storage::EStorageTarget::Machine;
 	});
-	if (entry == snapshot.entries.end()) return Result(DurableUserDataProfileRegistryStatus::NotFound, snapshot.revision, m_registry.Revision());
-	const auto decoded = DecodeUserDataProfileRegistryDocument(entry->value);
-	if (decoded.status == UserDataProfileRegistryCodecStatus::UnsupportedVersion) {
-		return Result(DurableUserDataProfileRegistryStatus::UnsupportedPreserved, snapshot.revision, m_registry.Revision());
+	if (entry == snapshot.Entries().end()) return Result(DurableUserDataProfileRegistryStatus::NotFound, snapshot.Revision(), m_registry.Revision());
+	auto decoded = DecodeUserDataProfileRegistryDocument(entry->Value());
+	if (decoded.Status() == UserDataProfileRegistryCodecStatus::UnsupportedVersion) {
+		return Result(DurableUserDataProfileRegistryStatus::UnsupportedPreserved, snapshot.Revision(), m_registry.Revision());
 	}
-	if (!decoded.Decoded() || m_registry.ReplaceSnapshot(decoded.snapshot) != UserDataProfileSnapshotStatus::Applied) {
-		return Result(DurableUserDataProfileRegistryStatus::CorruptPreserved, snapshot.revision, m_registry.Revision());
+	if (!decoded.Decoded() || m_registry.ReplaceSnapshot(std::move(decoded).TakeSnapshot()) != UserDataProfileSnapshotStatus::Applied) {
+		return Result(DurableUserDataProfileRegistryStatus::CorruptPreserved, snapshot.Revision(), m_registry.Revision());
 	}
-	return Result(DurableUserDataProfileRegistryStatus::Loaded, snapshot.revision, m_registry.Revision());
+	return Result(DurableUserDataProfileRegistryStatus::Loaded, snapshot.Revision(), m_registry.Revision());
 }
 
 DurableUserDataProfileRegistryResult DurableUserDataProfileRegistryService::Persist(
@@ -58,20 +58,19 @@ DurableUserDataProfileRegistryResult DurableUserDataProfileRegistryService::Pers
 {
 	const auto encoded = EncodeUserDataProfileRegistryDocument(m_registry.Snapshot());
 	if (encoded.empty()) return Result(DurableUserDataProfileRegistryStatus::InvalidArgument, 0, m_registry.Revision());
-	::platform::storage::StorageMutationRequest request;
-	request.operationId = std::move(operationId);
-	request.expectedRevision = expectedStorageRevision;
-	request.mutations = { { Address(), ::platform::storage::EStorageTarget::Machine, encoded } };
+	const ::platform::storage::StorageMutationRequest request{
+		std::move(operationId), expectedStorageRevision, { { Address(), ::platform::storage::EStorageTarget::Machine, encoded } }
+	};
 	const auto result = m_storage.Apply(request);
-	if (result.status == ::platform::storage::EStorageMutationStatus::Conflict) {
-		return Result(DurableUserDataProfileRegistryStatus::Conflict, result.revision, m_registry.Revision(), result.replayed);
+	if (result.Status() == ::platform::storage::EStorageMutationStatus::Conflict) {
+		return Result(DurableUserDataProfileRegistryStatus::Conflict, result.Revision(), m_registry.Revision(), result.Replayed());
 	}
-	if (result.status != ::platform::storage::EStorageMutationStatus::Succeeded
-		&& result.status != ::platform::storage::EStorageMutationStatus::NotApplicable) {
-		return Result(DurableUserDataProfileRegistryStatus::StorageFailure, result.revision, m_registry.Revision());
+	if (result.Status() != ::platform::storage::EStorageMutationStatus::Succeeded
+		&& result.Status() != ::platform::storage::EStorageMutationStatus::NotApplicable) {
+		return Result(DurableUserDataProfileRegistryStatus::StorageFailure, result.Revision(), m_registry.Revision());
 	}
-	return Result(result.replayed ? DurableUserDataProfileRegistryStatus::Replayed : DurableUserDataProfileRegistryStatus::Saved,
-		result.revision, m_registry.Revision(), result.replayed);
+	return Result(result.Replayed() ? DurableUserDataProfileRegistryStatus::Replayed : DurableUserDataProfileRegistryStatus::Saved,
+		result.Revision(), m_registry.Revision(), result.Replayed());
 }
 
 DurableUserDataProfileRegistryResult DurableUserDataProfileRegistryService::Save(
@@ -91,30 +90,33 @@ DurableUserDataProfileRegistryResult DurableUserDataProfileRegistryService::Impo
 	const auto decoded = DecodeUserDataProfileRegistryDocument(document);
 	if (!decoded.Decoded()) return Result(DurableUserDataProfileRegistryStatus::InvalidArgument, 0, m_registry.Revision());
 	const auto before = m_registry.Snapshot(true);
-	auto merged = before;
-	for (const auto& profile : decoded.snapshot.profiles) {
+	auto profiles = before.Profiles();
+	auto workspaces = before.WorkspaceAssociations();
+	auto windows = before.EmptyWindowAssociations();
+	for (const auto& profile : decoded.Snapshot().Profiles()) {
 		// The portable default is a schema anchor, not an instruction to replace
 		// this installation's protected default descriptor.
-		if (profile.kind == UserDataProfileKind::Default) continue;
-		if (std::any_of(merged.profiles.begin(), merged.profiles.end(), [&profile](const auto& existing) { return existing.profileId == profile.profileId; }))
+		if (profile.Kind() == UserDataProfileKind::Default) continue;
+		if (std::any_of(profiles.begin(), profiles.end(), [&profile](const auto& existing) { return existing.ProfileId() == profile.ProfileId(); }))
 			return Result(DurableUserDataProfileRegistryStatus::DuplicateProfileId, 0, m_registry.Revision());
-		if (std::any_of(merged.profiles.begin(), merged.profiles.end(), [&profile](const auto& existing) { return existing.displayName == profile.displayName; }))
+		if (std::any_of(profiles.begin(), profiles.end(), [&profile](const auto& existing) { return existing.DisplayName() == profile.DisplayName(); }))
 			return Result(DurableUserDataProfileRegistryStatus::DuplicateDisplayName, 0, m_registry.Revision());
-		merged.profiles.push_back(profile);
+		profiles.push_back(profile);
 	}
-	for (const auto& association : decoded.snapshot.workspaceAssociations) {
+	for (const auto& association : decoded.Snapshot().WorkspaceAssociations()) {
 		if (m_registry.FindProfileForWorkspace(association.first)) return Result(DurableUserDataProfileRegistryStatus::AssociationConflict, 0, m_registry.Revision());
-		merged.workspaceAssociations.push_back(association);
+		workspaces.push_back(association);
 	}
-	for (const auto& association : decoded.snapshot.emptyWindowAssociations) {
+	for (const auto& association : decoded.Snapshot().EmptyWindowAssociations()) {
 		if (m_registry.FindProfileForEmptyWindow(association.first)) return Result(DurableUserDataProfileRegistryStatus::AssociationConflict, 0, m_registry.Revision());
-		merged.emptyWindowAssociations.push_back(association);
+		windows.push_back(association);
 	}
-	if (before.revision == (std::numeric_limits<std::uint64_t>::max)()) {
-		return Result(DurableUserDataProfileRegistryStatus::InvalidArgument, 0, before.revision);
+	if (before.Revision() == (std::numeric_limits<std::uint64_t>::max)()) {
+		return Result(DurableUserDataProfileRegistryStatus::InvalidArgument, 0, before.Revision());
 	}
-	merged.revision = before.revision + 1;
-	if (m_registry.ReplaceSnapshot(merged) != UserDataProfileSnapshotStatus::Applied) return Result(DurableUserDataProfileRegistryStatus::InvalidArgument, 0, before.revision);
+	UserDataProfileRegistrySnapshot merged{ before.Revision() + 1, before.DefaultProfileId(), std::move(profiles),
+		std::move(workspaces), std::move(windows) };
+	if (m_registry.ReplaceSnapshot(std::move(merged)) != UserDataProfileSnapshotStatus::Applied) return Result(DurableUserDataProfileRegistryStatus::InvalidArgument, 0, before.Revision());
 	const auto persisted = Persist(std::move(operationId), expectedStorageRevision);
 	if (!persisted.Succeeded()) (void)m_registry.ReplaceSnapshot(before);
 	return persisted;

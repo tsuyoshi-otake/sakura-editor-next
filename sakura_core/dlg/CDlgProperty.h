@@ -15,7 +15,7 @@
 #define SAKURA_CDLGPROPERTY_FF915918_FBA0_4D89_9A72_5E1409D7F88A_H_
 #pragma once
 
-class CDlgProperty;
+class CEditDoc;
 
 #include "dlg/CDialog.h"
 /*-----------------------------------------------------------------------
@@ -24,7 +24,8 @@ class CDlgProperty;
 class CDlgProperty final : public CDialog
 {
 public:
-	int DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);	/* モーダルダイアログの表示 */
+	explicit CDlgProperty(CEditDoc& document) : m_document(document) {}
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);	/* モーダルダイアログの表示 */
 protected:
 	/*
 	||  実装ヘルパ関数
@@ -32,5 +33,7 @@ protected:
 	BOOL OnBnClicked(int wID) override;
 	void SetData( void ) override;	/* ダイアログデータの設定 */
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
+private:
+	CEditDoc& m_document;
 };
 #endif /* SAKURA_CDLGPROPERTY_FF915918_FBA0_4D89_9A72_5E1409D7F88A_H_ */

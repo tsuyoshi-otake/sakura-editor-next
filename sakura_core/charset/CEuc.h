@@ -110,9 +110,8 @@ inline int CEuc::_EucjpToUni_char( const unsigned char* pSrc, unsigned short* pD
 */
 inline int CEuc::_UniToEucjp_char( const unsigned short* pSrc, unsigned char* pDst, const ECharSet eCharset, bool* pbError )
 {
-	int nret=0, nclen;
+	int nret=0;
 	unsigned char cbuf[4];
-	unsigned int ctemp;
 	bool berror=false;
 
 	if( eCharset == CHARSET_UNI_SURROG ){
@@ -121,7 +120,7 @@ inline int CEuc::_UniToEucjp_char( const unsigned short* pSrc, unsigned char* pD
 		pDst[0] = '?';
 		nret = 1;
 	}else if( eCharset == CHARSET_UNI_NORMAL ){
-		nclen = MyWideCharToMultiByte_JP( pSrc, 1, cbuf );
+		const int nclen = MyWideCharToMultiByte_JP( pSrc, 1, cbuf );
 		if( nclen < 1 ){
 			// Uni -> SJIS で変換エラー
 			berror = true;
@@ -141,7 +140,7 @@ inline int CEuc::_UniToEucjp_char( const unsigned short* pSrc, unsigned char* pD
 			// SJIS -> JIS
 			unsigned int ctemp_ = SjisFilter_ibm2nec( (static_cast<unsigned int>(cbuf[0]) << 8) | cbuf[1] );
 				// < IBM拡張文字をNEC選定IBM拡張文字に変換
-			ctemp = _mbcjmstojis_j( ctemp_ );
+			const auto ctemp = _mbcjmstojis_j( ctemp_ );
 			if( ctemp == 0 ){
 				berror = true;
 				pDst[0] = '?';

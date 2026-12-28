@@ -106,27 +106,4 @@ inline void TwoPointToRange(
 	prangeDst->SetTo(POINT_T(rc.LowerRight()));
 }
 
-//! 2点を対角とする矩形を求める
-template <class T, class INT_TYPE>
-inline void TwoPointToRect(
-	CStrictRect<INT_TYPE, CStrictPoint<T,INT_TYPE> >*	prcRect,
-	CStrictPoint<T,INT_TYPE>							pt1,
-	CStrictPoint<T,INT_TYPE>							pt2
-)
-{
-	if( pt1.y < pt2.y ){
-		prcRect->top	= pt1.GetY2();
-		prcRect->bottom	= pt2.GetY2();
-	}else{
-		prcRect->top	= pt2.GetY2();
-		prcRect->bottom	= pt1.GetY2();
-	}
-	if( pt1.x < pt2.x ){
-		prcRect->left	= pt1.GetX2();
-		prcRect->right	= pt2.GetX2();
-	}else{
-		prcRect->left	= pt2.GetX2();
-		prcRect->right	= pt1.GetX2();
-	}
-}
 #endif /* SAKURA_SAKURABASIS_9AF1C7D6_E092_41E8_8BC6_6194067C0CA2_H_ */

@@ -6,48 +6,215 @@
 */
 #include "StdAfx.h"
 #include "workbench/rendering/FrameNativeSurfacePayloadAdapter.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <optional>
 #include <utility>
 
 namespace workbench::rendering {
 
+FramePresentationSurfaceSpec FrameNativeSurfacePayloadTarget::Presentation() const noexcept
+{
+	return { surfaceId, surfaceLifetimeEpoch, deviceEpoch, layoutEpoch,
+		width, height, visible && !minimized };
+}
+
+bool FrameNativeSurfacePayloadTarget::IsValidIdentity() const noexcept
+{
+	return displayEpoch != 0 && Presentation().HasIdentity();
+}
+
+bool FrameNativeSurfacePayloadTarget::SharesLayout(
+	const FrameNativeSurfacePayloadTarget& other) const noexcept
+{
+	return surfaceId == other.surfaceId && surfaceLifetimeEpoch == other.surfaceLifetimeEpoch
+		&& deviceEpoch == other.deviceEpoch && width == other.width && height == other.height
+		&& targetWindow == other.targetWindow && visible == other.visible && minimized == other.minimized;
+}
+
+bool FrameNativeSurfacePayloadTarget::SameProjection(
+	const FrameNativeSurfacePayloadTarget& other) const noexcept
+{
+	return SharesLayout(other) && displayEpoch == other.displayEpoch && layoutEpoch == other.layoutEpoch
+		&& x == other.x && y == other.y;
+}
+
+FrameNativeSurfacePayloadTarget FrameNativeSurfacePayloadTarget::WithVisibility(
+	bool isVisible, bool isMinimized) const noexcept
+{
+	return { surfaceId, surfaceLifetimeEpoch, deviceEpoch, displayEpoch,
+		layoutEpoch, width, height, targetWindow, x, y, isVisible, isMinimized };
+}
+
+std::optional<FrameNativeSurfacePayloadTarget> FrameNativeSurfacePayloadTarget::Resized(
+	std::uint32_t newWidth, std::uint32_t newHeight) const noexcept
+{
+	if (newWidth == width && newHeight == height) return *this;
+	if (layoutEpoch == (std::numeric_limits<std::uint64_t>::max)()) return std::nullopt;
+	return FrameNativeSurfacePayloadTarget{ surfaceId, surfaceLifetimeEpoch, deviceEpoch, displayEpoch,
+		layoutEpoch + 1, newWidth, newHeight, targetWindow, x, y, visible, minimized };
+}
+
+std::optional<FrameNativeSurfacePayloadTarget> FrameNativeSurfacePayloadTarget::NextLayout() const noexcept
+{
+	if (layoutEpoch == (std::numeric_limits<std::uint64_t>::max)()) return std::nullopt;
+	return FrameNativeSurfacePayloadTarget{ surfaceId, surfaceLifetimeEpoch, deviceEpoch, displayEpoch,
+		layoutEpoch + 1, width, height, targetWindow, x, y, visible, minimized };
+}
+
+// A callback can synchronously replace the sink or tear down its UI owner.
+// Keep the callback, its registration and its one pending frame alive together
+// until the outer call returns, without pinning the window or staging DIB.
+class FrameNativeSurfacePayloadAdapter::SinkBinding final {
+public:
+	explicit SinkBinding(FrameNativeSurfacePayloadSink sink) noexcept
+		: m_sink(std::move(sink)) {}
+
+	[[nodiscard]] bool IsRegistered() const noexcept { return m_registration.has_value(); }
+	[[nodiscard]] bool IsChanging() const noexcept { return m_changing; }
+	[[nodiscard]] const auto& Pending() const noexcept { return m_pending; }
+	void ReplacePending(std::shared_ptr<const FrameNativeSurfaceFrame> frame) noexcept
+	{
+		m_pending = std::move(frame);
+	}
+
+	[[nodiscard]] bool Close() noexcept
+	{
+		m_cancelled = true;
+		return RetireRegistration();
+	}
+
+	[[nodiscard]] bool Change(const FrameNativeSurfaceRegistration& registration,
+		const bool replacing) noexcept
+	{
+		if (m_changing || !registration.IsValid()) return false;
+		if (!replacing && m_registration && SameRegistration(*m_registration, registration)) {
+			return true;
+		}
+		m_changing = true;
+		m_cancelled = false;
+		const bool ready = !replacing || RetireRegistration();
+		const bool updating = IsRegistered();
+		const bool accepted = ready && !m_cancelled
+			&& platform::foundation::CallbackBoundary::Invoke([&] {
+				return updating ? m_sink.updateSurface(registration)
+					: m_sink.registerSurface(registration);
+			}, []() noexcept { return false; });
+		if (accepted && !m_cancelled) {
+			m_registration.emplace(registration);
+		}
+		else if (accepted && !updating) {
+			// Close during initial admission had no registration to retire.
+			// Balance that late acceptance on the original sink exactly once.
+			(void)NotifyClose(registration);
+		}
+		m_changing = false;
+		return accepted && !m_cancelled;
+	}
+
+	[[nodiscard]] bool Publish() noexcept
+	{
+		if (m_publishing || m_changing) return false;
+		const auto submitted = m_pending;
+		m_publishing = true;
+		const bool accepted = platform::foundation::CallbackBoundary::Invoke(
+			[&] { return m_sink.submitFrame(submitted); },
+			[]() noexcept { return false; });
+		FinishSubmission(submitted, accepted);
+		return accepted;
+	}
+
+private:
+	void FinishSubmission(const std::shared_ptr<const FrameNativeSurfaceFrame>& submitted, bool accepted) noexcept
+	{
+		m_publishing = false;
+		// A synchronous sink can discard this payload or capture its replacement.
+		// Only acknowledge the frame actually delivered. Retain failures for retry.
+		if (accepted && m_pending == submitted) m_pending.reset();
+	}
+
+	[[nodiscard]] bool RetireRegistration() noexcept
+	{
+		m_pending.reset();
+		const auto retired = std::exchange(m_registration, std::nullopt);
+		return !retired || NotifyClose(*retired);
+	}
+
+	[[nodiscard]] bool NotifyClose(const FrameNativeSurfaceRegistration& registration) const noexcept
+	{
+		return platform::foundation::CallbackBoundary::Try([&] {
+			m_sink.closeSurface(registration.presentation.surfaceId,
+				registration.presentation.surfaceLifetimeEpoch);
+		});
+	}
+
+	FrameNativeSurfacePayloadSink m_sink;
+	std::optional<FrameNativeSurfaceRegistration> m_registration;
+	std::shared_ptr<const FrameNativeSurfaceFrame> m_pending;
+	bool m_changing = false;
+	bool m_cancelled = false;
+	bool m_publishing = false;
+};
+
 FrameNativeSurfacePayloadAdapter::~FrameNativeSurfacePayloadAdapter() noexcept
 {
+	m_destroying = true;
 	(void)Close();
-	ResetStaging();
 }
 
 void FrameNativeSurfacePayloadAdapter::SetSink(
 	FrameNativeSurfacePayloadSink sink) noexcept
 {
-	CloseRegistered();
-	try {
-		m_sink = std::move(sink);
+	if (m_destroying) return;
+	std::shared_ptr<SinkBinding> replacement;
+	if (sink.IsUsable()) {
+		try {
+			replacement = std::make_shared<SinkBinding>(std::move(sink));
+		}
+		catch (const std::bad_alloc&) {
+			// A detached binding makes the next admission report SinkRejected.
+		}
 	}
-	catch (...) {
-		m_sink = {};
-	}
+	const auto retired = std::exchange(m_binding, std::move(replacement));
+	if (retired) (void)retired->Close();
+}
+
+void FrameNativeSurfacePayloadAdapter::DiscardPending() noexcept
+{
+	if (m_binding) m_binding->ReplacePending({});
+}
+
+bool FrameNativeSurfacePayloadAdapter::HasPending() const noexcept
+{
+	return m_binding && m_binding->Pending() != nullptr;
+}
+
+bool FrameNativeSurfacePayloadAdapter::IsRegistered() const noexcept
+{
+	return m_binding && m_binding->IsRegistered();
 }
 
 FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::Register(
 	const FrameNativeSurfacePayloadTarget& target) noexcept
 {
+	if (m_destroying) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 	if (!target.IsValidIdentity()
 		|| target.width > kMaximumSurfaceDimension
 		|| target.height > kMaximumSurfaceDimension) {
 		return { EFrameNativeSurfacePayloadStatus::Invalid };
 	}
 
-	const bool sameLifetime = m_hasTarget
-		&& m_target.surfaceId == target.surfaceId
-		&& m_target.surfaceLifetimeEpoch == target.surfaceLifetimeEpoch;
+	const bool sameLifetime = HasTarget()
+		&& m_target->surfaceId == target.surfaceId
+		&& m_target->surfaceLifetimeEpoch == target.surfaceLifetimeEpoch;
 	if (sameLifetime) {
 		// A zero-sized update is an explicit close of the physical registration.
 		// Reopening it with the old lifetime would let a late payload from the
 		// previous HWND/layout generation become current again.
-		if (!m_registered && (m_target.width == 0 || m_target.height == 0)) {
+		if (!IsRegistered() && (m_target->width == 0 || m_target->height == 0)) {
 			return { EFrameNativeSurfacePayloadStatus::Stale };
 		}
 		return Update(target);
@@ -57,23 +224,21 @@ FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::Register(
 		return { EFrameNativeSurfacePayloadStatus::Stale };
 	}
 
-	CloseRegistered();
-	m_target = target;
-	m_hasTarget = true;
+	const auto binding = m_binding;
+	if (binding && binding->IsChanging()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
+	m_target.emplace(target);
 	m_lastSurfaceId = target.surfaceId;
 	m_lastLifetimeEpoch = target.surfaceLifetimeEpoch;
 	m_requestId = 0;
-	m_registration = {};
 	if (target.width == 0 || target.height == 0) {
+		if (binding && !binding->Close()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 		return { EFrameNativeSurfacePayloadStatus::ZeroSized };
 	}
-	if (!m_sink.IsUsable()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
-
-	const auto registration = MakeRegistration(target);
-	if (!EnsureRegistration(registration)) {
+	const auto status = VisibilityStatus(target, EFrameNativeSurfacePayloadStatus::Registered);
+	if (!binding || !binding->Change(MakeRegistration(target), true)) {
 		return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 	}
-	return { VisibilityStatus(target, EFrameNativeSurfacePayloadStatus::Registered) };
+	return { status };
 }
 
 FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::Update(
@@ -84,30 +249,33 @@ FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::Update(
 		|| target.height > kMaximumSurfaceDimension) {
 		return { EFrameNativeSurfacePayloadStatus::Invalid };
 	}
-	if (!m_hasTarget) return { EFrameNativeSurfacePayloadStatus::NotRegistered };
-	if (target.surfaceId != m_target.surfaceId
-		|| target.surfaceLifetimeEpoch != m_target.surfaceLifetimeEpoch) {
+	if (!HasTarget()) return { EFrameNativeSurfacePayloadStatus::NotRegistered };
+	if (target.surfaceId != m_target->surfaceId
+		|| target.surfaceLifetimeEpoch != m_target->surfaceLifetimeEpoch) {
 		return { EFrameNativeSurfacePayloadStatus::Stale };
 	}
-	if (target.deviceEpoch < m_target.deviceEpoch
-		|| target.displayEpoch < m_target.displayEpoch
-		|| target.layoutEpoch < m_target.layoutEpoch) {
+	if (target.deviceEpoch < m_target->deviceEpoch
+		|| target.displayEpoch < m_target->displayEpoch
+		|| target.layoutEpoch < m_target->layoutEpoch) {
 		return { EFrameNativeSurfacePayloadStatus::Stale };
 	}
 
+	const auto binding = m_binding;
+	if (binding && binding->IsChanging()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 	if (target.width == 0 || target.height == 0) {
-		CloseRegistered();
-		m_target = target;
+		m_target.emplace(target);
+		if (binding && !binding->Close()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 		return { EFrameNativeSurfacePayloadStatus::ZeroSized };
 	}
-	if (!m_sink.IsUsable()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
-
-	const auto registration = MakeRegistration(target);
-	if (!EnsureRegistration(registration)) {
+	if (m_target->width == 0 || m_target->height == 0) {
+		return { EFrameNativeSurfacePayloadStatus::Stale };
+	}
+	const auto staged = target;
+	if (!binding || !binding->Change(MakeRegistration(staged), false)) {
 		return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 	}
-	m_target = target;
-	return { VisibilityStatus(target, EFrameNativeSurfacePayloadStatus::Updated) };
+	m_target.emplace(staged);
+	return { VisibilityStatus(staged, EFrameNativeSurfacePayloadStatus::Updated) };
 }
 
 FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::Submit(
@@ -126,18 +294,18 @@ FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::CapturePending
 	// Each paint boundary supersedes the previous unpublished paint, including
 	// a failed/hidden capture. Never let a stale payload cross a later boundary.
 	DiscardPending();
-	if (!m_hasTarget || !m_registered) {
+	if (!HasTarget() || !IsRegistered()) {
 		return { EFrameNativeSurfacePayloadStatus::NotRegistered };
 	}
-	if (m_target.minimized) return { EFrameNativeSurfacePayloadStatus::Minimized };
-	if (!m_target.visible) return { EFrameNativeSurfacePayloadStatus::Hidden };
-	if (m_target.width == 0 || m_target.height == 0) {
+	if (m_target->minimized) return { EFrameNativeSurfacePayloadStatus::Minimized };
+	if (!m_target->visible) return { EFrameNativeSurfacePayloadStatus::Hidden };
+	if (m_target->width == 0 || m_target->height == 0) {
 		return { EFrameNativeSurfacePayloadStatus::ZeroSized };
 	}
 	if (sourceDc == nullptr) return { EFrameNativeSurfacePayloadStatus::NoSource };
 
 	RECT dirty{};
-	if (!ResolveDirtyRect(requestedDirtyRect, m_target.width, m_target.height, dirty)) {
+	if (!ResolveDirtyRect(requestedDirtyRect, m_target->width, m_target->height, dirty)) {
 		return { EFrameNativeSurfacePayloadStatus::NoDirtyPixels };
 	}
 	const auto dirtyWidth = static_cast<std::uint32_t>(dirty.right - dirty.left);
@@ -149,7 +317,7 @@ FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::CapturePending
 	if (m_requestId == (std::numeric_limits<std::uint64_t>::max)()) {
 		return { EFrameNativeSurfacePayloadStatus::RequestExhausted };
 	}
-	if (!EnsureStaging(m_target.width, m_target.height)) {
+	if (!EnsureStaging(m_target->width, m_target->height)) {
 		return { EFrameNativeSurfacePayloadStatus::CaptureFailed };
 	}
 	if (::BitBlt(m_stagingDc, dirty.left, dirty.top,
@@ -163,41 +331,41 @@ FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::CapturePending
 	try {
 		payload = std::make_shared<std::vector<std::uint8_t>>(payloadBytes);
 	}
-	catch (...) {
+	catch (const std::bad_alloc&) {
 		return { EFrameNativeSurfacePayloadStatus::PayloadTooLarge };
 	}
 
-	const auto* sourcePixels = static_cast<const std::uint8_t*>(m_stagingBits);
 	for (std::uint32_t row = 0; row < dirtyHeight; ++row) {
-		const auto* source = sourcePixels
-			+ static_cast<std::size_t>(dirty.top + static_cast<LONG>(row)) * m_stagingPitch
+		const auto offset = static_cast<std::size_t>(dirty.top + static_cast<LONG>(row)) * m_stagingPitch
 			+ static_cast<std::size_t>(dirty.left) * 4u;
+		const auto source = m_stagingPixels.subspan(offset, payloadPitch);
 		auto* destination = payload->data() + static_cast<std::size_t>(row) * payloadPitch;
-		std::copy_n(source, payloadPitch, destination);
+		std::copy(source.begin(), source.end(), destination);
 		for (std::uint32_t pixel = 0; pixel < dirtyWidth; ++pixel) {
 			destination[pixel * 4u + 3u] = 0xff;
 		}
 	}
 
-	FrameNativeSurfaceFrame frame{};
-	frame.surfaceId = m_target.surfaceId;
-	frame.surfaceLifetimeEpoch = m_target.surfaceLifetimeEpoch;
-	frame.deviceEpoch = m_target.deviceEpoch;
-	frame.displayEpoch = m_target.displayEpoch;
-	frame.layoutEpoch = m_target.layoutEpoch;
-	frame.requestId = m_requestId + 1;
-	frame.width = m_target.width;
-	frame.height = m_target.height;
-	frame.pitch = payloadPitch;
-	frame.dirtyRect = dirty;
-	frame.compactDirtyPayload = true;
-	frame.pixels = std::move(payload);
+	const FrameNativeSurfaceFrame frame{
+		.surfaceId = m_target->surfaceId,
+		.surfaceLifetimeEpoch = m_target->surfaceLifetimeEpoch,
+		.deviceEpoch = m_target->deviceEpoch,
+		.displayEpoch = m_target->displayEpoch,
+		.layoutEpoch = m_target->layoutEpoch,
+		.requestId = m_requestId + 1,
+		.width = m_target->width,
+		.height = m_target->height,
+		.pitch = payloadPitch,
+		.dirtyRect = dirty,
+		.compactDirtyPayload = true,
+		.pixels = std::move(payload),
+	};
 	if (!frame.IsValid()) return { EFrameNativeSurfacePayloadStatus::Invalid };
 
 	try {
-		m_pendingFrame = std::make_shared<const FrameNativeSurfaceFrame>(std::move(frame));
+		m_binding->ReplacePending(std::make_shared<const FrameNativeSurfaceFrame>(frame));
 	}
-	catch (...) {
+	catch (const std::bad_alloc&) {
 		return { EFrameNativeSurfacePayloadStatus::PayloadTooLarge };
 	}
 	++m_requestId;
@@ -206,84 +374,44 @@ FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::CapturePending
 
 FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::PublishPending() noexcept
 {
-	if (!m_hasTarget || !m_registered) {
+	const auto binding = m_binding;
+	if (!HasTarget() || !binding || !binding->IsRegistered()) {
 		return { EFrameNativeSurfacePayloadStatus::NotRegistered };
 	}
-	if (m_pendingFrame == nullptr) {
+	if (!binding->Pending()) {
 		return { EFrameNativeSurfacePayloadStatus::NoPending };
 	}
-	if (m_target.minimized) {
+	if (m_target->minimized) {
 		DiscardPending();
 		return { EFrameNativeSurfacePayloadStatus::Minimized };
 	}
-	if (!m_target.visible) {
+	if (!m_target->visible) {
 		DiscardPending();
 		return { EFrameNativeSurfacePayloadStatus::Hidden };
 	}
-	const auto& frame = *m_pendingFrame;
-	if (frame.surfaceId != m_target.surfaceId
-		|| frame.surfaceLifetimeEpoch != m_target.surfaceLifetimeEpoch
-		|| frame.deviceEpoch != m_target.deviceEpoch
-		|| frame.displayEpoch != m_target.displayEpoch
-		|| frame.layoutEpoch != m_target.layoutEpoch) {
+	const auto& frame = *binding->Pending();
+	if (frame.surfaceId != m_target->surfaceId
+		|| frame.surfaceLifetimeEpoch != m_target->surfaceLifetimeEpoch
+		|| frame.deviceEpoch != m_target->deviceEpoch
+		|| frame.displayEpoch != m_target->displayEpoch
+		|| frame.layoutEpoch != m_target->layoutEpoch
+		|| frame.width != m_target->width || frame.height != m_target->height) {
 		DiscardPending();
 		return { EFrameNativeSurfacePayloadStatus::Stale };
 	}
-	if (!m_sink.IsUsable()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
-	try {
-		if (!m_sink.submitFrame(m_pendingFrame)) {
-			return { EFrameNativeSurfacePayloadStatus::SinkRejected };
-		}
-	}
-	catch (...) {
-		return { EFrameNativeSurfacePayloadStatus::SinkRejected };
-	}
-	DiscardPending();
-	return { EFrameNativeSurfacePayloadStatus::Submitted };
+	return { binding->Publish() ? EFrameNativeSurfacePayloadStatus::Submitted
+		: EFrameNativeSurfacePayloadStatus::SinkRejected };
 }
 
 FrameNativeSurfacePayloadResult FrameNativeSurfacePayloadAdapter::Close() noexcept
 {
-	if (!m_hasTarget && !m_registered) {
+	if (!HasTarget() && !IsRegistered()) {
 		return { EFrameNativeSurfacePayloadStatus::AlreadyClosed };
 	}
-	CloseRegistered();
-	m_hasTarget = false;
-	m_target = {};
-	m_registration = {};
+	const auto binding = m_binding;
+	m_target.reset();
+	if (binding && !binding->Close()) return { EFrameNativeSurfacePayloadStatus::SinkRejected };
 	return { EFrameNativeSurfacePayloadStatus::Closed };
-}
-
-void FrameNativeSurfacePayloadAdapter::CloseRegistered() noexcept
-{
-	DiscardPending();
-	if (!m_registered) return;
-	try {
-		if (m_sink.closeSurface) {
-			m_sink.closeSurface(m_registration.presentation.surfaceId,
-				m_registration.presentation.surfaceLifetimeEpoch);
-		}
-	}
-	catch (...) {
-	}
-	m_registered = false;
-	m_registration = {};
-}
-
-void FrameNativeSurfacePayloadAdapter::ResetStaging() noexcept
-{
-	if (m_stagingDc != nullptr && m_stagingOriginalBitmap != nullptr) {
-		(void)::SelectObject(m_stagingDc, m_stagingOriginalBitmap);
-	}
-	if (m_stagingBitmap != nullptr) ::DeleteObject(m_stagingBitmap);
-	if (m_stagingDc != nullptr) ::DeleteDC(m_stagingDc);
-	m_stagingDc = nullptr;
-	m_stagingBitmap = nullptr;
-	m_stagingOriginalBitmap = nullptr;
-	m_stagingBits = nullptr;
-	m_stagingWidth = 0;
-	m_stagingHeight = 0;
-	m_stagingPitch = 0;
 }
 
 bool FrameNativeSurfacePayloadAdapter::EnsureStaging(
@@ -305,9 +433,8 @@ bool FrameNativeSurfacePayloadAdapter::EnsureStaging(
 		/ (static_cast<std::size_t>(nextWidth) * 4u)) {
 		return false;
 	}
-	HDC dc = m_stagingDc;
-	if (dc == nullptr) dc = ::CreateCompatibleDC(nullptr);
-	if (dc == nullptr) return false;
+	if (!m_stagingDc) m_stagingDc = ::CreateCompatibleDC(nullptr);
+	if (!m_stagingDc) return false;
 
 	BITMAPINFO info{};
 	info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -317,30 +444,21 @@ bool FrameNativeSurfacePayloadAdapter::EnsureStaging(
 	info.bmiHeader.biBitCount = 32;
 	info.bmiHeader.biCompression = BI_RGB;
 	void* bits = nullptr;
-	const auto bitmap = ::CreateDIBSection(dc, &info, DIB_RGB_COLORS,
-		&bits, nullptr, 0);
-	if (bitmap == nullptr || bits == nullptr) {
-		if (m_stagingDc == nullptr) ::DeleteDC(dc);
-		return false;
-	}
-	const auto previous = ::SelectObject(dc, bitmap);
-	if (previous == nullptr || previous == HGDI_ERROR) {
-		::DeleteObject(bitmap);
-		if (m_stagingDc == nullptr) ::DeleteDC(dc);
-		return false;
-	}
-	if (m_stagingDc == nullptr) {
-		m_stagingDc = dc;
+	cxx::ResourceHolder<&::DeleteObject, HBITMAP> bitmap(
+		::CreateDIBSection(m_stagingDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0));
+	if (!bitmap || bits == nullptr) return false;
+	const auto previous = ::SelectObject(m_stagingDc, bitmap);
+	if (previous == nullptr || previous == HGDI_ERROR) return false;
+	if (!m_stagingOriginalBitmap) {
+		m_stagingOriginalBitmap.updateBound(m_stagingDc.get());
 		m_stagingOriginalBitmap = previous;
 	}
-	else if (m_stagingBitmap != nullptr) {
-		::DeleteObject(m_stagingBitmap);
-	}
-	m_stagingBitmap = bitmap;
-	m_stagingBits = bits;
+	m_stagingBitmap = std::move(bitmap);
 	m_stagingWidth = nextWidth;
 	m_stagingHeight = nextHeight;
 	m_stagingPitch = nextWidth * 4u;
+	m_stagingPixels = { static_cast<const std::uint8_t*>(bits),
+		static_cast<std::size_t>(m_stagingPitch) * nextHeight };
 	return true;
 }
 
@@ -363,51 +481,22 @@ bool FrameNativeSurfacePayloadAdapter::ResolveDirtyRect(
 FrameNativeSurfaceRegistration FrameNativeSurfacePayloadAdapter::MakeRegistration(
 	const FrameNativeSurfacePayloadTarget& target) const noexcept
 {
-	FrameNativeSurfaceRegistration registration{};
-	registration.presentation.surfaceId = target.surfaceId;
-	registration.presentation.surfaceLifetimeEpoch = target.surfaceLifetimeEpoch;
-	registration.presentation.deviceEpoch = target.deviceEpoch;
-	registration.presentation.layoutEpoch = target.layoutEpoch;
-	registration.presentation.width = target.width;
-	registration.presentation.height = target.height;
-	registration.presentation.visible = target.visible && !target.minimized;
-	registration.targetWindow = registration.presentation.visible ? target.targetWindow : nullptr;
-	registration.x = target.x;
-	registration.y = target.y;
-	return registration;
-}
-
-bool FrameNativeSurfacePayloadAdapter::EnsureRegistration(
-	const FrameNativeSurfaceRegistration& registration) noexcept
-{
-	if (!registration.IsValid() || !m_sink.IsUsable()) return false;
-	try {
-		if (!m_registered) {
-			if (!m_sink.registerSurface(registration)) return false;
-			m_registration = registration;
-			m_registered = true;
-			return true;
-		}
-		if (SameRegistration(m_registration, registration)) return true;
-		if (!m_sink.updateSurface(registration)) return false;
-		m_registration = registration;
-		return true;
-	}
-	catch (...) {
-		return false;
-	}
+	const auto presentation = target.Presentation();
+	return {
+		.presentation = presentation,
+		.targetWindow = presentation.visible ? target.targetWindow : nullptr,
+		.x = target.x,
+		.y = target.y,
+	};
 }
 
 bool FrameNativeSurfacePayloadAdapter::SameRegistration(
 	const FrameNativeSurfaceRegistration& left,
 	const FrameNativeSurfaceRegistration& right) noexcept
 {
-	return left.presentation.surfaceId == right.presentation.surfaceId
-		&& left.presentation.surfaceLifetimeEpoch == right.presentation.surfaceLifetimeEpoch
+	return left.presentation.SameGeometry(right.presentation)
 		&& left.presentation.deviceEpoch == right.presentation.deviceEpoch
 		&& left.presentation.layoutEpoch == right.presentation.layoutEpoch
-		&& left.presentation.width == right.presentation.width
-		&& left.presentation.height == right.presentation.height
 		&& left.presentation.visible == right.presentation.visible
 		&& left.targetWindow == right.targetWindow
 		&& left.x == right.x && left.y == right.y;

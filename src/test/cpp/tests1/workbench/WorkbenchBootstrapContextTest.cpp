@@ -24,6 +24,7 @@ using platform::uri::Uri;
 using workbench::EWorkbenchBootstrapStatus;
 using workbench::ResolveWorkbenchBootstrapContext;
 using workbench::WorkbenchBootstrapRequest;
+using workbench::WorkbenchLaunchTargets;
 
 constexpr char kProfileId[] = "0123456789abcdef0123456789abcdef";
 constexpr char kOtherProfileId[] = "fedcba9876543210fedcba9876543210";
@@ -32,7 +33,7 @@ ProfileBootstrapSnapshot Profile()
 {
 	auto resolved = ResolveProfileBootstrapSnapshot(kProfileId, 5, L"C:\\Profiles\\Sakura");
 	EXPECT_TRUE(resolved.Resolved());
-	return std::move(*resolved.snapshot);
+	return std::move(resolved).TakeSnapshot();
 }
 
 UserDataProfileBootstrapSnapshot UserDataProfile(std::string authorityId = kProfileId, std::uint64_t generation = 5)
@@ -44,63 +45,60 @@ UserDataProfileBootstrapSnapshot UserDataProfile(std::string authorityId = kProf
 	};
 	auto resolved = ResolveUserDataProfileBootstrap(request, registry);
 	EXPECT_TRUE(resolved.Resolved());
-	return std::move(*resolved.snapshot);
+	return std::move(resolved).TakeSnapshot();
 }
 
 Uri Parse(const wchar_t* text)
 {
 	auto parsed = Uri::Parse(text);
 	EXPECT_TRUE(parsed);
-	return std::move(*parsed.value);
+	return std::move(parsed).TakeValue();
 }
 
 WorkbenchBootstrapRequest Request()
 {
-	return { Profile(), UserDataProfile(), L"window-alpha", std::nullopt, std::nullopt, {}, std::nullopt, std::nullopt };
+	return { Profile(), UserDataProfile(), L"window-alpha" };
 }
 
 TEST(WorkbenchBootstrapContext, EmptyLaunchCarriesAnExplicitEmptyWorkspace)
 {
 	auto result = ResolveWorkbenchBootstrapContext(Request());
 	ASSERT_TRUE(result.Resolved());
-	EXPECT_EQ(EWorkspaceKind::Empty, result.context->Workspace().kind);
-	EXPECT_TRUE(result.context->Workspace().folders.empty());
-	EXPECT_FALSE(result.context->Workspace().workspaceConfigUri);
-	EXPECT_EQ(L"empty:12:window-alpha", result.context->Workspace().workspaceIdentityKey);
+	EXPECT_EQ(EWorkspaceKind::Empty, result.Context()->Workspace().Kind());
+	EXPECT_TRUE(result.Context()->Workspace().Folders().empty());
+	EXPECT_FALSE(result.Context()->Workspace().WorkspaceConfigUri());
+	EXPECT_EQ(L"empty:12:window-alpha", result.Context()->Workspace().IdentityKey());
 }
 
 TEST(WorkbenchBootstrapContext, CopiesAndValidatesSeparatedProfileResources)
 {
 	auto result = ResolveWorkbenchBootstrapContext(Request());
 	ASSERT_TRUE(result.Resolved());
-	const auto& resources = result.context->ControlProfile().Resources();
+	const auto& resources = result.Context()->ControlProfile().Resources();
 	EXPECT_EQ(L"file:///C:/Profiles/Sakura/settings.json", resources.Settings().ToString());
 	EXPECT_EQ(L"file:///C:/Profiles/Sakura/tasks.json", resources.Tasks().ToString());
 	EXPECT_EQ(L"file:///C:/Profiles/Sakura/keybindings.json", resources.Keybindings().ToString());
 	EXPECT_EQ(L"file:///C:/Profiles/Sakura/snippets", resources.Snippets().ToString());
-	EXPECT_EQ(result.context->ControlProfile().ProfileId(), result.context->UserDataProfile().ControlAuthority().authorityId);
-	EXPECT_EQ(result.context->ControlProfile().AuthorityGeneration(), result.context->UserDataProfile().ControlAuthority().generation);
-	EXPECT_EQ(L"file:///C:/Profiles/Sakura/settings.json", result.context->UserDataProfile().Resources().Settings().ToString());
-	EXPECT_EQ(result.context->ControlProfile().Resources().Settings().ToString(), result.context->Profile().Resources().Settings().ToString());
+	EXPECT_EQ(result.Context()->ControlProfile().ProfileId(), result.Context()->UserDataProfile().ControlAuthority().AuthorityId());
+	EXPECT_EQ(result.Context()->ControlProfile().AuthorityGeneration(), result.Context()->UserDataProfile().ControlAuthority().Generation());
+	EXPECT_EQ(L"file:///C:/Profiles/Sakura/settings.json", result.Context()->UserDataProfile().Resources().Settings().ToString());
+	EXPECT_EQ(result.Context()->ControlProfile().Resources().Settings().ToString(), result.Context()->Profile().Resources().Settings().ToString());
 }
 
 TEST(WorkbenchBootstrapContext, RejectsASelectedUserDataProfilePinnedToAnotherControlAuthority)
 {
-	auto request = Request();
-	request.userDataProfile = UserDataProfile(kOtherProfileId, 5);
+	const auto result = ResolveWorkbenchBootstrapContext({ Profile(), UserDataProfile(kOtherProfileId, 5), L"window-alpha" });
 
-	const auto result = ResolveWorkbenchBootstrapContext(std::move(request));
-
-	EXPECT_EQ(EWorkbenchBootstrapStatus::InvalidUserDataProfileSnapshot, result.status);
+	EXPECT_EQ(EWorkbenchBootstrapStatus::InvalidUserDataProfileSnapshot, result.Status());
 	EXPECT_FALSE(result.Resolved());
-	EXPECT_FALSE(result.context);
+	EXPECT_FALSE(result.Context());
 }
 
 TEST(WorkbenchBootstrapContext, UserDataResourceRootsStaySeparatedFromTheControlProfileWhenNamedProfileIsSelected)
 {
 	UserDataProfileRegistry registry;
 	ASSERT_EQ(platform::profiles::UserDataProfileOperationStatus::Applied,
-		registry.Create({ L"named-profile-01", L"Named profile", platform::profiles::UserDataProfileKind::Normal, {}, {} }).status);
+		registry.Create({ L"named-profile-01", L"Named profile", platform::profiles::UserDataProfileKind::Normal, {}, {} }).Status());
 	UserDataProfileBootstrapRequest selection {
 		{ kProfileId, 5 }, L"C:\\Profiles\\Sakura", { L"named-profile-01", std::nullopt, std::nullopt },
 		UserDataProfileResourceRootMode::ProfileIdNamespace,
@@ -108,120 +106,109 @@ TEST(WorkbenchBootstrapContext, UserDataResourceRootsStaySeparatedFromTheControl
 	auto userData = ResolveUserDataProfileBootstrap(selection, registry);
 	ASSERT_TRUE(userData.Resolved());
 
-	auto request = Request();
-	request.userDataProfile = std::move(*userData.snapshot);
-	const auto result = ResolveWorkbenchBootstrapContext(std::move(request));
+	const auto result = ResolveWorkbenchBootstrapContext({ Profile(), std::move(userData).TakeSnapshot(), L"window-alpha" });
 
 	ASSERT_TRUE(result.Resolved());
-	EXPECT_EQ(L"named-profile-01", result.context->UserDataProfile().SelectedProfileId());
+	EXPECT_EQ(L"named-profile-01", result.Context()->UserDataProfile().SelectedProfileId());
 	EXPECT_EQ(L"file:///C:/Profiles/Sakura/user-data-profiles/named-profile-01/settings.json",
-		result.context->UserDataProfile().Resources().Settings().ToString());
-	EXPECT_EQ(L"file:///C:/Profiles/Sakura/settings.json", result.context->ControlProfile().Resources().Settings().ToString());
+		result.Context()->UserDataProfile().Resources().Settings().ToString());
+	EXPECT_EQ(L"file:///C:/Profiles/Sakura/settings.json", result.Context()->ControlProfile().Resources().Settings().ToString());
 }
 
 TEST(WorkbenchBootstrapContext, ExplicitFolderIsTheOnlyFolderWorkspaceShape)
 {
-	auto request = Request();
-	request.explicitFolderUri = Parse(L"file://localhost/C:/Repo");
-	auto result = ResolveWorkbenchBootstrapContext(std::move(request));
+	const auto result = ResolveWorkbenchBootstrapContext(Request(), {
+		.explicitFolderUri = Parse(L"file://localhost/C:/Repo"),
+	});
 	ASSERT_TRUE(result.Resolved());
-	EXPECT_EQ(EWorkspaceKind::Folder, result.context->Workspace().kind);
-	ASSERT_EQ(1U, result.context->Workspace().folders.size());
-	EXPECT_EQ(L"file:///C:/Repo", result.context->Workspace().folders.front().uri.ToString());
-	EXPECT_EQ(L"Repo", result.context->Workspace().folders.front().displayName);
+	EXPECT_EQ(EWorkspaceKind::Folder, result.Context()->Workspace().Kind());
+	ASSERT_EQ(1U, result.Context()->Workspace().Folders().size());
+	EXPECT_EQ(L"file:///C:/Repo", result.Context()->Workspace().Folders().front().uri.ToString());
+	EXPECT_EQ(L"Repo", result.Context()->Workspace().Folders().front().displayName);
 }
 
 TEST(WorkbenchBootstrapContext, ExplicitWorkspaceKeepsItsMultiRootDescriptors)
 {
-	auto request = Request();
-	request.explicitWorkspaceConfigUri = Parse(L"file:///C:/Work/demo.code-workspace");
-	request.workspaceFolders = { { Parse(L"file:///C:/One"), L"one" }, { Parse(L"file:///C:/Two"), L"two" } };
-	auto result = ResolveWorkbenchBootstrapContext(std::move(request));
+	const auto result = ResolveWorkbenchBootstrapContext(Request(), {
+		.explicitWorkspaceConfigUri = Parse(L"file:///C:/Work/demo.code-workspace"),
+		.workspaceFolders = std::vector<WorkspaceFolderDescriptor>{ { Parse(L"file:///C:/One"), L"one" }, { Parse(L"file:///C:/Two"), L"two" } },
+	});
 	ASSERT_TRUE(result.Resolved());
-	EXPECT_EQ(EWorkspaceKind::Workspace, result.context->Workspace().kind);
-	ASSERT_TRUE(result.context->Workspace().workspaceConfigUri);
-	EXPECT_EQ(2U, result.context->Workspace().folders.size());
+	EXPECT_EQ(EWorkspaceKind::Workspace, result.Context()->Workspace().Kind());
+	ASSERT_TRUE(result.Context()->Workspace().WorkspaceConfigUri());
+	EXPECT_EQ(2U, result.Context()->Workspace().Folders().size());
 }
 
 TEST(WorkbenchBootstrapContext, OpenedFileNeverEstablishesWorkspace)
 {
-	auto request = Request();
-	request.initialDocumentUri = Parse(L"file:///C:/Outside/readme.md");
-	auto result = ResolveWorkbenchBootstrapContext(std::move(request));
+	const auto result = ResolveWorkbenchBootstrapContext(Request(), {
+		.initialDocumentUri = Parse(L"file:///C:/Outside/readme.md"),
+	});
 	ASSERT_TRUE(result.Resolved());
-	EXPECT_EQ(EWorkspaceKind::Empty, result.context->Workspace().kind);
-	ASSERT_TRUE(result.context->InitialDocumentUri());
-	EXPECT_EQ(L"file:///C:/Outside/readme.md", result.context->InitialDocumentUri()->ToString());
+	EXPECT_EQ(EWorkspaceKind::Empty, result.Context()->Workspace().Kind());
+	ASSERT_TRUE(result.Context()->InitialDocumentUri());
+	EXPECT_EQ(L"file:///C:/Outside/readme.md", result.Context()->InitialDocumentUri()->ToString());
 }
 
 TEST(WorkbenchBootstrapContext, TerminalFallbackIsSeparateFromWorkspaceAndDocument)
 {
-	auto request = Request();
-	request.initialDocumentUri = Parse(L"file:///C:/Outside/readme.md");
-	request.terminalLaunchDirectoryUri = Parse(L"file:///C:/Launch");
-	auto result = ResolveWorkbenchBootstrapContext(std::move(request));
+	const auto result = ResolveWorkbenchBootstrapContext(Request(), {
+		.initialDocumentUri = Parse(L"file:///C:/Outside/readme.md"),
+		.terminalLaunchDirectoryUri = Parse(L"file:///C:/Launch"),
+	});
 	ASSERT_TRUE(result.Resolved());
-	EXPECT_EQ(EWorkspaceKind::Empty, result.context->Workspace().kind);
-	ASSERT_TRUE(result.context->TerminalLaunchDirectoryUri());
-	EXPECT_EQ(L"file:///C:/Launch", result.context->TerminalLaunchDirectoryUri()->ToString());
+	EXPECT_EQ(EWorkspaceKind::Empty, result.Context()->Workspace().Kind());
+	ASSERT_TRUE(result.Context()->TerminalLaunchDirectoryUri());
+	EXPECT_EQ(L"file:///C:/Launch", result.Context()->TerminalLaunchDirectoryUri()->ToString());
 }
 
 TEST(WorkbenchBootstrapContext, RejectsInvalidShapesAndDuplicateWorkspaceFolders)
 {
-	struct Case {
-		WorkbenchBootstrapRequest request;
-		EWorkbenchBootstrapStatus expected;
-	};
-	std::vector<Case> cases;
-	{
-		auto request = Request(); request.windowInstanceIdentity.clear();
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidWindowInstanceIdentity });
-	}
-	{
-		auto request = Request(); request.explicitFolderUri = Parse(L"file:///C:/One"); request.explicitWorkspaceConfigUri = Parse(L"file:///C:/demo.code-workspace");
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidWorkspaceShape });
-	}
-	{
-		auto request = Request(); request.workspaceFolders.push_back({ Parse(L"file:///C:/One"), L"one" });
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidWorkspaceShape });
-	}
-	{
-		auto request = Request(); request.explicitFolderUri = Parse(L"file:///C:/One?bad");
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidFolderUri });
-	}
-	{
-		auto request = Request(); request.explicitWorkspaceConfigUri = Parse(L"file:///C:/demo.code-workspace#bad");
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidWorkspaceConfigUri });
-	}
-	{
-		auto request = Request(); request.explicitWorkspaceConfigUri = Parse(L"file:///C:/demo.code-workspace"); request.workspaceFolders = { { Parse(L"file:///C:/One"), L"one" }, { Parse(L"file://localhost/c:/one"), L"alias" } };
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::DuplicateWorkspaceFolderIdentity });
-	}
-	{
-		auto request = Request(); request.explicitWorkspaceConfigUri = Parse(L"file:///C:/demo.code-workspace"); request.workspaceFolders = { { Parse(L"file:///C:/One"), L"" } };
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidFolderDisplayName });
-	}
-	{
-		auto request = Request(); request.initialDocumentUri = Parse(L"untitled:");
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidInitialDocumentUri });
-	}
-	{
-		auto request = Request(); request.terminalLaunchDirectoryUri = Parse(L"file:///C:/Launch?bad");
-		cases.push_back({ std::move(request), EWorkbenchBootstrapStatus::InvalidTerminalLaunchDirectoryUri });
-	}
-	for (auto& testCase : cases) {
-		auto result = ResolveWorkbenchBootstrapContext(std::move(testCase.request));
-		EXPECT_EQ(testCase.expected, result.status);
+	const auto missingWindow = ResolveWorkbenchBootstrapContext({ Profile(), UserDataProfile(), L"" });
+	EXPECT_EQ(EWorkbenchBootstrapStatus::InvalidWindowInstanceIdentity, missingWindow.Status());
+	EXPECT_FALSE(missingWindow.Resolved());
+	EXPECT_FALSE(missingWindow.Context());
+
+	const auto reject = [](const WorkbenchLaunchTargets& targets, EWorkbenchBootstrapStatus expected) {
+		const auto result = ResolveWorkbenchBootstrapContext(Request(), targets);
+		EXPECT_EQ(expected, result.Status());
 		EXPECT_FALSE(result.Resolved());
-		EXPECT_FALSE(result.context);
-	}
+		EXPECT_FALSE(result.Context());
+	};
+	const auto folder = Parse(L"file:///C:/One");
+	const auto workspace = Parse(L"file:///C:/demo.code-workspace");
+	reject({ .explicitFolderUri = folder, .explicitWorkspaceConfigUri = workspace },
+		EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
+	reject({ .workspaceFolders = { { folder, L"one" } } }, EWorkbenchBootstrapStatus::InvalidWorkspaceShape);
+	reject({ .explicitFolderUri = Parse(L"file:///C:/One?bad") }, EWorkbenchBootstrapStatus::InvalidFolderUri);
+	reject({ .explicitWorkspaceConfigUri = Parse(L"file:///C:/demo.code-workspace#bad") },
+		EWorkbenchBootstrapStatus::InvalidWorkspaceConfigUri);
+	reject({ .explicitWorkspaceConfigUri = workspace,
+		.workspaceFolders = { { folder, L"one" }, { Parse(L"file://localhost/c:/one"), L"alias" } } },
+		EWorkbenchBootstrapStatus::DuplicateWorkspaceFolderIdentity);
+	reject({ .explicitWorkspaceConfigUri = workspace, .workspaceFolders = { { folder, L"" } } },
+		EWorkbenchBootstrapStatus::InvalidFolderDisplayName);
+	reject({ .initialDocumentUri = Parse(L"untitled:") }, EWorkbenchBootstrapStatus::InvalidInitialDocumentUri);
+	reject({ .terminalLaunchDirectoryUri = Parse(L"file:///C:/Launch?bad") },
+		EWorkbenchBootstrapStatus::InvalidTerminalLaunchDirectoryUri);
+}
+
+TEST(WorkbenchBootstrapContext, TakingAResolvedContextConsumesItsResult)
+{
+	auto result = ResolveWorkbenchBootstrapContext(Request());
+	ASSERT_TRUE(result.Resolved());
+	const auto context = std::move(result).TakeContext();
+	EXPECT_EQ(L"window-alpha", context.WindowInstanceIdentity());
+	EXPECT_EQ(EWorkbenchBootstrapStatus::ContextTaken, result.Status());
+	EXPECT_FALSE(result.Resolved());
+	EXPECT_FALSE(result.Context());
 }
 
 TEST(WorkbenchBootstrapContext, InvalidProfileResolverResultCannotBecomeABootstrapContext)
 {
 	auto profile = ResolveProfileBootstrapSnapshot("invalid", 1, L"C:\\Profiles\\Sakura");
-	EXPECT_EQ(platform::profiles::ProfileBootstrapSnapshotStatus::InvalidProfileId, profile.status);
-	EXPECT_FALSE(profile.snapshot);
+	EXPECT_EQ(platform::profiles::ProfileBootstrapSnapshotStatus::InvalidProfileId, profile.Status());
+	EXPECT_FALSE(profile.Snapshot());
 }
 
 } // namespace

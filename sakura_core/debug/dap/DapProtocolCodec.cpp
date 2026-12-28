@@ -8,6 +8,7 @@
 
 #include "debug/dap/DapProtocolCodec.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cctype>
 #include <limits>
@@ -20,18 +21,18 @@ namespace {
 
 enum class EJsonValueKind : std::uint8_t { Null, Boolean, Number, String, Array, Object };
 
+// Root member names are unique. The same index rejects duplicates and
+// serves typed envelope lookups. Raw slices borrow the frame until commit.
 struct JsonMember final {
-	std::string name;
-	EJsonValueKind kind = EJsonValueKind::Null;
-	std::string stringValue;
-	std::string_view rawValue;
+	JsonMember(EJsonValueKind type, std::string text, std::string_view raw) noexcept
+		: kind(type), stringValue(std::move(text)), rawValue(raw) {}
+
+	const EJsonValueKind kind;
+	const std::string stringValue;
+	const std::string_view rawValue;
 };
 
-enum class EDecodeResult : std::uint8_t {
-	Succeeded,
-	InvalidJson,
-	InvalidEnvelope,
-};
+using JsonMembers = std::map<std::string, JsonMember, std::less<>>;
 
 bool IsJsonWhitespace(char value) noexcept
 {
@@ -84,23 +85,23 @@ class StrictJsonParser final {
 public:
 	StrictJsonParser(std::string_view input, std::size_t maximumDepth) : m_input(input), m_maximumDepth(maximumDepth) {}
 
-	bool ParseRootObject(std::vector<JsonMember>& members)
+	bool ParseRootObject(JsonMembers& members)
 	{
 		SkipWhitespace();
 		if (!Consume('{')) return false;
 		SkipWhitespace();
 		if (Consume('}')) { SkipWhitespace(); return AtEnd(); }
 		while (true) {
-			JsonMember member;
-			if (!ParseString(member.name)) return false;
-			if (!m_memberNames.emplace(member.name, true).second) return false;
+			std::string name;
+			if (!ParseString(name) || members.contains(name)) return false;
 			SkipWhitespace();
 			if (!Consume(':')) return false;
 			SkipWhitespace();
 			const auto valueStart = m_position;
-			if (!ParseValue(1, member.kind, &member.stringValue)) return false;
-			member.rawValue = m_input.substr(valueStart, m_position - valueStart);
-			members.emplace_back(std::move(member));
+			EJsonValueKind kind;
+			std::string text;
+			if (!ParseValue(1, kind, &text)) return false;
+			members.try_emplace(std::move(name), kind, std::move(text), m_input.substr(valueStart, m_position - valueStart));
 			SkipWhitespace();
 			if (Consume('}')) { SkipWhitespace(); return AtEnd(); }
 			if (!Consume(',')) return false;
@@ -252,13 +253,12 @@ private:
 	std::string_view m_input;
 	std::size_t m_maximumDepth;
 	std::size_t m_position = 0;
-	std::map<std::string, bool, std::less<>> m_memberNames;
 };
 
-const JsonMember* FindMember(const std::vector<JsonMember>& members, std::string_view name)
+const JsonMember* FindMember(const JsonMembers& members, std::string_view name)
 {
-	for (const auto& member : members) if (member.name == name) return &member;
-	return nullptr;
+	const auto entry = members.find(name);
+	return entry == members.end() ? nullptr : &entry->second;
 }
 
 bool PositiveSequence(const JsonMember* member, std::uint64_t& result) noexcept
@@ -268,67 +268,54 @@ bool PositiveSequence(const JsonMember* member, std::uint64_t& result) noexcept
 	return error == std::errc{} && end == member->rawValue.data() + member->rawValue.size() && result != 0;
 }
 
-bool NonEmptyString(const JsonMember* member, std::string& result)
+bool ReadOptionalObject(const JsonMembers& members, std::string_view key, std::optional<std::string>& result)
 {
-	if (member == nullptr || member->kind != EJsonValueKind::String || member->stringValue.empty()) return false;
-	result = member->stringValue;
+	const auto* member = FindMember(members, key);
+	if (!member) return true;
+	if (member->kind != EJsonValueKind::Object) return false;
+	result.emplace(member->rawValue);
 	return true;
 }
 
-EDecodeResult DecodeMessage(std::string_view body, std::size_t maximumDepth, DapMessage& message)
+// Decode into owned fields before transferring the raw frame. A malformed
+// envelope never publishes a partial request, response or event.
+EDapProtocolCodecError DecodeMessage(std::string& body, std::size_t maximumDepth, std::vector<DapMessage>& messages)
 {
-	std::vector<JsonMember> members;
+	JsonMembers members;
 	StrictJsonParser parser(body, maximumDepth);
-	if (!parser.ParseRootObject(members)) return EDecodeResult::InvalidJson;
+	if (!parser.ParseRootObject(members)) return EDapProtocolCodecError::InvalidJson;
 	const auto* type = FindMember(members, "type");
-	if (type == nullptr || type->kind != EJsonValueKind::String) return EDecodeResult::InvalidEnvelope;
+	if (type == nullptr || type->kind != EJsonValueKind::String) return EDapProtocolCodecError::InvalidEnvelope;
 	std::uint64_t sequence = 0;
-	if (!PositiveSequence(FindMember(members, "seq"), sequence)) return EDecodeResult::InvalidEnvelope;
+	if (!PositiveSequence(FindMember(members, "seq"), sequence)) return EDapProtocolCodecError::InvalidEnvelope;
+	const bool event = type->stringValue == "event";
+	const auto* name = FindMember(members, event ? "event" : "command");
+	if (!name || name->kind != EJsonValueKind::String || name->stringValue.empty()) return EDapProtocolCodecError::InvalidEnvelope;
+	std::optional<std::string> payload;
 	if (type->stringValue == "request") {
-		DapRequest request;
-		request.seq = sequence;
-		if (!NonEmptyString(FindMember(members, "command"), request.command)) return EDecodeResult::InvalidEnvelope;
-		if (const auto* arguments = FindMember(members, "arguments")) {
-			if (arguments->kind != EJsonValueKind::Object) return EDecodeResult::InvalidEnvelope;
-			request.argumentsJson = std::string(arguments->rawValue);
-		}
-		request.rawJson.assign(body);
-		message = std::move(request);
-		return EDecodeResult::Succeeded;
-	}
-	if (type->stringValue == "response") {
-		DapResponse response;
-		response.seq = sequence;
-		if (!PositiveSequence(FindMember(members, "request_seq"), response.requestSeq)
-			|| !NonEmptyString(FindMember(members, "command"), response.command)) return EDecodeResult::InvalidEnvelope;
+		if (!ReadOptionalObject(members, "arguments", payload)) return EDapProtocolCodecError::InvalidEnvelope;
+		messages.emplace_back(std::in_place_type<DapRequest>, sequence, name->stringValue, std::move(payload), std::move(body));
+	} else if (type->stringValue == "response") {
+		std::uint64_t request = 0;
+		if (!PositiveSequence(FindMember(members, "request_seq"), request)) return EDapProtocolCodecError::InvalidEnvelope;
 		const auto* success = FindMember(members, "success");
-		if (success == nullptr || success->kind != EJsonValueKind::Boolean) return EDecodeResult::InvalidEnvelope;
-		response.success = success->rawValue == "true";
+		if (!success || success->kind != EJsonValueKind::Boolean) return EDapProtocolCodecError::InvalidEnvelope;
+		const bool succeeded = success->rawValue == "true";
+		std::optional<std::string> message;
 		if (const auto* text = FindMember(members, "message")) {
-			if (text->kind != EJsonValueKind::String) return EDecodeResult::InvalidEnvelope;
-			response.message = text->stringValue;
+			if (text->kind != EJsonValueKind::String) return EDapProtocolCodecError::InvalidEnvelope;
+			message = text->stringValue;
 		}
-		if (const auto* bodyMember = FindMember(members, "body")) {
-			if (bodyMember->kind != EJsonValueKind::Object) return EDecodeResult::InvalidEnvelope;
-			response.bodyJson = std::string(bodyMember->rawValue);
-		}
-		response.rawJson.assign(body);
-		message = std::move(response);
-		return EDecodeResult::Succeeded;
+		if (!ReadOptionalObject(members, "body", payload)) return EDapProtocolCodecError::InvalidEnvelope;
+		messages.emplace_back(std::in_place_type<DapResponse>, sequence, request, succeeded,
+			name->stringValue, std::move(message), std::move(payload), std::move(body));
+	} else if (event) {
+		if (!ReadOptionalObject(members, "body", payload)) return EDapProtocolCodecError::InvalidEnvelope;
+		messages.emplace_back(std::in_place_type<DapEvent>, sequence, name->stringValue, std::move(payload), std::move(body));
+	} else {
+		return EDapProtocolCodecError::InvalidEnvelope;
 	}
-	if (type->stringValue == "event") {
-		DapEvent event;
-		event.seq = sequence;
-		if (!NonEmptyString(FindMember(members, "event"), event.event)) return EDecodeResult::InvalidEnvelope;
-		if (const auto* bodyMember = FindMember(members, "body")) {
-			if (bodyMember->kind != EJsonValueKind::Object) return EDecodeResult::InvalidEnvelope;
-			event.bodyJson = std::string(bodyMember->rawValue);
-		}
-		event.rawJson.assign(body);
-		message = std::move(event);
-		return EDecodeResult::Succeeded;
-	}
-	return EDecodeResult::InvalidEnvelope;
+	return EDapProtocolCodecError::None;
 }
 
 void AppendJsonString(std::string_view value, std::string& json)
@@ -358,7 +345,7 @@ void AppendJsonString(std::string_view value, std::string& json)
 bool IsValidObject(std::string_view value, std::size_t maximumDepth)
 {
 	if (!ValidateUtf8(value)) return false;
-	std::vector<JsonMember> members;
+	JsonMembers members;
 	StrictJsonParser parser(value, maximumDepth);
 	return parser.ParseRootObject(members);
 }
@@ -368,23 +355,23 @@ bool EncodeMessage(const DapMessage& message, std::size_t maximumDepth, std::str
 	json.clear();
 	return std::visit([&](const auto& typed) -> bool {
 		using T = std::decay_t<decltype(typed)>;
-		if (typed.seq == 0) return false;
-		json = "{\"seq\":" + std::to_string(typed.seq);
+		if (typed.Sequence() == 0) return false;
+		json = "{\"seq\":" + std::to_string(typed.Sequence());
 		if constexpr (std::is_same_v<T, DapRequest>) {
-			if (typed.command.empty() || (typed.argumentsJson && !IsValidObject(*typed.argumentsJson, maximumDepth))) return false;
-			json += ",\"type\":\"request\",\"command\":"; AppendJsonString(typed.command, json);
-			if (typed.argumentsJson) json += ",\"arguments\":" + *typed.argumentsJson;
+			if (typed.Command().empty() || (typed.ArgumentsJson() && !IsValidObject(*typed.ArgumentsJson(), maximumDepth))) return false;
+			json += ",\"type\":\"request\",\"command\":"; AppendJsonString(typed.Command(), json);
+			if (typed.ArgumentsJson()) json += ",\"arguments\":" + *typed.ArgumentsJson();
 		} else if constexpr (std::is_same_v<T, DapResponse>) {
-			if (typed.requestSeq == 0 || typed.command.empty() || (typed.bodyJson && !IsValidObject(*typed.bodyJson, maximumDepth))) return false;
-			json += ",\"type\":\"response\",\"request_seq\":" + std::to_string(typed.requestSeq)
-				+ ",\"success\":" + (typed.success ? "true" : "false") + ",\"command\":";
-			AppendJsonString(typed.command, json);
-			if (typed.message) { json += ",\"message\":"; AppendJsonString(*typed.message, json); }
-			if (typed.bodyJson) json += ",\"body\":" + *typed.bodyJson;
+			if (typed.RequestSequence() == 0 || typed.Command().empty() || (typed.BodyJson() && !IsValidObject(*typed.BodyJson(), maximumDepth))) return false;
+			json += ",\"type\":\"response\",\"request_seq\":" + std::to_string(typed.RequestSequence())
+				+ ",\"success\":" + (typed.Success() ? "true" : "false") + ",\"command\":";
+			AppendJsonString(typed.Command(), json);
+			if (typed.Message()) { json += ",\"message\":"; AppendJsonString(*typed.Message(), json); }
+			if (typed.BodyJson()) json += ",\"body\":" + *typed.BodyJson();
 		} else {
-			if (typed.event.empty() || (typed.bodyJson && !IsValidObject(*typed.bodyJson, maximumDepth))) return false;
-			json += ",\"type\":\"event\",\"event\":"; AppendJsonString(typed.event, json);
-			if (typed.bodyJson) json += ",\"body\":" + *typed.bodyJson;
+			if (typed.Name().empty() || (typed.BodyJson() && !IsValidObject(*typed.BodyJson(), maximumDepth))) return false;
+			json += ",\"type\":\"event\",\"event\":"; AppendJsonString(typed.Name(), json);
+			if (typed.BodyJson()) json += ",\"body\":" + *typed.BodyJson();
 		}
 		json += '}';
 		return ValidateUtf8(json);
@@ -401,8 +388,8 @@ CDapProtocolCodec::CDapProtocolCodec(DapProtocolCodecLimits limits) noexcept
 
 DapProtocolCodecResult CDapProtocolCodec::Feed(std::string_view bytes, std::vector<DapMessage>& completedMessages)
 {
-	if (m_state == EDapProtocolCodecState::Stopped) return { EDapProtocolCodecStatus::Stopped, EDapProtocolCodecError::None, 0 };
-	if (m_state == EDapProtocolCodecState::Failed) return { EDapProtocolCodecStatus::Failed, m_error, 0 };
+	if (m_state == EDapProtocolCodecState::Stopped) return DapProtocolCodecResult::Stopped();
+	if (m_state == EDapProtocolCodecState::Failed) return DapProtocolCodecResult::Failed(m_error, 0);
 
 	std::size_t completed = 0;
 	for (std::size_t index = 0; index < bytes.size(); ++index) {
@@ -419,25 +406,24 @@ DapProtocolCodecResult CDapProtocolCodec::Feed(std::string_view bytes, std::vect
 		m_body.push_back(value);
 		if (m_body.size() == m_expectedBodyBytes) {
 			if (completed >= m_limits.maximumMessagesPerFeed) { Fail(EDapProtocolCodecError::OutputLimitExceeded); break; }
-			auto result = FinishBody(completedMessages);
-			if (result.status == EDapProtocolCodecStatus::Failed) return { result.status, result.error, completed };
+			if (!FinishBody(completedMessages)) break;
 			++completed;
 			if (completed >= m_limits.maximumMessagesPerFeed && index + 1 < bytes.size()) { Fail(EDapProtocolCodecError::OutputLimitExceeded); break; }
 		}
 	}
-	if (m_state == EDapProtocolCodecState::Failed) return { EDapProtocolCodecStatus::Failed, m_error, completed };
-	return { completed == 0 ? EDapProtocolCodecStatus::NeedsMore : EDapProtocolCodecStatus::Completed, EDapProtocolCodecError::None, completed };
+	if (m_state == EDapProtocolCodecState::Failed) return DapProtocolCodecResult::Failed(m_error, completed);
+	return DapProtocolCodecResult::Completed(completed);
 }
 
 DapProtocolCodecResult CDapProtocolCodec::Encode(const DapMessage& message, std::string& frame) const
 {
-	if (m_state == EDapProtocolCodecState::Stopped) return { EDapProtocolCodecStatus::Stopped, EDapProtocolCodecError::None, 0 };
-	if (m_state == EDapProtocolCodecState::Failed) return { EDapProtocolCodecStatus::Failed, m_error, 0 };
+	if (m_state == EDapProtocolCodecState::Stopped) return DapProtocolCodecResult::Stopped();
+	if (m_state == EDapProtocolCodecState::Failed) return DapProtocolCodecResult::Failed(m_error, 0);
 	std::string body;
-	if (!EncodeMessage(message, m_limits.maximumJsonDepth, body)) return { EDapProtocolCodecStatus::Failed, EDapProtocolCodecError::InvalidMessage, 0 };
-	if (body.size() > m_limits.maximumBodyBytes) return { EDapProtocolCodecStatus::Failed, EDapProtocolCodecError::EncodedFrameTooLarge, 0 };
+	if (!EncodeMessage(message, m_limits.maximumJsonDepth, body)) return DapProtocolCodecResult::Failed(EDapProtocolCodecError::InvalidMessage, 0);
+	if (body.size() > m_limits.maximumBodyBytes) return DapProtocolCodecResult::Failed(EDapProtocolCodecError::EncodedFrameTooLarge, 0);
 	frame = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-	return { EDapProtocolCodecStatus::Completed, EDapProtocolCodecError::None, 1 };
+	return DapProtocolCodecResult::Completed(1);
 }
 
 void CDapProtocolCodec::Stop() noexcept
@@ -472,10 +458,13 @@ bool CDapProtocolCodec::FinishHeader()
 		return false;
 	}
 	std::string_view value = line.substr(prefix.size());
-	if (value.empty()) { Fail(EDapProtocolCodecError::InvalidContentLength); return false; }
-	if (value.front() == ' ') value.remove_prefix(1);
-	if (value.empty()) { Fail(EDapProtocolCodecError::InvalidContentLength); return false; }
-	for (const auto digit : value) if (digit < '0' || digit > '9') { Fail(EDapProtocolCodecError::InvalidContentLength); return false; }
+	if (value.starts_with(' ')) value.remove_prefix(1);
+	// Validate the entire field first: a trailing non-digit is malformed even
+	// when the preceding decimal digits alone would overflow the length.
+	if (value.empty() || !std::ranges::all_of(value, [](char digit) { return digit >= '0' && digit <= '9'; })) {
+		Fail(EDapProtocolCodecError::InvalidContentLength);
+		return false;
+	}
 	std::uint64_t length = 0;
 	const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), length);
 	if (error == std::errc::result_out_of_range) { Fail(EDapProtocolCodecError::ContentLengthOverflow); return false; }
@@ -490,19 +479,18 @@ bool CDapProtocolCodec::FinishHeader()
 	return true;
 }
 
-DapProtocolCodecResult CDapProtocolCodec::FinishBody(std::vector<DapMessage>& completedMessages)
+bool CDapProtocolCodec::FinishBody(std::vector<DapMessage>& completedMessages)
 {
-	DapMessage message;
-	if (!ValidateUtf8(m_body)) { Fail(EDapProtocolCodecError::InvalidUtf8); return { EDapProtocolCodecStatus::Failed, m_error, 0 }; }
-	const auto decoded = DecodeMessage(m_body, m_limits.maximumJsonDepth, message);
-	if (decoded != EDecodeResult::Succeeded) {
-		Fail(decoded == EDecodeResult::InvalidJson ? EDapProtocolCodecError::InvalidJson : EDapProtocolCodecError::InvalidEnvelope);
-		return { EDapProtocolCodecStatus::Failed, m_error, 0 };
+	const auto error = ValidateUtf8(m_body)
+		? DecodeMessage(m_body, m_limits.maximumJsonDepth, completedMessages)
+		: EDapProtocolCodecError::InvalidUtf8;
+	if (error != EDapProtocolCodecError::None) {
+		Fail(error);
+		return false;
 	}
-	completedMessages.emplace_back(std::move(message));
 	ClearPartialInput();
 	m_state = EDapProtocolCodecState::ReadingHeader;
-	return { EDapProtocolCodecStatus::Completed, EDapProtocolCodecError::None, 1 };
+	return true;
 }
 
 void CDapProtocolCodec::Fail(EDapProtocolCodecError error) noexcept

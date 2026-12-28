@@ -5,7 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
-#include "terminal/window/TerminalRenderMapping.h"
+#include "terminal/presentation/TerminalRenderMapping.h"
 #include "terminal/model/TerminalReflow.h"
 
 #include <algorithm>
@@ -170,7 +170,7 @@ std::wstring ExtractTerminalSelection( const TerminalModel& model, TerminalSelec
 		// written space at a wrap point is kept, while the unwritten gap a
 		// wide cell or a short boundary row leaves adds nothing.
 		const auto end = rowIndex == active.row ? std::min(active.column, row->Columns())
-			: (row->wrapped ? TerminalRowWrittenEnd(*row) : row->Columns());
+			: (row->Wrapped() ? TerminalRowWrittenEnd(*row) : row->Columns());
 		std::wstring line;
 		for( auto column = begin; column < end; ++column ) {
 			const auto& cell = row->CellAt(column);
@@ -184,11 +184,11 @@ std::wstring ExtractTerminalSelection( const TerminalModel& model, TerminalSelec
 			if( cell.length == 0 ) line.push_back(L' ');
 			else line.append(cell.Text());
 		}
-		if( rowIndex != active.row && !row->wrapped ) {
+		if( rowIndex != active.row && !row->Wrapped() ) {
 			while( !line.empty() && line.back() == L' ' ) line.pop_back();
 		}
 		result += line;
-		if( rowIndex != active.row && !row->wrapped ) result += L"\r\n";
+		if( rowIndex != active.row && !row->Wrapped() ) result += L"\r\n";
 		if( rowIndex == active.row ) break;
 	}
 	return result;

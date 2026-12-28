@@ -77,27 +77,27 @@ using SteadyClock = std::chrono::steady_clock;
 	int info )
 {
 	if( info != FL_OBJ_DEFINITION && info != FL_OBJ_NAMESPACE && info != FL_OBJ_GLOBAL ) {
-		if( const auto found = result.appendText.find(info); found != result.appendText.end() ) {
+		if( const auto found = result.AppendText().find(info); found != result.AppendText().end() ) {
 			label += found->second;
 		}
 	}
 	return label;
 }
 
-void BuildTreePlan( OutlineParseResult& result, const OutlineParserWorker::CancelToken& cancelToken )
+std::vector<OutlineTreeNodeDto> BuildTreePlan(
+	const OutlineParseResult& result, const OutlineParserWorker::CancelToken& cancelToken )
 {
-	result.TreeNodes().clear();
-	result.TreeNodes().reserve(result.symbols.size() + result.symbols.size() / 2);
+	std::vector<OutlineTreeNodeDto> nodes;
+	nodes.reserve(result.Symbols().size() + result.Symbols().size() / 2);
 	std::map<std::wstring, int> classNodes;
 	int globalNode = -1;
 
-	for( std::size_t symbolIndex = 0; symbolIndex < result.symbols.size(); ++symbolIndex ) {
+	for( std::size_t symbolIndex = 0; symbolIndex < result.Symbols().size(); ++symbolIndex ) {
 		if( IsCancelled(cancelToken) ) {
-			result.TreeNodes().clear();
-			return;
+			return {};
 		}
-		const auto& symbol = result.symbols[symbolIndex];
-		const auto parts = SplitQualifiedName(symbol.name);
+		const auto& symbol = result.Symbols()[symbolIndex];
+		const auto parts = SplitQualifiedName(symbol.Name());
 		int parentNode = -1;
 		if( parts.size() > 1 ) {
 			std::wstring path;
@@ -109,13 +109,13 @@ void BuildTreePlan( OutlineParseResult& result, const OutlineParserWorker::Cance
 					parentNode = found->second;
 					continue;
 				}
-				const int classInfo = symbol.info == FL_OBJ_NAMESPACE ? FL_OBJ_NAMESPACE : FL_OBJ_CLASS;
+				const int classInfo = symbol.Info() == FL_OBJ_NAMESPACE ? FL_OBJ_NAMESPACE : FL_OBJ_CLASS;
 				const std::wstring label = AppendOutlineLabel(
 					result,
 					parts[partIndex],
 					classInfo);
-				const int nodeIndex = static_cast<int>(result.TreeNodes().size());
-				result.TreeNodes().emplace_back(
+				const int nodeIndex = static_cast<int>(nodes.size());
+				nodes.emplace_back(
 					-1,
 					parentNode,
 					classInfo,
@@ -125,34 +125,35 @@ void BuildTreePlan( OutlineParseResult& result, const OutlineParserWorker::Cance
 				classNodes.emplace(path, nodeIndex);
 				parentNode = nodeIndex;
 			}
-		}else if( symbol.info < FL_OBJ_CLASS || symbol.info > FL_OBJ_ELEMENT_MAX ) {
+		}else if( symbol.Info() < FL_OBJ_CLASS || symbol.Info() > FL_OBJ_ELEMENT_MAX ) {
 			if( globalNode < 0 ) {
-				globalNode = static_cast<int>(result.TreeNodes().size());
+				globalNode = static_cast<int>(nodes.size());
 				std::wstring label;
-				if( const auto found = result.appendText.find(FL_OBJ_GLOBAL); found != result.appendText.end() ) {
+				if( const auto found = result.AppendText().find(FL_OBJ_GLOBAL); found != result.AppendText().end() ) {
 					label = found->second;
 				}
-				result.TreeNodes().emplace_back(-1, -1, FL_OBJ_GLOBAL, 0, true, std::move(label));
+				nodes.emplace_back(-1, -1, FL_OBJ_GLOBAL, 0, true, std::move(label));
 			}
 			parentNode = globalNode;
 		}
 
 		const std::wstring label = AppendOutlineLabel(
 			result,
-			parts.empty() ? symbol.name : parts.back(),
-			symbol.info);
-		const int symbolNodeIndex = static_cast<int>(result.TreeNodes().size());
-		result.TreeNodes().emplace_back(
+			parts.empty() ? symbol.Name() : parts.back(),
+			symbol.Info());
+		const int symbolNodeIndex = static_cast<int>(nodes.size());
+		nodes.emplace_back(
 			static_cast<int>(symbolIndex),
 			parentNode,
-			symbol.info,
+			symbol.Info(),
 			static_cast<int>(parts.size() > 0 ? parts.size() - 1 : 0),
 			false,
 			label);
-		if( parts.size() == 1 && symbol.info >= FL_OBJ_CLASS && symbol.info <= FL_OBJ_ELEMENT_MAX ) {
+		if( parts.size() == 1 && symbol.Info() >= FL_OBJ_CLASS && symbol.Info() <= FL_OBJ_ELEMENT_MAX ) {
 			classNodes.emplace(parts[0] + std::wstring(1, L'\0'), symbolNodeIndex);
 		}
 	}
+	return nodes;
 }
 
 } // namespace
@@ -168,16 +169,10 @@ OutlineParseResult OutlineParserWorker::ParseSnapshot(
 	int listType,
 	const CancelToken& cancelToken )
 {
-	OutlineParseResult result;
-	result.documentVersion = snapshot.documentVersion;
-	result.outlineType = outlineType;
-	result.listType = listType;
-	result.filePath = snapshot.filePath;
-	result.appendText = snapshot.appendText;
-
 	if( !snapshot.IsValid() ) {
 		throw std::invalid_argument("Malformed Outline document snapshot");
 	}
+	OutlineParseResult result(snapshot, outlineType, listType);
 	if( IsCancelled(cancelToken) ) return result;
 
 	CFuncInfoArr parsed;
@@ -191,8 +186,8 @@ OutlineParseResult OutlineParserWorker::ParseSnapshot(
 	case OUTLINE_C_CPP:
 	case OUTLINE_CPP: {
 		EOutlineType effectiveType = static_cast<EOutlineType>(outlineType);
-		outline.MakeFuncList_C(&parsed, effectiveType, snapshot.filePath.c_str());
-		result.outlineType = static_cast<int>(effectiveType);
+		outline.MakeFuncList_C(&parsed, effectiveType, CDocOutline::MemberDeclarations::Include);
+		result.m_outlineType = static_cast<int>(effectiveType);
 		break;
 	}
 	case OUTLINE_JAVA:
@@ -203,30 +198,29 @@ OutlineParseResult OutlineParserWorker::ParseSnapshot(
 		// intentionally kept on the synchronous UI boundary.
 		throw std::invalid_argument("Outline snapshot parser is not available for this outline type");
 	}
-	result.timings.parserUs = NowUs() - parserBegin;
+	result.m_timings.m_parserUs = NowUs() - parserBegin;
 
 	const auto dtoBegin = NowUs();
-	result.symbols.reserve(static_cast<std::size_t>(std::max(0, parsed.GetNum())));
+	result.m_symbols.reserve(static_cast<std::size_t>(std::max(0, parsed.GetNum())));
 	for( int index = 0; index < parsed.GetNum(); ++index ) {
 		if( IsCancelled(cancelToken) ) break;
 		const CFuncInfo* const info = parsed.GetAt(static_cast<std::size_t>(index));
 		if( info == nullptr ) continue;
-		OutlineSymbolDto dto;
-		dto.logicalLine = static_cast<int>(info->m_nFuncLineCRLF);
-		dto.logicalColumn = static_cast<int>(info->m_nFuncColCRLF);
-		dto.name = CopyNativeString(info->m_cmemFuncName);
-		dto.fileName = CopyNativeString(info->m_cmemFileName);
-		dto.info = info->m_nInfo;
-		dto.depth = info->m_nDepth;
-		result.symbols.emplace_back(std::move(dto));
+		result.m_symbols.emplace_back(
+			static_cast<int>(info->m_nFuncLineCRLF),
+			static_cast<int>(info->m_nFuncColCRLF),
+			CopyNativeString(info->m_cmemFuncName),
+			CopyNativeString(info->m_cmemFileName),
+			info->m_nInfo,
+			info->m_nDepth);
 	}
 	for( int info = 0; info < FL_OBJ_ELEMENT_MAX; ++info ) {
 		std::wstring append = parsed.GetAppendText(info);
-		if( !append.empty() ) result.appendText[info] = std::move(append);
+		if( !append.empty() ) result.m_appendText[info] = std::move(append);
 	}
-	BuildTreePlan(result, cancelToken);
-	result.timings.dtoConstructionUs = NowUs() - dtoBegin;
-	result.timings.totalUs = NowUs() - parserBegin;
+	result.m_treeNodes = BuildTreePlan(result, cancelToken);
+	result.m_timings.m_dtoConstructionUs = NowUs() - dtoBegin;
+	result.m_timings.m_totalUs = NowUs() - parserBegin;
 	return result;
 }
 

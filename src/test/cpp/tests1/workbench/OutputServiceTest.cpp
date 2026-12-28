@@ -28,7 +28,7 @@ namespace {
 
 OutputOwner Owner(const char* id, const std::uint64_t generation = 1)
 {
-	return { .ownerId = id, .generation = generation };
+	return { id, generation };
 }
 
 OutputOperation Operation(std::string id, const std::optional<std::uint64_t> revision = std::nullopt)
@@ -61,10 +61,10 @@ OutputChannelMutationRequest Channel(std::string operationId, OutputOwner owner,
 
 const OutputChannelSnapshot& FindChannel(const OutputServiceSnapshot& snapshot, const std::string_view id)
 {
-	const auto found = std::find_if(snapshot.channels.begin(), snapshot.channels.end(), [id](const auto& channel) {
+	const auto found = std::find_if(snapshot.Channels().begin(), snapshot.Channels().end(), [id](const auto& channel) {
 		return channel.channelId == id;
 	});
-	EXPECT_NE(snapshot.channels.end(), found);
+	EXPECT_NE(snapshot.Channels().end(), found);
 	return *found;
 }
 
@@ -83,7 +83,7 @@ TEST(OutputServiceNotificationDispatcher, BoundsPendingDeliveryAndRunsCallbacksO
 	bool callbackOutsideModelLock{};
 	bool firstCallback{};
 
-	ASSERT_TRUE(dispatcher.Subscribe([&](const OutputServiceChange& change) {
+	auto connection = dispatcher.Observe([&](const OutputServiceChange& change) {
 		if (!firstCallback) {
 			firstCallback = true;
 			if (modelMutex.try_lock()) {
@@ -94,7 +94,8 @@ TEST(OutputServiceNotificationDispatcher, BoundsPendingDeliveryAndRunsCallbacksO
 			releaseFuture.wait();
 		}
 		changes.push_back(change);
-	}));
+	});
+	ASSERT_TRUE(connection);
 
 	const std::string originalChannelId(128, 'c');
 	const std::string originalActiveId(128, 'a');
@@ -127,8 +128,8 @@ TEST(OutputServiceNotificationDispatcher, BoundsPendingDeliveryAndRunsCallbacksO
 	EXPECT_TRUE(callbackOutsideModelLock);
 	ASSERT_EQ(2U, changes.size());
 	EXPECT_EQ(1U, changes[0].revision);
-	EXPECT_EQ(originalChannelId, changes[0].channelId);
-	EXPECT_EQ(originalActiveId, changes[0].activeChannelId);
+	EXPECT_EQ(originalChannelId, changes[0].ChannelId());
+	EXPECT_EQ(originalActiveId, changes[0].ActiveChannelId());
 	EXPECT_EQ(2U, changes[1].revision);
 	EXPECT_FALSE(dispatcher.WaitForDrain());
 }
@@ -144,7 +145,7 @@ TEST(OutputServiceNotificationDispatcher, ReentrantDeliveryRemainsFifoAndNonRecu
 	bool reentrantQueueAccepted{};
 	bool reentrantDrainReturned{};
 
-	ASSERT_TRUE(dispatcher.Subscribe([&](const OutputServiceChange& change) {
+	auto connection = dispatcher.Observe([&](const OutputServiceChange& change) {
 		++callbackDepth;
 		maximumCallbackDepth = std::max(maximumCallbackDepth, callbackDepth);
 		revisions.push_back(change.revision);
@@ -160,7 +161,8 @@ TEST(OutputServiceNotificationDispatcher, ReentrantDeliveryRemainsFifoAndNonRecu
 			reentrantDrainReturned = true;
 		}
 		--callbackDepth;
-	}));
+	});
+	ASSERT_TRUE(connection);
 
 	bool shouldDrain{};
 	{
@@ -186,12 +188,14 @@ TEST(OutputServiceNotificationDispatcher, ContainsThrowingListenerAndContinuesWi
 	OutputServiceNotificationDispatcher dispatcher(modelMutex, drainCondition);
 	std::vector<std::uint64_t> revisions;
 
-	ASSERT_TRUE(dispatcher.Subscribe([](const OutputServiceChange&) {
+	auto throwingConnection = dispatcher.Observe([](const OutputServiceChange&) {
 		throw std::runtime_error("expected dispatcher listener failure");
-	}));
-	ASSERT_TRUE(dispatcher.Subscribe([&](const OutputServiceChange& change) {
+	});
+	ASSERT_TRUE(throwingConnection);
+	auto connection = dispatcher.Observe([&](const OutputServiceChange& change) {
 		revisions.push_back(change.revision);
-	}));
+	});
+	ASSERT_TRUE(connection);
 
 	for (const auto revision : { 1U, 2U }) {
 		bool shouldDrain{};
@@ -215,9 +219,9 @@ TEST(OutputServiceNotificationDispatcher, ContainsListenerCopyFailureAndContinue
 		bool throwOnCopy{};
 	};
 	struct ThrowingCopyListener final {
-		std::shared_ptr<CopyState> state;
+		const std::shared_ptr<CopyState> state;
 
-		ThrowingCopyListener(std::shared_ptr<CopyState> value)
+		explicit ThrowingCopyListener(std::shared_ptr<CopyState> value)
 			: state(std::move(value))
 		{
 		}
@@ -234,11 +238,13 @@ TEST(OutputServiceNotificationDispatcher, ContainsListenerCopyFailureAndContinue
 	std::condition_variable drainCondition;
 	OutputServiceNotificationDispatcher dispatcher(modelMutex, drainCondition);
 	const auto copyState = std::make_shared<CopyState>();
-	ASSERT_TRUE(dispatcher.Subscribe(ThrowingCopyListener(copyState)));
+	auto copyFailureConnection = dispatcher.Observe(ThrowingCopyListener(copyState));
+	ASSERT_TRUE(copyFailureConnection);
 	std::vector<std::uint64_t> revisions;
-	ASSERT_TRUE(dispatcher.Subscribe([&](const OutputServiceChange& change) {
+	auto connection = dispatcher.Observe([&](const OutputServiceChange& change) {
 		revisions.push_back(change.revision);
-	}));
+	});
+	ASSERT_TRUE(connection);
 	copyState->throwOnCopy = true;
 
 	for (const auto revision : { 1U, 2U }) {
@@ -272,13 +278,13 @@ TEST(OutputServiceNotificationDispatcher, UnsubscribeDoesNotDrainActiveCallback)
 	auto enteredFuture = enteredPromise.get_future();
 	std::promise<void> releasePromise;
 	auto releaseFuture = releasePromise.get_future().share();
-	std::optional<OutputServiceSubscriptionId> subscriptionId;
+	OutputSubscription subscriptionId;
 	{
 		std::lock_guard lock(modelMutex);
 		EXPECT_FALSE(dispatcher.HasSubscriptionsLocked());
 	}
 
-	subscriptionId = dispatcher.Subscribe([&](const OutputServiceChange& change) {
+	subscriptionId = dispatcher.Observe([&](const OutputServiceChange& change) {
 		revisions.push_back(change.revision);
 		enteredPromise.set_value();
 		releaseFuture.wait();
@@ -302,8 +308,8 @@ TEST(OutputServiceNotificationDispatcher, UnsubscribeDoesNotDrainActiveCallback)
 
 	std::promise<void> unsubscribePromise;
 	auto unsubscribeFuture = unsubscribePromise.get_future();
-	std::thread unsubscriber([&dispatcher, subscriptionId, &unsubscribePromise] {
-		dispatcher.Unsubscribe(*subscriptionId);
+	std::thread unsubscriber([&subscriptionId, &unsubscribePromise] {
+		subscriptionId.reset();
 		unsubscribePromise.set_value();
 	});
 	const auto unsubscribeReturnedWhileActive = unsubscribeFuture.wait_for(2s) == std::future_status::ready;
@@ -339,10 +345,11 @@ TEST(OutputServiceNotificationDispatcher, ExternalStopWaitsForCallbackAndRepeate
 	std::promise<void> releasePromise;
 	auto releaseFuture = releasePromise.get_future().share();
 
-	ASSERT_TRUE(dispatcher.Subscribe([&](const OutputServiceChange&) {
+	auto connection = dispatcher.Observe([&](const OutputServiceChange&) {
 		enteredPromise.set_value();
 		releaseFuture.wait();
-	}));
+	});
+	ASSERT_TRUE(connection);
 	bool shouldDrain{};
 	{
 		std::lock_guard lock(modelMutex);
@@ -359,10 +366,12 @@ TEST(OutputServiceNotificationDispatcher, ExternalStopWaitsForCallbackAndRepeate
 	std::promise<bool> stopPromise;
 	auto stopFuture = stopPromise.get_future();
 	std::thread stopper([&dispatcher, &modelMutex, &stopStartedPromise, &stopPromise] {
+		OutputServiceNotificationDispatcher::RetiredListeners retired;
 		{
 			std::lock_guard lock(modelMutex);
-			dispatcher.StopLocked();
+			retired = dispatcher.StopLocked();
 		}
+		retired.reset();
 		stopStartedPromise.set_value();
 		stopPromise.set_value(dispatcher.WaitForDrain());
 	});
@@ -378,7 +387,7 @@ TEST(OutputServiceNotificationDispatcher, ExternalStopWaitsForCallbackAndRepeate
 
 	{
 		std::lock_guard lock(modelMutex);
-		dispatcher.StopLocked();
+		EXPECT_FALSE(dispatcher.StopLocked());
 		EXPECT_FALSE(dispatcher.QueueLocked(2, EOutputChangeKind::ContentAppended,
 			std::string("after-stop.channel"), std::nullopt));
 	}
@@ -393,15 +402,18 @@ TEST(OutputServiceNotificationDispatcher, CallbackOriginStopDefersDrainAndIsIdem
 	bool deferred{};
 	bool queueAfterStop{};
 
-	ASSERT_TRUE(dispatcher.Subscribe([&](const OutputServiceChange&) {
+	auto connection = dispatcher.Observe([&](const OutputServiceChange&) {
+		OutputServiceNotificationDispatcher::RetiredListeners retired;
 		{
 			std::lock_guard lock(modelMutex);
-			dispatcher.StopLocked();
+			retired = dispatcher.StopLocked();
 			queueAfterStop = dispatcher.QueueLocked(2, EOutputChangeKind::ContentAppended,
 				std::string("after-stop.channel"), std::nullopt);
 		}
+		retired.reset();
 		deferred = dispatcher.WaitForDrain();
-	}));
+	});
+	ASSERT_TRUE(connection);
 	bool shouldDrain{};
 	{
 		std::lock_guard lock(modelMutex);
@@ -416,7 +428,7 @@ TEST(OutputServiceNotificationDispatcher, CallbackOriginStopDefersDrainAndIsIdem
 	EXPECT_FALSE(dispatcher.WaitForDrain());
 	{
 		std::lock_guard lock(modelMutex);
-		dispatcher.StopLocked();
+		EXPECT_FALSE(dispatcher.StopLocked());
 	}
 	EXPECT_FALSE(dispatcher.WaitForDrain());
 }
@@ -428,13 +440,13 @@ TEST(OutputServiceNotificationDispatcher, ZeroLimitsNormalizeToOne)
 	OutputServiceNotificationDispatcher dispatcher(modelMutex, drainCondition,
 		{ .maximumSubscriptions = 0, .maximumPendingNotifications = 0 });
 	std::size_t callbacks{};
-	ASSERT_TRUE(dispatcher.Subscribe([&callbacks](const OutputServiceChange&) { ++callbacks; }));
-	EXPECT_FALSE(dispatcher.Subscribe([](const OutputServiceChange&) {}));
+	auto connection = dispatcher.Observe([&callbacks](const OutputServiceChange&) { ++callbacks; });
+	ASSERT_TRUE(connection);
+	EXPECT_FALSE(dispatcher.Observe([](const OutputServiceChange&) {}));
 
-	bool shouldDrain{};
 	{
 		std::lock_guard lock(modelMutex);
-		shouldDrain = dispatcher.QueueLocked(1, EOutputChangeKind::ChannelCreated,
+		const bool shouldDrain = dispatcher.QueueLocked(1, EOutputChangeKind::ChannelCreated,
 			std::string("zero-limit.channel"), std::nullopt);
 		EXPECT_TRUE(shouldDrain);
 		EXPECT_FALSE(dispatcher.QueueLocked(2, EOutputChangeKind::ContentAppended,
@@ -443,6 +455,18 @@ TEST(OutputServiceNotificationDispatcher, ZeroLimitsNormalizeToOne)
 	}
 	dispatcher.Drain();
 	EXPECT_EQ(1U, callbacks);
+
+	connection.reset();
+	std::weak_ptr<int> captured;
+	{
+		auto resource = std::make_shared<int>(42);
+		captured = resource;
+		connection = dispatcher.Observe([resource](const OutputServiceChange&) {});
+		ASSERT_TRUE(connection);
+	}
+	EXPECT_FALSE(captured.expired());
+	connection.reset();
+	EXPECT_TRUE(captured.expired());
 }
 
 TEST(OutputService, ZeroAdvisoryLimitsUseFailClosedNonzeroDefaults)
@@ -452,11 +476,12 @@ TEST(OutputService, ZeroAdvisoryLimitsUseFailClosedNonzeroDefaults)
 	limits.maximumPendingNotifications = 0;
 	OutputService service(limits);
 	std::size_t notifications{};
-	ASSERT_TRUE(service.Subscribe([&notifications](const OutputServiceChange&) { ++notifications; }));
+	auto connection = service.Observe([&notifications](const OutputServiceChange&) { ++notifications; });
+	ASSERT_TRUE(connection);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("zero-limits", Owner("zero-limits"), "zero-limits.channel")).status);
 	EXPECT_EQ(1U, notifications);
-	EXPECT_EQ(0U, service.Snapshot().droppedNotificationCount);
+	EXPECT_EQ(0U, service.Snapshot().DroppedNotificationCount());
 }
 
 TEST(OutputService, CreatesDeterministicSnapshotAndShowPreservesFocusAsProjectionMetadata)
@@ -465,15 +490,15 @@ TEST(OutputService, CreatesDeterministicSnapshotAndShowPreservesFocusAsProjectio
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create-z", Owner("owner.z"), "z.channel")).status);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create-a", Owner("owner.a"), "a.channel")).status);
 	const auto created = service.Snapshot();
-	ASSERT_EQ(2U, created.channels.size());
-	EXPECT_EQ("a.channel", created.channels[0].channelId);
-	EXPECT_EQ("z.channel", created.channels[1].channelId);
-	EXPECT_EQ("z.channel", *created.activeChannelId);
+	ASSERT_EQ(2U, created.Channels().size());
+	EXPECT_EQ("a.channel", created.Channels()[0].channelId);
+	EXPECT_EQ("z.channel", created.Channels()[1].channelId);
+	EXPECT_EQ("z.channel", *created.ActiveChannelId());
 
 	const OutputShowChannelRequest show{ .operation = Operation("show-z"), .owner = Owner("owner.z"), .channelId = "z.channel", .preserveFocus = true };
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.Show(show).status);
 	const auto shown = service.Snapshot();
-	EXPECT_EQ("z.channel", *shown.activeChannelId);
+	EXPECT_EQ("z.channel", *shown.ActiveChannelId());
 	EXPECT_TRUE(FindChannel(shown, "z.channel").visible);
 	EXPECT_TRUE(FindChannel(shown, "z.channel").lastShowPreservedFocus);
 }
@@ -484,7 +509,8 @@ TEST(OutputService, FreshShowAlwaysPublishesRevealIntentButExactReplayDoesNot)
 	const auto owner = Owner("extension.reveal");
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create", owner, "reveal.channel")).status);
 	std::vector<OutputServiceChange> changes;
-	ASSERT_TRUE(service.Subscribe([&changes](const OutputServiceChange& change) { changes.push_back(change); }));
+	auto connection = service.Observe([&changes](const OutputServiceChange& change) { changes.push_back(change); });
+	ASSERT_TRUE(connection);
 	const OutputShowChannelRequest show{ .operation = Operation("show-first"), .owner = owner,
 		.channelId = "reveal.channel", .preserveFocus = true };
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.Show(show).status);
@@ -492,12 +518,59 @@ TEST(OutputService, FreshShowAlwaysPublishesRevealIntentButExactReplayDoesNot)
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.Show({ .operation = Operation("show-fresh"), .owner = owner,
 		.channelId = "reveal.channel", .preserveFocus = true }).status);
 	const auto afterFresh = service.Snapshot();
-	EXPECT_EQ(afterFirst.revision + 1, afterFresh.revision);
+	EXPECT_EQ(afterFirst.Revision() + 1, afterFresh.Revision());
 	EXPECT_EQ(EOutputOperationStatus::Replayed, service.Show(show).status);
-	EXPECT_EQ(afterFresh.revision, service.Snapshot().revision);
+	EXPECT_EQ(afterFresh.Revision(), service.Snapshot().Revision());
 	ASSERT_EQ(2u, changes.size());
 	EXPECT_EQ(EOutputChangeKind::ChannelShown, changes[0].kind);
 	EXPECT_EQ(EOutputChangeKind::ChannelShown, changes[1].kind);
+}
+
+TEST(OutputService, OwnerMetadataAndLogIdentityIncludeOptionalValuesAndGeneration)
+{
+	EXPECT_EQ(Owner("sample", 2), Owner("sample", 2));
+	EXPECT_NE(Owner("sample", 2), Owner("other", 2));
+	EXPECT_NE(Owner("sample", 2), Owner("sample", 1));
+	const OutputChannelMetadata metadata{ "cpp", "build" };
+	EXPECT_EQ(metadata, (OutputChannelMetadata{ "cpp", "build" }));
+	EXPECT_NE(metadata, (OutputChannelMetadata{ "cpp", {} }));
+	EXPECT_NE(metadata, (OutputChannelMetadata{ "c", "build" }));
+	const OutputLogEntry entry{ EOutputLogLevel::Info, "message", "build" };
+	EXPECT_EQ(entry, (OutputLogEntry{ EOutputLogLevel::Info, "message", "build" }));
+	EXPECT_NE(entry, (OutputLogEntry{ EOutputLogLevel::Info, "message", {} }));
+	EXPECT_NE(entry, (OutputLogEntry{ EOutputLogLevel::Info, "changed", "build" }));
+	EXPECT_NE(entry, (OutputLogEntry{ EOutputLogLevel::Warning, "message", "build" }));
+}
+
+TEST(OutputService, SubscribersRetainTheSameImmutableCommitAcrossPruningAndStop)
+{
+	std::vector<OutputAcceptedCommitEvent> first;
+	std::vector<OutputAcceptedCommitEvent> second;
+	{
+		OutputService service;
+		const auto a = service.SubscribeAcceptedCommits([&](const auto& event) { first.push_back(event); });
+		const auto b = service.SubscribeAcceptedCommits([&](const auto& event) { second.push_back(event); });
+		ASSERT_TRUE(a);
+		ASSERT_TRUE(b);
+		EXPECT_EQ(a->cursor, b->cursor);
+		ASSERT_TRUE(service.CreateChannel(Create("create", Owner("feed"), "output")).Succeeded());
+		ASSERT_EQ(1u, first.size());
+		ASSERT_EQ(1u, second.size());
+		EXPECT_TRUE(first.front().cursor.ImmediatelyFollows(a->cursor));
+		EXPECT_NE(a->cursor, first.front().cursor);
+		EXPECT_FALSE(first.front().cursor.ImmediatelyFollows(first.front().cursor));
+		EXPECT_FALSE(a->cursor.ImmediatelyFollows({ (std::numeric_limits<std::uint64_t>::max)() }));
+		EXPECT_EQ(EOutputOperationStatus::Succeeded, service.Stop().status);
+	}
+	ASSERT_EQ(2u, first.size());
+	ASSERT_EQ(2u, second.size());
+	ASSERT_TRUE(first.front().commit);
+	EXPECT_EQ(first.front().commit, second.front().commit);
+	EXPECT_EQ("output", std::get<OutputCreateChannelRequest>(second.front().commit->data).channelId);
+	EXPECT_EQ(EOutputAcceptedCommitFeedState::Stopped, first.back().state);
+	EXPECT_EQ(first.front().cursor, first.back().cursor);
+	EXPECT_FALSE(first.back().commit);
+	EXPECT_FALSE(second.back().commit);
 }
 
 TEST(OutputService, AcceptedCommitFeedPublishesFreshSucceededCommitsOnceWithCopiedRequests)
@@ -514,10 +587,11 @@ TEST(OutputService, AcceptedCommitFeedPublishesFreshSucceededCommitsOnceWithCopi
 	const auto owner = Owner("feed.copies");
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("create", owner, "feed.channel")).status);
-	OutputTextMutationRequest append = Text("append", owner, "feed.channel", "before");
-	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.AppendOutput(append).status);
-	append.text = "after";
-	append.channelId = "changed.after.commit";
+	std::optional<OutputTextMutationRequest> append{ Text("append", owner, "feed.channel", "before") };
+	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.AppendOutput(*append).status);
+	// Reuse the same storage for a different caller-owned value.
+	append.emplace(Text("append", owner, "changed.after.commit", "after"));
+	EXPECT_EQ("after", append->text);
 	const OutputShowChannelRequest show{ .operation = Operation("show-first"), .owner = owner,
 		.channelId = "feed.channel", .preserveFocus = true };
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.Show(show).status);
@@ -756,7 +830,7 @@ TEST(OutputService, AcceptedCommitFeedExcludesReplayRejectConflictStaleNotApplic
 	EXPECT_EQ(EOutputOperationStatus::Conflict,
 		service.AppendOutput(Text("append", owner, "terminal.channel", "no")).status);
 
-	const auto currentRevision = service.Snapshot().revision;
+	const auto currentRevision = service.Snapshot().Revision();
 	EXPECT_EQ(EOutputOperationStatus::StaleRevision,
 		service.AppendOutput({ .operation = Operation("stale", currentRevision - 1), .owner = owner,
 			.channelId = "terminal.channel", .text = "x" }).status);
@@ -798,9 +872,9 @@ TEST(OutputService, AcceptedCommitFeedPreservesOrderingAndBootstrapCursor)
 	});
 	ASSERT_TRUE(bootstrap);
 	EXPECT_EQ(EOutputAcceptedCommitFeedState::Live, bootstrap->state);
-	ASSERT_EQ(1U, bootstrap->snapshot.channels.size());
-	EXPECT_EQ("before.channel", bootstrap->snapshot.channels.front().channelId);
-	EXPECT_EQ(bootstrap->snapshot.revision, service.Snapshot().revision);
+	ASSERT_EQ(1U, bootstrap->Snapshot().Channels().size());
+	EXPECT_EQ("before.channel", bootstrap->Snapshot().Channels().front().channelId);
+	EXPECT_EQ(bootstrap->Snapshot().Revision(), service.Snapshot().Revision());
 
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("second", owner, "second.channel")).status);
@@ -811,7 +885,7 @@ TEST(OutputService, AcceptedCommitFeedPreservesOrderingAndBootstrapCursor)
 
 	ASSERT_EQ(3U, events.size());
 	std::uint64_t previousSequence = bootstrap->cursor.sequence;
-	std::uint64_t previousRevision = bootstrap->snapshot.revision;
+	std::uint64_t previousRevision = bootstrap->Snapshot().Revision();
 	for (const auto& event : events) {
 		ASSERT_EQ(EOutputAcceptedCommitFeedState::Live, event.state);
 		ASSERT_TRUE(event.commit);
@@ -834,13 +908,14 @@ TEST(OutputService, AcceptedCommitFeedBootstrapIsAtomicAndHasNoConcurrentCommitG
 	std::condition_variable advisoryChanged;
 	bool advisoryEntered{};
 	bool releaseAdvisory{};
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange& change) {
-		if (change.kind != EOutputChangeKind::ChannelCreated || !change.channelId || *change.channelId != "race.first") return;
+	auto connection = service.Observe([&](const OutputServiceChange& change) {
+		if (change.kind != EOutputChangeKind::ChannelCreated || !change.ChannelId() || *change.ChannelId() != "race.first") return;
 		std::unique_lock lock(advisoryMutex);
 		advisoryEntered = true;
 		advisoryChanged.notify_all();
 		advisoryChanged.wait(lock, [&] { return releaseAdvisory; });
-	}));
+	});
+	ASSERT_TRUE(connection);
 
 	std::thread writer([&] {
 		ASSERT_EQ(EOutputOperationStatus::Succeeded,
@@ -862,7 +937,7 @@ TEST(OutputService, AcceptedCommitFeedBootstrapIsAtomicAndHasNoConcurrentCommitG
 	});
 	ASSERT_TRUE(bootstrap);
 	EXPECT_EQ(EOutputAcceptedCommitFeedState::Live, bootstrap->state);
-	ASSERT_TRUE(std::any_of(bootstrap->snapshot.channels.begin(), bootstrap->snapshot.channels.end(), [](const auto& channel) {
+	ASSERT_TRUE(std::any_of(bootstrap->Snapshot().Channels().begin(), bootstrap->Snapshot().Channels().end(), [](const auto& channel) {
 		return channel.channelId == "race.first";
 	}));
 
@@ -922,7 +997,7 @@ TEST(OutputService, AcceptedCommitFeedPublishesAnExplicitGapOnBoundedOverflowAnd
 		service.CreateChannel(Create("gap-second", Owner("feed.gap"), "gap.second")).status);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("gap-third", Owner("feed.gap"), "gap.third")).status);
-	EXPECT_EQ(0U, service.Snapshot().droppedNotificationCount);
+	EXPECT_EQ(0U, service.Snapshot().DroppedNotificationCount());
 
 	{
 		std::lock_guard lock(callbackMutex);
@@ -950,7 +1025,7 @@ TEST(OutputService, AcceptedCommitFeedPublishesAnExplicitGapOnBoundedOverflowAnd
 	ASSERT_TRUE(recovered);
 	EXPECT_EQ(EOutputAcceptedCommitFeedState::Live, recovered->state);
 	EXPECT_EQ(3U, recovered->cursor.sequence);
-	EXPECT_EQ(3U, recovered->snapshot.channels.size());
+	EXPECT_EQ(3U, recovered->Snapshot().Channels().size());
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("gap-recovered", Owner("feed.gap"), "gap.recovered")).status);
 	ASSERT_EQ(1U, recoveredEvents.size());
@@ -988,8 +1063,8 @@ TEST(OutputService, AcceptedCommitFeedCallbacksRunOutsideTheLockReenterSafelyAnd
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("create", owner, "reentrant.channel")).status);
 	ASSERT_TRUE(observedSnapshot);
-	EXPECT_EQ(1U, observedSnapshot->channels.size());
-	EXPECT_EQ("reentrant.channel", observedSnapshot->channels.front().channelId);
+	EXPECT_EQ(1U, observedSnapshot->Channels().size());
+	EXPECT_EQ("reentrant.channel", observedSnapshot->Channels().front().channelId);
 	ASSERT_TRUE(nestedResult);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, nestedResult->status);
 	EXPECT_EQ(1U, maximumCallbackDepth);
@@ -1044,7 +1119,7 @@ TEST(OutputService, ReentrantAcceptedCommitFeedStopDefersItsOwnDrainAndPublishes
 	ASSERT_TRUE(stopResult);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, stopResult->status);
 	EXPECT_TRUE(stopResult->callbackDrainDeferred);
-	EXPECT_TRUE(service.Snapshot().stopped);
+	EXPECT_TRUE(service.Snapshot().Stopped());
 	ASSERT_EQ(2U, states.size());
 	EXPECT_EQ(EOutputAcceptedCommitFeedState::Live, states[0]);
 	EXPECT_EQ(EOutputAcceptedCommitFeedState::Stopped, states[1]);
@@ -1060,9 +1135,10 @@ TEST(OutputService, AdvisoryCallbackStopDrainsAcceptedCommitBeforeStoppedTermina
 		events.push_back(event);
 	}));
 	std::optional<OutputOperationResult> stopResult;
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange&) {
+	auto connection = service.Observe([&](const OutputServiceChange&) {
 		stopResult = service.Stop();
-	}));
+	});
+	ASSERT_TRUE(connection);
 
 	EXPECT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("advisory-stop", Owner("feed.stop.advisory"), "stop.advisory")).status);
@@ -1171,10 +1247,10 @@ TEST(OutputService, AcceptedCommitFeedDestructionWaitsForBorrowedCallbackAndStal
 
 	std::promise<void> destroyedPromise;
 	auto destroyedFuture = destroyedPromise.get_future();
-	std::thread destroyer([service = std::move(owned), &destroyedPromise]() mutable {
+	std::thread destroyer([&destroyedPromise](std::unique_ptr<OutputService> service) {
 		service.reset();
 		destroyedPromise.set_value();
-	});
+	}, std::move(owned));
 	EXPECT_EQ(std::future_status::timeout, destroyedFuture.wait_for(50ms));
 	{
 		std::lock_guard lock(callbackMutex);
@@ -1202,13 +1278,14 @@ TEST(OutputService, AcceptedCommitFeedOverflowDoesNotUseTheAdvisoryNotificationD
 	std::condition_variable advisoryChanged;
 	bool entered{};
 	bool release{};
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange& change) {
-		if (change.kind != EOutputChangeKind::ChannelCreated || !change.channelId || *change.channelId != "advisory.first") return;
+	auto connection = service.Observe([&](const OutputServiceChange& change) {
+		if (change.kind != EOutputChangeKind::ChannelCreated || !change.ChannelId() || *change.ChannelId() != "advisory.first") return;
 		std::unique_lock lock(advisoryMutex);
 		entered = true;
 		advisoryChanged.notify_all();
 		advisoryChanged.wait(lock, [&] { return release; });
-	}));
+	});
+	ASSERT_TRUE(connection);
 
 	std::thread writer([&] {
 		EXPECT_EQ(EOutputOperationStatus::Succeeded,
@@ -1231,7 +1308,7 @@ TEST(OutputService, AcceptedCommitFeedOverflowDoesNotUseTheAdvisoryNotificationD
 	writer.join();
 
 	const auto snapshot = service.Snapshot();
-	EXPECT_GT(snapshot.droppedNotificationCount, 0U);
+	EXPECT_GT(snapshot.DroppedNotificationCount(), 0U);
 	ASSERT_EQ(5U, feedEvents.size());
 	std::uint64_t expectedSequence{};
 	for (const auto& event : feedEvents) {
@@ -1262,7 +1339,7 @@ TEST(OutputService, ReturnsExplicitTerminalsAndReplaysOnlyTheExactOperation)
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.AppendOutput(Text("replay", owner, "sample.output", "ok")).status);
 	EXPECT_EQ(EOutputOperationStatus::Replayed, service.AppendOutput(Text("replay", owner, "sample.output", "ok")).status);
 	EXPECT_EQ(EOutputOperationStatus::Conflict, service.AppendOutput(Text("replay", owner, "sample.output", "no")).status);
-	EXPECT_EQ(before.revision + 1, service.Snapshot().revision);
+	EXPECT_EQ(before.Revision() + 1, service.Snapshot().Revision());
 }
 
 TEST(OutputService, TruncatesAtUtf8CharacterBoundariesAndRejectsOversizedMutationWithoutChangingState)
@@ -1284,7 +1361,7 @@ TEST(OutputService, TruncatesAtUtf8CharacterBoundariesAndRejectsOversizedMutatio
 	EXPECT_EQ(EOutputOperationStatus::Rejected, invalid.status);
 	EXPECT_EQ(EOutputOperationReason::InvalidPayload, invalid.reason);
 	const auto after = service.Snapshot();
-	EXPECT_EQ(before.revision, after.revision);
+	EXPECT_EQ(before.Revision(), after.Revision());
 	EXPECT_EQ(FindChannel(before, "output").text, FindChannel(after, "output").text);
 }
 
@@ -1341,11 +1418,11 @@ TEST(OutputService, ExactOwnerDisposeCannotRemoveNewGenerationAndActiveChannelFa
 	EXPECT_EQ(EOutputOperationStatus::Conflict, service.DisposeOwner({ .operation = Operation("dispose-stale"), .owner = Owner("extension.one", 2) }).status);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.Dispose(Channel("dispose-b", otherOwner, "b.channel")).status);
 	const auto fallback = service.Snapshot();
-	ASSERT_TRUE(fallback.activeChannelId);
-	EXPECT_EQ("a.channel", *fallback.activeChannelId);
+	ASSERT_TRUE(fallback.ActiveChannelId());
+	EXPECT_EQ("a.channel", *fallback.ActiveChannelId());
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.DisposeOwner({ .operation = Operation("dispose-a-owner"), .owner = oldOwner }).status);
-	EXPECT_TRUE(service.Snapshot().channels.empty());
-	EXPECT_FALSE(service.Snapshot().activeChannelId);
+	EXPECT_TRUE(service.Snapshot().Channels().empty());
+	EXPECT_FALSE(service.Snapshot().ActiveChannelId());
 	EXPECT_EQ(EOutputOperationStatus::Conflict, service.CreateChannel(Create("late-old-generation", oldOwner, "old.again")).status);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("new-generation", Owner("extension.one", 2), "new.channel")).status);
 }
@@ -1380,14 +1457,14 @@ TEST(OutputService, OneOwnerMayCreateMultipleChannelsAndANewerGenerationAtomical
 		service.CreateChannel(Create("create-one", firstGeneration, "multiple.one")).status);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("create-two", firstGeneration, "multiple.two")).status);
-	ASSERT_EQ(2U, service.Snapshot().channels.size());
+	ASSERT_EQ(2U, service.Snapshot().Channels().size());
 
 	EXPECT_EQ(EOutputOperationStatus::Succeeded,
 		service.CreateChannel(Create("create-new", Owner("extension.multiple", 4), "multiple.one")).status);
 	const auto adopted = service.Snapshot();
-	ASSERT_EQ(1U, adopted.channels.size());
-	EXPECT_EQ("multiple.one", adopted.channels.front().channelId);
-	EXPECT_EQ(4U, adopted.channels.front().owner.generation);
+	ASSERT_EQ(1U, adopted.Channels().size());
+	EXPECT_EQ("multiple.one", adopted.Channels().front().channelId);
+	EXPECT_EQ(4U, adopted.Channels().front().owner.Generation());
 	EXPECT_EQ(EOutputOperationStatus::Conflict,
 		service.CreateChannel(Create("late-old", firstGeneration, "multiple.old")).status);
 }
@@ -1396,14 +1473,17 @@ TEST(OutputService, DeliversOrderedNotificationsOutsideTheLockAndContainsListene
 {
 	OutputService service;
 	std::vector<std::uint64_t> revisions;
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange& change) { revisions.push_back(change.revision); }));
-	ASSERT_TRUE(service.Subscribe([](const OutputServiceChange&) { throw std::runtime_error("expected listener failure"); }));
+	auto connection = service.Observe([&](const OutputServiceChange& change) { revisions.push_back(change.revision); });
+	ASSERT_TRUE(connection);
+	auto throwingConnection = service.Observe([](const OutputServiceChange&) { throw std::runtime_error("expected listener failure"); });
+	ASSERT_TRUE(throwingConnection);
 	EOutputOperationStatus nestedStatus = EOutputOperationStatus::Rejected;
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange& change) {
-		if (change.channelId && *change.channelId == "one.channel") {
+	auto recordingConnection = service.Observe([&](const OutputServiceChange& change) {
+		if (change.ChannelId() && *change.ChannelId() == "one.channel") {
 			nestedStatus = service.CreateChannel(Create("nested", Owner("nested"), "nested.channel")).status;
 		}
-	}));
+	});
+	ASSERT_TRUE(recordingConnection);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create-one", Owner("one"), "one.channel")).status);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create-two", Owner("two"), "two.channel")).status);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, nestedStatus);
@@ -1415,16 +1495,29 @@ TEST(OutputService, DeliversOrderedNotificationsOutsideTheLockAndContainsListene
 TEST(OutputService, StopClearsStateAndSubscribersAndRejectsAllLaterWork)
 {
 	OutputService service;
-	ASSERT_TRUE(service.Subscribe([](const OutputServiceChange&) {}));
+	auto connection = service.Observe([](const OutputServiceChange&) {});
+	ASSERT_TRUE(connection);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create", Owner("owner"), "channel")).status);
 	ASSERT_EQ(EOutputOperationStatus::Succeeded, service.Stop().status);
 	const auto stopped = service.Snapshot();
-	EXPECT_TRUE(stopped.stopped);
-	EXPECT_TRUE(stopped.channels.empty());
-	EXPECT_FALSE(stopped.activeChannelId);
+	EXPECT_TRUE(stopped.Stopped());
+	EXPECT_TRUE(stopped.Channels().empty());
+	EXPECT_FALSE(stopped.ActiveChannelId());
 	EXPECT_EQ(EOutputOperationStatus::Stopped, service.CreateChannel(Create("after-stop", Owner("owner"), "other")).status);
-	EXPECT_FALSE(service.Subscribe([](const OutputServiceChange&) {}));
+	EXPECT_FALSE(service.Observe([](const OutputServiceChange&) {}));
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, service.Stop().status);
+
+	OutputSubscription survivor;
+	std::weak_ptr<int> captured;
+	{
+		OutputService provider;
+		auto resource = std::make_shared<int>(7);
+		captured = resource;
+		survivor = provider.Observe([resource](const OutputServiceChange&) {});
+		ASSERT_TRUE(survivor);
+	}
+	EXPECT_TRUE(captured.expired());
+	survivor.reset(); // The disconnected handle must not access a dead provider.
 }
 
 TEST(OutputService, ExternalAndRepeatedStopWaitForTheStartedListenerDispatch)
@@ -1435,13 +1528,14 @@ TEST(OutputService, ExternalAndRepeatedStopWaitForTheStartedListenerDispatch)
 	std::condition_variable callbackChanged;
 	bool entered{};
 	bool release{};
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange& change) {
+	auto connection = service.Observe([&](const OutputServiceChange& change) {
 		if (change.kind != EOutputChangeKind::ChannelCreated) return;
 		std::unique_lock lock(callbackMutex);
 		entered = true;
 		callbackChanged.notify_all();
 		callbackChanged.wait(lock, [&] { return release; });
-	}));
+	});
+	ASSERT_TRUE(connection);
 	std::promise<OutputOperationResult> createPromise;
 	auto createFuture = createPromise.get_future();
 	std::thread creator([&] { createPromise.set_value(service.CreateChannel(Create("create", Owner("owner"), "channel"))); });
@@ -1488,14 +1582,15 @@ TEST(OutputService, ReentrantListenerStopDefersItsOwnDrainWithoutDeadlock)
 {
 	OutputService service;
 	std::optional<OutputOperationResult> stopResult;
-	ASSERT_TRUE(service.Subscribe([&](const OutputServiceChange&) {
+	auto connection = service.Observe([&](const OutputServiceChange&) {
 		if (!stopResult) stopResult = service.Stop();
-	}));
+	});
+	ASSERT_TRUE(connection);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, service.CreateChannel(Create("create", Owner("owner"), "channel")).status);
 	ASSERT_TRUE(stopResult);
 	EXPECT_EQ(EOutputOperationStatus::Succeeded, stopResult->status);
 	EXPECT_TRUE(stopResult->callbackDrainDeferred);
-	EXPECT_TRUE(service.Snapshot().stopped);
+	EXPECT_TRUE(service.Snapshot().Stopped());
 }
 
 } // namespace

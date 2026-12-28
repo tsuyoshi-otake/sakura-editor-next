@@ -72,6 +72,11 @@ TEST(GitHubRepositoryStatus, LabelUsesLockOnlyForRestrictedRepositories)
 TEST(GitHubRepositoryStatus, UnknownVisibilityShowsTheNameAlone)
 {
 	const auto status = StatusOf(EGitHubRepositoryVisibility::Unknown);
+	const GitHubRepositoryStatus beforeProbe{ GitHubRepositoryRef{ "octo", "hello" } };
+	EXPECT_EQ(beforeProbe, status);
+	EXPECT_NE(beforeProbe, StatusOf(EGitHubRepositoryVisibility::Public));
+	EXPECT_NE(beforeProbe, (GitHubRepositoryStatus{ GitHubRepositoryRef{ "other", "hello" } }));
+	EXPECT_FALSE(beforeProbe.IsRestricted());
 	EXPECT_EQ(BuildGitHubRepositoryLabel(status, Words()), L"$(repo) octo/hello");
 	EXPECT_EQ(BuildGitHubRepositoryTooltip(status, Words()), L"github.com/octo/hello");
 }

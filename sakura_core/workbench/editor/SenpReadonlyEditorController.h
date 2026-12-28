@@ -3,6 +3,7 @@
 #pragma once
 
 #include "workbench/editor/SenpEditorSurfaceSwitcher.h"
+#include "cxx/WindowMessage.hpp"
 
 #include <functional>
 #include <map>
@@ -22,6 +23,7 @@ struct SenpReadonlySurfaceCommands final {
 	std::function<void()> refreshStrings;
 	//! Called after the input has left Editor Core and the HWND has been unbound.
 	//! The callback may destroy the borrowed surface and must not reenter this controller.
+	//! A throwing callback reports failure after unbinding and is never repeated.
 	std::function<void()> closed;
 };
 
@@ -39,16 +41,16 @@ enum class SenpReadonlyCommandStatus : std::uint8_t {
 //! succeeds. All methods are UI-thread-only and every recognized command is terminal.
 class SenpReadonlyEditorController final {
 public:
-	SenpReadonlyEditorController(EditorCoreService& core, HWND parent,
-		HWND legacySurface, HWND legacyFocus, std::string legacyInputId);
+	SenpReadonlyEditorController(EditorCoreService& core, cxx::WindowMessage::Handle parent,
+		cxx::WindowMessage::Handle legacySurface, cxx::WindowMessage::Handle legacyFocus, std::string legacyInputId);
 	~SenpReadonlyEditorController();
 	SenpReadonlyEditorController(const SenpReadonlyEditorController&) = delete;
 	SenpReadonlyEditorController& operator=(const SenpReadonlyEditorController&) = delete;
 	[[nodiscard]] SenpReadonlyOpenResult Open(SenpReadonlyScope scope,
-		std::wstring resourceId, std::wstring title, HWND surface, HWND focus,
+		std::wstring resourceId, std::wstring title, cxx::WindowMessage::Handle surface, cxx::WindowMessage::Handle focus,
 		SenpReadonlySurfaceCommands commands);
 	//! The SCM composition owner has resolved and read this exact immutable snapshot.
-	[[nodiscard]] SenpReadonlyStatus OpenGit(HWND parent, std::wstring resourceUri, std::wstring title,
+	[[nodiscard]] SenpReadonlyStatus OpenGit(cxx::WindowMessage::Handle parent, std::wstring resourceUri, std::wstring title,
 		std::wstring_view text, const theme::ThemePalette& palette, unsigned int dpi,
 		std::function<bool(std::wstring_view)> copy = {});
 	//! One retained side-by-side comparison, independent of the window's
@@ -74,7 +76,7 @@ public:
 	void SetVisible(bool visible) noexcept;
 	[[nodiscard]] bool RefreshStrings() noexcept;
 	[[nodiscard]] bool IsReadonlyActive() const noexcept;
-	[[nodiscard]] bool OwnsFocus(HWND window) const noexcept;
+	[[nodiscard]] bool OwnsFocus(cxx::WindowMessage::Handle window) const noexcept;
 	[[nodiscard]] SenpReadonlyCommandStatus Execute(std::string_view commandId) noexcept;
 	[[nodiscard]] SenpReadonlyStatus Shutdown() noexcept;
 	[[nodiscard]] SenpReadonlyWorkbench& Workbench() noexcept { return m_workbench; }
@@ -82,25 +84,25 @@ public:
 private:
 	class Surface final {
 	public:
-		Surface(HWND window, SenpReadonlySurfaceCommands commands, std::shared_ptr<SenpTextResourceView> snapshot = {})
-			: m_window(window), m_commands(std::move(commands)), m_snapshot(std::move(snapshot)) {}
+		Surface(BorrowedEditorSurface native, SenpReadonlySurfaceCommands commands, std::shared_ptr<SenpTextResourceView> snapshot = {})
+			: m_native(native), m_commands(std::move(commands)), m_snapshot(std::move(snapshot)) {}
 	private:
 		friend class SenpReadonlyEditorController;
-		HWND m_window{};
+		// Borrowed from the publisher or one of the retained Git views below.
+		BorrowedEditorSurface m_native;
 		SenpReadonlySurfaceCommands m_commands;
 		std::shared_ptr<SenpTextResourceView> m_snapshot;
 		std::shared_ptr<CDiffSurface> m_diff;
 	};
-	[[nodiscard]] SenpReadonlyOpenResult BindInput(SenpReadonlyOpenResult result, Surface surface, HWND focus);
+	[[nodiscard]] SenpReadonlyOpenResult BindInput(SenpReadonlyOpenResult result, Surface surface);
 	[[nodiscard]] SenpReadonlyStatus PresentGitInput(SenpReadonlyOpenResult registration);
-	void EnsureLegacyBinding() noexcept;
-	void RetireMissingSurfaces() noexcept;
-	[[nodiscard]] bool ReleaseSurface(std::map<std::string, Surface, std::less<>>::iterator) noexcept;
+	enum class Release { Released, Deferred, Failed };
+	[[nodiscard]] SenpSurfaceProjection Project(const RECT* bounds, bool focus) noexcept;
+	[[nodiscard]] Release ReleaseSurface(std::map<std::string, Surface, std::less<>>::iterator) noexcept;
 
 	SenpReadonlyWorkbench m_workbench;
 	SenpEditorSurfaceSwitcher m_switcher;
-	HWND m_legacySurface{};
-	HWND m_legacyFocus{};
+	BorrowedEditorSurface m_legacySurface;
 	std::string m_legacyInputId;
 	std::map<std::string, Surface, std::less<>> m_surfaces;
 	bool m_closed{};

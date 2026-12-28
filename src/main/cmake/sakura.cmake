@@ -533,11 +533,12 @@ if(MSVC)
 endif(MSVC)
 
 if(MINGW)
+  # Let CMake own dependency generation. GCC's -MMD filters out project
+  # headers reached through the system-marked CMake precompiled header.
   add_compile_options(
     $<$<CONFIG:Debug>:-g>
     $<$<CONFIG:Debug>:-O0>
     $<$<CONFIG:Release>:-O2>
-    -MMD
     -finput-charset=utf-8
     -fexec-charset=cp932
     -Wdeprecated-declarations
@@ -546,7 +547,7 @@ if(MINGW)
 endif(MINGW)
 
 # define header files of sakura-editor
-file(GLOB_RECURSE HEADERS
+file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/main/cpp/*.hpp
   ${CMAKE_SOURCE_DIR}/src/main/cpp/*.h
   ${CMAKE_SOURCE_DIR}/sakura_core/*.hpp
@@ -554,9 +555,18 @@ file(GLOB_RECURSE HEADERS
 )
 
 # define source files of sakura_core
-file(GLOB_RECURSE SOURCES
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
   ${CMAKE_SOURCE_DIR}/src/main/cpp/*.cpp
   ${CMAKE_SOURCE_DIR}/sakura_core/*.cpp
+)
+
+# The optional legacy ownership projection only extracts link dependencies.
+# Console executables are never editor dependencies. In particular, linking
+# the terminal tools' wmain into the GUI takes precedence over wWinMain on MinGW.
+list(REMOVE_ITEM SOURCES
+  "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraHarnessProcessEntry.cpp"
+  "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/SakuraTmuxProcessEntry.cpp"
+  "${CMAKE_SOURCE_DIR}/sakura_core/terminal/cli/TerminalToolsMain.cpp"
 )
 
 # Keep the native Markdown code highlighter explicit so its MSBuild and CMake
@@ -576,9 +586,9 @@ list(APPEND SOURCES ${MARKDOWN_CODE_HIGHLIGHTER_SOURCES})
 # discovery above also sees these paths.  This makes CMake registration match
 # the MSBuild project and preserves their deterministic build order.
 set(TERMINAL_RENDERER_HEADERS
-  ${CMAKE_SOURCE_DIR}/sakura_core/terminal/window/TerminalBuiltinGlyphRenderer.h
-  ${CMAKE_SOURCE_DIR}/sakura_core/terminal/window/TerminalDWriteRenderer.h
-  ${CMAKE_SOURCE_DIR}/sakura_core/terminal/window/TerminalRenderPlan.h
+  ${CMAKE_SOURCE_DIR}/sakura_core/terminal/presentation/TerminalBuiltinGlyphRenderer.h
+  ${CMAKE_SOURCE_DIR}/sakura_core/terminal/presentation/TerminalDWriteRenderer.h
+  ${CMAKE_SOURCE_DIR}/sakura_core/terminal/presentation/TerminalRenderPlan.h
 )
 set(TERMINAL_RENDERER_SOURCES
   ${CMAKE_SOURCE_DIR}/sakura_core/terminal/window/TerminalBuiltinGlyphRenderer.cpp

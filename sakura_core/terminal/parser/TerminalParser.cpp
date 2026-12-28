@@ -27,18 +27,38 @@ void AppendUtf16( std::wstring& output, char32_t codepoint )
 struct TerminalParser::Impl {
 	using StateMachine = Microsoft::Console::VirtualTerminal::StateMachine;
 
-	explicit Impl( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter, TerminalParser::ResponseSink responseSink )
+	explicit Impl( std::unique_ptr<SakuraTerminalStateMachineEngine> ownedEngine ) noexcept
+		: engine(*ownedEngine)
+		, stateMachine(std::move(ownedEngine))
 	{
-		auto ownedEngine = std::make_unique<SakuraTerminalStateMachineEngine>(model, inputAdapter, std::move(responseSink));
-		engine = ownedEngine.get();
-		stateMachine = std::make_unique<StateMachine>(std::move(ownedEngine));
 	}
 
-	void AppendReplacement( std::wstring& output ) noexcept
+	void Feed( std::string_view bytes )
+	{
+		std::wstring decoded;
+		Decode(bytes, decoded);
+		if( !decoded.empty() ) stateMachine.ProcessString(decoded);
+	}
+
+	void Flush()
+	{
+		if( utf8Remaining == 0 ) return;
+		ClearDecoder();
+		stateMachine.ProcessCharacter(0xfffd);
+	}
+
+	void Reset() noexcept
+	{
+		ClearDecoder();
+		engine.Reset();
+		stateMachine.ResetState();
+	}
+
+private:
+	void ClearDecoder() noexcept
 	{
 		utf8Codepoint = utf8Minimum = 0;
 		utf8Remaining = 0;
-		output.push_back(0xfffd);
 	}
 
 	void Decode( std::string_view bytes, std::wstring& output )
@@ -58,7 +78,8 @@ struct TerminalParser::Impl {
 					}
 					continue;
 				}
-				AppendReplacement(output);
+				ClearDecoder();
+				output.push_back(0xfffd);
 				--index; // Reprocess the non-continuation byte as a new character.
 				continue;
 			}
@@ -75,15 +96,23 @@ struct TerminalParser::Impl {
 		}
 	}
 
-	SakuraTerminalStateMachineEngine* engine{};
-	std::unique_ptr<StateMachine> stateMachine;
+	// Capture the engine reference before transferring its sole ownership.
+	// The state machine is embedded and can never be reset independently.
+	SakuraTerminalStateMachineEngine& engine;
+	StateMachine stateMachine;
 	char32_t utf8Codepoint{};
 	char32_t utf8Minimum{};
 	std::uint8_t utf8Remaining{};
 };
 
+TerminalParser::TerminalParser( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter )
+	: TerminalParser(model, inputAdapter, {})
+{
+}
+
 TerminalParser::TerminalParser( TerminalModel& model, SakuraTerminalInputAdapter* inputAdapter, ResponseSink responseSink )
-	: m_impl(std::make_unique<Impl>(model, inputAdapter, std::move(responseSink)))
+	: m_impl(std::make_unique<Impl>(
+		std::make_unique<SakuraTerminalStateMachineEngine>(model, inputAdapter, std::move(responseSink))))
 {
 }
 
@@ -91,25 +120,17 @@ TerminalParser::~TerminalParser() = default;
 
 void TerminalParser::Feed( std::string_view utf8Bytes )
 {
-	std::wstring decoded;
-	m_impl->Decode(utf8Bytes, decoded);
-	if( !decoded.empty() ) m_impl->stateMachine->ProcessString(decoded);
+	m_impl->Feed(utf8Bytes);
 }
 
 void TerminalParser::Flush()
 {
-	if( m_impl->utf8Remaining == 0 ) return;
-	m_impl->utf8Remaining = 0;
-	m_impl->utf8Codepoint = m_impl->utf8Minimum = 0;
-	m_impl->stateMachine->ProcessCharacter(0xfffd);
+	m_impl->Flush();
 }
 
 void TerminalParser::Reset() noexcept
 {
-	m_impl->utf8Remaining = 0;
-	m_impl->utf8Codepoint = m_impl->utf8Minimum = 0;
-	m_impl->engine->Reset();
-	m_impl->stateMachine->ResetState();
+	m_impl->Reset();
 }
 
 } // namespace terminal

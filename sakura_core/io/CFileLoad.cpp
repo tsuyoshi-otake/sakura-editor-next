@@ -15,6 +15,7 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "util/CpuDispatch.h"
 #include <stdlib.h>
 #include <string.h>
@@ -127,19 +128,21 @@ std::wstring CFileLoad::GetSizeStringForHuman(ULONGLONG size)
 CFileLoad::CFileLoad() : CFileLoad(SEncodingConfig{}) {}
 
 CFileLoad::CFileLoad( const SEncodingConfig& encode )
+	: m_pEencoding(std::make_shared<const SEncodingConfig>(encode))
+	, m_nFileSize(0)
+	, m_nFileDataLen(0)
+	, m_nLineIndex(-1)
+	, m_CharCode(CODE_DEFAULT)
+	, m_pCodeBase(nullptr)
+	, m_encodingTrait(ENCODING_TRAIT_ASCII)
+	, m_bEolEx(false)
+	, m_nMaxEolLen(0)
+	, m_bBomExist(false)	// Jun. 08, 2003 Moca
+	, m_nFlag(0)
+	, m_eMode(FLMODE_CLOSE)	// Jun. 08, 2003 Moca
+	, m_nReadOffset2(0)
+	, m_nTempResult(RESULT_FAILURE)
 {
-	m_pEencoding = std::make_shared<const SEncodingConfig>(encode);
-
-	m_nFileSize		= 0;
-	m_nFileDataLen	= 0;
-	m_CharCode		= CODE_DEFAULT;
-	m_pCodeBase		= nullptr;////
-	m_encodingTrait = ENCODING_TRAIT_ASCII;
-	m_bBomExist		= false;	// Jun. 08, 2003 Moca
-	m_nFlag 		= 0;
-	m_eMode			= FLMODE_CLOSE;	// Jun. 08, 2003 Moca
-
-	m_nLineIndex	= -1;
 }
 
 /*! デストラクタ */
@@ -162,7 +165,7 @@ void CFileLoad::Prepare( const CFileLoad& other, size_t nReadBufOffsetBegin, siz
 
 	m_nFileSize		= other.m_nFileSize;
 	m_CharCode		= other.m_CharCode;
-	m_pCodeBase.reset(CCodeFactory::CreateCodeBase(other.m_CharCode, other.m_nFlag));
+	m_pCodeBase = CCodeFactory::CreateCodeBase(other.m_CharCode, other.m_nFlag);
     if (!m_pCodeBase) throw CError_FileOpen();
 	m_encodingTrait = other.m_encodingTrait;
 	m_bBomExist		= other.m_bBomExist;
@@ -219,7 +222,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 	m_CharCode = CharCode;
 	// The converter consumes MIME options at construction, not in CIoBridge.
 	m_nFlag = nFlag;
-	m_pCodeBase.reset(CCodeFactory::CreateCodeBase(m_CharCode, m_nFlag));
+	m_pCodeBase = CCodeFactory::CreateCodeBase(m_CharCode, m_nFlag);
 	if (!m_pCodeBase) throw CError_FileOpen();
 	m_encodingTrait = CCodePage::GetEncodingTrait(m_CharCode);
 
@@ -263,7 +266,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 	}
 	m_bEolEx = bEolEx;
 	m_nMaxEolLen = nMaxEolLen;
-	if(	false == GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol ){
+	if(	false == legacy::shareddata::RequireSharedDataCapabilities().SearchSettings().Snapshot().EnablesExtendedEol() ){
 		m_bEolEx = false;
 	}
 
@@ -480,9 +483,9 @@ const char* CFileLoad::GetNextLineCharCode(
 		*pnEolLen = 0;
 		return nullptr;
 	}
-	const unsigned char* pUData = (const unsigned char*)pData; // signedだと符号拡張でNELがおかしくなるので
+	const unsigned char* pUData = reinterpret_cast<const unsigned char*>(pData); // signedだと符号拡張でNELがおかしくなるので
 	const bool bExtEol = m_bEolEx;
-	size_t nLen = nDataLen;
+	size_t nLen;
 	size_t neollen = 0;
 	switch( m_encodingTrait ){
 	case ENCODING_TRAIT_ERROR://
@@ -493,8 +496,7 @@ const char* CFileLoad::GetNextLineCharCode(
 				EEolType::line_separator,
 				EEolType::paragraph_separator,
 			};
-			nLen = nDataLen;
-			if( !m_bEolEx ){
+			if( !bExtEol ){
 				i = nbgn + CpuDispatch::Get().findCrOrLf(pData + nbgn, nDataLen - nbgn);
 				if( i < nDataLen ){
 					pcEol->SetTypeByStringForFile( &pData[i], nDataLen - i );
@@ -508,19 +510,17 @@ const char* CFileLoad::GetNextLineCharCode(
 					neollen = (size_t)pcEol->GetLen();
 					break;
 				}
-				if( m_bEolEx ){
-					int k;
-					for( k = 0; k < int(std::size(eEolEx)); k++ ){
-						if( 0 != m_memEols[k].GetRawLength() && i + m_memEols[k].GetRawLength() - 1 < nDataLen
-								&& 0 == memcmp( m_memEols[k].GetRawPtr(), pData + i, m_memEols[k].GetRawLength()) ){
-							pcEol->SetType(eEolEx[k]);
-							neollen = (size_t)m_memEols[k].GetRawLength();
-							break;
-						}
-					}
-					if( k != int(std::size(eEolEx)) ){
+				int k;
+				for( k = 0; k < int(std::size(eEolEx)); k++ ){
+					if( 0 != m_memEols[k].GetRawLength() && i + m_memEols[k].GetRawLength() - 1 < nDataLen
+							&& 0 == memcmp( m_memEols[k].GetRawPtr(), pData + i, m_memEols[k].GetRawLength()) ){
+						pcEol->SetType(eEolEx[k]);
+						neollen = (size_t)m_memEols[k].GetRawLength();
 						break;
 					}
+				}
+				if( k != int(std::size(eEolEx)) ){
+					break;
 				}
 			}
 		}
@@ -604,7 +604,7 @@ const char* CFileLoad::GetNextLineCharCode(
 			}
 			if( pData[i] == '\x0d' || pData[i] == '\x25' ){
 				const char next = i + 1 < nDataLen ? pData[i + 1] : 0;
-				char szEof[3] = {
+				const char szEof[3] = {
 					(pData[i]  == '\x25' ? '\x0a' : '\x0d'),
 					(next == '\x25' ? '\x0a' : (char)
 						(next == '\x0a' ? 0 : // EBCDIC の"\x0aがLFにならないように細工する
@@ -621,9 +621,7 @@ const char* CFileLoad::GetNextLineCharCode(
 
 	if( neollen < 1U ){
 		// EOLがなかった場合
-		if( i != nDataLen ){
-			i = nDataLen;		// 最後の半端なバイトを落とさないように
-		}
+		i = nDataLen;		// 最後の半端なバイトを落とさないように
 	}
 
 	*pnBgn = i + neollen;

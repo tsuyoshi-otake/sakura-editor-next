@@ -17,7 +17,7 @@ public:
 	//コンストラクタ・デストラクタ
 	CMyPoint(){ x=0; y=0; }
 	CMyPoint(int _x,int _y){ x=_x; y=_y; }
-	CMyPoint(const POINT& rhs){ x=rhs.x; y=rhs.y; }
+	explicit CMyPoint(const POINT& rhs) noexcept : POINT(rhs) {}
 
 	//算術演算子
 	CMyPoint& operator += (const POINT& rhs){ x+=rhs.x; y+=rhs.y; return *this; }

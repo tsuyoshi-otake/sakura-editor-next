@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -36,53 +37,89 @@ enum class EWorkspaceContextOutcome : std::uint8_t {
 //! A display identifier is caller-provided metadata; URI identity is derived
 //! only from uri through UriIdentityService.
 struct WorkspaceFolderDescriptor final {
-	platform::uri::Uri uri;
-	std::wstring displayName;
+	const platform::uri::Uri uri;
+	const std::wstring displayName;
 };
 
-//! Immutable value returned by the service. workspaceIdentityKey is a bounded,
-//! canonical structured key and is never a display path or a filesystem lookup.
-struct WorkspaceContextSnapshot final {
-	std::uint64_t generation = 0;
-	std::uint64_t revision = 0;
-	EWorkspaceKind kind = EWorkspaceKind::Empty;
-	std::optional<platform::uri::Uri> workspaceConfigUri;
-	std::vector<WorkspaceFolderDescriptor> folders;
-	std::wstring workspaceIdentityKey;
+//! A generation, revision and immutable workspace identity. Replay entries,
+//! events and readers share the same validated folder ordering and display
+//! names even when a listener reenters and publishes a new revision.
+class WorkspaceContextSnapshot final {
+public:
+	WorkspaceContextSnapshot() noexcept = default;
+	WorkspaceContextSnapshot(std::uint64_t generation, std::uint64_t revision, EWorkspaceKind kind,
+		std::optional<platform::uri::Uri> configUri, std::vector<WorkspaceFolderDescriptor> folders,
+		std::wstring identity)
+		: m_generation(generation), m_revision(revision), m_kind(kind),
+		m_content(std::make_shared<const Content>(std::move(configUri), std::move(folders), std::move(identity))) {}
+
+	[[nodiscard]] std::uint64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] std::uint64_t Revision() const noexcept { return m_revision; }
+	[[nodiscard]] EWorkspaceKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] const std::optional<platform::uri::Uri>& WorkspaceConfigUri() const noexcept { return Data().configUri; }
+	[[nodiscard]] const std::vector<WorkspaceFolderDescriptor>& Folders() const noexcept { return Data().folders; }
+	//! A canonical structured key, never a display path or a filesystem lookup.
+	[[nodiscard]] const std::wstring& IdentityKey() const noexcept { return Data().identity; }
+
+	//! Stamp a prepared context at commit without rebuilding its URI set under the lock.
+	[[nodiscard]] WorkspaceContextSnapshot AtRevision(std::uint64_t revision) const noexcept
+	{
+		auto committed = *this;
+		committed.m_revision = revision;
+		return committed;
+	}
+
+private:
+	struct Content final {
+		const std::optional<platform::uri::Uri> configUri;
+		const std::vector<WorkspaceFolderDescriptor> folders;
+		const std::wstring identity;
+	};
+
+	[[nodiscard]] const Content& Data() const noexcept
+	{
+		static const Content empty{};
+		return m_content ? *m_content : empty;
+	}
+
+	std::uint64_t m_generation{};
+	std::uint64_t m_revision{};
+	EWorkspaceKind m_kind = EWorkspaceKind::Empty;
+	std::shared_ptr<const Content> m_content;
 };
 
 //! Common idempotency/CAS fields for a mutation request.
 struct WorkspaceContextOperation final {
-	std::string operationId;
-	std::optional<std::uint64_t> expectedRevision;
+	const std::string operationId;
+	const std::optional<std::uint64_t> expectedRevision;
 };
 
 struct SetFolderRequest final {
-	WorkspaceContextOperation operation;
-	platform::uri::Uri folderUri;
-	std::wstring displayName;
+	const WorkspaceContextOperation operation;
+	const platform::uri::Uri folderUri;
+	const std::wstring displayName;
 };
 
 struct SetWorkspaceRequest final {
-	WorkspaceContextOperation operation;
-	std::optional<platform::uri::Uri> workspaceConfigUri;
-	std::vector<WorkspaceFolderDescriptor> folders;
+	const WorkspaceContextOperation operation;
+	const std::optional<platform::uri::Uri> workspaceConfigUri;
+	const std::vector<WorkspaceFolderDescriptor> folders;
 };
 
 //! One successful state transition, delivered after the service lock is released.
 struct WorkspaceContextChange final {
-	std::uint64_t revision = 0;
-	WorkspaceContextSnapshot previous;
-	WorkspaceContextSnapshot current;
+	const std::uint64_t revision = 0;
+	const WorkspaceContextSnapshot previous;
+	const WorkspaceContextSnapshot current;
 };
 
 struct WorkspaceContextResult final {
-	EWorkspaceContextOutcome outcome = EWorkspaceContextOutcome::Failed;
-	std::uint64_t revision = 0;
-	std::string reason;
-	bool replayed = false;
-	WorkspaceContextSnapshot snapshot;
-	std::optional<WorkspaceContextChange> change;
+	const EWorkspaceContextOutcome outcome = EWorkspaceContextOutcome::Failed;
+	const std::uint64_t revision = 0;
+	const std::string reason;
+	const bool replayed = false;
+	const WorkspaceContextSnapshot snapshot;
+	const std::optional<WorkspaceContextChange> change;
 };
 
 using WorkspaceContextListener = std::function<void(const WorkspaceContextChange&)>;

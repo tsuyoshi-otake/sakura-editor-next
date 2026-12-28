@@ -9,6 +9,7 @@
 #include "debug/console/DebugConsoleModel.h"
 
 #include <algorithm>
+#include <exception>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -127,22 +128,28 @@ EDebugConsoleNotificationKind NotificationFor(const EDebugConsoleEvaluationTermi
 
 } // namespace
 
-CDebugConsoleModel::CDebugConsoleModel(DebugConsoleLimits limits)
-	: m_limits(std::move(limits))
+DebugConsoleLimits DebugConsoleLimits::Normalized() const noexcept
 {
-	m_limits.maximumTranscriptEntries = NonZeroLimit(m_limits.maximumTranscriptEntries);
-	m_limits.maximumHistoryEntries = NonZeroLimit(m_limits.maximumHistoryEntries);
-	m_limits.maximumPendingEvaluations = NonZeroLimit(m_limits.maximumPendingEvaluations);
-	m_limits.maximumCompletedEvaluations = NonZeroLimit(m_limits.maximumCompletedEvaluations);
-	m_limits.maximumPendingNotifications = NonZeroLimit(m_limits.maximumPendingNotifications);
-	m_limits.maximumSubscriptions = NonZeroLimit(m_limits.maximumSubscriptions);
-	m_limits.maximumOperationIdLength = NonZeroLimit(m_limits.maximumOperationIdLength);
-	m_limits.maximumExpressionLength = NonZeroLimit(m_limits.maximumExpressionLength);
-	m_limits.maximumOutputTextLength = NonZeroLimit(m_limits.maximumOutputTextLength);
-	m_limits.maximumCompletionDetailLength = NonZeroLimit(m_limits.maximumCompletionDetailLength);
-	m_limits.maximumEvaluationRequestId = NonZeroLimit(m_limits.maximumEvaluationRequestId);
-	m_limits.maximumTranscriptSequence = NonZeroLimit(m_limits.maximumTranscriptSequence);
-	m_limits.maximumHistorySequence = NonZeroLimit(m_limits.maximumHistorySequence);
+	return {
+		.maximumTranscriptEntries = NonZeroLimit(maximumTranscriptEntries),
+		.maximumHistoryEntries = NonZeroLimit(maximumHistoryEntries),
+		.maximumPendingEvaluations = NonZeroLimit(maximumPendingEvaluations),
+		.maximumCompletedEvaluations = NonZeroLimit(maximumCompletedEvaluations),
+		.maximumPendingNotifications = NonZeroLimit(maximumPendingNotifications),
+		.maximumSubscriptions = NonZeroLimit(maximumSubscriptions),
+		.maximumOperationIdLength = NonZeroLimit(maximumOperationIdLength),
+		.maximumExpressionLength = NonZeroLimit(maximumExpressionLength),
+		.maximumOutputTextLength = NonZeroLimit(maximumOutputTextLength),
+		.maximumCompletionDetailLength = NonZeroLimit(maximumCompletionDetailLength),
+		.maximumEvaluationRequestId = NonZeroLimit(maximumEvaluationRequestId),
+		.maximumTranscriptSequence = NonZeroLimit(maximumTranscriptSequence),
+		.maximumHistorySequence = NonZeroLimit(maximumHistorySequence),
+	};
+}
+
+CDebugConsoleModel::CDebugConsoleModel(DebugConsoleLimits limits)
+	: m_limits(limits.Normalized())
+{
 }
 
 CDebugConsoleModel::~CDebugConsoleModel()
@@ -150,13 +157,14 @@ CDebugConsoleModel::~CDebugConsoleModel()
 	// Destruction is a finalization fallback, not a lifecycle notification. An
 	// explicit Stop owns terminal listener delivery while its callback targets
 	// are still alive; a destructor must never resurrect borrowed callbacks.
+	// No public call can race destruction. Disallow re-registration from a
+	// captured object's destructor and release those objects outside the lock.
+	m_delivery.AbandonListeners();
 	try {
-		{
-			std::lock_guard lock(m_mutex);
-			m_listeners.clear();
-		}
 		(void)Stop();
-	} catch (...) { /* Destruction cannot propagate a synchronization or finalization failure. */ }
+	} catch (const std::exception&) {
+		// Destruction cannot propagate a synchronization or finalization failure.
+	}
 }
 
 DebugConsoleModelResult CDebugConsoleModel::SessionStatusLocked(const DebugConsoleSessionGeneration generation) const noexcept
@@ -168,7 +176,7 @@ DebugConsoleModelResult CDebugConsoleModel::SessionStatusLocked(const DebugConso
 		: DebugConsoleModelResult{ EDebugConsoleModelStatus::StaleGeneration };
 }
 
-bool CDebugConsoleModel::IsValidOperationLocked(const std::string& operationId, const std::string& expression) const noexcept
+bool CDebugConsoleModel::IsValidOperationLocked(const std::string_view operationId, const std::string_view expression) const noexcept
 {
 	return !operationId.empty() && IsValidBoundedText(operationId, m_limits.maximumOperationIdLength, false)
 		&& !expression.empty() && IsValidBoundedText(expression, m_limits.maximumExpressionLength, true);
@@ -177,36 +185,27 @@ bool CDebugConsoleModel::IsValidOperationLocked(const std::string& operationId, 
 void CDebugConsoleModel::EnqueueLocked(DebugConsoleNotification notification) noexcept
 {
 	if (!IsValidNotificationKind(notification.kind) || (notification.terminal && !IsValidEvaluationTerminal(*notification.terminal))) {
-		SaturatingIncrement(m_droppedNotificationCount);
+		m_delivery.RecordDropLocked();
 		return;
 	}
-	if (m_notifications.size() == m_limits.maximumPendingNotifications) {
-		m_notifications.pop_front();
-		SaturatingIncrement(m_droppedNotificationCount);
-	}
-	try {
-		m_notifications.emplace_back(std::move(notification));
-	} catch (...) {
-		// If an allocation fails after evicting the oldest queued notification, both the old and the new
-		// notification are accounted for.  State mutations remain committed and their loss is observable.
-		SaturatingIncrement(m_droppedNotificationCount);
-	}
+	m_delivery.EnqueueLocked(std::move(notification), m_limits.maximumPendingNotifications);
 }
 
-void CDebugConsoleModel::RecordCompletionLocked(const DebugConsoleEvaluationRequestId requestId, const PendingEvaluation& evaluation,
-	const EDebugConsoleEvaluationTerminal terminal, std::string detail)
+bool CDebugConsoleModel::TryFinalizeLocked(const PendingEvaluations::iterator pending,
+	const EDebugConsoleEvaluationTerminal terminal, const std::string_view detail) noexcept
 {
-	if (!IsValidEvaluationTerminal(terminal) || !m_activeSessionGeneration) return;
-	DebugConsoleCompletedEvaluation completed{
-		.sessionGeneration = *m_activeSessionGeneration,
-		.requestId = requestId,
-		.operationId = evaluation.operationId,
-		.expression = evaluation.expression,
-		.terminal = terminal,
-		.detail = std::move(detail),
-	};
-	// Push before evicting so allocation failure preserves both retained completion records and operation replay state.
-	m_completedEvaluations.push_back(std::move(completed));
+	if (!IsValidEvaluationTerminal(terminal) || !m_activeSessionGeneration) return false;
+	const auto requestId = pending->first;
+	try {
+		// Own the validated detail only at commit. A failed copy or
+		// deque growth preserves the pending entry, replay key and old history.
+		const auto& [operationId, operation] = *pending->second;
+		m_completedEvaluations.emplace_back(operation.generation, requestId, operationId,
+			operation.expression, terminal, std::string(detail));
+	} catch (const std::exception&) {
+		return false;
+	}
+	m_pendingEvaluations.erase(pending);
 	if (m_completedEvaluations.size() > m_limits.maximumCompletedEvaluations) {
 		const auto& evicted = m_completedEvaluations.front();
 		const auto operation = m_operations.find(evicted.operationId);
@@ -218,66 +217,22 @@ void CDebugConsoleModel::RecordCompletionLocked(const DebugConsoleEvaluationRequ
 		SaturatingIncrement(m_droppedCompletedEvaluationCount);
 	}
 	EnqueueLocked({ .kind = NotificationFor(terminal), .sessionGeneration = *m_activeSessionGeneration, .requestId = requestId, .terminal = terminal });
+	return true;
 }
 
-void CDebugConsoleModel::FinalizeAllPendingLocked(const EDebugConsoleEvaluationTerminal terminal, const std::string& detail)
+bool CDebugConsoleModel::TryCancelPendingLocked(const std::string_view detail) noexcept
 {
-	for (const auto& [requestId, evaluation] : m_pendingEvaluations) {
-		RecordCompletionLocked(requestId, evaluation, terminal, detail);
+	while (!m_pendingEvaluations.empty()) {
+		if (!TryFinalizeLocked(m_pendingEvaluations.begin(), EDebugConsoleEvaluationTerminal::Cancelled, detail)) return false;
 	}
-	m_pendingEvaluations.clear();
-}
-
-void CDebugConsoleModel::CompleteStopFinalizationLocked() noexcept
-{
-	if (!m_stopFinalizationInProgress || !m_stopped || m_dispatchingNotifications) return;
-	m_stopFinalizationInProgress = false;
-	m_stopFinalizationCompleted = true;
-	m_stopCompletionCondition.notify_all();
-}
-
-void CDebugConsoleModel::DrainNotifications()
-{
-	std::unique_lock lock(m_mutex);
-	if (m_dispatchingNotifications) return;
-	m_dispatchingNotifications = true;
-	m_dispatchThreadId = std::this_thread::get_id();
-	while (!m_notifications.empty()) {
-		auto notification = std::move(m_notifications.front());
-		m_notifications.pop_front();
-		std::vector<DebugConsoleListener> listeners;
-		try {
-			listeners.reserve(m_listeners.size());
-			for (const auto& [id, listener] : m_listeners) {
-				(void)id;
-				listeners.push_back(listener);
-			}
-		} catch (...) {
-			SaturatingIncrement(m_droppedNotificationCount);
-			continue;
-		}
-		lock.unlock();
-		for (const auto& listener : listeners) {
-			try { listener(notification); }
-			catch (...) { /* A host/UI listener cannot compromise model finalization. */ }
-		}
-		lock.lock();
-	}
-	m_dispatchingNotifications = false;
-	m_dispatchThreadId = {};
-	if (m_clearListenersAfterDispatch) {
-		m_listeners.clear();
-		m_clearListenersAfterDispatch = false;
-	}
-	CompleteStopFinalizationLocked();
-	lock.unlock();
+	return true;
 }
 
 DebugConsoleModelResult CDebugConsoleModel::StartSession(const DebugConsoleSessionGeneration generation)
 {
 	if (generation == 0) return { EDebugConsoleModelStatus::InvalidArgument };
 	{
-		std::lock_guard lock(m_mutex);
+		const auto lock = m_delivery.Lock();
 		if (m_stopped) return { EDebugConsoleModelStatus::Stopped };
 		if (m_activeSessionGeneration) {
 			return { *m_activeSessionGeneration == generation ? EDebugConsoleModelStatus::SessionActive : EDebugConsoleModelStatus::StaleGeneration };
@@ -287,7 +242,7 @@ DebugConsoleModelResult CDebugConsoleModel::StartSession(const DebugConsoleSessi
 		m_activeSessionGeneration = generation;
 		EnqueueLocked({ .kind = EDebugConsoleNotificationKind::SessionStarted, .sessionGeneration = generation });
 	}
-	DrainNotifications();
+	m_delivery.Drain();
 	return { EDebugConsoleModelStatus::SessionStarted };
 }
 
@@ -296,15 +251,13 @@ DebugConsoleModelResult CDebugConsoleModel::AppendOutput(const DebugConsoleSessi
 {
 	if (!IsValidOutputCategory(category) || !IsValidBoundedText(text, m_limits.maximumOutputTextLength, true)) return { EDebugConsoleModelStatus::InvalidArgument };
 	try {
-		DebugConsoleOutput output{ .sessionGeneration = generation, .category = category, .text = std::move(text) };
 		{
-			std::lock_guard lock(m_mutex);
+			const auto lock = m_delivery.Lock();
 			auto status = SessionStatusLocked(generation);
-			if (status.status != EDebugConsoleModelStatus::Accepted) return status;
+			if (status.Status() != EDebugConsoleModelStatus::Accepted) return status;
 			if (!IsSequenceAvailable(m_nextTranscriptSequence, m_limits.maximumTranscriptSequence)) return { EDebugConsoleModelStatus::SequenceExhausted };
-			output.sequence = m_nextTranscriptSequence;
 			// Push before evicting.  An allocation failure leaves the bounded transcript completely unchanged.
-			m_transcript.push_back(std::move(output));
+			m_transcript.emplace_back(m_nextTranscriptSequence, generation, category, std::move(text));
 			if (m_transcript.size() > m_limits.maximumTranscriptEntries) {
 				m_transcript.pop_front();
 				SaturatingIncrement(m_droppedTranscriptEntryCount);
@@ -313,24 +266,24 @@ DebugConsoleModelResult CDebugConsoleModel::AppendOutput(const DebugConsoleSessi
 			EnqueueLocked({ .kind = EDebugConsoleNotificationKind::OutputAppended, .sessionGeneration = generation,
 				.transcriptSequence = m_transcript.back().sequence });
 		}
-	} catch (...) {
+	} catch (const std::exception&) {
 		return { EDebugConsoleModelStatus::ResourceExhausted };
 	}
-	DrainNotifications();
+	m_delivery.Drain();
 	return { EDebugConsoleModelStatus::Accepted };
 }
 
-DebugConsoleModelResult CDebugConsoleModel::SubmitReplInput(const DebugConsoleSessionGeneration generation, std::string operationId,
-	std::string expression, const std::optional<std::uint64_t> deadline)
+DebugConsoleModelResult CDebugConsoleModel::SubmitReplInput(const DebugConsoleSessionGeneration generation,
+	const std::string_view operationId, const std::string_view expression, const std::optional<std::uint64_t> deadline)
 {
 	DebugConsoleEvaluationRequestId requestId{};
 	try {
-		std::lock_guard lock(m_mutex);
+		const auto lock = m_delivery.Lock();
 		if (!IsValidOperationLocked(operationId, expression)) return { EDebugConsoleModelStatus::InvalidArgument };
 		auto status = SessionStatusLocked(generation);
-		if (status.status != EDebugConsoleModelStatus::Accepted) return status;
+		if (status.Status() != EDebugConsoleModelStatus::Accepted) return status;
 		if (const auto existing = m_operations.find(operationId); existing != m_operations.end()) {
-			if (existing->second.generation == generation && existing->second.expression == expression && existing->second.deadline == deadline) {
+			if (existing->second.Matches(generation, expression, deadline)) {
 				return { EDebugConsoleModelStatus::Replayed, existing->second.requestId };
 			}
 			return { EDebugConsoleModelStatus::Conflict };
@@ -342,34 +295,24 @@ DebugConsoleModelResult CDebugConsoleModel::SubmitReplInput(const DebugConsoleSe
 			|| !IsSequenceAvailable(m_nextHistorySequence, m_limits.maximumHistorySequence)) return { EDebugConsoleModelStatus::SequenceExhausted };
 		requestId = m_nextEvaluationRequestId;
 		const auto historySequence = m_nextHistorySequence;
-		// Allocate all value payloads before touching a container.  Every following failure rolls back
-		// the insertion it owns, so resource exhaustion leaves the externally visible model unchanged.
-		PendingEvaluation pending{ operationId, expression, deadline };
-		OperationRecord operation{ generation, requestId, expression, deadline };
-		DebugConsoleReplHistoryEntry history{ historySequence, generation, expression };
-		m_history.push_back(std::move(history));
+		// Publish the history entry last. Until then only the two map entries
+		// need rollback. No eviction or sequence allocation precedes commit.
+		const auto [operation, inserted] = m_operations.try_emplace(std::string(operationId),
+			generation, requestId, expression, deadline);
+		if (!inserted) return { EDebugConsoleModelStatus::ResourceExhausted };
+		auto pending = m_pendingEvaluations.end();
 		try {
-			const auto [pendingIt, pendingInserted] = m_pendingEvaluations.emplace(requestId, std::move(pending));
-			if (!pendingInserted) {
-				m_history.pop_back();
+			const auto indexed = m_pendingEvaluations.emplace(requestId, operation);
+			if (!indexed.second) {
+				m_operations.erase(operation);
 				return { EDebugConsoleModelStatus::ResourceExhausted };
 			}
-			try {
-				const auto [operationIt, operationInserted] = m_operations.emplace(operationId, std::move(operation));
-				(void)operationIt;
-				if (!operationInserted) {
-					m_pendingEvaluations.erase(pendingIt);
-					m_history.pop_back();
-					return { EDebugConsoleModelStatus::ResourceExhausted };
-				}
-			} catch (...) {
-				m_pendingEvaluations.erase(pendingIt);
-				m_history.pop_back();
-				throw;
-			}
-		} catch (...) {
-			if (!m_history.empty() && m_history.back().sequence == historySequence) m_history.pop_back();
-			throw;
+			pending = indexed.first;
+			m_history.emplace_back(historySequence, generation, std::string(expression));
+		} catch (const std::exception&) {
+			if (pending != m_pendingEvaluations.end()) m_pendingEvaluations.erase(pending);
+			m_operations.erase(operation);
+			return { EDebugConsoleModelStatus::ResourceExhausted };
 		}
 		if (m_history.size() > m_limits.maximumHistoryEntries) {
 			m_history.pop_front();
@@ -378,207 +321,165 @@ DebugConsoleModelResult CDebugConsoleModel::SubmitReplInput(const DebugConsoleSe
 		ConsumeSequence(m_nextEvaluationRequestId, m_limits.maximumEvaluationRequestId);
 		ConsumeSequence(m_nextHistorySequence, m_limits.maximumHistorySequence);
 		EnqueueLocked({ .kind = EDebugConsoleNotificationKind::ReplSubmitted, .sessionGeneration = generation, .requestId = requestId });
-	} catch (...) {
+	} catch (const std::exception&) {
 		return { EDebugConsoleModelStatus::ResourceExhausted };
 	}
-	DrainNotifications();
+	m_delivery.Drain();
 	return { EDebugConsoleModelStatus::Accepted, requestId };
 }
 
 DebugConsoleModelResult CDebugConsoleModel::FinalizeEvaluation(const DebugConsoleSessionGeneration generation,
-	const DebugConsoleEvaluationRequestId requestId, const EDebugConsoleEvaluationTerminal terminal, std::string detail)
+	const DebugConsoleEvaluationRequestId requestId, const EDebugConsoleEvaluationTerminal terminal, const std::string_view detail)
 {
 	if (!IsValidEvaluationTerminal(terminal) || !IsValidBoundedText(detail, m_limits.maximumCompletionDetailLength, true)) return { EDebugConsoleModelStatus::InvalidArgument };
 	{
-		std::lock_guard lock(m_mutex);
+		const auto lock = m_delivery.Lock();
 		auto status = SessionStatusLocked(generation);
-		if (status.status != EDebugConsoleModelStatus::Accepted) return status;
+		if (status.Status() != EDebugConsoleModelStatus::Accepted) return status;
 		const auto evaluation = m_pendingEvaluations.find(requestId);
 		if (evaluation == m_pendingEvaluations.end()) {
 			const auto completed = std::find_if(m_completedEvaluations.begin(), m_completedEvaluations.end(),
 				[requestId](const DebugConsoleCompletedEvaluation& item) { return item.requestId == requestId; });
 			return { completed == m_completedEvaluations.end() ? EDebugConsoleModelStatus::UnknownRequest : EDebugConsoleModelStatus::AlreadyTerminal };
 		}
-		try {
-			RecordCompletionLocked(requestId, evaluation->second, terminal, std::move(detail));
-		} catch (...) {
+		if (!TryFinalizeLocked(evaluation, terminal, detail)) {
 			return { EDebugConsoleModelStatus::ResourceExhausted };
 		}
-		m_pendingEvaluations.erase(evaluation);
 	}
-	DrainNotifications();
+	m_delivery.Drain();
 	return { EDebugConsoleModelStatus::Accepted, requestId };
 }
 
 DebugConsoleModelResult CDebugConsoleModel::CompleteEvaluation(const DebugConsoleSessionGeneration generation,
-	const DebugConsoleEvaluationRequestId requestId, std::string detail)
+	const DebugConsoleEvaluationRequestId requestId, const std::string_view detail)
 {
-	return FinalizeEvaluation(generation, requestId, EDebugConsoleEvaluationTerminal::Completed, std::move(detail));
+	return FinalizeEvaluation(generation, requestId, EDebugConsoleEvaluationTerminal::Completed, detail);
 }
 
 DebugConsoleModelResult CDebugConsoleModel::FailEvaluation(const DebugConsoleSessionGeneration generation,
-	const DebugConsoleEvaluationRequestId requestId, std::string detail)
+	const DebugConsoleEvaluationRequestId requestId, const std::string_view detail)
 {
-	return FinalizeEvaluation(generation, requestId, EDebugConsoleEvaluationTerminal::Failed, std::move(detail));
+	return FinalizeEvaluation(generation, requestId, EDebugConsoleEvaluationTerminal::Failed, detail);
 }
 
 DebugConsoleModelResult CDebugConsoleModel::CancelEvaluation(const DebugConsoleSessionGeneration generation,
-	const DebugConsoleEvaluationRequestId requestId, std::string detail)
+	const DebugConsoleEvaluationRequestId requestId, const std::string_view detail)
 {
-	return FinalizeEvaluation(generation, requestId, EDebugConsoleEvaluationTerminal::Cancelled, std::move(detail));
+	return FinalizeEvaluation(generation, requestId, EDebugConsoleEvaluationTerminal::Cancelled, detail);
 }
 
 DebugConsoleExpiryResult CDebugConsoleModel::ExpireEvaluations(const DebugConsoleSessionGeneration generation, const std::uint64_t callerSuppliedTime,
-	std::string detail)
+	const std::string_view detail)
 {
 	if (!IsValidBoundedText(detail, m_limits.maximumCompletionDetailLength, true)) return { EDebugConsoleModelStatus::InvalidArgument };
-	DebugConsoleExpiryResult result{ EDebugConsoleModelStatus::Accepted };
+	auto status = EDebugConsoleModelStatus::Accepted;
+	std::size_t expiredCount = 0;
 	{
-		std::lock_guard lock(m_mutex);
+		const auto lock = m_delivery.Lock();
 		const auto sessionStatus = SessionStatusLocked(generation);
-		if (sessionStatus.status != EDebugConsoleModelStatus::Accepted) return { sessionStatus.status };
+		if (sessionStatus.Status() != EDebugConsoleModelStatus::Accepted) return { sessionStatus.Status() };
 		for (auto it = m_pendingEvaluations.begin(); it != m_pendingEvaluations.end();) {
-			if (!it->second.deadline || *it->second.deadline > callerSuppliedTime) {
+			const auto deadline = it->second->second.deadline;
+			if (!deadline || *deadline > callerSuppliedTime) {
 				++it;
 				continue;
 			}
-			try {
-				RecordCompletionLocked(it->first, it->second, EDebugConsoleEvaluationTerminal::Expired, detail);
-			} catch (...) {
-				result.status = EDebugConsoleModelStatus::ResourceExhausted;
+			const auto expired = it++;
+			if (!TryFinalizeLocked(expired, EDebugConsoleEvaluationTerminal::Expired, detail)) {
+				status = EDebugConsoleModelStatus::ResourceExhausted;
 				break;
 			}
-			it = m_pendingEvaluations.erase(it);
-			++result.expiredCount;
+			++expiredCount;
 		}
 	}
-	DrainNotifications();
-	return result;
+	m_delivery.Drain();
+	return { status, expiredCount };
 }
 
 DebugConsoleModelResult CDebugConsoleModel::DisposeSession(const DebugConsoleSessionGeneration generation)
 {
 	DebugConsoleModelResult result{ EDebugConsoleModelStatus::SessionDisposed };
 	{
-		std::lock_guard lock(m_mutex);
+		const auto lock = m_delivery.Lock();
 		auto status = SessionStatusLocked(generation);
-		if (status.status != EDebugConsoleModelStatus::Accepted) return status;
-		for (auto it = m_pendingEvaluations.begin(); it != m_pendingEvaluations.end();) {
-			try {
-				RecordCompletionLocked(it->first, it->second, EDebugConsoleEvaluationTerminal::Cancelled, "session disposed");
-			} catch (...) {
-				// Completed entries already committed above remain terminal; every unprocessed evaluation stays
-				// pending under the active session and is visible in Snapshot for a caller-controlled retry.
-				result.status = EDebugConsoleModelStatus::ResourceExhausted;
-				break;
-			}
-			it = m_pendingEvaluations.erase(it);
-		}
-		if (result.status == EDebugConsoleModelStatus::ResourceExhausted) {
-			// Keep m_activeSessionGeneration and retained operation records intact: Dispose's release contract
-			// applies only after every pending evaluation has reached a terminal completion record.
+		if (status.Status() != EDebugConsoleModelStatus::Accepted) return status;
+		if (!TryCancelPendingLocked("session disposed")) {
+			// A retry owns the unprocessed suffix in this same generation.
+			// Entries already retained remain terminal.
+			result = { EDebugConsoleModelStatus::ResourceExhausted };
 		} else {
 			m_operations.clear();
 			m_activeSessionGeneration.reset();
 			EnqueueLocked({ .kind = EDebugConsoleNotificationKind::SessionDisposed, .sessionGeneration = generation });
 		}
 	}
-	DrainNotifications();
+	m_delivery.Drain();
 	return result;
 }
 
 DebugConsoleModelResult CDebugConsoleModel::Stop()
 {
-	DebugConsoleModelResult firstStopResult{ EDebugConsoleModelStatus::Stopped };
-	bool drainHere{};
+	DebugConsoleModelResult result;
 	{
-		std::unique_lock lock(m_mutex);
-		if (m_stopFinalizationInProgress) {
-			if (m_dispatchingNotifications && m_dispatchThreadId == std::this_thread::get_id()) {
-				return { EDebugConsoleModelStatus::StopNotificationDrainDeferred };
-			}
-			m_stopCompletionCondition.wait(lock, [this] { return m_stopFinalizationCompleted; });
-			return m_finalStopResult;
-		}
-		if (m_stopFinalizationCompleted) return m_finalStopResult;
-
-		// Claim the finalization before publishing m_stopped.  Every subsequent non-reentrant Stop
-		// therefore waits for the same final delivery/listener-cleanup boundary.
-		m_stopFinalizationInProgress = true;
-		try {
+		const auto lock = m_delivery.Lock();
+		// Claim the terminal state exactly once. All later callers join the
+		// same delivery and observe the original result, including lost state.
+		if (!m_stopped) {
 			if (m_activeSessionGeneration) {
-				FinalizeAllPendingLocked(EDebugConsoleEvaluationTerminal::Cancelled, "model stopped");
-				EnqueueLocked({ .kind = EDebugConsoleNotificationKind::Stopped, .sessionGeneration = *m_activeSessionGeneration });
+				if (TryCancelPendingLocked("model stopped")) {
+					EnqueueLocked({ .kind = EDebugConsoleNotificationKind::Stopped,
+						.sessionGeneration = *m_activeSessionGeneration });
+				} else {
+					m_pendingEvaluations.clear();
+					m_operations.clear();
+					m_delivery.RecordDropLocked();
+					m_finalStopResult = { EDebugConsoleModelStatus::StoppedWithDroppedState };
+				}
 				m_activeSessionGeneration.reset();
 			}
-		} catch (...) {
-			m_pendingEvaluations.clear();
-			m_operations.clear();
-			m_activeSessionGeneration.reset();
-			SaturatingIncrement(m_droppedNotificationCount);
-			firstStopResult.status = EDebugConsoleModelStatus::StoppedWithDroppedState;
+			m_stopped = true;
+			m_delivery.ReleaseAfterDeliveryLocked();
 		}
-		m_stopped = true;
-		m_clearListenersAfterDispatch = true;
-		m_finalStopResult = firstStopResult;
-		if (m_dispatchingNotifications) {
-			if (m_dispatchThreadId == std::this_thread::get_id()) return { EDebugConsoleModelStatus::StopNotificationDrainDeferred };
-			m_stopCompletionCondition.wait(lock, [this] { return m_stopFinalizationCompleted; });
-			return m_finalStopResult;
-		}
-		drainHere = true;
+		result = m_finalStopResult;
 	}
-	if (drainHere) DrainNotifications();
-	{
-		std::unique_lock lock(m_mutex);
-		if (!m_stopFinalizationCompleted) {
-			if (m_dispatchingNotifications && m_dispatchThreadId == std::this_thread::get_id()) {
-				return { EDebugConsoleModelStatus::StopNotificationDrainDeferred };
-			}
-			m_stopCompletionCondition.wait(lock, [this] { return m_stopFinalizationCompleted; });
-		}
-	}
-	return m_finalStopResult;
+	if (m_delivery.DrainAndWait()) return { EDebugConsoleModelStatus::StopNotificationDrainDeferred };
+	return result;
 }
 
 DebugConsoleSnapshot CDebugConsoleModel::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	DebugConsoleSnapshot snapshot;
-	snapshot.stopped = m_stopped;
-	snapshot.activeSessionGeneration = m_activeSessionGeneration;
-	snapshot.newestSessionGeneration = m_newestSessionGeneration;
-	snapshot.nextEvaluationRequestId = m_nextEvaluationRequestId;
-	snapshot.nextTranscriptSequence = m_nextTranscriptSequence;
-	snapshot.nextHistorySequence = m_nextHistorySequence;
-	snapshot.droppedTranscriptEntryCount = m_droppedTranscriptEntryCount;
-	snapshot.droppedHistoryEntryCount = m_droppedHistoryEntryCount;
-	snapshot.droppedCompletedEvaluationCount = m_droppedCompletedEvaluationCount;
-	snapshot.droppedNotificationCount = m_droppedNotificationCount;
-	snapshot.transcript.assign(m_transcript.begin(), m_transcript.end());
-	snapshot.history.assign(m_history.begin(), m_history.end());
-	snapshot.pendingEvaluations.reserve(m_pendingEvaluations.size());
-	for (const auto& [requestId, evaluation] : m_pendingEvaluations) {
-		snapshot.pendingEvaluations.push_back({ requestId, evaluation.operationId, evaluation.expression, evaluation.deadline });
+	const auto lock = m_delivery.Lock();
+	std::vector<DebugConsolePendingEvaluation> pending;
+	pending.reserve(m_pendingEvaluations.size());
+	for (const auto& [requestId, entry] : m_pendingEvaluations) {
+		const auto& [operationId, operation] = *entry;
+		pending.emplace_back(requestId, operationId, operation.expression, operation.deadline);
 	}
-	snapshot.completedEvaluations.assign(m_completedEvaluations.begin(), m_completedEvaluations.end());
-	return snapshot;
+	return {
+		.stopped = m_stopped,
+		.activeSessionGeneration = m_activeSessionGeneration,
+		.newestSessionGeneration = m_newestSessionGeneration,
+		.nextEvaluationRequestId = m_nextEvaluationRequestId,
+		.nextTranscriptSequence = m_nextTranscriptSequence,
+		.nextHistorySequence = m_nextHistorySequence,
+		.droppedTranscriptEntryCount = m_droppedTranscriptEntryCount,
+		.droppedHistoryEntryCount = m_droppedHistoryEntryCount,
+		.droppedCompletedEvaluationCount = m_droppedCompletedEvaluationCount,
+		.droppedNotificationCount = m_delivery.DroppedLocked(),
+		.transcript = { m_transcript.begin(), m_transcript.end() },
+		.history = { m_history.begin(), m_history.end() },
+		.pendingEvaluations = std::move(pending),
+		.completedEvaluations = { m_completedEvaluations.begin(), m_completedEvaluations.end() },
+	};
 }
 
-std::optional<DebugConsoleSubscriptionId> CDebugConsoleModel::Subscribe(DebugConsoleListener listener)
+DebugConsoleSubscription CDebugConsoleModel::Observe(DebugConsoleListener listener)
 {
-	if (!listener) return std::nullopt;
-	std::lock_guard lock(m_mutex);
-	if (m_stopped || m_listeners.size() == m_limits.maximumSubscriptions || m_nextSubscriptionId == 0) return std::nullopt;
-	const auto id = m_nextSubscriptionId++;
-	m_listeners.emplace(id, std::move(listener));
-	return id;
-}
-
-void CDebugConsoleModel::Unsubscribe(const DebugConsoleSubscriptionId subscriptionId) noexcept
-{
-	std::lock_guard lock(m_mutex);
-	m_listeners.erase(subscriptionId);
+	if (!listener) return {};
+	const auto target = std::make_shared<const DebugConsoleListener>(std::move(listener));
+	const auto lock = m_delivery.Lock();
+	if (m_stopped) return {};
+	return m_delivery.ObserveLocked(target, m_limits.maximumSubscriptions);
 }
 
 } // namespace debug::console

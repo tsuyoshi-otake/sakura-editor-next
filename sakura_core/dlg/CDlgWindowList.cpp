@@ -62,13 +62,9 @@ CDlgWindowList::CDlgWindowList()
 }
 
 /* モーダルダイアログの表示 */
-int CDlgWindowList::DoModal(
-	HINSTANCE			hInstance,
-	HWND				hwndParent,
-	LPARAM				lParam
-)
+int CDlgWindowList::DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent)
 {
-	return (int)CDialog::DoModal(hInstance, hwndParent, IDD_WINLIST, lParam);
+	return (int)CDialog::DoModal(hInstance, hwndParent, IDD_WINLIST);
 }
 
 BOOL CDlgWindowList::OnBnClicked(int wID)
@@ -79,10 +75,10 @@ BOOL CDlgWindowList::OnBnClicked(int wID)
 		MyWinHelp(GetHwnd(), HELP_CONTEXT, ::FuncID_To_HelpContextID(F_DLGWINLIST));
 		return TRUE;
 	case IDC_BUTTON_SAVE:
-		CommandSave();
+		ApplyToChecked(Action::Save);
 		return TRUE;
 	case IDC_BUTTON_CLOSE:
-		CommandClose();
+		ApplyToChecked(Action::Close);
 		return TRUE;
 	case IDOK:
 		::EndDialog(GetHwnd(), TRUE);
@@ -96,79 +92,58 @@ BOOL CDlgWindowList::OnBnClicked(int wID)
 	return CDialog::OnBnClicked(wID);
 }
 
-void CDlgWindowList::GetDataListView(std::vector<HWND>& aHwndList)
+void CDlgWindowList::ApplyToChecked(Action action)
 {
-	HWND hwndList = GetItemHwnd(IDC_LIST_WINDOW);
-	aHwndList.clear();
-	const int nCount = ListView_GetItemCount(hwndList);
-	for (int i = 0; i < nCount; i++) {
-		const BOOL bCheck = ListView_GetCheckState(hwndList, i);
-		if (bCheck) {
-			LV_ITEM lvitem;
-			memset_raw(&lvitem, 0, sizeof(lvitem));
-			lvitem.mask = LVIF_PARAM;
-			lvitem.iItem = i;
-			lvitem.iSubItem = 0;
-			if (ListView_GetItem(hwndList, &lvitem )) {
-				aHwndList.push_back((HWND)lvitem.lParam);
-			}
-		}
+	const auto list = GetItemHwnd(IDC_LIST_WINDOW);
+	if (!list) return;
+	// Activation may rebuild the list during Save or Close. Snapshot all checked
+	// entries first and recheck the recipient before each synchronous message.
+	std::vector<dialog::ListedEditor> checked;
+	const int count = ListView_GetItemCount(list);
+	for (int row = 0; row < count; ++row) {
+		if (!ListView_GetCheckState(list, row)) continue;
+		LVITEMW item{};
+		item.mask = LVIF_PARAM;
+		item.iItem = row;
+		if (!ListView_GetItem(list, &item)) continue;
+		const auto index = static_cast<size_t>(item.lParam);
+		if (index > 0 && index <= m_editors.size()) checked.push_back(m_editors[index - 1]);
 	}
-}
-
-void CDlgWindowList::CommandSave()
-{
-	std::vector<HWND> aHwndList;
-	GetDataListView(aHwndList);
-	for (int i = 0; i < (int)aHwndList.size(); i++) {
-		DWORD dwPid;
-		::GetWindowThreadProcessId(aHwndList[i], &dwPid);
-		::AllowSetForegroundWindow(dwPid);
-		::SendMessage(aHwndList[i], WM_COMMAND, MAKELONG(F_FILESAVE, 0), 0);
+	for (const auto& editor : checked) {
+		const auto window = editor.Resolve();
+		if (!window) continue;
+		::AllowSetForegroundWindow(editor.Process());
+		if (action == Action::Save) cxx::WindowMessage::Send(window, WM_COMMAND, F_FILESAVE);
+		else cxx::WindowMessage::Send(window, MYWM_CLOSE);
 	}
-	SetData();
-}
-
-void CDlgWindowList::CommandClose()
-{
-	std::vector<HWND> aHwndList;
-	GetDataListView(aHwndList);
-	for (int i = 0; i < (int)aHwndList.size(); i++) {
-		DWORD dwPid;
-		::GetWindowThreadProcessId(aHwndList[i], &dwPid);
-		::AllowSetForegroundWindow(dwPid);
-		::SendMessage(aHwndList[i], MYWM_CLOSE, 0, 0);
-	}
-	SetData();
+	if (GetHwnd()) SetData();
 }
 
 void CDlgWindowList::SetData()
 {
-	HWND hwndList = GetItemHwnd(IDC_LIST_WINDOW);
-	ListView_DeleteAllItems(hwndList);
-	EditNode *pEditNode;
-	int nRowNum = CAppNodeManager::getInstance()->GetOpenedWindowArr(&pEditNode, TRUE);
-	if (0 < nRowNum) {
-		CTextWidthCalc calc(hwndList);
-		for (int i = 0; i < nRowNum; i++) {
-			::SendMessageAny(pEditNode[i].GetHwnd(), MYWM_GETFILEINFO, 0, 0);
-			const EditInfo* pEditInfo = &m_pShareData->m_sWorkBuffer.m_EditInfo_MYWM_GETFILEINFO;
-
-			WCHAR szName[512];
-			CFileNameManager::getInstance()->GetMenuFullLabel_WinListNoEscape(szName, int(std::size(szName)), pEditInfo, pEditNode[i].m_nId, i, calc.GetDC());
-
-			LV_ITEM lvi;
-			lvi.mask     = LVIF_TEXT | LVIF_PARAM;
-			lvi.pszText  = szName;
-			lvi.iItem    = i;
-			lvi.iSubItem = 0;
-			lvi.lParam   = (LPARAM)pEditNode[i].GetHwnd();
-			ListView_InsertItem(hwndList, &lvi);
-		}
-
-		delete [] pEditNode;
+	const auto list = GetItemHwnd(IDC_LIST_WINDOW);
+	if (!list) return;
+	const auto editors = CAppNodeManager::getInstance()->GetOpenedWindowArr(true);
+	CTextWidthCalc width(list);
+	m_editors.clear();
+	m_editors.reserve(editors.size());
+	ListView_DeleteAllItems(list);
+	for (int i = 0; i < static_cast<int>(editors.size()); ++i) {
+		const auto window = editors[i].GetHwnd();
+		const dialog::ListedEditor editor(window);
+		if (!editor.Captured()) continue;
+		const auto info = legacy::shareddata::win32::ReadWindowEditInfo(window);
+		if (!editor.Resolve()) continue;
+		WCHAR label[512]{};
+		CFileNameManager::getInstance()->GetMenuFullLabel_WinListNoEscape(
+			label, int(std::size(label)), &info, editors[i].GetId(), i, width.GetDC());
+		LVITEMW item{};
+		item.mask = LVIF_TEXT | LVIF_PARAM;
+		item.pszText = label;
+		item.iItem = i;
+		item.lParam = cxx::WindowMessage::ToLong(m_editors.size() + 1);
+		if (ListView_InsertItem(list, &item) >= 0) m_editors.push_back(editor);
 	}
-	return;
 }
 
 int CDlgWindowList::GetData()
@@ -181,21 +156,9 @@ LPVOID CDlgWindowList::GetHelpIdTable()
 	return (LPVOID)p_helpids;
 }
 
-INT_PTR CDlgWindowList::DispatchEvent(HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam)
+BOOL CDlgWindowList::OnInitDialog()
 {
-	INT_PTR result;
-	result = CDialog::DispatchEvent(hWnd, wMsg, wParam, lParam);
-
-	if (wMsg == WM_GETMINMAXINFO) {
-		return OnMinMaxInfo(lParam);
-	}
-	return result;
-}
-
-BOOL CDlgWindowList::OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam)
-{
-	_SetHwnd(hwndDlg);
-
+	const auto hwndDlg = GetHwnd();
 	CreateSizeBox();
 
 	RECT rc;
@@ -207,18 +170,12 @@ BOOL CDlgWindowList::OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam)
 		GetItemClientRect(anchorList[i].id, m_rcItems[i]);
 	}
 
-	RECT rcDialog = GetDllShareData().m_Common.m_sOthers.m_rcWindowListDialog;
-	if (rcDialog.left != 0 || rcDialog.bottom != 0) {
-		m_xPos = rcDialog.left;
-		m_yPos = rcDialog.top;
-		m_nWidth = rcDialog.right - rcDialog.left;
-		m_nHeight = rcDialog.bottom - rcDialog.top;
-	}
+	RestoreSavedBounds(m_pShareData->CommonSettings().m_sOthers.m_rcWindowListDialog);
 	SetDialogPosSize();
-	OnSize(0, 0);
+	OnSize(false);
 
-	HWND hwndList = GetItemHwnd(IDC_LIST_WINDOW);
-	RECT rcListView;
+	const auto hwndList = GetItemHwnd(IDC_LIST_WINDOW);
+	RECT rcListView{};
 	GetItemClientRect(IDC_LIST_WINDOW, rcListView);
 
 	LV_COLUMN	col;
@@ -229,29 +186,24 @@ BOOL CDlgWindowList::OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam)
 	col.pszText  = szNull;
 	col.iSubItem = 0;
 	ListView_InsertColumn(hwndList, 0, &col);
-	LONG lngStyle = ListView_GetExtendedListViewStyle(hwndList);
-	lngStyle |= LVS_EX_FULLROWSELECT | LVS_EX_CHECKBOXES;
-	ListView_SetExtendedListViewStyle(hwndList, lngStyle);
+	constexpr DWORD styles = LVS_EX_FULLROWSELECT | LVS_EX_CHECKBOXES;
+	ListView_SetExtendedListViewStyleEx(hwndList, styles, styles);
 
 	::SetForegroundWindow(hwndDlg);
 	::BringWindowToTop(hwndDlg);
-	return CDialog::OnInitDialog(hwndDlg, wParam, lParam);
+	return CDialog::OnInitDialog();
 }
 
 BOOL CDlgWindowList::OnDestroy( void )
 {
 	CDialog::OnDestroy();
-	RECT& rect = GetDllShareData().m_Common.m_sOthers.m_rcWindowListDialog;
-	rect.left = m_xPos;
-	rect.top = m_yPos;
-	rect.right = rect.left + m_nWidth;
-	rect.bottom = rect.top + m_nHeight;
+	SaveBounds(m_pShareData->EditCommonSettings().m_sOthers.m_rcWindowListDialog);
 	return TRUE;
 }
 
-BOOL CDlgWindowList::OnSize(WPARAM wParam, LPARAM lParam)
+BOOL CDlgWindowList::OnSize(bool maximized)
 {
-	CDialog::OnSize(wParam, lParam);
+	CDialog::OnSize(maximized);
 
 	RECT  rc;
 	POINT ptNew;
@@ -260,35 +212,20 @@ BOOL CDlgWindowList::OnSize(WPARAM wParam, LPARAM lParam)
 	ptNew.y = rc.bottom - rc.top;
 
 	for (int i = 0; i < int(std::size(anchorList)); i++) {
-		ResizeItem(GetItemHwnd(anchorList[i].id), m_ptDefaultSize, ptNew, m_rcItems[i], anchorList[i].anchor);
+		ResizeItem(anchorList[i], m_ptDefaultSize, ptNew, m_rcItems[i]);
 	}
 	::InvalidateRect(GetHwnd(), nullptr, TRUE);
 	return TRUE;
 }
 
-BOOL CDlgWindowList::OnMinMaxInfo(LPARAM lParam)
+BOOL CDlgWindowList::OnMinMaxInfo(MINMAXINFO& limits)
 {
-	LPMINMAXINFO lpmmi = (LPMINMAXINFO) lParam;
-	if (m_ptDefaultSize.x < 0) {
-		return 0;
-	}
-	lpmmi->ptMinTrackSize.x = m_ptDefaultSize.x;
-	lpmmi->ptMinTrackSize.y = m_ptDefaultSize.y;
-	lpmmi->ptMaxTrackSize.x = m_ptDefaultSize.x*3;
-	lpmmi->ptMaxTrackSize.y = m_ptDefaultSize.y*3;
-	return 0;
+	return LimitResize(limits, m_ptDefaultSize, { 3, 3 });
 }
 
-BOOL CDlgWindowList::OnActivate(WPARAM wParam, LPARAM lParam)
+BOOL CDlgWindowList::OnActivate(bool active)
 {
-	switch (LOWORD(wParam)) {
-	case WA_ACTIVE:
-	case WA_CLICKACTIVE:
-		SetData();
-		return TRUE;
-	case WA_INACTIVE:
-	default:
-		break;
-	}
-	return CDialog::OnActivate(wParam, lParam);
+	if (!active) return FALSE;
+	SetData();
+	return TRUE;
 }

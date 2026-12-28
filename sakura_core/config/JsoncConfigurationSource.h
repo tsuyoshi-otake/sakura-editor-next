@@ -15,6 +15,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <string_view>
 #include <vector>
 
@@ -41,9 +42,16 @@ enum class EJsoncConfigurationDiagnosticCode : std::uint8_t {
 };
 
 struct JsoncConfigurationDiagnostic final {
-	EJsoncConfigurationDiagnosticCode code = EJsoncConfigurationDiagnosticCode::None;
-	std::size_t byteOffset = 0;
-	std::string message;
+	JsoncConfigurationDiagnostic() = default;
+	JsoncConfigurationDiagnostic(EJsoncConfigurationDiagnosticCode failure, std::size_t offset, std::string message) noexcept
+		: code(failure), byteOffset(offset), m_message(std::move(message)) {}
+
+	const EJsoncConfigurationDiagnosticCode code = EJsoncConfigurationDiagnosticCode::None;
+	const std::size_t byteOffset = 0;
+	[[nodiscard]] const std::string& Message() const noexcept { return m_message; }
+
+private:
+	std::string m_message;
 };
 
 //! Revisions held by a file-backed configuration source after its last
@@ -51,9 +59,41 @@ struct JsoncConfigurationDiagnostic final {
 //! independent language source and lets a later document explicitly clear
 //! language overrides that it no longer contains. Omitting the whole set is
 //! an unconditional replacement request.
-struct JsoncConfigurationSourceRevisions final {
-	std::uint64_t baseRevision = 0;
-	std::map<std::wstring, std::uint64_t, std::less<>> languageRevisions;
+class JsoncConfigurationSourceRevisions final {
+public:
+	using Languages = std::map<std::wstring, std::uint64_t, std::less<>>;
+	JsoncConfigurationSourceRevisions() = default;
+	JsoncConfigurationSourceRevisions(std::uint64_t base, Languages languages) noexcept
+		: m_baseRevision(base), m_languageRevisions(std::move(languages)) {}
+
+	[[nodiscard]] std::uint64_t Base() const noexcept { return m_baseRevision; }
+	[[nodiscard]] const auto& Overrides() const noexcept { return m_languageRevisions; }
+	[[nodiscard]] std::uint64_t ForLanguage(const std::wstring& language) const
+	{
+		const auto found = m_languageRevisions.find(language);
+		return found == m_languageRevisions.end() ? 0 : found->second;
+	}
+
+	//! Replace both revision sets from one accepted batch, dropping removed
+	//! languages rather than carrying their stale revisions into later writes.
+	template<class IsBase>
+	[[nodiscard]] static JsoncConfigurationSourceRevisions FromAccepted(
+		const ConfigurationBatchResult& result, IsBase isBase)
+	{
+		JsoncConfigurationSourceRevisions accepted;
+		for (const auto& item : result.revisions) {
+			if (item.source.scope == EConfigurationScope::LanguageOverride && item.source.target.languageId) {
+				accepted.m_languageRevisions[*item.source.target.languageId] = item.revision;
+			} else if (isBase(item.source)) {
+				accepted.m_baseRevision = item.revision;
+			}
+		}
+		return accepted;
+	}
+
+private:
+	std::uint64_t m_baseRevision = 0;
+	Languages m_languageRevisions;
 };
 
 //! A fully parsed source replacement set.  The first replacement always belongs
@@ -61,9 +101,8 @@ struct JsoncConfigurationSourceRevisions final {
 //! a distinct LanguageOverride replacement with the same workspace/profile
 //! identity, ready for an atomic service batch commit.
 struct JsoncConfigurationParseResult final {
-	std::vector<ConfigurationSourceReplacement> replacements;
-	std::string operationId;
-	std::optional<JsoncConfigurationDiagnostic> diagnostic;
+	const ConfigurationReplaceSources request;
+	const std::optional<JsoncConfigurationDiagnostic> diagnostic;
 
 	bool Succeeded() const noexcept { return !diagnostic.has_value(); }
 };
@@ -71,8 +110,8 @@ struct JsoncConfigurationParseResult final {
 //! Result of parsing and atomically applying one JSONC document.  A parser
 //! diagnostic means that IConfigurationService was never called.
 struct JsoncConfigurationApplyResult final {
-	std::optional<JsoncConfigurationDiagnostic> diagnostic;
-	ConfigurationBatchResult result;
+	const std::optional<JsoncConfigurationDiagnostic> diagnostic;
+	const ConfigurationBatchResult result;
 
 	bool Parsed() const noexcept { return !diagnostic.has_value(); }
 };

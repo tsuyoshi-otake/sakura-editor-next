@@ -78,15 +78,13 @@ std::wstring GetDateTimeFormat( std::wstring_view format, const SYSTEMTIME& syst
 */
 UINT32 ParseVersion( const WCHAR* sVer )
 {
-	int nVer;
-	int nShift = 0;	//特別な文字列による下駄
-	int nDigit = 0;	//連続する数字の数
 	UINT32 ret = 0;
 
 	const WCHAR *p = sVer;
 	int i;
 
 	for( i=0; *p && i<4; i++){
+		int nShift;	//特別な文字列による下駄
 		//特別な文字列の処理
 		if( *p == L'a' ){
 			if( wcsncmp_literal( p, L"alpha" ) == 0 )p += 5;
@@ -116,7 +114,8 @@ UINT32 ParseVersion( const WCHAR* sVer )
 		}
 		while( *p && !iswdigit(*p) ){ p++; }
 		//数値の抽出
-		for( nVer = 0, nDigit = 0; iswdigit(*p); p++ ){
+		int nVer = 0;
+		for( int nDigit = 0; iswdigit(*p); p++ ){	//連続する数字の数
 			if( ++nDigit > 2 )break;	//数字は2桁までで止める
 			nVer = nVer * 10 + *p - L'0';
 		}

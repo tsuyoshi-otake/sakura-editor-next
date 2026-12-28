@@ -24,48 +24,40 @@ COpeBlk::COpeBlk()
 	m_refCount = 0;
 }
 
-COpeBlk::~COpeBlk()
-{
-	/* 操作の配列を削除する */
-	int size = (int)m_ppCOpeArr.size();
-	for( int i = 0; i < size; ++i ){
-		SAFE_DELETE(m_ppCOpeArr[i]);
-	}
-	m_ppCOpeArr.clear();
-}
+COpeBlk::~COpeBlk() = default;
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                     インターフェース                        //
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 
 /* 操作の追加 */
-bool COpeBlk::AppendOpe( COpe* pcOpe )
+bool COpeBlk::AppendOpe( std::unique_ptr<COpe> pcOpe )
 {
-	if(pcOpe->m_ptCaretPos_PHY_Before.HasNegative() || pcOpe->m_ptCaretPos_PHY_After.HasNegative()){
+	if(pcOpe->Before().HasNegative() || pcOpe->After().HasNegative()){
 		TopErrorMessage( nullptr,
 			L"COpeBlk::AppendOpe() error.\n"
 			L"Bug.\n"
-			L"pcOpe->m_ptCaretPos_PHY_Before = %d,%d\n"
-			L"pcOpe->m_ptCaretPos_PHY_After = %d,%d\n",
-			int(pcOpe->m_ptCaretPos_PHY_Before.x),
-			int(pcOpe->m_ptCaretPos_PHY_Before.y),
-			int(pcOpe->m_ptCaretPos_PHY_After.x),
-			int(pcOpe->m_ptCaretPos_PHY_After.y)
+			L"pcOpe->Before() = %d,%d\n"
+			L"pcOpe->After() = %d,%d\n",
+			int(pcOpe->Before().x),
+			int(pcOpe->Before().y),
+			int(pcOpe->After().x),
+			int(pcOpe->After().y)
 		);
 	}
 
 	/* 配列のメモリサイズを調整 */
-	m_ppCOpeArr.push_back(pcOpe);
+	m_ppCOpeArr.push_back(std::move(pcOpe));
 	return true;
 }
 
 /* 操作を返す */
 COpe* COpeBlk::GetOpe( int nIndex )
 {
-	if( GetNum() <= nIndex ){
+	if( nIndex < 0 || GetNum() <= nIndex ){
 		return nullptr;
 	}
-	return m_ppCOpeArr[nIndex];
+	return m_ppCOpeArr[nIndex].get();
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //

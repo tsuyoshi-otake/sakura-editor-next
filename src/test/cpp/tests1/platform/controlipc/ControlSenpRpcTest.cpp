@@ -597,9 +597,9 @@ TEST(ControlSenpRpc, MapsOwnerIdentityWithoutLoss)
 {
 	const auto owner = Owner();
 	const auto identity = ToContributionOwner(owner);
-	EXPECT_EQ(owner.ExtensionId(), identity.extensionId);
-	EXPECT_EQ(owner.PackageDigest(), identity.packageDigest);
-	EXPECT_EQ(owner.Generation(), identity.generation);
+	EXPECT_EQ(owner.ExtensionId(), identity.ExtensionId());
+	EXPECT_EQ(owner.PackageDigest(), identity.PackageDigest());
+	EXPECT_EQ(owner.Generation(), identity.Generation());
 	EXPECT_EQ(owner, FromContributionOwner(identity));
 }
 

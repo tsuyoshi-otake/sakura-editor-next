@@ -8,12 +8,14 @@
 
 #include "markdown/MarkdownParser.h"
 
+#include <cassert>
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace markdown {
@@ -34,9 +36,12 @@ enum class InlineStyleFlag : std::uint8_t {
 }
 
 struct InlineStyleRun final {
-	std::size_t start = 0;
-	std::size_t length = 0;
-	std::uint8_t styles = 0;
+	constexpr InlineStyleRun(std::size_t offset, std::size_t count, std::uint8_t flags) noexcept
+		: start(offset), length(count), styles(flags) {}
+
+	const std::size_t start;
+	const std::size_t length;
+	const std::uint8_t styles;
 
 	[[nodiscard]] constexpr std::size_t End() const noexcept { return start + length; }
 	[[nodiscard]] constexpr bool Has(InlineStyleFlag flag) const noexcept
@@ -46,23 +51,51 @@ struct InlineStyleRun final {
 };
 
 struct InlineStyleRunBuildStatistics final {
-	std::size_t inputSpanCount = 0;
-	std::size_t boundaryEventCount = 0;
-	std::size_t boundaryGroupCount = 0;
-	std::size_t outputRunCount = 0;
+	const std::size_t inputSpanCount;
+	const std::size_t boundaryEventCount;
+	const std::size_t boundaryGroupCount;
+	const std::size_t outputRunCount;
 };
 
-struct InlineStyleRunBuildResult final {
-	std::vector<InlineStyleRun> runs;
-	InlineStyleRunBuildStatistics statistics;
+class InlineStyleRunBuildResult final {
+public:
+	InlineStyleRunBuildResult(std::size_t input, std::size_t events, std::size_t groups,
+		std::vector<InlineStyleRun> output)
+		: statistics{ input, events, groups, output.size() }, m_runs(std::move(output)) {}
+
+	const InlineStyleRunBuildStatistics statistics;
+	[[nodiscard]] const std::vector<InlineStyleRun>& Runs() const& noexcept { return m_runs; }
+	[[nodiscard]] std::vector<InlineStyleRun> TakeRuns() && noexcept { return std::move(m_runs); }
+
+private:
+	std::vector<InlineStyleRun> m_runs;
 };
 
 namespace detail {
 
-struct InlineBoundaryEvent final {
-	std::size_t offset = 0;
-	std::uint8_t styleIndex = 0;
-	std::int8_t delta = 0;
+class InlineBoundaryEvent final {
+public:
+	enum class Action { End, Begin };
+	InlineBoundaryEvent(std::size_t offset, std::uint8_t style, Action action) noexcept
+		: m_offset(offset), m_style(style), m_action(action) {}
+	[[nodiscard]] std::size_t Offset() const noexcept { return m_offset; }
+	[[nodiscard]] bool Before(const InlineBoundaryEvent& other) const noexcept
+	{
+		if (m_offset != other.m_offset) return m_offset < other.m_offset;
+		if (m_style != other.m_style) return m_style < other.m_style;
+		return m_action < other.m_action;
+	}
+	void Apply(std::array<std::size_t, 7>& depth) const noexcept
+	{
+		auto& count = depth[m_style];
+		if (m_action == Action::Begin) ++count;
+		else if (count != 0) --count;
+	}
+
+private:
+	std::size_t m_offset;
+	std::uint8_t m_style;
+	Action m_action;
 };
 
 [[nodiscard]] inline std::optional<std::uint8_t> InlineStyleIndex(InlineKind kind) noexcept
@@ -90,30 +123,26 @@ struct InlineBoundaryEvent final {
 //! is the span count and R is the number of emitted runs. The result covers the
 //! entire text, including undecorated ranges, so paint needs one linear sweep.
 [[nodiscard]] inline InlineStyleRunBuildResult BuildInlineStyleRuns(
-	std::size_t textLength, const std::vector<InlineSpan>& spans)
+	std::size_t textLength, const std::vector<InlineSpan>& spans, std::size_t markerLength = 0)
 {
-	InlineStyleRunBuildResult result;
-	result.statistics.inputSpanCount = spans.size();
-	if (textLength == 0) return result;
+	if (textLength == 0) return { spans.size(), 0, 0, {} };
+	using Event = detail::InlineBoundaryEvent;
 
-	std::vector<detail::InlineBoundaryEvent> events;
+	std::vector<Event> events;
 	if (spans.size() <= std::numeric_limits<std::size_t>::max() / 2) {
 		events.reserve(spans.size() * 2);
 	}
 	for (const auto& span : spans) {
-		const auto styleIndex = detail::InlineStyleIndex(span.kind);
-		if (!styleIndex || span.length == 0 || span.start >= textLength) continue;
-		const auto remaining = textLength - span.start;
-		const auto end = span.length >= remaining ? textLength : span.start + span.length;
-		if (end <= span.start) continue;
-		events.push_back({ span.start, *styleIndex, 1 });
-		events.push_back({ end, *styleIndex, -1 });
+		const auto styleIndex = detail::InlineStyleIndex(span.Kind());
+		if (!styleIndex || !span.Length() || markerLength >= textLength
+			|| span.Start() >= textLength - markerLength) continue;
+		const auto start = markerLength + span.Start();
+		const auto end = start + std::min(span.Length(), textLength - start);
+		events.emplace_back(start, *styleIndex, Event::Action::Begin);
+		events.emplace_back(end, *styleIndex, Event::Action::End);
 	}
-	result.statistics.boundaryEventCount = events.size();
-	std::sort(events.begin(), events.end(), [](const auto& left, const auto& right) {
-		if (left.offset != right.offset) return left.offset < right.offset;
-		if (left.styleIndex != right.styleIndex) return left.styleIndex < right.styleIndex;
-		return left.delta < right.delta;
+	std::sort(events.begin(), events.end(), [](const Event& left, const Event& right) {
+		return left.Before(right);
 	});
 
 	// size_t cannot overflow before the input event vector itself exhausts the
@@ -122,22 +151,18 @@ struct InlineBoundaryEvent final {
 	std::uint8_t activeStyles = 0;
 	std::size_t position = 0;
 	std::size_t eventIndex = 0;
-	result.runs.reserve(events.size() + 1);
+	std::size_t groupCount = 0;
+	std::vector<InlineStyleRun> runs;
+	runs.reserve(events.size() + 1);
 	while (eventIndex < events.size()) {
-		const auto boundary = events[eventIndex].offset;
+		const auto boundary = events[eventIndex].Offset();
 		if (boundary > position) {
-			result.runs.push_back({ position, boundary - position, activeStyles });
+			runs.push_back({ position, boundary - position, activeStyles });
 			position = boundary;
 		}
-		++result.statistics.boundaryGroupCount;
-		while (eventIndex < events.size() && events[eventIndex].offset == boundary) {
-			const auto& event = events[eventIndex++];
-			auto& count = depth[event.styleIndex];
-			if (event.delta > 0) {
-				++count;
-			} else if (count != 0) {
-				--count;
-			}
+		++groupCount;
+		while (eventIndex < events.size() && events[eventIndex].Offset() == boundary) {
+			events[eventIndex++].Apply(depth);
 		}
 		activeStyles = 0;
 		for (std::size_t index = 0; index < depth.size(); ++index) {
@@ -145,8 +170,12 @@ struct InlineBoundaryEvent final {
 				: static_cast<std::uint8_t>(1U << index);
 		}
 	}
-	if (position < textLength) result.runs.push_back({ position, textLength - position, activeStyles });
-	result.statistics.outputRunCount = result.runs.size();
+	if (position < textLength) runs.push_back({ position, textLength - position, activeStyles });
+	InlineStyleRunBuildResult result(spans.size(), events.size(), groupCount, std::move(runs));
+	// A nonempty source always covers both endpoints, even with no styles.
+	assert(!result.Runs().empty());
+	assert(result.Runs().front().start == 0);
+	assert(result.Runs().back().End() == textLength);
 	return result;
 }
 

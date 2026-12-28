@@ -6,6 +6,7 @@
 */
 #include "StdAfx.h"
 #include "convert_util.h"
+#include <algorithm>
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 //                       変換テーブル                          //
@@ -99,12 +100,7 @@ bool wcschr_idx(const wchar_t* str, wchar_t c, int* idx)
 inline wchar_t ZenhiraToZenkata_(wchar_t c){ return ((c>=L'ぁ' && c<=L'\u3096') || (c>=L'ゝ' && c<=L'ゞ'))? L'ァ'+(c-L'ぁ'): c; }
 void Convert_ZenhiraToZenkata(wchar_t* pData, int nLength)
 {
-	wchar_t* p=pData;
-	wchar_t* q=p+nLength;
-	while(p<q){
-		*p = ZenhiraToZenkata_(*p);
-		p++;
-	}
+	if (nLength > 0) std::transform(pData, pData + nLength, pData, ZenhiraToZenkata_);
 }
 
 //! 全角カタカナ→全角ひらがな (文字数は不変)
@@ -112,12 +108,7 @@ void Convert_ZenhiraToZenkata(wchar_t* pData, int nLength)
 inline wchar_t ZenkataToZenhira_(wchar_t c){ return ((c>=L'ァ' && c<=L'ヴ') || (c>=L'ヽ' && c<=L'ヾ'))? L'ぁ'+(c-L'ァ'): c; }
 void Convert_ZenkataToZenhira(wchar_t* pData, int nLength)
 {
-	wchar_t* p=pData;
-	wchar_t* q=p+nLength;
-	while(p<q){
-		*p = ZenkataToZenhira_(*p);
-		p++;
-	}
+	if (nLength > 0) std::transform(pData, pData + nLength, pData, ZenkataToZenhira_);
 }
 
 //! 全角英数→半角英数 (文字数は不変)
@@ -135,12 +126,7 @@ inline wchar_t ZeneisuToHaneisu_(wchar_t c)
 }
 void Convert_ZeneisuToHaneisu(wchar_t* pData, int nLength)
 {
-	wchar_t* p=pData;
-	wchar_t* q=p+nLength;
-	while(p<q){
-		*p = ZeneisuToHaneisu_(*p);
-		p++;
-	}
+	if (nLength > 0) std::transform(pData, pData + nLength, pData, ZeneisuToHaneisu_);
 }
 
 //! 半角英数→全角英数 (文字数は不変)
@@ -158,12 +144,7 @@ inline wchar_t HaneisuToZeneisu_(wchar_t c)
 }
 void Convert_HaneisuToZeneisu(wchar_t* pData, int nLength)
 {
-	wchar_t* p=pData;
-	wchar_t* q=p+nLength;
-	while(p<q){
-		*p = HaneisuToZeneisu_(*p);
-		p++;
-	}
+	if (nLength > 0) std::transform(pData, pData + nLength, pData, HaneisuToZeneisu_);
 }
 
 /*!

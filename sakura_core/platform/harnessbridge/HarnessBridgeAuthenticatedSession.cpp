@@ -1,6 +1,8 @@
 /*! @file */
 #include <sakura/harnessbridge/HarnessBridgeAuthenticatedSession.h>
 
+#include <sakura/foundation/CallbackBoundary.h>
+
 #include <Windows.h>
 #include <bcrypt.h>
 
@@ -8,7 +10,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace platform::harnessbridge {
 namespace {
@@ -54,6 +58,15 @@ void AppendU16(std::vector<std::uint8_t>& output, const std::uint16_t value)
 {
 	output.push_back(static_cast<std::uint8_t>(value));
 	output.push_back(static_cast<std::uint8_t>(value >> 8));
+}
+
+HarnessBridgeFields TerminalFields(const EHarnessTerminalStatus status)
+{
+	std::vector<std::uint8_t> value;
+	AppendU16(value, static_cast<std::uint16_t>(status));
+	HarnessBridgeFields fields;
+	fields.emplace_back(static_cast<std::uint16_t>(EHarnessBridgeFieldTag::TerminalStatus), std::move(value));
+	return fields;
 }
 
 void AppendU32(std::vector<std::uint8_t>& output, const std::uint32_t value)
@@ -158,13 +171,14 @@ CHarnessBridgeAuthenticatedSession::CHarnessBridgeAuthenticatedSession(
 	HarnessBridgeAuthenticatedSessionOptions options)
 	: m_fences(std::move(fences)), m_capabilities(capabilities),
 	  m_processCallbacks(std::move(processCallbacks)), m_dispatcher(std::move(dispatcher)),
-	  m_options(options)
+	  m_options{
+		  (std::max)(options.handshakeTimeout, std::chrono::milliseconds(1)),
+		  options.maximumCompletedOperations ? options.maximumCompletedOperations
+			  : HarnessBridgeAuthenticatedSessionOptions{}.maximumCompletedOperations,
+		  options.maximumCompletedOperationBytes ? options.maximumCompletedOperationBytes
+			  : HarnessBridgeAuthenticatedSessionOptions{}.maximumCompletedOperationBytes,
+	  }
 {
-	if (m_options.handshakeTimeout <= std::chrono::milliseconds::zero()) {
-		m_options.handshakeTimeout = std::chrono::milliseconds(1);
-	}
-	if (m_options.maximumCompletedOperations == 0) m_options.maximumCompletedOperations = 4096;
-	if (m_options.maximumCompletedOperationBytes == 0) m_options.maximumCompletedOperationBytes = 1024u * 1024u;
 	m_handshakeDeadline = std::chrono::steady_clock::now() + m_options.handshakeTimeout;
 }
 
@@ -178,19 +192,25 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleFrame(
 	}
 	if (m_state != EHarnessBridgeAuthenticationState::Ready
 		&& std::chrono::steady_clock::now() > m_handshakeDeadline) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::DeadlineExceeded, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::DeadlineExceeded, responses);
 	}
-	switch (m_state) {
-	case EHarnessBridgeAuthenticationState::AwaitingHello:
-		return HandleHello(session, frame, responses);
-	case EHarnessBridgeAuthenticationState::ChallengeSent:
-		return HandleAuthenticate(session, frame, responses);
-	case EHarnessBridgeAuthenticationState::Ready:
-		return HandleOperation(session, frame, responses);
-	case EHarnessBridgeAuthenticationState::Closed:
-		break;
-	}
-	return { false, EHarnessBridgeDisconnectReason::ProtocolError, ERROR_INVALID_STATE };
+	return foundation::CallbackBoundary::Invoke([&]() -> HarnessBridgeTransportResult {
+		switch (m_state) {
+		case EHarnessBridgeAuthenticationState::AwaitingHello:
+			return HandleHello(session, frame, responses);
+		case EHarnessBridgeAuthenticationState::ChallengeSent:
+			return HandleAuthenticate(session, frame, responses);
+		case EHarnessBridgeAuthenticationState::Ready:
+			return HandleOperation(session, frame, responses);
+		case EHarnessBridgeAuthenticationState::Closed:
+			break;
+		}
+		return { false, EHarnessBridgeDisconnectReason::ProtocolError, ERROR_INVALID_STATE };
+	}, [&]() noexcept {
+		// A failed callback or an incomplete response/cache commit leaves no
+		// usable session. Reject discards any staged output before replying.
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InternalError, responses);
+	});
 }
 
 HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleHello(
@@ -198,42 +218,42 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleHello(
 	std::vector<HarnessBridgeFrame>& responses)
 {
 	if (!CheckFrameBasics(frame, EHarnessBridgeFrameKind::Hello, EHarnessBridgeFrameFlags::Request)
-		|| frame.header.bridgeEpoch != 0 || session.clientProcessId == 0) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::ProtocolError, responses);
+		|| frame.Header().BridgeEpoch() != 0 || session.clientProcessId == 0) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::ProtocolError, responses);
 	}
 	const auto fields = DecodeFields(frame);
-	if (!fields) return Reject(frame.header.requestId, EHarnessTerminalStatus::ProtocolError, responses);
+	if (!fields) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::ProtocolError, responses);
 	const auto* capabilityField = FindHarnessBridgeField(*fields, EHarnessBridgeFieldTag::Payload);
 	const auto target = DecodeTarget(*fields, EHarnessBridgeFieldTag::CurrentTarget);
 	const auto nonce = GetNonce(*fields, EHarnessBridgeFieldTag::ClientNonce);
 	const auto grants = GetU32(*fields, EHarnessBridgeFieldTag::Grants);
-	if (capabilityField == nullptr || capabilityField->value.size() != m_capabilityId.value.size()
+	if (capabilityField == nullptr || capabilityField->Value().size() != m_capabilityId.value.size()
 		|| !target || !nonce || !grants || (*grants == 0) || ((*grants & ~kKnownGrants) != 0)) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::InvalidRequest, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InvalidRequest, responses);
 	}
-	std::copy(capabilityField->value.begin(), capabilityField->value.end(), m_capabilityId.value.begin());
-	m_clientTarget = *target;
+	std::copy(capabilityField->Value().begin(), capabilityField->Value().end(), m_capabilityId.value.begin());
+	m_clientTarget.emplace(*target);
 	m_clientNonce = *nonce;
 	m_requestedGrants = static_cast<EHarnessGrant>(*grants);
-	if (!MatchesSessionFence(m_clientTarget, m_fences.target)) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::GenerationMismatch, responses);
+	if (!MatchesSessionFence(m_clientTarget.value(), m_fences.target)) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::GenerationMismatch, responses);
 	}
 	if (m_fences.bridgeId == std::array<std::uint8_t, 16>{}) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::InternalError, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InternalError, responses);
 	}
 	if (!m_processCallbacks.queryCreationTime || !m_processCallbacks.isJobMember) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
 	}
 	const auto creation = m_processCallbacks.queryCreationTime(session.clientProcessId);
 	if (!creation || *creation == 0
-		|| !m_processCallbacks.isJobMember(m_clientTarget, session.clientProcessId, *creation)) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
+		|| !m_processCallbacks.isJobMember(m_clientTarget.value(), session.clientProcessId, *creation)) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
 	}
 	m_peerCreationTime = *creation;
 	if (!FillRandom(m_serverNonce)) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::InternalError, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InternalError, responses);
 	}
-	m_helloRequestId = frame.header.requestId;
+	m_helloRequestId = frame.Header().RequestId();
 	const HarnessBridgeFields challengeFields{
 		{ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::ServerNonce),
 			std::vector<std::uint8_t>(m_serverNonce.begin(), m_serverNonce.end()) },
@@ -241,7 +261,7 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleHello(
 			std::vector<std::uint8_t>(m_fences.bridgeId.begin(), m_fences.bridgeId.end()) },
 	};
 	responses.push_back(MakeFrame(EHarnessBridgeFrameKind::Challenge,
-		EHarnessBridgeFrameFlags::Response, frame.header.requestId, challengeFields));
+		EHarnessBridgeFrameFlags::Response, frame.Header().RequestId(), challengeFields));
 	m_state = EHarnessBridgeAuthenticationState::ChallengeSent;
 	return { true, EHarnessBridgeDisconnectReason::None, ERROR_SUCCESS };
 }
@@ -251,23 +271,23 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleAuthentic
 	std::vector<HarnessBridgeFrame>& responses)
 {
 	if (!CheckFrameBasics(frame, EHarnessBridgeFrameKind::Authenticate, EHarnessBridgeFrameFlags::Request)
-		|| frame.header.requestId != m_helloRequestId || frame.header.bridgeEpoch != m_fences.target.bridgeEpoch) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::ProtocolError, responses);
+		|| frame.Header().RequestId() != m_helloRequestId || frame.Header().BridgeEpoch() != m_fences.target.bridgeEpoch) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::ProtocolError, responses);
 	}
 	const auto fields = DecodeFields(frame);
-	if (!fields) return Reject(frame.header.requestId, EHarnessTerminalStatus::ProtocolError, responses);
+	if (!fields) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::ProtocolError, responses);
 	const auto* digestField = FindHarnessBridgeField(*fields, EHarnessBridgeFieldTag::AuthenticationDigest);
-	if (digestField == nullptr || digestField->value.size() != kDigestBytes) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::InvalidRequest, responses);
+	if (digestField == nullptr || digestField->Value().size() != kDigestBytes) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InvalidRequest, responses);
 	}
 	m_transcript = BuildTranscript(session);
 	const auto result = m_capabilities.CheckAuthentication(m_capabilityId, m_requestedGrants,
-		BuildCapabilityContext(session), EHarnessGrant::None, m_transcript, digestField->value,
+		BuildCapabilityContext(session), EHarnessGrant::None, m_transcript, digestField->Value(),
 		std::chrono::steady_clock::now());
 	if (result != EHarnessCapabilityCheck::Granted) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
 	}
-	std::copy(digestField->value.begin(), digestField->value.end(), m_authenticationDigest.begin());
+	std::copy(digestField->Value().begin(), digestField->Value().end(), m_authenticationDigest.begin());
 	const std::array<std::uint8_t, 4> grantBytes{
 		static_cast<std::uint8_t>(static_cast<std::uint32_t>(m_requestedGrants)),
 		static_cast<std::uint8_t>(static_cast<std::uint32_t>(m_requestedGrants) >> 8),
@@ -279,7 +299,7 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleAuthentic
 			std::vector<std::uint8_t>(grantBytes.begin(), grantBytes.end()) },
 	};
 	responses.push_back(MakeFrame(EHarnessBridgeFrameKind::Ready,
-		EHarnessBridgeFrameFlags::Response, frame.header.requestId, readyFields));
+		EHarnessBridgeFrameFlags::Response, frame.Header().RequestId(), readyFields));
 	m_state = EHarnessBridgeAuthenticationState::Ready;
 	return { true, EHarnessBridgeDisconnectReason::None, ERROR_SUCCESS };
 }
@@ -289,104 +309,91 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::HandleOperation
 	std::vector<HarnessBridgeFrame>& responses)
 {
 	if (!CheckFrameBasics(frame, EHarnessBridgeFrameKind::OperationRequest, EHarnessBridgeFrameFlags::Request)
-		|| frame.header.bridgeEpoch != m_fences.target.bridgeEpoch) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::ProtocolError, responses);
+		|| frame.Header().BridgeEpoch() != m_fences.target.bridgeEpoch) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::ProtocolError, responses);
 	}
 	const auto fields = DecodeFields(frame);
-	if (!fields) return Reject(frame.header.requestId, EHarnessTerminalStatus::ProtocolError, responses);
+	if (!fields) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::ProtocolError, responses);
 	const auto operationValue = GetU16(*fields, EHarnessBridgeFieldTag::OperationKind);
 	const auto* operationIdField = FindHarnessBridgeField(*fields, EHarnessBridgeFieldTag::OperationId);
 	const auto timeout = GetU32(*fields, EHarnessBridgeFieldTag::TimeoutMs);
-	if (!operationValue || !operationIdField || operationIdField->value.size() != 16 || !timeout
+	if (!operationValue || !operationIdField || operationIdField->Value().size() != 16 || !timeout
 		|| *timeout == 0 || *timeout > kMaximumOperationTimeoutMs) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::InvalidRequest, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InvalidRequest, responses);
 	}
 	const auto operation = static_cast<EHarnessOperationKind>(*operationValue);
-	if (!IsKnownOperation(operation)) return Reject(frame.header.requestId, EHarnessTerminalStatus::OperationUnknown, responses);
+	if (!IsKnownOperation(operation)) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::OperationUnknown, responses);
 	HarnessOpaqueId operationId;
-	std::copy(operationIdField->value.begin(), operationIdField->value.end(), operationId.value.begin());
-	if (!operationId.IsValid()) return Reject(frame.header.requestId, EHarnessTerminalStatus::InvalidRequest, responses);
-	for (const auto& completed : m_completedOperations) {
-		if (completed.operationId == operationId) {
-			HarnessBridgeFields resultFields{
-				{ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::TerminalStatus),
-					{ static_cast<std::uint8_t>(static_cast<std::uint16_t>(completed.response.status)),
-						static_cast<std::uint8_t>(static_cast<std::uint16_t>(completed.response.status) >> 8) } },
-			};
-			if (!completed.response.payload.empty()) resultFields.push_back({ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::Payload), completed.response.payload });
-			responses.push_back(MakeFrame(EHarnessBridgeFrameKind::OperationResponse,
-				EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Terminal,
-				frame.header.requestId, resultFields));
-			return { true, EHarnessBridgeDisconnectReason::None, ERROR_SUCCESS };
-		}
-	}
+	std::copy(operationIdField->Value().begin(), operationIdField->Value().end(), operationId.value.begin());
+	if (!operationId.IsValid()) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::InvalidRequest, responses);
 	if (!m_processCallbacks.queryCreationTime || !m_processCallbacks.isJobMember) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
 	}
 	const auto creation = m_processCallbacks.queryCreationTime(session.clientProcessId);
 	if (!creation || *creation != m_peerCreationTime
-		|| !m_processCallbacks.isJobMember(m_clientTarget, session.clientProcessId, *creation)) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
+		|| !m_processCallbacks.isJobMember(m_clientTarget.value(), session.clientProcessId, *creation)) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
 	}
 	const auto capabilityResult = m_capabilities.CheckAuthentication(m_capabilityId, m_requestedGrants,
 		BuildCapabilityContext(session), EHarnessGrant::None, m_transcript, m_authenticationDigest,
 		std::chrono::steady_clock::now());
 	if (capabilityResult != EHarnessCapabilityCheck::Granted) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
 	}
 	const auto target = DecodeTarget(*fields, EHarnessBridgeFieldTag::Target);
 	if (FindHarnessBridgeField(*fields, EHarnessBridgeFieldTag::Target) != nullptr
-		&& (!target || *target != m_clientTarget)) {
-		return Reject(frame.header.requestId, EHarnessTerminalStatus::GenerationMismatch, responses);
+		&& (!target || *target != m_clientTarget.value())) {
+		return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::GenerationMismatch, responses);
 	}
 	const auto required = RequiredGrant(operation);
-	if (!HasGrant(m_requestedGrants, required)) return Reject(frame.header.requestId, EHarnessTerminalStatus::AccessDenied, responses);
-	HarnessBridgeOperationRequestDto request;
-	request.operationId = operationId;
-	request.operation = operation;
-	request.target = m_clientTarget;
-	if (const auto* payload = FindHarnessBridgeField(*fields, EHarnessBridgeFieldTag::Payload)) request.payload = payload->value;
-	request.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(*timeout);
-	if (request.deadline <= std::chrono::steady_clock::now()) return Reject(frame.header.requestId, EHarnessTerminalStatus::DeadlineExceeded, responses);
-	HarnessBridgeOperationResponseDto operationResponse;
-	if (!m_dispatcher) {
-		operationResponse.status = EHarnessTerminalStatus::UnsupportedCapability;
-	} else {
-		try {
-			operationResponse = m_dispatcher->Dispatch(session, request);
-		} catch (...) {
-			operationResponse.status = EHarnessTerminalStatus::InternalError;
-			operationResponse.payload.clear();
+	if (!HasGrant(m_requestedGrants, required)) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::AccessDenied, responses);
+	const auto reply = [&](const HarnessBridgeOperationResponseDto& response) {
+		auto fieldsToSend = TerminalFields(response.Status());
+		if (!response.Payload().empty()) {
+			fieldsToSend.push_back({ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::Payload), response.Payload() });
 		}
+		responses.push_back(MakeFrame(EHarnessBridgeFrameKind::OperationResponse,
+			EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Terminal,
+			frame.Header().RequestId(), fieldsToSend));
+	};
+	// A cached response is still subject to the peer, capability, target and
+	// grant checks above. Only dispatch is skipped for a completed operation.
+	if (const auto completed = std::find_if(m_completedOperations.cbegin(), m_completedOperations.cend(),
+		[&operationId](const auto& entry) { return entry.operationId == operationId; });
+		completed != m_completedOperations.cend()) {
+		reply(completed->response);
+		return { true, EHarnessBridgeDisconnectReason::None, ERROR_SUCCESS };
 	}
-	if (operationResponse.payload.size() > kHarnessBridgeMaximumPayloadBytes) {
-		operationResponse.status = EHarnessTerminalStatus::ResourceExhausted;
-		operationResponse.payload.clear();
+	const auto* payload = FindHarnessBridgeField(*fields, EHarnessBridgeFieldTag::Payload);
+	const HarnessBridgeOperationRequestDto request{ operationId, operation, m_clientTarget.value(),
+		payload ? payload->Value() : std::vector<std::uint8_t>{},
+		std::chrono::steady_clock::now() + std::chrono::milliseconds(*timeout) };
+	if (request.deadline <= std::chrono::steady_clock::now()) return Reject(frame.Header().RequestId(), EHarnessTerminalStatus::DeadlineExceeded, responses);
+	// A dispatcher exception is a terminal operation result. Cache it like
+	// every other completed operation so duplicates never invoke it again.
+	auto operationResponse = foundation::CallbackBoundary::Invoke([&] {
+		if (!m_dispatcher) return HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::UnsupportedCapability, {} };
+		return m_dispatcher->Dispatch(session, request);
+	}, []() noexcept {
+		return HarnessBridgeOperationResponseDto{ EHarnessTerminalStatus::InternalError, {} };
+	});
+	if (operationResponse.Payload().size() > kHarnessBridgeMaximumPayloadBytes) {
+		operationResponse = { EHarnessTerminalStatus::ResourceExhausted, {} };
+	} else if (std::chrono::steady_clock::now() > request.deadline
+		&& operationResponse.Status() == EHarnessTerminalStatus::Succeeded) {
+		operationResponse = { EHarnessTerminalStatus::DeadlineExceeded, {} };
 	}
-	if (std::chrono::steady_clock::now() > request.deadline
-		&& operationResponse.status == EHarnessTerminalStatus::Succeeded) {
-		operationResponse.status = EHarnessTerminalStatus::DeadlineExceeded;
-		operationResponse.payload.clear();
-	}
-	const bool cacheResponse = operationResponse.payload.size() <= m_options.maximumCompletedOperationBytes;
-	if (cacheResponse) {
+	reply(operationResponse);
+	const auto payloadBytes = operationResponse.Payload().size();
+	if (payloadBytes <= m_options.maximumCompletedOperationBytes) {
 		while (!m_completedOperations.empty() && (m_completedOperations.size() >= m_options.maximumCompletedOperations
-			|| m_completedOperationBytes + operationResponse.payload.size() > m_options.maximumCompletedOperationBytes)) {
-			m_completedOperationBytes -= m_completedOperations.front().response.payload.size();
+			|| m_completedOperationBytes > m_options.maximumCompletedOperationBytes - payloadBytes)) {
+			m_completedOperationBytes -= m_completedOperations.front().response.Payload().size();
 			m_completedOperations.pop_front();
 		}
-		m_completedOperationBytes += operationResponse.payload.size();
-		m_completedOperations.push_back({ operationId, operationResponse });
+		m_completedOperations.emplace_back(operationId, std::move(operationResponse));
+		m_completedOperationBytes += payloadBytes;
 	}
-	const auto status = static_cast<std::uint16_t>(operationResponse.status);
-	HarnessBridgeFields resultFields{
-		{ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::TerminalStatus),
-			{ static_cast<std::uint8_t>(status), static_cast<std::uint8_t>(status >> 8) } },
-	};
-	if (!operationResponse.payload.empty()) resultFields.push_back({ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::Payload), operationResponse.payload });
-	responses.push_back(MakeFrame(EHarnessBridgeFrameKind::OperationResponse,
-		EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Terminal,
-		frame.header.requestId, resultFields));
 	return { true, EHarnessBridgeDisconnectReason::None, ERROR_SUCCESS };
 }
 
@@ -395,54 +402,46 @@ HarnessBridgeTransportResult CHarnessBridgeAuthenticatedSession::Reject(
 	std::vector<HarnessBridgeFrame>& responses) noexcept
 {
 	m_state = EHarnessBridgeAuthenticationState::Closed;
-	try {
-		const auto value = static_cast<std::uint16_t>(status);
-		HarnessBridgeFields fields{
-			{ static_cast<std::uint16_t>(EHarnessBridgeFieldTag::TerminalStatus),
-				{ static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8) } },
-		};
+	responses.clear();
+	return foundation::CallbackBoundary::Invoke([&]() -> HarnessBridgeTransportResult {
 		responses.push_back(MakeFrame(EHarnessBridgeFrameKind::Error,
 			EHarnessBridgeFrameFlags::Response | EHarnessBridgeFrameFlags::Terminal,
-			requestId, fields));
+			requestId, TerminalFields(status)));
 		const auto reason = status == EHarnessTerminalStatus::DeadlineExceeded
 			? EHarnessBridgeDisconnectReason::DeadlineExceeded : EHarnessBridgeDisconnectReason::ProtocolError;
 		return { true, reason, ERROR_ACCESS_DENIED };
-	} catch (...) {
+	}, [&]() noexcept {
 		responses.clear();
-		return { false, EHarnessBridgeDisconnectReason::ProtocolError, ERROR_NOT_ENOUGH_MEMORY };
-	}
+		return HarnessBridgeTransportResult{ false, EHarnessBridgeDisconnectReason::ProtocolError, ERROR_NOT_ENOUGH_MEMORY };
+	});
 }
 
 bool CHarnessBridgeAuthenticatedSession::CheckFrameBasics(
 	const HarnessBridgeFrame& frame, const EHarnessBridgeFrameKind kind,
 	const EHarnessBridgeFrameFlags requiredFlags) const noexcept
 {
-	return frame.header.majorVersion == kHarnessBridgeMajorVersion
-		&& frame.header.minorVersion == kHarnessBridgeMinorVersion
-		&& frame.header.kind == kind && frame.header.requestId != 0
-		&& IsExactFlags(frame.header.flags, requiredFlags);
+	return frame.Header().MajorVersion() == kHarnessBridgeMajorVersion
+		&& frame.Header().MinorVersion() == kHarnessBridgeMinorVersion
+		&& frame.Header().Kind() == kind && frame.Header().RequestId() != 0
+		&& IsExactFlags(frame.Header().Flags(), requiredFlags);
 }
 
 std::optional<HarnessBridgeFields> CHarnessBridgeAuthenticatedSession::DecodeFields(
 	const HarnessBridgeFrame& frame) const noexcept
 {
-	try {
-		const auto decoded = DecodeHarnessBridgeFields(frame.payload);
-		if (decoded.outcome != EHarnessBridgeFieldDecodeOutcome::Decoded) return std::nullopt;
-		return decoded.fields;
-	} catch (...) {
-		return std::nullopt;
-	}
+	return foundation::CallbackBoundary::Invoke([&]() -> std::optional<HarnessBridgeFields> {
+		return DecodeHarnessBridgeFields(frame.Payload()).TakeDecoded();
+	}, []() noexcept { return std::optional<HarnessBridgeFields>{}; });
 }
 
 std::optional<HarnessBridgeTargetDescriptor> CHarnessBridgeAuthenticatedSession::DecodeTarget(
 	const HarnessBridgeFields& fields, const EHarnessBridgeFieldTag tag) const
 {
 	const auto* value = FindHarnessBridgeField(fields, tag);
-	if (value == nullptr || value->value.empty() || !IsValidHarnessBridgeUtf8(value->value)) return std::nullopt;
+	if (value == nullptr || value->Value().empty() || !IsValidHarnessBridgeUtf8(value->Value())) return std::nullopt;
 	std::wstring encoded;
-	encoded.reserve(value->value.size());
-	for (const auto byte : value->value) {
+	encoded.reserve(value->Value().size());
+	for (const auto byte : value->Value()) {
 		if (byte > 0x7f) return std::nullopt;
 		encoded.push_back(static_cast<wchar_t>(byte));
 	}
@@ -453,27 +452,27 @@ std::optional<std::uint32_t> CHarnessBridgeAuthenticatedSession::GetU32(
 	const HarnessBridgeFields& fields, const EHarnessBridgeFieldTag tag) const noexcept
 {
 	const auto* value = FindHarnessBridgeField(fields, tag);
-	if (value == nullptr || value->value.size() != 4) return std::nullopt;
-	return static_cast<std::uint32_t>(value->value[0]) | (static_cast<std::uint32_t>(value->value[1]) << 8)
-		| (static_cast<std::uint32_t>(value->value[2]) << 16) | (static_cast<std::uint32_t>(value->value[3]) << 24);
+	if (value == nullptr || value->Value().size() != 4) return std::nullopt;
+	return static_cast<std::uint32_t>(value->Value()[0]) | (static_cast<std::uint32_t>(value->Value()[1]) << 8)
+		| (static_cast<std::uint32_t>(value->Value()[2]) << 16) | (static_cast<std::uint32_t>(value->Value()[3]) << 24);
 }
 
 std::optional<std::uint16_t> CHarnessBridgeAuthenticatedSession::GetU16(
 	const HarnessBridgeFields& fields, const EHarnessBridgeFieldTag tag) const noexcept
 {
 	const auto* value = FindHarnessBridgeField(fields, tag);
-	if (value == nullptr || value->value.size() != 2) return std::nullopt;
-	return static_cast<std::uint16_t>(static_cast<std::uint16_t>(value->value[0])
-		| (static_cast<std::uint16_t>(value->value[1]) << 8));
+	if (value == nullptr || value->Value().size() != 2) return std::nullopt;
+	return static_cast<std::uint16_t>(static_cast<std::uint16_t>(value->Value()[0])
+		| (static_cast<std::uint16_t>(value->Value()[1]) << 8));
 }
 
 std::optional<std::array<std::uint8_t, 16>> CHarnessBridgeAuthenticatedSession::GetNonce(
 	const HarnessBridgeFields& fields, const EHarnessBridgeFieldTag tag) const noexcept
 {
 	const auto* value = FindHarnessBridgeField(fields, tag);
-	if (value == nullptr || value->value.size() != kNonceBytes || !HasNonzero(value->value)) return std::nullopt;
+	if (value == nullptr || value->Value().size() != kNonceBytes || !HasNonzero(value->Value())) return std::nullopt;
 	std::array<std::uint8_t, 16> result{};
-	std::copy(value->value.begin(), value->value.end(), result.begin());
+	std::copy(value->Value().begin(), value->Value().end(), result.begin());
 	return result;
 }
 
@@ -516,39 +515,23 @@ std::vector<std::uint8_t> CHarnessBridgeAuthenticatedSession::BuildTranscript(
 	const HarnessBridgeSessionContext& session) const
 {
 	return BuildHarnessBridgeAuthenticationTranscript(m_helloRequestId, session.clientProcessId,
-		m_fences.bridgeId, m_clientTarget, m_clientNonce, m_serverNonce, m_requestedGrants);
+		m_fences.bridgeId, m_clientTarget.value(), m_clientNonce, m_serverNonce, m_requestedGrants);
 }
 
 HarnessCapabilityContext CHarnessBridgeAuthenticatedSession::BuildCapabilityContext(
 	const HarnessBridgeSessionContext& session) const
 {
-	HarnessCapabilityContext context;
-	context.bridgeEpoch = m_clientTarget.bridgeEpoch;
-	context.runtimeGeneration = m_clientTarget.runtimeGeneration;
-	context.sessionId = m_clientTarget.sessionId;
-	context.paneId = m_clientTarget.paneId;
-	context.processId = session.clientProcessId;
-	context.processCreationTime = m_peerCreationTime;
-	context.profileId = m_clientTarget.profileId;
-	context.profileGeneration = m_clientTarget.profileGeneration;
-	context.editorId = m_clientTarget.editorId;
-	context.instanceGeneration = m_clientTarget.instanceGeneration;
-	context.windowId = m_clientTarget.windowId;
-	context.instanceId = m_clientTarget.instanceId;
-	return context;
+	return HarnessCapabilityContext::ForProcess(m_clientTarget.value(), session.clientProcessId, m_peerCreationTime);
 }
 
 HarnessBridgeFrame CHarnessBridgeAuthenticatedSession::MakeFrame(
 	const EHarnessBridgeFrameKind kind, const EHarnessBridgeFrameFlags flags,
 	const std::uint64_t requestId, const HarnessBridgeFields& fields) const
 {
-	HarnessBridgeFrame frame;
-	frame.header.kind = kind;
-	frame.header.flags = flags;
-	frame.header.requestId = requestId;
-	frame.header.bridgeEpoch = m_fences.target.bridgeEpoch;
-	if (const auto encoded = EncodeHarnessBridgeFields(fields)) frame.payload = *encoded;
-	return frame;
+	auto encoded = EncodeHarnessBridgeFields(fields);
+	if (!encoded) throw std::length_error("invalid bridge response fields");
+	return { { kHarnessBridgeMajorVersion, kHarnessBridgeMinorVersion, kind, flags,
+		requestId, m_fences.target.bridgeEpoch }, std::move(*encoded) };
 }
 
 CHarnessBridgeAuthenticatedSessionFactory::CHarnessBridgeAuthenticatedSessionFactory(
@@ -565,18 +548,14 @@ CHarnessBridgeAuthenticatedSessionFactory::CHarnessBridgeAuthenticatedSessionFac
 std::unique_ptr<IHarnessBridgeSessionHandler> CHarnessBridgeAuthenticatedSessionFactory::CreateSession(
 	const HarnessBridgeSessionContext& session, const HarnessBridgeFrame& firstFrame)
 {
-	if (session.clientProcessId == 0 || firstFrame.header.kind != EHarnessBridgeFrameKind::Hello
-		|| firstFrame.header.flags != EHarnessBridgeFrameFlags::Request) return nullptr;
-	std::shared_ptr<IHarnessBridgeOperationDispatcher> dispatcher;
-	if (m_dispatcherFactory) {
-		try {
-			dispatcher = m_dispatcherFactory(session, firstFrame);
-		} catch (...) {
-			return nullptr;
-		}
-	}
-	return std::make_unique<CHarnessBridgeAuthenticatedSession>(m_fences, m_capabilities,
-		m_processCallbacks, std::move(dispatcher), m_options);
+	if (session.clientProcessId == 0 || firstFrame.Header().Kind() != EHarnessBridgeFrameKind::Hello
+		|| firstFrame.Header().Flags() != EHarnessBridgeFrameFlags::Request) return nullptr;
+	return foundation::CallbackBoundary::Invoke([&]() -> std::unique_ptr<IHarnessBridgeSessionHandler> {
+		std::shared_ptr<IHarnessBridgeOperationDispatcher> dispatcher;
+		if (m_dispatcherFactory) dispatcher = m_dispatcherFactory(session, firstFrame);
+		return std::make_unique<CHarnessBridgeAuthenticatedSession>(m_fences, m_capabilities,
+			m_processCallbacks, std::move(dispatcher), m_options);
+	}, []() noexcept { return std::unique_ptr<IHarnessBridgeSessionHandler>{}; });
 }
 
 } // namespace platform::harnessbridge

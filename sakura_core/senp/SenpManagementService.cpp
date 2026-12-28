@@ -12,13 +12,19 @@ SPDX-License-Identifier: Zlib
 
 #include <sakura/serialization/JsoncDocument.h>
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <thread>
+#include <iterator>
+#include <mutex>
+#include "platform/foundation/NativeWorkerThread.h"
+#include <new>
+#include <span>
 #include <utility>
+#include <variant>
 
 namespace senp {
 namespace {
@@ -130,13 +136,38 @@ std::wstring ExecutableDirectory()
 
 using ProcessResult = detail::ToolResult;
 
+//! Each reader owns the stream it drains and publishes the captured bytes
+//! only after joining. An unsuccessful read cannot look like a complete list.
+class ToolPipeReader final {
+public:
+	explicit ToolPipeReader(ScopedHandle pipe) noexcept : m_pipe(std::move(pipe)) {}
+	ToolPipeReader(const ToolPipeReader&) = delete;
+	ToolPipeReader& operator=(const ToolPipeReader&) = delete;
+	void Start() {
+		m_worker = platform::foundation::CNativeWorkerThread::Start<ToolPipeReader, &ToolPipeReader::Read>(this);
+	}
+	void Join() noexcept {
+		const auto joined = m_worker.Join();
+		if (joined.status != SakuraWorkerThreadStatus::Ok || joined.outcome != SakuraWorkerBodyOutcome::Completed)
+			m_truncated = true;
+	}
+	[[nodiscard]] bool Truncated() const noexcept { return m_truncated; }
+	[[nodiscard]] std::string Take() noexcept { return std::move(m_text); }
+private:
+	void Read() noexcept { detail::ReadPipeBounded(m_pipe.Get(), m_text, m_truncated); }
+	ScopedHandle m_pipe;
+	std::string m_text;
+	bool m_truncated{};
+	// Join before destructing the stream or its destination on every exit.
+	platform::foundation::CNativeWorkerThread m_worker;
+};
+
 ProcessResult RunToolImpl(const std::vector<std::wstring>& arguments)
 {
-	ProcessResult result;
 	const auto directory = ExecutableDirectory();
-	if (directory.empty()) return result;
+	if (directory.empty()) return {};
 	const auto executable = std::filesystem::path(directory) / L"sakura-senp-tool.exe";
-	if (!std::filesystem::is_regular_file(executable)) return result;
+	if (!std::filesystem::is_regular_file(executable)) return {};
 	std::wstring commandLine = QuoteArgument(executable.native());
 	for (const auto& argument : arguments) {
 		commandLine.push_back(L' ');
@@ -152,14 +183,14 @@ ProcessResult RunToolImpl(const std::vector<std::wstring>& arguments)
 	ScopedHandle errorWrite;
 	ScopedHandle nullInput;
 	if (!::CreatePipe(outputRead.Put(), outputWrite.Put(), &security, 0)
-		|| !::CreatePipe(errorRead.Put(), errorWrite.Put(), &security, 0)) return result;
+		|| !::CreatePipe(errorRead.Put(), errorWrite.Put(), &security, 0)) return {};
 	nullInput.Reset(::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
 		&security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-	if (nullInput.Get() == nullptr || nullInput.Get() == INVALID_HANDLE_VALUE) return result;
+	if (nullInput.Get() == nullptr || nullInput.Get() == INVALID_HANDLE_VALUE) return {};
 
 	ScopedHandle job(::CreateJobObjectW(nullptr, nullptr));
 	if (job.Get() == nullptr || job.Get() == INVALID_HANDLE_VALUE
-		|| !ConfigureChildJob(job.Get(), kPackageToolJobLimits)) return result;
+		|| !ConfigureChildJob(job.Get(), kPackageToolJobLimits)) return {};
 
 	const auto process = detail::LaunchSenpChildProcess(executable.native(), commandLine,
 		{ nullInput.Get(), outputWrite.Get(), errorWrite.Get() },
@@ -167,28 +198,27 @@ ProcessResult RunToolImpl(const std::vector<std::wstring>& arguments)
 	outputWrite.Reset();
 	errorWrite.Reset();
 	nullInput.Reset();
-	if (!process) return result;
-	result.launched = true;
+	if (!process) return {};
 	ScopedHandle processHandle(process->hProcess);
 	ScopedHandle processThread(process->hThread);
-	std::thread outputReader(detail::ReadPipeBounded, static_cast<void*>(outputRead.Get()),
-		std::ref(result.output), std::ref(result.outputTruncated));
-	std::thread errorReader(detail::ReadPipeBounded, static_cast<void*>(errorRead.Get()),
-		std::ref(result.error), std::ref(result.errorTruncated));
-	const DWORD wait = ::WaitForSingleObject(processHandle.Get(), kToolTimeoutMilliseconds);
-	if (wait != WAIT_OBJECT_0) {
-		result.timedOut = true;
-		if (!::TerminateJobObject(job.Get(), ERROR_TIMEOUT)) {
+	ToolPipeReader output(std::move(outputRead)), error(std::move(errorRead));
+	// The kill-on-close job must unwind BEFORE the readers. If either Start
+	// throws, the child loses its write ends before any started reader joins.
+	ScopedHandle runningJob(std::move(job));
+	output.Start();
+	error.Start();
+	const bool timedOut = ::WaitForSingleObject(processHandle.Get(), kToolTimeoutMilliseconds) != WAIT_OBJECT_0;
+	if (timedOut) {
+		if (!::TerminateJobObject(runningJob.Get(), ERROR_TIMEOUT))
 			(void)::TerminateProcess(processHandle.Get(), ERROR_TIMEOUT);
-		}
+		runningJob.Reset();
 		(void)::WaitForSingleObject(processHandle.Get(), 1000);
 	}
-	(void)::GetExitCodeProcess(processHandle.Get(), &result.exitCode);
-	if (outputReader.joinable()) outputReader.join();
-	if (errorReader.joinable()) errorReader.join();
-	outputRead.Reset();
-	errorRead.Reset();
-	return result;
+	DWORD exitCode = static_cast<DWORD>(E_FAIL);
+	(void)::GetExitCodeProcess(processHandle.Get(), &exitCode);
+	output.Join();
+	error.Join();
+	return { exitCode, output.Take(), error.Take(), timedOut, output.Truncated(), error.Truncated() };
 }
 
 ProcessResult RunTool(const std::vector<std::wstring>& arguments,
@@ -217,17 +247,38 @@ std::optional<std::vector<std::byte>> EmbeddedResource(int id,
 	return EmbeddedResourceImpl(id);
 }
 
-bool WriteBytes(const std::filesystem::path& path, const std::vector<std::byte>& bytes)
-{
-	std::error_code error;
-	std::filesystem::create_directories(path.parent_path(), error);
-	if (error) return false;
-	std::ofstream output(path, std::ios::binary | std::ios::trunc);
-	if (!output) return false;
-	output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-	output.flush();
-	return output.good();
-}
+//! Own a temporary file only after this operation has opened it. Failed
+//! writes, failed publication and exceptions from an injected tool all
+//! discard that file. The cache target itself is never a cleanup candidate.
+class TemporaryPackageFile final {
+public:
+	explicit TemporaryPackageFile(std::filesystem::path path) : m_path(std::move(path)) {}
+	TemporaryPackageFile(TemporaryPackageFile&& other) noexcept
+		: m_path(std::move(other.m_path)), m_owned(std::exchange(other.m_owned, false)) {}
+	~TemporaryPackageFile() { if (m_owned) ::DeleteFileW(m_path.c_str()); }
+
+	[[nodiscard]] bool Write(std::span<const std::byte> bytes) {
+		std::error_code error;
+		std::filesystem::create_directories(m_path.parent_path(), error);
+		if (error) return false;
+		std::ofstream output(m_path, std::ios::binary | std::ios::trunc);
+		if (!output) return false;
+		m_owned = true;
+		output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+		output.close();
+		return output.good();
+	}
+	void Publish(const std::filesystem::path& target) noexcept {
+		std::error_code error;
+		std::filesystem::rename(m_path, target, error);
+		if (!error) m_owned = false;
+	}
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_path.native(); }
+
+private:
+	std::filesystem::path m_path;
+	bool m_owned{};
+};
 
 std::wstring Utf8ToWide(std::string_view value)
 {
@@ -296,17 +347,17 @@ bool ParseLanguageContributions(const JsoncValue::Object& contributes,
 		if (object == nullptr) return false;
 		const auto* id = StringMember(*object, L"id");
 		if (id == nullptr) return false;
-		LanguageContribution contribution{ .id = *id };
-		if (!ParseStringArray(*object, L"aliases", contribution.aliases)
-			|| !ParseStringArray(*object, L"extensions", contribution.extensions)
-			|| !ParseStringArray(*object, L"filenames", contribution.filenames)
-			|| !ParseStringArray(*object, L"filenamePatterns", contribution.filenamePatterns)
-			|| !ParseStringArray(*object, L"mimetypes", contribution.mimetypes)) return false;
-		if (const auto* firstLine = StringMember(*object, L"firstLine")) contribution.firstLine = *firstLine;
-		if (const auto* configuration = StringMember(*object, L"configuration")) {
-			contribution.configuration = *configuration;
-		}
-		target.push_back(std::move(contribution));
+		std::vector<std::wstring> aliases, extensions, filenames, patterns, mimetypes;
+		if (!ParseStringArray(*object, L"aliases", aliases)
+			|| !ParseStringArray(*object, L"extensions", extensions)
+			|| !ParseStringArray(*object, L"filenames", filenames)
+			|| !ParseStringArray(*object, L"filenamePatterns", patterns)
+			|| !ParseStringArray(*object, L"mimetypes", mimetypes)) return false;
+		const auto* firstLine = StringMember(*object, L"firstLine");
+		const auto* configuration = StringMember(*object, L"configuration");
+		target.emplace_back(*id, std::move(aliases), std::move(extensions), std::move(filenames),
+			std::move(patterns), std::move(mimetypes), firstLine ? *firstLine : std::wstring{},
+			configuration ? *configuration : std::wstring{});
 	}
 	return true;
 }
@@ -323,10 +374,10 @@ bool ParseGrammarContributions(const JsoncValue::Object& contributes,
 		const auto* scopeName = StringMember(*object, L"scopeName");
 		const auto* path = StringMember(*object, L"path");
 		if (scopeName == nullptr || path == nullptr) return false;
-		GrammarContribution contribution{ .scopeName = *scopeName, .path = *path };
-		if (const auto* language = StringMember(*object, L"language")) contribution.language = *language;
-		if (!ParseStringArray(*object, L"injectTo", contribution.injectTo)) return false;
-		target.push_back(std::move(contribution));
+		const auto* language = StringMember(*object, L"language");
+		std::vector<std::wstring> injectTo;
+		if (!ParseStringArray(*object, L"injectTo", injectTo)) return false;
+		target.emplace_back(language ? *language : std::wstring{}, *scopeName, *path, std::move(injectTo));
 	}
 	return true;
 }
@@ -351,12 +402,7 @@ bool ParseWorkbenchViewContributions(const JsoncValue::Object& contributes,
 		const auto* order = IntegerMember(*object, L"order");
 		if (id == nullptr || title == nullptr || icon == nullptr || order == nullptr
 			|| *order < -10'000 || *order > 10'000) return false;
-		containers.push_back({
-			.id = *id,
-			.title = *title,
-			.icon = *icon,
-			.order = static_cast<std::int32_t>(*order),
-		});
+		containers.emplace_back(*id, *title, *icon, static_cast<std::int32_t>(*order));
 	}
 
 	for (const auto& [containerId, value] : *viewMap) {
@@ -371,13 +417,7 @@ bool ParseWorkbenchViewContributions(const JsoncValue::Object& contributes,
 			const auto* order = IntegerMember(*object, L"order");
 			if (id == nullptr || title == nullptr || provider == nullptr || order == nullptr
 				|| *order < -10'000 || *order > 10'000 || views.size() >= 128) return false;
-			views.push_back({
-				.id = *id,
-				.containerId = containerId,
-				.title = *title,
-				.provider = *provider,
-				.order = static_cast<std::int32_t>(*order),
-			});
+			views.emplace_back(*id, containerId, *title, *provider, static_cast<std::int32_t>(*order));
 		}
 	}
 	return true;
@@ -496,13 +536,14 @@ std::optional<ViewItemMenuContribution> ViewItemWhen(std::wstring_view when)
 }
 
 bool ParseRuntimeContribution(const JsoncValue::Object& manifest,
-	const JsoncValue::Object& contributes, RuntimeContribution& target)
+	const JsoncValue::Object& contributes, RuntimeContribution& target, bool compatible = true)
 {
 	const auto* schema = IntegerMember(manifest, L"schemaVersion");
 	if (!schema || (*schema != 1 && *schema != 2)) return false;
-	target.schemaVersion = static_cast<std::uint32_t>(*schema);
-	if (!ParseStringArray(manifest, L"activationEvents", target.activationEvents)
-		|| !ParseStringArray(manifest, L"capabilities", target.capabilities)) return false;
+	std::vector<std::wstring> events, capabilities;
+	std::wstring runtimeAbi;
+	if (!ParseStringArray(manifest, L"activationEvents", events)
+		|| !ParseStringArray(manifest, L"capabilities", capabilities)) return false;
 	const auto* runtime = ObjectMember(manifest, L"runtime");
 	const auto runtimeMember = manifest.find(L"runtime");
 	if (!runtime && runtimeMember != manifest.end()
@@ -518,8 +559,10 @@ bool ParseRuntimeContribution(const JsoncValue::Object& manifest,
 			|| (*schema == 1 && *abi != v1Abi)
 			|| (*schema == 2 && (*abi == v1Abi || abi->size() > 64 || !abi->starts_with(prefix)
 				|| abi->size() == prefix.size()))) return false;
-		target.abi = *abi;
-	} else if (*schema == 2 || !target.activationEvents.empty() || !target.capabilities.empty()) return false;
+		runtimeAbi = *abi;
+	} else if (*schema == 2 || !events.empty() || !capabilities.empty()) return false;
+	target = { static_cast<std::uint32_t>(*schema), std::move(runtimeAbi), std::move(events),
+		std::move(capabilities), compatible };
 	const auto* commands = ArrayMember(contributes, L"commands");
 	// Older v1 package tools predate this default-empty member.
 	if (!commands) return *schema == 1 && !contributes.contains(L"commands") && !contributes.contains(L"menus");
@@ -532,8 +575,8 @@ bool ParseRuntimeContribution(const JsoncValue::Object& manifest,
 		const auto* title = StringMember(*object, L"title");
 		if (!command || command->empty() || command->size() > 160 || !title || title->empty() || title->size() > 160
 			|| (icon && !ValidThemeIcon(*icon) && !ValidPackageImagePath(*icon))
-			|| std::ranges::any_of(target.commands, [&](const auto& prior) { return prior.Command() == *command; })) return false;
-		target.commands.push_back({ *command, *title, icon ? *icon : std::wstring{} });
+			|| std::ranges::any_of(target.Commands(), [&](const auto& prior) { return prior.Command() == *command; })) return false;
+		target.AddCommand({ *command, *title, icon ? *icon : std::wstring{} });
 	}
 	const auto menusMember = contributes.find(L"menus");
 	if (menusMember == contributes.end()) return true;
@@ -554,18 +597,17 @@ bool ParseRuntimeContribution(const JsoncValue::Object& manifest,
 			const auto* command = StringMember(*object, L"command");
 			const auto* when = StringMember(*object, L"when");
 			const auto* group = StringMember(*object, L"group");
-			const auto declared = command ? std::ranges::find(target.commands, *command, &CommandContribution::Command)
-				: target.commands.end();
-			if (declared == target.commands.end() || declared->Icon().empty() || !when || !group || *group != L"inline")
+			const auto declared = command ? std::ranges::find(target.Commands(), *command, &CommandContribution::Command)
+				: target.Commands().end();
+			if (declared == target.Commands().end() || declared->Icon().empty() || !when || !group || *group != L"inline")
 				return false;
 			auto item = ViewItemWhen(*when);
 			if (!item) return false;
 			// One command appears once per View; an item without a View clause covers all of them.
-			for (const auto& prior : target.ViewItemContext()) {
-				if (prior.Command() == *command
-					&& (prior.Views().empty() || item->Views().empty() || prior.Views() == item->Views()))
-					return false;
-			}
+			if (std::ranges::any_of(target.ViewItemContext(), [&](const auto& prior) {
+				return prior.Command() == *command
+					&& (prior.Views().empty() || item->Views().empty() || prior.Views() == item->Views());
+			})) return false;
 			item->SetCommand(*command);
 			target.AddViewItemContext(std::move(*item));
 		}
@@ -577,20 +619,19 @@ bool ParseRuntimeContribution(const JsoncValue::Object& manifest,
 		const auto* command = StringMember(*object, L"command");
 		const auto* when = StringMember(*object, L"when");
 		const auto* group = StringMember(*object, L"group");
-		const auto declared = command ? std::ranges::find(target.commands, *command, &CommandContribution::Command)
-			: target.commands.end();
+		const auto declared = command ? std::ranges::find(target.Commands(), *command, &CommandContribution::Command)
+			: target.Commands().end();
 		// A title button draws a codicon only; a package image path is an inline row action's.
-		if (declared == target.commands.end() || !ValidThemeIcon(declared->Icon()) || !when || !group
+		if (declared == target.Commands().end() || !ValidThemeIcon(declared->Icon()) || !when || !group
 			|| *group != L"navigation")
 			return false;
 		auto views = ViewTitleWhenViews(*when);
 		if (!views) return false;
-		for (const auto& view : *views) {
-			for (const auto& prior : target.ViewTitle()) {
-				if (prior.Command() == *command && std::ranges::find(prior.Views(), view) != prior.Views().end())
-					return false;
-			}
-		}
+		if (std::ranges::any_of(target.ViewTitle(), [&](const auto& prior) {
+			return prior.Command() == *command && std::ranges::any_of(*views, [&](const auto& view) {
+				return std::ranges::find(prior.Views(), view) != prior.Views().end();
+			});
+		})) return false;
 		target.AddViewTitle(ViewTitleMenuContribution(*command, std::move(*views)));
 	}
 	return true;
@@ -609,7 +650,16 @@ void detail::ReadPipeBounded(void* pipe, std::string& target, bool& overflow) no
 			? kMaximumToolOutputBytes - target.size() : 0;
 		const auto copy = std::min<std::size_t>(room, read);
 		if (copy < read) overflow = true;
-		target.append(buffer.data(), copy);
+		try {
+			target.append(buffer.data(), copy);
+		} catch (const std::bad_alloc&) {
+			// Incomplete output must not be decoded. Continue draining so the
+			// child cannot block indefinitely on its full pipe.
+			overflow = true;
+			while (::ReadFile(static_cast<HANDLE>(pipe), buffer.data(), static_cast<DWORD>(buffer.size()),
+				&read, nullptr) && read != 0) {}
+			break;
+		}
 	}
 }
 
@@ -617,7 +667,7 @@ std::vector<std::wstring_view> EmbeddedBuiltInExtensionIds()
 {
 	std::vector<std::wstring_view> ids;
 	ids.reserve(kBuiltInResources.size());
-	for (const auto& builtIn : kBuiltInResources) ids.push_back(builtIn.Id());
+	std::ranges::transform(kBuiltInResources, std::back_inserter(ids), &BuiltInResource::Id);
 	return ids;
 }
 
@@ -647,19 +697,19 @@ std::wstring BoundedInvalidText(const std::wstring* value, std::size_t bound)
 
 //! The descriptor for a `kind:"invalid"` line, or for a line the decoder could
 //! not read: it carries no contributions, is not enabled, and owns no runtime.
-ExtensionDescriptor InvalidDescriptor(std::wstring id, std::wstring trust,
-	std::wstring code, std::wstring message, std::wstring stateName = {})
+ExtensionDescriptor InvalidDescriptor(std::wstring_view id, std::wstring_view trust,
+	std::wstring_view code, std::wstring_view message, std::wstring_view stateName = {})
 {
-	ExtensionDescriptor row;
-	row.id = std::move(id);
-	row.displayName = row.id.empty() ? L"invalid package" : row.id;
-	row.description = message;
-	row.installed = true;
-	row.trust = std::move(trust);
-	row.invalidCode = std::move(code);
-	row.invalidMessage = std::move(message);
-	row.stateName = std::move(stateName);
-	return row;
+	return ExtensionDescriptor({
+		.id = id,
+		.displayName = id.empty() ? std::wstring_view(L"invalid package") : id,
+		.description = message,
+		.installed = true,
+		.trust = trust,
+		.invalidCode = code,
+		.invalidMessage = message,
+		.stateName = stateName,
+	});
 }
 
 std::optional<ExtensionDescriptor> DecodeInstalledObject(const JsoncValue::Object& object)
@@ -717,9 +767,8 @@ std::optional<ExtensionDescriptor> DecodeInstalledObject(const JsoncValue::Objec
 		|| !ParseLanguageContributions(*contributes, languages)
 		|| !ParseGrammarContributions(*contributes, grammars)
 		|| !ParseWorkbenchViewContributions(*contributes, viewContainers, views)
-		|| !ParseRuntimeContribution(*manifest, *contributes, runtime)) return std::nullopt;
-	runtime.compatible = *compatible;
-	return ExtensionDescriptor{
+		|| !ParseRuntimeContribution(*manifest, *contributes, runtime, *compatible)) return std::nullopt;
+	return ExtensionDescriptor({
 		.id = *id,
 		.displayName = *displayName,
 		.version = *version,
@@ -734,43 +783,38 @@ std::optional<ExtensionDescriptor> DecodeInstalledObject(const JsoncValue::Objec
 		.enabled = *enabled,
 		.signedPackage = *signedPackage,
 		.contributesIndentDecorations = !decorations->empty(),
-		.languages = std::move(languages),
-		.grammars = std::move(grammars),
-		.viewContainers = std::move(viewContainers),
-		.views = std::move(views),
 		.trust = *trust,
-		.runtime = std::move(runtime),
-	};
+	}, std::move(languages), std::move(grammars), std::move(viewContainers), std::move(views), std::move(runtime));
 }
 
 ExtensionDescriptor DecodeInstalledLine(std::string_view line)
 {
 	const auto parsed = platform::serialization::CJsoncDocument::Parse(line);
 	const auto* object = parsed.Succeeded()
-		? std::get_if<JsoncValue::Object>(&parsed.value->Value()) : nullptr;
+		? std::get_if<JsoncValue::Object>(&parsed.Document()->Value()) : nullptr;
 	if (object == nullptr) {
-		return InvalidDescriptor({}, {}, std::wstring(kInvalidRowCode),
+		return InvalidDescriptor({}, {}, kInvalidRowCode,
 			L"listing line is not a JSON object");
 	}
 	const auto* kind = StringMember(*object, L"kind");
 	if (kind != nullptr && *kind == L"invalid") {
-		auto code = BoundedInvalidText(StringMember(*object, L"code"), kInvalidFieldBound);
+		const auto code = BoundedInvalidText(StringMember(*object, L"code"), kInvalidFieldBound);
 		return InvalidDescriptor(
 			BoundedInvalidText(StringMember(*object, L"id"), kInvalidFieldBound),
 			BoundedInvalidText(StringMember(*object, L"trust"), kInvalidFieldBound),
-			code.empty() ? std::wstring(kInvalidRowCode) : std::move(code),
+			code.empty() ? kInvalidRowCode : std::wstring_view(code),
 			BoundedInvalidText(StringMember(*object, L"message"), kInvalidMessageBound),
 			BoundedInvalidText(StringMember(*object, L"state"), kInvalidFieldBound));
 	}
 	// Rows must say what they are: a missing or unknown kind never decodes as
 	// installed.
 	if (kind == nullptr || *kind != L"installed") {
-		return InvalidDescriptor({}, {}, std::wstring(kInvalidRowCode),
+		return InvalidDescriptor({}, {}, kInvalidRowCode,
 			L"listing row kind is missing or unknown");
 	}
 	auto decoded = DecodeInstalledObject(*object);
 	if (!decoded) {
-		return InvalidDescriptor({}, {}, std::wstring(kInvalidRowCode),
+		return InvalidDescriptor({}, {}, kInvalidRowCode,
 			L"listing row could not be decoded");
 	}
 	return std::move(*decoded);
@@ -809,7 +853,7 @@ std::optional<std::vector<std::wstring>> ParseUninstalled(std::string_view json)
 {
 	const auto parsed = platform::serialization::CJsoncDocument::Parse(json);
 	if (!parsed.Succeeded()) return std::nullopt;
-	const auto* array = std::get_if<JsoncValue::Array>(&parsed.value->Value());
+	const auto* array = std::get_if<JsoncValue::Array>(&parsed.Document()->Value());
 	if (array == nullptr || array->size() > 256) return std::nullopt;
 	std::vector<std::wstring> result;
 	result.reserve(array->size());
@@ -828,7 +872,7 @@ std::optional<ExtensionDescriptor> DecodeBuiltInExtension(std::string_view json)
 {
 	const auto parsed = platform::serialization::CJsoncDocument::Parse(json);
 	if (!parsed.Succeeded()) return std::nullopt;
-	const auto* object = std::get_if<JsoncValue::Object>(&parsed.value->Value());
+	const auto* object = std::get_if<JsoncValue::Object>(&parsed.Document()->Value());
 	if (object == nullptr) return std::nullopt;
 	const auto manifestMember = object->find(L"manifest");
 	const auto* manifest = manifestMember == object->end()
@@ -862,7 +906,7 @@ std::optional<ExtensionDescriptor> DecodeBuiltInExtension(std::string_view json)
 		|| !ParseRuntimeContribution(*manifest, *contributes, runtime)) {
 		return std::nullopt;
 	}
-	return ExtensionDescriptor{
+	return ExtensionDescriptor({
 		.id = *id,
 		.displayName = *displayName,
 		.version = *version,
@@ -874,20 +918,21 @@ std::optional<ExtensionDescriptor> DecodeBuiltInExtension(std::string_view json)
 		.enabled = false,
 		.signedPackage = *signedPackage,
 		.contributesIndentDecorations = !decorations->empty(),
-		.languages = std::move(languages),
-		.grammars = std::move(grammars),
-		.viewContainers = std::move(viewContainers),
-		.views = std::move(views),
 		.trust = L"builtin",
-		.runtime = std::move(runtime),
-	};
+	}, std::move(languages), std::move(grammars), std::move(viewContainers), std::move(views), std::move(runtime));
 }
 
 namespace {
 
-struct StagedBuiltInPackage final {
-	std::filesystem::path path;
-	std::wstring hash;
+class StagedBuiltInPackage final {
+public:
+	StagedBuiltInPackage(TemporaryPackageFile file, std::wstring hash)
+		: m_file(std::move(file)), m_hash(std::move(hash)) {}
+	[[nodiscard]] const std::wstring& Path() const noexcept { return m_file.Name(); }
+	[[nodiscard]] const std::wstring& Hash() const noexcept { return m_hash; }
+private:
+	TemporaryPackageFile m_file;
+	std::wstring m_hash;
 };
 
 std::optional<StagedBuiltInPackage> StageBuiltInPackage(
@@ -906,30 +951,73 @@ std::optional<StagedBuiltInPackage> StageBuiltInPackage(
 		diagnostic = L"Built-in SENP hash resource is invalid: " + std::wstring(builtIn.Id());
 		return std::nullopt;
 	}
-	const auto staging = std::filesystem::path(installRoot) / L"staging"
-		/ (std::wstring(builtIn.Id()) + L"." + std::to_wstring(::GetCurrentProcessId()) + L".senp");
-	if (!WriteBytes(staging, *package)) {
+	TemporaryPackageFile staging(std::filesystem::path(installRoot) / L"staging"
+		/ (std::wstring(builtIn.Id()) + L"." + std::to_wstring(::GetCurrentProcessId()) + L".senp"));
+	if (!staging.Write(*package)) {
 		diagnostic = L"Built-in SENP package could not be staged: " + std::wstring(builtIn.Id());
 		return std::nullopt;
 	}
-	return StagedBuiltInPackage{ staging, Utf8ToWide(hash) };
+	return StagedBuiltInPackage{ std::move(staging), Utf8ToWide(hash) };
 }
 
 std::wstring ProcessDiagnostic(const ProcessResult& result, std::wstring_view fallback)
 {
-	if (!result.launched) return L"sakura-senp-tool.exe is unavailable";
-	if (result.timedOut) return L"SENP package operation timed out";
-	const auto error = Utf8ToWide(result.error);
+	if (!result.Launched()) return L"sakura-senp-tool.exe is unavailable";
+	if (result.TimedOut()) return L"SENP package operation timed out";
+	const auto error = Utf8ToWide(result.Error());
 	return error.empty() ? std::wstring(fallback) : error;
 }
 
 } // namespace
 
+//! A single hand-off from a read (possibly asynchronous) to publication.
+//! The status and payload of each tool run stay together until validation.
+class CWin32SenpManagementService::InstalledListings final {
+public:
+	InstalledListings(detail::ToolResult installed, detail::ToolResult uninstalled) noexcept
+		: m_installed(std::move(installed))
+		, m_uninstalled(std::move(uninstalled))
+	{
+	}
+
+	[[nodiscard]] const auto& Installed() const noexcept { return m_installed; }
+	[[nodiscard]] const auto& Uninstalled() const noexcept { return m_uninstalled; }
+
+private:
+	detail::ToolResult m_installed;
+	detail::ToolResult m_uninstalled;
+};
+
+//! Catalog, tombstones, startup retries and their published revision form
+//! one transaction. Tool runs and injected callbacks always run outside it.
+class CWin32SenpManagementService::PackageState final {
+	friend class CWin32SenpManagementService;
+	std::mutex mutex;
+	ManagementSnapshot snapshot;
+	std::vector<ExtensionDescriptor> builtInCatalog;
+	std::vector<std::wstring> uninstalledBuiltIns;
+	//! Built-in ids whose last Start could not install them. A later Start
+	//! retries exactly these instead of answering AlreadyReady.
+	std::vector<std::wstring> failedBuiltIns;
+
+	bool Stopped() const noexcept { return snapshot.State() == EManagementState::Stopped; }
+	ManagementOperationResult StoppedResult() const
+	{
+		return { EManagementOperationStatus::Stopped, snapshot };
+	}
+};
+
+CWin32SenpManagementService::CWin32SenpManagementService(std::wstring profileRoot)
+	: CWin32SenpManagementService(std::move(profileRoot), {})
+{
+}
+
 CWin32SenpManagementService::CWin32SenpManagementService(std::wstring profileRoot,
 	detail::SenpServiceHooks hooks)
 	: m_profileRoot(std::move(profileRoot))
-	, m_hooks(std::move(hooks))
 	, m_installRoot((std::filesystem::path(m_profileRoot) / L"senp").native())
+	, m_packages(std::make_unique<PackageState>())
+	, m_hooks(std::move(hooks))
 {
 }
 
@@ -941,31 +1029,30 @@ CWin32SenpManagementService::~CWin32SenpManagementService()
 ManagementOperationResult CWin32SenpManagementService::Terminal(
 	EManagementOperationStatus status, std::wstring diagnostic)
 {
-	std::lock_guard lock(m_mutex);
-	if (!diagnostic.empty()) m_snapshot.diagnostic = std::move(diagnostic);
-	return { status, m_snapshot };
+	std::lock_guard lock(m_packages->mutex);
+	if (m_packages->Stopped()) return m_packages->StoppedResult();
+	if (!diagnostic.empty()) m_packages->snapshot.m_diagnostic = std::move(diagnostic);
+	return { status, m_packages->snapshot };
 }
 
 bool CWin32SenpManagementService::IsStopped() const noexcept
 {
-	std::lock_guard lock(m_mutex);
-	return m_snapshot.state == EManagementState::Stopped;
+	std::lock_guard lock(m_packages->mutex);
+	return m_packages->Stopped();
 }
 
 ManagementOperationResult CWin32SenpManagementService::Start()
 {
 	std::vector<std::wstring> retry;
 	{
-		std::lock_guard lock(m_mutex);
-		if (m_snapshot.state == EManagementState::Stopped) {
-			return { EManagementOperationStatus::Stopped, m_snapshot };
-		}
-		if (m_snapshot.state == EManagementState::Ready
-			|| m_snapshot.state == EManagementState::ReadyWithDiagnostics) {
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		if (m_packages->snapshot.m_state == EManagementState::Ready
+			|| m_packages->snapshot.m_state == EManagementState::ReadyWithDiagnostics) {
 			// A Start that previously lost built-in installs does not answer
 			// AlreadyReady: exactly those ids are attempted again.
-			if (m_failedBuiltIns.empty()) return { EManagementOperationStatus::AlreadyReady, m_snapshot };
-			retry = m_failedBuiltIns;
+			if (m_packages->failedBuiltIns.empty()) return { EManagementOperationStatus::AlreadyReady, m_packages->snapshot };
+			retry = m_packages->failedBuiltIns;
 		}
 	}
 	// The installed listings do not depend on the catalog, only their adoption
@@ -994,22 +1081,23 @@ ManagementOperationResult CWin32SenpManagementService::Start()
 		bool explicitlyUninstalled = false;
 		bool installedAsBuiltIn = false;
 		{
-			std::lock_guard lock(m_mutex);
-			const auto installed = std::ranges::find(m_snapshot.extensions,
-				builtIn.Id(), &ExtensionDescriptor::id);
-			const auto candidate = std::ranges::find(m_builtInCatalog,
-				builtIn.Id(), &ExtensionDescriptor::id);
-			installedAsBuiltIn = installed != m_snapshot.extensions.end() && installed->installed
-				&& installed->builtIn;
+			std::lock_guard lock(m_packages->mutex);
+			if (m_packages->Stopped()) return m_packages->StoppedResult();
+			const auto installed = std::ranges::find(m_packages->snapshot.m_extensions,
+				builtIn.Id(), &ExtensionDescriptor::Id);
+			const auto candidate = std::ranges::find(m_packages->builtInCatalog,
+				builtIn.Id(), &ExtensionDescriptor::Id);
+			installedAsBuiltIn = installed != m_packages->snapshot.m_extensions.end() && installed->Installed()
+				&& installed->BuiltIn();
 			// `current` requires the built-in trust class too: a same-id
 			// developer/publisher copy of identical bytes is a different trust
 			// class and startup must replace it with the embedded package.
-			current = installed != m_snapshot.extensions.end() && installed->installed
-				&& installed->builtIn
-				&& candidate != m_builtInCatalog.end()
-				&& installed->archiveSha256 == candidate->archiveSha256;
-			explicitlyUninstalled = std::ranges::find(m_uninstalledBuiltIns,
-				builtIn.Id()) != m_uninstalledBuiltIns.end();
+			current = installed != m_packages->snapshot.m_extensions.end() && installed->Installed()
+				&& installed->BuiltIn()
+				&& candidate != m_packages->builtInCatalog.end()
+				&& installed->ArchiveSha256() == candidate->ArchiveSha256();
+			explicitlyUninstalled = std::ranges::find(m_packages->uninstalledBuiltIns,
+				builtIn.Id()) != m_packages->uninstalledBuiltIns.end();
 		}
 		if (current) continue;
 		if (!StartupInstallsBuiltIn(builtIn.Id(), explicitlyUninstalled, installedAsBuiltIn)) continue;
@@ -1024,16 +1112,18 @@ ManagementOperationResult CWin32SenpManagementService::Start()
 			diagnostic.push_back(L' ');
 			diagnostic += id;
 		}
-		std::lock_guard lock(m_mutex);
-		m_failedBuiltIns = std::move(failed);
-		m_snapshot.diagnostic = std::move(diagnostic);
-		m_snapshot.state = EManagementState::ReadyWithDiagnostics;
-		++m_snapshot.revision;
-		return { EManagementOperationStatus::Succeeded, m_snapshot };
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		m_packages->failedBuiltIns = std::move(failed);
+		m_packages->snapshot.m_diagnostic = std::move(diagnostic);
+		m_packages->snapshot.m_state = EManagementState::ReadyWithDiagnostics;
+		++m_packages->snapshot.m_revision;
+		return { EManagementOperationStatus::Succeeded, m_packages->snapshot };
 	}
 	{
-		std::lock_guard lock(m_mutex);
-		m_failedBuiltIns.clear();
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		m_packages->failedBuiltIns.clear();
 	}
 	return loaded;
 }
@@ -1109,8 +1199,10 @@ std::optional<std::pair<std::string, std::string>> detail::DecodeInstalledListin
 
 std::string detail::InstalledStoreStamp(std::wstring_view installRoot)
 {
-	constexpr std::size_t kMaximumEntries = 20000;
-	try {
+	// A partial stamp must never authorize reuse. Allocation or conversion
+	// failure invalidates the cache key just like an unreadable entry.
+	return platform::foundation::CallbackBoundary::Invoke([&]() -> std::string {
+		constexpr std::size_t kMaximumEntries = 20000;
 		std::vector<std::string> entries;
 		for (const wchar_t* name : { L"profiles", L"uninstalled", L"content" }) {
 			const auto directory = std::filesystem::path(installRoot) / name;
@@ -1148,9 +1240,7 @@ std::string detail::InstalledStoreStamp(std::wstring_view installRoot)
 			stamp += entry;
 		}
 		return stamp;
-	} catch (...) {
-		return {};
-	}
+	}, []() noexcept { return std::string{}; });
 }
 
 namespace {
@@ -1204,7 +1294,7 @@ std::string InstalledListingsCacheKey(const std::wstring& installRoot)
 
 bool Completed(const detail::ToolResult& result) noexcept
 {
-	return result.launched && !result.timedOut && result.exitCode == 0 && !result.outputTruncated;
+	return result.Launched() && !result.TimedOut() && result.ExitCode() == 0 && !result.OutputTruncated();
 }
 
 //! Names everything an `inspect-builtin` result depends on: this executable,
@@ -1222,7 +1312,8 @@ std::string BuiltInCatalogCacheKey(const detail::SenpServiceHooks& hooks)
 		const auto hash = EmbeddedHash(builtIn, hooks);
 		if (hash.empty()) return {};
 		key.push_back('|');
-		for (const wchar_t ch : builtIn.Id()) key.push_back(static_cast<char>(ch));
+		std::ranges::transform(builtIn.Id(), std::back_inserter(key),
+			[](wchar_t ch) { return static_cast<char>(ch); });
 		key.push_back('=');
 		key += hash;
 	}
@@ -1261,8 +1352,8 @@ std::optional<std::vector<ExtensionDescriptor>> ReadCachedBuiltInCatalog(
 		auto extension = DecodeBuiltInExtension((*lines)[index]);
 		// The archive digest is checked against the embedded one again here, so
 		// an entry can only stand for the package this executable carries.
-		if (!extension || extension->id != builtIn.Id()
-			|| extension->archiveSha256 != Utf8ToWide(EmbeddedHash(builtIn, {}))) return std::nullopt;
+		if (!extension || extension->Id() != builtIn.Id()
+			|| extension->ArchiveSha256() != Utf8ToWide(EmbeddedHash(builtIn, {}))) return std::nullopt;
 		catalog.push_back(std::move(*extension));
 	}
 	return catalog;
@@ -1272,18 +1363,16 @@ std::optional<std::vector<ExtensionDescriptor>> ReadCachedBuiltInCatalog(
 //! half-written one. A failed write only costs the next start its inspections.
 void WriteBuiltInCatalogCache(const std::filesystem::path& path, const std::string& text) noexcept
 {
-	try {
+	// Publication is optional. A failed attempt leaves the current cache and
+	// the in-memory catalog intact and the temporary file is retired locally.
+	auto prepared = platform::foundation::CallbackBoundary::Invoke([&]() -> std::optional<TemporaryPackageFile> {
 		auto temporary = path;
 		temporary += L"." + std::to_wstring(::GetCurrentProcessId()) + L".tmp";
-		std::error_code error;
-		const std::vector<std::byte> bytes(reinterpret_cast<const std::byte*>(text.data()),
-			reinterpret_cast<const std::byte*>(text.data()) + text.size());
-		if (WriteBytes(temporary, bytes)) std::filesystem::rename(temporary, path, error);
-		else error = std::make_error_code(std::errc::io_error);
-		if (error) std::filesystem::remove(temporary, error);
-	} catch (...) {
-		// The cache is an optimization; the catalog in memory is already complete.
-	}
+		TemporaryPackageFile record(std::move(temporary));
+		if (!record.Write(std::as_bytes(std::span(text)))) return std::nullopt;
+		return record;
+	}, []() noexcept { return std::optional<TemporaryPackageFile>{}; });
+	if (prepared) prepared->Publish(path);
 }
 
 } // namespace
@@ -1300,29 +1389,24 @@ ManagementOperationResult CWin32SenpManagementService::LoadBuiltInCatalog()
 		? std::string{} : BuiltInCatalogCacheKey(m_hooks);
 	if (!cacheKey.empty()) {
 		if (auto cached = ReadCachedBuiltInCatalog(cachePath, cacheKey)) {
-			std::lock_guard lock(m_mutex);
-			m_builtInCatalog = std::move(*cached);
-			return { EManagementOperationStatus::Succeeded, m_snapshot };
+			std::lock_guard lock(m_packages->mutex);
+			if (m_packages->Stopped()) return m_packages->StoppedResult();
+			m_packages->builtInCatalog = std::move(*cached);
+			return { EManagementOperationStatus::Succeeded, m_packages->snapshot };
 		}
 	}
 
 	// The inspections are independent read-only tool runs, so they are launched
 	// together and joined; the results are then judged in table order, which
 	// keeps the catalog all-or-nothing and the first-failure diagnostic stable.
-	struct Inspection final {
-		bool staged = false;
-		std::wstring stagingDiagnostic;
-		ProcessResult result;
-	};
-	const auto inspect = [this](const BuiltInResource& builtIn) {
-		Inspection inspection;
-		const auto staged = StageBuiltInPackage(builtIn, m_installRoot, inspection.stagingDiagnostic, m_hooks);
-		if (!staged) return inspection;
-		inspection.staged = true;
-		inspection.result = RunTool({ L"inspect-builtin", staged->path.native(), staged->hash }, m_hooks);
-		std::error_code ignored;
-		std::filesystem::remove(staged->path, ignored);
-		return inspection;
+	// Staging failures have no process result. Keeping the alternatives
+	// disjoint makes a failed stage impossible to classify as a tool exit.
+	using Inspection = std::variant<std::wstring, ProcessResult>;
+	const auto inspect = [this](const BuiltInResource& builtIn) -> Inspection {
+		std::wstring diagnostic;
+		const auto staged = StageBuiltInPackage(builtIn, m_installRoot, diagnostic, m_hooks);
+		if (!staged) return diagnostic;
+		return RunTool({ L"inspect-builtin", staged->Path(), staged->Hash() }, m_hooks);
 	};
 	std::vector<Inspection> inspections;
 	inspections.reserve(kBuiltInResources.size());
@@ -1332,9 +1416,8 @@ ManagementOperationResult CWin32SenpManagementService::LoadBuiltInCatalog()
 		for (const auto& builtIn : kBuiltInResources) {
 			inspections.push_back(inspect(builtIn));
 			// Sequential runs stop at the first failure, as the judge below does.
-			if (!inspections.back().staged) break;
-			const auto& result = inspections.back().result;
-			if (!result.launched || result.timedOut || result.exitCode != 0 || result.outputTruncated) break;
+			const auto* result = std::get_if<ProcessResult>(&inspections.back());
+			if (!result || !Completed(*result)) break;
 		}
 	} else {
 		std::vector<std::future<Inspection>> running;
@@ -1352,29 +1435,32 @@ ManagementOperationResult CWin32SenpManagementService::LoadBuiltInCatalog()
 	for (std::size_t index = 0; index < kBuiltInResources.size(); ++index) {
 		const auto& builtIn = kBuiltInResources[index];
 		auto& inspection = inspections[index];
-		if (!inspection.staged) {
-			std::lock_guard lock(m_mutex);
-			m_snapshot.state = EManagementState::Failed;
-			++m_snapshot.revision;
-			m_snapshot.diagnostic = std::move(inspection.stagingDiagnostic);
-			return { EManagementOperationStatus::Unavailable, m_snapshot };
+		if (auto* diagnostic = std::get_if<std::wstring>(&inspection)) {
+			std::lock_guard lock(m_packages->mutex);
+			if (m_packages->Stopped()) return m_packages->StoppedResult();
+			m_packages->snapshot.m_state = EManagementState::Failed;
+			++m_packages->snapshot.m_revision;
+			m_packages->snapshot.m_diagnostic = std::move(*diagnostic);
+			return { EManagementOperationStatus::Unavailable, m_packages->snapshot };
 		}
-		const auto& inspected = inspection.result;
-		if (!inspected.launched || inspected.timedOut || inspected.exitCode != 0
-			|| inspected.outputTruncated) {
-			std::lock_guard lock(m_mutex);
-			m_snapshot.state = EManagementState::Failed;
-			++m_snapshot.revision;
-			m_snapshot.diagnostic = ProcessDiagnostic(inspected, L"Built-in SENP package was rejected");
-			return { EManagementOperationStatus::Failed, m_snapshot };
+		const auto& inspected = std::get<ProcessResult>(inspection);
+		if (!inspected.Launched() || inspected.TimedOut() || inspected.ExitCode() != 0
+			|| inspected.OutputTruncated()) {
+			std::lock_guard lock(m_packages->mutex);
+			if (m_packages->Stopped()) return m_packages->StoppedResult();
+			m_packages->snapshot.m_state = EManagementState::Failed;
+			++m_packages->snapshot.m_revision;
+			m_packages->snapshot.m_diagnostic = ProcessDiagnostic(inspected, L"Built-in SENP package was rejected");
+			return { EManagementOperationStatus::Failed, m_packages->snapshot };
 		}
-		auto extension = DecodeBuiltInExtension(inspected.output);
-		if (!extension || extension->id != builtIn.Id()) {
-			std::lock_guard lock(m_mutex);
-			m_snapshot.state = EManagementState::Failed;
-			++m_snapshot.revision;
-			m_snapshot.diagnostic = L"Built-in SENP package metadata is invalid";
-			return { EManagementOperationStatus::Failed, m_snapshot };
+		auto extension = DecodeBuiltInExtension(inspected.Output());
+		if (!extension || extension->Id() != builtIn.Id()) {
+			std::lock_guard lock(m_packages->mutex);
+			if (m_packages->Stopped()) return m_packages->StoppedResult();
+			m_packages->snapshot.m_state = EManagementState::Failed;
+			++m_packages->snapshot.m_revision;
+			m_packages->snapshot.m_diagnostic = L"Built-in SENP package metadata is invalid";
+			return { EManagementOperationStatus::Failed, m_packages->snapshot };
 		}
 		catalog.push_back(std::move(*extension));
 	}
@@ -1383,7 +1469,7 @@ ManagementOperationResult CWin32SenpManagementService::LoadBuiltInCatalog()
 		lines.reserve(inspections.size());
 		bool singleLines = true;
 		for (const auto& inspection : inspections) {
-			auto line = inspection.result.output;
+			auto line = std::get<ProcessResult>(inspection).Output();
 			while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
 			singleLines = singleLines && !line.empty() && line.find('\n') == std::string::npos;
 			lines.push_back(std::move(line));
@@ -1392,24 +1478,19 @@ ManagementOperationResult CWin32SenpManagementService::LoadBuiltInCatalog()
 			WriteBuiltInCatalogCache(cachePath, detail::EncodeBuiltInCatalogCache(cacheKey, lines));
 		}
 	}
-	std::lock_guard lock(m_mutex);
-	m_builtInCatalog = std::move(catalog);
-	return { EManagementOperationStatus::Succeeded, m_snapshot };
+	std::lock_guard lock(m_packages->mutex);
+	if (m_packages->Stopped()) return m_packages->StoppedResult();
+	m_packages->builtInCatalog = std::move(catalog);
+	return { EManagementOperationStatus::Succeeded, m_packages->snapshot };
 }
 
 CWin32SenpManagementService::InstalledListings CWin32SenpManagementService::ReadInstalledListings(bool allowCached) const
 {
-	InstalledListings listings;
-	// The two listings are independent reads of the same root. An injected
-	// runner is driven one call at a time and, as before, is not asked for the
-	// second listing once the first has failed.
+	// An injected runner is serial. Do not invoke a second tool after a failed listing.
 	if (m_hooks.runTool) {
-		listings.installed = RunTool({ L"list", m_installRoot }, m_hooks);
-		if (listings.installed.launched && !listings.installed.timedOut
-			&& listings.installed.exitCode == 0 && !listings.installed.outputTruncated) {
-			listings.uninstalled = RunTool({ L"list-uninstalled", m_installRoot }, m_hooks);
-		}
-		return listings;
+		auto installed = RunTool({ L"list", m_installRoot }, m_hooks);
+		if (!Completed(installed)) return { std::move(installed), {} };
+		return { std::move(installed), RunTool({ L"list-uninstalled", m_installRoot }, m_hooks) };
 	}
 	// Every editor window pays for the two runs on its startup path (#413), and
 	// their output depends only on the tool and on the files of the store. A
@@ -1422,24 +1503,20 @@ CWin32SenpManagementService::InstalledListings CWin32SenpManagementService::Read
 	if (allowCached && !cacheKey.empty()) {
 		if (const auto text = ReadBoundedFile(cachePath)) {
 			if (auto cached = detail::DecodeInstalledListingsCache(*text, cacheKey)) {
-				listings.installed.launched = listings.uninstalled.launched = true;
-				listings.installed.exitCode = listings.uninstalled.exitCode = 0;
-				listings.installed.output = std::move(cached->first);
-				listings.uninstalled.output = std::move(cached->second);
-				return listings;
+				return { detail::ToolResult{ 0, std::move(cached->first) },
+					detail::ToolResult{ 0, std::move(cached->second) } };
 			}
 		}
 	}
 	auto uninstalled = std::async(std::launch::async, [this] {
 		return RunTool({ L"list-uninstalled", m_installRoot }, m_hooks);
 	});
-	listings.installed = RunTool({ L"list", m_installRoot }, m_hooks);
-	listings.uninstalled = uninstalled.get();
+	InstalledListings listings{ RunTool({ L"list", m_installRoot }, m_hooks), uninstalled.get() };
 	// Recorded only when the store did not change under the two runs.
-	if (!cacheKey.empty() && Completed(listings.installed) && Completed(listings.uninstalled)
+	if (!cacheKey.empty() && Completed(listings.Installed()) && Completed(listings.Uninstalled())
 		&& InstalledListingsCacheKey(m_installRoot) == cacheKey) {
 		WriteBuiltInCatalogCache(cachePath, detail::EncodeInstalledListingsCache(
-			cacheKey, listings.installed.output, listings.uninstalled.output));
+			cacheKey, listings.Installed().Output(), listings.Uninstalled().Output()));
 	}
 	return listings;
 }
@@ -1455,55 +1532,58 @@ ManagementOperationResult CWin32SenpManagementService::AdoptInstalledListings(
 {
 	if (IsStopped()) return Terminal(EManagementOperationStatus::Stopped);
 	const auto failedListing = [&](const ProcessResult& result, std::wstring fallback) {
-		std::lock_guard lock(m_mutex);
-		m_snapshot.state = m_snapshot.extensions.empty()
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		m_packages->snapshot.m_state = m_packages->snapshot.m_extensions.empty()
 			? EManagementState::Failed : EManagementState::ReadyWithDiagnostics;
-		++m_snapshot.revision;
-		m_snapshot.diagnostic = ProcessDiagnostic(result, std::move(fallback));
-		return ManagementOperationResult{ EManagementOperationStatus::Failed, m_snapshot };
+		++m_packages->snapshot.m_revision;
+		m_packages->snapshot.m_diagnostic = ProcessDiagnostic(result, std::move(fallback));
+		return ManagementOperationResult{ EManagementOperationStatus::Failed, m_packages->snapshot };
 	};
-	const auto& listed = listings.installed;
+	const auto& listed = listings.Installed();
 	// A truncated stream is a typed failure, never a partial listing to parse.
-	if (!listed.launched || listed.timedOut || listed.exitCode != 0) {
+	if (!listed.Launched() || listed.TimedOut() || listed.ExitCode() != 0) {
 		return failedListing(listed, L"Installed SENP extensions could not be read");
 	}
-	if (listed.outputTruncated) {
+	if (listed.OutputTruncated()) {
 		return failedListing(listed,
 			L"Installed SENP extension listing exceeded the 4 MiB output budget");
 	}
-	const auto& listedUninstalled = listings.uninstalled;
-	if (!listedUninstalled.launched || listedUninstalled.timedOut
-		|| listedUninstalled.exitCode != 0) {
+	const auto& listedUninstalled = listings.Uninstalled();
+	if (!listedUninstalled.Launched() || listedUninstalled.TimedOut()
+		|| listedUninstalled.ExitCode() != 0) {
 		return failedListing(listedUninstalled,
 			L"Uninstalled SENP extension preferences could not be read");
 	}
-	if (listedUninstalled.outputTruncated) {
+	if (listedUninstalled.OutputTruncated()) {
 		return failedListing(listedUninstalled,
 			L"Uninstalled SENP extension preferences exceeded the 4 MiB output budget");
 	}
-	const auto parsed = DecodeInstalledExtensions(listed.output);
-	const auto parsedUninstalled = ParseUninstalled(listedUninstalled.output);
+	auto parsed = DecodeInstalledExtensions(listed.Output());
+	auto parsedUninstalled = ParseUninstalled(listedUninstalled.Output());
 	if (!parsed || !parsedUninstalled) {
-		std::lock_guard lock(m_mutex);
-		m_snapshot.state = m_snapshot.extensions.empty()
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		m_packages->snapshot.m_state = m_packages->snapshot.m_extensions.empty()
 			? EManagementState::Failed : EManagementState::ReadyWithDiagnostics;
-		++m_snapshot.revision;
-		m_snapshot.diagnostic = L"SENP package-state output is invalid";
-		return { EManagementOperationStatus::Failed, m_snapshot };
+		++m_packages->snapshot.m_revision;
+		m_packages->snapshot.m_diagnostic = L"SENP package-state output is invalid";
+		return { EManagementOperationStatus::Failed, m_packages->snapshot };
 	}
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_packages->mutex);
+	if (m_packages->Stopped()) return m_packages->StoppedResult();
 	auto extensions = std::move(*parsed);
-	m_uninstalledBuiltIns = std::move(*parsedUninstalled);
-	for (const auto& candidate : m_builtInCatalog) {
-		const auto installed = std::ranges::find(extensions, candidate.id, &ExtensionDescriptor::id);
+	for (const auto& candidate : m_packages->builtInCatalog) {
+		const auto installed = std::ranges::find(extensions, candidate.Id(), &ExtensionDescriptor::Id);
 		if (installed == extensions.end()) extensions.push_back(candidate);
 	}
-	std::ranges::sort(extensions, {}, &ExtensionDescriptor::displayName);
-	m_snapshot.extensions = std::move(extensions);
-	m_snapshot.diagnostic.clear();
-	m_snapshot.state = EManagementState::Ready;
-	++m_snapshot.revision;
-	return { EManagementOperationStatus::Succeeded, m_snapshot };
+	std::ranges::sort(extensions, {}, &ExtensionDescriptor::DisplayName);
+	m_packages->uninstalledBuiltIns = std::move(*parsedUninstalled);
+	m_packages->snapshot.m_extensions = std::move(extensions);
+	m_packages->snapshot.m_diagnostic.clear();
+	m_packages->snapshot.m_state = EManagementState::Ready;
+	++m_packages->snapshot.m_revision;
+	return { EManagementOperationStatus::Succeeded, m_packages->snapshot };
 }
 
 ManagementOperationResult CWin32SenpManagementService::InstallDeveloperPackage(
@@ -1518,15 +1598,15 @@ ManagementOperationResult CWin32SenpManagementService::InstallDeveloperPackage(
 		return Terminal(EManagementOperationStatus::InvalidRequest, L"Select a regular .senp package");
 	}
 	const auto installed = RunTool({ L"install-dev", package.native(), m_installRoot }, m_hooks);
-	if (!installed.launched || installed.timedOut || installed.exitCode != 0
-		|| installed.outputTruncated) {
+	if (!installed.Launched() || installed.TimedOut() || installed.ExitCode() != 0
+		|| installed.OutputTruncated()) {
 		return Terminal(EManagementOperationStatus::Failed,
 			ProcessDiagnostic(installed, L"Developer SENP package was rejected"));
 	}
 	if (enable) {
-		const auto parsed = platform::serialization::CJsoncDocument::Parse(installed.output);
+		const auto parsed = platform::serialization::CJsoncDocument::Parse(installed.Output());
 		const auto* root = parsed.Succeeded()
-			? std::get_if<JsoncValue::Object>(&parsed.value->Value()) : nullptr;
+			? std::get_if<JsoncValue::Object>(&parsed.Document()->Value()) : nullptr;
 		const auto manifestMember = root == nullptr ? JsoncValue::Object::const_iterator{}
 			: root->find(L"manifest");
 		const auto* manifest = root == nullptr || manifestMember == root->end()
@@ -1534,7 +1614,7 @@ ManagementOperationResult CWin32SenpManagementService::InstallDeveloperPackage(
 		const auto* id = manifest == nullptr ? nullptr : StringMember(*manifest, L"id");
 		if (id == nullptr) return Terminal(EManagementOperationStatus::Failed, L"SENP install result is invalid");
 		const auto enabled = RunTool({ L"set-enabled", m_installRoot, *id, L"true" }, m_hooks);
-		if (!enabled.launched || enabled.timedOut || enabled.exitCode != 0) {
+		if (!enabled.Launched() || enabled.TimedOut() || enabled.ExitCode() != 0) {
 			return Terminal(EManagementOperationStatus::Failed,
 				ProcessDiagnostic(enabled, L"Developer SENP extension could not be enabled"));
 		}
@@ -1555,29 +1635,29 @@ ManagementOperationResult CWin32SenpManagementService::InstallBuiltInPackage(
 			L"The built-in SENP extension is unavailable");
 	}
 	{
-		std::lock_guard lock(m_mutex);
-		const auto installed = std::ranges::find(m_snapshot.extensions,
-			extensionId, &ExtensionDescriptor::id);
-		const auto candidate = std::ranges::find(m_builtInCatalog,
-			extensionId, &ExtensionDescriptor::id);
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		const auto installed = std::ranges::find(m_packages->snapshot.m_extensions,
+			extensionId, &ExtensionDescriptor::Id);
+		const auto candidate = std::ranges::find(m_packages->builtInCatalog,
+			extensionId, &ExtensionDescriptor::Id);
 		// Same trust class too: a developer/publisher copy of identical bytes
 		// is not "already installed": it must be replaced with built-in trust.
-		if (installed != m_snapshot.extensions.end() && installed->installed
-			&& installed->builtIn
-			&& candidate != m_builtInCatalog.end()
-			&& installed->archiveSha256 == candidate->archiveSha256) {
-			return { EManagementOperationStatus::AlreadyReady, m_snapshot };
+		if (installed != m_packages->snapshot.m_extensions.end() && installed->Installed()
+			&& installed->BuiltIn()
+			&& candidate != m_packages->builtInCatalog.end()
+			&& installed->ArchiveSha256() == candidate->ArchiveSha256()) {
+			return { EManagementOperationStatus::AlreadyReady, m_packages->snapshot };
 		}
 	}
 	std::wstring diagnostic;
-	const auto staged = StageBuiltInPackage(*builtIn, m_installRoot, diagnostic, m_hooks);
+	auto staged = StageBuiltInPackage(*builtIn, m_installRoot, diagnostic, m_hooks);
 	if (!staged) return Terminal(EManagementOperationStatus::Failed, std::move(diagnostic));
 	const auto installed = RunTool({
-		L"install-builtin", staged->path.native(), m_installRoot, staged->hash,
+		L"install-builtin", staged->Path(), m_installRoot, staged->Hash(),
 	}, m_hooks);
-	std::error_code ignored;
-	std::filesystem::remove(staged->path, ignored);
-	if (!installed.launched || installed.timedOut || installed.exitCode != 0 || installed.outputTruncated) {
+	staged.reset();
+	if (!installed.Launched() || installed.TimedOut() || installed.ExitCode() != 0 || installed.OutputTruncated()) {
 		return Terminal(EManagementOperationStatus::Failed,
 			ProcessDiagnostic(installed, L"Built-in SENP package was rejected"));
 	}
@@ -1598,29 +1678,30 @@ ManagementOperationResult CWin32SenpManagementService::UninstallBuiltInPackage(
 	}
 	std::wstring archiveSha256;
 	{
-		std::lock_guard lock(m_mutex);
-		const auto installed = std::ranges::find(m_snapshot.extensions,
-			extensionId, &ExtensionDescriptor::id);
-		const auto candidate = std::ranges::find(m_builtInCatalog,
-			extensionId, &ExtensionDescriptor::id);
-		if (installed == m_snapshot.extensions.end() || !installed->installed) {
-			if (std::ranges::find(m_uninstalledBuiltIns, extensionId)
-				!= m_uninstalledBuiltIns.end()) {
-				return { EManagementOperationStatus::AlreadyReady, m_snapshot };
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		const auto installed = std::ranges::find(m_packages->snapshot.m_extensions,
+			extensionId, &ExtensionDescriptor::Id);
+		const auto candidate = std::ranges::find(m_packages->builtInCatalog,
+			extensionId, &ExtensionDescriptor::Id);
+		if (installed == m_packages->snapshot.m_extensions.end() || !installed->Installed()) {
+			if (std::ranges::find(m_packages->uninstalledBuiltIns, extensionId)
+				!= m_packages->uninstalledBuiltIns.end()) {
+				return { EManagementOperationStatus::AlreadyReady, m_packages->snapshot };
 			}
-			return { EManagementOperationStatus::InvalidRequest, m_snapshot };
+			return { EManagementOperationStatus::InvalidRequest, m_packages->snapshot };
 		}
-		if (!installed->builtIn || installed->trust != L"builtin"
-			|| candidate == m_builtInCatalog.end()
-			|| installed->archiveSha256 != candidate->archiveSha256) {
-			return { EManagementOperationStatus::InvalidRequest, m_snapshot };
+		if (!installed->BuiltIn() || installed->Trust() != L"builtin"
+			|| candidate == m_packages->builtInCatalog.end()
+			|| installed->ArchiveSha256() != candidate->ArchiveSha256()) {
+			return { EManagementOperationStatus::InvalidRequest, m_packages->snapshot };
 		}
-		archiveSha256 = installed->archiveSha256;
+		archiveSha256 = installed->ArchiveSha256();
 	}
 	const auto uninstalled = RunTool({
 		L"uninstall-builtin", m_installRoot, std::wstring(extensionId), archiveSha256,
 	}, m_hooks);
-	if (!uninstalled.launched || uninstalled.timedOut || uninstalled.exitCode != 0) {
+	if (!uninstalled.Launched() || uninstalled.TimedOut() || uninstalled.ExitCode() != 0) {
 		return Terminal(EManagementOperationStatus::Failed,
 			ProcessDiagnostic(uninstalled, L"Built-in SENP extension could not be uninstalled"));
 	}
@@ -1635,18 +1716,19 @@ ManagementOperationResult CWin32SenpManagementService::SetExtensionEnabled(
 			: EManagementOperationStatus::InvalidRequest);
 	}
 	{
-		std::lock_guard lock(m_mutex);
-		const auto installed = std::ranges::find(m_snapshot.extensions,
-			extensionId, &ExtensionDescriptor::id);
-		if (installed == m_snapshot.extensions.end() || !installed->installed
-			|| installed->builtIn || !installed->invalidCode.empty()) {
-			return { EManagementOperationStatus::InvalidRequest, m_snapshot };
+		std::lock_guard lock(m_packages->mutex);
+		if (m_packages->Stopped()) return m_packages->StoppedResult();
+		const auto installed = std::ranges::find(m_packages->snapshot.m_extensions,
+			extensionId, &ExtensionDescriptor::Id);
+		if (installed == m_packages->snapshot.m_extensions.end() || !installed->Installed()
+			|| installed->BuiltIn() || !installed->InvalidCode().empty()) {
+			return { EManagementOperationStatus::InvalidRequest, m_packages->snapshot };
 		}
 	}
 	const auto result = RunTool({
 		L"set-enabled", m_installRoot, std::wstring(extensionId), enabled ? L"true" : L"false",
 	}, m_hooks);
-	if (!result.launched || result.timedOut || result.exitCode != 0) {
+	if (!result.Launched() || result.TimedOut() || result.ExitCode() != 0) {
 		return Terminal(EManagementOperationStatus::Failed,
 			ProcessDiagnostic(result, L"SENP extension could not change enable state"));
 	}
@@ -1663,7 +1745,7 @@ ManagementOperationResult CWin32SenpManagementService::UninstallPackage(
 	const auto uninstalled = RunTool({
 		L"uninstall", m_installRoot, std::wstring(stateName),
 	}, m_hooks);
-	if (!uninstalled.launched || uninstalled.timedOut || uninstalled.exitCode != 0) {
+	if (!uninstalled.Launched() || uninstalled.TimedOut() || uninstalled.ExitCode() != 0) {
 		return Terminal(EManagementOperationStatus::Failed,
 			ProcessDiagnostic(uninstalled, L"SENP extension could not be uninstalled"));
 	}
@@ -1677,25 +1759,22 @@ ManagementOperationResult CWin32SenpManagementService::Refresh()
 
 void CWin32SenpManagementService::Stop() noexcept
 {
-	try {
-		std::lock_guard lock(m_mutex);
-		if (m_snapshot.state == EManagementState::Stopped) return;
-		m_snapshot.state = EManagementState::Stopped;
-		++m_snapshot.revision;
-	} catch (...) {
-	}
+	std::lock_guard lock(m_packages->mutex);
+	if (m_packages->Stopped()) return;
+	m_packages->snapshot.m_state = EManagementState::Stopped;
+	++m_packages->snapshot.m_revision;
 }
 
 ManagementSnapshot CWin32SenpManagementService::Snapshot() const
 {
-	std::lock_guard lock(m_mutex);
-	return m_snapshot;
+	std::lock_guard lock(m_packages->mutex);
+	return m_packages->snapshot;
 }
 
 std::uint64_t CWin32SenpManagementService::Revision() const
 {
-	std::lock_guard lock(m_mutex);
-	return m_snapshot.revision;
+	std::lock_guard lock(m_packages->mutex);
+	return m_packages->snapshot.m_revision;
 }
 
 } // namespace senp

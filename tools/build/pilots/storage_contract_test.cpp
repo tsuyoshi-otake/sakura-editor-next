@@ -35,6 +35,15 @@ using namespace platform::storage;
 static_assert(std::has_virtual_destructor_v<IStorageService>);
 static_assert(std::has_virtual_destructor_v<IStorageChangeSubscription>);
 static_assert(std::has_virtual_destructor_v<IStorageAuthority>);
+static_assert(std::is_nothrow_move_constructible_v<StorageChangeWatch>);
+static_assert(std::is_nothrow_move_constructible_v<StorageMutationRequest>);
+static_assert(std::is_nothrow_move_constructible_v<StorageMutationResult>);
+static_assert(std::is_nothrow_move_constructible_v<StorageSnapshot>);
+static_assert(std::is_same_v<decltype(std::declval<StorageMutationRequest&>().Mutations()),
+	const std::vector<StorageMutation>&>);
+static_assert(std::is_same_v<decltype(std::declval<StorageChangeBatch&>().Changes()),
+	const std::vector<StorageChange>&>);
+static_assert(!std::is_copy_constructible_v<StorageChangeWatch>);
 
 class FakeStorageAuthority final : public IStorageAuthority {
 public:
@@ -50,14 +59,14 @@ public:
 
 	[[nodiscard]] StorageMutationResult Apply(const StorageMutationRequest&) override
 	{
-		return { .status = EStorageMutationStatus::NotApplicable, .diagnostic = "fake authority" };
+		return { EStorageMutationStatus::NotApplicable, 0, false, "fake authority" };
 	}
 
 	[[nodiscard]] StorageSnapshot Snapshot() const override { return {}; }
 
-	[[nodiscard]] std::unique_ptr<IStorageChangeSubscription> Subscribe(StorageChangeCallback) override
+	[[nodiscard]] StorageChangeWatch WatchChanges(StorageChangeCallback) override
 	{
-		return nullptr;
+		return StorageChangeWatch(EStorageWatchRejection::Unsupported);
 	}
 
 private:
@@ -66,8 +75,8 @@ private:
 
 StorageAddress ProfileAddress(std::string profileId, std::string key)
 {
-	return { .scope = EStorageScope::Profile, .scopeId = std::move(profileId),
-		.owner = "workbench.layout", .key = std::move(key) };
+	return { EStorageScope::Profile, std::move(profileId),
+		"workbench.layout", std::move(key) };
 }
 
 #define CHECK_TRUE(expression) do { if (!(expression)) return false; } while (false)
@@ -88,9 +97,12 @@ bool ComposesThroughLifecyclePortAndReachesTerminalClose()
 {
 	FakeStorageAuthority authority;
 	CHECK_TRUE(!authority.IsOpen());
-	CHECK_TRUE(authority.Open().status == EStorageAuthorityOpenStatus::Opened);
+	CHECK_TRUE(authority.Open().Status() == EStorageAuthorityOpenStatus::Opened);
 	CHECK_TRUE(authority.IsOpen());
-	CHECK_TRUE(authority.Open().status == EStorageAuthorityOpenStatus::AlreadyOpen);
+	CHECK_TRUE(authority.Open().Status() == EStorageAuthorityOpenStatus::AlreadyOpen);
+	const auto unavailable = authority.WatchChanges([](const StorageChangeBatch&) {});
+	CHECK_TRUE(unavailable.Rejection() == EStorageWatchRejection::Unsupported);
+	CHECK_TRUE(!unavailable.IsSubscribed());
 	authority.Close();
 	CHECK_TRUE(!authority.IsOpen());
 	return true;
@@ -102,7 +114,7 @@ bool PersistsThroughPublicAuthorityFactoryAndReopens()
 	const auto directory = std::filesystem::temp_directory_path()
 		/ ("sakura-storage-contract-" + std::to_string(uniqueSuffix));
 	struct Cleanup final {
-		std::filesystem::path directory;
+		const std::filesystem::path directory;
 		~Cleanup() noexcept
 		{
 			std::error_code error;
@@ -115,25 +127,49 @@ bool PersistsThroughPublicAuthorityFactoryAndReopens()
 	auto authority = CreateAtomicFileStorageAuthority(directory, 17, 8);
 	CHECK_TRUE(authority);
 	CHECK_TRUE(authority->Open().Succeeded());
+	const auto rejected = authority->WatchChanges({});
+	CHECK_TRUE(rejected.Rejection() == EStorageWatchRejection::EmptyCallback);
+	CHECK_TRUE(!rejected.IsSubscribed());
+	std::vector<std::uint64_t> revisions;
+	StorageChangeWatch revoked;
+	const auto canceller = authority->WatchChanges([&](const StorageChangeBatch&) {
+		revoked.Unsubscribe();
+		struct ListenerFailure {};
+		throw ListenerFailure{};
+	});
+	revoked = authority->WatchChanges([&](const StorageChangeBatch&) { revisions.push_back(0); });
+	const auto observer = authority->WatchChanges([&](const StorageChangeBatch& batch) {
+		revisions.push_back(batch.Revision());
+	});
+	CHECK_TRUE(canceller.IsSubscribed() && revoked.IsSubscribed() && observer.IsSubscribed());
 	const auto address = ProfileAddress("profile-a", "factory-backed");
 	const StorageMutationRequest request{
-		.operationId = "factory-backed-operation",
-		.mutations = { StorageMutation{ .address = address, .target = EStorageTarget::Machine, .value = "persisted" } },
+		"factory-backed-operation", std::nullopt, { StorageMutation{ address, EStorageTarget::Machine, "persisted" } },
 	};
 	const auto applied = authority->Apply(request);
-	CHECK_TRUE(applied.status == EStorageMutationStatus::Succeeded);
+	CHECK_TRUE(applied.Status() == EStorageMutationStatus::Succeeded);
+	CHECK_TRUE(!revoked.IsSubscribed());
+	CHECK_TRUE(authority->Apply(request).Replayed());
+	CHECK_TRUE(revisions == std::vector<std::uint64_t>{ 1 });
 	CHECK_TRUE(std::filesystem::is_regular_file(directory / L"storage-v1.bin", error));
 	authority->Close();
 	CHECK_TRUE(!authority->IsOpen());
+	CHECK_TRUE(observer.IsSubscribed());
+	CHECK_TRUE(authority->Open().Succeeded());
+	CHECK_TRUE(authority->Apply(request).Replayed());
+	CHECK_TRUE(revisions.size() == 1);
+	authority->Close();
 	authority.reset();
+	CHECK_TRUE(!observer.IsSubscribed() && !canceller.IsSubscribed());
+	observer.Unsubscribe();
 
 	auto reopened = CreateAtomicFileStorageAuthority(directory, 18, 8);
 	CHECK_TRUE(reopened);
 	CHECK_TRUE(reopened->Open().Succeeded());
 	const auto snapshot = reopened->Snapshot();
 	bool found = false;
-	for (const auto& entry : snapshot.entries) {
-		if (entry.address == address && entry.value == "persisted" && entry.revision == 1) {
+	for (const auto& entry : snapshot.Entries()) {
+		if (entry.Address() == address && entry.Value() == "persisted" && entry.Revision() == 1) {
 			found = true;
 			break;
 		}
@@ -145,8 +181,7 @@ bool PersistsThroughPublicAuthorityFactoryAndReopens()
 
 bool RejectsUnknownScopesOversizedPartsAndMalformedUtf8()
 {
-	StorageAddress unknownScope{ EStorageScope::Profile, "profile-a", "owner", "key" };
-	unknownScope.scope = static_cast<EStorageScope>(0xff);
+	const StorageAddress unknownScope{ static_cast<EStorageScope>(0xff), "profile-a", "owner", "key" };
 	const StorageAddress oversized{ EStorageScope::Profile, "profile-a", "owner",
 		std::string(kMaximumStorageAddressPartBytes + 1, 'k') };
 	const StorageAddress malformed{ EStorageScope::Profile, "profile-a", "owner", std::string("\xc0\xaf", 2) };
@@ -159,21 +194,21 @@ bool RequiresSnapshotOnGenerationOrRevisionGap()
 {
 	const auto address = ProfileAddress("profile-a", "panel.size");
 	CStorageSnapshotCache cache;
-	const StorageChangeBatch batch{ .generation = 11, .baseRevision = 0, .revision = 1,
-		.changes = { StorageChange{ .address = address, .target = EStorageTarget::Machine,
-			.entry = StorageEntry{ .address = address, .target = EStorageTarget::Machine,
-				.value = "220", .revision = 1 } } } };
+	const StorageChangeBatch batch{ 11, 0, 1,
+		{ StorageChange{ address, EStorageTarget::Machine,
+			StorageEntry{ address, EStorageTarget::Machine,
+				"220", 1 } } } };
 	CHECK_TRUE(cache.Apply(batch) == EStorageChangeApplyStatus::ResyncRequired);
-	cache.Replace(StorageSnapshot{ .generation = 11, .revision = 0 });
+	cache.Replace(StorageSnapshot{ 11, 0 });
 	CHECK_TRUE(cache.Apply(batch) == EStorageChangeApplyStatus::Applied);
 	const auto cached = cache.Find(address);
-	CHECK_TRUE(cached && cached->value == "220");
+	CHECK_TRUE(cached && cached->Value() == "220");
 	CHECK_TRUE(cache.Apply(batch) == EStorageChangeApplyStatus::IgnoredStale);
-	CHECK_TRUE(cache.Apply(StorageChangeBatch{ .generation = 11, .baseRevision = 2, .revision = 3 })
+	CHECK_TRUE(cache.Apply(StorageChangeBatch{ 11, 2, 3 })
 		== EStorageChangeApplyStatus::ResyncRequired);
-	CHECK_TRUE(cache.Apply(StorageChangeBatch{ .generation = 12, .baseRevision = 1, .revision = 2 })
+	CHECK_TRUE(cache.Apply(StorageChangeBatch{ 12, 1, 2 })
 		== EStorageChangeApplyStatus::ResyncRequired);
-	cache.Replace(StorageSnapshot{ .generation = 12, .revision = 1 });
+	cache.Replace(StorageSnapshot{ 12, 1 });
 	CHECK_TRUE(cache.Apply(batch) == EStorageChangeApplyStatus::IgnoredStale);
 	return true;
 }
@@ -181,20 +216,20 @@ bool RequiresSnapshotOnGenerationOrRevisionGap()
 bool MatchesTestsGenerationAndRevisionAsOneCacheState()
 {
 	CStorageSnapshotCache cache;
-	cache.Replace(StorageSnapshot{ .generation = 11, .revision = 0 });
+	cache.Replace(StorageSnapshot{ 11, 0 });
 	CHECK_TRUE(cache.Matches(11, 0));
 	CHECK_TRUE(!cache.Matches(11, 1));
 	CHECK_TRUE(!cache.Matches(12, 0));
 
 	const auto address = ProfileAddress("profile-a", "panel.position");
-	const StorageChangeBatch batch{ .generation = 11, .baseRevision = 0, .revision = 1,
-		.changes = { StorageChange{ .address = address, .target = EStorageTarget::Machine,
-			.entry = StorageEntry{ .address = address, .target = EStorageTarget::Machine,
-				.value = "bottom", .revision = 1 } } } };
+	const StorageChangeBatch batch{ 11, 0, 1,
+		{ StorageChange{ address, EStorageTarget::Machine,
+			StorageEntry{ address, EStorageTarget::Machine,
+				"bottom", 1 } } } };
 	CHECK_TRUE(cache.Apply(batch) == EStorageChangeApplyStatus::Applied);
 	CHECK_TRUE(!cache.Matches(11, 0));
 	CHECK_TRUE(cache.Matches(11, 1));
-	cache.Replace(StorageSnapshot{ .generation = 0, .revision = 1 });
+	cache.Replace(StorageSnapshot{ 0, 1 });
 	CHECK_TRUE(!cache.Matches(11, 1));
 	CHECK_TRUE(cache.Matches(0, 0));
 	return true;
@@ -206,33 +241,33 @@ bool MalformedSnapshotsAndBatchesFailClosedWithoutPartialApplication()
 	const auto secondAddress = ProfileAddress("profile-a", "second");
 	CStorageSnapshotCache cache;
 	cache.Replace(StorageSnapshot{
-		.generation = 4,
-		.revision = 1,
-		.entries = { StorageEntry{ .address = firstAddress, .target = EStorageTarget::Machine,
-			.value = "stable", .revision = 1 } },
+		4,
+		1,
+		{ StorageEntry{ firstAddress, EStorageTarget::Machine,
+			"stable", 1 } },
 	});
 	CHECK_TRUE(cache.GetGeneration() == 4);
 	const StorageChangeBatch mismatched{
-		.generation = 4,
-		.baseRevision = 1,
-		.revision = 2,
-		.changes = { StorageChange{
-			.address = secondAddress,
-			.target = EStorageTarget::Machine,
-			.entry = StorageEntry{ .address = firstAddress, .target = EStorageTarget::Machine,
-				.value = "corrupt", .revision = 2 },
+		4,
+		1,
+		2,
+		{ StorageChange{
+			secondAddress,
+			EStorageTarget::Machine,
+			StorageEntry{ firstAddress, EStorageTarget::Machine,
+				"corrupt", 2 },
 		} },
 	};
 	CHECK_TRUE(cache.Apply(mismatched) == EStorageChangeApplyStatus::ResyncRequired);
 	CHECK_TRUE(cache.GetRevision() == 1);
 	const auto stable = cache.Find(firstAddress);
-	CHECK_TRUE(stable && stable->value == "stable");
+	CHECK_TRUE(stable && stable->Value() == "stable");
 	CHECK_TRUE(!cache.Find(secondAddress));
 	cache.Replace(StorageSnapshot{
-		.generation = 0,
-		.revision = 1,
-		.entries = { StorageEntry{ .address = firstAddress, .target = EStorageTarget::Machine,
-			.value = "invalid", .revision = 1 } },
+		0,
+		1,
+		{ StorageEntry{ firstAddress, EStorageTarget::Machine,
+			"invalid", 1 } },
 	});
 	CHECK_TRUE(cache.GetGeneration() == 0 && cache.GetRevision() == 0 && !cache.Find(firstAddress));
 	return true;
@@ -244,7 +279,7 @@ bool ConcurrentApplyAndReadsExposeOnlyCopiedCoherentEntries()
 	constexpr std::uint64_t kLastRevision = 128;
 	const auto address = ProfileAddress("profile-a", "retry-worker-value");
 	CStorageSnapshotCache cache;
-	cache.Replace(StorageSnapshot{ .generation = kGeneration, .revision = 0 });
+	cache.Replace(StorageSnapshot{ kGeneration, 0 });
 	std::atomic_bool writerStarted = false;
 	std::atomic_bool readerStarted = false;
 	std::atomic_bool writerFinished = false;
@@ -255,12 +290,12 @@ bool ConcurrentApplyAndReadsExposeOnlyCopiedCoherentEntries()
 		while (!readerStarted.load(std::memory_order_acquire)) {}
 		for (std::uint64_t revision = 1; revision <= kLastRevision; ++revision) {
 			const StorageChangeBatch batch{
-				.generation = kGeneration,
-				.baseRevision = revision - 1,
-				.revision = revision,
-				.changes = { StorageChange{ .address = address, .target = EStorageTarget::Machine,
-					.entry = StorageEntry{ .address = address, .target = EStorageTarget::Machine,
-						.value = std::to_string(revision), .revision = revision } } },
+				kGeneration,
+				revision - 1,
+				revision,
+				{ StorageChange{ address, EStorageTarget::Machine,
+					StorageEntry{ address, EStorageTarget::Machine,
+						std::to_string(revision), revision } } },
 			};
 			if (cache.Apply(batch) != EStorageChangeApplyStatus::Applied) {
 				writerObservedApplyFailure.store(true, std::memory_order_release);
@@ -273,8 +308,8 @@ bool ConcurrentApplyAndReadsExposeOnlyCopiedCoherentEntries()
 		readerStarted.store(true, std::memory_order_release);
 		while (!writerFinished.load(std::memory_order_acquire)) {
 			const auto entry = cache.Find(address);
-			if (entry && (entry->value != std::to_string(entry->revision)
-				|| entry->address != address || entry->target != EStorageTarget::Machine)) {
+			if (entry && (entry->Value() != std::to_string(entry->Revision())
+				|| entry->Address() != address || entry->Target() != EStorageTarget::Machine)) {
 				readerObservedInvalidEntry.store(true, std::memory_order_release);
 			}
 			if (cache.GetGeneration() != kGeneration || cache.GetRevision() > kLastRevision) {
@@ -288,7 +323,7 @@ bool ConcurrentApplyAndReadsExposeOnlyCopiedCoherentEntries()
 	CHECK_TRUE(!readerObservedInvalidEntry.load(std::memory_order_acquire));
 	CHECK_TRUE(cache.GetGeneration() == kGeneration && cache.GetRevision() == kLastRevision);
 	const auto entry = cache.Find(address);
-	return entry && entry->value == std::to_string(kLastRevision) && entry->revision == kLastRevision;
+	return entry && entry->Value() == std::to_string(kLastRevision) && entry->Revision() == kLastRevision;
 }
 
 bool ConcurrentReplaceAndReadsExposeOnlyCompleteSnapshots()
@@ -297,9 +332,9 @@ bool ConcurrentReplaceAndReadsExposeOnlyCompleteSnapshots()
 	constexpr std::uint64_t kReplacementCount = 128;
 	const auto address = ProfileAddress("profile-a", "resynchronized-value");
 	CStorageSnapshotCache cache;
-	cache.Replace(StorageSnapshot{ .generation = kGeneration, .revision = 1,
-		.entries = { StorageEntry{ .address = address, .target = EStorageTarget::Machine,
-			.value = "1", .revision = 1 } } });
+	cache.Replace(StorageSnapshot{ kGeneration, 1,
+		{ StorageEntry{ address, EStorageTarget::Machine,
+			"1", 1 } } });
 	std::atomic_bool writerStarted = false;
 	std::atomic_bool readerStarted = false;
 	std::atomic_bool writerFinished = false;
@@ -308,9 +343,9 @@ bool ConcurrentReplaceAndReadsExposeOnlyCompleteSnapshots()
 		writerStarted.store(true, std::memory_order_release);
 		while (!readerStarted.load(std::memory_order_acquire)) {}
 		for (std::uint64_t revision = 2; revision <= kReplacementCount; ++revision) {
-			cache.Replace(StorageSnapshot{ .generation = kGeneration, .revision = revision,
-				.entries = { StorageEntry{ .address = address, .target = EStorageTarget::Machine,
-					.value = std::to_string(revision), .revision = revision } } });
+			cache.Replace(StorageSnapshot{ kGeneration, revision,
+				{ StorageEntry{ address, EStorageTarget::Machine,
+					std::to_string(revision), revision } } });
 		}
 		writerFinished.store(true, std::memory_order_release);
 	});
@@ -319,8 +354,8 @@ bool ConcurrentReplaceAndReadsExposeOnlyCompleteSnapshots()
 		readerStarted.store(true, std::memory_order_release);
 		while (!writerFinished.load(std::memory_order_acquire)) {
 			const auto entry = cache.Find(address);
-			if (!entry || entry->value != std::to_string(entry->revision)
-				|| entry->address != address || entry->target != EStorageTarget::Machine
+			if (!entry || entry->Value() != std::to_string(entry->Revision())
+				|| entry->Address() != address || entry->Target() != EStorageTarget::Machine
 				|| cache.GetGeneration() != kGeneration || cache.GetRevision() > kReplacementCount) {
 				readerObservedInvalidSnapshot.store(true, std::memory_order_release);
 			}
@@ -331,12 +366,12 @@ bool ConcurrentReplaceAndReadsExposeOnlyCompleteSnapshots()
 	CHECK_TRUE(!readerObservedInvalidSnapshot.load(std::memory_order_acquire));
 	CHECK_TRUE(cache.GetGeneration() == kGeneration && cache.GetRevision() == kReplacementCount);
 	const auto entry = cache.Find(address);
-	return entry && entry->value == std::to_string(kReplacementCount)
-		&& entry->revision == kReplacementCount;
+	return entry && entry->Value() == std::to_string(kReplacementCount)
+		&& entry->Revision() == kReplacementCount;
 }
 
 struct TestCase {
-	std::string_view name;
+	const std::string_view name;
 	bool (*run)();
 };
 

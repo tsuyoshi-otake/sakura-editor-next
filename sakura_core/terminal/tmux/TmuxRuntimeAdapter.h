@@ -21,20 +21,10 @@
 namespace terminal::tmux {
 
 struct TmuxRuntimeAdapterLimits final {
-	std::size_t maximumInputBytes{ 64u * 1024u };
-	TerminalCaptureLimits captureLimits;
-	std::chrono::seconds captureTimeout{ 300 };
-	std::chrono::seconds maximumWait{ 300 };
-};
-
-//! Thread-safe, process-local operation identity allocator.
-//!
-//! IDs are monotonically allocated from one atomic sequence shared by all
-//! adapter instances. Zero is never returned; exhaustion is terminal rather
-//! than wrapping into a reusable operation identity.
-class TmuxOperationIdAllocator final {
-public:
-	[[nodiscard]] std::optional<HarnessOperationId> Allocate() noexcept;
+	const std::size_t maximumInputBytes{ 64u * 1024u };
+	const TerminalCaptureLimits captureLimits;
+	const std::chrono::seconds captureTimeout{ 300 };
+	const std::chrono::seconds maximumWait{ 300 };
 };
 
 using TmuxCollectionSnapshotProvider =
@@ -55,7 +45,7 @@ public:
 		TmuxCollectionSnapshotProvider collectionSnapshot,
 		TmuxInstanceSnapshotProvider instanceSnapshot,
 		TmuxWaitChannelService& waitChannels,
-		TmuxRuntimeAdapterLimits limits = {});
+		const TmuxRuntimeAdapterLimits& limits = {});
 	~TmuxRuntimeAdapter() override;
 
 	TmuxRuntimeAdapter(const TmuxRuntimeAdapter&) = delete;
@@ -67,7 +57,7 @@ public:
 	[[nodiscard]] static TmuxRuntimeAdapter ForConcrete(
 		ConcreteRuntime& runtime,
 		TmuxWaitChannelService& waitChannels,
-		TmuxRuntimeAdapterLimits limits = {})
+		const TmuxRuntimeAdapterLimits& limits = {})
 	{
 		return TmuxRuntimeAdapter(
 			static_cast<ITerminalRuntimeService&>(runtime),
@@ -76,7 +66,7 @@ public:
 				const auto* instance = runtime.Instance(id);
 				return instance ? std::optional<TerminalInstanceSnapshot>(instance->Snapshot()) : std::nullopt;
 			},
-			waitChannels, std::move(limits));
+			waitChannels, limits);
 	}
 
 	[[nodiscard]] TmuxRuntimeSnapshot Snapshot() const override;
@@ -99,10 +89,15 @@ private:
 	[[nodiscard]] std::optional<runtime::topology::TerminalCollectionSnapshot> CollectionSnapshot() const;
 	[[nodiscard]] std::optional<TerminalInstanceSnapshot> InstanceSnapshot(TerminalInstanceId) const;
 	[[nodiscard]] TmuxRuntimeResult CheckRevision(TerminalTopologyRevision) const;
-	[[nodiscard]] std::optional<HarnessOperationId> OperationId() noexcept;
+	//! Thread-safe, process-local operation identity allocator.
+	//!
+	//! IDs are monotonically allocated from one atomic sequence shared by all
+	//! adapter instances. Zero is never returned; exhaustion is terminal rather
+	//! than wrapping into a reusable operation identity.
+	[[nodiscard]] static std::optional<HarnessOperationId> OperationId() noexcept;
 	[[nodiscard]] static TerminalTargetCoordinate TargetCoordinate(const TmuxResolvedTarget&);
-	[[nodiscard]] TmuxRuntimeResult MapTopology(const TerminalTopologyResult&);
-	[[nodiscard]] TmuxRuntimeResult MapInput(const TerminalInputResult&);
+	[[nodiscard]] static TmuxRuntimeResult MapTopology(const TerminalTopologyResult&);
+	[[nodiscard]] static TmuxRuntimeResult MapInput(const TerminalInputResult&);
 	[[nodiscard]] static TmuxCaptureResult MapCapture(const TerminalCaptureResult&, const TmuxRuntimeAdapterLimits&);
 
 	ITerminalRuntimeService& m_runtime;
@@ -110,7 +105,6 @@ private:
 	TmuxInstanceSnapshotProvider m_instanceSnapshot;
 	TmuxWaitChannelService& m_waitChannels;
 	TmuxRuntimeAdapterLimits m_limits;
-	TmuxOperationIdAllocator m_operationIds;
 };
 
 } // namespace terminal::tmux

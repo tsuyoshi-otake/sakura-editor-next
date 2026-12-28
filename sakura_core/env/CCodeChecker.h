@@ -10,10 +10,11 @@
 #pragma once
 
 #include "doc/CDocListener.h"
-#include "util/design_template.h"
 
-class CCodeChecker final : public CDocListenerEx, public TSakuraSingleton<CCodeChecker>{
+class CCodeChecker final : public CDocListenerEx {
 public:
+	explicit CCodeChecker(CEditDoc& document);
+
 	//セーブ時チェック
 	ECallbackResult OnCheckSave(SSaveInfo* pSaveInfo) override;
 	void OnFinalSave(ESaveResult eSaveResult) override;

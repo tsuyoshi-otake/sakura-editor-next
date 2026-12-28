@@ -11,6 +11,7 @@
 #include "workbench/output/OutputServiceTypes.h"
 #include "workbench/problems/MarkerService.h"
 
+#include <iterator>
 #include <sakura/uri/UriIdentity.h>
 
 #include <algorithm>
@@ -54,10 +55,11 @@ namespace {
 
 [[nodiscard]] bool ProblemsPanelEntryLess(const ProblemsPanelEntry& left, const ProblemsPanelEntry& right) noexcept
 {
-	return std::tie(left.resourceUri, left.range.startLine, left.range.startColumn, left.range.endLine,
-		left.range.endColumn, left.severity, left.message, left.source) <
-		std::tie(right.resourceUri, right.range.startLine, right.range.startColumn, right.range.endLine,
-			right.range.endColumn, right.severity, right.message, right.source);
+	const auto key = [](const ProblemsPanelEntry& entry) {
+		return std::tuple{ std::wstring_view(entry.ResourceUri()), entry.Range().Coordinates(), entry.Severity(),
+			std::wstring_view(entry.Message()), std::wstring_view(entry.Source()) };
+	};
+	return key(left) < key(right);
 }
 
 // ---------------------------------------------------------------------------
@@ -78,9 +80,9 @@ namespace {
 
 //! VS Code's ResourceMarkers.name / description inputs.
 struct ProblemsResourceLabel {
-	std::wstring path;
-	std::wstring name;
-	std::wstring description;
+	const std::wstring path;
+	const std::wstring name;
+	const std::wstring description;
 };
 
 //! Computes the file icon's label inputs from a canonical resource URI, the way
@@ -90,19 +92,18 @@ struct ProblemsResourceLabel {
 {
 	std::wstring path;
 	const auto parsed = platform::uri::Uri::Parse(resourceUri);
-	if (parsed.value && parsed.value->Scheme() == L"file") {
-		if (const auto windows = parsed.value->ToWindowsPath(); windows.value) {
-			path = *windows.value;
+	if (parsed.Value() && parsed.Value()->Scheme() == L"file") {
+		if (const auto windows = parsed.Value()->ToWindowsPath(); windows.Value()) {
+			path = *windows.Value();
 		}
 	}
-	if (path.empty()) path = parsed.value ? parsed.value->Path() : std::wstring(resourceUri);
+	if (path.empty()) path = parsed.Value() ? parsed.Value()->Path() : std::wstring(resourceUri);
 
-	ProblemsResourceLabel label{ .path = path };
-	const auto separator = parsed.value && parsed.value->Scheme() == L"vscode-remote"
+	const auto separator = parsed.Value() && parsed.Value()->Scheme() == L"vscode-remote"
 		? path.find_last_of(L'/') : path.find_last_of(L"/\\");
-	label.name = separator == std::wstring::npos ? path : path.substr(separator + 1);
-	label.description = separator == std::wstring::npos ? std::wstring{} : path.substr(0, separator);
-	return label;
+	auto name = separator == std::wstring::npos ? path : path.substr(separator + 1);
+	auto description = separator == std::wstring::npos ? std::wstring{} : path.substr(0, separator);
+	return { std::move(path), std::move(name), std::move(description) };
 }
 
 [[nodiscard]] std::vector<std::wstring> SplitMarkerLines(std::wstring_view message)
@@ -204,31 +205,29 @@ struct ProblemsResourceLabel {
 
 [[nodiscard]] bool MarkerLess(const ProblemsPanelEntry& left, const ProblemsPanelEntry& right) noexcept
 {
-	const int leftRank = SeverityRank(left.severity), rightRank = SeverityRank(right.severity);
+	const int leftRank = SeverityRank(left.Severity()), rightRank = SeverityRank(right.Severity());
 	if (leftRank != rightRank) return leftRank < rightRank;
-	const int resource = CompareResourceText(left.resourceUri, right.resourceUri);
+	const int resource = CompareResourceText(left.ResourceUri(), right.ResourceUri());
 	if (resource != 0) return resource < 0;
-	return std::tie(left.range.startLine, left.range.startColumn, left.range.endLine, left.range.endColumn)
-		< std::tie(right.range.startLine, right.range.startColumn, right.range.endLine, right.range.endColumn);
+	return left.Range().Coordinates() < right.Range().Coordinates();
 }
 
 //! IMarkerData.makeKey shape: source;code;severity;start;end;message.
 [[nodiscard]] std::wstring MarkerDedupKey(const ProblemsPanelEntry& entry)
 {
 	std::wstring key;
-	key.reserve(entry.message.size() + 64);
-	key += entry.source;
+	key.reserve(entry.Message().size() + 64);
+	key += entry.Source();
 	key += L';';
-	key += entry.code;
+	key += entry.Code();
 	key += L';';
-	key += std::to_wstring(static_cast<unsigned>(entry.severity));
+	key += std::to_wstring(static_cast<unsigned>(entry.Severity()));
 	key += L';';
-	for (const auto value : { entry.range.startLine, entry.range.startColumn,
-		entry.range.endLine, entry.range.endColumn }) {
+	for (const auto value : entry.Range().Coordinates()) {
 		key += std::to_wstring(value);
 		key += L',';
 	}
-	key += entry.message;
+	key += entry.Message();
 	return key;
 }
 
@@ -237,9 +236,9 @@ struct ProblemsResourceLabel {
 {
 	const auto parsedLeft = platform::uri::Uri::Parse(left);
 	const auto parsedRight = platform::uri::Uri::Parse(right);
-	if (parsedLeft.value && parsedRight.value) {
-		return problems::MarkerService::ResourceKey(*parsedLeft.value)
-			== problems::MarkerService::ResourceKey(*parsedRight.value);
+	if (parsedLeft.Value() && parsedRight.Value()) {
+		return problems::MarkerService::ResourceKey(*parsedLeft.Value())
+			== problems::MarkerService::ResourceKey(*parsedRight.Value());
 	}
 	return left == right;
 }
@@ -250,7 +249,7 @@ struct ProblemsResourceLabel {
 	return separator == std::wstring_view::npos ? path : path.substr(separator + 1);
 }
 
-[[nodiscard]] void AppendJsonString(std::wstring& out, const std::wstring_view value)
+void AppendJsonString(std::wstring& out, const std::wstring_view value)
 {
 	out += L'"';
 	for (const wchar_t character : value) {
@@ -294,7 +293,7 @@ struct ProblemsResourceLabel {
 [[nodiscard]] std::wstring JsonUriPath(const std::wstring_view resourceUri)
 {
 	const auto parsed = platform::uri::Uri::Parse(resourceUri);
-	return parsed.value ? parsed.value->Path() : std::wstring(resourceUri);
+	return parsed.Value() ? parsed.Value()->Path() : std::wstring(resourceUri);
 }
 
 void AppendMarkerJson(std::wstring& out, const ProblemsPanelEntry& entry, const unsigned depth)
@@ -312,25 +311,25 @@ void AppendMarkerJson(std::wstring& out, const ProblemsPanelEntry& entry, const 
 		out += L',';
 	};
 	// Upstream emits `...this.marker` then overrides `resource` with the URI path.
-	field(L"resource", JsonUriPath(entry.resourceUri), true);
-	if (!entry.owner.empty()) field(L"owner", entry.owner, true);
-	if (!entry.code.empty()) field(L"code", entry.code, true);
-	field(L"severity", std::to_wstring(JsonSeverity(entry.severity)), false);
-	field(L"message", entry.message, true);
-	if (!entry.source.empty()) field(L"source", entry.source, true);
-	field(L"startLineNumber", std::to_wstring(static_cast<std::uint64_t>(entry.range.startLine) + 1), false);
-	field(L"startColumn", std::to_wstring(static_cast<std::uint64_t>(entry.range.startColumn) + 1), false);
-	field(L"endLineNumber", std::to_wstring(static_cast<std::uint64_t>(entry.range.endLine) + 1), false);
-	field(L"endColumn", std::to_wstring(static_cast<std::uint64_t>(entry.range.endColumn) + 1), false);
+	field(L"resource", JsonUriPath(entry.ResourceUri()), true);
+	if (!entry.Owner().empty()) field(L"owner", entry.Owner(), true);
+	if (!entry.Code().empty()) field(L"code", entry.Code(), true);
+	field(L"severity", std::to_wstring(JsonSeverity(entry.Severity())), false);
+	field(L"message", entry.Message(), true);
+	if (!entry.Source().empty()) field(L"source", entry.Source(), true);
+	field(L"startLineNumber", std::to_wstring(static_cast<std::uint64_t>(entry.Range().StartLine()) + 1), false);
+	field(L"startColumn", std::to_wstring(static_cast<std::uint64_t>(entry.Range().StartColumn()) + 1), false);
+	field(L"endLineNumber", std::to_wstring(static_cast<std::uint64_t>(entry.Range().EndLine()) + 1), false);
+	field(L"endColumn", std::to_wstring(static_cast<std::uint64_t>(entry.Range().EndColumn()) + 1), false);
 	// `field` always appends a trailing comma; remove it before an optional array tail.
 	out.pop_back();
-	if (!entry.relatedInformation.empty()) {
+	if (!entry.RelatedInformation().empty()) {
 		out += L',';
 		out += L'\n';
 		out += JsonIndent(depth + 1);
 		out += L"\"relatedInformation\": [";
-		for (std::size_t index = 0; index < entry.relatedInformation.size(); ++index) {
-			const auto& related = entry.relatedInformation[index];
+		for (std::size_t index = 0; index < entry.RelatedInformation().size(); ++index) {
+			const auto& related = entry.RelatedInformation()[index];
 			out += index == 0 ? L'\n' : L',';
 			if (index != 0) out += L'\n';
 			out += JsonIndent(depth + 2);
@@ -338,28 +337,28 @@ void AppendMarkerJson(std::wstring& out, const ProblemsPanelEntry& entry, const 
 			out += L'\n';
 			out += JsonIndent(depth + 3);
 			out += L"\"resource\": ";
-			AppendJsonString(out, JsonUriPath(related.resourceUri));
+			AppendJsonString(out, JsonUriPath(related.ResourceUri()));
 			out += L',';
 			out += L'\n';
 			out += JsonIndent(depth + 3);
 			out += L"\"message\": ";
-			AppendJsonString(out, related.message);
+			AppendJsonString(out, related.Message());
 			out += L',';
 			out += L'\n';
 			out += JsonIndent(depth + 3);
-			out += L"\"startLineNumber\": " + std::to_wstring(static_cast<std::uint64_t>(related.range.startLine) + 1);
+			out += L"\"startLineNumber\": " + std::to_wstring(static_cast<std::uint64_t>(related.Range().StartLine()) + 1);
 			out += L',';
 			out += L'\n';
 			out += JsonIndent(depth + 3);
-			out += L"\"startColumn\": " + std::to_wstring(static_cast<std::uint64_t>(related.range.startColumn) + 1);
+			out += L"\"startColumn\": " + std::to_wstring(static_cast<std::uint64_t>(related.Range().StartColumn()) + 1);
 			out += L',';
 			out += L'\n';
 			out += JsonIndent(depth + 3);
-			out += L"\"endLineNumber\": " + std::to_wstring(static_cast<std::uint64_t>(related.range.endLine) + 1);
+			out += L"\"endLineNumber\": " + std::to_wstring(static_cast<std::uint64_t>(related.Range().EndLine()) + 1);
 			out += L',';
 			out += L'\n';
 			out += JsonIndent(depth + 3);
-			out += L"\"endColumn\": " + std::to_wstring(static_cast<std::uint64_t>(related.range.endColumn) + 1);
+			out += L"\"endColumn\": " + std::to_wstring(static_cast<std::uint64_t>(related.Range().EndColumn()) + 1);
 			out += L'\n';
 			out += JsonIndent(depth + 2);
 			out += L'}';
@@ -382,42 +381,84 @@ void AppendMarkerJson(std::wstring& out, const ProblemsPanelEntry& entry, const 
 
 } // namespace
 
+bool ProblemsPanelEntry::SameContent(const ProblemsPanelEntry& other) const noexcept
+{
+	return m_resourceUri == other.m_resourceUri && m_range.Coordinates() == other.m_range.Coordinates()
+		&& m_severity == other.m_severity && m_message == other.m_message && m_source == other.m_source
+		&& m_code == other.m_code && m_owner == other.m_owner
+		&& std::ranges::equal(m_related, other.m_related,
+			[](const auto& left, const auto& right) { return left.SameContent(right); });
+}
+
+bool ProblemsPanelSnapshot::SameProjection(const ProblemsPanelSnapshot& other) const noexcept
+{
+	return m_revision == other.m_revision && m_stopped == other.m_stopped
+		&& std::ranges::equal(m_entries, other.m_entries,
+			[](const auto& left, const auto& right) { return left.SameContent(right); });
+}
+
+void ProblemsPanelEntry::FilterRelated(std::wstring_view text, bool negate, bool parentVisible)
+{
+	if (text.empty() || parentVisible) return;
+	std::erase_if(m_related, [&](const auto& item) {
+		const bool matched = ProblemsViewMatchesFuzzy(text, Basename(item.ResourceUri()))
+			|| ProblemsViewMatchesFuzzy(text, item.Message());
+		return negate ? matched : !matched;
+	});
+}
+
+ProblemsViewMarker::ProblemsViewMarker(const ProblemsPanelEntry& projected)
+	: entry(projected), lines(SplitMarkerLines(projected.Message())) {}
+
+ProblemsViewResource::ProblemsViewResource(std::wstring uri)
+	: resourceUri(std::move(uri))
+{
+	const auto label = ProblemsResourceLabelFor(resourceUri);
+	path = label.path;
+	name = label.name;
+	description = label.description;
+}
+
+void ProblemsViewTree::Count(EProblemsPanelSeverity severity) noexcept
+{
+	switch (severity) {
+	case EProblemsPanelSeverity::Error: ++errors; break;
+	case EProblemsPanelSeverity::Warning: ++warnings; break;
+	case EProblemsPanelSeverity::Information: ++infos; break;
+	default: return;
+	}
+	++totalMarkers;
+}
+
 ProblemsPanelSnapshot ProjectProblemsPanel(const problems::ProblemsSnapshot& snapshot)
 {
-	ProblemsPanelSnapshot result{ .revision = snapshot.revision, .stopped = snapshot.stopped };
-	for (const auto& resource : snapshot.resources) {
-		const auto resourceUri = resource.resource.ToString();
-		const auto owner = Utf8ToWide(resource.collection.id);
-		for (const auto& marker : resource.markers) {
-			ProblemsPanelEntry entry{
-				.resourceUri = resourceUri,
-				.range = { marker.range.startLine, marker.range.startColumn, marker.range.endLine, marker.range.endColumn },
-				.severity = ProjectSeverity(marker.severity),
-				.message = Utf8ToWide(marker.message),
-				.source = marker.source ? Utf8ToWide(*marker.source) : std::wstring{},
-				.code = marker.code ? Utf8ToWide(*marker.code) : std::wstring{},
-				.owner = owner,
-			};
-			entry.relatedInformation.reserve(marker.relatedInformation.size());
-			for (const auto& related : marker.relatedInformation) {
-				entry.relatedInformation.push_back({
-					.resourceUri = related.resource.ToString(),
-					.range = { related.range.startLine, related.range.startColumn,
-						related.range.endLine, related.range.endColumn },
-					.message = Utf8ToWide(related.message),
+	std::vector<ProblemsPanelEntry> entries;
+	for (const auto& resource : snapshot.Resources()) {
+		const auto resourceUri = resource.Resource().ToString();
+		const auto owner = Utf8ToWide(resource.Collection().Id());
+		for (const auto& marker : resource.Markers()) {
+			std::vector<ProblemsPanelRelatedInformation> references;
+			references.reserve(marker.RelatedInformation().size());
+			std::ranges::transform(marker.RelatedInformation(), std::back_inserter(references),
+				[](const auto& related) {
+					const auto& range = related.Range();
+					return ProblemsPanelRelatedInformation{ related.Resource().ToString(), ProblemsPanelRange{
+						range.startLine, range.startColumn, range.endLine, range.endColumn }, Utf8ToWide(related.Message()) };
 				});
-			}
-			result.entries.push_back(std::move(entry));
+			entries.emplace_back(resourceUri, ProblemsPanelRange{ marker.Range().startLine, marker.Range().startColumn,
+				marker.Range().endLine, marker.Range().endColumn }, ProjectSeverity(marker.Severity()), Utf8ToWide(marker.Message()),
+				marker.Source() ? Utf8ToWide(*marker.Source()) : std::wstring{},
+				marker.Code() ? Utf8ToWide(*marker.Code()) : std::wstring{}, owner, std::move(references));
 		}
 	}
 
-	std::sort(result.entries.begin(), result.entries.end(), ProblemsPanelEntryLess);
-	return result;
+	std::sort(entries.begin(), entries.end(), ProblemsPanelEntryLess);
+	return { snapshot.Revision(), snapshot.Stopped(), std::move(entries) };
 }
 
 ProblemsViewFilterOptions ParseProblemsViewFilterText(std::wstring_view filterText)
 {
-	ProblemsViewFilterOptions options;
+	std::vector<std::wstring> includePatterns, excludePatterns, includeSources, excludeSources;
 	std::wstring filter = TrimCopy(filterText);
 
 	// Upstream SOURCE_FILTER_REGEX: /(!)?@source:("[^"]*"|[^\s,]+)(\s*)/i
@@ -450,14 +491,14 @@ ProblemsViewFilterOptions ParseProblemsViewFilterText(std::wstring_view filterTe
 			source = filter.substr(begin, end - begin);
 		}
 		while (end < filter.size() && (filter[end] == L' ' || filter[end] == L'\t')) ++end;
-		(negate ? options.excludeSources : options.includeSources).push_back(LowerCopy(source));
+		(negate ? excludeSources : includeSources).push_back(LowerCopy(source));
 		index = end;
 	}
 	remainder += filter.substr(index);
 	filter = TrimCopy(remainder);
 
-	options.negate = !filter.empty() && filter.front() == L'!';
-	options.text = options.negate ? TrimCopy(std::wstring_view{ filter }.substr(1)) : filter;
+	const bool negated = !filter.empty() && filter.front() == L'!';
+	auto text = negated ? TrimCopy(std::wstring_view{ filter }.substr(1)) : filter;
 
 	if (!filter.empty()) {
 		for (std::size_t position = 0; position <= filter.size();) {
@@ -467,16 +508,17 @@ ProblemsViewFilterOptions ParseProblemsViewFilterText(std::wstring_view filterTe
 			if (!piece.empty()) {
 				if (piece.front() == L'!') {
 					piece.erase(piece.begin());
-					if (!piece.empty()) options.excludePatterns.push_back(std::move(piece));
+					if (!piece.empty()) excludePatterns.push_back(std::move(piece));
 				} else {
-					options.includePatterns.push_back(std::move(piece));
+					includePatterns.push_back(std::move(piece));
 				}
 			}
 			if (comma == std::wstring::npos) break;
 			position = comma + 1;
 		}
 	}
-	return options;
+	return { std::move(text), negated, std::move(includePatterns), std::move(excludePatterns),
+		std::move(includeSources), std::move(excludeSources) };
 }
 
 bool ProblemsViewMatchesFuzzy(const std::wstring_view query, const std::wstring_view candidate) noexcept
@@ -521,38 +563,29 @@ bool ProblemsViewGlobMatches(std::wstring_view pattern, const std::wstring_view 
 ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot& snapshot,
 	const ProblemsViewFilterState& state, const std::optional<std::wstring>& activeResourceUri)
 {
-	const auto options = ParseProblemsViewFilterText(state.text);
-	ProblemsViewTree result{ .revision = snapshot.revision, .stopped = snapshot.stopped };
+	const auto options = ParseProblemsViewFilterText(state.Text());
+	ProblemsViewTree result;
+	result.revision = snapshot.Revision();
+	result.stopped = snapshot.Stopped();
 
 	// VS Code reads only Error/Warning/Info severities into the model; dedupe the
 	// task-matcher/language-server double-report shape upstream removes (#244424).
 	std::map<std::wstring, std::size_t> resourceIndex;
 	std::set<std::wstring> dedup;
-	for (const auto& entry : snapshot.entries) {
-		const bool counted = entry.severity == EProblemsPanelSeverity::Error
-			|| entry.severity == EProblemsPanelSeverity::Warning
-			|| entry.severity == EProblemsPanelSeverity::Information;
+	for (const auto& entry : snapshot.Entries()) {
+		const bool counted = entry.Severity() == EProblemsPanelSeverity::Error
+			|| entry.Severity() == EProblemsPanelSeverity::Warning
+			|| entry.Severity() == EProblemsPanelSeverity::Information;
 		if (!counted) continue;
-		const auto key = entry.resourceUri + L'\n' + MarkerDedupKey(entry);
+		const auto key = entry.ResourceUri() + L'\n' + MarkerDedupKey(entry);
 		if (!dedup.insert(key).second) continue;
-		++result.totalMarkers;
-		switch (entry.severity) {
-		case EProblemsPanelSeverity::Error: ++result.errors; break;
-		case EProblemsPanelSeverity::Warning: ++result.warnings; break;
-		case EProblemsPanelSeverity::Information: ++result.infos; break;
-		default: break;
+		result.Count(entry.Severity());
+		if (state.ActiveFileOnly()) {
+			if (!activeResourceUri || !SameProblemsResource(entry.ResourceUri(), *activeResourceUri)) continue;
 		}
-		if (state.activeFileOnly) {
-			if (!activeResourceUri || !SameProblemsResource(entry.resourceUri, *activeResourceUri)) continue;
-		}
-		const auto [found, inserted] = resourceIndex.try_emplace(entry.resourceUri, result.resources.size());
-		if (inserted) {
-			const auto label = ProblemsResourceLabelFor(entry.resourceUri);
-			result.resources.push_back({ .resourceUri = entry.resourceUri, .path = label.path,
-				.name = label.name, .description = label.description });
-		}
-		auto& markers = result.resources[found->second].markers;
-		markers.push_back({ .entry = entry, .lines = SplitMarkerLines(entry.message) });
+		const auto [found, inserted] = resourceIndex.try_emplace(entry.ResourceUri(), result.resources.size());
+		if (inserted) result.resources.emplace_back(entry.ResourceUri());
+		result.resources[found->second].markers.emplace_back(entry);
 	}
 	for (auto& resource : result.resources) {
 		std::stable_sort(resource.markers.begin(), resource.markers.end(),
@@ -562,8 +595,8 @@ ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot& snapshot,
 	}
 	std::stable_sort(result.resources.begin(), result.resources.end(),
 		[](const ProblemsViewResource& left, const ProblemsViewResource& right) {
-			const int leftRank = left.markers.empty() ? 3 : SeverityRank(left.markers.front().entry.severity);
-			const int rightRank = right.markers.empty() ? 3 : SeverityRank(right.markers.front().entry.severity);
+			const int leftRank = left.markers.empty() ? 3 : SeverityRank(left.markers.front().entry.Severity());
+			const int rightRank = right.markers.empty() ? 3 : SeverityRank(right.markers.front().entry.Severity());
 			if (leftRank != rightRank) return leftRank < rightRank;
 			const int path = CompareResourceText(left.path, right.path);
 			if (path != 0) return path < 0;
@@ -575,30 +608,23 @@ ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot& snapshot,
 	std::vector<ProblemsViewResource> visible;
 	visible.reserve(result.resources.size());
 	for (auto& resource : result.resources) {
-		bool excluded = false;
-		for (const auto& pattern : options.excludePatterns) {
-			if (ProblemsViewGlobMatches(pattern, resource.path)) { excluded = true; break; }
-		}
-		if (excluded) continue;
-		bool resourceMatched = false;
-		for (const auto& pattern : options.includePatterns) {
-			if (ProblemsViewGlobMatches(pattern, resource.path)) { resourceMatched = true; break; }
-		}
-		if (!resourceMatched && !options.text.empty() && !options.negate
-			&& ProblemsViewMatchesFuzzy(options.text, resource.name)) {
-			resourceMatched = true;
-		}
+		const auto matchesPath = [&](const auto& pattern) {
+			return ProblemsViewGlobMatches(pattern, resource.path);
+		};
+		if (std::ranges::any_of(options.excludePatterns, matchesPath)) continue;
+		const bool resourceMatched = std::ranges::any_of(options.includePatterns, matchesPath)
+			|| (!options.text.empty() && !options.negate && ProblemsViewMatchesFuzzy(options.text, resource.name));
 		// parentVisibility: resourceMatched means the resource is visible regardless
 		// of children (TreeVisibility.Visible); otherwise Recurse.
 		const bool parentVisible = resourceMatched;
 		std::vector<ProblemsViewMarker> kept;
 		for (auto& marker : resource.markers) {
-			const auto severity = marker.entry.severity;
-			const bool severityShown = (severity == EProblemsPanelSeverity::Error && state.showErrors)
-				|| (severity == EProblemsPanelSeverity::Warning && state.showWarnings)
-				|| (severity == EProblemsPanelSeverity::Information && state.showInfos);
+			const auto severity = marker.entry.Severity();
+			const bool severityShown = (severity == EProblemsPanelSeverity::Error && state.ShowErrors())
+				|| (severity == EProblemsPanelSeverity::Warning && state.ShowWarnings())
+				|| (severity == EProblemsPanelSeverity::Information && state.ShowInfos());
 			if (!severityShown) continue;
-			const auto source = LowerCopy(marker.entry.source);
+			const auto source = LowerCopy(marker.entry.Source());
 			if (!options.includeSources.empty() || !options.excludeSources.empty()) {
 				if (!source.empty() && std::ranges::find(options.excludeSources, source) != options.excludeSources.end()) continue;
 				if (!options.includeSources.empty()
@@ -607,13 +633,11 @@ ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot& snapshot,
 			if (options.text.empty()) {
 				kept.push_back(std::move(marker));
 			} else {
-				bool matched = ProblemsViewMatchesFuzzy(options.text, marker.entry.source)
-					|| ProblemsViewMatchesFuzzy(options.text, marker.entry.code);
-				if (!matched) {
-					for (const auto& line : marker.lines) {
-						if (ProblemsViewMatchesFuzzy(options.text, line)) { matched = true; break; }
-					}
-				}
+				const bool matched = ProblemsViewMatchesFuzzy(options.text, marker.entry.Source())
+					|| ProblemsViewMatchesFuzzy(options.text, marker.entry.Code())
+					|| std::ranges::any_of(marker.lines, [&](const auto& line) {
+						return ProblemsViewMatchesFuzzy(options.text, line);
+					});
 				if (matched && !options.negate) {
 					kept.push_back(std::move(marker));
 				} else if (matched && options.negate && parentVisible) {
@@ -628,16 +652,7 @@ ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot& snapshot,
 		for (auto& marker : kept) {
 			// Related information keeps its own fuzzy pass; a marker row is still
 			// shown when it has no visible related rows.
-			if (!options.text.empty()) {
-				auto& related = marker.entry.relatedInformation;
-				const bool negate = options.negate;
-				related.erase(std::remove_if(related.begin(), related.end(), [&](const auto& item) {
-					const bool matched = ProblemsViewMatchesFuzzy(options.text, Basename(item.resourceUri))
-						|| ProblemsViewMatchesFuzzy(options.text, item.message);
-					if (negate) return matched && !parentVisible;
-					return !matched && !parentVisible;
-				}), related.end());
-			}
+			marker.entry.FilterRelated(options.text, options.negate, parentVisible);
 		}
 		if (parentVisible || !kept.empty()) {
 			resource.markers = std::move(kept);
@@ -650,10 +665,10 @@ ProblemsViewTree ProjectProblemsViewTree(const ProblemsPanelSnapshot& snapshot,
 	}
 
 	if (result.visibleMarkers == 0) {
-		if (state.activeFileOnly) {
+		if (state.ActiveFileOnly()) {
 			const bool activeHasMarkers = activeResourceUri
-				&& std::ranges::any_of(snapshot.entries, [&](const auto& entry) {
-					return SameProblemsResource(entry.resourceUri, *activeResourceUri);
+				&& std::ranges::any_of(snapshot.Entries(), [&](const auto& entry) {
+					return SameProblemsResource(entry.ResourceUri(), *activeResourceUri);
 				});
 			result.emptyState = activeHasMarkers ? EProblemsViewEmptyState::Filtered
 				: EProblemsViewEmptyState::ActiveFile;
@@ -686,29 +701,32 @@ std::wstring BuildProblemsViewCopyText(const std::vector<const ProblemsPanelEntr
 	return result;
 }
 
+const OutputPanelChannel* OutputPanelSnapshot::Find(std::string_view id) const noexcept
+{
+	const auto found = std::ranges::find(m_channels, id, &OutputPanelChannel::channelId);
+	return found == m_channels.end() ? nullptr : &*found;
+}
+
 OutputPanelSnapshot ProjectOutputPanel(const output::OutputServiceSnapshot& snapshot)
 {
-	OutputPanelSnapshot result{
-		.revision = snapshot.revision,
-		.stopped = snapshot.stopped,
-		.activeChannelId = snapshot.activeChannelId,
-	};
-	result.channels.reserve(snapshot.channels.size());
-	for (const auto& channel : snapshot.channels) {
-		result.channels.push_back({
-			.channelId = channel.channelId,
-			.label = Utf8ToWide(channel.label),
-			.projectedText = Utf8ToWide(channel.projectedText),
-			.kind = channel.kind,
-			.ownerId = channel.owner.ownerId,
-			.visible = channel.visible,
-			.lastShowPreservedFocus = channel.lastShowPreservedFocus,
-		});
-	}
-	std::sort(result.channels.begin(), result.channels.end(), [](const OutputPanelChannel& left, const OutputPanelChannel& right) {
-		return left.channelId < right.channelId;
+	// Sort references before UTF-16 conversion. Moving a published channel
+	// must never duplicate a potentially megabyte-sized converted buffer.
+	std::vector<const output::OutputChannelSnapshot*> ordered;
+	ordered.reserve(snapshot.Channels().size());
+	std::ranges::transform(snapshot.Channels(), std::back_inserter(ordered),
+		[](const auto& channel) { return &channel; });
+	std::sort(ordered.begin(), ordered.end(), [](const auto* left, const auto* right) {
+		return left->channelId < right->channelId;
 	});
-	return result;
+	std::vector<OutputPanelChannel> channels;
+	channels.reserve(ordered.size());
+	// Construct immutable strings in their final slots. A temporary channel
+	// would copy both converted buffers even when pushed as an rvalue.
+	std::ranges::for_each(ordered, [&](const auto* channel) {
+		channels.emplace_back(channel->channelId, Utf8ToWide(channel->label), Utf8ToWide(channel->projectedText),
+			channel->kind, channel->owner.Id(), channel->visible, channel->lastShowPreservedFocus);
+	});
+	return { snapshot.Revision(), snapshot.Stopped(), snapshot.ActiveChannelId(), std::move(channels) };
 }
 
 namespace {
@@ -762,7 +780,7 @@ namespace {
 
 OutputViewFilterOptions ParseOutputViewFilterText(const std::wstring_view filterText)
 {
-	OutputViewFilterOptions options;
+	std::vector<std::wstring> includePatterns, excludePatterns;
 	for (auto& piece : SplitOutputFilterGlobAware(filterText)) {
 		auto pattern = TrimOutputFilterPiece(std::move(piece));
 		if (pattern.empty()) continue;
@@ -774,16 +792,18 @@ OutputViewFilterOptions ParseOutputViewFilterText(const std::wstring_view filter
 			pattern = pattern.substr(1, pattern.size() - 2);
 		}
 		if (pattern.empty()) continue;
-		(exclude ? options.excludePatterns : options.includePatterns)
+		(exclude ? excludePatterns : includePatterns)
 			.push_back(std::move(pattern));
 	}
-	return options;
+	return { std::move(includePatterns), std::move(excludePatterns) };
 }
 
 OutputViewFilteredText ApplyOutputViewFilter(
 	const std::wstring_view projectedText, const OutputViewFilterOptions& options)
 {
-	OutputViewFilteredText result;
+	std::wstring text;
+	std::vector<OutputViewTextRange> matchRanges;
+	std::uint32_t hiddenLineCount = 0;
 	const auto matches = [](std::wstring_view line, std::wstring_view pattern) {
 		return !pattern.empty() && line.find(pattern) != std::wstring_view::npos;
 	};
@@ -803,23 +823,24 @@ OutputViewFilteredText ApplyOutputViewFilter(
 			|| std::any_of(options.includePatterns.begin(), options.includePatterns.end(),
 				[&](const std::wstring& pattern) { return matches(line, pattern); });
 		if (excluded || !included) {
-			++result.hiddenLineCount;
+			++hiddenLineCount;
 			continue;
 		}
-		if (!result.text.empty()) result.text += L"\r\n";
-		const std::uint32_t lineOffset = static_cast<std::uint32_t>(result.text.size());
-		result.text += line;
+		if (!text.empty()) text += L"\r\n";
+		const std::uint32_t lineOffset = static_cast<std::uint32_t>(text.size());
+		text += line;
 		for (const auto& pattern : options.includePatterns) {
+			if (pattern.empty()) continue;
 			for (std::size_t position = line.find(pattern); position != std::wstring_view::npos;
 				position = line.find(pattern, position + pattern.size())) {
-				result.matchRanges.push_back({
+				matchRanges.push_back({
 					lineOffset + static_cast<std::uint32_t>(position),
 					static_cast<std::uint32_t>(pattern.size()) });
 			}
 		}
 		if (newline == std::wstring_view::npos) break;
 	}
-	return result;
+	return { std::move(text), std::move(matchRanges), hiddenLineCount };
 }
 
 OutputViewChannelGroups GroupOutputViewChannels(const std::vector<OutputPanelChannel>& channels)
@@ -835,17 +856,17 @@ OutputViewChannelGroups GroupOutputViewChannels(const std::vector<OutputPanelCha
 		const int order = CompareOutputChannelLabels(channels[left], channels[right]);
 		return order != 0 ? order < 0 : left < right;
 	};
-	OutputViewChannelGroups groups;
+	std::vector<std::size_t> extensionChannels, coreChannels;
 	for (std::size_t index = 0; index < channels.size(); ++index) {
 		if (channels[index].ownerId.starts_with("core.")) {
-			groups.coreChannels.push_back(index);
+			coreChannels.push_back(index);
 		} else {
-			groups.extensionChannels.push_back(index);
+			extensionChannels.push_back(index);
 		}
 	}
-	std::sort(groups.extensionChannels.begin(), groups.extensionChannels.end(), byLabel);
-	std::sort(groups.coreChannels.begin(), groups.coreChannels.end(), byLabel);
-	return groups;
+	std::sort(extensionChannels.begin(), extensionChannels.end(), byLabel);
+	std::sort(coreChannels.begin(), coreChannels.end(), byLabel);
+	return { std::move(extensionChannels), std::move(coreChannels) };
 }
 
 } // namespace workbench::win32

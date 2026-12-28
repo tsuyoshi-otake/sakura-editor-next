@@ -18,22 +18,23 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace remote {
 
 struct RemoteGitStatus : RemoteFileResult {
-	RemoteConnectionOptions options;
-	workbench::scm::GitScmState state;
-	bool truncated = false;
-	bool native = false;
+	RemoteConnectionOptions options{};
+	workbench::scm::GitScmState state{};
+	bool truncated{};
+	bool native{};
 };
 
 struct RemoteGitDiff : RemoteFileResult {
-	std::wstring path;
-	bool staged = false;
-	std::wstring patch;
-	bool native = false;
+	std::wstring path{};
+	bool staged{};
+	std::wstring patch{};
+	bool native{};
 };
 
 //! A read-only Git object. resourceUri uses the actual resolved index or
@@ -76,6 +77,9 @@ enum class RemoteGitAction {
 //! The pull half of a user-approved operation is bound to the displayed
 //! Linux tracking pair and the effective setting shown at confirmation.
 struct RemoteGitPull {
+	RemoteGitPull(std::wstring localBranch, std::wstring trackingBranch, bool useAutoStash)
+		: branch(std::move(localBranch)), upstream(std::move(trackingBranch)), autoStash(useAutoStash) {}
+
 	const std::wstring branch;
 	const std::wstring upstream;
 	const bool autoStash;
@@ -84,19 +88,19 @@ struct RemoteGitPull {
 //! The epoch is captured when the user chooses a command. All paths remain
 //! relative Linux paths. No shell, executable, arbitrary argv or options.
 struct RemoteGitRequest {
-	RemoteGitAction action = RemoteGitAction::Authorize;
+	RemoteGitAction action{ RemoteGitAction::Authorize };
 	std::uint64_t epoch{};
-	std::wstring path; // Stage, Unstage or ApplyPatch.
-	std::wstring text; // Patch, commit/stash message or branch name.
+	std::wstring path{}; // Stage, Unstage or ApplyPatch.
+	std::wstring text{}; // Patch, commit/stash message or branch name.
 	int index{};       // StashApply or StashPop.
 	bool reverse{};    // ApplyPatch on the staged side.
 	const std::optional<RemoteGitPull> pull{};
 };
 
 struct RemoteGitResult : RemoteFileResult {
-	RemoteGitAction action = RemoteGitAction::Authorize;
-	RemoteConnectionOptions scope;
-	std::wstring text; // Display-only output of history/list commands.
+	RemoteGitAction action{ RemoteGitAction::Authorize };
+	RemoteConnectionOptions scope{};
+	std::wstring text{}; // Display-only output of history/list commands.
 };
 
 //! The Linux scan only nominates bounded candidates. Native word parsing
@@ -112,13 +116,23 @@ private:
 	const bool m_sensitive;
 };
 
+//! Shared admission for the native Grep dialog and the Linux provider.
+[[nodiscard]] bool IsValidRemoteSearchQuery(const workbench::search::SearchQuery& query) noexcept;
+
 struct RemoteSearchResults : RemoteFileResult {
 	//! fullPath is a remote URI. Never pass it to the local search/replace engine.
-	workbench::search::SearchResults results;
+	workbench::search::SearchResults results{};
 	//! Parallel to results.files, for an epoch-bound RemoteFiles::Read.
-	std::vector<std::wstring> paths;
-	std::vector<RemoteVersion> versions;
-	std::size_t skipped = 0;
+	std::vector<std::wstring> paths{};
+	std::vector<RemoteVersion> versions{};
+	std::size_t skipped{};
+
+	//! Native hits may be zero-width or cross lines. Only replay them with
+	//! the pattern and decoding policy that created this pinned result.
+	void PinNativePattern(const workbench::search::SearchQuery& query) { m_nativePattern = query.PatternOnly(); }
+	[[nodiscard]] const auto& NativePattern() const noexcept { return m_nativePattern; }
+private:
+	std::optional<workbench::search::SearchQuery> m_nativePattern;
 };
 
 //! Owner-thread API. The session must outlive this consumer. Valid callbacks
@@ -151,6 +165,10 @@ public:
 		std::function<void(RemoteGitResult)> callback);
 	Id GitCommand(RemoteGitRequest request, std::function<void(RemoteGitResult)> callback);
 	//! Single-line literal or native word search, up to 128 UTF-16 units and 256 candidates.
+	//! Linux enumerates version-pinned candidates, never executes a Windows
+	//! expression. A truncated manifest may be searched but cannot authorize edits.
+	using CandidateCallback = std::function<void(RemoteFileResult, std::vector<RemoteEntry>, bool, std::size_t)>;
+	Id SearchCandidates(const workbench::search::SearchQuery& query, CandidateCallback callback);
 	Id Search(workbench::search::SearchQuery query, std::function<void(RemoteSearchResults)> callback);
 	bool Cancel(Id id);
 	void Shutdown() noexcept;

@@ -11,8 +11,10 @@
 */
 
 #include "StdAfx.h"
+#include "platform/process/ChildProcessLaunch.h"
 #include <shellapi.h>
 #include "prop/CPropCommon.h"
+#include "env/DLLSHAREDATA.h"
 #include "CEditApp.h"
 #include "plugin/CJackManager.h"
 #include "uiparts/CMenuDrawer.h"
@@ -44,17 +46,6 @@ static const DWORD p_helpids[] = {	//11700
 	0, 0
 };
 
-/*!
-	@param hwndDlg ダイアログボックスのWindow Handle
-	@param uMsg メッセージ
-	@param wParam パラメータ1
-	@param lParam パラメータ2
-*/
-INT_PTR CALLBACK CPropPlugin::DlgProc_page(
-	HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
-{
-	return DlgProc( reinterpret_cast<pDispatchPage>(&CPropPlugin::DispatchEvent), hwndDlg, uMsg, wParam, lParam );
-}
 
 /*! Pluginページのメッセージ処理
 	@param hwndDlg ダイアログボックスのWindow Handlw
@@ -62,9 +53,10 @@ INT_PTR CALLBACK CPropPlugin::DlgProc_page(
 	@param wParam パラメータ1
 	@param lParam パラメータ2
 */
-INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM lParam )
+INT_PTR CPropPlugin::DispatchEvent(const Event& event)
 {
-	NMHDR*		pNMHDR;
+	const auto& [hwndDlg, uMsg, wParam, lParam] = event;
+	const auto* pNMHDR = event.Notification();
 	int			idCtrl;
 
 	WORD		wNotifyCode;
@@ -76,19 +68,16 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 		/* ダイアログデータの設定 Plugin */
 		InitDialog( hwndDlg );
 		SetData( hwndDlg );
-		// Modified by KEITA for WIN64 2003.9.6
-		::SetWindowLongPtr( hwndDlg, DWLP_USER, lParam );
 
 		return TRUE;
 	case WM_NOTIFY:
 		idCtrl = (int)wParam;
-		pNMHDR = (NMHDR*)lParam;
 		switch( idCtrl ){
 		case IDC_PLUGINLIST:
 			switch( pNMHDR->code ){
 			case LVN_ITEMCHANGED:
 				{
-					HWND hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
+					auto hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
 					int sel = ListView_GetNextItem( hListView, -1, LVNI_SELECTED );
 					if( sel >= 0 ){
 						CPlugin* plugin = CPluginManager::getInstance()->GetPlugin(sel);
@@ -117,7 +106,8 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				// リストビューへのダブルクリックで「プラグイン設定」を呼び出す
 				if (::IsWindowEnabled(::GetDlgItem( hwndDlg, IDC_PLUGIN_OPTION )))
 				{
-					DispatchEvent( hwndDlg, WM_COMMAND, MAKEWPARAM(IDC_PLUGIN_OPTION, BN_CLICKED), (LPARAM)::GetDlgItem( hwndDlg, IDC_PLUGIN_OPTION ) );
+					DispatchEvent({ hwndDlg, WM_COMMAND, MAKEWPARAM(IDC_PLUGIN_OPTION, BN_CLICKED),
+						cxx::WindowMessage::ToLong(::GetDlgItem(hwndDlg, IDC_PLUGIN_OPTION)) });
 				}
 				break;
 			default:
@@ -134,7 +124,7 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				GetData( hwndDlg );
 				return TRUE;
 			case PSN_SETACTIVE:
-				m_nPageNum = ID_PROPCOM_PAGENUM_PLUGIN;
+				ActivatePage(ID_PROPCOM_PAGENUM_PLUGIN);
 				return TRUE;
 			default:
 				break;
@@ -154,8 +144,8 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 			case IDC_PLUGIN_SearchNew:		// 新規プラグインを追加
 				GetData( hwndDlg );
 				CPluginManager::getInstance()->SearchNewPlugin( m_Common, hwndDlg );
-				if( m_bTrayProc ){
-					LoadPluginTemp(m_Common, *m_pcMenuDrawer);
+				if( m_sheet.m_bTrayProc ){
+					LoadPluginTemp(m_Common, *m_sheet.m_pcMenuDrawer);
 				}
 				SetData_LIST( hwndDlg );	//リストの再構築
 				break;
@@ -167,7 +157,6 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 					wcscpy( szPath, (sTrgDir.empty() ? CPluginManager::getInstance()->GetBaseDir().c_str() : sTrgDir.c_str()));
 					// ファイルオープンダイアログの初期化
 					cDlgOpenFile.Create(
-						G_AppInstance(),
 						hwndDlg,
 						L"*.zip",
 						szPath
@@ -175,8 +164,8 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 					if( cDlgOpenFile.DoModal_GetOpenFileName( szPath ) ){
 						GetData( hwndDlg );
 						CPluginManager::getInstance()->InstZipPlugin( m_Common, hwndDlg, szPath );
-						if( m_bTrayProc ){
-							LoadPluginTemp(m_Common, *m_pcMenuDrawer);
+						if( m_sheet.m_bTrayProc ){
+							LoadPluginTemp(m_Common, *m_sheet.m_pcMenuDrawer);
 						}
 						SetData_LIST( hwndDlg );	//リストの再構築
 					}
@@ -192,7 +181,7 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				break;
 			case IDC_PLUGIN_Remove:			// プラグインを削除
 				{
-					HWND hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
+					auto hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
 					int sel = ListView_GetNextItem( hListView, -1, LVNI_SELECTED );
 					if( sel >= 0 ){
 						
@@ -205,15 +194,13 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				break;
 			case IDC_PLUGIN_OPTION:		// プラグイン設定	// 2010/3/22 Uchi
 				{
-					HWND hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
-					int sel = ListView_GetNextItem( hListView, -1, LVNI_SELECTED );
-					if( sel >= 0 && m_Common.m_sPlugin.m_PluginTable[sel].m_state == PLS_LOADED ){
+					const int sel = ListView_GetNextItem(::GetDlgItem(hwndDlg, IDC_PLUGINLIST), -1, LVNI_SELECTED);
+					if( sel >= 0 && sel < MAX_PLUGIN && m_Common.m_sPlugin.m_PluginTable[sel].m_state == PLS_LOADED ){
 						// 2010.08.21 プラグイン名(フォルダー名)の同一性の確認
-						CPlugin* plugin = CPluginManager::getInstance()->GetPlugin(sel);
-						std::wstring sDirName = plugin->GetFolderName();
-						if( plugin && 0 == wmemicmp(sDirName.c_str(), m_Common.m_sPlugin.m_PluginTable[sel].m_szName ) ){
-							CDlgPluginOption cDlgPluginOption;
-							cDlgPluginOption.DoModal( ::GetModuleHandle(nullptr), hwndDlg, this, sel );
+						const CPlugin* const plugin = CPluginManager::getInstance()->GetPlugin(sel);
+						if( plugin && 0 == wmemicmp(plugin->GetFolderName().c_str(), m_Common.m_sPlugin.m_PluginTable[sel].m_szName ) ){
+							CDlgPluginOption cDlgPluginOption(*this);
+							cDlgPluginOption.EditPluginOptions(::GetModuleHandle(nullptr), hwndDlg, sel);
 						}else{
 							WarningMessage( hwndDlg, LS(STR_PROPCOMPLG_ERR1) );
 						}
@@ -233,7 +220,7 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				break;
 			case IDC_PLUGIN_README:		// ReadMe表示	// 2011/11/2 Uchi
 				{
-					HWND hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
+					auto hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
 					int sel = ListView_GetNextItem( hListView, -1, LVNI_SELECTED );
 					std::wstring sName = m_Common.m_sPlugin.m_PluginTable[sel].m_szName;	// 個別フォルダー名
 					std::wstring sReadMeName = GetReadMeFile(sName);
@@ -248,7 +235,7 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 				break;
 			case IDC_PLUGIN_URL:
 				{
-					HWND hListView = ::GetDlgItem(hwndDlg, IDC_PLUGINLIST);
+					auto hListView = ::GetDlgItem(hwndDlg, IDC_PLUGINLIST);
 					int sel = ListView_GetNextItem(hListView, -1, LVNI_SELECTED);
 					if (sel >= 0){
 						CPlugin* plugin = CPluginManager::getInstance()->GetPlugin(sel);
@@ -281,20 +268,8 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 		break;	/* WM_COMMAND */
 //@@@ 2001.02.04 Start by MIK: Popup Help
 	case WM_HELP:
-		{
-			HELPINFO *p = (HELPINFO *)lParam;
-			MyWinHelp( (HWND)p->hItemHandle, HELP_WM_HELP, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		}
-		return TRUE;
-		/*NOTREACHED*/
-		//break;
-//@@@ 2001.02.04 End
-
-//@@@ 2001.12.22 Start by MIK: Context Menu Help
-	//Context Menu
 	case WM_CONTEXTMENU:
-		MyWinHelp( hwndDlg, HELP_CONTEXTMENU, (ULONG_PTR)(LPVOID)p_helpids );	// 2006.10.10 ryoji MyWinHelpに変更に変更
-		return TRUE;
+		return event.ShowHelp(p_helpids);
 //@@@ 2001.12.22 End
 	default:
 		break;
@@ -307,7 +282,7 @@ INT_PTR CPropPlugin::DispatchEvent( HWND hwndDlg, UINT uMsg, WPARAM wParam, LPAR
 
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
-void CPropPlugin::SetData( HWND hwndDlg )
+void CPropPlugin::SetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	//プラグインを有効にする
 	::CheckDlgButton( hwndDlg, IDC_CHECK_PluginEnable, m_Common.m_sPlugin.m_bEnablePlugin );
@@ -324,7 +299,7 @@ void CPropPlugin::SetData( HWND hwndDlg )
 
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
-void CPropPlugin::SetData_LIST( HWND hwndDlg )
+void CPropPlugin::SetData_LIST( cxx::WindowMessage::Handle hwndDlg )
 {
 	int index;
 	LVITEM sItem;
@@ -336,7 +311,7 @@ void CPropPlugin::SetData_LIST( HWND hwndDlg )
 	::EnableWindow( ::GetDlgItem( hwndDlg, IDC_PLUGIN_URL ), FALSE );
 
 	//プラグインリスト
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
 
 	ListView_DeleteAllItems( hListView );
 
@@ -433,7 +408,7 @@ void CPropPlugin::SetData_LIST( HWND hwndDlg )
 
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
-int CPropPlugin::GetData( HWND hwndDlg )
+int CPropPlugin::GetData( cxx::WindowMessage::Handle hwndDlg )
 {
 	//プラグインを有効にする
 	m_Common.m_sPlugin.m_bEnablePlugin = ::IsDlgButtonChecked( hwndDlg, IDC_CHECK_PluginEnable );
@@ -445,8 +420,8 @@ int CPropPlugin::GetData( HWND hwndDlg )
 }
 
 struct ColumnData_CPropPlugin_Init {
-	int titleId;
-	int width;
+	const int titleId;
+	const int width;
 };
 
 /*!
@@ -454,9 +429,9 @@ struct ColumnData_CPropPlugin_Init {
 
 	@param hwndDlg ダイアログボックスのウィンドウハンドル
 */
-void CPropPlugin::InitDialog( HWND hwndDlg )
+void CPropPlugin::InitDialog( cxx::WindowMessage::Handle hwndDlg )
 {
-	const struct ColumnData_CPropPlugin_Init ColumnList[] = {
+	static constexpr ColumnData_CPropPlugin_Init ColumnList[] = {
 		{ STR_PROPCOMPLG_LIST1, 40 },
 		{ STR_PROPCOMPLG_LIST2, 200 },
 		{ STR_PROPCOMPLG_LIST3, 40 },
@@ -465,7 +440,7 @@ void CPropPlugin::InitDialog( HWND hwndDlg )
 	};
 
 	//	ListViewの初期化
-	HWND hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
+	auto hListView = ::GetDlgItem( hwndDlg, IDC_PLUGINLIST );
 
 	LVCOLUMN sColumn;
 	int pos;
@@ -494,7 +469,7 @@ void CPropPlugin::InitDialog( HWND hwndDlg )
 	@date 2009.12.06 syat 新規作成
 	@date 2010.08.21 Moca プラグイン無効状態でも削除操作などを可能にする
 */
-void CPropPlugin::EnablePluginPropInput(HWND hwndDlg)
+void CPropPlugin::EnablePluginPropInput(cxx::WindowMessage::Handle hwndDlg)
 {
 	if( !::IsDlgButtonChecked( hwndDlg, IDC_CHECK_PluginEnable ) )
 	{
@@ -512,34 +487,17 @@ void CPropPlugin::EnablePluginPropInput(HWND hwndDlg)
 //	Readme ファイルの取得	2011/11/2 Uchi
 std::wstring CPropPlugin::GetReadMeFile(const std::wstring& sName)
 {
-	std::wstring sReadMeName = CPluginManager::getInstance()->GetBaseDir()
-		+ sName + L"\\ReadMe.txt";
-	CFile* fl = new CFile(sReadMeName.c_str());
-	if (!fl->IsFileExist()) {
-		sReadMeName = CPluginManager::getInstance()->GetBaseDir()
-			+ sName + L"\\" + sName + L".txt";
-		delete fl;
-		fl = new CFile(sReadMeName.c_str());
-	}
-	if (!fl->IsFileExist()) {
-		// exeフォルダー配下
-		sReadMeName = CPluginManager::getInstance()->GetExePluginDir()
-			+ sName + L"\\ReadMe.txt";
-		delete fl;
-		fl = new CFile(sReadMeName.c_str());
-		if (!fl->IsFileExist()) {
-			sReadMeName = CPluginManager::getInstance()->GetExePluginDir()
-				+ sName + L"\\" + sName + L".txt";
-			delete fl;
-			fl = new CFile(sReadMeName.c_str());
+	auto* manager = CPluginManager::getInstance();
+	for (const auto& root : { manager->GetBaseDir(), manager->GetExePluginDir() }) {
+		const auto directory = root + sName + L"\\";
+		for (const auto& name : { std::wstring(L"ReadMe.txt"), sName + L".txt" }) {
+			const auto path = directory + name;
+			if (CFile(path.c_str()).IsFileExist()) {
+				return path;
+			}
 		}
 	}
-
-	if (!fl->IsFileExist()) {
-		sReadMeName.clear();
-	}
-	delete fl;
-	return sReadMeName;
+	return {};
 }
 
 /*!
@@ -566,37 +524,24 @@ bool CPropPlugin::BrowseReadMe(const std::wstring& sReadMeName)
 	cCmdLineBuf.AppendF(L" -R -CODE=99");
 
 	// グループID
-	int nGroup = GetDllShareData().m_sNodes.m_nGroupSequences;
-	if( nGroup > 0 ){
+	const int nGroup = m_sheet.m_pShareData->WindowNodes().GroupSequence();
+	if (nGroup > 0 && nGroup < INT_MAX) {
 		cCmdLineBuf.AppendF( L" -GROUP=%d", nGroup+1 );
 	}
 
 	//CreateProcessに渡すSTARTUPINFOを作成
 	STARTUPINFO	sui;
 	::GetStartupInfo(&sui);
+	sui.cb = sizeof(sui);
 	//子プロセスにハンドルを継承させない。親のSTARTUPINFOがSTARTF_USESTDHANDLESを
 	//持っていても引き継がないよう明示的に外す
 	sui.dwFlags &= ~STARTF_USESTDHANDLES;
 
-	PROCESS_INFORMATION	pi;
-	ZeroMemory( &pi, sizeof(pi) );
-
 	WCHAR	szCmdLine[1024];
 	wcscpy_s(szCmdLine, std::size(szCmdLine), cCmdLineBuf.c_str());
-	//リソースリーク対策
-	BOOL bRet = ::CreateProcess( nullptr, szCmdLine, nullptr, nullptr, FALSE,
-		CREATE_NEW_CONSOLE, nullptr, nullptr, &sui, &pi );
-
-	//プロセス作成に成功した場合
-	if ( bRet )
-	{
-		//スレッドハンドルは使わないので閉じておく
-		::CloseHandle( pi.hThread );
-		//プロセスハンドルは使わないので閉じておく
-		::CloseHandle( pi.hProcess );
-	}
-
-	return ( bRet != FALSE );
+	// 子プロセスの終了は待たず、親側のプロセスとスレッドのハンドルだけを閉じる。
+	platform::process::ChildProcessLaunch child;
+	return child.Start(nullptr, szCmdLine, sui, CREATE_NEW_CONSOLE) == ERROR_SUCCESS;
 }
 
 static void LoadPluginTemp(CommonSetting& common, CMenuDrawer& cMenuDrawer)
@@ -606,14 +551,10 @@ static void LoadPluginTemp(CommonSetting& common, CMenuDrawer& cMenuDrawer)
 		CPluginManager::getInstance()->LoadAllPlugin( &common );
 		// ツールバーアイコンの更新
 		const CPlug::Array& plugs = CJackManager::getInstance()->GetPlugs( PP_COMMAND );
-		cMenuDrawer.m_pcIcons->ResetExtend();
-		for( CPlug::ArrayIter it = plugs.cbegin(); it != plugs.cend(); it++ ) {
-			int iBitmap = CMenuDrawer::TOOLBAR_ICON_PLUGCOMMAND_DEFAULT - 1;
-			const CPlug* plug = *it;
-			if( !plug->m_sIcon.empty() ){
-				iBitmap = cMenuDrawer.m_pcIcons->Add( plug->m_cPlugin.GetFilePath( plug->m_sIcon ).c_str() );
-			}
-			cMenuDrawer.AddToolButton( iBitmap, plug->GetFunctionCode() );
+		cMenuDrawer.ResetPluginIcons();
+		for (const auto* plug : plugs) {
+			cMenuDrawer.AddPluginToolButton(plug->GetFunctionCode(), plug->m_sIcon.empty()
+				? nullptr : plug->m_cPlugin.GetFilePath(plug->m_sIcon).c_str());
 		}
 	}
 }

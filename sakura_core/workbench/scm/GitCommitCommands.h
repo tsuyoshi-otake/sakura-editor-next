@@ -33,23 +33,23 @@ namespace workbench::scm {
 struct GitCommitConfiguration final {
 	//! `git.enableSmartCommit`. False upstream: with nothing staged, committing
 	//! asks first instead of silently staging everything.
-	bool enableSmartCommit{ false };
+	const bool enableSmartCommit{ false };
 	//! `git.suggestSmartCommit`. True upstream, and what makes that question appear.
-	bool suggestSmartCommit{ true };
+	const bool suggestSmartCommit{ true };
 	//! `git.smartCommitChanges`. `all` upstream; `tracked` excludes untracked files.
-	bool smartCommitChangesTrackedOnly{ false };
+	const bool smartCommitChangesTrackedOnly{ false };
 	//! `git.untrackedChanges` being other than `mixed`, which forces `add -u`.
-	bool untrackedChangesSeparated{ false };
-	//! `git.enableCommitSigning`. False upstream, which emits `--no-gpg-sign`.
-	bool enableCommitSigning{ false };
+	const bool untrackedChangesSeparated{ false };
+	//! `git.enableCommitSigning`. False leaves the signing option unspecified.
+	const bool enableCommitSigning{ false };
 	//! `git.alwaysSignOff`. False upstream.
-	bool alwaysSignOff{ false };
+	const bool alwaysSignOff{ false };
 	//! `git.verboseCommit`. False upstream, and only meaningful with an editor.
-	bool verboseCommit{ false };
+	const bool verboseCommit{ false };
 	//! `git.requireGitUserConfig`. True upstream, which splices
 	//! `-c user.useConfigOnly=true` so an unconfigured identity fails loudly
 	//! instead of recording a guessed `user@hostname` author.
-	bool requireUserConfig{ true };
+	const bool requireUserConfig{ true };
 	//!
 	//! @brief `git.useEditorAsCommitInput`.
 	//!
@@ -61,20 +61,29 @@ struct GitCommitConfiguration final {
 	//! own `!useEditorAsCommitInput` branch — a real upstream code path, not an
 	//! invented one — where the message comes from the input box or a prompt.
 	//!
-	bool useEditorAsCommitInput{ false };
+	const bool useEditorAsCommitInput{ false };
 	//! `git.allowNoVerifyCommit`. False upstream, which refuses `--no-verify`
 	//! outright rather than quietly skipping the repository's pre-commit hooks.
-	bool allowNoVerifyCommit{ false };
+	const bool allowNoVerifyCommit{ false };
 	//! `git.confirmNoVerifyCommit`. True upstream, and only reachable once the
 	//! setting above has been turned on.
-	bool confirmNoVerifyCommit{ true };
+	const bool confirmNoVerifyCommit{ true };
 	//! `git.promptToSaveFilesBeforeCommit`. `always` upstream; `staged` narrows the
 	//! prompt to documents that are actually staged, `never` suppresses it.
-	bool promptToSaveFilesBeforeCommit{ true };
+	const bool promptToSaveFilesBeforeCommit{ true };
 	//! `git.promptToSaveFilesBeforeCommit === 'staged'`.
-	bool promptToSaveStagedFilesOnly{ false };
+	const bool promptToSaveStagedFilesOnly{ false };
 
-	[[nodiscard]] bool operator==(const GitCommitConfiguration&) const = default;
+	[[nodiscard]] bool operator==(const GitCommitConfiguration& other) const
+	{
+		return enableSmartCommit == other.enableSmartCommit && suggestSmartCommit == other.suggestSmartCommit
+			&& smartCommitChangesTrackedOnly == other.smartCommitChangesTrackedOnly && untrackedChangesSeparated == other.untrackedChangesSeparated
+			&& enableCommitSigning == other.enableCommitSigning && alwaysSignOff == other.alwaysSignOff
+			&& verboseCommit == other.verboseCommit && requireUserConfig == other.requireUserConfig
+			&& useEditorAsCommitInput == other.useEditorAsCommitInput && allowNoVerifyCommit == other.allowNoVerifyCommit
+			&& confirmNoVerifyCommit == other.confirmNoVerifyCommit && promptToSaveFilesBeforeCommit == other.promptToSaveFilesBeforeCommit
+			&& promptToSaveStagedFilesOnly == other.promptToSaveStagedFilesOnly;
+	}
 };
 
 //! Upstream's `CommitOptions.all`, which is `boolean | 'tracked'`.
@@ -112,32 +121,46 @@ enum class EGitPostCommitCommand : std::uint8_t {
 //! and the smart-commit gates both read it.
 //!
 struct GitCommitOptions final {
-	EGitCommitAll all{ EGitCommitAll::None };
-	bool amend{};
-	bool signoff{};
-	bool empty{};
-	bool noVerify{};
-	bool verbose{};
-	bool useEditor{};
+	const EGitCommitAll all{ EGitCommitAll::None };
+	const bool amend{};
+	const bool signoff{};
+	const bool empty{};
+	const bool noVerify{};
+	const bool verbose{};
+	const bool useEditor{};
 	//! `undefined` upstream means "say nothing about signing"; `false` emits
 	//! `--no-gpg-sign`, which is not the same thing as saying nothing.
-	std::optional<bool> signCommit;
-	bool requireUserConfig{ true };
+	const std::optional<bool> signCommit;
+	const bool requireUserConfig{ true };
 
-	[[nodiscard]] bool operator==(const GitCommitOptions&) const = default;
+	[[nodiscard]] bool operator==(const GitCommitOptions& other) const
+	{
+		return all == other.all && amend == other.amend
+			&& signoff == other.signoff && empty == other.empty
+			&& noVerify == other.noVerify && verbose == other.verbose
+			&& useEditor == other.useEditor && signCommit == other.signCommit
+			&& requireUserConfig == other.requireUserConfig;
+	}
 };
 
 //! One `git commit` invocation: its arguments and the bytes fed to its stdin.
 struct GitCommitInvocation final {
-	std::vector<std::wstring> arguments;
+	const std::vector<std::wstring> arguments;
 	//! The commit message, which upstream always passes through `--file -` rather
 	//! than through an argument, so no message content can be reread as an option
 	//! and no command-line length limit can truncate it.
-	std::string standardInput;
-	//! True when `--file -` is present, i.e. when stdin must be written and closed.
-	bool writesStandardInput{};
+	//! An empty file and no `--file -` are distinct, including during amend.
+	const std::optional<std::string> standardInput;
 
-	[[nodiscard]] bool operator==(const GitCommitInvocation&) const = default;
+	[[nodiscard]] std::string_view InputBytes() const noexcept
+	{
+		return standardInput ? std::string_view(*standardInput) : std::string_view{};
+	}
+
+	[[nodiscard]] bool operator==(const GitCommitInvocation& other) const
+	{
+		return arguments == other.arguments && standardInput == other.standardInput;
+	}
 };
 
 //!
@@ -159,22 +182,27 @@ struct GitCommitInvocation final {
 //!
 struct GitCommitRepositoryState final {
 	//! `repository.indexGroup.resourceStates.length`.
-	std::size_t stagedCount{};
+	[[nodiscard]] std::size_t StagedCount() const noexcept { return stagedPaths.size(); }
 	//! `repository.workingTreeGroup.resourceStates.length`.
-	std::size_t workingTreeCount{};
+	const std::size_t workingTreeCount{};
 	//! Every working-tree row is untracked, which is upstream's
 	//! `smartCommitChanges === 'tracked'` no-op condition.
-	bool workingTreeAllUntracked{};
+	const bool workingTreeAllUntracked{};
 	//! `repository.HEAD?.commit !== undefined`.
-	bool headHasCommit{};
+	const bool headHasCommit{};
 	//! `repository.headShortName`, which names the branch in the message prompt.
-	std::wstring headShortName;
+	const std::wstring headShortName;
 	//! Absolute paths of the Staged Changes rows. Upstream compares its dirty
 	//! documents against `indexGroup.resourceStates` by path, so the identity of
 	//! the staged set — not merely its size — is part of this value.
-	std::vector<std::wstring> stagedPaths;
+	const std::vector<std::wstring> stagedPaths;
 
-	[[nodiscard]] bool operator==(const GitCommitRepositoryState&) const = default;
+	[[nodiscard]] bool operator==(const GitCommitRepositoryState& other) const
+	{
+		return workingTreeCount == other.workingTreeCount && workingTreeAllUntracked == other.workingTreeAllUntracked
+			&& headHasCommit == other.headHasCommit && headShortName == other.headShortName
+			&& stagedPaths == other.stagedPaths;
+	}
 };
 
 //! Derive the facts above from the rows the SCM view published.
@@ -218,21 +246,27 @@ using GitCommitDirtyDocumentEnumerator = std::function<std::vector<std::wstring>
 //! Saves every document the enumerator above would report. False when any failed.
 using GitCommitDocumentSaver = std::function<bool()>;
 
+//! These callbacks describe a single editing session. Confirmation, document
+//! enumeration and saving must continue to refer to that same session.
+struct GitCommitInteraction final {
+	const GitCommitConfirmationPresenter confirm;
+	const GitStageMessagePresenter message;
+	const GitCommitMessagePrompt promptForMessage;
+	const GitCommitDirtyDocumentEnumerator dirtyDocuments;
+	const GitCommitDocumentSaver saveDocuments;
+	//! Optional localization callback for commit prompts and status messages.
+	const GitRefTextResolver text;
+};
+
 /*!
 	@brief Everything the commit commands need, injected. HWND-free by design.
 */
 struct GitCommitCommandContext final {
 	//! Absolute repository root.
-	std::wstring repositoryRoot;
-	GitCommitInvoker run;
-	GitCommitConfirmationPresenter confirm;
-	GitStageMessagePresenter message;
-	GitCommitMessagePrompt promptForMessage;
-	GitCommitDirtyDocumentEnumerator dirtyDocuments;
-	GitCommitDocumentSaver saveDocuments;
-	GitCommitConfiguration configuration;
-	//! Optional localization callback for commit prompts and status messages.
-	GitRefTextResolver text;
+	const std::wstring repositoryRoot;
+	const GitCommitInvoker run;
+	const GitCommitInteraction interaction;
+	const GitCommitConfiguration configuration;
 };
 
 enum class EGitCommitCommandStatus : std::uint8_t {
@@ -252,9 +286,9 @@ enum class EGitCommitCommandStatus : std::uint8_t {
 };
 
 struct GitCommitCommandResult final {
-	EGitCommitCommandStatus status{ EGitCommitCommandStatus::Failed };
+	const EGitCommitCommandStatus status{ EGitCommitCommandStatus::Failed };
 	//! Empty unless `status` is `Failed` or `UnsupportedRebaseInProgress`.
-	std::wstring message;
+	const std::wstring message;
 	//!
 	//! @brief What the SCM input box must contain after this command.
 	//!
@@ -263,10 +297,14 @@ struct GitCommitCommandResult final {
 	//! text is not lost. Absent means "leave the box alone", which is what keeps a
 	//! failed commit from discarding the message that failed.
 	//!
-	std::optional<std::wstring> inputBoxValue;
+	const std::optional<std::wstring> inputBoxValue;
 
 	[[nodiscard]] bool Succeeded() const noexcept { return status == EGitCommitCommandStatus::Succeeded; }
-	[[nodiscard]] bool operator==(const GitCommitCommandResult&) const = default;
+	[[nodiscard]] bool operator==(const GitCommitCommandResult& other) const
+	{
+		return status == other.status && message == other.message
+			&& inputBoxValue == other.inputBoxValue;
+	}
 };
 
 //! `'The following file has unsaved changes ...'` / `'There are {0} unsaved files.'`
@@ -312,7 +350,7 @@ struct GitCommitCommandResult final {
 	const GitCommitCommandContext& context,
 	const GitCommitRepositoryState& state,
 	std::wstring_view inputBoxValue,
-	GitCommitOptions options);
+	const GitCommitOptions& options);
 
 //! `git.undoCommit`: `reset HEAD~`, or a `HEAD` deletion plus a full unstage when
 //! the undone commit was the first one and has no parent to reset onto.

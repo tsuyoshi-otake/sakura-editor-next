@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace markdown {
@@ -64,9 +65,16 @@ enum class FrontMatterMode {
 	CodeBlock,
 };
 
-struct FrontMatterField {
-	std::wstring name;
-	std::wstring value;
+class FrontMatterField final {
+public:
+	FrontMatterField(std::wstring name, std::wstring value) : m_name(std::move(name)), m_value(std::move(value)) {}
+	[[nodiscard]] const std::wstring& Name() const noexcept { return m_name; }
+	[[nodiscard]] const std::wstring& Value() const noexcept { return m_value; }
+
+private:
+	friend class Block;
+	std::wstring m_name;
+	std::wstring m_value;
 };
 
 enum class TableAlignment {
@@ -96,7 +104,28 @@ enum class ResourceDisposition {
 	Invalid,
 };
 
-struct ResourceReference {
+class ResourceReference final {
+public:
+	[[nodiscard]] ResourceUse Use() const noexcept { return use; }
+	[[nodiscard]] ResourceDisposition Disposition() const noexcept { return disposition; }
+	[[nodiscard]] const std::wstring& Original() const noexcept { return original; }
+	[[nodiscard]] const std::wstring& ResolvedPath() const noexcept { return resolvedPath; }
+	[[nodiscard]] const std::wstring& AllowedRoot() const noexcept { return allowedRoot; }
+	[[nodiscard]] const std::wstring& ImageIdentity() const noexcept
+	{
+		return disposition == ResourceDisposition::ResolvedHttps ? original : resolvedPath;
+	}
+
+	//! Revocation removes both the resolved target and its authorization root.
+	void Deny() noexcept
+	{
+		disposition = ResourceDisposition::ExternalBlocked;
+		resolvedPath.clear();
+		allowedRoot.clear();
+	}
+
+private:
+	friend class MarkdownResourceResolver;
 	ResourceUse use = ResourceUse::Link;
 	ResourceDisposition disposition = ResourceDisposition::Invalid;
 	std::wstring original;
@@ -106,29 +135,105 @@ struct ResourceReference {
 	std::wstring allowedRoot;
 };
 
-struct InlineSpan {
-	InlineKind kind = InlineKind::Link;
-	std::size_t start = 0;
-	std::size_t length = 0;
-	std::optional<ResourceReference> resource;
+class InlineSpan final {
+public:
+	InlineSpan(InlineKind kind, std::size_t start, std::size_t length, std::optional<ResourceReference> resource = {})
+		: m_kind(kind), m_start(start), m_length(length), m_resource(std::move(resource)) {}
+	[[nodiscard]] InlineKind Kind() const noexcept { return m_kind; }
+	[[nodiscard]] std::size_t Start() const noexcept { return m_start; }
+	[[nodiscard]] std::size_t Length() const noexcept { return m_length; }
+	[[nodiscard]] const std::optional<ResourceReference>& Resource() const noexcept { return m_resource; }
+	void DenyResource() noexcept { if (m_resource) m_resource->Deny(); }
+
+	//! Transform both ends against the same source text, including collapsed ranges.
+	template <typename Projection>
+	void Remap(const Projection& map)
+	{
+		const auto start = map(m_start);
+		const auto end = map(m_start + m_length);
+		m_start = start;
+		m_length = end > start ? end - start : 0;
+	}
+
+private:
+	InlineKind m_kind;
+	std::size_t m_start;
+	std::size_t m_length;
+	std::optional<ResourceReference> m_resource;
 };
 
-struct TableCell {
-	std::wstring text;
-	std::vector<InlineSpan> inlineSpans;
+class TableCell final {
+public:
+	TableCell(std::wstring text, std::vector<InlineSpan> spans)
+		: m_text(std::move(text)), m_spans(std::move(spans)) {}
+	[[nodiscard]] const std::wstring& Text() const noexcept { return m_text; }
+	[[nodiscard]] const std::vector<InlineSpan>& InlineSpans() const noexcept { return m_spans; }
+
+private:
+	friend class Block;
+	std::wstring m_text;
+	std::vector<InlineSpan> m_spans;
 };
 
-struct TableRow {
-	bool header = false;
-	std::vector<TableCell> cells;
+class TableRow final {
+public:
+	TableRow(bool header, std::vector<TableCell> cells) : m_header(header), m_cells(std::move(cells)) {}
+	[[nodiscard]] bool Header() const noexcept { return m_header; }
+	[[nodiscard]] const std::vector<TableCell>& Cells() const noexcept { return m_cells; }
+
+private:
+	friend class Block;
+	bool m_header;
+	std::vector<TableCell> m_cells;
 };
 
-struct ImageNode {
-	std::wstring altText;
-	ResourceReference source;
+class ImageNode final {
+public:
+	ImageNode(std::wstring altText, ResourceReference source)
+		: m_altText(std::move(altText)), m_source(std::move(source)) {}
+	[[nodiscard]] const std::wstring& AltText() const noexcept { return m_altText; }
+	[[nodiscard]] const ResourceReference& Source() const noexcept { return m_source; }
+	void DenySource() noexcept { m_source.Deny(); }
+
+private:
+	std::wstring m_altText;
+	ResourceReference m_source;
 };
 
-struct Block {
+class Document;
+struct ParseOptions;
+
+//! Blocks keep their text, ranges and source coordinate together. Only the
+//! parser builds arbitrary syntax. Presentation code can construct literal
+//! paragraphs, titles and tables without invoking Markdown interpretation.
+class Block final {
+public:
+	[[nodiscard]] static Block Paragraph(std::wstring content, std::size_t line = 0);
+	[[nodiscard]] static Block StyledParagraph(std::wstring content, std::size_t line,
+		std::vector<InlineSpan> spans);
+	[[nodiscard]] static Block Title(std::wstring content);
+	[[nodiscard]] static Block Table(std::size_t columns, std::vector<TableRow> rows);
+	[[nodiscard]] BlockKind Kind() const noexcept { return kind; }
+	[[nodiscard]] int Level() const noexcept { return level; }
+	[[nodiscard]] const std::wstring& Marker() const noexcept { return marker; }
+	[[nodiscard]] const std::wstring& Text() const noexcept { return text; }
+	[[nodiscard]] const std::vector<InlineSpan>& InlineSpans() const noexcept { return inlineSpans; }
+	[[nodiscard]] const std::vector<TableAlignment>& TableAlignments() const noexcept { return tableAlignments; }
+	[[nodiscard]] const std::vector<TableRow>& TableRows() const noexcept { return tableRows; }
+	[[nodiscard]] const std::vector<ImageNode>& Images() const noexcept { return images; }
+	[[nodiscard]] const std::wstring& Language() const noexcept { return language; }
+	[[nodiscard]] TaskListState TaskState() const noexcept { return taskListState; }
+	[[nodiscard]] NativeFallbackKind FallbackKind() const noexcept { return fallbackKind; }
+	[[nodiscard]] FrontMatterMode FrontMatter() const noexcept { return frontMatterMode; }
+	[[nodiscard]] const std::vector<FrontMatterField>& FrontMatterFields() const noexcept { return frontMatterFields; }
+	[[nodiscard]] std::size_t SourceLine() const noexcept { return sourceLine; }
+
+private:
+	friend class Document;
+	friend class MarkdownBlockParser;
+	friend Document ParseMarkdown(std::wstring_view, const ParseOptions&);
+	void RestrictToText(std::size_t ordinal) noexcept;
+
 	BlockKind kind = BlockKind::Paragraph;
 	//! Heading depth for headings, indentation depth for list items.
 	int level = 0;
@@ -161,19 +266,19 @@ enum class CapabilityStatus {
 //! Explicit native-preview boundaries. Unsupported features must never be inferred
 //! from visual similarity with a full semantic renderer.
 struct PreviewCapabilities {
-	CapabilityStatus localImageProjection = CapabilityStatus::Supported;
-	CapabilityStatus secureRemoteImageProjection = CapabilityStatus::Supported;
-	CapabilityStatus linkActivation = CapabilityStatus::Unsupported;
+	const CapabilityStatus localImageProjection = CapabilityStatus::Supported;
+	const CapabilityStatus secureRemoteImageProjection = CapabilityStatus::Supported;
+	const CapabilityStatus linkActivation = CapabilityStatus::Unsupported;
 	//! Scroll sync is two independent directions upstream, named after the
 	//! settings that gate them: markdown.preview.scrollPreviewWithEditor moves
 	//! the preview when the editor scrolls, and
 	//! markdown.preview.scrollEditorWithPreview moves the editor when the
 	//! preview scrolls. One combined flag could not state that one direction
 	//! works while the other does not, so the boundary is declared per axis.
-	CapabilityStatus scrollPreviewWithEditor = CapabilityStatus::Supported;
-	CapabilityStatus scrollEditorWithPreview = CapabilityStatus::Supported;
-	CapabilityStatus rawHtmlExecution = CapabilityStatus::Unsupported;
-	CapabilityStatus mathTypesetting = CapabilityStatus::Partial;
+	const CapabilityStatus scrollPreviewWithEditor = CapabilityStatus::Supported;
+	const CapabilityStatus scrollEditorWithPreview = CapabilityStatus::Supported;
+	const CapabilityStatus rawHtmlExecution = CapabilityStatus::Unsupported;
+	const CapabilityStatus mathTypesetting{ CapabilityStatus::Partial };
 	/*!
 		@brief Native flowchart drawing
 
@@ -182,9 +287,9 @@ struct PreviewCapabilities {
 		subset is laid out and drawn, while every other family stays literal. A
 		single flag could not say that.
 	*/
-	CapabilityStatus mermaidFlowchartRendering = CapabilityStatus::Supported;
+	const CapabilityStatus mermaidFlowchartRendering = CapabilityStatus::Supported;
 	//! `sequenceDiagram`, `classDiagram`, `stateDiagram`, `gantt`, and the rest.
-	CapabilityStatus mermaidNonFlowchartRendering = CapabilityStatus::Unsupported;
+	const CapabilityStatus mermaidNonFlowchartRendering = CapabilityStatus::Unsupported;
 };
 
 enum class ParseCompletion {
@@ -193,33 +298,71 @@ enum class ParseCompletion {
 	BlockLimitReached,
 };
 
-struct Document {
+class Document final {
+public:
+	[[nodiscard]] static Document PlainText(std::wstring text);
+	//! A structured document has no backing editor. Revoke every image and
+	//! link and use output ordinals as source positions before publication.
+	[[nodiscard]] static Document Structured(std::vector<Block> content);
+	[[nodiscard]] const std::vector<Block>& Blocks() const noexcept { return blocks; }
+	[[nodiscard]] std::vector<Block> TakeBlocks() && noexcept { return std::move(blocks); }
+	[[nodiscard]] PreviewCapabilities Capabilities() const noexcept;
+	[[nodiscard]] ParseCompletion Completion() const noexcept { return completion; }
+
+private:
+	friend Document ParseMarkdown(std::wstring_view, const ParseOptions&);
+	enum class Origin { Editor, Workspace, Structured };
+	Origin origin = Origin::Editor;
 	std::vector<Block> blocks;
-	PreviewCapabilities capabilities;
 	ParseCompletion completion = ParseCompletion::Complete;
 };
 
 struct ParseLimits {
-	std::size_t maximumInputCharacters = 16U * 1024U * 1024U;
-	std::size_t maximumBlocks = 1U * 1024U * 1024U;
-	std::size_t maximumHtmlDepth = 64;
-	std::size_t maximumInlineDepth = 32;
-	std::size_t maximumImages = 1024;
-	std::size_t maximumFrontMatterLines = 1024;
-	std::size_t maximumFrontMatterFields = 512;
+	const std::size_t maximumInputCharacters = 16U * 1024U * 1024U;
+	const std::size_t maximumBlocks = 1U * 1024U * 1024U;
+	const std::size_t maximumHtmlDepth = 64;
+	const std::size_t maximumInlineDepth = 32;
+	const std::size_t maximumImages = 1024;
+	const std::size_t maximumFrontMatterLines = 1024;
+	const std::size_t maximumFrontMatterFields = 512;
 };
 
-struct ParseOptions {
+struct ParseOptions final {
+	ParseOptions() = default;
+	explicit ParseOptions(const ParseLimits& bounds) noexcept : limits(bounds) {}
+	explicit ParseOptions(FrontMatterMode mode) noexcept : frontMatterMode(mode) {}
+	ParseOptions(std::wstring document, std::wstring root, const ParseLimits& bounds = {})
+		: limits(bounds), m_documentPath(std::move(document)), m_workspaceRoot(std::move(root)) {}
+
+	const FrontMatterMode frontMatterMode = FrontMatterMode::Table;
+	const ParseLimits limits{};
+
+	void BindLocalDocument(std::wstring document, std::wstring root)
+	{
+		m_documentPath = std::move(document);
+		m_workspaceRoot = std::move(root);
+		m_remoteDocumentPath.reset();
+	}
+	//! Even an offline or unbound Linux document excludes Windows path resolution.
+	//! An empty binding must remain present until an explicit local bind.
+	void BindRemoteDocument(std::wstring path = {})
+	{
+		m_remoteDocumentPath.emplace(std::move(path));
+		m_documentPath.clear();
+		m_workspaceRoot.clear();
+	}
+	[[nodiscard]] const std::wstring& DocumentPath() const noexcept { return m_documentPath; }
+	[[nodiscard]] const std::wstring& WorkspaceRoot() const noexcept { return m_workspaceRoot; }
+	[[nodiscard]] const std::optional<std::wstring>& RemoteDocumentPath() const noexcept { return m_remoteDocumentPath; }
+
+private:
 	//! Absolute path of the Markdown document, when one exists.
-	std::wstring documentPath;
+	std::wstring m_documentPath;
 	//! Semantic workspace folder. Root-relative resources resolve here; an empty
 	//! value makes the document directory the only local-resource root.
-	std::wstring workspaceRoot;
-	FrontMatterMode frontMatterMode = FrontMatterMode::Table;
-	ParseLimits limits;
-	//! Presence excludes Windows path resolution, even if offline or unbound.
-	//! The document name is already decoded and relative to the Linux root.
-	std::optional<std::wstring> remoteDocumentPath;
+	std::wstring m_workspaceRoot;
+	//! Already decoded, relative to the Linux root.
+	std::optional<std::wstring> m_remoteDocumentPath;
 };
 
 //! Parses Markdown into a safe, window-independent render model. Raw HTML is

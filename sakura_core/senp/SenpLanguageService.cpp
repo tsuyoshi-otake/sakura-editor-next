@@ -14,10 +14,13 @@ SPDX-License-Identifier: Zlib
 #include "textmate/TextMatePlistGrammarLoader.h"
 #include "textmate/TextMateUtf8.h"
 
+#include <sakura/foundation/CallbackBoundary.h>
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -48,8 +51,8 @@ std::wstring Fold(std::wstring_view value)
 enum class GlobTokenKind { Literal, Single, Star, GlobStar, GlobStarSlash, SlashGlobStar };
 
 struct GlobToken final {
-	GlobTokenKind kind;
-	wchar_t literal;
+	const GlobTokenKind kind;
+	const wchar_t literal;
 };
 
 std::vector<GlobToken> TokenizeGlob(std::wstring_view pattern)
@@ -63,10 +66,7 @@ std::vector<GlobToken> TokenizeGlob(std::wstring_view pattern)
 			if (index + 2 < pattern.size()) {
 				tokens.push_back({ GlobTokenKind::GlobStarSlash, 0 });
 				index += 3;
-			} else if (index == 0) {
-				tokens.push_back({ GlobTokenKind::GlobStar, 0 });
-				index += 2;
-			} else if (!tokens.empty() && tokens.back().kind == GlobTokenKind::GlobStarSlash) {
+			} else if (tokens.empty() || tokens.back().kind == GlobTokenKind::GlobStarSlash) {
 				tokens.push_back({ GlobTokenKind::GlobStar, 0 });
 				index += 2;
 			} else {
@@ -151,9 +151,9 @@ bool HasPathPrefix(const std::filesystem::path& root, const std::filesystem::pat
 
 std::optional<std::string> ReadGrammar(const ExtensionDescriptor& extension, std::wstring_view relative)
 {
-	if (extension.extensionPath.empty() || relative.empty()) return std::nullopt;
+	if (extension.ExtensionPath().empty() || relative.empty()) return std::nullopt;
 	std::error_code error;
-	const auto root = std::filesystem::weakly_canonical(extension.extensionPath, error);
+	const auto root = std::filesystem::weakly_canonical(extension.ExtensionPath(), error);
 	if (error || root.empty()) return std::nullopt;
 	const auto path = std::filesystem::weakly_canonical(root / std::filesystem::path(relative), error);
 	if (error || !HasPathPrefix(root, path) || !std::filesystem::is_regular_file(path, error)
@@ -177,65 +177,107 @@ std::optional<std::string> ReadGrammar(const ExtensionDescriptor& extension, std
 std::shared_ptr<const textmate::Grammar> LoadGrammar(
 	const ExtensionDescriptor& extension, const GrammarContribution& contribution)
 {
-	const auto source = ReadGrammar(extension, contribution.path);
+	const auto source = ReadGrammar(extension, contribution.Path());
 	if (!source) return {};
-	const auto path = Fold(contribution.path);
+	const auto path = Fold(contribution.Path());
 	auto result = path.ends_with(L".json")
 		? textmate::TextMateJsonGrammarLoader::Load(*source)
 		: textmate::TextMatePlistGrammarLoader::Load(*source);
-	if (!result.Succeeded() || result.grammar->scopeName != contribution.scopeName) return {};
-	return std::shared_ptr<const textmate::Grammar>(std::move(result.grammar));
+	if (!result.Succeeded() || result.grammar->ScopeName() != contribution.ScopeName()) return {};
+	return result.grammar;
 }
 
-struct LanguageRegistration final {
-	std::wstring extensionId;
-	LanguageContribution language;
-	std::wstring scopeName;
+class LanguageRegistration final {
+public:
+	LanguageRegistration(std::wstring extensionId, LanguageContribution language, std::wstring scopeName)
+		: m_extensionId(std::move(extensionId)), m_language(std::move(language)), m_scopeName(std::move(scopeName)) {}
+
+	[[nodiscard]] const LanguageContribution& Language() const noexcept { return m_language; }
+	[[nodiscard]] const std::wstring& ScopeName() const noexcept { return m_scopeName; }
+	[[nodiscard]] bool Precedes(const LanguageRegistration& other) const noexcept
+	{
+		if (m_language.Id() != other.m_language.Id()) return m_language.Id() < other.m_language.Id();
+		return m_extensionId < other.m_extensionId;
+	}
+
+private:
+	std::wstring m_extensionId;
+	LanguageContribution m_language;
+	std::wstring m_scopeName;
 };
 
-struct GrammarSet final {
-	std::map<std::wstring, std::shared_ptr<const textmate::Grammar>, std::less<>> grammars;
-	std::vector<LanguageRegistration> languages;
+class GrammarSet final {
+public:
+	using Grammars = std::map<std::wstring, std::shared_ptr<const textmate::Grammar>, std::less<>>;
+	GrammarSet(Grammars grammars, std::vector<LanguageRegistration> languages)
+		: m_grammars(std::move(grammars)), m_languages(std::move(languages))
+	{
+		std::ranges::sort(m_languages, [](const auto& left, const auto& right) { return left.Precedes(right); });
+	}
+	[[nodiscard]] const auto& Languages() const noexcept { return m_languages; }
+	[[nodiscard]] const textmate::Grammar& Primary(const LanguageRegistration& registration) const {
+		return *m_grammars.at(registration.ScopeName());
+	}
+	[[nodiscard]] const textmate::Grammar* Resolve(std::wstring_view name) const noexcept {
+		const auto found = m_grammars.find(name);
+		return found == m_grammars.end() ? nullptr : found->second.get();
+	}
+private:
+	Grammars m_grammars;
+	std::vector<LanguageRegistration> m_languages;
 };
 
 std::shared_ptr<const GrammarSet> BuildGrammarSet(const ManagementSnapshot& snapshot)
 {
-	auto result = std::make_shared<GrammarSet>();
-	// Each grammar is an independent bounded read and parse with no shared
-	// state, and every editor window pays for the whole set on its startup path
-	// (#413). The loads run together; the results are adopted in declaration
-	// order below, so the first declaration of a scope name still wins.
-	std::vector<std::future<std::shared_ptr<const textmate::Grammar>>> loading;
-	for (const auto& extension : snapshot.extensions) {
-		if (!extension.installed || !extension.enabled) continue;
-		for (const auto& grammar : extension.grammars) {
-			loading.push_back(std::async(std::launch::async,
-				[&extension, &grammar] { return LoadGrammar(extension, grammar); }));
+	// Each grammar is an independent bounded read and parse. Limit simultaneous
+	// reads even when many extensions contribute their maximum count. Join all
+	// workers before releasing the borrowed manifest or publishing the set.
+	class GrammarLoad final {
+	public:
+		GrammarLoad(const ExtensionDescriptor& owner, const GrammarContribution& grammar)
+			: m_owner(owner), m_grammar(grammar) {}
+		void Load() { m_loaded = LoadGrammar(m_owner, m_grammar); }
+		void Adopt(GrammarSet::Grammars& target) {
+			if (m_loaded) target.try_emplace(m_grammar.ScopeName(), std::move(m_loaded));
 		}
+	private:
+		const ExtensionDescriptor& m_owner;
+		const GrammarContribution& m_grammar;
+		std::shared_ptr<const textmate::Grammar> m_loaded;
+	};
+	std::vector<GrammarLoad> loads;
+	for (const auto& extension : snapshot.Extensions()) {
+		if (!extension.Installed() || !extension.Enabled()) continue;
+		std::ranges::transform(extension.Grammars(), std::back_inserter(loads),
+			[&extension](const auto& grammar) { return GrammarLoad(extension, grammar); });
 	}
-	for (auto& load : loading) load.wait();
+	constexpr std::size_t kMaximumReaders = 8;
+	const auto count = (std::min)(loads.size(), kMaximumReaders);
+	std::vector<std::future<void>> workers;
+	workers.reserve(count);
+	for (std::size_t start = 0; start < count; ++start) {
+		workers.push_back(std::async(std::launch::async, [&, start] {
+			for (std::size_t index = start; index < loads.size(); index += count) loads[index].Load();
+		}));
+	}
+	for (auto& worker : workers) worker.get();
+	// Adopt in declaration order so the first declaration of a scope wins.
+	GrammarSet::Grammars grammars;
+	std::vector<LanguageRegistration> languages;
 	std::size_t next = 0;
-	for (const auto& extension : snapshot.extensions) {
-		if (!extension.installed || !extension.enabled) continue;
-		for (const auto& grammar : extension.grammars) {
-			auto loaded = loading[next++].get();
-			if (loaded) result->grammars.try_emplace(grammar.scopeName, std::move(loaded));
-		}
-		for (const auto& language : extension.languages) {
-			const auto grammar = std::ranges::find_if(extension.grammars, [&](const auto& candidate) {
-				return candidate.language == language.id && candidate.injectTo.empty()
-					&& result->grammars.contains(candidate.scopeName);
+	for (const auto& extension : snapshot.Extensions()) {
+		if (!extension.Installed() || !extension.Enabled()) continue;
+		for (std::size_t i = 0; i != extension.Grammars().size(); ++i) loads[next++].Adopt(grammars);
+		for (const auto& language : extension.Languages()) {
+			const auto grammar = std::ranges::find_if(extension.Grammars(), [&](const auto& candidate) {
+				return candidate.Language() == language.Id() && candidate.InjectTo().empty()
+					&& grammars.contains(candidate.ScopeName());
 			});
-			if (grammar != extension.grammars.end()) {
-				result->languages.push_back({ extension.id, language, grammar->scopeName });
-			}
+			if (grammar != extension.Grammars().end())
+				languages.emplace_back(extension.Id(), language, grammar->ScopeName());
 		}
 	}
-	std::ranges::sort(result->languages, [](const auto& left, const auto& right) {
-		if (left.language.id != right.language.id) return left.language.id < right.language.id;
-		return left.extensionId < right.extensionId;
-	});
-	return result;
+	return std::make_shared<const GrammarSet>(std::move(grammars), std::move(languages));
 }
 
 bool FirstLineMatches(std::wstring_view pattern, std::wstring_view firstLine)
@@ -254,14 +296,14 @@ int MatchScore(const LanguageContribution& language, std::wstring_view resourceP
 	const std::wstring filename = Fold(path.filename().native());
 	std::optional<std::wstring> foldedSlashedPath;
 	int score = 0;
-	for (const auto& candidate : language.filenames) {
+	for (const auto& candidate : language.Filenames()) {
 		if (Fold(candidate) == filename) score = (std::max)(score, 40'000 + static_cast<int>(candidate.size()));
 	}
-	for (const auto& candidate : language.extensions) {
+	for (const auto& candidate : language.Extensions()) {
 		const auto extension = Fold(candidate);
 		if (filename.ends_with(extension)) score = (std::max)(score, 20'000 + static_cast<int>(extension.size()));
 	}
-	for (const auto& candidate : language.filenamePatterns) {
+	for (const auto& candidate : language.FilenamePatterns()) {
 		// VS Code's filepatternOnPath rule: a pattern containing '/' is matched
 		// against the '/'-normalised full path, any other pattern only against
 		// the basename.
@@ -277,7 +319,7 @@ int MatchScore(const LanguageContribution& language, std::wstring_view resourceP
 			score = (std::max)(score, 30'000 + static_cast<int>(candidate.size()));
 		}
 	}
-	if (language.firstLine.size() <= 4096 && FirstLineMatches(language.firstLine, firstLine)) {
+	if (language.FirstLine().size() <= 4096 && FirstLineMatches(language.FirstLine(), firstLine)) {
 		score = (std::max)(score, 10'000);
 	}
 	return score;
@@ -285,19 +327,19 @@ int MatchScore(const LanguageContribution& language, std::wstring_view resourceP
 
 class CTextMateSession final : public ISenpTextMateSession, private textmate::IExternalGrammarResolver {
 public:
-	CTextMateSession(std::shared_ptr<const GrammarSet> set, LanguageRegistration registration)
+	CTextMateSession(std::shared_ptr<const GrammarSet> set, const LanguageRegistration& registration)
 		: m_set(std::move(set))
-		, m_registration(std::move(registration))
-		, m_tokenizer(*m_set->grammars.at(m_registration.scopeName), this)
+		, m_registration(registration)
+		, m_tokenizer(m_set->Primary(m_registration), this)
 	{
 	}
 
-	std::wstring_view LanguageId() const noexcept override { return m_registration.language.id; }
-	std::wstring_view ScopeName() const noexcept override { return m_registration.scopeName; }
+	std::wstring_view LanguageId() const noexcept override { return m_registration.Language().Id(); }
+	std::wstring_view ScopeName() const noexcept override { return m_registration.ScopeName(); }
 	textmate::RuleStackHandle InitialState() const override { return m_tokenizer.InitialState(); }
-	textmate::TextMateLineTokenizeResult TokenizeLine(std::wstring_view line,
+	std::vector<textmate::TextMateToken> TokenizeLine(std::wstring_view line,
 		const textmate::RuleStackHandle& previousState,
-		textmate::RuleStackHandle& nextState) const override
+		textmate::RuleStackHandle& nextState) override
 	{
 		return m_tokenizer.TokenizeLine(line, previousState, nextState);
 	}
@@ -305,12 +347,13 @@ public:
 private:
 	const textmate::Grammar* ResolveGrammar(std::wstring_view scopeName) override
 	{
-		const auto found = m_set->grammars.find(scopeName);
-		return found == m_set->grammars.end() ? nullptr : found->second.get();
+		return m_set->Resolve(scopeName);
 	}
 
 	std::shared_ptr<const GrammarSet> m_set;
-	LanguageRegistration m_registration;
+	// The pinned immutable set owns both the registration and all grammars.
+	// The tokenizer and its cache are specific to this document.
+	const LanguageRegistration& m_registration;
 	textmate::TextMateTokenizer m_tokenizer;
 };
 
@@ -321,49 +364,50 @@ public:
 	bool Start() override
 	{
 		const auto snapshot = m_management.Snapshot();
-		if (snapshot.state != EManagementState::Ready
-			&& snapshot.state != EManagementState::ReadyWithDiagnostics) return false;
+		if (snapshot.State() != EManagementState::Ready
+			&& snapshot.State() != EManagementState::ReadyWithDiagnostics) return false;
 		auto grammars = BuildGrammarSet(snapshot);
 		std::lock_guard lock(m_mutex);
-		m_grammars = std::move(grammars);
-		if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
+		++m_publication;
+		m_grammars.swap(grammars);
+		AdvanceRevisionLocked();
 		m_stopped = false;
 		return true;
 	}
 
 	void Stop() noexcept override
 	{
-		try {
+		std::shared_ptr<const GrammarSet> retired;
+		// Keep registration destruction out of the lock. Even if native lock
+		// acquisition fails, close admission until the next successful Start.
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			std::lock_guard lock(m_mutex);
 			m_stopped = true;
-			m_grammars.reset();
-			if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
-		} catch (...) {
-		}
+			retired.swap(m_grammars);
+			AdvanceRevisionLocked();
+		})) m_stopped = true;
 	}
 
 	void NotifyExtensionsChanged() noexcept override
 	{
-		try {
-			const auto snapshot = m_management.Snapshot();
-			auto grammars = BuildGrammarSet(snapshot);
+		// Snapshot and parsing may fail or re-enter the service. Never let a
+		// late result replace a newer publication or revive a stopped service.
+		const auto request = ++m_publication;
+		if (m_stopped) return;
+		auto next = platform::foundation::CallbackBoundary::Invoke([&] {
+			return BuildGrammarSet(m_management.Snapshot());
+		}, []() noexcept { return std::shared_ptr<const GrammarSet>{}; });
+		if (!next) return;
+		// A failed lock acquisition leaves the previous registration intact.
+		platform::foundation::CallbackBoundary::Invoke([&] {
 			std::lock_guard lock(m_mutex);
-			if (m_stopped) return;
-			m_grammars = std::move(grammars);
-			if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
-		} catch (...) {
-		}
+			if (m_stopped || m_publication.load() != request) return;
+			m_grammars.swap(next);
+			AdvanceRevisionLocked();
+		}, [&]() noexcept { next.reset(); });
 	}
 
-	std::uint64_t Revision() const noexcept override
-	{
-		try {
-			std::lock_guard lock(m_mutex);
-			return m_revision;
-		} catch (...) {
-			return 0;
-		}
-	}
+	std::uint64_t Revision() const noexcept override { return m_revision.load(); }
 
 	std::unique_ptr<ISenpTextMateSession> CreateSession(std::wstring_view resourcePath,
 		std::wstring_view firstLine, std::wstring_view preferredLanguageId) override
@@ -374,12 +418,18 @@ public:
 			if (m_stopped || !m_grammars) return {};
 			grammars = m_grammars;
 		}
+		const auto& languages = grammars->Languages();
+		if (!preferredLanguageId.empty()) {
+			// Registration order is language id then extension id.
+			const auto found = std::lower_bound(languages.begin(), languages.end(), preferredLanguageId,
+				[](const auto& item, std::wstring_view id) { return item.Language().Id() < id; });
+			if (found == languages.end() || found->Language().Id() != preferredLanguageId) return {};
+			return std::make_unique<CTextMateSession>(std::move(grammars), *found);
+		}
 		const LanguageRegistration* best = nullptr;
 		int bestScore = 0;
-		for (const auto& registration : grammars->languages) {
-			if (!preferredLanguageId.empty() && registration.language.id != preferredLanguageId) continue;
-			const int score = preferredLanguageId.empty()
-				? MatchScore(registration.language, resourcePath, firstLine) : 1;
+		for (const auto& registration : languages) {
+			const int score = MatchScore(registration.Language(), resourcePath, firstLine);
 			if (score > bestScore) {
 				best = &registration;
 				bestScore = score;
@@ -391,10 +441,15 @@ public:
 
 private:
 	ISenpManagementService& m_management;
-	mutable std::mutex m_mutex;
+	void AdvanceRevisionLocked() noexcept {
+		const auto revision = m_revision.load();
+		if (revision < std::numeric_limits<std::uint64_t>::max()) m_revision = revision + 1;
+	}
+	std::mutex m_mutex;
 	std::shared_ptr<const GrammarSet> m_grammars;
-	std::uint64_t m_revision = 0;
-	bool m_stopped = true;
+	std::atomic<std::uint64_t> m_publication{};
+	std::atomic<std::uint64_t> m_revision{};
+	std::atomic<bool> m_stopped{ true };
 };
 
 } // namespace

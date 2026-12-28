@@ -8,10 +8,12 @@
 
 #include "WorkbenchLayout.h"
 
+#include <numeric>
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace workbench {
 namespace {
@@ -74,13 +76,10 @@ constexpr int kEditorMinimumHeightDip = 180;
 }
 
 // Scale desired auxiliary widths into budget while retaining their relative proportions.
-void FitInto(int budget, std::array<int*, 5> values, const std::array<int, 5>& desired) noexcept
+void FitInto(int budget, const std::array<int*, 5>& values, const std::array<int, 5>& desired) noexcept
 {
 	budget = NonNegative(budget);
-	std::int64_t total = 0;
-	for (const int value : desired) {
-		total += value;
-	}
+	const auto total = std::accumulate(desired.begin(), desired.end(), std::int64_t{ 0 });
 	if (total <= budget) {
 		for (std::size_t i = 0; i < values.size(); ++i) {
 			*values[i] = desired[i];
@@ -105,26 +104,27 @@ void FitInto(int budget, std::array<int*, 5> values, const std::array<int, 5>& d
 
 } // namespace
 
-WorkbenchLayout CalculateWorkbenchLayout(const WorkbenchLayoutRequest& request) noexcept
+WorkbenchLayout CalculateWorkbenchLayout(const WorkbenchLayoutRequest& request,
+	const WorkbenchLayoutMeasurements& measurements) noexcept
 {
 	const int width = NonNegative(request.clientWidth);
 	const int height = NonNegative(request.clientHeight);
 	const unsigned int dpi = request.dpi == 0 ? kDefaultDpi : request.dpi;
 	const bool maximizedPanel = request.bottomPaneMaximized
-		&& IsShown(request.bottomPane) && request.bottomPaneHeightDip > 0;
+		&& IsShown(request.bottomPane) && measurements.bottomPaneHeightDip > 0;
 
 	const int titleHeight = ResolveChromeHeight(
 		request.titleBarHeightPixels, kTitleHeightDip, dpi, height);
 	const int topAccessoryHeight = ResolveChromeHeight(
 		request.topAccessoryHeightPixels, 0, dpi, height - titleHeight);
 	const int tabsHeight = ResolveChromeHeight(
-		maximizedPanel ? 0 : request.documentTabsHeightPixels, kDocumentTabsHeightDip, dpi,
+		maximizedPanel ? 0 : measurements.documentTabsHeightPixels, kDocumentTabsHeightDip, dpi,
 		height - titleHeight - topAccessoryHeight);
 	const int statusHeight = ResolveChromeHeight(
 		request.statusBarHeightPixels, kStatusHeightDip, dpi,
 		height - titleHeight - topAccessoryHeight - tabsHeight);
 	const int bottomAccessoryHeight = ResolveChromeHeight(
-		request.bottomAccessoryHeightPixels, 0, dpi,
+		measurements.bottomAccessoryHeightPixels, 0, dpi,
 		height - titleHeight - topAccessoryHeight - tabsHeight - statusHeight);
 	const int sidePaneTop = titleHeight + topAccessoryHeight;
 	const int editorTop = sidePaneTop + tabsHeight;
@@ -140,23 +140,15 @@ WorkbenchLayout CalculateWorkbenchLayout(const WorkbenchLayoutRequest& request) 
 		? 0
 		: std::min(width, ScaleDip(kActivityBarWidthDip, dpi));
 
-	WorkbenchLayout layout;
-	layout.titleBar = MakeRect(0, 0, width, titleHeight);
-	layout.topAccessory = MakeRect(0, titleHeight, width, sidePaneTop);
-	layout.activityBar = MakeRect(0, sidePaneTop, activityWidth, bodyBottom);
-	layout.bottomAccessory = MakeRect(0, bodyBottom, width, bodyBottom + bottomAccessoryHeight);
-	layout.statusBar = MakeRect(0, bodyBottom, width, height);
-	layout.statusBar.top = layout.bottomAccessory.bottom;
-
 	int leftPane = 0;
 	int leftSplitter = 0;
 	int minimap = 0;
 	int rightSplitter = 0;
 	int rightPane = 0;
-	const int desiredLeftPane = IsShown(request.leftPane) ? ScaleDip(request.leftPaneWidthDip, dpi) : 0;
+	const int desiredLeftPane = IsShown(request.leftPane) ? ScaleDip(measurements.leftPaneWidthDip, dpi) : 0;
 	const int desiredLeftSplitter = desiredLeftPane == 0 ? 0 : ScaleDip(kSplitterDip, dpi);
 	const int desiredMinimap = request.showMinimap && !maximizedPanel ? ScaleDip(request.minimapWidthDip, dpi) : 0;
-	const int desiredRightPane = IsShown(request.rightPane) ? ScaleDip(request.rightPaneWidthDip, dpi) : 0;
+	const int desiredRightPane = IsShown(request.rightPane) ? ScaleDip(measurements.rightPaneWidthDip, dpi) : 0;
 	const int desiredRightSplitter = desiredRightPane == 0 ? 0 : ScaleDip(kSplitterDip, dpi);
 	const int mainWidth = width - activityWidth;
 	const int editorMinimumWidth = std::min(mainWidth, ScaleDip(kEditorMinimumWidthDip, dpi));
@@ -166,7 +158,7 @@ WorkbenchLayout CalculateWorkbenchLayout(const WorkbenchLayoutRequest& request) 
 
 	const int centralLeft = activityWidth + leftPane + leftSplitter;
 	const int centralRight = width - rightPane - rightSplitter;
-	const int desiredBottomPane = IsShown(request.bottomPane) ? ScaleDip(request.bottomPaneHeightDip, dpi) : 0;
+	const int desiredBottomPane = IsShown(request.bottomPane) ? ScaleDip(measurements.bottomPaneHeightDip, dpi) : 0;
 	const int desiredBottomSplitter = desiredBottomPane == 0 ? 0 : ScaleDip(kSplitterDip, dpi);
 	const auto desiredBottomHeight = static_cast<std::int64_t>(desiredBottomPane) + desiredBottomSplitter;
 	const int editorMinimumHeight = std::min(bodyBottom - editorTop, ScaleDip(kEditorMinimumHeightDip, dpi));
@@ -187,67 +179,55 @@ WorkbenchLayout CalculateWorkbenchLayout(const WorkbenchLayoutRequest& request) 
 	}
 
 	const int editorBottom = bodyBottom - bottomPane - bottomSplitter;
-	layout.documentTabs = MakeRect(centralLeft, sidePaneTop, centralRight, editorTop);
-	const auto primarySideBar = MakeRect(activityWidth, sidePaneTop, activityWidth + leftPane, bodyBottom);
-	layout.leftSplitter = MakeRect(activityWidth + leftPane, sidePaneTop, centralLeft, bodyBottom);
-	if (request.minimapOnLeft) {
-		const int minimapRight = std::min(centralRight, centralLeft + minimap);
-		layout.minimap = MakeRect(centralLeft, editorTop, minimapRight, editorBottom);
-		layout.editor = MakeRect(minimapRight, editorTop, centralRight, editorBottom);
-	} else {
-		const int minimapLeft = std::max(centralLeft, centralRight - minimap);
-		layout.editor = MakeRect(centralLeft, editorTop, minimapLeft, editorBottom);
-		layout.minimap = MakeRect(minimapLeft, editorTop, centralRight, editorBottom);
-	}
-	layout.rightSplitter = MakeRect(centralRight, sidePaneTop, centralRight + rightSplitter, bodyBottom);
-	const auto secondarySideBar = MakeRect(centralRight + rightSplitter, sidePaneTop, width, bodyBottom);
-	layout.leftPane = primarySideBar;
-	layout.rightPane = secondarySideBar;
-
-	// In the horizontal locations the composite bar is part of each visible
-	// side-bar Part.  Reserve its band from that Part's content rectangle rather
-	// than overlaying the ViewContainer host.  The legacy `activityBar` field is
-	// kept only for the default vertical layout; callers that support both
-	// sidebars use the two explicit fields below.
-	layout.activityBar = {};
-	layout.primaryActivityBar = {};
-	layout.secondaryActivityBar = {};
-	if (!horizontalActivityBar) {
-		layout.activityBar = MakeRect(0, sidePaneTop, activityWidth, bodyBottom);
-		layout.primaryActivityBar = layout.activityBar;
-	} else {
-		const int barExtent = ScaleDip(kActivityBarHeightDip, dpi);
-		const auto reserve = [activityBarLocation, barExtent](const WorkbenchRect total,
-			WorkbenchRect& bar, WorkbenchRect& content) noexcept {
-			if (total.Width() <= 0 || total.Height() <= 0) {
-				bar = {};
-				content = total;
-				return;
-			}
-			const int extent = std::min(total.Height(), NonNegative(barExtent));
-			if (activityBarLocation == ActivityBarLocation::Top) {
-				bar = MakeRect(total.left, total.top, total.right,
-					BoundedEnd(total.top, extent, total.bottom));
-				content = MakeRect(total.left, bar.bottom, total.right, total.bottom);
-			} else {
-				const int barTop = std::max(total.top, total.bottom - extent);
-				bar = MakeRect(total.left, barTop, total.right, total.bottom);
-				content = MakeRect(total.left, total.top, total.right, bar.top);
-			}
-		};
-		reserve(primarySideBar, layout.primaryActivityBar, layout.leftPane);
-		reserve(secondarySideBar, layout.secondaryActivityBar, layout.rightPane);
-	}
-	layout.bottomSplitter = MakeRect(centralLeft, editorBottom, centralRight, editorBottom + bottomSplitter);
-	layout.bottomPane = MakeRect(centralLeft, editorBottom + bottomSplitter, centralRight, bodyBottom);
+	const auto verticalBar = MakeRect(0, sidePaneTop, activityWidth, bodyBottom);
+	const int barHeight = ScaleDip(kActivityBarHeightDip, dpi);
+	// The horizontal strip consumes a band of its own visible Side Bar.
+	// Reserve it and return the remaining content in the same calculation.
+	const auto splitSideBar = [&](WorkbenchRect area) noexcept {
+		if (!horizontalActivityBar || !area.Width() || !area.Height()) {
+			return std::pair{ WorkbenchRect{}, area };
+		}
+		const int band = std::min(area.Height(), NonNegative(barHeight));
+		const int split = activityBarLocation == ActivityBarLocation::Top ? area.top + band : area.bottom - band;
+		const auto top = MakeRect(area.left, area.top, area.right, split);
+		const auto bottom = MakeRect(area.left, split, area.right, area.bottom);
+		return activityBarLocation == ActivityBarLocation::Top ? std::pair{ top, bottom } : std::pair{ bottom, top };
+	};
+	const auto [primaryBar, primaryPane] = splitSideBar(
+		MakeRect(activityWidth, sidePaneTop, activityWidth + leftPane, bodyBottom));
+	const auto [secondaryBar, secondaryPane] = splitSideBar(
+		MakeRect(centralRight + rightSplitter, sidePaneTop, width, bodyBottom));
+	const auto bottom = MakeRect(centralLeft, editorBottom + bottomSplitter, centralRight, bodyBottom);
 	const int headerHeight = ScaleDip(request.paneHeaderHeightDip, dpi);
-	layout.leftPaneHeader = MakeRect(layout.leftPane.left, layout.leftPane.top, layout.leftPane.right,
-		BoundedEnd(layout.leftPane.top, headerHeight, layout.leftPane.bottom));
-	layout.rightPaneHeader = MakeRect(layout.rightPane.left, layout.rightPane.top, layout.rightPane.right,
-		BoundedEnd(layout.rightPane.top, headerHeight, layout.rightPane.bottom));
-	layout.bottomPaneHeader = MakeRect(layout.bottomPane.left, layout.bottomPane.top, layout.bottomPane.right,
-		BoundedEnd(layout.bottomPane.top, headerHeight, layout.bottomPane.bottom));
-	return layout;
+	const auto header = [headerHeight](WorkbenchRect pane) noexcept {
+		return MakeRect(pane.left, pane.top, pane.right, BoundedEnd(pane.top, headerHeight, pane.bottom));
+	};
+	const int split = request.minimapOnLeft
+		? std::min(centralRight, centralLeft + minimap) : std::max(centralLeft, centralRight - minimap);
+	const auto leftColumn = MakeRect(centralLeft, editorTop, split, editorBottom);
+	const auto rightColumn = MakeRect(split, editorTop, centralRight, editorBottom);
+	const auto accessory = MakeRect(0, bodyBottom, width, bodyBottom + bottomAccessoryHeight);
+	return {
+		.titleBar = MakeRect(0, 0, width, titleHeight),
+		.topAccessory = MakeRect(0, titleHeight, width, sidePaneTop),
+		.activityBar = horizontalActivityBar ? WorkbenchRect{} : verticalBar,
+		.primaryActivityBar = horizontalActivityBar ? primaryBar : verticalBar,
+		.secondaryActivityBar = secondaryBar,
+		.documentTabs = MakeRect(centralLeft, sidePaneTop, centralRight, editorTop),
+		.leftPane = primaryPane,
+		.leftPaneHeader = header(primaryPane),
+		.leftSplitter = MakeRect(activityWidth + leftPane, sidePaneTop, centralLeft, bodyBottom),
+		.editor = request.minimapOnLeft ? rightColumn : leftColumn,
+		.minimap = request.minimapOnLeft ? leftColumn : rightColumn,
+		.rightSplitter = MakeRect(centralRight, sidePaneTop, centralRight + rightSplitter, bodyBottom),
+		.rightPane = secondaryPane,
+		.rightPaneHeader = header(secondaryPane),
+		.bottomSplitter = MakeRect(centralLeft, editorBottom, centralRight, editorBottom + bottomSplitter),
+		.bottomPane = bottom,
+		.bottomPaneHeader = header(bottom),
+		.bottomAccessory = accessory,
+		.statusBar = MakeRect(0, accessory.bottom, width, height),
+	};
 }
 
 } // namespace workbench

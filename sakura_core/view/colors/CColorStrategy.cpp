@@ -7,6 +7,7 @@
 */
 
 #include "StdAfx.h"
+#include <algorithm>
 #include "view/CEditView.h" // SColorStrategyInfo
 #include "view/colors/CColorStrategy.h"
 #include "CColor_Comment.h"
@@ -27,6 +28,15 @@ bool _IsPosKeywordHead(const CStringRef& cStr, int nPos)
 	return (nPos==0 || !IS_KEYWORD_CHAR(cStr.At(nPos-1)));
 }
 
+void SColorStrategyInfo::RestoreStrategy(EColorIndexType color, const CLayoutColorInfo* info)
+{
+	m_pStrategy = CColorStrategyPool::getInstance()->GetStrategyByColor(color);
+	if (m_pStrategy) {
+		m_pStrategy->InitStrategyStatus();
+		m_pStrategy->SetStrategyColorInfo(info);
+	}
+}
+
 /*! 色の切り替え判定
 	@retval true 色の変更あり
 	@retval false 色の変更なし
@@ -34,7 +44,7 @@ bool _IsPosKeywordHead(const CStringRef& cStr, int nPos)
 bool SColorStrategyInfo::CheckChangeColor(const CStringRef& cLineStr)
 {
 	CColorStrategyPool* pool = CColorStrategyPool::getInstance();
-	pool->SetCurrentView(m_pcView);
+	pool->SetCurrentView(&m_view);
 	CColor_Found*  pcFound  = pool->GetFoundStrategy();
 	CColor_Select* pcSelect = pool->GetSelectStrategy();
 	bool bChange = false;
@@ -48,7 +58,7 @@ bool SColorStrategyInfo::CheckChangeColor(const CStringRef& cLineStr)
 	}
 	//選択範囲色開始
 	if(!m_pStrategySelect){
-		if(pcSelect->BeginColorEx(cLineStr,this->GetPosInLogic(), m_pDispPos->GetLayoutLineRef(), this->GetLayout())){
+		if(pcSelect->BeginColorEx(cLineStr,this->GetPosInLogic(), m_position.GetLayoutLineRef(), this->GetLayout())){
 			m_pStrategySelect = pcSelect;
 			bChange = true;
 		}
@@ -91,30 +101,30 @@ bool SColorStrategyInfo::CheckChangeColor(const CStringRef& cLineStr)
 	}
 
 	//カーソル行背景色
-	CTypeSupport cCaretLineBg(m_pcView, COLORIDX_CARETLINEBG);
-	if( cCaretLineBg.IsDisp() && !m_pcView->m_bMiniMap ){
+	CTypeSupport cCaretLineBg(&m_view, COLORIDX_CARETLINEBG);
+	if( cCaretLineBg.IsDisp() && !m_view.m_bMiniMap ){
 		if(m_colorIdxBackLine==COLORIDX_CARETLINEBG){
-			if( m_pDispPos->GetLayoutLineRef() != m_pcView->GetCaret().GetCaretLayoutPos().GetY2() ){
+			if( m_position.GetLayoutLineRef() != m_view.GetCaret().GetCaretLayoutPos().GetY2() ){
 				m_colorIdxBackLine = COLORIDX_TEXT;
 				bChange = true;
 			}
 		}else{
-			if( m_pDispPos->GetLayoutLineRef() == m_pcView->GetCaret().GetCaretLayoutPos().GetY2() ){
+			if( m_position.GetLayoutLineRef() == m_view.GetCaret().GetCaretLayoutPos().GetY2() ){
 				m_colorIdxBackLine = COLORIDX_CARETLINEBG;
 				bChange = true;
 			}
 		}
 	}
 	//偶数行の背景色
-	CTypeSupport cEvenLineBg(m_pcView, COLORIDX_EVENLINEBG);
-	if( cEvenLineBg.IsDisp() && !m_pcView->m_bMiniMap && m_colorIdxBackLine != COLORIDX_CARETLINEBG ){
+	CTypeSupport cEvenLineBg(&m_view, COLORIDX_EVENLINEBG);
+	if( cEvenLineBg.IsDisp() && !m_view.m_bMiniMap && m_colorIdxBackLine != COLORIDX_CARETLINEBG ){
 		if( m_colorIdxBackLine == COLORIDX_EVENLINEBG ){
-			if( m_pDispPos->GetLayoutLineRef() % 2 == 0 ){
+			if( m_position.GetLayoutLineRef() % 2 == 0 ){
 				m_colorIdxBackLine = COLORIDX_TEXT;
 				bChange = true;
 			}
 		}else{
-			if( m_pDispPos->GetLayoutLineRef() % 2 == 1 ){
+			if( m_position.GetLayoutLineRef() % 2 == 1 ){
 				m_colorIdxBackLine = COLORIDX_EVENLINEBG;
 				bChange = true;
 			}
@@ -129,22 +139,13 @@ bool SColorStrategyInfo::CheckChangeColor(const CStringRef& cLineStr)
 */
 void SColorStrategyInfo::DoChangeColor(CColor3Setting *pcColor)
 {
-	if(m_pStrategySelect){
-		m_cIndex.eColorIndex = m_pStrategySelect->GetStrategyColor();
-	}else if(m_pStrategyFound){
-		m_cIndex.eColorIndex = m_pStrategyFound->GetStrategyColor();
-	}else{
-		m_cIndex.eColorIndex = CColorStrategy::GetStrategyColorSafe(m_pStrategy);
-	}
-
-	if(m_pStrategyFound){
-		m_cIndex.eColorIndex2 = m_pStrategyFound->GetStrategyColor();
-	}else{
-		m_cIndex.eColorIndex2 = CColorStrategy::GetStrategyColorSafe(m_pStrategy);
-	}
-
-	m_cIndex.eColorIndexBg = m_colorIdxBackLine;
-
+	const auto withoutSelection = m_pStrategyFound
+		? m_pStrategyFound->GetStrategyColor()
+		: CColorStrategy::GetStrategyColorSafe(m_pStrategy);
+	const auto foreground = m_pStrategySelect
+		? m_pStrategySelect->GetStrategyColor()
+		: withoutSelection;
+	m_cIndex = CColor3Setting(foreground, withoutSelection, m_colorIdxBackLine);
 	*pcColor = m_cIndex;
 }
 
@@ -155,48 +156,33 @@ void SColorStrategyInfo::DoChangeColor(CColor3Setting *pcColor)
 CColorStrategyPool::CColorStrategyPool()
 {
 	m_pcView = &(CEditWnd::getInstance()->GetView(0));
-	m_pcSelectStrategy = new CColor_Select();
-	m_pcFoundStrategy = new CColor_Found();
-//	m_vStrategies.push_back(new CColor_Found);				// マッチ文字列
-	m_vStrategies.push_back(new CColor_RegexKeyword);		// 正規表現キーワード
-	m_vStrategies.push_back(new CColor_Heredoc);			// ヒアドキュメント
-	m_vStrategies.push_back(new CColor_BlockComment(COLORIDX_BLOCK1));	// ブロックコメント
-	m_vStrategies.push_back(new CColor_BlockComment(COLORIDX_BLOCK2));	// ブロックコメント2
-	m_vStrategies.push_back(new CColor_LineComment);		// 行コメント
-	m_vStrategies.push_back(new CColor_SingleQuote);		// シングルクォーテーション文字列
-	m_vStrategies.push_back(new CColor_DoubleQuote);		// ダブルクォーテーション文字列
-	m_vStrategies.push_back(new CColor_Url);				// URL
-	m_vStrategies.push_back(new CColor_Numeric);			// 半角数字
-	m_vStrategies.push_back(new CColor_KeywordSet);			// キーワードセット
+	m_pcSelectStrategy = std::make_unique<CColor_Select>();
+	m_pcFoundStrategy = std::make_unique<CColor_Found>();
+	m_vStrategies.push_back(std::make_unique<CColor_RegexKeyword>());		// 正規表現キーワード
+	m_vStrategies.push_back(std::make_unique<CColor_Heredoc>());			// ヒアドキュメント
+	m_vStrategies.push_back(std::make_unique<CColor_BlockComment>(COLORIDX_BLOCK1));	// ブロックコメント
+	m_vStrategies.push_back(std::make_unique<CColor_BlockComment>(COLORIDX_BLOCK2));	// ブロックコメント2
+	m_vStrategies.push_back(std::make_unique<CColor_LineComment>());		// 行コメント
+	m_vStrategies.push_back(std::make_unique<CColor_SingleQuote>());		// シングルクォーテーション文字列
+	m_vStrategies.push_back(std::make_unique<CColor_DoubleQuote>());		// ダブルクォーテーション文字列
+	m_vStrategies.push_back(std::make_unique<CColor_Url>());				// URL
+	m_vStrategies.push_back(std::make_unique<CColor_Numeric>());			// 半角数字
+	m_vStrategies.push_back(std::make_unique<CColor_KeywordSet>(
+		m_pShareData->EditCommonSettings().m_sSpecialKeyword.m_CKeyWordSetMgr));			// キーワードセット
 
 	// 設定更新
 	OnChangeSetting();
 }
 
-CColorStrategyPool::~CColorStrategyPool()
-{
-	SAFE_DELETE(m_pcSelectStrategy);
-	SAFE_DELETE(m_pcFoundStrategy);
-	m_vStrategiesDisp.clear();
-	int size = (int)m_vStrategies.size();
-	for(int i = 0; i < size; i++ ){
-		delete m_vStrategies[i];
-	}
-	m_vStrategies.clear();
-}
+CColorStrategyPool::~CColorStrategyPool() = default;
 
 CColorStrategy*	CColorStrategyPool::GetStrategyByColor(EColorIndexType eColor) const
 {
 	if( COLORIDX_SEARCH <= eColor && eColor <= COLORIDX_SEARCHTAIL ){
-		return m_pcFoundStrategy;
+		return m_pcFoundStrategy.get();
 	}
-	int size = (int)m_vStrategiesDisp.size();
-	for(int i = 0; i < size; i++ ){
-		if(m_vStrategiesDisp[i]->GetStrategyColor()==eColor){
-			return m_vStrategiesDisp[i];
-		}
-	}
-	return nullptr;
+	const auto match = std::ranges::find(m_vStrategiesDisp, eColor, &CColorStrategy::GetStrategyColor);
+	return match == m_vStrategiesDisp.end() ? nullptr : *match;
 }
 
 void CColorStrategyPool::NotifyOnStartScanLogic()
@@ -243,15 +229,17 @@ void CColorStrategyPool::OnChangeSetting(void)
 {
 	m_vStrategiesDisp.clear();
 
-	m_pcSelectStrategy->Update();
-	m_pcFoundStrategy->Update();
+	const auto& type = CEditDoc::GetInstance(0)->m_cDocType.GetDocumentAttribute();
+	const bool extendedEol = m_pShareData->CommonSettings().m_sEdit.m_bEnableExtEol;
+	m_pcSelectStrategy->Update(type, extendedEol);
+	m_pcFoundStrategy->Update(type, extendedEol);
 	int size = (int)m_vStrategies.size();
 	for(int i = 0; i < size; i++){
-		m_vStrategies[i]->Update();
+		m_vStrategies[i]->Update(type, extendedEol);
 
 		// 色分け表示対象であれば登録
 		if( m_vStrategies[i]->Disp() ){
-			m_vStrategiesDisp.push_back(m_vStrategies[i]);
+			m_vStrategiesDisp.push_back(m_vStrategies[i].get());
 		}
 	}
 
@@ -264,7 +252,6 @@ void CColorStrategyPool::OnChangeSetting(void)
 	m_pcDoubleQuote = static_cast<CColor_DoubleQuote*>(GetStrategyByColor(COLORIDX_WSTRING));	// ダブルクォーテーション文字列
 
 	// 色分けをしない場合に、処理をスキップできるように確認する
-	const STypeConfig& type = CEditDoc::GetInstance(0)->m_cDocType.GetDocumentAttribute();
 	EColorIndexType bSkipColorTypeTable[] = {
 		COLORIDX_DIGIT,
 		COLORIDX_COMMENT,
@@ -291,26 +278,26 @@ void CColorStrategyPool::OnChangeSetting(void)
 			nKeyword1 = n;
 		}
 		if( COLORIDX_KEYWORD1 <= bSkipColorTypeTable[n] && bSkipColorTypeTable[n] <= COLORIDX_KEYWORD10 ){
-			if( type.m_nKeyWordSetIdx[n - nKeyword1] == -1 ){
+			if( type.Syntax().KeywordSets()[n - nKeyword1] == -1 ){
 				bUnuseKeyword = true; // -1以降は無効
 			}
-			if( !bUnuseKeyword && type.m_ColorInfoArr[bSkipColorTypeTable[n]].m_bDisp ){
+			if( !bUnuseKeyword && type.Syntax().Colors()[bSkipColorTypeTable[n]].Visible() ){
 				m_bSkipBeforeLayoutGeneral = false;
 				break;
 			}
-		}else if( type.m_ColorInfoArr[bSkipColorTypeTable[n]].m_bDisp ){
+		}else if( type.Syntax().Colors()[bSkipColorTypeTable[n]].Visible() ){
 			m_bSkipBeforeLayoutGeneral = false;
 			break;
 		}
 	}
 	if( m_bSkipBeforeLayoutGeneral ){
-		if( type.m_bUseRegexKeyword ){
+		if( type.Syntax().UsesRegexKeywords() ){
 			m_bSkipBeforeLayoutGeneral = false;
 		}
 	}
 	m_bSkipBeforeLayoutFound = true;
 	for(int n = COLORIDX_SEARCH; n <= COLORIDX_SEARCHTAIL; n++ ){
-		if( type.m_ColorInfoArr[n].m_bDisp ){
+		if( type.Syntax().Colors()[n].Visible() ){
 			m_bSkipBeforeLayoutFound = false;
 			break;
 		}

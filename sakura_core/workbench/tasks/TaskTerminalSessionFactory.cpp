@@ -6,6 +6,7 @@
  */
 
 #include "StdAfx.h"
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/tasks/TaskTerminalSessionFactory.h"
 
@@ -43,7 +44,7 @@ bool IsBounded(const std::wstring_view value, const std::size_t maximum) noexcep
 
 bool IsValidSize(const terminal::TerminalSize size) noexcept
 {
-	return size.columns != 0 && size.rows != 0 && size.columns <= kMaximumTerminalColumns && size.rows <= kMaximumTerminalRows;
+	return size.Columns() != 0 && size.Rows() != 0 && size.Columns() <= kMaximumTerminalColumns && size.Rows() <= kMaximumTerminalRows;
 }
 
 bool IsValidShellRequest(const std::wstring_view command, const std::span<const std::wstring> arguments,
@@ -62,11 +63,11 @@ bool IsValidShellRequest(const std::wstring_view command, const std::span<const 
 bool IsValidProcessRequest(const TaskTerminalLaunchRequest& request) noexcept
 {
 	const auto& options = request.terminalLaunchOptions;
-	if (options.executablePath.empty() || !IsBounded(options.executablePath, kMaximumCommandCharacters)
-		|| options.arguments.size() > kMaximumArguments || !IsBounded(options.workingDirectory, kMaximumWorkingDirectoryCharacters)
-		|| !IsValidSize(options.initialSize)) return false;
-	std::size_t total = options.executablePath.size() + options.workingDirectory.size();
-	for (const auto& argument : options.arguments) {
+	if (options.ExecutablePath().empty() || !IsBounded(options.ExecutablePath(), kMaximumCommandCharacters)
+		|| options.Arguments().size() > kMaximumArguments || !IsBounded(options.WorkingDirectory(), kMaximumWorkingDirectoryCharacters)
+		|| !IsValidSize(options.InitialSize())) return false;
+	std::size_t total = options.ExecutablePath().size() + options.WorkingDirectory().size();
+	for (const auto& argument : options.Arguments()) {
 		if (!IsBounded(argument, kMaximumArgumentCharacters) || argument.size() > kMaximumSerializedCommandCharacters - total) return false;
 		total += argument.size();
 	}
@@ -91,38 +92,45 @@ public:
 		if (!shared) return TaskExecutionSessionStartResult::Failure(kErrorOperationAborted, L"Task terminal session is unavailable.");
 		{
 			const std::lock_guard lock(shared->mutex);
-			if (shared->started || shared->starting || shared->closed)
+			if (shared->terminal || shared->starting || shared->closed)
 				return TaskExecutionSessionStartResult::Failure(kErrorInvalidParameter, L"Task terminal session was already started or closed.");
 			shared->starting = true;
 		}
-		auto fail = [&shared](const std::uint32_t errorCode, std::wstring diagnostic) {
-			const std::lock_guard lock(shared->mutex);
-			shared->starting = false;
-			return TaskExecutionSessionStartResult::Failure(errorCode, std::move(diagnostic));
-		};
+		// Keep admission reserved through unwinding, including a throwing
+		// launch policy. Once published, the terminal itself prevents reuse
+		// and remains available to the service's close and wait path.
+		struct StartReservation final {
+			Shared& owner;
+			~StartReservation()
+			{
+				const std::lock_guard lock(owner.mutex);
+				owner.starting = false;
+			}
+		} reservation{ *shared };
 
 		terminal::TerminalLaunchOptions options;
 		if (request.executionKind == ETaskExecutionKind::Process) {
 			if (!request.shellCommand.empty() || !request.shellArguments.empty() || request.shellCommandIsPath || !IsValidProcessRequest(request))
-				return fail(kErrorInvalidParameter, L"Process task contains shell fields or invalid launch data.");
+				return TaskExecutionSessionStartResult::Failure(kErrorInvalidParameter, L"Process task contains shell fields or invalid launch data.");
 			options = request.terminalLaunchOptions;
 		} else if (request.executionKind == ETaskExecutionKind::Shell) {
-			if (!request.terminalLaunchOptions.executablePath.empty() || !request.terminalLaunchOptions.arguments.empty()
-				|| !IsValidShellRequest(request.shellCommand, request.shellArguments, request.terminalLaunchOptions.workingDirectory,
-					request.terminalLaunchOptions.initialSize))
-				return fail(kErrorInvalidParameter, L"Shell task contains process fields or invalid launch data.");
-			if (!shared->shellPolicy) return fail(kErrorFileNotFound, L"No task shell launch policy is available.");
+			if (!request.terminalLaunchOptions.ExecutablePath().empty() || !request.terminalLaunchOptions.Arguments().empty()
+				|| !IsValidShellRequest(request.shellCommand, request.shellArguments, request.terminalLaunchOptions.WorkingDirectory(),
+					request.terminalLaunchOptions.InitialSize()))
+				return TaskExecutionSessionStartResult::Failure(kErrorInvalidParameter, L"Shell task contains process fields or invalid launch data.");
+			if (!shared->shellPolicy) return TaskExecutionSessionStartResult::Failure(kErrorFileNotFound, L"No task shell launch policy is available.");
 			auto resolved = shared->shellPolicy->Resolve(request.shellCommand, request.shellArguments,
-				request.terminalLaunchOptions.workingDirectory, request.terminalLaunchOptions.initialSize, request.shellCommandIsPath);
-			if (!resolved.succeeded) return fail(resolved.errorCode, std::move(resolved.diagnostic));
-			options = std::move(resolved.options);
-			options.environmentOverrides.insert(options.environmentOverrides.end(),
-				request.terminalLaunchOptions.environmentOverrides.begin(), request.terminalLaunchOptions.environmentOverrides.end());
+				request.terminalLaunchOptions.WorkingDirectory(), request.terminalLaunchOptions.InitialSize(), request.shellCommandIsPath);
+			if (!resolved.Succeeded()) {
+				return TaskExecutionSessionStartResult::Failure(resolved.ErrorCode(), std::move(resolved).Diagnostic());
+			}
+			options = std::move(resolved).Options();
+			options.AppendEnvironment(request.terminalLaunchOptions.EnvironmentOverrides());
 		} else {
-			return fail(kErrorInvalidParameter, L"Unsupported task execution kind.");
+			return TaskExecutionSessionStartResult::Failure(kErrorInvalidParameter, L"Unsupported task execution kind.");
 		}
 
-		if (!shared->createSession) return fail(kErrorFileNotFound, L"No terminal session creator is available.");
+		if (!shared->createSession) return TaskExecutionSessionStartResult::Failure(kErrorFileNotFound, L"No terminal session creator is available.");
 		terminal::TerminalSessionCallbacks terminalCallbacks;
 		std::weak_ptr<Shared> weak = shared;
 		terminalCallbacks.outputAvailable = [weak] {
@@ -133,12 +141,12 @@ public:
 		};
 
 		std::unique_ptr<terminal::CTerminalSession> created;
-		try {
+		if (!platform::foundation::CallbackBoundary::Try([&] {
 			created = shared->createSession(std::move(terminalCallbacks));
-		} catch (...) {
-			return fail(kErrorOperationAborted, L"Terminal session creation threw an exception.");
+		})) {
+			return TaskExecutionSessionStartResult::Failure(kErrorOperationAborted, L"Terminal session creation threw an exception.");
 		}
-		if (!created) return fail(kErrorFileNotFound, L"Terminal session creator returned no session.");
+		if (!created) return TaskExecutionSessionStartResult::Failure(kErrorFileNotFound, L"Terminal session creator returned no session.");
 		const auto createdShared = std::shared_ptr<terminal::CTerminalSession>(std::move(created));
 		bool closeAfterStart = false;
 		{
@@ -150,15 +158,9 @@ public:
 		if (!start.succeeded) {
 			const std::lock_guard lock(shared->mutex);
 			shared->terminal.reset();
-			shared->starting = false;
-			return TaskExecutionSessionStartResult::Failure(start.errorCode, start.diagnostic);
+			return TaskExecutionSessionStartResult::Failure(start.errorCode, start.Diagnostic());
 		}
 		if (closeAfterStart) createdShared->BeginClose();
-		{
-			const std::lock_guard lock(shared->mutex);
-			shared->starting = false;
-			shared->started = true;
-		}
 		return TaskExecutionSessionStartResult::Success();
 	}
 
@@ -209,7 +211,9 @@ public:
 	}
 
 private:
-	struct Shared final {
+	class Shared final {
+		friend class CTaskTerminalExecutionSession;
+	public:
 		Shared(std::shared_ptr<ITaskShellLaunchPolicy> shellPolicyValue, TerminalSessionCreator createSessionValue,
 			TaskTerminalOutputSink outputSinkValue, TaskExecutionSessionCallbacks callbacksValue)
 			: shellPolicy(std::move(shellPolicyValue)), createSession(std::move(createSessionValue)), outputSink(std::move(outputSinkValue)), callbacks(std::move(callbacksValue)) {}
@@ -234,11 +238,13 @@ private:
 					if (!current) break;
 					const auto bytes = current->DrainOutput();
 					if (!bytes.empty()) {
+						// The UI sink and the per-run matcher are independent.
+						// Neither consumer owns the drain or the terminal outcome.
 						if (outputSink) {
-							try { outputSink(bytes); } catch (...) {}
+							(void)platform::foundation::CallbackBoundary::Try([&] { outputSink(bytes); });
 						}
 						if (callbacks.output) {
-							try { callbacks.output(bytes); } catch (...) {}
+							(void)platform::foundation::CallbackBoundary::Try([&] { callbacks.output(bytes); });
 						}
 					}
 					const bool requested = drainRequested.exchange(false, std::memory_order_acq_rel);
@@ -261,8 +267,7 @@ private:
 			// Flush trailing output before the terminal state is published so a
 			// consumer sees the complete stream the terminal parser consumed.
 			DrainAvailableOutput();
-			TaskExecutionSessionCallbacks callbackCopy;
-			TaskSessionExit exit;
+			ETaskSessionExitKind kind;
 			{
 				const std::lock_guard lock(mutex);
 				if (completionDelivered) return;
@@ -276,29 +281,34 @@ private:
 					return;
 				}
 				completionDelivered = true;
-				if (cancelRequested) exit.kind = ETaskSessionExitKind::Cancelled;
-				else if (completion.kind == terminal::TerminalSessionCompletionKind::Failed) exit.kind = ETaskSessionExitKind::Failed;
-				else exit.kind = ETaskSessionExitKind::Exited;
-				exit.exitCode = completion.exitCode;
-				if (completion.kind == terminal::TerminalSessionCompletionKind::Failed) {
-					exit.diagnostic = L"Terminal session failed after startup (error " + std::to_wstring(completion.errorCode) + L").";
-				}
-				callbackCopy = callbacks;
+				if (cancelRequested) kind = ETaskSessionExitKind::Cancelled;
+				else if (completion.kind == terminal::TerminalSessionCompletionKind::Failed) kind = ETaskSessionExitKind::Failed;
+				else kind = ETaskSessionExitKind::Exited;
 			}
-			if (callbackCopy.exited) {
-				try { callbackCopy.exited(std::move(exit)); } catch (...) {}
+			// The weak callback pinned this Shared until Complete returns.
+			// Never copy arbitrary callback captures under the lock, or let
+			// optional diagnostic formatting prevent the claimed delivery.
+			if (!callbacks.exited) return;
+			std::wstring diagnostic;
+			if (completion.kind == terminal::TerminalSessionCompletionKind::Failed) {
+				(void)platform::foundation::CallbackBoundary::Try([&] {
+					diagnostic = L"Terminal session failed after startup (error " + std::to_wstring(completion.errorCode) + L").";
+				});
 			}
+			(void)platform::foundation::CallbackBoundary::Try([&] {
+				callbacks.exited({ kind, completion.exitCode, std::move(diagnostic) });
+			});
 		}
 
+	private:
 		std::mutex mutex;
-		std::shared_ptr<ITaskShellLaunchPolicy> shellPolicy;
-		TerminalSessionCreator createSession;
-		TaskTerminalOutputSink outputSink;
-		TaskExecutionSessionCallbacks callbacks;
+		const std::shared_ptr<ITaskShellLaunchPolicy> shellPolicy;
+		const TerminalSessionCreator createSession;
+		const TaskTerminalOutputSink outputSink;
+		const TaskExecutionSessionCallbacks callbacks;
 		std::shared_ptr<terminal::CTerminalSession> terminal;
 		std::atomic_bool draining{};
 		std::atomic_bool drainRequested{};
-		bool started{};
 		bool starting{};
 		bool closed{};
 		bool cancelRequested{};
@@ -315,18 +325,16 @@ TerminalSessionCreator DefaultSessionCreator()
 	};
 }
 
-class CDefaultTaskTerminalSessionFactory final : public ITaskExecutionSessionFactory {
+class NativeTaskShell final {
 public:
-	explicit CDefaultTaskTerminalSessionFactory(TaskTerminalOutputSink outputSink)
-		: m_profiles(m_locatorProvider)
-		, m_shellPolicy(std::make_shared<PowerShellTaskShellLaunchPolicy>(m_profiles))
-		, m_factory(m_shellPolicy, {}, std::move(outputSink))
-	{
-	}
+	NativeTaskShell() : m_profiles(m_locatorProvider), m_policy(m_profiles) {}
 
-	std::unique_ptr<ITaskExecutionSession> Create(const TaskExecutionSessionCallbacks& callbacks) override
+	[[nodiscard]] static std::shared_ptr<ITaskShellLaunchPolicy> CreatePolicy()
 	{
-		return m_factory.Create(callbacks);
+		// The session can outlive the factory. Alias the policy into the
+		// shared object that also owns every service borrowed during Resolve.
+		auto shell = std::make_shared<NativeTaskShell>();
+		return { shell, &shell->m_policy };
 	}
 
 private:
@@ -334,8 +342,7 @@ private:
 	// profiles borrow the native locator provider.
 	terminal::NativePowerShellLocatorProvider m_locatorProvider;
 	terminal::PowerShellLocator m_profiles;
-	std::shared_ptr<PowerShellTaskShellLaunchPolicy> m_shellPolicy;
-	CTaskTerminalSessionFactory m_factory;
+	PowerShellTaskShellLaunchPolicy m_policy;
 };
 
 } // namespace
@@ -352,12 +359,12 @@ TaskShellLaunchResult PowerShellTaskShellLaunchPolicy::Resolve(const std::wstrin
 		return TaskShellLaunchResult::Failure(kErrorInvalidParameter, L"Shell task contains invalid command, argument, working-directory, or terminal-size data.");
 
 	std::optional<terminal::TerminalProfile> profile;
-	try {
-		profile = m_profiles.DiscoverProfiles().defaultCandidate;
-	} catch (...) {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		profile = m_profiles.DiscoverProfiles().TakeDefaultCandidate();
+	})) {
 		return TaskShellLaunchResult::Failure(kErrorFileNotFound, L"Terminal profile discovery failed.");
 	}
-	if (!profile || profile->path.empty() || !IsBounded(profile->path, kMaximumCommandCharacters))
+	if (!profile || profile->Path().empty() || !IsBounded(profile->Path(), kMaximumCommandCharacters))
 		return TaskShellLaunchResult::Failure(kErrorFileNotFound, L"No valid default PowerShell terminal profile is available.");
 
 	std::wstring script = commandIsPath ? L"& " + QuoteArgument(command) : std::wstring(command);
@@ -370,12 +377,8 @@ TaskShellLaunchResult PowerShellTaskShellLaunchPolicy::Resolve(const std::wstrin
 		script += literal;
 	}
 
-	terminal::TerminalLaunchOptions options;
-	options.executablePath = std::move(profile->path);
-	options.arguments = { L"-NoLogo", L"-Command", std::move(script) };
-	options.workingDirectory.assign(workingDirectory);
-	options.initialSize = initialSize;
-	return TaskShellLaunchResult::Success(std::move(options));
+	return TaskShellLaunchResult::Success({ std::move(*profile).TakePath(),
+		{ L"-NoLogo", L"-Command", std::move(script) }, std::wstring(workingDirectory), initialSize });
 }
 
 std::wstring PowerShellTaskShellLaunchPolicy::QuoteArgument(const std::wstring_view value)
@@ -391,6 +394,13 @@ std::wstring PowerShellTaskShellLaunchPolicy::QuoteArgument(const std::wstring_v
 	return result;
 }
 
+CTaskTerminalSessionFactory::CTaskTerminalSessionFactory(std::shared_ptr<ITaskShellLaunchPolicy> shellPolicy)
+	: CTaskTerminalSessionFactory(std::move(shellPolicy), DefaultSessionCreator()) {}
+
+CTaskTerminalSessionFactory::CTaskTerminalSessionFactory(std::shared_ptr<ITaskShellLaunchPolicy> shellPolicy,
+	TerminalSessionCreator createSession)
+	: CTaskTerminalSessionFactory(std::move(shellPolicy), std::move(createSession), {}) {}
+
 CTaskTerminalSessionFactory::CTaskTerminalSessionFactory(std::shared_ptr<ITaskShellLaunchPolicy> shellPolicy,
 	TerminalSessionCreator createSession, TaskTerminalOutputSink outputSink)
 	: m_shellPolicy(std::move(shellPolicy)), m_createSession(createSession ? std::move(createSession) : DefaultSessionCreator()), m_outputSink(std::move(outputSink))
@@ -404,7 +414,8 @@ std::unique_ptr<ITaskExecutionSession> CTaskTerminalSessionFactory::Create(const
 
 std::shared_ptr<ITaskExecutionSessionFactory> CreateDefaultTaskTerminalSessionFactory(TaskTerminalOutputSink outputSink)
 {
-	return std::make_shared<CDefaultTaskTerminalSessionFactory>(std::move(outputSink));
+	return std::make_shared<CTaskTerminalSessionFactory>(NativeTaskShell::CreatePolicy(),
+		TerminalSessionCreator{}, std::move(outputSink));
 }
 
 } // namespace workbench::tasks

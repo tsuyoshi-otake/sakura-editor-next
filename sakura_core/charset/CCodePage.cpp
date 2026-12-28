@@ -10,6 +10,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "StdAfx.h"
+#include <memory>
+#include "cxx/WindowMessage.hpp"
 #include "CCodePage.h"
 #include "charcode.h"
 #include "codechecker.h"
@@ -101,7 +103,8 @@ EConvertResult CCodePage::CPToUnicode(const CMemory& cSrc, CNativeW* pDst, int c
 	UINT codepage = CodePageExToMSCP(codepageEx);
 	int nDstCch = MultiByteToWideChar2(codepage, nToWideCharFlags, pSrc, nSrcLen, nullptr, 0);
 	// 変換先バッファサイズとその確保
-	wchar_t* pDstBuffer = new (std::nothrow) wchar_t[nDstCch];
+	std::unique_ptr<wchar_t[]> buffer{ new (std::nothrow) wchar_t[nDstCch] };
+	auto* const pDstBuffer = buffer.get();
 	if( pDstBuffer == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -111,7 +114,6 @@ EConvertResult CCodePage::CPToUnicode(const CMemory& cSrc, CNativeW* pDst, int c
 	EConvertResult ret = CPToUni(pSrc, nSrcLen, pDstBuffer, nDstCch, nDstLen, codepage);
 
 	pDst->_GetMemory()->SetRawDataHoldBuffer( pDstBuffer, nDstLen*sizeof(wchar_t) );
-	delete [] pDstBuffer;
 
 	return ret;
 }
@@ -182,7 +184,8 @@ EConvertResult CCodePage::UnicodeToCP(const CNativeW& cSrc, CMemory* pDst, int c
 #endif
 		return RESULT_FAILURE;
 	}
-	char* pDstBuffer = new (std::nothrow) char[nBuffSize];
+	std::unique_ptr<char[]> buffer{ new (std::nothrow) char[nBuffSize] };
+	auto* const pDstBuffer = buffer.get();
 	if( pDstBuffer == nullptr ){
 		return RESULT_FAILURE;
 	}
@@ -192,87 +195,83 @@ EConvertResult CCodePage::UnicodeToCP(const CNativeW& cSrc, CMemory* pDst, int c
 	EConvertResult ret = UniToCP(pSrc, nSrcLen, pDstBuffer, nBuffSize, nDstLen, codepage);
 	// pMem を更新
 	pDst->SetRawDataHoldBuffer(pDstBuffer, nDstLen);
-	delete [] pDstBuffer;
 	return ret;
 }
 
-// 文字コード表示用	UNICODE → Hex 変換
-EConvertResult CCodePage::UnicodeToHex(const wchar_t* cSrc, const int iSLen, WCHAR* pDst, const CommonSetting_Statusbar* psStatusbar)
+int CCodePage::GetNameNormal(std::span<WCHAR> outName, int charcodeEx)
 {
-	// コードの特性がわからないので何もしない
-	return CCodeBase::UnicodeToHex(cSrc, iSLen, pDst, psStatusbar);
-}
-
-int CCodePage::GetNameNormal(LPWSTR outName, int charcodeEx)
-{
+	if( outName.empty() ) return 0;
 	if( IsValidCodeType(charcodeEx) ){
-		wcscpy(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Normal());
+		auto_strcpy_s(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Normal());
 		return 1;
 	}
 	UINT codepage = CodePageExToMSCP(charcodeEx);
 	if( codepage == CP_ACP ){
-		wcscpy(outName, L"CP_ACP");
+		auto_strcpy_s(outName, L"CP_ACP");
 	}else if( codepage == CP_OEMCP ){
-		wcscpy(outName, L"CP_OEM");
+		auto_strcpy_s(outName, L"CP_OEM");
 	}else{
-		auto_sprintf(outName, L"CP%d", codepage);
+		auto_sprintf_s(outName, L"CP%d", codepage);
 	}
 	return 2;
 }
 
-int CCodePage::GetNameShort(LPWSTR outName, int charcodeEx)
+int CCodePage::GetNameShort(std::span<WCHAR> outName, int charcodeEx)
 {
+	if( outName.empty() ) return 0;
 	if( IsValidCodeType(charcodeEx) ){
-		wcscpy(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Short());
+		auto_strcpy_s(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Short());
 		return 1;
 	}
 	UINT codepage = CodePageExToMSCP(charcodeEx);
 	if( codepage == CP_ACP ){
-		wcscpy(outName, L"cp_acp");
+		auto_strcpy_s(outName, L"cp_acp");
 	}else if( codepage == CP_OEMCP ){
-		wcscpy(outName, L"cp_oem");
+		auto_strcpy_s(outName, L"cp_oem");
 	}else{
-		auto_sprintf(outName, L"cp%d", codepage);
+		auto_sprintf_s(outName, L"cp%d", codepage);
 	}
 	return 2;
 }
 
-int CCodePage::GetNameLong(LPWSTR outName, int charcodeEx)
+int CCodePage::GetNameLong(std::span<WCHAR> outName, int charcodeEx)
 {
+	if( outName.empty() ) return 0;
 	if( IsValidCodeType(charcodeEx) ){
-		wcscpy(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Normal());
+		auto_strcpy_s(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Normal());
 		return 1;
 	}
 	UINT codepage = CodePageExToMSCP(charcodeEx);
 	if( codepage == CP_ACP ){
-		wcscpy(outName, L"CP_ACP");
+		auto_strcpy_s(outName, L"CP_ACP");
 	}else if( codepage == CP_OEMCP ){
-		wcscpy(outName, L"CP_OEMCP");
+		auto_strcpy_s(outName, L"CP_OEMCP");
 	}else{
 		CPINFOEX cpInfo;
 		cpInfo.CodePageName[0] = L'\0';
 		if( ::GetCPInfoEx(codepage, 0, &cpInfo) ){
-			wcscpy(outName, cpInfo.CodePageName);
+			auto_strcpy_s(outName, cpInfo.CodePageName);
 		}else{
-			auto_sprintf(outName, L"CP%d", codepage);
+			auto_sprintf_s(outName, L"CP%d", codepage);
 		}
 	}
 	return 2;
 }
 
-int CCodePage::GetNameBracket(LPWSTR outName, int charcodeEx)
+int CCodePage::GetNameBracket(std::span<WCHAR> outName, int charcodeEx)
 {
+	if( outName.empty() ) return 0;
 	if( IsValidCodeType(charcodeEx) ){
-		wcscpy(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Bracket());
+		auto_strcpy_s(outName, CCodeTypeName(static_cast<ECodeType>(charcodeEx)).Bracket());
 		return 1;
 	}
 	UINT codepage = CodePageExToMSCP(charcodeEx);
 	if( codepage == CP_ACP ){
-		wcscpy(outName, L"  [CP_ACP]");
+		auto_strcpy_s(outName, L"  [CP_ACP]");
 	}else if( codepage == CP_OEMCP ){
-		wcscpy(outName, L"  [CP_OEM]");
+		auto_strcpy_s(outName, L"  [CP_OEM]");
 	}else{
-		auto_sprintf(outName, L"  [CP%d]", charcodeEx);
+		auto_sprintf_s(outName, L"  [CP%d]", charcodeEx);
 	}
 	return 2;
 }
@@ -395,29 +394,70 @@ BOOL CALLBACK CCodePage::CallBackEnumCodePages( LPCWSTR pCodePageString )
 	return TRUE;
 }
 
-int CCodePage::AddComboCodePages([[maybe_unused]] HWND hwnd, HWND combo, int nSelCode)
+namespace {
+int AddEncodingChoice(cxx::WindowMessage::Handle combo, const wchar_t* label, int code)
 {
-	int nSel = -1;
-	int nIdx = ApiWrap::Combo_AddString( combo, L"CP_ACP" );
-	ApiWrap::Combo_SetItemData( combo, nIdx, CODE_CPACP );
-	if( nSelCode == CODE_CPACP ){
-		ApiWrap::Combo_SetCurSel(combo, nIdx);
-		nSel = nIdx;
+	const int index = ApiWrap::Combo_AddString(combo, label);
+	if (index < 0) return CB_ERR;
+	if (ApiWrap::Combo_SetItemData(combo, index, code) == CB_ERR) {
+		ApiWrap::Combo_DeleteString(combo, index);
+		return CB_ERR;
 	}
-	nIdx = ApiWrap::Combo_AddString( combo, L"CP_OEM" );
-	if( nSelCode == CODE_CPOEM ){
-		ApiWrap::Combo_SetCurSel(combo, nIdx);
-		nSel = nIdx;
-	}
-	ApiWrap::Combo_SetItemData( combo, nIdx, CODE_CPOEM );
-	CCodePage::CodePageList& cpList = CCodePage::GetCodePageList();
-	for( auto it = cpList.cbegin(); it != cpList.cend(); ++it ){
-		nIdx = ApiWrap::Combo_AddString(combo, it->second.c_str());
-		ApiWrap::Combo_SetItemData(combo, nIdx, it->first);
-		if( nSelCode == it->first ){
-			ApiWrap::Combo_SetCurSel(combo, nIdx);
-			nSel = nIdx;
+	return index;
+}
+}
+
+bool CCodePage::InitializeEncodingCombo(cxx::WindowMessage::Handle combo,
+	ECodeType requested, bool includeAutoDetect)
+{
+	if (!combo) return false;
+	ApiWrap::Combo_ResetContent(combo);
+	bool selected = false;
+	for (std::size_t i = 0; i < CCodeTypesForCombobox::GetCount(); ++i) {
+		const auto code = CCodeTypesForCombobox::GetCode(i);
+		if (!includeAutoDetect && code == CODE_AUTODETECT) continue;
+		const int index = AddEncodingChoice(combo, CCodeTypesForCombobox::GetName(i), code);
+		if (index != CB_ERR && code == requested) {
+			selected = ApiWrap::Combo_SetCurSel(combo, index) != CB_ERR;
 		}
+	}
+	return selected;
+}
+
+ECodeType CCodePage::SelectedEncoding(cxx::WindowMessage::Handle combo)
+{
+	if (!combo) return CODE_NONE;
+	const auto index = ApiWrap::Combo_GetCurSel(combo);
+	if (index == CB_ERR) return CODE_NONE;
+	const auto data = ApiWrap::Combo_GetItemData(combo, index);
+	if (!std::in_range<int>(data)) return CODE_NONE;
+	const int code = static_cast<int>(data);
+	if (code == CODE_AUTODETECT || IsValidCodeOrCPType(code)) return static_cast<ECodeType>(code);
+	return CODE_NONE;
+}
+
+void CCodePage::UpdateBomCheck(cxx::WindowMessage::Handle check, ECodeType selected,
+	ECodeType original, bool originalBom)
+{
+	CCodeTypeName encoding(selected);
+	const bool supported = selected != CODE_NONE && encoding.UseBom();
+	const bool checked = supported && (selected == original ? originalBom : encoding.IsBomDefOn());
+	::EnableWindow(check, supported);
+	ApiWrap::BtnCtl_SetCheck(check, checked ? BST_CHECKED : BST_UNCHECKED);
+}
+
+int CCodePage::AddComboCodePages(cxx::WindowMessage::Handle combo, int nSelCode)
+{
+	if (!combo) return CB_ERR;
+	int nSel = CB_ERR;
+	const auto add = [&](const wchar_t* name, int code) {
+		const auto index = AddEncodingChoice(combo, name, code);
+		if (index != CB_ERR && code == nSelCode) nSel = ApiWrap::Combo_SetCurSel(combo, index);
+	};
+	add(L"CP_ACP", CODE_CPACP);
+	add(L"CP_OEM", CODE_CPOEM);
+	for (const auto& [code, name] : GetCodePageList()) {
+		add(name.c_str(), code);
 	}
 	// 幅を変更
 	CDialog::OnCbnDropDown(combo, true);

@@ -14,8 +14,11 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
+using theme::ColorRole;
+
 void ExpectParsedColor(std::wstring_view value, theme::ThemeColor expected)
 {
 	const auto parsed = theme::CColorThemeRegistry::ParseColor(value);
@@ -50,56 +53,134 @@ TEST(CColorThemeRegistry, RegistersBuiltinThemesThroughTheVsCodeProjectionPath)
 	EXPECT_EQ(ColorThemeKind::Light, lightInfo->kind);
 
 	const auto dark = registry.Load(L"sakura.default-dark");
-	ASSERT_TRUE(dark.Succeeded()) << dark.diagnostic.c_str();
-	ASSERT_TRUE(dark.theme.has_value());
-	EXPECT_EQ((ThemeColor{ 0x1E, 0x1E, 0x1E, 0xFF }), dark.theme->colors.at(L"editor.background"));
+	ASSERT_TRUE(dark.Succeeded()) << dark.Diagnostic().data();
+	ASSERT_NE(nullptr, dark.Theme());
+	EXPECT_EQ((ThemeColor{ 0x1E, 0x1E, 0x1E, 0xFF }), dark.Theme()->colors.at(L"editor.background"));
 	EXPECT_EQ((ThemeColor{ 0x40, 0x40, 0x40, 0xFF }),
-		dark.theme->colors.at(L"editorIndentGuide.background1"));
-	EXPECT_FALSE(dark.theme->tokenColors.empty());
-	ASSERT_TRUE(dark.theme->syntaxPalette.comment.foreground.has_value());
-	EXPECT_EQ((ThemeColor{ 0x6A, 0x99, 0x55, 0xFF }), *dark.theme->syntaxPalette.comment.foreground);
-	ASSERT_TRUE(dark.theme->syntaxPalette.string.foreground.has_value());
-	EXPECT_EQ((ThemeColor{ 0xCE, 0x91, 0x78, 0xFF }), *dark.theme->syntaxPalette.string.foreground);
-	EXPECT_TRUE(dark.theme->semanticTokenColors.empty());
-	EXPECT_FALSE(dark.theme->semanticHighlighting);
-	EXPECT_EQ(CThemeService::PaletteFor(ThemeMode::Dark), dark.theme->palette);
+		dark.Theme()->colors.at(L"editorIndentGuide.background1"));
+	EXPECT_FALSE(dark.Theme()->TokenColors().empty());
+	ASSERT_TRUE(dark.Theme()->syntaxPalette.For(theme::ThemeSyntaxTokenKind::Comment).Foreground().has_value());
+	EXPECT_EQ((ThemeColor{ 0x6A, 0x99, 0x55, 0xFF }), *dark.Theme()->syntaxPalette.For(theme::ThemeSyntaxTokenKind::Comment).Foreground());
+	ASSERT_TRUE(dark.Theme()->syntaxPalette.For(theme::ThemeSyntaxTokenKind::String).Foreground().has_value());
+	EXPECT_EQ((ThemeColor{ 0xCE, 0x91, 0x78, 0xFF }), *dark.Theme()->syntaxPalette.For(theme::ThemeSyntaxTokenKind::String).Foreground());
+	EXPECT_TRUE(dark.Theme()->semanticTokenColors.empty());
+	EXPECT_FALSE(dark.Theme()->semanticHighlighting);
+	EXPECT_EQ(CThemeService::PaletteFor(ThemeMode::Dark), dark.Theme()->palette);
 
 	const auto light = registry.Load(L"Sakura Default Light");
-	ASSERT_TRUE(light.Succeeded()) << light.diagnostic.c_str();
-	ASSERT_TRUE(light.theme.has_value());
-	EXPECT_EQ((ThemeColor{ 0xFF, 0xFF, 0xFF, 0xFF }), light.theme->colors.at(L"editor.background"));
-	EXPECT_EQ((ThemeColor{ 0xF8, 0xF8, 0xF8, 0xFF }), light.theme->colors.at(L"sideBar.background"));
-	EXPECT_EQ((ThemeColor{ 0x00, 0x5F, 0xB8, 0xFF }), light.theme->colors.at(L"focusBorder"));
+	ASSERT_TRUE(light.Succeeded()) << light.Diagnostic().data();
+	ASSERT_NE(nullptr, light.Theme());
+	EXPECT_EQ((ThemeColor{ 0xFF, 0xFF, 0xFF, 0xFF }), light.Theme()->colors.at(L"editor.background"));
+	EXPECT_EQ((ThemeColor{ 0xF8, 0xF8, 0xF8, 0xFF }), light.Theme()->colors.at(L"sideBar.background"));
+	EXPECT_EQ((ThemeColor{ 0x00, 0x5F, 0xB8, 0xFF }), light.Theme()->colors.at(L"focusBorder"));
 	EXPECT_EQ((ThemeColor{ 0xE8, 0xE8, 0xE8, 0xFF }),
-		light.theme->colors.at(L"list.activeSelectionBackground"));
-	EXPECT_FALSE(light.theme->tokenColors.empty());
-	EXPECT_TRUE(light.theme->semanticTokenColors.empty());
-	EXPECT_FALSE(light.theme->semanticHighlighting);
-	EXPECT_EQ(CThemeService::PaletteFor(ThemeMode::Light), light.theme->palette);
-	EXPECT_EQ((ThemeColor{ 0xF8, 0xF8, 0xF8 }), light.theme->palette.quickInputBackground);
-	EXPECT_EQ((ThemeColor{ 0xFF, 0xFF, 0xFF }), light.theme->palette.inputBackground);
-	EXPECT_EQ((ThemeColor{ 0xCE, 0xCE, 0xCE }), light.theme->palette.inputBorder);
-	EXPECT_EQ((ThemeColor{ 0xE8, 0xE8, 0xE8 }), light.theme->palette.listActiveSelectionBackground);
-	EXPECT_EQ((ThemeColor{ 0x00, 0x00, 0x00 }), light.theme->palette.listActiveSelectionForeground);
-	EXPECT_EQ((ThemeColor{ 0xF2, 0xF2, 0xF2 }), light.theme->palette.listHoverBackground);
-	EXPECT_EQ((ThemeColor{ 0x00, 0x5F, 0xB8 }), light.theme->palette.listFocusAndSelectionOutline);
-	EXPECT_EQ((ThemeColor{ 0x00, 0x00, 0x00, 0x00 }), light.theme->palette.scrollbarBackground);
-	EXPECT_EQ((ThemeColor{ 0x64, 0x64, 0x64, 0x66 }), light.theme->palette.scrollbarSliderBackground);
+		light.Theme()->colors.at(L"list.activeSelectionBackground"));
+	EXPECT_FALSE(light.Theme()->TokenColors().empty());
+	EXPECT_TRUE(light.Theme()->semanticTokenColors.empty());
+	EXPECT_FALSE(light.Theme()->semanticHighlighting);
+	EXPECT_EQ(CThemeService::PaletteFor(ThemeMode::Light), light.Theme()->palette);
+	EXPECT_EQ((ThemeColor{ 0xF8, 0xF8, 0xF8 }), light.Theme()->palette.Color(ColorRole::QuickInputBackground));
+	EXPECT_EQ((ThemeColor{ 0xFF, 0xFF, 0xFF }), light.Theme()->palette.Color(ColorRole::InputBackground));
+	EXPECT_EQ((ThemeColor{ 0xCE, 0xCE, 0xCE }), light.Theme()->palette.Color(ColorRole::InputBorder));
+	EXPECT_EQ((ThemeColor{ 0xE8, 0xE8, 0xE8 }), light.Theme()->palette.Color(ColorRole::ListActiveSelectionBackground));
+	EXPECT_EQ((ThemeColor{ 0x00, 0x00, 0x00 }), light.Theme()->palette.Color(ColorRole::ListActiveSelectionForeground));
+	EXPECT_EQ((ThemeColor{ 0xF2, 0xF2, 0xF2 }), light.Theme()->palette.Color(ColorRole::ListHoverBackground));
+	EXPECT_EQ((ThemeColor{ 0x00, 0x5F, 0xB8 }), light.Theme()->palette.Color(ColorRole::ListFocusAndSelectionOutline));
+	EXPECT_EQ((ThemeColor{ 0x00, 0x00, 0x00, 0x00 }), light.Theme()->palette.Color(ColorRole::ScrollbarBackground));
+	EXPECT_EQ((ThemeColor{ 0x64, 0x64, 0x64, 0x66 }), light.Theme()->palette.Color(ColorRole::ScrollbarSliderBackground));
 	EXPECT_EQ((ThemeColor{ 0x64, 0x64, 0x64, 0xB3 }),
-		light.theme->palette.scrollbarSliderHoverBackground);
+		light.Theme()->palette.Color(ColorRole::ScrollbarSliderHoverBackground));
 	EXPECT_EQ((ThemeColor{ 0x00, 0x00, 0x00, 0x99 }),
-		light.theme->palette.scrollbarSliderActiveBackground);
+		light.Theme()->palette.Color(ColorRole::ScrollbarSliderActiveBackground));
 	EXPECT_EQ((ThemeColor{ 0x33, 0x33, 0x33, 0x33 }),
-		light.theme->palette.editorWhitespaceForeground);
+		light.Theme()->palette.Color(ColorRole::EditorWhitespaceForeground));
 	EXPECT_EQ((ThemeColor{ 0xD3, 0xD3, 0xD3 }),
-		light.theme->palette.editorIndentGuideBackground);
+		light.Theme()->palette.Color(ColorRole::EditorIndentGuideBackground));
 
-	// A refresh can rebuild the built-ins without leaving stale virtual files
-	// behind. Clear is still a complete registry reset for callers that need it.
+	// Registration is idempotent, including the stable picker order.
 	ASSERT_TRUE(registry.RegisterBuiltinThemes());
-	EXPECT_EQ(2U, registry.Themes().size());
+	EXPECT_EQ(themes, registry.Themes());
+	EXPECT_EQ(L"Sakura Default Dark", themes.front().label);
+	EXPECT_EQ(L"Sakura Default Light", themes.back().label);
 	registry.Clear();
 	EXPECT_TRUE(registry.Themes().empty());
+}
+
+TEST(CColorThemeRegistry, PickerEntriesCompareTheExactLabelIdAndKind)
+{
+	using theme::ColorThemeInfo;
+	using theme::ColorThemeKind;
+	const ColorThemeInfo dark(L"theme", L"Example", ColorThemeKind::Dark);
+	EXPECT_EQ(dark, ColorThemeInfo(L"theme", L"Example", ColorThemeKind::Dark));
+	EXPECT_NE(dark, ColorThemeInfo(L"theme", L"EXAMPLE", ColorThemeKind::Dark));
+	EXPECT_NE(dark, ColorThemeInfo(L"other", L"Example", ColorThemeKind::Dark));
+	EXPECT_NE(dark, ColorThemeInfo(L"theme", L"Example", ColorThemeKind::Light));
+}
+
+TEST(CColorThemeRegistry, SavedModeFallbackAndPreviewHaveSeparateFailureContracts)
+{
+	using theme::CColorThemeRegistry;
+	using theme::ThemeMode;
+	CColorThemeRegistry registry;
+	EXPECT_FALSE(registry.LoadConfigured({}, ThemeMode::Dark).Succeeded());
+	ASSERT_TRUE(registry.RegisterBuiltinThemes());
+	const auto preview = registry.Load(L"missing");
+	EXPECT_FALSE(preview.Succeeded());
+	EXPECT_EQ(nullptr, preview.Theme());
+	EXPECT_EQ(L"color theme was not found: missing", preview.Diagnostic());
+	EXPECT_FALSE(registry.Load(L"SAKURA.DEFAULT-LIGHT").Succeeded());
+	const auto fallback = registry.LoadConfigured(L"missing", ThemeMode::Light);
+	ASSERT_TRUE(fallback.Succeeded());
+	EXPECT_EQ(theme::ColorThemeKind::Light, fallback.Theme()->info.kind);
+	const auto empty = registry.LoadConfigured({}, ThemeMode::Dark);
+	ASSERT_TRUE(empty.Succeeded());
+	EXPECT_EQ(theme::ColorThemeKind::Dark, empty.Theme()->info.kind);
+
+	auto explicitChoice = registry.LoadConfigured(L"sAkUrA DeFaUlT LiGhT", ThemeMode::Dark);
+	ASSERT_TRUE(explicitChoice.Succeeded());
+	EXPECT_TRUE(explicitChoice.Diagnostic().empty());
+	const auto* original = explicitChoice.Theme();
+	registry.Clear();
+	EXPECT_FALSE(registry.Load(L"sakura.default-light").Succeeded());
+	auto retained = std::move(explicitChoice).TakeTheme();
+	ASSERT_EQ(original, retained.get());
+	EXPECT_EQ(theme::ColorThemeKind::Light, retained->info.kind);
+	ASSERT_FALSE(retained->TokenColors().empty());
+	const auto* scopes = retained->TokenColors().data();
+	const auto tokens = std::move(*retained).TakeTokenColors();
+	EXPECT_EQ(scopes, tokens.data());
+	EXPECT_FALSE(explicitChoice.Succeeded());
+	ASSERT_TRUE(registry.RegisterBuiltinThemes());
+	EXPECT_TRUE(registry.Load(L"sakura.default-light").Succeeded());
+}
+
+TEST(CColorThemeRegistry, ScopeViewsPreservePropertyOrderAndSemanticPriority)
+{
+	using theme::CColorThemeRegistry;
+	using theme::ThemeColor;
+	const ThemeColor first{ 1, 2, 3, 255 };
+	const ThemeColor later{ 4, 5, 6, 255 };
+	const ThemeColor semantic{ 7, 8, 9, 255 };
+	const std::vector<theme::ThemeTokenColorRule> rules{
+		{ { L"source.cpp,  EnTiTy.NaMe.FuNcTiOn.cpp\tSTRING.REGEXP" }, first, later, L"BoLd uNdErLiNe" },
+		{ { L"function.extra, functionish" }, later, {}, L"Italic" },
+		{ { L"stringish" }, semantic, {}, L"" },
+	};
+	const theme::ColorThemeSnapshot::ColorMap names{ { L"METHOD.declaration", semantic } };
+	auto styles = CColorThemeRegistry::ProjectSyntaxPalette(rules, names, false);
+	EXPECT_EQ(&styles.For(theme::ThemeSyntaxTokenKind::Invalid),
+		&styles.For(static_cast<theme::ThemeSyntaxTokenKind>(255)));
+	EXPECT_EQ(first, styles.For(theme::ThemeSyntaxTokenKind::Regexp).Foreground());
+	EXPECT_TRUE(styles.For(theme::ThemeSyntaxTokenKind::Regexp).Bold());
+	EXPECT_TRUE(styles.For(theme::ThemeSyntaxTokenKind::Regexp).Underline());
+	EXPECT_FALSE(styles.For(theme::ThemeSyntaxTokenKind::String).Foreground().has_value());
+	EXPECT_EQ(later, styles.For(theme::ThemeSyntaxTokenKind::Function).Foreground());
+	EXPECT_EQ(later, styles.For(theme::ThemeSyntaxTokenKind::Function).Background());
+	EXPECT_FALSE(styles.For(theme::ThemeSyntaxTokenKind::Function).Bold());
+	EXPECT_FALSE(styles.For(theme::ThemeSyntaxTokenKind::Function).Underline());
+	styles = CColorThemeRegistry::ProjectSyntaxPalette(rules, names, true);
+	EXPECT_EQ(semantic, styles.For(theme::ThemeSyntaxTokenKind::Function).Foreground());
+	EXPECT_EQ(later, styles.For(theme::ThemeSyntaxTokenKind::Function).Background());
 }
 
 TEST(CColorThemeRegistry, ParsesVsCodeColorForms)
@@ -113,6 +194,12 @@ TEST(CColorThemeRegistry, ParsesVsCodeColorForms)
 	ExpectParsedColor(L"rgb(10,20,30)", ThemeColor{ 10, 20, 30, 0xFF });
 	ExpectParsedColor(L"transparent", ThemeColor{ 0, 0, 0, 0 });
 	EXPECT_FALSE(CColorThemeRegistry::ParseColor(L"#12").has_value());
+	ExpectParsedColor(L"  TrAnSpArEnT\t", ThemeColor{ 0, 0, 0, 0 });
+	ExpectParsedColor(L" #aBf ", ThemeColor{ 0xAA, 0xBB, 0xFF, 0xFF });
+	EXPECT_FALSE(CColorThemeRegistry::ParseColor(L"rgb(256,0,0)").has_value());
+	EXPECT_FALSE(CColorThemeRegistry::ParseColor(L"rgba(1,2,3,1.1)").has_value());
+	const std::wstring_view clipped = L"xrgb(10,20,30)";
+	EXPECT_FALSE(CColorThemeRegistry::ParseColor(clipped.substr(1, 10)).has_value());
 }
 
 TEST(CColorThemeRegistry, PreservesScrollbarAlphaUntilTheOwningSurfaceIsKnown)
@@ -129,10 +216,10 @@ TEST(CColorThemeRegistry, PreservesScrollbarAlphaUntilTheOwningSurfaceIsKnown)
 	};
 	const auto palette = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, colors);
 
-	EXPECT_EQ((ThemeColor{ 0x12, 0x34, 0x56, 0x20 }), palette.scrollbarBackground);
-	EXPECT_EQ((ThemeColor{ 0x21, 0x43, 0x65, 0x40 }), palette.scrollbarSliderBackground);
-	EXPECT_EQ((ThemeColor{ 0x32, 0x54, 0x76, 0x80 }), palette.scrollbarSliderHoverBackground);
-	EXPECT_EQ((ThemeColor{ 0x43, 0x65, 0x87, 0xC0 }), palette.scrollbarSliderActiveBackground);
+	EXPECT_EQ((ThemeColor{ 0x12, 0x34, 0x56, 0x20 }), palette.Color(ColorRole::ScrollbarBackground));
+	EXPECT_EQ((ThemeColor{ 0x21, 0x43, 0x65, 0x40 }), palette.Color(ColorRole::ScrollbarSliderBackground));
+	EXPECT_EQ((ThemeColor{ 0x32, 0x54, 0x76, 0x80 }), palette.Color(ColorRole::ScrollbarSliderHoverBackground));
+	EXPECT_EQ((ThemeColor{ 0x43, 0x65, 0x87, 0xC0 }), palette.Color(ColorRole::ScrollbarSliderActiveBackground));
 }
 
 TEST(CColorThemeRegistry, ProjectsExplicitMinimapTokensAndDerivesSliderFallbacks)
@@ -148,10 +235,10 @@ TEST(CColorThemeRegistry, ProjectsExplicitMinimapTokensAndDerivesSliderFallbacks
 		{ L"scrollbarSlider.activeBackground", ThemeColor{ 0x43, 0x65, 0x87, 0xC0 } },
 	};
 	auto palette = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, fallbackColors);
-	EXPECT_EQ((ThemeColor{ 0x10, 0x20, 0x30, 0xFF }), palette.minimapBackground);
-	EXPECT_EQ((ThemeColor{ 0x21, 0x43, 0x65, 0x20 }), palette.minimapSliderBackground);
-	EXPECT_EQ((ThemeColor{ 0x32, 0x54, 0x76, 0x40 }), palette.minimapSliderHoverBackground);
-	EXPECT_EQ((ThemeColor{ 0x43, 0x65, 0x87, 0x60 }), palette.minimapSliderActiveBackground);
+	EXPECT_EQ((ThemeColor{ 0x10, 0x20, 0x30, 0xFF }), palette.Color(ColorRole::MinimapBackground));
+	EXPECT_EQ((ThemeColor{ 0x21, 0x43, 0x65, 0x20 }), palette.Color(ColorRole::MinimapSliderBackground));
+	EXPECT_EQ((ThemeColor{ 0x32, 0x54, 0x76, 0x40 }), palette.Color(ColorRole::MinimapSliderHoverBackground));
+	EXPECT_EQ((ThemeColor{ 0x43, 0x65, 0x87, 0x60 }), palette.Color(ColorRole::MinimapSliderActiveBackground));
 
 	const std::map<std::wstring, ThemeColor, std::less<>> explicitColors{
 		{ L"minimap.background", ThemeColor{ 0xAA, 0xBB, 0xCC, 0xFF } },
@@ -159,9 +246,9 @@ TEST(CColorThemeRegistry, ProjectsExplicitMinimapTokensAndDerivesSliderFallbacks
 		{ L"minimapSlider.background", ThemeColor{ 1, 2, 3, 0x70 } },
 	};
 	palette = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, explicitColors);
-	EXPECT_EQ((ThemeColor{ 0xAA, 0xBB, 0xCC, 0xFF }), palette.minimapBackground);
-	EXPECT_EQ(0x80, palette.minimapForegroundOpacity.alpha);
-	EXPECT_EQ((ThemeColor{ 1, 2, 3, 0x70 }), palette.minimapSliderBackground);
+	EXPECT_EQ((ThemeColor{ 0xAA, 0xBB, 0xCC, 0xFF }), palette.Color(ColorRole::MinimapBackground));
+	EXPECT_EQ(0x80, palette.Color(ColorRole::MinimapForegroundOpacity).Alpha());
+	EXPECT_EQ((ThemeColor{ 1, 2, 3, 0x70 }), palette.Color(ColorRole::MinimapSliderBackground));
 }
 
 TEST(CColorThemeRegistry, PreservesEditorWhitespaceAlphaUntilTheEditorCanvasIsKnown)
@@ -175,7 +262,7 @@ TEST(CColorThemeRegistry, PreservesEditorWhitespaceAlphaUntilTheEditorCanvasIsKn
 	};
 	const auto palette = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, colors);
 
-	EXPECT_EQ((ThemeColor{ 0x12, 0x34, 0x56, 0x40 }), palette.editorWhitespaceForeground);
+	EXPECT_EQ((ThemeColor{ 0x12, 0x34, 0x56, 0x40 }), palette.Color(ColorRole::EditorWhitespaceForeground));
 }
 
 TEST(CColorThemeRegistry, ProjectsTheStableIndentGuideTokenAndDeprecatedFallback)
@@ -187,13 +274,13 @@ TEST(CColorThemeRegistry, ProjectsTheStableIndentGuideTokenAndDeprecatedFallback
 	const auto deprecated = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"editorIndentGuide.background", ThemeColor{ 1, 2, 3, 0x80 } },
 	});
-	EXPECT_EQ((ThemeColor{ 1, 2, 3, 0x80 }), deprecated.editorIndentGuideBackground);
+	EXPECT_EQ((ThemeColor{ 1, 2, 3, 0x80 }), deprecated.Color(ColorRole::EditorIndentGuideBackground));
 
 	const auto stable = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"editorIndentGuide.background", ThemeColor{ 1, 2, 3, 0x80 } },
 		{ L"editorIndentGuide.background1", ThemeColor{ 4, 5, 6, 0x90 } },
 	});
-	EXPECT_EQ((ThemeColor{ 4, 5, 6, 0x90 }), stable.editorIndentGuideBackground);
+	EXPECT_EQ((ThemeColor{ 4, 5, 6, 0x90 }), stable.Color(ColorRole::EditorIndentGuideBackground));
 }
 
 // #416: upstream registers `list.dropBetweenBackground` as `iconForeground`.
@@ -204,18 +291,18 @@ TEST(CColorThemeRegistry, ProjectsTheListDropLineFromItsTokenOrTheIconForeground
 	using theme::ThemeColor;
 
 	EXPECT_EQ((ThemeColor{ 0xC5, 0xC5, 0xC5 }),
-		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {}).listDropBetweenBackground);
+		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {}).Color(ColorRole::ListDropBetweenBackground));
 	EXPECT_EQ((ThemeColor{ 0x42, 0x42, 0x42 }),
-		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, {}).listDropBetweenBackground);
+		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, {}).Color(ColorRole::ListDropBetweenBackground));
 	const auto icon = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"icon.foreground", ThemeColor{ 0x10, 0x20, 0x30 } },
 	});
-	EXPECT_EQ((ThemeColor{ 0x10, 0x20, 0x30 }), icon.listDropBetweenBackground);
+	EXPECT_EQ((ThemeColor{ 0x10, 0x20, 0x30 }), icon.Color(ColorRole::ListDropBetweenBackground));
 	const auto explicitLine = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"icon.foreground", ThemeColor{ 0x10, 0x20, 0x30 } },
 		{ L"list.dropBetweenBackground", ThemeColor{ 0x40, 0x50, 0x60 } },
 	});
-	EXPECT_EQ((ThemeColor{ 0x40, 0x50, 0x60 }), explicitLine.listDropBetweenBackground);
+	EXPECT_EQ((ThemeColor{ 0x40, 0x50, 0x60 }), explicitLine.Color(ColorRole::ListDropBetweenBackground));
 }
 
 // #415: upstream registers per-kind `list.dropBackground` defaults and Dark
@@ -228,29 +315,29 @@ TEST(CColorThemeRegistry, ProjectsDropBackgroundsFromTheirTokensAndFallbacks)
 	using theme::ThemeColor;
 
 	EXPECT_EQ((ThemeColor{ 0x06, 0x2F, 0x4A }),
-		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {}).listDropBackground);
+		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {}).Color(ColorRole::ListDropBackground));
 	EXPECT_EQ((ThemeColor{ 0xD6, 0xEB, 0xFF }),
-		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, {}).listDropBackground);
+		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, {}).Color(ColorRole::ListDropBackground));
 	const auto row = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"list.dropBackground", ThemeColor{ 0x38, 0x3B, 0x3D } },
 	});
-	EXPECT_EQ((ThemeColor{ 0x38, 0x3B, 0x3D }), row.listDropBackground);
+	EXPECT_EQ((ThemeColor{ 0x38, 0x3B, 0x3D }), row.Color(ColorRole::ListDropBackground));
 
 	// `terminal.dropBackground` falls back to `editorGroup.dropBackground` and
 	// keeps its alpha for the translucent overlay window.
 	EXPECT_EQ((ThemeColor{ 0x53, 0x59, 0x5D, 0x80 }),
-		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {}).terminalDropBackground);
+		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {}).Color(ColorRole::TerminalDropBackground));
 	EXPECT_EQ((ThemeColor{ 0x26, 0x77, 0xCB, 0x2E }),
-		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, {}).terminalDropBackground);
+		CColorThemeRegistry::ProjectPalette(ColorThemeKind::Light, {}).Color(ColorRole::TerminalDropBackground));
 	const auto group = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"editorGroup.dropBackground", ThemeColor{ 0x10, 0x20, 0x30, 0x40 } },
 	});
-	EXPECT_EQ((ThemeColor{ 0x10, 0x20, 0x30, 0x40 }), group.terminalDropBackground);
+	EXPECT_EQ((ThemeColor{ 0x10, 0x20, 0x30, 0x40 }), group.Color(ColorRole::TerminalDropBackground));
 	const auto terminal = CColorThemeRegistry::ProjectPalette(ColorThemeKind::Dark, {
 		{ L"editorGroup.dropBackground", ThemeColor{ 0x10, 0x20, 0x30, 0x40 } },
 		{ L"terminal.dropBackground", ThemeColor{ 0x40, 0x50, 0x60, 0x70 } },
 	});
-	EXPECT_EQ((ThemeColor{ 0x40, 0x50, 0x60, 0x70 }), terminal.terminalDropBackground);
+	EXPECT_EQ((ThemeColor{ 0x40, 0x50, 0x60, 0x70 }), terminal.Color(ColorRole::TerminalDropBackground));
 }
 
 

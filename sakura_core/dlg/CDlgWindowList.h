@@ -16,29 +16,29 @@
 #pragma once
 
 #include "dlg/CDialog.h"
+#include "dlg/ComparisonTargets.h"
 class CDlgWindowList final : public CDialog
 {
 public:
 	CDlgWindowList();
 
-	int DoModal(HINSTANCE hInstance, HWND hwndParent, LPARAM lParam);
+	int DoModal(HINSTANCE hInstance, cxx::WindowMessage::Handle hwndParent);
 protected:
 	BOOL	OnBnClicked(int wID) override;
 	LPVOID	GetHelpIdTable() override;
-	INT_PTR DispatchEvent(HWND hWnd, UINT wMsg, WPARAM wParam, LPARAM lParam) override;
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
+	BOOL OnInitDialog() override;
 	BOOL OnDestroy( void ) override;
-	BOOL OnSize(WPARAM wParam, LPARAM lParam) override;
-	BOOL OnMinMaxInfo(LPARAM lParam);
-	BOOL OnActivate(WPARAM wParam, LPARAM lParam) override;
+	BOOL OnSize(bool maximized) override;
+	BOOL OnMinMaxInfo(MINMAXINFO& limits) override;
+	BOOL OnActivate(bool active) override;
 
 	void SetData() override;
 	int  GetData() override;
 
-	void GetDataListView(std::vector<HWND>& aHwndList);
-	void CommandClose();
-	void CommandSave();
 private:
+	enum class Action { Save, Close };
+	void ApplyToChecked(Action action);
+	std::vector<dialog::ListedEditor> m_editors;
 	POINT		m_ptDefaultSize;
 	RECT		m_rcItems[5];
 };

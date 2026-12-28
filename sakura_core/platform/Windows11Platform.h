@@ -24,10 +24,10 @@ enum class WindowsBuildStatus : std::uint8_t {
 
 //! バージョン取得結果。失敗時は build を参照せず status を確認する。
 struct WindowsBuildResult {
-	WindowsBuildStatus status = WindowsBuildStatus::RtlGetVersionFailed;
-	std::uint32_t major = 0;
-	std::uint32_t minor = 0;
-	std::uint32_t build = 0;
+	const WindowsBuildStatus status = WindowsBuildStatus::RtlGetVersionFailed;
+	const std::uint32_t major = 0;
+	const std::uint32_t minor = 0;
+	const std::uint32_t build = 0;
 };
 
 //! RtlGetVersion が返す値を、OS に依存しない結果へ変換する。

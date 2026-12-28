@@ -27,18 +27,19 @@ enum class EAgentWorktreeWindowState : std::uint8_t {
 };
 
 struct AgentWorktreeRow final {
-	std::wstring path;
-	std::wstring identity;
-	std::wstring name;
-	std::wstring branch;
-	std::wstring head;
-	EAgentWorktreeWindowState windowState{ EAgentWorktreeWindowState::OpenInNewWindow };
-	bool detached = false;
-	bool bare = false;
-	bool locked = false;
-	bool prunable = false;
+	const std::wstring path;
+	const std::wstring identity;
+	const std::wstring name;
+	const std::wstring branch;
+	const std::wstring head;
+	const EAgentWorktreeWindowState windowState{ EAgentWorktreeWindowState::OpenInNewWindow };
+	const bool detached = false;
+	const bool bare = false;
+	const bool locked = false;
+	const bool prunable = false;
 
-	[[nodiscard]] bool operator==(const AgentWorktreeRow&) const noexcept = default;
+	[[nodiscard]] bool CanActivate() const noexcept { return !locked && !prunable && !bare; }
+	friend bool operator==(const AgentWorktreeRow&, const AgentWorktreeRow&) noexcept = default;
 };
 
 enum class EAgentWorkspacesProjectionStatus : std::uint8_t {
@@ -49,16 +50,30 @@ enum class EAgentWorkspacesProjectionStatus : std::uint8_t {
 	AmbiguousCurrentWorktree,
 };
 
-struct AgentWorkspacesProjectionResult final {
-	EAgentWorkspacesProjectionStatus status{ EAgentWorkspacesProjectionStatus::InvalidWorkspacePath };
-	std::vector<AgentWorktreeRow> rows;
-	std::optional<std::size_t> currentIndex;
-	std::optional<std::size_t> selectedIndex;
+//! Selection and the current row are derived together. A failed projection
+//! exposes no stale rows or indices, including when more than one row is current.
+class AgentWorkspacesProjectionResult final {
+public:
+	explicit AgentWorkspacesProjectionResult(EAgentWorkspacesProjectionStatus failure) noexcept
+		: m_status(failure == EAgentWorkspacesProjectionStatus::Succeeded
+			? EAgentWorkspacesProjectionStatus::InvalidWorkspacePath : failure) {}
+	explicit AgentWorkspacesProjectionResult(std::vector<AgentWorktreeRow> rows, std::wstring_view selectedIdentity = {});
 
-	[[nodiscard]] bool Succeeded() const noexcept
+	[[nodiscard]] EAgentWorkspacesProjectionStatus Status() const noexcept { return m_status; }
+	[[nodiscard]] bool Succeeded() const noexcept { return m_status == EAgentWorkspacesProjectionStatus::Succeeded; }
+	[[nodiscard]] const std::vector<AgentWorktreeRow>& Rows() const noexcept { return m_rows; }
+	[[nodiscard]] std::optional<std::size_t> CurrentIndex() const noexcept { return m_currentIndex; }
+	[[nodiscard]] std::optional<std::size_t> SelectedIndex() const noexcept { return m_selectedIndex; }
+	[[nodiscard]] const AgentWorktreeRow* CurrentRow() const noexcept
 	{
-		return status == EAgentWorkspacesProjectionStatus::Succeeded;
+		return m_currentIndex && *m_currentIndex < m_rows.size() ? &m_rows[*m_currentIndex] : nullptr;
 	}
+
+private:
+	EAgentWorkspacesProjectionStatus m_status;
+	std::vector<AgentWorktreeRow> m_rows;
+	std::optional<std::size_t> m_currentIndex;
+	std::optional<std::size_t> m_selectedIndex;
 };
 
 //! True when `candidateIdentity` names `worktreeIdentity` itself or one of its

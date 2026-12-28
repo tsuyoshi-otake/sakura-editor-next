@@ -31,18 +31,44 @@ namespace workbench::scm {
 //! converts between them in `toLineChanges`; converting once here rather than
 //! rewriting the algorithm is what keeps it checkable against upstream.
 //!
-struct GitLineChange final {
-	int originalStartLineNumber{};
-	int originalEndLineNumber{};
-	int modifiedStartLineNumber{};
-	int modifiedEndLineNumber{};
+class GitLineChange final {
+public:
+	GitLineChange(int originalStart, int originalEnd, int modifiedStart, int modifiedEnd) noexcept
+		: m_originalStart(originalStart), m_originalEnd(originalEnd),
+		  m_modifiedStart(modifiedStart), m_modifiedEnd(modifiedEnd) {}
+
+	//! An empty range stores the preceding line and an end sentinel of zero.
+	[[nodiscard]] static GitLineChange FromRanges(const GitLineRangeMapping& range) noexcept
+	{
+		return {
+			range.original.startLineNumber - (range.original.IsEmpty() ? 1 : 0),
+			range.original.IsEmpty() ? 0 : range.original.endLineNumberExclusive - 1,
+			range.modified.startLineNumber - (range.modified.IsEmpty() ? 1 : 0),
+			range.modified.IsEmpty() ? 0 : range.modified.endLineNumberExclusive - 1,
+		};
+	}
+
+	[[nodiscard]] int OriginalStart() const noexcept { return m_originalStart; }
+	[[nodiscard]] int OriginalEnd() const noexcept { return m_originalEnd; }
+	[[nodiscard]] int ModifiedStart() const noexcept { return m_modifiedStart; }
+	[[nodiscard]] int ModifiedEnd() const noexcept { return m_modifiedEnd; }
 
 	//! Nothing on the original side: these lines only exist in the modified text.
-	[[nodiscard]] bool IsInsertion() const noexcept { return originalEndLineNumber == 0; }
+	[[nodiscard]] bool IsInsertion() const noexcept { return m_originalEnd == 0; }
 	//! Nothing on the modified side: these lines only exist in the original text.
-	[[nodiscard]] bool IsDeletion() const noexcept { return modifiedEndLineNumber == 0; }
+	[[nodiscard]] bool IsDeletion() const noexcept { return m_modifiedEnd == 0; }
 
-	[[nodiscard]] bool operator==(const GitLineChange&) const = default;
+	[[nodiscard]] bool operator==(const GitLineChange& other) const noexcept
+	{
+		return m_originalStart == other.m_originalStart && m_originalEnd == other.m_originalEnd
+			&& m_modifiedStart == other.m_modifiedStart && m_modifiedEnd == other.m_modifiedEnd;
+	}
+
+private:
+	int m_originalStart;
+	int m_originalEnd;
+	int m_modifiedStart;
+	int m_modifiedEnd;
 };
 
 //! Upstream's `toLineChanges`: the diff's half-open ranges in the inclusive form
@@ -66,12 +92,15 @@ struct GitLineChange final {
 //! lines is what makes that reproducible instead of guessed at the join.
 //!
 struct GitStagingText final {
-	std::vector<std::wstring> lines;
-	std::wstring eol{ L"\n" };
+	const std::vector<std::wstring> lines;
+	const std::wstring eol{ L"\n" };
 
 	[[nodiscard]] int LineCount() const noexcept { return static_cast<int>(lines.size()); }
 
-	[[nodiscard]] bool operator==(const GitStagingText&) const = default;
+	[[nodiscard]] bool operator==(const GitStagingText& other) const
+	{
+		return lines == other.lines && eol == other.eol;
+	}
 };
 
 //!
@@ -94,11 +123,20 @@ struct GitStagingText final {
 //! to whole lines in `toLineRanges`, because staging cannot act on part of a
 //! line. This type is that widened form, so the widening cannot be forgotten.
 //!
-struct GitSelectedLines final {
-	int startLine{};
-	int endLine{};
+class GitSelectedLines final {
+public:
+	GitSelectedLines(int start, int end) noexcept : m_start(start), m_end(end) {}
 
-	[[nodiscard]] bool operator==(const GitSelectedLines&) const = default;
+	[[nodiscard]] int StartLine() const noexcept { return m_start; }
+	[[nodiscard]] int EndLine() const noexcept { return m_end; }
+	[[nodiscard]] bool operator==(const GitSelectedLines& other) const noexcept
+	{
+		return m_start == other.m_start && m_end == other.m_end;
+	}
+
+private:
+	int m_start;
+	int m_end;
 };
 
 //!

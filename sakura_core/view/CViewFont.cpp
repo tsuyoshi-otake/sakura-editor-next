@@ -7,7 +7,9 @@
 */
 
 #include "StdAfx.h"
+#include <sakura/shareddata/SharedDataCapabilities.h>
 #include "CViewFont.h"
+#include "uiparts/CGraphics.h"
 #include "env/DLLSHAREDATA.h"
 #include "util/window.h"
 
@@ -16,8 +18,9 @@
 void CViewFont::CreateFonts( const LOGFONT *plf )
 {
 	LOGFONT	lf;
-	int miniSize = ::DpiScaleX(GetDllShareData().m_Common.m_sWindow.m_nMiniMapFontSize);
-	int quality = GetDllShareData().m_Common.m_sWindow.m_nMiniMapQuality;
+	const auto settings = legacy::shareddata::RequireSharedDataCapabilities().Settings();
+	int miniSize = ::DpiScaleX(settings.MiniMapFontSize());
+	int quality = settings.MiniMapFontQuality();
 	int outPrec = OUT_TT_ONLY_PRECIS;	// FixedSys等でMiniMapのフォントが小さくならない修正
 
 	/* フォント作成 */
@@ -80,23 +83,27 @@ void CViewFont::DeleteFonts()
 }
 
 /*! フォントを選ぶ
-	@param m_bBoldFont trueで太字
-	@param m_bUnderLine trueで下線
+	@param sFontAttr 太字と下線の組み合わせ
 */
-HFONT CViewFont::ChooseFontHandle( int fontNo, SFontAttr sFontAttr ) const
+HFONT CViewFont::ChooseFontHandle( [[maybe_unused]] int fontNo, SFontAttr sFontAttr ) const
 {
 	assert( fontNo == 0 );
-	if( sFontAttr.m_bBoldFont ){	/* 太字か */
-		if( sFontAttr.m_bUnderLine ){	/* 下線か */
+	if( sFontAttr.Bold() ){	/* 太字か */
+		if( sFontAttr.Underline() ){	/* 下線か */
 			return m_hFont_HAN_BOLD_UL;
 		}else{
 			return m_hFont_HAN_BOLD;
 		}
 	}else{
-		if( sFontAttr.m_bUnderLine ){	/* 下線か */
+		if( sFontAttr.Underline() ){	/* 下線か */
 			return m_hFont_HAN_UL;
 		}else{
 			return m_hFont_HAN;
 		}
 	}
+}
+
+SFONT CViewFont::ChooseFont(int fontNo, SFontAttr attributes) const
+{
+	return { attributes, ChooseFontHandle(fontNo, attributes) };
 }

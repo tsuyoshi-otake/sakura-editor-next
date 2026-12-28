@@ -10,8 +10,10 @@
 
 #include "workbench/editor/persistence/WorkingCopyPersistenceTypes.h"
 
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace workbench::editor::persistence {
 
@@ -33,36 +35,46 @@ enum class EWorkingCopyPersistenceWriteStatus : std::uint8_t {
 };
 
 struct WorkingCopyBackupLoadResult final {
-	EWorkingCopyPersistenceLoadStatus status = EWorkingCopyPersistenceLoadStatus::Failed;
-	std::optional<WorkingCopyBackup> backup;
+	const EWorkingCopyPersistenceLoadStatus status = EWorkingCopyPersistenceLoadStatus::Failed;
+	const std::shared_ptr<const WorkingCopyBackup> backup;
 	//! Must not expose logical IDs, canonical resource text, physical paths, or record bytes.
-	std::wstring diagnostic;
+	const std::wstring diagnostic;
 
 	[[nodiscard]] bool Loaded() const noexcept
 	{
-		return status == EWorkingCopyPersistenceLoadStatus::Loaded && backup.has_value();
+		return status == EWorkingCopyPersistenceLoadStatus::Loaded && backup != nullptr;
 	}
 };
 
 struct EditorSessionLoadResult final {
-	EWorkingCopyPersistenceLoadStatus status = EWorkingCopyPersistenceLoadStatus::Failed;
-	std::optional<EditorSessionManifest> manifest;
+	const EWorkingCopyPersistenceLoadStatus status = EWorkingCopyPersistenceLoadStatus::Failed;
+	const std::shared_ptr<const EditorSessionManifest> manifest;
 	//! Must not expose logical IDs, physical paths, or record bytes.
-	std::wstring diagnostic;
+	const std::wstring diagnostic;
 
 	[[nodiscard]] bool Loaded() const noexcept
 	{
-		return status == EWorkingCopyPersistenceLoadStatus::Loaded && manifest.has_value();
+		return status == EWorkingCopyPersistenceLoadStatus::Loaded && manifest != nullptr;
 	}
 };
 
 struct WorkingCopyPersistenceWriteResult final {
-	EWorkingCopyPersistenceWriteStatus status = EWorkingCopyPersistenceWriteStatus::Failed;
-	std::uint64_t generation = 0;
+	WorkingCopyPersistenceWriteResult() = default;
+	explicit WorkingCopyPersistenceWriteResult(EWorkingCopyPersistenceWriteStatus outcome) noexcept
+		: WorkingCopyPersistenceWriteResult(outcome, 0) {}
+	WorkingCopyPersistenceWriteResult(EWorkingCopyPersistenceWriteStatus outcome,
+		std::uint64_t revision, bool isReplay = false, std::wstring detail = {}) noexcept
+		: status(outcome), generation(revision), replayed(isReplay), m_diagnostic(std::move(detail)) {}
+
+	const EWorkingCopyPersistenceWriteStatus status = EWorkingCopyPersistenceWriteStatus::Failed;
+	const std::uint64_t generation = 0;
 	//! True only for a completed same-operationId, byte-for-byte identical request replay.
-	bool replayed = false;
+	const bool replayed = false;
 	//! Must not expose logical IDs, canonical resource text, physical paths, or record bytes.
-	std::wstring diagnostic;
+	[[nodiscard]] const std::wstring& Diagnostic() const noexcept { return m_diagnostic; }
+
+private:
+	std::wstring m_diagnostic;
 };
 
 /*! 

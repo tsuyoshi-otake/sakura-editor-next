@@ -24,6 +24,7 @@
 #include <optional>
 #include <string_view>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace workbench::layout {
@@ -120,28 +121,55 @@ enum class EWorkbenchRuntimeDiagnosticCode : std::uint8_t {
 
 //! Diagnostics intentionally omit profile IDs and resource paths. Consumers
 //! can route them to Problems/Output without exposing local secrets or paths.
-struct WorkbenchRuntimeDiagnostic final {
-	EWorkbenchRuntimeDiagnosticSource source = EWorkbenchRuntimeDiagnosticSource::Bootstrap;
-	EWorkbenchRuntimeDiagnosticCode code = EWorkbenchRuntimeDiagnosticCode::InternalFailure;
-	std::string message;
+class WorkbenchRuntimeDiagnostic final {
+public:
+	WorkbenchRuntimeDiagnostic(EWorkbenchRuntimeDiagnosticSource source, EWorkbenchRuntimeDiagnosticCode code,
+		std::string message) noexcept : m_source(source), m_code(code), m_message(std::move(message)) {}
+
+	[[nodiscard]] EWorkbenchRuntimeDiagnosticSource Source() const noexcept { return m_source; }
+	[[nodiscard]] EWorkbenchRuntimeDiagnosticCode Code() const noexcept { return m_code; }
+	[[nodiscard]] const std::string& Message() const noexcept { return m_message; }
+	[[nodiscard]] bool SameContent(const WorkbenchRuntimeDiagnostic& other) const noexcept
+	{
+		return m_source == other.m_source && m_code == other.m_code && m_message == other.m_message;
+	}
+
+private:
+	EWorkbenchRuntimeDiagnosticSource m_source;
+	EWorkbenchRuntimeDiagnosticCode m_code;
+	std::string m_message;
 };
 
-struct WorkbenchRuntimeSnapshot final {
-	EWorkbenchRuntimeState state = EWorkbenchRuntimeState::Created;
-	std::uint64_t revision = 0;
-	std::vector<WorkbenchRuntimeDiagnostic> diagnostics;
+class WorkbenchRuntimeSnapshot final {
+public:
+	WorkbenchRuntimeSnapshot() = default;
+	WorkbenchRuntimeSnapshot(EWorkbenchRuntimeState phase, std::uint64_t observedRevision,
+		std::vector<WorkbenchRuntimeDiagnostic> diagnostics) noexcept
+		: state(phase), revision(observedRevision), m_diagnostics(std::move(diagnostics)) {}
+
+	const EWorkbenchRuntimeState state{ EWorkbenchRuntimeState::Created };
+	const std::uint64_t revision{};
+	[[nodiscard]] const std::vector<WorkbenchRuntimeDiagnostic>& Diagnostics() const noexcept { return m_diagnostics; }
+
+private:
+	std::vector<WorkbenchRuntimeDiagnostic> m_diagnostics;
 };
 
-struct WorkbenchRuntimeResult final {
-	EWorkbenchRuntimeResultCode code = EWorkbenchRuntimeResultCode::Failed;
-	WorkbenchRuntimeSnapshot snapshot;
+class WorkbenchRuntimeResult final {
+public:
+	WorkbenchRuntimeResult(EWorkbenchRuntimeResultCode outcome, WorkbenchRuntimeSnapshot observed) noexcept
+		: code(outcome), m_snapshot(std::move(observed)) {}
 
+	const EWorkbenchRuntimeResultCode code;
+	[[nodiscard]] const WorkbenchRuntimeSnapshot& Snapshot() const noexcept { return m_snapshot; }
 	[[nodiscard]] bool IsUsable() const noexcept
 	{
 		return code == EWorkbenchRuntimeResultCode::Ready
 			|| code == EWorkbenchRuntimeResultCode::ReadyWithDiagnostics
 			|| code == EWorkbenchRuntimeResultCode::AlreadyReady;
 	}
+private:
+	WorkbenchRuntimeSnapshot m_snapshot;
 };
 
 //! Narrow service surface borrowed by the native window. Lifetime and final
@@ -174,7 +202,7 @@ public:
 	[[nodiscard]] virtual workspace::WorkspaceEditingResult ReplaceCurrentWorkspaceFolders(
 		const workspace::WorkspaceFoldersEditRequest&)
 	{
-		return { .diagnostic = "runtime does not support synchronous workspace-folder acceptance" };
+		return workspace::WorkspaceEditingResult::Failed("runtime does not support synchronous workspace-folder acceptance");
 	}
 	//! Control-owned Profile/User recent-workspace state.  A default null borrow
 	//! keeps existing narrow test runtimes source compatible; production exposes

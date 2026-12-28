@@ -36,7 +36,7 @@ public:
 	[[nodiscard]] bool HasPreparedInput() const noexcept;
 
 	//! Reads only an explicitly prepared, still-current legacy input. No legacy state or event is mutated.
-	[[nodiscard]] std::optional<ResolvedEditorDocument> TryGetCurrentDocument() const override;
+	[[nodiscard]] std::optional<ResolvedEditorDocument> TryGetCurrentDocument() override;
 
 private:
 	enum class EPreparedInputKind : unsigned char {
@@ -45,15 +45,20 @@ private:
 		Untitled,
 	};
 
-	struct PreparedInput {
-		EPreparedInputKind kind = EPreparedInputKind::File;
-		EditorDocumentIdentity identity;
-		//! Used only to reject a file candidate after the backing document has changed paths.
-		std::wstring filePath;
+	class PreparedInput final {
+	public:
+		PreparedInput(EPreparedInputKind kind, EditorDocumentIdentity identity, std::wstring path = {}) noexcept;
+		[[nodiscard]] bool Matches(const CEditDoc& document) const;
+		[[nodiscard]] const EditorDocumentIdentity& Identity() const noexcept { return m_identity; }
+
+	private:
+		EPreparedInputKind m_kind;
+		EditorDocumentIdentity m_identity;
+		std::wstring m_path;
 	};
 
 	CEditDoc& m_document;
-	mutable std::optional<PreparedInput> m_preparedInput;
+	std::optional<PreparedInput> m_preparedInput;
 };
 
 } // namespace workbench::editor

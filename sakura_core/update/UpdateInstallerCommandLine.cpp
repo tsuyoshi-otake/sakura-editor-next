@@ -8,6 +8,8 @@
 
 #include "update/UpdateInstallerCommandLine.h"
 
+#include <algorithm>
+
 namespace update {
 namespace {
 
@@ -16,11 +18,7 @@ namespace {
 //! and the arguments here decide where Setup installs and whether it relaunches.
 bool IsQuotableArgument(std::wstring_view value) noexcept
 {
-	for (const wchar_t ch : value) {
-		if (ch == L'"') return false;
-		if (ch < 0x20) return false;
-	}
-	return true;
+	return std::ranges::none_of(value, [](wchar_t ch) { return ch == L'"' || ch < 0x20; });
 }
 
 bool EndsWithIgnoringAsciiCase(std::wstring_view value, std::wstring_view suffix) noexcept

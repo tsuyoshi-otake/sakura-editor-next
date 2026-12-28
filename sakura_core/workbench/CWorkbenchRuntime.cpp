@@ -6,6 +6,8 @@
  */
 
 #include "StdAfx.h"
+#include <iterator>
+#include <sakura/foundation/CallbackBoundary.h>
 
 #include "workbench/CWorkbenchRuntime.h"
 #include "debug/StartupTrace.h"
@@ -26,6 +28,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <limits>
 #include <utility>
 
@@ -41,6 +44,7 @@ using config::EConfigurationScope;
 	using config::EWorkspaceContextOutcome;
 	using config::EWorkspaceKind;
 	using workspace::EWorkspaceArtifactDocumentSourceStatus;
+using platform::foundation::CallbackBoundary;
 using platform::uri::Uri;
 using platform::uri::UriIdentityService;
 
@@ -145,7 +149,69 @@ private:
 	std::shared_ptr<std::atomic_bool> m_stopRequested;
 };
 
-thread_local std::vector<const void*> g_activeListenerGates;
+// A listener can enter another runtime before stopping its own. Keep the
+// entire nesting chain on the calling stack so admission never allocates.
+class RuntimeCall final {
+public:
+	enum class Kind { Listener, Finalization };
+
+	RuntimeCall(const void* gate, Kind kind) noexcept
+		: m_gate(gate), m_kind(kind), m_previous(std::exchange(s_current, this)) {}
+	~RuntimeCall() { s_current = m_previous; }
+	RuntimeCall(const RuntimeCall&) = delete;
+	RuntimeCall& operator=(const RuntimeCall&) = delete;
+
+	[[nodiscard]] static bool Active(const void* gate, Kind kind) noexcept
+	{
+		for (const auto* call = s_current; call; call = call->m_previous) {
+			if (call->m_gate == gate && call->m_kind == kind) return true;
+		}
+		return false;
+	}
+
+private:
+	inline static thread_local const RuntimeCall* s_current = nullptr;
+	const void* const m_gate;
+	const Kind m_kind;
+	const RuntimeCall* const m_previous;
+};
+
+// The owner relinquishes its claim under the source lock when the pending
+// queue becomes empty. Unwinding must release the same claim without
+// swallowing the underlying read failure or clearing a newer pending snapshot.
+class WorkspaceReloadClaim final {
+public:
+	WorkspaceReloadClaim(std::mutex& mutex, bool& active) noexcept : m_mutex(mutex), m_active(active) {}
+	WorkspaceReloadClaim(const WorkspaceReloadClaim&) = delete;
+	WorkspaceReloadClaim& operator=(const WorkspaceReloadClaim&) = delete;
+	~WorkspaceReloadClaim()
+	{
+		if (m_owned) {
+			std::lock_guard lock(m_mutex);
+			ReleaseLocked();
+		}
+	}
+
+	void ReleaseLocked() noexcept
+	{
+		m_active = false;
+		m_owned = false;
+	}
+
+private:
+	std::mutex& m_mutex;
+	bool& m_active;
+	bool m_owned = true;
+};
+
+// Failure reporting can itself allocate. False means neither the operation
+// nor its path-free diagnostic completed. Only a critical caller may then
+// fail the runtime; advisory observers never own its lifecycle.
+template<class Operation, class Report>
+[[nodiscard]] bool CompleteOrDiagnose(Operation&& operation, Report&& report) noexcept
+{
+	return CallbackBoundary::Try(operation) || CallbackBoundary::Try(report);
+}
 
 std::wstring WorkspaceDocumentIdentity(
 	const config::WorkspaceContextSnapshot& workspace,
@@ -156,10 +222,10 @@ std::wstring WorkspaceDocumentIdentity(
 	// workspace adds only its immutable configuration resource, never folder
 	// order or the current membership list, so controller CAS tracking survives
 	// add/remove/reorder transitions.
-	std::wstring result = workspace.kind == EWorkspaceKind::Workspace && workspace.workspaceConfigUri
-		? UriIdentityService::MakeComparisonKey(*workspace.workspaceConfigUri)
+	std::wstring result = workspace.Kind() == EWorkspaceKind::Workspace && workspace.WorkspaceConfigUri()
+		? UriIdentityService::MakeComparisonKey(*workspace.WorkspaceConfigUri())
 		: folderIdentity;
-	result = workspace.kind == EWorkspaceKind::Workspace
+	result = workspace.Kind() == EWorkspaceKind::Workspace
 		? std::wstring(L"workspace:") + result
 		: std::wstring(L"folder:") + result;
 	result += L"|folder:";
@@ -173,12 +239,27 @@ bool HasSameFolders(
 	const config::WorkspaceContextSnapshot& workspace,
 	const std::vector<workspace::WorkspaceConfigurationFolder>& folders) noexcept
 {
-	if (workspace.folders.size() != folders.size()) return false;
+	if (workspace.Folders().size() != folders.size()) return false;
 	for (std::size_t index = 0; index < folders.size(); ++index) {
-		if (workspace.folders[index].displayName != folders[index].displayName
-			|| !UriIdentityService::IsEqual(workspace.folders[index].uri, folders[index].uri)) return false;
+		if (workspace.Folders()[index].displayName != folders[index].displayName
+			|| !UriIdentityService::IsEqual(workspace.Folders()[index].uri, folders[index].uri)) return false;
 	}
 	return true;
+}
+
+std::vector<Uri> WorkspaceFolderUris(const config::WorkspaceContextSnapshot& workspace)
+{
+	std::vector<Uri> folders;
+	folders.reserve(workspace.Folders().size());
+	std::ranges::transform(workspace.Folders(), std::back_inserter(folders),
+		[](const auto& folder) -> const Uri& { return folder.uri; });
+	return folders;
+}
+
+config::ConfigurationFileWatchRequest SettingsWatchRequest(
+	const Uri& profile, const config::WorkspaceContextSnapshot& workspace)
+{
+	return { profile, WorkspaceFolderUris(workspace), workspace.WorkspaceConfigUri() };
 }
 
 void RememberWorkspaceSettingsRevisions(
@@ -186,17 +267,9 @@ void RememberWorkspaceSettingsRevisions(
 	const config::ConfigurationBatchResult& result,
 	const ConfigurationSource& source)
 {
-	config::JsoncConfigurationSourceRevisions accepted;
-	for (const auto& sourceRevision : result.revisions) {
-		if (sourceRevision.source.scope == EConfigurationScope::LanguageOverride
-			&& sourceRevision.source.target.languageId) {
-			accepted.languageRevisions[*sourceRevision.source.target.languageId] = sourceRevision.revision;
-		} else if (sourceRevision.source.scope == source.scope
-			&& sourceRevision.source.sourceId == source.sourceId) {
-			accepted.baseRevision = sourceRevision.revision;
-		}
-	}
-	revisions = std::move(accepted);
+	revisions = config::JsoncConfigurationSourceRevisions::FromAccepted(result, [&](const auto& item) {
+		return item.scope == source.scope && item.sourceId == source.sourceId;
+	});
 }
 
 bool IsConfigurationSuccess(EConfigurationOutcome outcome) noexcept
@@ -210,42 +283,52 @@ bool HasSameConfigurationShape(
 	const config::WorkspaceContextSnapshot& left,
 	const config::WorkspaceContextSnapshot& right) noexcept
 {
-	if (left.kind != right.kind || left.workspaceIdentityKey != right.workspaceIdentityKey
-		|| left.workspaceConfigUri.has_value() != right.workspaceConfigUri.has_value()
-		|| left.folders.size() != right.folders.size()) {
+	if (left.Kind() != right.Kind() || left.IdentityKey() != right.IdentityKey()
+		|| left.WorkspaceConfigUri().has_value() != right.WorkspaceConfigUri().has_value()
+		|| left.Folders().size() != right.Folders().size()) {
 		return false;
 	}
-	if (left.workspaceConfigUri
-		&& !UriIdentityService::IsEqual(*left.workspaceConfigUri, *right.workspaceConfigUri)) {
+	if (left.WorkspaceConfigUri()
+		&& !UriIdentityService::IsEqual(*left.WorkspaceConfigUri(), *right.WorkspaceConfigUri())) {
 		return false;
 	}
-	for (std::size_t index = 0; index < left.folders.size(); ++index) {
-		if (!UriIdentityService::IsEqual(left.folders[index].uri, right.folders[index].uri)) {
+	for (std::size_t index = 0; index < left.Folders().size(); ++index) {
+		if (!UriIdentityService::IsEqual(left.Folders()[index].uri, right.Folders()[index].uri)) {
 			return false;
 		}
 	}
 	return true;
 }
 
+workspace::WorkspaceArtifactDocumentSourceRequest ArtifactRequest(const config::WorkspaceContextSnapshot& snapshot)
+{
+	return {
+		.generation = snapshot.Revision() + 1,
+		.workspaceFolders = WorkspaceFolderUris(snapshot),
+		.workspaceConfiguration = snapshot.Kind() == EWorkspaceKind::Workspace
+			? snapshot.WorkspaceConfigUri() : std::nullopt,
+	};
+}
+
 bool HasSameArtifactTopology(
 	const config::WorkspaceContextSnapshot& left,
 	const config::WorkspaceContextSnapshot& right) noexcept
 {
-	if (left.kind != right.kind || left.workspaceIdentityKey != right.workspaceIdentityKey
-		|| left.workspaceConfigUri.has_value() != right.workspaceConfigUri.has_value()
-		|| left.folders.size() != right.folders.size()) {
+	if (left.Kind() != right.Kind() || left.IdentityKey() != right.IdentityKey()
+		|| left.WorkspaceConfigUri().has_value() != right.WorkspaceConfigUri().has_value()
+		|| left.Folders().size() != right.Folders().size()) {
 		return false;
 	}
-	if (left.workspaceConfigUri
-		&& !UriIdentityService::IsEqual(*left.workspaceConfigUri, *right.workspaceConfigUri)) {
+	if (left.WorkspaceConfigUri()
+		&& !UriIdentityService::IsEqual(*left.WorkspaceConfigUri(), *right.WorkspaceConfigUri())) {
 		return false;
 	}
 	// Folder order affects Explorer presentation and settings reload order, but
 	// it is not artifact source identity. Avoid clearing/re-reading `.vscode`
 	// documents solely because the same multi-root members were reordered.
 	return std::is_permutation(
-		left.folders.begin(), left.folders.end(),
-		right.folders.begin(), right.folders.end(),
+		left.Folders().begin(), left.Folders().end(),
+		right.Folders().begin(), right.Folders().end(),
 		[](const auto& first, const auto& second) {
 			return UriIdentityService::IsEqual(first.uri, second.uri);
 		});
@@ -265,10 +348,10 @@ EWorkbenchRuntimeDiagnosticCode DiagnosticCodeFor(const ConfigurationFileSourceC
 
 std::string DiagnosticMessageFor(const ConfigurationFileSourceControllerResult& result)
 {
-	if (result.status == EConfigurationFileSourceControllerStatus::ParseFailed && result.jsoncDiagnostic) {
-		return result.jsoncDiagnostic->message;
+	if (result.status == EConfigurationFileSourceControllerStatus::ParseFailed && result.JsoncDiagnostic()) {
+		return result.JsoncDiagnostic()->Message();
 	}
-	return result.diagnostic.empty() ? "configuration source did not reach an accepted terminal state" : result.diagnostic;
+	return result.Diagnostic().empty() ? "configuration source did not reach an accepted terminal state" : result.Diagnostic();
 }
 
 bool IsWorkspaceMutationSuccess(EWorkspaceContextOutcome outcome) noexcept
@@ -292,6 +375,71 @@ output::OutputServiceLimits RuntimeOutputServiceLimits() noexcept
 
 } // namespace
 
+// A callback pins the gate, not the runtime. Admission tracks borrowed owners
+// through the last callback's handoff to lifecycle finalization. Service reads
+// use a distinct lock so the drain never waits with publication locked.
+class CWorkbenchRuntime::ListenerGate final {
+public:
+	explicit ListenerGate(CWorkbenchRuntime& owner) noexcept : m_owner(&owner) {}
+
+	[[nodiscard]] std::lock_guard<std::mutex> LockState() { return std::lock_guard(m_stateMutex); }
+
+	[[nodiscard]] CWorkbenchRuntime* Enter()
+	{
+		const std::lock_guard lock(m_admissionMutex);
+		if (m_closed || !m_owner) return nullptr;
+		++m_active;
+		return m_owner;
+	}
+
+	void CloseAdmission()
+	{
+		const std::lock_guard lock(m_admissionMutex);
+		m_closed = true;
+	}
+
+	[[nodiscard]] bool NeedsFinalization(const CWorkbenchRuntime& owner)
+	{
+		const std::lock_guard lock(m_admissionMutex);
+		// Returning the slot and deciding who owns a deferred Stop must be
+		// atomic. Keep the last slot counted until lifecycle exclusion is held.
+		if (m_closed && m_owner == &owner && m_active == 1) return true;
+		ReleaseLocked();
+		return false;
+	}
+
+	void ReleaseFinal()
+	{
+		const std::lock_guard lock(m_admissionMutex);
+		ReleaseLocked();
+	}
+
+	void WaitForDrain()
+	{
+		std::unique_lock lock(m_admissionMutex);
+		m_drained.wait(lock, [this] { return m_active == 0; });
+	}
+
+	void Detach()
+	{
+		const std::lock_guard lock(m_admissionMutex);
+		m_owner = nullptr;
+	}
+
+private:
+	void ReleaseLocked() noexcept
+	{
+		if (--m_active == 0) m_drained.notify_all();
+	}
+
+	std::mutex m_stateMutex;
+	std::mutex m_admissionMutex;
+	std::condition_variable m_drained;
+	CWorkbenchRuntime* m_owner;
+	std::size_t m_active = 0;
+	bool m_closed = false;
+};
+
 CWorkbenchRuntime::CWorkbenchRuntime(
 	WorkbenchBootstrapContext bootstrap,
 	std::vector<config::ConfigurationDescriptor> descriptors)
@@ -303,7 +451,8 @@ CWorkbenchRuntime::CWorkbenchRuntime(
 	WorkbenchBootstrapContext bootstrap,
 	std::vector<config::ConfigurationDescriptor> descriptors,
 	WorkbenchRuntimeDependencies dependencies)
-	: m_bootstrap(std::move(bootstrap))
+	: m_listenerGate(std::make_shared<ListenerGate>(*this))
+	, m_bootstrap(std::move(bootstrap))
 	, m_configuration(std::move(descriptors))
 	, m_workspaceContext(m_bootstrap.WindowInstanceIdentity())
 	, m_contributions()
@@ -337,7 +486,7 @@ CWorkbenchRuntime::CWorkbenchRuntime(
 			// only start after Ready publication, so resolve it lazily here.
 			output::IOutputService* output = nullptr;
 			{
-				std::lock_guard lock(m_stateMutex);
+				const auto lock = m_listenerGate->LockState();
 				output = BorrowedOutputLocked();
 			}
 			if (output == nullptr) return {};
@@ -358,17 +507,15 @@ CWorkbenchRuntime::CWorkbenchRuntime(
 		.maximumSubscriptions = 256U,
 	})
 	, m_stopRequested(std::make_shared<std::atomic_bool>(false))
-	, m_listenerGate(std::make_shared<ListenerGate>())
 {
-	m_listenerGate->owner = this;
 	if (!m_fileService) {
 		auto files = platform::filesystem::CreateWin32FileService();
-		if (!files.Succeeded() || !files.value) {
-			m_initializationFailure = files.diagnostic.empty()
+		if (!files.Succeeded() || !files.Value()) {
+			m_initializationFailure = files.Diagnostic().empty()
 				? "local filesystem provider registration failed"
-				: std::string(files.diagnostic.begin(), files.diagnostic.end());
+				: WideToUtf8Strict(files.Diagnostic()).value_or("local filesystem provider registration failed");
 		} else {
-		m_fileService = std::shared_ptr<platform::filesystem::IFileService>(std::move(*files.value));
+		m_fileService = std::shared_ptr<platform::filesystem::IFileService>(std::move(files).TakeValue());
 		}
 	}
 	if (m_fileService) {
@@ -383,11 +530,10 @@ CWorkbenchRuntime::CWorkbenchRuntime(
 			m_fileService, m_workspaceArtifacts);
 	}
 	const auto gate = m_listenerGate;
-	m_workspaceArtifactSubscription = m_workspaceArtifacts->Subscribe(
+	m_workspaceArtifactSubscription = m_workspaceArtifacts->Observe(
 		[gate](const workspace::WorkspaceArtifactDocumentServiceSnapshot& snapshot) {
-			const auto copied = snapshot;
-			CWorkbenchRuntime::DispatchListener(gate, [copied](CWorkbenchRuntime& owner) {
-				owner.OnWorkspaceArtifactsChanged(copied);
+			CWorkbenchRuntime::DispatchListener(gate, [&snapshot](CWorkbenchRuntime& owner) {
+				owner.OnWorkspaceArtifactsChanged(snapshot);
 			});
 		});
 	if (!m_workspaceArtifactSubscription) {
@@ -406,31 +552,31 @@ CWorkbenchRuntime::CWorkbenchRuntime(
 
 recent::IRecentlyOpenedWorkspaceService* CWorkbenchRuntime::RecentlyOpenedWorkspaces() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_recentlyOpenedWorkspaces.get() : nullptr;
 }
 
 projects::IProjectCatalogService* CWorkbenchRuntime::Projects() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_projects.get() : nullptr;
 }
 
 projects::IAgentSessionViewStateService* CWorkbenchRuntime::AgentSessionViewState() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_agentSessionViewState.get() : nullptr;
 }
 
 projects::IAgentSessionRestoreService* CWorkbenchRuntime::AgentSessionRestore() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_agentSessionRestore.get() : nullptr;
 }
 
 senp::ISenpManagementService* CWorkbenchRuntime::Extensions() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_senpManagement.get() : nullptr;
 }
 
@@ -439,42 +585,42 @@ bool CWorkbenchRuntime::RegisterExtensionWorkbenchContributions(
 {
 	std::vector<layout::WorkbenchViewContainerDescriptor> containers;
 	std::vector<layout::WorkbenchViewDescriptor> views;
-	for (const auto& extension : snapshot.extensions) {
+	for (const auto& extension : snapshot.Extensions()) {
 		// V2 declarations belong to the editor window's lazy runtime owner.
-		if (extension.runtime.schemaVersion == 2) continue;
-		if (!extension.installed || !extension.enabled || !extension.builtIn
-			|| extension.trust != L"builtin") continue;
+		if (extension.Runtime().SchemaVersion() == 2) continue;
+		if (!extension.Installed() || !extension.Enabled() || !extension.BuiltIn()
+			|| extension.Trust() != L"builtin") continue;
 
 		const auto beforeContainers = containers.size();
 		const auto beforeViews = views.size();
-		for (const auto& contribution : extension.viewContainers) {
-			const auto id = WideToUtf8Strict(contribution.id);
-			const auto title = WideToUtf8Strict(contribution.title);
-			const auto icon = ContainerIconName(contribution.icon);
+		for (const auto& contribution : extension.ViewContainers()) {
+			const auto id = WideToUtf8Strict(contribution.Id());
+			const auto title = WideToUtf8Strict(contribution.Title());
+			const auto icon = ContainerIconName(contribution.Icon());
 			if (!id || !title || !icon) return false;
 			containers.push_back({
 				.id = *id,
 				.title = *title,
 				.location = layout::EViewContainerLocation::Sidebar,
-				.order = contribution.order,
+				.order = contribution.Order(),
 				.icon = *icon,
 				.supportedLocations = { layout::EViewContainerLocation::Sidebar,
 					layout::EViewContainerLocation::AuxiliaryBar },
 			});
 		}
-		for (const auto& contribution : extension.views) {
+		for (const auto& contribution : extension.Views()) {
 			// Host providers are executable product code, not package authority.
 			// Unknown providers fail closed even for an integrity-pinned package.
-			if (contribution.provider != L"sakura.projects") return false;
-			const auto id = WideToUtf8Strict(contribution.id);
-			const auto containerId = WideToUtf8Strict(contribution.containerId);
-			const auto title = WideToUtf8Strict(contribution.title);
+			if (contribution.Provider() != L"sakura.projects") return false;
+			const auto id = WideToUtf8Strict(contribution.Id());
+			const auto containerId = WideToUtf8Strict(contribution.ContainerId());
+			const auto title = WideToUtf8Strict(contribution.Title());
 			if (!id || !containerId || !title) return false;
 			views.push_back({
 				.id = *id,
 				.containerId = *containerId,
 				.title = *title,
-				.order = contribution.order,
+				.order = contribution.Order(),
 				.provider = "sakura.projects",
 			});
 		}
@@ -485,7 +631,7 @@ bool CWorkbenchRuntime::RegisterExtensionWorkbenchContributions(
 	const auto reconciled = m_layoutState.Reconcile(m_contributions.Snapshot(), {
 		.operation = {
 			.operationId = "startup.senp.workbench-contributions",
-			.expectedRevision = m_layoutState.Snapshot().revision,
+			.expectedRevision = m_layoutState.Snapshot().Revision(),
 		},
 	});
 	return reconciled.status == layout::EWorkbenchLayoutOperationStatus::Succeeded
@@ -494,13 +640,13 @@ bool CWorkbenchRuntime::RegisterExtensionWorkbenchContributions(
 
 senp::ISenpRuntimeService* CWorkbenchRuntime::ExtensionRuntime() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_senpRuntime.get() : nullptr;
 }
 
 senp::ISenpLanguageService* CWorkbenchRuntime::ExtensionLanguages() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? m_senpLanguage.get() : nullptr;
 }
 
@@ -513,13 +659,13 @@ config::SettingsWritebackResult CWorkbenchRuntime::WriteSetting(const config::Se
 {
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
 	{
-		std::lock_guard stateLock(m_stateMutex);
+		const auto stateLock = m_listenerGate->LockState();
 		if (IsStopRequested() || (m_state != EWorkbenchRuntimeState::Ready && m_state != EWorkbenchRuntimeState::ReadyWithDiagnostics)) {
-			return { .status = config::ESettingsWritebackStatus::Stopped, .diagnostic = "workbench settings owner is not ready" };
+			return { config::ESettingsWritebackStatus::Stopped, "workbench settings owner is not ready" };
 		}
 	}
 	if (!m_settingsWriteback) {
-		return { .status = config::ESettingsWritebackStatus::Failed, .diagnostic = "workbench settings writeback owner is unavailable" };
+		return { config::ESettingsWritebackStatus::Failed, "workbench settings writeback owner is unavailable" };
 	}
 	auto result = m_settingsWriteback->Write(request);
 	return result;
@@ -537,7 +683,7 @@ config::WorkspaceContextResult CWorkbenchRuntime::SwitchToFolderWorkspace(
 	};
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
 	{
-		std::lock_guard stateLock(m_stateMutex);
+		const auto stateLock = m_listenerGate->LockState();
 		if (!IsReadyForServiceAccessLocked()) return failed("workbench runtime is not ready");
 	}
 	const auto before = m_workspaceContext.Snapshot();
@@ -546,7 +692,7 @@ config::WorkspaceContextResult CWorkbenchRuntime::SwitchToFolderWorkspace(
 	return m_workspaceContext.SetFolder({
 		.operation = {
 			.operationId = std::move(*operationId),
-			.expectedRevision = before.revision,
+			.expectedRevision = before.Revision(),
 		},
 		.folderUri = std::move(folderUri),
 		.displayName = std::move(displayName),
@@ -556,66 +702,61 @@ config::WorkspaceContextResult CWorkbenchRuntime::SwitchToFolderWorkspace(
 workspace::WorkspaceEditingResult CWorkbenchRuntime::ReplaceCurrentWorkspaceFolders(
 	const workspace::WorkspaceFoldersEditRequest& request)
 {
-	const auto failed = [](std::string diagnostic) {
-		return workspace::WorkspaceEditingResult{ .diagnostic = std::move(diagnostic) };
-	};
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
 	{
-		std::lock_guard stateLock(m_stateMutex);
-		if (!IsReadyForServiceAccessLocked()) return failed("workbench runtime is not ready");
+		const auto stateLock = m_listenerGate->LockState();
+		if (!IsReadyForServiceAccessLocked()) return workspace::WorkspaceEditingResult::Failed("workbench runtime is not ready");
 	}
-	if (!m_workspaceEditing) return failed("workspace editor is unavailable");
+	if (!m_workspaceEditing) return workspace::WorkspaceEditingResult::Failed("workspace editor is unavailable");
 	const auto before = m_workspaceContext.Snapshot();
-	if (before.kind != EWorkspaceKind::Workspace || !before.workspaceConfigUri
-		|| !UriIdentityService::IsEqual(*before.workspaceConfigUri, request.source)
+	if (before.Kind() != EWorkspaceKind::Workspace || !before.WorkspaceConfigUri()
+		|| !UriIdentityService::IsEqual(*before.WorkspaceConfigUri(), request.source)
 		|| !UriIdentityService::IsEqual(request.source, request.target)) {
-		return failed("workspace edit does not target the active saved workspace");
+		return workspace::WorkspaceEditingResult::Failed("workspace edit does not target the active saved workspace");
 	}
 	{
 		std::lock_guard sourceLock(m_sourceMutex);
 		if (m_workspaceReloadActive || m_exactWorkspaceAcceptanceActive) {
-			return failed("workspace semantic reload is already active");
+			return workspace::WorkspaceEditingResult::Failed("workspace semantic reload is already active");
 		}
 	}
 
 	auto edited = m_workspaceEditing->ReplaceFolders(request);
-	if (edited.outcome != workspace::EWorkspaceEditingOutcome::Succeeded) return edited;
-	if (!edited.committedVersion || !edited.committedDocument) {
-		return failed("workspace editor did not return exact committed state");
-	}
+	const auto& committed = edited.Committed();
+	if (!committed) return edited;
 	const auto expected = workspace::CWorkspaceConfigurationDocumentParser::Parse(
-		*edited.committedDocument, request.target);
-	if (!expected.Succeeded()) return failed("committed workspace document could not be parsed");
+		committed->Document(), request.target);
+	if (!expected.Succeeded()) return workspace::WorkspaceEditingResult::Failed("committed workspace document could not be parsed");
 
 	{
 		std::lock_guard sourceLock(m_sourceMutex);
 		m_exactWorkspaceAcceptanceActive = true;
 	}
-	try {
-		ReloadWorkspaceSettingsNow(before, &*edited.committedDocument);
-	} catch (...) {
+	if (!platform::foundation::CallbackBoundary::Try([&] {
+		ReloadWorkspaceSettingsNow(before, &committed->Document());
+	})) {
 		std::lock_guard sourceLock(m_sourceMutex);
 		m_exactWorkspaceAcceptanceActive = false;
-		return failed("committed workspace document acceptance failed unexpectedly");
+		return workspace::WorkspaceEditingResult::Failed("committed workspace document acceptance failed unexpectedly");
 	}
 	{
 		std::lock_guard sourceLock(m_sourceMutex);
 		m_exactWorkspaceAcceptanceActive = false;
-		m_loadedWorkspaceRevision = m_workspaceContext.Snapshot().revision;
+		m_loadedWorkspaceRevision = m_workspaceContext.Snapshot().Revision();
 	}
 
 	const auto acceptedContext = m_workspaceContext.Snapshot();
 	const auto acceptedDocument = WorkspaceConfiguration();
-	if (acceptedContext.kind != EWorkspaceKind::Workspace
-		|| !acceptedContext.workspaceConfigUri
-		|| !UriIdentityService::IsEqual(*acceptedContext.workspaceConfigUri, request.target)
+	if (acceptedContext.Kind() != EWorkspaceKind::Workspace
+		|| !acceptedContext.WorkspaceConfigUri()
+		|| !UriIdentityService::IsEqual(*acceptedContext.WorkspaceConfigUri(), request.target)
 		|| !HasSameFolders(acceptedContext, expected.document->folders)
 		|| !acceptedDocument.resource || !acceptedDocument.document
 		|| !UriIdentityService::IsEqual(*acceptedDocument.resource, request.target)
 		|| !HasSameFolders(acceptedContext, acceptedDocument.document->folders)) {
 		UpdateWorkspaceArtifacts(acceptedContext);
 		RefreshFileWatching();
-		return failed("committed workspace document was not accepted by the semantic workspace");
+		return workspace::WorkspaceEditingResult::Failed("committed workspace document was not accepted by the semantic workspace");
 	}
 
 	// The exact-acceptance guard suppressed the context listener. Reconcile the
@@ -627,8 +768,13 @@ workspace::WorkspaceEditingResult CWorkbenchRuntime::ReplaceCurrentWorkspaceFold
 
 workspace::WorkspaceConfigurationRuntimeSnapshot CWorkbenchRuntime::WorkspaceConfiguration() const
 {
-	std::lock_guard lock(m_stateMutex);
-	return m_workspaceConfiguration;
+	std::shared_ptr<const workspace::WorkspaceConfigurationRuntimeSnapshot> current;
+	{
+		const auto lock = m_listenerGate->LockState();
+		current = m_workspaceConfiguration;
+	}
+	// Copy folder metadata after releasing the publication lock. JSONC stays shared.
+	return current ? *current : workspace::WorkspaceConfigurationRuntimeSnapshot{};
 }
 
 bool CWorkbenchRuntime::IsReadyForServiceAccessLocked() const noexcept
@@ -640,19 +786,19 @@ bool CWorkbenchRuntime::IsReadyForServiceAccessLocked() const noexcept
 
 problems::MarkerService* CWorkbenchRuntime::Markers() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? &m_markers : nullptr;
 }
 
 const problems::MarkerService* CWorkbenchRuntime::Markers() const noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? &m_markers : nullptr;
 }
 
 output::IOutputService* CWorkbenchRuntime::Output() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? BorrowedOutputLocked() : nullptr;
 }
 
@@ -665,14 +811,14 @@ output::IOutputService* CWorkbenchRuntime::BorrowedOutputLocked() const noexcept
 std::optional<std::filesystem::path> CWorkbenchRuntime::OutputLogFile(
 	std::string_view ownerId, std::string_view channelId) const
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	if (!IsReadyForServiceAccessLocked() || !m_fileBackedOutput) return std::nullopt;
 	return m_fileBackedOutput->LogFileFor(ownerId, channelId);
 }
 
 std::optional<std::filesystem::path> CWorkbenchRuntime::ProblemsSnapshotFile() const
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	if (!IsReadyForServiceAccessLocked() || !m_problemsSnapshotFile) return std::nullopt;
 	return m_problemsSnapshotFile->File();
 }
@@ -682,12 +828,14 @@ void CWorkbenchRuntime::StartSessionLogs() noexcept
 	if (!m_sessionLogs || !m_sessionLogs->files || !m_outputProvider || m_outputLogWriter || m_problemsSnapshotFile) return;
 	const auto failed = [this](std::string key, std::string message) {
 		SetDiagnostic(std::move(key), WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::SessionLogs,
-			.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-			.message = std::move(message),
+			EWorkbenchRuntimeDiagnosticSource::SessionLogs,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			std::move(message),
 		});
 	};
-	try {
+	// A failed Log writer leaves its in-memory service authoritative, even
+	// if projecting the setup failure into a runtime diagnostic also fails.
+	(void)CompleteOrDiagnose([&] {
 		const logs::LogSessionLayout layout{
 			.root = m_sessionLogs->root,
 			.sessionName = logs::FormatLogSessionFolderName(logs::CurrentLocalLogTimestamp(), m_sessionLogs->processId),
@@ -706,9 +854,9 @@ void CWorkbenchRuntime::StartSessionLogs() noexcept
 						return;
 					}
 					owner.SetDiagnostic(key, WorkbenchRuntimeDiagnostic {
-						.source = EWorkbenchRuntimeDiagnosticSource::SessionLogs,
-						.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-						.message = message,
+						EWorkbenchRuntimeDiagnosticSource::SessionLogs,
+						EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+						message,
 					});
 				});
 			};
@@ -730,19 +878,19 @@ void CWorkbenchRuntime::StartSessionLogs() noexcept
 		// problems.json does not depend on the Log writer.
 		auto problemsFile = std::make_unique<logs::CProblemsSnapshotFileWriter>(m_markers,
 			layout.WindowFolder() / std::wstring(logs::kProblemsSnapshotFileName), files,
-			std::chrono::milliseconds(200), logs::ProblemsSnapshotFileLimits{},
+			logs::CProblemsSnapshotFileWriter::WritePolicy{},
 			reportFailing("logs.problems", "problems.json could not be written; the Problems view is unaffected"));
 		if (!problemsFile->Start()) {
 			problemsFile.reset();
 			failed("logs.problems", "the problems.json writer could not start");
 		}
-		std::lock_guard lock(m_stateMutex);
+		const auto lock = m_listenerGate->LockState();
 		m_outputLogWriter = std::move(writer);
 		m_fileBackedOutput = std::move(fileBacked);
 		m_problemsSnapshotFile = std::move(problemsFile);
-	} catch (...) {
+	}, [&] {
 		failed("logs.session", "session logs could not start; Output and Problems stay in memory only");
-	}
+	});
 }
 
 config::WorkspaceContextResult CWorkbenchRuntime::SwitchToWorkspaceConfiguration(
@@ -758,13 +906,13 @@ config::WorkspaceContextResult CWorkbenchRuntime::SwitchToWorkspaceConfiguration
 	if (workspaceConfigUri.Scheme() != L"file") return failed("workspace configuration must be a file URI");
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
 	{
-		std::lock_guard stateLock(m_stateMutex);
+		const auto stateLock = m_listenerGate->LockState();
 		if (!IsReadyForServiceAccessLocked()) return failed("workbench runtime is not ready");
 	}
 	const auto read = m_fileService->Read(workspaceConfigUri,
 		{ .maximumBytes = config::CJsoncConfigurationSource::kMaximumInputBytes });
-	if (!read.Succeeded() || !read.value) return failed("workspace configuration document could not be read");
-	std::string utf8(read.value->begin(), read.value->end());
+	if (!read.Succeeded() || !read.Value()) return failed("workspace configuration document could not be read");
+	std::string utf8(read.Value()->begin(), read.Value()->end());
 	const auto parsed = workspace::CWorkspaceConfigurationDocumentParser::Parse(utf8, workspaceConfigUri);
 	if (!parsed.Succeeded()) return failed("workspace configuration document could not be parsed");
 	std::vector<config::WorkspaceFolderDescriptor> folders;
@@ -774,7 +922,7 @@ config::WorkspaceContextResult CWorkbenchRuntime::SwitchToWorkspaceConfiguration
 	const auto operationId = NextWorkspaceOperationId();
 	if (!operationId) return failed("workspace operation identifier space is exhausted");
 	return m_workspaceContext.SetWorkspace({
-		.operation = { .operationId = *operationId, .expectedRevision = before.revision },
+		.operation = { .operationId = *operationId, .expectedRevision = before.Revision() },
 		.workspaceConfigUri = std::move(workspaceConfigUri),
 		.folders = std::move(folders),
 	});
@@ -786,19 +934,19 @@ workspace::WorkspaceConfigurationParseResult CWorkbenchRuntime::InspectWorkspace
 	if (workspaceConfigUri.Scheme() != L"file") return {};
 	std::lock_guard lifecycleLock(m_lifecycleMutex);
 	{
-		std::lock_guard stateLock(m_stateMutex);
+		const auto stateLock = m_listenerGate->LockState();
 		if (!IsReadyForServiceAccessLocked()) return {};
 	}
 	const auto read = m_fileService->Read(workspaceConfigUri,
 		{ .maximumBytes = config::CJsoncConfigurationSource::kMaximumInputBytes });
-	if (!read.Succeeded() || !read.value) return {};
-	const std::string utf8(read.value->begin(), read.value->end());
+	if (!read.Succeeded() || !read.Value()) return {};
+	const std::string utf8(read.Value()->begin(), read.Value()->end());
 	return workspace::CWorkspaceConfigurationDocumentParser::Parse(utf8, workspaceConfigUri);
 }
 
 const output::IOutputService* CWorkbenchRuntime::Output() const noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? BorrowedOutputLocked() : nullptr;
 }
 
@@ -830,113 +978,91 @@ bool CWorkbenchRuntime::InitializeOutputProvider() noexcept
 		output::EOutputProviderInitializationStage::FactorySelection;
 	m_outputProviderHealth.counters.initializationAttempts = 1;
 
-	try {
-		auto result = output::CreateOutputProvider({
+	output::OutputProviderFactoryResult result;
+	if (!CallbackBoundary::Try([&] {
+		result = output::CreateOutputProvider({
 			.kind = m_outputProviderKind,
 			.limits = RuntimeOutputServiceLimits(),
 		}, m_outputProviderFactory);
-		m_outputProviderHealth = result.health;
-		if (!result.Succeeded()) {
-			try {
-				m_outputProviderInitializationFailure = result.diagnostic.empty()
-					? "Output provider initialization failed"
-					: result.diagnostic;
-			} catch (...) {
-				// Keep the one-shot failure latch even when the optional diagnostic
-				// cannot be copied under allocation pressure.
-				m_outputProviderInitializationFailure.clear();
-			}
-			return false;
-		}
-
-		// The factory owns the selected provider construction. Move it into the
-		// runtime exactly once before any Ready publication. A C++ authority may
-		// have the migration-only candidate attached; Rust authority never creates
-		// a C++ authority merely for observation.
-		m_outputProvider = std::move(result.provider);
-		if (m_outputProviderKind == output::EOutputProviderKind::Cpp) {
-			if (auto* cppAuthority = dynamic_cast<output::OutputService*>(m_outputProvider.get())) {
-				try {
-					m_outputCandidate = std::make_unique<output::OutputServiceRustCandidate>(
-						*cppAuthority, RuntimeOutputServiceLimits());
-				} catch (...) {
-					// The candidate is observational. A failed candidate allocation does
-					// not change the C++ authority's terminal selection.
-					m_outputCandidate.reset();
-				}
-			}
-		}
-		return true;
-	} catch (...) {
-		m_outputProviderHealth.kind = m_outputProviderKind;
+	})) {
+		// Commit the one-shot health result before attempting any diagnostic
+		// allocation. A failed factory is never retried with another provider.
 		m_outputProviderHealth.factoryStatus = output::EOutputProviderFactoryStatus::InitializationFailed;
 		m_outputProviderHealth.lifecycle = output::EOutputProviderLifecycle::Unavailable;
-		m_outputProviderHealth.initializationStage =
-			output::EOutputProviderInitializationStage::FactorySelection;
 		m_outputProviderHealth.fault = output::EOutputProviderFault::Initialization;
 		m_outputProviderHealth.lastBoundary = output::EOutputProviderBoundary::Factory;
 		m_outputProviderHealth.failureBoundary = output::EOutputProviderBoundary::Factory;
 		m_outputProviderHealth.available = false;
-		m_outputProviderHealth.counters.initializationAttempts = 1;
 		m_outputProviderHealth.counters.boundaryFailures = 1;
-		m_outputProviderHealth.testOverrideActive = m_outputProviderKind == output::EOutputProviderKind::Rust
-			? static_cast<bool>(m_outputProviderFactory.testRustCreator)
-			: static_cast<bool>(m_outputProviderFactory.testCppCreator);
-		try {
+		m_outputProviderHealth.testOverrideActive = m_outputProviderFactory.OverrideFor(m_outputProviderKind) != nullptr;
+		if (!CallbackBoundary::Try([this] {
 			m_outputProviderInitializationFailure = "Output provider initialization failed unexpectedly";
-		} catch (...) {
-			// The attempted flag remains terminal even when diagnostics cannot be
-			// allocated. Start() supplies a stable literal fallback message.
+		})) {
+			// Start supplies the fixed fallback when no detail can be stored.
 			m_outputProviderInitializationFailure.clear();
 		}
 		return false;
 	}
+
+	m_outputProviderHealth = result.Health();
+	if (!result.Succeeded()) {
+		m_outputProviderInitializationFailure = std::move(result).TakeDiagnostic();
+		return false;
+	}
+
+	// Publish the selected authority once. The migration candidate is an
+	// observer, so its failure cannot turn an installed provider into a
+	// failed initialization or construct a fallback authority.
+	m_outputProvider = std::move(result).TakeProvider();
+	if (m_outputProviderKind == output::EOutputProviderKind::Cpp) {
+		if (auto* cppAuthority = dynamic_cast<output::OutputService*>(m_outputProvider.get())) {
+			m_outputCandidate = CallbackBoundary::Invoke([&] {
+				return std::make_unique<output::OutputServiceRustCandidate>(*cppAuthority, RuntimeOutputServiceLimits());
+			}, []() noexcept { return std::unique_ptr<output::OutputServiceRustCandidate>{}; });
+		}
+	}
+	return true;
 }
 
 scm::SourceControlService* CWorkbenchRuntime::Scm() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? &m_scm : nullptr;
 }
 
 const scm::SourceControlService* CWorkbenchRuntime::Scm() const noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? &m_scm : nullptr;
 }
 
 std::optional<tasks::FolderTaskCatalogSnapshot> CWorkbenchRuntime::TaskCatalogForFolder(
 	const platform::uri::Uri& folderUri) const
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	if (!IsReadyForServiceAccessLocked()) return std::nullopt;
 	return m_taskCatalogs.SnapshotForFolder(folderUri);
 }
 
 tasks::TaskExecutionService* CWorkbenchRuntime::TaskExecution() noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? &m_taskExecution : nullptr;
 }
 
 const tasks::TaskExecutionService* CWorkbenchRuntime::TaskExecution() const noexcept
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return IsReadyForServiceAccessLocked() ? &m_taskExecution : nullptr;
 }
 
 WorkbenchRuntimeSnapshot CWorkbenchRuntime::Snapshot() const
 {
-	std::lock_guard lock(m_stateMutex);
-	WorkbenchRuntimeSnapshot snapshot;
-	snapshot.state = m_state;
-	snapshot.revision = m_revision;
-	snapshot.diagnostics.reserve(m_diagnostics.size());
-	for (const auto& [key, diagnostic] : m_diagnostics) {
-		(void)key;
-		snapshot.diagnostics.push_back(diagnostic);
-	}
-	return snapshot;
+	const auto lock = m_listenerGate->LockState();
+	std::vector<WorkbenchRuntimeDiagnostic> diagnostics;
+	diagnostics.reserve(m_diagnostics.size());
+	for (const auto& item : m_diagnostics) diagnostics.push_back(item.second);
+	return { m_state, m_revision, std::move(diagnostics) };
 }
 
 WorkbenchRuntimeResult CWorkbenchRuntime::CurrentResult(EWorkbenchRuntimeResultCode code) const
@@ -951,52 +1077,29 @@ bool CWorkbenchRuntime::IsStopRequested() const noexcept
 
 bool CWorkbenchRuntime::IsExecutingListener() const noexcept
 {
-	return std::find(g_activeListenerGates.begin(), g_activeListenerGates.end(), m_listenerGate.get())
-		!= g_activeListenerGates.end();
+	return RuntimeCall::Active(m_listenerGate.get(), RuntimeCall::Kind::Listener);
 }
 
 void CWorkbenchRuntime::DispatchListener(
-	const std::shared_ptr<ListenerGate>& gate,
+	std::shared_ptr<ListenerGate> gate,
 	const std::function<void(CWorkbenchRuntime&)>& callback) noexcept
 {
-	CWorkbenchRuntime* activeOwner = nullptr;
+	auto* const activeOwner = gate->Enter();
+	if (!activeOwner) return;
 	{
-		std::lock_guard lock(gate->mutex);
-		if (gate->stopRequested || gate->owner == nullptr) return;
-		try {
-			g_activeListenerGates.push_back(gate.get());
-		} catch (...) {
-			return;
-		}
-		++gate->activeCallbacks;
-		activeOwner = gate->owner;
-	}
-	try {
-		callback(*activeOwner);
-	} catch (...) {
-		// Observer dispatch is a lifecycle boundary; the owning callback records
-		// its own diagnostic where that remains meaningful.
+		const RuntimeCall listener(gate.get(), RuntimeCall::Kind::Listener);
+		// The observer owns its domain diagnostic. Even a throwing observer
+		// must return its active count and hand off a pending Stop below.
+		(void)CallbackBoundary::Try([&] { callback(*activeOwner); });
 	}
 
-	bool finalizeAfterCallback = false;
-	{
-		std::lock_guard lock(gate->mutex);
-		const auto active = std::find(g_activeListenerGates.rbegin(), g_activeListenerGates.rend(), gate.get());
-		if (active != g_activeListenerGates.rend()) g_activeListenerGates.erase(std::next(active).base());
-		finalizeAfterCallback = gate->stopRequested && gate->owner == activeOwner
-			&& gate->activeCallbacks == 1;
-	}
+	if (!gate->NeedsFinalization(*activeOwner)) return;
 	// Keep this callback counted until the runtime lifecycle lock protects the
 	// raw owner. A concurrent destructor therefore cannot drain the gate and
 	// destroy the runtime in the gap between callback completion and finalization.
-	std::unique_lock<std::recursive_mutex> lifecycleLock;
-	if (finalizeAfterCallback) lifecycleLock = std::unique_lock(activeOwner->m_lifecycleMutex);
-	{
-		std::lock_guard lock(gate->mutex);
-		if (gate->activeCallbacks != 0) --gate->activeCallbacks;
-		if (gate->activeCallbacks == 0) gate->drained.notify_all();
-	}
-	if (finalizeAfterCallback) (void)activeOwner->CompleteStopAfterListeners();
+	std::lock_guard lifecycleLock(activeOwner->m_lifecycleMutex);
+	gate->ReleaseFinal();
+	(void)activeOwner->CompleteStopAfterListeners();
 }
 
 WorkbenchRuntimeResult CWorkbenchRuntime::FailStart(
@@ -1004,22 +1107,24 @@ WorkbenchRuntimeResult CWorkbenchRuntime::FailStart(
 	std::string message)
 {
 	m_workspaceSubscription.Reset();
+	m_workspaceArtifactSubscription.reset();
 	// A failed bootstrap is terminal. The services may not have been exposed,
 	// but their callback-draining Stop boundary must still be completed.
 	(void)StopOwnedServices();
 	{
-		std::lock_guard lock(m_stateMutex);
+		const auto lock = m_listenerGate->LockState();
 		m_state = EWorkbenchRuntimeState::Failed;
 		if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
-		try {
+		if (!CallbackBoundary::Try([&] {
 			m_diagnostics.insert_or_assign("bootstrap", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::Bootstrap,
-				.code = code,
-				.message = std::move(message),
+				EWorkbenchRuntimeDiagnosticSource::Bootstrap,
+				code,
+				std::move(message),
 			});
-		} catch (...) {
-			// Failed remains a fully observable terminal state even when the
-			// diagnostic allocation itself cannot be completed.
+		})) {
+			// The state is already final. Report it without a second allocation
+			// for a copy of the diagnostic list under the same memory pressure.
+			return { EWorkbenchRuntimeResultCode::Failed, { m_state, m_revision, {} } };
 		}
 	}
 	return CurrentResult(EWorkbenchRuntimeResultCode::Failed);
@@ -1034,19 +1139,18 @@ void CWorkbenchRuntime::RefreshReadyStateLocked()
 
 bool CWorkbenchRuntime::HasTerminalState() const
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	return m_state == EWorkbenchRuntimeState::Failed || m_state == EWorkbenchRuntimeState::Stopped;
 }
 
 void CWorkbenchRuntime::SetDiagnostic(std::string key, std::optional<WorkbenchRuntimeDiagnostic> diagnostic)
 {
-	std::lock_guard lock(m_stateMutex);
+	const auto lock = m_listenerGate->LockState();
 	if (m_state == EWorkbenchRuntimeState::Stopped || m_state == EWorkbenchRuntimeState::Failed) return;
 	bool changed = false;
 	if (diagnostic) {
 		auto found = m_diagnostics.find(key);
-		if (found == m_diagnostics.end() || found->second.source != diagnostic->source
-			|| found->second.code != diagnostic->code || found->second.message != diagnostic->message) {
+		if (found == m_diagnostics.end() || !found->second.SameContent(*diagnostic)) {
 			m_diagnostics.insert_or_assign(std::move(key), std::move(*diagnostic));
 			changed = true;
 		}
@@ -1079,21 +1183,27 @@ void CWorkbenchRuntime::RecordWorkspaceDocumentDiagnostic(
 	std::string key, EWorkbenchRuntimeDiagnosticCode code, std::string message)
 {
 	SetDiagnostic(std::move(key), WorkbenchRuntimeDiagnostic {
-		.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
-		.code = code,
-		.message = std::move(message),
+		EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
+		code,
+		std::move(message),
 	});
 }
 
-void CWorkbenchRuntime::SetWorkspaceConfigurationSnapshot(workspace::WorkspaceConfigurationRuntimeSnapshot snapshot)
+void CWorkbenchRuntime::SetWorkspaceConfigurationSnapshot(std::optional<platform::uri::Uri> resource,
+	std::shared_ptr<const workspace::WorkspaceConfigurationDocument> document,
+	std::vector<workspace::WorkspaceFolderResourceSnapshot> resources)
 {
 	if (IsStopRequested()) return;
-	std::lock_guard lock(m_stateMutex);
-	if (m_state == EWorkbenchRuntimeState::Stopped || m_state == EWorkbenchRuntimeState::Failed) return;
-	if (m_workspaceConfiguration.revision != std::numeric_limits<std::uint64_t>::max()) {
-		snapshot.revision = m_workspaceConfiguration.revision + 1;
+	std::shared_ptr<const workspace::WorkspaceConfigurationRuntimeSnapshot> retired;
+	{
+		const auto lock = m_listenerGate->LockState();
+		if (m_state == EWorkbenchRuntimeState::Stopped || m_state == EWorkbenchRuntimeState::Failed) return;
+		const auto revision = m_workspaceConfiguration ? m_workspaceConfiguration->revision : 0;
+		const auto next = revision == std::numeric_limits<std::uint64_t>::max() ? 0 : revision + 1;
+		auto accepted = std::make_shared<const workspace::WorkspaceConfigurationRuntimeSnapshot>(
+			next, std::move(resource), std::move(document), std::move(resources));
+		retired = std::exchange(m_workspaceConfiguration, std::move(accepted));
 	}
-	m_workspaceConfiguration = std::move(snapshot);
 }
 
 bool CWorkbenchRuntime::ApplyWorkspaceSettings(
@@ -1101,13 +1211,13 @@ bool CWorkbenchRuntime::ApplyWorkspaceSettings(
 	const std::optional<platform::serialization::JsoncValue::Object>& settings)
 {
 	if (IsStopRequested()) return false;
-	if (!snapshot.workspaceConfigUri) {
+	if (!snapshot.WorkspaceConfigUri()) {
 		RecordWorkspaceDocumentDiagnostic("workspace.settings", EWorkbenchRuntimeDiagnosticCode::ApplyFailed,
 			"workspace settings have no workspace configuration identity");
 		return false;
 	}
 	if (m_workspaceSettingsActive && m_workspaceSettingsResource
-		&& !UriIdentityService::IsEqual(*m_workspaceSettingsResource, *snapshot.workspaceConfigUri)) {
+		&& !UriIdentityService::IsEqual(*m_workspaceSettingsResource, *snapshot.WorkspaceConfigUri())) {
 		ClearWorkspaceSettings();
 		if (m_workspaceSettingsActive) return false;
 	}
@@ -1117,11 +1227,9 @@ bool CWorkbenchRuntime::ApplyWorkspaceSettings(
 			"workspace configuration operation identifier space is exhausted");
 		return false;
 	}
-	ConfigurationTarget target;
-	target.profileId = m_bootstrap.UserDataProfile().SelectedProfileId();
-	target.workspaceUri = snapshot.workspaceConfigUri;
+	const ConfigurationTarget target{ m_bootstrap.UserDataProfile().SelectedProfileId(), snapshot.WorkspaceConfigUri() };
 	const ConfigurationSource source {
-		EConfigurationScope::Workspace, std::move(target), std::string(kWorkspaceSettingsSourceId), 0,
+		EConfigurationScope::Workspace, target, std::string(kWorkspaceSettingsSourceId), 0,
 	};
 	const platform::serialization::JsoncValue::Object empty;
 	const auto applied = config::CJsoncConfigurationSource::ApplyObject(
@@ -1140,7 +1248,7 @@ bool CWorkbenchRuntime::ApplyWorkspaceSettings(
 	}
 	RememberWorkspaceSettingsRevisions(m_workspaceSettingsRevisions, applied.result, source);
 	m_workspaceSettingsActive = true;
-	m_workspaceSettingsResource = snapshot.workspaceConfigUri;
+	m_workspaceSettingsResource = snapshot.WorkspaceConfigUri();
 	SetDiagnostic("workspace.settings", std::nullopt);
 	return true;
 }
@@ -1155,11 +1263,9 @@ void CWorkbenchRuntime::ClearWorkspaceSettings()
 			"workspace configuration operation identifier space is exhausted");
 		return;
 	}
-	ConfigurationTarget target;
-	target.profileId = m_bootstrap.UserDataProfile().SelectedProfileId();
-	target.workspaceUri = m_workspaceSettingsResource;
+	const ConfigurationTarget target{ m_bootstrap.UserDataProfile().SelectedProfileId(), m_workspaceSettingsResource };
 	const ConfigurationSource source {
-		EConfigurationScope::Workspace, std::move(target), std::string(kWorkspaceSettingsSourceId), 0,
+		EConfigurationScope::Workspace, target, std::string(kWorkspaceSettingsSourceId), 0,
 	};
 	const platform::serialization::JsoncValue::Object empty;
 	const auto applied = config::CJsoncConfigurationSource::ApplyObject(
@@ -1209,9 +1315,9 @@ void CWorkbenchRuntime::RecordFileSourceResult(
 		return;
 	}
 	SetDiagnostic(std::move(diagnosticKey), WorkbenchRuntimeDiagnostic {
-		.source = source,
-		.code = DiagnosticCodeFor(result),
-		.message = DiagnosticMessageFor(result),
+		source,
+		DiagnosticCodeFor(result),
+		DiagnosticMessageFor(result),
 	});
 }
 
@@ -1222,9 +1328,9 @@ void CWorkbenchRuntime::RestoreInitialLayoutMemento()
 	const auto result = m_layoutMementoStore->Load();
 	const auto recordFailure = [this](EWorkbenchRuntimeDiagnosticCode code, std::string message) {
 		SetDiagnostic("layout.restore", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-			.code = code,
-			.message = std::move(message),
+			EWorkbenchRuntimeDiagnosticSource::Layout,
+			code,
+			std::move(message),
 		});
 	};
 
@@ -1241,13 +1347,13 @@ void CWorkbenchRuntime::RestoreInitialLayoutMemento()
 				"stored layout memento could not be applied atomically");
 			return;
 		}
-		m_layoutBaselineRevision = hydrated.snapshot.revision;
+		m_layoutBaselineRevision = hydrated.Snapshot().Revision();
 		m_layoutPersistenceReady = true;
 		SetDiagnostic("layout.restore", std::nullopt);
 		return;
 	}
 	case layout::EWorkbenchLayoutMementoLoadStatus::NotFound:
-		m_layoutBaselineRevision = m_layoutState.Snapshot().revision;
+		m_layoutBaselineRevision = m_layoutState.Snapshot().Revision();
 		m_layoutPersistenceReady = true;
 		SetDiagnostic("layout.restore", std::nullopt);
 		return;
@@ -1279,9 +1385,9 @@ void CWorkbenchRuntime::RestoreStatusbarVisibilityMemento()
 	case LoadStatus::NotFound:
 		if (!result.hiddenIds || !m_statusbarState.RestoreHiddenIds(*result.hiddenIds)) {
 			SetDiagnostic("statusbar.restore", WorkbenchRuntimeDiagnostic{
-				.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-				.code = EWorkbenchRuntimeDiagnosticCode::LayoutRestoreFailed,
-				.message = "status bar visibility memento could not be applied",
+				EWorkbenchRuntimeDiagnosticSource::Layout,
+				EWorkbenchRuntimeDiagnosticCode::LayoutRestoreFailed,
+				"status bar visibility memento could not be applied",
 			});
 			return;
 		}
@@ -1290,17 +1396,17 @@ void CWorkbenchRuntime::RestoreStatusbarVisibilityMemento()
 		return;
 	case LoadStatus::Unavailable:
 		SetDiagnostic("statusbar.restore", WorkbenchRuntimeDiagnostic{
-			.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-			.code = EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceUnavailable,
-			.message = "status bar visibility persistence was unavailable",
+			EWorkbenchRuntimeDiagnosticSource::Layout,
+			EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceUnavailable,
+			"status bar visibility persistence was unavailable",
 		});
 		return;
 	case LoadStatus::Invalid:
 	case LoadStatus::Failed:
 		SetDiagnostic("statusbar.restore", WorkbenchRuntimeDiagnostic{
-			.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-			.code = EWorkbenchRuntimeDiagnosticCode::LayoutRestoreFailed,
-			.message = "status bar visibility memento was invalid or failed",
+			EWorkbenchRuntimeDiagnosticSource::Layout,
+			EWorkbenchRuntimeDiagnosticCode::LayoutRestoreFailed,
+			"status bar visibility memento was invalid or failed",
 		});
 		return;
 	}
@@ -1312,14 +1418,15 @@ statusbar::StatusbarMementoSaveResult CWorkbenchRuntime::PersistStatusbarVisibil
 	if (!m_statusbarVisibilityMementoStore || !m_statusbarPersistenceReady) {
 		return { SaveStatus::Unavailable, L"status bar visibility persistence is unavailable" };
 	}
-	const auto result = m_statusbarVisibilityMementoStore->Save(m_statusbarState.Snapshot().hiddenIds);
+	const auto snapshot = m_statusbarState.Snapshot();
+	const auto result = m_statusbarVisibilityMementoStore->Save(snapshot.HiddenIds());
 	if (result.Succeeded()) SetDiagnostic("statusbar.persist", std::nullopt);
 	else SetDiagnostic("statusbar.persist", WorkbenchRuntimeDiagnostic{
-		.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-		.code = result.status == SaveStatus::Conflict
+		EWorkbenchRuntimeDiagnosticSource::Layout,
+		result.status == SaveStatus::Conflict
 			? EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceConflict
 			: EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
-		.message = "status bar visibility memento was not persisted",
+		"status bar visibility memento was not persisted",
 	});
 	return result;
 }
@@ -1327,9 +1434,10 @@ statusbar::StatusbarMementoSaveResult CWorkbenchRuntime::PersistStatusbarVisibil
 void CWorkbenchRuntime::PersistFinalLayoutMemento() noexcept
 {
 	if (!m_layoutMementoStore || !m_layoutPersistenceReady) return;
-	try {
+	// An unreportable save failure cannot veto Stop or trigger a second write.
+	(void)CompleteOrDiagnose([&] {
 		const auto snapshot = m_layoutState.MementoSnapshot();
-		if (snapshot.revision == m_layoutBaselineRevision) return;
+		if (snapshot.Revision() == m_layoutBaselineRevision) return;
 		const auto result = m_layoutMementoStore->Save(snapshot);
 		switch (result.status) {
 		case layout::EWorkbenchLayoutMementoSaveStatus::Persisted:
@@ -1338,83 +1446,77 @@ void CWorkbenchRuntime::PersistFinalLayoutMemento() noexcept
 			return;
 		case layout::EWorkbenchLayoutMementoSaveStatus::Conflict:
 			SetDiagnostic("layout.persist", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-				.code = EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceConflict,
-				.message = "layout memento was not overwritten after a storage conflict",
+				EWorkbenchRuntimeDiagnosticSource::Layout,
+				EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceConflict,
+				"layout memento was not overwritten after a storage conflict",
 			});
 			return;
 		case layout::EWorkbenchLayoutMementoSaveStatus::Unavailable:
 		case layout::EWorkbenchLayoutMementoSaveStatus::Stopped:
 			SetDiagnostic("layout.persist", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-				.code = EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceUnavailable,
-				.message = "layout persistence became unavailable during shutdown",
+				EWorkbenchRuntimeDiagnosticSource::Layout,
+				EWorkbenchRuntimeDiagnosticCode::LayoutPersistenceUnavailable,
+				"layout persistence became unavailable during shutdown",
 			});
 			return;
 		case layout::EWorkbenchLayoutMementoSaveStatus::RetryExhausted:
 		case layout::EWorkbenchLayoutMementoSaveStatus::Failed:
 			SetDiagnostic("layout.persist", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-				.code = EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
-				.message = "layout memento did not reach a durable terminal success",
+				EWorkbenchRuntimeDiagnosticSource::Layout,
+				EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
+				"layout memento did not reach a durable terminal success",
 			});
 			return;
 		}
 		SetDiagnostic("layout.persist", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-			.code = EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
-			.message = "layout memento save returned an unknown terminal state",
+			EWorkbenchRuntimeDiagnosticSource::Layout,
+			EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
+			"layout memento save returned an unknown terminal state",
 		});
-	} catch (...) {
-		try {
-			SetDiagnostic("layout.persist", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::Layout,
-				.code = EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
-				.message = "layout memento save raised an unexpected failure",
-			});
-		} catch (...) {
-			// Stop still owns the terminal Stopped transition below.
-		}
-	}
+	}, [this] {
+		SetDiagnostic("layout.persist", WorkbenchRuntimeDiagnostic {
+			EWorkbenchRuntimeDiagnosticSource::Layout,
+			EWorkbenchRuntimeDiagnosticCode::LayoutPersistFailed,
+			"layout memento save raised an unexpected failure",
+		});
+	});
 }
 
 bool CWorkbenchRuntime::ApplyBootstrapWorkspace()
 {
 	const auto& desired = m_bootstrap.Workspace();
-	config::WorkspaceContextResult result;
-	switch (desired.kind) {
+	switch (desired.Kind()) {
 	case EWorkspaceKind::Empty:
-		result = { EWorkspaceContextOutcome::NotApplicable, 0, {}, false, m_workspaceContext.Snapshot(), std::nullopt };
 		break;
 	case EWorkspaceKind::Folder:
-		if (desired.folders.size() != 1) return false;
-		result = m_workspaceContext.SetFolder({
+		if (desired.Folders().size() != 1) return false;
+		if (!IsWorkspaceMutationSuccess(m_workspaceContext.SetFolder({
 			.operation = { .operationId = "bootstrap.folder", .expectedRevision = 0 },
-			.folderUri = desired.folders.front().uri,
-			.displayName = desired.folders.front().displayName,
-		});
+			.folderUri = desired.Folders().front().uri,
+			.displayName = desired.Folders().front().displayName,
+		}).outcome)) return false;
 		break;
 	case EWorkspaceKind::Workspace:
-		result = m_workspaceContext.SetWorkspace({
+		if (!IsWorkspaceMutationSuccess(m_workspaceContext.SetWorkspace({
 			.operation = { .operationId = "bootstrap.workspace", .expectedRevision = 0 },
-			.workspaceConfigUri = desired.workspaceConfigUri,
-			.folders = desired.folders,
-		});
+			.workspaceConfigUri = desired.WorkspaceConfigUri(),
+			.folders = desired.Folders(),
+		}).outcome)) return false;
 		break;
+	default:
+		return false;
 	}
-	if (!IsWorkspaceMutationSuccess(result.outcome)) return false;
 	const auto actual = m_workspaceContext.Snapshot();
-	return actual.kind == desired.kind && actual.workspaceIdentityKey == desired.workspaceIdentityKey;
+	return actual.Kind() == desired.Kind() && actual.IdentityKey() == desired.IdentityKey();
 }
 
 void CWorkbenchRuntime::ReloadProfileSettings()
 {
 	if (IsStopRequested()) return;
-	ConfigurationTarget target;
-	target.profileId = m_bootstrap.UserDataProfile().SelectedProfileId();
+	const ConfigurationTarget target{ m_bootstrap.UserDataProfile().SelectedProfileId() };
 	const ConfigurationSource source {
 		EConfigurationScope::Profile,
-		std::move(target),
+		target,
 		"profile.settings",
 		0,
 	};
@@ -1427,21 +1529,16 @@ void CWorkbenchRuntime::ReloadProfileSettings()
 void CWorkbenchRuntime::StartFileWatching()
 {
 	if (IsStopRequested() || !m_fileWatches) return;
-	config::ConfigurationFileWatchRequest request {
-		.profileSettings = m_bootstrap.UserDataProfile().Resources().Settings(),
-	};
-	const auto workspace = m_workspaceContext.Snapshot();
-	request.workspaceConfiguration = workspace.workspaceConfigUri;
-	request.workspaceFolders.reserve(workspace.folders.size());
-	for (const auto& folder : workspace.folders) request.workspaceFolders.push_back(folder.uri);
-	const auto started = m_fileWatches->Start(std::move(request), [this](config::EConfigurationFileWatchChange change) {
+	const auto request = SettingsWatchRequest(
+		m_bootstrap.UserDataProfile().Resources().Settings(), m_workspaceContext.Snapshot());
+	const auto started = m_fileWatches->Start(request, [this](config::EConfigurationFileWatchChange change) {
 		OnConfigurationFileWatchChange(change);
 	});
 	if (!started.Succeeded()) {
 		SetDiagnostic("settings.watch", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
-			.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-			.message = "external settings watch did not reach a started terminal state",
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"external settings watch did not reach a started terminal state",
 		});
 	}
 }
@@ -1449,28 +1546,24 @@ void CWorkbenchRuntime::StartFileWatching()
 void CWorkbenchRuntime::RefreshFileWatching()
 {
 	if (IsStopRequested() || !m_fileWatches) return;
-	config::ConfigurationFileWatchRequest request {
-		.profileSettings = m_bootstrap.UserDataProfile().Resources().Settings(),
-	};
-	const auto workspace = m_workspaceContext.Snapshot();
-	request.workspaceConfiguration = workspace.workspaceConfigUri;
-	request.workspaceFolders.reserve(workspace.folders.size());
-	for (const auto& folder : workspace.folders) request.workspaceFolders.push_back(folder.uri);
-	const auto updated = m_fileWatches->Update(std::move(request));
+	const auto request = SettingsWatchRequest(
+		m_bootstrap.UserDataProfile().Resources().Settings(), m_workspaceContext.Snapshot());
+	const auto updated = m_fileWatches->Update(request);
 	if (!updated.Succeeded()) {
 		SetDiagnostic("settings.watch", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
-			.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-			.message = "external settings watch topology did not reach an updated terminal state",
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"external settings watch topology did not reach an updated terminal state",
 		});
 	}
 }
 
 void CWorkbenchRuntime::OnConfigurationFileWatchChange(config::EConfigurationFileWatchChange change) noexcept
 {
-	try {
+	// Advisory refresh failures leave subsequent watch events eligible to retry.
+	(void)CompleteOrDiagnose([&] {
 		{
-			std::lock_guard lock(m_stateMutex);
+			const auto lock = m_listenerGate->LockState();
 			if (IsStopRequested()
 				|| (m_state != EWorkbenchRuntimeState::Ready && m_state != EWorkbenchRuntimeState::ReadyWithDiagnostics)) return;
 		}
@@ -1479,9 +1572,9 @@ void CWorkbenchRuntime::OnConfigurationFileWatchChange(config::EConfigurationFil
 		// the topology is watched again.
 		if (change == config::EConfigurationFileWatchChange::WatchUnavailable) {
 			SetDiagnostic("settings.watch.workers", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
-				.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-				.message = "external settings watch workers could not start; external edits are not detected until a retry succeeds",
+				EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
+				EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+				"external settings watch workers could not start; external edits are not detected until a retry succeeds",
 			});
 			return;
 		}
@@ -1496,18 +1589,13 @@ void CWorkbenchRuntime::OnConfigurationFileWatchChange(config::EConfigurationFil
 			ReloadWorkspaceSettings(m_workspaceContext.Snapshot());
 			RefreshFileWatching();
 		}
-	} catch (...) {
-		try {
-			SetDiagnostic("settings.watch", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
-				.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-				.message = "external settings refresh failed unexpectedly",
-			});
-		} catch (...) {
-			// The lifecycle owner still transitions to Stopped if shutdown races this
-			// advisory callback.
-		}
-	}
+	}, [this] {
+		SetDiagnostic("settings.watch", WorkbenchRuntimeDiagnostic {
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"external settings refresh failed unexpectedly",
+		});
+	});
 }
 
 void CWorkbenchRuntime::ReloadWorkspaceSettings(const config::WorkspaceContextSnapshot& snapshot)
@@ -1515,46 +1603,41 @@ void CWorkbenchRuntime::ReloadWorkspaceSettings(const config::WorkspaceContextSn
 	if (IsStopRequested()) return;
 	{
 		std::lock_guard sourceLock(m_sourceMutex);
-		if (m_loadedWorkspaceRevision && snapshot.revision < *m_loadedWorkspaceRevision) return;
-		if (m_pendingWorkspaceSnapshot && snapshot.revision < m_pendingWorkspaceSnapshot->revision) return;
+		if (m_loadedWorkspaceRevision && snapshot.Revision() < *m_loadedWorkspaceRevision) return;
+		if (m_pendingWorkspaceSnapshot && snapshot.Revision() < m_pendingWorkspaceSnapshot->Revision()) return;
 		m_pendingWorkspaceSnapshot = snapshot;
 		if (m_workspaceReloadActive) return;
 		m_workspaceReloadActive = true;
 	}
 
-	try {
-		for (;;) {
-			if (IsStopRequested() || HasTerminalState()) {
-				std::lock_guard sourceLock(m_sourceMutex);
-				m_pendingWorkspaceSnapshot.reset();
-				m_workspaceReloadActive = false;
+	WorkspaceReloadClaim claim(m_sourceMutex, m_workspaceReloadActive);
+	for (;;) {
+		if (IsStopRequested() || HasTerminalState()) {
+			std::lock_guard sourceLock(m_sourceMutex);
+			m_pendingWorkspaceSnapshot.reset();
+			claim.ReleaseLocked();
+			return;
+		}
+		config::WorkspaceContextSnapshot pending;
+		{
+			std::lock_guard sourceLock(m_sourceMutex);
+			if (!m_pendingWorkspaceSnapshot) {
+				claim.ReleaseLocked();
 				return;
 			}
-			config::WorkspaceContextSnapshot pending;
-			{
-				std::lock_guard sourceLock(m_sourceMutex);
-				if (!m_pendingWorkspaceSnapshot) {
-					m_workspaceReloadActive = false;
-					return;
-				}
-				pending = std::move(*m_pendingWorkspaceSnapshot);
-				m_pendingWorkspaceSnapshot.reset();
-			}
-			ReloadWorkspaceSettingsNow(pending);
-			if (IsStopRequested() || HasTerminalState()) continue;
-			{
-				std::lock_guard sourceLock(m_sourceMutex);
-				// A successful .code-workspace parse can itself advance the semantic
-				// context from the bootstrap's zero-folder snapshot. Keep the returned
-				// context revision, so that transition is finalized once rather than
-				// recursively reloading the same document after subscription.
-				m_loadedWorkspaceRevision = m_workspaceContext.Snapshot().revision;
-			}
+			pending = std::move(*m_pendingWorkspaceSnapshot);
+			m_pendingWorkspaceSnapshot.reset();
 		}
-	} catch (...) {
-		std::lock_guard sourceLock(m_sourceMutex);
-		m_workspaceReloadActive = false;
-		throw;
+		ReloadWorkspaceSettingsNow(pending);
+		if (IsStopRequested() || HasTerminalState()) continue;
+		{
+			std::lock_guard sourceLock(m_sourceMutex);
+			// A successful .code-workspace parse can itself advance the semantic
+			// context from the bootstrap's zero-folder snapshot. Keep the returned
+			// context revision, so that transition is finalized once rather than
+			// recursively reloading the same document after subscription.
+			m_loadedWorkspaceRevision = m_workspaceContext.Snapshot().Revision();
+		}
 	}
 }
 
@@ -1580,25 +1663,24 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 	std::set<std::wstring, std::less<>> desiredIdentities;
 	std::set<std::string, std::less<>> desiredDiagnosticKeys;
 	std::vector<DesiredDocument> desiredDocuments;
-	workspace::WorkspaceConfigurationRuntimeSnapshot workspaceConfiguration;
 	config::WorkspaceContextSnapshot effectiveSnapshot = snapshot;
 	bool resourceIdentityFailed = false;
 
-	if (snapshot.kind == EWorkspaceKind::Workspace) {
+	if (snapshot.Kind() == EWorkspaceKind::Workspace) {
 		const bool workspaceFolderOwnerChanged = m_workspaceFolderOwnerIdentity
-			&& *m_workspaceFolderOwnerIdentity != snapshot.workspaceIdentityKey;
+			&& *m_workspaceFolderOwnerIdentity != snapshot.IdentityKey();
 		if (workspaceFolderOwnerChanged) {
 			// Clean the old sources before reading the replacement document. If the
 			// replacement cannot be read or parsed, it must not leave old workspace
 			// folder settings or controller revisions applied to the new context.
 			ClearWorkspaceFolderSettings();
 			if (IsStopRequested()) return;
-			m_workspaceFolderOwnerIdentity = snapshot.workspaceIdentityKey;
+			m_workspaceFolderOwnerIdentity = snapshot.IdentityKey();
 		}
 		const auto restoreAcceptedWorkspaceModel = [this](const config::WorkspaceContextSnapshot& current) {
 			const auto accepted = WorkspaceConfiguration();
-			if (!current.workspaceConfigUri || !accepted.resource || !accepted.document
-				|| !UriIdentityService::IsEqual(*current.workspaceConfigUri, *accepted.resource)
+			if (!current.WorkspaceConfigUri() || !accepted.resource || !accepted.document
+				|| !UriIdentityService::IsEqual(*current.WorkspaceConfigUri(), *accepted.resource)
 				|| HasSameFolders(current, accepted.document->folders)) return;
 			auto operationId = NextWorkspaceOperationId();
 			if (!operationId) {
@@ -1610,8 +1692,8 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 			folders.reserve(accepted.document->folders.size());
 			for (const auto& folder : accepted.document->folders) folders.push_back({ folder.uri, folder.displayName });
 			const auto restored = m_workspaceContext.SetWorkspace({
-				.operation = { .operationId = std::move(*operationId), .expectedRevision = current.revision },
-				.workspaceConfigUri = current.workspaceConfigUri,
+				.operation = { .operationId = std::move(*operationId), .expectedRevision = current.Revision() },
+				.workspaceConfigUri = current.WorkspaceConfigUri(),
 				.folders = std::move(folders),
 			});
 			if (!IsWorkspaceMutationSuccess(restored.outcome)) {
@@ -1619,7 +1701,7 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 					"last accepted workspace folders could not be restored");
 			}
 		};
-		if (!snapshot.workspaceConfigUri) {
+		if (!snapshot.WorkspaceConfigUri()) {
 			RecordWorkspaceDocumentDiagnostic("workspace.configuration", EWorkbenchRuntimeDiagnosticCode::ReadFailed,
 				"workspace configuration resource is unavailable");
 			return;
@@ -1628,27 +1710,27 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 		// source while the replacement resource is unavailable or malformed. A
 		// failed reload of the same resource, however, keeps its accepted model.
 		if (m_workspaceSettingsActive && m_workspaceSettingsResource
-			&& !UriIdentityService::IsEqual(*m_workspaceSettingsResource, *snapshot.workspaceConfigUri)) {
+			&& !UriIdentityService::IsEqual(*m_workspaceSettingsResource, *snapshot.WorkspaceConfigUri())) {
 			ClearWorkspaceSettings();
 			if (IsStopRequested() || m_workspaceSettingsActive) return;
-			SetWorkspaceConfigurationSnapshot({});
+			SetWorkspaceConfigurationSnapshot(std::nullopt, nullptr, {});
 		}
 		std::string utf8;
 		if (exactWorkspaceDocument != nullptr) {
 			utf8 = *exactWorkspaceDocument;
 		} else {
-			const auto read = m_fileService->Read(*snapshot.workspaceConfigUri,
+			const auto read = m_fileService->Read(*snapshot.WorkspaceConfigUri(),
 				{ .maximumBytes = config::CJsoncConfigurationSource::kMaximumInputBytes });
-			if (!read.Succeeded() || !read.value) {
+			if (!read.Succeeded() || !read.Value()) {
 				if (IsStopRequested()) return;
 				restoreAcceptedWorkspaceModel(snapshot);
 				RecordWorkspaceDocumentDiagnostic("workspace.configuration", EWorkbenchRuntimeDiagnosticCode::ReadFailed,
 					"workspace configuration document could not be read");
 				return;
 			}
-			utf8.assign(read.value->begin(), read.value->end());
+			utf8.assign(read.Value()->begin(), read.Value()->end());
 		}
-		auto parsed = workspace::CWorkspaceConfigurationDocumentParser::Parse(utf8, *snapshot.workspaceConfigUri);
+		auto parsed = workspace::CWorkspaceConfigurationDocumentParser::Parse(utf8, *snapshot.WorkspaceConfigUri());
 		if (IsStopRequested()) return;
 		if (!parsed.Succeeded()) {
 			restoreAcceptedWorkspaceModel(snapshot);
@@ -1678,8 +1760,8 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 			folders.reserve(parsed.document->folders.size());
 			for (const auto& folder : parsed.document->folders) folders.push_back({ folder.uri, folder.displayName });
 			const auto updated = m_workspaceContext.SetWorkspace({
-				.operation = { .operationId = std::move(*operationId), .expectedRevision = snapshot.revision },
-				.workspaceConfigUri = snapshot.workspaceConfigUri,
+				.operation = { .operationId = std::move(*operationId), .expectedRevision = snapshot.Revision() },
+				.workspaceConfigUri = snapshot.WorkspaceConfigUri(),
 				.folders = std::move(folders),
 			});
 			if (!IsWorkspaceMutationSuccess(updated.outcome)) {
@@ -1696,30 +1778,29 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 			return;
 		}
 		if (IsStopRequested()) return;
-		workspaceConfiguration.resource = effectiveSnapshot.workspaceConfigUri;
-		workspaceConfiguration.document = std::move(*parsed.document);
-		workspaceConfiguration.folderResources.reserve(workspaceConfiguration.document->folders.size());
-		for (const auto& folder : workspaceConfiguration.document->folders) {
+		std::vector<workspace::WorkspaceFolderResourceSnapshot> folderResources;
+		folderResources.reserve(parsed.document->folders.size());
+		for (const auto& folder : parsed.document->folders) {
 			auto resources = workspace::DescribeWorkspaceFolderResources(folder.uri);
 			if (!resources) {
 				resourceIdentityFailed = true;
 				continue;
 			}
-			workspaceConfiguration.folderResources.push_back({ folder, std::move(*resources) });
+			folderResources.emplace_back(folder, std::move(*resources));
 		}
-		SetWorkspaceConfigurationSnapshot(std::move(workspaceConfiguration));
+		SetWorkspaceConfigurationSnapshot(effectiveSnapshot.WorkspaceConfigUri(), parsed.document, std::move(folderResources));
 		SetDiagnostic("workspace.configuration", std::nullopt);
 	} else {
 		ClearWorkspaceSettings();
 		ClearWorkspaceFolderSettings();
 		if (IsStopRequested()) return;
-		SetWorkspaceConfigurationSnapshot({});
+		SetWorkspaceConfigurationSnapshot(std::nullopt, nullptr, {});
 		m_workspaceFolderOwnerIdentity.reset();
 		SetDiagnostic("workspace.configuration", std::nullopt);
 		SetDiagnostic("workspace.folder.duplicate", std::nullopt);
 	}
 
-	for (const auto& folder : effectiveSnapshot.folders) {
+	for (const auto& folder : effectiveSnapshot.Folders()) {
 		if (IsStopRequested()) return;
 		auto resources = workspace::DescribeWorkspaceFolderResources(folder.uri);
 		if (!resources) {
@@ -1747,14 +1828,12 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 			continue;
 		}
 
-		ConfigurationTarget target;
-		target.profileId = m_bootstrap.UserDataProfile().SelectedProfileId();
-		target.workspaceUri = effectiveSnapshot.kind == EWorkspaceKind::Workspace
-			? effectiveSnapshot.workspaceConfigUri : std::optional<Uri>(folder.uri);
-		target.folderUri = folder.uri;
+		const ConfigurationTarget target{ m_bootstrap.UserDataProfile().SelectedProfileId(),
+			effectiveSnapshot.Kind() == EWorkspaceKind::Workspace
+				? effectiveSnapshot.WorkspaceConfigUri() : std::optional<Uri>(folder.uri), folder.uri };
 		ConfigurationSource source {
 			EConfigurationScope::Folder,
-			std::move(target),
+			target,
 			"workspace.folder.settings",
 			0,
 		};
@@ -1765,9 +1844,9 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 	}
 	if (resourceIdentityFailed) {
 		SetDiagnostic("workspace.resource", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
-			.code = EWorkbenchRuntimeDiagnosticCode::ReadFailed,
-			.message = "workspace settings resource identity could not be derived",
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceSettings,
+			EWorkbenchRuntimeDiagnosticCode::ReadFailed,
+			"workspace settings resource identity could not be derived",
 		});
 	} else {
 		SetDiagnostic("workspace.resource", std::nullopt);
@@ -1809,14 +1888,16 @@ void CWorkbenchRuntime::ReloadWorkspaceSettingsNow(const config::WorkspaceContex
 	for (const auto& active : m_activeWorkspaceDocuments) {
 		m_workspaceDiagnosticKeys.insert(active.second);
 	}
-	m_workspaceFolderOwnerIdentity = effectiveSnapshot.workspaceIdentityKey;
+	m_workspaceFolderOwnerIdentity = effectiveSnapshot.IdentityKey();
 }
 
 void CWorkbenchRuntime::RecordWorkspaceArtifactSourceResult(
 	const workspace::WorkspaceArtifactDocumentSourceResult& result) noexcept
 {
-	try {
-		const bool documentRejected = std::any_of(result.documents.begin(), result.documents.end(), [](const auto& document) {
+	// The document source already owns the typed operation result. This
+	// advisory projection cannot take over service shutdown on allocation failure.
+	(void)CallbackBoundary::Try([&] {
+		const bool documentRejected = std::any_of(result.Documents().begin(), result.Documents().end(), [](const auto& document) {
 			return !document.Succeeded();
 		});
 		if (result.Succeeded() && !documentRejected) {
@@ -1827,38 +1908,29 @@ void CWorkbenchRuntime::RecordWorkspaceArtifactSourceResult(
 			return;
 		}
 		SetDiagnostic("workspace.artifacts", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
-			.code = result.status == EWorkspaceArtifactDocumentSourceStatus::ReadFailed
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
+			result.status == EWorkspaceArtifactDocumentSourceStatus::ReadFailed
 				? EWorkbenchRuntimeDiagnosticCode::ReadFailed
 				: (documentRejected ? EWorkbenchRuntimeDiagnosticCode::ParseFailed
 					: EWorkbenchRuntimeDiagnosticCode::InternalFailure),
-			.message = "workspace artifact source did not reach an accepted terminal state",
+			"workspace artifact source did not reach an accepted terminal state",
 		});
-	} catch (...) {
-		// Artifact callbacks are advisory. Their controller owns neither runtime
-		// shutdown nor the pure document service.
-	}
+	});
 }
 
 void CWorkbenchRuntime::StartWorkspaceArtifacts(const config::WorkspaceContextSnapshot& snapshot)
 {
 	if (IsStopRequested() || !m_workspaceArtifactSources) return;
-	if (snapshot.revision == std::numeric_limits<std::uint64_t>::max()) {
+	if (snapshot.Revision() == std::numeric_limits<std::uint64_t>::max()) {
 		SetDiagnostic("workspace.artifacts", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
-			.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-			.message = "workspace artifact generation cannot advance from the semantic revision",
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"workspace artifact generation cannot advance from the semantic revision",
 		});
 		return;
 	}
-	workspace::WorkspaceArtifactDocumentSourceRequest request;
-	request.generation = snapshot.revision + 1;
-	request.workspaceConfiguration = snapshot.kind == EWorkspaceKind::Workspace
-		? snapshot.workspaceConfigUri : std::nullopt;
-	request.workspaceFolders.reserve(snapshot.folders.size());
-	for (const auto& folder : snapshot.folders) request.workspaceFolders.push_back(folder.uri);
 	const auto gate = m_listenerGate;
-	const auto started = m_workspaceArtifactSources->Start(std::move(request), [gate](const auto& result) {
+	const auto started = m_workspaceArtifactSources->Start(ArtifactRequest(snapshot), [gate](const auto& result) {
 		// The controller may retire its dispatcher after UI teardown begins. Copy
 		// the aggregate result and pass ownership through the runtime listener gate
 		// so no raw runtime pointer is retained by a retired worker.
@@ -1882,21 +1954,15 @@ void CWorkbenchRuntime::UpdateWorkspaceArtifacts(const config::WorkspaceContextS
 		m_workspaceArtifactTopology = snapshot;
 		return;
 	}
-	if (snapshot.revision == std::numeric_limits<std::uint64_t>::max()) {
+	if (snapshot.Revision() == std::numeric_limits<std::uint64_t>::max()) {
 		SetDiagnostic("workspace.artifacts", WorkbenchRuntimeDiagnostic {
-			.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
-			.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-			.message = "workspace artifact generation cannot advance from the semantic revision",
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"workspace artifact generation cannot advance from the semantic revision",
 		});
 		return;
 	}
-	workspace::WorkspaceArtifactDocumentSourceRequest request;
-	request.generation = snapshot.revision + 1;
-	request.workspaceConfiguration = snapshot.kind == EWorkspaceKind::Workspace
-		? snapshot.workspaceConfigUri : std::nullopt;
-	request.workspaceFolders.reserve(snapshot.folders.size());
-	for (const auto& folder : snapshot.folders) request.workspaceFolders.push_back(folder.uri);
-	const auto updated = m_workspaceArtifactSources->Update(std::move(request));
+	const auto updated = m_workspaceArtifactSources->Update(ArtifactRequest(snapshot));
 	if (updated.Succeeded()) m_workspaceArtifactTopology = snapshot;
 	RecordWorkspaceArtifactSourceResult(updated);
 }
@@ -1904,7 +1970,8 @@ void CWorkbenchRuntime::UpdateWorkspaceArtifacts(const config::WorkspaceContextS
 void CWorkbenchRuntime::ReconcileTaskCatalogs(const config::WorkspaceContextSnapshot& snapshot) noexcept
 {
 	if (IsStopRequested()) return;
-	try {
+	// An advisory failure leaves the registry responsible for the last good catalog.
+	(void)CompleteOrDiagnose([&] {
 		const auto reconciled = m_taskCatalogs.Reconcile(snapshot, *m_workspaceArtifacts);
 		if (IsStopRequested()
 			|| reconciled.status == tasks::EFolderTaskCatalogRegistryStatus::Stopped) return;
@@ -1916,33 +1983,38 @@ void CWorkbenchRuntime::ReconcileTaskCatalogs(const config::WorkspaceContextSnap
 		// notification ordering (and could mask a later aggregate source
 		// diagnostic) as workbench state.
 		SetDiagnostic("workspace.tasks", std::nullopt);
-	} catch (...) {
-		try {
-			SetDiagnostic("workspace.tasks", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
-				.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-				.message = "folder task catalog reconciliation failed unexpectedly",
-			});
-		} catch (...) {
-			// Artifact reconciliation is advisory. Runtime Stop remains the sole
-			// owner of the terminal lifecycle if diagnostics cannot be recorded.
-		}
-	}
+	}, [this] {
+		SetDiagnostic("workspace.tasks", WorkbenchRuntimeDiagnostic {
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"folder task catalog reconciliation failed unexpectedly",
+		});
+	});
 }
 
 void CWorkbenchRuntime::OnWorkspaceArtifactsChanged(
 	const workspace::WorkspaceArtifactDocumentServiceSnapshot& snapshot) noexcept
 {
 	if (snapshot.stopped || IsStopRequested()) return;
-	ReconcileTaskCatalogs(m_workspaceContext.Snapshot());
+	// Snapshot construction can fail before the catalog owns the operation.
+	// Leave the last catalog intact for the next artifact notification.
+	(void)CompleteOrDiagnose([&] {
+		ReconcileTaskCatalogs(m_workspaceContext.Snapshot());
+	}, [this] {
+		SetDiagnostic("workspace.tasks", WorkbenchRuntimeDiagnostic {
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceArtifacts,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"workspace context could not be read for task catalog reconciliation",
+		});
+	});
 }
 
 
 void CWorkbenchRuntime::OnWorkspaceContextChanged(const config::WorkspaceContextChange& change) noexcept
 {
-	try {
+	if (!CompleteOrDiagnose([&] {
 		{
-			std::lock_guard lock(m_stateMutex);
+			const auto lock = m_listenerGate->LockState();
 			if (IsStopRequested()
 				|| (m_state != EWorkbenchRuntimeState::Ready && m_state != EWorkbenchRuntimeState::ReadyWithDiagnostics)) return;
 		}
@@ -1956,18 +2028,17 @@ void CWorkbenchRuntime::OnWorkspaceContextChanged(const config::WorkspaceContext
 		// must follow the fresh semantic snapshot rather than the notification.
 		UpdateWorkspaceArtifacts(m_workspaceContext.Snapshot());
 		RefreshFileWatching();
-	} catch (...) {
-		try {
-			SetDiagnostic("workspace.internal", WorkbenchRuntimeDiagnostic {
-				.source = EWorkbenchRuntimeDiagnosticSource::WorkspaceContext,
-				.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-				.message = "workspace configuration refresh failed unexpectedly",
-			});
-		} catch (...) {
-			std::lock_guard lock(m_stateMutex);
-			m_state = EWorkbenchRuntimeState::Failed;
-			if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
-		}
+	}, [this] {
+		SetDiagnostic("workspace.internal", WorkbenchRuntimeDiagnostic {
+			EWorkbenchRuntimeDiagnosticSource::WorkspaceContext,
+			EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+			"workspace configuration refresh failed unexpectedly",
+		});
+	})) {
+		// A workspace transition must be observable even without diagnostic storage.
+		const auto lock = m_listenerGate->LockState();
+		m_state = EWorkbenchRuntimeState::Failed;
+		if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
 	}
 }
 
@@ -1987,7 +2058,7 @@ WorkbenchRuntimeResult CWorkbenchRuntime::Start()
 	} startActivity { m_startActive };
 	std::optional<EWorkbenchRuntimeResultCode> earlyResult;
 	{
-		std::lock_guard lock(m_stateMutex);
+		const auto lock = m_listenerGate->LockState();
 		if (m_state == EWorkbenchRuntimeState::Ready || m_state == EWorkbenchRuntimeState::ReadyWithDiagnostics) {
 			earlyResult = EWorkbenchRuntimeResultCode::AlreadyReady;
 		}
@@ -2037,18 +2108,18 @@ WorkbenchRuntimeResult CWorkbenchRuntime::Start()
 	// Before any producer can append, so the first Git line reaches its file.
 	StartSessionLogs();
 
-	try {
+	return CallbackBoundary::Invoke([&]() -> WorkbenchRuntimeResult {
 		bool extensionManagementReady = false;
 		if (m_senpManagement) {
 			const auto extensionStart = m_senpManagement->Start();
 			extensionManagementReady = extensionStart.Succeeded();
 			if (!extensionManagementReady) {
 				SetDiagnostic("extensions.start", WorkbenchRuntimeDiagnostic {
-					.source = EWorkbenchRuntimeDiagnosticSource::Extensions,
-					.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-					.message = "SENP extension management did not reach a ready state",
+					EWorkbenchRuntimeDiagnosticSource::Extensions,
+					EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+					"SENP extension management did not reach a ready state",
 				});
-			} else if (!RegisterExtensionWorkbenchContributions(extensionStart.snapshot)) {
+			} else if (!RegisterExtensionWorkbenchContributions(extensionStart.Snapshot())) {
 				return FailStart(EWorkbenchRuntimeDiagnosticCode::LayoutReconcileFailed,
 					"validated SENP workbench contributions could not be registered atomically");
 			}
@@ -2071,16 +2142,16 @@ WorkbenchRuntimeResult CWorkbenchRuntime::Start()
 		if (m_senpManagement) {
 			if (extensionManagementReady && m_senpRuntime && !m_senpRuntime->Start()) {
 				SetDiagnostic("extensions.runtime", WorkbenchRuntimeDiagnostic {
-					.source = EWorkbenchRuntimeDiagnosticSource::Extensions,
-					.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-					.message = "SENP extension runtime did not start",
+					EWorkbenchRuntimeDiagnosticSource::Extensions,
+					EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+					"SENP extension runtime did not start",
 				});
 			}
 			if (extensionManagementReady && m_senpLanguage && !m_senpLanguage->Start()) {
 				SetDiagnostic("extensions.languages", WorkbenchRuntimeDiagnostic {
-					.source = EWorkbenchRuntimeDiagnosticSource::Extensions,
-					.code = EWorkbenchRuntimeDiagnosticCode::InternalFailure,
-					.message = "SENP declarative language service did not reach a ready state",
+					EWorkbenchRuntimeDiagnosticSource::Extensions,
+					EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+					"SENP declarative language service did not reach a ready state",
 				});
 			}
 		}
@@ -2100,14 +2171,19 @@ WorkbenchRuntimeResult CWorkbenchRuntime::Start()
 
 		CStartupTrace::Mark(CStartupTrace::Event::WorkbenchRuntimeStartEnd);
 		const auto gate = m_listenerGate;
-		m_workspaceSubscription = m_workspaceContext.Subscribe([gate](const config::WorkspaceContextChange& change) {
+		m_workspaceSubscription = m_workspaceContext.ObserveChanges([gate](const config::WorkspaceContextChange& change) {
 			CWorkbenchRuntime::DispatchListener(gate, [&change](CWorkbenchRuntime& owner) {
 				owner.OnWorkspaceContextChanged(change);
 			});
 		});
+		if (!m_workspaceSubscription.IsActive()) {
+			if (auto terminal = terminalResult()) return std::move(*terminal);
+			return FailStart(EWorkbenchRuntimeDiagnosticCode::InternalFailure,
+				"workspace context listener registration failed");
+		}
 
 		{
-			std::lock_guard lock(m_stateMutex);
+			const auto lock = m_listenerGate->LockState();
 			if (m_revision == std::numeric_limits<std::uint64_t>::max()) {
 				m_state = EWorkbenchRuntimeState::Failed;
 			} else {
@@ -2130,7 +2206,7 @@ WorkbenchRuntimeResult CWorkbenchRuntime::Start()
 		{
 			std::lock_guard sourceLock(m_sourceMutex);
 			workspaceNeedsReconciliation = !m_loadedWorkspaceRevision
-				|| *m_loadedWorkspaceRevision != currentWorkspace.revision;
+				|| *m_loadedWorkspaceRevision != currentWorkspace.Revision();
 		}
 		if (workspaceNeedsReconciliation) {
 			ReloadWorkspaceSettings(currentWorkspace);
@@ -2150,56 +2226,54 @@ WorkbenchRuntimeResult CWorkbenchRuntime::Start()
 		const auto snapshot = Snapshot();
 		return { snapshot.state == EWorkbenchRuntimeState::Ready
 			? EWorkbenchRuntimeResultCode::Ready : EWorkbenchRuntimeResultCode::ReadyWithDiagnostics, snapshot };
-	} catch (...) {
+	}, [&] {
+		// A reentrant shutdown or an already published failure wins over
+		// the exception which unwound the remaining startup work.
 		if (auto terminal = terminalResult()) return std::move(*terminal);
 		return FailStart(EWorkbenchRuntimeDiagnosticCode::InternalFailure,
 			"workbench startup failed unexpectedly");
-	}
+	});
 }
 
 WorkbenchRuntimeResult CWorkbenchRuntime::Stop() noexcept
 {
-	try {
-		m_stopRequested->store(true, std::memory_order_release);
-		{
-			std::lock_guard gateLock(m_listenerGate->mutex);
-			m_listenerGate->stopRequested = true;
-		}
-		if (IsExecutingListener()) return CurrentResult(EWorkbenchRuntimeResultCode::Busy);
-		if (CompleteStopAfterListeners()) return CurrentResult(EWorkbenchRuntimeResultCode::Stopped);
-		return CurrentResult(EWorkbenchRuntimeResultCode::Busy);
-	} catch (...) {
-		// Stop is a destructor-safe boundary, but an exception before terminal
-		// publication must never fabricate a Stopped result. A later external
-		// Stop coalesces with this pending request and retries finalization.
+	m_stopRequested->store(true, std::memory_order_release);
+	if (!CallbackBoundary::Try([this] { m_listenerGate->CloseAdmission(); })) {
+		// The stop request is latched. Only a later successful gate closure
+		// can authorize the drain and terminal publication.
 		return { EWorkbenchRuntimeResultCode::Busy, {} };
 	}
+	const auto code = CompleteStopAfterListeners()
+		? EWorkbenchRuntimeResultCode::Stopped : EWorkbenchRuntimeResultCode::Busy;
+	return CallbackBoundary::Invoke([&] { return CurrentResult(code); }, []() noexcept {
+		// Snapshot copying can allocate. An external caller may retry Stop
+		// without repeating an already completed drain or save.
+		return WorkbenchRuntimeResult{ EWorkbenchRuntimeResultCode::Busy, {} };
+	});
 }
 
 bool CWorkbenchRuntime::CompleteStopAfterListeners() noexcept
 {
-	if (!IsStopRequested() || IsExecutingListener()) return false;
-	try {
+	if (!IsStopRequested() || IsExecutingListener()
+		|| RuntimeCall::Active(m_listenerGate.get(), RuntimeCall::Kind::Finalization)) return false;
+	// The lifecycle mutex is recursive. A provider or memento store may call
+	// Stop synchronously, but only this outer owner can finish the drain.
+	const RuntimeCall finalizer(m_listenerGate.get(), RuntimeCall::Kind::Finalization);
+	return CallbackBoundary::Invoke([this] {
 		if (m_settingsWriteback) (void)m_settingsWriteback->Stop();
 		if (m_fileWatches) (void)m_fileWatches->Stop();
-		{
-			std::unique_lock gateLock(m_listenerGate->mutex);
-			m_listenerGate->drained.wait(gateLock, [this] { return m_listenerGate->activeCallbacks == 0; });
-		}
+		m_listenerGate->WaitForDrain();
 		std::lock_guard lifecycleLock(m_lifecycleMutex);
 		{
-			std::lock_guard lock(m_stateMutex);
+			const auto lock = m_listenerGate->LockState();
 			if (m_state == EWorkbenchRuntimeState::Stopped) return true;
 		}
 		// Start and topology updates are now excluded by both the listener gate
 		// and lifecycle lock. First disconnect Task catalog updates, then quiesce
 		// every running Task before stopping catalog and artifact ownership.
-		if (m_workspaceArtifactSubscription) {
-			m_workspaceArtifacts->Unsubscribe(*m_workspaceArtifactSubscription);
-			m_workspaceArtifactSubscription.reset();
-		}
+		m_workspaceArtifactSubscription.reset();
 		const auto taskStop = m_taskExecution.Stop();
-		if (taskStop.status == tasks::ETaskExecutionOperationStatus::Deferred
+		if (taskStop.Status() == tasks::ETaskExecutionOperationStatus::Deferred
 			|| !m_taskExecution.Snapshot().stopped) return false;
 		(void)m_taskCatalogs.Stop();
 		// Transfer the controller's workers before stopping its shared document
@@ -2211,18 +2285,17 @@ bool CWorkbenchRuntime::CompleteStopAfterListeners() noexcept
 		if (!StopOwnedServices()) return false;
 		PersistFinalLayoutMemento();
 		{
-			std::lock_guard lock(m_stateMutex);
+			const auto lock = m_listenerGate->LockState();
 			m_state = EWorkbenchRuntimeState::Stopped;
 			if (m_revision != std::numeric_limits<std::uint64_t>::max()) ++m_revision;
 		}
-		std::lock_guard gateLock(m_listenerGate->mutex);
-		m_listenerGate->owner = nullptr;
+		m_listenerGate->Detach();
 		return true;
-	} catch (...) {
-		// Stop remains noexcept. A concurrent caller can retry finalization, and
-		// destructor shutdown still retains ownership of the terminal transition.
+	}, []() noexcept {
+		// The gate stays closed. No caller publishes Stopped for a partial
+		// drain; the next external Stop retains responsibility for retry.
 		return false;
-	}
+	});
 }
 
 bool CWorkbenchRuntime::StopOwnedServices() noexcept

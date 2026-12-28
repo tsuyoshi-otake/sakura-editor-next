@@ -34,13 +34,13 @@ public:
 	/*
 	||  Attributes & Operations
 	*/
-	int DoModal( HINSTANCE hInstance, HWND hwndParent, const WCHAR* pszCurrentFilePath, LPARAM lParam );	/* モーダルダイアログの表示 */
+	bool DoModal(HINSTANCE instance, cxx::WindowMessage::Handle parent, const WCHAR* currentFile) override;	/* モーダルダイアログの表示 */
 
-	bool		m_bPaste;
-	bool		m_bBackup;
+	bool		m_bPaste = false;
+	bool		m_bBackup = false;
 
 	std::wstring	m_strText2;				//!< 置換後
-	int				m_nReplaceKeySequence;	//!< 置換後シーケンス
+	int				m_nReplaceKeySequence = 0;	//!< 置換後シーケンス
 
 protected:
 	CRecentReplace			m_cRecentReplace;
@@ -49,8 +49,8 @@ protected:
 	/*
 	||  実装ヘルパ関数
 	*/
-	BOOL OnInitDialog(HWND hwndDlg, WPARAM wParam, LPARAM lParam) override;
-	BOOL OnCbnDropDown( HWND hwndCtl, int wID ) override;
+	BOOL OnInitDialog() override;
+	BOOL OnCbnDropDown(ControlSource control) override;
 	BOOL OnDestroy() override;
 	BOOL OnBnClicked(int wID) override;
 	LPVOID GetHelpIdTable(void) override;	//@@@ 2002.01.18 add
